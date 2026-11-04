@@ -1,6 +1,6 @@
 # Saga 接入协议
 
-`nasaga_runtime` 提供有界 Saga HTTP 传输、HMAC 认证、原始 Payload 编解码、不可变启动意图和严格创建收据校验。协调、持久状态和流程推进由 Saga 服务负责；本包不提供参与端或协调服务器，传输响应须通过业务收据校验后才能确认创建事实。
+`nasaga_runtime` 提供 Saga HTTP Start/Get client、有界传输、HMAC 认证、原始 Payload 编解码、不可变启动意图和严格创建收据校验。协调、持久状态和流程推进由 Saga 服务负责；本包不提供参与端或协调服务器，传输响应须通过业务收据校验后才能确认创建事实。
 
 ## HTTP 签名
 
@@ -20,7 +20,7 @@ nasaga-http-v2\n{producer}\n{actual_path}\n{timestamp_ms}\n{nonce}\n{raw_body}
 
 接收端仍须校验签名、时钟窗口、producer 权限并原子占用共享 nonce；单次 MAC 相等不能替代重放防护。超时不证明服务端未提交，重新签名时必须保留原业务身份与内容。HTTP 接受或 HMAC 正确也不能替代创建收据中的 request digest 和冻结业务身份校验。
 
-签名器并发安全；密钥不通过公开字段或默认格式化输出。类型化控制面 client、定义 canonical 摘要、持久重试、凭据轮换及参与端能力分别具有独立合同，不能从签名原语推导这些保证。
+签名器并发安全；密钥不通过公开字段或默认格式化输出。定义 canonical 摘要、持久重试、凭据轮换及参与端能力分别具有独立合同，不能从签名原语推导这些保证。
 
 ## 有界 HTTP 传输
 
@@ -76,4 +76,23 @@ intent, err := nasaga_runtime.NewStartIntent(nasaga_runtime.StartRequest{
 
 expectedRequestDigest 只能来自已有的匹配权威证据，首次没有该证据时传空字符串；此时校验服务端摘要的形式及完整收据身份，不声称独立重算了服务端语义摘要。已有摘要时要求严格相等。快照中的 StateVersion/ControlVersion 为 uint64，解析不经 float64；与只支持有符号整数的调用端交换时需另行遵守其可表示范围。
 
-创建收据不等于流程最终成功，后续状态仍由协调服务裁决。损坏或身份错配的成功响应统一返回 `ErrStartReceipt`，不能据此声称远端未提交。先前尝试结果不确定时，后一次拒绝也不能抹去先前的未知事实；调用方需保留原意图，通过匹配收据或权威查询收敛。这里的内存意图和收据原语不提供持久 Outbox、自动重试或累计尝试状态。
+创建收据不等于流程最终成功，后续状态仍由协调服务裁决。损坏或身份错配的成功响应统一返回 `ErrStartReceipt`，不能据此声称远端未提交。先前尝试结果不确定时，后一次拒绝也不能抹去先前的未知事实；调用方需保留原意图，通过匹配收据或权威查询收敛。StartIntent 与收据原语不单独保存尝试状态，需要通过下述 StartOperation 累计调用事实。
+
+## 类型化 Start/Get client
+
+`NewHTTPClient(config)` 接管自己的 HTTPTransport，配置与传输层一致。`client.NewStart(intent, expectedRequestDigest)` 把冻结意图绑定至该 client，返回共享状态的 StartOperation；不会立即发送。已有可信语义摘要时可传入，没有时传空字符串。
+
+`operation.Attempt(budget)` 每次最多发送一次 `POST /instances`，不自动重试；对同一 operation 的并发调用即时返回 `ErrStartBusy`。句柄的值副本仍共享同一状态。只有状态为 200、Content-Type 唯一且为 UTF-8 application/json、创建收据与冻结身份完整匹配时才发布 Confirmed。确认后再次 Attempt 直接返回缓存收据，不重新发送创建请求；收据中的快照仍是确认时事实，需要最新状态时调用 Get。
+
+`operation.Progress()` 在同一锁内返回 State、Attempts、InFlight 与最近一次传输裁决。Attempts 统计取得串行执行资格的 Attempt 调用，包括传输前的本地拒绝，不等于网络请求数。InFlight 为 true 时本次结果尚未发布，不能把先前的 State 当作本次最终结果。
+
+- Unsent：尚无已交给传输的尝试结果，本地预算或配置拒绝不改变该状态。
+- Rejected：已完成尝试均未留下未知结果，最近一次远端尝试明确拒绝。
+- Unknown：至少一次尝试可能已被远端接受，尚无匹配权威收据。后续 NotSent/Rejected 均不清除此状态。
+- Confirmed：已取得与冻结意图匹配的 Committed/Duplicate 收据；它表示创建事实，不表示流程完成。
+
+失败返回 `StartError`，其 State 保存累计意图状态，Attempt 保存单次 HTTPError。可用 `errors.As` 同时读取两层语义，用 `errors.Is` 识别取消、期限或容量哨兵。不要只根据最后一个 HTTP 状态决定原业务未执行。重新构造 operation 会失去既有本地账本，不能用来消除 Unknown；需要跨进程恢复时必须另行持久化原意图及未确认责任。当前不提供持久 Outbox 或自动恢复器。
+
+`client.Get(budget, tenantID, sagaID, traceparent)` 发送空正文 GET，对身份逐路径段转义，并严格核对返回的租户和实例。身份编码后的路径含回退段或反斜杠时会在发送前拒绝。未知状态、缺少顺序字段或返回其它实例均为 `ErrSnapshot`；404 保留 HTTPNotFound。Get 快照没有 start request digest，因此此方法不会自动清除任何 StartOperation 的 Unknown。
+
+client.Close 与传输关闭遵守同一排干语义，关闭不清除未确认意图。当前类型化控制面提供 Start/Get；分页 Query/Audit、管理操作、定义发布和参与端需要各自的授权与协议入口。

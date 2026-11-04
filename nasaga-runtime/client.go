@@ -20,6 +20,7 @@ var (
 // HTTPClient 拥有单一受信目标的控制面传输；创建收据与实例读取分别按自身合同校验。
 type HTTPClient struct {
 	transport *HTTPTransport
+	capacity  *nabudget.Budget
 }
 
 // StartState 是同一冻结意图全部尝试的累计结果，不由最后一次 HTTP 状态独立决定。
@@ -84,7 +85,14 @@ func NewHTTPClient(config HTTPTransportConfig) (*HTTPClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &HTTPClient{transport: transport}, nil
+	capacity, err := nabudget.New(int64(config.MaxInFlight))
+	if err != nil {
+		return nil, ErrHTTPConfiguration
+	}
+	return &HTTPClient{
+		transport: transport,
+		capacity:  capacity,
+	}, nil
 }
 
 // NewStart 业务作用：绑定一次冻结意图与唯一目标，建立跨尝试保留 Unknown 的本地账本。
@@ -142,7 +150,12 @@ func (o StartOperation) Attempt(budget *nabudget.RequestBudget) (StartReceipt, e
 	s.progress.InFlight = true
 	s.progress.Attempts++
 	s.mu.Unlock()
-	response, err := s.client.transport.Exchange(budget, http.MethodPost, "/instances", s.intent.body, s.intent.trace)
+	permit, err := s.client.beginCall(budget)
+	var response HTTPResponse
+	if err == nil {
+		defer permit.Release()
+		response, err = s.client.transport.Exchange(budget, http.MethodPost, "/instances", s.intent.body, s.intent.trace)
+	}
 	var receipt StartReceipt
 	if err == nil {
 		// 2xx 传输完整仍不等于创建事实；必须先校验状态码、文档合同与全部冻结身份。
@@ -153,6 +166,11 @@ func (o StartOperation) Attempt(budget *nabudget.RequestBudget) (StartReceipt, e
 			if err != nil {
 				err = httpUnknownFailure(response.status, ErrStartReceipt)
 			}
+		}
+	}
+	if err == nil {
+		if expired := budget.Check(); expired != nil {
+			err = httpUnknownFailure(response.status, expired)
 		}
 	}
 	s.mu.Lock()
@@ -221,6 +239,11 @@ func (c *HTTPClient) Get(budget *nabudget.RequestBudget, tenantID, sagaID, trace
 	if c == nil || c.transport == nil || !validOpaque(tenantID, 256) || !validOpaque(sagaID, 256) {
 		return Snapshot{}, httpLocalFailure(ErrSnapshot)
 	}
+	permit, err := c.beginCall(budget)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer permit.Release()
 	route := "/instances/" + url.PathEscape(tenantID) + "/" + url.PathEscape(sagaID)
 	response, err := c.transport.Exchange(budget, http.MethodGet, route, nil, traceparent)
 	if err != nil {
@@ -234,18 +257,51 @@ func (c *HTTPClient) Get(budget *nabudget.RequestBudget, tenantID, sagaID, trace
 	if err != nil || snapshot.TenantID != tenantID || snapshot.SagaID != sagaID {
 		return Snapshot{}, httpUnknownFailure(response.status, ErrSnapshot)
 	}
+	if err := budget.Check(); err != nil {
+		return Snapshot{}, httpUnknownFailure(response.status, err)
+	}
 	return snapshot, nil
 }
 
-// Close 业务作用：停止新控制面交换并等待实际在途请求退出。
+// Close 业务作用：停止新控制面调用，先等待网络与业务解码退出，再关闭拥有的传输。
 // 参数说明：
 // - ctx：本次排干观察的取消与期限。
 // 返回：全部请求退出时成功；等待超时不清除操作的 Unknown，也不撤销服务端责任。
 func (c *HTTPClient) Close(ctx context.Context) error {
-	if c == nil || c.transport == nil {
+	if c == nil || c.transport == nil || c.capacity == nil || ctx == nil {
 		return ErrHTTPConfiguration
 	}
+	// 完整调用持有名额直至校验退出，先关闭该层准入，不能用网络排干替代业务事实发布的结束。
+	c.capacity.Close()
+	if err := c.capacity.Wait(ctx); err != nil {
+		return err
+	}
 	return c.transport.Close(ctx)
+}
+
+// beginCall 业务作用：在编码、网络与解析开始前取得完整调用名额，防止解析阶段绕过并发上限。
+// 参数说明：
+// - budget：已存在的有限总预算。
+// 返回：由调用入口在最终校验退出后释放的许可；无预算、关闭或容量不足立即拒绝。
+func (c *HTTPClient) beginCall(budget *nabudget.RequestBudget) (*nabudget.Permit, error) {
+	if c == nil || c.capacity == nil || budget == nil || budget.Context() == nil {
+		return nil, httpLocalFailure(ErrHTTPConfiguration)
+	}
+	if err := budget.Check(); err != nil {
+		return nil, httpLocalFailure(err)
+	}
+	permit, err := c.capacity.TryAcquire(1)
+	if err != nil {
+		return nil, httpLocalFailure(err)
+	}
+	return permit, nil
+}
+
+// InFlight 业务作用：观测完整控制面调用的容量责任，包含网络结束后的业务解码阶段。
+// 参数说明: 无。
+// 返回：独立预算快照，不包含调用方已经取得并长期持有的响应对象。
+func (c *HTTPClient) InFlight() nabudget.Snapshot {
+	return c.capacity.Snapshot()
 }
 
 // String 业务作用：防止格式化 client 时展开其内部目标与认证配置。

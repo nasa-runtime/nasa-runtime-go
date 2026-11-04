@@ -78,7 +78,7 @@ func validJSONDocument(data []byte) bool {
 // protocolObject 业务作用：在覆盖字段之前裁决协议字段集合和唯一性，不应用宽松结构体绑定。
 // 参数说明：
 // - encoded：已通过完整 JSON 文档校验的协议对象。
-// - allowed：允许的精确字段名称，不做大小写折叠。
+// - allowed：允许的精确字段名称，不做大小写折叠；nil 允许原始明细对象的任意唯一字段。
 // 返回：独立原始字段集合；根类型、未知字段或重复字段非法时拒绝。
 func protocolObject(encoded []byte, allowed []string) (map[string]json.RawMessage, error) {
 	decoder := json.NewDecoder(bytes.NewReader(encoded))
@@ -93,7 +93,7 @@ func protocolObject(encoded []byte, allowed []string) (map[string]json.RawMessag
 		if err != nil || !ok {
 			return nil, ErrPayload
 		}
-		known := false
+		known := allowed == nil
 		for _, field := range allowed {
 			known = known || field == name
 		}

@@ -1,6 +1,6 @@
 # Saga 接入协议
 
-`nasaga_runtime` 提供 Saga HTTP Start/Get/Query client、有界传输、HMAC 认证、原始 Payload 编解码、不可变启动意图和严格创建收据校验。协调、持久状态和流程推进由 Saga 服务负责；本包不提供参与端或协调服务器，传输响应须通过业务收据校验后才能确认创建事实。
+`nasaga_runtime` 提供 Saga HTTP Start/Get/Query/Audit client、有界传输、HMAC 认证、原始 Payload 编解码、不可变启动意图和严格创建收据校验。协调、持久状态和流程推进由 Saga 服务负责；本包不提供参与端或协调服务器，传输响应须通过业务收据校验后才能确认创建事实。
 
 ## HTTP 签名
 
@@ -95,7 +95,7 @@ expectedRequestDigest 只能来自已有的匹配权威证据，首次没有该�
 
 `client.Get(budget, tenantID, sagaID, traceparent)` 发送空正文 GET，对身份逐路径段转义，并严格核对返回的租户和实例。身份编码后的路径含回退段或反斜杠时会在发送前拒绝。未知状态、缺少顺序字段或返回其它实例均为 `ErrSnapshot`；404 保留 HTTPNotFound。Get 快照没有 start request digest，因此此方法不会自动清除任何 StartOperation 的 Unknown。
 
-client.Close 与传输关闭遵守同一排干语义，关闭不清除未确认意图。管理操作、定义发布和参与端需要各自的授权与协议入口。
+类型化 client 的 MaxInFlight 覆盖请求编码、传输及响应完整校验，名额不会在网络读取结束时提前归还。发布成功结果前再次检查调用总预算，过期的响应不作为及时成功发布；同步解析通过正文容量限制控制工作量，不承诺强行中断正在执行的 JSON 解析。client.InFlight() 反映完整调用的责任，client.Close 先关闭调用准入，等全部解析退出后再关闭传输；等待取消不释放实际名额，也不清除未确认意图。管理操作、定义发布和参与端需要各自的授权与协议入口。
 
 ## 实例分页查询
 
@@ -107,4 +107,14 @@ AfterSagaID 仅用于没有时间范围的初始 keyset 查询，不能和 PageT
 
 服务端按微秒执行左闭右开时间过滤，HTTP 时间值为舍入后的毫秒投影。投影等于毫秒上界的记录可能仍在原区间内，客户端只拒绝投影足以证明越界的记录；请求上下界相等时，任何非空页面都不合法。客户端不使用舍入后的毫秒重建微秒游标，也不推测数据库排序规则。
 
-`page.Sagas()` 返回独立记录切片，`page.NextPageToken()` 返回下一页原始 token，空字符串表示末页。默认格式化隐藏记录内容和 token。Audit 读取与其审计事实合同另行提供，Query 不构成启动意图的 request digest 证明。
+`page.Sagas()` 返回独立记录切片，`page.NextPageToken()` 返回下一页原始 token，空字符串表示末页。默认格式化隐藏记录内容和 token。Query 不构成启动意图的 request digest 证明。
+
+## 审计分页读取
+
+`client.Audit(budget, request, traceparent)` 使用 `GET /instances/{tenant}/{saga}/audit`。未指定页大小与 token 时发送空正文；有分页条件时发送原始 JSON GET 正文，正文参加 HMAC，不转换成 query 参数。中间代理必须保留 GET 正文。服务端要求独立的 audit 权限，read 权限不能替代它。
+
+PageSize 为 0 使用 100，其它值限于 1..1000；token 使用与 Query 相同的容量和原文约束。页面必须有 records 数组和可空 next_page_token，超页、重复审计身份、空页携带继续 token 或原 token 循环返回均拒绝整页。所有返回记录必须具有 audit_id、已知 kind、原始 occurred_at 文本、int64 occurred_at_ms 和 details 对象。当前 kind 为 attempt、transition、control、management、conflict；transition/control 必须包含 uint64 state_version，其它类型保留版本缺失与零值的区别。
+
+`record.Metadata()` 返回独立元数据，`record.Details()` 返回原始 JSON 明细副本。审计身份不是通用 UUID，时间文本可能来自不同数据库，客户端不重新解释其格式或推断与毫秒投影之间的精度关系。details 要求顶层字段唯一，内部业务值、大整数和嵌套内容原样保留；本接口不校验各类明细的内部业务 schema，也不把审计事实转换成动作、补偿或恢复授权。
+
+`page.Records()` 返回独立记录切片，默认格式化隐藏原文、管理原因和 token。审计记录自身不携带租户/实例字段，其范围依赖固定受信目标、已编码请求路径和服务端授权；客户端不声称能从单条记录重新证明租户归属。缺失证据或损坏页面返回包含 ErrAuditPage 的 Unknown 错误，不发布部分页面，也不清除任何启动意图的未知状态。

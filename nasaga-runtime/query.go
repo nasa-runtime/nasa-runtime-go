@@ -44,6 +44,11 @@ func (c *HTTPClient) Query(budget *nabudget.RequestBudget, request QueryRequest,
 	if c == nil || c.transport == nil {
 		return QueryPage{}, httpLocalFailure(ErrQueryRequest)
 	}
+	permit, err := c.beginCall(budget)
+	if err != nil {
+		return QueryPage{}, err
+	}
+	defer permit.Release()
 	query, encoded, err := freezeQuery(request)
 	if err != nil {
 		return QueryPage{}, httpLocalFailure(err)
@@ -58,6 +63,9 @@ func (c *HTTPClient) Query(budget *nabudget.RequestBudget, request QueryRequest,
 	page, err := decodeQueryPage(response.body, query)
 	if err != nil {
 		return QueryPage{}, httpUnknownFailure(response.status, ErrQueryPage)
+	}
+	if err := budget.Check(); err != nil {
+		return QueryPage{}, httpUnknownFailure(response.status, err)
 	}
 	return page, nil
 }

@@ -1,6 +1,6 @@
 # Saga 接入协议
 
-`nasaga_runtime` 提供 Saga HTTP 出站 HMAC 认证、原始 Payload 编解码、不可变启动意图和严格创建收据校验。协调、持久状态和流程推进由 Saga 服务负责；本包当前不发送 HTTP 请求，也不提供参与端或协调服务器。
+`nasaga_runtime` 提供有界 Saga HTTP 传输、HMAC 认证、原始 Payload 编解码、不可变启动意图和严格创建收据校验。协调、持久状态和流程推进由 Saga 服务负责；本包不提供参与端或协调服务器，传输响应须通过业务收据校验后才能确认创建事实。
 
 ## HTTP 签名
 
@@ -20,7 +20,23 @@ nasaga-http-v2\n{producer}\n{actual_path}\n{timestamp_ms}\n{nonce}\n{raw_body}
 
 接收端仍须校验签名、时钟窗口、producer 权限并原子占用共享 nonce；单次 MAC 相等不能替代重放防护。超时不证明服务端未提交，重新签名时必须保留原业务身份与内容。HTTP 接受或 HMAC 正确也不能替代创建收据中的 request digest 和冻结业务身份校验。
 
-签名器并发安全；密钥不通过公开字段或默认格式化输出。完整 HTTP client、定义 canonical 摘要、持久重试、凭据轮换及参与端能力分别具有独立合同，不能从签名原语推导这些保证。
+签名器并发安全；密钥不通过公开字段或默认格式化输出。类型化控制面 client、定义 canonical 摘要、持久重试、凭据轮换及参与端能力分别具有独立合同，不能从签名原语推导这些保证。
+
+## 有界 HTTP 传输
+
+`NewHTTPTransport` 固定 BaseURL、Signer、AttemptTimeout、MaxResponseBytes 和 MaxInFlight；后面三项必须为正。BaseURL 仅允许 HTTP/HTTPS origin 加明确的 base path，不接受凭据、query、fragment、路径回退或百分号编码的 base path。可使用 `https://saga.example.com/_nasa/saga`。HTTPS 校验主机名和服务端证书，最低 TLS 1.2；RootCAs 为空时使用系统信任，非空时复制指定证书池。HTTP 明文只适用于受信传输环境。
+
+`Exchange(budget, method, route, body, traceparent)` 支持 GET 和 POST，route 是以 `/` 开头的已编码路径。接收方实际看到的完整 base path 加 route 进入 HMAC。每次调用产生新 nonce，并发送冻结的原文；GET 允许显式携带 audit 等协议正文。query、fragment、路径回退、错误转义和未编码空白会在发送前拒绝。
+
+budget 必须是有效的 `nabudget.RequestBudget`，同一业务调用的重试和查询复用同一预算。本次期限取总剩余期限与 AttemptTimeout 的较早值，签名、连接、TLS、响应头和正文读取共用它。容量不足立即拒绝，不建立应用等待队列；容量直到响应正文关闭后才归还。
+
+传输固定使用 HTTP/1.1，并为每次尝试建立新连接，关闭 keep-alive 和 HTTP/2，避免标准 transport 在连接故障后隐式重放同一签名。这里有每次连接/TLS 握手的成本。客户端不读取环境代理、不跟随重定向、不使用 Cookie jar，也不自动重试。迁移目标或轮换凭据应创建新的受信实例。
+
+响应 header 最多 16 KiB。正文既检查声明长度，也检查实际字节数；不自动解压，只接受未编码或 identity 的正文，避免压缩展开绕过容量。`HTTPResponse` 只表示完整的 2xx 响应，Body/Headers 返回副本，业务仍需检查预期状态码和收据。返回正文的后续保留数量由调用方负责，在途容量不是调用方长期内存配额。
+
+失败返回 `HTTPError`，不保存 URL、认证材料或响应正文。`NotSent` 表示本次在传输前被拒绝；`Rejected` 表示本次已完整收到明确的参数、认证、授权、缺失、冲突、前置条件或配额拒绝；断连、超时、超限、重定向和服务器失败保留 `Unknown`。409 的原因不能仅从状态码区分为签名重放或业务冲突，不能统一自动重试。错误分类仅作用于当前尝试，后一次 Rejected/NotSent 不能清除前一次 Unknown。
+
+`Close(ctx)` 先停止新交换，再等待全部实际在途请求结束。它不取消已准入请求，已有请求继续受其原预算约束；等待超时后仍可再次 Close。`InFlight()` 提供容量、使用量和准入关闭状态。
 
 ## 原始业务正文
 

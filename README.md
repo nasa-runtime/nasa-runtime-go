@@ -13,6 +13,7 @@ Java、Rust 与 Go 按共同的身份、线协议和持久状态合同互通。�
 | `nasa` | `nasa` | 模块文档入口 |
 | `napp` | `nasa/napp` | 依赖计划、共享准入、命名资源和真实排干后的关闭 |
 | `nabudget` | `nasa/nabudget` | 不可延长的请求期限、子预算与真实工作容量许可 |
+| `nasaga-runtime` | `nasa/nasaga-runtime` | Saga HTTP 出站签名与不可变认证消息，package 为 `nasaga_runtime` |
 | `nabase` | `nasa/nabase`、`nasa/nabase/date` | 通用响应与日期 |
 | `cacheable` | `nasa/cacheable` | 本地与 Redis 两级缓存 |
 | `natx` | `nasa/natx` | context 传播的数据库事务 |

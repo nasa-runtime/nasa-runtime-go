@@ -198,9 +198,7 @@ func decodeSnapshot(encoded []byte) (Snapshot, error) {
 		return Snapshot{}, ErrStartReceipt
 	}
 	// 未知状态没有可确认的业务含义，不能在协议扩展时静默按 RUNNING 或零值继续使用。
-	switch result.Status {
-	case "RUNNING", "CANCELLING", "WAITING_RESOLUTION", "COMPENSATING", "COMPLETED", "COMPENSATED", "MANUAL_INTERVENTION", "MANUALLY_CLOSED":
-	default:
+	if !validSagaStatus(result.Status) {
 		return Snapshot{}, ErrStartReceipt
 	}
 	if result.ControlState != "ACTIVE" && result.ControlState != "PAUSED" ||
@@ -232,6 +230,19 @@ func decodeSnapshot(encoded []byte) (Snapshot, error) {
 		return Snapshot{}, ErrStartReceipt
 	}
 	return result, nil
+}
+
+// validSagaStatus 业务作用：为查询条件和实例事实共用同一封闭状态集合。
+// 参数说明：
+// - value：协调协议的状态文本，不进行大小写转换。
+// 返回：当前公开状态之一时为 true，未知状态必须由协议演进明确引入。
+func validSagaStatus(value string) bool {
+	switch value {
+	case "RUNNING", "CANCELLING", "WAITING_RESOLUTION", "COMPENSATING", "COMPLETED", "COMPENSATED", "MANUAL_INTERVENTION", "MANUALLY_CLOSED":
+		return true
+	default:
+		return false
+	}
 }
 
 // optionalString 业务作用：读取允许缺失或 null 的文本字段，不对其它标量做字符串转换。

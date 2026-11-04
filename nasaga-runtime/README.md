@@ -1,6 +1,6 @@
 # Saga 接入协议
 
-`nasaga_runtime` 提供 Saga HTTP Start/Get client、有界传输、HMAC 认证、原始 Payload 编解码、不可变启动意图和严格创建收据校验。协调、持久状态和流程推进由 Saga 服务负责；本包不提供参与端或协调服务器，传输响应须通过业务收据校验后才能确认创建事实。
+`nasaga_runtime` 提供 Saga HTTP Start/Get/Query client、有界传输、HMAC 认证、原始 Payload 编解码、不可变启动意图和严格创建收据校验。协调、持久状态和流程推进由 Saga 服务负责；本包不提供参与端或协调服务器，传输响应须通过业务收据校验后才能确认创建事实。
 
 ## HTTP 签名
 
@@ -95,4 +95,16 @@ expectedRequestDigest 只能来自已有的匹配权威证据，首次没有该�
 
 `client.Get(budget, tenantID, sagaID, traceparent)` 发送空正文 GET，对身份逐路径段转义，并严格核对返回的租户和实例。身份编码后的路径含回退段或反斜杠时会在发送前拒绝。未知状态、缺少顺序字段或返回其它实例均为 `ErrSnapshot`；404 保留 HTTPNotFound。Get 快照没有 start request digest，因此此方法不会自动清除任何 StartOperation 的 Unknown。
 
-client.Close 与传输关闭遵守同一排干语义，关闭不清除未确认意图。当前类型化控制面提供 Start/Get；分页 Query/Audit、管理操作、定义发布和参与端需要各自的授权与协议入口。
+client.Close 与传输关闭遵守同一排干语义，关闭不清除未确认意图。管理操作、定义发布和参与端需要各自的授权与协议入口。
+
+## 实例分页查询
+
+`client.Query(budget, request, traceparent)` 通过 `POST /instances/query` 读取一页实例。TenantID 必填，Workflow 可省略；Statuses 只能使用当前实例状态，最多传入 8 项，发送前复制、排序和去重。PageSize 为 0 时使用 100，其它值限于 1..1000。CreatedFromMillis/CreatedToMillis 可分别省略，提供时限制为 `0..32536771199999` 毫秒，下界不能大于上界。
+
+AfterSagaID 仅用于没有时间范围的初始 keyset 查询，不能和 PageToken 并用。有时间范围时使用服务端 PageToken 接续。token 最长 4161 字节，必须是非空且不含首尾空白或控制字符的 UTF-8 原文；客户端不解析或重签 token，服务端仍负责验证其认证和完整过滤范围。后续页保持同一过滤条件和总预算，Query 不会自动遍历或重试。
+
+每页必须包含 `sagas` 数组和可空 `next_page_token`。返回记录数不能超过请求页大小，实例身份不得重复；每条记录都要匹配租户、可选 workflow 和状态集合，并包含创建、更新时间。未知/重复字段、null 数组、损坏快照、重复当前 token 或空页携带继续 token 都会拒绝整页，返回包含 `ErrQueryPage` 的 Unknown 错误。
+
+服务端按微秒执行左闭右开时间过滤，HTTP 时间值为舍入后的毫秒投影。投影等于毫秒上界的记录可能仍在原区间内，客户端只拒绝投影足以证明越界的记录；请求上下界相等时，任何非空页面都不合法。客户端不使用舍入后的毫秒重建微秒游标，也不推测数据库排序规则。
+
+`page.Sagas()` 返回独立记录切片，`page.NextPageToken()` 返回下一页原始 token，空字符串表示末页。默认格式化隐藏记录内容和 token。Audit 读取与其审计事实合同另行提供，Query 不构成启动意图的 request digest 证明。

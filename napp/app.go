@@ -1,0 +1,426 @@
+// Package napp 负责显式组件计划、共享业务准入和真实退出后的依赖关闭。
+// 每个 Application 只能启动一次；新一代应用必须创建新的 owner 和资源句柄。
+package napp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+)
+
+var (
+	ErrNotReady = errors.New("napp: business admission not ready")
+	ErrClosed   = errors.New("napp: owner closed")
+	ErrStarted  = errors.New("napp: application already started")
+)
+
+// Gate 是所有组件共用的业务准入；不能用单组件已完成 Start 代替它。
+type Gate struct {
+	mu        sync.RWMutex
+	open      bool
+	closed    bool
+	activated chan struct{}
+}
+
+// Admit 业务作用：将短暂的本地受理动作与全局开放/关闭线性化。
+// 参数说明：
+// - accept：非阻塞受理动作，不得执行业务正文、I/O 或再次获取本 Gate。
+// 返回：关闭或尚未就绪时拒绝；否则返回受理动作的结果。
+func (g *Gate) Admit(accept func() error) error {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	// 停机在同一门禁上撤销新业务资格，避免组件依次停止期间继续受理。
+	if g.closed {
+		return ErrClosed
+	}
+	if !g.open {
+		return ErrNotReady
+	}
+	return accept()
+}
+
+// Ready 业务作用：提供当前业务准入状态，不授予稍后操作的永久权限。
+// 参数说明: 无。
+// 返回：当前是否开放；真正提交仍必须通过 Admit。
+func (g *Gate) Ready() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.open && !g.closed
+}
+
+// Activation 业务作用：让已启动的调度循环等待全部组件准备成功后再开始触发。
+// 参数说明: 无。
+// 返回：只在成功开放时关闭的通知；关闭后的新提交仍由 Admit 拒绝。
+func (g *Gate) Activation() <-chan struct{} {
+	return g.activated
+}
+
+// activate 业务作用：全部可失败启动完成后一次性开放共享准入。
+// 参数说明: 无。
+// 返回：owner 已关闭时拒绝，成功时唤醒等待开放的循环。
+func (g *Gate) activate() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return ErrClosed
+	}
+	g.open = true
+	close(g.activated)
+	return nil
+}
+
+// stop 业务作用：先撤销共享业务资格，再允许各组件停止和排干。
+// 参数说明: 无。
+// 返回：无返回值；关闭不可逆且可重复。
+func (g *Gate) stop() {
+	g.mu.Lock()
+	g.closed = true
+	g.open = false
+	g.mu.Unlock()
+}
+
+// Component 描述一个独立 owner 的依赖和阶段；空回调表示该阶段没有动作。
+// Prepare 失败时也会调用本组件的停止、排干及关闭，因此回调必须容忍部分初始化。
+type Component struct {
+	Name          string                              // 稳定且唯一的名称，不自动 trim 或改写。
+	Dependencies  []string                            // 必须存在的资源 owner；计划复制并冻结该列表。
+	Prepare       func(context.Context, *Scope) error // 校验并获取资源，不开放业务。
+	Start         func(context.Context) error         // 启动控制循环，业务仍须等待共享 Gate。
+	StopAdmission func()                              // 本地非阻塞停止新增工作，不释放正在使用的依赖。
+	Drain         func(context.Context) error         // 只有真实责任全部退出才返回 nil；错误表示必须保留依赖。
+	Close         func() error                        // 在全部消费责任和资源借用退出后关闭自身资源。
+}
+
+// Report 是独立的关闭观察结果，不把等待超时记为工作已终止。
+type Report struct {
+	Ready   bool     // 当前是否开放新业务。
+	Closed  bool     // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
+	Pending []string // 尚未确认释放的组件，按依赖准备顺序排列。
+	Err     error    // 首要启动失败及关闭阶段的附加错误。
+}
+
+// Application 拥有冻结计划、共享准入、已取得资源和持续的关闭责任。
+type Application struct {
+	mu          sync.Mutex
+	plan        []Component
+	gate        *Gate
+	directory   *directory
+	started     bool
+	stopping    bool
+	closed      bool
+	prepared    int
+	released    map[string]bool
+	startupDone chan struct{}
+	stopAttempt chan struct{}
+	startCancel context.CancelFunc
+	failure     error
+}
+
+// New 业务作用：在任何资源 I/O 前检查组件重名、缺失依赖和依赖环并冻结顺序。
+// 参数说明：
+// - components：应用所有启用的组件；未列出的组件不会初始化。
+// 返回：尚未启动的应用；非法计划不执行任何回调。
+func New(components ...Component) (*Application, error) {
+	byName := make(map[string]Component, len(components))
+	for _, component := range components {
+		if component.Name == "" || strings.TrimSpace(component.Name) != component.Name {
+			return nil, fmt.Errorf("napp: invalid component name %q", component.Name)
+		}
+		if _, exists := byName[component.Name]; exists {
+			return nil, fmt.Errorf("napp: duplicate component %q", component.Name)
+		}
+		component.Dependencies = append([]string(nil), component.Dependencies...)
+		byName[component.Name] = component
+	}
+	var plan []Component
+	visited := make(map[string]uint8)
+	var visit func(string) error
+	visit = func(name string) error {
+		component, exists := byName[name]
+		if !exists {
+			return fmt.Errorf("napp: missing dependency %q", name)
+		}
+		if visited[name] == 1 {
+			return fmt.Errorf("napp: dependency cycle at %q", name)
+		}
+		if visited[name] == 2 {
+			return nil
+		}
+		visited[name] = 1
+		seen := make(map[string]bool)
+		for _, dependency := range component.Dependencies {
+			if seen[dependency] {
+				return fmt.Errorf("napp: duplicate dependency %q in %q", dependency, name)
+			}
+			seen[dependency] = true
+			if err := visit(dependency); err != nil {
+				return err
+			}
+		}
+		visited[name] = 2
+		plan = append(plan, component)
+		return nil
+	}
+	for _, component := range components {
+		if err := visit(component.Name); err != nil {
+			return nil, err
+		}
+	}
+	return &Application{
+		plan:        plan,
+		gate:        &Gate{activated: make(chan struct{})},
+		directory:   &directory{entries: make(map[resourceKey]resourceEntry)},
+		released:    make(map[string]bool),
+		startupDone: make(chan struct{}),
+	}, nil
+}
+
+// Gate 业务作用：提供属于本代应用的共享业务准入，供执行器和监听器绑定。
+// 参数说明: 无。
+// 返回：固定门禁；同名新应用不会重新开放旧门禁。
+func (a *Application) Gate() *Gate {
+	return a.gate
+}
+
+// Start 业务作用：按依赖准备并启动全部组件，成功后才开放一次共享准入。
+// 参数说明：
+// - ctx：整个启动的取消与期限；不是后台业务的永久运行 context。
+// 返回：成功表示全部 Start 完成；失败触发逆序回收，期限耗尽时剩余责任保留在应用中。
+func (a *Application) Start(ctx context.Context) error {
+	a.mu.Lock()
+	if a.started {
+		a.mu.Unlock()
+		return ErrStarted
+	}
+	if a.stopping {
+		a.mu.Unlock()
+		return ErrClosed
+	}
+	a.started = true
+	startup, cancel := context.WithCancel(ctx)
+	a.startCancel = cancel
+	a.mu.Unlock()
+	defer cancel()
+	err := a.startPlan(startup)
+	a.mu.Lock()
+	a.failure = errors.Join(a.failure, err)
+	close(a.startupDone)
+	a.mu.Unlock()
+	if err != nil {
+		// 回收不使用已经取消的启动 context；调用者只限制观察时间，资源仍归原 owner。
+		return a.Shutdown(ctx)
+	}
+	return nil
+}
+
+// startPlan 业务作用：执行冻结启动计划并在每个可能失败的阶段之后复验启动资格。
+// 参数说明：
+// - ctx：可被关闭请求取消的总启动 context。
+// 返回：准备、启动或最终准入错误，不隐藏部分初始化责任。
+func (a *Application) startPlan(ctx context.Context) error {
+	for i, component := range a.plan {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		a.mu.Lock()
+		a.prepared = i + 1
+		a.mu.Unlock()
+		scope := a.directory.scope(component, a.gate)
+		err := phase(component.Name, "prepare", func() error {
+			if component.Prepare != nil {
+				return component.Prepare(ctx, scope)
+			}
+			return nil
+		})
+		scope.freeze()
+		if err != nil {
+			return err
+		}
+	}
+	for _, component := range a.plan {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := phase(component.Name, "start", func() error {
+			if component.Start != nil {
+				return component.Start(ctx)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// 所有可失败步骤完成后再发布业务资格；关闭若先到达，旧应用不能再次开放。
+	return a.gate.activate()
+}
+
+// Shutdown 业务作用：先撤销全局准入，再持续排干和关闭；多次调用可观察同一关闭责任。
+// 参数说明：
+// - ctx：本次等待的总期限，不为各组件重新创建预算。
+// 返回：全部关闭后的错误集合，或本次等待错误；超时不会提前关闭依赖。
+func (a *Application) Shutdown(ctx context.Context) error {
+	attempt := a.beginStop()
+	select {
+	case <-attempt:
+		return a.Snapshot().Err
+	case <-ctx.Done():
+		return errors.Join(ctx.Err(), a.Snapshot().Err)
+	}
+}
+
+// Fail 业务作用：关键后台 owner 失效时立即撤销业务准入并登记持续关闭责任。
+// 参数说明：
+// - cause：关键任务的确定失败原因；nil 不产生状态变化。
+// 返回：不等待自身任务退出，避免关键任务在报告失败时等待自己的排干。
+func (a *Application) Fail(cause error) {
+	if cause == nil {
+		return
+	}
+	a.mu.Lock()
+	a.failure = errors.Join(a.failure, cause)
+	a.mu.Unlock()
+	a.beginStop()
+}
+
+// beginStop 业务作用：线性化同一 owner 的停止请求，最多保留一个后台收尾过程。
+// 参数说明: 无。
+// 返回：本次真实收尾或保留失败责任后的通知，不创建逐等待者后台任务。
+func (a *Application) beginStop() <-chan struct{} {
+	a.gate.stop()
+	a.mu.Lock()
+	a.stopping = true
+	if !a.started {
+		a.started = true
+		close(a.startupDone)
+	}
+	if a.startCancel != nil {
+		a.startCancel()
+	}
+	if a.closed {
+		completed := make(chan struct{})
+		close(completed)
+		a.mu.Unlock()
+		return completed
+	}
+	if a.stopAttempt == nil {
+		a.stopAttempt = make(chan struct{})
+		go a.stopPlan(a.stopAttempt)
+	}
+	attempt := a.stopAttempt
+	a.mu.Unlock()
+	return attempt
+}
+
+// stopPlan 业务作用：保持资源 owner 直到真实排干，任何不确定排干错误均保留依赖。
+// 参数说明：
+// - attempt：本次关闭观察通道，完成后可对未排干的组件再次发起观察。
+// 返回：成功关闭或保留失败责任；不因外部等待者取消而放弃工作。
+func (a *Application) stopPlan(attempt chan struct{}) {
+	<-a.startupDone
+	a.mu.Lock()
+	var plan []Component
+	for _, component := range a.plan[:a.prepared] {
+		if !a.released[component.Name] {
+			plan = append(plan, component)
+		}
+	}
+	a.mu.Unlock()
+	var failures error
+	defer func() {
+		a.mu.Lock()
+		a.failure = errors.Join(a.failure, failures)
+		a.stopAttempt = nil
+		close(attempt)
+		a.mu.Unlock()
+	}()
+	for i := len(plan) - 1; i >= 0; i-- {
+		component := plan[i]
+		failures = errors.Join(failures, phase(component.Name, "stop admission", func() error {
+			if component.StopAdmission != nil {
+				component.StopAdmission()
+			}
+			return nil
+		}))
+	}
+	// 停止所有生产者之后再排干；任何失败都不授予关闭其依赖的资格。
+	if failures != nil {
+		return
+	}
+	for i := len(plan) - 1; i >= 0; i-- {
+		component := plan[i]
+		err := phase(component.Name, "drain", func() error {
+			if component.Drain != nil {
+				return component.Drain(context.Background())
+			}
+			return nil
+		})
+		if err != nil {
+			failures = errors.Join(failures, err)
+			return
+		}
+	}
+	for i := len(plan) - 1; i >= 0; i-- {
+		component := plan[i]
+		// 借用句柄可能仍在收尾，先撤销新借用并等已有借用结束，再关闭物理资源。
+		a.directory.retire(component.Name)
+		err := phase(component.Name, "close", func() error {
+			if component.Close != nil {
+				return component.Close()
+			}
+			return nil
+		})
+		if err != nil {
+			// 物理关闭失败不证明 owner 已退出，保留它及尚未关闭的依赖以便再次收尾。
+			failures = errors.Join(failures, err)
+			return
+		}
+		a.mu.Lock()
+		a.released[component.Name] = true
+		a.mu.Unlock()
+	}
+	a.mu.Lock()
+	a.closed = true
+	a.mu.Unlock()
+}
+
+// Snapshot 业务作用：公开应用是否可用以及尚未释放的依赖责任。
+// 参数说明: 无。
+// 返回：独立报告；Pending 非空时不能声称停机完成。
+func (a *Application) Snapshot() Report {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	report := Report{
+		Ready:  a.gate.Ready(),
+		Closed: a.closed,
+		Err:    a.failure,
+	}
+	for _, component := range a.plan[:a.prepared] {
+		if !a.released[component.Name] {
+			report.Pending = append(report.Pending, component.Name)
+		}
+	}
+	return report
+}
+
+// phase 业务作用：为生命周期失败保留组件和阶段身份，panic 不越过资源回收边界。
+// 参数说明：
+// - name：当前组件的稳定名称。
+// - stage：当前生命周期阶段。
+// - action：该阶段的同步动作。
+// 返回：带阶段上下文的错误；panic 文本不进入默认错误消息。
+func phase(name, stage string, action func() error) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = fmt.Errorf("napp: %s %s panicked", name, stage)
+		}
+	}()
+	if err = action(); err != nil {
+		return fmt.Errorf("napp: %s %s: %w", name, stage, err)
+	}
+	return nil
+}

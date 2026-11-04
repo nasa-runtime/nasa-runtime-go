@@ -1,0 +1,359 @@
+package nasched
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/robfig/cron/v3"
+	"nasa/napart"
+)
+
+// TaskSnapshot 是一个命名调度的本地触发和实际执行事实。
+type TaskSnapshot struct {
+	Name      string // 注册时固定的有限任务名。
+	Active    int    // 已受理但尚未真正结束的执行数。
+	Accepted  uint64 // 成功交给 Runner 的触发数。
+	Rejected  uint64 // 因容量、关闭或任务并发上限而跳过的触发数。
+	Completed uint64 // 已取得真实终态的执行数。
+	Failed    uint64 // Completed 中业务失败、取消或 panic 的执行数。
+}
+
+type managedTask struct {
+	key     string
+	run     func(context.Context) error
+	mode    string
+	initial time.Duration
+	period  time.Duration
+	cron    cron.Schedule
+	maximum int
+	stats   TaskSnapshot
+}
+
+// Scheduler 是可独立关闭的本地调度 owner；所有任务通过指定 Runner 受理。
+// 不提供持久化、分布式唯一执行或 RedisJob 的跨语言 cron 合同。
+type Scheduler struct {
+	mu         sync.Mutex
+	runner     *napart.Runner
+	maximum    int
+	capacity   int
+	active     int
+	tasks      []*managedTask
+	started    bool
+	stopped    bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	loops      sync.WaitGroup
+	executions sync.WaitGroup
+	done       chan struct{}
+}
+
+// NewScheduler 业务作用：创建有界注册表，不启动调度或接管外部 Runner 的关闭权。
+// 参数说明：
+// - runner：执行任务的独立 owner；应用内应绑定同一个共享准入。
+// - maximum：最多注册的任务数，范围 1..65536。
+// 返回：未启动的调度器；非法配置不启动后台任务。
+func NewScheduler(runner *napart.Runner, maximum int) (*Scheduler, error) {
+	if runner == nil || maximum < 1 || maximum > 65536 {
+		return nil, errors.New("nasched: invalid scheduler configuration")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Scheduler{
+		runner:   runner,
+		maximum:  maximum,
+		capacity: runner.Snapshot().Capacity,
+		ctx:      ctx,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+	}, nil
+}
+
+// Register 业务作用：在启动前冻结一项本地调度，所有表达式和时区提前校验。
+// 参数说明：
+// - name：本 owner 内唯一的非空名称。
+// - key：交给 Runner 的固定路由键，同分区仍串行。
+// - schedule：Cron、FixedRate、FixedDelay 或 OneShot 的值；不接受可变指针。
+// - task：接收本调度 owner 取消信号的业务正文。
+// 返回：成功登记；重名、超出容量、已经启动或配置非法时拒绝。
+// FixedRate 的零 MaxInFlight 使用 Runner 总容量；Cron 的单任务并发上限为一。
+func (s *Scheduler) Register(name, key string, schedule Schedule, task func(context.Context) error) error {
+	if name == "" || schedule == nil || task == nil {
+		return errors.New("nasched: invalid task")
+	}
+	compiled, err := compileManaged(schedule, s.runner.Snapshot().Capacity)
+	if err != nil {
+		return err
+	}
+	compiled.key = key
+	compiled.run = task
+	compiled.stats.Name = name
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started || s.stopped {
+		return errors.New("nasched: registration closed")
+	}
+	if len(s.tasks) == s.maximum {
+		return errors.New("nasched: registration capacity exhausted")
+	}
+	for _, existing := range s.tasks {
+		if existing.stats.Name == name {
+			return fmt.Errorf("nasched: duplicate task %q", name)
+		}
+	}
+	s.tasks = append(s.tasks, compiled)
+	return nil
+}
+
+// compileManaged 业务作用：把可变配置值转为不可变的本地触发计划。
+// 参数说明：
+// - schedule：四种受支持的值形式。
+// - capacity：执行域提供的全局硬容量。
+// 返回：已校验计划；cron 仅接受六字段，禁用表达式不触发任务。
+func compileManaged(schedule Schedule, capacity int) (*managedTask, error) {
+	task := &managedTask{maximum: 1}
+	switch value := schedule.(type) {
+	case Cron:
+		if err := value.validate(); err != nil {
+			return nil, err
+		}
+		if value.Expr == "-" {
+			task.mode = "disabled"
+			return task, nil
+		}
+		// 时区只由 Zone 冻结，拒绝表达式内的第二来源，避免静默覆盖配置。
+		if len(strings.Fields(value.Expr)) != 6 {
+			return nil, errors.New("nasched: six-field cron without timezone prefix required")
+		}
+		location, err := loadLocation(value.Zone)
+		if err != nil {
+			return nil, err
+		}
+		parser := cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
+		parsed, err := parser.Parse(value.Expr)
+		if err != nil {
+			return nil, err
+		}
+		spec, ok := parsed.(*cron.SpecSchedule)
+		if !ok {
+			return nil, errors.New("nasched: six-field cron required")
+		}
+		spec.Location = location
+		task.mode = "cron"
+		task.cron = spec
+	case FixedRate:
+		if err := value.validate(); err != nil {
+			return nil, err
+		}
+		task.mode = "rate"
+		task.initial = value.InitialDelay
+		task.period = value.Period
+		task.maximum = value.MaxInFlight
+		if task.maximum == 0 {
+			task.maximum = capacity
+		}
+	case FixedDelay:
+		if err := value.validate(); err != nil {
+			return nil, err
+		}
+		task.mode = "delay"
+		task.initial = value.InitialDelay
+		task.period = value.Delay
+	case OneShot:
+		if err := value.validate(); err != nil {
+			return nil, err
+		}
+		task.mode = "once"
+		task.initial = value.Delay
+	default:
+		return nil, errors.New("nasched: schedule must be an immutable value")
+	}
+	return task, nil
+}
+
+// Start 业务作用：冻结注册表并启动等待开放的触发循环。
+// 参数说明：
+// - activation：应用共享开放通知；nil 表示独立运行并立即开始计时。
+// 返回：成功启动；重复启动或已经关闭时拒绝，不重复创建循环。
+func (s *Scheduler) Start(activation <-chan struct{}) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started || s.stopped {
+		return errors.New("nasched: scheduler already started or stopped")
+	}
+	s.started = true
+	s.loops.Add(len(s.tasks))
+	for _, task := range s.tasks {
+		go s.runManaged(task, activation)
+	}
+	go func() {
+		// 触发循环全部退出之后才等待执行，防止等待归零后又登记新的已受理任务。
+		s.loops.Wait()
+		s.executions.Wait()
+		close(s.done)
+	}()
+	return nil
+}
+
+// runManaged 业务作用：按固定触发计划提交任务，错过的周期不无限追赶。
+// 参数说明：
+// - task：冻结的命名计划。
+// - activation：成功开放通知，失败启动时由本 owner 的取消信号解除等待。
+// 返回：一次性触发结束或调度停止；仍在运行的正文由 executions 保留责任。
+func (s *Scheduler) runManaged(task *managedTask, activation <-chan struct{}) {
+	defer s.loops.Done()
+	if activation != nil {
+		select {
+		case <-activation:
+		case <-s.ctx.Done():
+			return
+		}
+	}
+	if task.mode == "disabled" {
+		return
+	}
+	next := time.Now().Add(task.initial)
+	if task.mode == "cron" {
+		next = task.cron.Next(time.Now())
+	}
+	for !next.IsZero() {
+		if !s.waitUntil(next) {
+			return
+		}
+		receipt := s.fireManaged(task)
+		switch task.mode {
+		case "once":
+			return
+		case "delay":
+			if receipt != nil {
+				select {
+				case <-receipt.Done():
+				case <-s.ctx.Done():
+					return
+				}
+			}
+			// 固定延迟锚定真实执行结束；拒绝的触发从本次拒绝后退避一个间隔。
+			next = time.Now().Add(task.period)
+		case "rate":
+			next = next.Add(task.period)
+			if now := time.Now(); !next.After(now) {
+				elapsed := now.Sub(next)
+				next = next.Add((elapsed / task.period) * task.period).Add(task.period)
+			}
+		case "cron":
+			next = task.cron.Next(time.Now())
+		}
+	}
+}
+
+// waitUntil 业务作用：在同一 owner 取消信号下等待触发，不在停机后发出新任务。
+// 参数说明：
+// - deadline：已经确定的下一触发时刻。
+// 返回：到时为 true，停止为 false。
+func (s *Scheduler) waitUntil(deadline time.Time) bool {
+	if s.ctx.Err() != nil {
+		return false
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return s.ctx.Err() == nil
+	case <-s.ctx.Done():
+		return false
+	}
+}
+
+// fireManaged 业务作用：在停止门禁与任务并发上限内受理一次触发并保留真实结果责任。
+// 参数说明：
+// - task：当前触发的冻结任务。
+// 返回：成功受理凭据；拒绝只增加有限统计，不重试或创建额外执行 goroutine。
+func (s *Scheduler) fireManaged(task *managedTask) *napart.Submission {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 结果观察也占用容量，防止正文快速结束而尚未收尾的观察任务持续累积。
+	if s.stopped || s.active >= s.capacity || task.stats.Active >= task.maximum {
+		task.stats.Rejected++
+		return nil
+	}
+	receipt, err := s.runner.TrySubmit(s.ctx, task.key, task.run)
+	if err != nil {
+		task.stats.Rejected++
+		return nil
+	}
+	task.stats.Active++
+	s.active++
+	task.stats.Accepted++
+	s.executions.Add(1)
+	go func() {
+		defer s.executions.Done()
+		outcome, _ := receipt.Wait(context.Background())
+		s.mu.Lock()
+		task.stats.Active--
+		s.active--
+		task.stats.Completed++
+		if outcome.Err != nil {
+			task.stats.Failed++
+		}
+		s.mu.Unlock()
+	}()
+	return receipt
+}
+
+// StopAdmission 业务作用：停止触发并请求已受理正文协作取消，不提前归还执行额度。
+// 参数说明: 无。
+// 返回：无返回值；重复调用安全，未启动的 owner 也可关闭。
+func (s *Scheduler) StopAdmission() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return
+	}
+	s.stopped = true
+	s.cancel()
+	if !s.started {
+		close(s.done)
+	}
+}
+
+// Wait 业务作用：同时等待触发循环和全部已受理正文真实结束。
+// 参数说明：
+// - ctx：本次等待期限；应先 StopAdmission。
+// 返回：真实退出或观察取消，不关闭外部 Runner。
+func (s *Scheduler) Wait(ctx context.Context) error {
+	select {
+	case <-s.done:
+		return nil
+	default:
+	}
+	select {
+	case <-s.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Shutdown 业务作用：停止并等待本调度 owner 的全部执行责任。
+// 参数说明：
+// - ctx：调用方的统一等待期限。
+// 返回：完成或等待错误；调用方可再次观察同一 owner。
+func (s *Scheduler) Shutdown(ctx context.Context) error {
+	s.StopAdmission()
+	return s.Wait(ctx)
+}
+
+// Snapshot 业务作用：提供有限注册任务集合的实际执行与拒绝计数。
+// 参数说明: 无。
+// 返回：独立快照，不含正文、依赖资源或业务 key。
+func (s *Scheduler) Snapshot() []TaskSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := make([]TaskSnapshot, len(s.tasks))
+	for i, task := range s.tasks {
+		result[i] = task.stats
+	}
+	return result
+}

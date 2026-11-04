@@ -1,0 +1,536 @@
+// Package hystrix 提供并发隔离、调用超时与滚动指标，不提供断路器状态机。
+// 调用者超时不终止正文；执行额度持续保留到正文真实退出。
+package hystrix
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// 命令目录用于指标流观察，不授予请求执行或外部资源关闭权限。
+var (
+	registryMu sync.Mutex
+	registry   []*Command
+)
+
+// registerCommand 业务作用：将命令加入有限业务路由对应的指标目录。
+// 参数说明：
+// - c：需要被指标流观察的命令。
+// 返回：目录开始包含该命令，不执行请求正文。
+func registerCommand(c *Command) {
+	registryMu.Lock()
+	registry = append(registry, c)
+	registryMu.Unlock()
+}
+
+// snapshotRegistry 业务作用：复制命令引用后释放目录锁，避免观测 I/O 占用注册门禁。
+// 参数说明: 无。
+// 返回：当前命令引用的独立切片。
+func snapshotRegistry() []*Command {
+	registryMu.Lock()
+	out := make([]*Command, len(registry))
+	copy(out, registry)
+	registryMu.Unlock()
+	return out
+}
+
+// Options 配置单个命令的执行容量和响应等待策略。
+type Options struct {
+	Name  string // 固定命令名；用于日志和 Dashboard，调用方应保证业务含义稳定。
+	Group string // 归类名（command group / threadPool 名）；空则默认 "default"
+
+	// MaxConcurrent —— 并发上限（信号量许可数）。
+	//   0 / 未设 = 不限并发（不建信号量、永不 429），用于"只看监控"。n>0 = bulkhead 容量 n。
+	MaxConcurrent int
+
+	// Timeout —— 单请求超时。0 / 未设 = 不限时（跳过超时包裹、永不 504）。
+	Timeout time.Duration
+
+	// TPS 为指标计数权重；0 不计入总 TPS，正值按该权重累计。
+	TPS uint64
+
+	// RejectBody —— 自定义限流返回：bulkhead 满时返回这段 body（以 HTTP 200 发出）。
+	//   空 = 用默认 429 壳。注意这是"返回自定义 body"，不是 fallback 调备用逻辑。
+	RejectBody string
+	// TimeoutBody —— 自定义超时返回：超时时返回这段 body（以 HTTP 200 发出）。空 = 用默认 504 壳。
+	TimeoutBody string
+}
+
+// Command 是多个调用者共享的执行隔离域和指标来源。
+type Command struct {
+	name  string // Dashboard 圈标题
+	group string // 归类名（圈按 group 分组）
+
+	// bulkhead 信号量本体：用带缓冲 channel 模拟（容量 = maxConcurrent）。
+	//   nil = 不限并发（不建信号量）；非 nil = 容量 n 的信号量。
+	//   非阻塞获取：select{ case sem<-struct{}{}: ... default: 拒绝 }——满了立即 Rejected，钉死队列长度 0，不排队。
+	sem           chan struct{}
+	maxConcurrent int // 并发上限原始值（0=不限），用于 Dashboard 展示 / 拒绝消息
+
+	timeout time.Duration // 单请求超时（0=不限时）
+
+	concurrent           atomic.Int64 // 当前并发(gauge)：进入 +1、离开 -1
+	rollingMaxConcurrent atomic.Int64 // 观察到的并发峰值（Go 无 fetch_max，用 CAS 循环抬高，见 updateMaxConcurrent）
+
+	stats *rolling // 滚动窗口统计（成功/失败/超时/拒绝 + 延迟）
+
+	// tpsWeight 是本命令对总 TPS 的计数权重，零值不计入。
+	tpsWeight uint64
+
+	// path —— CostTime 定时日志用的真实接口路由（如 "/spot/kline"）。空则日志回退用 name。
+	path string
+
+	// rejectBody/timeoutBody —— 自定义限流/超时返回 body（空 = 用默认壳）。
+	rejectBody  string
+	timeoutBody string
+
+	stopTicker chan struct{} // 停止该命令的周期延迟日志。
+	stopOnce   sync.Once     // 多个关闭调用者共享一次通知。
+	pathMu     sync.RWMutex  // 路由展示值可与周期日志并发更新。
+}
+
+// NewCommand 业务作用：创建共享隔离域并启动该命令的周期延迟日志。
+// 参数说明：
+// - opts：命令名、并发容量、超时和响应配置；非正容量表示不限制并发。
+// 返回：可复用命令；构造后应由应用管理 Stop，零值 Command 不可用。
+func NewCommand(opts Options) *Command {
+	group := opts.Group
+	if group == "" {
+		group = "default"
+	}
+	c := &Command{
+		name:          opts.Name,
+		group:         group,
+		maxConcurrent: opts.MaxConcurrent,
+		timeout:       opts.Timeout,
+		stats:         newRolling(),
+		tpsWeight:     opts.TPS,
+		path:          opts.Name, // 默认用 name；可由调用方后续覆盖
+		rejectBody:    opts.RejectBody,
+		timeoutBody:   opts.TimeoutBody,
+		stopTicker:    make(chan struct{}),
+	}
+	// 有上限才建信号量(容量=上限)；不限并发(0)则不建，Run 里直接放行。
+	if opts.MaxConcurrent > 0 {
+		c.sem = make(chan struct{}, opts.MaxConcurrent)
+	}
+	// 自动注册到全局表：SSE 端点据此遍历上报。
+	registerCommand(c)
+	// 每个命令从创建时刻计时，避免集中启动的日志观察共用一把执行锁。
+	c.startCostTimeLogger()
+	return c
+}
+
+// SetPath 业务作用：设置延迟日志展示的业务路由，不改变命令身份。
+// 参数说明：
+// - path：展示路由；空值回退到命令名。
+// 返回：后续日志使用新路由，可与日志读取并发。
+func (c *Command) SetPath(path string) {
+	c.pathMu.Lock()
+	c.path = path
+	c.pathMu.Unlock()
+}
+
+// Stop 业务作用：通知本命令的周期延迟日志停止。
+// 参数说明: 无。
+// 返回：可并发重复调用；不关闭业务准入，也不代替业务执行的排干。
+func (c *Command) Stop() {
+	c.stopOnce.Do(func() {
+		close(c.stopTicker)
+	})
+}
+
+// updateMaxConcurrent 业务作用：记录真实执行并发的历史峰值。
+// 参数说明：
+// - cur：当前已取得额度的实际执行数。
+// 返回：只提高峰值，不因观察竞争丢失较大值。
+func (c *Command) updateMaxConcurrent(cur int64) {
+	for {
+		old := c.rollingMaxConcurrent.Load()
+		if cur <= old {
+			return
+		}
+		if c.rollingMaxConcurrent.CompareAndSwap(old, cur) {
+			return
+		}
+	}
+}
+
+// PanicError 表示业务函数异常退出，不在默认文字中泄漏 panic 材料。
+type PanicError struct {
+	Value any // 由有权观察该业务的调用方读取的原始 panic 值。
+}
+
+// Error 业务作用：提供稳定且不包含业务正文的异常分类。
+// 参数说明: 无。
+// 返回：任务异常退出的文字。
+func (e *PanicError) Error() string {
+	return "hystrix: task panicked"
+}
+
+// acquire 业务作用：在启动实际执行之前取得并发额度，满载立即拒绝。
+// 参数说明: 无。
+// 返回：成功后必须由真实执行者调用 release；拒绝时不增加实际并发。
+func (c *Command) acquire() error {
+	if c.sem != nil {
+		select {
+		case c.sem <- struct{}{}:
+		default:
+			c.stats.record(outRejected, 0)
+			return ErrRejected
+		}
+	}
+	c.updateMaxConcurrent(c.concurrent.Add(1))
+	return nil
+}
+
+// release 业务作用：在正文真实退出后归还一次执行额度。
+// 参数说明: 无。
+// 返回：实际并发减少，允许后续工作受理。
+func (c *Command) release() {
+	c.concurrent.Add(-1)
+	if c.sem != nil {
+		<-c.sem
+	}
+}
+
+// invoke 业务作用：将正文 panic 变为可观察失败，保持执行收尾。
+// 参数说明：
+// - ctx：正文的协作取消和期限。
+// - fn：本次独占执行的业务函数。
+// 返回：业务结果或 PanicError，不把异常记为成功。
+func invoke(ctx context.Context, fn func(context.Context) error) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			err = &PanicError{Value: value}
+		}
+	}()
+	return fn(ctx)
+}
+
+// Run 业务作用：执行一次有并发上限和可选等待期限的业务，并统计调用结果。
+// 参数说明：
+// - ctx：调用取消与原始期限，由正文继续传递给下游。
+// - fn：实际业务函数，不得把未受管后台工作当作正文完成。
+// 返回：业务错误、PanicError、ErrRejected 或等待超时；超时不证明正文已经退出或效果未发生。
+func (c *Command) Run(ctx context.Context, fn func(context.Context) error) error {
+	if ctx == nil || fn == nil {
+		return errors.New("hystrix: nil context or task")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.acquire(); err != nil {
+		return err
+	}
+	start := time.Now()
+	if c.timeout <= 0 {
+		defer c.release()
+		err := invoke(ctx, fn)
+		c.recordResult(err, time.Since(start))
+		return err
+	}
+	tctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		err := errors.New("hystrix: task exited without returning")
+		defer func() {
+			// 容量由执行者持有，外层取消等待不能提前放行下一笔副作用。
+			c.release()
+			done <- err
+			var panicErr *PanicError
+			if tctx.Err() != nil && errors.As(err, &panicErr) {
+				slog.Error("command panicked after cancellation", "command", c.name)
+			}
+		}()
+		err = invoke(tctx, fn)
+	}()
+	select {
+	case err := <-done:
+		c.recordResult(err, time.Since(start))
+		return err
+	case <-tctx.Done():
+		c.stats.record(outTimeout, uint64(time.Since(start).Milliseconds()))
+		return tctx.Err()
+	}
+}
+
+// recordResult 业务作用：按通用调用的业务结果记录一次终态指标。
+// 参数说明：
+// - err：业务返回的失败或超时；nil 表示成功。
+// - latency：本次调用观察到的耗时。
+// 返回：更新滚动窗口，不改变实际执行额度。
+func (c *Command) recordResult(err error, latency time.Duration) {
+	ms := uint64(latency.Milliseconds())
+	if errors.Is(err, context.DeadlineExceeded) {
+		c.stats.record(outTimeout, ms)
+	} else if err != nil {
+		c.stats.record(outFailure, ms)
+	} else {
+		c.stats.record(outSuccess, ms)
+	}
+}
+
+// runHTTP 业务作用：隔离 HTTP 正文执行并保证只有当前响应路径写入原始 writer。
+// 参数说明：
+// - w：当前请求的真实响应目标。
+// - r：请求及原始期限。
+// - next：实际业务 handler；限时模式不支持流式输出。
+// 返回：完成或发出拒绝/超时响应；后台正文仍运行时继续持有并发额度。
+func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	if err := r.Context().Err(); err != nil {
+		c.writeTimeout(w)
+		return
+	}
+	if err := c.acquire(); err != nil {
+		c.writeRejected(w)
+		return
+	}
+	start := time.Now()
+	if c.timeout <= 0 {
+		defer c.release()
+		sw := &statusRecorder{
+			ResponseWriter: w,
+			status:         http.StatusOK,
+		}
+		next.ServeHTTP(sw, r)
+		c.recordHTTP(sw.status, time.Since(start))
+		return
+	}
+	tctx, cancel := context.WithTimeout(r.Context(), c.timeout)
+	defer cancel()
+	tw := &timeoutWriter{h: make(http.Header)}
+	done := make(chan struct{})
+	panicCh := make(chan any, 1)
+	go func() {
+		returned := false
+		defer func() {
+			value := recover()
+			// 真实 handler 退出之后才归还额度，响应超时路径不拥有释放权。
+			c.release()
+			if !returned {
+				if value == nil {
+					value = errors.New("hystrix: handler exited without returning")
+				}
+				panicCh <- value
+				if tctx.Err() != nil {
+					slog.Error("HTTP handler panicked after cancellation", "command", c.name)
+				}
+				return
+			}
+			close(done)
+		}()
+		next.ServeHTTP(tw, r.WithContext(tctx))
+		returned = true
+	}()
+	select {
+	case value := <-panicCh:
+		c.recordHTTP(http.StatusInternalServerError, time.Since(start))
+		panic(value)
+	case <-done:
+		tw.flushTo(w)
+		c.recordHTTP(tw.statusCode(), time.Since(start))
+	case <-tctx.Done():
+		// 关闭缓冲输出资格，只有本路径发送超时响应；正文仍由执行 goroutine 收尾。
+		tw.markTimedOut()
+		c.stats.record(outTimeout, uint64(time.Since(start).Milliseconds()))
+		c.writeTimeout(w)
+	}
+}
+
+// recordHTTP 业务作用：根据已完成 HTTP 响应分类调用结果。
+// 参数说明：
+// - status：业务响应状态码；5xx 归为失败。
+// - latency：调用观察耗时。
+// 返回：更新一次成功或失败样本，不代表外部事务提交。
+func (c *Command) recordHTTP(status int, latency time.Duration) {
+	ms := uint64(latency.Milliseconds())
+	if status >= 500 {
+		c.stats.record(outFailure, ms)
+	} else {
+		c.stats.record(outSuccess, ms)
+	}
+}
+
+// Middleware 业务作用：为共享路由建立一个隔离命令并包装 HTTP handler。
+// 参数说明：
+// - opts：该隔离域的名称、并发上限及响应期限。
+// 返回：中间件；限时模式缓冲响应，不支持流式端点。
+func Middleware(opts Options) func(http.Handler) http.Handler {
+	cmd := NewCommand(opts)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cmd.runHTTP(w, r, next)
+		})
+	}
+}
+
+// ── 拒绝/超时响应 ──
+
+// writeRejected 业务作用：向未取得执行额度的请求发送拒绝结果。
+// 参数说明：
+// - w：当前唯一响应写入目标。
+// 返回：默认写入 429；配置自定义正文时使用 200，业务正文未执行。
+func (c *Command) writeRejected(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if c.rejectBody != "" {
+		// 自定义返回：HTTP 200 + 用户 body（对齐统一响应风格，业务码放 body 里，前端不因 4xx/5xx 抛错）。
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(c.rejectBody))
+		return
+	}
+	// 默认 429 壳：{code, message, data}
+	w.WriteHeader(http.StatusTooManyRequests)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"code":    429,
+		"message": "[" + c.name + "] bulkhead full, rejected, try again later",
+		"data":    nil,
+	})
+}
+
+// writeTimeout 业务作用：结束当前请求的响应等待，不宣称后台正文已停止。
+// 参数说明：
+// - w：当前唯一响应写入目标。
+// 返回：默认写入 504；自定义正文使用 200，实际执行仍独立收尾。
+func (c *Command) writeTimeout(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if c.timeoutBody != "" {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(c.timeoutBody))
+		return
+	}
+	w.WriteHeader(http.StatusGatewayTimeout)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"code":    504,
+		"message": "[" + c.name + "] execution timed out",
+		"data":    nil,
+	})
+}
+
+// statusRecorder 在不限时路径中记录首次响应状态。
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+// WriteHeader 业务作用：记录首次响应状态并向真实 writer 发送。
+// 参数说明：
+// - code：HTTP 状态码。
+// 返回：首次状态用于指标；响应写入语义由底层 writer 决定。
+func (s *statusRecorder) WriteHeader(code int) {
+	if !s.wroteHeader {
+		s.status = code
+		s.wroteHeader = true
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+// Write 业务作用：转交不限时路径的响应正文并记录隐式成功状态。
+// 参数说明：
+// - b：同步写入的正文。
+// 返回：底层实际写入字节数与错误。
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	if !s.wroteHeader {
+		s.wroteHeader = true
+	}
+	return s.ResponseWriter.Write(b)
+}
+
+// timeoutWriter 将限时正文与真实响应隔离，超时后拒绝迟到写入。
+type timeoutWriter struct {
+	h http.Header // handler 看到的 header（独立于真实 w，避免与超时路径并发改 w.Header()）
+
+	mu          sync.Mutex
+	wbuf        bytes.Buffer
+	code        int
+	wroteHeader bool
+	timedOut    bool
+}
+
+// Header 业务作用：提供 handler 独占的缓冲 header，不暴露真实响应对象。
+// 参数说明: 无。
+// 返回：当前缓冲 header；正文不得并发修改同一个 header map。
+func (tw *timeoutWriter) Header() http.Header {
+	return tw.h
+}
+
+// WriteHeader 业务作用：在超时前固定缓冲响应的首次状态。
+// 参数说明：
+// - code：HTTP 状态码。
+// 返回：超时或已经写入状态时忽略，不接触真实 writer。
+func (tw *timeoutWriter) WriteHeader(code int) {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	if tw.timedOut || tw.wroteHeader {
+		return
+	}
+	tw.wroteHeader = true
+	tw.code = code
+}
+
+// Write 业务作用：在仍有响应资格时缓冲正文。
+// 参数说明：
+// - b：当前 handler 生成的正文片段。
+// 返回：缓冲字节数；超时后返回 ErrHandlerTimeout。
+func (tw *timeoutWriter) Write(b []byte) (int, error) {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	if tw.timedOut {
+		// 超时后 handler 的写入只进黑洞，绝不碰真实 w（与 stdlib 一致，返回 ErrHandlerTimeout）。
+		return 0, http.ErrHandlerTimeout
+	}
+	if !tw.wroteHeader {
+		tw.wroteHeader = true
+		tw.code = http.StatusOK
+	}
+	return tw.wbuf.Write(b)
+}
+
+// markTimedOut 业务作用：撤销缓冲响应写入资格，使迟到正文不能污染已发送响应。
+// 参数说明: 无。
+// 返回：后续 Write 返回 ErrHandlerTimeout，不接触真实 writer。
+func (tw *timeoutWriter) markTimedOut() {
+	tw.mu.Lock()
+	tw.timedOut = true
+	tw.mu.Unlock()
+}
+
+// statusCode 业务作用：读取已完成 handler 的响应状态以归类指标。
+// 参数说明: 无。
+// 返回：未显式写入状态时为 200。
+func (tw *timeoutWriter) statusCode() int {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	if tw.code == 0 {
+		return http.StatusOK
+	}
+	return tw.code
+}
+
+// flushTo 业务作用：在 handler 已结束后发布其完整缓冲响应。
+// 参数说明：
+// - w：由当前响应路径独占的真实 writer。
+// 返回：写入 header、状态与正文；不与超时响应路径并行调用。
+func (tw *timeoutWriter) flushTo(w http.ResponseWriter) {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	dst := w.Header()
+	for k, vv := range tw.h {
+		dst[k] = vv
+	}
+	code := tw.code
+	if code == 0 {
+		code = http.StatusOK
+	}
+	w.WriteHeader(code)
+	_, _ = w.Write(tw.wbuf.Bytes())
+}

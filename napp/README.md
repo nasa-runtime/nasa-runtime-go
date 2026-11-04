@@ -1,0 +1,55 @@
+# 应用生命周期与受管本地任务
+
+`napp` 让应用在所有必要组件准备完成后统一开放业务，并让执行责任真正结束后再关闭依赖。与 `nabudget`、`napart.Runner` 和 `nasched.Scheduler` 组合，可构建有界排队、可观察结果和可重复等待关闭的本地任务链。
+
+通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
+
+## 应用阶段
+
+`New` 复制并冻结组件计划，拒绝重复名称、缺失依赖及依赖环，不执行外部 I/O。每个 `Application` 只启动一次；再次运行需要创建新的应用实例。
+
+1. 按依赖顺序执行全部 `Prepare`，取得资源并完成初始化校验。
+2. 执行全部 `Start`。可以启动控制循环，但业务执行必须经过同一个 `Gate`；调度循环等待 `Gate.Activation()`。
+3. 全部成功后一次性开放 `Gate`。任何启动失败都会保持业务关闭，逆序回收已经进入 Prepare 的组件，包括部分初始化失败的组件。
+4. 关闭时首先撤销共享 Gate，再逆序调用全部 `StopAdmission`、全部 `Drain`，最后按反向依赖顺序调用 `Close`。
+
+`Prepare`/`Start` 使用总启动 context，它会在启动返回时取消，不能作为后台工作永久 context。`StopAdmission` 必须短暂且非阻塞。`Drain` 只有在真实工作结束后才能返回 nil；后台收尾独立于等待者期限，`Shutdown(ctx)` 的 ctx 限制本次观察。正文不响应取消时，报告保留 Pending，依赖不会提前关闭。
+
+生命周期回调必须正常返回，不能调用 `runtime.Goexit`；panic 转为阶段错误。关闭回调应可重复执行，以收敛部分关闭后的失败。`Drain` 或 `Close` 返回错误时保留尚未关闭的依赖，再次 `Shutdown` 可重试收尾；已经确认关闭的组件不会再次 Close。历史失败继续保留在 Report.Err，即使后续收尾完成，也不会被成功结果擦掉。
+
+关键后台任务使用 `Application.Fail(err)` 撤销业务资格并触发收尾；它不等待自身退出，避免报告失败的任务等待自己。普通下游业务失败不应直接等同于应用关键 owner 失效。
+
+## 命名资源
+
+资源通过 `Provide[T](scope, name, value)` 在 Prepare 中登记，消费者通过 `Lookup[T](scope, owner, name)` 取得固定句柄。只能访问自身或显式声明的直接依赖，缺失及类型不符都会拒绝，不回退到其它同名资源。登记与查找必须使用同一个 `T`，不能将登记的小接口扩大为带 Close 的具体类型；`T` 应选择只包含业务方法的小接口，关闭权限保留给资源组件。
+
+`Handle.Use(ctx, action)` 在整个同步回调期间保留资源责任。组件真实排干后，框架撤销新借用、等待已有 Use 结束，再调用 Close。旧句柄不会指向新一代同名资源，退役后稳定返回 `ErrClosed`。
+
+资源句柄不授予业务准入；新任务仍通过 Gate，已受理任务可以在排干期间继续使用依赖。回调不得保存原始 client、启动未接管的后台借用或自行 Close；Go 类型系统不能阻止调用方主动泄漏回调参数。
+
+## 执行、调度与容量
+
+`nabudget.New(capacity)` 建立正的固定容量，`TryAcquire` 满载立即拒绝。许可在真实工作结束后 Release，值副本共享一次释放状态。Close 仅停止新许可，Wait 可以在取消后重新调用。
+
+`nabudget.NewRequest(parent, total)` 冻结请求的总 deadline。`Child` 只能缩短期限，继承父取消，取消子预算不取消父预算；`OperationTimeout` 取局部上限和总剩余时间的较小值。排队、重试、退避、网络和响应正文应传递同一个预算 Context；这些接口不承诺强制终止忽略 context 的驱动或函数。
+
+`napart.NewRunner` 创建固定 worker 和总容量。`TrySubmit` 将排队与运行合计计费，同分区按成功受理顺序串行；不同 key 可能落到同一分区。没有内部等待提交队列。`Submission.Wait` 的 context 只影响观察，`Outcome.Err` 才是业务结果。排队时取消的任务在出队时形成未执行终态，容量在此之前仍保留。任务 panic 形成可观察失败；worker 非正常退出会停止新受理，并明确结束无人执行的队列责任。
+
+`nasched.NewScheduler` 接受一个外部 Runner 和有限的任务注册容量。它不关闭 Runner；应用依赖顺序应为资源、Runner、Scheduler。注册完成后不可修改计划：
+
+| 调度 | 首次与后续触发 | 过载处理 |
+| --- | --- | --- |
+| OneShot | 开放后等待 Delay，仅触发一次 | 拒绝记账，不自动重试 |
+| FixedRate | 开放后等待 InitialDelay，之后按固定周期推进 | 跳过错过的周期；受 MaxInFlight 和 Runner 总容量约束，零 MaxInFlight 仍受总容量约束 |
+| FixedDelay | 开放后等待 InitialDelay，真实完成后再等 Delay | 不重叠；受理被拒后等待一个 Delay 再尝试 |
+| Cron | 按指定时区的六字段表达式计算下一时刻；空时区为 UTC，`-` 禁用 | 单任务最多一个已受理执行，拒绝和错过的触发不补跑 |
+
+受管 Register 接受调度结构体的值形式，拒绝可变指针。Cron 表达式不接受内嵌时区前缀，时区统一由 Zone 指定。每个 Scheduler 的已受理执行与尚未收尾的结果观察合计不超过 Runner 总容量；这不增加共享 Runner 的执行容量。任务停止会收到协作取消，但不响应取消的正文仍保留 Runner 容量。`Snapshot` 提供有限任务集合的 Accepted、Rejected、Active、Completed、Failed；这些是进程内事实，不是持久账本。
+
+旧 `napart.Executor` 与包级 `nasched.Register/Start` 继续保留原接口。需要上述生命周期和受理凭据时使用实例化入口，不应从旧入口的同名能力推导这些保证。
+
+## 能力边界
+
+这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga、跨数据源事务或运行中配置重载。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
+
+`hystrix` 的通用与 HTTP 限时路径在正文真实退出后才归还并发额度。超时响应不证明外部效果未发生；它没有完整应用 owner 或断路器状态机。没有业务超时时，同步执行仍依赖正文响应传入 context。限时 HTTP 路径缓冲响应，不适用于流式输出，输出大小还需由业务入口限制。

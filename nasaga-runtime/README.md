@@ -1,6 +1,6 @@
 # Saga 接入协议
 
-`nasaga_runtime` 提供 Saga HTTP 出站 HMAC 认证和保留原始业务字节的 Payload 编解码。协调、持久状态和流程推进由 Saga 服务负责；本包当前不发送 HTTP 请求，也不提供参与端或协调服务器。
+`nasaga_runtime` 提供 Saga HTTP 出站 HMAC 认证、原始 Payload 编解码、不可变启动意图和严格创建收据校验。协调、持久状态和流程推进由 Saga 服务负责；本包当前不发送 HTTP 请求，也不提供参与端或协调服务器。
 
 ## HTTP 签名
 
@@ -32,4 +32,32 @@ nasaga-http-v2\n{producer}\n{actual_path}\n{timestamp_ms}\n{nonce}\n{raw_body}
 
 JSON 文档必须是严格 UTF-8，字符串不允许孤立 surrogate，数值必须可由有限数值表示，最多 127 层对象或数组。业务 JSON 的空白、字段顺序、大整数文本和重复键原样保留；协议外壳的字段唯一性不机械扩展为任意业务 JSON 的新规则。`Body()` 返回副本，默认格式化隐藏正文和 schema。
 
-正文编码正确不表示 schema 已获定义授权，也不代表 request digest 或创建收据已经得到校验。持久消息、流程定义和接入调用还须按各自合同验证身份及成功事实。
+正文编码正确不表示 schema 已获定义授权。持久消息、流程定义和接入调用还须按各自合同验证身份及成功事实。
+
+## 启动意图与创建收据
+
+`NewStartIntent(request, maximum)` 校验并冻结 `POST /instances` 的最终正文。maximum 限制整个 HTTP 正文的字节数。TenantID、SagaID、BusinessKey 为 1..256 字节的 UTF-8 文本，不含首尾空白或控制字符；Workflow 使用 1..128 字节结构名称。TriggerID 使用相同文本约束，上限 190 字节。DefinitionVersion 为非零 uint32；ExpectedDefinitionDigest 可省略，提供时必须是 64 位小写 hex。
+
+DeadlineAtMillis 使用 `Optional[int64]`，`Present: true` 区分有效的 epoch 零值和未配置期限，允许完整 int64 毫秒范围。该期限属于 Saga 实例业务合同，不是单次 HTTP 超时。Traceparent 可省略，提供时必须为合法 W3C v00，trace/span 身份不能全零。
+
+Input 与 Payload 互斥。Input 接受旧 JSON 入口，并在最终 wire 正文中保留原始文本；服务端仍会按 JSON 值解释它，JSON null 表示没有旧输入。需要保持字节身份时使用 Payload，其中 `application/json` 的 `null` 字节正文仍是实际 Payload。只有完整外层文档也满足深度与数值限制，意图才能构造成功。
+
+```go
+intent, err := nasaga_runtime.NewStartIntent(nasaga_runtime.StartRequest{
+    TenantID:          "tenant-a",
+    SagaID:            "order-42",
+    Workflow:          "order.create",
+    DefinitionVersion: 1,
+    BusinessKey:       "order-42",
+    TriggerID:         "create-order-42",
+    Payload:           &payload,
+}, 2 << 20)
+```
+
+`Body()` 返回独立副本，`BodySHA256()` 是该正文的完整性摘要。重试必须使用同一意图正文、身份及业务期限，为每次 HTTP 尝试生成新签名。BodySHA256 不等于服务端 `request_digest`；后者还绑定服务端定义、首步和业务语义，客户端不在缺少权威定义信息时自行替代。
+
+取得受信服务的 HTTP 200 后，通过 `intent.VerifyReceipt(body, maximum, expectedRequestDigest)` 确认创建事实。它要求完整的 `status`、`request_digest` 和 `saga`，只接受 `Committed`/`Duplicate`，严格拒绝重复/未知字段、null 身份、缺失顺序字段、浮点整数以及未知状态。返回快照的租户、实例、workflow、业务键、定义版本和业务期限必须匹配冻结请求；请求指定定义摘要时还必须相等。
+
+expectedRequestDigest 只能来自已有的匹配权威证据，首次没有该证据时传空字符串；此时校验服务端摘要的形式及完整收据身份，不声称独立重算了服务端语义摘要。已有摘要时要求严格相等。快照中的 StateVersion/ControlVersion 为 uint64，解析不经 float64；与只支持有符号整数的调用端交换时需另行遵守其可表示范围。
+
+创建收据不等于流程最终成功，后续状态仍由协调服务裁决。损坏或身份错配的成功响应统一返回 `ErrStartReceipt`，不能据此声称远端未提交。先前尝试结果不确定时，后一次拒绝也不能抹去先前的未知事实；调用方需保留原意图，通过匹配收据或权威查询收敛。这里的内存意图和收据原语不提供持久 Outbox、自动重试或累计尝试状态。

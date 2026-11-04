@@ -16,7 +16,7 @@ Java、Rust 与 Go 按共同的身份、线协议和持久状态合同互通。�
 | `nasaga-runtime` | `nasa/nasaga-runtime` | Saga Start/Get/Query/Audit client、有界 HTTP 传输、原始 Payload 与累计启动结果，package 为 `nasaga_runtime` |
 | `nabase` | `nasa/nabase`、`nasa/nabase/date` | 通用响应与日期 |
 | `cacheable` | `nasa/cacheable` | 本地与 Redis 两级缓存 |
-| `natx` | `nasa/natx` | context 传播的数据库事务 |
+| `natx` | `nasa/natx` | context 事务传播、rollback-only、回滚失败与提交未知分类 |
 | `naweb` | `nasa/naweb` | HTTP 路由及媒体类型中间件 |
 | `hystrix` | `nasa/hystrix` | 并发隔离、超时与指标流 |
 | `napart` | `nasa/napart` | 进程内分区执行、显式受理凭据和有界 Runner |

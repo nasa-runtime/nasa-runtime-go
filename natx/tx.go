@@ -1,170 +1,259 @@
-// Package natx 提供通过 context.Context 传播的数据库事务。
-// 嵌套 Run 共享外层事务，内层失败会标记 rollback-only；事务外连接由使用方安装和管理。
-// 当前使用单个 sql.DB，不提供跨数据源原子提交，也不将提交错误解释为确定回滚。
+// Package natx 提供通过 context.Context 传播的本地数据库事务。
+// 嵌套 Run 共享外层事务，内层失败使整个事务只能回滚；连接池由安装方拥有。
+// 通用 database/sql 入口不能证明提交错误来自服务端明确拒绝，因此保守报告 Unknown。
 package natx
 
 import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
-	"sync/atomic"
+	"sync"
 )
 
-// ErrRollbackOnly：嵌套层失败（即便被外层吞掉错误）导致最外层整体回滚时返回的具名错误
-// （对照 Rust tx 的 RollbackOnly 变体）。调用方可用 errors.Is 识别"事务被强制回滚"。
-var ErrRollbackOnly = errors.New("tx: 事务被标记为 rollback-only，已整体回滚")
-
-// ErrNoTx：MandatoryConn 在【不处于事务中】时返回，防关键写静默 autocommit（对照 Rust mandatory_conn）。
-var ErrNoTx = errors.New("tx: 当前不在事务中（MandatoryConn 要求必须在事务内）")
-
-// txState 是一次最外层事务的共享状态：tx 句柄 + rollback-only 标志 + 首个触发回滚的错因。
-// 存指针进 ctx，使嵌套 Run 能把"整体必须回滚"的信号回传给最外层（context value 本身不可变，
-// 故用指向可变状态的指针；rollbackOnly 用 atomic 兼顾并发 fn 内并发子调用的安全）。
-type txState struct {
-	tx           *sql.Tx
-	rollbackOnly atomic.Bool
-	cause        error // 首个触发 rollback-only 的业务错（仅由 CAS 成功翻转标志的那一方写入）
-}
-
-// DBTX 是"当前连接"的统一抽象：*sql.DB(连接池)与 *sql.Tx(事务)都实现了这组方法，
-// 因此 repo 可以对 Conn(ctx) 的返回值统一编程，无需关心当前到底在不在事务里。
-//
-// 方法集与 database/sql 标准签名严格对齐（*sql.DB、*sql.Tx 均原生实现）：
+// DBTX 使 DAO 显式选择事务连接或池；返回的 Rows 和 Stmt 由调用方在作用域内关闭。
+// 调用方不得断言成 *sql.Tx 后自行提交或回滚，也不得将句柄交给未等待完成的后台任务。
 type DBTX interface {
+	// ExecContext 的业务作用：在选定连接上执行不返回结果集的语句。
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	// QueryContext 的业务作用：返回由调用方负责关闭的行迭代器。
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	// QueryRowContext 的业务作用：执行单行查询，并通过 Scan 交付结果或错误。
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	// PrepareContext 的业务作用：创建受当前连接或事务寿命约束的预编译语句。
 	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
 }
 
-// 编译期断言：*sql.DB 与 *sql.Tx 必须都满足 DBTX（接口签名写错会在此处报错）。
-var (
-	_ DBTX = (*sql.DB)(nil)
-	_ DBTX = (*sql.Tx)(nil)
-)
-
-// txKeyType 是 context value 的私有 key 类型。用未导出的具名空结构体而非字符串，
-// 杜绝跨包 key 碰撞（context.WithValue 的惯用法）。
 type txKeyType struct{}
 
-// txKey 是事务在 ctx 中的存放键。包内唯一实例。
 var txKey = txKeyType{}
 
-// pool 是全局连接池（= Rust 的 OnceLock<MySqlPool> POOL）。
-// 不在事务里时 Conn 从这里取连接；Run 在最外层从这里 BeginTx。
-// 由 Init 注入一次。用包级变量而非传参，是为了让 repo 的 Conn(ctx) 在 ctx 里没有
-// 事务时仍能拿到池——与 Rust tx::conn() 取 POOL 的落点一致。
-var pool *sql.DB
+// poolMu 保护默认池引用；替换引用不改变已开启事务绑定的物理连接。
+var (
+	poolMu sync.RWMutex
+	pool   *sql.DB
+)
 
-// Init 注入全局连接池（= Rust tx::init）。main 启动建好 *sql.DB 后调用一次。
-//
-// 注：Go 的 *sql.DB 本身就是连接池（内部维护连接，并发安全），无需像 Rust 那样区分
-// Pool 与 Connection——直接持有这一个句柄即可。
-func Init(db *sql.DB) {
-	pool = db
+type txState struct {
+	tx      *sql.Tx
+	mu      sync.Mutex
+	cause   error
+	closed  bool
+	nested  sync.WaitGroup
+	running int
 }
 
-// Run 在事务中执行 fn（= Rust tx::run + #[transactional] 宏）。
+// Init 的业务作用：安装默认事务入口借用的连接池，不接管池的关闭责任。
+// 参数说明:
+//   - db: 已由宿主配置的连接池；nil 撤销新的默认事务准入。
 //
-// 传播语义 REQUIRED：
-//   - 若 ctx 已携带事务（外层 Run 已 begin）→ 直接复用、不另开事务，fn 在外层事务里跑，
-//     提交/回滚一律交给【最外层】Run 统一处理（嵌套 Run 只是透明地加入外层）。
-//   - 否则为最外层：从池 BeginTx 开启事务，注入 ctx 后跑 fn；
-//     fn 返回 nil → COMMIT；fn 返回 err → ROLLBACK。
+// 返回: 后续外层 Run 使用该池；已有事务继续使用原连接，旧池须由宿主排干后关闭。
+func Init(db *sql.DB) {
+	poolMu.Lock()
+	pool = db
+	poolMu.Unlock()
+}
+
+// Run 的业务作用：执行 REQUIRED 事务，并保留业务失败、回滚失败与提交未知的区别。
+// 参数说明:
+//   - ctx: 整个事务寿命的 context；嵌套必须传递本函数交付的 context。
+//   - fn: 顺序执行的业务闭包；须等待所有子调用并关闭 Rows/Stmt 后返回。
 //
-// 回滚不掩盖业务错：fn 返回 err 时即便 Rollback 本身再出错，也只 log/忽略其错误，
-// 始终返回原始业务错 err——业务方真正关心的是导致回滚的原因，而非回滚动作的副作用。
-func Run(ctx context.Context, fn func(ctx context.Context) error) error {
-	// ── 传播判定：ctx 里已有事务，说明处在外层 Run 的事务作用域内 ──
-	// 这正是 Go 用 context 显式传递替代 Rust task_local 隐式传播的关键点：
-	// Rust 靠 CUR_TX.try_with 探测调用栈上的 task_local；Go 靠 ctx.Value 探测显式传入的 ctx。
-	if st := fromCtx(ctx); st != nil {
-		// 嵌套：直接复用外层事务跑 fn。不 begin、不 commit、不 rollback——这些全交最外层。
-		err := fn(ctx)
-		if err != nil {
-			// ★rollback-only（对齐 Rust：嵌套层失败即把整笔事务标记为只能回滚）——
-			// 即便外层把这个 err 吞掉（if err!=nil{log;return nil}），最外层提交前也会看到标志并整体回滚，
-			// 杜绝"内层写已失败、外层吞错、最外层却 Commit"的脏提交。CAS 成功的一方记录首因。
-			if st.rollbackOnly.CompareAndSwap(false, true) {
-				st.cause = err
-			}
+// 返回: nil 仅表示外层已确认提交或内层正常返回；失败返回 RunError 或嵌套业务错误。
+// panic 在回滚确认后原样传播；回滚失败则传播 PanicError。Goexit 会尝试回滚但没有错误返回通道。
+func Run(ctx context.Context, fn func(context.Context) error) error {
+	if ctx == nil || fn == nil {
+		return &RunError{
+			Kind:          InfrastructureFailure,
+			CommitOutcome: CommitNotAttempted,
+			Cause:         ErrInvalidCall,
 		}
-		return err
 	}
-
-	// ── 最外层：从连接池开启一个真正的事务 ──
-	tx, err := pool.BeginTx(ctx, nil)
+	if state := fromCtx(ctx); state != nil {
+		return state.runNested(ctx, fn)
+	}
+	poolMu.RLock()
+	db := pool
+	poolMu.RUnlock()
+	if db == nil {
+		return &RunError{
+			Kind:          InfrastructureFailure,
+			CommitOutcome: CommitNotAttempted,
+			Cause:         ErrNoPool,
+		}
+	}
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return &RunError{
+			Kind:          InfrastructureFailure,
+			CommitOutcome: CommitNotAttempted,
+			Cause:         err,
+		}
 	}
-	st := &txState{tx: tx}
-
-	// 把共享状态塞进 ctx 传给 fn。fn 体内及其嵌套调用凡用此 ctx 调 Conn 的都拿到同一 *sql.Tx。
-	txCtx := context.WithValue(ctx, txKey, st)
-
-	// ★panic 兜底（对齐 Rust Transaction 的 RAII Drop 回滚）：fn panic 时确定性回滚再重新抛出，
-	// 否则 *sql.Tx 绑定的连接停在"事务进行中"→ 连接泄漏 + 事务悬挂（可能持锁）。
-	// 仅处理 panic；正常 return（含业务错/rollback-only/commit）由下方显式分支处理，两者不重叠。
+	state := &txState{tx: tx}
+	settled := false
 	defer func() {
-		if r := recover(); r != nil {
-			_ = tx.Rollback()
-			panic(r)
+		if settled {
+			return
+		}
+		value := recover()
+		// 异常退出不能绕过回滚；先关闭嵌套准入并等待已进入的工作，再处置物理事务。
+		state.seal()
+		failure := state.rollback(ErrInterrupted, BusinessRollback)
+		if value != nil {
+			if failure.RollbackError != nil {
+				panic(&PanicError{
+					Value:   value,
+					Failure: failure,
+				})
+			}
+			panic(value)
 		}
 	}()
-
-	if err := fn(txCtx); err != nil {
-		// ── 业务失败 → 回滚 ── 回滚错误不掩盖原始业务错（Rollback 返回值刻意丢弃）。
-		_ = tx.Rollback()
-		return err
+	err = fn(context.WithValue(ctx, txKey, state))
+	cause := state.seal()
+	if err != nil {
+		failure := state.rollback(errors.Join(err, cause), BusinessRollback)
+		settled = true
+		return failure
 	}
-
-	// ── fn 返回 nil，但若嵌套层曾失败把事务标成 rollback-only，则整体回滚而非提交 ──
-	if st.rollbackOnly.Load() {
-		_ = tx.Rollback()
-		if st.cause != nil {
-			return fmt.Errorf("%w: 首因 %v", ErrRollbackOnly, st.cause)
+	if cause != nil {
+		// 嵌套错误即使被业务吞掉，也不能使此前的部分写入获得提交资格。
+		failure := state.rollback(errors.Join(ErrRollbackOnly, cause), RollbackOnly)
+		settled = true
+		return failure
+	}
+	if err := ctx.Err(); err != nil {
+		failure := state.rollback(err, BusinessRollback)
+		settled = true
+		return failure
+	}
+	// COMMIT 一旦进入驱动，失败不能改称回滚或触发自动重跑；等待真实调用返回。
+	settled = true
+	if err := tx.Commit(); err != nil {
+		return &RunError{
+			Kind:          CommitFailure,
+			CommitOutcome: CommitUnknown,
+			Cause:         err,
 		}
-		return ErrRollbackOnly
 	}
-
-	// ── 业务成功且无 rollback-only → 提交 ──
-	return tx.Commit()
+	return nil
 }
 
-// Conn 返回"当前连接"（= Rust tx::conn）：
-//   - ctx 中携带事务 → 返回该 *sql.Tx，写入随最外层 Run 一起提交/回滚；
-//   - 否则 → 返回全局连接池 *sql.DB，从池取连接执行（不在任何事务内）。
+// runNested 的业务作用：加入同一物理事务，并在错误或异常退出时保留首次回滚原因。
+// 参数说明:
+//   - ctx: 已绑定此事务的 context。
+//   - fn: 不拥有提交权的嵌套业务闭包。
 //
-// repo 的每条 query 都应走 Conn(ctx)，例如：
+// 返回: 原业务错误；已关闭的作用域拒绝执行闭包，异常退出继续向外传播。
+func (s *txState) runNested(ctx context.Context, fn func(context.Context) error) error {
+	s.mu.Lock()
+	if s.closed {
+		// 已进入最终裁决的事务不再接受迟到闭包，避免在提交附近追加业务写入。
+		s.mu.Unlock()
+		return ErrTxClosed
+	}
+	s.running++
+	s.nested.Add(1)
+	s.mu.Unlock()
+	returned := false
+	var err error
+	defer func() {
+		s.mu.Lock()
+		if s.cause == nil {
+			if !returned {
+				s.cause = ErrInterrupted
+			} else if err != nil {
+				s.cause = err
+			}
+		}
+		s.running--
+		s.mu.Unlock()
+		s.nested.Done()
+	}()
+	err = fn(ctx)
+	returned = true
+	return err
+}
+
+// seal 的业务作用：关闭嵌套准入并等待已进入的嵌套工作，防止提交越过尚未完成的业务。
+// 参数说明: 无。
+// 返回: 同步读取的首次回滚原因；发现未等待的嵌套工作时撤销提交资格。
+func (s *txState) seal() error {
+	s.mu.Lock()
+	s.closed = true
+	if s.running > 0 && s.cause == nil {
+		s.cause = ErrUnjoinedWork
+	}
+	s.mu.Unlock()
+	s.nested.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cause
+}
+
+// rollback 的业务作用：同时记录回滚裁决来源和物理回滚证据，不把 ErrTxDone 当作成功确认。
+// 参数说明:
+//   - cause: 业务失败、嵌套失败或取消的原始原因。
+//   - kind: 物理回滚成功时采用的业务裁决类别。
 //
-//	natx.Conn(ctx).ExecContext(ctx, "INSERT ...", a, b)
+// 返回: 回滚成功保留裁决类别；失败返回 RollbackFailure 并保留驱动错误。
+func (s *txState) rollback(cause error, kind FailureKind) *RunError {
+	rollbackErr := s.tx.Rollback()
+	if rollbackErr != nil {
+		// 标准库取消可能已开始回滚；ErrTxDone 不携带其最终结果，不能据此宣布回滚完成。
+		kind = RollbackFailure
+	}
+	return &RunError{
+		Kind:          kind,
+		CommitOutcome: CommitNotAttempted,
+		Cause:         cause,
+		RollbackError: rollbackErr,
+	}
+}
+
+// Conn 的业务作用：为既有 DAO 选择当前事务，否则借用默认池。
+// 参数说明:
+//   - ctx: 当前调用的 context；有事务时不会退回新安装的默认池。
 //
-// 这就是"ctx 里取得到事务就用事务、取不到就用池"的落点——是 repo 能否加入 ambient
-// 事务的唯一开关：走 Conn(ctx) 才参与事务；若 repo 自己抓了别的 *sql.DB 则绕过事务、
-// 写入不会随回滚撤销（对照 Rust conn() 文档里的"self.pool 静默脏写陷阱"）。
-//
-// 返回 DBTX 接口而非具体类型，让 repo 对两种来源统一编程。
+// 返回: 当前 *sql.Tx 或 *sql.DB；未安装默认池时为 nil，已结束事务的 SQL 返回 ErrTxDone。
 func Conn(ctx context.Context) DBTX {
-	if st := fromCtx(ctx); st != nil {
-		return st.tx
+	if state := fromCtx(ctx); state != nil {
+		return state.tx
+	}
+	poolMu.RLock()
+	defer poolMu.RUnlock()
+	if pool == nil {
+		return nil
 	}
 	return pool
 }
 
-// MandatoryConn 返回当前事务连接；【不在事务中则返回 ErrNoTx】（对照 Rust mandatory_conn）。
-// 用于关键写路径：避免 repo 在忘记 Run 包裹时悄悄走连接池 autocommit 单条提交、绕过事务原子性。
+// MandatoryConn 的业务作用：要求 DAO 加入尚未进入最终裁决的事务，阻止意外 autocommit。
+// 参数说明:
+//   - ctx: 必须由活跃 Run 传播的 context。
+//
+// 返回: 当前事务连接；缺少事务返回 ErrNoTx，作用域关闭返回 ErrTxClosed。
 func MandatoryConn(ctx context.Context) (DBTX, error) {
-	if st := fromCtx(ctx); st != nil {
-		return st.tx, nil
+	if state := fromCtx(ctx); state != nil {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.closed {
+			return nil, ErrTxClosed
+		}
+		return state.tx, nil
 	}
 	return nil, ErrNoTx
 }
 
-// fromCtx 从 ctx 取出当前事务共享状态；没有则返回 nil。
-// 单独抽出来，让 Run 的传播判定与 Conn 的取连接复用同一处探测逻辑。
+// fromCtx 的业务作用：读取本包传播的事务身份，避免与其它 context 值混淆。
+// 参数说明:
+//   - ctx: 业务传播的 context，可以为空。
+//
+// 返回: 已绑定的事务状态；缺失时返回 nil。
 func fromCtx(ctx context.Context) *txState {
-	// 类型断言的双返回值形式：ctx 里没有 txKey 或类型不符时 ok=false，返回 nil。
-	st, _ := ctx.Value(txKey).(*txState)
-	return st
+	if ctx == nil {
+		return nil
+	}
+	state, _ := ctx.Value(txKey).(*txState)
+	return state
 }

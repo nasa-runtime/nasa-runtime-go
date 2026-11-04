@@ -25,7 +25,8 @@ type AuditRequest struct {
 	PageToken string
 }
 
-// AuditMetadata 描述审计事实的公共投影；时间文本保留数据库表示，不重算毫秒或推断时序。
+// AuditMetadata 描述审计事实的公共投影；AuditID 是可重复的业务关联身份，不是事件序号。
+// 时间文本保留数据库表示，不重算毫秒或推断时序。
 type AuditMetadata struct {
 	AuditID          string
 	Kind             string
@@ -98,7 +99,7 @@ func (c *HTTPClient) Audit(budget *nabudget.RequestBudget, request AuditRequest,
 	return page, nil
 }
 
-// decodeAuditPage 业务作用：在记录发布前核对页面规模、事实唯一性和下一页资格。
+// decodeAuditPage 业务作用：在记录发布前核对页面规模和下一页资格，完整保留服务端事件顺序。
 // 参数说明：
 // - encoded：经过完整 JSON 校验的有界响应。
 // - maximum：本次有效页大小。
@@ -121,16 +122,12 @@ func decodeAuditPage(encoded []byte, maximum int, previousToken string) (AuditPa
 		records: make([]AuditRecord, 0, len(rows)),
 		next:    next,
 	}
-	seen := make(map[string]struct{}, len(rows))
 	for _, row := range rows {
 		record, err := decodeAuditRecord(row)
 		if err != nil {
 			return AuditPage{}, ErrAuditPage
 		}
-		if _, duplicate := seen[record.metadata.AuditID]; duplicate {
-			return AuditPage{}, ErrAuditPage
-		}
-		seen[record.metadata.AuditID] = struct{}{}
+		// 同一 attempt 的 STARTED 和终态具有相同 AuditID；分页权威来自 token，不按业务关联身份去重。
 		page.records = append(page.records, record)
 	}
 	return page, nil

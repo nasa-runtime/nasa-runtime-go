@@ -113,7 +113,9 @@ AfterSagaID 仅用于没有时间范围的初始 keyset 查询，不能和 PageT
 
 `client.Audit(budget, request, traceparent)` 使用 `GET /instances/{tenant}/{saga}/audit`。未指定页大小与 token 时发送空正文；有分页条件时发送原始 JSON GET 正文，正文参加 HMAC，不转换成 query 参数。中间代理必须保留 GET 正文。服务端要求独立的 audit 权限，read 权限不能替代它。
 
-PageSize 为 0 使用 100，其它值限于 1..1000；token 使用与 Query 相同的容量和原文约束。页面必须有 records 数组和可空 next_page_token，超页、重复审计身份、空页携带继续 token 或原 token 循环返回均拒绝整页。所有返回记录必须具有 audit_id、已知 kind、原始 occurred_at 文本、int64 occurred_at_ms 和 details 对象。当前 kind 为 attempt、transition、control、management、conflict；transition/control 必须包含 uint64 state_version，其它类型保留版本缺失与零值的区别。
+PageSize 为 0 使用 100，其它值限于 1..1000；token 使用与 Query 相同的容量和原文约束。页面必须有 records 数组和可空 next_page_token，超页、空页携带继续 token 或原 token 循环返回均拒绝整页。所有返回记录必须具有 audit_id、已知 kind、原始 occurred_at 文本、int64 occurred_at_ms 和 details 对象。当前 kind 为 attempt、transition、control、management、conflict；transition/control 必须包含 uint64 state_version，其它类型保留版本缺失与零值的区别。
+
+audit_id 是业务关联身份，不能作为审计事件唯一键。同一 attempt 的开始和终态记录可以具有相同 audit_id，客户端按页面原序完整保留，不按该字段去重。数据库事件序号没有直接暴露在公共记录中，下一页必须使用服务端 token，不能根据身份、毫秒时间或返回条数自建游标。
 
 `record.Metadata()` 返回独立元数据，`record.Details()` 返回原始 JSON 明细副本。审计身份不是通用 UUID，时间文本可能来自不同数据库，客户端不重新解释其格式或推断与毫秒投影之间的精度关系。details 要求顶层字段唯一，内部业务值、大整数和嵌套内容原样保留；本接口不校验各类明细的内部业务 schema，也不把审计事实转换成动作、补偿或恢复授权。
 

@@ -214,8 +214,17 @@ func (c *LocalScene[T]) Remove(ctx context.Context, key string) error {
 	if c == nil || c.owner == nil || c.scene == nil {
 		return ErrLocalConfig
 	}
-	s := c.owner
-	generation, err := s.begin(ctx, c.scene, key)
+	return c.owner.remove(ctx, c.scene, key)
+}
+
+// remove 业务作用：为类型化手动删除与广播身份删除保持相同的操作容量和代际边界。
+// 参数说明：
+// - ctx：失效调用预算。
+// - scene：当前 owner 已登记的场景。
+// - key：业务 key 原文。
+// 返回：本地删除及队列收尾完成时成功；不改变其它场景，也不阻止晚到回填。
+func (s *localOwnerState) remove(ctx context.Context, scene *localSceneState, key string) error {
+	generation, err := s.begin(ctx, scene, key)
 	if err != nil {
 		return err
 	}
@@ -225,7 +234,7 @@ func (c *LocalScene[T]) Remove(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.cache.Del(c.scene.identity(generation, key))
+	s.cache.Del(scene.identity(generation, key))
 	s.cache.Wait()
 	return nil
 }

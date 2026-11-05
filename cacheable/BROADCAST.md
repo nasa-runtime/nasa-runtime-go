@@ -38,6 +38,32 @@ Go 限制单条正文不超过 `MaxInvalidationBytes`（64 KiB），scene 与 ke
 
 `Snapshot()` 区分 Pending/PendingBytes、Accepted、Confirmed、Failed、Expired 和各种拒绝。正文预算不包含票据、SDK 缓冲、调用方保存的数据及单次编码临时空间；不提供整个进程的内存硬上限。当前全局 `InitBroadcast` 不自动转接到这个实例，接入者应显式持有和调用该 owner。
 
+## 独立订阅 owner
+
+`NewInvalidationSubscriber(ctx, client, config, handler)` 只有收到精确频道的首次 SUBSCRIBE 确认且启动期限未到，才返回成功。准备失败先关闭派生连接，不记住失败，可以再次构造。它借用单节点 `*redis.Client`，要求启用 `ContextTimeoutEnabled` 并设置正的连接、读取和写入期限；客户端由宿主关闭。
+
+配置从 `DefaultInvalidationSubscriberConfig()` 取得：
+
+| 配置 | 默认值 | 有效范围与含义 |
+| --- | --- | --- |
+| `MaxPending` | 128 | `1..65536`，排队与实际回调共同计数 |
+| `MaxPendingBytes` | 4194304 | `1..1073741824`，收到的 JSON 正文字节 |
+| `ConnectTimeout` | 3 秒 | 正值、最多一分钟，单次准备与心跳写入预算 |
+| `HeartbeatInterval` | 1 秒 | 正值、最多一分钟，专用连接 PING 周期 |
+| `SilenceTimeout` | 3 秒 | 至少两倍心跳周期、最多五分钟，无实际返回证据的宽限 |
+| `ReconnectDelay` | 1 秒 | 正值、最多一分钟，连接失败后的可取消固定退避 |
+| `HandlerTimeout` | 3 秒 | 正值、最多一分钟，从本地接纳时起覆盖排队与回调 |
+
+专用接收与心跳独立于串行回调。数量或字节满时丢弃新广播并增加 `DroppedFull`，无效正文增加 `Invalid`。回调使用独立 context，不继承构造 context 的值或取消；原始期限耗尽且尚未执行时记录 `Expired`。panic/Goexit 或业务错误记入 `HandlerFailed`，不重放。忽略 context 的回调仍占实际容量，直到正文和 defer 退出；回调不得派生无人接管的工作。
+
+`Snapshot().Subscribed` 表示当前连接已经确认，且最近一次实际返回证据尚在静默宽限内。连接错误撤销该状态，重新确认后增加 `Generation`。空闲时通过 PONG 续期观察，PING 写入成功本身不算收到证据；故障发现存在配置限定的观察窗口。`Disconnects`、`ConnectFailures`、`LastObservation` 和拒绝计数用于判断降级。重连不会重放断线期间的广播，Subscribed 也不是所有节点保持一致的证明。
+
+handler 明确选择目标存储。例如将 `local.Invalidate` 传入构造器，仅删除该 `LocalCache` 已登记场景中的精确身份。未知场景不扩展注册表，不操作全局 L1/L2，不再次发布。已登记场景遵守自己的 key 长度、操作容量与关闭门禁；失败可从订阅快照观察。它不会自动删除同 key 的其它 scene。
+
+`StopAdmission()` 立即停止新接纳与重连，已接纳回调按原始预算收尾；`Wait(ctx)` 等待接收、心跳、派生连接关闭及实际回调全部结束，`Close(ctx)` 合并两者。等待超时可重复等待，不能据此先关闭回调借用的缓存或 Redis 客户端。专用连接关闭失败由 Wait 返回 `ErrInvalidationSubClose`；`Drained` 只表明循环责任已退出。回调内不能同步等待自己的 owner。
+
+正文预算不涵盖 Redis SDK 接收缓冲、JSON 解码临时空间和 handler 自身的分配。这个入口是可丢失的尽力通知，不提供持久补偿、跨进程确认或迟到回填屏障。
+
 ## 全局入口
 
 `InitBroadcast(redisURL)` 安装进程级发布与订阅。它等待首次订阅最多五秒，超时仍返回 nil；首次成功也不代表后来一直连接。一次性初始化失败不能自然重试，当前全局入口没有实例化关闭或发布容量限制。

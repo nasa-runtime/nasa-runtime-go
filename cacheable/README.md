@@ -30,6 +30,8 @@ L2 只使用传入完整 key，不自动包含 scene 或 tenant；调用方负�
 
 独立发布使用 `NewInvalidationPublisher`：数量和正文字节预算覆盖排队与真实发送，TryPublish 返回可重复观察的票据，Close 持续排干已受理消息。它不安装全局订阅，发送成功也不代表远端失效完成。
 
+独立订阅使用 `NewInvalidationSubscriber`：首次真实确认后才成功，失败可重试构造，快照反映当前连接证据。心跳/重连与有界回调分别承担责任，满载丢弃可观测；将 `local.Invalidate` 作为 handler 可显式接入 LocalCache。先等待订阅 Close 完成，再关闭回调依赖和宿主客户端；离线漏失效不被重放。
+
 普通失效和 Pub/Sub 不阻止在途 loader 晚到回填。L1 loadedAt 表示进入本层的时间，不等于数据库最后更新时间；L1 过期时间不是端到端数据年龄承诺。事务内不要向共享缓存发布未提交视图。`natx.AfterCommit` 可作非持久失效通知，可靠投递需另有持久意图。
 
 ## 配置、观测与边界

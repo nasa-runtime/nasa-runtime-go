@@ -1,7 +1,6 @@
 package cacheable
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"math"
@@ -110,20 +109,14 @@ func (c *LocalScene[T]) Get(ctx context.Context, key string) (LocalResult[T], er
 		return result, err
 	}
 	defer c.owner.release()
-	entry, ok := c.owner.cache.Get(c.scene.identity(generation, key))
-	if !ok || !time.Now().Before(entry.expiresAt) {
+	entry := c.owner.lookup(c.scene.identity(generation, key))
+	if entry == nil {
 		return result, ctx.Err()
 	}
-	if entry.found {
-		// 解码器可能保留输入切片，交付副本保证它无法反向修改缓存和其它读取者的正文。
-		if err := json.Unmarshal(bytes.Clone(entry.data), &result.Value); err != nil {
-			return LocalResult[T]{}, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
+	result.Value, result.Found, err = decodeLocalEntry[T](ctx, entry)
+	if err != nil {
 		return LocalResult[T]{}, err
 	}
-	result.Found = entry.found
 	result.Cached = true
 	return result, nil
 }
@@ -155,8 +148,24 @@ func (c *LocalScene[T]) Put(ctx context.Context, key string, value T, found bool
 	if len(data) > s.config.MaxValueBytes {
 		return false, ErrLocalValue
 	}
-	identity := c.scene.identity(generation, key)
-	cost := max(s.minCost, int64(len(identity))+int64(len(data))+128)
+	entry := &localEntry{
+		data:  data,
+		found: found,
+	}
+	return s.publish(ctx, c.scene, generation, key, entry)
+}
+
+// publish 业务作用：对手动写入和共享回源应用同一套关闭、代际与容量门禁。
+// 参数说明：
+// - ctx：编码完成后的发布预算。
+// - scene：目标场景的冻结合同。
+// - generation：操作准入时取得的场景代际。
+// - key：有界业务 key 原文。
+// - entry：尚未被读取者借用的独立编码值。
+// 返回：完成存储准入后报告是否仍保留；拒绝不修改缓存，成功后 entry 可作为独立共享结果。
+func (s *localOwnerState) publish(ctx context.Context, scene *localSceneState, generation uint64, key string, entry *localEntry) (bool, error) {
+	identity := scene.identity(generation, key)
+	cost := max(s.minCost, int64(len(identity))+int64(len(entry.data))+128)
 	if cost > s.config.MaxCostBytes {
 		return false, ErrLocalValue
 	}
@@ -169,19 +178,15 @@ func (c *LocalScene[T]) Put(ctx context.Context, key string, value T, found bool
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if generation != c.scene.generation {
+	if generation != scene.generation {
 		return false, ErrLocalSuperseded
 	}
-	entry := &localEntry{
-		data:      data,
-		found:     found,
-		expiresAt: time.Now().Add(c.scene.config.ExpireAfter),
-	}
+	entry.expiresAt = time.Now().Add(scene.config.ExpireAfter)
 	// Ristretto 原位更新只调整成本而不重新淘汰；先删除并排干，再按新增准入保持成本上界。
 	// owner 锁同时串行化全部存储变更，避免 Set 队列丢弃更新后的成本记账。
 	s.cache.Del(identity)
 	s.cache.Wait()
-	queued := s.cache.SetWithTTL(identity, entry, cost, c.scene.config.ExpireAfter)
+	queued := s.cache.SetWithTTL(identity, entry, cost, scene.config.ExpireAfter)
 	s.cache.Wait()
 	current, retained := s.cache.Get(identity)
 	return queued && retained && current == entry, nil

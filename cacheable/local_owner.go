@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"sync"
+	"time"
 
 	"github.com/dgraph-io/ristretto/v2"
 )
@@ -20,6 +21,9 @@ var (
 	ErrLocalValue      = errors.New("local cache encoded value exceeds capacity")
 	ErrLocalSuperseded = errors.New("local cache scene generation changed")
 	ErrLocalGeneration = errors.New("local cache scene generation exhausted")
+	ErrLocalLoadFull   = errors.New("local cache loader capacity exhausted")
+	ErrLocalLoadPanic  = errors.New("local cache shared loader panicked")
+	ErrLocalLoadExited = errors.New("local cache shared loader exited without returning")
 )
 
 // LocalCacheConfig 限定一个纯本地 owner 的场景、存储策略与同时使用者。
@@ -37,6 +41,10 @@ type LocalCacheConfig struct {
 	MaxKeyBytes int
 	// MaxOperations 限制正在读取、编码、解码、写入或失效的调用总数。
 	MaxOperations int
+	// MaxLoads 限制共享 loader 及其编码、回填收尾，不随等待者离开释放。
+	MaxLoads int
+	// LoadTimeout 从共享回源受理起计时，不继承首个调用方 context 的期限或值。
+	LoadTimeout time.Duration
 }
 
 // LocalCacheSnapshot 提供 owner 准入、使用者和存储策略的观察值。
@@ -46,6 +54,8 @@ type LocalCacheSnapshot struct {
 	Scenes        int
 	Active        int
 	Capacity      int
+	Loading       int
+	LoadCapacity  int
 	UsedCostBytes int64
 	MaxCostBytes  int64
 	MaxEntries    int
@@ -68,6 +78,10 @@ type localOwnerState struct {
 	closing bool
 	drained bool
 	done    chan struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
+	loading int
+	flights map[string]*localFlight
 }
 
 type localSceneState struct {
@@ -79,7 +93,7 @@ type localSceneState struct {
 
 // DefaultLocalCacheConfig 业务作用：提供共享场景与存储预算的有限默认值。
 // 参数说明: 无。
-// 返回：128 场景、65536 策略条目、64 MiB 成本、1 MiB 单值、4096 字节 key 和 256 个操作。
+// 返回：128 场景、65536 策略条目、64 MiB 成本、1 MiB 单值、4096 字节 key、256 个操作及 64 个五秒回源。
 func DefaultLocalCacheConfig() LocalCacheConfig {
 	return LocalCacheConfig{
 		MaxScenes:     128,
@@ -88,18 +102,21 @@ func DefaultLocalCacheConfig() LocalCacheConfig {
 		MaxValueBytes: 1 << 20,
 		MaxKeyBytes:   4096,
 		MaxOperations: 256,
+		MaxLoads:      64,
+		LoadTimeout:   5 * time.Second,
 	}
 }
 
 // NewLocalCache 业务作用：建立脱离全局缓存及 Redis 的唯一纯本地资源 owner。
 // 参数说明：
-// - config：场景 1..4096、条目 1..1048576、成本 1024..1 GiB、单值 1..64 MiB、key 1..4096、操作 1..65536。
+// - config：场景 1..4096、条目 1..1048576、成本 1024..1 GiB、单值 1..64 MiB、key 1..4096、操作与回源 1..65536，回源期限大于零且不超过 24 小时。
 // 返回：配置有效且 Ristretto 建立后成功；失败不登记任何场景，成功后必须 Close。
 func NewLocalCache(config LocalCacheConfig) (*LocalCache, error) {
 	if config.MaxScenes < 1 || config.MaxScenes > 4096 || config.MaxEntries < 1 || config.MaxEntries > 1<<20 ||
 		config.MaxCostBytes < 1024 || config.MaxCostBytes > 1<<30 || config.MaxValueBytes < 1 || config.MaxValueBytes > 64<<20 ||
 		int64(config.MaxValueBytes) > config.MaxCostBytes || config.MaxKeyBytes < 1 || config.MaxKeyBytes > 4096 ||
-		config.MaxOperations < 1 || config.MaxOperations > 65536 {
+		config.MaxOperations < 1 || config.MaxOperations > 65536 || config.MaxLoads < 1 || config.MaxLoads > 65536 ||
+		config.LoadTimeout <= 0 || config.LoadTimeout > 24*time.Hour {
 		return nil, ErrLocalConfig
 	}
 	cache, err := ristretto.NewCache(&ristretto.Config[string, *localEntry]{
@@ -111,6 +128,7 @@ func NewLocalCache(config LocalCacheConfig) (*LocalCache, error) {
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &LocalCache{
 		state: &localOwnerState{
 			config:  config,
@@ -118,6 +136,9 @@ func NewLocalCache(config LocalCacheConfig) (*LocalCache, error) {
 			scenes:  make(map[string]*localSceneState),
 			minCost: (config.MaxCostBytes + int64(config.MaxEntries) - 1) / int64(config.MaxEntries),
 			done:    make(chan struct{}),
+			ctx:     ctx,
+			cancel:  cancel,
+			flights: make(map[string]*localFlight),
 		},
 	}, nil
 }
@@ -165,7 +186,7 @@ func (s *localOwnerState) release() {
 // 参数说明: 无。
 // 返回：仍有使用者时不关闭；没有使用者时启动一次 Ristretto 排干，实际完成才通知 Wait。
 func (s *localOwnerState) startCloseIfDrained() {
-	if !s.closed || s.active != 0 || s.closing {
+	if !s.closed || s.active != 0 || s.loading != 0 || s.closing {
 		return
 	}
 	s.closing = true
@@ -186,7 +207,7 @@ func (s *localOwnerState) closeStorage() {
 
 // StopAdmission 业务作用：永久撤销所有场景的新操作与新注册。
 // 参数说明: 无。
-// 返回：不等待已有编码/解码退出；复制 owner 与旧场景句柄共同停止准入。
+// 返回：协作取消共享 loader，但不等待已有 loader/编码/解码退出；复制 owner 与旧场景句柄共同停止准入。
 func (c *LocalCache) StopAdmission() {
 	if c == nil || c.state == nil {
 		return
@@ -196,6 +217,7 @@ func (c *LocalCache) StopAdmission() {
 	s.closed = true
 	s.startCloseIfDrained()
 	s.mu.Unlock()
+	s.cancel()
 }
 
 // Wait 业务作用：观察已停止 owner 的实际存储关闭，不把暂时空闲当作完成。
@@ -253,6 +275,8 @@ func (c *LocalCache) Snapshot() LocalCacheSnapshot {
 		Scenes:        len(s.scenes),
 		Active:        s.active,
 		Capacity:      s.config.MaxOperations,
+		Loading:       s.loading,
+		LoadCapacity:  s.config.MaxLoads,
 		UsedCostBytes: s.config.MaxCostBytes - s.cache.RemainingCost(),
 		MaxCostBytes:  s.config.MaxCostBytes,
 		MaxEntries:    s.config.MaxEntries,

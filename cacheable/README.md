@@ -6,7 +6,7 @@
 
 | 入口 | 存储与编码 | 初始化 |
 | --- | --- | --- |
-| `LocalScene[T].Get/Put` | 独立 owner 的纯本地 JSON 值，固定类型/硬过期合同 | `NewLocalCache` 后 `RegisterLocalScene[T]` |
+| `LocalScene[T].Get/Put/GetOrLoad` | 独立 owner 的纯本地 JSON 值，固定类型/硬过期与有界回源 | `NewLocalCache` 后 `RegisterLocalScene[T]` |
 | `Cached[T]` | 本地 scene/key + Redis 完整 key，JSON 编解码 | 宿主创建 `CacheLayer`，通过 `Init` 安装全局来源 |
 | `CacheLayer.GetOrLoad` | Redis 字符串与原始字节回源 | `NewCacheLayer(client, cacheTTLSecs, nullTTLSecs)` |
 | `GroupedCache.GetOrLoad` | Redis Hash 的 group/field 与原始字节 | `PrepareGroupedCache(ctx, client, ttlSeconds)` |
@@ -16,7 +16,7 @@
 
 普通两层入口用 `Cached[T](ctx, scene, key, refreshMs, expireMs, loader)`。场景名必须稳定，同一 scene 使用同一值类型和刷新约定；不能把用户输入直接扩展为无限场景。刷新/过期参数单位为毫秒，CacheLayer 构造器 TTL 单位为秒。宿主校验正负、范围和刷新早于硬过期的关系。
 
-只需手动存取本地数据时，使用 `LocalCache` 和 `LocalScene[T]`。注册阶段检查同名类型与 TTL，全部场景共享条目/成本/操作预算，每次读取独立解码，明确区分未命中、业务缺失与零值。它有自己的 StopAdmission/Wait/Close，不安装全局缓存；详见[纯本地缓存](LOCAL_CACHE.md)。
+纯本地数据使用 `LocalCache` 和 `LocalScene[T]`。注册阶段检查同名类型与 TTL，全部场景共享条目/成本/操作/回源预算，每次读取独立解码，明确区分未命中、业务缺失与零值。GetOrLoad 在缺失时共享加载，等待者取消不撤销实际回源；StopAdmission/Wait/Close 保留排干责任，不安装全局缓存。详见[纯本地缓存](LOCAL_CACHE.md)。
 
 L2 只使用传入完整 key，不自动包含 scene 或 tenant；调用方负责跨场景与租户隔离。L1 异步写入和容量淘汰允许再次加载，不能依赖命中证明某业务只执行一次。值含 map、slice 或指针时按只读约定使用，接口没有通用深拷贝。
 

@@ -6,8 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
+
+	"nasa/nalog"
 )
 
 var (
@@ -22,6 +25,8 @@ type Gate struct {
 	open      bool
 	closed    bool
 	activated chan struct{}
+	revision  uint64
+	logger    *slog.Logger
 }
 
 // Admit 业务作用：将短暂的本地受理动作与全局开放/关闭线性化。
@@ -62,12 +67,18 @@ func (g *Gate) Activation() <-chan struct{} {
 // 返回：owner 已关闭时拒绝，成功时唤醒等待开放的循环。
 func (g *Gate) activate() error {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.closed {
+		g.mu.Unlock()
 		return ErrClosed
 	}
 	g.open = true
 	close(g.activated)
+	g.revision++
+	revision := g.revision
+	g.mu.Unlock()
+	if g.logger != nil {
+		g.logger.Info("application admission opened", "operation", "admission_open", "state_sequence", revision)
+	}
 	return nil
 }
 
@@ -76,9 +87,18 @@ func (g *Gate) activate() error {
 // 返回：无返回值；关闭不可逆且可重复。
 func (g *Gate) stop() {
 	g.mu.Lock()
+	changed := !g.closed
 	g.closed = true
 	g.open = false
+	if changed {
+		g.revision++
+	}
+	revision := g.revision
 	g.mu.Unlock()
+	// 先撤销准入再执行日志 I/O，输出阻塞不能延后保护态；序号区分并发观察顺序。
+	if changed && g.logger != nil {
+		g.logger.Info("application admission closed", "operation", "admission_stop", "state_sequence", revision)
+	}
 }
 
 // Component 描述一个独立 owner 的依赖和阶段；空回调表示该阶段没有动作。
@@ -95,6 +115,7 @@ type Component struct {
 
 // Report 是独立的关闭观察结果，不把等待超时记为工作已终止。
 type Report struct {
+	OwnerID uint64   // 当前进程内的应用实例身份，用于关联同名组件的不同生命周期。
 	Ready   bool     // 当前是否开放新业务。
 	Closed  bool     // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
 	Pending []string // 尚未确认释放的组件，按依赖准备顺序排列。
@@ -103,26 +124,35 @@ type Report struct {
 
 // Application 拥有冻结计划、共享准入、已取得资源和持续的关闭责任。
 type Application struct {
-	mu          sync.Mutex
-	plan        []Component
-	gate        *Gate
-	directory   *directory
-	started     bool
-	stopping    bool
-	closed      bool
-	prepared    int
-	released    map[string]bool
-	startupDone chan struct{}
-	stopAttempt chan struct{}
-	startCancel context.CancelFunc
-	failure     error
+	mu            sync.Mutex
+	plan          []Component
+	gate          *Gate
+	directory     *directory
+	started       bool
+	stopping      bool
+	closed        bool
+	prepared      int
+	released      map[string]bool
+	startupDone   chan struct{}
+	stopAttempt   chan struct{}
+	startCancel   context.CancelFunc
+	failure       error
+	id            uint64
+	logger        *slog.Logger
+	observations  []componentObservation
+	waitFault     nalog.EventGate
+	criticalFault nalog.EventGate
+	startFault    nalog.EventGate
 }
 
 // New 业务作用：在任何资源 I/O 前检查组件重名、缺失依赖和依赖环并冻结顺序。
 // 参数说明：
 // - components：应用所有启用的组件；未列出的组件不会初始化。
 // 返回：尚未启动的应用；非法计划不执行任何回调。
-func New(components ...Component) (*Application, error) {
+func New(components ...Component) (application *Application, result error) {
+	defer func() {
+		observePlanResult(len(components), result)
+	}()
 	byName := make(map[string]Component, len(components))
 	for _, component := range components {
 		if component.Name == "" || strings.TrimSpace(component.Name) != component.Name {
@@ -168,12 +198,20 @@ func New(components ...Component) (*Application, error) {
 			return nil, err
 		}
 	}
+	id := applicationSequence.Add(1)
+	logger := newApplicationLogger(id)
 	return &Application{
-		plan:        plan,
-		gate:        &Gate{activated: make(chan struct{})},
-		directory:   &directory{entries: make(map[resourceKey]resourceEntry)},
-		released:    make(map[string]bool),
-		startupDone: make(chan struct{}),
+		plan: plan,
+		gate: &Gate{
+			activated: make(chan struct{}),
+			logger:    logger,
+		},
+		directory:    &directory{entries: make(map[resourceKey]resourceEntry)},
+		released:     make(map[string]bool),
+		startupDone:  make(chan struct{}),
+		id:           id,
+		logger:       logger,
+		observations: make([]componentObservation, len(plan)),
 	}, nil
 }
 
@@ -192,17 +230,18 @@ func (a *Application) Start(ctx context.Context) error {
 	a.mu.Lock()
 	if a.started {
 		a.mu.Unlock()
-		return ErrStarted
+		return a.rejectStart(ErrStarted)
 	}
 	if a.stopping {
 		a.mu.Unlock()
-		return ErrClosed
+		return a.rejectStart(ErrClosed)
 	}
 	a.started = true
 	startup, cancel := context.WithCancel(ctx)
 	a.startCancel = cancel
 	a.mu.Unlock()
 	defer cancel()
+	a.logger.Info("application startup started", "operation", "startup", "components", len(a.plan))
 	err := a.startPlan(startup)
 	a.mu.Lock()
 	a.failure = errors.Join(a.failure, err)
@@ -228,22 +267,23 @@ func (a *Application) startPlan(ctx context.Context) error {
 		a.prepared = i + 1
 		a.mu.Unlock()
 		scope := a.directory.scope(component, a.gate)
-		err := phase(component.Name, "prepare", func() error {
+		err := a.runPhase(i, stagePrepare, func() error {
+			// 先冻结登记权限再发布阶段完成日志，输出延迟不能延长资源登记窗口。
+			defer scope.freeze()
 			if component.Prepare != nil {
 				return component.Prepare(ctx, scope)
 			}
 			return nil
 		})
-		scope.freeze()
 		if err != nil {
 			return err
 		}
 	}
-	for _, component := range a.plan {
+	for i, component := range a.plan {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := phase(component.Name, "start", func() error {
+		if err := a.runPhase(i, stageStart, func() error {
 			if component.Start != nil {
 				return component.Start(ctx)
 			}
@@ -269,6 +309,13 @@ func (a *Application) Shutdown(ctx context.Context) error {
 	case <-attempt:
 		return a.Snapshot().Err
 	case <-ctx.Done():
+		// 同时可见完成与取消时保留真实终态，避免把已经完成的关闭记成仍在等待。
+		select {
+		case <-attempt:
+			return a.Snapshot().Err
+		default:
+		}
+		a.observeShutdownWait(ctx.Err())
 		return errors.Join(ctx.Err(), a.Snapshot().Err)
 	}
 }
@@ -285,6 +332,15 @@ func (a *Application) Fail(cause error) {
 	a.failure = errors.Join(a.failure, cause)
 	a.mu.Unlock()
 	a.beginStop()
+	decision := a.criticalFault.Failure()
+	if decision.Emit {
+		a.logger.Error("critical application owner failed",
+			"operation", "critical_failure",
+			"reason", lifecycleReason(cause),
+			"suppressed", decision.Suppressed,
+			"event_sequence", decision.Sequence,
+		)
+	}
 }
 
 // beginStop 业务作用：线性化同一 owner 的停止请求，最多保留一个后台收尾过程。
@@ -323,10 +379,10 @@ func (a *Application) beginStop() <-chan struct{} {
 func (a *Application) stopPlan(attempt chan struct{}) {
 	<-a.startupDone
 	a.mu.Lock()
-	var plan []Component
-	for _, component := range a.plan[:a.prepared] {
+	var plan []int
+	for index, component := range a.plan[:a.prepared] {
 		if !a.released[component.Name] {
-			plan = append(plan, component)
+			plan = append(plan, index)
 		}
 	}
 	a.mu.Unlock()
@@ -339,8 +395,8 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 		a.mu.Unlock()
 	}()
 	for i := len(plan) - 1; i >= 0; i-- {
-		component := plan[i]
-		failures = errors.Join(failures, phase(component.Name, "stop admission", func() error {
+		component := a.plan[plan[i]]
+		failures = errors.Join(failures, a.runPhase(plan[i], stageStop, func() error {
 			if component.StopAdmission != nil {
 				component.StopAdmission()
 			}
@@ -352,8 +408,8 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 		return
 	}
 	for i := len(plan) - 1; i >= 0; i-- {
-		component := plan[i]
-		err := phase(component.Name, "drain", func() error {
+		component := a.plan[plan[i]]
+		err := a.runPhase(plan[i], stageDrain, func() error {
 			if component.Drain != nil {
 				return component.Drain(context.Background())
 			}
@@ -365,10 +421,10 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 		}
 	}
 	for i := len(plan) - 1; i >= 0; i-- {
-		component := plan[i]
+		component := a.plan[plan[i]]
 		// 借用句柄可能仍在收尾，先撤销新借用并等已有借用结束，再关闭物理资源。
 		a.directory.retire(component.Name)
-		err := phase(component.Name, "close", func() error {
+		err := a.runPhase(plan[i], stageClose, func() error {
 			if component.Close != nil {
 				return component.Close()
 			}
@@ -384,6 +440,17 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 		a.mu.Unlock()
 	}
 	a.mu.Lock()
+	hasErrors := a.failure != nil
+	a.mu.Unlock()
+	decision := a.waitFault.Recovery()
+	a.logger.Info("application shutdown completed",
+		"operation", "shutdown_complete",
+		"had_errors", hasErrors,
+		"suppressed", decision.Suppressed,
+		"event_sequence", decision.Sequence,
+		"critical_suppressed", a.criticalFault.Snapshot().Suppressed,
+	)
+	a.mu.Lock()
 	a.closed = true
 	a.mu.Unlock()
 }
@@ -395,9 +462,10 @@ func (a *Application) Snapshot() Report {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	report := Report{
-		Ready:  a.gate.Ready(),
-		Closed: a.closed,
-		Err:    a.failure,
+		OwnerID: a.id,
+		Ready:   a.gate.Ready(),
+		Closed:  a.closed,
+		Err:     a.failure,
 	}
 	for _, component := range a.plan[:a.prepared] {
 		if !a.released[component.Name] {
@@ -416,7 +484,7 @@ func (a *Application) Snapshot() Report {
 func phase(name, stage string, action func() error) (err error) {
 	defer func() {
 		if recover() != nil {
-			err = fmt.Errorf("napp: %s %s panicked", name, stage)
+			err = fmt.Errorf("napp: %s %s: %w", name, stage, errPhasePanic)
 		}
 	}()
 	if err = action(); err != nil {

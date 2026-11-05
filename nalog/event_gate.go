@@ -12,6 +12,13 @@ type EventDecision struct {
 	Sequence   uint64
 }
 
+// EventGateSnapshot 提供当前故障窗口的未报告计数，供终止状态汇总而不伪造恢复。
+type EventGateSnapshot struct {
+	Active     bool
+	Suppressed uint64
+	Sequence   uint64
+}
+
 // EventGate 对一个固定事件来源限频，不按用户、请求或历史 key 建立索引；使用后不得复制。
 // 零值使用 30 秒窗口，宿主应为每个有限事件类别持有固定实例。
 type EventGate struct {
@@ -87,6 +94,19 @@ func (g *EventGate) Recovery() EventDecision {
 	g.next = time.Time{}
 	g.suppressed = 0
 	return decision
+}
+
+// Snapshot 业务作用：读取仍处于故障状态的抑制事实，不解除故障或重置限频窗口。
+// 参数说明: 无。
+// 返回：独立值副本，可在 owner 最终关闭时汇总不可恢复故障的剩余抑制数。
+func (g *EventGate) Snapshot() EventGateSnapshot {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return EventGateSnapshot{
+		Active:     g.active,
+		Suppressed: g.suppressed,
+		Sequence:   g.sequence,
+	}
 }
 
 // incrementEventCounter 业务作用：保持长期故障计数和事件顺序单调。

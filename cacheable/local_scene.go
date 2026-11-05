@@ -10,10 +10,14 @@ import (
 	"unicode/utf8"
 )
 
-// LocalSceneConfig 冻结一个类型化场景的硬过期合同。
+// LocalSceneConfig 冻结一个类型化场景的硬过期、可选软刷新及失败退避合同。
 type LocalSceneConfig struct {
 	// ExpireAfter 从本次写入起计时，必须为正且不超过 365 天；读取不续期。
 	ExpireAfter time.Duration
+	// RefreshAfter 为软刷新阈值；零关闭软刷新，启用时必须小于 ExpireAfter。
+	RefreshAfter time.Duration
+	// RetryAfter 为刷新失败或容量拒绝后的独立退避；启用刷新时为正且不大于 ExpireAfter。
+	RetryAfter time.Duration
 }
 
 // LocalResult 区分尚未命中、业务缺失哨兵与含零值的业务结果。
@@ -36,13 +40,15 @@ type localEntry struct {
 	data      []byte
 	found     bool
 	expiresAt time.Time
+	// nextRefreshAttempt 仅在 owner 锁内读写；不改变正文、成功时间或硬过期点。
+	nextRefreshAttempt time.Time
 }
 
-// RegisterLocalScene 业务作用：在有限注册表中冻结场景值类型与 TTL，避免首次读取隐式决定合同。
+// RegisterLocalScene 业务作用：在有限注册表中冻结值类型、TTL 与刷新策略，避免首次读取隐式决定合同。
 // 参数说明：
 // - owner：显式创建且仍允许准入的本地缓存。
 // - name：1..128 字节的有效 UTF-8 原文，不做 trim 或 Unicode 归一化。
-// - config：固定的正硬过期期限，不超过 365 天。
+// - config：固定的正硬过期期限，不超过 365 天；启用软刷新时还需正刷新阈值及独立失败退避。
 // 返回：同名同类型同配置复用注册；冲突、关闭或场景容量不足返回错误，不覆盖已有合同。
 func RegisterLocalScene[T any](owner *LocalCache, name string, config LocalSceneConfig) (*LocalScene[T], error) {
 	if owner == nil || owner.state == nil {
@@ -52,6 +58,11 @@ func RegisterLocalScene[T any](owner *LocalCache, name string, config LocalScene
 		return nil, ErrLocalKey
 	}
 	if config.ExpireAfter <= 0 || config.ExpireAfter > 365*24*time.Hour {
+		return nil, ErrLocalConfig
+	}
+	if config.RefreshAfter < 0 || config.RefreshAfter >= config.ExpireAfter ||
+		(config.RefreshAfter == 0 && config.RetryAfter != 0) ||
+		(config.RefreshAfter > 0 && (config.RetryAfter <= 0 || config.RetryAfter > config.ExpireAfter)) {
 		return nil, ErrLocalConfig
 	}
 	s := owner.state
@@ -181,7 +192,9 @@ func (s *localOwnerState) publish(ctx context.Context, scene *localSceneState, g
 	if generation != scene.generation {
 		return false, ErrLocalSuperseded
 	}
-	entry.expiresAt = time.Now().Add(scene.config.ExpireAfter)
+	now := time.Now()
+	entry.expiresAt = now.Add(scene.config.ExpireAfter)
+	entry.nextRefreshAttempt = now.Add(scene.config.RefreshAfter)
 	// Ristretto 原位更新只调整成本而不重新淘汰；先删除并排干，再按新增准入保持成本上界。
 	// owner 锁同时串行化全部存储变更，避免 Set 队列丢弃更新后的成本记账。
 	s.cache.Del(identity)

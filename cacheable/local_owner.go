@@ -49,16 +49,20 @@ type LocalCacheConfig struct {
 
 // LocalCacheSnapshot 提供 owner 准入、使用者和存储策略的观察值。
 type LocalCacheSnapshot struct {
-	Closed        bool
-	Drained       bool
-	Scenes        int
-	Active        int
-	Capacity      int
-	Loading       int
-	LoadCapacity  int
-	UsedCostBytes int64
-	MaxCostBytes  int64
-	MaxEntries    int
+	Closed           bool
+	Drained          bool
+	Scenes           int
+	Active           int
+	Capacity         int
+	Loading          int
+	LoadCapacity     int
+	UsedCostBytes    int64
+	MaxCostBytes     int64
+	MaxEntries       int
+	RefreshStarted   uint64
+	RefreshSucceeded uint64
+	RefreshFailed    uint64
+	RefreshRejected  uint64
 }
 
 // LocalCache 拥有共享的 Ristretto 和有界场景注册表；复制句柄共享同一关闭状态。
@@ -68,20 +72,24 @@ type LocalCache struct {
 }
 
 type localOwnerState struct {
-	mu      sync.Mutex
-	config  LocalCacheConfig
-	cache   *ristretto.Cache[string, *localEntry]
-	scenes  map[string]*localSceneState
-	minCost int64
-	active  int
-	closed  bool
-	closing bool
-	drained bool
-	done    chan struct{}
-	ctx     context.Context
-	cancel  context.CancelFunc
-	loading int
-	flights map[string]*localFlight
+	mu               sync.Mutex
+	config           LocalCacheConfig
+	cache            *ristretto.Cache[string, *localEntry]
+	scenes           map[string]*localSceneState
+	minCost          int64
+	active           int
+	closed           bool
+	closing          bool
+	drained          bool
+	done             chan struct{}
+	ctx              context.Context
+	cancel           context.CancelFunc
+	loading          int
+	flights          map[string]*localFlight
+	refreshStarted   uint64
+	refreshSucceeded uint64
+	refreshFailed    uint64
+	refreshRejected  uint64
 }
 
 type localSceneState struct {
@@ -184,13 +192,13 @@ func (s *localOwnerState) release() {
 
 // startCloseIfDrained 业务作用：持有 owner 锁时，将底层关闭交给唯一持续收尾者。
 // 参数说明: 无。
-// 返回：仍有使用者时不关闭；没有使用者时启动一次 Ristretto 排干，实际完成才通知 Wait。
+// 返回：仍有调用者或实际回源时不关闭；责任归零后启动一次 Ristretto 排干，实际完成才通知 Wait。
 func (s *localOwnerState) startCloseIfDrained() {
 	if !s.closed || s.active != 0 || s.loading != 0 || s.closing {
 		return
 	}
 	s.closing = true
-	// Ristretto Close 不允许与 Get/Set/Clear 交错，因此先确认所有使用者真实退出。
+	// Ristretto Close 不允许与 Get/Set/Clear 交错，因此先确认调用者与共享执行都已真实退出。
 	go s.closeStorage()
 }
 
@@ -270,15 +278,19 @@ func (c *LocalCache) Snapshot() LocalCacheSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return LocalCacheSnapshot{
-		Closed:        s.closed,
-		Drained:       s.drained,
-		Scenes:        len(s.scenes),
-		Active:        s.active,
-		Capacity:      s.config.MaxOperations,
-		Loading:       s.loading,
-		LoadCapacity:  s.config.MaxLoads,
-		UsedCostBytes: s.config.MaxCostBytes - s.cache.RemainingCost(),
-		MaxCostBytes:  s.config.MaxCostBytes,
-		MaxEntries:    s.config.MaxEntries,
+		Closed:           s.closed,
+		Drained:          s.drained,
+		Scenes:           len(s.scenes),
+		Active:           s.active,
+		Capacity:         s.config.MaxOperations,
+		Loading:          s.loading,
+		LoadCapacity:     s.config.MaxLoads,
+		UsedCostBytes:    s.config.MaxCostBytes - s.cache.RemainingCost(),
+		MaxCostBytes:     s.config.MaxCostBytes,
+		MaxEntries:       s.config.MaxEntries,
+		RefreshStarted:   s.refreshStarted,
+		RefreshSucceeded: s.refreshSucceeded,
+		RefreshFailed:    s.refreshFailed,
+		RefreshRejected:  s.refreshRejected,
 	}
 }

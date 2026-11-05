@@ -46,7 +46,7 @@ func cacheUser(ctx context.Context) (err error) {
 
 场景名是 1..128 字节有效 UTF-8 原文，不执行 trim 或归一化；同名相同 Go 类型与 TTL 会复用注册，任一不同返回 `ErrLocalContract`。注册表满时返回 `ErrLocalSceneFull`，名称应来自有限配置，不能直接使用任意请求参数。
 
-入口提供手动 `Put`、硬过期 `Get`、有界共享 `GetOrLoad`、按 key `Remove` 和整场景 `Clear`。Get 只读取，GetOrLoad 在缺失或硬过期时回源；当前不提供软刷新窗口。全局 `Cached[T]` 的两层读取及刷新使用另一套存储，不能将两个入口混用为同一个 scene owner。
+入口提供手动 `Put`、硬过期 `Get`、有界共享 `GetOrLoad`、软刷新 `GetRefresh`、按 key `Remove` 和整场景 `Clear`。Get 只读取，GetOrLoad 在缺失或硬过期时回源，GetRefresh 另在软刷新窗口触发加载。全局 `Cached[T]` 的两层读取及刷新使用另一套存储，不能将两个入口混用为同一个 scene owner。
 
 ## 共享加载
 
@@ -59,6 +59,29 @@ loader 使用 owner 的固定 LoadTimeout，不继承首个调用者的 context 
 共享回源会把业务值编码一次，再为每个等待者独立解码。found=false 表示业务明确缺失，零值可配合 found=true；错误不缓存。Ristretto 没有保留回填项时，当前等待者仍可以收到成功的加载结果，未来请求可能再次回源。
 
 loader 或共享编码过程中的 panic 和 Goexit 分别转换为 `ErrLocalLoadPanic`、`ErrLocalLoadExited`，不包含原始 panic 正文，不自动重放。共享期限已耗尽或 owner 已关闭时，不发起新的业务回调或新的回填；已经发布的条目不因等待超时自动撤回。
+
+## 软刷新与失败退避
+
+场景配置 `RefreshAfter=0, RetryAfter=0` 时关闭软刷新，此时调用 GetRefresh 返回 ErrLocalConfig。启用时必须满足 `0 < RefreshAfter < ExpireAfter`，并设置 `0 < RetryAfter <= ExpireAfter`。这两个参数同样属于场景注册合同，不能在相同名称下静默更换。
+
+`GetRefresh(ctx, key, syncReload, loader)` 返回 `(value, found, error)`，按以下状态运行：
+
+| 读取时的状态 | 行为 |
+| --- | --- |
+| 新鲜窗口 | 返回当前值，不执行 loader |
+| 刷新窗口且无在途加载 | 取得共享回源额度后触发一次刷新 |
+| `syncReload=true` 且当前调用取得刷新权 | 等待新值；失败时仅可回退到仍有效的原条目 |
+| `syncReload=false` 且取得刷新权 | 立即返回旧值，owner 继续执行刷新 |
+| 已有同身份加载或尚在退避 | 返回未硬过期的旧值，不再启动刷新 |
+| 缺失或硬过期 | 等待已有共享执行或发起缺失回源，失败向调用方返回 |
+
+同步模式只让取得刷新权的调用等待，其它仍处于刷新窗口的读取者直接返回旧值。当前调用取消只退出自己的等待。硬过期时不会因为“有刷新正在进行”就继续提供旧值，而是加入同一个实际加载；已到共享期限但仍未退出的加载也不能被第二个 loader 替换。
+
+刷新失败只设置该旧条目的下一次尝试时间，硬过期点保持不动。容量满也使用独立退避并返回尚可用的旧值，不增加无界后台队列。后续读取才可能触发下一次尝试，没有轮询或定时重试任务。新手动值不会继承旧刷新失败的退避。
+
+同步刷新等待可能跨越硬过期或显式失效。回退前再次检查 owner、场景代际、原条目身份和硬过期资格；原条目已失效、被替换、过期或 owner 已关闭时，返回加载错误，不交付捕获的旧值。已经开始解码的读取仍按准入时取得的值完成，这不是端到端最大响应数据年龄保证。
+
+`RefreshStarted` 计实际取得额度的软刷新，`RefreshSucceeded`、`RefreshFailed` 在共享执行真实结束后计数；共享等待先超时不提前增加终态计数。`RefreshRejected` 计达到回源容量而未启动的刷新，退避期间的读取不重复增加。缺失加载不计入软刷新计数，失败原因可以由同步调用的 loader 记录脱敏分类。
 
 ## 缺失与值所有权
 
@@ -76,7 +99,7 @@ loader 或共享编码过程中的 panic 和 Goexit 分别转换为 `ErrLocalLoa
 
 ## 时间与失效
 
-场景 `ExpireAfter` 必须大于零且不超过 365 天，从每次成功写入时计时。Get 不续期；业务缺失哨兵使用相同 TTL。失败的编码不更新旧值的年龄。TTL 表示进入本层后的保留时间，不代表数据库数据的新鲜度。
+场景 `ExpireAfter` 必须大于零且不超过 365 天，从每次成功写入时计时。普通读取不续期；成功回源/刷新或手动 Put 重新计时，业务缺失哨兵使用相同 TTL。失败的加载或编码不更新旧值的年龄。TTL 表示进入本层后的保留时间，不代表数据库数据的新鲜度。
 
 `Remove` 排干当前代际中一个 key 的删除，不影响其它场景，但不阻止先前已开始的 Put 或 loader 随后写入。手动 Put 也不撤销同 key 已在运行的 loader，两者可能按实际发布时间覆盖。`Clear` 推进整个场景的代际：随后准入的读取不读取旧代际，先前尚未发布的 Put 或 loader 返回 `ErrLocalSuperseded`。已经准入的读取可以完成；旧 loader 继续计费到真实退出，旧条目仍占存储策略容量，直到原 TTL、淘汰或 owner 关闭时回收。
 

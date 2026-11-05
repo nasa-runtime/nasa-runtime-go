@@ -13,6 +13,7 @@ type localFlight struct {
 	done   chan struct{}
 	entry  *localEntry
 	err    error
+	stale  *localEntry
 }
 
 // lookup 业务作用：取得仍在硬过期窗口内的不可变本地条目。
@@ -68,6 +69,19 @@ func (c *LocalScene[T]) GetOrLoad(ctx context.Context, key string, loader func(c
 		return zero, false, err
 	}
 	defer s.release()
+	return c.loadAccepted(ctx, key, generation, loader)
+}
+
+// loadAccepted 业务作用：为已取得调用容量的读取者复用命中或有界共享回源。
+// 参数说明：
+// - ctx：当前读取者的独立等待预算。
+// - key：业务 key 原文。
+// - generation：本调用已冻结的场景代际。
+// - loader：缺失时用于 owner 回源的同步函数。
+// 返回：独立解码值及存在标记；实际执行容量和等待容量分别保留到各自结束。
+func (c *LocalScene[T]) loadAccepted(ctx context.Context, key string, generation uint64, loader func(context.Context) (T, bool, error)) (T, bool, error) {
+	var zero T
+	s := c.owner
 	identity := c.scene.identity(generation, key)
 	if entry := s.lookup(identity); entry != nil {
 		return decodeLocalEntry[T](ctx, entry)
@@ -109,24 +123,37 @@ func (c *LocalScene[T]) GetOrLoad(ctx context.Context, key string, loader func(c
 		go executeLocalLoad(s, c.scene, generation, key, identity, flight, loader)
 	}
 	s.mu.Unlock()
+	entry, err := waitLocalFlight(ctx, flight)
+	if err != nil {
+		return zero, false, err
+	}
+	return decodeLocalEntry[T](ctx, entry)
+}
+
+// waitLocalFlight 业务作用：独立观察同一共享执行的终态，不改变其实际执行责任。
+// 参数说明：
+// - ctx：当前等待者的取消与期限。
+// - flight：已登记、由唯一执行者发布终态的票据。
+// 返回：已确认的编码结果或失败；共享执行期限到达可先返回，票据仍保留到实际退出。
+func waitLocalFlight(ctx context.Context, flight *localFlight) (*localEntry, error) {
 	select {
 	case <-ctx.Done():
-		return zero, false, ctx.Err()
+		return nil, ctx.Err()
 	case <-flight.done:
 	case <-flight.ctx.Done():
 		select {
 		case <-flight.done:
 		default:
-			return zero, false, flight.ctx.Err()
+			return nil, flight.ctx.Err()
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return zero, false, err
+		return nil, err
 	}
 	if flight.err != nil {
-		return zero, false, flight.err
+		return nil, flight.err
 	}
-	return decodeLocalEntry[T](ctx, flight.entry)
+	return flight.entry, nil
 }
 
 // executeLocalLoad 业务作用：持有共享回源责任到 loader、编码及回填实际结束，再公布唯一终态。
@@ -157,6 +184,17 @@ func executeLocalLoad[T any](owner *localOwnerState, scene *localSceneState, gen
 			flight.entry = entry
 		}
 		flight.err = err
+		if flight.stale != nil {
+			if err == nil {
+				owner.refreshSucceeded++
+			} else {
+				owner.refreshFailed++
+				// 只给仍是当前值的旧项设置退避；失败不能延长硬过期或污染后来手动写入的项。
+				if !owner.closed && scene.generation == generation && owner.lookup(identity) == flight.stale {
+					flight.stale.nextRefreshAttempt = time.Now().Add(scene.config.RetryAfter)
+				}
+			}
+		}
 		// 最后一个等待者离开不移除单飞项；只在真实正文与 defer 结束后归还回源额度。
 		delete(owner.flights, identity)
 		owner.loading--

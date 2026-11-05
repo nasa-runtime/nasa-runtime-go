@@ -38,7 +38,13 @@ err := scheduler.Register("refresh", "catalog", nasched.FixedDelay{
 
 ## 其它入口与边界
 
-包级 `Register/Start/Shutdown` 和 `TimeWheel` 是独立入口，不继承上述 owner 与容量合同。`TimeWheel` 通过 `AddTimer` 和 `Cancel` 管理本地延迟触发，不能据 Stop 推断所有已启动回调都已退出。
+包级 `Register/Start/Shutdown` 是独立兼容入口，任务签名为 `func() error`，不接收运行时 context，也没有共享总容量。注册只接受配置值，cron 表达式与时区在 Start 时完整准备；失败候选不会提前运行其它任务。同次包级启动的 cron 使用相同 Zone；解析器保留自己的表达式扩展，不能据此宣称与受管 Scheduler 或持久调度协议的接受集合相同。`FixedRate.MaxInFlight=0` 与 cron 都允许重叠，调用方应自行限制注册规模和并发资源。
+
+包级 Start 的父 context 取消或 Shutdown 都先撤销触发资格，再排干 cron、非 cron 循环、已受理正文与日志。Shutdown 在全局注册锁外等待，重复调用观察同一个执行域，没有等待期限；正文不能同步等待自身所属执行域 Shutdown。旧实例实际结束前 Start 拒绝重新启动，结束后可用原注册集合启动新实例；Reset 仅在没有活动或排干实例时清空集合。普通 panic 被隔离，正文 Goexit 会撤销整个兼容执行域，防止串行循环消失后仍宣称运行正常。
+
+包级事件也走 `nalog.For("nasched")`，以 `runtime=legacy`、每次启动独立的 `owner_id` 和按注册顺序分配的 `task_id` 关联，不记录原始名称、表达式、错误、panic 或堆栈。失败按每个注册任务的固定类别限频，成功执行记录恢复及抑制数，关闭摘要保留未恢复计数。取消为 INFO、期限耗尽与容量拒绝为 WARN、业务失败与异常退出为 ERROR；cron 内部日志通过统一适配器进入 DEBUG 或有限 ERROR。真实并发名额包含正文后的日志输出，慢日志不持准入或注册锁。
+
+`TimeWheel` 是另一独立入口，通过 `AddTimer` 和 `Cancel` 管理本地延迟触发，不能据 Stop 推断所有已启动回调都已退出。
 
 没有 RedisJob、分布式同拍去重、领导者调度或崩溃恢复账本。多副本会分别触发；业务需要唯一效果时应在持久数据面裁决。
 

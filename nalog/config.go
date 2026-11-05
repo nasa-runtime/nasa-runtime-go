@@ -53,6 +53,9 @@ func ParseByteSize(input string) (ByteSize, error) {
 	}
 	n, err := strconv.ParseInt(num, 10, 64)
 	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return ByteSize{}, fmt.Errorf("%w: %q", ErrSizeOverflow, input)
+		}
 		return ByteSize{}, fmt.Errorf("%w: %q", ErrInvalidSize, input)
 	}
 	var mult int64
@@ -112,6 +115,8 @@ func (b *ByteSize) UnmarshalYAML(value *yaml.Node) error {
 var (
 	ErrLogConfig    = errors.New("log configuration or path context missing")
 	ErrInvalidLevel = errors.New("invalid log level filter")
+	// ErrInvalidPathPolicy 表示上下文不是组件支持的缺失路径策略，不能据此静默禁用文件。
+	ErrInvalidPathPolicy = errors.New("invalid missing log path policy")
 	// ErrZeroMaxFileSize max_file_size == 0（会导致几乎每条日志都滚动）。
 	ErrZeroMaxFileSize = errors.New("max_file_size must be > 0")
 	// ErrZeroTotalSizeCap total_size_cap == 0（必须拒绝）。
@@ -382,8 +387,11 @@ type ResolvedLogConfig struct {
 
 // BootstrapLevel 业务作用：确定应用启动时的默认日志级别表达式。
 // 参数说明: 无。
-// 返回：非空配置去除首尾空白；未配置时返回 info，合法性由配置解析检查。
+// 返回：非空配置去除首尾空白；空接收者或未配置时返回 info，合法性由配置解析检查。
 func (c *LogConfig) BootstrapLevel() string {
+	if c == nil {
+		return "info"
+	}
 	l := strings.TrimSpace(c.Level)
 	if l == "" {
 		return "info"
@@ -394,8 +402,15 @@ func (c *LogConfig) BootstrapLevel() string {
 // resolvePath 业务作用：按显式目录和缺失路径策略确定文件输出位置。
 // 参数说明：
 // - ctx：应用名、默认根与缺失路径策略。
-// 返回：目录及来源；只控制台时目录为空，缺少必要应用名时返回错误。
+// 返回：目录及来源；只控制台时目录为空，空配置/上下文、未知策略或缺少必要应用名时返回错误。
 func (c *LogConfig) resolvePath(ctx *LogContext) (string, LogPathSource, error) {
+	if c == nil || ctx == nil {
+		return "", PathDisabled, ErrLogConfig
+	}
+	if ctx.MissingPathPolicy != PolicyConsoleOnly && ctx.MissingPathPolicy != PolicyJavaDefault {
+		// 未知策略不能被显式目录暂时掩盖，否则后续移除路径时会无声丢失文件输出。
+		return "", PathDisabled, ErrInvalidPathPolicy
+	}
 	if c.Path != nil {
 		p := strings.TrimSpace(*c.Path)
 		if p != "" {
@@ -414,13 +429,13 @@ func (c *LogConfig) resolvePath(ctx *LogContext) (string, LogPathSource, error) 
 		dir := strings.TrimRight(ctx.DefaultLogRoot, "/") + "/" + name
 		return dir, PathJavaDefault, nil
 	default:
-		return "", PathDisabled, nil
+		return "", PathDisabled, ErrInvalidPathPolicy
 	}
 }
 
 // resolvedMaxFileSize 业务作用：按字节字段、兼容 MiB 字段和默认值确定单文件阈值。
 // 参数说明: 无。
-// 返回：有效字节容量；零或换算溢出返回错误。
+// 返回：1..MaxInt64 的有效字节容量；负值、零或换算溢出返回错误。
 func (c *LogConfig) resolvedMaxFileSize() (int64, error) {
 	var bytes int64
 	switch {
@@ -428,12 +443,18 @@ func (c *LogConfig) resolvedMaxFileSize() (int64, error) {
 		bytes = c.MaxFileSize.Bytes
 	case c.MaxFileSizeMB != nil:
 		mb := *c.MaxFileSizeMB
+		if mb < 0 {
+			return 0, ErrInvalidSize
+		}
 		if mb != 0 && mb > (1<<63-1)/(1024*1024) {
 			return 0, fmt.Errorf("%w: %dMB", ErrSizeOverflow, mb)
 		}
 		bytes = mb * 1024 * 1024
 	default:
 		bytes = defaultMaxFileSize
+	}
+	if bytes < 0 {
+		return 0, ErrInvalidSize
 	}
 	if bytes == 0 {
 		return 0, ErrZeroMaxFileSize
@@ -443,7 +464,7 @@ func (c *LogConfig) resolvedMaxFileSize() (int64, error) {
 
 // resolvedTotalSizeCap 业务作用：确定每类历史归档的字节预算。
 // 参数说明: 无。
-// 返回：有效字节容量；零或换算溢出返回错误，活动文件不计入此值。
+// 返回：1..MaxInt64 的有效字节容量；负值、零或换算溢出返回错误，活动文件不计入此值。
 func (c *LogConfig) resolvedTotalSizeCap() (int64, error) {
 	var bytes int64
 	switch {
@@ -451,12 +472,18 @@ func (c *LogConfig) resolvedTotalSizeCap() (int64, error) {
 		bytes = c.TotalSizeCap.Bytes
 	case c.TotalSizeCapMB != nil:
 		mb := *c.TotalSizeCapMB
+		if mb < 0 {
+			return 0, ErrInvalidSize
+		}
 		if mb != 0 && mb > (1<<63-1)/(1024*1024) {
 			return 0, fmt.Errorf("%w: %dMB", ErrSizeOverflow, mb)
 		}
 		bytes = mb * 1024 * 1024
 	default:
 		bytes = defaultTotalSizeCap
+	}
+	if bytes < 0 {
+		return 0, ErrInvalidSize
 	}
 	if bytes == 0 {
 		return 0, ErrZeroTotalSizeCap
@@ -510,7 +537,7 @@ func (c *LogConfig) buildFileCfg(dir string) (*FileLogConfig, error) {
 // ResolveFile 业务作用：为只需要文件设置的宿主解析目录与保留策略。
 // 参数说明：
 // - ctx：应用名称与路径策略。
-// 返回：文件配置；只控制台时为 nil，不创建资源。
+// 返回：文件配置；只控制台时为 nil，空接收者或上下文返回 ErrLogConfig，不创建资源。
 func (c *LogConfig) ResolveFile(ctx *LogContext) (*FileLogConfig, error) {
 	dir, _, err := c.resolvePath(ctx)
 	if err != nil {

@@ -107,7 +107,7 @@ func logFailureReason(err error) string {
 		return "transition_busy"
 	case errors.Is(err, ErrUnsupportedFilter):
 		return "unsupported_filter"
-	case errors.Is(err, ErrInvalidLevel), errors.Is(err, ErrInvalidFormat), errors.Is(err, ErrInvalidPattern), errors.Is(err, ErrEmptyDir), errors.Is(err, ErrLogConfig):
+	case errors.Is(err, ErrInvalidLevel), errors.Is(err, ErrInvalidFormat), errors.Is(err, ErrInvalidPattern), errors.Is(err, ErrEmptyDir), errors.Is(err, ErrLogConfig), errors.Is(err, ErrInvalidPathPolicy):
 		return "invalid_configuration"
 	case errors.Is(err, ErrInvalidSize), errors.Is(err, ErrSizeOverflow), errors.Is(err, ErrZeroMaxFileSize), errors.Is(err, ErrZeroTotalSizeCap), errors.Is(err, ErrNegativeMaxHistoryDays), errors.Is(err, ErrMissingAppName):
 		return "invalid_configuration"

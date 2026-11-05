@@ -49,6 +49,10 @@ log:
 
 除 `format` 为 Go 扩展外，上述配置节点沿用 Rust 的字段与单位。应用配置层应先展开 `${ENV:default}` 和嵌套属性占位符，再交给 LogConfig；nalog 不自行读取环境或应用 YAML。
 
+启用文件的 `LogConfig` 容量必须落在 `1..MaxInt64` 字节范围，兼容 MiB 字段在乘法前检查负值与溢出；显式字节字段仍优先于对应 MiB 字段。`ParseByteSize` 将数字本身超界和单位乘法超界都返回为 `ErrSizeOverflow`，负值及不支持的格式为 `ErrInvalidSize`。没有启用文件时不解析未使用的文件容量。
+
+`Resolve` 和 `ResolveFile` 对空配置或空上下文返回 `ErrLogConfig`；未知 `MissingPathPolicy` 返回 `ErrInvalidPathPolicy`，即使已提供显式路径也不会忽略非法策略。解析错误发生在文件准备和输出交接之前，保留原来的文件、格式和级别。
+
 ## 文件滚动与保留
 
 活动文件为 `info.log` 和可选的 `error.log`。info 接收通过当前级别过滤的全量事件，error 另存 ERROR 事件的副本；ERROR 不是从 info 中移走。默认单文件阈值为 500 MiB、保留 30 天、每类归档上限 30 GiB，启动清理和错误分流默认开启，文件颜色默认关闭。

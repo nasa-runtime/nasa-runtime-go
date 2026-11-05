@@ -129,6 +129,7 @@ type Resolver struct {
 	options     Options
 	id          uint64
 	faults      [len(configErrorKinds) + 2]nalog.EventGate
+	selections  [len(configErrorKinds) + 3]nalog.EventGate
 }
 
 // Resolution 保存已经完整求值的私有树，显式读取会复制容器，默认格式化不输出正文。
@@ -202,6 +203,29 @@ func (r *Resolver) resolve(ctx context.Context, tree map[string]any, literals ma
 	defer func() {
 		r.observe(result, err)
 	}()
+	state, err := r.prepare(ctx, tree, literals)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := state.node("")
+	if err != nil {
+		return nil, err
+	}
+	return &Resolution{
+		tree:         resolved.(map[string]any),
+		dependencies: state.dependencies,
+		environment:  state.environment,
+		report:       state.report,
+	}, nil
+}
+
+// prepare 业务作用：为完整或选择性求值冻结整个输入结构，未请求字段也不能绕过容量和类型门禁。
+// 参数说明：
+// - ctx：冻结期间的取消与期限。
+// - tree：调用期间不得并发修改的完整映射。
+// - literals：不可变的环境覆盖根记录，普通输入为空。
+// 返回：独立求值状态；仅校验结构，不提前解析任何字段的表达式。
+func (r *Resolver) prepare(ctx context.Context, tree map[string]any, literals map[string]string) (*evaluator, error) {
 	if ctx == nil || tree == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
@@ -218,16 +242,7 @@ func (r *Resolver) resolve(ctx context.Context, tree map[string]any, literals ma
 	if _, err := state.freeze(tree, "", 0); err != nil {
 		return nil, err
 	}
-	resolved, err := state.node("")
-	if err != nil {
-		return nil, err
-	}
-	return &Resolution{
-		tree:         resolved.(map[string]any),
-		dependencies: state.dependencies,
-		environment:  state.environment,
-		report:       state.report,
-	}, nil
+	return state, nil
 }
 
 // Tree 业务作用：向有权调用者交付独立配置容器，避免外部修改污染已完成候选。

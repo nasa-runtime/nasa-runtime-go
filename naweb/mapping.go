@@ -12,61 +12,76 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// ────────────────────────────────────────────────────────────────────────────
-// Route —— 一条路由 of 描述(替代 Rust #[get_mapping] 注解收进 ROUTES 的 RouteEntry)
-// ────────────────────────────────────────────────────────────────────────────
-
-// Route 描述一条路由的全部元数据,等价 Rust 侧 crate::__mvc::RouteEntry。
+// Route 描述显式 HTTP 路由及媒体类型要求，不包含认证、授权或加密策略。
 type Route struct {
-	Method   string           // "GET" / "POST"(注册时调对应的 chi 方法 + 日志展示)
+	Method   string           // 固定 HTTP 方法。
 	Path     string           // 路由路径,必须以 '/' 开头
 	Handler  http.HandlerFunc // 业务处理函数
 	Produces string           // 非空 → 包一层 ProducesMiddleware,强制响应头 Content-Type
-	Consumes string           // 非空 → 包一层 ConsumesMiddleware,请求 Content-Type 前缀不符返 415
+	Consumes string           // 非空时校验请求媒体类型及声明参数，不符合时返回 415。
 }
 
-// Option 是 Get/Post 的可选配置(对应 Rust 注解里的 produces= / consumes= 具名参数)。
-// Rust 用宏解析 key=value;Go 用函数式选项(functional options),是 Go 的惯用写法。
+// Option 在快捷构造期间调整路由描述，不能在发布之后修改已使用的策略。
 type Option func(*Route)
 
-// WithProduces 设置 produces(响应强制 Content-Type),对应 Rust 注解的 produces="..."。
+// WithProduces 业务作用：声明响应写入时需要覆盖的 Content-Type。
+// 参数说明：
+// - contentType：固定响应媒体类型，不决定业务正文编码。
+// 返回：更新 Route 的构造选项，不立即写入 HTTP 响应。
 func WithProduces(contentType string) Option {
-	return func(r *Route) { r.Produces = contentType }
+	return func(r *Route) {
+		r.Produces = contentType
+	}
 }
 
-// WithConsumes 设置 consumes(要求请求 Content-Type 前缀匹配,否则 415),对应注解的 consumes="..."。
+// WithConsumes 业务作用：声明路由允许的请求媒体类型及必需参数，在装配时完成语法校验。
+// 参数说明：
+// - contentType：具体媒体类型及可选参数，不支持通配类型。
+// 返回：修改路由声明的选项；请求不满足声明时在业务 handler 前返回 415。
 func WithConsumes(contentType string) Option {
-	return func(r *Route) { r.Consumes = contentType }
+	return func(r *Route) {
+		r.Consumes = contentType
+	}
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// 便捷构造 —— 替代 #[get_mapping] / #[post_mapping] 注解
-// ────────────────────────────────────────────────────────────────────────────
-
-// Get 构造一条 GET 路由,等价 Rust 的 #[get_mapping(path, produces=?, consumes=?)]。
-// GET 无 body,不默认 consumes(对齐 Rust:只有 POST 才默认 application/json)。
+// Get 业务作用：构造不附加默认请求媒体类型限制的 GET 路由。
+// 参数说明：
+// - path：以斜杠开头的固定路径模板。
+// - h：业务处理函数，不得为 nil。
+// - opts：构造期间应用的路由选项。
+// 返回：未安装的描述；输入路径非法或处理函数缺失时 panic。
 func Get(path string, h http.HandlerFunc, opts ...Option) Route {
 	return newRoute(http.MethodGet, path, h, opts)
 }
 
-// Post 构造一条 POST 路由,等价 Rust 的 #[post_mapping(path, produces=?, consumes=?)]。
-// ★ 与 Get 唯一区别:未显式指定 consumes 时【默认 "application/json"】。
-// 原因(对齐 Rust mapping-macro):POST 通常携带 JSON body,默认就校验 Content-Type 为 JSON;
-// 要收表单则显式 WithConsumes("application/x-www-form-urlencoded") 覆盖默认。
+// Post 业务作用：构造默认要求 application/json 的 POST 路由。
+// 参数说明：
+// - path：以斜杠开头的固定路径模板。
+// - h：业务处理函数，不得为 nil。
+// - opts：路由选项，非空 Consumes 覆盖默认值。
+// 返回：未安装的描述；Consumes 最终为空时采用 JSON 默认值，非法构造参数 panic。
 func Post(path string, h http.HandlerFunc, opts ...Option) Route {
 	r := newRoute(http.MethodPost, path, h, opts)
-	// 默认只在 opts 没显式设过 consumes 时才生效——显式值优先。
+	// 空声明不能使 POST 的默认媒体门禁消失；需要其它媒体类型时应明确声明。
 	if r.Consumes == "" {
 		r.Consumes = "application/json"
 	}
 	return r
 }
 
-// newRoute 是 Get/Post 的公共构造:应用选项 + 校验 path。
-// path 校验对齐 Rust:必须以 '/' 开头。Rust 在【编译期】由宏报错;Go 没有宏,
-// 改在构造时 panic 给清晰信息(路由表是程序启动期定义的,非法 path 属编码错误,fail-fast)。
+// newRoute 业务作用：应用显式选项并检查快捷构造入口的路径与处理函数参数。
+// 参数说明：
+// - method：快捷入口的 HTTP 方法。
+// - path：传入的路径模板。
+// - h：传入的业务处理函数。
+// - opts：按顺序应用的构造选项。
+// 返回：Route 值；传入路径或处理函数无效时 panic，自定义选项修改后的描述仍由宿主负责装配。
 func newRoute(method, path string, h http.HandlerFunc, opts []Option) Route {
-	r := Route{Method: method, Path: path, Handler: h}
+	r := Route{
+		Method:  method,
+		Path:    path,
+		Handler: h,
+	}
 	for _, opt := range opts {
 		opt(&r)
 	}
@@ -79,8 +94,10 @@ func newRoute(method, path string, h http.HandlerFunc, opts []Option) Route {
 	return r
 }
 
-// validatePath 校验 path 以 '/' 开头(对齐 axum/chi 的路由约定:相对 mount 点的绝对路径)。
-// chi 的 r.Method 在 path 不以 '/' 开头时也会运行期 panic,这里提前给更友好的信息。
+// validatePath 业务作用：在快捷构造时拒绝相对路径，保持相对于挂载点的路由语义。
+// 参数说明：
+// - path：传入的固定路径模板。
+// 返回：以斜杠开头为 nil；不替代路由器对完整模式语法的检查。
 func validatePath(path string) error {
 	if !strings.HasPrefix(path, "/") {
 		return fmt.Errorf("path 必须以 '/' 开头(当前: %q),如 \"/%s\"", path, strings.TrimPrefix(path, "/"))
@@ -88,19 +105,11 @@ func validatePath(path string) error {
 	return nil
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Register —— 把路由装进 chi.Router(替代 mvc_router! + linkme 自动收集 + register_all)
-// ────────────────────────────────────────────────────────────────────────────
-
-// Register 把一条或多条路由注册到 chi.Router。
-// 这是对 Rust「mvc_router! 生成收集器 + linkme 链接期收集 + register_all 遍历装配」整条链路的
-// 显式替代:Rust 那边路由散在各处贴注解、链接器自动收集;Go 这边在一处显式列出要注册哪些路由。
-//
-// produces/consumes 非空时,自动给该路由包上对应中间件(对齐 Rust 给每路由 .layer(from_fn(...))):
-//   - consumes:校验请求 Content-Type,前缀不符在进 handler 前返 415;
-//   - produces:handler 返回后强制设响应头 Content-Type。
-//
-// 两者都有时,链路为 Consumes(先校验请求) → Produces(再定响应头) → Handler。
+// Register 业务作用：按顺序把显式路由及媒体策略安装到宿主路由器。
+// 参数说明：
+// - r：尚未开放请求的 chi 路由器，不得并发修改。
+// - routes：本次安装的路由；Consumes 在 Produces 和业务正文之前检查请求。
+// 返回：无返回值；路由器或策略拒绝时 panic，已经安装的前项不会自动回滚。
 func Register(r chi.Router, routes ...Route) {
 	for _, rt := range routes {
 		// 收集本路由要套的中间件。chi 用 r.With(mw...) 派生一个带中间件的子 Router 再绑路由,
@@ -124,35 +133,10 @@ func Register(r chi.Router, routes ...Route) {
 	}
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// 中间件 —— 可单独使用,也被 Register 自动套用
-// ────────────────────────────────────────────────────────────────────────────
-
-// ConsumesMiddleware 校验请求 Content-Type 必须以 contentType 开头,否则返 415。
-// 对齐 Rust consumes 语义:取 Content-Type 头,strings.HasPrefix(v, contentType) 判定
-// (用前缀而非全等是因为 "application/json; charset=utf-8" 这类带参数的也应放行);
-// 头缺失或不匹配 → 415 Unsupported Media Type,在进 handler 前就拦掉。
-func ConsumesMiddleware(contentType string) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			ct := req.Header.Get("Content-Type")
-			if !strings.HasPrefix(ct, contentType) {
-				w.WriteHeader(http.StatusUnsupportedMediaType) // 415
-				_, _ = fmt.Fprintf(w, "[%s] requires Content-Type: %s", req.URL.Path, contentType)
-				return
-			}
-			next.ServeHTTP(w, req)
-		})
-	}
-}
-
-// ProducesMiddleware 强制把响应 Content-Type 设为 contentType。
-// 对齐 Rust produces 语义(mapping-macro: handler 返回后 `headers_mut().insert(CONTENT_TYPE,...)`
-// 强制覆盖)：即便 handler 自己 Set 了别的 Content-Type，最终对外也以 produces 为准。
-//
-// 旧实现在 handler【之前】Set 只是给默认值——handler 随后 Set 成别的会胜出，produces 被覆盖，
-// 与 Rust「强制覆盖」相反。现用 producesWriter 包裹：在【写响应头的那一刻】（WriteHeader/首次 Write）
-// 把 Content-Type 强制改回 produces 值，覆盖 handler 设 of 任何值。不缓冲 body、不破坏流式。
+// ProducesMiddleware 业务作用：在首次显式写头或写正文时覆盖声明的响应媒体类型，不缓冲正文。
+// 参数说明：
+// - contentType：固定响应 Content-Type，不自动序列化业务数据。
+// 返回：保留底层 Flusher/Hijacker 能力的中间件；单独 Flush 不额外设置响应头。
 func ProducesMiddleware(contentType string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -169,11 +153,21 @@ func ProducesMiddleware(contentType string) func(http.Handler) http.Handler {
 			hijacker, isHijacker := w.(http.Hijacker)
 
 			if isFlusher && isHijacker {
-				wrapped = &producesWriterFlusherHijacker{pw, flusher, hijacker}
+				wrapped = &producesWriterFlusherHijacker{
+					producesWriter: pw,
+					Flusher:        flusher,
+					Hijacker:       hijacker,
+				}
 			} else if isFlusher {
-				wrapped = &producesWriterFlusher{pw, flusher}
+				wrapped = &producesWriterFlusher{
+					producesWriter: pw,
+					Flusher:        flusher,
+				}
 			} else if isHijacker {
-				wrapped = &producesWriterHijacker{pw, hijacker}
+				wrapped = &producesWriterHijacker{
+					producesWriter: pw,
+					Hijacker:       hijacker,
+				}
 			}
 
 			next.ServeHTTP(wrapped, req)
@@ -189,6 +183,9 @@ type producesWriter struct {
 	wrote bool
 }
 
+// forceCT 业务作用：在本包装首次写入时覆盖媒体类型，后续写入不重复修改已提交的响应头。
+// 参数说明: 无。
+// 返回：更新头部及本地写入标记，不写入正文。
 func (w *producesWriter) forceCT() {
 	if !w.wrote {
 		w.Header().Set("Content-Type", w.ct) // 强制覆盖：produces 胜出
@@ -196,11 +193,19 @@ func (w *producesWriter) forceCT() {
 	}
 }
 
+// WriteHeader 业务作用：在透传 HTTP 状态之前应用本包装的首次媒体类型覆盖。
+// 参数说明：
+// - code：业务生成的 HTTP 状态码。
+// 返回：无返回值；底层响应写入语义保持。
 func (w *producesWriter) WriteHeader(code int) {
 	w.forceCT()
 	w.ResponseWriter.WriteHeader(code)
 }
 
+// Write 业务作用：在隐式响应状态写入前应用媒体类型，不保存业务正文副本。
+// 参数说明：
+// - b：业务响应字节。
+// 返回：底层实际写入字节数和错误。
 func (w *producesWriter) Write(b []byte) (int, error) {
 	w.forceCT() // 隐式 200 也先强制 CT 再写
 	return w.ResponseWriter.Write(b)
@@ -213,6 +218,9 @@ type producesWriterFlusher struct {
 	http.Flusher
 }
 
+// Flush 业务作用：透传底层刷新能力，不代替显式写头的媒体类型设置。
+// 参数说明: 无。
+// 返回：底层 Flush 真实返回后结束。
 func (w *producesWriterFlusher) Flush() {
 	w.Flusher.Flush()
 }
@@ -222,6 +230,9 @@ type producesWriterHijacker struct {
 	http.Hijacker
 }
 
+// Hijack 业务作用：把连接接管责任交给底层 HTTP writer 和业务调用方。
+// 参数说明: 无。
+// 返回：底层连接、缓冲区和错误，不取得连接关闭权。
 func (w *producesWriterHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return w.Hijacker.Hijack()
 }
@@ -232,10 +243,16 @@ type producesWriterFlusherHijacker struct {
 	http.Hijacker
 }
 
+// Flush 业务作用：在同时支持接管的响应中透传刷新能力。
+// 参数说明: 无。
+// 返回：底层 Flush 真实返回后结束，不额外设置媒体类型。
 func (w *producesWriterFlusherHijacker) Flush() {
 	w.Flusher.Flush()
 }
 
+// Hijack 业务作用：在同时支持刷新的响应中透传连接接管。
+// 参数说明: 无。
+// 返回：底层连接、缓冲区和错误；后续使用与关闭由业务负责。
 func (w *producesWriterFlusherHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return w.Hijacker.Hijack()
 }

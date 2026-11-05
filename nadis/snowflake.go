@@ -2,25 +2,18 @@ package nadis
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-// snowflake.go —— 雪花 ID 生成器（对照 Rust snowflake.rs / Java JdkSnowflake）。
-//
-// ID 位布局（从高到低）：[ timestamp ][ workerId(workerIDBits) ][ seq(seqBits) ]
-//   id = (lastTs << shift) | (workerID << seqBits) | seq，  shift = workerIDBits + seqBits
-// 默认 workerIDBits=6, seqBits=6, baseTime=1704038400000(2024-01-01 UTC) → 64 实例 / 64 ID 每毫秒。
-//
-// 两部分：① 纯算法 Snowflake（进程内，Mutex 保护 (lastTs,seq)，逐位复刻 Java）；
-//        ② Redis ZSET 原子分配 workerId（多节点取号，Lua 单次执行杜绝竞态）。
-
-// snowflakeBaseTime 默认基础时间戳（2024-01-01 UTC，epoch ms）。
+// snowflakeBaseTime 是 ID 空间的默认业务纪元，单位为 Unix 毫秒。
 const snowflakeBaseTime int64 = 1_704_038_400_000
 
-// Snowflake 是纯算法雪花生成器（无 redis 依赖）。线程安全：内部 Mutex 保护 (lastTs,seq)。
+// Snowflake 是纯本地生成器；调用方须证明 workerId 独占及重启后逻辑时间不重叠。
+// 并发调用共享互斥状态；本类型不提供跨进程分配、持久化或撤销能力。
 type Snowflake struct {
 	totalShift      uint  // workerIDBits + seqBits
 	maxSeq          int64 // (1<<seqBits) - 1
@@ -32,7 +25,12 @@ type Snowflake struct {
 	seq    int64
 }
 
-// checkBits 校验位长（对照 Java 构造前三条 check）。
+// checkBits 的业务作用：限制位布局，使 worker 和序列字段保留约定的时间位空间。
+// 参数说明:
+//   - workerIDBits: worker 编号位宽。
+//   - seqBits: 每个逻辑毫秒内的序列位宽。
+//
+// 返回: 位宽分别有效且总和不超过 22 时成功，否则返回配置错误。
 func checkBits(workerIDBits, seqBits uint) error {
 	if workerIDBits < 1 || workerIDBits > 15 {
 		return newErr(KindConfig, "worker_id_bits 必须在 [1,15]，实际 %d", workerIDBits)
@@ -46,7 +44,14 @@ func checkBits(workerIDBits, seqBits uint) error {
 	return nil
 }
 
-// NewSnowflake 全参构造 + 同款校验（对照 Java JdkSnowflake(workerId, baseTime, workerIdBits, seqBits)）。
+// NewSnowflake 的业务作用：为调用方已独占的 worker 编号构造本地生成状态。
+// 参数说明:
+//   - workerID: 当前 ID 空间内已确认独占的编号。
+//   - baseTime: 业务纪元，单位为 Unix 毫秒。
+//   - workerIDBits: worker 编号位宽。
+//   - seqBits: 每个逻辑毫秒内的序列位宽。
+//
+// 返回: 位宽与编号合法时返回生成器；本入口不验证历史编号使用或逻辑时间上界。
 func NewSnowflake(workerID, baseTime int64, workerIDBits, seqBits uint) (*Snowflake, error) {
 	if err := checkBits(workerIDBits, seqBits); err != nil {
 		return nil, err
@@ -63,24 +68,37 @@ func NewSnowflake(workerID, baseTime int64, workerIDBits, seqBits uint) (*Snowfl
 	}, nil
 }
 
-// NewSnowflakeDefaultBits 默认配置（workerIDBits=6, seqBits=6, baseTime=2024-01-01）+ 指定 workerId。
+// NewSnowflakeDefaultBits 的业务作用：为独占编号使用默认业务纪元和六位 worker/序列布局。
+// 参数说明:
+//   - workerID: 由调用方保证独占的编号。
+//
+// 返回: 合法编号对应的本地生成器，否则返回配置错误。
 func NewSnowflakeDefaultBits(workerID int64) (*Snowflake, error) {
 	return NewSnowflake(workerID, snowflakeBaseTime, 6, 6)
 }
 
-// nowMs 当前 epoch 毫秒（= Java System.currentTimeMillis()）。
-func nowMs() int64 { return time.Now().UnixMilli() }
+// nowMs 的业务作用：为本地 ID 时间字段读取墙钟。
+// 参数说明: 无。
+// 返回: 当前 Unix 毫秒；回拨由生成状态维持逻辑递增。
+func nowMs() int64 {
+	return time.Now().UnixMilli()
+}
 
-// Generate 生成一个 ID（对照 Java generate()）。
+// Generate 的业务作用：在共享生成状态中分配下一个本地 ID。
+// 参数说明: 无。
+// 返回: 按当前布局递增的 ID；调用方须保证时间字段不越过有符号上界。
 func (s *Snowflake) Generate() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.nextID()
 }
 
-// GenerateN 批量生成 c 个 ID，只加一次锁（对照 Java generate(int c)）。c<=0 → 空切片。
+// GenerateN 的业务作用：在同一个互斥区间内连续分配本地 ID。
+// 参数说明:
+//   - c: 分配数量；调用方须按业务容量限制正值。
+//
+// 返回: 非正数得到空切片，正数得到分配序列；本入口没有独立的批量内存上限。
 func (s *Snowflake) GenerateN(c int) []int64 {
-	// c<=0 提前返回：make([]int64,0,c) 对负 c 会 panic（Rust 用 usize 类型层面杜绝，Go 需手挡）。
 	if c <= 0 {
 		return []int64{}
 	}
@@ -93,7 +111,9 @@ func (s *Snowflake) GenerateN(c int) []int64 {
 	return out
 }
 
-// nextID 核心三分支（须持锁；逐字复刻 Java nextId）。
+// nextID 的业务作用：在持锁状态下以逻辑毫秒维持同一 worker 的序列递增。
+// 参数说明: 无。
+// 返回: 更新生成状态后的 ID；序列耗尽时借用下一逻辑毫秒。
 func (s *Snowflake) nextID() int64 {
 	now := nowMs() - s.baseTime
 	switch {
@@ -112,61 +132,47 @@ func (s *Snowflake) nextID() int64 {
 	return (s.lastTs << s.totalShift) | s.shiftedWorkerID | s.seq
 }
 
-// ==================== Redis ZSET 原子分配 workerId ====================
+// ErrWorkerNamespaceRequired 表示自动初始化和回收的旧 workerId 池不再提供分配。
+var ErrWorkerNamespaceRequired = errors.New("nadis: explicit non-reusing worker namespace required")
 
-// allocScript 原子分配 + 首启初始化的 Lua：取最小 workerId、(池空则初始化 [0,maxWorkers-1])、摘除、返回。
-// 逐字节复刻 Rust ALLOC_SCRIPT（跨语言互通，绝不改动脚本文本）。
-const allocScript = `
-local v = redis.call('ZRANGE', KEYS[1], 0, 0)
-if #v == 0 then
-  for i = 0, tonumber(ARGV[1]) - 1 do redis.call('ZADD', KEYS[1], i, i) end
-  v = redis.call('ZRANGE', KEYS[1], 0, 0)
-end
-redis.call('ZREMRANGEBYRANK', KEYS[1], 0, 0)
-return tonumber(v[1])
-`
-
-// AllocWorkerID 从 Redis ZSET 池原子分配一个 workerId（对照 Rust alloc_worker_id，池空自动初始化 [0,2^bits-1]）。
-// Lua 单次执行，杜绝双节点取同号；1 RTT。
+// AllocWorkerID 的业务作用：拒绝无法区分首次使用与容量耗尽的自动 workerId 池。
+// 参数说明:
+//   - ctx: 原调用 context；拒绝路径不执行 I/O。
+//   - client: 原 Redis 客户端；拒绝路径不会访问。
+//   - key: 原池名称；不会据此初始化或修改任何键。
+//   - workerIDBits: 原 worker 位宽；不授予初始化或分配资格。
 //
-// ⚠ 池耗尽语义（同 Java）：池为空时（首启 OR 所有 workerId 都被占用）会重新初始化 [0,2^bits-1]——
-// 无法区分这两种情况。若同时运行实例数超过 2^workerIDBits，会重发 0 → workerId 撞号。固有上限，保真照搬。
+// 返回: 始终返回 ErrWorkerNamespaceRequired，不分配编号。
 func AllocWorkerID(ctx context.Context, client redis.UniversalClient, key string, workerIDBits uint) (int64, error) {
-	if workerIDBits < 1 || workerIDBits > 15 {
-		return 0, newErr(KindConfig, "worker_id_bits 必须在 [1,15]，实际 %d", workerIDBits)
-	}
-	maxWorkers := int64(1) << workerIDBits
-	res, err := client.Eval(ctx, allocScript, []string{key}, maxWorkers).Int64()
-	if err != nil {
-		return 0, wrapRedis(err, "分配 workerId 失败 key=%s", key)
-	}
-	return res, nil
+	return 0, ErrWorkerNamespaceRequired
 }
 
-// WorkerIDLease 是 workerId 租约：持有已分配的 workerId，停机时显式归还到池。
+// WorkerIDLease 是已消耗编号的凭证；释放不会使编号重新进入可分配集合。
 type WorkerIDLease struct {
-	client   redis.UniversalClient
-	key      string
 	workerID int64
 }
 
-// WorkerID 返回当前持有的 workerId。
-func (l *WorkerIDLease) WorkerID() int64 { return l.workerID }
+// WorkerID 的业务作用：读取本次领取的编号，不授予重建其它生成器的独占证明。
+// 参数说明: 无。
+// 返回: 凭证保存的 workerId。
+func (l *WorkerIDLease) WorkerID() int64 {
+	return l.workerID
+}
 
-// Release 归还 workerId 到池（对照 Java Graceful 的 zAdd(key,worker,worker)）。
-// 调用方在优雅停机序列里显式调用（Go 无 RAII，不在 finalizer 自动归还）。
+// Release 的业务作用：结束凭证使用时保留编号的永久占用，防止旧生成器与新实例复用编号。
+// 参数说明:
+//   - ctx: 保留既有调用签名；本操作没有网络等待。
+//
+// 返回: 幂等成功，不写 Redis，也不关闭调用方持有的纯本地生成器。
 func (l *WorkerIDLease) Release(ctx context.Context) error {
-	if err := l.client.ZAdd(ctx, l.key, redis.Z{Score: float64(l.workerID), Member: l.workerID}).Err(); err != nil {
-		return wrapRedis(err, "归还 workerId=%d 失败", l.workerID)
-	}
 	return nil
 }
 
-// SnowflakeConfig 雪花配置（对照 Java nasa.snowflake / Rust SnowflakeConfig）。
+// SnowflakeConfig 描述业务纪元、位布局及分配来源。
 type SnowflakeConfig struct {
 	// Qualifier Redis 源标识（由调用方据此挑 client 传入，本结构仅存值）。
 	Qualifier string
-	// Key workerId 池的 ZSET key。
+	// Key 分配来源名称；名称本身不授予创建账本的权限。
 	Key string
 	// BaseTime 基础时间戳（epoch ms）。
 	BaseTime int64
@@ -176,7 +182,9 @@ type SnowflakeConfig struct {
 	SeqBits uint
 }
 
-// DefaultSnowflakeConfig 返回与 Java 对齐的默认配置。
+// DefaultSnowflakeConfig 的业务作用：提供默认业务纪元及六位 worker/序列布局。
+// 参数说明: 无。
+// 返回: 独立配置值；默认配置不证明 ID 空间尚未使用。
 func DefaultSnowflakeConfig() SnowflakeConfig {
 	return SnowflakeConfig{
 		Key:          "SNOWFLAKE-WORKERS",
@@ -186,25 +194,19 @@ func DefaultSnowflakeConfig() SnowflakeConfig {
 	}
 }
 
-// BuildLocal 单节点 / 无 redis：workerId = 1（对照 Java isNull(redisProxy)?1:worker(...)）。
+// BuildLocal 的业务作用：为已证明独占 ID 空间的进程创建固定 workerId 为 1 的生成器。
+// 参数说明: 无。
+// 返回: 位布局合法时返回本地生成器；不能用于同号多实例或未经历史时间核对的重启。
 func (c SnowflakeConfig) BuildLocal() (*Snowflake, error) {
 	return NewSnowflake(1, c.BaseTime, c.WorkerIDBits, c.SeqBits)
 }
 
-// BuildWithRedis 分布式：从 redis 池原子分配 workerId，返回 (生成器, 归还租约)。
-// 调用方：启动时拿 (sf, lease)，停机时 lease.Release(ctx)。
+// BuildWithRedis 的业务作用：阻止业务启动自动重建缺失或耗尽的 workerId 池。
+// 参数说明:
+//   - ctx: 原启动 context；拒绝路径不执行 I/O。
+//   - client: 原 Redis 客户端；不会访问或回退到本地 workerId。
+//
+// 返回: 始终返回 ErrWorkerNamespaceRequired，没有生成器或领取凭证。
 func (c SnowflakeConfig) BuildWithRedis(ctx context.Context, client redis.UniversalClient) (*Snowflake, *WorkerIDLease, error) {
-	// 先校验位长（避免给 redis 初始化坏池），再分配。
-	if err := checkBits(c.WorkerIDBits, c.SeqBits); err != nil {
-		return nil, nil, err
-	}
-	workerID, err := AllocWorkerID(ctx, client, c.Key, c.WorkerIDBits)
-	if err != nil {
-		return nil, nil, err
-	}
-	sf, err := NewSnowflake(workerID, c.BaseTime, c.WorkerIDBits, c.SeqBits)
-	if err != nil {
-		return nil, nil, err
-	}
-	return sf, &WorkerIDLease{client: client, key: c.Key, workerID: workerID}, nil
+	return nil, nil, ErrWorkerNamespaceRequired
 }

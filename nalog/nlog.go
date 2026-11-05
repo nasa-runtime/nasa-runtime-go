@@ -17,7 +17,14 @@ var (
 	initOnce           sync.Once
 	defaultPatternOnce sync.Once
 	defaultPatternVal  *CompiledLogPattern
+	consoleFault       EventGate
+	levelConfigFault   EventGate
 )
+
+type fileAdmission struct {
+	writer *asyncWriter
+	err    error
+}
 
 // defaultCompiledPattern 业务作用：复用固定默认格式，避免逐条日志重复解析。
 // 参数说明: 无。
@@ -202,10 +209,17 @@ func (h *patternHandler) Handle(ctx context.Context, r slog.Record) error {
 			rc.logger = target
 		}
 	}
-	console, err := h.route(rc, r.Message, fields, r.Level)
+	console, admissions, err := h.route(rc, r.Message, fields, r.Level)
+	// 文件准入已经裁决且输出读锁已释放，独立诊断不能递归持锁或推迟撤权。
+	for _, admission := range admissions {
+		if admission.writer != nil {
+			reportLogCondition(&admission.writer.admission, "file_admission", admission.writer.source, LevelWarn, admission.err)
+		}
+	}
 	if console != nil {
 		_, consoleErr := os.Stdout.Write(console)
 		err = errors.Join(err, consoleErr)
+		reportLogCondition(&consoleFault, "console_write", "stdout", LevelError, consoleErr)
 	}
 	return err
 }
@@ -217,12 +231,13 @@ func (h *patternHandler) Handle(ctx context.Context, r slog.Record) error {
 // - fields：冻结的 JSON 属性对象。
 // - level：事件级别，按最新配置复验。
 // 返回：独立控制台正文与文件受理错误；不在配置锁内等待控制台设备。
-func (h *patternHandler) route(rc renderCtx, message string, fields []byte, level slog.Level) ([]byte, error) {
+func (h *patternHandler) route(rc renderCtx, message string, fields []byte, level slog.Level) ([]byte, [2]fileAdmission, error) {
+	var admissions [2]fileAdmission
 	outputs.RLock()
 	defer outputs.RUnlock()
 	state := outputs.current
 	if !state.accepts(rc.logger, level) {
-		return nil, nil
+		return nil, admissions, nil
 	}
 	pattern := state.pattern
 	if pattern == nil {
@@ -230,16 +245,16 @@ func (h *patternHandler) route(rc renderCtx, message string, fields []byte, leve
 	}
 	console, err := renderEvent(rc, message, fields, pattern, state.format, h.consoleColor)
 	if err != nil {
-		return nil, err
+		return nil, admissions, err
 	}
 	if state.guard == nil {
-		return console, nil
+		return console, admissions, nil
 	}
 	body := console
 	if state.format != FormatJSON {
 		body, err = renderEvent(rc, message, fields, pattern, state.format, state.color)
 		if err != nil {
-			return console, err
+			return console, admissions, err
 		}
 	}
 	var result error
@@ -248,9 +263,13 @@ func (h *patternHandler) route(rc renderCtx, message string, fields []byte, leve
 			continue
 		}
 		_, err := writer.Write(body)
+		admissions[i] = fileAdmission{
+			writer: writer,
+			err:    err,
+		}
 		result = errors.Join(result, err)
 	}
-	return console, result
+	return console, admissions, result
 }
 
 // WithAttrs 业务作用：冻结持久属性并派生独立 logger，后续修改调用方对象不改变日志字段。
@@ -311,9 +330,7 @@ func InitWithDefault(defaultFilter string) {
 // - level：级别表达式。
 // 返回：无返回值；非法值保留旧配置并通过独立诊断报告。
 func SetLevel(level string) {
-	if err := TrySetLevel(level); err != nil {
-		fmt.Fprintln(os.Stderr, "[log] invalid or unsupported level configuration")
-	}
+	_ = TrySetLevel(level)
 }
 
 // TrySetLevel 业务作用：完整验证过滤表达式后原子替换运行规则。
@@ -323,12 +340,14 @@ func SetLevel(level string) {
 func TrySetLevel(expression string) error {
 	filter, err := compileFilter(expression)
 	if err != nil {
+		reportLogCondition(&levelConfigFault, "level_update", "global", LevelWarn, err)
 		return err
 	}
 	outputs.Lock()
 	outputs.current.level = filter.root.slogLevel()
 	outputs.current.filter = filter
 	outputs.Unlock()
+	reportLogCondition(&levelConfigFault, "level_update", "global", LevelWarn, nil)
 	return nil
 }
 
@@ -380,7 +399,6 @@ func EnableFileLogging(path string) *Guard {
 func EnableFileLoggingWith(cfg *FileLogConfig) *Guard {
 	g, err := TryEnableFileLoggingWith(cfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[log] %v\n", err)
 		return nil
 	}
 	emitFileLoggingEnabled(cfg) // 用当前全局 pattern 写状态行
@@ -393,6 +411,7 @@ func EnableFileLoggingWith(cfg *FileLogConfig) *Guard {
 // 返回：新 guard；准备失败保留旧输出，交接等待旧文件真实退出，并发更新返回 ErrLogBusy。
 func TryEnableFileLoggingWith(cfg *FileLogConfig) (*Guard, error) {
 	if cfg == nil || strings.TrimSpace(cfg.Dir) == "" {
+		reportLogCondition(&fileConfigFault, "config_apply", "global", LevelWarn, ErrEmptyDir)
 		return nil, &LogOpenError{Err: ErrEmptyDir}
 	}
 	copyConfig := *cfg

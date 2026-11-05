@@ -650,6 +650,7 @@ func (m *LogManager) Apply(cfg *LogConfig, ctx *LogContext) (*ResolvedLogConfig,
 	}
 	resolved, err := cfg.Resolve(ctx)
 	if err != nil {
+		reportLogCondition(&fileConfigFault, "config_apply", "global", LevelWarn, err)
 		return nil, err
 	}
 	guard, err := replaceOutput(resolved.File, resolved)
@@ -726,6 +727,7 @@ func (m *LogManager) Snapshot() FileLogSnapshot {
 func ApplyConfig(cfg *LogConfig, ctx *LogContext) (*Guard, error) {
 	resolved, err := cfg.Resolve(ctx)
 	if err != nil {
+		reportLogCondition(&fileConfigFault, "config_apply", "global", LevelWarn, err)
 		return nil, err
 	}
 	guard, err := replaceOutput(resolved.File, resolved)

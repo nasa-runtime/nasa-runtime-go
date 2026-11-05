@@ -3,6 +3,7 @@ package nalog
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -37,6 +38,8 @@ type rollingFile struct {
 	file           *os.File
 	firstWrite     bool
 	cleanOnStart   bool
+	rollFault      EventGate
+	cleanupFault   EventGate
 }
 
 // activePath 业务作用：定位固定类别的活动日志，保持消费者读取路径稳定。
@@ -153,7 +156,9 @@ func (rf *rollingFile) activate() error {
 		return err
 	}
 	// 确认新句柄可用后才释放候选句柄；准备之后发生的旧 writer 滚动不改变新活动文件选择。
-	_ = rf.file.Close()
+	if err := rf.file.Close(); err != nil {
+		_ = Diagnostic(LevelError, "nalog", "candidate_close", logFailureReason(err), slog.String("source", rf.base))
+	}
 	rf.file = f
 	rf.written = info.Size()
 	rf.date = date
@@ -196,7 +201,10 @@ func (rf *rollingFile) maybeRoll(incoming int) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	_ = rf.file.Sync()
+	// 同步失败时不宣称归档完成，保留原活动句柄供本次追加及后续观察。
+	if err := rf.file.Sync(); err != nil {
+		return err
+	}
 	// 归档失败保留原句柄供本次追加，不能因为滚动失败先关闭仍能承接日志的文件。
 	if err := os.Rename(active, archived); err != nil {
 		return err
@@ -206,7 +214,9 @@ func (rf *rollingFile) maybeRoll(incoming int) error {
 	if err != nil {
 		return err
 	}
-	_ = rf.file.Close()
+	if err := rf.file.Close(); err != nil {
+		_ = Diagnostic(LevelError, "nalog", "retired_file_close", logFailureReason(err), slog.String("source", rf.base))
+	}
 	rf.file = f
 	if dayChanged {
 		rf.date = now
@@ -215,6 +225,7 @@ func (rf *rollingFile) maybeRoll(incoming int) error {
 		rf.index++
 	}
 	rf.written = 0
+	_ = Diagnostic(LevelInfo, "nalog", "file_roll", "completed", slog.String("source", rf.base))
 	rf.cleanup()
 	return nil
 }
@@ -223,10 +234,23 @@ func (rf *rollingFile) maybeRoll(incoming int) error {
 // 参数说明: 无。
 // 返回：尽力删除超期或最旧归档，不处理活动文件、目录、符号链接及不匹配命名的文件；I/O 失败不能证明容量已达标。
 func (rf *rollingFile) cleanup() {
+	var failure error
+	failed, removed := 0, 0
+	defer func() {
+		reportLogCondition(&rf.cleanupFault, "archive_cleanup", rf.base, LevelWarn, failure)
+		if removed > 0 {
+			_ = Diagnostic(LevelInfo, "nalog", "archive_cleanup", "files_removed",
+				slog.String("source", rf.base),
+				slog.Int("removed", removed),
+				slog.Int("failed", failed),
+			)
+		}
+	}()
 	prefix := rf.base + "_"
 	var archives []archive
 	entries, err := os.ReadDir(rf.dir)
 	if err != nil {
+		failure = err
 		return
 	}
 	for _, ent := range entries {
@@ -258,15 +282,19 @@ func (rf *rollingFile) cleanup() {
 		if !isArchiveDate(date) {
 			continue
 		}
-		var size int64
-		if info, err := ent.Info(); err == nil {
-			size = info.Size()
+		info, err := ent.Info()
+		if err != nil {
+			failed++
+			if failure == nil {
+				failure = err
+			}
+			continue
 		}
 		archives = append(archives, archive{
 			date:  date,
 			index: uint32(idx),
 			path:  filepath.Join(rf.dir, name),
-			size:  size,
+			size:  info.Size(),
 		})
 	}
 
@@ -276,8 +304,14 @@ func (rf *rollingFile) cleanup() {
 		kept := archives[:0]
 		for _, a := range archives {
 			if a.date < cutoff {
-				if os.Remove(a.path) != nil {
+				if err := os.Remove(a.path); err != nil {
 					kept = append(kept, a)
+					failed++
+					if failure == nil {
+						failure = err
+					}
+				} else {
+					removed++
 				}
 			} else {
 				kept = append(kept, a)
@@ -302,8 +336,14 @@ func (rf *rollingFile) cleanup() {
 			if total <= rf.totalSizeCap {
 				break
 			}
-			if os.Remove(a.path) == nil {
+			if err := os.Remove(a.path); err == nil {
 				total -= a.size
+				removed++
+			} else {
+				failed++
+				if failure == nil {
+					failure = err
+				}
 			}
 		}
 	}
@@ -330,9 +370,7 @@ func isArchiveDate(date string) bool {
 // - buf：本次写入正文，调用期间由写入者独占。
 // 返回：底层实际写入字节数及错误；滚动失败另写 stderr，不把失败归档当作写入失败。
 func (rf *rollingFile) Write(buf []byte) (int, error) {
-	if err := rf.maybeRoll(len(buf)); err != nil {
-		fmt.Fprintf(os.Stderr, "[log] roll failed: %v\n", err)
-	}
+	reportLogCondition(&rf.rollFault, "file_roll", rf.base, LevelWarn, rf.maybeRoll(len(buf)))
 	n, err := rf.file.Write(buf)
 	if int64(n) > math.MaxInt64-rf.written {
 		rf.written = math.MaxInt64

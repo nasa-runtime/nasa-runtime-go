@@ -28,6 +28,8 @@ var outputs = struct {
 	owner *Guard
 }{}
 
+var fileConfigFault EventGate
+
 // outputSnapshot 业务作用：读取当前完整配置，供级别预筛选与状态观察。
 // 参数说明: 无。
 // 返回：配置值副本；其中的格式与 guard 状态由各自生命周期保持有效。
@@ -42,7 +44,10 @@ func outputSnapshot() logOutput {
 // - file：候选文件配置，nil 表示仅控制台。
 // - resolved：完整应用配置；nil 时保留当前格式与级别，仅替换文件。
 // 返回：成功交付新 guard；准备失败保留旧输出，旧文件关闭失败则保持仅控制台并返回错误。
-func replaceOutput(file *FileLogConfig, resolved *ResolvedLogConfig) (*Guard, error) {
+func replaceOutput(file *FileLogConfig, resolved *ResolvedLogConfig) (installed *Guard, result error) {
+	defer func() {
+		reportLogCondition(&fileConfigFault, "config_apply", "global", LevelWarn, result)
+	}()
 	// 不允许并发更新在锁外积累候选文件或后台循环；忙时直接拒绝本次更新。
 	if !outputs.transition.TryLock() {
 		return nil, ErrLogBusy

@@ -4,9 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
-	"os"
+	"log/slog"
 	"sync"
 )
 
@@ -47,13 +46,16 @@ type FileWriterSnapshot struct {
 
 // asyncWriter 在同一准入锁内冻结字节副本与关闭裁决，唯一循环承担磁盘写入和收尾。
 type asyncWriter struct {
-	mu        sync.Mutex
-	ch        chan []byte
-	done      chan struct{}
-	dst       io.WriteCloser
-	maxBytes  int64
-	maxRecord int
-	stats     FileWriterSnapshot
+	mu         sync.Mutex
+	ch         chan []byte
+	done       chan struct{}
+	dst        io.WriteCloser
+	maxBytes   int64
+	maxRecord  int
+	stats      FileWriterSnapshot
+	source     string
+	admission  EventGate
+	writeFault EventGate
 }
 
 // newAsyncWriter 业务作用：为文件日志创建默认有界异步写入责任，满载不阻塞业务等待磁盘。
@@ -78,10 +80,14 @@ func newAsyncWriterWithLimits(dst io.WriteCloser, records int, bytes int64, reco
 		dst:       dst,
 		maxBytes:  bytes,
 		maxRecord: record,
+		source:    "file",
 		stats: FileWriterSnapshot{
 			Capacity:     records,
 			ByteCapacity: bytes,
 		},
+	}
+	if rolling, ok := dst.(*rollingFile); ok {
+		w.source = rolling.base
 	}
 	go w.run()
 	return w
@@ -119,13 +125,12 @@ func (w *asyncWriter) Write(p []byte) (int, error) {
 // recordFailure 业务作用：在状态锁内保留首个写入原因，避免失败记录形成无界错误链。
 // 参数说明：
 // - err：实际写入或异常退出原因。
-// 返回：首次失败为 true，供调用方只输出一次独立诊断；后续失败由计数观察。
-func (w *asyncWriter) recordFailure(err error) bool {
+// 返回：无返回值；后续失败仍由计数与限频诊断观察，不扩展错误链。
+func (w *asyncWriter) recordFailure(err error) {
 	if err == nil || w.stats.Err != nil {
-		return false
+		return
 	}
 	w.stats.Err = err
-	return true
 }
 
 // run 业务作用：唯一串行处理已受理记录，实际写入返回后才释放记录及字节额度。
@@ -142,11 +147,11 @@ func (w *asyncWriter) run() {
 		}
 		w.stopAdmission()
 		w.mu.Lock()
-		first := w.recordFailure(failure)
+		w.recordFailure(failure)
 		w.mu.Unlock()
-		if first {
+		if failure != nil {
 			// 文件循环不能递归投递到自身；异常正文不进入独立诊断。
-			fmt.Fprintln(os.Stderr, "[log] file writer stopped:", failure)
+			_ = Diagnostic(LevelError, "nalog", "writer_exit", logFailureReason(failure), slog.String("source", w.source))
 		}
 		w.finish()
 	}()
@@ -163,11 +168,9 @@ func (w *asyncWriter) run() {
 		} else {
 			w.stats.Failed++
 		}
-		first := w.recordFailure(err)
+		w.recordFailure(err)
 		w.mu.Unlock()
-		if first {
-			fmt.Fprintln(os.Stderr, "[log] file write failed:", err)
-		}
+		reportLogCondition(&w.writeFault, "file_write", w.source, LevelError, err)
 	}
 	returned = true
 }
@@ -185,7 +188,7 @@ func (w *asyncWriter) finish() {
 			closeErr = ErrLogCloseExited
 		}
 		if closeErr != nil {
-			fmt.Fprintln(os.Stderr, "[log] file close failed:", closeErr)
+			_ = Diagnostic(LevelError, "nalog", "file_close", logFailureReason(closeErr), slog.String("source", w.source))
 		}
 		// 异常执行已经退出；丢弃尚未执行的副本并计为失败，不能留下已受理但无 owner 的记录。
 		for range w.ch {

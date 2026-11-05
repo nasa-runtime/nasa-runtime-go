@@ -67,6 +67,16 @@ log:
 
 `LogManager` 复制句柄共享状态。`CloseContext(ctx)` 停止后可重复等待，超时不允许再次 Apply；正在更新时返回 `ErrLogBusy`，表示这次关闭尚未受理。`DisableFile()` 仅停止自己持有的文件，之后仍可 Apply；旧 manager 关闭不会撤下另一实例已经安装的输出。`Snapshot()` 可在排干期间观察最近成功安装的文件责任。直接操作共享 slog 默认 logger 会影响整个进程，应由宿主统一负责。
 
+## 故障与关键事件
+
+文件受理拒绝、滚动或历史清理失败使用 WARN；实际文件写入、异常退出和关闭失败使用 ERROR；重新受理、实际写入恢复、归档完成与历史删除使用 INFO。错误仅记录有限分类，不直接展开底层错误中的目录或正文。保留策略失败不代表写入失败，但可能无法满足磁盘预算；写入恢复不抹去先前失败计数或 Guard 中保存的错误。
+
+`EventGate` 为一个固定故障来源保存限频状态。首次 Failure 立即允许输出，同一窗口内累计抑制次数，窗口到期再输出；实际成功后 Recovery 允许一条恢复日志，并交付尚未报告的抑制次数。零值窗口为 30 秒，`NewEventGate(interval)` 可设置正间隔。没有后台计时器或按历史 key 增长的索引；使用后不得复制，组件应为有限事件类别持有固定实例。返回的 Sequence 只表示该实例的观察顺序，可用于解释并发输出顺序；调用方负责将 Suppressed 和 Sequence 放入事件字段。
+
+`Diagnostic(...)` 专供日志基础设施故障或日志资源关闭期间使用，直接同步写 stderr，不进入文件队列，不做递归重试。它遵循当前 nasa/JSON 格式且不带 ANSI，绕过业务级别过滤以保留输出故障证据；常规业务事件继续通过 For 的 logger。component、operation、reason 为固定分类，额外属性放在 `fields.details` 中，无法覆盖诊断元数据。单条编码结果超过 1 MiB 时拒绝，格式化临时空间不受此字节阈值限制。
+
+stderr 阻塞会延长当前同步调用，因此撤销准入、保护与取消等动作必须先于诊断。文件循环在退出异常时先停止准入，再报告原因，持续保留真实排干责任。诊断失败直接返回，并可通过 `DiagnosticSnapshot()` 的 Written/Failed 观察，不再尝试记录诊断自身的错误。正常文件日志与独立诊断都不是持久审计账本。
+
 ## 关闭与边界
 
 保留 `Guard` 或 `LogManager` 并在业务收尾后 Close。`Guard.StopAdmission()` 撤下仍属于本实例的文件槽位，同时停止所有 writer；`Wait(ctx)` 观察同一份真实排干，`CloseContext(ctx)` 合并两步。超时后可继续等待，不提前释放仍在写入、defer 或 Sync/Close 中的责任。复制 guard 共享原状态，旧 guard 不能撤下新 writer。

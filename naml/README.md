@@ -1,6 +1,6 @@
 # naml
 
-`naml` 在固定来源权限、环境快照和有限预算内处理配置，提供受控文件读取与证据复验、严格 JSON/YAML/TOML 文档解码、有界 Reader 读取、有序文档合并、环境覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于构造组件之前取得和校验配置，并处理 `${ENV:default}` 和 `${application.name}`。
+`naml` 在固定来源权限、环境快照和有限预算内处理配置，提供受控文件读取与证据复验、固定 profile 选择、严格 JSON/YAML/TOML 文档解码、有界 Reader 读取、有序文档合并、环境覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于构造组件之前取得和校验配置，并处理 `${ENV:default}` 和 `${application.name}`。
 
 ## 使用
 
@@ -206,7 +206,50 @@ FileBatch.Evidence 返回与合并来源序号一致的新切片，元素是不�
 
 批次 Revalidate 只接受同一加载器交付的完整候选，按冻结顺序核对已有文件的身份、元数据及原文摘要，并核对原来缺失的可选路径仍不存在。可选文件后来出现会改变来源优先级，因此返回 SourceChanged；损坏链接和权限错误仍拒绝。已有文件复验共享一轮 SourceBytes/ReadCalls 限额，缺失检查只访问元数据，其数量与路径长度受计划预算约束。首个失败停止后续访问，复验不重新解析、合并或应用配置。
 
-批次读取和复验分别记录有限完成、拒绝与恢复事件。文件关闭责任、取消、异常退出、同步日志等待、根内链接和文件系统一致性的边界与单份 FileLoader 相同。它没有自动监听、定时轮询或应用发布权；imports 和 profile 需要另行装配，不能从文件内容隐式扩大已冻结计划。
+批次读取和复验分别记录有限完成、拒绝与恢复事件。文件关闭责任、取消、异常退出、同步日志等待、根内链接和文件系统一致性的边界与单份 FileLoader 相同。它没有自动监听、定时轮询或应用发布权；profile 由下面的 ProfileLoader 装配，imports 尚不提供，不能从文件内容隐式扩大已冻结计划。
+
+## 固定 profile 选择
+
+ProfileLoader 在必需主文件之后选择至多一份 profile 文档。环境或显式名称在构造时固定，后续 Load 不重新读取进程环境；文件内容中的 profile 字段不能改变来源计划。
+
+```go
+loader, err := naml.NewProfileLoader(root, environment, naml.ProfileLoadOptions{
+    Base: naml.FileInput{
+        Path: "application.yml",
+        Format: naml.YAMLSource,
+    },
+    Profile: naml.ProfileOptions{
+        Mode: naml.ProfileEnvironment,
+        Pattern: "application-{profile}",
+    },
+})
+if err != nil {
+    return err
+}
+candidate, err := loader.Load(ctx)
+if err != nil {
+    return err
+}
+if err := loader.Revalidate(ctx, candidate); err != nil {
+    return err
+}
+```
+
+Base.Path 和 Base.Format 须明确提供，Base.Optional 必须为 false。ProfileOptions.Mode 的空值与 ProfileEnvironment 相同，从提供的不可变 Environment 查询确切的 APP_PROFILE；EnvironmentName 可替换该键，空值仍表示 APP_PROFILE。查询服从 RestrictFallback 白名单，拒绝优先于缺失，不使用环境覆盖名单。nil Environment 是空环境，不隐式捕获进程环境。
+
+ProfileNamed 使用显式 Name，ProfileDisabled 关闭选择；两者均不查询环境。名称裁剪 Unicode 首尾空白，空值、环境未命中或关闭模式只读取主文件。名称原始输入最多4096字节，裁剪后最多128字节，须为有效 UTF-8，不能含 `/`、`\`、`..` 或控制字符；大小写和其它合法字符保留，不执行名称内的表达式。环境键最多4096字节，必须为有效 UTF-8 且无控制字符。
+
+选择非空时 Pattern 必填，必须恰好包含一个 `{profile}`；模板与生成路径最多4096字节，全部生成路径在来源访问前遵守相同根内路径规则。没有选择时不使用模板。模板有后缀时只有一个候选；yaml/yml/json/toml 后缀裁剪空白并忽略大小写，其它后缀在读取前返回 Unsupported，Optional 不放宽格式权限。
+
+模板生成的路径没有后缀时，固定候选顺序为原路径（按 YAML 解析）、追加 `.toml`、`.json`、`.yaml`、`.yml`。主文件在前，全部可能的 profile 路径都在构造时冻结并占用 Sources/NameBytes 容量，缺失候选也计入计划；无后缀模板通常需要至少6份计划容量。
+
+已选择 profile 默认必须存在，所有候选缺失返回 Missing。显式设置 ProfileOptions.Optional 后可只使用主文件，但损坏链接、文件类型、读取、内容、关闭和容量错误仍拒绝。多份候选存在时返回 Duplicate，即使内容相同也不择一或叠加；主文件与 profile 的物理身份重复同样拒绝。
+
+底层批次按声明顺序读取并解析所有候选，使用同一剩余总预算，随后裁决实际 profile 数量。因此某候选取得或解析失败时优先返回该来源错误；不能因为稍后会拒绝歧义就绕过来源预算或内容校验。后层覆盖不退还工作成本；成功只包含主文件以及零份或一份 profile，返回 FileBatch 保留全部缺失观察。
+
+Revalidate 同时核对主文件、活动 profile 和所有未命中路径；另一后缀后来出现、原来可选缺失的文件出现、已有来源改变都会拒绝旧候选。新的 Load 可以观察固定候选集合内的新文件状态，但不改变已冻结名称、路径或策略。SelectedProfile 显式提供所选名称，普通格式化和事件只显示选择是否启用及数量，不记录名称或模板。
+
+ProfileLoader 仅完成来源装配；环境覆盖、表达式、类型提示、绑定和业务校验仍由宿主显式连接。它不启动 watch、执行 imports 或应用资源。读取/解析失败不交付候选，完整 profile 裁决具有独立的有限完成、拒绝与恢复事件；取消、异常退出和日志等待继续保留当前调用的真实责任。
 
 ## 有序文档合并
 
@@ -480,6 +523,6 @@ StorageBytes 在反射分配前累计根类型、指针目标、切片元素、�
 
 ## 范围
 
-本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控单份文件及冻结文件批次、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。imports、profile、watch、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
+本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控单份文件、冻结文件批次与 profile、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。imports、watch、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
 
 表达式的查找、转义和标量合同采用严格模型。Go 的根映射限制、原生数值范围、错误类别及全树语法/路径预算独立定义，不能据组件名称推导其它语言的全部配置运行时已经可用。组件不自行初始化或关闭全局日志，也不持有运行时连接和应用发布权。

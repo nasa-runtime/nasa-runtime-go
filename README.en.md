@@ -40,7 +40,7 @@ Detailed component references below are currently Chinese.
 | Component | Import | Current capability |
 | --- | --- | --- |
 | [napp](napp/README.md) | `nasa/napp` | Dependency plans, admission, resource handles and draining |
-| [naml](naml/README.md) | `nasa/naml` | Confined file reads and evidence revalidation, strict JSON/YAML/TOML, bounded merging, frozen environment overlays, typed binding and configuration placeholders |
+| [naml](naml/README.md) | `nasa/naml` | Confined file reads and evidence revalidation, frozen profiles, strict JSON/YAML/TOML, bounded merging, environment overlays, typed binding and configuration placeholders |
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | Request deadlines and execution capacity |
 | [napart](napart/README.md) | `nasa/napart` | Fixed local partitions, bounded admission and outcomes |
 | [nasched](nasched/README.md) | `nasa/nasched` | One-shot, periodic, cron and time-wheel scheduling |

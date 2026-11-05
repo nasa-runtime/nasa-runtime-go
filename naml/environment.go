@@ -23,9 +23,10 @@ type EnvVar struct {
 
 // Environment 是不可变且有界的环境快照，所有查询均不回到当前进程环境。
 type Environment struct {
-	values  map[string]string
-	allowed map[string]struct{}
-	bytes   int
+	values         map[string]string
+	allowed        map[string]struct{}
+	overlayAllowed map[string]struct{}
+	bytes          int
 }
 
 // NewEnvironment 业务作用：冻结调用方提供的环境，不接受重复名称或无界材料。
@@ -108,26 +109,53 @@ func (e *Environment) RestrictFallback(names ...string) (snapshot *Environment, 
 	defer func() {
 		observeEnvironment(2, err)
 	}()
+	return e.restrict(names, false)
+}
+
+// RestrictOverlay 业务作用：限制可以参与结构覆盖的确切环境名称，不改变占位符回退权限。
+// 参数说明：
+// - names：结构覆盖白名单；空名单跳过所有环境覆盖项，不把未授权项作为缺失错误。
+// 返回：共享不可变值的新快照；名称、重复和容量校验失败不返回部分权限。
+func (e *Environment) RestrictOverlay(names ...string) (snapshot *Environment, err error) {
+	defer func() {
+		observeEnvironment(4, err)
+	}()
+	return e.restrict(names, true)
+}
+
+// restrict 业务作用：为两种独立环境权限建立有界名单，保留另一种权限及原始快照。
+// 参数说明：
+// - names：需要冻结的确切环境名称。
+// - overlay：true 限制结构覆盖，false 限制占位符回退。
+// 返回：新的不可变快照；拒绝重复、非法编码或超额名单。
+func (e *Environment) restrict(names []string, overlay bool) (*Environment, error) {
 	if len(names) > MaxEnvironmentEntries {
 		return nil, &ConfigError{kind: Limit}
 	}
-	result := &Environment{allowed: make(map[string]struct{}, len(names))}
+	result := &Environment{}
 	if e != nil {
 		result.values, result.bytes = e.values, e.bytes
+		result.allowed, result.overlayAllowed = e.allowed, e.overlayAllowed
 	}
+	allowed := make(map[string]struct{}, len(names))
 	bytes := 0
 	for _, name := range names {
 		if !utf8.ValidString(name) {
 			return nil, &ConfigError{kind: Encoding}
 		}
-		if _, exists := result.allowed[name]; exists {
+		if _, exists := allowed[name]; exists {
 			return nil, &ConfigError{kind: Duplicate}
 		}
 		if len(name) > MaxEnvironmentBytes-bytes {
 			return nil, &ConfigError{kind: Limit}
 		}
 		bytes += len(name)
-		result.allowed[strings.Clone(name)] = struct{}{}
+		allowed[strings.Clone(name)] = struct{}{}
+	}
+	if overlay {
+		result.overlayAllowed = allowed
+	} else {
+		result.allowed = allowed
 	}
 	return result, nil
 }
@@ -185,15 +213,15 @@ func (e Environment) LogValue() slog.Value {
 	return slog.GroupValue(slog.Int("entries", len(e.values)), slog.Int("bytes", e.bytes))
 }
 
-var environmentFaults [4]nalog.EventGate
+var environmentFaults [5]nalog.EventGate
 
 // observeEnvironment 业务作用：为环境创建、权限声明和直接查询提供固定来源事件，不按名称扩张状态。
 // 参数说明：
-// - operation：创建、捕获、权限或直接查询的固定索引。
+// - operation：创建、捕获、两类权限或直接查询的固定索引。
 // - err：当前完整操作结果。
 // 返回：失败有限输出，后续有效操作观察恢复；不输出环境名称、值或底层正文。
 func observeEnvironment(operation int, err error) {
-	name := [...]string{"environment_prepare", "environment_capture", "environment_restrict", "environment_lookup"}[operation]
+	name := [...]string{"environment_prepare", "environment_capture", "environment_restrict", "environment_lookup", "environment_overlay_restrict"}[operation]
 	gate := &environmentFaults[operation]
 	if err != nil {
 		kind := Invalid

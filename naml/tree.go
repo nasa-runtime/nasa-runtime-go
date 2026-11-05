@@ -20,6 +20,7 @@ type evaluator struct {
 	active       map[string]bool
 	dependencies map[string]map[string]struct{}
 	environment  map[string]map[string]struct{}
+	literals     map[string]string
 	report       Report
 }
 

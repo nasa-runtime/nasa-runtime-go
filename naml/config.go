@@ -174,6 +174,28 @@ func NewResolver(environment *Environment, options Options) (*Resolver, error) {
 // - tree：已由宿主取得的映射树，调用期间不可并发修改；允许嵌套 map[string]any、[]any 和有限标量。
 // 返回：完整候选或错误；不读取文件、执行 imports、绑定资源或自动发布配置。
 func (r *Resolver) Resolve(ctx context.Context, tree map[string]any) (result *Resolution, err error) {
+	return r.resolve(ctx, tree, nil)
+}
+
+// ResolveOverlaid 业务作用：求值已覆盖的完整树，同时保留环境输入的字面量身份。
+// 参数说明：
+// - ctx：复制、解析和依赖边界的取消与期限。
+// - document：Overlay 已完成的不可变候选，环境原值不得被重新执行为表达式。
+// 返回：完整求值结果；nil 文档或其它失败不修改原候选，不发布业务配置。
+func (r *Resolver) ResolveOverlaid(ctx context.Context, document *OverlaidDocument) (*Resolution, error) {
+	if document == nil {
+		return r.resolve(ctx, nil, nil)
+	}
+	return r.resolve(ctx, document.tree, document.origins)
+}
+
+// resolve 业务作用：在独立副本上共享普通树与受保护环境树的求值路径。
+// 参数说明：
+// - ctx：当前求值取消与期限。
+// - tree：完整映射输入，调用期间不得并发修改。
+// - literals：环境覆盖根路径到原始名称的不可变记录，仅用于保护字面量边界。
+// 返回：完整候选或脱敏错误，日志责任由当前调用保留。
+func (r *Resolver) resolve(ctx context.Context, tree map[string]any, literals map[string]string) (result *Resolution, err error) {
 	if r == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
@@ -191,6 +213,7 @@ func (r *Resolver) Resolve(ctx context.Context, tree map[string]any) (result *Re
 		active:       make(map[string]bool),
 		dependencies: make(map[string]map[string]struct{}),
 		environment:  make(map[string]map[string]struct{}),
+		literals:     literals,
 	}
 	if _, err := state.freeze(tree, "", 0); err != nil {
 		return nil, err

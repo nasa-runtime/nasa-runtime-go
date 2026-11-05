@@ -266,7 +266,7 @@ func (e *evaluator) node(path string) (any, error) {
 		return result, nil
 	case string:
 		var result any
-		if e.resolver.options.DisablePlaceholders {
+		if e.resolver.options.DisablePlaceholders || e.literal(path) {
 			if err := e.charge(len(current), path); err != nil {
 				return nil, err
 			}
@@ -287,6 +287,23 @@ func (e *evaluator) node(path string) (any, error) {
 	default:
 		e.cache[path] = current
 		return current, nil
+	}
+}
+
+// literal 业务作用：按确切路径祖先保护环境输入，不能把覆盖值中的文本提升为表达式权限。
+// 参数说明：
+// - path：已校验字段或数组节点的规范化路径。
+// 返回：当前节点位于环境覆盖根内时为 true，不把名称前缀相似的兄弟字段误判为子树。
+func (e *evaluator) literal(path string) bool {
+	for {
+		if _, exists := e.literals[path]; exists {
+			return true
+		}
+		index := strings.LastIndexAny(path, ".[")
+		if index < 0 {
+			return false
+		}
+		path = path[:index]
 	}
 }
 

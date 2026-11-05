@@ -209,7 +209,10 @@ func New(components ...Component) (application *Application, result error) {
 			activated: make(chan struct{}),
 			logger:    logger,
 		},
-		directory:    &directory{entries: make(map[resourceKey]resourceEntry)},
+		directory: &directory{
+			entries:       make(map[resourceKey]resourceEntry),
+			applicationID: id,
+		},
 		released:     make(map[string]bool),
 		startupDone:  make(chan struct{}),
 		id:           id,
@@ -270,7 +273,7 @@ func (a *Application) startPlan(ctx context.Context) error {
 		a.mu.Lock()
 		a.prepared = i + 1
 		a.mu.Unlock()
-		scope := a.directory.scope(component, a.gate)
+		scope := a.directory.scope(component, a.gate, i)
 		err := a.runPhase(i, stagePrepare, func() error {
 			// 先冻结登记权限再发布阶段完成日志，输出延迟不能延长资源登记窗口。
 			defer scope.freeze()

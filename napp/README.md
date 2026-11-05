@@ -35,9 +35,13 @@
 
 资源通过 `Provide[T](scope, name, value)` 在 Prepare 中登记，消费者通过 `Lookup[T](scope, owner, name)` 取得固定句柄。只能访问自身或显式声明的直接依赖，缺失及类型不符都会拒绝，不回退到其它同名资源。登记与查找必须使用同一个 `T`，不能将登记的小接口扩大为带 Close 的具体类型；`T` 应选择只包含业务方法的小接口，关闭权限保留给资源组件。
 
-`Handle.Use(ctx, action)` 在整个同步回调期间保留资源责任。组件真实排干后，框架撤销新借用、等待已有 Use 结束，再调用 Close。旧句柄不会指向新一代同名资源，退役后稳定返回 `ErrClosed`。
+名称必须是非空且无首尾空白、ASCII 控制字符的 UTF-8 字符串，最多 `MaxResourceNameBytes = 256` 字节；nil 或 typed nil 资源值不能登记，普通数值零值合法。每组件最多 `MaxResourcesPerComponent = 1024` 个资源，全应用最多 `MaxApplicationResources = 16384` 个资源。限制针对登记引用与名称，不估算 client 自身的内存、连接或后台工作；底层预算仍由资源 owner 负责。登记失败不接管传入资源，调用方负责释放候选。`ErrResourceInvalid`、`ErrResourceExists`、`ErrResourceCapacity` 和 `ErrResourceRegistrationClosed` 区分非法声明、重名、容量与阶段关闭；Lookup 使用 `ErrResourceDependency`、`ErrResourceMissing`、`ErrResourceType` 或退役的 `ErrClosed`，不在错误文本中携带原始名称。
 
-资源句柄不授予业务准入；新任务仍通过 Gate，已受理任务可以在排干期间继续使用依赖。回调不得保存原始 client、启动未接管的后台借用或自行 Close；Go 类型系统不能阻止调用方主动泄漏回调参数。
+`Handle.Use(ctx, action)` 在整个同步回调及结果日志期间保留资源责任。组件真实排干后，框架撤销新借用、等待已有 Use 结束，再调用 Close。空 context 或 action 返回 `ErrResourceUseInvalid`；进入前已取消不执行正文。原业务 error、panic 和 Goexit 保持返回或退出语义，后两者也会归还真实借用责任；这不改变组件生命周期回调禁止 Goexit 的要求。旧句柄不会指向新一代同名资源，退役后稳定返回 `ErrClosed`。
+
+资源句柄不授予业务准入；新任务仍通过 Gate，已受理任务可以在排干期间继续使用依赖。回调不得保存原始 client、启动未接管的后台借用、自行 Close，或同步等待包含自身借用的关闭完成；Go 类型系统不能阻止调用方主动泄漏回调参数。
+
+`Handle.Identity()` 返回进程内 ApplicationID、ComponentID、ResourceID，可分别关联日志的 owner_id、resource_owner_id、resource_id；它不授予业务权限。登记、退役和真实借用排干 INFO；容量、登记关闭、退役拒绝及期限 WARN；非法声明、依赖/类型/缺失和执行失败 ERROR；正常取消 INFO。每个固定组件 owner 只有 15 类故障状态，不按失败输入建立历史表；后续健康操作 INFO 只表示该 owner 内一次操作成功，不表示历史业务已补偿。事件不输出资源名称、值、原始错误或 panic。状态撤权先于日志，日志不持作用域、目录或资源锁；同步日志阻塞时调用仍有真实责任。
 
 ## 执行、调度与容量
 

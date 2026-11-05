@@ -26,6 +26,8 @@ L2 只使用传入完整 key，不自动包含 scene 或 tenant；调用方负�
 
 `Invalidate(ctx, scene, key)` 清理对应本地项和 L2。`InitBroadcast(redisURL)` 安装进程级 Redis Pub/Sub 订阅，广播可减少其它节点的陈旧时间，但不提供持久重放。首次订阅等待有界，超时返回不能证明已经就绪；当前入口没有实例化 Close，也不能自然重试一次性初始化。
 
+广播使用固定频道 `cacheable:invalidate` 和 JSON `scene/key`，与当前 Rust 字段合同一致。解码拒绝重复身份字段和无效 Unicode，不接受分隔符正文；消息上限、迁移及别名边界见[广播合同](BROADCAST.md)。
+
 普通失效和 Pub/Sub 不阻止在途 loader 晚到回填。L1 loadedAt 表示进入本层的时间，不等于数据库最后更新时间；L1 过期时间不是端到端数据年龄承诺。事务内不要向共享缓存发布未提交视图。`natx.AfterCommit` 可作非持久失效通知，可靠投递需另有持久意图。
 
 ## 配置、观测与边界

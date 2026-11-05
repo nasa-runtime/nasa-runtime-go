@@ -8,17 +8,19 @@
 | --- | --- | --- |
 | `LocalScene[T]` | 独立 owner 的纯本地 JSON 值，固定类型/TTL、有界回源与软刷新 | `NewLocalCache` 后 `RegisterLocalScene[T]` |
 | `Cached[T]` | 本地 scene/key + Redis 完整 key，JSON 编解码 | 宿主创建 `CacheLayer`，通过 `Init` 安装全局来源 |
-| `CacheLayer.GetOrLoad` | Redis 字符串与原始字节回源 | `NewCacheLayer(client, cacheTTLSecs, nullTTLSecs)` |
+| `CacheLayer.GetOrLoad` | 有界 Redis 字符串读取/回源，每次交付独立字节 | `TryNewCacheLayer(client, config)` 或默认容量的 `NewCacheLayer` |
 | `GroupedCache.GetOrLoad` | Redis Hash 的 group/field 与原始字节 | `PrepareGroupedCache(ctx, client, ttlSeconds)` |
 | `ManagedGroupedCache.GetOrLoad` | 同一 Hash 协议，有界共享执行与独立返回副本 | `NewManagedGroupedCache(ctx, client, config)` |
 
 ## 初始化与读取
 
-普通两层入口用 `Cached[T](ctx, scene, key, refreshMs, expireMs, loader)`。场景名必须稳定，同一 scene 使用同一值类型和刷新约定；不能把用户输入直接扩展为无限场景。刷新/过期参数单位为毫秒，CacheLayer 构造器 TTL 单位为秒。宿主校验正负、范围和刷新早于硬过期的关系。
+普通两层入口用 `Cached[T](ctx, scene, key, refreshMs, expireMs, loader)`。场景名必须稳定，同一 scene 使用同一值类型和刷新约定；不能把用户输入直接扩展为无限场景。L1 刷新/过期参数单位为毫秒，宿主校验范围和刷新早于硬过期的关系。CacheLayer 的秒级 TTL 由构造器校验为 1..365 天。
 
 纯本地数据使用 `LocalCache` 和 `LocalScene[T]`。注册阶段检查同名类型、TTL 与刷新策略，全部场景共享条目/成本/操作/回源预算，每次读取独立解码，明确区分未命中、业务缺失与零值。GetOrLoad 在缺失时共享加载，GetRefresh 按软刷新窗口触发且失败不续期；等待者取消不撤销实际回源。StopAdmission/Wait/Close 保留排干责任，不安装全局缓存。详见[纯本地缓存](LOCAL_CACHE.md)。
 
 L2 只使用传入完整 key，不自动包含 scene 或 tenant；调用方负责跨场景与租户隔离。L1 异步写入和容量淘汰允许再次加载，不能依赖命中证明某业务只执行一次。值含 map、slice 或指针时按只读约定使用，接口没有通用深拷贝。
+
+独立 `CacheLayer` 的 GetOrLoad 为每位调用者复制原始字节；有限共享执行与请求等待分开，调用方取消不释放实际 loader。StopAdmission/Wait/Close 覆盖读取、回源、回填、删除及交付，复制句柄共享关闭状态，不关闭宿主 Redis。默认容量、缓存故障降级、TTL 与在途写入边界见 [L2 合同](LAYER.md)。这不改变原全局 L1 的引用值约定。
 
 分组缓存以写后显式失效为主。正 TTL 回填与过期设置由同一 Lua 完成，过期失败删除本次字段；零 TTL 才允许永久字段。受管入口限制执行数、等待者和单值交付大小，等待者取消不撤销共享执行，Close 保留真实排干责任。启动探测、配置范围、权限、关闭顺序和失败语义见 [分组缓存合同](GROUPED_CACHE.md)。
 
@@ -38,6 +40,6 @@ L2 只使用传入完整 key，不自动包含 scene 或 tenant；调用方负�
 
 当前不读取 Rust 的 `cache.*` 或 `grouped_caches.*` YAML，宿主显式构造。Redis 客户端由宿主拥有；先停止缓存使用者，等待受管 owner 的 Wait 完成，再关闭连接。基础分组回填通过 `Stats()` 观察确认与失败，受管入口通过 `Snapshot()` 同时暴露容量、等待和回填事实；两层缓存和广播没有统一应用健康快照。
 
-Redis 读取失败可以回源；数据库容量必须能承受降级。全局 L1 刷新和基础 singleflight 仍没有统一 owner 与独立等待者取消；广播 owner 只管理广播，受管分组入口也不提供整个来源的总字节预算。不要把安装全局缓存等同于自动获得 napp 管理。
+Redis 读取失败可以回源；数据库容量必须能承受降级。全局 L1 刷新仍没有统一 owner 与独立等待者取消，基础 GroupedCache 仍需选择受管入口才能取得这些能力。广播 owner 只管理广播，各缓存 owner 也不提供整个来源的总字节预算。不要把安装全局缓存等同于自动获得 napp 管理。
 
 [架构](../docs/architecture.md) · [资源装配](../docs/managed-capabilities.md)

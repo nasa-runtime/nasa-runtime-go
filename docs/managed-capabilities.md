@@ -13,6 +13,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 命名事务 | natx.NewSource | Prepare Ping，Close 等事务/通知，最后宿主关闭 sql.DB |
 | Saga client | NewHTTPClient | 独立调用预算、容量与 Close；远端事实仍由协调服务管理 |
 | 分区消费 | NewWithHandlers、PollCoordinator、SourceBudget | 冻结有限路由、拒绝空计划；共享最坏记录/正文/确认预留，历史工作真实退出才归还；锁释放后关闭宿主客户端 |
+| Redis L2 缓存 | TryNewCacheLayer、CacheLayer | 读取/回源/写入/删除共享有限执行，等待取消独立；真实排干后才关闭宿主 Redis |
 | 分组缓存 | NewManagedGroupedCache | 启动 field TTL 探测、执行/等待容量；StopAdmission 后 Wait，最后撤下借用依赖 |
 | 纯本地缓存 | NewLocalCache、RegisterLocalScene | 固定类型/TTL，共享场景/存储/调用/回源预算；等待 loader、编码、解码与底层存储真实关闭 |
 | 失效发布 | NewInvalidationPublisher | 队列与发送共同计数量/字节；停止后处理原票据，Wait 成功才撤下客户端 |
@@ -33,7 +34,7 @@ Handle.Use 同步期间保留引用，组件先排干真实任务、再撤销新
 
 组件使用不同计量单位：批次数、任务数、字节数、连接数不能互相替代。当前没有覆盖全部组件的统一来源级记录/字节预算。
 
-ManagedGroupedCache 的调用 context 仅控制本次等待，共享读取与回源使用 owner 的固定期限；等待者离开不释放实际执行容量。单值上限不限制 Redis 接收峰值和调用方保留的副本。基础 GroupedCache、全局 L1/L2 与广播仍需宿主另外管理生命周期，详见[缓存合同](../cacheable/GROUPED_CACHE.md)。
+CacheLayer 与 ManagedGroupedCache 的读取 context 仅控制本次等待，共享读取与回源使用 owner 的固定期限；等待者离开不释放实际执行容量。单值上限不限制 Redis 接收峰值和调用方保留的副本。基础 GroupedCache 和全局 L1 仍需宿主另外管理生命周期；广播有独立 owner。详见 [L2 合同](../cacheable/LAYER.md)、[分组缓存](../cacheable/GROUPED_CACHE.md)与[广播](../cacheable/BROADCAST.md)。
 
 ## 配置和健康
 

@@ -51,10 +51,18 @@ type ManagedGroupedCache struct {
 	state *managedGroupedState
 }
 
+// managedCacheBackend 只提供共享执行需要的命令面，不转移宿主客户端所有权。
+type managedCacheBackend interface {
+	GetOrLoad(context.Context, string, string, func(context.Context) ([]byte, error)) ([]byte, error)
+	InvalidateField(context.Context, string, string) error
+	InvalidateGroup(context.Context, string) error
+	Stats() GroupedCacheStats
+}
+
 type managedGroupedState struct {
 	mu       sync.Mutex
 	config   ManagedGroupedCacheConfig
-	cache    *GroupedCache
+	cache    managedCacheBackend
 	ctx      context.Context
 	cancel   context.CancelFunc
 	closed   bool

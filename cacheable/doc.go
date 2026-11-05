@@ -2,6 +2,8 @@
 // 缓存是可丢失副本，不承担事务幂等或授权事实。正 TTL 的 GroupedCache 回填原子安装字段过期，
 // 启动能力通过 PrepareGroupedCache 探测；普通全局缓存和广播不自动纳入应用生命周期。
 // ManagedGroupedCache 提供执行/等待容量、独立取消、结果副本和真实排干，不能强制终止不协作的 loader。
+// CacheLayer 同样管理扁平 L2 的执行、等待和关闭，TTL 构造时校验，原始 key/value 不增加信封。
+// L2 关闭不等于全局 L1 已退出，已发出的 Redis 写入仍可能成功。
 // LocalCache 与 LocalScene 提供独立纯本地存取、类型/TTL 合同、共享存储及回源预算、独立 JSON 解码值。
 // 软刷新只有触发者可同步等待，失败退避不延长硬过期；来源数据年龄仍由业务协议定义。
 // InvalidationPublisher 提供有界 JSON 广播及发布票据；Redis 确认不是远端失效完成证明。

@@ -116,22 +116,46 @@ func (d *JSONDecoder) decode(ctx context.Context, body []byte, options DecodeOpt
 	defer func() {
 		d.observe(document, err)
 	}()
+	value, report, err := decodeJSONValue(ctx, body, options, "", 0)
+	if err != nil {
+		return nil, err
+	}
+	tree, ok := value.(map[string]any)
+	if !ok {
+		return nil, &ConfigError{kind: Format}
+	}
+	return &ParsedDocument{
+		tree:   tree,
+		digest: sha256.Sum256(body),
+		report: report,
+	}, nil
+}
+
+// decodeJSONValue 业务作用：让完整文档与结构化环境值共享严格 JSON 裁决，按实际目标路径计费。
+// 参数说明：
+// - ctx：扫描和节点边界的取消与期限。
+// - body：已经受宿主来源权限约束的完整原文。
+// - options：本次剩余字节与树预算，不修改共享策略。
+// - path：结果节点在完整配置中的真实路径。
+// - depth：结果节点在完整配置中的深度，文档根为零。
+// 返回：单个完整 JSON 值与实际解析成本；根类型由调用入口进一步约束，失败不交付部分值。
+func decodeJSONValue(ctx context.Context, body []byte, options DecodeOptions, path string, depth int) (any, DocumentReport, error) {
 	if ctx == nil {
-		return nil, &ConfigError{kind: Invalid}
+		return nil, DocumentReport{}, &ConfigError{kind: Invalid}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, DocumentReport{}, err
 	}
 	// 在 UTF-8 扫描和标准库 token 缓冲之前限制原文，候选不得借解析扩张来源权限。
 	if len(body) > options.SourceBytes {
-		return nil, &ConfigError{kind: Limit}
+		return nil, DocumentReport{}, &ConfigError{kind: Limit}
 	}
 	text := bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf})
 	if !utf8.Valid(text) {
-		return nil, &ConfigError{kind: Encoding}
+		return nil, DocumentReport{}, &ConfigError{kind: Encoding}
 	}
 	if err := validateJSONSurrogates(ctx, text); err != nil {
-		return nil, err
+		return nil, DocumentReport{}, err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(text))
 	decoder.UseNumber()
@@ -143,26 +167,18 @@ func (d *JSONDecoder) decode(ctx context.Context, body []byte, options DecodeOpt
 			SourceBytes: len(body),
 		},
 	}
-	value, err := state.value("", 0)
+	value, err := state.value(path, depth)
 	if err != nil {
-		return nil, err
+		return nil, DocumentReport{}, err
 	}
 	// 只允许一个文档；不能忽略尾部材料后把部分正文当成完整候选。
 	if _, err := decoder.Token(); err != io.EOF {
-		return nil, &ConfigError{kind: Format}
-	}
-	tree, ok := value.(map[string]any)
-	if !ok {
-		return nil, &ConfigError{kind: Format}
+		return nil, DocumentReport{}, &ConfigError{kind: Format}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, DocumentReport{}, err
 	}
-	return &ParsedDocument{
-		tree:   tree,
-		digest: sha256.Sum256(body),
-		report: state.report,
-	}, nil
+	return value, state.report, nil
 }
 
 type jsonState struct {

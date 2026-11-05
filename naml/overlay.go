@@ -21,6 +21,8 @@ type OverlayMapping struct {
 type OverlayOptions struct {
 	// Mapping 为 nil 时使用 APP__；非 nil 时保留显式空前缀或空分隔符，构造时复制。
 	Mapping *OverlayMapping
+	// Structured 显式允许 JSON 对象/数组值与已有数组下标，默认只写原样字符串映射。
+	Structured bool
 	// Limits 约束输入树和覆盖工作；Nodes/TextBytes/PathBytes 累计收费，覆盖不退还。
 	Limits Limits
 }
@@ -45,6 +47,7 @@ type OverlaidDocument struct {
 type Overlay struct {
 	environment *Environment
 	mapping     OverlayMapping
+	structured  bool
 	limits      Limits
 	id          uint64
 	faults      [len(configErrorKinds) + 3]nalog.EventGate
@@ -83,8 +86,9 @@ func NewOverlay(environment *Environment, options OverlayOptions) (*Overlay, err
 			Prefix:    strings.Clone(mapping.Prefix),
 			Separator: strings.Clone(mapping.Separator),
 		},
-		limits: options.Limits,
-		id:     configSequence.Add(1),
+		structured: options.Structured,
+		limits:     options.Limits,
+		id:         configSequence.Add(1),
 	}
 	if decision := overlayConfigFault.Recovery(); decision.Emit {
 		configLogger.Info("configuration overlay observed valid", "owner_id", result.id, "operation", "overlay_config", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
@@ -97,7 +101,7 @@ func NewOverlay(environment *Environment, options OverlayOptions) (*Overlay, err
 // 参数说明：
 // - ctx：复制、计划和逐字段赋值边界的取消与期限。
 // - tree：完整映射输入，调用期间不得并发修改；失败不改变输入或此前成功结果。
-// 返回：保留字面量身份的完整候选；值保持原样字符串，不解析 JSON、数组下标或表达式。
+// 返回：保留字面量身份的完整候选；默认原样字符串，Structured 显式允许 JSON 容器及已有数组下标。
 func (o *Overlay) Apply(ctx context.Context, tree map[string]any) (result *OverlaidDocument, err error) {
 	if o == nil || o.limits.Nodes <= 0 {
 		return nil, &ConfigError{kind: Invalid}
@@ -126,7 +130,7 @@ func (o *Overlay) Apply(ctx context.Context, tree map[string]any) (result *Overl
 		PathBytes:  state.report.PathBytes,
 	}
 	// 在写入私有树前检查全部环境路径，不能以迭代顺序消解同层父子或大小写碰撞。
-	plan, err := o.plan(ctx, &report)
+	plan, err := o.plan(ctx, frozen, &report)
 	if err != nil {
 		return nil, err
 	}
@@ -150,12 +154,18 @@ func (o *Overlay) Apply(ctx context.Context, tree map[string]any) (result *Overl
 type overlayEntry struct {
 	name     string
 	path     string
-	segments []string
-	value    string
+	segments []overlaySegment
+	value    any
+}
+
+type overlaySegment struct {
+	key     string
+	index   int
+	indexed bool
 }
 
 type overlayPath struct {
-	children map[string]*overlayPath
+	children map[overlaySegment]*overlayPath
 	terminal bool
 }
 
@@ -194,9 +204,10 @@ func (o *Overlay) names(ctx context.Context, prefix string) ([]string, error) {
 // plan 业务作用：在分配路径与值副本前累计覆盖成本，并用有界路径树拒绝父子及同名赋值。
 // 参数说明：
 // - ctx：逐来源和字段边界的取消与期限。
+// - tree：覆盖前的完整私有树，仅用于判定已有数组，不采用同层其它覆盖的中间结果。
 // - report：已计入输入树的本轮工作量，任何失败后整体丢弃。
-// 返回：全部无歧义的原样字符串赋值计划，不读取当前进程环境。
-func (o *Overlay) plan(ctx context.Context, report *OverlayReport) ([]overlayEntry, error) {
+// 返回：全部无歧义且已冻结的赋值计划，不读取当前进程环境或重执行值中的表达式。
+func (o *Overlay) plan(ctx context.Context, tree any, report *OverlayReport) ([]overlayEntry, error) {
 	separator := o.mapping.Separator
 	if separator == "" {
 		separator = "_"
@@ -227,29 +238,23 @@ func (o *Overlay) plan(ctx context.Context, report *OverlayReport) ([]overlayEnt
 		if count > o.limits.Depth || !mergeCharge(&report.WorkNodes, count, o.limits.Nodes) {
 			return nil, &ConfigError{kind: Limit}
 		}
-		segments := []string{suffix}
+		rawSegments := []string{suffix}
 		if o.mapping.Separator != "" {
-			segments = strings.Split(suffix, o.mapping.Separator)
+			rawSegments = strings.Split(suffix, o.mapping.Separator)
 		}
-		path := ""
-		for _, segment := range segments {
-			if segment == "" || strings.ContainsAny(segment, ".[]") || strings.ContainsFunc(segment, unicode.IsControl) {
-				return nil, &ConfigError{kind: Invalid}
-			}
-			path = fieldPath(path, segment)
-			if len(path) > 4096 || !mergeCharge(&report.TextBytes, len(segment), o.limits.TextBytes) || !mergeCharge(&report.PathBytes, len(path), o.limits.PathBytes) {
-				return nil, &ConfigError{kind: Limit}
-			}
-		}
-		value := o.environment.values[name]
-		if len(value) > o.limits.StringBytes || !mergeCharge(&report.TextBytes, len(value), o.limits.TextBytes) {
-			return nil, &ConfigError{kind: Limit}
+		segments, path, err := o.path(tree, rawSegments, report)
+		if err != nil {
+			return nil, err
 		}
 		if !root.insert(segments) {
 			return nil, &ConfigError{
 				kind: Invalid,
 				path: path,
 			}
+		}
+		value, err := o.value(ctx, o.environment.values[name], path, len(segments), report)
+		if err != nil {
+			return nil, err
 		}
 		plan = append(plan, overlayEntry{
 			name:     name,
@@ -266,14 +271,14 @@ func (o *Overlay) plan(ctx context.Context, report *OverlayReport) ([]overlayEnt
 // 参数说明：
 // - segments：已通过深度、节点及文本预算的完整字段路径。
 // 返回：无现存父级、同路径或后代赋值时登记成功，否则拒绝且整轮计划废弃。
-func (p *overlayPath) insert(segments []string) bool {
+func (p *overlayPath) insert(segments []overlaySegment) bool {
 	current := p
 	for _, segment := range segments {
 		if current.terminal {
 			return false
 		}
 		if current.children == nil {
-			current.children = make(map[string]*overlayPath)
+			current.children = make(map[overlaySegment]*overlayPath)
 		}
 		next := current.children[segment]
 		if next == nil {
@@ -289,19 +294,33 @@ func (p *overlayPath) insert(segments []string) bool {
 	return true
 }
 
-// assignOverlay 业务作用：只在映射或缺失/null 父级中建立字段，不猜测数组或替换不兼容父容器。
+// assignOverlay 业务作用：只更新已有数组元素或映射字段，不创建稀疏数组或替换不兼容父容器。
 // 参数说明：
 // - ctx：逐路径节点的取消与期限。
 // - node：当前私有候选节点。
-// - segments：剩余的已校验字段段。
-// - value：已经计入预算的原样环境字符串。
+// - segments：剩余的已校验字段或数组索引段。
+// - value：已经计入预算的私有字符串或结构化 JSON 值。
 // 返回：赋值后的私有节点；容器冲突返回 Invalid，不修改调用者原树。
-func assignOverlay(ctx context.Context, node any, segments []string, value string) (any, error) {
+func assignOverlay(ctx context.Context, node any, segments []overlaySegment, value any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if len(segments) == 0 {
-		return strings.Clone(value), nil
+		return value, nil
+	}
+	segment := segments[0]
+	if segment.indexed {
+		array, ok := node.([]any)
+		// 索引仅有访问已有元素的资格；越界不能扩容或补 null 来猜测调用方意图。
+		if !ok || segment.index >= len(array) {
+			return nil, &ConfigError{kind: Invalid}
+		}
+		child, err := assignOverlay(ctx, array[segment.index], segments[1:], value)
+		if err != nil {
+			return nil, err
+		}
+		array[segment.index] = child
+		return array, nil
 	}
 	if node == nil {
 		node = make(map[string]any)
@@ -311,11 +330,11 @@ func assignOverlay(ctx context.Context, node any, segments []string, value strin
 		// 标量或数组父级没有字段写入资格，不能为了覆盖成功而抹掉已有容器语义。
 		return nil, &ConfigError{kind: Invalid}
 	}
-	child, err := assignOverlay(ctx, mapping[segments[0]], segments[1:], value)
+	child, err := assignOverlay(ctx, mapping[segment.key], segments[1:], value)
 	if err != nil {
 		return nil, err
 	}
-	mapping[segments[0]] = child
+	mapping[segment.key] = child
 	return mapping, nil
 }
 

@@ -20,12 +20,14 @@ import (
 type DecodeOptions struct {
 	// SourceBytes 为单份原始正文上限，零值使用4MiB，负值拒绝。
 	SourceBytes int
-	// Limits 复用树结构预算；整体零值采用默认，表达式相关限额留待 Resolver 使用。
+	// Limits 复用树预算；YAML 的 Tokens 约束语法节点，其它表达式限额留待 Resolver 使用。
 	Limits Limits
 }
 
 // DocumentReport 只记录原始字节和已构造树规模，不含来源名称、正文或摘要。
 type DocumentReport struct {
+	// SyntaxNodes 是 YAML 语法回调数量，包含键与包装属性；JSON解码为零。
+	SyntaxNodes int
 	SourceBytes int
 	Nodes       int
 	TextBytes   int
@@ -43,7 +45,8 @@ type ParsedDocument struct {
 type JSONDecoder struct {
 	options DecodeOptions
 	id      uint64
-	faults  [12]nalog.EventGate
+	format  string
+	faults  [len(configErrorKinds) + 2]nalog.EventGate
 }
 
 var decoderConfigFault nalog.EventGate
@@ -53,6 +56,15 @@ var decoderConfigFault nalog.EventGate
 // - options：来源字节和树预算；零值使用默认。
 // 返回：独立解码器；非法限额不创建解码器，不执行来源 I/O。
 func NewJSONDecoder(options DecodeOptions) (*JSONDecoder, error) {
+	return newDocumentDecoder(options, "json")
+}
+
+// newDocumentDecoder 业务作用：为各固定文档格式准备一致预算和有限事件来源。
+// 参数说明：
+// - options：宿主声明的来源和结构限额。
+// - format：内部固定的格式名称，不来自正文。
+// 返回：已冻结策略的观测与解码状态；非法预算拒绝。
+func newDocumentDecoder(options DecodeOptions, format string) (*JSONDecoder, error) {
 	if options.SourceBytes == 0 {
 		options.SourceBytes = 4 << 20
 	}
@@ -65,11 +77,12 @@ func NewJSONDecoder(options DecodeOptions) (*JSONDecoder, error) {
 	result := &JSONDecoder{
 		options: options,
 		id:      configSequence.Add(1),
+		format:  format,
 	}
 	if decision := decoderConfigFault.Recovery(); decision.Emit {
 		configLogger.Info("configuration decoder observed valid", "owner_id", result.id, "operation", "decoder_config", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 	}
-	configLogger.Info("configuration decoder prepared", "owner_id", result.id, "operation", "decoder_prepare", "format", "json")
+	configLogger.Info("configuration decoder prepared", "owner_id", result.id, "operation", "decoder_prepare", "format", format)
 	return result, nil
 }
 
@@ -411,14 +424,14 @@ func (d *JSONDecoder) observe(document *ParsedDocument, err error) {
 	if err != nil {
 		index, reason, level := classifyFailure(err)
 		if decision := d.faults[index].Failure(); decision.Emit {
-			configLogger.Log(context.Background(), level, "configuration document rejected", "owner_id", d.id, "operation", "decode_reject", "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			configLogger.Log(context.Background(), level, "configuration document rejected", "owner_id", d.id, "operation", "decode_reject", "format", d.format, "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}
 		return
 	}
 	for index := range d.faults {
 		if decision := d.faults[index].Recovery(); decision.Emit {
-			configLogger.Info("configuration document observed valid", "owner_id", d.id, "operation", "decode_recovered", "category", index, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			configLogger.Info("configuration document observed valid", "owner_id", d.id, "operation", "decode_recovered", "format", d.format, "category", index, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}
 	}
-	configLogger.Info("configuration document decoded", "owner_id", d.id, "operation", "decode_complete", "source_bytes", document.report.SourceBytes, "nodes", document.report.Nodes)
+	configLogger.Info("configuration document decoded", "owner_id", d.id, "operation", "decode_complete", "format", d.format, "source_bytes", document.report.SourceBytes, "nodes", document.report.Nodes)
 }

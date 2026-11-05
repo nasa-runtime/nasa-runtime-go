@@ -1,4 +1,4 @@
-// Package naml 在固定环境权限和有限预算内解码 JSON 文档并求值内存配置树，不读取来源文件或发布应用运行态。
+// Package naml 在固定环境权限和有限预算内解码 JSON/YAML 文档并求值内存配置树，不读取来源文件或发布应用运行态。
 package naml
 
 import (
@@ -15,16 +15,17 @@ import (
 type ErrorKind string
 
 const (
-	Invalid    ErrorKind = "invalid"
-	Format     ErrorKind = "format"
-	Encoding   ErrorKind = "encoding"
-	Duplicate  ErrorKind = "duplicate"
-	Expression ErrorKind = "expression"
-	Unresolved ErrorKind = "unresolved"
-	Cycle      ErrorKind = "cycle"
-	Limit      ErrorKind = "limit"
-	Binding    ErrorKind = "binding"
-	Denied     ErrorKind = "denied"
+	Invalid     ErrorKind = "invalid"
+	Format      ErrorKind = "format"
+	Unsupported ErrorKind = "unsupported"
+	Encoding    ErrorKind = "encoding"
+	Duplicate   ErrorKind = "duplicate"
+	Expression  ErrorKind = "expression"
+	Unresolved  ErrorKind = "unresolved"
+	Cycle       ErrorKind = "cycle"
+	Limit       ErrorKind = "limit"
+	Binding     ErrorKind = "binding"
+	Denied      ErrorKind = "denied"
 )
 
 // ConfigError 默认只展示固定类别，字段路径必须通过 Path 显式读取并由调用方保护。
@@ -126,7 +127,7 @@ type Resolver struct {
 	environment *Environment
 	options     Options
 	id          uint64
-	faults      [12]nalog.EventGate
+	faults      [len(configErrorKinds) + 2]nalog.EventGate
 }
 
 // Resolution 保存已经完整求值的私有树，显式读取会复制容器，默认格式化不输出正文。
@@ -140,6 +141,7 @@ type Resolution struct {
 var configLogger = nalog.For("naml")
 var configSequence atomic.Uint64
 var configFault nalog.EventGate
+var configErrorKinds = [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied, Format, Unsupported}
 
 // NewResolver 业务作用：在候选求值前冻结环境快照和受信资源限额。
 // 参数说明：
@@ -294,7 +296,7 @@ func classifyFailure(err error) (int, string, slog.Level) {
 	index, reason, level := 0, string(Invalid), slog.LevelError
 	var configured *ConfigError
 	if errors.As(err, &configured) {
-		for candidate, kind := range [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied, Format} {
+		for candidate, kind := range configErrorKinds {
 			if configured.kind == kind {
 				index, reason = candidate, string(kind)
 				break
@@ -304,9 +306,9 @@ func classifyFailure(err error) (int, string, slog.Level) {
 			level = slog.LevelWarn
 		}
 	} else if errors.Is(err, context.Canceled) {
-		index, reason, level = 10, "canceled", slog.LevelInfo
+		index, reason, level = len(configErrorKinds), "canceled", slog.LevelInfo
 	} else if errors.Is(err, context.DeadlineExceeded) {
-		index, reason, level = 11, "deadline_exceeded", slog.LevelWarn
+		index, reason, level = len(configErrorKinds)+1, "deadline_exceeded", slog.LevelWarn
 	}
 	return index, reason, level
 }

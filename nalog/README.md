@@ -49,6 +49,20 @@ log:
 
 除 `format` 为 Go 扩展外，上述配置节点沿用 Rust 的字段与单位。应用配置层应先展开 `${ENV:default}` 和嵌套属性占位符，再交给 LogConfig；nalog 不自行读取环境或应用 YAML。
 
+YAML 接受以下字段别名。一个规范字段及其任一别名不能同时出现，即使值相同或其中一个为 null；冲突和类型错误不会部分覆盖原配置。
+
+| 规范字段 | 别名 |
+| --- | --- |
+| max_file_size | maxFileSize |
+| total_size_cap | totalSizeCap |
+| max_history_days | maxHistory |
+| clean_history_on_start | cleanHistoryOnStart |
+| pattern | log_pattern、logPattern、LOG_PATTERN |
+
+容量接受非负 YAML 整数或容量字符串，不把浮点截断为整数；带引号的容量按十进制文本和单位解析。MiB 字段和保留天数只接受 YAML 整数，布尔字段只接受 YAML 布尔，不能使用带引号数字或 `yes`。文本字段保留标量原文，可选字段的 null 表示未设置；非可选的 level/format 保留 null 的字面文本，仍需通过后续级别与格式校验。
+
+值锚点最多展开 64 层，解码结果不共享可变字段；`<<` 合并键明确拒绝，未知字段沿用忽略语义，不表示其能力已实现。应用配置层必须确认整个 log 节点是映射：yaml.v3 会对整体 null 跳过自定义解码，不能靠 LogConfig 拒绝该输入。
+
 启用文件的 `LogConfig` 容量必须落在 `1..MaxInt64` 字节范围，兼容 MiB 字段在乘法前检查负值与溢出；显式字节字段仍优先于对应 MiB 字段。`ParseByteSize` 将数字本身超界和单位乘法超界都返回为 `ErrSizeOverflow`，负值及不支持的格式为 `ErrInvalidSize`。没有启用文件时不解析未使用的文件容量。
 
 `Resolve` 和 `ResolveFile` 对空配置或空上下文返回 `ErrLogConfig`；未知 `MissingPathPolicy` 返回 `ErrInvalidPathPolicy`，即使已提供显式路径也不会忽略非法策略。解析错误发生在文件准备和输出交接之前，保留原来的文件、格式和级别。

@@ -80,30 +80,35 @@ func ParseByteSize(input string) (ByteSize, error) {
 	return ByteSize{Bytes: n * mult}, nil
 }
 
-// UnmarshalYAML 业务作用：解码 YAML 配置并保留显式值和缺省值的区别。
+// UnmarshalYAML 业务作用：只接受整数或容量字符串，避免浮点截断和字符串整数的隐式进制转换。
 // 参数说明：
 // - value：当前配置节点。
 // 返回：成功更新接收者，类型或容量不合法时返回错误。
 func (b *ByteSize) UnmarshalYAML(value *yaml.Node) error {
-	// 先尝试整数（纯字节）。
-	var i int64
-	if err := value.Decode(&i); err == nil {
-		if i < 0 {
-			return fmt.Errorf("%w: negative byte size: %d", ErrInvalidSize, i)
+	node, err := resolveLogYAMLNode(value)
+	if b == nil || err != nil || node.Kind != yaml.ScalarNode {
+		return ErrInvalidSize
+	}
+	var candidate ByteSize
+	switch node.Tag {
+	case "!!int":
+		var number uint64
+		if err := node.Decode(&number); err != nil {
+			return ErrInvalidSize
 		}
-		b.Bytes = i
-		return nil
+		if number > 1<<63-1 {
+			return ErrSizeOverflow
+		}
+		candidate.Bytes = int64(number)
+	case "!!str":
+		candidate, err = ParseByteSize(node.Value)
+	default:
+		return ErrInvalidSize
 	}
-	// 再尝试字符串单位。
-	var s string
-	if err := value.Decode(&s); err != nil {
-		return fmt.Errorf("%w: not a byte-size string or integer", ErrInvalidSize)
-	}
-	bs, err := ParseByteSize(s)
 	if err != nil {
 		return err
 	}
-	*b = bs
+	*b = candidate
 	return nil
 }
 
@@ -164,115 +169,6 @@ type LogConfig struct {
 	// Pattern 文本输出 pattern。nil → DefaultLogPattern。
 	// 非法 pattern 在 Resolve 时返 ErrInvalidPattern，不静默退回默认。
 	Pattern *string
-}
-
-// rawLogConfig 是 LogConfig 的 YAML 反序列化中间体：所有别名展开成独立字段，
-// 再在 UnmarshalYAML 里收敛（yaml.v3 不支持单字段多别名，故手动桥接，对照 Rust serde alias）。
-type rawLogConfig struct {
-	Format Format  `yaml:"format"`
-	Level  string  `yaml:"level"`
-	Path   *string `yaml:"path"`
-
-	MaxFileSizeMB *int64 `yaml:"max_file_size_mb"`
-
-	MaxFileSize   *ByteSize `yaml:"max_file_size"`
-	MaxFileSizeCC *ByteSize `yaml:"maxFileSize"`
-
-	TotalSizeCapMB *int64 `yaml:"total_size_cap_mb"`
-
-	TotalSizeCap   *ByteSize `yaml:"total_size_cap"`
-	TotalSizeCapCC *ByteSize `yaml:"totalSizeCap"`
-
-	MaxHistoryDays   *int64 `yaml:"max_history_days"`
-	MaxHistoryDaysCC *int64 `yaml:"maxHistory"`
-
-	CleanHistoryOnStart   *bool `yaml:"clean_history_on_start"`
-	CleanHistoryOnStartCC *bool `yaml:"cleanHistoryOnStart"`
-
-	SplitErrorFile *bool `yaml:"split_error_file"`
-
-	Color *bool `yaml:"color"`
-
-	Pattern   *string `yaml:"pattern"`
-	PatternA1 *string `yaml:"log_pattern"`
-	PatternA2 *string `yaml:"logPattern"`
-	PatternA3 *string `yaml:"LOG_PATTERN"`
-}
-
-// UnmarshalYAML 业务作用：解码 YAML 配置并保留显式值和缺省值的区别。
-// 参数说明：
-// - value：当前配置节点。
-// 返回：成功更新接收者，类型或容量不合法时返回错误。
-func (c *LogConfig) UnmarshalYAML(value *yaml.Node) error {
-	var raw rawLogConfig
-	if err := value.Decode(&raw); err != nil {
-		return err
-	}
-	c.Level = raw.Level
-	c.Format = raw.Format
-	c.Path = raw.Path
-	c.MaxFileSizeMB = raw.MaxFileSizeMB
-	c.MaxFileSize = firstNonNilByteSize(raw.MaxFileSize, raw.MaxFileSizeCC)
-	c.TotalSizeCapMB = raw.TotalSizeCapMB
-	c.TotalSizeCap = firstNonNilByteSize(raw.TotalSizeCap, raw.TotalSizeCapCC)
-	c.MaxHistoryDays = firstNonNilInt64(raw.MaxHistoryDays, raw.MaxHistoryDaysCC)
-	c.CleanHistoryOnStart = firstNonNilBool(raw.CleanHistoryOnStart, raw.CleanHistoryOnStartCC)
-	c.SplitErrorFile = raw.SplitErrorFile
-	c.Color = raw.Color
-	c.Pattern = firstNonNilStr(raw.Pattern, raw.PatternA1, raw.PatternA2, raw.PatternA3)
-	return nil
-}
-
-// firstNonNilByteSize 业务作用：按配置字段优先级选择容量值。
-// 参数说明：
-// - vs：从主字段到兼容别名排列的候选值。
-// 返回：第一个非空值；全部缺省时返回 nil。
-func firstNonNilByteSize(vs ...*ByteSize) *ByteSize {
-	for _, v := range vs {
-		if v != nil {
-			return v
-		}
-	}
-	return nil
-}
-
-// firstNonNilInt64 业务作用：按配置字段优先级选择显式整数。
-// 参数说明：
-// - vs：从主字段到兼容别名排列的候选值。
-// 返回：第一个非空值，保留显式零值。
-func firstNonNilInt64(vs ...*int64) *int64 {
-	for _, v := range vs {
-		if v != nil {
-			return v
-		}
-	}
-	return nil
-}
-
-// firstNonNilBool 业务作用：按配置字段优先级选择显式开关。
-// 参数说明：
-// - vs：从主字段到兼容别名排列的候选值。
-// 返回：第一个非空值，保留显式 false。
-func firstNonNilBool(vs ...*bool) *bool {
-	for _, v := range vs {
-		if v != nil {
-			return v
-		}
-	}
-	return nil
-}
-
-// firstNonNilStr 业务作用：按配置字段优先级选择文本。
-// 参数说明：
-// - vs：从主字段到兼容别名排列的候选值。
-// 返回：第一个非空指针，内容是否合法由解析阶段判断。
-func firstNonNilStr(vs ...*string) *string {
-	for _, v := range vs {
-		if v != nil {
-			return v
-		}
-	}
-	return nil
 }
 
 // DefaultLogConfig 业务作用：建立 INFO 级别与默认文件策略的应用配置。

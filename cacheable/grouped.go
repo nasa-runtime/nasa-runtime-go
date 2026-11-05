@@ -4,6 +4,7 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/hex"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -97,8 +98,8 @@ func (g *GroupedCache) GetOrLoad(ctx context.Context, group, field string, loade
 	}
 
 	// ---- 2. 进程内单飞(本节点并发压成 1)----
-	// 合并正在执行的同一身份，实际 loader 返回后才移除单飞项。
-	sfKey := group + "::" + field
+	// 长度固定 group 的字节边界，名称中包含分隔符也不能借用其它字段的回源结果。
+	sfKey := groupedIdentity(group, field)
 	v, err, _ := g.sf.Do(sfKey, func() (any, error) {
 		// ---- 3. double-check:进飞行后再查一次缓存 ----
 		if b, ok := g.tryRead(ctx, group, field); ok {
@@ -106,7 +107,7 @@ func (g *GroupedCache) GetOrLoad(ctx context.Context, group, field string, loade
 		}
 
 		// ---- 4. 跨节点单飞:抢 Redis 分布式锁(SET key token NX PX ttl)----
-		lockKey := "sf:lock:" + group + "::" + field
+		lockKey := "sf:lock:" + sfKey
 		token := randToken()
 		acquired, lerr := g.redis.SetNX(ctx, lockKey, token, time.Duration(g.lockTTLMs)*time.Millisecond).Result()
 		if lerr != nil {
@@ -138,6 +139,15 @@ func (g *GroupedCache) GetOrLoad(ctx context.Context, group, field string, loade
 		return nil, err
 	}
 	return v.([]byte), nil
+}
+
+// groupedIdentity 业务作用：为本地合并与跨节点短锁提供无歧义的组和字段身份。
+// 参数说明：
+// - group：Redis Hash 完整键，长度按原始字节计量，不归一化 Unicode。
+// - field：Hash 字段原文，不做分隔符转义或大小写转换。
+// 返回：十进制组名字节数、冒号、组名和字段的连续编码；不同输入对不会碰撞。
+func groupedIdentity(group, field string) string {
+	return strconv.Itoa(len(group)) + ":" + group + field
 }
 
 // InvalidateField 业务作用：显式删除一个组内字段，不阻止在途 loader 后续回填。

@@ -123,7 +123,7 @@ func Cached[T any](ctx context.Context, scene, key string, refreshMs, expireMs i
 // - scene：广播携带的来源场景原文，本实例按共享物理 key 删除所有场景别名。
 // - key：完整 Redis key，同时作为场景 key。
 // 返回：本地或 L2 失败返回错误，不发广播；成功不证明广播受理或远端失效完成。
-// 当前没有旧 loader 回填屏障，远端对别名的处理取决于其接收合同。
+// 本地删除撤销已登记写入的回填权；L2 仍可能迟到写入，远端别名处理取决于其接收合同。
 func Invalidate(ctx context.Context, scene, key string) error {
 	owner := currentCache()
 	if owner == nil {

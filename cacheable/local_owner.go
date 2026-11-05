@@ -19,7 +19,7 @@ var (
 	ErrLocalContract   = errors.New("local cache scene contract conflicts")
 	ErrLocalKey        = errors.New("local cache identity invalid or too large")
 	ErrLocalValue      = errors.New("local cache encoded value exceeds capacity")
-	ErrLocalSuperseded = errors.New("local cache scene generation changed")
+	ErrLocalSuperseded = errors.New("local cache write invalidated or scene generation changed")
 	ErrLocalGeneration = errors.New("local cache scene generation exhausted")
 	ErrLocalLoadFull   = errors.New("local cache loader capacity exhausted")
 	ErrLocalLoadPanic  = errors.New("local cache shared loader panicked")
@@ -49,13 +49,17 @@ type LocalCacheConfig struct {
 
 // LocalCacheSnapshot 提供 owner 准入、使用者和存储策略的观察值。
 type LocalCacheSnapshot struct {
-	Closed           bool
-	Drained          bool
-	Scenes           int
-	Active           int
-	Capacity         int
-	Loading          int
-	LoadCapacity     int
+	Closed       bool
+	Drained      bool
+	Scenes       int
+	Active       int
+	Capacity     int
+	Loading      int
+	LoadCapacity int
+	// Writing 包括已撤销回填权但正文尚未退出的写入，最多为操作额度加回源额度。
+	Writing int
+	// WriteKeys 只计仍有实际写入责任的内部身份，不保留历史失效墓碑。
+	WriteKeys        int
 	UsedCostBytes    int64
 	MaxCostBytes     int64
 	MaxEntries       int
@@ -86,6 +90,8 @@ type localOwnerState struct {
 	cancel           context.CancelFunc
 	loading          int
 	flights          map[string]*localFlight
+	writes           map[string]map[*localWrite]struct{}
+	writing          int
 	refreshStarted   uint64
 	refreshSucceeded uint64
 	refreshFailed    uint64
@@ -147,6 +153,7 @@ func NewLocalCache(config LocalCacheConfig) (*LocalCache, error) {
 			ctx:     ctx,
 			cancel:  cancel,
 			flights: make(map[string]*localFlight),
+			writes:  make(map[string]map[*localWrite]struct{}),
 		},
 	}, nil
 }
@@ -285,6 +292,8 @@ func (c *LocalCache) Snapshot() LocalCacheSnapshot {
 		Capacity:         s.config.MaxOperations,
 		Loading:          s.loading,
 		LoadCapacity:     s.config.MaxLoads,
+		Writing:          s.writing,
+		WriteKeys:        len(s.writes),
 		UsedCostBytes:    s.config.MaxCostBytes - s.cache.RemainingCost(),
 		MaxCostBytes:     s.config.MaxCostBytes,
 		MaxEntries:       s.config.MaxEntries,

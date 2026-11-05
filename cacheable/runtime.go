@@ -188,7 +188,7 @@ func (c *CacheScene[T]) GetRefresh(ctx context.Context, key string, syncReload b
 // 参数说明：
 // - ctx：本次两层删除的调用预算。
 // - key：完整 Redis key 和本地 key。
-// 返回：两层操作均确认才成功；部分失败不回滚本地删除，不自动广播，不阻止迟到回填。
+// 返回：两层操作均确认才成功；本地撤销原写入回填权，部分失败不回滚删除，不自动广播或阻止 L2 迟到写入。
 func (c *CacheScene[T]) Invalidate(ctx context.Context, key string) error {
 	if c == nil || c.runtime == nil || c.local == nil {
 		return ErrCacheRuntimeConfig
@@ -203,7 +203,7 @@ func (c *CacheScene[T]) Invalidate(ctx context.Context, key string) error {
 // 参数说明：
 // - ctx：本次失效的准入预算。
 // - message：scene/key 身份；发送方 scene 不要求在接收方注册，key 保持原文。
-// 返回：身份合法时有界遍历本地场景并删除同 key 副本；非法身份拒绝，不新增场景、不删除 L2、不重新发布。
+// 返回：合法身份有界删除同 key 副本并撤销本地原写入权；非法身份拒绝，不新增场景、不删除 L2、不重新发布。
 func (c *CacheRuntime) ApplyInvalidation(ctx context.Context, message InvalidationMessage) error {
 	if c == nil || c.state == nil {
 		return ErrCacheRuntimeConfig

@@ -14,6 +14,7 @@ type localFlight struct {
 	entry  *localEntry
 	err    error
 	stale  *localEntry
+	write  *localWrite
 }
 
 // lookup 业务作用：取得仍在硬过期窗口内的不可变本地条目。
@@ -107,6 +108,11 @@ func (c *LocalScene[T]) loadAccepted(ctx context.Context, key string, generation
 		return decodeLocalEntry[T](ctx, entry)
 	}
 	flight := s.flights[identity]
+	if flight != nil && flight.write.revoked {
+		// 删除后不能借用旧结果，也不能绕过尚未退出的共享执行再开一个同 key loader。
+		s.mu.Unlock()
+		return zero, false, ErrLocalSuperseded
+	}
 	if flight == nil {
 		if s.loading == s.config.MaxLoads {
 			s.mu.Unlock()
@@ -117,10 +123,11 @@ func (c *LocalScene[T]) loadAccepted(ctx context.Context, key string, generation
 			ctx:    execution,
 			cancel: cancel,
 			done:   make(chan struct{}),
+			write:  s.reserveWrite(identity),
 		}
 		s.flights[identity] = flight
 		s.loading++
-		go executeLocalLoad(s, c.scene, generation, key, identity, flight, loader)
+		go executeLocalLoad(s, c.scene, generation, identity, flight, loader)
 	}
 	s.mu.Unlock()
 	entry, err := waitLocalFlight(ctx, flight)
@@ -161,12 +168,11 @@ func waitLocalFlight(ctx context.Context, flight *localFlight) (*localEntry, err
 // - owner：承担独立回源容量和关闭责任的 owner。
 // - scene：固定值类型及硬过期合同。
 // - generation：受理回源时的场景代际。
-// - key：业务 key 原文。
 // - identity：登记本次单飞的完整身份。
 // - flight：只由本执行者写入终态的共享票据。
 // - loader：使用 owner 期限的同步业务回源。
 // 返回：通过 flight 交付编码结果或稳定失败；panic/Goexit 不泄漏正文、不重放回源，也不遗失关闭责任。
-func executeLocalLoad[T any](owner *localOwnerState, scene *localSceneState, generation uint64, key, identity string, flight *localFlight, loader func(context.Context) (T, bool, error)) {
+func executeLocalLoad[T any](owner *localOwnerState, scene *localSceneState, generation uint64, identity string, flight *localFlight, loader func(context.Context) (T, bool, error)) {
 	var entry *localEntry
 	var err error
 	returned := false
@@ -180,6 +186,10 @@ func executeLocalLoad[T any](owner *localOwnerState, scene *localSceneState, gen
 			err = flight.ctx.Err()
 		}
 		owner.mu.Lock()
+		// 发布与终态交付之间可能发生精确删除；仍在旧 flight 等待的读者不能取得被撤销结果。
+		if err == nil && (flight.write.revoked || scene.generation != generation) {
+			err = ErrLocalSuperseded
+		}
 		if err == nil {
 			flight.entry = entry
 		}
@@ -197,13 +207,14 @@ func executeLocalLoad[T any](owner *localOwnerState, scene *localSceneState, gen
 		}
 		// 最后一个等待者离开不移除单飞项；只在真实正文与 defer 结束后归还回源额度。
 		delete(owner.flights, identity)
+		owner.finishWrite(flight.write)
 		owner.loading--
 		close(flight.done)
 		flight.cancel()
 		owner.startCloseIfDrained()
 		owner.mu.Unlock()
 	}()
-	entry, err = loadLocalEntry(owner, scene, generation, key, flight.ctx, loader)
+	entry, err = loadLocalEntry(owner, scene, generation, flight.ctx, flight.write, loader)
 	returned = true
 }
 
@@ -212,11 +223,11 @@ func executeLocalLoad[T any](owner *localOwnerState, scene *localSceneState, gen
 // - owner：提供单值与存储容量的 owner。
 // - scene：值类型及 TTL 合同。
 // - generation：必须仍有效的场景代际。
-// - key：业务 key 原文。
 // - ctx：共享执行的固定预算。
+// - write：失效可以撤销的本次回填票据。
 // - loader：同步返回值及业务存在标记的函数。
 // 返回：成功时返回与存储策略是否保留无关的编码结果；失败不更新已有条目的成功时间。
-func loadLocalEntry[T any](owner *localOwnerState, scene *localSceneState, generation uint64, key string, ctx context.Context, loader func(context.Context) (T, bool, error)) (*localEntry, error) {
+func loadLocalEntry[T any](owner *localOwnerState, scene *localSceneState, generation uint64, ctx context.Context, write *localWrite, loader func(context.Context) (T, bool, error)) (*localEntry, error) {
 	// 关闭或期限耗尽后不再进入新的业务回调；已进入者仍保留执行责任直到真实退出。
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -238,7 +249,7 @@ func loadLocalEntry[T any](owner *localOwnerState, scene *localSceneState, gener
 	if len(entry.data) > owner.config.MaxValueBytes {
 		return nil, ErrLocalValue
 	}
-	if _, err := owner.publish(ctx, scene, generation, key, entry); err != nil {
+	if _, err := owner.publish(ctx, scene, generation, entry, write); err != nil {
 		return nil, err
 	}
 	return entry, nil

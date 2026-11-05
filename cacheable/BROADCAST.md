@@ -64,7 +64,7 @@ handler 明确选择目标存储。例如将 `local.Invalidate` 传入构造器�
 
 `StopAdmission()` 立即停止新接纳与重连，已接纳回调按原始预算收尾；`Wait(ctx)` 等待接收、心跳、派生连接关闭及实际回调全部结束，`Close(ctx)` 合并两者。等待超时可重复等待，不能据此先关闭回调借用的缓存或 Redis 客户端。专用连接关闭失败由 Wait 返回 `ErrInvalidationSubClose`；`Drained` 只表明循环责任已退出。回调内不能同步等待自己的 owner。
 
-正文预算不涵盖 Redis SDK 接收缓冲、JSON 解码临时空间和 handler 自身的分配。这个入口是可丢失的尽力通知，不提供持久补偿、跨进程确认或迟到回填屏障。
+正文预算不涵盖 Redis SDK 接收缓冲、JSON 解码临时空间和 handler 自身的分配。这个入口是可丢失的尽力通知，不提供持久补偿或跨进程确认。handler 的失效门禁由目标存储决定：LocalCache 的精确删除和 CacheRuntime 的物理 key 删除均撤销本地原写入权，但不撤销 L2 写入。
 
 ## 全局入口
 
@@ -84,6 +84,6 @@ handler 明确选择目标存储。例如将 `local.Invalidate` 传入构造器�
 
 全局接收适配冻结调用时的缓存实例，通过其本地操作门禁删除；关闭中的实例会拒绝新操作，不借用后来安装的缓存。宿主先等待 `CloseBroadcast` 成功，再调用 `CloseCache`，最后关闭缓存借用的 Redis。广播槽位和缓存槽位各自排干，任一不存在都不能证明另一方已经退出。
 
-普通失效不阻止此前已经执行的 loader 晚到回填。事务内不发布尚未提交的变更；`natx.AfterCommit` 可做非持久通知，可靠投递仍需持久意图和消费确认协议。
+全局接收撤销目标 key 的本地原写入权，正文和 defer 仍持实际责任到退出；已经执行的 L2 loader 仍可能晚到写回 Redis，后续新读也可能重新取得该值。事务内不发布尚未提交的变更；`natx.AfterCommit` 可做非持久通知，可靠投递仍需持久意图和消费确认协议。
 
 [缓存入口](README.md) · [分组缓存](GROUPED_CACHE.md) · [纯本地缓存](LOCAL_CACHE.md)

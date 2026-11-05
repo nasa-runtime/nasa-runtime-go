@@ -30,7 +30,11 @@ runtime, err := cacheable.NewCacheRuntime(client, cacheable.DefaultCacheRuntimeC
 
 将 `runtime.ApplyInvalidation` 传入 `NewInvalidationSubscriber` 可以接入独立广播订阅。回调校验消息身份后，按 key 删除本实例所有已注册场景中的副本；发送方 scene 不要求在接收方存在，不扩展注册表、不删除 L2、不重发通知。删除占一个操作额度，注册、发布、关闭和全部别名删除使用同一把锁；容量不足或调用已取消时不执行部分删除。遍历上限是 `Local.MaxScenes`，没有按历史 key 累积的索引。纯本地 `LocalCache.Invalidate` 没有共享 Redis 身份，仍只删除指定 scene/key。所有权顺序为：先关闭订阅并等回调退出，再关闭缓存实例，最后关闭宿主 Redis。
 
-Pub/Sub 不提供离线重放或持久失效确认；删除已有副本也不撤销旧 loader 的回填资格。接收端必须采用相同物理 key 失效规则才能清除全部别名。按精确 scene 接收的其它客户端仍需通知所有相关 scene，或避免跨场景共享 key，不能由本实例的处理方式推导整个集群已经一致。JSON 线格式保持 `scene/key`，没有添加来源时间或业务版本。
+本地删除同时撤销对应身份已登记的 Put、共享回源及刷新票据，旧工作不能随后重建 L1；执行额度仍保留到正文、defer 和编码真实结束。旧 flight 尚未退出时，同身份缺失读取返回 `ErrLocalSuperseded`，不另开一个 loader。已经取得结果的重叠读取仍可完成。
+
+此屏障不覆盖 L2：旧 loader 仍可能在 DEL 之后写入 Redis，随后新的 L1 加载也可能读到这个值；其它节点的写入同样不受本地票据约束。端到端强规则需要共享条件写、业务版本或其它协调协议，不能只靠删除与 Pub/Sub。
+
+Pub/Sub 不提供离线重放或持久失效确认。接收端必须采用相同物理 key 失效规则才能清除全部别名。按精确 scene 接收的其它客户端仍需通知所有相关 scene，或避免跨场景共享 key，不能由本实例的处理方式推导整个集群已经一致。JSON 线格式保持 `scene/key`，没有添加来源时间或业务版本。
 
 ## 关闭与容量观测
 

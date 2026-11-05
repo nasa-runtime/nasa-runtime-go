@@ -150,6 +150,11 @@ func (c *LocalScene[T]) Put(ctx context.Context, key string, value T, found bool
 	}
 	defer s.release()
 	var data []byte
+	write, err := s.beginWrite(ctx, c.scene, generation, key)
+	if err != nil {
+		return false, err
+	}
+	defer s.releaseWrite(write)
 	if found {
 		data, err = json.Marshal(value)
 		if err != nil {
@@ -163,7 +168,7 @@ func (c *LocalScene[T]) Put(ctx context.Context, key string, value T, found bool
 		data:  data,
 		found: found,
 	}
-	return s.publish(ctx, c.scene, generation, key, entry)
+	return s.publish(ctx, c.scene, generation, entry, write)
 }
 
 // publish 业务作用：对手动写入和共享回源应用同一套关闭、代际与容量门禁。
@@ -171,25 +176,25 @@ func (c *LocalScene[T]) Put(ctx context.Context, key string, value T, found bool
 // - ctx：编码完成后的发布预算。
 // - scene：目标场景的冻结合同。
 // - generation：操作准入时取得的场景代际。
-// - key：有界业务 key 原文。
 // - entry：尚未被读取者借用的独立编码值。
+// - write：本执行取得且未被精确失效撤销的写入票据。
 // 返回：完成存储准入后报告是否仍保留；拒绝不修改缓存，成功后 entry 可作为独立共享结果。
-func (s *localOwnerState) publish(ctx context.Context, scene *localSceneState, generation uint64, key string, entry *localEntry) (bool, error) {
-	identity := scene.identity(generation, key)
+func (s *localOwnerState) publish(ctx context.Context, scene *localSceneState, generation uint64, entry *localEntry, write *localWrite) (bool, error) {
+	identity := write.identity
 	cost := max(s.minCost, int64(len(identity))+int64(len(entry.data))+128)
 	if cost > s.config.MaxCostBytes {
 		return false, ErrLocalValue
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// 编码可能执行用户代码；发布前重新核对关闭、取消和清空代际，迟到编码不能重建旧视图。
+	// 编码可能执行用户代码；发布前重新核对关闭、取消、场景代际及精确删除的撤销权。
 	if s.closed {
 		return false, ErrLocalClosed
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if generation != scene.generation {
+	if generation != scene.generation || write.revoked {
 		return false, ErrLocalSuperseded
 	}
 	now := time.Now()
@@ -205,11 +210,11 @@ func (s *localOwnerState) publish(ctx context.Context, scene *localSceneState, g
 	return queued && retained && current == entry, nil
 }
 
-// Remove 业务作用：删除当前场景代际中的一个 key，不触及其它场景。
+// Remove 业务作用：删除当前场景中的一个 key，同时撤销该身份已登记写入的回填权。
 // 参数说明：
 // - ctx：失效调用的准入和执行前预算。
 // - key：要删除的业务 key。
-// 返回：本地删除已排干时成功；不阻止更早准入但尚未发布的 Put 随后写入。
+// 返回：删除已排干且已登记 Put/loader 不能随后回填时成功；不触及其它场景或终止实际执行。
 func (c *LocalScene[T]) Remove(ctx context.Context, key string) error {
 	if c == nil || c.owner == nil || c.scene == nil {
 		return ErrLocalConfig
@@ -222,9 +227,9 @@ func (c *LocalScene[T]) Remove(ctx context.Context, key string) error {
 // - ctx：失效调用预算。
 // - scene：当前 owner 已登记的场景。
 // - key：业务 key 原文。
-// 返回：本地删除及队列收尾完成时成功；不改变其它场景，也不阻止晚到回填。
+// 返回：本地删除及队列收尾完成时成功；已登记写入失去回填权，但保持真实执行责任。
 func (s *localOwnerState) remove(ctx context.Context, scene *localSceneState, key string) error {
-	generation, err := s.begin(ctx, scene, key)
+	_, err := s.begin(ctx, scene, key)
 	if err != nil {
 		return err
 	}
@@ -234,7 +239,10 @@ func (s *localOwnerState) remove(ctx context.Context, scene *localSceneState, ke
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.cache.Del(scene.identity(generation, key))
+	// 使用锁内当前代际；并发 Clear 后仍必须撤下删除裁决时的副本，不能只操作已退役代际。
+	identity := scene.identity(scene.generation, key)
+	s.revokeWrites(identity)
+	s.cache.Del(identity)
 	s.cache.Wait()
 	return nil
 }

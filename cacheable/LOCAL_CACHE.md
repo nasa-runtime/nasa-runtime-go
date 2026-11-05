@@ -101,7 +101,11 @@ loader 或共享编码过程中的 panic 和 Goexit 分别转换为 `ErrLocalLoa
 
 场景 `ExpireAfter` 必须大于零且不超过 365 天，从每次成功写入时计时。普通读取不续期；成功回源/刷新或手动 Put 重新计时，业务缺失哨兵使用相同 TTL。失败的加载或编码不更新旧值的年龄。TTL 表示进入本层后的保留时间，不代表数据库数据的新鲜度。
 
-`Remove` 排干当前代际中一个 key 的删除，不影响其它场景，但不阻止先前已开始的 Put 或 loader 随后写入。手动 Put 也不撤销同 key 已在运行的 loader，两者可能按实际发布时间覆盖。`Clear` 推进整个场景的代际：随后准入的读取不读取旧代际，先前尚未发布的 Put 或 loader 返回 `ErrLocalSuperseded`。已经准入的读取可以完成；旧 loader 继续计费到真实退出，旧条目仍占存储策略容量，直到原 TTL、淘汰或 owner 关闭时回收。
+`Remove` 在同一发布锁内撤销该场景/key 已登记的写入票据，再删除当前副本。成功返回后，原 Put、共享 loader 和刷新不能重新发布本地结果；回填时返回 `ErrLocalSuperseded`。`LocalCache.Invalidate` 的精确场景失效采用相同规则。撤销不终止正文或 defer，原执行仍占容量；旧共享 loader 未真实退出且没有新手动值可读时，同 key 新读取返回 `ErrLocalSuperseded`，不另开重复 loader。
+
+删除后的新 Put 可以取得新票据，其值不被已撤销的旧工作覆盖。普通 Put 本身不撤销其它写入权，未发生失效的并发 Put/loader 仍按实际发布时间覆盖。`Clear` 推进整个场景的代际：随后准入的读取不读取旧代际，先前尚未发布的 Put 或 loader 返回 `ErrLocalSuperseded`。已经取得副本或终态的重叠读取仍可完成，删除不撤回已交付值。旧 loader 继续计费到真实退出，旧代际条目仍占策略容量，直到原 TTL、淘汰或 owner 关闭时回收。
+
+写入票据仅在实际 Put 或 loader 尚未结束时存在，结束即删除，不为历史 key 保留失效墓碑。`Snapshot().Writing` 包含已被撤销但尚未退出的写入，上限为 `MaxOperations + MaxLoads`；`WriteKeys` 是这些票据涉及的内部身份数。票据、用户对象和编码临时空间不属于存储策略成本。票据撤销只约束当前本地 owner，不阻止业务 loader 对数据库或 Redis 的外部副作用。
 
 Clear 不注销场景，也不允许借清空更换类型或 TTL。更换合同需构造新的 owner 或使用另一稳定场景名，并由宿主管理旧 owner 的关闭。这里只处理进程内缓存，不提供跨进程失效、持久去重或事务可见性。
 
@@ -128,7 +132,7 @@ MaxCostBytes 是策略账本上限，插入与淘汰交接时可额外持有一�
 
 `StopAdmission()` 永久关闭所有场景准入和新注册，并协作取消共享 loader；`Wait(ctx)` 等待已有调用、实际回源及底层维护 goroutine 真实退出；`Close(ctx)` 合并这两个动作。Wait 本身不会停止准入。句柄值复制共享关闭状态；场景句柄没有关闭整个 owner 的权限。
 
-Close 的等待超时不表示 loader、自定义编码器或解码器已停止，实际责任仍分别计入 Loading 或 Active。迟到编码在发布前复验关闭、执行取消和场景代际；不会在停止后发布新条目。再次 Wait/Close 观察同一份收尾，直到成功后才能撤下这些回调依赖的资源。
+Close 的等待超时不表示 loader、自定义编码器或解码器已停止，实际责任仍分别计入 Loading 或 Active，撤销的写入仍计入 Writing。迟到编码在发布前复验关闭、执行取消、场景代际和写入票据；不会在停止后发布新条目。再次 Wait/Close 观察同一份收尾，直到成功后才能撤下这些回调依赖的资源。
 
 `Snapshot()` 返回 Closed、Drained、Scenes、Active、Capacity、Loading、LoadCapacity 与成本账本。Closed 是停止准入，Drained 才表示底层关闭完成；UsedCostBytes 只解释策略占用，不将它当作堆内存或完整业务数据年龄。
 

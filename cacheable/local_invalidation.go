@@ -6,7 +6,7 @@ import "context"
 // 参数说明：
 // - ctx：本次本地失效的准入与执行预算。
 // - message：scene/key 原文，仅查找当前 owner，不读取全局 L1 或 Redis。
-// 返回：未知场景无操作成功；已登记场景遵守操作容量、key 长度和关闭门禁，不阻止旧 loader 晚到回填。
+// 返回：未知场景无操作成功；已登记场景遵守操作容量和关闭门禁，删除同时撤销原写入回填权。
 func (c *LocalCache) Invalidate(ctx context.Context, message InvalidationMessage) error {
 	if c == nil || c.state == nil {
 		return ErrLocalConfig
@@ -36,7 +36,7 @@ func (c *LocalCache) Invalidate(ctx context.Context, message InvalidationMessage
 // 参数说明：
 // - ctx：本次批量失效的准入预算。
 // - key：完整 Redis key，也是各场景未经改写的本地 key。
-// 返回：所有已注册场景的删除收尾完成才成功；不建立按 key 增长的别名表，不操作 Redis。
+// 返回：全部场景删除并撤销原写入权后成功；只保留实际写入的票据，不建立历史 key 别名表，不操作 Redis。
 func (s *localOwnerState) removeSharedKey(ctx context.Context, key string) error {
 	if ctx == nil {
 		return ErrLocalContext
@@ -63,7 +63,9 @@ func (s *localOwnerState) removeSharedKey(ctx context.Context, key string) error
 	}()
 	// 场景数由注册预算约束，遍历不会随历史 key 数量增长；同物理 key 的类型差异不保留旧副本。
 	for _, scene := range s.scenes {
-		s.cache.Del(scene.identity(scene.generation, key))
+		identity := scene.identity(scene.generation, key)
+		s.revokeWrites(identity)
+		s.cache.Del(identity)
 	}
 	s.cache.Wait()
 	return nil

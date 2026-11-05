@@ -59,11 +59,12 @@ func (c *LocalScene[T]) GetRefresh(ctx context.Context, key string, syncReload b
 		cancel: cancel,
 		done:   make(chan struct{}),
 		stale:  stale,
+		write:  s.reserveWrite(identity),
 	}
 	s.flights[identity] = flight
 	s.loading++
 	s.refreshStarted++
-	go executeLocalLoad(s, c.scene, generation, key, identity, flight, loader)
+	go executeLocalLoad(s, c.scene, generation, identity, flight, loader)
 	s.mu.Unlock()
 	if !syncReload {
 		return decodeLocalEntry[T](ctx, stale)

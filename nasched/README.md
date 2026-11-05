@@ -30,7 +30,11 @@ err := scheduler.Register("refresh", "catalog", nasched.FixedDelay{
 
 应用依赖顺序为资源 → Runner → Scheduler。`StopAdmission()` 停止触发并发出协作取消，`Wait(ctx)` 等待触发循环和已受理执行真正结束；`Shutdown(ctx)` 组合两者。等待超时后可继续等待，忽略取消的正文仍占 Runner 容量。Scheduler 不关闭借用的 Runner。
 
-`Snapshot()` 返回有限注册集合的 Submitting、Accepted、Rejected、Active、Completed、Failed。Submitting 表示已占用调度容量、尚未取得 Runner 提交结果的触发，此时正文可能已经开始。Submitting 与 Active 共用全局及单任务上限，提交期间不持调度门禁锁，停止仍保留这些触发直到提交与真实执行结束。进程退出后这些计数和调度状态不持久保留。
+`Snapshot()` 返回有限注册集合的 OwnerID、TaskID、Submitting、Accepted、Rejected、Active、Completed、Failed。OwnerID 是当前进程中的调度实例身份，TaskID 是该实例的注册序号，配合 Name 关联具体计划。Submitting 表示已占用调度容量、尚未取得 Runner 提交结果的触发，此时正文可能已经开始。Submitting 与 Active 共用全局及单任务上限，提交期间不持调度门禁锁，停止仍保留这些触发直到提交、真实执行与结果观察结束。进程退出后这些身份、计数和调度状态不持久保留。
+
+受管 Scheduler 借用 `nalog.For("nasched")`，以 `runtime=scheduler`、`owner_id`、`runner_owner_id`、`operation` 和固定 `task_id` 关联事件。创建、注册、启动、计划激活或禁用、停止准入、容量恢复和真实完成为 INFO；无效配置、注册拒绝、重复启动、调度容量拒绝、等待耗尽及 cron 无后续时刻为 WARN。固定故障类别限频，恢复和完成摘要保留抑制计数，不按任意输入名称创建日志状态，不输出原始名称、路由 key、表达式或异常正文。
+
+任务执行失败与 Runner 准入拒绝由 [Runner](../napart/README.md) 记录，Scheduler 的 DEBUG 事件提供 `task_id` 与 `runner_task_id` 的受理、结果观察关联。慢结果日志仍占用调度容量；日志 I/O 不持调度锁，停止状态和协作取消先于停止日志。同步输出可能延长 API 返回；`Wait` 等待触发循环、结果观察和完成事件实际返回。一次性、禁用或不再有后续时刻的计划可自然结束，`work_complete` 中 `admission_stopped` 区分是否已请求停止，完成事件不代表借用的 Runner 已关闭。创建、启动、停止的 `state_sequence` 表示逻辑顺序，并发物理输出可能不同。
 
 ## 其它入口与边界
 

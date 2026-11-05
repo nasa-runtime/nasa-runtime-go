@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
+	"nasa/nalog"
 	"nasa/napart"
 )
 
 // TaskSnapshot 是一个命名调度的本地触发和实际执行事实。
 type TaskSnapshot struct {
+	OwnerID    uint64 // 当前进程中的调度实例身份。
+	TaskID     uint64 // 当前调度实例中的固定注册序号。
 	Name       string // 注册时固定的有限任务名。
 	Submitting int    // 已占调度容量、尚未取得提交结果的触发；正文可能已经开始。
 	Active     int    // 已受理但尚未真正结束的执行数。
@@ -24,32 +28,38 @@ type TaskSnapshot struct {
 }
 
 type managedTask struct {
-	key     string
-	run     func(context.Context) error
-	mode    string
-	initial time.Duration
-	period  time.Duration
-	cron    cron.Schedule
-	maximum int
-	stats   TaskSnapshot
+	key        string
+	run        func(context.Context) error
+	mode       string
+	initial    time.Duration
+	period     time.Duration
+	cron       cron.Schedule
+	maximum    int
+	stats      TaskSnapshot
+	rejections [3]nalog.EventGate
 }
 
 // Scheduler 是可独立关闭的本地调度 owner；所有任务通过指定 Runner 受理。
 // 不提供持久化、分布式唯一执行或 RedisJob 的跨语言 cron 合同。
 type Scheduler struct {
-	mu         sync.Mutex
-	runner     *napart.Runner
-	maximum    int
-	capacity   int
-	active     int
-	tasks      []*managedTask
-	started    bool
-	stopped    bool
-	ctx        context.Context
-	cancel     context.CancelFunc
-	loops      sync.WaitGroup
-	executions sync.WaitGroup
-	done       chan struct{}
+	mu            sync.Mutex
+	runner        *napart.Runner
+	maximum       int
+	capacity      int
+	active        int
+	tasks         []*managedTask
+	started       bool
+	stopped       bool
+	ctx           context.Context
+	cancel        context.CancelFunc
+	loops         sync.WaitGroup
+	executions    sync.WaitGroup
+	done          chan struct{}
+	ownerID       uint64
+	logger        *slog.Logger
+	registerFault nalog.EventGate
+	startFault    nalog.EventGate
+	waitFault     nalog.EventGate
 }
 
 // NewScheduler 业务作用：创建有界注册表，不启动调度或接管外部 Runner 的关闭权。
@@ -59,17 +69,24 @@ type Scheduler struct {
 // 返回：未启动的调度器；非法配置不启动后台任务。
 func NewScheduler(runner *napart.Runner, maximum int) (*Scheduler, error) {
 	if runner == nil || maximum < 1 || maximum > 65536 {
+		observeSchedulerConfig(false)
 		return nil, errors.New("nasched: invalid scheduler configuration")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Scheduler{
+	ownerID := schedulerSequence.Add(1)
+	s := &Scheduler{
 		runner:   runner,
 		maximum:  maximum,
 		capacity: runner.Snapshot().Capacity,
 		ctx:      ctx,
 		cancel:   cancel,
 		done:     make(chan struct{}),
-	}, nil
+		ownerID:  ownerID,
+		logger:   schedulerLogger.With("runtime", "scheduler", "owner_id", ownerID, "runner_owner_id", runner.Snapshot().OwnerID),
+	}
+	observeSchedulerConfig(true)
+	s.logger.Info("scheduler created", "operation", "create", "state_sequence", 1, "maximum", maximum, "capacity", s.capacity)
+	return s, nil
 }
 
 // Register 业务作用：在启动前冻结一项本地调度，所有表达式和时区提前校验。
@@ -82,29 +99,42 @@ func NewScheduler(runner *napart.Runner, maximum int) (*Scheduler, error) {
 // FixedRate 的零 MaxInFlight 使用 Runner 总容量；Cron 的单任务并发上限为一。
 func (s *Scheduler) Register(name, key string, schedule Schedule, task func(context.Context) error) error {
 	if name == "" || schedule == nil || task == nil {
+		s.observeRegistration("invalid_task")
 		return errors.New("nasched: invalid task")
 	}
 	compiled, err := compileManaged(schedule, s.runner.Snapshot().Capacity)
 	if err != nil {
+		s.observeRegistration("invalid_schedule")
 		return err
 	}
 	compiled.key = key
 	compiled.run = task
 	compiled.stats.Name = name
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.started || s.stopped {
+		// 注册集合冻结后不得新增执行责任，锁外日志不改变本次拒绝裁决。
+		s.mu.Unlock()
+		s.observeRegistration("registration_closed")
 		return errors.New("nasched: registration closed")
 	}
 	if len(s.tasks) == s.maximum {
+		s.mu.Unlock()
+		s.observeRegistration("registration_capacity")
 		return errors.New("nasched: registration capacity exhausted")
 	}
 	for _, existing := range s.tasks {
 		if existing.stats.Name == name {
+			s.mu.Unlock()
+			s.observeRegistration("duplicate_task")
 			return fmt.Errorf("nasched: duplicate task %q", name)
 		}
 	}
+	compiled.stats.OwnerID = s.ownerID
+	compiled.stats.TaskID = uint64(len(s.tasks) + 1)
 	s.tasks = append(s.tasks, compiled)
+	s.mu.Unlock()
+	s.observeRegistration("")
+	s.logger.Info("scheduler task registered", "operation", "register", "task_id", compiled.stats.TaskID, "mode", compiled.mode, "max_inflight", compiled.maximum)
 	return nil
 }
 
@@ -180,12 +210,16 @@ func compileManaged(schedule Schedule, capacity int) (*managedTask, error) {
 // 返回：成功启动；重复启动或已经关闭时拒绝，不重复创建循环。
 func (s *Scheduler) Start(activation <-chan struct{}) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.started || s.stopped {
+		s.mu.Unlock()
+		if decision := s.startFault.Failure(); decision.Emit {
+			s.logger.Warn("scheduler start rejected", "operation", "start", "reason", "already_started_or_stopped", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
 		return errors.New("nasched: scheduler already started or stopped")
 	}
 	s.started = true
 	s.loops.Add(len(s.tasks))
+	count := len(s.tasks)
 	for _, task := range s.tasks {
 		go s.runManaged(task, activation)
 	}
@@ -193,8 +227,10 @@ func (s *Scheduler) Start(activation <-chan struct{}) error {
 		// 触发循环全部退出之后才等待执行，防止等待归零后又登记新的已受理任务。
 		s.loops.Wait()
 		s.executions.Wait()
-		close(s.done)
+		s.completeManaged()
 	}()
+	s.mu.Unlock()
+	s.logger.Info("scheduler started", "operation", "start", "state_sequence", 2, "registered", count, "activation_required", activation != nil)
 	return nil
 }
 
@@ -213,8 +249,14 @@ func (s *Scheduler) runManaged(task *managedTask, activation <-chan struct{}) {
 		}
 	}
 	if task.mode == "disabled" {
+		s.logger.Info("scheduler task disabled", "operation", "activate", "task_id", task.stats.TaskID, "mode", task.mode)
 		return
 	}
+	// 停止与开放同时可见时优先保留撤权，不把取消后的循环称为已激活。
+	if s.ctx.Err() != nil {
+		return
+	}
+	s.logger.Info("scheduler task activated", "operation", "activate", "task_id", task.stats.TaskID, "mode", task.mode)
 	next := time.Now().Add(task.initial)
 	if task.mode == "cron" {
 		next = task.cron.Next(time.Now())
@@ -247,6 +289,9 @@ func (s *Scheduler) runManaged(task *managedTask, activation <-chan struct{}) {
 			next = task.cron.Next(time.Now())
 		}
 	}
+	if task.mode == "cron" && s.ctx.Err() == nil {
+		s.logger.Warn("scheduler cron has no next occurrence", "operation", "schedule_exhausted", "task_id", task.stats.TaskID, "reason", "no_future_occurrence")
+	}
 }
 
 // waitUntil 业务作用：在同一 owner 取消信号下等待触发，不在停机后发出新任务。
@@ -270,13 +315,20 @@ func (s *Scheduler) waitUntil(deadline time.Time) bool {
 // fireManaged 业务作用：在停止门禁与任务并发上限内受理一次触发并保留真实结果责任。
 // 参数说明：
 // - task：当前触发的冻结任务。
-// 返回：成功受理凭据；拒绝只增加有限统计，不重试或创建额外执行 goroutine。
+// 返回：成功受理凭据；拒绝计数并按固定类别记录，不重试或创建额外执行 goroutine。
 func (s *Scheduler) fireManaged(task *managedTask) *napart.Submission {
 	s.mu.Lock()
 	// 结果观察也占用容量，防止正文快速结束而尚未收尾的观察任务持续累积。
 	if s.stopped || s.active >= s.capacity || task.stats.Active+task.stats.Submitting >= task.maximum {
+		index, reason := 0, "scheduler_capacity"
+		if s.stopped {
+			index, reason = 2, "admission_closed"
+		} else if task.stats.Active+task.stats.Submitting >= task.maximum {
+			index, reason = 1, "task_capacity"
+		}
 		task.stats.Rejected++
 		s.mu.Unlock()
+		s.observeTrigger(task, index, reason)
 		return nil
 	}
 	// 先登记有限提交责任再释放门禁锁；Runner 的日志 I/O 不得阻止调度撤权。
@@ -291,15 +343,22 @@ func (s *Scheduler) fireManaged(task *managedTask) *napart.Submission {
 		s.active--
 		task.stats.Rejected++
 		s.mu.Unlock()
+		// Runner 负责其准入失败的主事件；此处仅保留调度关联，不重复输出 WARN。
+		s.logger.Debug("scheduler runner submission rejected", "operation", "submit", "task_id", task.stats.TaskID, "reason", "runner_rejected")
 		s.executions.Done()
 		return nil
 	}
 	task.stats.Active++
 	task.stats.Accepted++
 	s.mu.Unlock()
+	s.observeTrigger(task, -1, "")
+	s.logger.Debug("scheduler execution accepted", "operation", "submit", "task_id", task.stats.TaskID, "runner_task_id", receipt.ID(), "result", "accepted")
 	go func() {
 		defer s.executions.Done()
 		outcome, _ := receipt.Wait(context.Background())
+		// 观察日志仍属于有限执行责任，输出结束前保留容量，防止慢日志堆积观察 goroutine。
+		// 正文失败由 Runner 记录，调度只提供凭据映射，不再逐层重复 ERROR。
+		s.logger.Debug("scheduler execution observed", "operation", "execution_complete", "task_id", task.stats.TaskID, "runner_task_id", receipt.ID(), "failed", outcome.Err != nil)
 		s.mu.Lock()
 		task.stats.Active--
 		s.active--
@@ -317,14 +376,19 @@ func (s *Scheduler) fireManaged(task *managedTask) *napart.Submission {
 // 返回：无返回值；重复调用安全，未启动的 owner 也可关闭。
 func (s *Scheduler) StopAdmission() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.stopped {
+		s.mu.Unlock()
 		return
 	}
+	// 先冻结触发和传播协作取消，再释放锁输出，慢日志不能延迟撤权。
 	s.stopped = true
 	s.cancel()
-	if !s.started {
-		close(s.done)
+	unstarted := !s.started
+	pending := s.active
+	s.mu.Unlock()
+	s.logger.Info("scheduler admission closed", "operation", "admission_stop", "state_sequence", 3, "pending", pending)
+	if unstarted {
+		s.completeManaged()
 	}
 }
 
@@ -342,6 +406,12 @@ func (s *Scheduler) Wait(ctx context.Context) error {
 	case <-s.done:
 		return nil
 	case <-ctx.Done():
+		select {
+		case <-s.done:
+			return nil
+		default:
+		}
+		s.observeWait(ctx.Err())
 		return ctx.Err()
 	}
 }

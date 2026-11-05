@@ -14,6 +14,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | Saga client | NewHTTPClient | 独立调用预算、容量与 Close；远端事实仍由协调服务管理 |
 | 分区消费 | NewWithHandlers、PollCoordinator、SourceBudget | 冻结有限路由、拒绝空计划；共享最坏记录/正文/确认预留，历史工作真实退出才归还；锁释放后关闭宿主客户端 |
 | Redis L2 缓存 | TryNewCacheLayer、CacheLayer | 读取/回源/写入/删除共享有限执行，等待取消独立；真实排干后才关闭宿主 Redis |
+| 两层缓存实例 | NewCacheRuntime、RegisterCacheScene | 固定类型与刷新策略，L1 退出不能代替仍在执行的 L2；先关闭订阅，再等待整个实例 |
 | 分组缓存 | NewManagedGroupedCache | 启动 field TTL 探测、执行/等待容量；StopAdmission 后 Wait，最后撤下借用依赖 |
 | 纯本地缓存 | NewLocalCache、RegisterLocalScene | 固定类型/TTL，共享场景/存储/调用/回源预算；等待 loader、编码、解码与底层存储真实关闭 |
 | 失效发布 | NewInvalidationPublisher | 队列与发送共同计数量/字节；停止后处理原票据，Wait 成功才撤下客户端 |

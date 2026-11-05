@@ -1,99 +1,256 @@
 package nalog
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"io"
+	"os"
 	"sync"
 )
 
-// ────────────────────────────────────────────────────────────────────────────
-// 后台非阻塞刷盘（对照 Rust tracing-appender non_blocking + WorkerGuard）
-// ────────────────────────────────────────────────────────────────────────────
-// Rust 用 tracing-appender 的单一后台线程独占写入底层文件，前台只把字节丢进队列，
-// 返回的 WorkerGuard drop 时 flush + join 线程。
-// Go 这里自建：一个带缓冲 channel + 一个 goroutine 独占调用底层 writer（rollingFile）。
-// 这样保证 rollingFile.Write 只被单 goroutine 调用（与 Rust 一样无需在 rollingFile 内加锁），
-// 同时前台日志调用不阻塞在磁盘 IO 上。
-//
-// 关键：必须返回一个 Guard（见 nlog.go），其 Close() 关闭 channel 并等 goroutine flush 完底层文件，
-// 否则进程退出时缓冲里的日志会丢失（对照 Rust WorkerGuard drop 语义）。
+var (
+	ErrLogClosed      = errors.New("log writer admission closed")
+	ErrLogFull        = errors.New("log writer capacity exhausted")
+	ErrLogRecord      = errors.New("log record exceeds byte limit")
+	ErrLogContext     = errors.New("log wait context missing")
+	ErrLogWritePanic  = errors.New("log writer panicked")
+	ErrLogWriteExited = errors.New("log writer exited without returning")
+	ErrLogClosePanic  = errors.New("log close panicked")
+	ErrLogCloseExited = errors.New("log close exited without returning")
+)
 
-// asyncWriter 是包了一层异步队列的 io.Writer。
-type asyncWriter struct {
-	ch     chan []byte
-	done   chan struct{} // goroutine 退出信号
-	dst    *rollingFile  // 底层滚动文件，仅 worker goroutine 触碰
-	once   sync.Once
-	closed chan struct{} // 标记已 Close，Write 不再投递
+// 默认数量限制涵盖排队及正在写入的完整记录，字节限制不包含格式化临时空间和调用方输入。
+const (
+	asyncBufSize     = 128_000
+	asyncByteLimit   = 64 << 20
+	asyncRecordLimit = 1 << 20
+)
+
+// FileWriterSnapshot 区分受理、真实写入、拒绝和最终关闭，Accepted = Written + Failed + Pending。
+type FileWriterSnapshot struct {
+	Stopped        bool
+	Drained        bool
+	Pending        int
+	PendingBytes   int64
+	Capacity       int
+	ByteCapacity   int64
+	Accepted       uint64
+	Written        uint64
+	Failed         uint64
+	RejectedFull   uint64
+	RejectedSize   uint64
+	RejectedClosed uint64
+	Err            error
 }
 
-// asyncBufSize 队列容量。满了时 Write 退化为阻塞投递（保证不丢日志，代价是偶发背压），
-// 这与 tracing-appender 默认的有损/无损模式取舍不同——这里选不丢日志（对照本仓库重视落库完整性）。
-const asyncBufSize = 8192
+// asyncWriter 在同一准入锁内冻结字节副本与关闭裁决，唯一循环承担磁盘写入和收尾。
+type asyncWriter struct {
+	mu        sync.Mutex
+	ch        chan []byte
+	done      chan struct{}
+	dst       io.WriteCloser
+	maxBytes  int64
+	maxRecord int
+	stats     FileWriterSnapshot
+}
 
-// newAsyncWriter 启动后台 worker goroutine，独占写 dst。
-func newAsyncWriter(dst *rollingFile) *asyncWriter {
+// newAsyncWriter 业务作用：为文件日志创建默认有界异步写入责任，满载不阻塞业务等待磁盘。
+// 参数说明：
+// - dst：构造成功且只交给本 writer 关闭的日志文件。
+// 返回：未停止的唯一写入循环；宿主必须停止准入并等待真实关闭。
+func newAsyncWriter(dst io.WriteCloser) *asyncWriter {
+	return newAsyncWriterWithLimits(dst, asyncBufSize, asyncByteLimit, asyncRecordLimit)
+}
+
+// newAsyncWriterWithLimits 业务作用：建立固定容量的记录通道，容量同时覆盖排队和实际写入。
+// 参数说明：
+// - dst：本循环独占的写入和关闭目标。
+// - records：最多尚未裁决的记录数，内部装配必须为正。
+// - bytes：最多尚未裁决的正文字节数，内部装配必须为正。
+// - record：单条正文上限，内部装配必须为正。
+// 返回：已启动的写入循环，配置冻结后不允许动态扩大。
+func newAsyncWriterWithLimits(dst io.WriteCloser, records int, bytes int64, record int) *asyncWriter {
 	w := &asyncWriter{
-		ch:     make(chan []byte, asyncBufSize),
-		done:   make(chan struct{}),
-		dst:    dst,
-		closed: make(chan struct{}),
+		ch:        make(chan []byte, records),
+		done:      make(chan struct{}),
+		dst:       dst,
+		maxBytes:  bytes,
+		maxRecord: record,
+		stats: FileWriterSnapshot{
+			Capacity:     records,
+			ByteCapacity: bytes,
+		},
 	}
 	go w.run()
 	return w
 }
 
+// Write 业务作用：原子受理完整日志副本，关闭或过载时明确拒绝且不创建队列外等待责任。
+// 参数说明：
+// - p：调用期间保持稳定的完整编码记录，成功返回后可复用。
+// 返回：成功仅证明已受理；拒绝返回零和稳定错误，磁盘结果由快照与关闭等待观察。
+func (w *asyncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// 准入和通道关闭共用锁，禁止已完成排干之后再有发送者把记录留在无人读取的队列。
+	if w.stats.Stopped {
+		w.stats.RejectedClosed++
+		return 0, ErrLogClosed
+	}
+	if len(p) > w.maxRecord {
+		w.stats.RejectedSize++
+		return 0, ErrLogRecord
+	}
+	if w.stats.Pending == cap(w.ch) || int64(len(p)) > w.maxBytes-w.stats.PendingBytes {
+		w.stats.RejectedFull++
+		return 0, ErrLogFull
+	}
+	owned := bytes.Clone(p)
+	w.stats.Pending++
+	w.stats.PendingBytes += int64(len(owned))
+	w.stats.Accepted++
+	// Pending 包含实际写入，因此通过额度检查后通道必有空间；不在锁内等待磁盘。
+	w.ch <- owned
+	return len(p), nil
+}
+
+// recordFailure 业务作用：在状态锁内保留首个写入原因，避免失败记录形成无界错误链。
+// 参数说明：
+// - err：实际写入或异常退出原因。
+// 返回：首次失败为 true，供调用方只输出一次独立诊断；后续失败由计数观察。
+func (w *asyncWriter) recordFailure(err error) bool {
+	if err == nil || w.stats.Err != nil {
+		return false
+	}
+	w.stats.Err = err
+	return true
+}
+
+// run 业务作用：唯一串行处理已受理记录，实际写入返回后才释放记录及字节额度。
+// 参数说明: 无。
+// 返回：停止后持续排干并关闭文件；异常退出停止准入，不遗失队列和关闭责任。
 func (w *asyncWriter) run() {
-	defer close(w.done)
-	for {
-		select {
-		case buf := <-w.ch:
-			_, _ = w.dst.Write(buf)
-		case <-w.closed:
-			// 收到关闭信号：把队列里剩余的字节 drain 完再退出（对照 WorkerGuard drop 时 flush 缓冲，不丢日志）。
-			for {
-				select {
-				case buf := <-w.ch:
-					_, _ = w.dst.Write(buf)
-				default:
-					_ = w.dst.Close()
-					return
-				}
-			}
+	returned := false
+	defer func() {
+		var failure error
+		if recover() != nil {
+			failure = ErrLogWritePanic
+		} else if !returned {
+			failure = ErrLogWriteExited
+		}
+		w.stopAdmission()
+		w.mu.Lock()
+		first := w.recordFailure(failure)
+		w.mu.Unlock()
+		if first {
+			// 文件循环不能递归投递到自身；异常正文不进入独立诊断。
+			fmt.Fprintln(os.Stderr, "[log] file writer stopped:", failure)
+		}
+		w.finish()
+	}()
+	for body := range w.ch {
+		n, err := w.dst.Write(body)
+		if err == nil && n != len(body) {
+			err = io.ErrShortWrite
+		}
+		w.mu.Lock()
+		w.stats.Pending--
+		w.stats.PendingBytes -= int64(len(body))
+		if err == nil {
+			w.stats.Written++
+		} else {
+			w.stats.Failed++
+		}
+		first := w.recordFailure(err)
+		w.mu.Unlock()
+		if first {
+			fmt.Fprintln(os.Stderr, "[log] file write failed:", err)
 		}
 	}
+	returned = true
 }
 
-// Write 把字节投递到队列（复制一份，因为调用方的 buffer 可能被复用）。对照 non_blocking 的入队。
-//
-// 注意：这里**不 close(w.ch)**——若 Close 关闭了 w.ch，而 Write 正好在 `w.ch <- cp` 上，select
-// 可能选中向已关闭 channel 发送而 panic。改为只 close 一个独立的 w.closed 信号；Write 见 closed 即丢弃，
-// worker 见 closed 即 drain 剩余后退出，从而避免 send-on-closed-channel 竞态。
-func (w *asyncWriter) Write(p []byte) (int, error) {
+// finish 业务作用：保留底层关闭真实执行，异常路径也裁决残余记录并发布最终结果。
+// 参数说明: 无。
+// 返回：只有 Close 实际返回或异常退出后发布 Drained；失败可见且不报告全部记录写入成功。
+func (w *asyncWriter) finish() {
+	returned := false
+	var closeErr error
+	defer func() {
+		if recover() != nil {
+			closeErr = ErrLogClosePanic
+		} else if !returned {
+			closeErr = ErrLogCloseExited
+		}
+		if closeErr != nil {
+			fmt.Fprintln(os.Stderr, "[log] file close failed:", closeErr)
+		}
+		// 异常执行已经退出；丢弃尚未执行的副本并计为失败，不能留下已受理但无 owner 的记录。
+		for range w.ch {
+		}
+		w.mu.Lock()
+		w.stats.Failed += uint64(w.stats.Pending)
+		w.stats.Pending = 0
+		w.stats.PendingBytes = 0
+		w.stats.Err = errors.Join(w.stats.Err, closeErr)
+		w.stats.Drained = true
+		close(w.done)
+		w.mu.Unlock()
+	}()
+	closeErr = w.dst.Close()
+	returned = true
+}
+
+// stopAdmission 业务作用：永久关闭发送准入，由唯一读取循环继续处理已经接纳的记录。
+// 参数说明: 无。
+// 返回：幂等关闭通道，不等待；所有生产者在同一把锁下判断，不能向关闭通道发送。
+func (w *asyncWriter) stopAdmission() {
+	w.mu.Lock()
+	if !w.stats.Stopped {
+		w.stats.Stopped = true
+		close(w.ch)
+	}
+	w.mu.Unlock()
+}
+
+// wait 业务作用：观察文件写入及关闭是否真实完成，不因调用方等待超时丢弃后台责任。
+// 参数说明：
+// - ctx：当前等待期限，可在超时后再次调用。
+// 返回：排干后的首个写入与关闭错误，或当前等待错误；成功只在全部真实收尾且无已知失败时成立。
+func (w *asyncWriter) wait(ctx context.Context) error {
+	if ctx == nil {
+		return ErrLogContext
+	}
 	select {
-	case <-w.closed:
-		// 已关闭：直接丢弃（对照 writer 槽被清空后该 guard 不再接收新日志）。
-		return len(p), nil
+	case <-w.done:
+		return w.snapshot().Err
 	default:
 	}
-	cp := make([]byte, len(p))
-	copy(cp, p)
 	select {
-	case <-w.closed:
-		return len(p), nil
-	case w.ch <- cp:
-		return len(p), nil
+	case <-w.done:
+		return w.snapshot().Err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
-// Close 发出关闭信号并等 worker drain + flush 完底层文件。对照 WorkerGuard drop。
-// 幂等（多次 Close 安全）。
-func (w *asyncWriter) Close() error {
-	w.once.Do(func() {
-		close(w.closed)
-	})
-	<-w.done
-	return nil
+// snapshot 业务作用：提供同一锁下的受理、容量、写入结果和关闭事实。
+// 参数说明: 无。
+// 返回：值副本；Drained 仅表示责任退出，须同时检查 Err 和 Failed 判断输出是否成功。
+func (w *asyncWriter) snapshot() FileWriterSnapshot {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stats
 }
 
-// 编译期断言：asyncWriter 实现 io.WriteCloser。
+// Close 业务作用：停止准入并等待同一异步文件责任真实排干。
+// 参数说明: 无。
+// 返回：已知写入或关闭错误；不将失败记录报告为完整输出。
+func (w *asyncWriter) Close() error {
+	w.stopAdmission()
+	return w.wait(context.Background())
+}
+
 var _ io.WriteCloser = (*asyncWriter)(nil)

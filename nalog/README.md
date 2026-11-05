@@ -26,7 +26,13 @@
 
 ## 关闭与边界
 
-保留 `Guard` 或 `LogManager` 并在业务收尾后 Close。`DisableFileLogging` 关闭文件输出，不等于终止整个业务。共享 slog 全局设置会影响进程内调用者，应避免多个组件分别抢占全局初始化。
+保留 `Guard` 或 `LogManager` 并在业务收尾后 Close。`Guard.StopAdmission()` 撤下仍属于本实例的文件槽位，同时停止所有 writer；`Wait(ctx)` 观察同一份真实排干，`CloseContext(ctx)` 合并两步。超时后可继续等待，不提前释放仍在写入、defer 或 Sync/Close 中的责任。复制 guard 共享原状态，旧 guard 不能撤下新 writer。
+
+每个文件默认限制 128000 条尚未裁决记录、64 MiB 正文字节和 1 MiB 单条正文，数量及字节同时包含正在写入的记录。受理时复制正文，过载立即拒绝，不在队列外无限等待磁盘。容量不包含格式化临时空间、SDK 或调用者数据，不是 RSS 上限；普通日志不是无损审计通道。
+
+`Guard.Snapshot()` 分别提供 Info 与可选 ErrorFile 的容量和结果。每个文件满足 `Accepted = Written + Failed + Pending`，RejectedFull/RejectedSize/RejectedClosed 区分拒绝。Accepted 只证明受理，Written 只证明底层完整写入返回成功；短写或错误计 Failed，部分内容可能已经写出。Err 保留首个写入原因及关闭错误；panic/Goexit 停止准入，残余记录明确计失败，异常正文不进入结果。
+
+Drained 只表示执行责任已经退出，需要同时检查 Err/Failed 判断输出结果。`CloseContext` 和 `Wait` 返回写入与关闭失败；兼容 `Close()` 持续等待但无返回值，错误仍可通过原 guard 观察。文件内部失败使用独立 stderr 诊断，避免递归写入已经失败的队列。`DisableFileLogging` 只撤下全局文件输出，宿主仍须关闭原 guard。共享 slog 全局设置会影响进程内调用者，应避免多个组件分别抢占全局初始化。
 
 日志成功写入不证明业务事务提交，也不提供安全审计账本。错误、队列压力、磁盘空间和最终配置由宿主观察，不自动接入 napp 的统一 exporter。
 

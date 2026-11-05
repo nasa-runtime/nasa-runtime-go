@@ -418,30 +418,6 @@ func SetLevel(level string) {
 	}
 }
 
-// Guard 接入文件日志的守卫。必须持有到进程结束并在退出时 Close()，否则缓冲日志丢失。
-// 对照 Rust LogGuard（含若干 WorkerGuard）。
-type Guard struct {
-	writers []*asyncWriter
-	closed  bool
-	mu      sync.Mutex
-}
-
-// Close 关闭所有后台刷盘 worker，flush 缓冲。对照 Rust LogGuard 的 drop。幂等。
-func (g *Guard) Close() {
-	if g == nil {
-		return
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.closed {
-		return
-	}
-	g.closed = true
-	for _, w := range g.writers {
-		_ = w.Close()
-	}
-}
-
 // LogOpenError 接入文件日志的运行期打开错误（对照 Rust LogOpenError）。
 type LogOpenError struct {
 	// Appender 出错的 appender："info" 或 "error"；空表示 EmptyDir。
@@ -485,24 +461,23 @@ func EnableFileLoggingWith(cfg *FileLogConfig) *Guard {
 	return g
 }
 
-// TryEnableFileLoggingWith 严格版：任一需要的文件打不开 → 返回 error，不改任何 writer 槽（避免半更新）；
-// 全部就绪后才原子替换。对照 Rust try_enable_file_logging_with（审查 nlog 审 #1）。
-//
-// 关键语义复刻：
-//   - 先把需要的 roller 全部打开，任一失败即返回 err，此时尚未触碰任何全局 writer 槽（不半更新）；
-//   - 提交阶段才原子替换 info/error 槽；
-//   - split_error=false 时必须把 ERROR 槽置空（覆盖旧槽），否则上一代 error writer 残留、继续往旧目录写；
-//   - 不在此处写 "file logging enabled" 状态行（审查 #2）——交由调用方在 setLogPattern 之后经
-//     emitFileLoggingEnabled 写，确保状态行也遵循新 pattern。
+// TryEnableFileLoggingWith 业务作用：先准备所需文件，全部可用后安装输出并返回唯一关闭责任。
+// 参数说明：
+// - cfg：目录、滚动、颜色和 error 分流配置；调用期间保持稳定，不自动关闭调用方保留的旧 guard。
+// 返回：成功交付可停止及重复等待的 guard；准备失败保留原输出选择，已创建资源收尾的错误合并返回。
 func TryEnableFileLoggingWith(cfg *FileLogConfig) (*Guard, error) {
-	if strings.TrimSpace(cfg.Dir) == "" {
+	if cfg == nil || strings.TrimSpace(cfg.Dir) == "" {
 		return nil, &LogOpenError{Err: ErrEmptyDir}
 	}
 
-	// ── 准备阶段：先把 roller 全部打开，任一失败即返回 err（尚未触碰全局槽）──
+	// 任一目标准备失败都不能开放半套配置；候选文件在首次实际使用前不滚动或清理旧日志。
 	infoRoller, err := openRollingFile(cfg, "info")
 	if err != nil {
-		return nil, &LogOpenError{Appender: "info", Dir: cfg.Dir, Err: err}
+		return nil, &LogOpenError{
+			Appender: "info",
+			Dir:      cfg.Dir,
+			Err:      err,
+		}
 	}
 	infoNB := newAsyncWriter(infoRoller)
 
@@ -510,27 +485,30 @@ func TryEnableFileLoggingWith(cfg *FileLogConfig) (*Guard, error) {
 	if cfg.SplitErrorFile {
 		errorRoller, err := openRollingFile(cfg, "error")
 		if err != nil {
-			// 准备阶段失败：把已经起来的 info worker 关掉，避免泄漏 goroutine（Rust 靠 Drop，Go 需显式）。
-			_ = infoNB.Close()
-			return nil, &LogOpenError{Appender: "error", Dir: cfg.Dir, Err: err}
+			// 第二目标失败时先等已创建循环真实退出，保留文件打开和收尾两个失败原因。
+			return nil, &LogOpenError{
+				Appender: "error",
+				Dir:      cfg.Dir,
+				Err:      errors.Join(err, infoNB.Close()),
+			}
 		}
 		errorNB = newAsyncWriter(errorRoller)
 	}
 
-	// ── 提交阶段：全部就绪，原子替换 writer 槽 ──
-	// 文件是否上色（默认 false=纯文本，对照 Java 文件无转义码）；控制台另由 TTY 决定。
+	// 两个目标均准备完成后才逐个发布槽位；文件颜色与控制台 TTY 策略独立。
 	fileColor.Store(cfg.Color)
 	infoFileWriter.Store(infoNB)
-	guard := &Guard{writers: []*asyncWriter{infoNB}}
-	// 运行期重配置必须覆盖旧槽（审查 #1）：split_error=false 时清空 errorFileWriter，
-	// 否则上一代 error writer 残留、继续往旧目录写。
+	writers := []*asyncWriter{infoNB}
+	// 关闭分流必须清除旧 error 槽，避免新配置已经生效却继续写上一代错误文件。
 	if errorNB != nil {
 		errorFileWriter.Store(errorNB)
-		guard.writers = append(guard.writers, errorNB)
+		writers = append(writers, errorNB)
 	} else {
 		errorFileWriter.Store(nil)
 	}
-	return guard, nil
+	return &Guard{
+		state: &fileGuardState{writers: writers},
+	}, nil
 }
 
 // emitFileLoggingEnabled 写一条 "file logging enabled" 状态行（用当前全局 pattern）。

@@ -351,8 +351,7 @@ func (rf *rollingFile) Flush() error {
 
 // Close 业务作用：在唯一写入循环停止后同步并关闭文件句柄。
 // 参数说明: 无。
-// 返回：底层 Close 结果；调用方必须先停止所有写入，不以本结果证明被忽略的 Sync 错误不存在。
+// 返回：合并 Sync 与 Close 错误；同步失败仍尝试关闭句柄，调用方必须先停止所有写入。
 func (rf *rollingFile) Close() error {
-	_ = rf.file.Sync()
-	return rf.file.Close()
+	return errors.Join(rf.file.Sync(), rf.file.Close())
 }

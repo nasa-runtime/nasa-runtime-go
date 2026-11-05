@@ -142,7 +142,8 @@ func NewRunner(config RunnerConfig) (*Runner, error) {
 		return nil, ErrInvalid
 	}
 	observeRunnerConfig(true)
-	budget, err := nabudget.New(int64(config.Capacity))
+	// Runner 在共享准入临界区组合容量裁决，由自身在锁外记录受理、拒绝与真实排干事件。
+	budget, err := nabudget.NewDelegated(int64(config.Capacity))
 	if err != nil {
 		return nil, err
 	}

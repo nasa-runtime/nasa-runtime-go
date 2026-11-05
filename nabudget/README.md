@@ -10,6 +10,10 @@
 
 `New(capacity)` 接受正的总容量。`TryAcquire(amount)` 原子申请正数量许可，满载立即返回 `ErrFull`，没有内部等待队列。`Permit.Release()` 在真实工作结束后调用；复制 Permit 共享一次释放责任。
 
+独立预算通过 `nalog.For("nabudget")` 记录创建/撤准入/真实排干 INFO、固定申请拒绝和等待耗尽 WARN、配置错误 ERROR，以及后续有效申请/等待完成 INFO。三类申请故障和等待分别限频，不按业务 key 建历史表；Snapshot.OwnerID 关联进程内实例。日志不持预算锁，但同步输出仍会延长本次调用，调用方不能在宿主控制锁内使用带日志的操作。
+
+组合 owner 如果已经完整负责这些事件，可以使用 `NewDelegated(capacity)`：容量、许可、关闭和等待语义相同，预算自身不执行日志 I/O。宿主必须在自己的临界区外记录拒绝、恢复、停止和真实排干；这种模式在构造时冻结。Runner 使用该入口，让容量裁决安全地嵌入共享准入锁，并由 Runner 事件承担观测。
+
 `NewRequest(parent, total)` 创建总 deadline，取父 deadline 与指定正时长的较早者。`Context()` 传给驱动、网络和等待操作；`Child(maximum)` 只能缩短期限，取消子预算不取消父预算。`OperationTimeout(maximum)` 给出一次操作最多还能使用的时间，不能据此重新创建更长的总预算。
 
 ```go
@@ -23,7 +27,9 @@ requestCtx := budget.Context()
 
 ## 关闭与观测
 
-容量 `Close()` 停止新申请，`Wait(ctx)` 等待全部许可释放；等待被取消后可再次等待。`Snapshot().InUse` 表示未归还的许可数量，不是等待者数量。请求预算通过 `Remaining()`、`Deadline()` 和 `Check()` 观察。
+容量 `Close()` 先停止新申请再输出事件，`Wait(ctx)` 等待全部许可释放以及关闭/排干日志返回；等待被取消后可再次等待，已经真实结束时优先返回成功。nil 等待 context 返回 `ErrInvalid`。`Snapshot().InUse` 表示未归还的许可数量，`PendingEvents` 表示尚未返回的关闭或排干日志，不是等待者数量。并发 Permit 副本的 Release 等待同一次归还及其终态日志，不能提前释放其它工作。重复 Close 直接返回，仍须用 Wait 观察完成。
+
+申请拒绝和每位等待者自己的日志由各次调用负责，不包含在 PendingEvents 中。未先 Close 时，Wait 成功只表示该时刻容量与生命周期输出均为零，不授予之后持续空闲的保证。生命周期事件使用 state_sequence 表达逻辑阶段，并发物理输出可能交错。请求预算通过 `Remaining()`、`Deadline()` 和 `Check()` 观察。
 
 ## 配置与边界
 

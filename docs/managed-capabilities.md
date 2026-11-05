@@ -1,0 +1,38 @@
+# Application 受管能力与资源边界
+
+Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配置文件。`napp.New` 只接收 Component 计划，不根据 YAML 自动安装数据库、Redis 或 listener。
+
+## 装配与关闭责任
+
+| 能力 | 当前入口 | 宿主必须接线的责任 |
+| --- | --- | --- |
+| 资源目录 | Provide/Lookup、Handle.Use | Prepare 登记小接口，唯一 owner Close，直接依赖显式声明 |
+| 本地执行 | napart.NewRunner | 绑定共享 Gate，停止受理、Wait 真实退出 |
+| 本地调度 | nasched.NewScheduler | 依赖 Runner，Start 等 Activation，先停止触发再排干 |
+| 请求/容量预算 | nabudget | 同一调用链不延长期限，真实工作结束才 Release |
+| 命名事务 | natx.NewSource | Prepare Ping，Close 等事务/通知，最后宿主关闭 sql.DB |
+| Saga client | NewHTTPClient | 独立调用预算、容量与 Close；远端事实仍由协调服务管理 |
+| 分区消费 | PollCoordinator | 启动/持续排干、锁释放、客户端关闭顺序；包外注册入口仍受限制 |
+| 分组缓存 | PrepareGroupedCache | 启动 field TTL 探测；当前没有统一 loader owner |
+| HTTP/长连接 | naweb、naws | 手工监听、准入、排干和依赖关闭，不自动纳入 Gate |
+| 全局缓存/隔离/日志/文件 | 各自入口 | 分别核对生命周期；不从 napp 推导未实现的保证 |
+
+## 准备与资源借用
+
+配置值在 Prepare 前或过程中验证。组件部分初始化失败也进入收尾，因此回调需要处理 nil 或部分资源。Prepare/Start 的 context 是启动预算，不用作长期后台 context。
+
+Handle.Use 同步期间保留引用，组件先排干真实任务、再撤销新借用、等待已有借用结束，最后 Close。注册和查找必须使用同一类型，不能由小接口扩大关闭权限。新请求仍受 Gate 控制，Handle 不是新业务准入凭据。
+
+## 时间和容量
+
+请求预算覆盖排队、重试、退避、网络及正文；局部超时只能缩短。Runner 总容量覆盖排队和实际执行。Scheduler 的已受理结果观察有界，但不是额外执行容量。SQL Source 容量覆盖取池、事务、回滚/连接收尾和提交后通知。
+
+组件使用不同计量单位：批次数、任务数、字节数、连接数不能互相替代。当前没有覆盖全部组件的统一来源级记录/字节预算。
+
+## 配置和健康
+
+没有自动的配置版本发布、动态发现、TLS secret 轮换或组件重建。运行中需要变更时，业务构造新 owner，验证后切换准入，排干旧 owner；不能只复用旧名称就认为旧句柄已转向新资源。
+
+`Application.Snapshot()` 只反映生命周期与关闭事实，不能单独证明数据库、缓存、发现或业务权限仍有效。关键任务失败使用 `Application.Fail` 撤销准入，必要的外部健康监测由宿主实现。
+
+[生命周期细节](../napp/README.md) · [组件索引](../README.md)

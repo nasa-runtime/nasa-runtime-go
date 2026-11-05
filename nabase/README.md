@@ -1,0 +1,19 @@
+# nabase
+
+提供通用响应结构与日期辅助。导入 `nasa/nabase` 或 `nasa/nabase/date`，不创建后台任务或外部资源。
+
+## 响应壳
+
+`BaseResponse[T]` 通过 `Ok(data)`、`Err[T](code, message)` 构造，`WithAes` 填写协议字段。业务码不是 HTTP 状态码；宿主负责 HTTP status、错误脱敏和内容协商。返回成功壳不证明数据库已经提交。
+
+## 日期与配置
+
+`date.Format`、`Parse`、`ParseAuto` 接受毫秒时间及支持的日期模式；`FormatOffset`、`ParseOffset` 可显式指定 Location。默认格式化使用 GMT+8，并非主机时区。`OffsetHours` 创建固定偏移，不含夏令时规则。
+
+`AddDays` 等固定单位使用毫秒长度，`AddMonths`/`AddYears` 按日期规则移动；日期区间通过 `AllDays`/`AllMonths` 枚举。宿主限制区间长度以约束结果内存。输入模式使用本包支持的 Java 风格模式，不是任意 Go layout，也不承诺覆盖所有模式字母。
+
+## 边界与观测
+
+`NowMs` 为墙钟，可能回拨，不用于耗时或租约期限；耗时使用 Go 单调时间。解析和溢出错误必须传给调用方，不用零时间掩盖失败。无独立配置加载器或指标出口。
+
+Go 的 Snowflake 位于 [nadis](../nadis/SNOWFLAKE.md)。Rust 中其它 nabase 工具不因包名一致自动出现在 Go。

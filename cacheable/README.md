@@ -1,0 +1,33 @@
+# cacheable
+
+提供 Ristretto 本地缓存、Redis cache-aside 与 Hash 分组缓存。导入 `nasa/cacheable`。缓存是可丢失的性能副本，不承担事务幂等、库存或授权事实。
+
+## 两种缓存模型
+
+| 入口 | 存储与编码 | 初始化 |
+| --- | --- | --- |
+| `Cached[T]` | 本地 scene/key + Redis 完整 key，JSON 编解码 | 宿主创建 `CacheLayer`，通过 `Init` 安装全局来源 |
+| `CacheLayer.GetOrLoad` | Redis 字符串与原始字节回源 | `NewCacheLayer(client, cacheTTLSecs, nullTTLSecs)` |
+| `GroupedCache.GetOrLoad` | Redis Hash 的 group/field 与原始字节 | `PrepareGroupedCache(ctx, client, ttlSeconds)` |
+
+## 初始化与读取
+
+普通两层入口用 `Cached[T](ctx, scene, key, refreshMs, expireMs, loader)`。场景名必须稳定，同一 scene 使用同一值类型和刷新约定；不能把用户输入直接扩展为无限场景。刷新/过期参数单位为毫秒，CacheLayer 构造器 TTL 单位为秒。宿主校验正负、范围和刷新早于硬过期的关系。
+
+L2 只使用传入完整 key，不自动包含 scene 或 tenant；调用方负责跨场景与租户隔离。L1 异步写入和容量淘汰允许再次加载，不能依赖命中证明某业务只执行一次。值含 map、slice 或指针时按只读约定使用，接口没有通用深拷贝。
+
+分组缓存以写后显式失效为主。正 TTL 回填与过期设置由同一 Lua 完成，过期失败删除本次字段；零 TTL 才允许永久字段。启动探测、权限、计数、抖动和失败语义见 [GroupedCache 合同](GROUPED_CACHE.md)。
+
+## 写后失效与广播
+
+`Invalidate(ctx, scene, key)` 清理对应本地项和 L2。`InitBroadcast(redisURL)` 安装进程级 Redis Pub/Sub 订阅，广播可减少其它节点的陈旧时间，但不提供持久重放。首次订阅等待有界，超时返回不能证明已经就绪；当前入口没有实例化 Close，也不能自然重试一次性初始化。
+
+普通失效和 Pub/Sub 不阻止在途 loader 晚到回填。L1 loadedAt 表示进入本层的时间，不等于数据库最后更新时间；L1 过期时间不是端到端数据年龄承诺。事务内不要向共享缓存发布未提交视图。`natx.AfterCommit` 可作非持久失效通知，可靠投递需另有持久意图。
+
+## 配置、观测与边界
+
+当前不读取 Rust 的 `cache.*` 或 `grouped_caches.*` YAML，宿主显式构造。Redis 客户端由宿主拥有；先停止缓存使用者再关闭连接。分组回填通过 `Stats()` 观察确认与失败；两层缓存和广播没有统一应用健康快照。
+
+Redis 读取失败可以回源；数据库容量必须能承受降级。当前全局 L1 刷新、广播与 singleflight 没有统一 owner、来源总字节预算和独立等待者取消。不要把安装全局缓存等同于自动获得 napp 管理。
+
+[架构](../docs/architecture.md) · [资源装配](../docs/managed-capabilities.md)

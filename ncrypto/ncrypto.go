@@ -1,26 +1,8 @@
-// Package ncrypto —— 密码学工具(L1),对照 Rust ncrypto / Java nasa-utils Encryptor 忠实移植。
-//
-// 本包是 L1 纯函数工具:hash / hmac / pbkdf2 / bcrypt / aes / rsa / ed25519 / base64 —— 无状态、纯函数,
-// 直接 `import "nasa/ncrypto"` 调用。
-//
-// # 字节保真(跨语言互通硬约束)
-//   - HEX 大小写按函数区分:`SHA256` 默认大写、AES-HEX 密文大写(对照 Java StringUtils.toHex);
-//     md5/sha1/sha384/sha512/hmac*/pbkdf2/GenerateSalt/GenerateAESKeyHex 均小写。
-//   - AES key = key 字符串的 UTF-8 字节(不解码),故 key 串长度必须 16/24/32(决定 AES-128/192/256)。
-//   - AES-CBC 默认变体 IV = key 字节;AES-GCM 布局 = Base64(IV[12] ‖ ct ‖ tag[16])。
-//   - RSA = PKCS1 v1.5;自动分段(encrypt 块=keyLen-11、decrypt 块=keyLen);私钥加密 = PKCS1 type-1。
-//   - RSA/Ed25519 公钥 = Base64(X509 SPKI),私钥 = Base64(PKCS8)。
-//
-// # 安全改良(相对 Java 的免费升级,零互通代价)
-//
-// 所有随机值(salt / AES key / GCM IV / RSA_AES 临时 key)一律用 OS 安全 RNG(crypto/rand),
-// 不复刻 Java StringUtils.random 的 Math.random()(非密码学 RNG)。这些值每次随机、永不上线固定,
-// 不需要与 Java 逐字节一致。
-//
-// # 安全诚实标注(为互通保真照搬弱实践,新用途请避开)
-//
-// AES-ECB、AES-CBC 用 key 当 IV、RSA 私钥加密当机密性(实为签名语义)、MD5/SHA-1/HMAC-MD5 均为
-// 遗留/弱实践,新(非互通)用途请改用 GCM/OAEP/Ed25519/SHA-256/PBKDF2/BCrypt。
+// Package ncrypto 提供密码、签名、哈希、KDF、随机值及编码工具。
+// AES key 直接使用字符串原始字节；随机密钥生成器的 Base64 输出需显式解码。
+// AES-GCM 密文使用 nonce、密文和认证 tag 的 Base64 表示，当前入口不接收 AAD。
+// 兼容 ECB、CBC 和 RSA 私钥运算不提供通用的现代认证加密合同，密钥与身份边界由宿主管理。
+// 本包没有 NC1/NC2 令牌或统一秘密轮换入口；跨语言调用需固定实际编码和参数。
 package ncrypto
 
 import "fmt"

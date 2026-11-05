@@ -1,0 +1,43 @@
+# naws
+
+提供原生 TCP、WebSocket、Socket.IO、端点路由、会话发送与 Redis 集群通知。导入 `nasa/naws`；消息类型来自 [naws-proto](../naws-proto/README.md)。
+
+## 服务端装配
+
+使用 `NewEndpointBuilder(path)` 注册 Inline/Async 事件及连接回调，Build 得到端点；`NewServerBuilder()` 设置地址、Authorize、Policy 和 Endpoint，Build 后调用 `Server.Bind()` 获得 `RunningServer`。
+
+Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身份，Policy 决定消息目标与路由，二者不能相互替代。事件回调处理 payload 前仍需业务参数和对象权限校验。端点 Replace/Unregister 会影响绑定旧代际的会话。
+
+## 配置与背压
+
+| 配置 | 默认与含义 |
+| --- | --- |
+| `Addr` / `WSAddr` | TCP 默认 127.0.0.1:9090；空 WSAddr 不开 WebSocket |
+| `AuthTimeout` / `HeartbeatTimeout` | 默认 5 秒 / 60 秒 |
+| `MaxFrame` | 默认 16 MiB，构建下限为 512 字节 |
+| `MaxWSMessageBytes` | 零时自动取 4×(MaxFrame+4)，显式值至少容纳一帧 |
+| `OutboxCap` / `OutboxMaxBytes` | 单队列默认 256 条 / 64 MiB |
+| `Backpressure` | 默认 DropNew，宿主按业务选择策略并观察结果 |
+| `MaxInflightHandlers` | Async handler 默认上限 4096 |
+
+这些字段通过 builder 显式设置，没有 `ws.*` YAML 自动接线。单帧和单队列上限不构成总连接或进程内存预算，见 [接收容量边界](docs/receive-budget.md)。
+
+## 客户端与发送
+
+`NewClientBuilder(addr)` 配置 Endpoint、Token、ConnectTimeout、MaxFrame 与重连，再 Build/Connect。`Send`、`SendMessage` 等返回本地发送准入事实，不表示对端业务已处理；自动重连不等于可靠消息重放。
+
+服务端 `Sender.Send`/`SendLocal` 返回 SendReport；按会话、用户、组或端点路由仍受本地会话及队列状态约束。跨节点投递不自动提供持久业务 ACK 或全局顺序。
+
+## Redis 集群
+
+`NewRedisNotifier` 接收宿主 Redis client；Cluster 需要稳定 nodeID 与本次实例的 Incarnation。实例身份不能在重启后复用以掩盖旧消息；presence 不是永远有效的成员事实。ClusterDegraded 决定集群未就绪是否允许继续绑定。
+
+观察 `ClusterStats`、Notifier 的 `Dropped()`/`XaddFailed()` 和发送结果。当前没有 Kafka notifier 或 Rust 的受管出站目录，不自动纳入 napp。
+
+## 关闭
+
+客户端 `Close()` 请求停止，`WaitClosed()` 等待真实退出，或用 `CloseAndWait()`。服务端 `Shutdown()` 发起停止，`ShutdownGraceful(duration)` 返回是否在期限内结束；false 不能作为依赖可关闭的证明。不得在回调中同步等待包含自身的关闭流程。
+
+宿主协调 listener、回调、Notifier 和客户端的关闭顺序，所有 Redis 使用者退出后才关闭共享连接。连接计数为空也不能替代正在执行的业务责任判断。
+
+[部署](../docs/deployment.md) · [安全策略](../SECURITY.md)

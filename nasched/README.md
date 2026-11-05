@@ -1,0 +1,41 @@
+# nasched
+
+提供一次性延迟、固定频率、固定延迟、cron 与时间轮。导入 `nasa/nasched`；受管业务使用实例化 `Scheduler`，让所有触发共用外部 Runner 的有限容量。
+
+## 运行架构与接入
+
+`NewScheduler(runner, maximum)` 借用 Runner，并限制注册任务数量为 1..65536。先 `Register(name, key, schedule, task)`，再 `Start(activation)` 冻结计划；启动后不能增加任务。应用内传入 `app.Gate().Activation()`，独立运行可传 nil。
+
+调度只决定何时尝试受理，执行顺序由 Runner 的 key 分区决定。任务应接受并传递 context，不启动游离的副作用任务。
+
+## 调度语义
+
+| 类型 | 配置 | 执行与过载 |
+| --- | --- | --- |
+| `OneShot` | `Delay >= 0` | 开放后延迟一次；受理失败不自动重试 |
+| `FixedRate` | 正 `Period`、非负 `InitialDelay`、`MaxInFlight` | 按周期触发，错过的周期跳过；零并发值仍受 Runner 容量限制 |
+| `FixedDelay` | 正 `Delay`、非负 `InitialDelay` | 实际执行完成后再等待；不重叠；受理失败后等一个 Delay |
+| `Cron` | `Expr`、`Zone` | 六字段含秒，单任务最多一个已受理执行；错过不补跑，`-` 禁用 |
+
+受管注册接受结构体的值，拒绝可变指针。Cron 空时区为 UTC，可使用 IANA 时区或支持的固定偏移；表达式不能再内嵌时区前缀。夏令时和月末触发由实际解析器决定，不能把本地 cron 直接当作共享持久调度协议。
+
+```go
+err := scheduler.Register("refresh", "catalog", nasched.FixedDelay{
+    Delay:        time.Minute,
+    InitialDelay: 5*time.Second,
+}, refreshCatalog)
+```
+
+## 停机与观测
+
+应用依赖顺序为资源 → Runner → Scheduler。`StopAdmission()` 停止触发并发出协作取消，`Wait(ctx)` 等待触发循环和已受理执行真正结束；`Shutdown(ctx)` 组合两者。等待超时后可继续等待，忽略取消的正文仍占 Runner 容量。Scheduler 不关闭借用的 Runner。
+
+`Snapshot()` 返回有限注册集合的 Accepted、Rejected、Active、Completed、Failed。进程退出后这些计数和调度状态不持久保留。
+
+## 其它入口与边界
+
+包级 `Register/Start/Shutdown` 和 `TimeWheel` 是独立入口，不继承上述 owner 与容量合同。`TimeWheel` 通过 `AddTimer` 和 `Cancel` 管理本地延迟触发，不能据 Stop 推断所有已启动回调都已退出。
+
+没有 RedisJob、分布式同拍去重、领导者调度或崩溃恢复账本。多副本会分别触发；业务需要唯一效果时应在持久数据面裁决。
+
+[完整运行示例](../docs/quickstart.md) · [应用阶段](../napp/README.md)

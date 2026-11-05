@@ -1,0 +1,5 @@
+// Package cacheable 提供本地与 Redis 缓存、分组字段缓存及显式失效。
+// 缓存是可丢失副本，不承担事务幂等或授权事实。正 TTL 的 GroupedCache 回填原子安装字段过期，
+// 启动能力通过 PrepareGroupedCache 探测；普通全局缓存和广播不自动纳入应用生命周期。
+// Redis 客户端由宿主拥有，调用方负责 key 隔离、回源容量和依赖关闭顺序。
+package cacheable

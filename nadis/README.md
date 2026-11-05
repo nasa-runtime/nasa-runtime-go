@@ -1,0 +1,38 @@
+# nadis
+
+提供 Redis 批次命令、微批、锁、选主、Pub/Sub、Snowflake 编号与消息分区协调。导入 `nasa/nadis`，搜索和分区消费分别导入子包。
+
+## 连接与配置
+
+宿主创建 `go-redis/v9` 客户端，配置认证、TLS、连接池、I/O 期限及重试，再显式注入组件。这里没有统一的 Redis YAML 加载器或自动创建连接的应用目录。共享客户端必须有唯一关闭者，依赖它的任务真实退出后才关闭。
+
+Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 [Snowflake](SNOWFLAKE.md)。其它入口是否允许重试取决于命令幂等和未知结果的恢复协议，不能统一重放所有命令。
+
+## 运行能力
+
+| 能力 | 入口 | 责任边界 |
+| --- | --- | --- |
+| 显式 Pipeline | `NewPipeline`、`Session.Execute`、`Ticket.Result` | 先登记、再执行、最后取结果；Pipeline 不提供数据库式原子事务 |
+| 自动微批 | `NewAutoPipeline`、`Submit`、`Close` | 合并网络发送，容量和停机语义以 [实现](autopipeline.go) 为准；不是持久任务 |
+| 普通锁 | `NewLocker`、`Acquire`、`WithLock` | 共享 holder、续租和条件释放；Redis 故障保留持有未知 |
+| 选主 | `Elect`、`RunIfLeaderCancellable` | 协作取消不撤销已经提交的外部写入 |
+| Pub/Sub | `Subscribe`、`PSubscribe`、`Publish` | 非持久广播，断线与接收过载可能丢失 |
+| ID | `WorkerIDNamespace.AllocateManaged` | 永久消耗 workerId，受管生成器限制批量和逻辑超前 |
+| 搜索 | `search.Bind[T]` | 需要 Redis Search，JSON 能力另需对应模块 |
+| 分区流 | `partition.PollCoordinator` | 持有任期、PEL 恢复、业务执行与 ACK 责任分别建模 |
+
+## 锁、权威与失败
+
+普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。
+
+普通锁与分区 `LockGuard` 是不同实现。后者共享持续释放责任，普通锁释放响应未知时远端占用可能直到 TTL 才消失。租期和续租不能保证进程暂停期间没有第二个持有者。
+
+## 生命周期与观测
+
+订阅使用 `Subscription.Close()`；微批使用 `AutoPipeline.Close()`；选主使用 `Leader.Shutdown(ctx)`；分区协调器使用可重复等待的 `Shutdown(ctx)`。这些调用不关闭宿主 Redis 客户端，不能用一次关闭的超时推导所有责任已经终止。
+
+宿主观察命令错误、锁持有三态、分区持有列表和消费积压；没有统一的指标或 readiness exporter。完整分区边界见 [分区消费](docs/partition.md)，搜索见 [搜索文档](search/README.md)。
+
+## 能力边界
+
+当前没有 Rust 的 RedisJob、普通 Stream/Proxy 应用目录或来源级总字节预算。组件名称一致不代表任意 Redis 布局都可互换；跨语言部署固定 profile、键、字段、槽与编码。

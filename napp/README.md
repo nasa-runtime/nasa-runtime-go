@@ -53,3 +53,9 @@
 这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga、跨数据源事务或运行中配置重载。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
 
 `hystrix` 的通用与 HTTP 限时路径在正文真实退出后才归还并发额度。超时响应不证明外部效果未发生；它没有完整应用 owner 或断路器状态机。没有业务超时时，同步执行仍依赖正文响应传入 context。限时 HTTP 路径缓冲响应，不适用于流式输出，输出大小还需由业务入口限制。
+
+## 接入与配置来源
+
+导入 `nasa/napp`，当前模块以源码替换接入，见 [快速开始](../docs/quickstart.md)。配置通过本组件的 Go 构造参数和宿主依赖显式注入，不自动读取 Rust 的统一 YAML。
+
+[组件索引](../README.md) · [架构](../docs/architecture.md) · [运维](../docs/operations.md)

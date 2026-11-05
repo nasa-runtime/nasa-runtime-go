@@ -1,0 +1,71 @@
+# nasa-runtime-go
+
+[中文](README.md) | [English](README.en.md)
+
+**Explicit lifecycle, bounded execution and infrastructure components for Go server applications.**
+
+The project separates resource preparation, business admission, actual execution and shutdown responsibility. Startup failures occur before admission; waiter timeouts do not release capacity still in use. SQL commit uncertainty, Redis acknowledgements and Saga start outcomes preserve their own evidence boundaries.
+
+The documentation and component organization follow the Rust project, while APIs and supported features follow the Go source. Go uses explicit wiring and does not provide the Rust unified YAML/feature assembly, Mapper, Kafka, RedisJob or complete Saga server. Shared names do not establish full equivalence.
+
+| Start here | English | 中文 |
+| --- | --- | --- |
+| Run a task service | [Quickstart](docs/quickstart.en.md) | [快速开始](docs/quickstart.md) |
+| Understand boundaries | [Architecture](docs/architecture.en.md) | [架构](docs/architecture.md) |
+| Integrate an application | [Integration](docs/migration.en.md) | [接入](docs/migration.md) |
+| Contribute | [Contributing](CONTRIBUTING.en.md) | [贡献](CONTRIBUTING.md) |
+
+This is an independent open-source project, unaffiliated with, unsponsored by and not endorsed by the United States National Aeronautics and Space Administration. See [NOTICE](NOTICE).
+
+## Core architecture
+
+```text
+Explicit plan → Prepare resources → Start control loops → Open shared Gate
+Admission → Capacity permit → Queue/execute → Real outcome → Release permit
+Stop → Close admission → Stop triggers → Drain actual work → Close dependencies
+```
+
+napp owns the dependency graph and resources, nabudget bounds deadlines/capacity, napart.Runner preserves local partition order, and nasched provides triggers. Standalone use leaves lifecycle integration to the host.
+
+Transactions cover one database domain. AfterCommit is in memory, caches are disposable copies, and the Saga client talks to an external coordinator. Durable recovery, Inbox/Outbox, cross-instance deduplication and data-plane fencing require their own persistent protocols.
+
+## Dependency and imports
+
+Use Go 1.26.4 or newer. The current module path is `nasa`; source consumers use `replace nasa => ../nasa-runtime-go`. No downloadable versioned GitHub module is assumed. The root package documents the module without re-exporting subpackage APIs. Package identifiers for nasaga-runtime and naws-proto are `nasaga_runtime` and `naws_proto`.
+
+## Components
+
+Detailed component references below are currently Chinese.
+
+| Component | Import | Current capability |
+| --- | --- | --- |
+| [napp](napp/README.md) | `nasa/napp` | Dependency plans, admission, resource handles and draining |
+| [nabudget](nabudget/README.md) | `nasa/nabudget` | Request deadlines and execution capacity |
+| [napart](napart/README.md) | `nasa/napart` | Fixed local partitions, bounded admission and outcomes |
+| [nasched](nasched/README.md) | `nasa/nasched` | One-shot, periodic, cron and time-wheel scheduling |
+| [natx](natx/README.md) | `nasa/natx` | Local SQL transactions, named sources and after-commit notifications |
+| [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client, raw Payload and Start/Get/Query/Audit |
+| [nadis](nadis/README.md) | `nasa/nadis` | Redis batching, locks, election, IDs and partition/search subpackages |
+| [cacheable](cacheable/README.md) | `nasa/cacheable` | L1/L2, grouped Hash caches and invalidation |
+| [naweb](naweb/README.md) | `nasa/naweb` | Explicit HTTP routes and media-type middleware |
+| [hystrix](hystrix/README.md) | `nasa/hystrix` | Concurrency isolation, wait timeouts and metrics stream |
+| [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO and Redis notification |
+| [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | Message and control-schema codecs |
+| [nabase](nabase/README.md) | `nasa/nabase` | Response envelopes and nabase/date utilities |
+| [nalog](nalog/README.md) | `nasa/nalog` | slog, rolling files and level configuration |
+| [nanum](nanum/README.md) | `nasa/nanum` | Bounded fixed-point arithmetic, Decimal and rounding |
+| [ncrypto](ncrypto/README.md) | `nasa/ncrypto` | Cryptography, signatures, encoding and compatibility tools |
+| [naimg](naimg/README.md) | `nasa/naimg` | Image resizing, compression and encoding |
+| [naobject](naobject/README.md) | `nasa/naobject` | S3/local files, chunked uploads and video frames |
+
+See [partition consumption](nadis/docs/partition.md) for the external handler-registration limitation, [Snowflake](nadis/SNOWFLAKE.md) for non-reusing IDs, and [grouped cache](cacheable/GROUPED_CACHE.md) for atomic positive field TTL.
+
+## Operational and security boundaries
+
+The host injects credentials and configurations, owns external clients and wires shutdown. There are no automatic health routes, unified Prometheus/OTLP exporter or configuration reload. hystrix is isolation rather than a circuit breaker. FastFixed codecs are unsupported. Frame limits are not a process memory budget. Local Redis lock numbering is not durable data-plane fencing. Image/file inputs need host resource and path limits; compatibility cryptography does not provide the Rust NC1/NC2 contract.
+
+[Managed capabilities](docs/managed-capabilities.md), [deployment](docs/deployment.md), [operations](docs/operations.md), [Saga integration](docs/saga-production.md) and [delivery boundaries](docs/release-checklist.md) are Chinese. [Security policy](SECURITY.en.md) is available in English.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE).

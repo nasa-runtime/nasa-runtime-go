@@ -1,0 +1,21 @@
+# Redis Search
+
+`nasa/nadis/search` 提供文档元数据、索引、查询、聚合及 JSON 数组操作。Redis 服务需安装实际使用的 Search/JSON 能力；普通 Redis 连通不证明模块可用。
+
+## 初始化与用法
+
+通过结构体与 字段 `redis` 标签及占位字段 `_` 上的 `rs` 标签声明文档；实际支持的标记以 [reflect.go](reflect.go) 和 [DocMeta](doc.go) 为准。`IndexSchemaOf[T]`/`RegisterDocument[T]` 解析元数据，`Bind[T](ctx, client)` 构造 `SearchActuator[T]`，`EnsureIndex(ctx, policy)` 显式处理索引。
+
+`Save`、`FindByID`、`RemoveByID` 提供文档操作；`NewQuery` 的 TagEq、Between、TextMatch、GeoWithin、Limit 等表达查询，`NewAggregate` 描述聚合。`NewJsonArrayOps[T]` 处理数组布局，不等于普通 HASH 索引。
+
+## 配置与边界
+
+索引名称、前缀、字段类型、别名与分桶决定持久布局，跨语言应用必须逐项一致。宿主批准索引创建/删除，`DropIndex(deleteDocuments)` 的文档删除选项具有数据影响。查询的 Raw、聚合表达式和 JSONPath 不能直接接受不受信任输入。
+
+调用携带 context；客户端和连接池由宿主拥有，本组件不读取统一 YAML。显式设置分页与返回字段规模，不能把查询 builder 当作总内存预算。多条保存/删除不构成跨文档原子事务，网络失败可能留下部分效果；保留业务身份以查询实际状态。
+
+## 观测与关闭
+
+观察命令错误、索引是否存在、分页规模和后端延迟。没有独立后台 owner 或关闭方法；所有请求完成后由宿主关闭共享客户端。
+
+[Redis 说明](../README.md)

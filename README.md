@@ -1,38 +1,86 @@
 # nasa-runtime-go
 
-NASA 跨语言框架的 Go 组件，提供显式应用生命周期、有界本地任务、缓存、事务、Redis 协调与分区消费、长连接、日志、数值、密码工具和文件存储。
+[中文](README.md) | [English](README.en.md)
 
-通过 `napp`、`nabudget`、`napart.Runner` 和 `nasched.Scheduler`，应用可以在全部组件准备成功后统一开放业务，并在任务真实退出后关闭命名资源。取消等待不会提前归还仍在使用的容量；关闭超时仍可再次观察剩余责任。见[受管本地任务说明](napp/README.md)。
+**面向 Go 服务端应用的显式生命周期、有界执行与基础设施组件库。**
 
-Java、Rust 与 Go 按共同的身份、线协议和持久状态合同互通。组件名称与 Rust 对应；名称一致不代表全部能力已等价，混合部署需核对实际支持的协议与兼容配置。
+本项目将资源准备、业务准入、实际执行与关闭责任放进可组合的流程。启动失败在开放业务前返回；等待超时不会提前归还仍在使用的容量；任务和借用真实退出后再关闭依赖。SQL 提交未知、Redis 消费确认与 Saga 发起结果保留各自的事实边界，避免把响应超时解释成没有副作用。
 
-当前 Go module 为 `nasa`，按下表导入。独立协议组件目录保留 Rust 名称 `naws-proto`，Go package 标识符使用 `naws_proto`；日期对应 `nabase::date`，位于 `nabase/date`。
+Go 与 Rust 项目按相同的业务概念组织文档和组件，实际能力、公开 API 与配置各自以源码为准。Go 当前使用显式构造与接线，没有 Rust 的统一 YAML/feature 装配、Mapper、Kafka、RedisJob 或完整 Saga 服务端。各组件 README 明确支持范围，不能从相同名称推导全部能力等价。
 
-| Rust 组件 | Go import | 当前能力 |
+| 从哪里开始 | 中文 | English |
 | --- | --- | --- |
-| `nasa` | `nasa` | 模块文档入口 |
-| `napp` | `nasa/napp` | 依赖计划、共享准入、命名资源和真实排干后的关闭 |
-| `nabudget` | `nasa/nabudget` | 不可延长的请求期限、子预算与真实工作容量许可 |
-| `nasaga-runtime` | `nasa/nasaga-runtime` | Saga Start/Get/Query/Audit client、有界 HTTP 传输、原始 Payload 与累计启动结果，package 为 `nasaga_runtime` |
-| `nabase` | `nasa/nabase`、`nasa/nabase/date` | 通用响应与日期 |
-| `cacheable` | `nasa/cacheable` | 本地与 Redis 两级缓存 |
-| `natx` | `nasa/natx` | 命名事务来源、跨源门禁、真实排干、回滚失败与提交未知分类 |
-| `naweb` | `nasa/naweb` | HTTP 路由及媒体类型中间件 |
-| `hystrix` | `nasa/hystrix` | 并发隔离、超时与指标流 |
-| `napart` | `nasa/napart` | 进程内分区执行、显式受理凭据和有界 Runner |
-| `nasched` | `nasa/nasched` | 本地调度、实例化 Scheduler 与时间轮 |
-| `nadis` | `nasa/nadis`、`nasa/nadis/search`、`nasa/nadis/partition` | Redis 命令、锁、选主、搜索与分区消费 |
-| `naws` | `nasa/naws` | TCP、WebSocket、Socket.IO 与 Redis 集群 |
-| `naws-proto` | `nasa/naws-proto` | 消息编解码，package 为 `naws_proto` |
-| `nalog` | `nasa/nalog` | slog、日志配置与滚动输出 |
-| `nanum` | `nasa/nanum` | 定点、大整数与舍入工具 |
-| `ncrypto` | `nasa/ncrypto` | 密码工具与兼容编码 |
-| `naimg` | `nasa/naimg` | 图片压缩与缩放 |
-| `naobject` | `nasa/naobject` | S3、文件、切片及视频处理 |
+| 运行任务服务 | [快速开始](docs/quickstart.md) | [Quickstart](docs/quickstart.en.md) |
+| 理解资源、顺序和失败 | [架构说明](docs/architecture.md) | [Architecture](docs/architecture.en.md) |
+| 接入现有应用 | [接入与升级](docs/migration.md) | [Integration](docs/migration.en.md) |
+| 参与维护 | [贡献指南](CONTRIBUTING.md) | [Contributing](CONTRIBUTING.en.md) |
 
-应用可按需使用最小生命周期底座，也可独立创建各组件 owner；动态配置、持久任务和完整分布式运行时能力仍须分别声明。缓存提供最终一致性；
-`hystrix` 的隔离与超时不等于 circuit breaker；`naws_proto.FastFixed` 尚不支持；
-普通 Redis 锁的本地序号不能替代远端数据源裁决的 fencing。
+> 名称声明：本项目是独立开源项目，与美国国家航空航天局不存在隶属、赞助、认可或官方项目关系，不使用其官方视觉标识。见 [NOTICE](NOTICE)。
 
-配置字段、Redis key、消息字段和既定编码均按各组件协议使用，不能从包名推导或更改。
-应用装配、任务调度与关闭边界见 [napp 说明](napp/README.md)。
+## 核心价值与运行架构
+
+```text
+显式配置和依赖计划 → Prepare 资源探测 → Start 控制循环 → 共享 Gate 开放
+业务提交 → 容量许可 → 排队/执行 → 真实结果 → 归还许可
+停止 → 关闭准入 → 停止触发 → 真实排干 → 反向关闭依赖
+```
+
+napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Runner 负责固定分区顺序；nasched 负责触发。应用也可独立使用组件，此时启动门禁、连接、并发和停机顺序由宿主负责。
+
+事务只覆盖同一数据库事务域。AfterCommit 为内存通知；缓存为可失效副本；Saga client 为外部协调服务的调用方。需要崩溃恢复、Inbox/Outbox、跨副本去重或数据面 fencing 时，必须由实际持久协议提供，不能用本地锁或超时包装替代。
+
+## 依赖与导入
+
+需要 Go 1.26.4 或更新版本。当前 go.mod 为 `module nasa`，源码接入在消费应用配置 `replace nasa => ../nasa-runtime-go`，完整步骤见快速开始。这里不声明已经存在可下载的版本化 GitHub module。
+
+根 `nasa` 包仅提供模块说明，不转发全部 API；按需导入子包。`nasaga-runtime` 与 `naws-proto` 的 Go package 标识符分别为 `nasaga_runtime`、`naws_proto`，导入目录保留连字符。
+
+## 组件索引
+
+| 组件 | Go import | 当前能力 |
+| --- | --- | --- |
+| [napp](napp/README.md) | `nasa/napp` | 依赖计划、共享准入、命名资源和真实排干 |
+| [nabudget](nabudget/README.md) | `nasa/nabudget` | 请求期限与真实工作容量 |
+| [napart](napart/README.md) | `nasa/napart` | 固定本地分区、有界受理与任务结果 |
+| [nasched](nasched/README.md) | `nasa/nasched` | 一次性、周期、cron 与时间轮 |
+| [natx](natx/README.md) | `nasa/natx` | 本地 SQL 事务、命名来源与提交后通知 |
+| [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client、原始 Payload、Start/Get/Query/Audit |
+| [nadis](nadis/README.md) | `nasa/nadis` | Redis 批次、锁、选主、编号；含 partition/search 子包 |
+| [cacheable](cacheable/README.md) | `nasa/cacheable` | L1/L2、Hash 分组与显式失效 |
+| [naweb](naweb/README.md) | `nasa/naweb` | 显式 HTTP 路由和媒体类型中间件 |
+| [hystrix](hystrix/README.md) | `nasa/hystrix` | 并发隔离、等待超时和指标流 |
+| [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO 与 Redis 通知 |
+| [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | 长连接消息和控制结构编解码 |
+| [nabase](nabase/README.md) | `nasa/nabase` | 响应壳与 nabase/date 日期工具 |
+| [nalog](nalog/README.md) | `nasa/nalog` | slog、文件滚动和级别配置 |
+| [nanum](nanum/README.md) | `nasa/nanum` | 有界定点、Decimal 和舍入 |
+| [ncrypto](ncrypto/README.md) | `nasa/ncrypto` | 密码、签名、编码与兼容协议工具 |
+| [naimg](naimg/README.md) | `nasa/naimg` | 内存图片缩放、压缩与格式编码 |
+| [naobject](naobject/README.md) | `nasa/naobject` | S3/本地文件、分片与视频取帧 |
+
+分区消费的包外 handler 装配限制见 [分区说明](nadis/docs/partition.md)。Snowflake 使用非复用编号账本，见 [ID 合同](nadis/SNOWFLAKE.md)。分组缓存正 TTL 依赖原子字段过期，见 [缓存合同](cacheable/GROUPED_CACHE.md)。
+
+## 配置、安全与运行边界
+
+宿主投影构造参数并管理凭据、外部连接和唯一关闭者。没有统一的健康路由、Prometheus/OTLP exporter 或自动配置重载。支持的 Snapshot/Stats 与所需权限在组件文档中列明。
+
+- hystrix 提供并发隔离和超时，没有 circuit breaker 状态机。
+- naws-proto 的 FastFixed 可识别但不支持编解码；长连接单帧限制不是进程总内存预算。
+- 普通 Redis 锁的本地编号不是远端数据源认可的 fence；消费去重仍需业务持久身份。
+- 图片和对象处理需要宿主限制输入、像素、路径、并发和暂存资源。
+- 密码兼容入口不能当作现代认证加密；Go 不提供 Rust NC1/NC2 令牌合同。见 [ncrypto](ncrypto/README.md)。
+
+## 开源文档
+
+| 文档 | 用途 |
+| --- | --- |
+| [受管能力](docs/managed-capabilities.md) | 哪些保证来自显式接线，哪些仍由宿主负责 |
+| [部署](docs/deployment.md) | 工具链、配置、外部资源、接流和进程信号 |
+| [运维](docs/operations.md) | 当前状态、容量、未知结果与停机 |
+| [Saga 接入](docs/saga-production.md) | 外部协调服务、客户端身份和恢复边界 |
+| [交付边界](docs/release-checklist.md) | 模块路径、文档合同、归档与公开交付条件 |
+| [安全策略](SECURITY.md) | 私密报告与安全敏感面 |
+
+## 许可证
+
+采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可证，使用者可选择其一。许可说明见 [LICENSE](LICENSE)。

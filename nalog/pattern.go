@@ -1,18 +1,5 @@
-// Package nalog —— NASA 日志（对照 Rust nlog / Java nasa-utils 的 logback-spring.xml）。
-//
-// 用 Go 标准库 log/slog 复刻 Rust 的 tracing + tracing-subscriber 模型：
-//   - 自定义 slog.Handler = formatter（PatternLayout 风格，对照 Rust LogFormatter）；
-//   - slog.LevelVar = 运行期级别热切（对照 Rust 的 reload handle）；
-//   - 原子 writer 槽（atomic.Pointer）= Rust 的 ArcSwapOption writer 热替换；
-//   - 自建 channel + goroutine 异步刷盘 = Rust tracing-appender non_blocking + WorkerGuard；
-//   - RollingFile 纯 os 调用按天 + 按大小滚动 + maxHistory/totalSizeCap 清理 = Rust RollingFile。
-//
-// 本文件实现 logback LOG_PATTERN 子集的解析（Parse）+ 渲染（Render），照搬 Rust pattern.rs：
-//
-//	%d{...} %highlight([%-5level]) %magenta([%thread]) %cyan(%logger{30}[%line]) - %msg%n
-//
-// 仅实现当前 XML 用到的子集（%d{}/%d/%level/%-5level/%thread/%logger{N}/%line/%msg/%n/%%/
-// %highlight/%magenta/%cyan）；未知 %xxx 直接报错，不静默忽略。
+// 日志模式支持时间、级别、线程、logger、行号、正文、换行和颜色包装。
+// 解析只接受已支持的占位符，未知表达式返回错误，避免错误配置静默改变日志格式。
 package nalog
 
 import (

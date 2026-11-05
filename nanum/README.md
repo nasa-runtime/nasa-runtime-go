@@ -1,0 +1,33 @@
+# nanum
+
+提供接收 `big.Int` 的有界定点运算、Decimal 与舍入辅助。导入 `nasa/nanum`，适合在明确小数位和舍入规则下计算金额、价格及数量。
+
+## 初始化与使用
+
+固定小数位以整数表示：实际值为整数除以 10 的 scale 次方。`Add`、`Subtract` 处理整数；`Multiply`、`Divide` 明确指定 scale，带 Rounding 的入口显式指定舍入模式。
+
+可变小数位使用 `ParseDecimal`，再调用 `AddDecimal`、`MultiplyDecimal`、`DivideDecimalMode` 或 `AlignDecimal`。优先从十进制字符串构造，float64 已经丢失的十进制精度不能靠后续 Decimal 恢复。
+
+```go
+price, err := nanum.ParseDecimal("12.34")
+if err != nil {
+    return err
+}
+quantity, err := nanum.ParseDecimal("3")
+if err != nil {
+    return err
+}
+amount, err := nanum.MultiplyDecimal(price, quantity)
+```
+
+## 精度与边界
+
+scale 和舍入是业务合同，调用链需保持一致；截断、向上/向下与四舍五入不能互换。除零、不可表示范围和非法精度通过错误或对应入口的约定处理，不能忽略错误后继续落账。
+
+内部数值使用有符号 128 位等价范围，传入 `big.Int` 不代表无限精度。固定 scale 上限 `MaxScale` 为 8，默认 `DefaultScale` 为 8；Decimal 的 scale 合同由对应入口决定。`Decimal` 零值表示零，`Unscaled()` 返回独立整数副本。`NewDecimalRaw` 超出内部范围会 panic；外部输入宜走返回 error 的解析入口。限制字符串长度、指数与聚合项数，不并发修改共享 `big.Int`。
+
+## 配置与观测
+
+无全局 YAML、外部资源或后台任务。业务将币种精度、最小变动单位与舍入策略投影到参数，观察 NumericError 和计算耗时。格式化输出不代表通过交易或财务规则校验。
+
+[源码入口](numeric.go) · [Decimal](decimal.go)

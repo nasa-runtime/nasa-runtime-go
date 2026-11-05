@@ -49,7 +49,7 @@ func (c *PollCoordinator) onWorkFinished(slots map[uint32]*claimSlot, ev event) 
 	switch ev.outcome {
 	case outcomeAcked:
 		s.retryAttempt = 0
-		s.state = stateReady
+		c.continueAfterBatch(slots, ev.p, s)
 	case outcomeFailed:
 		// 失败 → RetryBackoff：指数退避（200ms × 2^(n-1)，封顶 5s）。
 		s.retryAttempt++
@@ -210,7 +210,7 @@ func (c *PollCoordinator) onClaimAcquired(ctx context.Context, slots map[uint32]
 	}
 }
 
-// onRecoveryFinished 业务作用: 将完整 PEL 恢复结果交给有额度约束的重投路径。
+// onRecoveryFinished 业务作用: 将有界 PEL 页面交给重投路径，只有明确空扫描才解除历史恢复屏障。
 // 参数说明:
 //   - slots: 当前持有分区状态表。
 //   - ev: 恢复结果及其 generation。
@@ -222,10 +222,13 @@ func (c *PollCoordinator) onRecoveryFinished(slots map[uint32]*claimSlot, ev eve
 		return
 	}
 	if len(ev.ids) == 0 {
+		s.recoveringPEL = false
+		s.retryIDs = nil
 		s.state = stateReady
 		return
 	}
 	// 收编到的 PEL 交 RetryBackoff（1s 平滑首投，避免重投风暴）。
+	s.recoveringPEL = true
 	s.state = stateRetryBackoff
 	s.retryIDs = ev.ids
 	s.retryAttempt = 0
@@ -247,6 +250,8 @@ func (c *PollCoordinator) onOrphansClaimed(slots map[uint32]*claimSlot, ev event
 		return
 	}
 	if (s.state == stateReady || s.state == stateBackoff) && s.generation == ev.generation {
+		// 孤立页并不代表全部历史责任，处理完后继续恢复，避免余下 PEL 被新流量越过。
+		s.recoveringPEL = true
 		s.state = stateRetryBackoff
 		s.retryIDs = ev.ids
 		s.retryAttempt = 0
@@ -337,6 +342,7 @@ func (c *PollCoordinator) spawnRecovery(slots map[uint32]*claimSlot, p uint32, g
 	if s == nil {
 		return // 防御：分区无 slot（理论不可达——各调用点已确保 slot 存在）；避免下方 nil 解引用 panic
 	}
+	s.recoveringPEL = true
 	// 防御：若上一个 recovery 仍在跑（理论不可达——各调用点进入时分区无活跃 recovery），先取消它，
 	// 避免覆写 recoveryCancel 后旧 goroutine 失控游离。
 	if s.recoveryCancel != nil {
@@ -367,6 +373,24 @@ func (c *PollCoordinator) spawnRecovery(slots map[uint32]*claimSlot, p uint32, g
 			}
 		}
 	}()
+}
+
+// continueAfterBatch 业务作用：有界批次结束后保持历史恢复屏障，不把一页完成当作全部 PEL 为空。
+// 参数说明：
+// - slots：当前任期状态表。
+// - p：刚完成确认或处置的分区。
+// - slot：本任期的当前状态。
+// 返回：普通新消息批次恢复可读；历史批次继续收编下一页，停止期间不启动新的恢复任务。
+func (c *PollCoordinator) continueAfterBatch(slots map[uint32]*claimSlot, p uint32, slot *claimSlot) {
+	slot.retryIDs = nil
+	if slot.recoveringPEL && !c.closing.Load() {
+		// 页面 ACK 或全部已解决只证明本页完成，下一次明确空扫描才允许读取新记录。
+		slot.state = stateRecovering
+		slot.generation++
+		c.spawnRecovery(slots, p, slot.generation)
+		return
+	}
+	slot.state = stateReady
 }
 
 // eventMatchesClaim 业务作用: 将异步结果限制在产生它的具体持有任期，隔离计数相同的后来任期。

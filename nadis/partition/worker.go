@@ -276,17 +276,17 @@ func (c *PollCoordinator) ackWithRetry(ctx context.Context, p uint32, stamp *fen
 
 // ── 2. recoverPEL ────────────────────────────────────────────────────────────
 
-// recoverPEL 业务作用: 新 owner 接管时完整收编 PEL，扫描异常期间保持恢复状态。
+// recoverPEL 业务作用: 新 owner 按单批容量收编 PEL，扫描异常期间保持恢复状态。
 // 参数说明:
 //   - ctx: 当前恢复任务的取消信号。
 //   - p: 待接管的物理分区。
 //
-// 返回: 完整扫描获得的待处理 ID；取消时返回空列表，由调用方保留取消语义。
+// 返回: 最多 BatchSize 个待处理 ID；明确扫描到末尾且没有记录才返回空，取消由调用方保留取消语义。
 //
 // 职责:XAUTOCLAIM min-idle=0 JUSTID 游标分页,把本分区 stream 的 PEL 待处理消息认领回本
 // consumer——旧 owner 已被分区锁 + fencing 排除,min-idle=0 可立即收编。返回认领到的 claimed
-// ID 列表(交 onRecoveryFinished 转 RetryBackoff,走 permit 门控的重投/毒消息路径,payload 在
-// 重投路径再取)。
+// ID 列表只保留本页额度，交 onRecoveryFinished 转 RetryBackoff，payload 在重投路径再取。
+// 已接纳页完成后重新扫描，剩余积压留在 Redis，不把全部历史 ID 装入一个本地批次。
 //
 // fail-closed:一次扫描失败(传输/协议/游标停滞)退避后整轮重来,**绝不报假完成**(否则会被
 // 归约成「空 PEL,切 Ready」丢消息);仅 ctx 取消(让出/停机)才结束(返回已收集到的部分)。
@@ -308,19 +308,19 @@ func (c *PollCoordinator) recoverPEL(ctx context.Context, p uint32) []string {
 	}
 }
 
-// scanPELOnce 业务作用: 以 XAUTOCLAIM JUSTID 收编一轮 PEL，不增加消息投递次数。
+// scanPELOnce 业务作用: 以 XAUTOCLAIM JUSTID 收编最多一个业务批次的 PEL，不增加消息投递次数。
 // 参数说明:
 //   - ctx: 扫描取消信号。
 //   - p: 待收编的物理分区。
 //
-// 返回: 已收编的消息 ID；协议、传输或游标停滞返回错误，取消时可返回部分 ID。
-// 一次完整扫描以游标归零为界，调用方不得把取消后的部分扫描解释为恢复完成。
+// 返回: 最多 BatchSize 个消息 ID；协议、传输或游标停滞返回错误，取消时可返回部分 ID。
+// 非空结果不表示恢复完成，调用方须处理完该批后续扫；只有完整扫描得到空集合才可解除屏障。
 // 返回收编到的 claimed ID(deleted/tombstone ID 仅由 go-redis 内部计数,不进重投)。
 // 传输/协议/游标停滞异常一律上抛由外层退避重试(不猜成空)。
 func (c *PollCoordinator) scanPELOnce(ctx context.Context, p uint32) ([]string, error) {
 	stream := c.layout.Stream(p)
 	group := c.layout.Group()
-	count := int64(c.cfgBatch())
+	limit := c.cfgBatch()
 	var claimedIDs []string
 	cursor := "0-0"
 	stall := 0
@@ -331,19 +331,27 @@ func (c *PollCoordinator) scanPELOnce(ctx context.Context, p uint32) ([]string, 
 		// XAUTOCLAIM <stream> <group> <consumer> 0 <cursor> COUNT n JUSTID
 		//   JUSTID:只取 ID 不增 delivery count(payload 在重投路径再取);
 		//   MinIdle=0:旧 owner 已被锁+fencing 排除,立即收编。
+		remaining := limit - len(claimedIDs)
 		ids, next, err := c.client.XAutoClaimJustID(ctx, &redis.XAutoClaimArgs{
 			Stream:   stream,
 			Group:    group,
 			Consumer: c.nodeID,
 			MinIdle:  0,
 			Start:    cursor,
-			Count:    count,
+			Count:    int64(remaining),
 		}).Result()
 		if err != nil {
 			return nil, wrapRedis(err, "XAUTOCLAIM 失败(分区 %d cursor=%s)", p, cursor)
 		}
+		if len(ids) > remaining {
+			// 超出请求数量的结果不能成为更大的重投批次，也不能被解释为空 PEL。
+			return nil, errProtocol("PEL recovery 返回记录超过请求上限")
+		}
 		progressed := len(ids) > 0
 		claimedIDs = append(claimedIDs, ids...)
+		if len(claimedIDs) == limit {
+			return claimedIDs, nil
+		}
 		// 游标回到 0(0-0/0)= 一轮扫完。
 		if next == "0-0" || next == "0" {
 			return claimedIDs, nil
@@ -405,7 +413,7 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 	ids := append([]string(nil), s.retryIDs...)
 	if len(ids) == 0 {
 		s.retryAttempt = 0
-		s.state = stateReady
+		c.continueAfterBatch(slots, p, s)
 		return
 	}
 	attempt := s.retryAttempt
@@ -423,9 +431,9 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 		return
 	}
 	if len(intents) == 0 {
-		// 全部已出 PEL(AlreadyResolved/EntryDeleted)→ 无宗可立,回 Ready。
+		// 本页已出 PEL，历史恢复仍须继续扫描，不能据此放开新消息。
 		s.retryAttempt = 0
-		s.state = stateReady
+		c.continueAfterBatch(slots, p, s)
 		return
 	}
 
@@ -498,11 +506,11 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 		}
 	}
 
-	// ── 2. retryable 子集:无 retryable 则收宗回 Ready ──
+	// 无 retryable 则结束本页处置，历史恢复是否完成仍由后续扫描裁决。
 	if len(retryable) == 0 {
 		_ = finish(ctx, c.client, c.layout, p, opID)
 		s.retryAttempt = 0
-		s.state = stateReady
+		c.continueAfterBatch(slots, p, s)
 		return
 	}
 
@@ -552,9 +560,9 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 	}
 
 	if len(records) == 0 {
-		// 全部已不在 PEL / 被放弃 → 回 Ready。
+		// 本页没有可执行正文时仍保留历史恢复屏障，下一页独立复验持久事实。
 		s.retryAttempt = 0
-		s.state = stateReady
+		c.continueAfterBatch(slots, p, s)
 		return
 	}
 

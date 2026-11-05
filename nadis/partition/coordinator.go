@@ -47,6 +47,8 @@ type claimSlot struct {
 	// recoveryCancel 收编协程取消（让出/停机时一并取消）。
 	recoveryCancel context.CancelFunc
 	recoveryDone   chan struct{}
+	// recoveringPEL 保留历史 PEL 屏障；每个有界批次结束后继续扫描，只有明确空轮才解除。
+	recoveringPEL bool
 }
 
 // workBatch 投给 worker 的一批消息（permit 随批移交，处理完归还）。

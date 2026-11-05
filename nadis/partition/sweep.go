@@ -23,11 +23,11 @@ const sweepMaxPages = 64
 //   - ticket: 原始分区、holder 与批次代际。
 //   - minIdleMs: 允许收编的最短闲置时间。
 //
-// 返回: 返回本轮已收编 ID；取消、票据失效或 I/O 错误停止分页，调用方仍须验证原票据才可归约结果。
+// 返回: 返回最多 BatchSize 个已收编 ID；取消、票据失效或 I/O 错误停止分页，后续历史记录经恢复屏障续扫。
 func (c *PollCoordinator) sweepPartition(ctx context.Context, ticket sweepTicket, minIdleMs uint64) []string {
 	stream := c.layout.Stream(ticket.p)
 	group := c.layout.Group()
-	count := int64(c.cfgBatch())
+	limit := c.cfgBatch()
 	var out []string
 	cursor := "0-0"
 	for pages := 0; pages < sweepMaxPages; pages++ {
@@ -40,18 +40,26 @@ func (c *PollCoordinator) sweepPartition(ctx context.Context, ticket sweepTicket
 		if !c.sweepTicketValid(ticket) {
 			break
 		}
+		remaining := limit - len(out)
 		ids, next, err := c.client.XAutoClaimJustID(ctx, &redis.XAutoClaimArgs{
 			Stream:   stream,
 			Group:    group,
 			Consumer: c.nodeID,
 			MinIdle:  time.Duration(minIdleMs) * time.Millisecond,
 			Start:    cursor,
-			Count:    count,
+			Count:    int64(remaining),
 		}).Result()
 		if err != nil {
 			break // XAUTOCLAIM 失败/响应异常：本轮中止（非「无孤儿」，下轮再扫）。
 		}
+		if len(ids) > remaining {
+			// 超过请求上限的页面不扩大本地责任，已知部分交后续恢复，不推断本轮扫描完成。
+			break
+		}
 		out = append(out, ids...)
+		if len(out) == limit {
+			break
+		}
 		if next == "0-0" || next == "0" {
 			break // 扫完。
 		}

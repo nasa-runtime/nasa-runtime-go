@@ -3,6 +3,8 @@
 // PollCoordinator 管理一个消费组的分区状态、读取额度与后台协调任务。每个持有任期由一个
 // worker 处理批次；回调按 topic/event 分桶，因此输入 A/B/A 会合并为 A/A、B，不能据此承诺
 // 原始记录的逐条交错顺序。不同消费组需要各自的 PollCoordinator。
+// NewWithHandlers 逐项拒绝重复路由；New 接收公开 HandlerKey 表并复制冻结。名称按精确原文匹配，
+// 路由数量与名称字节有界。空表不能 Start；已启动消费组仍按兼容行为确认未注册的路由。
 //
 // HandlerTimeoutMs 是协作期限。超时或取消不会强杀 goroutine；已进入的 handler 及其 defer
 // 真正退出前，批次额度不释放，同一 worker 不进入下一批。panic、Goexit、超时和非法返回 ID

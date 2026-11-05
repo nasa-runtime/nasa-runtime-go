@@ -17,10 +17,10 @@ const heartbeatExpireFactor = 3
 // 参数说明:
 //   - client: 由宿主管理的 Redis 来源。
 //   - cfg: 消费组配置；零值按默认策略填充。
-//   - handlers: 按 topic/event 匹配的业务回调表，构造后复制冻结。
+//   - handlers: 以公开 HandlerKey 精确匹配的业务回调表，构造后复制冻结；空表只可用于未启动的发布或管理入口。
 //
-// 返回: 来源和配置有效时返回运行时；来源缺失、禁用、未知 profile、非法组名、无分区或时间溢出拒绝构造，不执行 Redis 操作。
-func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[handlerKey]Handler) (*PollCoordinator, error) {
+// 返回: 来源、配置和有限路由表有效时返回运行时；来源缺失、禁用、未知 profile、非法名称/回调、无分区或时间溢出拒绝构造，不执行 Redis 操作。
+func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[HandlerKey]Handler) (*PollCoordinator, error) {
 	if client == nil || (reflect.ValueOf(client).Kind() == reflect.Pointer && reflect.ValueOf(client).IsNil()) {
 		return nil, errConfig("partition Redis 来源不能为空")
 	}
@@ -37,6 +37,10 @@ func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[handlerKey
 	}
 	if cfg.Profile != ProfileJavaV1 && cfg.Profile != ProfileRustV2 {
 		return nil, errConfig("partition 兼容 profile 不受支持")
+	}
+	h, err := freezeHandlers(handlers)
+	if err != nil {
+		return nil, err
 	}
 	// 填充零值默认(BatchSize/PollTimeoutMs/InflightMax/MaxRedeliver/LockPrefix/Namespace 等)。
 	rc := cfg.withDefaults()
@@ -65,12 +69,6 @@ func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[handlerKey
 	// consumer 和心跳复用稳定节点身份，锁 holder 在每次抢占时另加独立任期身份。
 	nodeID := "node-" + randToken()
 
-	// 复制 handlers(防外部后续改动影响只读表)。
-	h := make(map[handlerKey]Handler, len(handlers))
-	for k, v := range handlers {
-		h[k] = v
-	}
-
 	c := &PollCoordinator{
 		client:    client,
 		lock:      NewRedisLock(client, resolved.LockPrefix),
@@ -90,7 +88,7 @@ func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[handlerKey
 // 参数说明:
 //   - ctx: 启动准备期限，不作为启动成功后的运行期限。
 //
-// 返回: 成功后运行时持续工作；准备失败或启动期间 Shutdown 返回错误，不开放消费。
+// 返回: 成功后运行时持续工作；空消费计划、准备失败或启动期间 Shutdown 返回错误，不开放消费。
 // 运行时只能启动一次，关闭后不能再次启动。
 func (c *PollCoordinator) Start(ctx context.Context) error {
 	if ctx == nil {
@@ -100,6 +98,11 @@ func (c *PollCoordinator) Start(ctx context.Context) error {
 	if c.closing.Load() {
 		c.lifecycleMu.Unlock()
 		return ErrCoordinatorClosed
+	}
+	// 空消费计划会把所有记录解释为未知路由并确认丢弃，因此必须在任何准备副作用之前拒绝。
+	if len(c.handlers) == 0 {
+		c.lifecycleMu.Unlock()
+		return errConfig("partition 至少需要一个业务 handler 才能启动消费")
 	}
 	if !c.started.CompareAndSwap(false, true) {
 		c.lifecycleMu.Unlock()

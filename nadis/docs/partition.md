@@ -4,9 +4,27 @@
 
 ## 装配与公开入口
 
-宿主传入 Redis client、`PartitionCfg`、组名及 handler 表，调用 `New` 后以有期限 context 执行 `Start`。配置关闭、空组、零分区或不支持的 profile 在启动前拒绝。
+宿主通过 `NewWithHandlers(client, cfg, registrations...)` 注册业务回调，以有期限 context 执行 `Start`。逐项注册会在覆盖之前拒绝重复 topic/event，任意非法注册使整个构造失败。已有路由表可以使用 `New(client, cfg, map[HandlerKey]Handler)`；构造复制后冻结，调用方不得在构造期间并发修改输入。返回后修改原表不会改变消费路由，回调捕获的数据仍由业务自行同步。
 
-当前 `New` 的 handler 表键 `handlerKey` 尚未导出，包外没有完整的类型化消费注册构造器；不能据此提供可直接复制的应用消费者装配示例。公开发布/管理方法不消除这一接入限制。源码接口见 [runtime.go](../partition/runtime.go)。
+`HandlerKey` 的 `Topic` 与 `Event` 是两个独立身份，保持大小写、Unicode 与分隔符原文，不 trim 或归一化。每个名称须为非空有效 UTF-8、无首尾空白和控制字符，最多 `MaxHandlerNameBytes`（256）字节；每个 coordinator 最多 `MaxHandlerRoutes`（4096）条路由。nil handler 拒绝。map 在交给构造器前已经覆盖的重复项无法追溯，合并多份配置时宜用逐项注册。
+
+宿主已创建 `client` 并定义 `handleOrders` 后，可以装配：
+
+```go
+consumer, err := partition.NewWithHandlers(client, partition.PartitionCfg{
+    Enabled:      true,
+    DefaultGroup: "orders",
+    Namespace:    "business",
+    Count:        8,
+    Profile:      partition.ProfileRustV2,
+}, partition.HandlerRegistration{
+    Topic:   "orders",
+    Event:   "created",
+    Handler: handleOrders,
+})
+```
+
+处理构造错误后调用 `consumer.Start(startupContext)`，停机先调用并等待 `consumer.Shutdown(shutdownContext)`，最后由宿主关闭客户端。配置关闭、非法组、零分区、不支持的 profile 或非法回调表均在外部准备前拒绝。空表可构造发布/管理句柄，但 Start 拒绝启动消费；这是防止空计划确认丢弃全部消息的门禁。构造成功尚不代表已持有分区或 Redis 已准备成功。接口见 [注册](../partition/registration.go) 与 [运行时](../partition/runtime.go)。
 
 ## 执行与确认架构
 
@@ -18,6 +36,8 @@
 ```
 
 Handler 返回本桶失败 ID；成功部分只执行 ACK 确认，确认未知不再重跑业务，也不增加业务投递次数。ACK 列表保存在内存；崩溃或失权后仍可能重投，需要业务 Inbox、幂等键或下游 fence。
+
+已经启动的消费组仍按兼容行为 ACK 未注册的 topic/event，不调用业务 handler，也不转死信。空表启动门禁不能替代完整业务路由清单；配置变更应构造新 coordinator 并按宿主生命周期切换，不在运行中修改路由。
 
 按 topic/event 分桶会把 A/B/A 合成 A/A、B，不能承诺原始记录的逐条交错顺序。`HandlerTimeoutMs` 取消 context，实际正文及 defer 未退出前仍占批次容量；panic、Goexit 和非法失败 ID 均使本桶失败。
 

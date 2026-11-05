@@ -58,7 +58,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [naimg](naimg/README.md) | `nasa/naimg` | 内存图片缩放、压缩与格式编码 |
 | [naobject](naobject/README.md) | `nasa/naobject` | S3/本地文件、分片与视频取帧 |
 
-分区消费的包外 handler 装配限制见 [分区说明](nadis/docs/partition.md)。Snowflake 使用非复用编号账本，见 [ID 合同](nadis/SNOWFLAKE.md)。分组缓存正 TTL 依赖原子字段过期，见 [缓存合同](cacheable/GROUPED_CACHE.md)。
+分区消费的公开 handler 注册、冻结路由和关闭责任见 [分区说明](nadis/docs/partition.md)。Snowflake 使用非复用编号账本，见 [ID 合同](nadis/SNOWFLAKE.md)。分组缓存正 TTL 依赖原子字段过期，见 [缓存合同](cacheable/GROUPED_CACHE.md)。
 
 ## 配置、安全与运行边界
 

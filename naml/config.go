@@ -31,6 +31,7 @@ const (
 	FileType      ErrorKind = "file_type"
 	SourceChanged ErrorKind = "source_changed"
 	CloseFailed   ErrorKind = "close_failed"
+	Declaration   ErrorKind = "declaration"
 )
 
 // ConfigError 默认只展示固定类别，字段路径必须通过 Path 显式读取并由调用方保护。
@@ -154,7 +155,7 @@ type Resolution struct {
 var configLogger = nalog.For("naml")
 var configSequence atomic.Uint64
 var configFault nalog.EventGate
-var configErrorKinds = [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied, Format, Unsupported, Unreadable, Missing, FileType, SourceChanged, CloseFailed}
+var configErrorKinds = [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied, Format, Unsupported, Unreadable, Missing, FileType, SourceChanged, CloseFailed, Declaration}
 
 // NewResolver 业务作用：在候选求值前冻结环境快照和受信资源限额。
 // 参数说明：

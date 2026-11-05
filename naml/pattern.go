@@ -78,23 +78,8 @@ func NewFilePattern(value string, options PatternOptions) (result *FilePattern, 
 			}
 		}
 	}()
-	if options.Entries < 0 || options.Matches < 0 || options.NameBytes < 0 || options.PathBytes < 0 || options.Work < 0 {
+	if !preparePatternOptions(&options) {
 		return nil, &ConfigError{kind: Invalid}
-	}
-	if options.Entries == 0 {
-		options.Entries = 4096
-	}
-	if options.Matches == 0 {
-		options.Matches = 64
-	}
-	if options.NameBytes == 0 {
-		options.NameBytes = 4 << 20
-	}
-	if options.PathBytes == 0 {
-		options.PathBytes = 1 << 20
-	}
-	if options.Work == 0 {
-		options.Work = 8 << 20
 	}
 	if len(value) > 4096 {
 		return nil, &ConfigError{kind: Limit}
@@ -353,4 +338,30 @@ func (p *FilePattern) observePattern(result *PatternExpansion, err error) {
 		}
 	}
 	configLogger.Info("configuration file pattern completed", "operation", "pattern_expand_complete", "owner_id", p.id, "entries", result.report.Entries, "matches", result.report.Matches, "work", result.report.Work)
+}
+
+// preparePatternOptions 业务作用：在任何名称工作开始前统一冻结匹配预算，避免未使用的非法限额延迟生效。
+// 参数说明：
+// - options：受信容量，各零值使用默认，负值拒绝。
+// 返回：合法时填充完整预算；非法时为 false，不执行匹配或 I/O。
+func preparePatternOptions(options *PatternOptions) bool {
+	if options.Entries < 0 || options.Matches < 0 || options.NameBytes < 0 || options.PathBytes < 0 || options.Work < 0 {
+		return false
+	}
+	if options.Entries == 0 {
+		options.Entries = 4096
+	}
+	if options.Matches == 0 {
+		options.Matches = 64
+	}
+	if options.NameBytes == 0 {
+		options.NameBytes = 4 << 20
+	}
+	if options.PathBytes == 0 {
+		options.PathBytes = 1 << 20
+	}
+	if options.Work == 0 {
+		options.Work = 8 << 20
+	}
+	return true
 }

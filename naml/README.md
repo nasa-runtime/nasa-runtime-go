@@ -1,6 +1,6 @@
 # naml
 
-`naml` 在固定来源权限、环境快照和有限预算内处理配置，提供受控文件与目录读取、来源证据复验、固定 profile 选择、有界文件名匹配与自然排序、严格 JSON/YAML/TOML 文档解码、有界 Reader 读取、有序文档合并、环境覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于构造组件之前取得和校验配置，并处理 `${ENV:default}` 和 `${application.name}`。
+`naml` 在固定来源权限、环境快照和有限预算内处理配置，提供受控文件与目录读取、来源证据复验、固定 profile 选择、有界文件名匹配与自然排序、严格 imports 声明计划、严格 JSON/YAML/TOML 文档解码、有界 Reader 读取、有序文档合并、环境覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于构造组件之前取得和校验配置，并处理 `${ENV:default}` 和 `${application.name}`。
 
 ## 使用
 
@@ -206,7 +206,7 @@ FileBatch.Evidence 返回与合并来源序号一致的新切片，元素是不�
 
 批次 Revalidate 只接受同一加载器交付的完整候选，按冻结顺序核对已有文件的身份、元数据及原文摘要，并核对原来缺失的可选路径仍不存在。可选文件后来出现会改变来源优先级，因此返回 SourceChanged；损坏链接和权限错误仍拒绝。已有文件复验共享一轮 SourceBytes/ReadCalls 限额，缺失检查只访问元数据，其数量与路径长度受计划预算约束。首个失败停止后续访问，复验不重新解析、合并或应用配置。
 
-批次读取和复验分别记录有限完成、拒绝与恢复事件。文件关闭责任、取消、异常退出、同步日志等待、根内链接和文件系统一致性的边界与单份 FileLoader 相同。它没有自动监听、定时轮询或应用发布权；profile 由下面的 ProfileLoader 装配，imports 尚不提供，不能从文件内容隐式扩大已冻结计划。
+批次读取和复验分别记录有限完成、拒绝与恢复事件。文件关闭责任、取消、异常退出、同步日志等待、根内链接和文件系统一致性的边界与单份 FileLoader 相同。它没有自动监听、定时轮询或应用发布权；profile 由下面的 ProfileLoader 装配，imports 声明由 ImportPlanner 单独解释，不能从文件内容隐式扩大已冻结计划。
 
 ## 固定 profile 选择
 
@@ -332,6 +332,70 @@ Revalidate 只接受同一 DirectorySource 的快照，重新完整枚举并比�
 取消在操作及读取前后观察，不能强行中断已经进入的内核 I/O。panic/Goexit 保持原语义，已经取得的目录由当前调用完成关闭；关闭责任包含标准库为枚举持有的辅助资源。CloseFailed 表示 `os.File.Close` 返回失败，不扩展标准库没有暴露的错误。失败不交付快照，并用 errors.Join 保留同时存在的首要错误。
 
 扫描、集合复验和关闭失败分别使用有限事件门禁，不输出目录、名称、身份或底层错误。目录关闭先于匹配和终态日志；同步日志等待期间仍保留 API 调用责任，不持共享目录控制锁。
+
+## 严格 imports 声明计划
+
+ImportPlanner 解释已求值的 `yml.imports`，冻结声明顺序、缺失策略、文件模式与远端描述。宿主在解释配置前决定允许的来源类型：
+
+```go
+planner, err := naml.NewImportPlanner("config", naml.ImportPolicy{
+    AllowFiles: true,
+    AllowNacos: false,
+}, naml.ImportOptions{})
+if err != nil {
+    return err
+}
+plan, err := planner.Parse(ctx, map[string]any{
+    "yml": map[string]any{
+        "imports": []any{
+            "file:common.yml",
+            "optional:file:overrides-*.toml",
+        },
+    },
+})
+if err != nil {
+    return err
+}
+for _, entry := range plan.Entries() {
+    pattern := entry.Pattern() // 固定为 config 下的根内模式。
+    _ = pattern
+}
+```
+
+base 使用规范的 `/` 相对目录，根目录写 `.`；最多4096字节，绝对、父级、重复分隔符、通配符、反斜杠、冒号、无效 UTF-8 和控制字符拒绝。它是逻辑基目录，实际文件权限仍须由宿主固定的 `os.Root` 提供。ImportPolicy 零值允许空计划，但拒绝任何来源条目；允许 Nacos 只表示接受中性描述，不授予服务地址、凭据、namespace、group 或 data_id 的访问权限。远端适配器仍须执行自己的访问策略。
+
+字符串支持裸文件路径、`file:path`、`optional:file:path`、`nacos:data_id`、`optional:nacos:data_id`，前后空白裁剪，前缀区分大小写。映射写法必须显式声明布尔 `optional`：
+
+```yaml
+yml:
+  imports:
+    - file: defaults.yml
+      optional: false
+    - nacos: service-config
+      optional: true
+      group: APPLICATION
+      file_extension: toml
+```
+
+映射只能含 `file`、`optional`，或 `nacos`、`optional`、可选的 `group`、`file_extension`；file 与 nacos 必须恰有一个。未知字段、空名称、非字符串材料和内部控制字符拒绝，optional 只允许明确缺失，不能放宽权限、格式、编码、容量或已取得内容的校验。
+
+文件声明在拼接前必须已是规范相对路径，不自动 Clean、展开 shell、执行命令或读环境。冒号协议和不支持的格式即使 optional 也拒绝；只有文件名允许 `*`、`?`，规则与 FilePattern 一致。yaml/yml/json/toml 扩展名忽略大小写，无扩展名默认 YAML；单独的前导点是隐藏文件名的一部分。远端 `file_extension` 也只允许上述格式；未声明时 Entry.Format 返回空值，由适配器决定，解析器不从 data_id 猜测。Remote 显式提供裁剪后的 data_id、group 和保留大小写的扩展名，未指定 group 或扩展名返回空串。
+
+Parse 只读取 yml.imports，不遍历其它业务字段、不执行表达式。缺少 yml 或 imports 为成功空计划；存在的 yml 必须是非 nil `map[string]any`，imports 必须是非 nil `[]any`，空切片合法。输入调用期间不可修改。若导入名称依赖配置或环境，应先用 ResolveSelected 或 ResolveSelectedOverlaid 求值 yml 及其依赖，再显式交给 Parse。正文中的权限或预算字段不能改变构造策略。
+
+| 容量 | 默认值 | 计费范围 |
+| --- | --- | --- |
+| Declarations | 128 | 全部声明，包括可选项与重复项 |
+| Patterns | 64 | 含通配符的文件声明 |
+| TextBytes | 512KiB | 所有原始字符串值，包括前缀和裁剪前空白；固定字段名不计入 |
+| PathBytes | 512KiB | 拼接基目录后的全部逻辑文件模式 |
+| Pattern | PatternOptions 默认值 | 冻结到每个文件模式，后续每次匹配独立计费 |
+
+各零值独立采用默认，负值拒绝；每个原始字符串值和最终文件模式最多4096字节。声明数在分配条目前检查，原始文本在裁剪/复制前检查，完整路径在拼接前检查。Report 提供对应四项累计成本，不能当作文件内容、目录枚举或远端读取成本。失败不交付已完成前缀；声明错误通过 ConfigError.Path 显式提供固定的 yml.imports 索引，普通错误和日志不包含材料。
+
+Entries 返回独立切片，Entry 的模式不可变。声明不去重、不全局排序；各通配组应在原声明位置按 FilePattern 自然排序展开，真实文件身份去重由实际读取层完成。重复声明不能借语法解析成功绕过读取时的身份约束。计划与条目的默认格式化不展开材料，解析器有固定有限的拒绝、恢复和完整完成事件；取消、panic/Goexit 及同步日志等待均保留当前调用责任。
+
+本入口不访问文件或网络，不验证导入正文、不递归导入、不自动合并来源，也不创建 watch。宿主可显式将文件条目的 Pattern 交给 DirectorySource，将命中路径、Format 和 Optional 交给 FileBatchLoader，并同时复验目录集合与文件证据；这一步的跨声明总预算、导入正文控制段约束和最终发布裁决仍须由完整装配流程负责。
 
 ## 有序文档合并
 
@@ -605,6 +669,6 @@ StorageBytes 在反射分配前累计根类型、指针目标、切片元素、�
 
 ## 范围
 
-本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控文件与目录读取、冻结文件批次与 profile、名称快照匹配与自然排序、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。imports、watch、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
+本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控文件与目录读取、冻结文件批次与 profile、名称快照匹配与自然排序、严格 imports 声明计划、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。imports 自动装配、watch、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
 
 表达式的查找、转义和标量合同采用严格模型。Go 的根映射限制、原生数值范围、错误类别及全树语法/路径预算独立定义，不能据组件名称推导其它语言的全部配置运行时已经可用。组件不自行初始化或关闭全局日志，也不持有运行时连接和应用发布权。

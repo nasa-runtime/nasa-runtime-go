@@ -44,6 +44,19 @@ func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[HandlerKey
 	}
 	// 填充零值默认(BatchSize/PollTimeoutMs/InflightMax/MaxRedeliver/LockPrefix/Namespace 等)。
 	rc := cfg.withDefaults()
+	if cfg.BatchSize < 0 || cfg.InflightMax < 0 || rc.BatchSize > 65536 || rc.InflightMax > 65536 || rc.Count > 65536 {
+		return nil, errConfig("partition 分区数、批次或在途配置超出支持范围")
+	}
+	shared := rc.SourceBudget
+	if shared == nil {
+		shared, err = NewSourceBudget(DefaultSourceLimits())
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := shared.validateBatch(rc.BatchSize); err != nil {
+		return nil, err
+	}
 
 	for _, value := range []uint64{
 		rc.PollTimeoutMs,
@@ -70,16 +83,17 @@ func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[HandlerKey
 	nodeID := "node-" + randToken()
 
 	c := &PollCoordinator{
-		client:    client,
-		lock:      NewRedisLock(client, resolved.LockPrefix),
-		layout:    layout,
-		count:     count,
-		cfg:       resolved,
-		nodeID:    nodeID,
-		eventCh:   make(chan event, int(count)*2+16),
-		budget:    semaphore.NewWeighted(int64(resolved.InflightMax)),
-		handlers:  h,
-		ownerCtxs: make(map[uint32]ownerCtx),
+		client:       client,
+		lock:         NewRedisLock(client, resolved.LockPrefix),
+		layout:       layout,
+		count:        count,
+		cfg:          resolved,
+		nodeID:       nodeID,
+		eventCh:      make(chan event, int(count)*2+16),
+		budget:       semaphore.NewWeighted(int64(resolved.InflightMax)),
+		sourceBudget: *shared,
+		handlers:     h,
+		ownerCtxs:    make(map[uint32]ownerCtx),
 	}
 	return c, nil
 }

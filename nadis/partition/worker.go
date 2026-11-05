@@ -36,6 +36,7 @@ func (c *PollCoordinator) workerLoop(ctx context.Context, p uint32, holder strin
 				if batch.releasePermit != nil {
 					batch.releasePermit()
 				}
+				batch.reservation.release()
 			default:
 				return
 			}
@@ -53,8 +54,10 @@ func (c *PollCoordinator) workerLoop(ctx context.Context, p uint32, holder strin
 				return // mailbox 关闭:状态机正常收尾。
 			}
 			// 处理单批(permit 在 processBatch 内 defer 归还,确保任何出口都还预算)。
+			completion := batch.reservation.retain()
 			outcome, ids := c.processBatch(ctx, p, lockFull, holder, stamp, batch)
 			if ctx.Err() != nil {
+				completion.release()
 				// 批处理过程中被取消:不发终态事件(coordinator 可能已 drain),消息留 PEL。
 				return
 			}
@@ -62,16 +65,18 @@ func (c *PollCoordinator) workerLoop(ctx context.Context, p uint32, holder strin
 			// 停机阶段② drain 期间 coordinator 仍读 eventCh 等 WorkFinished，worker 必须能送达终态
 			// （若兜底 bgCtx.Done，则阶段① bgCancel 后 worker 即便跑完批次也送不出 → drain 空等到 deadline）。
 			ev := event{
-				kind:       evWorkFinished,
-				p:          p,
-				holder:     holder,
-				generation: batch.generation,
-				outcome:    outcome,
-				ids:        ids,
+				kind:        evWorkFinished,
+				p:           p,
+				holder:      holder,
+				generation:  batch.generation,
+				outcome:     outcome,
+				ids:         ids,
+				reservation: completion,
 			}
 			select {
 			case c.eventCh <- ev:
 			case <-ctx.Done():
+				completion.release()
 				return
 			}
 		}
@@ -89,6 +94,7 @@ func (c *PollCoordinator) workerLoop(ctx context.Context, p uint32, holder strin
 //
 // 返回: 批次终态及仍需业务重投的消息 ID；失去所有权时不发起 ACK。
 func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, holder string, stamp *fencingStamp, batch workBatch) (outcome workOutcomeKind, failedIDs []string) {
+	defer batch.reservation.release()
 	// permit 兜底归还:无论成功/失败/panic,本批占用的全局预算都必须还回(对应 Rust 的 batch drop)。
 	if batch.releasePermit != nil {
 		defer batch.releasePermit()
@@ -410,6 +416,8 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 	if !ok || s.state != stateRetryBackoff {
 		return // 迟到/换态:直接归还 permit。
 	}
+	active := s.reservation.retain()
+	defer active.release()
 	ids := append([]string(nil), s.retryIDs...)
 	if len(ids) == 0 {
 		s.retryAttempt = 0
@@ -425,6 +433,11 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 	// ── 意图落盘(ensurePending 顺带取回 PEL 真实 delivery count = desired-1)──
 	intents, err := ensurePending(ctx, c.client, c.layout, p, opID, ids)
 	if err != nil {
+		if err == errSourceResponseCapacity {
+			// 超量持久意图不能被解析成更大重投批次；保留远端材料并关闭本分区继续准入。
+			protectSlot(s)
+			return
+		}
 		// 落盘失败:延后 500ms 重试(保留全部 ids)。
 		s.state = stateRetryBackoff
 		s.until = time.Now().Add(500 * time.Millisecond)
@@ -491,6 +504,7 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 			_ = finish(ctx, c.client, c.layout, p, opID)
 			s.retryAttempt = 0
 			s.state = stateParked
+			releaseSlot(s)
 			// parkID 由 takeover/管理路径再读,这里仅记状态(handlePoison 已写 marker/index)。
 			if pk, perr := parkedID(ctx, c.client, c.layout, p); perr == nil && pk != nil {
 				s.parkID = *pk
@@ -516,8 +530,13 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 
 	// ── retry-op CAS 执行(仅 retryable 子集;owner-fenced;无 fenceMeta = JavaV1)──
 	fence := c.retryFence(s, p)
-	outcomes, eerr := execute(ctx, c.client, c.layout, p, c.nodeID, retryable, fence)
+	outcomes, eerr := execute(ctx, c.client, c.layout, p, c.nodeID, retryable, fence, c.sourceBudget.state.snapshot.Limits.MaxRecordBytes)
 	if eerr != nil {
+		if eerr == errSourceResponseCapacity {
+			// 重投已认领的记录继续留在 PEL，超大正文必须由宿主调整合同后重新接管。
+			protectSlot(s)
+			return
+		}
 		// CAS 执行失败(网络):保留 ids 下轮重放(marker 仍 Pending,ensurePending 的 ID 集比对自洽)。
 		s.state = stateRetryBackoff
 		s.until = time.Now().Add(500 * time.Millisecond)
@@ -551,6 +570,11 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 		s.until = time.Now().Add(time.Second)
 		return
 	}
+	if !c.recordsWithinBudget(records) {
+		// 正文超量不等于毒消息，也不证明业务已执行；保留本批 PEL 和意图，不确认任何后缀。
+		protectSlot(s)
+		return
+	}
 
 	// 收宗:删 marker(失败由 TTL 兜底)。
 	_ = finish(ctx, c.client, c.layout, p, opID)
@@ -573,11 +597,13 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 		generation:    s.generation,
 		records:       records,
 		releasePermit: release,
+		reservation:   s.reservation.retain(),
 	}
 	select {
 	case s.workCh <- batch:
 		handedOff = true // permit 已随 batch 移交,defer 不再归还(由 worker processBatch 归还)。
 	default:
+		batch.reservation.release()
 		// mailbox 未接受批次时消息仍在 PEL，保留重投责任并由 defer 归还额度。
 		retryIDs := make([]string, 0, len(records))
 		for _, r := range records {

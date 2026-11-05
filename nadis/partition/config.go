@@ -62,12 +62,14 @@ type PartitionCfg struct {
 	Groups map[string]GroupCfg
 
 	// ── 运行参数（对照 Rust StreamCfg + PartitionCfg）──
-	// BatchSize XREADGROUP COUNT（默认 100）。
+	// BatchSize 每分区读取及历史恢复的记录上限（默认 100，最大 65536）。
 	BatchSize int
 	// PollTimeoutMs 空轮冷流再 poll 间隔（NOBLOCK 语义，非 BLOCK 参数；默认 200）。
 	PollTimeoutMs uint64
-	// InflightMax 全局批次预算（背压深度；默认 = Count）。
+	// InflightMax 本消费组正在读取或执行的批次额度（默认 = Count，最大 65536）。
 	InflightMax int
+	// SourceBudget 显式共享的源级责任容量；nil 时本 coordinator 使用独立默认预算。
+	SourceBudget *SourceBudget
 	// RebalanceMs 再平衡/心跳周期（默认 10000）。
 	RebalanceMs uint64
 	// MinIdleMs orphan sweep 的 min-idle 阈值（默认 30000）。
@@ -80,7 +82,7 @@ type PartitionCfg struct {
 	MaxRedeliver uint32
 	// Poison 毒消息策略（默认 PoisonPark）。
 	Poison PoisonPolicy
-	// Profile 兼容 profile（默认 ProfileRustV2）。
+	// Profile 兼容 profile；零值为 ProfileJavaV1，强 fencing 须显式选择 ProfileRustV2。
 	Profile CompatibilityProfile
 
 	// ── stream auto-trim（对照 Rust StreamCfg.auto_trim_rate_ms / data_expire_ms）──
@@ -90,7 +92,9 @@ type PartitionCfg struct {
 	DataExpireMs uint64
 }
 
-// withDefaults 填充零值默认（对照 Rust 各 cfg 的 Default + resolve）。
+// withDefaults 业务作用：将可省略配置解析成运行时固定参数，不在运行中重新读取输入。
+// 参数说明：无。
+// 返回：解析后的配置副本；不验证容量，非法值由构造门禁拒绝。
 func (c PartitionCfg) withDefaults() PartitionCfg {
 	if c.BatchSize <= 0 {
 		c.BatchSize = 100
@@ -133,8 +137,10 @@ func (c PartitionCfg) withDefaults() PartitionCfg {
 	return c
 }
 
-// resolveGroup 把组级覆盖合并到父级 resolved 配置（对照 Rust resolved_partition/resolved_stream）。
-// 默认组传 nil gcfg；隔离组传其 GroupCfg。返回该组的 resolved PartitionCfg + 分区数。
+// resolveGroup 业务作用：将组级覆盖合并为一个消费组的固定布局及运行参数。
+// 参数说明：
+// - gcfg：隔离组覆盖，nil 表示默认组。
+// 返回：去除嵌套 Groups 后的配置与物理分区数；不创建跨组运行时。
 func (c PartitionCfg) resolveGroup(gcfg *GroupCfg) (PartitionCfg, uint32) {
 	rc := c
 	rc.Groups = nil // 子组运行时不再读 groups
@@ -165,18 +171,25 @@ type KeyLayout struct {
 	Profile CompatibilityProfile
 }
 
-// Stream 分区 stream：`{prefix}:{p}`（不含 profile：跨 profile 单 owner 信任根）。
+// Stream 业务作用：确定不同 profile 共同竞争的物理分区 Stream。
+// 参数说明：
+// - p：物理分区号。
+// 返回：组前缀与分区号组成的精确键，不包含 profile。
 func (l KeyLayout) Stream(p uint32) string {
 	return l.Prefix + ":" + itoa(uint64(p))
 }
 
-// LockBusinessKey 分区锁的业务 key：`{prefix}:lock:{p}`（传给锁层后再叠 LockPrefix）。
+// LockBusinessKey 业务作用：为同一物理分区提供跨 profile 的单 owner 锁身份。
+// 参数说明：
+// - p：物理分区号。
+// 返回：尚未叠加 LockPrefix 的业务锁键。
 func (l KeyLayout) LockBusinessKey(p uint32) string {
 	return l.Prefix + ":lock:" + itoa(uint64(p))
 }
 
-// Nodes 活节点 ZSET：RustV2=`{prefix}:nodes:v2`（Redis TIME 时基，独立心跳域）；
-// JavaV1=`{prefix}:nodes`（墙钟时基，与 Java 节点互通）。跨时基物理隔离防误驱逐。
+// Nodes 业务作用：隔离 Redis TIME 与墙钟两种成员心跳域，避免跨时基驱逐节点。
+// 参数说明：无。
+// 返回：RustV2 使用 nodes:v2 后缀，JavaV1 使用 nodes 后缀。
 func (l KeyLayout) Nodes() string {
 	if l.Profile == ProfileRustV2 {
 		return l.Prefix + ":nodes:v2"
@@ -184,34 +197,60 @@ func (l KeyLayout) Nodes() string {
 	return l.Prefix + ":nodes"
 }
 
-// Wake 再平衡唤醒 Pub/Sub 通道：`{prefix}:wake`。
-func (l KeyLayout) Wake() string { return l.Prefix + ":wake" }
+// Wake 业务作用：定位消费组的再平衡唤醒通知通道。
+// 参数说明：无。
+// 返回：组前缀对应的 wake 通道，不提供持久消息责任。
+func (l KeyLayout) Wake() string {
+	return l.Prefix + ":wake"
+}
 
-// Group consumer group 名 = prefix（组名与 stream 前缀同名，全节点共用）。
-func (l KeyLayout) Group() string { return l.Prefix }
+// Group 业务作用：统一同组节点在 Redis 中使用的 consumer group 身份。
+// 参数说明：无。
+// 返回：与物理 Stream 前缀相同的组名。
+func (l KeyLayout) Group() string {
+	return l.Prefix
+}
 
-// lockFullKey 分区锁完整 Redis key（= LockPrefix + 业务 key；fenced Lua 的 hexists 用）。
+// lockFullKey 业务作用：绑定锁持有证明和 fenced Lua 到同一个物理锁键。
+// 参数说明：
+// - lockPrefix：来源冻结的锁前缀。
+// - l：消费组布局。
+// - p：物理分区号。
+// 返回：包含锁前缀的完整 Redis key。
 func lockFullKey(lockPrefix string, l KeyLayout, p uint32) string {
 	return lockPrefix + l.LockBusinessKey(p)
 }
 
-// buildGroupLayout 为一个组（默认/隔离）构造 KeyLayout：cluster 下包成 `{base}` hash-tag，
-// 使本组全部 key 同 slot（避多键 Lua CROSSSLOT）；单机 prefix 不变（对照 Rust build_group_layout）。
+// buildGroupLayout 业务作用：为 Cluster 的同组多键 Lua 固定共同 hash tag。
+// 参数说明：
+// - client：决定是否使用 Cluster 布局的来源。
+// - base：已验证的组名。
+// - profile：成员心跳兼容模式。
+// 返回：Cluster 包装组名为 hash tag，其它来源保留原组名。
 func buildGroupLayout(client redis.UniversalClient, base string, profile CompatibilityProfile) KeyLayout {
 	prefix := base
 	if isCluster(client) {
 		prefix = "{" + base + "}"
 	}
-	return KeyLayout{Prefix: prefix, Profile: profile}
+	return KeyLayout{
+		Prefix:  prefix,
+		Profile: profile,
+	}
 }
 
-// isCluster 判断底层是否集群 client（cluster 下才需 hash-tag relayout）。
+// isCluster 业务作用：根据实际客户端类型选择 Cluster 多键布局。
+// 参数说明：
+// - client：宿主注入的来源。
+// 返回：实际类型为 ClusterClient 时为 true；包装者须保持该布局能力可见。
 func isCluster(client redis.UniversalClient) bool {
 	_, ok := client.(*redis.ClusterClient)
 	return ok
 }
 
-// itoa 无 fmt 的 uint64 十进制（热路径 key 拼接用）。
+// itoa 业务作用：为持久键和协议身份提供无前导零的无符号十进制表示。
+// 参数说明：
+// - v：待编码的协议数值。
+// 返回：精确十进制字符串，不经过浮点转换。
 func itoa(v uint64) string {
 	if v == 0 {
 		return "0"
@@ -230,8 +269,10 @@ func itoa(v uint64) string {
 // Java 兼容哈希路由（KeyLayoutV1；混跑/读 Java 数据的前提，对照 Rust mod.rs §一）
 // ─────────────────────────────────────────────────────────────────────────
 
-// javaStringHash 逐位复刻 Java String.hashCode()：按 UTF-16 code unit 计算，
-// h = s[0]*31^(n-1)+...+s[n-1]，wrapping 对齐 Java int 溢出。权威向量："abc" → 96354。
+// javaStringHash 业务作用：保持 UTF-16 字符串路由与已有 Java 物理分区一致。
+// 参数说明：
+// - s：业务路由键原文。
+// 返回：按 UTF-16 code unit 和 int32 环绕语义计算的 String.hashCode 值。
 func javaStringHash(s string) int32 {
 	var h int32
 	for _, r := range []rune(s) {
@@ -249,12 +290,19 @@ func javaStringHash(s string) int32 {
 	return h
 }
 
-// javaLongHash 逐位复刻 Java Long.hashCode()：(int)(v ^ (v >>> 32))（>>> 无符号右移）。
+// javaLongHash 业务作用：保持整数业务键与已有 Java 分区身份一致。
+// 参数说明：
+// - v：有符号 64 位业务身份。
+// 返回：按无符号右移计算的 Long.hashCode 值。
 func javaLongHash(v int64) int32 {
 	return int32(v ^ int64(uint64(v)>>32))
 }
 
-// routeStr 路由：(hash & Integer.MAX_VALUE) % count（屏蔽符号位；对照 Rust route_str）。
+// routeStr 业务作用：按共享字符串哈希定位固定物理分区。
+// 参数说明：
+// - key：业务路由键。
+// - count：物理分区总数。
+// 返回：合法分区号；零分区返回零，但构造门禁不允许该配置启动。
 func routeStr(key string, count uint32) uint32 {
 	if count == 0 {
 		return 0
@@ -262,7 +310,11 @@ func routeStr(key string, count uint32) uint32 {
 	return uint32(javaStringHash(key)&0x7FFF_FFFF) % count
 }
 
-// routeI64 i64 路由 key（uid/orderId 等数字标识，免 to_string）。
+// routeI64 业务作用：按共享整数哈希定位固定物理分区，不经字符串编码改变路由。
+// 参数说明：
+// - key：整数业务身份。
+// - count：物理分区总数。
+// 返回：合法分区号；零分区返回零，实际构造必须拒绝零分区。
 func routeI64(key int64, count uint32) uint32 {
 	if count == 0 {
 		return 0
@@ -270,7 +322,10 @@ func routeI64(key int64, count uint32) uint32 {
 	return uint32(javaLongHash(key)&0x7FFF_FFFF) % count
 }
 
-// validateGroupName 校验隔离组逻辑名（对照 Rust prepare 的校验）。
+// validateGroupName 业务作用：防止隔离组逻辑名破坏预定的 Cluster hash tag 布局。
+// 参数说明：
+// - logical：待验证的逻辑组名。
+// 返回：非空且不含花括号时成功；否则返回配置错误。
 func validateGroupName(logical string) error {
 	if strings.TrimSpace(logical) == "" || strings.ContainsAny(logical, "{}") {
 		return errConfig("partition.groups 逻辑名(%q)非法：不能为空且不得含 `{`/`}`", logical)
@@ -278,7 +333,10 @@ func validateGroupName(logical string) error {
 	return nil
 }
 
-// validateDefaultGroup 校验默认组名（cluster 下作 hash-tag，不得含 `{`/`}`/`:`）。
+// validateDefaultGroup 业务作用：拒绝会混淆分区路径或 Cluster hash tag 的默认组名。
+// 参数说明：
+// - g：默认组的精确原文身份。
+// 返回：非空且无花括号和冒号时成功，否则返回配置错误。
 func validateDefaultGroup(g string) error {
 	if g == "" || strings.ContainsAny(g, "{}:") {
 		return errConfig("partition.default_group(%q)非法：不能为空且不得含 `{`/`}`/`:`", g)

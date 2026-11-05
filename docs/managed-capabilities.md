@@ -12,7 +12,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 请求/容量预算 | nabudget | 同一调用链不延长期限，真实工作结束才 Release |
 | 命名事务 | natx.NewSource | Prepare Ping，Close 等事务/通知，最后宿主关闭 sql.DB |
 | Saga client | NewHTTPClient | 独立调用预算、容量与 Close；远端事实仍由协调服务管理 |
-| 分区消费 | NewWithHandlers、PollCoordinator | 冻结有限路由、拒绝空消费计划；启动/持续排干、锁释放后才关闭宿主客户端 |
+| 分区消费 | NewWithHandlers、PollCoordinator、SourceBudget | 冻结有限路由、拒绝空计划；共享最坏记录/正文/确认预留，历史工作真实退出才归还；锁释放后关闭宿主客户端 |
 | 分组缓存 | NewManagedGroupedCache | 启动 field TTL 探测、执行/等待容量；StopAdmission 后 Wait，最后撤下借用依赖 |
 | 纯本地缓存 | NewLocalCache、RegisterLocalScene | 固定类型/TTL，共享场景/存储/调用/回源预算；等待 loader、编码、解码与底层存储真实关闭 |
 | 失效发布 | NewInvalidationPublisher | 队列与发送共同计数量/字节；停止后处理原票据，Wait 成功才撤下客户端 |

@@ -97,21 +97,29 @@ func (c *PollCoordinator) sweepLoop(ctx context.Context) {
 			if !c.sweepTicketValid(ti) {
 				continue
 			}
+			reservation := c.sourceBudget.reserve(c.cfgBatch())
+			if reservation == nil {
+				continue
+			}
 			ids := c.sweepPartition(ctx, ti, c.cfg.MinIdleMs)
 			// 回灌前再确认本节点仍持有（缩窄 XAUTOCLAIM 后→回灌前的窗口；generation 仍由 coordinator 二次校验）。
 			if len(ids) > 0 && c.sweepTicketValid(ti) {
 				select {
 				case c.eventCh <- event{
-					kind:       evOrphansClaimed,
-					p:          ti.p,
-					holder:     ti.holder,
-					generation: ti.generation,
-					ids:        ids,
+					kind:        evOrphansClaimed,
+					p:           ti.p,
+					holder:      ti.holder,
+					generation:  ti.generation,
+					ids:         ids,
+					reservation: reservation,
 				}:
+					reservation = nil
 				case <-ctx.Done():
+					reservation.release()
 					return
 				}
 			}
+			reservation.release()
 		}
 	}
 }

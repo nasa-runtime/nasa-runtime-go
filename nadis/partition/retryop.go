@@ -30,13 +30,23 @@ import (
 // retryopMarkerTTL retry-op marker TTL（防 finish 失败/crash 留孤儿 marker）。
 const retryopMarkerTTL = 600 * time.Second
 
-// retryopMarkerKey retry-op marker key（按 operation_id 键控）。
+// retryopMarkerKey 业务作用：为一个重投意图定位独立的持久状态，避免同分区操作互相覆盖。
+// 参数说明：
+// - l：消费组布局。
+// - p：物理分区。
+// - opID：稳定重投操作身份。
+// 返回：该操作的完整 marker 键。
 func retryopMarkerKey(l KeyLayout, p uint32, opID string) string {
 	return l.Prefix + ":retryop:" + itoa(uint64(p)) + ":" + opID
 }
 
-// retryOperationID 计算 operation_id：对(排序后的 target ids + group + consumer + claim_term)做 FNV-1a64。
-// 同一批重试稳定（重放找回同 marker）；跨 dispatch 周期（claim_term 变）新建。复用父包 Fnv1a64Hex。
+// retryOperationID 业务作用：让同一批重投沿用持久意图，不重复抬高期望投递次数。
+// 参数说明：
+// - l：消费组布局。
+// - consumer：本节点消费者身份。
+// - claimTerm：本地批次代际。
+// - ids：目标消息 ID 集合。
+// 返回：按共享排序与 FNV-1a64 合同派生的稳定身份；不修改输入切片。
 func retryOperationID(l KeyLayout, consumer string, claimTerm uint64, ids []string) string {
 	sorted := append([]string(nil), ids...)
 	sort.Strings(sorted)
@@ -140,6 +150,9 @@ type retryFenceArgs struct {
 	counter  uint64
 }
 
+// hasFence 业务作用：向共享 CAS Lua 明确是否必须核验强 fencing 字段。
+// 参数说明：无。
+// 返回：存在 fence key 返回协议值 1，否则返回 0；owner 锁校验始终保留。
 func (f *retryFenceArgs) hasFence() string {
 	if f.fenceKey == "" {
 		return "0"
@@ -147,7 +160,15 @@ func (f *retryFenceArgs) hasFence() string {
 	return "1"
 }
 
-// ensurePending 确保 Pending 意图已持久化（按 op_id 键控，对照 Rust ensure_pending）。
+// ensurePending 业务作用：在改动 PEL 投递次数前持久化期望值，重放只使用原有意图。
+// 参数说明：
+// - ctx：本轮意图操作期限。
+// - client：冻结的 Redis 来源。
+// - l：消费组布局。
+// - p：物理分区。
+// - opID：稳定操作身份。
+// - ids：已取得容量的精确消息 ID 集合。
+// 返回：成功返回有界、身份匹配的意图；超量、重复、碰撞、损坏或 I/O 失败均拒绝继续。
 func ensurePending(ctx context.Context, client redis.UniversalClient, l KeyLayout, p uint32, opID string, ids []string) ([]retryIntent, error) {
 	// 显式拒绝请求中的重复 ID（绝不静默去重）。
 	uniq := make(map[string]bool, len(ids))
@@ -169,9 +190,16 @@ func ensurePending(ctx context.Context, client redis.UniversalClient, l KeyLayou
 		}
 		var old []retryIntent
 		if jsonPtr != nil {
+			// marker 由有限目标列表生成，超量持久正文不能在恢复时扩张成无界本地责任。
+			if len(*jsonPtr) > 128*len(ids)+2 {
+				return nil, errSourceResponseCapacity
+			}
 			if uerr := json.Unmarshal([]byte(*jsonPtr), &old); uerr != nil {
 				return nil, errCodec("retryop ids 解析失败: %v", uerr)
 			}
+		}
+		if len(old) > len(ids) {
+			return nil, errSourceResponseCapacity
 		}
 		// 防 op_id 碰撞：marker ids 集合必须与本次请求一致，否则 fail-closed。
 		markerSet := make(map[string]bool, len(old))
@@ -182,7 +210,7 @@ func ensurePending(ctx context.Context, client redis.UniversalClient, l KeyLayou
 		for _, id := range ids {
 			reqSet[id] = true
 		}
-		if mapEq(markerSet, reqSet) {
+		if len(markerSet) == len(old) && mapEq(markerSet, reqSet) {
 			return old, nil // 重放：沿用已落盘 desired
 		}
 		return nil, errProtocol("retry-op op_id 碰撞(marker ids 与请求不一致)，op_id=%s", opID)
@@ -196,7 +224,10 @@ func ensurePending(ctx context.Context, client redis.UniversalClient, l KeyLayou
 			return nil, cerr
 		}
 		if cnt != nil {
-			intents = append(intents, retryIntent{ID: id, Desired: *cnt + 1})
+			intents = append(intents, retryIntent{
+				ID:      id,
+				Desired: *cnt + 1,
+			})
 		}
 	}
 	if len(intents) == 0 {
@@ -209,8 +240,18 @@ func ensurePending(ctx context.Context, client redis.UniversalClient, l KeyLayou
 	return intents, nil
 }
 
-// execute 逐 ID 执行 CAS 归约（可重放；owner-fenced）。对照 Rust retryop::execute。
-func execute(ctx context.Context, client redis.UniversalClient, l KeyLayout, p uint32, consumer string, intents []retryIntent, fence *retryFenceArgs) ([]retryOutcome, error) {
+// execute 业务作用：逐条推进受 owner 保护的重投 CAS，在正文超量时停止余下读取并保留持久意图。
+// 参数说明：
+// - ctx：本轮重投的取消信号。
+// - client：已冻结的 Redis 来源。
+// - l：消费组物理布局。
+// - p：当前任期分区。
+// - consumer：接收本次重投的消费者。
+// - intents：已登记的精确 ID 和期望投递次数。
+// - fence：原始 owner 与可选强 fencing 凭据。
+// - maxRecordBytes：复制正文前执行的单条线格式上限。
+// 返回：成功返回逐 ID 结果；网络失败或正文超量返回错误，已发生的 CAS 不回滚、不推断业务成功。
+func execute(ctx context.Context, client redis.UniversalClient, l KeyLayout, p uint32, consumer string, intents []retryIntent, fence *retryFenceArgs, maxRecordBytes int) ([]retryOutcome, error) {
 	stream := l.Stream(p)
 	out := make([]retryOutcome, 0, len(intents))
 	for _, it := range intents {
@@ -222,12 +263,26 @@ func execute(ctx context.Context, client redis.UniversalClient, l KeyLayout, p u
 		if err != nil {
 			return nil, wrapRedis(err, "retry CAS eval 失败")
 		}
+		if fields, ok := res.([]interface{}); ok && len(fields) >= 2 {
+			tag := asString(fields[0])
+			if (tag == "CLAIMED" || tag == "HAVE") && !wireBodyFits(fields[len(fields)-1], maxRecordBytes) {
+				// 服务端可能已完成本条认领，但超量正文不能复制或进入业务，也不能继续累积后缀。
+				return nil, errSourceResponseCapacity
+			}
+		}
 		out = append(out, parseRetryOutcome(it.ID, res))
 	}
 	return out, nil
 }
 
-// actualCount 读单 ID 在本组 PEL 的真实 delivery count（None = 已不在 PEL）。
+// actualCount 业务作用：读取真实投递次数作为重投 CAS 与毒消息决策的持久证据。
+// 参数说明：
+// - ctx：查询期限。
+// - client：Redis 来源。
+// - l：消费组布局。
+// - p：物理分区。
+// - id：精确消息 ID。
+// 返回：存在时返回计数，不在 PEL 返回 nil；响应非法或查询失败返回错误。
 func actualCount(ctx context.Context, client redis.UniversalClient, l KeyLayout, p uint32, id string) (*uint64, error) {
 	res, err := client.XPendingExt(ctx, &redis.XPendingExtArgs{
 		Stream: l.Stream(p),
@@ -251,7 +306,14 @@ func actualCount(ctx context.Context, client redis.UniversalClient, l KeyLayout,
 	return &c, nil
 }
 
-// finish 收宗：删除该 op_id 的 marker（删除失败由 TTL 兜底）。
+// finish 业务作用：在重投操作已完成后清除其独立持久意图。
+// 参数说明：
+// - ctx：清理期限。
+// - client：Redis 来源。
+// - l：消费组布局。
+// - p：物理分区。
+// - opID：已完成的操作身份。
+// 返回：删除成功返回 nil；失败返回错误，残留 marker 仍受原 TTL 约束。
 func finish(ctx context.Context, client redis.UniversalClient, l KeyLayout, p uint32, opID string) error {
 	if err := client.Del(ctx, retryopMarkerKey(l, p, opID)).Err(); err != nil {
 		return wrapRedis(err, "finish 删 retry-op marker 失败")
@@ -259,38 +321,75 @@ func finish(ctx context.Context, client redis.UniversalClient, l KeyLayout, p ui
 	return nil
 }
 
-// parseRetryOutcome 解析 Lua 返回：["TAG"(, payload)]。
+// parseRetryOutcome 业务作用：把共享 CAS 回执转换为可决定继续、停止或恢复的明确结果。
+// 参数说明：
+// - id：本次请求的原始消息 ID。
+// - v：已完成正文容量检查的 Lua 回执。
+// 返回：合法标签返回对应状态；缺字段、未知标签或无正文的执行回执归为损坏，不推断成功。
 func parseRetryOutcome(id string, v interface{}) retryOutcome {
 	arr, ok := v.([]interface{})
 	if !ok || len(arr) == 0 {
-		return retryOutcome{id: id, kind: retryCorrupt}
+		return retryOutcome{
+			id:   id,
+			kind: retryCorrupt,
+		}
 	}
 	tag := asString(arr[0])
 	switch tag {
 	case "CLAIMED", "HAVE":
 		if len(arr) < 2 {
-			return retryOutcome{id: id, kind: retryCorrupt} // 缺 payload = 协议损坏
+			return retryOutcome{
+				id:   id,
+				kind: retryCorrupt,
+			} // 缺 payload = 协议损坏
 		}
 		pl := asBytes(arr[len(arr)-1])
 		if pl == nil {
-			return retryOutcome{id: id, kind: retryCorrupt}
+			return retryOutcome{
+				id:   id,
+				kind: retryCorrupt,
+			}
 		}
 		if tag == "CLAIMED" {
-			return retryOutcome{id: id, kind: retryClaimed, payload: pl}
+			return retryOutcome{
+				id:      id,
+				kind:    retryClaimed,
+				payload: pl,
+			}
 		}
-		return retryOutcome{id: id, kind: retryHave, payload: pl}
+		return retryOutcome{
+			id:      id,
+			kind:    retryHave,
+			payload: pl,
+		}
 	case "RESOLVED":
-		return retryOutcome{id: id, kind: retryResolved}
+		return retryOutcome{
+			id:   id,
+			kind: retryResolved,
+		}
 	case "OWNER":
-		return retryOutcome{id: id, kind: retryOwnershipChanged}
+		return retryOutcome{
+			id:   id,
+			kind: retryOwnershipChanged,
+		}
 	case "SUPERSEDED":
-		return retryOutcome{id: id, kind: retrySuperseded}
+		return retryOutcome{
+			id:   id,
+			kind: retrySuperseded,
+		}
 	default:
-		return retryOutcome{id: id, kind: retryCorrupt}
+		return retryOutcome{
+			id:   id,
+			kind: retryCorrupt,
+		}
 	}
 }
 
-// mapEq 两 string-set 是否相等。
+// mapEq 业务作用：核对持久意图是否仍属于完全相同的目标集合。
+// 参数说明：
+// - a：已登记目标集合。
+// - b：本次请求目标集合。
+// 返回：键集合精确相同返回 true，不进行归一化或子集放宽。
 func mapEq(a, b map[string]bool) bool {
 	if len(a) != len(b) {
 		return false

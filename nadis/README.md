@@ -35,4 +35,4 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 ## 能力边界
 
-当前没有 Rust 的 RedisJob、普通 Stream/Proxy 应用目录或来源级总字节预算。组件名称一致不代表任意 Redis 布局都可互换；跨语言部署固定 profile、键、字段、槽与编码。
+分区消费通过同一个 `SourceBudget` 共享记录、正文估算与确认预留，实际工作退出才归还；超量响应保护并保留 PEL。它不覆盖驱动输入、发布/管理调用或其它 Redis 组件，也不是 RSS 硬限。当前没有 Rust 的 RedisJob 或普通 Stream/Proxy 应用目录。组件名称一致不代表任意 Redis 布局都可互换；跨语言部署固定 profile、键、字段、槽与编码。

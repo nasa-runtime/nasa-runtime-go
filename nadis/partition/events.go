@@ -17,6 +17,7 @@ import (
 //
 // 返回: 无返回值；只推进事件对应的当前状态，迟到事件由各归约器拒绝。
 func (c *PollCoordinator) handleEvent(ctx context.Context, slots map[uint32]*claimSlot, ev event, shutdownAck *chan struct{}) {
+	defer ev.reservation.release()
 	switch ev.kind {
 	case evWorkFinished:
 		c.onWorkFinished(slots, ev)
@@ -68,6 +69,7 @@ func (c *PollCoordinator) onWorkFinished(slots map[uint32]*claimSlot, ev event) 
 		s.retryIDs = ev.ids
 		s.until = time.Now().Add(time.Duration(backoff) * time.Millisecond)
 	case outcomeLostOwnership:
+		releaseSlot(s)
 		delete(slots, ev.p)
 		if s.workerCancel != nil {
 			s.workerCancel()
@@ -221,7 +223,9 @@ func (c *PollCoordinator) onRecoveryFinished(slots map[uint32]*claimSlot, ev eve
 	if !ok || !eventMatchesClaim(s, ev) || s.state != stateRecovering || s.generation != ev.generation {
 		return
 	}
+	s.recoveryActive = false
 	if len(ev.ids) == 0 {
+		releaseSlot(s)
 		s.recoveringPEL = false
 		s.retryIDs = nil
 		s.state = stateReady
@@ -250,6 +254,11 @@ func (c *PollCoordinator) onOrphansClaimed(slots map[uint32]*claimSlot, ev event
 		return
 	}
 	if (s.state == stateReady || s.state == stateBackoff) && s.generation == ev.generation {
+		// 扫描事件的预留在归约后仍须覆盖重投等待，不能在收到事件时提前归还。
+		if s.reservation != nil {
+			return
+		}
+		s.reservation = ev.reservation.retain()
 		// 孤立页并不代表全部历史责任，处理完后继续恢复，避免余下 PEL 被新流量越过。
 		s.recoveringPEL = true
 		s.state = stateRetryBackoff
@@ -279,6 +288,7 @@ func (c *PollCoordinator) onReleaseExcess(slots map[uint32]*claimSlot, ev event)
 	released := false
 	for _, p := range victims {
 		s := slots[p]
+		releaseSlot(s)
 		delete(slots, p)
 		if s.workerCancel != nil {
 			s.workerCancel()
@@ -342,6 +352,10 @@ func (c *PollCoordinator) spawnRecovery(slots map[uint32]*claimSlot, p uint32, g
 	if s == nil {
 		return // 防御：分区无 slot（理论不可达——各调用点已确保 slot 存在）；避免下方 nil 解引用 panic
 	}
+	if s.recoveryActive || !c.reserveSlot(s) {
+		return
+	}
+	s.recoveryActive = true
 	s.recoveringPEL = true
 	// 防御：若上一个 recovery 仍在跑（理论不可达——各调用点进入时分区无活跃 recovery），先取消它，
 	// 避免覆写 recoveryCancel 后旧 goroutine 失控游离。
@@ -355,21 +369,26 @@ func (c *PollCoordinator) spawnRecovery(slots map[uint32]*claimSlot, p uint32, g
 	s.recoveryCancel = rcancel
 	s.recoveryDone = done
 	holder := s.guard.Holder()
+	reservation := s.reservation.retain()
 	c.workerWG.Add(1)
 	go func() {
 		defer c.workerWG.Done()
 		defer close(done)
+		defer reservation.release()
 		ids := c.recoverPEL(rctx, p)
 		if rctx.Err() == nil {
+			result := reservation.retain()
 			select {
 			case c.eventCh <- event{
-				kind:       evRecoveryFinished,
-				p:          p,
-				holder:     holder,
-				generation: generation,
-				ids:        ids,
+				kind:        evRecoveryFinished,
+				p:           p,
+				holder:      holder,
+				generation:  generation,
+				ids:         ids,
+				reservation: result,
 			}:
 			case <-rctx.Done(): // 发送途中被取消（drain/让出）→ 放弃回灌
+				result.release()
 			}
 		}
 	}()
@@ -382,7 +401,7 @@ func (c *PollCoordinator) spawnRecovery(slots map[uint32]*claimSlot, p uint32, g
 // - slot：本任期的当前状态。
 // 返回：普通新消息批次恢复可读；历史批次继续收编下一页，停止期间不启动新的恢复任务。
 func (c *PollCoordinator) continueAfterBatch(slots map[uint32]*claimSlot, p uint32, slot *claimSlot) {
-	slot.retryIDs = nil
+	releaseSlot(slot)
 	if slot.recoveringPEL && !c.closing.Load() {
 		// 页面 ACK 或全部已解决只证明本页完成，下一次明确空扫描才允许读取新记录。
 		slot.state = stateRecovering

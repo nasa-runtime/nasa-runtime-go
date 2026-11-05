@@ -73,6 +73,16 @@ func (c *PollCoordinator) finishShutdown(startupDone <-chan struct{}) {
 	c.coordWG.Wait()
 	// slots 删除不等于业务退出；历史任期与被替换的恢复任务也必须在宿主资源关闭前收尾。
 	c.workerWG.Wait()
+	// 所有发送者已退出，归还尚未被 coordinator 归约的结果责任，不能依赖 GC 解除预算。
+	for {
+		select {
+		case ev := <-c.eventCh:
+			ev.reservation.release()
+		default:
+			goto eventsDrained
+		}
+	}
+eventsDrained:
 
 	c.guardMu.Lock()
 	guards := make([]*LockGuard, 0, len(c.guards))

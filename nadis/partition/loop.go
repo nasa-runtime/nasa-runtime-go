@@ -73,7 +73,13 @@ func (c *PollCoordinator) coordinatorLoop(ctx context.Context) {
 		// ── 3. RetryBackoff 到期：先拿 permit，再走 PEL 精确重投 ──
 		now := time.Now()
 		for p, s := range slots {
+			if s.state == stateRecovering && !s.recoveryActive {
+				c.spawnRecovery(slots, p, s.generation)
+			}
 			if s.state == stateRetryBackoff && !s.until.After(now) {
+				if !c.reserveSlot(s) {
+					continue
+				}
 				if !c.tryAcquireBatch() {
 					continue // 拿不到 permit → 保持 RetryBackoff
 				}
@@ -90,8 +96,13 @@ func (c *PollCoordinator) coordinatorLoop(ctx context.Context) {
 				if !c.tryAcquireBatch() {
 					break // 预算耗尽：其余 Ready 保持原状，消息留 Redis（SkipPoll）
 				}
+				if !c.reserveSlot(s) {
+					c.budget.Release(1)
+					continue
+				}
 				polled = append(polled, polledSlot{
-					p: p,
+					p:           p,
+					reservation: s.reservation.retain(),
 					release: func() {
 						c.budget.Release(1)
 					},
@@ -106,7 +117,7 @@ func (c *PollCoordinator) coordinatorLoop(ctx context.Context) {
 		nextDeadline := now.Add(pollTimeout)
 		for _, s := range slots {
 			if s.state == stateBackoff || s.state == stateRetryBackoff {
-				if s.until.Before(nextDeadline) {
+				if s.until.After(now) && s.until.Before(nextDeadline) {
 					nextDeadline = s.until
 				}
 			}
@@ -136,8 +147,9 @@ func (c *PollCoordinator) coordinatorLoop(ctx context.Context) {
 
 // polledSlot 本轮拉取的分区 + 其 permit 归还函数。
 type polledSlot struct {
-	p       uint32
-	release func()
+	p           uint32
+	release     func()
+	reservation *budgetLease
 }
 
 // removeLostSlot 业务作用: 撤下失权分区并取消其 worker 与恢复任务。
@@ -148,6 +160,7 @@ type polledSlot struct {
 //
 // 返回: 无返回值；从当前表移除不删除独立退出责任，条件释放不会影响新 holder。
 func (c *PollCoordinator) removeLostSlot(slots map[uint32]*claimSlot, p uint32, s *claimSlot) {
+	releaseSlot(s)
 	delete(slots, p)
 	if s.workerCancel != nil {
 		s.workerCancel()
@@ -179,6 +192,7 @@ func (c *PollCoordinator) drainAndExit(slots map[uint32]*claimSlot, shutdownAck 
 	}
 	var ps []pending
 	for p, s := range slots {
+		releaseSlot(s)
 		if s.workerCancel != nil {
 			s.workerCancel()
 		}

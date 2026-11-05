@@ -46,8 +46,9 @@ Handler 返回本桶失败 ID；成功部分只执行 ACK 确认，确认未知�
 | 配置 | 当前语义 |
 | --- | --- |
 | `Count`、`DefaultGroup`、`Groups` | 固定分区与逻辑组布局，不自动在线迁移 |
-| `InflightMax` | 批次额度，不是来源级记录或字节总预算 |
+| `InflightMax` | 本消费组读取/执行的批次额度，不替代共享来源预算 |
 | `BatchSize` | 每个分区的新消息读取和 PEL 恢复批次数量上限，不能推导总正文内存上限 |
+| `SourceBudget` | 多个消费组显式共用的批次、记录、正文估算与确认预留；nil 时使用本组独立默认值 |
 | `HandlerTimeoutMs` | 单桶协作期限 |
 | `DrainTimeoutMs` | 每次停机等待上限，不是强杀期限 |
 | `MinIdleMs`、`MaxRedeliver`、`Poison` | 接管空闲阈值、重投上限和隔离/丢弃/死信策略 |
@@ -57,11 +58,36 @@ Handler 返回本桶失败 ID；成功部分只执行 ACK 确认，确认未知�
 
 异步结果同时携带原始 holder 和批次代际，新任期不能接受旧结果。sweep 每页前复验票据，但这不是 XAUTOCLAIM 服务端原子 fencing。分区权威也不自动约束已经发出的 SQL 或 HTTP。
 
+## 共享来源容量
+
+同一 Redis 来源下的多个消费组应把同一个 `NewSourceBudget(limits)` 返回值传入各组的 `PartitionCfg.SourceBudget`。句柄复制共享账本；分别构造多个预算则各自独立，不会根据 Redis 地址或客户端指针自动合并。预算没有连接或后台任务，不关闭宿主 Redis。
+
+```go
+limits := partition.DefaultSourceLimits()
+limits.MaxRecords = 2048
+limits.MaxACKRecords = 2048
+shared, err := partition.NewSourceBudget(limits)
+// 处理 err 后，各组使用同一个 shared。
+cfg.SourceBudget = shared
+```
+
+每次新消息读取、PEL 恢复与孤立扫描前，预留完整 `BatchSize` 的记录、可能成功的 ACK 责任、一个批次和 `4 × BatchSize × MaxRecordBytes` 字节估算。四倍因子覆盖原文与解码字符的保守长度，包括无效 UTF-8 替代字符的扩张；不按当前短消息提前放宽预留。容量不足跳过读取，消息继续留在 Redis，不新增等待队列。业务失败后的退避和重投复用原额度；业务成功后 ACK 尚未收敛也持续占用。
+
+默认上限为 256 个批次、4096 条记录、4096 条确认预留、512 MiB 正文估算和 1 MiB 单条原始 Envelope。所有字段须为正；批次数最多 65536，记录/确认预留最多 1048576，单条最多 64 MiB，正文估算最多 1 TiB。每组构造还校验能容纳一个最坏完整批次。`Count`、`BatchSize`、`InflightMax` 最多 65536，批次和在途参数负数拒绝；零值仍按默认规则解析。
+
+分区状态、实际回调、恢复 I/O 与待归约事件分别持有同一批责任。失权或停机从当前分区表移除后，未退出的 handler、defer 或驱动操作仍占额度；调用 `Shutdown` 等待超时也不归还。只有最后一个实际持有者退出才释放，成功停机后该运行时不再占共享预算。
+
+单条正文超大、合批响应超出 COUNT 或无法绑定到原读取分区时，该批进入保护：不调用 handler、不确认这批记录，也不自动继续读取。超量持久重投意图同样保护。远端 PEL 保留，宿主应调查来源并在关闭原运行时、调整合同后重新构造；这是容量保护，不是毒消息 Drop/DLQ。一个合批响应非法会保护该次读取的全部分区。保护态保留最坏预留，可使其它共享组继续等待；容量没有公平份额或组间最低保障。
+
+`shared.Snapshot()` 或 `consumer.SourceBudgetSnapshot()` 可读取全共享范围的 `Batches`、`Records`、`PayloadBytes`、`ACKRecords`、`ProtectedBatches` 与容量拒绝次数 `Rejected`。这些值是整批最坏预留，不能解释为当前实际待确认条数或实际分配字节。`Rejected` 计每次准入失败，包含轮询再次尝试。
+
+字节预算不包含 Redis 驱动已经接收/解码的 RESP、额外 Stream 字段、Go 容器/分配器开销、业务自行解码和保留的对象、发布和直接管理调用。驱动先接收响应，运行时随后才能拒绝超大正文，因此它不是网络输入、进程 RSS 或所有 Redis 能力的总内存硬限。回调不得保留输入，也不得派生脱离调用责任的任务。
+
 ## 停机与恢复
 
 接管时每次最多收编 `BatchSize` 个历史 PEL ID，余下积压留在 Redis。当前页处理和确认结束后继续扫描；即使本页记录已由其它操作确认或删除，也须继续恢复。只有完整扫描明确没有历史记录，才允许读取 `>` 新消息。孤立消息扫描同样限制每页本地责任，发现历史页后进入恢复屏障；协议或网络错误不作为空 PEL 的证据。
 
-该上限限制每批记录数，不是全来源的内存硬限：不同分区和 coordinator 可并行持有批次，正文大小及 Redis 驱动解码分配仍需单独治理。当前没有跨 coordinator 共享的记录、正文字节或确认总预算。
+历史页受同一来源预算约束，余下积压继续留在 Redis；该边界不替代驱动输入上限和业务持久去重。
 
 `Shutdown(ctx)` 关闭新的消费批次准入，持续等待后台、历史 worker、恢复任务、分区锁释放确认和本节点心跳清理。超时后可再次调用；只有全部消费责任收敛才返回 nil。Redis 不可用或业务永久不返回时，等待也可能持续，宿主不能先关闭客户端。
 

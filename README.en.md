@@ -58,7 +58,7 @@ Detailed component references below are currently Chinese.
 | [naimg](naimg/README.md) | `nasa/naimg` | Image resizing, compression and encoding |
 | [naobject](naobject/README.md) | `nasa/naobject` | S3/local files, chunked uploads and video frames |
 
-See [partition consumption](nadis/docs/partition.md) for public handler registration, frozen routes and shutdown ownership, [Snowflake](nadis/SNOWFLAKE.md) for non-reusing IDs, and [grouped cache](cacheable/GROUPED_CACHE.md) for atomic positive field TTL.
+See [partition consumption](nadis/docs/partition.md) for public handler registration, frozen routes, capacity shared across consumer groups and shutdown ownership, [Snowflake](nadis/SNOWFLAKE.md) for non-reusing IDs, and [grouped cache](cacheable/GROUPED_CACHE.md) for atomic positive field TTL.
 
 ## Operational and security boundaries
 

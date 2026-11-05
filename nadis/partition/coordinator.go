@@ -23,6 +23,7 @@ const (
 	stateBackoff                            // 空轮冷流：到期再 poll
 	stateRetryBackoff                       // 失败批次待重投（不持 permit）
 	stateParked                             // 毒消息已 Park：停一切 poll
+	stateProtected                          // 响应超出容量合同：保留 PEL，禁止后续读取、业务和确认
 )
 
 // claimSlot 一个被本节点持有的分区（coordinator 独占写）。
@@ -48,7 +49,9 @@ type claimSlot struct {
 	recoveryCancel context.CancelFunc
 	recoveryDone   chan struct{}
 	// recoveringPEL 保留历史 PEL 屏障；每个有界批次结束后继续扫描，只有明确空轮才解除。
-	recoveringPEL bool
+	recoveringPEL  bool
+	recoveryActive bool
+	reservation    *budgetLease
 }
 
 // workBatch 投给 worker 的一批消息（permit 随批移交，处理完归还）。
@@ -57,6 +60,7 @@ type workBatch struct {
 	records    []record
 	// permit 全局背压预算（处理完 Release）。
 	releasePermit func()
+	reservation   *budgetLease
 }
 
 // workOutcomeKind worker → coordinator 终态。
@@ -85,13 +89,14 @@ type event struct {
 	kind eventKind
 	p    uint32
 	// holder 绑定产生该结果的具体任期，generation 只区分任期内的批次。
-	holder     string
-	generation uint64
-	outcome    workOutcomeKind
-	ids        []string
-	guard      *LockGuard
-	n          int
-	done       chan struct{}
+	holder      string
+	generation  uint64
+	outcome     workOutcomeKind
+	ids         []string
+	guard       *LockGuard
+	n           int
+	done        chan struct{}
+	reservation *budgetLease
 }
 
 // ownerCtx 分区 owner 凭据（holder + 当前任期 counter）。
@@ -118,7 +123,8 @@ type PollCoordinator struct {
 	bgCtx    context.Context
 
 	// budget 全局批次预算（InflightMax）。
-	budget *semaphore.Weighted
+	budget       *semaphore.Weighted
+	sourceBudget SourceBudget
 
 	// handlers (topic,event) → handler（start 一次性注入，此后只读）。
 	handlers map[handlerKey]Handler

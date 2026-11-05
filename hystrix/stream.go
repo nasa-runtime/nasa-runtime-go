@@ -1,17 +1,11 @@
 package hystrix
 
-// stream.go —— Hystrix Dashboard SSE 指标流 + TPS 派生 + CostTime 定时日志 + snapshotJSON。
-//
-// 重申：本实现【不做真熔断】。SSE 推出去的 JSON 里 isCircuitBreakerOpen 恒 false、
-//   所有 circuitBreaker*/fallback* 字段都是占位常量 0/false——它们只是为了满足
-//   Hystrix Dashboard 前端 validateData() 的字段校验（缺字段会让整页卡在 "Loading..."），
-//   并不代表有真熔断/降级逻辑。
+// Dashboard 快照保留协议要求的断路器和降级字段，值只表达未启用状态。
+// 指标快照与周期延迟日志共用滚动窗口，不代表具备断路器或业务降级逻辑。
 
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
-	"net/http"
 	"time"
 )
 
@@ -154,62 +148,6 @@ func (c *Command) snapshotJSON() ([]byte, error) {
 		"TPS": tpsRate(), // 全局 TPS（每条 command JSON 都带同一个值）——Dashboard 顶栏 `TPS: X/s`
 	}
 	return json.Marshal(data)
-}
-
-// StreamHandler 业务作用：向观测客户端周期发布命令快照并响应连接取消。
-// 参数说明: 无。
-// 返回：SSE handler；需要响应目标支持 Flush，不授予管理权限。
-func StreamHandler() http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		// SSE 必备响应头
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-
-		// http.Flusher：把缓冲数据立即推给客户端（SSE 必需）。不支持则降级返回。
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-
-		ctx := r.Context()
-		ticker := time.NewTicker(1 * time.Second) // 推送节奏：每秒一轮
-		defer ticker.Stop()
-
-		// 先立即推一轮，避免 Dashboard 启动后等满 1 秒才见数据。
-		writeStreamRound(w, flusher)
-
-		for {
-			select {
-			case <-ctx.Done():
-				// 客户端断开 / 请求取消 → 退出，goroutine 不泄漏。
-				return
-			case <-ticker.C:
-				writeStreamRound(w, flusher)
-			}
-		}
-	}
-}
-
-// writeStreamRound 业务作用：在当前观测连接中逐条发布命令快照。
-// 参数说明：
-// - w：当前指标流的响应写入目标。
-// - flusher：与响应目标对应的刷新能力。
-// 返回：写入并刷新本轮样本；不可编码的命令跳过并记录错误。
-func writeStreamRound(w http.ResponseWriter, flusher http.Flusher) {
-	for _, c := range snapshotRegistry() {
-		b, err := c.snapshotJSON()
-		if err != nil {
-			continue
-		}
-		// SSE 事件格式：`data: {json}\n\n`
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
-			return // 写失败（连接断了）→ 停止本轮
-		}
-	}
-	flusher.Flush()
 }
 
 // ── CostTime 风格定时延迟日志（对照 Rust log_cost + build() 里的定时任务）──

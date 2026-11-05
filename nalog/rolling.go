@@ -1,7 +1,9 @@
 package nalog
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -10,19 +12,11 @@ import (
 	"time"
 )
 
-// ────────────────────────────────────────────────────────────────────────────
-// 按天 + 按大小滚动文件（logback SizeAndTimeBasedRollingPolicy 风格）
-// ────────────────────────────────────────────────────────────────────────────
-// 活动文件固定 {dir}/{base}.log；跨天或 written+incoming > maxFileSize 时，把它改名为
-// 归档 {dir}/{base}_{YYYY-MM-DD}.{i}.log，再开新的活动文件。每次归档后跑保留清理。
-// 逐条对照 Rust RollingFile。
-//
-// 与 Rust 不同：Rust 由 tracing-appender 的单一后台线程独占写入，故 RollingFile 内部无锁。
-// Go 这里同样保证由 asyncWriter 的单一 goroutine 独占调用 Write，故也无需加锁。
-// 不使用 lumberjack——其归档命名（按天 + .%i 当日序号 + maxHistory 按天 + totalSizeCap 按总量）
-// 与本实现不一致，必须自己移植。
+var errArchiveIndex = errors.New("log archive index exhausted")
 
-// archive 一个归档文件的元信息：(日期 YYYY-MM-DD, 当日序号 i, 路径, 字节大小)。对照 Rust 的 type Archive。
+var errArchiveExists = errors.New("log archive path already exists")
+
+// archive 记录受保留策略管理的归档身份和字节大小，活动文件不进入归档集合。
 type archive struct {
 	date  string
 	index uint32
@@ -30,7 +24,7 @@ type archive struct {
 	size  int64
 }
 
-// rollingFile 是滚动文件写入器（对照 Rust struct RollingFile）。
+// rollingFile 由一个异步写入循环独占，按本地日期与字节阈值归档；不提供多进程共享目录锁。
 type rollingFile struct {
 	dir            string
 	base           string // 文件基名："info" / "error"
@@ -41,80 +35,78 @@ type rollingFile struct {
 	maxHistoryDays int64
 	totalSizeCap   int64
 	file           *os.File
+	firstWrite     bool
+	cleanOnStart   bool
 }
 
-// activePath 活动文件路径 {dir}/{base}.log。对照 Rust active_path。
+// activePath 业务作用：定位固定类别的活动日志，保持消费者读取路径稳定。
+// 参数说明：
+// - dir：日志目录。
+// - base：info 或 error 文件类别。
+// 返回：该类别的活动文件路径，不访问磁盘。
 func activePath(dir, base string) string {
 	return filepath.Join(dir, base+".log")
 }
 
-// archivePath 归档文件路径 {dir}/{base}_{date}.{index}.log。对照 Rust archive_path。
+// archivePath 业务作用：为一次滚动构造按日期和序号区分的归档路径。
+// 参数说明：
+// - dir：日志目录。
+// - base：日志类别。
+// - date：原活动文件所属本地日期。
+// - index：该日期内的归档序号。
+// 返回：与活动文件分离的归档路径，不创建文件。
 func archivePath(dir, base, date string, index uint32) string {
 	return filepath.Join(dir, fmt.Sprintf("%s_%s.%d.log", base, date, index))
 }
 
-// today 当前本地日期 YYYY-MM-DD（与日志时间戳同用 Local 时区）。对照 Rust today。
+// today 业务作用：按宿主本地时区确定日志滚动日期。
+// 参数说明: 无。
+// 返回：YYYY-MM-DD 日期；跨日由写入路径观察，不额外创建定时任务。
 func today() string {
 	return time.Now().Format("2006-01-02")
 }
 
-// openRollingFile 打开/续写滚动文件。对照 Rust RollingFile::open。
-//
-// 重启跨天处理：活动文件存在且 mtime 非今天 → 先归档昨天尾巴（避免昨天内容混进今天）；
-// 同天则 append 续写不覆盖。clean_history_on_start 时 open 后立即跑一次 cleanup。
+// openRollingFile 业务作用：验证候选日志目录与活动文件可写，不提前滚动或清理既有输出。
+// 参数说明：
+// - cfg：候选目录、容量和保留策略，调用方在发布前保持其值稳定。
+// - base：info 或 error 文件类别。
+// 返回：已打开但尚未激活的 writer；失败不改变现有日志选择，成功后必须 Close。
 func openRollingFile(cfg *FileLogConfig, base string) (*rollingFile, error) {
 	dir := cfg.Dir
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 	active := activePath(dir, base)
-	todayStr := today()
-
-	// 重启跨天：活动文件存在且最后修改日期非今天 → 先归档（避免昨天尾巴混进今天）。
-	if info, err := os.Stat(active); err == nil {
-		fdate := info.ModTime().Format("2006-01-02")
-		if fdate != todayStr {
-			idx := nextIndex(dir, base, fdate)
-			// 忽略 rename 错误（与 Rust 的 `let _ = rename(...)` 一致）：
-			// 即使归档失败也继续以 append 打开，不阻塞启动。
-			_ = os.Rename(active, archivePath(dir, base, fdate, idx))
-		}
-	}
-
-	// append 打开：同一天内进程重启续写同一活动文件，不覆盖。
+	// 候选尚未发布时旧 writer 仍可写入；只以 append 打开，不能据此移动或删除它的文件。
 	f, err := os.OpenFile(active, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	var written int64
-	if info, err := f.Stat(); err == nil {
-		written = info.Size()
-	}
-	rf := &rollingFile{
+	return &rollingFile{
 		dir:            dir,
 		base:           base,
-		date:           todayStr,
-		index:          nextIndex(dir, base, todayStr),
-		written:        written,
+		date:           today(),
 		maxFileSize:    cfg.MaxFileSize,
 		maxHistoryDays: cfg.MaxHistoryDays,
 		totalSizeCap:   cfg.TotalSizeCap,
 		file:           f,
-	}
-	if cfg.CleanHistoryOnStart {
-		rf.cleanup()
-	}
-	return rf, nil
+		firstWrite:     true,
+		cleanOnStart:   cfg.CleanHistoryOnStart,
+	}, nil
 }
 
-// nextIndex 扫描既有 {base}_{date}.{i}.log，返回该日期下一个可用序号（max+1，无则 0）。
-// 对照 Rust next_index。
-func nextIndex(dir, base, date string) uint32 {
+// nextIndex 业务作用：扫描同一类别和日期的既有序号，避免正常重启复用已有归档名。
+// 参数说明：
+// - dir：归档目录。
+// - base：日志类别。
+// - date：本次归档所属日期。
+// 返回：最大 uint32 序号加一，无匹配项为零；目录不可读或序号耗尽返回错误，不回绕复用旧归档。
+func nextIndex(dir, base, date string) (uint32, error) {
 	prefix := fmt.Sprintf("%s_%s.", base, date)
 	var maxIdx int64 = -1
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	for _, ent := range entries {
 		name := ent.Name()
@@ -133,30 +125,81 @@ func nextIndex(dir, base, date string) uint32 {
 		}
 	}
 	if maxIdx < 0 {
-		return 0
+		return 0, nil
 	}
-	return uint32(maxIdx) + 1
+	if maxIdx == math.MaxUint32 {
+		return 0, errArchiveIndex
+	}
+	return uint32(maxIdx) + 1, nil
 }
 
-// maybeRoll 需要时滚动：跨天 → 归档旧日期并重置序号；同日 written+incoming 超限 → 归档当前序号并 +1。
-// 对照 Rust maybe_roll。
+// activate 业务作用：首次实际写入时重新取得活动文件及归档状态，避免候选持有已轮转的旧 inode。
+// 参数说明: 无。
+// 返回：重新打开并取得元数据后激活；失败保留原文件句柄和未激活状态以供后续重试。
+func (rf *rollingFile) activate() error {
+	f, err := os.OpenFile(activePath(rf.dir, rf.base), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	date := info.ModTime().In(time.Local).Format("2006-01-02")
+	index, err := nextIndex(rf.dir, rf.base, date)
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	// 确认新句柄可用后才释放候选句柄；准备之后发生的旧 writer 滚动不改变新活动文件选择。
+	_ = rf.file.Close()
+	rf.file = f
+	rf.written = info.Size()
+	rf.date = date
+	rf.index = index
+	rf.firstWrite = false
+	if rf.cleanOnStart {
+		rf.cleanup()
+	}
+	return nil
+}
+
+// maybeRoll 业务作用：在实际写入前按日期或单文件字节阈值切换活动文件。
+// 参数说明：
+// - incoming：本次完整写入的字节数。
+// 返回：无需切换或成功切换时为 nil；磁盘失败保留仍可使用的旧句柄，不承诺已完成滚动。
 func (rf *rollingFile) maybeRoll(incoming int) error {
+	if rf.firstWrite {
+		if err := rf.activate(); err != nil {
+			return err
+		}
+	}
 	now := today()
 	dayChanged := now != rf.date
-	// 注意：written>0 的判断对齐 Rust——空文件写第一条即便超 maxFileSize 也不先滚（否则死循环）。
-	sizeExceeded := rf.written > 0 && rf.written+int64(incoming) > rf.maxFileSize
+	// 空文件接纳完整首条，即使单条超限也不拆分；差值比较避免计数相加溢出后漏滚。
+	sizeExceeded := rf.written > 0 && (rf.written > rf.maxFileSize || int64(incoming) > rf.maxFileSize-rf.written)
 	if !dayChanged && !sizeExceeded {
 		return nil
 	}
+	index, err := nextIndex(rf.dir, rf.base, rf.date)
+	if err != nil {
+		return err
+	}
+	rf.index = index
 	// 当前活动文件归属 rf.date / rf.index → 归档。
 	active := activePath(rf.dir, rf.base)
 	archived := archivePath(rf.dir, rf.base, rf.date, rf.index)
+	// 单 owner 也不能覆盖扫描后出现的目录或文件；跨进程竞争不由此检查提供互斥。
+	if _, err := os.Lstat(archived); err == nil {
+		return errArchiveExists
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	_ = rf.file.Sync()
-	// 先 rename 再 close（Unix/Linux 允许重命名仍打开的文件，部署目标即此）：归档失败时**保持原 fd
-	// 继续写同一活动文件、不做 close/reopen**——避免持续 rename 失败时每条日志都 churn 一次
-	// Sync/Close/Open（旧实现的反复开关）。对齐 Rust「复用 self.file、rename 失败上抛、不反复开关」。
+	// 归档失败保留原句柄供本次追加，不能因为滚动失败先关闭仍能承接日志的文件。
 	if err := os.Rename(active, archived); err != nil {
-		return err // 原 fd 仍打开在 active 上，照常追加写，不丢日志、不 churn
+		return err
 	}
 	// 先打开新的活动文件，成功后再关闭旧的文件描述符（即使新开失败也保留旧 fd 指向归档，防止后续写直接抛 closed 错误）
 	f, err := os.OpenFile(active, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -168,7 +211,7 @@ func (rf *rollingFile) maybeRoll(incoming int) error {
 	if dayChanged {
 		rf.date = now
 		rf.index = 0
-	} else {
+	} else if rf.index < math.MaxUint32 {
 		rf.index++
 	}
 	rf.written = 0
@@ -176,11 +219,9 @@ func (rf *rollingFile) maybeRoll(incoming int) error {
 	return nil
 }
 
-// cleanup 保留清理（对照 logback maxHistory + totalSizeCap / Rust cleanup）：
-//  1. 删除日期早于 (今天 - maxHistoryDays) 的归档（YYYY-MM-DD 字典序即时间序）；
-//  2. 剩余归档若总量超 totalSizeCap，按"最旧优先"（date,index 升序）删除直至不超。
-//
-// 活动文件 {base}.log 不匹配 {base}_ 前缀，天然不被清理。
+// cleanup 业务作用：只对当前类别的规则归档应用天数与总字节保留策略。
+// 参数说明: 无。
+// 返回：尽力删除超期或最旧归档，不处理活动文件、目录、符号链接及不匹配命名的文件；I/O 失败不能证明容量已达标。
 func (rf *rollingFile) cleanup() {
 	prefix := rf.base + "_"
 	var archives []archive
@@ -189,6 +230,10 @@ func (rf *rollingFile) cleanup() {
 		return
 	}
 	for _, ent := range entries {
+		// 日志保留不取得目录或外链的删除权，名称相似也不能扩大清理范围。
+		if !ent.Type().IsRegular() {
+			continue
+		}
 		name := ent.Name()
 		rest, ok := strings.CutPrefix(name, prefix)
 		if !ok {
@@ -210,14 +255,19 @@ func (rf *rollingFile) cleanup() {
 		if err != nil {
 			continue
 		}
-		if len(date) != 10 {
-			continue // 非 YYYY-MM-DD，跳过（不误删非归档文件）
+		if !isArchiveDate(date) {
+			continue
 		}
 		var size int64
 		if info, err := ent.Info(); err == nil {
 			size = info.Size()
 		}
-		archives = append(archives, archive{date: date, index: uint32(idx), path: filepath.Join(rf.dir, name), size: size})
+		archives = append(archives, archive{
+			date:  date,
+			index: uint32(idx),
+			path:  filepath.Join(rf.dir, name),
+			size:  size,
+		})
 	}
 
 	// 1) maxHistory：删除早于 cutoff 的（YYYY-MM-DD 字典序即时间序）。
@@ -226,7 +276,9 @@ func (rf *rollingFile) cleanup() {
 		kept := archives[:0]
 		for _, a := range archives {
 			if a.date < cutoff {
-				_ = os.Remove(a.path)
+				if os.Remove(a.path) != nil {
+					kept = append(kept, a)
+				}
 			} else {
 				kept = append(kept, a)
 			}
@@ -257,23 +309,49 @@ func (rf *rollingFile) cleanup() {
 	}
 }
 
-// Write 实现 io.Writer。先按需滚动，再写当前活动文件。
-// 对照 Rust impl Write for RollingFile：滚动失败不影响写入（记一行 stderr，继续写当前文件）。
+// isArchiveDate 业务作用：限制保留清理只接受 YYYY-MM-DD 数字格式的归档日期段。
+// 参数说明：
+// - date：文件名中的原始日期段，不进行归一化。
+// 返回：十字节且年月日均为 ASCII 数字、分隔符位置正确时为 true；不验证日历有效性。
+func isArchiveDate(date string) bool {
+	if len(date) != 10 || date[4] != '-' || date[7] != '-' {
+		return false
+	}
+	for i := range len(date) {
+		if i != 4 && i != 7 && (date[i] < '0' || date[i] > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// Write 业务作用：按需激活及滚动后追加完整日志字节，滚动失败时尝试保留原输出。
+// 参数说明：
+// - buf：本次写入正文，调用期间由写入者独占。
+// 返回：底层实际写入字节数及错误；滚动失败另写 stderr，不把失败归档当作写入失败。
 func (rf *rollingFile) Write(buf []byte) (int, error) {
 	if err := rf.maybeRoll(len(buf)); err != nil {
 		fmt.Fprintf(os.Stderr, "[log] roll failed: %v\n", err)
 	}
 	n, err := rf.file.Write(buf)
-	rf.written += int64(n)
+	if int64(n) > math.MaxInt64-rf.written {
+		rf.written = math.MaxInt64
+	} else {
+		rf.written += int64(n)
+	}
 	return n, err
 }
 
-// Flush 刷盘。对照 Rust flush。
+// Flush 业务作用：请求将当前文件已写内容同步到存储。
+// 参数说明: 无。
+// 返回：底层 Sync 结果，不代表尚在外层队列中的记录已写入。
 func (rf *rollingFile) Flush() error {
 	return rf.file.Sync()
 }
 
-// Close 关闭底层文件（asyncWriter 退出时调用）。
+// Close 业务作用：在唯一写入循环停止后同步并关闭文件句柄。
+// 参数说明: 无。
+// 返回：底层 Close 结果；调用方必须先停止所有写入，不以本结果证明被忽略的 Sync 错误不存在。
 func (rf *rollingFile) Close() error {
 	_ = rf.file.Sync()
 	return rf.file.Close()

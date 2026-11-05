@@ -14,3 +14,11 @@ const fileAccessSupported = false
 func openConfigFile(root *os.Root, path string) (*os.File, error) {
 	return nil, &ConfigError{kind: Unsupported}
 }
+
+// configFileIdentity 业务作用：拒绝尚无受控文件合同的平台身份推断。
+// 参数说明：
+// - info：未被使用的文件元数据。
+// 返回：无有效身份，不退化为文件名比较。
+func configFileIdentity(info os.FileInfo) ([2]uint64, bool) {
+	return [2]uint64{}, false
+}

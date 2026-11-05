@@ -158,8 +158,17 @@ func (l *SourceLoader) preflight(ctx context.Context, sources []SourceInput) err
 // - spent：此前成功来源的累计真实消耗。
 // 返回：单份上限与本轮剩余总量的较小值，不修改共享解码器。
 func (l *SourceLoader) remaining(format SourceFormat, spent MergeReport) DecodeOptions {
-	options := l.json.options
-	limits := l.merger.options
+	return remainingDecodeOptions(l.json.options, l.merger.options, format, spent)
+}
+
+// remainingDecodeOptions 业务作用：让 Reader 与文件装配在获取下一来源前使用同一剩余容量规则。
+// 参数说明：
+// - options：单份文档的冻结限额。
+// - limits：本轮来源与合并的累计限额。
+// - format：已经校验的文档格式。
+// - spent：此前完整来源消耗，不因覆盖退还。
+// 返回：每项为单份与剩余总量的较小值；调用者必须在 I/O 前拒绝必要额度耗尽。
+func remainingDecodeOptions(options DecodeOptions, limits MergeOptions, format SourceFormat, spent MergeReport) DecodeOptions {
 	options.SourceBytes = min(options.SourceBytes, limits.SourceBytes-spent.SourceBytes)
 	options.ReadCalls = min(options.ReadCalls, limits.ReadCalls-spent.SourceReads)
 	options.Limits.Nodes = min(options.Limits.Nodes, limits.Nodes-spent.InputNodes)

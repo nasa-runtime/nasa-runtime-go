@@ -103,6 +103,16 @@ func (l *FileLoader) Load(ctx context.Context, source FileInput) (result *FileDo
 	if l == nil || l.root == nil || l.json == nil || l.yaml == nil || l.toml == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
+	return l.load(ctx, source, l.json.options)
+}
+
+// load 业务作用：将调用方收紧后的预算用于同次文件读取与解析，不改变共享加载器策略。
+// 参数说明：
+// - ctx：文件操作与解析边界的取消和期限。
+// - source：显式路径、格式和可选策略。
+// - options：已通过必要正容量门禁的本次单份限额。
+// 返回：实际关闭后得到的完整文档或可选缺失；异常与日志责任由当前调用承担。
+func (l *FileLoader) load(ctx context.Context, source FileInput, options DecodeOptions) (result *FileDocument, err error) {
 	returned := false
 	defer func() {
 		l.observeFile(0, err, returned, result == nil)
@@ -115,7 +125,7 @@ func (l *FileLoader) Load(ctx context.Context, source FileInput) (result *FileDo
 		returned = true
 		return nil, err
 	}
-	body, evidence, calls, err := l.readFile(ctx, source.Path, l.json.options)
+	body, evidence, calls, err := l.readFile(ctx, source.Path, options)
 	if err != nil {
 		returned = true
 		var configured *ConfigError
@@ -127,11 +137,11 @@ func (l *FileLoader) Load(ctx context.Context, source FileInput) (result *FileDo
 	var document *ParsedDocument
 	switch source.Format {
 	case JSONSource:
-		document, err = l.json.Decode(ctx, body)
+		document, err = l.json.decode(ctx, body, options)
 	case YAMLSource:
-		document, err = l.yaml.Decode(ctx, body)
+		document, err = l.yaml.decode(ctx, body, options)
 	case TOMLSource:
-		document, err = l.toml.Decode(ctx, body)
+		document, err = l.toml.decode(ctx, body, options)
 	}
 	returned = true
 	if err != nil {
@@ -301,24 +311,38 @@ func (l *FileLoader) Revalidate(ctx context.Context, evidence *FileEvidence) (er
 	if l == nil || l.root == nil || l.json == nil {
 		return &ConfigError{kind: Invalid}
 	}
+	_, err = l.revalidate(ctx, evidence, l.json.options)
+	return err
+}
+
+// revalidate 业务作用：按本轮剩余读取额度复核证据，并向上层返回实际完整读取成本。
+// 参数说明：
+// - ctx：当前复验取消与期限。
+// - evidence：同一加载器交付的有效证据。
+// - options：已检查正来源与调用容量的本次限额。
+// 返回：一致时给出原文字节和 Read 次数；失败报告为零，不重新解析或发布配置。
+func (l *FileLoader) revalidate(ctx context.Context, evidence *FileEvidence, options DecodeOptions) (report DocumentReport, err error) {
 	returned := false
 	defer func() {
 		l.observeFile(1, err, returned, false)
 	}()
 	if ctx == nil || evidence == nil || evidence.owner != l.id || evidence.info == nil {
 		returned = true
-		return &ConfigError{kind: Invalid}
+		return DocumentReport{}, &ConfigError{kind: Invalid}
 	}
-	_, next, _, err := l.readFile(ctx, evidence.path, l.json.options)
+	body, next, calls, err := l.readFile(ctx, evidence.path, options)
 	returned = true
 	if err != nil {
-		return err
+		return DocumentReport{}, err
 	}
 	// 摘要也参与裁决，长度和修改时刻相同不足以证明原文仍一致。
 	if !sameFileObservation(evidence.info, next.info) || evidence.digest != next.digest {
-		return &ConfigError{kind: SourceChanged}
+		return DocumentReport{}, &ConfigError{kind: SourceChanged}
 	}
-	return nil
+	return DocumentReport{
+		SourceBytes: len(body),
+		SourceReads: calls,
+	}, nil
 }
 
 // observeFile 业务作用：独立观察加载与复验，保留异常退出和终态日志的真实调用责任。

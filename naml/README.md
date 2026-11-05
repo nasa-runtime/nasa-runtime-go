@@ -167,6 +167,47 @@ FileEvidence.Path 与 Digest 是显式敏感数据入口；SameFile 可识别硬
 
 任何退出路径都释放已经打开的文件，panic/Goexit 保持原控制流。Close 失败不交付候选，返回脱敏 CloseFailed；同时存在首要错误时通过 errors.Join 保留两个脱敏原因，另有固定关闭失败 ERROR 事件。加载与复验使用独立有限拒绝/恢复门禁；来源变化、容量和期限为 WARN，取消及可选缺失为 INFO。日志不输出路径、原文、摘要或底层错误，终态日志结束前调用仍未完成。
 
+## 冻结的有序文件批次
+
+`NewFileBatchLoader(root, sources, options)` 在构造时校验并复制完整 FileInput 列表，冻结根能力、顺序、格式、可选策略和 SourceLoadOptions。后续 `Load(ctx)` 不接收新计划，每轮从空基线装配；重载不会保留上轮已删除的字段，也不会让配置正文加入新的来源。
+
+```go
+loader, err := naml.NewFileBatchLoader(root, []naml.FileInput{
+    {
+        Path: "application.yaml",
+        Format: naml.YAMLSource,
+    },
+    {
+        Path: "override.json",
+        Format: naml.JSONSource,
+        Optional: true,
+    },
+}, naml.SourceLoadOptions{})
+if err != nil {
+    return err
+}
+candidate, err := loader.Load(ctx)
+if err != nil {
+    return err
+}
+merged := candidate.Document()
+if err := loader.Revalidate(ctx, candidate); err != nil {
+    return err
+}
+```
+
+整批路径和格式在第一次打开文件之前裁决。MergeOptions.Sources 和 NameBytes 包含全部计划声明，缺失的可选文件也计费；NameBytes 按声明路径累计，单项仍最多4096字节。空计划拒绝，全部可选来源缺失返回 Missing；有效空配置可以由一份内容为 `{}` 的 JSON 文档声明。
+
+读取下一份文件前，逐项取单份 DecodeOptions 与本轮剩余 MergeOptions 的较小值。原文字节、Read 次数、节点、文本、路径与语法成本累计计算，被后层覆盖的成本不退还。必要的原文字节、读取次数、根节点或 YAML 语法额度耗尽后停止，不再打开下一份文件；这一门禁也适用于可选声明。TOML 仅含注释时可使用零剩余语法额度，但仍消耗字节、读取与根节点预算。任一读取、解析、关闭或合并失败立即停止后续访问，不返回部分配置。
+
+每份来源关闭后，以实际设备/inode 身份检查重复；相同路径、硬链接和符号链接别名不能让同一物理文件重复参与优先级，重复返回 Duplicate。不同文件的相同内容允许。全部实际来源成功后按原顺序合并，使用下面的深合并/替换规则。计划中的可选缺失不会产生合并来源记录；MergedDocument.Report 记录实际文档成本。
+
+FileBatch.Evidence 返回与合并来源序号一致的新切片，元素是不可变文件证据；MissingPaths 返回按原计划顺序排列的缺失路径副本。两者是受保护的数据入口，默认格式化不展开材料。原计划、结果和旧候选不会因调用方修改返回切片或下一轮加载而改变。
+
+批次 Revalidate 只接受同一加载器交付的完整候选，按冻结顺序核对已有文件的身份、元数据及原文摘要，并核对原来缺失的可选路径仍不存在。可选文件后来出现会改变来源优先级，因此返回 SourceChanged；损坏链接和权限错误仍拒绝。已有文件复验共享一轮 SourceBytes/ReadCalls 限额，缺失检查只访问元数据，其数量与路径长度受计划预算约束。首个失败停止后续访问，复验不重新解析、合并或应用配置。
+
+批次读取和复验分别记录有限完成、拒绝与恢复事件。文件关闭责任、取消、异常退出、同步日志等待、根内链接和文件系统一致性的边界与单份 FileLoader 相同。它没有自动监听、定时轮询或应用发布权；imports 和 profile 需要另行装配，不能从文件内容隐式扩大已冻结计划。
+
 ## 有序文档合并
 
 `NewMerger()` 冻结合并预算，`Merge()` 接受宿主已取得并严格解码的 `DocumentSource` 切片。顺序就是优先级；JSON、YAML 和 TOML 可混用。来源名称只作为记录，不因看起来像文件名或 URL 而触发访问：
@@ -439,6 +480,6 @@ StorageBytes 在反射分配前累计根类型、指针目标、切片元素、�
 
 ## 范围
 
-本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控单份文件及宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。imports、profile、watch、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
+本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控单份文件及冻结文件批次、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。imports、profile、watch、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
 
 表达式的查找、转义和标量合同采用严格模型。Go 的根映射限制、原生数值范围、错误类别及全树语法/路径预算独立定义，不能据组件名称推导其它语言的全部配置运行时已经可用。组件不自行初始化或关闭全局日志，也不持有运行时连接和应用发布权。

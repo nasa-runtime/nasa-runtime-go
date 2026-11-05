@@ -1,0 +1,294 @@
+// Package naml 在固定环境权限和有限预算内求值内存配置树，不读取来源文件或发布应用运行态。
+package naml
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync/atomic"
+
+	"nasa/nalog"
+)
+
+// ErrorKind 是不包含配置正文、路径或环境名称的固定失败类别。
+type ErrorKind string
+
+const (
+	Invalid    ErrorKind = "invalid"
+	Encoding   ErrorKind = "encoding"
+	Duplicate  ErrorKind = "duplicate"
+	Expression ErrorKind = "expression"
+	Unresolved ErrorKind = "unresolved"
+	Cycle      ErrorKind = "cycle"
+	Limit      ErrorKind = "limit"
+	Binding    ErrorKind = "binding"
+	Denied     ErrorKind = "denied"
+)
+
+// ConfigError 默认只展示固定类别，字段路径必须通过 Path 显式读取并由调用方保护。
+type ConfigError struct {
+	kind ErrorKind
+	path string
+}
+
+// Error 业务作用：向普通错误输出提供脱敏原因，不展开配置材料。
+// 参数说明: 无。
+// 返回：固定 naml 前缀和错误类别。
+func (e ConfigError) Error() string {
+	return "naml: " + string(e.kind)
+}
+
+// GoString 业务作用：避免详细格式化暴露错误关联的配置路径。
+// 参数说明: 无。
+// 返回：与 Error 相同的安全描述。
+func (e ConfigError) GoString() string {
+	return e.Error()
+}
+
+// Kind 业务作用：让宿主按固定失败类别裁决候选处理。
+// 参数说明: 无。
+// 返回：本次校验或求值失败类别。
+func (e ConfigError) Kind() ErrorKind {
+	return e.kind
+}
+
+// Path 业务作用：向有权调用者显式提供错误字段，便于定位候选声明。
+// 参数说明: 无。
+// 返回：字段路径或空根路径；可能包含业务名称，不应直接写入公开日志。
+func (e ConfigError) Path() string {
+	return e.path
+}
+
+// Limits 限制树复制、语法和实际依赖求值，不能由配置正文提高。
+type Limits struct {
+	// Depth 同时约束树、嵌套默认分支和依赖求值栈，最多256。
+	Depth int
+	// Nodes 是整棵输入树的节点数上限，容器本身也计费。
+	Nodes int
+	// StringBytes 限制单个值文本、原始数字文本与最终拼接文本。
+	StringBytes int
+	// TextBytes 限制全部输入键和值文本，json.Number 按原文计费。
+	TextBytes int
+	// PathBytes 限制全部规范化输入节点路径的累计字节。
+	PathBytes int
+	// ExpandedBytes 对实际展开文本累计计费，包括再次命中的缓存文本。
+	ExpandedBytes int
+	// Visits 包含普通遍历、依赖查询和缓存命中。
+	Visits int
+	// Tokens 限制全树语法节点，包括未采用的默认分支。
+	Tokens int
+}
+
+// DefaultLimits 业务作用：提供确定的内存配置求值预算，不从待解析数据读取限额。
+// 参数说明: 无。
+// 返回：深度64、节点和语法节点各100000、单文本1MiB、文本/路径各32MiB、展开16MiB及200000次访问。
+func DefaultLimits() Limits {
+	return Limits{
+		Depth:         64,
+		Nodes:         100000,
+		StringBytes:   1 << 20,
+		TextBytes:     32 << 20,
+		PathBytes:     32 << 20,
+		ExpandedBytes: 16 << 20,
+		Visits:        200000,
+		Tokens:        100000,
+	}
+}
+
+// Options 固定本轮表达式语义；零值使用严格解析、环境回退与默认预算。
+type Options struct {
+	// Limits 整体为零时使用默认，部分填写或非正值拒绝。
+	Limits Limits
+	// DisablePlaceholders 保持全部字符串原文，跳过表达式语法校验。
+	DisablePlaceholders bool
+	// DisableEnvironment 禁止配置引用未命中后的环境查询。
+	DisableEnvironment bool
+	// PreserveUnresolved 仅保留语法合法且没有可用值或默认值的引用。
+	PreserveUnresolved bool
+}
+
+// Report 是候选规模与实际求值消耗，不含配置正文或依赖名称。
+type Report struct {
+	Nodes               int
+	TextBytes           int
+	PathBytes           int
+	ExpandedBytes       int
+	Visits              int
+	Tokens              int
+	Dependencies        int
+	EnvironmentAccesses int
+}
+
+// Resolver 固定环境与策略，可并发创建独立候选，使用后不可复制；它不持有文件、连接、监听或应用发布权。
+type Resolver struct {
+	environment *Environment
+	options     Options
+	id          uint64
+	faults      [11]nalog.EventGate
+}
+
+// Resolution 保存已经完整求值的私有树，显式读取会复制容器，默认格式化不输出正文。
+type Resolution struct {
+	tree         map[string]any
+	dependencies map[string]map[string]struct{}
+	environment  map[string]map[string]struct{}
+	report       Report
+}
+
+var configLogger = nalog.For("naml")
+var configSequence atomic.Uint64
+var configFault nalog.EventGate
+
+// NewResolver 业务作用：在候选求值前冻结环境快照和受信资源限额。
+// 参数说明：
+// - environment：显式快照；nil 表示空环境，不自动访问进程环境。
+// - options：零值预算使用默认；自定义预算各项必须为正，深度最多256。
+// 返回：独立求值器；配置非法时固定错误且不生成候选。
+func NewResolver(environment *Environment, options Options) (*Resolver, error) {
+	if options.Limits == (Limits{}) {
+		options.Limits = DefaultLimits()
+	}
+	l := options.Limits
+	if l.Depth < 1 || l.Depth > 256 || l.Nodes < 1 || l.StringBytes < 1 || l.TextBytes < 1 || l.PathBytes < 1 || l.ExpandedBytes < 1 || l.Visits < 1 || l.Tokens < 1 {
+		if decision := configFault.Failure(); decision.Emit {
+			configLogger.Error("configuration resolver rejected", "operation", "resolver_config", "reason", "invalid_limits", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		return nil, &ConfigError{kind: Invalid}
+	}
+	resolver := &Resolver{
+		environment: environment,
+		options:     options,
+		id:          configSequence.Add(1),
+	}
+	if decision := configFault.Recovery(); decision.Emit {
+		configLogger.Info("configuration resolver observed valid", "owner_id", resolver.id, "operation", "resolver_config", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+	}
+	configLogger.Info("configuration resolver prepared", "owner_id", resolver.id, "operation", "resolver_prepare")
+	return resolver, nil
+}
+
+// Resolve 业务作用：在独立副本上求值完整树，失败不改变输入或上一次成功结果。
+// 参数说明：
+// - ctx：本次取消和期限；在复制、解析与依赖边界检查，不创建取消 goroutine。
+// - tree：已由宿主取得的映射树，调用期间不可并发修改；允许嵌套 map[string]any、[]any 和有限标量。
+// 返回：完整候选或错误；不读取文件、执行 imports、绑定资源或自动发布配置。
+func (r *Resolver) Resolve(ctx context.Context, tree map[string]any) (result *Resolution, err error) {
+	if r == nil {
+		return nil, &ConfigError{kind: Invalid}
+	}
+	defer func() {
+		r.observe(result, err)
+	}()
+	if ctx == nil || tree == nil {
+		return nil, &ConfigError{kind: Invalid}
+	}
+	state := &evaluator{
+		ctx:          ctx,
+		resolver:     r,
+		nodes:        make(map[string]any),
+		cache:        make(map[string]any),
+		active:       make(map[string]bool),
+		dependencies: make(map[string]map[string]struct{}),
+		environment:  make(map[string]map[string]struct{}),
+	}
+	if _, err := state.freeze(tree, "", 0); err != nil {
+		return nil, err
+	}
+	resolved, err := state.node("")
+	if err != nil {
+		return nil, err
+	}
+	return &Resolution{
+		tree:         resolved.(map[string]any),
+		dependencies: state.dependencies,
+		environment:  state.environment,
+		report:       state.report,
+	}, nil
+}
+
+// Tree 业务作用：向有权调用者交付独立配置容器，避免外部修改污染已完成候选。
+// 参数说明: 无。
+// 返回：完整树副本；原始配置可能含密钥材料，不应直接格式化为日志。
+func (r *Resolution) Tree() map[string]any {
+	return copyValue(r.tree).(map[string]any)
+}
+
+// Report 业务作用：提供可以用于观测的有限规模摘要。
+// 参数说明: 无。
+// 返回：独立计数，不包含原值、环境名称或字段路径。
+func (r *Resolution) Report() Report {
+	return r.report
+}
+
+// Dependencies 业务作用：向有权调用者解释实际采用的配置字段依赖。
+// 参数说明: 无。
+// 返回：独立且排序的依赖列表；不包含未采用默认分支，名称由调用方保护。
+func (r *Resolution) Dependencies() map[string][]string {
+	return copyAccesses(r.dependencies)
+}
+
+// EnvironmentAccesses 业务作用：显式解释实际命中的环境名称，不暴露环境值。
+// 参数说明: 无。
+// 返回：独立且排序的名称列表，不包含未采用的默认分支或未命中候选。
+func (r *Resolution) EnvironmentAccesses() map[string][]string {
+	return copyAccesses(r.environment)
+}
+
+// String 业务作用：阻止配置候选通过普通格式化泄漏正文。
+// 参数说明: 无。
+// 返回：只含节点规模的摘要。
+func (r Resolution) String() string {
+	return fmt.Sprintf("naml.Resolution{nodes:%d}", r.report.Nodes)
+}
+
+// GoString 业务作用：保持详细格式化与普通格式化相同的脱敏边界。
+// 参数说明: 无。
+// 返回：只含节点规模的摘要。
+func (r Resolution) GoString() string {
+	return r.String()
+}
+
+// LogValue 业务作用：防止结构化日志序列化候选的内部材料。
+// 参数说明: 无。
+// 返回：仅节点计数。
+func (r Resolution) LogValue() slog.Value {
+	return slog.GroupValue(slog.Int("nodes", r.report.Nodes))
+}
+
+// observe 业务作用：按有限失败类别观察候选拒绝、后续有效候选与完成规模，不输出材料。
+// 参数说明：
+// - result：完整候选；失败时为 nil。
+// - err：本次求值结果。
+// 返回：取消 INFO、期限和限额 WARN、其它错误 ERROR；事件均不持配置锁，不发布应用状态。
+func (r *Resolver) observe(result *Resolution, err error) {
+	if err == nil {
+		for index := range r.faults {
+			if decision := r.faults[index].Recovery(); decision.Emit {
+				configLogger.Info("configuration candidate observed valid", "owner_id", r.id, "operation", "resolve_recovered", "category", index, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			}
+		}
+		configLogger.Info("configuration candidate resolved", "owner_id", r.id, "operation", "resolve_complete", "nodes", result.report.Nodes, "expanded_bytes", result.report.ExpandedBytes, "visits", result.report.Visits)
+		return
+	}
+	index, reason, level := 0, string(Invalid), slog.LevelError
+	var configured *ConfigError
+	if errors.As(err, &configured) {
+		for candidate, kind := range [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied} {
+			if configured.kind == kind {
+				index, reason = candidate, string(kind)
+				break
+			}
+		}
+		if configured.kind == Limit {
+			level = slog.LevelWarn
+		}
+	} else if errors.Is(err, context.Canceled) {
+		index, reason, level = 9, "canceled", slog.LevelInfo
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		index, reason, level = 10, "deadline_exceeded", slog.LevelWarn
+	}
+	if decision := r.faults[index].Failure(); decision.Emit {
+		configLogger.Log(context.Background(), level, "configuration candidate rejected", "owner_id", r.id, "operation", "resolve_reject", "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+	}
+}

@@ -40,6 +40,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | 组件 | Go import | 当前能力 |
 | --- | --- | --- |
 | [napp](napp/README.md) | `nasa/napp` | 依赖计划、共享准入、命名资源和真实排干 |
+| [naml](naml/README.md) | `nasa/naml` | 环境快照、有界内存配置树与严格占位符求值 |
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | 请求期限与真实工作容量 |
 | [napart](napart/README.md) | `nasa/napart` | 固定本地分区、有界受理与任务结果 |
 | [nasched](nasched/README.md) | `nasa/nasched` | 一次性、周期、cron 与时间轮 |

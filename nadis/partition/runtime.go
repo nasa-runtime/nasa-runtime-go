@@ -3,47 +3,27 @@ package partition
 import (
 	"context"
 	"encoding/json"
-	"sync"
+	"reflect"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/semaphore"
 )
 
-// runtime.go —— PollCoordinator 的运行时装配:构造(New)/启动(Start)/发布(Publish)/停机(Shutdown)
-// + 公开管理方法(ResumeParked/DropParked/DlqParked/ParkedID/ForceRepublish/ForceTakeover)。
-// 对照 Rust runtime/mod.rs(GroupRuntime::start/publish/shutdown + 各 *_parked 公开方法)。
-//
-// ─── 形态:多节点公平再平衡(对照 Rust 全功能运行时)──────────────────────────
-//
-// 本文件实现**多节点形态**:Start 起 5 个后台任务驱动整个集群协作,把 count 个分区按存活节点数
-// 公平分摊(fair=ceil(count/alive)),欠额抢占、超额让出,故障节点的分区被兄弟接管。Count=1 时
-// fair=count,单节点照常 claim 全部(向后兼容旧单节点测试)。
-//
-// 5 个后台任务(全部挂 bgCtx,阶段① bgCancel 一并停;入 bgWG):
-//   - rebalanceLoop(rebalance.go):周期心跳 ZADD + 清过期 + fair 计算 + 欠额抢/超额让;
-//   - wakeLoop(rebalance.go):订阅 layout.Wake(),兄弟让出后加速本节点补抢(周期兜底正确性);
-//   - controlLoop(control.go):消费本节点持有分区的 command stream,owner-fenced 执行管理命令;
-//   - sweepLoop(sweep.go):周期 XAUTOCLAIM min-idle 收编迟到 `>` 落入死 consumer 的残留 PEL;
-//   - autoTrimLoop(autotrim.go):leader-only 周期 XTRIM 裁剪 stream(永不裁 PEL 引用的 entry)。
-//
-// 心跳折进 rebalanceOnce(不再有独立 heartbeatLoop):ZADD layout.Nodes() member=nodeID
-// score=now+3*RebalanceMs;Shutdown 时 ZREM。心跳同时驱动 fair 配额计算(alive 数)。
-//
-// 无 Drop / 无强杀:全靠 ctx 取消 + bgWG/coordWG 等待 + 锁 lease 兜底(见 loop.go/worker.go 注释)。
-
 // heartbeatExpireFactor 心跳 score 的过期系数(now + factor*period;对齐 Rust 的 3*period)。
 const heartbeatExpireFactor = 3
 
-// New 构造一个单节点分区组运行时(尚未启动;调用 Start 才开始消费)。
+// New 业务作用: 冻结一个消费组的配置和回调路由，构造未启动的运行时。
+// 参数说明:
+//   - client: 由宿主管理的 Redis 来源。
+//   - cfg: 消费组配置；零值按默认策略填充。
+//   - handlers: 按 topic/event 匹配的业务回调表，构造后复制冻结。
 //
-// 参数:
-//   - client:go-redis UniversalClient(单机/集群皆可;集群下 layout 自动包 {base} hash-tag);
-//   - cfg:PartitionCfg(DefaultGroup/Count 必填;其余零值走 withDefaults);
-//   - handlers:(topic,event) → Handler 路由表(此后只读;worker 共享查表)。
-//
-// 这里只做配置 resolve + 资源初始化(maps/semaphore/eventCh),不碰 Redis(bootstrap/claim 在 Start)。
+// 返回: 来源和配置有效时返回运行时；来源缺失、禁用、未知 profile、非法组名、无分区或时间溢出拒绝构造，不执行 Redis 操作。
 func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[handlerKey]Handler) (*PollCoordinator, error) {
+	if client == nil || (reflect.ValueOf(client).Kind() == reflect.Pointer && reflect.ValueOf(client).IsNil()) {
+		return nil, errConfig("partition Redis 来源不能为空")
+	}
 	// 总开关(对齐 Java partition.enabled;false 时 fail-fast,不构造运行时)。
 	if !cfg.Enabled {
 		return nil, errConfig("partition.enabled=false,拒绝构造运行时")
@@ -55,8 +35,25 @@ func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[handlerKey
 	if cfg.Count == 0 {
 		return nil, errConfig("partition.count 必须 > 0")
 	}
+	if cfg.Profile != ProfileJavaV1 && cfg.Profile != ProfileRustV2 {
+		return nil, errConfig("partition 兼容 profile 不受支持")
+	}
 	// 填充零值默认(BatchSize/PollTimeoutMs/InflightMax/MaxRedeliver/LockPrefix/Namespace 等)。
 	rc := cfg.withDefaults()
+
+	for _, value := range []uint64{
+		rc.PollTimeoutMs,
+		rc.RebalanceMs,
+		rc.MinIdleMs,
+		rc.DrainTimeoutMs,
+		rc.HandlerTimeoutMs,
+		rc.AutoTrimRateMs,
+		rc.DataExpireMs,
+	} {
+		if value > uint64((1<<63-1)/int64(time.Millisecond)) {
+			return nil, errConfig("partition 时间配置超出 time.Duration 可表示范围")
+		}
+	}
 
 	// 单节点形态:整组就是默认组(隔离组 groups 是多 PollCoordinator 的装配关注点,
 	// 由更上层为每个 group 各 New 一个;此处只 resolve 本组)。把组级覆盖合并掉(传 nil = 默认组)。
@@ -65,7 +62,7 @@ func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[handlerKey
 	// 构造本组 KeyLayout(cluster 下包 {base} hash-tag 使同 slot)。
 	layout := buildGroupLayout(client, resolved.DefaultGroup, resolved.Profile)
 
-	// nodeID:本节点在 consumer group / 锁 holder / 心跳 ZSET member 的稳定标识。
+	// consumer 和心跳复用稳定节点身份，锁 holder 在每次抢占时另加独立任期身份。
 	nodeID := "node-" + randToken()
 
 	// 复制 handlers(防外部后续改动影响只读表)。
@@ -89,65 +86,81 @@ func New(client redis.UniversalClient, cfg PartitionCfg, handlers map[handlerKey
 	return c, nil
 }
 
-// Start 启动运行时(多节点公平再平衡):bootstrap fence(V2)→ 起 coordinator + 5 个后台任务。
+// Start 业务作用: 准备消费 fencing 并一次性开放后台协调与消费任务。
+// 参数说明:
+//   - ctx: 启动准备期限，不作为启动成功后的运行期限。
 //
-// 序(对照 Rust start):
-//  1. started CAS 防重复启动;
-//  2. 建两个 ctx——bgCtx(后台任务:5 个 bg loop)与 coordCtx(coordinator drain);
-//     停机时**先**取消 bgCtx 停后台(coordinator 仍持锁),**再**取消 coordCtx drain(对照 shutdown 序);
-//  3. V2 profile:fencing.bootstrap 注入 fenceMeta(失败 fail-closed 返回 err);
-//  4. **先起 coordinator**(保证 eventCh 有消费者),再起 5 个后台任务;
-//  5. 5 个后台任务全部 bgWG.Add(1) + 挂 bgCtx:
-//     rebalanceLoop / wakeLoop / controlLoop / sweepLoop / autoTrimLoop。
-//
-// 多节点改造要点:**不再在 Start 里 claim 全部分区**——claim 改由 rebalanceLoop 按 fair 配额抢占
-// (启动立即跑一轮 rebalanceOnce → 发 evClaimAcquired)。先起 coordinator 再起 rebalanceLoop,
-// 确保 rebalanceOnce 发事件时 eventCh 已有消费者(否则阻塞)。
-//
-// 注意:worker/recovery 仍挂 context.Background()(在 onClaimAcquired/spawnRecovery 内),**不挂 bgCtx**——
-// 两阶段停机阶段① bgCancel 停这 5 个 bg 任务,但 coordinator 仍须 drain 在途批次,worker 必须能跑完并
-// 发 WorkFinished;若 worker 挂 bgCtx,阶段① 即杀 worker → drain 空等到 deadline。该修复保留不动。
+// 返回: 成功后运行时持续工作；准备失败或启动期间 Shutdown 返回错误，不开放消费。
+// 运行时只能启动一次，关闭后不能再次启动。
 func (c *PollCoordinator) Start(ctx context.Context) error {
+	if ctx == nil {
+		return ErrLifecycleContext
+	}
+	c.lifecycleMu.Lock()
+	if c.closing.Load() {
+		c.lifecycleMu.Unlock()
+		return ErrCoordinatorClosed
+	}
 	if !c.started.CompareAndSwap(false, true) {
+		c.lifecycleMu.Unlock()
 		return errConfig("partition 组已启动,拒绝重复 Start")
 	}
+	startup, stopStartup := context.WithCancel(ctx)
+	c.startupCancel = stopStartup
+	c.startupDone = make(chan struct{})
+	startupDone := c.startupDone
+	c.lifecycleMu.Unlock()
+	defer func() {
+		// 准备过程即使异常退栈也必须结束启动责任，不能留下永远无法排干的启动等待。
+		stopStartup()
+		c.lifecycleMu.Lock()
+		c.startupCancel = nil
+		c.lifecycleMu.Unlock()
+		close(startupDone)
+	}()
 
-	// 两阶段停机的两个 ctx:bgCtx 先停(后台副作用),coordCtx 后停(coordinator 仍持锁 drain)。
+	var meta *fenceMeta
+	var err error
+	if c.cfg.Profile == ProfileRustV2 {
+		meta, err = bootstrap(startup, c.client, c.layout, c.cfg.Namespace, 1)
+	}
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if err != nil {
+		return err
+	}
+	// 先复验启动权限，再发布任务；准备完成不代表 Shutdown 之后仍有激活权。
+	if c.closing.Load() {
+		return ErrCoordinatorClosed
+	}
+	if err := startup.Err(); err != nil {
+		return err
+	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	coordCtx, coordCancel := context.WithCancel(context.Background())
 	c.bgCtx = bgCtx
 	c.bgCancel = bgCancel
 	c.cancel = coordCancel
 	c.cancelCh = coordCtx.Done()
+	c.fenceMeta = meta
 
-	// ── ① V2 fencing bootstrap(profile 驱动;JavaV1 无 fence,fenceMeta 留 nil)──
-	if c.cfg.Profile == ProfileRustV2 {
-		meta, err := bootstrap(ctx, c.client, c.layout, c.cfg.Namespace, 1)
-		if err != nil {
-			// fail-closed:fence 未就绪则不启动(已置 started,但未起任何 goroutine,直接返回)。
-			return err
-		}
-		c.fenceMeta = meta
-	}
-
-	// ── ② 起 coordinator(必须先于发 claim 事件,确保 eventCh 有消费者)──
+	// 事件接收者先就绪，再开放后台抢占；worker 使用独立任期，普通停机保留成功确认窗口。
 	c.coordWG.Add(1)
 	go c.coordinatorLoop(coordCtx)
-
-	// ── ③ 起 5 个后台任务(全挂 bgCtx,入 bgWG)──
-	// rebalanceLoop 启动即跑一轮 rebalanceOnce(心跳 + fair 抢占),故必须在 coordinator 之后起。
 	c.bgWG.Add(5)
-	go c.rebalanceLoop(bgCtx) // 公平再平衡 + 心跳(取代旧 heartbeatLoop)
-	go c.wakeLoop(bgCtx)      // wake 订阅:加速兄弟接管
-	go c.controlLoop(bgCtx)   // 管理命令 control 回路(owner-fenced)
-	go c.sweepLoop(bgCtx)     // orphan sweep:收编死 consumer 残留 PEL
-	go c.autoTrimLoop(bgCtx)  // leader-only stream auto-trim
+	go c.rebalanceLoop(bgCtx)
+	go c.wakeLoop(bgCtx)
+	go c.controlLoop(bgCtx)
+	go c.sweepLoop(bgCtx)
+	go c.autoTrimLoop(bgCtx)
 	return nil
 }
 
-// heartbeatNowMs 心跳/再平衡时基(RustV2=Redis TIME 全集群同源;JavaV1=本机墙钟,与 Java 混跑)。
-// 由 rebalanceOnce 复用(心跳 ZADD score + 清过期边界共用此时基)。
-// 失败返回 0(调用方跳过本轮)。
+// heartbeatNowMs 业务作用: 为成员心跳和过期判定取得 profile 对应的时间证据。
+// 参数说明:
+//   - ctx: 本次时钟查询的取消信号。
+//
+// 返回: RustV2 返回 Redis 时间，JavaV1 返回本机毫秒；查询失败返回零，由调用方放弃本轮。
 func (c *PollCoordinator) heartbeatNowMs(ctx context.Context) uint64 {
 	if c.cfg.Profile == ProfileRustV2 {
 		ms, err := redisNowMs(ctx, c.client)
@@ -159,12 +172,15 @@ func (c *PollCoordinator) heartbeatNowMs(ctx context.Context) uint64 {
 	return uint64(time.Now().UnixMilli())
 }
 
-// Publish 发布一条消息到指定分区(对照 Rust publish)。
-//   - 守门 topic/event 非空(不沿用 Java 静默 null);
-//   - 组标准 JSON Envelope → XADD layout.Stream(p) * DATA_FIELD body;
-//   - 返回服务端生成的 entry ID。
+// Publish 业务作用: 将标准事件信封写入指定物理分区。
+// 参数说明:
+//   - ctx: 调用方管理的发布期限。
+//   - topic: 业务主题。
+//   - event: 业务事件名称。
+//   - p: 目标物理分区。
+//   - data: 可编码业务正文或已编码 JSON。
 //
-// data 为任意可 JSON 序列化值(已是 json.RawMessage / []byte 时按原文嵌入)。
+// 返回: 成功返回 Redis entry ID；编码或远端失败返回错误，网络错误不证明未写入。发布不属于消费停机的等待范围。
 func (c *PollCoordinator) Publish(ctx context.Context, topic, event string, p uint32, data any) (string, error) {
 	if topic == "" || event == "" {
 		return "", errConfig("InvalidPublish: topic/event 不得为空(topic=%q event=%q)", topic, event)
@@ -185,75 +201,32 @@ func (c *PollCoordinator) Publish(ctx context.Context, topic, event string, p ui
 	return id, nil
 }
 
-// PublishRoundRobin 无路由 key 时全局轮转均摊到各分区(对照 Rust publish_round_robin)。
+// PublishRoundRobin 业务作用: 为无业务路由键的消息轮转选择物理分区。
+// 参数说明:
+//   - ctx: 调用方管理的发布期限。
+//   - topic: 业务主题。
+//   - event: 业务事件名称。
+//   - data: 业务正文。
+//
+// 返回: 返回实际写入的 entry ID 或发布错误；轮转不提供同业务键顺序。
 func (c *PollCoordinator) PublishRoundRobin(ctx context.Context, topic, event string, data any) (string, error) {
 	p := uint32(c.rrCounter.Add(1)-1) % c.count
 	return c.Publish(ctx, topic, event, p, data)
 }
 
-// ClaimedPartitions 诊断:当前本节点持有的分区列表(拷贝)。
-func (c *PollCoordinator) ClaimedPartitions() []uint32 { return c.snapshotClaimed() }
-
-// Shutdown 两阶段停机(对照 Rust shutdown 的所有权正确序):
-//  1. **先停后台任务**(bgCancel:心跳 + 各 worker/recovery 用的是 bgCtx 派生)并在 deadline 内等
-//     bgWG——此期间 coordinator **仍持锁运行、看门狗续租**;
-//  2. **再**关 coordinator(cancel + 发 evShutdown):drain 在途批次 → 逐分区 unlock(loop.go
-//     drainAndExit),deadline 内等 coordWG;
-//  3. 摘心跳 ZREM(剩余 deadline 内,best-effort)。
-//
-// 全程绝对 deadline(cfg.DrainTimeoutMs);超时即返回,靠锁 lease + 心跳 TTL 兜底,不强杀 goroutine。
-func (c *PollCoordinator) Shutdown(ctx context.Context) error {
-	if !c.started.Load() {
-		return nil // 未启动:幂等。
-	}
-	deadline := time.Now().Add(time.Duration(c.cfg.DrainTimeoutMs) * time.Millisecond)
-
-	// ── ① 先停后台任务(心跳),等其退出(coordinator 此时仍持锁,管理/心跳副作用在持锁期内收尾)──
-	if c.bgCancel != nil {
-		c.bgCancel()
-	}
-	// 注意:worker/recovery 也挂在 bgCtx 上,bgCancel 会一并取消它们——这与 Rust 略有差异
-	// (Rust worker 挂 cancel 而非 bg_cancel);但本 Go 实现里 onClaimAcquired 用 c.bgCtx 派生 worker
-	// ctx,故 bgCancel 即停 worker。coordinator drainAndExit 仍会 waitChan 等 workerDone,语义自洽:
-	// worker 收到 ctx 取消后不发终态、消息留 PEL,由重启/新 owner 收编(at-least-once)。
-	waitWG(&c.bgWG, deadline)
-
-	// ── ② 再关 coordinator → drain 在途批次 + 逐分区 unlock ──
-	if c.cancel != nil {
-		c.cancel()
-	}
-	done := make(chan struct{})
-	// coordinator 可能已因 cancel 退出事件循环——send 失败(走 cancelCh)说明已在 drain。
-	select {
-	case c.eventCh <- event{kind: evShutdown, done: done}:
-		// 等 coordinator drainAndExit 关闭 done(其在 deadline 内逐分区 unlock)。
-		waitChanClose(done, deadline)
-	case <-c.cancelCh:
-		// coordinator 已收到 cancel,自行 drainAndExit;等 coordWG 即可。
-	case <-time.After(time.Until(deadline)):
-	}
-	// 兜底等 coordinator goroutine 真正退出(deadline 内)。
-	waitWG(&c.coordWG, deadline)
-
-	// ── ③ 摘心跳 ZREM(剩余 deadline 内 best-effort)──
-	if time.Now().Before(deadline) {
-		rctx, cancel := context.WithDeadline(context.Background(), deadline)
-		_ = c.client.ZRem(rctx, c.layout.Nodes(), c.nodeID).Err()
-		cancel()
-	}
-	return nil
+// ClaimedPartitions 业务作用: 为运行观测取得当前持有分区的独立快照。
+// 参数说明: 无。
+// 返回: 返回分区编号副本；空列表不证明历史 worker 或释放责任已排干。
+func (c *PollCoordinator) ClaimedPartitions() []uint32 {
+	return c.snapshotClaimed()
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// 公开管理方法(单节点 owner 进程内直调;对照 Rust resume_parked/drop_parked/... )
+// ResumeParked 业务作用: 以当前 owner 凭据恢复隔离消息，并通知消费状态机重新接管。
+// 参数说明:
+//   - ctx: 管理操作期限。
+//   - p: 隔离消息所在分区。
 //
-// 流程一律:requireOwnerDirect(构造 owner-fenced 凭据;非 owner / 失锁 → 拒绝)→ disposition.X
-//   → 发 evParkResolved(让 coordinator 把 Parked → Recovering 收编 retryable 再 Ready)。
-// 跨节点路由(任意节点提交、owner 执行)是多节点 command outbox 形态(P2,见 command.go),
-// 本单节点 owner==本节点,直调即可。
-// ─────────────────────────────────────────────────────────────────────────
-
-// ResumeParked 恢复 Park 消息回源 stream,并通知 coordinator 恢复消费。
+// 返回: 成功返回重发 ID；失权或转换不确定返回错误，调用方须保留原操作责任。
 func (c *PollCoordinator) ResumeParked(ctx context.Context, p uint32) ([]string, error) {
 	of, err := c.requireOwnerDirect(ctx, p)
 	if err != nil {
@@ -267,7 +240,12 @@ func (c *PollCoordinator) ResumeParked(ctx context.Context, p uint32) ([]string,
 	return ids, nil
 }
 
-// DropParked 放弃 Park 消息(payload 删除,marker 终态 Dropped 留审计),并通知 coordinator 恢复消费。
+// DropParked 业务作用: 以当前 owner 凭据丢弃隔离正文并保留终态标记。
+// 参数说明:
+//   - ctx: 管理操作期限。
+//   - p: 隔离消息所在分区。
+//
+// 返回: 成功返回 nil；失权或持久转换失败返回错误，不据未知结果删除本地责任。
 func (c *PollCoordinator) DropParked(ctx context.Context, p uint32) error {
 	of, err := c.requireOwnerDirect(ctx, p)
 	if err != nil {
@@ -280,7 +258,12 @@ func (c *PollCoordinator) DropParked(ctx context.Context, p uint32) error {
 	return nil
 }
 
-// DlqParked 把 Park 消息发布到 DLQ stream,并通知 coordinator 恢复消费。
+// DlqParked 业务作用: 以当前 owner 凭据将隔离消息推进到死信流。
+// 参数说明:
+//   - ctx: 管理操作期限。
+//   - p: 隔离消息所在分区。
+//
+// 返回: 成功返回死信消息 ID；不确定结果返回错误，后续应沿原操作状态恢复。
 func (c *PollCoordinator) DlqParked(ctx context.Context, p uint32) ([]string, error) {
 	of, err := c.requireOwnerDirect(ctx, p)
 	if err != nil {
@@ -294,12 +277,22 @@ func (c *PollCoordinator) DlqParked(ctx context.Context, p uint32) ([]string, er
 	return ids, nil
 }
 
-// ParkedID 查询分区 Park 状态(nil = 未 Park;损坏态返回错误,不误报 None)。
+// ParkedID 业务作用: 读取分区的隔离状态以供管理操作定位。
+// 参数说明:
+//   - ctx: 查询期限。
+//   - p: 目标分区。
+//
+// 返回: 无隔离状态返回 nil，存在时返回其身份；损坏或查询失败返回错误。
 func (c *PollCoordinator) ParkedID(ctx context.Context, p uint32) (*string, error) {
 	return parkedID(ctx, c.client, c.layout, p)
 }
 
-// ForceRepublish 仅 ResumeIndeterminate 可调(显式接受重复/变序风险),成功后恢复消费。
+// ForceRepublish 业务作用: 在管理方接受重复和变序后推进不确定重发状态。
+// 参数说明:
+//   - ctx: 管理操作期限。
+//   - p: 需要处理的分区。
+//
+// 返回: 状态允许且权威有效时返回重发 ID；其它状态或失权拒绝执行。
 func (c *PollCoordinator) ForceRepublish(ctx context.Context, p uint32) ([]string, error) {
 	of, err := c.requireOwnerDirect(ctx, p)
 	if err != nil {
@@ -313,7 +306,12 @@ func (c *PollCoordinator) ForceRepublish(ctx context.Context, p uint32) ([]strin
 	return ids, nil
 }
 
-// ForceTakeover 强制接管卡死的在途 *Publishing/Dropping(原 op 已死),成功后恢复消费。
+// ForceTakeover 业务作用: 在原管理动作已终止的前提下接管卡住的隔离转换。
+// 参数说明:
+//   - ctx: 管理操作期限。
+//   - p: 需要接管的分区。
+//
+// 返回: 成功返回续作产生的 ID；前置状态或 owner 不符返回错误。
 func (c *PollCoordinator) ForceTakeover(ctx context.Context, p uint32) ([]string, error) {
 	of, err := c.requireOwnerDirect(ctx, p)
 	if err != nil {
@@ -327,20 +325,42 @@ func (c *PollCoordinator) ForceTakeover(ctx context.Context, p uint32) ([]string
 	return ids, nil
 }
 
-// notifyParkResolved 向 coordinator 发 evParkResolved(bgCtx 取消时丢弃无害)。
+// notifyParkResolved 业务作用: 将已落盘的隔离转换通知 coordinator，不重新解释远端结果。
+// 参数说明:
+//   - p: 隔离状态已改变的分区。
+//
+// 返回: 无返回值；运行时未激活或已关闭通知入口时不再触发消费恢复。
 func (c *PollCoordinator) notifyParkResolved(p uint32) {
+	c.lifecycleMu.Lock()
+	background := c.bgCtx
+	closed := c.closing.Load()
+	c.lifecycleMu.Unlock()
+	if background == nil || closed {
+		return
+	}
 	select {
-	case c.eventCh <- event{kind: evParkResolved, p: p}:
-	case <-c.bgCtx.Done():
+	case c.eventCh <- event{
+		kind: evParkResolved,
+		p:    p,
+	}:
+	case <-background.Done():
 	}
 }
 
 // ─── 小工具 ───
 
-// encodeEnvelope 组标准 JSON Envelope body(data 已是 json.RawMessage/[]byte 时原文嵌入,
-// 否则 json.Marshal)。对照 Rust publish 的 serde_json::to_value + to_vec。
+// encodeEnvelope 业务作用: 将发布参数编码为共享 Stream 事件信封。
+// 参数说明:
+//   - topic: 主题原文。
+//   - event: 事件名原文。
+//   - data: 可序列化正文或原始 JSON。
+//
+// 返回: 成功返回 JSON 字节；正文不合法或序列化失败返回错误，不发送远端请求。
 func encodeEnvelope(topic, event string, data any) ([]byte, error) {
-	env := Envelope{Topic: topic, Event: event}
+	env := Envelope{
+		Topic: topic,
+		Event: event,
+	}
 	switch d := data.(type) {
 	case nil:
 		// data 省略(omitempty)。
@@ -360,28 +380,4 @@ func encodeEnvelope(topic, event string, data any) ([]byte, error) {
 		return nil, errCodec("Envelope 序列化失败: %v", err)
 	}
 	return body, nil
-}
-
-// waitWG 等 WaitGroup 归零,最多到 deadline(超时返回,不强杀)。
-func waitWG(wg *sync.WaitGroup, deadline time.Time) {
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	waitChanClose(done, deadline)
-}
-
-// waitChanClose 等 ch 关闭,最多到 deadline。
-func waitChanClose(ch chan struct{}, deadline time.Time) {
-	d := time.Until(deadline)
-	if d < 0 {
-		d = 0
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ch:
-	case <-t.C:
-	}
 }

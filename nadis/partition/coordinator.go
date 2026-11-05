@@ -10,19 +10,7 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-// coordinator.go —— 单分区组运行时 PollCoordinator（对照 Rust runtime/GroupRuntime + coordinator.rs）。
-//
-// 不变量（每条对应 Rust 文档审定结论）：
-//  1. 串行：同分区同时最多一个在途批次（worker mailbox 容量 1，generation 过滤迟到事件）；
-//  2. 背压：拉取前 batch permit（Semaphore=InflightMax）；拿不到的 Ready 分区本轮不拉，消息留 Redis；
-//  3. NOBLOCK 合批：所有 Ready 分区一条多 stream XREADGROUP（非阻塞）；
-//  4. fencing：业务调用前 + ACK 前 holds 双检查（V1）/ V2 fenced ACK Lua；Unknown/Lost 不 ACK；
-//  5. 失败重投走 PEL：HandlerFailed → RetryBackoff，到期先拿 permit 再走 retry-op CAS 重投；
-//  6. 再平衡：心跳 ZADD → 清过期 → fair=ceil(count/alive)；欠额 tryLock 抢占、超额释放后 wake；
-//  7. 停机：先停后台任务（持锁期内）→ 关 coordinator drain → 逐分区 unlock → 摘心跳 → wake。
-//
-// Rust→Go：tokio mpsc→chan、CancellationToken→context、Semaphore→x/sync/semaphore、
-// JoinHandle/abort→goroutine+WaitGroup（不强杀，靠 ctx 取消 + lease 兜底）。
+// coordinator 统一归约分区状态；批次、历史任务和锁释放分别保留生命周期责任。
 
 // ── claim 状态机 ──
 
@@ -108,7 +96,7 @@ type ownerCtx struct {
 	counter uint64
 }
 
-// PollCoordinator 一个分区组的全部运行时（对照 Rust GroupRuntime）。
+// PollCoordinator 管理一个分区组的消费运行时；使用方共享 New 返回的指针，不按值复制该 owner。
 type PollCoordinator struct {
 	client redis.UniversalClient
 	lock   Locker
@@ -155,6 +143,17 @@ type PollCoordinator struct {
 	// bgWG 后台任务等待组；coordWG coordinator 等待组。
 	bgWG    sync.WaitGroup
 	coordWG sync.WaitGroup
+	// workerWG 包含已失权或已从 slots 移除的 worker 与恢复任务，不能只根据当前分区表判断退出。
+	workerWG sync.WaitGroup
+	guardWG  sync.WaitGroup
+	guardMu  sync.Mutex
+	guards   map[*lockGuardState]*LockGuard
+
+	lifecycleMu   sync.Mutex
+	startupDone   chan struct{}
+	startupCancel context.CancelFunc
+	shutdownDone  chan struct{}
+	closing       atomic.Bool
 
 	// running 防重复 Start。
 	started atomic.Bool
@@ -165,29 +164,54 @@ type sweepTicket struct {
 	generation uint64
 }
 
-// lockPrefix 本组锁前缀（resolve 后存于 cfg.LockPrefix）。
-func (c *PollCoordinator) lockPrefix() string { return c.cfg.LockPrefix }
+// lockPrefix 业务作用: 提供运行时冻结的物理锁前缀。
+// 参数说明: 无。
+// 返回: 返回配置前缀，不在调用时重新解析来源。
+func (c *PollCoordinator) lockPrefix() string {
+	return c.cfg.LockPrefix
+}
 
-func (c *PollCoordinator) cfgBatch() int { return c.cfg.BatchSize }
+// cfgBatch 业务作用: 提供当前运行时单次读取的批量上限。
+// 参数说明: 无。
+// 返回: 返回构造时解析的 BatchSize。
+func (c *PollCoordinator) cfgBatch() int {
+	return c.cfg.BatchSize
+}
 
-// lockKeyFull 分区锁完整 key（fenced Lua 用）。
+// lockKeyFull 业务作用: 绑定分区编号到本来源的完整锁键。
+// 参数说明:
+//   - p: 物理分区编号。
+//
+// 返回: 返回配置前缀与组布局组成的 Redis 锁键。
 func (c *PollCoordinator) lockKeyFull(p uint32) string {
 	return lockFullKey(c.lockPrefix(), c.layout, p)
 }
 
-// snapshotClaimed 诊断：当前持有分区（拷贝）。
+// snapshotClaimed 业务作用: 提供当前持有分区的并发安全观测副本。
+// 参数说明: 无。
+// 返回: 返回独立切片，不提供后续动作的持有证明。
 func (c *PollCoordinator) snapshotClaimed() []uint32 {
 	c.claimedMu.RLock()
 	defer c.claimedMu.RUnlock()
 	return append([]uint32(nil), c.claimed...)
 }
 
+// addClaimed 业务作用: 发布一个已建立的分区持有状态供后台协调观察。
+// 参数说明:
+//   - p: 已由 coordinator 接受的分区。
+//
+// 返回: 无返回值；向当前持有快照加入分区。
 func (c *PollCoordinator) addClaimed(p uint32) {
 	c.claimedMu.Lock()
 	c.claimed = append(c.claimed, p)
 	c.claimedMu.Unlock()
 }
 
+// removeClaimed 业务作用: 撤下已经失权或让出的分区观测状态。
+// 参数说明:
+//   - p: 需要移除的分区。
+//
+// 返回: 无返回值；不再将该分区计入当前配额，但不代表历史责任退出。
 func (c *PollCoordinator) removeClaimed(p uint32) {
 	c.claimedMu.Lock()
 	out := c.claimed[:0]
@@ -200,24 +224,43 @@ func (c *PollCoordinator) removeClaimed(p uint32) {
 	c.claimedMu.Unlock()
 }
 
+// clearClaimed 业务作用: 在消费退出时清空当前持有分区的观测状态。
+// 参数说明: 无。
+// 返回: 无返回值；不改变独立登记的 worker 与 guard 责任。
 func (c *PollCoordinator) clearClaimed() {
 	c.claimedMu.Lock()
 	c.claimed = nil
 	c.claimedMu.Unlock()
 }
 
+// putOwnerCtx 业务作用: 发布已取得任期凭据的管理操作资格。
+// 参数说明:
+//   - p: 任期所属分区。
+//   - oc: 真实 holder 与 counter，不接受预占位凭据。
+//
+// 返回: 无返回值；管理操作后续仍需在远端提交点复验。
 func (c *PollCoordinator) putOwnerCtx(p uint32, oc ownerCtx) {
 	c.ownerCtxMu.Lock()
 	c.ownerCtxs[p] = oc
 	c.ownerCtxMu.Unlock()
 }
 
+// removeOwnerCtx 业务作用: 撤销一个分区的后续管理操作准入。
+// 参数说明:
+//   - p: 已失权或让出的分区。
+//
+// 返回: 无返回值；已发出的远端动作仍由其调用方保留结果责任。
 func (c *PollCoordinator) removeOwnerCtx(p uint32) {
 	c.ownerCtxMu.Lock()
 	delete(c.ownerCtxs, p)
 	c.ownerCtxMu.Unlock()
 }
 
+// hasOwnerCtx 业务作用: 判断本地是否仍登记该分区的管理资格。
+// 参数说明:
+//   - p: 目标分区。
+//
+// 返回: 登记存在返回 true；该判断不能替代远端 owner 校验。
 func (c *PollCoordinator) hasOwnerCtx(p uint32) bool {
 	c.ownerCtxMu.Lock()
 	_, ok := c.ownerCtxs[p]
@@ -225,13 +268,21 @@ func (c *PollCoordinator) hasOwnerCtx(p uint32) bool {
 	return ok
 }
 
+// clearOwnerCtx 业务作用: 在最终消费退出时撤销全部分区的管理资格。
+// 参数说明: 无。
+// 返回: 无返回值；之后不能再构造本运行时的 owner 凭据。
 func (c *PollCoordinator) clearOwnerCtx() {
 	c.ownerCtxMu.Lock()
 	c.ownerCtxs = make(map[uint32]ownerCtx)
 	c.ownerCtxMu.Unlock()
 }
 
-// ownerFence 构造分区 owner-fenced 转换凭据（非 owner → nil）。
+// ownerFence 业务作用: 把稳定管理操作身份绑定到当前分区任期。
+// 参数说明:
+//   - p: 目标分区。
+//   - operationID: 本次管理动作的稳定身份。
+//
+// 返回: 本地资格存在时返回远端条件转换凭据，否则返回 nil。
 func (c *PollCoordinator) ownerFence(p uint32, operationID string) *ownerLease {
 	c.ownerCtxMu.Lock()
 	oc, ok := c.ownerCtxs[p]
@@ -257,7 +308,12 @@ func (c *PollCoordinator) ownerFence(p uint32, operationID string) *ownerLease {
 	}
 }
 
-// requireOwnerForOp command 路径用命令稳定 op 构造凭据。
+// requireOwnerForOp 业务作用: 为命令消费路径获取该操作的当前任期凭据。
+// 参数说明:
+//   - p: 目标分区。
+//   - operationID: 命令携带的稳定操作身份。
+//
+// 返回: 有资格返回凭据；未登记或已失权返回所有权错误。
 func (c *PollCoordinator) requireOwnerForOp(p uint32, operationID string) (*ownerLease, error) {
 	of := c.ownerFence(p, operationID)
 	if of == nil {
@@ -266,7 +322,12 @@ func (c *PollCoordinator) requireOwnerForOp(p uint32, operationID string) (*owne
 	return of, nil
 }
 
-// requireOwnerDirect direct API 的 owner 凭据（op_id 稳定派生自 (p, park_id)，崩溃重入同 op 续作）。
+// requireOwnerDirect 业务作用: 从当前隔离状态派生直接管理动作身份并绑定任期。
+// 参数说明:
+//   - ctx: 隔离状态读取期限。
+//   - p: 目标分区。
+//
+// 返回: 成功返回可供远端复验的凭据；读取失败或非 owner 返回错误。
 func (c *PollCoordinator) requireOwnerDirect(ctx context.Context, p uint32) (*ownerLease, error) {
 	parkID, err := hgetStr(ctx, c.client, markerKey(c.layout, p), "park_id")
 	if err != nil {

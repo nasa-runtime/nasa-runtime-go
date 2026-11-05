@@ -8,6 +8,14 @@ import (
 // events.go —— coordinator 事件归约（对照 Rust runtime/coordinator.rs handle_event）。
 // coordinator 独占写 slots；WorkFinished/Recovery 按 generation 幂等过滤迟到事件。
 
+// handleEvent 业务作用: 由单一 coordinator 归约跨任务事件，避免并发修改分区状态。
+// 参数说明:
+//   - ctx: coordinator 关闭信号。
+//   - slots: 当前持有分区状态表。
+//   - ev: 待归约的事件。
+//   - shutdownAck: 可选的停机完成通知。
+//
+// 返回: 无返回值；只推进事件对应的当前状态，迟到事件由各归约器拒绝。
 func (c *PollCoordinator) handleEvent(ctx context.Context, slots map[uint32]*claimSlot, ev event, shutdownAck *chan struct{}) {
 	switch ev.kind {
 	case evWorkFinished:
@@ -27,6 +35,12 @@ func (c *PollCoordinator) handleEvent(ctx context.Context, slots map[uint32]*cla
 	}
 }
 
+// onWorkFinished 业务作用: 将本代批次结果推进为可读、待重投或失权状态。
+// 参数说明:
+//   - slots: 当前持有分区状态表。
+//   - ev: 携带批次 generation 的完成事件。
+//
+// 返回: 无返回值；不匹配的完成事件不改变当前状态，成功 ID 不进入业务重投。
 func (c *PollCoordinator) onWorkFinished(slots map[uint32]*claimSlot, ev event) {
 	s, ok := slots[ev.p]
 	if !ok || s.state != stateInFlight || s.generation != ev.generation {
@@ -71,8 +85,20 @@ func (c *PollCoordinator) onWorkFinished(slots map[uint32]*claimSlot, ev event) 
 	}
 }
 
+// onClaimAcquired 业务作用: 接受已领取的分区 guard，准备持久状态后开放该任期 worker。
+// 参数说明:
+//   - ctx: coordinator 关闭信号。
+//   - slots: 当前持有分区状态表。
+//   - ev: 携带新 guard 的抢占结果。
+//
+// 返回: 无返回值；关闭、重复持有或证据不足时只释放 guard，不开放业务。
 func (c *PollCoordinator) onClaimAcquired(ctx context.Context, slots map[uint32]*claimSlot, ev event) {
 	p := ev.p
+	// 停机期间可能收到已经在远端完成的抢占，保留释放责任但不得开放新消费任期。
+	if c.closing.Load() || ctx.Err() != nil {
+		go releaseGuard(ev.guard)
+		return
+	}
 	if _, exists := slots[p]; exists {
 		// 重复抢占（理论不可达：锁互斥）；释放多余 guard。
 		go func(g *LockGuard) {
@@ -114,8 +140,14 @@ func (c *PollCoordinator) onClaimAcquired(ctx context.Context, slots map[uint32]
 		}
 		fk, round, nonce := c.fenceFields()
 		lease := &ownerLease{
-			partition: p, operationID: dispo.operationID, holder: ev.guard.Holder(),
-			lockKey: ev.guard.LockKey(), fenceKey: fk, round: round, nonce: nonce, counter: counter,
+			partition:   p,
+			operationID: dispo.operationID,
+			holder:      ev.guard.Holder(),
+			lockKey:     ev.guard.LockKey(),
+			fenceKey:    fk,
+			round:       round,
+			nonce:       nonce,
+			counter:     counter,
 		}
 		if _, derr := dlqFromParked(ctx, c.client, c.layout, p, lease); derr == nil {
 			initial = stateRecovering
@@ -134,7 +166,10 @@ func (c *PollCoordinator) onClaimAcquired(ctx context.Context, slots map[uint32]
 	if stamp != nil {
 		counter = stamp.counter
 	}
-	c.putOwnerCtx(p, ownerCtx{holder: holder, counter: counter})
+	c.putOwnerCtx(p, ownerCtx{
+		holder:  holder,
+		counter: counter,
+	})
 
 	// 预先建消费者组（MKSTREAM，start "0"，BUSYGROUP 忽略）。
 	// 【为什么必须在这里建组】XAUTOCLAIM(recoverPEL) 与 XREADGROUP 都要求组先存在。
@@ -153,11 +188,20 @@ func (c *PollCoordinator) onClaimAcquired(ctx context.Context, slots map[uint32]
 	workCh := make(chan workBatch, 1)
 	workerDone := make(chan struct{})
 	s := &claimSlot{
-		state: initial, guard: ev.guard, workCh: workCh,
-		workerCancel: wcancel, workerDone: workerDone,
-		generation: 0, stamp: stamp, parkID: parkID,
+		state:        initial,
+		guard:        ev.guard,
+		workCh:       workCh,
+		workerCancel: wcancel,
+		workerDone:   workerDone,
+		generation:   0,
+		stamp:        stamp,
+		parkID:       parkID,
 	}
-	go c.workerLoop(wctx, p, holder, stamp, workCh, workerDone)
+	c.workerWG.Add(1)
+	go func() {
+		defer c.workerWG.Done()
+		c.workerLoop(wctx, p, holder, stamp, workCh, workerDone)
+	}()
 	slots[p] = s
 	c.addClaimed(p)
 
@@ -166,6 +210,12 @@ func (c *PollCoordinator) onClaimAcquired(ctx context.Context, slots map[uint32]
 	}
 }
 
+// onRecoveryFinished 业务作用: 将完整 PEL 恢复结果交给有额度约束的重投路径。
+// 参数说明:
+//   - slots: 当前持有分区状态表。
+//   - ev: 恢复结果及其 generation。
+//
+// 返回: 无返回值；仅当前恢复代有效，空 PEL 回到可读状态。
 func (c *PollCoordinator) onRecoveryFinished(slots map[uint32]*claimSlot, ev event) {
 	s, ok := slots[ev.p]
 	if !ok || s.state != stateRecovering || s.generation != ev.generation {
@@ -182,6 +232,12 @@ func (c *PollCoordinator) onRecoveryFinished(slots map[uint32]*claimSlot, ev eve
 	s.until = time.Now().Add(time.Second)
 }
 
+// onOrphansClaimed 业务作用: 把当前空闲任期发现的孤立 PEL 责任交给重投状态。
+// 参数说明:
+//   - slots: 当前持有分区状态表。
+//   - ev: 孤立消息 ID 与扫描 generation。
+//
+// 返回: 无返回值；过期或正在执行的任期不接受扫描结果覆盖。
 func (c *PollCoordinator) onOrphansClaimed(slots map[uint32]*claimSlot, ev event) {
 	if len(ev.ids) == 0 {
 		return
@@ -198,6 +254,12 @@ func (c *PollCoordinator) onOrphansClaimed(slots map[uint32]*claimSlot, ev event
 	}
 }
 
+// onReleaseExcess 业务作用: 从可安全迁移的分区中让出超额配额。
+// 参数说明:
+//   - slots: 当前持有分区状态表。
+//   - ev: 本轮需要让出的数量。
+//
+// 返回: 无返回值；撤准入并请求释放，远端未确认的 guard 仍在整体停机责任中。
 func (c *PollCoordinator) onReleaseExcess(slots map[uint32]*claimSlot, ev event) {
 	// 只挑明确可安全迁移的 Ready/Backoff（RetryBackoff/Parked/Recovering/InFlight 都不可让出）。
 	var victims []uint32
@@ -238,7 +300,17 @@ func (c *PollCoordinator) onReleaseExcess(slots map[uint32]*claimSlot, ev event)
 	}
 }
 
+// onParkResolved 业务作用: 将已解除隔离的当前分区重新纳入 PEL 恢复。
+// 参数说明:
+//   - slots: 当前持有分区状态表。
+//   - ev: 已落盘的管理转换通知。
+//
+// 返回: 无返回值；关闭或状态不符时不开放新恢复任务。
 func (c *PollCoordinator) onParkResolved(slots map[uint32]*claimSlot, ev event) {
+	// 管理转换已落盘，但消费已进入排干；后续恢复交给下一次运行时接管。
+	if c.closing.Load() {
+		return
+	}
 	// resume/drop/dlq 完成后**不直接 Ready**：先 Recovering 收编当前 PEL（含 retryable 子集），收编完才 Ready。
 	s, ok := slots[ev.p]
 	if !ok || s.state != stateParked {
@@ -250,8 +322,17 @@ func (c *PollCoordinator) onParkResolved(slots map[uint32]*claimSlot, ev event) 
 	c.spawnRecovery(slots, ev.p, s.generation)
 }
 
-// spawnRecovery 起 PEL 收编协程（XAUTOCLAIM min_idle=0），完成经 RecoveryFinished 回灌。
+// spawnRecovery 业务作用: 登记并启动当前分区的 PEL 接管任务，保留被替换任务的退出责任。
+// 参数说明:
+//   - slots: 当前持有分区状态表。
+//   - p: 待恢复的分区。
+//   - generation: 本轮恢复结果绑定的状态代际。
+//
+// 返回: 无返回值；关闭时不启动，成功扫描通过事件移交结果，取消时保留远端 PEL。
 func (c *PollCoordinator) spawnRecovery(slots map[uint32]*claimSlot, p uint32, generation uint64) {
+	if c.closing.Load() {
+		return
+	}
 	s := slots[p]
 	if s == nil {
 		return // 防御：分区无 slot（理论不可达——各调用点已确保 slot 存在）；避免下方 nil 解引用 panic
@@ -267,19 +348,28 @@ func (c *PollCoordinator) spawnRecovery(slots map[uint32]*claimSlot, p uint32, g
 	done := make(chan struct{})
 	s.recoveryCancel = rcancel
 	s.recoveryDone = done
+	c.workerWG.Add(1)
 	go func() {
+		defer c.workerWG.Done()
 		defer close(done)
 		ids := c.recoverPEL(rctx, p)
 		if rctx.Err() == nil {
 			select {
-			case c.eventCh <- event{kind: evRecoveryFinished, p: p, generation: generation, ids: ids}:
+			case c.eventCh <- event{
+				kind:       evRecoveryFinished,
+				p:          p,
+				generation: generation,
+				ids:        ids,
+			}:
 			case <-rctx.Done(): // 发送途中被取消（drain/让出）→ 放弃回灌
 			}
 		}
 	}()
 }
 
-// fenceFields 返回 (fenceKey, round, nonce)（JavaV1 → 全空/0）。
+// fenceFields 业务作用: 读取本运行时已完成 bootstrap 的 fencing 身份。
+// 参数说明: 无。
+// 返回: 返回 fence key、round 和 nonce；兼容模式返回空键与零值，不冒充强 fencing。
 func (c *PollCoordinator) fenceFields() (string, uint64, string) {
 	if c.fenceMeta == nil {
 		return "", 0, ""
@@ -287,6 +377,11 @@ func (c *PollCoordinator) fenceFields() (string, uint64, string) {
 	return fenceKey(c.layout), c.fenceMeta.round, c.fenceMeta.nonce
 }
 
+// releaseGuard 业务作用: 请求已无需持有的 guard 释放，并限制本次等待占用。
+// 参数说明:
+//   - g: 当前需要收尾的 guard。
+//
+// 返回: 无返回值；等待超时后 guard 自身继续释放，运行时登记负责最终等待。
 func releaseGuard(g *LockGuard) {
 	bg, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

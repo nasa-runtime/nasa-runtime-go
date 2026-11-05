@@ -18,10 +18,12 @@ import (
 // DLQ-pending 消息可在 PEL 滞留超过 data_expire，纯时间 MINID 会删它们的 entry → 取 payload 失败=丢消息体）。
 // AutoTrimRateMs==0 → 禁用。
 
-// autoTrimLoop leader 周期 XTRIM（对照 Rust auto_trim_loop）。
-// AutoTrimRateMs==0 直接返回（禁用）；用 nadis.Elect 选主（复刻 Rust 用 DistributedLock 选主，
-// 已验证跨语言互斥）；ticker(AutoTrimRateMs) 首跳跳过；每拍 RunIfLeaderCancellable(trimRound)；
-// 退出 leader.Shutdown。入 bgWG。
+// autoTrimLoop 业务作用: 在当前裁剪领导任期内按保留策略清理 Stream 已完成数据。
+// 参数说明:
+//   - ctx: 后台消费关闭信号。
+//
+// 返回: 禁用时立即返回；关闭时等待选举循环及其看门狗退出后归还后台责任。
+// 选举锁沿用普通锁的释放语义，释放响应未知时由租约到期解除远端占用。
 func (c *PollCoordinator) autoTrimLoop(ctx context.Context) {
 	defer c.bgWG.Done()
 	rate := c.cfg.AutoTrimRateMs
@@ -34,11 +36,8 @@ func (c *PollCoordinator) autoTrimLoop(ctx context.Context) {
 	period := time.Duration(maxU64(c.cfg.RebalanceMs, 1)) * time.Millisecond
 	leader := nadis.Elect(locker, c.layout.Prefix+":leader", period)
 	// graceful 停机经下方退出 → leader.Shutdown 干净退位（别的节点立即接任，不必等 lease 过期）。
-	defer func() {
-		sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		leader.Shutdown(sctx)
-		cancel()
-	}()
+	// 后台任务的退出信号必须覆盖选举循环和其普通锁看门狗，外层调用期限只约束等待者。
+	defer leader.Shutdown(context.Background())
 
 	tick := time.NewTicker(time.Duration(rate) * time.Millisecond)
 	defer tick.Stop()
@@ -57,7 +56,12 @@ func (c *PollCoordinator) autoTrimLoop(ctx context.Context) {
 	}
 }
 
-// trimRound 跑一轮全分区 XTRIM（leader 任内；termCtx=本任期失主信号，bgCtx=停机信号，任一取消即中断本轮）。
+// trimRound 业务作用: 在当前领导任期内按最老 PEL 与保留时间的保守边界裁剪数据。
+// 参数说明:
+//   - termCtx: 领导任期撤销信号。
+//   - bgCtx: 消费后台关闭信号。
+//
+// 返回: 无返回值；证据不足则跳过对应分区，任一信号取消后不开始下一分区。
 func (c *PollCoordinator) trimRound(termCtx, bgCtx context.Context) {
 	// 保留边界 = now - DataExpireMs（Redis TIME 毫秒 → MINID `{ms}-0`）。
 	now, err := redisNowMs(termCtx, c.client)
@@ -90,9 +94,13 @@ func (c *PollCoordinator) trimRound(termCtx, bgCtx context.Context) {
 	}
 }
 
-// oldestPendingID 取消费组 PEL 中最老的 pending 消息 id（XPENDING summary 的 min-id）。
-// fail-closed（对照 Rust oldest_pending_id）：count==0（真·空 PEL）返 ("",nil)；count>0 返 (min-id,nil)；
-// 形态异常返 err 让调用方保守跳过该分区（绝不退化成纯时间裁剪而误删 PEL 中 Park/DLQ-pending 的 entry）。
+// oldestPendingID 业务作用: 读取仍承担业务责任的最老消息以保护其正文不被裁剪。
+// 参数说明:
+//   - ctx: 查询期限。
+//   - stream: 物理 Stream 键。
+//   - group: 消费组身份。
+//
+// 返回: 真正空 PEL 返回空字符串；非空返回最老 ID；缺少最老 ID 等异常返回错误，禁止按空 PEL 裁剪。
 func (c *PollCoordinator) oldestPendingID(ctx context.Context, stream, group string) (string, error) {
 	summary, err := c.client.XPending(ctx, stream, group).Result()
 	if err != nil {
@@ -108,9 +116,12 @@ func (c *PollCoordinator) oldestPendingID(ctx context.Context, stream, group str
 	return summary.Lower, nil
 }
 
-// lesserStreamID 比较两个 stream id（`ms-seq`），返回**较小**者（数值比较，非字典序——
-// "100-0" < "99-0" 字典序会错判）。解析失败的一方视为较大（保守不参与压低边界）。
-// 对照 Rust lesser_stream_id。
+// lesserStreamID 业务作用: 以数值顺序选择更早的 Stream 保留边界。
+// 参数说明:
+//   - a: 第一条候选消息 ID。
+//   - b: 第二条候选消息 ID。
+//
+// 返回: 可解析候选中的较小 ID；仅一个可解析时返回该值，两者均不可解析时返回 a。
 func lesserStreamID(a, b string) string {
 	ams, aseq, aok := parseSID(a)
 	bms, bseq, bok := parseSID(b)

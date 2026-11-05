@@ -128,6 +128,8 @@ func (c *PollCoordinator) rebalanceOnce(ctx context.Context) {
 			if guard == nil {
 				continue // 他人持有（兄弟节点）。
 			}
+			// 在事件移交前登记，停机与发送竞争也不能遗失已经领取的锁。
+			c.trackGuard(guard)
 			acquired++
 			// 不在此预登记 ownerCtx：onClaimAcquired 才是 ownerCtx 的唯一权威写入点（用真实 fence
 			// stamp，对齐 Rust——Rust 抢锁后只发 ClaimAcquired、绝不写 owner_ctx）。预登记会制造两个隐患：

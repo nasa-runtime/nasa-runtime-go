@@ -72,7 +72,7 @@ type PartitionCfg struct {
 	RebalanceMs uint64
 	// MinIdleMs orphan sweep 的 min-idle 阈值（默认 30000）。
 	MinIdleMs uint64
-	// DrainTimeoutMs 停机 drain 绝对超时（默认 5000）。
+	// DrainTimeoutMs 每次停机等待的上限（默认 5000）；超时后继续排干，可再次 Shutdown 等待。
 	DrainTimeoutMs uint64
 	// HandlerTimeoutMs 单桶 handler 协作期限（默认 30000）；到期取消 context，真实退出后才释放额度。
 	HandlerTimeoutMs uint64

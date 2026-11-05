@@ -4,5 +4,6 @@
 // ManagedGroupedCache 提供执行/等待容量、独立取消、结果副本和真实排干，不能强制终止不协作的 loader。
 // LocalCache 与 LocalScene 提供独立纯本地存取、类型/TTL 合同、共享存储及回源预算、独立 JSON 解码值。
 // 软刷新只有触发者可同步等待，失败退避不延长硬过期；来源数据年龄仍由业务协议定义。
+// InvalidationPublisher 提供有界 JSON 广播及发布票据；Redis 确认不是远端失效完成证明。
 // Redis 客户端由宿主拥有，调用方负责 key 隔离、未受管入口的回源容量和依赖关闭顺序。
 package cacheable

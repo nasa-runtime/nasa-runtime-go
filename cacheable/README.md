@@ -28,6 +28,8 @@ L2 只使用传入完整 key，不自动包含 scene 或 tenant；调用方负�
 
 广播使用固定频道 `cacheable:invalidate` 和 JSON `scene/key`，与当前 Rust 字段合同一致。解码拒绝重复身份字段和无效 Unicode，不接受分隔符正文；消息上限、迁移及别名边界见[广播合同](BROADCAST.md)。
 
+独立发布使用 `NewInvalidationPublisher`：数量和正文字节预算覆盖排队与真实发送，TryPublish 返回可重复观察的票据，Close 持续排干已受理消息。它不安装全局订阅，发送成功也不代表远端失效完成。
+
 普通失效和 Pub/Sub 不阻止在途 loader 晚到回填。L1 loadedAt 表示进入本层的时间，不等于数据库最后更新时间；L1 过期时间不是端到端数据年龄承诺。事务内不要向共享缓存发布未提交视图。`natx.AfterCommit` 可作非持久失效通知，可靠投递需另有持久意图。
 
 ## 配置、观测与边界

@@ -18,6 +18,26 @@ Go 限制单条正文不超过 `MaxInvalidationBytes`（64 KiB），scene 与 ke
 
 不识别 `scene|key` 形式。混用该形式的节点不会与 JSON 节点互相完成失效，迁移时统一编码并为过渡期间的旧缓存提供 TTL 或显式清空策略。不能猜测分隔符身份后删除可能属于另一个业务键的内容。
 
+## 有界发布 owner
+
+`NewInvalidationPublisher(sender, config)` 创建独立发布 owner，sender 只需提供 `Publish`，不把关闭客户端的权限交给缓存。构造仅验证本地配置，不证明连接可用、PUBLISH 权限或订阅状态。配置可从 `DefaultInvalidationPublisherConfig()` 取得：
+
+| 配置 | 默认值 | 有效范围与含义 |
+| --- | --- | --- |
+| `MaxPending` | 1024 | `1..65536`，排队和实际发送共同占用 |
+| `MaxPendingBytes` | 4194304 | `1..1073741824`，冻结 JSON 正文字节 |
+| `PublishTimeout` | 3 秒 | 大于零且不超过一分钟，从入队起计时 |
+
+`TryPublish(message)` 只校验并入队，返回 `InvalidationTicket`。数量或字节预算满时返回 `ErrInvalidationFull`，关闭后返回 `ErrInvalidationClosed`，不会在队列之外再启动等待 goroutine。消息在受理时编码并冻结，不因调用者随后改变输入结构而变化，也不自行执行本地失效。
+
+`ticket.Wait(ctx)` 可以重复观察。成功返回 Redis 确认的接收者数量，零也是成功确认；它不是远端失效完成数。等待者取消不撤销发送或释放额度。发送返回错误时 `ErrInvalidationPublish` 表示失败或未确认，消息可能已经到达其它节点；发布 owner 不自动重试，底层客户端的重试和 I/O 期限仍由宿主配置。重复通知应按失效操作的幂等语义处理。
+
+发送总期限从受理时固定，队列等待不会延长它。消息在发送前已经过期时，票据返回 `ErrInvalidationExpired`，不再调用 Redis。若客户端忽略 context，仍保留实际调用和容量到它退出；晚到的确定发布回执会按回执记录，不能用本地期限把已确认的副作用改成未发送。客户端 panic/Goexit 分别记录稳定异常，原始 panic 正文不进入票据。
+
+`StopAdmission()` 停止新受理并处理全部已受理票据，`Wait(ctx)` 等待发送循环真实退出，`Close(ctx)` 合并两者。等待超时后可再次等待，不丢弃队列；宿主在 Wait 成功后才撤下借用的客户端。票据仍保留各自结果，owner Close 成功表示责任已全部裁决，不表示每条发布都成功。
+
+`Snapshot()` 区分 Pending/PendingBytes、Accepted、Confirmed、Failed、Expired 和各种拒绝。正文预算不包含票据、SDK 缓冲、调用方保存的数据及单次编码临时空间；不提供整个进程的内存硬上限。当前全局 `InitBroadcast` 不自动转接到这个实例，接入者应显式持有和调用该 owner。
+
 ## 全局入口
 
 `InitBroadcast(redisURL)` 安装进程级发布与订阅。它等待首次订阅最多五秒，超时仍返回 nil；首次成功也不代表后来一直连接。一次性初始化失败不能自然重试，当前全局入口没有实例化关闭或发布容量限制。

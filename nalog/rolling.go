@@ -325,8 +325,7 @@ func (rf *rollingFile) cleanup() {
 	}
 
 	// 1) maxHistory：删除早于 cutoff 的（YYYY-MM-DD 字典序即时间序）。
-	if rf.maxHistoryDays >= 0 {
-		cutoff := time.Now().AddDate(0, 0, -int(rf.maxHistoryDays)).Format("2006-01-02")
+	if cutoff := archiveHistoryCutoff(time.Now(), rf.maxHistoryDays); cutoff != "" {
 		kept := archives[:0]
 		for _, a := range archives {
 			if a.date < cutoff {
@@ -355,6 +354,25 @@ func (rf *rollingFile) cleanup() {
 			failure = err
 		}
 	}
+}
+
+// archiveHistoryCutoff 业务作用：按本地日历计算最早保留日期，避免巨大天数截断或日期运算回绕后误删归档。
+// 参数说明：
+// - now：观察到的当前本地时间。
+// - days：非负保留天数；负值表示不执行年龄清理。
+// 返回：四位年份范围内的日期边界；早于归档命名下界或禁用时返回空值，不影响独立字节预算。
+func archiveHistoryCutoff(now time.Time, days int64) string {
+	if days < 0 {
+		return ""
+	}
+	// 将本地年月日映射为 UTC 日编号，仅做日历运算，避免夏令时和 time.Duration 的范围约束。
+	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Unix() / 86400
+	minimum := time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC).Unix() / 86400
+	if days > day-minimum {
+		// 归档只接受四位非负年份；边界早于这个范围时，没有可按年龄删除的文件。
+		return ""
+	}
+	return time.Unix((day-days)*86400, 0).UTC().Format("2006-01-02")
 }
 
 // trimArchiveBytes 业务作用：按最旧优先删除已确认归档，直到剩余字节符合容量策略或删除失败。

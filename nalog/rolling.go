@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,6 +38,7 @@ type rollingFile struct {
 	totalSizeCap   int64
 	file           *os.File
 	firstWrite     bool
+	rollPending    bool // 归档已经改名，活动路径重开之前不得继续向旧句柄追加。
 	cleanOnStart   bool
 	rollFault      EventGate
 	cleanupFault   EventGate
@@ -138,7 +140,7 @@ func nextIndex(dir, base, date string) (uint32, error) {
 
 // activate 业务作用：首次实际写入时重新取得活动文件及归档状态，避免候选持有已轮转的旧 inode。
 // 参数说明: 无。
-// 返回：重新打开并取得元数据后激活；失败保留原文件句柄和未激活状态以供后续重试。
+// 返回：重新打开并取得元数据后激活；失败保留未激活状态和关闭责任，禁止向可能已被归档的候选句柄追加。
 func (rf *rollingFile) activate() error {
 	f, err := os.OpenFile(activePath(rf.dir, rf.base), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -173,12 +175,15 @@ func (rf *rollingFile) activate() error {
 // maybeRoll 业务作用：在实际写入前按日期或单文件字节阈值切换活动文件。
 // 参数说明：
 // - incoming：本次完整写入的字节数。
-// 返回：无需切换或成功切换时为 nil；磁盘失败保留仍可使用的旧句柄，不承诺已完成滚动。
+// 返回：无需切换或成功切换时为 nil；改名前失败可继续使用活动句柄，改名后失败必须等活动路径重新打开。
 func (rf *rollingFile) maybeRoll(incoming int) error {
 	if rf.firstWrite {
 		if err := rf.activate(); err != nil {
 			return err
 		}
+	}
+	if rf.rollPending {
+		return rf.finishRoll()
 	}
 	now := today()
 	dayChanged := now != rf.date
@@ -187,6 +192,16 @@ func (rf *rollingFile) maybeRoll(incoming int) error {
 	if !dayChanged && !sizeExceeded {
 		return nil
 	}
+	if err := rf.archiveActive(); err != nil {
+		return err
+	}
+	return rf.finishRoll()
+}
+
+// archiveActive 业务作用：同步并归档当前活动文件，成功后立即撤销旧句柄的追加资格。
+// 参数说明: 无。
+// 返回：改名成功后保留待重开责任；此前任何失败均保留原活动路径，不宣称归档已经完成。
+func (rf *rollingFile) archiveActive() error {
 	index, err := nextIndex(rf.dir, rf.base, rf.date)
 	if err != nil {
 		return err
@@ -209,22 +224,33 @@ func (rf *rollingFile) maybeRoll(incoming int) error {
 	if err := os.Rename(active, archived); err != nil {
 		return err
 	}
-	// 先打开新的活动文件，成功后再关闭旧的文件描述符（即使新开失败也保留旧 fd 指向归档，防止后续写直接抛 closed 错误）
-	f, err := os.OpenFile(active, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	// 改名已使旧 fd 指向归档；即使新活动路径不可用，也不能再把后续记录混入归档。
+	rf.rollPending = true
+	return nil
+}
+
+// finishRoll 业务作用：在归档改名之后重新取得活动路径，解除暂停写入并完成滚动。
+// 参数说明: 无。
+// 返回：打开及元数据成功后替换句柄并清理归档；失败保持待重开状态供下一次实际写入重试。
+func (rf *rollingFile) finishRoll() error {
+	f, err := os.OpenFile(activePath(rf.dir, rf.base), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
 		return err
 	}
 	if err := rf.file.Close(); err != nil {
 		_ = Diagnostic(LevelError, "nalog", "retired_file_close", logFailureReason(err), slog.String("source", rf.base))
 	}
 	rf.file = f
-	if dayChanged {
-		rf.date = now
-		rf.index = 0
-	} else if rf.index < math.MaxUint32 {
-		rf.index++
-	}
-	rf.written = 0
+	rf.date = info.ModTime().In(time.Local).Format("2006-01-02")
+	rf.index = 0
+	rf.written = info.Size()
+	// 活动句柄和计数先完整发布，再观察完成；清理不会删除仍等待重开的归档句柄。
+	rf.rollPending = false
 	_ = Diagnostic(LevelInfo, "nalog", "file_roll", "completed", slog.String("source", rf.base))
 	rf.cleanup()
 	return nil
@@ -322,31 +348,51 @@ func (rf *rollingFile) cleanup() {
 
 	// 2) totalSizeCap：总量超限则最旧优先删除。
 	if rf.totalSizeCap > 0 {
-		sort.Slice(archives, func(i, j int) bool {
-			if archives[i].date != archives[j].date {
-				return archives[i].date < archives[j].date
-			}
-			return archives[i].index < archives[j].index
-		})
-		var total int64
-		for _, a := range archives {
-			total += a.size
-		}
-		for _, a := range archives {
-			if total <= rf.totalSizeCap {
-				break
-			}
-			if err := os.Remove(a.path); err == nil {
-				total -= a.size
-				removed++
-			} else {
-				failed++
-				if failure == nil {
-					failure = err
-				}
-			}
+		deleted, denied, err := trimArchiveBytes(archives, rf.totalSizeCap)
+		removed += deleted
+		failed += denied
+		if failure == nil {
+			failure = err
 		}
 	}
+}
+
+// trimArchiveBytes 业务作用：按最旧优先删除已确认归档，直到剩余字节符合容量策略或删除失败。
+// 参数说明：
+// - archives：仅包含允许清理的普通归档及非负文件大小，调用方独占此切片。
+// - limit：正的归档总字节上限，不包括活动文件。
+// 返回：实际删除数、删除失败数及首个错误；删除失败的文件持续计入剩余总量。
+func trimArchiveBytes(archives []archive, limit int64) (removed, failed int, failure error) {
+	sort.Slice(archives, func(i, j int) bool {
+		if archives[i].date != archives[j].date {
+			return archives[i].date < archives[j].date
+		}
+		return archives[i].index < archives[j].index
+	})
+	// 条目数量受 int 限制、单文件大小受 int64 限制；双字计数精确保留总和，不能用饱和值减法提前放行。
+	var low, high uint64
+	for _, item := range archives {
+		var carry uint64
+		low, carry = bits.Add64(low, uint64(item.size), 0)
+		high += carry
+	}
+	for _, item := range archives {
+		if high == 0 && low <= uint64(limit) {
+			break
+		}
+		if err := os.Remove(item.path); err != nil {
+			failed++
+			if failure == nil {
+				failure = err
+			}
+			continue
+		}
+		var borrow uint64
+		low, borrow = bits.Sub64(low, uint64(item.size), 0)
+		high -= borrow
+		removed++
+	}
+	return removed, failed, failure
 }
 
 // isArchiveDate 业务作用：限制保留清理只接受 YYYY-MM-DD 数字格式的归档日期段。
@@ -365,12 +411,18 @@ func isArchiveDate(date string) bool {
 	return true
 }
 
-// Write 业务作用：按需激活及滚动后追加完整日志字节，滚动失败时尝试保留原输出。
+// Write 业务作用：按需激活及滚动后追加完整日志字节，禁止向已归档或尚未复验的句柄追加。
 // 参数说明：
 // - buf：本次写入正文，调用期间由写入者独占。
-// 返回：底层实际写入字节数及错误；滚动失败另写 stderr，不把失败归档当作写入失败。
+// 返回：底层实际字节数及错误；改名前滚动失败仍尝试活动文件，首次激活或改名后重开失败返回零和错误。
 func (rf *rollingFile) Write(buf []byte) (int, error) {
-	reportLogCondition(&rf.rollFault, "file_roll", rf.base, LevelWarn, rf.maybeRoll(len(buf)))
+	err := rf.maybeRoll(len(buf))
+	blocked := rf.firstWrite || rf.rollPending
+	reportLogCondition(&rf.rollFault, "file_roll", rf.base, LevelWarn, err)
+	if err != nil && blocked {
+		// 无可靠活动路径时宁可明确计为写入失败，也不能污染已经冻结的归档内容。
+		return 0, err
+	}
 	n, err := rf.file.Write(buf)
 	if int64(n) > math.MaxInt64-rf.written {
 		rf.written = math.MaxInt64

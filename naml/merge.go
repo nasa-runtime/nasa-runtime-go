@@ -26,7 +26,7 @@ type MergeOptions struct {
 	TextBytes int
 	// PathBytes 默认32MiB，累计输入路径字节，不因覆盖退还。
 	PathBytes int
-	// SyntaxNodes 默认100000，累计 YAML 语法回调，JSON 不消耗此项。
+	// SyntaxNodes 默认100000，累计 YAML 语法回调和 TOML 预检单元，JSON 不消耗此项。
 	SyntaxNodes int
 	// NameBytes 默认512KiB，来源名称还受单项4096字节限制。
 	NameBytes int

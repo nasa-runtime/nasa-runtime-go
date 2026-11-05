@@ -1,4 +1,4 @@
-// Package naml 在固定环境权限和有限预算内解码 JSON/YAML 文档并求值内存配置树，不读取来源文件或发布应用运行态。
+// Package naml 在固定环境权限和有限预算内解码 JSON/YAML/TOML、求值并绑定内存配置，不读取来源文件或发布应用运行态。
 package naml
 
 import (

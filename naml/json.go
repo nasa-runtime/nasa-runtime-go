@@ -22,13 +22,13 @@ type DecodeOptions struct {
 	SourceBytes int
 	// ReadCalls 是 Reader 入口的调用次数上限，零值使用65536，负值拒绝。
 	ReadCalls int
-	// Limits 复用树预算；YAML 的 Tokens 约束语法节点，其它表达式限额留待 Resolver 使用。
+	// Limits 复用树预算；Tokens 约束 YAML 语法回调或 TOML 预检单元，其它表达式限额留待 Resolver 使用。
 	Limits Limits
 }
 
 // DocumentReport 只记录原始字节和已构造树规模，不含来源名称、正文或摘要。
 type DocumentReport struct {
-	// SyntaxNodes 是 YAML 语法回调数量，包含键与包装属性；JSON解码为零。
+	// SyntaxNodes 是 YAML 语法回调或 TOML 预检词法单元数量；JSON 解码为零。
 	SyntaxNodes int
 	// SourceReads 是 Reader 入口真实调用次数，直接Decode字节时为零。
 	SourceReads int
@@ -50,7 +50,7 @@ type JSONDecoder struct {
 	options    DecodeOptions
 	id         uint64
 	format     string
-	faults     [len(configErrorKinds) + 2]nalog.EventGate
+	faults     [len(configErrorKinds) + 3]nalog.EventGate
 	readFaults [6]nalog.EventGate
 }
 
@@ -455,6 +455,13 @@ func (d ParsedDocument) LogValue() slog.Value {
 // - err：解码阶段结果。
 // 返回：所有输出在无控制锁状态下完成，不输出来源身份或内容；调用保留日志责任。
 func (d *JSONDecoder) observe(document *ParsedDocument, err error) {
+	// 异常退出没有完整文档，不能在终态观察时覆盖原有 panic 或 Goexit。
+	if document == nil && err == nil {
+		if decision := d.faults[len(configErrorKinds)+2].Failure(); decision.Emit {
+			configLogger.Error("configuration document interrupted", "owner_id", d.id, "operation", "decode_reject", "format", d.format, "reason", "abnormal_exit", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		return
+	}
 	if err != nil {
 		index, reason, level := classifyFailure(err)
 		if decision := d.faults[index].Failure(); decision.Emit {

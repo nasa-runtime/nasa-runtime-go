@@ -14,6 +14,7 @@ type SourceFormat string
 const (
 	JSONSource SourceFormat = "json"
 	YAMLSource SourceFormat = "yaml"
+	TOMLSource SourceFormat = "toml"
 )
 
 // SourceInput 借用宿主的有序读取入口，名称不作为文件或远端访问指令。
@@ -34,6 +35,7 @@ type SourceLoadOptions struct {
 type SourceLoader struct {
 	json   *JSONDecoder
 	yaml   *YAMLDecoder
+	toml   *TOMLDecoder
 	merger *Merger
 	id     uint64
 	faults [len(configErrorKinds) + 3]nalog.EventGate
@@ -52,6 +54,10 @@ func NewSourceLoader(options SourceLoadOptions) (*SourceLoader, error) {
 	if err != nil {
 		return nil, err
 	}
+	toml, err := NewTOMLDecoder(options.Decode)
+	if err != nil {
+		return nil, err
+	}
 	merger, err := NewMerger(options.Merge)
 	if err != nil {
 		return nil, err
@@ -59,10 +65,11 @@ func NewSourceLoader(options SourceLoadOptions) (*SourceLoader, error) {
 	result := &SourceLoader{
 		json:   json,
 		yaml:   yaml,
+		toml:   toml,
 		merger: merger,
 		id:     configSequence.Add(1),
 	}
-	configLogger.Info("configuration source loader prepared", "owner_id", result.id, "operation", "source_loader_prepare", "json_owner_id", json.id, "yaml_owner_id", yaml.base.id, "merge_owner_id", merger.id)
+	configLogger.Info("configuration source loader prepared", "owner_id", result.id, "operation", "source_loader_prepare", "json_owner_id", json.id, "yaml_owner_id", yaml.base.id, "toml_owner_id", toml.base.id, "merge_owner_id", merger.id)
 	return result, nil
 }
 
@@ -72,7 +79,7 @@ func NewSourceLoader(options SourceLoadOptions) (*SourceLoader, error) {
 // - sources：至少一个宿主独占借出的 Reader；调用期间不得修改列表或并发消费这些来源。
 // 返回：未求值的完整合并文档；任一失败停止后续读取，不返回部分结果，不回退、重试或关闭来源。
 func (l *SourceLoader) Load(ctx context.Context, sources []SourceInput) (result *MergedDocument, err error) {
-	if l == nil || l.json == nil || l.yaml == nil || l.merger == nil {
+	if l == nil || l.json == nil || l.yaml == nil || l.toml == nil || l.merger == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
 	defer func() {
@@ -135,7 +142,7 @@ func (l *SourceLoader) preflight(ctx context.Context, sources []SourceInput) err
 		if source.Reader == nil || nilReader(source.Reader) {
 			return &ConfigError{kind: Invalid}
 		}
-		if source.Format != JSONSource && source.Format != YAMLSource {
+		if source.Format != JSONSource && source.Format != YAMLSource && source.Format != TOMLSource {
 			return &ConfigError{kind: Unsupported}
 		}
 		if err := checkSourceName(source.Name, &nameBytes, l.merger.options.NameBytes); err != nil {
@@ -147,7 +154,7 @@ func (l *SourceLoader) preflight(ctx context.Context, sources []SourceInput) err
 
 // remaining 业务作用：在下一次读取和候选分配前收紧预算，不因覆盖而退还已消费成本。
 // 参数说明：
-// - format：预检通过的固定格式，JSON 不消耗 YAML 语法回调额度。
+// - format：预检通过的固定格式，JSON 不消耗 YAML/TOML 语法额度。
 // - spent：此前成功来源的累计真实消耗。
 // 返回：单份上限与本轮剩余总量的较小值，不修改共享解码器。
 func (l *SourceLoader) remaining(format SourceFormat, spent MergeReport) DecodeOptions {
@@ -158,7 +165,7 @@ func (l *SourceLoader) remaining(format SourceFormat, spent MergeReport) DecodeO
 	options.Limits.Nodes = min(options.Limits.Nodes, limits.Nodes-spent.InputNodes)
 	options.Limits.TextBytes = min(options.Limits.TextBytes, limits.TextBytes-spent.InputTextBytes)
 	options.Limits.PathBytes = min(options.Limits.PathBytes, limits.PathBytes-spent.InputPathBytes)
-	if format == YAMLSource {
+	if format == YAMLSource || format == TOMLSource {
 		options.Limits.Tokens = min(options.Limits.Tokens, limits.SyntaxNodes-spent.SyntaxNodes)
 	}
 	return options
@@ -174,6 +181,8 @@ func (l *SourceLoader) loadDocument(ctx context.Context, source SourceInput, opt
 	base := l.json
 	if source.Format == YAMLSource {
 		base = l.yaml.base
+	} else if source.Format == TOMLSource {
+		base = l.toml.base
 	}
 	body, calls, err := base.readSource(ctx, source.Reader, options)
 	if err != nil {
@@ -182,6 +191,8 @@ func (l *SourceLoader) loadDocument(ctx context.Context, source SourceInput, opt
 	var document *ParsedDocument
 	if source.Format == YAMLSource {
 		document, err = l.yaml.decode(ctx, body, options)
+	} else if source.Format == TOMLSource {
+		document, err = l.toml.decode(ctx, body, options)
 	} else {
 		document, err = l.json.decode(ctx, body, options)
 	}

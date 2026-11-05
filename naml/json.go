@@ -20,6 +20,8 @@ import (
 type DecodeOptions struct {
 	// SourceBytes 为单份原始正文上限，零值使用4MiB，负值拒绝。
 	SourceBytes int
+	// ReadCalls 是 Reader 入口的调用次数上限，零值使用65536，负值拒绝。
+	ReadCalls int
 	// Limits 复用树预算；YAML 的 Tokens 约束语法节点，其它表达式限额留待 Resolver 使用。
 	Limits Limits
 }
@@ -28,6 +30,8 @@ type DecodeOptions struct {
 type DocumentReport struct {
 	// SyntaxNodes 是 YAML 语法回调数量，包含键与包装属性；JSON解码为零。
 	SyntaxNodes int
+	// SourceReads 是 Reader 入口真实调用次数，直接Decode字节时为零。
+	SourceReads int
 	SourceBytes int
 	Nodes       int
 	TextBytes   int
@@ -41,12 +45,13 @@ type ParsedDocument struct {
 	report DocumentReport
 }
 
-// JSONDecoder 可并发解码独立正文，使用后不可复制，不持有来源读取或应用发布权。
+// JSONDecoder 可并发解码独立正文，使用后不可复制，不取得来源关闭权或应用发布权。
 type JSONDecoder struct {
-	options DecodeOptions
-	id      uint64
-	format  string
-	faults  [len(configErrorKinds) + 2]nalog.EventGate
+	options    DecodeOptions
+	id         uint64
+	format     string
+	faults     [len(configErrorKinds) + 2]nalog.EventGate
+	readFaults [6]nalog.EventGate
 }
 
 var decoderConfigFault nalog.EventGate
@@ -68,7 +73,10 @@ func newDocumentDecoder(options DecodeOptions, format string) (*JSONDecoder, err
 	if options.SourceBytes == 0 {
 		options.SourceBytes = 4 << 20
 	}
-	if options.SourceBytes < 0 || !prepareLimits(&options.Limits) {
+	if options.ReadCalls == 0 {
+		options.ReadCalls = 65536
+	}
+	if options.SourceBytes < 0 || options.ReadCalls < 0 || !prepareLimits(&options.Limits) {
 		if decision := decoderConfigFault.Failure(); decision.Emit {
 			configLogger.Error("configuration decoder rejected", "operation", "decoder_config", "reason", "invalid_limits", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}

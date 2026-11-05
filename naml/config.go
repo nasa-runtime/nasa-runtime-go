@@ -18,6 +18,7 @@ const (
 	Invalid     ErrorKind = "invalid"
 	Format      ErrorKind = "format"
 	Unsupported ErrorKind = "unsupported"
+	Unreadable  ErrorKind = "unreadable"
 	Encoding    ErrorKind = "encoding"
 	Duplicate   ErrorKind = "duplicate"
 	Expression  ErrorKind = "expression"
@@ -141,7 +142,7 @@ type Resolution struct {
 var configLogger = nalog.For("naml")
 var configSequence atomic.Uint64
 var configFault nalog.EventGate
-var configErrorKinds = [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied, Format, Unsupported}
+var configErrorKinds = [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied, Format, Unsupported, Unreadable}
 
 // NewResolver 业务作用：在候选求值前冻结环境快照和受信资源限额。
 // 参数说明：

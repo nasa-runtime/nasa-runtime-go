@@ -104,23 +104,19 @@ func Cached[T any](ctx context.Context, scene, key string, refreshMs, expireMs i
 	return val.(T), nil
 }
 
-// Invalidate 失效 key 对应的 L1 + L2 并跨节点广播(泛型高阶函数,替代 Rust #[cache_invalidate])。
-//
-// 三步(对照 Rust invalidate):
-//
-//	① 删本节点 L1(从该 scene 池删 key)。
-//	② 删 L2(Redis DEL,共享 Redis,所有节点的 L2 都没了)。
-//	③ 广播失效(Redis PUBLISH),让【其它节点】删它们各自的 L1(本节点已在 ① 删)。
-//
-// Go 接口天生类型擦除,L1 缓存值统一 []byte,故无需 Rust 那样传 value 类型参数。
+// Invalidate 业务作用：先撤下指定全局 L1，再删除共享 L2，最后向当前广播 owner 尽力提交通知。
+// 参数说明：
+// - ctx：L2 删除预算，已受理广播使用自己的原始期限。
+// - scene：仅用于全局 L1 的精确场景名。
+// - key：完整共享 Redis key，同时作为该场景的本地 key。
+// 返回：L2 删除失败返回错误且不发布；成功不代表广播已受理或远端删除完成，发布结果从广播快照观察。
+// 无广播 owner 时仍完成两层删除；不提供旧 loader 回填屏障或其它 scene 的别名失效。
 func Invalidate(ctx context.Context, scene, key string) error {
-	// ① 失效本节点 L1
+	// 本地先撤下旧值；L2 失败时不得广播成已完成的共享删除。
 	l1Remove(scene, key)
-	// ② 失效 L2(Redis DEL);失败上抛由调用方决定
 	if err := l2().Delete(ctx, key); err != nil {
 		return err
 	}
-	// ③ 广播失效(fire-and-forget:未启用广播则退化为仅本地失效)
 	publishInvalidate(scene, key)
 	return nil
 }

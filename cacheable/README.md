@@ -24,13 +24,13 @@ L2 只使用传入完整 key，不自动包含 scene 或 tenant；调用方负�
 
 ## 写后失效与广播
 
-`Invalidate(ctx, scene, key)` 清理对应本地项和 L2。`InitBroadcast(redisURL)` 安装进程级 Redis Pub/Sub 订阅，广播可减少其它节点的陈旧时间，但不提供持久重放。首次订阅等待有界，超时返回不能证明已经就绪；当前入口没有实例化 Close，也不能自然重试一次性初始化。
+`Invalidate(ctx, scene, key)` 清理对应本地项和 L2，再向当前广播 owner 的有限队列尽力发布。`StartBroadcast` 返回可关闭的进程级 owner；`InitBroadcast(redisURL)` 使用默认配置，配对 `CloseBroadcast`。首次确认失败明确返回错误，部分准备回收后可重试，重复安装拒绝。`GlobalBroadcastSnapshot` 观察当前连接与排干责任。广播可减少其它节点的陈旧时间，不提供持久重放。
 
 广播使用固定频道 `cacheable:invalidate` 和 JSON `scene/key`，与当前 Rust 字段合同一致。解码拒绝重复身份字段和无效 Unicode，不接受分隔符正文；消息上限、迁移及别名边界见[广播合同](BROADCAST.md)。
 
 独立发布使用 `NewInvalidationPublisher`：数量和正文字节预算覆盖排队与真实发送，TryPublish 返回可重复观察的票据，Close 持续排干已受理消息。它不安装全局订阅，发送成功也不代表远端失效完成。
 
-独立订阅使用 `NewInvalidationSubscriber`：首次真实确认后才成功，失败可重试构造，快照反映当前连接证据。心跳/重连与有界回调分别承担责任，满载丢弃可观测；将 `local.Invalidate` 作为 handler 可显式接入 LocalCache。先等待订阅 Close 完成，再关闭回调依赖和宿主客户端；离线漏失效不被重放。
+独立订阅使用 `NewInvalidationSubscriber`：复制来源连接配置创建专用客户端，首次真实确认后才成功，失败可重试构造，快照反映当前连接证据。心跳/重连与有界回调分别承担责任，满载丢弃可观测；将 `local.Invalidate` 作为 handler 可显式接入 LocalCache。先等待订阅 Close 完成，再关闭回调依赖；原客户端不会被关闭，AddHook 不随配置复制，离线漏失效不被重放。
 
 普通失效和 Pub/Sub 不阻止在途 loader 晚到回填。L1 loadedAt 表示进入本层的时间，不等于数据库最后更新时间；L1 过期时间不是端到端数据年龄承诺。事务内不要向共享缓存发布未提交视图。`natx.AfterCommit` 可作非持久失效通知，可靠投递需另有持久意图。
 
@@ -38,6 +38,6 @@ L2 只使用传入完整 key，不自动包含 scene 或 tenant；调用方负�
 
 当前不读取 Rust 的 `cache.*` 或 `grouped_caches.*` YAML，宿主显式构造。Redis 客户端由宿主拥有；先停止缓存使用者，等待受管 owner 的 Wait 完成，再关闭连接。基础分组回填通过 `Stats()` 观察确认与失败，受管入口通过 `Snapshot()` 同时暴露容量、等待和回填事实；两层缓存和广播没有统一应用健康快照。
 
-Redis 读取失败可以回源；数据库容量必须能承受降级。全局 L1 刷新、广播和基础 singleflight 仍没有统一 owner 与独立等待者取消；受管分组入口也不提供整个来源的总字节预算。不要把安装全局缓存等同于自动获得 napp 管理。
+Redis 读取失败可以回源；数据库容量必须能承受降级。全局 L1 刷新和基础 singleflight 仍没有统一 owner 与独立等待者取消；广播 owner 只管理广播，受管分组入口也不提供整个来源的总字节预算。不要把安装全局缓存等同于自动获得 napp 管理。
 
 [架构](../docs/architecture.md) · [资源装配](../docs/managed-capabilities.md)

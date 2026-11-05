@@ -59,7 +59,7 @@ type InvalidationSubscriberSnapshot struct {
 	CloseFailed     bool
 }
 
-// InvalidationSubscriber 拥有专用 Pub/Sub、心跳和单个回调执行域；宿主拥有 Redis 客户端。
+// InvalidationSubscriber 拥有派生的专用客户端、Pub/Sub、心跳和单个回调执行域。
 // handler 应显式选择缓存实例，不自动把全局 L1 与 LocalCache 解释为同一份存储。
 type InvalidationSubscriber struct {
 	state *invalidationSubscriberState
@@ -79,9 +79,11 @@ type invalidationSubscriberState struct {
 }
 
 type invalidationSubscription struct {
-	sub       *redis.PubSub
-	closeOnce sync.Once
-	closeErr  error
+	sub         *redis.PubSub
+	client      *redis.Client
+	connections *invalidationConnections
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 type invalidationDelivery struct {
@@ -108,7 +110,7 @@ func DefaultInvalidationSubscriberConfig() InvalidationSubscriberConfig {
 // NewInvalidationSubscriber 业务作用：确认首次 SUBSCRIBE 已生效后返回可关闭、可观察的订阅 owner。
 // 参数说明：
 // - ctx：宿主启动预算，只作用于首次准备。
-// - client：宿主拥有的单节点客户端，须启用 context I/O deadline 并设置正连接/读/写期限。
+// - client：只作为单节点连接配置模板，不接管原客户端或复制 hook；须启用 context I/O deadline 并设置正连接/读/写期限。
 // - config：正的有界配置；条数最多 65536、正文最多 1 GiB，连接/心跳/退避/回调最多一分钟，静默最多五分钟。
 // - handler：按精确 scene/key 同步执行本地失效，不自动重发广播，不派生无人接管的任务。
 // 返回：首次真实订阅确认后成功；失败关闭派生连接且不留下循环，允许重新构造。
@@ -158,14 +160,15 @@ func NewInvalidationSubscriber(ctx context.Context, client *redis.Client, config
 // openInvalidationSubscription 业务作用：建立独占订阅连接，并核对服务端的精确频道确认。
 // 参数说明：
 // - ctx：当前准备预算。
-// - client：借用客户端。
+// - client：借用连接配置模板，派生客户端禁用命令重试和空闲预建连接。
 // - timeout：读取订阅确认的上限。
 // 返回：匹配 SUBSCRIBE 回执后取得连接所有权；失败先关闭派生连接再返回错误。
 func openInvalidationSubscription(ctx context.Context, client *redis.Client, timeout time.Duration) (*invalidationSubscription, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sub := client.Subscribe(ctx, invalidateChannel)
+	dedicated, connections := newInvalidationClient(client.Options(), 1)
+	sub := dedicated.Subscribe(ctx, invalidateChannel)
 	value, err := sub.ReceiveTimeout(ctx, timeout)
 	confirmation, ok := value.(*redis.Subscription)
 	if err == nil {
@@ -173,13 +176,17 @@ func openInvalidationSubscription(ctx context.Context, client *redis.Client, tim
 	}
 	if err != nil || !ok || confirmation.Kind != "subscribe" || confirmation.Channel != invalidateChannel || confirmation.Count != 1 {
 		// 没有精确订阅证据时不能开放接收状态，部分建立的连接仍必须先收回。
-		closeErr := sub.Close()
+		closeErr := errors.Join(sub.Close(), dedicated.Close(), connections.close())
 		if closeErr != nil {
 			closeErr = errors.Join(ErrInvalidationSubClose, closeErr)
 		}
 		return nil, errors.Join(ErrInvalidationSubscribe, err, closeErr)
 	}
-	return &invalidationSubscription{sub: sub}, nil
+	return &invalidationSubscription{
+		sub:         sub,
+		client:      dedicated,
+		connections: connections,
+	}, nil
 }
 
 // close 业务作用：让接收者与心跳共享一次专用连接关闭，不关闭宿主客户端。
@@ -187,7 +194,7 @@ func openInvalidationSubscription(ctx context.Context, client *redis.Client, tim
 // 返回：关闭完成后保留同一结果；并发调用等待首次真实 Close 返回。
 func (c *invalidationSubscription) close() error {
 	c.closeOnce.Do(func() {
-		c.closeErr = c.sub.Close()
+		c.closeErr = errors.Join(c.sub.Close(), c.client.Close(), c.connections.close())
 	})
 	return c.closeErr
 }

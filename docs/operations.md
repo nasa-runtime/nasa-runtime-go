@@ -14,6 +14,7 @@
 | `LocalCache.Snapshot()` | Active 计调用，Loading 计实际回源；Refresh 计数区分受理、完成与容量拒绝；UsedCostBytes 是策略成本 |
 | `InvalidationPublisher.Snapshot()` | Pending 包括真实发送，Failed 可能已发布，Expired 表示发送前过期；Confirmed 不是远端失效回执 |
 | `InvalidationSubscriber.Snapshot()` | Subscribed 仅是有时效的连接证据；Pending 包括实际回调，DroppedFull/Invalid/HandlerFailed 表示本地未完成失效 |
+| `GlobalBroadcastSnapshot()` | Preparing/Ready/Stopped/Drained 区分装配、当前订阅和真实排干；无实例不表示全局 L1 已关闭 |
 | `ClaimedPartitions()` | 当前持有集合；空集合不能证明历史责任退出 |
 | 长连接报告 | 入队/丢弃/集群发布状态，不等于远端业务 ACK |
 

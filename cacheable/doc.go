@@ -6,5 +6,6 @@
 // 软刷新只有触发者可同步等待，失败退避不延长硬过期；来源数据年龄仍由业务协议定义。
 // InvalidationPublisher 提供有界 JSON 广播及发布票据；Redis 确认不是远端失效完成证明。
 // InvalidationSubscriber 确认首次订阅，观察当前连接并排干有限回调；LocalCache.Invalidate 可作显式接收适配。
+// StartBroadcast 组合有界全局广播并返回可重复关闭的 owner，失败准备回收后可重试，不接管全局 L1 加载。
 // Redis 客户端由宿主拥有，调用方负责 key 隔离、未受管入口的回源容量和依赖关闭顺序。
 package cacheable

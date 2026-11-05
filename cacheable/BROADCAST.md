@@ -36,11 +36,13 @@ Go 限制单条正文不超过 `MaxInvalidationBytes`（64 KiB），scene 与 ke
 
 `StopAdmission()` 停止新受理并处理全部已受理票据，`Wait(ctx)` 等待发送循环真实退出，`Close(ctx)` 合并两者。等待超时后可再次等待，不丢弃队列；宿主在 Wait 成功后才撤下借用的客户端。票据仍保留各自结果，owner Close 成功表示责任已全部裁决，不表示每条发布都成功。
 
-`Snapshot()` 区分 Pending/PendingBytes、Accepted、Confirmed、Failed、Expired 和各种拒绝。正文预算不包含票据、SDK 缓冲、调用方保存的数据及单次编码临时空间；不提供整个进程的内存硬上限。当前全局 `InitBroadcast` 不自动转接到这个实例，接入者应显式持有和调用该 owner。
+`Snapshot()` 区分 Pending/PendingBytes、Accepted、Confirmed、Failed、Expired 和各种拒绝。正文预算不包含票据、SDK 缓冲、调用方保存的数据及单次编码临时空间；不提供整个进程的内存硬上限。独立构造不会安装全局入口，接入者应显式持有和调用该 owner。
 
 ## 独立订阅 owner
 
-`NewInvalidationSubscriber(ctx, client, config, handler)` 只有收到精确频道的首次 SUBSCRIBE 确认且启动期限未到，才返回成功。准备失败先关闭派生连接，不记住失败，可以再次构造。它借用单节点 `*redis.Client`，要求启用 `ContextTimeoutEnabled` 并设置正的连接、读取和写入期限；客户端由宿主关闭。
+`NewInvalidationSubscriber(ctx, client, config, handler)` 只有收到精确频道的首次 SUBSCRIBE 确认且启动期限未到，才返回成功。准备失败先关闭派生连接，不记住失败，可以再次构造。传入的单节点 `*redis.Client` 只作为连接配置模板，要求启用 `ContextTimeoutEnabled` 并设置正的连接、读取和写入期限。订阅 owner 复制其 Options 并创建专用客户端，关闭时不关闭原客户端；不会继承通过 AddHook 注册的监控或命令 hook。Options 引用的拨号器、认证回调及 TLS 配置须保持有效且不可并发改写，直到订阅排干。
+
+专用客户端禁用命令重试、空闲预建连接，真实 socket 和正在拨号共同最多占一份。原始 socket 独立登记，握手失败、传输错误及迟到拨号也必须收尾；关闭结果不只依赖驱动状态标记。socket Close 返回错误时保留失败并禁止该连接 owner 继续拨号，Wait 不把它报告为成功关闭。
 
 配置从 `DefaultInvalidationSubscriberConfig()` 取得：
 
@@ -66,9 +68,17 @@ handler 明确选择目标存储。例如将 `local.Invalidate` 传入构造器�
 
 ## 全局入口
 
-`InitBroadcast(redisURL)` 安装进程级发布与订阅。它等待首次订阅最多五秒，超时仍返回 nil；首次成功也不代表后来一直连接。一次性初始化失败不能自然重试，当前全局入口没有实例化关闭或发布容量限制。
+`StartBroadcast(ctx, redisURL, config)` 以 `DefaultBroadcastConfig()` 为基础组合发布和订阅 owner，返回 `BroadcastRuntime`。首次真实订阅确认后成功；启动失败先回收部分资源，再释放全局槽位以便重试。正在准备、运行或排干时再次安装返回 `ErrBroadcastBusy`，不静默替换旧实例。
 
-`Invalidate(ctx, scene, key)` 删除对应全局 L1 和 L2，并尽力发布该身份。广播接收仅删除指定 scene/key 的全局 L1，不重复删除 L2 或再次广播。非法消息被忽略，不执行猜测性失效。
+广播实例拥有自己的客户端和最多两份真实 socket/拨号责任，发布与接收各有独立执行/队列预算。禁用 SDK 命令重试，使用配置限定连接和 I/O 期限；URL 中相应选项不能扩大这些预算。它不接管 `CacheLayer` 的客户端，不接管全局 L1 的加载或刷新。
+
+`runtime.TryPublish(message)` 返回可等待票据；旧实例停止后永久拒绝，不能借用后来实例的发布权限。运行中订阅断线会撤销快照 Ready，但允许既有发布端继续尽力通知其它节点；若业务要求订阅降级时暂停读流量，由宿主决定。`GlobalBroadcastSnapshot()` 返回当前实例快照及是否存在，包含 Preparing、Ready、Stopped、Drained 和两类 owner 的计数。Ready 依赖当前订阅证据，不使用历史首次确认代替健康。
+
+`runtime.StopAdmission/Wait/Close` 保留同一份收尾。准备阶段停止会取消连接准备；迟到成功不能重新开放入口。接收、心跳、已受理发布/回调退出之后，才关闭自有客户端和原始 socket；关闭成功才释放槽位。关闭失败保留 CloseFailed 与槽位，重复 Wait 返回同一失败，不允许叠加新全局资源。观察超时不会提前放弃责任，旧句柄重复关闭也不影响新实例。
+
+`InitBroadcast(redisURL)` 是默认配置和五秒启动预算的便捷入口，配对 `CloseBroadcast(ctx)` 收尾。超时或订阅失败现在返回错误；重复安装返回 `ErrBroadcastBusy`。宿主须处理这些结果，不能沿用忽略初始化错误或用重复 Init 代替状态查询的装配方式。CloseBroadcast 作用于调用时观察到的实例；无实例时成功，等待超时后可再次调用。
+
+`Invalidate(ctx, scene, key)` 删除对应全局 L1 和 L2，再向当前实例有限队列尽力提交该身份；未安装广播时只执行本地与 L2 删除。其返回值不等待广播票据，发布拒绝和结果从当前快照观察。广播接收仅删除指定 scene/key 的全局 L1，不重复删除 L2 或再次广播。非法消息被忽略并计数，不执行猜测性失效。
 
 独立 `LocalCache` owner 与全局 L1 是不同存储，当前全局接收端不会自动修改 LocalScene。多个 scene 共用同一个 L2 key 时，只通知一个 scene 不会清除其它别名；业务应避免这种别名或显式列出需要失效的全部身份。
 

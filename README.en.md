@@ -46,7 +46,7 @@ Detailed component references below are currently Chinese.
 | [natx](natx/README.md) | `nasa/natx` | Local SQL transactions, named sources and after-commit notifications |
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client, raw Payload and Start/Get/Query/Audit |
 | [nadis](nadis/README.md) | `nasa/nadis` | Redis batching, locks, election, IDs and partition/search subpackages |
-| [cacheable](cacheable/README.md) | `nasa/cacheable` | L1/L2, managed Hash caches, bounded loading and invalidation |
+| [cacheable](cacheable/README.md) | `nasa/cacheable` | Typed local cache, L1/L2, managed Hash caches and invalidation |
 | [naweb](naweb/README.md) | `nasa/naweb` | Explicit HTTP routes and media-type middleware |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | Concurrency isolation, wait timeouts and metrics stream |
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO and Redis notification |

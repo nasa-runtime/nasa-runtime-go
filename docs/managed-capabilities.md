@@ -14,6 +14,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | Saga client | NewHTTPClient | 独立调用预算、容量与 Close；远端事实仍由协调服务管理 |
 | 分区消费 | PollCoordinator | 启动/持续排干、锁释放、客户端关闭顺序；包外注册入口仍受限制 |
 | 分组缓存 | NewManagedGroupedCache | 启动 field TTL 探测、执行/等待容量；StopAdmission 后 Wait，最后撤下借用依赖 |
+| 纯本地缓存 | NewLocalCache、RegisterLocalScene | 固定类型/TTL，共享场景/存储/操作预算；等待编码、解码与底层存储真实关闭 |
 | HTTP/长连接 | naweb、naws | 手工监听、准入、排干和依赖关闭，不自动纳入 Gate |
 | 全局缓存/隔离/日志/文件 | 各自入口 | 分别核对生命周期；不从 napp 推导未实现的保证 |
 

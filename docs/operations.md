@@ -11,6 +11,7 @@
 | `Source.InFlight()` | 包含事务、连接收尾和提交后通知 |
 | `GroupedCache.Stats()` | 回填成功与失败/未知，不代表命中率或服务端未写入 |
 | `ManagedGroupedCache.Snapshot()` | InFlight 为实际执行，Waiters 为读取等待；Closed 不等于 Wait 已完成 |
+| `LocalCache.Snapshot()` | Active 包括编码/解码；UsedCostBytes 是存储策略成本，Drained 才表示底层已关闭 |
 | `ClaimedPartitions()` | 当前持有集合；空集合不能证明历史责任退出 |
 | 长连接报告 | 入队/丢弃/集群发布状态，不等于远端业务 ACK |
 

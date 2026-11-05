@@ -10,6 +10,7 @@
 | `Budget.Snapshot()` | InUse 是尚未归还的实际容量，取消等待不归零 |
 | `Source.InFlight()` | 包含事务、连接收尾和提交后通知 |
 | `GroupedCache.Stats()` | 回填成功与失败/未知，不代表命中率或服务端未写入 |
+| `ManagedGroupedCache.Snapshot()` | InFlight 为实际执行，Waiters 为读取等待；Closed 不等于 Wait 已完成 |
 | `ClaimedPartitions()` | 当前持有集合；空集合不能证明历史责任退出 |
 | 长连接报告 | 入队/丢弃/集群发布状态，不等于远端业务 ACK |
 

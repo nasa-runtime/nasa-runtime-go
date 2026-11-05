@@ -1,27 +1,5 @@
-// ============================================================================
-// cacheable.go —— 两级缓存门面(运行端)
-//
-// 对照 Rust cacheable/src/{lib.rs,cache.rs(CacheLayer 部分)}。三件事:
-//
-//	① Init(layer)              —— main 启动时把 L2(*CacheLayer)注入包级单例(对照 Rust init)。
-//	② Cached[T](...)           —— 读:L1(local_cache,软刷新)→ L2(CacheLayer Redis 三防)→ loader(DB)。
-//	③ Invalidate(scene, key)   —— 写后失效:删 L1 + 删 L2 + redis pub/sub 跨节点广播(对照 Rust invalidate)。
-//
-// ── 宏 → 泛型高阶函数(地道 Go,核心!)──
-// Rust 的 #[cached]/#[cache_invalidate] 是【过程宏】,编译期把"拼 key + 调运行期 helper"
-// 注入被注解函数。Go 没有宏,改成【泛型高阶函数】:
-//
-//	· #[cached]          → Cached[T](ctx, scene, key, refreshMs, expireMs, loader)
-//	· #[cache_invalidate] → Invalidate(ctx, scene, key)
-//
-// 宏的"key 模板自动捕获同名参数"能力丢失 → 调用方手写 key
-// (如 fmt.Sprintf("kline:%s:%d", symbol, period))。这是地道 Go 的显式风格。
-// 运行端能力 100% 保留(L1/L2/三防/软刷新/广播一个不少)。
-//
-// ── 缓存值用 []byte(JSON)──
-// Go 接口天生类型擦除,缓存里统一存 JSON 字节最自然:Cached 内部 json.Marshal/Unmarshal 到 T。
-// (对照 Rust 用 Serialize/DeserializeOwned + serde_json,语义一致。)
-// ============================================================================
+// 两层缓存通过稳定 scene、完整 Redis key 和显式失效组织读写。
+// 全局入口的刷新、值所有权及生命周期边界见组件 README。
 package cacheable
 
 import (

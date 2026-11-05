@@ -13,7 +13,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 命名事务 | natx.NewSource | Prepare Ping，Close 等事务/通知，最后宿主关闭 sql.DB |
 | Saga client | NewHTTPClient | 独立调用预算、容量与 Close；远端事实仍由协调服务管理 |
 | 分区消费 | PollCoordinator | 启动/持续排干、锁释放、客户端关闭顺序；包外注册入口仍受限制 |
-| 分组缓存 | PrepareGroupedCache | 启动 field TTL 探测；当前没有统一 loader owner |
+| 分组缓存 | NewManagedGroupedCache | 启动 field TTL 探测、执行/等待容量；StopAdmission 后 Wait，最后撤下借用依赖 |
 | HTTP/长连接 | naweb、naws | 手工监听、准入、排干和依赖关闭，不自动纳入 Gate |
 | 全局缓存/隔离/日志/文件 | 各自入口 | 分别核对生命周期；不从 napp 推导未实现的保证 |
 
@@ -28,6 +28,8 @@ Handle.Use 同步期间保留引用，组件先排干真实任务、再撤销新
 请求预算覆盖排队、重试、退避、网络及正文；局部超时只能缩短。Runner 总容量覆盖排队和实际执行。Scheduler 的已受理结果观察有界，但不是额外执行容量。SQL Source 容量覆盖取池、事务、回滚/连接收尾和提交后通知。
 
 组件使用不同计量单位：批次数、任务数、字节数、连接数不能互相替代。当前没有覆盖全部组件的统一来源级记录/字节预算。
+
+ManagedGroupedCache 的调用 context 仅控制本次等待，共享读取与回源使用 owner 的固定期限；等待者离开不释放实际执行容量。单值上限不限制 Redis 接收峰值和调用方保留的副本。基础 GroupedCache、全局 L1/L2 与广播仍需宿主另外管理生命周期，详见[缓存合同](../cacheable/GROUPED_CACHE.md)。
 
 ## 配置和健康
 

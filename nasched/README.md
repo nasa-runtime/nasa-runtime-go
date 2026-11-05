@@ -44,7 +44,11 @@ err := scheduler.Register("refresh", "catalog", nasched.FixedDelay{
 
 包级事件也走 `nalog.For("nasched")`，以 `runtime=legacy`、每次启动独立的 `owner_id` 和按注册顺序分配的 `task_id` 关联，不记录原始名称、表达式、错误、panic 或堆栈。失败按每个注册任务的固定类别限频，成功执行记录恢复及抑制数，关闭摘要保留未恢复计数。取消为 INFO、期限耗尽与容量拒绝为 WARN、业务失败与异常退出为 ERROR；cron 内部日志通过统一适配器进入 DEBUG 或有限 ERROR。真实并发名额包含正文后的日志输出，慢日志不持准入或注册锁。
 
-`TimeWheel` 是另一独立入口，通过 `AddTimer` 和 `Cancel` 管理本地延迟触发，不能据 Stop 推断所有已启动回调都已退出。
+`NewTimeWheel(tickDuration, bucketNum)` 创建独立时间轮，格点间隔必须为正，桶数为 1..65536。桶数不代表任务或并发容量，宿主仍须约束登记规模与回调资源。Start 只启动一次；Stop 永久撤销本实例的新登记和触发，清除待触发计时项，不能据 Stop 返回推断已分派回调结束。`Wait(ctx)` 可重复观察循环、已分派回调和日志的实际退出，等待取消不强制终止正文；停止后的实例不能重新 Start。
+
+`AddTimer(delay, key, callback)` 替换同 key 尚未分派的计时项，负延迟按零处理；空回调或停止后的登记拒绝。`Cancel(key)` 仅取消待触发项，未命中保持静默。延迟以登记时刻计算最早触发时间，格点内不提前执行；负载、慢日志、启动等待及时间格点会增加延迟，不提供实时精度。回调一经分派便独立执行，Stop、Cancel 和同 key 替换都不撤回该正文。
+
+时间轮 `Snapshot()` 提供 OwnerID、Started、Stopped、Queued、Active、Registered、Replaced、Canceled、Completed、Failed。Started 表示是否曾启动；Active 包含正文后的日志责任。所有事件经 `nalog.For("nasched")`，使用 `runtime=timewheel`、`owner_id`、有限 `operation`，回调终态另有本地 `task_id`；不输出 key 或原始 panic。生命周期 INFO，配置/输入/关闭拒绝和等待耗尽 WARN，panic、Goexit 和循环异常 ERROR；固定来源限频并在终态汇总抑制计数。成功回调后的 `healthy_callback` 只表示观察到后续正常执行，不证明先前失败的业务已恢复或重试。循环异常会先停止整个实例；单个回调异常被隔离并计为失败，不自动重放。
 
 没有 RedisJob、分布式同拍去重、领导者调度或崩溃恢复账本。多副本会分别触发；业务需要唯一效果时应在持久数据面裁决。
 

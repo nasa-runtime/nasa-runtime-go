@@ -22,6 +22,10 @@
 
 For 创建的 logger 使用指定组件名匹配；直接使用全局 slog 时按实际调用包匹配，例如 `nasa/napart`。应用配置的空 level 默认 INFO；显式 `TrySetLevel("")` 则关闭全部来源。`TrySetLevel` 完整验证后替换规则，非法配置保留原规则。Go 没有 Rust span 的动态字段过滤模型，包含 span/字段条件的指令明确返回 `ErrUnsupportedFilter`，不会部分生效。表达式上限为 16 KiB、128 段，每个目标名最多 256 字节；不按实际来源建立无界匹配缓存。
 
+启动入口 `Init`、`InitWithDefault` 和 `TryBootstrap` 使用有效 `RUST_LOG` 覆盖启动默认级别；变量存在但为空表示关闭全部来源，未设置则采用默认值。非法环境语法或非 UTF-8 值回退到默认规则，产生不含环境原文的有限 WARN 和恢复 INFO。`TryBootstrap` 仍先验证配置中的格式、pattern 和默认级别；环境值使用尚不支持的 span/字段过滤时返回 `ErrUnsupportedFilter` 并保留原输出，兼容 `InitWithDefault` 则回退并告警。
+
+`InitWithDefault` 只在首次安装时发布规则；后续调用保持已有实例。每次显式 `TryBootstrap` 都重新裁决启动配置与环境。`Apply`、`ApplyConfig` 和 `TrySetLevel` 使用显式规则覆盖启动结果，不再次读取环境；仅修改环境变量不会自动热更新日志。启动告警在规则发布之后输出，独立诊断不持输出锁。
+
 ## 文本与 JSON
 
 `log.format` 仅接受 `nasa` 或 `json`，缺省为 `nasa`。文本模式沿用 nasa-runtime-rust 的默认 pattern：毫秒时间、五字符级别、线程占位、logger 与行号、消息。Go 没有可依赖的线程名称，`%thread` 为 `unnamed`；logger 默认来自真实调用包，行号来自事件调用点。
@@ -47,7 +51,7 @@ log:
   color: false
 ```
 
-除 `format` 为 Go 扩展外，上述配置节点沿用 Rust 的字段与单位。应用配置层应先展开 `${ENV:default}` 和嵌套属性占位符，再交给 LogConfig；nalog 不自行读取环境或应用 YAML。
+除 `format` 为 Go 扩展外，上述配置节点沿用 Rust 的字段与单位。应用配置层应先展开 `${ENV:default}` 和嵌套属性占位符，再交给 LogConfig；nalog 不自行读取应用 YAML 或展开占位符，启动入口仅按上述规则读取 `RUST_LOG`。
 
 YAML 接受以下字段别名。一个规范字段及其任一别名不能同时出现，即使值相同或其中一个为 null；冲突和类型错误不会部分覆盖原配置。
 

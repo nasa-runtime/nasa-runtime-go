@@ -300,7 +300,7 @@ func (h *patternHandler) WithGroup(name string) slog.Handler {
 	return &cp
 }
 
-// Init 业务作用：建立进程共享的默认 INFO 控制台日志入口。
+// Init 业务作用：以 INFO 为启动默认值建立共享控制台入口，有效 RUST_LOG 可覆盖该默认值。
 // 参数说明: 无。
 // 返回：无返回值，多次调用仅首次安装全局 handler。
 func Init() {
@@ -309,20 +309,19 @@ func Init() {
 
 // InitWithDefault 业务作用：在应用启动早期安装控制台入口和可热更新的文件路由。
 // 参数说明：
-// - defaultFilter：启动级别，非法值使用 INFO；严格配置使用 TryBootstrap。
-// 返回：无返回值；首次调用设置全局 slog，后续调用保持原实例。
+// - defaultFilter：没有有效 RUST_LOG 时使用的启动级别，非法值使用 INFO；严格配置使用 TryBootstrap。
+// 返回：首次设置全局 slog；无效环境回退并记录分类告警，后续调用保持原实例和规则。
 func InitWithDefault(defaultFilter string) {
-	initOnce.Do(func() {
-		filter, err := compileFilter(defaultFilter)
-		if err != nil {
-			filter, _ = compileFilter("info")
-		}
-		outputs.Lock()
-		outputs.current.level = filter.root.slogLevel()
-		outputs.current.filter = filter
-		outputs.Unlock()
-		slog.SetDefault(slog.New(&patternHandler{consoleColor: isTerminal(os.Stdout)}))
-	})
+	fallback, configErr := compileFilter(defaultFilter)
+	if configErr != nil {
+		fallback, _ = compileFilter("info")
+	}
+	filter, envErr := bootstrapEnvironmentFilter(fallback)
+	if installDefaultHandler(filter) {
+		// 完整规则先发布，诊断不持输出锁，也不把原始环境表达式写入旁路。
+		reportLogCondition(&bootstrapDefaultFault, "bootstrap_default", "global", LevelWarn, configErr)
+		reportLogCondition(&bootstrapEnvironmentFault, "bootstrap_environment", "global", LevelWarn, envErr)
+	}
 }
 
 // SetLevel 业务作用：调整后续事件的日志级别，保留文件和格式配置。

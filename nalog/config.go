@@ -512,10 +512,10 @@ type logManagerState struct {
 	closed bool
 }
 
-// TryBootstrap 业务作用：先验证启动格式和级别，再安装进程控制台日志。
+// TryBootstrap 业务作用：验证启动格式和默认级别，再按环境覆盖裁决控制台规则。
 // 参数说明：
 // - cfg：启动配置；nil 使用默认值，此阶段不打开文件。
-// 返回：可应用完整配置的 manager；非法启动参数不改变现有输出。
+// 返回：可应用完整配置的 manager；非法启动参数或不支持的环境过滤模型不改变现有输出，普通环境语法错误回退并告警。
 func TryBootstrap(cfg *LogConfig) (*LogManager, error) {
 	if cfg == nil {
 		value := DefaultLogConfig()
@@ -533,13 +533,21 @@ func TryBootstrap(cfg *LogConfig) (*LogManager, error) {
 	if err != nil {
 		return nil, err
 	}
-	InitWithDefault(cfg.BootstrapLevel())
+	filter, envErr := bootstrapEnvironmentFilter(filter)
+	if errors.Is(envErr, ErrUnsupportedFilter) {
+		// 无对应事件模型时严格启动不能声称环境过滤已经生效，也不能部分安装其它启动字段。
+		reportLogCondition(&bootstrapEnvironmentFault, "bootstrap_environment", "global", LevelWarn, envErr)
+		return nil, envErr
+	}
+	installDefaultHandler(filter)
 	outputs.Lock()
 	outputs.current.pattern = pattern
 	outputs.current.format = format
 	outputs.current.level = filter.root.slogLevel()
 	outputs.current.filter = filter
 	outputs.Unlock()
+	reportLogCondition(&bootstrapDefaultFault, "bootstrap_default", "global", LevelWarn, nil)
+	reportLogCondition(&bootstrapEnvironmentFault, "bootstrap_environment", "global", LevelWarn, envErr)
 	return &LogManager{state: &logManagerState{}}, nil
 }
 

@@ -1,23 +1,25 @@
 package nalog
 
-// 日志配置抽象：把应用侧 LogConfig → FileLogConfig 映射 + 默认值 + 单位解析 + 路径策略 + 启停/重配置
-// 收敛到 nlog，业务只需声明 `Log nalog.LogConfig` 并用 yaml.v3 反序列化。nlog 不读 YAML/Nacos/env，
-// 只消费已反序列化的 LogConfig。对照 Rust config.rs。
+// 应用配置先解析环境及属性占位符，再将 log 节点解码为 LogConfig。
+// 本组件负责默认值、单位、路径策略与输出交接，不读取外部配置中心。
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"gopkg.in/yaml.v3"
 )
 
 // ────────────────────────────────────────────────────────────────────────────
-// ByteSize：支持 "500MB"/"30GB"/纯字节数，1024 进制（对照 logback maxFileSize/totalSizeCap 写法 / Rust ByteSize）
+// ByteSize 支持容量单位和纯字节数，单位按 1024 进制换算。
 // ────────────────────────────────────────────────────────────────────────────
 
-// ByteSize 字节大小，支持 logback 风格单位字符串或纯字节整数反序列化（yaml.v3）。
+// ByteSize 表示字节容量，YAML 支持单位字符串或非负整数。
 type ByteSize struct {
 	Bytes int64
 }
@@ -30,9 +32,10 @@ var (
 	ErrSizeOverflow = errors.New("size overflow")
 )
 
-// ParseByteSize 解析 "500MB"/"30GB"/"1048576"：纯数字=字节；单位大小写不敏感（B/KB/KIB/MB/MIB/GB/GIB，1024 进制）；
-// 不支持小数（"1.5GB" → ErrInvalidSize，避免隐式舍入，对齐 Rust）；乘法溢出 → ErrSizeOverflow。
-// 对照 Rust ByteSize::parse。
+// ParseByteSize 业务作用：将配置容量转换为字节，拒绝小数和未知单位以避免隐式舍入。
+// 参数说明：
+// - input：整数或 B/KB/KiB/MB/MiB/GB/GiB 字符串，单位不区分大小写。
+// 返回：成功给出字节数；非法格式或换算溢出返回错误。
 func ParseByteSize(input string) (ByteSize, error) {
 	s := strings.TrimSpace(input)
 	// 找第一个非 ASCII 数字字符的位置，前面是数字、后面是单位（对照 Rust split_at）。
@@ -74,7 +77,10 @@ func ParseByteSize(input string) (ByteSize, error) {
 	return ByteSize{Bytes: n * mult}, nil
 }
 
-// UnmarshalYAML 自定义反序列化：接受字符串（"500MB"）或整数（字节数）。对照 Rust Deserialize for ByteSize。
+// UnmarshalYAML 业务作用：解码 YAML 配置并保留显式值和缺省值的区别。
+// 参数说明：
+// - value：当前配置节点。
+// 返回：成功更新接收者，类型或容量不合法时返回错误。
 func (b *ByteSize) UnmarshalYAML(value *yaml.Node) error {
 	// 先尝试整数（纯字节）。
 	var i int64
@@ -104,11 +110,13 @@ func (b *ByteSize) UnmarshalYAML(value *yaml.Node) error {
 
 // 日志配置解析/转换错误哨兵（对照 Rust LogConfigError 各变体）。
 var (
+	ErrLogConfig    = errors.New("log configuration or path context missing")
+	ErrInvalidLevel = errors.New("invalid log level filter")
 	// ErrZeroMaxFileSize max_file_size == 0（会导致几乎每条日志都滚动）。
 	ErrZeroMaxFileSize = errors.New("max_file_size must be > 0")
-	// ErrZeroTotalSizeCap total_size_cap == 0（按 logback 拒绝）。
+	// ErrZeroTotalSizeCap total_size_cap == 0（必须拒绝）。
 	ErrZeroTotalSizeCap = errors.New("total_size_cap must be > 0")
-	// ErrNegativeMaxHistoryDays max_history_days < 0（按 logback 拒绝）。
+	// ErrNegativeMaxHistoryDays max_history_days < 0（必须拒绝）。
 	ErrNegativeMaxHistoryDays = errors.New("max_history_days must be >= 0")
 	// ErrMissingAppName JavaDefault 路径策略但未提供 app_name。
 	ErrMissingAppName = errors.New("JavaDefault path policy requires app_name")
@@ -117,26 +125,26 @@ var (
 )
 
 // ────────────────────────────────────────────────────────────────────────────
-// LogConfig：应用侧可反序列化配置（对照 Java logging.* + nasa-utils logback property / Rust LogConfig）
+// LogConfig 与 nasa-runtime-rust 的 log 节点共享字段与容量单位。
 // ────────────────────────────────────────────────────────────────────────────
 
-// LogConfig 应用侧日志配置。直接把 YAML/Nacos 的 log: 段反序列化进来；nil 字段在 Resolve 时取 logback 默认值。
+// LogConfig 应用侧日志配置。直接把 YAML/Nacos 的 log: 段反序列化进来；nil 字段在 Resolve 时取组件默认值。
 // 指针字段区分"未配（走默认）"与"明确配值"（对照 Rust 的 Option<...>）。
 //
 // YAML 字段名同时支持 snake_case 与 camelCase 别名（对照 Rust serde alias）：通过 UnmarshalYAML 手动处理，
 // 因为 yaml.v3 的 tag 不支持多别名。
 type LogConfig struct {
-	// Level EnvFilter 表达式（等价 Java root level + per-package override）。默认 "info"，例 "info,my_app=debug"。
+	// Level 日志级别表达式。默认 "info"，可使用命名目标覆盖。
 	Level string
 	// Path 日志目录。非空 → 接 info.log/error.log；nil/空 → 按 MissingPathPolicy 处理。
 	Path *string
 	// MaxFileSizeMB 兼容旧 YAML：单文件上限，单位 MB。
 	MaxFileSizeMB *int64
-	// MaxFileSize logback 风格单文件上限 "500MB"/字节整数。与 MaxFileSizeMB 并存时本字段优先。
+	// MaxFileSize 带单位的单文件上限 "500MB"/字节整数。与 MaxFileSizeMB 并存时本字段优先。
 	MaxFileSize *ByteSize
 	// TotalSizeCapMB 兼容旧 YAML：归档总量上限，单位 MB。
 	TotalSizeCapMB *int64
-	// TotalSizeCap logback 风格归档总量上限 "30GB"。与 TotalSizeCapMB 并存时本字段优先。
+	// TotalSizeCap 带单位的归档总量上限 "30GB"。与 TotalSizeCapMB 并存时本字段优先。
 	TotalSizeCap *ByteSize
 	// MaxHistoryDays 归档保留天数。nil → 30。
 	MaxHistoryDays *int64
@@ -146,7 +154,7 @@ type LogConfig struct {
 	SplitErrorFile *bool
 	// Color 文件是否带 ANSI 颜色。nil → false。
 	Color *bool
-	// Pattern logback 风格输出 pattern（对照 LOG_PATTERN）。nil → DefaultLogPattern。
+	// Pattern 文本输出 pattern。nil → DefaultLogPattern。
 	// 非法 pattern 在 Resolve 时返 ErrInvalidPattern，不静默退回默认。
 	Pattern *string
 }
@@ -183,8 +191,10 @@ type rawLogConfig struct {
 	PatternA3 *string `yaml:"LOG_PATTERN"`
 }
 
-// UnmarshalYAML 把 rawLogConfig 的多别名收敛进 LogConfig（snake_case / camelCase / 旧字段）。
-// 别名优先级对照 Rust serde alias：snake_case 主字段优先，camelCase 为 alias（两者一般不并存）。
+// UnmarshalYAML 业务作用：解码 YAML 配置并保留显式值和缺省值的区别。
+// 参数说明：
+// - value：当前配置节点。
+// 返回：成功更新接收者，类型或容量不合法时返回错误。
 func (c *LogConfig) UnmarshalYAML(value *yaml.Node) error {
 	var raw rawLogConfig
 	if err := value.Decode(&raw); err != nil {
@@ -204,6 +214,10 @@ func (c *LogConfig) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
+// firstNonNilByteSize 业务作用：按配置字段优先级选择容量值。
+// 参数说明：
+// - vs：从主字段到兼容别名排列的候选值。
+// 返回：第一个非空值；全部缺省时返回 nil。
 func firstNonNilByteSize(vs ...*ByteSize) *ByteSize {
 	for _, v := range vs {
 		if v != nil {
@@ -212,6 +226,11 @@ func firstNonNilByteSize(vs ...*ByteSize) *ByteSize {
 	}
 	return nil
 }
+
+// firstNonNilInt64 业务作用：按配置字段优先级选择显式整数。
+// 参数说明：
+// - vs：从主字段到兼容别名排列的候选值。
+// 返回：第一个非空值，保留显式零值。
 func firstNonNilInt64(vs ...*int64) *int64 {
 	for _, v := range vs {
 		if v != nil {
@@ -220,6 +239,11 @@ func firstNonNilInt64(vs ...*int64) *int64 {
 	}
 	return nil
 }
+
+// firstNonNilBool 业务作用：按配置字段优先级选择显式开关。
+// 参数说明：
+// - vs：从主字段到兼容别名排列的候选值。
+// 返回：第一个非空值，保留显式 false。
 func firstNonNilBool(vs ...*bool) *bool {
 	for _, v := range vs {
 		if v != nil {
@@ -228,6 +252,11 @@ func firstNonNilBool(vs ...*bool) *bool {
 	}
 	return nil
 }
+
+// firstNonNilStr 业务作用：按配置字段优先级选择文本。
+// 参数说明：
+// - vs：从主字段到兼容别名排列的候选值。
+// 返回：第一个非空指针，内容是否合法由解析阶段判断。
 func firstNonNilStr(vs ...*string) *string {
 	for _, v := range vs {
 		if v != nil {
@@ -237,7 +266,9 @@ func firstNonNilStr(vs ...*string) *string {
 	return nil
 }
 
-// DefaultLogConfig 返回默认 LogConfig（level=info，其余 nil → Resolve 时取 logback 默认）。对照 Rust LogConfig::default。
+// DefaultLogConfig 业务作用：建立 INFO 级别与默认文件策略的应用配置。
+// 参数说明: 无。
+// 返回：尚未解析的配置，未显式设置的字段在 Resolve 时采用默认值。
 func DefaultLogConfig() LogConfig {
 	return LogConfig{Level: "info"}
 }
@@ -252,42 +283,67 @@ type MissingPathPolicy int
 const (
 	// PolicyConsoleOnly 缺 path = 不接文件，只控制台。
 	PolicyConsoleOnly MissingPathPolicy = iota
-	// PolicyJavaDefault 缺 path 且有 app_name = {default_log_root}/{app_name}（对齐 Java logback 默认）。
+	// PolicyJavaDefault 缺 path 且有 app_name = {default_log_root}/{app_name}。
 	PolicyJavaDefault
 )
 
 // LogContext 解析路径所需的运行上下文（应用名 / 默认根 / 缺失策略）。对照 Rust LogContext。
 type LogContext struct {
-	// AppName 应用名（对照 spring.application.name），JavaDefault 缺 path 时拼默认目录用。
+	// AppName 应用名，PolicyJavaDefault 缺 path 时用于生成默认目录。
 	AppName string
-	// DefaultLogRoot 默认日志根（对照 Java /usr/local/logs）。
+	// DefaultLogRoot 默认日志根，缺省为 /usr/local/logs。
 	DefaultLogRoot string
 	// MissingPathPolicy 缺失 path 的处理策略。
 	MissingPathPolicy MissingPathPolicy
 }
 
-// ConsoleOnlyContext 缺 path = 只控制台（无 app_name）。对照 Rust LogContext::console_only / default。
+// ConsoleOnlyContext 业务作用：选择缺少路径时只输出控制台的应用策略。
+// 参数说明: 无。
+// 返回：独立上下文，不创建目录或文件。
 func ConsoleOnlyContext() LogContext {
-	return LogContext{DefaultLogRoot: "/usr/local/logs", MissingPathPolicy: PolicyConsoleOnly}
+	return LogContext{
+		DefaultLogRoot:    "/usr/local/logs",
+		MissingPathPolicy: PolicyConsoleOnly,
+	}
 }
 
-// JavaDefaultContext 对齐 Java：缺 path 落 {default_log_root}/{app_name}。对照 Rust LogContext::java_default。
+// JavaDefaultContext 业务作用：选择缺少路径时使用应用名生成目录的兼容策略。
+// 参数说明：
+// - appName：应用名称，实际解析时不得为空白。
+// 返回：默认根为 /usr/local/logs 的上下文，尚未验证路径。
 func JavaDefaultContext(appName string) LogContext {
-	return LogContext{AppName: appName, DefaultLogRoot: "/usr/local/logs", MissingPathPolicy: PolicyJavaDefault}
+	return LogContext{
+		AppName:           appName,
+		DefaultLogRoot:    "/usr/local/logs",
+		MissingPathPolicy: PolicyJavaDefault,
+	}
 }
 
-// WithAppNameContext 带 app_name 但保持只控制台缺省策略。对照 Rust LogContext::with_app_name。
+// WithAppNameContext 业务作用：提供应用名同时保留缺少路径只输出控制台的策略。
+// 参数说明：
+// - appName：宿主应用名称。
+// 返回：独立上下文，不隐式启用文件。
 func WithAppNameContext(appName string) LogContext {
-	return LogContext{AppName: appName, DefaultLogRoot: "/usr/local/logs", MissingPathPolicy: PolicyConsoleOnly}
+	return LogContext{
+		AppName:           appName,
+		DefaultLogRoot:    "/usr/local/logs",
+		MissingPathPolicy: PolicyConsoleOnly,
+	}
 }
 
-// WithDefaultLogRoot 覆盖默认日志根（测试常用临时目录）。对照 Rust with_default_log_root。
+// WithDefaultLogRoot 业务作用：设置应用目录策略所用的根路径。
+// 参数说明：
+// - root：宿主指定的日志根目录。
+// 返回：更新后的上下文副本，不改变原值。
 func (c LogContext) WithDefaultLogRoot(root string) LogContext {
 	c.DefaultLogRoot = root
 	return c
 }
 
-// WithMissingPathPolicy 覆盖缺失 path 策略。对照 Rust with_missing_path_policy。
+// WithMissingPathPolicy 业务作用：明确配置未提供目录时的输出策略。
+// 参数说明：
+// - p：只控制台或按应用名生成目录。
+// 返回：更新后的上下文副本。
 func (c LogContext) WithMissingPathPolicy(p MissingPathPolicy) LogContext {
 	c.MissingPathPolicy = p
 	return c
@@ -305,7 +361,7 @@ const (
 	PathDisabled
 )
 
-// ResolvedLogConfig LogConfig 解析后的只读结果（便于打印/测试）。对照 Rust ResolvedLogConfig。
+// ResolvedLogConfig 是已经解析默认值的独立结果，不得修改其中的编译格式。
 type ResolvedLogConfig struct {
 	// Level 最终级别表达式。
 	Level string
@@ -317,7 +373,9 @@ type ResolvedLogConfig struct {
 	Pattern *CompiledLogPattern
 }
 
-// BootstrapLevel 启动期级别（Level 空 → "info"；返回 trim 后的值）。对照 Rust bootstrap_level。
+// BootstrapLevel 业务作用：确定应用启动时的默认日志级别表达式。
+// 参数说明: 无。
+// 返回：非空配置去除首尾空白；未配置时返回 info，合法性由配置解析检查。
 func (c *LogConfig) BootstrapLevel() string {
 	l := strings.TrimSpace(c.Level)
 	if l == "" {
@@ -326,7 +384,10 @@ func (c *LogConfig) BootstrapLevel() string {
 	return l
 }
 
-// resolvePath 解析路径：(目录, 来源)；Disabled 时目录为 ""。对照 Rust resolve_path。
+// resolvePath 业务作用：按显式目录和缺失路径策略确定文件输出位置。
+// 参数说明：
+// - ctx：应用名、默认根与缺失路径策略。
+// 返回：目录及来源；只控制台时目录为空，缺少必要应用名时返回错误。
 func (c *LogConfig) resolvePath(ctx *LogContext) (string, LogPathSource, error) {
 	if c.Path != nil {
 		p := strings.TrimSpace(*c.Path)
@@ -350,7 +411,9 @@ func (c *LogConfig) resolvePath(ctx *LogContext) (string, LogPathSource, error) 
 	}
 }
 
-// resolvedMaxFileSize 解析单文件上限：MaxFileSize 优先于 MaxFileSizeMB，都无则默认；0 → 拒绝。对照 Rust resolved_max_file_size。
+// resolvedMaxFileSize 业务作用：按字节字段、兼容 MiB 字段和默认值确定单文件阈值。
+// 参数说明: 无。
+// 返回：有效字节容量；零或换算溢出返回错误。
 func (c *LogConfig) resolvedMaxFileSize() (int64, error) {
 	var bytes int64
 	switch {
@@ -371,7 +434,9 @@ func (c *LogConfig) resolvedMaxFileSize() (int64, error) {
 	return bytes, nil
 }
 
-// resolvedTotalSizeCap 同上但针对总量上限。对照 Rust resolved_total_size_cap。
+// resolvedTotalSizeCap 业务作用：确定每类历史归档的字节预算。
+// 参数说明: 无。
+// 返回：有效字节容量；零或换算溢出返回错误，活动文件不计入此值。
 func (c *LogConfig) resolvedTotalSizeCap() (int64, error) {
 	var bytes int64
 	switch {
@@ -392,7 +457,10 @@ func (c *LogConfig) resolvedTotalSizeCap() (int64, error) {
 	return bytes, nil
 }
 
-// buildFileCfg 组装 FileLogConfig（含默认值 + 校验）。对照 Rust build_file_cfg。
+// buildFileCfg 业务作用：合并缺省值并验证文件保留策略。
+// 参数说明：
+// - dir：已经确定的日志目录。
+// 返回：独立文件配置；容量或保留天数不合法时返回错误，不打开文件。
 func (c *LogConfig) buildFileCfg(dir string) (*FileLogConfig, error) {
 	maxHistoryDays := defaultMaxHistoryDays
 	if c.MaxHistoryDays != nil {
@@ -432,7 +500,10 @@ func (c *LogConfig) buildFileCfg(dir string) (*FileLogConfig, error) {
 	}, nil
 }
 
-// ResolveFile 解析为 *FileLogConfig（nil = 只控制台）。对照 Rust resolve_file。
+// ResolveFile 业务作用：为只需要文件设置的宿主解析目录与保留策略。
+// 参数说明：
+// - ctx：应用名称与路径策略。
+// 返回：文件配置；只控制台时为 nil，不创建资源。
 func (c *LogConfig) ResolveFile(ctx *LogContext) (*FileLogConfig, error) {
 	dir, _, err := c.resolvePath(ctx)
 	if err != nil {
@@ -444,8 +515,9 @@ func (c *LogConfig) ResolveFile(ctx *LogContext) (*FileLogConfig, error) {
 	return c.buildFileCfg(dir)
 }
 
-// resolvePattern 编译输出 pattern（nil → DefaultLogPattern）；非法 → ErrInvalidPattern，不静默退回默认。
-// 对照 Rust resolve_pattern。
+// resolvePattern 业务作用：编译候选文本格式，避免非法格式进入生效配置。
+// 参数说明: 无。
+// 返回：只读格式对象；非法 pattern 返回 ErrInvalidPattern，不回退掩盖错误。
 func (c *LogConfig) resolvePattern() (*CompiledLogPattern, error) {
 	s := DefaultLogPattern
 	if c.Pattern != nil {
@@ -458,8 +530,17 @@ func (c *LogConfig) resolvePattern() (*CompiledLogPattern, error) {
 	return p, nil
 }
 
-// Resolve 解析为完整 ResolvedLogConfig（级别 + 文件配置 + 路径来源 + 编译 pattern）。对照 Rust resolve。
+// Resolve 业务作用：在创建文件前验证应用日志配置并冻结默认值与格式。
+// 参数说明：
+// - ctx：路径来源与应用名，不得为空。
+// 返回：独立配置值或参数错误；不打开文件、不改变运行输出。
 func (c *LogConfig) Resolve(ctx *LogContext) (*ResolvedLogConfig, error) {
+	if c == nil || ctx == nil {
+		return nil, ErrLogConfig
+	}
+	if _, ok := parseLevel(c.BootstrapLevel()); !ok {
+		return nil, ErrInvalidLevel
+	}
 	dir, source, err := c.resolvePath(ctx)
 	if err != nil {
 		return nil, err
@@ -483,114 +564,153 @@ func (c *LogConfig) Resolve(ctx *LogContext) (*ResolvedLogConfig, error) {
 	}, nil
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// 运行期管理：LogManager（推荐）+ ApplyConfig（轻量）。对照 Rust LogManager / apply_config。
-// ────────────────────────────────────────────────────────────────────────────
-
-// LogManager 推荐的日志生命周期管理器：持有 Guard，封装 bootstrap / apply / disable（尤其配合 Nacos 热更新）。
-// 必须持有到进程结束（并在退出时 Close），否则文件日志后台刷盘 worker 停止、缓冲日志丢失。对照 Rust LogManager。
+// LogManager 持有本次安装的文件责任；复制句柄共享管理状态，关闭旧 manager 不影响新 owner。
 type LogManager struct {
-	guard *Guard
+	state *logManagerState
 }
 
-// TryBootstrap 早期启动（严格版）：先提交 boot 配置的 pattern（审查 #1——否则早期控制台仍用默认 pattern），
-// 再仅初始化控制台（文件 writer 槽仍空）。pattern 非法 → error，不静默退默认。对照 Rust try_bootstrap。
+type logManagerState struct {
+	mu     sync.Mutex
+	guard  atomic.Pointer[Guard]
+	closed bool
+}
+
+// TryBootstrap 业务作用：先验证启动格式和级别，再安装进程控制台日志。
+// 参数说明：
+// - cfg：启动配置；nil 使用默认值，此阶段不打开文件。
+// 返回：可应用完整配置的 manager；非法启动参数不改变现有输出。
 func TryBootstrap(cfg *LogConfig) (*LogManager, error) {
-	level := "info"
-	if cfg != nil {
-		p, err := cfg.resolvePattern()
-		if err != nil {
-			return nil, err
-		}
-		setLogPattern(p) // 早期控制台即用配置 pattern
-		level = cfg.BootstrapLevel()
+	if cfg == nil {
+		value := DefaultLogConfig()
+		cfg = &value
 	}
-	InitWithDefault(level)
-	return &LogManager{}, nil
+	pattern, err := cfg.resolvePattern()
+	if err != nil {
+		return nil, err
+	}
+	level, ok := parseLevel(cfg.BootstrapLevel())
+	if !ok {
+		return nil, ErrInvalidLevel
+	}
+	InitWithDefault(cfg.BootstrapLevel())
+	outputs.Lock()
+	outputs.current.pattern = pattern
+	outputs.current.level = level.slogLevel()
+	outputs.Unlock()
+	return &LogManager{state: &logManagerState{}}, nil
 }
 
-// Bootstrap 早期启动：仅初始化控制台。便捷 fail-fast 版，boot pattern 非法直接 panic。对照 Rust bootstrap。
+// Bootstrap 业务作用：为要求无效启动配置立即终止的宿主创建日志 manager。
+// 参数说明：
+// - cfg：启动配置；nil 使用默认值。
+// 返回：可用 manager；非法配置 panic，需显式处理失败时使用 TryBootstrap。
 func Bootstrap(cfg *LogConfig) *LogManager {
 	m, err := TryBootstrap(cfg)
 	if err != nil {
-		panic("invalid bootstrap log config (pattern): " + err.Error())
+		panic("invalid bootstrap log config: " + err.Error())
 	}
 	return m
 }
 
-// Apply 最终配置生效：接入/关闭文件日志 + SetLevel。重复调用即热更新。对照 Rust LogManager::apply。
-//
-// 失败语义（审查 #1）：文件打开失败返回 error，不 Close 旧 guard、不改级别——即一次热更新到坏目录
-// （权限/挂载/被文件占用）时，旧文件日志保持生效、调用方能看到失败。成功时才装新 writer（内部先全部
-// 就绪再原子替换）+ Close 旧 guard + 切级别。
+// Apply 业务作用：完整准备配置后串行排干旧文件，再发布格式、级别和全部输出目标。
+// 参数说明：
+// - cfg：完整候选配置，调用期间保持稳定。
+// - ctx：路径缺失策略与应用名称，调用期间保持稳定。
+// 返回：生效配置；准备失败保留旧配置，关闭失败保留控制台，忙或已关闭时拒绝更新。
 func (m *LogManager) Apply(cfg *LogConfig, ctx *LogContext) (*ResolvedLogConfig, error) {
-	resolved, err := cfg.Resolve(ctx) // 含 pattern 编译失败 → err，不改任何状态
+	if m == nil || m.state == nil {
+		return nil, ErrLogClosed
+	}
+	if !m.state.mu.TryLock() {
+		return nil, ErrLogBusy
+	}
+	defer m.state.mu.Unlock()
+	if m.state.closed {
+		return nil, ErrLogClosed
+	}
+	resolved, err := cfg.Resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
+	guard, err := replaceOutput(resolved.File, resolved)
+	if err != nil {
+		return nil, err
+	}
+	m.state.guard.Store(guard)
 	if resolved.File != nil {
-		newGuard, err := TryEnableFileLoggingWith(resolved.File) // 失败：旧 guard/级别/pattern 不变
-		if err != nil {
-			return nil, err
-		}
-		setLogPattern(resolved.Pattern) // 文件就绪后再提交 pattern
-		SetLevel(resolved.Level)
-		old := m.guard
-		m.guard = newGuard
-		emitFileLoggingEnabled(resolved.File) // pattern 提交后写状态行（审查 #2：首行也遵循新 pattern）
-		if old != nil {
-			old.Close() // 停旧后台 worker（新 worker 已接管 writer 槽）
-		}
-	} else {
-		setLogPattern(resolved.Pattern)
-		SetLevel(resolved.Level)
-		DisableFileLogging()
-		old := m.guard
-		m.guard = nil
-		if old != nil {
-			old.Close()
-		}
+		emitFileLoggingEnabled(resolved.File)
 	}
 	return resolved, nil
 }
 
-// DisableFile 手动关闭文件日志，回到只控制台。对照 Rust disable_file。
+// DisableFile 业务作用：停止本 manager 持有的文件并等待排干，保持控制台与再次应用能力。
+// 参数说明: 无。
+// 返回：无返回值；已知关闭失败保留在 Snapshot 中，不撤下其它 manager 的新输出。
 func (m *LogManager) DisableFile() {
-	DisableFileLogging()
-	old := m.guard
-	m.guard = nil
-	if old != nil {
-		old.Close()
+	if m == nil || m.state == nil {
+		return
 	}
+	m.state.mu.Lock()
+	defer m.state.mu.Unlock()
+	m.state.guard.Load().Close()
 }
 
-// Close 关闭 manager 持有的 guard（进程退出时调用，flush 缓冲）。
+// CloseContext 业务作用：永久停止本 manager 的更新与文件准入，并限时观察真实关闭。
+// 参数说明：
+// - ctx：本次等待预算，超时后可以重复调用；不允许从自身写入循环内等待。
+// 返回：真实关闭结果；忙时未受理关闭，超时仍由原 guard 持有排干责任。
+func (m *LogManager) CloseContext(ctx context.Context) error {
+	if ctx == nil {
+		return ErrLogContext
+	}
+	if m == nil || m.state == nil {
+		return nil
+	}
+	if !m.state.mu.TryLock() {
+		return ErrLogBusy
+	}
+	defer m.state.mu.Unlock()
+	// 先禁止新配置再停止文件准入，等待超时不能重新开放已经关闭的 manager。
+	m.state.closed = true
+	return m.state.guard.Load().CloseContext(ctx)
+}
+
+// Close 业务作用：为进程退出提供持续等待文件收尾的兼容入口。
+// 参数说明: 无。
+// 返回：无返回值；并发更新结束后停止本 manager，失败可通过 Snapshot 观察。
 func (m *LogManager) Close() {
-	if m.guard != nil {
-		m.guard.Close()
-		m.guard = nil
+	if m == nil || m.state == nil {
+		return
 	}
+	m.state.mu.Lock()
+	defer m.state.mu.Unlock()
+	m.state.closed = true
+	m.state.guard.Load().Close()
 }
 
-// ApplyConfig 轻量入口（不强制用 LogManager）：接入/关闭文件日志 + SetLevel，返回新 Guard（调用方须持有 + Close）。
-// 失败语义同 LogManager.Apply。对照 Rust apply_config。
+// Snapshot 业务作用：观察本 manager 最近一次成功安装的文件责任。
+// 参数说明: 无。
+// 返回：各目标的独立快照；可观察关闭失败，不代表其它 manager 的输出状态。
+func (m *LogManager) Snapshot() FileLogSnapshot {
+	if m == nil || m.state == nil {
+		return (*Guard)(nil).Snapshot()
+	}
+	return m.state.guard.Load().Snapshot()
+}
+
+// ApplyConfig 业务作用：无需 manager 时完整准备并串行交接进程输出。
+// 参数说明：
+// - cfg：完整候选配置，调用期间保持稳定。
+// - ctx：路径解析上下文。
+// 返回：新文件 guard，控制台配置返回 nil；失败不表示旧文件已经全部成功关闭。
 func ApplyConfig(cfg *LogConfig, ctx *LogContext) (*Guard, error) {
 	resolved, err := cfg.Resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if resolved.File != nil {
-		guard, err := TryEnableFileLoggingWith(resolved.File)
-		if err != nil {
-			return nil, err
-		}
-		setLogPattern(resolved.Pattern)
-		SetLevel(resolved.Level)
+	guard, err := replaceOutput(resolved.File, resolved)
+	if err == nil && resolved.File != nil {
 		emitFileLoggingEnabled(resolved.File)
-		return guard, nil
 	}
-	setLogPattern(resolved.Pattern)
-	SetLevel(resolved.Level)
-	DisableFileLogging()
-	return nil, nil
+	return guard, err
 }

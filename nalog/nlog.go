@@ -10,49 +10,18 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
-// ────────────────────────────────────────────────────────────────────────────
-// 运行期可热插的文件 writer 槽（info 全量 + error 仅 ERROR）
-// ────────────────────────────────────────────────────────────────────────────
-// Rust 用 tracing 一次性 init 三个 layer（控制台 + info 文件 + error 文件），文件 writer 初始指向
-// 空槽（写丢弃），nacos 之后把真实 writer 原子塞进 ArcSwapOption 槽。Go 这里等价：
-//   - 用一个 slog.Logger（默认 logger），底层是组合 handler；
-//   - info/error 两个文件目标用 atomic.Pointer[asyncWriter] 当原子槽（对照 ArcSwapOption）；
-//   - 槽为 nil → 写丢弃（只控制台）；塞入真实 writer → 同时落文件。
-//
-// 为什么用 atomic.Pointer 而非 mutex：写日志是热路径，原子 load 无锁，热替换也只是原子 store，
-// 对齐 Rust 的无锁热替换语义。
-
 var (
-	// infoFileWriter info 文件 writer 槽（全量级别）。对照 Rust INFO_FILE_WRITER。
-	infoFileWriter atomic.Pointer[asyncWriter]
-	// errorFileWriter error 文件 writer 槽（仅 ERROR）。对照 Rust ERROR_FILE_WRITER。
-	errorFileWriter atomic.Pointer[asyncWriter]
-	// fileColor 文件 layer 是否上色（对照 FileLogConfig.Color / Rust FILE_COLOR）。
-	// 控制台另由 stdout 是否 TTY 决定，与此无关。
-	fileColor atomic.Bool
-
-	// logPattern 运行期可热替换的输出 pattern 槽（对照 Rust LOG_PATTERN，被控制台/info/error 共用）。
-	// nil → 用 defaultCompiledPattern（惰性编译一次）。
-	logPattern atomic.Pointer[CompiledLogPattern]
-
-	// levelVar 运行期级别热切（对照 Rust 的 reload handle）。SetLevel 调 levelVar.Set(...)。
-	levelVar = new(slog.LevelVar)
-
-	// consoleColor 控制台是否上色，在 Init 时按 stdout 是否 TTY 定（对照 Rust console_ansi）。
-	consoleColor bool
-
-	// initOnce 保证全局只初始化一次（对照 Rust tracing 全局 subscriber 只能 init 一次）。
-	initOnce sync.Once
-
+	initOnce           sync.Once
 	defaultPatternOnce sync.Once
 	defaultPatternVal  *CompiledLogPattern
 )
 
-// defaultCompiledPattern 惰性编译 DefaultLogPattern 一次（对照 Rust default_pattern + OnceLock）。
+// defaultCompiledPattern 业务作用：复用固定默认格式，避免逐条日志重复解析。
+// 参数说明: 无。
+// 返回：只读格式对象；内置格式无法解析时拒绝继续初始化。
 func defaultCompiledPattern() *CompiledLogPattern {
 	defaultPatternOnce.Do(func() {
 		p, err := Parse(DefaultLogPattern)
@@ -64,32 +33,36 @@ func defaultCompiledPattern() *CompiledLogPattern {
 	return defaultPatternVal
 }
 
-// currentPattern 取当前生效 pattern（槽空则默认）。
+// currentPattern 业务作用：取得当前文本格式或内置默认格式。
+// 参数说明: 无。
+// 返回：可供并发渲染的只读格式。
 func currentPattern() *CompiledLogPattern {
-	if p := logPattern.Load(); p != nil {
+	if p := outputSnapshot().pattern; p != nil {
 		return p
 	}
 	return defaultCompiledPattern()
 }
 
-// setLogPattern 运行期热替换全局输出 pattern（被 LogManager.Apply / applyConfig 提交）。
-// 对照 Rust set_log_pattern。
+// setLogPattern 业务作用：在输出裁决锁内更新文本格式，保证单条事件不混用格式。
+// 参数说明：
+// - p：已编译的只读格式；nil 恢复内置默认。
+// 返回：后续事件采用新格式，已经受理的文件正文保持不变。
 func setLogPattern(p *CompiledLogPattern) {
-	logPattern.Store(p)
+	outputs.Lock()
+	outputs.current.pattern = p
+	outputs.Unlock()
 }
 
-// ── logback 默认值（对照 logback-spring.xml 的 property / Rust 常量）──
+// 文件策略默认值与 nasa-runtime-rust/nalog 保持一致。
 const (
 	defaultMaxFileSize    int64 = 500 * 1024 * 1024       // maxFileSize=500MB
 	defaultMaxHistoryDays int64 = 30                      // maxHistory=30
 	defaultTotalSizeCap   int64 = 30 * 1024 * 1024 * 1024 // totalSizeCap=30GB
 )
 
-// FileLogConfig 文件日志配置（对照 logback RollingFileAppender + SizeAndTimeBasedRollingPolicy / Rust FileLogConfig）。
-//
-// Dir 对照 logback LOG_PATH；文件基名固定 info/error（对照两个 appender），业务无需传服务名。
+// FileLogConfig 定义文件大小、日期滚动和独立归档预算；活动文件基名固定为 info/error。
 type FileLogConfig struct {
-	// Dir 日志目录（对照 logback LOG_PATH）。
+	// Dir 宿主独占的日志目录。
 	Dir string
 	// MaxFileSize 单文件大小上限（字节），超过即滚动（对照 maxFileSize，默认 500MB）。
 	MaxFileSize int64
@@ -97,7 +70,7 @@ type FileLogConfig struct {
 	MaxHistoryDays int64
 	// TotalSizeCap 归档总量上限（字节），超出按最旧优先删除（对照 totalSizeCap，默认 30GB）。
 	TotalSizeCap int64
-	// CleanHistoryOnStart 启动时立即清理过期/超量历史（对照 cleanHistoryOnStart，默认 true）。
+	// CleanHistoryOnStart 首次实际写入时清理过期或超量历史，默认 true。
 	CleanHistoryOnStart bool
 	// SplitErrorFile 额外写一份仅 ERROR 的 error.log（对照 error appender + ThresholdFilter，默认 true）。
 	SplitErrorFile bool
@@ -106,7 +79,10 @@ type FileLogConfig struct {
 	Color bool
 }
 
-// NewFileLogConfig 用 logback 默认参数构造（对照 Rust FileLogConfig::new）。
+// NewFileLogConfig 业务作用：建立具有完整默认值的文件配置，供宿主显式调整。
+// 参数说明：
+// - dir：进程独占的日志目录。
+// 返回：可修改的配置指针，尚未打开文件或启动后台循环。
 func NewFileLogConfig(dir string) *FileLogConfig {
 	return &FileLogConfig{
 		Dir:                 dir,
@@ -121,8 +97,10 @@ func NewFileLogConfig(dir string) *FileLogConfig {
 
 // ── 链式覆盖（对照 Rust 的 with_* 方法；Go 用指针接收者就地改并返回自身以便链式）──
 
-// mbToBytesSat MB→字节的饱和乘（对齐 Rust saturating_mul 与 YAML 解析路径的溢出守卫）：
-// 超 int64 上界则饱和到 MaxInt64，不静默回绕成负/小值。
+// mbToBytesSat 业务作用：把 MiB 转为字节并避免整数回绕破坏容量约束。
+// 参数说明：
+// - mb：待转换的 MiB 数量。
+// 返回：乘积超界时饱和到 int64 边界；调用方仍须验证合法范围。
 func mbToBytesSat(mb int64) int64 {
 	const mul = 1024 * 1024
 	const maxI64 = int64(1<<63 - 1)
@@ -136,149 +114,139 @@ func mbToBytesSat(mb int64) int64 {
 	return mb * mul
 }
 
-// WithMaxFileSizeMB 单文件上限按 MB 设置。对照 logback maxFileSize / Rust with_max_file_size_mb。
+// WithMaxFileSizeMB 业务作用：设置每个活动文件的滚动大小。
+// 参数说明：
+// - mb：单文件阈值，单位 MiB。
+// 返回：修改当前配置并返回相同指针，不影响已启用实例。
 func (c *FileLogConfig) WithMaxFileSizeMB(mb int64) *FileLogConfig {
 	c.MaxFileSize = mbToBytesSat(mb)
 	return c
 }
 
-// WithMaxHistoryDays 归档保留天数。对照 logback maxHistory。
+// WithMaxHistoryDays 业务作用：设置历史归档保留天数。
+// 参数说明：
+// - days：保留天数，零表示按当前日期边界清理。
+// 返回：修改当前配置并返回相同指针。
 func (c *FileLogConfig) WithMaxHistoryDays(days int64) *FileLogConfig {
 	c.MaxHistoryDays = days
 	return c
 }
 
-// WithTotalSizeCapMB 归档总量上限按 MB 设置。对照 logback totalSizeCap。
+// WithTotalSizeCapMB 业务作用：设置每类归档文件的独立字节预算。
+// 参数说明：
+// - mb：每类归档的总量上限，单位 MiB。
+// 返回：修改当前配置并返回相同指针，活动文件不计入归档预算。
 func (c *FileLogConfig) WithTotalSizeCapMB(mb int64) *FileLogConfig {
 	c.TotalSizeCap = mbToBytesSat(mb)
 	return c
 }
 
-// WithSplitErrorFile 是否写独立 error.log。
+// WithSplitErrorFile 业务作用：选择是否额外保存 ERROR 事件副本。
+// 参数说明：
+// - b：为 true 时启用独立 error.log。
+// 返回：修改当前配置，info.log 仍接收全部通过过滤的事件。
 func (c *FileLogConfig) WithSplitErrorFile(b bool) *FileLogConfig {
 	c.SplitErrorFile = b
 	return c
 }
 
-// WithCleanHistoryOnStart 启动时清理历史。
+// WithCleanHistoryOnStart 业务作用：选择首次实际写入时是否清理历史归档。
+// 参数说明：
+// - b：为 true 时启用首次使用清理。
+// 返回：修改当前配置，不会在配置准备阶段触发删除。
 func (c *FileLogConfig) WithCleanHistoryOnStart(b bool) *FileLogConfig {
 	c.CleanHistoryOnStart = b
 	return c
 }
 
-// WithColor 文件是否带 ANSI 颜色。对照 Rust with_color。
+// WithColor 业务作用：选择文本文件是否使用 ANSI 颜色。
+// 参数说明：
+// - color：文件着色开关，与控制台终端判定独立。
+// 返回：修改当前配置并返回相同指针。
 func (c *FileLogConfig) WithColor(color bool) *FileLogConfig {
 	c.Color = color
 	return c
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// formatter handler（对照 Rust LogFormatter；委托给可热替换的 logPattern 槽）
-// ────────────────────────────────────────────────────────────────────────────
-
-// colorize 颜色来源：控制台固定（Always/Never，按 TTY 在 Init 时定）；文件读运行期 fileColor 槽。
-// 对照 Rust enum Colorize。
-type colorize int
-
-const (
-	colorAlways colorize = iota
-	colorNever
-	colorFileSlot
-)
-
-func (cz colorize) ansi() bool {
-	switch cz {
-	case colorAlways:
-		return true
-	case colorNever:
-		return false
-	default: // colorFileSlot
-		return fileColor.Load()
-	}
-}
-
-// patternHandler 是把 slog.Record 用当前 pattern 渲染成一行的 slog.Handler（对照 Rust LogFormatter + 一个 fmt::layer）。
-// target 决定输出去向：控制台 / info 文件槽 / error 文件槽。
-type handlerTarget int
-
-const (
-	targetConsole handlerTarget = iota
-	targetInfoFile
-	targetErrorFile
-)
-
+// patternHandler 在同一次输出裁决中渲染并投递所有目标，派生 logger 共享全局配置。
 type patternHandler struct {
-	target handlerTarget
-	color  colorize
-	// attrs/groups：slog 的 WithAttrs/WithGroup 链。本 formatter 不渲染结构化字段（对照 Rust
-	// 只渲染 %msg，不把 span fields 拼进默认 pattern），故仅用 group 名拼成 logger 名。
-	loggerName string
+	consoleColor bool
+	loggerName   string
 }
 
-// Enabled 决定是否处理该级别。对照 Rust 的 EnvFilter（全局级别）+ error layer 的 filter_fn(ERROR)。
-func (h *patternHandler) Enabled(_ context.Context, level slog.Level) bool {
-	// 全局级别门槛（对照 root level / EnvFilter）。
-	if level < levelVar.Level() {
-		return false
-	}
-	// 当文件日志未开启/未配置（writer 槽为 nil）时，提前拦截以避免多余的渲染与拼接开销
-	if h.target == targetInfoFile && infoFileWriter.Load() == nil {
-		return false
-	}
-	// error 文件 layer 只放行 >= ERROR（对照 Rust error layer 的 ThresholdFilter ERROR）。
-	if h.target == targetErrorFile && level < slog.LevelError {
-		return false
-	}
-	if h.target == targetErrorFile && errorFileWriter.Load() == nil {
-		return false
-	}
-	return true
+// Enabled 业务作用：在构造正文前按当前级别预筛选日志。
+// 参数说明：
+// - ctx：日志调用上下文，此阶段不读取关联字段。
+// - level：候选事件级别。
+// 返回：当前配置是否接收；Handle 在实际投递前再次裁决，避免热更新穿透过滤。
+func (h *patternHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= outputSnapshot().level
 }
 
-// Handle 渲染并写出一条日志。对照 Rust format_event + 各 layer 的 writer。
-func (h *patternHandler) Handle(_ context.Context, r slog.Record) error {
+// Handle 业务作用：用同一份配置渲染控制台与文件正文，并在撤销准入前完成多目标投递。
+// 参数说明：
+// - ctx：日志上下文，不承担磁盘写入等待责任。
+// - r：完整事件，调用期间属性保持稳定。
+// 返回：控制台写入或文件受理失败；文件实际结果由 Guard 观察。
+func (h *patternHandler) Handle(ctx context.Context, r slog.Record) error {
+	// 属性可能执行调用方的格式化方法，必须在配置锁外求值，避免递归日志阻塞配置交接。
+	message := h.buildMessage(r)
 	rc := renderCtx{
 		now:    r.Time,
 		level:  Level(r.Level),
 		logger: h.loggerName,
-		msg:    h.buildMessage(r),
+		msg:    message,
 	}
 	if rc.now.IsZero() {
 		rc.now = time.Now()
 	}
-	// %line：slog.Record 带 PC，可解析源码行号（对照 Rust event.metadata().line()）。
 	if r.PC != 0 {
-		fs := runtimeCallerLine(r.PC)
-		rc.line = fs
+		rc.line = runtimeCallerLine(r.PC)
 	}
-
-	pattern := currentPattern()
-
-	// 从缓存池获取 logBuffer，以 0 堆分配方式渲染日志
-	lb := logBufferPool.Get().(*logBuffer)
-	lb.buf = lb.buf[:0]
-	defer logBufferPool.Put(lb)
-
-	pattern.RenderTo(lb, rc, h.color.ansi())
-
-	switch h.target {
-	case targetConsole:
-		// 控制台始终输出（对照 Rust STDOUT appender）。写 stdout。
-		_, _ = os.Stdout.Write(lb.buf)
-	case targetInfoFile:
-		if w := infoFileWriter.Load(); w != nil {
-			_, _ = w.Write(lb.buf)
-		}
-		// 槽空 → 丢弃（只控制台），对照 Rust EitherWriter::B(io::sink())。
-	case targetErrorFile:
-		if w := errorFileWriter.Load(); w != nil {
-			_, _ = w.Write(lb.buf)
-		}
+	console, err := h.route(rc, r.Level)
+	if console != nil {
+		_, consoleErr := os.Stdout.Write(console)
+		err = errors.Join(err, consoleErr)
 	}
-	return nil
+	return err
 }
 
-// buildMessage 拼出 %msg 内容：消息体 + 结构化字段（key=value），对照 logback 默认把 message + 字段拼出。
+// route 业务作用：在一个配置读锁内冻结全部目标正文并完成文件受理。
+// 参数说明：
+// - rc：已求值的格式上下文，不含调用方回调。
+// - level：事件级别，按最新配置复验。
+// 返回：独立控制台正文与文件受理错误；不在配置锁内等待控制台设备。
+func (h *patternHandler) route(rc renderCtx, level slog.Level) ([]byte, error) {
+	outputs.RLock()
+	defer outputs.RUnlock()
+	state := outputs.current
+	if level < state.level {
+		return nil, nil
+	}
+	pattern := state.pattern
+	if pattern == nil {
+		pattern = defaultCompiledPattern()
+	}
+	console := []byte(pattern.Render(rc, h.consoleColor))
+	if state.guard == nil {
+		return console, nil
+	}
+	body := []byte(pattern.Render(rc, state.color))
+	var result error
+	for i, writer := range state.guard.state.writers {
+		if i > 0 && level < slog.LevelError {
+			continue
+		}
+		_, err := writer.Write(body)
+		result = errors.Join(result, err)
+	}
+	return console, result
+}
+
+// buildMessage 业务作用：合并事件消息与当次结构字段，供文本 pattern 输出。
+// 参数说明：
+// - r：需要渲染的日志事件。
+// 返回：消息字符串；调用方负责避免在属性中包含敏感信息。
 func (h *patternHandler) buildMessage(r slog.Record) string {
 	if r.NumAttrs() == 0 {
 		return r.Message
@@ -295,14 +263,19 @@ func (h *patternHandler) buildMessage(r slog.Record) string {
 	return b.String()
 }
 
-// WithAttrs：本 formatter 不在 pattern 里渲染持久 attrs（默认 pattern 无字段占位），
-// 返回自身副本即可（保持 handler 链接口完整）。
-func (h *patternHandler) WithAttrs(_ []slog.Attr) slog.Handler {
+// WithAttrs 业务作用：创建共享输出配置的派生 handler。
+// 参数说明：
+// - attrs：派生属性，当前文本入口尚不持久保存。
+// 返回：独立 handler 值，不改变原 logger。
+func (h *patternHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	cp := *h
 	return &cp
 }
 
-// WithGroup：把 group 名拼进 loggerName（对照 %logger）。slog 的 WithGroup 常被用作 logger 命名。
+// WithGroup 业务作用：为派生 logger 追加文本目标名称。
+// 参数说明：
+// - name：目标名称片段，空值保持不变。
+// 返回：独立派生 handler。
 func (h *patternHandler) WithGroup(name string) slog.Handler {
 	cp := *h
 	if name == "" {
@@ -311,110 +284,46 @@ func (h *patternHandler) WithGroup(name string) slog.Handler {
 	if cp.loggerName == "" {
 		cp.loggerName = name
 	} else {
-		cp.loggerName = cp.loggerName + "." + name
+		cp.loggerName += "." + name
 	}
 	return &cp
 }
 
-// fanoutHandler 把一条日志同时分发给控制台 + info 文件 + error 文件三个 handler。
-// 对照 Rust 把三个 layer 挂在同一 subscriber 上。
-type fanoutHandler struct {
-	handlers []slog.Handler
-}
-
-func (f *fanoutHandler) Enabled(ctx context.Context, level slog.Level) bool {
-	// 只要任一子 handler 接收就处理（避免 ERROR-only 文件影响控制台/info 的判定）。
-	for _, h := range f.handlers {
-		if h.Enabled(ctx, level) {
-			return true
-		}
-	}
-	return false
-}
-
-func (f *fanoutHandler) Handle(ctx context.Context, r slog.Record) error {
-	var firstErr error
-	for _, h := range f.handlers {
-		if h.Enabled(ctx, r.Level) {
-			if err := h.Handle(ctx, r); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
-	return firstErr
-}
-
-func (f *fanoutHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	cp := &fanoutHandler{handlers: make([]slog.Handler, len(f.handlers))}
-	for i, h := range f.handlers {
-		cp.handlers[i] = h.WithAttrs(attrs)
-	}
-	return cp
-}
-
-func (f *fanoutHandler) WithGroup(name string) slog.Handler {
-	cp := &fanoutHandler{handlers: make([]slog.Handler, len(f.handlers))}
-	for i, h := range f.handlers {
-		cp.handlers[i] = h.WithGroup(name)
-	}
-	return cp
-}
-
-// ────────────────────────────────────────────────────────────────────────────
-// 公开入口
-// ────────────────────────────────────────────────────────────────────────────
-
-// Init 初始化全局日志（仅控制台，默认 info 级别）。对照 Rust init。
+// Init 业务作用：建立进程共享的默认 INFO 控制台日志入口。
+// 参数说明: 无。
+// 返回：无返回值，多次调用仅首次安装全局 handler。
 func Init() {
 	InitWithDefault("info")
 }
 
-// InitWithDefault 初始化全局日志：Java/logback 风格 formatter + 默认级别过滤。
-//
-// 在 main 最早期调用（nacos 之前）。此时：
-//   - 级别 = defaultFilter（可被 SetLevel 运行期重置）；
-//   - info/error 文件 handler 已挂载但 writer 槽空 → 实际只输出控制台。
-//
-// 待 nacos 配置就绪后，再调用 SetLevel + EnableFileLogging 接入最终配置。
-// 对照 Rust init_with_default。全局只生效一次（对照 tracing subscriber 只能 init 一次）。
+// InitWithDefault 业务作用：在应用启动早期安装控制台入口和可热更新的文件路由。
+// 参数说明：
+// - defaultFilter：启动级别，非法值使用 INFO；严格配置使用 TryBootstrap。
+// 返回：无返回值；首次调用设置全局 slog，后续调用保持原实例。
 func InitWithDefault(defaultFilter string) {
 	initOnce.Do(func() {
-		// 解析默认级别设进 levelVar（对照 Rust EnvFilter 初值）。
-		if lv, ok := parseLevel(defaultFilter); ok {
-			levelVar.Set(lv.slogLevel())
-		} else {
-			levelVar.Set(slog.LevelInfo)
+		level, ok := parseLevel(defaultFilter)
+		if !ok {
+			level = LevelInfo
 		}
-
-		// 控制台是否上色：stdout 是 TTY 才上色（对照 Rust console_ansi——颜色只在终端，
-		// 重定向/管道时自动关，不会把转义码写进重定向文件）。
-		consoleColor = isTerminal(os.Stdout)
-		cz := colorNever
-		if consoleColor {
-			cz = colorAlways
-		}
-
-		handler := &fanoutHandler{
-			handlers: []slog.Handler{
-				// 控制台 layer（始终生效，对照 STDOUT appender；TTY 时彩色）。
-				&patternHandler{target: targetConsole, color: cz},
-				// info 文件 layer：全量级别（对照 info appender），writer 初始丢弃；颜色随 fileColor。
-				&patternHandler{target: targetInfoFile, color: colorFileSlot},
-				// error 文件 layer：仅 ERROR（对照 error appender + ThresholdFilter ERROR）。
-				&patternHandler{target: targetErrorFile, color: colorFileSlot},
-			},
-		}
-		slog.SetDefault(slog.New(handler))
+		outputs.Lock()
+		outputs.current.level = level.slogLevel()
+		outputs.Unlock()
+		slog.SetDefault(slog.New(&patternHandler{consoleColor: isTerminal(os.Stdout)}))
 	})
 }
 
-// SetLevel 把日志级别热切到最终配置（如 "info" 或 "info,my_app=debug"，per-target 部分会被忽略，见 parseLevel）。
-// 对照 Rust set_level：调 levelVar.Set。在 Init 之前调用也安全（levelVar 始终存在），但建议 Init 后调。
+// SetLevel 业务作用：调整后续事件的日志级别，保留文件和格式配置。
+// 参数说明：
+// - level：级别表达式。
+// 返回：无返回值；非法值保留旧配置并通过独立诊断报告。
 func SetLevel(level string) {
 	if lv, ok := parseLevel(level); ok {
-		levelVar.Set(lv.slogLevel())
+		outputs.Lock()
+		outputs.current.level = lv.slogLevel()
+		outputs.Unlock()
 	} else {
-		fmt.Fprintf(os.Stderr, "[log] invalid level '%s'\n", level)
+		fmt.Fprintln(os.Stderr, "[log] invalid level configuration")
 	}
 }
 
@@ -431,6 +340,9 @@ type LogOpenError struct {
 // ErrEmptyDir 目录为空字符串（对照 Rust LogOpenError::EmptyDir）。
 var ErrEmptyDir = errors.New("log dir is empty")
 
+// Error 业务作用：描述文件目标准备失败的上下文。
+// 参数说明: 无。
+// 返回：包含目标、目录及底层原因的错误字符串，不表示旧输出已停止。
 func (e *LogOpenError) Error() string {
 	if e.Appender == "" {
 		return "log dir is empty"
@@ -438,10 +350,17 @@ func (e *LogOpenError) Error() string {
 	return fmt.Sprintf("open %s log under '%s' failed: %v", e.Appender, e.Dir, e.Err)
 }
 
-func (e *LogOpenError) Unwrap() error { return e.Err }
+// Unwrap 业务作用：允许宿主识别文件准备失败的底层错误。
+// 参数说明: 无。
+// 返回：原始错误，供 errors.Is/As 分类。
+func (e *LogOpenError) Unwrap() error {
+	return e.Err
+}
 
-// EnableFileLogging 按 logback 默认参数接入文件日志（info.log + error.log）。best-effort 版：
-// path 为空 → 不接（返回 nil）；打开失败 → eprintln + 返回 nil。对照 Rust enable_file_logging。
+// EnableFileLogging 业务作用：使用默认配置接入文件输出并报告准备失败。
+// 参数说明：
+// - path：日志目录，空白表示不启用。
+// 返回：成功返回关闭责任；空目录或失败返回 nil，失败另写独立诊断。
 func EnableFileLogging(path string) *Guard {
 	if strings.TrimSpace(path) == "" {
 		return nil
@@ -449,8 +368,10 @@ func EnableFileLogging(path string) *Guard {
 	return EnableFileLoggingWith(NewFileLogConfig(path))
 }
 
-// EnableFileLoggingWith 按完整配置接入文件日志。best-effort 版：失败 → eprintln + 返回 nil（全有或全无）。
-// 对照 Rust enable_file_logging_with。
+// EnableFileLoggingWith 业务作用：使用完整配置交接文件输出，并记录启用结果。
+// 参数说明：
+// - cfg：文件目录、滚动与分流配置。
+// 返回：成功返回 guard；失败报告诊断并返回 nil。
 func EnableFileLoggingWith(cfg *FileLogConfig) *Guard {
 	g, err := TryEnableFileLoggingWith(cfg)
 	if err != nil {
@@ -461,16 +382,23 @@ func EnableFileLoggingWith(cfg *FileLogConfig) *Guard {
 	return g
 }
 
-// TryEnableFileLoggingWith 业务作用：先准备所需文件，全部可用后安装输出并返回唯一关闭责任。
+// TryEnableFileLoggingWith 业务作用：串行交接进程文件输出，避免同目录存在两个实际写入 owner。
 // 参数说明：
-// - cfg：目录、滚动、颜色和 error 分流配置；调用期间保持稳定，不自动关闭调用方保留的旧 guard。
-// 返回：成功交付可停止及重复等待的 guard；准备失败保留原输出选择，已创建资源收尾的错误合并返回。
+// - cfg：完整文件配置，调用期间保持稳定。
+// 返回：新 guard；准备失败保留旧输出，交接等待旧文件真实退出，并发更新返回 ErrLogBusy。
 func TryEnableFileLoggingWith(cfg *FileLogConfig) (*Guard, error) {
 	if cfg == nil || strings.TrimSpace(cfg.Dir) == "" {
 		return nil, &LogOpenError{Err: ErrEmptyDir}
 	}
+	copyConfig := *cfg
+	return replaceOutput(&copyConfig, nil)
+}
 
-	// 任一目标准备失败都不能开放半套配置；候选文件在首次实际使用前不滚动或清理旧日志。
+// prepareFileLogging 业务作用：准备完整文件候选，不发布输出或提前滚动清理。
+// 参数说明：
+// - cfg：调用期间不变的文件配置。
+// 返回：未获得输出权限的 guard；部分准备失败时先关闭已创建资源并保留收尾错误。
+func prepareFileLogging(cfg *FileLogConfig) (*Guard, error) {
 	infoRoller, err := openRollingFile(cfg, "info")
 	if err != nil {
 		return nil, &LogOpenError{
@@ -479,55 +407,42 @@ func TryEnableFileLoggingWith(cfg *FileLogConfig) (*Guard, error) {
 			Err:      err,
 		}
 	}
-	infoNB := newAsyncWriter(infoRoller)
-
-	var errorNB *asyncWriter
+	info := newAsyncWriter(infoRoller)
+	writers := []*asyncWriter{info}
 	if cfg.SplitErrorFile {
 		errorRoller, err := openRollingFile(cfg, "error")
 		if err != nil {
-			// 第二目标失败时先等已创建循环真实退出，保留文件打开和收尾两个失败原因。
+			// 候选未发布，先回收已创建目标，再把准备与收尾原因一起交给宿主。
 			return nil, &LogOpenError{
 				Appender: "error",
 				Dir:      cfg.Dir,
-				Err:      errors.Join(err, infoNB.Close()),
+				Err:      errors.Join(err, info.Close()),
 			}
 		}
-		errorNB = newAsyncWriter(errorRoller)
+		writers = append(writers, newAsyncWriter(errorRoller))
 	}
-
-	// 两个目标均准备完成后才逐个发布槽位；文件颜色与控制台 TTY 策略独立。
-	fileColor.Store(cfg.Color)
-	infoFileWriter.Store(infoNB)
-	writers := []*asyncWriter{infoNB}
-	// 关闭分流必须清除旧 error 槽，避免新配置已经生效却继续写上一代错误文件。
-	if errorNB != nil {
-		errorFileWriter.Store(errorNB)
-		writers = append(writers, errorNB)
-	} else {
-		errorFileWriter.Store(nil)
-	}
-	return &Guard{
-		state: &fileGuardState{writers: writers},
-	}, nil
+	return &Guard{state: &fileGuardState{writers: writers}}, nil
 }
 
-// emitFileLoggingEnabled 写一条 "file logging enabled" 状态行（用当前全局 pattern）。
-// 必须在 writer 接入 + pattern 提交之后调用（审查 #2），确保状态行也遵循新 pattern。
-// 对照 Rust emit_file_logging_enabled。
+// emitFileLoggingEnabled 业务作用：在完整配置发布后记录文件输出已生效的重要事实。
+// 参数说明：
+// - cfg：已发布的文件配置。
+// 返回：无返回值；事件沿新配置输出，不包含业务正文或连接凭据。
 func emitFileLoggingEnabled(cfg *FileLogConfig) {
-	errPart := ""
-	if cfg.SplitErrorFile {
-		errPart = " + error.log"
-	}
-	slog.Info(fmt.Sprintf(
-		"file logging enabled (post-nacos): %s/info.log%s (max_file_size=%dB, max_history_days=%d, total_size_cap=%dB, color=%t)",
-		cfg.Dir, errPart, cfg.MaxFileSize, cfg.MaxHistoryDays, cfg.TotalSizeCap, cfg.Color,
-	))
+	slog.Info("file logging enabled",
+		"component", "nalog",
+		"operation", "apply",
+		"split_error_file", cfg.SplitErrorFile,
+		"max_file_size", cfg.MaxFileSize,
+		"max_history_days", cfg.MaxHistoryDays,
+		"total_size_cap", cfg.TotalSizeCap,
+		"color", cfg.Color,
+	)
 }
 
-// DisableFileLogging 关闭文件日志，回到只控制台：清空 info/error 两个 writer 槽（此后文件 handler 写丢弃）。
-// 对照 Rust disable_file_logging。调用方仍应 Close() 旧 Guard 以停止旧的后台刷盘 worker。
+// DisableFileLogging 业务作用：撤销当前文件输出并开始持续排干，保留控制台日志。
+// 参数说明: 无。
+// 返回：不等待磁盘；宿主通过原 guard 等待真实结束，下一次文件启用也会等待旧 owner。
 func DisableFileLogging() {
-	infoFileWriter.Store(nil)
-	errorFileWriter.Store(nil)
+	detachOutput(nil)
 }

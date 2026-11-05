@@ -29,12 +29,7 @@ func (g *Guard) StopAdmission() {
 	if g == nil || g.state == nil {
 		return
 	}
-	for _, writer := range g.state.writers {
-		// 只有相同指针仍在槽位中才撤下，旧实例的迟到关闭不能删除新实例输出权限。
-		infoFileWriter.CompareAndSwap(writer, nil)
-		errorFileWriter.CompareAndSwap(writer, nil)
-		writer.stopAdmission()
-	}
+	detachOutput(g)
 }
 
 // Wait 业务作用：等待本实例全部写入和文件关闭实际结束，保留已知失败结果。

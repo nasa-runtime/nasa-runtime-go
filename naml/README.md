@@ -1,6 +1,6 @@
 # naml
 
-`naml` 在固定环境快照和有限预算内求值内存配置树，提供完整候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于宿主已取得配置后，在构造组件之前处理 `${ENV:default}` 和 `${application.name}`。
+`naml` 在固定环境快照和有限预算内求值内存配置树，提供严格 JSON 文档解码、完整候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于宿主已取得配置后，在构造组件之前处理 `${ENV:default}` 和 `${application.name}`。
 
 ## 使用
 
@@ -29,7 +29,32 @@ configuration := candidate.Tree()
 
 导入路径为 `nasa/naml`。示例是宿主函数中的片段，`ctx` 由宿主提供。`CaptureEnvironment()` 只捕获一次进程环境；需要明确输入时使用 `NewEnvironment()`。向 `NewResolver()` 传 nil 表示空环境，不隐式读取进程。显式捕获后的进程环境变化不会改变已有求值器。
 
-`Resolve()` 接受非 nil 的 `map[string]any` 根，嵌套容器只能是 `map[string]any` 和 `[]any`，标量支持 nil、bool、string、原生整数、有限浮点数及有效范围内的 `json.Number`。整数归一为 int64/uint64，浮点归一为 float64；超出整数范围的整数字面量、NaN、Infinity 和任意业务对象拒绝。类型化 nil 映射或切片表示空容器。调用期间宿主不得并发修改输入；成功返回后可修改输入和 `Tree()` 返回的容器，均不会影响已完成候选。求值器可并发使用，使用后不可复制。
+`Resolve()` 接受非 nil 的 `map[string]any` 根，嵌套容器只能是 `map[string]any` 和 `[]any`，标量支持 nil、bool、string、原生整数、有限浮点数及有效范围内的 `json.Number`。整数归一为 int64/uint64，浮点归一为 float64，`json.Number("-0")` 保留为浮点负零；超出整数范围的整数字面量、NaN、Infinity 和任意业务对象拒绝。类型化 nil 映射或切片表示空容器。调用期间宿主不得并发修改输入；成功返回后可修改输入和 `Tree()` 返回的容器，均不会影响已完成候选。求值器可并发使用，使用后不可复制。
+
+## 严格 JSON 文档
+
+`NewJSONDecoder()` 接收 `DecodeOptions`，其 `SourceBytes` 默认为4MiB，`Limits` 使用上文相同的默认树预算。`Decode()` 只解析宿主已经取得的完整字节，不根据名称打开文件或请求远端：
+
+```go
+decoder, err := naml.NewJSONDecoder(naml.DecodeOptions{})
+if err != nil {
+    return err
+}
+document, err := decoder.Decode(ctx, body)
+if err != nil {
+    return err
+}
+candidate, err := resolver.Resolve(ctx, document.Tree())
+if err != nil {
+    return err
+}
+```
+
+`body` 是宿主提供的字节切片，调用期间不得并发修改。必须为唯一完整 JSON 映射，允许开头一个 UTF-8 BOM；空输入、截断、尾随第二份文档、非映射根、非法 UTF-8、非有限数和整数溢出均拒绝。同一映射内按解码后的确切键名检查重复，`"a"` 和 `"\u0061"` 视为相同名称，不采用后值覆盖。孤立 UTF-16 surrogate 明确拒绝，合法配对解码为 Unicode 字符；不使用替代字符掩盖不合法材料。字段键沿用配置路径限制。
+
+解码逐节点构造映射和数组，不根据输入声明预分配整棵树。SourceBytes 在标准库 token 缓冲之前检查；节点、深度、路径及单项/累计文本预算在候选构造时检查，数字文本在数值转换前计费。标准库的单个 token 临时分配受 SourceBytes 限制，可能大于更小的 StringBytes 候选限额。`TextBytes` 按解码后的键和字符串、原始数字 token、布尔/null 文本计费；`Visits`、`Tokens`、`ExpandedBytes` 属于随后 Resolver 的独立求值阶段，此时不消耗。单份正文的解析成本不代表未来多来源合并的总预算。
+
+结果是未求值的 `ParsedDocument`，`${...}` 保持原样。`Tree()` 返回独立容器；`Digest()` 返回完整原文的 SHA-256 副本，包含 BOM 和空白区别，不是语义摘要、签名或配置生效版本。`Report()` 提供规模，普通格式化和 slog 不输出正文或摘要。成功解析不表示表达式可求值或业务配置有效，宿主显式调用 Resolver 后才获得求值候选。错误和取消不会修改已经返回的文档或候选。
 
 ## 表达式与权限
 
@@ -71,6 +96,6 @@ configuration := candidate.Tree()
 
 ## 范围
 
-本组件只处理内存树与环境回退。来源文件读取、YAML/JSON 文档解码、多来源合并、imports、profile、`APP__` 覆盖、字段类型提示、选择性解析、业务类型绑定、watch、密钥和资源热替换均由其它装配层承担，当前 API 不提供这些能力。宿主使用 YAML 库时，应先自行限制来源大小并校验重复键等文档语义，再调用此处的求值器；直接解码成 map 不能恢复已丢失的重复键信息。
+本组件处理内存树、环境回退及严格 JSON 文档解码。来源文件读取、YAML/TOML 文档解码、多来源合并、imports、profile、`APP__` 覆盖、字段类型提示、选择性解析、业务类型绑定、watch、密钥和资源热替换均由其它装配层承担，当前 API 不提供这些能力。宿主使用 YAML 库时，应先自行限制来源大小并校验重复键等文档语义，再调用此处的求值器；直接解码成 map 不能恢复已丢失的重复键信息。
 
 表达式的查找、转义和标量合同采用严格模型。Go 的根映射限制、原生数值范围、错误类别及全树语法/路径预算独立定义，不能据组件名称推导其它语言的全部配置运行时已经可用。组件不自行初始化或关闭全局日志，也不持有运行时连接和应用发布权。

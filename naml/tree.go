@@ -151,7 +151,7 @@ func (e *evaluator) freeze(value any, path string, depth int) (any, error) {
 	return result, nil
 }
 
-// normalizeScalar 业务作用：固定内存配置的标量模型，禁止任意对象或非有限数值隐式字符串化。
+// normalizeScalar 业务作用：固定内存配置的标量模型并保留负零，禁止任意对象或非有限数值隐式字符串化。
 // 参数说明：
 // - value：调用方已取得的原生标量或 json.Number。
 // 返回：nil/bool/int64/uint64/float64；不支持类型和数值越界返回 Binding。
@@ -174,7 +174,7 @@ func normalizeScalar(value any) (any, error) {
 		if !json.Valid([]byte(text)) {
 			break
 		}
-		if strings.ContainsAny(text, ".eE") {
+		if text == "-0" || strings.ContainsAny(text, ".eE") {
 			number, err := strconv.ParseFloat(text, 64)
 			if err == nil {
 				return normalizeScalar(number)

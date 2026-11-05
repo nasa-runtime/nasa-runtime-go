@@ -1,4 +1,4 @@
-// Package naml 在固定环境权限和有限预算内求值内存配置树，不读取来源文件或发布应用运行态。
+// Package naml 在固定环境权限和有限预算内解码 JSON 文档并求值内存配置树，不读取来源文件或发布应用运行态。
 package naml
 
 import (
@@ -16,6 +16,7 @@ type ErrorKind string
 
 const (
 	Invalid    ErrorKind = "invalid"
+	Format     ErrorKind = "format"
 	Encoding   ErrorKind = "encoding"
 	Duplicate  ErrorKind = "duplicate"
 	Expression ErrorKind = "expression"
@@ -125,7 +126,7 @@ type Resolver struct {
 	environment *Environment
 	options     Options
 	id          uint64
-	faults      [11]nalog.EventGate
+	faults      [12]nalog.EventGate
 }
 
 // Resolution 保存已经完整求值的私有树，显式读取会复制容器，默认格式化不输出正文。
@@ -146,11 +147,7 @@ var configFault nalog.EventGate
 // - options：零值预算使用默认；自定义预算各项必须为正，深度最多256。
 // 返回：独立求值器；配置非法时固定错误且不生成候选。
 func NewResolver(environment *Environment, options Options) (*Resolver, error) {
-	if options.Limits == (Limits{}) {
-		options.Limits = DefaultLimits()
-	}
-	l := options.Limits
-	if l.Depth < 1 || l.Depth > 256 || l.Nodes < 1 || l.StringBytes < 1 || l.TextBytes < 1 || l.PathBytes < 1 || l.ExpandedBytes < 1 || l.Visits < 1 || l.Tokens < 1 {
+	if !prepareLimits(&options.Limits) {
 		if decision := configFault.Failure(); decision.Emit {
 			configLogger.Error("configuration resolver rejected", "operation", "resolver_config", "reason", "invalid_limits", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}
@@ -271,10 +268,33 @@ func (r *Resolver) observe(result *Resolution, err error) {
 		configLogger.Info("configuration candidate resolved", "owner_id", r.id, "operation", "resolve_complete", "nodes", result.report.Nodes, "expanded_bytes", result.report.ExpandedBytes, "visits", result.report.Visits)
 		return
 	}
+	index, reason, level := classifyFailure(err)
+	if decision := r.faults[index].Failure(); decision.Emit {
+		configLogger.Log(context.Background(), level, "configuration candidate rejected", "owner_id", r.id, "operation", "resolve_reject", "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+	}
+}
+
+// prepareLimits 业务作用：由内存求值与文档解码共享受信预算校验，不从正文放宽限额。
+// 参数说明：
+// - limits：调用方限额；整体零值替换为默认值。
+// 返回：各项为正且深度最多256时有效，不执行日志或资源动作。
+func prepareLimits(limits *Limits) bool {
+	if *limits == (Limits{}) {
+		*limits = DefaultLimits()
+	}
+	l := *limits
+	return l.Depth >= 1 && l.Depth <= 256 && l.Nodes > 0 && l.StringBytes > 0 && l.TextBytes > 0 && l.PathBytes > 0 && l.ExpandedBytes > 0 && l.Visits > 0 && l.Tokens > 0
+}
+
+// classifyFailure 业务作用：让各配置阶段使用固定且无材料的错误类别和事件级别。
+// 参数说明：
+// - err：阶段返回的错误；不读取任意错误正文。
+// 返回：固定门禁索引、原因和级别；取消为 INFO，期限或容量为 WARN。
+func classifyFailure(err error) (int, string, slog.Level) {
 	index, reason, level := 0, string(Invalid), slog.LevelError
 	var configured *ConfigError
 	if errors.As(err, &configured) {
-		for candidate, kind := range [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied} {
+		for candidate, kind := range [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied, Format} {
 			if configured.kind == kind {
 				index, reason = candidate, string(kind)
 				break
@@ -284,11 +304,9 @@ func (r *Resolver) observe(result *Resolution, err error) {
 			level = slog.LevelWarn
 		}
 	} else if errors.Is(err, context.Canceled) {
-		index, reason, level = 9, "canceled", slog.LevelInfo
+		index, reason, level = 10, "canceled", slog.LevelInfo
 	} else if errors.Is(err, context.DeadlineExceeded) {
-		index, reason, level = 10, "deadline_exceeded", slog.LevelWarn
+		index, reason, level = 11, "deadline_exceeded", slog.LevelWarn
 	}
-	if decision := r.faults[index].Failure(); decision.Emit {
-		configLogger.Log(context.Background(), level, "configuration candidate rejected", "owner_id", r.id, "operation", "resolve_reject", "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
-	}
+	return index, reason, level
 }

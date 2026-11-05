@@ -4,7 +4,7 @@
 
 ## 初始化与执行
 
-创建稳定且共享的 `NewCommand(Options)`，通过 `Run(ctx, fn)` 执行业务；HTTP 使用 `Middleware(options)`。`InitIsolation(rules, contextPath)` 与 `Dispatch` 提供路径规则接入，规则及全局命令目录由宿主控制，不应按请求动态创建无限命令名。
+创建稳定且共享的 `NewCommand(Options)`，通过 `Run(ctx, fn)` 执行业务；HTTP 使用 `Middleware(options)`。`TryInitIsolation(rules, contextPath)` 与 `Dispatch` 提供路径规则接入，宿主应在开放请求前检查初始化错误。规则及全局命令目录由宿主控制，不应按请求动态创建无限命令名。
 
 | Options | 语义 |
 | --- | --- |
@@ -15,6 +15,12 @@
 | `RejectBody`、`TimeoutBody` | 非空时使用 HTTP 200 自定义正文；空值使用 429/504 |
 
 ## 责任与失败边界
+
+隔离配置最多 65536 条，输入模式最长 4096 字节，规则 MaxConcurrent 为 0..1048576，TimeoutMs 不得超出 time.Duration 能表示的毫秒范围。contextPath 为空或绝对路径前缀，最长 4096 字节；匹配时只按完整路径段移除。目录形式模式追加星号，同模板共享命令，不按具体请求路径扩展命令数量。
+
+首次非空初始化在解析前进入保护态，全部规则成功后原子发布。非法模式、规范化重名、覆盖同一路由节点的冲突或无效容量/期限会返回 `ErrInvalidIsolation`，不安装部分规则；准备或失败期间 Dispatch 返回 503，有效重试后解除保护。没有配置过规则时继续放行，普通未命中也不额外隔离。`InitIsolation` 保留无返回值兼容入口，失败同样进入保护态并记录日志。
+
+并发准备返回 `ErrIsolationBusy`，已安装后的非空替换返回 `ErrIsolationInitialized`，不支持动态热替换。空规则不清除已经进入的保护态或已安装表。已安装表出现匹配结果与容量配置不一致时先保护整表，后续请求返回 503，不能据此推断已经开始的请求被取消。配置准备拒绝和表不一致为 ERROR，忙或重复安装为 WARN，完整生效与有效重试恢复为 INFO；日志只包含有限原因、table_id、数量和抑制数。
 
 超时或调用者取消等待后，正文可以仍在执行；并发额度直到正文及终态日志真实退出才归还。超时不能证明 SQL、HTTP 或其它远端操作没有生效，不自动重试。通用 Run 的 panic 形成 `PanicError`，HTTP 路径保留对应异常传播边界。限时通用执行中正文 Goexit 返回 `ErrExecutionExited`；不限时 Run 保留 Goexit 对调用 goroutine 的退出语义，同时记录失败并归还真实名额。
 

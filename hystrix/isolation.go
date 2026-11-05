@@ -1,96 +1,182 @@
 package hystrix
 
-// 隔离规则按路由模板共享命令，不以具体请求路径创建执行域。
-
 import (
-	"log/slog"
+	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+	"nasa/nalog"
 )
 
-// IsolationRule —— 一条隔离模式的参数（对照 Rust struct IsolationRule）。
-// 标签用于宿主从 YAML 或 JSON 反序列化；本组件不读取应用文件。
+// IsolationRule 配置固定路由模板的共享并发与响应等待，不提供断路器状态机。
 type IsolationRule struct {
-	// Pattern —— 路由模式（如 "/download/*"）。从 map 反序列化时通常是 key，这里也允许内联。
-	Pattern string `json:"pattern" yaml:"pattern"`
-	// MaxConcurrent —— 并发上限 = 信号量许可数。
-	MaxConcurrent int `json:"maxConcurrent" yaml:"maxConcurrent"`
-	// TimeoutMs —— 单请求超时（毫秒）。
-	TimeoutMs uint64 `json:"timeoutMs" yaml:"timeoutMs"`
-	// TpsWeight —— None(0) 不计 TPS / >0 计入（对照 Rust Option<u64>）。
-	TpsWeight uint64 `json:"tpsWeight" yaml:"tpsWeight"`
+	Pattern       string `json:"pattern" yaml:"pattern"`
+	MaxConcurrent int    `json:"maxConcurrent" yaml:"maxConcurrent"`
+	TimeoutMs     uint64 `json:"timeoutMs" yaml:"timeoutMs"`
+	TpsWeight     uint64 `json:"tpsWeight" yaml:"tpsWeight"`
 }
 
-// isolationCfg —— 运行期的一条隔离规则（对照 Rust struct IsolationCfg）。
 type isolationCfg struct {
-	pattern       string // 原始模式（如 "/download/*"）
 	maxConcurrent int
-	timeout       uint64 // ms
+	timeout       uint64
 	tpsWeight     uint64
 }
 
-// isolationTable —— 全局隔离表（对照 Rust struct IsolationTable）。
 type isolationTable struct {
-	// router —— chi 路由树：把每条模式注册成一条路由，Dispatch 用 Match 查它（Trie 匹配）。
-	router *chi.Mux
-	// cfgByPattern —— 模式串 → 规则参数。Match 命中后用 RoutePattern() 拿到模式，再据此取参数。
+	id           uint64
+	router       *chi.Mux
 	cfgByPattern map[string]isolationCfg
-	// ctxPrefix —— context-path（如 "/rust-simple-mvc"）；Dispatch 匹配前从 path 剥掉，让 yml 模式写相对路径。
-	ctxPrefix string
-	// commands —— 模式 → 懒加载的 Command（对照 Rust dashmap，同模式所有请求共用一个桶）。
-	commands sync.Map // map[string]*Command
+	ctxPrefix    string
+	commands     sync.Map
+	protected    atomic.Bool
+	routeFault   nalog.EventGate
 }
 
-// 全局隔离表（对照 Rust ISOLATION: OnceLock<IsolationTable>）。启动时 InitIsolation 一次；
-//
-//	没配 hystrix.isolation 则保持 nil（Dispatch 全放行）。
+// isolationState 整体发布准备保护或完整路由表，读路径不观察部分候选。
+type isolationState struct {
+	table *isolationTable
+}
+
 var (
-	isolationOnce sync.Once
-	isolation     *isolationTable
+	isolationMu        sync.Mutex
+	isolation          atomic.Pointer[isolationState]
+	isolationSequence  atomic.Uint64
+	isolationFault     nalog.EventGate
+	isolationBusy      nalog.EventGate
+	isolationInstalled nalog.EventGate
 )
 
-// InitIsolation 业务作用：在首次非空调用时安装包级路由隔离规则。
+var (
+	// ErrInvalidIsolation 表示候选规则未能整体成立，首次安装保持请求保护态。
+	ErrInvalidIsolation = errors.New("hystrix: invalid isolation configuration")
+	// ErrIsolationBusy 表示已有候选正在准备，本次不积累另一个等待候选。
+	ErrIsolationBusy = errors.New("hystrix: isolation configuration busy")
+	// ErrIsolationInitialized 表示包级隔离表已经安装，不支持原地替换。
+	ErrIsolationInitialized = errors.New("hystrix: isolation already initialized")
+)
+
+// InitIsolation 业务作用：通过兼容入口安装完整路由隔离配置，错误由统一日志记录。
 // 参数说明：
-// - rules：由宿主提供的模式与执行配置。
-// - contextPath：匹配前移除的路径前缀。
-// 返回：无返回值；空配置不安装，非法模式被跳过，安装后不热更新。
+// - rules：固定规则集合，不得由请求数据临时生成。
+// - contextPath：匹配时按完整路径段移除的服务前缀。
+// 返回：无返回值；首次非空配置准备或失败时 Dispatch 返回 503，宿主宜使用 TryInitIsolation 接收错误。
 func InitIsolation(rules []IsolationRule, contextPath string) {
+	_ = TryInitIsolation(rules, contextPath)
+}
+
+// TryInitIsolation 业务作用：完整校验并原子安装一次包级隔离表，避免非法规则被跳过后放行。
+// 参数说明：
+// - rules：最多 65536 个唯一规则；模式最长 4096 字节，容量范围 0..1048576。
+// - contextPath：最长 4096 字节的空值或绝对路径前缀。
+// 返回：完整安装成功为 nil；错误不替换已安装表，首次候选失败保留保护态，可用有效配置重试。
+func TryInitIsolation(rules []IsolationRule, contextPath string) error {
 	if len(rules) == 0 {
-		return
+		if state := isolation.Load(); state != nil && state.table == nil {
+			return ErrInvalidIsolation
+		}
+		return nil
 	}
-	isolationOnce.Do(func() {
-		router := chi.NewRouter()
-		cfgByPattern := make(map[string]isolationCfg, len(rules))
-		// 一个空 handler 占位：Dispatch 只用 router.Match 做"是否命中 + 取模式"，从不真正 ServeHTTP 它。
-		nop := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
-		for _, rule := range rules {
-			route := normalizePattern(rule.Pattern)
-			// 把模式注册成一条 ANY-method 路由（chi 的 Trie 节点）。重复/非法模式由 chi panic，
-			//   这里捕获异常后跳过该模式，其它候选规则继续处理。
-			func() {
-				defer func() {
-					_ = recover()
-				}()
-				router.Handle(route, nop)
-				cfgByPattern[route] = isolationCfg{
-					pattern:       rule.Pattern,
-					maxConcurrent: rule.MaxConcurrent,
-					timeout:       rule.TimeoutMs,
-					tpsWeight:     rule.TpsWeight,
-				}
-			}()
+	if !isolationMu.TryLock() {
+		if decision := isolationBusy.Failure(); decision.Emit {
+			commandLogger.Warn("isolation configuration busy", "operation", "isolation_prepare", "reason", "configuration_busy", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}
-		isolation = &isolationTable{
-			router:       router,
-			cfgByPattern: cfgByPattern,
-			// 去掉 context-path 末尾斜杠（contextPath 为空则 ctxPrefix=""）
-			ctxPrefix: strings.TrimRight(strings.TrimSpace(contextPath), "/"),
+		return ErrIsolationBusy
+	}
+	if state := isolation.Load(); state != nil && state.table != nil {
+		isolationMu.Unlock()
+		if decision := isolationInstalled.Failure(); decision.Emit {
+			commandLogger.Warn("isolation replacement rejected", "operation", "isolation_prepare", "reason", "already_initialized", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}
-		slog.Info("hystrix config-driven isolation initialized", "patterns", len(cfgByPattern))
+		return ErrIsolationInitialized
+	}
+	// 先发布准备保护，再解析候选；并发请求不能在显式配置尚未成立时绕过隔离。
+	isolation.Store(&isolationState{})
+	table, reason, err := prepareIsolation(rules, contextPath)
+	if err != nil {
+		isolationMu.Unlock()
+		if decision := isolationFault.Failure(); decision.Emit {
+			commandLogger.Error("isolation configuration rejected", "operation", "isolation_prepare", "reason", reason, "protected", true, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		return err
+	}
+	// 完整候选一次发布后才记录生效；日志不持配置锁，旧失败候选不会部分覆盖路由。
+	isolation.Store(&isolationState{table: table})
+	isolationMu.Unlock()
+	for _, gate := range []*nalog.EventGate{&isolationFault, &isolationBusy} {
+		if decision := gate.Recovery(); decision.Emit {
+			commandLogger.Info("isolation configuration recovered", "operation", "isolation_prepare", "table_id", table.id, "result", "recovered", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+	}
+	commandLogger.Info("isolation configuration installed", "operation", "isolation_install", "table_id", table.id, "patterns", len(table.cfgByPattern))
+	return nil
+}
+
+// prepareIsolation 业务作用：在任何命令创建之前验证全部规则并冻结路由参数。
+// 参数说明：
+// - rules：本次候选的完整配置集合。
+// - contextPath：服务路径前缀。
+// 返回：完整不可变表，或有限失败原因及错误；不记录原始配置或启动周期任务。
+func prepareIsolation(rules []IsolationRule, contextPath string) (*isolationTable, string, error) {
+	prefix := strings.TrimRight(strings.TrimSpace(contextPath), "/")
+	if len(rules) > 65536 || len(contextPath) > 4096 || (prefix != "" && !strings.HasPrefix(prefix, "/")) {
+		return nil, "invalid_configuration", ErrInvalidIsolation
+	}
+	table := &isolationTable{
+		id:           isolationSequence.Add(1),
+		router:       chi.NewRouter(),
+		cfgByPattern: make(map[string]isolationCfg, len(rules)),
+		ctxPrefix:    prefix,
+	}
+	for index, rule := range rules {
+		if len(rule.Pattern) == 0 || len(rule.Pattern) > 4096 || !strings.HasPrefix(rule.Pattern, "/") || rule.MaxConcurrent < 0 || rule.MaxConcurrent > 1048576 || rule.TimeoutMs > uint64(math.MaxInt64/int64(time.Millisecond)) {
+			return nil, "invalid_rule", fmt.Errorf("%w: rule %d", ErrInvalidIsolation, index)
+		}
+		route := normalizePattern(rule.Pattern)
+		if _, exists := table.cfgByPattern[route]; exists {
+			// 规范化后重名不能由后项静默覆盖，否则实际隔离容量取决于输入顺序。
+			return nil, "duplicate_pattern", fmt.Errorf("%w: duplicate rule %d", ErrInvalidIsolation, index)
+		}
+		if !insertIsolationRoute(table.router, route) {
+			// 路由解析失败时整批拒绝，不把其它成功插入项作为部分有效配置发布。
+			return nil, "invalid_pattern", fmt.Errorf("%w: route %d", ErrInvalidIsolation, index)
+		}
+		table.cfgByPattern[route] = isolationCfg{
+			maxConcurrent: rule.MaxConcurrent,
+			timeout:       rule.TimeoutMs,
+			tpsWeight:     rule.TpsWeight,
+		}
+	}
+	seen := make(map[string]struct{}, len(table.cfgByPattern))
+	err := chi.Walk(table.router, func(method, route string, handler http.Handler, middleware ...func(http.Handler) http.Handler) error {
+		seen[route] = struct{}{}
+		return nil
 	})
+	if err != nil || len(seen) != len(table.cfgByPattern) {
+		// 不同参数名可能落入同一路由节点；禁止后项覆盖前项后仍宣称所有规则已生效。
+		return nil, "conflicting_pattern", ErrInvalidIsolation
+	}
+	return table, "", nil
+}
+
+// insertIsolationRoute 业务作用：把第三方路由解析异常转换为候选拒绝，避免泄漏原始模式。
+// 参数说明：
+// - router：尚未发布的候选路由器。
+// - route：已完成基本范围校验的固定模式。
+// 返回：完整插入为 true；panic 为 false，候选整体由调用方废弃。
+func insertIsolationRoute(router *chi.Mux, route string) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	router.Handle(route, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	return true
 }
 
 // normalizePattern 业务作用：把目录形式的规则补为匹配其子路径的通配模式。
@@ -98,60 +184,54 @@ func InitIsolation(rules []IsolationRule, contextPath string) {
 // - pattern：宿主配置的路由模式。
 // 返回：末尾斜杠追加星号，其它模式保持原样，不使用具体请求参数。
 func normalizePattern(pattern string) string {
-	// chi 原生支持 "/download/*"，无需改写；若以 "/" 结尾补个 "*" 使其成为前缀通配。
 	if strings.HasSuffix(pattern, "/") {
 		return pattern + "*"
 	}
 	return pattern
 }
 
-// Dispatch 业务作用：按已安装规则选择共享命令并隔离 HTTP 执行。
+// Dispatch 业务作用：按完整发布的固定模板选择隔离域，在配置保护态拒绝执行正文。
 // 参数说明：
 // - next：需要按路由规则包装的业务 handler。
-// 返回：中间件；没有规则或未命中时直接调用业务，不授予跨请求唯一执行保证。
+// 返回：中间件；未配置或正常未命中时直接调用业务，准备/失败或路由表不一致时返回 503。
 func Dispatch(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		table := isolation
-		// 没配 hystrix.isolation → 未初始化 → 全部放行
-		if table == nil {
+		state := isolation.Load()
+		if state == nil {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// 剥掉 context-path 前缀，得相对路径再匹配（"/rust-simple-mvc/download/x" → "/download/x"）。
-		full := r.URL.Path
-		rel := full
-		if table.ctxPrefix != "" {
-			if s, ok := strings.CutPrefix(full, table.ctxPrefix); ok {
-				rel = s
-			}
+		table := state.table
+		if table == nil || table.protected.Load() {
+			// 已显式要求隔离但证据尚未成立，不能退化为绕过执行门禁。
+			http.Error(w, "isolation unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		full, rel := r.URL.Path, r.URL.Path
+		if table.ctxPrefix != "" && (full == table.ctxPrefix || strings.HasPrefix(full, table.ctxPrefix+"/")) {
+			rel = strings.TrimPrefix(full, table.ctxPrefix)
 		}
 		if rel == "" {
 			rel = "/"
 		}
-
-		// 用 chi 的 Match 做"是否命中 + 取模式"——不真正 ServeHTTP 占位 handler（对标 Rust trie.at）。
-		// chi.NewRouteContext() 造一个空路由上下文；Match 命中后会把 RoutePattern 填进去。
-		rctx := chi.NewRouteContext()
-		if !table.router.Match(rctx, r.Method, rel) {
-			// 没匹配到 → 不隔离，放行（硬编码路由走这条，不被双重包裹）
+		routeContext := chi.NewRouteContext()
+		if !table.router.Match(routeContext, r.Method, rel) {
 			next.ServeHTTP(w, r)
 			return
 		}
-
-		// 命中：拿到匹配到的【路由模板】（如 "/download/*"）作为桶身份。
-		//   对标 Rust：用 MatchedPath 而非具体路径——按 handler 有界，不会让每个文件名炸出新桶。
-		route := rctx.RoutePattern()
+		route := routeContext.RoutePattern()
 		cfg, ok := table.cfgByPattern[route]
 		if !ok {
-			// 理论兜底：Match 命中但 cfg 表里没有（不应发生）→ 放行
-			next.ServeHTTP(w, r)
+			// 路由匹配与容量配置不一致时先保护整表，禁止以缺少证据为由放行。
+			table.protected.Store(true)
+			http.Error(w, "isolation unavailable", http.StatusServiceUnavailable)
+			if decision := table.routeFault.Failure(); decision.Emit {
+				commandLogger.Error("isolation route configuration inconsistent", "operation", "isolation_protect", "table_id", table.id, "reason", "route_configuration_missing", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			}
 			return
 		}
-
-		// 按【真实路由】取/建独立 Command（懒加载，对标 dashmap computeIfAbsent）。
-		cmd := table.getOrCreateCommand(route, cfg)
-		// 命中 → 套 bulkhead + 超时 + 指标执行（复用 Command 的 runHTTP）。
-		cmd.runHTTP(w, r, next)
+		command := table.getOrCreateCommand(route, cfg)
+		command.runHTTP(w, r, next)
 	})
 }
 

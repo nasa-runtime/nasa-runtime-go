@@ -6,6 +6,7 @@ package natx
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"sync"
 )
@@ -35,6 +36,7 @@ var (
 
 type txState struct {
 	tx      *sql.Tx
+	source  *sourceState
 	mu      sync.Mutex
 	cause   error
 	closed  bool
@@ -81,7 +83,19 @@ func Run(ctx context.Context, fn func(context.Context) error) error {
 			Cause:         ErrNoPool,
 		}
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	return runRoot(ctx, db, nil, fn)
+}
+
+// runRoot 的业务作用：将物理连接的归还放在事务结果之后，使自动回滚也纳入实际调用寿命。
+// 参数说明:
+//   - ctx: 获取连接、事务与业务共享的总 context。
+//   - db: 本次冻结的连接池。
+//   - source: 命名来源的不可伪造身份；默认入口为空。
+//   - fn: 不拥有提交权的业务闭包。
+//
+// 返回: 确认提交时为 nil；其余结果保留分类，物理事务结束后才归还连接。
+func runRoot(ctx context.Context, db *sql.DB, source *sourceState, fn func(context.Context) error) error {
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return &RunError{
 			Kind:          InfrastructureFailure,
@@ -89,7 +103,31 @@ func Run(ctx context.Context, fn func(context.Context) error) error {
 			Cause:         err,
 		}
 	}
-	state := &txState{tx: tx}
+	discard := false
+	defer func() {
+		if discard {
+			// 未确认的事务不能回到池中继续服务；Raw 与驱动操作串行，标记坏连接后等待借用结束。
+			_ = conn.Raw(func(any) error {
+				return driver.ErrBadConn
+			})
+		}
+		// Conn.Close 等待 BeginTx 持有的连接借用结束，避免 ErrTxDone 先于自动回滚真实退出。
+		_ = conn.Close()
+	}()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		// BEGIN 失败也可能留下服务端会话状态；业务尚未开始，但连接不再交给下一笔事务。
+		discard = true
+		return &RunError{
+			Kind:          InfrastructureFailure,
+			CommitOutcome: CommitNotAttempted,
+			Cause:         err,
+		}
+	}
+	state := &txState{
+		tx:     tx,
+		source: source,
+	}
 	settled := false
 	defer func() {
 		if settled {
@@ -99,6 +137,7 @@ func Run(ctx context.Context, fn func(context.Context) error) error {
 		// 异常退出不能绕过回滚；先关闭嵌套准入并等待已进入的工作，再处置物理事务。
 		state.seal()
 		failure := state.rollback(ErrInterrupted, BusinessRollback)
+		discard = failure.RollbackError != nil
 		if value != nil {
 			if failure.RollbackError != nil {
 				panic(&PanicError{
@@ -113,23 +152,27 @@ func Run(ctx context.Context, fn func(context.Context) error) error {
 	cause := state.seal()
 	if err != nil {
 		failure := state.rollback(errors.Join(err, cause), BusinessRollback)
+		discard = failure.RollbackError != nil
 		settled = true
 		return failure
 	}
 	if cause != nil {
 		// 嵌套错误即使被业务吞掉，也不能使此前的部分写入获得提交资格。
 		failure := state.rollback(errors.Join(ErrRollbackOnly, cause), RollbackOnly)
+		discard = failure.RollbackError != nil
 		settled = true
 		return failure
 	}
 	if err := ctx.Err(); err != nil {
 		failure := state.rollback(err, BusinessRollback)
+		discard = failure.RollbackError != nil
 		settled = true
 		return failure
 	}
 	// COMMIT 一旦进入驱动，失败不能改称回滚或触发自动重跑；等待真实调用返回。
 	settled = true
 	if err := tx.Commit(); err != nil {
+		discard = true
 		return &RunError{
 			Kind:          CommitFailure,
 			CommitOutcome: CommitUnknown,

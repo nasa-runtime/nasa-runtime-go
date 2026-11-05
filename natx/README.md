@@ -32,7 +32,7 @@ err := natx.Run(ctx, func(txCtx context.Context) error {
 | `RollbackFailure` | 物理回滚没有获得成功确认 | 同时检查 `Cause`、`RollbackError`；不能宣布已回滚 |
 | `CommitFailure` | Commit 返回错误，结果为 `CommitUnknown` | 保留原业务身份，通过持久事实查证；不自动重放、退款或 ACK |
 
-通用 `database/sql` 入口没有足够的驱动协议证据区分 COMMIT 明确拒绝与回包丢失，所以所有 Commit 错误均保守归为 Unknown。`CommitRejected` 定义了明确拒绝的结果类别，当前默认入口不会产生这一类别。错误中的 `CommitNotAttempted` 仅表示本入口没有调用 Commit，不证明回滚成功。
+通用 `database/sql` 入口没有足够的驱动协议证据区分 COMMIT 明确拒绝与回包丢失，所以所有 Commit 错误均保守归为 Unknown。`CommitRejected` 定义了明确拒绝的结果类别，当前入口不会产生这一类别。错误中的 `CommitNotAttempted` 仅表示本入口没有调用 Commit，不证明回滚成功。提交未知或回滚未确认时丢弃该物理连接，避免把不确定的会话继续交给后续事务。
 
 错误默认格式化只显示稳定分类；`Cause`、`RollbackError` 与 panic 原值可能包含驱动或业务敏感信息，应按业务规则脱敏。可恢复的业务拒绝使用返回 error；panic 在回滚确认后原样传播，回滚失败则传播保存原值与 `RunError` 的 `PanicError`。
 
@@ -40,6 +40,36 @@ err := natx.Run(ctx, func(txCtx context.Context) error {
 
 业务闭包顺序组织事务操作，必须等待所有子调用、关闭 Rows 和 Stmt 后返回。禁止将事务句柄逃逸到后台，或断言为 `*sql.Tx` 后自行 Commit/Rollback。已返回的事务 context 不能用于启动新事务，也不会回退到新安装的池。若外层退出时仍有已进入的嵌套调用，框架先停止嵌套准入、等待其退出，再强制回滚；这不提供任意后台 SQL 的监督或强制终止。
 
-BeginTx 使用原 context，驱动与标准库共同控制取消。Commit 没有独立的 context 接口，框架不会另起 goroutine 等待一小段时间后就释放责任；必须由驱动 I/O 期限保证物理调用可收敛。标准库可能在取消后异步开始回滚，此时额外调用 Rollback 得到的 `sql.ErrTxDone` 不包含那次回滚的最终结果，按 `RollbackFailure` 保留不确定性；返回该错误也不保证标准库的自动回滚已经结束。
+每次外层事务先借用专用 `sql.Conn`，在该连接上 BeginTx，事务结束后归还连接。BeginTx 使用原 context，驱动与标准库共同控制取消。Commit 没有独立的 context 接口，框架不会另起 goroutine 等待一小段时间后就释放责任；必须由驱动 I/O 期限保证物理调用可收敛。标准库可能在取消后异步开始回滚，此时额外调用 Rollback 得到的 `sql.ErrTxDone` 不包含那次回滚的最终结果，按 `RollbackFailure` 保留证据缺失，同时通过连接寿命等待实际操作退出。等待完成不会把缺失的回滚结果改写为成功。
 
 `runtime.Goexit` 会执行回滚收尾，但没有返回错误通道，业务闭包不得用它表达事务结果。本包不提供跨库原子提交、自动重试或提交后通知；外部 HTTP 调用与数据库写入也不会因处于同一闭包而成为一个原子事务。
+
+## 命名数据源
+
+`NewSource(ctx, SourceConfig{Name, DB, MaxTransactions})` 在启动 context 内探测连接，冻结名称、实际驱动类型与进程内资源代际。每次构造都是独立事务域，即使名称或 `*sql.DB` 相同也不会复用旧代际。`Identity()` 只交付描述，不能用名称或代际数值伪造加入事务的资格。
+
+```go
+orders, err := natx.NewSource(startupCtx, natx.SourceConfig{
+    Name:            "orders",
+    DB:              db,
+    MaxTransactions: 32,
+})
+if err != nil {
+    return err
+}
+err = orders.Run(ctx, func(txCtx context.Context) error {
+    conn, err := orders.Conn(txCtx)
+    if err != nil {
+        return err
+    }
+    _, err = conn.ExecContext(txCtx,
+        "INSERT INTO payment_intent (id, amount) VALUES (?, ?)", id, amount)
+    return err
+})
+```
+
+DAO 构造时绑定 `*Source`，在事务内调用其 `Conn`。它要求当前事务来源完全相同，不提供事务外 autocommit；跨源、跨代际或从默认事务误入命名事务时返回 `ErrSourceMismatch`，在 SQL/闭包执行前拒绝，并使现有事务只能回滚。包级 `Run/Conn` 在命名事务内仍继承当前事务，适用于无需自行选择来源的共享逻辑。
+
+`MaxTransactions` 包含取池等待、业务、提交、回滚及连接收尾；同源嵌套不重复计费。达到上限立即返回 `ErrCapacity`，不会继续积累排队调用。驱动类型描述不等于后端能力认证，SQL 方言、错误分类、事务隔离和会话代理拓扑仍须由对应驱动与部署合同约束。
+
+`Source.Close(ctx)` 先关闭新的外层事务准入，再等待已受理责任退出；等待超时保留责任，可重复调用。已受理事务仍可通过同源嵌套完成既有工作。来源关闭不会关闭宿主的池，也不会影响同名新代际。不要在事务闭包中同步等待关闭自身来源；宿主应先停止业务入口，在事务之外等待所有使用该池的来源和其它借用者退出，再关闭池。`InFlight()` 用于观察当前外层责任数。

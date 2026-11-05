@@ -1,0 +1,271 @@
+package natx
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"reflect"
+	"sync"
+	"sync/atomic"
+)
+
+var (
+	ErrSourceInvalid  = errors.New("natx: invalid datasource configuration")
+	ErrSourceMismatch = errors.New("natx: transaction datasource identity mismatch")
+	ErrSourceClosed   = errors.New("natx: datasource admission is closed")
+	ErrCapacity       = errors.New("natx: datasource transaction capacity exhausted")
+	sourceGeneration  atomic.Uint64
+)
+
+// SourceConfig 固定一个命名事务域及其容量；池仍由宿主配置和关闭。
+type SourceConfig struct {
+	Name            string
+	DB              *sql.DB
+	MaxTransactions int
+}
+
+// SourceIdentity 是来源的只读描述；Driver 是实际驱动类型，Generation 仅在当前进程内有效。
+// 描述值不授予事务资格，也不表示跨进程、跨数据库的同一物理资源。
+type SourceIdentity struct {
+	Name       string
+	Driver     string
+	Generation uint64
+}
+
+// Source 拥有命名事务域的准入和排干责任；值复制共享同一代际与关闭状态。
+type Source struct {
+	state *sourceState
+}
+
+type sourceState struct {
+	identity SourceIdentity
+	db       *sql.DB
+	limit    int
+	mu       sync.Mutex
+	closed   bool
+	active   int
+	done     chan struct{}
+}
+
+// NewSource 的业务作用：在开放命名事务准入前校验配置、探测连接并建立独立来源身份。
+// 参数说明:
+//   - ctx: 启动探测的 context，应由宿主设置明确期限。
+//   - config: 来源名称、已配置的池和事务总容量；构造后修改不改变此来源。
+//
+// 返回: 成功返回可使用的来源；配置、探测或代际耗尽失败返回错误，不关闭宿主的池。
+func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
+	if ctx == nil || !validSourceName(config.Name) || config.DB == nil || config.MaxTransactions < 1 {
+		return nil, ErrSourceInvalid
+	}
+	driverType := reflect.TypeOf(config.DB.Driver())
+	if driverType == nil {
+		return nil, ErrSourceInvalid
+	}
+	for driverType.Kind() == reflect.Pointer {
+		driverType = driverType.Elem()
+	}
+	if err := config.DB.PingContext(ctx); err != nil {
+		return nil, &RunError{
+			Kind:          InfrastructureFailure,
+			CommitOutcome: CommitNotAttempted,
+			Cause:         err,
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var generation uint64
+	for {
+		previous := sourceGeneration.Load()
+		if previous == ^uint64(0) {
+			return nil, ErrSourceInvalid
+		}
+		if sourceGeneration.CompareAndSwap(previous, previous+1) {
+			generation = previous + 1
+			break
+		}
+	}
+	return &Source{state: &sourceState{
+		identity: SourceIdentity{
+			Name:       config.Name,
+			Driver:     driverType.PkgPath() + "." + driverType.Name(),
+			Generation: generation,
+		},
+		db:    config.DB,
+		limit: config.MaxTransactions,
+		done:  make(chan struct{}),
+	}}, nil
+}
+
+// validSourceName 的业务作用：使配置名称有界且不会携带控制字符或路径分隔语义。
+// 参数说明:
+//   - name: 区分大小写的来源名称。
+//
+// 返回: 名称由字母、数字、下划线、点或连字符构成且长度为 1 至 128 时为 true。
+func validSourceName(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	for _, value := range name {
+		if !(value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' || value >= '0' && value <= '9' || value == '_' || value == '.' || value == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// Identity 的业务作用：交付用于配置匹配与观测的来源描述，不暴露池或内部控制状态。
+// 参数说明: 无。
+// 返回: 独立描述值；零值或空来源返回空描述。
+func (s *Source) Identity() SourceIdentity {
+	if s == nil || s.state == nil {
+		return SourceIdentity{}
+	}
+	return s.state.identity
+}
+
+// Run 的业务作用：在固定来源执行 REQUIRED 事务，跨源或跨代际嵌套在业务执行前拒绝。
+// 参数说明:
+//   - ctx: 带总期限的 context；嵌套必须传递事务 context。
+//   - fn: 顺序组织并等待全部事务操作的业务闭包。
+//
+// 返回: nil 仅确认外层提交或内层正常返回；新外层调用超容量、来源关闭或身份不匹配时拒绝。
+func (s *Source) Run(ctx context.Context, fn func(context.Context) error) error {
+	if s == nil || s.state == nil {
+		return ErrSourceInvalid
+	}
+	if ctx == nil || fn == nil {
+		return ErrInvalidCall
+	}
+	if state := fromCtx(ctx); state != nil {
+		if err := state.checkSource(s.state); err != nil {
+			return err
+		}
+		return state.runNested(ctx, fn)
+	}
+	if err := s.state.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.state.release()
+	return runRoot(ctx, s.state.db, s.state, fn)
+}
+
+// Conn 的业务作用：使 DAO 必须加入此来源的活跃事务，防止跨源或隐式 autocommit 写入。
+// 参数说明:
+//   - ctx: 本来源 Run 传播的事务 context。
+//
+// 返回: 同来源连接；缺少事务、作用域关闭或来源身份不符时返回错误，不访问其它池。
+func (s *Source) Conn(ctx context.Context) (DBTX, error) {
+	if s == nil || s.state == nil {
+		return nil, ErrSourceInvalid
+	}
+	state := fromCtx(ctx)
+	if state == nil {
+		return nil, ErrNoTx
+	}
+	if err := state.checkSource(s.state); err != nil {
+		return nil, err
+	}
+	return state.tx, nil
+}
+
+// checkSource 的业务作用：在取连接或执行嵌套闭包之前复验不可伪造的来源身份。
+// 参数说明:
+//   - source: 调用入口绑定的来源代际。
+//
+// 返回: 身份相同且事务活跃时为 nil；跨源拒绝并撤销外层提交资格。
+func (s *txState) checkSource(source *sourceState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrTxClosed
+	}
+	if s.source != source {
+		// 不能把不匹配的 DAO 退回自己的池，否则局部写入会脱离外层回滚边界。
+		if s.cause == nil {
+			s.cause = ErrSourceMismatch
+		}
+		return ErrSourceMismatch
+	}
+	return nil
+}
+
+// acquire 的业务作用：在等待池连接之前计入真实事务容量，关闭后拒绝新的外层责任。
+// 参数说明:
+//   - ctx: 用于发送前检查的调用 context。
+//
+// 返回: 获得名额时为 nil；取消、来源关闭或容量不足立即返回，不排队累积等待者。
+func (s *sourceState) acquire(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closed {
+		return ErrSourceClosed
+	}
+	if s.active >= s.limit {
+		return ErrCapacity
+	}
+	s.active++
+	return nil
+}
+
+// release 的业务作用：在物理事务与连接借用退出后归还名额并完成关闭等待。
+// 参数说明: 无。
+// 返回: 活跃责任减少；关闭中的最后一个责任结束时通知全部等待者。
+func (s *sourceState) release() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active--
+	if s.closed && s.active == 0 {
+		close(s.done)
+	}
+}
+
+// Close 的业务作用：关闭新事务准入并等待已受理事务真实退出，保持池的唯一宿主所有权。
+// 参数说明:
+//   - ctx: 本次等待的总期限；取消等待不会恢复准入，也不会归还尚未完成的名额。
+//
+// 返回: 全部责任结束为 nil；等待超时可再次 Close，不主动取消业务或关闭宿主的池。
+func (s *Source) Close(ctx context.Context) error {
+	if s == nil || s.state == nil {
+		return ErrSourceInvalid
+	}
+	if ctx == nil {
+		return ErrInvalidCall
+	}
+	state := s.state
+	state.mu.Lock()
+	if !state.closed {
+		// 停止新准入后才观察排干，已受理事务仍允许同来源嵌套完成既有责任。
+		state.closed = true
+		if state.active == 0 {
+			close(state.done)
+		}
+	}
+	state.mu.Unlock()
+	select {
+	case <-state.done:
+		return nil
+	default:
+	}
+	select {
+	case <-state.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// InFlight 的业务作用：观察包含取池等待、业务、提交和自动回滚的真实外层事务责任。
+// 参数说明: 无。
+// 返回: 当前责任数；同源嵌套不重复计费，零值来源返回 0。
+func (s *Source) InFlight() int {
+	if s == nil || s.state == nil {
+		return 0
+	}
+	s.state.mu.Lock()
+	defer s.state.mu.Unlock()
+	return s.state.active
+}

@@ -43,7 +43,7 @@ func (c *PollCoordinator) handleEvent(ctx context.Context, slots map[uint32]*cla
 // 返回: 无返回值；不匹配的完成事件不改变当前状态，成功 ID 不进入业务重投。
 func (c *PollCoordinator) onWorkFinished(slots map[uint32]*claimSlot, ev event) {
 	s, ok := slots[ev.p]
-	if !ok || s.state != stateInFlight || s.generation != ev.generation {
+	if !ok || !eventMatchesClaim(s, ev) || s.state != stateInFlight || s.generation != ev.generation {
 		return // 已释放/换代：迟到事件，忽略
 	}
 	switch ev.outcome {
@@ -218,7 +218,7 @@ func (c *PollCoordinator) onClaimAcquired(ctx context.Context, slots map[uint32]
 // 返回: 无返回值；仅当前恢复代有效，空 PEL 回到可读状态。
 func (c *PollCoordinator) onRecoveryFinished(slots map[uint32]*claimSlot, ev event) {
 	s, ok := slots[ev.p]
-	if !ok || s.state != stateRecovering || s.generation != ev.generation {
+	if !ok || !eventMatchesClaim(s, ev) || s.state != stateRecovering || s.generation != ev.generation {
 		return
 	}
 	if len(ev.ids) == 0 {
@@ -243,7 +243,7 @@ func (c *PollCoordinator) onOrphansClaimed(slots map[uint32]*claimSlot, ev event
 		return
 	}
 	s, ok := slots[ev.p]
-	if !ok {
+	if !ok || !eventMatchesClaim(s, ev) {
 		return
 	}
 	if (s.state == stateReady || s.state == stateBackoff) && s.generation == ev.generation {
@@ -313,7 +313,7 @@ func (c *PollCoordinator) onParkResolved(slots map[uint32]*claimSlot, ev event) 
 	}
 	// resume/drop/dlq 完成后**不直接 Ready**：先 Recovering 收编当前 PEL（含 retryable 子集），收编完才 Ready。
 	s, ok := slots[ev.p]
-	if !ok || s.state != stateParked {
+	if !ok || !eventMatchesClaim(s, ev) || s.state != stateParked {
 		return
 	}
 	s.generation++
@@ -348,6 +348,7 @@ func (c *PollCoordinator) spawnRecovery(slots map[uint32]*claimSlot, p uint32, g
 	done := make(chan struct{})
 	s.recoveryCancel = rcancel
 	s.recoveryDone = done
+	holder := s.guard.Holder()
 	c.workerWG.Add(1)
 	go func() {
 		defer c.workerWG.Done()
@@ -358,6 +359,7 @@ func (c *PollCoordinator) spawnRecovery(slots map[uint32]*claimSlot, p uint32, g
 			case c.eventCh <- event{
 				kind:       evRecoveryFinished,
 				p:          p,
+				holder:     holder,
 				generation: generation,
 				ids:        ids,
 			}:
@@ -365,6 +367,17 @@ func (c *PollCoordinator) spawnRecovery(slots map[uint32]*claimSlot, p uint32, g
 			}
 		}
 	}()
+}
+
+// eventMatchesClaim 业务作用: 将异步结果限制在产生它的具体持有任期，隔离计数相同的后来任期。
+// 参数说明:
+//   - slot: coordinator 当前管理的分区任期。
+//   - ev: 携带原始 holder 的异步事件。
+//
+// 返回: 非空 holder 与当前 guard 身份完全相同才返回 true；该本地匹配不替代远端 fencing。
+func eventMatchesClaim(slot *claimSlot, ev event) bool {
+	// 新任期可从相同批次计数开始，必须先匹配不可复用的 holder，才能解释 generation。
+	return slot != nil && slot.guard != nil && ev.holder != "" && slot.guard.Holder() == ev.holder
 }
 
 // fenceFields 业务作用: 读取本运行时已完成 bootstrap 的 fencing 身份。

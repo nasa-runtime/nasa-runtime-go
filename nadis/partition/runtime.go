@@ -236,7 +236,7 @@ func (c *PollCoordinator) ResumeParked(ctx context.Context, p uint32) ([]string,
 	if err != nil {
 		return nil, err
 	}
-	c.notifyParkResolved(p)
+	c.notifyParkResolved(p, of.holder)
 	return ids, nil
 }
 
@@ -254,7 +254,7 @@ func (c *PollCoordinator) DropParked(ctx context.Context, p uint32) error {
 	if err := dropParked(ctx, c.client, c.layout, p, of); err != nil {
 		return err
 	}
-	c.notifyParkResolved(p)
+	c.notifyParkResolved(p, of.holder)
 	return nil
 }
 
@@ -273,7 +273,7 @@ func (c *PollCoordinator) DlqParked(ctx context.Context, p uint32) ([]string, er
 	if err != nil {
 		return nil, err
 	}
-	c.notifyParkResolved(p)
+	c.notifyParkResolved(p, of.holder)
 	return ids, nil
 }
 
@@ -302,7 +302,7 @@ func (c *PollCoordinator) ForceRepublish(ctx context.Context, p uint32) ([]strin
 	if err != nil {
 		return nil, err
 	}
-	c.notifyParkResolved(p)
+	c.notifyParkResolved(p, of.holder)
 	return ids, nil
 }
 
@@ -321,16 +321,17 @@ func (c *PollCoordinator) ForceTakeover(ctx context.Context, p uint32) ([]string
 	if err != nil {
 		return nil, err
 	}
-	c.notifyParkResolved(p)
+	c.notifyParkResolved(p, of.holder)
 	return ids, nil
 }
 
 // notifyParkResolved 业务作用: 将已落盘的隔离转换通知 coordinator，不重新解释远端结果。
 // 参数说明:
 //   - p: 隔离状态已改变的分区。
+//   - holder: 完成远端管理动作时使用的原始任期身份。
 //
 // 返回: 无返回值；运行时未激活或已关闭通知入口时不再触发消费恢复。
-func (c *PollCoordinator) notifyParkResolved(p uint32) {
+func (c *PollCoordinator) notifyParkResolved(p uint32, holder string) {
 	c.lifecycleMu.Lock()
 	background := c.bgCtx
 	closed := c.closing.Load()
@@ -340,8 +341,9 @@ func (c *PollCoordinator) notifyParkResolved(p uint32) {
 	}
 	select {
 	case c.eventCh <- event{
-		kind: evParkResolved,
-		p:    p,
+		kind:   evParkResolved,
+		p:      p,
+		holder: holder,
 	}:
 	case <-background.Done():
 	}

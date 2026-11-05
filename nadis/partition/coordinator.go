@@ -80,8 +80,10 @@ const (
 )
 
 type event struct {
-	kind       eventKind
-	p          uint32
+	kind eventKind
+	p    uint32
+	// holder 绑定产生该结果的具体任期，generation 只区分任期内的批次。
+	holder     string
 	generation uint64
 	outcome    workOutcomeKind
 	ids        []string
@@ -161,6 +163,7 @@ type PollCoordinator struct {
 
 type sweepTicket struct {
 	p          uint32
+	holder     string
 	generation uint64
 }
 

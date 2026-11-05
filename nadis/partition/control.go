@@ -33,7 +33,11 @@ type cmdEntry struct {
 	opID    string
 }
 
-// controlLoop 管理命令周期处理（对照 Rust control_loop）。ticker(500ms)；bgCtx 取消即退出。入 bgWG。
+// controlLoop 业务作用: 轮询当前持有分区的持久管理命令，保持命令恢复与业务消费分离。
+// 参数说明:
+//   - ctx: 后台管理关闭信号。
+//
+// 返回: 关闭后结束并归还后台责任；未完成命令继续保留于其 Stream/PEL。
 func (c *PollCoordinator) controlLoop(ctx context.Context) {
 	defer c.bgWG.Done()
 	// ensured：已建 admin group 的分区集合（NOGROUP 自愈时从中移除，下轮重建）。
@@ -56,8 +60,13 @@ func (c *PollCoordinator) controlLoop(ctx context.Context) {
 	}
 }
 
-// controlOnePartition 处理单分区的 command stream：建组（幂等/NOGROUP 自愈）→ 读新命令(>) +
-// XAUTOCLAIM 旧残留（分页）→ 逐条 runCommand → 可终结则先 result 后 XACK+XDEL。
+// controlOnePartition 业务作用: 读取并接管一个分区的管理命令，在终态确认后清理输入责任。
+// 参数说明:
+//   - ctx: 本轮管理操作期限。
+//   - p: 当前持有的分区。
+//   - ensured: 已建立管理消费组的本地记录。
+//
+// 返回: 无返回值；建组或读取失败保留后续恢复机会，命令未取得终态时不清理其 PEL。
 func (c *PollCoordinator) controlOnePartition(ctx context.Context, p uint32, ensured map[uint32]bool) {
 	cstream := cmdStreamKey(c.layout, p)
 
@@ -136,8 +145,13 @@ func (c *PollCoordinator) controlOnePartition(ctx context.Context, p uint32, ens
 	}
 }
 
-// runCommand owner 执行一条命令（动作映射 + 成功后唤醒 coordinator；对照 Rust run_command）。
-// 返回 true=可终结（ACK+XDEL command）；false=基础设施错误/非 owner，保留 PEL 重试。
+// runCommand 业务作用: 用稳定操作身份与当前 owner 凭据推进一条管理命令。
+// 参数说明:
+//   - ctx: 本次命令推进期限。
+//   - p: 命令所在分区。
+//   - opID: 持久命令操作身份。
+//
+// 返回: 终态可清理输入时返回 true；失权或基础设施错误返回 false，通知始终绑定执行时的原始 holder。
 func (c *PollCoordinator) runCommand(ctx context.Context, p uint32, opID string) bool {
 	// 预读 result 决定动作（executeOne 内部还会做去重/deadline 的权威判定）。
 	pre, qerr := queryCommand(ctx, c.client, c.layout, p, opID)
@@ -184,7 +198,7 @@ func (c *PollCoordinator) runCommand(ctx context.Context, p uint32, opID string)
 	case cmdFinalize:
 		// 终态已写；若动作成功（Succeeded）→ 通知 coordinator 解除 Parked（Parked→Recovering 收编）。
 		if r, rerr := queryCommand(ctx, c.client, c.layout, p, opID); rerr == nil && r != nil && r.State == CmdSucceeded {
-			c.notifyParkResolved(p)
+			c.notifyParkResolved(p, of.holder)
 		}
 		return true
 	default:
@@ -195,10 +209,12 @@ func (c *PollCoordinator) runCommand(ctx context.Context, p uint32, opID string)
 
 // ── 命令响应解析（RESP2 Array/Set + RESP3 Map 双形态）──
 
-// collectCmdEntries 解析 XREADGROUP 响应抽取 (entry_id, op 字段)；对照 Rust collect_cmd_entries。
-//   - RESP2 顶层：[[stream,[entries]],...]（部分形态 Set）；
-//   - RESP3 顶层：{stream:[entries]}（Map，go-redis 解成 map[interface{}]interface{}）；
-//   - NOBLOCK 无新消息：redis.Nil（已在调用方拦掉，这里 v=nil 也安全返回）。
+// collectCmdEntries 业务作用: 从 Redis 组读取响应提取管理命令身份。
+// 参数说明:
+//   - v: RESP2/RESP3 的组读取响应。
+//   - out: 本轮已收集的命令列表。
+//
+// 返回: 无返回值；将可识别的命令追加到列表，未识别形态不产生可执行命令。
 func collectCmdEntries(v interface{}, out *[]cmdEntry) {
 	switch t := v.(type) {
 	case nil:
@@ -220,13 +236,22 @@ func collectCmdEntries(v interface{}, out *[]cmdEntry) {
 	}
 }
 
-// collectAutoClaimEntries 解析 XAUTOCLAIM 的 entries 段（与单 stream 的 entries 同形态：[[id,[f,v...]],...]）。
+// collectAutoClaimEntries 业务作用: 从接管响应的消息部分提取待恢复管理命令。
+// 参数说明:
+//   - entriesV: XAUTOCLAIM 消息列表。
+//   - out: 本轮命令列表。
+//
+// 返回: 无返回值；与普通读取共用条目解析，不改变远端投递责任。
 func collectAutoClaimEntries(entriesV interface{}, out *[]cmdEntry) {
 	collectStreamEntries(entriesV, out)
 }
 
-// collectStreamEntries 从单 stream 的 entries 段抽取 (entry_id, op 字段)。entries/entry/fields 段
-// 两协议均为 Array（go-redis 解成 []interface{}）。
+// collectStreamEntries 业务作用: 识别单个 Stream 中携带操作身份的管理条目。
+// 参数说明:
+//   - entriesV: 消息条目响应。
+//   - out: 可执行管理命令的接收列表。
+//
+// 返回: 无返回值；将可识别数组中携带 op 字段的条目标识追加到列表，不提供业务已执行的证明。
 func collectStreamEntries(entriesV interface{}, out *[]cmdEntry) {
 	entries, ok := entriesV.([]interface{})
 	if !ok {
@@ -245,13 +270,20 @@ func collectStreamEntries(entriesV interface{}, out *[]cmdEntry) {
 		// fields = [f1,v1,f2,v2,...]：取 op 字段的值。
 		for i := 0; i+1 < len(fields); i += 2 {
 			if asString(fields[i]) == "op" {
-				*out = append(*out, cmdEntry{entryID: id, opID: asString(fields[i+1])})
+				*out = append(*out, cmdEntry{
+					entryID: id,
+					opID:    asString(fields[i+1]),
+				})
 			}
 		}
 	}
 }
 
-// splitAutoClaim 拆 XAUTOCLAIM 响应 [next-cursor, entries(, deleted)]，返回 (next, entries 段, ok)。
+// splitAutoClaim 业务作用: 拆分孤立命令接管响应的游标与消息段。
+// 参数说明:
+//   - v: XAUTOCLAIM 原始响应。
+//
+// 返回: 结构有效时返回游标、消息段和 true；结构不足时返回 false，不能据此认定 PEL 已空。
 func splitAutoClaim(v interface{}) (string, interface{}, bool) {
 	parts, ok := v.([]interface{})
 	if !ok || len(parts) < 2 {
@@ -260,12 +292,20 @@ func splitAutoClaim(v interface{}) (string, interface{}, bool) {
 	return asString(parts[0]), parts[1], true
 }
 
-// isBusyGroup 判断是否 BUSYGROUP 错误（XGROUP CREATE 组已存在，幂等忽略）。
+// isBusyGroup 业务作用: 识别管理消费组已存在的幂等建组结果。
+// 参数说明:
+//   - err: Redis 建组错误。
+//
+// 返回: 包含 BUSYGROUP 时返回 true；其它错误不能当作建组成功。
 func isBusyGroup(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "BUSYGROUP")
 }
 
-// isNoGroup 判断是否 NOGROUP 错误（admin group 被外部清理，触发自愈重建）。
+// isNoGroup 业务作用: 识别管理消费组缺失以触发重新建组。
+// 参数说明:
+//   - err: Redis 组操作错误。
+//
+// 返回: 包含 NOGROUP 时返回 true；其它错误保留原分类。
 func isNoGroup(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "NOGROUP")
 }

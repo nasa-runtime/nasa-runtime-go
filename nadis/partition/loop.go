@@ -61,6 +61,7 @@ func (c *PollCoordinator) coordinatorLoop(ctx context.Context) {
 			if s.state == stateReady || s.state == stateBackoff {
 				tickets = append(tickets, sweepTicket{
 					p:          p,
+					holder:     s.guard.Holder(),
 					generation: s.generation,
 				})
 			}

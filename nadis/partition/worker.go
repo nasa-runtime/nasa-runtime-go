@@ -64,6 +64,7 @@ func (c *PollCoordinator) workerLoop(ctx context.Context, p uint32, holder strin
 			ev := event{
 				kind:       evWorkFinished,
 				p:          p,
+				holder:     holder,
 				generation: batch.generation,
 				outcome:    outcome,
 				ids:        ids,

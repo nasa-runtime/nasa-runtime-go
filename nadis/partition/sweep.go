@@ -17,11 +17,15 @@ import (
 // sweepMaxPages 单轮单分区 XAUTOCLAIM 页上限（剩余 backlog 下一轮再收；对照 Rust MAX_PAGES=64）。
 const sweepMaxPages = 64
 
-// sweepPartition 单分区 orphan 收编：XAUTOCLAIM stream group consumer minIdle "0-0" COUNT n JUSTID
-// 游标分页（MAX_PAGES 上限），返回收编到的 claimed ID（对照 Rust sweep_partition）。
-// 与 recoverPEL/scanPELOnce 同构，但带 min-idle（只收滞留过久的）。每页前重校验本节点仍持有该分区。
-func (c *PollCoordinator) sweepPartition(ctx context.Context, p uint32, minIdleMs uint64) []string {
-	stream := c.layout.Stream(p)
+// sweepPartition 业务作用: 按冻结任期票据分页收编过久滞留的 PEL，不沿用后来任期的资格。
+// 参数说明:
+//   - ctx: 后台扫描取消信号。
+//   - ticket: 原始分区、holder 与批次代际。
+//   - minIdleMs: 允许收编的最短闲置时间。
+//
+// 返回: 返回本轮已收编 ID；取消、票据失效或 I/O 错误停止分页，调用方仍须验证原票据才可归约结果。
+func (c *PollCoordinator) sweepPartition(ctx context.Context, ticket sweepTicket, minIdleMs uint64) []string {
+	stream := c.layout.Stream(ticket.p)
 	group := c.layout.Group()
 	count := int64(c.cfgBatch())
 	var out []string
@@ -33,7 +37,7 @@ func (c *PollCoordinator) sweepPartition(ctx context.Context, p uint32, minIdleM
 		}
 		// 每页前校验本节点仍持有该分区（owner_ctx 在失锁/让出/停机时移除）——一旦失去所有权立即停，
 		// 不再对它的 PEL 做 XAUTOCLAIM 改 owner/idle（缩窄迟到副作用窗口）。
-		if !c.hasOwnerCtx(p) {
+		if !c.sweepTicketValid(ticket) {
 			break
 		}
 		ids, next, err := c.client.XAutoClaimJustID(ctx, &redis.XAutoClaimArgs{
@@ -56,10 +60,11 @@ func (c *PollCoordinator) sweepPartition(ctx context.Context, p uint32, minIdleM
 	return out
 }
 
-// sweepLoop orphan sweep 周期任务（对照 Rust sweep_loop）。
-// ticker(max(MinIdleMs,1000ms))；读 c.sweepable 票据（Ready/Backoff + generation）；执行前重校验
-// 票据仍有效（仍在 sweepable 同代 + owner_ctx 含 p）；sweepPartition → 非空且仍持有 → 发
-// evOrphansClaimed{p,generation,ids}。bgCtx 取消即退出。入 bgWG。
+// sweepLoop 业务作用: 定期扫描当前空闲任期的孤立消息，并将结果绑定原始任期回灌。
+// 参数说明:
+//   - ctx: 后台协调取消信号。
+//
+// 返回: 关闭后结束并归还后台责任；票据失效时不推进该票据的后续扫描或结果发布。
 func (c *PollCoordinator) sweepLoop(ctx context.Context) {
 	defer c.bgWG.Done()
 	interval := time.Duration(maxU64(c.cfg.MinIdleMs, 1000)) * time.Millisecond
@@ -81,14 +86,20 @@ func (c *PollCoordinator) sweepLoop(ctx context.Context) {
 			}
 			// 执行前重校验票据仍有效：slot 仍在 sweepable 同代（未转 InFlight/Recovering/Parked/换代）
 			// 且本节点仍持有（owner_ctx）。否则跳过，不动其 PEL。
-			if !c.sweepTicketValid(ti) || !c.hasOwnerCtx(ti.p) {
+			if !c.sweepTicketValid(ti) {
 				continue
 			}
-			ids := c.sweepPartition(ctx, ti.p, c.cfg.MinIdleMs)
+			ids := c.sweepPartition(ctx, ti, c.cfg.MinIdleMs)
 			// 回灌前再确认本节点仍持有（缩窄 XAUTOCLAIM 后→回灌前的窗口；generation 仍由 coordinator 二次校验）。
-			if len(ids) > 0 && c.hasOwnerCtx(ti.p) {
+			if len(ids) > 0 && c.sweepTicketValid(ti) {
 				select {
-				case c.eventCh <- event{kind: evOrphansClaimed, p: ti.p, generation: ti.generation, ids: ids}:
+				case c.eventCh <- event{
+					kind:       evOrphansClaimed,
+					p:          ti.p,
+					holder:     ti.holder,
+					generation: ti.generation,
+					ids:        ids,
+				}:
 				case <-ctx.Done():
 					return
 				}
@@ -97,19 +108,34 @@ func (c *PollCoordinator) sweepLoop(ctx context.Context) {
 	}
 }
 
-// snapshotSweepable 拷贝当前 sweep 票据（coordinator loop 周期发布）。
+// snapshotSweepable 业务作用: 提供 coordinator 发布的空闲任期扫描票据副本。
+// 参数说明: 无。
+// 返回: 返回独立切片；快照只是候选，执行与结果发布前必须再次验证。
 func (c *PollCoordinator) snapshotSweepable() []sweepTicket {
 	c.sweepableMu.Lock()
 	defer c.sweepableMu.Unlock()
 	return append([]sweepTicket(nil), c.sweepable...)
 }
 
-// sweepTicketValid 票据是否仍有效：当前 sweepable 中存在同 (p, generation)。
+// sweepTicketValid 业务作用: 同时检查原 holder、本地空闲代际与消费准入，拒绝跨任期沿用扫描资格。
+// 参数说明:
+//   - ti: 需要复验的冻结票据。
+//
+// 返回: 仅当前登记与票据完全匹配时返回 true；该本地检查不是 XAUTOCLAIM 的原子远端 fencing。
 func (c *PollCoordinator) sweepTicketValid(ti sweepTicket) bool {
+	if c.closing.Load() || ti.holder == "" {
+		return false
+	}
+	c.ownerCtxMu.Lock()
+	owner, exists := c.ownerCtxs[ti.p]
+	c.ownerCtxMu.Unlock()
+	if !exists || owner.holder != ti.holder {
+		return false
+	}
 	c.sweepableMu.Lock()
 	defer c.sweepableMu.Unlock()
-	for _, t := range c.sweepable {
-		if t.p == ti.p && t.generation == ti.generation {
+	for _, current := range c.sweepable {
+		if current.p == ti.p && current.holder == ti.holder && current.generation == ti.generation {
 			return true
 		}
 	}

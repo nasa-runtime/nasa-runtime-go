@@ -2,81 +2,136 @@ package partition
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-// lock.go —— 分区锁（对照 Rust DistributedLock / LockGuard）。
-//
-// 锁的物理形态必须与各 fenced Lua 的 `hexists(lockKey, holder)` 校验一致：锁是一个 **HASH**，
-// 完整 key = LockPrefix + 业务 key，field = holder（本节点 node_id），value = 续租时间戳。
-// 持锁 = `HEXISTS lockKey holder == 1`。这与 fencing.go/disposition.go/retryop.go 的 Lua 对齐。
-//
-// 无 RAII：Go 无 Drop，LockGuard 由调用方显式 Unlock；看门狗续租协程随 ctx 取消而退出；
-// 若进程崩溃不 Unlock，靠 TTL 过期 + 周期再平衡兜底回收（lease 模型）。
-//
-// holds_status 三态（对照 Rust HoldStatus）：Held / Lost / Unknown——业务调用前 + ACK 前双检查。
+// 分区锁使用 HASH，field 为本次持有者身份。该布局与 fencing、处置和精确重投 Lua 共用。
+// holder 必须在每次独立抢占时重新生成，不能跨任期复用，否则迟到释放无法区分新旧权威。
 
-// holdStatus 持锁状态三态。
 type holdStatus int
 
 const (
-	holdHeld    holdStatus = iota // 确认仍持有
-	holdLost                      // 确认已丢失（HEXISTS=0）
-	holdUnknown                   // 网络异常等，无法判定（保守当失败，绝不 ACK）
+	holdHeld holdStatus = iota
+	holdLost
+	holdUnknown
 )
 
-// Locker 分区锁抽象（coordinator 依赖；默认实现 redisLock，也可注入 Java 兼容实现）。
+// Locker 提供分区锁准入，调用方必须使用唯一的本次抢占身份。
 type Locker interface {
-	// TryLock 非阻塞抢锁：成功返回 guard，未抢到返回 (nil,nil)，错误返回 (nil,err)。
+	// TryLock 业务作用: 尝试建立一个分区持有任期。
+	// 参数说明:
+	//   - ctx: 本次远端抢占的期限与取消信号。
+	//   - businessKey: 分区锁业务键。
+	//   - holder: 本次抢占独有的身份，不得跨 guard 重用。
+	// 返回: 成功返回受管 guard，竞争失败返回 nil；网络失败可能已取得远端锁，不能假定未执行。
 	TryLock(ctx context.Context, businessKey, holder string) (*LockGuard, error)
 }
 
-// LockGuard 持锁守卫（显式 Unlock；内部看门狗续租）。
+var ErrLockGuard = errors.New("partition: invalid lock guard or release context")
+
+// LockGuard 管理一个分区任期；复制句柄仍共享续租、撤销和最终释放状态。
+// Unlock 的等待取消不撤销已经启动的释放责任，重复调用等待同一次远端确认。
 type LockGuard struct {
+	state *lockGuardState
+}
+
+type lockGuardState struct {
 	lock        *redisLock
 	holder      string
-	businessKey string
 	fullKey     string
-
-	mu       sync.Mutex
-	lost     bool
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
-	unlocked bool
+	mu          sync.Mutex
+	lost        bool
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	releaseOnce sync.Once
+	released    chan struct{}
 }
 
-// Holder 返回持锁者标识。
-func (g *LockGuard) Holder() string { return g.holder }
+// Holder 业务作用: 提供当前 guard 对应的持有者身份，供远端 fencing 比对。
+// 参数说明: 无。
+// 返回: 构造时冻结的身份；空句柄返回空字符串，身份本身不证明仍持有锁。
+func (g *LockGuard) Holder() string {
+	if g == nil || g.state == nil {
+		return ""
+	}
+	return g.state.holder
+}
 
-// LockKey 返回锁的完整 Redis key。
-func (g *LockGuard) LockKey() string { return g.fullKey }
+// LockKey 业务作用: 提供当前 guard 所绑定的完整物理锁键。
+// 参数说明: 无。
+// 返回: 完整 Redis key；空句柄返回空字符串，不重新推导或切换来源。
+func (g *LockGuard) LockKey() string {
+	if g == nil || g.state == nil {
+		return ""
+	}
+	return g.state.fullKey
+}
 
-// isLost 看门狗判定的本地丢锁标志（coordinator 据此立即移除 Claim，零额外 RTT）。
+// isLost 业务作用: 让 coordinator 识别已经撤销或被远端明确取代的本地任期。
+// 参数说明: 无。
+// 返回: 已失权或空句柄返回 true；false 仍需在业务和提交点复验远端权威。
 func (g *LockGuard) isLost() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.lost
+	if g == nil || g.state == nil {
+		return true
+	}
+	g.state.mu.Lock()
+	defer g.state.mu.Unlock()
+	return g.state.lost
 }
 
-// Unlock 显式释放锁（token 匹配才 DEL，防误删新 owner）；停看门狗。
+// Unlock 业务作用: 永久撤销 guard 的本地权威，并等待续租退出及远端条件释放确认。
+// 参数说明:
+//   - ctx: 仅约束本次等待的期限；取消后释放责任继续，由后续调用再次等待。
+//
+// 返回: nil 证明续租已退出且 holder 已被移除或本就不存在；等待取消返回 context 错误。
+// 远端未知结果不会被记成成功；复制句柄与并发调用共享同一次释放流程。
 func (g *LockGuard) Unlock(ctx context.Context) error {
-	g.mu.Lock()
-	if g.unlocked {
-		g.mu.Unlock()
+	if g == nil || g.state == nil || ctx == nil {
+		return ErrLockGuard
+	}
+	state := g.state
+	state.releaseOnce.Do(func() {
+		// 先撤销本地准入，再停续租；等待者取消不能重新开放这个任期。
+		state.mu.Lock()
+		state.lost = true
+		state.mu.Unlock()
+		state.cancel()
+		go state.release()
+	})
+	select {
+	case <-state.released:
 		return nil
+	default:
 	}
-	g.unlocked = true
-	cancel := g.cancel
-	g.mu.Unlock()
-	if cancel != nil {
+	select {
+	case <-state.released:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// release 业务作用: 持续推进一个已撤销任期的条件释放，保留未知结果的收尾责任。
+// 参数说明: 无。
+// 返回: 续租真实退出且远端确认 holder 不再占锁后关闭 released；网络错误持续退避，不伪报完成。
+func (state *lockGuardState) release() {
+	// 先等待最后一次续租 I/O 结束，避免释放完成后迟到续租又延长旧任期。
+	state.wg.Wait()
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := state.lock.release(ctx, state.fullKey, state.holder)
 		cancel()
+		if err == nil {
+			close(state.released)
+			return
+		}
+		// 条件 HDEL 只匹配本次唯一 holder，可以在回包丢失后重复；不删除新任期的字段。
+		time.Sleep(500 * time.Millisecond)
 	}
-	g.wg.Wait()
-	// holder 匹配才删（与续租同 field）。
-	return g.lock.release(ctx, g.fullKey, g.holder)
 }
 
 const (
@@ -113,40 +168,78 @@ end
 return 0
 `
 
-// redisLock 默认 Redis 锁实现。
+// redisLock 复用宿主 Redis 来源，本身不关闭 client。
 type redisLock struct {
 	client redis.UniversalClient
 	prefix string
 }
 
-// NewRedisLock 构造默认分区锁（prefix 通常 = PartitionCfg.LockPrefix）。
+// NewRedisLock 业务作用: 为分区协调器绑定物理锁来源和键前缀。
+// 参数说明:
+//   - client: 由宿主管理生命周期的 Redis client。
+//   - prefix: 锁键前缀；空字符串使用 DISTRIBUTED-LOCK:。
+//
+// 返回: 未执行远端操作的锁入口；调用方负责在全部 guard 释放后关闭 client。
 func NewRedisLock(client redis.UniversalClient, prefix string) Locker {
 	if prefix == "" {
 		prefix = "DISTRIBUTED-LOCK:"
 	}
-	return &redisLock{client: client, prefix: prefix}
+	return &redisLock{
+		client: client,
+		prefix: prefix,
+	}
 }
 
+// TryLock 业务作用: 用本次唯一 holder 建立分区锁并启动共享续租责任。
+// 参数说明:
+//   - ctx: 抢占请求期限与取消信号。
+//   - businessKey: 锁业务键，绑定一个物理分区。
+//   - holder: 本次抢占独有的身份；同 holder 重放只允许属于同一个领取意图。
+//
+// 返回: 成功返回 guard，竞争失败返回 nil；错误保留远端结果未知，未返回的锁由 TTL 到期释放。
 func (rl *redisLock) TryLock(ctx context.Context, businessKey, holder string) (*LockGuard, error) {
+	if ctx == nil || ctx.Err() != nil {
+		if ctx == nil {
+			return nil, ErrLockGuard
+		}
+		return nil, ctx.Err()
+	}
+	if businessKey == "" || holder == "" {
+		return nil, ErrLockGuard
+	}
 	full := rl.prefix + businessKey
 	got, err := rl.client.Eval(ctx, lockAcquireLUA, []string{full}, holder, time.Now().UnixMilli(), lockTTL.Milliseconds()).Result()
 	if err != nil {
 		return nil, wrapRedis(err, "TryLock eval 失败")
 	}
-	n, _ := got.(int64)
-	if n != 1 {
-		return nil, nil // 他人持有
+	n, ok := got.(int64)
+	if !ok || (n != 0 && n != 1) {
+		return nil, errProtocol("分区锁领取响应无效")
+	}
+	if n == 0 {
+		return nil, nil
 	}
 	wctx, cancel := context.WithCancel(context.Background())
-	g := &LockGuard{lock: rl, holder: holder, businessKey: businessKey, fullKey: full, cancel: cancel}
-	g.wg.Add(1)
-	go g.renewLoop(wctx)
-	return g, nil
+	guard := &LockGuard{state: &lockGuardState{
+		lock:     rl,
+		holder:   holder,
+		fullKey:  full,
+		cancel:   cancel,
+		released: make(chan struct{}),
+	}}
+	guard.state.wg.Add(1)
+	go guard.renewLoop(wctx)
+	return guard, nil
 }
 
-// renewLoop 看门狗续租（随 guard 的 cancel 退出）；续租明确返 0 即置 lost。
+// renewLoop 业务作用: 仅为仍匹配本次 holder 的分区延长租约，并报告明确失权。
+// 参数说明:
+//   - ctx: guard 的释放信号，取消后不得发起下一次续租。
+//
+// 返回: 取消或远端不再匹配时结束，真实退出通过共享 WaitGroup 汇入释放流程。
 func (g *LockGuard) renewLoop(ctx context.Context) {
-	defer g.wg.Done()
+	state := g.state
+	defer state.wg.Done()
 	tick := time.NewTicker(lockRenewTick)
 	defer tick.Stop()
 	for {
@@ -154,29 +247,52 @@ func (g *LockGuard) renewLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			res, err := g.lock.client.Eval(ctx, lockRenewLUA, []string{g.fullKey}, g.holder, lockTTL.Milliseconds()).Result()
+			if ctx.Err() != nil {
+				return
+			}
+			res, err := state.lock.client.Eval(ctx, lockRenewLUA, []string{state.fullKey}, state.holder, lockTTL.Milliseconds()).Result()
 			if err != nil {
-				continue // 网络抖动：下次再续（不立即判 lost，靠 holds_status Unknown 保守）
+				// 网络错误不提供持有证明，业务与 ACK 入口仍须各自复验。
+				continue
 			}
 			if n, _ := res.(int64); n != 1 {
-				g.mu.Lock()
-				g.lost = true
-				g.mu.Unlock()
+				// 服务端已拒绝续租，先发布失权，coordinator 据此关闭后续业务准入。
+				state.mu.Lock()
+				state.lost = true
+				state.mu.Unlock()
 				return
 			}
 		}
 	}
 }
 
-// release holder 匹配才删。
+// release 业务作用: 按冻结的 holder 执行幂等条件释放，不删除其它任期字段。
+// 参数说明:
+//   - ctx: 单次远端确认期限。
+//   - fullKey: 原始物理锁键。
+//   - holder: 原始持有者身份。
+//
+// 返回: 远端确认删除或不匹配返回 nil；未知结果返回错误，调用方必须保留释放责任。
 func (rl *redisLock) release(ctx context.Context, fullKey, holder string) error {
-	if err := rl.client.Eval(ctx, lockReleaseLUA, []string{fullKey}, holder).Err(); err != nil {
+	result, err := rl.client.Eval(ctx, lockReleaseLUA, []string{fullKey}, holder).Result()
+	if err != nil {
 		return wrapRedis(err, "锁释放失败")
+	}
+	count, ok := result.(int64)
+	if !ok || (count != 0 && count != 1) {
+		return errProtocol("分区锁释放响应无效")
 	}
 	return nil
 }
 
-// holdsStatus 查持锁状态三态（业务调用前 + ACK 前双检查）。
+// holdsStatus 业务作用: 从远端读取当前 holder 的持有证据，区分明确失权与信息不足。
+// 参数说明:
+//   - ctx: 本次查询期限与取消信号。
+//   - client: 原始 Redis 来源。
+//   - fullKey: 物理锁键。
+//   - holder: 当前任期身份。
+//
+// 返回: 字段存在为 holdHeld，不存在为 holdLost，查询失败为 holdUnknown；后者不得授予写入权。
 func holdsStatus(ctx context.Context, client redis.UniversalClient, fullKey, holder string) holdStatus {
 	ok, err := client.HExists(ctx, fullKey, holder).Result()
 	if err != nil {

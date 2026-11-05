@@ -19,8 +19,11 @@ import (
 //（兄弟让出锁后 pub wake → 本节点立即补一轮抢占，不必等下个周期）。两者都经 rebalanceMu single-flight
 // 合并，避免并发心跳/抢锁/重复 ReleaseExcess。
 
-// rebalanceLoop 周期再平衡兜底（对照 Rust rebalance_loop）。
-// ticker(RebalanceMs)，每拍 + 启动时立即跑一次 rebalanceOnce；bgCtx 取消即退出。入 bgWG。
+// rebalanceLoop 业务作用: 周期宣告节点存活并按存活节点数协调分区配额。
+// 参数说明:
+//   - ctx: 后台协调取消信号。
+//
+// 返回: 取消后结束并归还后台任务责任；单轮 Redis 失败由后续周期重新取得证据。
 func (c *PollCoordinator) rebalanceLoop(ctx context.Context) {
 	defer c.bgWG.Done()
 	period := time.Duration(maxU64(c.cfg.RebalanceMs, 1)) * time.Millisecond
@@ -38,7 +41,11 @@ func (c *PollCoordinator) rebalanceLoop(ctx context.Context) {
 	}
 }
 
-// rebalanceOnce 单轮再平衡（周期任务与 wake 任务都会调；对照 Rust rebalance_once）。
+// rebalanceOnce 业务作用: 基于同一次存活证据计算配额，向 coordinator 移交独立持有任期。
+// 参数说明:
+//   - ctx: 本轮后台协调取消信号。
+//
+// 返回: 无返回值；证据不足则保留原状，成功抢占通过事件移交 guard。
 //
 //	① 心跳 ZADD nodes score=now+3*RebalanceMs（now：V2=Redis TIME、V1=墙钟，复用 heartbeatNowMs）；
 //	② ZRemRangeByScore(nodes, -inf, now) 清过期成员；
@@ -67,7 +74,10 @@ func (c *PollCoordinator) rebalanceOnce(ctx context.Context) {
 	score := float64(nowMs) + float64(heartbeatExpireFactor)*float64(period.Milliseconds())
 
 	// ① 心跳 ZADD：宣告本节点存活（score 为过期阈值，3*period 后视为死）。
-	if err := c.client.ZAdd(ctx, nodesKey, redis.Z{Score: score, Member: c.nodeID}).Err(); err != nil {
+	if err := c.client.ZAdd(ctx, nodesKey, redis.Z{
+		Score:  score,
+		Member: c.nodeID,
+	}).Err(); err != nil {
 		return // 心跳失败：本轮不做配额决策（避免据残缺 alive 误抢/误让）。
 	}
 	// ② 清过期成员（score <= now 的节点视为死）。
@@ -110,7 +120,8 @@ func (c *PollCoordinator) rebalanceOnce(ctx context.Context) {
 			if ownedSet[p] {
 				continue
 			}
-			guard, terr := c.lock.TryLock(ctx, c.layout.LockBusinessKey(p), c.nodeID)
+			// 节点身份可跨任期存在，锁 holder 必须逐次唯一；迟到释放只能匹配旧任期。
+			guard, terr := c.lock.TryLock(ctx, c.layout.LockBusinessKey(p), c.nodeID+":"+randToken())
 			if terr != nil {
 				continue // 抢锁基础设施错误：跳过该分区，下轮再试。
 			}
@@ -123,7 +134,11 @@ func (c *PollCoordinator) rebalanceOnce(ctx context.Context) {
 			// ①占位 counter=0 与真实 stamp 不符的错误凭据窗口；②本 select 落 bgCtx.Done 或 onClaimAcquired
 			// 走 fail-closed 时 ownerCtx 残留泄漏。删除后两者皆无。
 			select {
-			case c.eventCh <- event{kind: evClaimAcquired, p: p, guard: guard}:
+			case c.eventCh <- event{
+				kind:  evClaimAcquired,
+				p:     p,
+				guard: guard,
+			}:
 			case <-c.bgCtx.Done():
 				go releaseGuard(guard)
 				return
@@ -134,13 +149,21 @@ func (c *PollCoordinator) rebalanceOnce(ctx context.Context) {
 		//    unlock 后发布**（见 events.go），本函数不发 wake。
 		excess := int(ownedN - fair)
 		select {
-		case c.eventCh <- event{kind: evReleaseExcess, n: excess}:
+		case c.eventCh <- event{
+			kind: evReleaseExcess,
+			n:    excess,
+		}:
 		case <-c.bgCtx.Done():
 		}
 	}
 }
 
-// ceilDiv 向上取整除法 ceil(a/b)（b>0）。
+// ceilDiv 业务作用: 计算公平分配时每个节点的最大分区配额。
+// 参数说明:
+//   - a: 待分配的分区总数。
+//   - b: 存活节点数。
+//
+// 返回: 向上取整的配额；节点数为零时保持分区总数。
 func ceilDiv(a, b uint32) uint32 {
 	if b == 0 {
 		return a
@@ -148,9 +171,11 @@ func ceilDiv(a, b uint32) uint32 {
 	return (a + b - 1) / b
 }
 
-// wakeLoop wake 订阅：收到信号立即补一轮再平衡（加速通道；正确性靠周期兜底）。
-// 对照 Rust control.rs::wake_loop——订阅 layout.Wake()，收到消息 → rebalanceOnce；断线重建；
-// bgCtx 取消即退出。入 bgWG。
+// wakeLoop 业务作用: 接收分区让出通知以加速再平衡，周期协调仍提供无通知时的进展。
+// 参数说明:
+//   - ctx: 后台协调取消信号。
+//
+// 返回: 取消后关闭订阅并归还后台任务责任；连接失败时退避重建订阅。
 func (c *PollCoordinator) wakeLoop(ctx context.Context) {
 	defer c.bgWG.Done()
 	for {

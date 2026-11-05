@@ -5,10 +5,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"mime"
 	"net"
 	"net/http"
-	"strings"
 
 	"nasa/nalog"
 )
@@ -42,14 +40,8 @@ func ProducesMiddleware(contentType string) func(http.Handler) http.Handler {
 // - contentType：已知响应媒体类型；只约束头部，不验证或编码正文。
 // 返回：冻结的中间件或 ErrInvalidResponseMediaType；返回的中间件拒绝空 handler，响应按单 goroutine 使用。
 func TryProducesMiddleware(contentType string) (func(http.Handler) http.Handler, error) {
-	var mediaType string
-	var err error
-	if len(contentType) == 0 || len(contentType) > 4096 || strings.ContainsAny(contentType, "\r\n\x00") {
-		err = ErrInvalidResponseMediaType
-	} else {
-		mediaType, _, err = mime.ParseMediaType(contentType)
-	}
-	if err != nil || strings.Count(mediaType, "/") != 1 || strings.Contains(mediaType, "*") {
+	_, _, err := parseMediaDeclaration(contentType)
+	if err != nil {
 		if decision := producesConfigFault.Failure(); decision.Emit {
 			webLogger.Error("response media policy rejected", "operation", "produces_config", "reason", "invalid_media_type", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}

@@ -41,15 +41,8 @@ func ConsumesMiddleware(contentType string) func(http.Handler) http.Handler {
 // - contentType：具体类型与子类型；声明参数为必需条件，charset 值忽略大小写，其它参数精确比较。
 // 返回：有效中间件或 ErrInvalidMediaType；未知配置不会形成放行入口，返回的中间件不接受 nil handler。
 func TryConsumesMiddleware(contentType string) (func(http.Handler) http.Handler, error) {
-	var mediaType string
-	var params map[string]string
-	var err error
-	if len(contentType) == 0 || len(contentType) > 4096 {
-		err = ErrInvalidMediaType
-	} else {
-		mediaType, params, err = mime.ParseMediaType(contentType)
-	}
-	if err != nil || strings.Count(mediaType, "/") != 1 || strings.Contains(mediaType, "*") {
+	mediaType, params, err := parseMediaDeclaration(contentType)
+	if err != nil {
 		// 没有有效声明时不构造中间件，避免错误配置演变为任意请求都能通过的空前缀。
 		if decision := consumesConfigFault.Failure(); decision.Emit {
 			webLogger.Error("request media policy rejected", "operation", "consumes_config", "reason", "invalid_media_type", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)

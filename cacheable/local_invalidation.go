@@ -31,3 +31,40 @@ func (c *LocalCache) Invalidate(ctx context.Context, message InvalidationMessage
 	}
 	return s.remove(ctx, scene, message.Key)
 }
+
+// removeSharedKey 业务作用：在共享同一物理 Redis 来源的有限场景中，撤下同 key 的全部本地副本。
+// 参数说明：
+// - ctx：本次批量失效的准入预算。
+// - key：完整 Redis key，也是各场景未经改写的本地 key。
+// 返回：所有已注册场景的删除收尾完成才成功；不建立按 key 增长的别名表，不操作 Redis。
+func (s *localOwnerState) removeSharedKey(ctx context.Context, key string) error {
+	if ctx == nil {
+		return ErrLocalContext
+	}
+	if len(key) > s.config.MaxKeyBytes {
+		return ErrLocalKey
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 与注册、发布及关闭共用锁；准入失败时不能只删除部分别名后返回成功。
+	if s.closed {
+		return ErrLocalClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.active == s.config.MaxOperations {
+		return ErrLocalFull
+	}
+	s.active++
+	defer func() {
+		s.active--
+		s.startCloseIfDrained()
+	}()
+	// 场景数由注册预算约束，遍历不会随历史 key 数量增长；同物理 key 的类型差异不保留旧副本。
+	for _, scene := range s.scenes {
+		s.cache.Del(scene.identity(scene.generation, key))
+	}
+	s.cache.Wait()
+	return nil
+}

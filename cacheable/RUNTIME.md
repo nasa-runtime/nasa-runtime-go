@@ -26,11 +26,11 @@ runtime, err := cacheable.NewCacheRuntime(client, cacheable.DefaultCacheRuntimeC
 
 ## 失效与广播
 
-`scene.Invalidate(ctx, key)` 先删除该场景的本地项，再删除 L2。部分失败返回错误，不回滚已完成的本地删除，不自动发布广播。它不清除其它场景的同 key 别名，也不撤销旧 loader 的回填资格。
+`scene.Invalidate(ctx, key)` 先删除本实例所有场景中同 key 的本地项，再删除 L2。全局 `Invalidate` 使用相同本地规则。全部场景共享同一 Redis 来源和完整 key，所以这些副本属于同一个物理身份；不同 key 或其它实例不受影响。部分失败返回错误，不回滚已完成的本地删除，场景入口不自动发布广播。
 
-将 `runtime.ApplyInvalidation` 传入 `NewInvalidationSubscriber` 可以接入独立广播订阅。回调只删除消息指定的已注册场景和 key；未知场景不扩展注册表，不删除 L2，不重发通知。所有权顺序为：先关闭订阅并等回调退出，再关闭缓存实例，最后关闭宿主 Redis。
+将 `runtime.ApplyInvalidation` 传入 `NewInvalidationSubscriber` 可以接入独立广播订阅。回调校验消息身份后，按 key 删除本实例所有已注册场景中的副本；发送方 scene 不要求在接收方存在，不扩展注册表、不删除 L2、不重发通知。删除占一个操作额度，注册、发布、关闭和全部别名删除使用同一把锁；容量不足或调用已取消时不执行部分删除。遍历上限是 `Local.MaxScenes`，没有按历史 key 累积的索引。纯本地 `LocalCache.Invalidate` 没有共享 Redis 身份，仍只删除指定 scene/key。所有权顺序为：先关闭订阅并等回调退出，再关闭缓存实例，最后关闭宿主 Redis。
 
-Pub/Sub 不提供离线重放或持久失效确认。若业务要求别名一致失效、旧回源回填屏障或可靠通知，必须另有对应协议；本实例不把普通 DEL 和广播解释成这些保证。
+Pub/Sub 不提供离线重放或持久失效确认；删除已有副本也不撤销旧 loader 的回填资格。接收端必须采用相同物理 key 失效规则才能清除全部别名。按精确 scene 接收的其它客户端仍需通知所有相关 scene，或避免跨场景共享 key，不能由本实例的处理方式推导整个集群已经一致。JSON 线格式保持 `scene/key`，没有添加来源时间或业务版本。
 
 ## 关闭与容量观测
 

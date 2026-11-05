@@ -117,13 +117,13 @@ func Cached[T any](ctx context.Context, scene, key string, refreshMs, expireMs i
 	return registered.GetOrLoad(ctx, key, loader)
 }
 
-// Invalidate 业务作用：在同一全局实例先删除精确本地项，再删除 L2，最后尽力提交广播。
+// Invalidate 业务作用：在同一全局实例先删除同 key 的全部本地场景副本，再删除 L2 并尽力提交广播。
 // 参数说明：
 // - ctx：两层删除的调用预算，广播使用自己的有限原始期限。
-// - scene：需要删除的本地场景原文。
+// - scene：广播携带的来源场景原文，本实例按共享物理 key 删除所有场景别名。
 // - key：完整 Redis key，同时作为场景 key。
 // 返回：本地或 L2 失败返回错误，不发广播；成功不证明广播受理或远端失效完成。
-// 当前没有跨场景别名扩展或旧 loader 回填屏障。
+// 当前没有旧 loader 回填屏障，远端对别名的处理取决于其接收合同。
 func Invalidate(ctx context.Context, scene, key string) error {
 	owner := currentCache()
 	if owner == nil {

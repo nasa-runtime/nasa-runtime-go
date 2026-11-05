@@ -5,7 +5,7 @@
 // CacheLayer 同样管理扁平 L2 的执行、等待和关闭，TTL 构造时校验，原始 key/value 不增加信封。
 // 独立 L2 关闭不等于其它缓存实例已退出，已发出的 Redis 写入仍可能成功。
 // CacheRuntime 与 CacheScene 组合独立两层实例，固定类型和刷新策略，整体关闭等待两层真实责任。
-// ApplyInvalidation 只操作本实例已注册场景，不安装全局缓存、不隐式删除其它别名。
+// ApplyInvalidation 在有限注册表内删除同物理 key 的全部本地场景副本，不删除 L2 或重发广播。
 // StartCacheRuntime 或 Init 显式安装相同受管全局两层入口，Cached 固定场景合同并交付独立值。
 // CloseCache 等待两层真实责任后才释放槽位，超时不允许覆盖旧实例；Init 成功后移交 L2 关闭权。
 // LocalCache 与 LocalScene 提供独立纯本地存取、类型/TTL 合同、共享存储及回源预算、独立 JSON 解码值。

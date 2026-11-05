@@ -25,13 +25,13 @@ L2 只使用传入完整 key，不自动包含 scene 或 tenant；调用方负�
 
 独立 `CacheLayer` 的 GetOrLoad 为每位调用者复制原始字节；有限共享执行与请求等待分开，调用方取消不释放实际 loader。StopAdmission/Wait/Close 覆盖读取、回源、回填、删除及交付，复制句柄共享关闭状态，不关闭宿主 Redis。默认容量、缓存故障降级、TTL 与在途写入边界见 [L2 合同](LAYER.md)。
 
-需要统一管理两层时，使用 `CacheRuntime` 和 `CacheScene[T]`。场景注册固定类型与刷新策略，读取交付独立值；L1 已结束但 L2 loader 仍在运行时，整体 Close 继续等待。ApplyInvalidation 可接独立订阅，只操作本实例精确场景。装配、关闭顺序及别名边界见[两层实例](RUNTIME.md)，不会自动替换全局 Cached 入口。
+需要统一管理两层时，使用 `CacheRuntime` 和 `CacheScene[T]`。场景注册固定类型与刷新策略，读取交付独立值；L1 已结束但 L2 loader 仍在运行时，整体 Close 继续等待。ApplyInvalidation 可接独立订阅，按物理 key 清除本实例全部场景的同 key 副本。装配、关闭顺序及别名边界见[两层实例](RUNTIME.md)，不会自动替换全局 Cached 入口。
 
 分组缓存以写后显式失效为主。正 TTL 回填与过期设置由同一 Lua 完成，过期失败删除本次字段；零 TTL 才允许永久字段。受管入口限制执行数、等待者和单值交付大小，等待者取消不撤销共享执行，Close 保留真实排干责任。启动探测、配置范围、权限、关闭顺序和失败语义见 [分组缓存合同](GROUPED_CACHE.md)。
 
 ## 写后失效与广播
 
-`Invalidate(ctx, scene, key)` 清理对应本地项和 L2，再向当前广播 owner 的有限队列尽力发布。`StartBroadcast` 返回可关闭的进程级 owner；`InitBroadcast(redisURL)` 使用默认配置，配对 `CloseBroadcast`。首次确认失败明确返回错误，部分准备回收后可重试，重复安装拒绝。`GlobalBroadcastSnapshot` 观察当前连接与排干责任。广播可减少其它节点的陈旧时间，不提供持久重放。
+`Invalidate(ctx, scene, key)` 清理全部本地场景中同 key 的副本和 L2，再向当前广播 owner 的有限队列尽力发布。`StartBroadcast` 返回可关闭的进程级 owner；`InitBroadcast(redisURL)` 使用默认配置，配对 `CloseBroadcast`。首次确认失败明确返回错误，部分准备回收后可重试，重复安装拒绝。`GlobalBroadcastSnapshot` 观察当前连接与排干责任。广播可减少其它节点的陈旧时间，不提供持久重放。
 
 广播使用固定频道 `cacheable:invalidate` 和 JSON `scene/key`，与当前 Rust 字段合同一致。解码拒绝重复身份字段和无效 Unicode，不接受分隔符正文；消息上限、迁移及别名边界见[广播合同](BROADCAST.md)。
 

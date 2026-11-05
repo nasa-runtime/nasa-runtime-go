@@ -184,31 +184,34 @@ func (c *CacheScene[T]) GetRefresh(ctx context.Context, key string, syncReload b
 	return value, err
 }
 
-// Invalidate 业务作用：先撤下当前场景本地副本，再删除共享 Redis key，不隐式发送广播。
+// Invalidate 业务作用：先撤下本实例全部场景中同 key 的本地副本，再删除共享 Redis key。
 // 参数说明：
 // - ctx：本次两层删除的调用预算。
 // - key：完整 Redis key 和本地 key。
-// 返回：两层操作均确认才成功；部分失败不回滚本地删除，不清除其它场景别名或阻止迟到回填。
+// 返回：两层操作均确认才成功；部分失败不回滚本地删除，不自动广播，不阻止迟到回填。
 func (c *CacheScene[T]) Invalidate(ctx context.Context, key string) error {
 	if c == nil || c.runtime == nil || c.local == nil {
 		return ErrCacheRuntimeConfig
 	}
-	if err := c.local.Remove(ctx, key); err != nil {
+	if err := c.runtime.local.state.removeSharedKey(ctx, key); err != nil {
 		return err
 	}
 	return c.runtime.layer.Delete(ctx, key)
 }
 
-// ApplyInvalidation 业务作用：把已验证广播应用于本实例已注册的精确本地场景，不形成广播循环。
+// ApplyInvalidation 业务作用：按广播中的物理 key 撤下本实例所有场景别名，不形成广播循环。
 // 参数说明：
 // - ctx：本次失效的准入预算。
-// - message：广播携带的 scene/key 身份。
-// 返回：本地操作结果；未知场景不扩展注册表，不删除 L2，不重新发布。
+// - message：scene/key 身份；发送方 scene 不要求在接收方注册，key 保持原文。
+// 返回：身份合法时有界遍历本地场景并删除同 key 副本；非法身份拒绝，不新增场景、不删除 L2、不重新发布。
 func (c *CacheRuntime) ApplyInvalidation(ctx context.Context, message InvalidationMessage) error {
 	if c == nil || c.state == nil {
 		return ErrCacheRuntimeConfig
 	}
-	return c.state.local.Invalidate(ctx, message)
+	if !validInvalidationIdentity(message) {
+		return ErrInvalidationMessage
+	}
+	return c.state.local.state.removeSharedKey(ctx, message.Key)
 }
 
 // StopAdmission 业务作用：先停止上层场景准入，再撤销 L2 新工作并保留两层实际收尾责任。

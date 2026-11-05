@@ -15,6 +15,7 @@ type logOutput struct {
 	pattern *CompiledLogPattern
 	level   slog.Level
 	color   bool
+	format  Format
 	guard   *Guard
 }
 
@@ -68,6 +69,7 @@ func replaceOutput(file *FileLogConfig, resolved *ResolvedLogConfig) (*Guard, er
 	defer outputs.Unlock()
 	if resolved != nil {
 		outputs.current.pattern = resolved.Pattern
+		outputs.current.format = resolved.Format
 		level, _ := parseLevel(resolved.Level)
 		outputs.current.level = level.slogLevel()
 	}

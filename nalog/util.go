@@ -3,22 +3,40 @@ package nalog
 import (
 	"os"
 	"runtime"
+	"strings"
 )
 
-// runtimeCallerLine 从 slog.Record 的 PC 解析出源码行号（对照 Rust event.metadata().line()）。
-// slog 在 record 里存了调用点的 PC；用 runtime.CallersFrames 还原行号。
-func runtimeCallerLine(pc uintptr) int {
-	fs := runtime.CallersFrames([]uintptr{pc})
-	f, _ := fs.Next()
-	return f.Line
+// runtimeCaller 业务作用：从事件调用点取得真实 Go 包名和行号，避免把属性分组伪装成来源。
+// 参数说明：
+// - pc：slog.Record 保留的调用点程序计数器。
+// 返回：包级 target 和源码行号；未知来源保持空值，不生成不可靠的 goroutine 标识。
+func runtimeCaller(pc uintptr) (string, int) {
+	frames := runtime.CallersFrames([]uintptr{pc})
+	frame, _ := frames.Next()
+	name := frame.Function
+	start := strings.LastIndexByte(name, '/') + 1
+	if index := strings.IndexByte(name[start:], '.'); index >= 0 {
+		name = name[:start+index]
+	}
+	return name, frame.Line
 }
 
-// isTerminal 判断文件是否为 TTY（控制台是否上色用，对照 Rust std::io::stdout().is_terminal()）。
-// 标准库无直接 API；用 Stat 的 ModeCharDevice 近似（字符设备=终端，重定向到普通文件/管道则否）。
+// runtimeCallerLine 业务作用：取得日志事件的源码行号。
+// 参数说明：
+// - pc：事件保留的调用点程序计数器。
+// 返回：真实源码行号，未知位置为零。
+func runtimeCallerLine(pc uintptr) int {
+	_, line := runtimeCaller(pc)
+	return line
+}
+
+// isTerminal 业务作用：按真实终端能力决定控制台颜色，避免把字符设备误认为交互终端。
+// 参数说明：
+// - f：控制台输出句柄，nil 或已关闭时不启用颜色。
+// 返回：系统终端查询成功时为 true，管道、普通文件和不可识别设备为 false。
 func isTerminal(f *os.File) bool {
-	info, err := f.Stat()
-	if err != nil {
+	if f == nil {
 		return false
 	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return terminalDescriptor(f.Fd())
 }

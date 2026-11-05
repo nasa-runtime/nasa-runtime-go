@@ -134,6 +134,8 @@ var (
 // YAML 字段名同时支持 snake_case 与 camelCase 别名（对照 Rust serde alias）：通过 UnmarshalYAML 手动处理，
 // 因为 yaml.v3 的 tag 不支持多别名。
 type LogConfig struct {
+	// Format 选择 nasa 或 json；空值使用 nasa，属于 Go 的格式扩展。
+	Format Format
 	// Level 日志级别表达式。默认 "info"，可使用命名目标覆盖。
 	Level string
 	// Path 日志目录。非空 → 接 info.log/error.log；nil/空 → 按 MissingPathPolicy 处理。
@@ -162,8 +164,9 @@ type LogConfig struct {
 // rawLogConfig 是 LogConfig 的 YAML 反序列化中间体：所有别名展开成独立字段，
 // 再在 UnmarshalYAML 里收敛（yaml.v3 不支持单字段多别名，故手动桥接，对照 Rust serde alias）。
 type rawLogConfig struct {
-	Level string  `yaml:"level"`
-	Path  *string `yaml:"path"`
+	Format Format  `yaml:"format"`
+	Level  string  `yaml:"level"`
+	Path   *string `yaml:"path"`
 
 	MaxFileSizeMB *int64 `yaml:"max_file_size_mb"`
 
@@ -201,6 +204,7 @@ func (c *LogConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	c.Level = raw.Level
+	c.Format = raw.Format
 	c.Path = raw.Path
 	c.MaxFileSizeMB = raw.MaxFileSizeMB
 	c.MaxFileSize = firstNonNilByteSize(raw.MaxFileSize, raw.MaxFileSizeCC)
@@ -363,6 +367,8 @@ const (
 
 // ResolvedLogConfig 是已经解析默认值的独立结果，不得修改其中的编译格式。
 type ResolvedLogConfig struct {
+	// Format 冻结的事件编码模式。
+	Format Format
 	// Level 最终级别表达式。
 	Level string
 	// File 文件配置；nil = 只控制台。
@@ -541,6 +547,10 @@ func (c *LogConfig) Resolve(ctx *LogContext) (*ResolvedLogConfig, error) {
 	if _, ok := parseLevel(c.BootstrapLevel()); !ok {
 		return nil, ErrInvalidLevel
 	}
+	format, err := resolveFormat(c.Format)
+	if err != nil {
+		return nil, err
+	}
 	dir, source, err := c.resolvePath(ctx)
 	if err != nil {
 		return nil, err
@@ -557,6 +567,7 @@ func (c *LogConfig) Resolve(ctx *LogContext) (*ResolvedLogConfig, error) {
 		return nil, err
 	}
 	return &ResolvedLogConfig{
+		Format:     format,
 		Level:      c.BootstrapLevel(),
 		File:       file,
 		PathSource: source,
@@ -588,6 +599,10 @@ func TryBootstrap(cfg *LogConfig) (*LogManager, error) {
 	if err != nil {
 		return nil, err
 	}
+	format, err := resolveFormat(cfg.Format)
+	if err != nil {
+		return nil, err
+	}
 	level, ok := parseLevel(cfg.BootstrapLevel())
 	if !ok {
 		return nil, ErrInvalidLevel
@@ -595,6 +610,7 @@ func TryBootstrap(cfg *LogConfig) (*LogManager, error) {
 	InitWithDefault(cfg.BootstrapLevel())
 	outputs.Lock()
 	outputs.current.pattern = pattern
+	outputs.current.format = format
 	outputs.current.level = level.slogLevel()
 	outputs.Unlock()
 	return &LogManager{state: &logManagerState{}}, nil

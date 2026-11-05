@@ -172,6 +172,8 @@ func (c *FileLogConfig) WithColor(color bool) *FileLogConfig {
 type patternHandler struct {
 	consoleColor bool
 	loggerName   string
+	groups       []string
+	segments     []fieldSegment
 }
 
 // Enabled 业务作用：在构造正文前按当前级别预筛选日志。
@@ -190,20 +192,33 @@ func (h *patternHandler) Enabled(ctx context.Context, level slog.Level) bool {
 // 返回：控制台写入或文件受理失败；文件实际结果由 Guard 观察。
 func (h *patternHandler) Handle(ctx context.Context, r slog.Record) error {
 	// 属性可能执行调用方的格式化方法，必须在配置锁外求值，避免递归日志阻塞配置交接。
-	message := h.buildMessage(r)
+	attrs := make([]slog.Attr, 0, r.NumAttrs())
+	r.Attrs(func(attr slog.Attr) bool {
+		attrs = append(attrs, attr)
+		return true
+	})
+	segments := append(append([]fieldSegment(nil), h.segments...), fieldSegment{
+		groups: h.groups,
+		fields: freezeFields(attrs),
+	})
+	text, fields := encodeFields(segments)
 	rc := renderCtx{
 		now:    r.Time,
 		level:  Level(r.Level),
 		logger: h.loggerName,
-		msg:    message,
+		msg:    r.Message + text,
 	}
 	if rc.now.IsZero() {
 		rc.now = time.Now()
 	}
 	if r.PC != 0 {
-		rc.line = runtimeCallerLine(r.PC)
+		target, line := runtimeCaller(r.PC)
+		rc.line = line
+		if rc.logger == "" {
+			rc.logger = target
+		}
 	}
-	console, err := h.route(rc, r.Level)
+	console, err := h.route(rc, r.Message, fields, r.Level)
 	if console != nil {
 		_, consoleErr := os.Stdout.Write(console)
 		err = errors.Join(err, consoleErr)
@@ -214,9 +229,11 @@ func (h *patternHandler) Handle(ctx context.Context, r slog.Record) error {
 // route 业务作用：在一个配置读锁内冻结全部目标正文并完成文件受理。
 // 参数说明：
 // - rc：已求值的格式上下文，不含调用方回调。
+// - message：原始消息，JSON 不把属性拼入此字段。
+// - fields：冻结的 JSON 属性对象。
 // - level：事件级别，按最新配置复验。
 // 返回：独立控制台正文与文件受理错误；不在配置锁内等待控制台设备。
-func (h *patternHandler) route(rc renderCtx, level slog.Level) ([]byte, error) {
+func (h *patternHandler) route(rc renderCtx, message string, fields []byte, level slog.Level) ([]byte, error) {
 	outputs.RLock()
 	defer outputs.RUnlock()
 	state := outputs.current
@@ -227,11 +244,20 @@ func (h *patternHandler) route(rc renderCtx, level slog.Level) ([]byte, error) {
 	if pattern == nil {
 		pattern = defaultCompiledPattern()
 	}
-	console := []byte(pattern.Render(rc, h.consoleColor))
+	console, err := renderEvent(rc, message, fields, pattern, state.format, h.consoleColor)
+	if err != nil {
+		return nil, err
+	}
 	if state.guard == nil {
 		return console, nil
 	}
-	body := []byte(pattern.Render(rc, state.color))
+	body := console
+	if state.format != FormatJSON {
+		body, err = renderEvent(rc, message, fields, pattern, state.format, state.color)
+		if err != nil {
+			return console, err
+		}
+	}
 	var result error
 	for i, writer := range state.guard.state.writers {
 		if i > 0 && level < slog.LevelError {
@@ -243,48 +269,30 @@ func (h *patternHandler) route(rc renderCtx, level slog.Level) ([]byte, error) {
 	return console, result
 }
 
-// buildMessage 业务作用：合并事件消息与当次结构字段，供文本 pattern 输出。
+// WithAttrs 业务作用：冻结持久属性并派生独立 logger，后续修改调用方对象不改变日志字段。
 // 参数说明：
-// - r：需要渲染的日志事件。
-// 返回：消息字符串；调用方负责避免在属性中包含敏感信息。
-func (h *patternHandler) buildMessage(r slog.Record) string {
-	if r.NumAttrs() == 0 {
-		return r.Message
-	}
-	var b strings.Builder
-	b.WriteString(r.Message)
-	r.Attrs(func(a slog.Attr) bool {
-		b.WriteByte(' ')
-		b.WriteString(a.Key)
-		b.WriteByte('=')
-		b.WriteString(a.Value.String())
-		return true
-	})
-	return b.String()
-}
-
-// WithAttrs 业务作用：创建共享输出配置的派生 handler。
-// 参数说明：
-// - attrs：派生属性，当前文本入口尚不持久保存。
-// 返回：独立 handler 值，不改变原 logger。
+// - attrs：当前分组下的属性，LogValuer 和 JSON 编码在本次调用中求值。
+// 返回：共享输出配置的独立 handler，属性字段在两种模式中均保留。
 func (h *patternHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	cp := *h
+	fields := freezeFields(attrs)
+	if len(fields) != 0 {
+		cp.segments = append(append([]fieldSegment(nil), h.segments...), fieldSegment{
+			groups: h.groups,
+			fields: fields,
+		})
+	}
 	return &cp
 }
 
-// WithGroup 业务作用：为派生 logger 追加文本目标名称。
+// WithGroup 业务作用：为后续附加属性建立独立嵌套作用域，不改变 logger 来源。
 // 参数说明：
-// - name：目标名称片段，空值保持不变。
-// 返回：独立派生 handler。
+// - name：分组名称，空值保持当前作用域。
+// 返回：独立 handler，先前附加字段保留原作用域，原 logger 不受影响。
 func (h *patternHandler) WithGroup(name string) slog.Handler {
 	cp := *h
-	if name == "" {
-		return &cp
-	}
-	if cp.loggerName == "" {
-		cp.loggerName = name
-	} else {
-		cp.loggerName += "." + name
+	if name != "" {
+		cp.groups = append(append([]string(nil), h.groups...), name)
 	}
 	return &cp
 }

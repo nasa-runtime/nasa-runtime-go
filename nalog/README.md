@@ -14,6 +14,33 @@
 
 异步写入和滚动会使用进程与磁盘资源，宿主为日志目录设置访问权限、磁盘预算和归档备份策略。不要将 token、连接串、业务 payload 或原始 panic 自动写入日志；日志属性也应脱敏。
 
+## 文本与 JSON
+
+`log.format` 仅接受 `nasa` 或 `json`，缺省为 `nasa`。文本模式沿用 nasa-runtime-rust 的默认 pattern：毫秒时间、五字符级别、线程占位、logger 与行号、消息。Go 没有可依赖的线程名称，`%thread` 为 `unnamed`；logger 默认来自真实调用包，行号来自事件调用点。
+
+控制台在支持的系统上查询真实终端能力，管道、普通文件和 `/dev/null` 不上色。文本中 TRACE 暗色、DEBUG 青色、INFO 蓝色、WARN 黄色、ERROR 粗红，线程区域为洋红、logger 区域为青色；文件颜色只由 `log.color` 决定。Windows 需要宿主已开启虚拟终端处理；无法查询终端的平台保持纯文本。
+
+JSON 每条事件是一行对象，包含 `time`（带时区的 RFC3339Nano）、`level`、`logger`、`line`、`message` 和 `fields`。所有目标均禁止 ANSI 着色，消息中的换行和控制字符转义后仍属于同一条记录。`pattern` 只影响文本，但无效 pattern 在两种模式中都拒绝，避免切换后出现潜在无效配置。
+
+`With(...)` 属性在附加时求值并冻结；`WithGroup(...)` 只建立后续属性作用域，不改变来源。JSON 的 `fields` 保留嵌套分组、整数、浮点、布尔和 null；duration 为纳秒整数，时间为 RFC3339Nano 字符串，其它对象按 Go JSON 规则编码，error 使用其消息。文本以完整分组路径追加 `key=value`，必要时加引号。多次 With 不丢失同组字段，派生 logger 的并发使用互不改变属性。用户字段位于独立的 fields 对象，无法覆盖事件级别或来源；同一作用域的重名用户键保留原顺序，应由调用方避免重复。
+
+LogValuer 每次附加或记录只求值一次，不随输出目标数量重复执行。求值、对象编码都在输出锁外执行；回调不得无限阻塞。循环惰性值、超过 64 层的分组、panic 和不能编码的字段使用稳定 `!ERROR:` 标记，不打印 panic 正文。字段冻结不等于脱敏，业务仍须选择适合记录的属性。
+
+```yaml
+log:
+  level: info
+  format: nasa
+  path: /usr/local/logs/example-app
+  max_file_size: 100MB
+  total_size_cap: 1GB
+  max_history_days: 7
+  clean_history_on_start: true
+  split_error_file: true
+  color: false
+```
+
+除 `format` 为 Go 扩展外，上述配置节点沿用 Rust 的字段与单位。应用配置层应先展开 `${ENV:default}` 和嵌套属性占位符，再交给 LogConfig；nalog 不自行读取环境或应用 YAML。
+
 ## 文件滚动与保留
 
 活动文件为 `info.log` 和可选的 `error.log`。info 接收通过当前级别过滤的全量事件，error 另存 ERROR 事件的副本；ERROR 不是从 info 中移走。默认单文件阈值为 500 MiB、保留 30 天、每类归档上限 30 GiB，启动清理和错误分流默认开启，文件颜色默认关闭。

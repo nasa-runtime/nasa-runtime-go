@@ -257,6 +257,16 @@ func (l *FileLoader) readFile(ctx context.Context, path string, options DecodeOp
 // - path：已校验的有限规范路径。
 // 返回：明确缺失为 Missing，损坏或越界链接为 Unreadable，路径已重新出现为 SourceChanged。
 func (l *FileLoader) missingFile(ctx context.Context, path string) error {
+	return missingPath(ctx, l.root, path)
+}
+
+// missingPath 业务作用：让文件与目录获取共用根内缺失裁决，拒绝把损坏链接当作可选缺失。
+// 参数说明：
+// - ctx：每段路径观察前的取消与期限。
+// - root：固定目录能力，不通过全局路径重新访问。
+// - path：已校验的有限规范路径。
+// 返回：明确缺失为 Missing，损坏或越界链接为 Unreadable，路径已重新出现为 SourceChanged。
+func missingPath(ctx context.Context, root *os.Root, path string) error {
 	for end := 0; end <= len(path); end++ {
 		if end < len(path) && path[end] != filepath.Separator {
 			continue
@@ -265,13 +275,13 @@ func (l *FileLoader) missingFile(ctx context.Context, path string) error {
 			return err
 		}
 		prefix := path[:end]
-		info, err := l.root.Lstat(prefix)
+		info, err := root.Lstat(prefix)
 		if err != nil {
 			return fileIOError(err)
 		}
 		// 链接本身存在但目标无法读取不是允许忽略的缺失，不能改变来源优先级。
 		if info.Mode()&os.ModeSymlink != 0 {
-			if _, err := l.root.Stat(prefix); err != nil {
+			if _, err := root.Stat(prefix); err != nil {
 				return &ConfigError{kind: Unreadable}
 			}
 		}

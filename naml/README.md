@@ -1,6 +1,6 @@
 # naml
 
-`naml` 在固定来源权限、环境快照和有限预算内处理配置，提供受控文件读取与证据复验、固定 profile 选择、有界文件名匹配与自然排序、严格 JSON/YAML/TOML 文档解码、有界 Reader 读取、有序文档合并、环境覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于构造组件之前取得和校验配置，并处理 `${ENV:default}` 和 `${application.name}`。
+`naml` 在固定来源权限、环境快照和有限预算内处理配置，提供受控文件与目录读取、来源证据复验、固定 profile 选择、有界文件名匹配与自然排序、严格 JSON/YAML/TOML 文档解码、有界 Reader 读取、有序文档合并、环境覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于构造组件之前取得和校验配置，并处理 `${ENV:default}` 和 `${application.name}`。
 
 ## 使用
 
@@ -287,7 +287,51 @@ PatternOptions 的零值分别采用下列默认限额，负值拒绝：
 
 PatternExpansion.Report 提供 Entries、NameBytes、Matches、PathBytes、Work，Paths 返回独立切片。FilePattern.Path、Directory、IsGlob 是明确的规则访问入口，Directory 在根目录时为 `.`；模式与结果的默认格式化及事件不展开名称。完整匹配有固定来源的完成、拒绝与恢复事件，终态日志结束前调用仍未完成。
 
-结果只是逻辑路径，不证明来源存在、是普通文件或位于可信链接目标。文件身份去重、真实读取、关闭和复验仍由 FileLoader 或 FileBatchLoader 完成；文件格式权限也由来源装配校验。当前 API 需要宿主提供完整目录名称快照，尚未提供受控目录枚举、目录监听或 imports 自动展开。
+结果只是逻辑路径，不证明来源存在、是普通文件或位于可信链接目标。文件身份去重、真实读取、关闭和复验仍由 FileLoader 或 FileBatchLoader 完成；文件格式权限也由来源装配校验。宿主已经取得名称快照时可使用 ExpandNames，需要直接枚举目录时使用下面的 DirectorySource；二者都不自动监听或执行 imports。
+
+## 受控目录枚举与集合复验
+
+DirectorySource 借用已打开的 `os.Root` 和不可变 FilePattern，固定缺失策略与目录读取次数。它只枚举模式指定的一个目录，实际关闭目录后再匹配和交付快照：
+
+```go
+pattern, err := naml.NewFilePattern("config/*.yml", naml.PatternOptions{})
+if err != nil {
+    return err
+}
+source, err := naml.NewDirectorySource(root, pattern, naml.DirectoryOptions{
+    Optional: true,
+    ReadCalls: 65536,
+})
+if err != nil {
+    return err
+}
+snapshot, err := source.Scan(ctx)
+if err != nil {
+    return err
+}
+paths := snapshot.Paths()
+if err := source.Revalidate(ctx, snapshot); err != nil {
+    return err
+}
+```
+
+目录通过相同的非阻塞根内打开入口取得，随后检查实际句柄必须为目录；普通文件或 FIFO 不能作为枚举目录。相对链接可指向根内目录，绝对链接及越界拒绝，损坏链接不能伪装可选缺失。平台支持范围与 FileLoader 相同，root 始终由宿主在全部使用结束后关闭。
+
+每次调用 `Readdirnames(1)` 只取一个名称，不请求目录项元数据，避免元数据取得失败时底层跳过该名称。DirectoryOptions.ReadCalls 为0使用65536，负值拒绝；计入每次真实名称读取入口调用，包括最终 EOF 探测，不等于内核系统调用次数。标准库可以内部缓冲目录项，组件只保留预算内的名称，不承诺底层缓冲或 RSS 上限。
+
+全部名称立即计入 FilePattern 的 Entries 和 NameBytes，包括隐藏或未命中项；名称编码、控制字符和单项长度也立即检查。最多多取得一个名称用于判定超限，超额名称不进入候选。只有明确 EOF 才算枚举完成；额度耗尽、异常读取结果或其它读取错误不交付部分列表。真实目录句柄关闭后，名称再按同一 PatternOptions 匹配、排序并检查 Matches、PathBytes、Work。
+
+一次枚举前后会比较目录句柄以及声明路径的实际身份、模式、大小和修改时刻；已知的替换、路径消失或枚举期间变化返回 SourceChanged。元数据一致不等于文件系统事务，不能排除并发修改后恢复元数据、特殊文件系统不提供有效变化证据或返回后的变化。需要稳定发布时，宿主仍须使用受控写入及候选复验协议。
+
+Optional 默认为 false：目录不存在或零命中返回 Missing。设为 true 时返回明确的成功快照，DirectoryReport.MissingDirectory 区分目录不存在与存在但没有命中；前者 ReadCalls 为0，存在的空目录仍需一次 EOF 调用。Optional 不放宽权限、链接、类型、编码、容量或关闭错误。
+
+DirectorySnapshot.Paths 返回独立有序路径，Report 提供 ReadCalls、MissingDirectory 和嵌套的 PatternReport。结果不检查命中项的类型或正文，命中目录、FIFO、损坏链接等仍需要后续 FileLoader/FileBatchLoader 裁决。每轮成本独立，不提供多个目录之间的累计预算或后台监听。
+
+Revalidate 只接受同一 DirectorySource 的快照，重新完整枚举并比较目录存在性、实际身份、模式和有序命中路径。新增或删除命中、目录身份替换或原缺失目录出现会拒绝；非命中名称变化以及已有文件正文变化允许，因为它们没有改变目录选择。**目录集合复验不能替代文件身份与内容复验**，来源发布应同时复核目录快照和实际 FileEvidence。
+
+取消在操作及读取前后观察，不能强行中断已经进入的内核 I/O。panic/Goexit 保持原语义，已经取得的目录由当前调用完成关闭；关闭责任包含标准库为枚举持有的辅助资源。CloseFailed 表示 `os.File.Close` 返回失败，不扩展标准库没有暴露的错误。失败不交付快照，并用 errors.Join 保留同时存在的首要错误。
+
+扫描、集合复验和关闭失败分别使用有限事件门禁，不输出目录、名称、身份或底层错误。目录关闭先于匹配和终态日志；同步日志等待期间仍保留 API 调用责任，不持共享目录控制锁。
 
 ## 有序文档合并
 
@@ -561,6 +605,6 @@ StorageBytes 在反射分配前累计根类型、指针目标、切片元素、�
 
 ## 范围
 
-本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控单份文件、冻结文件批次与 profile、名称快照匹配与自然排序、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。imports、watch、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
+本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控文件与目录读取、冻结文件批次与 profile、名称快照匹配与自然排序、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。imports、watch、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
 
 表达式的查找、转义和标量合同采用严格模型。Go 的根映射限制、原生数值范围、错误类别及全树语法/路径预算独立定义，不能据组件名称推导其它语言的全部配置运行时已经可用。组件不自行初始化或关闭全局日志，也不持有运行时连接和应用发布权。

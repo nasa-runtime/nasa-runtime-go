@@ -115,11 +115,13 @@ type Component struct {
 
 // Report 是独立的关闭观察结果，不把等待超时记为工作已终止。
 type Report struct {
-	OwnerID uint64   // 当前进程内的应用实例身份，用于关联同名组件的不同生命周期。
-	Ready   bool     // 当前是否开放新业务。
-	Closed  bool     // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
-	Pending []string // 尚未确认释放的组件，按依赖准备顺序排列。
-	Err     error    // 首要启动失败及关闭阶段的附加错误。
+	OwnerID         uint64   // 当前进程内的应用实例身份，用于关联同名组件的不同生命周期。
+	Ready           bool     // 当前是否开放新业务。
+	Closed          bool     // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
+	Pending         []string // 尚未确认释放的组件，按依赖准备顺序排列。
+	Err             error    // 首条与最近失败的独立集合；发生省略时包含 ErrFailureHistoryTruncated。
+	Failures        uint64   // 累计非 nil 失败记录数，不去重，达到 uint64 上限后饱和。
+	DroppedFailures uint64   // 已省略的中间失败记录数，达到 uint64 上限后饱和。
 }
 
 // Application 拥有冻结计划、共享准入、已取得资源和持续的关闭责任。
@@ -136,13 +138,14 @@ type Application struct {
 	startupDone   chan struct{}
 	stopAttempt   chan struct{}
 	startCancel   context.CancelFunc
-	failure       error
+	failures      failureHistory
 	id            uint64
 	logger        *slog.Logger
 	observations  []componentObservation
 	waitFault     nalog.EventGate
 	criticalFault nalog.EventGate
 	startFault    nalog.EventGate
+	historyFault  nalog.EventGate
 }
 
 // New 业务作用：在任何资源 I/O 前检查组件重名、缺失依赖和依赖环并冻结顺序。
@@ -244,9 +247,10 @@ func (a *Application) Start(ctx context.Context) error {
 	a.logger.Info("application startup started", "operation", "startup", "components", len(a.plan))
 	err := a.startPlan(startup)
 	a.mu.Lock()
-	a.failure = errors.Join(a.failure, err)
+	truncated := a.failures.add(err)
 	close(a.startupDone)
 	a.mu.Unlock()
+	a.observeFailureHistory(truncated)
 	if err != nil {
 		// 回收不使用已经取消的启动 context；调用者只限制观察时间，资源仍归原 owner。
 		return a.Shutdown(ctx)
@@ -302,7 +306,7 @@ func (a *Application) startPlan(ctx context.Context) error {
 // Shutdown 业务作用：先撤销全局准入，再持续排干和关闭；多次调用可观察同一关闭责任。
 // 参数说明：
 // - ctx：本次等待的总期限，不为各组件重新创建预算。
-// 返回：全部关闭后的错误集合，或本次等待错误；超时不会提前关闭依赖。
+// 返回：有限历史错误集合，或本次等待错误；超时不会提前关闭依赖，历史省略由 ErrFailureHistoryTruncated 表达。
 func (a *Application) Shutdown(ctx context.Context) error {
 	attempt := a.beginStop()
 	select {
@@ -323,15 +327,14 @@ func (a *Application) Shutdown(ctx context.Context) error {
 // Fail 业务作用：关键后台 owner 失效时立即撤销业务准入并登记持续关闭责任。
 // 参数说明：
 // - cause：关键任务的确定失败原因；nil 不产生状态变化。
-// 返回：不等待自身任务退出，避免关键任务在报告失败时等待自己的排干。
+// 返回：不等待自身任务退出，避免关键任务等待自己的排干；记录受 FailureHistoryLimit 限制，日志包含在调用责任内。
 func (a *Application) Fail(cause error) {
 	if cause == nil {
 		return
 	}
-	a.mu.Lock()
-	a.failure = errors.Join(a.failure, cause)
-	a.mu.Unlock()
+	truncated := a.recordFailure(cause)
 	a.beginStop()
+	a.observeFailureHistory(truncated)
 	decision := a.criticalFault.Failure()
 	if decision.Emit {
 		a.logger.Error("critical application owner failed",
@@ -386,25 +389,28 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 		}
 	}
 	a.mu.Unlock()
-	var failures error
+	failed := false
 	defer func() {
 		a.mu.Lock()
-		a.failure = errors.Join(a.failure, failures)
 		a.stopAttempt = nil
 		close(attempt)
 		a.mu.Unlock()
 	}()
 	for i := len(plan) - 1; i >= 0; i-- {
 		component := a.plan[plan[i]]
-		failures = errors.Join(failures, a.runPhase(plan[i], stageStop, func() error {
+		err := a.runPhase(plan[i], stageStop, func() error {
 			if component.StopAdmission != nil {
 				component.StopAdmission()
 			}
 			return nil
-		}))
+		})
+		if err != nil {
+			failed = true
+			a.observeFailureHistory(a.recordFailure(err))
+		}
 	}
 	// 停止所有生产者之后再排干；任何失败都不授予关闭其依赖的资格。
-	if failures != nil {
+	if failed {
 		return
 	}
 	for i := len(plan) - 1; i >= 0; i-- {
@@ -416,7 +422,7 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 			return nil
 		})
 		if err != nil {
-			failures = errors.Join(failures, err)
+			a.observeFailureHistory(a.recordFailure(err))
 			return
 		}
 	}
@@ -432,7 +438,7 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 		})
 		if err != nil {
 			// 物理关闭失败不证明 owner 已退出，保留它及尚未关闭的依赖以便再次收尾。
-			failures = errors.Join(failures, err)
+			a.observeFailureHistory(a.recordFailure(err))
 			return
 		}
 		a.mu.Lock()
@@ -440,12 +446,15 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 		a.mu.Unlock()
 	}
 	a.mu.Lock()
-	hasErrors := a.failure != nil
+	totalFailures, droppedFailures := a.failures.total, a.failures.dropped
 	a.mu.Unlock()
 	decision := a.waitFault.Recovery()
 	a.logger.Info("application shutdown completed",
 		"operation", "shutdown_complete",
-		"had_errors", hasErrors,
+		"had_errors", totalFailures != 0,
+		"failures", totalFailures,
+		"dropped_failures", droppedFailures,
+		"history_suppressed", a.historyFault.Snapshot().Suppressed,
 		"suppressed", decision.Suppressed,
 		"event_sequence", decision.Sequence,
 		"critical_suppressed", a.criticalFault.Snapshot().Suppressed,
@@ -457,15 +466,17 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 
 // Snapshot 业务作用：公开应用是否可用以及尚未释放的依赖责任。
 // 参数说明: 无。
-// 返回：独立报告；Pending 非空时不能声称停机完成。
+// 返回：独立报告和有界错误集合；Pending 非空时不能声称停机完成，省略计数不会因成功关闭清零。
 func (a *Application) Snapshot() Report {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	report := Report{
-		OwnerID: a.id,
-		Ready:   a.gate.Ready(),
-		Closed:  a.closed,
-		Err:     a.failure,
+		OwnerID:         a.id,
+		Ready:           a.gate.Ready(),
+		Closed:          a.closed,
+		Err:             a.failures.snapshot(),
+		Failures:        a.failures.total,
+		DroppedFailures: a.failures.dropped,
 	}
 	for _, component := range a.plan[:a.prepared] {
 		if !a.released[component.Name] {

@@ -55,7 +55,7 @@ func (s lifecycleStage) String() string {
 // lifecycleReason 业务作用：记录生命周期失败类别而不展开回调错误中的业务或认证材料。
 // 参数说明：
 // - err：回调或等待返回的错误。
-// 返回：固定类别，完整错误仍通过原返回值及 Report 交给有权调用者。
+// 返回：固定类别，原始错误仍通过阶段返回值及有限历史 Report 交给有权调用者。
 func lifecycleReason(err error) string {
 	switch {
 	case errors.Is(err, errPhasePanic):

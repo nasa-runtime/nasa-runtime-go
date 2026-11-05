@@ -23,7 +23,11 @@ TrySubmit → 共享 Gate → 总容量 → 本地固定分区队列 → worker 
 
 `StopAdmission()` 停止新任务，`Wait(ctx)` 等待真实责任退出；`Shutdown(ctx)` 组合两者，超时后可再次等待。已受理任务仍使用原 context，停止接收不会强杀正文。
 
-`Snapshot()` 暴露 Accepting、Capacity、Pending、Running、Accepted、Completed、Failed。Pending 包含排队与执行；Completed 包含失败终态。指标是当前 owner 的内存累计值。
+`Snapshot()` 暴露 OwnerID、Accepting、Capacity、Pending、Running、Accepted、Completed、Failed。Pending 包含排队与执行；Completed 包含失败终态。指标是当前 owner 的内存累计值。
+
+Runner 通过 `nalog.For("napart")` 记录启动、关闭准入与真实排干的 INFO，容量拒绝及等待耗尽的 WARN，以及正文失败、panic、worker 异常退出的 ERROR。任务主动取消记为 INFO，期限耗尽记为 WARN。容量拒绝按固定类别限频，再次受理记录恢复与被抑制次数；每个失败任务的独立终态仍保留事件。
+
+事件包含 `runtime=runner`、`owner_id` 和 `operation`；任务终态另有 `task_id`、`partition`、`started` 与有限 `reason`。`Submission.ID()` 配合 `Snapshot().OwnerID` 可关联这些事件，身份仅在当前进程内有效。不自动输出路由 key、原始错误或 panic 正文。保护态先于日志生效，日志不持准入锁；生命周期的 `state_sequence` 表示启动、停止准入、实际结束的逻辑顺序，并发输出可能先后不同。同步控制台可能延长调用返回，真实排干也等待 worker 的终态日志返回。
 
 ## 能力边界
 

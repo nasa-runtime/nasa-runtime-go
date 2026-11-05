@@ -30,7 +30,7 @@ err := scheduler.Register("refresh", "catalog", nasched.FixedDelay{
 
 应用依赖顺序为资源 → Runner → Scheduler。`StopAdmission()` 停止触发并发出协作取消，`Wait(ctx)` 等待触发循环和已受理执行真正结束；`Shutdown(ctx)` 组合两者。等待超时后可继续等待，忽略取消的正文仍占 Runner 容量。Scheduler 不关闭借用的 Runner。
 
-`Snapshot()` 返回有限注册集合的 Accepted、Rejected、Active、Completed、Failed。进程退出后这些计数和调度状态不持久保留。
+`Snapshot()` 返回有限注册集合的 Submitting、Accepted、Rejected、Active、Completed、Failed。Submitting 表示已占用调度容量、尚未取得 Runner 提交结果的触发，此时正文可能已经开始。Submitting 与 Active 共用全局及单任务上限，提交期间不持调度门禁锁，停止仍保留这些触发直到提交与真实执行结束。进程退出后这些计数和调度状态不持久保留。
 
 ## 其它入口与边界
 

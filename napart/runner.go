@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
 	"nasa/nabudget"
+	"nasa/nalog"
 )
 
 var (
@@ -41,8 +43,16 @@ type Outcome struct {
 
 // Submission 是可多次观察的本地受理凭据，不表示远端效果已提交。
 type Submission struct {
+	id      uint64
 	done    chan struct{}
 	outcome Outcome
+}
+
+// ID 业务作用：提供本执行域内的任务身份，关联日志中的 owner_id 与 task_id。
+// 参数说明: 无。
+// 返回：受理时冻结的任务序号，不是跨进程或持久任务标识。
+func (s *Submission) ID() uint64 {
+	return s.id
 }
 
 // PanicError 表示任务正文异常退出；不把 panic 文本自动写入日志。
@@ -87,6 +97,7 @@ type runnerTask struct {
 	run     func(context.Context) error
 	permit  *nabudget.Permit
 	receipt *Submission
+	slot    int
 }
 
 type runnerPartition struct {
@@ -96,6 +107,7 @@ type runnerPartition struct {
 
 // RunnerSnapshot 是本执行域的累计受理与实际执行事实。
 type RunnerSnapshot struct {
+	OwnerID   uint64 // 当前进程内的执行域身份，用于区分独立实例。
 	Accepting bool   // false 后永久拒绝新任务。
 	Capacity  int    // 排队和执行共用的容量。
 	Pending   int    // 尚未到真实终态的已受理任务。
@@ -115,6 +127,9 @@ type Runner struct {
 	stats      RunnerSnapshot
 	workers    sync.WaitGroup
 	done       chan struct{}
+	logger     *slog.Logger
+	rejections [4]nalog.EventGate
+	waitFault  nalog.EventGate
 }
 
 // NewRunner 业务作用：校验并启动固定数量的空闲 worker，等待显式任务受理。
@@ -123,21 +138,26 @@ type Runner struct {
 // 返回：独立 owner；非法配置不创建任何 worker。
 func NewRunner(config RunnerConfig) (*Runner, error) {
 	if config.Partitions < 1 || config.Partitions > 65536 || config.Capacity < 1 || config.Capacity > 1048576 {
+		observeRunnerConfig(false)
 		return nil, ErrInvalid
 	}
+	observeRunnerConfig(true)
 	budget, err := nabudget.New(int64(config.Capacity))
 	if err != nil {
 		return nil, err
 	}
+	id := partitionSequence.Add(1)
 	r := &Runner{
 		partitions: make([]runnerPartition, config.Partitions),
 		admission:  config.Admission,
 		budget:     budget,
 		stats: RunnerSnapshot{
+			OwnerID:   id,
 			Accepting: true,
 			Capacity:  config.Capacity,
 		},
-		done: make(chan struct{}),
+		done:   make(chan struct{}),
+		logger: partitionLogger.With("runtime", "runner", "owner_id", id),
 	}
 	for i := range r.partitions {
 		r.partitions[i].wake = make(chan struct{}, 1)
@@ -148,8 +168,20 @@ func NewRunner(config RunnerConfig) (*Runner, error) {
 	}
 	go func() {
 		r.workers.Wait()
+		state := r.Snapshot()
+		decision := r.waitFault.Recovery()
+		r.logger.Info("runner shutdown completed",
+			"operation", "shutdown_complete",
+			"state_sequence", 3,
+			"accepted", state.Accepted,
+			"completed", state.Completed,
+			"failed", state.Failed,
+			"suppressed", decision.Suppressed,
+			"event_sequence", decision.Sequence,
+		)
 		close(r.done)
 	}()
+	r.logger.Info("runner started", "operation", "start", "state_sequence", 1, "partitions", config.Partitions, "capacity", config.Capacity)
 	return r, nil
 }
 
@@ -161,6 +193,7 @@ func NewRunner(config RunnerConfig) (*Runner, error) {
 // 返回：成功受理凭据；关闭、容量不足或无效输入时不执行正文。
 func (r *Runner) TrySubmit(ctx context.Context, key string, task func(context.Context) error) (*Submission, error) {
 	if ctx == nil || task == nil {
+		r.observeSubmission(ErrInvalid)
 		return nil, ErrInvalid
 	}
 	var receipt *Submission
@@ -178,13 +211,18 @@ func (r *Runner) TrySubmit(ctx context.Context, key string, task func(context.Co
 		if err != nil {
 			return err
 		}
-		receipt = &Submission{done: make(chan struct{})}
-		partition := &r.partitions[localSlot(key, len(r.partitions))]
+		receipt = &Submission{
+			id:   r.stats.Accepted + 1,
+			done: make(chan struct{}),
+		}
+		slot := localSlot(key, len(r.partitions))
+		partition := &r.partitions[slot]
 		partition.queue = append(partition.queue, &runnerTask{
 			ctx:     ctx,
 			run:     task,
 			permit:  permit,
 			receipt: receipt,
+			slot:    slot,
 		})
 		r.stats.Pending++
 		r.stats.Accepted++
@@ -200,6 +238,8 @@ func (r *Runner) TrySubmit(ctx context.Context, key string, task func(context.Co
 	} else {
 		err = r.admission.Admit(accept)
 	}
+	// 所有准入锁已经释放，日志 I/O 不能延迟本执行域或共享 Gate 的撤权。
+	r.observeSubmission(err)
 	return receipt, err
 }
 
@@ -208,7 +248,7 @@ func (r *Runner) TrySubmit(ctx context.Context, key string, task func(context.Co
 // 返回：无返回值；重复调用安全，真实退出通过 Wait 观察。
 func (r *Runner) StopAdmission() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	changed := r.stats.Accepting
 	r.stats.Accepting = false
 	r.budget.Close()
 	for i := range r.partitions {
@@ -216,6 +256,11 @@ func (r *Runner) StopAdmission() {
 		case r.partitions[i].wake <- struct{}{}:
 		default:
 		}
+	}
+	pending := r.stats.Pending
+	r.mu.Unlock()
+	if changed {
+		r.logger.Info("runner admission closed", "operation", "admission_stop", "state_sequence", 2, "pending", pending)
 	}
 }
 
@@ -233,6 +278,12 @@ func (r *Runner) Wait(ctx context.Context) error {
 	case <-r.done:
 		return nil
 	case <-ctx.Done():
+		select {
+		case <-r.done:
+			return nil
+		default:
+		}
+		r.observeRunnerWait(ctx.Err())
 		return ctx.Err()
 	}
 }
@@ -284,6 +335,12 @@ func (r *Runner) workerLoop(slot int) {
 			pending := r.partitions[slot].queue
 			r.partitions[slot].queue = nil
 			r.mu.Unlock()
+			r.logger.Error("runner worker exited unexpectedly",
+				"operation", "worker_exit",
+				"partition", slot,
+				"queued_failed", len(pending),
+				"reason", "worker_exited",
+			)
 			for _, task := range pending {
 				r.finishTask(task, Outcome{Err: ErrWorkerExited})
 			}
@@ -317,9 +374,13 @@ func (r *Runner) workerLoop(slot int) {
 // 返回：正文结束；runtime.Goexit 仍会执行收尾并由 worker 处理未执行队列。
 func (r *Runner) executeTask(task *runnerTask) {
 	outcome := Outcome{Err: ErrWorkerExited}
+	returned := false
 	defer func() {
 		if value := recover(); value != nil {
 			outcome.Err = &PanicError{Value: value}
+		} else if !returned && !outcome.Started.IsZero() {
+			// 非正常退出先撤销执行域准入，再发布失败与日志，不能让输出阻塞留下开放的死分区。
+			r.StopAdmission()
 		}
 		r.finishTask(task, outcome)
 	}()
@@ -332,6 +393,7 @@ func (r *Runner) executeTask(task *runnerTask) {
 	r.stats.Running++
 	r.mu.Unlock()
 	outcome.Err = task.run(task.ctx)
+	returned = true
 }
 
 // finishTask 业务作用：先归还真实执行容量，再发布凭据终态与统计。
@@ -342,7 +404,6 @@ func (r *Runner) executeTask(task *runnerTask) {
 func (r *Runner) finishTask(task *runnerTask, outcome Outcome) {
 	outcome.Finished = time.Now()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !outcome.Started.IsZero() {
 		r.stats.Running--
 	}
@@ -354,6 +415,8 @@ func (r *Runner) finishTask(task *runnerTask, outcome Outcome) {
 	task.permit.Release()
 	task.receipt.outcome = outcome
 	close(task.receipt.done)
+	r.mu.Unlock()
+	r.observeTask(task, outcome)
 }
 
 // String 业务作用：提供不包含路由键或任务正文的容量摘要。

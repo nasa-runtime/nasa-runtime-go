@@ -14,12 +14,13 @@ import (
 
 // TaskSnapshot 是一个命名调度的本地触发和实际执行事实。
 type TaskSnapshot struct {
-	Name      string // 注册时固定的有限任务名。
-	Active    int    // 已受理但尚未真正结束的执行数。
-	Accepted  uint64 // 成功交给 Runner 的触发数。
-	Rejected  uint64 // 因容量、关闭或任务并发上限而跳过的触发数。
-	Completed uint64 // 已取得真实终态的执行数。
-	Failed    uint64 // Completed 中业务失败、取消或 panic 的执行数。
+	Name       string // 注册时固定的有限任务名。
+	Submitting int    // 已占调度容量、尚未取得提交结果的触发；正文可能已经开始。
+	Active     int    // 已受理但尚未真正结束的执行数。
+	Accepted   uint64 // 成功交给 Runner 的触发数。
+	Rejected   uint64 // 因容量、关闭或任务并发上限而跳过的触发数。
+	Completed  uint64 // 已取得真实终态的执行数。
+	Failed     uint64 // Completed 中业务失败、取消或 panic 的执行数。
 }
 
 type managedTask struct {
@@ -272,21 +273,30 @@ func (s *Scheduler) waitUntil(deadline time.Time) bool {
 // 返回：成功受理凭据；拒绝只增加有限统计，不重试或创建额外执行 goroutine。
 func (s *Scheduler) fireManaged(task *managedTask) *napart.Submission {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	// 结果观察也占用容量，防止正文快速结束而尚未收尾的观察任务持续累积。
-	if s.stopped || s.active >= s.capacity || task.stats.Active >= task.maximum {
+	if s.stopped || s.active >= s.capacity || task.stats.Active+task.stats.Submitting >= task.maximum {
 		task.stats.Rejected++
+		s.mu.Unlock()
 		return nil
 	}
+	// 先登记有限提交责任再释放门禁锁；Runner 的日志 I/O 不得阻止调度撤权。
+	task.stats.Submitting++
+	s.active++
+	s.executions.Add(1)
+	s.mu.Unlock()
 	receipt, err := s.runner.TrySubmit(s.ctx, task.key, task.run)
+	s.mu.Lock()
+	task.stats.Submitting--
 	if err != nil {
+		s.active--
 		task.stats.Rejected++
+		s.mu.Unlock()
+		s.executions.Done()
 		return nil
 	}
 	task.stats.Active++
-	s.active++
 	task.stats.Accepted++
-	s.executions.Add(1)
+	s.mu.Unlock()
 	go func() {
 		defer s.executions.Done()
 		outcome, _ := receipt.Wait(context.Background())

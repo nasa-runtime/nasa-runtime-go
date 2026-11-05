@@ -1,13 +1,6 @@
 package hystrix
 
-// isolation.go —— 配置驱动的路由级 bulkhead 隔离（对照 Rust lib.rs 的 ④ init_isolation + dispatch）。
-//
-// 重申：本实现【不做真熔断】，这里只是把 yml 里 hystrix.isolation 的路由模式（如 "/download/*"）
-//   建成 chi 路由树（Trie 匹配），用一个全局中间件 Dispatch 每请求剥掉 context-path 后匹配；
-//   命中就按【真实路由】懒建一个 Command（bulkhead+超时+指标）套上去。
-//
-// 对照 Rust：matchit::Router → chi.Mux（chi 内部就是基数树/Trie 路由）；
-//   dashmap 懒加载缓存 → sync.Map；OnceLock 全局表 → 包级 var + sync.Once。
+// 隔离规则按路由模板共享命令，不以具体请求路径创建执行域。
 
 import (
 	"log/slog"
@@ -19,7 +12,7 @@ import (
 )
 
 // IsolationRule —— 一条隔离模式的参数（对照 Rust struct IsolationRule）。
-// 标签让业务能直接从 yml(YAML) / JSON 反序列化进来（要求："勿改 go.mod"，故仅打标签，由调用方用已有库反序列化）。
+// 标签用于宿主从 YAML 或 JSON 反序列化；本组件不读取应用文件。
 type IsolationRule struct {
 	// Pattern —— 路由模式（如 "/download/*"）。从 map 反序列化时通常是 key，这里也允许内联。
 	Pattern string `json:"pattern" yaml:"pattern"`
@@ -59,14 +52,11 @@ var (
 	isolation     *isolationTable
 )
 
-// InitIsolation —— 启动时调用一次：把 yml 的 hystrix.isolation 建成 chi 路由树（对照 Rust init_isolation）。
-//
-// 参数：
-//
-//	rules       —— 隔离规则列表（每条含 Pattern）。可由业务从 yml/JSON 反序列化得到。
-//	contextPath —— 服务 context-path（如 "/rust-simple-mvc"）；匹配前从 path 剥掉，使 yml 模式写相对路径。
-//
-// rules 为空则不初始化 → Dispatch 全部放行（= 配置驱动隔离未启用）。sync.Once 保证只建一次。
+// InitIsolation 业务作用：在首次非空调用时安装包级路由隔离规则。
+// 参数说明：
+// - rules：由宿主提供的模式与执行配置。
+// - contextPath：匹配前移除的路径前缀。
+// 返回：无返回值；空配置不安装，非法模式被跳过，安装后不热更新。
 func InitIsolation(rules []IsolationRule, contextPath string) {
 	if len(rules) == 0 {
 		return
@@ -79,9 +69,11 @@ func InitIsolation(rules []IsolationRule, contextPath string) {
 		for _, rule := range rules {
 			route := normalizePattern(rule.Pattern)
 			// 把模式注册成一条 ANY-method 路由（chi 的 Trie 节点）。重复/非法模式由 chi panic，
-			//   这里用 recover 包一层只告警跳过，不让整个启动崩（对照 Rust insert 失败只 warn）。
+			//   这里捕获异常后跳过该模式，其它候选规则继续处理。
 			func() {
-				defer func() { _ = recover() }()
+				defer func() {
+					_ = recover()
+				}()
 				router.Handle(route, nop)
 				cfgByPattern[route] = isolationCfg{
 					pattern:       rule.Pattern,
@@ -101,9 +93,10 @@ func InitIsolation(rules []IsolationRule, contextPath string) {
 	})
 }
 
-// normalizePattern —— 把 "/download/*" 这种通配模式转成 chi 的 catch-all 写法（对照 Rust normalize_pattern）。
-// chi 用 "/*" 作通配 catch-all（必须在末尾），本就与 Rust 风格一致；其余具体路由原样返回。
-// chi 的 "/download/*" 写法可直接用，故这里基本是恒等映射，保留函数以对齐 Rust 结构 + 防御异常写法。
+// normalizePattern 业务作用：把目录形式的规则补为匹配其子路径的通配模式。
+// 参数说明：
+// - pattern：宿主配置的路由模式。
+// 返回：末尾斜杠追加星号，其它模式保持原样，不使用具体请求参数。
 func normalizePattern(pattern string) string {
 	// chi 原生支持 "/download/*"，无需改写；若以 "/" 结尾补个 "*" 使其成为前缀通配。
 	if strings.HasSuffix(pattern, "/") {
@@ -112,12 +105,10 @@ func normalizePattern(pattern string) string {
 	return pattern
 }
 
-// Dispatch —— 全局中间件（对照 Rust dispatch）：拿请求 path 在 chi 路由树上匹配（Trie）。
-//
-//	命中 → 按【真实匹配到的路由模板】懒建/复用 Command，套 bulkhead+超时+指标后执行；
-//	未命中 / 未初始化 → 直接放行（不影响硬编码路由和无需隔离的路由）。
-//
-// 用法：把整个 app 套一层 r.Use(hystrix.Dispatch)。
+// Dispatch 业务作用：按已安装规则选择共享命令并隔离 HTTP 执行。
+// 参数说明：
+// - next：需要按路由规则包装的业务 handler。
+// 返回：中间件；没有规则或未命中时直接调用业务，不授予跨请求唯一执行保证。
 func Dispatch(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		table := isolation
@@ -166,18 +157,20 @@ func Dispatch(next http.Handler) http.Handler {
 
 var commandCreationMu sync.Mutex
 
-// getOrCreateCommand —— 按路由模板懒建/复用 Command。
-// 使用双重检查锁（commandCreationMu）避免并发首次命中时重复创建 Command，
-// 从而彻底防止无用的 Command 实例被注册进全局 REGISTRY 造成内存泄漏。
+// getOrCreateCommand 业务作用：为固定路由模板唯一创建并发布共享隔离域。
+// 参数说明：
+// - route：已经匹配的固定模板，不是具体请求路径。
+// - cfg：模板冻结的执行配置。
+// 返回：已登记命令；创建与目录发布串行，生效日志在创建锁外输出。
 func (t *isolationTable) getOrCreateCommand(route string, cfg isolationCfg) *Command {
 	if v, ok := t.commands.Load(route); ok {
 		return v.(*Command)
 	}
 	commandCreationMu.Lock()
-	defer commandCreationMu.Unlock()
 
 	// 双重检查，防并发首次命中时重复建
 	if v, ok := t.commands.Load(route); ok {
+		commandCreationMu.Unlock()
 		return v.(*Command)
 	}
 
@@ -188,8 +181,11 @@ func (t *isolationTable) getOrCreateCommand(route string, cfg isolationCfg) *Com
 		Timeout:       msToDuration(cfg.timeout),
 		TPS:           cfg.tpsWeight,
 	}
-	cmd := NewCommand(opts)
+	cmd := newCommand(opts)
 	cmd.SetPath(route) // 显示真实路由
 	t.commands.Store(route, cmd)
+	commandCreationMu.Unlock()
+	// 命令先发布后记录生效事件，控制锁不覆盖同步日志输出。
+	cmd.observeCreated()
 	return cmd
 }

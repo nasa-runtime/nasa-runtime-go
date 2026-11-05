@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"nasa/nalog"
 )
 
 // 命令目录用于指标流观察，不授予请求执行或外部资源关闭权限。
@@ -43,7 +45,7 @@ func snapshotRegistry() []*Command {
 
 // Options 配置单个命令的执行容量和响应等待策略。
 type Options struct {
-	Name  string // 固定命令名；用于日志和 Dashboard，调用方应保证业务含义稳定。
+	Name  string // 固定命令名；用于 Dashboard，调用方应保证业务含义稳定。
 	Group string // 归类名（command group / threadPool 名）；空则默认 "default"
 
 	// MaxConcurrent —— 并发上限（信号量许可数）。
@@ -84,16 +86,26 @@ type Command struct {
 	// tpsWeight 是本命令对总 TPS 的计数权重，零值不计入。
 	tpsWeight uint64
 
-	// path —— CostTime 定时日志用的真实接口路由（如 "/spot/kline"）。空则日志回退用 name。
+	// path 是指标流展示的路由；组件日志仅使用数值身份，不自动记录原始路径。
 	path string
 
 	// rejectBody/timeoutBody —— 自定义限流/超时返回 body（空 = 用默认壳）。
 	rejectBody  string
 	timeoutBody string
 
-	stopTicker chan struct{} // 停止该命令的周期延迟日志。
-	stopOnce   sync.Once     // 多个关闭调用者共享一次通知。
-	pathMu     sync.RWMutex  // 路由展示值可与周期日志并发更新。
+	stopTicker    chan struct{} // 停止该命令的周期延迟日志。
+	stopOnce      sync.Once     // 多个关闭调用者共享一次通知。
+	pathMu        sync.RWMutex  // 路由展示值可与周期日志并发更新。
+	ownerID       uint64
+	calls         atomic.Uint64
+	logger        *slog.Logger
+	rejected      nalog.EventGate
+	invalid       nalog.EventGate
+	waitFault     [2]nalog.EventGate
+	failures      [5]nalog.EventGate
+	costDone      chan struct{}
+	costStopDone  chan struct{}
+	costWaitFault nalog.EventGate
 }
 
 // NewCommand 业务作用：创建共享隔离域并启动该命令的周期延迟日志。
@@ -101,10 +113,21 @@ type Command struct {
 // - opts：命令名、并发容量、超时和响应配置；非正容量表示不限制并发。
 // 返回：可复用命令；构造后应由应用管理 Stop，零值 Command 不可用。
 func NewCommand(opts Options) *Command {
+	c := newCommand(opts)
+	c.observeCreated()
+	return c
+}
+
+// newCommand 业务作用：准备命令并登记指标与周期任务，供共享目录在锁内唯一创建。
+// 参数说明：
+// - opts：已由宿主冻结的命令配置。
+// 返回：可用命令；本函数不执行日志 I/O，创建事件由调用方在目录锁外输出。
+func newCommand(opts Options) *Command {
 	group := opts.Group
 	if group == "" {
 		group = "default"
 	}
+	ownerID := commandSequence.Add(1)
 	c := &Command{
 		name:          opts.Name,
 		group:         group,
@@ -116,6 +139,10 @@ func NewCommand(opts Options) *Command {
 		rejectBody:    opts.RejectBody,
 		timeoutBody:   opts.TimeoutBody,
 		stopTicker:    make(chan struct{}),
+		ownerID:       ownerID,
+		logger:        commandLogger.With("owner_id", ownerID),
+		costDone:      make(chan struct{}),
+		costStopDone:  make(chan struct{}),
 	}
 	// 有上限才建信号量(容量=上限)；不限并发(0)则不建，Run 里直接放行。
 	if opts.MaxConcurrent > 0 {
@@ -128,10 +155,10 @@ func NewCommand(opts Options) *Command {
 	return c
 }
 
-// SetPath 业务作用：设置延迟日志展示的业务路由，不改变命令身份。
+// SetPath 业务作用：设置指标流展示的业务路由，不改变命令身份或日志内容。
 // 参数说明：
 // - path：展示路由；空值回退到命令名。
-// 返回：后续日志使用新路由，可与日志读取并发。
+// 返回：后续指标快照使用新路由，可与指标读取并发。
 func (c *Command) SetPath(path string) {
 	c.pathMu.Lock()
 	c.path = path
@@ -142,9 +169,49 @@ func (c *Command) SetPath(path string) {
 // 参数说明: 无。
 // 返回：可并发重复调用；不关闭业务准入，也不代替业务执行的排干。
 func (c *Command) Stop() {
+	stopped := false
 	c.stopOnce.Do(func() {
+		// 先停止后续周期观察，日志不持 Once 的控制锁。
 		close(c.stopTicker)
+		stopped = true
 	})
+	if stopped {
+		defer close(c.costStopDone)
+		c.logger.Info("command periodic logging stopping", "operation", "logging_stop")
+	}
+}
+
+// ID 业务作用：提供当前进程内命令日志与宿主配置之间的关联身份。
+// 参数说明: 无。
+// 返回：构造时冻结的数值身份，不作为持久请求或跨进程协议标识。
+func (c *Command) ID() uint64 {
+	return c.ownerID
+}
+
+// WaitLogs 业务作用：等待已请求停止的周期日志任务及其终态输出真实结束。
+// 参数说明：
+// - ctx：本次观察期限，不撤销业务准入或取消业务正文。
+// 返回：周期任务实际退出时为 nil，否则返回等待错误；可重复等待，不代表命令请求已经排干。
+func (c *Command) WaitLogs(ctx context.Context) error {
+	select {
+	case <-c.costDone:
+		return nil
+	default:
+	}
+	select {
+	case <-c.costDone:
+		return nil
+	case <-ctx.Done():
+		select {
+		case <-c.costDone:
+			return nil
+		default:
+		}
+		if decision := c.costWaitFault.Failure(); decision.Emit {
+			c.logger.Warn("command periodic logging wait expired", "operation", "logging_wait", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		return ctx.Err()
+	}
 }
 
 // updateMaxConcurrent 业务作用：记录真实执行并发的历史峰值。
@@ -184,10 +251,16 @@ func (c *Command) acquire() error {
 		case c.sem <- struct{}{}:
 		default:
 			c.stats.record(outRejected, 0)
+			if decision := c.rejected.Failure(); decision.Emit {
+				c.logger.Warn("command admission rejected", "operation", "admit", "reason", "capacity_exhausted", "active", c.concurrent.Load(), "capacity", c.maxConcurrent, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			}
 			return ErrRejected
 		}
 	}
 	c.updateMaxConcurrent(c.concurrent.Add(1))
+	if decision := c.rejected.Recovery(); decision.Emit {
+		c.logger.Info("command admission resumed", "operation", "admit", "result", "recovered", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+	}
 	return nil
 }
 
@@ -222,43 +295,59 @@ func invoke(ctx context.Context, fn func(context.Context) error) (err error) {
 // 返回：业务错误、PanicError、ErrRejected 或等待超时；超时不证明正文已经退出或效果未发生。
 func (c *Command) Run(ctx context.Context, fn func(context.Context) error) error {
 	if ctx == nil || fn == nil {
+		if decision := c.invalid.Failure(); decision.Emit {
+			c.logger.Warn("command input rejected", "operation", "run", "reason", "invalid_input", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
 		return errors.New("hystrix: nil context or task")
 	}
+	if decision := c.invalid.Recovery(); decision.Emit {
+		c.logger.Info("command input accepted", "operation", "run", "result", "recovered", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+	}
 	if err := ctx.Err(); err != nil {
+		c.observeWait(err, "before_admission", 0)
 		return err
 	}
 	if err := c.acquire(); err != nil {
 		return err
 	}
+	callID := c.calls.Add(1)
 	start := time.Now()
 	if c.timeout <= 0 {
 		defer c.release()
-		err := invoke(ctx, fn)
-		c.recordResult(err, time.Since(start))
+		err := ErrExecutionExited
+		defer func() {
+			c.recordResult(err, time.Since(start))
+			c.observeExecution(err, ctx.Err() != nil, "run", callID)
+			if err == nil {
+				c.observeWaitRecovery(callID)
+			}
+		}()
+		err = invoke(ctx, fn)
 		return err
 	}
 	tctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		err := errors.New("hystrix: task exited without returning")
+		err := ErrExecutionExited
 		defer func() {
-			// 容量由执行者持有，外层取消等待不能提前放行下一笔副作用。
+			// 正文与终态日志都持有真实名额，外层取消不能提前放行下一笔副作用。
+			c.observeExecution(err, tctx.Err() != nil, "run", callID)
 			c.release()
 			done <- err
-			var panicErr *PanicError
-			if tctx.Err() != nil && errors.As(err, &panicErr) {
-				slog.Error("command panicked after cancellation", "command", c.name)
-			}
 		}()
 		err = invoke(tctx, fn)
 	}()
 	select {
 	case err := <-done:
 		c.recordResult(err, time.Since(start))
+		if err == nil {
+			c.observeWaitRecovery(callID)
+		}
 		return err
 	case <-tctx.Done():
 		c.stats.record(outTimeout, uint64(time.Since(start).Milliseconds()))
+		c.observeWait(tctx.Err(), "response_wait", callID)
 		return tctx.Err()
 	}
 }
@@ -287,6 +376,7 @@ func (c *Command) recordResult(err error, latency time.Duration) {
 // 返回：完成或发出拒绝/超时响应；后台正文仍运行时继续持有并发额度。
 func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Handler) {
 	if err := r.Context().Err(); err != nil {
+		c.observeWait(err, "before_admission", 0)
 		c.writeTimeout(w)
 		return
 	}
@@ -294,6 +384,7 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 		c.writeRejected(w)
 		return
 	}
+	callID := c.calls.Add(1)
 	start := time.Now()
 	if c.timeout <= 0 {
 		defer c.release()
@@ -301,8 +392,29 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 			ResponseWriter: w,
 			status:         http.StatusOK,
 		}
+		returned := false
+		defer func() {
+			value := recover()
+			if !returned {
+				failure := error(ErrExecutionExited)
+				if value != nil {
+					failure = &PanicError{Value: value}
+				}
+				c.recordHTTP(http.StatusInternalServerError, time.Since(start))
+				c.observeExecution(failure, r.Context().Err() != nil, "http", callID)
+				if value != nil {
+					panic(value)
+				}
+				return
+			}
+			c.recordHTTP(sw.status, time.Since(start))
+			c.observeHTTPExecution(sw.status, r.Context().Err() != nil, callID)
+			if sw.status < 500 {
+				c.observeWaitRecovery(callID)
+			}
+		}()
 		next.ServeHTTP(sw, r)
-		c.recordHTTP(sw.status, time.Since(start))
+		returned = true
 		return
 	}
 	tctx, cancel := context.WithTimeout(r.Context(), c.timeout)
@@ -314,18 +426,19 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 		returned := false
 		defer func() {
 			value := recover()
-			// 真实 handler 退出之后才归还额度，响应超时路径不拥有释放权。
-			c.release()
+			// 真实 handler 与日志结束后才归还额度，响应超时路径不拥有释放权。
 			if !returned {
+				failure := error(&PanicError{Value: value})
 				if value == nil {
-					value = errors.New("hystrix: handler exited without returning")
+					failure, value = ErrExecutionExited, ErrExecutionExited
 				}
+				c.observeExecution(failure, tctx.Err() != nil, "http", callID)
+				c.release()
 				panicCh <- value
-				if tctx.Err() != nil {
-					slog.Error("HTTP handler panicked after cancellation", "command", c.name)
-				}
 				return
 			}
+			c.observeHTTPExecution(tw.statusCode(), tctx.Err() != nil, callID)
+			c.release()
 			close(done)
 		}()
 		next.ServeHTTP(tw, r.WithContext(tctx))
@@ -338,11 +451,15 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 	case <-done:
 		tw.flushTo(w)
 		c.recordHTTP(tw.statusCode(), time.Since(start))
+		if tw.statusCode() < 500 {
+			c.observeWaitRecovery(callID)
+		}
 	case <-tctx.Done():
 		// 关闭缓冲输出资格，只有本路径发送超时响应；正文仍由执行 goroutine 收尾。
 		tw.markTimedOut()
 		c.stats.record(outTimeout, uint64(time.Since(start).Milliseconds()))
 		c.writeTimeout(w)
+		c.observeWait(tctx.Err(), "response_wait", callID)
 	}
 }
 

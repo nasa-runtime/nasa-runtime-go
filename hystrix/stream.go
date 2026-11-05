@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"time"
 )
@@ -59,6 +58,12 @@ func CurrentTPS() float64 {
 // 参数说明: 无。
 // 返回：JSON 字节或编码错误；断路器和降级字段只表达未启用状态。
 func (c *Command) snapshotJSON() ([]byte, error) {
+	c.pathMu.RLock()
+	path := c.path
+	c.pathMu.RUnlock()
+	if path == "" {
+		path = c.name
+	}
 	w := c.stats.snapshot()
 	// requestCount = 窗口内全部请求 = 成功+失败+超时+被拒
 	requestCount := w.success + w.failure + w.timeout + w.rejected
@@ -90,8 +95,10 @@ func (c *Command) snapshotJSON() ([]byte, error) {
 		"type":                 "HystrixCommand", // 数据类型，Dashboard 据此识别这是一条命令快照
 		"name":                 c.name,           // 圈标题
 		"group":                c.group,          // 归类（Dashboard 按它分组）
-		"currentTime":          nowMs,            // 当前时间戳(ms)
-		"isCircuitBreakerOpen": false,            // 熔断器是否打开（本实现【不做熔断】，恒 false）
+		"path":                 path,
+		"ownerId":              c.ownerID,
+		"currentTime":          nowMs, // 当前时间戳(ms)
+		"isCircuitBreakerOpen": false, // 熔断器是否打开（本实现【不做熔断】，恒 false）
 
 		// 滚动计数（窗口内）
 		"errorPercentage":                errorPct,
@@ -216,6 +223,11 @@ func writeStreamRound(w http.ResponseWriter, flusher http.Flusher) {
 // 返回：后台循环开始；日志责任不影响业务并发额度。
 func (c *Command) startCostTimeLogger() {
 	go func() {
+		defer close(c.costDone)
+		defer func() {
+			<-c.costStopDone
+			c.logger.Info("command periodic logging completed", "operation", "logging_complete", "active", c.concurrent.Load(), "wait_suppressed", c.costWaitFault.Snapshot().Suppressed)
+		}()
 		// 首拍延迟一个完整周期（对齐 Rust 吃掉首拍 → 首打在 t0+10s）。
 		ticker := time.NewTicker(windowSecs * time.Second)
 		defer ticker.Stop()
@@ -224,6 +236,11 @@ func (c *Command) startCostTimeLogger() {
 			case <-c.stopTicker:
 				return // Stop 调用 → 退出
 			case <-ticker.C:
+				select {
+				case <-c.stopTicker:
+					return
+				default:
+				}
 				c.logCost()
 			}
 		}
@@ -240,15 +257,10 @@ func (c *Command) logCost() {
 	if count == 0 {
 		return // 窗口内无样本就不打（避免刷空日志）
 	}
-	// 标识符：优先真实路由(path)，回退 name。
-	c.pathMu.RLock()
-	label := c.path
-	c.pathMu.RUnlock()
-	if label == "" {
-		label = c.name
-	}
 	lat := w.latency
 	args := []any{
+		"operation", "latency_window",
+		"window_seconds", windowSecs,
 		"count", count,
 		"min", lat.p0, // min = p0
 		"avg", lat.mean, // avg = mean
@@ -257,6 +269,5 @@ func (c *Command) logCost() {
 	if w.rejected > 0 {
 		args = append(args, "rejected", w.rejected) // 被拒 >0 时附带显示
 	}
-	// 聚合日志格式：`<label> <count>次/10s min <min> avg <avg> max <max> (ms)`
-	slog.Info(fmt.Sprintf("%s %d次/%ds min %d avg %d max %d (ms)", label, count, windowSecs, lat.p0, lat.mean, lat.p100), args...)
+	c.logger.Info("command latency window", args...)
 }

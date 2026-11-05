@@ -1,6 +1,5 @@
 // Package napart 提供进程内按 key 路由的分区执行器。
-// 每个分区拥有独立 worker 与有界 channel；Submit 可能等待容量，任务不具备持久投递保证。
-// 使用方需要管理执行器生命周期，关闭等待结束不代表所有不响应取消的任务已退出。
+// Runner 提供有界受理与可重复等待的终态；Executor 保留可能阻塞提交的兼容入口。
 package napart
 
 import (
@@ -10,235 +9,221 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"nasa/nalog"
 )
 
-// DefaultStopTimeout 停机 worker-join 默认上界(对标 Java stopTimeoutMs 默认 2000ms)。
+// DefaultStopTimeout 是 Executor 等待 worker 退出的默认期限。
 const DefaultStopTimeout = 2 * time.Second
 
-// awaitInflightTimeout 等 inflight 归零的上界(对标 Rust await_inflight_drained 的 2s)。
+// awaitInflightTimeout 限制兼容入口等待提交者的时间，不代表超时后提交者已经退出。
 const awaitInflightTimeout = 2 * time.Second
 
-// Executor 同 key 串行执行器(生产硬化版)。
-//
-// 用 New / WithPartitions 构造(构造即启动 worker)。零值不可用。
+// Executor 按固定分区串行执行任务；零值不可用，Submit 不提供受理回执。
 type Executor struct {
-	// 各 partition 的提交端 channel(每个对应一个 worker goroutine)。
-	chans []chan func()
-	// 路由掩码 = partition 数 - 1(partition 数恒为 2 的幂,故可用位与取槽)。
-	mask uint32
-	// 启停闸门:false = 拒收新任务。
-	// Go 的 atomic 默认是顺序一致(seq-cst),对齐 Rust 的 SeqCst。
-	started atomic.Bool
-	// 在途 producer 计数:Submit 期间 +1,完成 -1。Shutdown 据此判断「还有没有
-	// producer 正在投递」。用 int64 对齐 Rust AtomicI64。
-	inflight atomic.Int64
-	// 关停广播:Shutdown 时 close(shutdownCh)。Go 中「关闭的 channel 可被任意多个
-	// reader 立刻读到零值」,正好替代 Rust 的 watch::Sender<bool> 一对多广播。
-	shutdownCh chan struct{}
-	// 保证 close(shutdownCh) 只执行一次(幂等 Shutdown 的一部分)。
-	shutdownOnce sync.Once
-	// 等所有 worker 退出。
-	wg sync.WaitGroup
-	// 每个 partition 的存活标记(#1 防黑洞):worker 正常运行=true;worker 异常死亡
-	// (非任务级 panic)或 send 失败时置 false。死后该 slot 的 Submit 直接拒收 +
-	// 告警,而不是把同 key 资金任务静默滞留成黑洞。
-	alive []atomic.Bool
-	// 已死亡 partition 计数(对外健康面板用),对标 deadPartitions。
+	chans          []chan func()
+	mask           uint32
+	started        atomic.Bool
+	inflight       atomic.Int64
+	shutdownCh     chan struct{}
+	done           chan struct{}
+	shutdownOnce   sync.Once
+	wg             sync.WaitGroup
+	alive          []atomic.Bool
 	deadPartitions atomic.Int64
-	// 停机 worker-join 上界(对标 stop-timeout-ms;默认 2s)。
-	stopTimeout time.Duration
+	stopTimeout    atomic.Int64
+	logger         *slog.Logger
+	rejections     [2]nalog.EventGate
 }
 
-// New 用默认 partition 数(2 × CPU,向上取 2 的幂)构造并启动。
+// New 业务作用：启动按可用 CPU 数量计算的默认分区执行器。
+// 参数说明: 无。
+// 返回：已启动的独立 Executor，调用方负责 Shutdown。
 func New() *Executor {
 	return WithPartitions(defaultPartitions())
 }
 
-// WithPartitions 指定 partition 数构造并启动(向上取整为 2 的幂)。
-//
-// 链式 builder 起点:WithPartitions(8).WithStopTimeout(...)。
+// WithPartitions 业务作用：按固定路由范围创建并启动独立分区 worker。
+// 参数说明：
+// - n：期望分区数，至少为一并向上取整为二的幂；调用方应限制在可承担的资源规模内。
+// 返回：每个分区有 64 个缓冲位置的执行器，不限制 channel 外阻塞的提交者数量。
 func WithPartitions(n int) *Executor {
-	// 向上取 2 的幂:与 Rust n.max(1).next_power_of_two() 一致。
-	// 取 2 的幂后路由可用「位与掩码」代替取模,且与 Java 扩容语义一致。
 	pn := nextPow2(max(n, 1))
-
 	e := &Executor{
-		chans:       make([]chan func(), pn),
-		mask:        uint32(pn - 1),
-		alive:       make([]atomic.Bool, pn),
-		shutdownCh:  make(chan struct{}),
-		stopTimeout: DefaultStopTimeout,
+		chans:      make([]chan func(), pn),
+		mask:       uint32(pn - 1),
+		alive:      make([]atomic.Bool, pn),
+		shutdownCh: make(chan struct{}),
+		done:       make(chan struct{}),
+		logger:     partitionLogger.With("runtime", "executor", "owner_id", partitionSequence.Add(1)),
 	}
+	e.stopTimeout.Store(int64(DefaultStopTimeout))
 	e.started.Store(true)
-
 	for slot := 0; slot < pn; slot++ {
-		// 带一点缓冲减少 producer 阻塞;容量不影响语义(同 slot 仍 FIFO 串行)。
 		e.chans[slot] = make(chan func(), 64)
 		e.alive[slot].Store(true)
 		e.wg.Add(1)
 		go e.worker(slot)
 	}
-
-	slog.Info("Executor started", "partitions", pn)
+	e.logger.Info("executor started", "operation", "start", "state_sequence", 1, "partitions", pn)
 	return e
 }
 
-// WithStopTimeout 设停机 worker-join 上界(对标 stop-timeout-ms;默认 2s)。链式:
-//
-//	napart.WithPartitions(8).WithStopTimeout(5 * time.Second)
-//
-// 调大=更耐心等 drain;调小=更快放弃挂住的在途任务。
+// WithStopTimeout 业务作用：调整后续关闭调用观察 worker 退出的等待期限。
+// 参数说明：
+// - d：worker 等待上限；非正值表示立即到期，不取消尚在执行的正文。
+// 返回：同一执行器；不改变固定的提交者等待期限，也不强制终止 goroutine。
 func (e *Executor) WithStopTimeout(d time.Duration) *Executor {
-	e.stopTimeout = d
+	e.stopTimeout.Store(int64(d))
+	e.logger.Info("executor shutdown wait configured", "operation", "configure_wait", "timeout_ms", d.Milliseconds())
 	return e
 }
 
-// Submit 提交一个任务:同 key 严格按提交顺序串行执行,不同 key 最大并发。
-//
-// 准入闸门(不丢任务的核心,与 Rust submit 一字不差):
-//
-//	先 inflight+1,再【二次检查】started。配合 Shutdown「先关 started、再等 inflight
-//	清零」,保证不存在「producer 的 send 落进将被遗弃的通道」的窗口。
-//	soundness 见 Shutdown 注释。
+// Submit 业务作用：把任务投递到 key 所属分区，由该分区串行执行。
+// 参数说明：
+// - key：当前执行域的本地路由身份，不写入组件日志。
+// - task：业务正文；应自行保留外部副作用与失败责任。
+// 返回：无返回值；关闭或分区已失效时拒绝，满队列时可能阻塞，返回不证明执行完成。
 func (e *Executor) Submit(key string, task func()) {
-	// 快速短路:已关闭直接拒(省掉 inflight 抖动)。
 	if !e.started.Load() {
+		e.observeLegacyRejection(0, "admission_closed")
 		return
 	}
-	// 进闸:占一个在途名额。
 	e.inflight.Add(1)
-	// 二次检查:Shutdown 可能在 Add(1) 后才关 started;此时不再投递(让 worker 干净
-	// 排空已发布任务)。Go atomic 默认 seq-cst,提供与 Rust SeqCst 同样的 StoreLoad
-	// 全序,这正是 double-check 闸门正确性所依赖的。
+	// 登记提交责任后复验准入，避免停机已经开始仍新增未被观察的发送。
 	if !e.started.Load() {
 		e.inflight.Add(-1)
+		e.observeLegacyRejection(0, "admission_closed")
 		return
 	}
 	slot := e.slotOf(key)
-	// #1 防黑洞:该 slot 的 worker 已死则拒收 + 告警(不静默吞同 key 资金任务)。
 	if !e.alive[slot].Load() {
-		slog.Error("Executor partition dead; rejecting submit (avoid black hole)", "slot", slot)
+		// 先归还未被受理的提交责任，日志输出不能延迟停机的在途计数归零。
 		e.inflight.Add(-1)
+		e.observeLegacyRejection(1, "partition_unavailable")
 		return
 	}
-	// 此刻 Shutdown 必在等 inflight 清零(它已观测到我们的 +1)→ 通道仍有消费者,
-	// send 不会落进无人消费的通道。
-	// 注:Go 没有 Rust「Sender 全部 drop → send 返回 Err」那种即时失败信号——我们用
-	// alive 标记来等价表达「接收端是否还活着」,所以这里 send 前已先查 alive。
 	e.chans[slot] <- task
-	// 出闸。
 	e.inflight.Add(-1)
 }
 
-// Shutdown 优雅停机(不丢任务)。返回时:所有已准入任务跑完、所有 worker 已退出
-//
-//	(或超时后放弃等待 —— 见下方「Go 无法强杀 goroutine」)。幂等。
-//
-// ctx 可用于在 stopTimeout 之外再加一道取消(ctx 取消则提前放弃 join)。
-//
-// 步骤 & soundness(与 Rust 版一致):
-//  1. started = false(关闸,拒新)。swap 旧值实现幂等。
-//  2. 等 inflight 清零。为什么不丢任务 —— 经典 double-check(seq-cst 提供 StoreLoad
-//     顺序):producer 若在「+1 后的二次检查」读到 started=false → 自己 -1 退出,
-//     没 send,无损失;若二次检查读到 started=true(发生在本步关闸之前)→ 它一定
-//     send 成功,且它的 +1 对本步 inflight 读可见(seq-cst 全序),故本步会等它 -1
-//     → 不会在它 send 途中就放行。两种情形都不存在「send 落进无人消费通道」窗口。
-//  3. close(shutdownCh) 广播停机。此刻 inflight=0 ⇒ 无在途 send ⇒ 通道内容已全就位。
-//  4. worker 收到信号后把残余完全排空(无 in-flight hole),再退出。
-//  5. join 所有 worker:在 stopTimeout 上界内 → 返回即「真的都跑完、都退出了」。
-//
-// ★ Go 无法强杀 goroutine 的处置(与 Rust 唯一的语义缺口):
-//
-//	Rust 在 join 超时后会 abort_handle().abort() 真正取消卡死的 worker。Go 没有
-//	抢占式杀 goroutine 的能力,超时后只能放弃等待(WaitGroup 不可中断,故用
-//	done channel + select 实现「等到 / 超时放弃」),打 error 告警,留 orphan
-//	goroutine。这与 Java「超时后留 orphan + error 返回」一致。
+// Shutdown 业务作用：关闭兼容入口准入，通知 worker 排空队列并有限等待退出。
+// 参数说明：
+// - ctx：worker 等待阶段的取消与期限，不覆盖此前固定的提交者等待阶段。
+// 返回：无返回值；重复调用直接返回，超时仍可能有正文或提交者存活，应使用 Runner 获得可重复观察合同。
 func (e *Executor) Shutdown(ctx context.Context) {
-	// 幂等:已关过就直接返回(swap 返回旧值;旧值已是 false 说明别人在关/关过了)。
+	// 撤销准入先于任何等待和日志，慢输出不能重新开放任务受理。
 	if !e.started.Swap(false) {
 		return
 	}
-	// 2. 等在途 producer 清零(bounded,防卡死)。
-	e.awaitInflightDrained()
-	// 3. 通知 worker drain 残余并退出(close 广播;Once 保证只关一次)。
-	e.shutdownOnce.Do(func() { close(e.shutdownCh) })
-
-	// 5. join 所有 worker,封顶 stopTimeout。
-	//    用 done channel 把不可中断的 wg.Wait() 变成可 select 的事件;超时 / ctx 取消
-	//    则放弃等待直接返回(留 orphan goroutine —— Go 无法强杀,见函数级注释)。
-	done := make(chan struct{})
+	producersDrained := e.awaitInflightDrained()
+	e.shutdownOnce.Do(func() {
+		close(e.shutdownCh)
+	})
 	go func() {
 		e.wg.Wait()
-		close(done)
+		// worker 退出不证明超时的提交者已返回，也不能把失效分区的残留说成已执行。
+		e.logger.Info("executor workers exited",
+			"operation", "workers_complete",
+			"state_sequence", 3,
+			"inflight", e.inflight.Load(),
+			"dead_partitions", e.deadPartitions.Load(),
+			"closed_suppressed", e.rejections[0].Snapshot().Suppressed,
+			"unavailable_suppressed", e.rejections[1].Snapshot().Suppressed,
+		)
+		close(e.done)
 	}()
-	timer := time.NewTimer(e.stopTimeout)
+	// 停止广播已发布，后续日志阻塞也不阻止 worker 观察关闭信号。
+	e.logger.Info("executor admission closed", "operation", "admission_stop", "state_sequence", 2, "inflight", e.inflight.Load())
+	if !producersDrained {
+		e.logger.Error("executor producers remain after shutdown deadline", "operation", "producer_drain", "reason", "deadline_exceeded", "inflight", e.inflight.Load())
+	}
+	timeout := time.Duration(e.stopTimeout.Load())
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case <-done:
-		slog.Info("Executor shutdown complete")
+	case <-e.done:
+		return
 	case <-timer.C:
-		slog.Error("Executor worker join timeout; abandoning — 残余在途任务可能未 drain 完(Go 无法强杀 goroutine,留 orphan)",
-			"stopTimeout", e.stopTimeout)
+		e.logger.Warn("executor shutdown wait expired", "operation", "shutdown_wait", "reason", "deadline_exceeded", "timeout_ms", timeout.Milliseconds())
 	case <-ctx.Done():
-		slog.Error("Executor shutdown ctx canceled; abandoning join — 留 orphan goroutine", "err", ctx.Err())
+		reason := "canceled"
+		if ctx.Err() == context.DeadlineExceeded {
+			reason = "deadline_exceeded"
+		}
+		e.logger.Warn("executor shutdown wait expired", "operation", "shutdown_wait", "reason", reason)
 	}
 }
 
-// awaitInflightDrained 等 inflight 归零;bounded 2s 防卡死(在途窗口仅
-// 「+1→send→-1」纳秒级,正常瞬间清零)。与 Rust 用 sleep 退避一致。
-func (e *Executor) awaitInflightDrained() {
+// awaitInflightDrained 业务作用：在发布停止广播前有限等待已进入的提交者退出发送。
+// 参数说明: 无。
+// 返回：true 表示观察到在途计数归零；false 表示仍有未完成的提交责任。
+func (e *Executor) awaitInflightDrained() bool {
 	deadline := time.Now().Add(awaitInflightTimeout)
 	for e.inflight.Load() > 0 {
 		if time.Now().After(deadline) {
-			slog.Error("Executor awaitInflightDrained timeout (2s); producers still in-flight; their tasks may be lost",
-				"inflight", e.inflight.Load())
-			return
+			return false
 		}
-		// 让出执行权 + 极短退避;不空转烧核(对齐 Rust tokio sleep 50us)。
 		time.Sleep(50 * time.Microsecond)
 	}
+	return true
 }
 
-// IsHealthy 是否健康:仍在运行 且 无死亡 partition(对标 isHealthy)。
-// 任一 partition worker 异常死亡后返回 false,监控/oncall 据此决策。
+// IsHealthy 业务作用：判断执行器是否仍允许提交且所有分区均未报告失效。
+// 参数说明: 无。
+// 返回：当前健康观察值，不授予后续任务受理或执行保证。
 func (e *Executor) IsHealthy() bool {
 	return e.started.Load() && e.deadPartitions.Load() == 0
 }
 
-// DeadPartitions 已死亡 partition 数(0 = 全部健康),对标 deadPartitionCount。
+// DeadPartitions 业务作用：暴露失去 worker 的分区数量，供宿主判断执行能力下降。
+// 参数说明: 无。
+// 返回：累计失效分区数；同一分区只计一次。
 func (e *Executor) DeadPartitions() int64 {
 	return e.deadPartitions.Load()
 }
 
-// Partitions partition 总数(恒为 2 的幂)。
+// Partitions 业务作用：提供本执行域冻结的分区数。
+// 参数说明: 无。
+// 返回：构造时确定的二次幂分区数量。
 func (e *Executor) Partitions() int {
 	return int(e.mask) + 1
 }
 
-// IsStarted 是否仍在运行(未 Shutdown)。
+// IsStarted 业务作用：观察兼容入口是否尚未停止新提交。
+// 参数说明: 无。
+// 返回：准入标记；true 不代表所有分区均健康。
 func (e *Executor) IsStarted() bool {
 	return e.started.Load()
 }
 
-// markDead 把某 slot 标记为死亡(true→false 仅记一次,避免重复计数),并告警。
-// 「仅记一次」用 CompareAndSwap 实现(对齐 Rust alive[slot].swap(false) 的旧值判断)。
+// markDead 业务作用：撤销失效分区的后续受理资格并记录尚未执行的队列规模。
+// 参数说明：
+// - slot：异常退出 worker 对应的固定分区。
+// 返回：无返回值；状态变化先于 ERROR 日志，不宣称队列已被执行或补偿。
 func (e *Executor) markDead(slot int) {
 	if e.alive[slot].CompareAndSwap(true, false) {
 		e.deadPartitions.Add(1)
-		slog.Error("Executor partition worker gone — marked dead, further same-key submits will be rejected", "slot", slot)
+		e.logger.Error("executor partition worker exited unexpectedly", "operation", "worker_exit", "reason", "worker_exited", "partition", slot, "queued", len(e.chans[slot]), "inflight", e.inflight.Load())
 	}
 }
 
-// slotOf 路由:hash(key) → spread → 位与掩码取槽。
-//
-// 为什么用 hash/fnv 而不是 maphash:slotOf 必须对同一 key 永远返回同一 slot(同 key
-// 串行的前提)。Go 的 maphash 每个进程随机 seed,同一 key 跨 Hash 实例不稳定,会破坏
-// 「同 key 总落同 slot」。fnv 是确定性 hash,无随机 seed,稳定可复现。
-//
-// spread/mask 逻辑原样照搬 Rust:spread(h) = (h ^ h>>16) & 0x7fffffff,slot = spread & mask。
-// (Java HashMap 同款扰动:把高位混入低位,避免低位 mask 时高位信息丢失导致分布不均。)
+// observeLegacyRejection 业务作用：对固定拒绝原因限频，避免停止后的重复调用淹没诊断。
+// 参数说明：
+// - index：关闭或分区失效的固定类别下标。
+// - reason：有限稳定原因，不接收调用方的业务内容。
+// 返回：无返回值；保留重复抑制计数，不建立历史 key 表。
+func (e *Executor) observeLegacyRejection(index int, reason string) {
+	if decision := e.rejections[index].Failure(); decision.Emit {
+		e.logger.Warn("executor submission rejected", "operation", "submit", "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+	}
+}
+
+// slotOf 业务作用：保持同一执行域内相同 key 的固定路由，确保同分区串行。
+// 参数说明：
+// - key：未经规范化的本地身份。
+// 返回：固定分区下标，不作为跨语言持久路由协议。
 func (e *Executor) slotOf(key string) int {
-	// 内联 FNV-1a 64位哈希算法，消除 hash/fnv 结构体实例化和 []byte(key) 动态类型转换开销
 	var val uint64 = 14695981039346656037
 	for i := 0; i < len(key); i++ {
 		val ^= uint64(key[i])
@@ -247,45 +232,31 @@ func (e *Executor) slotOf(key string) int {
 	return int(spread(val) & e.mask)
 }
 
-// worker partition worker goroutine:顺序消费保证同 key 串行;收到关停信号后
-// 【drain 残余】再退出。
-//
-// worker 死亡检测(对标 Rust DeathGuard via Drop):函数顶部 defer 检查 clean 标志。
-//   - 正常退出(收到 shutdown / channel 关闭后 break)→ clean=true,defer 不判死。
-//   - 异常退出(loop 本体发生非任务级 panic)→ defer recover + markDead(slot)。
-//     注:单笔【任务】的 panic 由 runJob 内部就地 recover 隔离,不会冒泡到这里,
-//     故任务 panic 不会被误判为 worker 死亡。
+// worker 业务作用：串行消费分区任务，停止时排空已可见队列，异常退出时撤销分区资格。
+// 参数说明：
+// - slot：当前 worker 独占消费的分区。
+// 返回：正文和终态诊断结束后归还 worker 责任；不保证超时提交者随后发送的任务被消费。
 func (e *Executor) worker(slot int) {
 	clean := false
 	defer func() {
-		e.wg.Done()
+		defer e.wg.Done()
 		if !clean {
-			// loop 本体异常(非任务级 panic)→ worker 死亡。recover 防止 panic 继续
-			// 炸掉整个进程,并标记该 partition 死亡(仅记一次)。
 			_ = recover()
 			e.markDead(slot)
-			slog.Error("Executor worker died abnormally — marked dead to avoid black hole", "slot", slot)
 		} else {
-			slog.Debug("Executor worker stopped", "slot", slot)
+			e.logger.Debug("executor worker stopped", "operation", "worker_stop", "partition", slot)
 		}
 	}()
-
 	ch := e.chans[slot]
 	for {
-		// biased 优先级(对齐 Rust select! { biased; shutdown 优先 }):
-		// 先用非阻塞 select 探一下 shutdown;命中则 drain 残余并退出。Go 的 select
-		// 在多分支就绪时是随机选,所以要单独先查一次 shutdown 才能保证「优先关停」。
+		// 优先观察停止广播，避免新一轮随机选择延迟已开始的排干。
 		select {
 		case <-e.shutdownCh:
-			// 关停时 inflight 已清零(Shutdown 先等清零再 close)→ 无在途 send →
-			// 把 channel 残余完全排空,不丢任何已准入任务,再退出。
 			e.drain(slot, ch)
 			clean = true
 			return
 		default:
 		}
-
-		// 阻塞等下一个任务 或 关停信号。
 		select {
 		case <-e.shutdownCh:
 			e.drain(slot, ch)
@@ -297,7 +268,11 @@ func (e *Executor) worker(slot int) {
 	}
 }
 
-// drain 把 channel 里已就位的残余任务全部跑完(非阻塞,取空即止)。
+// drain 业务作用：串行处理停止时已可见的排队任务，不再等待新提交。
+// 参数说明：
+// - slot：用于失败事件关联的固定分区。
+// - ch：当前 worker 独占消费的队列。
+// 返回：队列暂时为空后返回，不把它作为外部提交者全部退出的证明。
 func (e *Executor) drain(slot int, ch chan func()) {
 	for {
 		select {
@@ -309,29 +284,23 @@ func (e *Executor) drain(slot int, ch chan func()) {
 	}
 }
 
-// runJob 执行单个任务,带 panic 隔离。
-//
-// 为什么用 defer/recover 同步包裹、而【不】再起 goroutine:
-//
-//	同 key 串行要求 worker 顺序读 channel 并【同步等每笔跑完】才读下一笔。若把任务
-//	丢进新 goroutine,worker 会立刻去读下一笔,破坏串行序。Rust 的 spawn(job).await
-//	是「隔离崩溃但仍同步等完成」,在 Go 里对应的是「同步调用 + defer/recover 兜住
-//	panic」——既隔离了崩溃(单笔 panic 不杀 worker、不冒泡判死),又保住了串行序。
+// runJob 业务作用：在当前 worker 中同步执行正文并隔离单次 panic，维持分区顺序。
+// 参数说明：
+// - slot：当前固定分区。
+// - task：需要顺序完成的业务正文。
+// 返回：正文正常返回或 panic 被分类记录；Goexit 由 worker 的失效路径处理。
 func (e *Executor) runJob(slot int, task func()) {
 	defer func() {
-		if r := recover(); r != nil {
-			// 单笔任务 panic:就地隔离,不杀 worker、不影响后续同 key 任务。
-			slog.Error("Executor job panicked (isolated)", "slot", slot, "panic", r)
+		if recover() != nil {
+			e.logger.Error("executor task panicked", "operation", "task_complete", "reason", "task_panicked", "partition", slot)
 		}
 	}()
 	task()
 }
 
-// ════════════════════════════════════════════════════════════════════════════
-// 工具
-// ════════════════════════════════════════════════════════════════════════════
-
-// defaultPartitions 默认 partition 数:2 × CPU(后续 WithPartitions 会向上取 2 的幂)。
+// defaultPartitions 业务作用：根据可用 CPU 提供默认 worker 数量。
+// 参数说明: 无。
+// 返回：至少两个 worker 的期望数量，最终二次幂取整由构造入口完成。
 func defaultPartitions() int {
 	n := runtime.NumCPU()
 	if n < 1 {
@@ -340,7 +309,10 @@ func defaultPartitions() int {
 	return n * 2
 }
 
-// nextPow2 向上取整到不小于 n 的最小 2 的幂(n>=1)。对齐 Rust next_power_of_two。
+// nextPow2 业务作用：使固定路由掩码对应完整的二次幂分区范围。
+// 参数说明：
+// - n：正的、可表示为有效分区规模的期望数量。
+// 返回：不小于 n 的最小二次幂，调用方负责限制资源规模。
 func nextPow2(n int) int {
 	p := 1
 	for p < n {
@@ -349,8 +321,10 @@ func nextPow2(n int) int {
 	return p
 }
 
-// spread Java HashMap / Rust 同款扰动:把高 16 位混入低位,再清掉符号位。
-// 原样照搬 Rust:((h ^ (h >> 16)) & 0x7fff_ffff)。
+// spread 业务作用：在按掩码选分区前混合 hash 的高低位。
+// 参数说明：
+// - h：原始路由 hash。
+// 返回：混合后的非负三十一位路由值。
 func spread(h uint64) uint32 {
 	return uint32((h ^ (h >> 16)) & 0x7fff_ffff)
 }

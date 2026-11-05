@@ -33,6 +33,10 @@ Runner 通过 `nalog.For("napart")` 记录启动、关闭准入与真实排干�
 
 不提供持久任务、任务窃取、跨进程唯一执行、任务类型目录和动态分区迁移。延迟与周期触发由外部 [Scheduler](../nasched/README.md) 负责。业务回调不能派生无人接管的 goroutine 并把本次返回当作全部副作用完成。
 
-旧 `Executor` 保留固定分区接口，没有 Runner 的受理凭据与同等关闭合同。新应用应显式选择入口。
+旧 `Executor` 保留固定分区接口，每分区缓冲 64 个任务。`Submit` 没有受理回执，队列满时可能阻塞，channel 外的提交者没有总容量限制；分区健康检查与发送之间也可能失去 worker。新应用应显式选择入口。
+
+`Executor.Shutdown(ctx)` 先停止准入，最多等待提交者两秒，再通知 worker 排空当前可见队列；`ctx` 与 `WithStopTimeout` 仅控制此后的 worker 等待。重复 Shutdown 直接返回，等待超时不强制终止正文或提交者。分区已失效或提交者超过等待期限时，不能保证所有发送的任务均被执行。
+
+Executor 同样通过 `nalog.For("napart")` 输出事件，以 `runtime=executor`、进程内 `owner_id`、`operation` 关联。启动、等待配置、关闭准入与 worker 实际退出为 INFO；关闭或失效分区拒绝按两个固定类别限频，等待耗尽为 WARN；任务 panic、worker 异常退出和提交者未按期退出为 ERROR，不输出 key 或 panic 正文。`workers_complete` 只证明 worker 已退出，包含失效分区、尚存提交者和抑制计数，不能推导队列全部成功或滞留提交者已结束。保护状态先于日志变化，生命周期 `state_sequence` 表示逻辑顺序；同步输出也可能延长调用返回。
 
 [完整运行示例](../docs/quickstart.md) · [受管资源](../napp/README.md)

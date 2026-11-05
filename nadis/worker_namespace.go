@@ -88,7 +88,8 @@ return next
 //
 // 返回: 与共享账本逐字比较的配置串；非法身份、键、位宽或范围在 I/O 前拒绝。
 func (n WorkerIDNamespace) identity(config SnowflakeConfig) (string, error) {
-	if n.Incarnation == "" || len(n.Incarnation) > 128 || !utf8.ValidString(n.Incarnation) || config.Key == "" || len(config.Key) > 4096 || !utf8.ValidString(config.Key) {
+	if n.Incarnation == "" || len(n.Incarnation) > 128 || !utf8.ValidString(n.Incarnation) ||
+		config.Key == "" || len(config.Key) > 4096 || !utf8.ValidString(config.Key) {
 		return "", ErrWorkerNamespaceConfig
 	}
 	if err := checkBits(config.WorkerIDBits, config.SeqBits); err != nil {
@@ -109,6 +110,7 @@ func (n WorkerIDNamespace) identity(config SnowflakeConfig) (string, error) {
 // 返回: 新账本确认创建时为 nil；已有账本拒绝；响应不明保留 Unknown，不能删除后重建。
 // 管理方必须用账本外的历史证据确认整个 ID 空间未使用；Redis 键缺失不是初始化证明。
 func (n WorkerIDNamespace) Initialize(ctx context.Context, client *redis.Client, config SnowflakeConfig) error {
+	// 此处只防止覆盖现有账本；丢失历史后的键缺失不能替代管理方的首次使用证明。
 	value, err := n.execute(ctx, client, config, initializeWorkerNamespace)
 	if err != nil {
 		return err
@@ -145,7 +147,12 @@ func (n WorkerIDNamespace) Allocate(ctx context.Context, client *redis.Client, c
 //   - script: 固定初始化或领取脚本。
 //
 // 返回: 完整整数响应或分类错误；进入 Eval 后的非服务器错误保守归为 Unknown。
-func (n WorkerIDNamespace) execute(ctx context.Context, client *redis.Client, config SnowflakeConfig, script string) (int64, error) {
+func (n WorkerIDNamespace) execute(
+	ctx context.Context,
+	client *redis.Client,
+	config SnowflakeConfig,
+	script string,
+) (int64, error) {
 	identity, err := n.identity(config)
 	if err == nil {
 		err = workerNamespaceClient(ctx, client)
@@ -157,7 +164,10 @@ func (n WorkerIDNamespace) execute(ctx context.Context, client *redis.Client, co
 		}
 	}
 	// 运行领取只进入匹配校验与永久递增脚本；缺失账本绝不转入管理初始化。
-	value, err := client.Eval(ctx, script, []string{config.Key + ":non-reusing-workers"}, n.Incarnation, identity, n.FirstWorkerID, n.LastWorkerID).Int64()
+	value, err := client.Eval(
+		ctx, script, []string{config.Key + ":non-reusing-workers"},
+		n.Incarnation, identity, n.FirstWorkerID, n.LastWorkerID,
+	).Int64()
 	if err != nil {
 		outcome := WorkerUnknown
 		var serverError redis.Error
@@ -192,7 +202,8 @@ func workerNamespaceClient(ctx context.Context, client *redis.Client) error {
 		return ErrWorkerNamespaceClient
 	}
 	options := client.Options()
-	if options.MaxRetries != 0 || !options.ContextTimeoutEnabled || options.DialTimeout <= 0 || options.ReadTimeout <= 0 || options.WriteTimeout <= 0 || options.PoolTimeout <= 0 {
+	if options.MaxRetries != 0 || !options.ContextTimeoutEnabled || options.DialTimeout <= 0 ||
+		options.ReadTimeout <= 0 || options.WriteTimeout <= 0 || options.PoolTimeout <= 0 {
 		return ErrWorkerNamespaceClient
 	}
 	return nil

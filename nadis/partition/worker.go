@@ -7,39 +7,46 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// worker.go —— 串行 worker 循环 + PEL 收编(XAUTOCLAIM)+ RetryBackoff 精确重投。
-// 对照 Rust runtime/worker.rs(worker_loop/process_batch/ack_with_retry/recover_pel)
-// 与 runtime/retry.rs(retry_redeliver)。这三段都是「业务/重投在 worker 或后台协程跑、
-// 终态经 eventCh 回灌 coordinator(单 goroutine 独占写 slots)」的编排。
-//
-// 无 Drop:Go 无 RAII,permit 的归还必须 **显式 defer release()**;goroutine 不强杀,
-// 全靠 ctx 取消 + 等其自行退出(workerDone/recoveryDone 关闭信号)。
-
 // ackRetry ACK 重试次数(对照 Rust ACK_RETRY)。XACK/fenced-ack 幂等,可安全重试。
 const ackRetry = 3
 
 // ── 1. workerLoop ───────────────────────────────────────────────────────────
 
-// workerLoop 同 key 串行 worker(对照 Rust worker_loop)。
+// workerLoop 业务作用: 串行推进一个分区的批次，并以真实退出信号结束该 worker 的执行责任。
+// 参数说明:
+//   - ctx: 当前分区任期的取消信号。
+//   - p: 本 worker 的物理分区。
+//   - holder: 分布式锁持有者身份。
+//   - stamp: 当前任期的 fencing 凭据；兼容模式可为空。
+//   - workCh: coordinator 独占投递的批次入口，取消前必须停止向该入口投递。
+//   - workerDone: 在已进入的业务退出且剩余 mailbox 额度归还后关闭。
 //
-// 职责:从 workCh(容量 1,串行性由此保证)收 workBatch,逐批经 processBatch 做
-// decode→handler→fenced ACK,把终态(Acked/Failed/LostOwnership)经 eventCh 回灌
-// coordinator。permit 随 batch 移交,处理完(无论成败)在 processBatch 内 defer 归还。
-//
-// 退出条件:ctx 取消(停机/让出/失锁)或 workCh 关闭。退出前 close(workerDone),
-// 让 coordinator 的 drainAndExit/onReleaseExcess 能在 deadline 内等到本 worker 真正停。
-//
-// panic 隔离:processBatch 内 defer recover()——handler panic 不能杀死本 goroutine,
-// 否则 WorkFinished 永不发出 → 分区永卡 InFlight 且 permit 泄漏。
+// 返回: 取消或入口关闭后退出；已完成批次通过事件返回 coordinator。
 func (c *PollCoordinator) workerLoop(ctx context.Context, p uint32, holder string, stamp *fencingStamp, workCh chan workBatch, workerDone chan struct{}) {
 	// 退出即关闭 done:coordinator 据此在 drain/让出时等 worker 退出(不强杀)。
 	defer close(workerDone)
+	defer func() {
+		// 取消与接收同时就绪时可能留下尚未执行的批次；只归还额度，消息继续留在 PEL。
+		for {
+			select {
+			case batch, ok := <-workCh:
+				if !ok {
+					return
+				}
+				if batch.releasePermit != nil {
+					batch.releasePermit()
+				}
+			default:
+				return
+			}
+		}
+	}()
 	lockFull := c.lockKeyFull(p)
 	for {
 		select {
 		case <-ctx.Done():
 			// 取消(停机/让出/失锁):退出。在途批次若正卡在 select 接收前,消息留 PEL,
-			// 由新 owner 的 recovery 收编(§2.6 取消按失败语义)。
+			// 由新 owner 的 recovery 收编。
 			return
 		case batch, ok := <-workCh:
 			if !ok {
@@ -54,7 +61,13 @@ func (c *PollCoordinator) workerLoop(ctx context.Context, p uint32, holder strin
 			// 终态回灌 coordinator。兜底用本 worker 自己的 ctx（drainAndExit/让出/失锁时取消）而非 bgCtx：
 			// 停机阶段② drain 期间 coordinator 仍读 eventCh 等 WorkFinished，worker 必须能送达终态
 			// （若兜底 bgCtx.Done，则阶段① bgCancel 后 worker 即便跑完批次也送不出 → drain 空等到 deadline）。
-			ev := event{kind: evWorkFinished, p: p, generation: batch.generation, outcome: outcome, ids: ids}
+			ev := event{
+				kind:       evWorkFinished,
+				p:          p,
+				generation: batch.generation,
+				outcome:    outcome,
+				ids:        ids,
+			}
 			select {
 			case c.eventCh <- ev:
 			case <-ctx.Done():
@@ -64,8 +77,16 @@ func (c *PollCoordinator) workerLoop(ctx context.Context, p uint32, holder strin
 	}
 }
 
-// processBatch 单批处理全流程(对照 Rust process_batch + worker_loop 的 panic 捕获)。
-// 返回 (终态, 失败/留 PEL 的 ID 列表)。permit 在本函数 defer 归还(无 Drop 的关键)。
+// processBatch 业务作用: 在持锁资格下解码、分桶执行和确认消息，批次额度保持到真实业务退出。
+// 参数说明:
+//   - ctx: 当前分区任期的取消信号。
+//   - p: 消息所属物理分区。
+//   - lockFull: 持有证明对应的完整 Redis 锁键。
+//   - holder: 当前锁持有者身份。
+//   - stamp: 原子 ACK 所需的任期凭据。
+//   - batch: 已取得额度的一批消息，额度由本函数归还。
+//
+// 返回: 批次终态及仍需业务重投的消息 ID；失去所有权时不发起 ACK。
 func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, holder string, stamp *fencingStamp, batch workBatch) (outcome workOutcomeKind, failedIDs []string) {
 	// permit 兜底归还:无论成功/失败/panic,本批占用的全局预算都必须还回(对应 Rust 的 batch drop)。
 	if batch.releasePermit != nil {
@@ -85,7 +106,11 @@ func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, 
 		}
 	}()
 
-	// ── fencing 检查 #1:业务调用前(V1 双检查;Unknown 也不执行,保守当失败重投)──
+	// 已撤销的任期不能因 mailbox 接收竞争再次进入业务，也不能发起 Redis 写入。
+	if ctx.Err() != nil {
+		return outcomeLostOwnership, nil
+	}
+	// 业务执行前需要正面的持有证明；证据缺失时保留 PEL，不能猜测仍持锁。
 	switch holdsStatus(ctx, c.client, lockFull, holder) {
 	case holdHeld:
 	case holdLost:
@@ -113,7 +138,10 @@ func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, 
 			failed = append(failed, r.id) // 坏信封单独进重投。
 			continue
 		}
-		hk := handlerKey{topic: env.Topic, event: env.Event}
+		hk := handlerKey{
+			topic: env.Topic,
+			event: env.Event,
+		}
 		idx := -1
 		for i := range buckets {
 			if buckets[i].key == hk {
@@ -121,11 +149,17 @@ func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, 
 				break
 			}
 		}
-		item := HandlerItem{ID: r.id, Data: env.Data}
+		item := HandlerItem{
+			ID:   r.id,
+			Data: env.Data,
+		}
 		if idx >= 0 {
 			buckets[idx].items = append(buckets[idx].items, item)
 		} else {
-			buckets = append(buckets, bucket{key: hk, items: []HandlerItem{item}})
+			buckets = append(buckets, bucket{
+				key:   hk,
+				items: []HandlerItem{item},
+			})
 		}
 	}
 
@@ -133,6 +167,10 @@ func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, 
 	//   handler 返回失败 ID 子集;超时 → 整桶进 failed(留 PEL);未知 event → 告警 ACK 丢弃。
 	timeout := time.Duration(c.cfg.HandlerTimeoutMs) * time.Millisecond
 	for _, b := range buckets {
+		// 前一桶可能在取消后才退出；该任期不得继续开放下一桶的业务准入。
+		if ctx.Err() != nil {
+			return outcomeLostOwnership, nil
+		}
 		bucketIDs := make([]string, 0, len(b.items))
 		for _, it := range b.items {
 			bucketIDs = append(bucketIDs, it.ID)
@@ -143,35 +181,7 @@ func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, 
 			ackIDs = append(ackIDs, bucketIDs...)
 			continue
 		}
-		// handler 强制 timeout(契约:超时按失败留 PEL)。在独立 goroutine 跑,主路径 select 超时。
-		// 【timeout<=0 视为不限时】：cfg.HandlerTimeoutMs 未配(0)时若用 WithTimeout(ctx,0) 会得到
-		// 立即过期的 ctx → handler 随机被判超时失败。故 <=0 时不加超时,直接用父 ctx。
-		var hctx context.Context
-		var hcancel context.CancelFunc
-		if timeout > 0 {
-			hctx, hcancel = context.WithTimeout(ctx, timeout)
-		} else {
-			hctx, hcancel = context.WithCancel(ctx)
-		}
-		resCh := make(chan []string, 1)
-		go func(items []HandlerItem) {
-			// handler 自身 panic 也兜底成「整桶失败」(双保险:外层 recover 已兜,但 goroutine 内 panic
-			// 不会被外层 recover 捕获,故此处单独兜)。
-			defer func() {
-				if rec := recover(); rec != nil {
-					resCh <- bucketIDs
-				}
-			}()
-			resCh <- h(hctx, items)
-		}(b.items)
-		var bucketFailed []string
-		select {
-		case bf := <-resCh:
-			bucketFailed = bf
-		case <-hctx.Done():
-			bucketFailed = bucketIDs // 超时/取消:整桶留 PEL 重投。
-		}
-		hcancel()
+		bucketFailed := invokeHandler(ctx, timeout, h, b.items)
 		// 把桶内 ID 分流到 ack / failed(failed 子集只影响相关 ID)。
 		failSet := make(map[string]bool, len(bucketFailed))
 		for _, id := range bucketFailed {
@@ -222,10 +232,16 @@ const (
 	ackFailed                  // 重试耗尽未确认。
 )
 
-// ackWithRetry 对一组 ID 做 ACK(按 profile 分流;XACK 幂等可重试)。对照 Rust ack_with_retry。
+// ackWithRetry 业务作用: 按兼容 profile 有限重试幂等 ACK，不重放业务回调。
+// 参数说明:
+//   - ctx: 本次确认的取消信号。
+//   - p: 消息所在物理分区。
+//   - stamp: RustV2 原子确认所需的任期凭据。
+//   - holder: 锁持有者身份。
+//   - lockFull: 完整锁键。
+//   - ids: 已具备确认资格的消息 ID。
 //
-//	V2(有 stamp):走 fencedAck —— 单 Lua 原子校验 holder+fence 三元组+任期 counter 后 XACK;
-//	V1(无 stamp):holds 双检查已在调用链上方做过,此处裸 XACK(与 Java 同协议)。
+// 返回: 确认完成、明确失权或尝试耗尽后仍未确认；后者不证明 ACK 未执行。
 func (c *PollCoordinator) ackWithRetry(ctx context.Context, p uint32, stamp *fencingStamp, holder, lockFull string, ids []string) ackResult {
 	stream := c.layout.Stream(p)
 	group := c.layout.Group()
@@ -261,7 +277,12 @@ func (c *PollCoordinator) ackWithRetry(ctx context.Context, p uint32, stamp *fen
 
 // ── 2. recoverPEL ────────────────────────────────────────────────────────────
 
-// recoverPEL 新 owner 接管恢复(对照 Rust recover_pel/scan_pel_once)。
+// recoverPEL 业务作用: 新 owner 接管时完整收编 PEL，扫描异常期间保持恢复状态。
+// 参数说明:
+//   - ctx: 当前恢复任务的取消信号。
+//   - p: 待接管的物理分区。
+//
+// 返回: 完整扫描获得的待处理 ID；取消时返回空列表，由调用方保留取消语义。
 //
 // 职责:XAUTOCLAIM min-idle=0 JUSTID 游标分页,把本分区 stream 的 PEL 待处理消息认领回本
 // consumer——旧 owner 已被分区锁 + fencing 排除,min-idle=0 可立即收编。返回认领到的 claimed
@@ -288,7 +309,13 @@ func (c *PollCoordinator) recoverPEL(ctx context.Context, p uint32) []string {
 	}
 }
 
-// scanPELOnce 一次完整 PEL 收编扫描:XAUTOCLAIM min-idle=0 JUSTID 游标分页直到游标归 0。
+// scanPELOnce 业务作用: 以 XAUTOCLAIM JUSTID 收编一轮 PEL，不增加消息投递次数。
+// 参数说明:
+//   - ctx: 扫描取消信号。
+//   - p: 待收编的物理分区。
+//
+// 返回: 已收编的消息 ID；协议、传输或游标停滞返回错误，取消时可返回部分 ID。
+// 一次完整扫描以游标归零为界，调用方不得把取消后的部分扫描解释为恢复完成。
 // 返回收编到的 claimed ID(deleted/tombstone ID 仅由 go-redis 内部计数,不进重投)。
 // 传输/协议/游标停滞异常一律上抛由外层退避重试(不猜成空)。
 func (c *PollCoordinator) scanPELOnce(ctx context.Context, p uint32) ([]string, error) {
@@ -337,17 +364,24 @@ func (c *PollCoordinator) scanPELOnce(ctx context.Context, p uint32) ([]string, 
 
 // ── 3. retryRedeliver ────────────────────────────────────────────────────────
 
-// retryRedeliver RetryBackoff 到期的 PEL 精确重投 + 毒消息处置(对照 Rust retry_redeliver)。
+// retryRedeliver 业务作用: 在已取得额度后推进 PEL 精确重投与逐条毒消息处置。
+// 参数说明:
+//   - ctx: coordinator 的取消信号。
+//   - slots: coordinator 独占管理的分区状态。
+//   - p: 本次推进的物理分区。
+//   - release: 本次批次额度的归还函数，派发成功后由 worker 接管。
+//
+// 返回: 无返回值；推进分区状态，保留未确认意图，归还或移交本次额度。
 //
 // 职责:走 retryop 协议(ensurePending 落盘意图 → 逐 ID 二次实测 PEL count 判毒 → 毒子集 handlePoison、
 // retryable 子集 execute CAS 重投 → finish 删 marker),取回 payload 组成重投批次重新派发 InFlight。
 //
-// 毒消息判定(逐 ID,绝不批次连坐;对照 retry.rs 注释 R5/R7):
+// 毒消息判定逐 ID 执行，不扩大到同批其它消息:
 //   - 二次实测 actualCount(不信 marker desired:损坏 desired 会绕过 CAS 五规则直接 Drop 正常消息);
 //   - effective = max(slot.retryAttempt, 实测 count),`effective > MaxRedeliver && attempt > 0` 判毒;
 //   - **接管首轮守门**:attempt==0(本 owner 刚接管,本地还没重投过)不单凭上一个 owner 的 PEL count
 //     判毒——旧节点 GC/网络会把正常消息 delivery count 抬高;先本地投递一次(attempt→1),下轮才判;
-//   - CORRUPT:实测 count < desired-1 = marker 损坏 → 整分区 30s 冻结(不 Drop/不处置,等修复)。
+//   - CORRUPT:实测 count < desired-1 = marker 损坏 → 整分区 30s 冻结，不自动丢弃。
 //   - 读 count 失败:保守当 retryable(下轮再判,绝不据残缺信息 Drop)。
 //
 // release 兜底(无 Drop 的关键):release() 归还本次占用的 budget permit,**所有出口都必须调用**——
@@ -415,7 +449,7 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 			floor = it.Desired - 1
 		}
 		if count < floor {
-			// marker desired 远大于实测 count+1 = 损坏:不处置(留 PEL),整分区冻结等修复。
+			// marker desired 远大于实测 count+1，证据不一致时保留 PEL 并冻结分区。
 			corrupt++
 			continue
 		}
@@ -491,7 +525,10 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 	for _, oc := range outcomes {
 		switch oc.kind {
 		case retryClaimed, retryHave:
-			records = append(records, record{id: oc.id, body: oc.payload})
+			records = append(records, record{
+				id:   oc.id,
+				body: oc.payload,
+			})
 		case retryResolved:
 			resolvedIDs = append(resolvedIDs, oc.id)
 		case retryOwnershipChanged:
@@ -525,12 +562,16 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 	// ── 重投批次进 InFlight(permit 随 batch 移交 worker;mailbox 容量 1)──
 	s.generation++
 	s.state = stateInFlight
-	batch := workBatch{generation: s.generation, records: records, releasePermit: release}
+	batch := workBatch{
+		generation:    s.generation,
+		records:       records,
+		releasePermit: release,
+	}
 	select {
 	case s.workCh <- batch:
 		handedOff = true // permit 已随 batch 移交,defer 不再归还(由 worker processBatch 归还)。
 	default:
-		// mailbox 满/关闭 = 状态机 bug:消息已进 PEL → 转 RetryBackoff 找回(permit 由 defer 归还)。
+		// mailbox 未接受批次时消息仍在 PEL，保留重投责任并由 defer 归还额度。
 		retryIDs := make([]string, 0, len(records))
 		for _, r := range records {
 			retryIDs = append(retryIDs, r.id)
@@ -541,7 +582,12 @@ func (c *PollCoordinator) retryRedeliver(ctx context.Context, slots map[uint32]*
 	}
 }
 
-// retryFence 构造 retry-op CAS 的 owner-fenced 凭据(对照 Rust retry.rs 内联的 FenceArgs 构造)。
+// retryFence 业务作用: 将当前任期持有证明绑定到精确重投 CAS。
+// 参数说明:
+//   - s: 当前持有分区的状态及锁凭据。
+//   - p: 需要推进的物理分区。
+//
+// 返回: 当前 owner 的 CAS 凭据；兼容模式不携带 fencing 字段。
 // 无 fenceMeta(JavaV1)→ fenceKey 空、round/nonce/counter 为零值(Lua 按 has_fence=0 跳过 fence 校验)。
 func (c *PollCoordinator) retryFence(s *claimSlot, p uint32) *retryFenceArgs {
 	fenceKeyStr, round, nonce := c.fenceFields()
@@ -559,7 +605,14 @@ func (c *PollCoordinator) retryFence(s *claimSlot, p uint32) *retryFenceArgs {
 	}
 }
 
-// fencedAckBestEffort 对一组 ID 做 best-effort fenced ACK(墓碑清理用;V2 走 fenced Lua,V1 裸 XACK)。
+// fencedAckBestEffort 业务作用: 在持有资格内清理墓碑或已经解决消息的 PEL 残留。
+// 参数说明:
+//   - ctx: 本次清理的取消信号。
+//   - s: 当前分区状态及持有证明。
+//   - p: 物理分区。
+//   - ids: 已确定不需要业务重投的消息 ID。
+//
+// 返回: 无返回值；确认失败时保留远端残留供后续扫描处理，不重新执行业务。
 // ACK 不在 PEL 的 ID 是 no-op,故对「墓碑残留」与「已出 PEL」两种情况都安全。
 func (c *PollCoordinator) fencedAckBestEffort(ctx context.Context, s *claimSlot, p uint32, ids []string) {
 	if len(ids) == 0 {

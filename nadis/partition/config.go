@@ -74,7 +74,7 @@ type PartitionCfg struct {
 	MinIdleMs uint64
 	// DrainTimeoutMs 停机 drain 绝对超时（默认 5000）。
 	DrainTimeoutMs uint64
-	// HandlerTimeoutMs 单桶 handler 强制超时（默认 30000）。
+	// HandlerTimeoutMs 单桶 handler 协作期限（默认 30000）；到期取消 context，真实退出后才释放额度。
 	HandlerTimeoutMs uint64
 	// MaxRedeliver 毒消息重投上限（默认 5）。
 	MaxRedeliver uint32

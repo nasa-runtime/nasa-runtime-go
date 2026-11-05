@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 )
 
-// types.go —— 事件信封 / 批记录 / handler 形态（对照 Rust mod.rs §三/§四）。
-
 // Envelope stream 消息体（写入 entry 的 data field；对照 Java PooledEvtData / Rust Envelope）。
 // **标准 JSON**——任意语言写出的 {topic,event,data,passthrough} 与本结构逐字段互通。
 // 反序列化容忍 null / 缺省（topic/event 缺省或 null → ""；data 缺省或 null → null；
@@ -18,8 +16,11 @@ type Envelope struct {
 	Passthrough json.RawMessage `json:"passthrough,omitempty"`
 }
 
-// decodeEnvelope 解析信封，把 topic/event 的显式 null 归一成 ""（Go 的 json 对 string 字段
-// 遇到 null 会报错，故用中间结构 + 指针容忍 null）。对照 Rust de_null_as_default。
+// decodeEnvelope 业务作用: 读取跨语言 Stream 信封，并统一缺失和 null 字段的默认值。
+// 参数说明:
+//   - body: Redis Stream data 字段的 JSON 正文。
+//
+// 返回: 成功返回信封；字段类型或 JSON 无效时返回解码错误，不发布部分解析结果。
 func decodeEnvelope(body []byte) (Envelope, error) {
 	var tmp struct {
 		Topic       *string         `json:"topic"`
@@ -30,7 +31,10 @@ func decodeEnvelope(body []byte) (Envelope, error) {
 	if err := json.Unmarshal(body, &tmp); err != nil {
 		return Envelope{}, errCodec("信封解码失败: %v", err)
 	}
-	e := Envelope{Data: tmp.Data, Passthrough: tmp.Passthrough}
+	e := Envelope{
+		Data:        tmp.Data,
+		Passthrough: tmp.Passthrough,
+	}
 	if tmp.Topic != nil {
 		e.Topic = *tmp.Topic
 	}
@@ -53,9 +57,13 @@ type record struct {
 	body []byte
 }
 
-// Handler 业务处置回调（对照 Rust ErasedHandler / register 的注册闭包）。
-// 输入：一批 (entry_id, data JSON 原文)；返回**失败的 entry_id 子集**（空 = 全部成功）。
-// 坏 data / 处理失败 / panic 只让相关 ID 进重投，不连坐整批（panic 由 worker 外层 recover 兜底）。
+// Handler 业务作用: 处理同一 topic/event 的消息桶，返回失败 ID 子集，空表示整桶成功。
+// 参数说明:
+//   - ctx: 单桶执行期限和分区任期取消信号，回调必须协作收尾。
+//   - items: 消息 ID 与 JSON 正文，回调不得保留或并发修改，也不得派生未等待的副作用任务。
+//
+// 返回: 有效失败子集留 PEL 重投；panic、Goexit、超时、取消或返回非输入 ID 时整桶失败。
+// 执行期限不强杀 goroutine，实际退出前仍持有批次额度，同分区后续业务不得进入。
 type Handler func(ctx context.Context, items []HandlerItem) []string
 
 // HandlerItem 交给 handler 的单条消息。

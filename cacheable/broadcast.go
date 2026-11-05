@@ -175,8 +175,11 @@ func invalidateGlobalLocal(ctx context.Context, message InvalidationMessage) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	l1RemoveAny(message.Scene, message.Key)
-	return nil
+	owner := currentCache()
+	if owner == nil {
+		return nil
+	}
+	return owner.ApplyInvalidation(ctx, message)
 }
 
 // TryPublish 业务作用：经本实例准入提交广播，旧句柄不能借用新实例的发布权。

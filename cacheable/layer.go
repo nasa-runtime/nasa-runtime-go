@@ -61,13 +61,15 @@ type CacheLayer struct {
 }
 
 type cacheLayerBackend struct {
-	client         redis.Cmdable
-	config         CacheLayerConfig
-	hits           atomic.Uint64
-	readFailures   atomic.Uint64
-	loads          atomic.Uint64
-	writeSuccesses atomic.Uint64
-	writeFailures  atomic.Uint64
+	// runtimeAssigned 在执行 owner 锁下写入，防止同一 L2 被多个两层实例分别关闭。
+	runtimeAssigned bool
+	client          redis.Cmdable
+	config          CacheLayerConfig
+	hits            atomic.Uint64
+	readFailures    atomic.Uint64
+	loads           atomic.Uint64
+	writeSuccesses  atomic.Uint64
+	writeFailures   atomic.Uint64
 }
 
 // DefaultCacheLayerConfig 业务作用：为扁平 L2 提供有限的执行、交付和存活默认值。

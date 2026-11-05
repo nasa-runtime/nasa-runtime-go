@@ -82,6 +82,8 @@ handler 明确选择目标存储。例如将 `local.Invalidate` 传入构造器�
 
 独立 `LocalCache` owner 与全局 L1 是不同存储，当前全局接收端不会自动修改 LocalScene。多个 scene 共用同一个 L2 key 时，只通知一个 scene 不会清除其它别名；业务应避免这种别名或显式列出需要失效的全部身份。
 
+全局接收适配冻结调用时的缓存实例，通过其本地操作门禁删除；关闭中的实例会拒绝新操作，不借用后来安装的缓存。宿主先等待 `CloseBroadcast` 成功，再调用 `CloseCache`，最后关闭缓存借用的 Redis。广播槽位和缓存槽位各自排干，任一不存在都不能证明另一方已经退出。
+
 普通失效不阻止此前已经执行的 loader 晚到回填。事务内不发布尚未提交的变更；`natx.AfterCommit` 可做非持久通知，可靠投递仍需持久意图和消费确认协议。
 
 [缓存入口](README.md) · [分组缓存](GROUPED_CACHE.md) · [纯本地缓存](LOCAL_CACHE.md)

@@ -15,13 +15,14 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 分区消费 | NewWithHandlers、PollCoordinator、SourceBudget | 冻结有限路由、拒绝空计划；共享最坏记录/正文/确认预留，历史工作真实退出才归还；锁释放后关闭宿主客户端 |
 | Redis L2 缓存 | TryNewCacheLayer、CacheLayer | 读取/回源/写入/删除共享有限执行，等待取消独立；真实排干后才关闭宿主 Redis |
 | 两层缓存实例 | NewCacheRuntime、RegisterCacheScene | 固定类型与刷新策略，L1 退出不能代替仍在执行的 L2；先关闭订阅，再等待整个实例 |
+| 全局两层缓存 | StartCacheRuntime、Init、CloseCache | Init 成功移交 L2 关闭权；两层真实排干后释放槽位，旧句柄不影响新实例 |
 | 分组缓存 | NewManagedGroupedCache | 启动 field TTL 探测、执行/等待容量；StopAdmission 后 Wait，最后撤下借用依赖 |
 | 纯本地缓存 | NewLocalCache、RegisterLocalScene | 固定类型/TTL，共享场景/存储/调用/回源预算；等待 loader、编码、解码与底层存储真实关闭 |
 | 失效发布 | NewInvalidationPublisher | 队列与发送共同计数量/字节；停止后处理原票据，Wait 成功才撤下客户端 |
 | 失效订阅 | NewInvalidationSubscriber | 派生专用客户端及原始 socket，首次确认与当前证据；先排干接收/心跳/回调，再关闭 handler 依赖 |
 | 全局广播 | StartBroadcast、CloseBroadcast | 准备失败回收后重试，持续排干后才释放槽位和自有客户端；旧句柄不影响新实例 |
 | HTTP/长连接 | naweb、naws | 手工监听、准入、排干和依赖关闭，不自动纳入 Gate |
-| 全局缓存/隔离/日志/文件 | 各自入口 | 分别核对生命周期；不从 napp 推导未实现的保证 |
+| 隔离/日志/文件 | 各自入口 | 分别核对生命周期；不从 napp 推导未实现的保证 |
 
 ## 准备与资源借用
 
@@ -35,7 +36,7 @@ Handle.Use 同步期间保留引用，组件先排干真实任务、再撤销新
 
 组件使用不同计量单位：批次数、任务数、字节数、连接数不能互相替代。当前没有覆盖全部组件的统一来源级记录/字节预算。
 
-CacheLayer 与 ManagedGroupedCache 的读取 context 仅控制本次等待，共享读取与回源使用 owner 的固定期限；等待者离开不释放实际执行容量。单值上限不限制 Redis 接收峰值和调用方保留的副本。基础 GroupedCache 和全局 L1 仍需宿主另外管理生命周期；广播有独立 owner。详见 [L2 合同](../cacheable/LAYER.md)、[分组缓存](../cacheable/GROUPED_CACHE.md)与[广播](../cacheable/BROADCAST.md)。
+CacheLayer 与 ManagedGroupedCache 的读取 context 仅控制本次等待，共享读取与回源使用 owner 的固定期限；等待者离开不释放实际执行容量。单值上限不限制 Redis 接收峰值和调用方保留的副本。全局缓存通过 CloseCache 排干两层，广播另有 owner；基础 GroupedCache 仍需宿主管理使用者。详见 [L2 合同](../cacheable/LAYER.md)、[两层实例](../cacheable/RUNTIME.md)、[分组缓存](../cacheable/GROUPED_CACHE.md)与[广播](../cacheable/BROADCAST.md)。
 
 ## 配置和健康
 

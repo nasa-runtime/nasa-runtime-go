@@ -12,6 +12,8 @@ import (
 
 var ErrCacheRuntimeConfig = errors.New("cache runtime configuration invalid")
 
+var ErrCacheLayerAssigned = errors.New("cache layer already assigned to a runtime")
+
 // CacheRuntimeConfig 分别约束本地存储与远端共享加载，两层预算不互相替代。
 type CacheRuntimeConfig struct {
 	Local LocalCacheConfig
@@ -30,6 +32,7 @@ type cacheRuntimeState struct {
 	stopped atomic.Bool
 	drained atomic.Bool
 	done    chan struct{}
+	onDrain func(*cacheRuntimeState)
 }
 
 // CacheRuntimeSnapshot 分别观察两层责任，只有 Drained 证明整个实例已退出。
@@ -67,10 +70,42 @@ func NewCacheRuntime(client redis.Cmdable, config CacheRuntimeConfig) (*CacheRun
 	if err != nil {
 		return nil, err
 	}
-	local, err := NewLocalCache(config.Local)
+	runtime, err := newCacheRuntimeFromLayer(layer, config.Local)
 	if err != nil {
 		// 本地层未建立就不能交付半个实例；L2 尚未受理工作，回收它的独立生命周期。
 		_ = layer.Close(context.Background())
+		return nil, err
+	}
+	return runtime, nil
+}
+
+// newCacheRuntimeFromLayer 业务作用：把尚未移交的 L2 与本地缓存组合为唯一关闭责任。
+// 参数说明：
+// - layer：构造成功的独立 L2；成功后调用方不能再独立关闭或移交它。
+// - config：新建本地层的容量合同。
+// 返回：成功取得两层所有权；失败恢复 L2 的可移交状态，由调用方保留原责任。
+func newCacheRuntimeFromLayer(layer *CacheLayer, config LocalCacheConfig) (*CacheRuntime, error) {
+	if layer == nil || layer.owner == nil || layer.backend == nil {
+		return nil, ErrCacheRuntimeConfig
+	}
+	state := layer.owner.state
+	state.mu.Lock()
+	if state.closed {
+		state.mu.Unlock()
+		return nil, ErrCacheLayerClosed
+	}
+	if layer.backend.runtimeAssigned {
+		state.mu.Unlock()
+		return nil, ErrCacheLayerAssigned
+	}
+	layer.backend.runtimeAssigned = true
+	state.mu.Unlock()
+	local, err := NewLocalCache(config)
+	if err != nil {
+		// 本地层未交付，解除移交标记，使仍拥有 L2 的调用方可以调整配置后重新构造。
+		state.mu.Lock()
+		layer.backend.runtimeAssigned = false
+		state.mu.Unlock()
 		return nil, err
 	}
 	return &CacheRuntime{
@@ -201,6 +236,10 @@ func (s *cacheRuntimeState) drain() {
 	// L1 等待取消可早于 L2 loader 退出，必须另等 L2，不能把上层关闭作为完整排干证明。
 	_ = s.layer.Wait(context.Background())
 	s.drained.Store(true)
+	if s.onDrain != nil {
+		// 先解除本实例的全局槽位，再发布完成，成功 Wait 后可以直接装配下一实例。
+		s.onDrain(s)
+	}
 	close(s.done)
 }
 

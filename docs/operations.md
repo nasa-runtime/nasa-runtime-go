@@ -17,6 +17,7 @@
 | `GlobalBroadcastSnapshot()` | Preparing/Ready/Stopped/Drained 区分装配、当前订阅和真实排干；无实例不表示全局 L1 已关闭 |
 | `CacheLayer.Snapshot()` | 区分实际执行、等待者、命中、回源与写入失败；写入失败不证明远端未改变 |
 | `CacheRuntime.Snapshot()` | Local 与 L2 分开观察，只有整体 Drained 证明两层真实责任都已结束 |
+| `GlobalCacheSnapshot()` | 槽位覆盖运行和排干；CloseCache 超时继续保留，不能用新 Init 覆盖旧工作 |
 | `ClaimedPartitions()` | 当前持有集合；空集合不能证明历史责任退出 |
 | 长连接报告 | 入队/丢弃/集群发布状态，不等于远端业务 ACK |
 

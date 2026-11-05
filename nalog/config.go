@@ -367,6 +367,7 @@ const (
 
 // ResolvedLogConfig 是已经解析默认值的独立结果，不得修改其中的编译格式。
 type ResolvedLogConfig struct {
+	filter *levelFilter
 	// Format 冻结的事件编码模式。
 	Format Format
 	// Level 最终级别表达式。
@@ -544,8 +545,9 @@ func (c *LogConfig) Resolve(ctx *LogContext) (*ResolvedLogConfig, error) {
 	if c == nil || ctx == nil {
 		return nil, ErrLogConfig
 	}
-	if _, ok := parseLevel(c.BootstrapLevel()); !ok {
-		return nil, ErrInvalidLevel
+	filter, err := compileFilter(c.BootstrapLevel())
+	if err != nil {
+		return nil, err
 	}
 	format, err := resolveFormat(c.Format)
 	if err != nil {
@@ -567,6 +569,7 @@ func (c *LogConfig) Resolve(ctx *LogContext) (*ResolvedLogConfig, error) {
 		return nil, err
 	}
 	return &ResolvedLogConfig{
+		filter:     filter,
 		Format:     format,
 		Level:      c.BootstrapLevel(),
 		File:       file,
@@ -603,15 +606,16 @@ func TryBootstrap(cfg *LogConfig) (*LogManager, error) {
 	if err != nil {
 		return nil, err
 	}
-	level, ok := parseLevel(cfg.BootstrapLevel())
-	if !ok {
-		return nil, ErrInvalidLevel
+	filter, err := compileFilter(cfg.BootstrapLevel())
+	if err != nil {
+		return nil, err
 	}
 	InitWithDefault(cfg.BootstrapLevel())
 	outputs.Lock()
 	outputs.current.pattern = pattern
 	outputs.current.format = format
-	outputs.current.level = level.slogLevel()
+	outputs.current.level = filter.root.slogLevel()
+	outputs.current.filter = filter
 	outputs.Unlock()
 	return &LogManager{state: &logManagerState{}}, nil
 }

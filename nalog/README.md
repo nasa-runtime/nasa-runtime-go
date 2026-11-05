@@ -14,6 +14,14 @@
 
 异步写入和滚动会使用进程与磁盘资源，宿主为日志目录设置访问权限、磁盘预算和归档备份策略。不要将 token、连接串、业务 payload 或原始 panic 自动写入日志；日志属性也应脱敏。
 
+## 组件入口与级别
+
+组件使用 `nalog.For("napart")` 建立 logger，再调用其 Info、Warn、Error 或带 context 的方法。该入口直接使用 nalog 的共享输出配置、稳定 `component` 属性和 logger 来源，不依赖其它代码对 slog 默认 logger 的替换；For 不打开文件、不取得关闭责任。名称应为固定组件或模块标识，非法名称在构造时拒绝，禁止用用户 ID 等动态值创建来源类别。With/WithGroup 继续保留字段作用域与真实调用行号。
+
+`log.level` 支持全局级别和 `target=level` 覆盖，例如 `info,napart=debug,napart.worker=error`。目标按最长字符串前缀匹配，相同目标最后一次定义生效；没有全局指令时未匹配来源关闭。只写目标名或 `target=` 表示该目标启用 TRACE；名称和数字 `off/0`、`error/1`、`warn/2`、`info/3`、`debug/4`、`trace/5` 对应同一阈值。OFF 对自定义高数值级别也保持关闭。
+
+For 创建的 logger 使用指定组件名匹配；直接使用全局 slog 时按实际调用包匹配，例如 `nasa/napart`。应用配置的空 level 默认 INFO；显式 `TrySetLevel("")` 则关闭全部来源。`TrySetLevel` 完整验证后替换规则，非法配置保留原规则。Go 没有 Rust span 的动态字段过滤模型，包含 span/字段条件的指令明确返回 `ErrUnsupportedFilter`，不会部分生效。表达式上限为 16 KiB、128 段，每个目标名最多 256 字节；不按实际来源建立无界匹配缓存。
+
 ## 文本与 JSON
 
 `log.format` 仅接受 `nasa` 或 `json`，缺省为 `nasa`。文本模式沿用 nasa-runtime-rust 的默认 pattern：毫秒时间、五字符级别、线程占位、logger 与行号、消息。Go 没有可依赖的线程名称，`%thread` 为 `unnamed`；logger 默认来自真实调用包，行号来自事件调用点。

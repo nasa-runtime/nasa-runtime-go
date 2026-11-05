@@ -33,26 +33,6 @@ func defaultCompiledPattern() *CompiledLogPattern {
 	return defaultPatternVal
 }
 
-// currentPattern 业务作用：取得当前文本格式或内置默认格式。
-// 参数说明: 无。
-// 返回：可供并发渲染的只读格式。
-func currentPattern() *CompiledLogPattern {
-	if p := outputSnapshot().pattern; p != nil {
-		return p
-	}
-	return defaultCompiledPattern()
-}
-
-// setLogPattern 业务作用：在输出裁决锁内更新文本格式，保证单条事件不混用格式。
-// 参数说明：
-// - p：已编译的只读格式；nil 恢复内置默认。
-// 返回：后续事件采用新格式，已经受理的文件正文保持不变。
-func setLogPattern(p *CompiledLogPattern) {
-	outputs.Lock()
-	outputs.current.pattern = p
-	outputs.Unlock()
-}
-
 // 文件策略默认值与 nasa-runtime-rust/nalog 保持一致。
 const (
 	defaultMaxFileSize    int64 = 500 * 1024 * 1024       // maxFileSize=500MB
@@ -182,7 +162,11 @@ type patternHandler struct {
 // - level：候选事件级别。
 // 返回：当前配置是否接收；Handle 在实际投递前再次裁决，避免热更新穿透过滤。
 func (h *patternHandler) Enabled(ctx context.Context, level slog.Level) bool {
-	return level >= outputSnapshot().level
+	state := outputSnapshot()
+	if state.filter == nil || h.loggerName != "" {
+		return state.accepts(h.loggerName, level)
+	}
+	return state.filter.minimum != LevelOff && level >= state.filter.minimum.slogLevel()
 }
 
 // Handle 业务作用：用同一份配置渲染控制台与文件正文，并在撤销准入前完成多目标投递。
@@ -237,7 +221,7 @@ func (h *patternHandler) route(rc renderCtx, message string, fields []byte, leve
 	outputs.RLock()
 	defer outputs.RUnlock()
 	state := outputs.current
-	if level < state.level {
+	if !state.accepts(rc.logger, level) {
 		return nil, nil
 	}
 	pattern := state.pattern
@@ -310,12 +294,13 @@ func Init() {
 // 返回：无返回值；首次调用设置全局 slog，后续调用保持原实例。
 func InitWithDefault(defaultFilter string) {
 	initOnce.Do(func() {
-		level, ok := parseLevel(defaultFilter)
-		if !ok {
-			level = LevelInfo
+		filter, err := compileFilter(defaultFilter)
+		if err != nil {
+			filter, _ = compileFilter("info")
 		}
 		outputs.Lock()
-		outputs.current.level = level.slogLevel()
+		outputs.current.level = filter.root.slogLevel()
+		outputs.current.filter = filter
 		outputs.Unlock()
 		slog.SetDefault(slog.New(&patternHandler{consoleColor: isTerminal(os.Stdout)}))
 	})
@@ -326,13 +311,25 @@ func InitWithDefault(defaultFilter string) {
 // - level：级别表达式。
 // 返回：无返回值；非法值保留旧配置并通过独立诊断报告。
 func SetLevel(level string) {
-	if lv, ok := parseLevel(level); ok {
-		outputs.Lock()
-		outputs.current.level = lv.slogLevel()
-		outputs.Unlock()
-	} else {
-		fmt.Fprintln(os.Stderr, "[log] invalid level configuration")
+	if err := TrySetLevel(level); err != nil {
+		fmt.Fprintln(os.Stderr, "[log] invalid or unsupported level configuration")
 	}
+}
+
+// TrySetLevel 业务作用：完整验证过滤表达式后原子替换运行规则。
+// 参数说明：
+// - expression：全局级别与目标前缀覆盖，最长匹配优先，相同目标最后一次定义生效。
+// 返回：生效时为 nil；非法或不支持的表达式保留原规则，不输出表达式内容。
+func TrySetLevel(expression string) error {
+	filter, err := compileFilter(expression)
+	if err != nil {
+		return err
+	}
+	outputs.Lock()
+	outputs.current.level = filter.root.slogLevel()
+	outputs.current.filter = filter
+	outputs.Unlock()
+	return nil
 }
 
 // LogOpenError 接入文件日志的运行期打开错误（对照 Rust LogOpenError）。
@@ -437,8 +434,7 @@ func prepareFileLogging(cfg *FileLogConfig) (*Guard, error) {
 // - cfg：已发布的文件配置。
 // 返回：无返回值；事件沿新配置输出，不包含业务正文或连接凭据。
 func emitFileLoggingEnabled(cfg *FileLogConfig) {
-	slog.Info("file logging enabled",
-		"component", "nalog",
+	For("nalog").Info("file logging enabled",
 		"operation", "apply",
 		"split_error_file", cfg.SplitErrorFile,
 		"max_file_size", cfg.MaxFileSize,

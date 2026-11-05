@@ -21,15 +21,6 @@ func runtimeCaller(pc uintptr) (string, int) {
 	return name, frame.Line
 }
 
-// runtimeCallerLine 业务作用：取得日志事件的源码行号。
-// 参数说明：
-// - pc：事件保留的调用点程序计数器。
-// 返回：真实源码行号，未知位置为零。
-func runtimeCallerLine(pc uintptr) int {
-	_, line := runtimeCaller(pc)
-	return line
-}
-
 // isTerminal 业务作用：按真实终端能力决定控制台颜色，避免把字符设备误认为交互终端。
 // 参数说明：
 // - f：控制台输出句柄，nil 或已关闭时不启用颜色。

@@ -14,6 +14,7 @@ var ErrLogBusy = errors.New("log configuration transition in progress")
 type logOutput struct {
 	pattern *CompiledLogPattern
 	level   slog.Level
+	filter  *levelFilter
 	color   bool
 	format  Format
 	guard   *Guard
@@ -70,8 +71,8 @@ func replaceOutput(file *FileLogConfig, resolved *ResolvedLogConfig) (*Guard, er
 	if resolved != nil {
 		outputs.current.pattern = resolved.Pattern
 		outputs.current.format = resolved.Format
-		level, _ := parseLevel(resolved.Level)
-		outputs.current.level = level.slogLevel()
+		outputs.current.filter = resolved.filter
+		outputs.current.level = resolved.filter.root.slogLevel()
 	}
 	outputs.current.guard = candidate
 	outputs.current.color = file != nil && file.Color

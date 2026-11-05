@@ -1,6 +1,6 @@
 # naml
 
-`naml` 在固定环境快照和有限预算内求值内存配置树，提供严格 JSON/YAML 文档解码、有界 Reader 读取、有序文档合并、环境覆盖、完整候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于宿主提供配置后，在构造组件之前处理 `${ENV:default}` 和 `${application.name}`。
+`naml` 在固定环境快照和有限预算内求值内存配置树，提供严格 JSON/YAML 文档解码、有界 Reader 读取、有序文档合并、环境覆盖、字段类型提示、完整或选择性候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于宿主提供配置后，在构造组件之前处理 `${ENV:default}` 和 `${application.name}`。
 
 ## 使用
 
@@ -199,7 +199,7 @@ SourceLoader 不打开文件、不取得关闭权、不展开 imports 或 profil
 
 `RestrictFallback()` 生成共享不可变值的新环境快照，参数是允许查询的确切名称。空名单禁止全部查询；原样候选未获授权时立即返回 Denied，即使它不存在，也不能绕过权限尝试规范化名称或默认值。配置树命中不查询环境。白名单和环境各自最多4096项、2MiB名称与值字节；重复名称拒绝。环境名称须为 UTF-8，非法编码的值只在实际查询时拒绝；进程捕获时非法名称在计入预算后忽略。
 
-`DisableEnvironment` 禁止环境回退，`DisablePlaceholders` 保持全部字符串原样，`PreserveUnresolved` 只保留语法合法但没有值和默认值的引用。它们在创建求值器时固定，不由业务配置自行提高权限。
+`DisableEnvironment` 禁止环境回退，`DisablePlaceholders` 跳过所有表达式解析，`PreserveUnresolved` 只保留语法合法但没有值和默认值的引用。显式类型提示仍适用。它们在创建求值器时固定，不由业务配置自行提高权限。
 
 ## 环境覆盖
 
@@ -259,9 +259,44 @@ values := selected.Values()
 
 每次最多 `MaxSelectionPaths`（4096）个声明和 `MaxSelectionPathBytes`（2MiB）原始路径字节。重复或规范化后相同的路径仍按声明顺序求值、消耗 Visits 和相应展开预算，最终映射保留一个键。输入和求值沿用 Resolver 的固定 Limits，不是为每个请求重新分配一份预算。
 
-`Selection.Report()` 的 Nodes/TextBytes/PathBytes 描述完整输入，其余字段只计实际求值。`Dependencies()`、`EnvironmentAccesses()` 包含请求及其传递依赖实际发生的访问，不包含未采用分支；它们的名称可能敏感。结果与依赖返回独立容器，默认格式化及 slog 仅显示规模。
+`Selection.Report()` 的 Nodes/TextBytes/PathBytes 描述完整输入，HintNodes/HintTextBytes/HintPathBytes 描述 JSON 提示的额外成本，其余字段只计实际求值。`Dependencies()`、`EnvironmentAccesses()` 包含请求及其传递依赖实际发生的访问，不包含未采用分支；它们的名称可能敏感。结果与依赖返回独立容器，默认格式化及 slog 仅显示规模。
 
 选择结果不代表整份配置已完成求值、绑定或业务校验，不能直接当作应用的完整发布候选。选择性完成/拒绝/恢复事件与全树求值分别记录；部分字段成功不会清除全树失败观察。取消、异常退出及同步日志阻塞仍由当前调用承担实际责任。
+
+## 字段类型提示
+
+宿主通过 `Options.Hints` 明确声明类型和表达式策略，不按字段名猜测密码、端口或其它业务类型：
+
+```go
+resolver, err := naml.NewResolver(environment, naml.Options{
+    Hints: map[string]naml.ValueHint{
+        "server.port": naml.ScalarHint,
+        "password":    naml.StringHint,
+        "template":    naml.LiteralHint,
+        "options":     naml.JSONHint,
+    },
+})
+```
+
+| 提示 | 行为 |
+| --- | --- |
+| StringHint | 求值后必须是字符串；布尔、数字、null 和容器返回 Binding，不隐式格式化 |
+| ScalarHint | 字符串仅在是完整合法的 JSON 布尔或原生范围内数字时转换；其它文本原样保留 |
+| JSONHint | 将求值后的字符串解析为一个严格 JSON 值，非法内容直接拒绝；原生非字符串不变 |
+| LiteralHint | 跳过对应子树的表达式语法检查和执行，原生类型不变 |
+| ResolveHint | 覆盖父提示，使用通常求值；不额外转换类型 |
+
+路径采用相同字段/数组语法，空路径表示根，最长结构化父路径优先。一个提示同时作用于匹配的原节点及其后代，因此给整个映射设置 StringHint 也会拒绝映射本身。更具体的提示完全替代父提示。ResolveHint 不能覆盖全局 DisablePlaceholders，也不能撤销 `ResolveOverlaid` / `ResolveSelectedOverlaid` 的环境字面量保护；显式 ScalarHint 或 JSONHint 可以转换受保护环境文本的类型，但不会执行其中的表达式。
+
+ScalarHint 仅接受 JSON 的空白和数字语法。`"001234"`、`"TRUE"`、`"null"`、JSON 引号文本、容器文本及超出 int64/uint64 或有限 float64 范围的数字文本仍是原字符串，不因转换丢失精度或产生非有限数值。`"-0"` 保留浮点负零。原生数字并不会因 StringHint 变成字符串。
+
+JSONHint 允许 null、布尔、数字、字符串、数组或映射；沿用严格 JSON 的唯一键、UTF-8、surrogate、字段名及数值范围要求。只允许一个完整值，不接受 BOM 或通过逗号追加字段。生成的值不会再次执行表达式，也不会递归应用提示；生成子字段不加入原输入的路径索引。后续请求或引用仍只寻址原输入节点。原始文本经提示变成容器或 null 后也不能被占位符引用为标量。
+
+提示映射在 NewResolver 时复制并规范化；最多 MaxHintPaths（4096）项、MaxHintPathBytes（2MiB）原始路径字节。非法提示、路径和编码拒绝，`a[0]` 与 `a[00]` 等重复身份拒绝。声明不要求字段已经存在；选择性求值只应用实际访问节点的提示，未请求字段的提示不会触发类型校验。
+
+JSONHint 每次解析都从实际目标深度和路径开始，先扣除本轮已使用的 Nodes/TextBytes/PathBytes。原输入和全部新解析值累计计费，转换不会退还原字符串成本，也不会为每个字段重置额度。Report 保留输入计数，额外成本分别在 HintNodes、HintTextBytes、HintPathBytes 中提供；二者之和受对应 Limits 约束。生成容器不缓存，重复请求重新解析并计费；已缓存标量不重复解析。原文仍受 StringBytes 与 ExpandedBytes 限制，解析期间检查取消，不交付部分候选。
+
+提示不等于业务类型绑定：ScalarHint 不验证端口范围，StringHint 不验证业务格式；宿主仍须在应用配置前完成业务校验。
 
 ## 容量与失败
 
@@ -270,10 +305,10 @@ values := selected.Values()
 | 限额 | 默认值 | 计费范围 |
 | --- | --- | --- |
 | Depth | 64 | 树深度、表达式嵌套和依赖求值栈 |
-| Nodes | 100000 | 输入树全部节点 |
+| Nodes | 100000 | 输入树与 JSON 字段提示新增节点的累计数量 |
 | StringBytes | 1MiB | 单个字符串、数字输入文本和展开后的文本 |
-| TextBytes | 32MiB | 输入键、字符串、json.Number 原始文本和其它规范化标量文本 |
-| PathBytes | 32MiB | 输入节点的规范化路径累计字节 |
+| TextBytes | 32MiB | 输入及 JSON 字段提示的键、字符串、原始数字文本和其它标量文本 |
+| PathBytes | 32MiB | 输入及 JSON 字段提示的规范化节点路径累计字节 |
 | ExpandedBytes | 16MiB | 实际展开文本，缓存再次命中也计费 |
 | Visits | 200000 | 全部节点与引用访问，缓存命中也计费 |
 | Tokens | 100000 | 全树语法节点，包含未采用的默认分支 |
@@ -286,6 +321,6 @@ values := selected.Values()
 
 ## 范围
 
-本组件处理内存树、环境回退与结构覆盖、完整或选择性求值、宿主 Reader 读取、严格 JSON/YAML 文档解码及有序合并。来源文件打开与关闭、TOML 文档解码、imports、profile、字段类型提示、业务类型绑定、watch、密钥和资源热替换均由其它装配层承担，当前 API 不提供这些能力。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
+本组件处理内存树、环境回退与结构覆盖、字段类型提示、完整或选择性求值、宿主 Reader 读取、严格 JSON/YAML 文档解码及有序合并。来源文件打开与关闭、TOML 文档解码、imports、profile、业务类型绑定、watch、密钥和资源热替换均由其它装配层承担，当前 API 不提供这些能力。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
 
 表达式的查找、转义和标量合同采用严格模型。Go 的根映射限制、原生数值范围、错误类别及全树语法/路径预算独立定义，不能据组件名称推导其它语言的全部配置运行时已经可用。组件不自行初始化或关闭全局日志，也不持有运行时连接和应用发布权。

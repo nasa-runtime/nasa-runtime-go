@@ -67,13 +67,13 @@ func (e ConfigError) Path() string {
 type Limits struct {
 	// Depth 同时约束树、嵌套默认分支和依赖求值栈，最多256。
 	Depth int
-	// Nodes 是整棵输入树的节点数上限，容器本身也计费。
+	// Nodes 限制整棵输入树与 JSON 字段提示新解析的累计节点，容器本身也计费。
 	Nodes int
 	// StringBytes 限制单个值文本、原始数字文本与最终拼接文本。
 	StringBytes int
-	// TextBytes 限制全部输入键和值文本，json.Number 按原文计费。
+	// TextBytes 限制输入及 JSON 字段提示的累计键和值文本，json.Number 按原文计费。
 	TextBytes int
-	// PathBytes 限制全部规范化输入节点路径的累计字节。
+	// PathBytes 限制输入及 JSON 字段提示的累计规范化节点路径字节。
 	PathBytes int
 	// ExpandedBytes 对实际展开文本累计计费，包括再次命中的缓存文本。
 	ExpandedBytes int
@@ -103,12 +103,14 @@ func DefaultLimits() Limits {
 type Options struct {
 	// Limits 整体为零时使用默认，部分填写或非正值拒绝。
 	Limits Limits
-	// DisablePlaceholders 保持全部字符串原文，跳过表达式语法校验。
+	// DisablePlaceholders 跳过全部表达式语法校验；显式类型提示仍执行。
 	DisablePlaceholders bool
 	// DisableEnvironment 禁止配置引用未命中后的环境查询。
 	DisableEnvironment bool
 	// PreserveUnresolved 仅保留语法合法且没有可用值或默认值的引用。
 	PreserveUnresolved bool
+	// Hints 是受信字段类型与表达式策略；最长父路径优先，构造时复制冻结。
+	Hints map[string]ValueHint
 }
 
 // Report 是候选规模与实际求值消耗，不含配置正文或依赖名称。
@@ -121,14 +123,19 @@ type Report struct {
 	Tokens              int
 	Dependencies        int
 	EnvironmentAccesses int
+	// HintNodes、HintTextBytes、HintPathBytes 是 JSON 提示的额外成本，与对应输入成本共同受 Limits 约束。
+	HintNodes     int
+	HintTextBytes int
+	HintPathBytes int
 }
 
 // Resolver 固定环境与策略，可并发创建独立候选，使用后不可复制；它不持有文件、连接、监听或应用发布权。
 type Resolver struct {
 	environment *Environment
 	options     Options
+	hints       map[string]ValueHint
 	id          uint64
-	faults      [len(configErrorKinds) + 2]nalog.EventGate
+	faults      [len(configErrorKinds) + 3]nalog.EventGate
 	selections  [len(configErrorKinds) + 3]nalog.EventGate
 }
 
@@ -148,8 +155,8 @@ var configErrorKinds = [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, 
 // NewResolver 业务作用：在候选求值前冻结环境快照和受信资源限额。
 // 参数说明：
 // - environment：显式快照；nil 表示空环境，不自动访问进程环境。
-// - options：零值预算使用默认；自定义预算各项必须为正，深度最多256。
-// 返回：独立求值器；配置非法时固定错误且不生成候选。
+// - options：受信预算与字段提示；零值预算使用默认，自定义预算各项必须为正，深度最多256。
+// 返回：独立求值器；预算或字段提示非法、重复或超额时返回固定错误且不生成候选。
 func NewResolver(environment *Environment, options Options) (*Resolver, error) {
 	if !prepareLimits(&options.Limits) {
 		if decision := configFault.Failure(); decision.Emit {
@@ -157,9 +164,19 @@ func NewResolver(environment *Environment, options Options) (*Resolver, error) {
 		}
 		return nil, &ConfigError{kind: Invalid}
 	}
+	hints, err := freezeHints(options.Hints)
+	if err != nil {
+		if decision := configFault.Failure(); decision.Emit {
+			_, reason, level := classifyFailure(err)
+			configLogger.Log(context.Background(), level, "configuration resolver rejected", "operation", "resolver_config", "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		return nil, err
+	}
+	options.Hints = nil
 	resolver := &Resolver{
 		environment: environment,
 		options:     options,
+		hints:       hints,
 		id:          configSequence.Add(1),
 	}
 	if decision := configFault.Recovery(); decision.Emit {
@@ -300,6 +317,13 @@ func (r Resolution) LogValue() slog.Value {
 // - err：本次求值结果。
 // 返回：取消 INFO、期限和限额 WARN、其它错误 ERROR；事件均不持配置锁，不发布应用状态。
 func (r *Resolver) observe(result *Resolution, err error) {
+	// 异常退出没有候选，不能在 defer 中覆盖原有 panic 或把 Goexit 当作成功。
+	if result == nil && err == nil {
+		if decision := r.faults[len(configErrorKinds)+2].Failure(); decision.Emit {
+			configLogger.Error("configuration candidate interrupted", "owner_id", r.id, "operation", "resolve_reject", "reason", "abnormal_exit", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		return
+	}
 	if err == nil {
 		for index := range r.faults {
 			if decision := r.faults[index].Recovery(); decision.Emit {

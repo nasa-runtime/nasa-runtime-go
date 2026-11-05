@@ -238,6 +238,7 @@ func (e *evaluator) node(path string) (any, error) {
 	}
 	e.active[path] = true
 	defer delete(e.active, path)
+	var result any
 	switch current := e.nodes[path].(type) {
 	case map[string]any:
 		keys := make([]string, 0, len(current))
@@ -245,28 +246,28 @@ func (e *evaluator) node(path string) (any, error) {
 			keys = append(keys, key)
 		}
 		sort.Strings(keys)
-		result := make(map[string]any, len(current))
+		output := make(map[string]any, len(current))
 		for _, key := range keys {
 			value, err := e.node(fieldPath(path, key))
 			if err != nil {
 				return nil, err
 			}
-			result[key] = value
+			output[key] = value
 		}
-		return result, nil
+		result = output
 	case []any:
-		result := make([]any, len(current))
+		output := make([]any, len(current))
 		for index := range current {
 			value, err := e.node(path + "[" + strconv.Itoa(index) + "]")
 			if err != nil {
 				return nil, err
 			}
-			result[index] = value
+			output[index] = value
 		}
-		return result, nil
+		result = output
 	case string:
-		var result any
-		if e.resolver.options.DisablePlaceholders || e.literal(path) {
+		// 子路径提示只能覆盖父提示，不能撤销全局禁用或环境材料的字面量保护。
+		if e.resolver.options.DisablePlaceholders || e.literal(path) || e.resolver.hint(path) == LiteralHint {
 			if err := e.charge(len(current), path); err != nil {
 				return nil, err
 			}
@@ -282,12 +283,20 @@ func (e *evaluator) node(path string) (any, error) {
 				return nil, err
 			}
 		}
-		e.cache[path] = result
-		return result, nil
 	default:
-		e.cache[path] = current
-		return current, nil
+		result = current
 	}
+	result, err := e.applyHint(result, path)
+	if err != nil {
+		return nil, err
+	}
+	// JSON 提示可产生容器；不缓存可变容器，每次请求都重新构造并计入本轮预算。
+	switch result.(type) {
+	case map[string]any, []any:
+	default:
+		e.cache[path] = result
+	}
+	return result, nil
 }
 
 // literal 业务作用：按确切路径祖先保护环境输入，不能把覆盖值中的文本提升为表达式权限。
@@ -369,7 +378,19 @@ func (e *evaluator) reference(reference *referenceToken, path string) (any, erro
 			if recordAccess(e.dependencies, path, reference.path) {
 				e.report.Dependencies++
 			}
-			return e.node(reference.path)
+			resolved, err := e.node(reference.path)
+			if err != nil {
+				return nil, err
+			}
+			// 字段提示可能把原始文本转为 null 或容器，仍须守住标量引用边界。
+			switch resolved.(type) {
+			case nil, map[string]any, []any:
+				return nil, &ConfigError{
+					kind: Binding,
+					path: path,
+				}
+			}
+			return resolved, nil
 		}
 	}
 	if !e.resolver.options.DisableEnvironment {

@@ -258,7 +258,7 @@ func (s *Source) Close(ctx context.Context) error {
 	}
 }
 
-// InFlight 的业务作用：观察包含取池等待、业务、提交和自动回滚的真实外层事务责任。
+// InFlight 的业务作用：观察包含取池等待、业务、提交、自动回滚和提交后通知的真实外层责任。
 // 参数说明: 无。
 // 返回: 当前责任数；同源嵌套不重复计费，零值来源返回 0。
 func (s *Source) InFlight() int {

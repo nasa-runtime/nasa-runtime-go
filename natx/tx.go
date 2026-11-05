@@ -35,13 +35,14 @@ var (
 )
 
 type txState struct {
-	tx      *sql.Tx
-	source  *sourceState
-	mu      sync.Mutex
-	cause   error
-	closed  bool
-	nested  sync.WaitGroup
-	running int
+	tx            *sql.Tx
+	source        *sourceState
+	mu            sync.Mutex
+	cause         error
+	closed        bool
+	nested        sync.WaitGroup
+	running       int
+	notifications []*notificationState
 }
 
 // Init 的业务作用：安装默认事务入口借用的连接池，不接管池的关闭责任。
@@ -128,6 +129,7 @@ func runRoot(ctx context.Context, db *sql.DB, source *sourceState, fn func(conte
 		tx:     tx,
 		source: source,
 	}
+	defer state.skipNotifications()
 	settled := false
 	defer func() {
 		if settled {
@@ -179,6 +181,9 @@ func runRoot(ctx context.Context, db *sql.DB, source *sourceState, fn func(conte
 			Cause:         err,
 		}
 	}
+	// 先归还物理连接再执行通知，避免单连接池被已结束事务占住；通知失败不能撤销提交。
+	_ = conn.Close()
+	state.runNotifications(ctx)
 	return nil
 }
 

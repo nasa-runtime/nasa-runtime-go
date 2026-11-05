@@ -93,16 +93,12 @@ func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, 
 		defer batch.releasePermit()
 	}
 
-	allIDs := make([]string, 0, len(batch.records))
-	for _, r := range batch.records {
-		allIDs = append(allIDs, r.id)
-	}
-
-	// panic 隔离:handler panic → 归约成「整批 Failed 重投」,绝不外溢杀死 worker goroutine。
+	// 非业务 panic 无法证明整批未执行，撤销本地任期，不能把已成功的 ID 改成业务失败。
+	// handler 自身的 panic/Goexit 由 invokeHandler 单独收集为该桶失败。
 	defer func() {
 		if rec := recover(); rec != nil {
-			outcome = outcomeFailed
-			failedIDs = allIDs
+			outcome = outcomeLostOwnership
+			failedIDs = nil
 		}
 	}()
 
@@ -110,13 +106,15 @@ func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, 
 	if ctx.Err() != nil {
 		return outcomeLostOwnership, nil
 	}
+	// 强 fencing 的凭据不完整时不能退化成兼容 ACK，更不能先执行业务再发现无法提交。
+	if c.cfg.Profile == ProfileRustV2 || c.fenceMeta != nil || stamp != nil {
+		if c.fenceMeta == nil || stamp == nil || stamp.p != p {
+			return outcomeLostOwnership, nil
+		}
+	}
 	// 业务执行前需要正面的持有证明；证据缺失时保留 PEL，不能猜测仍持锁。
-	switch holdsStatus(ctx, c.client, lockFull, holder) {
-	case holdHeld:
-	case holdLost:
+	if c.waitForHolder(ctx, lockFull, holder) != holdHeld {
 		return outcomeLostOwnership, nil
-	case holdUnknown:
-		return outcomeFailed, allIDs
 	}
 
 	// ── decode:逐 ID 分桶,**保持首见插入序**(对齐 Java RecycleLinkedMap;用切片而非 map)。
@@ -167,8 +165,8 @@ func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, 
 	//   handler 返回失败 ID 子集;超时 → 整桶进 failed(留 PEL);未知 event → 告警 ACK 丢弃。
 	timeout := time.Duration(c.cfg.HandlerTimeoutMs) * time.Millisecond
 	for _, b := range buckets {
-		// 前一桶可能在取消后才退出；该任期不得继续开放下一桶的业务准入。
-		if ctx.Err() != nil {
+		// 前一桶可能长时间运行；下一桶必须取得新的持有证据，查询未知时保留先前成功事实。
+		if c.waitForHolder(ctx, lockFull, holder) != holdHeld {
 			return outcomeLostOwnership, nil
 		}
 		bucketIDs := make([]string, 0, len(b.items))
@@ -196,24 +194,10 @@ func (c *PollCoordinator) processBatch(ctx context.Context, p uint32, lockFull, 
 		}
 	}
 
-	// ── fencing 检查 #2:ACK 前(双检查;Unknown/Lost 一律不 ACK,留 PEL)──
-	switch holdsStatus(ctx, c.client, lockFull, holder) {
-	case holdHeld:
-	case holdLost:
-		return outcomeLostOwnership, nil
-	case holdUnknown:
-		return outcomeFailed, allIDs
-	}
-
-	// ── ACK 成功子集;失败子集留 PEL 重投 ──
+	// 成功子集进入独立确认责任；等待期间保留本批额度，失败子集不会带着成功 ID 重投。
 	if len(ackIDs) > 0 {
-		switch c.ackWithRetry(ctx, p, stamp, holder, lockFull, ackIDs) {
-		case ackOK:
-		case ackLost:
+		if c.commitAcknowledgements(ctx, p, stamp, holder, lockFull, ackIDs) != ackOK {
 			return outcomeLostOwnership, nil
-		case ackFailed:
-			// ACK 耗尽:这批未确认 → 并入 failed 重投(handler 已成功,重投会重跑 = at-least-once)。
-			failed = append(failed, ackIDs...)
 		}
 	}
 
@@ -243,9 +227,18 @@ const (
 //
 // 返回: 确认完成、明确失权或尝试耗尽后仍未确认；后者不证明 ACK 未执行。
 func (c *PollCoordinator) ackWithRetry(ctx context.Context, p uint32, stamp *fencingStamp, holder, lockFull string, ids []string) ackResult {
+	// 缺少任期凭据不能悄悄切换到无原子 fencing 的路径。
+	if c.cfg.Profile == ProfileRustV2 || c.fenceMeta != nil || stamp != nil {
+		if c.fenceMeta == nil || stamp == nil || stamp.p != p {
+			return ackLost
+		}
+	}
 	stream := c.layout.Stream(p)
 	group := c.layout.Group()
 	for retry := 0; retry <= ackRetry; retry++ {
+		if ctx.Err() != nil {
+			return ackFailed
+		}
 		if c.fenceMeta != nil && stamp != nil {
 			// V2 fenced ACK:任期被取代/失锁/fence 失配 → rejected,按 LostOwnership 处理(绝不重试 ACK)。
 			res, ferr := fencedAck(ctx, c.client, c.layout, c.fenceMeta, stamp, lockFull, holder, ids)
@@ -257,18 +250,23 @@ func (c *PollCoordinator) ackWithRetry(ctx context.Context, p uint32, stamp *fen
 			}
 			// ferr 为基础设施错误(网络等):落到下方退避重试。
 		} else {
-			// V1:裸 XACK(holds 双检查由调用链保证)。
-			if aerr := c.client.XAck(ctx, stream, group, ids...).Err(); aerr == nil {
-				return ackOK
+			// 兼容模式每次发送前都复验持有者；查询未知不能沿用上一次证据继续写入。
+			switch holdsStatus(ctx, c.client, lockFull, holder) {
+			case holdLost:
+				return ackLost
+			case holdHeld:
+				if ctx.Err() == nil && c.client.XAck(ctx, stream, group, ids...).Err() == nil {
+					return ackOK
+				}
+			case holdUnknown:
+				// 保留成功事实，仅退避确认；检查与 XACK 之间仍由兼容 profile 的合同约束。
 			}
 			// aerr 非空:落到下方退避重试。
 		}
 		if retry < ackRetry {
 			// 指数退避(50ms<<retry);ctx 取消立即放弃(留 PEL 交后续接管)。
-			select {
-			case <-ctx.Done():
+			if !waitAckBackoff(ctx, time.Duration(50<<retry)*time.Millisecond) {
 				return ackFailed
-			case <-time.After(time.Duration(50<<retry) * time.Millisecond):
 			}
 		}
 	}

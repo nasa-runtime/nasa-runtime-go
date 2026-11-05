@@ -1,4 +1,4 @@
-// Package naml 在固定环境权限和有限预算内解码 JSON/YAML/TOML、求值并绑定内存配置，不读取来源文件或发布应用运行态。
+// Package naml 在固定来源权限和有限预算内读取、解码 JSON/YAML/TOML、求值并绑定配置，不发布应用运行态。
 package naml
 
 import (
@@ -15,18 +15,22 @@ import (
 type ErrorKind string
 
 const (
-	Invalid     ErrorKind = "invalid"
-	Format      ErrorKind = "format"
-	Unsupported ErrorKind = "unsupported"
-	Unreadable  ErrorKind = "unreadable"
-	Encoding    ErrorKind = "encoding"
-	Duplicate   ErrorKind = "duplicate"
-	Expression  ErrorKind = "expression"
-	Unresolved  ErrorKind = "unresolved"
-	Cycle       ErrorKind = "cycle"
-	Limit       ErrorKind = "limit"
-	Binding     ErrorKind = "binding"
-	Denied      ErrorKind = "denied"
+	Invalid       ErrorKind = "invalid"
+	Format        ErrorKind = "format"
+	Unsupported   ErrorKind = "unsupported"
+	Unreadable    ErrorKind = "unreadable"
+	Encoding      ErrorKind = "encoding"
+	Duplicate     ErrorKind = "duplicate"
+	Expression    ErrorKind = "expression"
+	Unresolved    ErrorKind = "unresolved"
+	Cycle         ErrorKind = "cycle"
+	Limit         ErrorKind = "limit"
+	Binding       ErrorKind = "binding"
+	Denied        ErrorKind = "denied"
+	Missing       ErrorKind = "missing"
+	FileType      ErrorKind = "file_type"
+	SourceChanged ErrorKind = "source_changed"
+	CloseFailed   ErrorKind = "close_failed"
 )
 
 // ConfigError 默认只展示固定类别，字段路径必须通过 Path 显式读取并由调用方保护。
@@ -150,7 +154,7 @@ type Resolution struct {
 var configLogger = nalog.For("naml")
 var configSequence atomic.Uint64
 var configFault nalog.EventGate
-var configErrorKinds = [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied, Format, Unsupported, Unreadable}
+var configErrorKinds = [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, Unresolved, Cycle, Limit, Binding, Denied, Format, Unsupported, Unreadable, Missing, FileType, SourceChanged, CloseFailed}
 
 // NewResolver 业务作用：在候选求值前冻结环境快照和受信资源限额。
 // 参数说明：
@@ -354,7 +358,7 @@ func prepareLimits(limits *Limits) bool {
 // classifyFailure 业务作用：让各配置阶段使用固定且无材料的错误类别和事件级别。
 // 参数说明：
 // - err：阶段返回的错误；不读取任意错误正文。
-// 返回：固定门禁索引、原因和级别；取消为 INFO，期限或容量为 WARN。
+// 返回：固定门禁索引、原因和级别；取消为 INFO，期限、容量或来源变化为 WARN。
 func classifyFailure(err error) (int, string, slog.Level) {
 	index, reason, level := 0, string(Invalid), slog.LevelError
 	var configured *ConfigError
@@ -365,7 +369,7 @@ func classifyFailure(err error) (int, string, slog.Level) {
 				break
 			}
 		}
-		if configured.kind == Limit {
+		if configured.kind == Limit || configured.kind == SourceChanged {
 			level = slog.LevelWarn
 		}
 	} else if errors.Is(err, context.Canceled) {

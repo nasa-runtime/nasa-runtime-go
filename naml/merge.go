@@ -18,6 +18,8 @@ type MergeOptions struct {
 	Sources int
 	// SourceBytes 默认32MiB，包含每份原文的 BOM 和空白。
 	SourceBytes int
+	// ReadCalls 默认65536，累计各文档实际 Reader 调用次数，直接字节解码为零。
+	ReadCalls int
 	// Nodes 默认100000，包含每份输入的根及被覆盖的节点。
 	Nodes int
 	// TextBytes 默认32MiB，沿用解码报告的原始数字、键、值和锚点名称成本。
@@ -48,6 +50,7 @@ type SourceRecord struct {
 type MergeReport struct {
 	Sources        int
 	SourceBytes    int
+	SourceReads    int
 	InputNodes     int
 	InputTextBytes int
 	InputPathBytes int
@@ -79,7 +82,7 @@ var mergerConfigFault nalog.EventGate
 // - options：累计输入限额，各零值采用独立默认。
 // 返回：独立合并器；负限额拒绝，不读取来源或发布运行态。
 func NewMerger(options MergeOptions) (*Merger, error) {
-	if options.Sources < 0 || options.SourceBytes < 0 || options.Nodes < 0 || options.TextBytes < 0 || options.PathBytes < 0 || options.SyntaxNodes < 0 || options.NameBytes < 0 {
+	if options.Sources < 0 || options.SourceBytes < 0 || options.ReadCalls < 0 || options.Nodes < 0 || options.TextBytes < 0 || options.PathBytes < 0 || options.SyntaxNodes < 0 || options.NameBytes < 0 {
 		if decision := mergerConfigFault.Failure(); decision.Emit {
 			configLogger.Error("configuration merger rejected", "operation", "merger_config", "reason", "invalid_limits", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}
@@ -90,6 +93,9 @@ func NewMerger(options MergeOptions) (*Merger, error) {
 	}
 	if options.SourceBytes == 0 {
 		options.SourceBytes = 32 << 20
+	}
+	if options.ReadCalls == 0 {
+		options.ReadCalls = 65536
 	}
 	if options.Nodes == 0 {
 		options.Nodes = 100000
@@ -188,25 +194,51 @@ func (m *Merger) preflight(ctx context.Context, sources []DocumentSource) (Merge
 		if source.Document == nil || source.Document.tree == nil || source.Document.report.Nodes <= 0 || source.Name == "" {
 			return MergeReport{}, &ConfigError{kind: Invalid}
 		}
-		if len(source.Name) > 4096 || !mergeCharge(&report.NameBytes, len(source.Name), m.options.NameBytes) {
-			return MergeReport{}, &ConfigError{kind: Limit}
+		if err := checkSourceName(source.Name, &report.NameBytes, m.options.NameBytes); err != nil {
+			return MergeReport{}, err
 		}
-		if !utf8.ValidString(source.Name) {
-			return MergeReport{}, &ConfigError{kind: Encoding}
-		}
-		if strings.ContainsFunc(source.Name, unicode.IsControl) {
-			return MergeReport{}, &ConfigError{kind: Invalid}
-		}
-		input := source.Document.report
-		if !mergeCharge(&report.SourceBytes, input.SourceBytes, m.options.SourceBytes) ||
-			!mergeCharge(&report.InputNodes, input.Nodes, m.options.Nodes) ||
-			!mergeCharge(&report.InputTextBytes, input.TextBytes, m.options.TextBytes) ||
-			!mergeCharge(&report.InputPathBytes, input.PathBytes, m.options.PathBytes) ||
-			!mergeCharge(&report.SyntaxNodes, input.SyntaxNodes, m.options.SyntaxNodes) {
+		if !chargeDocument(&report, source.Document.report, m.options) {
 			return MergeReport{}, &ConfigError{kind: Limit}
 		}
 	}
 	return report, nil
+}
+
+// checkSourceName 业务作用：在读取或保存来源之前约束记录名称，名称本身不授予访问权。
+// 参数说明：
+// - name：宿主提供的确切来源名称。
+// - total：本轮名称累计字节。
+// - limit：已冻结的名称总量。
+// 返回：非空、无控制字符且在预算内的 UTF-8 名称通过；错误不输出原名。
+func checkSourceName(name string, total *int, limit int) error {
+	if name == "" {
+		return &ConfigError{kind: Invalid}
+	}
+	if len(name) > 4096 || !mergeCharge(total, len(name), limit) {
+		return &ConfigError{kind: Limit}
+	}
+	if !utf8.ValidString(name) {
+		return &ConfigError{kind: Encoding}
+	}
+	if strings.ContainsFunc(name, unicode.IsControl) {
+		return &ConfigError{kind: Invalid}
+	}
+	return nil
+}
+
+// chargeDocument 业务作用：累计完整文档的实际成本，让预解析合并与有序来源装配遵守同一总限额。
+// 参数说明：
+// - report：本轮私有累计报告，失败后必须整体放弃。
+// - input：不可变文档报告，包含真实读取次数与原始解析成本。
+// - options：宿主冻结的总容量。
+// 返回：所有成本均在范围内为 true；任何项失败后不允许继续装配。
+func chargeDocument(report *MergeReport, input DocumentReport, options MergeOptions) bool {
+	return mergeCharge(&report.SourceBytes, input.SourceBytes, options.SourceBytes) &&
+		mergeCharge(&report.SourceReads, input.SourceReads, options.ReadCalls) &&
+		mergeCharge(&report.InputNodes, input.Nodes, options.Nodes) &&
+		mergeCharge(&report.InputTextBytes, input.TextBytes, options.TextBytes) &&
+		mergeCharge(&report.InputPathBytes, input.PathBytes, options.PathBytes) &&
+		mergeCharge(&report.SyntaxNodes, input.SyntaxNodes, options.SyntaxNodes)
 }
 
 // mergeCharge 业务作用：累计实际输入成本，避免整数溢出把超额材料变成可接受值。

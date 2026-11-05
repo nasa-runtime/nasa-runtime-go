@@ -40,6 +40,16 @@ func (d *YAMLDecoder) Decode(ctx context.Context, body []byte) (document *Parsed
 	if d == nil || d.base == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
+	return d.decode(ctx, body, d.base.options)
+}
+
+// decode 业务作用：在本轮剩余总预算内流式解析 YAML，不修改共享解码器或建立逐文档日志门禁。
+// 参数说明：
+// - ctx：逐语法节点与别名复制边界检查的取消和期限。
+// - body：宿主已经取得的完整来源原文。
+// - options：不超过固定策略的本次预算，文本和路径可恰好耗尽为零。
+// 返回：完整私有文档；任一预算、语法或取消失败丢弃候选。
+func (d *YAMLDecoder) decode(ctx context.Context, body []byte, options DecodeOptions) (document *ParsedDocument, err error) {
 	defer func() {
 		d.base.observe(document, err)
 	}()
@@ -49,7 +59,7 @@ func (d *YAMLDecoder) Decode(ctx context.Context, body []byte) (document *Parsed
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(body) > d.base.options.SourceBytes {
+	if len(body) > options.SourceBytes {
 		return nil, &ConfigError{kind: Limit}
 	}
 	text := bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf})
@@ -58,7 +68,7 @@ func (d *YAMLDecoder) Decode(ctx context.Context, body []byte) (document *Parsed
 	}
 	state := yamlState{
 		ctx:        ctx,
-		limits:     d.base.options.Limits,
+		limits:     options.Limits,
 		anchors:    make(map[string]yamlAnchor),
 		directives: make(map[int]bool),
 		report: DocumentReport{

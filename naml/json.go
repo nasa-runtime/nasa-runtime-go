@@ -103,6 +103,16 @@ func (d *JSONDecoder) Decode(ctx context.Context, body []byte) (document *Parsed
 	if d == nil || d.options.SourceBytes <= 0 {
 		return nil, &ConfigError{kind: Invalid}
 	}
+	return d.decode(ctx, body, d.options)
+}
+
+// decode 业务作用：使用本次剩余预算解码 JSON，固定观测来源不随每份文档扩张。
+// 参数说明：
+// - ctx：本次调用的取消和期限。
+// - body：已取得且受来源容量约束的完整原文。
+// - options：不超过解码器固定上限的本次预算，累计文本和路径可恰好耗尽为零。
+// 返回：完整文档或脱敏错误，不修改解码器的共享策略。
+func (d *JSONDecoder) decode(ctx context.Context, body []byte, options DecodeOptions) (document *ParsedDocument, err error) {
 	defer func() {
 		d.observe(document, err)
 	}()
@@ -113,7 +123,7 @@ func (d *JSONDecoder) Decode(ctx context.Context, body []byte) (document *Parsed
 		return nil, err
 	}
 	// 在 UTF-8 扫描和标准库 token 缓冲之前限制原文，候选不得借解析扩张来源权限。
-	if len(body) > d.options.SourceBytes {
+	if len(body) > options.SourceBytes {
 		return nil, &ConfigError{kind: Limit}
 	}
 	text := bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf})
@@ -128,7 +138,7 @@ func (d *JSONDecoder) Decode(ctx context.Context, body []byte) (document *Parsed
 	state := jsonState{
 		ctx:     ctx,
 		decoder: decoder,
-		limits:  d.options.Limits,
+		limits:  options.Limits,
 		report: DocumentReport{
 			SourceBytes: len(body),
 		},

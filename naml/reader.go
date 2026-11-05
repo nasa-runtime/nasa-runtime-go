@@ -17,7 +17,7 @@ func (d *JSONDecoder) DecodeReader(ctx context.Context, source io.Reader) (*Pars
 	if d == nil || d.options.SourceBytes <= 0 || d.options.ReadCalls <= 0 {
 		return nil, &ConfigError{kind: Invalid}
 	}
-	body, calls, err := d.readSource(ctx, source)
+	body, calls, err := d.readSource(ctx, source, d.options)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +37,7 @@ func (d *YAMLDecoder) DecodeReader(ctx context.Context, source io.Reader) (*Pars
 	if d == nil || d.base == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
-	body, calls, err := d.base.readSource(ctx, source)
+	body, calls, err := d.base.readSource(ctx, source, d.base.options)
 	if err != nil {
 		return nil, err
 	}
@@ -52,13 +52,14 @@ func (d *YAMLDecoder) DecodeReader(ctx context.Context, source io.Reader) (*Pars
 // 参数说明：
 // - ctx：本次调用取消与期限。
 // - source：宿主提供的读取者，不输出其格式化值。
+// - options：本次可用来源及读取次数预算，不修改共享解码器策略。
 // 返回：完整字节与真实调用数；原始 panic/Goexit 保持语义，终态事件结束前仍由当前调用负责。
-func (d *JSONDecoder) readSource(ctx context.Context, source io.Reader) (body []byte, calls int, err error) {
+func (d *JSONDecoder) readSource(ctx context.Context, source io.Reader, options DecodeOptions) (body []byte, calls int, err error) {
 	returned := false
 	defer func() {
 		d.observeRead(calls, len(body), err, !returned)
 	}()
-	body, err = readBoundedSource(ctx, source, d.options, &calls)
+	body, err = readBoundedSource(ctx, source, options, &calls)
 	returned = true
 	return body, calls, err
 }

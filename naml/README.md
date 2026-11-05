@@ -138,6 +138,7 @@ candidate, err := resolver.Resolve(ctx, merged.Tree())
 | --- | --- | --- |
 | Sources | 128 | 有序文档数量 |
 | SourceBytes | 32MiB | 全部原文字节，包含空白和 BOM |
+| ReadCalls | 65536 | 各文档实际 Reader 调用数，直接字节解码为0 |
 | Nodes | 100000 | 全部输入节点，包含每份文档的根 |
 | TextBytes | 32MiB | 全部解码报告的文本成本 |
 | PathBytes | 32MiB | 全部输入节点路径字节 |
@@ -147,6 +148,41 @@ candidate, err := resolver.Resolve(ctx, merged.Tree())
 合并树和有效来源条目数均不超过累计输入节点数，最终路径规模不超过累计输入路径规模。单份文档的深度和单项文本界限仍由其解码器决定；合并器不提高这些界限，也不重新解释原文。`MergeReport` 区分累计输入、最终节点和来源条目数。
 
 本入口接收已经解析的文档，因此不能限制宿主此前的读取、解析、持有分配或并发调用总量，也不承诺进程 RSS 上限。需要在获取多来源期间约束总成本的宿主，须在读取每份来源前管理共享预算。合并过程逐节点检查取消，任一失败不返回部分候选，已有结果保持不变。完成、拒绝和恢复使用固定日志来源，独立调用不持共享配置锁，返回仍包含终态日志责任。
+
+## 按剩余预算装配来源
+
+`NewSourceLoader()` 将借用 Reader、严格解码和有序合并串成一轮。`SourceLoadOptions.Decode` 固定每份来源上限，`Merge` 固定该轮总量；实际使用两者的较小值。每个来源须显式选择 `JSONSource` 或 `YAMLSource`，不按名称或正文猜测，也不在失败后改用其它格式。
+
+```go
+loader, err := naml.NewSourceLoader(naml.SourceLoadOptions{})
+if err != nil {
+    return err
+}
+merged, err := loader.Load(ctx, []naml.SourceInput{
+    {
+        Name:   "base",
+        Format: naml.YAMLSource,
+        Reader: baseReader,
+    },
+    {
+        Name:   "override",
+        Format: naml.JSONSource,
+        Reader: overrideReader,
+    },
+})
+if err != nil {
+    return err
+}
+candidate, err := resolver.Resolve(ctx, merged.Tree())
+```
+
+`baseReader`、`overrideReader` 由宿主提供和关闭。整批数量、名称、格式及 nil 入口先通过预检，之后才开始 Read。每份读取前扣除已成功来源的原文字节和真实 Read 次数，解码前同时收紧剩余节点、文本、路径及 YAML 语法预算；被覆盖材料仍累计收费。任一必需额度耗尽后不再启动下一份读取。文本或路径额度恰好为零时，不消耗该项的空映射仍可使用；JSON 不消耗 YAML 语法额度。
+
+所有来源完成后才合并并返回。某份读取、格式或预算失败立即停止后续来源，不返回前面成功的部分配置，不保留上轮字段。已有 Reader 可能被部分消费，调用方不能将重试解释为自动回到原始位置；同一个 Reader 在列表中重复出现也会被顺序消费。原文超限只额外探测一字节，当前失败即结束整轮。`MergeReport.SourceReads` 记录全部成功来源的真实读取次数，包括 EOF 探测。
+
+读取与解码沿用固定格式的事件来源，合并和整轮装配另有完成/拒绝/恢复事件。单份 `source_complete` 不表示整轮已完成；日志不输出来源名称、Reader、原文或底层错误。实际 Read 的 panic/Goexit 保持原语义，取消也须等待已经阻塞的 Read 返回。独立轮次可并发，但不得共享并发消费同一来源；每轮分别计费，宿主仍须限制并发轮数、外部 Reader 自身缓存和总内存。
+
+SourceLoader 不打开文件、不取得关闭权、不展开 imports 或 profile，也不把合并树发布为运行态。它在本轮获取过程中约束自身保留和解析的材料，无法约束宿主在调用前已经打开、读取或缓存的资源。对文件、远端响应和需要期限的连接，宿主须先建立自身访问策略及生命周期，再借出 Reader。
 
 ## 表达式与权限
 

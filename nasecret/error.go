@@ -43,6 +43,20 @@ const (
 	ReadLimit ErrorKind = "read_limit"
 	// Unreadable 表示来源读取失败、返回非法长度或连续100次无进展，不保留底层错误正文。
 	Unreadable ErrorKind = "unreadable"
+	// InvalidReference 表示根能力缺失或文件路径不符合规范相对路径合同。
+	InvalidReference ErrorKind = "invalid_reference"
+	// ReferenceLimit 表示文件定位文本超过单项或累计元数据额度。
+	ReferenceLimit ErrorKind = "reference_limit"
+	// Unsupported 表示当前平台没有提供受控非阻塞普通文件打开合同。
+	Unsupported ErrorKind = "unsupported"
+	// FileReadFailed 表示文件无法打开或取得元数据，不保留定位符和系统错误正文。
+	FileReadFailed ErrorKind = "file_read_failed"
+	// FileType 表示实际打开的句柄不是普通文件，不能作为材料来源。
+	FileType ErrorKind = "file_type"
+	// SourceChanged 表示读取期间观察到身份、模式、长度或修改时刻变化，不交付该次材料。
+	SourceChanged ErrorKind = "source_changed"
+	// CloseFailed 表示本次打开的文件未能成功关闭，材料不会交付。
+	CloseFailed ErrorKind = "close_failed"
 )
 
 // SecretError 仅保留经过校验的ID与固定分类，默认格式化和日志不展开ID。

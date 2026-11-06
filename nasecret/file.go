@@ -147,8 +147,8 @@ func (p *FilePlan) Load(ctx context.Context) (result *SecretBytes, err error) {
 // 参数说明：
 // - ctx：实际文件操作前后复核的取消与期限。
 // - path：计划中的固定相对路径，只交给借入Root访问。
-// - scratch：本次Load独占的有限读取缓冲。
-// - body：本次Load已拼接的私有前缀，失败后由Load清除。
+// - scratch：本次完整材料读取独占的有限缓冲。
+// - body：本次完整材料已拼接的私有前缀，由外层读取入口清除。
 // - calls：整批共用的实际Read次数计数。
 // 返回：EOF、句柄和路径元数据一致且关闭成功才完成；Close失败保留首要脱敏错误，任何退出路径都承担关闭责任。
 func (p *FilePlan) readFile(ctx context.Context, path string, scratch []byte, body *[]byte, calls *int) (err error) {

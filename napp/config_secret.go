@@ -16,7 +16,7 @@ import (
 var (
 	// ErrConfigSecretInvalid 表示宿主策略、代号或输入计划无效，不开始材料准备。
 	ErrConfigSecretInvalid = errors.New("napp: invalid configuration secret plan")
-	// ErrConfigSecretDenied 表示活动声明引用了未授权路径、环境名称或尚未接入的来源，整批不读取材料。
+	// ErrConfigSecretDenied 表示活动声明引用了未授权的确切来源身份，整批不读取材料。
 	ErrConfigSecretDenied = errors.New("napp: configuration secret access denied")
 	// ErrConfigSecretMissing 表示选中的声明缺失、授权配置路径不是字符串，或固定环境快照中没有对应值。
 	ErrConfigSecretMissing = errors.New("napp: configuration secret input missing")
@@ -24,11 +24,11 @@ var (
 	ErrConfigSecretCapacity = errors.New("napp: configuration secret capacity exceeded")
 )
 
-// ConfigSecretOptions 由宿主指定活动身份、确切配置路径、环境和文件权限，候选正文不能扩大这些权限。
+// ConfigSecretOptions 由宿主指定活动身份、确切配置路径、环境、文件及provider权限，候选正文不能扩大这些权限。
 type ConfigSecretOptions struct {
 	// IDs 是最多256个明确活动的材料ID；空列表表示不准备材料，不隐式选择全部声明。
 	IDs []string
-	// Paths 是最多8192个允许读取的确切config_path，不提供前缀匹配；IDs、Paths、EnvNames和FilePaths原文累计最多1MiB。
+	// Paths 是最多8192个允许读取的确切config_path，不提供前缀匹配；与IDs、EnvNames、FilePaths及ProviderKeys全部字段原文累计最多1MiB。
 	Paths []string
 	// Environment 是宿主显式提供的固定环境快照；只有EnvNames非空才保留，绝不隐式捕获当前进程环境。
 	Environment *naml.Environment
@@ -39,12 +39,16 @@ type ConfigSecretOptions struct {
 	FileRoot *os.Root
 	// FilePaths 是最多8192个确切规范相对路径，每项最多4096字节；默认空集合禁止file分片，不按目录前缀授权。
 	FilePaths []string
+	// Providers 是宿主独立初始化的固定注册表；只有ProviderKeys非空时才从中绑定，候选不能取得整个注册表权限。
+	Providers *nasecret.ProviderRegistry
+	// ProviderKeys 最多8192个明确允许的(provider,key)组合，重复组合拒绝；默认空集合禁止provider分片。
+	ProviderKeys []ConfigSecretProviderKey
 	// Bytes 为0时采用16MiB，显式范围1至64MiB；按活动声明的max_bytes总和预约，不按实际短值绕过。
 	Bytes int
 }
 
-// ConfigSecretResolver 冻结材料的活动身份、配置路径、可选环境快照与文件根权限及预算，可用于多个候选且不持有发布权。
-// 文件内容在每次Resolve时读取，不访问provider或当前进程环境；取消不把同步读取、关闭、解码、清除或日志责任转给后台。
+// ConfigSecretResolver 冻结材料身份及配置、环境、文件和provider权限，可用于多个候选且不持有发布权。
+// 文件与provider内容在每次Resolve时读取，不查询当前进程环境；取消不把同步读取、关闭、解码、清除或日志责任转给后台。
 type ConfigSecretResolver struct {
 	ids         []string
 	allowed     map[string]struct{}
@@ -52,13 +56,14 @@ type ConfigSecretResolver struct {
 	envNames    map[string]struct{}
 	fileRoot    *os.Root
 	filePaths   map[string]struct{}
+	providers   map[ConfigSecretProviderKey]*nasecret.ProviderFragment
 	bytes       int
 }
 
-// NewConfigSecretResolver 业务作用：在接收候选之前固定活动材料及配置、环境、文件权限，防止热更声明扩大访问范围。
+// NewConfigSecretResolver 业务作用：在接收候选之前固定活动材料及全部来源权限，防止热更声明扩大访问范围。
 // 参数说明：
-// - ctx：逐身份、逐配置或文件路径和环境名称冻结及交付前的取消与期限。
-// - options：宿主提供的完整策略，调用期间保持切片稳定；零Bytes采用16MiB，空IDs明确选择空集合。
+// - ctx：逐身份及来源权限冻结、交付前的取消与期限。
+// - options：宿主提供的完整策略，调用期间保持列表与来源句柄稳定；零Bytes采用16MiB，空IDs明确选择空集合。
 // 返回：复制并校验后的不可变准备器；重复项、非法声明或超额整批拒绝，不读取任何配置正文或外部来源。
 func NewConfigSecretResolver(ctx context.Context, options ConfigSecretOptions) (result *ConfigSecretResolver, err error) {
 	defer func() {
@@ -76,12 +81,20 @@ func NewConfigSecretResolver(ctx context.Context, options ConfigSecretOptions) (
 	if options.Bytes < 1 || options.Bytes > nasecret.MaxSnapshotBytes {
 		return nil, ErrConfigSecretInvalid
 	}
-	if len(options.IDs) > MaxSecretDeclarations || len(options.Paths) > 8192 || len(options.EnvNames) > naml.MaxEnvironmentEntries || len(options.FilePaths) > 8192 {
+	if len(options.IDs) > MaxSecretDeclarations || len(options.Paths) > 8192 || len(options.EnvNames) > naml.MaxEnvironmentEntries || len(options.FilePaths) > 8192 || len(options.ProviderKeys) > 8192 {
 		return nil, ErrConfigSecretCapacity
 	}
 	remaining := MaxSecretMetadataBytes
 	for _, list := range [][]string{options.IDs, options.Paths, options.EnvNames, options.FilePaths} {
 		for _, text := range list {
+			if len(text) > remaining {
+				return nil, ErrConfigSecretCapacity
+			}
+			remaining -= len(text)
+		}
+	}
+	for _, reference := range options.ProviderKeys {
+		for _, text := range []string{reference.Provider, reference.Key} {
 			if len(text) > remaining {
 				return nil, ErrConfigSecretCapacity
 			}
@@ -164,15 +177,39 @@ func NewConfigSecretResolver(ctx context.Context, options ConfigSecretOptions) (
 		// 根能力只借用，不通过路径重新打开；候选不能改写根目录或把文件路径名单变成目录前缀权限。
 		resolver.fileRoot = options.FileRoot
 	}
+	if len(options.ProviderKeys) > 0 {
+		if options.Providers == nil {
+			return nil, ErrConfigSecretInvalid
+		}
+		resolver.providers = make(map[ConfigSecretProviderKey]*nasecret.ProviderFragment, len(options.ProviderKeys))
+		for _, reference := range options.ProviderKeys {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if _, duplicate := resolver.providers[reference]; duplicate {
+				return nil, ErrConfigSecretInvalid
+			}
+			// 只保留宿主显式组合的独立绑定，后续声明不能借注册表中其它adapter或key扩大访问范围。
+			bound, err := options.Providers.Bind(reference.Provider, reference.Key)
+			if err != nil {
+				return nil, err
+			}
+			frozen := ConfigSecretProviderKey{
+				Provider: strings.Clone(reference.Provider),
+				Key:      strings.Clone(reference.Key),
+			}
+			resolver.providers[frozen] = bound
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return resolver, nil
 }
 
-// Resolve 业务作用：在固定配置、环境与文件权限下准备活动材料，并交付代号一致的脱敏配置和独立材料快照。
+// Resolve 业务作用：在固定来源权限下准备活动材料，并交付代号一致的脱敏配置和独立材料快照。
 // 参数说明：
-// - ctx：整批门禁、投影、材料读取与交付前的取消和期限，不能抢占同步日志或解码。
+// - ctx：整批门禁、投影、材料读取与交付前的取消和期限，不能抢占已经开始的Read、Close、adapter调用、日志或解码。
 // - generation：宿主分配的正代号，跨候选递增与真正发布仍由宿主负责。
 // - declarations：由ParseSecretDeclarations绑定同一完整候选的计划，不重新求值表达式。
 // 返回：全部成功才同时交付两份同代快照；失败或异常清除本次私有材料，不改变已有快照、不发布Store、不清除原候选字符串。
@@ -207,6 +244,11 @@ func (r *ConfigSecretResolver) Resolve(ctx context.Context, generation uint64, d
 	if err != nil {
 		normal = true
 		return nil, nil, err
+	}
+	// 外部材料共用整代总期限；超时会阻止后续来源和交付，但仍等待已经进入的adapter真实返回。
+	ctx, cancel := configSecretProviderContext(ctx, specs)
+	if cancel != nil {
+		defer cancel()
 	}
 	projection, err := declarations.Redact(ctx)
 	if err != nil {
@@ -274,6 +316,11 @@ func (r *ConfigSecretResolver) authorizeConfigSecrets(ctx context.Context, decla
 			case "file":
 				_, allowed = r.filePaths[fragment.reference]
 				files = append(files, fragment.reference)
+			case "provider":
+				_, allowed = r.providers[ConfigSecretProviderKey{
+					Provider: fragment.reference,
+					Key:      fragment.key,
+				}]
 			}
 			if !allowed {
 				return nil, ErrConfigSecretDenied
@@ -290,7 +337,7 @@ func (r *ConfigSecretResolver) authorizeConfigSecrets(ctx context.Context, decla
 	return selected, nil
 }
 
-// prepareConfigSecrets 业务作用：在授权后准备字符串和文件混合分片并构造独立材料代，文件关闭与临时容器清除之后才移交快照。
+// prepareConfigSecrets 业务作用：在授权后准备混合来源并构造独立材料代，实际来源责任结束与临时容器清除之后才移交快照。
 // 参数说明：
 // - ctx：逐材料、路径读取、解码与快照构造的取消和期限。
 // - generation：外层验证的正代号。
@@ -312,11 +359,19 @@ func (r *ConfigSecretResolver) prepareConfigSecrets(ctx context.Context, generat
 			}
 			readers := make([]io.Reader, 0, len(spec.fragments))
 			sources := make([]nasecret.Source, 0, len(spec.fragments))
-			hasFiles := false
+			hasExternal := false
 			for _, fragment := range spec.fragments {
 				if fragment.kind == "file" {
-					hasFiles = true
+					hasExternal = true
 					sources = append(sources, nasecret.Source{File: fragment.reference})
+					continue
+				}
+				if fragment.kind == "provider" {
+					hasExternal = true
+					sources = append(sources, nasecret.Source{Provider: r.providers[ConfigSecretProviderKey{
+						Provider: fragment.reference,
+						Key:      fragment.key,
+					}]})
 					continue
 				}
 				var text string
@@ -329,8 +384,8 @@ func (r *ConfigSecretResolver) prepareConfigSecrets(ctx context.Context, generat
 				sources = append(sources, nasecret.Source{Reader: reader})
 			}
 			var material *nasecret.SecretBytes
-			if hasFiles {
-				// 文件与字符串共用完整编码输入预算，所有自有文件句柄真实关闭后才能产生可复制材料。
+			if hasExternal {
+				// 所有来源共用完整编码输入预算，文件关闭及provider缓冲清除完成后才能产生可复制材料。
 				material, err = nasecret.DecodeSources(ctx, r.fileRoot, spec.options, sources, nasecret.ReaderOptions{})
 			} else {
 				material, err = nasecret.DecodeReaders(ctx, spec.options, readers, nasecret.ReaderOptions{})

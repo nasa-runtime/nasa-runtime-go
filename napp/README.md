@@ -181,7 +181,7 @@ secrets:
 
 投影遮蔽**全部**`config_path`，与使用方是否启用无关；现存位置无论原类型都变成`<redacted>`，缺失不创建，父子重叠允许。其余配置、声明元数据及其它字段中的相同值保持原样，不再次求值表达式，不擦除原始字符串。需要对外发布时，由宿主将返回值交给`NewConfigSnapshot`。严格路径不支持用括号表达对象键或数组位置；需要其它显式路径投影时使用naml的`Resolution.Redact`。自动重载、材料来源绑定、同代材料准备及consumer轮换仍须由宿主另行协调。
 
-使用配置字符串、宿主固定环境快照或固定根内文件时，`NewConfigSecretResolver(ctx, ConfigSecretOptions)`可以固定活动ID、确切来源权限和每代预算。其`Resolve(ctx, generation, declarations)`从绑定候选准备材料，同时返回`*ConfigSnapshot`与`*nasecret.SecretSnapshot`，两者使用同一正代号，配置快照已绑定材料的读取能力。宿主应保留原始候选的变化判断依据；构造成功不会发布ConfigStore、安装资源或自动推进代号。
+使用配置字符串、宿主固定环境快照、固定根文件或显式provider时，`NewConfigSecretResolver(ctx, ConfigSecretOptions)`可以固定活动ID、确切来源权限和每代预算。其`Resolve(ctx, generation, declarations)`从绑定候选准备材料，同时返回`*ConfigSnapshot`与`*nasecret.SecretSnapshot`，两者使用同一正代号，配置快照已绑定材料的读取能力。宿主应保留原始候选的变化判断依据；构造成功不会发布ConfigStore、安装资源或自动推进代号。
 
 下面假设`service_key`的两个分片均声明为对应的`config_path`；环境分片需另外明确配置Environment与EnvNames。
 
@@ -206,9 +206,9 @@ defer materials.Destroy() // 所有实际使用者结束后才能清除这一代
 _ = config
 ```
 
-策略复制输入列表，最多256个活动ID、8192条配置路径、4096个环境名称和8192条文件路径，四类文本合计最多1MiB，各类重复项拒绝。配置路径沿上述严格`config_path`语法，仅精确命中，没有前缀授权；空ID列表明确选择空材料集合。`Bytes`默认16MiB，最大64MiB；每次准备先按**全部活动声明的max_bytes总和**预约，即使实际正文很短也不能越过声明额度。该额度不是原始配置、环境、投影、读取缓冲、临时容器、独立快照和调用方副本的合计内存限制。
+策略复制输入列表，最多256个活动ID、8192条配置路径、4096个环境名称、8192条文件路径和8192个provider/key组合。全部文本合计最多1MiB，provider名称按每个组合重复计费，各类重复项拒绝。配置路径沿上述严格`config_path`语法，仅精确命中，没有前缀授权；空ID列表明确选择空材料集合。`Bytes`默认16MiB，最大64MiB；每次准备先按**全部活动声明的max_bytes总和**预约，即使实际正文很短也不能越过声明额度。该额度不是原始配置、环境、投影、读取缓冲、临时容器、独立快照和调用方副本的合计内存限制。
 
-每轮完整检查活动ID是否存在、所有分片是否为已授权`config_path`、`env`或`file`、累计预约是否足够，再进行投影与材料读取。未授权、活动声明改用provider、总额不足或文件计划元数据无效时，整批在读取材料位置之前拒绝；合法的未活动声明不读材料，但它们的配置路径仍全部遮蔽。活动配置路径必须存在且是字符串，不把数字或子树转换为字节。每份材料先取得配置与环境字符串，再将它们与文件按声明顺序完整拼接，只解码一次，不trim、不补换行、不再次执行字符串中的表达式。
+每轮完整检查活动ID是否存在、所有分片是否为已授权`config_path`、`env`、`file`或`provider`、累计预约是否足够，再进行投影与材料读取。未授权、总额不足或文件计划元数据无效时，整批在读取材料位置之前拒绝；合法的未活动声明不读材料，但它们的配置路径仍全部遮蔽。活动配置路径必须存在且是字符串，不把数字或子树转换为字节。每份材料先取得配置与环境字符串，再将它们与文件、provider按声明顺序完整拼接，只解码一次，不trim、不补换行、不再次执行字符串中的表达式。
 
 环境分片必须同时提供`Environment *naml.Environment`和`EnvNames []string`。名称沿材料声明的1至255字节ASCII字母数字/下划线规则；省略名单禁止所有环境读取，即使Environment非nil也不会自动授权。提供非空名单但没有Environment返回`ErrConfigSecretInvalid`。构造使用`Environment.NarrowFallback`，原回退名单存在时只能取其子集，不能替换或扩大它；结构覆盖权限不提供材料读取权限。相同文本出现在Paths中也不能授权env来源。
 
@@ -222,7 +222,30 @@ Environment由宿主通过`naml.NewEnvironment`或明确的启动捕获创建，
 
 临时材料先复制进入独立快照，再逐份实际清除；任何取消、失败或异常都不交付部分结果，已准备而未交付的快照也会销毁。清除与结果日志属于原调用，不能把超时当作这些工作已经完成。成功交付后的材料快照归宿主管理，其Destroy不影响原候选、先前或并发构造的独立代；宿主已经取得的Copy副本仍须自行清除。最终交付检查之后、成功日志等待期间发生取消，不追溯撤销已完成结果。
 
-这个准备器使用内存配置、显式授权环境快照与固定根文件，没有provider访问能力，也不根据组件enabled字段推断活动ID。活动选择与策略生命周期由宿主控制；FileConfigReloader和FileConfigDriver不会自动调用它。provider来源绑定与consumer轮换需要相应的独立owner协议。
+provider分片必须同时提供`Providers *nasecret.ProviderRegistry`和`ProviderKeys []ConfigSecretProviderKey`。每个组合包含确切Provider名称和Key，沿nasecret的64字节名称及512字节引用约束；同一key在不同provider中是不同权限，不按名称或key前缀授权。省略名单禁止全部provider读取，即使传入注册表也不保留其能力；非空名单但无注册表返回ErrConfigSecretInvalid。构造逐组合调用Bind冻结独立来源句柄，缺失来源或非法引用立即拒绝，不读取adapter；之后替换原注册表变量、options字段或名单不会改变已冻结权限。
+
+```go
+policy, err := napp.NewConfigSecretResolver(ctx, napp.ConfigSecretOptions{
+    IDs:       []string{"service_key"},
+    Providers: registry,
+    ProviderKeys: []napp.ConfigSecretProviderKey{
+        {
+            Provider: "primary",
+            Key:      "team/service#field",
+        },
+    },
+})
+if err != nil {
+    return err
+}
+_ = policy
+```
+
+registry由宿主预先构造并独立初始化adapter及其信任根，准备器不解析`secret_providers`来创建网络客户端，也不从当前候选取得bootstrap凭据。显式绑定不证明远端权限或内容稳定；adapter须遵守[nasecret的缓冲移交合同](../nasecret/README.md)，执行目标/响应/重定向/凭据保护和真实响应关闭。所有provider分片与其它来源共享单材料编码输入及65536次Read额度，一次完整Provider.Read计一次，其内部I/O由adapter自身约束。返回缓冲处理后立即清除，原始adapter错误统一脱敏。
+
+存在活动provider时，整批权限预检之后、投影和材料准备之前建立**共同15秒总期限**，宿主context更早到期则采用更早期限，不为每个adapter或材料重新计时。未活动provider不访问，也不会单独启动这个预算。期限只阻止后续操作和未完成交付，不能抢占忽略ctx的adapter、真实Close或日志；宿主仍须等Resolve实际退出。最终交付检查后发生的取消不撤销已完成结果。默认格式化、JSON与slog不展开ConfigSecretProviderKey定位符。
+
+这个准备器不根据组件enabled字段推断活动ID。活动选择、独立启动信任和策略生命周期由宿主控制；FileConfigReloader和FileConfigDriver不会自动调用它，具体远端adapter与consumer轮换需要相应的独立owner协议。
 
 宿主自行准备材料时，也可对已完成适用脱敏的配置快照调用`WithSecrets(materials)`。它校验正代号一致且材料尚未销毁，返回独立的绑定句柄，捕获原配置与材料身份；替换原变量不会换掉已绑定内容。它不重新解析或脱敏配置、不复制材料正文、不取得Destroy权。单独的`NewConfigSnapshot`仍创建未绑定快照。
 

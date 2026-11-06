@@ -32,7 +32,7 @@ func observeConfigSecret(stage int, success bool, err error) {
 			index, reason, level = 1, "deadline_exceeded", slog.LevelWarn
 		case errors.Is(err, ErrConfigSecretCapacity):
 			index, reason, level = 2, "capacity", slog.LevelWarn
-		case errors.As(err, &materialErr) && (materialErr.Kind() == nasecret.InputTooLarge || materialErr.Kind() == nasecret.TooLarge || materialErr.Kind() == nasecret.SnapshotLimit || materialErr.Kind() == nasecret.ReferenceLimit || materialErr.Kind() == nasecret.ReadLimit):
+		case errors.As(err, &materialErr) && (materialErr.Kind() == nasecret.InputTooLarge || materialErr.Kind() == nasecret.TooLarge || materialErr.Kind() == nasecret.SnapshotLimit || materialErr.Kind() == nasecret.ReferenceLimit || materialErr.Kind() == nasecret.ReadLimit || materialErr.Kind() == nasecret.ProviderLimit):
 			index, reason, level = 2, "capacity", slog.LevelWarn
 		case errors.As(err, &materialErr) && materialErr.Kind() == nasecret.SourceChanged:
 			index, reason, level = 7, "source_changed", slog.LevelWarn

@@ -166,7 +166,48 @@ secret_providers:
 
 启用项无论是否已有消费者，都须通过完整声明门禁。token只接受env/file引用，不接受明文token、config_path或另一个provider，从声明结构排除provider启动依赖环。声明合格不证明凭据存在、文件可读、目标受信或远端可用，来源权限仍由宿主独立授予。
 
-本入口只处理已求值值，不重新求值字符串。FileConfigSource按前述启用规则保护停用字段，并冻结整个secret_providers控制树；其它来源须由宿主明确安排同样的求值边界。应用未自动装配该目录，宿主可显式构造`nasecret.NewVaultKV2Provider`并通过ConfigSecretOptions.ProviderKeys授权。计划的默认格式化、JSON及slog均不展开目标和bootstrap引用；声明日志使用固定有界门禁，不将目录元数据写入诊断。
+本入口只处理已求值值，不重新求值字符串。FileConfigSource按前述启用规则保护停用字段，并冻结整个secret_providers控制树；其它来源须由宿主明确安排同样的求值边界。计划的默认格式化、JSON及slog均不展开目标和bootstrap引用；声明日志使用固定有界门禁，不将目录元数据写入诊断。
+
+## 独立凭据授权与提供器集合
+
+`NewSecretProviderBuilder(ctx, SecretProviderOptions)`固定宿主的独立引导权限。`Access`中的每个`SecretProviderAccess`同时指定`Name`、`Endpoint`、`Mount`及恰一个`TokenEnv`或`TokenFile`，按完整组合精确匹配候选，不允许跨条目拼接权限，也不使用名称、URL或目录前缀授权。最多16项，同名拒绝，五个字段原文字节累计最多64KiB；名称64字节、目标4096字节、mount128字节、环境名255字节、规范相对文件路径4096字节。省略Access明确禁止全部provider。
+
+`Environment`必须由宿主显式提供，装配器仅保留所需TokenEnv名称的原权限子集，不捕获进程环境，不绕过原白名单；值固定在环境快照中，启动后修改进程环境或原句柄变量不会改变它。TokenFile只能在借入的`FileRoot *os.Root`中读取，宿主应在全部Build真实结束后关闭根。`RootCAs`为nil使用系统根，否则复制宿主信任池。构造只复制权限和信任，不读取token或访问网络。
+
+```go
+builder, err := napp.NewSecretProviderBuilder(ctx, napp.SecretProviderOptions{
+    Access: []napp.SecretProviderAccess{{
+        Name: "credentials",
+        Endpoint: "https://vault.example.com",
+        Mount: "secret",
+        TokenEnv: "VAULT_BOOTSTRAP_TOKEN",
+    }},
+    Environment: environment,
+    MaxInFlight: 16,
+})
+if err != nil {
+    return err
+}
+plans, err := napp.ParseSecretProviderDeclarations(ctx, raw)
+if err != nil {
+    return err
+}
+providers, err := builder.Build(ctx, plans, []string{"credentials"})
+if err != nil {
+    return err
+}
+registry := providers.Registry()
+```
+
+`Build`只装配显式选择的名称，最多16个，不接受重复；空名单交付空集合，不隐式选择全部启用项。它先检查**整批**名称存在、启用、完整授权组合及文件计划元数据，再读取任何token。未选择的声明不读取token；启用项的完整schema仍由ParseSecretProviderDeclarations校验。宿主授权的endpoint也必须通过[nasecret的目标门禁](../nasecret/README.md)，该adapter校验发生在取得本地token之后、任何网络请求之前。
+
+token从固定环境或根内普通文件原样读取，最多8192字节，不trim或补换行，不再次求值，adapter只接受非空可见ASCII。文件每次Build重新读取并真实关闭；新文件内容不会改变已有集合。每个adapter复制独立token后立即销毁临时SecretBytes；部分失败、取消、panic或Goexit都会退役已创建adapter，不交付部分集合。Build不发HTTP，环境字符串和标准库内部副本没有强擦除保证。
+
+返回的`SecretProviderSet`拥有全部adapter，`Registry()`交付独立注册表句柄。宿主仍须通过`ConfigSecretOptions.ProviderKeys`单独授予材料消费者确切(provider,key)权限；引导权限不等于材料读取权。每个集合的`MaxInFlight`默认16、范围1至256，所有provider共享，包含已经准入但尚未进入adapter的调用、HTTP、真实响应关闭及读取日志；满额立即拒绝，不另建等待队列。候选的timeout_ms和max_response_bytes继续受声明上限约束；各adapter期限只可缩短调用方context。
+
+宿主停止并等待完整材料解析工作后调用`providers.Close(ctx)`。Close先永久撤销整个集合的新读取资格，之前取得的注册表与绑定同样受限，再等待真实责任结束并清除所有token。等待取消不替换既有请求的期限、不转移责任到后台；最后一个真实读取会继续完成唯一退役，无须等待者重试才能清理。一个adapter的日志异常不会跳过其它adapter的关闭；异常继续传播，后续等待可见固定关闭失败。`Snapshot().Closed`表示物理清理完成，Close还等待集合最终日志；同步清理和日志不能被等待预算抢占。集合不排干Provider.Read交付后调用方继续进行的解码、快照或发布工作，也不拥有已经移交的材料。
+
+上述装配是显式宿主入口，不自动创建ConfigSecretResolver、不安装资源、不发布配置，也不接入FileConfigReloader或材料轮换。装配的本地引导使用传入ctx；ConfigSecretResolver的15秒材料预算从其自身权限预检后开始，若宿主需要引导和材料准备共用更短期限，应给两者传入同一个总预算context。默认格式化、JSON和slog隐藏授权定位符及集合内部状态；固定有界事件记录授权拒绝、装配完成、容量、停止准入和真实退役。
 
 ## 固定业务配置视图
 

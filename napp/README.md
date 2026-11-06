@@ -1,6 +1,8 @@
-# 应用生命周期与受管本地任务
+# 应用生命周期、配置来源与受管本地任务
 
 `napp` 让应用在所有必要组件准备完成后统一开放业务，并让执行责任真正结束后再关闭依赖。与 `nabudget`、`napart.Runner` 和 `nasched.Scheduler` 组合，可构建有界排队、可观察结果和可重复等待关闭的本地任务链。
+
+`FileConfigSource` 为应用固定启动时的文件来源和控制字段，后续候选使用同一环境与读取权限。来源合同改变时要求重启，完整候选交给宿主准备和应用资源。
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
@@ -64,9 +66,45 @@
 
 旧 `napart.Executor` 与包级 `nasched.Register/Start` 继续保留原接口。需要上述生命周期和受理凭据时使用实例化入口，不应从旧入口的同名能力推导这些保证。
 
+## 冻结文件配置来源
+
+先用 [naml](../naml/README.md) 构造 `FileConfigLoader`，固定借入的 `os.Root`、主文件、profile、环境快照、imports 权限和各阶段容量，再建立应用的来源实例：
+
+```go
+source, initial, err := napp.NewFileConfigSource(ctx, loader)
+if err != nil {
+    return err
+}
+// initial.Config() 提供完整值、来源指纹及观察计划，宿主显式准备资源。
+if err := source.Revalidate(ctx, initial); err != nil {
+    return err
+}
+
+candidate, err := source.Load(ctx)
+if err != nil {
+    return err
+}
+// 候选绑定和资源准备完成后、进入应用发布锁之前，再检查来源证据。
+if err := source.Revalidate(ctx, candidate); err != nil {
+    return err
+}
+```
+
+构造先读取主文件及活动 profile，只选择已经声明的 `yml`、`nacos`、`secret_providers` 及其依赖，冻结求值后的控制树和有序 imports，再完成同次引导证据的完整装配。任何失败都不交付来源实例或初始候选。后续 Load 重新读取引导并比较两份合同，全部相同才允许 Finish 读取导入正文；合法声明改变返回 `ErrConfigSourceRestartRequired`，无效声明或读取失败保留 naml 错误。拒绝不会改变启动合同，下次仍沿原合同判断。
+
+比较保留缺失与显式 null、整数与浮点、数组顺序和声明位置；对象键顺序不影响相等，非负有符号/无符号整数等值，浮点正负零等值。表达式写法或依赖可以变化，但求值后的控制字段必须相同。环境字符串的字面量身份保留，不因比较再次求值。全部控制段都冻结，包括当前未使用的字段；本入口没有 Nacos 或密钥 provider 适配器，也不自动识别禁用 provider 的专属凭据。需要字面量保护时，宿主在 loader 的受信 Hints 中显式声明。
+
+每次从新来源重新装配，删除字段、可选文件或通配命中不会保留旧值。固定通配规则内的命中变化和可选 profile 候选变化仍按 naml 的缺失、歧义与预算合同处理；新路径规则、模式和信任材料不能通过 Load 获得权限。同值文件变化可以改变 `Config().SourceFingerprint()`，与业务值身份分开。候选不可变，显式 getter 返回的容器副本不会改变来源合同。
+
+`FileConfigCandidate` 私有关联来源实例。Revalidate 拒绝 nil、未初始化及跨实例候选，即使两个来源共享同一 loader；完整复验成功也不构成文件系统事务。资源准备后应在发布锁外复验，再由应用的发布门禁处理停止和并发资格。`Config()` 可交给 `naml.FileWatcher.Reconcile` 更新观察基线；观察确认、候选接受和组件应用是不同动作，FileConfigSource 不自动完成其中任何发布。
+
+每轮沿 loader 的输入、解析、选择、完整求值与来源预算，控制树比较在各节点检查取消，不重新执行表达式。实例只保留固定 loader、启动控制树和声明列表，没有候选历史、定时器或内部工作队列。可并发调用，但各调用预算独立，宿主需约束总并发；真实文件读取和同步日志返回前仍占有调用责任，panic/Goexit 保持原语义并执行已有句柄清理。借入根由宿主在所有调用和 watcher 真正结束后关闭。
+
+来源启动、完整候选、复验成功和恢复记录 INFO；控制变化、容量或期限记录 WARN；读取、结构及异常退出记录 ERROR，正常取消 INFO。日志使用 `component=napp`、独立 `owner_id` 和固定 `config_source_start/load/revalidate` 操作，每阶段只有8类故障门禁，不按路径或输入增长。事件不输出路径、环境名称、正文、凭据、摘要或原始错误，正常返回的原始错误仍交给调用者。日志成功仅表示该阶段完整结束。
+
 ## 能力边界
 
-这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga、跨数据源事务或运行中配置重载。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
+这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga、跨数据源事务或自动运行中资源重载。FileConfigSource 提供来源候选门禁，尚无统一配置视图发布器、组件应用状态或命名连接集合冻结；这些规则仍由宿主管理。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
 
 `hystrix` 的通用与 HTTP 限时路径在正文真实退出后才归还并发额度。超时响应不证明外部效果未发生；它没有完整应用 owner 或断路器状态机。没有业务超时时，同步执行仍依赖正文响应传入 context。限时 HTTP 路径缓冲响应，不适用于流式输出，输出大小还需由业务入口限制。
 

@@ -94,6 +94,14 @@ func validSecretEnvironmentName(name string) bool {
 	return secretReferenceText(name, 255) && !strings.ContainsAny(name, "-.") && secretASCIIName(name)
 }
 
+// validSecretFilePath 业务作用：对宿主授权和候选声明统一执行规范相对路径约束，避免隐式清洗改变文件身份。
+// 参数说明：
+// - path：相对于宿主固定根的路径原文，最多4096个UTF-8字节。
+// 返回：非空、本地、非根路径、无控制字符且Clean不改写时成立；不访问文件系统或判断文件存在。
+func validSecretFilePath(path string) bool {
+	return secretReferenceText(path, nasecret.MaxFilePathBytes) && path != "." && filepath.IsLocal(path) && filepath.Clean(path) == path
+}
+
 // parseSecretFragment 业务作用：识别唯一外部标签和严格来源元数据，不根据候选内容取得任何来源能力。
 // 参数说明：
 // - value：分片节点，只能包含config_path、env、file、provider之一。
@@ -132,7 +140,7 @@ func parseSecretFragment(value any) (secretFragment, error) {
 				return fragment, ErrSecretDeclarationsInvalid
 			}
 		case "file":
-			if !secretReferenceText(fragment.reference, nasecret.MaxFilePathBytes) || fragment.reference == "." || !filepath.IsLocal(fragment.reference) || filepath.Clean(fragment.reference) != fragment.reference {
+			if !validSecretFilePath(fragment.reference) {
 				return fragment, ErrSecretDeclarationsInvalid
 			}
 		default:

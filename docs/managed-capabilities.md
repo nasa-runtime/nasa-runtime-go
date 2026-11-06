@@ -47,4 +47,6 @@ FileConfigReloader 支持显式触发的本地候选加载、准备、来源复�
 
 日志纯输出规则可由 nalog.PrepareOutputRules 锁外编译，在共享应用门禁内无I/O安装，再锁外Release记录结果；争用或基线变化拒绝且保持当时输出。该候选保留原文件writer。完整文件配置使用LogManager.Prepare，预留进程唯一候选后锁外打开文件、门禁内发布新队列、门禁外Release旧文件；新记录保持有界，实际写入等待全部旧文件真正退出。安装状态与旧文件回收失败分别观察，配置owner须先于日志manager排干。
 
+FileConfigReloader可显式冻结启动时的完整配置段或enabled=true名称集合；规则变化在资源准备和来源观察接受前拒绝整帧，保留当前视图及目标last-success。启动基线持续计入保留预算，恢复初始合同后可继续加载。
+
 [生命周期细节](../napp/README.md) · [组件索引](../README.md)

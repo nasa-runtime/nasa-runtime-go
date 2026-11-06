@@ -16,6 +16,8 @@ var configReloadConstructionFaults [16]nalog.EventGate
 // 返回：固定索引、原因和级别，回收责任未证明释放时保持ERROR，普通等待期限为WARN。
 func configReloadReason(err error) (int, string, slog.Level) {
 	switch {
+	case errors.Is(err, ErrConfigReloadRestartRequired):
+		return 1, "restart_required", slog.LevelWarn
 	case errors.Is(err, ErrConfigReloadInvalid), errors.Is(err, ErrConfigApplyInvalid):
 		return 0, "invalid", slog.LevelError
 	case errors.Is(err, ErrConfigReloadBusy):

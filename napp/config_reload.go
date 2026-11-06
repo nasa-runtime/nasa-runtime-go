@@ -45,9 +45,11 @@ type ConfigReloadTarget struct {
 
 // ConfigReloadOptions 固定候选的全局校验、有效快照保留额度与整批回收期限。
 type ConfigReloadOptions struct {
+	// Frozen 固定启动值或显式启用名称集合；变化拒绝整帧，规则在构造时复制，不隐式冻结任何组件路径。
+	Frozen []ConfigFreezeRule
 	// Validate 可选的全局候选结构门禁，构造及每次加载后调用；失败不准备目标或发布，不能改变当前运行态。
 	Validate func(context.Context, *naml.Resolution) error
-	// RetainedBytes 默认8MiB，累计不同有效/期望快照的确定JSON字节；不包含宿主旧视图及资源内存，不是RSS。
+	// RetainedBytes 默认8MiB，累计不同有效/期望及启动冻结快照的确定JSON字节；不包含宿主旧视图及资源内存，不是RSS。
 	RetainedBytes int
 	// CleanupTimeout 默认5秒，整批共用一次期限；期限拒绝或回收失败保留对象并停止reload，实际成功优先。
 	CleanupTimeout time.Duration
@@ -86,14 +88,16 @@ type ConfigReloaderState struct {
 // FileConfigReloader 串行准备固定来源的候选并跟踪各目标最后成功快照，不创建轮询任务。
 // 使用后不可复制；借入来源根、应用与日志必须覆盖实际Reload及Drain责任。
 type FileConfigReloader struct {
-	mu        sync.Mutex
-	id        uint64
-	source    *FileConfigSource
-	store     *ConfigStore
-	gate      *Gate
-	targets   []ConfigReloadTarget
-	options   ConfigReloadOptions
-	current   *ConfigSnapshot
+	mu      sync.Mutex
+	id      uint64
+	source  *FileConfigSource
+	store   *ConfigStore
+	gate    *Gate
+	targets []ConfigReloadTarget
+	options ConfigReloadOptions
+	current *ConfigSnapshot
+	// initial 仅在声明冻结规则时保留，并计入retained，不能让比较基线随成功更新漂移。
+	initial   *ConfigSnapshot
 	digest    [32]byte
 	effective []*ConfigSnapshot
 	retained  map[*ConfigSnapshot]int
@@ -160,6 +164,10 @@ func NewFileConfigReloader(ctx context.Context, source *FileConfigSource, initia
 		}
 		frozen[index] = target
 	}
+	options.Frozen, err = freezeConfigRules(ctx, current.snapshot, options.Frozen)
+	if err != nil {
+		return nil, err
+	}
 	if options.Validate != nil {
 		if err := options.Validate(ctx, current.snapshot.resolution); err != nil {
 			if cause := ctx.Err(); cause != nil {
@@ -185,9 +193,22 @@ func NewFileConfigReloader(ctx context.Context, source *FileConfigSource, initia
 	for index := range effective {
 		effective[index] = current.snapshot
 	}
+	var pinned *ConfigSnapshot
+	if len(options.Frozen) != 0 {
+		pinned = current.snapshot
+	}
 	return &FileConfigReloader{
-		id: applicationSequence.Add(1), source: source, store: store, gate: gate, targets: frozen, options: options, current: current.snapshot,
-		digest: initial.config.Fingerprint().Digest(), effective: effective, retained: map[*ConfigSnapshot]int{current.snapshot: size},
+		id:        applicationSequence.Add(1),
+		source:    source,
+		store:     store,
+		gate:      gate,
+		targets:   frozen,
+		options:   options,
+		current:   current.snapshot,
+		digest:    initial.config.Fingerprint().Digest(),
+		effective: effective,
+		retained:  map[*ConfigSnapshot]int{current.snapshot: size},
+		initial:   pinned,
 	}, nil
 }
 

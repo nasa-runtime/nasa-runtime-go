@@ -293,6 +293,41 @@ prepareHTTP 是宿主提供的函数，签名为 `func(context.Context, any, boo
 
 FileConfigReloader 自身不创建后台循环。需要自动触发时可使用 FileConfigDriver；驱动存活期间，直接 Reload 与第二个驱动均返回 ErrConfigReloadBusy。当前没有 secret 材料轮换及内置命名连接热替换策略，不能将同值轮询当成隐式组件重试。nalog完整候选安装成功只表示路由及新队列已发布；Release的期限或旧文件失败仍会停止reloader并保留候选，Drain幂等释放不抹除候选RetirementErr。日志manager须在reloader真正排干之后关闭。所有事件通过 nalog，来源、准备器、配置值和错误正文不会进入日志，固定门禁保留拒绝及恢复计数。
 
+## 启动配置冻结约束
+
+FileConfigReloader 可以通过 `ConfigReloadOptions.Frozen` 声明运行期间不可变的业务合同。例如完整冻结发现连接和信任设置，同时只冻结HTTP资源的启用名称集合：
+
+```go
+options := napp.ConfigReloadOptions{
+    Frozen: []napp.ConfigFreezeRule{
+        {
+            Path: "discovery",
+            Mode: napp.ConfigFreezeValue,
+        },
+        {
+            Path: "trust",
+            Mode: napp.ConfigFreezeValue,
+        },
+        {
+            Path: "http_clients",
+            Mode: napp.ConfigFreezeEnabledNames,
+        },
+    },
+}
+```
+
+路径及模式在构造时复制。最多64条规则，路径文本合计最多64 KiB；每条仍遵守naml的4096字节、128段严格路径，空路径表示全树。重复的字面路径或未知模式拒绝构造；重叠路径和词法不同但指向同一节点的路径分别占额度。没有默认隐式冻结的组件路径，宿主应按实际资源owner声明；这不会自动创建或轮换SQL、Redis、HTTP等客户端。
+
+`ConfigFreezeValue`是零值模式，比较完整已求值子树。对象次序不影响结果，数组次序有意义；缺失和null、整数和浮点不同，非负有符号与无符号整数可等值，浮点正负零等值。不会对环境字面量再次求值。
+
+`ConfigFreezeEnabledNames`只比较对象条目中enabled恰为布尔true的名称集合。已有启用名称的参数可以变化；增加、删除或停用启用名称会被拒绝。缺失、null、非对象、缺少enabled或enabled为其它类型时不计入集合；该模式不替代结构校验，宿主应在Validate中拒绝业务不允许的形状、类型及参数。名称按原文比较，不trim、改大小写或当作路径解释。
+
+每次候选先经过宿主Validate，再检查冻结规则，随后才复验来源、准备目标及接受观察。任何冻结差异返回 `ErrConfigReloadRestartRequired`，拒绝整帧；业务ConfigStore、目标last-success及来源已接受观察保持原状。这与某目标Prepare为nil时发布期望视图并记录该目标RestartRequired不同。拒绝不自动停止reloader或关闭业务准入；材料恢复到启动合同后可以继续，自动驱动保留待处理通知并按既有间隔重试。
+
+所有规则始终与构造时的实际初始快照比较。即使其它目标已多次成功更新，初始基线仍计入RetainedBytes，后续最坏保留额度不足时会在资源准备前返回ErrConfigReloadCapacity；预算不能以预期更新成功后的释放抵扣。每条规则分别读取初始与候选的受限子树，不保留新的历史投影表；规则数量限制总比较次数，RetainedBytes仍不是RSS上限。
+
+冻结拒绝使用固定WARN来源，成功恢复记录抑制数。路径、名称集合和值不进入事件。日志实际结束前仍占Reload名额，StopAdmission和状态查询不持日志I/O锁。imports、yml、nacos及secret_providers的来源权限仍由更早的FileConfigSource门禁冻结；这里约束完整求值之后的业务配置。
+
 ## 自动文件来源驱动
 
 `StartFileConfigDriver(lifetime, reloader, baseline, options)` 独占借用一个 FileConfigReloader，拥有一个 naml.FileWatcher 和一个串行重扫循环。baseline 必须来自同一 FileConfigSource，最终值等于 reloader 当前期望值，并通过启动时的完整来源复验；可以是重新加载得到的同值来源候选。初始化失败归还借用权，已启动的观察器真实结束后才返回。驱动不会关闭来源根、ConfigStore、当前业务资源或借入 reloader。

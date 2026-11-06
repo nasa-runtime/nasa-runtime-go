@@ -109,6 +109,10 @@ func (r *FileConfigReloader) reloadCandidate(ctx context.Context) (report Config
 			return report, accepted, ErrConfigReloadValidation
 		}
 	}
+	// 启动合同先于资源准备和观察接受；整帧拒绝不会把新名称或权限配给仍在服务的旧owner。
+	if err := r.checkFrozenConfig(ctx, candidate.config.Resolution()); err != nil {
+		return report, accepted, err
+	}
 	// 全局校验可能等待外部材料，已知来源变化不能继续准备或把同值候选标为已观察。
 	if err := r.source.Revalidate(ctx, candidate); err != nil {
 		return report, accepted, err
@@ -268,10 +272,14 @@ func (r *FileConfigReloader) reserveConfigSnapshot(size int) error {
 
 // pruneConfigSnapshots 业务作用：在成功发布并更新有效基线后释放不再由本owner需要的历史快照引用。
 // 参数说明: 无。
-// 返回：无I/O；调用方持有mu，当前期望及任一目标最后成功快照继续保留。
+// 返回：无I/O；调用方持有mu，当前期望、任一目标最后成功快照及声明冻结规则时的启动快照继续保留。
 func (r *FileConfigReloader) pruneConfigSnapshots() {
 	used := make(map[*ConfigSnapshot]struct{}, len(r.effective)+1)
 	used[r.current] = struct{}{}
+	// 启动冻结值是持续安全基线，当前目标全部更新后仍不能删除它或漏记保留预算。
+	if r.initial != nil {
+		used[r.initial] = struct{}{}
+	}
 	for _, snapshot := range r.effective {
 		used[snapshot] = struct{}{}
 	}

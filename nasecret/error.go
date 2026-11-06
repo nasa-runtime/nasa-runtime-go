@@ -43,7 +43,7 @@ const (
 	ReadLimit ErrorKind = "read_limit"
 	// Unreadable 表示来源读取失败、返回非法长度或连续100次无进展，不保留底层错误正文。
 	Unreadable ErrorKind = "unreadable"
-	// InvalidReference 表示根能力缺失或文件路径不符合规范相对路径合同。
+	// InvalidReference 表示根能力、来源选择或定位元数据不符合显式引用合同。
 	InvalidReference ErrorKind = "invalid_reference"
 	// ReferenceLimit 表示文件定位文本超过单项或累计元数据额度。
 	ReferenceLimit ErrorKind = "reference_limit"
@@ -57,6 +57,14 @@ const (
 	SourceChanged ErrorKind = "source_changed"
 	// CloseFailed 表示本次打开的文件未能成功关闭，材料不会交付。
 	CloseFailed ErrorKind = "close_failed"
+	// InvalidProvider 表示注册名称、adapter或绑定句柄无效，不执行外部读取。
+	InvalidProvider ErrorKind = "invalid_provider"
+	// MissingProvider 表示固定注册表没有该来源，不使用其它adapter回退。
+	MissingProvider ErrorKind = "missing_provider"
+	// ProviderLimit 表示固定注册表超过16份adapter，整批拒绝。
+	ProviderLimit ErrorKind = "provider_limit"
+	// ProviderFailed 表示adapter返回失败，不保留可能含响应正文或凭据的原始错误。
+	ProviderFailed ErrorKind = "provider_failed"
 )
 
 // SecretError 仅保留经过校验的ID与固定分类，默认格式化和日志不展开ID。

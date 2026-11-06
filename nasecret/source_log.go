@@ -30,9 +30,9 @@ func observeSecretSources(sources, files, calls int, err error, normal bool) {
 			index, reason, level = 1, "deadline_exceeded", slog.LevelWarn
 		case errors.As(err, &failure):
 			switch failure.Kind() {
-			case InputTooLarge, TooLarge, TooManyFragments, ReferenceLimit, ReadLimit:
+			case InputTooLarge, TooLarge, TooManyFragments, ReferenceLimit, ReadLimit, ProviderLimit:
 				index, reason, level = 2, "capacity", slog.LevelWarn
-			case InvalidID, InvalidEncoding, InvalidLimit, InvalidContext, InvalidReference, InvalidReader, NoFragments:
+			case InvalidID, InvalidEncoding, InvalidLimit, InvalidContext, InvalidReference, InvalidReader, InvalidProvider, MissingProvider, NoFragments:
 				index, reason = 3, "invalid_source"
 			case Unsupported:
 				index, reason = 4, "unsupported"

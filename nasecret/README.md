@@ -1,8 +1,8 @@
 # nasecret
 
-`nasecret` 把宿主已取得授权的内存、Reader或固定根内文件分片按声明顺序拼接，执行一次严格解码，并把结果保存在不暴露内部可写切片的容器中。Reader与文件可交错排列，共享整批编码输入和读取次数预算，在全部文件真实关闭后才交付材料。也可将多个材料复制为独立的同代快照，用私有摘要识别新增、移除和正文变化。输入、读取次数、单项材料、快照总量与目录数量都有硬上限；失败不交付部分结果。读取返回独立副本，主动销毁清除对象自己的存储并关闭后续复制资格。
+`nasecret` 把宿主已取得授权的内存、Reader、固定根文件或显式绑定provider分片按声明顺序拼接，执行一次严格解码，并把结果保存在不暴露内部可写切片的容器中。Reader、文件与provider可交错排列，共享整批编码输入和读取次数预算，在全部文件真实关闭、adapter真实返回后才交付材料。也可将多个材料复制为独立的同代快照，用私有摘要识别新增、移除和正文变化。输入、读取次数、单项材料、快照总量与目录数量都有硬上限；失败不交付部分结果。读取返回独立副本，主动销毁清除对象自己的存储并关闭后续复制资格。
 
-宿主预先授权内存、Reader或`os.Root`根能力。组件不读取进程环境、不请求远端provider、不解析普通配置中的秘密引用，也不执行参与者轮换。来源权限、配置脱敏、代号分配与资源发布由宿主安排。材料ID只作业务关联，不授予文件路径或远端访问权限。
+宿主预先授权内存、Reader、`os.Root`根能力或独立初始化的provider。组件不读取进程环境、不隐式构建网络客户端、不解析普通配置中的秘密引用，也不执行参与者轮换。来源权限、provider的独立启动信任、配置脱敏、代号分配与资源发布由宿主安排。材料ID只作业务关联，不授予文件路径或远端访问权限。
 
 ## 使用
 
@@ -117,7 +117,7 @@ Close失败不交付材料，返回CloseFailed；同时存在其它原因时通�
 
 ## 混合Reader与文件分片
 
-`DecodeSources(ctx, root, options, sources, readerOptions)`接受有序`[]nasecret.Source`，每项必须恰好设置Reader或File。整个列表、typed nil、编码预算和全部文件路径在任何Read/Open之前校验并冻结；无文件时root可以为nil，纯Reader调用不受文件平台限制。存在文件时沿用FilePlan的固定根、规范路径、累计64KiB、普通文件和元数据复核规则，不从Reader、材料ID或配置正文推导文件权限。
+`DecodeSources(ctx, root, options, sources, readerOptions)`接受有序`[]nasecret.Source`，每项必须恰好设置Reader、File或Provider。整个列表、typed nil、provider绑定、编码预算和全部文件路径在任何Read/Open之前校验并冻结；无文件时root可以为nil，Reader与provider调用不受文件平台限制。存在文件时沿用FilePlan的固定根、规范路径、累计64KiB、普通文件和元数据复核规则，不从Reader、材料ID或配置正文推导文件权限。
 
 ```go
 material, err := nasecret.DecodeSources(ctx, root, nasecret.DecodeOptions{
@@ -139,9 +139,43 @@ defer material.Destroy()
 
 示例中的prefix、suffix由宿主独占借出，root在整个调用中保持有效。每个文件真实Close完成后才进入下一份Reader或文件；借用Reader即使实现io.Closer也不会被关闭，Root同样仍由宿主关闭。任意来源失败即停止后续消费，不回退、不重新打开或重试已经消费的来源。重复路径按位置重复读取。
 
-全部来源合计最多32项，共用同一ReadCalls和编码输入预算，切换来源不重置计数。输入上限按完整编码计算，例如16MiB最终材料可接受32MiB十六进制输入，文件大小预检使用前缀消费后的剩余额度。全部EOF、复核和Close成功后只解码一次，编码字符可跨来源边界，不能把每个文件先按Raw解码再拼接代替这一合同。
+全部来源合计最多32项，共用同一ReadCalls和编码输入预算，切换来源不重置计数。一次完整Provider.Read计一次，adapter内部网络或存储操作由其自身约束，不冒充这层ReadCalls已覆盖的工作。输入上限按完整编码计算，例如16MiB最终材料可接受32MiB十六进制输入，文件大小预检和provider调用参数使用前缀消费后的剩余额度。全部Reader EOF、文件复核及Close和provider读取成功后只解码一次，编码字符可跨来源边界，不能把每个文件先按Raw解码再拼接代替这一合同。
 
 失败或异常清除本次读取与拼接缓冲，不交付部分材料。真实Read、Close及终态日志仍属于原调用；最终解码完成后的日志等待期间发生取消，不撤销已经完成的结果。完成事件中的closed_files只计本次成功读取、复核和关闭的文件，不表示其它失败路径遗漏关闭。Source的默认格式化、结构化日志和JSON不会展开Reader内部数据或File路径；显式访问公开字段的宿主仍须保护这些数据。
+
+## 固定provider与缓冲移交
+
+宿主先用`NewProviderRegistry(map[string]Provider)`冻结最多16个adapter，再调用`registry.Bind(name, key)`取得不可变`ProviderFragment`，作为`Source{Provider: fragment}`交给DecodeSources。注册和绑定不调用adapter；空注册表合法，名称必须为1至64个ASCII字母数字或`-_.`，key为1至512字节有效UTF-8且无控制字符。名称和key不做trim、大小写或路径规范化，具体key协议由adapter进一步校验。注册映射被复制，之后修改原map或替换变量不会改变既有绑定；nil和typed nil来源拒绝。
+
+```go
+registry, err := nasecret.NewProviderRegistry(map[string]nasecret.Provider{
+    "primary": adapter,
+})
+if err != nil {
+    return err
+}
+fragment, err := registry.Bind("primary", "team/service#field")
+if err != nil {
+    return err
+}
+material, err := nasecret.DecodeSources(ctx, nil, nasecret.DecodeOptions{
+    ID:       "service/signing-key",
+    Encoding: nasecret.Raw,
+    MaxBytes: 64 << 10,
+}, []nasecret.Source{
+    {Provider: fragment},
+}, nasecret.ReaderOptions{})
+if err != nil {
+    return err
+}
+defer material.Destroy()
+```
+
+adapter由宿主提供并实现`Read(ctx, key, maximum) ([]byte, error)`。maximum是整批剩余编码输入字节数，可能为0，最多32MiB；adapter应在分配和读取时执行该额度。成功表示完整分片，空分片可与其它来源拼接。返回的非nil切片无论是否伴随error，都把**完整capacity的独占分配**移交组件；adapter不得再保留、读取、写入或复用它，也不能交付共享缓存或其它对象的子切片。组件在复制前再次检查长度，处理后清除全部capacity，再记录读取终态；超限、错误、取消、panic/Goexit或日志异常均不将部分材料交给调用方。adapter尚未返回的缓冲和内部副本仍由adapter负责。
+
+原始adapter错误统一变为ProviderFailed，不向错误或日志保留响应、token或任意底层正文。调用方context在实际返回后已经取消时，保留对应取消或期限错误。一个声明只调用一次，不隐式重试、回退或生成后台goroutine；调用正在阻塞时，即使context到期，调用者仍须等待adapter真实返回。读取完成日志之后、最终解码之前仍会检查取消。注册表和绑定不关闭adapter，宿主须在全部使用者真实结束后释放其连接、凭据和其它资源。
+
+adapter是宿主受信代码：框架无法约束它未返回的内部分配、自动重试或网络访问，也不提供缺省超时。宿主必须给出适当context预算，并由具体adapter落实目标授权、响应上限、重定向、响应关闭、凭据保护与并发合同。bootstrap凭据与信任根须来自独立来源，不能反向依赖同一provider的输出。此入口没有内置Vault/OpenBao/KMS客户端，不自动解析应用的provider声明或授予所有key访问权；公开的注册表Bind能力只能交给已授权的宿主代码。注册表、绑定和Source的默认格式化、JSON、slog均不展开名称、key或adapter。
 
 ## 所有权与销毁
 
@@ -204,6 +238,6 @@ if found {
 
 SecretBytes的默认格式化只显示类型、长度与销毁状态，JSON序列化不输出内部字段。安全格式化不阻止宿主显式记录Copy得到的明文，调用方仍须维持敏感数据边界。
 
-组件借用`nalog.For("nasecret")`，由宿主初始化和关闭日志。来源读取完成、文件计划准备、完整加载、混合来源完成、解码完成、整代准备完成与主动销毁为INFO；容量、已知来源变化、已销毁读取和等待期限为WARN；非法规格、来源读取或关闭失败、解码失败、空材料和异常退出为ERROR；取消为INFO。来源读取、文件计划与加载、混合来源、真实关闭、单材料解码、单材料复制、整代构造、快照读取及变化比较各有固定有界失败门禁，保留抑制数与恢复事件，正常复制和比较不逐次记录。来源事件只含固定类别、数量和成功字节规模，不展开Root、Reader、定位符或底层错误；失败时不把计数解释为已消费正文总量。准备完成不表示业务资源已经发布。
+组件借用`nalog.For("nasecret")`，由宿主初始化和关闭日志。来源读取完成、文件计划准备、完整加载、provider注册/绑定/读取、混合来源完成、解码完成、整代准备完成与主动销毁为INFO；容量、已知来源变化、已销毁读取和等待期限为WARN；非法规格、来源读取或关闭失败、解码失败、空材料和异常退出为ERROR；取消为INFO。来源读取、文件计划与加载、provider各阶段、混合来源、真实关闭、单材料解码、单材料复制、整代构造、快照读取及变化比较各有固定有界失败门禁，保留抑制数与恢复事件，正常复制和比较不逐次记录。来源事件只含固定类别、数量和成功字节规模，不展开Root、Reader、adapter、定位符或底层错误；失败时不把计数解释为已消费正文总量。准备完成不表示业务资源已经发布。
 
 清除状态先于日志，存储锁不跨context调用或日志I/O。同步输出属于原调用的真实责任，取消不能把输出从原调用分离；宿主应把日志系统的关闭排在所有使用者真正退出之后。

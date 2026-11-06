@@ -14,6 +14,7 @@ const MaxReloadTargets = 1024
 const MaxReloadTargetBytes = MaxResourceNameBytes
 
 var ErrConfigSnapshotInvalid = errors.New("napp: invalid configuration snapshot")
+var ErrConfigSectionMissing = errors.New("napp: configuration section is missing")
 var ErrConfigViewInvalid = errors.New("napp: invalid configuration view or target status")
 var ErrConfigViewCapacity = errors.New("napp: configuration target capacity exceeded")
 
@@ -47,6 +48,7 @@ type ConfigView struct {
 }
 
 var configViewFaults [2][2]nalog.EventGate
+var configAccessFaults [2][9]nalog.EventGate
 
 // NewConfigSnapshot 业务作用：固定完整求值结果与正的期望版本，使一次业务操作可持有稳定配置。
 // 参数说明：
@@ -127,19 +129,91 @@ func (s *ConfigSnapshot) Tree() map[string]any {
 
 // Bind 业务作用：只从本快照绑定宿主类型，避免业务操作在字段读取之间切换期望版本。
 // 参数说明：
-// - ctx：复制前及绑定过程的取消和期限。
+// - ctx：逐节点复制和绑定过程的取消及期限。
 // - binder：宿主固定输入、目标容量和未知字段策略的 naml 绑定器。
 // - target：宿主独占的非nil目标指针，全部绑定成功才替换其值。
 // 返回：成功绑定报告；失败保持原目标，沿 naml 错误和日志语义，不读取更新版本或重新求值表达式。
 func (s *ConfigSnapshot) Bind(ctx context.Context, binder *naml.Binder, target any) (naml.BindReport, error) {
+	return s.BindSection(ctx, "", binder, target)
+}
+
+// Lookup 业务作用：从同一固定快照取得独立子树，避免组件读取时复制无关配置或再次解释表达式。
+// 参数说明：
+// - ctx：路径遍历、复制及交付前的取消和期限。
+// - path：naml确切字段和数组路径，空串表示根，最多4096字节和128段。
+// 返回：节点副本及是否存在，缺失与显式null保持区别；无效快照或路径、取消均不交付部分结果。
+func (s *ConfigSnapshot) Lookup(ctx context.Context, path string) (value any, exists bool, err error) {
+	completed := false
+	defer func() {
+		observeConfigAccess(0, s.Version(), completed, err)
+	}()
+	if s == nil || s.version == 0 || s.resolution == nil {
+		return nil, false, ErrConfigSnapshotInvalid
+	}
+	value, exists, err = s.resolution.Lookup(ctx, path)
+	completed = err == nil
+	return value, exists, err
+}
+
+// BindSection 业务作用：只对固定快照中的一个配置段执行受检类型绑定，不把未声明的段默认为零值。
+// 参数说明：
+// - ctx：节点读取和绑定的取消及期限。
+// - path：naml确切字段和数组路径，空串表示整个快照。
+// - binder：宿主固定策略的绑定器，对选中节点执行独立输入和目标预算。
+// - target：宿主独占的非nil目标指针，完整成功才替换。
+// 返回：成功绑定计数；缺失返回ErrConfigSectionMissing，显式null交给目标类型判断，失败保持原目标。
+func (s *ConfigSnapshot) BindSection(ctx context.Context, path string, binder *naml.Binder, target any) (report naml.BindReport, err error) {
+	completed := false
+	defer func() {
+		observeConfigAccess(1, s.Version(), completed, err)
+	}()
 	if ctx == nil || binder == nil || s == nil || s.version == 0 || s.resolution == nil {
-		observeConfigView(0, 0, 0, ErrConfigSnapshotInvalid)
 		return naml.BindReport{}, ErrConfigSnapshotInvalid
 	}
 	if err := ctx.Err(); err != nil {
 		return naml.BindReport{}, err
 	}
-	return binder.Bind(ctx, s.resolution.Tree(), target)
+	value, exists, err := s.Lookup(ctx, path)
+	if err != nil {
+		return naml.BindReport{}, err
+	}
+	if !exists {
+		// 必需段缺失不能转换为零值配置，否则可能把未声明的目标误报为已准备。
+		return naml.BindReport{}, ErrConfigSectionMissing
+	}
+	report, err = binder.Bind(ctx, value, target)
+	completed = err == nil
+	return report, err
+}
+
+// observeConfigAccess 业务作用：分别观察快照读取与段绑定的固定失败，正常读取缺失不冒充必需段绑定成功。
+// 参数说明：
+// - phase：读取或绑定的固定阶段位置。
+// - version：本次固定快照版本，非法接收者可能为0。
+// - completed：实际调用是否完整返回成功。
+// - err：正常返回错误；未完成且nil表示异常退出。
+// 返回：只有失败与恢复输出有限事件，不逐次记录正常读取，也不输出字段路径或材料。
+func observeConfigAccess(phase int, version uint64, completed bool, err error) {
+	operation := [...]string{"config_snapshot_lookup", "config_snapshot_bind"}[phase]
+	if !completed {
+		index, reason, level := configSourceReason(err)
+		if errors.Is(err, ErrConfigSnapshotInvalid) {
+			index, reason, level = 0, "invalid", slog.LevelError
+		} else if errors.Is(err, ErrConfigSectionMissing) {
+			index, reason, level = 8, "missing_section", slog.LevelError
+		} else if index == 6 {
+			reason = "read_failed"
+		}
+		if decision := configAccessFaults[phase][index].Failure(); decision.Emit {
+			applicationLogger.Log(context.Background(), level, "configuration snapshot access rejected", "operation", operation, "version", version, "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		return
+	}
+	for index := range configAccessFaults[phase] {
+		if decision := configAccessFaults[phase][index].Recovery(); decision.Emit {
+			applicationLogger.Info("configuration snapshot access completed after rejection", "operation", operation, "version", version, "category", index, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+	}
 }
 
 // Snapshot 业务作用：取得视图固定的期望快照，保持后续多次读取的版本一致。

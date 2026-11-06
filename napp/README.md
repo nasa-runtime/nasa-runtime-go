@@ -154,6 +154,8 @@ _ = view
 
 构造快照不重新求值、读取来源、脱敏或安装资源。宿主负责在构造前完成来源合同、适用的结构校验和敏感材料边界，并在真正发布时管理版本递增；构造器本身允许独立创建相同或更小的正版本。快照只保留 Resolution，不持有 FileConfig、根句柄或全局更新入口。`Tree()` 返回容器副本，正文可能敏感；默认格式化与结构化日志只显示版本和规模。
 
+需要显式遮蔽普通配置中的字段时，可先对已求值Resolution调用`Redact(ctx, paths)`，再把完整返回值传给NewConfigSnapshot。投影不重新执行表达式，未指定字段保持原样；原候选仍归宿主保护。FileConfigReloader和FileConfigDriver目前不会自动执行这个投影，也不会自动解析秘密声明或绑定同代材料快照；独立构造一个脱敏ConfigView不代表自动重载链已经具备该材料边界。
+
 `Lookup(ctx, path)` 只复制同一快照中的选定子树，沿用 naml 的严格字段与数组路径；空串表示根，最多4096字节和128段，不把 `/` 当作分隔符。存在的 null 与缺失分别返回 `nil, true, nil` 和 `nil, false, nil`。完整路径在遍历前校验，路径、逐节点复制和交付前均有取消边界。
 
 `BindSection(ctx, "log", binder, &settings)` 使用显式复用的 naml Binder，仅对所选段执行独立输入与目标预算。缺失返回 `ErrConfigSectionMissing` 并保留原目标；显式 null 由目标类型判断是否接受，未知字段沿 Binder 策略处理。`Bind(ctx, binder, &settings)` 等价于绑定空路径的完整树。

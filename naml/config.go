@@ -118,7 +118,7 @@ type Options struct {
 	Hints map[string]ValueHint
 }
 
-// Report 是候选规模与实际求值消耗，不含配置正文或依赖名称。
+// Report 是原始候选规模与实际求值消耗，不含配置正文或依赖名称；脱敏投影保留此求值记录，不用它表示投影后树的当前尺寸。
 type Report struct {
 	Nodes               int
 	TextBytes           int
@@ -274,9 +274,9 @@ func (r *Resolution) Tree() map[string]any {
 	return copyValue(r.tree).(map[string]any)
 }
 
-// Report 业务作用：提供可以用于观测的有限规模摘要。
+// Report 业务作用：提供原始候选求值过程的有限规模摘要，脱敏投影不伪造新的求值消耗。
 // 参数说明: 无。
-// 返回：独立计数，不包含原值、环境名称或字段路径。
+// 返回：独立的原始求值计数，不包含原值、环境名称或字段路径；Redact结果沿用源候选的此记录。
 func (r *Resolution) Report() Report {
 	return r.report
 }
@@ -297,7 +297,7 @@ func (r *Resolution) EnvironmentAccesses() map[string][]string {
 
 // String 业务作用：阻止配置候选通过普通格式化泄漏正文。
 // 参数说明: 无。
-// 返回：只含节点规模的摘要。
+// 返回：只含原始求值节点规模的摘要，脱敏投影不将其改写为当前树尺寸。
 func (r Resolution) String() string {
 	return fmt.Sprintf("naml.Resolution{nodes:%d}", r.report.Nodes)
 }

@@ -44,6 +44,15 @@ type ImportedFiles struct {
 	plan        []FileInput
 	directories []*DirectorySnapshot
 	sources     []FileImportSource
+	baseCount   int
+	groups      []fileImportGroup
+}
+
+type fileImportGroup struct {
+	path     string
+	format   SourceFormat
+	optional bool
+	glob     bool
 }
 
 var fileImportConfigFault nalog.EventGate
@@ -175,6 +184,8 @@ func (l *FileImportLoader) expandImports(ctx context.Context) (*ImportedFiles, [
 		owner:       l.id,
 		plan:        append([]FileInput(nil), l.batch.plan...),
 		directories: make([]*DirectorySnapshot, len(l.entries)),
+		baseCount:   len(l.batch.plan),
+		groups:      make([]fileImportGroup, len(l.entries)),
 	}
 	positions := make([]FileImportSource, len(candidate.plan))
 	for index := range positions {
@@ -187,6 +198,12 @@ func (l *FileImportLoader) expandImports(ctx context.Context) (*ImportedFiles, [
 	for index, entry := range l.entries {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
+		}
+		candidate.groups[index] = fileImportGroup{
+			path:     entry.pattern.path,
+			format:   entry.format,
+			optional: entry.optional,
+			glob:     entry.pattern.glob,
 		}
 		paths := []string{entry.pattern.path}
 		optional := entry.optional

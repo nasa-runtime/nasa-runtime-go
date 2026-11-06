@@ -128,3 +128,13 @@ func (c *FileConfig) Fingerprint() *ValueFingerprint {
 	}
 	return c.fingerprint
 }
+
+// SourceFingerprint 业务作用：提供本地文件观察身份，与最终值身份分开进行受控比较。
+// 参数说明: 无。
+// 返回：完整来源观察摘要；nil 或未初始化候选为 nil，不代表来源现在仍有效或应用允许采用新来源。
+func (c *FileConfig) SourceFingerprint() *SourceFingerprint {
+	if c == nil {
+		return nil
+	}
+	return c.observation
+}

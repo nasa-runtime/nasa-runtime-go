@@ -422,6 +422,15 @@ func TryEnableFileLoggingWith(cfg *FileLogConfig) (*Guard, error) {
 // - cfg：调用期间不变的文件配置。
 // 返回：未获得输出权限的 guard；部分准备失败时先关闭已创建资源并保留收尾错误。
 func prepareFileLogging(cfg *FileLogConfig) (*Guard, error) {
+	return prepareFileLoggingAfter(cfg, nil)
+}
+
+// prepareFileLoggingAfter 业务作用：准备完整文件候选并绑定上一代退出证据，不发布输出或提前滚动清理。
+// 参数说明：
+// - cfg：冻结的文件配置，部分失败先回收已经打开的目标。
+// - predecessor：新文件首次写入必须等待的全部旧文件责任，nil表示无前代。
+// 返回：未发布的新guard；无记录的候选可独立关闭，不等待仍在服务的上一代。
+func prepareFileLoggingAfter(cfg *FileLogConfig, predecessor *Guard) (*Guard, error) {
 	infoRoller, err := openRollingFile(cfg, "info")
 	if err != nil {
 		return nil, &LogOpenError{
@@ -430,7 +439,7 @@ func prepareFileLogging(cfg *FileLogConfig) (*Guard, error) {
 			Err:      err,
 		}
 	}
-	info := newAsyncWriter(infoRoller)
+	info := newAsyncWriterAfter(infoRoller, asyncBufSize, asyncByteLimit, asyncRecordLimit, predecessor)
 	writers := []*asyncWriter{info}
 	if cfg.SplitErrorFile {
 		errorRoller, err := openRollingFile(cfg, "error")
@@ -442,7 +451,7 @@ func prepareFileLogging(cfg *FileLogConfig) (*Guard, error) {
 				Err:      errors.Join(err, info.Close()),
 			}
 		}
-		writers = append(writers, newAsyncWriter(errorRoller))
+		writers = append(writers, newAsyncWriterAfter(errorRoller, asyncBufSize, asyncByteLimit, asyncRecordLimit, predecessor))
 	}
 	return &Guard{state: &fileGuardState{writers: writers}}, nil
 }

@@ -234,7 +234,7 @@ Publish 在进入同步提交前检查 ctx，此后的取消不把完整状态�
 
 panic 或 Goexit 保持原控制流，但先永久关闭应用业务准入和该 ConfigStore，结束全部订阅 Done，再在锁外记录 ERROR。此时旧视图只保留为历史，先前已成功安装的目标可能已经改变，不能声称整批回滚；宿主必须继续其关闭和故障处置流程。已受理业务不会被强制终止。
 
-候选对象始终由宿主持有，ApplyPrepared 不接管旧资源或未安装材料的关闭权，也不自动把本次调用登记为 Application 的 Drain 责任。宿主须在组件 Drain 中等待相关调用及资源真实退出，在调用之外完成释放或继续保留尚未退出的 owner；日志真实结束前调用仍未返回。`nalog.LogManager.Apply` 包含准备、排干与同步输出，不能直接包装成这个 Install 回调。`nalog.PrepareOutputRules` 返回的纯级别/格式/pattern候选可以实现这里的Install/Release合同，保留现有文件writer；路径和滚动资源换代仍须独立处理。该接口也不能从已持有 Gate 的回调中调用。
+候选对象始终由宿主持有，ApplyPrepared 不接管旧资源或未安装材料的关闭权，也不自动把本次调用登记为 Application 的 Drain 责任。宿主须在组件 Drain 中等待相关调用及资源真实退出，在调用之外完成释放或继续保留尚未退出的 owner；日志真实结束前调用仍未返回。`nalog.LogManager.Apply` 包含准备、排干与同步输出，不能直接包装成这个 Install 回调。`nalog.PrepareOutputRules` 返回的纯级别/格式/pattern候选可以实现这里的Install/Release合同，保留现有文件writer；完整路径和滚动设置可由 `nalog.LogManager.Prepare` 返回文件候选；它的Release承担旧文件真实回收，新队列在旧文件退出前保留有界记录。该接口也不能从已持有 Gate 的回调中调用。
 
 安装结果、资格拒绝、目标失败和重启要求均使用固定有限日志门禁；日志不持上述控制锁，不记录目标名称、配置正文或安装错误原文。成功批次 INFO，目标失败 ERROR、重启要求 WARN；异常保护先于输出，日志阻塞不延长业务开放窗口。ConfigStore 的底层 Publish 仍只交换视图，不承担安装或应用门禁，使用资源安装时应由同一个宿主统一调用 ApplyPrepared。
 
@@ -291,7 +291,7 @@ prepareHTTP 是宿主提供的函数，签名为 `func(context.Context, any, boo
 
 在 Application 的 Prepare 中构造 reloader，在该组件的 StopAdmission 回调调用 reloader.StopAdmission，在 Drain 回调调用 reloader.Drain。文件根和日志应作为其依赖，在实际排干后才能关闭；当前业务资源仍由自己的组件 Close 负责。Snapshot 的 InFlight、PendingResources、StopRequested、Closed、Failed 和保留规模用于观察责任，Closed 只表示本 owner 已停止且无在途调用或待回收对象。其 Version 是已记入本 owner 有效基线的版本，底层发布日志仍在进行时可能暂时落后于 ConfigStore，业务读取应固定 store.Load 返回的视图。它不自行调用 Application.Fail；宿主按目标关键性决定是否扩大故障处置。
 
-FileConfigReloader 自身不创建后台循环。需要自动触发时可使用 FileConfigDriver；驱动存活期间，直接 Reload 与第二个驱动均返回 ErrConfigReloadBusy。当前没有 secret 材料轮换、内置命名连接热替换策略及 nalog 完整文件资源 prepare/install 适配，不能将同值轮询当成隐式组件重试。所有事件通过 nalog，来源、准备器、配置值和错误正文不会进入日志，固定门禁保留拒绝及恢复计数。
+FileConfigReloader 自身不创建后台循环。需要自动触发时可使用 FileConfigDriver；驱动存活期间，直接 Reload 与第二个驱动均返回 ErrConfigReloadBusy。当前没有 secret 材料轮换及内置命名连接热替换策略，不能将同值轮询当成隐式组件重试。nalog完整候选安装成功只表示路由及新队列已发布；Release的期限或旧文件失败仍会停止reloader并保留候选，Drain幂等释放不抹除候选RetirementErr。日志manager须在reloader真正排干之后关闭。所有事件通过 nalog，来源、准备器、配置值和错误正文不会进入日志，固定门禁保留拒绝及恢复计数。
 
 ## 自动文件来源驱动
 

@@ -1,6 +1,6 @@
 # nalog
 
-提供基于 slog 的控制台输出、文件滚动、级别调整和纯输出规则的候选安装。导入 `nasa/nalog`，日志资源由宿主集中初始化与关闭。
+提供基于 slog 的控制台输出、文件滚动、级别调整和配置候选安装。导入 `nasa/nalog`，日志资源由宿主集中初始化与关闭。
 
 ## 初始化与使用
 
@@ -97,6 +97,24 @@ YAML 接受以下字段别名。一个规范字段及其任一别名不能同时
 
 `LogManager` 复制句柄共享状态。`CloseContext(ctx)` 停止后可重复等待，超时不允许再次 Apply；正在更新时返回 `ErrLogBusy`，表示这次关闭尚未受理。`DisableFile()` 仅停止自己持有的文件，之后仍可 Apply；旧 manager 关闭不会撤下另一实例已经安装的输出。`Snapshot()` 可在排干期间观察最近成功安装的文件责任。直接操作共享 slog 默认 logger 会影响整个进程，应由宿主统一负责。
 
+## 完整文件配置候选
+
+`manager.Prepare(ctx, &cfg, &location)` 在应用发布锁外解析完整 LogConfig，打开候选文件并创建有界 writer；返回的 PreparedLogConfig 提供 Install、Release 和 Snapshot，直接满足 napp.ConfigPreparedResource。准备不停止当前文件、不滚动或清理归档，也不再次读取 RUST_LOG。显式配置文本与路径上下文合计最多64 KiB，过滤表达式和pattern仍受各自额度限制；非法UTF-8、身份耗尽或无效配置在创建文件前拒绝。
+
+全进程只允许一个尚未释放的文件候选。名额在打开文件前预留，覆盖准备、安装、真实回收及同步结果日志；同manager和其它manager的完整文件更新均返回ErrLogBusy，纯规则候选Install也暂时拒绝。准备失败或异常退出由原调用真实关闭已创建文件，再归还名额；实际文件I/O及日志可能超过ctx期限。
+
+`prepared.Install()` 只在短锁立即可得且完整输出基线仍一致时交换规则、颜色、文件队列和manager的当前guard，不做I/O、日志、旧文件停止或等待。争用返回ErrLogBusy，基线变化返回ErrLogCandidateStale。取得候选名额后的第一次安装尝试即消耗发布资格，后续调用返回ErrLogCandidateConsumed；未取得候选锁的争用不会消耗机会。宿主仍须把Install放入自己的共享发布门禁，并统一管理全局setter。
+
+成功安装后，事件立即按新规则进入新文件队列。每份新writer的首次实际写入必须等全部旧writer的Write、Sync、Close和终态诊断真正结束；即使只启用一份新文件，也要等两份旧文件。等待中的记录仍占固定数量及字节额度，过载会明确拒绝。`manager.Snapshot()`中的WaitingForPredecessor表示已有记录正在等前代；没有排队记录时该字段为false，不代表旧文件已结束。旧文件退出后，新writer重新打开活动路径再写入，避免向准备期间已被旧writer滚动的归档追加。
+
+无论安装成功、拒绝还是放弃，都必须在发布锁外调用 `prepared.Release(cleanup)`。安装成功时它停止并等待旧文件；未安装时只关闭候选文件，保持原输出。Release开始后永久撤销剩余安装资格；等待超时保留原候选和唯一名额，调用者必须继续保管并重试。当前已安装文件归manager持有，Release不会关闭它。没有额外转发或回收worker，也不自动回滚已经发布的路由。
+
+Snapshot.Installed是路由安装事实，不能解释为全部日志落盘；Releasing覆盖真实等待和结果输出，Released只在全部候选回收及结果输出结束后成立。回收已经结束但写入或关闭存在历史失败时，本次Release返回ErrLogRetirement，RetirementErr保留固定失败事实，之后重复Release返回nil；幂等成功不抹除历史错误。调用开始前取消可重试，已完成的释放优先于之后的取消。日志或底层关闭仍在执行时，不得因期限到达宣称Released。
+
+准备、安装结论和回收分别按固定有限类别观察。安装结果延后到Release记录；超时和争用WARN、正常取消INFO、真实文件回收失败ERROR，准备及回收完成INFO。诊断不包含路径、材料或原始错误正文，控制锁不跨同步日志。默认格式化只显示类型名。
+
+在FileConfigReloader中由目标Prepare返回此候选，框架在共享Gate内Install、门禁外Release。目标的Applied表示新路由已安装，回收期限或失败仍可能使reloader停止并保留待清理对象；应继续其Drain并检查候选RetirementErr。先排干配置驱动和reloader，再关闭日志manager。候选未释放时CloseContext返回ErrLogBusy且未受理关闭；无期限Close和DisableFile等待原持有者释放候选，不能代替Release。普通Apply保留前一节的同步交接行为。
+
 ## 输出规则候选
 
 `PrepareOutputRules(ctx, OutputRules)` 在发布锁之外编译 Level、Format 和 Pattern，并捕获当前完整输出基线。空白 Level 使用 info，要关闭时明确传 off；Format 空白使用 nasa，Pattern 为 nil 时使用 DefaultLogPattern，显式空串仍表示空文本格式。调用结束后可以修改传入的 Pattern 变量，已准备候选不会随之改变。显式输入合计最多32 KiB，过滤表达式和pattern另受各自额度限制；每份候选有独立身份，身份耗尽后拒绝新增。这个入口不打开文件、不创建后台任务或内部候选队列。
@@ -119,7 +137,7 @@ if err != nil {
 
 准备、安装结论和释放分别使用固定有界故障门禁。安装错误延后到Release记录，独立Diagnostic不受新的级别过滤；正常准备、安装和放弃事件遵守当前级别。材料、路径和原始错误正文不进入这些事件。默认格式化候选只显示类型名，Snapshot只包含有限状态和固定错误。
 
-本入口可作为 FileConfigReloader 的纯日志规则准备对象，宿主仍需声明其完整配置依赖和共享Gate。它不替换完整LogConfig文件资源；文件路径、颜色、滚动、队列及关闭策略的变化继续通过独立文件owner处理。不要将含I/O与旧文件排干的 LogManager.Apply 直接包装成同步Install。
+本入口可作为 FileConfigReloader 的纯日志规则准备对象，宿主仍需声明其完整配置依赖和共享Gate。它不替换完整LogConfig文件资源；需要同时替换路径、颜色和滚动设置时使用前一节的完整文件配置候选。不要将含I/O与旧文件排干的 LogManager.Apply 直接包装成同步Install。
 
 ## 故障与关键事件
 

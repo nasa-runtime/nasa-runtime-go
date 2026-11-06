@@ -29,33 +29,36 @@ const (
 
 // FileWriterSnapshot 区分受理、真实写入、拒绝和最终关闭，Accepted = Written + Failed + Pending。
 type FileWriterSnapshot struct {
-	Stopped        bool
-	Drained        bool
-	Pending        int
-	PendingBytes   int64
-	Capacity       int
-	ByteCapacity   int64
-	Accepted       uint64
-	Written        uint64
-	Failed         uint64
-	RejectedFull   uint64
-	RejectedSize   uint64
-	RejectedClosed uint64
-	Err            error
+	// WaitingForPredecessor 表示已受理记录仍等待上一代全部文件真实关闭，记录继续占用容量。
+	WaitingForPredecessor bool
+	Stopped               bool
+	Drained               bool
+	Pending               int
+	PendingBytes          int64
+	Capacity              int
+	ByteCapacity          int64
+	Accepted              uint64
+	Written               uint64
+	Failed                uint64
+	RejectedFull          uint64
+	RejectedSize          uint64
+	RejectedClosed        uint64
+	Err                   error
 }
 
 // asyncWriter 在同一准入锁内冻结字节副本与关闭裁决，唯一循环承担磁盘写入和收尾。
 type asyncWriter struct {
-	mu         sync.Mutex
-	ch         chan []byte
-	done       chan struct{}
-	dst        io.WriteCloser
-	maxBytes   int64
-	maxRecord  int
-	stats      FileWriterSnapshot
-	source     string
-	admission  EventGate
-	writeFault EventGate
+	mu           sync.Mutex
+	ch           chan []byte
+	done         chan struct{}
+	dst          io.WriteCloser
+	maxBytes     int64
+	maxRecord    int
+	stats        FileWriterSnapshot
+	source       string
+	admission    EventGate
+	writeFault   EventGate
+	predecessors []*asyncWriter
 }
 
 // newAsyncWriter 业务作用：为文件日志创建默认有界异步写入责任，满载不阻塞业务等待磁盘。
@@ -74,6 +77,18 @@ func newAsyncWriter(dst io.WriteCloser) *asyncWriter {
 // - record：单条正文上限，内部装配必须为正。
 // 返回：已启动的写入循环，配置冻结后不允许动态扩大。
 func newAsyncWriterWithLimits(dst io.WriteCloser, records int, bytes int64, record int) *asyncWriter {
+	return newAsyncWriterAfter(dst, records, bytes, record, nil)
+}
+
+// newAsyncWriterAfter 业务作用：在固定队列内受理新记录，将首次实际写入串行排在旧文件全部关闭之后。
+// 参数说明：
+// - dst：本循环独占的新文件写入及关闭目标。
+// - records：排队和实际执行共同使用的记录额度。
+// - bytes：全部未裁决记录的字节额度。
+// - record：单条记录字节上限。
+// - predecessor：上一代文件责任，nil表示无需交接；调用方负责在发布锁外停止它。
+// 返回：唯一循环；未受理记录时可直接关闭，受理后不能跳过旧文件真实关闭而提前写入。
+func newAsyncWriterAfter(dst io.WriteCloser, records int, bytes int64, record int, predecessor *Guard) *asyncWriter {
 	w := &asyncWriter{
 		ch:        make(chan []byte, records),
 		done:      make(chan struct{}),
@@ -88,6 +103,9 @@ func newAsyncWriterWithLimits(dst io.WriteCloser, records int, bytes int64, reco
 	}
 	if rolling, ok := dst.(*rollingFile); ok {
 		w.source = rolling.base
+	}
+	if predecessor != nil && predecessor.state != nil {
+		w.predecessors = append([]*asyncWriter(nil), predecessor.state.writers...)
 	}
 	go w.run()
 	return w
@@ -156,6 +174,8 @@ func (w *asyncWriter) run() {
 		w.finish()
 	}()
 	for body := range w.ch {
+		// 同目录的滚动与清理不能与上一代并行；等待仍占原队列额度，不创建额外转发任务。
+		w.awaitPredecessors()
 		n, err := w.dst.Write(body)
 		if err == nil && n != len(body) {
 			err = io.ErrShortWrite
@@ -173,6 +193,25 @@ func (w *asyncWriter) run() {
 		reportLogCondition(&w.writeFault, "file_write", w.source, LevelError, err)
 	}
 	returned = true
+}
+
+// awaitPredecessors 业务作用：保留新一代首次写入责任，直到全部旧文件的真实关闭及终态诊断结束。
+// 参数说明: 无。
+// 返回：前代实际退出后解除写入门禁；不以停止请求或调用方等待超时代替真实完成。
+func (w *asyncWriter) awaitPredecessors() {
+	if len(w.predecessors) == 0 {
+		return
+	}
+	w.mu.Lock()
+	w.stats.WaitingForPredecessor = true
+	w.mu.Unlock()
+	for _, predecessor := range w.predecessors {
+		<-predecessor.done
+	}
+	w.predecessors = nil
+	w.mu.Lock()
+	w.stats.WaitingForPredecessor = false
+	w.mu.Unlock()
 }
 
 // finish 业务作用：保留底层关闭真实执行，异常路径也裁决残余记录并发布最终结果。
@@ -193,10 +232,13 @@ func (w *asyncWriter) finish() {
 		// 异常执行已经退出；丢弃尚未执行的副本并计为失败，不能留下已受理但无 owner 的记录。
 		for range w.ch {
 		}
+		// 无记录的候选也可能持有前代引用；退出时断开它，避免静默代际形成保留链。
+		w.predecessors = nil
 		w.mu.Lock()
 		w.stats.Failed += uint64(w.stats.Pending)
 		w.stats.Pending = 0
 		w.stats.PendingBytes = 0
+		w.stats.WaitingForPredecessor = false
 		w.stats.Err = errors.Join(w.stats.Err, closeErr)
 		w.stats.Drained = true
 		close(w.done)

@@ -23,7 +23,9 @@ type logOutput struct {
 var outputs = struct {
 	sync.RWMutex
 	transition sync.Mutex
-	current    logOutput
+	// prepared 在短交接锁内预留唯一文件候选；实际准备、回收和日志不持该锁。
+	prepared *PreparedLogConfig
+	current  logOutput
 	// owner 即使已撤下输出也保留到真实关闭，禁止新配置与旧文件并行滚动。
 	owner *Guard
 }{}
@@ -53,6 +55,10 @@ func replaceOutput(file *FileLogConfig, resolved *ResolvedLogConfig) (installed 
 		return nil, ErrLogBusy
 	}
 	defer outputs.transition.Unlock()
+	// 锁外准备或回收仍占唯一候选名额，不能并行打开下一代文件。
+	if outputs.prepared != nil {
+		return nil, ErrLogBusy
+	}
 	var candidate *Guard
 	var err error
 	if file != nil {

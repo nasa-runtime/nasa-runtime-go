@@ -173,6 +173,11 @@ func (p *PreparedOutputRules) Install() error {
 		return p.state.Err
 	}
 	defer outputs.transition.Unlock()
+	// 文件候选在锁外执行真实I/O时仍持有名额，纯规则不能穿入其尚未完成的交接。
+	if outputs.prepared != nil {
+		p.state.Err = ErrLogBusy
+		return p.state.Err
+	}
 	// 输出读锁内仍可能进行事件编码，宿主发布门禁不能等待它或间接等待磁盘/控制台。
 	if !outputs.TryLock() {
 		p.state.Err = ErrLogBusy

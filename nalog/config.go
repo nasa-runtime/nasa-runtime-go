@@ -510,6 +510,8 @@ type logManagerState struct {
 	mu     sync.Mutex
 	guard  atomic.Pointer[Guard]
 	closed bool
+	// pending 保留尚未完成Release的唯一候选；关闭不能越过其文件或日志责任。
+	pending *PreparedLogConfig
 }
 
 // TryBootstrap 业务作用：验证启动格式和默认级别，再按环境覆盖裁决控制台规则。
@@ -579,6 +581,10 @@ func (m *LogManager) Apply(cfg *LogConfig, ctx *LogContext) (*ResolvedLogConfig,
 	if m.state.closed {
 		return nil, ErrLogClosed
 	}
+	// 尚未释放的候选拥有文件准备或回收责任，不能从兼容入口绕过该名额。
+	if m.state.pending != nil {
+		return nil, ErrLogBusy
+	}
 	resolved, err := cfg.Resolve(ctx)
 	if err != nil {
 		reportLogCondition(&fileConfigFault, "config_apply", "global", LevelWarn, err)
@@ -602,7 +608,7 @@ func (m *LogManager) DisableFile() {
 	if m == nil || m.state == nil {
 		return
 	}
-	m.state.mu.Lock()
+	m.lockAfterCandidate()
 	defer m.state.mu.Unlock()
 	m.state.guard.Load().Close()
 }
@@ -622,6 +628,10 @@ func (m *LogManager) CloseContext(ctx context.Context) error {
 		return ErrLogBusy
 	}
 	defer m.state.mu.Unlock()
+	// 候选仍负责旧文件及结果日志；忙时不受理关闭，须先由原持有者完成Release。
+	if m.state.pending != nil {
+		return ErrLogBusy
+	}
 	// 先禁止新配置再停止文件准入，等待超时不能重新开放已经关闭的 manager。
 	m.state.closed = true
 	return m.state.guard.Load().CloseContext(ctx)
@@ -634,10 +644,25 @@ func (m *LogManager) Close() {
 	if m == nil || m.state == nil {
 		return
 	}
-	m.state.mu.Lock()
+	m.lockAfterCandidate()
 	defer m.state.mu.Unlock()
 	m.state.closed = true
 	m.state.guard.Load().Close()
+}
+
+// lockAfterCandidate 业务作用：让无期限兼容关闭入口等待当前候选真实释放，不在manager锁内阻止Release。
+// 参数说明: 无。
+// 返回：持有manager锁且没有待释放候选；调用者负责解锁，候选必须由其原持有者继续Release。
+func (m *LogManager) lockAfterCandidate() {
+	for {
+		m.state.mu.Lock()
+		if m.state.pending == nil {
+			return
+		}
+		done := m.state.pending.done
+		m.state.mu.Unlock()
+		<-done
+	}
 }
 
 // Snapshot 业务作用：观察本 manager 最近一次成功安装的文件责任。

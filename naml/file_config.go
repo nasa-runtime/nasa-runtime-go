@@ -25,18 +25,21 @@ type FileConfigOptions struct {
 	DisableOverlay bool
 	// Resolve 固定表达式、环境回退、字段提示和每次树求值限额。
 	Resolve Options
+	// Fingerprint 约束最终值编码，超额不交付完整候选。
+	Fingerprint FingerprintOptions
 }
 
 // FileConfigLoader 固定环境、主文件、profile 和宿主权限，分阶段构造本地启动候选，不发布运行态。
 // 每次 Prepare 是新的引导观察；使用后不可复制，可并发创建独立候选，不自动执行热更新。
 type FileConfigLoader struct {
-	profile  *ProfileLoader
-	planner  *ImportPlanner
-	overlay  *Overlay
-	resolver *Resolver
-	options  FileImportOptions
-	id       uint64
-	faults   [3][len(configErrorKinds) + 3]nalog.EventGate
+	profile       *ProfileLoader
+	planner       *ImportPlanner
+	overlay       *Overlay
+	resolver      *Resolver
+	fingerprinter *Fingerprinter
+	options       FileImportOptions
+	id            uint64
+	faults        [3][len(configErrorKinds) + 3]nalog.EventGate
 }
 
 // PreparedFileConfig 将私有引导树、导入计划与同次主文件/profile证据绑定，后续内容变化不会重选计划。
@@ -54,6 +57,7 @@ type FileConfig struct {
 	loader      *FileImportLoader
 	files       *ImportedFiles
 	resolution  *Resolution
+	fingerprint *ValueFingerprint
 	environment map[string]string
 }
 
@@ -89,6 +93,10 @@ func NewFileConfigLoader(root *os.Root, environment *Environment, options FileCo
 	if err != nil {
 		return nil, err
 	}
+	fingerprinter, err := NewFingerprinter(options.Fingerprint)
+	if err != nil {
+		return nil, err
+	}
 	// 即使当前关闭覆盖，也校验其受信配置；关闭时使用空环境，不读取任何环境覆盖材料。
 	overlayEnvironment := environment
 	if options.DisableOverlay {
@@ -99,10 +107,11 @@ func NewFileConfigLoader(root *os.Root, environment *Environment, options FileCo
 		return nil, err
 	}
 	result = &FileConfigLoader{
-		profile:  profile,
-		planner:  planner,
-		overlay:  overlay,
-		resolver: resolver,
+		profile:       profile,
+		planner:       planner,
+		overlay:       overlay,
+		resolver:      resolver,
+		fingerprinter: fingerprinter,
 		options: FileImportOptions{
 			Load:               options.Source.Load,
 			DirectoryReadCalls: options.DirectoryReadCalls,
@@ -213,6 +222,10 @@ func (p *PreparedFileConfig) Finish(ctx context.Context) (result *FileConfig, er
 	if err != nil {
 		return nil, err
 	}
+	fingerprint, err := l.fingerprinter.Sum(ctx, resolution)
+	if err != nil {
+		return nil, err
+	}
 	// 完整表达式求值之后仍须复核文件和目录集合，来源资格不能由内存求值成功替代。
 	if err := p.files.Revalidate(ctx, files); err != nil {
 		return nil, err
@@ -222,6 +235,7 @@ func (p *PreparedFileConfig) Finish(ctx context.Context) (result *FileConfig, er
 		loader:      p.files,
 		files:       files,
 		resolution:  resolution,
+		fingerprint: fingerprint,
 		environment: overlaid.origins,
 	}, nil
 }

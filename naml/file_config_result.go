@@ -118,3 +118,13 @@ func (c FileConfig) GoString() string {
 func (c FileConfig) LogValue() slog.Value {
 	return slog.StringValue(c.String())
 }
+
+// Fingerprint 业务作用：提供最终配置值的有界编码身份，不与来源身份或实际应用状态混用。
+// 参数说明: 无。
+// 返回：完整值指纹，nil 或未初始化候选为 nil；摘要仅供受控比较，不是签名或公开秘密指纹。
+func (c *FileConfig) Fingerprint() *ValueFingerprint {
+	if c == nil {
+		return nil
+	}
+	return c.fingerprint
+}

@@ -39,7 +39,7 @@ Detailed component references below are currently Chinese.
 
 | Component | Import | Current capability |
 | --- | --- | --- |
-| [napp](napp/README.md) | `nasa/napp` | Dependency plans, admission, resource handles, frozen config sources and draining |
+| [napp](napp/README.md) | `nasa/napp` | Dependency plans, admission, resource handles, frozen config sources, atomic views and draining |
 | [naml](naml/README.md) | `nasa/naml` | Confined file reads and evidence revalidation, frozen profiles, local imports, managed source polling, strict JSON/YAML/TOML, bounded merging, environment overlays and typed binding |
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | Request deadlines and execution capacity |
 | [napart](napart/README.md) | `nasa/napart` | Fixed local partitions, bounded admission and outcomes |

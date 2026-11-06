@@ -2,7 +2,7 @@
 
 `napp` 让应用在所有必要组件准备完成后统一开放业务，并让执行责任真正结束后再关闭依赖。与 `nabudget`、`napart.Runner` 和 `nasched.Scheduler` 组合，可构建有界排队、可观察结果和可重复等待关闭的本地任务链。
 
-`FileConfigSource` 为应用固定启动时的文件来源和控制字段，后续候选使用同一环境与读取权限。来源合同改变时要求重启，完整候选交给宿主准备和应用资源。
+`FileConfigSource` 为应用固定启动时的文件来源和控制字段，后续候选使用同一环境与读取权限。来源合同改变时要求重启，完整候选交给宿主准备和应用资源。`ConfigStore` 原子发布完整期望视图，业务可以固定同一份配置与目标状态，并通过有界订阅观察最新值。
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
@@ -168,11 +168,50 @@ Bind 使用显式复用的 naml Binder，保留其输入、目标存储、未知
 
 状态表最多 `MaxReloadTargets`（1024）个目标，名称最多 `MaxReloadTargetBytes`（256）个 UTF-8 字节，不能为空、含首尾空白或 ASCII 控制字符。全部检查成功才交付视图，未知状态、版本不一致或超限整体拒绝。状态表构造期间宿主不得修改输入，返回后修改原表或 getter 副本不影响视图。当前状态值只含有限状态和版本，不接收任意错误正文。
 
-快照与视图准备、固定门禁恢复记录 INFO，目标容量拒绝 WARN，非法快照或状态 ERROR；这些是材料构造事件，不是组件应用事件。日志不输出目标名称或配置值。本层还没有全局原子发布槽、更新订阅、密钥 generation 或自动组件安装；宿主负责向业务提供当前 view 并协调资源生命周期。
+快照与视图准备、固定门禁恢复记录 INFO，目标容量拒绝 WARN，非法快照或状态 ERROR；这些是材料构造事件，不是组件应用事件。日志不输出目标名称或配置值。ConfigStore 可提供当前视图与更新提示，密钥 generation 和自动组件安装仍需单独的应用协调。
+
+## 原子视图发布与最新值订阅
+
+```go
+store, err := napp.NewConfigStore(initialView, napp.ConfigStoreOptions{
+    Subscribers: 64,
+})
+if err != nil {
+    return err
+}
+defer store.Close()
+subscription, err := store.Subscribe()
+if err != nil {
+    return err
+}
+defer subscription.Close()
+
+// 一次业务操作持有同一视图，不在不同字段之间重新加载全局值。
+view := store.Load()
+_ = view
+// 发布方先完成来源、结构、资源准备和应用资格，nextView 的版本须恰为当前版本加1。
+if err := store.Publish(ctx, view.Snapshot().Version(), nextView); err != nil {
+    return err
+}
+```
+
+ConfigStore 保留初始正版本，每次 Publish 要求 `next.Version == expected+1`，并在同一控制锁下复核当前版本仍为 expected。过期返回 `ErrConfigVersionStale`，无效或跳号返回 `ErrConfigStoreInvalid`，expected 达到 uint64 上限返回 `ErrConfigVersionExhausted`；任何拒绝不替换视图。不自行比较值指纹，同值是否跳过发布由宿主决定。这个原语只交换已经准备好的视图，不执行来源读取、资源安装或补偿，也不认证宿主提供的组件应用状态。
+
+Load 通过原子槽取得完整不可变视图，不持发布锁；持有旧 view 后不会随下一次发布改变。发布先替换读取槽，再更新全部订阅的最新值并发出非阻塞提示。Subscribe 与发布共用门禁，新订阅的初值不会落后于创建时已提交的读取槽；已有订阅与全局槽是两个读取入口，发布进行中它们可能短暂处于前后两个版本，不能将独立读取拼成同一业务快照。
+
+`ConfigStoreOptions.Subscribers` 默认为64，最多 `MaxConfigSubscribers`（4096），负值或超过上限拒绝。每个订阅只保存最新视图、容量1的 Wake 提示和 Done 通道，没有后台 goroutine 或逐版本队列；满载返回 `ErrConfigSubscriptionCapacity`。订阅序号不复用，达到 uint64 上限后返回 `ErrConfigSubscriptionExhausted`，需要新实例。容量只限制实例持有的订阅，不限制业务自行长期保存的旧视图，也不是总 RSS 限额。
+
+订阅创建后先 `subscription.Load()` 读取初值，Wake 初始为空。收到 Wake 后重新 Load；慢消费者可跳过中间版本，提示不代表逐版本记录、消息确认或资源应用。Wake 永不关闭；循环使用 Done 或宿主 context 退出。`subscription.Close()` 在目录锁内释放名额、关闭 Done，并保留最后视图；后续发布不会再更新它。
+
+`store.Close()` 幂等关闭新发布与新订阅，结束全部已有订阅的 Done，并释放目录引用。关闭后 Load 仍提供最后视图，Publish/Subscribe 返回 `ErrConfigStoreClosed`；关闭不是消费者正文退出或应用资源排干的证明。Close 与发布在同一门禁上排序，关闭先成立时迟到发布不会生效。若发布先提交，随后取消或关闭不撤销已提交事实。
+
+Publish 在进入同步提交前检查 ctx，此后的取消不把完整状态交换变成失败。视图、通知和关闭资格都先于日志生效，日志不持发布锁；日志阻塞时 Load、Subscribe、Close 及其它合法发布仍可继续，原调用等待自身输出真正返回。Close 不等待其它调用已经开始的日志。Publish 和 Close 都可能同步输出，因此不能直接作为要求非阻塞的 `Gate.Admit` 或 `StopAdmission` 回调；它们尚未与 Application 的准入自动连接。
+
+准备、发布、订阅及通知资格关闭使用 INFO；过期版本、关闭、容量与序号耗尽 WARN；非法请求或异常退出 ERROR，正常取消 INFO、期限 WARN。发布和订阅各只有8类固定故障门禁，恢复保留抑制计数。日志只含实例、版本、订阅序号与规模，不展开视图、目标名称或配置材料，迟到输出保持本次实际提交的版本。
 
 ## 能力边界
 
-这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga、跨数据源事务或自动运行中资源重载。FileConfigSource 提供来源候选门禁，ConfigView 固定期望值与宿主提供的应用状态；统一发布器、状态迁移、组件安装和命名连接集合冻结仍由宿主管理。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
+这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga、跨数据源事务或自动运行中资源重载。FileConfigSource 提供来源候选门禁，ConfigView 固定期望值与宿主提供的应用状态，ConfigStore 提供原子视图交换；应用准入联动、状态迁移、组件安装和命名连接集合冻结仍由宿主管理。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
 
 `hystrix` 的通用与 HTTP 限时路径在正文真实退出后才归还并发额度。超时响应不证明外部效果未发生；它没有完整应用 owner 或断路器状态机。没有业务超时时，同步执行仍依赖正文响应传入 context。限时 HTTP 路径缓冲响应，不适用于流式输出，输出大小还需由业务入口限制。
 

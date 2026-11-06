@@ -8,7 +8,7 @@ Go 组件把资源装配、业务受理、真实执行与关闭责任分开：�
 
 | 层 | 组件与职责 |
 | --- | --- |
-| 应用 | napp 冻结依赖图、共享 Gate、命名资源、配置来源合同与反向关闭 |
+| 应用 | napp 冻结依赖图、共享 Gate、命名资源、配置来源合同、原子视图与反向关闭 |
 | 执行 | nabudget 限定时间/容量，napart.Runner 串行分区，nasched 决定触发 |
 | 持久边界 | natx 管理本地 SQL 事务；nadis/partition 管理 Redis 消费确认 |
 | 接入与性能 | naweb、naws、cacheable、hystrix；能力需分别显式装配 |

@@ -8,41 +8,49 @@ import (
 	"sort"
 	"strings"
 
+	"nasa/naml"
 	"nasa/nasecret"
 )
 
 var (
 	// ErrConfigSecretInvalid 表示宿主策略、代号或输入计划无效，不开始材料准备。
 	ErrConfigSecretInvalid = errors.New("napp: invalid configuration secret plan")
-	// ErrConfigSecretDenied 表示活动声明引用了未授权路径或非配置来源，整批不读取材料。
+	// ErrConfigSecretDenied 表示活动声明引用了未授权路径、环境名称或尚未接入的来源，整批不读取材料。
 	ErrConfigSecretDenied = errors.New("napp: configuration secret access denied")
-	// ErrConfigSecretMissing 表示选中的声明缺失，或其授权路径不是已存在的字符串。
+	// ErrConfigSecretMissing 表示选中的声明缺失、授权配置路径不是字符串，或固定环境快照中没有对应值。
 	ErrConfigSecretMissing = errors.New("napp: configuration secret input missing")
 	// ErrConfigSecretCapacity 表示宿主元数据或活动声明的累计解码上限超过固定预算。
 	ErrConfigSecretCapacity = errors.New("napp: configuration secret capacity exceeded")
 )
 
-// ConfigSecretOptions 由宿主指定活动身份与确切路径权限，候选正文不能扩大这些权限。
+// ConfigSecretOptions 由宿主指定活动身份、确切路径与环境权限，候选正文不能扩大这些权限。
 type ConfigSecretOptions struct {
 	// IDs 是最多256个明确活动的材料ID；空列表表示不准备材料，不隐式选择全部声明。
 	IDs []string
-	// Paths 是最多8192个允许读取的确切config_path，不提供前缀匹配；与IDs原文累计最多1MiB。
+	// Paths 是最多8192个允许读取的确切config_path，不提供前缀匹配；与IDs和EnvNames原文累计最多1MiB。
 	Paths []string
+	// Environment 是宿主显式提供的固定环境快照；只有EnvNames非空才保留，绝不隐式捕获当前进程环境。
+	Environment *naml.Environment
+	// EnvNames 最多4096个确切环境名称，每项沿材料声明的255字节ASCII规则；默认空集合禁止env分片。
+	// 原Environment回退名单存在时只能取其子集，不能覆盖或扩大它。
+	EnvNames []string
 	// Bytes 为0时采用16MiB，显式范围1至64MiB；按活动声明的max_bytes总和预约，不按实际短值绕过。
 	Bytes int
 }
 
-// ConfigSecretResolver 冻结配置内材料的活动身份、路径权限和预算，可用于多个候选且不持有应用发布权。
-// 不读取env、file或provider；取消不把正在进行的同步读取、解码、清除或日志责任转给后台。
+// ConfigSecretResolver 冻结材料的活动身份、配置路径、可选环境快照及预算，可用于多个候选且不持有发布权。
+// 不打开file或provider、不查询当前进程环境；取消不把同步读取、解码、清除或日志责任转给后台。
 type ConfigSecretResolver struct {
-	ids     []string
-	allowed map[string]struct{}
-	bytes   int
+	ids         []string
+	allowed     map[string]struct{}
+	environment *naml.Environment
+	envNames    map[string]struct{}
+	bytes       int
 }
 
-// NewConfigSecretResolver 业务作用：在接收候选之前固定活动材料及确切配置路径权限，防止热更声明扩大访问范围。
+// NewConfigSecretResolver 业务作用：在接收候选之前固定活动材料、确切路径及环境权限，防止热更声明扩大访问范围。
 // 参数说明：
-// - ctx：逐身份、逐路径冻结及交付前的取消与期限。
+// - ctx：逐身份、逐路径和环境名称冻结及交付前的取消与期限。
 // - options：宿主提供的完整策略，调用期间保持切片稳定；零Bytes采用16MiB，空IDs明确选择空集合。
 // 返回：复制并校验后的不可变准备器；重复项、非法声明或超额整批拒绝，不读取任何配置正文或外部来源。
 func NewConfigSecretResolver(ctx context.Context, options ConfigSecretOptions) (result *ConfigSecretResolver, err error) {
@@ -61,11 +69,11 @@ func NewConfigSecretResolver(ctx context.Context, options ConfigSecretOptions) (
 	if options.Bytes < 1 || options.Bytes > nasecret.MaxSnapshotBytes {
 		return nil, ErrConfigSecretInvalid
 	}
-	if len(options.IDs) > MaxSecretDeclarations || len(options.Paths) > 8192 {
+	if len(options.IDs) > MaxSecretDeclarations || len(options.Paths) > 8192 || len(options.EnvNames) > naml.MaxEnvironmentEntries {
 		return nil, ErrConfigSecretCapacity
 	}
 	remaining := MaxSecretMetadataBytes
-	for _, list := range [][]string{options.IDs, options.Paths} {
+	for _, list := range [][]string{options.IDs, options.Paths, options.EnvNames} {
 		for _, text := range list {
 			if len(text) > remaining {
 				return nil, ErrConfigSecretCapacity
@@ -106,13 +114,36 @@ func NewConfigSecretResolver(ctx context.Context, options ConfigSecretOptions) (
 		}
 		resolver.allowed[strings.Clone(path)] = struct{}{}
 	}
+	if len(options.EnvNames) > 0 {
+		if options.Environment == nil {
+			return nil, ErrConfigSecretInvalid
+		}
+		resolver.envNames = make(map[string]struct{}, len(options.EnvNames))
+		for _, name := range options.EnvNames {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !validSecretEnvironmentName(name) {
+				return nil, ErrConfigSecretInvalid
+			}
+			if _, duplicate := resolver.envNames[name]; duplicate {
+				return nil, ErrConfigSecretInvalid
+			}
+			resolver.envNames[strings.Clone(name)] = struct{}{}
+		}
+		// 收窄已有快照的查询权，不调用替换白名单的入口，也不检查值；宿主后续修改进程环境不影响本实例。
+		resolver.environment, err = options.Environment.NarrowFallback(options.EnvNames...)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return resolver, nil
 }
 
-// Resolve 业务作用：在固定权限下准备活动配置材料，并交付代号一致的脱敏配置和独立材料快照。
+// Resolve 业务作用：在固定配置与环境权限下准备活动材料，并交付代号一致的脱敏配置和独立材料快照。
 // 参数说明：
 // - ctx：整批门禁、投影、材料读取与交付前的取消和期限，不能抢占同步日志或解码。
 // - generation：宿主分配的正代号，跨候选递增与真正发布仍由宿主负责。
@@ -205,8 +236,15 @@ func (r *ConfigSecretResolver) authorizeConfigSecrets(ctx context.Context, decla
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			// 候选只能请求已经冻结的确切路径；非配置来源不能借同名标识获得任何外部权限。
-			if _, allowed := r.allowed[fragment.reference]; fragment.kind != "config_path" || !allowed {
+			// 候选只能请求已冻结的确切来源身份；配置路径与环境名称分别授权，不能借同名文本跨越来源边界。
+			allowed := false
+			switch fragment.kind {
+			case "config_path":
+				_, allowed = r.allowed[fragment.reference]
+			case "env":
+				_, allowed = r.envNames[fragment.reference]
+			}
+			if !allowed {
 				return nil, ErrConfigSecretDenied
 			}
 		}
@@ -237,15 +275,9 @@ func (r *ConfigSecretResolver) prepareConfigSecrets(ctx context.Context, generat
 			}
 			readers := make([]io.Reader, 0, len(spec.fragments))
 			for _, fragment := range spec.fragments {
-				var value any
-				var found bool
-				value, found, err = declarations.source.Lookup(ctx, fragment.reference)
+				var text string
+				text, err = r.configSecretText(ctx, declarations, fragment)
 				if err != nil {
-					return
-				}
-				text, scalar := value.(string)
-				if !found || !scalar {
-					err = ErrConfigSecretMissing
 					return
 				}
 				readers = append(readers, strings.NewReader(text))
@@ -269,6 +301,40 @@ func (r *ConfigSecretResolver) prepareConfigSecrets(ctx context.Context, generat
 	}()
 	delivered = err == nil && result != nil
 	return result, err
+}
+
+// configSecretText 业务作用：只从已整批授权的绑定候选或固定环境快照取得原样字符串，不读取当前进程或再次求值。
+// 参数说明：
+// - ctx：环境读取前后的取消与期限，配置路径读取沿Resolution自身边界。
+// - declarations：与投影相同的原候选。
+// - fragment：已经按来源类型和确切身份授权的分片。
+// 返回：已存在的原样字符串；配置非字符串、来源缺失、非法环境值编码或取消时不交付片段。
+func (r *ConfigSecretResolver) configSecretText(ctx context.Context, declarations *SecretDeclarations, fragment secretFragment) (string, error) {
+	if fragment.kind == "env" {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		value, found, err := r.environment.Lookup(fragment.reference)
+		if err != nil {
+			return "", err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if !found {
+			return "", ErrConfigSecretMissing
+		}
+		return value, nil
+	}
+	value, found, err := declarations.source.Lookup(ctx, fragment.reference)
+	if err != nil {
+		return "", err
+	}
+	text, scalar := value.(string)
+	if !found || !scalar {
+		return "", ErrConfigSecretMissing
+	}
+	return text, nil
 }
 
 // String 业务作用：阻止默认格式化暴露活动材料身份和来源路径权限。

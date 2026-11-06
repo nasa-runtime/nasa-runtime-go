@@ -6,6 +6,7 @@ import (
 	"log/slog"
 
 	"nasa/nalog"
+	"nasa/naml"
 	"nasa/nasecret"
 )
 
@@ -23,6 +24,7 @@ func observeConfigSecret(stage int, success bool, err error) {
 	if !success {
 		index, reason, level := 6, "abnormal_exit", slog.LevelError
 		var materialErr *nasecret.SecretError
+		var configErr *naml.ConfigError
 		switch {
 		case errors.Is(err, context.Canceled):
 			index, reason, level = 0, "canceled", slog.LevelInfo
@@ -32,7 +34,7 @@ func observeConfigSecret(stage int, success bool, err error) {
 			index, reason, level = 2, "capacity", slog.LevelWarn
 		case errors.As(err, &materialErr) && (materialErr.Kind() == nasecret.InputTooLarge || materialErr.Kind() == nasecret.TooLarge || materialErr.Kind() == nasecret.SnapshotLimit):
 			index, reason, level = 2, "capacity", slog.LevelWarn
-		case errors.Is(err, ErrConfigSecretDenied):
+		case errors.Is(err, ErrConfigSecretDenied), errors.As(err, &configErr) && configErr.Kind() == naml.Denied:
 			index, reason = 3, "access_denied"
 		case errors.Is(err, ErrConfigSecretMissing):
 			index, reason = 4, "input_missing"

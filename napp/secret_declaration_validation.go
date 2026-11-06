@@ -86,6 +86,14 @@ func validSecretConfigPath(path string) bool {
 	return true
 }
 
+// validSecretEnvironmentName 业务作用：把材料环境引用限定为确切ASCII名称，不使用规范化或隐式前缀匹配。
+// 参数说明：
+// - name：材料声明或宿主环境授权中的原样名称。
+// 返回：1至255字节且只含ASCII字母数字和下划线时成立，不查询进程环境。
+func validSecretEnvironmentName(name string) bool {
+	return secretReferenceText(name, 255) && !strings.ContainsAny(name, "-.") && secretASCIIName(name)
+}
+
 // parseSecretFragment 业务作用：识别唯一外部标签和严格来源元数据，不根据候选内容取得任何来源能力。
 // 参数说明：
 // - value：分片节点，只能包含config_path、env、file、provider之一。
@@ -120,7 +128,7 @@ func parseSecretFragment(value any) (secretFragment, error) {
 				return fragment, ErrSecretDeclarationsInvalid
 			}
 		case "env":
-			if !secretReferenceText(fragment.reference, 255) || strings.ContainsAny(fragment.reference, "-.") || !secretASCIIName(fragment.reference) {
+			if !validSecretEnvironmentName(fragment.reference) {
 				return fragment, ErrSecretDeclarationsInvalid
 			}
 		case "file":

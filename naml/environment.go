@@ -112,6 +112,29 @@ func (e *Environment) RestrictFallback(names ...string) (snapshot *Environment, 
 	return e.restrict(names, false)
 }
 
+// NarrowFallback 业务作用：向下游交付不超过原查询权限的环境快照，不读取或验证尚未使用的值。
+// 参数说明：
+// - names：下游要求的确切名称，最多4096项且合计2MiB；空集合禁止全部查询，重复或非法编码拒绝。
+// 返回：共享不可变值、保留覆盖权限的新快照；原回退白名单存在时，任何超出原名单的名称都返回Denied，不扩大原权限。
+func (e *Environment) NarrowFallback(names ...string) (snapshot *Environment, err error) {
+	defer func() {
+		observeEnvironment(2, err)
+	}()
+	result, err := e.restrict(names, false)
+	if err != nil {
+		return nil, err
+	}
+	if e != nil && e.allowed != nil {
+		for name := range result.allowed {
+			// 只复核名字权限，不通过Lookup读取值；未启用或尚未使用的凭据不能因冻结下游权限而被提前访问。
+			if _, allowed := e.allowed[name]; !allowed {
+				return nil, &ConfigError{kind: Denied}
+			}
+		}
+	}
+	return result, nil
+}
+
 // RestrictOverlay 业务作用：限制可以参与结构覆盖的确切环境名称，不改变占位符回退权限。
 // 参数说明：
 // - names：结构覆盖白名单；空名单跳过所有环境覆盖项，不把未授权项作为缺失错误。

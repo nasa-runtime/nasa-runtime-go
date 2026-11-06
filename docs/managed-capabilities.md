@@ -45,4 +45,6 @@ FileConfigReloader 支持显式触发的本地候选加载、准备、来源复�
 
 `Application.Snapshot()` 只反映生命周期与关闭事实，不能单独证明数据库、缓存、发现或业务权限仍有效。关键任务失败使用 `Application.Fail` 撤销准入，必要的外部健康监测由宿主实现。
 
+日志纯输出规则可由 nalog.PrepareOutputRules 锁外编译，在共享应用门禁内无I/O安装，再锁外Release记录结果；争用或基线变化拒绝且保持当时输出。该候选保留原文件writer，不能替代文件路径、滚动策略和旧日志资源的真实交接。
+
 [生命周期细节](../napp/README.md) · [组件索引](../README.md)

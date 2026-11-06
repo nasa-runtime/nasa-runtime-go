@@ -1,6 +1,6 @@
 # nalog
 
-提供基于 slog 的控制台输出、文件滚动和级别调整。导入 `nasa/nalog`，日志资源由宿主集中初始化与关闭。
+提供基于 slog 的控制台输出、文件滚动、级别调整和纯输出规则的候选安装。导入 `nasa/nalog`，日志资源由宿主集中初始化与关闭。
 
 ## 初始化与使用
 
@@ -24,7 +24,7 @@ For 创建的 logger 使用指定组件名匹配；直接使用全局 slog 时�
 
 启动入口 `Init`、`InitWithDefault` 和 `TryBootstrap` 使用有效 `RUST_LOG` 覆盖启动默认级别；变量存在但为空表示关闭全部来源，未设置则采用默认值。非法环境语法或非 UTF-8 值回退到默认规则，产生不含环境原文的有限 WARN 和恢复 INFO。`TryBootstrap` 仍先验证配置中的格式、pattern 和默认级别；环境值使用尚不支持的 span/字段过滤时返回 `ErrUnsupportedFilter` 并保留原输出，兼容 `InitWithDefault` 则回退并告警。
 
-`InitWithDefault` 只在首次安装时发布规则；后续调用保持已有实例。每次显式 `TryBootstrap` 都重新裁决启动配置与环境。`Apply`、`ApplyConfig` 和 `TrySetLevel` 使用显式规则覆盖启动结果，不再次读取环境；仅修改环境变量不会自动热更新日志。启动告警在规则发布之后输出，独立诊断不持输出锁。
+`InitWithDefault` 只在首次安装时发布规则；后续调用保持已有实例。每次显式 `TryBootstrap` 都重新裁决启动配置与环境。`Apply`、`ApplyConfig` 和 `TrySetLevel` 使用显式规则覆盖启动结果，不再次读取环境；`PrepareOutputRules` 也只编译显式规则，直到其候选成功 Install 才改变输出。仅修改环境变量不会自动热更新日志。启动告警在规则发布之后输出，独立诊断不持输出锁。
 
 ## 文本与 JSON
 
@@ -96,6 +96,30 @@ YAML 接受以下字段别名。一个规范字段及其任一别名不能同时
 准备或解析失败保持旧输出。排干期间只输出控制台；旧文件关闭失败会撤销候选，返回错误并保持控制台，不能将失败交接报告为成功。一次最多存在旧实例和一个候选，不在锁外积累候选循环；并发交接立即返回 `ErrLogBusy`。这些配置 API 同步等待真实关闭，存储长时间不返回时交接也不会完成，宿主应串行调用并保留调用责任。
 
 `LogManager` 复制句柄共享状态。`CloseContext(ctx)` 停止后可重复等待，超时不允许再次 Apply；正在更新时返回 `ErrLogBusy`，表示这次关闭尚未受理。`DisableFile()` 仅停止自己持有的文件，之后仍可 Apply；旧 manager 关闭不会撤下另一实例已经安装的输出。`Snapshot()` 可在排干期间观察最近成功安装的文件责任。直接操作共享 slog 默认 logger 会影响整个进程，应由宿主统一负责。
+
+## 输出规则候选
+
+`PrepareOutputRules(ctx, OutputRules)` 在发布锁之外编译 Level、Format 和 Pattern，并捕获当前完整输出基线。空白 Level 使用 info，要关闭时明确传 off；Format 空白使用 nasa，Pattern 为 nil 时使用 DefaultLogPattern，显式空串仍表示空文本格式。调用结束后可以修改传入的 Pattern 变量，已准备候选不会随之改变。显式输入合计最多32 KiB，过滤表达式和pattern另受各自额度限制；每份候选有独立身份，身份耗尽后拒绝新增。这个入口不打开文件、不创建后台任务或内部候选队列。
+
+```go
+prepared, err := nalog.PrepareOutputRules(ctx, nalog.OutputRules{
+    Level:  "info,napp=debug",
+    Format: nalog.FormatJSON,
+})
+if err != nil {
+    return err
+}
+```
+
+`prepared.Install()` 可以放入宿主的同步发布门禁，也满足 napp.PreparedConfigApply。它只尝试取得候选锁、进程文件交接锁和输出锁；争用直接返回 ErrLogBusy，完整基线已经改变返回 ErrOutputRulesStale，拒绝均保持当时输出。取得候选名额后，成功或拒绝都消耗安装机会，后续调用返回 ErrOutputRulesConsumed；候选锁本身争用时没有取得名额，Snapshot.Attempted 仍说明是否已有一次安装。成功同锁交换级别、过滤器、格式和pattern，一条新路由事件观察完整规则。已经编码或进入文件队列的旧事件仍按旧格式完成。
+
+安装不执行日志、文件I/O、旧writer等待或资源清理。现有 guard、颜色、路径、滚动和保留策略保持其原生命周期；只有现有文件owner能关闭文件。候选不控制其它入口将来的调用，宿主须统一 Bootstrap、Apply、TrySetLevel 等全局规则发布职责；基线检查只能拒绝已经发生的变更，不能替代应用的共享门禁。
+
+无论是否调用Install及其成功与否，都应在发布锁之外调用 `prepared.Release(cleanup)`。它永久撤销剩余安装资格，解除候选对旧输出及编译材料的引用，并输出安装结论或放弃事件；不会撤销已安装规则或关闭文件。Release也满足 napp.ConfigPreparedResource，其nil结果只证明候选释放结束，安装成功必须看Install结果或Snapshot.Installed。调用开始前取消可重试，已经开始的同步输出不能被期限截断；Releasing保持到实际输出结束，Released之后重复Release成功。Snapshot.Err只保存已取得名额的首次安装错误。
+
+准备、安装结论和释放分别使用固定有界故障门禁。安装错误延后到Release记录，独立Diagnostic不受新的级别过滤；正常准备、安装和放弃事件遵守当前级别。材料、路径和原始错误正文不进入这些事件。默认格式化候选只显示类型名，Snapshot只包含有限状态和固定错误。
+
+本入口可作为 FileConfigReloader 的纯日志规则准备对象，宿主仍需声明其完整配置依赖和共享Gate。它不替换完整LogConfig文件资源；文件路径、颜色、滚动、队列及关闭策略的变化继续通过独立文件owner处理。不要将含I/O与旧文件排干的 LogManager.Apply 直接包装成同步Install。
 
 ## 故障与关键事件
 

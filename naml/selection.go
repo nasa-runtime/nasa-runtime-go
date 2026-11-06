@@ -25,7 +25,7 @@ type Selection struct {
 // - paths：请求的配置路径；空列表不求值字段，空路径显式请求整个根。
 // 返回：仅含请求路径的独立结果；任一请求失败不返回已完成前缀，不读取文件或发布配置。
 func (r *Resolver) ResolveSelected(ctx context.Context, tree map[string]any, paths []string) (*Selection, error) {
-	return r.selectValues(ctx, tree, paths, nil)
+	return r.selectValues(ctx, tree, paths, nil, false)
 }
 
 // ResolveSelectedOverlaid 业务作用：按需取得覆盖后的引导字段，同时保留环境子树的字面量身份。
@@ -36,9 +36,9 @@ func (r *Resolver) ResolveSelected(ctx context.Context, tree map[string]any, pat
 // 返回：完整选择结果；不把未请求部分冒充完整候选，nil 文档拒绝。
 func (r *Resolver) ResolveSelectedOverlaid(ctx context.Context, document *OverlaidDocument, paths []string) (*Selection, error) {
 	if document == nil {
-		return r.selectValues(ctx, nil, paths, nil)
+		return r.selectValues(ctx, nil, paths, nil, false)
 	}
-	return r.selectValues(ctx, document.tree, paths, document.origins)
+	return r.selectValues(ctx, document.tree, paths, document.origins, false)
 }
 
 // selectValues 业务作用：在固定请求容量与整树结构门禁内共享选择性求值流程。
@@ -47,8 +47,9 @@ func (r *Resolver) ResolveSelectedOverlaid(ctx context.Context, document *Overla
 // - tree：完整输入映射，选择性求值不会放宽其类型和结构约束。
 // - paths：按声明顺序求值的路径列表，最多4096项和2MiB原文。
 // - literals：环境覆盖根记录，禁止其后代字符串重新执行表达式。
-// 返回：全部请求成功才交付结果；原始路径保密，缺失配置路径不回退同名环境。
-func (r *Resolver) selectValues(ctx context.Context, tree map[string]any, paths []string, literals map[string]string) (result *Selection, err error) {
+// - allowMissing：只跳过本身不存在的请求路径；已存在字段的缺失依赖仍拒绝。
+// 返回：全部实际选择成功才交付结果；原始路径保密，不存在的请求不回退同名环境，也不生成 null 占位。
+func (r *Resolver) selectValues(ctx context.Context, tree map[string]any, paths []string, literals map[string]string, allowMissing bool) (result *Selection, err error) {
 	if r == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
@@ -96,6 +97,9 @@ func (r *Resolver) selectValues(ctx context.Context, tree map[string]any, paths 
 		}
 		// 选择入口只指向已有配置节点；环境回退必须由该节点的显式表达式授予。
 		if _, exists := state.nodes[path]; !exists {
+			if allowMissing {
+				continue
+			}
 			return nil, &ConfigError{
 				kind: Unresolved,
 				path: path,

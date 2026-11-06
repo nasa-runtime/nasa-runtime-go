@@ -208,6 +208,18 @@ func (p *PreparedFileConfig) Select(ctx context.Context, paths []string) (*Selec
 	return p.loader.resolver.ResolveSelectedOverlaid(ctx, p.bootstrap, paths)
 }
 
+// SelectPresent 业务作用：在引导阶段只取得已经声明的可选控制字段，保留缺失与显式 null 的区别。
+// 参数说明：
+// - ctx：整树门禁、路径校验及实际选择求值的取消和期限。
+// - paths：有限的可选请求路径，空路径仍表示整个根；所有路径必须合法，即使该字段不存在。
+// 返回：仅含实际存在请求的独立结果；已存在字段的表达式、类型、权限或依赖失败仍拒绝，不读取导入来源。
+func (p *PreparedFileConfig) SelectPresent(ctx context.Context, paths []string) (*Selection, error) {
+	if p == nil || p.loader == nil || p.bootstrap == nil {
+		return nil, &ConfigError{kind: Invalid}
+	}
+	return p.loader.resolver.selectValues(ctx, p.bootstrap.tree, paths, p.bootstrap.origins, true)
+}
+
 // Finish 业务作用：只按同次引导证据的冻结计划完成本地装配、最终环境覆盖及完整求值。
 // 参数说明：
 // - ctx：引导资格、来源获取、求值和最终复验边界的取消和期限。

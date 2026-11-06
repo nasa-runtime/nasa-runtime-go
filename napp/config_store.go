@@ -26,7 +26,7 @@ type ConfigStoreOptions struct {
 }
 
 // ConfigStore 原子保存完整期望视图并串行创建订阅，使用后不可复制。
-// 不读取来源、不安装资源、不创建后台任务；发布方须先完成对应业务资格与资源准备。
+// 不读取来源或创建后台任务；Publish只交换视图，ApplyPrepared可借用宿主已准备目标完成同步安装。
 type ConfigStore struct {
 	current          atomic.Pointer[ConfigView]
 	mu               sync.Mutex
@@ -36,6 +36,7 @@ type ConfigStore struct {
 	nextSubscription uint64
 	subscribers      map[uint64]*ConfigSubscription
 	faults           [2][8]nalog.EventGate
+	applyFaults      [12]nalog.EventGate
 }
 
 // ConfigStoreReport 提供当前发布状态与有限订阅规模，不代表组件实际生效或所有调用已返回。
@@ -134,14 +135,7 @@ func (s *ConfigStore) Publish(ctx context.Context, expected uint64, next *Config
 		return ErrConfigVersionStale
 	}
 	// 先公开完整读取槽再更新订阅；新订阅共用同一门禁，不会取得已经落后的初值。
-	s.current.Store(next)
-	for _, subscription := range s.subscribers {
-		subscription.current.Store(next)
-		select {
-		case subscription.wake <- struct{}{}:
-		default:
-		}
-	}
+	s.publishConfigLocked(next)
 	completed = true
 	return nil
 }
@@ -217,14 +211,37 @@ func (s *ConfigStore) Close() {
 		return
 	}
 	// 先撤销发布资格并结束全部通知，再在锁外输出，避免日志延迟延长可写窗口。
+	count := s.closeConfigLocked()
+	s.mu.Unlock()
+	applicationLogger.Info("configuration publication closed", "operation", "config_store_close", "owner_id", s.id, "subscriptions_closed", count)
+}
+
+// publishConfigLocked 业务作用：在已有发布资格内公开完整视图并合并订阅提示，保持安装与观察的先后顺序。
+// 参数说明：
+// - next：已经完成所有本次状态裁决的不可变视图。
+// 返回：无返回值；调用方必须持有mu且已复核版本和关闭状态，本方法不执行I/O或用户回调。
+func (s *ConfigStore) publishConfigLocked(next *ConfigView) {
+	s.current.Store(next)
+	for _, subscription := range s.subscribers {
+		subscription.current.Store(next)
+		select {
+		case subscription.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// closeConfigLocked 业务作用：在发布门禁内永久撤销发布和订阅资格，供显式关闭及异常安装保护共用。
+// 参数说明: 无。
+// 返回：本次结束的订阅数；调用方必须持有mu，重复调用不重复关闭通道，不回收业务资源。
+func (s *ConfigStore) closeConfigLocked() int {
 	s.closed = true
 	count := len(s.subscribers)
 	for _, subscription := range s.subscribers {
 		close(subscription.done)
 	}
 	s.subscribers = nil
-	s.mu.Unlock()
-	applicationLogger.Info("configuration publication closed", "operation", "config_store_close", "owner_id", s.id, "subscriptions_closed", count)
+	return count
 }
 
 // Load 业务作用：取得本订阅最近完整视图，读取后可固定用于同一业务操作。

@@ -10,7 +10,59 @@ import (
 	"nasa/nalog"
 )
 
-var preparedControlFaults [2][len(configErrorKinds) + 3]nalog.EventGate
+var preparedControlFaults [3][len(configErrorKinds) + 3]nalog.EventGate
+
+// WithHints 业务作用：为同次引导固定宿主确认的精确字段提示，同时保留所有不可解除的子树保护。
+// 参数说明：
+// - ctx：提示合并前后与交付前的取消和期限。
+// - hints：追加或替换的受信字段提示，调用期间保持稳定；规范后重复路径拒绝。
+// 返回：独立准备句柄，合并后的提示仍受4096项及2MiB预算限制；原句柄、来源权限与保护集合不变。
+func (p *PreparedFileConfig) WithHints(ctx context.Context, hints map[string]ValueHint) (result *PreparedFileConfig, err error) {
+	defer func() {
+		observePreparedControl(2, result != nil && err == nil, err)
+	}()
+	if ctx == nil || p == nil || p.loader == nil || p.bootstrap == nil || p.base == nil || p.files == nil || p.preparedResolver() == nil {
+		return nil, &ConfigError{kind: Invalid}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	additional, err := freezeHints(hints)
+	if err != nil {
+		return nil, err
+	}
+	base := p.preparedResolver()
+	merged := make(map[string]ValueHint, len(base.hints))
+	for path, hint := range base.hints {
+		merged[path] = hint
+	}
+	for path, hint := range additional {
+		merged[path] = hint
+	}
+	frozen, err := freezeHints(merged)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// 提示只改变可解释字段的策略；既有保护共享不可变集合，不能因ResolveHint或更具体提示而被撤销。
+	resolver := &Resolver{
+		environment: base.environment,
+		options:     base.options,
+		hints:       frozen,
+		protected:   base.protected,
+		id:          configSequence.Add(1),
+	}
+	return &PreparedFileConfig{
+		loader:    p.loader,
+		base:      p.base,
+		bootstrap: p.bootstrap,
+		imports:   p.imports,
+		files:     p.files,
+		resolver:  resolver,
+	}, nil
+}
 
 // Children 业务作用：在不求值子树或读取外部来源的条件下枚举引导对象，让宿主先判定组件启用策略。
 // 参数说明：
@@ -190,12 +242,12 @@ func (r *Resolver) protects(path string) bool {
 
 // observePreparedControl 业务作用：记录引导结构枚举与保护准备的有限结果，不向日志暴露路径或子树名称。
 // 参数说明：
-// - stage：零为原始子项枚举，一为追加保护。
+// - stage：零为原始子项枚举，一为追加保护，二为合并字段提示。
 // - success：完整操作已成功，不表示来源复验或业务安装已完成。
 // - err：正常失败或context身份；未完成且nil表示异常退出。
 // 返回：按naml固定分类输出拒绝、抑制和恢复事件，全部I/O由原调用在锁外承担。
 func observePreparedControl(stage int, success bool, err error) {
-	operation := [2]string{"prepared_children", "prepared_protect"}[stage]
+	operation := [3]string{"prepared_children", "prepared_protect", "prepared_hints"}[stage]
 	gates := &preparedControlFaults[stage]
 	if !success {
 		index, reason, level := len(configErrorKinds)+2, "abnormal_exit", slog.LevelError

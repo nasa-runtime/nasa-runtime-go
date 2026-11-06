@@ -55,6 +55,10 @@ func NewFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader) (re
 	if err != nil {
 		return nil, nil, err
 	}
+	prepared, err = prepareProviderControls(ctx, prepared)
+	if err != nil {
+		return nil, nil, err
+	}
 	selected, err := prepared.SelectPresent(ctx, []string{"yml", "nacos", "secret_providers"})
 	if err != nil {
 		return nil, nil, err
@@ -107,6 +111,10 @@ func (s *FileConfigSource) Load(ctx context.Context) (result *FileConfigCandidat
 	// 新导入不能借合法语法取得读取资格；先拒绝变化，再考虑任何新来源的正文。
 	if !allowed {
 		return nil, ErrConfigSourceRestartRequired
+	}
+	prepared, err = prepareProviderControls(ctx, prepared)
+	if err != nil {
+		return nil, err
 	}
 	selected, err := prepared.SelectPresent(ctx, []string{"yml", "nacos", "secret_providers"})
 	if err != nil {

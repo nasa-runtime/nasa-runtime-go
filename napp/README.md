@@ -90,9 +90,15 @@ if err := source.Revalidate(ctx, candidate); err != nil {
 }
 ```
 
-构造先读取主文件及活动 profile，只选择已经声明的 `yml`、`nacos`、`secret_providers` 及其依赖，冻结求值后的控制树和有序 imports，再完成同次引导证据的完整装配。任何失败都不交付来源实例或初始候选。后续 Load 重新读取引导并比较两份合同，全部相同才允许 Finish 读取导入正文；合法声明改变返回 `ErrConfigSourceRestartRequired`，无效声明或读取失败保留 naml 错误。拒绝不会改变启动合同，下次仍沿原合同判断。
+构造先读取主文件及活动 profile，判定provider启用状态并保护停用字段，再选择已经声明的 `yml`、`nacos`、`secret_providers` 及其依赖，冻结求值后的控制树和有序 imports，最后完成同次引导证据的完整装配。任何失败都不交付来源实例或初始候选。后续 Load 重新读取引导并比较两份合同，全部相同才允许 Finish 读取导入正文；合法声明改变返回 `ErrConfigSourceRestartRequired`，无效声明或读取失败保留 naml 或provider声明错误。拒绝不会改变启动合同，下次仍沿原合同判断。
 
-比较保留缺失与显式 null、整数与浮点、数组顺序和声明位置；对象键顺序不影响相等，非负有符号/无符号整数等值，浮点正负零等值。表达式写法或依赖可以变化，但求值后的控制字段必须相同。环境字符串的字面量身份保留，不因比较再次求值。全部控制段都冻结，包括当前未使用的字段；本入口没有 Nacos 或密钥 provider 适配器，也不自动识别禁用 provider 的专属凭据。需要字面量保护时，宿主在 loader 的受信 Hints 中显式声明。
+比较保留合法控制结构中的缺失与显式 null、整数与浮点、数组顺序和声明位置；对象键顺序不影响相等，非负有符号/无符号整数等值，浮点正负零等值。表达式写法或依赖可以变化，但求值后的控制字段必须相同。环境字符串的字面量身份保留，不因比较再次求值。全部控制段都冻结，包括停用provider原样保留的字段；这些字段原文改变同样要求重启。本入口不创建Nacos或密钥provider客户端。
+
+secret_providers缺失或为空对象时不增加字段策略；提供时必须为最多16项的对象，每个条目也必须为对象，名称采用1至64字节ASCII字母数字`-_.`。先只选择每项的enabled及其实际依赖，缺失表示false；已求值值只接受布尔值或精确字符串`"true"`/`"false"`，null、数字、其它文本和容器拒绝。已有宿主提示和环境权限仍作用于这次启用判定，不为了取得布尔值绕过原LiteralHint或关闭的环境回退。
+
+启用判定完成后，enabled采用ScalarHint进入最终候选，保持布尔类型；停用条目的其它直接字段及其所有后代通过Prepared.Protect保持原值，不执行表达式或String/Scalar/JSON/Resolve子提示。enabled显式引用的依赖仍会被求值，不能把这种明确依赖解释成无需读取的停用材料。追加提示与宿主原提示共用4096项/2MiB上限，停用保护根同样受4096项/2MiB约束；非法启用状态或目录超额在导入正文读取前拒绝。
+
+该来源阶段只确认目录形状、启用语义和冻结边界，不替代ParseSecretProviderDeclarations对七字段、kind、bootstrap引用和数值上限的完整校验，也不读取token或建立adapter。裸naml.FileConfigLoader不会自动应用这些provider专属规则；其它字面量需求仍由宿主显式指定Hints或Protect。
 
 每次从新来源重新装配，删除字段、可选文件或通配命中不会保留旧值。固定通配规则内的命中变化和可选 profile 候选变化仍按 naml 的缺失、歧义与预算合同处理；新路径规则、模式和信任材料不能通过 Load 获得权限。同值文件变化可以改变 `Config().SourceFingerprint()`，与业务值身份分开。候选不可变，显式 getter 返回的容器副本不会改变来源合同。
 
@@ -145,7 +151,7 @@ secret_providers:
     max_response_bytes: 262144
 ```
 
-目录最多16项，停用项也计数。名称与provider注册表一致，为1至64字节ASCII字母数字`-_.`，不trim或改大小写。每项只能包含上例的七个字段；enabled缺失时为false，提供时必须是布尔值，null拒绝。其它字段可缺失或为null，但提供的非null值必须符合字段类型，即使该项停用也不能使用未知字段、数字endpoint或无效token标签。
+目录最多16项，停用项也计数。名称沿provider注册表的1至64字节ASCII字母数字`-_.`规则，不trim或改大小写；作为naml对象键还受其结构限制，含点号的目录名在形成Resolution之前即被拒绝。每项只能包含上例的七个字段；enabled缺失时为false，提供时必须是布尔值，null拒绝。其它字段可缺失或为null，但提供的非null值必须符合字段类型，即使该项停用也不能使用未知字段、数字endpoint或无效token标签。
 
 | 字段 | 所有条目的结构限制 | 启用时的业务限制 |
 | --- | --- | --- |
@@ -160,7 +166,7 @@ secret_providers:
 
 启用项无论是否已有消费者，都须通过完整声明门禁。token只接受env/file引用，不接受明文token、config_path或另一个provider，从声明结构排除provider启动依赖环。声明合格不证明凭据存在、文件可读、目标受信或远端可用，来源权限仍由宿主独立授予。
 
-本入口只处理已求值值，不重新求值字符串，也不改变上游loader对停用段的表达式处理。普通FileConfigSource仍冻结整个secret_providers控制树；是否对字段采用literal提示由宿主在loader中显式指定。应用未自动装配该目录，宿主可显式构造`nasecret.NewVaultKV2Provider`并通过ConfigSecretOptions.ProviderKeys授权。计划的默认格式化、JSON及slog均不展开目标和bootstrap引用；声明日志使用固定有界门禁，不将目录元数据写入诊断。
+本入口只处理已求值值，不重新求值字符串。FileConfigSource按前述启用规则保护停用字段，并冻结整个secret_providers控制树；其它来源须由宿主明确安排同样的求值边界。应用未自动装配该目录，宿主可显式构造`nasecret.NewVaultKV2Provider`并通过ConfigSecretOptions.ProviderKeys授权。计划的默认格式化、JSON及slog均不展开目标和bootstrap引用；声明日志使用固定有界门禁，不将目录元数据写入诊断。
 
 ## 固定业务配置视图
 

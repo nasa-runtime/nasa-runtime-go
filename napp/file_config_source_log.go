@@ -27,6 +27,10 @@ func configSourceReason(err error) (int, string, slog.Level) {
 		return 2, "canceled", slog.LevelInfo
 	case errors.Is(err, context.DeadlineExceeded):
 		return 3, "deadline_exceeded", slog.LevelWarn
+	case errors.Is(err, ErrSecretProviderDeclarationsLimit):
+		return 4, "capacity", slog.LevelWarn
+	case errors.Is(err, ErrSecretProviderDeclarationsInvalid):
+		return 0, "invalid", slog.LevelError
 	}
 	var failure *naml.ConfigError
 	if errors.As(err, &failure) {

@@ -181,6 +181,39 @@ secrets:
 
 投影遮蔽**全部**`config_path`，与使用方是否启用无关；现存位置无论原类型都变成`<redacted>`，缺失不创建，父子重叠允许。其余配置、声明元数据及其它字段中的相同值保持原样，不再次求值表达式，不擦除原始字符串。需要对外发布时，由宿主将返回值交给`NewConfigSnapshot`。严格路径不支持用括号表达对象键或数组位置；需要其它显式路径投影时使用naml的`Resolution.Redact`。自动重载、材料来源绑定、同代材料准备及consumer轮换仍须由宿主另行协调。
 
+只使用配置内字符串分片时，`NewConfigSecretResolver(ctx, ConfigSecretOptions)`可以固定活动ID、允许读取的确切路径和每代预算。其`Resolve(ctx, generation, declarations)`从绑定候选准备材料，同时返回`*ConfigSnapshot`与`*nasecret.SecretSnapshot`，两者使用同一正代号。宿主应保留原始候选的变化判断依据，并在一次业务操作中使用相配的两份快照；构造成功不会发布ConfigStore、安装资源或自动推进代号。
+
+下面假设`service_key`的两个分片均声明为对应的`config_path`；含`env`分片的声明不能使用这个准备器。
+
+```go
+policy, err := napp.NewConfigSecretResolver(ctx, napp.ConfigSecretOptions{
+    IDs:   []string{"service_key"},
+    Paths: []string{"security.key_prefix", "security.key_suffix"},
+    Bytes: 64,
+})
+if err != nil {
+    return err
+}
+declarations, err := napp.ParseSecretDeclarations(ctx, raw)
+if err != nil {
+    return err
+}
+config, materials, err := policy.Resolve(ctx, generation, declarations)
+if err != nil {
+    return err
+}
+defer materials.Destroy() // 所有实际使用者结束后才能清除这一代材料。
+_ = config
+```
+
+策略复制输入列表，最多256个活动ID、8192条路径，两类文本合计最多1MiB，重复项拒绝。路径沿上述严格`config_path`语法，仅精确命中，没有前缀授权；空ID列表明确选择空材料集合。`Bytes`默认16MiB，最大64MiB；每次准备先按**全部活动声明的max_bytes总和**预约，即使实际字符串很短也不能越过声明额度。该额度不是原始配置、投影、临时容器、独立快照和调用方副本的合计内存限制。
+
+每轮完整检查活动ID是否存在、所有分片是否为已授权`config_path`、累计预约是否足够，再进行投影与材料读取。未授权、活动声明换成env/file/provider或总额不足时，整批在读取材料位置之前拒绝；合法的未活动声明不读材料，但它们的配置路径仍全部遮蔽。活动路径必须存在且是字符串，不把数字或子树转换为字节。分片按声明顺序完整拼接后只解码一次，不trim、不补换行、不再次执行字符串中的表达式。
+
+临时材料先复制进入独立快照，再逐份实际清除；任何取消、失败或异常都不交付部分结果，已准备而未交付的快照也会销毁。清除与结果日志属于原调用，不能把超时当作这些工作已经完成。成功交付后的材料快照归宿主管理，其Destroy不影响原候选、先前或并发构造的独立代；宿主已经取得的Copy副本仍须自行清除。最终交付检查之后、成功日志等待期间发生取消，不追溯撤销已完成结果。
+
+这个准备器只使用已在内存中的配置材料，没有环境、文件或provider访问能力，也不根据组件enabled字段推断活动ID。活动选择与策略生命周期由宿主控制；FileConfigReloader和FileConfigDriver不会自动调用它，ConfigView也不会自动持有返回的材料快照。外部来源绑定、原子视图接线与consumer轮换需要相应的独立owner协议。
+
 `Lookup(ctx, path)` 只复制同一快照中的选定子树，沿用 naml 的严格字段与数组路径；空串表示根，最多4096字节和128段，不把 `/` 当作分隔符。存在的 null 与缺失分别返回 `nil, true, nil` 和 `nil, false, nil`。完整路径在遍历前校验，路径、逐节点复制和交付前均有取消边界。
 
 `BindSection(ctx, "log", binder, &settings)` 使用显式复用的 naml Binder，仅对所选段执行独立输入与目标预算。缺失返回 `ErrConfigSectionMissing` 并保留原目标；显式 null 由目标类型判断是否接受，未知字段沿 Binder 策略处理。`Bind(ctx, binder, &settings)` 等价于绑定空路径的完整树。

@@ -41,7 +41,7 @@ Detailed component references below are currently Chinese.
 | --- | --- | --- |
 | [napp](napp/README.md) | `nasa/napp` | Dependency plans, admission, resource handles, frozen sources, candidate preparation, atomic views and draining |
 | [naml](naml/README.md) | `nasa/naml` | Confined file reads and evidence revalidation, frozen profiles, local imports, managed source polling, strict JSON/YAML/TOML, bounded merging, environment overlays and typed binding |
-| [nasecret](nasecret/README.md) | `nasa/nasecret` | Bounded ordered in-memory fragment decoding, private material and generation snapshots, change comparison, independent copies and explicit destruction |
+| [nasecret](nasecret/README.md) | `nasa/nasecret` | Bounded ordered memory and Reader fragment decoding, private material and generation snapshots, change comparison, independent copies and explicit destruction |
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | Request deadlines and execution capacity |
 | [napart](napart/README.md) | `nasa/napart` | Fixed local partitions, bounded admission and outcomes |
 | [nasched](nasched/README.md) | `nasa/nasched` | One-shot, periodic, cron and time-wheel scheduling |

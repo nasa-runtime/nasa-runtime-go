@@ -1,4 +1,4 @@
-// Package nasecret 提供有界有序内存分片解码、私有敏感字节容器和独立的同代材料快照。
+// Package nasecret 提供有界有序内存及Reader分片解码、私有敏感字节容器和独立的同代材料快照。
 // 来源授权、文件和环境读取、普通配置脱敏及资源轮换由宿主显式安排。
 package nasecret
 

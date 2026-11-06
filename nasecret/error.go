@@ -37,6 +37,12 @@ const (
 	DuplicateID ErrorKind = "duplicate_id"
 	// SnapshotLimit 表示快照条目数或累计正文超过明确额度，拒绝交付部分集合。
 	SnapshotLimit ErrorKind = "snapshot_limit"
+	// InvalidReader 表示来源接口或其中的引用为nil，整批读取尚未开始。
+	InvalidReader ErrorKind = "invalid_reader"
+	// ReadLimit 表示所有分片共用的实际Read调用额度耗尽，尚未证明整批EOF。
+	ReadLimit ErrorKind = "read_limit"
+	// Unreadable 表示来源读取失败、返回非法长度或连续100次无进展，不保留底层错误正文。
+	Unreadable ErrorKind = "unreadable"
 )
 
 // SecretError 仅保留经过校验的ID与固定分类，默认格式化和日志不展开ID。

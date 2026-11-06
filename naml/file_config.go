@@ -29,6 +29,8 @@ type FileConfigOptions struct {
 	Fingerprint FingerprintOptions
 	// Observation 约束本地来源观察身份编码，不包含环境或应用状态。
 	Observation ObservationOptions
+	// WatchPlan 约束交付给宿主的文件与目录观察需求，不启动监听。
+	WatchPlan WatchPlanOptions
 }
 
 // FileConfigLoader 固定环境、主文件、profile 和宿主权限，分阶段构造本地启动候选，不发布运行态。
@@ -40,6 +42,7 @@ type FileConfigLoader struct {
 	resolver      *Resolver
 	fingerprinter *Fingerprinter
 	observer      *SourceFingerprinter
+	watchPlanner  *WatchPlanner
 	options       FileImportOptions
 	id            uint64
 	faults        [3][len(configErrorKinds) + 3]nalog.EventGate
@@ -62,6 +65,7 @@ type FileConfig struct {
 	resolution  *Resolution
 	fingerprint *ValueFingerprint
 	observation *SourceFingerprint
+	watch       *WatchPlan
 	environment map[string]string
 }
 
@@ -105,6 +109,10 @@ func NewFileConfigLoader(root *os.Root, environment *Environment, options FileCo
 	if err != nil {
 		return nil, err
 	}
+	watchPlanner, err := NewWatchPlanner(options.WatchPlan)
+	if err != nil {
+		return nil, err
+	}
 	// 即使当前关闭覆盖，也校验其受信配置；关闭时使用空环境，不读取任何环境覆盖材料。
 	overlayEnvironment := environment
 	if options.DisableOverlay {
@@ -121,6 +129,7 @@ func NewFileConfigLoader(root *os.Root, environment *Environment, options FileCo
 		resolver:      resolver,
 		fingerprinter: fingerprinter,
 		observer:      observer,
+		watchPlanner:  watchPlanner,
 		options: FileImportOptions{
 			Load:               options.Source.Load,
 			DirectoryReadCalls: options.DirectoryReadCalls,
@@ -239,6 +248,10 @@ func (p *PreparedFileConfig) Finish(ctx context.Context) (result *FileConfig, er
 	if err != nil {
 		return nil, err
 	}
+	watch, err := l.watchPlanner.Build(ctx, files)
+	if err != nil {
+		return nil, err
+	}
 	// 完整表达式求值之后仍须复核文件和目录集合，来源资格不能由内存求值成功替代。
 	if err := p.files.Revalidate(ctx, files); err != nil {
 		return nil, err
@@ -250,6 +263,7 @@ func (p *PreparedFileConfig) Finish(ctx context.Context) (result *FileConfig, er
 		resolution:  resolution,
 		fingerprint: fingerprint,
 		observation: observation,
+		watch:       watch,
 		environment: overlaid.origins,
 	}, nil
 }

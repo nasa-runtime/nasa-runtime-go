@@ -138,3 +138,13 @@ func (c *FileConfig) SourceFingerprint() *SourceFingerprint {
 	}
 	return c.observation
 }
+
+// WatchPlan 业务作用：提供与当前候选同次取得的完整文件和目录观察需求。
+// 参数说明: 无。
+// 返回：不可变观察计划；nil 或未初始化候选为 nil，不代表监听已安装、来源仍有效或应用允许重载。
+func (c *FileConfig) WatchPlan() *WatchPlan {
+	if c == nil {
+		return nil
+	}
+	return c.watch
+}

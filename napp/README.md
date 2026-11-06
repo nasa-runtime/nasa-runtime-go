@@ -128,9 +128,51 @@ AcceptObservation 先检查候选属于同一实例及期望序号仍有效，�
 
 观察接受与恢复使用 INFO，过期序号和序号耗尽使用 WARN，其它错误沿来源失败分类。观察受理单独保留10类固定故障门禁，事件带 `observation_revision` 和 `changed`，不输出来源摘要或配置材料。最近报告只有规模和序号，不保留候选正文、观察历史或额外根句柄。
 
+## 固定业务配置视图
+
+`ConfigSnapshot` 关联一个正的期望版本与 `naml.Resolution` 的完整不可变值；`ConfigView` 再将目标应用状态与该快照整批冻结。业务操作先取得一个 view，再从同一个 `view.Snapshot()` 读取或绑定字段，后续构造的新视图不会改变旧值和旧状态。
+
+```go
+snapshot, err := napp.NewConfigSnapshot(1, candidate.Config().Resolution())
+if err != nil {
+    return err
+}
+binder, err := naml.NewBinder(naml.BindOptions{})
+if err != nil {
+    return err
+}
+var settings map[string]any
+if _, err := snapshot.Bind(ctx, binder, &settings); err != nil {
+    return err
+}
+view, err := napp.NewConfigView(snapshot, nil)
+if err != nil {
+    return err
+}
+_ = view
+```
+
+构造快照不重新求值、读取来源、脱敏或安装资源。宿主负责在构造前完成来源合同、适用的结构校验和敏感材料边界，并在真正发布时管理版本递增；构造器本身允许独立创建相同或更小的正版本。快照只保留 Resolution，不持有 FileConfig、根句柄或全局更新入口。`Tree()` 返回容器副本，正文可能敏感；默认格式化与结构化日志只显示版本和规模。
+
+Bind 使用显式复用的 naml Binder，保留其输入、目标存储、未知字段、取消及异常退出合同，全部成功才替换目标，表达式字面量不会再次执行。它先从快照复制树，再交给绑定器冻结和构造，两个阶段的内存成本分别存在；没有总 RSS 保证。复制前和绑定内部检查取消，不用后台 goroutine 模拟中断。成功绑定不等于资源应用，旧快照绑定也不会悄悄读取较新配置。
+
+目标状态由宿主按实际结果提供：
+
+| 状态 | AppliedVersion |
+| --- | --- |
+| `ReloadApplied` | 必须等于本视图的期望版本，只能在实际安装成功或宿主确认无需变化时记录 |
+| `ReloadApplyFailed` | 保留最后成功版本，0 表示从未成功 |
+| `ReloadRestartRequired` | 保留最后成功版本，等待宿主重启策略 |
+
+任何目标的 AppliedVersion 都不能大于期望版本。`Statuses()` 返回独立映射，`Status(name)` 返回状态副本及是否存在；缺失目标没有成功结论。状态构造不执行安装、回滚、重试或重启，也不验证宿主声称的运行态。无关更新或同值轮询不能据此把失败状态改为成功，发布方必须保留真实历史和最后成功版本。
+
+状态表最多 `MaxReloadTargets`（1024）个目标，名称最多 `MaxReloadTargetBytes`（256）个 UTF-8 字节，不能为空、含首尾空白或 ASCII 控制字符。全部检查成功才交付视图，未知状态、版本不一致或超限整体拒绝。状态表构造期间宿主不得修改输入，返回后修改原表或 getter 副本不影响视图。当前状态值只含有限状态和版本，不接收任意错误正文。
+
+快照与视图准备、固定门禁恢复记录 INFO，目标容量拒绝 WARN，非法快照或状态 ERROR；这些是材料构造事件，不是组件应用事件。日志不输出目标名称或配置值。本层还没有全局原子发布槽、更新订阅、密钥 generation 或自动组件安装；宿主负责向业务提供当前 view 并协调资源生命周期。
+
 ## 能力边界
 
-这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga、跨数据源事务或自动运行中资源重载。FileConfigSource 提供来源候选门禁，尚无统一配置视图发布器、组件应用状态或命名连接集合冻结；这些规则仍由宿主管理。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
+这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga、跨数据源事务或自动运行中资源重载。FileConfigSource 提供来源候选门禁，ConfigView 固定期望值与宿主提供的应用状态；统一发布器、状态迁移、组件安装和命名连接集合冻结仍由宿主管理。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
 
 `hystrix` 的通用与 HTTP 限时路径在正文真实退出后才归还并发额度。超时响应不证明外部效果未发生；它没有完整应用 owner 或断路器状态机。没有业务超时时，同步执行仍依赖正文响应传入 context。限时 HTTP 路径缓冲响应，不适用于流式输出，输出大小还需由业务入口限制。
 

@@ -98,9 +98,35 @@ if err := source.Revalidate(ctx, candidate); err != nil {
 
 `FileConfigCandidate` 私有关联来源实例。Revalidate 拒绝 nil、未初始化及跨实例候选，即使两个来源共享同一 loader；完整复验成功也不构成文件系统事务。资源准备后应在发布锁外复验，再由应用的发布门禁处理停止和并发资格。`Config()` 可交给 `naml.FileWatcher.Reconcile` 更新观察基线；观察确认、候选接受和组件应用是不同动作，FileConfigSource 不自动完成其中任何发布。
 
-每轮沿 loader 的输入、解析、选择、完整求值与来源预算，控制树比较在各节点检查取消，不重新执行表达式。实例只保留固定 loader、启动控制树和声明列表，没有候选历史、定时器或内部工作队列。可并发调用，但各调用预算独立，宿主需约束总并发；真实文件读取和同步日志返回前仍占有调用责任，panic/Goexit 保持原语义并执行已有句柄清理。借入根由宿主在所有调用和 watcher 真正结束后关闭。
+每轮沿 loader 的输入、解析、选择、完整求值与来源预算，控制树比较在各节点检查取消，不重新执行表达式。实例保留固定 loader、启动控制树、声明列表和最近一次来源观察摘要，没有候选历史、定时器或内部工作队列。可并发调用，但各调用预算独立，宿主需约束总并发；真实文件读取和同步日志返回前仍占有调用责任，panic/Goexit 保持原语义并执行已有句柄清理。借入根由宿主在所有调用和 watcher 真正结束后关闭。
 
 来源启动、完整候选、复验成功和恢复记录 INFO；控制变化、容量或期限记录 WARN；读取、结构及异常退出记录 ERROR，正常取消 INFO。日志使用 `component=napp`、独立 `owner_id` 和固定 `config_source_start/load/revalidate` 操作，每阶段只有8类故障门禁，不按路径或输入增长。事件不输出路径、环境名称、正文、凭据、摘要或原始错误，正常返回的原始错误仍交给调用者。日志成功仅表示该阶段完整结束。
+
+## 来源观察序号
+
+`source.Observation()` 返回 `ConfigObservation` 副本：OwnerID 关联来源实例，Revision 关联已受理来源身份，Resolve 和 Watch 提供安全规模。初始完整候选的 Revision 为1；nil 或未初始化来源返回零报告。Load 和普通 Revalidate 不改变这个记录，失败也不覆盖最近成功事实。
+
+```go
+expected := source.Observation().Revision
+candidate, err := source.Load(ctx)
+if err != nil {
+    return err
+}
+observation, sourceChanged, err := source.AcceptObservation(ctx, candidate, expected)
+if err != nil {
+    return err
+}
+_ = observation
+_ = sourceChanged
+```
+
+AcceptObservation 先检查候选属于同一实例及期望序号仍有效，在锁外完整复验来源，最后在控制锁内重新比较序号并接受记录。已知过期轮次在读取前返回 `ErrConfigObservationStale`；读取期间其它轮次推进后也返回此错误。调用者应重新观察并重扫，不能把旧序号当作强制覆盖许可。无文件系统事务保证，读取完成后仍可能发生新变化，持续观察由 watcher 和宿主协调。
+
+来源指纹不同才递增 Revision，即使最终业务值相同；来源身份相同则保留序号并返回 `sourceChanged=false`。达到 uint64 上限后，相同身份仍可确认，不同身份返回 `ErrConfigObservationExhausted`，保留旧记录，必须创建新来源实例；序号不回绕。它不代表业务配置版本、组件实际应用版本、watcher 已切换或通知已确认，宿主继续独立管理这些事实。
+
+实际复验、取消和异常退出发生在提交之前时不更新记录。复验结束并通过取消检查后进入同步提交，之后的取消不回滚观察；同次日志使用实际提交序号，即使更晚轮次已推进。状态先于日志生效，控制锁不跨来源读取或日志 I/O；日志阻塞时 Observation 和其它受理仍能继续，原调用仍等待输出完成。该受理入口应在应用发布锁外使用，宿主负责应用关闭准入和业务发布资格。
+
+观察接受与恢复使用 INFO，过期序号和序号耗尽使用 WARN，其它错误沿来源失败分类。观察受理单独保留10类固定故障门禁，事件带 `observation_revision` 和 `changed`，不输出来源摘要或配置材料。最近报告只有规模和序号，不保留候选正文、观察历史或额外根句柄。
 
 ## 能力边界
 

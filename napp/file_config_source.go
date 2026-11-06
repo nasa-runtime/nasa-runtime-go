@@ -3,6 +3,7 @@ package napp
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"nasa/nalog"
 	"nasa/naml"
@@ -14,11 +15,15 @@ var ErrConfigSourceRestartRequired = errors.New("napp: configuration source auth
 // FileConfigSource 冻结应用启动时的本地来源合同，不能由后续配置扩大导入或控制权限。
 // 使用后不可复制；可并发读取候选，不创建后台任务、不接管借入根，也不发布业务配置。
 type FileConfigSource struct {
-	loader    *naml.FileConfigLoader
-	imports   []naml.ImportEntry
-	authority map[string]any
-	id        uint64
-	faults    [3][8]nalog.EventGate
+	loader            *naml.FileConfigLoader
+	imports           []naml.ImportEntry
+	authority         map[string]any
+	id                uint64
+	faults            [3][8]nalog.EventGate
+	observationMu     sync.Mutex
+	observation       ConfigObservation
+	observedDigest    [32]byte
+	observationFaults [10]nalog.EventGate
 }
 
 // FileConfigCandidate 关联完整文件候选与授予来源资格的实例，不代表组件已经应用。
@@ -64,6 +69,9 @@ func NewFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader) (re
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	// 完整初始来源先形成独立观察事实，业务视图和组件资源仍未由本入口发布。
+	source.observedDigest = loaded.SourceFingerprint().Digest()
+	source.observation = configObservation(source.id, 1, loaded)
 	return source, &FileConfigCandidate{
 		source: source,
 		config: loaded,

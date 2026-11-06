@@ -156,6 +156,31 @@ _ = view
 
 需要显式遮蔽普通配置中的字段时，可先对已求值Resolution调用`Redact(ctx, paths)`，再把完整返回值传给NewConfigSnapshot。投影不重新执行表达式，未指定字段保持原样；原候选仍归宿主保护。FileConfigReloader和FileConfigDriver目前不会自动执行这个投影，也不会自动解析秘密声明或绑定同代材料快照；独立构造一个脱敏ConfigView不代表自动重载链已经具备该材料边界。
 
+也可用`ParseSecretDeclarations(ctx, raw)`从同一份已求值候选解析`secrets`，再调用计划的`Redact(ctx)`取得完整投影。计划绑定解析时的不可变结果，之后替换原Resolution变量不会换掉投影正文；计划持续保留未脱敏候选，须由宿主保护。两步均不访问环境、文件或provider，不解析材料，不授予来源权限，也不发布应用状态。
+
+```yaml
+secrets:
+  service_key:
+    encoding: base64_after_concat
+    max_bytes: 64
+    fragments:
+      - config_path: security.key_prefix
+      - env: SERVICE_KEY_SUFFIX
+```
+
+`secrets`缺失表示空集合，显式null或非对象拒绝。每份声明必须恰好包含`encoding`、`max_bytes`和`fragments`：编码只接受`raw`、`base64_after_concat`、`hex_after_concat`；上限必须是1至16MiB的整数；分片必须有1至32项且保持顺序。材料ID为1至128字节的ASCII层级，各非空段只含字母数字`-_.`，不能是单独的`.`或`..`；此入口还受naml对象键约束，含点号的ID会在产生Resolution之前被拒绝。每个分片只能有下列一个标签，provider内部也拒绝未知字段：
+
+| 标签 | 引用合同 |
+| --- | --- |
+| `config_path` | 最多512字节、128段的严格点分对象路径；无空段、ASCII空白、控制字符或数组括号，首段不能是`secrets`。不读取目标值，不验证它存在或为字符串 |
+| `env` | 1至255字节，只含ASCII字母数字和下划线；不查询进程环境 |
+| `file` | 1至4096字节，按当前平台校验为规范相对路径且不能是`.`；不打开文件，也不取得根目录能力 |
+| `provider` | 对象`{provider: 名称, key: 引用键}`；名称1至64字节，只含ASCII字母数字`-_.`，键1至512字节；不查找或调用提供器 |
+
+引用文本必须为有效UTF-8且无Unicode控制字符。全部声明最多256份，ID、编码名称和分片引用值累计最多1MiB，重复项照样计费；`Snapshot()`只报告这些规模。初次读取`secrets`会复制该子树，仍受原Resolution的树预算约束；1MiB约束保留的引用文本，不是进程内存上限。默认格式化、JSON和结构化日志不会展开计划正文或引用。
+
+投影遮蔽**全部**`config_path`，与使用方是否启用无关；现存位置无论原类型都变成`<redacted>`，缺失不创建，父子重叠允许。其余配置、声明元数据及其它字段中的相同值保持原样，不再次求值表达式，不擦除原始字符串。需要对外发布时，由宿主将返回值交给`NewConfigSnapshot`。严格路径不支持用括号表达对象键或数组位置；需要其它显式路径投影时使用naml的`Resolution.Redact`。自动重载、材料来源绑定、同代材料准备及consumer轮换仍须由宿主另行协调。
+
 `Lookup(ctx, path)` 只复制同一快照中的选定子树，沿用 naml 的严格字段与数组路径；空串表示根，最多4096字节和128段，不把 `/` 当作分隔符。存在的 null 与缺失分别返回 `nil, true, nil` 和 `nil, false, nil`。完整路径在遍历前校验，路径、逐节点复制和交付前均有取消边界。
 
 `BindSection(ctx, "log", binder, &settings)` 使用显式复用的 naml Binder，仅对所选段执行独立输入与目标预算。缺失返回 `ErrConfigSectionMissing` 并保留原目标；显式 null 由目标类型判断是否接受，未知字段沿 Binder 策略处理。`Bind(ctx, binder, &settings)` 等价于绑定空路径的完整树。

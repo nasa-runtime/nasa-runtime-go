@@ -7,6 +7,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 能力 | 当前入口 | 宿主必须接线的责任 |
 | --- | --- | --- |
 | 资源目录 | Provide/Lookup、Handle.Use | Prepare 登记小接口，唯一 owner Close，直接依赖显式声明 |
+| 本地配置候选 | FileConfigSource、FileConfigReloader、ConfigStore | 固定初始应用事实和准备器，使用真实Gate，StopAdmission后Drain，候选及旧资源真实释放后再关闭根与日志 |
 | 本地执行 | napart.NewRunner | 绑定共享 Gate，停止受理、Wait 真实退出 |
 | 本地调度 | nasched.NewScheduler | 依赖 Runner，Start 等 Activation，先停止触发再排干 |
 | 请求/容量预算 | nabudget | 同一调用链不延长期限，真实工作结束才 Release |
@@ -40,7 +41,7 @@ CacheLayer 与 ManagedGroupedCache 的读取 context 仅控制本次等待，共
 
 ## 配置和健康
 
-没有自动的配置版本发布、动态发现、TLS secret 轮换或组件重建。运行中需要变更时，业务构造新 owner，验证后切换准入，排干旧 owner；不能只复用旧名称就认为旧句柄已转向新资源。
+FileConfigReloader 支持显式触发的本地候选加载、准备、来源复验和同次安装发布，分别保留来源观察、期望版本及各目标最后成功配置。准备器提供实际安装与回收合同；同值轮询不重复安装或清除失败历史，发布后的回收失败保留原owner并停止后续重载，Drain可以重试。当前没有自动来源驱动、动态发现或TLS secret轮换，也不根据组件名称自动重建连接。不能只复用旧名称就认为旧句柄已转向新资源。
 
 `Application.Snapshot()` 只反映生命周期与关闭事实，不能单独证明数据库、缓存、发现或业务权限仍有效。关键任务失败使用 `Application.Fail` 撤销准入，必要的外部健康监测由宿主实现。
 

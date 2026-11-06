@@ -39,7 +39,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 
 | 组件 | Go import | 当前能力 |
 | --- | --- | --- |
-| [napp](napp/README.md) | `nasa/napp` | 依赖计划、共享准入、命名资源、冻结配置来源、原子视图与真实排干 |
+| [napp](napp/README.md) | `nasa/napp` | 依赖计划、共享准入、命名资源、冻结来源、候选准备与原子视图、真实排干 |
 | [naml](naml/README.md) | `nasa/naml` | 受控文件与证据复验、固定 profile、本地 imports、受管来源轮询、严格 JSON/YAML/TOML、有界合并、环境覆盖与类型绑定 |
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | 请求期限与真实工作容量 |
 | [napart](napart/README.md) | `nasa/napart` | 固定本地分区、有界受理与任务结果 |
@@ -63,7 +63,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 
 ## 配置、安全与运行边界
 
-宿主投影构造参数并管理凭据、外部连接和唯一关闭者。没有统一的健康路由、Prometheus/OTLP exporter 或自动配置重载。支持的 Snapshot/Stats 与所需权限在组件文档中列明。
+宿主投影构造参数并管理凭据、外部连接和唯一关闭者。napp 支持显式触发的本地候选准备、安装发布和真实回收；没有自动来源驱动、统一的健康路由或 Prometheus/OTLP exporter。支持的 Snapshot/Stats 与所需权限在组件文档中列明。
 
 - hystrix 提供并发隔离和超时，没有 circuit breaker 状态机。
 - naws-proto 的 FastFixed 可识别但不支持编解码；长连接单帧限制不是进程总内存预算。

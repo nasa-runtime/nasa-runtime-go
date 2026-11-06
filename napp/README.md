@@ -2,7 +2,7 @@
 
 `napp` 让应用在所有必要组件准备完成后统一开放业务，并让执行责任真正结束后再关闭依赖。与 `nabudget`、`napart.Runner` 和 `nasched.Scheduler` 组合，可构建有界排队、可观察结果和可重复等待关闭的本地任务链。
 
-`FileConfigSource` 为应用固定启动时的文件来源和控制字段，后续候选使用同一环境与读取权限。来源合同改变时要求重启，完整候选交给宿主准备和应用资源。`ConfigStore` 原子发布完整期望视图，业务可以固定同一份配置与目标状态，并通过有界订阅观察最新值。
+`FileConfigSource` 为应用固定启动时的文件来源和控制字段，后续候选使用同一环境与读取权限。来源合同改变时要求重启，完整候选交给宿主准备和应用资源。`ConfigStore` 原子发布完整期望视图，业务可以固定同一份配置与目标状态，并通过有界订阅观察最新值。`FileConfigReloader` 处理显式触发的候选准备、目标生效状态和真实回收，保留尚未生效目标的最后成功配置。
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
@@ -238,9 +238,64 @@ panic 或 Goexit 保持原控制流，但先永久关闭应用业务准入和该
 
 安装结果、资格拒绝、目标失败和重启要求均使用固定有限日志门禁；日志不持上述控制锁，不记录目标名称、配置正文或安装错误原文。成功批次 INFO，目标失败 ERROR、重启要求 WARN；异常保护先于输出，日志阻塞不延长业务开放窗口。ConfigStore 的底层 Publish 仍只交换视图，不承担安装或应用门禁，使用资源安装时应由同一个宿主统一调用 ApplyPrepared。
 
+## 受管本地候选准备与回收
+
+`FileConfigReloader` 连接固定 FileConfigSource、ConfigStore 和真实应用 Gate。宿主显式调用 Reload 触发一次加载；owner 自动处理全局校验、目标变化比较、资源准备、来源复验、同步发布及准备对象回收，不创建轮询任务。
+
+```go
+reloader, err := napp.NewFileConfigReloader(
+    ctx, source, initialCandidate, store, application.Gate(),
+    []napp.ConfigReloadTarget{
+        {
+            Name: "http",
+            Path: "http",
+            Prepare: prepareHTTP,
+        },
+        {
+            Name: "database",
+            Path: "database",
+        },
+    },
+    napp.ConfigReloadOptions{},
+)
+if err != nil {
+    return err
+}
+report, err := reloader.Reload(ctx)
+// report.Changed 记录是否已经发布，err 也可能来自发布后的资源回收。
+_ = report
+return err
+```
+
+prepareHTTP 是宿主提供的函数，签名为 `func(context.Context, any, bool) (napp.ConfigPreparedResource, error)`。参数是 Path 指定节点的独立副本与是否存在，缺失和显式 null 保持区别；Path 使用 naml 严格语法，空串表示全树。它必须覆盖该目标的完整配置依赖，不能暗中依赖其它配置段或可变环境。准备不得改变当前运行态；这里的 database 没有 Prepare，配置变化只记 RestartRequired。
+
+构造器要求 initialCandidate 属于同一来源，且它的 Resolution 就是 store 当前快照使用的结果。初始状态必须逐目标明确 Applied，成功版本等于初始期望版本；已有失败历史无法据此猜出真实有效材料，不能直接作为新 owner 的初值。目标集合在构造时复制、冻结，必须恰好覆盖初始状态，最多1024项，不允许重复或后来增加目标。构造会执行可选 Validate、检查路径并完整复验来源，不创建资源或要求 Gate 已开放；可在 Application 的 Prepare 阶段绑定已初始化的资源。
+
+`ConfigReloadOptions.Validate` 是可选的全局候选门禁，在初值及每次完整加载后调用。返回错误时整帧拒绝，不准备或安装目标；日志和返回的 `ErrConfigReloadValidation` 不携带校验器错误正文。目标 Prepare 的普通拒绝则形成该目标的 ApplyFailed，其它目标可以继续。未声明的结构、命名连接集合和依赖引用等业务规则须由 Validate 或目标适配器明确检查，不能因通过 naml 解析就视为完整业务校验。
+
+每次 Reload 先检查应用及发布资格，沿同一 FileConfigSource 完整加载、执行全局校验并复验来源。相同值指纹只接受最新来源观察，不推进业务版本、不重试组件、不清除历史 ApplyFailed 或 RestartRequired；来源字节或身份变化仍可能推进独立观察序号。实际值变化时，逐目标与其最后成功快照比较，未生效目标继续以旧有效材料作为基线。结构比较区分缺失/null、整数/浮点；非负 int64/uint64 和浮点正负零按值相等。
+
+变化目标在门禁外准备，返回的每个非 nil owner 都立即登记，包括同时返回错误的对象。nil 或带类型的 nil 配合成功返回也不能冒充已准备，目标记 ApplyFailed。全部准备后再次完整来源复验并接受观察，再通过 ApplyPrepared 安装和发布。只有实际安装成功或已经等于有效材料的目标推进其有效基线；返回到真实有效配置可以解除该目标的重启要求。来源观察先于业务发布，后续应用资格失败不会抹去已经接受的来源事实，也不意味着业务已跟上观察序号。
+
+当前期望和各目标最后成功快照分别保留，单候选确定 JSON 编码最多 `MaxReloadCandidateBytes`（1MiB）。RetainedBytes 默认为8MiB，计算不同快照的完整编码字节；准备前按全部旧快照加新候选的最坏情况检查，不能提前假定安装会成功并释放旧引用。额度不足时不调用准备器；这项保守预留也可能拒绝本可释放旧材料的候选。成功发布后只保留当前期望和仍被目标引用的有效快照。
+
+单候选额度在 FileConfig 完整加载和指纹形成后检查，来源读取、解析及求值仍受各自 naml 预算约束。保留计数不包括宿主持有的旧 view、逐次读取副本、准备器闭包或外部资源内存，不是总 RSS 限制。使用者还须为实际连接、线程和缓冲设置资源预算。
+
+同一 owner 最多一个在途 Reload 或回收调用，没有等待队列；并发 Reload 返回 `ErrConfigReloadBusy`。整个来源读取、准备、安装、真实 Release 和终态日志均占用这个名额。该 owner 应独占 store 的发布职责；发现外部发布改变基线时停止后续重载，避免以旧有效记录继续准备。
+
+`ConfigPreparedResource.Release(ctx)` 在所有发布门禁之外释放未安装候选或被替换资源，必须保留当前已安装运行态。只有 nil 返回才移除对象；普通错误、panic 或 Goexit 均保留同一对象。正常候选调用使用独立 CleanupTimeout，默认整批5秒，每次 Release 前检查剩余期限，不为后续对象续时。实际 Release 不响应期限时仍等待它真实返回；最后真实成功不会仅因期限已过而被改成未完成。
+
+回收失败会停止后续 Reload，防止累积资源。`ConfigReloadReport.Changed` 为 true 且返回错误，表示新视图已经发布但旧责任仍未释放；不能据错误重新执行安装。Prepare 异常保留此前已取得对象并停止重载，异常退出前尚未返回的资源须由准备器自己保留或回收。Install 异常沿 ApplyPrepared 先保护业务和发布门禁；Release 异常不撤销已经完成的发布。这些路径保持原 panic/Goexit 控制流，不输出原始异常材料。
+
+`StopAdmission()` 无 I/O，永久关闭新候选并请求当前调用在安装前取消；已进入同步安装时仍完成同次状态发布。`Wait(ctx)` 只观察实际调用结束，存在未释放对象时返回 `ErrConfigReloadRelease`。`Drain(ctx)` 先停止准入、等待真实调用，再以同一上下文重试保留对象；失败可以再次 Drain，不能把等待超时当成 owner 已退出。成功排干不关闭借入文件根、ConfigStore 或当前业务资源。
+
+在 Application 的 Prepare 中构造 reloader，在该组件的 StopAdmission 回调调用 reloader.StopAdmission，在 Drain 回调调用 reloader.Drain。文件根和日志应作为其依赖，在实际排干后才能关闭；当前业务资源仍由自己的组件 Close 负责。Snapshot 的 InFlight、PendingResources、StopRequested、Closed、Failed 和保留规模用于观察责任，Closed 只表示本 owner 已停止且无在途调用或待回收对象。其 Version 是已记入本 owner 有效基线的版本，底层发布日志仍在进行时可能暂时落后于 ConfigStore，业务读取应固定 store.Load 返回的视图。它不自行调用 Application.Fail；宿主按目标关键性决定是否扩大故障处置。
+
+本入口没有自动监听、重扫票据确认或定时重试，也没有 secret 材料轮换、内置命名连接热替换策略及 nalog prepare/install 适配。需要自动触发时由独立来源驱动调用 Reload；不能将同值轮询当成隐式组件重试。所有事件通过 nalog，来源、准备器、配置值和错误正文不会进入日志，固定门禁保留拒绝及恢复计数。
+
 ## 能力边界
 
-这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga、跨数据源事务或自动运行中资源重载。FileConfigSource 提供来源候选门禁，ConfigView 固定期望值与目标状态，ConfigStore 提供原子视图交换及已准备目标的同步安装发布。自动准备、来源驱动、同值去重、各目标有效材料跟踪、资源回收和命名连接集合冻结仍由宿主管理。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
+这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga 或跨数据源事务。FileConfigSource 提供来源候选门禁，ConfigView 固定期望值与目标状态，ConfigStore 提供原子视图交换及已准备目标的同步安装发布。FileConfigReloader 提供显式触发的本地候选准备、有效材料跟踪、同值跳过及真实回收；自动来源驱动、密钥轮换和各命名资源适配器仍须单独配置与实现。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
 
 `hystrix` 的通用与 HTTP 限时路径在正文真实退出后才归还并发额度。超时响应不证明外部效果未发生；它没有完整应用 owner 或断路器状态机。没有业务超时时，同步执行仍依赖正文响应传入 context。限时 HTTP 路径缓冲响应，不适用于流式输出，输出大小还需由业务入口限制。
 

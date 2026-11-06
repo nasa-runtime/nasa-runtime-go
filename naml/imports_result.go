@@ -45,7 +45,7 @@ func (e ImportEntry) Pattern() *FilePattern {
 
 // Format 业务作用：提供声明确定的唯一来源格式，避免按实际内容试探解码器。
 // 参数说明: 无。
-// 返回：文件条目必有格式；未显式给出远端 file_extension 时为空，须由远端适配器确定。
+// 返回：文件声明必有格式，实际通配命中还需按各名称裁决；未显式给出远端 file_extension 时为空，须由远端适配器确定。
 func (e ImportEntry) Format() SourceFormat {
 	return e.format
 }

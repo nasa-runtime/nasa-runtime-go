@@ -331,11 +331,7 @@ func (p *ImportPlanner) fileImport(name string, entry ImportEntry, report *Impor
 	if !fs.ValidPath(name) || name == "." {
 		return entry, &ConfigError{kind: Declaration}
 	}
-	format, err := profileFormat(name)
-	// 单独的前导点属于隐藏文件名，不把整个名字当成格式后缀。
-	if path.Base(name) == path.Ext(name) {
-		format, err = YAMLSource, nil
-	}
+	format, err := importFileFormat(name)
 	if err != nil {
 		return entry, err
 	}
@@ -379,4 +375,15 @@ func (p *ImportPlanner) observeImports(result *ImportPlan, err error) {
 		}
 	}
 	configLogger.Info("configuration imports completed", "operation", "imports_complete", "owner_id", p.id, "declarations", result.report.Declarations, "patterns", result.report.Patterns)
+}
+
+// importFileFormat 业务作用：根据完整逻辑文件名选择显式格式，不把隐藏文件的单独前导点当作后缀。
+// 参数说明：
+// - name：已经规范化的声明或实际命中路径。
+// 返回：支持的后缀对应格式，无后缀为 YAML；其它后缀拒绝，不读取内容。
+func importFileFormat(name string) (SourceFormat, error) {
+	if path.Base(name) == path.Ext(name) {
+		return YAMLSource, nil
+	}
+	return profileFormat(name)
 }

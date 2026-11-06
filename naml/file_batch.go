@@ -103,11 +103,24 @@ func prepareFilePlan(sources []FileInput, limits MergeOptions) ([]FileInput, err
 // - ctx：每次打开、读取、解析和合并边界的取消与期限，不强行终止已进入的内核 I/O。
 // 返回：含实际证据与缺失观察的独立候选；任一失败停止后续打开，同一文件身份重复或全部缺失均拒绝。
 func (l *FileBatchLoader) Load(ctx context.Context) (result *FileBatch, err error) {
-	if l == nil || l.files == nil || l.merger == nil || len(l.plan) == 0 {
+	if l == nil {
+		return nil, &ConfigError{kind: Invalid}
+	}
+	return l.loadPlan(ctx, l.plan, nil)
+}
+
+// loadPlan 业务作用：让冻结文件批次和已完成通配展开的清单共享剩余预算、关闭与身份去重。
+// 参数说明：
+// - ctx：逐来源及合并边界的取消和期限。
+// - plan：已经整体预检的私有有序清单，调用期间不可修改。
+// - validate：内部正文门禁，实际文件关闭和身份裁决后、后续文件打开前调用；nil 表示无额外限制。
+// 返回：完整批次；正文门禁或任何来源失败停止后续读取，不交付部分结果。
+func (l *FileBatchLoader) loadPlan(ctx context.Context, plan []FileInput, validate func(int, *ParsedDocument) error) (result *FileBatch, err error) {
+	if l == nil || l.files == nil || l.merger == nil || len(plan) == 0 {
 		return nil, &ConfigError{kind: Invalid}
 	}
 	defer func() {
-		l.observeBatch(0, result != nil, err)
+		l.observeBatch(0, result != nil, err, len(plan))
 	}()
 	if ctx == nil {
 		return nil, &ConfigError{kind: Invalid}
@@ -115,12 +128,12 @@ func (l *FileBatchLoader) Load(ctx context.Context) (result *FileBatch, err erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	documents := make([]DocumentSource, 0, len(l.plan))
-	observations := make([]*FileEvidence, len(l.plan))
-	identities := make(map[[2]uint64]struct{}, len(l.plan))
+	documents := make([]DocumentSource, 0, len(plan))
+	observations := make([]*FileEvidence, len(plan))
+	identities := make(map[[2]uint64]struct{}, len(plan))
 	var missing []string
 	var spent MergeReport
-	for index, source := range l.plan {
+	for index, source := range plan {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -146,6 +159,11 @@ func (l *FileBatchLoader) Load(ctx context.Context) (result *FileBatch, err erro
 			return nil, &ConfigError{kind: Duplicate}
 		}
 		identities[identity] = struct{}{}
+		if validate != nil {
+			if err := validate(index, loaded.document); err != nil {
+				return nil, err
+			}
+		}
 		if !chargeDocument(&spent, loaded.document.report, l.merger.options) {
 			return nil, &ConfigError{kind: Limit}
 		}
@@ -177,18 +195,31 @@ func (l *FileBatchLoader) Load(ctx context.Context) (result *FileBatch, err erro
 // - candidate：本加载器成功交付的完整候选，不接受其它加载器或零值结果。
 // 返回：全部证据及缺失观察仍一致时成功；首个失败停止后续访问，不重新合并或发布，也不保证返回后的文件不变。
 func (l *FileBatchLoader) Revalidate(ctx context.Context, candidate *FileBatch) (err error) {
+	if l == nil {
+		return &ConfigError{kind: Invalid}
+	}
+	return l.revalidatePlan(ctx, candidate, l.plan)
+}
+
+// revalidatePlan 业务作用：按候选对应的固定展开清单复核实际文件和缺失，不重新接受新来源。
+// 参数说明：
+// - ctx：逐项复核和读取边界的取消与期限。
+// - candidate：同一文件 owner 交付的不可变批次。
+// - plan：与该批次逐项对应的私有清单。
+// 返回：全部观察一致才成功；总读取预算在每次完整复验中独立计费。
+func (l *FileBatchLoader) revalidatePlan(ctx context.Context, candidate *FileBatch, plan []FileInput) (err error) {
 	if l == nil || l.files == nil || l.merger == nil {
 		return &ConfigError{kind: Invalid}
 	}
 	complete := false
 	defer func() {
-		l.observeBatch(1, complete, err)
+		l.observeBatch(1, complete, err, len(plan))
 	}()
-	if ctx == nil || candidate == nil || candidate.owner != l.id || candidate.document == nil || len(candidate.observations) != len(l.plan) {
+	if ctx == nil || candidate == nil || candidate.owner != l.id || candidate.document == nil || len(candidate.observations) != len(plan) {
 		return &ConfigError{kind: Invalid}
 	}
 	var spent MergeReport
-	for index, source := range l.plan {
+	for index, source := range plan {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -226,8 +257,9 @@ func (l *FileBatchLoader) Revalidate(ctx context.Context, candidate *FileBatch) 
 // - phase：固定阶段，0为装配、1为复验。
 // - complete：当前阶段真实成功完成。
 // - err：正常返回的脱敏错误，nil 且未完成表示异常退出。
+// - planned：本轮实际展开的计划槽位数，包含可选缺失。
 // 返回：固定拒绝、恢复及完成事件，不输出文件计划或证据，日志结束前调用保留责任。
-func (l *FileBatchLoader) observeBatch(phase int, complete bool, err error) {
+func (l *FileBatchLoader) observeBatch(phase int, complete bool, err error, planned int) {
 	operation := "file_batch_load"
 	if phase == 1 {
 		operation = "file_batch_revalidate"
@@ -247,5 +279,5 @@ func (l *FileBatchLoader) observeBatch(phase int, complete bool, err error) {
 			configLogger.Info("configuration file batch observed valid", "operation", operation+"_recovered", "owner_id", l.id, "category", index, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}
 	}
-	configLogger.Info("configuration file batch completed", "operation", operation+"_complete", "owner_id", l.id, "planned", len(l.plan))
+	configLogger.Info("configuration file batch completed", "operation", operation+"_complete", "owner_id", l.id, "planned", planned)
 }

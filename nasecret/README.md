@@ -2,7 +2,7 @@
 
 `nasecret` 把宿主已取得授权的内存、Reader、固定根文件或显式绑定provider分片按声明顺序拼接，执行一次严格解码，并把结果保存在不暴露内部可写切片的容器中。Reader、文件与provider可交错排列，共享整批编码输入和读取次数预算，在全部文件真实关闭、adapter真实返回后才交付材料。也可将多个材料复制为独立的同代快照，用私有摘要识别新增、移除和正文变化。输入、读取次数、单项材料、快照总量与目录数量都有硬上限；失败不交付部分结果。读取返回独立副本，主动销毁清除对象自己的存储并关闭后续复制资格。
 
-宿主预先授权内存、Reader、`os.Root`根能力或独立初始化的provider。`NewVaultKV2Provider`可显式创建Vault/OpenBao KV v2客户端，限定目标、TLS信任、响应大小、总期限和真实在途数。组件不读取进程环境、不隐式构建网络客户端、不解析普通配置中的秘密引用，也不执行参与者轮换。来源权限、provider的独立启动信任、配置脱敏、代号分配与资源发布由宿主安排。材料ID只作业务关联，不授予文件路径或远端访问权限。
+宿主预先授权内存、Reader、`os.Root`根能力或独立初始化的provider。`NewVaultKV2Provider`可显式创建Vault/OpenBao KV v2客户端，限定目标、TLS信任、响应大小、总期限和真实在途数。`NewSecretRotator`可对宿主明确实现的消费者执行全部准备、顺序提交与失败逆序放弃。组件不读取进程环境、不隐式构建网络客户端、不解析普通配置中的秘密引用；来源权限、provider独立启动信任、配置脱敏、消费者适配与旧代退役仍由宿主安排。材料ID只作业务关联，不授予文件路径或远端访问权限。
 
 ## 使用
 
@@ -222,7 +222,7 @@ Read的maximum仍是完整分片的剩余编码字节额度。字段超额不会
 
 Close先关闭新读取准入，再等待已受理调用；等待取消不会中断已受理调用的原context，也不丢失清理责任。最后一个读取者真实结束后清除token副本、关闭空闲连接并完成最终日志，无需额外后台清理协程或再次Close。Snapshot中的Closed表示物理清理完成，Close成功还要求最终关闭日志已结束；重复Close可继续等待。同一实例的并发关闭日志以state_sequence表示逻辑顺序，物理输出顺序可能不同。网络和解析预算不能抢占同步Close或日志，调用返回前仍承担这些责任。
 
-直接使用adapter时，通过`errors.Is`区分ErrVaultConfiguration、ErrVaultUnavailable、ErrVaultResponse、ErrVaultLimit、ErrVaultClosed、ErrVaultClose及context取消/期限；关闭错误可与首要失败并存。经通用Provider入口使用时，外部adapter失败仍统一为ProviderFailed。构造、读取、关闭等待使用固定有界日志门禁，包含抑制数和恢复事件；目标、路径、字段、token、正文和原始错误不进入默认格式化、日志或错误文本。本组件不实现token续约、登录认证、KMS、自动provider装配或材料轮换。
+直接使用adapter时，通过`errors.Is`区分ErrVaultConfiguration、ErrVaultUnavailable、ErrVaultResponse、ErrVaultLimit、ErrVaultClosed、ErrVaultClose及context取消/期限；关闭错误可与首要失败并存。经通用Provider入口使用时，外部adapter失败仍统一为ProviderFailed。构造、读取、关闭等待使用固定有界日志门禁，包含抑制数和恢复事件；目标、路径、字段、token、正文和原始错误不进入默认格式化、日志或错误文本。adapter不实现token续约、登录认证、KMS或自动provider装配，也不自动加入消费者轮换。
 
 ## 所有权与销毁
 
@@ -278,6 +278,46 @@ if found {
 比较分别在短读锁内捕获两份私有索引，解除锁后逐项比较，不同时持有两代锁。已经取得的索引不受之后Destroy影响，因此比较可能在任一原快照销毁之后返回历史比较结果。Copy也可能先取得副本，再在同步日志完成后交付；宿主不能用Destroy替代在途调用排干。
 
 复制SecretSnapshot句柄共享同一个存储与销毁资格。Destroy整体覆盖所有正文、撤下摘要和目录，再在锁外记录完成；`Snapshot().Destroyed`只表示本对象已清除，Generation仍保留。原输入容器、其它独立快照与调用方副本不受影响。需要请求范围的一致性时，宿主应先固定快照句柄，并在所有真实使用者结束后才销毁它。
+
+## 显式消费者批次轮换
+
+`NewSecretRotator(ctx, initial, participants)`以一个有效初始材料快照和固定`[]SecretRotationParticipant`构造协调器，不调用消费者、不读取外部来源、不创建后台任务。每个参与者声明稳定`ID`、确切依赖`Secrets`及非nil的`Prepare`函数；最多256个参与者，每项最多1024个依赖，全部ID原文字节累计最多1MiB。参与者ID和依赖ID沿材料的ASCII层级规则，各自不得重复。依赖可以跨参与者重复并分别计费，空依赖列表明确不参与变化准备。
+
+`rotator.Rotate(ctx, candidate)`只接受严格递增的有效材料代号。同一协调器最多承担一个真实轮换，并发调用立即返回`ErrRotationBusy`，不另建等待队列。构造复制参与者列表、依赖和快照句柄，之后修改原变量不改变合同；它不复制材料正文、不取得材料销毁权。所有当前、候选及旧请求仍使用的材料，都必须由宿主保持存活。
+
+每轮先用私有摘要计算全量新增、移除与正文变化，再按注册顺序准备依赖相交的参与者。Prepare取得完整候选的借用句柄和独立变化ID列表；改写这两个参数的变量不会影响后续参与者或最终发布身份。Prepare负责完成所有解析、校验、连接等可失败工作，不能提前改变当前消费者，不能Destroy借入材料，也不能重复交付同一可变候选对象。候选正文相同、代号更大时仍可发布新材料代际，未受影响的消费者不会重新准备。
+
+Prepare返回`PreparedSecretRotation`，其合同如下：
+
+| 动作 | 必须完成的工作 | 失败边界 |
+| --- | --- | --- |
+| Prepare | 完成全部可失败准备且保留旧运行态，返回一个候选拥有者 | 正常返回的非nil对象立即移交协调器，包括同时返回error；错误正文不传播 |
+| Commit | 仅同步发布已经准备好的内存状态，不做解析、网络、磁盘、排干或其它可失败工作 | 不返回错误；异常视为本项结果不确定，不重试，不对本项调用Abort |
+| Abort | 本地、非阻塞地放弃尚未进入Commit的候选，不补偿已提交状态 | 不返回错误；异常后的残留责任由参与者保留，协调器不假定已经回收 |
+
+全部Prepare成功后复核取消、材料存活和停止准入，再进入同步提交。所有Commit按注册顺序正常返回后才推进`Current()`材料身份；首次提交取得资格后发生的取消或StopAdmission不会截断剩余提交。多个消费者的独立指针不是一个CPU原子操作，业务请求仍须固定自己的材料与消费者代际，不能把逐个读取可变全局解释为跨消费者原子视图。
+
+准备失败或提交前取消时，已交付候选按相反顺序Abort，全部真正结束后才返回。Prepare异常前尚未交付的资源由该回调自行清理或保留；已经交付的前项仍会逆序放弃。一项Abort的panic或Goexit不会跳过其它未提交候选。准备、提交、放弃或终态日志异常会先进入永久保护态，停止新轮换；原panic/Goexit继续传播，`Wait`随后返回`ErrRotationAbnormal`。Commit已经进入的项目不再拥有Abort资格，未进入的其余候选继续逆序放弃；不能把这一结果描述成全批回滚。
+
+`SecretRotationReport`保留前后代号、变化数、已准备、已提交、已放弃及异常调用数。`Published`只在全部Commit和材料指针发布完成后成立，之后日志异常不会撤销它。`Snapshot().Last`在终态日志之前保存本批事实；`Failed`时`Current()`只表示最后完整发布的材料，不能据此断言所有消费者仍与它一致。宿主须按业务风险处理部分提交，不得通过创建另一个协调器掩盖未知结果。
+
+停机先调用`StopAdmission()`，再用`Wait(ctx)`等待真实轮换、Abort和终态日志结束。取消等待不终止回调，不释放实际名额；若回调违反合同阻塞，InFlight保持true，宿主必须继续保留它所用的依赖。未停止准入时Wait只是当前空闲观察，之后仍可能开始新轮换。协调器不自动Destroy任何材料、不关闭已提交资源，也不判断旧请求何时退出；这些退役责任须由具体消费者和宿主安排。
+
+```go
+rotator, err := nasecret.NewSecretRotator(ctx, initial, []nasecret.SecretRotationParticipant{
+    {
+        ID:      "service/signing",
+        Secrets: []string{"service/signing-key"},
+        Prepare: prepareSigningState,
+    },
+})
+if err != nil {
+    return err
+}
+report, err := rotator.Rotate(ctx, candidate)
+```
+
+示例中的Prepare必须满足上述返回接口，initial和candidate由宿主独立准备并持有。该协调器只覆盖明确加入协议的消费者，不自动轮换SQL、Redis、Kafka、JWT、TLS或其它资源，也不自动接入napp文件重载或配置发布槽。
 
 ## 错误与观测
 

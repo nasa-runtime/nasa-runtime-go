@@ -12,13 +12,23 @@ import (
 // - ctx：来源、全局校验、准备与安装前取消边界；回收另用固定的整批CleanupTimeout。
 // 返回：来源观察与本次发布报告；同值不推进业务版本或重复安装。错误仍可能伴随Changed=true，表示已发布但回收尚未完成，不能据错误推断未生效。
 func (r *FileConfigReloader) Reload(ctx context.Context) (report ConfigReloadReport, err error) {
+	report, _, err = r.reloadFileConfig(ctx, 0)
+	return report, err
+}
+
+// reloadFileConfig 业务作用：把已接受的完整来源候选交给所属观察驱动，同时保留重载与回收的真实责任。
+// 参数说明：
+// - ctx：来源、准备与安装前的取消和期限。
+// - driver：已登记的唯一驱动身份，直接调用为0。
+// 返回：事实报告及已成功接受的候选；观察尚未接受时，候选为nil，返回错误不能抹掉已经接受或发布的事实。
+func (r *FileConfigReloader) reloadFileConfig(ctx context.Context, driver uint64) (report ConfigReloadReport, accepted *FileConfigCandidate, err error) {
 	if r == nil || ctx == nil {
 		observeConfigReloadConstruction(nil, ErrConfigReloadInvalid)
-		return report, ErrConfigReloadInvalid
+		return report, nil, ErrConfigReloadInvalid
 	}
-	if err = r.beginConfigReload(false); err != nil {
+	if err = r.beginOwnedConfigReload(false, driver); err != nil {
 		r.observeConfigReload(report, err, true)
-		return report, err
+		return report, nil, err
 	}
 	normal := false
 	defer func() {
@@ -37,7 +47,7 @@ func (r *FileConfigReloader) Reload(ctx context.Context) (report ConfigReloadRep
 	if stopped {
 		cancel()
 	}
-	report, err = r.reloadCandidate(call)
+	report, accepted, err = r.reloadCandidate(call)
 	// 即使候选被拒绝也须处理已取得的对象；整批共用独立期限，不能因调用方取消而遗失回收责任。
 	cleanup, cleanupCancel := context.WithTimeout(context.Background(), r.options.CleanupTimeout)
 	defer cleanupCancel()
@@ -48,19 +58,19 @@ func (r *FileConfigReloader) Reload(ctx context.Context) (report ConfigReloadRep
 		err = errors.Join(err, releaseErr)
 	}
 	normal = true
-	return report, err
+	return report, accepted, err
 }
 
 // reloadCandidate 业务作用：在唯一调用名额内保持来源观察、期望配置与各目标有效材料彼此独立。
 // 参数说明：
 // - ctx：来源加载和准备阶段的可取消上下文，最终同步安装使用同一取消信号。
-// 返回：本次事实报告；所有资源仍留在owner目录，调用方随后统一处理回收。
-func (r *FileConfigReloader) reloadCandidate(ctx context.Context) (report ConfigReloadReport, err error) {
+// 返回：本次事实报告及已成功接受的来源候选；所有资源仍留在owner目录，调用方随后统一处理回收。
+func (r *FileConfigReloader) reloadCandidate(ctx context.Context) (report ConfigReloadReport, accepted *FileConfigCandidate, err error) {
 	report.OwnerID = r.id
 	current := r.current
 	report.Version = current.version
 	if err := ctx.Err(); err != nil {
-		return report, err
+		return report, accepted, err
 	}
 	r.gate.mu.RLock()
 	closed, open := r.gate.closed, r.gate.open
@@ -68,81 +78,82 @@ func (r *FileConfigReloader) reloadCandidate(ctx context.Context) (report Config
 	// 已知应用关闭或尚未开放时不访问来源和准备资源，最终安装仍须再次取得同一门禁。
 	if closed {
 		r.StopAdmission()
-		return report, ErrClosed
+		return report, accepted, ErrClosed
 	}
 	if !open {
-		return report, ErrNotReady
+		return report, accepted, ErrNotReady
 	}
 	if r.store.Load().Snapshot() != current {
 		// 外部发布使本owner的有效材料基线失去资格，不能据旧记录继续安装。
 		r.stopConfigReloadFailure()
-		return report, ErrConfigVersionStale
+		return report, accepted, ErrConfigVersionStale
 	}
 	if r.store.Snapshot().Closed {
 		r.StopAdmission()
-		return report, ErrConfigStoreClosed
+		return report, accepted, ErrConfigStoreClosed
 	}
 	observation := r.source.Observation()
 	candidate, err := r.source.Load(ctx)
 	if err != nil {
-		return report, err
+		return report, accepted, err
 	}
 	size := candidate.config.Fingerprint().Report().Bytes
 	if size > MaxReloadCandidateBytes {
-		return report, ErrConfigReloadCapacity
+		return report, accepted, ErrConfigReloadCapacity
 	}
 	if r.options.Validate != nil {
 		if err := r.options.Validate(ctx, candidate.config.Resolution()); err != nil {
 			if cause := ctx.Err(); cause != nil {
-				return report, cause
+				return report, accepted, cause
 			}
-			return report, ErrConfigReloadValidation
+			return report, accepted, ErrConfigReloadValidation
 		}
 	}
 	// 全局校验可能等待外部材料，已知来源变化不能继续准备或把同值候选标为已观察。
 	if err := r.source.Revalidate(ctx, candidate); err != nil {
-		return report, err
+		return report, accepted, err
 	}
 	if candidate.config.Fingerprint().Digest() == r.digest {
 		observed, _, err := r.source.AcceptObservation(ctx, candidate, observation.Revision)
 		report.ObservationRevision = observed.Revision
 		if err != nil {
-			return report, err
+			return report, accepted, err
 		}
+		accepted = candidate
 		view := r.store.Load()
 		if view.Snapshot() != current {
 			r.stopConfigReloadFailure()
-			return report, ErrConfigVersionStale
+			return report, accepted, ErrConfigVersionStale
 		}
 		report = reloadReport(r.id, observed.Revision, false, view)
-		return report, nil
+		return report, accepted, nil
 	}
 	if current.version == math.MaxUint64 {
-		return report, ErrConfigVersionExhausted
+		return report, accepted, ErrConfigVersionExhausted
 	}
 	if err := r.reserveConfigSnapshot(size); err != nil {
-		return report, err
+		return report, accepted, err
 	}
 	snapshot, err := NewConfigSnapshot(current.version+1, candidate.config.Resolution())
 	if err != nil {
-		return report, err
+		return report, accepted, err
 	}
 	updates := make([]ConfigTargetUpdate, len(r.targets))
 	prepared := make([]*trackedConfigResource, len(r.targets))
 	for index, target := range r.targets {
 		value, present, err := snapshot.Lookup(ctx, target.Path)
 		if err != nil {
-			return report, err
+			return report, accepted, err
 		}
 		previous, existed, err := r.effective[index].Lookup(ctx, target.Path)
 		if err != nil {
-			return report, err
+			return report, accepted, err
 		}
 		same := present == existed
 		if same {
 			same, err = sameConfigAuthority(ctx, previous, value)
 			if err != nil {
-				return report, err
+				return report, accepted, err
 			}
 		}
 		update := ConfigTargetUpdate{
@@ -170,7 +181,7 @@ func (r *FileConfigReloader) reloadCandidate(ctx context.Context) (report Config
 				update.State = ReloadApplyFailed
 			}
 			if err := ctx.Err(); err != nil {
-				return report, err
+				return report, accepted, err
 			}
 		}
 		updates[index] = update
@@ -179,14 +190,15 @@ func (r *FileConfigReloader) reloadCandidate(ctx context.Context) (report Config
 	observed, _, err := r.source.AcceptObservation(ctx, candidate, observation.Revision)
 	report.ObservationRevision = observed.Revision
 	if err != nil {
-		return report, err
+		return report, accepted, err
 	}
+	accepted = candidate
 	applied, err := r.store.ApplyPrepared(ctx, r.gate, current.version, snapshot, updates)
 	if err != nil {
 		if errors.Is(err, ErrConfigVersionStale) {
 			r.stopConfigReloadFailure()
 		}
-		return report, err
+		return report, accepted, err
 	}
 	report.Version = applied.Version
 	report.Changed = true
@@ -205,7 +217,7 @@ func (r *FileConfigReloader) reloadCandidate(ctx context.Context) (report Config
 	}
 	r.pruneConfigSnapshots()
 	r.mu.Unlock()
-	return report, nil
+	return report, accepted, nil
 }
 
 // trackedConfigResource 保留同步安装的实际结论，不从后来可能更新的全局视图推断本次结果。

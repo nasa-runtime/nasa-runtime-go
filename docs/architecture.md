@@ -8,7 +8,7 @@ Go 组件把资源装配、业务受理、真实执行与关闭责任分开：�
 
 | 层 | 组件与职责 |
 | --- | --- |
-| 应用 | napp 冻结依赖图、共享 Gate、命名资源、配置来源合同、显式候选准备与安装发布、有效材料跟踪和反向关闭 |
+| 应用 | napp 冻结依赖图、共享 Gate、命名资源、配置来源合同、候选准备与安装发布、文件来源自动驱动、有效材料跟踪和反向关闭 |
 | 执行 | nabudget 限定时间/容量，napart.Runner 串行分区，nasched 决定触发 |
 | 持久边界 | natx 管理本地 SQL 事务；nadis/partition 管理 Redis 消费确认 |
 | 接入与性能 | naweb、naws、cacheable、hystrix；能力需分别显式装配 |
@@ -44,6 +44,8 @@ Saga client 冻结 Start 身份与原始 Payload，保留累计 Unknown，只有
 ## 配置、身份和观测
 
 当前使用 Go 构造参数与宿主装配，没有 Rust 的统一 YAML/发现/秘密轮换目录。包名一致不是配置或能力等价证明。业务租户、事件身份、Redis 槽与协议字段必须显式固定。
+
+FileConfigDriver 通过固定文件观察和合并票据串行触发 FileConfigReloader，应用 Gate 开放后才安装候选。来源观察、期望视图、各目标实际应用和重扫确认分别记录；关闭先等驱动与观察器结束，再排干 reloader 中保留的对象。
 
 各 owner 提供自己的 Snapshot、Stats 或错误分类，没有统一 Prometheus/OTLP exporter。健康必须组合准入与关键资源事实；TCP 可连接、一个 Ping 成功或计数为零都不能单独证明全部业务就绪。
 

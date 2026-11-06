@@ -2,7 +2,7 @@
 
 `napp` 让应用在所有必要组件准备完成后统一开放业务，并让执行责任真正结束后再关闭依赖。与 `nabudget`、`napart.Runner` 和 `nasched.Scheduler` 组合，可构建有界排队、可观察结果和可重复等待关闭的本地任务链。
 
-`FileConfigSource` 为应用固定启动时的文件来源和控制字段，后续候选使用同一环境与读取权限。来源合同改变时要求重启，完整候选交给宿主准备和应用资源。`ConfigStore` 原子发布完整期望视图，业务可以固定同一份配置与目标状态，并通过有界订阅观察最新值。`FileConfigReloader` 处理显式触发的候选准备、目标生效状态和真实回收，保留尚未生效目标的最后成功配置。
+`FileConfigSource` 为应用固定启动时的文件来源和控制字段，后续候选使用同一环境与读取权限。来源合同改变时要求重启，完整候选交给宿主准备和应用资源。`ConfigStore` 原子发布完整期望视图，业务可以固定同一份配置与目标状态，并通过有界订阅观察最新值。`FileConfigReloader` 处理显式触发的候选准备、目标生效状态和真实回收，保留尚未生效目标的最后成功配置。`FileConfigDriver` 可将固定文件来源的轮询、重扫票据、候选处理和真实停止接成自动循环。
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
@@ -291,11 +291,39 @@ prepareHTTP 是宿主提供的函数，签名为 `func(context.Context, any, boo
 
 在 Application 的 Prepare 中构造 reloader，在该组件的 StopAdmission 回调调用 reloader.StopAdmission，在 Drain 回调调用 reloader.Drain。文件根和日志应作为其依赖，在实际排干后才能关闭；当前业务资源仍由自己的组件 Close 负责。Snapshot 的 InFlight、PendingResources、StopRequested、Closed、Failed 和保留规模用于观察责任，Closed 只表示本 owner 已停止且无在途调用或待回收对象。其 Version 是已记入本 owner 有效基线的版本，底层发布日志仍在进行时可能暂时落后于 ConfigStore，业务读取应固定 store.Load 返回的视图。它不自行调用 Application.Fail；宿主按目标关键性决定是否扩大故障处置。
 
-本入口没有自动监听、重扫票据确认或定时重试，也没有 secret 材料轮换、内置命名连接热替换策略及 nalog prepare/install 适配。需要自动触发时由独立来源驱动调用 Reload；不能将同值轮询当成隐式组件重试。所有事件通过 nalog，来源、准备器、配置值和错误正文不会进入日志，固定门禁保留拒绝及恢复计数。
+FileConfigReloader 自身不创建后台循环。需要自动触发时可使用 FileConfigDriver；驱动存活期间，直接 Reload 与第二个驱动均返回 ErrConfigReloadBusy。当前没有 secret 材料轮换、内置命名连接热替换策略及 nalog prepare/install 适配，不能将同值轮询当成隐式组件重试。所有事件通过 nalog，来源、准备器、配置值和错误正文不会进入日志，固定门禁保留拒绝及恢复计数。
+
+## 自动文件来源驱动
+
+`StartFileConfigDriver(lifetime, reloader, baseline, options)` 独占借用一个 FileConfigReloader，拥有一个 naml.FileWatcher 和一个串行重扫循环。baseline 必须来自同一 FileConfigSource，最终值等于 reloader 当前期望值，并通过启动时的完整来源复验；可以是重新加载得到的同值来源候选。初始化失败归还借用权，已启动的观察器真实结束后才返回。驱动不会关闭来源根、ConfigStore、当前业务资源或借入 reloader。
+
+驱动可以在 Application 的 Start 中建立，此时文件观察已经启动，重载等待同一 Gate 激活。传入应用工作寿命的 context；Prepare/Start 的阶段 context 会在启动返回时取消，不适合作为后台寿命。初始化重扫覆盖观察建立前后的变化窗口。其后由 FileWatcher 复验固定来源，只有存在待处理信号才加载候选；空闲期间的状态检查不会重复解析或调用准备器。
+
+```go
+driver, err := napp.StartFileConfigDriver(
+    lifetime,
+    reloader,
+    initial,
+    napp.ConfigDriverOptions{},
+)
+if err != nil {
+    return err
+}
+```
+
+`ConfigDriverOptions.Watcher` 使用 naml 的轮询设置，默认每轮真实完成后等待1秒，CheckTimeout 默认5秒。RetryInterval 默认1秒、至少10毫秒，每次候选处理前固定等待这一窗口；新信号不延长或提前打断窗口，失败后也不会产生无界队列或并行替代重扫。ReloadTimeout 默认30秒，覆盖加载、准备、发布前检查及观察基线复验；回收沿 reloader 独立 CleanupTimeout。系统读取、准备器、回收和同步日志不响应期限时仍须等实际返回。
+
+每轮先取得票据，再完整处理候选。只有候选处理成功、FileWatcher.Reconcile 再次复验并切换基线成功，才尝试确认原票据。期间到达的新事件使确认失败并保留补读需求；来源变化、全局校验拒绝或超时同样保留需求。已发布候选的基线复验随后失败时，不能将它解释为发布撤销。单目标 ApplyFailed 或 RestartRequired 仍可伴随完整候选发布和票据确认；同值来源变更只更新来源观察，不重试或清除这些状态。
+
+`Snapshot` 提供饱和的 Attempts/Acknowledged、InFlight、LastAttemptOK、LastReload、Reason 和停止状态。LastReload 仅是最近一次正常返回的重扫报告，输出阻塞或异常退出时可能落后于 Store；业务仍须固定 store.Load 返回的完整视图。LastAttemptOK 不表示所有目标已经成功应用。驱动额外保留一份完整观察基线及当前在途候选，沿 naml 的读取和树预算，不能把 reloader 的有效快照额度解释为整个进程内存限。
+
+`StopAdmission` 无 I/O，只停止本驱动和观察器。`Shutdown(ctx)` 请求停止并等待，`Wait(ctx)` 只等待；期限返回不释放借用权。循环、观察器、当前重载及全部终态输出真实结束后，Closed 才成立并归还借用权；正常关闭后 reloader 可以再次直接使用或建立新驱动。来源错误按固定间隔重试，回收失败、重载 owner 失权、身份耗尽或后台 panic/Goexit 则停止驱动。Wait 在失败退出后返回固定 ErrConfigDriverExited，异常正文不进入日志，原回收对象继续由 reloader 保留。
+
+宿主在组件 StopAdmission 中先停止驱动，再停止 reloader；Drain 先等待驱动及观察器，再调用 reloader.Drain，最后才能关闭当前资源、Store、来源根和日志。ErrConfigDriverExited 表示已结束但发生过运行失败；宿主应记录故障，并在 Snapshot.Closed 已确认后继续处理 reloader 的实际回收，不能用这个历史失败代替资源尚未排干的判断。关键性策略由宿主接入 Application.Fail，驱动不会自行改变应用健康；Install 异常的业务保护仍由 ApplyPrepared 执行。日志分类和来源固定有界，控制锁不跨读取、回收或输出。
 
 ## 能力边界
 
-这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga 或跨数据源事务。FileConfigSource 提供来源候选门禁，ConfigView 固定期望值与目标状态，ConfigStore 提供原子视图交换及已准备目标的同步安装发布。FileConfigReloader 提供显式触发的本地候选准备、有效材料跟踪、同值跳过及真实回收；自动来源驱动、密钥轮换和各命名资源适配器仍须单独配置与实现。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
+这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga 或跨数据源事务。FileConfigSource 提供来源候选门禁，ConfigView 固定期望值与目标状态，ConfigStore 提供原子视图交换及已准备目标的同步安装发布。FileConfigReloader 提供显式触发的本地候选准备、有效材料跟踪、同值跳过及真实回收；FileConfigDriver 提供显式接线的本地文件自动驱动；远端来源、密钥轮换和各命名资源适配器仍须单独配置与实现。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
 
 `hystrix` 的通用与 HTTP 限时路径在正文真实退出后才归还并发额度。超时响应不证明外部效果未发生；它没有完整应用 owner 或断路器状态机。没有业务超时时，同步执行仍依赖正文响应传入 context。限时 HTTP 路径缓冲响应，不适用于流式输出，输出大小还需由业务入口限制。
 

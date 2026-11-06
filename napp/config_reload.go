@@ -70,6 +70,8 @@ type ConfigReloadReport struct {
 // ConfigReloaderState 只描述当前owner的实际责任，不展开配置和目标名。
 type ConfigReloaderState struct {
 	OwnerID uint64
+	// DriverID 非零时由唯一来源驱动借用重载准入，直接Reload拒绝为Busy。
+	DriverID uint64
 	// Version 为本owner已记入有效基线的版本；发布日志尚在进行时可能暂时落后于ConfigStore。
 	Version           uint64
 	InFlight          bool
@@ -97,6 +99,7 @@ type FileConfigReloader struct {
 	retained  map[*ConfigSnapshot]int
 	owners    []ConfigPreparedResource
 	active    bool
+	driver    uint64
 	stopped   bool
 	failed    bool
 	done      chan struct{}
@@ -209,6 +212,7 @@ func (r *FileConfigReloader) Snapshot() ConfigReloaderState {
 	}
 	return ConfigReloaderState{
 		OwnerID:           r.id,
+		DriverID:          r.driver,
 		Version:           r.current.Version(),
 		InFlight:          r.active,
 		StopRequested:     r.stopped,
@@ -236,11 +240,20 @@ func (r *FileConfigReloader) StopAdmission() {
 	}
 }
 
-// beginConfigReload 业务作用：为一次真实候选或回收调用预留唯一名额，不排队积累工作。
+// beginConfigReload 业务作用：为直接候选或回收调用预留唯一名额，不排队积累工作。
 // 参数说明：
 // - cleanup：仅回收时允许已停止实例，不能据此加载或安装新配置。
 // 返回：取得名额时成功；并发工作、已停止或无效实例明确拒绝，名额须保留到终态日志实际返回。
 func (r *FileConfigReloader) beginConfigReload(cleanup bool) error {
+	return r.beginOwnedConfigReload(cleanup, 0)
+}
+
+// beginOwnedConfigReload 业务作用：复核唯一驱动的借用资格并为实际调用预留名额。
+// 参数说明：
+// - cleanup：只允许回收已取得资源，不能借此绕过候选准入。
+// - driver：直接调用为0，来源驱动须使用当前登记身份。
+// 返回：取得名额时成功；停止、并发或身份不符时拒绝，资源回收不受驱动借用限制。
+func (r *FileConfigReloader) beginOwnedConfigReload(cleanup bool, driver uint64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.id == 0 || r.current == nil {
@@ -249,7 +262,8 @@ func (r *FileConfigReloader) beginConfigReload(cleanup bool) error {
 	if !cleanup && r.stopped {
 		return ErrConfigReloadStopped
 	}
-	if r.active {
+	// 驱动持有整个来源循环的准入，空闲期间也不允许另一调用切换它的观察基线。
+	if r.active || (!cleanup && r.driver != driver) {
 		return ErrConfigReloadBusy
 	}
 	r.active = true

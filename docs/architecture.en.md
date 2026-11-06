@@ -36,3 +36,5 @@ Go uses constructor arguments and host wiring, without the Rust unified YAML, di
 Readiness combines admission and critical-resource evidence. Shutdown deadlines bound observation, not responsibility. Pending dependencies remain open until drain succeeds. Recovery must use persistent facts and original identity; changing identity or deleting a ledger does not resolve uncertainty.
 
 Detailed [managed contracts](managed-capabilities.md), [operations](operations.md) and [Saga guidance](saga-production.md) are currently Chinese.
+
+FileConfigDriver connects bounded file observation and coalesced rescan tickets to FileConfigReloader. Candidate installation waits for the application Gate. Source observations, desired views, target application status and rescan acknowledgement remain separate facts. Shutdown waits for the driver and observer before draining resources retained by the reloader.

@@ -63,7 +63,7 @@ See [partition consumption](nadis/docs/partition.md) for public handler registra
 
 ## Operational and security boundaries
 
-The host injects credentials and configurations, owns external clients and wires shutdown. napp supports explicitly triggered local candidate preparation, installation, publication and resource draining; automatic source drivers, health routes and a unified Prometheus/OTLP exporter are not provided. hystrix is isolation rather than a circuit breaker. FastFixed codecs are unsupported. Frame limits are not a process memory budget. Local Redis lock numbering is not durable data-plane fencing. Image/file inputs need host resource and path limits; compatibility cryptography does not provide the Rust NC1/NC2 contract.
+The host injects credentials and configurations, owns external clients and wires shutdown. napp supports local candidate preparation, installation, publication, resource draining and an explicitly wired automatic file source driver; health routes and a unified Prometheus/OTLP exporter are not provided. hystrix is isolation rather than a circuit breaker. FastFixed codecs are unsupported. Frame limits are not a process memory budget. Local Redis lock numbering is not durable data-plane fencing. Image/file inputs need host resource and path limits; compatibility cryptography does not provide the Rust NC1/NC2 contract.
 
 [Managed capabilities](docs/managed-capabilities.md), [deployment](docs/deployment.md), [operations](docs/operations.md), [Saga integration](docs/saga-production.md) and [delivery boundaries](docs/release-checklist.md) are Chinese. [Security policy](SECURITY.en.md) is available in English.
 

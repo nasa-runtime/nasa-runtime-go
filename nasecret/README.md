@@ -2,7 +2,7 @@
 
 `nasecret` 把宿主已取得授权的内存、Reader、固定根文件或显式绑定provider分片按声明顺序拼接，执行一次严格解码，并把结果保存在不暴露内部可写切片的容器中。Reader、文件与provider可交错排列，共享整批编码输入和读取次数预算，在全部文件真实关闭、adapter真实返回后才交付材料。也可将多个材料复制为独立的同代快照，用私有摘要识别新增、移除和正文变化。输入、读取次数、单项材料、快照总量与目录数量都有硬上限；失败不交付部分结果。读取返回独立副本，主动销毁清除对象自己的存储并关闭后续复制资格。
 
-宿主预先授权内存、Reader、`os.Root`根能力或独立初始化的provider。组件不读取进程环境、不隐式构建网络客户端、不解析普通配置中的秘密引用，也不执行参与者轮换。来源权限、provider的独立启动信任、配置脱敏、代号分配与资源发布由宿主安排。材料ID只作业务关联，不授予文件路径或远端访问权限。
+宿主预先授权内存、Reader、`os.Root`根能力或独立初始化的provider。`NewVaultKV2Provider`可显式创建Vault/OpenBao KV v2客户端，限定目标、TLS信任、响应大小、总期限和真实在途数。组件不读取进程环境、不隐式构建网络客户端、不解析普通配置中的秘密引用，也不执行参与者轮换。来源权限、provider的独立启动信任、配置脱敏、代号分配与资源发布由宿主安排。材料ID只作业务关联，不授予文件路径或远端访问权限。
 
 ## 使用
 
@@ -175,7 +175,54 @@ adapter由宿主提供并实现`Read(ctx, key, maximum) ([]byte, error)`。maxim
 
 原始adapter错误统一变为ProviderFailed，不向错误或日志保留响应、token或任意底层正文。调用方context在实际返回后已经取消时，保留对应取消或期限错误。一个声明只调用一次，不隐式重试、回退或生成后台goroutine；调用正在阻塞时，即使context到期，调用者仍须等待adapter真实返回。读取完成日志之后、最终解码之前仍会检查取消。注册表和绑定不关闭adapter，宿主须在全部使用者真实结束后释放其连接、凭据和其它资源。
 
-adapter是宿主受信代码：框架无法约束它未返回的内部分配、自动重试或网络访问，也不提供缺省超时。宿主必须给出适当context预算，并由具体adapter落实目标授权、响应上限、重定向、响应关闭、凭据保护与并发合同。bootstrap凭据与信任根须来自独立来源，不能反向依赖同一provider的输出。此入口没有内置Vault/OpenBao/KMS客户端，不自动解析应用的provider声明或授予所有key访问权；公开的注册表Bind能力只能交给已授权的宿主代码。注册表、绑定和Source的默认格式化、JSON、slog均不展开名称、key或adapter。
+adapter是宿主受信代码：通用注册表无法约束它未返回的内部分配、自动重试或网络访问，也不提供缺省超时。宿主必须给出适当context预算，并由具体adapter落实目标授权、响应上限、重定向、响应关闭、凭据保护与并发合同。bootstrap凭据与信任根须来自独立来源，不能反向依赖同一provider的输出。注册表不自动创建Vault/OpenBao/KMS客户端，不解析应用的provider声明或授予所有key访问权；公开的Bind能力只能交给已授权的宿主代码。注册表、绑定和Source的默认格式化、JSON、slog均不展开名称、key或adapter。
+
+## Vault/OpenBao KV v2
+
+`NewVaultKV2Provider(ctx, endpoint, mount, token, options)`在构造时冻结目标、信任池和独立token副本，不建立网络连接。token由宿主从独立信任根取得，必须为1至8192字节的可见ASCII；构造成功后原SecretBytes仍归宿主，可以销毁，不影响adapter。不得用同一provider取得它自身的启动token。
+
+```go
+adapter, err := nasecret.NewVaultKV2Provider(ctx,
+    "https://vault.example.com", "secret", bootstrapToken,
+    nasecret.VaultOptions{
+        Timeout:          3 * time.Second,
+        MaxResponseBytes: 256 << 10,
+        MaxInFlight:      16,
+        AllowedHosts:     []string{"vault.example.com"},
+    },
+)
+if err != nil {
+    return err
+}
+registry, err := nasecret.NewProviderRegistry(map[string]nasecret.Provider{
+    "vault": adapter,
+})
+if err != nil {
+    _ = adapter.Close(context.Background())
+    return err
+}
+fragment, err := registry.Bind("vault", "team/service#signing_key")
+```
+
+片段中的`bootstrapToken`由宿主提供；`fragment`可用于DecodeSources，也可通过应用的显式ProviderKeys授权使用同一个registry。宿主在全部使用者结束后调用`adapter.Close(ctx)`，并检查返回值；注册表不代为关闭。
+
+endpoint最多4096字节，只接受HTTP(S)、规范ASCII路径前缀；拒绝userinfo、query、fragment、百分号编码、反斜杠、空路径段和点段。HTTPS验证服务身份，默认系统CA，非nil RootCAs在构造期复制，最低TLS 1.2；没有跳过验证选项。HTTP只允许精确localhost、127.0.0.1或::1；明文localhost直接连接回环地址，不依赖DNS或hosts。AllowedHosts为空时只授权固定endpoint，非空时按host忽略大小写精确匹配，最多256项、每项253字节；它不提供跨目标跳转权限。HTTPS名称仍由正常DNS解析，host名单不是IP网络名单。
+
+mount为一个1至128字节ASCII字母数字`-_.`段，不能是`.`或`..`。Read的key为`path#field`，整体最多512字节；path最多32个同样规则的段，field为一个同样规则的段。请求为`GET <endpoint前缀>/v1/<mount>/data/<path>`，token放在X-Vault-Token头。每次读取使用独立HTTP/1.1连接，不复用连接、不读取代理环境、不跟随重定向、不自动重试、不自动解压；localhost的IPv4/IPv6连接回退不重新发送HTTP请求。
+
+| VaultOptions | 零值默认 | 显式范围 |
+| --- | --- | --- |
+| Timeout | 3秒 | 正数至365天，宿主context更早到期时优先 |
+| MaxResponseBytes | 256KiB | 1字节至8MiB，所有响应字段均计费 |
+| MaxInFlight | 16 | 1至256，直到实际读取、关闭、解析及终态日志结束才归还名额 |
+
+只接受2xx、无Content-Encoding或identity响应。Content-Length超限在读取前拒绝，流式正文最多多读一字节判定超限。JSON必须是有效UTF-8，代理项必须完整配对；精确小写`data.data`对象下的**全部值必须是字符串**，指定字段必须存在且非空。信封的其它字段被忽略，但仍占响应与最多128层的结构预算；外层、data信封和字符串映射合计最多4096个直接字段，同一对象直接键重复即拒绝。该重复键规则比采用末值覆盖的解析器更严格，不把含重复键的响应视为可移植材料。
+
+Read的maximum仍是完整分片的剩余编码字节额度。字段超额不会截断；maximum为0时在发流前拒绝，因为该adapter没有合法空字段。响应Body必须真实Close后才解析，任何读取、结构、容量或关闭失败均不交付正文。显式拥有的读取暂存、扩容旧缓冲、原文及未交付结果尽力清除；HTTP头字符串、标准JSON解码器内部副本和运行时复制不提供强擦除保证。响应容量与在途额度限制各自工作，不代表整个进程的内存硬上限。
+
+Close先关闭新读取准入，再等待已受理调用；等待取消不会中断已受理调用的原context，也不丢失清理责任。最后一个读取者真实结束后清除token副本、关闭空闲连接并完成最终日志，无需额外后台清理协程或再次Close。Snapshot中的Closed表示物理清理完成，Close成功还要求最终关闭日志已结束；重复Close可继续等待。同一实例的并发关闭日志以state_sequence表示逻辑顺序，物理输出顺序可能不同。网络和解析预算不能抢占同步Close或日志，调用返回前仍承担这些责任。
+
+直接使用adapter时，通过`errors.Is`区分ErrVaultConfiguration、ErrVaultUnavailable、ErrVaultResponse、ErrVaultLimit、ErrVaultClosed、ErrVaultClose及context取消/期限；关闭错误可与首要失败并存。经通用Provider入口使用时，外部adapter失败仍统一为ProviderFailed。构造、读取、关闭等待使用固定有界日志门禁，包含抑制数和恢复事件；目标、路径、字段、token、正文和原始错误不进入默认格式化、日志或错误文本。本组件不实现token续约、登录认证、KMS、自动provider装配或材料轮换。
 
 ## 所有权与销毁
 

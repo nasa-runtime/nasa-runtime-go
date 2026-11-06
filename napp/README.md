@@ -128,6 +128,40 @@ AcceptObservation 先检查候选属于同一实例及期望序号仍有效，�
 
 观察接受与恢复使用 INFO，过期序号和序号耗尽使用 WARN，其它错误沿来源失败分类。观察受理单独保留10类固定故障门禁，事件带 `observation_revision` 和 `changed`，不输出来源摘要或配置材料。最近报告只有规模和序号，不保留候选正文、观察历史或额外根句柄。
 
+## provider启动声明
+
+`ParseSecretProviderDeclarations(ctx, raw)`从已经求值的`*naml.Resolution`校验并复制`secret_providers`目录，返回不可变的`*SecretProviderDeclarations`。缺失该段得到空计划；显式null、数组或其它非对象拒绝。计划不保留完整候选，不访问环境、文件、provider或网络，不创建adapter，也不授予读取权限；`Snapshot()`只报告声明数、启用数和累计引用文本字节数。
+
+```yaml
+secret_providers:
+  vault:
+    enabled: true
+    kind: vault_kv2
+    endpoint: https://vault.example.com
+    mount: secret
+    token:
+      env: VAULT_TOKEN
+    timeout_ms: 3000
+    max_response_bytes: 262144
+```
+
+目录最多16项，停用项也计数。名称与provider注册表一致，为1至64字节ASCII字母数字`-_.`，不trim或改大小写。每项只能包含上例的七个字段；enabled缺失时为false，提供时必须是布尔值，null拒绝。其它字段可缺失或为null，但提供的非null值必须符合字段类型，即使该项停用也不能使用未知字段、数字endpoint或无效token标签。
+
+| 字段 | 所有条目的结构限制 | 启用时的业务限制 |
+| --- | --- | --- |
+| kind | 可选字符串，最多64字节 | 必须为`vault_kv2`或`openbao_kv2` |
+| endpoint | 可选字符串，最多4096字节 | 必须非空、非全空白；具体URL协议、目标和TLS授权由adapter构造另行验证 |
+| mount | 可选字符串，最多128字节 | 非空ASCII字母数字`-_.`，不能为`.`或`..` |
+| token | 可选的单标签对象`{env: 名称}`或`{file: 路径}`，标签值必须为字符串 | 必须提供独立来源；env沿1至255字节ASCII名称规则，file沿1至4096字节规范相对路径规则 |
+| timeout_ms | 可选非负整数，缺失/null为3000 | 1至10000毫秒 |
+| max_response_bytes | 可选非负整数，缺失/null为262144 | 1字节至1MiB |
+
+声明文本必须是有效UTF-8且没有控制字符；名称、kind、endpoint、mount和token引用原文合计最多64KiB，重复文本和停用项同样计费。停用项可保留未知kind、空必填字段或尚未适用的非负数值，不把这些值转换成执行期限；所有文本长度和整个目录的预算仍生效。该预算限制保留的引用，不包括上游候选、Lookup复制或整个进程内存。
+
+启用项无论是否已有消费者，都须通过完整声明门禁。token只接受env/file引用，不接受明文token、config_path或另一个provider，从声明结构排除provider启动依赖环。声明合格不证明凭据存在、文件可读、目标受信或远端可用，来源权限仍由宿主独立授予。
+
+本入口只处理已求值值，不重新求值字符串，也不改变上游loader对停用段的表达式处理。普通FileConfigSource仍冻结整个secret_providers控制树；是否对字段采用literal提示由宿主在loader中显式指定。应用未自动装配该目录，宿主可显式构造`nasecret.NewVaultKV2Provider`并通过ConfigSecretOptions.ProviderKeys授权。计划的默认格式化、JSON及slog均不展开目标和bootstrap引用；声明日志使用固定有界门禁，不将目录元数据写入诊断。
+
 ## 固定业务配置视图
 
 `ConfigSnapshot` 关联一个正的期望版本与 `naml.Resolution` 的完整不可变值；`ConfigView` 再将目标应用状态与该快照整批冻结。业务操作先取得一个 view，再从同一个 `view.Snapshot()` 读取或绑定字段，后续构造的新视图不会改变旧值和旧状态。

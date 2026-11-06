@@ -57,7 +57,7 @@ func (s *SecretBytes) Copy(ctx context.Context) (result []byte, err error) {
 		normal = true
 		return nil, err
 	}
-	owned, err = s.copyMaterial()
+	owned, err = s.copyMaterial(MaxBytes)
 	if err != nil {
 		normal = true
 		return nil, err
@@ -71,9 +71,10 @@ func (s *SecretBytes) Copy(ctx context.Context) (result []byte, err error) {
 }
 
 // copyMaterial 业务作用：与销毁线性化私有存储的读取，只在锁内复制有限字节而不调用外部代码。
-// 参数说明: 无。
-// 返回：独立副本；nil、零值或已经销毁时固定拒绝，不重新开放存储。
-func (s *SecretBytes) copyMaterial() ([]byte, error) {
+// 参数说明：
+// - limit：本次复制允许的剩余字节额度，快照聚合时在分配前使用该额度。
+// 返回：独立副本；nil、零值或已销毁时拒绝，超过剩余额度时不复制，不重新开放存储。
+func (s *SecretBytes) copyMaterial(limit int) ([]byte, error) {
 	if s == nil || s.state == nil {
 		return nil, secretError("", Destroyed)
 	}
@@ -82,6 +83,10 @@ func (s *SecretBytes) copyMaterial() ([]byte, error) {
 	defer state.mu.RUnlock()
 	if state.data == nil {
 		return nil, secretError("", Destroyed)
+	}
+	// 快照总量必须在复制之前预约，不能先生成超额副本再通过丢弃来满足额度。
+	if len(state.data) > limit {
+		return nil, secretError("", SnapshotLimit)
 	}
 	return bytes.Clone(state.data), nil
 }

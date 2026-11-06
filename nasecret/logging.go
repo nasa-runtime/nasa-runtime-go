@@ -28,7 +28,7 @@ func secretReason(err error) (int, string, slog.Level) {
 	var failure *SecretError
 	if errors.As(err, &failure) {
 		switch failure.Kind() {
-		case TooManyFragments, InputTooLarge, TooLarge:
+		case TooManyFragments, InputTooLarge, TooLarge, SnapshotLimit:
 			return 1, "capacity", slog.LevelWarn
 		case DecodeFailed:
 			return 4, "decode_failed", slog.LevelError

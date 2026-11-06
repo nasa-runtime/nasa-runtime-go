@@ -31,6 +31,12 @@ const (
 	Destroyed ErrorKind = "destroyed"
 	// InvalidContext 表示缺少显式context，调用不开始复制材料。
 	InvalidContext ErrorKind = "invalid_context"
+	// InvalidGeneration 表示代号为零，不能形成有效材料快照。
+	InvalidGeneration ErrorKind = "invalid_generation"
+	// DuplicateID 表示同一快照声明了重复身份，不以最后一项覆盖先前材料。
+	DuplicateID ErrorKind = "duplicate_id"
+	// SnapshotLimit 表示快照条目数或累计正文超过明确额度，拒绝交付部分集合。
+	SnapshotLimit ErrorKind = "snapshot_limit"
 )
 
 // SecretError 仅保留经过校验的ID与固定分类，默认格式化和日志不展开ID。

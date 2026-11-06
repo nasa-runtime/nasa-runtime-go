@@ -62,7 +62,7 @@ func (r *Resolution) Lookup(ctx context.Context, path string) (value any, exists
 // lookupResolvedNode 业务作用：按已经规范化的结构路径定位节点，保持对象键和数组下标的身份区别。
 // 参数说明：
 // - ctx：每个结构段的取消和期限。
-// - tree：Resolver已经冻结的私有完整树。
+// - tree：Resolver或覆盖阶段已经冻结的私有完整树，本函数只定位原生结构。
 // - path：经过parsePath校验的规范路径，空串表示根。
 // 返回：仅供内部复制使用的节点及是否存在，不创建中间结构，不把缺失转为环境查询。
 func lookupResolvedNode(ctx context.Context, tree map[string]any, path string) (any, bool, error) {

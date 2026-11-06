@@ -238,6 +238,7 @@ func (e *evaluator) node(path string) (any, error) {
 	}
 	e.active[path] = true
 	defer delete(e.active, path)
+	protected := e.resolver.protects(path)
 	var result any
 	switch current := e.nodes[path].(type) {
 	case map[string]any:
@@ -266,8 +267,8 @@ func (e *evaluator) node(path string) (any, error) {
 		}
 		result = output
 	case string:
-		// 子路径提示只能覆盖父提示，不能撤销全局禁用或环境材料的字面量保护。
-		if e.resolver.options.DisablePlaceholders || e.literal(path) || e.resolver.hint(path) == LiteralHint {
+		// 子路径提示不能撤销全局禁用、环境字面量身份或宿主追加的整个子树保护。
+		if protected || e.resolver.options.DisablePlaceholders || e.literal(path) || e.resolver.hint(path) == LiteralHint {
 			if err := e.charge(len(current), path); err != nil {
 				return nil, err
 			}
@@ -286,9 +287,13 @@ func (e *evaluator) node(path string) (any, error) {
 	default:
 		result = current
 	}
-	result, err := e.applyHint(result, path)
-	if err != nil {
-		return nil, err
+	// 受保护子树保留原生类型，JSON和标量提示同样不能重新解释其内容。
+	if !protected {
+		var err error
+		result, err = e.applyHint(result, path)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// JSON 提示可产生容器；不缓存可变容器，每次请求都重新构造并计入本轮预算。
 	switch result.(type) {

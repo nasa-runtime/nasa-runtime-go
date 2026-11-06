@@ -139,6 +139,7 @@ type Resolver struct {
 	environment *Environment
 	options     Options
 	hints       map[string]ValueHint
+	protected   map[string]struct{}
 	id          uint64
 	faults      [len(configErrorKinds) + 3]nalog.EventGate
 	selections  [len(configErrorKinds) + 3]nalog.EventGate

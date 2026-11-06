@@ -55,6 +55,7 @@ type PreparedFileConfig struct {
 	bootstrap *OverlaidDocument
 	imports   *ImportPlan
 	files     *FileImportLoader
+	resolver  *Resolver
 }
 
 // FileConfig 是已完成本地来源装配、环境覆盖、求值和来源复验的候选，不代表组件已应用。
@@ -200,30 +201,30 @@ func (l *FileConfigLoader) Prepare(ctx context.Context) (result *PreparedFileCon
 // 参数说明：
 // - ctx：本次选择性求值的取消和期限。
 // - paths：显式选择的配置路径，空路径表示根。
-// 返回：独立选择结果，保留环境字面量保护；不重新读取文件，实际来源资格仍由 Finish 复验。
+// 返回：独立选择结果，保留环境字面量与本准备句柄追加的保护；不重新读取文件，实际来源资格仍由 Finish 复验。
 func (p *PreparedFileConfig) Select(ctx context.Context, paths []string) (*Selection, error) {
 	if p == nil || p.loader == nil || p.bootstrap == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
-	return p.loader.resolver.ResolveSelectedOverlaid(ctx, p.bootstrap, paths)
+	return p.preparedResolver().ResolveSelectedOverlaid(ctx, p.bootstrap, paths)
 }
 
 // SelectPresent 业务作用：在引导阶段只取得已经声明的可选控制字段，保留缺失与显式 null 的区别。
 // 参数说明：
 // - ctx：整树门禁、路径校验及实际选择求值的取消和期限。
 // - paths：有限的可选请求路径，空路径仍表示整个根；所有路径必须合法，即使该字段不存在。
-// 返回：仅含实际存在请求的独立结果；已存在字段的表达式、类型、权限或依赖失败仍拒绝，不读取导入来源。
+// 返回：按本句柄保护策略交付实际存在的请求；未保护字段的表达式、类型、权限或依赖失败仍拒绝，不读取导入来源。
 func (p *PreparedFileConfig) SelectPresent(ctx context.Context, paths []string) (*Selection, error) {
 	if p == nil || p.loader == nil || p.bootstrap == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
-	return p.loader.resolver.selectValues(ctx, p.bootstrap.tree, paths, p.bootstrap.origins, true)
+	return p.preparedResolver().selectValues(ctx, p.bootstrap.tree, paths, p.bootstrap.origins, true)
 }
 
 // Finish 业务作用：只按同次引导证据的冻结计划完成本地装配、最终环境覆盖及完整求值。
 // 参数说明：
 // - ctx：引导资格、来源获取、求值和最终复验边界的取消和期限。
-// 返回：完整候选；主文件或任一 profile 候选已知变化均拒绝，不重新解释 imports 或以新引导替换旧材料。
+// 返回：按本句柄保护策略交付完整候选；主文件或任一 profile 候选已知变化均拒绝，不重新解释 imports 或以新引导替换旧材料。
 func (p *PreparedFileConfig) Finish(ctx context.Context) (result *FileConfig, err error) {
 	if p == nil || p.loader == nil || p.files == nil || p.base == nil {
 		return nil, &ConfigError{kind: Invalid}
@@ -248,7 +249,7 @@ func (p *PreparedFileConfig) Finish(ctx context.Context) (result *FileConfig, er
 	if err != nil {
 		return nil, err
 	}
-	resolution, err := l.resolver.ResolveOverlaid(ctx, overlaid)
+	resolution, err := p.preparedResolver().ResolveOverlaid(ctx, overlaid)
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,6 @@
 # naml
 
-`naml` 在固定来源权限、环境快照和有限预算内处理配置，提供受控文件与目录读取、来源证据复验、固定 profile 选择、有界文件名匹配与自然排序、严格 imports 声明与本地文件装配、严格 JSON/YAML/TOML 文档解码、有界 Reader 读取、有序文档合并、环境覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于构造组件之前取得和校验配置，并处理 `${ENV:default}` 和 `${application.name}`。
+`naml` 在固定来源权限、环境快照和有限预算内处理配置，提供受控文件与目录读取、来源证据复验、固定 profile 选择、有界文件名匹配与自然排序、严格 imports 声明与本地文件装配、绑定来源证据的分阶段引导、严格 JSON/YAML/TOML 文档解码、有界 Reader 读取、有序文档合并、环境覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性候选、实际字段依赖及环境命中记录。解析失败不修改输入，也不发布应用状态。适用于构造组件之前取得和校验配置，并处理 `${ENV:default}` 和 `${application.name}`。
 
 ## 使用
 
@@ -440,6 +440,59 @@ ImportedFiles.Document 提供不可变合并文档，Evidence 与 MissingPaths �
 
 这些观察不是文件系统事务，不能保证返回后的文件不变或排除修改后恢复全部可见证据。最终发布仍由宿主在业务校验后控制。取消在同步操作边界检查，不强行结束已经进入的内核 I/O；panic/Goexit、真实 Close 和日志等待继续保留当前调用责任。
 
+## 分阶段本地配置引导
+
+FileConfigLoader 将主文件/profile、环境覆盖、引导字段求值、本地 imports、完整求值和来源复验连接成一个启动候选流程。Prepare 只取得引导来源；宿主可以选择必要字段，随后 Finish 按同次证据的计划完成候选：
+
+```go
+loader, err := naml.NewFileConfigLoader(root, environment, naml.FileConfigOptions{
+    Source: naml.ProfileLoadOptions{
+        Base: naml.FileInput{Path: "config/application.yml", Format: naml.YAMLSource},
+        Profile: naml.ProfileOptions{Mode: naml.ProfileDisabled},
+    },
+    ImportPolicy: naml.ImportPolicy{AllowFiles: true},
+})
+if err != nil {
+    return err
+}
+prepared, err := loader.Prepare(ctx)
+if err != nil {
+    return err
+}
+bootstrap, err := prepared.Select(ctx, []string{"application.name"})
+if err != nil {
+    return err
+}
+_ = bootstrap // 仅在宿主需要时显式消费引导字段。
+candidate, err := prepared.Finish(ctx)
+if err != nil {
+    return err
+}
+tree := candidate.Resolution().Tree()
+_ = tree // 在私有目标中绑定和执行业务校验。
+if err := loader.Revalidate(ctx, candidate); err != nil {
+    return err
+}
+```
+
+不需要中途选择字段时可调用 `loader.Load(ctx)`，它连续执行一次新的 Prepare 和 Finish。每次 Prepare 是新的引导观察；PreparedFileConfig 的声明和证据始终固定。**本入口构造启动候选，不自动为运行中的应用授权热更新。** 宿主若重新 Prepare 或 Load，仍须在应用层执行已冻结来源、名称、连接、信任与资源变更合同，不能据新候选有效就认为旧应用允许采用新 imports。
+
+构造时固定同一 Environment、ProfileOptions、ImportPolicy、ImportOptions、OverlayOptions、Resolver Options 和文件预算；所有带可变容器的选项由相应组件复制。profile 名称只按固定环境或显式模式选一次，nil 环境为空。ImportPolicy 零值禁止非空导入，缺少 yml/imports 仍合法；Nacos 声明没有远端装配入口，允许其语法也会在 Prepare 返回 Unsupported。DirectoryReadCalls 负值构造即拒绝。
+
+Prepare 的顺序是：读取必需主文件并裁决唯一 profile → 在私有树施加环境覆盖 → 仅求值 yml 及其实际依赖 → 严格解释 imports → 构造固定本地来源计划 → 复验全部引导文件和缺失 profile 候选。导入路径基于主文件的根内目录；声明数在选择性求值前检查。缺少 yml 时直接形成空导入计划。Prepare 不打开导入文件，也不要求尚未选择的业务引用已经可用，因此业务值可以由后续导入提供。
+
+Prepared.Select 在同一私有引导树上执行选择性求值，完整输入结构仍受 Resolver 限额约束，未请求部分不是完整业务配置。环境覆盖的字面量身份在选择和完成阶段都保留；环境值中的 `${...}` 不会被再次执行。Select 不重新读取文件，不能代替 Finish 的来源资格检查。Prepared.Imports 显式提供不可变计划，不允许替换内部声明。
+
+Finish 首先复验原主文件/profile证据；已知变化时不继续访问旧声明的导入来源。随后通过 FileImportLoader 完整装配并复验，再把实际重读的基线逐槽与准备阶段比较：存在/缺失、路径、物理身份、模式、长度、修改时刻和原文摘要都必须一致。这个比较覆盖入口复验与实际重读之间的变化，不允许旧 imports 计划搭配新主文档；同正文换 inode 仍是变化，新 profile 候选出现也拒绝。变化后需由宿主重新开始一次完整 Prepare，组件不自动切换到新计划。
+
+基线一致后，最终合并树再次施加同一固定环境覆盖，再完整求值表达式及类型提示。因此优先级为主文件、profile、声明位置上的本地 imports、环境覆盖；最终引用看到这一完整优先级。完整求值后再复验所有文件、精确缺失和目录集合，成功才交付 FileConfig。绑定、业务校验和实际资源应用由宿主继续负责，之后仍可显式 Revalidate。
+
+Source.Load 的累计文件预算在每个读取/复验阶段独立使用，不把多阶段总工作隐藏在一次文档报告中：Prepare 包含一轮基线获取和一轮基线复验；Finish 包含一轮原基线复验、FileImportLoader 的完整获取与复验，以及最终求值后的完整复验。完整 Load 因而最多读取三轮基线加三轮完整来源。目录在 FileImportLoader 获取、其交付前复验及最终复验中分别扫描；缺失路径也每轮重新核对。Overlay 与 Resolver 的树预算分别覆盖各自每次调用，不承诺整个流程只复制一棵树或满足总 RSS 上限。
+
+DisableOverlay 仅关闭环境结构覆盖：仍构造并校验 OverlayOptions，并对空环境执行其树结构门禁；环境回退另由 Resolve.DisableEnvironment 控制。最终环境源名通过 EnvironmentOrigins 显式取得，Document 保留覆盖/求值前的合并树及文件来源历史，Resolution 才是完整最终值及依赖结果，Sources 提供实际导入位置。这些返回入口复制可变容器，默认格式化与日志不展开材料。
+
+准备、完成、显式复验有独立有限事件；内部阶段成功不代表完整候选成功。错误、取消、panic/Goexit 和同步日志阻塞均保留真实文件关闭及调用责任。读取证据仍不是文件系统事务，不能阻止返回后的变化；本入口没有后台 watch、自动重载、密钥轮换、运行态发布或跨资源原子应用能力。
+
 ## 有序文档合并
 
 `NewMerger()` 冻结合并预算，`Merge()` 接受宿主已取得并严格解码的 `DocumentSource` 切片。顺序就是优先级；JSON、YAML 和 TOML 可混用。来源名称只作为记录，不因看起来像文件名或 URL 而触发访问：
@@ -712,6 +765,6 @@ StorageBytes 在反射分配前累计根类型、指针目标、切片元素、�
 
 ## 范围
 
-本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控文件与目录读取、冻结文件批次与 profile、名称快照匹配与自然排序、严格 imports 声明及本地文件装配、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。完整配置引导、远端 imports、watch、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
+本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控文件与目录读取、冻结文件批次与 profile、名称快照匹配与自然排序、严格 imports 声明及本地文件装配、分阶段本地配置引导、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。远端 imports、watch、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
 
 表达式的查找、转义和标量合同采用严格模型。Go 的根映射限制、原生数值范围、错误类别及全树语法/路径预算独立定义，不能据组件名称推导其它语言的全部配置运行时已经可用。组件不自行初始化或关闭全局日志，也不持有运行时连接和应用发布权。

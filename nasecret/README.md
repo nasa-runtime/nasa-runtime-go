@@ -2,7 +2,7 @@
 
 `nasecret` 把宿主已取得授权的内存、Reader、固定根文件或显式绑定provider分片按声明顺序拼接，执行一次严格解码，并把结果保存在不暴露内部可写切片的容器中。Reader、文件与provider可交错排列，共享整批编码输入和读取次数预算，在全部文件真实关闭、adapter真实返回后才交付材料。也可将多个材料复制为独立的同代快照，用私有摘要识别新增、移除和正文变化。输入、读取次数、单项材料、快照总量与目录数量都有硬上限；失败不交付部分结果。读取返回独立副本，主动销毁清除对象自己的存储并关闭后续复制资格。
 
-宿主预先授权内存、Reader、`os.Root`根能力或独立初始化的provider。`NewVaultKV2Provider`可显式创建Vault/OpenBao KV v2客户端，限定目标、TLS信任、响应大小、总期限和真实在途数。`NewSecretRotator`可对宿主明确实现的消费者执行全部准备、顺序提交与失败逆序放弃。组件不读取进程环境、不隐式构建网络客户端、不解析普通配置中的秘密引用；来源权限、provider独立启动信任、配置脱敏、消费者适配与旧代退役仍由宿主安排。材料ID只作业务关联，不授予文件路径或远端访问权限。
+宿主预先授权内存、Reader、`os.Root`根能力或独立初始化的provider。`NewVaultKV2Provider`可显式创建Vault/OpenBao KV v2客户端，限定目标、TLS信任、响应大小、总期限和真实在途数。`NewSnapshotOwner`持有独立同代副本，用读取作用域保护已受理请求，退役时等待真实退出再清除材料。`NewSecretRotator`可对宿主明确实现的消费者执行全部准备、顺序提交与失败逆序放弃。组件不读取进程环境、不隐式构建网络客户端、不解析普通配置中的秘密引用；来源权限、provider独立启动信任、配置脱敏、消费者适配与退役接线仍由宿主安排。材料ID只作业务关联，不授予文件路径或远端访问权限。
 
 ## 使用
 
@@ -278,6 +278,43 @@ if found {
 比较分别在短读锁内捕获两份私有索引，解除锁后逐项比较，不同时持有两代锁。已经取得的索引不受之后Destroy影响，因此比较可能在任一原快照销毁之后返回历史比较结果。Copy也可能先取得副本，再在同步日志完成后交付；宿主不能用Destroy替代在途调用排干。
 
 复制SecretSnapshot句柄共享同一个存储与销毁资格。Destroy整体覆盖所有正文、撤下摘要和目录，再在锁外记录完成；`Snapshot().Destroyed`只表示本对象已清除，Generation仍保留。原输入容器、其它独立快照与调用方副本不受影响。需要请求范围的一致性时，宿主应先固定快照句柄，并在所有真实使用者结束后才销毁它。
+
+## 受管读取与材料退役
+
+`NewSnapshotOwner(ctx, source, options)`完整复制有效正代号的`SecretSnapshot`，形成独立私有存储；原快照可在构造成功后独立销毁，Owner关闭也不销毁原快照。正文预算`Bytes`默认16MiB、范围1至64MiB，整代复制前检查；条目上限沿用快照的1024项。`Uses`限制实际请求作用域，`Copies`限制全部作用域共享的实际复制调用，两者默认16、范围1至256。额度满立即返回`ErrSnapshotOwnerCapacity`，不建立等待队列。构造失败或异常不交付部分Owner。
+
+```go
+owner, err := nasecret.NewSnapshotOwner(ctx, snapshot, nasecret.SnapshotOwnerOptions{
+    Bytes:  4 << 20,
+    Uses:   32,
+    Copies: 16,
+})
+if err != nil {
+    return err
+}
+
+err = owner.Use(ctx, func(reader *nasecret.SnapshotReader) error {
+    body, found, err := reader.Copy(ctx, "service/signing-key")
+    if err != nil {
+        return err
+    }
+    if !found {
+        return errors.New("required signing material absent")
+    }
+    defer clear(body)
+    return useSigningMaterial(body)
+})
+```
+
+片段需导入`errors`；`useSigningMaterial`是宿主同步消费函数。宿主保存Owner供多个请求使用，停机或换代时调用`owner.Close(shutdownCtx)`，不得仅因示例中的一次Use结束就丢弃长期Owner。没有自动终结器或后台清理任务。
+
+`Use`在调用业务回调前取得一份请求额度，`SnapshotReader`只提供固定`Generation`与`Copy`，不暴露材料存储或销毁能力。作用域内可以并发Copy；保存或复制Reader不会延长有效期。回调退出时先停止该Reader的新复制，再等待已经受理的Copy及其日志结束，随后完成请求终态日志并归还Uses。回调应自行等待启动的子操作；框架只跟踪实际进入的Copy，不跟踪宿主在读取后继续执行的额外工作。业务错误原样返回，panic与Goexit保持原控制流，实际名额仍会归还。
+
+`Close`先永久关闭新Use准入；已经进入的作用域仍可读取同代材料，直到回调退出。所有实际请求、Copy及请求日志结束，并且首次关闭日志退出后，由最后使用者或首次关闭调用完成唯一清理。等待取消只结束当前等待，不取消原请求、不提前清除材料，也不要求等待者再次调用才能继续清理。同步日志和业务回调不能被等待context抢占；业务回调中应避免无期限地等待自身Owner关闭。
+
+`Snapshot`只给代号、条目/正文规模、实际Uses/Copies、额度和关闭状态。`Closed`表示私有材料已经清除；`Close`成功还要求最终退役日志结束。关闭日志异常保留已清除事实，后来Close返回`ErrSnapshotOwnerClose`；其它无效调用、关闭准入与额度拒绝分别可用`errors.Is`识别`ErrSnapshotOwnerInvalid`、`ErrSnapshotOwnerClosed`和`ErrSnapshotOwnerCapacity`。
+
+Copy交付的独立字节仍归调用方管理，不随Owner退役清除；正文总额不等于已交付副本或进程RSS上限。既有`SecretSnapshot.Destroy`仍立即销毁其自身存储，既有`ConfigStore.Load`仍是原借用视图；受管Owner不自动接管配置发布槽、文件重载或SecretRotator的材料寿命。宿主必须通过显式作用域接入，才能获得这里的真实读者退役保证。
 
 ## 显式消费者批次轮换
 

@@ -1,4 +1,4 @@
-// Package nasecret 提供有界有序分片解码、混合Reader/固定根文件/显式provider来源、Vault/OpenBao KV v2读取、私有敏感字节容器、同代材料快照和显式参与者批次轮换。
+// Package nasecret 提供有界有序分片解码、混合Reader/固定根文件/显式provider来源、Vault/OpenBao KV v2读取、私有敏感字节容器、同代材料快照、受管读取作用域与显式参与者批次轮换。
 // 来源根授权、进程环境、普通配置脱敏、消费者适配和旧代资源退役由宿主显式安排。
 package nasecret
 

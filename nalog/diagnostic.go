@@ -97,7 +97,7 @@ func Diagnostic(level Level, component, operation, reason string, attrs ...slog.
 // 返回：可安全关联诊断的固定原因名称，不调用 Error 获取原始消息。
 func logFailureReason(err error) string {
 	switch {
-	case errors.Is(err, ErrLogFull):
+	case errors.Is(err, ErrLogFull), errors.Is(err, ErrPatternLimit):
 		return "capacity_exhausted"
 	case errors.Is(err, ErrLogRecord):
 		return "record_too_large"

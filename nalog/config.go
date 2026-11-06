@@ -455,7 +455,7 @@ func (c *LogConfig) resolvePattern() (*CompiledLogPattern, error) {
 	}
 	p, err := Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPattern, err)
 	}
 	return p, nil
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // DefaultLogPattern 默认 pattern（逐字对照 Rust DEFAULT_LOG_PATTERN / logback-spring.xml 的 LOG_PATTERN）。
@@ -25,8 +26,10 @@ const (
 	cCyan    = "\x1b[36m"
 )
 
-// levelColor：按级别给 %highlight 上色，逐字对照 Rust level_color。
-// ERROR 粗红 / WARN 黄 / INFO 蓝 / DEBUG 青 / TRACE 暗。
+// levelColor 业务作用：为颜色包装选择固定级别色，不从消息或配置生成ANSI序列。
+// 参数说明：
+// - level：当前事件级别。
+// 返回：返回对应颜色控制序列，未知级别沿INFO颜色。
 func levelColor(level Level) string {
 	switch level {
 	case LevelError:
@@ -53,7 +56,7 @@ var (
 	ErrUnclosedDate = errors.New("unclosed %d{...}")
 	// ErrUnclosedWrapper %highlight(/%magenta(/%cyan( 未闭合。
 	ErrUnclosedWrapper = errors.New("unclosed wrapper")
-	// ErrInvalidLoggerLength %logger{...} 内非数字或未闭合。
+	// ErrInvalidLoggerLength 表示logger长度带负号、不是整数或声明未闭合。
 	ErrInvalidLoggerLength = errors.New("invalid %logger length")
 	// ErrUnsupportedDatePattern 不支持的 Java 日期 token（超出 yyyy/MM/dd/HH/mm/ss/SSS 子集）。
 	ErrUnsupportedDatePattern = errors.New("unsupported date token")
@@ -82,11 +85,19 @@ type logBuffer struct {
 	buf []byte
 }
 
+// WriteString 业务作用：向当前事件独占的编码缓冲追加文本，不执行输出或共享配置变更。
+// 参数说明：
+// - s：已经选择的格式片段或消息文本。
+// 返回：追加完整字符串并返回其字节数，内存分配由调用方的事件边界承担。
 func (lb *logBuffer) WriteString(s string) (int, error) {
 	lb.buf = append(lb.buf, s...)
 	return len(s), nil
 }
 
+// Write 业务作用：向当前事件独占的编码缓冲追加字节，供格式渲染共用。
+// 参数说明：
+// - p：调用期间保持稳定的格式片段。
+// 返回：追加完整字节并返回长度，不执行外部I/O。
 func (lb *logBuffer) Write(p []byte) (int, error) {
 	lb.buf = append(lb.buf, p...)
 	return len(p), nil
@@ -110,6 +121,11 @@ var (
 	spaces        = []byte("                                ") // 32 spaces
 )
 
+// writeSpaces 业务作用：输出已通过编译额度检查的级别对齐填充。
+// 参数说明：
+// - b：当前事件的独占缓冲。
+// - n：需要补齐的空格数，非正值不输出。
+// 返回：只追加对齐空格，不改变其它格式片段。
 func writeSpaces(b *logBuffer, n int) {
 	if n <= 0 {
 		return
@@ -153,9 +169,18 @@ type renderCtx struct {
 	msg    string
 }
 
-// Parse 解析 pattern 字符串为 CompiledLogPattern；未知/非法 token 返回 error。
-// 对照 Rust CompiledLogPattern::parse。
+// Parse 业务作用：在运行输出切换之前完整编译并限制格式声明，拒绝部分有效或会放大静态工作量的候选。
+// 参数说明：
+// - s：UTF8格式原文，受字节、节点、嵌套深度、宽度和累计填充上限约束。
+// 返回：成功返回不可变格式；非法语法、编码或容量拒绝返回错误，不修改现有输出。
 func Parse(s string) (*CompiledLogPattern, error) {
+	// 先限制原文字节，再分配rune和编译节点；非法编码不能在热更新中被替换字符静默改写。
+	if len(s) > MaxPatternBytes {
+		return nil, ErrPatternLimit
+	}
+	if !utf8.ValidString(s) {
+		return nil, ErrInvalidPattern
+	}
 	p := &parser{chars: []rune(s)}
 	items, err := p.parseSeq(false)
 	if err != nil {
@@ -164,8 +189,11 @@ func Parse(s string) (*CompiledLogPattern, error) {
 	return &CompiledLogPattern{items: items}, nil
 }
 
-// Render 渲染一条事件到字符串。ansi 决定 %highlight/%magenta/%cyan 是否输出 ANSI 转义。
-// 对照 Rust CompiledLogPattern::render（Rust 写入 Writer，这里写入 strings.Builder 再返回）。
+// Render 业务作用：用固定编译格式生成一条独立文本事件，复用内部临时缓冲。
+// 参数说明：
+// - rc：当前事件的时间、级别、logger和正文。
+// - ansi：是否输出已支持的颜色包装。
+// 返回：返回独立字符串；格式额度不等于消息及属性总字节上限。
 func (c *CompiledLogPattern) Render(rc renderCtx, ansi bool) string {
 	lb := logBufferPool.Get().(*logBuffer)
 	lb.buf = lb.buf[:0]
@@ -174,12 +202,23 @@ func (c *CompiledLogPattern) Render(rc renderCtx, ansi bool) string {
 	return string(lb.buf)
 }
 
-// RenderTo 渲染一条事件到 logBuffer。
+// RenderTo 业务作用：把固定格式追加到调用方的事件缓冲，避免重复解析配置。
+// 参数说明：
+// - b：本次渲染独占的目标缓冲。
+// - rc：当前事件的固定字段。
+// - ansi：是否输出颜色包装。
+// 返回：追加完整格式化事件，不执行文件或控制台输出。
 func (c *CompiledLogPattern) RenderTo(b *logBuffer, rc renderCtx, ansi bool) {
 	renderItems(c.items, b, rc, ansi)
 }
 
-// renderItems 渲染一段 token 序列，对照 Rust render_items。
+// renderItems 业务作用：按已编译顺序渲染字段和包装，保持同一事件的格式一致。
+// 参数说明：
+// - items：通过编译门禁的不可变片段序列。
+// - b：当前事件独占的缓冲。
+// - rc：同一事件的固定字段。
+// - ansi：是否允许颜色控制序列。
+// 返回：顺序追加片段；递归深度和静态填充由编译阶段约束。
 func renderItems(items []patternItem, b *logBuffer, rc renderCtx, ansi bool) {
 	for i := range items {
 		it := &items[i]
@@ -237,7 +276,14 @@ func renderItems(items []patternItem, b *logBuffer, rc renderCtx, ansi bool) {
 	}
 }
 
-// renderWrapped 渲染 wrapper：ansi 时前后包 ANSI 转义码，否则裸渲染。对照 Rust render_wrapped。
+// renderWrapped 业务作用：为同一片段组按需添加颜色起止标记，禁色时保留原始正文。
+// 参数说明：
+// - children：已编译的包装子片段。
+// - b：当前事件缓冲。
+// - rc：当前固定事件。
+// - ansi：是否启用颜色。
+// - color：内部固定的颜色起始标记。
+// 返回：有色输出结束后追加重置标记，无色输出只保留子片段。
 func renderWrapped(children []patternItem, b *logBuffer, rc renderCtx, ansi bool, color string) {
 	if ansi {
 		b.WriteString(color)
@@ -248,14 +294,18 @@ func renderWrapped(children []patternItem, b *logBuffer, rc renderCtx, ansi bool
 	}
 }
 
-// abbreviateTarget：Java 风格包名缩写（对照 %logger{N} / Rust abbreviate_target）。
-// 除末段外只留首字符、"::"→"."；若仍超 maxLen 则硬截断到 maxLen（保证 N 生效）。
-// hasMax=false 时不截断。
-//
-// 注意：Go 的 logger 名通常用 "." 分段（来自 slog 的 WithGroup 或调用方），
-// 但为忠实复刻 Rust（以 "::" 分段的 Rust module path），这里同时把 "::" 当分隔符。
+// abbreviateTarget 业务作用：按模块段缩写logger并执行已验证的非负长度限制，缓存仅保留有限名称条目。
+// 参数说明：
+// - target：事件logger名称，点号和双冒号均作为模块分隔。
+// - maxLen：声明的最大字符数，必须非负。
+// - hasMax：是否明确限制长度；零长度表示输出空名称。
+// 返回：返回模块首字符缩写并按需要截断；缓存最多1024条，不承诺外部消息总内存上限。
 func abbreviateTarget(target string, maxLen int, hasMax bool) string {
-	key := abbrevKey{target: target, maxLen: maxLen, hasMax: hasMax}
+	key := abbrevKey{
+		target: target,
+		maxLen: maxLen,
+		hasMax: hasMax,
+	}
 	abbrevCacheMu.RLock()
 	if cached, ok := abbrevCache[key]; ok {
 		abbrevCacheMu.RUnlock()
@@ -309,10 +359,16 @@ func abbreviateTarget(target string, maxLen int, hasMax bool) string {
 // ── 解析器（对照 Rust Parser）──
 
 type parser struct {
-	chars []rune
-	pos   int
+	chars   []rune
+	pos     int
+	depth   int
+	items   int
+	padding int
 }
 
+// peek 业务作用：在格式解析边界观察下一个字符，不越过原文或改变游标。
+// 参数说明: 无。
+// 返回：有字符时返回字符和true，原文耗尽返回false。
 func (p *parser) peek() (rune, bool) {
 	if p.pos < len(p.chars) {
 		return p.chars[p.pos], true
@@ -320,27 +376,31 @@ func (p *parser) peek() (rune, bool) {
 	return 0, false
 }
 
-// readNumber 读取连续 ASCII 数字，返回 (值, 是否读到)。对照 Rust read_number。
-func (p *parser) readNumber() (int, bool) {
-	start := p.pos
+// readNumber 业务作用：读取宽度并在乘加之前实施容量门禁，避免超大数字退化成未声明宽度。
+// 参数说明: 无。
+// 返回：返回非负宽度及是否存在数字；超过固定宽度上限返回ErrPatternLimit。
+func (p *parser) readNumber() (int, bool, error) {
+	value, seen := 0, false
 	for {
 		c, ok := p.peek()
 		if !ok || c < '0' || c > '9' {
 			break
 		}
+		digit := int(c - '0')
+		// 宽度在乘加前验证，超大数字不能溢出后被解释为未声明宽度。
+		if value > (MaxPatternWidth-digit)/10 {
+			return 0, false, ErrPatternLimit
+		}
+		value = value*10 + digit
+		seen = true
 		p.pos++
 	}
-	if p.pos == start {
-		return 0, false
-	}
-	n, err := strconv.Atoi(string(p.chars[start:p.pos]))
-	if err != nil {
-		return 0, false
-	}
-	return n, true
+	return value, seen, nil
 }
 
-// readIdent 读取连续 ASCII 字母。对照 Rust read_ident。
+// readIdent 业务作用：取得格式转换名的ASCII标识部分，使未知转换能够明确拒绝。
+// 参数说明: 无。
+// 返回：返回已消费的字母序列，没有字母时为空。
 func (p *parser) readIdent() string {
 	start := p.pos
 	for {
@@ -353,7 +413,9 @@ func (p *parser) readIdent() string {
 	return string(p.chars[start:p.pos])
 }
 
-// readBraced 读到 '}' 之前的内容（不含 '}'），消费 '}'。未闭合返回 ("", false)。对照 Rust read_braced。
+// readBraced 业务作用：读取日期或logger参数的完整花括号声明，拒绝使用未闭合参数。
+// 参数说明: 无。
+// 返回：闭合时返回内部文本并消费右括号，否则返回false。
 func (p *parser) readBraced() (string, bool) {
 	if c, ok := p.peek(); !ok || c != '{' {
 		return "", false
@@ -374,8 +436,10 @@ func (p *parser) readBraced() (string, bool) {
 	}
 }
 
-// parseSeq 解析一段 token 序列。stopAtParen=true 时遇 ')' 停（留给 wrapper 调用方消费）。
-// 对照 Rust parse_seq。
+// parseSeq 业务作用：累计编译一层格式片段，并在进入子层前预留共享节点额度。
+// 参数说明：
+// - stopAtParen：包装子层遇右括号时停止，右括号由所属包装消费。
+// 返回：完整语法及额度成立时返回片段序列，否则不交付部分编译结果。
 func (p *parser) parseSeq(stopAtParen bool) ([]patternItem, error) {
 	var items []patternItem
 	var lit strings.Builder
@@ -389,8 +453,17 @@ func (p *parser) parseSeq(stopAtParen bool) ([]patternItem, error) {
 		}
 		if c == '%' {
 			if lit.Len() > 0 {
-				items = append(items, patternItem{kind: kindLiteral, literal: lit.String()})
+				if err := p.reserveItem(); err != nil {
+					return nil, err
+				}
+				items = append(items, patternItem{
+					kind:    kindLiteral,
+					literal: lit.String(),
+				})
 				lit.Reset()
+			}
+			if err := p.reserveItem(); err != nil {
+				return nil, err
 			}
 			p.pos++ // 消费 '%'
 			conv, err := p.parseConversion()
@@ -404,12 +477,20 @@ func (p *parser) parseSeq(stopAtParen bool) ([]patternItem, error) {
 		}
 	}
 	if lit.Len() > 0 {
-		items = append(items, patternItem{kind: kindLiteral, literal: lit.String()})
+		if err := p.reserveItem(); err != nil {
+			return nil, err
+		}
+		items = append(items, patternItem{
+			kind:    kindLiteral,
+			literal: lit.String(),
+		})
 	}
 	return items, nil
 }
 
-// parseConversion 解析一个 %xxx 转换符（'%' 已被消费）。对照 Rust parse_conversion。
+// parseConversion 业务作用：解析已经消费百分号的转换声明，校验宽度和logger长度再生成格式节点。
+// 参数说明: 无。
+// 返回：返回一个完整节点；未知转换、非法参数或容量超额时拒绝。
 func (p *parser) parseConversion() (patternItem, error) {
 	c, ok := p.peek()
 	if !ok {
@@ -418,14 +499,20 @@ func (p *parser) parseConversion() (patternItem, error) {
 	if c == '%' {
 		// %% → 字面量 '%'
 		p.pos++
-		return patternItem{kind: kindLiteral, literal: "%"}, nil
+		return patternItem{
+			kind:    kindLiteral,
+			literal: "%",
+		}, nil
 	}
 	// 格式修饰符（仅 level 支持）：'-'? digits?
 	leftAlign := c == '-'
 	if leftAlign {
 		p.pos++
 	}
-	width, hasWidth := p.readNumber()
+	width, hasWidth, err := p.readNumber()
+	if err != nil {
+		return patternItem{}, err
+	}
 	word := p.readIdent()
 	if word == "" {
 		mods := ""
@@ -438,7 +525,17 @@ func (p *parser) parseConversion() (patternItem, error) {
 		return patternItem{}, fmt.Errorf("%w: %%%s", ErrUnknownConversion, mods)
 	}
 	if word == "level" {
-		return patternItem{kind: kindLevel, leftAlign: leftAlign, width: width, hasWidth: hasWidth}, nil
+		// 静态填充按整份格式累计，重复合法宽度不能形成无界单条输出放大。
+		if width > MaxPatternPadding-p.padding {
+			return patternItem{}, ErrPatternLimit
+		}
+		p.padding += width
+		return patternItem{
+			kind:      kindLevel,
+			leftAlign: leftAlign,
+			width:     width,
+			hasWidth:  hasWidth,
+		}, nil
 	}
 	if leftAlign || hasWidth {
 		// 修饰符只对 level 有意义
@@ -460,7 +557,10 @@ func (p *parser) parseConversion() (patternItem, error) {
 		if err != nil {
 			return patternItem{}, err
 		}
-		return patternItem{kind: kindDate, literal: layout}, nil
+		return patternItem{
+			kind:    kindDate,
+			literal: layout,
+		}, nil
 	case "thread":
 		return patternItem{kind: kindThread}, nil
 	case "line":
@@ -475,11 +575,26 @@ func (p *parser) parseConversion() (patternItem, error) {
 			if !ok {
 				return patternItem{}, fmt.Errorf("%w: %s", ErrInvalidLoggerLength, "")
 			}
-			n, err := strconv.Atoi(strings.TrimSpace(inner))
+			length := strings.TrimSpace(inner)
+			// 截断长度必须非负；负号不能进入后续切片计算，即使数值为零也拒绝该声明。
+			if strings.HasPrefix(length, "-") {
+				return patternItem{}, fmt.Errorf("%w: {%s}", ErrInvalidLoggerLength, inner)
+			}
+			n, err := strconv.Atoi(length)
+			if errors.Is(err, strconv.ErrRange) {
+				return patternItem{}, ErrPatternLimit
+			}
 			if err != nil {
 				return patternItem{}, fmt.Errorf("%w: {%s}", ErrInvalidLoggerLength, inner)
 			}
-			return patternItem{kind: kindLogger, maxLen: n, hasMaxLen: true}, nil
+			if n > MaxPatternLoggerLength {
+				return patternItem{}, ErrPatternLimit
+			}
+			return patternItem{
+				kind:      kindLogger,
+				maxLen:    n,
+				hasMaxLen: true,
+			}, nil
 		}
 		return patternItem{kind: kindLogger}, nil
 	case "highlight":
@@ -487,30 +602,49 @@ func (p *parser) parseConversion() (patternItem, error) {
 		if err != nil {
 			return patternItem{}, err
 		}
-		return patternItem{kind: kindHighlight, children: children}, nil
+		return patternItem{
+			kind:     kindHighlight,
+			children: children,
+		}, nil
 	case "magenta":
 		children, err := p.parseWrapper("magenta")
 		if err != nil {
 			return patternItem{}, err
 		}
-		return patternItem{kind: kindMagenta, children: children}, nil
+		return patternItem{
+			kind:     kindMagenta,
+			children: children,
+		}, nil
 	case "cyan":
 		children, err := p.parseWrapper("cyan")
 		if err != nil {
 			return patternItem{}, err
 		}
-		return patternItem{kind: kindCyan, children: children}, nil
+		return patternItem{
+			kind:     kindCyan,
+			children: children,
+		}, nil
 	default:
 		return patternItem{}, fmt.Errorf("%w: %%%s", ErrUnknownConversion, word)
 	}
 }
 
-// parseWrapper 解析 %name(...) 的括号体。空体 → ErrEmptyWrapper；未闭合 → ErrUnclosedWrapper。
-// 对照 Rust parse_wrapper。
+// parseWrapper 业务作用：在递归之前限制颜色包装深度，并要求完整且非空的子序列。
+// 参数说明：
+// - name：内部已识别的包装名称，用于语法错误分类。
+// 返回：闭合且非空时返回子节点；深度、节点额度或语法不成立时拒绝。
 func (p *parser) parseWrapper(name string) ([]patternItem, error) {
 	if c, ok := p.peek(); !ok || c != '(' {
 		return nil, fmt.Errorf("%w: %%%s", ErrUnclosedWrapper, name)
 	}
+	// 每层wrapper在递归之前取得深度额度，拒绝时不会进入更深调用栈。
+	if p.depth == MaxPatternDepth {
+		return nil, ErrPatternLimit
+	}
+	p.depth++
+	defer func() {
+		p.depth--
+	}()
 	p.pos++ // 消费 '('
 	children, err := p.parseSeq(true)
 	if err != nil {
@@ -526,13 +660,10 @@ func (p *parser) parseWrapper(name string) ([]patternItem, error) {
 	return children, nil
 }
 
-// mapJavaDate 把 Java 日期 pattern → Go 参考布局串（仅 yyyy/MM/dd/HH/mm/ss/SSS 子集；其余字母 token 报错）。
-// 对照 Rust map_java_date（Rust 映射到 chrono 串，这里映射到 Go 的 time 参考布局 2006-01-02 15:04:05.000）。
-//
-// 关键差异点：Java 的 SSS（毫秒）映射为 Go 的 ".000"——**必须带前导点**。Go 的 time 布局里
-// 小数秒只能写成 ".000"/".999" 形式（无独立的"毫秒占位符"）。因此 Java "ss.SSS" 里的字面 '.'
-// 与 SSS 的 ".000" 会重复成 "..000"。为避免这个问题，mapJavaDate 在映射 SSS 时若紧邻前一个
-// 已输出字符是 '.'，则吸收掉那个点（即把 "ss.SSS" 整体渲染成 "05.000"，与 Rust 的 "07.298" 对齐）。
+// mapJavaDate 业务作用：将支持的Java日期片段转换为Go布局，并拒绝无法保持含义的日期字段。
+// 参数说明：
+// - s：日期花括号中的声明，已受整份格式字节上限约束。
+// 返回：返回可渲染的Go时间布局；未知字母字段返回ErrUnsupportedDatePattern。
 func mapJavaDate(s string) (string, error) {
 	chars := []rune(s)
 	var out strings.Builder
@@ -569,8 +700,11 @@ func mapJavaDate(s string) (string, error) {
 	return out.String(), nil
 }
 
-// mapDateToken：Java token → Go 参考布局片段。对照 Rust map_date_token（值改成 Go layout）。
-// Go 参考时间：Mon Jan 2 15:04:05 MST 2006。
+// mapDateToken 业务作用：为单类重复日期字母选择受支持的Go布局片段。
+// 参数说明：
+// - c：当前日期字段字母。
+// - length：该字母连续出现次数。
+// 返回：支持的组合返回布局和true，其余返回false以拒绝格式。
 func mapDateToken(c rune, length int) (string, bool) {
 	switch {
 	case c == 'y' && length == 4:

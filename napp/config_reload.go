@@ -120,7 +120,7 @@ type FileConfigReloader struct {
 // - gate：所属Application的真实共享准入，可以在应用开放前构造。
 // - targets：恰好覆盖初始状态的有界目标集合，声明及准备函数在此固定。
 // - options：全局校验、有效快照额度及共享回收期限，零值采用有限默认。
-// 返回：未创建后台任务的owner；失败不准备资源。初值超过1MiB、目标/版本/身份不一致或来源已变化时拒绝。
+// 返回：未创建后台任务的owner；失败不准备资源。已绑定材料、初值超过1MiB、目标/版本/身份不一致或来源已变化时拒绝。
 func NewFileConfigReloader(ctx context.Context, source *FileConfigSource, initial *FileConfigCandidate, store *ConfigStore, gate *Gate, targets []ConfigReloadTarget, options ConfigReloadOptions) (result *FileConfigReloader, err error) {
 	defer func() {
 		observeConfigReloadConstruction(result, err)
@@ -135,7 +135,8 @@ func NewFileConfigReloader(ctx context.Context, source *FileConfigSource, initia
 		return nil, ErrConfigReloadCapacity
 	}
 	current := store.Load()
-	if !validStoredView(current) || current.snapshot.resolution != initial.config.Resolution() || len(targets) != len(current.statuses) {
+	// 自动文件重载尚不持有材料准备与退役责任，不能接管已有材料绑定并在下一代遗漏它。
+	if !validStoredView(current) || current.snapshot.secrets != nil || current.snapshot.resolution != initial.config.Resolution() || len(targets) != len(current.statuses) {
 		return nil, ErrConfigReloadInvalid
 	}
 	if options.RetainedBytes == 0 {

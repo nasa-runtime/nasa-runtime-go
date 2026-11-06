@@ -181,7 +181,7 @@ secrets:
 
 投影遮蔽**全部**`config_path`，与使用方是否启用无关；现存位置无论原类型都变成`<redacted>`，缺失不创建，父子重叠允许。其余配置、声明元数据及其它字段中的相同值保持原样，不再次求值表达式，不擦除原始字符串。需要对外发布时，由宿主将返回值交给`NewConfigSnapshot`。严格路径不支持用括号表达对象键或数组位置；需要其它显式路径投影时使用naml的`Resolution.Redact`。自动重载、材料来源绑定、同代材料准备及consumer轮换仍须由宿主另行协调。
 
-只使用配置内字符串分片时，`NewConfigSecretResolver(ctx, ConfigSecretOptions)`可以固定活动ID、允许读取的确切路径和每代预算。其`Resolve(ctx, generation, declarations)`从绑定候选准备材料，同时返回`*ConfigSnapshot`与`*nasecret.SecretSnapshot`，两者使用同一正代号。宿主应保留原始候选的变化判断依据，并在一次业务操作中使用相配的两份快照；构造成功不会发布ConfigStore、安装资源或自动推进代号。
+只使用配置内字符串分片时，`NewConfigSecretResolver(ctx, ConfigSecretOptions)`可以固定活动ID、允许读取的确切路径和每代预算。其`Resolve(ctx, generation, declarations)`从绑定候选准备材料，同时返回`*ConfigSnapshot`与`*nasecret.SecretSnapshot`，两者使用同一正代号，配置快照已绑定材料的读取能力。宿主应保留原始候选的变化判断依据；构造成功不会发布ConfigStore、安装资源或自动推进代号。
 
 下面假设`service_key`的两个分片均声明为对应的`config_path`；含`env`分片的声明不能使用这个准备器。
 
@@ -212,7 +212,15 @@ _ = config
 
 临时材料先复制进入独立快照，再逐份实际清除；任何取消、失败或异常都不交付部分结果，已准备而未交付的快照也会销毁。清除与结果日志属于原调用，不能把超时当作这些工作已经完成。成功交付后的材料快照归宿主管理，其Destroy不影响原候选、先前或并发构造的独立代；宿主已经取得的Copy副本仍须自行清除。最终交付检查之后、成功日志等待期间发生取消，不追溯撤销已完成结果。
 
-这个准备器只使用已在内存中的配置材料，没有环境、文件或provider访问能力，也不根据组件enabled字段推断活动ID。活动选择与策略生命周期由宿主控制；FileConfigReloader和FileConfigDriver不会自动调用它，ConfigView也不会自动持有返回的材料快照。外部来源绑定、原子视图接线与consumer轮换需要相应的独立owner协议。
+这个准备器只使用已在内存中的配置材料，没有环境、文件或provider访问能力，也不根据组件enabled字段推断活动ID。活动选择与策略生命周期由宿主控制；FileConfigReloader和FileConfigDriver不会自动调用它。外部来源绑定与consumer轮换需要相应的独立owner协议。
+
+宿主自行准备材料时，也可对已完成适用脱敏的配置快照调用`WithSecrets(materials)`。它校验正代号一致且材料尚未销毁，返回独立的绑定句柄，捕获原配置与材料身份；替换原变量不会换掉已绑定内容。它不重新解析或脱敏配置、不复制材料正文、不取得Destroy权。单独的`NewConfigSnapshot`仍创建未绑定快照。
+
+ConfigView和ConfigStore保留整个绑定快照；业务只需一次取得`view := store.Load()`，随后通过同一份`view.Snapshot()`读取配置和调用`CopySecret(ctx, id)`。该入口返回独立字节副本，未命中为`nil, false, nil`，未绑定返回`ErrConfigSecretBinding`，宿主已销毁时沿nasecret返回错误；不返回内部存储或销毁入口。`SecretState()`返回代号、规模、是否销毁以及是否绑定，不能把状态观察当作使用租约。两次独立的store.Load之间仍可能发生发布。
+
+Publish和ApplyPrepared都会保留候选中的材料绑定，并在同步发布或开始安装之前复核材料状态。已有绑定的链不能发布未绑定快照，返回`ErrConfigSecretRequired`；需要移除全部材料时，必须显式绑定同代空集合。材料已销毁或代号失配返回`ErrConfigSecretBinding`，不会安装目标或推进版本、订阅。ApplyPrepared的目标失败仍保留该目标最后成功版本，不能据此提前销毁它使用的旧材料。
+
+Store关闭、订阅关闭或发布新视图均不会销毁材料。宿主须等该代所有配置读者和仍依赖旧代的真实资源结束后，再调用原材料快照的Destroy；过早销毁会使已有视图之后的材料读取失败，状态复核不能代替这种生命周期协调。原先已复制给调用方的字节也不会被Destroy追溯清除。自动FileConfigReloader会拒绝初始视图已有材料绑定的构造请求，因为它尚不承担材料准备与退役责任。
 
 `Lookup(ctx, path)` 只复制同一快照中的选定子树，沿用 naml 的严格字段与数组路径；空串表示根，最多4096字节和128段，不把 `/` 当作分隔符。存在的 null 与缺失分别返回 `nil, true, nil` 和 `nil, false, nil`。完整路径在遍历前校验，路径、逐节点复制和交付前均有取消边界。
 

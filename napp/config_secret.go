@@ -165,6 +165,11 @@ func (r *ConfigSecretResolver) Resolve(ctx context.Context, generation uint64, d
 		normal = true
 		return nil, nil, err
 	}
+	config, err = config.WithSecrets(owned)
+	if err != nil {
+		normal = true
+		return nil, nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		normal = true
 		return nil, nil, err

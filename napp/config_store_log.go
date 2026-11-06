@@ -16,6 +16,10 @@ var configStoreFault nalog.EventGate
 // 返回：固定索引、原因和等级，正常取消INFO、资格或容量拒绝WARN、非法及异常ERROR。
 func configStoreReason(err error) (int, string, slog.Level) {
 	switch {
+	case errors.Is(err, ErrConfigSecretBinding):
+		return 0, "secret_binding", slog.LevelError
+	case errors.Is(err, ErrConfigSecretRequired):
+		return 0, "secret_required", slog.LevelError
 	case errors.Is(err, ErrConfigStoreInvalid):
 		return 0, "invalid", slog.LevelError
 	case errors.Is(err, ErrConfigStoreClosed):

@@ -50,7 +50,7 @@ var configApplyFault nalog.EventGate
 // - ctx：安装开始前的取消和期限；开始安装后完成整批状态发布，不再中途取消。
 // - gate：应用真实共享准入，必须已开放；宿主须始终传入所属应用的同一Gate。
 // - expected：准备基线的当前版本，安装前必须仍然有效。
-// - snapshot：完整新期望快照，版本必须恰为expected加1；来源、结构及秘密校验须已在锁外完成。
+// - snapshot：完整新期望快照，版本必须恰为expected加1；来源、结构及秘密校验须已在锁外完成，已有材料绑定的链须携带同代可用绑定。
 // - updates：完整已登记目标集合与准备结果，调用期间不得修改；资源准备、回收及应用排干责任由宿主承担。
 // 返回：成功发布报告；单目标拒绝计入Failed并保留其最后成功版本。资格失败不调用Install；异常退出保持原控制流并先永久关闭业务与发布准入。
 func (s *ConfigStore) ApplyPrepared(ctx context.Context, gate *Gate, expected uint64, snapshot *ConfigSnapshot, updates []ConfigTargetUpdate) (report ConfigApplyReport, err error) {
@@ -82,6 +82,10 @@ func (s *ConfigStore) ApplyPrepared(ctx context.Context, gate *Gate, expected ui
 	if current.snapshot.version != expected {
 		return ConfigApplyReport{}, ErrConfigVersionStale
 	}
+	// 材料未准备或已失效时，不得进入目标安装流程，即使普通配置的结构和版本仍然有效。
+	if err := checkConfigSecretPublication(current.snapshot, snapshot); err != nil {
+		return ConfigApplyReport{}, err
+	}
 	frozen, next, err := prepareConfigUpdates(current, snapshot, updates)
 	if err != nil {
 		return ConfigApplyReport{}, err
@@ -109,6 +113,10 @@ func (s *ConfigStore) ApplyPrepared(ctx context.Context, gate *Gate, expected ui
 		}
 		if s.current.Load() != current {
 			return ConfigApplyReport{}, ErrConfigVersionStale
+		}
+		// 候选在锁外准备期间可能已被宿主销毁，开始安装之前复核材料，避免先安装后发现本代不可读。
+		if err := checkConfigSecretPublication(current.snapshot, snapshot); err != nil {
+			return ConfigApplyReport{}, err
 		}
 		select {
 		case <-done:

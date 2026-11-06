@@ -8,6 +8,7 @@ import (
 
 	"nasa/nalog"
 	"nasa/naml"
+	"nasa/nasecret"
 )
 
 const MaxReloadTargets = 1024
@@ -34,13 +35,15 @@ type ReloadStatus struct {
 	AppliedVersion uint64
 }
 
-// ConfigSnapshot 固定一份已经求值的配置与宿主分配的期望版本，不持有文件根或后续全局读取入口。
+// ConfigSnapshot 固定一份已经求值的配置、可选同代材料读取能力与宿主分配的期望版本，不持有全局更新入口。
+// 材料只借用，实际使用者结束后由宿主销毁；快照不取得文件根、来源读取权或材料销毁权。
 type ConfigSnapshot struct {
 	version    uint64
 	resolution *naml.Resolution
+	secrets    *nasecret.SecretSnapshot
 }
 
-// ConfigView 把期望快照与同次目标状态绑定为不可变视图；后续构造和发布不改变旧视图。
+// ConfigView 把期望快照、其中可选的同代材料与目标状态绑定为固定视图；后续发布不改变旧视图的代际。
 // 本类型不解析密钥材料，也不声称全部外部资源已经跟上期望版本。
 type ConfigView struct {
 	snapshot *ConfigSnapshot

@@ -69,11 +69,16 @@ func validStoredView(view *ConfigView) bool {
 // 参数说明：
 // - initial：宿主准备完成的视图，保留其正版本，不强制从1开始。
 // - options：宿主固定订阅容量，零值为64，非法额度拒绝。
-// 返回：独立发布实例；不安装组件、不发初始更新通知、不启动任务。
+// 返回：独立发布实例，已绑定材料须仍可用且与配置同代；不安装组件、不发初始更新通知、不接管材料销毁或启动任务。
 func NewConfigStore(initial *ConfigView, options ConfigStoreOptions) (*ConfigStore, error) {
 	if !validStoredView(initial) || options.Subscribers < 0 || options.Subscribers > MaxConfigSubscribers {
 		observeConfigStoreInvalid()
 		return nil, ErrConfigStoreInvalid
+	}
+	// 初值的材料绑定不能已经失效，否则新读者一进入发布槽就会取得不可用的凭据代。
+	if err := checkConfigSecretPublication(nil, initial.snapshot); err != nil {
+		observeConfigStoreInvalid()
+		return nil, err
 	}
 	if options.Subscribers == 0 {
 		options.Subscribers = 64
@@ -103,7 +108,7 @@ func (s *ConfigStore) Load() *ConfigView {
 // - ctx：进入同步发布之前的取消和期限；开始同步提交后不再中断。
 // - expected：宿主准备候选时取得的当前版本，必须仍与发布槽一致。
 // - next：完整新视图，版本必须恰为expected加1；宿主事先完成来源复验和所有适用的安装资格。
-// 返回：成功时整份视图已可见；过期、关闭、无效或序号耗尽均不发布，不执行资源安装或自动判断同值。
+// 返回：成功时整份视图已可见；过期、关闭、无效、材料失效或绑定被遗漏时不发布，不执行资源安装、材料销毁或自动判断同值。
 func (s *ConfigStore) Publish(ctx context.Context, expected uint64, next *ConfigView) (err error) {
 	if s == nil {
 		observeConfigStoreInvalid()
@@ -133,6 +138,10 @@ func (s *ConfigStore) Publish(ctx context.Context, expected uint64, next *Config
 	}
 	if s.current.Load().snapshot.version != expected {
 		return ErrConfigVersionStale
+	}
+	// 与版本资格在同一门禁内复核材料，不能把已绑定的发布链隐式降为没有材料准备的视图。
+	if err := checkConfigSecretPublication(s.current.Load().snapshot, next.snapshot); err != nil {
+		return err
 	}
 	// 先公开完整读取槽再更新订阅；新订阅共用同一门禁，不会取得已经落后的初值。
 	s.publishConfigLocked(next)

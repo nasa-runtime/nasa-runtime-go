@@ -8,6 +8,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | --- | --- | --- |
 | 资源目录 | Provide/Lookup、Handle.Use | Prepare 登记小接口，唯一 owner Close，直接依赖显式声明 |
 | 动态依赖就绪 | ReadinessRegistry、AttachReadiness、Application.Admit | 冻结有限依赖，受管监测发布证据，业务受理复验阈值与单调期限；原Gate只提供生命周期许可 |
+| 进程终止信号 | StartProcessSignals、SignalBroker | 先注册再启动应用；独立有界读取首个及重复信号，宿主决定停止与退出码，资源收尾后再Shutdown控制面并等待实际日志完成 |
 | Service静态任务 | NewService、TaskSupervisor | 明确Critical/Background角色；任务等待全局启动许可，关键提前退出保护应用，真实正文、defer及日志结束后才释放全部声明组件依赖 |
 | 静态初始化屏障 | NewServiceWithInitializers、NewBatchWithInitializers | 全部资源Prepare后按稳定依赖顺序执行Before/Initialize/After三轮；任何失败阻止业务，已进入项逆序Close后才释放资源 |
 | Batch有限工作负载 | NewBatch、Run、Wait、Shutdown | 准备资源后执行一次正文；正文等待自身派生工作，真实defer及日志退出后再关闭依赖，业务首因与资源清理分别观察 |

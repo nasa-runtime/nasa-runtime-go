@@ -71,6 +71,18 @@ AttachReadiness必须在Start之前，同一个应用可重复绑定同一目录
 
 原`Gate`仍只表达生命周期许可，Service任务监督和调度启动可以先激活健康监测；它们不会因依赖初始Unknown而永远无法启动。需要动态健康约束的具体业务入口必须显式改用Application.Admit，AttachReadiness不会自动改造现有Runner、listener或组件内部准入。动态依赖恢复可再次允许业务，普通健康失败不会自动调用Application.Fail；关键任务实际退出仍沿原Service监督合同撤销生命周期资格。
 
+## 进程终止信号
+
+`StartProcessSignals(ctx)`显式注册本包唯一的`SignalBroker`，完成操作系统订阅后才交付。Unix监听`SIGINT`与`SIGTERM`，其它平台监听`os.Interrupt`；实际操作系统能否发送相应信号仍受平台限制。监听独立于Service任务和Batch正文，不需要应用已经就绪。需要覆盖启动阶段时，宿主先建立信号控制面，再开始资源准备；控制面ctx应覆盖整个应用及收尾寿命。
+
+`Next(ctx)`取得首个信号及首次重复信号，`SignalEvent.Repeated`区分两者；每个事实最多交付一次，同一时刻仅允许一个Next，竞争返回ErrSignalWaitBusy。后续信号只增加饱和的Received计数，没有逐条历史或无界队列。操作系统与os/signal可能合并或丢弃突发信号，Received只表示本控制面实际接收次数。Snapshot保留First、Repeated及计数，不消费事实，也不代表应用资源已经退出。
+
+控制面固定使用一个读取任务和一个日志任务，原生通知缓冲为2，两份合并唤醒缓冲各为1。日志堵塞期间读取者仍可记录重复信号，Next不需要等待首条信号日志。所有诊断沿`nalog.For("napp")`输出固定信号分类及进程内owner身份，不输出原始系统对象；并发输出的物理顺序不授予业务执行顺序。
+
+`StopAdmission()`无I/O撤销新接收资格并通知读取任务退出；父ctx取消也会停止订阅。`Wait(ctx)`只观察，`Shutdown(ctx)`先停止再观察。真实完成包括os/signal.Stop返回、构造输出、已受理Next的退出输出及控制面终态日志；等待超时不会释放本包唯一监听名额。ReaderFinished只证明读取者已经解除自身订阅，Closed才证明全部原控制责任结束；观察异常保留Failed并通过ErrSignalObserver报告。停止后Next拒绝交付，原事实仍可读取Snapshot。
+
+宿主取得首个信号后调用自己的应用停止流程，并在实际收尾结束后关闭控制面；重复信号是否强退及退出码由宿主按业务首因决定。SignalBroker不调用os.Exit、不自动停止Application、不接管其它包的信号订阅，也不调用signal.Reset。唯一性仅限本包；同进程其它os/signal监听者仍各自负责生命周期。不得把首个或重复信号、等待期限或ReaderFinished解释为正文已经终止。
+
 ## Service 静态任务监督
 
 `NewService(components, tasks)`返回原有Application和TaskSupervisor，在组件计划中加入依赖全部输入组件的固定任务owner。应用仍使用Start和Shutdown；任务观察器只提供Snapshot与Wait，不取得资源关闭权。组件最多1024个，输入依赖边合计最多16384，任务最多`MaxManagedTasks = 256`。组件及任务名称沿256字节资源身份规则，任务名在本集合内唯一；`napp.service.tasks`是保留的内部组件名称。计划在任何资源回调之前完整校验并复制，任务必须明确角色及非nil正文。

@@ -29,14 +29,15 @@ type InitializerTask struct {
 }
 
 type initializerStageAccess struct {
-	mu            sync.Mutex
-	closed        bool
-	active        int
-	users         sync.WaitGroup
-	ctx           context.Context
-	supervisor    *TaskSupervisor
-	hosted        bool
-	initializerID int
+	mu              sync.Mutex
+	closed          bool
+	active          int
+	users           sync.WaitGroup
+	ctx             context.Context
+	supervisor      *TaskSupervisor
+	hosted          bool
+	initializerID   int
+	initializerName string
 }
 
 // StageInitializerTask 业务作用：在当前Hosted阶段的有限权限内暂存任务，登记并不授予执行正文的资格。
@@ -57,19 +58,10 @@ func StageInitializerTask(scope *Scope, task InitializerTask) (err error) {
 		}
 		observeInitializerTaskRegistration(err)
 	}()
-	if scope == nil || scope.initializer == nil {
-		return ErrInitializerStage
+	access, err := acquireInitializerStage(scope)
+	if err != nil {
+		return err
 	}
-	access := scope.initializer
-	access.mu.Lock()
-	if access.closed || access.active >= MaxManagedTasks {
-		access.mu.Unlock()
-		return ErrInitializerStage
-	}
-	// 已受理的登记连同其日志计入阶段责任，回调返回不能提前释放仍在输出中的资源依赖。
-	access.active++
-	access.users.Add(1)
-	access.mu.Unlock()
 	admitted = access
 	if !access.hosted || access.supervisor == nil {
 		return ErrInitializerMode
@@ -132,10 +124,11 @@ func StageInitializerTask(scope *Scope, task InitializerTask) (err error) {
 // 返回：阶段结果；实际登记及日志尚未结束时仍保留原调用栈，旧阶段不能借后续阶段继续登记。
 func (p *initializerPlan) runInitializerCallback(ctx context.Context, scope *Scope, entry *initializerEntry, stage int) error {
 	access := &initializerStageAccess{
-		ctx:           ctx,
-		supervisor:    p.supervisor,
-		hosted:        entry.spec.Kind == HostedInitializer,
-		initializerID: entry.id,
+		ctx:             ctx,
+		supervisor:      p.supervisor,
+		hosted:          entry.spec.Kind == HostedInitializer,
+		initializerID:   entry.id,
+		initializerName: entry.spec.Name,
 	}
 	current := &Scope{
 		frozen:       true,

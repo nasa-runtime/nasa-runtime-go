@@ -45,12 +45,11 @@ func (a *Application) IsReady() bool {
 		return false
 	}
 	a.mu.Lock()
-	registry := a.readiness
-	a.mu.Unlock()
-	return a.gate.Ready() && (registry == nil || registry.readinessReady())
+	defer a.mu.Unlock()
+	return a.gate.Ready() && (a.readiness == nil || a.readiness.readinessReady()) && (a.initializerReadiness == nil || a.initializerReadiness.readinessReady())
 }
 
-// Admit 业务作用：在生命周期门禁及动态依赖读锁内复验资格并登记短本地业务，避免仅查询就绪后继续使用过期证据。
+// Admit 业务作用：在固定应用绑定、生命周期门禁及两份动态依赖读锁内复验资格并登记短本地业务，避免仅查询就绪后继续使用过期证据。
 // 参数说明：
 // - accept：非阻塞受理动作，不得执行业务正文、I/O或重入所属Gate、Application和ReadinessRegistry。
 // 返回：关闭、未启动或依赖不就绪时拒绝；受理后返回动作原错误，实际外部副作用仍须复验自己的权威。
@@ -64,16 +63,22 @@ func (a *Application) Admit(accept func() error) (err error) {
 		observeReadinessAdmission(a, accepted, err)
 	}()
 	a.mu.Lock()
-	registry := a.readiness
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	// 目录绑定与受理共用应用锁，不能在等待Gate期间继续使用绑定前取得的空目录快照。
+	registry, hosted := a.readiness, a.initializerReadiness
 	return a.gate.Admit(func() error {
 		if registry != nil {
 			registry.mu.RLock()
 			defer registry.mu.RUnlock()
-			// 复验与受理共用读锁，观测写入不能穿过该本地受理边界；期限仍以此刻证据为准。
-			if !registry.readinessReadyLocked(time.Now()) {
-				return ErrDependenciesNotReady
-			}
+		}
+		if hosted != nil {
+			hosted.mu.RLock()
+			defer hosted.mu.RUnlock()
+		}
+		// 两份目录同时持读锁后再复验，任何一份观测都不能穿过本次受理；期限使用同一单调时刻。
+		now := time.Now()
+		if registry != nil && !registry.readinessReadyLocked(now) || hosted != nil && !hosted.readinessReadyLocked(now) {
+			return ErrDependenciesNotReady
 		}
 		accepted = true
 		return accept()
@@ -95,7 +100,7 @@ func (r *ReadinessRegistry) readinessReady() bool {
 // 返回：不存在关键Unknown或NotReady时true；调用者负责持有目录读锁或写锁。
 func (r *ReadinessRegistry) readinessReadyLocked(now time.Time) bool {
 	for index := range r.entries {
-		entry := &r.entries[index]
+		entry := r.entries[index]
 		state, _ := entry.effectiveReadiness(now)
 		if entry.definition.Policy.AffectsReady && (state == DependencyUnknown || state == DependencyNotReady) {
 			return false

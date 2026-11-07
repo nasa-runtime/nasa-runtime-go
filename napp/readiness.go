@@ -86,18 +86,18 @@ type readinessEntry struct {
 	fault      nalog.EventGate
 }
 
-// ReadinessRegistry 冻结有界目录并聚合当前证据，不创建探测、监听器或定时任务；使用后不可复制。
+// ReadinessRegistry 对外冻结有界目录并聚合当前证据，私有Hosted目录只允许启动阶段登记，不创建探测、监听器或定时任务；使用后不可复制。
 type ReadinessRegistry struct {
 	mu               *sync.RWMutex
 	id               uint64
 	applicationID    uint64
-	entries          []readinessEntry
+	entries          []*readinessEntry
 	byName           map[string]int
 	observationFault *nalog.EventGate
 	lookupFault      *nalog.EventGate
 }
 
-// ReadinessContributor 只能更新构造时绑定的单项，复制句柄不创建新项或取得外部租约。
+// ReadinessContributor 只能更新交付时绑定的单项，复制句柄不创建新项或取得外部租约。
 type ReadinessContributor struct {
 	registry *ReadinessRegistry
 	index    int
@@ -117,7 +117,7 @@ func NewReadinessRegistry(dependencies []ReadinessDependency) (registry *Readine
 	definitions := append([]ReadinessDependency(nil), dependencies...)
 	for index := range definitions {
 		item := &definitions[index]
-		if !validResourceName(item.Component) || !validInitializerName(item.Name) || item.Policy.FailureThreshold == 0 || item.Policy.RecoveryThreshold == 0 || item.Policy.StaleAfter < 0 || item.Policy.StaleAfter > 365*24*time.Hour {
+		if !validResourceName(item.Component) || !validInitializerName(item.Name) || !validReadinessPolicy(item.Policy) {
 			return nil, ErrReadinessPlan
 		}
 		item.Component, item.Name = strings.Clone(item.Component), strings.Clone(item.Name)
@@ -128,7 +128,7 @@ func NewReadinessRegistry(dependencies []ReadinessDependency) (registry *Readine
 	r := &ReadinessRegistry{
 		mu:               new(sync.RWMutex),
 		id:               applicationSequence.Add(1),
-		entries:          make([]readinessEntry, len(definitions)),
+		entries:          make([]*readinessEntry, len(definitions)),
 		byName:           make(map[string]int, len(definitions)),
 		observationFault: new(nalog.EventGate),
 		lookupFault:      new(nalog.EventGate),
@@ -138,7 +138,7 @@ func NewReadinessRegistry(dependencies []ReadinessDependency) (registry *Readine
 			return nil, ErrReadinessPlan
 		}
 		r.byName[item.Name] = index
-		r.entries[index].definition = item
+		r.entries[index] = &readinessEntry{definition: item}
 	}
 	applicationLogger.Info("readiness plan prepared", "operation", "readiness_plan_complete", "registry_id", r.id, "dependencies", len(r.entries))
 	return r, nil
@@ -153,7 +153,9 @@ func (r *ReadinessRegistry) Contributor(name string) (ReadinessContributor, erro
 		observeReadinessPlan(ErrReadinessPlan)
 		return ReadinessContributor{}, ErrReadinessPlan
 	}
+	r.mu.RLock()
 	index, exists := r.byName[name]
+	r.mu.RUnlock()
 	if !exists {
 		observeReadinessCall(r, r.lookupFault, "readiness_lookup", ErrReadinessMissing)
 		return ReadinessContributor{}, ErrReadinessMissing
@@ -182,7 +184,7 @@ func (r *ReadinessRegistry) Snapshot() ReadinessSnapshot {
 		Entries:       make([]DependencySnapshot, 0, len(r.entries)),
 	}
 	for index := range r.entries {
-		entry := &r.entries[index]
+		entry := r.entries[index]
 		state, reason := entry.effectiveReadiness(now)
 		if state == DependencyUnknown || state == DependencyNotReady {
 			if entry.definition.Policy.AffectsReady {
@@ -202,6 +204,9 @@ func (r *ReadinessRegistry) Snapshot() ReadinessSnapshot {
 			Revision:     entry.revision,
 		})
 	}
+	sort.Slice(result.Entries, func(i, j int) bool {
+		return result.Entries[i].Name < result.Entries[j].Name
+	})
 	return result
 }
 

@@ -68,6 +68,16 @@ func NewServiceWithInitializers(components []Component, initializers []Initializ
 	if len(plan.entries) == 0 {
 		return NewService(components, tasks)
 	}
+	var readiness *ReadinessRegistry
+	for _, entry := range plan.entries {
+		if entry.spec.Kind == HostedInitializer {
+			readiness, err = NewReadinessRegistry(nil)
+			if err != nil {
+				return nil, nil, err
+			}
+			break
+		}
+	}
 	dependencies, err := initializerDependencies(components)
 	if err != nil {
 		return nil, nil, err
@@ -84,6 +94,11 @@ func NewServiceWithInitializers(components []Component, initializers []Initializ
 	application, supervisor, err = NewService(owned, tasks)
 	if err == nil {
 		plan.supervisor = supervisor
+		if readiness != nil {
+			// 私有目录在交付应用前绑定本代；仅当前Hosted阶段可增项，后续观察者没有扩展权限。
+			readiness.applicationID = application.id
+			application.initializerReadiness = readiness
+		}
 	}
 	return application, supervisor, err
 }

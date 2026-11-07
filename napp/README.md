@@ -256,7 +256,31 @@ napp.Initializer{
 
 全部构造与最终检查成功后，显式任务和Hosted任务同组等待应用Gate及任务组许可。正文收到独立的任务生命周期ctx，不沿用启动ctx。任务工厂和阶段回调必须等自身派生操作返回；期限不能截断阻塞调用或defer。Critical提前退出、Background结果、真实完成与日志责任沿TaskSupervisor规则。初始化提前失败时，尚未进入任务组件的暂存集合也会收回，并等终态输出结束后才释放初始化资源。
 
-任务只执行一次，不支持运行期新登记、替代执行或自动重启。Hosted任务可使用宿主预先构造并AttachReadiness的贡献者；当前接口不在初始化阶段增加readiness目录项。Scope继续禁止Provide新组件资源，任务工厂的资源不能脱离初始化器或组件的已有关闭责任。
+任务只执行一次，不支持运行期新登记、替代执行或自动重启。Hosted任务可使用宿主预先AttachReadiness的贡献者，或在初始化阶段登记同代就绪贡献项。Scope继续禁止Provide新组件资源，任务工厂的资源不能脱离初始化器或组件的已有关闭责任。
+
+
+## Hosted就绪贡献项
+
+Hosted的Before、Initialize、After可调用`RegisterInitializerReadiness(scope, name, policy)`，返回原`ReadinessContributor`，继续使用Observe和ObserveReadyUntil。条件工厂、OneShot、旧阶段Scope及停止后的请求全部拒绝。声明一经受理便以Unknown进入本代私有目录，先于日志生效；回调返回后封住阶段权限，已受理调用及日志完成前仍保留资源责任。
+
+名称采用1至128字节canonical规则，在全部Hosted项和宿主AttachReadiness目录中全局唯一，不自动添加前缀。两份目录合计最多256项，阈值、StaleAfter及单调期限沿原readiness规则。每项的Component固定为`initializer.`加初始化器名称，重复或超限不改变已有证据。策略冻结，不能在运行期添加目录项或重新绑定应用。
+
+```go
+contributor, err := napp.RegisterInitializerReadiness(scope, "cache-health", napp.ReadinessPolicy{
+    AffectsReady: true,
+    FailureThreshold: 2,
+    RecoveryThreshold: 1,
+})
+if err != nil {
+    return err
+}
+```
+
+scope来自当前Hosted回调。业务可将contributor交给同阶段暂存的监测任务。关键项Unknown阻止业务Admit，但监测任务仍经生命周期Gate激活，以便产生第一份健康证据；单项NotReady不会自动使应用Fail。非关键失败只使目录Degraded。注册失败时业务应返回错误以阻止启动；框架不会把被业务忽略的拒绝解释为成功登记。
+
+Application和ServiceRunner的`InitializerReadiness()`只返回Hosted目录的独立快照，按名称排序；Ready表示该目录的当前证据，不代表应用已开放。IsReady、Report.Ready和Admit同时检查外部及Hosted目录。Admit在应用绑定锁、Gate和两份目录读锁内使用同一单调时刻复验并执行短本地受理动作，动作不得I/O、阻塞或重入这些对象。普通快照仍只是读取时的观察，不能替代后续准入或外部副作用自己的权威复验。
+
+已有贡献者固定指向本代条目，不因后续登记、排序或另一应用的同名条目而改变。停止后更新旧贡献者也不能重新开放Gate。目录不创建探测、定时器或自动续租，监测任务和日志的真实退出继续由原任务组及资源owner承担。
 
 ## Batch 有限工作负载
 

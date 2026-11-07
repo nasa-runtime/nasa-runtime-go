@@ -151,8 +151,9 @@ type Application struct {
 	startFault       nalog.EventGate
 	historyFault     nalog.EventGate
 
-	readiness      *ReadinessRegistry
-	readinessFault nalog.EventGate
+	readiness            *ReadinessRegistry
+	initializerReadiness *ReadinessRegistry
+	readinessFault       nalog.EventGate
 }
 
 // New 业务作用：在任何资源 I/O 前检查组件重名、缺失依赖和依赖环并冻结顺序。
@@ -482,7 +483,7 @@ func (a *Application) Snapshot() Report {
 	defer a.mu.Unlock()
 	report := Report{
 		OwnerID:          a.id,
-		Ready:            a.gate.Ready() && (a.readiness == nil || a.readiness.readinessReady()),
+		Ready:            a.gate.Ready() && (a.readiness == nil || a.readiness.readinessReady()) && (a.initializerReadiness == nil || a.initializerReadiness.readinessReady()),
 		Closed:           a.closed,
 		Err:              a.failures.snapshot(),
 		Failures:         a.failures.total,

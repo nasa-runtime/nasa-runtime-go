@@ -58,3 +58,34 @@ func observeInitializerTaskFactory(ownerID uint64, index int, err error) {
 	}
 	applicationLogger.Log(context.Background(), level, "initializer task factory completed", "operation", "initializer_task_factory", "task_owner_id", ownerID, "task_id", index+1, "reason", reason)
 }
+
+var initializerReadinessFaults [5]nalog.EventGate
+
+// observeInitializerReadinessRegistration 业务作用：用固定类别限制就绪登记拒绝日志，不按名称或过期阶段建立历史索引。
+// 参数说明：
+// - err：登记结果，只裁决固定错误，不能读取用户错误正文。
+// 返回：阶段关闭或期限WARN，非法模式/声明ERROR，正常取消INFO；成功恢复此前固定类别。
+func observeInitializerReadinessRegistration(err error) {
+	if err != nil {
+		category, level := 0, slog.LevelError
+		switch err {
+		case ErrInitializerMode:
+			category = 1
+		case ErrInitializerStage:
+			category, level = 2, slog.LevelWarn
+		case context.Canceled:
+			category, level = 3, slog.LevelInfo
+		case context.DeadlineExceeded:
+			category, level = 4, slog.LevelWarn
+		}
+		if decision := initializerReadinessFaults[category].Failure(); decision.Emit {
+			applicationLogger.Log(context.Background(), level, "initializer readiness registration rejected", "operation", "initializer_readiness_reject", "category", category, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		return
+	}
+	for category := range initializerReadinessFaults {
+		if decision := initializerReadinessFaults[category].Recovery(); decision.Emit {
+			applicationLogger.Info("initializer readiness registration recovered", "operation", "initializer_readiness_recovered", "category", category, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+	}
+}

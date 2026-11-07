@@ -39,7 +39,7 @@ func (c ReadinessContributor) ObserveReadyUntil(deadline time.Time) error {
 // 返回：合法观测先发布状态后日志；日志异常不会撤销已生效的保护或伪造观察未发生。
 func (c ReadinessContributor) observeReadiness(state DependencyState, reason ReadinessReason, deadline time.Time) error {
 	r := c.registry
-	if r == nil || r.mu == nil || c.index < 0 || c.index >= len(r.entries) {
+	if r == nil || r.mu == nil || c.index < 0 {
 		observeReadinessPlan(ErrReadinessObservation)
 		return ErrReadinessObservation
 	}
@@ -48,7 +48,12 @@ func (c ReadinessContributor) observeReadiness(state DependencyState, reason Rea
 		return ErrReadinessObservation
 	}
 	r.mu.Lock()
-	entry := &r.entries[c.index]
+	if c.index >= len(r.entries) {
+		r.mu.Unlock()
+		observeReadinessPlan(ErrReadinessObservation)
+		return ErrReadinessObservation
+	}
+	entry := r.entries[c.index]
 	now := time.Now()
 	previousState, previousReason := entry.effectiveReadiness(now)
 	if !deadline.IsZero() && !deadline.After(now) {

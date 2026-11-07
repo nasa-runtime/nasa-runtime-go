@@ -73,6 +73,7 @@ type directory struct {
 
 // Scope 限制组件只能注册自己的资源并借用显式声明的直接依赖。
 type Scope struct {
+	initializer  *initializerStageAccess
 	mu           sync.Mutex
 	frozen       bool
 	name         string

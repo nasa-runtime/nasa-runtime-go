@@ -13,7 +13,9 @@ func (s *TaskSupervisor) stopServiceTasks() {
 	s.stopped = true
 	if !s.started {
 		for index := range s.results {
-			s.results[index].Outcome = TaskCanceled
+			if !s.results[index].FactoryFailed {
+				s.results[index].Outcome = TaskCanceled
+			}
 			s.results[index].Finished = true
 		}
 	}
@@ -63,7 +65,7 @@ func (s *TaskSupervisor) drainServiceTasks(ctx context.Context) error {
 	})
 }
 
-// Wait 业务作用：观察静态任务集合的真实完成和有界业务错误，不关闭应用资源或发出新的停止请求。
+// Wait 业务作用：观察启动前冻结的任务集合的真实完成和有界业务错误，不关闭应用资源或发出新的停止请求。
 // 参数说明：
 // - ctx：当前等待期限，取消不取消受管任务。
 // 返回：真实完成后返回最多256项任务错误及观察失败标记；尚未开始且未停止返回ErrNotReady，应用资源关闭仍观察Application。

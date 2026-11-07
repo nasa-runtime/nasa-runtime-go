@@ -13,6 +13,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 进程终止信号 | StartProcessSignals、SignalBroker | 先注册再启动应用；独立有界读取首个及重复信号，宿主决定停止与退出码，资源收尾后再Shutdown控制面并等待实际日志完成 |
 | Service静态任务 | NewService、TaskSupervisor | 明确Critical/Background角色；任务等待全局启动许可，关键提前退出保护应用，真实正文、defer及日志结束后才释放全部声明组件依赖 |
 | Service运行入口 | NewServiceRunner、Run、Wait、Shutdown | 单次组合资源、initializer与任务，独立监测父取消和启动期限；分别检查首次停止、退出码、RunFinished及ResourcesClosed，宿主管理信号和日志寿命 |
+| Hosted任务暂存 | HostedInitializer、StageInitializerTask | Service阶段独立登记权限；与显式任务共用256名额，全部屏障及组件Start后构造，Ready后同组运行；早期失败仍保留暂存集合终态责任 |
 | 初始化条件工厂与屏障 | NewServiceWithInitializers、NewBatchWithInitializers | 全部资源Prepare后选择条件实例，禁用依赖或环拒绝；启用项按稳定拓扑执行三轮，已交付实例和已进入直接项逆序Close后才释放资源 |
 | Batch有限工作负载 | NewBatch、Run、RequestStop、Wait、Shutdown | 准备资源后执行一次正文；独立控制面可无I/O请求停止，正文等待自身派生工作，真实defer及日志退出后再关闭依赖，业务首因与资源清理分别观察 |
 | 本地配置候选 | FileConfigSource、FileConfigReloader、FileConfigDriver、ConfigStore | 固定初始应用事实和准备器，使用真实Gate，StopAdmission后Drain，候选及旧资源真实释放后再关闭根与日志 |

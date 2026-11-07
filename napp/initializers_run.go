@@ -22,7 +22,7 @@ func (p *initializerPlan) prepareInitializers(ctx context.Context, scope *Scope)
 			entry := p.entries[index]
 			// 直接声明在首个回调之前取得回收责任，工厂实例在交付时已取得责任，错误或panic不能跳过该项的补偿。
 			entry.touched = true
-			if err := entry.runInitializerStage(ctx, scope, stage); err != nil {
+			if err := p.runInitializerCallback(ctx, scope, entry, stage); err != nil {
 				observeInitializerStage(p.ownerID, entry, entry.id, stage, err)
 				return err
 			}

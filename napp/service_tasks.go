@@ -16,6 +16,7 @@ var (
 	ErrCriticalTaskExit = errors.New("napp: critical task exited while running")
 	ErrManagedTaskPanic = errors.New("napp: managed task panicked")
 	ErrManagedTaskExit  = errors.New("napp: managed task exited abnormally")
+	ErrTaskFactoryPanic = errors.New("napp: managed task factory panicked")
 	ErrTaskObservation  = errors.New("napp: managed task observation failed")
 )
 
@@ -58,6 +59,7 @@ type ManagedTaskResult struct {
 	Finished          bool
 	CriticalFailure   bool
 	ObservationFailed bool
+	FactoryFailed     bool // 暂存工厂返回错误、nil正文或panic，正文尚未启动。
 	Err               error
 }
 
@@ -74,12 +76,13 @@ type TaskSupervisorState struct {
 	Tasks             []ManagedTaskResult
 }
 
-// TaskSupervisor 为静态Service任务保留真实正文、报告和终态日志责任；使用后不可复制。
+// TaskSupervisor 为显式和Hosted Service任务保留真实正文、报告和终态日志责任；使用后不可复制。
 type TaskSupervisor struct {
 	mu                *sync.Mutex
 	id                uint64
 	application       *Application
 	tasks             []ManagedTask
+	factories         []func(context.Context) (func(context.Context) error, error)
 	results           []ManagedTaskResult
 	ctx               context.Context
 	cancel            context.CancelFunc
@@ -138,14 +141,15 @@ func NewService(components []Component, tasks []ManagedTask) (application *Appli
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	owned := &TaskSupervisor{
-		mu:       new(sync.Mutex),
-		id:       applicationSequence.Add(1),
-		tasks:    frozen,
-		results:  results,
-		ctx:      ctx,
-		cancel:   cancel,
-		released: make(chan struct{}),
-		done:     make(chan struct{}),
+		mu:        new(sync.Mutex),
+		id:        applicationSequence.Add(1),
+		tasks:     frozen,
+		factories: make([]func(context.Context) (func(context.Context) error, error), len(tasks)),
+		results:   results,
+		ctx:       ctx,
+		cancel:    cancel,
+		released:  make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 	delivered := false
 	defer func() {

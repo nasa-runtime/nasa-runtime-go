@@ -6,10 +6,10 @@ import (
 	"log/slog"
 )
 
-// startServiceTasks 业务作用：一次登记全部静态任务责任，正文等待本组及应用的共同启动许可。
+// startServiceTasks 业务作用：在全部组件启动后构造Hosted正文并一次登记整组责任，正文等待本组及应用的共同启动许可。
 // 参数说明：
-// - ctx：所属应用的启动预算，仅检查准入，不作为任务永久生命周期。
-// 返回：有界启动登记成功；重复或已停止拒绝，启动观测由受管激活调用承担，不让日志异常逃逸到生命周期回调。
+// - ctx：所属应用的构造与准入预算，不作为任务永久生命周期。
+// 返回：有界启动登记成功；重复或已停止拒绝，工厂观测留在原启动栈，组激活观测由受管调用承担。
 func (s *TaskSupervisor) startServiceTasks(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -22,6 +22,15 @@ func (s *TaskSupervisor) startServiceTasks(ctx context.Context) error {
 	if s.started {
 		s.mu.Unlock()
 		return ErrStarted
+	}
+	s.mu.Unlock()
+	if err := s.constructInitializerTasks(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return ErrClosed
 	}
 	// 先预约全部正文及激活责任，再启动goroutine，快速退出不能使未启动的同组任务被遗漏。
 	s.started = true
@@ -66,7 +75,7 @@ func (s *TaskSupervisor) activateServiceTasks() {
 
 // runServiceTask 业务作用：让固定正文经过完整启动屏障和共享准入，持有责任直到其defer及报告真正结束。
 // 参数说明：
-// - index：构造时固定的有界任务位置，不接受动态业务身份。
+// - index：启动前固定的有界任务位置，不接受动态业务身份。
 // 返回：所有后台退出都进入统一结局，panic正文不保留，Goexit不能跳过责任归还。
 func (s *TaskSupervisor) runServiceTask(index int) {
 	normal := false

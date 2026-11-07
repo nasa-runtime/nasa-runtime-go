@@ -175,7 +175,7 @@ ShutdownTimeout从首次停止意图登记开始计时，原Run收尾使用同�
 
 ## 静态初始化屏障
 
-`NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，可使用显式条件工厂，不使用包init、动态注册或Hosted任务；常驻工作继续由NewService的显式任务列表管理。
+`NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，可使用显式条件工厂，不使用包init或运行期动态注册；Service的Hosted项可暂存受管任务。
 
 ```go
 initializers := []napp.Initializer{
@@ -226,6 +226,37 @@ napp.Initializer{
 条件选择或启用图失败时，已交付实例按工厂交付逆序Close；进入屏障之后则按启用拓扑逆序Close，包括已经交付但尚未进入Before的实例。直接声明项仍只在进入Before后取得Close责任。全部清理均沿原应用责任链，某项关闭失败保留当前和更早项及底层资源，后续观察可以重试，不能重新执行工厂。
 
 停止时，应用先等待真实任务和启动回调退出，再逆初始化顺序Close，最后关闭资源。某项关闭失败保留该项及更早项和资源依赖，可再次Shutdown或Batch.Wait；已成功关闭项不会重复执行，即使成功后的日志异常。等待超时仍沿原Application或Batch合同保留真实责任。该入口不自动补偿任意外部事务，也不根据名称自动建立连接或迁移数据库。
+
+
+## Hosted初始化器的受管任务
+
+`Initializer.Kind`零值`OneShotInitializer`只允许有限初始化。显式`HostedInitializer`仅允许Service；Batch在调用任何条件工厂或资源回调之前拒绝Hosted声明，即使工厂可能返回nil。未知Kind也拒绝。
+
+Hosted的Before、Initialize、After通过`StageInitializerTask(scope, task)`暂存`InitializerTask`。Factory阶段不能登记任务。每个阶段获得独立Scope登记权限，阶段回调返回后立即封口，早先保存的Scope不能借后续阶段继续登记。登记与应用停止共用Gate保护；已经受理的登记及其日志真实退出之前，当前阶段继续保留资源责任。
+
+```go
+napp.Initializer{
+    Name: "cache-monitor",
+    Kind: napp.HostedInitializer,
+    Initialize: func(ctx context.Context, scope *napp.Scope) error {
+        return napp.StageInitializerTask(scope, napp.InitializerTask{
+            Name: "cache-monitor-loop",
+            Role: napp.BackgroundTask,
+            Factory: func(startup context.Context) (func(context.Context) error, error) {
+                return monitorLoop, nil
+            },
+        })
+    },
+}
+```
+
+示例中的monitorLoop由业务提供。任务名沿现有ManagedTask的256字节规则，在所有显式任务和Hosted任务中全局唯一；不会自动添加初始化器前缀。两类任务合计最多256项，角色必须明确为CriticalTask或BackgroundTask。成功登记只取得名额，尚未调用工厂、创建任务goroutine或运行正文。
+
+全部初始化和其它组件Start成功后，原TaskSupervisor按登记顺序串行调用暂存工厂；已有显式任务排在前面。工厂收到原启动ctx，必须返回非nil正文，不能提前启动永久工作，取得的资源仍由所属initializer.Close负责。工厂错误、panic或启动期限耗尽都阻止整组任务运行；错误保留在对应结果的FactoryFailed和Err中，panic分类为ErrTaskFactoryPanic。Goexit不属于合法工厂行为；ServiceRunner仍保留真实栈退出后的收尾责任，独立Application生命周期回调继续禁止Goexit。
+
+全部构造与最终检查成功后，显式任务和Hosted任务同组等待应用Gate及任务组许可。正文收到独立的任务生命周期ctx，不沿用启动ctx。任务工厂和阶段回调必须等自身派生操作返回；期限不能截断阻塞调用或defer。Critical提前退出、Background结果、真实完成与日志责任沿TaskSupervisor规则。初始化提前失败时，尚未进入任务组件的暂存集合也会收回，并等终态输出结束后才释放初始化资源。
+
+任务只执行一次，不支持运行期新登记、替代执行或自动重启。Hosted任务可使用宿主预先构造并AttachReadiness的贡献者；当前接口不在初始化阶段增加readiness目录项。Scope继续禁止Provide新组件资源，任务工厂的资源不能脱离初始化器或组件的已有关闭责任。
 
 ## Batch 有限工作负载
 

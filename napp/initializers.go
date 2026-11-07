@@ -20,9 +20,10 @@ var (
 	ErrInitializerPanic = errors.New("napp: initializer panicked")
 )
 
-// Initializer 是有限的一次性三阶段初始化；所有回调须等待自身派生操作，不能登记常驻任务或使用Goexit。
+// Initializer 是有限的三阶段初始化；Hosted只能在Service回调内暂存受管任务，所有回调须等待自身派生操作且不能使用Goexit。
 type Initializer struct {
 	Name string
+	Kind InitializerKind
 	// Factory在资源准备后按Order、Name串行选择实例；与本项直接回调互斥，nil实例表示禁用。
 	Factory func(context.Context, *Scope) (*InitializerInstance, error)
 	// Order只裁决当前无前置依赖的节点，越小越先；零值为0，同优先级按Name排序。
@@ -45,15 +46,16 @@ type initializerEntry struct {
 
 // initializerPlan只由Application的串行启动和关闭过程访问，未退出的启动栈始终阻止关闭。
 type initializerPlan struct {
-	entries []*initializerEntry
-	ownerID uint64
+	entries    []*initializerEntry
+	ownerID    uint64
+	supervisor *TaskSupervisor
 }
 
 // NewServiceWithInitializers 业务作用：在全部显式组件准备后、任何组件Start和Service任务之前执行固定初始化屏障。
 // 参数说明：
 // - components：显式资源组件；非空初始化计划占一个内部组件名额，输入最多1023个。
 // - initializers：最多256项有限初始化，可选条件工厂先选择实例，启用项三轮共用按依赖、Order、Name确定的顺序。
-// - tasks：沿NewService合同冻结的静态Critical或Background任务。
+// - tasks：沿NewService合同冻结的静态Critical或Background任务，与Hosted暂存任务共享256项总量。
 // 返回：尚未启动的Application和任务观察器；任一初始化失败均保持业务关闭并回收已交付工厂实例、已进入的直接初始化及资源。
 func NewServiceWithInitializers(components []Component, initializers []Initializer, tasks []ManagedTask) (application *Application, supervisor *TaskSupervisor, err error) {
 	defer func() {
@@ -72,18 +74,24 @@ func NewServiceWithInitializers(components []Component, initializers []Initializ
 	}
 	owned := append([]Component(nil), components...)
 	owned = append(owned, Component{
-		Name:         initializerComponent,
-		Dependencies: dependencies,
-		Prepare:      plan.prepareInitializers,
-		Close:        plan.closeInitializers,
+		Name:          initializerComponent,
+		Dependencies:  dependencies,
+		Prepare:       plan.prepareInitializers,
+		StopAdmission: plan.stopInitializerTasks,
+		Drain:         plan.drainInitializerTasks,
+		Close:         plan.closeInitializers,
 	})
-	return NewService(owned, tasks)
+	application, supervisor, err = NewService(owned, tasks)
+	if err == nil {
+		plan.supervisor = supervisor
+	}
+	return application, supervisor, err
 }
 
 // NewBatchWithInitializers 业务作用：在全部资源准备后、有限Batch正文之前执行相同的三轮初始化屏障。
 // 参数说明：
 // - resources：显式Batch资源，非空初始化计划时最多1023个。
-// - initializers：冻结的一次性初始化及条件工厂，不包含Hosted任务或动态注册。
+// - initializers：冻结的一次性初始化及条件工厂，不允许Hosted声明或运行期动态注册。
 // - workload：资源及全部初始化成功后才执行的唯一有限正文。
 // - options：沿NewBatch的独立启动预算与首次停止起算的共享停机预算。
 // 返回：尚未运行的Batch；非法声明在任何回调前拒绝，条件选择后的缺失依赖或环在屏障前拒绝，运行结果与关闭责任沿Batch合同。
@@ -91,6 +99,15 @@ func NewBatchWithInitializers(resources []BatchResource, initializers []Initiali
 	defer func() {
 		observeInitializerPlan(err)
 	}()
+	if len(initializers) > MaxInitializers {
+		return nil, ErrInitializerPlan
+	}
+	for _, spec := range initializers {
+		// Batch不能拥有常驻任务，即使条件工厂最终禁用也不能改变声明的运行模式。
+		if spec.Kind == HostedInitializer {
+			return nil, ErrInitializerMode
+		}
+	}
 	plan, err := freezeInitializers(initializers)
 	if err != nil {
 		return nil, err
@@ -159,7 +176,7 @@ func freezeInitializers(initializers []Initializer) (plan *initializerPlan, err 
 			}
 			conditional = true
 		}
-		if !validInitializerName(spec.Name) || len(spec.Requires) > MaxInitializerRequires {
+		if (spec.Kind != OneShotInitializer && spec.Kind != HostedInitializer) || !validInitializerName(spec.Name) || len(spec.Requires) > MaxInitializerRequires {
 			return nil, ErrInitializerPlan
 		}
 		if _, exists := byName[spec.Name]; exists {

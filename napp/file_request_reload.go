@@ -21,17 +21,19 @@ type FileConfigRequestOptions struct {
 // 使用后不可复制；借入的文件根、source和provider必须覆盖实际Reload、Use及Close责任。
 // 只发布请求读取视图，不安装组件资源、不驱动原ConfigStore、不创建后台轮询。
 type FileConfigRequestReloader struct {
-	mu       *sync.Mutex
-	source   *FileConfigSource
-	resolver ConfigSecretResolver
-	options  FileConfigRequestOptions
-	requests *ConfigRequestStore
-	identity fileRequestIdentity
-	active   bool
-	stopped  bool
-	failed   bool
-	done     chan struct{}
-	cancel   context.CancelFunc
+	mu           *sync.Mutex
+	source       *FileConfigSource
+	resolver     ConfigSecretResolver
+	options      FileConfigRequestOptions
+	requests     *ConfigRequestStore
+	identity     fileRequestIdentity
+	active       bool
+	stopped      bool
+	failed       bool
+	done         chan struct{}
+	cancel       context.CancelFunc
+	driver       *FileConfigRequestDriver
+	driverFailed bool
 }
 
 type fileRequestIdentity struct {
@@ -41,10 +43,14 @@ type fileRequestIdentity struct {
 
 // FileConfigRequestState 描述来源重载责任和同代请求状态，不含路径、材料身份、摘要或配置正文。
 type FileConfigRequestState struct {
-	Requests  ConfigRequestState
-	Reloading bool
-	Stopped   bool
-	Failed    bool
+	Requests ConfigRequestState
+	// DriverID 在定时驱动初始化至终态日志完成期间保持非零，直接Reload此时拒绝为Busy。
+	DriverID uint64
+	// DriverFailed 保留最近驱动的异常终态；新的驱动成功取得借用权后重新观察。
+	DriverFailed bool
+	Reloading    bool
+	Stopped      bool
+	Failed       bool
 	// Closed 只表示准备调用退出且私有材料全部退役，Close还等待本次同步观测结束。
 	Closed bool
 }
@@ -150,19 +156,25 @@ func (r *FileConfigRequestReloader) Snapshot() FileConfigRequestState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	requests := r.requests.Snapshot()
+	var driverID uint64
+	if r.driver != nil {
+		driverID = r.driver.id
+	}
 	return FileConfigRequestState{
-		Requests:  requests,
-		Reloading: r.active,
-		Stopped:   r.stopped || requests.Stopped,
-		Failed:    r.failed || requests.Failed,
-		Closed:    r.stopped && !r.active && requests.Closed,
+		Requests:     requests,
+		DriverID:     driverID,
+		DriverFailed: r.driverFailed,
+		Reloading:    r.active,
+		Stopped:      r.stopped || requests.Stopped,
+		Failed:       r.failed || requests.Failed,
+		Closed:       r.stopped && !r.active && r.driver == nil && requests.Closed,
 	}
 }
 
-// Close 业务作用：停止来源重载和新请求，取消已受理来源预算，并等待实际准备、请求、材料及日志退出。
+// Close 业务作用：停止定时驱动、来源重载和新请求，取消来源预算，并等待实际驱动、准备、请求、材料及日志退出。
 // 参数说明：
 // - ctx：本次等待预算，超时不放弃准备者或最后请求的清理责任；不得在自身Use内无限等待。
-// 返回：所有实际责任结束才成功；保护状态保持固定失败，不关闭借入的文件根、来源或provider集合。
+// 返回：所有实际责任结束才成功；入口保护或最近驱动异常保持固定失败，不关闭借入的文件根、来源或provider集合。
 func (r *FileConfigRequestReloader) Close(ctx context.Context) (err error) {
 	normal := false
 	defer func() {
@@ -175,8 +187,11 @@ func (r *FileConfigRequestReloader) Close(ctx context.Context) (err error) {
 	r.mu.Lock()
 	// 同时撤销后续重载并取得当前真实调用的通知，不能让取消后的等待者启动替代读取。
 	r.stopped = true
-	done, cancel := r.done, r.cancel
+	done, cancel, driver := r.done, r.cancel, r.driver
 	r.mu.Unlock()
+	if driver != nil {
+		driver.StopAdmission()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -186,8 +201,16 @@ func (r *FileConfigRequestReloader) Close(ctx context.Context) (err error) {
 			return nil
 		})
 	}
-	if r.Snapshot().Failed {
+	if driver != nil {
+		driverErr := waitConfigRequestCompletion(ctx, driver.done, driver.fileRequestDriverResult)
+		err = errors.Join(err, driverErr)
+	}
+	state := r.Snapshot()
+	if state.Failed {
 		err = errors.Join(err, ErrConfigRequestsFailed)
+	}
+	if state.DriverFailed {
+		err = errors.Join(err, ErrConfigDriverExited)
 	}
 	normal = true
 	return errors.Join(err, closeErr)

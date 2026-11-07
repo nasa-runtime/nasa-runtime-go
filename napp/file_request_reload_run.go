@@ -10,6 +10,15 @@ import (
 // - ctx：本轮读取、材料准备和发布前预算；发布后用于等待旧代退役，超时不撤回已生效的新代。
 // 返回：报告独立的来源观察、版本与退役事实；同值不推进版本，旧代未退役或另一轮仍在执行时立即拒忙。
 func (r *FileConfigRequestReloader) Reload(ctx context.Context) (report FileConfigRequestReport, err error) {
+	return r.reloadOwnedFileRequests(ctx, nil)
+}
+
+// reloadOwnedFileRequests 业务作用：按唯一驱动身份受理完整材料重载，防止定时循环与手动调用并行争用来源。
+// 参数说明：
+// - ctx：本轮读取、准备、发布与退役等待预算。
+// - driver：持有本实例借用权的驱动；直接调用为nil。
+// 返回：沿Reload事实报告；借用权不匹配时在任何来源读取之前拒绝为Busy。
+func (r *FileConfigRequestReloader) reloadOwnedFileRequests(ctx context.Context, driver *FileConfigRequestDriver) (report FileConfigRequestReport, err error) {
 	entered, normal := false, false
 	defer func() {
 		observed := false
@@ -49,7 +58,7 @@ func (r *FileConfigRequestReloader) Reload(ctx context.Context) (report FileConf
 		normal = true
 		return report, ErrConfigReloadStopped
 	}
-	if r.active || state.Preparing || state.RetiringVersion != 0 {
+	if r.active || r.driver != driver || state.Preparing || state.RetiringVersion != 0 {
 		r.mu.Unlock()
 		normal = true
 		return report, ErrConfigReloadBusy

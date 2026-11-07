@@ -445,9 +445,31 @@ source、initial、resolver和记录函数由宿主提供。来源继续冻结�
 
 一次最多进行一轮完整读取。旧请求尚未退役时，下一轮Reload在来源和材料读取前立即返回ErrConfigReloadBusy。请求槽沿每代Bytes/Uses/Copies额度，最多保留当前与候选或旧代两份私有材料；解析阶段另外持有受resolver预算限制的临时材料及逐项摘要复制，不能把两代额度当作整个进程的RSS上限。比较基线只保留私有摘要，不额外长期保留旧材料正文，也不公开摘要。
 
-Close先停止后续重载与请求，取消正在进行的来源预算；实际provider、读取、清理和同步日志仍须真正退出。超时后，原准备调用及最后请求继续承担清理责任。Snapshot.Reloading包括准备、发布等待、临时清除和终态日志，Requests.Version取实际已发布代号。准备或发布异常永久保护入口，Close保留固定失败；正常校验拒绝或取消允许后续重试。不要在自身Use内无限等待Reload或Close。
+Close先停止后续重载、定时驱动与请求，取消正在进行的来源预算；实际provider、读取、清理和同步日志仍须真正退出。超时后，原准备调用及最后请求继续承担清理责任。Snapshot.Reloading包括准备、发布等待、临时清除和终态日志，Requests.Version取实际已发布代号；DriverID在驱动真实退出前保持非零，Closed也等待驱动。准备或发布异常永久保护入口，Close保留固定失败；正常校验拒绝或取消允许后续重试。不要在自身Use内无限等待Reload或Close。
 
-调用方负责触发Reload；此入口不创建轮询、文件监听或provider推送订阅。它复验配置文件证据，不声称多个外部材料来源组成原子事务，也不保证复验之后外部文件或远端值不会再次变化。文件根、来源和provider集合由宿主管理，必须在本入口真实排干后再关闭。原始候选字符串、请求交付的字节和普通配置副本仍由各自持有者负责。
+宿主可以手动触发Reload，或显式建立下面的定时驱动；构造重载入口本身不启动后台任务。它复验配置文件证据，不声称多个外部材料来源组成原子事务，也不保证复验之后外部文件或远端值不会再次变化。文件根、来源和provider集合由宿主管理，必须在本入口真实排干后再关闭。原始候选字符串、请求交付的字节和普通配置副本仍由各自持有者负责。
+
+### 请求材料的定时刷新
+
+`StartFileConfigRequestDriver(ctx, requests, options)`显式启动一个串行循环，定期调用上面的完整请求重载。它不依赖配置文件变化通知，所以文件或provider材料单独变化也会被重新读取。它不建立原生文件监听、文件观察器、provider订阅或待执行任务队列。
+
+```go
+driver, err := napp.StartFileConfigRequestDriver(ctx, requests, napp.FileConfigRequestDriverOptions{
+    Interval:      30 * time.Second,
+    ReloadTimeout: 15 * time.Second,
+})
+if err != nil {
+    return err
+}
+```
+
+requests为已准备首代的FileConfigRequestReloader。Interval默认30秒、最少10毫秒，ReloadTimeout默认30秒；两者由宿主固定，不从被刷新配置取得。首轮以及每轮读取、准备、发布等待和结果日志真正结束后，才等待完整Interval。慢调用不会积累错过的周期。单轮期限只作协作取消，不会在旧provider读取尚未返回时启动替代调用。
+
+驱动独占该入口的重载权，从初始化日志直到最终完成日志都保留借用。期间手动Reload和第二个驱动立即返回ErrConfigReloadBusy；业务Use继续读取当前代。旧代请求未退役时，完整重载本身拒忙，驱动等待下个间隔，不继续读取材料。普通文件、材料、校验或期限失败按固定间隔重试；版本或观察序号耗尽停止驱动。事件按固定类别限频，保留抑制数与恢复事实。
+
+`driver.StopAdmission()`无I/O地撤销新周期并取消正在进行的一轮；`Wait(ctx)`只观察真实退出；`Shutdown(ctx)`组合停止与等待。它们不关闭业务读取，正常退出并归还借用后可以手动Reload或重新建立驱动。父context取消也只请求驱动停止。`requests.Close(ctx)`则同时停止请求和驱动，并等待两者的真实责任及同步日志，再由宿主关闭来源根和provider集合。
+
+驱动Snapshot包含饱和Attempts、InFlight、最近正常返回的LastReload及LastAttemptOK。最近报告可能落后于发布槽；判断业务当前代使用requests.Snapshot().Requests.Version。后台panic或Goexit转成固定失败终态，原始正文不会进入日志；Wait返回ErrConfigDriverExited。驱动自身日志异常不会撤销当前只读材料资格，实际重载异常仍按入口合同保护。请求入口DriverFailed保留最近驱动异常，Close也返回该固定失败；新驱动取得独占借用权后重新记录其终态。等待超时不等于退出，借用权不会提前释放。
 
 ### 固定路径与目标状态
 

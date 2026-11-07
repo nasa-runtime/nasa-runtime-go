@@ -7,6 +7,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 能力 | 当前入口 | 宿主必须接线的责任 |
 | --- | --- | --- |
 | 资源目录 | Provide/Lookup、Handle.Use | Prepare 登记小接口，唯一 owner Close，直接依赖显式声明 |
+| Service静态任务 | NewService、TaskSupervisor | 明确Critical/Background角色；任务等待全局启动许可，关键提前退出保护应用，真实正文、defer及日志结束后才释放全部声明组件依赖 |
 | 本地配置候选 | FileConfigSource、FileConfigReloader、FileConfigDriver、ConfigStore | 固定初始应用事实和准备器，使用真实Gate，StopAdmission后Drain，候选及旧资源真实释放后再关闭根与日志 |
 | 同代材料请求 | ConfigViewOwner、ConfigRequestStore | 显式固定已准备视图，Use内读取；受管发布槽最多保留两代，Close等真实请求、候选及日志，原输入材料由宿主独立管理 |
 | 文件材料请求重载 | FileConfigRequestReloader、FileConfigRequestDriver | 固定来源与材料权限，手动Reload或显式串行定时驱动；配置或材料内容变化后原子换代，Close等真实驱动、准备与读者，再关闭借入的根和provider |

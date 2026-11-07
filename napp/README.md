@@ -23,6 +23,51 @@
 
 关键后台任务使用 `Application.Fail(err)` 撤销业务资格并触发收尾；它不等待自身退出，避免报告失败的任务等待自己。普通下游业务失败不应直接等同于应用关键 owner 失效。
 
+## Service 静态任务监督
+
+`NewService(components, tasks)`返回原有Application和TaskSupervisor，在组件计划中加入依赖全部输入组件的固定任务owner。应用仍使用Start和Shutdown；任务观察器只提供Snapshot与Wait，不取得资源关闭权。组件最多1024个，输入依赖边合计最多16384，任务最多`MaxManagedTasks = 256`。组件及任务名称沿256字节资源身份规则，任务名在本集合内唯一；`napp.service.tasks`是保留的内部组件名称。计划在任何资源回调之前完整校验并复制，任务必须明确角色及非nil正文。
+
+```go
+app, supervision, err := napp.NewService(components, []napp.ManagedTask{
+    {
+        Name: "orders",
+        Role: napp.CriticalTask,
+        Run:  runOrders,
+    },
+    {
+        Name: "warmup",
+        Role: napp.BackgroundTask,
+        Run:  warmCache,
+    },
+})
+if err != nil {
+    return err
+}
+if err := app.Start(startupContext); err != nil {
+    return err
+}
+state := supervision.Snapshot()
+```
+
+components、两个`func(context.Context) error`正文和startupContext由宿主提供；state是有限的任务观察。正文可以使用显式组件在Prepare中取得并保留的业务句柄。任务owner自动依赖全部输入组件，因此任务真实退出之前不会关闭这些依赖。
+
+Start只登记固定数量的执行责任，不把启动context作为任务永久预算。一次最多建立256个任务goroutine及一个激活调用；正文同时等待组启动观测和全应用Activation，再通过共享Gate与组停止状态复核准入。启动成功不保证常驻任务未来不会退出；Activating还可反映正在输出的组启动观测。任一组件启动失败时，任务正文不会取得业务资格，已经登记的责任仍须真实排干。
+
+| 角色 | 应用运行期间退出 | 应用已经停止之后退出 |
+| --- | --- | --- |
+| CriticalTask | 正常返回、错误、panic或Goexit均表示常驻职责提前结束；先停止同组新正文并撤销共享准入，再登记Application.Fail及持续收尾 | 保留实际结局，不重复触发关键失败；直接返回context.Canceled记为正常取消 |
+| BackgroundTask | 正常返回只记录完成；错误、panic或Goexit记录失败结果，应用继续运行 | 保留实际结局；直接返回context.Canceled记为正常取消 |
+
+关键退出的错误包含ErrCriticalTaskExit；panic和Goexit分别使用固定ErrManagedTaskPanic及ErrManagedTaskExit，不保留panic正文。普通业务错误仍由结果Err交付宿主，默认日志只包含本地task_owner_id、task_id、角色、固定结局和关键性，不输出任务名或错误正文。任务执行失败以ERROR记录，记录级别本身不等于应用已失败。
+
+停止首先取消任务预算。正文必须等待自己派生的子操作，goroutine没有强制终止承诺；真实Run、defer、关键故障通知及终态日志结束之前，Remaining不会减少，依赖Drain不会通过。Application.Fail自身的观测异常也会继续登记应用收尾，不能因日志异常漏掉关闭责任。后台任务的结果日志异常记录ObservationFailed，不把可降级任务提升为应用主失败。
+
+Snapshot的Tasks是最多256项的独立结果列表，Outcome表示正文结局，Finished表示该任务的报告责任也已结束。TaskSupervisor.Closed只表示全部任务、组激活及终态日志完成；应用资源是否关闭仍看Application.Snapshot。集合只保留每个任务的一份原错误引用，不限制业务闭包或单个错误对象自身的内存。
+
+`supervision.Wait(ctx)`不发出停止请求。它等待真实集合结束，然后返回任务业务错误及可选ErrTaskObservation；取消等待可再次观察。尚未启动且未收到组停止时返回ErrNotReady。Background任务失败可以使该Wait返回错误，同时Application仍处于可用状态；应用内部Drain只依据真实退出证明，关键主失败由Application单独保留。关闭整个Service使用`app.Shutdown(ctx)`，不能在任务正文内无限等待自身所属集合或应用排干。
+
+这是启动前固定的任务集合，不提供动态注册、重启策略、进程信号接管或外部goroutine追踪。原Component生命周期回调的Goexit限制仍然适用；任务Run是另外受监督的执行边界。未进入Prepare便关闭的应用没有启动该任务owner，此时使用应用关闭报告，不把未启动集合当成已运行的监督器。
+
 ## 生命周期日志
 
 应用通过统一 nalog 入口记录关键阶段，宿主应先配置日志，并在应用收尾之后关闭日志资源。每个 Application 的 `Report.OwnerID` 是进程内实例身份；日志带 `component=napp`、`owner_id`、稳定 `operation` 和组件 `source`，同名组件的新实例不会混为同一 owner。

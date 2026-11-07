@@ -13,7 +13,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | Service静态任务 | NewService、TaskSupervisor | 明确Critical/Background角色；任务等待全局启动许可，关键提前退出保护应用，真实正文、defer及日志结束后才释放全部声明组件依赖 |
 | Service运行入口 | NewServiceRunner、Run、Wait、Shutdown | 单次组合资源、initializer与任务，独立监测父取消和启动期限；分别检查首次停止、退出码、RunFinished及ResourcesClosed，宿主管理信号和日志寿命 |
 | 静态初始化屏障 | NewServiceWithInitializers、NewBatchWithInitializers | 全部资源Prepare后按稳定依赖顺序执行Before/Initialize/After三轮；任何失败阻止业务，已进入项逆序Close后才释放资源 |
-| Batch有限工作负载 | NewBatch、Run、Wait、Shutdown | 准备资源后执行一次正文；正文等待自身派生工作，真实defer及日志退出后再关闭依赖，业务首因与资源清理分别观察 |
+| Batch有限工作负载 | NewBatch、Run、RequestStop、Wait、Shutdown | 准备资源后执行一次正文；独立控制面可无I/O请求停止，正文等待自身派生工作，真实defer及日志退出后再关闭依赖，业务首因与资源清理分别观察 |
 | 本地配置候选 | FileConfigSource、FileConfigReloader、FileConfigDriver、ConfigStore | 固定初始应用事实和准备器，使用真实Gate，StopAdmission后Drain，候选及旧资源真实释放后再关闭根与日志 |
 | 同代材料请求 | ConfigViewOwner、ConfigRequestStore | 显式固定已准备视图，Use内读取；受管发布槽最多保留两代，Close等真实请求、候选及日志，原输入材料由宿主独立管理 |
 | 文件材料请求重载 | FileConfigRequestReloader、FileConfigRequestDriver | 固定来源与材料权限，手动Reload或显式串行定时驱动；配置或材料内容变化后原子换代，Close等真实驱动、准备与读者，再关闭借入的根和provider |

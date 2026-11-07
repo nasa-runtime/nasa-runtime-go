@@ -221,7 +221,11 @@ report, err := batch.Run(ctx)
 
 Run同步承担实际准备、正文、defer及日志，不因ctx到期提前返回。启动默认30秒、最大365天，启动预算结束不取消正文；正文另沿调用者ctx协作取消。调用者取消ctx只通知业务，显式Shutdown还撤销共享准入并取消正文。正文进入前复验取消和门禁，实际退出后先停止准入，再输出终态，最后允许依赖排干。Go panic转固定首因；正文调用Goexit时仍执行收尾并允许其它调用者Wait，但Run无法返回该goroutine。资源生命周期回调沿原合同，不得使用Goexit。
 
-ShutdownTimeout默认30秒、最大365天，只限制Run的收尾观察；真实关闭继续由原Application承担。`Wait(ctx)`等待原Run及其终态日志，再观察或重试未关闭资源，不请求正文取消；尚未Run且未Shutdown返回ErrNotReady。`Shutdown(ctx)`停止并等待同一责任，在Run前调用会永久撤销运行资格。不得在正文或资源回调中无限等待自身Batch完成。
+ShutdownTimeout默认30秒、最大365天，只限制Run的收尾观察；真实关闭继续由原Application承担。`Wait(ctx)`等待原Run及其终态日志，再观察或重试未关闭资源，不请求正文取消；尚未Run且未请求停止返回ErrNotReady。`Shutdown(ctx)`停止并等待同一责任，在Run前调用会永久撤销运行资格。不得在正文或资源回调中无限等待自身Batch完成。
+
+`RequestStop()`无I/O撤销正文资格，先关闭应用Gate并登记后台收尾，再请求正文协作取消。它不等待启动回调、正文、defer、日志或Close，适合由独立信号接收者调用；重复信号仍可由同一控制面继续观察。正文和同步输出实际结束之前，workDone不会放行依赖关闭。已经形成BatchCompleted的业务成功不会被后续停止请求改写；正在运行的正文仍按实际返回值决定结局。
+
+在Run之前调用RequestStop会永久占用运行资格并记录BatchStopped及ErrClosed，后续Run返回ErrStarted。此时WorkFinished与RunFinished只表示没有已受理的正文或运行栈，未进入Prepare的资源不执行Close；ResourcesClosed仍须等待应用控制输出及实际收尾。已经受理Run后才停止时，原执行及其日志仍按正常责任边界结束。RequestStop不注册操作系统监听，也不决定宿主是否强退。
 
 BatchReport分别报告Outcome、PrimaryErr、ExitCode，以及LifecycleErr、Pending、ResourcesClosed。正常正文完成的ExitCode始终为0，即使随后关闭失败；其它终态为1，尚未终止为-1。Run和Wait的error仍包含业务、观察、生命周期及本次等待错误，宿主必须另查ResourcesClosed决定资源是否已退出。WorkFinished晚于正文及终态日志，RunFinished晚于本次收尾观察及最终日志，两者都不能代替ResourcesClosed。生命周期历史包括启动与关闭失败，后续成功关闭不清除历史。普通失败不自动重跑正文，也没有进程信号管理、自动组件安装或动态任务入口。
 

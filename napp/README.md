@@ -134,6 +134,35 @@ Snapshot的Tasks是最多256项的独立结果列表，Outcome表示正文结局
 
 这是启动前固定的任务集合，不提供动态注册、重启策略、进程信号接管或外部goroutine追踪。原Component生命周期回调的Goexit限制仍然适用；任务Run是另外受监督的执行边界。未进入Prepare便关闭的应用没有启动该任务owner，此时使用应用关闭报告，不把未启动集合当成已运行的监督器。
 
+## Service运行入口
+
+`NewServiceRunner(components, initializers, tasks, options)`在一个owner内组合显式资源、静态初始化屏障和受管任务。资源、依赖、initializer与任务容量沿前述工厂边界；它独占应用的单次启动和收尾，不向调用者暴露另一个Application启动入口。`Gate()`用于显式调度接线，`AttachReadiness(registry)`在Run之前绑定依赖，普通业务使用`Admit(accept)`，`TaskState()`返回有限任务结果。
+
+```go
+runner, err := napp.NewServiceRunner(components, initializers, tasks, napp.ServiceOptions{
+    StartupTimeout:  30 * time.Second,
+    ShutdownTimeout: 30 * time.Second,
+})
+if err != nil {
+    return err
+}
+report, err := runner.Run(lifetimeContext)
+```
+
+components、initializers、tasks和lifetimeContext由宿主提供。Run在调用栈中执行资源准备和启动，所有任务按原Service规则等待全局许可。没有任务或全部Background任务已经完成时，服务仍等待停止；运行期Critical退出沿Application.Fail保护应用。Run只受理一次，并发或后续调用返回ErrStarted。
+
+ServiceOptions两个预算均默认30秒，允许正值最大365天。启动前建立一个独立控制任务，监测服务寿命取消、启动期限与应用首次停止。启动期限覆盖资源启动及其同步输出，即使最终准入开放日志堵塞，也会先关闭Gate并登记StopStartupFailure；实际启动回调和defer仍占有屏障，资源不能提前释放。启动栈已经返回后不再应用该期限，Prepare/Start阶段context不会成为任务的永久寿命。
+
+Run的ctx取消表示宿主请求正常停止，RequestStop也无I/O地提出相同请求。Shutdown在已运行时先请求停止再观察；在Run之前调用会永久占用运行资格、保持零资源启动并完成收尾。仅先调用RequestStop仍允许后来的一次Run观察已停止实例，但不执行资源回调。Wait不取消服务，Run与Shutdown均未受理时返回ErrNotReady。
+
+首次停止原因按原Application规则保留。ServiceReport.StopReason及PrimaryErr表示业务首因：尚未停止的ExitCode为-1，StopRequested为0，启动或关键失败为1。LifecycleErr、Pending和ResourcesClosed独立报告资源情况；正常停止后关闭失败仍为0，但Run/Wait的error仍包含次要错误。停止引起的迟到启动取消也可能进入LifecycleErr，不能只凭返回error改写原退出码。
+
+ShutdownTimeout从真实启动栈退出后的收尾观察开始计时；它不截断启动回调、任务、控制日志或Close。原Run只观察首次停止尝试，不自动重试已失败的Close。RunFinished晚于固定控制任务、当次资源观察和最终日志；它与Started均不能代替ResourcesClosed。未关闭资源保留在原owner，后续Wait或Shutdown可使用新的观察预算重试，已经释放的资源不会再次Close。
+
+控制日志或启动栈异常使用固定ErrServicePanic、ErrServiceExit或ErrServiceObservation，不保留panic正文；异常仍先保护再登记清理，不能把主动清理取消误记为正常首因。Goexit无法返回原调用者，独立Wait仍可观察原RunFinished和资源状态。Component生命周期回调仍必须正常返回，不能以这些异常收尾措施替代其合同。
+
+此入口不自动注册进程信号、不调用os.Exit、不动态登记任务或实现重启策略。宿主可先StartProcessSignals，再由独立接收者在首个信号时调用runner.RequestStop；信号控制面保持到实际资源收尾结束，重复信号和进程退出策略仍由宿主决定。日志系统也由宿主初始化，并在所有运行器输出实际结束后关闭。
+
 ## 静态初始化屏障
 
 `NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，不使用包init、动态注册、条件工厂或Hosted任务；常驻工作继续由NewService的显式任务列表管理。

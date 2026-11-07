@@ -1,0 +1,191 @@
+package napp
+
+import (
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+)
+
+var (
+	ErrServicePlan        = errors.New("napp: invalid service runner plan")
+	ErrServicePanic       = errors.New("napp: service control panicked")
+	ErrServiceExit        = errors.New("napp: service control exited abnormally")
+	ErrServiceObservation = errors.New("napp: service observation failed")
+	ErrServicePending     = errors.New("napp: service resources remain pending")
+)
+
+// ServiceOptions 的零值使用30秒启动预算与30秒收尾观察预算，最大均为365天。
+// 启动期限撤销业务资格，但仍保留真实启动回调、任务和日志责任。
+type ServiceOptions struct {
+	StartupTimeout  time.Duration
+	ShutdownTimeout time.Duration
+}
+
+// ServiceReport 分开保留首次停止、退出码和实际收尾；正常停止的退出码不被次要清理错误覆盖。
+type ServiceReport struct {
+	OwnerID           uint64
+	Ready             bool
+	Started           bool
+	RunFinished       bool
+	ObservationFailed bool
+	ResourcesClosed   bool
+	StopReason        StopReason
+	ExitCode          int
+	PrimaryErr        error
+	LifecycleErr      error
+	Pending           []string
+}
+
+// ServiceRunner 独占静态应用的单次运行和一个停止控制任务；使用后不可复制，不自动接管进程信号。
+type ServiceRunner struct {
+	mu                *sync.Mutex
+	application       *Application
+	supervisor        *TaskSupervisor
+	options           ServiceOptions
+	claimed           bool
+	started           bool
+	startupReturned   bool
+	runFinished       bool
+	observationFailed bool
+	startupDone       chan struct{}
+	controlDone       chan struct{}
+	runDone           chan struct{}
+}
+
+// NewServiceRunner 业务作用：冻结资源、三轮初始化和常驻任务计划，为单次Service运行统一持有启动与收尾责任。
+// 参数说明：
+// - components：显式组件，沿NewService的1024个输入及16384条依赖边边界。
+// - initializers：最多256个静态初始化项，非空时占用一个组件名额。
+// - tasks：最多256个明确角色的受管任务，正文必须等待自身派生工作。
+// - options：独立启动和收尾观察预算，零值采用默认值。
+// 返回：尚未执行回调的运行器；非法计划拒绝，不监听系统信号或初始化全局日志。
+func NewServiceRunner(components []Component, initializers []Initializer, tasks []ManagedTask, options ServiceOptions) (runner *ServiceRunner, err error) {
+	var owned *TaskSupervisor
+	defer func() {
+		observed := false
+		defer func() {
+			if (!observed || err != nil) && owned != nil {
+				owned.cancel()
+			}
+		}()
+		observeServiceCall(0, err)
+		observed = true
+	}()
+	if options.StartupTimeout < 0 || options.ShutdownTimeout < 0 || options.StartupTimeout > 365*24*time.Hour || options.ShutdownTimeout > 365*24*time.Hour {
+		return nil, ErrServicePlan
+	}
+	if options.StartupTimeout == 0 {
+		options.StartupTimeout = 30 * time.Second
+	}
+	if options.ShutdownTimeout == 0 {
+		options.ShutdownTimeout = 30 * time.Second
+	}
+	a, supervisor, err := NewServiceWithInitializers(components, initializers, tasks)
+	if err != nil {
+		return nil, err
+	}
+	owned = supervisor
+	return &ServiceRunner{
+		mu:          new(sync.Mutex),
+		application: a,
+		supervisor:  supervisor,
+		options:     options,
+		startupDone: make(chan struct{}),
+		controlDone: make(chan struct{}),
+		runDone:     make(chan struct{}),
+	}, nil
+}
+
+// Snapshot 业务作用：观察原运行的首次停止及真实完成，避免将退出码或等待期限当成依赖已关闭。
+// 参数说明: 无。
+// 返回：独立状态和待关闭名称副本；尚未停止为-1，显式停止为0，启动或关键失败为1。
+func (r *ServiceRunner) Snapshot() ServiceReport {
+	if r == nil || r.application == nil {
+		return ServiceReport{ExitCode: -1}
+	}
+	r.mu.Lock()
+	report := ServiceReport{
+		Started:           r.started,
+		RunFinished:       r.runFinished,
+		ObservationFailed: r.observationFailed,
+		ExitCode:          -1,
+	}
+	r.mu.Unlock()
+	state := r.application.Snapshot()
+	report.OwnerID, report.Ready = state.OwnerID, state.Ready
+	report.ResourcesClosed, report.Pending = state.Closed, state.Pending
+	report.StopReason, report.PrimaryErr, report.LifecycleErr = state.StopReason, state.StopErr, state.Err
+	if state.StopReason != StopNone {
+		report.ExitCode = 1
+		if state.StopReason == StopRequested {
+			report.ExitCode = 0
+		}
+	}
+	return report
+}
+
+// Gate 业务作用：为显式资源和调度适配提供同一生命周期准入，不暴露应用启动或资源关闭权。
+// 参数说明: 无。
+// 返回：共享Gate；动态健康业务应使用Admit，零值返回nil。
+func (r *ServiceRunner) Gate() *Gate {
+	if r == nil || r.application == nil {
+		return nil
+	}
+	return r.application.Gate()
+}
+
+// Admit 业务作用：将短本地业务受理与生命周期和已绑定依赖证据复验线性化。
+// 参数说明：
+// - accept：非阻塞受理动作，不得I/O或重入运行器、Gate及readiness目录。
+// 返回：沿Application.Admit的就绪或关闭结果，不授予后续外部副作用永久资格。
+func (r *ServiceRunner) Admit(accept func() error) error {
+	if r == nil || r.application == nil {
+		observeServiceCall(1, ErrServicePlan)
+		return ErrServicePlan
+	}
+	return r.application.Admit(accept)
+}
+
+// AttachReadiness 业务作用：在启动之前将固定依赖目录绑定到本次Service实例。
+// 参数说明：
+// - registry：只属于本应用的目录，监测通过受管任务发布证据。
+// 返回：沿Application.AttachReadiness的绑定结果；调用者须在Run前完成接线。
+func (r *ServiceRunner) AttachReadiness(registry *ReadinessRegistry) error {
+	if r == nil || r.application == nil {
+		observeServiceCall(0, ErrServicePlan)
+		return ErrServicePlan
+	}
+	return r.application.AttachReadiness(registry)
+}
+
+// TaskState 业务作用：观察固定常驻任务的实际结局，不将任务组完成等同于应用资源退出。
+// 参数说明: 无。
+// 返回：任务列表与错误的独立观察；未启动的任务保持Pending。
+func (r *ServiceRunner) TaskState() TaskSupervisorState {
+	if r == nil || r.supervisor == nil {
+		return TaskSupervisorState{}
+	}
+	return r.supervisor.Snapshot()
+}
+
+// String 业务作用：阻止格式化展开任务闭包及应用内部错误引用。
+// 参数说明: 无。
+// 返回：固定安全摘要。
+func (r ServiceRunner) String() string {
+	return "napp.ServiceRunner"
+}
+
+// GoString 业务作用：阻止详细格式化暴露控制通道与任务内容。
+// 参数说明: 无。
+// 返回：固定安全摘要。
+func (r ServiceRunner) GoString() string {
+	return r.String()
+}
+
+// LogValue 业务作用：阻止结构化日志递归读取运行器资源和错误。
+// 参数说明: 无。
+// 返回：固定安全字符串。
+func (r ServiceRunner) LogValue() slog.Value {
+	return slog.StringValue(r.String())
+}

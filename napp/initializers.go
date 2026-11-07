@@ -3,6 +3,7 @@ package napp
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 
 	"nasa/nalog"
@@ -22,6 +23,8 @@ var (
 // Initializer 是有限的一次性三阶段初始化；所有回调须等待自身派生操作，不能登记常驻任务或使用Goexit。
 type Initializer struct {
 	Name string
+	// Factory在资源准备后按Order、Name串行选择实例；与本项直接回调互斥，nil实例表示禁用。
+	Factory func(context.Context, *Scope) (*InitializerInstance, error)
 	// Order只裁决当前无前置依赖的节点，越小越先；零值为0，同优先级按Name排序。
 	Order      int32
 	Requires   []string
@@ -36,21 +39,22 @@ type initializerEntry struct {
 	spec     Initializer
 	touched  bool
 	released bool
-	faults   [4]nalog.EventGate
+	id       int
+	faults   [5]nalog.EventGate
 }
 
 // initializerPlan只由Application的串行启动和关闭过程访问，未退出的启动栈始终阻止关闭。
 type initializerPlan struct {
-	entries []initializerEntry
+	entries []*initializerEntry
 	ownerID uint64
 }
 
 // NewServiceWithInitializers 业务作用：在全部显式组件准备后、任何组件Start和Service任务之前执行固定初始化屏障。
 // 参数说明：
 // - components：显式资源组件；非空初始化计划占一个内部组件名额，输入最多1023个。
-// - initializers：最多256项有限初始化，三轮共用按依赖、Order、Name确定的顺序。
+// - initializers：最多256项有限初始化，可选条件工厂先选择实例，启用项三轮共用按依赖、Order、Name确定的顺序。
 // - tasks：沿NewService合同冻结的静态Critical或Background任务。
-// 返回：尚未启动的Application和任务观察器；任一初始化失败均保持业务关闭并回收已进入的初始化及资源。
+// 返回：尚未启动的Application和任务观察器；任一初始化失败均保持业务关闭并回收已交付工厂实例、已进入的直接初始化及资源。
 func NewServiceWithInitializers(components []Component, initializers []Initializer, tasks []ManagedTask) (application *Application, supervisor *TaskSupervisor, err error) {
 	defer func() {
 		observeInitializerPlan(err)
@@ -79,10 +83,10 @@ func NewServiceWithInitializers(components []Component, initializers []Initializ
 // NewBatchWithInitializers 业务作用：在全部资源准备后、有限Batch正文之前执行相同的三轮初始化屏障。
 // 参数说明：
 // - resources：显式Batch资源，非空初始化计划时最多1023个。
-// - initializers：固定的一次性初始化，不包含Hosted任务工厂、动态注册或条件启用。
+// - initializers：冻结的一次性初始化及条件工厂，不包含Hosted任务或动态注册。
 // - workload：资源及全部初始化成功后才执行的唯一有限正文。
 // - options：沿NewBatch的独立启动预算与首次停止起算的共享停机预算。
-// 返回：尚未运行的Batch；非法静态计划在任何回调前拒绝，运行结果与关闭责任沿Batch合同。
+// 返回：尚未运行的Batch；非法声明在任何回调前拒绝，条件选择后的缺失依赖或环在屏障前拒绝，运行结果与关闭责任沿Batch合同。
 func NewBatchWithInitializers(resources []BatchResource, initializers []Initializer, workload func(context.Context, *Scope) error, options BatchOptions) (batch *Batch, err error) {
 	defer func() {
 		observeInitializerPlan(err)
@@ -136,17 +140,25 @@ func initializerDependencies(components []Component) ([]string, error) {
 	return dependencies, nil
 }
 
-// freezeInitializers 业务作用：在资源I/O前冻结有界初始化身份、回调和稳定拓扑顺序，保证三轮屏障使用同一计划。
+// freezeInitializers 业务作用：在资源I/O前冻结有界初始化身份和回调，固定声明顺序并检查能够提前判定的依赖约束。
 // 参数说明：
-// - initializers：全部显式启用的初始化，名称为1至128字节小写ASCII、数字、下划线、连字符或点。
-// 返回：独立计划；重复、缺失、自依赖、依赖环及超限统一拒绝，不调用业务闭包。
+// - initializers：全部声明的初始化和条件工厂，名称为1至128字节小写ASCII、数字、下划线、连字符或点。
+// 返回：独立计划；重复、未声明依赖、自依赖及超限统一拒绝；无工厂时同时检查环，有工厂时在启用集合确定后检查环，不调用业务闭包。
 func freezeInitializers(initializers []Initializer) (plan *initializerPlan, err error) {
 	if len(initializers) > MaxInitializers {
 		return nil, ErrInitializerPlan
 	}
 	frozen := make([]Initializer, len(initializers))
+	conditional := false
 	byName := make(map[string]int, len(initializers))
 	for index, spec := range initializers {
+		if spec.Factory != nil {
+			// 单一实例只能有一个最终关闭owner，禁止同时配置直接回调与工厂交付回调。
+			if spec.Before != nil || spec.Initialize != nil || spec.After != nil || spec.Close != nil {
+				return nil, ErrInitializerPlan
+			}
+			conditional = true
+		}
 		if !validInitializerName(spec.Name) || len(spec.Requires) > MaxInitializerRequires {
 			return nil, ErrInitializerPlan
 		}
@@ -173,35 +185,29 @@ func freezeInitializers(initializers []Initializer) (plan *initializerPlan, err 
 			}
 		}
 	}
-	ordered := make([]initializerEntry, 0, len(frozen))
-	completed := make(map[string]bool, len(frozen))
-	for len(ordered) != len(frozen) {
-		chosen := -1
-		for index, spec := range frozen {
-			if completed[spec.Name] {
-				continue
-			}
-			ready := true
-			for _, dependency := range spec.Requires {
-				if !completed[dependency] {
-					ready = false
-					break
-				}
-			}
-			if ready && (chosen == -1 || spec.Order < frozen[chosen].Order || spec.Order == frozen[chosen].Order && spec.Name < frozen[chosen].Name) {
-				chosen = index
-			}
+	sort.Slice(frozen, func(i, j int) bool {
+		return frozen[i].Order < frozen[j].Order || frozen[i].Order == frozen[j].Order && frozen[i].Name < frozen[j].Name
+	})
+	entries := make([]*initializerEntry, len(frozen))
+	for index, spec := range frozen {
+		entries[index] = &initializerEntry{
+			spec: spec,
+			id:   index,
 		}
-		if chosen == -1 {
-			return nil, ErrInitializerPlan
-		}
-		completed[frozen[chosen].Name] = true
-		ordered = append(ordered, initializerEntry{spec: frozen[chosen]})
 	}
-	return &initializerPlan{entries: ordered}, nil
+	if !conditional {
+		entries, err = orderInitializers(entries)
+		if err != nil {
+			return nil, err
+		}
+		for index, entry := range entries {
+			entry.id = index
+		}
+	}
+	return &initializerPlan{entries: entries}, nil
 }
 
-// validInitializerName 业务作用：限制静态初始化身份的大小和字符集合，避免不受限名称进入依赖计划。
+// validInitializerName 业务作用：限制初始化身份的大小和字符集合，避免不受限名称进入依赖计划。
 // 参数说明：
 // - name：不可自动改写的初始化名称。
 // 返回：仅1至128字节小写ASCII、数字、下划线、连字符和点合法。

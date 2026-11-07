@@ -175,7 +175,7 @@ ShutdownTimeout从首次停止意图登记开始计时，原Run收尾使用同�
 
 ## 静态初始化屏障
 
-`NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，不使用包init、动态注册、条件工厂或Hosted任务；常驻工作继续由NewService的显式任务列表管理。
+`NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，可使用显式条件工厂，不使用包init、动态注册或Hosted任务；常驻工作继续由NewService的显式任务列表管理。
 
 ```go
 initializers := []napp.Initializer{
@@ -196,11 +196,34 @@ initializers := []napp.Initializer{
 app, supervision, err := napp.NewServiceWithInitializers(components, initializers, tasks)
 ```
 
-最多`MaxInitializers = 256`项，每项最多`MaxInitializerRequires = 32`个直接前置初始化。名称为1至128字节，仅接受小写ASCII字母、数字、下划线、连字符和点。重复、缺失、自依赖和环全部拒绝。依赖边优先；当前可执行节点按Order从小到大选择，同值按Name字典序，Order零值为0。每一轮使用相同排序，先全部Before，再全部Initialize，最后全部After；空回调视为无动作成功。
+最多`MaxInitializers = 256`项，每项最多`MaxInitializerRequires = 32`个直接前置初始化。名称为1至128字节，仅接受小写ASCII字母、数字、下划线、连字符和点。重复、未声明依赖、自依赖全部在资源I/O前拒绝。没有条件工厂时同时检查环；含工厂时在实际启用集合上检查缺失依赖和环。依赖边优先；当前可执行节点按Order从小到大选择，同值按Name字典序，Order零值为0。每一轮使用相同排序，先全部Before，再全部Initialize，最后全部After；空回调视为无动作成功。
 
 非空初始化计划占一个内部组件名额，输入资源或组件最多1023个；`napp.initializers`是保留名称，其依赖全部输入组件的边也计入16384条组件依赖总量。初始化之间的Requires单独受32项上限约束。传入Scope已经冻结，只能Lookup全部输入资源中的小接口，不能Provide新资源；初始化副作用使用显式Close承担撤销责任。
 
 三轮共用所属应用的启动ctx，阶段切换不会延长期限。失败立即阻止剩余阶段和业务开放；panic转固定ErrInitializerPanic。回调必须协作取消、等待自身派生操作，不能使用Goexit或创建未受管常驻工作。首次进入某项Before之前即登记该项Close责任，因此Close必须容忍部分初始化；未进入项不执行Close。
+
+`Initializer.Factory`允许在资源Prepare完成后按配置或已准备句柄选择实例，与同一项直接声明的Before、Initialize、After、Close互斥。所有声明先冻结并验证，工厂按Order、Name串行执行；完成全部选择之后，启用项再按依赖优先规则排序。因此工厂调用顺序不代表依赖初始化已完成，不能在工厂内依赖另一项Before的副作用。工厂收到原启动ctx和冻结Scope，不能Provide新组件资源或改变元数据。
+
+```go
+napp.Initializer{
+    Name: "optional-cache",
+    Factory: func(ctx context.Context, scope *napp.Scope) (*napp.InitializerInstance, error) {
+        if !cacheEnabled {
+            return nil, nil
+        }
+        return &napp.InitializerInstance{
+            Initialize: warmCache,
+            Close: closeCache,
+        }, nil
+    },
+}
+```
+
+示例中的cacheEnabled及回调由业务提供。返回nil实例表示未启用；其它启用项仍Requires它时整个启动失败，不能静默删边。所有项禁用时屏障为空，但资源仍按原应用生命周期运行。任何工厂失败都会停止后续工厂和全部屏障。
+
+非nil实例在检查工厂错误及输出日志之前移交应用，即使同时返回error，其Close仍会执行；Close必须容忍尚未进入Before的实例。返回后不得修改实例回调，框架复制回调后只使用冻结副本。工厂在返回nil、panic或未交付之前取得的部分资源仍须自行清理；工厂不能使用Goexit、创建未受管常驻任务或关闭借入组件的资源。工厂和三轮屏障共用原启动期限，超时不能截断实际回调或defer。
+
+条件选择或启用图失败时，已交付实例按工厂交付逆序Close；进入屏障之后则按启用拓扑逆序Close，包括已经交付但尚未进入Before的实例。直接声明项仍只在进入Before后取得Close责任。全部清理均沿原应用责任链，某项关闭失败保留当前和更早项及底层资源，后续观察可以重试，不能重新执行工厂。
 
 停止时，应用先等待真实任务和启动回调退出，再逆初始化顺序Close，最后关闭资源。某项关闭失败保留该项及更早项和资源依赖，可再次Shutdown或Batch.Wait；已成功关闭项不会重复执行，即使成功后的日志异常。等待超时仍沿原Application或Batch合同保留真实责任。该入口不自动补偿任意外部事务，也不根据名称自动建立连接或迁移数据库。
 

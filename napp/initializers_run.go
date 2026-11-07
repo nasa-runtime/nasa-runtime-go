@@ -6,24 +6,27 @@ import "context"
 // 参数说明：
 // - ctx：所属应用的同一个启动预算，阶段切换不会延长期限。
 // - scope：直接依赖全部资源的目录，只允许读取已准备的小接口。
-// 返回：三轮全部成功时nil；失败保留已进入项的Close责任，不尝试跳过失败继续启动。
+// 返回：三轮全部成功时nil；失败保留已交付工厂实例及已进入直接项的Close责任，不尝试跳过失败继续启动。
 func (p *initializerPlan) prepareInitializers(ctx context.Context, scope *Scope) error {
 	p.ownerID = scope.directory.applicationID
 	// 初始化只消费已经准备的资源，先封住Provide，防止阶段回调扩展被冻结的资源合同。
 	scope.freeze()
+	if err := p.selectInitializers(ctx, scope); err != nil {
+		return err
+	}
 	for stage := 0; stage < 3; stage++ {
 		for index := range p.entries {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			entry := &p.entries[index]
-			// 在首个回调之前取得部分初始化回收责任，错误或panic不能跳过该项的补偿。
+			entry := p.entries[index]
+			// 直接声明在首个回调之前取得回收责任，工厂实例在交付时已取得责任，错误或panic不能跳过该项的补偿。
 			entry.touched = true
 			if err := entry.runInitializerStage(ctx, scope, stage); err != nil {
-				observeInitializerStage(p.ownerID, entry, index, stage, err)
+				observeInitializerStage(p.ownerID, entry, entry.id, stage, err)
 				return err
 			}
-			observeInitializerStage(p.ownerID, entry, index, stage, nil)
+			observeInitializerStage(p.ownerID, entry, entry.id, stage, nil)
 		}
 	}
 	return ctx.Err()
@@ -55,10 +58,10 @@ func (e *initializerEntry) runInitializerStage(ctx context.Context, scope *Scope
 
 // closeInitializers 业务作用：在真实业务和启动责任退出后逆初始化顺序撤销副作用，失败保留当前项及更早依赖。
 // 参数说明: 无。
-// 返回：全部已进入项真实关闭后nil；未进入项不调用Close，失败可沿原Application再次关闭，不重做已成功关闭项。
+// 返回：全部已取得责任的实例真实关闭后nil；未交付的工厂和未进入的直接项不调用Close，失败可沿原Application再次关闭，不重做已成功关闭项。
 func (p *initializerPlan) closeInitializers() error {
 	for index := len(p.entries) - 1; index >= 0; index-- {
-		entry := &p.entries[index]
+		entry := p.entries[index]
 		if !entry.touched || entry.released {
 			continue
 		}
@@ -67,7 +70,7 @@ func (p *initializerPlan) closeInitializers() error {
 			// 成功关闭事实先于日志发布，观测异常后的再次收尾不能重复执行已完成的外部清理。
 			entry.released = true
 		}
-		observeInitializerStage(p.ownerID, entry, index, 3, err)
+		observeInitializerStage(p.ownerID, entry, entry.id, 3, err)
 		if err != nil {
 			return err
 		}

@@ -68,6 +68,37 @@ Snapshot的Tasks是最多256项的独立结果列表，Outcome表示正文结局
 
 这是启动前固定的任务集合，不提供动态注册、重启策略、进程信号接管或外部goroutine追踪。原Component生命周期回调的Goexit限制仍然适用；任务Run是另外受监督的执行边界。未进入Prepare便关闭的应用没有启动该任务owner，此时使用应用关闭报告，不把未启动集合当成已运行的监督器。
 
+## Batch 有限工作负载
+
+`NewBatch(resources, workload, options)`准备显式资源，执行一次有限正文，再按真实责任排干和关闭依赖。Batch不提供Service Ready或常驻任务注册；BatchResource只有Prepare、StopAdmission、Drain、Close，不包含Start。资源最多1024个、输入依赖边合计最多16384，名称沿256字节身份规则；`napp.batch.work`为内部保留名称。准备失败时正文不会执行，部分初始化仍沿原Component合同回收。
+
+```go
+batch, err := napp.NewBatch(resources, func(ctx context.Context, scope *napp.Scope) error {
+    handle, err := napp.Lookup[JobStore](scope, "database", "jobs")
+    if err != nil {
+        return err
+    }
+    return handle.Use(ctx, func(store JobStore) error {
+        return store.ProcessPending(ctx)
+    })
+}, napp.BatchOptions{
+    StartupTimeout:  30 * time.Second,
+    ShutdownTimeout: 30 * time.Second,
+})
+if err != nil {
+    return err
+}
+report, err := batch.Run(ctx)
+```
+
+正文收到的Scope声明全部输入资源为直接依赖，且已经冻结：可以Lookup已有句柄，不能Provide。Scope.Gate表示资源准备后允许出站业务的准入，不是Service对外就绪承诺；Handle.Use仍只管理资源借用。正文必须等待自身派生操作，资源回调必须管理自己启动的内部责任，不能把未登记goroutine视为已受管。
+
+Run同步承担实际准备、正文、defer及日志，不因ctx到期提前返回。启动默认30秒、最大365天，启动预算结束不取消正文；正文另沿调用者ctx协作取消。调用者取消ctx只通知业务，显式Shutdown还撤销共享准入并取消正文。正文进入前复验取消和门禁，实际退出后先停止准入，再输出终态，最后允许依赖排干。Go panic转固定首因；正文调用Goexit时仍执行收尾并允许其它调用者Wait，但Run无法返回该goroutine。资源生命周期回调沿原合同，不得使用Goexit。
+
+ShutdownTimeout默认30秒、最大365天，只限制Run的收尾观察；真实关闭继续由原Application承担。`Wait(ctx)`等待原Run及其终态日志，再观察或重试未关闭资源，不请求正文取消；尚未Run且未Shutdown返回ErrNotReady。`Shutdown(ctx)`停止并等待同一责任，在Run前调用会永久撤销运行资格。不得在正文或资源回调中无限等待自身Batch完成。
+
+BatchReport分别报告Outcome、PrimaryErr、ExitCode，以及LifecycleErr、Pending、ResourcesClosed。正常正文完成的ExitCode始终为0，即使随后关闭失败；其它终态为1，尚未终止为-1。Run和Wait的error仍包含业务、观察、生命周期及本次等待错误，宿主必须另查ResourcesClosed决定资源是否已退出。WorkFinished晚于正文及终态日志，RunFinished晚于本次收尾观察及最终日志，两者都不能代替ResourcesClosed。生命周期历史包括启动与关闭失败，后续成功关闭不清除历史。普通失败不自动重跑正文，也没有进程信号管理、自动组件安装或动态任务入口。
+
 ## 生命周期日志
 
 应用通过统一 nalog 入口记录关键阶段，宿主应先配置日志，并在应用收尾之后关闭日志资源。每个 Application 的 `Report.OwnerID` 是进程内实例身份；日志带 `component=napp`、`owner_id`、稳定 `operation` 和组件 `source`，同名组件的新实例不会混为同一 owner。

@@ -375,6 +375,44 @@ Bytes默认16MiB、范围1至64MiB；Uses与Copies分别默认16、范围1至256
 
 宿主负责选择请求进入哪一代Owner，并在适当时机关闭旧代；这不是自动发布器。原`ConfigStore.Load`、Publish、ApplyPrepared和手动材料Destroy保持原语义，FileConfigReloader不会自动创建或交换Owner。普通配置与已交付字节各自保留原副本和敏感数据边界；构造Owner不清除未脱敏来源，也不关闭SQL、Redis等目标资源。
 
+### 受管请求的原子换代
+
+`NewConfigRequestStore(ctx, initial, options)`建立独立受管请求发布槽，initial必须是已绑定同代材料的完整ConfigView，options沿`nasecret.SnapshotOwnerOptions`。实例拥有独立材料副本；原输入视图及其材料仍归宿主。每代正文默认16MiB、最大64MiB，实际请求与Copy分别默认16、最大256。
+
+`store.Use(ctx, action)`在同一个短门禁中选中当前代并登记责任，之后才进入底层读取作用域。即使请求停在context方法、日志或尚未调用业务回调，选中的代也不会被发布者提前清除。每代Uses额度覆盖这段准入、实际回调、已经受理的Copy和全部请求日志；满额返回`ErrConfigRequestsCapacity`，没有等待队列。当前与旧代各自受同样的Uses/Copies额度约束，两个代际共存时合计上限为每代上限的两倍。
+
+```go
+requests, err := napp.NewConfigRequestStore(ctx, initialView, nasecret.SnapshotOwnerOptions{
+    Bytes:  4 << 20,
+    Uses:   32,
+    Copies: 16,
+})
+if err != nil {
+    return err
+}
+
+report, err := requests.Publish(ctx, expectedVersion, nextView)
+if report.Published {
+    // 新请求已选中新代；后续等待失败不撤销这次发布。
+    recordPublishedVersion(report.Version)
+}
+if err != nil {
+    return err
+}
+```
+
+initialView、nextView和`recordPublishedVersion`由宿主提供。宿主先完成候选来源复验、配置脱敏及真实目标应用结论，再调用Publish；发布槽不替代资源安装协议。请求通过`requests.Use(ctx, func(view *napp.ConfigReadView) error { ... })`读取固定配置、状态和材料。不要在仍使用该实例的回调内无限等待Publish或Close，因为旧代退役会等待该回调本身结束。
+
+`Publish(ctx, expected, next)`要求当前版本仍为expected，next版本恰好加一，最大uint64拒绝继续推进。候选在锁外完整复制，提交前复核取消与关闭资格，再原子交换新请求的选代入口；已登记旧请求保持旧代。唯一准备名额贯穿候选构造、清理、发布等待及终态日志。发布槽最多拥有当前代和一份准备中或退役中的材料，旧代未完成时返回`ErrConfigRequestsBusy`，不复制第三份材料。
+
+报告中的Published与RetirementComplete分别表示新代已经可见、旧代真实清理及退役日志已经结束。发布后的context取消可以返回错误且Published为true，此时新请求继续使用新代，旧请求退出后自行接续清理；不依赖发布者重试才能回收。若当前调用取得同步清理责任，内存清除和同步日志不会被context抢占。持有输入材料、普通配置历史副本或已交付字节的宿主仍承担自己的内存责任，这项两代限制不是进程RSS上限。
+
+`Close(ctx)`先关闭请求和发布准入，随后等待两代读者、已受理准备以及所有退役责任真正结束。等待超时不取消原请求，不丢失最后请求或准备者的清理责任；没有后台收尾任务。首次关闭日志也在完成边界内。Snapshot分别报告当前Uses、RetiringVersion/RetiringUses、Preparing和关闭状态；Closed表示所有拥有材料已退役，Close成功还要求最终关闭日志结束。
+
+普通准备失败保持当前代可用；发布或退役异常会停止后续请求与发布，保留已发布代号，并通过Close完成整体收尾。`ErrConfigRequestsFailed`表示该实例保留了异常事实，重复Close不会把历史失败改写为成功。业务请求自身返回error、panic或Goexit只归还本次真实责任，不自动停止整个只读发布槽。全部事件使用固定有界门禁，不输出配置、目标名、材料ID、正文或原始错误。
+
+这个发布槽不自动同步原ConfigStore，不实现订阅或目标安装，也不自动接入FileConfigReloader。宿主应为同一业务读取路径明确选择发布入口，不能把两个独立发布槽的依次更新视为一次原子提交。
+
 ### 固定路径与目标状态
 
 `Lookup(ctx, path)` 只复制同一快照中的选定子树，沿用 naml 的严格字段与数组路径；空串表示根，最多4096字节和128段，不把 `/` 当作分隔符。存在的 null 与缺失分别返回 `nil, true, nil` 和 `nil, false, nil`。完整路径在遍历前校验，路径、逐节点复制和交付前均有取消边界。

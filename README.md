@@ -39,7 +39,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 
 | 组件 | Go import | 当前能力 |
 | --- | --- | --- |
-| [napp](napp/README.md) | `nasa/napp` | 依赖计划、共享准入、命名资源、冻结来源、秘密声明、独立凭据授权与provider集合退役、配置/固定环境/受控文件/provider同代材料准备、受管请求视图、候选准备与原子视图、真实排干 |
+| [napp](napp/README.md) | `nasa/napp` | 依赖计划、共享准入、命名资源、冻结来源、秘密声明、独立凭据授权与provider集合退役、配置/固定环境/受控文件/provider同代材料准备、受管请求视图与有界原子换代、候选准备与原子视图、真实排干 |
 | [naml](naml/README.md) | `nasa/naml` | 受控文件与证据复验、固定 profile、本地 imports、受管来源轮询、严格 JSON/YAML/TOML、有界合并、环境覆盖、类型绑定与显式脱敏投影 |
 | [nasecret](nasecret/README.md) | `nasa/nasecret` | 有界分片解码、Reader/固定根文件/provider混合读取、Vault/OpenBao KV v2、真实关闭与缓冲清除、同代快照、受管读取与退役、变化比较、显式消费者批次轮换及销毁 |
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | 请求期限与真实工作容量 |

@@ -8,6 +8,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | --- | --- | --- |
 | 资源目录 | Provide/Lookup、Handle.Use | Prepare 登记小接口，唯一 owner Close，直接依赖显式声明 |
 | 本地配置候选 | FileConfigSource、FileConfigReloader、FileConfigDriver、ConfigStore | 固定初始应用事实和准备器，使用真实Gate，StopAdmission后Drain，候选及旧资源真实释放后再关闭根与日志 |
+| 同代材料请求 | ConfigViewOwner、ConfigRequestStore | 显式固定已准备视图，Use内读取；受管发布槽最多保留两代，Close等真实请求、候选及日志，原输入材料由宿主独立管理 |
 | 本地执行 | napart.NewRunner | 绑定共享 Gate，停止受理、Wait 真实退出 |
 | 本地调度 | nasched.NewScheduler | 依赖 Runner，Start 等 Activation，先停止触发再排干 |
 | 请求/容量预算 | nabudget | 同一调用链不延长期限，真实工作结束才 Release |

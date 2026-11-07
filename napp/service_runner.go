@@ -15,7 +15,7 @@ var (
 	ErrServicePending     = errors.New("napp: service resources remain pending")
 )
 
-// ServiceOptions 的零值使用30秒启动预算与30秒收尾观察预算，最大均为365天。
+// ServiceOptions 的零值使用30秒启动预算与首次停止起算的30秒共享停机预算，最大均为365天。
 // 启动期限撤销业务资格，但仍保留真实启动回调、任务和日志责任。
 type ServiceOptions struct {
 	StartupTimeout  time.Duration
@@ -35,6 +35,7 @@ type ServiceReport struct {
 	PrimaryErr        error
 	LifecycleErr      error
 	Pending           []string
+	ShutdownDeadline  time.Time
 }
 
 // ServiceRunner 独占静态应用的单次运行和一个停止控制任务；使用后不可复制，不自动接管进程信号。
@@ -58,7 +59,7 @@ type ServiceRunner struct {
 // - components：显式组件，沿NewService的1024个输入及16384条依赖边边界。
 // - initializers：最多256个静态初始化项，非空时占用一个组件名额。
 // - tasks：最多256个明确角色的受管任务，正文必须等待自身派生工作。
-// - options：独立启动和收尾观察预算，零值采用默认值。
+// - options：独立启动预算和首次停止起算的共享停机预算，零值采用默认值。
 // 返回：尚未执行回调的运行器；非法计划拒绝，不监听系统信号或初始化全局日志。
 func NewServiceRunner(components []Component, initializers []Initializer, tasks []ManagedTask, options ServiceOptions) (runner *ServiceRunner, err error) {
 	var owned *TaskSupervisor
@@ -86,6 +87,9 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 		return nil, err
 	}
 	owned = supervisor
+	if err := a.SetShutdownTimeout(options.ShutdownTimeout); err != nil {
+		return nil, err
+	}
 	return &ServiceRunner{
 		mu:          new(sync.Mutex),
 		application: a,
@@ -116,6 +120,7 @@ func (r *ServiceRunner) Snapshot() ServiceReport {
 	report.OwnerID, report.Ready = state.OwnerID, state.Ready
 	report.ResourcesClosed, report.Pending = state.Closed, state.Pending
 	report.StopReason, report.PrimaryErr, report.LifecycleErr = state.StopReason, state.StopErr, state.Err
+	report.ShutdownDeadline = state.ShutdownDeadline
 	if state.StopReason != StopNone {
 		report.ExitCode = 1
 		if state.StopReason == StopRequested {

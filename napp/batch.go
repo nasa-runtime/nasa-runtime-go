@@ -28,7 +28,7 @@ type BatchResource struct {
 	Close         func() error
 }
 
-// BatchOptions 的零值使用30秒启动预算和30秒收尾观察预算，最大均为365天。
+// BatchOptions 的零值使用30秒启动预算和首次停止起算的30秒共享停机预算，最大均为365天。
 // 超时只请求协作取消或停止当前观察，不能截断真实回调、工作负载及其defer。
 type BatchOptions struct {
 	StartupTimeout  time.Duration
@@ -63,6 +63,7 @@ type BatchReport struct {
 	PrimaryErr        error
 	LifecycleErr      error
 	Pending           []string
+	ShutdownDeadline  time.Time
 }
 
 // Batch 拥有一次同步有限工作负载及其资源；使用后不可复制，不公开Service就绪或常驻任务入口。
@@ -89,7 +90,7 @@ type Batch struct {
 // 参数说明：
 // - resources：最多1024个资源、16384条输入依赖边，名称沿256字节资源身份规则。
 // - workload：非nil有限正文，须等待自身派生操作；收到冻结的直接依赖Scope，仅可Lookup而不可Provide。
-// - options：独立启动预算和收尾观察预算，零值采用默认值。
+// - options：独立启动预算和首次停止起算的共享停机预算，零值采用默认值。
 // 返回：尚未运行的Batch；非法计划不执行回调，不自动创建信号监听或重试工作负载。
 func NewBatch(resources []BatchResource, workload func(context.Context, *Scope) error, options BatchOptions) (batch *Batch, err error) {
 	defer func() {
@@ -141,6 +142,9 @@ func NewBatch(resources []BatchResource, workload func(context.Context, *Scope) 
 	if err != nil {
 		return nil, err
 	}
+	if err := b.application.SetShutdownTimeout(options.ShutdownTimeout); err != nil {
+		return nil, err
+	}
 	return b, nil
 }
 
@@ -183,6 +187,7 @@ func (b *Batch) Snapshot() BatchReport {
 	report.ResourcesClosed = lifecycle.Closed
 	report.LifecycleErr = lifecycle.Err
 	report.Pending = lifecycle.Pending
+	report.ShutdownDeadline = lifecycle.ShutdownDeadline
 	return report
 }
 

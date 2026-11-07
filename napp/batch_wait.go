@@ -59,8 +59,9 @@ func (b *Batch) drainBatchWork(ctx context.Context) error {
 // closeBatchResources 业务作用：登记原资源关闭责任，并确保首次撤销准入日志异常不丢失实际收尾。
 // 参数说明：
 // - ctx：本次观察预算，不取消后台排干过程。
+// - retry：后续显式Wait可再次尝试未关闭资源，原Run只观察首次停止责任。
 // 返回：本次关闭观察错误；异常转固定观察失败，Goexit仍执行关闭登记defer。
-func (b *Batch) closeBatchResources(ctx context.Context) (err error) {
+func (b *Batch) closeBatchResources(ctx context.Context, retry bool) (err error) {
 	normal := false
 	defer func() {
 		_ = recover()
@@ -73,7 +74,11 @@ func (b *Batch) closeBatchResources(ctx context.Context) (err error) {
 			b.application.beginStop()
 		}
 	}()
-	err = b.application.Shutdown(ctx)
+	if retry {
+		err = b.application.Shutdown(ctx)
+	} else {
+		err = b.application.waitCurrentStop(ctx)
+	}
 	normal = true
 	return err
 }
@@ -98,7 +103,7 @@ func (b *Batch) Wait(ctx context.Context) (BatchReport, error) {
 		return nil
 	})
 	if err == nil {
-		err = b.closeBatchResources(ctx)
+		err = b.closeBatchResources(ctx, true)
 	}
 	report := b.Snapshot()
 	result := batchResultError(report, err)
@@ -120,7 +125,7 @@ func (b *Batch) Shutdown(ctx context.Context) (BatchReport, error) {
 	}
 	b.RequestStop()
 	// 全局准入先关闭，之后才能观察实际正文退出；Drain会保留仍在使用的依赖。
-	err := b.closeBatchResources(ctx)
+	err := b.closeBatchResources(ctx, false)
 	if waitErr := waitConfigRequestCompletion(ctx, b.runDone, func() error {
 		return nil
 	}); waitErr != nil {

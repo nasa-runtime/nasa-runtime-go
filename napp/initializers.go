@@ -81,7 +81,7 @@ func NewServiceWithInitializers(components []Component, initializers []Initializ
 // - resources：显式Batch资源，非空初始化计划时最多1023个。
 // - initializers：固定的一次性初始化，不包含Hosted任务工厂、动态注册或条件启用。
 // - workload：资源及全部初始化成功后才执行的唯一有限正文。
-// - options：沿NewBatch的独立启动与收尾观察预算。
+// - options：沿NewBatch的独立启动预算与首次停止起算的共享停机预算。
 // 返回：尚未运行的Batch；非法静态计划在任何回调前拒绝，运行结果与关闭责任沿Batch合同。
 func NewBatchWithInitializers(resources []BatchResource, initializers []Initializer, workload func(context.Context, *Scope) error, options BatchOptions) (batch *Batch, err error) {
 	defer func() {

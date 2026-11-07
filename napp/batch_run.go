@@ -41,9 +41,7 @@ func (b *Batch) Run(ctx context.Context) (report BatchReport, err error) {
 		}()
 		defer b.finishBatchRun()
 		defer func() {
-			cleanup, cancel := context.WithTimeout(context.Background(), b.options.ShutdownTimeout)
-			defer cancel()
-			err = b.closeBatchResources(cleanup)
+			err = b.closeBatchResources(b.application.shutdownContext(), false)
 		}()
 		b.finishBatchWork()
 	}()
@@ -135,7 +133,7 @@ func (b *Batch) finishBatchWork() {
 	b.mu.Unlock()
 	// 正文结局已经固定，先撤销新业务资格，再输出终态；阻塞输出不能延长业务入口寿命。
 	b.stopBatchWork()
-	b.application.gate.stop()
+	b.application.RequestStop()
 	if outcome == BatchCompleted || outcome == BatchCanceled {
 		applicationLogger.Info("batch workload completed", "operation", "batch_work_complete", "owner_id", b.application.id, "outcome", string(outcome))
 	} else {

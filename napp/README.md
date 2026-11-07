@@ -29,6 +29,16 @@
 
 首次准入关闭日志由应用后台收尾承担，输出结束后才开始原逆序清理；日志阻塞不延迟保护、停止通知或新的有期限观察。该日志panic或Goexit记录固定ErrStopObservation，独立清理仍继续，异常正文不进入日志，原停止首因保持不变。TaskSupervisor.Wait仅证明自己的任务及通知调用实际完成，应用控制面输出和资源关闭继续由Application.Shutdown及Report.Closed证明。
 
+## 共享绝对停机期限
+
+独立Application默认没有全局停机期限；可在Start之前调用`SetShutdownTimeout(timeout)`配置，零表示不设置期限，正值最大365天，负值或超限拒绝。启动或停止之后不能更改。ServiceRunner和Batch通过各自ShutdownTimeout设置此预算，零值选用30秒默认值。
+
+第一次登记停止意图时才创建一个计时器，并用当前单调时钟固定ShutdownDeadline。保护日志、尚未退出的启动栈或正文、逐项StopAdmission、Drain和Close都消费同一段经过时间，不从进入下一阶段重新起算。所有Drain收到同一个原context；重试收到的仍是原期限，即使它已经过期。启动失败的内置收尾观察也受该期限限制，不能借用更长的启动预算继续等待关闭。
+
+`Shutdown(ctx)`及运行器Wait的ctx只决定调用者本次观察窗口，不取消或延长原Drain预算。预算耗尽不能证明任务已经退出：Drain返回错误时保留当前组件及其依赖，错误进入有界历史；业务实际结束后可以再观察或重试，成功关闭也不清除历史期限错误。Drain应先核对是否已经真实完成，已经完成可以返回nil，不能把context取消当作释放仍被使用资源的证明。
+
+StopAdmission、Close、同步日志及不遵守context的正文均没有强制中断承诺。期限耗尽后仍在执行的回调继续持有资源；完整进程退出由宿主策略负责。Report、ServiceReport和BatchReport中的ShutdownDeadline只提供原截止点的独立观察，零值表示未开始或未设置期限，不是跨进程权威。实际关闭和完成通知发布后释放计时器，原截止点仍保留在报告中。
+
 ## 动态依赖就绪与业务准入
 
 `NewReadinessRegistry`冻结最多256个依赖，`Contributor(name)`只取得已有项的更新能力，不会新增目录。组件名称沿256字节资源身份规则，依赖名全局唯一，使用1至128字节小写ASCII字母、数字、下划线、连字符或点。每项冻结是否关键、连续失败和恢复阈值，以及新鲜度窗口；两个阈值必须大于零，StaleAfter为零时不检查新鲜度，正值最大365天。
@@ -157,7 +167,7 @@ Run的ctx取消表示宿主请求正常停止，RequestStop也无I/O地提出相
 
 首次停止原因按原Application规则保留。ServiceReport.StopReason及PrimaryErr表示业务首因：尚未停止的ExitCode为-1，StopRequested为0，启动或关键失败为1。LifecycleErr、Pending和ResourcesClosed独立报告资源情况；正常停止后关闭失败仍为0，但Run/Wait的error仍包含次要错误。停止引起的迟到启动取消也可能进入LifecycleErr，不能只凭返回error改写原退出码。
 
-ShutdownTimeout从真实启动栈退出后的收尾观察开始计时；它不截断启动回调、任务、控制日志或Close。原Run只观察首次停止尝试，不自动重试已失败的Close。RunFinished晚于固定控制任务、当次资源观察和最终日志；它与Started均不能代替ResourcesClosed。未关闭资源保留在原owner，后续Wait或Shutdown可使用新的观察预算重试，已经释放的资源不会再次Close。
+ShutdownTimeout从首次停止意图登记开始计时，原Run收尾使用同一个绝对期限，启动栈迟到返回不会获得新的完整预算；它不截断启动回调、任务、控制日志或Close。原Run只观察首次停止尝试，不自动重试已失败的Close。RunFinished晚于固定控制任务、当次资源观察和最终日志；它与Started均不能代替ResourcesClosed。未关闭资源保留在原owner，后续Wait或Shutdown可使用新的观察窗口，但Drain仍受原期限约束，已经释放的资源不会再次Close。
 
 控制日志或启动栈异常使用固定ErrServicePanic、ErrServiceExit或ErrServiceObservation，不保留panic正文；异常仍先保护再登记清理，不能把主动清理取消误记为正常首因。Goexit无法返回原调用者，独立Wait仍可观察原RunFinished和资源状态。Component生命周期回调仍必须正常返回，不能以这些异常收尾措施替代其合同。
 
@@ -221,7 +231,7 @@ report, err := batch.Run(ctx)
 
 Run同步承担实际准备、正文、defer及日志，不因ctx到期提前返回。启动默认30秒、最大365天，启动预算结束不取消正文；正文另沿调用者ctx协作取消。调用者取消ctx只通知业务，显式Shutdown还撤销共享准入并取消正文。正文进入前复验取消和门禁，实际退出后先停止准入，再输出终态，最后允许依赖排干。Go panic转固定首因；正文调用Goexit时仍执行收尾并允许其它调用者Wait，但Run无法返回该goroutine。资源生命周期回调沿原合同，不得使用Goexit。
 
-ShutdownTimeout默认30秒、最大365天，只限制Run的收尾观察；真实关闭继续由原Application承担。`Wait(ctx)`等待原Run及其终态日志，再观察或重试未关闭资源，不请求正文取消；尚未Run且未请求停止返回ErrNotReady。`Shutdown(ctx)`停止并等待同一责任，在Run前调用会永久撤销运行资格。不得在正文或资源回调中无限等待自身Batch完成。
+ShutdownTimeout默认30秒、最大365天，从首次停止起算，Drain和原Run收尾共享同一绝对期限。正文形成终态后先登记停止，再输出正文终态日志，因此输出堵塞也会消费原停机预算；真实关闭继续由原Application承担。原Run只观察首次停止尝试，不自动重试失败关闭。`Wait(ctx)`等待原Run及其终态日志，再观察或重试未关闭资源，不请求正文取消，也不重置原Drain期限；尚未Run且未请求停止返回ErrNotReady。`Shutdown(ctx)`停止并等待同一责任，在Run前调用会永久撤销运行资格。不得在正文或资源回调中无限等待自身Batch完成。
 
 `RequestStop()`无I/O撤销正文资格，先关闭应用Gate并登记后台收尾，再请求正文协作取消。它不等待启动回调、正文、defer、日志或Close，适合由独立信号接收者调用；重复信号仍可由同一控制面继续观察。正文和同步输出实际结束之前，workDone不会放行依赖关闭。已经形成BatchCompleted的业务成功不会被后续停止请求改写；正在运行的正文仍按实际返回值决定结局。
 

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"nasa/nalog"
 )
@@ -107,43 +108,48 @@ type Component struct {
 
 // Report 是独立的关闭观察结果，不把等待超时记为工作已终止。
 type Report struct {
-	OwnerID         uint64     // 当前进程内的应用实例身份，用于关联同名组件的不同生命周期。
-	Ready           bool       // 生命周期已开放且显式绑定的动态依赖当前满足就绪策略。
-	Closed          bool       // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
-	Pending         []string   // 尚未确认释放的组件，按依赖准备顺序排列。
-	Err             error      // 首条与最近失败的独立集合；发生省略时包含 ErrFailureHistoryTruncated。
-	Failures        uint64     // 累计非 nil 失败记录数，不去重，达到 uint64 上限后饱和。
-	DroppedFailures uint64     // 已省略的中间失败记录数，达到 uint64 上限后饱和。
-	StopReason      StopReason // 首次登记的停止分类，后续清理失败不能覆盖。
-	StopErr         error      // 首次停止的原错误引用；显式请求没有业务错误。
+	OwnerID          uint64     // 当前进程内的应用实例身份，用于关联同名组件的不同生命周期。
+	Ready            bool       // 生命周期已开放且显式绑定的动态依赖当前满足就绪策略。
+	Closed           bool       // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
+	Pending          []string   // 尚未确认释放的组件，按依赖准备顺序排列。
+	Err              error      // 首条与最近失败的独立集合；发生省略时包含 ErrFailureHistoryTruncated。
+	Failures         uint64     // 累计非 nil 失败记录数，不去重，达到 uint64 上限后饱和。
+	DroppedFailures  uint64     // 已省略的中间失败记录数，达到 uint64 上限后饱和。
+	StopReason       StopReason // 首次登记的停止分类，后续清理失败不能覆盖。
+	StopErr          error      // 首次停止的原错误引用；显式请求没有业务错误。
+	ShutdownDeadline time.Time  // 首次停止确定的共享绝对期限；零值表示没有全局停机期限。
 }
 
 // Application 拥有冻结计划、共享准入、已取得资源和持续的关闭责任。
 type Application struct {
-	mu            sync.Mutex
-	plan          []Component
-	gate          *Gate
-	directory     *directory
-	started       bool
-	stopping      bool
-	closed        bool
-	prepared      int
-	released      map[string]bool
-	startupDone   chan struct{}
-	stopAttempt   chan struct{}
-	startCancel   context.CancelFunc
-	stopControl   sync.Mutex
-	stopRequested chan struct{}
-	stopReason    StopReason
-	stopErr       error
-	failures      failureHistory
-	id            uint64
-	logger        *slog.Logger
-	observations  []componentObservation
-	waitFault     nalog.EventGate
-	criticalFault nalog.EventGate
-	startFault    nalog.EventGate
-	historyFault  nalog.EventGate
+	mu               sync.Mutex
+	plan             []Component
+	gate             *Gate
+	directory        *directory
+	started          bool
+	stopping         bool
+	closed           bool
+	prepared         int
+	released         map[string]bool
+	startupDone      chan struct{}
+	stopAttempt      chan struct{}
+	startCancel      context.CancelFunc
+	stopControl      sync.Mutex
+	stopRequested    chan struct{}
+	stopReason       StopReason
+	stopErr          error
+	shutdownTimeout  time.Duration
+	shutdownCtx      context.Context
+	shutdownCancel   context.CancelFunc
+	shutdownDeadline time.Time
+	failures         failureHistory
+	id               uint64
+	logger           *slog.Logger
+	observations     []componentObservation
+	waitFault        nalog.EventGate
+	criticalFault    nalog.EventGate
+	startFault       nalog.EventGate
+	historyFault     nalog.EventGate
 
 	readiness      *ReadinessRegistry
 	readinessFault nalog.EventGate
@@ -258,7 +264,14 @@ func (a *Application) Start(ctx context.Context) error {
 	a.observeFailureHistory(truncated)
 	if err != nil {
 		// 回收不使用已经取消的启动 context；调用者只限制观察时间，资源仍归原 owner。
-		return a.waitStopAttempt(ctx, a.beginStopReason(StopStartupFailure, err))
+		attempt := a.beginStopReason(StopStartupFailure, err)
+		if deadline, limited := a.shutdownContext().Deadline(); limited {
+			// 失败启动自身的收尾观察也消费原停机期限，不能继续借用更长的启动预算等待Close。
+			observation, cancelObservation := context.WithDeadline(ctx, deadline)
+			defer cancelObservation()
+			return a.waitStopAttempt(observation, attempt)
+		}
+		return a.waitStopAttempt(ctx, attempt)
 	}
 	return nil
 }
@@ -385,7 +398,13 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 		a.mu.Lock()
 		a.stopAttempt = nil
 		close(attempt)
+		cancel := a.shutdownCancel
+		closed := a.closed
 		a.mu.Unlock()
+		// 完成通知先于计时器释放，观察者不会把已经完成的关闭误记为预算取消。
+		if closed && cancel != nil {
+			cancel()
+		}
 	}()
 	for i := len(plan) - 1; i >= 0; i-- {
 		component := a.plan[plan[i]]
@@ -408,7 +427,7 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 		component := a.plan[plan[i]]
 		err := a.runPhase(plan[i], stageDrain, func() error {
 			if component.Drain != nil {
-				return component.Drain(context.Background())
+				return component.Drain(a.shutdownContext())
 			}
 			return nil
 		})
@@ -462,14 +481,15 @@ func (a *Application) Snapshot() Report {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	report := Report{
-		OwnerID:         a.id,
-		Ready:           a.gate.Ready() && (a.readiness == nil || a.readiness.readinessReady()),
-		Closed:          a.closed,
-		Err:             a.failures.snapshot(),
-		Failures:        a.failures.total,
-		DroppedFailures: a.failures.dropped,
-		StopReason:      a.stopReason,
-		StopErr:         a.stopErr,
+		OwnerID:          a.id,
+		Ready:            a.gate.Ready() && (a.readiness == nil || a.readiness.readinessReady()),
+		Closed:           a.closed,
+		Err:              a.failures.snapshot(),
+		Failures:         a.failures.total,
+		DroppedFailures:  a.failures.dropped,
+		StopReason:       a.stopReason,
+		StopErr:          a.stopErr,
+		ShutdownDeadline: a.shutdownDeadline,
 	}
 	for _, component := range a.plan[:a.prepared] {
 		if !a.released[component.Name] {

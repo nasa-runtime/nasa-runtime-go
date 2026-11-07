@@ -34,14 +34,7 @@ func (r *ServiceRunner) closeServiceResources(ctx context.Context, retry bool) (
 	if retry {
 		err = r.application.Shutdown(ctx)
 	} else {
-		r.application.mu.Lock()
-		attempt := r.application.stopAttempt
-		r.application.mu.Unlock()
-		if attempt == nil {
-			err = r.application.Snapshot().Err
-		} else {
-			err = r.application.waitStopAttempt(ctx, attempt)
-		}
+		err = r.application.waitCurrentStop(ctx)
 	}
 	normal = true
 	return err

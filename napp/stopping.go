@@ -1,6 +1,10 @@
 package napp
 
-import "errors"
+import (
+	"context"
+	"errors"
+	"time"
+)
 
 // StopReason 表达首次在应用锁下登记的停止意图，不表示资源已经退出。
 type StopReason string
@@ -73,6 +77,12 @@ func (a *Application) beginStopReason(reason StopReason, cause error) <-chan str
 	a.mu.Lock()
 	if a.stopReason == StopNone {
 		a.stopReason, a.stopErr = reason, cause
+		a.shutdownCtx = context.Background()
+		if a.shutdownTimeout > 0 {
+			// 首次停止固定整条排干链的单调期限，之后阶段切换及重新观察都不能重新授予完整预算。
+			a.shutdownDeadline = time.Now().Add(a.shutdownTimeout)
+			a.shutdownCtx, a.shutdownCancel = context.WithDeadline(context.Background(), a.shutdownDeadline)
+		}
 		close(a.stopRequested)
 	}
 	a.stopping = true

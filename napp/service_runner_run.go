@@ -29,9 +29,7 @@ func (r *ServiceRunner) Run(ctx context.Context) (report ServiceReport, err erro
 		}()
 		defer r.finishServiceRun()
 		defer func() {
-			cleanup, release := context.WithTimeout(context.Background(), r.options.ShutdownTimeout)
-			defer release()
-			err = r.closeServiceResources(cleanup, false)
+			err = r.closeServiceResources(r.application.shutdownContext(), false)
 		}()
 		if !normal {
 			cause := ErrServiceExit

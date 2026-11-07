@@ -11,7 +11,7 @@
 `New` 复制并冻结组件计划，拒绝重复名称、缺失依赖及依赖环，不执行外部 I/O。每个 `Application` 只启动一次；再次运行需要创建新的应用实例。
 
 1. 按依赖顺序执行全部 `Prepare`，取得资源并完成初始化校验。
-2. 执行全部 `Start`。可以启动控制循环，但业务执行必须经过同一个 `Gate`；调度循环等待 `Gate.Activation()`。
+2. 执行全部 `Start`。可以启动控制循环；生命周期受理经过同一个 `Gate`，绑定动态依赖后的业务使用 `Application.Admit`；调度循环等待 `Gate.Activation()`。
 3. 全部成功后一次性开放 `Gate`。任何启动失败都会保持业务关闭，逆序回收已经进入 Prepare 的组件，包括部分初始化失败的组件。
 4. 关闭时首先撤销共享 Gate，再逆序调用全部 `StopAdmission`、全部 `Drain`，最后按反向依赖顺序调用 `Close`。
 
@@ -22,6 +22,54 @@
 每个应用最多保留 `FailureHistoryLimit = 64` 条独立失败引用：首条始终保留，其余位置保存最近的失败，重复失败也按发生次数计数。Report.Err 是本次观察的独立集合，Report.Failures 和 Report.DroppedFailures 分别给出累计失败和已省略的中间记录数，计数在 uint64 上限饱和。发生省略时，错误集合包含 `ErrFailureHistoryTruncated`；此时 `errors.Is` 未命中不能证明某个历史失败从未发生。保留的原始错误仍支持 `errors.Is/As`，成功收尾也不会移除截断标记。容量限制针对框架持有的错误引用，不限制调用方单个错误自行持有的对象图或正文大小。
 
 关键后台任务使用 `Application.Fail(err)` 撤销业务资格并触发收尾；它不等待自身退出，避免报告失败的任务等待自己。普通下游业务失败不应直接等同于应用关键 owner 失效。
+
+## 动态依赖就绪与业务准入
+
+`NewReadinessRegistry`冻结最多256个依赖，`Contributor(name)`只取得已有项的更新能力，不会新增目录。组件名称沿256字节资源身份规则，依赖名全局唯一，使用1至128字节小写ASCII字母、数字、下划线、连字符或点。每项冻结是否关键、连续失败和恢复阈值，以及新鲜度窗口；两个阈值必须大于零，StaleAfter为零时不检查新鲜度，正值最大365天。
+
+```go
+readiness, err := napp.NewReadinessRegistry([]napp.ReadinessDependency{
+    {
+        Component: "database",
+        Name:      "database-primary",
+        Policy: napp.ReadinessPolicy{
+            AffectsReady:      true,
+            FailureThreshold:  2,
+            RecoveryThreshold: 2,
+            StaleAfter:        30 * time.Second,
+        },
+    },
+})
+if err != nil {
+    return err
+}
+if err := app.AttachReadiness(readiness); err != nil {
+    return err
+}
+primary, err := readiness.Contributor("database-primary")
+if err != nil {
+    return err
+}
+```
+
+AttachReadiness必须在Start之前，同一个应用可重复绑定同一目录，但不能替换目录。目录一旦绑定便不能交给另一个应用，即使前一个应用已经关闭；新实例需要新的目录与贡献者。绑定不会自动创建探测任务，宿主在自己的受管监测循环中调用`primary.Observe(state, reason)`；监测必须保留实际探测及日志责任，随所属任务真实排干。
+
+| 观测 | 发布规则 | 对聚合的影响 |
+| --- | --- | --- |
+| DependencyUnknown | 初始状态；主动上报时按连续失败计数 | 关键项阻止就绪，非关键项降级 |
+| DependencyReady | 达到RecoveryThreshold才发布 | 允许就绪 |
+| DependencyNotReady | 达到FailureThreshold才发布 | 关键项阻止就绪，非关键项降级 |
+| DependencyDegraded | 立即发布并清零成功、失败连击 | 仍允许就绪，结果标记Degraded |
+
+原因使用ReadinessUnobserved、ReadinessHealthy、ReadinessProbeTimeout、ReadinessWatchStale、ReadinessUnavailable、ReadinessDegraded固定枚举，不能传入动态错误文本。每次有效Observe以当前单调时间刷新新鲜度并替换旧租约证据；未达阈值时仍保留此前发布状态。Snapshot和业务准入每次复验新鲜度，等于或超过期限即失效。关键过期项为NotReady，非关键过期项为Degraded，原因统一为WatchStale。计数器和诊断Revision饱和，Revision不作为租约或业务顺序凭据。
+
+`ObserveReadyUntil(deadline)`记录带绝对期限的证据。deadline必须携带由time.Now保留的Go单调时钟部分，最远365天；解析、序列化、UTC或Round等操作去掉单调部分的时刻会被拒绝。宿主传入原权威的最早失效时刻，不应在排队后重新计算一个更晚的期限。已经过期的证据立即阻止关键依赖就绪，即使尚未达到连续失败阈值。此方法只记录证据，不获取或续租外部控制权。
+
+`app.IsReady()`与`app.Snapshot().Ready`合并生命周期和已绑定依赖；`readiness.Snapshot()`只报告依赖，空集合Ready不代表应用已启动。快照按名称排序，在同一个目录读锁和单调时刻下计算，不执行网络或日志I/O。仅观察快照不能授权稍后的副作用。
+
+业务入口使用`app.Admit(accept)`，在生命周期Gate与依赖目录读锁内复验并登记短本地受理动作；依赖不就绪返回ErrDependenciesNotReady。accept不得执行业务正文、I/O或重入Application、Gate、ReadinessRegistry。受理后的外部动作仍须复验自己的租约、事务或权限。日志在锁外执行，不能延迟已经发布的不就绪状态。
+
+原`Gate`仍只表达生命周期许可，Service任务监督和调度启动可以先激活健康监测；它们不会因依赖初始Unknown而永远无法启动。需要动态健康约束的具体业务入口必须显式改用Application.Admit，AttachReadiness不会自动改造现有Runner、listener或组件内部准入。动态依赖恢复可再次允许业务，普通健康失败不会自动调用Application.Fail；关键任务实际退出仍沿原Service监督合同撤销生命周期资格。
 
 ## Service 静态任务监督
 

@@ -7,6 +7,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 能力 | 当前入口 | 宿主必须接线的责任 |
 | --- | --- | --- |
 | 资源目录 | Provide/Lookup、Handle.Use | Prepare 登记小接口，唯一 owner Close，直接依赖显式声明 |
+| 动态依赖就绪 | ReadinessRegistry、AttachReadiness、Application.Admit | 冻结有限依赖，受管监测发布证据，业务受理复验阈值与单调期限；原Gate只提供生命周期许可 |
 | Service静态任务 | NewService、TaskSupervisor | 明确Critical/Background角色；任务等待全局启动许可，关键提前退出保护应用，真实正文、defer及日志结束后才释放全部声明组件依赖 |
 | 静态初始化屏障 | NewServiceWithInitializers、NewBatchWithInitializers | 全部资源Prepare后按稳定依赖顺序执行Before/Initialize/After三轮；任何失败阻止业务，已进入项逆序Close后才释放资源 |
 | Batch有限工作负载 | NewBatch、Run、Wait、Shutdown | 准备资源后执行一次正文；正文等待自身派生工作，真实defer及日志退出后再关闭依赖，业务首因与资源清理分别观察 |
@@ -48,7 +49,7 @@ CacheLayer 与 ManagedGroupedCache 的读取 context 仅控制本次等待，共
 
 FileConfigReloader 支持显式触发的本地候选加载、准备、来源复验和同次安装发布，分别保留来源观察、期望版本及各目标最后成功配置。准备器提供实际安装与回收合同；同值轮询不重复安装或清除失败历史，发布后的回收失败保留原owner并停止后续重载，Drain可以重试。FileConfigDriver可串行连接本地文件观察、完整候选处理和重扫票据确认，先停止并等待驱动、再Drain reloader，最后才能关闭依赖。当前没有远端来源驱动、动态发现或TLS secret轮换，也不根据组件名称自动重建连接。不能只复用旧名称就认为旧句柄已转向新资源。
 
-`Application.Snapshot()` 只反映生命周期与关闭事实，不能单独证明数据库、缓存、发现或业务权限仍有效。关键任务失败使用 `Application.Fail` 撤销准入，必要的外部健康监测由宿主实现。
+`Application.Snapshot().Ready`合并生命周期及显式AttachReadiness的依赖证据；没有接线的数据库、缓存、发现或业务权限不会自动受检。业务准入使用Application.Admit，资源外部权威仍由实际操作复验。关键任务失败使用 `Application.Fail` 撤销准入，必要的外部健康监测由宿主实现。
 
 日志纯输出规则可由 nalog.PrepareOutputRules 锁外编译，在共享应用门禁内无I/O安装，再锁外Release记录结果；争用或基线变化拒绝且保持当时输出。该候选保留原文件writer。完整文件配置使用LogManager.Prepare，预留进程唯一候选后锁外打开文件、门禁内发布新队列、门禁外Release旧文件；新记录保持有界，实际写入等待全部旧文件真正退出。安装状态与旧文件回收失败分别观察，配置owner须先于日志manager排干。
 

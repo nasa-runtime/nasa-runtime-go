@@ -46,9 +46,9 @@ func (g *Gate) Admit(accept func() error) error {
 	return accept()
 }
 
-// Ready 业务作用：提供当前业务准入状态，不授予稍后操作的永久权限。
+// Ready 业务作用：提供当前生命周期准入状态，不检查动态依赖或授予稍后操作的永久权限。
 // 参数说明: 无。
-// 返回：当前是否开放；真正提交仍必须通过 Admit。
+// 返回：当前生命周期是否开放；动态依赖使用Application.IsReady观察并经Application.Admit受理。
 func (g *Gate) Ready() bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -116,7 +116,7 @@ type Component struct {
 // Report 是独立的关闭观察结果，不把等待超时记为工作已终止。
 type Report struct {
 	OwnerID         uint64   // 当前进程内的应用实例身份，用于关联同名组件的不同生命周期。
-	Ready           bool     // 当前是否开放新业务。
+	Ready           bool     // 生命周期已开放且显式绑定的动态依赖当前满足就绪策略。
 	Closed          bool     // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
 	Pending         []string // 尚未确认释放的组件，按依赖准备顺序排列。
 	Err             error    // 首条与最近失败的独立集合；发生省略时包含 ErrFailureHistoryTruncated。
@@ -146,6 +146,9 @@ type Application struct {
 	criticalFault nalog.EventGate
 	startFault    nalog.EventGate
 	historyFault  nalog.EventGate
+
+	readiness      *ReadinessRegistry
+	readinessFault nalog.EventGate
 }
 
 // New 业务作用：在任何资源 I/O 前检查组件重名、缺失依赖和依赖环并冻结顺序。
@@ -467,7 +470,7 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 	a.mu.Unlock()
 }
 
-// Snapshot 业务作用：公开应用是否可用以及尚未释放的依赖责任。
+// Snapshot 业务作用：公开当前生命周期与显式动态依赖共同决定的就绪状态，以及尚未释放的资源责任。
 // 参数说明: 无。
 // 返回：独立报告和有界错误集合；Pending 非空时不能声称停机完成，省略计数不会因成功关闭清零。
 func (a *Application) Snapshot() Report {
@@ -475,7 +478,7 @@ func (a *Application) Snapshot() Report {
 	defer a.mu.Unlock()
 	report := Report{
 		OwnerID:         a.id,
-		Ready:           a.gate.Ready(),
+		Ready:           a.gate.Ready() && (a.readiness == nil || a.readiness.readinessReady()),
 		Closed:          a.closed,
 		Err:             a.failures.snapshot(),
 		Failures:        a.failures.total,

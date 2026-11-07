@@ -12,6 +12,7 @@ type StopReason string
 const (
 	StopNone            StopReason = ""
 	StopRequested       StopReason = "requested"
+	StopSignal          StopReason = "signal"
 	StopStartupFailure  StopReason = "startup_failed"
 	StopCriticalFailure StopReason = "critical_failed"
 )
@@ -72,11 +73,21 @@ func (a *Application) beginStopReason(reason StopReason, cause error) <-chan str
 	// 同一控制锁串行交接首次保护的日志责任，避免另一请求抢先登记而丢失该次输出。
 	a.stopControl.Lock()
 	defer a.stopControl.Unlock()
+	return a.beginStopLocked(reason, cause, SignalNone)
+}
+
+// beginStopLocked 业务作用：在停止控制权已经串行化时原子保存首因和信号，建立唯一原预算及后台关闭责任。
+// 参数说明：
+// - reason：已由调用方裁决的首次候选原因。
+// - cause：候选原因的原始错误，正常请求或Service信号为nil。
+// - signal：信号停止的固定分类，其它原因使用SignalNone。
+// 返回：原关闭尝试；调用方必须持有stopControl，不能在持有资源或业务任务锁时进入。
+func (a *Application) beginStopLocked(reason StopReason, cause error, signal ShutdownSignal) <-chan struct{} {
 	// 先保护再发布停止通知；收到通知的宿主不能继续利用旧的业务资格。
 	changed, revision := a.gate.protect()
 	a.mu.Lock()
 	if a.stopReason == StopNone {
-		a.stopReason, a.stopErr = reason, cause
+		a.stopReason, a.stopErr, a.stopSignal = reason, cause, signal
 		a.shutdownCtx = context.Background()
 		if a.shutdownTimeout > 0 {
 			// 首次停止固定整条排干链的单调期限，之后阶段切换及重新观察都不能重新授予完整预算。

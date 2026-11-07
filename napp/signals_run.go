@@ -15,6 +15,9 @@ func (b *SignalBroker) readProcessSignals() {
 		}
 		b.stopped = true
 		b.mu.Unlock()
+		if !normal {
+			b.target.fail()
+		}
 		b.cancel()
 		// 只撤销自己的通知通道，不能Reset其它宿主订阅；Stop返回后才证明不再有投递者使用本通道。
 		signal.Stop(b.native)
@@ -45,26 +48,39 @@ func (b *SignalBroker) readProcessSignals() {
 				continue
 			}
 			b.mu.Lock()
-			if !b.stopped {
-				if b.first == SignalNone {
-					b.first = kind
-				} else if b.repeated == SignalNone {
-					b.repeated = kind
-				}
-				if b.received != ^uint64(0) {
-					b.received++
-				}
-				// 通知只唤醒观察者，事实保存在固定状态中；队列满时合并，不能创建信号历史积压。
-				select {
-				case b.observed <- struct{}{}:
-				default:
-				}
-				select {
-				case b.available <- struct{}{}:
-				default:
-				}
+			accepted := !b.stopped
+			b.mu.Unlock()
+			if !accepted {
+				continue
+			}
+			code := -1
+			// 先保护或裁决强退，再发布可被日志观察的信号事实；读取路径不等待普通输出。
+			if b.target != nil {
+				code = b.target.dispatch(kind)
+			}
+			b.mu.Lock()
+			if b.first == SignalNone {
+				b.first = kind
+			} else if b.repeated == SignalNone {
+				b.repeated = kind
+			}
+			if b.received != ^uint64(0) {
+				b.received++
 			}
 			b.mu.Unlock()
+			if code >= 0 {
+				b.forceProcessExit(code)
+			}
+
+			// 通知只唤醒观察者，事实保存在固定状态中；队列满时合并，不能创建信号历史积压。
+			select {
+			case b.observed <- struct{}{}:
+			default:
+			}
+			select {
+			case b.available <- struct{}{}:
+			default:
+			}
 		}
 	}
 }
@@ -81,6 +97,9 @@ func (b *SignalBroker) observeProcessSignals() {
 			b.failed = true
 			b.mu.Unlock()
 		}
+		if b.Snapshot().Failed {
+			b.target.fail()
+		}
 		b.StopAdmission()
 		<-b.readerDone
 		<-b.constructorDone
@@ -92,7 +111,7 @@ func (b *SignalBroker) observeProcessSignals() {
 		}
 		b.finishSignals()
 	}()
-	firstLogged, repeatedLogged := false, false
+	firstLogged, repeatedLogged, forceLogged := false, false, false
 	for {
 		state := b.Snapshot()
 		if state.First != SignalNone && !firstLogged {
@@ -102,6 +121,11 @@ func (b *SignalBroker) observeProcessSignals() {
 		if state.Repeated != SignalNone && !repeatedLogged {
 			repeatedLogged = true
 			applicationLogger.Warn("process termination signal repeated", "operation", "signals_repeated", "signal_owner_id", b.id, "signal", uint8(state.Repeated))
+		}
+		if state.ForceExit && !forceLogged {
+			forceLogged = true
+			applicationLogger.Warn("process force exit requested", "operation", "signals_force_exit", "signal_owner_id", b.id, "owner_id", state.TargetOwnerID, "exit_code", state.ForceExitCode)
+			close(b.forceObserved)
 		}
 		if state.ReaderFinished {
 			normal = true
@@ -121,6 +145,9 @@ func (b *SignalBroker) finishSignals() {
 	observed := false
 	defer func() {
 		_ = recover()
+		if !observed {
+			b.target.fail()
+		}
 		processSignalsMu.Lock()
 		b.mu.Lock()
 		if !observed {

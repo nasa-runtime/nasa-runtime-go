@@ -108,16 +108,17 @@ type Component struct {
 
 // Report 是独立的关闭观察结果，不把等待超时记为工作已终止。
 type Report struct {
-	OwnerID          uint64     // 当前进程内的应用实例身份，用于关联同名组件的不同生命周期。
-	Ready            bool       // 生命周期已开放且显式绑定的动态依赖当前满足就绪策略。
-	Closed           bool       // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
-	Pending          []string   // 尚未确认释放的组件，按依赖准备顺序排列。
-	Err              error      // 首条与最近失败的独立集合；发生省略时包含 ErrFailureHistoryTruncated。
-	Failures         uint64     // 累计非 nil 失败记录数，不去重，达到 uint64 上限后饱和。
-	DroppedFailures  uint64     // 已省略的中间失败记录数，达到 uint64 上限后饱和。
-	StopReason       StopReason // 首次登记的停止分类，后续清理失败不能覆盖。
-	StopErr          error      // 首次停止的原错误引用；显式请求没有业务错误。
-	ShutdownDeadline time.Time  // 首次停止确定的共享绝对期限；零值表示没有全局停机期限。
+	OwnerID          uint64         // 当前进程内的应用实例身份，用于关联同名组件的不同生命周期。
+	Ready            bool           // 生命周期已开放且显式绑定的动态依赖当前满足就绪策略。
+	Closed           bool           // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
+	Pending          []string       // 尚未确认释放的组件，按依赖准备顺序排列。
+	Err              error          // 首条与最近失败的独立集合；发生省略时包含 ErrFailureHistoryTruncated。
+	Failures         uint64         // 累计非 nil 失败记录数，不去重，达到 uint64 上限后饱和。
+	DroppedFailures  uint64         // 已省略的中间失败记录数，达到 uint64 上限后饱和。
+	StopReason       StopReason     // 首次登记的停止分类，后续清理失败不能覆盖。
+	Signal           ShutdownSignal // 首次停止来自进程信号时的固定类别，其它原因为SignalNone。
+	StopErr          error          // 首次停止的原错误引用；显式请求没有业务错误。
+	ShutdownDeadline time.Time      // 首次停止确定的共享绝对期限；零值表示没有全局停机期限。
 }
 
 // Application 拥有冻结计划、共享准入、已取得资源和持续的关闭责任。
@@ -137,6 +138,7 @@ type Application struct {
 	stopControl      sync.Mutex
 	stopRequested    chan struct{}
 	stopReason       StopReason
+	stopSignal       ShutdownSignal
 	stopErr          error
 	shutdownTimeout  time.Duration
 	shutdownCtx      context.Context
@@ -498,6 +500,7 @@ func (a *Application) Snapshot() Report {
 		DroppedFailures:  a.failures.dropped,
 		StopReason:       a.stopReason,
 		StopErr:          a.stopErr,
+		Signal:           a.stopSignal,
 		ShutdownDeadline: a.shutdownDeadline,
 	}
 	for _, component := range a.plan[:a.prepared] {

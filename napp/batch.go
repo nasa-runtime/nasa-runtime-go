@@ -52,6 +52,7 @@ const (
 
 // BatchReport 分开保留业务首因与资源收尾事实，成功业务的ExitCode不会被后续关闭错误覆盖。
 type BatchReport struct {
+	Signal            ShutdownSignal
 	OwnerID           uint64
 	Outcome           BatchOutcome
 	ExitCode          int
@@ -77,6 +78,8 @@ type Batch struct {
 	cancel            context.CancelFunc
 	claimed           bool
 	stopped           bool
+	interrupted       ShutdownSignal
+	controlFailed     bool
 	workStarted       bool
 	workFinished      bool
 	runFinished       bool
@@ -173,7 +176,7 @@ func (b *Batch) prepareBatchWork(ctx context.Context, scope *Scope) error {
 
 // Snapshot 业务作用：分别观察有限正文、Run收尾和原资源的真实完成，不把等待超时当作工作结束。
 // 参数说明: 无。
-// 返回：独立报告；尚无终态时ExitCode为-1，业务成功为0，其它终态为1，原始错误仅供宿主处理。
+// 返回：独立报告；尚无终态时ExitCode为-1，业务成功为0，信号中断为130或143，其它终态为1；原始错误仅供宿主处理。
 func (b *Batch) Snapshot() BatchReport {
 	if b == nil || b.application == nil {
 		return BatchReport{ExitCode: -1}
@@ -189,12 +192,23 @@ func (b *Batch) Snapshot() BatchReport {
 		Stopped:           b.stopped,
 		ObservationFailed: b.observationFailed,
 		PrimaryErr:        b.primary,
+		Signal:            b.interrupted,
 	}
+	controlFailed := b.controlFailed
 	b.mu.Unlock()
 	if report.Outcome == BatchPending || report.Outcome == BatchRunning {
 		report.ExitCode = -1
 	} else if report.Outcome == BatchCompleted {
 		report.ExitCode = 0
+	}
+	if report.Signal != SignalNone {
+		report.ExitCode = report.Signal.ExitCode()
+		report.Outcome = BatchCanceled
+		report.PrimaryErr = errors.Join(ErrBatchInterrupted, report.PrimaryErr)
+	} else if controlFailed {
+		report.ExitCode = 1
+		report.Outcome = BatchFailed
+		report.PrimaryErr = errors.Join(ErrSignalObserver, report.PrimaryErr)
 	}
 	lifecycle := b.application.Snapshot()
 	report.ResourcesClosed = lifecycle.Closed

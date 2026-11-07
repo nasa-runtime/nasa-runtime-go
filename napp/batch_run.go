@@ -130,6 +130,11 @@ func (b *Batch) finishBatchWork() {
 	}()
 	b.mu.Lock()
 	outcome := b.outcome
+	if b.interrupted != SignalNone {
+		outcome = BatchCanceled
+	} else if b.controlFailed {
+		outcome = BatchFailed
+	}
 	b.mu.Unlock()
 	// 正文结局已经固定，先撤销新业务资格，再输出终态；阻塞输出不能延长业务入口寿命。
 	b.stopBatchWork()

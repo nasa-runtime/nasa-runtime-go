@@ -35,6 +35,9 @@ type SignalEvent struct {
 }
 
 type SignalBrokerState struct {
+	TargetOwnerID  uint64
+	ForceExit      bool
+	ForceExitCode  int
 	OwnerID        uint64
 	First          ShutdownSignal
 	Repeated       ShutdownSignal
@@ -46,8 +49,12 @@ type SignalBrokerState struct {
 	Closed         bool
 }
 
-// SignalBroker 拥有本包唯一进程信号订阅及两个固定控制任务，不执行os.Exit或自动关闭Application；使用后不可复制。
+// SignalBroker拥有本包唯一进程信号订阅及两个固定控制任务；独立构造只观察，运行器显式绑定才允许停止与强退，使用后不可复制。
 type SignalBroker struct {
+	target          *processSignalTarget
+	forceExit       bool
+	forceExitCode   int
+	forceObserved   chan struct{}
 	mu              *sync.Mutex
 	id              uint64
 	ctx             context.Context
@@ -76,7 +83,16 @@ type SignalBroker struct {
 // 参数说明：
 // - ctx：控制面的生命周期取消来源，取消后停止订阅，不代表应用资源已排干。
 // 返回：已注册的owner；已有owner在读取、日志或退出时拒绝替代，非法或取消输入不留下未交付订阅。
-func StartProcessSignals(ctx context.Context) (broker *SignalBroker, err error) {
+func StartProcessSignals(ctx context.Context) (*SignalBroker, error) {
+	return startProcessSignals(ctx, nil)
+}
+
+// startProcessSignals 业务作用：建立显式嵌入或进程入口的唯一信号owner，读取任务启动前冻结目标权限。
+// 参数说明：
+// - ctx：订阅寿命，取消仅停止本控制面。
+// - target：nil表示只观察；非nil允许首次保护及停止期间进程退出。
+// 返回：已注册owner，构造失败或异常保留原订阅的实际撤销责任。
+func startProcessSignals(ctx context.Context, target *processSignalTarget) (broker *SignalBroker, err error) {
 	var owned *SignalBroker
 	delivered, launched := false, false
 	defer func() {
@@ -115,6 +131,8 @@ func StartProcessSignals(ctx context.Context) (broker *SignalBroker, err error) 
 	}
 	running, cancel := context.WithCancel(ctx)
 	b := &SignalBroker{
+		target:          target,
+		forceObserved:   make(chan struct{}),
 		mu:              new(sync.Mutex),
 		id:              applicationSequence.Add(1),
 		ctx:             running,
@@ -177,7 +195,14 @@ func (b *SignalBroker) Snapshot() SignalBrokerState {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	targetID := uint64(0)
+	if b.target != nil {
+		targetID = b.target.application.id
+	}
 	return SignalBrokerState{
+		TargetOwnerID:  targetID,
+		ForceExit:      b.forceExit,
+		ForceExitCode:  b.forceExitCode,
 		OwnerID:        b.id,
 		First:          b.first,
 		Repeated:       b.repeated,

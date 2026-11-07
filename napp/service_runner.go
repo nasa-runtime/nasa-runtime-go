@@ -31,6 +31,7 @@ type ServiceReport struct {
 	RunFinished       bool
 	ObservationFailed bool
 	ResourcesClosed   bool
+	Signal            ShutdownSignal
 	StopReason        StopReason
 	ExitCode          int
 	PrimaryErr        error
@@ -113,7 +114,7 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 
 // Snapshot 业务作用：观察原运行的首次停止及真实完成，避免将退出码或等待期限当成依赖已关闭。
 // 参数说明: 无。
-// 返回：独立状态和待关闭名称副本；尚未停止为-1，显式停止为0，启动或关键失败为1。
+// 返回：独立状态和待关闭名称副本；尚未停止为-1，显式停止或首次信号为0，启动或关键失败为1。
 func (r *ServiceRunner) Snapshot() ServiceReport {
 	if r == nil || r.application == nil {
 		return ServiceReport{ExitCode: -1}
@@ -131,9 +132,10 @@ func (r *ServiceRunner) Snapshot() ServiceReport {
 	report.ResourcesClosed, report.Pending = state.Closed, state.Pending
 	report.StopReason, report.PrimaryErr, report.LifecycleErr = state.StopReason, state.StopErr, state.Err
 	report.ShutdownDeadline = state.ShutdownDeadline
+	report.Signal = state.Signal
 	if state.StopReason != StopNone {
 		report.ExitCode = 1
-		if state.StopReason == StopRequested {
+		if state.StopReason == StopRequested || state.StopReason == StopSignal {
 			report.ExitCode = 0
 		}
 	}

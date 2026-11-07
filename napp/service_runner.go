@@ -18,6 +18,7 @@ var (
 // ServiceOptions 的零值使用30秒启动预算与首次停止起算的30秒共享停机预算，最大均为365天。
 // 启动期限撤销业务资格，但仍保留真实启动回调、任务和日志责任。
 type ServiceOptions struct {
+	ShutdownTasks   []GracefulShutdownTask
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration
 }
@@ -82,11 +83,20 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 	if options.ShutdownTimeout == 0 {
 		options.ShutdownTimeout = 30 * time.Second
 	}
+	components, shutdownTasks, err := withShutdownTasks(components, options.ShutdownTasks)
+	if err != nil {
+		return nil, err
+	}
+	options.ShutdownTasks = nil
 	a, supervisor, err := NewServiceWithInitializers(components, initializers, tasks)
 	if err != nil {
 		return nil, err
 	}
 	owned = supervisor
+	a.shutdownTasks = shutdownTasks
+	if shutdownTasks != nil {
+		shutdownTasks.application = a
+	}
 	if err := a.SetShutdownTimeout(options.ShutdownTimeout); err != nil {
 		return nil, err
 	}

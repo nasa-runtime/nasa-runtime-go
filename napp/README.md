@@ -39,6 +39,35 @@
 
 StopAdmission、Close、同步日志及不遵守context的正文均没有强制中断承诺。期限耗尽后仍在执行的回调继续持有资源；完整进程退出由宿主策略负责。Report、ServiceReport和BatchReport中的ShutdownDeadline只提供原截止点的独立观察，零值表示未开始或未设置期限，不是跨进程权威。实际关闭和完成通知发布后释放计时器，原截止点仍保留在报告中。
 
+## 一次性业务停机任务
+
+`ServiceOptions.ShutdownTasks`和`BatchOptions.ShutdownTasks`接收最多256个`GracefulShutdownTask`。每项显式提供Name、Priority和非nil的Run(ctx)，名称使用1至128字节小写ASCII字母、数字、下划线、连字符或点，应用内唯一。构造时复制声明，按Priority升序排列，同优先级保持输入顺序；运行中不能追加或替换。
+
+```go
+options := napp.ServiceOptions{
+    ShutdownTimeout: 30 * time.Second,
+    ShutdownTasks: []napp.GracefulShutdownTask{
+        {
+            Name:     "flush-buffer",
+            Priority: 10,
+            Run:      flushBuffer,
+        },
+    },
+}
+```
+
+flushBuffer由宿主提供，签名为func(context.Context) error，用于一次性业务收尾。动作可以借用仍受保护的底层资源，必须等待自己派生的工作；不能关闭由组件拥有的资源，也不能等待当前运行器或任务组自身完成。非空组占一个额外组件名额，`napp.shutdown.tasks`是保留名称；其依赖全部输入组件的边也计入16384条总量，初始化和Batch内部工作组件继续占各自名额。
+
+Service先排干受管任务，再关闭initializer，随后执行业务停机任务，最后关闭显式资源；因此动作不能依赖已经由initializer.Close释放的对象。Batch先等正文及其日志真实退出，再执行业务停机任务，随后关闭initializer和显式资源。两种模式都沿依赖图保护动作所借用的显式资源。只有组Prepare实际进入才授予动作执行资格；启动前停止或更早的资源准备失败会把全部动作标为Skipped，不调用正文。
+
+组开始时，从首次停止的原绝对期限中一次扣除尾部预留：剩余时间的十分之一，最少100毫秒、最多1秒且不超过剩余时间。每项得到当前组余量除以尚未开始项数的子期限，不重复扣除尾部预留。期限不足时，未开始项标为Abandoned；正在执行的动作会收到context取消。Go无法强制中止任意goroutine，组仍等待原正文、defer和终态日志实际结束；忽略取消的动作可能消耗后续项的全部份额，尾部预留也不保证底层Close按时完成。
+
+动作只执行一次。普通错误、panic、Goexit和超时分别记录Failed、Panicked、Exited和TimedOut，单项失败不阻止仍有预算的后续动作；panic和Goexit只保存固定错误，不记录异常正文。错误进入应用有界次要历史，不改变Service首次停止原因或成功Batch的退出码。组真实完成后允许继续关闭资源；之后资源Close失败可重试，但动作不会重跑。观察超时仍保留原组责任，后续Wait不能延长动作期限。
+
+`ShutdownTasks()`返回独立`GracefulShutdownReport`。Entered表示组Prepare已进入，Started表示原关闭协调器已受理，Deadline是扣除尾部预留后的组期限。Tasks包含固定ID、名称、优先级、子期限、业务结局、错误及Started/Finished。已开始项的Finished晚于真实正文、defer和终态输出；未开始项可先发布Skipped或Abandoned，组Finished仍等待汇总日志退出。Pending只计算未形成终态的项，不能替代组Finished，组Finished也不能替代应用ResourcesClosed。
+
+日志通过nalog.For("napp")输出固定组和任务身份，不输出名称、错误正文或panic值；计划拒绝使用固定限频与恢复事件。同步输出阻塞时继续保留依赖，输出panic或Goexit记录ObservationFailed并收回真实执行责任，不遗失完成通知。
+
 ## 动态依赖就绪与业务准入
 
 `NewReadinessRegistry`冻结最多256个依赖，`Contributor(name)`只取得已有项的更新能力，不会新增目录。组件名称沿256字节资源身份规则，依赖名全局唯一，使用1至128字节小写ASCII字母、数字、下划线、连字符或点。每项冻结是否关键、连续失败和恢复阈值，以及新鲜度窗口；两个阈值必须大于零，StaleAfter为零时不检查新鲜度，正值最大365天。

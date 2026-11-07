@@ -153,6 +153,7 @@ type Application struct {
 
 	readiness            *ReadinessRegistry
 	initializerReadiness *ReadinessRegistry
+	shutdownTasks        *shutdownTaskGroup
 	readinessFault       nalog.EventGate
 }
 
@@ -407,6 +408,13 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 			cancel()
 		}
 	}()
+	if a.shutdownTasks != nil {
+		// 早期启动失败可能尚未进入收尾组件，仍须收回其登记及终态日志责任，不能永久留下待执行项。
+		if err := a.shutdownTasks.closeUnprepared(); err != nil {
+			a.observeFailureHistory(a.recordFailure(err))
+			return
+		}
+	}
 	for i := len(plan) - 1; i >= 0; i-- {
 		component := a.plan[plan[i]]
 		err := a.runPhase(plan[i], stageStop, func() error {

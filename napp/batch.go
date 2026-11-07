@@ -31,6 +31,7 @@ type BatchResource struct {
 // BatchOptions 的零值使用30秒启动预算和首次停止起算的30秒共享停机预算，最大均为365天。
 // 超时只请求协作取消或停止当前观察，不能截断真实回调、工作负载及其defer。
 type BatchOptions struct {
+	ShutdownTasks   []GracefulShutdownTask
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration
 }
@@ -131,6 +132,14 @@ func NewBatch(resources []BatchResource, workload func(context.Context, *Scope) 
 			Close:         resource.Close,
 		})
 	}
+	plan, shutdownTasks, err := withShutdownTasks(plan, options.ShutdownTasks)
+	if err != nil {
+		return nil, err
+	}
+	b.options.ShutdownTasks = nil
+	if shutdownTasks != nil {
+		dependencies = append(dependencies, shutdownTasksComponent)
+	}
 	plan = append(plan, Component{
 		Name:          batchWorkComponent,
 		Dependencies:  dependencies,
@@ -141,6 +150,10 @@ func NewBatch(resources []BatchResource, workload func(context.Context, *Scope) 
 	b.application, err = New(plan...)
 	if err != nil {
 		return nil, err
+	}
+	b.application.shutdownTasks = shutdownTasks
+	if shutdownTasks != nil {
+		shutdownTasks.application = b.application
 	}
 	if err := b.application.SetShutdownTimeout(options.ShutdownTimeout); err != nil {
 		return nil, err

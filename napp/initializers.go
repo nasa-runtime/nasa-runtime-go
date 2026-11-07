@@ -1,0 +1,219 @@
+package napp
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"nasa/nalog"
+)
+
+const (
+	MaxInitializers        = 256
+	MaxInitializerRequires = 32
+	initializerComponent   = "napp.initializers"
+)
+
+var (
+	ErrInitializerPlan  = errors.New("napp: invalid initializer plan")
+	ErrInitializerPanic = errors.New("napp: initializer panicked")
+)
+
+// Initializer 是有限的一次性三阶段初始化；所有回调须等待自身派生操作，不能登记常驻任务或使用Goexit。
+type Initializer struct {
+	Name string
+	// Order只裁决当前无前置依赖的节点，越小越先；零值为0，同优先级按Name排序。
+	Order      int32
+	Requires   []string
+	Before     func(context.Context, *Scope) error
+	Initialize func(context.Context, *Scope) error
+	After      func(context.Context, *Scope) error
+	// Close在本项开始进入Before后取得部分初始化的回收责任；nil表示没有自有副作用。
+	Close func() error
+}
+
+type initializerEntry struct {
+	spec     Initializer
+	touched  bool
+	released bool
+	faults   [4]nalog.EventGate
+}
+
+// initializerPlan只由Application的串行启动和关闭过程访问，未退出的启动栈始终阻止关闭。
+type initializerPlan struct {
+	entries []initializerEntry
+	ownerID uint64
+}
+
+// NewServiceWithInitializers 业务作用：在全部显式组件准备后、任何组件Start和Service任务之前执行固定初始化屏障。
+// 参数说明：
+// - components：显式资源组件；非空初始化计划占一个内部组件名额，输入最多1023个。
+// - initializers：最多256项有限初始化，三轮共用按依赖、Order、Name确定的顺序。
+// - tasks：沿NewService合同冻结的静态Critical或Background任务。
+// 返回：尚未启动的Application和任务观察器；任一初始化失败均保持业务关闭并回收已进入的初始化及资源。
+func NewServiceWithInitializers(components []Component, initializers []Initializer, tasks []ManagedTask) (application *Application, supervisor *TaskSupervisor, err error) {
+	defer func() {
+		observeInitializerPlan(err)
+	}()
+	plan, err := freezeInitializers(initializers)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(plan.entries) == 0 {
+		return NewService(components, tasks)
+	}
+	dependencies, err := initializerDependencies(components)
+	if err != nil {
+		return nil, nil, err
+	}
+	owned := append([]Component(nil), components...)
+	owned = append(owned, Component{
+		Name:         initializerComponent,
+		Dependencies: dependencies,
+		Prepare:      plan.prepareInitializers,
+		Close:        plan.closeInitializers,
+	})
+	return NewService(owned, tasks)
+}
+
+// NewBatchWithInitializers 业务作用：在全部资源准备后、有限Batch正文之前执行相同的三轮初始化屏障。
+// 参数说明：
+// - resources：显式Batch资源，非空初始化计划时最多1023个。
+// - initializers：固定的一次性初始化，不包含Hosted任务工厂、动态注册或条件启用。
+// - workload：资源及全部初始化成功后才执行的唯一有限正文。
+// - options：沿NewBatch的独立启动与收尾观察预算。
+// 返回：尚未运行的Batch；非法静态计划在任何回调前拒绝，运行结果与关闭责任沿Batch合同。
+func NewBatchWithInitializers(resources []BatchResource, initializers []Initializer, workload func(context.Context, *Scope) error, options BatchOptions) (batch *Batch, err error) {
+	defer func() {
+		observeInitializerPlan(err)
+	}()
+	plan, err := freezeInitializers(initializers)
+	if err != nil {
+		return nil, err
+	}
+	if len(plan.entries) == 0 {
+		return NewBatch(resources, workload, options)
+	}
+	if len(resources) > 1023 {
+		return nil, ErrInitializerPlan
+	}
+	components := make([]Component, len(resources))
+	for index, resource := range resources {
+		components[index].Name = resource.Name
+		components[index].Dependencies = resource.Dependencies
+	}
+	dependencies, err := initializerDependencies(components)
+	if err != nil {
+		return nil, err
+	}
+	owned := append([]BatchResource(nil), resources...)
+	owned = append(owned, BatchResource{
+		Name:         initializerComponent,
+		Dependencies: dependencies,
+		Prepare:      plan.prepareInitializers,
+		Close:        plan.closeInitializers,
+	})
+	return NewBatch(owned, workload, options)
+}
+
+// initializerDependencies 业务作用：把初始化owner固定在全部资源准备之后，避免遗漏未被单项显式提及的资源屏障。
+// 参数说明：
+// - components：仍由最终Application构造器验证完整依赖图的资源列表。
+// 返回：独立的直接依赖名称列表；容量、保留名称或总输入边界非法时拒绝，不执行资源回调。
+func initializerDependencies(components []Component) ([]string, error) {
+	if len(components) > 1023 {
+		return nil, ErrInitializerPlan
+	}
+	dependencies := make([]string, len(components))
+	edges := len(components)
+	for index, component := range components {
+		if component.Name == initializerComponent || len(component.Dependencies) > 16384-edges {
+			return nil, ErrInitializerPlan
+		}
+		edges += len(component.Dependencies)
+		dependencies[index] = component.Name
+	}
+	return dependencies, nil
+}
+
+// freezeInitializers 业务作用：在资源I/O前冻结有界初始化身份、回调和稳定拓扑顺序，保证三轮屏障使用同一计划。
+// 参数说明：
+// - initializers：全部显式启用的初始化，名称为1至128字节小写ASCII、数字、下划线、连字符或点。
+// 返回：独立计划；重复、缺失、自依赖、依赖环及超限统一拒绝，不调用业务闭包。
+func freezeInitializers(initializers []Initializer) (plan *initializerPlan, err error) {
+	if len(initializers) > MaxInitializers {
+		return nil, ErrInitializerPlan
+	}
+	frozen := make([]Initializer, len(initializers))
+	byName := make(map[string]int, len(initializers))
+	for index, spec := range initializers {
+		if !validInitializerName(spec.Name) || len(spec.Requires) > MaxInitializerRequires {
+			return nil, ErrInitializerPlan
+		}
+		if _, exists := byName[spec.Name]; exists {
+			return nil, ErrInitializerPlan
+		}
+		spec.Name = strings.Clone(spec.Name)
+		spec.Requires = append([]string(nil), spec.Requires...)
+		seen := make(map[string]bool, len(spec.Requires))
+		for dependencyIndex, dependency := range spec.Requires {
+			if !validInitializerName(dependency) || dependency == spec.Name || seen[dependency] {
+				return nil, ErrInitializerPlan
+			}
+			seen[dependency] = true
+			spec.Requires[dependencyIndex] = strings.Clone(dependency)
+		}
+		byName[spec.Name] = index
+		frozen[index] = spec
+	}
+	for _, spec := range frozen {
+		for _, dependency := range spec.Requires {
+			if _, exists := byName[dependency]; !exists {
+				return nil, ErrInitializerPlan
+			}
+		}
+	}
+	ordered := make([]initializerEntry, 0, len(frozen))
+	completed := make(map[string]bool, len(frozen))
+	for len(ordered) != len(frozen) {
+		chosen := -1
+		for index, spec := range frozen {
+			if completed[spec.Name] {
+				continue
+			}
+			ready := true
+			for _, dependency := range spec.Requires {
+				if !completed[dependency] {
+					ready = false
+					break
+				}
+			}
+			if ready && (chosen == -1 || spec.Order < frozen[chosen].Order || spec.Order == frozen[chosen].Order && spec.Name < frozen[chosen].Name) {
+				chosen = index
+			}
+		}
+		if chosen == -1 {
+			return nil, ErrInitializerPlan
+		}
+		completed[frozen[chosen].Name] = true
+		ordered = append(ordered, initializerEntry{spec: frozen[chosen]})
+	}
+	return &initializerPlan{entries: ordered}, nil
+}
+
+// validInitializerName 业务作用：限制静态初始化身份的大小和字符集合，避免不受限名称进入依赖计划。
+// 参数说明：
+// - name：不可自动改写的初始化名称。
+// 返回：仅1至128字节小写ASCII、数字、下划线、连字符和点合法。
+func validInitializerName(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	for index := range len(name) {
+		value := name[index]
+		if !(value >= 'a' && value <= 'z' || value >= '0' && value <= '9' || value == '_' || value == '-' || value == '.') {
+			return false
+		}
+	}
+	return true
+}

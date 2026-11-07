@@ -68,6 +68,37 @@ Snapshot的Tasks是最多256项的独立结果列表，Outcome表示正文结局
 
 这是启动前固定的任务集合，不提供动态注册、重启策略、进程信号接管或外部goroutine追踪。原Component生命周期回调的Goexit限制仍然适用；任务Run是另外受监督的执行边界。未进入Prepare便关闭的应用没有启动该任务owner，此时使用应用关闭报告，不把未启动集合当成已运行的监督器。
 
+## 静态初始化屏障
+
+`NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，不使用包init、动态注册、条件工厂或Hosted任务；常驻工作继续由NewService的显式任务列表管理。
+
+```go
+initializers := []napp.Initializer{
+    {
+        Name:       "catalog",
+        Order:      100,
+        Before:     checkCatalog,
+        Initialize: loadCatalog,
+        Close:      closeCatalog,
+    },
+    {
+        Name:     "indexes",
+        Requires: []string{"catalog"},
+        After:    warmIndexes,
+        Close:    closeIndexes,
+    },
+}
+app, supervision, err := napp.NewServiceWithInitializers(components, initializers, tasks)
+```
+
+最多`MaxInitializers = 256`项，每项最多`MaxInitializerRequires = 32`个直接前置初始化。名称为1至128字节，仅接受小写ASCII字母、数字、下划线、连字符和点。重复、缺失、自依赖和环全部拒绝。依赖边优先；当前可执行节点按Order从小到大选择，同值按Name字典序，Order零值为0。每一轮使用相同排序，先全部Before，再全部Initialize，最后全部After；空回调视为无动作成功。
+
+非空初始化计划占一个内部组件名额，输入资源或组件最多1023个；`napp.initializers`是保留名称，其依赖全部输入组件的边也计入16384条组件依赖总量。初始化之间的Requires单独受32项上限约束。传入Scope已经冻结，只能Lookup全部输入资源中的小接口，不能Provide新资源；初始化副作用使用显式Close承担撤销责任。
+
+三轮共用所属应用的启动ctx，阶段切换不会延长期限。失败立即阻止剩余阶段和业务开放；panic转固定ErrInitializerPanic。回调必须协作取消、等待自身派生操作，不能使用Goexit或创建未受管常驻工作。首次进入某项Before之前即登记该项Close责任，因此Close必须容忍部分初始化；未进入项不执行Close。
+
+停止时，应用先等待真实任务和启动回调退出，再逆初始化顺序Close，最后关闭资源。某项关闭失败保留该项及更早项和资源依赖，可再次Shutdown或Batch.Wait；已成功关闭项不会重复执行，即使成功后的日志异常。等待超时仍沿原Application或Batch合同保留真实责任。该入口不自动补偿任意外部事务，也不根据名称自动建立连接或迁移数据库。
+
 ## Batch 有限工作负载
 
 `NewBatch(resources, workload, options)`准备显式资源，执行一次有限正文，再按真实责任排干和关闭依赖。Batch不提供Service Ready或常驻任务注册；BatchResource只有Prepare、StopAdmission、Drain、Close，不包含Start。资源最多1024个、输入依赖边合计最多16384，名称沿256字节身份规则；`napp.batch.work`为内部保留名称。准备失败时正文不会执行，部分初始化仍沿原Component合同回收。

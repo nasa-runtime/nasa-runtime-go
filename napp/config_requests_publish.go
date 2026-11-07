@@ -13,6 +13,17 @@ import (
 // - next：完整已绑定视图，版本必须为expected加一，调用期间保持句柄稳定；宿主事先完成来源复验与目标应用事实。
 // 返回：报告分别说明发布与旧代退役；Published为true时即使等待失败新代也已生效，旧代未退役时下一次Publish立即拒忙。
 func (s *ConfigRequestStore) Publish(ctx context.Context, expected uint64, next *ConfigView) (report ConfigRequestPublication, err error) {
+	return s.publishConfigRequests(ctx, expected, next, nil)
+}
+
+// publishConfigRequests 业务作用：在独立材料完整准备后复核来源资格，再进入唯一请求选代提交点。
+// 参数说明：
+// - ctx：候选准备、提交复核与旧代等待预算。
+// - expected：必须仍匹配的当前版本。
+// - next：完整同代候选。
+// - validate：可选的内部来源复验，在锁外执行且不授予其它发布者资格。
+// 返回：保持实际发布和退役事实；复验失败清除未发布材料，异常停止后续动作。
+func (s *ConfigRequestStore) publishConfigRequests(ctx context.Context, expected uint64, next *ConfigView, validate func() error) (report ConfigRequestPublication, err error) {
 	var state *configRequestState
 	var candidate *ConfigViewOwner
 	entered, normal := false, false
@@ -90,6 +101,13 @@ func (s *ConfigRequestStore) Publish(ctx context.Context, expected uint64, next 
 	if err != nil {
 		normal = true
 		return report, err
+	}
+	if validate != nil {
+		// 来源复验必须晚于材料复制等实际准备；不能在发布锁内执行外部读取或诊断。
+		if err := validate(); err != nil {
+			normal = true
+			return report, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		normal = true

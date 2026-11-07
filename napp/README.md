@@ -413,6 +413,42 @@ initialView、nextView和`recordPublishedVersion`由宿主提供。宿主先完�
 
 这个发布槽不自动同步原ConfigStore，不实现订阅或目标安装，也不自动接入FileConfigReloader。宿主应为同一业务读取路径明确选择发布入口，不能把两个独立发布槽的依次更新视为一次原子提交。
 
+### 文件配置与材料的请求重载
+
+`NewFileConfigRequestReloader(ctx, source, initial, resolver, options)`把已有FileConfigSource、它交付的初始候选和固定ConfigSecretResolver连接到独立请求入口。构造准备版本1，`Use`读取同代脱敏配置和材料，`Reload`执行一轮完整重载，`Close`停止并排干。目标状态始终为空：这个入口服务于请求读取，不声明数据库、HTTP客户端等资源已完成安装，也不更新原ConfigStore或FileConfigReloader。
+
+```go
+requests, err := napp.NewFileConfigRequestReloader(ctx, source, initial, resolver, napp.FileConfigRequestOptions{
+    Requests: nasecret.SnapshotOwnerOptions{
+        Bytes:  4 << 20,
+        Uses:   32,
+        Copies: 16,
+    },
+})
+if err != nil {
+    return err
+}
+report, err := requests.Reload(ctx)
+if report.Changed {
+    recordPublishedVersion(report.Version)
+}
+if err != nil {
+    return err
+}
+```
+
+source、initial、resolver和记录函数由宿主提供。来源继续冻结导入、profile、环境权限、yml/nacos/secret_providers控制合同；resolver继续固定活动ID及确切config_path、env、file、provider权限。没有隐式启用全部秘密声明或建立provider。请求通过`requests.Use(ctx, action)`取得ConfigReadView，材料只在作用域内可读。可选Validate在脱敏投影上校验业务结构，不能安装资源；失败保留当前代，原始错误不进入诊断。
+
+每轮先取得唯一重载名额，再完整加载候选并复验配置文件，解析全部声明和活动材料。原候选与脱敏投影的确定JSON分别最多1MiB；前者在材料读取之前检查，后者在投影后检查。文件与provider材料每轮重读，环境来自启动时冻结的快照。比较脱敏配置和活动材料内容，相同内容不推进请求版本；仅材料变化也发布下一代。版本达到最大uint64后拒绝后续Reload，序号不回绕。
+
+发布前完成独立材料复制，然后清除临时材料、再次完整复验配置文件并接受来源观察，最后在请求门禁内交换完整代。配置文件在准备期间发生已知变化时拒绝候选。来源观察和请求版本是两个事实：来源注释或排版变化可以只推进观察；文件/provider材料单独变化可以只推进请求版本。`Changed=true`表示新代已发布，发布后等待错误不会撤回；RetirementComplete表示旧代实际读者及退役日志已结束。同值成功时它为true。
+
+一次最多进行一轮完整读取。旧请求尚未退役时，下一轮Reload在来源和材料读取前立即返回ErrConfigReloadBusy。请求槽沿每代Bytes/Uses/Copies额度，最多保留当前与候选或旧代两份私有材料；解析阶段另外持有受resolver预算限制的临时材料及逐项摘要复制，不能把两代额度当作整个进程的RSS上限。比较基线只保留私有摘要，不额外长期保留旧材料正文，也不公开摘要。
+
+Close先停止后续重载与请求，取消正在进行的来源预算；实际provider、读取、清理和同步日志仍须真正退出。超时后，原准备调用及最后请求继续承担清理责任。Snapshot.Reloading包括准备、发布等待、临时清除和终态日志，Requests.Version取实际已发布代号。准备或发布异常永久保护入口，Close保留固定失败；正常校验拒绝或取消允许后续重试。不要在自身Use内无限等待Reload或Close。
+
+调用方负责触发Reload；此入口不创建轮询、文件监听或provider推送订阅。它复验配置文件证据，不声称多个外部材料来源组成原子事务，也不保证复验之后外部文件或远端值不会再次变化。文件根、来源和provider集合由宿主管理，必须在本入口真实排干后再关闭。原始候选字符串、请求交付的字节和普通配置副本仍由各自持有者负责。
+
 ### 固定路径与目标状态
 
 `Lookup(ctx, path)` 只复制同一快照中的选定子树，沿用 naml 的严格字段与数组路径；空串表示根，最多4096字节和128段，不把 `/` 当作分隔符。存在的 null 与缺失分别返回 `nil, true, nil` 和 `nil, false, nil`。完整路径在遍历前校验，路径、逐节点复制和交付前均有取消边界。

@@ -1,0 +1,226 @@
+package napp
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+
+	"nasa/naml"
+	"nasa/nasecret"
+)
+
+// FileConfigRequestOptions 固定受管请求的每代额度和脱敏配置的业务校验，不授予新的材料来源权限。
+type FileConfigRequestOptions struct {
+	Requests nasecret.SnapshotOwnerOptions
+	// Validate 在材料解析后、请求发布前校验脱敏配置；只校验，不安装资源或改变当前业务状态。
+	Validate func(context.Context, *naml.Resolution) error
+}
+
+// FileConfigRequestReloader 将固定文件来源和材料解析连接到唯一受管请求发布槽。
+// 使用后不可复制；借入的文件根、source和provider必须覆盖实际Reload、Use及Close责任。
+// 只发布请求读取视图，不安装组件资源、不驱动原ConfigStore、不创建后台轮询。
+type FileConfigRequestReloader struct {
+	mu       *sync.Mutex
+	source   *FileConfigSource
+	resolver ConfigSecretResolver
+	options  FileConfigRequestOptions
+	requests *ConfigRequestStore
+	identity fileRequestIdentity
+	active   bool
+	stopped  bool
+	failed   bool
+	done     chan struct{}
+	cancel   context.CancelFunc
+}
+
+type fileRequestIdentity struct {
+	config  [32]byte
+	secrets [32]byte
+}
+
+// FileConfigRequestState 描述来源重载责任和同代请求状态，不含路径、材料身份、摘要或配置正文。
+type FileConfigRequestState struct {
+	Requests  ConfigRequestState
+	Reloading bool
+	Stopped   bool
+	Failed    bool
+	// Closed 只表示准备调用退出且私有材料全部退役，Close还等待本次同步观测结束。
+	Closed bool
+}
+
+// FileConfigRequestReport 将来源观察与请求发布分开；材料独立变化可以发布新代而不推进来源观察。
+type FileConfigRequestReport struct {
+	ObservationRevision uint64
+	Version             uint64
+	Changed             bool
+	RetirementComplete  bool
+}
+
+// NewFileConfigRequestReloader 业务作用：从固定来源准备首代脱敏配置与材料，为业务建立独立的受管读取及重载入口。
+// 参数说明：
+// - ctx：来源复验、声明解析、材料准备和交付前的取消与期限，不抢占实际读取或日志。
+// - source：已冻结来源权威的实例，调用期间与之后保持句柄稳定。
+// - initial：同一来源交付的完整候选，全部确定JSON最多1MiB；仍由宿主管理原候选字符串。
+// - resolver：宿主已固定活动ID及确切权限的准备器，复制其不可变句柄，不自动选择声明或建立provider。
+// - options：请求额度和可选的脱敏结构校验；普通配置及材料变化均可产生新代。
+// 返回：版本1的独立入口，初始目标状态为空；失败关闭未交付副本，不接管借入的来源或provider生命周期。
+func NewFileConfigRequestReloader(ctx context.Context, source *FileConfigSource, initial *FileConfigCandidate, resolver *ConfigSecretResolver, options FileConfigRequestOptions) (result *FileConfigRequestReloader, err error) {
+	var owned *FileConfigRequestReloader
+	normal, delivered := false, false
+	defer func() {
+		defer func() {
+			if !delivered && owned != nil && owned.requests != nil {
+				// 尚未交付的请求槽没有外部使用者，构造观测异常也不能遗失材料退役责任。
+				owned.requests.Close(context.Background())
+			}
+		}()
+		observeFileRequests(0, FileConfigRequestReport{}, normal, err)
+		delivered = normal && err == nil
+	}()
+	if ctx == nil || source == nil || source.loader == nil || initial == nil || initial.source != source || initial.config == nil || resolver == nil || resolver.bytes <= 0 {
+		normal = true
+		return nil, ErrConfigReloadInvalid
+	}
+	limits := options.Requests
+	if limits.Bytes < 0 || limits.Bytes > nasecret.MaxSnapshotBytes || limits.Uses < 0 || limits.Uses > 256 || limits.Copies < 0 || limits.Copies > 256 {
+		normal = true
+		return nil, ErrConfigReloadInvalid
+	}
+	owned = &FileConfigRequestReloader{
+		mu:       new(sync.Mutex),
+		source:   source,
+		resolver: *resolver,
+		options:  options,
+	}
+	observation := source.Observation()
+	view, material, identity, err := owned.prepareFileRequests(ctx, initial, 1)
+	if err != nil {
+		normal = true
+		return nil, err
+	}
+	defer func() {
+		completed := normal
+		normal = false
+		material.Destroy()
+		normal = completed
+	}()
+	owned.requests, err = NewConfigRequestStore(ctx, view, options.Requests)
+	if err != nil {
+		normal = true
+		return nil, err
+	}
+	// 完整材料复制及业务校验之后才接受来源；两次读取之间的文件变化不能成为首代请求视图。
+	if _, _, err = source.AcceptObservation(ctx, initial, observation.Revision); err != nil {
+		normal = true
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		normal = true
+		return nil, err
+	}
+	owned.identity = identity
+	normal = true
+	return owned, nil
+}
+
+// Use 业务作用：从当前已发布的完整代际执行一次配置与材料读取，期间换代不改变该请求的历史视图。
+// 参数说明：
+// - ctx：实际请求及材料复制预算。
+// - action：同步业务回调，必须等待自身启动的子操作；材料资格随作用域退出撤销。
+// 返回：沿受管请求槽的容量、关闭和业务结果语义，回调错误或异常不自动停止整个只读入口。
+func (r *FileConfigRequestReloader) Use(ctx context.Context, action func(*ConfigReadView) error) error {
+	if r == nil || r.requests == nil {
+		return (*ConfigRequestStore)(nil).Use(ctx, action)
+	}
+	return r.requests.Use(ctx, action)
+}
+
+// Snapshot 业务作用：同时观察真实材料责任及文件重载是否仍在进行，不等待来源或日志。
+// 参数说明: 无。
+// 返回：有限状态；请求版本取实际发布槽，即使发布后日志异常仍保留已经生效的代号。
+func (r *FileConfigRequestReloader) Snapshot() FileConfigRequestState {
+	if r == nil || r.requests == nil {
+		return FileConfigRequestState{
+			Requests: (*ConfigRequestStore)(nil).Snapshot(),
+			Stopped:  true,
+			Closed:   true,
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	requests := r.requests.Snapshot()
+	return FileConfigRequestState{
+		Requests:  requests,
+		Reloading: r.active,
+		Stopped:   r.stopped || requests.Stopped,
+		Failed:    r.failed || requests.Failed,
+		Closed:    r.stopped && !r.active && requests.Closed,
+	}
+}
+
+// Close 业务作用：停止来源重载和新请求，取消已受理来源预算，并等待实际准备、请求、材料及日志退出。
+// 参数说明：
+// - ctx：本次等待预算，超时不放弃准备者或最后请求的清理责任；不得在自身Use内无限等待。
+// 返回：所有实际责任结束才成功；保护状态保持固定失败，不关闭借入的文件根、来源或provider集合。
+func (r *FileConfigRequestReloader) Close(ctx context.Context) (err error) {
+	normal := false
+	defer func() {
+		observeFileRequests(2, FileConfigRequestReport{}, normal, err)
+	}()
+	if ctx == nil || r == nil || r.requests == nil {
+		normal = true
+		return ErrConfigReloadInvalid
+	}
+	r.mu.Lock()
+	// 同时撤销后续重载并取得当前真实调用的通知，不能让取消后的等待者启动替代读取。
+	r.stopped = true
+	done, cancel := r.done, r.cancel
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	closeErr := r.requests.Close(ctx)
+	if done != nil {
+		err = waitConfigRequestCompletion(ctx, done, func() error {
+			return nil
+		})
+	}
+	if r.Snapshot().Failed {
+		err = errors.Join(err, ErrConfigRequestsFailed)
+	}
+	normal = true
+	return errors.Join(err, closeErr)
+}
+
+// protectFileRequests 业务作用：对准备或发布异常先永久关闭新动作资格，再保留原材料和真实清理责任。
+// 参数说明: 无。
+// 返回：后续只允许已经受理请求结束及显式Close，不把异常期间的候选当作可继续使用的比较基线。
+func (r *FileConfigRequestReloader) protectFileRequests() {
+	r.mu.Lock()
+	r.stopped = true
+	r.failed = true
+	r.mu.Unlock()
+	r.requests.state.protectRequests()
+}
+
+// String 业务作用：避免格式化暴露来源、权限、配置和材料摘要。
+// 参数说明: 无。
+// 返回：固定类型名称。
+func (r FileConfigRequestReloader) String() string {
+	return "napp.FileConfigRequestReloader"
+}
+
+// GoString 业务作用：保持详细格式化中的私有配置保护。
+// 参数说明: 无。
+// 返回：固定类型名称。
+func (r FileConfigRequestReloader) GoString() string {
+	return r.String()
+}
+
+// LogValue 业务作用：阻止结构化日志递归展开来源和材料身份。
+// 参数说明: 无。
+// 返回：固定类型文本。
+func (r FileConfigRequestReloader) LogValue() slog.Value {
+	return slog.StringValue(r.String())
+}

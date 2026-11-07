@@ -86,18 +86,10 @@ func (g *Gate) activate() error {
 // 参数说明: 无。
 // 返回：无返回值；关闭不可逆且可重复。
 func (g *Gate) stop() {
-	g.mu.Lock()
-	changed := !g.closed
-	g.closed = true
-	g.open = false
-	if changed {
-		g.revision++
-	}
-	revision := g.revision
-	g.mu.Unlock()
+	changed, revision := g.protect()
 	// 先撤销准入再执行日志 I/O，输出阻塞不能延后保护态；序号区分并发观察顺序。
-	if changed && g.logger != nil {
-		g.logger.Info("application admission closed", "operation", "admission_stop", "state_sequence", revision)
+	if changed {
+		g.observeStop(revision)
 	}
 }
 
@@ -115,13 +107,15 @@ type Component struct {
 
 // Report 是独立的关闭观察结果，不把等待超时记为工作已终止。
 type Report struct {
-	OwnerID         uint64   // 当前进程内的应用实例身份，用于关联同名组件的不同生命周期。
-	Ready           bool     // 生命周期已开放且显式绑定的动态依赖当前满足就绪策略。
-	Closed          bool     // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
-	Pending         []string // 尚未确认释放的组件，按依赖准备顺序排列。
-	Err             error    // 首条与最近失败的独立集合；发生省略时包含 ErrFailureHistoryTruncated。
-	Failures        uint64   // 累计非 nil 失败记录数，不去重，达到 uint64 上限后饱和。
-	DroppedFailures uint64   // 已省略的中间失败记录数，达到 uint64 上限后饱和。
+	OwnerID         uint64     // 当前进程内的应用实例身份，用于关联同名组件的不同生命周期。
+	Ready           bool       // 生命周期已开放且显式绑定的动态依赖当前满足就绪策略。
+	Closed          bool       // 是否完成全部关闭动作；关闭错误仍通过 Err 暴露。
+	Pending         []string   // 尚未确认释放的组件，按依赖准备顺序排列。
+	Err             error      // 首条与最近失败的独立集合；发生省略时包含 ErrFailureHistoryTruncated。
+	Failures        uint64     // 累计非 nil 失败记录数，不去重，达到 uint64 上限后饱和。
+	DroppedFailures uint64     // 已省略的中间失败记录数，达到 uint64 上限后饱和。
+	StopReason      StopReason // 首次登记的停止分类，后续清理失败不能覆盖。
+	StopErr         error      // 首次停止的原错误引用；显式请求没有业务错误。
 }
 
 // Application 拥有冻结计划、共享准入、已取得资源和持续的关闭责任。
@@ -138,6 +132,10 @@ type Application struct {
 	startupDone   chan struct{}
 	stopAttempt   chan struct{}
 	startCancel   context.CancelFunc
+	stopControl   sync.Mutex
+	stopRequested chan struct{}
+	stopReason    StopReason
+	stopErr       error
 	failures      failureHistory
 	id            uint64
 	logger        *slog.Logger
@@ -216,11 +214,12 @@ func New(components ...Component) (application *Application, result error) {
 			entries:       make(map[resourceKey]resourceEntry),
 			applicationID: id,
 		},
-		released:     make(map[string]bool),
-		startupDone:  make(chan struct{}),
-		id:           id,
-		logger:       logger,
-		observations: make([]componentObservation, len(plan)),
+		released:      make(map[string]bool),
+		startupDone:   make(chan struct{}),
+		stopRequested: make(chan struct{}),
+		id:            id,
+		logger:        logger,
+		observations:  make([]componentObservation, len(plan)),
 	}, nil
 }
 
@@ -259,7 +258,7 @@ func (a *Application) Start(ctx context.Context) error {
 	a.observeFailureHistory(truncated)
 	if err != nil {
 		// 回收不使用已经取消的启动 context；调用者只限制观察时间，资源仍归原 owner。
-		return a.Shutdown(ctx)
+		return a.waitStopAttempt(ctx, a.beginStopReason(StopStartupFailure, err))
 	}
 	return nil
 }
@@ -314,7 +313,15 @@ func (a *Application) startPlan(ctx context.Context) error {
 // - ctx：本次等待的总期限，不为各组件重新创建预算。
 // 返回：有限历史错误集合，或本次等待错误；超时不会提前关闭依赖，历史省略由 ErrFailureHistoryTruncated 表达。
 func (a *Application) Shutdown(ctx context.Context) error {
-	attempt := a.beginStop()
+	return a.waitStopAttempt(ctx, a.beginStop())
+}
+
+// waitStopAttempt 业务作用：观察已经登记的同一收尾尝试，不在本次观察中自动重试已失败的资源关闭。
+// 参数说明：
+// - ctx：当前观察期限，不取消后台真实排干。
+// - attempt：本次共享收尾尝试的通知。
+// 返回：该次尝试结束后的有界历史错误，或观察超时与当时历史；完成优先于同时可见的取消。
+func (a *Application) waitStopAttempt(ctx context.Context, attempt <-chan struct{}) error {
 	select {
 	case <-attempt:
 		return a.Snapshot().Err
@@ -339,7 +346,7 @@ func (a *Application) Fail(cause error) {
 		return
 	}
 	truncated := a.recordFailure(cause)
-	a.beginStop()
+	a.beginStopReason(StopCriticalFailure, cause)
 	a.observeFailureHistory(truncated)
 	decision := a.criticalFault.Failure()
 	if decision.Emit {
@@ -356,29 +363,7 @@ func (a *Application) Fail(cause error) {
 // 参数说明: 无。
 // 返回：本次真实收尾或保留失败责任后的通知，不创建逐等待者后台任务。
 func (a *Application) beginStop() <-chan struct{} {
-	a.gate.stop()
-	a.mu.Lock()
-	a.stopping = true
-	if !a.started {
-		a.started = true
-		close(a.startupDone)
-	}
-	if a.startCancel != nil {
-		a.startCancel()
-	}
-	if a.closed {
-		completed := make(chan struct{})
-		close(completed)
-		a.mu.Unlock()
-		return completed
-	}
-	if a.stopAttempt == nil {
-		a.stopAttempt = make(chan struct{})
-		go a.stopPlan(a.stopAttempt)
-	}
-	attempt := a.stopAttempt
-	a.mu.Unlock()
-	return attempt
+	return a.beginStopReason(StopRequested, nil)
 }
 
 // stopPlan 业务作用：保持资源 owner 直到真实排干，任何不确定排干错误均保留依赖。
@@ -483,6 +468,8 @@ func (a *Application) Snapshot() Report {
 		Err:             a.failures.snapshot(),
 		Failures:        a.failures.total,
 		DroppedFailures: a.failures.dropped,
+		StopReason:      a.stopReason,
+		StopErr:         a.stopErr,
 	}
 	for _, component := range a.plan[:a.prepared] {
 		if !a.released[component.Name] {

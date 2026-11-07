@@ -23,6 +23,12 @@
 
 关键后台任务使用 `Application.Fail(err)` 撤销业务资格并触发收尾；它不等待自身退出，避免报告失败的任务等待自己。普通下游业务失败不应直接等同于应用关键 owner 失效。
 
+`Application.RequestStop()`提供无I/O的显式停止请求，先不可逆关闭共享Gate，再登记唯一后台收尾尝试。它只等待短内存临界区，不等待生命周期回调、同步日志或资源排干；调用后仍须使用`Shutdown(ctx)`观察实际结束。任意数量请求共享同一活动尝试，失败后再次请求或Shutdown可重试尚未释放的资源。启动之前请求停止会永久撤销该实例的启动资格，尚未进入Prepare的组件不会执行Close。
+
+`Application.Stopping()`返回固定通知通道，首次停止意图登记时关闭。此时业务资格已经撤销，启动也会收到协作取消；该通知不等同于资源关闭。Snapshot中的StopReason保留首次登记的StopRequested、StopStartupFailure或StopCriticalFailure，StopNone表示尚未停止；StopErr保留对应原错误，显式请求为nil。并发请求按应用停止登记顺序裁决，后续启动取消、关键失败或清理失败只补充历史，不覆盖首因。StopErr至多额外保留一个错误引用，Report.Err仍沿64条历史边界。
+
+首次准入关闭日志由应用后台收尾承担，输出结束后才开始原逆序清理；日志阻塞不延迟保护、停止通知或新的有期限观察。该日志panic或Goexit记录固定ErrStopObservation，独立清理仍继续，异常正文不进入日志，原停止首因保持不变。TaskSupervisor.Wait仅证明自己的任务及通知调用实际完成，应用控制面输出和资源关闭继续由Application.Shutdown及Report.Closed证明。
+
 ## 动态依赖就绪与业务准入
 
 `NewReadinessRegistry`冻结最多256个依赖，`Contributor(name)`只取得已有项的更新能力，不会新增目录。组件名称沿256字节资源身份规则，依赖名全局唯一，使用1至128字节小写ASCII字母、数字、下划线、连字符或点。每项冻结是否关键、连续失败和恢复阈值，以及新鲜度窗口；两个阈值必须大于零，StaleAfter为零时不检查新鲜度，正值最大365天。

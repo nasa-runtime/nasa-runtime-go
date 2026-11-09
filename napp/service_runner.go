@@ -1,6 +1,7 @@
 package napp
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"sync"
@@ -18,6 +19,7 @@ var (
 // ServiceOptions 的零值使用30秒启动预算与首次停止起算的30秒共享停机预算，最大均为365天。
 // 启动期限撤销业务资格，但仍保留真实启动回调、任务和日志责任。
 type ServiceOptions struct {
+	UserHook        func(context.Context, *ServiceHook) error // 在显式资源Prepare前登记动态初始化声明，使用原启动预算。
 	ShutdownTasks   []GracefulShutdownTask
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration
@@ -40,7 +42,7 @@ type ServiceReport struct {
 	ShutdownDeadline  time.Time
 }
 
-// ServiceRunner 独占静态应用的单次运行和一个停止控制任务；使用后不可复制，不自动接管进程信号。
+// ServiceRunner 独占固定组件图的单次运行和一个停止控制任务；使用后不可复制，不自动接管进程信号。
 type ServiceRunner struct {
 	mu                *sync.Mutex
 	application       *Application
@@ -56,12 +58,12 @@ type ServiceRunner struct {
 	runDone           chan struct{}
 }
 
-// NewServiceRunner 业务作用：冻结资源、三轮初始化和常驻任务计划，为单次Service运行统一持有启动与收尾责任。
+// NewServiceRunner 业务作用：冻结组件与静态声明，并为可选业务登记和三轮初始化统一持有单次Service启动与收尾责任。
 // 参数说明：
 // - components：显式组件，沿NewService的1024个输入及16384条依赖边边界。
 // - initializers：最多256个静态初始化项，非空时占用一个组件名额。
 // - tasks：最多256个明确角色的受管任务，正文必须等待自身派生工作。
-// - options：独立启动预算和首次停止起算的共享停机预算，零值采用默认值。
+// - options：可选业务登记窗口、独立启动预算和首次停止起算的共享停机预算，零值采用默认预算。
 // 返回：尚未执行回调的运行器；非法计划拒绝，不监听系统信号或初始化全局日志。
 func NewServiceRunner(components []Component, initializers []Initializer, tasks []ManagedTask, options ServiceOptions) (runner *ServiceRunner, err error) {
 	var owned *TaskSupervisor
@@ -89,7 +91,12 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 		return nil, err
 	}
 	options.ShutdownTasks = nil
-	a, supervisor, err := NewServiceWithInitializers(components, initializers, tasks)
+	components, hook, err := withServiceHook(components, options.UserHook)
+	if err != nil {
+		return nil, err
+	}
+	options.UserHook = nil
+	a, supervisor, err := newServiceWithInitializers(components, initializers, tasks, hook)
 	if err != nil {
 		return nil, err
 	}

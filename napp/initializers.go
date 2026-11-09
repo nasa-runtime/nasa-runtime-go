@@ -62,6 +62,17 @@ type initializerPlan struct {
 // - tasks：沿NewService合同冻结的静态Critical或Background任务，与Hosted暂存任务共享256项总量。
 // 返回：尚未启动的Application和任务观察器；任一初始化失败均保持业务关闭并回收已交付工厂实例、已进入的直接初始化及资源。
 func NewServiceWithInitializers(components []Component, initializers []Initializer, tasks []ManagedTask) (application *Application, supervisor *TaskSupervisor, err error) {
+	return newServiceWithInitializers(components, initializers, tasks, nil)
+}
+
+// newServiceWithInitializers 业务作用：在固定组件图内为可选Service登记窗口预留初始化owner，封口后仍使用原三轮屏障。
+// 参数说明：
+// - components：已包含可选登记窗口组件的固定资源图。
+// - initializers：在构造时已经完整可校验的静态声明。
+// - tasks：固定受管任务，与后续Hosted任务共用容量。
+// - hook：仅ServiceRunner可提供的有限登记窗口，nil保留静态入口行为。
+// 返回：尚未启动的原Application和监督器；有窗口时即使静态初始化为空也保留初始化及就绪目录。
+func newServiceWithInitializers(components []Component, initializers []Initializer, tasks []ManagedTask, hook *ServiceHook) (application *Application, supervisor *TaskSupervisor, err error) {
 	defer func() {
 		observeInitializerPlan(err)
 	}()
@@ -69,12 +80,19 @@ func NewServiceWithInitializers(components []Component, initializers []Initializ
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(plan.entries) == 0 {
+	if len(plan.entries) == 0 && hook == nil {
 		return NewService(components, tasks)
 	}
 	var readiness *ReadinessRegistry
+	if hook != nil {
+		hook.plan = plan
+		readiness, err = NewReadinessRegistry(nil)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	for _, entry := range plan.entries {
-		if entry.spec.Kind == HostedInitializer {
+		if entry.spec.Kind == HostedInitializer && readiness == nil {
 			readiness, err = NewReadinessRegistry(nil)
 			if err != nil {
 				return nil, nil, err
@@ -99,6 +117,9 @@ func NewServiceWithInitializers(components []Component, initializers []Initializ
 	if err == nil {
 		plan.application = application
 		plan.supervisor = supervisor
+		if hook != nil {
+			hook.application = application
+		}
 		if readiness != nil {
 			// 私有目录在交付应用前绑定本代；仅当前Hosted阶段可增项，后续观察者没有扩展权限。
 			readiness.applicationID = application.id
@@ -193,28 +214,14 @@ func freezeInitializers(initializers []Initializer) (plan *initializerPlan, err 
 	conditional := false
 	byName := make(map[string]int, len(initializers))
 	for index, spec := range initializers {
-		if spec.Factory != nil {
-			// 单一实例只能有一个最终关闭owner，禁止同时配置直接回调与工厂交付回调。
-			if spec.Before != nil || spec.Initialize != nil || spec.After != nil || spec.Close != nil {
-				return nil, ErrInitializerPlan
-			}
-			conditional = true
+		var err error
+		spec, err = freezeInitializerDeclaration(spec)
+		if err != nil {
+			return nil, err
 		}
-		if (spec.Kind != OneShotInitializer && spec.Kind != HostedInitializer) || !validInitializerName(spec.Name) || len(spec.Requires) > MaxInitializerRequires {
-			return nil, ErrInitializerPlan
-		}
+		conditional = conditional || spec.Factory != nil
 		if _, exists := byName[spec.Name]; exists {
 			return nil, ErrInitializerPlan
-		}
-		spec.Name = strings.Clone(spec.Name)
-		spec.Requires = append([]string(nil), spec.Requires...)
-		seen := make(map[string]bool, len(spec.Requires))
-		for dependencyIndex, dependency := range spec.Requires {
-			if !validInitializerName(dependency) || dependency == spec.Name || seen[dependency] {
-				return nil, ErrInitializerPlan
-			}
-			seen[dependency] = true
-			spec.Requires[dependencyIndex] = strings.Clone(dependency)
 		}
 		byName[spec.Name] = index
 		frozen[index] = spec
@@ -246,6 +253,31 @@ func freezeInitializers(initializers []Initializer) (plan *initializerPlan, err 
 		}
 	}
 	return &initializerPlan{entries: entries}, nil
+}
+
+// freezeInitializerDeclaration 业务作用：独立冻结单个初始化声明，使Service登记与静态构造共用元数据边界。
+// 参数说明：
+// - spec：尚未调用任何业务工厂的原声明。
+// 返回：私有名称及依赖副本；非法模式、名称、依赖或双重关闭来源拒绝，跨声明依赖由完整计划校验。
+func freezeInitializerDeclaration(spec Initializer) (Initializer, error) {
+	if (spec.Kind != OneShotInitializer && spec.Kind != HostedInitializer) || !validInitializerName(spec.Name) || len(spec.Requires) > MaxInitializerRequires {
+		return Initializer{}, ErrInitializerPlan
+	}
+	// 单一实例只能有一个最终关闭owner，禁止同时配置直接回调与工厂交付回调。
+	if spec.Factory != nil && (spec.Before != nil || spec.Initialize != nil || spec.After != nil || spec.Close != nil) {
+		return Initializer{}, ErrInitializerPlan
+	}
+	spec.Name = strings.Clone(spec.Name)
+	spec.Requires = append([]string(nil), spec.Requires...)
+	seen := make(map[string]bool, len(spec.Requires))
+	for index, dependency := range spec.Requires {
+		if !validInitializerName(dependency) || dependency == spec.Name || seen[dependency] {
+			return Initializer{}, ErrInitializerPlan
+		}
+		seen[dependency] = true
+		spec.Requires[index] = strings.Clone(dependency)
+	}
+	return spec, nil
 }
 
 // validInitializerName 业务作用：限制初始化身份的大小和字符集合，避免不受限名称进入依赖计划。

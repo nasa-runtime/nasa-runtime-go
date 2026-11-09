@@ -220,6 +220,29 @@ ShutdownTimeout从首次停止意图登记开始计时，原Run收尾使用同�
 
 Run不自动注册进程信号、不调用os.Exit、不动态登记任务或实现重启策略。进程宿主可显式调用runner.StartProcessSignals启用上述停止与强退策略，或使用包级StartProcessSignals自行转发RequestStop；两者都必须保留控制面至实际收尾结束。日志系统由宿主初始化，并在所有运行器和控制面输出实际结束后关闭。
 
+## Service业务登记窗口
+
+ServiceOptions的可选`UserHook`在所有显式资源Prepare之前运行一次，收到原启动context和`ServiceHook`。回调通过`RegisterInitializer(spec)`登记动态初始化声明；静态声明仍在NewServiceRunner构造时校验，动态项可以依赖静态项或随后登记的动态项。静态项需要在构造时自成完整声明集合，不能依赖尚未登记的动态名称。
+
+```go
+options := napp.ServiceOptions{
+    UserHook: func(ctx context.Context, hook *napp.ServiceHook) error {
+        return hook.RegisterInitializer(napp.Initializer{
+            Name: "catalog",
+            Factory: buildCatalogInitializer,
+        })
+    },
+}
+```
+
+buildCatalogInitializer由业务提供，签名沿Initializer.Factory。窗口只接收声明，实际资源获取放入条件工厂或初始化阶段，并沿原实例Close、清理登记或受管资源合同移交。UserHook自身取得但未交付的外部资源仍由业务负责，登记声明不自动接管回调捕获对象的关闭权。回调须协作取消、等待自身派生操作并正常返回；不得用Goexit结束。
+
+静态和动态初始化合计最多256项，名称全局唯一，单项模式、依赖数量及工厂互斥规则沿原初始化合同。每次登记冻结名称、依赖和回调；重复、容量或非法元数据拒绝时不修改既有集合。回调返回先永久封口，再等待已受理登记及其同步日志真实退出，旧窗口引用继续拒绝。已提交声明不会因登记日志异常而撤回，但异常仍使原启动失败，尚未执行的工厂不会因此获得运行资格。
+
+封口后统一检查依赖存在性；没有条件工厂时也检查完整环。条件工厂在显式资源Prepare之后选择实际启用集合，再复验启用依赖及环，沿原三轮屏障执行。UserHook错误、未声明依赖或可提前判定的环会阻止显式资源Prepare；动态Hosted项继续支持任务暂存、就绪登记及初始化资源。
+
+非nil窗口预留`napp.service.hook`和`napp.initializers`，并保留原任务监督组件；不含业务停机组时显式组件最多1021个。所有显式组件增加对窗口的一条依赖，新增边及初始化、任务组的边都计入原16384总量；非空业务停机组继续占一个组件名额。窗口、资源、工厂与阶段共享同一个原启动预算，等待超时仍保留真实回调、defer及日志责任。窗口不支持运行期重新开放，Batch继续使用有限workload入口。
+
 ## 静态初始化屏障
 
 `NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，可使用显式条件工厂，不使用包init或运行期动态注册；Service的Hosted项可暂存受管任务。

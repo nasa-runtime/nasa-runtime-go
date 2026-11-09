@@ -22,6 +22,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 请求预算 | NewRequest、Child、Check、OperationTimeout | 正期限最多365天，父子期限不延长、取消单向传播；无效预算保持失权，日志异常不遗留尚未交付计时器 |
 | 命名SQL事务源 | NewSQLSourceComponent、SQLTransactions | 启动探测后发布无关闭权接口，先停止新事务再等待提交、回滚及通知；可选独占池关闭保留首次未确认失败证据 |
 | 进程内幂等 | NewInMemoryIdempotencyStore、IdempotencyStore | 显式容量、响应白名单及独立执行租约；只在原指纹和租约匹配时完成或中止，不随请求取消删除占位，不与业务SQL原子提交 |
+| MySQL持久幂等 | NewMySQLIdempotencyStore、BindSQLTransactions | 固定事务来源，迁移后只读验证字节精确schema；业务与记录同事务，存储错误撤销环境事务提交权，提交未知不自动重跑 |
 | Hosted就绪目录 | RegisterInitializerReadiness、InitializerReadiness | 阶段内登记、同代贡献者；与宿主目录共用名称及256项额度，业务准入同时复验两份证据，Unknown不阻止监测任务启动 |
 | Hosted任务暂存 | HostedInitializer、StageInitializerTask | Service阶段独立登记权限；与显式任务共用256名额，全部屏障及组件Start后构造，Ready后同组运行；早期失败仍保留暂存集合终态责任 |
 | 初始化条件工厂与屏障 | NewServiceWithInitializers、NewBatchWithInitializers | 全部资源Prepare后选择条件实例，禁用依赖或环拒绝；启用项按稳定拓扑执行三轮，已交付实例和已进入直接项逆序Close后才释放资源 |

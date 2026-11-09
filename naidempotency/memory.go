@@ -59,17 +59,10 @@ func NewInMemoryIdempotencyStore(config MemoryConfig) (*InMemoryIdempotencyStore
 		observeInvalidConfiguration()
 		return nil, ErrInvalid
 	}
-	headers := make(map[string]struct{}, len(config.AllowedHeaders))
-	for _, name := range config.AllowedHeaders {
-		if !validHeaderName(name) || forbiddenHeader(name) {
-			observeInvalidConfiguration()
-			return nil, ErrInvalid
-		}
-		if _, duplicate := headers[name]; duplicate {
-			observeInvalidConfiguration()
-			return nil, ErrInvalid
-		}
-		headers[strings.Clone(name)] = struct{}{}
+	headers, err := freezeHeaders(config.AllowedHeaders)
+	if err != nil {
+		observeInvalidConfiguration()
+		return nil, err
 	}
 	// 不保留调用方slice或其大底层字符串，白名单只通过私有map使用。
 	config.AllowedHeaders = nil
@@ -139,7 +132,7 @@ func (s *InMemoryIdempotencyStore) Begin(ctx context.Context, key IdempotencyKey
 	defer state.active.Add(-1)
 	defer func() {
 		state.observe(err)
-		state.observeOutcome(outcome.Kind)
+		observeOutcome(&state.faults[3], outcome.Kind)
 	}()
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -195,10 +188,10 @@ func (s *InMemoryIdempotencyStore) Complete(ctx context.Context, key Idempotency
 	defer func() {
 		state.observe(err)
 		if err == nil {
-			state.observeOwnership(owned, "complete")
+			observeOwnership(&state.faults[4], owned, "complete")
 		}
 	}()
-	size, err := state.responseSize(response)
+	size, err := responseSize(response, state.config.MaxResponseBytes, state.headers)
 	if err != nil {
 		return false, err
 	}
@@ -241,7 +234,7 @@ func (s *InMemoryIdempotencyStore) Abort(ctx context.Context, key IdempotencyKey
 	defer func() {
 		state.observe(err)
 		if err == nil {
-			state.observeOwnership(owned, "abort")
+			observeOwnership(&state.faults[4], owned, "abort")
 		}
 	}()
 	state.mu.Lock()

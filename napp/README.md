@@ -290,7 +290,7 @@ component, err := napp.NewSQLSourceComponent(napp.SQLSourceOptions{
 transactions, err := napp.Lookup[napp.SQLTransactions](scope, "orders", napp.SQLTransactionsResource)
 ```
 
-ordersDB由宿主通过所选SQL驱动创建并配置连接上限、连接寿命、TLS及I/O期限；组件不解析DSN、安装全局natx默认池或推断数据库方言。SQLTransactions只提供Run、Conn、Identity和InFlight，由私有实现代理原来源，不包含Close或StopAdmission；必须使用精确接口类型查找，并在Handle.Use内同步使用，禁止保存或异步泄漏原值。返回的组件描述是单一所有者，不能复制给多个应用共享；新应用需重新构造组件。
+ordersDB由宿主通过所选SQL驱动创建并配置连接上限、连接寿命、TLS及I/O期限；组件不解析DSN、安装全局natx默认池或推断数据库方言。SQLTransactions只提供Run、Conn、Identity和InFlight，由私有实现代理原来源，不包含Close或StopAdmission；必须使用精确接口类型查找，并在Handle.Use内同步使用，禁止保存或异步泄漏原值。长期DAO或存储适配器使用BindSQLTransactions(ctx, handle)取得SQLTransactionBinding：保存句柄与身份描述，每次Run重新借用，Conn只交付当前活跃同源事务连接。旧绑定退役后拒绝新调用，不转向同名新应用。返回的组件描述是单一所有者，不能复制给多个应用共享；新应用需重新构造组件。
 
 StopAdmission无I/O撤销新的外层事务，已有同源事务仍可嵌套完成。Drain等待取池、业务、物理提交或回滚、连接归还及全部AfterCommit通知真实结束；观察超时不释放连接池。随后资源目录撤销新Handle.Use并等待既有借用和日志退出，最后才进入组件Close。提交未知、回滚证据及通知错误沿natx原合同，不自动重试业务或补偿外部效果。
 

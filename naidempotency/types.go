@@ -29,8 +29,8 @@ type IdempotencyKey struct {
 }
 
 type StoredHeader struct {
-	Name  string
-	Value string
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 type StoredResponse struct {

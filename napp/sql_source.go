@@ -62,6 +62,81 @@ type sqlSourceFailure struct {
 	cause error
 }
 
+// SQLTransactionBinding保留受管句柄而非原资源值，每次事务使用都重新进入真实借用作用域。
+type SQLTransactionBinding struct {
+	handle   Handle[SQLTransactions]
+	identity natx.SourceIdentity
+}
+
+// BindSQLTransactions 业务作用：为下游事务适配器冻结来源描述，同时保留应用借用和退役门禁。
+// 参数说明：
+// - ctx：当前准备预算。
+// - handle：经显式组件依赖查找的精确SQLTransactions句柄。
+// 返回：可供DAO或存储适配器持有的绑定；不保存Handle.Use中的原值，不取得池关闭权。
+func BindSQLTransactions(ctx context.Context, handle Handle[SQLTransactions]) (*SQLTransactionBinding, error) {
+	var identity natx.SourceIdentity
+	if err := handle.Use(ctx, func(source SQLTransactions) error {
+		identity = source.Identity()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if identity.Generation == 0 {
+		return nil, natx.ErrSourceInvalid
+	}
+	return &SQLTransactionBinding{
+		handle:   handle,
+		identity: identity,
+	}, nil
+}
+
+// Run 业务作用：在一次真实资源借用内执行固定来源事务，最终日志和事务责任退出前保留组件依赖。
+// 参数说明：
+// - ctx：原业务预算或同源事务context。
+// - action：同步等待所有SQL及子操作的闭包。
+// 返回：原事务裁决；退役句柄、无效绑定和来源不符时拒绝，不回退到全局池。
+func (b *SQLTransactionBinding) Run(ctx context.Context, action func(context.Context) error) error {
+	if b == nil {
+		return natx.ErrSourceInvalid
+	}
+	if action == nil {
+		return natx.ErrInvalidCall
+	}
+	return b.handle.Use(ctx, func(source SQLTransactions) error {
+		return source.Run(ctx, action)
+	})
+}
+
+// Conn 业务作用：在受管借用内复验活跃同源事务，不把绑定扩展成独立autocommit入口。
+// 参数说明：
+// - ctx：本来源Run传播的事务context。
+// 返回：原DBTX，只能在原事务作用域同步使用；借用或事务失效时不交付连接。
+func (b *SQLTransactionBinding) Conn(ctx context.Context) (natx.DBTX, error) {
+	if b == nil {
+		return nil, natx.ErrSourceInvalid
+	}
+	var conn natx.DBTX
+	err := b.handle.Use(ctx, func(source SQLTransactions) error {
+		var err error
+		conn, err = source.Conn(ctx)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+// Identity 业务作用：读取准备时冻结的来源描述，不重新获取资源或赋予旧句柄新应用权限。
+// 参数说明: 无。
+// 返回：原来源代际副本；空绑定返回空描述，实际运行始终重新借用句柄。
+func (b *SQLTransactionBinding) Identity() natx.SourceIdentity {
+	if b == nil {
+		return natx.SourceIdentity{}
+	}
+	return b.identity
+}
+
 // NewSQLSourceComponent 业务作用：把命名事务源接入应用准备、撤权、真实排干与池关闭顺序。
 // 参数说明：
 // - options：固定名称、已配置池、正事务容量及可选独占池关闭权；返回描述不得由多个应用共享。

@@ -74,19 +74,20 @@ func (s *memoryState) observe(err error) {
 
 // observeOutcome 业务作用：区分正常裁决与调用冲突，所有观察都在记录发布和解锁之后。
 // 参数说明：
+// - gate：固定冲突观察门禁。
 // - kind：固定裁决，不包含身份、指纹或重放内容。
 // 返回：常规首次和重放DEBUG，在途及指纹冲突共享有限WARN门禁。
-func (s *memoryState) observeOutcome(kind OutcomeKind) {
+func observeOutcome(gate *nalog.EventGate, kind OutcomeKind) {
 	if kind == OutcomeInvalid {
 		return
 	}
 	if kind == ConcurrentInFlight || kind == FingerprintConflict {
-		if decision := s.faults[3].Failure(); decision.Emit {
+		if decision := gate.Failure(); decision.Emit {
 			idempotencyLogger.Warn("idempotency request conflicts", "operation", "request_conflict", "outcome", kind, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}
 		return
 	}
-	if decision := s.faults[3].Recovery(); decision.Emit {
+	if decision := gate.Recovery(); decision.Emit {
 		idempotencyLogger.Info("idempotency request accepted", "operation", "request_recovered", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 	}
 	idempotencyLogger.Debug("idempotency request resolved", "operation", "begin", "outcome", kind)
@@ -94,17 +95,18 @@ func (s *memoryState) observeOutcome(kind OutcomeKind) {
 
 // observeOwnership 业务作用：报告迟到令牌被拒绝，不让日志影响已经线性化的完成或删除。
 // 参数说明：
+// - gate：固定所有权观察门禁。
 // - owned：是否确认持有原在途记录。
 // - operation：内部固定complete或abort。
 // 返回：不匹配有限WARN，重新匹配恢复INFO，正常状态转换DEBUG。
-func (s *memoryState) observeOwnership(owned bool, operation string) {
+func observeOwnership(gate *nalog.EventGate, owned bool, operation string) {
 	if !owned {
-		if decision := s.faults[4].Failure(); decision.Emit {
+		if decision := gate.Failure(); decision.Emit {
 			idempotencyLogger.Warn("idempotency ownership declined", "operation", "ownership_reject", "action", operation, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}
 		return
 	}
-	if decision := s.faults[4].Recovery(); decision.Emit {
+	if decision := gate.Recovery(); decision.Emit {
 		idempotencyLogger.Info("idempotency ownership confirmed", "operation", "ownership_recovered", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 	}
 	idempotencyLogger.Debug("idempotency state changed", "operation", operation)

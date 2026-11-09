@@ -43,14 +43,16 @@ func forbiddenHeader(name string) bool {
 // responseSize 业务作用：在复制或改变记录前验证响应白名单、文本边界和有限保留大小。
 // 参数说明：
 // - response：尚未取得所有权的调用者响应。
+// - limit：单个响应正文的固定字节上限。
+// - headers：冻结的小写header白名单。
 // 返回：受限逻辑字节数，非法响应返回ErrInvalidResponse，不改变原占位。
-func (s *memoryState) responseSize(response StoredResponse) (int64, error) {
-	if response.Status < 200 || response.Status > 599 || len(response.Body) > s.config.MaxResponseBytes || len(response.Headers) > MaxHeaders {
+func responseSize(response StoredResponse, limit int, headers map[string]struct{}) (int64, error) {
+	if response.Status < 200 || response.Status > 599 || len(response.Body) > limit || len(response.Headers) > MaxHeaders {
 		return 0, ErrInvalidResponse
 	}
 	headerBytes := 0
 	for _, header := range response.Headers {
-		if _, ok := s.headers[header.Name]; !ok {
+		if _, ok := headers[header.Name]; !ok {
 			return 0, ErrInvalidResponse
 		}
 		if len(header.Value) > MaxHeaderBytes-headerBytes-len(header.Name) {
@@ -65,6 +67,27 @@ func (s *memoryState) responseSize(response StoredResponse) (int64, error) {
 		}
 	}
 	return int64(len(response.Body) + headerBytes), nil
+}
+
+// freezeHeaders 业务作用：冻结显式白名单并拒绝敏感或连接控制header，供不同存储共享同一重放策略。
+// 参数说明：
+// - allowed：最多32项、不同的小写token。
+// 返回：独立私有map；非法名称、重复或禁止项返回ErrInvalid，不保留调用者slice。
+func freezeHeaders(allowed []string) (map[string]struct{}, error) {
+	if len(allowed) > MaxHeaders {
+		return nil, ErrInvalid
+	}
+	headers := make(map[string]struct{}, len(allowed))
+	for _, name := range allowed {
+		if !validHeaderName(name) || forbiddenHeader(name) {
+			return nil, ErrInvalid
+		}
+		if _, duplicate := headers[name]; duplicate {
+			return nil, ErrInvalid
+		}
+		headers[strings.Clone(name)] = struct{}{}
+	}
+	return headers, nil
 }
 
 // cloneResponse 业务作用：隔离调用者输入和每次重放的可变字节，防止篡改已完成记录。

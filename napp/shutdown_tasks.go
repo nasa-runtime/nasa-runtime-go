@@ -43,7 +43,7 @@ const (
 
 // GracefulShutdownResult把业务结局和真实执行、defer及日志完成分开，不以期限代替退出证明。
 type GracefulShutdownResult struct {
-	ID                uint64
+	ID                uint64 // 本组内固定登记身份，优先级排序不改变已有身份。
 	Name              string
 	Priority          int32
 	Outcome           ShutdownTaskOutcome
@@ -86,10 +86,20 @@ type shutdownTaskGroup struct {
 // - tasks：最多256项，canonical名称唯一、正文非nil，优先级升序且同优先级保持输入顺序。
 // 返回：独立扩展计划和未启动组；非法声明不调用正文，空集合不增加内部组件。
 func withShutdownTasks(components []Component, tasks []GracefulShutdownTask) (plan []Component, group *shutdownTaskGroup, err error) {
+	return withShutdownTaskRegistration(components, tasks, false)
+}
+
+// withShutdownTaskRegistration 业务作用：为静态动作或Service业务登记预留同一收尾组件，避免启动后扩展依赖图。
+// 参数说明：
+// - components：原显式资源图，复制后扩展。
+// - tasks：构造时已知的固定动作。
+// - reserve：允许UserHook随后登记时，即使空集合也预留组。
+// 返回：固定组件图与唯一组，容量及依赖边沿原边界，未开启登记且为空时保持无组行为。
+func withShutdownTaskRegistration(components []Component, tasks []GracefulShutdownTask, reserve bool) (plan []Component, group *shutdownTaskGroup, err error) {
 	defer func() {
 		observeShutdownTaskPlan(err)
 	}()
-	if len(tasks) == 0 {
+	if len(tasks) == 0 && !reserve {
 		return components, nil, nil
 	}
 	if len(tasks) > MaxGracefulShutdownTasks || len(components) > 1023 {

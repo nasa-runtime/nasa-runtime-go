@@ -30,9 +30,15 @@ func (g *shutdownTaskGroup) close() error {
 		g.started = true
 	}
 	skipped := !g.entered
+	empty := len(g.tasks) == 0
 	g.mu.Unlock()
 	if start {
 		go g.run(ctx, skipped)
+	}
+	if empty {
+		// 预留但没有动作的组只剩真实终态输出，不因耗尽预算而把不存在的业务执行留为待重试。
+		<-g.done
+		return nil
 	}
 	return waitConfigRequestCompletion(ctx, g.done, func() error {
 		return nil
@@ -152,12 +158,13 @@ func (g *shutdownTaskGroup) complete(index int, ctx context.Context, normal, pan
 	g.mu.Lock()
 	g.results[index].Outcome = outcome
 	g.results[index].Err = err
+	taskID := g.results[index].ID
 	g.mu.Unlock()
 	if err != nil {
 		// 次要收尾事实先保存，再输出；应用正常请求或Batch成功的首次业务结局不能被改写。
 		g.application.observeFailureHistory(g.application.recordFailure(err))
 	}
-	observeShutdownTask(g.id, index, outcome)
+	observeShutdownTask(g.id, taskID, outcome)
 	observed = true
 }
 

@@ -86,7 +86,7 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 	if options.ShutdownTimeout == 0 {
 		options.ShutdownTimeout = 30 * time.Second
 	}
-	components, shutdownTasks, err := withShutdownTasks(components, options.ShutdownTasks)
+	components, shutdownTasks, err := withShutdownTaskRegistration(components, options.ShutdownTasks, options.UserHook != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -94,6 +94,9 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 	components, hook, err := withServiceHook(components, options.UserHook)
 	if err != nil {
 		return nil, err
+	}
+	if hook != nil {
+		hook.shutdownTasks = shutdownTasks
 	}
 	options.UserHook = nil
 	a, supervisor, err := newServiceWithInitializers(components, initializers, tasks, hook)

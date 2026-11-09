@@ -64,7 +64,7 @@ options := napp.ServiceOptions{
 }
 ```
 
-flushBuffer由宿主提供，签名为func(context.Context) error，用于一次性业务收尾。动作可以借用仍受保护的底层资源，必须等待自己派生的工作；不能关闭由组件拥有的资源，也不能等待当前运行器或任务组自身完成。非空组占一个额外组件名额，`napp.shutdown.tasks`是保留名称；其依赖全部输入组件的边也计入16384条总量，初始化和Batch内部工作组件继续占各自名额。
+flushBuffer由宿主提供，签名为func(context.Context) error，用于一次性业务收尾。动作可以借用仍受保护的底层资源，必须等待自己派生的工作；不能关闭由组件拥有的资源，也不能等待当前运行器或任务组自身完成。静态非空组或UserHook预留组占一个额外组件名额，`napp.shutdown.tasks`是保留名称；其依赖全部输入组件的边也计入16384条总量，初始化和Batch内部工作组件继续占各自名额。
 
 Service先排干受管任务，再关闭initializer，随后执行业务停机任务，最后关闭显式资源；因此动作不能依赖已经由initializer.Close释放的对象。Batch先等正文及其日志真实退出，再执行业务停机任务，随后关闭initializer和显式资源。两种模式都沿依赖图保护动作所借用的显式资源。只有组Prepare实际进入才授予动作执行资格；启动前停止或更早的资源准备失败会把全部动作标为Skipped，不调用正文。
 
@@ -241,7 +241,11 @@ buildCatalogInitializer由业务提供，签名沿Initializer.Factory。窗口�
 
 封口后统一检查依赖存在性；没有条件工厂时也检查完整环。条件工厂在显式资源Prepare之后选择实际启用集合，再复验启用依赖及环，沿原三轮屏障执行。UserHook错误、未声明依赖或可提前判定的环会阻止显式资源Prepare；动态Hosted项继续支持任务暂存、就绪登记及初始化资源。
 
-非nil窗口预留`napp.service.hook`和`napp.initializers`，并保留原任务监督组件；不含业务停机组时显式组件最多1021个。所有显式组件增加对窗口的一条依赖，新增边及初始化、任务组的边都计入原16384总量；非空业务停机组继续占一个组件名额。窗口、资源、工厂与阶段共享同一个原启动预算，等待超时仍保留真实回调、defer及日志责任。窗口不支持运行期重新开放，Batch继续使用有限workload入口。
+非nil窗口预留`napp.service.hook`、`napp.initializers`和`napp.shutdown.tasks`，并保留原任务监督组件；显式组件最多1020个。所有显式组件增加对窗口的一条依赖，新增边及初始化、任务组的边都计入原16384总量。窗口、资源、工厂与阶段共享同一个原启动预算，等待超时仍保留真实回调、defer及日志责任。窗口不支持运行期重新开放，Batch继续使用有限workload入口。
+
+UserHook还可调用`RegisterShutdownTask(task)`，与ServiceOptions.ShutdownTasks共同构成原业务停机组。两类声明共享256项额度和canonical128名称空间，正文必须非nil；登记冻结名称、优先级和回调，旧窗口、停止或过期请求拒绝。回调返回先封口并等待全部受理日志，再按优先级升序冻结执行顺序；同优先级静态项在动态项之前，各自保持输入或实际受理顺序。
+
+每项的ID在登记成功时固定，后续优先级排序不改动已有ID；ShutdownTasks报告在窗口开放期间可看到尚未排序的Pending项，封口后按实际执行顺序返回，终态日志的task_id始终对应同一ID。任务继续沿一次性执行、公平子预算、真实defer等待及次要错误合同，不另建执行器或预算。UserHook或更早资源Prepare失败、任务组尚未进入Prepare时，已登记动作明确为Skipped，不运行正文；预留但最终没有动作的组只等待真实终态观察完成。
 
 ## Service业务资源
 

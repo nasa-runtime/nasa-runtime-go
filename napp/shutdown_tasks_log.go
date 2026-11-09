@@ -28,17 +28,17 @@ func observeShutdownTaskPlan(err error) {
 // observeShutdownTask 业务作用：记录固定动作的一次业务结局，日志本身仍属于该动作真实责任。
 // 参数说明：
 // - ownerID：进程内停机组身份。
-// - index：固定执行顺序下的任务位置。
+// - taskID：本组内固定登记身份，优先级排序不改变该身份。
 // - outcome：封闭业务分类，不接受原始错误或任意名称。
 // 返回：成功INFO、期限WARN、业务或异常退出ERROR，不重复执行或改写首因。
-func observeShutdownTask(ownerID uint64, index int, outcome ShutdownTaskOutcome) {
+func observeShutdownTask(ownerID uint64, taskID uint64, outcome ShutdownTaskOutcome) {
 	level := slog.LevelInfo
 	if outcome == ShutdownTaskTimedOut {
 		level = slog.LevelWarn
 	} else if outcome != ShutdownTaskCompleted {
 		level = slog.LevelError
 	}
-	applicationLogger.Log(context.Background(), level, "graceful shutdown task completed", "operation", "shutdown_task_complete", "shutdown_owner_id", ownerID, "task_id", index+1, "outcome", string(outcome))
+	applicationLogger.Log(context.Background(), level, "graceful shutdown task completed", "operation", "shutdown_task_complete", "shutdown_owner_id", ownerID, "task_id", taskID, "outcome", string(outcome))
 }
 
 // observeShutdownTasksPending 业务作用：明确报告未开始项的跳过或放弃，不能把数量归入已尝试成功。

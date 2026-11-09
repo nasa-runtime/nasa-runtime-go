@@ -31,6 +31,7 @@ type ServiceHook struct {
 	application   *Application
 	resourceScope *Scope
 	resources     []*serviceResourceCleanup
+	shutdownTasks *shutdownTaskGroup
 }
 
 // withServiceHook 业务作用：把可选业务登记窗口固定在所有显式资源Prepare之前，保留统一图审计和失败回收顺序。
@@ -162,6 +163,7 @@ func (h *ServiceHook) prepare(ctx context.Context, scope *Scope) error {
 		observeServiceHook(err)
 		return err
 	}
+	h.shutdownTasks.freezeRegistration()
 	h.application.gate.mu.RLock()
 	// 完整图校验不能代替发布时的停止复验；先发布冻结计划，随后才允许日志和下一个组件准备。
 	if h.application.gate.closed || ctx.Err() != nil {

@@ -2,7 +2,7 @@
 
 `PostgreSQLDispatcher.DispatchBatch`通过共享owner表的数据库租约和递增fencing token协调global单轮投递。候选按当前可见待投行的id升序，发布在数据库事务外进行，成功前缀在复验原owner的同一短事务中原子确认。事件跨重投保留原event_id，下游必须持久幂等。
 
-当前提供global、无配额的有界单轮，不创建后台调度、续租或发布任务，不提供lane、死信预算、保留清理或提交通知。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
+当前提供global、无配额的有界单轮与显式确定性失败预算，不创建后台调度、续租或发布任务，不提供lane、保留清理或提交通知。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
 
 ## 准备与接入
 
@@ -41,13 +41,27 @@ Publisher同步执行，只有明确接纳或业务去重成功才能返回nil�
 
 子context到期会请求发布端停止，dispatcher仍等待实际调用与defer退出，不能丢弃仍运行的工作。迟到nil保留下游接纳事实，同时停止新后缀；若原owner仍有效，原成功前缀仍可确认。实际调用拖过租约到期后，原实例不能再确认或发送后缀。已经开始的外部I/O不能由数据库fencing撤销；租约过期接管期间，旧调用仍可能产生远端效果，因此必须按稳定event_id幂等，不能从owner互斥推导跨资源exactly-once或所有历史调用的完成顺序。
 
-普通Terminal或Transient错误只停止后缀，不自动累计attempts、标死或删除事件。成功前缀仍须通过原权威确认。publisher异常发生在报告交付前时，不确认本批，已经被接纳的前缀可能重投。终态日志失败同样不能撤回接纳或已提交的事实。
+普通DispatchBatch对Terminal或Transient错误均只停止后缀，不累计attempts、标死或删除事件。成功前缀仍须通过原权威确认。publisher异常发生在报告交付前时，不确认本批，已经被接纳的前缀可能重投。终态日志失败同样不能撤回接纳或已提交的事实。
+
+## 显式确定性死信预算
+
+`DispatchBatchWithDLT(ctx, publisher, limit, maxAttempts)`显式启用失败轮次预算，maxAttempts为1至2147483647。启用表示接受：达到阈值后，这个事件不再阻塞待投流，其后同聚合事件可以先于它落地。全部共享参与者须统一阈值与失败分类，不能将它作为无业务取舍的通用重试设置。
+
+只有发布端直接交付核心封闭Terminal分类，首个失败事件才计一次attempt。Transient、未知网络结果、取消、期限、包裹后的Terminal或无法识别的错误均不消耗预算；普通DispatchBatch同样不计。Terminal不证明历史未知attempt没有远端效果，下游仍须按稳定event_id幂等，宿主须按业务事实处理死信。
+
+成功前缀先在原确认事务中提交，随后另开一个短事务处理首失败。该事务先FOR UPDATE锁定并复验原未过期owner及token，再按精确id、event_id、global和待投状态锁定失败行，校验非负且尚未耗尽的INT计数。计数CAS、dead和数据库epoch毫秒dead_at_ms同语句更新，整个事务明确提交后才交付FailedAttempts及DeadLettered。失权、行漂移、负数、上限耗尽、非一行回执及提交失败均拒绝，不回绕计数或修改已离流事件。
+
+失败记账COMMIT被拒绝时，FailedAttempts为0、DeadLettered为false，持久计数与时刻全部回滚；此前另一个事务中已确认的成功前缀仍保留。COMMIT未知时两个字段也保持零值，但数据库可能已完成计数与死信转换，原CommitUnknown证据继续保留，不自动重试本轮。确认后的释放租约或诊断失败不能撤回已知死信事实。进入死信不改写Report.FirstError，不增加Published或伪装下游已接纳。
+
+该入口不删除事件，不支持死信回放、人工审批、归档、配额释放或保留清理；不得直接重置dead、attempts、dead_at_ms模拟业务回放。死信事务先提交再输出WARN，诊断、释放及实际轮次退出前继续保留轮次资格；异常观察不提前释放原租约。后续普通投递会跳过持久dead行。
 
 ## 结果、预算与关闭
 
 DispatchBatch同时返回DispatchResult和error，必须检查两者。Claimed只说明本轮曾确认取得租约，不是继续使用它的凭证；Report.Total为验证后的候选数，Published为逐条下游nil确认数，FirstError为首个安全发布错误。publisher普通失败可能仅体现在FirstError中，err为nil不能替代检查报告。
 
 Acknowledged在整个成功前缀COMMIT明确确认后才一次增加。确认事务被拒绝时为0；COMMIT未知时也为0，但数据库可能已经提交全部前缀。原CommitRejected、CommitUnknown及驱动证据经errors.Is/As/Unwrap保留，不自动重试事务或发布。释放租约失败发生在确认之后时，Acknowledged仍保留真实确认数。Report.IsComplete只判断下游前缀，不能替代error及Acknowledged。Claimed=false的零报告不表示完成投递；已取得租约且无候选的报告可以正常完成。
+
+FailedAttempts及DeadLettered只由显式预算入口交付已提交的失败记账事实，普通投递保持零值；零值不能证明一次未知记账事务没有落库。
 
 MaxBatch为1至1024，limit须在此范围；MaxPayloadBytes为0至1MiB，MaxBatchBytes为1至256MiB。查询在数据库侧限制所有不定长元数据及正文返回量，超限值不会送给发布端。批次按固定128字节加全部字段与正文的逻辑保留量计费，候选、下游副本及驱动编码另有有界开销；字节预算不足只取可容纳的有序前缀，头行本身超预算返回ErrDispatchBudget，不跳过头行。损坏事件或owner返回ErrDispatchCorrupt。
 

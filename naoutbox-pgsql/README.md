@@ -2,7 +2,7 @@
 
 通过固定`natx.Source`将稳定Outbox事件与业务SQL放入同一个PostgreSQL事务。强制事务入口禁止独立提交回退，目标事件身份重复时核对完整不可变内容；相同ID携带不同正文、租户或路由字段会拒绝，并撤销已有事务的提交资格。
 
-当前提供global通道、无配额的持久追加及[持久租约投递](DISPATCH.md)。PostgreSQLDispatcher通过共享owner租约与fencing token保序发布有界前缀，并在一个短事务中原子确认；宿主负责调度与实际任务监督。没有lane路由、租户账本、死信预算、保留清理或提交通知。所有共享表参与者必须采用相同的global、无配额合同。
+当前提供global通道、无配额的持久追加及[持久租约投递](DISPATCH.md)。PostgreSQLDispatcher通过共享owner租约与fencing token保序发布有界前缀，并在一个短事务中原子确认；可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该位置不再阻塞后续事件的业务取舍，瞬态与未知结果不计。宿主负责调度与实际任务监督。没有lane路由、租户账本、保留清理或提交通知。所有共享表参与者必须采用相同的global、无配额合同。
 
 ## 来源与接入
 

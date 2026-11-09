@@ -49,7 +49,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL/PostgreSQL同事务幂等、Redis有界TTL响应重放 |
 | [naoutbox-core](naoutbox-core/README.md) | `nasa/naoutbox-core` | 稳定事件身份、受信租户归因、有界进程内队列、保序成功前缀与未知投递责任 |
 | [naoutbox-mysql](naoutbox-mysql/README.md) | `nasa/naoutbox-mysql` | 固定来源MySQL同事务事件追加、独占会话下的有界保序投递、精确前缀确认、显式确定性死信预算与未知结果证据 |
-| [naoutbox-pgsql](naoutbox-pgsql/README.md) | `nasa/naoutbox-pgsql` | 固定来源PostgreSQL同事务事件追加、精确重复核验、持久租约fencing投递与原子前缀确认 |
+| [naoutbox-pgsql](naoutbox-pgsql/README.md) | `nasa/naoutbox-pgsql` | 固定来源PostgreSQL同事务事件追加、精确重复核验、持久租约fencing投递、原子前缀确认与显式确定性死信预算 |
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client、原始 Payload、Start/Get/Query/Audit |
 | [nadis](nadis/README.md) | `nasa/nadis` | Redis 批次、锁、选主、编号；含 partition/search 子包 |
 | [cacheable](cacheable/README.md) | `nasa/cacheable` | 类型化纯本地、L1/L2、受管 Hash 分组与显式失效 |

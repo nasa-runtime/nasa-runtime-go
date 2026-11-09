@@ -32,9 +32,11 @@ type DispatcherConfig struct {
 
 // DispatchResult区分外部接纳与整批本地事务确认；未确认结果可能已经落库，不能据错误重放业务。
 type DispatchResult struct {
-	Report       naoutbox_core.DispatchReport
-	Acknowledged int
-	Claimed      bool
+	Report         naoutbox_core.DispatchReport
+	Acknowledged   int
+	Claimed        bool
+	FailedAttempts int
+	DeadLettered   bool
 }
 
 // PostgreSQLDispatcher以持久租约与fencing协调显式单轮，副本共享资格，不创建后台续租或发布任务。
@@ -109,6 +111,29 @@ func NewPostgreSQLDispatcher(ctx context.Context, config DispatcherConfig) (*Pos
 // - limit：本轮最大候选数，1至构造时MaxBatch。
 // 返回：Report保留外部确认；Acknowledged只在整前缀COMMIT确认后增加，失权、未知提交或未取得租约不冒充成功。
 func (d *PostgreSQLDispatcher) DispatchBatch(ctx context.Context, publisher naoutbox_core.OutboxPublisher, limit int) (result DispatchResult, err error) {
+	return d.dispatch(ctx, publisher, limit, 0, false)
+}
+
+// DispatchBatchWithDLT 业务作用：显式累计确定性首失败预算，达到阈值时以原owner fencing事务原子写入死信事实。
+// 参数说明：
+// - ctx：原轮次总期限。
+// - publisher：同步发布端，未知与瞬态结果必须保留Transient。
+// - limit：本轮最大候选数，1至构造时MaxBatch。
+// - maxAttempts：1至2147483647的失败轮次阈值，调用方须接受死信位置之后的事件可能先行落地。
+// 返回：原成功前缀；失败计数和死信仅在整事务COMMIT确认后交付，提交未知不伪造确认。
+func (d *PostgreSQLDispatcher) DispatchBatchWithDLT(ctx context.Context, publisher naoutbox_core.OutboxPublisher, limit int, maxAttempts int) (DispatchResult, error) {
+	return d.dispatch(ctx, publisher, limit, maxAttempts, true)
+}
+
+// dispatch 业务作用：共用持久owner及有界投递，普通入口不动预算，显式入口只为确定性首失败记账。
+// 参数说明：
+// - ctx：原轮次预算。
+// - publisher：下游同步接纳入口。
+// - limit：本轮最大候选数。
+// - maxAttempts：显式死信阈值，普通模式为0。
+// - dlt：是否明确启用确定性失败预算。
+// 返回：接纳、成功前缀确认及失败记账独立保留证据，任何失权或未确认事务都不冒充成功。
+func (d *PostgreSQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_core.OutboxPublisher, limit int, maxAttempts int, dlt bool) (result DispatchResult, err error) {
 	if d == nil || d.state == nil {
 		return result, ErrInvalid
 	}
@@ -125,7 +150,7 @@ func (d *PostgreSQLDispatcher) DispatchBatch(ctx context.Context, publisher naou
 		}
 		s.observe(cause, category)
 	}()
-	if ctx == nil || nilDispatchPublisher(publisher) || limit < 1 || limit > s.batchLimit {
+	if ctx == nil || nilDispatchPublisher(publisher) || limit < 1 || limit > s.batchLimit || dlt && (maxAttempts < 1 || maxAttempts > 2147483647) {
 		return result, reject(ctx, ErrInvalid)
 	}
 	if cause := ctx.Err(); cause != nil {
@@ -176,6 +201,21 @@ func (d *PostgreSQLDispatcher) DispatchBatch(ctx context.Context, publisher naou
 			return result, dispatchFailure(cause)
 		}
 		result.Acknowledged = result.Report.Published
+	}
+	if dlt && naoutbox_core.PublishClass(result.Report.FirstError) == naoutbox_core.Terminal && result.Report.Published < len(pending) {
+		// 瞬态与未知结果不能以死信放弃收敛；只有直接确定性拒绝进入首失败的fenced记账事务。
+		attempts, dead, cause := s.recordFailure(ctx, claim, pending[result.Report.Published], maxAttempts)
+		if cause != nil {
+			return result, dispatchFailure(cause)
+		}
+		result.FailedAttempts = attempts
+		result.DeadLettered = dead
+		if dead {
+			// 持久死信事务先提交，诊断或释放失败不能撤销已确认的计数与离流时刻。
+			outboxLogger.Warn("PostgreSQL outbox event left dispatch flow", "operation", "dispatch_dead", "source_generation", s.identity.Generation, "attempts", attempts)
+		} else {
+			outboxLogger.Debug("PostgreSQL outbox terminal attempt recorded", "operation", "dispatch_failed_attempt", "source_generation", s.identity.Generation, "attempts", attempts)
+		}
 	}
 	// 只有本轮所有数据库结果均确认后才提前释放；异常、取消和失权保留租约到期门禁。
 	if cause := s.release(ctx, claim); cause != nil {

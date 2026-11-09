@@ -1,4 +1,4 @@
-// Package naoutbox_pgsql 提供同事务Outbox持久追加与持久租约fencing下的有界保序投递。
+// Package naoutbox_pgsql 提供同事务Outbox追加、持久租约fencing投递与显式确定性死信预算。
 // 当前使用global无配额模式，不提供后台调度、保留清理或进程内提交通知。
 package naoutbox_pgsql
 

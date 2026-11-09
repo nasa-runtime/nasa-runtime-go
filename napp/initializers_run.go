@@ -5,11 +5,11 @@ import "context"
 // prepareInitializers 业务作用：在资源屏障后串行执行全部Before、全部Initialize及全部After，任一失败阻止后续阶段和业务准入。
 // 参数说明：
 // - ctx：所属应用的同一个启动预算，阶段切换不会延长期限。
-// - scope：直接依赖全部资源的目录，只允许读取已准备的小接口。
+// - scope：直接依赖全部组件资源的目录，阶段内另授予有限初始化资源登记权限。
 // 返回：三轮全部成功时nil；失败保留已交付工厂实例及已进入直接项的Close责任，不尝试跳过失败继续启动。
 func (p *initializerPlan) prepareInitializers(ctx context.Context, scope *Scope) error {
 	p.ownerID = scope.directory.applicationID
-	// 初始化只消费已经准备的资源，先封住Provide，防止阶段回调扩展被冻结的资源合同。
+	// 先封住组件Provide，初始化资源经独立阶段权限登记，不能冒充已冻结的组件资源。
 	scope.freeze()
 	if err := p.selectInitializers(ctx, scope); err != nil {
 		return err

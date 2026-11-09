@@ -291,6 +291,29 @@ openConnection、prepareConnection及连接接口由宿主提供。正常错误�
 
 每个计划同时最多执行一个清理动作。动作收到首次停止固定的原shutdown context，重复观察或重试不续期。错误、panic及Goexit分别保留原错误、ErrInitializerCleanupPanic及ErrInitializerCleanupExit；终态日志异常追加ErrInitializerCleanupObservation。当前动作失败会保留它、更早登记、原Close及底层组件，后续显式Shutdown或Wait可重试；已成功动作先保存完成事实，日志异常后的重试也不重复执行。动作忽略取消、defer或日志阻塞时，真实责任继续保留，等待超时不能强制释放依赖。
 
+## 初始化器的类型化资源
+
+当次Before、Initialize、After可用`RegisterInitializerResource(scope, name, value)`发布普通资源，或用`RegisterManagedInitializerResource(scope, name, value, close)`原子交付值与非nil关闭回调。两种模式和两类初始化器均可使用；工厂、普通组件Scope、旧阶段、停止及过期拒绝。普通资源只撤销借用，物理关闭仍由业务显式安排；受管资源由原计划独占调用close，不应再由Initializer.Close重复关闭。
+
+资源名沿256字节UTF-8规则，在同一初始化器内唯一，普通和受管登记共用名称空间；不同初始化器可以同名。初始化资源与组件资源使用独立目录，仍共享全应用16384项上限。每个资源还占一个清理动作名额，与独立RegisterInitializerCleanup合计最多256项。任何容量或重复拒绝都不发布部分资源，也不调用本次传入的close；未交付资源仍由调用方负责。
+
+`LookupInitializerResource[T](scope, initializer, name)`只能在当前阶段取得自身或Requires直接声明的初始化器资源，不能借传递依赖查找其它初始化器。未声明、尚未登记或精确类型不符都拒绝，不回退到组件目录。登记时显式选择业务小接口T，不能用具体类型查找取回接口未交付的关闭权。
+
+```go
+err := napp.RegisterManagedInitializerResource[CatalogReader](scope, "catalog", catalog, func(ctx context.Context, _ CatalogReader) error {
+    return catalog.Close(ctx)
+})
+if err != nil {
+    return errors.Join(err, catalog.Close(ctx))
+}
+// 后续初始化器的Requires需直接声明资源所有者。
+reader, err := napp.LookupInitializerResource[CatalogReader](scope, "catalog-loader", "catalog")
+```
+
+CatalogReader、catalog和对应初始化器由宿主提供。成功取得的Handle可以交给后续受管任务或Batch正文，Use沿原同步借用合同，禁止保存或异步泄漏原值。每项资源在自己的全局逆序清理位置先撤销新Use，再等既有正文、defer及日志真实退出，随后才调用close；等待超时不会释放依赖。独立清理动作需要借用该资源时，应在资源登记之后登记，使动作先于资源退役执行。close失败保留当前及更早责任，原Handle仍永久拒绝新借用，显式重试直接使用原关闭回调。
+
+普通组件资源仍使用Provide和Lookup，初始化登记不会扩展被冻结的组件目录。资源不支持运行期替换；同名新应用拥有独立身份，旧Handle不能取得新代资格。
+
 
 ## Hosted初始化器的受管任务
 

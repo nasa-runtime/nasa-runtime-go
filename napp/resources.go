@@ -67,6 +67,7 @@ type resourceOwner struct {
 type directory struct {
 	mu            sync.Mutex
 	entries       map[resourceKey]resourceEntry
+	initializers  map[resourceKey]resourceEntry
 	owners        map[string]*resourceOwner
 	applicationID uint64
 }
@@ -84,7 +85,7 @@ type Scope struct {
 }
 
 // Handle 固定资源身份与原 owner；同名新应用不会替换该句柄的目标。
-// T 应为业务所需的小接口，资源关闭权留给 Component.Close。
+// T 应为业务所需的小接口，资源关闭权留给组件或初始化清理责任。
 type Handle[T any] struct {
 	value T
 	owner *resourceOwner
@@ -196,12 +197,12 @@ func Provide[T any](scope *Scope, name string, value T) error {
 		index, err = 3, ErrResourceRegistrationClosed
 	case d.entries[key].owner != nil:
 		index, err = 1, ErrResourceExists
-	case owner.resources >= MaxResourcesPerComponent || len(d.entries) >= MaxApplicationResources:
+	case owner.resources >= MaxResourcesPerComponent || len(d.entries)+len(d.initializers) >= MaxApplicationResources:
 		index, err = 2, ErrResourceCapacity
 	}
 	var id uint64
 	if err == nil {
-		id = uint64(len(d.entries) + 1)
+		id = uint64(len(d.entries) + len(d.initializers) + 1)
 		d.entries[key] = resourceEntry{
 			value: resourceValue[T]{value: value},
 			owner: owner,
@@ -346,6 +347,13 @@ func (d *directory) retire(name string) {
 	if owner == nil {
 		return
 	}
+	owner.retire()
+}
+
+// retire 业务作用：撤销同一资源责任的新借用并等待真实正文与日志，供组件及初始化清理共用。
+// 参数说明: 无。
+// 返回：全部借用已归还；同步输出结束前不能关闭底层资源，重复调用不再次发布退役事件。
+func (owner *resourceOwner) retire() {
 	owner.mu.Lock()
 	changed := !owner.retired
 	owner.retired = true

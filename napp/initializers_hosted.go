@@ -39,6 +39,7 @@ type initializerStageAccess struct {
 	hosted          bool
 	initializerID   int
 	initializerName string
+	requires        []string
 }
 
 // StageInitializerTask 业务作用：在当前Hosted阶段的有限权限内暂存任务，登记并不授予执行正文的资格。
@@ -131,6 +132,7 @@ func (p *initializerPlan) runInitializerCallback(ctx context.Context, scope *Sco
 		hosted:          entry.spec.Kind == HostedInitializer,
 		initializerID:   entry.id,
 		initializerName: entry.spec.Name,
+		requires:        entry.spec.Requires,
 	}
 	current := &Scope{
 		frozen:       true,

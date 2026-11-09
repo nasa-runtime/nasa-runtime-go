@@ -153,6 +153,19 @@ func eventSize(event OutboxEvent, payloadLimit int) (int64, error) {
 	return int64(size), nil
 }
 
+// ValidateEvent 业务作用：为存储和传输适配器共用完整事件字节边界，不推导租户权威或持久确认。
+// 参数说明：
+// - event：由调用入口已经确定Tenant的事件。
+// - maxPayloadBytes：宿主冻结的0至1MiB正文上限。
+// 返回：全部元数据和正文符合核心边界时nil，否则ErrInvalid；不复制、规范化或写入事件。
+func ValidateEvent(event OutboxEvent, maxPayloadBytes int) error {
+	if maxPayloadBytes < 0 || maxPayloadBytes > MaxPayloadBytes {
+		return ErrInvalid
+	}
+	_, err := eventSize(event, maxPayloadBytes)
+	return err
+}
+
 // cloneEvent 业务作用：隔离调用者、保留队列与发布端的可变正文和trace指针。
 // 参数说明：
 // - event：已验证且受预算约束的事件。

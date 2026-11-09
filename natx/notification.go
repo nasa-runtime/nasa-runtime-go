@@ -23,6 +23,7 @@ type Notification struct {
 
 type notificationState struct {
 	callback func(context.Context) error
+	key      any
 	done     chan struct{}
 	err      error
 }
@@ -38,28 +39,7 @@ func AfterCommit(ctx context.Context, callback func(context.Context) error) (*No
 	if ctx == nil || callback == nil {
 		return nil, ErrInvalidCall
 	}
-	state := fromCtx(ctx)
-	if state == nil {
-		return nil, ErrNoTx
-	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.closed {
-		return nil, ErrTxClosed
-	}
-	if len(state.notifications) >= MaxAfterCommitCallbacks {
-		// 不接受超出预算的副作用集合；即使调用方吞掉登记失败，外层也不能提交半套通知意图。
-		if state.cause == nil {
-			state.cause = ErrCallbackLimit
-		}
-		return nil, ErrCallbackLimit
-	}
-	notification := &notificationState{
-		callback: callback,
-		done:     make(chan struct{}),
-	}
-	state.notifications = append(state.notifications, notification)
-	return &Notification{state: notification}, nil
+	return registerNotification(ctx, nil, callback, false)
 }
 
 // Wait 的业务作用：观察通知本身的完成结果，而不把等待取消当作通知结束。
@@ -102,6 +82,7 @@ func (s *txState) takeNotifications() []*notificationState {
 func (s *txState) skipNotifications() {
 	for _, notification := range s.takeNotifications() {
 		notification.callback = nil
+		notification.key = nil
 		notification.err = ErrCommitUnconfirmed
 		close(notification.done)
 	}
@@ -134,6 +115,7 @@ func (n *notificationState) run(ctx context.Context) {
 			n.err = ErrCallbackExit
 		}
 		n.callback = nil
+		n.key = nil
 		close(n.done)
 	}()
 	n.err = n.callback(ctx)

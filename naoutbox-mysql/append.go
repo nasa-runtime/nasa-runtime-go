@@ -51,12 +51,13 @@ type MySQLOutbox struct {
 }
 
 type appendState struct {
-	source       TransactionSource
-	identity     natx.SourceIdentity
-	limit        int
-	payloadLimit int
-	active       atomic.Int64
-	faults       [3]nalog.EventGate
+	source        TransactionSource
+	identity      natx.SourceIdentity
+	limit         int
+	payloadLimit  int
+	active        atomic.Int64
+	faults        [3]nalog.EventGate
+	backlogFaults [3]nalog.EventGate
 }
 
 // NewMySQLOutbox 业务作用：冻结来源和正文额度，在接流前只读核对global且无配额账本的持久追加合同。
@@ -192,7 +193,7 @@ func canonicalUUID(id string) bool {
 	return true
 }
 
-// reject 业务作用：在无SQL的拒绝路径也撤销原环境事务提交资格，防止忽略追加失败后提交业务。
+// reject 业务作用：在无SQL的拒绝路径也撤销原环境事务提交资格，防止忽略同源操作失败后提交业务。
 // 参数说明：
 // - ctx：可能带活跃事务的原context。
 // - cause：原拒绝原因。
@@ -200,7 +201,7 @@ func canonicalUUID(id string) bool {
 func reject(ctx context.Context, cause error) error {
 	if ctx != nil {
 		if _, err := natx.MandatoryConn(ctx); err == nil {
-			// 已退役来源仍不能让业务写忽略事件追加失败；仅撤销原事务的提交权。
+			// 已退役来源仍不能让业务忽略原同源操作失败；仅撤销原事务的提交权。
 			return natx.Run(ctx, func(context.Context) error {
 				return cause
 			})

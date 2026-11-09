@@ -55,9 +55,27 @@ INSERT显式写入global、dispatched=0、attempts=0、dead=0、空终态时刻�
 
 追加store不删除事件或更改派发状态，独立MySQLDispatcher只确认本轮成功前缀；均不承诺持久记录数配额、自动清理或磁盘上限。宿主维护表规模、备份、权限及保留期；不能删除待投事件来缓解容量，也不能把删除记录当作重复业务安全证明。
 
+## 持久积压观测
+
+MySQLOutbox实现核心DurableOutboxBacklog只读接口。PendingCount读取`dispatched=0 AND dead=0`的持久待投数，DeadCount读取dead=1的数量，OldestPendingAgeMS按指定EventType返回最老待投事件的非负毫秒年龄。年龄使用数据库CURRENT_TIMESTAMP(6)，无匹配或创建时刻在未来时返回0；不使用进程时钟推断积压。
+
+```go
+pending, err := outbox.PendingCount(ctx)
+dead, err := outbox.DeadCount(ctx)
+ageMS, err := outbox.OldestPendingAgeMS(ctx, "OrderCreated")
+```
+
+EventType须为1至128字节的合法UTF-8且不含NUL，按字节精确匹配，大小写、尾空格及Unicode字节不合并；不从payload推导合同名。每个方法是一次独立观测，多次调用不保证来自同一快照。数据可见性沿原来源的事务隔离：事务外使用独立REQUIRED读取，活跃同源事务内加入原连接，能看到本事务未提交的变更，不能把这种调用称为仅观察全局已提交事实。
+
+读取与追加共享MaxOperations，值副本共用额度；取池、SQL、事务提交或回滚及最终日志实际退出前不释放读取额度。没有独立池或autocommit回退，不为每步续期。非法合同、来源不符或读取失败会撤销已有环境事务的提交资格，即使调用者忽略错误也不能继续提交其中的业务写。受管应用仍须以完整任务或store资源借用覆盖调用及最终观察，旧绑定退役后拒绝。
+
+参数或零值store拒绝，数据库、提交及来源错误默认使用ErrBacklogUnavailable安全摘要，原证据经errors.Is/As/Unwrap保留；异常负聚合拒绝为ErrBacklogCorrupt，不伪装为空积压。error非nil时返回的0不可作为成功指标。积压数与年龄会立即变旧，不是投递claim、配额预留或删除资格，也不能代替持久轮询、事件幂等和任务排干。
+
+读取使用固定有界诊断门禁，不按EventType创建状态，不记录合同名、SQL或原错误。查询开销与持久表及索引规模有关，宿主须维护索引和读取期限；只返回一个整数不代表扫描工作没有成本。
+
 ## 容量与失败证据
 
-MaxOperations为1至1024，值副本共享额度，覆盖本次追加的来源运行、SQL、独立事务提交或回滚及最终日志。嵌套追加返回后，外层事务继续由原Source承担直到实际退出。满时立即ErrCapacity，没有内部等待队列。来源本身的事务容量另外约束所有调用者。期限不会在每步续期，取消请求不能把仍在执行的驱动或日志视为已经结束。
+MaxOperations为1至1024，值副本共享追加与积压读取额度，覆盖来源运行、SQL、独立事务提交或回滚及最终日志。嵌套调用返回后，外层事务继续由原Source承担直到实际退出。满时立即ErrCapacity，没有内部等待队列。来源本身的事务容量另外约束所有调用者。期限不会在每步续期，取消请求不能把仍在执行的驱动或日志视为已经结束。
 
 ErrBackend只提供固定安全摘要，errors.Is/As/Unwrap保留原[natx裁决](../natx/README.md)和驱动原因。COMMIT回包丢失仍为CommitUnknown：事件可能已持久化，不能把错误当作未执行，不自动补偿或重试。原错误可能含SQL或连接材料，只供授权业务读取，不直接交给客户端或普通日志。
 

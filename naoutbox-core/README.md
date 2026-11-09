@@ -2,7 +2,7 @@
 
 稳定事件身份、受信租户归因、保序成功前缀和有界进程内Outbox。发布端只有取得明确的下游接纳收据才能返回成功；网络超时、断连及回包丢失保留待投责任，不允许据此越过失败事件。
 
-`InMemoryOutbox`只适用于允许进程退出后丢失待投事件的场景。它不与业务SQL原子提交，不跨副本共享，也不提供数据库Outbox、后台dispatcher、租户配额、死信或保留清理。[MySQL持久追加](../naoutbox-mysql/README.md)和[PostgreSQL持久追加](../naoutbox-pgsql/README.md)可将事件与各自原业务事务共同提交；[MySQL有界持久投递](../naoutbox-mysql/DISPATCH.md)提供独占会话下的保序前缀确认，后台调度和其它后端投递须按各自持久合同接入。
+`InMemoryOutbox`只适用于允许进程退出后丢失待投事件的场景。它不与业务SQL原子提交，不跨副本共享，也不提供数据库Outbox、后台dispatcher、租户配额、死信或保留清理。[MySQL持久追加](../naoutbox-mysql/README.md)和[PostgreSQL持久追加](../naoutbox-pgsql/README.md)可将事件与各自原业务事务共同提交；[MySQL有界持久投递](../naoutbox-mysql/DISPATCH.md)提供独占会话下的保序前缀确认，[PostgreSQL持久租约投递](../naoutbox-pgsql/DISPATCH.md)提供owner fencing下的原子前缀确认；后台调度须按各自生命周期合同接入。
 
 ## 接纳与发布
 

@@ -2,7 +2,7 @@
 
 通过固定`natx.Source`将稳定Outbox事件与业务SQL放入同一个PostgreSQL事务。强制事务入口禁止独立提交回退，目标事件身份重复时核对完整不可变内容；相同ID携带不同正文、租户或路由字段会拒绝，并撤销已有事务的提交资格。
 
-当前提供global通道、无配额的持久追加，没有Go dispatcher、lane路由、租户账本、保留清理或提交通知。所有共享表参与者必须采用相同的global、无配额合同，外部dispatcher依赖持久轮询推进投递。
+当前提供global通道、无配额的持久追加及[持久租约投递](DISPATCH.md)。PostgreSQLDispatcher通过共享owner租约与fencing token保序发布有界前缀，并在一个短事务中原子确认；宿主负责调度与实际任务监督。没有lane路由、租户账本、死信预算、保留清理或提交通知。所有共享表参与者必须采用相同的global、无配额合同。
 
 ## 来源与接入
 
@@ -59,7 +59,7 @@ INSERT只通过`ON CONFLICT ON CONSTRAINT outbox_event_event_id_key DO NOTHING`�
 
 任何非global事件，或public.outbox_tenant_quota中存在任何账本行，都会使构造返回ErrMode。启动检查无法发现其它进程尚未产生事实的lane/配额配置；所有参与者须在开放写入前统一停用这些模式，运行期间不能单方面开启。开启受信归因不等于开启记账。
 
-store不删除事件、不标记派发、不负责磁盘配额、备份、保留期或自动清理。清理和归档必须遵守持久派发及业务去重窗口，不能删除待投责任缓解空间压力。
+追加store不删除事件或标记派发，独立PostgreSQLDispatcher只确认本轮成功前缀；均不负责磁盘配额、备份、保留期或自动清理。清理和归档必须遵守持久派发及业务去重窗口，不能删除待投责任缓解空间压力。
 
 ## 额度与失败证据
 

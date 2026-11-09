@@ -1,5 +1,5 @@
-// Package naoutbox_pgsql 提供固定PostgreSQL来源的Outbox持久追加，与原业务事务共同提交事件。
-// 当前写入global通道，不提供派发、配额、保留清理或进程内提交通知。
+// Package naoutbox_pgsql 提供同事务Outbox持久追加与持久租约fencing下的有界保序投递。
+// 当前使用global无配额模式，不提供后台调度、保留清理或进程内提交通知。
 package naoutbox_pgsql
 
 import (

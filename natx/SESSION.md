@@ -72,4 +72,4 @@ database/sql的坏连接退役会忽略驱动Close的错误。因此本入口在
 
 所有内部诊断借用nalog.For("natx")，使用固定有界门禁，不按锁名、SQL或任意错误建立日志状态。发送前取消INFO，准入与等待超时WARN，正文、SQL和关闭失败ERROR；可恢复观察INFO恢复，未确认关闭保持永久保护。保护和状态收敛先于锁外日志，最终日志返回前保留会话额度；日志异常不把旧连接放回池。宿主应先停止业务、观察来源真实排干，再关闭池与日志manager。
 
-当前通过原生Source使用独占会话，SQLTransactions资源仍只开放事务接口。本入口不读取YAML、不安装全局会话，也不改变默认事务池的所有权。
+独占会话可通过原生Source使用，也可在[napp命名SQL来源](../napp/README.md#命名sql来源组件)中显式启用MaxSessions，以SQLSessions资源和SQLSessionBinding持有整个真实会话借用。SQLTransactions接口仍只开放事务操作，InFlight统计原来源的事务与会话之和。本入口不读取YAML、不安装全局会话，也不改变默认事务池的所有权。

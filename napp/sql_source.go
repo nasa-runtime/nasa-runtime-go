@@ -40,9 +40,9 @@ type SQLTransactions interface {
 	// 参数说明: 无。
 	// 返回：原名称、驱动类型与进程内代际副本。
 	Identity() natx.SourceIdentity
-	// InFlight 业务作用：观察包括提交、回滚及通知的真实外层责任。
+	// InFlight 业务作用：观察包括提交、回滚、通知及可选独占会话的真实来源责任。
 	// 参数说明: 无。
-	// 返回：当前外层数量，不重复计费同源嵌套，也不预留后续空闲资格。
+	// 返回：当前外层事务与独占会话之和，不重复计费同源嵌套，也不预留后续空闲资格。
 	InFlight() int
 }
 
@@ -137,10 +137,10 @@ func (b *SQLTransactionBinding) Identity() natx.SourceIdentity {
 	return b.identity
 }
 
-// NewSQLSourceComponent 业务作用：把命名事务源接入应用准备、撤权、真实排干与池关闭顺序。
+// NewSQLSourceComponent 业务作用：把命名SQL来源接入应用准备、撤权、真实排干与池关闭顺序。
 // 参数说明：
-// - options：固定名称、已配置池、正事务容量及可选独占池关闭权；返回描述不得由多个应用共享。
-// 返回：尚未探测连接的组件，业务资源名固定transactions；非法绑定拒绝且不关闭宿主池，不安装全局默认事务源。
+// - options：固定名称、已配置池、正事务容量、可选独占会话容量及独占池关闭权；返回描述不得由多个应用共享。
+// 返回：尚未探测连接的组件，固定发布transactions，启用独占会话时额外发布sessions；非法绑定拒绝且不关闭宿主池。
 func NewSQLSourceComponent(options SQLSourceOptions) (component Component, err error) {
 	defer func() {
 		if err != nil {
@@ -178,10 +178,16 @@ func (o *sqlSourceOwner) prepare(ctx context.Context, scope *Scope) error {
 	}
 	// 发布日志失败也不能遗失来源责任；后续消费者只得到不含Close的私有实现。
 	o.source = source
-	return Provide[SQLTransactions](scope, SQLTransactionsResource, sqlTransactions{source: source})
+	if err := Provide[SQLTransactions](scope, SQLTransactionsResource, sqlTransactions{source: source}); err != nil {
+		return err
+	}
+	if o.options.Source.MaxSessions > 0 {
+		return Provide[SQLSessions](scope, SQLSessionsResource, sqlSessions{source: source})
+	}
+	return nil
 }
 
-// stop 业务作用：先撤销命名来源的新外层事务，不等待正在提交或通知的调用。
+// stop 业务作用：先撤销命名来源的新外层事务与独占会话，不等待正在执行或通知的调用。
 // 参数说明: 无。
 // 返回：无I/O、不关闭池；部分准备失败尚无来源时不执行动作。
 func (o *sqlSourceOwner) stop() {
@@ -190,7 +196,7 @@ func (o *sqlSourceOwner) stop() {
 	}
 }
 
-// drain 业务作用：等待来源的连接借用、物理事务、回滚及提交后通知真实退出。
+// drain 业务作用：等待来源的连接借用、物理事务、通知及独占会话退役真实退出。
 // 参数说明：
 // - ctx：首次停止的共享期限，重试不续期。
 // 返回：实际责任归零后nil；超时或未结束保留来源及池，不把取消当作清理完成。
@@ -257,9 +263,9 @@ func (s sqlTransactions) Identity() natx.SourceIdentity {
 	return s.source.Identity()
 }
 
-// InFlight 业务作用：观察包含取池、提交、回滚及通知的真实外层事务责任。
+// InFlight 业务作用：观察包含取池、提交、回滚、通知及独占会话退役的真实来源责任。
 // 参数说明: 无。
-// 返回：当前外层数量，嵌套同源事务不重复计费，不代替后续排干观察。
+// 返回：当前外层事务与独占会话之和，嵌套同源事务不重复计费，不代替后续排干观察。
 func (s sqlTransactions) InFlight() int {
 	return s.source.InFlight()
 }

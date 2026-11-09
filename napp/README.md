@@ -29,6 +29,14 @@
 
 首次准入关闭日志由应用后台收尾承担，输出结束后才开始原逆序清理；日志阻塞不延迟保护、停止通知或新的有期限观察。该日志panic或Goexit记录固定ErrStopObservation，独立清理仍继续，异常正文不进入日志，原停止首因保持不变。TaskSupervisor.Wait仅证明自己的任务及通知调用实际完成，应用控制面输出和资源关闭继续由Application.Shutdown及Report.Closed证明。
 
+## 生命周期阶段观察
+
+Application、ServiceRunner和Batch的`Lifecycle()`返回原应用的独立`LifecycleSnapshot`。Components按冻结准备顺序排列，包含进程内ComponentID、Name以及固定五阶段：prepare、start、stop_admission、drain、close。空回调也沿阶段记录成功；尚未进入的阶段为LifecyclePending、Attempts为0。最多1024个组件、每组件五个状态，不保留无限尝试历史或原始错误正文。
+
+每次进入先记录StartedAt和Running，回调正常返回后记录CallbackFinishedAt及LifecycleSucceeded或LifecycleFailed；阶段日志仍阻塞时Running保持true，FinishedAt仍为零。原阶段栈真实退出后才清除Running并记录FinishedAt。观察异常设置ObservationFailed，已经形成的正文结局保持不变；正文未返回时为LifecycleInterrupted。Component生命周期回调仍不得使用Goexit，这个诊断状态不替代正常退出合同或授权释放依赖。
+
+失败重试覆盖该阶段最近一次状态，并把Attempts饱和递增，计数不会回绕；每个阶段分别保存自己的最近结果。完成一次Close的阶段状态不证明其它组件已关闭，仍须检查Report.Closed或运行器ResourcesClosed。快照按各阶段短锁逐项复制，不执行日志或回调，也不构成跨组件的同一时刻事务；修改返回副本不会影响应用状态。
+
 ## 共享绝对停机期限
 
 独立Application默认没有全局停机期限；可在Start之前调用`SetShutdownTimeout(timeout)`配置，零表示不设置期限，正值最大365天，负值或超限拒绝。启动或停止之后不能更改。ServiceRunner和Batch通过各自ShutdownTimeout设置此预算，零值选用30秒默认值。

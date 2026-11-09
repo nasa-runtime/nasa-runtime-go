@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 
 	"nasa/nalog"
@@ -26,6 +27,8 @@ const (
 )
 
 type phaseObservation struct {
+	mu        sync.Mutex
+	state     LifecyclePhaseState
 	fault     nalog.EventGate
 	completed atomic.Bool
 }
@@ -77,8 +80,15 @@ func lifecycleReason(err error) string {
 // 返回：原阶段结果；日志不包含原始错误或 panic 正文，不改变失败时保留依赖的规则。
 func (a *Application) runPhase(index int, stage lifecycleStage, action func() error) error {
 	component := a.plan[index]
-	err := phase(component.Name, stage.String(), action)
 	observation := &a.observations[index].phases[stage]
+	observation.begin()
+	observed := false
+	defer func() {
+		observation.finish(observed)
+	}()
+	err := phase(component.Name, stage.String(), action)
+	// 正文结局先于同步日志发布；只有原栈及观察实际退出才解除该阶段的Running。
+	observation.callbackReturned(err != nil)
 	if err != nil {
 		decision := observation.fault.Failure()
 		if decision.Emit {
@@ -90,6 +100,7 @@ func (a *Application) runPhase(index int, stage lifecycleStage, action func() er
 				"event_sequence", decision.Sequence,
 			)
 		}
+		observed = true
 		return err
 	}
 	decision := observation.fault.Recovery()
@@ -107,6 +118,7 @@ func (a *Application) runPhase(index int, stage lifecycleStage, action func() er
 			"event_sequence", decision.Sequence,
 		)
 	}
+	observed = true
 	return nil
 }
 

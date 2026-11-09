@@ -51,7 +51,7 @@ err := natx.Run(ctx, func(txCtx context.Context) error {
 
 ## 命名数据源
 
-`NewSource(ctx, SourceConfig{Name, DB, MaxTransactions})` 在启动 context 内探测连接，冻结名称、实际驱动类型与进程内资源代际。每次构造都是独立事务域，即使名称或 `*sql.DB` 相同也不会复用旧代际。`Identity()` 只交付描述，不能用名称或代际数值伪造加入事务的资格。
+`NewSource(ctx, config)`在启动context内探测连接，冻结名称、实际驱动类型与进程内资源代际。MaxTransactions限制外层事务，可选MaxSessions显式开启独立的[物理会话作用域](SESSION.md)，默认0停用。每次构造都是独立事务域，即使名称或`*sql.DB`相同也不会复用旧代际。Identity只交付描述，不能用名称或代际数值伪造加入资格。
 
 ```go
 orders, err := natx.NewSource(startupCtx, natx.SourceConfig{
@@ -77,9 +77,9 @@ DAO 构造时绑定 `*Source`，在事务内调用其 `Conn`。它要求当前�
 
 `MaxTransactions` 包含取池等待、业务、提交、回滚、连接收尾及提交后通知；同源嵌套不重复计费。达到上限立即返回 `ErrCapacity`，不会继续积累排队调用。驱动类型描述不等于后端能力认证，SQL 方言、错误分类、事务隔离和会话代理拓扑仍须由对应驱动与部署合同约束。
 
-`Source.StopAdmission()`无I/O关闭新的外层事务准入，不等待已有责任或关闭池；应用可先撤销全部入口，再统一排干。`Source.Close(ctx)`包含同一不可逆撤权并等待已受理责任退出；等待超时保留责任，可重复调用。已受理事务仍可通过同源嵌套完成既有工作。来源关闭不会关闭宿主的池，也不会影响同名新代际。不要在事务闭包中同步等待关闭自身来源；宿主应先停止业务入口，在事务之外等待所有使用该池的来源和其它借用者退出，再关闭池。`InFlight()`用于观察当前外层责任数。
+`Source.StopAdmission()`无I/O关闭新的外层事务与独占会话准入，不等待已有责任或关闭池；应用可先撤销全部入口，再统一排干。Source.Close包含同一不可逆撤权并等待已受理责任退出；等待超时保留责任，可重复观察。已受理事务仍可通过同源嵌套完成既有工作，已受理会话继续按原作用域收尾。来源关闭不会关闭宿主池，也不影响同名新代际。不要在事务或会话闭包中同步等待关闭自身来源；宿主应先停止入口，在闭包之外等待全部来源和其它借用者退出，再关闭池。InFlight返回事务及会话真实责任合计，InFlightSessions单独观察会话。独占物理关闭未确认会永久保留ErrSessionCleanup，不能把再次Close当成已安全结束。
 
-`ValidateSourceConfig(config)`只校验基本名称、非nil池和正容量，不探测连接或声明远端能力。使用统一应用生命周期时，可通过[napp命名SQL组件](../napp/README.md)连接准备、撤权、排干与可选独占池关闭；直接Source继续保持宿主池所有权。
+`ValidateSourceConfig(config)`只校验基本名称、非nil池、正事务容量及0至1024独占会话容量，不探测连接或声明远端能力。NewSource额外核对开启会话时的实际驱动；会话作用域及关闭边界见[独占会话说明](SESSION.md)。使用统一应用生命周期时，可通过[napp命名SQL组件](../napp/README.md)连接事务准备、撤权、排干与可选独占池关闭；直接Source继续保持宿主池所有权。
 
 ## 提交后通知
 

@@ -1,0 +1,75 @@
+# 命名SQL独占会话
+
+`Source.WithSession`为会话锁、持有连接的派发器等流程保留同一个物理SQL连接。作用域结束时始终关闭并弃置原连接，首个驱动关闭失败永久保留；持锁连接不会因普通池归还而继续服务后续业务。
+
+Session按数据库会话语义执行SQL，autocommit遵守连接配置。闭包返回错误不会回滚此前已提交的语句；需要原子业务写入时使用Source.Run。显式发送BEGIN/COMMIT的结果也不会由会话入口自动解释成natx提交裁决。
+
+## 开启与使用
+
+默认MaxSessions为0，WithSession返回ErrSessionsDisabled。宿主显式设置1至1024开启独立容量；仅支持实际`github.com/go-sql-driver/mysql`、`github.com/lib/pq`和`github.com/jackc/pgx/v5/stdlib`驱动，其它驱动仍可使用普通事务。NewSource在Ping前拒绝不支持的独占驱动，SQL连接、TLS、网络期限和池容量仍由宿主配置。
+
+连接须直连数据库，或经过保持服务器会话绑定、并保证客户端断开终止原会话的代理。事务级或语句级连接复用不适用于会话锁，同一个sql.Conn不能证明代理后端未切换。构造器不解析DSN或认证代理拓扑，宿主在接流前完成部署门禁。
+
+```go
+source, err := natx.NewSource(ctx, natx.SourceConfig{
+    Name: "events",
+    DB: configuredPool,
+    MaxTransactions: 16,
+    MaxSessions: 2,
+})
+if err != nil {
+    return err
+}
+return source.WithSession(ctx, func(scopeCtx context.Context, session *natx.Session) error {
+    var acquired int64
+    if err := session.Scan("SELECT GET_LOCK(?, 0)", []any{lockName}, &acquired); err != nil {
+        return err
+    }
+    if acquired != 1 {
+        return ownerUnavailable
+    }
+    return dispatchClaimed(scopeCtx, session)
+})
+```
+
+示例中的GET_LOCK适用于MySQL。锁名、命名空间、owner、fencing及跨语言顺序合同由具体适配器确定；本入口不自动取锁、续租、派发、重试或判断控制资格。SQL成功不等于业务锁已取得，所有返回的业务值仍须检查。远端授权是否释放以数据库后续裁决为准，不能把本地作用域结束当作新owner已经取得控制权。
+
+## SQL作用域
+
+| 方法 | 同步责任 |
+| --- | --- |
+| Exec(query, args...) | 在原连接执行，返回驱动Result；不自动重试 |
+| Scan(query, args, destinations...) | 完成单行读取、扫描和结果关闭，缺行仍是错误 |
+| Query(query, args, consume) | 在消费闭包中使用Rows，返回前强制关闭结果流 |
+
+全部SQL使用WithSession原context派生的固定期限，不接受逐语句新预算。闭包获得的scopeCtx用于其它同步工作；SQL方法不会因传入其它context而延长预算，因为其签名不接收context。
+
+一个Session只允许一个实际SQL方法，重入或并发立即ErrSessionBusy，并使原作用域失败。SQL、消费或关闭的首错停止该Session后续SQL；即使闭包吞掉错误，WithSession仍返回失败。调用者不得在方法返回前并发修改参数引用，不得把Rows或依赖它的工作移交给未等待的后台任务。
+
+Session值副本共享原门禁和连接，没有Raw、Close、BeginTx、Prepare或池访问权。保存的Session在作用域结束后返回ErrSessionClosed；保存的scopeCtx也不能通过命名Run、包级Run或包级Conn回退到独立池。包级Conn在该context内返回nil，其它独立作用域调用返回ErrSessionInScope，并影响原活跃Session的结果。
+
+WithSession不能进入已有业务事务：同来源环境事务会被标记rollback-only，跨来源保留ErrSourceMismatch；均在取池前拒绝。所有关键业务SQL仍应留在原Source.Run中，不能借独占会话绕开事务归属。
+
+## 真实责任与容量
+
+MaxSessions与MaxTransactions分别限制独占会话及外层事务。会话额度在取池等待之前保留，覆盖整个闭包、实际SQL、行消费和关闭、物理连接退役及最终日志。满时立即ErrSessionCapacity，没有内部等待队列；宿主需要为两个责任域配置足够的池容量和原总期限。
+
+InFlight返回两种真实责任的合计，InFlightSessions只返回独占会话数。StopAdmission无I/O阻止新的事务与会话，已接纳工作仍按原合同收尾；Close等待两种责任全部结束。观察期限只结束当前等待，不取消或归还仍在运行的会话，也不关闭宿主池。
+
+闭包必须同步等待全部SQL、发布与派生工作。框架能等待已经进入Session方法的SQL；闭包返回时仍有SQL运行，会先关闭新SQL门禁、请求取消并等待实际退出，返回ErrSessionUnjoinedWork。外部发布及其它派生工作仍由闭包自己等待，context取消不能代替这些工作完成。
+
+作用域结束先撤销新SQL，再取消并等待已进入的SQL和行关闭，最后退役物理连接。闭包panic或Goexit同样保留这些责任。驱动或消费函数忽略取消、Close阻塞时，Source继续持有真实额度；Close观察可以超时，实际执行者仍负责完成。
+
+外部context父级停止回调的panic或Goexit也不会跳过SQL排干和连接退役，错误以固定取消分类保留。行关闭异常即使被闭包自行恢复，仍会停止该Session后续SQL。
+
+## 物理关闭与失败证据
+
+database/sql的坏连接退役会忽略驱动Close的错误。因此本入口在Raw内部先调用驱动首次Close并保留证据，再以ErrBadConn要求标准库移除原连接；标准库可能再次调用驱动Close。支持驱动的重复关闭不会把第一次失败变为成功。即使闭包显式解除会话锁，也会弃置物理连接，不复用未经完整会话审计的状态。
+
+首次物理关闭错误、panic或Goexit使来源在日志之前永久停止新事务和会话。WithSession及随后每次Source.Close均保留ErrSessionCleanup；后一次Close返回nil或其它作用域成功不能清除原证据。SQL阶段已自动标坏连接、无法再核对首次驱动Close时，也不能仅凭ErrConnDone宣称关闭确认。
+
+失败默认摘要不包含SQL、地址、凭据、context或原错误；errors.Is/As/Unwrap只供授权宿主读取原证据。会话错误不被解释为业务回滚，网络或提交相关错误也不能泛化成自动重试许可。驱动行关闭异常若使标准库仍保留未释放的借用，来源会继续保持未排干，观察超时不会强制释放它。
+
+所有内部诊断借用nalog.For("natx")，使用固定有界门禁，不按锁名、SQL或任意错误建立日志状态。发送前取消INFO，准入与等待超时WARN，正文、SQL和关闭失败ERROR；可恢复观察INFO恢复，未确认关闭保持永久保护。保护和状态收敛先于锁外日志，最终日志返回前保留会话额度；日志异常不把旧连接放回池。宿主应先停止业务、观察来源真实排干，再关闭池与日志manager。
+
+当前通过原生Source使用独占会话，SQLTransactions资源仍只开放事务接口。本入口不读取YAML、不安装全局会话，也不改变默认事务池的所有权。

@@ -18,11 +18,12 @@ var (
 	sourceGeneration  atomic.Uint64
 )
 
-// SourceConfig 固定一个命名事务域及其容量；池仍由宿主配置和关闭。
+// SourceConfig固定命名事务域与独立会话容量；MaxSessions为0时停用独占会话，池仍由宿主配置和关闭。
 type SourceConfig struct {
 	Name            string
 	DB              *sql.DB
 	MaxTransactions int
+	MaxSessions     int
 }
 
 // SourceIdentity 是来源的只读描述；Driver 是实际驱动类型，Generation 仅在当前进程内有效。
@@ -46,20 +47,25 @@ type sourceState struct {
 	closed   bool
 	active   int
 	done     chan struct{}
+	sessions sessionAccounting
 }
 
 // NewSource 的业务作用：在开放命名事务准入前校验配置、探测连接并建立独立来源身份。
 // 参数说明:
 //   - ctx: 启动探测的 context，应由宿主设置明确期限。
-//   - config: 来源名称、已配置的池和事务总容量；构造后修改不改变此来源。
+//   - config: 来源名称、已配置的池、正事务容量和0至1024独占会话容量；构造后修改不改变此来源。
 //
-// 返回: 成功返回可使用的来源；配置、探测或代际耗尽失败返回错误，不关闭宿主的池。
+// 返回: 成功返回可使用的来源；配置、探测、期限或代际耗尽失败返回错误，不关闭宿主的池。
 func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 	if ctx == nil || ValidateSourceConfig(config) != nil {
 		return nil, ErrSourceInvalid
 	}
 	driver := driverDescription(config.DB)
 	if driver == "" {
+		return nil, ErrSourceInvalid
+	}
+	// 独占退役需要驱动允许关闭后再次Close；未建立这一合同的驱动不能开启原生会话入口。
+	if config.MaxSessions > 0 && !validSessionDriver(driver) {
 		return nil, ErrSourceInvalid
 	}
 	if err := config.DB.PingContext(ctx); err != nil {
@@ -83,16 +89,32 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 			break
 		}
 	}
-	return &Source{state: &sourceState{
+	source := &Source{state: &sourceState{
 		identity: SourceIdentity{
 			Name:       strings.Clone(config.Name),
 			Driver:     driver,
 			Generation: generation,
 		},
-		db:    config.DB,
-		limit: config.MaxTransactions,
-		done:  make(chan struct{}),
-	}}, nil
+		db:       config.DB,
+		limit:    config.MaxTransactions,
+		done:     make(chan struct{}),
+		sessions: sessionAccounting{limit: config.MaxSessions},
+	}}
+	if config.MaxSessions > 0 {
+		delivered := false
+		defer func() {
+			if !delivered {
+				source.StopAdmission()
+			}
+		}()
+		transactionLogger.Info("SQL dedicated sessions prepared", "operation", "sessions_prepared", "source_generation", generation, "max_sessions", config.MaxSessions)
+		// 观察也消耗原启动预算，过期候选不交付给业务入口，日志异常同样撤销未交付资格。
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		delivered = true
+	}
+	return source, nil
 }
 
 // driverDescription 业务作用：读取实际SQL驱动类型的固定描述，供来源冻结与受限后端裁决使用。
@@ -115,10 +137,10 @@ func driverDescription(db *sql.DB) string {
 
 // ValidateSourceConfig 业务作用：在资源准备之前校验命名事务域的基本绑定，不提前发起连接或驱动探测。
 // 参数说明：
-// - config：固定来源名称、宿主池与正事务容量。
+// - config：固定来源名称、宿主池、正事务容量与0至1024独占会话容量，0停用独占会话。
 // 返回：名称、非nil池和容量有效时nil；错误不执行SQL、不检查远端能力或关闭宿主池。
 func ValidateSourceConfig(config SourceConfig) error {
-	if !validSourceName(config.Name) || config.DB == nil || config.MaxTransactions < 1 {
+	if !validSourceName(config.Name) || config.DB == nil || config.MaxTransactions < 1 || config.MaxSessions < 0 || config.MaxSessions > 1024 {
 		return ErrSourceInvalid
 	}
 	return nil
@@ -163,6 +185,9 @@ func (s *Source) Run(ctx context.Context, fn func(context.Context) error) error 
 	}
 	if ctx == nil || fn == nil {
 		return ErrInvalidCall
+	}
+	if session := fromSession(ctx); session != nil {
+		return session.refuse(ErrSessionInScope)
 	}
 	if state := fromCtx(ctx); state != nil {
 		if err := state.checkSource(s.state); err != nil {
@@ -245,16 +270,16 @@ func (s *sourceState) release() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.active--
-	if s.closed && s.active == 0 {
+	if s.closed && s.active == 0 && s.sessions.active == 0 {
 		close(s.done)
 	}
 }
 
-// Close 的业务作用：关闭新事务准入并等待已受理事务真实退出，保持池的唯一宿主所有权。
+// Close 的业务作用：关闭新事务与独占会话准入，等待真实退出并保留首次未确认的会话关闭证据。
 // 参数说明:
 //   - ctx: 本次等待的总期限；取消等待不会恢复准入，也不会归还尚未完成的名额。
 //
-// 返回: 全部责任结束为 nil；等待超时可再次 Close，不主动取消业务或关闭宿主的池。
+// 返回: 全部责任结束且会话关闭确认时nil；超时可再次观察，未确认关闭永久保留，不主动取消业务或关闭宿主池。
 func (s *Source) Close(ctx context.Context) error {
 	if s == nil || s.state == nil {
 		return ErrSourceInvalid
@@ -266,18 +291,21 @@ func (s *Source) Close(ctx context.Context) error {
 	s.StopAdmission()
 	select {
 	case <-state.done:
-		return nil
+		return state.completedCloseResult()
 	default:
 	}
 	select {
 	case <-state.done:
-		return nil
+		return state.completedCloseResult()
 	case <-ctx.Done():
+		if state.sessions.limit > 0 {
+			state.observeSessionWait(true)
+		}
 		return ctx.Err()
 	}
 }
 
-// StopAdmission 业务作用：无I/O撤销新的外层事务资格，让应用先保护全部入口再等待实际事务排干。
+// StopAdmission 业务作用：无I/O撤销新的外层事务和独占会话资格，让应用先保护入口再等待实际责任排干。
 // 参数说明: 无。
 // 返回：取消不可逆，已有同源事务仍可嵌套完成；不取消业务、等待驱动或关闭池，空来源无副作用。
 func (s *Source) StopAdmission() {
@@ -289,14 +317,14 @@ func (s *Source) StopAdmission() {
 	if !state.closed {
 		// 停止新准入后才观察排干，已受理事务仍允许同来源嵌套完成既有责任。
 		state.closed = true
-		if state.active == 0 {
+		if state.active == 0 && state.sessions.active == 0 {
 			close(state.done)
 		}
 	}
 	state.mu.Unlock()
 }
 
-// InFlight 的业务作用：观察包含取池等待、业务、提交、自动回滚和提交后通知的真实外层责任。
+// InFlight 的业务作用：观察事务和独占会话的真实外层责任，包含实际取池、驱动、关闭及最终观察。
 // 参数说明: 无。
 // 返回: 当前责任数；同源嵌套不重复计费，零值来源返回 0。
 func (s *Source) InFlight() int {
@@ -305,5 +333,5 @@ func (s *Source) InFlight() int {
 	}
 	s.state.mu.Lock()
 	defer s.state.mu.Unlock()
-	return s.state.active
+	return s.state.active + s.state.sessions.active
 }

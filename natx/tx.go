@@ -72,6 +72,9 @@ func Run(ctx context.Context, fn func(context.Context) error) error {
 			Cause:         ErrInvalidCall,
 		}
 	}
+	if session := fromSession(ctx); session != nil {
+		return session.refuse(ErrSessionInScope)
+	}
 	if state := fromCtx(ctx); state != nil {
 		return state.runNested(ctx, fn)
 	}
@@ -273,8 +276,12 @@ func (s *txState) rollback(cause error, kind FailureKind) *RunError {
 // 参数说明:
 //   - ctx: 当前调用的 context；有事务时不会退回新安装的默认池。
 //
-// 返回: 当前 *sql.Tx 或 *sql.DB；未安装默认池时为 nil，已结束事务的 SQL 返回 ErrTxDone。
+// 返回: 当前*sql.Tx或*sql.DB；独占会话context拒绝默认池回退并返回nil，未安装默认池也为nil，已结束事务SQL返回ErrTxDone。
 func Conn(ctx context.Context) DBTX {
+	if session := fromSession(ctx); session != nil {
+		session.refuse(ErrSessionInScope)
+		return nil
+	}
 	if state := fromCtx(ctx); state != nil {
 		return state.tx
 	}

@@ -45,7 +45,7 @@ Detailed component references below are currently Chinese.
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | Request deadlines and execution capacity |
 | [napart](napart/README.md) | `nasa/napart` | Fixed local partitions, bounded admission and outcomes |
 | [nasched](nasched/README.md) | `nasa/nasched` | One-shot, periodic, cron and time-wheel scheduling |
-| [natx](natx/README.md) | `nasa/natx` | Local SQL transactions, named sources, after-commit notifications and evidence-based PostgreSQL commit rejection |
+| [natx](natx/README.md) | `nasa/natx` | Local SQL transactions, named sources, after-commit notifications, PostgreSQL commit evidence and bounded dedicated sessions with physical retirement |
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | Request fingerprints, execution leases, four outcomes, bounded in-memory replay, MySQL/PostgreSQL persistence in the business transaction and bounded Redis replay with TTL |
 | [naoutbox-core](naoutbox-core/README.md) | `nasa/naoutbox-core` | Stable event IDs, trusted tenant attribution, bounded in-memory queue, ordered successful prefixes and unconfirmed delivery responsibility |
 | [naoutbox-mysql](naoutbox-mysql/README.md) | `nasa/naoutbox-mysql` | MySQL event append within the original transaction, mandatory transaction entry, global mode without quotas and unknown commit evidence |

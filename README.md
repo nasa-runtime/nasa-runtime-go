@@ -45,7 +45,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | 请求期限与真实工作容量 |
 | [napart](napart/README.md) | `nasa/napart` | 固定本地分区、有界受理与任务结果 |
 | [nasched](nasched/README.md) | `nasa/nasched` | 一次性、周期、cron 与时间轮 |
-| [natx](natx/README.md) | `nasa/natx` | 本地SQL事务、命名来源、提交后通知、PostgreSQL明确提交拒绝与未知结果分类 |
+| [natx](natx/README.md) | `nasa/natx` | 本地SQL事务、命名来源、提交后通知、PostgreSQL提交结果证据、有界独占物理会话与真实退役 |
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL/PostgreSQL同事务幂等、Redis有界TTL响应重放 |
 | [naoutbox-core](naoutbox-core/README.md) | `nasa/naoutbox-core` | 稳定事件身份、受信租户归因、有界进程内队列、保序成功前缀与未知投递责任 |
 | [naoutbox-mysql](naoutbox-mysql/README.md) | `nasa/naoutbox-mysql` | 固定来源MySQL同事务事件追加、强制事务入口、global无配额模式与提交未知证据 |

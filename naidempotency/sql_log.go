@@ -12,14 +12,14 @@ import (
 // - ctx：原操作context，仅判断是否已结束。
 // - err：实际来源运行结果，可能保留提交未知证据。
 // 返回：提交或回滚未确认始终有限ERROR，容量WARN，已确认的取消INFO；正常调用DEBUG并恢复故障观察。
-func (s *mysqlState) observe(ctx context.Context, err error) {
+func (s *sqlStoreState) observe(ctx context.Context, err error) {
 	if err == nil {
 		for i := range 3 {
 			if decision := s.faults[i].Recovery(); decision.Emit {
-				idempotencyLogger.Info("MySQL idempotency operation recovered", "operation", "mysql_recovered", "category", i, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+				idempotencyLogger.Info("SQL idempotency operation recovered", "operation", s.label+"_recovered", "category", i, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 			}
 		}
-		idempotencyLogger.Debug("MySQL idempotency operation completed", "operation", "mysql_operation")
+		idempotencyLogger.Debug("SQL idempotency operation completed", "operation", s.label+"_operation")
 		return
 	}
 	category := 0
@@ -34,11 +34,11 @@ func (s *mysqlState) observe(ctx context.Context, err error) {
 	if decision := s.faults[category].Failure(); decision.Emit {
 		switch category {
 		case 1:
-			idempotencyLogger.Warn("MySQL idempotency capacity declined", "operation", "mysql_reject", "category", category, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			idempotencyLogger.Warn("SQL idempotency capacity declined", "operation", s.label+"_reject", "category", category, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		case 2:
-			idempotencyLogger.Info("MySQL idempotency operation canceled", "operation", "mysql_reject", "category", category, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			idempotencyLogger.Info("SQL idempotency operation canceled", "operation", s.label+"_reject", "category", category, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		default:
-			idempotencyLogger.Error("MySQL idempotency operation unconfirmed", "operation", "mysql_reject", "category", category, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			idempotencyLogger.Error("SQL idempotency operation unconfirmed", "operation", s.label+"_reject", "category", category, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 		}
 	}
 }

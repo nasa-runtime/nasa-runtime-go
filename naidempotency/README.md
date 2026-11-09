@@ -2,7 +2,7 @@
 
 按请求命名空间、SHA-256指纹和随机执行租约区分首次执行、完成重放、并发在途与指纹冲突。`IdempotencyStore`把业务裁决和存储失败分开；任何错误及零值裁决都不能放行业务副作用。
 
-`InMemoryIdempotencyStore`只保留当前进程记录。它不与业务SQL原子提交，不跨副本共享，重启丢失全部记录。[MySQL持久适配](MYSQL.md)通过固定natx来源把幂等记录、业务写入与完成结果放入同一事务，也支持事务外持久响应重放；[Redis适配](REDIS.md)提供带TTL的跨副本响应重放，不承担业务SQL原子性。当前没有PostgreSQL后端或HTTP中间件。
+`InMemoryIdempotencyStore`只保留当前进程记录。它不与业务SQL原子提交，不跨副本共享，重启丢失全部记录。[MySQL持久适配](MYSQL.md)和[PostgreSQL持久适配](PGSQL.md)通过固定natx来源把幂等记录、业务写入与完成结果放入同一事务，也支持事务外持久响应重放；[Redis适配](REDIS.md)提供带TTL的跨副本响应重放，不承担业务SQL原子性。当前没有HTTP中间件。
 
 ## 使用
 

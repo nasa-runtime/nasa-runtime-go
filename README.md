@@ -27,7 +27,7 @@ Go 与 Rust 项目按相同的业务概念组织文档和组件，实际能力�
 
 napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Runner 负责固定分区顺序；nasched 负责触发。应用也可独立使用组件，此时启动门禁、连接、并发和停机顺序由宿主负责。
 
-事务只覆盖同一数据库事务域。AfterCommit 为内存通知；缓存为可失效副本；Saga client 为外部协调服务的调用方。naidempotency的MySQL适配支持同事务持久幂等，进程内store不跨副本共享。其它崩溃恢复、Inbox/Outbox或数据面fencing仍须由各自持久协议提供，不能用本地锁或超时包装替代。
+事务只覆盖同一数据库事务域。AfterCommit 为内存通知；缓存为可失效副本；Saga client 为外部协调服务的调用方。naidempotency的MySQL和PostgreSQL适配支持各自同事务持久幂等，进程内store不跨副本共享。其它崩溃恢复、Inbox/Outbox或数据面fencing仍须由各自持久协议提供，不能用本地锁或超时包装替代。
 
 ## 依赖与导入
 
@@ -46,7 +46,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [napart](napart/README.md) | `nasa/napart` | 固定本地分区、有界受理与任务结果 |
 | [nasched](nasched/README.md) | `nasa/nasched` | 一次性、周期、cron 与时间轮 |
 | [natx](natx/README.md) | `nasa/natx` | 本地SQL事务、命名来源、提交后通知、PostgreSQL明确提交拒绝与未知结果分类 |
-| [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL同事务幂等、Redis有界TTL响应重放 |
+| [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL/PostgreSQL同事务幂等、Redis有界TTL响应重放 |
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client、原始 Payload、Start/Get/Query/Audit |
 | [nadis](nadis/README.md) | `nasa/nadis` | Redis 批次、锁、选主、编号；含 partition/search 子包 |
 | [cacheable](cacheable/README.md) | `nasa/cacheable` | 类型化纯本地、L1/L2、受管 Hash 分组与显式失效 |

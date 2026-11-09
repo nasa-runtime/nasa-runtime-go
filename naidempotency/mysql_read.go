@@ -15,7 +15,7 @@ import (
 // - key：精确原始命名空间。
 // - fingerprint：本次请求摘要。
 // 返回：重放、在途或冲突；行并发消失仍保守在途，未知状态及非法响应拒绝，不授予首次执行。
-func (s *mysqlState) existing(ctx context.Context, conn natx.DBTX, key IdempotencyKey, fingerprint RequestFingerprint) (IdempotencyOutcome, error) {
+func (s *sqlStoreState) existing(ctx context.Context, conn natx.DBTX, key IdempotencyKey, fingerprint RequestFingerprint) (IdempotencyOutcome, error) {
 	var state int
 	var existing []byte
 	var status, bodyBytes, headerBytes sql.NullInt64

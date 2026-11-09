@@ -16,6 +16,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | Service运行入口 | NewServiceRunner、Run、Wait、Shutdown | 单次组合资源、initializer与任务，独立监测父取消和启动期限；分别检查首次停止、退出码、RunFinished及ResourcesClosed，宿主管理信号和日志寿命 |
 | 生命周期阶段诊断 | Lifecycle、LifecycleSnapshot | 每组件五阶段的最近尝试、正文及观察完成时间、重试次数；同步日志退出前保留Running，快照不授予资源释放权 |
 | Service业务登记窗口 | ServiceOptions.UserHook、ServiceHook.RegisterInitializer | 显式资源Prepare前登记有限初始化声明，封口后冻结完整集合；停止及旧窗口拒绝，阶段和工厂继续共用原启动预算 |
+| Service业务资源 | RegisterServiceResource、RegisterManagedServiceResource、LookupServiceResource | 窗口内原子交付精确类型与关闭责任，依赖组件排干关闭后再逆序退役；等待真实借用，失败可重试且不续期 |
 | Hosted就绪目录 | RegisterInitializerReadiness、InitializerReadiness | 阶段内登记、同代贡献者；与宿主目录共用名称及256项额度，业务准入同时复验两份证据，Unknown不阻止监测任务启动 |
 | Hosted任务暂存 | HostedInitializer、StageInitializerTask | Service阶段独立登记权限；与显式任务共用256名额，全部屏障及组件Start后构造，Ready后同组运行；早期失败仍保留暂存集合终态责任 |
 | 初始化条件工厂与屏障 | NewServiceWithInitializers、NewBatchWithInitializers | 全部资源Prepare后选择条件实例，禁用依赖或环拒绝；启用项按稳定拓扑执行三轮，已交付实例和已进入直接项逆序Close后才释放资源 |

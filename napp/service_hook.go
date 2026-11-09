@@ -17,18 +17,20 @@ var (
 	serviceHookFault       nalog.EventGate
 )
 
-// ServiceHook仅在Service首个准备阶段接收初始化声明，不取得工厂尚未交付资源的关闭权。
-// 使用后不可复制；回调必须等待自身派生操作，实际资源获取应放在Initializer.Factory或阶段中。
+// ServiceHook在Service首个准备阶段接收初始化声明及显式业务资源，不取得尚未移交资源的关闭权。
+// 使用后不可复制；回调必须等待自身派生操作，资源必须通过受管接口或后续工厂、阶段明确移交。
 type ServiceHook struct {
-	mu          sync.Mutex
-	open        bool
-	active      int
-	users       sync.WaitGroup
-	ctx         context.Context
-	callback    func(context.Context, *ServiceHook) error
-	pending     []Initializer
-	plan        *initializerPlan
-	application *Application
+	mu            sync.Mutex
+	open          bool
+	active        int
+	users         sync.WaitGroup
+	ctx           context.Context
+	callback      func(context.Context, *ServiceHook) error
+	pending       []Initializer
+	plan          *initializerPlan
+	application   *Application
+	resourceScope *Scope
+	resources     []*serviceResourceCleanup
 }
 
 // withServiceHook 业务作用：把可选业务登记窗口固定在所有显式资源Prepare之前，保留统一图审计和失败回收顺序。
@@ -57,6 +59,7 @@ func withServiceHook(components []Component, callback func(context.Context, *Ser
 	owned = append(owned, Component{
 		Name:    serviceHookComponent,
 		Prepare: hook.prepare,
+		Close:   hook.closeResources,
 	})
 	return owned, hook, nil
 }
@@ -69,27 +72,13 @@ func (h *ServiceHook) RegisterInitializer(spec Initializer) (err error) {
 	admitted := false
 	defer func() {
 		if admitted {
-			defer func() {
-				h.mu.Lock()
-				h.active--
-				h.mu.Unlock()
-				h.users.Done()
-			}()
+			defer h.release()
 		}
 		observeServiceHook(err)
 	}()
-	if h == nil || h.application == nil {
-		return ErrServiceHookClosed
+	if err := h.acquire(); err != nil {
+		return err
 	}
-	h.mu.Lock()
-	if !h.open || h.active >= MaxInitializers {
-		h.mu.Unlock()
-		return ErrServiceHookClosed
-	}
-	// 先计入登记及其全部观察责任，封口后等待不会遗漏已受理调用。
-	h.active++
-	h.users.Add(1)
-	h.mu.Unlock()
 	admitted = true
 	spec, err = freezeInitializerDeclaration(spec)
 	if err != nil {
@@ -138,16 +127,17 @@ func (h *ServiceHook) register(spec Initializer) (int, error) {
 // prepare 业务作用：在原启动预算内运行唯一业务登记回调，封口及图校验全部成功后才让资源准备继续。
 // 参数说明：
 // - ctx：与资源、工厂、三轮屏障共享的原启动context。
-// - scope：内部窗口组件的作用域，不交付给业务扩展组件资源。
+// - scope：有限业务资源登记使用的内部作用域，不向业务暴露可变目录。
 // 返回：业务或完整图错误会阻止全部显式资源及初始化；实际回调、派生操作及登记日志必须真实退出。
 func (h *ServiceHook) prepare(ctx context.Context, scope *Scope) error {
-	scope.freeze()
 	h.mu.Lock()
 	h.ctx = ctx
+	h.resourceScope = scope
 	h.open = true
 	h.mu.Unlock()
 	defer func() {
 		h.seal()
+		scope.freeze()
 		h.mu.Lock()
 		h.pending = nil
 		h.callback = nil
@@ -155,6 +145,7 @@ func (h *ServiceHook) prepare(ctx context.Context, scope *Scope) error {
 	}()
 	err := h.callback(ctx, h)
 	h.seal()
+	scope.freeze()
 	if err != nil {
 		return err
 	}
@@ -191,6 +182,34 @@ func (h *ServiceHook) seal() {
 	h.open = false
 	h.mu.Unlock()
 	h.users.Wait()
+}
+
+// acquire 业务作用：把有限的业务登记调用及其日志计入当前窗口，封口不能遗漏已受理责任。
+// 参数说明: 无。
+// 返回：成功后调用者必须在全部输出退出后release；缺失、关闭或并发受理达到256时拒绝。
+func (h *ServiceHook) acquire() error {
+	if h == nil || h.application == nil {
+		return ErrServiceHookClosed
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.open || h.active >= MaxInitializers {
+		return ErrServiceHookClosed
+	}
+	// 与封口共用同一锁登记实际责任，禁止Wait与尚未计数的Add交错。
+	h.active++
+	h.users.Add(1)
+	return nil
+}
+
+// release 业务作用：真实登记、恢复和结果日志全部退出后归还窗口调用责任。
+// 参数说明: 无。
+// 返回：释放一个受理名额，不重新开放已封口窗口。
+func (h *ServiceHook) release() {
+	h.mu.Lock()
+	h.active--
+	h.mu.Unlock()
+	h.users.Done()
 }
 
 // observeServiceHook 业务作用：有限报告登记拒绝与恢复，不暴露动态名称、依赖列表或业务错误正文。

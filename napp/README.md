@@ -235,13 +235,33 @@ options := napp.ServiceOptions{
 }
 ```
 
-buildCatalogInitializer由业务提供，签名沿Initializer.Factory。窗口只接收声明，实际资源获取放入条件工厂或初始化阶段，并沿原实例Close、清理登记或受管资源合同移交。UserHook自身取得但未交付的外部资源仍由业务负责，登记声明不自动接管回调捕获对象的关闭权。回调须协作取消、等待自身派生操作并正常返回；不得用Goexit结束。
+buildCatalogInitializer由业务提供，签名沿Initializer.Factory。窗口接收声明及显式业务资源移交；初始化器自己的资源获取可以放入条件工厂或阶段，并沿原实例Close、清理登记或受管资源合同移交。UserHook自身取得但未交付的外部资源仍由业务负责，登记声明不自动接管回调捕获对象的关闭权。回调须协作取消、等待自身派生操作并正常返回；不得用Goexit结束。
 
 静态和动态初始化合计最多256项，名称全局唯一，单项模式、依赖数量及工厂互斥规则沿原初始化合同。每次登记冻结名称、依赖和回调；重复、容量或非法元数据拒绝时不修改既有集合。回调返回先永久封口，再等待已受理登记及其同步日志真实退出，旧窗口引用继续拒绝。已提交声明不会因登记日志异常而撤回，但异常仍使原启动失败，尚未执行的工厂不会因此获得运行资格。
 
 封口后统一检查依赖存在性；没有条件工厂时也检查完整环。条件工厂在显式资源Prepare之后选择实际启用集合，再复验启用依赖及环，沿原三轮屏障执行。UserHook错误、未声明依赖或可提前判定的环会阻止显式资源Prepare；动态Hosted项继续支持任务暂存、就绪登记及初始化资源。
 
 非nil窗口预留`napp.service.hook`和`napp.initializers`，并保留原任务监督组件；不含业务停机组时显式组件最多1021个。所有显式组件增加对窗口的一条依赖，新增边及初始化、任务组的边都计入原16384总量；非空业务停机组继续占一个组件名额。窗口、资源、工厂与阶段共享同一个原启动预算，等待超时仍保留真实回调、defer及日志责任。窗口不支持运行期重新开放，Batch继续使用有限workload入口。
+
+## Service业务资源
+
+UserHook取得业务资源后，可通过`RegisterServiceResource(hook, name, value)`交付普通资源，或通过`RegisterManagedServiceResource(hook, name, value, close)`同时交付值和非nil关闭回调。两类资源合计最多`MaxServiceResources = 256`项，与动态初始化声明分别计数，并共享全应用16384项资源上限。名称沿256字节UTF-8规则，在业务资源内唯一；普通和受管登记不能以类型或清理方式区分同名条目。
+
+```go
+if err := napp.RegisterManagedServiceResource[CatalogReader](hook, "catalog", catalog, func(ctx context.Context, _ CatalogReader) error {
+    return catalog.Close(ctx)
+}); err != nil {
+    return errors.Join(err, catalog.Close(startup))
+}
+```
+
+hook、startup、CatalogReader及catalog由宿主提供。成功发布与逆序清理责任在同一临界区提交；之后UserHook失败或登记日志异常也不会遗失已交付资源。错误返回不发布值或动作，调用方仍负责未交付资源。普通资源仅撤销借用，不隐式调用Close；受管资源由框架独占调用close，不应由组件或Initializer.Close重复关闭。
+
+后续组件Prepare及初始化阶段可用`LookupServiceResource[T](scope, name)`取得同代精确类型Handle。窗口已被固定为所有显式组件的前置依赖，查找继续沿Lookup的直接依赖和精确T校验，不会扩大接口或回退到其它同名来源。Handle可交给后续受管任务，在Use内按原同步借用合同访问；任务与组件收尾时业务资源仍保持存活。
+
+Service先排干任务和初始化，再关闭业务停机任务与显式组件，最后按登记逆序退役并关闭UserHook业务资源。因此业务资源的close不能依赖后来Prepare的显式组件。每项到达自己的清理位置时先永久撤销新Use，等待既有正文、defer及日志真实退出，再调用close；失败保留当前及更早业务资源供显式重试，已成功动作不会因终态日志异常重复执行。原context不续期，忽略取消或阻塞输出继续保留真实责任。
+
+清理panic、Goexit及终态观察异常分别使用ErrServiceResourcePanic、ErrServiceResourceExit和ErrServiceResourceObservation，原业务错误仍保留在有限生命周期历史中。正常Service停止的首因与退出码不被次要关闭失败覆盖。阶段封口、停止和过期后不允许新登记；资源不支持运行期替换，旧应用Handle不能取得同名新应用的资格。
 
 ## 静态初始化屏障
 

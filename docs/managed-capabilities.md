@@ -20,6 +20,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 动态业务停机登记 | ServiceHook.RegisterShutdownTask | 与静态动作共用名称、256容量和原公平停机预算；窗口封口后优先级排序保留登记ID，未进入准备的动作Skipped |
 | UserHook受管任务 | ServiceHook.RegisterTask | 与静态、Hosted任务共享原监督器及256额度，全部屏障和激活后才运行；窗口早期失败也等待原集合真实终态日志再释放资源 |
 | 请求预算 | NewRequest、Child、Check、OperationTimeout | 正期限最多365天，父子期限不延长、取消单向传播；无效预算保持失权，日志异常不遗留尚未交付计时器 |
+| 命名SQL事务源 | NewSQLSourceComponent、SQLTransactions | 启动探测后发布无关闭权接口，先停止新事务再等待提交、回滚及通知；可选独占池关闭保留首次未确认失败证据 |
 | Hosted就绪目录 | RegisterInitializerReadiness、InitializerReadiness | 阶段内登记、同代贡献者；与宿主目录共用名称及256项额度，业务准入同时复验两份证据，Unknown不阻止监测任务启动 |
 | Hosted任务暂存 | HostedInitializer、StageInitializerTask | Service阶段独立登记权限；与显式任务共用256名额，全部屏障及组件Start后构造，Ready后同组运行；早期失败仍保留暂存集合终态责任 |
 | 初始化条件工厂与屏障 | NewServiceWithInitializers、NewBatchWithInitializers | 全部资源Prepare后选择条件实例，禁用依赖或环拒绝；启用项按稳定拓扑执行三轮，已交付实例和已进入直接项逆序Close后才释放资源 |

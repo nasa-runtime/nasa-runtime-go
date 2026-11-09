@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -54,7 +55,7 @@ type sourceState struct {
 //
 // 返回: 成功返回可使用的来源；配置、探测或代际耗尽失败返回错误，不关闭宿主的池。
 func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
-	if ctx == nil || !validSourceName(config.Name) || config.DB == nil || config.MaxTransactions < 1 {
+	if ctx == nil || ValidateSourceConfig(config) != nil {
 		return nil, ErrSourceInvalid
 	}
 	driverType := reflect.TypeOf(config.DB.Driver())
@@ -87,7 +88,7 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 	}
 	return &Source{state: &sourceState{
 		identity: SourceIdentity{
-			Name:       config.Name,
+			Name:       strings.Clone(config.Name),
 			Driver:     driverType.PkgPath() + "." + driverType.Name(),
 			Generation: generation,
 		},
@@ -95,6 +96,17 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 		limit: config.MaxTransactions,
 		done:  make(chan struct{}),
 	}}, nil
+}
+
+// ValidateSourceConfig 业务作用：在资源准备之前校验命名事务域的基本绑定，不提前发起连接或驱动探测。
+// 参数说明：
+// - config：固定来源名称、宿主池与正事务容量。
+// 返回：名称、非nil池和容量有效时nil；错误不执行SQL、不检查远端能力或关闭宿主池。
+func ValidateSourceConfig(config SourceConfig) error {
+	if !validSourceName(config.Name) || config.DB == nil || config.MaxTransactions < 1 {
+		return ErrSourceInvalid
+	}
+	return nil
 }
 
 // validSourceName 的业务作用：使配置名称有界且不会携带控制字符或路径分隔语义。
@@ -236,15 +248,7 @@ func (s *Source) Close(ctx context.Context) error {
 		return ErrInvalidCall
 	}
 	state := s.state
-	state.mu.Lock()
-	if !state.closed {
-		// 停止新准入后才观察排干，已受理事务仍允许同来源嵌套完成既有责任。
-		state.closed = true
-		if state.active == 0 {
-			close(state.done)
-		}
-	}
-	state.mu.Unlock()
+	s.StopAdmission()
 	select {
 	case <-state.done:
 		return nil
@@ -256,6 +260,25 @@ func (s *Source) Close(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// StopAdmission 业务作用：无I/O撤销新的外层事务资格，让应用先保护全部入口再等待实际事务排干。
+// 参数说明: 无。
+// 返回：取消不可逆，已有同源事务仍可嵌套完成；不取消业务、等待驱动或关闭池，空来源无副作用。
+func (s *Source) StopAdmission() {
+	if s == nil || s.state == nil {
+		return
+	}
+	state := s.state
+	state.mu.Lock()
+	if !state.closed {
+		// 停止新准入后才观察排干，已受理事务仍允许同来源嵌套完成既有责任。
+		state.closed = true
+		if state.active == 0 {
+			close(state.done)
+		}
+	}
+	state.mu.Unlock()
 }
 
 // InFlight 的业务作用：观察包含取池等待、业务、提交、自动回滚和提交后通知的真实外层责任。

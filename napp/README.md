@@ -273,6 +273,31 @@ Service先排干任务和初始化，再关闭业务停机任务与显式组件�
 
 清理panic、Goexit及终态观察异常分别使用ErrServiceResourcePanic、ErrServiceResourceExit和ErrServiceResourceObservation，原业务错误仍保留在有限生命周期历史中。正常Service停止的首因与退出码不被次要关闭失败覆盖。阶段封口、停止和过期后不允许新登记；资源不支持运行期替换，旧应用Handle不能取得同名新应用的资格。
 
+## 命名SQL事务源组件
+
+`NewSQLSourceComponent(options)`将一个宿主已配置的`*sql.DB`和`natx.SourceConfig`接入统一生命周期。Source.Name同时作为组件名，沿natx的1至128字节字母、数字、下划线、点和连字符规则，区分大小写。构造只校验基本绑定并冻结选项，不发起连接；Prepare使用原启动context探测池，创建独立事务代际，随后以固定`SQLTransactionsResource`名称发布业务接口。
+
+```go
+component, err := napp.NewSQLSourceComponent(napp.SQLSourceOptions{
+    Source: natx.SourceConfig{
+        Name: "orders",
+        DB: ordersDB,
+        MaxTransactions: 32,
+    },
+    CloseDB: true,
+})
+// 消费者的Dependencies需包含orders。
+transactions, err := napp.Lookup[napp.SQLTransactions](scope, "orders", napp.SQLTransactionsResource)
+```
+
+ordersDB由宿主通过所选SQL驱动创建并配置连接上限、连接寿命、TLS及I/O期限；组件不解析DSN、安装全局natx默认池或推断数据库方言。SQLTransactions只提供Run、Conn、Identity和InFlight，由私有实现代理原来源，不包含Close或StopAdmission；必须使用精确接口类型查找，并在Handle.Use内同步使用，禁止保存或异步泄漏原值。返回的组件描述是单一所有者，不能复制给多个应用共享；新应用需重新构造组件。
+
+StopAdmission无I/O撤销新的外层事务，已有同源事务仍可嵌套完成。Drain等待取池、业务、物理提交或回滚、连接归还及全部AfterCommit通知真实结束；观察超时不释放连接池。随后资源目录撤销新Handle.Use并等待既有借用和日志退出，最后才进入组件Close。提交未知、回滚证据及通知错误沿natx原合同，不自动重试业务或补偿外部效果。
+
+CloseDB默认false，池继续由宿主拥有；设为true表示池独占关闭权在Prepare进入时移交组件，包括Prepare部分失败的路径。构造失败或组件尚未进入Prepare时不会关闭池。独占池不得另有未受管使用者；Rows、Stmt和事务子操作仍须按natx合同在作用域内关闭并等待。驱动Close必须能收敛，框架始终等待实际调用及defer，不能用观察期限抢占它。
+
+独占池只执行一次真实sql.DB.Close。首次返回错误、panic或Goexit后，组件保留未确认关闭状态，后续Shutdown不会用标准库重复Close的nil覆盖该证据；Report保持Pending，原错误仍可经errors.Is/As由授权宿主读取。panic和Goexit分别归类ErrSQLSourcePoolPanic及ErrSQLSourcePoolExit，默认错误摘要不包含驱动材料。此组件不自动建设迁移、Mapper、Outbox/Inbox或动态连接池重建。
+
 ## 静态初始化屏障
 
 `NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，可使用显式条件工厂，不使用包init或运行期动态注册；Service的Hosted项可暂存受管任务。

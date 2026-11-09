@@ -1,0 +1,60 @@
+# MySQL Outbox 有界投递
+
+`MySQLDispatcher.DispatchBatch`在原数据库的唯一会话锁下，按当前可见待投行的`id`升序读取一个有限批次，逐条等待下游接纳，再确认成功前缀。它与同表global模式的dispatcher共享锁名和持久状态。事件跨重投保持原`event_id`，消费者须按此身份幂等；网络接纳与数据库更新之间仍有重复窗口。
+
+当前提供global、无租户配额的单轮投递，不创建后台任务，不实现lane、死信预算、保留清理或提交通知。宿主负责调度频率、退避和任务监督，不能通过删除待投记录缓解容量。
+
+## 准备与来源
+
+迁移先执行[共享Schema](README.md#schema和共享模式)，然后准备事务与独占会话入口。两者必须属于同一冻结Identity代际，实际驱动为原生`github.com/go-sql-driver/mysql`；Source须显式启用MaxSessions。
+
+```go
+dispatcher, err := naoutbox_mysql.NewMySQLDispatcher(ctx, naoutbox_mysql.DispatcherConfig{
+    Source: source,
+    Sessions: source,
+    MaxBatch: 64,
+    MaxBatchBytes: 4 << 20,
+    MaxPayloadBytes: 64 << 10,
+})
+if err != nil {
+    return err
+}
+result, err := dispatcher.DispatchBatch(ctx, publisher, 64)
+```
+
+Source用于准备时的只读schema核对；Sessions承载每轮全部claim、读取、外部发布与确认，无须在持锁时等待第二条连接，连接池上限为1也可运行。构造还会实际借用一次独占会话，核对连接字符集、自动提交与共享模式，并等待其物理退役。构造不执行DDL，不取得池关闭权；不能在业务事务context中准备或投递。
+
+受管应用分别通过`napp.BindSQLTransactions`和`napp.BindSQLSessions`取得两个同代际绑定。不要保存Handle.Use借出的原资源。受管轮次须在任务正文或登记的dispatcher业务接口借用内同步完成，保留最终dispatcher日志责任；停止新任务并等待实际轮次退出后才允许关闭依赖。来源的会话借用本身覆盖外部发布、SQL、物理退役与原生会话日志。旧绑定退役后不转向同名新应用。
+
+全部连接必须固定相同数据库、utf8mb4字符集与自动提交配置。部署需要[独占SQL会话](../natx/SESSION.md)要求的直连或固定服务端会话代理；事务级、语句级代理不能作为锁权威。运行期间不得用其它入口改变同池连接的数据库、事务状态、字符集或会话锁。
+
+## 权威、顺序与确认
+
+跨进程锁名为`SHA2(CONCAT('nasa-outbox:',DATABASE()),256)`，GET_LOCK等待时间固定为0。其它owner持锁时返回Claimed=false，不读取或发布事件；NULL及异常结果保留为失败。即使未取得锁，原独占连接也必须真实退役；关闭失败不能被普通争锁结果掩盖。
+
+取得锁后只读取`dispatched=0 AND dead=0`的可见行，按id升序并限制行数。id表达当前候选顺序，不证明更小但尚未提交的事务已经结束。每次外部发布与持久确认前，都在原物理连接复验`IS_USED_LOCK(...)=CONNECTION_ID()`；失权或证据缺失立即停止后续动作。确认UPDATE还在语句内要求原锁归属、精确主键、按字节比较的event_id、global通道及原待投状态，更新一行才计为已确认。
+
+Publisher只有明确接纳或业务去重成功后才能返回nil。Report保留已接纳前缀，首个Terminal或Transient后停止发布后缀；本入口均不自动标死、累计attempts或移除失败事件。正文和trace向发布端提供独立副本，租户归因仅取持久tenant列。整个候选批次先完成边界校验，非法行不能在前缀已发布后才被发现。
+
+全部下游发布结束后，按顺序逐行确认成功前缀，不使用id范围更新。中间确认失败时，更早确认可以已经持久化，未确认行仍可能重投。外部接纳和数据库确认不在同一事务中；进程退出、取消、回包丢失、publisher异常及最终日志异常都不能成为消费者免除幂等的依据。publisher panic或Goexit在函数返回报告之前发生时，不确认本批任何行，已经接纳的前缀可能再次出现。
+
+作用域结束始终弃置物理连接，不依赖显式RELEASE_LOCK成功推断可以复用。首次物理关闭未确认会沿natx合同永久停止来源的新事务和会话，后续成功不能抹掉该证据。实际SQL、Publisher、驱动Close及其defer都必须收敛；观察超时不能伪造完成。
+
+## 结果与边界
+
+DispatchBatch同时返回DispatchResult和error，必须检查两者：
+
+- Claimed仅说明本轮曾取得原锁；结束时连接已退役，不是继续使用锁的凭证。
+- Report.Total为本轮完成验证并提交发布的批次大小；Published为下游逐条nil确认数，FirstError保留首个安全发布错误。
+- Acknowledged仅计UPDATE回包与RowsAffected均确认的前缀。它小于Published时，后缀可能尚未更新，也可能已更新但回包丢失。
+- error为参数、来源、读取、权威、确认或实际关闭失败。publisher普通失败可以仅体现在Report.FirstError中；err为nil不能代替检查发布报告。
+
+Claimed=false时零报告不表示完成投递；Claimed=true且空候选时，Report.IsComplete为true。Report.IsComplete只判断下游前缀，不证明数据库确认全部成功，仍须检查error及Acknowledged。确认回包丢失不套用SQL事务的CommitUnknown枚举；原驱动与natx会话证据由errors.Is/As/Unwrap保留，不能把未收到确认当作未执行，也不自动重试这一轮。
+
+MaxBatch为1至1024，单次limit不得超过它；MaxPayloadBytes为0至1MiB。查询在数据库侧按正文长度投影，超限正文不传给发布端。MaxBatchBytes为1至256MiB，按每行固定128字节加全部事件字段与正文的逻辑保留量计费；候选、发布副本及驱动缓冲另有有界开销。字节预算不足时只取能容纳的有序前缀；头行本身超预算返回ErrDispatchBudget，不能跳过头行改变顺序。非法持久身份、字段或正文返回ErrDispatchCorrupt，须由宿主核对持久事实。
+
+同一个dispatcher及其值副本只允许一个实际轮次，忙时立即ErrDispatchBusy，不创建内部等待队列。资格覆盖取池、发布、确认、物理退役和最终日志；InFlight在这些责任全部退出前保持1。不同dispatcher仍由数据库锁协调，来源的会话容量另外约束取池等待者。ctx是原轮次总期限，每条事件和SQL都不续期；取消后不能继续发布尚未开始的后缀，已经开始且未返回的发布仍由原轮次承担。
+
+准备及每轮会话检查会拒绝已有非global通道事实或任何租户配额账本行；全部参与者必须在接流前统一冻结global、无配额模式。检查无法替代对尚无持久事实的其它进程配置的约束，也不允许运行中由外部写者改写事件、状态或启用不同模式。schema、触发器、权限和表规模继续由宿主迁移与运维维护。
+
+内部诊断通过nalog固定有界门禁记录失败、容量拒绝、正常争锁、发送前取消与后续恢复，不输出SQL、事件身份、租户、正文或原错误。ErrDispatchBackend默认摘要脱敏；原错误只供授权宿主显式检查。日志失败不能撤回已经接纳或确认的事实。

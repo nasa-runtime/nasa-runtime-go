@@ -61,9 +61,27 @@ INSERT只通过`ON CONFLICT ON CONSTRAINT outbox_event_event_id_key DO NOTHING`�
 
 追加store不删除事件或标记派发，独立PostgreSQLDispatcher只确认本轮成功前缀；均不负责磁盘配额、备份、保留期或自动清理。清理和归档必须遵守持久派发及业务去重窗口，不能删除待投责任缓解空间压力。
 
+## 持久积压观测
+
+PostgreSQLOutbox实现核心DurableOutboxBacklog接口。PendingCount读取非dispatched且非dead的待投数，DeadCount读取dead集合数量，OldestPendingAgeMS按指定EventType返回最老待投事件的非负毫秒年龄。数据来自固定public.outbox_event，不依赖本地批次或队列缓存；年龄使用数据库clock_timestamp的epoch毫秒减去created_at_ms，无匹配或未来时刻为0。
+
+```go
+pending, err := outbox.PendingCount(ctx)
+dead, err := outbox.DeadCount(ctx)
+ageMS, err := outbox.OldestPendingAgeMS(ctx, "OrderCreated")
+```
+
+EventType须为1至128字节的合法UTF-8且不含NUL，在已校验的TEXT COLLATE C列按原字节匹配，大小写、尾空格及Unicode字节不合并。每个方法为独立观测，跨调用不保证同一快照。读取沿原来源REQUIRED事务及隔离规则：事务外独立读取，同源事务内加入原连接，能看到本事务未提交的变更；不能将事务内结果当作全局已提交事实。
+
+读取与追加共享MaxOperations和固定来源，值副本共用额度，覆盖真实取池、SQL、事务提交或回滚与最终诊断。原预算不按步骤续期，没有替代池或autocommit回退。非法类型、来源或读取错误会使已有环境事务rollback-only，即使被忽略也不能继续提交业务。受管应用以完整任务或store资源借用覆盖全部调用和观察，退役绑定不转向同名新应用。
+
+ErrBacklogUnavailable提供安全默认摘要，原SQL、事务及来源证据经errors.Is/As/Unwrap保留；异常负聚合返回ErrBacklogCorrupt，算术或解码失败也不会伪装成成功的零值。error非nil时的0不能作为空积压指标。数量和年龄会立即变旧，不是投递权威、配额预留、回放或清理许可。
+
+固定有界读取门禁不按EventType创建状态，也不记录合同名、SQL或原错误。查询工作受表和索引规模影响，宿主须配置读取期限并维护索引，不能从整数返回值推断扫描成本有固定上限。
+
 ## 额度与失败证据
 
-MaxOperations为1至1024，值副本共享额度，覆盖本次来源运行、SQL及有界重复核验、独立事务提交或回滚和最终日志。嵌套追加返回后，外层事务仍由原Source承担至实际退出。满时立即ErrCapacity，没有内部等待队列；Source本身另外限制全部使用者的事务容量。
+MaxOperations为1至1024，值副本共享追加与积压读取额度，覆盖来源运行、SQL及有界重复核验、独立事务提交或回滚和最终日志。嵌套调用返回后，外层事务仍由原Source承担至实际退出。满时立即ErrCapacity，没有内部等待队列；Source本身另外限制全部使用者的事务容量。
 
 ErrBackend是安全默认摘要，errors.Is/As/Unwrap保留原[natx提交和回滚证据](../natx/README.md)。可确认的PostgreSQL提交拒绝保留CommitRejected，无法确认COMMIT结果时保留CommitUnknown。Unknown不等于回滚，不自动重跑业务、删除事件或伪造接纳成功。之后核验同ID同内容也只确认事件事实，不能代替完整业务事实的收敛。
 

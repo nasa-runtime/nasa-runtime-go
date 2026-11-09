@@ -17,6 +17,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | Hosted就绪目录 | RegisterInitializerReadiness、InitializerReadiness | 阶段内登记、同代贡献者；与宿主目录共用名称及256项额度，业务准入同时复验两份证据，Unknown不阻止监测任务启动 |
 | Hosted任务暂存 | HostedInitializer、StageInitializerTask | Service阶段独立登记权限；与显式任务共用256名额，全部屏障及组件Start后构造，Ready后同组运行；早期失败仍保留暂存集合终态责任 |
 | 初始化条件工厂与屏障 | NewServiceWithInitializers、NewBatchWithInitializers | 全部资源Prepare后选择条件实例，禁用依赖或环拒绝；启用项按稳定拓扑执行三轮，已交付实例和已进入直接项逆序Close后才释放资源 |
+| 初始化清理登记 | RegisterInitializerCleanup | 当次阶段内接管有限动作，按跨阶段全局登记逆序真实清理，再关闭实例；失败保留责任供重试，成功动作不重复执行 |
 | Batch有限工作负载 | NewBatch、Run、RequestStop、Wait、Shutdown | 准备资源后执行一次正文；独立控制面可无I/O请求停止，正文等待自身派生工作，真实defer及日志退出后再关闭依赖，业务首因与资源清理分别观察 |
 | 本地配置候选 | FileConfigSource、FileConfigReloader、FileConfigDriver、ConfigStore | 固定初始应用事实和准备器，使用真实Gate，StopAdmission后Drain，候选及旧资源真实释放后再关闭根与日志 |
 | 同代材料请求 | ConfigViewOwner、ConfigRequestStore | 显式固定已准备视图，Use内读取；受管发布槽最多保留两代，Close等真实请求、候选及日志，原输入材料由宿主独立管理 |

@@ -56,10 +56,13 @@ func (e *initializerEntry) runInitializerStage(ctx context.Context, scope *Scope
 	return action(ctx, scope)
 }
 
-// closeInitializers 业务作用：在真实业务和启动责任退出后逆初始化顺序撤销副作用，失败保留当前项及更早依赖。
+// closeInitializers 业务作用：真实业务和启动责任退出后先逆登记顺序清理，再逆初始化顺序关闭实例，失败保留当前项及更早依赖。
 // 参数说明: 无。
 // 返回：全部已取得责任的实例真实关闭后nil；未交付的工厂和未进入的直接项不调用Close，失败可沿原Application再次关闭，不重做已成功关闭项。
 func (p *initializerPlan) closeInitializers() error {
+	if err := p.closeRegisteredInitializers(); err != nil {
+		return err
+	}
 	for index := len(p.entries) - 1; index >= 0; index-- {
 		entry := p.entries[index]
 		if !entry.touched || entry.released {

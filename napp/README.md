@@ -237,7 +237,7 @@ app, supervision, err := napp.NewServiceWithInitializers(components, initializer
 
 最多`MaxInitializers = 256`项，每项最多`MaxInitializerRequires = 32`个直接前置初始化。名称为1至128字节，仅接受小写ASCII字母、数字、下划线、连字符和点。重复、未声明依赖、自依赖全部在资源I/O前拒绝。没有条件工厂时同时检查环；含工厂时在实际启用集合上检查缺失依赖和环。依赖边优先；当前可执行节点按Order从小到大选择，同值按Name字典序，Order零值为0。每一轮使用相同排序，先全部Before，再全部Initialize，最后全部After；空回调视为无动作成功。
 
-非空初始化计划占一个内部组件名额，输入资源或组件最多1023个；`napp.initializers`是保留名称，其依赖全部输入组件的边也计入16384条组件依赖总量。初始化之间的Requires单独受32项上限约束。传入Scope已经冻结，只能Lookup全部输入资源中的小接口，不能Provide新资源；初始化副作用使用显式Close承担撤销责任。
+非空初始化计划占一个内部组件名额，输入资源或组件最多1023个；`napp.initializers`是保留名称，其依赖全部输入组件的边也计入16384条组件依赖总量。初始化之间的Requires单独受32项上限约束。传入Scope已经冻结，只能Lookup全部输入资源中的小接口，不能Provide新资源；初始化副作用使用显式Close或阶段内登记的清理动作承担撤销责任。
 
 三轮共用所属应用的启动ctx，阶段切换不会延长期限。失败立即阻止剩余阶段和业务开放；panic转固定ErrInitializerPanic。回调必须协作取消、等待自身派生操作，不能使用Goexit或创建未受管常驻工作。首次进入某项Before之前即登记该项Close责任，因此Close必须容忍部分初始化；未进入项不执行Close。
 
@@ -264,7 +264,32 @@ napp.Initializer{
 
 条件选择或启用图失败时，已交付实例按工厂交付逆序Close；进入屏障之后则按启用拓扑逆序Close，包括已经交付但尚未进入Before的实例。直接声明项仍只在进入Before后取得Close责任。全部清理均沿原应用责任链，某项关闭失败保留当前和更早项及底层资源，后续观察可以重试，不能重新执行工厂。
 
-停止时，应用先等待真实任务和启动回调退出，再逆初始化顺序Close，最后关闭资源。某项关闭失败保留该项及更早项和资源依赖，可再次Shutdown或Batch.Wait；已成功关闭项不会重复执行，即使成功后的日志异常。等待超时仍沿原Application或Batch合同保留真实责任。该入口不自动补偿任意外部事务，也不根据名称自动建立连接或迁移数据库。
+停止时，应用先等待真实任务和启动回调退出，完成阶段内登记的清理，再逆初始化顺序Close，最后关闭资源。某项关闭失败保留该项及更早项和资源依赖，可再次Shutdown或Batch.Wait；已成功关闭项不会重复执行，即使成功后的日志异常。等待超时仍沿原Application或Batch合同保留真实责任。该入口不自动补偿任意外部事务，也不根据名称自动建立连接或迁移数据库。
+
+## 初始化阶段清理登记
+
+Before、Initialize、After取得部分资源后，可调用`RegisterInitializerCleanup(scope, name, action)`立即交付独立清理责任。OneShot和Hosted均允许，Service和Batch沿相同合同。仅当次阶段Scope有权限；条件工厂、普通组件Scope、旧阶段、启动期限耗尽及停止后的登记拒绝。整个计划最多`MaxInitializerCleanups = 256`个动作；名称采用前述128字节规则，同一初始化器内唯一，不同初始化器可以同名。动作必须非nil。
+
+```go
+Initialize: func(ctx context.Context, scope *napp.Scope) error {
+    connection, err := openConnection(ctx)
+    if err != nil {
+        return err
+    }
+    if err := napp.RegisterInitializerCleanup(scope, "connection", func(shutdown context.Context) error {
+        return connection.Close(shutdown)
+    }); err != nil {
+        return errors.Join(err, connection.Close(ctx))
+    }
+    return prepareConnection(ctx, connection)
+},
+```
+
+openConnection、prepareConnection及连接接口由宿主提供。正常错误返回表示动作未接管，调用方仍负责未交付资源；成功提交先于日志，日志panic或Goexit不会撤回已接管的责任。阶段回调返回先封口，再等待已受理登记及其日志真实退出。阶段回调及其派生工作必须按原规则正常退出。
+
+清理按全部初始化器、全部阶段的全局登记顺序逆序执行。例如登记顺序a-before、b-before、a-after、b-after，对应清理顺序b-after、a-after、b-before、a-before；随后才调用原初始化器Close。清理动作与Close需要明确各自拥有的资源，不能重复关闭同一资源。登记动作不能等待所属应用自身关闭，必须等待自身派生操作，并能在失败后安全重试。
+
+每个计划同时最多执行一个清理动作。动作收到首次停止固定的原shutdown context，重复观察或重试不续期。错误、panic及Goexit分别保留原错误、ErrInitializerCleanupPanic及ErrInitializerCleanupExit；终态日志异常追加ErrInitializerCleanupObservation。当前动作失败会保留它、更早登记、原Close及底层组件，后续显式Shutdown或Wait可重试；已成功动作先保存完成事实，日志异常后的重试也不重复执行。动作忽略取消、defer或日志阻塞时，真实责任继续保留，等待超时不能强制释放依赖。
 
 
 ## Hosted初始化器的受管任务

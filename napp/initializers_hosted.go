@@ -21,7 +21,7 @@ var (
 )
 
 // InitializerTask只暂存任务工厂，所有初始化与组件Start成功后才构造正文，Ready后才运行。
-// Factory必须等待自身派生操作，不能提前运行常驻工作；取得的资源继续由原initializer的Close拥有。
+// Factory必须等待自身派生操作，不能提前运行常驻工作；取得的资源须由原initializer的Close或阶段内已登记的清理动作拥有。
 type InitializerTask struct {
 	Name    string
 	Role    TaskRole
@@ -29,6 +29,7 @@ type InitializerTask struct {
 }
 
 type initializerStageAccess struct {
+	plan            *initializerPlan
 	mu              sync.Mutex
 	closed          bool
 	active          int
@@ -115,7 +116,7 @@ func StageInitializerTask(scope *Scope, task InitializerTask) (err error) {
 	return err
 }
 
-// runInitializerCallback 业务作用：为每个阶段创建独立暂存权限，并在业务返回与阶段观测之间永久收回权限。
+// runInitializerCallback 业务作用：为每个阶段创建独立登记权限，并在业务返回与阶段观测之间永久收回权限。
 // 参数说明：
 // - ctx：原启动期限。
 // - scope：已冻结的原资源目录，只复制不可变访问引用，不复制锁。
@@ -124,6 +125,7 @@ func StageInitializerTask(scope *Scope, task InitializerTask) (err error) {
 // 返回：阶段结果；实际登记及日志尚未结束时仍保留原调用栈，旧阶段不能借后续阶段继续登记。
 func (p *initializerPlan) runInitializerCallback(ctx context.Context, scope *Scope, entry *initializerEntry, stage int) error {
 	access := &initializerStageAccess{
+		plan:            p,
 		ctx:             ctx,
 		supervisor:      p.supervisor,
 		hosted:          entry.spec.Kind == HostedInitializer,

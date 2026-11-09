@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"sync"
 
 	"nasa/nalog"
 )
@@ -20,7 +21,7 @@ var (
 	ErrInitializerPanic = errors.New("napp: initializer panicked")
 )
 
-// Initializer 是有限的三阶段初始化；Hosted只能在Service回调内暂存受管任务，所有回调须等待自身派生操作且不能使用Goexit。
+// Initializer 是可登记清理责任的有限三阶段初始化；Hosted在Service内还可暂存任务及登记就绪项，阶段回调须等待自身派生操作且不能使用Goexit。
 type Initializer struct {
 	Name string
 	Kind InitializerKind
@@ -44,11 +45,14 @@ type initializerEntry struct {
 	faults   [5]nalog.EventGate
 }
 
-// initializerPlan只由Application的串行启动和关闭过程访问，未退出的启动栈始终阻止关闭。
+// initializerPlan的阶段和关闭串行执行；清理登记可在当次阶段内并发，未退出的阶段及登记始终阻止关闭。
 type initializerPlan struct {
-	entries    []*initializerEntry
-	ownerID    uint64
-	supervisor *TaskSupervisor
+	cleanupMu   sync.Mutex
+	cleanups    []*initializerCleanup
+	application *Application
+	entries     []*initializerEntry
+	ownerID     uint64
+	supervisor  *TaskSupervisor
 }
 
 // NewServiceWithInitializers 业务作用：在全部显式组件准备后、任何组件Start和Service任务之前执行固定初始化屏障。
@@ -93,6 +97,7 @@ func NewServiceWithInitializers(components []Component, initializers []Initializ
 	})
 	application, supervisor, err = NewService(owned, tasks)
 	if err == nil {
+		plan.application = application
 		plan.supervisor = supervisor
 		if readiness != nil {
 			// 私有目录在交付应用前绑定本代；仅当前Hosted阶段可增项，后续观察者没有扩展权限。
@@ -149,7 +154,11 @@ func NewBatchWithInitializers(resources []BatchResource, initializers []Initiali
 		Prepare:      plan.prepareInitializers,
 		Close:        plan.closeInitializers,
 	})
-	return NewBatch(owned, workload, options)
+	batch, err = NewBatch(owned, workload, options)
+	if err == nil {
+		plan.application = batch.application
+	}
+	return batch, err
 }
 
 // initializerDependencies 业务作用：把初始化owner固定在全部资源准备之后，避免遗漏未被单项显式提及的资源屏障。

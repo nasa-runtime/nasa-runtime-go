@@ -61,11 +61,6 @@ type mysqlState struct {
 	faults    [5]nalog.EventGate
 }
 
-type mysqlFailure struct {
-	kind  error
-	cause error
-}
-
 // NewMySQLIdempotencyStore 业务作用：在业务执行前冻结命名SQL来源，并只读验证字节精确的持久表合同。
 // 参数说明：
 // - ctx：启动检查预算，不得作为后续业务的后台context。
@@ -211,7 +206,7 @@ func (s *mysqlState) run(ctx context.Context, action func(context.Context, natx.
 		return action(txCtx, conn)
 	})
 	if err != nil {
-		return &mysqlFailure{
+		return &storeFailure{
 			kind:  ErrMySQLBackend,
 			cause: s.reject(ctx, err),
 		}
@@ -368,35 +363,6 @@ func isMySQLPrimaryConflict(err error) bool {
 	}
 	suffix = strings.TrimSuffix(suffix, ".")
 	return suffix == "'PRIMARY'" || suffix == "`PRIMARY`" || suffix == "'idempotency_record_v2.PRIMARY'" || suffix == "`idempotency_record_v2.PRIMARY`"
-}
-
-// Error 业务作用：固定输出失败分类，不展开SQL或驱动连接材料。
-// 参数说明: 无。
-// 返回：安全摘要；原提交与回滚证据仅经Unwrap读取。
-func (e *mysqlFailure) Error() string {
-	return e.kind.Error()
-}
-
-// Unwrap 业务作用：保留授权调用方识别原事务裁决的能力。
-// 参数说明: 无。
-// 返回：原错误链，宿主自行决定是否允许对外输出。
-func (e *mysqlFailure) Unwrap() error {
-	return e.cause
-}
-
-// Is 业务作用：使固定后端分类和原提交未知证据可分别匹配。
-// 参数说明：
-// - target：调用者匹配的固定错误。
-// 返回：当前固定分类相同时true，原原因继续由errors.Is沿Unwrap检查。
-func (e *mysqlFailure) Is(target error) bool {
-	return target == e.kind
-}
-
-// GoString 业务作用：避免详细格式化展开私有驱动错误。
-// 参数说明: 无。
-// 返回：固定安全摘要。
-func (e *mysqlFailure) GoString() string {
-	return e.Error()
 }
 
 // String 业务作用：避免诊断展开来源实现或header策略。

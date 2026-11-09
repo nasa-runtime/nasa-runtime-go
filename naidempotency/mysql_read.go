@@ -3,10 +3,7 @@ package naidempotency
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"io"
-	"strings"
 
 	"nasa/natx"
 )
@@ -43,9 +40,9 @@ func (s *mysqlState) existing(ctx context.Context, conn natx.DBTX, key Idempoten
 	if !status.Valid || status.Int64 < 200 || status.Int64 > 599 || !bodyBytes.Valid || bodyBytes.Int64 < 0 || bodyBytes.Int64 > int64(s.bodyLimit) || !headerBytes.Valid || headerBytes.Int64 < 0 || headerBytes.Int64 > maxStoredHeadersJSON || !body.Valid || !headers.Valid {
 		return IdempotencyOutcome{}, ErrMySQLCorrupt
 	}
-	parsed, err := decodeMySQLHeaders(headers.String)
+	parsed, err := decodeStoredHeaders(headers.String)
 	if err != nil {
-		return IdempotencyOutcome{}, err
+		return IdempotencyOutcome{}, ErrMySQLCorrupt
 	}
 	response := StoredResponse{
 		Status:  uint16(status.Int64),
@@ -59,62 +56,4 @@ func (s *mysqlState) existing(ctx context.Context, conn natx.DBTX, key Idempoten
 		Kind:     Replay,
 		Response: response,
 	}, nil
-}
-
-// decodeMySQLHeaders 业务作用：按共享name/value数组格式有界解码，拒绝重复字段、未知字段或尾随文档。
-// 参数说明：
-// - encoded：已经受数据库返回字节上限约束的JSON。
-// 返回：最多32项完整header，损坏返回固定ErrMySQLCorrupt，不回显原文。
-func decodeMySQLHeaders(encoded string) ([]StoredHeader, error) {
-	decoder := json.NewDecoder(strings.NewReader(encoded))
-	token, err := decoder.Token()
-	if err != nil || token != json.Delim('[') {
-		return nil, ErrMySQLCorrupt
-	}
-	result := make([]StoredHeader, 0)
-	for decoder.More() {
-		if len(result) >= MaxHeaders {
-			return nil, ErrMySQLCorrupt
-		}
-		token, err = decoder.Token()
-		if err != nil || token != json.Delim('{') {
-			return nil, ErrMySQLCorrupt
-		}
-		var header StoredHeader
-		seenName, seenValue := false, false
-		for decoder.More() {
-			field, err := decoder.Token()
-			if err != nil {
-				return nil, ErrMySQLCorrupt
-			}
-			switch field {
-			case "name":
-				var name *string
-				if seenName || decoder.Decode(&name) != nil || name == nil {
-					return nil, ErrMySQLCorrupt
-				}
-				header.Name = *name
-				seenName = true
-			case "value":
-				var value *string
-				if seenValue || decoder.Decode(&value) != nil || value == nil {
-					return nil, ErrMySQLCorrupt
-				}
-				header.Value = *value
-				seenValue = true
-			default:
-				return nil, ErrMySQLCorrupt
-			}
-		}
-		token, err = decoder.Token()
-		if err != nil || token != json.Delim('}') || !seenName || !seenValue {
-			return nil, ErrMySQLCorrupt
-		}
-		result = append(result, header)
-	}
-	token, err = decoder.Token()
-	if err != nil || token != json.Delim(']') || decoder.Decode(new(any)) != io.EOF {
-		return nil, ErrMySQLCorrupt
-	}
-	return result, nil
 }

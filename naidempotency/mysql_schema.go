@@ -44,8 +44,6 @@ const mysqlAbort = `DELETE FROM idempotency_record_v2
  WHERE tenant = ? AND subject = ? AND route_id = ? AND client_key = ?
  AND state = 0 AND fingerprint = ? AND lease = ?`
 
-const maxStoredHeadersJSON = 6*MaxHeaderBytes + 32*MaxHeaders + 2
-
 const mysqlExisting = `SELECT state, fingerprint, status, OCTET_LENGTH(body), OCTET_LENGTH(headers),
  IF(OCTET_LENGTH(body) <= ?, body, NULL), IF(OCTET_LENGTH(headers) <= ?, headers, NULL)
  FROM idempotency_record_v2

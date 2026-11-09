@@ -1,12 +1,17 @@
 package naidempotency
 
-import "strings"
+import (
+	"encoding/json"
+	"io"
+	"strings"
+)
 
 const (
-	MaxIdentityBytes = 1024
-	MaxBodyBytes     = 1 << 20
-	MaxHeaders       = 32
-	MaxHeaderBytes   = 16 << 10
+	MaxIdentityBytes     = 1024
+	MaxBodyBytes         = 1 << 20
+	MaxHeaders           = 32
+	MaxHeaderBytes       = 16 << 10
+	maxStoredHeadersJSON = 6*MaxHeaderBytes + 32*MaxHeaders + 2
 )
 
 // validHeaderName 业务作用：只接受原样小写HTTP token，避免白名单经大小写或控制字符绕过。
@@ -109,4 +114,62 @@ func cloneResponse(response StoredResponse) StoredResponse {
 		}
 	}
 	return result
+}
+
+// decodeStoredHeaders 业务作用：按共享name/value数组格式有界解码，拒绝重复字段、未知字段或尾随文档。
+// 参数说明：
+// - encoded：已经受数据库返回字节上限约束的JSON。
+// 返回：最多32项完整header，损坏返回固定ErrInvalidResponse，不回显原文。
+func decodeStoredHeaders(encoded string) ([]StoredHeader, error) {
+	decoder := json.NewDecoder(strings.NewReader(encoded))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('[') {
+		return nil, ErrInvalidResponse
+	}
+	result := make([]StoredHeader, 0)
+	for decoder.More() {
+		if len(result) >= MaxHeaders {
+			return nil, ErrInvalidResponse
+		}
+		token, err = decoder.Token()
+		if err != nil || token != json.Delim('{') {
+			return nil, ErrInvalidResponse
+		}
+		var header StoredHeader
+		seenName, seenValue := false, false
+		for decoder.More() {
+			field, err := decoder.Token()
+			if err != nil {
+				return nil, ErrInvalidResponse
+			}
+			switch field {
+			case "name":
+				var name *string
+				if seenName || decoder.Decode(&name) != nil || name == nil {
+					return nil, ErrInvalidResponse
+				}
+				header.Name = *name
+				seenName = true
+			case "value":
+				var value *string
+				if seenValue || decoder.Decode(&value) != nil || value == nil {
+					return nil, ErrInvalidResponse
+				}
+				header.Value = *value
+				seenValue = true
+			default:
+				return nil, ErrInvalidResponse
+			}
+		}
+		token, err = decoder.Token()
+		if err != nil || token != json.Delim('}') || !seenName || !seenValue {
+			return nil, ErrInvalidResponse
+		}
+		result = append(result, header)
+	}
+	token, err = decoder.Token()
+	if err != nil || token != json.Delim(']') || decoder.Decode(new(any)) != io.EOF {
+		return nil, ErrInvalidResponse
+	}
+	return result, nil
 }

@@ -2,7 +2,7 @@
 
 `MySQLDispatcher.DispatchBatch`在原数据库的唯一会话锁下，按当前可见待投行的`id`升序读取一个有限批次，逐条等待下游接纳，再确认成功前缀。它与同表global模式的dispatcher共享锁名和持久状态。事件跨重投保持原`event_id`，消费者须按此身份幂等；网络接纳与数据库更新之间仍有重复窗口。
 
-当前提供global、无租户配额的单轮投递，不创建后台任务，不实现lane、死信预算、保留清理或提交通知。宿主负责调度频率、退避和任务监督，不能通过删除待投记录缓解容量。
+当前提供global、无租户配额的单轮投递及显式确定性失败预算，不创建后台任务，不实现lane、保留清理或提交通知。宿主负责调度频率、退避和任务监督，不能通过删除待投记录缓解容量。
 
 ## 准备与来源
 
@@ -34,11 +34,23 @@ Source用于准备时的只读schema核对；Sessions承载每轮全部claim、�
 
 取得锁后只读取`dispatched=0 AND dead=0`的可见行，按id升序并限制行数。id表达当前候选顺序，不证明更小但尚未提交的事务已经结束。每次外部发布与持久确认前，都在原物理连接复验`IS_USED_LOCK(...)=CONNECTION_ID()`；失权或证据缺失立即停止后续动作。确认UPDATE还在语句内要求原锁归属、精确主键、按字节比较的event_id、global通道及原待投状态，更新一行才计为已确认。
 
-Publisher只有明确接纳或业务去重成功后才能返回nil。Report保留已接纳前缀，首个Terminal或Transient后停止发布后缀；本入口均不自动标死、累计attempts或移除失败事件。正文和trace向发布端提供独立副本，租户归因仅取持久tenant列。整个候选批次先完成边界校验，非法行不能在前缀已发布后才被发现。
+Publisher只有明确接纳或业务去重成功后才能返回nil。Report保留已接纳前缀，首个Terminal或Transient后停止发布后缀；普通DispatchBatch不标死或累计attempts。正文和trace向发布端提供独立副本，租户归因仅取持久tenant列。整个候选批次先完成边界校验，非法行不能在前缀已发布后才被发现。
 
 全部下游发布结束后，按顺序逐行确认成功前缀，不使用id范围更新。中间确认失败时，更早确认可以已经持久化，未确认行仍可能重投。外部接纳和数据库确认不在同一事务中；进程退出、取消、回包丢失、publisher异常及最终日志异常都不能成为消费者免除幂等的依据。publisher panic或Goexit在函数返回报告之前发生时，不确认本批任何行，已经接纳的前缀可能再次出现。
 
 作用域结束始终弃置物理连接，不依赖显式RELEASE_LOCK成功推断可以复用。首次物理关闭未确认会沿natx合同永久停止来源的新事务和会话，后续成功不能抹掉该证据。实际SQL、Publisher、驱动Close及其defer都必须收敛；观察超时不能伪造完成。
+
+## 显式确定性死信预算
+
+`DispatchBatchWithDLT(ctx, publisher, limit, maxAttempts)`显式启用失败轮次预算，maxAttempts须为1至2147483647。这个入口意味着调用方接受：达到阈值后，该事件退出待投集合，其后同聚合事件可以先于它落地。阈值与失败分类由全部共享参与者统一，不能把死信当作无业务影响的通用重试设置。
+
+先确认本轮已接纳前缀，再处理首个失败行。只有发布端直接交付核心封闭Terminal分类才计一次attempt；Transient、未知网络结果、取消、期限、包裹后的Terminal及无法识别的错误均不计。Terminal也不证明历史未知attempt没有远端效果，消费者仍须幂等，宿主须按业务事实处理死信。
+
+失败更新在原物理会话复验共享锁，读取精确待投id与event_id的旧计数，再以旧计数CAS、global、原待投状态及服务端锁归属为条件，在一条自动提交UPDATE中增加attempts。达到阈值时同语句设置dead=1和数据库CURRENT_TIMESTAMP(6)的dead_at；不会删除事件或自动补发其它消息。负计数、已达到有符号INT上限的计数、失权或候选漂移均拒绝，不回绕、不修改已投递或已死信行。
+
+FailedAttempts仅在更新回包与恰好一行回执确认后交付新计数；DeadLettered只说明该次已确认更新令事件进入死信。回包丢失时两者仍为零值，但数据库可能已记账或标死，error保留原证据；不能因为零值再执行同一轮。已确认成功前缀不会因随后预算更新失败而回滚。进入死信不改变Report.FirstError或伪造Published，下一轮普通投递会跳过持久dead行。
+
+普通DispatchBatch完全不消耗预算。该入口没有死信回放、人工审批、归档、配额释放或保留清理；不得直接改写dead、attempts或dead_at模拟业务回放。死信状态先落库再输出WARN，实际日志及会话退役退出前仍保留轮次责任。
 
 ## 结果与边界
 
@@ -48,6 +60,7 @@ DispatchBatch同时返回DispatchResult和error，必须检查两者：
 - Report.Total为本轮完成验证并提交发布的批次大小；Published为下游逐条nil确认数，FirstError保留首个安全发布错误。
 - Acknowledged仅计UPDATE回包与RowsAffected均确认的前缀。它小于Published时，后缀可能尚未更新，也可能已更新但回包丢失。
 - error为参数、来源、读取、权威、确认或实际关闭失败。publisher普通失败可以仅体现在Report.FirstError中；err为nil不能代替检查发布报告。
+- FailedAttempts与DeadLettered仅由显式死信预算入口交付确认事实，普通投递保持零值；零值不证明一次未知更新没有落库。
 
 Claimed=false时零报告不表示完成投递；Claimed=true且空候选时，Report.IsComplete为true。Report.IsComplete只判断下游前缀，不证明数据库确认全部成功，仍须检查error及Acknowledged。确认回包丢失不套用SQL事务的CommitUnknown枚举；原驱动与natx会话证据由errors.Is/As/Unwrap保留，不能把未收到确认当作未执行，也不自动重试这一轮。
 

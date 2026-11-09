@@ -1,4 +1,4 @@
-// Package naoutbox_mysql 提供固定MySQL来源的Outbox同事务持久追加和有界保序投递。
+// Package naoutbox_mysql 提供同事务Outbox持久追加、有界保序投递与显式确定性死信预算。
 // 当前使用global通道和无配额模式，不提供后台调度、保留清理或进程内提交通知。
 package naoutbox_mysql
 

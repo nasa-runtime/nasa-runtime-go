@@ -44,9 +44,11 @@ type DispatcherConfig struct {
 
 // DispatchResult区分下游接纳与数据库确认；错误或进程退出后未确认部分可能重复投递。
 type DispatchResult struct {
-	Report       naoutbox_core.DispatchReport
-	Acknowledged int
-	Claimed      bool
+	Report         naoutbox_core.DispatchReport
+	Acknowledged   int
+	Claimed        bool
+	FailedAttempts int
+	DeadLettered   bool
 }
 
 // MySQLDispatcher只运行宿主显式调用的有界单轮，副本共享唯一轮次资格，不创建后台任务。
@@ -138,6 +140,29 @@ func dispatchNil(value any) bool {
 // - limit：本轮最大事件数，1至构造时MaxBatch。
 // 返回：Report保留下游成功前缀，Acknowledged仅计已确认的数据库更新；锁未取得时Claimed=false且无副作用，存储或关闭未确认另返error。
 func (d *MySQLDispatcher) DispatchBatch(ctx context.Context, publisher naoutbox_core.OutboxPublisher, limit int) (result DispatchResult, err error) {
+	return d.dispatch(ctx, publisher, limit, 0, false)
+}
+
+// DispatchBatchWithDLT 业务作用：显式允许确定性失败累计预算并进入本地死信，达到阈值后后续事件可以继续投递。
+// 参数说明：
+// - ctx：原轮次总期限。
+// - publisher：同步发布端，未知或瞬态结果必须声明Transient。
+// - limit：本轮最多候选数，1至构造时MaxBatch。
+// - maxAttempts：1至2147483647的确定性失败轮次阈值，启用前须接受该位置不再阻塞后续事件的业务取舍。
+// 返回：原成功前缀与首错；FailedAttempts和DeadLettered仅在失败行的原子更新已确认时交付，Transient不消耗预算。
+func (d *MySQLDispatcher) DispatchBatchWithDLT(ctx context.Context, publisher naoutbox_core.OutboxPublisher, limit int, maxAttempts int) (DispatchResult, error) {
+	return d.dispatch(ctx, publisher, limit, maxAttempts, true)
+}
+
+// dispatch 业务作用：共用唯一会话claim与保序投递，普通入口不改变失败预算，显式死信入口只处理确定性首失败。
+// 参数说明：
+// - ctx：整轮原总期限。
+// - publisher：同步接纳确认入口。
+// - limit：本轮最大候选数。
+// - maxAttempts：显式死信模式的失败阈值，普通模式为0。
+// - dlt：是否明确启用确定性失败预算。
+// 返回：已接纳、持久确认与失败预算分别保留证据，存储、关闭或权威未确认返回脱敏错误。
+func (d *MySQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_core.OutboxPublisher, limit int, maxAttempts int, dlt bool) (result DispatchResult, err error) {
 	if d == nil || d.state == nil {
 		return result, ErrInvalid
 	}
@@ -154,7 +179,7 @@ func (d *MySQLDispatcher) DispatchBatch(ctx context.Context, publisher naoutbox_
 		}
 		s.observe(cause, category)
 	}()
-	if ctx == nil || dispatchNil(publisher) || limit < 1 || limit > s.batchLimit {
+	if ctx == nil || dispatchNil(publisher) || limit < 1 || limit > s.batchLimit || dlt && (maxAttempts < 1 || maxAttempts > 2147483647) {
 		return result, reject(ctx, ErrInvalid)
 	}
 	if cause := ctx.Err(); cause != nil {
@@ -222,6 +247,21 @@ func (d *MySQLDispatcher) DispatchBatch(ctx context.Context, publisher naoutbox_
 				return ErrDispatchAck
 			}
 			result.Acknowledged++
+		}
+		if dlt && naoutbox_core.PublishClass(result.Report.FirstError) == naoutbox_core.Terminal && result.Report.Published < len(pending) {
+			// 只有发布端直接声明确定性拒绝才累计首失败；取消、网络未知与失权不能借死信放弃收敛。
+			attempts, dead, err := recordDispatchFailure(session, pending[result.Report.Published], maxAttempts)
+			if err != nil {
+				return err
+			}
+			result.FailedAttempts = attempts
+			result.DeadLettered = dead
+			if dead {
+				// 持久离流状态先于诊断生效，日志异常不能把已进入死信的事件重新解释成待投。
+				outboxLogger.Warn("MySQL outbox event left dispatch flow", "operation", "dispatch_dead", "source_generation", s.identity.Generation, "attempts", attempts)
+			} else {
+				outboxLogger.Debug("MySQL outbox terminal attempt recorded", "operation", "dispatch_failed_attempt", "source_generation", s.identity.Generation, "attempts", attempts)
+			}
 		}
 		return nil
 	})

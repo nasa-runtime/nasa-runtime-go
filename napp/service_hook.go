@@ -17,7 +17,7 @@ var (
 	serviceHookFault       nalog.EventGate
 )
 
-// ServiceHook在Service首个准备阶段接收初始化声明及显式业务资源，不取得尚未移交资源的关闭权。
+// ServiceHook在Service首个准备阶段接收有限业务计划及显式资源，不取得尚未移交资源的关闭权。
 // 使用后不可复制；回调必须等待自身派生操作，资源必须通过受管接口或后续工厂、阶段明确移交。
 type ServiceHook struct {
 	mu            sync.Mutex
@@ -58,9 +58,11 @@ func withServiceHook(components []Component, callback func(context.Context, *Ser
 		owned = append(owned, component)
 	}
 	owned = append(owned, Component{
-		Name:    serviceHookComponent,
-		Prepare: hook.prepare,
-		Close:   hook.closeResources,
+		Name:          serviceHookComponent,
+		Prepare:       hook.prepare,
+		StopAdmission: hook.stopTasks,
+		Drain:         hook.drainTasks,
+		Close:         hook.closeResources,
 	})
 	return owned, hook, nil
 }
@@ -212,6 +214,21 @@ func (h *ServiceHook) release() {
 	h.active--
 	h.mu.Unlock()
 	h.users.Done()
+}
+
+// stopTasks 业务作用：窗口或更早资源失败时也撤销已经登记但尚未启动的原任务集合。
+// 参数说明: 无。
+// 返回：无I/O地取消原监督器，不重新创建任务组或覆盖已保存工厂失败。
+func (h *ServiceHook) stopTasks() {
+	h.plan.stopInitializerTasks()
+}
+
+// drainTasks 业务作用：等待业务窗口登记的任务及原集合终态日志，防止早期失败先释放其捕获的资源。
+// 参数说明：
+// - ctx：首次停止固定的原共享停机预算。
+// 返回：真实任务集合完成后nil，观察超时仍由原监督器和应用保留责任。
+func (h *ServiceHook) drainTasks(ctx context.Context) error {
+	return h.plan.drainInitializerTasks(ctx)
 }
 
 // observeServiceHook 业务作用：有限报告登记拒绝与恢复，不暴露动态名称、依赖列表或业务错误正文。

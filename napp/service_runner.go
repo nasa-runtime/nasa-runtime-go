@@ -19,7 +19,7 @@ var (
 // ServiceOptions 的零值使用30秒启动预算与首次停止起算的30秒共享停机预算，最大均为365天。
 // 启动期限撤销业务资格，但仍保留真实启动回调、任务和日志责任。
 type ServiceOptions struct {
-	UserHook        func(context.Context, *ServiceHook) error // 在显式资源Prepare前登记动态初始化声明，使用原启动预算。
+	UserHook        func(context.Context, *ServiceHook) error // 在显式资源Prepare前登记有限计划及业务资源，使用原启动预算。
 	ShutdownTasks   []GracefulShutdownTask
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration

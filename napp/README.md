@@ -218,7 +218,7 @@ ShutdownTimeout从首次停止意图登记开始计时，原Run收尾使用同�
 
 控制日志或启动栈异常使用固定ErrServicePanic、ErrServiceExit或ErrServiceObservation，不保留panic正文；异常仍先保护再登记清理，不能把主动清理取消误记为正常首因。Goexit无法返回原调用者，独立Wait仍可观察原RunFinished和资源状态。Component生命周期回调仍必须正常返回，不能以这些异常收尾措施替代其合同。
 
-Run不自动注册进程信号、不调用os.Exit、不动态登记任务或实现重启策略。进程宿主可显式调用runner.StartProcessSignals启用上述停止与强退策略，或使用包级StartProcessSignals自行转发RequestStop；两者都必须保留控制面至实际收尾结束。日志系统由宿主初始化，并在所有运行器和控制面输出实际结束后关闭。
+Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或实现重启策略。进程宿主可显式调用runner.StartProcessSignals启用上述停止与强退策略，或使用包级StartProcessSignals自行转发RequestStop；两者都必须保留控制面至实际收尾结束。日志系统由宿主初始化，并在所有运行器和控制面输出实际结束后关闭。
 
 ## Service业务登记窗口
 
@@ -246,6 +246,12 @@ buildCatalogInitializer由业务提供，签名沿Initializer.Factory。窗口�
 UserHook还可调用`RegisterShutdownTask(task)`，与ServiceOptions.ShutdownTasks共同构成原业务停机组。两类声明共享256项额度和canonical128名称空间，正文必须非nil；登记冻结名称、优先级和回调，旧窗口、停止或过期请求拒绝。回调返回先封口并等待全部受理日志，再按优先级升序冻结执行顺序；同优先级静态项在动态项之前，各自保持输入或实际受理顺序。
 
 每项的ID在登记成功时固定，后续优先级排序不改动已有ID；ShutdownTasks报告在窗口开放期间可看到尚未排序的Pending项，封口后按实际执行顺序返回，终态日志的task_id始终对应同一ID。任务继续沿一次性执行、公平子预算、真实defer等待及次要错误合同，不另建执行器或预算。UserHook或更早资源Prepare失败、任务组尚未进入Prepare时，已登记动作明确为Skipped，不运行正文；预留但最终没有动作的组只等待真实终态观察完成。
+
+`RegisterTask(task)`在当前UserHook接收ManagedTask，与静态输入及Hosted暂存任务共用同一个TaskSupervisor、名称空间和256项额度。名称沿ManagedTask的256字节规则，角色必须明确为CriticalTask或BackgroundTask，Run不能为nil；登记冻结名称、角色及正文，成功只取得名额，不开始执行。
+
+全部初始化和组件Start成功，且原任务组及应用共同发布启动许可后，登记正文才收到独立任务寿命context并开始运行。两种角色都沿此屏障；Critical提前退出触发原应用失败，Background结局只记录在原任务报告中。资源句柄可在后续Prepare或初始化阶段完成接线，正文必须用Handle.Use保留实际借用并等待自身派生工作。停止、旧窗口、重复名称和容量超限继续拒绝登记。
+
+窗口或更早资源准备失败时，尚未启动的原任务集合也由窗口owner停止并等待；结果明确为未Started的TaskCanceled，集合终态日志真实退出前仍保留业务资源。TaskState继续提供原固定任务ID、实际结局、Finished与Closed；观察超时不替代正文、defer或同步日志完成，也不会启动替代执行。
 
 ## Service业务资源
 

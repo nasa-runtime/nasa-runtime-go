@@ -28,7 +28,7 @@ const (
 	BackgroundTask
 )
 
-// ManagedTask 是在启动前冻结的一次受管正文，不包含重试、动态注册或替代执行策略。
+// ManagedTask 是在启动前冻结的一次受管正文，可由静态输入或UserHook登记，不包含运行期注册、重试或替代执行策略。
 type ManagedTask struct {
 	Name string
 	Role TaskRole
@@ -76,7 +76,7 @@ type TaskSupervisorState struct {
 	Tasks             []ManagedTaskResult
 }
 
-// TaskSupervisor 为显式和Hosted Service任务保留真实正文、报告和终态日志责任；使用后不可复制。
+// TaskSupervisor 为静态、UserHook和Hosted Service任务保留真实正文、报告和终态日志责任；使用后不可复制。
 type TaskSupervisor struct {
 	mu                *sync.Mutex
 	id                uint64

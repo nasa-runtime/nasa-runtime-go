@@ -46,6 +46,7 @@ Detailed component references below are currently Chinese.
 | [napart](napart/README.md) | `nasa/napart` | Fixed local partitions, bounded admission and outcomes |
 | [nasched](nasched/README.md) | `nasa/nasched` | One-shot, periodic, cron and time-wheel scheduling |
 | [natx](natx/README.md) | `nasa/natx` | Local SQL transactions, named sources and after-commit notifications |
+| [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | Request fingerprints, execution leases, four idempotency outcomes and bounded in-memory replay; no persistent transaction backend |
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client, raw Payload and Start/Get/Query/Audit |
 | [nadis](nadis/README.md) | `nasa/nadis` | Redis batching, locks, election, IDs and partition/search subpackages |
 | [cacheable](cacheable/README.md) | `nasa/cacheable` | Typed local cache, L1/L2, managed Hash caches and invalidation |

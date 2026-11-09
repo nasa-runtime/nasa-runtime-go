@@ -4,7 +4,7 @@
 // 消息协议独立位于 naws-proto，其 Go package 标识符为 naws_proto。
 // 本包不创建全局资源，也不转发子包 API。
 //
-// 现有组件包括应用生命周期 napp、请求期限与真实工作容量 nabudget、缓存 cacheable、事务 natx、幂等 naidempotency、路由 naweb、并发隔离与超时 hystrix、
+// 现有组件包括应用生命周期 napp、请求期限与真实工作容量 nabudget、缓存 cacheable、事务 natx、幂等 naidempotency、事件队列 naoutbox-core、路由 naweb、并发隔离与超时 hystrix、
 // 本地分区执行 napart、调度 nasched、Redis 及分区消费 nadis、长连接 naws、
 // 协议 naws-proto、日志 nalog、数值 nanum、密码工具 ncrypto、基础响应与日期 nabase、
 // 图片 naimg 和文件存储 naobject。

@@ -58,12 +58,9 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 	if ctx == nil || ValidateSourceConfig(config) != nil {
 		return nil, ErrSourceInvalid
 	}
-	driverType := reflect.TypeOf(config.DB.Driver())
-	if driverType == nil {
+	driver := driverDescription(config.DB)
+	if driver == "" {
 		return nil, ErrSourceInvalid
-	}
-	for driverType.Kind() == reflect.Pointer {
-		driverType = driverType.Elem()
 	}
 	if err := config.DB.PingContext(ctx); err != nil {
 		return nil, &RunError{
@@ -89,13 +86,31 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 	return &Source{state: &sourceState{
 		identity: SourceIdentity{
 			Name:       strings.Clone(config.Name),
-			Driver:     driverType.PkgPath() + "." + driverType.Name(),
+			Driver:     driver,
 			Generation: generation,
 		},
 		db:    config.DB,
 		limit: config.MaxTransactions,
 		done:  make(chan struct{}),
 	}}, nil
+}
+
+// driverDescription 业务作用：读取实际SQL驱动类型的固定描述，供来源冻结与受限后端裁决使用。
+// 参数说明：
+// - db：宿主已经配置的池，不取得或探测物理连接。
+// 返回：实际驱动包路径与类型名；空池或空驱动返回空描述，不代表远端能力或连接权限。
+func driverDescription(db *sql.DB) string {
+	if db == nil {
+		return ""
+	}
+	driverType := reflect.TypeOf(db.Driver())
+	if driverType == nil {
+		return ""
+	}
+	for driverType.Kind() == reflect.Pointer {
+		driverType = driverType.Elem()
+	}
+	return driverType.PkgPath() + "." + driverType.Name()
 }
 
 // ValidateSourceConfig 业务作用：在资源准备之前校验命名事务域的基本绑定，不提前发起连接或驱动探测。

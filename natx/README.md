@@ -31,8 +31,11 @@ err := natx.Run(ctx, func(txCtx context.Context) error {
 | `RollbackOnly` | 嵌套失败使整笔事务只能回滚，且 Rollback 成功返回 | 同时保留 `ErrRollbackOnly` 与首个嵌套原因 |
 | `RollbackFailure` | 物理回滚没有获得成功确认 | 同时检查 `Cause`、`RollbackError`；不能宣布已回滚 |
 | `CommitFailure` | Commit 返回错误，结果为 `CommitUnknown` | 保留原业务身份，通过持久事实查证；不自动重放、退款或 ACK |
+| `CommitRejectedFailure` | 指定PostgreSQL驱动提供明确拒绝证据，结果为CommitRejected | 本地事务未提交，仍须检查业务外部副作用；不自动重跑闭包 |
 
-通用 `database/sql` 入口没有足够的驱动协议证据区分 COMMIT 明确拒绝与回包丢失，所以所有 Commit 错误均保守归为 Unknown。`CommitRejected` 定义了明确拒绝的结果类别，当前入口不会产生这一类别。错误中的 `CommitNotAttempted` 仅表示本入口没有调用 Commit，不证明回滚成功。提交未知或回滚未确认时丢弃该物理连接，避免把不确定的会话继续交给后续事务。
+只有实际驱动描述为github.com/lib/pq.Driver或github.com/jackc/pgx/v5/stdlib.Driver，且实际Commit错误链的SQLState()来自对应的pq.Error或pgconn.PgError具体类型时，23502、23503、23505、23514、23P01、40001、40P01才归为CommitRejected。仅实现同名方法的网络或用户错误不构成服务端证据。其余代码、空证据、未知驱动、取消或传输错误保守Unknown；不解析错误文本。40003明确属于完成未知，不能把整个40类统称回滚。数据库错误码及约束时机见[PostgreSQL SQLSTATE](https://www.postgresql.org/docs/17/errcodes-appendix.html)与[延迟约束](https://www.postgresql.org/docs/17/sql-set-constraints.html)。
+
+命名Source和默认Run遵循同一裁决。这里只识别上述明确证据，不声明全部PostgreSQL失败均可精确分类。MySQL及其它驱动的Commit错误继续保守Unknown。CommitNotAttempted仅表示本入口没有调用Commit，不证明回滚成功。任何Commit失败，包括明确拒绝，都丢弃该物理连接；提交未知或回滚未确认时也不能把会话交给后续事务。
 
 错误默认格式化只显示稳定分类；`Cause`、`RollbackError` 与 panic 原值可能包含驱动或业务敏感信息，应按业务规则脱敏。可恢复的业务拒绝使用返回 error；panic 在回滚确认后原样传播，回滚失败则传播保存原值与 `RunError` 的 `PanicError`。
 
@@ -42,7 +45,9 @@ err := natx.Run(ctx, func(txCtx context.Context) error {
 
 每次外层事务先借用专用 `sql.Conn`，在该连接上 BeginTx，事务结束后归还连接。BeginTx 使用原 context，驱动与标准库共同控制取消。Commit 没有独立的 context 接口，框架不会另起 goroutine 等待一小段时间后就释放责任；必须由驱动 I/O 期限保证物理调用可收敛。标准库可能在取消后异步开始回滚，此时额外调用 Rollback 得到的 `sql.ErrTxDone` 不包含那次回滚的最终结果，按 `RollbackFailure` 保留证据缺失，同时通过连接寿命等待实际操作退出。等待完成不会把缺失的回滚结果改写为成功。
 
-`runtime.Goexit` 会执行回滚收尾，但没有返回错误通道，业务闭包不得用它表达事务结果。本包不提供跨库原子提交或自动重试；外部 HTTP 调用与数据库写入也不会因处于同一闭包而成为一个原子事务。
+业务闭包中的runtime.Goexit会执行回滚收尾，但没有返回错误通道，不能用它表达事务结果。本包不提供跨库原子提交或自动重试；外部HTTP与数据库写入也不会因处于同一闭包而成为一个原子事务。
+
+提交失败通过nalog.For("natx")的两个固定分类有限输出ERROR，不包含SQL、连接或原错误。后续确认成功恢复观察INFO，不能把此前的Unknown改写为已提交；常规完成DEBUG。成功观察位于连接归还和全部提交后通知真实退出之后，日志异常不撤销事实或重跑通知。命名Source的真实责任包含这段观察，Close等待超时不释放它；日志manager由宿主持有。
 
 ## 命名数据源
 

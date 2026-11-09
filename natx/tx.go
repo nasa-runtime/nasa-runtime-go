@@ -1,6 +1,6 @@
 // Package natx 提供通过 context.Context 传播的本地数据库事务。
 // 嵌套 Run 共享外层事务，内层失败使整个事务只能回滚；连接池由安装方拥有。
-// 通用 database/sql 入口不能证明提交错误来自服务端明确拒绝，因此保守报告 Unknown。
+// 仅识别指定PostgreSQL驱动的确定性COMMIT拒绝，其它提交错误保守报告Unknown。
 package natx
 
 import (
@@ -62,7 +62,8 @@ func Init(db *sql.DB) {
 //   - fn: 顺序执行的业务闭包；须等待所有子调用并关闭 Rows/Stmt 后返回。
 //
 // 返回: nil 仅表示外层已确认提交或内层正常返回；失败返回 RunError 或嵌套业务错误。
-// panic 在回滚确认后原样传播；回滚失败则传播 PanicError。Goexit 会尝试回滚但没有错误返回通道。
+// 业务闭包panic在回滚确认后原样传播，回滚失败则传播PanicError；闭包Goexit无错误返回通道。
+// 提交后观察异常不撤销已提交事实，也不会再次执行通知。
 func Run(ctx context.Context, fn func(context.Context) error) error {
 	if ctx == nil || fn == nil {
 		return &RunError{
@@ -175,15 +176,24 @@ func runRoot(ctx context.Context, db *sql.DB, source *sourceState, fn func(conte
 	settled = true
 	if err := tx.Commit(); err != nil {
 		discard = true
+		// 只凭实际驱动和结构化拒绝证据缩小未知；连接仍丢弃，业务闭包不会重执。
+		description := driverDescription(db)
+		outcome := classifyCommitFailure(description, err)
+		kind := CommitFailure
+		if outcome == CommitRejected {
+			kind = CommitRejectedFailure
+		}
+		observeCommitFailure(outcome)
 		return &RunError{
-			Kind:          CommitFailure,
-			CommitOutcome: CommitUnknown,
+			Kind:          kind,
+			CommitOutcome: outcome,
 			Cause:         err,
 		}
 	}
 	// 先归还物理连接再执行通知，避免单连接池被已结束事务占住；通知失败不能撤销提交。
 	_ = conn.Close()
 	state.runNotifications(ctx)
+	observeCommitSuccess()
 	return nil
 }
 

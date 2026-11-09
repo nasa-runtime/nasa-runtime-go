@@ -21,6 +21,7 @@ const (
 	RollbackOnly          FailureKind = "RollbackOnly"
 	RollbackFailure       FailureKind = "RollbackFailed"
 	CommitFailure         FailureKind = "CommitUnknown"
+	CommitRejectedFailure FailureKind = "CommitRejected"
 )
 
 // RunError 保留业务首因和物理回滚错误，不通过错误文本猜测数据库是否提交。

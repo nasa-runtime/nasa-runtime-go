@@ -45,7 +45,7 @@ Detailed component references below are currently Chinese.
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | Request deadlines and execution capacity |
 | [napart](napart/README.md) | `nasa/napart` | Fixed local partitions, bounded admission and outcomes |
 | [nasched](nasched/README.md) | `nasa/nasched` | One-shot, periodic, cron and time-wheel scheduling |
-| [natx](natx/README.md) | `nasa/natx` | Local SQL transactions, named sources and after-commit notifications |
+| [natx](natx/README.md) | `nasa/natx` | Local SQL transactions, named sources, after-commit notifications and evidence-based PostgreSQL commit rejection |
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | Request fingerprints, execution leases, four outcomes, bounded in-memory replay, MySQL persistence in the business transaction and bounded Redis replay with TTL |
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client, raw Payload and Start/Get/Query/Audit |
 | [nadis](nadis/README.md) | `nasa/nadis` | Redis batching, locks, election, IDs and partition/search subpackages |

@@ -49,6 +49,7 @@ Detailed component references below are currently Chinese.
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | Request fingerprints, execution leases, four outcomes, bounded in-memory replay, MySQL/PostgreSQL persistence in the business transaction and bounded Redis replay with TTL |
 | [naoutbox-core](naoutbox-core/README.md) | `nasa/naoutbox-core` | Stable event IDs, trusted tenant attribution, bounded in-memory queue, ordered successful prefixes and unconfirmed delivery responsibility |
 | [naoutbox-mysql](naoutbox-mysql/README.md) | `nasa/naoutbox-mysql` | MySQL event append within the original transaction, mandatory transaction entry, global mode without quotas and unknown commit evidence |
+| [naoutbox-pgsql](naoutbox-pgsql/README.md) | `nasa/naoutbox-pgsql` | PostgreSQL event append within the original transaction, exact duplicate content checks, atomic conflict rejection and commit outcome evidence |
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client, raw Payload and Start/Get/Query/Audit |
 | [nadis](nadis/README.md) | `nasa/nadis` | Redis batching, locks, election, IDs and partition/search subpackages |
 | [cacheable](cacheable/README.md) | `nasa/cacheable` | Typed local cache, L1/L2, managed Hash caches and invalidation |

@@ -1,0 +1,70 @@
+# naoutbox-pgsql
+
+通过固定`natx.Source`将稳定Outbox事件与业务SQL放入同一个PostgreSQL事务。强制事务入口禁止独立提交回退，目标事件身份重复时核对完整不可变内容；相同ID携带不同正文、租户或路由字段会拒绝，并撤销已有事务的提交资格。
+
+当前提供global通道、无配额的持久追加，没有Go dispatcher、lane路由、租户账本、保留清理或提交通知。所有共享表参与者必须采用相同的global、无配额合同，外部dispatcher依赖持久轮询推进投递。
+
+## 来源与接入
+
+导入`nasa/naoutbox-pgsql`，包名`naoutbox_pgsql`。宿主使用`github.com/lib/pq`或`github.com/jackc/pgx/v5/stdlib`配置`*sql.DB`的TLS、容量、网络期限及连接寿命，再创建命名natx.Source。迁移先执行Schema或等价DDL，构造器只读验证，不隐式建表、改变权限或关闭借入池。
+
+```go
+outbox, err := naoutbox_pgsql.NewPostgreSQLOutbox(ctx, naoutbox_pgsql.Config{
+    Source: source,
+    MaxOperations: 32,
+    MaxPayloadBytes: 64 << 10,
+})
+if err != nil {
+    return err
+}
+event, err := naoutbox_core.NewOutboxEvent("Order", orderID, "OrderCreated", payload)
+if err != nil {
+    return err
+}
+return source.Run(ctx, func(txCtx context.Context) error {
+    if err := writeOrder(txCtx); err != nil {
+        return err
+    }
+    return outbox.AppendTransactional(txCtx, event)
+})
+```
+
+业务DAO使用同一个source.Conn(txCtx)。AppendTransactional要求已有活跃同源事务，缺失时ErrNoTx，不回退到独立池；Append事务外使用独立REQUIRED事务。环境事务内nil仅表示语句或重复内容核验成功，仍须最外层Run确认提交。独立Append与其它数据库业务不构成原子双写。
+
+来源保持原Identity代际，跨来源、同名不同代际和退役都失败关闭；参数、容量、来源及SQL错误使已有环境事务rollback-only，即使宿主忽略错误，也不能提交其中的业务写。没有活跃环境事务时，拒绝不会另开一个事务。store没有全局安装、后台任务、独立Close或池所有权。
+
+受管应用在依赖组件Prepare中查找`Handle[napp.SQLTransactions]`，通过`napp.BindSQLTransactions(ctx, handle)`取得SQLTransactionBinding作为Source。长期对象保存绑定，不保存Handle.Use中的原借用值。可用精确`naoutbox_core.OutboxWriter`接口登记普通追加端；业务消费者在Handle.Use内同步使用，强制事务能力按相应精确接口登记。先保护入口、等待实际业务及资源借用，再关闭SQL来源和独占池；观察超时不能代替实际退出。旧绑定不能转向同名新应用。详见[napp生命周期](../napp/README.md)。
+
+## 事件身份、租户和重复
+
+沿用[Outbox核心事件](../naoutbox-core/README.md)：EventID、AggregateType和EventType分别1至128字节，AggregateID最多190字节，Tenant最多256字节且不含控制字符。字符串为合法UTF-8且不含NUL，原样保留大小写、尾空格和Unicode字节，不trim或归一化。PostgreSQL允许非UUID事件身份；MySQL写侧的规范UUID限制不会扩展到这里。
+
+Append和AppendTransactional忽略自报event.Tenant，固定system归因；AppendTransactionalWithContext只使用宿主已认证的OutboxWriteContext，不从payload、aggregate_id或header推导租户。零上下文拒绝，保存归因不表示执行了租户配额。
+
+正文允许任意字节，MaxPayloadBytes为0至1MiB，0只允许空正文；nil正文存非NULL空字节。Traceparent缺失存NULL，存在时1至64字节并原样传播，不验证W3C格式。调用期间不得并发修改事件正文或trace指针。
+
+INSERT只通过`ON CONFLICT ON CONSTRAINT outbox_event_event_id_key DO NOTHING`处理目标事件唯一约束。重复时在同一事务FOR UPDATE读取原行，核对aggregate_type、aggregate_id、event_type、完整payload、trace的存在与值、受信tenant和global通道，完全一致才nil。其它唯一约束、序列化、死锁或连接错误不会冒充重复成功。
+
+读取在数据库端先限制元数据及payload返回量，再检查非NULL、当前策略和状态合法性；超限或损坏返回ErrCorrupt，内容不同返回ErrConflict。同ID不同正文、租户、trace或聚合身份不能自动变成成功。只按ID忽略冲突的其它发布参与者，其成功不能作为内容一致的证明。
+
+重复确认只证明这个事件的不可变内容已存在，不证明当前业务SQL已经去重，也不是再次执行业务的资格。业务仍须自己的持久幂等或唯一约束。事件ID跨attempt保持不变，aggregate_id不能代替全局event_id；下游仍须按event_id收敛至少一次重复投递。事件已经被派发不会改变其不可变内容核验规则。
+
+## schema与共享模式
+
+运行SQL固定`public.outbox_event`，不依赖会话search_path。Schema包含15个共享字段：BIGINT identity id、TEXT COLLATE C的事件与归因字段、BYTEA payload、BOOLEAN派发/死信标记、INTEGER attempts，以及BIGINT epoch毫秒时刻。创建时刻使用数据库clock_timestamp，不依赖会话时区；INSERT显式设置global、未派发、非死信、零attempt及空终态时刻。
+
+启动检查要求UTF8服务端和客户端、永久普通表、无继承父子、无RLS/强制RLS，核对完整字段的内建类型、可空性、C排序、无生成表达式及id identity。目标PRIMARY和事件唯一约束必须命名正确、有效、非延迟，并只包含预期单列。额外唯一约束仍可能使追加失败，绝不被目标ON CONFLICT吸收。
+
+检查不完整审计CHECK、DEFAULT、触发器、权限及全部派发索引。宿主迁移维护完整合同，禁止运行中更改结构、客户端编码或安装改写事件身份、归因、正文或状态的触发器；同一来源的全部连接须保持相同数据库和编码配置。
+
+任何非global事件，或public.outbox_tenant_quota中存在任何账本行，都会使构造返回ErrMode。启动检查无法发现其它进程尚未产生事实的lane/配额配置；所有参与者须在开放写入前统一停用这些模式，运行期间不能单方面开启。开启受信归因不等于开启记账。
+
+store不删除事件、不标记派发、不负责磁盘配额、备份、保留期或自动清理。清理和归档必须遵守持久派发及业务去重窗口，不能删除待投责任缓解空间压力。
+
+## 额度与失败证据
+
+MaxOperations为1至1024，值副本共享额度，覆盖本次来源运行、SQL及有界重复核验、独立事务提交或回滚和最终日志。嵌套追加返回后，外层事务仍由原Source承担至实际退出。满时立即ErrCapacity，没有内部等待队列；Source本身另外限制全部使用者的事务容量。
+
+ErrBackend是安全默认摘要，errors.Is/As/Unwrap保留原[natx提交和回滚证据](../natx/README.md)。可确认的PostgreSQL提交拒绝保留CommitRejected，无法确认COMMIT结果时保留CommitUnknown。Unknown不等于回滚，不自动重跑业务、删除事件或伪造接纳成功。之后核验同ID同内容也只确认事件事实，不能代替完整业务事实的收敛。
+
+原期限不按步骤续期；取消不能伪造仍在运行的驱动、提交或日志已经结束。最终观察前状态及事务结果已经确定，日志异常不撤销持久事实；实际日志退出前保留操作额度。所有诊断借用`nalog.For("naoutbox-pgsql")`，固定有界门禁记录失败及恢复。发送前取消INFO，已经调用来源后的未知副作用保留ERROR，不输出SQL、连接材料、事件、租户、正文或原错误。

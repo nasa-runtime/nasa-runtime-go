@@ -1,4 +1,4 @@
-// Package naoutbox_core 提供稳定事件身份、有界进程内Outbox和保序成功前缀投递。
+// Package naoutbox_core 提供稳定事件身份、有界进程内Outbox、保序成功前缀投递、提交提示及冻结路由候选。
 // 进程退出可丢失待投事件；业务数据库原子性须由同源持久适配承担。
 package naoutbox_core
 

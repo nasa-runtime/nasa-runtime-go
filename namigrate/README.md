@@ -8,7 +8,8 @@ MySQL 只读迁移启动门禁。在业务接流之前，用固定原生来源�
 ## 接入与运行架构
 
 先准备原生 MySQL `natx.Source`，显式设置正的 MaxSessions，再用 `namigrate-core` 冻结设置。
-将来源、设置、嵌入迁移描述和 IgnoreExtra 交给 NewMySQLMigrationGate。声明在构造后不受原切片、
+将来源、设置、嵌入迁移描述和 IgnoreExtra 交给 NewMySQLMigrationGate，也可用 Scripts 提供冻结脚本。
+Embedded 与非空 Scripts 必须只选一种，避免两套身份相互覆盖。声明在构造后不受原切片、
 checksum 或候选设置修改影响。准备阶段仅核对声明与来源身份，不取池，不提前批准数据库历史。
 
 ```text
@@ -30,6 +31,24 @@ Run 必须使用原 context，并发生在 listener Ready 和任何业务读写�
 Validate 保留父 context 的预算，不使用 LockTimeoutMS 给查询追加截止，也不按步骤重置期限。
 调用方需要有限启动等待时，给原 context 设置总期限。AllowDirty=true、非法模式或超一年锁预算
 先由核心设置拒绝，即使停用校验也不能安装这些声明。
+
+## 冻结脚本与原始摘要
+
+NewMigrationScript 接收明确的 Version、Description 和 SQL，将 UTF8 原文冻结，并使用 SHA384
+生成 SQLx 相同的 48 字节 checksum。不 trim、不改写换行、BOM、注释或空白；这些原始字节改变就会
+改变历史摘要。版本仍完整保留 int64，文件名由宿主使用语义化名称，不从日期或内部标签推导身份。
+
+描述允许 1 至 1024 UTF8 字节，SQL 允许 1 至 1MiB；均不含 NUL。每份门禁最多接收 16384 个
+脚本，按每项 32 字节加描述与正文长度计量，总量最多 16MiB，重复版本和零值脚本拒绝。单脚本
+声明非法返回 ErrInvalid，集合或总量越界返回核心 Capacity。
+
+Metadata 交付独立摘要及版本，用于历史校验，不开放 SQL。Transactional=true 对应普通 SQLx
+迁移声明，不证明 MySQL DDL 可以回滚。Snapshot 是明确需要正文时的完整视图，摘要切片独立；
+普通格式化 MigrationScript 只输出固定类型，不输出版本、描述、SQL 或摘要。
+
+Scripts 接入当前 Validate 时只提取元数据，门禁不保留正文或执行它；改写原脚本列表和观察视图
+不能改变已冻结的历史身份。脚本构造不解析 SQL、不检查语法或权限、不拆分多语句，也不授予执行
+能力。Apply 仍返回 ErrApplyUnsupported，不会因提供 Scripts 自动启用数据库写入。
 
 ## 历史、容量与失败
 

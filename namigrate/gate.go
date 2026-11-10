@@ -20,6 +20,7 @@ type MySQLMigrationGateConfig struct {
 	Source      *natx.Source
 	Settings    *core.MigrationSettings
 	Embedded    []core.EmbeddedMigration
+	Scripts     []*MigrationScript
 	IgnoreExtra bool
 }
 
@@ -41,7 +42,7 @@ type mysqlGateState struct {
 // NewMySQLMigrationGate 业务作用：冻结只读迁移门禁和原MySQL来源，避免启动期间候选修改改变历史裁决。
 // 参数说明：
 // - ctx：独立准备预算，已有SQL作用域拒绝并撤销原提交资格。
-// - config：已准备的原生来源、冻结模式与有界迁移声明；只支持Validate和Disabled。
+// - config：已准备原生来源、冻结模式及互斥的Embedded或Scripts；只支持Validate和Disabled。
 // 返回：显式门禁；非法来源、元数据或Apply拒绝，不取池、执行DDL、启动后台任务或关闭宿主资源。
 func NewMySQLMigrationGate(ctx context.Context, config MySQLMigrationGateConfig) (*MySQLMigrationGate, error) {
 	if err := natx.RequireIndependentContext(ctx); err != nil {
@@ -63,14 +64,10 @@ func NewMySQLMigrationGate(ctx context.Context, config MySQLMigrationGateConfig)
 		observePreparation(ctx, false)
 		return nil, ErrApplyUnsupported
 	}
-	if _, err := core.CompareMigrations(config.Embedded, nil); err != nil {
+	embedded, err := migrationInputs(config.Embedded, config.Scripts)
+	if err != nil {
 		observePreparation(ctx, false)
 		return nil, err
-	}
-	embedded := make([]core.EmbeddedMigration, len(config.Embedded))
-	for i, migration := range config.Embedded {
-		embedded[i] = migration
-		embedded[i].Checksum = append([]byte(nil), migration.Checksum...)
 	}
 	state := &mysqlGateState{
 		source:      *config.Source,

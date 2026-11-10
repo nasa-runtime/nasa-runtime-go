@@ -44,6 +44,7 @@ type Config struct {
 	MaxOperations   int
 	MaxPayloadBytes int
 	CommitWakeup    *naoutbox_core.CommitWakeup
+	ChannelWakeups  map[string]*naoutbox_core.CommitWakeup
 }
 
 // MySQLOutbox只借用原来源，值副本共享操作额度；事件行不进入进程内缓存。
@@ -52,21 +53,22 @@ type MySQLOutbox struct {
 }
 
 type appendState struct {
-	source        TransactionSource
-	identity      natx.SourceIdentity
-	limit         int
-	payloadLimit  int
-	active        atomic.Int64
-	faults        [3]nalog.EventGate
-	backlogFaults [3]nalog.EventGate
-	wakeup        *naoutbox_core.CommitWakeup
-	routing       *channelPolicy
+	source         TransactionSource
+	identity       natx.SourceIdentity
+	limit          int
+	payloadLimit   int
+	active         atomic.Int64
+	faults         [3]nalog.EventGate
+	backlogFaults  [3]nalog.EventGate
+	wakeup         *naoutbox_core.CommitWakeup
+	channelWakeups map[string]*channelWakeup
+	routing        *channelPolicy
 }
 
 // NewMySQLOutbox 业务作用：冻结来源、进程路由和正文额度，在接流前只读核对持久路由及无配额账本合同。
 // 参数说明：
 // - ctx：原启动检查预算。
-// - config：命名natx来源或受管SQL绑定、并行1至1024、正文0至1MiB及可选同代际本地唤醒。
+// - config：命名natx来源或受管SQL绑定、并行1至1024、正文0至1MiB及可选同代际global和有限lane提示。
 // 返回：可追加的固定store；非法配置、schema、冲突路由或配额事实拒绝，不隐式DDL、重分片或接管池。
 func NewMySQLOutbox(ctx context.Context, config Config) (*MySQLOutbox, error) {
 	if ctx == nil || nilSource(config.Source) || config.MaxOperations < 1 || config.MaxOperations > 1024 || config.MaxPayloadBytes < 0 || config.MaxPayloadBytes > naoutbox_core.MaxPayloadBytes {
@@ -83,18 +85,24 @@ func NewMySQLOutbox(ctx context.Context, config Config) (*MySQLOutbox, error) {
 		observeConfiguration(false)
 		return nil, err
 	}
+	channelWakeups, err := freezeChannelWakeups(config.ChannelWakeups, identity.Generation)
+	if err != nil {
+		observeConfiguration(false)
+		return nil, err
+	}
 	routing, err := frozenChannelRoutes(ctx)
 	if err != nil {
 		observeConfiguration(false)
 		return nil, err
 	}
 	outbox := &MySQLOutbox{state: &appendState{
-		source:       config.Source,
-		identity:     identity,
-		limit:        config.MaxOperations,
-		payloadLimit: config.MaxPayloadBytes,
-		wakeup:       wakeup,
-		routing:      routing,
+		source:         config.Source,
+		identity:       identity,
+		limit:          config.MaxOperations,
+		payloadLimit:   config.MaxPayloadBytes,
+		wakeup:         wakeup,
+		channelWakeups: channelWakeups,
+		routing:        routing,
 	}}
 	if err := outbox.state.run(ctx, false, func(txCtx context.Context, conn natx.DBTX) error {
 		return validateSchemaWithRouting(txCtx, conn, routing)
@@ -102,13 +110,13 @@ func NewMySQLOutbox(ctx context.Context, config Config) (*MySQLOutbox, error) {
 		return nil, err
 	}
 	observeConfiguration(true)
-	outboxLogger.Info("MySQL outbox append prepared", "operation", "prepared", "max_operations", config.MaxOperations, "max_payload_bytes", config.MaxPayloadBytes, "lane_mode", routing.laneMode, "routes", len(routing.keys))
-	if wakeup != nil {
+	outboxLogger.Info("MySQL outbox append prepared", "operation", "prepared", "max_operations", config.MaxOperations, "max_payload_bytes", config.MaxPayloadBytes, "lane_mode", routing.laneMode, "routes", len(routing.keys), "channel_wakeups", len(channelWakeups))
+	if wakeup != nil || len(channelWakeups) != 0 {
 		// 准备期间停止的提示来源不能作为新store的可用配置交付；不接管或替换其所有者。
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if wakeup.Snapshot().Stopped {
+		if wakeup != nil && wakeup.Snapshot().Stopped || channelWakeupsStopped(channelWakeups) {
 			observeConfiguration(false)
 			return nil, ErrInvalid
 		}
@@ -204,7 +212,7 @@ func (o *MySQLOutbox) append(ctx context.Context, event naoutbox_core.OutboxEven
 			return ErrSchema
 		}
 		// INSERT成功仍不代表提交；登记在原最外层确认之后，登记失败也必须撤销本事务提交资格。
-		return o.state.registerCommitNotification(txCtx)
+		return o.state.registerCommitNotification(txCtx, channel)
 	})
 }
 

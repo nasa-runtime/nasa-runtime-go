@@ -107,9 +107,33 @@ MySQLOutbox实现核心DurableOutboxWakeup接口。SubscribeCommittedAppends只�
 
 去重登记与其它natx通知共用64条上限。登记失败使原事务只能回滚，不能提交事件而漏掉已声明的通知集合；业务忽略错误也不会恢复提交资格。通知只在外层COMMIT明确成功且连接实际归还后执行，收到原调用context，不为提示延长期限。提示繁忙、停止、原context取消或提示观察异常只影响独立通知结果，不改变已确认提交的nil返回，不自动重跑业务或追加。日志由natx和naoutbox-core各自的固定门禁观察，不输出事件材料。
 
-首次持久轮询前取得reader.Current基线，随后先查询数据库，再带原游标有界Wait；成功才接管新游标，超时仍周期轮询。其它进程追加、提交应答丢失、提示取消或合并都可能没有本地提示。唤醒不提供跨进程广播、lane过滤、可靠投递或投递权威，消费者仍依据SQL持久事实和原事件ID工作。
+首次持久轮询前取得reader.Current基线，随后先查询数据库，再带原游标有界Wait；成功才接管新游标，超时仍周期轮询。其它进程追加、提交应答丢失、提示取消或合并都可能没有本地提示。global观察不区分lane，唤醒也不提供跨进程广播、可靠投递或投递权威，消费者仍依据SQL持久事实和原事件ID工作。
 
 宿主先保护业务入口并排干实际SQL事务和全部提交后回调，再关闭提示实例；不要在通知执行时关闭全局日志。普通Append的操作额度包含原提交后通知，环境事务中的追加返回后则由原Source继续承担回调责任，Source.Close观察超时不释放它。受管应用应以原SQL绑定或完整任务借用覆盖外层事务，实际回调与日志结束前不能关闭原池。提示实例的Close只排干提示，不负责数据库或事件清理。
+
+### 精确lane提示
+
+Config.ChannelWakeups可显式借入最多MaxChannelWakeups即1024个lane提示实例。每个值都须是未停止、与原SourceGeneration一致的有效CommitWakeup，nil值拒绝；名称符合核心ValidChannelName。构造器复制完整map、键与实例句柄，调用完成前不得并发修改map或实例包装，之后替换调用方map或包装不会重定向原store。提示配置不安装路由，未配置的lane不会惰性创建状态或另找来源。
+
+```go
+config.ChannelWakeups = map[string]*naoutbox_core.CommitWakeup{
+    "orders": ordersSignal,
+    "global": fallbackSignal,
+}
+outbox, err := naoutbox_mysql.NewMySQLOutbox(ctx, config)
+if err != nil {
+    return err
+}
+reader, err := outbox.SubscribeCommittedAppendsChannel("orders")
+```
+
+ordersSignal与fallbackSignal由宿主用相同原来源代际和有限MaxWaiters创建，关闭权仍由宿主持有。MySQLOutbox实现DurableOutboxChannelWakeup，订阅只借出配置中原实例的私有观察包装；非法名称或零store返回ErrInvalid，未配置返回ErrWakeupUnavailable，没有发布、关闭或SQL能力。
+
+每个物理事务中，同一store及其副本只为实际写入的每个已配置lane登记一次通知；可选CommitWakeup的global通知另登记一次。多次写同lane复用原通知，不触及的lane不通知。ChannelWakeups中的global只对应持久global回退行，CommitWakeup则提示该store的所有通道追加。不同store独立登记，即使指向同一提示实例也可产生多次可合并提示。若多个lane或global共用同一实例，它们的提示也会合并，不能据此区分lane；提示不携带事件或channel材料。
+
+global、各个触及lane及其它natx通知共用64条上限。启用global时，一笔事务最多可为63个不同lane登记提示，业务自有通知会进一步占用额度。满额时重复触及已有lane仍可复用；新lane登记超限使整个原事务rollback-only，即使业务忽略错误，也不能提交被截断的通知集合。上限限制通知动作，不能通过少读SQL或静默丢弃登记来绕过。
+
+通知只在最外层COMMIT明确成功且连接归还后使用原context执行，依首次登记顺序逐项完成。某个提示停止、繁忙或观察异常只影响其独立通知结果，不撤回业务提交，也不阻止其它正常通知；原context结束则各提示都受同一预算约束。回滚、SQL拒绝、提交拒绝或CommitUnknown均不发lane提示。宿主须排干全部真实回调与日志后关闭各实例；未收到提示仍应周期读取持久lane并按原event_id幂等。
 
 ## 容量与失败证据
 

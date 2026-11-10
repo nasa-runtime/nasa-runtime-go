@@ -10,6 +10,15 @@ type DurableOutboxWakeup interface {
 	SubscribeCommittedAppends() (CommitWakeupReader, error)
 }
 
+// DurableOutboxChannelWakeup只借出宿主显式配置的单lane提示观察权，不提供跨进程广播或持久权威。
+type DurableOutboxChannelWakeup interface {
+	// SubscribeCommittedAppendsChannel 业务作用：取得原写侧固定lane所绑定的提示，不惰性创建任意名称的状态。
+	// 参数说明：
+	// - channel：符合ValidChannelName的精确lane，不支持通配或归一化。
+	// 返回：原实例只读包装；非法名称或无效写侧拒绝，未配置返回ErrWakeupUnavailable，关闭权仍属于宿主。
+	SubscribeCommittedAppendsChannel(channel string) (CommitWakeupReader, error)
+}
+
 // CommitWakeupReader只授予本地提示观察权；动态私有包装不具备发布或关闭接口。
 type CommitWakeupReader interface {
 	// SourceGeneration 业务作用：读取观察句柄绑定的原SQL来源代际。

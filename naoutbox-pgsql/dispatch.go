@@ -45,16 +45,17 @@ type PostgreSQLDispatcher struct {
 }
 
 type dispatchState struct {
-	source       TransactionSource
-	identity     natx.SourceIdentity
-	channel      string
-	routing      *channelPolicy
-	quotas       *tenantQuotaPolicy
-	batchLimit   int
-	byteLimit    int64
-	payloadLimit int
-	active       atomic.Bool
-	faults       [4]nalog.EventGate
+	source          TransactionSource
+	identity        natx.SourceIdentity
+	channel         string
+	routing         *channelPolicy
+	quotas          *tenantQuotaPolicy
+	batchLimit      int
+	byteLimit       int64
+	payloadLimit    int
+	active          atomic.Bool
+	faults          [4]nalog.EventGate
+	aggregateFaults [6]nalog.EventGate
 }
 
 type dispatchPublisher struct {
@@ -266,6 +267,12 @@ func (s *dispatchState) run(ctx context.Context, action func(context.Context, na
 		conn, err := s.source.Conn(txCtx)
 		if err != nil {
 			return err
+		}
+		if aggregate, _ := ctx.Value(aggregateExecutionKey{}).(bool); aggregate {
+			// 独立聚合根轮转的所有控制事务共用原轮次期限，不能让锁等待占满发布资格。
+			if err := boundAggregateTransaction(txCtx, conn); err != nil {
+				return err
+			}
 		}
 		return action(txCtx, conn)
 	})

@@ -1,5 +1,7 @@
 # PostgreSQL Outbox 持久租约投递
 
+需要独立聚合根轮转时，可显式选择[DispatchNextAggregate](AGGREGATE.md)：与global批次共用owner，每轮只尝试一个根的头事件；同根失败保持顺序，其它根可在后续轮次继续。该策略不提供跨根全局顺序，不与lane模式混用。
+
 `PostgreSQLDispatcher.DispatchBatch`通过共享owner表的数据库租约和递增fencing token协调global单轮投递。候选按当前可见待投行的id升序，发布在数据库事务外进行，成功前缀在复验原owner的同一短事务中原子确认。事件跨重投保留原event_id，下游必须持久幂等。
 
 当前提供global及独立lane的有界单轮，均可显式启用确定性失败预算及[租户在飞配额](QUOTA.md)。不创建后台调度、续租、发布任务或自动轮询；到龄终态由[独立保留角色](RETENTION.md)清理。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。

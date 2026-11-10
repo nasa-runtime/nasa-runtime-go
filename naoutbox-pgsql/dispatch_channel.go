@@ -64,6 +64,20 @@ func (d *PostgreSQLLaneDispatcher) DispatchBatch(ctx context.Context, publisher 
 	return d.dispatcher.DispatchBatch(ctx, publisher, limit)
 }
 
+// DispatchBatchWithDLT 业务作用：显式允许本lane首个确定性失败消耗预算并离开待投集合，接受后续事件越过该位置的取舍。
+// 参数说明：
+// - ctx：原轮次总预算，不为失败事务或日志续期。
+// - publisher：同步发布端，未知或瞬态结果须保留Transient。
+// - limit：1至准备时MaxBatch的最多候选数。
+// - maxAttempts：1至2147483647的确定性失败阈值，共享参与者须采用一致策略。
+// 返回：原成功前缀与首错；计数及死信仅在原lane的fenced事务COMMIT确认后交付，失权或未知提交不虚构确认。
+func (d *PostgreSQLLaneDispatcher) DispatchBatchWithDLT(ctx context.Context, publisher naoutbox_core.OutboxPublisher, limit int, maxAttempts int) (DispatchResult, error) {
+	if d == nil || d.dispatcher == nil {
+		return DispatchResult{}, ErrInvalid
+	}
+	return d.dispatcher.DispatchBatchWithDLT(ctx, publisher, limit, maxAttempts)
+}
+
 // InFlight 业务作用：观察固定lane轮次真实责任，包含无数据库事务的外部发布、defer与最终日志。
 // 参数说明: 无。
 // 返回：尚有轮次未退出时1，其余含零值为0；不是原SQL来源短事务数。

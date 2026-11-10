@@ -173,7 +173,7 @@ func (d *PostgreSQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_
 		}
 		s.observe(cause, category)
 	}()
-	if ctx == nil || nilDispatchPublisher(publisher) || limit < 1 || limit > s.batchLimit || dlt && (maxAttempts < 1 || maxAttempts > 2147483647 || s.channel != "") {
+	if ctx == nil || nilDispatchPublisher(publisher) || limit < 1 || limit > s.batchLimit || dlt && (maxAttempts < 1 || maxAttempts > 2147483647) {
 		return result, reject(ctx, ErrInvalid)
 	}
 	if cause := ctx.Err(); cause != nil {

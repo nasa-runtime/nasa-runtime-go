@@ -2,7 +2,7 @@
 
 `PostgreSQLDispatcher.DispatchBatch`通过共享owner表的数据库租约和递增fencing token协调global单轮投递。候选按当前可见待投行的id升序，发布在数据库事务外进行，成功前缀在复验原owner的同一短事务中原子确认。事件跨重投保留原event_id，下游必须持久幂等。
 
-当前提供global及独立lane的无配额有界单轮，global入口还可显式启用确定性失败预算。不创建后台调度、续租或发布任务，不提供保留清理或自动轮询。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
+当前提供global及独立lane的无配额有界单轮，均可显式启用确定性失败预算。不创建后台调度、续租或发布任务，不提供保留清理或自动轮询。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
 
 准备dispatcher会在尚未安装路由时冻结空声明。进程已经[安装非global路由](CHANNEL.md)时，此global入口在SQL前返回ErrMode；dispatch-global与dispatch-lane使用不同owner_role，不能同时领取同一事件。只显式映射global的声明仍可使用本入口。
 
@@ -65,13 +65,15 @@ claim、续租、复验与释放均绑定原角色、lane、owner及token。clai
 
 成功前缀在一个短事务中再次锁定原owner并更新精确id、event_id、channel及待投状态，全部精确一行并COMMIT确认后才计Acknowledged。零回执、任一更新失败或提交未知不交付整前缀确认；数据库可能已经提交未知结果，不能因此重放发布或SQL。旧owner不能确认或释放接管者的新token。异常轮次不提前释放，租约等待数据库时钟到期，token耗尽不回绕。
 
-首个发布失败阻塞本lane后缀，普通入口不累计attempts或进入死信。其它lane可继续工作，外部发布不持有SQL事务，因此同一来源连接池上限为1也可在其等待时运行其它lane的短事务；仍须满足来源事务额度和宿主并发限制。
+首个发布失败阻塞本lane后缀，普通入口不累计attempts或进入死信。显式DispatchBatchWithDLT可按下述预算使确定性失败行退出本lane的待投集合。其它lane可继续工作，外部发布不持有SQL事务，因此同一来源连接池上限为1也可在其等待时运行其它lane的短事务；仍须满足来源事务额度和宿主并发限制。
 
 每条发布使用原总预算内最多25秒的子context，期限到达仍等待真实Publisher和defer退出，迟到接纳保留Report并停止新后缀。原SQL Source的在途数只覆盖短事务，外部发布期间可以为0，不能替代执行器InFlight。受管应用应把精确dispatcher业务接口登记为资源，并在完整Handle.Use内同步调用，或用完整受监督任务覆盖轮次及最终日志；保护入口后必须等待这些真实责任，再关闭池和日志。
 
 停止来源后，迟到Publisher的接纳不能授予新的确认事务：报告可保留Published而Acknowledged为0，持久行仍待投并由后续owner幂等收敛。关闭观察超时不提前归还完整资源借用。每轮检查无配额账本，任何账本行均拒绝；日志只输出固定类别和数量，不包含lane、owner、token或事件材料。
 
 ## 显式确定性死信预算
+
+PostgreSQLDispatcher与PostgreSQLLaneDispatcher均提供`DispatchBatchWithDLT(ctx, publisher, limit, maxAttempts)`。lane入口的失败事务使用原dispatch-lane角色、lane、owner和token；先锁定并复验该owner，再按精确id、event_id、channel和待投状态读取旧计数并比较更新。channel为global的回退lane也使用dispatch-lane角色，不借用未分片global权威。计数、dead与dead_at_ms同事务原子提交，COMMIT未知不交付FailedAttempts或DeadLettered，也不自动重做失败计数。
 
 `DispatchBatchWithDLT(ctx, publisher, limit, maxAttempts)`显式启用失败轮次预算，maxAttempts为1至2147483647。启用表示接受：达到阈值后，这个事件不再阻塞待投流，其后同聚合事件可以先于它落地。全部共享参与者须统一阈值与失败分类，不能将它作为无业务取舍的通用重试设置。
 

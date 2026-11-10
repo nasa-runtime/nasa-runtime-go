@@ -8,7 +8,10 @@ import (
 
 const recordFailedDispatch = `UPDATE public.outbox_event SET attempts=$1,dead=$2,
  dead_at_ms=CASE WHEN $2 THEN FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT ELSE dead_at_ms END
- WHERE id=$3 AND event_id=$4 AND channel='global' AND NOT dispatched AND NOT dead AND attempts=$5`
+ WHERE id=$3 AND event_id=$4 AND channel=$6 AND NOT dispatched AND NOT dead AND attempts=$5`
+
+const readFailedDispatch = `SELECT attempts FROM public.outbox_event
+ WHERE id=$1 AND event_id=$2 AND channel=$3 AND NOT dispatched AND NOT dead FOR UPDATE`
 
 // recordFailure 业务作用：在同一原owner行锁事务中复验首失败行，原子累计确定性预算并按阈值记录死信时刻。
 // 参数说明：
@@ -18,6 +21,11 @@ const recordFailedDispatch = `UPDATE public.outbox_event SET attempts=$1,dead=$2
 // - maxAttempts：已验证的正INT范围阈值。
 // 返回：事务明确提交后交付新计数及死信；漂移、失权、溢出、SQL或COMMIT未知均返回零确认与原证据。
 func (s *dispatchState) recordFailure(ctx context.Context, claim dispatchClaim, row dispatchRow, maxAttempts int) (int, bool, error) {
+	if claim.channel != s.channel {
+		// 原token只授权自身lane，不能为另一通道累计预算或使事件离开待投集合。
+		return 0, false, ErrDispatchAuthority
+	}
+	_, channel := dispatchAuthority(s.channel)
 	var current int64
 	var dead bool
 	err := s.run(ctx, func(txCtx context.Context, conn natx.DBTX) error {
@@ -26,8 +34,7 @@ func (s *dispatchState) recordFailure(ctx context.Context, claim dispatchClaim, 
 			return err
 		}
 		var previous int64
-		if err := conn.QueryRowContext(txCtx, `SELECT attempts FROM public.outbox_event
- WHERE id=$1 AND event_id=$2 AND channel='global' AND NOT dispatched AND NOT dead FOR UPDATE`, row.id, row.event.EventID).Scan(&previous); err != nil {
+		if err := conn.QueryRowContext(txCtx, readFailedDispatch, row.id, row.event.EventID, channel).Scan(&previous); err != nil {
 			return err
 		}
 		if previous < 0 || previous >= 2147483647 {
@@ -37,7 +44,7 @@ func (s *dispatchState) recordFailure(ctx context.Context, claim dispatchClaim, 
 		current = previous + 1
 		dead = current >= int64(maxAttempts)
 		// 计数与dead_at_ms同语句更新，精确身份、状态与旧计数守卫不能被结果回执代替。
-		result, err := conn.ExecContext(txCtx, recordFailedDispatch, current, dead, row.id, row.event.EventID, previous)
+		result, err := conn.ExecContext(txCtx, recordFailedDispatch, current, dead, row.id, row.event.EventID, previous, channel)
 		if err != nil {
 			return err
 		}

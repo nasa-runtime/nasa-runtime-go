@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"nasa/nalog"
 )
 
 var (
@@ -40,14 +42,16 @@ type Source struct {
 }
 
 type sourceState struct {
-	identity SourceIdentity
-	db       *sql.DB
-	limit    int
-	mu       sync.Mutex
-	closed   bool
-	active   int
-	done     chan struct{}
-	sessions sessionAccounting
+	identity     SourceIdentity
+	db           *sql.DB
+	limit        int
+	mu           sync.Mutex
+	closed       bool
+	active       int
+	done         chan struct{}
+	sessions     sessionAccounting
+	cleanupErr   error
+	cleanupWaits nalog.EventGate
 }
 
 // NewSource 的业务作用：在开放命名事务准入前校验配置、探测连接并建立独立来源身份。
@@ -275,11 +279,11 @@ func (s *sourceState) release() {
 	}
 }
 
-// Close 的业务作用：关闭新事务与独占会话准入，等待真实退出并保留首次未确认的会话关闭证据。
+// Close 的业务作用：关闭新事务与独占会话准入，等待真实驱动清理退出并保留首次未确认关闭证据。
 // 参数说明:
 //   - ctx: 本次等待的总期限；取消等待不会恢复准入，也不会归还尚未完成的名额。
 //
-// 返回: 全部责任结束且会话关闭确认时nil；超时可再次观察，未确认关闭永久保留，不主动取消业务或关闭宿主池。
+// 返回: 全部责任结束且清理证据有效时nil；超时可再次观察，未确认关闭永久保留，不主动取消业务或关闭宿主池。
 func (s *Source) Close(ctx context.Context) error {
 	if s == nil || s.state == nil {
 		return ErrSourceInvalid
@@ -298,6 +302,9 @@ func (s *Source) Close(ctx context.Context) error {
 	case <-state.done:
 		return state.completedCloseResult()
 	case <-ctx.Done():
+		if pgxDriver(state.identity.Driver) {
+			state.observeDriverCleanupWait(true)
+		}
 		if state.sessions.limit > 0 {
 			state.observeSessionWait(true)
 		}

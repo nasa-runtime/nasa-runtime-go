@@ -94,11 +94,14 @@ func (s *Session) Query(query string, args []any, consume func(*sql.Rows) error)
 // disposeSession 业务作用：先记录真实驱动首次Close，再以ErrBadConn将物理会话永久移出池，等待标准库退役结束。
 // 参数说明：
 // - conn：本作用域独占连接，可为nil表示尚未取得物理借用。
+// - cleanup：首次借用时冻结的原SDK清理通道，其它同步驱动为nil。
 // 返回：首次Close及异常证据；标准库再次关闭的nil不抹除首错，panic/Goexit被保护且不冒充关闭确认。
-func disposeSession(conn *sql.Conn) error {
+func disposeSession(conn *sql.Conn, cleanup <-chan struct{}) error {
 	if conn == nil {
 		return nil
 	}
+	// SDK可能在Close返回前只发布逻辑closed；即使驱动异常退出也先等待原底层收尾，再发布完成。
+	defer waitDriverCleanup(cleanup)
 	var first, abnormal, rawErr error
 	done := make(chan struct{})
 	go func() {

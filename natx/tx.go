@@ -99,7 +99,7 @@ func Run(ctx context.Context, fn func(context.Context) error) error {
 //   - fn: 不拥有提交权的业务闭包。
 //
 // 返回: 确认提交时为 nil；其余结果保留分类，物理事务结束后才归还连接。
-func runRoot(ctx context.Context, db *sql.DB, source *sourceState, fn func(context.Context) error) error {
+func runRoot(ctx context.Context, db *sql.DB, source *sourceState, fn func(context.Context) error) (runErr error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return &RunError{
@@ -109,7 +109,31 @@ func runRoot(ctx context.Context, db *sql.DB, source *sourceState, fn func(conte
 		}
 	}
 	discard := false
+	var driverCleanup <-chan struct{}
+	requiresCleanup := pgxDriver(driverDescription(db))
 	defer func() {
+		if discard && requiresCleanup {
+			// pgx的逻辑closed可能先于网络退出，原借用责任覆盖首次驱动Close、标准库退役和原CleanupDone。
+			cleanupErr := disposeSession(conn, driverCleanup)
+			if driverCleanup == nil {
+				cleanupErr = errors.Join(ErrDriverCleanup, cleanupErr)
+			}
+			if cleanupErr != nil {
+				if source != nil {
+					source.poisonDriverCleanup(cleanupErr)
+				}
+				if failure, ok := runErr.(*RunError); ok {
+					// 清理证据只补充失败原因，不重写原提交未知或明确拒绝的事实。
+					failure.Cause = errors.Join(failure.Cause, &driverCleanupFailure{cause: cleanupErr})
+				}
+				observeDriverCleanup(false)
+			}
+			_ = conn.Close()
+			if driverCleanup != nil {
+				observeDriverCleanupComplete()
+			}
+			return
+		}
 		if discard {
 			// 未确认的事务不能回到池中继续服务；Raw 与驱动操作串行，标记坏连接后等待借用结束。
 			_ = conn.Raw(func(any) error {
@@ -119,6 +143,24 @@ func runRoot(ctx context.Context, db *sql.DB, source *sourceState, fn func(conte
 		// Conn.Close 等待 BeginTx 持有的连接借用结束，避免 ErrTxDone 先于自动回滚真实退出。
 		_ = conn.Close()
 	}()
+	if requiresCleanup {
+		// 在BEGIN或SQL使原连接不可再Raw之前捕获，不能在失败后另借一个连接观察其清理状态。
+		discard = true
+		driverCleanup, err = captureDriverCleanup(conn, driverDescription(db))
+		if err != nil {
+			if source != nil {
+				source.poisonDriverCleanup(err)
+			}
+			observeDriverCleanup(false)
+			return &RunError{
+				Kind:          InfrastructureFailure,
+				CommitOutcome: CommitNotAttempted,
+				Cause:         err,
+			}
+		}
+		discard = false
+		observeDriverCleanup(true)
+	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		// BEGIN 失败也可能留下服务端会话状态；业务尚未开始，但连接不再交给下一笔事务。

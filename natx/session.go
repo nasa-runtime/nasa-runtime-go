@@ -145,6 +145,7 @@ func (s *Source) WithSession(ctx context.Context, action func(context.Context, *
 	}
 	defer state.releaseSession()
 	var conn *sql.Conn
+	var driverCleanup <-chan struct{}
 	var scope *sessionState
 	category := 0
 	returned := false
@@ -157,27 +158,36 @@ func (s *Source) WithSession(ctx context.Context, action func(context.Context, *
 			err = errors.Join(err, cause)
 			abnormal = abnormal || stepAbnormal
 		}
-		if abnormal {
-			// 作用域已撤销新SQL；先保留异常事实，随后仍等待可能阻塞的物理退役，不输出原panic。
-			state.observeSession(ErrSessionInterrupted, 0)
-		}
-		cleanup := disposeSession(conn)
-		if cleanup != nil {
-			// 关闭未确认先永久撤权，后续成功或第二次Close不能覆盖第一次失去清理证据的事实。
-			state.poisonSession(cleanup)
-			category = 3
-		}
-		if err != nil || cleanup != nil {
-			err = &sessionFailure{
-				cause:   err,
-				cleanup: cleanup,
+		defer func() {
+			observationPanic := recover()
+			cleanup := disposeSession(conn, driverCleanup)
+			if cleanup != nil {
+				// 关闭未确认先永久撤权，后续成功或第二次Close不能覆盖第一次失去清理证据的事实。
+				state.poisonSession(cleanup)
+				category = 3
 			}
-		}
-		if !abnormal || cleanup != nil {
-			state.observeSession(err, category)
-		}
-		if value != nil {
-			panic(value)
+			if err != nil || cleanup != nil {
+				err = &sessionFailure{
+					cause:   err,
+					cleanup: cleanup,
+				}
+			}
+			if driverCleanup != nil {
+				observeDriverCleanupComplete()
+			}
+			if !abnormal || cleanup != nil {
+				state.observeSession(err, category)
+			}
+			if value != nil {
+				panic(value)
+			}
+			if observationPanic != nil {
+				panic(observationPanic)
+			}
+		}()
+		if abnormal {
+			// 保护已经生效且退役责任已登记为defer；及时观察异常，日志panic或Goexit也必须完成原物理清理。
+			state.observeSession(ErrSessionInterrupted, 0)
 		}
 	}()
 	var cause error
@@ -185,6 +195,17 @@ func (s *Source) WithSession(ctx context.Context, action func(context.Context, *
 	if cause != nil {
 		err = cause
 		return err
+	}
+	driverCleanup, cause = captureDriverCleanup(conn, state.identity.Driver)
+	if cause != nil {
+		// 尚未执行业务就发现原清理协议不可用；先永久撤权，不把未认证退役交付为成功。
+		state.poisonDriverCleanup(cause)
+		err = cause
+		observeDriverCleanup(false)
+		return err
+	}
+	if driverCleanup != nil {
+		observeDriverCleanup(true)
 	}
 	scopeCtx, cancel := context.WithCancel(ctx)
 	scope = &sessionState{

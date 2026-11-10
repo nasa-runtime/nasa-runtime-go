@@ -8,6 +8,8 @@ Session按数据库会话语义执行SQL，autocommit遵守连接配置。闭包
 
 默认MaxSessions为0，WithSession返回ErrSessionsDisabled。宿主显式设置1至1024开启独立容量；仅支持实际`github.com/go-sql-driver/mysql`、`github.com/lib/pq`和`github.com/jackc/pgx/v5/stdlib`驱动，其它驱动仍可使用普通事务。NewSource在Ping前拒绝不支持的独占驱动，SQL连接、TLS、网络期限和池容量仍由宿主配置。
 
+原生pgx还须在本次实际连接上提供Conn().PgConn().CleanupDone()链路。框架在SQL前捕获原通道，物理处置时等待SDK真实退出；sql.DB的Driver描述不能替代原生driver.Conn类型。链路不符在业务前拒绝并保护原Source，重复Close不会抹去未确认清理事实。详见[原生驱动清理责任](DRIVER_CLEANUP.md)。
+
 连接须直连数据库，或经过保持服务器会话绑定、并保证客户端断开终止原会话的代理。事务级或语句级连接复用不适用于会话锁，同一个sql.Conn不能证明代理后端未切换。构造器不解析DSN或认证代理拓扑，宿主在接流前完成部署门禁。
 
 ```go

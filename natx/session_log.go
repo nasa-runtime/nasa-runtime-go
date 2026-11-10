@@ -1,12 +1,26 @@
 package natx
 
+import "errors"
+
 // completedCloseResult 业务作用：排干后复验永久清理证据，只有完全确认时恢复此前等待观察。
 // 参数说明: 无。
 // 返回：原清理拒绝或nil；恢复日志不重启来源准入。
 func (s *sourceState) completedCloseResult() error {
 	err := s.sessionCloseResult()
+	s.mu.Lock()
+	cleanupErr := s.cleanupErr
+	s.mu.Unlock()
+	if cleanupErr != nil {
+		if err == nil {
+			return cleanupErr
+		}
+		return errors.Join(cleanupErr, err)
+	}
 	if err == nil && s.sessions.limit > 0 {
 		s.observeSessionWait(false)
+	}
+	if err == nil && pgxDriver(s.identity.Driver) {
+		s.observeDriverCleanupWait(false)
 	}
 	return err
 }

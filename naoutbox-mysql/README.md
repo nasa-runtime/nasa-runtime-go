@@ -142,3 +142,11 @@ MaxOperations为1至1024，值副本共享追加与积压读取额度，覆盖�
 ErrBackend只提供固定安全摘要，errors.Is/As/Unwrap保留原[natx裁决](../natx/README.md)和驱动原因。COMMIT回包丢失仍为CommitUnknown：事件可能已持久化，不能把错误当作未执行，不自动补偿或重试。原错误可能含SQL或连接材料，只供授权业务读取，不直接交给客户端或普通日志。
 
 状态及事务结果先于锁外观察，实际日志返回前继续占用操作额度。发送前已结束的context记录INFO；已经调用来源后发生的未知副作用保留ERROR，不因稍后取消而降低级别。所有内部观察借用`nalog.For("naoutbox-mysql")`，固定有界失败及恢复门禁不包含租户、事件、正文、SQL或原错误。日志异常不能撤销已经提交的事件，宿主仍须按真实调用责任排干。
+
+## 组合写入的事务预检
+
+SourceIdentity 返回构造时冻结的来源描述，零值或空句柄返回无效身份；该描述不代替活跃事务。
+RequireTransaction(ctx) 在组合写入端生成材料前证明原来源的当前事务存在，拒绝时撤销已有
+SQL 作用域提交资格。预检不执行 SQL、取替代池或预留追加额度，也不保证后续事务仍然有效；
+AppendTransactional 仍须用同一原 context 再次核验。需要同业务原子保存结构化审计时，可用
+[MySQL 审计适配器](../naaudit-mysql/README.md)复用这些合同。

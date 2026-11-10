@@ -52,6 +52,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nainbox-mysql](nainbox-mysql/README.md) | `nasa/nainbox-mysql` | 原MySQL业务事务内持久消费标记、目标主键与精确锁定重复证据、提交确认后的泛型Process、按重投视界持锁保留清理与真实排干 |
 | [nainbox-pgsql](nainbox-pgsql/README.md) | `nasa/nainbox-pgsql` | 原PostgreSQL业务事务内持久消费标记、命名主键冲突与精确重复证据、提交确认后的泛型Process、按重投视界持锁保留清理与真实排干 |
 | [naaudit](naaudit/README.md) | `nasa/naaudit` | 不可变结构化审计事实、有界JSON、统一Outbox映射、有界同步接纳及同事务审计合同 |
+| [naaudit-mysql](naaudit-mysql/README.md) | `nasa/naaudit-mysql` | 固定同源业务事务内的审计Outbox、拒绝锁存rollback-only、受信租户归因与真实退出监督 |
 | [naoutbox-mysql](naoutbox-mysql/README.md) | `nasa/naoutbox-mysql` | 固定来源MySQL同事务事件追加、租户在飞配额与原子释放、冻结lane路由与独立通道保序投递、精确前缀确认、显式死信预算、收据及批准约束的终态保留清理、持久积压观测、本地提交唤醒与未知结果证据 |
 | [naoutbox-pgsql](naoutbox-pgsql/README.md) | `nasa/naoutbox-pgsql` | 固定来源PostgreSQL同事务事件追加、租户在飞配额与原子释放、冻结lane路由与精确重复核验、独立通道租约fencing、聚合根轮转与头事件顺序保护、原子前缀确认、显式死信预算、独立fencing终态保留清理、持久积压观测与本地提交唤醒 |
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client、原始 Payload、Start/Get/Query/Audit |

@@ -1,5 +1,5 @@
 // Package naoutbox_pgsql 提供同事务Outbox追加、持久租约fencing投递与显式确定性死信预算。
-// 写侧可安装冻结lane路由，投递侧支持global或独立lane的无配额模式；可显式接入本地提交唤醒，不提供后台调度或保留清理。
+// 写侧可安装冻结lane路由和租户在飞配额，投递及死信离流原子释放名额；可接入本地提交唤醒，不提供后台调度或保留清理。
 package naoutbox_pgsql
 
 import (
@@ -55,19 +55,22 @@ type PostgreSQLOutbox struct {
 }
 
 type appendState struct {
-	source         TransactionSource
-	identity       natx.SourceIdentity
-	limit          int
-	payloadLimit   int
-	active         atomic.Int64
-	faults         [3]nalog.EventGate
-	backlogFaults  [3]nalog.EventGate
-	wakeup         *naoutbox_core.CommitWakeup
-	channelWakeups map[string]*channelWakeup
-	routing        *channelPolicy
+	source          TransactionSource
+	identity        natx.SourceIdentity
+	limit           int
+	payloadLimit    int
+	active          atomic.Int64
+	faults          [3]nalog.EventGate
+	backlogFaults   [3]nalog.EventGate
+	wakeup          *naoutbox_core.CommitWakeup
+	channelWakeups  map[string]*channelWakeup
+	routing         *channelPolicy
+	quotas          *tenantQuotaPolicy
+	quotaFaults     [3]nalog.EventGate
+	quotaRejectGate nalog.EventGate
 }
 
-// NewPostgreSQLOutbox 业务作用：冻结来源、路由和正文额度，在接流前只读核对原声明与无配额账本的持久追加合同。
+// NewPostgreSQLOutbox 业务作用：冻结来源、路由、配额和正文额度，接流前核对持久结构及初始化证据。
 // 参数说明：
 // - ctx：原启动检查预算。
 // - config：命名natx来源或受管SQL绑定、并行1至1024、正文0至1MiB及可选同代际global和有限lane提示。
@@ -96,6 +99,10 @@ func NewPostgreSQLOutbox(ctx context.Context, config Config) (*PostgreSQLOutbox,
 	if err != nil {
 		return nil, err
 	}
+	quotas, err := frozenTenantQuotas(ctx)
+	if err != nil {
+		return nil, err
+	}
 	outbox := &PostgreSQLOutbox{state: &appendState{
 		source:         config.Source,
 		identity:       identity,
@@ -104,14 +111,18 @@ func NewPostgreSQLOutbox(ctx context.Context, config Config) (*PostgreSQLOutbox,
 		wakeup:         wakeup,
 		channelWakeups: channelWakeups,
 		routing:        routing,
+		quotas:         quotas,
 	}}
 	if err := outbox.state.run(ctx, false, func(txCtx context.Context, conn natx.DBTX) error {
-		return validateSchemaWithRouting(txCtx, conn, routing)
+		return validateSchemaWithPolicies(txCtx, conn, routing, quotas, true)
 	}); err != nil {
 		return nil, err
 	}
 	observeConfiguration(true)
 	outboxLogger.Info("PostgreSQL outbox append prepared", "operation", "prepared", "max_operations", config.MaxOperations, "max_payload_bytes", config.MaxPayloadBytes, "lane_mode", routing.laneMode, "routes", len(routing.keys), "channel_wakeups", len(channelWakeups))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if wakeup != nil || len(channelWakeups) != 0 {
 		// 准备期间停止的提示来源不能作为新store的可用配置交付；不接管或替换其所有者。
 		if err := ctx.Err(); err != nil {
@@ -163,7 +174,7 @@ func (o *PostgreSQLOutbox) AppendTransactional(ctx context.Context, event naoutb
 // AppendTransactionalWithContext 业务作用：在同业务事务持久保存受信租户归因，不接受正文或事件自报身份。
 // 参数说明：
 // - ctx：原活跃同源事务context。
-// - writeContext：宿主已认证的固定租户；本实现不承担租户配额记账。
+// - writeContext：宿主已认证的固定租户；命中冻结上限时在原事务预留名额。
 // - event：原稳定事件及正文。
 // 返回：本事务内追加完成时nil；零上下文、参数、容量及SQL错误使已有事务rollback-only。
 func (o *PostgreSQLOutbox) AppendTransactionalWithContext(ctx context.Context, writeContext naoutbox_core.OutboxWriteContext, event naoutbox_core.OutboxEvent) error {
@@ -193,6 +204,11 @@ func (o *PostgreSQLOutbox) append(ctx context.Context, event naoutbox_core.Outbo
 		if err != nil {
 			return err
 		}
+		// 仅新增事实占用名额，精确重复在满额时仍须核对完整内容，不能仅凭相同ID免除审计。
+		reserved, duplicate, err := o.state.reserveQuota(txCtx, conn, event, channel)
+		if err != nil || duplicate {
+			return err
+		}
 		var trace any
 		if event.Traceparent != nil {
 			trace = *event.Traceparent
@@ -211,7 +227,14 @@ func (o *PostgreSQLOutbox) append(ctx context.Context, event naoutbox_core.Outbo
 		}
 		if count == 0 {
 			// 同内容重复没有新增持久事件，不登记新提示；目标身份本身仍须完整复验。
-			return verifyDuplicate(txCtx, conn, event, o.state.payloadLimit, channel)
+			if err := verifyDuplicate(txCtx, conn, event, o.state.payloadLimit, channel); err != nil {
+				return err
+			}
+			if reserved {
+				// 并发INSERT使本轮成为重复时，必须在原事务撤回预留，不能让重放永久消耗名额。
+				return releaseQuota(txCtx, conn, tenant, o.state.quotas)
+			}
+			return nil
 		}
 		if count != 1 {
 			return ErrSchema
@@ -245,13 +268,24 @@ func reject(ctx context.Context, cause error) error {
 // - action：同步SQL及所有行关闭责任。
 // 返回：原失败保留为安全默认摘要；提交未知绝不转为接纳成功或自动重跑。
 func (s *appendState) run(ctx context.Context, mandatory bool, action func(context.Context, natx.DBTX) error) (err error) {
+	return s.runObserved(ctx, mandatory, action, s.observe)
+}
+
+// runObserved 业务作用：共用固定来源与真实操作额度，为追加和账本维护保留独立的最终诊断。
+// 参数说明：
+// - ctx：原预算或同源事务context。
+// - mandatory：是否禁止事务外回退。
+// - action：同步SQL动作及实际关闭责任。
+// - observe：固定来源的结果观察，不得提前归还额度。
+// 返回：原事务裁决及安全错误链；真实SQL、回滚、Close和日志结束前不释放操作责任。
+func (s *appendState) runObserved(ctx context.Context, mandatory bool, action func(context.Context, natx.DBTX) error, observe func(error)) (err error) {
 	err = ErrBackend
 	accepted := false
 	defer func() {
 		if accepted {
 			defer s.active.Add(-1)
 		}
-		s.observe(err)
+		observe(err)
 	}()
 	if ctx == nil {
 		return ErrInvalid

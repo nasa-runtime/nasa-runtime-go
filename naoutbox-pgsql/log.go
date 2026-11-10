@@ -75,6 +75,12 @@ func (e appendFailure) GoString() string {
 // - err：保留原错误链的追加结果。
 // 返回：容量有限WARN，失败有限ERROR，后续成功INFO恢复且正常DEBUG；不输出SQL、身份、正文或原错误。
 func (s *appendState) observe(err error) {
+	if errors.Is(err, ErrQuotaExceeded) {
+		if event := s.quotaRejectGate.Failure(); event.Emit {
+			outboxLogger.Warn("PostgreSQL tenant quota reservation declined", "operation", "quota_reservation_reject", "suppressed", event.Suppressed)
+		}
+		return
+	}
 	if err == nil {
 		for i := range s.faults {
 			if event := s.faults[i].Recovery(); event.Emit {

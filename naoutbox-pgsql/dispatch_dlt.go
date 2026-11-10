@@ -12,6 +12,9 @@ const recordFailedDispatch = `UPDATE public.outbox_event SET attempts=$1,dead=$2
 
 const readFailedDispatch = `SELECT attempts FROM public.outbox_event
  WHERE id=$1 AND event_id=$2 AND channel=$3 AND NOT dispatched AND NOT dead FOR UPDATE`
+const readFailedQuotaDispatch = `SELECT attempts FROM public.outbox_event
+ WHERE id=$1 AND event_id=$2 AND channel=$3 AND NOT dispatched AND NOT dead AND tenant=$4 FOR UPDATE`
+const recordFailedQuotaDispatch = recordFailedDispatch + ` AND tenant=$7`
 
 // recordFailure 业务作用：在同一原owner行锁事务中复验首失败行，原子累计确定性预算并按阈值记录死信时刻。
 // 参数说明：
@@ -34,7 +37,21 @@ func (s *dispatchState) recordFailure(ctx context.Context, claim dispatchClaim, 
 			return err
 		}
 		var previous int64
-		if err := conn.QueryRowContext(txCtx, readFailedDispatch, row.id, row.event.EventID, channel).Scan(&previous); err != nil {
+		read := readFailedDispatch
+		readArgs := []any{
+			row.id,
+			row.event.EventID,
+			channel,
+		}
+		if s.quotas != nil && len(s.quotas.keys) != 0 {
+			// 先持有原租户账本锁再锁事件，避免对账读集合与失败计数在两个不同锁顺序下分离。
+			if err := lockQuota(txCtx, conn, row.event.Tenant, s.quotas); err != nil {
+				return err
+			}
+			read = readFailedQuotaDispatch
+			readArgs = append(readArgs, row.event.Tenant)
+		}
+		if err := conn.QueryRowContext(txCtx, read, readArgs...).Scan(&previous); err != nil {
 			return err
 		}
 		if previous < 0 || previous >= 2147483647 {
@@ -44,7 +61,20 @@ func (s *dispatchState) recordFailure(ctx context.Context, claim dispatchClaim, 
 		current = previous + 1
 		dead = current >= int64(maxAttempts)
 		// 计数与dead_at_ms同语句更新，精确身份、状态与旧计数守卫不能被结果回执代替。
-		result, err := conn.ExecContext(txCtx, recordFailedDispatch, current, dead, row.id, row.event.EventID, previous, channel)
+		statement := recordFailedDispatch
+		args := []any{
+			current,
+			dead,
+			row.id,
+			row.event.EventID,
+			previous,
+			channel,
+		}
+		if s.quotas != nil && len(s.quotas.keys) != 0 {
+			statement = recordFailedQuotaDispatch
+			args = append(args, row.event.Tenant)
+		}
+		result, err := conn.ExecContext(txCtx, statement, args...)
 		if err != nil {
 			return err
 		}
@@ -54,6 +84,10 @@ func (s *dispatchState) recordFailure(ctx context.Context, claim dispatchClaim, 
 		}
 		if count != 1 {
 			return ErrDispatchAck
+		}
+		if dead {
+			// 死信离流与名额释放同事务提交；欠账时整笔失败计数和dead状态一同回滚。
+			return releaseQuota(txCtx, conn, row.event.Tenant, s.quotas)
 		}
 		return nil
 	})

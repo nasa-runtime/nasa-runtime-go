@@ -20,19 +20,21 @@ const pollDispatch = `SELECT id,
 
 const markDispatched = `UPDATE public.outbox_event SET dispatched=TRUE,dispatched_at_ms=FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT
  WHERE id=$1 AND event_id=$2 AND channel=$3 AND NOT dispatched AND NOT dead`
+const markQuotaDispatched = markDispatched + ` AND tenant=$4`
 
 type dispatchRow struct {
 	id    int64
 	event naoutbox_core.OutboxEvent
 }
 
-// validateDispatchMode 业务作用：每轮接流前复验原协议的无配额事实，未分片协议另拒绝lane记录。
+// validateDispatchMode 业务作用：每轮接流前复验原冻结记账集合与初始化，未分片协议另拒绝lane记录。
 // 参数说明：
 // - ctx：原控制事务预算。
 // - conn：本次固定来源事务连接。
 // - lane：已由冻结声明选择的独立lane协议。
-// 返回：当前协议兼容且没有配额账本行时nil，任何不兼容事实拒绝，不改写记录。
-func validateDispatchMode(ctx context.Context, conn natx.DBTX, lane bool) error {
+// - quotas：原冻结配额策略，nil或空声明不参与记账。
+// 返回：当前协议及初始化兼容时nil，空声明拒绝已有账本；不更改记录。
+func validateDispatchMode(ctx context.Context, conn natx.DBTX, lane bool, quotas *tenantQuotaPolicy) error {
 	var incompatible bool
 	if !lane {
 		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.outbox_event WHERE channel<>'global' LIMIT 1)`).Scan(&incompatible); err != nil {
@@ -43,6 +45,13 @@ func validateDispatchMode(ctx context.Context, conn natx.DBTX, lane bool) error 
 			return ErrMode
 		}
 	}
+	if quotas != nil && len(quotas.keys) != 0 {
+		rows, err := conn.QueryContext(ctx, readQuotaRows)
+		if err != nil {
+			return err
+		}
+		return closeRows(rows, validateQuotaRows(rows, quotas, true))
+	}
 	var quota sql.NullString
 	if err := conn.QueryRowContext(ctx, `SELECT to_regclass('public.outbox_tenant_quota')::TEXT`).Scan(&quota); err != nil {
 		return err
@@ -52,7 +61,7 @@ func validateDispatchMode(ctx context.Context, conn natx.DBTX, lane bool) error 
 			return err
 		}
 		if incompatible {
-			// 当前结果写不释放租户配额，发现账本先拒绝，避免已投递状态与在飞名额分离。
+			// 空声明不释放租户名额，发现账本必须先拒绝，避免离流事实和在飞额度分离。
 			return ErrMode
 		}
 	}
@@ -179,7 +188,21 @@ func (s *dispatchState) acknowledge(ctx context.Context, claim dispatchClaim, ro
 			return err
 		}
 		for _, row := range rows {
-			result, err := conn.ExecContext(txCtx, markDispatched, row.id, row.event.EventID, channel)
+			statement := markDispatched
+			args := []any{
+				row.id,
+				row.event.EventID,
+				channel,
+			}
+			if s.quotas != nil && len(s.quotas.keys) != 0 {
+				// 账本锁先于事件变更，与对账共享锁顺序；后续任一事件失败会回滚整个前缀及全部名额。
+				if err := releaseQuota(txCtx, conn, row.event.Tenant, s.quotas); err != nil {
+					return err
+				}
+				statement = markQuotaDispatched
+				args = append(args, row.event.Tenant)
+			}
+			result, err := conn.ExecContext(txCtx, statement, args...)
 			if err != nil {
 				return err
 			}

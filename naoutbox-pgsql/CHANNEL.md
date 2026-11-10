@@ -33,7 +33,7 @@ outbox, err := naoutbox_pgsql.NewPostgreSQLOutbox(ctx, config)
 
 INSERT显式绑定原策略解析的channel。目标event_id重复时，在同一事务FOR UPDATE核对完整不可变内容及该channel；其它合法通道返回ErrConflict，非法持久名称返回ErrCorrupt。同内容同通道重放可成功，包括已经派发的事件，不产生新的本地提交提示。不能用重复核验成功推断原业务SQL可以再次执行，也不能按当前声明搬移旧行。
 
-当前为无配额写入，任何public.outbox_tenant_quota账本行均拒绝，包括零计数。受信租户归因与通道路由不授予配额资格。
+空配额声明拒绝任何public.outbox_tenant_quota账本行，包括零计数。显式安装并初始化可启用[租户在飞配额](QUOTA.md)，覆盖global及独立lane；受信归因和路由本身不授予记账资格。
 
 ## 消费与提示
 

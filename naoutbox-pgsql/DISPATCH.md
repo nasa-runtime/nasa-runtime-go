@@ -2,7 +2,7 @@
 
 `PostgreSQLDispatcher.DispatchBatch`通过共享owner表的数据库租约和递增fencing token协调global单轮投递。候选按当前可见待投行的id升序，发布在数据库事务外进行，成功前缀在复验原owner的同一短事务中原子确认。事件跨重投保留原event_id，下游必须持久幂等。
 
-当前提供global及独立lane的无配额有界单轮，均可显式启用确定性失败预算。不创建后台调度、续租或发布任务，不提供保留清理或自动轮询。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
+当前提供global及独立lane的有界单轮，均可显式启用确定性失败预算及[租户在飞配额](QUOTA.md)。不创建后台调度、续租或发布任务，不提供保留清理或自动轮询。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
 
 准备dispatcher会在尚未安装路由时冻结空声明。进程已经[安装非global路由](CHANNEL.md)时，此global入口在SQL前返回ErrMode；dispatch-global与dispatch-lane使用不同owner_role，不能同时领取同一事件。只显式映射global的声明仍可使用本入口。
 
@@ -69,7 +69,7 @@ claim、续租、复验与释放均绑定原角色、lane、owner及token。clai
 
 每条发布使用原总预算内最多25秒的子context，期限到达仍等待真实Publisher和defer退出，迟到接纳保留Report并停止新后缀。原SQL Source的在途数只覆盖短事务，外部发布期间可以为0，不能替代执行器InFlight。受管应用应把精确dispatcher业务接口登记为资源，并在完整Handle.Use内同步调用，或用完整受监督任务覆盖轮次及最终日志；保护入口后必须等待这些真实责任，再关闭池和日志。
 
-停止来源后，迟到Publisher的接纳不能授予新的确认事务：报告可保留Published而Acknowledged为0，持久行仍待投并由后续owner幂等收敛。关闭观察超时不提前归还完整资源借用。每轮检查无配额账本，任何账本行均拒绝；日志只输出固定类别和数量，不包含lane、owner、token或事件材料。
+停止来源后，迟到Publisher的接纳不能授予新的确认事务：报告可保留Published而Acknowledged为0，持久行仍待投并由后续owner幂等收敛。关闭观察超时不提前归还完整资源借用。每轮核对冻结配额策略：空声明拒绝任何账本，非空声明要求全部受限租户已初始化，成功前缀与所需名额释放同事务提交；日志只输出固定类别和数量，不包含lane、owner、token或事件材料。
 
 ## 显式确定性死信预算
 
@@ -83,7 +83,7 @@ PostgreSQLDispatcher与PostgreSQLLaneDispatcher均提供`DispatchBatchWithDLT(ct
 
 失败记账COMMIT被拒绝时，FailedAttempts为0、DeadLettered为false，持久计数与时刻全部回滚；此前另一个事务中已确认的成功前缀仍保留。COMMIT未知时两个字段也保持零值，但数据库可能已完成计数与死信转换，原CommitUnknown证据继续保留，不自动重试本轮。确认后的释放租约或诊断失败不能撤回已知死信事实。进入死信不改写Report.FirstError，不增加Published或伪装下游已接纳。
 
-该入口不删除事件，不支持死信回放、人工审批、归档、配额释放或保留清理；不得直接重置dead、attempts、dead_at_ms模拟业务回放。死信事务先提交再输出WARN，诊断、释放及实际轮次退出前继续保留轮次资格；异常观察不提前释放原租约。后续普通投递会跳过持久dead行。
+该入口按冻结声明在死信离流时同事务释放名额，不删除事件，不支持死信回放、人工审批、归档或保留清理；不得直接重置dead、attempts、dead_at_ms模拟业务回放。死信事务先提交再输出WARN，诊断、释放及实际轮次退出前继续保留轮次资格；异常观察不提前释放原租约。后续普通投递会跳过持久dead行。
 
 ## 结果、预算与关闭
 
@@ -101,6 +101,6 @@ MaxBatch为1至1024，limit须在此范围；MaxPayloadBytes为0至1MiB，MaxBat
 
 Source.StopAdmission会拒绝该轮随后需要新进入的续租、确认或释放短事务；已接纳但未确认的事件保留重投，不能伪造数据库确认。来源短事务排干也不等于外部Publisher已经退出，完整任务或dispatcher资源的实际借用仍须保持依赖。旧绑定或旧资源退役后不能转向同名新应用。
 
-准备及每轮claim前检查会拒绝已有非global通道事实或任何租户配额账本行。全部共享参与者须接流前统一冻结global、无配额模式，运行中不能单方面改动路由、配额、表、触发器、编码、owner或事件状态；事实检查无法发现尚未落库的其它进程配置。宿主维护表规模、索引、备份和保留期，不能删除待投责任缓解空间压力。
+未分片入口准备及每轮claim前检查拒绝已有非global通道事实；空配额声明拒绝任何账本，非空声明要求全部受限租户已初始化。全部共享参与者须接流前统一冻结路由与配额模式，运行中不能单方面改动路由、配额、表、触发器、编码、owner或事件状态；事实检查无法发现尚未落库的其它进程配置。宿主维护表规模、索引、备份和保留期，不能删除待投责任缓解空间压力。
 
 诊断通过nalog固定有界门禁记录失败、竞争、本地忙、执行前取消与恢复，不输出SQL、owner、token、事件、租户、正文或原错误。ErrDispatchBackend默认摘要安全，原证据仅供授权宿主显式检查。

@@ -49,6 +49,7 @@ type dispatchState struct {
 	identity     natx.SourceIdentity
 	channel      string
 	routing      *channelPolicy
+	quotas       *tenantQuotaPolicy
 	batchLimit   int
 	byteLimit    int64
 	payloadLimit int
@@ -68,7 +69,7 @@ type dispatchPublisher struct {
 // 参数说明：
 // - ctx：原准备期限，不接受业务事务context。
 // - config：原生pq、pgx或固定受管事务绑定，批次1至1024、字节1至256MiB、正文0至1MiB。
-// 返回：global无配额的单轮dispatcher；配置、schema或模式不符拒绝，不执行DDL或取得池关闭权。
+// 返回：global单轮dispatcher；配置、schema、初始化或模式不符拒绝，不执行DDL或取得池关闭权。
 func NewPostgreSQLDispatcher(ctx context.Context, config DispatcherConfig) (*PostgreSQLDispatcher, error) {
 	return newPostgreSQLDispatcher(ctx, config, "")
 }
@@ -102,17 +103,22 @@ func newPostgreSQLDispatcher(ctx context.Context, config DispatcherConfig, chann
 		observeConfiguration(false)
 		return nil, ErrMode
 	}
+	quotas, err := frozenTenantQuotas(ctx)
+	if err != nil {
+		return nil, err
+	}
 	d := &PostgreSQLDispatcher{state: &dispatchState{
 		source:       config.Source,
 		identity:     identity,
 		channel:      channel,
 		routing:      routing,
+		quotas:       quotas,
 		batchLimit:   config.MaxBatch,
 		byteLimit:    config.MaxBatchBytes,
 		payloadLimit: config.MaxPayloadBytes,
 	}}
 	if err := d.state.run(ctx, func(txCtx context.Context, conn natx.DBTX) error {
-		if err := validateSchemaWithRouting(txCtx, conn, routing); err != nil {
+		if err := validateSchemaWithPolicies(txCtx, conn, routing, quotas, true); err != nil {
 			return err
 		}
 		return validateOwnerSchema(txCtx, conn)

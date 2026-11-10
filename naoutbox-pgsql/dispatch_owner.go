@@ -98,7 +98,7 @@ func (s *dispatchState) claim(ctx context.Context) (dispatchClaim, error) {
 	}
 	role, lane := dispatchAuthority(s.channel)
 	err := s.run(ctx, func(txCtx context.Context, conn natx.DBTX) error {
-		if err := validateDispatchMode(txCtx, conn, s.channel != ""); err != nil {
+		if err := validateDispatchMode(txCtx, conn, s.channel != "", s.quotas); err != nil {
 			return err
 		}
 		err := conn.QueryRowContext(txCtx, claimDispatchOwner, claim.id, role, lane).Scan(&claim.token)

@@ -51,22 +51,15 @@ func closeRows(rows *sql.Rows, cause error) error {
 	return errors.Join(cause, rows.Close())
 }
 
-// validateSchema 业务作用：只读核对public永久表、精确身份与目标唯一约束，拒绝不可证明的共享写入模式。
+// validateSchemaWithPolicies 业务作用：在原事务核对共享永久事件表、精确路由与配额初始化，拒绝不可证明的记账模式。
 // 参数说明：
-// - ctx：原准备预算。
-// - conn：固定来源的当前事务连接。
-// 返回：UTF8、表、列、约束及global无配额事实符合时nil；不审计完整CHECK、DEFAULT或触发器，不修改既有状态。
-func validateSchema(ctx context.Context, conn natx.DBTX) error {
-	return validateSchemaWithRouting(ctx, conn, nil)
-}
-
-// validateSchemaWithRouting 业务作用：共用永久表和身份约束核对，按原冻结路由拒绝冲突的历史通道与配额账本。
-// 参数说明：
-// - ctx：原准备预算，覆盖所有查询及实际流关闭。
-// - conn：固定来源的同一事务连接。
-// - routing：冻结策略，nil或未启用lane时按global合同核对。
-// 返回：结构与持久模式一致时nil；不DDL、不改路由或移动已有事件。
-func validateSchemaWithRouting(ctx context.Context, conn natx.DBTX, routing *channelPolicy) error {
+// - ctx：原准备预算，覆盖全部查询和实际关闭。
+// - conn：固定来源的原事务连接。
+// - routing：原冻结路由，nil保留global合同。
+// - quotas：原冻结配额声明，nil或空声明不参与记账。
+// - ready：接流要求全部受限租户初始化，维护入口允许缺行。
+// 返回：结构、身份、路由及记账模式成立时nil；不DDL或审计全部CHECK、DEFAULT及触发器。
+func validateSchemaWithPolicies(ctx context.Context, conn natx.DBTX, routing *channelPolicy, quotas *tenantQuotaPolicy, ready bool) error {
 	for _, query := range []string{
 		"SHOW server_encoding",
 		"SHOW client_encoding",
@@ -259,6 +252,9 @@ func validateSchemaWithRouting(ctx context.Context, conn natx.DBTX, routing *cha
 			return ErrMode
 		}
 	}
+	if quotas != nil && len(quotas.keys) != 0 {
+		return validateQuotaSchema(ctx, conn, quotas, ready)
+	}
 	var quota sql.NullString
 	if err := conn.QueryRowContext(ctx, `SELECT to_regclass('public.outbox_tenant_quota')::TEXT`).Scan(&quota); err != nil {
 		return err
@@ -267,7 +263,7 @@ func validateSchemaWithRouting(ctx context.Context, conn natx.DBTX, routing *cha
 		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.outbox_tenant_quota LIMIT 1)`).Scan(&incompatible); err != nil {
 			return err
 		}
-		// 本写侧不预留或释放租户配额；已有账本时不能省略共同记账责任。
+		// 空声明不参与预留和释放，发现已有账本必须拒绝，防止绕过共同额度。
 		if incompatible {
 			return ErrMode
 		}

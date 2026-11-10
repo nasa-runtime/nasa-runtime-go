@@ -58,22 +58,15 @@ func closeRows(rows *sql.Rows, cause error) error {
 	return errors.Join(cause, rows.Close())
 }
 
-// validateSchema 业务作用：只读验证追加所需的原子引擎、字段和唯一身份，不猜测共享配额或分片模式。
+// validateSchemaWithPolicies 业务作用：在原事务中核对路由、记账结构和接流资格，不隐式改变历史事实。
 // 参数说明：
 // - ctx：原准备预算。
 // - conn：固定来源事务连接。
-// 返回：字段、目标完整唯一索引和global无配额事实满足时nil；任何偏差拒绝，不改变既有记录。
-func validateSchema(ctx context.Context, conn natx.DBTX) error {
-	return validateSchemaWithRouting(ctx, conn, nil)
-}
-
-// validateSchemaWithRouting 业务作用：在同一原连接核对追加结构及冻结路由，不允许已有事件被新声明静默重分片。
-// 参数说明：
-// - ctx：原启动检查预算，不按查询续期。
-// - conn：原同源事务连接。
-// - routing：固定写侧策略；nil表示global投递者原有合同。
-// 返回：全部结构、路由及无配额事实成立时nil；冲突拒绝，不更改表或现有事件。
-func validateSchemaWithRouting(ctx context.Context, conn natx.DBTX, routing *channelPolicy) error {
+// - routing：冻结通道路由，nil保留未分片合同。
+// - quotas：冻结配额声明，nil或空声明不执行记账。
+// - ready：是否要求全部受限租户已完成初始化；维护入口允许尚未初始化。
+// 返回：完整结构及持久模式一致时nil；任何冲突均在开放写入或发布前拒绝。
+func validateSchemaWithPolicies(ctx context.Context, conn natx.DBTX, routing *channelPolicy, quotas *tenantQuotaPolicy, ready bool) error {
 	var clientCharset, connectionCharset, resultCharset string
 	if err := conn.QueryRowContext(ctx, `SELECT @@character_set_client,@@character_set_connection,@@character_set_results`).Scan(&clientCharset, &connectionCharset, &resultCharset); err != nil {
 		return err
@@ -259,6 +252,9 @@ func validateSchemaWithRouting(ctx context.Context, conn natx.DBTX, routing *cha
 			return ErrMode
 		}
 	}
+	if quotas != nil && len(quotas.keys) != 0 {
+		return validateQuotaSchema(ctx, conn, quotas, ready)
+	}
 	var quotaTables int
 	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='outbox_tenant_quota'`).Scan(&quotaTables); err != nil {
 		return err
@@ -267,7 +263,7 @@ func validateSchemaWithRouting(ctx context.Context, conn natx.DBTX, routing *cha
 		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outbox_tenant_quota LIMIT 1)`).Scan(&incompatible); err != nil {
 			return err
 		}
-		// 本写侧没有配额预留和释放，已有账本意味着不能证明省略记账仍然安全。
+		// 未启用记账时不能容忍已有账本，避免无配额参与者绕过共享额度。
 		if incompatible {
 			return ErrMode
 		}

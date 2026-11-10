@@ -2,7 +2,7 @@
 
 通过固定`natx.Source`将稳定Outbox事件与业务SQL写入同一个MySQL事务。`AppendTransactional`要求已有活跃同源事务，缺失时明确拒绝；普通`Append`在事务外使用独立REQUIRED提交。提交结果未知时保留原证据，不自动重跑或冒充成功。
 
-当前提供无租户配额的持久追加、[冻结lane路由](CHANNEL.md)、global及独立lane的[有界保序投递](DISPATCH.md)，以及可选的[本地提交唤醒](#本地提交唤醒)。MySQLDispatcher使用未分片唯一会话锁，MySQLLaneDispatcher使用固定单lane锁，均只确认下游已接纳的精确成功前缀。两个入口都可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该事件不再阻塞同通道后续事件的业务取舍，瞬态和未知结果不计预算。宿主负责调度和任务监督。没有配额账本或retention，共享表的全部参与者必须采用一致模式。
+当前提供持久追加、[租户在飞配额](QUOTA.md)、[冻结lane路由](CHANNEL.md)、global及独立lane的[有界保序投递](DISPATCH.md)，以及可选的[本地提交唤醒](#本地提交唤醒)。MySQLDispatcher使用未分片唯一会话锁，MySQLLaneDispatcher使用固定单lane锁，均只确认下游已接纳的精确成功前缀。两个入口都可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该事件不再阻塞同通道后续事件的业务取舍，瞬态和未知结果不计预算。宿主负责调度和任务监督。预留与事件同事务，投递及死信离流原子释放名额；没有retention，共享表的全部参与者必须采用一致模式。
 
 ## 接入与事务
 
@@ -39,7 +39,7 @@ return source.Run(ctx, func(txCtx context.Context) error {
 
 事件字段沿用[Outbox核心合同](../naoutbox-core/README.md)。MySQL的event_id限于36字节规范小写UUID，不转换大小写，不接受短ID或核心允许的其它长身份。相同事件跨重投使用原EventID，不能每次创建新UUID；聚合身份不能代替事件唯一身份。
 
-Append和AppendTransactional固定system租户，忽略event.Tenant。AppendTransactionalWithContext只采用宿主已经认证的OutboxWriteContext，不从payload、aggregate_id或自报header推导身份；零上下文拒绝。本入口保存归因，不执行配额预留。
+Append和AppendTransactional固定system租户，忽略event.Tenant。AppendTransactionalWithContext只采用宿主已经认证的OutboxWriteContext，不从payload、aggregate_id或自报header推导身份；零上下文拒绝。已安装非空租户配额时，受限租户在事件同事务预留名额，包括兼容入口固定的system，详见[配额与初始化](QUOTA.md)。
 
 AggregateType/EventType最多128字节，AggregateID最多190字节，Tenant最多256字节且不含控制字符；UTF-8身份不trim或归一化。可选Traceparent最多64字节，原样传播；不验证W3C语法。正文允许任意字节，MaxPayloadBytes为0至1MiB；空正文保存非NULL空字节，nil trace保存NULL。调用尚未返回时不得并发修改事件正文或trace指针。
 
@@ -51,9 +51,9 @@ AggregateType/EventType最多128字节，AggregateID最多190字节，Tenant最�
 
 INSERT按冻结声明写入channel，默认global；同时显式写入dispatched=0、attempts=0、dead=0、空终态时刻及数据库CURRENT_TIMESTAMP创建时刻，不依赖这些字段的默认值。CHAR(36)身份只接受规范小写UUID，避免宽松字符排序把不同格式静默合并。路由解析及启动模式核对使用精确字节；其它字符列的保存与后续比较合同仍须由共享系统统一，不能把本写侧检查当作配额保证。
 
-默认global模式的启动检查拒绝任何非global通道记录。显式lane模式核对现有记录与完整冻结声明，拒绝历史通道冲突，包括已经投递或进入死信的行，详见[路由准备与持久事实](CHANNEL.md)。所有模式均拒绝outbox_tenant_quota表中的任何账本行，包括零计数行。检查无法发现其它进程尚未写入事实的路由或配额配置；参与者必须在开放写入前统一模式，运行期间不能单方面变更。开启受信租户归因不表示启用了配额。没有模式一致性约束的混合部署不能使用本写侧省略账本。
+默认global模式的启动检查拒绝任何非global通道记录。显式lane模式核对现有记录与完整冻结声明，拒绝历史通道冲突，包括已经投递或进入死信的行，详见[路由准备与持久事实](CHANNEL.md)。默认空配额声明拒绝outbox_tenant_quota表中的任何账本行，包括零计数行；非空声明要求精确租户结构与全部受限租户已初始化。检查无法发现其它进程尚未写入事实的路由或配额配置；参与者必须在开放写入前统一模式，运行期间不能单方面变更。开启受信租户归因不表示启用了配额。没有模式一致性约束的混合部署不能使用本写侧省略账本。
 
-追加store不删除事件或更改派发状态，独立MySQLDispatcher只确认本轮成功前缀；均不承诺持久记录数配额、自动清理或磁盘上限。宿主维护表规模、备份、权限及保留期；不能删除待投事件来缓解容量，也不能把删除记录当作重复业务安全证明。
+追加store不删除事件或更改派发状态，独立MySQLDispatcher只确认本轮成功前缀；租户配额只限制在飞集合，不承诺历史记录总数、自动清理或磁盘上限。宿主维护表规模、备份、权限及保留期；不能删除待投事件来缓解容量，也不能把删除记录当作重复业务安全证明。
 
 ## 持久积压观测
 

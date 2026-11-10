@@ -31,7 +31,7 @@ outbox, err := naoutbox_mysql.NewMySQLOutbox(ctx, config)
 
 历史冲突返回ErrMode，不自动迁移。改变声明需要独立的业务迁移方案与全部共享参与者协调，不能通过删除待投记录或重新解释终态行绕过。构造检查无法检测其它进程尚未写入的错误配置；全部语言、进程与Source仍须采用相同声明和协议。
 
-当前为无配额写入，任何outbox_tenant_quota账本行均拒绝，包括零计数。受信租户归因与通道路由不授予配额资格。
+空配额声明拒绝任何outbox_tenant_quota账本行，包括零计数。显式非空声明与初始化可启用[租户在飞配额](QUOTA.md)，覆盖global及独立lane；受信租户归因与通道路由本身不授予配额资格。
 
 ## 消费与提示
 

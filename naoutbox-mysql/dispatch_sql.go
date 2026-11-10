@@ -28,12 +28,13 @@ type dispatchPublisher struct {
 	channel    string
 }
 
-// validateDispatchSessionMode 业务作用：发布前复验原连接字符集、自动提交与无配额模式，未分片入口另拒绝lane事实。
+// validateDispatchSessionMode 业务作用：发布前复验原连接字符集、自动提交与完整配额初始化，未分片入口另拒绝lane事实。
 // 参数说明：
 // - session：本轮唯一原生会话。
 // - lane：已由冻结声明选择的独立lane协议。
+// - quotas：原冻结配额策略；空值沿用无配额合同。
 // 返回：连接与模式兼容时nil；不修改配置或账本，失败不开放发布。
-func validateDispatchSessionMode(session *natx.Session, lane bool) error {
+func validateDispatchSessionMode(session *natx.Session, lane bool, quotas *tenantQuotaPolicy) error {
 	var client, connection, results string
 	var autocommit int
 	if err := session.Scan(`SELECT @@character_set_client,@@character_set_connection,@@character_set_results,@@autocommit`, nil, &client, &connection, &results, &autocommit); err != nil {
@@ -52,6 +53,11 @@ func validateDispatchSessionMode(session *natx.Session, lane bool) error {
 			return ErrMode
 		}
 	}
+	if quotas != nil && len(quotas.keys) != 0 {
+		return session.Query(readQuotaRows, nil, func(rows *sql.Rows) error {
+			return validateQuotaRows(rows, quotas, true)
+		})
+	}
 	var quotaTables int
 	if err := session.Scan(`SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='outbox_tenant_quota'`, nil, &quotaTables); err != nil {
 		return err
@@ -61,7 +67,7 @@ func validateDispatchSessionMode(session *natx.Session, lane bool) error {
 			return err
 		}
 		if incompatible {
-			// 当前确认不释放配额，发现账本即拒绝，不能让已投递事实和在飞账本分离。
+			// 未启用记账的确认路径不释放额度，发现账本必须拒绝，避免离流事实和名额分离。
 			return ErrMode
 		}
 	}
@@ -105,7 +111,11 @@ func (s *dispatchState) poll(session *natx.Session, limit int) ([]dispatchRow, e
 	}
 	if s.channel != "" {
 		statement = pollChannelDispatch
-		args = []any{s.payloadLimit, s.channel, limit}
+		args = []any{
+			s.payloadLimit,
+			s.channel,
+			limit,
+		}
 	}
 	err := session.Query(statement, args, func(rows *sql.Rows) error {
 		for rows.Next() {

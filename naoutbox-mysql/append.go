@@ -1,5 +1,5 @@
 // Package naoutbox_mysql 提供同事务Outbox持久追加、有界保序投递与显式确定性死信预算。
-// 写侧可显式安装冻结lane路由，投递侧支持未分片或独立lane的无配额模式；可接入本地提交唤醒，不提供后台调度或保留清理。
+// 写侧可显式安装冻结lane路由和租户配额，投递与死信离流原子释放名额；可接入本地提交唤醒，不提供后台调度或保留清理。
 package naoutbox_mysql
 
 import (
@@ -53,19 +53,22 @@ type MySQLOutbox struct {
 }
 
 type appendState struct {
-	source         TransactionSource
-	identity       natx.SourceIdentity
-	limit          int
-	payloadLimit   int
-	active         atomic.Int64
-	faults         [3]nalog.EventGate
-	backlogFaults  [3]nalog.EventGate
-	wakeup         *naoutbox_core.CommitWakeup
-	channelWakeups map[string]*channelWakeup
-	routing        *channelPolicy
+	source          TransactionSource
+	identity        natx.SourceIdentity
+	limit           int
+	payloadLimit    int
+	active          atomic.Int64
+	faults          [3]nalog.EventGate
+	backlogFaults   [3]nalog.EventGate
+	wakeup          *naoutbox_core.CommitWakeup
+	channelWakeups  map[string]*channelWakeup
+	routing         *channelPolicy
+	quotas          *tenantQuotaPolicy
+	quotaFaults     [3]nalog.EventGate
+	quotaRejectGate nalog.EventGate
 }
 
-// NewMySQLOutbox 业务作用：冻结来源、进程路由和正文额度，在接流前只读核对持久路由及无配额账本合同。
+// NewMySQLOutbox 业务作用：冻结来源、路由、租户配额和正文额度，在接流前只读核对持久合同及初始化证据。
 // 参数说明：
 // - ctx：原启动检查预算。
 // - config：命名natx来源或受管SQL绑定、并行1至1024、正文0至1MiB及可选同代际global和有限lane提示。
@@ -95,6 +98,10 @@ func NewMySQLOutbox(ctx context.Context, config Config) (*MySQLOutbox, error) {
 		observeConfiguration(false)
 		return nil, err
 	}
+	quotas, err := frozenTenantQuotas(ctx)
+	if err != nil {
+		return nil, err
+	}
 	outbox := &MySQLOutbox{state: &appendState{
 		source:         config.Source,
 		identity:       identity,
@@ -103,19 +110,20 @@ func NewMySQLOutbox(ctx context.Context, config Config) (*MySQLOutbox, error) {
 		wakeup:         wakeup,
 		channelWakeups: channelWakeups,
 		routing:        routing,
+		quotas:         quotas,
 	}}
 	if err := outbox.state.run(ctx, false, func(txCtx context.Context, conn natx.DBTX) error {
-		return validateSchemaWithRouting(txCtx, conn, routing)
+		return validateSchemaWithPolicies(txCtx, conn, routing, quotas, true)
 	}); err != nil {
 		return nil, err
 	}
 	observeConfiguration(true)
 	outboxLogger.Info("MySQL outbox append prepared", "operation", "prepared", "max_operations", config.MaxOperations, "max_payload_bytes", config.MaxPayloadBytes, "lane_mode", routing.laneMode, "routes", len(routing.keys), "channel_wakeups", len(channelWakeups))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if wakeup != nil || len(channelWakeups) != 0 {
 		// 准备期间停止的提示来源不能作为新store的可用配置交付；不接管或替换其所有者。
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		if wakeup != nil && wakeup.Snapshot().Stopped || channelWakeupsStopped(channelWakeups) {
 			observeConfiguration(false)
 			return nil, ErrInvalid
@@ -162,7 +170,7 @@ func (o *MySQLOutbox) AppendTransactional(ctx context.Context, event naoutbox_co
 // AppendTransactionalWithContext 业务作用：在同业务事务持久保存受信租户归因，不接受正文或事件自报身份。
 // 参数说明：
 // - ctx：原活跃同源事务context。
-// - writeContext：宿主已认证的固定租户；本实现不承担租户配额记账。
+// - writeContext：宿主已认证的固定租户；命中冻结上限时与事件在同一事务预留名额。
 // - event：原稳定事件及正文。
 // 返回：本事务内追加完成时nil；零上下文、参数、容量及SQL错误使已有事务rollback-only。
 func (o *MySQLOutbox) AppendTransactionalWithContext(ctx context.Context, writeContext naoutbox_core.OutboxWriteContext, event naoutbox_core.OutboxEvent) error {
@@ -190,6 +198,10 @@ func (o *MySQLOutbox) append(ctx context.Context, event naoutbox_core.OutboxEven
 		}
 		channel, err := o.state.routing.routes.Resolve(event.AggregateType)
 		if err != nil {
+			return err
+		}
+		// 预留与INSERT必须共用原事务；随后任何SQL、通知登记或提交失败都会一同撤销名额。
+		if err := o.state.reserveQuota(txCtx, conn, tenant); err != nil {
 			return err
 		}
 		var trace any
@@ -260,13 +272,24 @@ func reject(ctx context.Context, cause error) error {
 // - action：同步SQL及所有行关闭责任。
 // 返回：原失败保留为安全默认摘要；提交未知绝不转为接纳成功或自动重跑。
 func (s *appendState) run(ctx context.Context, mandatory bool, action func(context.Context, natx.DBTX) error) (err error) {
+	return s.runObserved(ctx, mandatory, action, s.observe)
+}
+
+// runObserved 业务作用：共用固定来源与真实操作额度，让追加和账本维护分别保留准确的最终诊断。
+// 参数说明：
+// - ctx：原预算或同源事务context。
+// - mandatory：是否禁止独立事务回退。
+// - action：同步数据库动作及实际关闭责任。
+// - observe：固定来源观察函数，不得缩短操作责任。
+// 返回：事务裁决与安全错误链；真实SQL、回滚、关闭及日志结束前不释放额度。
+func (s *appendState) runObserved(ctx context.Context, mandatory bool, action func(context.Context, natx.DBTX) error, observe func(error)) (err error) {
 	err = ErrBackend
 	accepted := false
 	defer func() {
 		if accepted {
 			defer s.active.Add(-1)
 		}
-		s.observe(err)
+		observe(err)
 	}()
 	if ctx == nil {
 		return ErrInvalid

@@ -61,6 +61,7 @@ type dispatchState struct {
 	identity     natx.SourceIdentity
 	channel      string
 	routing      *channelPolicy
+	quotas       *tenantQuotaPolicy
 	batchLimit   int
 	byteLimit    int64
 	payloadLimit int
@@ -68,7 +69,7 @@ type dispatchState struct {
 	faults       [4]nalog.EventGate
 }
 
-// NewMySQLDispatcher 业务作用：冻结同源事务与会话入口，开放投递前只读核对global无配额合同。
+// NewMySQLDispatcher 业务作用：冻结同源事务与会话入口，开放投递前核对global路由与配额初始化合同。
 // 参数说明：
 // - ctx：原准备期限，不接受业务事务context。
 // - config：同代际原生来源或分别受管的事务与会话绑定，批次1至1024、字节1至256MiB、正文0至1MiB。
@@ -106,12 +107,16 @@ func newMySQLDispatcher(ctx context.Context, config DispatcherConfig, channel st
 		observeConfiguration(false)
 		return nil, ErrMode
 	}
+	quotas, err := frozenTenantQuotas(ctx)
+	if err != nil {
+		return nil, err
+	}
 	err = config.Source.Run(ctx, func(txCtx context.Context) error {
 		conn, err := config.Source.Conn(txCtx)
 		if err != nil {
 			return err
 		}
-		return validateSchemaWithRouting(txCtx, conn, routing)
+		return validateSchemaWithPolicies(txCtx, conn, routing, quotas, true)
 	})
 	if err != nil {
 		return nil, dispatchFailure(err)
@@ -121,13 +126,14 @@ func newMySQLDispatcher(ctx context.Context, config DispatcherConfig, channel st
 		identity:     identity,
 		channel:      channel,
 		routing:      routing,
+		quotas:       quotas,
 		batchLimit:   config.MaxBatch,
 		byteLimit:    config.MaxBatchBytes,
 		payloadLimit: config.MaxPayloadBytes,
 	}}
 	// 启动时实际借用一次原会话，确认容量已启用、连接字符集和自动提交满足确认语句的持久语义。
 	if err := config.Sessions.WithSession(ctx, func(_ context.Context, session *natx.Session) error {
-		return validateDispatchSessionMode(session, channel != "")
+		return validateDispatchSessionMode(session, channel != "", quotas)
 	}); err != nil {
 		return nil, dispatchFailure(err)
 	}
@@ -218,7 +224,7 @@ func (d *MySQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_core.
 	}
 	accepted = true
 	err = s.sessions.WithSession(ctx, func(scopeCtx context.Context, session *natx.Session) error {
-		if err := validateDispatchSessionMode(session, s.channel != ""); err != nil {
+		if err := validateDispatchSessionMode(session, s.channel != "", s.quotas); err != nil {
 			return err
 		}
 		var claimed sql.NullInt64
@@ -266,28 +272,14 @@ func (d *MySQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_core.
 			if err := checkDispatchAuthorityMode(session, s.channel); err != nil {
 				return err
 			}
-			statement := markDispatched
-			args := []any{row.id, row.event.EventID}
-			if s.channel != "" {
-				statement = markChannelDispatched
-				args = append(args, s.channel, s.channel)
-			}
-			update, err := session.Exec(statement, args...)
-			if err != nil {
+			if err := s.acknowledgeDispatch(session, row); err != nil {
 				return err
-			}
-			count, err := update.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if count != 1 {
-				return ErrDispatchAck
 			}
 			result.Acknowledged++
 		}
 		if dlt && naoutbox_core.PublishClass(result.Report.FirstError) == naoutbox_core.Terminal && result.Report.Published < len(pending) {
 			// 只有发布端直接声明确定性拒绝才累计首失败；取消、网络未知与失权不能借死信放弃收敛。
-			attempts, dead, err := recordDispatchFailure(session, pending[result.Report.Published], maxAttempts, s.channel)
+			attempts, dead, err := s.recordFailure(session, pending[result.Report.Published], maxAttempts)
 			if err != nil {
 				return err
 			}

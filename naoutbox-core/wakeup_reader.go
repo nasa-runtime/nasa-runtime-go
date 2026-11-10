@@ -2,6 +2,14 @@ package naoutbox_core
 
 import "context"
 
+// DurableOutboxWakeup仅描述明确提交后的本地global提示观察，不提供跨进程消息、lane过滤或持久权威。
+type DurableOutboxWakeup interface {
+	// SubscribeCommittedAppends 业务作用：取得原持久写侧显式配置的提交提示，不通过来源名创建隐式实例。
+	// 参数说明: 无。
+	// 返回：只读提示接口；未启用时必须返回ErrWakeupUnavailable，不能以空成功伪装能力。
+	SubscribeCommittedAppends() (CommitWakeupReader, error)
+}
+
 // CommitWakeupReader只授予本地提示观察权；动态私有包装不具备发布或关闭接口。
 type CommitWakeupReader interface {
 	// SourceGeneration 业务作用：读取观察句柄绑定的原SQL来源代际。

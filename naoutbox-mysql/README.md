@@ -2,7 +2,7 @@
 
 通过固定`natx.Source`将稳定Outbox事件与业务SQL写入同一个MySQL事务。`AppendTransactional`要求已有活跃同源事务，缺失时明确拒绝；普通`Append`在事务外使用独立REQUIRED提交。提交结果未知时保留原证据，不自动重跑或冒充成功。
 
-当前提供global通道、无租户配额的持久追加及[有界保序投递](DISPATCH.md)。MySQLDispatcher在唯一会话锁下读取有序批次，只确认下游已接纳的精确成功前缀；可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该事件不再阻塞后续事件的业务取舍，瞬态和未知结果不计预算。宿主负责调度和任务监督。没有lane路由、配额账本、retention或提交通知。参与同一表的全部写入者和dispatcher必须采用相同的global、无配额合同。
+当前提供global通道、无租户配额的持久追加、[有界保序投递](DISPATCH.md)及可选的[本地提交唤醒](#本地提交唤醒)。MySQLDispatcher在唯一会话锁下读取有序批次，只确认下游已接纳的精确成功前缀；可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该事件不再阻塞后续事件的业务取舍，瞬态和未知结果不计预算。宿主负责调度和任务监督。没有lane路由、配额账本或retention。参与同一表的全部写入者和dispatcher必须采用相同的global、无配额合同。
 
 ## 接入与事务
 
@@ -31,7 +31,7 @@ return source.Run(ctx, func(txCtx context.Context) error {
 
 业务DAO必须使用同一source.Conn(txCtx)，不能在闭包内改用另一个池或autocommit。环境事务中的nil仅表示本次INSERT完成，外层仍须提交；只有最外层Run的nil才表示提交确认。普通Append事务外的独立提交不能替代业务与事件的原子双写。所有追加错误必须由业务处理；参数、容量、来源、退役和实际SQL失败会使已有环境事务rollback-only，即使错误被忽略，也不能提交其中的业务写。
 
-来源保持原Identity代际及REQUIRED语义，不按名称动态换池。运行期间不能改变连接的数据库、客户端字符集或表合同。store不拥有池、不安装全局实例，也没有独立Close或后台工作。
+来源保持原Identity代际及REQUIRED语义，不按名称动态换池。运行期间不能改变连接的数据库、客户端字符集或表合同。store不拥有池或可选提示实例、不安装全局实例，也没有独立Close或后台工作。
 
 受管应用可在依赖组件Prepare中取得`Handle[napp.SQLTransactions]`，通过`napp.BindSQLTransactions(ctx, handle)`创建SQLTransactionBinding作为Source。长期对象只保存这个绑定，不能保存一次Handle.Use中借出的原SQLTransactions。可按精确`naoutbox_core.OutboxWriter`接口登记普通追加端，消费者在Handle.Use内同步调用；强制事务入口可登记对应精确业务接口。停止顺序是保护入口、等待实际业务及资源借用、再关闭SQL来源和独占池。观察超时不能代替实际退出，旧绑定退役后不能转向同名新应用。详见[napp生命周期](../napp/README.md)。
 
@@ -72,6 +72,40 @@ EventType须为1至128字节的合法UTF-8且不含NUL，按字节精确匹配�
 参数或零值store拒绝，数据库、提交及来源错误默认使用ErrBacklogUnavailable安全摘要，原证据经errors.Is/As/Unwrap保留；异常负聚合拒绝为ErrBacklogCorrupt，不伪装为空积压。error非nil时返回的0不可作为成功指标。积压数与年龄会立即变旧，不是投递claim、配额预留或删除资格，也不能代替持久轮询、事件幂等和任务排干。
 
 读取使用固定有界诊断门禁，不按EventType创建状态，不记录合同名、SQL或原错误。查询开销与持久表及索引规模有关，宿主须维护索引和读取期限；只返回一个整数不代表扫描工作没有成本。
+
+## 本地提交唤醒
+
+Config.CommitWakeup可选地借用[CommitWakeup](../naoutbox-core/WAKEUP.md)。宿主先以source.Identity().Generation和有限MaxWaiters创建提示实例，再把它交给构造器；来源代际必须一致，零值、异源或准备时已经停止的实例拒绝。构造器冻结原实例的共享状态，之后替换调用方的包装不会重定向原store。nil保持未启用，没有全局注册或自动后台轮询。
+
+```go
+signal, err := naoutbox_core.NewCommitWakeup(ctx, naoutbox_core.CommitWakeupConfig{
+    SourceGeneration: source.Identity().Generation,
+    MaxWaiters: 8,
+})
+if err != nil {
+    return err
+}
+outbox, err := naoutbox_mysql.NewMySQLOutbox(ctx, naoutbox_mysql.Config{
+    Source: source,
+    MaxOperations: 32,
+    MaxPayloadBytes: 64 << 10,
+    CommitWakeup: signal,
+})
+if err != nil {
+    return err
+}
+reader, err := outbox.SubscribeCommittedAppends()
+```
+
+MySQLOutbox实现核心DurableOutboxWakeup接口。SubscribeCommittedAppends只返回原global提示的私有观察包装，不能通过接口断言发布或关闭；未启用时返回ErrWakeupUnavailable，零值store返回ErrInvalid。它不访问SQL，也不随store的SQL资源退役自动关闭提示，观察寿命仍由宿主控制，不会查找同名新来源。
+
+每次INSERT精确成功后，用natx.AfterCommitOnce登记到原物理事务。同一store及其值副本在同一事务内追加多条事件只占一个通知额度；不同store或不同事务独立登记，即使用同一提示实例也可能产生多次可合并提示。普通Append的独立REQUIRED事务同样登记，不使用语句成功冒充提交。回滚、SQL错误、明确提交拒绝或CommitUnknown均不通知。自定义Source包装必须保留原natx事务context，不能仅凭相同Identity制造提交确认。
+
+去重登记与其它natx通知共用64条上限。登记失败使原事务只能回滚，不能提交事件而漏掉已声明的通知集合；业务忽略错误也不会恢复提交资格。通知只在外层COMMIT明确成功且连接实际归还后执行，收到原调用context，不为提示延长期限。提示繁忙、停止、原context取消或提示观察异常只影响独立通知结果，不改变已确认提交的nil返回，不自动重跑业务或追加。日志由natx和naoutbox-core各自的固定门禁观察，不输出事件材料。
+
+首次持久轮询前取得reader.Current基线，随后先查询数据库，再带原游标有界Wait；成功才接管新游标，超时仍周期轮询。其它进程追加、提交应答丢失、提示取消或合并都可能没有本地提示。唤醒不提供跨进程广播、lane过滤、可靠投递或投递权威，消费者仍依据SQL持久事实和原事件ID工作。
+
+宿主先保护业务入口并排干实际SQL事务和全部提交后回调，再关闭提示实例；不要在通知执行时关闭全局日志。普通Append的操作额度包含原提交后通知，环境事务中的追加返回后则由原Source继续承担回调责任，Source.Close观察超时不释放它。受管应用应以原SQL绑定或完整任务借用覆盖外层事务，实际回调与日志结束前不能关闭原池。提示实例的Close只排干提示，不负责数据库或事件清理。
 
 ## 容量与失败证据
 

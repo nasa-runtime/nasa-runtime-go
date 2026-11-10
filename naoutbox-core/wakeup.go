@@ -15,6 +15,7 @@ var (
 	ErrWakeupStopped     = errors.New("outbox: commit wakeup stopped")
 	ErrWakeupExhausted   = errors.New("outbox: commit wakeup generation exhausted")
 	ErrWakeupObservation = errors.New("outbox: commit wakeup retirement observation interrupted")
+	ErrWakeupUnavailable = errors.New("outbox: commit wakeup not configured")
 )
 
 type CommitWakeupConfig struct {

@@ -11,7 +11,7 @@ import (
 type Format string
 
 const (
-	// FormatNasa 使用 nasa-runtime-rust/nalog 的文本 pattern 和颜色规则。
+	// FormatNasa 使用时间、级别、可选任务栏、logger、行号与正文的文本格式及固定颜色规则。
 	FormatNasa Format = "nasa"
 	// FormatJSON 输出一行 JSON，属性位于 fields，全部目标禁用 ANSI 着色。
 	FormatJSON Format = "json"
@@ -52,6 +52,7 @@ func renderEvent(rc renderCtx, message string, fields []byte, pattern *CompiledL
 		Level   string          `json:"level"`
 		Logger  string          `json:"logger"`
 		Line    int             `json:"line"`
+		TaskID  string          `json:"task_id,omitempty"`
 		Message string          `json:"message"`
 		Fields  json.RawMessage `json:"fields"`
 	}{
@@ -59,6 +60,7 @@ func renderEvent(rc renderCtx, message string, fields []byte, pattern *CompiledL
 		Level:   rc.level.String(),
 		Logger:  rc.logger,
 		Line:    rc.line,
+		TaskID:  rc.taskID,
 		Message: message,
 		Fields:  fields,
 	}

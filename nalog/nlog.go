@@ -178,10 +178,11 @@ func (h *patternHandler) Enabled(ctx context.Context, level slog.Level) bool {
 
 // Handle 业务作用：用同一份配置渲染控制台与文件正文，并在撤销准入前完成多目标投递。
 // 参数说明：
-// - ctx：日志上下文，不承担磁盘写入等待责任。
+// - ctx：日志上下文，读取显式TaskID，不承担磁盘写入等待责任。
 // - r：完整事件，调用期间属性保持稳定。
 // 返回：控制台写入或文件受理失败；文件实际结果由 Guard 观察。
 func (h *patternHandler) Handle(ctx context.Context, r slog.Record) error {
+	taskID, _ := TaskID(ctx)
 	// 属性可能执行调用方的格式化方法，必须在配置锁外求值，避免递归日志阻塞配置交接。
 	attrs := make([]slog.Attr, 0, r.NumAttrs())
 	r.Attrs(func(attr slog.Attr) bool {
@@ -198,6 +199,7 @@ func (h *patternHandler) Handle(ctx context.Context, r slog.Record) error {
 		level:  Level(r.Level),
 		logger: h.loggerName,
 		msg:    r.Message + text,
+		taskID: taskID,
 	}
 	if rc.now.IsZero() {
 		rc.now = time.Now()

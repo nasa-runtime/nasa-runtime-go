@@ -60,7 +60,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO 与 Redis 通知 |
 | [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | 长连接消息和控制结构编解码 |
 | [nabase](nabase/README.md) | `nasa/nabase` | 响应壳与 nabase/date 日期工具 |
-| [nalog](nalog/README.md) | `nasa/nalog` | slog、文件滚动和级别配置 |
+| [nalog](nalog/README.md) | `nasa/nalog` | slog、按context可选的业务任务标识、文件滚动和级别配置 |
 | [nanum](nanum/README.md) | `nasa/nanum` | 有界定点、Decimal 和舍入 |
 | [ncrypto](ncrypto/README.md) | `nasa/ncrypto` | 密码、签名、编码与兼容协议工具 |
 | [naimg](naimg/README.md) | `nasa/naimg` | 内存图片缩放、压缩与格式编码 |

@@ -1,4 +1,4 @@
-// 日志模式支持时间、级别、线程、logger、行号、正文、换行和颜色包装。
+// 日志模式支持时间、级别、可选任务标识、logger、行号、正文、换行和颜色包装。
 // 解析只接受已支持的占位符，未知表达式返回错误，避免错误配置静默改变日志格式。
 package nalog
 
@@ -12,9 +12,8 @@ import (
 	"unicode/utf8"
 )
 
-// DefaultLogPattern 默认 pattern（逐字对照 Rust DEFAULT_LOG_PATTERN / logback-spring.xml 的 LOG_PATTERN）。
-// 当 LogConfig.Pattern 为 nil（未配置）时使用。
-const DefaultLogPattern = "%d{yyyy-MM-dd HH:mm:ss.SSS} %highlight([%-5level]) %magenta([%thread]) %cyan(%logger{30}[%line]) - %msg%n"
+// DefaultLogPattern在未显式配置Pattern时输出毫秒时间、级别、可选任务栏、logger与行号及正文。
+const DefaultLogPattern = "%d{yyyy-MM-dd HH:mm:ss.SSS} %highlight([%-5level]) %task%cyan(%logger{30}[%line]) - %msg%n"
 
 // defaultDatePattern 默认日期格式（对照 XML；bare %d 用），对照 Rust DEFAULT_DATE_PATTERN。
 const defaultDatePattern = "yyyy-MM-dd HH:mm:ss.SSS"
@@ -72,6 +71,7 @@ const (
 	kindDate             // 已映射为 Go 参考布局串
 	kindLevel            // 含左对齐 / 宽度（仅 level 支持）
 	kindThread
+	kindTask
 	kindLogger
 	kindLine
 	kindMessage
@@ -160,13 +160,14 @@ type CompiledLogPattern struct {
 }
 
 // renderCtx 携带渲染一条日志所需的全部上下文（对照 Rust render 时从 event/ctx 取的字段）。
-// Go 无线程名概念，thread 字段恒为 "unnamed"（见下方 Render 注释）。
+// 显式格式中的%thread读取同一业务任务标识，不从goroutine推导名称。
 type renderCtx struct {
 	now    time.Time
 	level  Level
 	logger string // 对照 Rust target / Java logger 名
 	line   int
 	msg    string
+	taskID string
 }
 
 // Parse 业务作用：在运行输出切换之前完整编译并限制格式声明，拒绝部分有效或会放大静态工作量的候选。
@@ -191,7 +192,7 @@ func Parse(s string) (*CompiledLogPattern, error) {
 
 // Render 业务作用：用固定编译格式生成一条独立文本事件，复用内部临时缓冲。
 // 参数说明：
-// - rc：当前事件的时间、级别、logger和正文。
+// - rc：当前事件的时间、级别、可选任务标识、logger和正文。
 // - ansi：是否输出已支持的颜色包装。
 // 返回：返回独立字符串；格式额度不等于消息及属性总字节上限。
 func (c *CompiledLogPattern) Render(rc renderCtx, ansi bool) string {
@@ -233,9 +234,21 @@ func renderItems(items []patternItem, b *logBuffer, rc renderCtx, ansi bool) {
 			// it.literal 已是 Go 参考布局；用事件时间渲染，利用 AppendFormat 零分配。
 			b.buf = rc.now.AppendFormat(b.buf, it.literal)
 		case kindThread:
-			// Go 无线程名概念（goroutine 无名）——这是与 Rust %thread（取 OS 线程名）的天然差异，
-			// 统一渲染为 "unnamed"，对照 Rust 在无名时的 fallback。
-			b.WriteString("unnamed")
+			// 显式原值字段不生成unnamed；默认%task负责可选栏位的括号、颜色与间隔。
+			b.WriteString(rc.taskID)
+		case kindTask:
+			if rc.taskID != "" {
+				if ansi {
+					b.WriteString(cMagenta)
+				}
+				b.WriteString("[")
+				b.WriteString(rc.taskID)
+				b.WriteString("]")
+				if ansi {
+					b.WriteString(cReset)
+				}
+				b.WriteString(" ")
+			}
 		case kindLine:
 			b.buf = strconv.AppendInt(b.buf, int64(rc.line), 10)
 		case kindLogger:
@@ -563,6 +576,8 @@ func (p *parser) parseConversion() (patternItem, error) {
 		}, nil
 	case "thread":
 		return patternItem{kind: kindThread}, nil
+	case "task":
+		return patternItem{kind: kindTask}, nil
 	case "line":
 		return patternItem{kind: kindLine}, nil
 	case "msg":

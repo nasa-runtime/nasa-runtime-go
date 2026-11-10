@@ -60,7 +60,7 @@ Detailed component references below are currently Chinese.
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO and Redis notification |
 | [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | Message and control-schema codecs |
 | [nabase](nabase/README.md) | `nasa/nabase` | Response envelopes and nabase/date utilities |
-| [nalog](nalog/README.md) | `nasa/nalog` | slog, rolling files and level configuration |
+| [nalog](nalog/README.md) | `nasa/nalog` | slog, optional business task identities from context, rolling files and level configuration |
 | [nanum](nanum/README.md) | `nasa/nanum` | Bounded fixed-point arithmetic, Decimal and rounding |
 | [ncrypto](ncrypto/README.md) | `nasa/ncrypto` | Cryptography, signatures, encoding and compatibility tools |
 | [naimg](naimg/README.md) | `nasa/naimg` | Image resizing, compression and encoding |

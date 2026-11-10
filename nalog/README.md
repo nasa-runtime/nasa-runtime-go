@@ -28,9 +28,27 @@ For 创建的 logger 使用指定组件名匹配；直接使用全局 slog 时�
 
 ## 文本与 JSON
 
-`log.format` 仅接受 `nasa` 或 `json`，缺省为 `nasa`。文本模式沿用 nasa-runtime-rust 的默认 pattern：毫秒时间、五字符级别、线程占位、logger 与行号、消息。Go 没有可依赖的线程名称，`%thread` 为 `unnamed`；logger 默认来自真实调用包，行号来自事件调用点。
+`log.format` 仅接受 `nasa` 或 `json`，缺省为 `nasa`。默认文本 pattern 输出毫秒时间、五字符级别、可选任务标识、logger 与行号、消息。没有任务标识时，级别后直接显示logger，不添加线程或goroutine名称占位。logger 默认来自真实调用包，行号来自事件调用点。
 
-控制台在支持的系统上查询真实终端能力，管道、普通文件和 `/dev/null` 不上色。文本中 TRACE 暗色、DEBUG 青色、INFO 蓝色、WARN 黄色、ERROR 粗红，线程区域为洋红、logger 区域为青色；文件颜色只由 `log.color` 决定。Windows 需要宿主已开启虚拟终端处理；无法查询终端的平台保持纯文本。
+控制台在支持的系统上查询真实终端能力，管道、普通文件和 `/dev/null` 不上色。文本中 TRACE 暗色、DEBUG 青色、INFO 蓝色、WARN 黄色、ERROR 粗红，logger 区域为青色；文件颜色只由 `log.color` 决定。Windows 需要宿主已开启虚拟终端处理；无法查询终端的平台保持纯文本。
+
+### 业务任务标识
+
+Go goroutine没有内置名称。业务可显式用`WithTaskID`将标识放入context，并用`InfoContext`、`WarnContext`、`ErrorContext`或`Log`传给logger：
+
+```go
+taskCtx, err := nalog.WithTaskID(ctx, "order-42")
+if err != nil {
+    return err
+}
+nalog.For("orders").InfoContext(taskCtx, "task started")
+```
+
+默认文本有标识时显示`[INFO ] [order-42] orders[行号] - task started`，任务栏在启用颜色时为洋红。没有标识、空串或精确`unnamed`时整栏省略，不留下空括号、额外空格或空颜色序列。JSON仅在有标识时添加顶层`task_id`，不生成线程字段。`TaskID(ctx)`可显式读取原标识与是否存在。
+
+标识最多`MaxTaskIDBytes`即128字节，要求合法UTF-8、无控制字符、方括号或首尾空白；不裁剪或规范化其它身份。非法标识返回`ErrInvalidTaskID`，nil原context返回`ErrLogContext`。空串或`unnamed`可在子context中清除继承标识；子context保留原取消、期限及其它值，取消不会抹掉已附加的日志标识。任务身份只用于观测，不授予业务权限，也不存入全局goroutine映射。
+
+`Info()`等不带context的方法不会自动发现业务context；任意字符串键的`context.WithValue`也不会自动成为标准任务标识。自定义文本pattern可用`%task`插入完整可选栏位，包含方括号、按需颜色和尾空格；省略`%task`的显式pattern不添加该栏。`%thread`仅输出同一任务标识原值，无标识时为空，显式外围文字仍按自定义pattern原样渲染。
 
 格式声明在安装前完整校验。`Parse` 及所有配置入口只接受 UTF-8，原文最多16 KiB、编译节点最多4096个、颜色包装嵌套最多32层；`%level` 的单个对齐宽度最多4096，整份格式声明的宽度累计最多64 KiB。`%logger{N}` 只接受0..4096的非负字符上限，0输出空名称，负号（包括 `-0`）拒绝。宽度在乘加之前检查，超大整数不会退化为省略宽度。
 

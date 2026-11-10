@@ -1,4 +1,4 @@
-// Package nainbox_core 定义与业务同事务的Inbox去重裁决、已提交处理结果和不可按有限预算放弃的事务失败。
+// Package nainbox_core 定义与业务同事务的Inbox去重裁决、已提交处理结果、持续重投的事务失败和冻结保留窗口。
 // 本包不取得连接或持久化标记；同源事务与真实提交证据由具体适配器承担。
 package nainbox_core
 

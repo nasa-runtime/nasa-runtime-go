@@ -79,6 +79,10 @@ ErrBacklogUnavailable提供安全默认摘要，原SQL、事务及来源证据�
 
 固定有界读取门禁不按EventType创建状态，也不记录合同名、SQL或原错误。查询工作受表和索引规模影响，宿主须配置读取期限并维护索引，不能从整数返回值推断扫描成本有固定上限。
 
+PostgreSQLOutbox还实现DurableOutboxChannelBacklog，`PendingCountChannel(ctx, "orders")`按C字节比较读取该channel中非dispatched且非dead的数量。名称须符合核心ValidChannelName：1至64字节的小写ASCII字母、数字及`_-.`；不支持空值、通配、尾空格或名称归一化。global只代表持久global行，PendingCount仍观察全部lane；合法但没有匹配行的lane返回0，读取不要求该名称是路由声明的目标，也不授予其租约或发布资格。
+
+单lane读取复用相同MaxOperations、原来源、事务隔离及固定日志门禁，不按channel建立状态。同源事务能看到自己的未提交追加，回滚后这些变化消失；非法名称拒绝即使被忽略也会使原事务rollback-only。读取或读取事务COMMIT未确认时返回0及原错误，不能把它当作空lane或删除待投责任。异常持久通道的大小写或尾空格不合并到合法lane，这不表示它们已成为合法路由或可投递事件。
+
 ## 本地提交唤醒
 
 Config.CommitWakeup可选地借用[CommitWakeup](../naoutbox-core/WAKEUP.md)。宿主使用source.Identity().Generation和有限MaxWaiters创建提示实例，再交给构造器。来源代际必须一致，零值、异源或准备时已经停止的实例拒绝；nil不启用。构造器冻结原实例的共享状态，替换调用方包装不会重定向原store，没有全局注册或后台轮询。

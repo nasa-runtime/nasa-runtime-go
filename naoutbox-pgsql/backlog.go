@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"nasa/naoutbox-core"
 	"nasa/natx"
 )
 
@@ -15,6 +16,7 @@ var (
 )
 
 const pendingCount = `SELECT COUNT(*) FROM public.outbox_event WHERE NOT dispatched AND NOT dead`
+const pendingCountChannel = `SELECT COUNT(*) FROM public.outbox_event WHERE channel COLLATE "C"=$1 AND NOT dispatched AND NOT dead`
 const deadCount = `SELECT COUNT(*) FROM public.outbox_event WHERE dead`
 const oldestPendingAge = `SELECT COALESCE(GREATEST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT-MIN(created_at_ms),0),0)
  FROM public.outbox_event WHERE NOT dispatched AND NOT dead AND event_type=$1`
@@ -29,6 +31,22 @@ type backlogFailure struct {
 // 返回：当前事务可见的非负数量；读取、提交或来源失败返回零值及原证据，不表示积压为空。
 func (o *PostgreSQLOutbox) PendingCount(ctx context.Context) (uint64, error) {
 	return o.readBacklog(ctx, pendingCount)
+}
+
+// PendingCountChannel 业务作用：从原固定来源按C字节比较读取单lane持久待投数，不借计数取得发布权威。
+// 参数说明：
+// - ctx：原读取预算或活跃同源事务context。
+// - channel：符合核心名称边界的精确lane，不支持通配或归一化。
+// 返回：当前事务可见的非负数量，无匹配为0；参数、读取、提交或来源失败保留错误，不解释为空积压。
+func (o *PostgreSQLOutbox) PendingCountChannel(ctx context.Context, channel string) (uint64, error) {
+	if !naoutbox_core.ValidChannelName(channel) {
+		cause := reject(ctx, ErrInvalid)
+		if o != nil && o.state != nil {
+			o.state.observeBacklog(ErrInvalid, 0)
+		}
+		return 0, cause
+	}
+	return o.readBacklog(ctx, pendingCountChannel, channel)
 }
 
 // DeadCount 业务作用：观察固定来源持久死信集合，不改变预算、投递状态或保留期。

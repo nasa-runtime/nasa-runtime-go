@@ -1,6 +1,6 @@
 # 冻结保留策略候选
 
-OutboxRetentionPolicy保存不可变的最小保留窗口、单批候选上限、单轮预算和死信处置声明。它只准备配置，不安装全局策略、验证外部审批、归档事件或执行SQL删除。当前MySQL与PostgreSQL适配器仍不提供保留清理；创建候选不会改变任何持久事件。
+OutboxRetentionPolicy保存不可变的最小保留窗口、单批候选上限、单轮预算和死信处置声明。它只准备配置，不安装全局策略、验证外部审批、归档事件或执行SQL删除。[MySQL保留角色](../naoutbox-mysql/RETENTION.md)可显式执行受窗口、收据和批准约束的终态清理；PostgreSQL适配器尚未提供清理入口。创建候选不会改变任何持久事件。
 
 ```go
 deadAgeMS := int64(30 * 24 * 60 * 60 * 1000)
@@ -33,3 +33,5 @@ ArchiveRequired描述已投递行是否要求[归档收据](ARCHIVE.md)。死信
 Snapshot只输出窗口、数量、标志和最多128的逻辑批准字节数，不输出批准标识，也不表示已获得删除权威。DeadApproval只向启用死信处置的显式流程交付冻结原标识；默认及详细格式化都使用固定类型摘要。
 
 校验、复制及最终日志共用原context。准备前或最终交付前取消不交付候选；阻塞日志实际返回前调用仍未结束，等待超时不能伪造准备完成。诊断通过nalog.For("naoutbox-core")输出固定两类拒绝门禁及恢复，不按批准标识保留状态，不打印批准材料或原错误。
+
+DurableOutboxRetention由已冻结来源、策略和归档端的持久适配器实现，只开放RetentionRound(ctx, nowMS)，不授予配置替换或池关闭权。RetentionRoundReport保留Archived、DeletedDispatched、DeletedDead、ClaimContended、BudgetExhausted和可选OldestCandidateAgeMS。归档计数包含匹配收据重查；删除只计已确认提交的批次。错误不会撤销此前批次，Unknown不能证明当前行未删除。具体执行器还须保留原错误和真实退出责任，不能只依据计数重执。

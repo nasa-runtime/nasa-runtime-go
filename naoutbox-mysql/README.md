@@ -2,7 +2,7 @@
 
 通过固定`natx.Source`将稳定Outbox事件与业务SQL写入同一个MySQL事务。`AppendTransactional`要求已有活跃同源事务，缺失时明确拒绝；普通`Append`在事务外使用独立REQUIRED提交。提交结果未知时保留原证据，不自动重跑或冒充成功。
 
-当前提供持久追加、[租户在飞配额](QUOTA.md)、[冻结lane路由](CHANNEL.md)、global及独立lane的[有界保序投递](DISPATCH.md)，以及可选的[本地提交唤醒](#本地提交唤醒)。MySQLDispatcher使用未分片唯一会话锁，MySQLLaneDispatcher使用固定单lane锁，均只确认下游已接纳的精确成功前缀。两个入口都可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该事件不再阻塞同通道后续事件的业务取舍，瞬态和未知结果不计预算。宿主负责调度和任务监督。预留与事件同事务，投递及死信离流原子释放名额；没有retention，共享表的全部参与者必须采用一致模式。
+当前提供持久追加、[租户在飞配额](QUOTA.md)、[冻结lane路由](CHANNEL.md)、global及独立lane的[有界保序投递](DISPATCH.md)、[收据与批准约束的保留清理](RETENTION.md)，以及可选的[本地提交唤醒](#本地提交唤醒)。MySQLDispatcher使用未分片唯一会话锁，MySQLLaneDispatcher使用固定单lane锁，均只确认下游已接纳的精确成功前缀。两个入口都可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该事件不再阻塞同通道后续事件的业务取舍，瞬态和未知结果不计预算。宿主负责调度和任务监督。预留与事件同事务，投递及死信离流原子释放名额；保留清理不再释放名额，共享表的全部参与者必须采用一致模式。
 
 ## 接入与事务
 

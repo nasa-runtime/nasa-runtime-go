@@ -49,6 +49,26 @@ type RetentionPolicySnapshot struct {
 	RetainedApprovalBytes int
 }
 
+// RetentionRoundReport只累计本轮已确认事实；失败时已提交批次仍保留，未知提交不计入删除数。
+type RetentionRoundReport struct {
+	Archived             uint64
+	DeletedDispatched    uint64
+	DeletedDead          uint64
+	ClaimContended       bool
+	BudgetExhausted      bool
+	OldestCandidateAgeMS *int64
+}
+
+// DurableOutboxRetention由已冻结来源、策略与归档配置的持久适配器实现，宿主监督完整单轮责任。
+type DurableOutboxRetention interface {
+	// RetentionRound 业务作用：在独立清理权威下推进一轮有界终态归档及删除，不接纳普通业务事务。
+	// 参数说明：
+	// - ctx：整轮原预算，不按事件或批次续期。
+	// - nowMS：统一非负Unix毫秒，所有保留窗口采用同一基准。
+	// 返回：只累计确认事实，错误保留此前已提交批次，未知提交不代表源行仍在；实际执行和收尾不得逃逸。
+	RetentionRound(ctx context.Context, nowMS int64) (RetentionRoundReport, error)
+}
+
 // NewOutboxRetentionPolicy 业务作用：在任何归档或删除副作用前冻结明确的保留窗口、候选上限、轮次预算与死信处置声明。
 // 参数说明：
 // - ctx：校验、复制与最终观察共用的原准备预算。

@@ -1,4 +1,4 @@
-// Package naaudit 提供有界结构化审计事实、固定JSON到Outbox映射及同步和同事务写入合同。
+// Package naaudit 提供有界结构化审计事实、固定JSON到Outbox映射、有界同步接纳及同事务写入合同。
 // 事实真实性与脱敏由业务入口负责，审计映射不授予认证、租户权限或持久提交凭证。
 package naaudit
 

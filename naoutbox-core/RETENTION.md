@@ -15,17 +15,16 @@ policy, err := naoutbox_core.NewOutboxRetentionPolicy(ctx, naoutbox_core.Retenti
     DeadApproval: &approval,
 })
 if err != nil {
-    return err
+    return nil, err
 }
-limits := policy.Snapshot()
-budget, err := policy.RoundTimeBudget()
+return policy, nil
 ```
 
 DispatchedMinAgeMS必须为正，保留完整int64正数范围，不自动缩短或换成默认窗口。BatchLimit为1至MaxRetentionBatch即10000，RoundTimeBudgetMS为1至MaxRetentionRoundBudgetMS即3600000毫秒。RoundTimeBudget返回1毫秒至1小时的精确时长，不创建context或续期；执行器必须继续受原总期限约束。
 
 DeleteDead默认false。启用时DeadMinAgeMS必须存在且为正，DeadApproval必须存在、非空、最多MaxDeadApprovalBytes即128字节合法UTF-8，不含NUL和Unicode控制字符，首尾不能有Unicode空白；不trim、改大小写或归一化。批准标识只通过文本自洽检查，不证明调用方已获得外部审批权限。
 
-ArchiveRequired描述已投递行是否要求归档收据。死信删除始终另需归档收据，与这个标志无关；DeleteDead和批准标识也不能替代真实收据。待投递且非死信的行在任何声明下都不得成为清理候选。最小窗口还须覆盖业务去重与来源重放要求，不能从开启Outbox推断安全保留期。
+ArchiveRequired描述已投递行是否要求[归档收据](ARCHIVE.md)。死信删除始终另需归档收据，与这个标志无关；DeleteDead和批准标识也不能替代真实收据。待投递且非死信的行在任何声明下都不得成为清理候选。最小窗口还须覆盖业务去重与来源重放要求，不能从开启Outbox推断安全保留期。
 
 未启用死信处置时，可选死信年龄和批准内容不授予任何处置资格；DeadApproval方法返回空串与false，Snapshot.DeadMinAgeMS为0。为了限制冻结材料，即使字段停用，提供的批准字符串也必须为合法UTF-8且最多128字节；停用字段的空白、控制字符和非正年龄不作为活动配置检查。这比忽略停用字段且不限制其长度的共享校验更窄，超限明确拒绝，不截断或隐式启用。
 

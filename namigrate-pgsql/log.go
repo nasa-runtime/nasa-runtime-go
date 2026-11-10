@@ -31,12 +31,12 @@ func observePreparation(ctx context.Context, success bool) {
 	}
 }
 
-// observe 业务作用：在真实执行位内记录只读门禁完成、显式停用和固定类别拒绝，不代替业务准入。
+// observe 业务作用：在真实执行位内记录迁移门禁完成、显式停用和固定类别拒绝，不代替业务准入。
 // 参数说明：
 // - ctx：原context任务日志元数据。
 // - cause：只判断空值及本包明确构造的迁移类别，不展开错误链。
 // - category：失败、并发拒绝或原预算取消的封闭分类。
-// - report：只读或显式停用摘要，不代表DDL执行。
+// - report：只读、显式停用或已确认应用下界，后续失败不能倒扣此前提交。
 // 返回：完成及恢复INFO、并发WARN、取消INFO、未确认ERROR，日志退出前保留执行位。
 func (s *pgsqlGateState) observe(ctx context.Context, cause error, category int, report core.MigrationReport) {
 	if cause == nil {
@@ -47,6 +47,8 @@ func (s *pgsqlGateState) observe(ctx context.Context, cause error, category int,
 		}
 		if report.Mode == core.Disabled {
 			gateLogger.InfoContext(ctx, "PostgreSQL migration validation disabled", "operation", "disabled", "embedded", report.Embedded)
+		} else if report.Mode == core.Apply {
+			gateLogger.InfoContext(ctx, "PostgreSQL migrations applied", "operation", "applied", "embedded", report.Embedded, "confirmed_applied", report.Applied)
 		} else {
 			gateLogger.InfoContext(ctx, "PostgreSQL migration history validated", "operation", "validated", "embedded", report.Embedded)
 		}
@@ -59,9 +61,9 @@ func (s *pgsqlGateState) observe(ctx context.Context, cause error, category int,
 		case 3:
 			gateLogger.WarnContext(ctx, "PostgreSQL migration lock wait expired", "operation", "lock_timeout", "suppressed", event.Suppressed)
 		case 2:
-			gateLogger.InfoContext(ctx, "PostgreSQL migration gate canceled", "operation", "canceled", "suppressed", event.Suppressed)
+			gateLogger.InfoContext(ctx, "PostgreSQL migration gate canceled", "operation", "canceled", "confirmed_applied", report.Applied, "suppressed", event.Suppressed)
 		default:
-			gateLogger.ErrorContext(ctx, "PostgreSQL migration gate rejected", "operation", "rejected", "suppressed", event.Suppressed)
+			gateLogger.ErrorContext(ctx, "PostgreSQL migration gate rejected", "operation", "rejected", "confirmed_applied", report.Applied, "suppressed", event.Suppressed)
 		}
 	}
 }

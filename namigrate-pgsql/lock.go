@@ -74,7 +74,7 @@ func acquireLock(ctx context.Context, session *natx.Session, key, pid int64) err
 		}
 		var acquired bool
 		var actualPID int64
-		if err := session.Scan("SELECT pg_try_advisory_lock($1),pg_backend_pid()", []any{key}, &acquired, &actualPID); err != nil {
+		if err := session.Scan("SELECT pg_catalog.pg_try_advisory_lock($1),pg_catalog.pg_backend_pid()", []any{key}, &acquired, &actualPID); err != nil {
 			return err
 		}
 		if actualPID != pid {

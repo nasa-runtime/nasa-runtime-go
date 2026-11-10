@@ -1,4 +1,4 @@
-// Package namigrate_pgsql 提供绑定原生PostgreSQL独占会话的只读迁移启动门禁。
+// Package namigrate_pgsql 提供绑定原生PostgreSQL独占会话的迁移启动门禁与普通事务脚本应用。
 package namigrate_pgsql
 
 import (
@@ -29,6 +29,7 @@ type PostgreSQLMigrationGateConfig struct {
 	Source      *natx.Source
 	Settings    *core.MigrationSettings
 	Embedded    []core.EmbeddedMigration
+	Scripts     []*MigrationScript
 	IgnoreExtra bool
 	Schema      string
 	Topology    SessionTopology
@@ -44,6 +45,7 @@ type pgsqlGateState struct {
 	identity      natx.SourceIdentity
 	mode          core.MigrationMode
 	embedded      []core.EmbeddedMigration
+	scripts       []MigrationScriptSnapshot
 	ignoreExtra   bool
 	schema        string
 	lockTimeoutMS uint64
@@ -51,11 +53,11 @@ type pgsqlGateState struct {
 	faults        [4]nalog.EventGate
 }
 
-// NewPostgreSQLMigrationGate 业务作用：冻结只读迁移门禁和原PostgreSQL来源，避免启动期间候选修改改变历史裁决。
+// NewPostgreSQLMigrationGate 业务作用：冻结迁移门禁和原PostgreSQL来源，避免启动期间候选修改改变历史裁决。
 // 参数说明：
 // - ctx：独立准备预算，已有SQL作用域拒绝并撤销原提交资格。
-// - config：已准备的原生来源、冻结模式与有界迁移声明；只支持Validate和Disabled。
-// 返回：显式门禁；非法来源、元数据或Apply拒绝，不取池、执行DDL、启动后台任务或关闭宿主资源。
+// - config：已准备原生来源、模式、schema及互斥的元数据或脚本；Apply只接受真实普通事务脚本。
+// 返回：显式门禁；非法来源或声明拒绝，不取池、执行DDL、启动后台任务或关闭宿主资源。
 func NewPostgreSQLMigrationGate(ctx context.Context, config PostgreSQLMigrationGateConfig) (*PostgreSQLMigrationGate, error) {
 	if err := natx.RequireIndependentContext(ctx); err != nil {
 		observePreparation(ctx, false)
@@ -81,18 +83,14 @@ func NewPostgreSQLMigrationGate(ctx context.Context, config PostgreSQLMigrationG
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
-	if settings.Mode == core.Apply {
+	if settings.Mode == core.Apply && len(config.Embedded) != 0 {
 		observePreparation(ctx, false)
 		return nil, ErrApplyUnsupported
 	}
-	if _, err := core.CompareMigrations(config.Embedded, nil); err != nil {
+	embedded, scripts, err := freezeInputs(config.Embedded, config.Scripts)
+	if err != nil {
 		observePreparation(ctx, false)
 		return nil, err
-	}
-	embedded := make([]core.EmbeddedMigration, len(config.Embedded))
-	for i, migration := range config.Embedded {
-		embedded[i] = migration
-		embedded[i].Checksum = append([]byte(nil), migration.Checksum...)
 	}
 	state := &pgsqlGateState{
 		source:        *config.Source,
@@ -103,6 +101,9 @@ func NewPostgreSQLMigrationGate(ctx context.Context, config PostgreSQLMigrationG
 		schema:        strings.Clone(config.Schema),
 		lockTimeoutMS: settings.LockTimeoutMS,
 	}
+	if settings.Mode == core.Apply {
+		state.scripts = scripts
+	}
 	observePreparation(ctx, true)
 	gateLogger.InfoContext(ctx, "PostgreSQL migration gate prepared", "operation", "prepared", "mode", settings.Mode.String(), "embedded", len(embedded))
 	if err := ctx.Err(); err != nil {
@@ -111,10 +112,10 @@ func NewPostgreSQLMigrationGate(ctx context.Context, config PostgreSQLMigrationG
 	return &PostgreSQLMigrationGate{state: state}, nil
 }
 
-// Run 业务作用：在业务开放前以原独占会话只读核对迁移历史，未完成、漂移或未应用均阻断。
+// Run 业务作用：在业务开放前持原会话锁核对迁移历史，并按显式Apply声明提交普通事务脚本。
 // 参数说明：
 // - ctx：取池、查询、真实行关闭、物理退役与日志共用的原取消及期限，不得携带SQL作用域。
-// 返回：读取及真实收尾均确认后交付Validate摘要；Disabled明确跳过且不取池，任何失败都不能被解释为业务准入。
+// 返回：Validate或Disabled摘要；Apply失败可保留此前已确认应用下界，必须先检查错误，提交未知不能解释为已经回滚。
 func (g *PostgreSQLMigrationGate) Run(ctx context.Context) (report core.MigrationReport, err error) {
 	started := time.Now()
 	if g == nil || g.state == nil {
@@ -185,13 +186,22 @@ func (g *PostgreSQLMigrationGate) Run(ctx context.Context) (report core.Migratio
 			if cause != nil {
 				verdict = cause
 			} else {
-				verdict = comparison.EnsureValid(s.ignoreExtra)
+				if s.mode == core.Apply {
+					verdict = comparison.EnsureApplicable(s.ignoreExtra)
+					if verdict == nil {
+						if cause := s.applyScripts(scopeCtx, session, database, key, pid, comparison, &report); cause != nil {
+							return cause
+						}
+					}
+				} else {
+					verdict = comparison.EnsureValid(s.ignoreExtra)
+				}
 			}
 		}
 		var released bool
 		var actualPID int64
 		// 只有原backend确认释放才允许门禁成功；失败或取消不再发补偿SQL，原Source始终退役物理连接兜底。
-		if cause := session.Scan("SELECT pg_advisory_unlock($1),pg_backend_pid()", []any{key}, &released, &actualPID); cause != nil {
+		if cause := session.Scan("SELECT pg_catalog.pg_advisory_unlock($1),pg_catalog.pg_backend_pid()", []any{key}, &released, &actualPID); cause != nil {
 			return cause
 		}
 		if !released || actualPID != pid {
@@ -221,6 +231,9 @@ func (g *PostgreSQLMigrationGate) Run(ctx context.Context) (report core.Migratio
 	}
 	if verdict != nil {
 		return report, verdict
+	}
+	if s.mode == core.Apply {
+		return report, nil
 	}
 	return core.MigrationReport{
 		Mode:     core.Validate,

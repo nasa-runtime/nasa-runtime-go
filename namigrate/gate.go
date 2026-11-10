@@ -14,7 +14,7 @@ import (
 	"nasa/natx"
 )
 
-var ErrInvalid = errors.New("namigrate: invalid MySQL gate declaration")
+var ErrInvalid = errors.New("namigrate: invalid migration declaration")
 var ErrBusy = errors.New("namigrate: MySQL gate already active")
 var ErrApplyUnsupported = errors.New("namigrate: MySQL apply execution unavailable")
 

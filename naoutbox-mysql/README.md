@@ -73,6 +73,10 @@ EventType须为1至128字节的合法UTF-8且不含NUL，按字节精确匹配�
 
 读取使用固定有界诊断门禁，不按EventType创建状态，不记录合同名、SQL或原错误。查询开销与持久表及索引规模有关，宿主须维护索引和读取期限；只返回一个整数不代表扫描工作没有成本。
 
+MySQLOutbox还实现DurableOutboxChannelBacklog，`PendingCountChannel(ctx, "orders")`按字节精确channel读取`dispatched=0 AND dead=0`数量。名称须符合核心ValidChannelName：1至64字节的小写ASCII字母、数字及`_-.`；不接受空值、通配符、尾空格或大小写归一化。global只代表持久global行，PendingCount仍观察全部lane；合法但没有匹配行的lane返回0，读取不要求该名称是路由声明的目标，也不授予该lane的claim资格。
+
+单lane读取沿用相同MaxOperations、原来源、事务隔离、错误与日志门禁，没有按channel建立状态或独立连接池。同源事务可见自身未提交的追加，回滚后这些变化消失；参数拒绝即使被忽略也会使原事务rollback-only。读取或读取事务COMMIT未确认时返回0及原错误，不能把它当作空lane或据此丢弃待投责任。数据库比较显式使用BINARY，异常持久通道的大小写或尾空格不会合并到合法lane；这不表示它们已经成为合法路由或可投递事件。
+
 ## 本地提交唤醒
 
 Config.CommitWakeup可选地借用[CommitWakeup](../naoutbox-core/WAKEUP.md)。宿主先以source.Identity().Generation和有限MaxWaiters创建提示实例，再把它交给构造器；来源代际必须一致，零值、异源或准备时已经停止的实例拒绝。构造器冻结原实例的共享状态，之后替换调用方的包装不会重定向原store。nil保持未启用，没有全局注册或自动后台轮询。

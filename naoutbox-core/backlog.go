@@ -21,3 +21,13 @@ type DurableOutboxBacklog interface {
 	// 返回：数据库时钟计算的非负毫秒数，无匹配或未来时刻为0；无能力或读取失败返回错误。
 	OldestPendingAgeMS(ctx context.Context, eventType string) (uint64, error)
 }
+
+// DurableOutboxChannelBacklog只观察精确持久lane，不授予claim、配额、删除或路由变更资格。
+type DurableOutboxChannelBacklog interface {
+	// PendingCountChannel 业务作用：读取单个固定lane当前可投递且非死信的数量，供积压监控参考。
+	// 参数说明：
+	// - ctx：原读取预算或后端允许的活跃同源事务context。
+	// - channel：符合ValidChannelName边界的精确lane，不支持通配或归一化。
+	// 返回：当前事务可见的非负数量，无匹配为0；读取失败必须保留错误，不能当作空积压。
+	PendingCountChannel(ctx context.Context, channel string) (uint64, error)
+}

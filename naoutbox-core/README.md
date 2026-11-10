@@ -83,3 +83,5 @@ DispatchInOrder对宿主持有的切片执行同样的串行发布和成功前�
 ## 持久积压观测接口
 
 DurableOutboxBacklog只描述持久后端的PendingCount、DeadCount及OldestPendingAgeMS，不把InMemoryOutbox.Snapshot当作数据库观测。实现须保留原来源、预算与后端事务可见性，读取失败不能当作零积压。数量和年龄不是投递权威、配额或清理许可；调用者必须检查错误，仍须周期轮询。MySQL与PostgreSQL持久store均提供此接口，分别见[MySQL积压观测](../naoutbox-mysql/README.md#持久积压观测)和[PostgreSQL积压观测](../naoutbox-pgsql/README.md#持久积压观测)。
+
+DurableOutboxChannelBacklog提供窄PendingCountChannel接口，按符合ValidChannelName的精确lane读取非死信待投数。未命中为0，失败不能解释为空积压，不支持通配、名称归一化或路由变更。可见性同样沿原事务，可能包含自己的未提交写入。当前MySQLOutbox实现此接口；不从核心接口存在推断其它后端已具备该能力。

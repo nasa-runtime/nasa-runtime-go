@@ -148,3 +148,11 @@ MaxOperations为1至1024，值副本共享追加与积压读取额度，覆盖�
 ErrBackend是安全默认摘要，errors.Is/As/Unwrap保留原[natx提交和回滚证据](../natx/README.md)。可确认的PostgreSQL提交拒绝保留CommitRejected，无法确认COMMIT结果时保留CommitUnknown。Unknown不等于回滚，不自动重跑业务、删除事件或伪造接纳成功。之后核验同ID同内容也只确认事件事实，不能代替完整业务事实的收敛。
 
 原期限不按步骤续期；取消不能伪造仍在运行的驱动、提交或日志已经结束。最终观察前状态及事务结果已经确定，日志异常不撤销持久事实；实际日志退出前保留操作额度。所有诊断借用`nalog.For("naoutbox-pgsql")`，固定有界门禁记录失败及恢复。发送前取消INFO，已经调用来源后的未知副作用保留ERROR，不输出SQL、连接材料、事件、租户、正文或原错误。
+
+## 组合写入的事务预检
+
+SourceIdentity 返回构造时冻结的来源描述，零值或空句柄返回无效身份；该描述不代替活跃事务。
+RequireTransaction(ctx) 在组合写入端生成材料前证明原来源的当前事务存在，拒绝时撤销已有
+SQL 作用域提交资格。预检不执行 SQL、取替代池或预留追加额度，也不保证后续事务仍然有效；
+AppendTransactional 仍须用同一原 context 再次核验。需要同业务原子保存结构化审计时，可用
+[PostgreSQL 审计适配器](../naaudit-pgsql/README.md)复用这些合同。

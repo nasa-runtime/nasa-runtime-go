@@ -58,7 +58,11 @@ func NewMySQLRetention(ctx context.Context, config RetentionConfig) (*MySQLReten
 		observeConfiguration(false)
 		return nil, err
 	}
-	p := config.Policy.Snapshot()
+	var policy naoutbox_core.OutboxRetentionPolicy
+	if config.Policy != nil {
+		policy = *config.Policy
+	}
+	p := policy.Snapshot()
 	if !p.Valid || nilSource(config.Source) || dispatchNil(config.Sessions) || config.MaxBatchBytes < 1 || config.MaxBatchBytes > 256<<20 || config.MaxPayloadBytes < 0 || config.MaxPayloadBytes > naoutbox_core.MaxPayloadBytes || (p.ArchiveRequired || p.DeleteDead) && dispatchNil(config.Archive) {
 		observeConfiguration(false)
 		return nil, ErrInvalid
@@ -102,7 +106,7 @@ func NewMySQLRetention(ctx context.Context, config RetentionConfig) (*MySQLReten
 	return &MySQLRetention{state: &retentionState{
 		sessions:     config.Sessions,
 		identity:     identity,
-		policy:       *config.Policy,
+		policy:       policy,
 		archive:      config.Archive,
 		routing:      routing,
 		quotas:       quotas,

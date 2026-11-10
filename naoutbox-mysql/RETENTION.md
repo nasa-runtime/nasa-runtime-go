@@ -21,7 +21,7 @@ if err != nil {
 report, err := retention.RetentionRound(ctx, time.Now().UnixMilli())
 ```
 
-Policy由[核心冻结策略](../naoutbox-core/RETENTION.md)构造，不在运行时替换。ArchiveRequired或DeleteDead任一开启都必须有非空归档端。BatchLimit为1至10000；MaxBatchBytes为1至256MiB，正文上限为0至1MiB。计入批字节的是固定逻辑开销、完整事件字段和通道，不是Go堆大小；SQL驱动、结果缓冲、归档副本及最多一条预读行另有开销。正文在SQL投影中先限幅，整个选中批次校验后才交付归档，头行过大明确失败，不跳行。
+Policy由[核心冻结策略](../naoutbox-core/RETENTION.md)构造，准备时先复制值句柄，检查与执行使用同一份声明；之后替换调用方包装不会重定向执行器，不在运行时替换。ArchiveRequired或DeleteDead任一开启都必须有非空归档端。BatchLimit为1至10000；MaxBatchBytes为1至256MiB，正文上限为0至1MiB。计入批字节的是固定逻辑开销、完整事件字段和通道，不是Go堆大小；SQL驱动、结果缓冲、归档副本及最多一条预读行另有开销。正文在SQL投影中先限幅，整个选中批次校验后才交付归档，头行过大明确失败，不跳行。
 
 实例值副本共享唯一轮次位，繁忙立即ErrRetentionBusy；无内部等待队列。InFlight在取池、SQL、归档及defer、物理退役和最终日志全部结束前为1。来源MaxSessions另外限制真实会话。宿主必须用完整资源或任务借用覆盖整个RetentionRound，再关闭归档端、池和日志；SQL会话绑定只覆盖其自身调用，不能代替执行器最终观察的外层借用。
 

@@ -2,7 +2,7 @@
 
 在原 MySQL 业务事务内持久竞争消息唯一标记，使消费去重与本地业务共同提交或回滚。只有目标消息
 复合主键冲突、且同事务精确锁定读取确认原标记，才返回 Duplicate；其它约束或 SQL 失败继续拒绝。
-导入 `nasa/nainbox-mysql`，包名 `nainbox_mysql`。
+导入 `nasa/nainbox-mysql`，包名 `nainbox_mysql`。需要统一输入确认边界时，使用[泛型 Process](PROCESS.md)拥有根事务，只在提交确认后交付 Applied 或 Duplicate。
 
 ## 接入原事务
 
@@ -41,7 +41,7 @@ return acknowledgeInput(ctx)
 原事务回滚后，标记与业务都撤销，后续重投可重新取得。外层 COMMIT 应答丢失时，服务端可能已经
 同时提交标记与业务；原消息保持未确认，重投由持久标记吸收，不自动重执原事务。可通过 errors.As
 保留的 natx.RunError 区分 CommitUnknown、回滚失败等原证据。需要通用已提交结果类型时参阅
-[Inbox 核心合同](../nainbox-core/README.md)，Claim 自身不交付已提交的 InboxProcess。
+[Inbox 核心合同](../nainbox-core/README.md)及[Process](PROCESS.md)，Claim 自身不交付已提交的 InboxProcess。
 
 受管应用可通过 `napp.BindSQLTransactions` 取得 SQLTransactionBinding 作为 Source，长期对象保存
 原绑定。先保护输入并排干全部真实业务及资源借用，再关闭来源和宿主持有的池；绑定退役后不能按

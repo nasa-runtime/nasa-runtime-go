@@ -1,4 +1,4 @@
-// Package nainbox_mysql 提供与业务共用原MySQL事务的持久Inbox标记，不在claim入口独立提交。
+// Package nainbox_mysql 提供同事务持久Inbox标记与提交确认后的泛型Process；claim不独立提交。
 package nainbox_mysql
 
 import (
@@ -48,11 +48,12 @@ type MySQLInbox struct {
 	state *inboxState
 }
 type inboxState struct {
-	source   TransactionSource
-	identity natx.SourceIdentity
-	limit    int64
-	active   atomic.Int64
-	faults   [3]nalog.EventGate
+	source        TransactionSource
+	identity      natx.SourceIdentity
+	limit         int64
+	active        atomic.Int64
+	faults        [3]nalog.EventGate
+	processFaults [3]nalog.EventGate
 }
 
 // NewMySQLInbox 业务作用：接流前冻结原生MySQL来源与有限并发，并只读核对同事务标记结构。
@@ -152,17 +153,11 @@ func (i *MySQLInbox) Claim(ctx context.Context, consumerName, messageID string) 
 	if _, cause := s.source.Conn(ctx); cause != nil {
 		return 0, core.NewInboxStoreError(reject(ctx, cause))
 	}
-	for {
-		active := s.active.Load()
-		if active >= s.limit {
-			category = 1
-			return 0, core.NewInboxStoreError(reject(ctx, ErrCapacity))
-		}
-		if s.active.CompareAndSwap(active, active+1) {
-			accepted = true
-			break
-		}
+	if !s.acquire() {
+		category = 1
+		return 0, core.NewInboxStoreError(reject(ctx, ErrCapacity))
 	}
+	accepted = true
 	var outcome core.InboxClaim
 	cause := s.source.Run(ctx, func(txCtx context.Context) error {
 		conn, err := s.source.Conn(txCtx)
@@ -176,6 +171,21 @@ func (i *MySQLInbox) Claim(ctx context.Context, consumerName, messageID string) 
 		return 0, core.NewInboxStoreError(reject(ctx, cause))
 	}
 	return outcome, nil
+}
+
+// acquire 业务作用：让事务内claim与整轮process共用固定真实操作额度，值副本不能绕过容量。
+// 参数说明: 无。
+// 返回：成功原子预留一个操作为true，满额立即false，不建立内部等待队列。
+func (s *inboxState) acquire() bool {
+	for {
+		active := s.active.Load()
+		if active >= s.limit {
+			return false
+		}
+		if s.active.CompareAndSwap(active, active+1) {
+			return true
+		}
+	}
 }
 
 // reject 业务作用：在无SQL的拒绝路径也锁存原环境事务失败，避免忽略Inbox拒绝后提交局部业务。

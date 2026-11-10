@@ -1,4 +1,4 @@
-// Package nainbox_pgsql 提供同事务持久Inbox标记与提交确认后的泛型Process；claim不独立提交。
+// Package nainbox_pgsql 提供同事务持久Inbox标记与提交确认后的泛型Process及独立持锁保留清理；claim不独立提交。
 package nainbox_pgsql
 
 import (

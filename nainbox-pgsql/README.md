@@ -3,6 +3,7 @@
 在固定 PostgreSQL 原业务事务内持久保存 Inbox 消费标记，使消息重投与本地业务副作用共同提交或
 回滚。冲突只指向命名消息主键，重复再以原事务精确锁定读取确认；其它唯一约束、检查约束与 SQL
 失败不会冒充已经消费。导入 `nasa/nainbox-pgsql`，包名 `nainbox_pgsql`。
+[独立保留清理](RETENTION.md)按重投视界保留标记，在原物理会话持锁下逐批删除到龄记录。
 需要统一输入确认边界时，可用[泛型Process](PROCESS.md)拥有根事务，明确提交后才交付Applied或Duplicate。
 
 ## 连接与原事务

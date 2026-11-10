@@ -4,6 +4,8 @@
 
 当前提供global、无配额的有界单轮与显式确定性失败预算，不创建后台调度、续租或发布任务，不提供lane、保留清理或提交通知。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
 
+准备dispatcher会在尚未安装路由时冻结空声明。进程已经[安装非global路由](CHANNEL.md)时，此global入口在SQL前返回ErrMode；dispatch-global与dispatch-lane使用不同owner_role，不能同时领取同一事件。只显式映射global的声明仍可使用本入口。
+
 ## 准备与接入
 
 迁移先执行[事件Schema](README.md#schema与共享模式)和DispatchOwnerSchema或等价DDL。后者创建public.outbox_dispatch_owner，五列分别为owner_role、lane、owner_id、fencing_token、lease_until_ms，使用字节精确的TEXT COLLATE C及BIGINT，主键固定为outbox_dispatch_owner_pkey(owner_role,lane)。构造只读核对永久普通表、无继承/RLS、五列内建类型与可空性、无生成或identity列、C排序及有效非延迟复合主键，不隐式DDL，不完整审计CHECK、触发器或权限。

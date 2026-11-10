@@ -39,7 +39,7 @@ CREATE INDEX outbox_retention_dead_idx ON public.outbox_event(dead_at_ms,id) WHE
 
 const insertEvent = `INSERT INTO public.outbox_event
  (event_id,aggregate_type,aggregate_id,event_type,payload,traceparent,tenant,channel,dispatched,attempts,dead,dead_at_ms,created_at_ms,dispatched_at_ms)
- VALUES($1,$2,$3,$4,$5,$6,$7,'global',FALSE,0,FALSE,NULL,FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT,NULL)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,FALSE,0,FALSE,NULL,FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT,NULL)
  ON CONFLICT ON CONSTRAINT outbox_event_event_id_key DO NOTHING`
 
 // closeRows 业务作用：释放元数据结果流的实际责任，同时保留读取及关闭失败。
@@ -57,6 +57,16 @@ func closeRows(rows *sql.Rows, cause error) error {
 // - conn：固定来源的当前事务连接。
 // 返回：UTF8、表、列、约束及global无配额事实符合时nil；不审计完整CHECK、DEFAULT或触发器，不修改既有状态。
 func validateSchema(ctx context.Context, conn natx.DBTX) error {
+	return validateSchemaWithRouting(ctx, conn, nil)
+}
+
+// validateSchemaWithRouting 业务作用：共用永久表和身份约束核对，按原冻结路由拒绝冲突的历史通道与配额账本。
+// 参数说明：
+// - ctx：原准备预算，覆盖所有查询及实际流关闭。
+// - conn：固定来源的同一事务连接。
+// - routing：冻结策略，nil或未启用lane时按global合同核对。
+// 返回：结构与持久模式一致时nil；不DDL、不改路由或移动已有事件。
+func validateSchemaWithRouting(ctx context.Context, conn natx.DBTX, routing *channelPolicy) error {
 	for _, query := range []string{
 		"SHOW server_encoding",
 		"SHOW client_encoding",
@@ -236,12 +246,18 @@ func validateSchema(ctx context.Context, conn natx.DBTX) error {
 		return ErrSchema
 	}
 	var incompatible bool
-	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.outbox_event WHERE channel<>'global' LIMIT 1)`).Scan(&incompatible); err != nil {
-		return err
-	}
-	if incompatible {
-		// 不掌握共享lane路由时不能把新事件写入默认通道，避免同一聚合被拆到多个顺序域。
-		return ErrMode
+	if routing != nil && routing.laneMode {
+		if err := validateStoredChannels(ctx, conn, routing); err != nil {
+			return err
+		}
+	} else {
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.outbox_event WHERE channel<>'global' LIMIT 1)`).Scan(&incompatible); err != nil {
+			return err
+		}
+		if incompatible {
+			// 未分片策略不能接纳已有lane事实，否则相同聚合会被拆入两个顺序域。
+			return ErrMode
+		}
 	}
 	var quota sql.NullString
 	if err := conn.QueryRowContext(ctx, `SELECT to_regclass('public.outbox_tenant_quota')::TEXT`).Scan(&quota); err != nil {

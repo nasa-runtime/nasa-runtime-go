@@ -2,7 +2,7 @@
 
 通过固定`natx.Source`将稳定Outbox事件与业务SQL放入同一个PostgreSQL事务。强制事务入口禁止独立提交回退，目标事件身份重复时核对完整不可变内容；相同ID携带不同正文、租户或路由字段会拒绝，并撤销已有事务的提交资格。
 
-当前提供global通道、无配额的持久追加、[持久租约投递](DISPATCH.md)及可选的[本地提交唤醒](#本地提交唤醒)。PostgreSQLDispatcher通过共享owner租约与fencing token保序发布有界前缀，并在一个短事务中原子确认；可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该位置不再阻塞后续事件的业务取舍，瞬态与未知结果不计。宿主负责调度与实际任务监督。没有lane路由、租户账本或保留清理。所有共享表参与者必须采用相同的global、无配额合同。
+当前提供无配额的持久追加、[冻结lane路由](CHANNEL.md)、global通道的[持久租约投递](DISPATCH.md)及可选的[本地提交唤醒](#本地提交唤醒)。PostgreSQLDispatcher通过共享owner租约与fencing token保序发布有界前缀，并在一个短事务中原子确认；可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该位置不再阻塞后续事件的业务取舍，瞬态与未知结果不计。宿主负责调度与实际任务监督。当前Go dispatcher只支持global，安装非global声明后拒绝准备；lane写入需要兼容共享lane租约协议的消费者。没有租户账本或保留清理，所有共享表参与者必须采用一致模式。
 
 ## 来源与接入
 
@@ -43,7 +43,7 @@ Append和AppendTransactional忽略自报event.Tenant，固定system归因；Appe
 
 正文允许任意字节，MaxPayloadBytes为0至1MiB，0只允许空正文；nil正文存非NULL空字节。Traceparent缺失存NULL，存在时1至64字节并原样传播，不验证W3C格式。调用期间不得并发修改事件正文或trace指针。
 
-INSERT只通过`ON CONFLICT ON CONSTRAINT outbox_event_event_id_key DO NOTHING`处理目标事件唯一约束。重复时在同一事务FOR UPDATE读取原行，核对aggregate_type、aggregate_id、event_type、完整payload、trace的存在与值、受信tenant和global通道，完全一致才nil。其它唯一约束、序列化、死锁或连接错误不会冒充重复成功。
+INSERT只通过`ON CONFLICT ON CONSTRAINT outbox_event_event_id_key DO NOTHING`处理目标事件唯一约束。重复时在同一事务FOR UPDATE读取原行，核对aggregate_type、aggregate_id、event_type、完整payload、trace的存在与值、受信tenant和本次冻结路由解析的channel，完全一致才nil。合法但不同的历史channel返回ErrConflict，非法持久lane返回ErrCorrupt；不能搬移或重新解释旧事件。其它唯一约束、序列化、死锁或连接错误不会冒充重复成功。
 
 读取在数据库端先限制元数据及payload返回量，再检查非NULL、当前策略和状态合法性；超限或损坏返回ErrCorrupt，内容不同返回ErrConflict。同ID不同正文、租户、trace或聚合身份不能自动变成成功。只按ID忽略冲突的其它发布参与者，其成功不能作为内容一致的证明。
 
@@ -51,13 +51,13 @@ INSERT只通过`ON CONFLICT ON CONSTRAINT outbox_event_event_id_key DO NOTHING`�
 
 ## schema与共享模式
 
-运行SQL固定`public.outbox_event`，不依赖会话search_path。Schema包含15个共享字段：BIGINT identity id、TEXT COLLATE C的事件与归因字段、BYTEA payload、BOOLEAN派发/死信标记、INTEGER attempts，以及BIGINT epoch毫秒时刻。创建时刻使用数据库clock_timestamp，不依赖会话时区；INSERT显式设置global、未派发、非死信、零attempt及空终态时刻。
+运行SQL固定`public.outbox_event`，不依赖会话search_path。Schema包含15个共享字段：BIGINT identity id、TEXT COLLATE C的事件与归因字段、BYTEA payload、BOOLEAN派发/死信标记、INTEGER attempts，以及BIGINT epoch毫秒时刻。创建时刻使用数据库clock_timestamp，不依赖会话时区；INSERT按冻结声明写入channel，默认global，同时显式设置未派发、非死信、零attempt及空终态时刻。
 
 启动检查要求UTF8服务端和客户端、永久普通表、无继承父子、无RLS/强制RLS，核对完整字段的内建类型、可空性、C排序、无生成表达式及id identity。目标PRIMARY和事件唯一约束必须命名正确、有效、非延迟，并只包含预期单列。额外唯一约束仍可能使追加失败，绝不被目标ON CONFLICT吸收。
 
 检查不完整审计CHECK、DEFAULT、触发器、权限及全部派发索引。宿主迁移维护完整合同，禁止运行中更改结构、客户端编码或安装改写事件身份、归因、正文或状态的触发器；同一来源的全部连接须保持相同数据库和编码配置。
 
-任何非global事件，或public.outbox_tenant_quota中存在任何账本行，都会使构造返回ErrMode。启动检查无法发现其它进程尚未产生事实的lane/配额配置；所有参与者须在开放写入前统一停用这些模式，运行期间不能单方面开启。开启受信归因不等于开启记账。
+默认global模式拒绝任何非global事件；显式lane模式按完整冻结声明核对历史通道，冲突返回ErrMode，包括已经派发或进入死信的行，详见[通道路由](CHANNEL.md)。所有模式均拒绝public.outbox_tenant_quota中的任何账本行，包括零计数行。启动检查无法发现其它进程尚未产生事实的路由或配额配置；所有参与者须在开放写入前统一模式，运行期间不能单方面改变。开启受信归因不等于开启记账。
 
 追加store不删除事件或标记派发，独立PostgreSQLDispatcher只确认本轮成功前缀；均不负责磁盘配额、备份、保留期或自动清理。清理和归档必须遵守持久派发及业务去重窗口，不能删除待投责任缓解空间压力。
 

@@ -27,8 +27,9 @@ const duplicateEvent = `SELECT
 // - conn：当前事务连接。
 // - expected：入口已确定租户及正文边界的事件。
 // - payloadLimit：当前冻结正文上限。
-// 返回：完全相同的global事件nil，内容不同ErrConflict；缺失或损坏事实拒绝，不授予新的业务执行资格。
-func verifyDuplicate(ctx context.Context, conn natx.DBTX, expected naoutbox_core.OutboxEvent, payloadLimit int) error {
+// - expectedChannel：本次原冻结路由解析的目标通道，历史行不得被重新解释或移动。
+// 返回：不可变内容与通道完全相同时nil，内容不同ErrConflict；缺失或损坏事实拒绝，不授予新的业务执行资格。
+func verifyDuplicate(ctx context.Context, conn natx.DBTX, expected naoutbox_core.OutboxEvent, payloadLimit int, expectedChannel string) error {
 	var aggregateType, aggregateID, eventType, payload, trace, tenant, channel sql.NullString
 	var payloadBytes sql.NullInt64
 	var tracePresent, dispatched, dead bool
@@ -52,11 +53,11 @@ func verifyDuplicate(ctx context.Context, conn natx.DBTX, expected naoutbox_core
 	if tracePresent {
 		stored.Traceparent = &trace.String
 	}
-	if naoutbox_core.ValidateEvent(stored, payloadLimit) != nil {
+	if naoutbox_core.ValidateEvent(stored, payloadLimit) != nil || !naoutbox_core.ValidChannelName(channel.String) {
 		return ErrCorrupt
 	}
 	sameTrace := expected.Traceparent == nil && stored.Traceparent == nil || expected.Traceparent != nil && stored.Traceparent != nil && *expected.Traceparent == *stored.Traceparent
-	if stored.AggregateType != expected.AggregateType || stored.AggregateID != expected.AggregateID || stored.EventType != expected.EventType || !bytes.Equal(stored.Payload, expected.Payload) || stored.Tenant != expected.Tenant || channel.String != "global" || !sameTrace {
+	if stored.AggregateType != expected.AggregateType || stored.AggregateID != expected.AggregateID || stored.EventType != expected.EventType || !bytes.Equal(stored.Payload, expected.Payload) || stored.Tenant != expected.Tenant || channel.String != expectedChannel || !sameTrace {
 		return ErrConflict
 	}
 	return nil

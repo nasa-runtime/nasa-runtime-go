@@ -81,6 +81,15 @@ func NewPostgreSQLDispatcher(ctx context.Context, config DispatcherConfig) (*Pos
 		// 准备不借用业务事务充当独立控制事务，拒绝也撤销原事务的提交资格。
 		return nil, reject(ctx, natx.ErrSessionInTransaction)
 	}
+	routing, err := frozenChannelRoutes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if routing.laneMode {
+		// dispatch-global与dispatch-lane是不同租约权威，当前入口不能在lane策略中开放。
+		observeConfiguration(false)
+		return nil, ErrMode
+	}
 	d := &PostgreSQLDispatcher{state: &dispatchState{
 		source:       config.Source,
 		identity:     identity,

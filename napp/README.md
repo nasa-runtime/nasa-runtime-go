@@ -299,13 +299,13 @@ Source.MaxSessions默认为0，不发布会话资源；设为1至1024时额外�
 handle, err := napp.Lookup[napp.SQLSessions](scope, "orders", napp.SQLSessionsResource)
 sessions, err := napp.BindSQLSessions(ctx, handle)
 err = sessions.WithSession(ctx, func(sessionCtx context.Context, session *natx.Session) error {
-    // 会话不隐含SQL事务；需要原子业务写入时使用SQLTransactions.Run。
+    // 会话不隐含SQL事务；保持原会话锁的原子写入使用Session.Transaction。
     var connectionID int64
     return session.Scan("SELECT CONNECTION_ID()", nil, &connectionID)
 })
 ```
 
-SQLSessionBinding为长期适配器保存句柄和原代际描述，每次WithSession重新借用。借用持续到闭包、SQL、结果流关闭、实际物理退役及终态日志全部退出；禁止把Session或它的工作泄漏到未等待的后台任务。绑定不暴露Source、Raw、池关闭或来源撤权权限，退役后不转向同名新应用。会话必须传播原context，不能嵌套在事务或另一会话中；调用者必须处理绑定拒绝和业务错误。
+SQLSessionBinding为长期适配器保存句柄和原代际描述，每次WithSession重新借用。借用持续到闭包、SQL、Session.Transaction的完整提交或回滚、结果流关闭、实际物理退役及终态日志全部退出；禁止把Session或它的工作泄漏到未等待的后台任务。绑定不暴露Source、Raw、池关闭或来源撤权权限，退役后不转向同名新应用。会话必须传播原context，不能嵌套在普通事务或另一会话中；调用者必须处理绑定拒绝和业务错误。同会话事务不接入SQLTransactions的REQUIRED域或提交后通知。
 
 StopAdmission无I/O撤销新的外层事务和独占会话，已有同源事务仍可嵌套完成。Drain等待取池、业务、物理提交或回滚、连接归还、全部AfterCommit通知及独占会话真实退役；观察超时不释放连接池。SQLTransactions.InFlight返回外层事务与独占会话之和，SQLSessions.InFlightSessions只计会话。随后资源目录撤销新Handle.Use并等待既有借用和日志退出，最后才进入组件Close。提交未知、回滚证据及通知错误沿natx原合同，不自动重试业务或补偿外部效果。
 

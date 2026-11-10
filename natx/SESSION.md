@@ -2,7 +2,7 @@
 
 `Source.WithSession`为会话锁、持有连接的派发器等流程保留同一个物理SQL连接。作用域结束时始终关闭并弃置原连接，首个驱动关闭失败永久保留；持锁连接不会因普通池归还而继续服务后续业务。
 
-Session按数据库会话语义执行SQL，autocommit遵守连接配置。闭包返回错误不会回滚此前已提交的语句；需要原子业务写入时使用Source.Run。显式发送BEGIN/COMMIT的结果也不会由会话入口自动解释成natx提交裁决。
+Session按数据库会话语义执行SQL，autocommit遵守连接配置。闭包返回错误不会回滚此前已提交的语句。同一数据库业务事务使用Source.Run；需要保持原会话锁并在同一物理连接上原子写入时使用Session.Transaction。显式发送BEGIN/COMMIT的结果不会由会话入口自动解释成natx提交裁决。
 
 ## 开启与使用
 
@@ -46,11 +46,43 @@ return source.WithSession(ctx, func(scopeCtx context.Context, session *natx.Sess
 
 全部SQL使用WithSession原context派生的固定期限，不接受逐语句新预算。闭包获得的scopeCtx用于其它同步工作；SQL方法不会因传入其它context而延长预算，因为其签名不接收context。
 
-一个Session只允许一个实际SQL方法，重入或并发立即ErrSessionBusy，并使原作用域失败。SQL、消费或关闭的首错停止该Session后续SQL；即使闭包吞掉错误，WithSession仍返回失败。调用者不得在方法返回前并发修改参数引用，不得把Rows或依赖它的工作移交给未等待的后台任务。
+一个Session只允许一个实际SQL方法或一项完整Transaction，重入或并发立即ErrSessionBusy，并使原作用域失败。SQL、消费或关闭的首错停止该Session后续SQL；即使闭包吞掉错误，WithSession仍返回失败。调用者不得在方法返回前并发修改参数引用，不得把Rows或依赖它的工作移交给未等待的后台任务。
 
 Session值副本共享原门禁和连接，没有Raw、Close、BeginTx、Prepare或池访问权。保存的Session在作用域结束后返回ErrSessionClosed；保存的scopeCtx也不能通过命名Run、包级Run或包级Conn回退到独立池。包级Conn在该context内返回nil，其它独立作用域调用返回ErrSessionInScope，并影响原活跃Session的结果。
 
-WithSession不能进入已有业务事务：同来源环境事务会被标记rollback-only，跨来源保留ErrSourceMismatch；均在取池前拒绝。所有关键业务SQL仍应留在原Source.Run中，不能借独占会话绕开事务归属。
+WithSession不能进入已有业务事务：同来源环境事务会被标记rollback-only，跨来源保留ErrSourceMismatch；均在取池前拒绝。业务DAO仍应留在原Source.Run中；同会话原子控制流程使用下述结构化入口，不能混接两个事务域。
+
+## 同会话原子事务
+
+`Session.Transaction(action)`在原连接上执行一次原生BEGIN、同步业务闭包和一次COMMIT或ROLLBACK。不会额外取池，连接池最大连接数为1也可使用。MySQL的GET_LOCK等会话控制权跨COMMIT继续由原连接持有；事务成功后原Session仍可查询或开始下一笔事务，最终物理退役仍由WithSession承担。
+
+```go
+return session.Transaction(func(txCtx context.Context, tx *natx.SessionTransaction) error {
+    if _, err := tx.Exec("INSERT INTO handled_event(event_id) VALUES(?)", eventID); err != nil {
+        return err
+    }
+    _, err := tx.Exec("DELETE FROM pending_event WHERE event_id=?", eventID)
+    return err
+})
+```
+
+示例采用MySQL占位符。SessionTransaction仅提供Exec、Scan、Query，含义与会话方法一致，没有Raw、Prepare、Commit、Rollback或池访问权。SQL必须由宿主控制并参数化；库不解析SQL。不得在结构化入口中自行发送事务控制语句或执行MySQL隐式提交DDL，也不得在尚未结束的手工事务中调用Transaction。
+
+子context继承WithSession的原总期限，不能逐阶段续期。BEGIN迟到返回会复验原期限和作用域，再决定是否进入业务；业务闭包必须等待全部SQL与defer。回调返回时先关闭子SQL准入，等待实际SQL及Rows.Close，再提交或回滚。保留的子句柄立即失效；子context在事务实际收尾后取消。
+
+该context不具有REQUIRED事务、普通DAO或提交后通知能力。命名或包级Run、Conn、MandatoryConn、WithSession、AfterCommit和AfterCommitOnce均拒绝，并撤销活跃作用域的提交资格。不得重入原Session的方法或嵌套Transaction；即使忽略这些错误也只能回滚。成功后需要的外部动作由宿主在确认提交后显式执行，并自行处理幂等与崩溃恢复。
+
+| 结果 | 证据与后果 |
+| --- | --- |
+| nil | 原COMMIT确认；最终观察已返回。之后的外层会话清理失败不会撤销已经落地的事务 |
+| BusinessRollback或RollbackOnly | COMMIT未尝试；RollbackError为空才表示原驱动确认回滚 |
+| RollbackFailure | 原业务首因与RollbackError均保留，不能声称写入已撤销 |
+| CommitRejected | 仅依据受支持PostgreSQL驱动的明确结构化数据库拒绝证据，不交付成功 |
+| CommitUnknown | 已进入COMMIT但回包不确定；不能推断未提交、回滚或盲目重执 |
+
+失败通过RunError保留提交裁决和原错误，外层会话失败可能合并多份证据，使用errors.As读取。BEGIN失败不进入业务，COMMIT失败不再尝试ROLLBACK或重执闭包。业务panic或Goexit先排干子SQL并回滚，再继续传播；panic伴随回滚失败时PanicError同时保留原值和失败。驱动事务阶段的panic或Goexit转为固定错误；COMMIT阶段仍按Unknown处理。
+
+完整BEGIN、业务、驱动及其defer、COMMIT/ROLLBACK和最终日志占用原Session的唯一执行位和来源会话额度。取消只能请求停止，不能证明驱动退出；已确认COMMIT也不会因随后取消而改写成失败。观察日志panic或Goexit可能使调用方拿不到返回值，不能据此重执。事务失败后原Session停止后续SQL，外层仍完成物理退役；尚未确认的关闭证据仍永久保护原Source。
 
 ## 真实责任与容量
 

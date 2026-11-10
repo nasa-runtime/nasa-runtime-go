@@ -210,10 +210,14 @@ func (s *Source) Run(ctx context.Context, fn func(context.Context) error) error 
 // 参数说明:
 //   - ctx: 本来源 Run 传播的事务 context。
 //
-// 返回: 同来源连接；缺少事务、作用域关闭或来源身份不符时返回错误，不访问其它池。
+// 返回: 同来源连接；会话、缺少事务、作用域关闭或来源身份不符时拒绝，不访问其它池。
 func (s *Source) Conn(ctx context.Context) (DBTX, error) {
 	if s == nil || s.state == nil {
 		return nil, ErrSourceInvalid
+	}
+	if session := fromSession(ctx); session != nil {
+		// 独占会话及其结构化事务只使用原交付句柄，不能经DAO入口借出另一个事务域。
+		return nil, session.refuse(ErrSessionInScope)
 	}
 	state := fromCtx(ctx)
 	if state == nil {

@@ -35,7 +35,7 @@ type sessionAccounting struct {
 
 type sessionKey struct{}
 
-// Session仅在原WithSession作用域开放SQL，不暴露Raw、Close、池或事务提交权接口。
+// Session仅在原WithSession作用域开放SQL及结构化事务，不暴露Raw、Close、池或直接Commit/Rollback接口。
 type Session struct {
 	state *sessionState
 }
@@ -50,6 +50,7 @@ type sessionState struct {
 	done        chan struct{}
 	failure     error
 	interrupted bool
+	driver      string
 }
 
 type sessionFailure struct {
@@ -213,6 +214,7 @@ func (s *Source) WithSession(ctx context.Context, action func(context.Context, *
 		cancel: cancel,
 		active: true,
 		done:   make(chan struct{}),
+		driver: state.identity.Driver,
 	}
 	scope.ctx = context.WithValue(scopeCtx, sessionKey{}, scope)
 	// 取池可能消耗全部原期限；闭包尚未进入时拒绝继续，仍完成已取得连接的真实退役。

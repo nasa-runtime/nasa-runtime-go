@@ -34,6 +34,10 @@ func registerNotification(ctx context.Context, key any, callback func(context.Co
 	if ctx == nil {
 		return nil, ErrInvalidCall
 	}
+	if session := fromSession(ctx); session != nil {
+		// 会话事务不拥有REQUIRED通知账本，拒绝同时撤销原作用域，防止静默遗漏提交后意图。
+		return nil, session.refuse(ErrSessionInScope)
+	}
 	state := fromCtx(ctx)
 	if state == nil {
 		return nil, ErrNoTx

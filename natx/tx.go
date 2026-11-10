@@ -1,6 +1,7 @@
 // Package natx 提供通过 context.Context 传播的本地数据库事务。
 // 嵌套 Run 共享外层事务，内层失败使整个事务只能回滚；连接池由安装方拥有。
 // 仅识别指定PostgreSQL驱动的确定性COMMIT拒绝，其它提交错误保守报告Unknown。
+// 独占Session支持在原物理连接上执行结构化事务，完整驱动与物理退役责任由原会话排干。
 package natx
 
 import (
@@ -339,8 +340,12 @@ func Conn(ctx context.Context) DBTX {
 // 参数说明:
 //   - ctx: 必须由活跃 Run 传播的 context。
 //
-// 返回: 当前事务连接；缺少事务返回 ErrNoTx，作用域关闭返回 ErrTxClosed。
+// 返回: 当前事务连接；会话context拒绝并撤销原作用域资格，缺少事务为ErrNoTx，关闭为ErrTxClosed。
 func MandatoryConn(ctx context.Context) (DBTX, error) {
+	if session := fromSession(ctx); session != nil {
+		// 同连接会话事务不伪装为REQUIRED事务，忽略错误也不能让调用方继续提交部分意图。
+		return nil, session.refuse(ErrSessionInScope)
+	}
 	if state := fromCtx(ctx); state != nil {
 		state.mu.Lock()
 		defer state.mu.Unlock()

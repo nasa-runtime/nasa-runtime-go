@@ -19,26 +19,29 @@ const pollDispatch = `SELECT id,
  FROM public.outbox_event WHERE NOT dispatched AND NOT dead ORDER BY id ASC LIMIT $2 FOR UPDATE`
 
 const markDispatched = `UPDATE public.outbox_event SET dispatched=TRUE,dispatched_at_ms=FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT
- WHERE id=$1 AND event_id=$2 AND channel='global' AND NOT dispatched AND NOT dead`
+ WHERE id=$1 AND event_id=$2 AND channel=$3 AND NOT dispatched AND NOT dead`
 
 type dispatchRow struct {
 	id    int64
 	event naoutbox_core.OutboxEvent
 }
 
-// validateDispatchMode 业务作用：每轮接流前复验现存global与无配额事实，不能省略另一模式的共同记账。
+// validateDispatchMode 业务作用：每轮接流前复验原协议的无配额事实，未分片协议另拒绝lane记录。
 // 参数说明：
 // - ctx：原控制事务预算。
 // - conn：本次固定来源事务连接。
-// 返回：没有非global事件和配额账本行时nil，任何不兼容事实拒绝，不改写记录。
-func validateDispatchMode(ctx context.Context, conn natx.DBTX) error {
+// - lane：已由冻结声明选择的独立lane协议。
+// 返回：当前协议兼容且没有配额账本行时nil，任何不兼容事实拒绝，不改写记录。
+func validateDispatchMode(ctx context.Context, conn natx.DBTX, lane bool) error {
 	var incompatible bool
-	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.outbox_event WHERE channel<>'global' LIMIT 1)`).Scan(&incompatible); err != nil {
-		return err
-	}
-	if incompatible {
-		// lane使用不同owner主键，缺乏共同权威时不能领取global候选。
-		return ErrMode
+	if !lane {
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.outbox_event WHERE channel<>'global' LIMIT 1)`).Scan(&incompatible); err != nil {
+			return err
+		}
+		if incompatible {
+			// lane使用不同owner主键，缺乏共同权威时不能领取global候选。
+			return ErrMode
+		}
 	}
 	var quota sql.NullString
 	if err := conn.QueryRowContext(ctx, `SELECT to_regclass('public.outbox_tenant_quota')::TEXT`).Scan(&quota); err != nil {
@@ -63,13 +66,26 @@ func validateDispatchMode(ctx context.Context, conn natx.DBTX) error {
 // - limit：已校验的最大候选行数。
 // 返回：字节预算内升序前缀；头行锁等待、损坏、关闭或提交失败拒绝，不跳过头部改变顺序。
 func (s *dispatchState) poll(ctx context.Context, claim dispatchClaim, limit int) ([]dispatchRow, error) {
+	if claim.channel != s.channel {
+		// 候选域必须与原已确认的权威一致，不能用另一lane的token领取本lane。
+		return nil, ErrDispatchAuthority
+	}
 	pending := make([]dispatchRow, 0, limit)
 	err := s.run(ctx, func(txCtx context.Context, conn natx.DBTX) error {
 		// owner锁覆盖读取与本事务提交，接管者不能在候选复验后插入新的权威。
 		if err := ensureOwner(txCtx, conn, claim); err != nil {
 			return err
 		}
-		rows, err := conn.QueryContext(txCtx, pollDispatch, s.payloadLimit, limit)
+		statement := pollDispatch
+		args := []any{
+			s.payloadLimit,
+			limit,
+		}
+		if s.channel != "" {
+			statement = pollChannelDispatch
+			args = append(args, s.channel)
+		}
+		rows, err := conn.QueryContext(txCtx, statement, args...)
 		if err != nil {
 			return err
 		}
@@ -85,6 +101,16 @@ func (s *dispatchState) poll(ctx context.Context, claim dispatchClaim, limit int
 			}
 			if row.id <= previous {
 				return closeRows(rows, ErrDispatchCorrupt)
+			}
+			if s.channel != "" {
+				// 整批路由归属必须先于首次发布确认，拒绝其它声明写入的错lane事件而不移动旧行。
+				if s.routing == nil {
+					return closeRows(rows, ErrMode)
+				}
+				expected, err := s.routing.routes.Resolve(row.event.AggregateType)
+				if err != nil || expected != s.channel {
+					return closeRows(rows, ErrMode)
+				}
 			}
 			previous = row.id
 			if size > s.byteLimit-used {
@@ -142,13 +168,18 @@ func readDispatchRow(rows *sql.Rows, payloadLimit int) (dispatchRow, int64, erro
 // - rows：已经得到下游接纳的精确有序前缀。
 // 返回：全部更新且COMMIT确认时nil；失权、零回执或提交未知均保留未确认分类，不逐行部分提交。
 func (s *dispatchState) acknowledge(ctx context.Context, claim dispatchClaim, rows []dispatchRow) error {
+	if claim.channel != s.channel {
+		// 确认不得跨协议借用权威，否则同一事件可能被两个顺序域独立确认。
+		return ErrDispatchAuthority
+	}
+	_, channel := dispatchAuthority(s.channel)
 	return s.run(ctx, func(txCtx context.Context, conn natx.DBTX) error {
 		// 先锁定并复验权威再更改事件，接管必须等本事务完成，不能在复验与结果写之间越过fencing。
 		if err := ensureOwner(txCtx, conn, claim); err != nil {
 			return err
 		}
 		for _, row := range rows {
-			result, err := conn.ExecContext(txCtx, markDispatched, row.id, row.event.EventID)
+			result, err := conn.ExecContext(txCtx, markDispatched, row.id, row.event.EventID, channel)
 			if err != nil {
 				return err
 			}

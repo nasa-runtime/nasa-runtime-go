@@ -21,7 +21,7 @@ const DispatchOwnerSchema = `CREATE TABLE public.outbox_dispatch_owner (
 CREATE INDEX outbox_dispatch_owner_lease_idx ON public.outbox_dispatch_owner(lease_until_ms,owner_role,lane);`
 
 const claimDispatchOwner = `INSERT INTO public.outbox_dispatch_owner(owner_role,lane,owner_id,fencing_token,lease_until_ms)
- VALUES('dispatch-global','global',$1,1,FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT+30000)
+ VALUES($2,$3,$1,1,FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT+30000)
  ON CONFLICT ON CONSTRAINT outbox_dispatch_owner_pkey DO UPDATE SET owner_id=EXCLUDED.owner_id,
  fencing_token=outbox_dispatch_owner.fencing_token+1,
  lease_until_ms=FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT+30000
@@ -30,12 +30,13 @@ const claimDispatchOwner = `INSERT INTO public.outbox_dispatch_owner(owner_role,
  RETURNING fencing_token`
 
 const ensureDispatchOwner = `SELECT fencing_token FROM public.outbox_dispatch_owner
- WHERE owner_role='dispatch-global' AND lane='global' AND owner_id=$1 AND fencing_token=$2
+ WHERE owner_role=$3 AND lane=$4 AND owner_id=$1 AND fencing_token=$2
  AND lease_until_ms>=FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT FOR UPDATE`
 
 type dispatchClaim struct {
-	id    string
-	token int64
+	id      string
+	token   int64
+	channel string
 }
 
 // validateOwnerSchema 业务作用：只读核对持久权威的永久表、字节精确字段与复合主键，拒绝被隐藏或分裂的租约。
@@ -82,7 +83,7 @@ func validateOwnerSchema(ctx context.Context, conn natx.DBTX) error {
 	return nil
 }
 
-// claim 业务作用：以数据库时钟原子创建或接管global权威，提交确认前不向外发布claim。
+// claim 业务作用：以数据库时钟原子创建或接管原协议的固定lane权威，提交确认前不向外发布claim。
 // 参数说明：
 // - ctx：原轮次预算。
 // 返回：成功提交后交付随机owner与正token；其它owner未到期返回空claim，损坏或代际耗尽拒绝。
@@ -91,12 +92,16 @@ func (s *dispatchState) claim(ctx context.Context) (dispatchClaim, error) {
 	if _, err := rand.Read(entropy[:]); err != nil {
 		return dispatchClaim{}, ErrDispatchEntropy
 	}
-	claim := dispatchClaim{id: hex.EncodeToString(entropy[:])}
+	claim := dispatchClaim{
+		id:      hex.EncodeToString(entropy[:]),
+		channel: s.channel,
+	}
+	role, lane := dispatchAuthority(s.channel)
 	err := s.run(ctx, func(txCtx context.Context, conn natx.DBTX) error {
-		if err := validateDispatchMode(txCtx, conn); err != nil {
+		if err := validateDispatchMode(txCtx, conn, s.channel != ""); err != nil {
 			return err
 		}
-		err := conn.QueryRowContext(txCtx, claimDispatchOwner, claim.id).Scan(&claim.token)
+		err := conn.QueryRowContext(txCtx, claimDispatchOwner, claim.id, role, lane).Scan(&claim.token)
 		if err == nil {
 			if claim.token <= 0 {
 				return ErrDispatchCorrupt
@@ -110,7 +115,7 @@ func (s *dispatchState) claim(ctx context.Context) (dispatchClaim, error) {
 		var expired bool
 		if err := conn.QueryRowContext(txCtx, `SELECT fencing_token,lease_until_ms,octet_length(owner_id),
  lease_until_ms<FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT FROM public.outbox_dispatch_owner
- WHERE owner_role='dispatch-global' AND lane='global' FOR UPDATE`).Scan(&token, &lease, &ownerBytes, &expired); err != nil {
+ WHERE owner_role=$1 AND lane=$2 FOR UPDATE`, role, lane).Scan(&token, &lease, &ownerBytes, &expired); err != nil {
 			return err
 		}
 		if token <= 0 || lease < 0 || ownerBytes < 1 || ownerBytes > 64 {
@@ -138,7 +143,8 @@ func (s *dispatchState) claim(ctx context.Context) (dispatchClaim, error) {
 // 返回：原权威尚未过期为nil；失权或证据不足时在任何后续动作前拒绝。
 func ensureOwner(ctx context.Context, conn natx.DBTX, claim dispatchClaim) error {
 	var token int64
-	if err := conn.QueryRowContext(ctx, ensureDispatchOwner, claim.id, claim.token).Scan(&token); err != nil {
+	role, lane := dispatchAuthority(claim.channel)
+	if err := conn.QueryRowContext(ctx, ensureDispatchOwner, claim.id, claim.token, role, lane).Scan(&token); err != nil {
 		if err == sql.ErrNoRows {
 			return ErrDispatchAuthority
 		}
@@ -156,10 +162,15 @@ func ensureOwner(ctx context.Context, conn natx.DBTX, claim dispatchClaim) error
 // - claim：原已提交的owner与token。
 // 返回：续租事务明确提交时nil；过期、被接管、SQL或COMMIT未知都拒绝本次发布。
 func (s *dispatchState) renew(ctx context.Context, claim dispatchClaim) error {
+	if claim.channel != s.channel {
+		// 不能借其它协议或lane的已提交token为当前执行器续租。
+		return ErrDispatchAuthority
+	}
+	role, lane := dispatchAuthority(claim.channel)
 	return s.run(ctx, func(txCtx context.Context, conn natx.DBTX) error {
 		result, err := conn.ExecContext(txCtx, `UPDATE public.outbox_dispatch_owner SET lease_until_ms=FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT+30000
- WHERE owner_role='dispatch-global' AND lane='global' AND owner_id=$1 AND fencing_token=$2
- AND lease_until_ms>=FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT`, claim.id, claim.token)
+ WHERE owner_role=$3 AND lane=$4 AND owner_id=$1 AND fencing_token=$2
+ AND lease_until_ms>=FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT`, claim.id, claim.token, role, lane)
 		return exactOwnerWrite(result, err)
 	})
 }
@@ -170,9 +181,14 @@ func (s *dispatchState) renew(ctx context.Context, claim dispatchClaim) error {
 // - claim：原owner与token，不按名称重新获取。
 // 返回：原释放事务明确提交时nil，失权或失败保留证据；异常轮次不调用此入口。
 func (s *dispatchState) release(ctx context.Context, claim dispatchClaim) error {
+	if claim.channel != s.channel {
+		// 旧轮次只能释放自身原权威，跨lane token不能缩短另一租约。
+		return ErrDispatchAuthority
+	}
+	role, lane := dispatchAuthority(claim.channel)
 	return s.run(ctx, func(txCtx context.Context, conn natx.DBTX) error {
 		result, err := conn.ExecContext(txCtx, `UPDATE public.outbox_dispatch_owner SET lease_until_ms=0
- WHERE owner_role='dispatch-global' AND lane='global' AND owner_id=$1 AND fencing_token=$2`, claim.id, claim.token)
+ WHERE owner_role=$3 AND lane=$4 AND owner_id=$1 AND fencing_token=$2`, claim.id, claim.token, role, lane)
 		return exactOwnerWrite(result, err)
 	})
 }

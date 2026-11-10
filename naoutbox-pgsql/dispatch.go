@@ -47,6 +47,8 @@ type PostgreSQLDispatcher struct {
 type dispatchState struct {
 	source       TransactionSource
 	identity     natx.SourceIdentity
+	channel      string
+	routing      *channelPolicy
 	batchLimit   int
 	byteLimit    int64
 	payloadLimit int
@@ -68,6 +70,16 @@ type dispatchPublisher struct {
 // - config：原生pq、pgx或固定受管事务绑定，批次1至1024、字节1至256MiB、正文0至1MiB。
 // 返回：global无配额的单轮dispatcher；配置、schema或模式不符拒绝，不执行DDL或取得池关闭权。
 func NewPostgreSQLDispatcher(ctx context.Context, config DispatcherConfig) (*PostgreSQLDispatcher, error) {
+	return newPostgreSQLDispatcher(ctx, config, "")
+}
+
+// newPostgreSQLDispatcher 业务作用：按冻结路由协议准备有界单轮，拒绝两种owner角色同时开放同一持久顺序域。
+// 参数说明：
+// - ctx：独立准备原预算。
+// - config：同代际原生来源或受管事务绑定及有限批次配置。
+// - channel：空串使用未分片协议，合法非空名称选择独立lane。
+// 返回：完成事件与owner合同核对的执行器；配置、模式或SQL失败不开放发布。
+func newPostgreSQLDispatcher(ctx context.Context, config DispatcherConfig, channel string) (*PostgreSQLDispatcher, error) {
 	if ctx == nil || nilSource(config.Source) || config.MaxBatch < 1 || config.MaxBatch > 1024 || config.MaxBatchBytes < 1 || config.MaxBatchBytes > 256<<20 || config.MaxPayloadBytes < 0 || config.MaxPayloadBytes > naoutbox_core.MaxPayloadBytes {
 		observeConfiguration(false)
 		return nil, ErrInvalid
@@ -85,20 +97,22 @@ func NewPostgreSQLDispatcher(ctx context.Context, config DispatcherConfig) (*Pos
 	if err != nil {
 		return nil, err
 	}
-	if routing.laneMode {
-		// dispatch-global与dispatch-lane是不同租约权威，当前入口不能在lane策略中开放。
+	if routing.laneMode != (channel != "") {
+		// dispatch-global与dispatch-lane使用不同主键，冻结策略必须先确定协议，包含global回退lane。
 		observeConfiguration(false)
 		return nil, ErrMode
 	}
 	d := &PostgreSQLDispatcher{state: &dispatchState{
 		source:       config.Source,
 		identity:     identity,
+		channel:      channel,
+		routing:      routing,
 		batchLimit:   config.MaxBatch,
 		byteLimit:    config.MaxBatchBytes,
 		payloadLimit: config.MaxPayloadBytes,
 	}}
 	if err := d.state.run(ctx, func(txCtx context.Context, conn natx.DBTX) error {
-		if err := validateSchema(txCtx, conn); err != nil {
+		if err := validateSchemaWithRouting(txCtx, conn, routing); err != nil {
 			return err
 		}
 		return validateOwnerSchema(txCtx, conn)
@@ -106,7 +120,7 @@ func NewPostgreSQLDispatcher(ctx context.Context, config DispatcherConfig) (*Pos
 		return nil, dispatchFailure(err)
 	}
 	observeConfiguration(true)
-	outboxLogger.Info("PostgreSQL outbox dispatcher prepared", "operation", "dispatch_prepared", "max_batch", config.MaxBatch, "max_batch_bytes", config.MaxBatchBytes, "max_payload_bytes", config.MaxPayloadBytes)
+	outboxLogger.Info("PostgreSQL outbox dispatcher prepared", "operation", "dispatch_prepared", "lane_mode", channel != "", "max_batch", config.MaxBatch, "max_batch_bytes", config.MaxBatchBytes, "max_payload_bytes", config.MaxPayloadBytes)
 	if err := ctx.Err(); err != nil {
 		return nil, dispatchFailure(err)
 	}
@@ -159,7 +173,7 @@ func (d *PostgreSQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_
 		}
 		s.observe(cause, category)
 	}()
-	if ctx == nil || nilDispatchPublisher(publisher) || limit < 1 || limit > s.batchLimit || dlt && (maxAttempts < 1 || maxAttempts > 2147483647) {
+	if ctx == nil || nilDispatchPublisher(publisher) || limit < 1 || limit > s.batchLimit || dlt && (maxAttempts < 1 || maxAttempts > 2147483647 || s.channel != "") {
 		return result, reject(ctx, ErrInvalid)
 	}
 	if cause := ctx.Err(); cause != nil {

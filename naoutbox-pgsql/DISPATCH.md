@@ -2,7 +2,7 @@
 
 `PostgreSQLDispatcher.DispatchBatch`通过共享owner表的数据库租约和递增fencing token协调global单轮投递。候选按当前可见待投行的id升序，发布在数据库事务外进行，成功前缀在复验原owner的同一短事务中原子确认。事件跨重投保留原event_id，下游必须持久幂等。
 
-当前提供global、无配额的有界单轮与显式确定性失败预算，不创建后台调度、续租或发布任务，不提供lane、保留清理或提交通知。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
+当前提供global及独立lane的无配额有界单轮，global入口还可显式启用确定性失败预算。不创建后台调度、续租或发布任务，不提供保留清理或自动轮询。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
 
 准备dispatcher会在尚未安装路由时冻结空声明。进程已经[安装非global路由](CHANNEL.md)时，此global入口在SQL前返回ErrMode；dispatch-global与dispatch-lane使用不同owner_role，不能同时领取同一事件。只显式映射global的声明仍可使用本入口。
 
@@ -44,6 +44,32 @@ Publisher同步执行，只有明确接纳或业务去重成功才能返回nil�
 子context到期会请求发布端停止，dispatcher仍等待实际调用与defer退出，不能丢弃仍运行的工作。迟到nil保留下游接纳事实，同时停止新后缀；若原owner仍有效，原成功前缀仍可确认。实际调用拖过租约到期后，原实例不能再确认或发送后缀。已经开始的外部I/O不能由数据库fencing撤销；租约过期接管期间，旧调用仍可能产生远端效果，因此必须按稳定event_id幂等，不能从owner互斥推导跨资源exactly-once或所有历史调用的完成顺序。
 
 普通DispatchBatch对Terminal或Transient错误均只停止后缀，不累计attempts、标死或删除事件。成功前缀仍须通过原权威确认。publisher异常发生在报告交付前时，不确认本批，已经被接纳的前缀可能重投。终态日志失败同样不能撤回接纳或已提交的事实。
+
+## 独立lane租约投递
+
+先在任何组件准备前安装至少包含一个非global目标的[冻结路由](CHANNEL.md)，再准备固定单通道的PostgreSQLLaneDispatcher：
+
+```go
+dispatcher, err := naoutbox_pgsql.NewPostgreSQLLaneDispatcher(ctx, config, "orders")
+if err != nil {
+    return err
+}
+result, err := dispatcher.DispatchBatch(ctx, publisher, 64)
+```
+
+config为相同的DispatcherConfig，来源、批次、字节与正文预算沿用上述边界。构造只读审计完整历史路由及事件、owner表合同；非法名称、未开启lane模式或历史冲突均拒绝。执行器只保留单个冻结channel和原来源，值副本共享唯一轮次资格，不建立按lane增长的全局状态或后台工作。
+
+共享owner主键为`(owner_role='dispatch-lane', lane=channel)`，随机owner及递增token限定本轮权威。lane模式的global回退通道同样使用dispatch-lane角色；未分片入口的`(dispatch-global,global)`是另一份权威，不能混用。相同lane的全部语言和进程竞争同一owner行，不同lane独立推进；共享表参与者必须统一路由和协议。
+
+claim、续租、复验与释放均绑定原角色、lane、owner及token。claim提交未知不交付资格，每次发布前原续租明确提交后才调用下游；失权立即停止后续动作。候选事务锁定并复验原owner，再按精确channel、待投状态及id升序读取有界批次，等待被锁头行，不跳过它。完整字段、路由归属和字节预算核对及读取事务提交完成后才发布，错lane记录使整批拒绝，不自动搬移。
+
+成功前缀在一个短事务中再次锁定原owner并更新精确id、event_id、channel及待投状态，全部精确一行并COMMIT确认后才计Acknowledged。零回执、任一更新失败或提交未知不交付整前缀确认；数据库可能已经提交未知结果，不能因此重放发布或SQL。旧owner不能确认或释放接管者的新token。异常轮次不提前释放，租约等待数据库时钟到期，token耗尽不回绕。
+
+首个发布失败阻塞本lane后缀，普通入口不累计attempts或进入死信。其它lane可继续工作，外部发布不持有SQL事务，因此同一来源连接池上限为1也可在其等待时运行其它lane的短事务；仍须满足来源事务额度和宿主并发限制。
+
+每条发布使用原总预算内最多25秒的子context，期限到达仍等待真实Publisher和defer退出，迟到接纳保留Report并停止新后缀。原SQL Source的在途数只覆盖短事务，外部发布期间可以为0，不能替代执行器InFlight。受管应用应把精确dispatcher业务接口登记为资源，并在完整Handle.Use内同步调用，或用完整受监督任务覆盖轮次及最终日志；保护入口后必须等待这些真实责任，再关闭池和日志。
+
+停止来源后，迟到Publisher的接纳不能授予新的确认事务：报告可保留Published而Acknowledged为0，持久行仍待投并由后续owner幂等收敛。关闭观察超时不提前归还完整资源借用。每轮检查无配额账本，任何账本行均拒绝；日志只输出固定类别和数量，不包含lane、owner、token或事件材料。
 
 ## 显式确定性死信预算
 

@@ -1,5 +1,5 @@
 // Package naoutbox_pgsql 提供同事务Outbox追加、持久租约fencing投递与显式确定性死信预算。
-// 写侧可安装冻结lane路由，投递侧使用global无配额模式；可显式接入本地提交唤醒，不提供后台调度或保留清理。
+// 写侧可安装冻结lane路由，投递侧支持global或独立lane的无配额模式；可显式接入本地提交唤醒，不提供后台调度或保留清理。
 package naoutbox_pgsql
 
 import (

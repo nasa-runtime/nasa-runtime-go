@@ -55,6 +55,9 @@ Disabled 是后端的运行声明；创建设置本身不会关闭已有门禁�
 Pending 和 Extra 的版本列表必须非空、严格升序且唯一。Details 返回独立副本；普通格式化只输出固定
 类别，不展开版本、SQL、schema、endpoint 或任意原错误。`errors.Is(err, migration.Dirty)` 等可识别类别。
 原 cause 只供宿主显式读取；主动遍历错误链时由宿主负责原错误方法及其材料边界。
+InvalidLockTimeout 可以记录零预算被要求正数的后端阶段拒绝，也可以记录超过一年的预算；这不改变
+MigrationSettings.LockTimeoutMS=0 表示不追加锁截止的合法语义。NonTransactionalTimeout 携带原版本
+和正的阶段毫秒，不能代替实际 SQL、探针或物理关闭已经退出的证据。
 
 MigrationReport.Valid 只检查模式与计数是否自洽：只有 Apply 可声明正的应用数量，应用数不能超过
 声明数。它不是数据库提交凭据，不能把事务内执行、响应超时或未确认提交记成已完成迁移。

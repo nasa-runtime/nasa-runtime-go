@@ -17,6 +17,7 @@ import (
 var ErrInvalid = errors.New("namigrate: invalid migration declaration")
 var ErrBusy = errors.New("namigrate: MySQL gate already active")
 var ErrApplyUnsupported = errors.New("namigrate: MySQL apply execution unavailable")
+var ErrNonTransactionalUnsupported = errors.New("namigrate: MySQL nontransactional execution declaration unsupported")
 
 type MySQLMigrationGateConfig struct {
 	Source      *natx.Source
@@ -84,6 +85,11 @@ func NewMySQLMigrationGate(ctx context.Context, config MySQLMigrationGateConfig)
 	if settings.Mode == core.Apply {
 		state.scripts = make([]MigrationScript, len(config.Scripts))
 		for i, script := range config.Scripts {
+			if script.state.nonTransactional {
+				// 本后端按SQLx普通包装维护dirty与提交事实，不能把该包装当作已经提供无事务执行合同。
+				observePreparation(ctx, false)
+				return nil, ErrNonTransactionalUnsupported
+			}
 			state.scripts[i] = *script
 		}
 		sort.Slice(state.scripts, func(i, j int) bool {

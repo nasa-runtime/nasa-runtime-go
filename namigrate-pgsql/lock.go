@@ -11,6 +11,7 @@ import (
 type lockBudget struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
+	expire   context.CancelFunc
 	deadline time.Time
 	timer    *time.Timer
 	done     chan struct{}
@@ -25,23 +26,40 @@ type lockBudget struct {
 // - timeoutMS：已经验证的锁阶段毫秒预算，零不追加截止。
 // 返回：只有附加计时器可停止的派生context，不用新的预算替换父期限。
 func newLockBudget(parent context.Context, started time.Time, timeoutMS uint64) *lockBudget {
+	return newPhaseBudget(parent, started, timeoutMS, nil)
+}
+
+// newPhaseBudget 业务作用：为一段实际工作设置单次附加期限，超时可同时撤销原SQL会话而正常结束只关闭子context。
+// 参数说明：
+// - parent：全程保留的原父预算。
+// - started：本阶段入口固定时刻。
+// - timeoutMS：已验证的阶段预算，零不追加截止。
+// - onExpire：仅在附加期限耗尽时调用的内部会话取消能力，可为空。
+// 返回：正常停止不会取消原会话；过期取消与已开始回调的实际退出均可同步观察。
+func newPhaseBudget(parent context.Context, started time.Time, timeoutMS uint64, onExpire context.CancelFunc) *lockBudget {
 	ctx, cancel := context.WithCancel(parent)
 	b := &lockBudget{
 		ctx:    ctx,
 		cancel: cancel,
+	}
+	b.expire = func() {
+		cancel()
+		if onExpire != nil {
+			onExpire()
+		}
 	}
 	if timeoutMS != 0 {
 		b.deadline = started.Add(time.Duration(timeoutMS) * time.Millisecond)
 		b.done = make(chan struct{})
 		b.timer = time.AfterFunc(time.Until(b.deadline), func() {
 			defer close(b.done)
-			cancel()
+			b.expire()
 		})
 	}
 	return b
 }
 
-// finish 业务作用：在取锁确认或失败收尾时停止附加期限，避免迟到timer取消随后只读阶段。
+// finish 业务作用：在阶段确认或失败收尾时停止附加期限，避免迟到timer取消随后已退出该阶段的工作。
 // 参数说明: 无。
 // 返回：本附加期限已耗尽时true；停止与已开始的取消回调同步完成，可重复调用，不延长父context。
 func (b *lockBudget) finish() bool {
@@ -53,7 +71,7 @@ func (b *lockBudget) finish() bool {
 			}
 			b.expired = !time.Now().Before(b.deadline)
 			if b.expired {
-				b.cancel()
+				b.expire()
 			}
 		}
 	})

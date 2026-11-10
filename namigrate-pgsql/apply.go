@@ -20,7 +20,7 @@ func qualifiedCatalog(schema string) string {
 	return `"` + schema + `"."_sqlx_migrations"`
 }
 
-// applyScripts 业务作用：在原会话锁内审计catalog并逐份提交普通事务脚本，异常仍保留外层已确认下界。
+// applyScripts 业务作用：在原会话锁内审计catalog并按脚本事务声明应用迁移，异常仍保留外层已确认下界。
 // 参数说明：
 // - ctx：原父执行与日志任务元数据。
 // - session：已经持有同域会话锁的原物理连接。
@@ -29,13 +29,14 @@ func qualifiedCatalog(schema string) string {
 // - pid：原backend身份。
 // - comparison：当前锁内已完成且允许应用的历史比较。
 // - report：外层拥有的已确认提交下界，不能由后续失败或异常倒扣。
+// - cancelGate：非事务阶段超时必须停止整份原会话，不另取连接继续。
 // 返回：全部pending脚本及必要记账确认才nil；任一步不确认立即停止，不重试SQL或把等待超时当作回滚。
-func (s *pgsqlGateState) applyScripts(ctx context.Context, session *natx.Session, database string, key, pid int64, comparison *core.MigrationComparison, report *core.MigrationReport) error {
+func (s *pgsqlGateState) applyScripts(ctx context.Context, session *natx.Session, database string, key, pid int64, comparison *core.MigrationComparison, report *core.MigrationReport, cancelGate context.CancelFunc) error {
 	if err := checkAuthority(session.Scan, database, key, pid, ""); err != nil {
 		return err
 	}
 	table := qualifiedCatalog(s.schema)
-	// 不改造已有表；创建后仍审计原对象，避免相似字段、RLS或非事务历史取得发布资格。
+	// 不改造已有表；创建后仍审计原对象，避免相似字段、RLS或不完整历史取得发布资格。
 	ddl := `CREATE TABLE IF NOT EXISTS ` + table + ` (
 version BIGINT PRIMARY KEY,
 description TEXT NOT NULL,
@@ -60,6 +61,12 @@ execution_time BIGINT NOT NULL
 	}
 	for _, script := range s.scripts {
 		if !pending[script.Version] {
+			continue
+		}
+		if script.NonTransactional {
+			if err := s.applyNonTransactional(ctx, session, database, key, pid, table, script, report, cancelGate); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := s.applyScript(ctx, session, database, key, pid, table, script, report); err != nil {

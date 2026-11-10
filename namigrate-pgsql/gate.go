@@ -1,4 +1,4 @@
-// Package namigrate_pgsql 提供绑定原生PostgreSQL独占会话的迁移启动门禁与普通事务脚本应用。
+// Package namigrate_pgsql 提供绑定原生PostgreSQL独占会话的迁移门禁、事务应用与有完成证据的非事务应用。
 package namigrate_pgsql
 
 import (
@@ -30,6 +30,7 @@ type PostgreSQLMigrationGateConfig struct {
 	Settings    *core.MigrationSettings
 	Embedded    []core.EmbeddedMigration
 	Scripts     []*MigrationScript
+	Evidence    []NonTransactionalEvidenceConfig
 	IgnoreExtra bool
 	Schema      string
 	Topology    SessionTopology
@@ -46,17 +47,18 @@ type pgsqlGateState struct {
 	mode          core.MigrationMode
 	embedded      []core.EmbeddedMigration
 	scripts       []MigrationScriptSnapshot
+	evidence      map[int64]NonTransactionalEvidenceConfig
 	ignoreExtra   bool
 	schema        string
 	lockTimeoutMS uint64
 	active        atomic.Bool
-	faults        [4]nalog.EventGate
+	faults        [5]nalog.EventGate
 }
 
 // NewPostgreSQLMigrationGate 业务作用：冻结迁移门禁和原PostgreSQL来源，避免启动期间候选修改改变历史裁决。
 // 参数说明：
 // - ctx：独立准备预算，已有SQL作用域拒绝并撤销原提交资格。
-// - config：已准备原生来源、模式、schema及互斥的元数据或脚本；Apply只接受真实普通事务脚本。
+// - config：已准备原生来源、模式、schema及互斥的元数据或真实脚本；非事务脚本须另绑定完成证据。
 // 返回：显式门禁；非法来源或声明拒绝，不取池、执行DDL、启动后台任务或关闭宿主资源。
 func NewPostgreSQLMigrationGate(ctx context.Context, config PostgreSQLMigrationGateConfig) (*PostgreSQLMigrationGate, error) {
 	if err := natx.RequireIndependentContext(ctx); err != nil {
@@ -92,6 +94,11 @@ func NewPostgreSQLMigrationGate(ctx context.Context, config PostgreSQLMigrationG
 		observePreparation(ctx, false)
 		return nil, err
 	}
+	evidence, err := freezeEvidence(scripts, config.Evidence)
+	if err != nil {
+		observePreparation(ctx, false)
+		return nil, err
+	}
 	state := &pgsqlGateState{
 		source:        *config.Source,
 		identity:      identity,
@@ -103,6 +110,7 @@ func NewPostgreSQLMigrationGate(ctx context.Context, config PostgreSQLMigrationG
 	}
 	if settings.Mode == core.Apply {
 		state.scripts = scripts
+		state.evidence = evidence
 	}
 	observePreparation(ctx, true)
 	gateLogger.InfoContext(ctx, "PostgreSQL migration gate prepared", "operation", "prepared", "mode", settings.Mode.String(), "embedded", len(embedded))
@@ -112,7 +120,7 @@ func NewPostgreSQLMigrationGate(ctx context.Context, config PostgreSQLMigrationG
 	return &PostgreSQLMigrationGate{state: state}, nil
 }
 
-// Run 业务作用：在业务开放前持原会话锁核对迁移历史，并按显式Apply声明提交普通事务脚本。
+// Run 业务作用：在业务开放前持原会话锁核对历史，并按显式Apply声明执行脚本及发布已确认完成事实。
 // 参数说明：
 // - ctx：取池、查询、真实行关闭、物理退役与日志共用的原取消及期限，不得携带SQL作用域。
 // 返回：Validate或Disabled摘要；Apply失败可保留此前已确认应用下界，必须先检查错误，提交未知不能解释为已经回滚。
@@ -152,6 +160,7 @@ func (g *PostgreSQLMigrationGate) Run(ctx context.Context) (report core.Migratio
 		}, nil
 	}
 	var verdict error
+	var executionFailure *core.MigrationError
 	budget := newLockBudget(ctx, started, s.lockTimeoutMS)
 	defer budget.cancel()
 	defer budget.finish()
@@ -189,7 +198,10 @@ func (g *PostgreSQLMigrationGate) Run(ctx context.Context) (report core.Migratio
 				if s.mode == core.Apply {
 					verdict = comparison.EnsureApplicable(s.ignoreExtra)
 					if verdict == nil {
-						if cause := s.applyScripts(scopeCtx, session, database, key, pid, comparison, &report); cause != nil {
+						if cause := s.applyScripts(scopeCtx, session, database, key, pid, comparison, &report, budget.cancel); cause != nil {
+							if known, ok := cause.(*core.MigrationError); ok {
+								executionFailure = known
+							}
 							return cause
 						}
 					}
@@ -220,6 +232,13 @@ func (g *PostgreSQLMigrationGate) Run(ctx context.Context) (report core.Migratio
 		return report, failure
 	}
 	if err != nil {
+		if executionFailure != nil {
+			if executionFailure.Kind() == core.NonTransactionalTimeout {
+				category = 4
+			}
+			failure, _ := core.NewMigrationError(executionFailure.Details(), err)
+			return report, failure
+		}
 		if ctx.Err() != nil {
 			category = 2
 		}

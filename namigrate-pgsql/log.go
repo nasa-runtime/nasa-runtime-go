@@ -60,6 +60,8 @@ func (s *pgsqlGateState) observe(ctx context.Context, cause error, category int,
 			gateLogger.WarnContext(ctx, "PostgreSQL migration gate capacity unavailable", "operation", "busy", "suppressed", event.Suppressed)
 		case 3:
 			gateLogger.WarnContext(ctx, "PostgreSQL migration lock wait expired", "operation", "lock_timeout", "suppressed", event.Suppressed)
+		case 4:
+			gateLogger.ErrorContext(ctx, "PostgreSQL nontransactional migration state unconfirmed", "operation", "nontransactional_timeout", "confirmed_applied", report.Applied, "suppressed", event.Suppressed)
 		case 2:
 			gateLogger.InfoContext(ctx, "PostgreSQL migration gate canceled", "operation", "canceled", "confirmed_applied", report.Applied, "suppressed", event.Suppressed)
 		default:

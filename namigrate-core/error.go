@@ -111,7 +111,7 @@ func NewMigrationError(details MigrationErrorDetails, cause error) (*MigrationEr
 	case LockTimeout:
 		valid = details.Version == nil && len(details.Versions) == 0 && details.TimeoutMS <= MaxMigrationLockTimeoutMS
 	case InvalidLockTimeout:
-		valid = details.Version == nil && len(details.Versions) == 0 && details.TimeoutMS > MaxMigrationLockTimeoutMS
+		valid = details.Version == nil && len(details.Versions) == 0 && (details.TimeoutMS == 0 || details.TimeoutMS > MaxMigrationLockTimeoutMS)
 	case NonTransactionalTimeout:
 		valid = details.Version != nil && len(details.Versions) == 0 && details.TimeoutMS > 0
 	default:

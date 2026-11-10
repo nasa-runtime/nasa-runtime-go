@@ -11,10 +11,10 @@ type MigrationScript = namigrate.MigrationScript
 type MigrationScriptConfig = namigrate.MigrationScriptConfig
 type MigrationScriptSnapshot = namigrate.MigrationScriptSnapshot
 
-// NewMigrationScript 业务作用：冻结普通事务迁移的原SQL和SQLx SHA384，避免后端切换改变历史身份。
+// NewMigrationScript 业务作用：冻结迁移的原SQL、显式事务声明和SQLx SHA384，避免后端切换改变历史身份。
 // 参数说明：
 // - config：明确业务版本、描述和受信原SQL，遵守统一UTF8、NUL和长度边界。
-// 返回：不可变脚本或稳定声明拒绝，不连接数据库、不解释非事务标记或授予执行权限。
+// 返回：不可变脚本或稳定声明拒绝，不连接数据库、不解释正文注释或授予执行权限。
 func NewMigrationScript(config MigrationScriptConfig) (*MigrationScript, error) {
 	return namigrate.NewMigrationScript(config)
 }

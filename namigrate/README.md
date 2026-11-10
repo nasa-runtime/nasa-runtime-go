@@ -37,7 +37,10 @@ NewMigrationScript 接收明确的 Version、Description 和 SQL，冻结原始 
 
 脚本和列表在安装后不可改变原门禁。Metadata 只交付独立版本与摘要，Validate 不保留 SQL 正文；
 Apply 冻结脚本句柄并按版本排序，原对象被重新赋值也不改变已安装脚本。Snapshot 是明确需要正文时
-的完整视图；普通格式化只输出固定类型。Transactional=true 对应普通 SQLx 声明，不证明 DDL 可回滚。
+的完整视图；普通格式化只输出固定类型。NonTransactional 默认 false，Metadata.Transactional 为其
+反值，均不改变原 SQL 摘要。普通 SQLx 声明不证明 MySQL DDL 可回滚；MySQL Apply 明确拒绝
+NonTransactional=true，返回 ErrNonTransactionalUnsupported，不把默认事务路径冒作非事务恢复。
+该冻结脚本也供 [PostgreSQL](../namigrate-pgsql/README.md) 的显式完成证据路径使用。
 
 SQL 必须来自受信迁移材料，本包不提供 SQL 沙箱、语法或权限审核。不得把请求参数拼入脚本，也不得
 让脚本切换数据库、操纵迁移锁、事务控制或必要历史。正文整份交给原驱动；多语句需要宿主明确配置

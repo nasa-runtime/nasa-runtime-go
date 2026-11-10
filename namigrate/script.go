@@ -13,9 +13,10 @@ const MaxMigrationDescriptionBytes = 1024
 const MaxMigrationScriptBytes = 16 << 20
 
 type MigrationScriptConfig struct {
-	Version     int64
-	Description string
-	SQL         string
+	Version          int64
+	Description      string
+	SQL              string
+	NonTransactional bool
 }
 
 // MigrationScript保存受信迁移正文及其原始字节摘要，普通诊断不展开SQL。
@@ -24,33 +25,36 @@ type MigrationScript struct {
 }
 
 type migrationScriptState struct {
-	version     int64
-	description string
-	sql         string
-	checksum    [48]byte
+	version          int64
+	description      string
+	sql              string
+	checksum         [48]byte
+	nonTransactional bool
 }
 
 type MigrationScriptSnapshot struct {
-	Valid       bool
-	Version     int64
-	Description string
-	SQL         string
-	Checksum    []byte
+	Valid            bool
+	Version          int64
+	Description      string
+	SQL              string
+	Checksum         []byte
+	NonTransactional bool
 }
 
 // NewMigrationScript 业务作用：冻结受信迁移正文，并按SQLx原始UTF8字节计算SHA384用于核对已应用历史。
 // 参数说明：
-// - config：明确业务版本、1至1024字节描述及1至1MiB SQL；文本须为UTF8且不含NUL。
+// - config：明确业务版本、1至1024字节描述、1至1MiB SQL及显式非事务声明；文本须为UTF8且不含NUL。
 // 返回：不可变脚本；非法或超限拒绝，不trim、不拆分SQL、不连接数据库或授予执行权限。
 func NewMigrationScript(config MigrationScriptConfig) (*MigrationScript, error) {
 	if len(config.Description) == 0 || len(config.Description) > MaxMigrationDescriptionBytes || len(config.SQL) == 0 || len(config.SQL) > MaxMigrationSQLBytes || !utf8.ValidString(config.Description) || !utf8.ValidString(config.SQL) || strings.IndexByte(config.Description, 0) >= 0 || strings.IndexByte(config.SQL, 0) >= 0 {
 		return nil, ErrInvalid
 	}
 	return &MigrationScript{state: &migrationScriptState{
-		version:     config.Version,
-		description: strings.Clone(config.Description),
-		sql:         strings.Clone(config.SQL),
-		checksum:    sha512.Sum384([]byte(config.SQL)),
+		version:          config.Version,
+		description:      strings.Clone(config.Description),
+		sql:              strings.Clone(config.SQL),
+		checksum:         sha512.Sum384([]byte(config.SQL)),
+		nonTransactional: config.NonTransactional,
 	}}, nil
 }
 
@@ -62,17 +66,18 @@ func (s *MigrationScript) Snapshot() MigrationScriptSnapshot {
 		return MigrationScriptSnapshot{}
 	}
 	return MigrationScriptSnapshot{
-		Valid:       true,
-		Version:     s.state.version,
-		Description: s.state.description,
-		SQL:         s.state.sql,
-		Checksum:    append([]byte(nil), s.state.checksum[:]...),
+		Valid:            true,
+		Version:          s.state.version,
+		Description:      s.state.description,
+		SQL:              s.state.sql,
+		Checksum:         append([]byte(nil), s.state.checksum[:]...),
+		NonTransactional: s.state.nonTransactional,
 	}
 }
 
 // Metadata 业务作用：只交付历史核对所需版本与原正文摘要，不让校验门禁持有SQL或推断可逆执行能力。
 // 参数说明: 无。
-// 返回：有效脚本的独立描述；空或零值返回ErrInvalid，不以空checksum代表有效迁移。
+// 返回：有效脚本的独立描述，Transactional为NonTransactional的反值；空或零值返回ErrInvalid，不以空checksum代表有效迁移。
 func (s *MigrationScript) Metadata() (core.EmbeddedMigration, error) {
 	if s == nil || s.state == nil {
 		return core.EmbeddedMigration{}, ErrInvalid
@@ -80,7 +85,7 @@ func (s *MigrationScript) Metadata() (core.EmbeddedMigration, error) {
 	return core.EmbeddedMigration{
 		Version:       s.state.version,
 		Checksum:      append([]byte(nil), s.state.checksum[:]...),
-		Transactional: true,
+		Transactional: !s.state.nonTransactional,
 	}, nil
 }
 

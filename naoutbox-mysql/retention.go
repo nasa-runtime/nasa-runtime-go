@@ -54,6 +54,7 @@ type retentionState struct {
 // - config：原生同代事务与会话来源、不可变策略、借入归档端及1至256MiB批字节和0至1MiB正文上限。
 // 返回：只提供显式单轮的执行器；需收据但未配置归档、结构或来源不符均拒绝，不迁移DDL或关闭宿主池。
 func NewMySQLRetention(ctx context.Context, config RetentionConfig) (*MySQLRetention, error) {
+	// 准备角色不能混入可回滚业务作用域，拒绝也撤销原提交资格，避免形成独立治理的半完成状态。
 	if err := natx.RequireIndependentContext(ctx); err != nil {
 		observeConfiguration(false)
 		return nil, err
@@ -68,6 +69,7 @@ func NewMySQLRetention(ctx context.Context, config RetentionConfig) (*MySQLReten
 		return nil, ErrInvalid
 	}
 	identity := config.Source.Identity()
+	// 事务与持锁会话必须属于同一原生来源代际，不能按同名来源换池取得独立提交权。
 	if identity.Generation == 0 || identity.Driver != "github.com/go-sql-driver/mysql.MySQLDriver" || config.Sessions.Identity() != identity {
 		observeConfiguration(false)
 		return nil, ErrInvalid
@@ -134,6 +136,7 @@ func (r *MySQLRetention) RetentionRound(ctx context.Context, nowMS int64) (repor
 		}
 		s.observe(err, category, report)
 	}()
+	// 独立治理不能加入业务SQL作用域；拒绝必须保留原作用域的撤权，不能以忽略错误继续提交。
 	if cause := natx.RequireIndependentContext(ctx); cause != nil {
 		if cause == context.Canceled || cause == context.DeadlineExceeded {
 			category = 2
@@ -149,6 +152,7 @@ func (r *MySQLRetention) RetentionRound(ctx context.Context, nowMS int64) (repor
 	}
 	roundCtx, cancel := context.WithDeadline(ctx, started.Add(budget))
 	defer cancel()
+	// 原归档、SQL或收尾尚未真正结束时拒绝替代轮次，防止同一实例重叠执行治理副作用。
 	if !s.active.CompareAndSwap(false, true) {
 		category = 1
 		return report, ErrRetentionBusy

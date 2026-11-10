@@ -1,6 +1,6 @@
 # 冻结保留策略候选
 
-OutboxRetentionPolicy保存不可变的最小保留窗口、单批候选上限、单轮预算和死信处置声明。它只准备配置，不安装全局策略、验证外部审批、归档事件或执行SQL删除。[MySQL保留角色](../naoutbox-mysql/RETENTION.md)可显式执行受窗口、收据和批准约束的终态清理；PostgreSQL适配器尚未提供清理入口。创建候选不会改变任何持久事件。
+OutboxRetentionPolicy保存不可变的最小保留窗口、单批候选上限、单轮预算和死信处置声明。它只准备配置，不安装全局策略、验证外部审批、归档事件或执行SQL删除。[MySQL保留角色](../naoutbox-mysql/RETENTION.md)和[PostgreSQL保留角色](../naoutbox-pgsql/RETENTION.md)可显式执行受窗口、收据和批准约束的终态清理；创建候选不会改变任何持久事件。
 
 ```go
 deadAgeMS := int64(30 * 24 * 60 * 60 * 1000)

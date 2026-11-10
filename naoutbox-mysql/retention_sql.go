@@ -61,6 +61,7 @@ func retentionOldestSQL(dead bool) string {
 // 返回：明确归属本会话才nil；NULL、失权或SQL失败均拒绝副作用。
 func checkRetentionAuthority(reader retentionReader) error {
 	var owned sql.NullBool
+	// 只有同一原物理会话仍被服务端认定持锁才能继续；NULL或失权都不能作为正常空批次放行。
 	if err := reader.Scan(checkRetention, nil, &owned); err != nil {
 		return err
 	}

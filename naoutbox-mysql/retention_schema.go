@@ -67,6 +67,7 @@ func validateRetentionSchema(ctx context.Context, conn natx.DBTX, dead bool) err
 	if err := conn.QueryRowContext(ctx, `SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='outbox_dead_disposal'`).Scan(&engine); err != nil {
 		return err
 	}
+	// 非事务引擎不能与源行删除共同回滚，必须在开放死信处置前拒绝该持久合同。
 	if engine != "InnoDB" {
 		return ErrSchema
 	}

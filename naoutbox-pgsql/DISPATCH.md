@@ -2,7 +2,7 @@
 
 `PostgreSQLDispatcher.DispatchBatch`通过共享owner表的数据库租约和递增fencing token协调global单轮投递。候选按当前可见待投行的id升序，发布在数据库事务外进行，成功前缀在复验原owner的同一短事务中原子确认。事件跨重投保留原event_id，下游必须持久幂等。
 
-当前提供global及独立lane的有界单轮，均可显式启用确定性失败预算及[租户在飞配额](QUOTA.md)。不创建后台调度、续租或发布任务，不提供保留清理或自动轮询。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
+当前提供global及独立lane的有界单轮，均可显式启用确定性失败预算及[租户在飞配额](QUOTA.md)。不创建后台调度、续租、发布任务或自动轮询；到龄终态由[独立保留角色](RETENTION.md)清理。宿主负责调度、退避和实际任务监督。不能用advisory lock代替共享owner协议，也不能以本地goroutine退出或日志恢复推断未知远端效果已经消失。
 
 准备dispatcher会在尚未安装路由时冻结空声明。进程已经[安装非global路由](CHANNEL.md)时，此global入口在SQL前返回ErrMode；dispatch-global与dispatch-lane使用不同owner_role，不能同时领取同一事件。只显式映射global的声明仍可使用本入口。
 
@@ -83,7 +83,7 @@ PostgreSQLDispatcher与PostgreSQLLaneDispatcher均提供`DispatchBatchWithDLT(ct
 
 失败记账COMMIT被拒绝时，FailedAttempts为0、DeadLettered为false，持久计数与时刻全部回滚；此前另一个事务中已确认的成功前缀仍保留。COMMIT未知时两个字段也保持零值，但数据库可能已完成计数与死信转换，原CommitUnknown证据继续保留，不自动重试本轮。确认后的释放租约或诊断失败不能撤回已知死信事实。进入死信不改写Report.FirstError，不增加Published或伪装下游已接纳。
 
-该入口按冻结声明在死信离流时同事务释放名额，不删除事件，不支持死信回放、人工审批、归档或保留清理；不得直接重置dead、attempts、dead_at_ms模拟业务回放。死信事务先提交再输出WARN，诊断、释放及实际轮次退出前继续保留轮次资格；异常观察不提前释放原租约。后续普通投递会跳过持久dead行。
+该入口按冻结声明在死信离流时同事务释放名额，不删除事件，不支持死信回放、人工审批或归档；独立保留角色清理死信时仍需批准和真实归档收据。不得直接重置dead、attempts、dead_at_ms模拟业务回放。死信事务先提交再输出WARN，诊断、释放及实际轮次退出前继续保留轮次资格；异常观察不提前释放原租约。后续普通投递会跳过持久dead行。
 
 ## 结果、预算与关闭
 

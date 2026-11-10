@@ -1,6 +1,6 @@
 # 归档收据确认
 
-OutboxArchive描述宿主提供的持久幂等归档端，ArchiveReceipt绑定原稳定EventID。ConfirmArchiveReceipt负责先重查、后按需写入并核对精确身份；它只确认归档事实，不提供归档存储、SQL删除、后台任务或清理权威。[MySQL保留角色](../naoutbox-mysql/RETENTION.md)在独立会话权威下使用匹配收据，再按终态、窗口和批准决定删除。
+OutboxArchive描述宿主提供的持久幂等归档端，ArchiveReceipt绑定原稳定EventID。ConfirmArchiveReceipt负责先重查、后按需写入并核对精确身份；它只确认归档事实，不提供归档存储、SQL删除、后台任务或清理权威。[MySQL保留角色](../naoutbox-mysql/RETENTION.md)和[PostgreSQL保留角色](../naoutbox-pgsql/RETENTION.md)在各自独立权威下使用匹配收据，再按终态、窗口和批准决定删除。
 
 ```go
 receipt, err := naoutbox_core.ConfirmArchiveReceipt(roundCtx, event, archive)

@@ -25,13 +25,15 @@ type dispatchPublisher struct {
 	session    *natx.Session
 	publisher  naoutbox_core.OutboxPublisher
 	backendErr error
+	channel    string
 }
 
-// validateDispatchSession 业务作用：复验当前连接可按global无配额且自动提交的合同执行持久确认。
+// validateDispatchSessionMode 业务作用：发布前复验原连接字符集、自动提交与无配额模式，未分片入口另拒绝lane事实。
 // 参数说明：
 // - session：本轮唯一原生会话。
-// 返回：字符集、自动提交和已存在模式事实兼容时nil；不改变连接配置或任何持久记录。
-func validateDispatchSession(session *natx.Session) error {
+// - lane：已由冻结声明选择的独立lane协议。
+// 返回：连接与模式兼容时nil；不修改配置或账本，失败不开放发布。
+func validateDispatchSessionMode(session *natx.Session, lane bool) error {
 	var client, connection, results string
 	var autocommit int
 	if err := session.Scan(`SELECT @@character_set_client,@@character_set_connection,@@character_set_results,@@autocommit`, nil, &client, &connection, &results, &autocommit); err != nil {
@@ -41,12 +43,14 @@ func validateDispatchSession(session *natx.Session) error {
 		return ErrSchema
 	}
 	var incompatible bool
-	if err := session.Scan(`SELECT EXISTS(SELECT 1 FROM outbox_event WHERE BINARY channel<>BINARY 'global' LIMIT 1)`, nil, &incompatible); err != nil {
-		return err
-	}
-	if incompatible {
-		// 不同lane拥有不同锁域，混用全局锁会失去共同顺序权威，必须在任何发布前拒绝。
-		return ErrMode
+	if !lane {
+		if err := session.Scan(`SELECT EXISTS(SELECT 1 FROM outbox_event WHERE BINARY channel<>BINARY 'global' LIMIT 1)`, nil, &incompatible); err != nil {
+			return err
+		}
+		if incompatible {
+			// 不同lane拥有不同锁域，混用全局锁会失去共同顺序权威，必须在任何发布前拒绝。
+			return ErrMode
+		}
 	}
 	var quotaTables int
 	if err := session.Scan(`SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='outbox_tenant_quota'`, nil, &quotaTables); err != nil {
@@ -69,8 +73,23 @@ func validateDispatchSession(session *natx.Session) error {
 // - session：取得GET_LOCK的同一会话。
 // 返回：当前连接仍拥有原数据库锁时nil；证据缺失或SQL失败拒绝，不改用新连接获取权威。
 func checkDispatchAuthority(session *natx.Session) error {
+	return checkDispatchAuthorityMode(session, "")
+}
+
+// checkDispatchAuthorityMode 业务作用：按原协议复验同一物理会话的锁权威，禁止跨lane或退回未分片锁。
+// 参数说明：
+// - session：取得GET_LOCK的同一会话。
+// - channel：空串表示未分片锁，其余为冻结lane名称。
+// 返回：原锁当前仍归本会话时nil；缺失、失权或SQL失败立即拒绝后续动作。
+func checkDispatchAuthorityMode(session *natx.Session, channel string) error {
 	var owned sql.NullBool
-	if err := session.Scan(`SELECT IS_USED_LOCK(SHA2(CONCAT('nasa-outbox:',DATABASE()),256))=CONNECTION_ID()`, nil, &owned); err != nil {
+	statement := `SELECT IS_USED_LOCK(SHA2(CONCAT('nasa-outbox:',DATABASE()),256))=CONNECTION_ID()`
+	var args []any
+	if channel != "" {
+		statement = checkChannelDispatch
+		args = []any{channel}
+	}
+	if err := session.Scan(statement, args, &owned); err != nil {
 		return err
 	}
 	if !owned.Valid || !owned.Bool {
@@ -87,10 +106,16 @@ func checkDispatchAuthority(session *natx.Session) error {
 func (s *dispatchState) poll(session *natx.Session, limit int) ([]dispatchRow, error) {
 	pending := make([]dispatchRow, 0, limit)
 	var used, previous int64
-	err := session.Query(pollDispatch, []any{
+	statement := pollDispatch
+	args := []any{
 		s.payloadLimit,
 		limit,
-	}, func(rows *sql.Rows) error {
+	}
+	if s.channel != "" {
+		statement = pollChannelDispatch
+		args = []any{s.payloadLimit, s.channel, limit}
+	}
+	err := session.Query(statement, args, func(rows *sql.Rows) error {
 		for rows.Next() {
 			var row dispatchRow
 			var payloadBytes int64
@@ -103,6 +128,16 @@ func (s *dispatchState) poll(session *natx.Session, limit int) ([]dispatchRow, e
 			}
 			if row.id <= previous || payloadBytes < 0 || payloadBytes > int64(s.payloadLimit) || int64(len(row.event.Payload)) != payloadBytes || !canonicalUUID(row.event.EventID) || naoutbox_core.ValidateEvent(row.event, s.payloadLimit) != nil {
 				return ErrDispatchCorrupt
+			}
+			if s.channel != "" {
+				// 表中出现另一个声明写入的错lane行时整批拒绝，不能已发布前缀后才发现顺序域冲突。
+				if s.routing == nil {
+					return ErrMode
+				}
+				expected, err := s.routing.routes.Resolve(row.event.AggregateType)
+				if err != nil || expected != s.channel {
+					return ErrMode
+				}
 			}
 			previous = row.id
 			size := int64(128 + len(row.event.EventID) + len(row.event.AggregateType) + len(row.event.AggregateID) + len(row.event.EventType) + len(row.event.Payload) + len(row.event.Tenant))
@@ -132,7 +167,7 @@ func (s *dispatchState) poll(session *natx.Session, limit int) ([]dispatchRow, e
 // - event：已复制并验证的持久事件，不从正文重新推导租户归因。
 // 返回：原下游结果；权威缺失保留后端证据并交付Transient，不能将未知结果标为已接纳。
 func (p *dispatchPublisher) Publish(ctx context.Context, event naoutbox_core.OutboxEvent) error {
-	if err := checkDispatchAuthority(p.session); err != nil {
+	if err := checkDispatchAuthorityMode(p.session, p.channel); err != nil {
 		p.backendErr = err
 		return naoutbox_core.NewTransientPublishError(err)
 	}

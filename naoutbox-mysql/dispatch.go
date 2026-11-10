@@ -59,6 +59,8 @@ type MySQLDispatcher struct {
 type dispatchState struct {
 	sessions     SessionSource
 	identity     natx.SourceIdentity
+	channel      string
+	routing      *channelPolicy
 	batchLimit   int
 	byteLimit    int64
 	payloadLimit int
@@ -72,6 +74,16 @@ type dispatchState struct {
 // - config：同代际原生来源或分别受管的事务与会话绑定，批次1至1024、字节1至256MiB、正文0至1MiB。
 // 返回：无后台任务的单轮dispatcher；配置、模式、来源或连接检查失败拒绝，不迁移表或取得池关闭权。
 func NewMySQLDispatcher(ctx context.Context, config DispatcherConfig) (*MySQLDispatcher, error) {
+	return newMySQLDispatcher(ctx, config, "")
+}
+
+// newMySQLDispatcher 业务作用：共用来源与预算检查，按冻结通道协议准备唯一轮次执行器。
+// 参数说明：
+// - ctx：独立准备的原预算。
+// - config：同代际事务与会话入口及有界批次配置。
+// - channel：空串选择未分片协议，合法非空名称选择独立lane协议。
+// 返回：完成只读模式及实际会话核对的执行器；模式不符在开放发布前拒绝。
+func newMySQLDispatcher(ctx context.Context, config DispatcherConfig, channel string) (*MySQLDispatcher, error) {
 	if ctx == nil || nilSource(config.Source) || dispatchNil(config.Sessions) || config.MaxBatch < 1 || config.MaxBatch > 1024 || config.MaxBatchBytes < 1 || config.MaxBatchBytes > 256<<20 || config.MaxPayloadBytes < 0 || config.MaxPayloadBytes > naoutbox_core.MaxPayloadBytes {
 		observeConfiguration(false)
 		return nil, ErrInvalid
@@ -89,8 +101,8 @@ func NewMySQLDispatcher(ctx context.Context, config DispatcherConfig) (*MySQLDis
 	if err != nil {
 		return nil, err
 	}
-	if routing.laneMode {
-		// lane与未分片claim不是同一权威，写侧启用lane后不能再开放当前global dispatcher。
+	if routing.laneMode != (channel != "") {
+		// 两种claim锁名不同，必须由同一冻结声明确定协议，包含lane模式下的global回退通道。
 		observeConfiguration(false)
 		return nil, ErrMode
 	}
@@ -99,7 +111,7 @@ func NewMySQLDispatcher(ctx context.Context, config DispatcherConfig) (*MySQLDis
 		if err != nil {
 			return err
 		}
-		return validateSchema(txCtx, conn)
+		return validateSchemaWithRouting(txCtx, conn, routing)
 	})
 	if err != nil {
 		return nil, dispatchFailure(err)
@@ -107,18 +119,20 @@ func NewMySQLDispatcher(ctx context.Context, config DispatcherConfig) (*MySQLDis
 	dispatcher := &MySQLDispatcher{state: &dispatchState{
 		sessions:     config.Sessions,
 		identity:     identity,
+		channel:      channel,
+		routing:      routing,
 		batchLimit:   config.MaxBatch,
 		byteLimit:    config.MaxBatchBytes,
 		payloadLimit: config.MaxPayloadBytes,
 	}}
 	// 启动时实际借用一次原会话，确认容量已启用、连接字符集和自动提交满足确认语句的持久语义。
 	if err := config.Sessions.WithSession(ctx, func(_ context.Context, session *natx.Session) error {
-		return validateDispatchSession(session)
+		return validateDispatchSessionMode(session, channel != "")
 	}); err != nil {
 		return nil, dispatchFailure(err)
 	}
 	observeConfiguration(true)
-	outboxLogger.Info("MySQL outbox dispatcher prepared", "operation", "dispatch_prepared", "max_batch", config.MaxBatch, "max_batch_bytes", config.MaxBatchBytes, "max_payload_bytes", config.MaxPayloadBytes)
+	outboxLogger.Info("MySQL outbox dispatcher prepared", "operation", "dispatch_prepared", "lane_mode", channel != "", "max_batch", config.MaxBatch, "max_batch_bytes", config.MaxBatchBytes, "max_payload_bytes", config.MaxPayloadBytes)
 	if err := ctx.Err(); err != nil {
 		return nil, dispatchFailure(err)
 	}
@@ -188,7 +202,7 @@ func (d *MySQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_core.
 		}
 		s.observe(cause, category)
 	}()
-	if ctx == nil || dispatchNil(publisher) || limit < 1 || limit > s.batchLimit || dlt && (maxAttempts < 1 || maxAttempts > 2147483647) {
+	if ctx == nil || dispatchNil(publisher) || limit < 1 || limit > s.batchLimit || dlt && (maxAttempts < 1 || maxAttempts > 2147483647 || s.channel != "") {
 		return result, reject(ctx, ErrInvalid)
 	}
 	if cause := ctx.Err(); cause != nil {
@@ -204,11 +218,18 @@ func (d *MySQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_core.
 	}
 	accepted = true
 	err = s.sessions.WithSession(ctx, func(scopeCtx context.Context, session *natx.Session) error {
-		if err := validateDispatchSession(session); err != nil {
+		if err := validateDispatchSessionMode(session, s.channel != ""); err != nil {
 			return err
 		}
 		var claimed sql.NullInt64
-		if err := session.Scan(`SELECT GET_LOCK(SHA2(CONCAT('nasa-outbox:',DATABASE()),256),0)`, nil, &claimed); err != nil {
+		claimSQL := `SELECT GET_LOCK(SHA2(CONCAT('nasa-outbox:',DATABASE()),256),0)`
+		var claimArgs []any
+		if s.channel != "" {
+			claimSQL = claimChannelDispatch
+			claimArgs = []any{s.channel}
+		}
+		// 请求发出后即可能已在服务端持锁；作用域始终真实弃置原会话，取消不等同于锁未取得。
+		if err := session.Scan(claimSQL, claimArgs, &claimed); err != nil {
 			return err
 		}
 		if !claimed.Valid {
@@ -234,6 +255,7 @@ func (d *MySQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_core.
 		publisher := &dispatchPublisher{
 			session:   session,
 			publisher: publisher,
+			channel:   s.channel,
 		}
 		result.Report = naoutbox_core.DispatchInOrder(scopeCtx, events, publisher)
 		if publisher.backendErr != nil {
@@ -241,10 +263,16 @@ func (d *MySQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_core.
 		}
 		// 发布端接纳先于本地确认；更新或回包丢失后仍可能重投，不能把未确认后缀标为成功。
 		for _, row := range pending[:result.Report.Published] {
-			if err := checkDispatchAuthority(session); err != nil {
+			if err := checkDispatchAuthorityMode(session, s.channel); err != nil {
 				return err
 			}
-			update, err := session.Exec(markDispatched, row.id, row.event.EventID)
+			statement := markDispatched
+			args := []any{row.id, row.event.EventID}
+			if s.channel != "" {
+				statement = markChannelDispatched
+				args = append(args, s.channel, s.channel)
+			}
+			update, err := session.Exec(statement, args...)
 			if err != nil {
 				return err
 			}

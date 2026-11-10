@@ -1,5 +1,5 @@
 // Package naoutbox_mysql 提供同事务Outbox持久追加、有界保序投递与显式确定性死信预算。
-// 写侧可显式安装冻结lane路由，投递侧当前使用global无配额模式；可接入本地提交唤醒，不提供后台调度或保留清理。
+// 写侧可显式安装冻结lane路由，投递侧支持未分片或独立lane的无配额模式；可接入本地提交唤醒，不提供后台调度或保留清理。
 package naoutbox_mysql
 
 import (

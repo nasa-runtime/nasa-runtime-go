@@ -2,7 +2,7 @@
 
 通过固定`natx.Source`将稳定Outbox事件与业务SQL写入同一个MySQL事务。`AppendTransactional`要求已有活跃同源事务，缺失时明确拒绝；普通`Append`在事务外使用独立REQUIRED提交。提交结果未知时保留原证据，不自动重跑或冒充成功。
 
-当前提供无租户配额的持久追加、[冻结lane路由](CHANNEL.md)、global通道的[有界保序投递](DISPATCH.md)及可选的[本地提交唤醒](#本地提交唤醒)。MySQLDispatcher在唯一会话锁下读取有序批次，只确认下游已接纳的精确成功前缀；可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该事件不再阻塞后续事件的业务取舍，瞬态和未知结果不计预算。宿主负责调度和任务监督。当前Go dispatcher只支持global，安装非global声明后拒绝准备；lane写入需要使用兼容共享lane协议的消费者。没有配额账本或retention，共享表的全部参与者必须采用一致模式。
+当前提供无租户配额的持久追加、[冻结lane路由](CHANNEL.md)、global及独立lane的[有界保序投递](DISPATCH.md)，以及可选的[本地提交唤醒](#本地提交唤醒)。MySQLDispatcher使用未分片唯一会话锁，MySQLLaneDispatcher使用固定单lane锁，均只确认下游已接纳的精确成功前缀。global入口可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该事件不再阻塞后续事件的业务取舍，瞬态和未知结果不计预算；lane入口保留首失败阻塞语义。宿主负责调度和任务监督。没有配额账本或retention，共享表的全部参与者必须采用一致模式。
 
 ## 接入与事务
 

@@ -35,7 +35,7 @@ outbox, err := naoutbox_mysql.NewMySQLOutbox(ctx, config)
 
 ## 消费与提示
 
-当前Go MySQLDispatcher只支持global，安装包含非global目标的声明后拒绝准备，避免global锁与lane锁同时派发同一事件。lane写入应配合采用共享独立lane锁、精确channel过滤与确认条件的消费者，例如兼容的dispatch_batch_channel。不能用global dispatcher消费lane模式的global回退行。
+MySQLDispatcher使用未分片锁，安装包含非global目标的声明后拒绝准备。MySQLLaneDispatcher要求已安装至少一个非global目标，并固定单个精确channel，使用共享独立lane锁、精确channel过滤与确认条件，与兼容的dispatch_batch_channel共同竞争该lane。lane模式的global回退行也必须使用MySQLLaneDispatcher，不使用未分片global锁。完整接入见[独立lane投递](DISPATCH.md#独立lane投递)。
 
 可选CommitWakeup仍是原Source的global本地提示。同一store在同一物理事务跨多个lane追加，只登记一次提交后提示；它不按lane创建状态、不提供lane过滤或跨进程广播。只有明确提交后才通知，消费者仍须周期查询持久事实，按原event_id幂等。
 

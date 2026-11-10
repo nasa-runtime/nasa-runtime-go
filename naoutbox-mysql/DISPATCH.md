@@ -4,6 +4,8 @@
 
 当前提供global、无租户配额的单轮投递及显式确定性失败预算，不创建后台任务，不实现lane、保留清理或提交通知。宿主负责调度频率、退避和任务监督，不能通过删除待投记录缓解容量。
 
+准备dispatcher会冻结尚未安装的空路由声明。若进程已经[安装非global路由](CHANNEL.md)，此global构造器在SQL前返回ErrMode；不能混用global锁与lane锁取得同一批事件的权威。显式只映射global的声明仍可使用本入口。
+
 ## 准备与来源
 
 迁移先执行[共享Schema](README.md#schema和共享模式)，然后准备事务与独占会话入口。两者必须属于同一冻结Identity代际，实际驱动为原生`github.com/go-sql-driver/mysql`；Source须显式启用MaxSessions。

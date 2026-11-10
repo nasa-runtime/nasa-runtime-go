@@ -27,7 +27,7 @@ Snapshot只提供有效性、条目数和RetainedBytes。逻辑字节最多192Ki
 
 该对象只是一份冻结候选，不安装进程全局策略，也不授予SQL、claim、路由变更或重分片资格。新建不同候选不会修改已有对象。长期组件应冻结借入候选的句柄值，并在同一执行域首次安装时比较完整声明，拒绝运行期换路由；所有共享持久表的参与者必须采用一致策略。已有事件的lane由原持久行决定，不能用新候选重新计算后移动旧事件。
 
-当前MySQL和PostgreSQL持久store及dispatcher保持各自global合同，不会因为创建ChannelRoutes而开始写lane或分片投递。启用持久lane还需要写侧安装、精确重复内容检查、独立claim和确认条件等完整协议。global与lane投递者的权威不能混用，不能以本地解析成功推断已经取得任何投递资格。
+MySQL写侧可在首次组件准备前显式[安装冻结路由](../naoutbox-mysql/CHANNEL.md)，开始按声明写入lane；其Go dispatcher当前只支持global，非global声明下拒绝准备。PostgreSQL持久store及dispatcher仍保持global合同。仅创建ChannelRoutes不会让任何适配器开始写lane或分片投递。完整持久lane还需要共享参与者的一致配置、独立claim和精确确认条件；global与lane投递者的权威不能混用，不能以本地解析成功推断已经取得任何投递资格。
 
 ## 准备失败与观察
 

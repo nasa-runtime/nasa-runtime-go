@@ -1,0 +1,42 @@
+# MySQL 冻结通道路由
+
+写侧按精确aggregate_type选择持久channel，未列出的类型归入global。同一类型的全部聚合实例共享lane，不从aggregate_id、tenant或正文计算通道。先统一全部共享参与者的声明，再开放业务入口；路由不是在线重分片接口。
+
+## 安装与冻结
+
+```go
+err := naoutbox_mysql.InstallChannelRoutes(ctx, map[string]string{
+    "Order": "orders",
+    "Payment": "payments",
+})
+if err != nil {
+    return err
+}
+outbox, err := naoutbox_mysql.NewMySQLOutbox(ctx, config)
+```
+
+每个后端进程只有一份有界策略，全部Source共享，不按来源名称动态登记。安装必须早于任何store或dispatcher准备。首次组件准备尝试会在未安装时冻结空声明，即使后续schema检查失败也不能再切换为非global。纯ChannelOf读取在尚未安装时返回global，不会冻结声明。
+
+声明遵守[核心路由边界](../naoutbox-core/CHANNEL.md)：最多1024条，类型为1至128字节合法UTF-8且无NUL；lane为1至64字节的小写ASCII字母、数字及`_-.`。不trim、不改变大小写、不归一化Unicode。完整校验并复制后发布，调用期间不能并发修改原map。相同完整声明可重放，不同声明返回ErrRoutesFrozen；显式类型到global与省略该类型仍是不同声明。没有清空或热更新入口。
+
+安装及组件准备要求独立context，不能携带活跃或已结束的natx事务、独占会话标记。ErrRoutesScope等同natx.ErrActiveSQLScope；活跃作用域中的拒绝会保留原失败资格，取消派生context不能绕过该约束。原context覆盖完整准备，不为步骤续期。
+
+唯一准备位包含最终日志，竞争调用立即ErrRoutesBusy，不排队。完整策略在最终安装INFO前原子发布；发布前取消不安装，发布后的日志异常或取消不能撤回已生效声明。ChannelRoutingState只提供Installed、Routes、LaneMode和Preparing，不暴露材料，也不授予SQL或投递权威；准备日志阻塞时纯读取仍可用。
+
+## 启动与持久事实
+
+构造器沿原SQL来源只读核对已有表，不执行DDL、移动事件或重算历史通道。global模式拒绝任何非global行。lane模式读取至多1025对精确非global类型与通道，超出1024对即拒绝；每对必须合法且与冻结声明一致。随后对每个配置的非global类型至多执行一次精确EXISTS检查，拒绝其历史global或其它lane记录，包括已经投递和死信记录。未映射的global类型不受不同类型数量限制。
+
+返回行数和查询次数有界不代表数据库扫描工作有固定上限。宿主须维护索引、表规模和启动期限，全部查询使用原context预算。Rows真实关闭、事务结束和最终日志退出前保留原来源责任，取消或Close观察超时不能把仍在执行的数据库操作当作已结束。
+
+历史冲突返回ErrMode，不自动迁移。改变声明需要独立的业务迁移方案与全部共享参与者协调，不能通过删除待投记录或重新解释终态行绕过。构造检查无法检测其它进程尚未写入的错误配置；全部语言、进程与Source仍须采用相同声明和协议。
+
+当前为无配额写入，任何outbox_tenant_quota账本行均拒绝，包括零计数。受信租户归因与通道路由不授予配额资格。
+
+## 消费与提示
+
+当前Go MySQLDispatcher只支持global，安装包含非global目标的声明后拒绝准备，避免global锁与lane锁同时派发同一事件。lane写入应配合采用共享独立lane锁、精确channel过滤与确认条件的消费者，例如兼容的dispatch_batch_channel。不能用global dispatcher消费lane模式的global回退行。
+
+可选CommitWakeup仍是原Source的global本地提示。同一store在同一物理事务跨多个lane追加，只登记一次提交后提示；它不按lane创建状态、不提供lane过滤或跨进程广播。只有明确提交后才通知，消费者仍须周期查询持久事实，按原event_id幂等。
+
+安装使用固定有界诊断门禁及nalog.For("naoutbox-mysql")，只观察条目数、模式和固定失败类别，不输出映射、SQL、事件或原错误。日志不持控制锁，原准备位覆盖真实观察退出。

@@ -1,5 +1,5 @@
 // Package naoutbox_mysql 提供同事务Outbox持久追加、有界保序投递与显式确定性死信预算。
-// 当前使用global通道和无配额模式，可显式接入本地提交唤醒，不提供后台调度或保留清理。
+// 写侧可显式安装冻结lane路由，投递侧当前使用global无配额模式；可接入本地提交唤醒，不提供后台调度或保留清理。
 package naoutbox_mysql
 
 import (
@@ -60,13 +60,14 @@ type appendState struct {
 	faults        [3]nalog.EventGate
 	backlogFaults [3]nalog.EventGate
 	wakeup        *naoutbox_core.CommitWakeup
+	routing       *channelPolicy
 }
 
-// NewMySQLOutbox 业务作用：冻结来源和正文额度，在接流前只读核对global且无配额账本的持久追加合同。
+// NewMySQLOutbox 业务作用：冻结来源、进程路由和正文额度，在接流前只读核对持久路由及无配额账本合同。
 // 参数说明：
 // - ctx：原启动检查预算。
 // - config：命名natx来源或受管SQL绑定、并行1至1024、正文0至1MiB及可选同代际本地唤醒。
-// 返回：可追加的固定store；非法配置、schema、已有lane或配额事实拒绝，不隐式DDL或接管池。
+// 返回：可追加的固定store；非法配置、schema、冲突路由或配额事实拒绝，不隐式DDL、重分片或接管池。
 func NewMySQLOutbox(ctx context.Context, config Config) (*MySQLOutbox, error) {
 	if ctx == nil || nilSource(config.Source) || config.MaxOperations < 1 || config.MaxOperations > 1024 || config.MaxPayloadBytes < 0 || config.MaxPayloadBytes > naoutbox_core.MaxPayloadBytes {
 		observeConfiguration(false)
@@ -82,18 +83,26 @@ func NewMySQLOutbox(ctx context.Context, config Config) (*MySQLOutbox, error) {
 		observeConfiguration(false)
 		return nil, err
 	}
+	routing, err := frozenChannelRoutes(ctx)
+	if err != nil {
+		observeConfiguration(false)
+		return nil, err
+	}
 	outbox := &MySQLOutbox{state: &appendState{
 		source:       config.Source,
 		identity:     identity,
 		limit:        config.MaxOperations,
 		payloadLimit: config.MaxPayloadBytes,
 		wakeup:       wakeup,
+		routing:      routing,
 	}}
-	if err := outbox.state.run(ctx, false, validateSchema); err != nil {
+	if err := outbox.state.run(ctx, false, func(txCtx context.Context, conn natx.DBTX) error {
+		return validateSchemaWithRouting(txCtx, conn, routing)
+	}); err != nil {
 		return nil, err
 	}
 	observeConfiguration(true)
-	outboxLogger.Info("MySQL outbox append prepared", "operation", "prepared", "max_operations", config.MaxOperations, "max_payload_bytes", config.MaxPayloadBytes)
+	outboxLogger.Info("MySQL outbox append prepared", "operation", "prepared", "max_operations", config.MaxOperations, "max_payload_bytes", config.MaxPayloadBytes, "lane_mode", routing.laneMode, "routes", len(routing.keys))
 	if wakeup != nil {
 		// 准备期间停止的提示来源不能作为新store的可用配置交付；不接管或替换其所有者。
 		if err := ctx.Err(); err != nil {
@@ -152,7 +161,7 @@ func (o *MySQLOutbox) AppendTransactionalWithContext(ctx context.Context, writeC
 	return o.append(ctx, event, writeContext.Tenant(), true)
 }
 
-// append 业务作用：共用同来源事务和global通道写入路径，先复验归因与事件边界再发送INSERT。
+// append 业务作用：共用同来源事务和原冻结路由写入路径，先复验归因与事件边界再发送INSERT。
 // 参数说明：
 // - ctx：原事务或操作预算。
 // - event：调用期间不得并发修改的事件。
@@ -168,6 +177,13 @@ func (o *MySQLOutbox) append(ctx context.Context, event naoutbox_core.OutboxEven
 		if naoutbox_core.ValidateEvent(event, o.state.payloadLimit) != nil || !canonicalUUID(event.EventID) {
 			return ErrInvalid
 		}
+		if o.state.routing == nil {
+			return ErrInvalid
+		}
+		channel, err := o.state.routing.routes.Resolve(event.AggregateType)
+		if err != nil {
+			return err
+		}
 		var trace any
 		if event.Traceparent != nil {
 			trace = *event.Traceparent
@@ -176,7 +192,7 @@ func (o *MySQLOutbox) append(ctx context.Context, event naoutbox_core.OutboxEven
 		if body == nil {
 			body = []byte{}
 		}
-		result, err := conn.ExecContext(txCtx, insertEvent, event.EventID, event.AggregateType, event.AggregateID, event.EventType, body, trace, tenant)
+		result, err := conn.ExecContext(txCtx, insertEvent, event.EventID, event.AggregateType, event.AggregateID, event.EventType, body, trace, tenant, channel)
 		if err != nil {
 			return err
 		}

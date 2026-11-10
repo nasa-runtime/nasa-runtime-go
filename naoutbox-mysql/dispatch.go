@@ -85,7 +85,16 @@ func NewMySQLDispatcher(ctx context.Context, config DispatcherConfig) (*MySQLDis
 		// 准备不能借业务事务伪装为独立会话，拒绝同时撤销原事务的提交资格。
 		return nil, reject(ctx, natx.ErrSessionInTransaction)
 	}
-	err := config.Source.Run(ctx, func(txCtx context.Context) error {
+	routing, err := frozenChannelRoutes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if routing.laneMode {
+		// lane与未分片claim不是同一权威，写侧启用lane后不能再开放当前global dispatcher。
+		observeConfiguration(false)
+		return nil, ErrMode
+	}
+	err = config.Source.Run(ctx, func(txCtx context.Context) error {
 		conn, err := config.Source.Conn(txCtx)
 		if err != nil {
 			return err

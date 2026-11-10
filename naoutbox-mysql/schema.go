@@ -37,7 +37,7 @@ const Schema = `CREATE TABLE outbox_event (
 
 const insertEvent = `INSERT INTO outbox_event
  (event_id,aggregate_type,aggregate_id,event_type,payload,traceparent,tenant,channel,dispatched,attempts,dead,dead_at,created_at,dispatched_at)
- VALUES (?,?,?,?,?,?,?,'global',0,0,0,NULL,CURRENT_TIMESTAMP,NULL)`
+ VALUES (?,?,?,?,?,?,?,?,0,0,0,NULL,CURRENT_TIMESTAMP,NULL)`
 
 type columnSpec struct {
 	name      string
@@ -64,6 +64,16 @@ func closeRows(rows *sql.Rows, cause error) error {
 // - conn：固定来源事务连接。
 // 返回：字段、目标完整唯一索引和global无配额事实满足时nil；任何偏差拒绝，不改变既有记录。
 func validateSchema(ctx context.Context, conn natx.DBTX) error {
+	return validateSchemaWithRouting(ctx, conn, nil)
+}
+
+// validateSchemaWithRouting 业务作用：在同一原连接核对追加结构及冻结路由，不允许已有事件被新声明静默重分片。
+// 参数说明：
+// - ctx：原启动检查预算，不按查询续期。
+// - conn：原同源事务连接。
+// - routing：固定写侧策略；nil表示global投递者原有合同。
+// 返回：全部结构、路由及无配额事实成立时nil；冲突拒绝，不更改表或现有事件。
+func validateSchemaWithRouting(ctx context.Context, conn natx.DBTX, routing *channelPolicy) error {
 	var clientCharset, connectionCharset, resultCharset string
 	if err := conn.QueryRowContext(ctx, `SELECT @@character_set_client,@@character_set_connection,@@character_set_results`).Scan(&clientCharset, &connectionCharset, &resultCharset); err != nil {
 		return err
@@ -236,12 +246,18 @@ func validateSchema(ctx context.Context, conn natx.DBTX) error {
 		return ErrSchema
 	}
 	var incompatible bool
-	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outbox_event WHERE BINARY channel<>BINARY 'global' LIMIT 1)`).Scan(&incompatible); err != nil {
-		return err
-	}
-	// 共享库已有分片事实时不能写入默认lane，避免同一聚合被拆到不同顺序域。
-	if incompatible {
-		return ErrMode
+	if routing != nil && routing.laneMode {
+		if err := validateStoredChannels(ctx, conn, routing); err != nil {
+			return err
+		}
+	} else {
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outbox_event WHERE BINARY channel<>BINARY 'global' LIMIT 1)`).Scan(&incompatible); err != nil {
+			return err
+		}
+		// 共享库已有lane事实时不能开放旧global模式，避免同一事件落入不同投递权威。
+		if incompatible {
+			return ErrMode
+		}
 	}
 	var quotaTables int
 	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='outbox_tenant_quota'`).Scan(&quotaTables); err != nil {

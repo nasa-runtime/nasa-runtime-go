@@ -1,11 +1,13 @@
-// Package namigrate 提供绑定原生MySQL独占会话的只读迁移启动门禁。
+// Package namigrate 提供绑定原生MySQL独占会话的迁移启动门禁、历史核验与显式脚本应用。
 package namigrate
 
 import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
 	"sync/atomic"
+	"time"
 
 	"nasa/nalog"
 	core "nasa/namigrate-core"
@@ -30,20 +32,22 @@ type MySQLMigrationGate struct {
 }
 
 type mysqlGateState struct {
-	source      natx.Source
-	identity    natx.SourceIdentity
-	mode        core.MigrationMode
-	embedded    []core.EmbeddedMigration
-	ignoreExtra bool
-	active      atomic.Bool
-	faults      [3]nalog.EventGate
+	source        natx.Source
+	identity      natx.SourceIdentity
+	mode          core.MigrationMode
+	embedded      []core.EmbeddedMigration
+	ignoreExtra   bool
+	scripts       []MigrationScript
+	lockTimeoutMS uint64
+	active        atomic.Bool
+	faults        [4]nalog.EventGate
 }
 
-// NewMySQLMigrationGate 业务作用：冻结只读迁移门禁和原MySQL来源，避免启动期间候选修改改变历史裁决。
+// NewMySQLMigrationGate 业务作用：冻结迁移门禁和原MySQL来源，避免启动期间候选修改改变历史裁决。
 // 参数说明：
 // - ctx：独立准备预算，已有SQL作用域拒绝并撤销原提交资格。
-// - config：已准备原生来源、冻结模式及互斥的Embedded或Scripts；只支持Validate和Disabled。
-// 返回：显式门禁；非法来源、元数据或Apply拒绝，不取池、执行DDL、启动后台任务或关闭宿主资源。
+// - config：已准备原生来源、冻结模式及互斥的Embedded或Scripts，Apply不能使用只有元数据的Embedded。
+// 返回：显式门禁；非法来源或声明拒绝，不取池、执行DDL、启动后台任务或关闭宿主资源。
 func NewMySQLMigrationGate(ctx context.Context, config MySQLMigrationGateConfig) (*MySQLMigrationGate, error) {
 	if err := natx.RequireIndependentContext(ctx); err != nil {
 		observePreparation(ctx, false)
@@ -60,7 +64,7 @@ func NewMySQLMigrationGate(ctx context.Context, config MySQLMigrationGateConfig)
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
-	if settings.Mode == core.Apply {
+	if settings.Mode == core.Apply && len(config.Embedded) != 0 {
 		observePreparation(ctx, false)
 		return nil, ErrApplyUnsupported
 	}
@@ -70,11 +74,21 @@ func NewMySQLMigrationGate(ctx context.Context, config MySQLMigrationGateConfig)
 		return nil, err
 	}
 	state := &mysqlGateState{
-		source:      *config.Source,
-		identity:    identity,
-		mode:        settings.Mode,
-		embedded:    embedded,
-		ignoreExtra: config.IgnoreExtra,
+		source:        *config.Source,
+		identity:      identity,
+		mode:          settings.Mode,
+		embedded:      embedded,
+		ignoreExtra:   config.IgnoreExtra,
+		lockTimeoutMS: settings.LockTimeoutMS,
+	}
+	if settings.Mode == core.Apply {
+		state.scripts = make([]MigrationScript, len(config.Scripts))
+		for i, script := range config.Scripts {
+			state.scripts[i] = *script
+		}
+		sort.Slice(state.scripts, func(i, j int) bool {
+			return state.scripts[i].state.version < state.scripts[j].state.version
+		})
 	}
 	observePreparation(ctx, true)
 	gateLogger.InfoContext(ctx, "MySQL migration gate prepared", "operation", "prepared", "mode", settings.Mode.String(), "embedded", len(embedded))
@@ -84,11 +98,12 @@ func NewMySQLMigrationGate(ctx context.Context, config MySQLMigrationGateConfig)
 	return &MySQLMigrationGate{state: state}, nil
 }
 
-// Run 业务作用：在业务开放前以原独占会话只读核对迁移历史，未完成、漂移或未应用均阻断。
+// Run 业务作用：在业务开放前核对迁移历史，Apply只在原会话锁内执行真实脚本并记录已确认提交。
 // 参数说明：
 // - ctx：取池、查询、真实行关闭、物理退役与日志共用的原取消及期限，不得携带SQL作用域。
-// 返回：读取及真实收尾均确认后交付Validate摘要；Disabled明确跳过且不取池，任何失败都不能被解释为业务准入。
+// 返回：Validate或Disabled摘要；Apply失败可保留此前已确认应用下界，必须先检查错误，取消或超时不能证明DDL已回滚。
 func (g *MySQLMigrationGate) Run(ctx context.Context) (report core.MigrationReport, err error) {
+	started := time.Now()
 	if g == nil || g.state == nil {
 		if cause := natx.RequireIndependentContext(ctx); cause != nil {
 			return report, backend(cause)
@@ -121,6 +136,10 @@ func (g *MySQLMigrationGate) Run(ctx context.Context) (report core.MigrationRepo
 			Mode:     core.Disabled,
 			Embedded: len(s.embedded),
 		}, nil
+	}
+	if s.mode == core.Apply {
+		err, category = s.apply(ctx, started, &report)
+		return report, err
 	}
 	var verdict error
 	err = s.source.WithSession(ctx, func(scopeCtx context.Context, session *natx.Session) error {

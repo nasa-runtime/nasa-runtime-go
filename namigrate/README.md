@@ -1,87 +1,114 @@
 # namigrate
 
-MySQL 只读迁移启动门禁。在业务接流之前，用固定原生来源的同一独占物理会话读取 SQLx 历史，
-拒绝未完成记录、已应用摘要变化、额外历史和待执行迁移。门禁完成后才由宿主决定业务准入。
+固定原生 MySQL 来源的迁移启动门禁。Validate 只读核对数据库历史，Apply 在同一物理会话锁内
+执行冻结 SQL 并维护 SQLx catalog；宿主在门禁成功后决定业务准入。DDL 可能部分提交，失败与取消
+始终保留原事实，不自动重试或把回滚解释成所有数据库变更已经撤销。
 
-导入 `nasa/namigrate`。本包借用已准备的 `natx.Source`，不拥有连接池、后台任务或关闭权。
+导入 `nasa/namigrate`。本包借用已准备的 natx.Source，不拥有连接池、后台任务、关闭权或应用共享 Gate。
 
-## 接入与运行架构
+## 初始化与模式
 
-先准备原生 MySQL `natx.Source`，显式设置正的 MaxSessions，再用 `namigrate-core` 冻结设置。
-将来源、设置、嵌入迁移描述和 IgnoreExtra 交给 NewMySQLMigrationGate，也可用 Scripts 提供冻结脚本。
-Embedded 与非空 Scripts 必须只选一种，避免两套身份相互覆盖。声明在构造后不受原切片、
-checksum 或候选设置修改影响。准备阶段仅核对声明与来源身份，不取池，不提前批准数据库历史。
+先准备原生 `github.com/go-sql-driver/mysql.MySQLDriver` 来源，显式设置正的 MaxSessions，再使用
+[namigrate-core](../namigrate-core/README.md) 冻结 MigrationSettings。把来源、设置、Scripts 或
+Embedded、IgnoreExtra 交给 NewMySQLMigrationGate；构造只核对和冻结声明，不取池或执行 SQL。
 
-```text
-冻结来源与声明 → Run取得单个执行位 → 原Source借用独占会话
-→ 只读当前库及catalog → 比较与门禁 → 行关闭与物理退役 → 最终日志 → 返回
-```
-
-Run 必须使用原 context，并发生在 listener Ready 和任何业务读写之前。它不操作应用共享 Gate。
-配置、元数据和统一裁决见 [namigrate-core](../namigrate-core/README.md)，会话与关闭合同见
-[natx](../natx/README.md)。
-
-| 模式或选项 | 当前行为 |
+| 模式 | 行为 |
 | --- | --- |
-| Validate | 只读 `_sqlx_migrations`，全部门禁通过才成功，Applied 固定为 0 |
-| Disabled | 明确跳过核验，不取池，报告模式仍为 Disabled，不能称为历史已验证 |
-| Apply | 构造返回 ErrApplyUnsupported，不执行或降级为 Validate |
-| IgnoreExtra | 只允许源声明之外的成功历史，不允许绕过 dirty、摘要漂移或 pending |
+| Validate | 只读 `_sqlx_migrations`，不获取锁、不建表，全部差异通过才成功，Applied 为 0 |
+| Disabled | 明确跳过核验，不取池，报告仍为 Disabled，不能称为历史已验证 |
+| Apply | 持同会话锁核对历史，创建或审计 catalog，按版本升序执行 pending Scripts |
 
-Validate 保留父 context 的预算，不使用 LockTimeoutMS 给查询追加截止，也不按步骤重置期限。
-调用方需要有限启动等待时，给原 context 设置总期限。AllowDirty=true、非法模式或超一年锁预算
-先由核心设置拒绝，即使停用校验也不能安装这些声明。
+Embedded 与非空 Scripts 必须只选一种。Apply 需要真实脚本，非空 Embedded 返回
+ErrApplyUnsupported；空脚本集合允许创建空 catalog。IgnoreExtra 只允许源声明之外的成功历史，
+不能忽略 dirty、checksum drift 或 pending 校验。默认设置为 Validate、30000 毫秒、AllowDirty=false；
+非法模式、dirty 覆盖或超过一年的锁预算由核心拒绝。
+
+Run 必须发生在 listener Ready 和任何业务读写之前；它不替宿主开放路由。已有 SQL 事务或 Session
+不能调用独立门禁，拒绝先锁存原作用域失败，忽略返回值也不能继续提交混入独立连接动作的业务。
 
 ## 冻结脚本与原始摘要
 
-NewMigrationScript 接收明确的 Version、Description 和 SQL，将 UTF8 原文冻结，并使用 SHA384
-生成 SQLx 相同的 48 字节 checksum。不 trim、不改写换行、BOM、注释或空白；这些原始字节改变就会
-改变历史摘要。版本仍完整保留 int64，文件名由宿主使用语义化名称，不从日期或内部标签推导身份。
+NewMigrationScript 接收明确的 Version、Description 和 SQL，冻结原始 UTF8 字节，并生成与 SQLx
+相同的 48 字节 SHA384。换行、BOM、注释和空白完整保留，不 trim、不重排、不拆分多语句。
 
-描述允许 1 至 1024 UTF8 字节，SQL 允许 1 至 1MiB；均不含 NUL。每份门禁最多接收 16384 个
-脚本，按每项 32 字节加描述与正文长度计量，总量最多 16MiB，重复版本和零值脚本拒绝。单脚本
-声明非法返回 ErrInvalid，集合或总量越界返回核心 Capacity。
+描述允许 1 至 1024 UTF8 字节，SQL 允许 1 至 1MiB；均不含 NUL。每份门禁最多 16384 个脚本，按
+每项 32 字节加描述与正文长度计量，总量最多 16MiB，重复版本和零值脚本拒绝。版本完整保留 int64；
+迁移文件由宿主使用语义化名称，不从日期或内部标签推导身份。
 
-Metadata 交付独立摘要及版本，用于历史校验，不开放 SQL。Transactional=true 对应普通 SQLx
-迁移声明，不证明 MySQL DDL 可以回滚。Snapshot 是明确需要正文时的完整视图，摘要切片独立；
-普通格式化 MigrationScript 只输出固定类型，不输出版本、描述、SQL 或摘要。
+脚本和列表在安装后不可改变原门禁。Metadata 只交付独立版本与摘要，Validate 不保留 SQL 正文；
+Apply 冻结脚本句柄并按版本排序，原对象被重新赋值也不改变已安装脚本。Snapshot 是明确需要正文时
+的完整视图；普通格式化只输出固定类型。Transactional=true 对应普通 SQLx 声明，不证明 DDL 可回滚。
 
-Scripts 接入当前 Validate 时只提取元数据，门禁不保留正文或执行它；改写原脚本列表和观察视图
-不能改变已冻结的历史身份。脚本构造不解析 SQL、不检查语法或权限、不拆分多语句，也不授予执行
-能力。Apply 仍返回 ErrApplyUnsupported，不会因提供 Scripts 自动启用数据库写入。
+SQL 必须来自受信迁移材料，本包不提供 SQL 沙箱、语法或权限审核。不得把请求参数拼入脚本，也不得
+让脚本切换数据库、操纵迁移锁、事务控制或必要历史。正文整份交给原驱动；多语句需要宿主明确配置
+原 mysql.Config.MultiStatements，未启用或语法错误会真实失败，不会被当成已经执行。mysql 命令行
+的 DELIMITER 等客户端指令不由本包解释。
 
-## 历史、容量与失败
+## 历史、锁与期限
 
-catalog 不存在视为空历史：没有嵌入项可通过，有嵌入项返回 Pending，不创建表或运行脚本。
-catalog 必须为当前默认库的真实表，视图拒绝；无默认库或 autocommit 不为 1 也拒绝。
-只读取 version、checksum、success，不保存 SQL 正文、description 或连接材料。
+只读和应用都核实当前默认库、autocommit=1 及真实 catalog。缺表视为空历史；Validate 不创建它，
+有声明则返回 Pending。视图不能代替执行事实。历史只读取 version、checksum、success，按 dirty、
+checksum drift、extra、pending 裁决；Apply 允许 pending 留给实际执行。
 
-查询最多物化 16385 条以识别超限；版本文本最多 20 字节、摘要只允许 1 至 128 字节、success
-必须为 0 或 1，超长值在数据库侧转换为空证据后拒绝。历史每侧上限、重复版本及声明加历史的
-4MiB 逻辑预算遵守核心规则。客户端输出有界不表示数据库扫描耗时有界，原 context 仍须覆盖查询。
+查询最多物化 16385 条以识别超限，版本文本最多 20 字节、摘要只允许 1 至 128 字节、success 必须
+为 0 或 1；非法字段在数据库侧变为空证据后拒绝。每侧最多 16384 项、版本唯一、两侧逻辑元数据合计
+最多 4MiB，遵守核心比较规则。客户端材料有界不代表数据库扫描耗时有界。
 
-dirty、checksum drift、extra、pending 按顺序裁决，历史版本保留完整 int64。合法的空比较可以
-通过；零值门禁返回 ErrInvalid。MigrationReport 只在整个读取及清理确认后返回有效摘要；失败
-不交付可被误认成准入许可的报告。数据库在校验后仍可变化，本包不获取锁，也不承诺排斥并行 DDL。
+Apply 使用以下 SQL 计算当前数据库的锁名，与 SQLx 迁移实例互斥。
 
-本包只接受原生 `github.com/go-sql-driver/mysql.MySQLDriver` 来源。独立门禁不能在已有 SQL
-事务或 Session 内运行，拒绝会锁存原作用域的失败，即使调用方忽略返回值也不能提交局部业务。
+```sql
+SELECT LOWER(HEX(1026731422 * CRC32(DATABASE())));
+```
 
-每个门禁及其值副本共享一个执行位，并发调用立即返回包含 ErrBusy 的 Backend 错误，不排队。
-取消和 Source.Close 观察超时不释放正在查询、行关闭、驱动退役或最终日志中的责任。真实物理关闭
-由原 Source 承担；首次关闭未确认会永久撤销来源会话能力，后续不能靠另一个成功 Close 覆盖该事实。
-本包不重试查询，不更换来源，不执行 COMMIT、ROLLBACK、GET_LOCK、DDL 或历史写入。
+取池、目标与 UTF8mb4 字符集核实、争锁共用从 Run 入口开始的单次 LockTimeoutMS；0 不追加锁截止。
+确认取得原会话锁后停止附加计时器，并等待已开始的取消回调退出。之后 catalog、DDL、提交、解锁与
+实际关闭只受原父 context 约束，不继承已结束的锁截止，也不获得新的父预算。
 
-SQL、驱动和物理关闭失败返回固定 Backend 摘要，原证据仅供宿主显式读取。元数据与比较失败交付
-核心有限类别。不要按错误文本判断状态，也不能把响应超时解释为历史一致。
+Validate 不使用 LockTimeoutMS 给查询追加期限。两种模式都需要宿主为父 context 设置有限启动预算。
+同一物理会话贯穿全部动作，不从池随机选择连接分别加锁与执行。
 
-## 观测与边界
+## Apply 顺序与完成事实
 
-SourceIdentity 交付冻结来源代际，InFlight 表示真实执行位是否仍占用，不暴露池或改变资源所有权。
-日志通过 nalog.For("namigrate")，使用原 context 的可选任务标识；准备、真实校验完成、明确停用、
-固定类别拒绝、取消和恢复均可观察。拒绝使用有限固定来源限频，不输出版本、摘要、数据库名、SQL、
-凭据或任意原错误正文。
+```text
+原context与共享执行位 → 原Source借用独占会话 → 取得SQLx同域锁
+→ 读取历史并阻断dirty/漂移/extra → 创建或审计catalog
+→ 每个pending脚本：BEGIN → INSERT dirty → 执行原SQL → 复验权威 → 标记success → COMMIT
+→ 记录已确认应用下界 → 写execution_time → 确认解锁 → 真实物理退役 → 最终日志
+```
 
-宿主负责创建和关闭原来源、加载语义化迁移文件、选择业务版本与摘要算法、配置启动期限及业务准入。
-本包不提供 MySQL apply、非事务 DDL 恢复或自动 dirty 处置；需要执行迁移时应由拥有明确执行与
-提交合同的迁移任务负责，不能把本只读门禁当作数据库迁移执行器。
+必要 catalog 使用 InnoDB、SQLx 默认六列和完整升序版本主键；已有表的类型、可空性、时间默认值、
+UTF8mb4 描述或主键不成立均拒绝，不自动改造。可见 catalog 触发器拒绝；宿主必须控制该表及元数据
+可见性，不能用权限隐藏触发器或允许其它入口任意改写历史。
+
+执行及发布历史前复验原数据库、物理连接、autocommit 和锁归属；失权立即停止，不重新取锁掩盖中间
+失去排他性的事实。必要写入必须确认影响一行，成功标记限定原版本、checksum 和 dirty 状态。普通
+DML 与必要历史遵守原事务回滚；DDL 可隐式提交此前 dirty 记录，脚本部分失败会留下实际 DDL 和
+未完成历史，下一轮必须拒绝 dirty。
+
+必须先检查 Run 返回的错误。Apply 失败时报告可保留此前真实 COMMIT 已确认的 Applied 下界；
+Report.Valid 只检查字段自洽，不能替代整轮成功。后续取消、elapsed 写入、解锁或关闭失败不会倒扣
+已经确认的迁移。Applied=0 不证明数据库没有变化，提交未知的当前脚本不计入确认数，也不自动重执。
+
+提交结果未知时，显式核对数据库历史及业务事实；后续显式调用重新读取到成功且摘要一致的记录会
+跳过该脚本。dirty 没有通用自动续跑语义，必须依据数据库实际状态处理。本包不提供删除 dirty、
+改写 checksum、撤销 DDL 或非事务恢复探针。
+
+## 真实关闭与观测
+
+每个门禁及其值副本共享一个执行位，并发调用立即返回包含 ErrBusy 的 Backend 错误，不建立内部
+等待者。SQL、驱动事务、Rows.Close、物理退役、Source 观察和最终日志真实结束后才归还该执行位。
+Source.Close 观察超时或 context 取消不等于这些工作已经退出。详见 [natx](../natx/README.md)。
+
+只有 RELEASE_LOCK 明确返回 1 才确认解锁；失败不发送补偿或重试，原 Source 始终退役物理连接。
+首次物理关闭不确认会撤销来源会话能力，后一次成功 Close 不能覆盖该事实。驱动退出不构成远端
+DDL 已撤销的证明，取消后仍须保留可能的数据库副作用和 dirty 责任。
+
+元数据与历史差异使用核心有限类别；SQL、提交、锁权威、行数及清理未确认默认返回 Backend，原
+natx.RunError 及驱动证据供宿主显式核对。默认格式化不输出 SQL、数据库名、凭据或任意原失败材料。
+
+SourceIdentity 返回冻结来源代际，InFlight 反映真实执行位。日志通过 nalog.For("namigrate") 与原
+context 的可选任务标识，记录准备、取锁与解锁、每份已确认脚本、校验或应用完成、明确停用、有限
+类别拒绝与恢复；应用下界不带版本、摘要或正文。拒绝按固定有限来源限频，不按任意迁移身份建状态。
+
+本包不加载迁移文件、不选择替代来源、不启动迁移调度、不重试原业务，也不阻止绕过相同锁域的任意
+数据库 DDL。宿主负责可信脚本、原生连接配置、catalog 控制、完整启动预算、业务准入和唯一关闭者。

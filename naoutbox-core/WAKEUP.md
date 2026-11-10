@@ -20,7 +20,7 @@ CommitCursor不能由调用方拼装。零值、其它实例游标及超前游�
 
 本实例没有lane过滤或跨进程广播。需要不同观察域时由宿主显式配置有限实例，并保证各自来源与提交入口准确连接。它不修改持久布局、发布顺序、租户授权、消费者去重或数据库的owner fencing。
 
-DurableOutboxChannelWakeup只定义按精确lane借出已配置观察句柄，不允许订阅动作惰性创建名称。当前MySQL适配器通过[Config.ChannelWakeups](../naoutbox-mysql/README.md#精确lane提示)冻结有限实例，只为原事务触及的已配置lane登记提交后提示；PostgreSQL适配器当前只接入global提示。提示动作与其它natx通知共享预算，登记失败由原业务事务回滚，已确认提交后的提示失败仍独立裁决。多个观察域共用同一实例会合并提示，单个Reader本身不验证事件的lane。
+DurableOutboxChannelWakeup只定义按精确lane借出已配置观察句柄，不允许订阅动作惰性创建名称。MySQL与PostgreSQL适配器均通过Config.ChannelWakeups冻结有限实例，只为原事务触及且新增持久事件的已配置lane登记提交后提示，分别见[MySQL配置](../naoutbox-mysql/README.md#精确lane提示)和[PostgreSQL配置](../naoutbox-pgsql/README.md#精确lane提示)。提示动作与其它natx通知共享预算，登记失败由原业务事务回滚，已确认提交后的提示失败仍独立裁决。多个观察域共用同一实例会合并提示，单个Reader本身不验证事件的lane。
 
 ## 容量与关闭
 

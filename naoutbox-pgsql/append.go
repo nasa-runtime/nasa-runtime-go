@@ -46,6 +46,7 @@ type Config struct {
 	MaxOperations   int
 	MaxPayloadBytes int
 	CommitWakeup    *naoutbox_core.CommitWakeup
+	ChannelWakeups  map[string]*naoutbox_core.CommitWakeup
 }
 
 // PostgreSQLOutbox只借用原来源，值副本共享操作额度；事件行不进入进程内缓存。
@@ -54,21 +55,22 @@ type PostgreSQLOutbox struct {
 }
 
 type appendState struct {
-	source        TransactionSource
-	identity      natx.SourceIdentity
-	limit         int
-	payloadLimit  int
-	active        atomic.Int64
-	faults        [3]nalog.EventGate
-	backlogFaults [3]nalog.EventGate
-	wakeup        *naoutbox_core.CommitWakeup
-	routing       *channelPolicy
+	source         TransactionSource
+	identity       natx.SourceIdentity
+	limit          int
+	payloadLimit   int
+	active         atomic.Int64
+	faults         [3]nalog.EventGate
+	backlogFaults  [3]nalog.EventGate
+	wakeup         *naoutbox_core.CommitWakeup
+	channelWakeups map[string]*channelWakeup
+	routing        *channelPolicy
 }
 
 // NewPostgreSQLOutbox 业务作用：冻结来源、路由和正文额度，在接流前只读核对原声明与无配额账本的持久追加合同。
 // 参数说明：
 // - ctx：原启动检查预算。
-// - config：命名natx来源或受管SQL绑定、并行1至1024、正文0至1MiB及可选同代际本地唤醒。
+// - config：命名natx来源或受管SQL绑定、并行1至1024、正文0至1MiB及可选同代际global和有限lane提示。
 // 返回：可追加的固定store；非法配置、schema、历史路由冲突或配额事实拒绝，不隐式DDL或接管池。
 func NewPostgreSQLOutbox(ctx context.Context, config Config) (*PostgreSQLOutbox, error) {
 	if ctx == nil || nilSource(config.Source) || config.MaxOperations < 1 || config.MaxOperations > 1024 || config.MaxPayloadBytes < 0 || config.MaxPayloadBytes > naoutbox_core.MaxPayloadBytes {
@@ -85,17 +87,23 @@ func NewPostgreSQLOutbox(ctx context.Context, config Config) (*PostgreSQLOutbox,
 		observeConfiguration(false)
 		return nil, err
 	}
+	channelWakeups, err := freezeChannelWakeups(config.ChannelWakeups, identity.Generation)
+	if err != nil {
+		observeConfiguration(false)
+		return nil, err
+	}
 	routing, err := frozenChannelRoutes(ctx)
 	if err != nil {
 		return nil, err
 	}
 	outbox := &PostgreSQLOutbox{state: &appendState{
-		source:       config.Source,
-		identity:     identity,
-		limit:        config.MaxOperations,
-		payloadLimit: config.MaxPayloadBytes,
-		wakeup:       wakeup,
-		routing:      routing,
+		source:         config.Source,
+		identity:       identity,
+		limit:          config.MaxOperations,
+		payloadLimit:   config.MaxPayloadBytes,
+		wakeup:         wakeup,
+		channelWakeups: channelWakeups,
+		routing:        routing,
 	}}
 	if err := outbox.state.run(ctx, false, func(txCtx context.Context, conn natx.DBTX) error {
 		return validateSchemaWithRouting(txCtx, conn, routing)
@@ -103,13 +111,13 @@ func NewPostgreSQLOutbox(ctx context.Context, config Config) (*PostgreSQLOutbox,
 		return nil, err
 	}
 	observeConfiguration(true)
-	outboxLogger.Info("PostgreSQL outbox append prepared", "operation", "prepared", "max_operations", config.MaxOperations, "max_payload_bytes", config.MaxPayloadBytes, "lane_mode", routing.laneMode, "routes", len(routing.keys))
-	if wakeup != nil {
+	outboxLogger.Info("PostgreSQL outbox append prepared", "operation", "prepared", "max_operations", config.MaxOperations, "max_payload_bytes", config.MaxPayloadBytes, "lane_mode", routing.laneMode, "routes", len(routing.keys), "channel_wakeups", len(channelWakeups))
+	if wakeup != nil || len(channelWakeups) != 0 {
 		// 准备期间停止的提示来源不能作为新store的可用配置交付；不接管或替换其所有者。
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if wakeup.Snapshot().Stopped {
+		if wakeup != nil && wakeup.Snapshot().Stopped || channelWakeupsStopped(channelWakeups) {
 			observeConfiguration(false)
 			return nil, ErrInvalid
 		}
@@ -209,7 +217,7 @@ func (o *PostgreSQLOutbox) append(ctx context.Context, event naoutbox_core.Outbo
 			return ErrSchema
 		}
 		// 新行也只在原最外层明确提交后唤醒；登记失败交由原事务回滚，不能按语句成功提前通知。
-		return o.state.registerCommitNotification(txCtx)
+		return o.state.registerCommitNotification(txCtx, channel)
 	})
 }
 

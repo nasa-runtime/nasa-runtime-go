@@ -49,7 +49,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL/PostgreSQL同事务幂等、Redis有界TTL响应重放 |
 | [naoutbox-core](naoutbox-core/README.md) | `nasa/naoutbox-core` | 稳定事件身份、受信租户归因、有界进程内队列、保序成功前缀、未知投递责任、本地提交唤醒、归档收据确认、冻结通道路由、租户配额与保留策略候选 |
 | [nainbox-core](nainbox-core/README.md) | `nasa/nainbox-core` | 同事务消费去重合同、稳定复合身份、已提交首次或重复处理结果、提交未知与回滚失败的持续重投裁决、受重投视界约束的冻结保留策略 |
-| [nainbox-mysql](nainbox-mysql/README.md) | `nasa/nainbox-mysql` | 原MySQL业务事务内持久消费标记、目标主键与精确锁定重复证据、提交确认后的泛型Process、共享容量与持续重投裁决 |
+| [nainbox-mysql](nainbox-mysql/README.md) | `nasa/nainbox-mysql` | 原MySQL业务事务内持久消费标记、目标主键与精确锁定重复证据、提交确认后的泛型Process、按重投视界持锁保留清理与真实排干 |
 | [nainbox-pgsql](nainbox-pgsql/README.md) | `nasa/nainbox-pgsql` | 原PostgreSQL业务事务内持久消费标记、命名主键冲突与精确重复证据、提交确认后的泛型Process、共享容量与持续重投裁决 |
 | [naoutbox-mysql](naoutbox-mysql/README.md) | `nasa/naoutbox-mysql` | 固定来源MySQL同事务事件追加、租户在飞配额与原子释放、冻结lane路由与独立通道保序投递、精确前缀确认、显式死信预算、收据及批准约束的终态保留清理、持久积压观测、本地提交唤醒与未知结果证据 |
 | [naoutbox-pgsql](naoutbox-pgsql/README.md) | `nasa/naoutbox-pgsql` | 固定来源PostgreSQL同事务事件追加、租户在飞配额与原子释放、冻结lane路由与精确重复核验、独立通道租约fencing、聚合根轮转与头事件顺序保护、原子前缀确认、显式死信预算、独立fencing终态保留清理、持久积压观测与本地提交唤醒 |

@@ -3,6 +3,7 @@
 在原 MySQL 业务事务内持久竞争消息唯一标记，使消费去重与本地业务共同提交或回滚。只有目标消息
 复合主键冲突、且同事务精确锁定读取确认原标记，才返回 Duplicate；其它约束或 SQL 失败继续拒绝。
 导入 `nasa/nainbox-mysql`，包名 `nainbox_mysql`。需要统一输入确认边界时，使用[泛型 Process](PROCESS.md)拥有根事务，只在提交确认后交付 Applied 或 Duplicate。
+[独立保留清理](RETENTION.md)按重投视界保留标记，在原物理会话持锁下逐批删除到龄记录。
 
 ## 接入原事务
 
@@ -71,7 +72,7 @@ Duplicate。不会将一个宽松排序下等价、原字节不同的消息误�
 Schema 创建 InnoDB 的 inbox_message：consumer_name VARCHAR(128)、message_id VARCHAR(190)、
 processed_at TIMESTAMP(6)，三列均非空；复合主键为 consumer_name,message_id；另有
 inbox_message_retention_idx(consumer_name,processed_at)。身份列使用 utf8mb4_bin，时间默认
-CURRENT_TIMESTAMP(6)，不随更新改变。保留索引供持久治理使用，Claim 不执行标记清理。
+CURRENT_TIMESTAMP(6)，不随更新改变。保留索引供独立持久治理使用，Claim 不执行标记清理；显式执行入口见[保留清理](RETENTION.md)。
 
 构造只读验证会话 client/connection/results 均为 utf8mb4、InnoDB、完整三列的类型、长度、精度、
 可空性及默认规则，身份列固定 utf8mb4_bin、无生成或额外行为；主键要求完整两列、正确键序、

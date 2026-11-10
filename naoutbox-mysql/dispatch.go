@@ -202,7 +202,7 @@ func (d *MySQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_core.
 		}
 		s.observe(cause, category)
 	}()
-	if ctx == nil || dispatchNil(publisher) || limit < 1 || limit > s.batchLimit || dlt && (maxAttempts < 1 || maxAttempts > 2147483647 || s.channel != "") {
+	if ctx == nil || dispatchNil(publisher) || limit < 1 || limit > s.batchLimit || dlt && (maxAttempts < 1 || maxAttempts > 2147483647) {
 		return result, reject(ctx, ErrInvalid)
 	}
 	if cause := ctx.Err(); cause != nil {
@@ -287,7 +287,7 @@ func (d *MySQLDispatcher) dispatch(ctx context.Context, publisher naoutbox_core.
 		}
 		if dlt && naoutbox_core.PublishClass(result.Report.FirstError) == naoutbox_core.Terminal && result.Report.Published < len(pending) {
 			// 只有发布端直接声明确定性拒绝才累计首失败；取消、网络未知与失权不能借死信放弃收敛。
-			attempts, dead, err := recordDispatchFailure(session, pending[result.Report.Published], maxAttempts)
+			attempts, dead, err := recordDispatchFailure(session, pending[result.Report.Published], maxAttempts, s.channel)
 			if err != nil {
 				return err
 			}

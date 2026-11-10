@@ -68,14 +68,6 @@ func validateDispatchSessionMode(session *natx.Session, lane bool) error {
 	return nil
 }
 
-// checkDispatchAuthority 业务作用：每次外部发布和持久确认前复验原物理连接仍持有共享锁。
-// 参数说明：
-// - session：取得GET_LOCK的同一会话。
-// 返回：当前连接仍拥有原数据库锁时nil；证据缺失或SQL失败拒绝，不改用新连接获取权威。
-func checkDispatchAuthority(session *natx.Session) error {
-	return checkDispatchAuthorityMode(session, "")
-}
-
 // checkDispatchAuthorityMode 业务作用：按原协议复验同一物理会话的锁权威，禁止跨lane或退回未分片锁。
 // 参数说明：
 // - session：取得GET_LOCK的同一会话。

@@ -52,6 +52,20 @@ func (d *MySQLLaneDispatcher) DispatchBatch(ctx context.Context, publisher naout
 	return d.dispatcher.DispatchBatch(ctx, publisher, limit)
 }
 
+// DispatchBatchWithDLT 业务作用：显式允许本lane首个确定性失败消耗预算并离开待投集合，接受同lane后续事件越过它的取舍。
+// 参数说明：
+// - ctx：原轮次总期限，不为失败计数或确认续期。
+// - publisher：同步发布端，未知或瞬态结果必须保留Transient语义。
+// - limit：1至准备时MaxBatch的最多候选数。
+// - maxAttempts：1至2147483647的确定性失败轮次阈值，共享参与者须采用一致策略。
+// 返回：原成功前缀及首错；只有原lane锁下精确计数更新确认后才交付FailedAttempts和DeadLettered。
+func (d *MySQLLaneDispatcher) DispatchBatchWithDLT(ctx context.Context, publisher naoutbox_core.OutboxPublisher, limit int, maxAttempts int) (DispatchResult, error) {
+	if d == nil || d.dispatcher == nil {
+		return DispatchResult{}, ErrInvalid
+	}
+	return d.dispatcher.DispatchBatchWithDLT(ctx, publisher, limit, maxAttempts)
+}
+
 // InFlight 业务作用：观察本lane执行器及其副本尚未退出的真实轮次责任。
 // 参数说明: 无。
 // 返回：取池、发布、确认、退役或最终日志未退出时1，其余含零值为0。

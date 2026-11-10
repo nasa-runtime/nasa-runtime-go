@@ -79,6 +79,8 @@ DAO 构造时绑定 `*Source`，在事务内调用其 `Conn`。它要求当前�
 
 原生pgx在部分失败路径异步清理底层连接。默认Run、命名Source的弃置路径和独占会话会在SQL前捕获原CleanupDone，并把等待纳入实际调用寿命；驱动逻辑closed或再次Close的nil不提前释放责任。原链路不可认证时拒绝SQL，Source永久保留ErrDriverCleanup；清理证据不重写原CommitOutcome。详见[原生驱动清理责任](DRIVER_CLEANUP.md)。
 
+不能随SQL回滚的控制配置可先调用RequireIndependentContext(ctx)。它在本包事务或独占会话context内返回ErrActiveSQLScope，并使原作用域保留失败；即使检查用的派生context已经取消，原事务也不能因调用者忽略错误而继续提交，原会话不能继续SQL。已结束的SQL标记同样不能取得独立资格，应使用原独立父context。提交后通知收到的原context可通过这一检查。检查不取池、不执行SQL，不授予控制动作授权，也不识别框架外的任意SQL事务。
+
 `Source.StopAdmission()`无I/O关闭新的外层事务与独占会话准入，不等待已有责任或关闭池；应用可先撤销全部入口，再统一排干。Source.Close包含同一不可逆撤权并等待已受理责任退出；等待超时保留责任，可重复观察。已受理事务仍可通过同源嵌套完成既有工作，已受理会话继续按原作用域收尾。来源关闭不会关闭宿主池，也不影响同名新代际。不要在事务或会话闭包中同步等待关闭自身来源；宿主应先停止入口，在闭包之外等待全部来源和其它借用者退出，再关闭池。InFlight返回事务及会话真实责任合计，InFlightSessions单独观察会话。独占物理关闭未确认会永久保留ErrSessionCleanup，不能把再次Close当成已安全结束。
 
 `ValidateSourceConfig(config)`只校验基本名称、非nil池、正事务容量及0至1024独占会话容量，不探测连接或声明远端能力。NewSource额外核对开启会话时的实际驱动；会话作用域及关闭边界见[独占会话说明](SESSION.md)。使用统一应用生命周期时，可通过[napp命名SQL组件](../napp/README.md)连接事务准备、撤权、排干与可选独占池关闭；直接Source继续保持宿主池所有权。

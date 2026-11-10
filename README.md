@@ -46,6 +46,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [napart](napart/README.md) | `nasa/napart` | 固定本地分区、有界受理与任务结果 |
 | [nasched](nasched/README.md) | `nasa/nasched` | 一次性、周期、cron 与时间轮 |
 | [natx](natx/README.md) | `nasa/natx` | 本地SQL事务、命名来源、提交后通知、PostgreSQL提交结果证据、有界独占会话、原连接结构化事务与pgx底层清理排干 |
+| [namigrate-core](namigrate-core/README.md) | `nasa/namigrate-core` | 有界迁移元数据、不可变历史差异、dirty与checksum门禁、冻结运行模式与锁预算；不执行数据库迁移 |
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL/PostgreSQL同事务幂等、Redis有界TTL响应重放 |
 | [naoutbox-core](naoutbox-core/README.md) | `nasa/naoutbox-core` | 稳定事件身份、受信租户归因、有界进程内队列、保序成功前缀、未知投递责任、本地提交唤醒、归档收据确认、冻结通道路由、租户配额与保留策略候选 |
 | [nainbox-core](nainbox-core/README.md) | `nasa/nainbox-core` | 同事务消费去重合同、稳定复合身份、已提交首次或重复处理结果、提交未知与回滚失败的持续重投裁决、受重投视界约束的冻结保留策略 |

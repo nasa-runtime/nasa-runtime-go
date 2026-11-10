@@ -1,5 +1,5 @@
 // Package naoutbox_pgsql 提供同事务Outbox追加、持久租约fencing投递与显式确定性死信预算。
-// 当前使用global无配额模式，不提供后台调度、保留清理或进程内提交通知。
+// 当前使用global无配额模式，可显式接入本地提交唤醒，不提供后台调度或保留清理。
 package naoutbox_pgsql
 
 import (
@@ -45,6 +45,7 @@ type Config struct {
 	Source          TransactionSource
 	MaxOperations   int
 	MaxPayloadBytes int
+	CommitWakeup    *naoutbox_core.CommitWakeup
 }
 
 // PostgreSQLOutbox只借用原来源，值副本共享操作额度；事件行不进入进程内缓存。
@@ -60,12 +61,13 @@ type appendState struct {
 	active        atomic.Int64
 	faults        [3]nalog.EventGate
 	backlogFaults [3]nalog.EventGate
+	wakeup        *naoutbox_core.CommitWakeup
 }
 
 // NewPostgreSQLOutbox 业务作用：冻结来源和正文额度，在接流前只读核对global且无配额账本的持久追加合同。
 // 参数说明：
 // - ctx：原启动检查预算。
-// - config：命名natx来源或受管SQL绑定、并行1至1024、正文0至1MiB。
+// - config：命名natx来源或受管SQL绑定、并行1至1024、正文0至1MiB及可选同代际本地唤醒。
 // 返回：可追加的固定store；非法配置、schema、已有lane或配额事实拒绝，不隐式DDL或接管池。
 func NewPostgreSQLOutbox(ctx context.Context, config Config) (*PostgreSQLOutbox, error) {
 	if ctx == nil || nilSource(config.Source) || config.MaxOperations < 1 || config.MaxOperations > 1024 || config.MaxPayloadBytes < 0 || config.MaxPayloadBytes > naoutbox_core.MaxPayloadBytes {
@@ -77,17 +79,33 @@ func NewPostgreSQLOutbox(ctx context.Context, config Config) (*PostgreSQLOutbox,
 		observeConfiguration(false)
 		return nil, ErrInvalid
 	}
+	wakeup, err := freezeCommitWakeup(config.CommitWakeup, identity.Generation)
+	if err != nil {
+		observeConfiguration(false)
+		return nil, err
+	}
 	outbox := &PostgreSQLOutbox{state: &appendState{
 		source:       config.Source,
 		identity:     identity,
 		limit:        config.MaxOperations,
 		payloadLimit: config.MaxPayloadBytes,
+		wakeup:       wakeup,
 	}}
 	if err := outbox.state.run(ctx, false, validateSchema); err != nil {
 		return nil, err
 	}
 	observeConfiguration(true)
 	outboxLogger.Info("PostgreSQL outbox append prepared", "operation", "prepared", "max_operations", config.MaxOperations, "max_payload_bytes", config.MaxPayloadBytes)
+	if wakeup != nil {
+		// 准备期间停止的提示来源不能作为新store的可用配置交付；不接管或替换其所有者。
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if wakeup.Snapshot().Stopped {
+			observeConfiguration(false)
+			return nil, ErrInvalid
+		}
+	}
 	return outbox, nil
 }
 
@@ -169,13 +187,14 @@ func (o *PostgreSQLOutbox) append(ctx context.Context, event naoutbox_core.Outbo
 			return err
 		}
 		if count == 0 {
-			// 目标唯一约束只证明身份已存在，内容复验后才能把重复追加认作同一事件。
+			// 同内容重复没有新增持久事件，不登记新提示；目标身份本身仍须完整复验。
 			return verifyDuplicate(txCtx, conn, event, o.state.payloadLimit)
 		}
 		if count != 1 {
 			return ErrSchema
 		}
-		return nil
+		// 新行也只在原最外层明确提交后唤醒；登记失败交由原事务回滚，不能按语句成功提前通知。
+		return o.state.registerCommitNotification(txCtx)
 	})
 }
 

@@ -2,7 +2,7 @@
 
 通过固定`natx.Source`将稳定Outbox事件与业务SQL放入同一个PostgreSQL事务。强制事务入口禁止独立提交回退，目标事件身份重复时核对完整不可变内容；相同ID携带不同正文、租户或路由字段会拒绝，并撤销已有事务的提交资格。
 
-当前提供global通道、无配额的持久追加及[持久租约投递](DISPATCH.md)。PostgreSQLDispatcher通过共享owner租约与fencing token保序发布有界前缀，并在一个短事务中原子确认；可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该位置不再阻塞后续事件的业务取舍，瞬态与未知结果不计。宿主负责调度与实际任务监督。没有lane路由、租户账本、保留清理或提交通知。所有共享表参与者必须采用相同的global、无配额合同。
+当前提供global通道、无配额的持久追加、[持久租约投递](DISPATCH.md)及可选的[本地提交唤醒](#本地提交唤醒)。PostgreSQLDispatcher通过共享owner租约与fencing token保序发布有界前缀，并在一个短事务中原子确认；可通过DispatchBatchWithDLT显式启用确定性死信预算，接受达到阈值后该位置不再阻塞后续事件的业务取舍，瞬态与未知结果不计。宿主负责调度与实际任务监督。没有lane路由、租户账本或保留清理。所有共享表参与者必须采用相同的global、无配额合同。
 
 ## 来源与接入
 
@@ -31,7 +31,7 @@ return source.Run(ctx, func(txCtx context.Context) error {
 
 业务DAO使用同一个source.Conn(txCtx)。AppendTransactional要求已有活跃同源事务，缺失时ErrNoTx，不回退到独立池；Append事务外使用独立REQUIRED事务。环境事务内nil仅表示语句或重复内容核验成功，仍须最外层Run确认提交。独立Append与其它数据库业务不构成原子双写。
 
-来源保持原Identity代际，跨来源、同名不同代际和退役都失败关闭；参数、容量、来源及SQL错误使已有环境事务rollback-only，即使宿主忽略错误，也不能提交其中的业务写。没有活跃环境事务时，拒绝不会另开一个事务。store没有全局安装、后台任务、独立Close或池所有权。
+来源保持原Identity代际，跨来源、同名不同代际和退役都失败关闭；参数、容量、来源及SQL错误使已有环境事务rollback-only，即使宿主忽略错误，也不能提交其中的业务写。没有活跃环境事务时，拒绝不会另开一个事务。store没有全局安装、后台任务、独立Close、池或可选提示实例的所有权。
 
 受管应用在依赖组件Prepare中查找`Handle[napp.SQLTransactions]`，通过`napp.BindSQLTransactions(ctx, handle)`取得SQLTransactionBinding作为Source。长期对象保存绑定，不保存Handle.Use中的原借用值。可用精确`naoutbox_core.OutboxWriter`接口登记普通追加端；业务消费者在Handle.Use内同步使用，强制事务能力按相应精确接口登记。先保护入口、等待实际业务及资源借用，再关闭SQL来源和独占池；观察超时不能代替实际退出。旧绑定不能转向同名新应用。详见[napp生命周期](../napp/README.md)。
 
@@ -78,6 +78,40 @@ EventType须为1至128字节的合法UTF-8且不含NUL，在已校验的TEXT COL
 ErrBacklogUnavailable提供安全默认摘要，原SQL、事务及来源证据经errors.Is/As/Unwrap保留；异常负聚合返回ErrBacklogCorrupt，算术或解码失败也不会伪装成成功的零值。error非nil时的0不能作为空积压指标。数量和年龄会立即变旧，不是投递权威、配额预留、回放或清理许可。
 
 固定有界读取门禁不按EventType创建状态，也不记录合同名、SQL或原错误。查询工作受表和索引规模影响，宿主须配置读取期限并维护索引，不能从整数返回值推断扫描成本有固定上限。
+
+## 本地提交唤醒
+
+Config.CommitWakeup可选地借用[CommitWakeup](../naoutbox-core/WAKEUP.md)。宿主使用source.Identity().Generation和有限MaxWaiters创建提示实例，再交给构造器。来源代际必须一致，零值、异源或准备时已经停止的实例拒绝；nil不启用。构造器冻结原实例的共享状态，替换调用方包装不会重定向原store，没有全局注册或后台轮询。
+
+```go
+signal, err := naoutbox_core.NewCommitWakeup(ctx, naoutbox_core.CommitWakeupConfig{
+    SourceGeneration: source.Identity().Generation,
+    MaxWaiters: 8,
+})
+if err != nil {
+    return err
+}
+outbox, err := naoutbox_pgsql.NewPostgreSQLOutbox(ctx, naoutbox_pgsql.Config{
+    Source: source,
+    MaxOperations: 32,
+    MaxPayloadBytes: 64 << 10,
+    CommitWakeup: signal,
+})
+if err != nil {
+    return err
+}
+reader, err := outbox.SubscribeCommittedAppends()
+```
+
+PostgreSQLOutbox实现核心DurableOutboxWakeup接口。SubscribeCommittedAppends只借出原global提示的私有观察包装，没有发布、关闭或SQL能力；未启用时返回ErrWakeupUnavailable，零值store返回ErrInvalid。此方法不访问数据库，不在SQL绑定退役时自动关闭提示，也不查找同名新来源；生命周期由宿主控制。
+
+只有INSERT确实新增一行后才登记natx.AfterCommitOnce，完整核验成功的重复追加不产生新通知，内容冲突或损坏也不通知。同一store及其值副本在同一物理事务内的新增事件共用一次登记，后续重复核验不会删除首次登记。不同store和事务独立登记，连续提示仍可合并；提示次数不等于新增事件数量，更不提供业务幂等。
+
+登记与其它natx通知共用64条上限，登记失败使原事务只能回滚，即使业务忽略错误也不能提交部分通知意图。自定义Source包装必须传播原natx事务context，不能只用同样的Identity制造提交证据。普通Append的独立REQUIRED事务同样登记，回滚、SQL错误、CommitRejected和CommitUnknown均不唤醒。只有外层COMMIT明确成功且连接归还后才用原调用context推进提示，不为通知延长期限。
+
+提示繁忙、停止、原context取消或通知观察异常仅影响独立通知结果，不改变已确认提交的nil返回，不自动重跑业务或追加。提交应答丢失时，服务端事件可能已持久化而没有本地提示，后续必须由周期读取持久待投集合发现。首次数据库轮询前取得reader.Current基线，然后先读取数据库，再带原游标有界Wait；成功才接管新游标，超时保留旧游标并继续轮询。
+
+本地提示不跨进程广播，不提供lane过滤、持久checkpoint、配额或投递权威。宿主先保护业务并排干实际事务及全部提交后回调，再关闭提示实例。普通Append的额度包含提交后通知；环境事务中的追加返回后，由原Source承担回调和日志责任。受管应用以原SQL绑定或完整任务借用覆盖外层事务，关闭观察超时不能提前释放原池。提示Close只排干提示，不负责数据库和事件清理。登记及执行诊断分别借用natx与naoutbox-core的有限门禁，不包含事件、SQL或原错误。
 
 ## 额度与失败证据
 

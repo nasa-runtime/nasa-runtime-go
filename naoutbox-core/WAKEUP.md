@@ -8,7 +8,7 @@ NewCommitWakeup接收原准备context和CommitWakeupConfig。SourceGeneration必
 
 宿主持有CommitWakeup并负责停止与关闭。Reader返回私有只读包装，只提供SourceGeneration、Current、Wait、Snapshot，接口断言不能获得NotifyCommitted、StopAdmission或Close。值副本共享原实例和额度；相同SourceGeneration下另建的实例仍然相互独立，不能互换游标。来源代际只供显式接入时核对，构造器本身不查数据库，也不认证提交。
 
-NotifyCommitted必须由宿主在明确确认COMMIT后调用，或放入natx提交后通知。事务回滚、明确提交拒绝或提交结果未知时不能发出提示。该方法本身不执行SQL，也不能证明调用方已经提交。核心提示实例不会自行发现持久store或发布端；[MySQL写侧](../naoutbox-mysql/README.md#本地提交唤醒)可通过显式Config.CommitWakeup借用并登记提交后通知，宿主仍负责原生命周期。
+NotifyCommitted必须由宿主在明确确认COMMIT后调用，或放入natx提交后通知。事务回滚、明确提交拒绝或提交结果未知时不能发出提示。该方法本身不执行SQL，也不能证明调用方已经提交。核心提示实例不会自行发现持久store或发布端；[MySQL写侧](../naoutbox-mysql/README.md#本地提交唤醒)和[PostgreSQL写侧](../naoutbox-pgsql/README.md#本地提交唤醒)可通过显式Config.CommitWakeup借用并登记提交后通知，宿主仍负责原生命周期。
 
 ## 轮询与游标
 

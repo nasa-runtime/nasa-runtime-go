@@ -3,6 +3,7 @@
 在固定 PostgreSQL 原业务事务内持久保存 Inbox 消费标记，使消息重投与本地业务副作用共同提交或
 回滚。冲突只指向命名消息主键，重复再以原事务精确锁定读取确认；其它唯一约束、检查约束与 SQL
 失败不会冒充已经消费。导入 `nasa/nainbox-pgsql`，包名 `nainbox_pgsql`。
+需要统一输入确认边界时，可用[泛型Process](PROCESS.md)拥有根事务，明确提交后才交付Applied或Duplicate。
 
 ## 连接与原事务
 
@@ -91,4 +92,4 @@ DEBUG。诊断使用 nalog.For("nainbox-pgsql") 的 Context 方法，继承显�
 实际观察退出前保留操作额度。
 
 Inbox 只保护同一数据库事务内副作用，外部 HTTP 或消息发布仍须目标幂等键或同源 Outbox。当前
-入口由调用方明确持有外层事务及输入确认责任，核心已提交结果类型的边界见[Inbox 核心](../nainbox-core/README.md)。
+Claim入口由调用方明确持有外层事务及输入确认责任，[Process](PROCESS.md)统一根事务和提交裁决；核心已提交结果类型的边界见[Inbox 核心](../nainbox-core/README.md)。

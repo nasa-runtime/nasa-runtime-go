@@ -286,13 +286,19 @@ SetPath 返回 ErrMapperCallClosed。正文必须等待自己的子工作结束�
 
 Snapshot 按目录顺序交付独立视图，每个方法包含 Open、三种路径乘五种终态的 Completed，以及
 成功、失败、取消三个 Durations 累计单元。Count 可用固定枚举读取完成量；Durations 的顺序为
-成功、失败、取消，每项包含 Count、Nanoseconds 和 Saturated。耗时使用单调时钟覆盖正文及 defer，
+成功、失败、取消，每项包含 Count、Nanoseconds、Buckets 和 Saturated。耗时使用单调时钟覆盖正文及 defer，
 不含最终计数单元发布的等待；累计超过 uint64 时保持最大值并设置饱和标记，不环绕。
 单个方法快照内部自洽，不同方法并非同一时刻的整体原子视图，修改快照不会改写原计数。
 
+每类耗时预留 MapperCallBucketCount 即 16 个非累积桶，MapperCallLatencyBounds 返回十五个有限
+上界的独立副本：0.5、1、2.5、5、10、25、50、100、250、500 毫秒，1、2.5、5、10、30 秒。
+边界相等归入该有限桶，超过 30 秒进入最后一个无限桶，零耗时进入第一个桶。一次观察只增加一个
+桶，累计出口可自行求前缀和；桶、总量与次数都保留饱和事实，不通过配置或请求动态扩张桶数量。
+Nanoseconds 保留每次单调观察的完整纳秒后再累计，不先把每次时长截成微秒。
+
 这是逻辑方法指标。SetPath 只描述由 adapter 明确选择的逻辑路径，选择 Database 不证明执行过 SQL，
 也不增加物理数据库操作、行数或流指标；缓存命中不会因此伪造数据库访问。本入口不自动包裹已有
-DAO、不确认来源资格，也不提供直方图、Prometheus 或 OTLP 出口。物理 SQL 与连接等待的独立边界
+DAO、不确认来源资格，也不提供 Prometheus 或 OTLP 出口。物理 SQL 与连接等待的独立边界
 仍须由数据库 adapter 管理，SQLTemplate 不作为动态指标标签。
 
 本包当前不提供动态模板解析、typed Mapper、缓存存取或物理数据库执行指标。

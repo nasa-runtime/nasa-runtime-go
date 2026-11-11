@@ -30,9 +30,30 @@ const (
 	MapperCallPanic
 )
 
+const MapperCallBucketCount = 16
+
+var mapperCallLatencyBounds = [...]time.Duration{
+	500 * time.Microsecond,
+	time.Millisecond,
+	2500 * time.Microsecond,
+	5 * time.Millisecond,
+	10 * time.Millisecond,
+	25 * time.Millisecond,
+	50 * time.Millisecond,
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	time.Second,
+	2500 * time.Millisecond,
+	5 * time.Second,
+	10 * time.Second,
+	30 * time.Second,
+}
+
 type MapperCallDuration struct {
 	Count       uint64
 	Nanoseconds uint64
+	Buckets     [MapperCallBucketCount]uint64
 	Saturated   bool
 }
 
@@ -204,10 +225,39 @@ func finishMapperCall(cell *mapperCallCell, scope *mapperCallScopeState, outcome
 	defer cell.mu.Unlock()
 	cell.saturated = mapperCallAdd(&cell.completed[path-1][outcome-1], 1) || cell.saturated
 	duration := &cell.durations[status]
-	duration.Saturated = mapperCallAdd(&duration.Count, 1) || duration.Saturated
-	duration.Saturated = mapperCallAdd(&duration.Nanoseconds, elapsed) || duration.Saturated
+	observeMapperCallDuration(duration, elapsed)
 	cell.saturated = cell.saturated || duration.Saturated
 	cell.open--
+}
+
+// observeMapperCallDuration 业务作用：把真实耗时记入唯一固定延迟桶，并保持次数与纳秒总量的饱和事实。
+// 参数说明：
+// - duration：由原方法单元锁保护的成功、失败或取消累计位置。
+// - elapsed：原单调调用时钟得到的非负纳秒耗时。
+// 返回：无；边界相等进入该有限桶，超过最大边界进入末尾无限桶，不分配标签或调用宿主方法。
+func observeMapperCallDuration(duration *MapperCallDuration, elapsed uint64) {
+	low, high := 0, len(mapperCallLatencyBounds)
+	for low < high {
+		middle := low + (high-low)/2
+		if elapsed <= uint64(mapperCallLatencyBounds[middle]) {
+			high = middle
+		} else {
+			low = middle + 1
+		}
+	}
+	// 每个观察只进入一个非累积桶，累计出口可自行求前缀和，不能把同一次调用重复记入所有桶。
+	duration.Saturated = mapperCallAdd(&duration.Buckets[low], 1) || duration.Saturated
+	duration.Saturated = mapperCallAdd(&duration.Count, 1) || duration.Saturated
+	duration.Saturated = mapperCallAdd(&duration.Nanoseconds, elapsed) || duration.Saturated
+}
+
+// MapperCallLatencyBounds 业务作用：交付逻辑调用直方图的固定有限上界，供快照解释与出口编码使用。
+// 参数说明: 无。
+// 返回：十五个升序时长的独立副本；末尾第十六桶表示超过最大上界，不以可修改配置扩张桶或标签。
+func MapperCallLatencyBounds() []time.Duration {
+	result := make([]time.Duration, len(mapperCallLatencyBounds))
+	copy(result, mapperCallLatencyBounds[:])
+	return result
 }
 
 // mapperCallAdd 业务作用：在长期累计溢出时保持饱和事实，避免计数或耗时环绕成较小业务值。

@@ -246,7 +246,28 @@ Decode、Scanner、消费者及其 defer 都在同一同步责任内。解码后
 流共用 Client.Calls 和 Client.Database 的静态方法身份。成功 EOF 或主动停止且关闭确认后，数据库
 Rows 累加本次交付数；失败时数据库 Rows 记0，StreamResult 仍保留此前交付事实。数据库 Open 包含
 消费者、Scanner/defer、Rows/Stmt 关闭和同步分类，终态 stream 日志仍保留原 Source 与逻辑调用。
-这里的耗时包含消费者处理；当前没有独立首行、活跃取行、消费者间隔或未消费游标丢弃指标。
+这里的数据库耗时继续包含消费者处理；独立流事实由Client.Streams提供，不能把它当作纯服务器执行时间。
+
+Client.Streams按同一固定目录返回独立快照，只在已经取得原连接并进入实际执行后开始记录；声明构造、
+缺少资格、参数或消费者拒绝、普通取池失败均不产生流。Open持续到真实消费、Rows/Stmt关闭和原执行
+收尾完成；后续数据库错误分类及终态日志另由Database、Calls和Source持有责任。
+
+| 字段 | 含义 |
+| --- | --- |
+| Completed | completed为真实EOF，stopped为主动停止，error为失败，cancelled为实际context取消或Goexit，panic为原调用栈异常 |
+| Rows | 已进入消费者的行数，包含随后失败、取消或异常前的部分交付；与Database只计成功确认行数的规则不同 |
+| TimeToFirstRow | 实际执行开始到第一行进入消费者的时间，每个有交付的流只记一次，消费者仍运行时即可看到 |
+| Lifetimes | 从实际执行开始到全部真实消费与SQL收尾结束的客户端占用，排除此前取池等待 |
+| Consumers | 同步消费者及其defer的处理时间累计 |
+| Active | 同次Lifetimes减去Consumers，包含Prepare、读取、扫描、解码、关闭及框架执行，不等同于纯服务器耗时 |
+
+Lifetimes、Active和Consumers均按成功、失败、取消三类累计；主动停止属成功。三类时长的同一快照
+内部自洽，累计未饱和时Lifetimes等于Active加Consumers。首行和时长沿固定十五个有限上界及无限桶，
+完整纳秒与累计饱和事实保留，不按SQL、参数、任务名或原错误扩张维度。不同方法及Calls、Database、
+Streams之间不提供整体原子快照。
+
+本接口不返回拥有型游标，声明构造或尚未开始Run不会持有连接，因此没有未poll游标丢弃指标。
+主动停止是明确的stopped终态；已有消费者取消后仍等其真实defer，不能把取消请求当作Open已经归零。
 
 ## 写命令与影响量
 

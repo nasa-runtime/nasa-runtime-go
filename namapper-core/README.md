@@ -395,6 +395,31 @@ Snapshot 按目录交付 MapperDatabaseSnapshot：Open、十六类 Completed、�
 占用时间，不等于服务器纯执行时间、网络发送次数、扫描总行数或外层事务提交证据。数据库适配器应在
 故障分类访问宿主错误方法前保留必要的事务保护，并自行管理连接等待与来源门禁。
 
-本包当前不提供动态模板解析、typed Mapper、缓存存取、流指标或 Prometheus/OTLP 出口。
+## 独立逐行执行观察
+
+NewMapperStreamObserver按原静态目录预留固定单元，ObserveMapperStream只接受同一原目录中Operation
+为stream的方法。它不取得连接或执行取消预检，调用方必须在实际执行已准入后进入，读取、消费及
+Rows/Stmt真实关闭退出后才返回。调用方在分类访问宿主错误或context方法前保留必要的事务或连接
+失败保护；观察不替代这些控制边界。
+
+正文通过MapperStreamScope.Deliver同步交付每个完整行。每次Deliver先记录行数，首行时立即记录
+TimeToFirstRow，再执行消费者及其defer；失败前的交付同样保留。关闭后的Deliver拒绝，忽略无效、
+并发交付或消费错误不能把流变成成功。正文没有等待已经进入的消费者就返回时，先封闭准入，再等
+消费者真实退出，合并ErrMapperStreamUnjoined；观察期限和取消不提前归还Open。
+
+MapperStreamSnapshot包含Open、五种Completed、Rows、TimeToFirstRow、Lifetimes、Active、Consumers
+与Saturated。completed为EOF，stopped为主动停止，两者属于成功；error和panic属于失败，
+cancelled属于取消。Lifetimes为整个同步执行占用，Consumers为同步消费者及其defer累计，Active为
+二者之差；后者可包含准备、读取、映射、关闭及框架处理，不表示服务器纯SQL时间。三类时长按成功、
+失败、取消排列，均使用MapperCallDuration的固定桶和完整纳秒合同，未饱和累计满足
+Lifetimes=Active+Consumers。首行计数在流尚未终止时即可观察，Rows在真实终态发布，包括错误、取消
+或异常前已经交付的行，不改变MapperDatabaseObserver只累计完整成功结果的规则。
+
+同一方法的终态、部分行数和时长发布内部自洽，快照独立；不同方法或不同观察域不提供整体原子视图。
+原panic值沿调用栈继续传播，Goexit在真实defer退出后记取消。观察不输出日志、不调用宿主错误的
+Is、As、Unwrap或Error，不安装全局指标或创建后台任务。此模型服务同步作用域，没有拥有型游标
+未poll丢弃事件；构造声明与执行前拒绝不应被适配器伪装成已开始的流。
+
+本包当前不提供动态模板解析、typed Mapper、缓存存取或 Prometheus/OTLP 出口。
 固定 MySQL 来源的强类型结果集、同步逐行查询与 DML 命令可使用 [namapper](../namapper/README.md)。
 固定 PostgreSQL 来源的强类型集合、单行、标量、同步逐行查询、auto/mandatory/never 连接选择及 mandatory DML 命令可使用 [namapper-pgsql](../namapper-pgsql/README.md)。

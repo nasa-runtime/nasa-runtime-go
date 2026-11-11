@@ -29,6 +29,7 @@ type clientState struct {
 	catalog  core.MapperMethodCatalog
 	observer *core.MapperCallObserver
 	database *core.MapperDatabaseObserver
+	streams  *core.MapperStreamObserver
 }
 
 // NewClient 业务作用：冻结实际PostgreSQL来源与静态方法目录，禁止查询按名称回退到默认池或同名新代际。
@@ -65,12 +66,18 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
+	streams, err := core.NewMapperStreamObserver(&catalog)
+	if err != nil {
+		observePreparation(ctx, false)
+		return nil, ErrInvalid
+	}
 	client := &Client{state: &clientState{
 		source:   source,
 		identity: identity,
 		catalog:  catalog,
 		observer: observer,
 		database: database,
+		streams:  streams,
 	}}
 	observePreparation(ctx, true)
 	queryLogger.InfoContext(ctx, "PostgreSQL Mapper source bound", "operation", "client_bound", "source_generation", identity.Generation)
@@ -95,6 +102,16 @@ func (c *Client) Database() ([]core.MapperDatabaseSnapshot, error) {
 		return nil, ErrInvalid
 	}
 	return c.state.database.Snapshot()
+}
+
+// Streams 业务作用：读取实际逐行执行的独立终态、部分交付、首行与消费者占用事实，不改变原数据库累计。
+// 参数说明: 无。
+// 返回：按原目录排列的独立快照，构造或执行前拒绝不产生流记录；client无效时拒绝。
+func (c *Client) Streams() ([]core.MapperStreamSnapshot, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrInvalid
+	}
+	return c.state.streams.Snapshot()
 }
 
 // String 业务作用：client默认诊断不展开来源、方法目录或连接材料。

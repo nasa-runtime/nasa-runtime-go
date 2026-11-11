@@ -3,6 +3,7 @@ package namapper_pgsql
 import (
 	"context"
 	"errors"
+	core "nasa/namapper-core"
 
 	"nasa/natx"
 )
@@ -57,8 +58,19 @@ func (q *StreamQuery[T]) Run(ctx context.Context, args []any, yield func(T) (boo
 	if yield == nil {
 		preflight = ErrInvalid
 	}
-	consume := func(rows queryRows, category *int) (StreamResult, error) {
-		return state.consumeStream(ctx, rows, category, yield, &delivered)
+	consume := func(scope *core.MapperStreamScope) func(queryRows, *int) (StreamResult, error) {
+		return func(rows queryRows, category *int) (StreamResult, error) {
+			observedYield := func(value T) (bool, error) {
+				var continued bool
+				err := scope.Deliver(func() error {
+					var err error
+					continued, err = yield(value)
+					return err
+				})
+				return continued, err
+			}
+			return state.consumeStream(ctx, rows, category, observedYield, &delivered)
+		}
 	}
 	_, err := runBound(ctx, boundCall[StreamResult]{
 		client:    state.client,
@@ -72,12 +84,23 @@ func (q *StreamQuery[T]) Run(ctx context.Context, args []any, yield func(T) (boo
 			return result.Rows
 		},
 		execute: func(ctx context.Context, conn natx.DBTX, args []any, category *int) (StreamResult, error) {
-			return readPrepared(ctx, conn, state.sql, args, category, func(rows queryRows) (StreamResult, error) {
-				return consume(rows, category)
+			return state.observeStream(ctx, category, func(ctx context.Context, scope *core.MapperStreamScope) (StreamResult, error) {
+				var result StreamResult
+				// 原事务必须先保存执行失败，随后流分类访问context也不能延后rollback-only生效。
+				err := state.client.source.Run(ctx, func(operationCtx context.Context) error {
+					var err error
+					result, err = readPrepared(operationCtx, conn, state.sql, args, category, func(rows queryRows) (StreamResult, error) {
+						return consume(scope)(rows, category)
+					})
+					return err
+				})
+				return result, err
 			})
 		},
 		pooled: func(ctx context.Context, conn *natx.Connection, args []any, category *int) (StreamResult, error) {
-			return state.streamPooled(ctx, conn, args, category, consume)
+			return state.observeStream(ctx, category, func(ctx context.Context, scope *core.MapperStreamScope) (StreamResult, error) {
+				return state.streamPooled(ctx, conn, args, category, consume(scope))
+			})
 		},
 		fail: func(_ string, cause error) error {
 			return streamFailure{cause: cause}

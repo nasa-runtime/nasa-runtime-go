@@ -1,0 +1,341 @@
+package namapper_core
+
+import (
+	"context"
+	"errors"
+	"math"
+	"sync"
+	"time"
+)
+
+type MapperStreamOutcome uint8
+
+const (
+	MapperStreamCompleted MapperStreamOutcome = iota + 1
+	MapperStreamStopped
+	MapperStreamError
+	MapperStreamCancelled
+	MapperStreamPanic
+)
+
+const MapperStreamOutcomeCount = 5
+
+var ErrMapperStreamClosed = errors.New("namapper-core: stream observation closed")
+var ErrMapperStreamUnjoined = errors.New("namapper-core: stream consumer work not joined")
+var ErrMapperStreamInterrupted = errors.New("namapper-core: stream consumer exited abnormally")
+
+type MapperStreamSnapshot struct {
+	Method         MapperMethod
+	Open           uint64
+	Completed      [MapperStreamOutcomeCount]uint64
+	Rows           uint64
+	TimeToFirstRow MapperCallDuration
+	Lifetimes      [3]MapperCallDuration
+	Active         [3]MapperCallDuration
+	Consumers      [3]MapperCallDuration
+	Saturated      bool
+}
+
+type MapperStreamObserver struct {
+	state *mapperStreamObserverState
+}
+
+type mapperStreamObserverState struct {
+	catalog *mapperMethodCatalogState
+	cells   []mapperStreamCell
+}
+
+type mapperStreamCell struct {
+	mu        sync.Mutex
+	open      uint64
+	completed [MapperStreamOutcomeCount]uint64
+	rows      uint64
+	first     MapperCallDuration
+	lifetimes [3]MapperCallDuration
+	active    [3]MapperCallDuration
+	consumers [3]MapperCallDuration
+	saturated bool
+}
+
+// MapperStreamScope只接收同步行交付，不授予连接、驱动或关闭权限。
+type MapperStreamScope struct {
+	state *mapperStreamScopeState
+}
+
+type mapperStreamScopeState struct {
+	mu         sync.Mutex
+	pending    sync.WaitGroup
+	active     bool
+	delivering bool
+	failure    error
+	violated   bool
+	start      time.Time
+	cell       *mapperStreamCell
+	rows       uint64
+	first      uint64
+	hasFirst   bool
+	consumers  uint64
+	saturated  bool
+}
+
+// NewMapperStreamObserver 业务作用：按原目录预留逐行执行的固定观测单元，不用请求或SQL生成动态标签。
+// 参数说明：
+// - catalog：已经冻结的原目录，只有Operation为stream的方法允许开始流观察。
+// 返回：独立观测域，空目录合法；不访问数据库、不安装全局状态或后台任务。
+func NewMapperStreamObserver(catalog *MapperMethodCatalog) (*MapperStreamObserver, error) {
+	if catalog == nil || catalog.state == nil {
+		return nil, ErrMapperObservationInvalid
+	}
+	return &MapperStreamObserver{state: &mapperStreamObserverState{
+		catalog: catalog.state,
+		cells:   make([]mapperStreamCell, len(catalog.state.methods)),
+	}}, nil
+}
+
+// ObserveMapperStream 业务作用：持有真实流执行到消费及关闭结束，独立计量首行、消费者和其余占用，不改变数据库观察语义。
+// 参数说明：
+// - ctx：适配器已经准入的原执行预算；本入口不重复取消预检或取得连接。
+// - observer：原目录的独立流观测域。
+// - method：属于同一原目录且Operation为stream的精确身份。
+// - action：等待真实读取、消费、Rows及Stmt关闭后返回；失败分类前由适配器保留事务或连接保护。
+// 返回：正文原值及原原因，额外的未等待消费事实合并交付；panic保持原值，Goexit在实际退出后记取消。
+func ObserveMapperStream[T any](ctx context.Context, observer *MapperStreamObserver, method MapperMethod, action func(context.Context, *MapperStreamScope) (T, MapperStreamOutcome, error)) (value T, err error) {
+	if ctx == nil || observer == nil || observer.state == nil || action == nil {
+		return value, ErrMapperObservationInvalid
+	}
+	state := observer.state
+	if method.catalog != state.catalog || method.index < 0 || method.index >= len(state.cells) || state.catalog.methods[method.index].Operation != "stream" {
+		return value, ErrMapperObservationInvalid
+	}
+	cell := &state.cells[method.index]
+	cell.mu.Lock()
+	if cell.open == math.MaxUint64 {
+		cell.mu.Unlock()
+		return value, ErrMapperObservationInvalid
+	}
+	cell.open++
+	cell.mu.Unlock()
+	scope := &mapperStreamScopeState{
+		active: true,
+		start:  time.Now(),
+		cell:   cell,
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			sealMapperStream(scope)
+			finishMapperStream(cell, scope, MapperStreamCancelled)
+		}
+	}()
+	returned := false
+	var panicValue any
+	var outcome MapperStreamOutcome
+	func() {
+		defer func() {
+			if !returned {
+				panicValue = recover()
+			}
+		}()
+		value, outcome, err = action(ctx, &MapperStreamScope{state: scope})
+		returned = true
+	}()
+	scopeErr, violated := sealMapperStream(scope)
+	if !returned {
+		finishMapperStream(cell, scope, MapperStreamPanic)
+		finished = true
+		panic(panicValue)
+	}
+	if scopeErr != nil {
+		if err == nil || violated {
+			outcome = MapperStreamError
+		}
+		err = errors.Join(err, scopeErr)
+	}
+	if outcome < MapperStreamCompleted || outcome > MapperStreamPanic || outcome == MapperStreamPanic || err == nil && outcome != MapperStreamCompleted && outcome != MapperStreamStopped || err != nil && outcome != MapperStreamError && outcome != MapperStreamCancelled {
+		outcome = MapperStreamError
+	}
+	finishMapperStream(cell, scope, outcome)
+	finished = true
+	return value, err
+}
+
+// Deliver 业务作用：在完整行进入消费者前记录交付与首行事实，消费者及其defer真实结束后才结束本段处理时间。
+// 参数说明：
+// - action：只处理当前完整业务行的同步闭包，不能并发交付、控制SQL或遗留未等待子工作。
+// 返回：原消费者原因；关闭、重复并发或无效闭包拒绝，忽略拒绝也不能把流记成成功。
+func (s *MapperStreamScope) Deliver(action func() error) (err error) {
+	if s == nil || s.state == nil {
+		return ErrMapperObservationInvalid
+	}
+	state := s.state
+	state.mu.Lock()
+	if !state.active {
+		state.mu.Unlock()
+		return ErrMapperStreamClosed
+	}
+	if action == nil || state.delivering {
+		state.violated = true
+		if state.failure == nil {
+			state.failure = ErrMapperObservationInvalid
+		}
+		state.mu.Unlock()
+		return ErrMapperObservationInvalid
+	}
+	state.delivering = true
+	state.pending.Add(1)
+	if !state.hasFirst {
+		state.first = uint64(time.Since(state.start).Nanoseconds())
+		state.hasFirst = true
+		state.cell.mu.Lock()
+		observeMapperCallDuration(&state.cell.first, state.first)
+		state.cell.saturated = state.cell.saturated || state.cell.first.Saturated
+		state.cell.mu.Unlock()
+	}
+	state.saturated = mapperCallAdd(&state.rows, 1) || state.saturated
+	state.mu.Unlock()
+	start := time.Now()
+	returned := false
+	defer func() {
+		elapsed := uint64(time.Since(start).Nanoseconds())
+		state.mu.Lock()
+		state.saturated = mapperCallAdd(&state.consumers, elapsed) || state.saturated
+		if state.failure == nil {
+			if !returned {
+				state.failure = ErrMapperStreamInterrupted
+				state.violated = true
+			} else if err != nil {
+				state.failure = err
+			}
+		}
+		state.delivering = false
+		state.mu.Unlock()
+		state.pending.Done()
+	}()
+	err = action()
+	returned = true
+	return err
+}
+
+// sealMapperStream 业务作用：先撤销新交付，再等已进入消费者的真实退出，避免观察结束掩盖仍占连接的工作。
+// 参数说明：
+// - state：入口冻结的原私有执行状态，公开scope重新赋值不能转移责任。
+// 返回：首个消费失败及是否违反交付责任，不会因原预算取消提前完成。
+func sealMapperStream(state *mapperStreamScopeState) (error, bool) {
+	state.mu.Lock()
+	state.active = false
+	if state.delivering {
+		// 正文提前返回没有交付安全收尾证据，必须等消费者和defer结束后才能归还流名额。
+		state.failure = errors.Join(state.failure, ErrMapperStreamUnjoined)
+		state.violated = true
+	}
+	state.mu.Unlock()
+	state.pending.Wait()
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.failure, state.violated
+}
+
+// finishMapperStream 业务作用：在全部真实责任退出后一次发布终态、部分交付及三类时长，再归还流在途数。
+// 参数说明：
+// - cell：原方法的固定单元。
+// - state：已经封闭并排干的本次执行事实。
+// - outcome：实际EOF、主动停止、错误、取消或异常。
+// 返回：无；同一方法内部发布自洽，累计溢出饱和，不访问宿主错误方法或执行日志I/O。
+func finishMapperStream(cell *mapperStreamCell, state *mapperStreamScopeState, outcome MapperStreamOutcome) {
+	lifetime := uint64(time.Since(state.start).Nanoseconds())
+	state.mu.Lock()
+	rows := state.rows
+	consumers := min(state.consumers, lifetime)
+	saturated := state.saturated || state.consumers > lifetime
+	state.failure = nil
+	state.cell = nil
+	state.mu.Unlock()
+	status := 1
+	if outcome == MapperStreamCompleted || outcome == MapperStreamStopped {
+		status = 0
+	} else if outcome == MapperStreamCancelled {
+		status = 2
+	}
+	cell.mu.Lock()
+	defer cell.mu.Unlock()
+	cell.saturated = mapperCallAdd(&cell.completed[outcome-1], 1) || cell.saturated || saturated
+	cell.saturated = mapperCallAdd(&cell.rows, rows) || cell.saturated
+	observeMapperCallDuration(&cell.lifetimes[status], lifetime)
+	observeMapperCallDuration(&cell.active[status], lifetime-consumers)
+	observeMapperCallDuration(&cell.consumers[status], consumers)
+	cell.saturated = cell.saturated || cell.first.Saturated || cell.lifetimes[status].Saturated || cell.active[status].Saturated || cell.consumers[status].Saturated
+	cell.open--
+}
+
+// Snapshot 业务作用：按原目录交付独立流事实，不把声明构造或执行前拒绝记为结果流。
+// 参数说明: 无。
+// 返回：逐方法自洽的在途、五种终态、含失败前交付的Rows、首行及成功失败取消三类时长，跨方法不提供整体原子视图。
+func (o *MapperStreamObserver) Snapshot() ([]MapperStreamSnapshot, error) {
+	if o == nil || o.state == nil {
+		return nil, ErrMapperObservationInvalid
+	}
+	state := o.state
+	result := make([]MapperStreamSnapshot, len(state.cells))
+	for i := range state.cells {
+		cell := &state.cells[i]
+		cell.mu.Lock()
+		result[i] = MapperStreamSnapshot{
+			Method: MapperMethod{
+				catalog: state.catalog,
+				index:   i,
+			},
+			Open:           cell.open,
+			Completed:      cell.completed,
+			Rows:           cell.rows,
+			TimeToFirstRow: cell.first,
+			Lifetimes:      cell.lifetimes,
+			Active:         cell.active,
+			Consumers:      cell.consumers,
+			Saturated:      cell.saturated,
+		}
+		cell.mu.Unlock()
+	}
+	return result, nil
+}
+
+// Count 业务作用：以固定终态读取独立快照，不按请求或错误正文扩张分类。
+// 参数说明：
+// - outcome：五种流终态之一。
+// 返回：固定完成量，未知领域值拒绝，不访问原观察域。
+func (s MapperStreamSnapshot) Count(outcome MapperStreamOutcome) (uint64, error) {
+	if outcome < MapperStreamCompleted || outcome > MapperStreamPanic {
+		return 0, ErrMapperObservationInvalid
+	}
+	return s.Completed[outcome-1], nil
+}
+
+// String 业务作用：为流终态交付固定标签，不带方法、SQL或失败材料。
+// 参数说明: 无。
+// 返回：已知领域的固定名称，未知值为unknown。
+func (o MapperStreamOutcome) String() string {
+	labels := [...]string{
+		"completed",
+		"stopped",
+		"error",
+		"cancelled",
+		"panic",
+	}
+	if o < MapperStreamCompleted || o > MapperStreamPanic {
+		return "unknown"
+	}
+	return labels[o-1]
+}
+
+// String 业务作用：流观测域默认诊断不展开原目录或执行材料。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (o MapperStreamObserver) String() string {
+	return "namapper_core.MapperStreamObserver"
+}
+
+// GoString 业务作用：详细格式化同样保持流观测域不透明。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (o MapperStreamObserver) GoString() string {
+	return o.String()
+}

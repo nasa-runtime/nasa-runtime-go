@@ -275,7 +275,7 @@ Service先排干任务和初始化，再关闭业务停机任务与显式组件�
 
 ## 命名SQL来源组件
 
-`NewSQLSourceComponent(options)`将一个宿主已配置的`*sql.DB`和`natx.SourceConfig`接入统一生命周期。Source.Name同时作为组件名，沿natx的1至128字节字母、数字、下划线、点和连字符规则，区分大小写。构造只校验基本绑定并冻结选项，不发起连接；Prepare使用原启动context探测池，创建独立事务代际，随后以固定`SQLTransactionsResource`名称发布业务接口。
+`NewSQLSourceComponent(options)`将一个宿主已配置的`*sql.DB`和`natx.SourceConfig`接入统一生命周期。Source.Name同时作为组件名，沿natx的1至128字节字母、数字、下划线、点和连字符规则，区分大小写。构造只校验基本绑定并冻结选项，不发起连接；Prepare使用原启动context探测池，创建独立事务代际，随后以固定`SQLTransactionsResource`名称发布事务接口；按显式容量发布独占会话和普通池连接接口。
 
 ```go
 component, err := napp.NewSQLSourceComponent(napp.SQLSourceOptions{
@@ -307,9 +307,30 @@ err = sessions.WithSession(ctx, func(sessionCtx context.Context, session *natx.S
 
 SQLSessionBinding为长期适配器保存句柄和原代际描述，每次WithSession重新借用。借用持续到闭包、SQL、Session.Transaction的完整提交或回滚、结果流关闭、实际物理退役及终态日志全部退出；禁止把Session或它的工作泄漏到未等待的后台任务。绑定不暴露Source、Raw、池关闭或来源撤权权限，退役后不转向同名新应用。会话必须传播原context，不能嵌套在普通事务或另一会话中；调用者必须处理绑定拒绝和业务错误。同会话事务不接入SQLTransactions的REQUIRED域或提交后通知。
 
-StopAdmission无I/O撤销新的外层事务和独占会话，已有同源事务仍可嵌套完成。Drain等待取池、业务、物理提交或回滚、连接归还、全部AfterCommit通知及独占会话真实退役；观察超时不释放连接池。SQLTransactions.InFlight返回外层事务与独占会话之和，SQLSessions.InFlightSessions只计会话。随后资源目录撤销新Handle.Use并等待既有借用和日志退出，最后才进入组件Close。提交未知、回滚证据及通知错误沿natx原合同，不自动重试业务或补偿外部效果。
+Source.MaxConnections默认0，不发布普通连接资源；设为1至1024时以固定`SQLConnectionsResource`名称发布精确`SQLConnections`接口，与事务、独占会话共享原Source代际，容量分别计算。实际驱动须为natx支持的原生MySQL、pq或pgx。接口只含WithConnection、Identity及InFlightConnections，不交付Source、原池、Raw、事务或关闭权。
 
-会话结束始终弃置物理连接，不以显式解锁返回值推断可以复用。首次物理关闭未确认会永久停止原来源的新事务与会话，并使Drain保留ErrSessionCleanup；后续Shutdown不能把应用报告为已安全关闭或提前关闭依赖。取消、业务返回和观察超时均不能代替实际SQL、驱动Close及其defer结束。
+```go
+// 创建NewSQLSourceComponent时在Source配置中显式设置MaxConnections。
+handle, err := napp.Lookup[napp.SQLConnections](scope, "orders", napp.SQLConnectionsResource)
+connections, err := napp.BindSQLConnections(ctx, handle)
+err = connections.WithConnection(ctx, func(queryCtx context.Context, connection *natx.Connection) error {
+    return connection.Query(queryCtx, "SELECT 1", nil, func(rows *natx.Rows) error {
+        if !rows.Next() {
+            return rows.Err()
+        }
+        var value int64
+        return rows.Scan(&value)
+    })
+})
+```
+
+SQLConnectionBinding为长期适配器保存原句柄和代际，每次WithConnection重新进入资源借用；不会按名称选择新来源。原预算传播到取池、Prepare、参数求值、读取、宿主Scanner与实际Rows/Stmt关闭。健康完成的连接返原池，失败或异常保守退役，资源借用持续到收尾和终态日志全部退出。只提供受控prepared查询，不隐式BEGIN，不提供自动提交写命令的回滚或影响量门禁；语句可能已经产生的副作用不能因消费失败而撤销，完整边界见[普通池连接](../natx/CONNECTION.md)。
+
+普通借用必须使用独立context，不能嵌套事务、独占会话或另一普通借用。绑定在资源借用的普通取消预检前保留原SQL作用域的拒绝；取消的事务子context也不能让被忽略的跨域调用恢复提交资格。Connection及Rows只能在原闭包内同步使用，不能把连接或子工作泄漏到未等待的后台任务。关闭旧应用后旧绑定拒绝，不转向同名新应用。
+
+StopAdmission无I/O撤销新的外层事务、独占会话与普通借用，已有同源事务仍可嵌套完成。Drain等待取池、业务、物理提交或回滚、连接归还、全部AfterCommit通知、独占会话真实退役及普通借用收尾；观察超时不释放连接池。SQLTransactions.InFlight返回外层事务、独占会话与普通借用之和；SQLSessions.InFlightSessions与SQLConnections.InFlightConnections分别只计对应域。随后资源目录撤销新Handle.Use并等待既有借用和日志退出，最后才进入组件Close。提交未知、回滚证据及通知错误沿natx原合同，不自动重试业务或补偿外部效果。
+
+独占会话结束始终弃置物理连接，不以显式解锁返回值推断可以复用。首次物理关闭未确认会永久停止原来源的新事务与会话，并使Drain保留ErrSessionCleanup；后续Shutdown不能把应用报告为已安全关闭或提前关闭依赖。普通连接返池或退役的首次清理未确认同样永久停止原来源准入，Drain保留ErrDriverCleanup，依赖池不得提前关闭。取消、业务返回和观察超时均不能代替实际SQL、驱动Close及其defer结束。
 
 CloseDB默认false，池继续由宿主拥有；设为true表示池独占关闭权在Prepare进入时移交组件，包括Prepare部分失败的路径。构造失败或组件尚未进入Prepare时不会关闭池。独占池不得另有未受管使用者；Rows、Stmt和事务子操作仍须按natx合同在作用域内关闭并等待。驱动Close必须能收敛，框架始终等待实际调用及defer，不能用观察期限抢占它。
 

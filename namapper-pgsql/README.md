@@ -438,3 +438,17 @@ Is、As、Unwrap；这些方法须自行收敛。
 关闭/异常 ERROR、协作取消 INFO、正常未命中 DEBUG。固定类别限频并保留恢复及抑制数，硬关闭失败
 不因同时取消降级。字段只含代际、槽位、固定类别和有界行数，不输出 SQL、参数、连接串或原错误。
 显式 nalog 任务标识非空且非 `unnamed` 时显示，日志管理器由宿主持有。
+
+## 结构化指标源
+
+client.Metrics(namapper_core.DefaultMapperMetricsLimits())冻结本client的目录和Calls、Database、Streams，
+返回只读MapperMetricsSource。创建时核对完整展开序列预算，普通方法143条、stream方法317条；默认
+上限100000，可在1至1000000内显式设置。预算不足整体拒绝，不靠省略方法缩减结果。
+
+通过source.Descriptors()和source.Snapshot(ctx)读取固定形状，包含逻辑调用、数据库尝试、部分流交付、
+首行、占用与慢执行计数。stream的统一数据库时长排除消费者，原Database原始占用时长保持不变。
+标签只来自静态方法、驱动、来源及固定类别，不带SQL、参数、连接串、任务身份或原错误。
+
+source不取得连接或创建后台采集，已结束来源的统计仍可读取；它不授予执行SQL或关闭来源的权限。
+完整样本、桶、精度和跨域快照边界见[结构化指标源](../namapper-core/README.md#有界结构化指标源)。
+宿主负责实际指标出口及其访问边界，当前不自动安装HTTP或OTLP服务。

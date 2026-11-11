@@ -444,6 +444,37 @@ Lifetimes=Active+Consumers。首行计数在流尚未终止时即可观察，Row
 Is、As、Unwrap或Error，不安装全局指标或创建后台任务。此模型服务同步作用域，没有拥有型游标
 未poll丢弃事件；构造声明与执行前拒绝不应被适配器伪装成已开始的流。
 
+## 有界结构化指标源
+
+NewMapperMetricsSource接收同一原Catalog的Calls、Database、Streams与MapperMetricsLimits。
+它先核对原目录身份和整份序列预算，再冻结三个观察域；同名新目录、空观察对象和不足预算整体拒绝，
+不按名称拼接计数。MaxSeries必须为1至1000000，DefaultMapperMetricsLimits为100000。
+WorstCaseSeries包含所有固定零值系列、直方图有限与无限桶、sum和count；普通方法143条、流方法317条，
+不会静默丢弃超预算的方法或终态。空目录可创建，快照为空。
+
+Descriptors交付十四个固定名称及其类型、单位、标签和有限分桶，Snapshot(ctx)只读取原观察并转换
+为独立MapperMetricSample，不查询数据库、输出日志、打开端口或创建后台任务。取消不返回半份样本，
+公开目录或观察句柄重新赋值不重绑已创建的source，修改描述或样本不会影响下一轮数据。
+
+共同指标包括namapper_method_calls_total、namapper_method_duration_seconds、namapper_method_in_flight、
+namapper_db_client_operations_total、namapper_db_client_duration_seconds、namapper_db_client_in_flight、
+namapper_rows_total、namapper_slow_operations_total、namapper_streams_total、namapper_stream_time_to_first_row_seconds、
+namapper_stream_lifetime_seconds和namapper_stream_open。同步流另提供namapper_stream_active_duration_seconds
+与namapper_stream_consumer_duration_seconds，明确区分活跃执行及消费者处理。
+
+普通指标标签为method、driver、datasource、operation及对应固定path/outcome/status/kind；流专属
+指标省略operation。所有标签来自原静态目录和封闭枚举，不带SQL、参数、连接串、任务身份或错误正文。
+rows的kind为returned或affected；流选择Streams的部分交付和Slow，统一数据库时长对stream选择Active，
+原Database占用快照保持包含消费者的语义。stopped是同步主动停止的成功终态，没有拥有型未poll游标丢弃项。
+
+Counter与Gauge在Value中保留完整uint64；Histogram提供非累计Buckets、有限BoundsSeconds、SumSeconds、
+Count及饱和标记。时长出口以float64秒表示，精确纳秒仍可从原观察快照读取。普通延迟十五有限上界，
+生命周期十一有限上界，Buckets各多一个无限桶；文本出口须自行计算累计前缀，不能把非累计桶直接
+当作Prometheus的le值。每个域内方法样本自洽，跨域及跨方法不提供整体原子快照。
+
+这个source提供只读结构化样本，宿主决定出口和访问边界；当前未自动安装HTTP/Prometheus/OTLP服务或
+接管napp生命周期。
+
 本包当前不提供动态模板解析、typed Mapper、缓存存取或 Prometheus/OTLP 出口。
 固定 MySQL 来源的强类型结果集、同步逐行查询与 DML 命令可使用 [namapper](../namapper/README.md)。
 固定 PostgreSQL 来源的强类型集合、单行、标量、同步逐行查询、auto/mandatory/never 连接选择及 mandatory DML 命令可使用 [namapper-pgsql](../namapper-pgsql/README.md)。

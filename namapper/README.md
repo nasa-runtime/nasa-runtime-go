@@ -543,3 +543,17 @@ decode，参数转换计 encode，命令结果协议失败计 protocol。关闭�
 
 当前不提供代码生成、自动创建外层事务、DDL、拥有型游标、共享缓存、
 提交后失效或数据库通知。业务可以按本入口构造明确的 typed DAO，后续能力须按各自合同接入。
+
+## 结构化指标源
+
+client.Metrics(namapper_core.DefaultMapperMetricsLimits())冻结本client的目录和Calls、Database、Streams，
+返回只读MapperMetricsSource。创建时核对完整展开序列预算，普通方法143条、stream方法317条；默认
+上限100000，可在1至1000000内显式设置。预算不足整体拒绝，不靠省略方法缩减结果。
+
+通过source.Descriptors()和source.Snapshot(ctx)读取固定形状，包含逻辑调用、数据库尝试、部分流交付、
+首行、占用与慢执行计数。stream的统一数据库时长排除消费者，原Database原始占用时长保持不变。
+标签只来自静态方法、驱动、来源及固定类别，不带SQL、参数、连接串、任务身份或原错误。
+
+source不取得连接或创建后台采集，已结束来源的统计仍可读取；它不授予执行SQL或关闭来源的权限。
+完整样本、桶、精度和跨域快照边界见[结构化指标源](../namapper-core/README.md#有界结构化指标源)。
+宿主负责实际指标出口及其访问边界，当前不自动安装HTTP或OTLP服务。

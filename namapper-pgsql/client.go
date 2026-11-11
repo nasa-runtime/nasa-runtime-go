@@ -115,6 +115,24 @@ func (c *Client) Streams() ([]core.MapperStreamSnapshot, error) {
 	return c.state.streams.Snapshot()
 }
 
+// Metrics 业务作用：把本client的原目录和观察域绑定为只读结构化指标源，交付前审计完整序列预算。
+// 参数说明：
+// - limits：正且有界的展开序列预算，不按请求扩张方法或标签。
+// 返回：原观察域的固定指标源；client无效或预算不足拒绝，不开启HTTP端口、创建池或后台采集。
+func (c *Client) Metrics(limits core.MapperMetricsLimits) (*core.MapperMetricsSource, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrInvalid
+	}
+	state := c.state
+	return core.NewMapperMetricsSource(core.MapperMetricsConfig{
+		Catalog:  &state.catalog,
+		Calls:    state.observer,
+		Database: state.database,
+		Streams:  state.streams,
+		Limits:   limits,
+	})
+}
+
 // String 业务作用：client默认诊断不展开来源、方法目录或连接材料。
 // 参数说明: 无。
 // 返回：固定类型摘要。

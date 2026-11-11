@@ -594,6 +594,36 @@ Catalog 返回固定目标合同的独立句柄，Identity 返回原进程内 Re
 将 handler.Wait 接入 Drain；Wait 包含停止前全部响应的编码、写入、defer及生命周期日志。
 宿主另行撤销路由或监听准入，停止后的503拒绝写入不加入处理器已经封口的排干集合。
 
+## 受管指标HTTP路由
+
+将已经构造的指标处理器以 `Provide[http.Handler](scope, napp.MetricsHTTPResource, handler)`
+登记为独立组件资源，Web消费者只借用精确http.Handler。通过 BindMetricsHTTP 得到可直接挂载的固定绑定：
+
+```go
+handle, err := napp.Lookup[http.Handler](scope, "metrics-exporter", napp.MetricsHTTPResource)
+if err != nil {
+    return err
+}
+route, err := napp.BindMetricsHTTP(ctx, handle)
+if err != nil {
+    return err
+}
+mux.Handle("/metrics", route)
+```
+
+MetricsHTTPBinding 每次请求重新进入原 Handle.Use，直到原路由响应、defer和资源终态日志都退出后才归还借用。
+它不保存借用回调中取出的路由，不公开原Handler、读者、停止或关闭权，也不自行监听、安装路由或开放业务Gate。
+Identity 返回原进程内 ResourceIdentity，公开绑定重赋或同名新应用不会改变已经进入的请求目标。
+请求context原样传给原路由；任意context错误不会通过资源分类触发外部错误方法。
+
+组件退役、入口已取消、零值绑定或无效请求均不进入原路由，交付固定503、no-store和完整错误长度，
+HEAD不写正文。原路由panic或Goexit沿原栈退出，不追加第二个响应；拒绝响应的短写、错误与异常使用固定限频ERROR，
+后续正常拒绝响应记录INFO和抑制数，日志不展开错误、路径、头或凭据，保留显式任务关联。
+
+内层 Handler.StopAdmission 与 Wait 负责停止前请求的排干；外层路由资源借用还覆盖此后已经取得资源借用的拒绝响应。
+因此内层已Drained时，外层仍在写入或输出资源日志，框架也会等待它真实归还才关闭路由组件及来源依赖。
+退役之后未获借用的503响应不再属于资源排干集合，宿主须先撤销路由或监听准入，并管理连接期限和服务器真实停机。
+
 ## 执行、调度与容量
 
 `nabudget.New(capacity)` 建立正的固定容量，`TryAcquire` 满载立即拒绝。许可在真实工作结束后 Release，值副本共享一次释放状态。Close 仅停止新许可，Wait 可以在取消后重新调用。

@@ -136,3 +136,5 @@ OTLP、remote-write或外部监控平台控制。固定部署身份可先通过n
 来源由应用组件拥有时，可以先通过 [napp.BindMetricsReader](../napp/README.md) 绑定原资源句柄再注入。
 来源借用覆盖真实读取、defer、合并及资源日志；Handler 的外层额度继续覆盖编码、传输与HTTP终态日志。
 宿主必须先停止并排干HTTP消费者，再关闭其来源依赖，不能用来源Snapshot已经返回替代整个请求结束。
+处理器本身作为应用资源登记时，可通过 napp.BindMetricsHTTP 固定原http.Handler句柄后再挂载；
+外层资源借用还包含真实响应及资源终态日志，使组件关闭等待这段责任归还。

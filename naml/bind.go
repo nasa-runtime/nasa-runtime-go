@@ -12,6 +12,8 @@ const MaxBindingTagBytes = 16 << 10
 
 // BindOptions 固定输入结构、目标构造和未知字段策略，零值使用有限默认预算。
 type BindOptions struct {
+	// AllowLiteralKeys 显式允许输入原键及naml标签中的点或方括号，不展开为深层字段。
+	AllowLiteralKeys bool
 	// Limits 约束完整输入复制，不求值表达式；整体零值使用默认预算。
 	Limits Limits
 	// Values 限制目标访问次数，包含指针与动态接口包装，默认100000。
@@ -43,7 +45,7 @@ var bindingFault nalog.EventGate
 
 // NewBinder 业务作用：在接触配置前冻结输入和目标构造预算。
 // 参数说明：
-// - options：宿主固定的结构、存储与未知字段策略；零值额度使用默认，负值拒绝。
+// - options：宿主固定的结构、存储、字面键与未知字段策略；零值额度使用默认，负值拒绝。
 // 返回：可复用绑定器；非法额度返回 Invalid，不读取配置或调用目标方法。
 func NewBinder(options BindOptions) (*Binder, error) {
 	valid := prepareLimits(&options.Limits) && options.Values >= 0 && options.StorageBytes >= 0 && options.Fields >= 0
@@ -105,7 +107,10 @@ func (b *Binder) Bind(ctx context.Context, value any, target any) (report BindRe
 	input := &evaluator{
 		ctx: ctx,
 		resolver: &Resolver{
-			options: Options{Limits: b.options.Limits},
+			options: Options{
+				Limits:           b.options.Limits,
+				AllowLiteralKeys: b.options.AllowLiteralKeys,
+			},
 		},
 		nodes: make(map[string]any),
 	}

@@ -18,7 +18,8 @@ func (o *Overlay) path(tree any, raw []string, report *OverlayReport) ([]overlay
 	path := ""
 	parent := tree
 	for _, text := range raw {
-		if text == "" || strings.ContainsAny(text, ".[]") || strings.ContainsFunc(text, unicode.IsControl) {
+		// 只有受管Separator划分层级，各段标点保持原键，不能额外创建路径层级。
+		if text == "" || !o.allowLiteralKeys && strings.ContainsAny(text, ".[]") || strings.ContainsFunc(text, unicode.IsControl) {
 			return nil, "", &ConfigError{kind: Invalid}
 		}
 		segment := overlaySegment{key: text}
@@ -88,8 +89,9 @@ func (o *Overlay) value(ctx context.Context, text, path string, depth int, repor
 	limits.TextBytes -= report.TextBytes
 	limits.PathBytes = limits.PathBytes - report.PathBytes + len(path)
 	value, parsed, err := decodeJSONValue(ctx, []byte(text), DecodeOptions{
-		SourceBytes: MaxEnvironmentBytes,
-		Limits:      limits,
+		AllowLiteralKeys: o.allowLiteralKeys,
+		SourceBytes:      MaxEnvironmentBytes,
+		Limits:           limits,
 	}, path, depth)
 	if err != nil {
 		return nil, err

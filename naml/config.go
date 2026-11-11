@@ -108,6 +108,8 @@ func DefaultLimits() Limits {
 type Options struct {
 	// Limits 整体为零时使用默认，部分填写或非正值拒绝。
 	Limits Limits
+	// AllowLiteralKeys 显式接纳含点或方括号的原样对象键，默认保持严格键合同，不进行路径展开。
+	AllowLiteralKeys bool
 	// DisablePlaceholders 跳过全部表达式语法校验；显式类型提示仍执行。
 	DisablePlaceholders bool
 	// DisableEnvironment 禁止配置引用未命中后的环境查询。
@@ -161,7 +163,7 @@ var configErrorKinds = [...]ErrorKind{Invalid, Encoding, Duplicate, Expression, 
 // NewResolver 业务作用：在候选求值前冻结环境快照和受信资源限额。
 // 参数说明：
 // - environment：显式快照；nil 表示空环境，不自动访问进程环境。
-// - options：受信预算与字段提示；零值预算使用默认，自定义预算各项必须为正，深度最多256。
+// - options：受信预算、字段提示及显式字面键许可；零值预算使用默认，自定义预算各项必须为正，深度最多256。
 // 返回：独立求值器；预算或字段提示非法、重复或超额时返回固定错误且不生成候选。
 func NewResolver(environment *Environment, options Options) (*Resolver, error) {
 	if !prepareLimits(&options.Limits) {

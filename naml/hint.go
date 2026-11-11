@@ -130,8 +130,9 @@ func (e *evaluator) applyHint(value any, path string) (any, error) {
 				}
 			}
 			parsed, report, err := decodeJSONValue(e.ctx, []byte(text), DecodeOptions{
-				SourceBytes: limits.StringBytes,
-				Limits:      limits,
+				AllowLiteralKeys: e.resolver.options.AllowLiteralKeys,
+				SourceBytes:      limits.StringBytes,
+				Limits:           limits,
 			}, path, depth)
 			if err != nil {
 				if configured, ok := err.(*ConfigError); ok {

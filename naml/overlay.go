@@ -19,6 +19,8 @@ type OverlayMapping struct {
 
 // OverlayOptions 不从配置正文取得覆盖权限，零值采用 APP__ 和默认树预算。
 type OverlayOptions struct {
+	// AllowLiteralKeys 显式允许输入树、环境路径段及结构化JSON中的字面点或方括号，不改变Separator权限。
+	AllowLiteralKeys bool
 	// Mapping 为 nil 时使用 APP__；非 nil 时保留显式空前缀或空分隔符，构造时复制。
 	Mapping *OverlayMapping
 	// Structured 显式允许 JSON 对象/数组值与已有数组下标，默认只写原样字符串映射。
@@ -45,12 +47,13 @@ type OverlaidDocument struct {
 
 // Overlay 固定环境快照及映射规则，可并发构造独立候选，使用后不可复制。
 type Overlay struct {
-	environment *Environment
-	mapping     OverlayMapping
-	structured  bool
-	limits      Limits
-	id          uint64
-	faults      [len(configErrorKinds) + 3]nalog.EventGate
+	environment      *Environment
+	mapping          OverlayMapping
+	structured       bool
+	allowLiteralKeys bool
+	limits           Limits
+	id               uint64
+	faults           [len(configErrorKinds) + 3]nalog.EventGate
 }
 
 var overlayConfigFault nalog.EventGate
@@ -58,7 +61,7 @@ var overlayConfigFault nalog.EventGate
 // NewOverlay 业务作用：冻结结构覆盖的环境、命名规则和预算，不隐式读取进程环境。
 // 参数说明：
 // - environment：固定快照，nil 表示没有环境条目；结构覆盖与占位符回退名单互不替代。
-// - options：映射规则和完整树限额，零值使用默认。
+// - options：映射规则、显式字面键许可和完整树限额，零值使用默认严格模式。
 // 返回：独立覆盖器；无效编码、控制字符、超过4096字节的完整前缀或非法预算拒绝。
 func NewOverlay(environment *Environment, options OverlayOptions) (*Overlay, error) {
 	mapping := OverlayMapping{
@@ -86,9 +89,10 @@ func NewOverlay(environment *Environment, options OverlayOptions) (*Overlay, err
 			Prefix:    strings.Clone(mapping.Prefix),
 			Separator: strings.Clone(mapping.Separator),
 		},
-		structured: options.Structured,
-		limits:     options.Limits,
-		id:         configSequence.Add(1),
+		structured:       options.Structured,
+		allowLiteralKeys: options.AllowLiteralKeys,
+		limits:           options.Limits,
+		id:               configSequence.Add(1),
 	}
 	if decision := overlayConfigFault.Recovery(); decision.Emit {
 		configLogger.Info("configuration overlay observed valid", "owner_id", result.id, "operation", "overlay_config", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
@@ -115,7 +119,10 @@ func (o *Overlay) Apply(ctx context.Context, tree map[string]any) (result *Overl
 	state := evaluator{
 		ctx: ctx,
 		resolver: &Resolver{
-			options: Options{Limits: o.limits},
+			options: Options{
+				Limits:           o.limits,
+				AllowLiteralKeys: o.allowLiteralKeys,
+			},
 		},
 		nodes: make(map[string]any),
 	}

@@ -18,6 +18,8 @@ import (
 
 // DecodeOptions 固定单份来源的解码预算；不读取文件或自行扩大输入权限。
 type DecodeOptions struct {
+	// AllowLiteralKeys 显式保留含点或方括号的原样键；默认拒绝，不改变空键、控制字符和编码门禁。
+	AllowLiteralKeys bool
 	// SourceBytes 为单份原始正文上限，零值使用4MiB，负值拒绝。
 	SourceBytes int
 	// ReadCalls 是 Reader 入口的调用次数上限，零值使用65536，负值拒绝。
@@ -58,7 +60,7 @@ var decoderConfigFault nalog.EventGate
 
 // NewJSONDecoder 业务作用：在接收来源正文前固定 JSON 结构与内存预算。
 // 参数说明：
-// - options：来源字节和树预算；零值使用默认。
+// - options：来源字节、树预算及显式字面键许可；零值使用默认预算和严格键模式。
 // 返回：独立解码器；非法限额不创建解码器，不执行来源 I/O。
 func NewJSONDecoder(options DecodeOptions) (*JSONDecoder, error) {
 	return newDocumentDecoder(options, "json")
@@ -66,7 +68,7 @@ func NewJSONDecoder(options DecodeOptions) (*JSONDecoder, error) {
 
 // newDocumentDecoder 业务作用：为各固定文档格式准备一致预算和有限事件来源。
 // 参数说明：
-// - options：宿主声明的来源和结构限额。
+// - options：宿主声明的来源、结构限额和固定键模式。
 // - format：内部固定的格式名称，不来自正文。
 // 返回：已冻结策略的观测与解码状态；非法预算拒绝。
 func newDocumentDecoder(options DecodeOptions, format string) (*JSONDecoder, error) {
@@ -160,9 +162,10 @@ func decodeJSONValue(ctx context.Context, body []byte, options DecodeOptions, pa
 	decoder := json.NewDecoder(bytes.NewReader(text))
 	decoder.UseNumber()
 	state := jsonState{
-		ctx:     ctx,
-		decoder: decoder,
-		limits:  options.Limits,
+		ctx:              ctx,
+		decoder:          decoder,
+		limits:           options.Limits,
+		allowLiteralKeys: options.AllowLiteralKeys,
 		report: DocumentReport{
 			SourceBytes: len(body),
 		},
@@ -182,10 +185,11 @@ func decodeJSONValue(ctx context.Context, body []byte, options DecodeOptions, pa
 }
 
 type jsonState struct {
-	ctx     context.Context
-	decoder *json.Decoder
-	limits  Limits
-	report  DocumentReport
+	ctx              context.Context
+	decoder          *json.Decoder
+	limits           Limits
+	allowLiteralKeys bool
+	report           DocumentReport
 }
 
 // value 业务作用：在分配候选节点前预约树和路径预算，防止宽数组或深层对象绕过限制。
@@ -278,7 +282,8 @@ func (s *jsonState) mapping(path string, depth int) (map[string]any, error) {
 		if len(key) > 4096 {
 			return nil, &ConfigError{kind: Limit}
 		}
-		if key == "" || strings.ContainsAny(key, ".[]") || strings.ContainsFunc(key, unicode.IsControl) {
+		// 对象键按解码后原样去重，标点只改变路径表示，不拆分为嵌套字段。
+		if key == "" || !s.allowLiteralKeys && strings.ContainsAny(key, ".[]") || strings.ContainsFunc(key, unicode.IsControl) {
 			return nil, &ConfigError{
 				kind: Invalid,
 				path: path,

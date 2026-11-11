@@ -289,8 +289,8 @@ func (s *bindingState) structure(input map[string]any, output reflect.Value, pat
 			}
 			optional = optional || hasOption
 		}
-		// 目标名称必须与输入路径模型一致，不能通过标签制造无法定位或重复的业务字段。
-		if name == "" || len(name) > 4096 || !utf8.ValidString(name) || strings.ContainsAny(name, ".[]") || strings.ContainsFunc(name, unicode.IsControl) {
+		// 目标标签精确匹配原键，点和方括号不授予字段展开或深层绑定权限。
+		if name == "" || len(name) > 4096 || !utf8.ValidString(name) || !s.options.AllowLiteralKeys && strings.ContainsAny(name, ".[]") || strings.ContainsFunc(name, unicode.IsControl) {
 			return &ConfigError{
 				kind: Binding,
 				path: path,

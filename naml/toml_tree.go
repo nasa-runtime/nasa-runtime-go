@@ -23,9 +23,10 @@ type tomlEntry struct {
 }
 
 type tomlState struct {
-	ctx    context.Context
-	limits Limits
-	report DocumentReport
+	ctx              context.Context
+	limits           Limits
+	allowLiteralKeys bool
+	report           DocumentReport
 }
 
 // reserve 业务作用：在 TOML 候选节点分配前预约实际路径和深度预算。
@@ -86,7 +87,7 @@ func (s *tomlState) table(path string, depth int, mode string) (*tomlTable, erro
 // keys 业务作用：在后端节点失效前提取有限且可无歧义寻址的键序列。
 // 参数说明：
 // - node：当前表头或赋值表达式，仅本次后端迭代有效。
-// 返回：独立键文本；空键、字面路径符号、控制字符和过长序列拒绝。
+// 返回：逐段原样键文本；空键、控制字符和过长序列拒绝，字面路径标点沿规范选择器寻址。
 func (s *tomlState) keys(node *unstable.Node) ([]string, error) {
 	var keys []string
 	iterator := node.Key()
@@ -103,7 +104,8 @@ func (s *tomlState) keys(node *unstable.Node) ([]string, error) {
 			return nil, err
 		}
 		name := string(data)
-		if name == "" || strings.ContainsAny(name, ".[]") || strings.ContainsFunc(name, unicode.IsControl) {
+		// 后端已经区分点分语法与引号键，这里保留每段原文，不再按标点拆分。
+		if name == "" || !s.allowLiteralKeys && strings.ContainsAny(name, ".[]") || strings.ContainsFunc(name, unicode.IsControl) {
 			return nil, &ConfigError{kind: Invalid}
 		}
 		keys = append(keys, name)

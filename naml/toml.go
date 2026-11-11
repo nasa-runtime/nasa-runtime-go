@@ -18,7 +18,7 @@ type TOMLDecoder struct {
 
 // NewTOMLDecoder 业务作用：固定 TOML 来源与构造预算，不授权文件或远端访问。
 // 参数说明：
-// - options：来源字节、读取次数及候选结构限额，Tokens 限制预检词法单元。
+// - options：来源、读取次数、候选限额及显式字面键许可，Tokens限制预检词法单元。
 // 返回：可复用解码器；非法预算拒绝，不读取来源或构造业务资源。
 func NewTOMLDecoder(options DecodeOptions) (*TOMLDecoder, error) {
 	base, err := newDocumentDecoder(options, "toml")
@@ -92,8 +92,9 @@ func (d *TOMLDecoder) decode(ctx context.Context, body []byte, options DecodeOpt
 		return nil, err
 	}
 	state := tomlState{
-		ctx:    ctx,
-		limits: options.Limits,
+		ctx:              ctx,
+		limits:           options.Limits,
+		allowLiteralKeys: options.AllowLiteralKeys,
 		report: DocumentReport{
 			SourceBytes: len(body),
 			SyntaxNodes: syntax,

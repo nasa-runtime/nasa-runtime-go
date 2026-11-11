@@ -358,7 +358,7 @@ sql:
         slow_sql:
           threshold_ms: 250
     method_overrides:
-      "accounts::Reader::Find":
+      "accounts.Reader.Find":
         slow_sql:
           threshold_ms: 100
           log_level: info
@@ -388,8 +388,9 @@ log_level只接受小写info、warn、error；布尔必须原生bool，数字必
 本入口读取sql子树，规模仍受原naml预算约束；父命名空间只接受已知对象子树。
 console、metrics、execution_error、acquire_wait、transaction_slot_wait、alerts、dispatcher的内容
 由各自入口负责，本投影只确认它们的对象形状，不验证叶子、启用它们或承诺完整SQL观测装配。
-现有naml对象键不接受点和方括号，因此方法覆盖可采用目录中真实的`::`完整标识；
-不把点分隔方法名自动展开为嵌套配置或转换成其它目录身份。
+含点完整方法名或数据源名称的覆盖，需要在来源DecodeOptions及Resolver.Options显式设置AllowLiteralKeys；
+本地FileConfig还应给Overlay设置同一选择。参见[字面对象键](../naml/README.md#显式字面对象键)。
+方法键始终是原目录的精确名称，不展开或改写；采用真实`::`完整标识的目录可继续使用默认严格键模式。
 
 原Resolution、ConfigSnapshot和catalog句柄在context宿主回调前捕获，后续重赋或新快照不会改绑已经
 生成的policy。取消、读取失败或异常不交付部分政策，原错误引用保持；准备及恢复INFO，结构和期限WARN，

@@ -60,7 +60,8 @@ func (e *evaluator) freeze(value any, path string, depth int) (any, error) {
 					path: path,
 				}
 			}
-			if key == "" || strings.ContainsAny(key, ".[]") || strings.ContainsFunc(key, unicode.IsControl) {
+			// 路径预算使用规范对象选择器，字面标点不能与嵌套字段共用节点索引。
+			if key == "" || !e.resolver.options.AllowLiteralKeys && strings.ContainsAny(key, ".[]") || strings.ContainsFunc(key, unicode.IsControl) {
 				return nil, &ConfigError{
 					kind: Invalid,
 					path: path,

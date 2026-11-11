@@ -21,7 +21,7 @@ type YAMLDecoder struct {
 
 // NewYAMLDecoder 业务作用：固定 YAML 来源、结构和语法事件预算，不授权外部来源访问。
 // 参数说明：
-// - options：默认4MiB来源及标准结构限额，Tokens约束包含键和属性包装的语法节点。
+// - options：来源和结构限额及显式字面键许可，默认4MiB来源，Tokens约束包含键和属性包装的语法节点。
 // 返回：独立解码器；非法限额拒绝，不读取正文或初始化资源。
 func NewYAMLDecoder(options DecodeOptions) (*YAMLDecoder, error) {
 	base, err := newDocumentDecoder(options, "yaml")
@@ -67,10 +67,11 @@ func (d *YAMLDecoder) decode(ctx context.Context, body []byte, options DecodeOpt
 		return nil, &ConfigError{kind: Encoding}
 	}
 	state := yamlState{
-		ctx:        ctx,
-		limits:     options.Limits,
-		anchors:    make(map[string]yamlAnchor),
-		directives: make(map[int]bool),
+		ctx:              ctx,
+		limits:           options.Limits,
+		allowLiteralKeys: options.AllowLiteralKeys,
+		anchors:          make(map[string]yamlAnchor),
+		directives:       make(map[int]bool),
 		report: DocumentReport{
 			SourceBytes: len(body),
 		},
@@ -119,15 +120,16 @@ type yamlFrame struct {
 }
 
 type yamlState struct {
-	ctx        context.Context
-	limits     Limits
-	frames     []yamlFrame
-	anchors    map[string]yamlAnchor
-	directives map[int]bool
-	root       any
-	rootSet    bool
-	err        error
-	report     DocumentReport
+	ctx              context.Context
+	limits           Limits
+	allowLiteralKeys bool
+	frames           []yamlFrame
+	anchors          map[string]yamlAnchor
+	directives       map[int]bool
+	root             any
+	rootSet          bool
+	err              error
+	report           DocumentReport
 }
 
 // Enter 业务作用：在解析器下降到子树之前限制事件和深度，并立即截断不允许的材料。
@@ -426,7 +428,8 @@ func (s *yamlState) scalar(node ast.Node, tag string, frame yamlFrame) (any, err
 		if !ok {
 			return nil, &ConfigError{kind: Format}
 		}
-		if key == "" || strings.ContainsAny(key, ".[]") || strings.ContainsFunc(key, unicode.IsControl) {
+		// 标量键保持原样，点和方括号不取得路径展开权限。
+		if key == "" || !s.allowLiteralKeys && strings.ContainsAny(key, ".[]") || strings.ContainsFunc(key, unicode.IsControl) {
 			return nil, &ConfigError{kind: Invalid}
 		}
 		if len(key) > 4096 {

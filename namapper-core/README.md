@@ -233,6 +233,59 @@ I/O 期限；本包不强制终止任意宿主代码。panic 和 Goexit 保持�
 ErrCacheCodecCapacity，声明、零值及空 context 使用 ErrCacheCodecInvalid。这里的结果只表示
 编解码是否成功，不执行查询、读写缓存、失效或加载回退，也不撤销宿主回调的外部副作用。
 
+## JSON缓存格式
+
+NewJSONCacheCodec[T] 提供显式的 Go JSON 映射，返回同样的 CacheCodec[T]，不安装全局默认 codec。
+构造必须声明 JSONCacheCodecConfig 的三个正上限：
+
+| 配置 | 上限与含义 |
+| --- | --- |
+| MaxBytes | 1 至 MaxCacheCodecBytes，即 16MiB，限制实际交付编码与解码输入 |
+| MaxDepth | 1 至 MaxJSONCacheDepth，即 128 层容器；根对象或数组计第一层，标量不增加容器层 |
+| MaxNodes | 1 至 MaxJSONCacheNodes，即 1048576，根值、每个子值和对象成员名各计一个节点 |
+
+```go
+codec, err := namapper_core.NewJSONCacheCodec[Account](namapper_core.JSONCacheCodecConfig{
+    MaxBytes: 1 << 20,
+    MaxDepth: 16,
+    MaxNodes: 65536,
+})
+```
+
+Encode 使用 encoding/json 的类型规则，检查实际编码大小和形状后交付独立字节。标准库或宿主方法
+可能先构建完整编码，字节上限不限制其内部计算、临时分配或业务对象图。Decode 先限制输入字节，
+再完整验证唯一 JSON 值，最后才调用具体类型的解码方法；非法 UTF8、孤立 UTF16 代理项、重复对象
+成员、尾随内容和超量形状不会进入宿主 UnmarshalJSON。成员名按解码后的完整字符串判重，
+`a` 与 `\u0061` 相同，不做大小写折叠或 Unicode 归一。
+
+三个上限在构造时冻结，原配置或公开句柄重新赋值不切换正在执行的合同。编解码沿用原 context，
+等待标准库及宿主方法的真实退出，不另起后台工作提前返回。没有旧格式回写策略，Decode 的回写
+建议始终为 false；需要其它格式或迁移策略时使用显式 NewCacheCodec。
+
+本入口使用 Go 的 JSON 类型合同，跨进程使用方须明确声明同一业务结构：
+
+| Go 类型或行为 | JSON合同 |
+| --- | --- |
+| 明确的整数类型 | 按目标位宽读取，不通过 float64 中转；超出目标范围失败 |
+| any 中的数字 | 使用 json.Number 保留数字字面量，业务自行选择数值范围和转换 |
+| []byte | 编码为 base64 字符串；不自动改写成其它端可能使用的数值字节数组 |
+| nil 与空切片 | 分别编码为 null 与 []，不能由 JSON 格式推断二者业务等价 |
+| 结构字段与 null | 沿用 encoding/json 的字段匹配、缺省、omitempty 和空值规则，不推断必填字段或其它语言的反序列化约束 |
+| 字符串 | 沿用标准 JSON 的转义及非法 Go 字符串替换规则；需要无损任意字节时使用适当的二进制映射或显式 codec |
+| NaN 与无穷大 | Go JSON 编码拒绝，不自动变成 null |
+
+UseNumber 保留语法合法的数字，不把动态数字强制限定到 IEEE 浮点范围；其它读取端可能有更窄的
+数字范围。对象重复成员直接拒绝，也不会采用某些读取端的覆盖规则。这些检查不替代业务字段验证。
+宿主自定义 JSON 或文本方法仍负责自己的语义、并发和阻塞收敛。
+
+结果 JSON 不要求字段顺序、HTML 或 Unicode 转义与其它编码器逐字节相同，不替代缓存参数身份。
+字段类型、空值和缺省规则一致时可以共享结果值；任意结构体、字节字段或自定义序列化不因此获得
+自动互通保证。这里不存取缓存、不回源数据库、不自动回写，也不把解码失败转成缓存未命中。
+
+声明失败使用 ErrCacheCodecInvalid，字节超限使用 ErrCacheCodecCapacity，JSON 语义拒绝使用
+ErrJSONCacheInvalid，深度或节点超限使用 ErrJSONCacheCapacity。阶段失败仍由 ErrCacheCodecFailed
+保留原因，普通错误格式不含缓存正文；解包后业务需按实际材料脱敏。
+
 ## 静态方法目录
 
 NewMapperMethodCatalog 冻结启动时的 MapperMethodConfig 列表。每项包含 Method、Mapper、Driver、

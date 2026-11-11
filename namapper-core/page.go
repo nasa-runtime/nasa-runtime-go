@@ -1,4 +1,4 @@
-// Package namapper_core 提供受检分页、借用批次与结构化SQL绑定渲染，不拥有数据库连接或事务。
+// Package namapper_core 提供受检分页、借用批次、结构化SQL绑定与白名单排序，不拥有数据库连接或事务。
 package namapper_core
 
 import (

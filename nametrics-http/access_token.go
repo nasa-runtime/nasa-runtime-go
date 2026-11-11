@@ -27,14 +27,25 @@ func NewAccessToken(value string) (*AccessToken, error) {
 	if len(value) < 1 || len(value) > MaxAccessTokenBytes {
 		return nil, ErrInvalid
 	}
+	material := []byte(value)
+	defer clear(material)
+	return NewAccessTokenBytes(material)
+}
+
+// NewAccessTokenBytes 业务作用：从宿主可清理的借入字节建立固定Bearer资格，避免凭据接线额外生成不可清理字符串。
+// 参数说明：
+// - value：1至4096字节ASCII可见非空白材料，调用期间须保持稳定，调用后仍由宿主管理和清除。
+// 返回：只保存SHA256和长度的资格；不修改或保留输入切片，非法材料返回ErrInvalid，不接受匿名回退。
+func NewAccessTokenBytes(value []byte) (*AccessToken, error) {
+	if len(value) < 1 || len(value) > MaxAccessTokenBytes {
+		return nil, ErrInvalid
+	}
 	for i := 0; i < len(value); i++ {
 		if value[i] < 0x21 || value[i] > 0x7e {
 			return nil, ErrInvalid
 		}
 	}
-	material := []byte(value)
-	digest := sha256.Sum256(material)
-	clear(material)
+	digest := sha256.Sum256(value)
 	return &AccessToken{state: &accessTokenState{
 		digest: digest,
 		length: len(value),

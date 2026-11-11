@@ -39,6 +39,20 @@ AccessToken只保存SHA256校验值与长度，不提供原文回读；
 String、GoString和LogValue均输出固定类型摘要，不展开校验值或长度。
 原始输入及凭据来源由宿主管理，本接口不提供材料轮换或销毁承诺。
 
+材料已经是可清理字节副本时，可以使用NewAccessTokenBytes，避免额外生成凭据字符串：
+
+```go
+access, err := nametrics_http.NewAccessTokenBytes(material)
+clear(material)
+if err != nil {
+    return err
+}
+```
+
+material在此示例中是调用方拥有的独立副本。构造期间须保持稳定，函数只同步验证和计算摘要，
+不修改、复制保留或接管输入切片；成功后改写或清空原切片不改变固定资格。
+字节入口与字符串入口采用相同的ASCII、长度和不裁剪规则，不自动解码或把非法材料降为匿名。
+
 ```go
 access, err := nametrics_http.NewAccessToken(tokenValue)
 if err != nil {

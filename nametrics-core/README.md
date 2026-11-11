@@ -3,7 +3,7 @@
 中立的静态指标目录。启动时整批审计指标定义和完整标签域的最坏序列预算，取得冻结的族资格，
 让不同业务组件在合并指标前共享名称、类型、标签顺序、单位和直方图语义。
 实际样本可以按原目录做整批校验并冻结为独立快照，也可以用预分配记录器累计原生指标；
-多个原目录可以显式分组并合并各自快照。
+多个原目录可以显式分组并合并各自快照，固定部署身份可以通过受检Reader投影统一附加。
 本包不拥有数据库、借用读者的关闭权限、后台任务或网络监听器。
 
 ## 冻结目录
@@ -216,6 +216,58 @@ SnapshotLimits在合并后的全部标签值上累计计费，不能按每个来
 这项操作只组合已冻结事实，不调用采集器、不创建任务，也不证明来源在同一时刻采集或业务动作已经发生。
 例如，分别使用mysql和postgresql标签的相同指标合同可以合并；
 同一PostgreSQL来源的两份驱动视图若具有相同标签域，则拒绝重复计数。
+
+## 固定部署身份
+
+NewIdentity(config, defaults)冻结同一进程跨出口使用的部署标签，不读取环境变量或推断主机身份。
+所有值只接受ASCII字母、数字、点、下划线和连字符，必须非空：
+
+| 配置字段 | 指标标签 | 字节上限与缺省 |
+| --- | --- | --- |
+| ServiceName | service_name | 63；为空时使用defaults.Application |
+| Environment | deployment_environment | 32；必须显式提供 |
+| Cluster | cluster | 63；必须显式提供 |
+| InstanceID | service_instance_id | 128；仅Environment为local时允许使用defaults.LocalInstance |
+| Region | region | 可选指针，提供时1至63 |
+| Zone | zone | 可选指针，提供时1至63 |
+| ServiceVersion | service_version | 可选业务制品版本，提供时1至64 |
+
+IdentityDefaults中非空的TelemetryServiceName、TelemetryInstanceID必须与最终服务和实例一致，
+冲突返回ErrConflict；非法标识返回ErrInvalid。可选字段的nil表示不附加该标签，非nil空值拒绝。
+Labels返回独立且按名称排序的四至七项；构造参数或返回列表的后续改动不影响原身份。
+默认格式化不展开部署或实例值。身份是宿主声明的固定业务归属，不是来源业务动作的执行证据。
+
+NewIdentityReader(config)借用原Reader，把同一固定身份追加到它的全部指标，
+并为目标Descriptor与Domain一并建立可复验的合同。DefaultIdentityReaderConfig采用默认目录与每族固定域预算。
+读者须全部使用固定Domain，构造只读取元数据，不触发数据Snapshot或关闭来源。
+构造在调用宿主元数据前保留原Identity身份，公开句柄后续重赋不改变部署归属。
+
+来源已有某个将要附加的标签时整体返回ErrConflict，即使值相同也不覆盖；
+未配置的可选身份标签不占用对应名称。变换后每族标签不得超过32个，
+完整域的组合数、原字节及每组合新增身份字节都必须满足预算。
+身份不增加时间序列条数，目录完整序列预算仍保留，任何超限均整体拒绝。
+
+```go
+identity, err := nametrics_core.NewIdentity(nametrics_core.IdentityConfig{
+    ServiceName: "orders",
+    Environment: "prod",
+    Cluster: "cluster-a",
+    InstanceID: instanceID,
+}, nametrics_core.IdentityDefaults{})
+if err != nil {
+    return err
+}
+config := nametrics_core.DefaultIdentityReaderConfig()
+config.Reader = reader
+config.Identity = identity
+identified, err := nametrics_core.NewIdentityReader(config)
+```
+
+IdentityReader实现Reader，可继续接入Collector或HTTP处理器。Snapshot只接受原来源目录的快照，
+错误原样返回，按原样本标签顺序追加固定身份，再进行目标目录的整批审计。
+Counter、Gauge、Histogram值及饱和事实保持原样，追加身份也计入本次累计标签字节预算；
+取消、来源不符或超限不交付部分快照。原来源目录、域和样本不会被改写，
+目标Catalog和返回样本均可独立读取，跨来源和方法的非整体原子边界保持原样。
 
 ## 显式有界同步采集
 

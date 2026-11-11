@@ -73,7 +73,7 @@ func NewRecorder(catalog *Catalog, limits SnapshotLimits) (*Recorder, error) {
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			labels, err := recorderLabels(family.domain.names, key)
+			labels, err := labelsFromDomainKey(family.domain.names, key)
 			if err != nil {
 				return nil, err
 			}
@@ -94,12 +94,12 @@ func NewRecorder(catalog *Catalog, limits SnapshotLimits) (*Recorder, error) {
 	return &Recorder{state: state}, nil
 }
 
-// recorderLabels 业务作用：从已审计固定域的长度前缀键恢复有序标签，单元不持有可被外部重写的列表。
+// labelsFromDomainKey 业务作用：从已审计固定域的长度前缀键恢复有序标签，供单元预分配或固定身份变换使用。
 // 参数说明：
 // - names：原固定域的名称顺序。
 // - key：只由本包固定域构造的完整组合键。
 // 返回：合法内部键对应的标签列表；内部形状不完整时返回ErrInvalid，不发布部分记录器。
-func recorderLabels(names []string, key string) ([]Label, error) {
+func labelsFromDomainKey(names []string, key string) ([]Label, error) {
 	result := make([]Label, len(names))
 	for i, name := range names {
 		length, rest, found := strings.Cut(key, ":")

@@ -94,5 +94,6 @@ ResponsesWritten记录完整本地200处理，BytesWritten只累计完整GET正�
 一个来源失败后又发生错误响应写失败，会分别增加对应阶段事实。
 零值处理器返回503，零值统计查询返回ErrInvalid。
 
-本包当前提供显式文本HTTP适配和可选固定Bearer验证，不提供自动采集调度、来源关闭、凭据自动轮换、部署身份附加、
-OTLP、remote-write或外部监控平台控制。
+本包当前提供显式文本HTTP适配和可选固定Bearer验证，不提供自动采集调度、来源关闭、凭据自动轮换、
+OTLP、remote-write或外部监控平台控制。固定部署身份可先通过nametrics-core.IdentityReader投影后作为Reader注入，
+身份冲突和新增标签字节在采集前及快照阶段分别审计。

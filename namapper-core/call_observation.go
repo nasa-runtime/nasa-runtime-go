@@ -114,6 +114,34 @@ func NewMapperCallObserver(catalog *MapperMethodCatalog) (*MapperCallObserver, e
 // - action：同步业务正文，可更新有限执行路径；必须等待自身工作及子调用结束后返回。
 // 返回：正文的原结果和错误；正常终态在全部正文defer退出后记录，取消不会提前释放仍运行的正文责任。
 func ObserveMapperCall[T any](ctx context.Context, observer *MapperCallObserver, method MapperMethod, action func(context.Context, *MapperCallScope) (T, error)) (value T, err error) {
+	return observeMapperCall(ctx, observer, method, nil, action)
+}
+
+// ObserveMapperCallWithGuard 业务作用：在普通取消预检之前执行必须保留的资格拒绝，使取消的子context不能绕过原事务保护。
+// 参数说明：
+// - ctx：原调用context，不更换或刷新预算。
+// - observer：原静态目录的固定逻辑观察域。
+// - method：必须属于原目录的方法身份。
+// - guard：必填同步资格检查，只保留控制拒绝，不执行业务SQL或取得外部资源；即使ctx已取消也会调用。
+// - action：资格通过且未取消时执行的同步正文，须等待全部派生工作。
+// 返回：资格拒绝或正文原结果；guard的真实defer、panic和Goexit计入同一逻辑寿命，不产生数据库尝试。
+func ObserveMapperCallWithGuard[T any](ctx context.Context, observer *MapperCallObserver, method MapperMethod, guard func(context.Context) error, action func(context.Context, *MapperCallScope) (T, error)) (T, error) {
+	if guard == nil {
+		var zero T
+		return zero, ErrMapperObservationInvalid
+	}
+	return observeMapperCall(ctx, observer, method, guard, action)
+}
+
+// observeMapperCall 业务作用：统一资格门禁与普通调用的真实终态记录，异常辨认覆盖预检及全部同步回调。
+// 参数说明：
+// - ctx：原总预算及任务元数据。
+// - observer：原目录固定计数域。
+// - method：必须匹配原目录的私有方法身份。
+// - guard：可空的资格判定，在取消之前保留原控制域拒绝，不执行SQL。
+// - action：通过预检后的同步业务正文。
+// 返回：原结果及失败，异常原样传播；原目录、容量或参数不成立时不执行guard或正文。
+func observeMapperCall[T any](ctx context.Context, observer *MapperCallObserver, method MapperMethod, guard func(context.Context) error, action func(context.Context, *MapperCallScope) (T, error)) (value T, err error) {
 	if ctx == nil || observer == nil || observer.state == nil || action == nil || method.catalog != observer.state.catalog || method.index < 0 || method.index >= len(observer.state.cells) {
 		return value, ErrMapperObservationInvalid
 	}
@@ -149,6 +177,14 @@ func ObserveMapperCall[T any](ctx context.Context, observer *MapperCallObserver,
 			}
 		}()
 		// context预检同样可能由宿主实现，须在同一异常作用域内辨认终态，不能把其展开当作普通取消。
+		if guard != nil {
+			// 资格拒绝先保留原控制域状态，再裁决普通取消，避免子预算掩盖事务中的禁止调用。
+			if err = guard(ctx); err != nil {
+				outcome = mapperCallResult(err)
+				returned = true
+				return
+			}
+		}
 		if err = ctx.Err(); err != nil {
 			outcome = MapperCallCancelled
 			returned = true

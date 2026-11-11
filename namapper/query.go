@@ -36,6 +36,7 @@ type queryState[T any] struct {
 	binds   int
 	maximum int
 	scalar  bool
+	mode    string
 	decode  func(Row) (T, error)
 	faults  [7]nalog.EventGate
 }
@@ -45,7 +46,7 @@ type queryFailure struct {
 	cause error
 }
 
-// NewQuery 业务作用：把静态MySQL prepared语句、结果类型和行数上限绑定到原来源及已声明的mandatory方法。
+// NewQuery 业务作用：把静态MySQL prepared语句、结果类型、事务模式和行数上限冻结到原命名来源。
 // 参数说明：
 // - ctx：独立启动context，不得携带SQL作用域。
 // - client：已经冻结实际MySQL来源的client，零值拒绝。
@@ -78,7 +79,13 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 		return nil, ErrMethodMismatch
 	}
 	description, err := method.Description()
-	if err != nil || description.Driver != "mysql" || description.Datasource != state.identity.Name || description.TxMode != "mandatory" || description.Operation != "query" {
+	if err != nil || description.Driver != "mysql" || description.Datasource != state.identity.Name || description.Operation != "query" {
+		observePreparation(ctx, false)
+		return nil, ErrMethodMismatch
+	}
+	switch description.TxMode {
+	case "mandatory", "auto", "never":
+	default:
 		observePreparation(ctx, false)
 		return nil, ErrMethodMismatch
 	}
@@ -103,6 +110,7 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 		binds:   binds,
 		maximum: config.MaxRows,
 		scalar:  scalar,
+		mode:    description.TxMode,
 		decode:  config.Decode,
 	}}
 	observePreparation(ctx, true)
@@ -110,11 +118,11 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 	return query, nil
 }
 
-// Run 业务作用：在原同源事务内执行静态prepared查询，收集有限强类型行并保持真实解码、关闭和诊断责任。
+// Run 业务作用：按冻结事务模式在原同源事务或原普通池执行prepared查询，保持有限结果、真实解码和关闭责任。
 // 参数说明：
-// - ctx：必须携带绑定Source的活跃事务，不创建事务或回退到默认池；调用方须在原作用域内等待本调用。
+// - ctx：mandatory要求原同源事务，auto可在无SQL作用域时借用原池，never拒绝事务；不创建隐式事务或回退默认池。
 // - args：按占位符顺序提供的实际值，调用期间对象图须稳定；只复制外层参数列表，不插值SQL。
-// 返回：完整独立结果切片，空集合合法；任一失败不返回部分行，嵌套失败使原事务只能回滚，成功不代表外层已提交。
+// 返回：完整独立结果切片，空集合合法；失败无部分行，同源事务内保留rollback-only，池外失败不撤销已自动提交的副作用。
 func (q *Query[T]) Run(ctx context.Context, args []any) ([]T, error) {
 	if ctx == nil || q == nil || q.state == nil {
 		observePreparation(ctx, false)
@@ -126,10 +134,12 @@ func (q *Query[T]) Run(ctx context.Context, args []any) ([]T, error) {
 		method: state.method,
 		binds:  state.binds,
 		kind:   "query",
+		mode:   state.mode,
 		rows: func(values []T) uint64 {
 			return uint64(len(values))
 		},
 		execute: state.execute,
+		pooled:  state.executePooled,
 		fail: func(stage string, cause error) error {
 			return queryFailure{
 				stage: stage,
@@ -207,6 +217,16 @@ func (s *queryState[T]) collect(ctx context.Context, conn natx.DBTX, args []any,
 			})
 		}
 	}()
+	return s.collectRows(rows, category, first)
+}
+
+// collectRows 业务作用：统一原事务与受管普通连接的列门禁、逐行解码和完整集合裁决，不掌握底层关闭权。
+// 参数说明：
+// - rows：由当前执行者持有并负责关闭的结果接口，不暴露给宿主映射器。
+// - category：保留实际失败阶段，供作用域保护生效后观察。
+// - first：是否只解码首行，不验证唯一性或修改服务器执行成本。
+// 返回：完整首行或有界集合；任一读取、转换或容量失败不返回部分结果。
+func (s *queryState[T]) collectRows(rows queryRows, category *int, first bool) (values []T, err error) {
 	columns, cause := rows.Columns()
 	if cause != nil {
 		return nil, queryFailure{

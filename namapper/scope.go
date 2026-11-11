@@ -12,23 +12,61 @@ type boundCall[T any] struct {
 	method  core.MapperMethod
 	binds   int
 	kind    string
+	mode    string
 	rows    func(T) uint64
 	execute func(context.Context, natx.DBTX, []any, *int) (T, error)
+	pooled  func(context.Context, *natx.Connection, []any, *int) (T, error)
 	fail    func(string, error) error
 	observe func(context.Context, int, T, bool)
 }
 
-// runBound 业务作用：统一保持固定来源mandatory资格、失败先行及真实SQL与诊断寿命，避免读写适配分别绕开事务门禁。
+// runBound 业务作用：统一固定来源及冻结事务模式，事务内失败先行，池外路径不隐式BEGIN或回退默认来源。
 // 参数说明：
-// - ctx：必须携带绑定Source的原活跃事务，不创建外层事务或刷新预算。
+// - ctx：原调用预算；事务资格及是否可借池由冻结mode裁决，不刷新预算。
 // - binding：本包冻结的来源、方法、参数数量与执行适配，不接收请求动态路由。
-// - args：对象图稳定的实际参数，原同源嵌套作用域内核对数量后复制外层列表。
-// 返回：执行成功的完整值；失败返回零值与原原因，内层先保留rollback-only，外层继续持有终态日志责任。
+// - args：对象图稳定的实际参数；事务内在嵌套范围核对，池外先核对再取池，只复制外层列表。
+// 返回：完整值或零值与失败；事务内先保留rollback-only，普通借用保持真实关闭和诊断责任但不能撤销自动提交副作用。
 func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, error) {
-	return core.ObserveMapperCall(ctx, binding.client.observer, binding.method, func(ctx context.Context, scope *core.MapperCallScope) (T, error) {
+	guard := func(ctx context.Context) error {
+		if binding.mode == "never" {
+			// never的原事务拒绝必须先于普通取消预检，已经取消的子context也不能恢复提交资格。
+			if err := natx.RequireIndependentContext(ctx); err != nil {
+				var zero T
+				binding.observe(ctx, 0, zero, false)
+				return binding.fail("source", err)
+			}
+			return nil
+		}
+		if _, err := binding.client.source.Conn(ctx); err != nil {
+			if binding.mode == "auto" && err == natx.ErrNoTx {
+				return nil
+			}
+			var zero T
+			binding.observe(ctx, 0, zero, false)
+			return binding.fail("source", err)
+		}
+		if cause := ctx.Err(); cause != nil {
+			// 原事务中的取消也必须保留为嵌套失败，不能因逻辑调用尚未进入SQL就恢复外层提交资格。
+			err := binding.client.source.Run(ctx, func(context.Context) error {
+				return cause
+			})
+			var zero T
+			binding.observe(ctx, 0, zero, false)
+			return binding.fail("source", err)
+		}
+		return nil
+	}
+	return core.ObserveMapperCallWithGuard(ctx, binding.client.observer, binding.method, guard, func(ctx context.Context, scope *core.MapperCallScope) (T, error) {
 		var zero T
+		if binding.mode == "never" {
+			return runPooled(ctx, binding, scope, args)
+		}
 		// 先确认已存在的原来源资格，随后Run只允许加入这笔事务，不能因mandatory缺失另建事务。
 		if _, err := binding.client.source.Conn(ctx); err != nil {
+			// 只有真正缺少事务的auto可取原池，来源错配、过期事务或其它SQL标记都不能降级。
+			if binding.mode == "auto" && err == natx.ErrNoTx {
+				return runPooled(ctx, binding, scope, args)
+			}
 			binding.observe(ctx, 0, zero, false)
 			return zero, binding.fail("source", err)
 		}
@@ -61,6 +99,8 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 				if err := scope.SetPath(core.MapperCallDatabase); err != nil {
 					return err
 				}
+				// 数据库观察入口仍可能取消，只有真正异常退出才由外层改记aborted。
+				category = 2
 				value, err = core.ObserveMapperDatabase(sqlCtx, binding.client.database, binding.method, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
 					var result T
 					// 数据库失败先由本层保留rollback-only，再允许分类访问宿主错误的Is、As或Unwrap。

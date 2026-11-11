@@ -20,6 +20,7 @@ var (
 	ErrConnectionUnjoinedWork  = errors.New("natx: pooled connection callback left SQL running")
 	ErrConnectionArguments     = errors.New("natx: invalid pooled query argument")
 	ErrConnectionColumns       = errors.New("natx: pooled query column capacity exceeded")
+	ErrConnectionQueryClose    = errors.New("natx: pooled query resource close failed")
 	ErrConnectionClosePanic    = errors.New("natx: pooled connection close panicked")
 	ErrConnectionCloseExit     = errors.New("natx: pooled connection close exited abnormally")
 )

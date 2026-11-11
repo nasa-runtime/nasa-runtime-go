@@ -320,6 +320,12 @@ NewMapperCallObserver 为一个冻结目录预留固定方法单元。ObserveMap
 原目录中的 MapperMethod 及同步业务正文，返回正文的原结果和错误；同名方法或相同槽位不能加入
 另一目录的观测域。观测域和目录互相独立，不修改静态声明，不安装全局指标或启动后台任务。
 
+ObserveMapperCallWithGuard 额外接收必填同步资格检查，在普通 context 取消预检之前执行。
+适配器可先保留原事务中的禁止调用，再处理已经取消的子预算，不能用取消跳过控制域保护。
+guard 只检查并保留资格拒绝，不执行业务 SQL 或取得外部资源；其拒绝、真实 defer、panic 和 Goexit
+都在同一逻辑寿命内。资格失败不执行正文，原错误按固定终态分类；通过后仍使用原 context 进行
+取消预检，不刷新预算。目录、容量或参数无效时也不调用 guard。本包不自行判断事务或来源资格。
+
 正文开始前占用一个在途数，默认路径为 MapperCallPreExecution。正文通过 MapperCallScope.SetPath
 选择 MapperCallCache、MapperCallDatabase 或 MapperCallPreExecution，最终一次有效选择决定逻辑
 归属；未知领域值拒绝。正文及其 defer 全部退出后封闭作用域、发布唯一终态并归还在途数，迟到
@@ -331,7 +337,7 @@ SetPath 返回 ErrMapperCallClosed。正文必须等待自己的子工作结束�
 | MapperCallNotFound | 错误链匹配 ErrMapperNotFound，未找到与成功共用耗时累计类别 |
 | MapperCallError | 其它显式错误，完整保留原错误 |
 | MapperCallCancelled | 入口已取消、错误链匹配 context 取消或期限，或正文通过 Goexit 退出 |
-| MapperCallPanic | context 预检、正文或错误分类展开，记录后继续传播原 panic 值，包括 panic(nil) |
+| MapperCallPanic | 资格检查、context 预检、正文或错误分类展开，记录后继续传播原 panic 值，包括 panic(nil) |
 
 错误同时携带取消与未找到时优先记录取消。入口已经取消时不调用正文，仍记录一次执行前取消；
 执行中取消不会另起 goroutine 提前返回或归还在途数。异常收尾只更新有限计数，不输出日志、调用

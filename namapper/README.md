@@ -1,7 +1,7 @@
 # namapper
 
 固定命名来源的 MySQL 强类型结果集查询与 INSERT、UPDATE、DELETE 命令。静态 SQL 通过结构化节点渲染，值使用真实 prepared 参数；
-查询只加入原 Source 的活跃事务，跨来源或同名新代际在 SQL 前拒绝。结果按明确行数和列数上限
+查询按冻结事务模式加入原 Source 事务或借用固定原池，跨来源或同名新代际在 SQL 前拒绝。结果按明确行数和列数上限
 收集，解码、实际扫描、Rows/Stmt 关闭及终态诊断完成前保留事务责任。
 
 导入 `nasa/namapper`，配合 `nasa/natx` 与 `nasa/namapper-core`。本组件不创建或关闭连接池、不安装
@@ -25,7 +25,7 @@ NewQuery 接收 QueryConfig，冻结方法、节点渲染结果、绑定数、Ma
 | Driver | mysql |
 | Datasource | 与原 Source.Identity().Name 精确相同，不按别名或大小写猜测 |
 | Operation | query |
-| TxMode | mandatory |
+| TxMode | mandatory、auto 或 never，构造后不能按请求改写 |
 | SQLTemplate | 与 RenderMySQL 的最终 SQL 完全相同 |
 | MaxRows | 集合入口 Run 的上限，1 至 MaxQueryRows，即 65536 |
 | Decode | 必填同步函数，接收 Row 并返回一个业务值 |
@@ -34,9 +34,45 @@ SQL 节点遵守 namapper-core 的引用、参数与展开预算。构造不准�
 不会把 SQL 变成授权凭证。SQL 必须受信，不能改变事务控制、autocommit、数据库来源或执行隐式提交
 语句；本组件不审核 SQL 的只读属性、完整语法或数据库权限。
 
-当前查询入口只支持静态 SQL 与 mandatory 模式，auto、never、其它操作类别或模板不匹配返回
-ErrMethodMismatch，不自动改变执行方式。动态 SQL 可在构造前由宿主明确选择节点，但冻结后的查询
+当前查询入口只支持静态 SQL，其它操作类别或模板不匹配返回 ErrMethodMismatch，不自动改变执行方式。
+动态 SQL 可在构造前由宿主明确选择节点，但冻结后的查询
 不会按每次请求重新渲染。
+
+## 事务模式与连接选择
+
+| TxMode | 执行边界 |
+| --- | --- |
+| mandatory | 必须携带原 Source 的活跃事务；缺少事务直接拒绝，不新建事务或取普通池 |
+| auto | 原同源事务中复用原连接；确实没有 SQL 作用域时才借用原 Source 的普通池，不隐式 BEGIN |
+| never | 取池前要求独立 context；任何本包事务、独占会话或普通借用标记均拒绝 |
+
+这些规则适用于 Run、One、Optional 和 NewScalarQuery。auto 的跨来源、同名新代际、默认事务、
+过期事务、独占会话及手工普通借用不能退化为池外查询。never 的事务拒绝先于普通取消预检，已经
+取消的子 context 也会使原事务保留 rollback-only；其它模式在原同源事务中的入口取消同样保留失败。
+资格检查计入原逻辑方法寿命，执行前拒绝不增加数据库尝试。
+
+普通池路径需要宿主显式开启 SourceConfig.MaxConnections，默认0停用：
+
+```go
+orders, err := natx.NewSource(startupCtx, natx.SourceConfig{
+    Name:            "orders",
+    DB:              configuredPool,
+    MaxTransactions: 32,
+    MaxConnections:  8,
+})
+if err != nil {
+    return err
+}
+```
+
+MaxConnections 限制独立取池、查询、实际 Rows/Stmt、连接收尾及日志责任，不与事务名额混用。
+容量满或停用时不回退默认池；已经在同源事务内的 auto 查询不消耗普通连接名额。来源、连接器和
+配置仍由宿主拥有，普通借用的完整边界见 [natx 普通池连接](../natx/CONNECTION.md)。
+
+普通查询成功后健康连接返池，执行、参数、映射或关闭失败保守退役。没有事务包围的语句可能已经
+自动提交，消费失败、取消或后续退役不能撤销其副作用；query 声明不证明 SQL 只读，也不提供写命令
+影响量门禁。SQL 不得遗留事务、会话锁、角色或其它会影响下一位借用者的状态。写命令仍仅支持
+mandatory，不能把 auto/never 当作有回滚保证的批量写入入口。
 
 ## 强类型映射
 
@@ -156,8 +192,9 @@ if err != nil {
 }
 ```
 
-One 无行时返回零值与 ErrNotFound，errors.Is 可以识别。未命中裁决发生在同源嵌套作用域内，
-即使调用方忽略该错误，外层仍只能回滚。需要允许缺失并继续事务时，使用
+One 无行时返回零值与 ErrNotFound，errors.Is 可以识别。在事务内未命中先保留 rollback-only，
+即使调用方忽略该错误，外层仍只能回滚。普通池外的正常空结果在实际关闭确认后作为业务未命中交付，
+不把它记成连接故障，健康连接仍可返池。需要允许缺失并继续时，使用
 `value, found, err := query.Optional(txCtx, []any{id})`：空结果为零值、false、nil，不把业务值的
 零值当作是否命中的依据；成功首行返回 true。
 
@@ -168,7 +205,7 @@ One 无行时返回零值与 ErrNotFound，errors.Is 可以识别。未命中裁
 ## 单列标量
 
 NewScalarQuery[T] 接收 ScalarQueryConfig 的 Method 和 Nodes，冻结单列映射及一行集合上限，
-不需要提供 Decode。目录方法仍须是同源 mysql/query/mandatory，模板必须等于最终渲染 SQL。
+不需要提供 Decode。目录方法仍须是同源 mysql/query，事务模式按原声明冻结，模板必须等于最终渲染 SQL。
 实际结果必须刚好一列，否则在 Next 与转换前返回 ErrScalarColumns，不把额外列静默当作有效标量。
 该检查包括没有数据行的结果，列类型在实际读取时按 database/sql 的转换合同核对。
 
@@ -311,8 +348,9 @@ ErrAffectedCapacity，并在诊断前把原事务保留为 rollback-only；即�
 
 ## 事务结果与关闭责任
 
-Query.Run 与 Command.Run 必须收到原 Source.Run 传播的 context。没有事务、默认事务、其它来源、同名新代际或
-独占 Session 都不回退到另一池或新建事务。同源嵌套先复验来源，参数、驱动、容量、解码及关闭失败
+mandatory 查询与 Command.Run 必须收到原 Source.Run 传播的 context；auto 在同源事务中也遵守这一规则。
+缺少 mandatory 事务、默认事务、其它来源、同名新代际或独占 Session 都不回退到另一池或新建事务。
+只有通过原声明和独立作用域门禁的 auto/never 可借原普通池。同源嵌套先复验来源，参数、驱动、容量、解码及关闭失败
 在日志前保留为原事务的 rollback-only；即使调用者忽略错误，外层也不能提交之前的部分写入。
 
 方法成功只表示本次语句和收尾完成，原事务之后仍可能回滚或提交未知。外层返回、提交证据和
@@ -339,7 +377,9 @@ Client.Database 返回另一份固定方法快照，包含数据库尝试的 Ope
 读取、映射、元数据和关闭，并保留同步错误分类的责任。Prepare 失败也会计一次，次数不等于服务器
 执行次数，不包含宿主直接调用原 DB/Conn 的其它 SQL，也不把外层 BEGIN/COMMIT 当作 Mapper 语句。
 
-Open 保持到实际 Rows/Stmt、宿主 Scanner/defer 及分类完成；等待超时不清零。完成先于终态日志发布，
+Open 保持到实际 Rows/Stmt、宿主 Scanner/defer 及分类完成；等待超时不清零。普通池借用的取池失败仍是执行前拒绝，
+成功取池后才进入本条数据库观察。连接返池及物理退役由原 Source 持有，数据库尝试完成不证明这段来源责任已经退出。
+完成先于终态日志发布，
 慢日志仍持有原事务和逻辑方法责任，数据库完成数可在日志尚未退出时观察到。耗时不包含外层事务的
 取池和 Begin，包含本次客户端实际占用及宿主处理，不表示服务器纯执行时间。
 
@@ -352,7 +392,7 @@ Rows 只累计完整成功集合、首行或命令影响量；空 Optional 和�
 decode，参数转换计 encode，命令结果协议失败计 protocol。关闭失败优先计 driver，普通协作取消
 计 cancelled。SQLState 为 23000 时的 4025 才按约束拒绝处理，避免不同服务器对同一码赋予不同含义。
 
-实际执行错误先保留为原事务 rollback-only，再访问宿主错误的 Is、As 或 Unwrap。宿主错误方法仍须
+实际执行错误先保留为原事务 rollback-only，或由普通查询连接停止后续 SQL，再访问宿主错误的 Is、As 或 Unwrap。宿主错误方法仍须
 自行收敛；阻塞、panic 或 Goexit 不会让已发生的失败重新获得提交资格。各方法快照内部自洽，
 逻辑与数据库快照、不同方法之间不提供整体原子视图。当前不提供流指标、慢语句策略或指标协议出口。
 
@@ -361,5 +401,5 @@ decode，参数转换计 encode，命令结果协议失败计 protocol。关闭�
 同时取消而降为普通取消。字段只含来源代际、目录槽位、固定类别与有界行数，不输出 SQL、参数、
 连接串、生成 ID 或原错误。context 中 nalog 任务标识继续关联，日志管理器由宿主持有。
 
-当前不提供代码生成、自动事务、never 模式、DDL、结果流、共享缓存、
+当前不提供代码生成、自动创建外层事务、DDL、结果流、共享缓存、
 提交后失效或数据库通知。业务可以按本入口构造明确的 typed DAO，后续能力须按各自合同接入。

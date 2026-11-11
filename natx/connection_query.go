@@ -61,12 +61,12 @@ func (c *Connection) Query(ctx context.Context, query string, args []any, consum
 			state.mu.Lock()
 			state.hardFailure = true
 			state.mu.Unlock()
-			err = connectionFailure{cause: errors.Join(previous, closeErr)}
+			err = connectionFailure{cause: errors.Join(previous, ErrConnectionQueryClose, closeErr)}
 		}
 	}()
 	// 参数回调不在标准库的事务或连接借用锁内运行，异常仍可进入原关闭流程。
 	if cause := resolveConnectionArguments(frozen); cause != nil {
-		return connectionFailure{cause: cause}
+		return connectionFailure{cause: errors.Join(ErrConnectionArguments, cause)}
 	}
 	rows, cause := statement.QueryContext(ctx, frozen...)
 	if cause != nil {
@@ -93,6 +93,9 @@ func (c *Connection) Query(ctx context.Context, query string, args []any, consum
 				state.mu.Lock()
 				state.hardFailure = true
 				state.mu.Unlock()
+			}
+			if closeErr != nil {
+				closeErr = errors.Join(ErrConnectionQueryClose, closeErr)
 			}
 			err = connectionFailure{cause: errors.Join(previous, scanErr, closeErr)}
 		}

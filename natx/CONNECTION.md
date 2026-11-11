@@ -105,6 +105,9 @@ Query 或控制冲突的首错停止该借用后续 SQL，不能撤销已自动�
 WithSession、WithConnection、AfterCommit、AfterCommitOnce 及 RequireIndependentContext 均识别普通
 scope 标记，不能从它回退到默认池、开启另一个 SQL 域或登记没有提交证据的通知。
 
+参数求值失败保留 ErrConnectionArguments 及宿主原原因，Rows/Stmt 关闭失败保留
+ErrConnectionQueryClose，供上层按固定阶段观察；原原因仍须显式脱敏。关闭失败不会因同时取消降级。
+
 Source.InFlight 是事务、独占会话和普通借用合计，InFlightConnections 单独观察普通借用。
 StopAdmission 无 I/O 撤销全部新域资格；Close 等待实际工作和日志结束，不关闭宿主池，取消等待
 不恢复准入。不要在借用回调内等待关闭自身 Source；应先停业务入口，在外部排干所有借用者后关池。

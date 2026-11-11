@@ -14,19 +14,19 @@ type singleValue[T any] struct {
 	found bool
 }
 
-// One 业务作用：在原同源事务中读取并映射首行，无行时以明确未命中终态阻止把缺失值当业务成功。
+// One 业务作用：按冻结事务模式读取并映射首行，无行时以明确未命中阻止把缺失值当业务成功。
 // 参数说明：
-// - ctx：绑定Source的原活跃事务context，不创建新事务。
+// - ctx：原调用context，mandatory要求同源事务，auto可借原池，never拒绝SQL作用域。
 // - args：按原静态占位符顺序提供的稳定参数。
-// 返回：首行业务值；无行返回零值与ErrNotFound并保留原事务rollback-only，其它失败同样无部分值。不验证结果唯一性。
+// 返回：首行业务值；无行返回零值与ErrNotFound，事务内保留rollback-only，池外失败不撤销自动提交副作用。不验证唯一性。
 func (q *Query[T]) One(ctx context.Context, args []any) (T, error) {
 	result, err := q.single(ctx, args, true)
 	return result.value, err
 }
 
-// Optional 业务作用：在原同源事务中读取可选首行，使正常未命中可以继续同一事务流程。
+// Optional 业务作用：按冻结模式读取可选首行，使正常未命中可继续原事务或普通查询流程。
 // 参数说明：
-// - ctx：绑定Source的原活跃事务context，不创建新事务。
+// - ctx：按原声明选择同源事务或原普通池的context，不创建隐式事务。
 // - args：按原静态占位符顺序提供的稳定参数。
 // 返回：首行业务值及found；无行返回零值、false、nil，执行或关闭失败返回零值、false和原原因。不验证结果唯一性。
 func (q *Query[T]) Optional(ctx context.Context, args []any) (T, bool, error) {
@@ -36,7 +36,7 @@ func (q *Query[T]) Optional(ctx context.Context, args []any) (T, bool, error) {
 
 // single 业务作用：在共同SQL及日志责任内完成首行和未命中裁决，使调用计数和事务保护覆盖实际终态。
 // 参数说明：
-// - ctx：原事务与任务元数据，不刷新预算。
+// - ctx：原调用预算、SQL作用域及任务元数据，不刷新预算。
 // - args：复制外层列表后使用的稳定prepared参数。
 // - required：是否把无行视为必须传播的未命中错误。
 // 返回：已完整关闭资源的可选首行；失败不交付部分映射值，必需未命中不记为驱动故障。
@@ -51,6 +51,17 @@ func (q *Query[T]) single(ctx context.Context, args []any, required bool) (singl
 		method: state.method,
 		binds:  state.binds,
 		kind:   "query",
+		mode:   state.mode,
+		pooled: func(ctx context.Context, conn *natx.Connection, args []any, category *int) (singleValue[T], error) {
+			values, err := state.collectPooled(ctx, conn, args, category, true, required)
+			if err != nil || len(values) == 0 {
+				return singleValue[T]{}, err
+			}
+			return singleValue[T]{
+				value: values[0],
+				found: true,
+			}, nil
+		},
 		rows: func(result singleValue[T]) uint64 {
 			if result.found {
 				return 1

@@ -32,7 +32,7 @@ type rowReader struct {
 
 type rowState struct {
 	mu       sync.Mutex
-	rows     *sql.Rows
+	rows     queryRows
 	active   bool
 	used     bool
 	scanning bool
@@ -186,7 +186,7 @@ func (s *rowState) seal(requireScan bool) error {
 // - rows：尚未推进下一行的原结果集，只由查询执行器拥有。
 // - decode：同步业务映射函数，不得控制SQL或保留未经复制的驱动字节。
 // 返回：完整业务行或保留原因；panic、Goexit沿原栈传播，收尾仍先封闭并等待实际扫描。
-func decodeRow[T any](rows *sql.Rows, decode func(Row) (T, error)) (value T, err error) {
+func decodeRow[T any](rows queryRows, decode func(Row) (T, error)) (value T, err error) {
 	state := &rowState{
 		rows:   rows,
 		active: true,

@@ -336,6 +336,65 @@ CloseDB默认false，池继续由宿主拥有；设为true表示池独占关闭�
 
 独占池只执行一次真实sql.DB.Close。首次返回错误、panic或Goexit后，组件保留未确认关闭状态，后续Shutdown不会用标准库重复Close的nil覆盖该证据；Report保持Pending，原错误仍可经errors.Is/As由授权宿主读取。panic和Goexit分别归类ErrSQLSourcePoolPanic及ErrSQLSourcePoolExit，默认错误摘要不包含驱动材料。此组件不自动建设迁移、Mapper、Outbox/Inbox或动态连接池重建。
 
+## Mapper慢日志配置投影
+
+ParseMapperSlowLogPolicy(ctx, resolution, catalog)和ConfigSnapshot.MapperSlowLogPolicy(ctx, catalog)
+从同一份已经求值的配置冻结原静态目录的慢阈值与日志策略，返回值交给MySQL或PostgreSQL的
+ClientConfig.SlowLogPolicy；不要同时声明ClientConfig.SlowThresholds。本入口不创建client、连接或后台任务。
+配置缺省及空对象使用1000毫秒、启用、WARN、零冷却、不带SQL、2048字符默认值。
+
+```yaml
+sql:
+  observability:
+    slow_sql:
+      threshold_ms: 1000
+      log_enabled: true
+      log_level: warn
+      log_cooldown_ms: 60000
+      include_sql: false
+      max_sql_chars: 2048
+    datasource_overrides:
+      orders:
+        slow_sql:
+          threshold_ms: 250
+    method_overrides:
+      "accounts::Reader::Find":
+        slow_sql:
+          threshold_ms: 100
+          log_level: info
+```
+
+```go
+policy, err := snapshot.MapperSlowLogPolicy(ctx, catalog)
+if err != nil {
+    return err
+}
+client, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:        orders,
+    Catalog:       catalog,
+    SlowLogPolicy: policy,
+})
+if err != nil {
+    return err
+}
+```
+
+按全局、数据源、完整方法身份逐叶覆盖，省略与空对象都保留上层值，显式false或零冷却正常覆盖。
+threshold_ms为1至300000，log_cooldown_ms为0至86400000，max_sql_chars为128至16384，
+log_level只接受小写info、warn、error；布尔必须原生bool，数字必须原生整数，不做字符串或浮点转换。
+停用仍验证完整声明，未知字段、null、错误类型和越界值返回ErrMapperSlowLogConfigInvalid。
+覆盖只能引用catalog中已有的精确方法与数据源，不能给未参与该目录的来源预留状态。
+
+本入口读取sql子树，规模仍受原naml预算约束；父命名空间只接受已知对象子树。
+console、metrics、execution_error、acquire_wait、transaction_slot_wait、alerts、dispatcher的内容
+由各自入口负责，本投影只确认它们的对象形状，不验证叶子、启用它们或承诺完整SQL观测装配。
+现有naml对象键不接受点和方括号，因此方法覆盖可采用目录中真实的`::`完整标识；
+不把点分隔方法名自动展开为嵌套配置或转换成其它目录身份。
+
+原Resolution、ConfigSnapshot和catalog句柄在context宿主回调前捕获，后续重赋或新快照不会改绑已经
+生成的policy。取消、读取失败或异常不交付部分政策，原错误引用保持；准备及恢复INFO，结构和期限WARN，
+主动取消INFO，来源或异常ERROR，固定类别限频且不输出配置值、目录名称、SQL或原错误正文。
+
 ## 静态初始化屏障
 
 `NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，可使用显式条件工厂，不使用包init或运行期动态注册；Service的Hosted项可暂存受管任务。

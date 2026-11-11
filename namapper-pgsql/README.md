@@ -411,7 +411,7 @@ if err != nil {
 普通query与command在Database中按本条真实执行范围计慢；结果流只在Streams按Active计慢，
 排除同步消费者及其defer，避免下游处理抬高数据库慢计数。失败、取消或异常在真实终态仍可计慢，
 Source/args/consumer预检和普通取池失败均不产生慢尝试。阈值可配合以下日志策略使用；
-当前不提供告警通知或应用YAML策略装配。
+当前不提供告警通知或完整SQL观测自动装配。
 
 ## 慢执行日志
 
@@ -453,6 +453,9 @@ if err != nil {
 Client.SlowLogs返回独立的Slow、Allowed、Suppressed、PendingSuppressed与Saturated快照，
 只覆盖已选择为慢事件的调用；Allowed表示政策许可，日志级别过滤或输出失败不会退还，不能解释为实际写入成功。
 
+应用配置可用napp的[慢日志配置投影](../napp/README.md#mapper慢日志配置投影)，从同一ConfigSnapshot按全局、
+数据源和原方法逐叶冻结SlowLogPolicy，再显式交给NewClient；本组件不自动加载配置或更换已绑定策略。
+
 ## 观测与日志
 
 Client.Calls 返回固定目录逻辑快照。Run、One、Optional 共用方法身份；One 无行计 NotFound，
@@ -473,7 +476,7 @@ SQLState 只接受原驱动对应的 pq.Error 或 pgconn.PgError 名义类型，
 参数回调转换计 encode，命令结果元数据失败计 protocol，行数或影响量容量计 invalid_argument，硬关闭失败优先计 driver，协作取消计 cancelled，
 未知证据计 other。失败先保留原事务 rollback-only，或由普通连接停止后续 SQL，再访问宿主错误的
 Is、As、Unwrap；这些方法须自行收敛。
-当前不提供告警通知或应用YAML策略装配；指标出口须显式接线。
+当前不提供告警通知或完整SQL观测自动装配；指标出口须显式接线。
 
 日志通过 nalog.For("namapper-pgsql")，绑定 INFO、成功 DEBUG、来源/参数/容量拒绝 WARN、执行/解码/
 关闭/异常 ERROR、协作取消 INFO、正常未命中 DEBUG。固定类别限频并保留恢复及抑制数，硬关闭失败

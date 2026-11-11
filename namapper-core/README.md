@@ -1,6 +1,6 @@
 # namapper-core
 
-分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、有界缓存身份、强类型 codec、静态方法目录与逻辑调用观测。分页保留正 limit、非负 offset 及
+分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、有界缓存身份、强类型 codec、静态方法目录、逻辑调用观测与固定慢日志许可策略。分页保留正 limit、非负 offset 及
 int64 范围；批次借用原切片，不改变事务边界；PostgreSQL 渲染按绑定节点分配序号，MySQL 渲染
 独立问号参数；排序只从已冻结目录选择字段与有限方向。
 
@@ -413,8 +413,46 @@ MapperDatabaseSnapshot和MapperStreamSnapshot都含Slow与SlowThresholdMilliseco
 同步消费者及其defer。构造、缓存路径、来源或参数拒绝、未取得普通池连接均没有真实尝试，不增加慢计数。
 累计Slow与同方法终态一起发布，溢出饱和，不改变原错误、预算或数据库结果。
 
-这些入口只冻结阈值并记录真实执行事实；当前未装配慢日志级别、冷却、SQL模板输出、告警通知、
-应用YAML继承策略或指标协议出口，阈值不充当超时和查询重放政策。
+这些观察入口只冻结阈值并记录真实执行事实，不直接输出日志或通知。
+慢日志许可可用下述独立策略裁决；阈值不充当超时和查询重放政策，指标出口仍须显式接线。
+
+## 固定慢日志许可策略
+
+NewMapperSlowLogPolicy(catalog, thresholds, config)为原静态目录预留每方法独立冷却单元。
+thresholds为nil使用1000毫秒；非nil须属于原目录。Thresholds(catalog)交付独立冻结阈值，
+让适配器建立数据库和流观察域时与慢日志保持同一门禁，同名新目录或公开句柄重赋不能重新绑定。
+
+DefaultMapperSlowLogConfig默认启用、WARN、冷却0、不带SQL、最多2048个SQL字符。
+Level只接受slog.LevelInfo、LevelWarn或LevelError，CooldownMilliseconds为0至86400000，
+MaxSQLCharacters为128至16384，即使停用或不带SQL也验证完整配置。
+显式IncludeSQL时，只从原静态目录预先裁剪模板，Unicode控制字符替换为空格，
+按Unicode字符数截断而非字节，不附带任何运行期绑定参数。
+
+```go
+config := namapper_core.DefaultMapperSlowLogConfig()
+config.CooldownMilliseconds = 60000
+policy, err := namapper_core.NewMapperSlowLogPolicy(catalog, thresholds, config)
+if err != nil {
+    return err
+}
+decision, err := policy.Decide(method, activeDuration)
+if err != nil {
+    return err
+}
+// 适配器仅在decision.Emit时处理日志，且先决定执行错误与慢日志的唯一优先事件。
+```
+
+Decide只接收原MapperMethod与非负客户端活跃时长，直接比较原始time.Duration，达到阈值即Slow。
+流调用方必须排除消费者处理，取池等待和逻辑缓存耗时不能作为数据库慢执行。
+零冷却每次符合条件都允许；正冷却使用政策单调起点的毫秒时刻，同一方法到点才发放一次许可，
+并把此前冷却抑制数放入下一次允许的decision.Suppressed。
+许可先于日志交给调用方，日志过滤、写入堵塞或失败不重新发放同一窗口，没有定时补发或后台队列。
+
+Snapshot提供Slow、Allowed、Suppressed、PendingSuppressed及Saturated，累计值饱和不回绕。
+停用仍可观察慢命中，Allowed为输出许可数，不能解释为日志实际写入或通知送达；
+同一方法快照内部自洽，跨方法不承诺同一时刻。Sequence沿许可计数饱和，也不是外部权威凭证。
+本入口不裁执行错误和通知的优先级，不写日志、不访问SQL、不创建后台状态，
+当前MySQL/PostgreSQL适配器尚未自动安装此策略，实际日志和YAML继承须由相应接线提供。
 
 ## 独立逐行执行观察
 

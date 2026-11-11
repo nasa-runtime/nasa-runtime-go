@@ -624,6 +624,50 @@ HEAD不写正文。原路由panic或Goexit沿原栈退出，不追加第二个�
 因此内层已Drained时，外层仍在写入或输出资源日志，框架也会等待它真实归还才关闭路由组件及来源依赖。
 退役之后未获借用的503响应不再属于资源排干集合，宿主须先撤销路由或监听准入，并管理连接期限和服务器真实停机。
 
+## 受管指标出口装配
+
+NewMetricsHTTPComponent 将原Reader资源、可选固定部署身份和HTTP处理器接入同一应用依赖图：
+
+```go
+options := napp.DefaultMetricsHTTPOptions()
+options.ReaderOwner = "observations"
+options.Identity = identity
+options.HTTP.AccessToken = accessToken
+component, err := napp.NewMetricsHTTPComponent(options)
+if err != nil {
+    return err
+}
+// 将component加入应用；Web组件声明对metrics-exporter的直接依赖。
+```
+
+默认组件名metrics-exporter，来源资源名metrics，发布资源名固定metrics_http。
+ReaderOwner必须显式给出，不能依赖自身；名称沿命名资源的256字节与控制字符门禁。
+options.HTTP沿 nametrics-http.Config 的容量、期限和可选Bearer语义，其Reader必须为空，
+来源权限只能经声明的原资源句柄取得。没有默认来源、部署身份、监听地址或路由安装。
+
+组件声明复制设置，并固定Identity和AccessToken原私有状态；随后重赋配置或清空原公开句柄，
+不能换部署身份、切换凭据或降为匿名。非nil零值身份和凭据在Prepare拒绝，不自动忽略。
+HTTP静态配置、凭据和组预算先于来源元数据验证；准备只读取一次原来源元数据，不调用Snapshot。
+可选部署标签使用相同目录与固定域预算，冲突或不足整体拒绝。
+
+Prepare取得处理器后先接管停止责任，再登记只含ServeHTTP的私有路由包装。
+消费者不能把它断言为原Handler以取得停止或排干控制；通过BindMetricsHTTP挂载，
+请求的外层资源借用仍覆盖真实响应和资源终态日志。目录登记失败也会停止并排干已准备的处理器。
+StopAdmission沿原应用撤权门禁停止新采集，Drain沿首次共享停机预算等待真实请求和生命周期日志；
+超时保留依赖，来源的实际关闭仍由原来源组件负责。
+
+每份返回的组件描述只用于一个Application，不得跨应用共享或复用。
+再次Prepare返回准备失败，拒绝路径不会把原处理器改绑到新来源，也不会停止仍开放的原应用。
+准备阶段沿应用生命周期回调约束，元数据回调不得以Goexit结束。
+本入口不读取应用配置文件、解析secret引用、启动监听器或后台数据采样。
+
+任意来源准备错误包装为MetricsHTTPComponentError，默认Error和GoString只提供固定摘要，
+不实现自动Unwrap，避免应用阶段格式化或错误分类执行外部Error、Is、As或Unwrap。
+宿主可通过errors.As找到此类型，再显式调用Cause取得原始错误引用；
+原始引用可能携带来源材料，展示与进一步识别由宿主决定。
+标准context取消与期限错误保留原值。声明拒绝有限WARN，后续接受INFO带抑制数；
+实际准备和关闭事件沿应用与HTTP处理器的固定生命周期诊断。
+
 ## 执行、调度与容量
 
 `nabudget.New(capacity)` 建立正的固定容量，`TryAcquire` 满载立即拒绝。许可在真实工作结束后 Release，值副本共享一次释放状态。Close 仅停止新许可，Wait 可以在取消后重新调用。

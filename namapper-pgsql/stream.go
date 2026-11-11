@@ -54,6 +54,7 @@ func (q *StreamQuery[T]) Run(ctx context.Context, args []any, yield func(T) (boo
 	}
 	state := q.state
 	var delivered StreamResult
+	var report core.MapperStreamReport
 	var preflight error
 	if yield == nil {
 		preflight = ErrInvalid
@@ -73,18 +74,19 @@ func (q *StreamQuery[T]) Run(ctx context.Context, args []any, yield func(T) (boo
 		}
 	}
 	_, err := runBound(ctx, boundCall[StreamResult]{
-		client:    state.client,
-		method:    state.method,
-		binds:     state.binds,
-		kind:      "stream",
-		driver:    state.client.identity.Driver,
-		mode:      state.mode,
-		preflight: preflight,
+		client:       state.client,
+		method:       state.method,
+		binds:        state.binds,
+		kind:         "stream",
+		driver:       state.client.identity.Driver,
+		mode:         state.mode,
+		preflight:    preflight,
+		streamReport: &report,
 		rows: func(result StreamResult) uint64 {
 			return result.Rows
 		},
 		execute: func(ctx context.Context, conn natx.DBTX, args []any, category *int) (StreamResult, error) {
-			return state.observeStream(ctx, category, func(ctx context.Context, scope *core.MapperStreamScope) (StreamResult, error) {
+			return state.observeStream(ctx, category, &report, func(ctx context.Context, scope *core.MapperStreamScope) (StreamResult, error) {
 				var result StreamResult
 				// 原事务必须先保存执行失败，随后流分类访问context也不能延后rollback-only生效。
 				err := state.client.source.Run(ctx, func(operationCtx context.Context) error {
@@ -98,7 +100,7 @@ func (q *StreamQuery[T]) Run(ctx context.Context, args []any, yield func(T) (boo
 			})
 		},
 		pooled: func(ctx context.Context, conn *natx.Connection, args []any, category *int) (StreamResult, error) {
-			return state.observeStream(ctx, category, func(ctx context.Context, scope *core.MapperStreamScope) (StreamResult, error) {
+			return state.observeStream(ctx, category, &report, func(ctx context.Context, scope *core.MapperStreamScope) (StreamResult, error) {
 				return state.streamPooled(ctx, conn, args, category, consume(scope))
 			})
 		},

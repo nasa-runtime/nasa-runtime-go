@@ -460,7 +460,7 @@ Snapshot提供Slow、Allowed、Suppressed、PendingSuppressed及Saturated，累�
 停用仍可观察慢命中，Allowed为输出许可数，不能解释为日志实际写入或通知送达；
 同一方法快照内部自洽，跨方法不承诺同一时刻。Sequence沿许可计数饱和，也不是外部权威凭证。
 本入口不裁执行错误和通知的优先级，不写日志、不访问SQL、不创建后台状态，
-MySQL适配器已经默认安装该策略，也可显式提供原目录政策；PostgreSQL接线和应用YAML继承须由相应入口提供。
+MySQL与PostgreSQL适配器默认安装该策略，也可显式提供原目录政策；应用YAML继承须由相应入口提供。
 
 ## 独立逐行执行观察
 

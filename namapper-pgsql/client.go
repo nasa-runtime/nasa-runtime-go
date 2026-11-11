@@ -18,6 +18,7 @@ type ClientConfig struct {
 	Source         *natx.Source
 	Catalog        *core.MapperMethodCatalog
 	SlowThresholds *core.MapperSlowThresholds
+	SlowLogPolicy  *core.MapperSlowLogPolicy
 }
 
 type Client struct {
@@ -31,12 +32,13 @@ type clientState struct {
 	observer *core.MapperCallObserver
 	database *core.MapperDatabaseObserver
 	streams  *core.MapperStreamObserver
+	slowLog  core.MapperSlowLogPolicy
 }
 
-// NewClient 业务作用：冻结实际PostgreSQL来源与静态方法目录，禁止查询按名称回退到默认池或同名新代际。
+// NewClient 业务作用：冻结实际PostgreSQL来源与静态方法目录，禁止读写按名称回退到默认池或同名新代际。
 // 参数说明：
 // - ctx：独立启动context，不得携带事务或独占会话；只用于控制资格及日志元数据。
-// - config：宿主已准备的Source、目录及可选原目录慢阈值，省略阈值使用1000毫秒；不接管来源或池的关闭责任。
+// - config：固定Source与目录，可选SlowThresholds或含原阈值的SlowLogPolicy，两者不同时声明；默认1000毫秒WARN且不带SQL。
 // 返回：固定来源client；无效对象、不支持的实际驱动或非独立context拒绝，不建立额外连接或安装全局状态。
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if ctx == nil || config.Source == nil || config.Catalog == nil {
@@ -44,6 +46,16 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		return nil, ErrInvalid
 	}
 	source, catalog := *config.Source, *config.Catalog
+	var thresholds *core.MapperSlowThresholds
+	if config.SlowThresholds != nil {
+		frozen := *config.SlowThresholds
+		thresholds = &frozen
+	}
+	var slowLog *core.MapperSlowLogPolicy
+	if config.SlowLogPolicy != nil {
+		frozen := *config.SlowLogPolicy
+		slowLog = &frozen
+	}
 	identity := source.Identity()
 	if identity.Generation == 0 {
 		observePreparation(ctx, false)
@@ -52,6 +64,24 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if identity.Driver != "github.com/lib/pq.Driver" && identity.Driver != "github.com/jackc/pgx/v5/stdlib.Driver" {
 		observePreparation(ctx, false)
 		return nil, ErrDriverUnsupported
+	}
+	// 阈值与输出必须来自同一份原目录政策，拒绝双重声明，且在宿主context回调前冻结资格。
+	if slowLog != nil && thresholds != nil {
+		observePreparation(ctx, false)
+		return nil, ErrInvalid
+	}
+	if slowLog == nil {
+		var err error
+		slowLog, err = core.NewMapperSlowLogPolicy(&catalog, thresholds, core.DefaultMapperSlowLogConfig())
+		if err != nil {
+			observePreparation(ctx, false)
+			return nil, ErrInvalid
+		}
+	}
+	thresholds, err := slowLog.Thresholds(&catalog)
+	if err != nil {
+		observePreparation(ctx, false)
+		return nil, ErrInvalid
 	}
 	if err := natx.RequireIndependentContext(ctx); err != nil {
 		observePreparation(ctx, false)
@@ -62,12 +92,12 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
-	database, err := core.NewMapperDatabaseObserverWithSlowThresholds(&catalog, config.SlowThresholds)
+	database, err := core.NewMapperDatabaseObserverWithSlowThresholds(&catalog, thresholds)
 	if err != nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
-	streams, err := core.NewMapperStreamObserverWithSlowThresholds(&catalog, config.SlowThresholds)
+	streams, err := core.NewMapperStreamObserverWithSlowThresholds(&catalog, thresholds)
 	if err != nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
@@ -79,10 +109,21 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observer: observer,
 		database: database,
 		streams:  streams,
+		slowLog:  *slowLog,
 	}}
 	observePreparation(ctx, true)
 	queryLogger.InfoContext(ctx, "PostgreSQL Mapper source bound", "operation", "client_bound", "source_generation", identity.Generation)
 	return client, nil
+}
+
+// SlowLogs 业务作用：读取已选择为慢事件的方法输出许可与冷却抑制，不把它们当作实际写入成功或所有慢执行总量。
+// 参数说明: 无。
+// 返回：原政策独立快照；执行错误优先原错误日志不进入本政策，显式共享政策的client共享许可计数，零值client拒绝。
+func (c *Client) SlowLogs() ([]core.MapperSlowLogSnapshot, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrInvalid
+	}
+	return c.state.slowLog.Snapshot()
 }
 
 // Calls 业务作用：读取本client固定目录的逻辑调用快照，不把查询声明或缓存路径伪装成物理SQL指标。

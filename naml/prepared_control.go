@@ -231,12 +231,7 @@ func (r *Resolver) protects(path string) bool {
 		if path == "" {
 			return false
 		}
-		index := strings.LastIndexAny(path, ".[")
-		if index < 0 {
-			path = ""
-		} else {
-			path = path[:index]
-		}
+		path = parentConfigPath(path)
 	}
 }
 
@@ -247,7 +242,11 @@ func (r *Resolver) protects(path string) bool {
 // - err：正常失败或context身份；未完成且nil表示异常退出。
 // 返回：按naml固定分类输出拒绝、抑制和恢复事件，全部I/O由原调用在锁外承担。
 func observePreparedControl(stage int, success bool, err error) {
-	operation := [3]string{"prepared_children", "prepared_protect", "prepared_hints"}[stage]
+	operation := [3]string{
+		"prepared_children",
+		"prepared_protect",
+		"prepared_hints",
+	}[stage]
 	gates := &preparedControlFaults[stage]
 	if !success {
 		index, reason, level := len(configErrorKinds)+2, "abnormal_exit", slog.LevelError

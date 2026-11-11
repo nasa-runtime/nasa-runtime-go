@@ -3,7 +3,6 @@ package naml
 import (
 	"context"
 	"log/slog"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -123,30 +122,40 @@ func freezeRedactionPaths(ctx context.Context, paths []string) ([]string, error)
 // - path：非空、已规范化并校验的对象或数组节点路径。
 // 返回：目标存在时替换为固定标记，缺失不变；取消返回错误，外层丢弃整个投影。
 func redactResolvedNode(ctx context.Context, tree map[string]any, path string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	parent, key, index := "", path, -1
-	if path[len(path)-1] == ']' {
-		open := strings.LastIndexByte(path, '[')
-		parent = path[:open]
-		index, _ = strconv.Atoi(path[open+1 : len(path)-1])
-	} else if dot := strings.LastIndexByte(path, '.'); dot >= 0 {
-		parent, key = path[:dot], path[dot+1:]
-	}
-	node, found, err := lookupResolvedNode(ctx, tree, parent)
-	if err != nil || !found {
-		return err
-	}
-	if index >= 0 {
-		if array, ok := node.([]any); ok && index < len(array) {
-			array[index] = Redacted
+	var current any = tree
+	position := 0
+	for position < len(path) {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return nil
-	}
-	if mapping, ok := node.(map[string]any); ok {
-		if _, exists := mapping[key]; exists {
-			mapping[key] = Redacted
+		step, err := nextConfigPathStep(path, &position)
+		if err != nil {
+			return err
+		}
+		if step.array {
+			array, ok := current.([]any)
+			if !ok || step.index >= len(array) {
+				return nil
+			}
+			if position == len(path) {
+				array[step.index] = Redacted
+				return nil
+			}
+			current = array[step.index]
+		} else {
+			mapping, ok := current.(map[string]any)
+			if !ok {
+				return nil
+			}
+			child, found := mapping[step.key]
+			if !found {
+				return nil
+			}
+			if position == len(path) {
+				mapping[step.key] = Redacted
+				return nil
+			}
+			current = child
 		}
 	}
 	return nil

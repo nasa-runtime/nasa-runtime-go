@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type expressionToken struct {
@@ -21,57 +22,36 @@ type referenceToken struct {
 
 // parsePath 业务作用：规范化字段和数组位置，阻止动态键、空段与索引歧义进入依赖查找。
 // 参数说明：
-// - text：采用 a.b[0].c 形式的确切引用。
-// 返回：规范化路径；空键、ASCII 空白/控制字符、负数、越界索引或超过128段返回错误。
+// - text：采用a.b[0].c或双引号对象选择段的静态引用，不接受动态键。
+// 返回：不混淆字面键与结构的规范路径；原文或规范值超过4096字节、空键、控制字符、负数、越界索引或超过128段拒绝。
 func parsePath(text string) (string, error) {
-	if text == "" || len(text) > 4096 {
+	if text == "" || len(text) > 4096 || !utf8.ValidString(text) {
 		return "", &ConfigError{kind: Expression}
 	}
 	var output strings.Builder
 	position, segments := 0, 0
 	for position < len(text) {
-		start := position
-		for position < len(text) && !strings.ContainsRune(".[]", rune(text[position])) {
-			if text[position] <= 32 || text[position] == 127 {
-				return "", &ConfigError{kind: Expression}
-			}
-			position++
+		step, err := nextConfigPathStep(text, &position)
+		if err != nil {
+			return "", err
 		}
-		if start == position {
-			return "", &ConfigError{kind: Expression}
-		}
-		if output.Len() > 0 {
-			output.WriteByte('.')
-		}
-		output.WriteString(text[start:position])
-		segments++
-		for position < len(text) && text[position] == '[' {
-			position++
-			start := position
-			for position < len(text) && text[position] >= '0' && text[position] <= '9' {
-				position++
-			}
-			if position == start || position >= len(text) || text[position] != ']' {
-				return "", &ConfigError{kind: Expression}
-			}
-			index, err := strconv.ParseUint(text[start:position], 10, 64)
-			if err != nil || index > uint64(^uint(0)>>1) {
-				return "", &ConfigError{kind: Expression}
-			}
+		if step.array {
 			output.WriteByte('[')
-			output.WriteString(strconv.FormatUint(index, 10))
+			output.WriteString(strconv.Itoa(step.index))
 			output.WriteByte(']')
-			segments++
-			position++
-		}
-		if position < len(text) {
-			if text[position] != '.' || position+1 == len(text) {
-				return "", &ConfigError{kind: Expression}
+		} else {
+			key := canonicalConfigKey(step.key)
+			if output.Len() > 0 && key[0] != '[' {
+				output.WriteByte('.')
 			}
-			position++
+			output.WriteString(key)
 		}
+		segments++
 		if segments > 128 {
 			return "", &ConfigError{kind: Limit}
+		}
+		if output.Len() > 4096 {
+			return "", &ConfigError{kind: Expression}
 		}
 	}
 	return output.String(), nil
@@ -118,6 +98,13 @@ func (e *evaluator) sequence(source string, position *int, nested bool, depth in
 			*position += 3
 			balance := 1
 			for *position < len(source) && balance > 0 {
+				// 转义片段不会执行键正文；选择器内的大括号不能提前结束转义并暴露后续占位符。
+				if source[*position] == '[' && *position+1 < len(source) && source[*position+1] == '"' {
+					if end, found := configQuotedPathEnd(source, *position, e.resolver.options.Limits.StringBytes); found {
+						*position = end
+						continue
+					}
+				}
 				if strings.HasPrefix(source[*position:], "${") {
 					balance++
 					*position += 2
@@ -152,6 +139,24 @@ func (e *evaluator) sequence(source string, position *int, nested bool, depth in
 			*position += 2
 			keyStart := *position
 			for *position < len(source) && source[*position] != ':' && source[*position] != '}' {
+				if *position-keyStart > 4096 {
+					return nil, &ConfigError{
+						kind: Expression,
+						path: path,
+					}
+				}
+				// 静态选择器中的冒号和右大括号是名称正文，完整校验后才恢复外层默认分支语法。
+				if source[*position] == '[' && *position+1 < len(source) && source[*position+1] == '"' {
+					_, end, err := quotedConfigPathKey(source, *position)
+					if err != nil {
+						return nil, &ConfigError{
+							kind: Expression,
+							path: path,
+						}
+					}
+					*position = end
+					continue
+				}
 				if source[*position] == '$' || source[*position] == '{' {
 					return nil, &ConfigError{
 						kind: Expression,
@@ -313,11 +318,10 @@ func (e *evaluator) literal(path string) bool {
 		if _, exists := e.literals[path]; exists {
 			return true
 		}
-		index := strings.LastIndexAny(path, ".[")
-		if index < 0 {
+		if path == "" {
 			return false
 		}
-		path = path[:index]
+		path = parentConfigPath(path)
 	}
 }
 
@@ -399,7 +403,10 @@ func (e *evaluator) reference(reference *referenceToken, path string) (any, erro
 		}
 	}
 	if !e.resolver.options.DisableEnvironment {
-		for _, key := range []string{reference.key, relaxedEnvironmentKey(reference.key)} {
+		for _, key := range []string{
+			reference.key,
+			relaxedEnvironmentKey(reference.key),
+		} {
 			value, found, err := e.resolver.environment.lookup(key)
 			if err != nil {
 				return nil, &ConfigError{

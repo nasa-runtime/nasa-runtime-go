@@ -233,13 +233,17 @@ func scalarText(value any) (string, error) {
 // fieldPath 业务作用：构造已校验键的确切子字段身份，不改写键的大小写或 Unicode。
 // 参数说明：
 // - parent：父路径，根为空。
-// - key：不含点号或方括号的字段名。
-// 返回：规范化点分路径，调用者随后检查路径容量。
+// - key：已经验证的原字段名，不能用路径语法改写其身份。
+// 返回：裸字段或双引号对象段组成的规范路径，调用者随后检查累计路径容量。
 func fieldPath(parent, key string) string {
+	part := canonicalConfigKey(key)
 	if parent == "" {
-		return key
+		return part
 	}
-	return parent + "." + key
+	if part[0] == '[' {
+		return parent + part
+	}
+	return parent + "." + part
 }
 
 // copyValue 业务作用：交付独立配置容器，保留已冻结字符串与标量的不可变值语义。

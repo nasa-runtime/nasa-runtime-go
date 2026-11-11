@@ -77,12 +77,7 @@ func (r *Resolver) hint(path string) ValueHint {
 		if path == "" {
 			return ""
 		}
-		index := strings.LastIndexAny(path, ".[")
-		if index < 0 {
-			path = ""
-		} else {
-			path = path[:index]
-		}
+		path = parentConfigPath(path)
 	}
 }
 

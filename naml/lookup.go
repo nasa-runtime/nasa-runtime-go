@@ -3,8 +3,6 @@ package naml
 import (
 	"context"
 	"log/slog"
-	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	"nasa/nalog"
@@ -15,7 +13,7 @@ var lookupFaults [len(configErrorKinds) + 3]nalog.EventGate
 // Lookup 业务作用：只从已经完整求值的不可变结果读取指定节点，供宿主按组件准备配置而不重求值其它字段。
 // 参数说明：
 // - ctx：路径遍历、逐节点复制及交付前的取消和期限。
-// - path：a.b[0]形式的确切路径，空串表示根，最多4096字节和128段，沿用配置引用语法。
+// - path：a.b[0]或双引号对象选择段组成的静态路径，空串表示根，原文和规范值最多4096字节及128段。
 // 返回：独立节点副本及是否存在，显式null为nil和true，缺失为nil和false；错误无部分值，不读取环境或来源。
 func (r *Resolution) Lookup(ctx context.Context, path string) (value any, exists bool, err error) {
 	completed := false
@@ -72,33 +70,26 @@ func lookupResolvedNode(ctx context.Context, tree map[string]any, path string) (
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		start := position
-		for position < len(path) && path[position] != '.' && path[position] != '[' {
-			position++
+		step, err := nextConfigPathStep(path, &position)
+		if err != nil {
+			return nil, false, err
 		}
-		mapping, ok := current.(map[string]any)
-		if !ok {
-			return nil, false, nil
-		}
-		current, ok = mapping[path[start:position]]
-		if !ok {
-			return nil, false, nil
-		}
-		for position < len(path) && path[position] == '[' {
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
-			}
-			end := position + strings.IndexByte(path[position:], ']')
-			index, _ := strconv.Atoi(path[position+1 : end])
+		if step.array {
 			array, ok := current.([]any)
-			if !ok || index >= len(array) {
+			if !ok || step.index >= len(array) {
 				return nil, false, nil
 			}
-			current = array[index]
-			position = end + 1
-		}
-		if position < len(path) {
-			position++
+			current = array[step.index]
+		} else {
+			mapping, ok := current.(map[string]any)
+			if !ok {
+				return nil, false, nil
+			}
+			child, found := mapping[step.key]
+			if !found {
+				return nil, false, nil
+			}
+			current = child
 		}
 	}
 	return current, true, nil

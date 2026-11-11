@@ -27,9 +27,10 @@ const (
 )
 
 type SQLNode struct {
-	kind  sqlNodeKind
-	text  string
-	count int
+	kind     sqlNodeKind
+	text     string
+	count    int
+	question bool
 }
 
 // SQLText 业务作用：冻结受信的静态SQL片段，避免将值或未批准标识符隐式当作参数渲染。
@@ -95,12 +96,13 @@ func RenderPostgres(nodes []SQLNode) (string, int, error) {
 	return sql, count, nil
 }
 
-// sqlExpansionSize 业务作用：在分配前核实节点、绑定总数和完整展开量，内部片段也按最终全局序号计量。
+// sqlExpansionSizeWithStyle 业务作用：按目标占位符形式核实真实展开预算，避免数据库方言改变容量计算。
 // 参数说明：
 // - nodes：本次固定节点顺序，不得并发修改。
-// - allowEmpty：只有动态片段允许没有节点，最终查询仍须非空。
-// 返回：展开字节数与绑定数；任何无效节点、内部计数不符或超限均拒绝，不构造部分SQL。
-func sqlExpansionSize(nodes []SQLNode, allowEmpty bool) (int, int, error) {
+// - allowEmpty：动态片段可为空，最终查询仍须非空。
+// - question：true使用单字节问号，false使用带全局序号的美元参数。
+// 返回：展开字节数和绑定数；节点、计数或容量不成立时拒绝，不分配正文。
+func sqlExpansionSizeWithStyle(nodes []SQLNode, allowEmpty, question bool) (int, int, error) {
 	if len(nodes) == 0 && !allowEmpty {
 		return 0, 0, ErrSQLInvalid
 	}
@@ -113,6 +115,10 @@ func sqlExpansionSize(nodes []SQLNode, allowEmpty bool) (int, int, error) {
 		case sqlText:
 			bytes += len(node.text)
 		case sqlFragment:
+			// 片段已经按原方言解释过引用，禁止切换方言后再把改写的对象名当成原始受信文本。
+			if node.question != question {
+				return 0, 0, ErrSQLInvalid
+			}
 			if len(node.text) > MaxSQLBytes || node.count < 0 || node.count > MaxSQLBinds-binds {
 				return 0, 0, ErrSQLCapacity
 			}
@@ -122,7 +128,10 @@ func sqlExpansionSize(nodes []SQLNode, allowEmpty bool) (int, int, error) {
 			bytes += len(node.text) - node.count
 			for i := 0; i < node.count; i++ {
 				binds++
-				bytes += 1 + len(strconv.Itoa(binds))
+				bytes++
+				if !question {
+					bytes += len(strconv.Itoa(binds))
+				}
 			}
 		case sqlBind, sqlBindList:
 			if node.count <= 0 || node.count > MaxSQLBinds-binds {
@@ -130,7 +139,10 @@ func sqlExpansionSize(nodes []SQLNode, allowEmpty bool) (int, int, error) {
 			}
 			for i := 0; i < node.count; i++ {
 				binds++
-				bytes += 1 + len(strconv.Itoa(binds))
+				bytes++
+				if !question {
+					bytes += len(strconv.Itoa(binds))
+				}
 				if i > 0 {
 					bytes++
 				}
@@ -151,7 +163,17 @@ func sqlExpansionSize(nodes []SQLNode, allowEmpty bool) (int, int, error) {
 // - allowEmpty：动态片段可为空；最终查询不开放该例外。
 // 返回：有界内部文本、完整展开上限与绑定数；拒绝时没有部分输出，不向宿主交付内部标记。
 func expandSQLNodes(nodes []SQLNode, allowEmpty bool) (string, int, int, error) {
-	bytes, binds, err := sqlExpansionSize(nodes, allowEmpty)
+	return expandSQLNodesWithStyle(nodes, allowEmpty, false)
+}
+
+// expandSQLNodesWithStyle 业务作用：将通过目标方言总预算的节点转为内部绑定材料，保持同一展开路径中的绑定顺序。
+// 参数说明：
+// - nodes：受信文本、标量、列表或已冻结片段，调用期间不得修改。
+// - allowEmpty：动态片段可为空，最终查询不开放该例外。
+// - question：决定单字节问号或全局美元序号的容量预算。
+// 返回：有界内部文本、实际展开上限与绑定数；拒绝时没有部分输出。
+func expandSQLNodesWithStyle(nodes []SQLNode, allowEmpty, question bool) (string, int, int, error) {
+	bytes, binds, err := sqlExpansionSizeWithStyle(nodes, allowEmpty, question)
 	if err != nil {
 		return "", 0, 0, err
 	}

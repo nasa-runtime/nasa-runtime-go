@@ -85,19 +85,40 @@ func freezeTrimTokens(tokens []string) ([]string, error) {
 	return result, nil
 }
 
-// Apply 业务作用：在有界结构化片段上裁剪首尾词并保留绑定身份，最终查询再统一分配全部参数序号。
+// Apply 业务作用：按PostgreSQL引用规则裁剪有界结构化片段，保留绑定身份供最终查询统一分配参数序号。
 // 参数说明：
 // - nodes：已选择的动态节点；调用期间不得修改，遵守普通SQL节点和展开总预算。
 // 返回：非空片段为冻结节点和true；空或裁空为有效空文本和false；任一拒绝没有部分SQL或绑定序号。
 func (t *SQLTrim) Apply(nodes []SQLNode) (SQLNode, bool, error) {
+	return t.apply(nodes, false)
+}
+
+// ApplyMySQL 业务作用：按MySQL的明确引用子集裁剪动态片段，保持反引号标识符与结构化绑定的原始语义。
+// 参数说明：
+// - nodes：已选择的MySQL动态节点，不得混入PostgreSQL冻结片段；调用期间不得修改。
+// 返回：非空为冻结MySQL片段及true；空或裁空为有效空文本及false；引用、容量或方言不成立时拒绝。
+func (t *SQLTrim) ApplyMySQL(nodes []SQLNode) (SQLNode, bool, error) {
+	return t.apply(nodes, true)
+}
+
+// apply 业务作用：在同一方言下完成正文、裁剪与前后缀的逐阶段复验，防止组合后改变绑定位置或引用对象。
+// 参数说明：
+// - nodes：固定动态节点，片段必须与目标方言一致。
+// - question：true采用MySQL引用与问号预算，false采用PostgreSQL引用与美元序号预算。
+// 返回：带方言身份的冻结节点及是否非空；失败没有部分输出，不执行SQL。
+func (t *SQLTrim) apply(nodes []SQLNode, question bool) (SQLNode, bool, error) {
 	if t == nil || t.state == nil {
 		return SQLNode{}, false, ErrSQLTrimInvalid
 	}
-	raw, maximum, binds, err := expandSQLNodes(nodes, true)
+	raw, maximum, binds, err := expandSQLNodesWithStyle(nodes, true, question)
 	if err != nil {
 		return SQLNode{}, false, err
 	}
-	body, count, err := normalizePostgres(raw, maximum, true)
+	normalize := normalizePostgres
+	if question {
+		normalize = normalizeMySQL
+	}
+	body, count, err := normalize(raw, maximum, true)
 	if err != nil {
 		return SQLNode{}, false, err
 	}
@@ -137,12 +158,13 @@ func (t *SQLTrim) Apply(nodes []SQLNode) (SQLNode, bool, error) {
 		node, _ := SQLText("")
 		return node, false, nil
 	}
-	// 局部片段不固化成$1等文本；内部绑定标记必须继续受最终查询的全局顺序和词法门禁监督。
-	size, _, err := sqlExpansionSize([]SQLNode{{
-		kind:  sqlFragment,
-		text:  body,
-		count: binds,
-	}}, false)
+	// 局部片段不固化占位符文本；内部绑定标记必须继续受最终查询的全局顺序、方言和词法门禁监督。
+	size, _, err := sqlExpansionSizeWithStyle([]SQLNode{{
+		kind:     sqlFragment,
+		text:     body,
+		count:    binds,
+		question: question,
+	}}, false, question)
 	if err != nil {
 		return SQLNode{}, false, err
 	}
@@ -167,7 +189,7 @@ func (t *SQLTrim) Apply(nodes []SQLNode) (SQLNode, bool, error) {
 		combined.WriteString(t.state.suffix)
 	}
 	// 前后缀也不能把参数吞进引号、注释或标识符，发布内部节点前再次核对完整组合的绑定位置。
-	frozen, actual, err := normalizePostgres(combined.String(), size, true)
+	frozen, actual, err := normalize(combined.String(), size, true)
 	if err != nil {
 		return SQLNode{}, false, err
 	}
@@ -175,9 +197,10 @@ func (t *SQLTrim) Apply(nodes []SQLNode) (SQLNode, bool, error) {
 		return SQLNode{}, false, ErrSQLInvalid
 	}
 	return SQLNode{
-		kind:  sqlFragment,
-		text:  frozen,
-		count: actual,
+		kind:     sqlFragment,
+		text:     frozen,
+		count:    actual,
+		question: question,
 	}, true, nil
 }
 

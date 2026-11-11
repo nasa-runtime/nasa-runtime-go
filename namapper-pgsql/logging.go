@@ -46,15 +46,26 @@ func (s *queryState[T]) observe(ctx context.Context, category, rows int, success
 	observeExecution(ctx, "query", s.client.identity.Generation, s.slot, &s.faults, category, uint64(rows), success)
 }
 
-// observeExecution 业务作用：统一查询的固定诊断规则，使失败保护与真实收尾先于日志，不把敏感结果混入默认事件。
+// observe 业务作用：在真实DML、结果核验和关闭后记录有限写入事实，不输出参数、SQL或服务端正文。
+// 参数说明：
+// - ctx：原事务任务元数据。
+// - category：来源、参数、驱动、结果、影响容量、关闭或异常固定类别。
+// - affected：命令确认的影响量，不证明外层事务已经提交。
+// - success：执行、结果及关闭是否全部成功。
+// 返回：成功DEBUG及恢复INFO，来源、参数和容量WARN，执行、结果、关闭和异常ERROR，协作取消INFO。
+func (s *commandState) observe(ctx context.Context, category int, affected uint64, success bool) {
+	observeExecution(ctx, "command", s.client.identity.Generation, s.slot, &s.faults, category, affected, success)
+}
+
+// observeExecution 业务作用：统一读写的固定诊断规则，使失败保护与真实收尾先于日志，不把敏感结果混入默认事件。
 // 参数说明：
 // - ctx：原任务元数据。
-// - kind：本包固定的query，不从请求派生。
+// - kind：本包固定的query或command，不从请求派生。
 // - generation：原来源的进程内代际。
 // - slot：冻结方法目录内的位置。
 // - faults：预留的七个固定来源门禁。
 // - category：七个固定故障类别或正常未命中，不从请求派生。
-// - rows：集合或首行的确认行数，只在成功DEBUG中观察。
+// - rows：集合、首行或命令的确认行数，只在成功DEBUG中观察。
 // - success：执行及全部收尾是否成功。
 // 返回：有限级别与恢复事件；不持事务或目录控制锁输出，不调用错误或结果的任意格式化。
 func observeExecution(ctx context.Context, kind string, generation uint64, slot int, faults *[7]nalog.EventGate, category int, rows uint64, success bool) {

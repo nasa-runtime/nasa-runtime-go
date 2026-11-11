@@ -1,6 +1,6 @@
 # namapper-pgsql
 
-固定命名来源的 PostgreSQL 强类型集合、必需单行、可选单行和单列标量查询。结构化节点生成
+固定命名来源的 PostgreSQL 强类型集合、必需单行、可选单行、单列标量查询及 INSERT、UPDATE、DELETE 命令。结构化节点生成
 `$1`、`$2` 等真实 prepared 参数；查询只加入原 Source 的活跃事务，跨来源及同名新代际在 SQL 前
 拒绝。行映射、宿主回调、Rows/Stmt 关闭及终态诊断完成前保留原事务责任。
 
@@ -33,7 +33,7 @@ NewQuery 冻结方法、节点渲染结果、参数数量、行数上限和同�
 
 构造不准备远端语句、检查列存在或验证 SQL 只读性。SQL 必须受信，不得改变事务控制、来源或其它
 破坏原事务边界的状态；数据库外副作用不受本地回滚保护。query 声明本身不是权限证据。当前不提供
-DML 命令、代码生成、auto/never 执行、结果流、共享缓存、提交后失效或数据库通知。
+代码生成、auto/never 执行、结果流、共享缓存、提交后失效或数据库通知。
 
 ## 使用
 
@@ -132,6 +132,85 @@ One 取必需首值，Optional 取可选首值；Run 至多收集一行，第二
 SQL NULL 与无行分别处理：T 为 *int64 时 NULL 是成功的 nil 值，为 sql.Null[int64] 时是 Valid=false，
 Optional 此时仍为 found=true；非可空 int64 接收 NULL 是转换失败。[]byte 结果独立复制。
 
+## 写命令与影响量
+
+NewCommand 接收 CommandConfig，冻结 Method、Nodes 与正 MaxAffectedRows。目录的 Driver、Datasource、
+TxMode 和 SQLTemplate 遵守相同来源合同，Operation 只接受 insert、update、delete，最终 SQL 首词须
+与声明一致，大小写不敏感。当前不接受 WITH 前导命令或 execute/DDL，不审核受信 SQL 的完整语法。
+
+以下更新声明可与查询目录在启动时统一准备，orders 仍是原命名 Source：
+
+```go
+prefix, err := namapper_core.SQLText("UPDATE account SET amount = ")
+if err != nil {
+    return err
+}
+condition, err := namapper_core.SQLText(" WHERE id = ")
+if err != nil {
+    return err
+}
+writeNodes := []namapper_core.SQLNode{
+    prefix,
+    namapper_core.SQLBind(),
+    condition,
+    namapper_core.SQLBind(),
+}
+writeSQL, _, err := namapper_core.RenderPostgres(writeNodes)
+if err != nil {
+    return err
+}
+writeCatalog, err := namapper_core.NewMapperMethodCatalog([]namapper_core.MapperMethodConfig{
+    {
+        Method:      "accounts.Writer.Update",
+        Mapper:      "accounts.Writer",
+        Driver:      "postgresql",
+        Datasource:  "orders",
+        Operation:   "update",
+        TxMode:      "mandatory",
+        SQLTemplate: writeSQL,
+    },
+})
+if err != nil {
+    return err
+}
+writer, err := namapper_pgsql.NewClient(startupCtx, namapper_pgsql.ClientConfig{
+    Source:  orders,
+    Catalog: writeCatalog,
+})
+if err != nil {
+    return err
+}
+update, err := namapper_pgsql.NewCommand(startupCtx, writer, namapper_pgsql.CommandConfig{
+    Method:          "accounts.Writer.Update",
+    Nodes:           writeNodes,
+    MaxAffectedRows: 1,
+})
+if err != nil {
+    return err
+}
+var result namapper_pgsql.CommandResult
+err = orders.Run(ctx, func(txCtx context.Context) error {
+    var err error
+    result, err = update.Run(txCtx, []any{amount, id})
+    return err
+})
+if err != nil {
+    return err
+}
+```
+
+Command.Run 真实 Prepare、Exec、读取 RowsAffected 并等待 Stmt.Close。CommandResult 只有 RowsAffected，
+保存驱动非负 int64 范围内确认的影响量为 uint64，负元数据以 ErrCommandResult 拒绝。零影响合法，
+不自动解释成未命中，不调用 LastInsertId。RETURNING 子句可以交给命令执行，但返回行被驱动消费，
+只保留实际命令标签的影响量，不按返回行数推算，也不把生成 ID 伪装成命令元数据；需要返回值时应
+显式声明 query 方法及 INSERT/UPDATE/DELETE … RETURNING 节点，通过 NewQuery 或 NewScalarQuery
+读取，并遵守查询的行列和回滚门禁。query 目录声明不证明 SQL 只读，也不附加命令影响量上限。
+
+MaxAffectedRows 是执行后的提交门禁，不限制服务器已执行的工作量。超限以 ErrAffectedCapacity
+失败退出原嵌套作用域，诊断前保留 rollback-only；即使错误被忽略，也不能提交本条及此前部分写入。
+该保护不能撤销 PostgreSQL 序列消耗、宿主外部副作用或其它非事务效果，业务须自行纳入 SQL 合同。
+任何执行、元数据或关闭失败返回零结果，ErrCommandFailed 保留原原因；方法成功仍不证明外层已提交。
+
 ## 行寿命与事务责任
 
 每个结果集最多 MaxQueryColumns，即 1024 列，超量在 Next 和宿主解码前拒绝。每行解码器必须成功
@@ -148,7 +227,7 @@ ErrRowScanTarget 拒绝；自定义 Scanner 应直接传入实际接收者，可
 处理当前行，不得重入 SQL、控制事务或保留未完成的子工作。业务结果对象图不深复制，Scanner 须按
 自身寿命复制需要保留的数据；行列上限不约束单列、驱动解析或宿主对象图的内存。
 
-查询须收到原 Source.Run 传播的 context。缺少事务、其它来源、同名新代际、默认事务或独占 Session
+查询与命令须收到原 Source.Run 传播的 context。缺少事务、其它来源、同名新代际、默认事务或独占 Session
 都不回退到另一池或创建新事务。同源嵌套在诊断前保留失败及 rollback-only，忽略参数、驱动、容量、
 映射、必需未命中或关闭失败，也不能提交此前的部分写入。
 
@@ -168,12 +247,12 @@ Client.Database 独立观察实际尝试：Open、十六类 Completed、完整�
 
 Open 保持到实际 Rows/Stmt、宿主 Scanner/defer 和同步分类完成，超时不清零。数据库完成先于终态
 日志，日志仍持有事务及逻辑调用责任。耗时包含本条客户端占用和宿主处理，不含外层取池和 Begin，
-不表示服务器纯执行时间。Rows 只累计完整成功集合或首行，失败及必需未命中不累计，不表示扫描量
+不表示服务器纯执行时间。Rows 只累计完整成功集合、首行或命令影响量，失败及必需未命中不累计，不表示扫描量
 或提交量。累计饱和标记明确，不环绕；各方法快照内部自洽，跨方法及逻辑/数据库不提供整体原子视图。
 
 SQLState 只接受原驱动对应的 pq.Error 或 pgconn.PgError 名义类型，不解析正文。23505、23503、23502、
 23514 计 constraint，其它结构化服务端错误计 database；本地列约束计 schema，宿主映射计 decode，
-参数回调转换计 encode，行容量计 invalid_argument，硬关闭失败优先计 driver，协作取消计 cancelled，
+参数回调转换计 encode，命令结果元数据失败计 protocol，行数或影响量容量计 invalid_argument，硬关闭失败优先计 driver，协作取消计 cancelled，
 未知证据计 other。失败先保留 rollback-only，再访问宿主错误的 Is、As、Unwrap；这些方法须自行收敛。
 当前不提供流指标、慢 SQL 政策或指标协议出口。
 

@@ -11,6 +11,7 @@ type boundCall[T any] struct {
 	client  *clientState
 	method  core.MapperMethod
 	binds   int
+	kind    string
 	driver  string
 	rows    func(T) uint64
 	execute func(context.Context, natx.DBTX, []any, *int) (T, error)
@@ -18,7 +19,7 @@ type boundCall[T any] struct {
 	observe func(context.Context, int, T, bool)
 }
 
-// runBound 业务作用：统一保持固定来源mandatory资格、失败先行及真实SQL与诊断寿命，避免集合、单行与标量分别绕开事务门禁。
+// runBound 业务作用：统一保持固定来源mandatory资格、失败先行及真实SQL与诊断寿命，避免读写路径分别绕开事务门禁。
 // 参数说明：
 // - ctx：必须携带绑定Source的原活跃事务，不创建外层事务或刷新预算。
 // - binding：本包冻结的来源、方法、参数数量与执行适配，不接收请求动态路由。
@@ -73,7 +74,7 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 					if cause == nil {
 						rows = binding.rows(result)
 					}
-					return result, databaseCompletion(binding.driver, cause, category, rows), cause
+					return result, databaseCompletion(binding.driver, binding.kind, cause, category, rows), cause
 				})
 				return err
 			})

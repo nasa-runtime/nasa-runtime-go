@@ -22,14 +22,15 @@ type postgresSQLState interface {
 	SQLState() string
 }
 
-// databaseCompletion 业务作用：在原事务失败已保留后记录PostgreSQL查询的固定阶段，不把错误正文或SQL变成指标标签。
+// databaseCompletion 业务作用：在原事务失败已保留后记录PostgreSQL读写的固定阶段，不把错误正文或SQL变成指标标签。
 // 参数说明：
 // - driverDescription：启动时冻结的实际pq或pgx驱动描述，不来自请求。
-// - err：查询及实际关闭退出后的原原因，分类不使用正文。
-// - category：原查询保留的固定阶段，硬关闭失败优先于协作取消。
-// - rows：完整成功结果行数，不表示服务器扫描量或已经提交。
+// - kind：本包固定的query或command，不从请求推断。
+// - err：执行及实际关闭退出后的原原因，分类不使用正文。
+// - category：原执行保留的固定阶段，硬关闭失败优先于协作取消。
+// - rows：完整成功结果行数或影响量，不表示服务器扫描量或已经提交。
 // 返回：后端中立分类及确认行数；失败和未命中不累加部分结果。
-func databaseCompletion(driverDescription string, err error, category int, rows uint64) core.MapperDatabaseCompletion {
+func databaseCompletion(driverDescription, kind string, err error, category int, rows uint64) core.MapperDatabaseCompletion {
 	if err == nil {
 		return core.MapperDatabaseCompletion{
 			Outcome: core.MapperDatabaseOK,
@@ -48,7 +49,9 @@ func databaseCompletion(driverDescription string, err error, category int, rows 
 	} else if category == 4 {
 		outcome = core.MapperDatabaseInvalidArgument
 	} else if category == 3 {
-		if errors.Is(err, ErrScalarColumns) || errors.Is(err, ErrColumnCapacity) {
+		if kind == "command" {
+			outcome = core.MapperDatabaseProtocol
+		} else if errors.Is(err, ErrScalarColumns) || errors.Is(err, ErrColumnCapacity) {
 			outcome = core.MapperDatabaseSchema
 		} else {
 			outcome = core.MapperDatabaseDecode

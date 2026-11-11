@@ -1,5 +1,5 @@
-// Package namapper_pgsql 提供固定来源、静态声明与同源事务绑定的PostgreSQL强类型查询。
-// 查询只加入已存在的命名事务，参数回调、行解码、资源关闭与诊断完成前保留原作用域责任。
+// Package namapper_pgsql 提供固定来源、静态声明与同源事务绑定的PostgreSQL强类型查询及DML命令。
+// 读写只加入已存在的命名事务，参数回调、行解码、资源关闭与诊断完成前保留原作用域责任。
 package namapper_pgsql
 
 import (

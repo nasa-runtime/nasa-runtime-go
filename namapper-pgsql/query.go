@@ -125,6 +125,7 @@ func (q *Query[T]) Run(ctx context.Context, args []any) ([]T, error) {
 		client: state.client,
 		method: state.method,
 		binds:  state.binds,
+		kind:   "query",
 		driver: state.client.identity.Driver,
 		rows: func(values []T) uint64 {
 			return uint64(len(values))

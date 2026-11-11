@@ -50,6 +50,7 @@ func (q *Query[T]) single(ctx context.Context, args []any, required bool) (singl
 		client: state.client,
 		method: state.method,
 		binds:  state.binds,
+		kind:   "query",
 		driver: state.client.identity.Driver,
 		rows: func(result singleValue[T]) uint64 {
 			if result.found {

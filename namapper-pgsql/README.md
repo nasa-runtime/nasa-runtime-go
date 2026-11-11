@@ -262,8 +262,10 @@ Client.Streams按同一固定目录返回独立快照，只在已经取得原连
 | Active | 同次Lifetimes减去Consumers，包含Prepare、读取、扫描、解码、关闭及框架执行，不等同于纯服务器耗时 |
 
 Lifetimes、Active和Consumers均按成功、失败、取消三类累计；主动停止属成功。三类时长的同一快照
-内部自洽，累计未饱和时Lifetimes等于Active加Consumers。首行和时长沿固定十五个有限上界及无限桶，
-完整纳秒与累计饱和事实保留，不按SQL、参数、任务名或原错误扩张维度。不同方法及Calls、Database、
+内部自洽，累计未饱和时Lifetimes等于Active加Consumers。首行、Active和Consumers沿固定十五个
+有限延迟上界及无限桶；Lifetimes单独使用100毫秒至1小时的十一有限上界及无限桶，通过
+MapperStreamLifetimeBounds读取。生命周期仅使用Buckets前十二槽，其余四槽保持零。完整纳秒与
+累计饱和事实保留，不按SQL、参数、任务名或原错误扩张维度。不同方法及Calls、Database、
 Streams之间不提供整体原子快照。
 
 本接口不返回拥有型游标，声明构造或尚未开始Run不会持有连接，因此没有未poll游标丢弃指标。

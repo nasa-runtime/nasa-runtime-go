@@ -20,6 +20,23 @@ const (
 
 const MapperStreamOutcomeCount = 5
 
+// MapperStreamLifetimeBucketCount包含十一固定有限生命周期上界及末尾无限桶。
+const MapperStreamLifetimeBucketCount = 12
+
+var mapperStreamLifetimeBounds = [...]time.Duration{
+	100 * time.Millisecond,
+	500 * time.Millisecond,
+	time.Second,
+	2500 * time.Millisecond,
+	5 * time.Second,
+	10 * time.Second,
+	30 * time.Second,
+	time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+	time.Hour,
+}
+
 var ErrMapperStreamClosed = errors.New("namapper-core: stream observation closed")
 var ErrMapperStreamUnjoined = errors.New("namapper-core: stream consumer work not joined")
 var ErrMapperStreamInterrupted = errors.New("namapper-core: stream consumer exited abnormally")
@@ -288,11 +305,29 @@ func finishMapperStream(cell *mapperStreamCell, state *mapperStreamScopeState, o
 		cell.saturated = mapperCallAdd(&cell.slow, 1) || cell.saturated
 	}
 
-	observeMapperCallDuration(&cell.lifetimes[status], lifetime)
+	observeMapperStreamLifetime(&cell.lifetimes[status], lifetime)
 	observeMapperCallDuration(&cell.active[status], lifetime-consumers)
 	observeMapperCallDuration(&cell.consumers[status], consumers)
 	cell.saturated = cell.saturated || cell.first.Saturated || cell.lifetimes[status].Saturated || cell.active[status].Saturated || cell.consumers[status].Saturated
 	cell.open--
+}
+
+// observeMapperStreamLifetime 业务作用：按连接占用生命周期的固定范围计量，不用短查询延迟桶掩盖长时间消费者占用。
+// 参数说明：
+// - duration：本方法已经持锁的生命周期累计位置。
+// - elapsed：包含消费者与SQL实际收尾的完整非负纳秒时长。
+// 返回：无；只使用Buckets前十二槽，其余容量保持零，累计溢出保留饱和标记。
+func observeMapperStreamLifetime(duration *MapperCallDuration, elapsed uint64) {
+	observeMapperDurationWithBounds(duration, elapsed, mapperStreamLifetimeBounds[:])
+}
+
+// MapperStreamLifetimeBounds 业务作用：向出口交付固定生命周期秒级到小时级范围，避免不同观察域混用延迟分桶。
+// 参数说明: 无。
+// 返回：十一升序有限上界的独立副本，下一槽表示无限桶；不改变调用延迟、首行或消费者处理的分桶规则。
+func MapperStreamLifetimeBounds() []time.Duration {
+	result := make([]time.Duration, len(mapperStreamLifetimeBounds))
+	copy(result, mapperStreamLifetimeBounds[:])
+	return result
 }
 
 // Snapshot 业务作用：按原目录交付独立流事实，不把声明构造或执行前拒绝记为结果流。

@@ -50,6 +50,7 @@ var mapperCallLatencyBounds = [...]time.Duration{
 	30 * time.Second,
 }
 
+// MapperCallDuration保留完整纳秒与十六槽容量；有效桶范围由对应Bounds入口说明，未使用槽保持零。
 type MapperCallDuration struct {
 	Count       uint64
 	Nanoseconds uint64
@@ -273,10 +274,20 @@ func finishMapperCall(cell *mapperCallCell, scope *mapperCallScopeState, outcome
 // - elapsed：原单调调用时钟得到的非负纳秒耗时。
 // 返回：无；边界相等进入该有限桶，超过最大边界进入末尾无限桶，不分配标签或调用宿主方法。
 func observeMapperCallDuration(duration *MapperCallDuration, elapsed uint64) {
-	low, high := 0, len(mapperCallLatencyBounds)
+	observeMapperDurationWithBounds(duration, elapsed, mapperCallLatencyBounds[:])
+}
+
+// observeMapperDurationWithBounds 业务作用：按本包固定分桶发布唯一时长样本，保持次数与完整纳秒的饱和事实。
+// 参数说明：
+// - duration：由原方法单元锁保护的累计位置。
+// - elapsed：本次实际非负纳秒时长。
+// - bounds：本包编译期升序常量，最多十五个有限上界，不接收请求配置。
+// 返回：无；样本只进入一个非累计桶，超出末尾进入无限桶，不创建动态标签。
+func observeMapperDurationWithBounds(duration *MapperCallDuration, elapsed uint64, bounds []time.Duration) {
+	low, high := 0, len(bounds)
 	for low < high {
 		middle := low + (high-low)/2
-		if elapsed <= uint64(mapperCallLatencyBounds[middle]) {
+		if elapsed <= uint64(bounds[middle]) {
 			high = middle
 		} else {
 			low = middle + 1

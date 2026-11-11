@@ -432,7 +432,10 @@ MapperStreamSnapshot包含Open、五种Completed、Rows、TimeToFirstRow、Lifet
 与Saturated。completed为EOF，stopped为主动停止，两者属于成功；error和panic属于失败，
 cancelled属于取消。Lifetimes为整个同步执行占用，Consumers为同步消费者及其defer累计，Active为
 二者之差；后者可包含准备、读取、映射、关闭及框架处理，不表示服务器纯SQL时间。三类时长按成功、
-失败、取消排列，均使用MapperCallDuration的固定桶和完整纳秒合同，未饱和累计满足
+失败、取消排列。Active、Consumers及首行沿MapperCallLatencyBounds的十五有限上界及无限桶；
+Lifetimes使用独立MapperStreamLifetimeBounds：100毫秒、500毫秒、1秒、2.5秒、5秒、10秒、
+30秒、1分钟、5分钟、15分钟、1小时，以及末尾无限桶。MapperCallDuration仍保留十六槽容量，
+生命周期只使用前十二槽，末尾四槽保持零。所有时长保留完整纳秒和饱和事实，未饱和累计满足
 Lifetimes=Active+Consumers。首行计数在流尚未终止时即可观察，Rows在真实终态发布，包括错误、取消
 或异常前已经交付的行，不改变MapperDatabaseObserver只累计完整成功结果的规则。
 

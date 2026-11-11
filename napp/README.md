@@ -550,6 +550,47 @@ BatchReport分别报告Outcome、PrimaryErr、Signal、ExitCode，以及Lifecycl
 
 `Handle.Identity()` 返回进程内 ApplicationID、ComponentID、ResourceID，可分别关联日志的 owner_id、resource_owner_id、resource_id；它不授予业务权限。登记、退役和真实借用排干 INFO；容量、登记关闭、退役拒绝及期限 WARN；非法声明、依赖/类型/缺失和执行失败 ERROR；正常取消 INFO。每个固定组件 owner 只有 15 类故障状态，不按失败输入建立历史表；后续健康操作 INFO 只表示该 owner 内一次操作成功，不表示历史业务已补偿。事件不输出资源名称、值、原始错误或 panic。状态撤权先于日志，日志不持作用域、目录或资源锁；同步日志阻塞时调用仍有真实责任。
 
+## 受管指标读者
+
+指标来源以 `Provide[nametrics_core.Reader](scope, napp.MetricsResource, reader)` 在自己的 Prepare 中登记。
+消费者声明该组件为直接依赖，取得精确 Reader 句柄后用 BindMetricsReader 固定原应用身份：
+
+```go
+handle, err := napp.Lookup[nametrics_core.Reader](scope, "observations", napp.MetricsResource)
+if err != nil {
+    return err
+}
+reader, err := napp.BindMetricsReader(ctx, handle, nametrics_core.DefaultGroupLimits())
+if err != nil {
+    return err
+}
+httpConfig := nametrics_http.DefaultConfig()
+httpConfig.Reader = reader
+handler, err := nametrics_http.NewHandler(httpConfig)
+if err != nil {
+    return err
+}
+// 宿主在自己的路由和连接期限内挂载handler，并在依赖关闭前排干HTTP责任。
+```
+
+MetricsBinding 实现 [nametrics-core.Reader](../nametrics-core/README.md)，可直接交给 Collector、IdentityReader
+或 [nametrics-http.Handler](../nametrics-http/README.md)。准备只读取一次来源元数据，要求全部族绑定固定标签域，
+完整审计目录、最坏序列和每族域预算，不调用数据采集。绑定持有原 Handle 和独立目标目录，
+不交付原读者或关闭权限，也不自动创建监听器、采集调度或业务准入。
+
+每次 Snapshot 都重新进入原 Handle.Use，实际来源仍收到调用方原 context。借用覆盖来源正文、defer、
+原目录资格复验、整批合并及资源终态日志；取消和调用者等待超时不能提前释放这段责任。
+只有准备时的原来源目录快照才能通过，同名或同内容的新目录不能替代它；全部样本和标签值预算整批生效，
+不交付部分成功。来源错误原样交还，资源观察不会调用其 Is、As、Unwrap 或原始 Error 方法，
+panic 和 Goexit 保持原栈语义。被动指标读取不增加 SQL 事务或独立连接约束。
+
+Catalog 返回固定目标合同的独立句柄，Identity 返回原进程内 ResourceIdentity；即使应用已退役，
+这两个观察也不授予再次采集资格。退役后 Snapshot 返回 ErrClosed，不按名称寻找新应用资源。
+框架等待真实借用退出后才允许组件 Close，来源的实际关闭仍由原组件负责。
+绑定本身没有并发槽，宿主使用 Collector 或 Handler 约束并发，并负责停止 HTTP 等消费者、
+排干其编码与传输责任，再允许关闭来源依赖；来源借用在 Snapshot 和资源日志结束时归还，
+不自动延伸到调用者随后的网络写入。
+
 ## 执行、调度与容量
 
 `nabudget.New(capacity)` 建立正的固定容量，`TryAcquire` 满载立即拒绝。许可在真实工作结束后 Release，值副本共享一次释放状态。Close 仅停止新许可，Wait 可以在取消后重新调用。

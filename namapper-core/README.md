@@ -1,6 +1,6 @@
 # namapper-core
 
-分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、有界缓存身份与强类型 codec。分页保留正 limit、非负 offset 及
+分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、有界缓存身份、强类型 codec 与静态方法目录。分页保留正 limit、非负 offset 及
 int64 范围；批次借用原切片，不改变事务边界；PostgreSQL 渲染按绑定节点分配序号，MySQL 渲染
 独立问号参数；排序只从已冻结目录选择字段与有限方向。
 
@@ -231,4 +231,32 @@ I/O 期限；本包不强制终止任意宿主代码。panic 和 Goexit 保持�
 ErrCacheCodecCapacity，声明、零值及空 context 使用 ErrCacheCodecInvalid。这里的结果只表示
 编解码是否成功，不执行查询、读写缓存、失效或加载回退，也不撤销宿主回调的外部副作用。
 
-本包当前不提供动态模板解析、typed Mapper、缓存存取或数据库观测。
+## 静态方法目录
+
+NewMapperMethodCatalog 冻结启动时的 MapperMethodConfig 列表。每项包含 Method、Mapper、Driver、
+Datasource、Operation、TxMode 与 SQLTemplate。同一 Method 只能声明一次，更换数据源或 SQL
+不能覆盖原方法身份。整批通过后才交付目录；空目录合法，目录零值和空指针不能查找或枚举。
+
+| 声明 | 合同 |
+| --- | --- |
+| Method | 最多 MaxMapperMethodNameBytes 即 256 字节，由原 Mapper 加 :: 或点及普通 ASCII 方法名组成 |
+| 方法末段 | 最多 MaxMapperMethodLeafBytes 即 64 字节，首字母或下划线，后续允许数字 |
+| Mapper | 1 至 MaxMapperNameBytes 即 192 字节，允许字母、数字、下划线、点、连字符、斜杠和冒号 |
+| Datasource | 1 至 128 字节，允许字母、数字、下划线、点和连字符，与命名 SQL 来源的名称规则一致 |
+| Driver | mysql、postgresql、sqlite |
+| Operation | query、stream、insert、update、delete、execute |
+| TxMode | auto、mandatory、never |
+| SQLTemplate | 合法 UTF8 且无 NUL，每项最多 MaxSQLBytes，允许空模板；目录内合计最多 MaxMapperCatalogSQLBytes 即 16MiB |
+| MaxMapperMethods | 每个目录最多 1024 项，声明顺序固定 |
+
+名称区分大小写，不裁剪或规范化。Lookup 只取得原目录中的方法，不创建未知名称；Methods 交付
+独立的句柄列表，Slot 是该目录内的固定零基位置。相同名称在不同目录中仍是不同句柄，槽位不是
+跨目录身份或持久 ID。原声明、返回列表、目录对象或声明视图的重新赋值不改变已取得方法。
+方法与目录的默认格式化不展开身份或模板；Description 显式返回声明副本，SQLTemplate 不适合普通日志。
+
+目录可用于在业务 I/O 前选择策略及预留固定观测槽，不按请求、SQL 参数或错误文本增加标签。
+这里的 Driver 是声明标签，Datasource 仅是配置名称，都不证明实际驱动、来源代际、借用资格或执行
+权限；TxMode 也不自行创建或加入事务。宿主 adapter 必须把真实执行路径绑定到相应声明。
+模板没有经过 SQL 渲染或语法审核，目录不选择数据源、不执行 SQL、不安装全局目录，也不自动采集指标。
+
+本包当前不提供动态模板解析、typed Mapper、缓存存取或数据库执行指标。

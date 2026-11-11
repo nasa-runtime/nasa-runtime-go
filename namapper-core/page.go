@@ -1,4 +1,4 @@
-// Package namapper_core 提供受检分页、借用批次、结构化SQL、动态片段、白名单排序与标量及容器的有界缓存身份，不拥有数据库连接或事务。
+// Package namapper_core 提供受检分页、借用批次、结构化SQL、动态片段、白名单排序、有界缓存身份、强类型codec和静态方法目录，不拥有数据库连接或事务。
 package namapper_core
 
 import (

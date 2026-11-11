@@ -117,13 +117,19 @@ SQLTrim.Apply 接收已选择的结构化节点，先核实总预算与引用结
 
 ## 参数 JSON 与缓存字段
 
-CacheNullArg、CacheBoolArg、CacheInt64Arg、CacheUint64Arg 和 CacheStringArg 接收明确参数名及实际
+CacheNullArg、CacheBoolArg、CacheInt64Arg、CacheUint64Arg、CacheFloat64Arg 和 CacheStringArg 接收明确参数名及实际
 绑定值，冻结不透明 CacheArg。名称为 1 至 MaxCacheArgNameBytes 即 64 字节普通 ASCII 标识符；
 参数对象和观察副本共享不可变事实，默认格式化不展开名称、标量或摘要，零值及空参数指针拒绝。
 
 整数完整保留 int64、uint64 范围，经过 JSON 值表示后不再区分原整数位宽。字符串必须是合法 UTF8，
 保留空串、控制字符、NUL 与 Unicode 内容，不 trim、规范化或进行 HTML 转义。空值与字符串 null、
 布尔值与同文字符串、整数与同文字符串各自具有不同 JSON 身份。
+
+CacheFloat64Arg 只接收实际绑定的有限 float64，使用最短可回读数字。正负零分别为 0.0、-0.0；
+整数值浮点数仍保留小数点，例如 1.0 与整数 1 的身份不同。十进制指数在负五至十五之间使用
+小数形式，其余使用小写 e 和明确指数符号，不保留指数前导零，例如 0.00001、1e-6、1e+16。
+NaN 与正负无穷大拒绝，不隐式转成 JSON null。较窄浮点数转成 float64 后应按实际绑定值处理，
+不能把其原始短文本或浮点近似值当作精确整数身份。
 
 CacheHashKey 使用实际最终 prepared SQL 及按占位符顺序排列的参数，输出共享缓存字段格式：
 
@@ -144,7 +150,7 @@ sql:<最终SQL>:<参数一JSON的SHA256>:<参数二JSON的SHA256>
 | MaxCacheHashKeyBytes | 字段最多为 4 加 MaxSQLBytes 加 65 乘 MaxCacheArgs 字节 |
 
 先核实全部参数和预算，再交付完整字段；失败没有半段字段。字段包含完整 SQL，属于显式缓存材料，
-普通诊断不输出完整字段。浮点数、任意结构体与自定义后缀没有构造入口。
+普通诊断不输出完整字段。任意结构体与自定义后缀没有构造入口。
 本包不调用宿主 JSON 方法或选择编码器，也不执行查询、读写缓存、安装全局缓存或自动重试。
 
 字段身份不包含数据源、Mapper 或租户命名空间。宿主必须把字段放入明确绑定的数据源及业务隔离

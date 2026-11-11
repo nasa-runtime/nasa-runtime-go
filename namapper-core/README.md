@@ -391,6 +391,14 @@ Snapshot 按目录交付 MapperDatabaseSnapshot：Open、十六类 Completed、�
 有限上界及无限桶、完整纳秒累计和饱和规则；计数、行数与延迟在同一方法锁内发布，快照可以独立修改。
 不同方法以及逻辑/数据库两个观测域不承诺同一瞬间的原子视图。
 
+ObserveMapperDatabaseWithReport与ObserveMapperDatabase使用相同执行边界，额外交付独立
+MapperDatabaseReport：Observed、原Method、最终Outcome、确认Rows、Duration、Slow及
+SlowThresholdMilliseconds。Duration取自本次累计使用的同一个单调完成时刻，保留完整纳秒；
+并发下无需用前后快照相减来猜测某次调用。累计与在途归还先于报告交付，修改报告不改变原观察域。
+入口身份、容量或取消预检拒绝时报告为零，Observed为false；真实失败仍有报告及原错误。
+panic和Goexit沿原栈退出，只发布原累计终态，不承诺正常返回报告或额外回调。
+stream方法的此报告Duration包含消费者，Slow始终为false，流慢日志应使用独立流报告的Active。
+
 耗时范围由 adapter 的实际尝试边界决定，应包含其 Rows、Stmt、宿主映射与关闭责任。它表示客户端
 占用时间，不等于服务器纯执行时间、网络发送次数、扫描总行数或外层事务提交证据。数据库适配器应在
 故障分类访问宿主错误方法前保留必要的事务保护，并自行管理连接等待与来源门禁。
@@ -481,6 +489,14 @@ Lifetimes=Active+Consumers。首行计数在流尚未终止时即可观察，Row
 原panic值沿调用栈继续传播，Goexit在真实defer退出后记取消。观察不输出日志、不调用宿主错误的
 Is、As、Unwrap或Error，不安装全局指标或创建后台任务。此模型服务同步作用域，没有拥有型游标
 未poll丢弃事件；构造声明与执行前拒绝不应被适配器伪装成已开始的流。
+
+ObserveMapperStreamWithReport额外返回独立MapperStreamReport，沿同一真实完成时刻交付
+Lifetime、Active、Consumer、部分Rows、Outcome、Slow及原阈值，满足Lifetime=Active+Consumer。
+HasFirstRow区分无行和首行零时长，TimeToFirstRow沿用首行进入消费者前已发布的原值；
+Saturated描述本次行数或时间拆分的饱和，不等于整个方法累计已经饱和。
+报告在真实消费、defer与关闭结束且累计发布后才交付，未等待消费仍先排干并保留错误。
+入口拒绝报告为零；本入口与原流观察一样不做取消预检，已准入的取消流仍有真实终态。
+适配器可将report.Active交给原目录慢日志策略，不应使用包含消费者的Lifetime判定数据库慢执行。
 
 ## 有界结构化指标源
 

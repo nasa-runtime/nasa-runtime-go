@@ -35,6 +35,17 @@ type MapperDatabaseCompletion struct {
 	Rows    uint64
 }
 
+// MapperDatabaseReport是单次真实尝试的独立完成事实；Observed为false表示入口未取得观察资格。
+type MapperDatabaseReport struct {
+	Observed                  bool
+	Method                    MapperMethod
+	Outcome                   MapperDatabaseOutcome
+	Rows                      uint64
+	Duration                  time.Duration
+	Slow                      bool
+	SlowThresholdMilliseconds uint64
+}
+
 type MapperDatabaseSnapshot struct {
 	Method                    MapperMethod
 	Open                      uint64
@@ -109,23 +120,35 @@ func NewMapperDatabaseObserverWithSlowThresholds(catalog *MapperMethodCatalog, t
 // - method：必须属于该原目录的方法，不接受同名句柄替代。
 // - action：适配器实际执行正文，必须等待Rows、Stmt、宿主映射及defer退出；完成量不含未经确认的部分行。
 // 返回：正文原值和原错误；取消不抛弃运行中的工作，panic原值继续传播，Goexit在实际展开后记取消。
-func ObserveMapperDatabase[T any](ctx context.Context, observer *MapperDatabaseObserver, method MapperMethod, action func(context.Context) (T, MapperDatabaseCompletion, error)) (value T, err error) {
+func ObserveMapperDatabase[T any](ctx context.Context, observer *MapperDatabaseObserver, method MapperMethod, action func(context.Context) (T, MapperDatabaseCompletion, error)) (T, error) {
+	value, _, err := ObserveMapperDatabaseWithReport(ctx, observer, method, action)
+	return value, err
+}
+
+// ObserveMapperDatabaseWithReport 业务作用：交付与数据库累计使用同一完成时刻的单次事实，使日志无需二次计时或相减并发快照。
+// 参数说明：
+// - ctx：原context；入口已取消时没有实际尝试或报告。
+// - observer：原静态目录的独立数据库观察域。
+// - method：该原目录的精确方法身份。
+// - action：真实同步正文，必须等待Rows、Stmt、映射及defer退出，并由适配器先保留失败保护。
+// 返回：原值、独立报告及原错误；累计先于报告交付，预检失败报告为零，panic与Goexit不正常返回报告但仍发布原终态。
+func ObserveMapperDatabaseWithReport[T any](ctx context.Context, observer *MapperDatabaseObserver, method MapperMethod, action func(context.Context) (T, MapperDatabaseCompletion, error)) (value T, report MapperDatabaseReport, err error) {
 	if ctx == nil || observer == nil || observer.state == nil || action == nil {
-		return value, ErrMapperObservationInvalid
+		return value, report, ErrMapperObservationInvalid
 	}
 	state := observer.state
 	if method.catalog != state.catalog || method.index < 0 || method.index >= len(state.cells) {
-		return value, ErrMapperObservationInvalid
+		return value, report, ErrMapperObservationInvalid
 	}
 	// 预检不属于数据库尝试，先保留原私有身份，宿主context改写公开句柄不能改绑后续责任。
 	if err = ctx.Err(); err != nil {
-		return value, err
+		return value, report, err
 	}
 	cell := &state.cells[method.index]
 	cell.mu.Lock()
 	if cell.open == math.MaxUint64 {
 		cell.mu.Unlock()
-		return value, ErrMapperObservationInvalid
+		return value, report, ErrMapperObservationInvalid
 	}
 	cell.open++
 	cell.mu.Unlock()
@@ -162,9 +185,10 @@ func ObserveMapperDatabase[T any](ctx context.Context, observer *MapperDatabaseO
 	if err != nil || outcome != MapperDatabaseOK {
 		rows = 0
 	}
-	finishMapperDatabase(cell, outcome, rows, start)
+	report = finishMapperDatabase(cell, outcome, rows, start)
+	report.Method = method
 	finished = true
-	return value, err
+	return value, report, err
 }
 
 // finishMapperDatabase 业务作用：在真实正文退出后一次发布固定终态、确认行数与延迟，再归还在途责任。
@@ -173,8 +197,8 @@ func ObserveMapperDatabase[T any](ctx context.Context, observer *MapperDatabaseO
 // - outcome：已经收敛为有效领域值的实际终态。
 // - rows：完整成功结果的行数或影响量，失败与异常只记零。
 // - start：原单调开始时间，包含实际客户端资源占用，不表示服务器纯执行时间。
-// 返回：无；同单元数据在一把锁内发布，累计超量饱和，不格式化错误或调用宿主方法。
-func finishMapperDatabase(cell *mapperDatabaseCell, outcome MapperDatabaseOutcome, rows uint64, start time.Time) {
+// 返回：与累计完全相同的耗时、分类和慢事实；同单元一把锁发布，超量饱和，不格式化错误或调用宿主方法。
+func finishMapperDatabase(cell *mapperDatabaseCell, outcome MapperDatabaseOutcome, rows uint64, start time.Time) MapperDatabaseReport {
 	elapsed := uint64(time.Since(start).Nanoseconds())
 	status := 1
 	if outcome == MapperDatabaseOK || outcome == MapperDatabaseNotFound {
@@ -187,7 +211,8 @@ func finishMapperDatabase(cell *mapperDatabaseCell, outcome MapperDatabaseOutcom
 	cell.saturated = mapperCallAdd(&cell.completed[outcome-1], 1) || cell.saturated
 	cell.saturated = mapperCallAdd(&cell.rows, rows) || cell.saturated
 	// 流的数据库范围包含消费者占用，慢判定交给独立Active范围，避免把下游处理当作数据库等待。
-	if !cell.stream && cell.slowThreshold > 0 && elapsed >= cell.slowThreshold*uint64(time.Millisecond) {
+	slow := !cell.stream && cell.slowThreshold > 0 && elapsed >= cell.slowThreshold*uint64(time.Millisecond)
+	if slow {
 		cell.saturated = mapperCallAdd(&cell.slow, 1) || cell.saturated
 	}
 
@@ -195,6 +220,14 @@ func finishMapperDatabase(cell *mapperDatabaseCell, outcome MapperDatabaseOutcom
 	observeMapperCallDuration(duration, elapsed)
 	cell.saturated = cell.saturated || duration.Saturated
 	cell.open--
+	return MapperDatabaseReport{
+		Observed:                  true,
+		Outcome:                   outcome,
+		Rows:                      rows,
+		Duration:                  time.Duration(elapsed),
+		Slow:                      slow,
+		SlowThresholdMilliseconds: cell.slowThreshold,
+	}
 }
 
 // Snapshot 业务作用：按原目录顺序交付独立数据库事实，不把逻辑路径、缓存命中或模板声明变成执行次数。

@@ -41,6 +41,22 @@ var ErrMapperStreamClosed = errors.New("namapper-core: stream observation closed
 var ErrMapperStreamUnjoined = errors.New("namapper-core: stream consumer work not joined")
 var ErrMapperStreamInterrupted = errors.New("namapper-core: stream consumer exited abnormally")
 
+// MapperStreamReport是同一次完成的独立流事实；Lifetime等于Active与Consumer之和，慢判定只使用Active。
+type MapperStreamReport struct {
+	Observed                  bool
+	Method                    MapperMethod
+	Outcome                   MapperStreamOutcome
+	Rows                      uint64
+	HasFirstRow               bool
+	TimeToFirstRow            time.Duration
+	Lifetime                  time.Duration
+	Active                    time.Duration
+	Consumer                  time.Duration
+	Slow                      bool
+	SlowThresholdMilliseconds uint64
+	Saturated                 bool
+}
+
 type MapperStreamSnapshot struct {
 	Method                    MapperMethod
 	Open                      uint64
@@ -140,19 +156,31 @@ func NewMapperStreamObserverWithSlowThresholds(catalog *MapperMethodCatalog, thr
 // - method：属于同一原目录且Operation为stream的精确身份。
 // - action：等待真实读取、消费、Rows及Stmt关闭后返回；失败分类前由适配器保留事务或连接保护。
 // 返回：正文原值及原原因，额外的未等待消费事实合并交付；panic保持原值，Goexit在实际退出后记取消。
-func ObserveMapperStream[T any](ctx context.Context, observer *MapperStreamObserver, method MapperMethod, action func(context.Context, *MapperStreamScope) (T, MapperStreamOutcome, error)) (value T, err error) {
+func ObserveMapperStream[T any](ctx context.Context, observer *MapperStreamObserver, method MapperMethod, action func(context.Context, *MapperStreamScope) (T, MapperStreamOutcome, error)) (T, error) {
+	value, _, err := ObserveMapperStreamWithReport(ctx, observer, method, action)
+	return value, err
+}
+
+// ObserveMapperStreamWithReport 业务作用：在原流累计发布后交付同一完成时刻的活跃、消费者及部分行事实，供日志使用原慢判定。
+// 参数说明：
+// - ctx：适配器已经准入的原context，本入口不重复取消预检或获取连接。
+// - observer：原静态目录的独立流观察域。
+// - method：原目录中Operation为stream的精确方法。
+// - action：真实读取、同步消费与Rows/Stmt关闭范围，分类前由适配器保留原控制域的失败保护。
+// 返回：原值、独立报告及原原因；入口拒绝报告为零，未等待消费仍须排干；panic与Goexit不正常返回报告且保持原终态。
+func ObserveMapperStreamWithReport[T any](ctx context.Context, observer *MapperStreamObserver, method MapperMethod, action func(context.Context, *MapperStreamScope) (T, MapperStreamOutcome, error)) (value T, report MapperStreamReport, err error) {
 	if ctx == nil || observer == nil || observer.state == nil || action == nil {
-		return value, ErrMapperObservationInvalid
+		return value, report, ErrMapperObservationInvalid
 	}
 	state := observer.state
 	if method.catalog != state.catalog || method.index < 0 || method.index >= len(state.cells) || state.catalog.methods[method.index].Operation != "stream" {
-		return value, ErrMapperObservationInvalid
+		return value, report, ErrMapperObservationInvalid
 	}
 	cell := &state.cells[method.index]
 	cell.mu.Lock()
 	if cell.open == math.MaxUint64 {
 		cell.mu.Unlock()
-		return value, ErrMapperObservationInvalid
+		return value, report, ErrMapperObservationInvalid
 	}
 	cell.open++
 	cell.mu.Unlock()
@@ -195,9 +223,10 @@ func ObserveMapperStream[T any](ctx context.Context, observer *MapperStreamObser
 	if outcome < MapperStreamCompleted || outcome > MapperStreamPanic || outcome == MapperStreamPanic || err == nil && outcome != MapperStreamCompleted && outcome != MapperStreamStopped || err != nil && outcome != MapperStreamError && outcome != MapperStreamCancelled {
 		outcome = MapperStreamError
 	}
-	finishMapperStream(cell, scope, outcome)
+	report = finishMapperStream(cell, scope, outcome)
+	report.Method = method
 	finished = true
-	return value, err
+	return value, report, err
 }
 
 // Deliver 业务作用：在完整行进入消费者前记录交付与首行事实，消费者及其defer真实结束后才结束本段处理时间。
@@ -281,11 +310,12 @@ func sealMapperStream(state *mapperStreamScopeState) (error, bool) {
 // - cell：原方法的固定单元。
 // - state：已经封闭并排干的本次执行事实。
 // - outcome：实际EOF、主动停止、错误、取消或异常。
-// 返回：无；同一方法内部发布自洽，累计溢出饱和，不访问宿主错误方法或执行日志I/O。
-func finishMapperStream(cell *mapperStreamCell, state *mapperStreamScopeState, outcome MapperStreamOutcome) {
+// 返回：与累计相同的本次事实；同方法内部发布自洽，累计溢出饱和，不访问宿主错误方法或执行日志I/O。
+func finishMapperStream(cell *mapperStreamCell, state *mapperStreamScopeState, outcome MapperStreamOutcome) MapperStreamReport {
 	lifetime := uint64(time.Since(state.start).Nanoseconds())
 	state.mu.Lock()
 	rows := state.rows
+	first, hasFirst := state.first, state.hasFirst
 	consumers := min(state.consumers, lifetime)
 	saturated := state.saturated || state.consumers > lifetime
 	state.failure = nil
@@ -301,7 +331,8 @@ func finishMapperStream(cell *mapperStreamCell, state *mapperStreamScopeState, o
 	defer cell.mu.Unlock()
 	cell.saturated = mapperCallAdd(&cell.completed[outcome-1], 1) || cell.saturated || saturated
 	cell.saturated = mapperCallAdd(&cell.rows, rows) || cell.saturated
-	if cell.slowThreshold > 0 && lifetime-consumers >= cell.slowThreshold*uint64(time.Millisecond) {
+	slow := cell.slowThreshold > 0 && lifetime-consumers >= cell.slowThreshold*uint64(time.Millisecond)
+	if slow {
 		cell.saturated = mapperCallAdd(&cell.slow, 1) || cell.saturated
 	}
 
@@ -310,6 +341,19 @@ func finishMapperStream(cell *mapperStreamCell, state *mapperStreamScopeState, o
 	observeMapperCallDuration(&cell.consumers[status], consumers)
 	cell.saturated = cell.saturated || cell.first.Saturated || cell.lifetimes[status].Saturated || cell.active[status].Saturated || cell.consumers[status].Saturated
 	cell.open--
+	return MapperStreamReport{
+		Observed:                  true,
+		Outcome:                   outcome,
+		Rows:                      rows,
+		HasFirstRow:               hasFirst,
+		TimeToFirstRow:            time.Duration(first),
+		Lifetime:                  time.Duration(lifetime),
+		Active:                    time.Duration(lifetime - consumers),
+		Consumer:                  time.Duration(consumers),
+		Slow:                      slow,
+		SlowThresholdMilliseconds: cell.slowThreshold,
+		Saturated:                 saturated,
+	}
 }
 
 // observeMapperStreamLifetime 业务作用：按连接占用生命周期的固定范围计量，不用短查询延迟桶掩盖长时间消费者占用。

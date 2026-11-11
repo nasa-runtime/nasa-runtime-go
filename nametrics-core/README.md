@@ -6,6 +6,7 @@
 多个原目录可以显式分组并合并各自快照，固定部署身份可以通过受检Reader投影统一附加。
 本包不拥有数据库、借用读者的关闭权限、后台任务或网络监听器。
 需要应用资源生命周期约束时，可由 [napp.MetricsBinding](../napp/README.md) 保留原资源借用和退役门禁。
+应用配置中的部署身份可用 napp.ParseMetricsIdentity 或 ConfigSnapshot.MetricsIdentity 投影，再交给固定身份出口。
 
 ## 冻结目录
 

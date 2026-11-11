@@ -668,6 +668,59 @@ StopAdmission沿原应用撤权门禁停止新采集，Drain沿首次共享停�
 标准context取消与期限错误保留原值。声明拒绝有限WARN，后续接受INFO带抑制数；
 实际准备和关闭事件沿应用与HTTP处理器的固定生命周期诊断。
 
+## 配置中的固定部署身份
+
+ParseMetricsIdentity 从已经求值的 naml.Resolution 读取固定的 MetricsIdentityConfigPath，
+即 grafana.observability.identity。ConfigSnapshot.MetricsIdentity 从同一快照读取相同身份和遥测别名，
+防止配置换代期间拼接不同来源的服务与实例归属：
+
+```yaml
+grafana:
+  observability:
+    identity:
+      service_name: billing
+      environment: production
+      cluster: east
+      instance_id: billing-1
+      region: region-a
+      zone: zone-b
+      service_version: release-c
+```
+
+```go
+identity, err := snapshot.MetricsIdentity(ctx, nametrics_core.IdentityDefaults{
+    Application: "billing",
+    LocalInstance: "local-billing",
+})
+if err != nil {
+    return err
+}
+options := napp.DefaultMetricsHTTPOptions()
+options.ReaderOwner = "observations"
+options.Identity = identity
+component, err := napp.NewMetricsHTTPComponent(options)
+```
+
+身份节点必须存在且为对象，只接受上述七个字段的原生字符串；未知字段、显式null、数字、布尔、数组和对象值拒绝，
+不做隐式类型转换。缺失或空service_name使用显式Application；只有environment精确为local时，
+缺失或空instance_id才使用显式LocalInstance。environment和cluster始终必填。
+可选字段缺失时省略，出现时不能空，字符域和长度沿 [nametrics-core.NewIdentity](../nametrics-core/README.md) 的固定合同。
+结构错误返回ErrMetricsIdentityConfigInvalid，非法标识沿核心ErrInvalid；取消和原读取错误不交付部分身份。
+
+同根telemetry.service_name和telemetry.service_instance_id中非空字符串必须分别等于最终服务名和实例，
+冲突返回核心ErrConflict。非字符串、空值或缺失的遥测别名不作为身份权威，遥测完整配置校验仍由其消费者负责。
+宿主在IdentityDefaults中已有的遥测约束也必须成立。
+
+投影只读取身份子树和两个确切遥测字段，不重新求值表达式、获取环境、推断主机名或读取secret材料。
+子树副本仍受原Resolver已经冻结的结构和文本预算限制，合法身份最终最多七个有界字符串。
+公开Resolution或ConfigSnapshot句柄在context回调中被清空，不改变已进入投影的原来源；
+返回身份独立，后续配置发布不会重写已经准备的组件。
+
+显式调用就要求完整身份，不判断出口enabled，也不解析监听、传输或平台配置。
+未启用出口时由宿主不调用和不装配相应组件；运行期改变部署归属需由宿主停止旧出口并准备新组件。
+准备与恢复INFO，结构、身份冲突及期限WARN，读取与异常ERROR，正常取消INFO；
+固定故障门禁分别限频，日志只记录操作和配置期望版本，不输出身份值、路径、遥测正文或来源错误。
+
 ## 执行、调度与容量
 
 `nabudget.New(capacity)` 建立正的固定容量，`TryAcquire` 满载立即拒绝。许可在真实工作结束后 Release，值副本共享一次释放状态。Close 仅停止新许可，Wait 可以在取消后重新调用。

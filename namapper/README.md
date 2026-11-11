@@ -531,7 +531,8 @@ if err != nil {
 
 策略级别只接受Info、Warn或Error，冷却0至24小时，SQL字符预算128至16384。零冷却每次慢事件均
 取得许可，正冷却为每个静态方法独立的单调窗口，下次允许时附带suppressed；没有定时补发。
-真实执行错误优先已有固定类别错误事件，不同时发慢事件或消耗慢冷却窗口；错误事件受其原门禁约束。
+启用的执行错误事件优先，不同时发慢事件或消耗慢冷却窗口，错误冷却抑制也不退回慢事件；
+明确停用错误事件时，实际驱动和映射失败仍可按原阈值选择慢事件。
 正常未命中和协作取消仍可按真实慢时长输出，错误、取消与慢执行的指标累计规则保持独立。
 
 普通query/command使用数据库报告中的同一原始Duration，stream只使用流报告中的Active，
@@ -547,6 +548,50 @@ Client.SlowLogs返回独立的Slow、Allowed、Suppressed、PendingSuppressed与
 
 应用配置可用napp的[慢日志配置投影](../napp/README.md#mapper慢日志配置投影)，从同一ConfigSnapshot按全局、
 数据源和原方法逐叶冻结SlowLogPolicy，再显式交给NewClient；本组件不自动加载配置或更换已绑定策略。
+
+## 执行错误日志
+
+NewClient默认安装原目录MapperErrorLogPolicy：启用、ERROR、冷却0、不带SQL，允许有界数据库代码。
+ClientConfig.ErrorLogPolicy可显式提供原目录政策，同名新目录或非nil零值拒绝。
+原来源、目录、慢政策和错误政策都在宿主context回调前捕获，公开句柄重赋不改变已绑定client。
+默认各client独立；显式共享同一政策才共享每方法及结果分类的冷却与累计。
+
+```go
+errorConfig := namapper_core.DefaultMapperErrorLogConfig()
+errorConfig.Level = slog.LevelWarn
+errorConfig.CooldownMilliseconds = 60000
+errorPolicy, err := namapper_core.NewMapperErrorLogPolicy(catalog, errorConfig)
+if err != nil {
+    return err
+}
+client, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:         orders,
+    Catalog:        catalog,
+    ErrorLogPolicy: errorPolicy,
+})
+if err != nil {
+    return err
+}
+```
+
+错误政策覆盖实际数据库驱动、行映射、消费者及命令结果协议失败，级别仅WARN或ERROR。
+每方法及固定outcome独立冷却，零冷却逐次许可，正冷却的下一许可携带此前抑制数；
+不同错误分类不争用同一窗口，不按错误文本或数据库代码建立状态。
+来源、参数、容量拒绝以及真实关闭失败、异常退出保留独立的保护诊断，不消耗该政策或因停用而消失。
+取消和正常未命中保持原分类，不伪装成执行错误。
+
+事件沿原query_failed、stream_failed或command_failed操作并带event=execution_error，
+包括固定outcome、完整duration_ns、确认rows、slow事实、许可sequence与suppressed。
+流仅使用本次报告的Active，另带consumer_ns与lifetime_ns；数据库累计先结束，
+错误日志与其defer真正退出前仍保留原Source及Calls责任，输出堵塞不提前归还连接或延长数据库耗时。
+阶段失败仍保留固定恢复观察，健康执行可输出INFO；阶段恢复的抑制数与ErrorLogs的独立冷却计数分别表示各自门禁事实。
+
+默认仅从已经完成的同一次分类取得实际MySQLError.Number十进制代码，不读取Message，
+不为日志再次调用错误对象的Is、As、Unwrap或其它自定义方法。IncludeDatabaseCode=false则省略。
+IncludeSQL必须显式启用，模板来自原目录并按Unicode字符预算清理和截断；无绑定参数、结果或原错误文本。
+完整政策覆盖、SQL字符及冷却边界见[核心许可策略](../namapper-core/README.md#固定执行错误日志许可策略)。
+Client.ErrorLogs返回原目录乘16固定分类的Errors、Allowed、Suppressed、PendingSuppressed与Saturated独立快照；
+仅包含实际交该政策的失败，Errors在停用时仍累计，Allowed不证明实际写入成功。
 
 ## 观测
 
@@ -581,9 +626,10 @@ decode，参数转换计 encode，命令结果协议失败计 protocol。关闭�
 逻辑与数据库快照、不同方法之间不提供整体原子视图。当前不提供告警通知或完整SQL观测自动装配；指标出口须显式接线。
 
 日志通过 nalog.For("namapper")。来源、查询与命令绑定 INFO，普通成功 DEBUG，拒绝和容量 WARN，
-驱动、解码、命令结果、关闭与异常 ERROR，协作取消 INFO；固定类别限频并保留恢复和抑制数。关闭失败不因
+驱动、解码和命令结果默认ERROR且可用原错误政策选择WARN或停用；关闭与异常ERROR，协作取消INFO。
+固定保护类别和政策各自限频并保留恢复及抑制事实。关闭失败不因
 同时取消而降为普通取消。普通诊断字段只含来源代际、目录槽位、固定类别与有界行数，不输出SQL、参数、
-连接串、生成ID或原错误；慢事件SQL只有显式IncludeSQL时按上述策略输出。
+连接串、生成ID或原错误；错误事件可带名义驱动数值代码，SQL只有显式IncludeSQL时按对应策略输出。
 context中nalog任务标识继续关联，日志管理器由宿主持有。
 
 当前不提供代码生成、自动创建外层事务、DDL、拥有型游标、共享缓存、

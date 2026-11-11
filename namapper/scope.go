@@ -19,7 +19,7 @@ type boundCall[T any] struct {
 	execute      func(context.Context, natx.DBTX, []any, *int) (T, error)
 	pooled       func(context.Context, *natx.Connection, []any, *int) (T, error)
 	fail         func(string, error) error
-	observe      func(context.Context, int, T, bool)
+	observe      func(context.Context, int, T, bool, bool)
 }
 
 // runBound 业务作用：统一固定来源及冻结事务模式，事务内失败先行，池外路径不隐式BEGIN或回退默认来源。
@@ -34,7 +34,7 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 			// never的原事务拒绝必须先于普通取消预检，已经取消的子context也不能恢复提交资格。
 			if err := natx.RequireIndependentContext(ctx); err != nil {
 				var zero T
-				binding.observe(ctx, 0, zero, false)
+				binding.observe(ctx, 0, zero, false, false)
 				return binding.fail("source", err)
 			}
 			return nil
@@ -44,7 +44,7 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 				return nil
 			}
 			var zero T
-			binding.observe(ctx, 0, zero, false)
+			binding.observe(ctx, 0, zero, false, false)
 			return binding.fail("source", err)
 		}
 		if cause := ctx.Err(); cause != nil {
@@ -53,7 +53,7 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 				return cause
 			})
 			var zero T
-			binding.observe(ctx, 0, zero, false)
+			binding.observe(ctx, 0, zero, false, false)
 			return binding.fail("source", err)
 		}
 		return nil
@@ -69,7 +69,7 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 			if binding.mode == "auto" && err == natx.ErrNoTx {
 				return runPooled(ctx, binding, scope, args)
 			}
-			binding.observe(ctx, 0, zero, false)
+			binding.observe(ctx, 0, zero, false, false)
 			return zero, binding.fail("source", err)
 		}
 		var value T
@@ -78,11 +78,12 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 			entered = true
 			category := 6
 			completed := false
+			managedError := false
 			defer func() {
 				if !completed {
 					category = 6
 				}
-				binding.observe(txCtx, category, value, completed && runErr == nil)
+				binding.observe(txCtx, category, value, completed && runErr == nil, completed && managedError)
 			}()
 			// 内层先保留失败及rollback-only，再在仍被外层嵌套作用域持有的责任内输出诊断。
 			innerEntered := false
@@ -108,6 +109,7 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 				// 数据库观察入口仍可能取消，只有真正异常退出才由外层改记aborted。
 				category = 2
 				var report core.MapperDatabaseReport
+				var databaseCode string
 				value, report, err = core.ObserveMapperDatabaseWithReport(sqlCtx, binding.client.database, binding.method, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
 					var result T
 					// 数据库失败先由本层保留rollback-only，再允许分类访问宿主错误的Is、As或Unwrap。
@@ -120,10 +122,10 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 					if cause == nil {
 						rows = binding.rows(result)
 					}
-					return result, databaseCompletion(binding.kind, cause, category, rows), cause
+					return result, databaseCompletionWithCode(binding.kind, cause, category, rows, &databaseCode), cause
 				})
 				// 真实SQL累计先完成，日志仍位于原嵌套责任内；慢写入不能提前释放来源或污染执行计时。
-				binding.client.observeSlow(sqlCtx, binding.kind, report, binding.streamReport)
+				managedError = binding.client.observeDatabaseLogs(sqlCtx, binding.kind, category, report, binding.streamReport, databaseCode)
 				return err
 			})
 			if !innerEntered {
@@ -133,7 +135,7 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 			return runErr
 		})
 		if !entered {
-			binding.observe(ctx, 0, zero, false)
+			binding.observe(ctx, 0, zero, false, false)
 		}
 		if err != nil {
 			return zero, err

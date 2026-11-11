@@ -151,8 +151,8 @@ func (q *Query[T]) Run(ctx context.Context, args []any) ([]T, error) {
 				cause: cause,
 			}
 		},
-		observe: func(ctx context.Context, category int, values []T, success bool) {
-			state.observe(ctx, category, len(values), success)
+		observe: func(ctx context.Context, category int, values []T, success bool, managedError bool) {
+			state.observe(ctx, category, len(values), success, managedError)
 		},
 	}, args)
 	if err != nil {

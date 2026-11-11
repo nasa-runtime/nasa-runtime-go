@@ -19,6 +19,7 @@ type ClientConfig struct {
 	Catalog        *core.MapperMethodCatalog
 	SlowThresholds *core.MapperSlowThresholds
 	SlowLogPolicy  *core.MapperSlowLogPolicy
+	ErrorLogPolicy *core.MapperErrorLogPolicy
 }
 
 type Client struct {
@@ -33,12 +34,13 @@ type clientState struct {
 	database *core.MapperDatabaseObserver
 	streams  *core.MapperStreamObserver
 	slowLog  core.MapperSlowLogPolicy
+	errorLog core.MapperErrorLogPolicy
 }
 
 // NewClient 业务作用：冻结实际MySQL来源与静态方法目录，禁止读写按名称回退到默认池或同名新代际。
 // 参数说明：
 // - ctx：独立启动context，不得携带事务或独占会话；只用于控制资格及日志元数据。
-// - config：固定Source与目录，可选SlowThresholds或含原阈值的SlowLogPolicy，两者不同时声明；默认1000毫秒WARN且不带SQL。
+// - config：固定Source与目录，可选SlowThresholds或含原阈值的SlowLogPolicy，两者不同时声明；默认1000毫秒WARN且不带SQL；ErrorLogPolicy可选原目录错误政策，默认ERROR、不带SQL。
 // 返回：固定来源client；无效对象、不支持的实际驱动或非独立context拒绝，不建立额外连接或安装全局状态。
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if ctx == nil || config.Source == nil || config.Catalog == nil {
@@ -55,6 +57,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if config.SlowLogPolicy != nil {
 		frozen := *config.SlowLogPolicy
 		slowLog = &frozen
+	}
+	var errorLog *core.MapperErrorLogPolicy
+	if config.ErrorLogPolicy != nil {
+		frozen := *config.ErrorLogPolicy
+		errorLog = &frozen
 	}
 	identity := source.Identity()
 	if identity.Generation == 0 {
@@ -80,6 +87,19 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	}
 	thresholds, err := slowLog.Thresholds(&catalog)
 	if err != nil {
+		observePreparation(ctx, false)
+		return nil, ErrInvalid
+	}
+	// 错误政策与慢政策都必须先于宿主context回调绑定原权限，不能在回调后接受公开句柄替换。
+	if errorLog == nil {
+		var err error
+		errorLog, err = core.NewMapperErrorLogPolicy(&catalog, core.DefaultMapperErrorLogConfig())
+		if err != nil {
+			observePreparation(ctx, false)
+			return nil, ErrInvalid
+		}
+	}
+	if err := errorLog.ValidateCatalog(&catalog); err != nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
@@ -110,6 +130,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		database: database,
 		streams:  streams,
 		slowLog:  *slowLog,
+		errorLog: *errorLog,
 	}}
 	observePreparation(ctx, true)
 	queryLogger.InfoContext(ctx, "MySQL Mapper source bound", "operation", "client_bound", "source_generation", identity.Generation)
@@ -118,12 +139,22 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 
 // SlowLogs 业务作用：读取已选择为慢事件的方法输出许可与冷却抑制，不把它们当作实际写入成功或所有慢执行总量。
 // 参数说明: 无。
-// 返回：原政策独立快照；执行错误优先原错误日志不进入本政策，显式共享政策的client共享许可计数，零值client拒绝。
+// 返回：原政策独立快照；启用的执行错误事件不进入本政策，停用错误事件时可按慢阈值选择，显式共享政策的client共享许可计数，零值client拒绝。
 func (c *Client) SlowLogs() ([]core.MapperSlowLogSnapshot, error) {
 	if c == nil || c.state == nil {
 		return nil, ErrInvalid
 	}
 	return c.state.slowLog.Snapshot()
+}
+
+// ErrorLogs 业务作用：读取原方法及固定分类的实际驱动和映射错误日志许可，不把许可当成实际交付。
+// 参数说明: 无。
+// 返回：原政策独立快照；显式共享政策的client共享冷却，入口拒绝与关闭保护诊断不消耗该政策，零值拒绝。
+func (c *Client) ErrorLogs() ([]core.MapperErrorLogSnapshot, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrInvalid
+	}
+	return c.state.errorLog.Snapshot()
 }
 
 // Calls 业务作用：读取本client固定目录的逻辑调用快照，不把查询声明或缓存路径伪装成物理SQL指标。

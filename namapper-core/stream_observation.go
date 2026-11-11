@@ -25,15 +25,17 @@ var ErrMapperStreamUnjoined = errors.New("namapper-core: stream consumer work no
 var ErrMapperStreamInterrupted = errors.New("namapper-core: stream consumer exited abnormally")
 
 type MapperStreamSnapshot struct {
-	Method         MapperMethod
-	Open           uint64
-	Completed      [MapperStreamOutcomeCount]uint64
-	Rows           uint64
-	TimeToFirstRow MapperCallDuration
-	Lifetimes      [3]MapperCallDuration
-	Active         [3]MapperCallDuration
-	Consumers      [3]MapperCallDuration
-	Saturated      bool
+	Method                    MapperMethod
+	Open                      uint64
+	Completed                 [MapperStreamOutcomeCount]uint64
+	Rows                      uint64
+	Slow                      uint64
+	SlowThresholdMilliseconds uint64
+	TimeToFirstRow            MapperCallDuration
+	Lifetimes                 [3]MapperCallDuration
+	Active                    [3]MapperCallDuration
+	Consumers                 [3]MapperCallDuration
+	Saturated                 bool
 }
 
 type MapperStreamObserver struct {
@@ -46,15 +48,17 @@ type mapperStreamObserverState struct {
 }
 
 type mapperStreamCell struct {
-	mu        sync.Mutex
-	open      uint64
-	completed [MapperStreamOutcomeCount]uint64
-	rows      uint64
-	first     MapperCallDuration
-	lifetimes [3]MapperCallDuration
-	active    [3]MapperCallDuration
-	consumers [3]MapperCallDuration
-	saturated bool
+	mu            sync.Mutex
+	open          uint64
+	completed     [MapperStreamOutcomeCount]uint64
+	rows          uint64
+	slow          uint64
+	slowThreshold uint64
+	first         MapperCallDuration
+	lifetimes     [3]MapperCallDuration
+	active        [3]MapperCallDuration
+	consumers     [3]MapperCallDuration
+	saturated     bool
 }
 
 // MapperStreamScope只接收同步行交付，不授予连接、驱动或关闭权限。
@@ -81,15 +85,35 @@ type mapperStreamScopeState struct {
 // NewMapperStreamObserver 业务作用：按原目录预留逐行执行的固定观测单元，不用请求或SQL生成动态标签。
 // 参数说明：
 // - catalog：已经冻结的原目录，只有Operation为stream的方法允许开始流观察。
-// 返回：独立观测域，空目录合法；不访问数据库、不安装全局状态或后台任务。
+// 返回：采用1000毫秒活跃慢执行基线的独立观测域，空目录合法；不访问数据库、不安装全局状态或后台任务。
 func NewMapperStreamObserver(catalog *MapperMethodCatalog) (*MapperStreamObserver, error) {
 	if catalog == nil || catalog.state == nil {
 		return nil, ErrMapperObservationInvalid
 	}
-	return &MapperStreamObserver{state: &mapperStreamObserverState{
+	return NewMapperStreamObserverWithSlowThresholds(catalog, nil)
+}
+
+// NewMapperStreamObserverWithSlowThresholds 业务作用：按原目录冻结流观察及慢执行门禁，消费者处理不进入慢执行判定。
+// 参数说明：
+// - catalog：原静态方法目录，只有stream方法能开始执行观察。
+// - thresholds：可选原目录阈值，nil使用1000毫秒默认，非nil身份不符拒绝。
+// 返回：独立流观察域，不创建游标或输出慢日志，方法阈值在执行前冻结。
+func NewMapperStreamObserverWithSlowThresholds(catalog *MapperMethodCatalog, thresholds *MapperSlowThresholds) (*MapperStreamObserver, error) {
+	if catalog == nil || catalog.state == nil {
+		return nil, ErrMapperObservationInvalid
+	}
+	values, err := mapperSlowValues(catalog, thresholds)
+	if err != nil {
+		return nil, err
+	}
+	state := &mapperStreamObserverState{
 		catalog: catalog.state,
 		cells:   make([]mapperStreamCell, len(catalog.state.methods)),
-	}}, nil
+	}
+	for i, value := range values {
+		state.cells[i].slowThreshold = value
+	}
+	return &MapperStreamObserver{state: state}, nil
 }
 
 // ObserveMapperStream 业务作用：持有真实流执行到消费及关闭结束，独立计量首行、消费者和其余占用，不改变数据库观察语义。
@@ -260,6 +284,10 @@ func finishMapperStream(cell *mapperStreamCell, state *mapperStreamScopeState, o
 	defer cell.mu.Unlock()
 	cell.saturated = mapperCallAdd(&cell.completed[outcome-1], 1) || cell.saturated || saturated
 	cell.saturated = mapperCallAdd(&cell.rows, rows) || cell.saturated
+	if cell.slowThreshold > 0 && lifetime-consumers >= cell.slowThreshold*uint64(time.Millisecond) {
+		cell.saturated = mapperCallAdd(&cell.slow, 1) || cell.saturated
+	}
+
 	observeMapperCallDuration(&cell.lifetimes[status], lifetime)
 	observeMapperCallDuration(&cell.active[status], lifetime-consumers)
 	observeMapperCallDuration(&cell.consumers[status], consumers)
@@ -284,14 +312,16 @@ func (o *MapperStreamObserver) Snapshot() ([]MapperStreamSnapshot, error) {
 				catalog: state.catalog,
 				index:   i,
 			},
-			Open:           cell.open,
-			Completed:      cell.completed,
-			Rows:           cell.rows,
-			TimeToFirstRow: cell.first,
-			Lifetimes:      cell.lifetimes,
-			Active:         cell.active,
-			Consumers:      cell.consumers,
-			Saturated:      cell.saturated,
+			Open:                      cell.open,
+			Completed:                 cell.completed,
+			Rows:                      cell.rows,
+			Slow:                      cell.slow,
+			SlowThresholdMilliseconds: cell.slowThreshold,
+			TimeToFirstRow:            cell.first,
+			Lifetimes:                 cell.lifetimes,
+			Active:                    cell.active,
+			Consumers:                 cell.consumers,
+			Saturated:                 cell.saturated,
 		}
 		cell.mu.Unlock()
 	}

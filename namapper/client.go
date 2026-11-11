@@ -15,8 +15,9 @@ var ErrDriverUnsupported = errors.New("namapper: unsupported MySQL source driver
 var ErrMethodMismatch = errors.New("namapper: method does not match bound MySQL operation")
 
 type ClientConfig struct {
-	Source  *natx.Source
-	Catalog *core.MapperMethodCatalog
+	Source         *natx.Source
+	Catalog        *core.MapperMethodCatalog
+	SlowThresholds *core.MapperSlowThresholds
 }
 
 type Client struct {
@@ -35,7 +36,7 @@ type clientState struct {
 // NewClient 业务作用：冻结实际MySQL来源与静态方法目录，禁止读写按名称回退到默认池或同名新代际。
 // 参数说明：
 // - ctx：独立启动context，不得携带事务或独占会话；只用于控制资格及日志元数据。
-// - config：宿主已准备的Source与方法目录，本client不接管来源或连接池的关闭责任。
+// - config：宿主已准备的Source、目录及可选原目录慢阈值，省略阈值使用1000毫秒；不接管来源或池的关闭责任。
 // 返回：固定来源client；无效对象、不支持的实际驱动或非独立context拒绝，不建立额外连接或安装全局状态。
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if ctx == nil || config.Source == nil || config.Catalog == nil {
@@ -61,12 +62,12 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
-	database, err := core.NewMapperDatabaseObserver(&catalog)
+	database, err := core.NewMapperDatabaseObserverWithSlowThresholds(&catalog, config.SlowThresholds)
 	if err != nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
-	streams, err := core.NewMapperStreamObserver(&catalog)
+	streams, err := core.NewMapperStreamObserverWithSlowThresholds(&catalog, config.SlowThresholds)
 	if err != nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid

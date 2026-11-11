@@ -36,12 +36,14 @@ type MapperDatabaseCompletion struct {
 }
 
 type MapperDatabaseSnapshot struct {
-	Method    MapperMethod
-	Open      uint64
-	Completed [MapperDatabaseOutcomeCount]uint64
-	Rows      uint64
-	Durations [3]MapperCallDuration
-	Saturated bool
+	Method                    MapperMethod
+	Open                      uint64
+	Completed                 [MapperDatabaseOutcomeCount]uint64
+	Rows                      uint64
+	Slow                      uint64
+	SlowThresholdMilliseconds uint64
+	Durations                 [3]MapperCallDuration
+	Saturated                 bool
 }
 
 type MapperDatabaseObserver struct {
@@ -54,26 +56,50 @@ type mapperDatabaseObserverState struct {
 }
 
 type mapperDatabaseCell struct {
-	mu        sync.Mutex
-	open      uint64
-	completed [MapperDatabaseOutcomeCount]uint64
-	rows      uint64
-	durations [3]MapperCallDuration
-	saturated bool
+	mu            sync.Mutex
+	open          uint64
+	completed     [MapperDatabaseOutcomeCount]uint64
+	rows          uint64
+	slow          uint64
+	slowThreshold uint64
+	stream        bool
+	durations     [3]MapperCallDuration
+	saturated     bool
 }
 
 // NewMapperDatabaseObserver 业务作用：按原静态方法目录预留数据库尝试单元，避免请求、SQL或错误正文产生动态标签。
 // 参数说明：
 // - catalog：已经冻结的方法目录，空目录合法，不按同名新目录或数字槽位回退。
-// 返回：独立观测域；不安装全局指标、不访问数据库、不启动后台工作。
+// 返回：采用1000毫秒慢执行基线的独立观测域；不安装全局指标、不访问数据库、不启动后台工作。
 func NewMapperDatabaseObserver(catalog *MapperMethodCatalog) (*MapperDatabaseObserver, error) {
 	if catalog == nil || catalog.state == nil {
 		return nil, ErrMapperObservationInvalid
 	}
-	return &MapperDatabaseObserver{state: &mapperDatabaseObserverState{
+	return NewMapperDatabaseObserverWithSlowThresholds(catalog, nil)
+}
+
+// NewMapperDatabaseObserverWithSlowThresholds 业务作用：按原目录冻结独立数据库观察与慢执行阈值，流慢计数由独立Active范围承担。
+// 参数说明：
+// - catalog：已冻结的原静态目录。
+// - thresholds：可选原目录阈值，nil使用1000毫秒默认，不接受同名新目录的策略。
+// 返回：独立观察域；不访问数据库或输出慢日志，身份不符整体拒绝。
+func NewMapperDatabaseObserverWithSlowThresholds(catalog *MapperMethodCatalog, thresholds *MapperSlowThresholds) (*MapperDatabaseObserver, error) {
+	if catalog == nil || catalog.state == nil {
+		return nil, ErrMapperObservationInvalid
+	}
+	values, err := mapperSlowValues(catalog, thresholds)
+	if err != nil {
+		return nil, err
+	}
+	state := &mapperDatabaseObserverState{
 		catalog: catalog.state,
 		cells:   make([]mapperDatabaseCell, len(catalog.state.methods)),
-	}}, nil
+	}
+	for i, value := range values {
+		state.cells[i].slowThreshold = value
+		state.cells[i].stream = catalog.state.methods[i].Operation == "stream"
+	}
+	return &MapperDatabaseObserver{state: state}, nil
 }
 
 // ObserveMapperDatabase 业务作用：围绕适配器受理的同步数据库尝试保留真实在途、固定分类、确认行数及耗时。
@@ -160,6 +186,11 @@ func finishMapperDatabase(cell *mapperDatabaseCell, outcome MapperDatabaseOutcom
 	defer cell.mu.Unlock()
 	cell.saturated = mapperCallAdd(&cell.completed[outcome-1], 1) || cell.saturated
 	cell.saturated = mapperCallAdd(&cell.rows, rows) || cell.saturated
+	// 流的数据库范围包含消费者占用，慢判定交给独立Active范围，避免把下游处理当作数据库等待。
+	if !cell.stream && cell.slowThreshold > 0 && elapsed >= cell.slowThreshold*uint64(time.Millisecond) {
+		cell.saturated = mapperCallAdd(&cell.slow, 1) || cell.saturated
+	}
+
 	duration := &cell.durations[status]
 	observeMapperCallDuration(duration, elapsed)
 	cell.saturated = cell.saturated || duration.Saturated
@@ -183,11 +214,13 @@ func (o *MapperDatabaseObserver) Snapshot() ([]MapperDatabaseSnapshot, error) {
 				catalog: state.catalog,
 				index:   i,
 			},
-			Open:      cell.open,
-			Completed: cell.completed,
-			Rows:      cell.rows,
-			Durations: cell.durations,
-			Saturated: cell.saturated,
+			Open:                      cell.open,
+			Completed:                 cell.completed,
+			Rows:                      cell.rows,
+			Slow:                      cell.slow,
+			SlowThresholdMilliseconds: cell.slowThreshold,
+			Durations:                 cell.durations,
+			Saturated:                 cell.saturated,
 		}
 		cell.mu.Unlock()
 	}

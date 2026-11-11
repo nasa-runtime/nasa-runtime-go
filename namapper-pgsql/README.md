@@ -373,6 +373,43 @@ mandatory 查询和所有命令须收到原 Source.Run 传播的 context；auto 
 外层仍可能回滚或提交未知，不自动重放语句或回调。普通错误仅显示固定阶段；ErrQueryFailed 和
 errors.Is/As 保留原原因，原原因可能含敏感材料，须显式处理及脱敏。
 
+## 慢执行阈值与计数
+
+ClientConfig.SlowThresholds可显式绑定原目录的冻结阈值；省略时统一1000毫秒。默认和每方法覆盖均为
+1至300000毫秒，达到阈值即命中，原始纳秒不截断为毫秒。以下catalog与orders须为该client实际使用的原对象：
+
+```go
+slowThresholds, err := namapper_core.NewMapperSlowThresholds(catalog, namapper_core.MapperSlowThresholdConfig{
+    DefaultMilliseconds: 1000,
+    Methods: []namapper_core.MapperSlowMethodThreshold{
+        {
+            Method:       "accounts.Reader.Find",
+            Milliseconds: 250,
+        },
+    },
+})
+if err != nil {
+    return err
+}
+client, err := namapper_pgsql.NewClient(startupCtx, namapper_pgsql.ClientConfig{
+    Source:         orders,
+    Catalog:        catalog,
+    SlowThresholds: slowThresholds,
+})
+if err != nil {
+    return err
+}
+```
+
+方法覆盖必须精确属于原目录，重复、未知或同名新目录策略拒绝。配置构造后不可按请求改变，公开
+阈值句柄重新赋值不改变已创建client的计数规则。SlowThresholdMilliseconds交付生效值，Slow为累计
+命中数，超量饱和；阈值只用于观测，不刷新预算、取消查询或自动重放。
+
+普通query与command在Database中按本条真实执行范围计慢；结果流只在Streams按Active计慢，
+排除同步消费者及其defer，避免下游处理抬高数据库慢计数。失败、取消或异常在真实终态仍可计慢，
+Source/args/consumer预检和普通取池失败均不产生慢尝试。当前没有自动慢日志级别、冷却、SQL输出、
+告警通知、应用YAML策略装配或指标协议出口。
+
 ## 观测与日志
 
 Client.Calls 返回固定目录逻辑快照。Run、One、Optional 共用方法身份；One 无行计 NotFound，
@@ -393,7 +430,7 @@ SQLState 只接受原驱动对应的 pq.Error 或 pgconn.PgError 名义类型，
 参数回调转换计 encode，命令结果元数据失败计 protocol，行数或影响量容量计 invalid_argument，硬关闭失败优先计 driver，协作取消计 cancelled，
 未知证据计 other。失败先保留原事务 rollback-only，或由普通连接停止后续 SQL，再访问宿主错误的
 Is、As、Unwrap；这些方法须自行收敛。
-当前不提供流指标、慢 SQL 政策或指标协议出口。
+当前不提供自动慢日志、告警通知、应用策略装配或指标协议出口。
 
 日志通过 nalog.For("namapper-pgsql")，绑定 INFO、成功 DEBUG、来源/参数/容量拒绝 WARN、执行/解码/
 关闭/异常 ERROR、协作取消 INFO、正常未命中 DEBUG。固定类别限频并保留恢复及抑制数，硬关闭失败

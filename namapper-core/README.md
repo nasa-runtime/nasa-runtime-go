@@ -395,6 +395,27 @@ Snapshot 按目录交付 MapperDatabaseSnapshot：Open、十六类 Completed、�
 占用时间，不等于服务器纯执行时间、网络发送次数、扫描总行数或外层事务提交证据。数据库适配器应在
 故障分类访问宿主错误方法前保留必要的事务保护，并自行管理连接等待与来源门禁。
 
+## 冻结慢执行阈值
+
+默认数据库与流观察使用1000毫秒阈值。NewMapperSlowThresholds接收原目录和
+MapperSlowThresholdConfig：DefaultMilliseconds为统一阈值，Methods按精确Method覆盖Milliseconds。
+默认及覆盖值都必须为1至300000毫秒，未知方法、重复覆盖或覆盖数量超过目录容量整体拒绝。
+DefaultMapperSlowThresholdConfig提供1000毫秒基线，配置对象在构造后改变不影响冻结值。
+
+阈值只绑定原Catalog，名称相同的新目录不能借用旧策略。Milliseconds按原MapperMethod读取值，
+IsSlow直接比较原始time.Duration与毫秒阈值，达到阈值即命中，不截断为整数毫秒；负时长拒绝。
+NewMapperDatabaseObserverWithSlowThresholds和NewMapperStreamObserverWithSlowThresholds接受可选冻结
+集合，nil使用默认，非nil零值或目录不符拒绝，已经生效的观察域不受公开策略句柄重新赋值影响。
+
+MapperDatabaseSnapshot和MapperStreamSnapshot都含Slow与SlowThresholdMilliseconds。普通查询与命令
+在数据库真实终态按完整客户端执行范围计慢，包括读取、映射、关闭和同步分类；失败、取消、异常
+仍可以命中慢阈值。流的Database范围还包含消费者，因此流的慢计数只发布到Streams，按Active排除
+同步消费者及其defer。构造、缓存路径、来源或参数拒绝、未取得普通池连接均没有真实尝试，不增加慢计数。
+累计Slow与同方法终态一起发布，溢出饱和，不改变原错误、预算或数据库结果。
+
+这些入口只冻结阈值并记录真实执行事实；当前未装配慢日志级别、冷却、SQL模板输出、告警通知、
+应用YAML继承策略或指标协议出口，阈值不充当超时和查询重放政策。
+
 ## 独立逐行执行观察
 
 NewMapperStreamObserver按原静态目录预留固定单元，ObserveMapperStream只接受同一原目录中Operation

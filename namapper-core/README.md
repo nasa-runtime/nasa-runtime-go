@@ -397,4 +397,4 @@ Snapshot 按目录交付 MapperDatabaseSnapshot：Open、十六类 Completed、�
 
 本包当前不提供动态模板解析、typed Mapper、缓存存取、流指标或 Prometheus/OTLP 出口。
 固定 MySQL 来源的强类型结果集查询与 DML 命令可使用 [namapper](../namapper/README.md)。
-固定 PostgreSQL 来源的强类型集合、单行、标量查询及 DML 命令可使用 [namapper-pgsql](../namapper-pgsql/README.md)。
+固定 PostgreSQL 来源的强类型集合、单行、标量查询、auto/mandatory/never 连接选择及 mandatory DML 命令可使用 [namapper-pgsql](../namapper-pgsql/README.md)。

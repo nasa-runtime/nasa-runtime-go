@@ -14,7 +14,7 @@ type ScalarQueryConfig struct {
 	Nodes  []core.SQLNode
 }
 
-// NewScalarQuery 业务作用：冻结单列PostgreSQL标量映射，复用原来源mandatory事务及实际扫描和关闭责任。
+// NewScalarQuery 业务作用：冻结单列PostgreSQL标量映射及事务模式，复用原来源、实际扫描和关闭责任。
 // 参数说明：
 // - ctx：不携带SQL作用域的独立启动context。
 // - client：已经绑定实际PostgreSQL来源及静态方法目录的client。

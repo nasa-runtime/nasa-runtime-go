@@ -1,8 +1,8 @@
 # namapper-pgsql
 
 固定命名来源的 PostgreSQL 强类型集合、必需单行、可选单行、单列标量查询及 INSERT、UPDATE、DELETE 命令。结构化节点生成
-`$1`、`$2` 等真实 prepared 参数；查询只加入原 Source 的活跃事务，跨来源及同名新代际在 SQL 前
-拒绝。行映射、宿主回调、Rows/Stmt 关闭及终态诊断完成前保留原事务责任。
+`$1`、`$2` 等真实 prepared 参数；查询按冻结模式加入原 Source 的活跃事务或借用原普通池，跨来源及同名新代际在 SQL 前
+拒绝。行映射、宿主回调、Rows/Stmt 关闭及终态诊断完成前保留原来源责任。
 
 导入 `nasa/namapper-pgsql`，包名 `namapper_pgsql`，配合 [natx](../natx/README.md) 和
 [namapper-core](../namapper-core/README.md)。本组件不创建或关闭池、不安装默认来源，没有后台查询任务。
@@ -26,14 +26,50 @@ NewQuery 冻结方法、节点渲染结果、参数数量、行数上限和同�
 | Driver | postgresql |
 | Datasource | 与原 Source.Identity().Name 精确相同 |
 | Operation | query |
-| TxMode | mandatory |
+| TxMode | mandatory、auto 或 never，构造后不能按请求改写 |
 | SQLTemplate | 与 RenderPostgres 的最终 SQL 完全相同 |
 | MaxRows | 集合上限为 1 至 MaxQueryRows，即 65536 |
 | Decode | 必填同步函数，通过 Row.Scan 映射当前行 |
 
 构造不准备远端语句、检查列存在或验证 SQL 只读性。SQL 必须受信，不得改变事务控制、来源或其它
 破坏原事务边界的状态；数据库外副作用不受本地回滚保护。query 声明本身不是权限证据。当前不提供
-代码生成、auto/never 执行、结果流、共享缓存、提交后失效或数据库通知。
+代码生成、结果流、共享缓存、提交后失效或数据库通知。
+
+## 事务模式与连接选择
+
+| TxMode | 执行边界 |
+| --- | --- |
+| mandatory | 必须携带原 Source 的活跃事务；缺少事务直接拒绝，不新建事务或取普通池 |
+| auto | 原同源事务中复用原连接；确实没有 SQL 作用域时才借用原 Source 的普通池，不隐式 BEGIN |
+| never | 取池前要求独立 context；任何本包事务、独占会话或普通借用标记均拒绝 |
+
+这些规则适用于 Run、One、Optional 和 NewScalarQuery。auto 的跨来源、同名新代际、默认事务、
+过期事务、独占会话及手工普通借用不能退化为池外查询。never 的事务拒绝先于普通取消预检，已经
+取消的子 context 也会使原事务保留 rollback-only；其它模式在原同源事务中的入口取消同样保留失败。
+资格检查计入原逻辑方法寿命，执行前拒绝不增加数据库尝试。
+
+普通池路径需要宿主显式开启 SourceConfig.MaxConnections，默认0停用：
+
+```go
+orders, err := natx.NewSource(startupCtx, natx.SourceConfig{
+    Name:            "orders",
+    DB:              configuredPool,
+    MaxTransactions: 32,
+    MaxConnections:  8,
+})
+if err != nil {
+    return err
+}
+```
+
+MaxConnections 限制独立取池、查询、实际 Rows/Stmt、连接收尾及日志责任，不与事务名额混用。
+容量满或停用时不回退默认池；已经在同源事务内的 auto 查询不消耗普通连接名额。来源、连接器和
+配置仍由宿主拥有，普通借用的完整边界见 [natx 普通池连接](../natx/CONNECTION.md)。
+
+普通查询成功后健康连接返池，执行、参数、映射或关闭失败保守退役。没有事务包围的语句可能已经
+自动提交，消费失败、取消或后续退役不能撤销其副作用；query 声明不证明 SQL 只读，也不提供写命令
+影响量门禁。SQL 不得遗留事务、会话锁、角色或其它会影响下一位借用者的状态。写命令仍仅支持
+mandatory，不能把 auto/never 当作有回滚保证的批量写入入口。
 
 ## 使用
 
@@ -104,11 +140,11 @@ if err != nil {
 ```
 
 节点区分文本、引用和绑定，不全局替换问号；JSONB 的 `?` 运算符仍是 SQL 文本。参数按位置提供，
-不插值 SQL，不支持命名参数。数量不符在同源嵌套作用域内拒绝，尚不 Prepare。只复制外层参数列表，
+不插值 SQL，不支持命名参数。数量不符在同源嵌套作用域内或普通取池前拒绝，尚不 Prepare。只复制外层参数列表，
 参数对象图在调用期间须稳定。
 
-宿主 driver.Valuer 在实际 Prepare 后、驱动取得事务执行借用锁之前同步求值一次，回调和 defer 真实
-结束后才执行 SQL。原 panic 或 Goexit 沿当前作用域退出，原事务仍可回滚。参数间接指针最多 32 层，
+宿主 driver.Valuer 在实际 Prepare 后、驱动取得执行借用锁之前同步求值一次，回调和 defer 真实
+结束后才执行 SQL。原 panic 或 Goexit 沿当前作用域退出；事务内仍可回滚，池外不能撤销已自动提交的副作用。参数间接指针最多 32 层，
 值接收者的空指针按 SQL NULL 处理；不递归执行返回值中的另一个 Valuer。不支持的值可用
 ErrArgumentValue 识别。整数、数组、NUMERIC、时间等编码最终遵守选定驱动和 SQL 类型的合同，
 不自动提供跨驱动类型映射；明确 NUMERIC 结果可映射到 uint64，整数不经浮点数中转。
@@ -119,8 +155,8 @@ Query.Run 返回最多 MaxRows 行的完整切片，空结果是有效空切片�
 映射或关闭失败不返回部分行。上限约束交付容量，不追加 LIMIT，不限制服务器工作量；业务须约束
 SQL 的代价、列值大小、权限和稳定顺序。
 
-Query.One 只映射首行，无行返回零值与 ErrNotFound，errors.Is 可识别；忽略该错误仍使原事务只能
-回滚。允许缺失时使用 `value, found, err := query.Optional(txCtx, args)`，无行为零值、false、nil。
+Query.One 只映射首行，无行返回零值与 ErrNotFound，errors.Is 可识别。事务内忽略该错误仍只能
+回滚；普通池外的空结果在真实关闭确认后作为业务未命中交付，不记为连接故障，健康连接可返池。允许缺失时使用 `value, found, err := query.Optional(txCtx, args)`，无行为零值、false、nil。
 两种入口都不验证唯一性，多行时由 SQL 返回顺序决定首行；关闭结果时驱动仍可能读取剩余响应，
 关闭期限由原 SQL 和连接器配置约束。
 
@@ -135,7 +171,7 @@ Optional 此时仍为 found=true；非可空 int64 接收 NULL 是转换失败�
 ## 写命令与影响量
 
 NewCommand 接收 CommandConfig，冻结 Method、Nodes 与正 MaxAffectedRows。目录的 Driver、Datasource、
-TxMode 和 SQLTemplate 遵守相同来源合同，Operation 只接受 insert、update、delete，最终 SQL 首词须
+SQLTemplate 遵守相同来源合同；TxMode 必须为 mandatory。Operation 只接受 insert、update、delete，最终 SQL 首词须
 与声明一致，大小写不敏感。当前不接受 WITH 前导命令或 execute/DDL，不审核受信 SQL 的完整语法。
 
 以下更新声明可与查询目录在启动时统一准备，orders 仍是原命名 Source：
@@ -227,11 +263,11 @@ ErrRowScanTarget 拒绝；自定义 Scanner 应直接传入实际接收者，可
 处理当前行，不得重入 SQL、控制事务或保留未完成的子工作。业务结果对象图不深复制，Scanner 须按
 自身寿命复制需要保留的数据；行列上限不约束单列、驱动解析或宿主对象图的内存。
 
-查询与命令须收到原 Source.Run 传播的 context。缺少事务、其它来源、同名新代际、默认事务或独占 Session
-都不回退到另一池或创建新事务。同源嵌套在诊断前保留失败及 rollback-only，忽略参数、驱动、容量、
+mandatory 查询和所有命令须收到原 Source.Run 传播的 context；auto 在同源事务中也遵守此要求。
+其它来源、同名新代际、默认事务、过期事务、独占 Session 或手工普通借用都不能回退另一池或创建新事务。同源嵌套在诊断前保留失败及 rollback-only，忽略参数、驱动、容量、
 映射、必需未命中或关闭失败，也不能提交此前的部分写入。
 
-实际 Rows/Stmt.Close、已进入扫描和终态日志均属原事务责任。Source.Close 超时保留未退出工作，
+实际 Rows/Stmt.Close、已进入扫描和终态日志均属原事务或普通借用责任。Source.Close 超时保留未退出工作，
 可继续等待；宿主先关闭业务入口，等 Source 排干后再关池。方法成功只表示本条查询及收尾完成，
 外层仍可能回滚或提交未知，不自动重放语句或回调。普通错误仅显示固定阶段；ErrQueryFailed 和
 errors.Is/As 保留原原因，原原因可能含敏感材料，须显式处理及脱敏。
@@ -242,18 +278,20 @@ Client.Calls 返回固定目录逻辑快照。Run、One、Optional 共用方法�
 Optional 合法空结果计 OK。逻辑 Database 路径不证明服务器已执行 SQL，也不证明外层已提交。
 
 Client.Database 独立观察实际尝试：Open、十六类 Completed、完整成功 Rows、三类 Durations、固定
-延迟桶和 Saturated。事务缺失、来源或参数数量拒绝不增加尝试，实际 Prepare 失败计一次，因此次数
+延迟桶和 Saturated。mandatory 事务缺失、来源或参数数量拒绝不增加尝试，普通池的取池失败也不增加；实际 Prepare 失败计一次，因此次数
 不等于服务器执行次数；宿主直接调用 DB/Conn、外层 BEGIN/COMMIT 不计入本 Mapper。
 
 Open 保持到实际 Rows/Stmt、宿主 Scanner/defer 和同步分类完成，超时不清零。数据库完成先于终态
-日志，日志仍持有事务及逻辑调用责任。耗时包含本条客户端占用和宿主处理，不含外层取池和 Begin，
+日志，日志仍持有事务或普通借用及逻辑调用责任。连接返池及物理退役另由原 Source 持有，数据库尝试
+完成不证明这段来源责任已经退出。耗时包含本条客户端占用和宿主处理，不含外层取池和 Begin，
 不表示服务器纯执行时间。Rows 只累计完整成功集合、首行或命令影响量，失败及必需未命中不累计，不表示扫描量
 或提交量。累计饱和标记明确，不环绕；各方法快照内部自洽，跨方法及逻辑/数据库不提供整体原子视图。
 
 SQLState 只接受原驱动对应的 pq.Error 或 pgconn.PgError 名义类型，不解析正文。23505、23503、23502、
 23514 计 constraint，其它结构化服务端错误计 database；本地列约束计 schema，宿主映射计 decode，
 参数回调转换计 encode，命令结果元数据失败计 protocol，行数或影响量容量计 invalid_argument，硬关闭失败优先计 driver，协作取消计 cancelled，
-未知证据计 other。失败先保留 rollback-only，再访问宿主错误的 Is、As、Unwrap；这些方法须自行收敛。
+未知证据计 other。失败先保留原事务 rollback-only，或由普通连接停止后续 SQL，再访问宿主错误的
+Is、As、Unwrap；这些方法须自行收敛。
 当前不提供流指标、慢 SQL 政策或指标协议出口。
 
 日志通过 nalog.For("namapper-pgsql")，绑定 INFO、成功 DEBUG、来源/参数/容量拒绝 WARN、执行/解码/

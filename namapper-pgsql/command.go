@@ -118,6 +118,7 @@ func (c *Command) Run(ctx context.Context, args []any) (CommandResult, error) {
 		method: state.method,
 		binds:  state.binds,
 		kind:   "command",
+		mode:   "mandatory",
 		driver: state.client.identity.Driver,
 		rows: func(result CommandResult) uint64 {
 			return result.RowsAffected

@@ -1,6 +1,6 @@
 # namapper-core
 
-分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、有界缓存身份、强类型 codec、静态方法目录、逻辑调用观测与固定慢日志许可策略。分页保留正 limit、非负 offset 及
+分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、有界缓存身份、强类型 codec、静态方法目录、逻辑调用观测与固定慢执行及错误日志许可策略。分页保留正 limit、非负 offset 及
 int64 范围；批次借用原切片，不改变事务边界；PostgreSQL 渲染按绑定节点分配序号，MySQL 渲染
 独立问号参数；排序只从已冻结目录选择字段与有限方向。
 
@@ -469,6 +469,35 @@ Snapshot提供Slow、Allowed、Suppressed、PendingSuppressed及Saturated，累�
 本入口不裁执行错误和通知的优先级，不写日志、不访问SQL、不创建后台状态，
 MySQL与PostgreSQL适配器默认安装该策略，也可显式提供原目录政策；应用可用napp的
 [慢日志配置投影](../napp/README.md#mapper慢日志配置投影)从同一快照完成全局、数据源和方法继承后显式绑定。
+
+## 固定执行错误日志许可策略
+
+NewMapperErrorLogPolicy(catalog, config)绑定原静态目录；
+NewMapperErrorLogPolicyWithMethods(catalog, config, methods)接收MapperErrorMethodLogConfig完整覆盖表。
+默认和每方法Config都须完整合法，目录外、重复或超过原方法数的覆盖整体拒绝。
+ValidateCatalog只接受原目录权限；同名新目录和公开句柄重赋不能改变已捕获的政策。
+
+DefaultMapperErrorLogConfig默认启用、ERROR、冷却0、不带SQL、允许结构化数据库代码，
+MaxSQLCharacters默认2048。Level只允许WARN或ERROR，冷却上限86400000毫秒，
+SQL字符预算128至16384；停用仍校验所有字段。
+
+Decide(method, outcome, databaseCode)只接收固定数据库分类和显式结构化代码，不接收error对象。
+正常、未命中、取消及panic不属于ExecutionError。启用的执行错误使Selected为true；
+即使冷却令Emit为false，调用方也应保留错误事件优先级，不再为同次失败申请慢日志许可。
+错误政策停用时Selected为false，调用方可继续裁决慢执行。来源或参数入口拒绝不是数据库实际尝试，
+不能仅为输出错误日志调用本入口。
+
+每方法的16个封闭结果单元独立冷却，最多原方法数乘16，不按错误文本、代码或请求扩展。
+零冷却每次允许；正冷却到点允许，下一许可带出此前Suppressed数，没有定时补发或后台队列。
+许可在交付前提交，输出过滤、堵塞或失败均不退还窗口；Allowed和Sequence只表示许可事实。
+Snapshot按原方法及固定分类排列，Errors在停用时仍累计执行错误命中，
+Allowed、Suppressed、PendingSuppressed均饱和不回绕；单元自洽而非全局原子快照。
+
+只有Emit为true时才交付SQL和数据库代码。SQL必须显式IncludeSQL，来自原目录模板，
+按Unicode字符截断并替换控制字符，不包含绑定参数。数据库代码须显式结构化证据，
+仅允许最多32字节ASCII字母、数字和下划线，其它内容直接省略；IncludeDatabaseCode为false时省略。
+调用方必须在保护数据库失败状态后取得这些事实，不应调用任意错误对象的方法取得正文或代码。
+本策略不执行日志、数据库、通知或配置装配；数据库适配器的错误事件仍由其自身控制域处理。
 
 ## 独立逐行执行观察
 

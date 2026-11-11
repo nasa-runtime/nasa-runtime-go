@@ -49,7 +49,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [namigrate-core](namigrate-core/README.md) | `nasa/namigrate-core` | 有界迁移元数据、不可变历史差异、dirty与checksum门禁、冻结运行模式与锁预算；不执行数据库迁移 |
 | [namapper-core](namapper-core/README.md) | `nasa/namapper-core` | 受检分页、同步借用批次、结构化PostgreSQL/MySQL占位符、按方言隔离的trim/where/set、白名单排序、有界缓存身份、显式强类型/有界JSON codec、静态目录、逻辑调用与数据库尝试观测；不拥有数据库或事务 |
 | [namapper](namapper/README.md) | `nasa/namapper` | 固定MySQL来源的强类型集合/单行/标量查询、同步逐行结果流、auto/mandatory/never查询连接选择、mandatory写命令、受控Scan、无符号结果与真实数据库尝试观测；不创建池或隐式事务 |
-| [namapper-pgsql](namapper-pgsql/README.md) | `nasa/namapper-pgsql` | 固定PostgreSQL来源的强类型集合/单行/标量查询及DML命令、pq/pgx驱动、auto/mandatory/never查询连接选择、mandatory写命令、真实prepared绑定、受控Scan、影响量门禁与数据库尝试观测；不创建池或自动事务 |
+| [namapper-pgsql](namapper-pgsql/README.md) | `nasa/namapper-pgsql` | 固定PostgreSQL来源的强类型集合/单行/标量查询、同步逐行结果流及DML命令、pq/pgx驱动、auto/mandatory/never查询连接选择、mandatory写命令、真实prepared绑定、受控Scan、影响量门禁与数据库尝试观测；不创建池或自动事务 |
 | [namigrate](namigrate/README.md) | `nasa/namigrate` | 固定原生MySQL同会话迁移门禁、冻结SQLx脚本、显式Apply与dirty保护、提交未知及确认下界、有界历史与真实关闭 |
 | [namigrate-pgsql](namigrate-pgsql/README.md) | `nasa/namigrate-pgsql` | 固定原生PostgreSQL会话锁迁移门禁、精确schema与事务Apply、非事务三态完成证据与单次阶段预算、确认下界及未知事实、有界历史与真实关闭 |
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL/PostgreSQL同事务幂等、Redis有界TTL响应重放 |

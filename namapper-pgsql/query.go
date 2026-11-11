@@ -53,17 +53,18 @@ type queryFailure struct {
 // - config：精确方法名、静态节点、1至MaxQueryRows行上限与必填同步解码器；闭包状态由宿主负责。
 // 返回：不可变查询；方法领域、数据源、事务模式或模板与最终渲染不匹配时拒绝，不准备或执行远端SQL。
 func NewQuery[T any](ctx context.Context, client *Client, config QueryConfig[T]) (*Query[T], error) {
-	return newQuery(ctx, client, config, false)
+	return newQuery(ctx, client, config, false, "query")
 }
 
-// newQuery 业务作用：统一冻结集合与标量的实际来源、静态SQL和列形状，不在声明安装后另改映射策略。
+// newQuery 业务作用：统一冻结集合、标量与逐行消费的实际来源、静态SQL和列形状，不在声明安装后另改映射策略。
 // 参数说明：
 // - ctx：独立启动context，不允许SQL作用域。
 // - client：已经绑定原来源及目录的client。
 // - config：受信方法、结构化节点、正行数上限与同步解码器。
 // - scalar：是否在实际Next及解码前强制结果只有一列。
+// - operation：本包固定的query或stream，避免把不同声明的身份混用。
 // 返回：完整冻结的查询；资格、模板或容量失败时拒绝，不执行远端SQL。
-func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T], scalar bool) (*Query[T], error) {
+func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T], scalar bool, operation string) (*Query[T], error) {
 	if ctx == nil || client == nil || client.state == nil || config.MaxRows < 1 || config.MaxRows > MaxQueryRows || config.Decode == nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
@@ -79,7 +80,11 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 		return nil, ErrMethodMismatch
 	}
 	description, err := method.Description()
-	if err != nil || description.Driver != "postgresql" || description.Datasource != state.identity.Name || description.Operation != "query" {
+	if err != nil || description.Driver != "postgresql" || description.Datasource != state.identity.Name || description.Operation != operation {
+		observePreparation(ctx, false)
+		return nil, ErrMethodMismatch
+	}
+	if operation == "stream" && description.TxMode != "auto" {
 		observePreparation(ctx, false)
 		return nil, ErrMethodMismatch
 	}
@@ -114,7 +119,7 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 		decode:  config.Decode,
 	}}
 	observePreparation(ctx, true)
-	queryLogger.InfoContext(ctx, "PostgreSQL Mapper query bound", "operation", "query_bound", "source_generation", state.identity.Generation, "method_slot", slot, "max_rows", config.MaxRows)
+	queryLogger.InfoContext(ctx, "PostgreSQL Mapper "+operation+" bound", "operation", operation+"_bound", "source_generation", state.identity.Generation, "method_slot", slot, "max_rows", config.MaxRows)
 	return query, nil
 }
 
@@ -177,48 +182,9 @@ func (s *queryState[T]) execute(ctx context.Context, conn natx.DBTX, args []any,
 // - first：是否只映射首行，其余响应仍由实际Rows.Close收尾。
 // 返回：完整首行或有界集合；读取、解码或关闭失败不交付部分结果，原异常继续沿当前作用域退出。
 func (s *queryState[T]) collect(ctx context.Context, conn natx.DBTX, args []any, category *int, first bool) (values []T, err error) {
-	*category = 2
-	statement, cause := conn.PrepareContext(ctx, s.sql)
-	if cause != nil {
-		return nil, queryFailure{
-			stage: "prepare",
-			cause: cause,
-		}
-	}
-	defer func() {
-		if cause := statement.Close(); cause != nil {
-			*category = 5
-			err = errors.Join(err, queryFailure{
-				stage: "statement_close",
-				cause: cause,
-			})
-		}
-	}()
-	// 参数回调先于标准库事务借用锁执行，使panic或Goexit仍能完成原事务回滚。
-	if cause := resolveArguments(args); cause != nil {
-		*category = 1
-		return nil, queryFailure{
-			stage: "argument_value",
-			cause: cause,
-		}
-	}
-	rows, cause := statement.QueryContext(ctx, args...)
-	if cause != nil {
-		return nil, queryFailure{
-			stage: "query",
-			cause: cause,
-		}
-	}
-	defer func() {
-		if cause := rows.Close(); cause != nil {
-			*category = 5
-			err = errors.Join(err, queryFailure{
-				stage: "rows_close",
-				cause: cause,
-			})
-		}
-	}()
-	return s.collectRows(rows, category, first)
+	return readPrepared(ctx, conn, s.sql, args, category, func(rows queryRows) ([]T, error) {
+		return s.collectRows(rows, category, first)
+	})
 }
 
 // collectRows 业务作用：统一原事务与受管普通连接的列门禁、逐行解码和完整集合裁决，不掌握底层关闭权。

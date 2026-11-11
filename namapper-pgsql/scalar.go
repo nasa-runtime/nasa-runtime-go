@@ -26,7 +26,7 @@ func NewScalarQuery[T any](ctx context.Context, client *Client, config ScalarQue
 		Nodes:   config.Nodes,
 		MaxRows: 1,
 		Decode:  decodeScalar[T],
-	}, true)
+	}, true, "query")
 }
 
 // decodeScalar 业务作用：通过受控Row把唯一列映射为实际Go值，使NULL及宿主Scanner仍受同一行门禁约束。

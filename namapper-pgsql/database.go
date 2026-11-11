@@ -25,7 +25,7 @@ type postgresSQLState interface {
 // databaseCompletion 业务作用：在原事务失败已保留后记录PostgreSQL读写的固定阶段，不把错误正文或SQL变成指标标签。
 // 参数说明：
 // - driverDescription：启动时冻结的实际pq或pgx驱动描述，不来自请求。
-// - kind：本包固定的query或command，不从请求推断。
+// - kind：本包固定的query、stream或command，不从请求推断。
 // - err：执行及实际关闭退出后的原原因，分类不使用正文。
 // - category：原执行保留的固定阶段，硬关闭失败优先于协作取消。
 // - rows：完整成功结果行数或影响量，不表示服务器扫描量或已经提交。

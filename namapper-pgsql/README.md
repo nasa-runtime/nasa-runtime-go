@@ -1,6 +1,6 @@
 # namapper-pgsql
 
-固定命名来源的 PostgreSQL 强类型集合、必需单行、可选单行、单列标量查询及 INSERT、UPDATE、DELETE 命令。结构化节点生成
+固定命名来源的 PostgreSQL 强类型集合、必需单行、可选单行、单列标量、同步逐行查询及 INSERT、UPDATE、DELETE 命令。结构化节点生成
 `$1`、`$2` 等真实 prepared 参数；查询按冻结模式加入原 Source 的活跃事务或借用原普通池，跨来源及同名新代际在 SQL 前
 拒绝。行映射、宿主回调、Rows/Stmt 关闭及终态诊断完成前保留原来源责任。
 
@@ -33,7 +33,7 @@ NewQuery 冻结方法、节点渲染结果、参数数量、行数上限和同�
 
 构造不准备远端语句、检查列存在或验证 SQL 只读性。SQL 必须受信，不得改变事务控制、来源或其它
 破坏原事务边界的状态；数据库外副作用不受本地回滚保护。query 声明本身不是权限证据。当前不提供
-代码生成、结果流、共享缓存、提交后失效或数据库通知。
+代码生成、拥有型游标、共享缓存、提交后失效或数据库通知。
 
 ## 事务模式与连接选择
 
@@ -168,6 +168,86 @@ One 取必需首值，Optional 取可选首值；Run 至多收集一行，第二
 SQL NULL 与无行分别处理：T 为 *int64 时 NULL 是成功的 nil 值，为 sql.Null[int64] 时是 Valid=false，
 Optional 此时仍为 found=true；非可空 int64 接收 NULL 是转换失败。[]byte 结果独立复制。
 
+## 同步逐行结果流
+
+NewStreamQuery[T] 接收 StreamQueryConfig[T]，字段与 QueryConfig 相同：Method、Nodes、MaxRows、Decode。
+目录 Operation 必须为 stream、TxMode 必须为 auto，其余驱动、来源、静态模板和行列映射合同不变。
+方法在原同源事务中复用原连接，确实无 SQL 作用域时借原普通池，池外须开启 Source.MaxConnections；
+跨来源、同名新代际、默认事务、过期事务、独占会话或手工普通借用不能退回另一池。
+
+流按行调用同步消费者，不收集完整切片。以下 nodes、preparedSQL、Account 和 orders 沿用前述准备，
+startupCtx 为独立启动 context：
+
+```go
+flowCatalog, err := namapper_core.NewMapperMethodCatalog([]namapper_core.MapperMethodConfig{
+    {
+        Method:      "accounts.Reader.Flow",
+        Mapper:      "accounts.Reader",
+        Driver:      "mysql",
+        Datasource:  "orders",
+        Operation:   "stream",
+        TxMode:      "auto",
+        SQLTemplate: preparedSQL,
+    },
+})
+if err != nil {
+    return err
+}
+flowClient, err := namapper_pgsql.NewClient(startupCtx, namapper_pgsql.ClientConfig{
+    Source:  orders,
+    Catalog: flowCatalog,
+})
+if err != nil {
+    return err
+}
+flow, err := namapper_pgsql.NewStreamQuery(startupCtx, flowClient, namapper_pgsql.StreamQueryConfig[Account]{
+    Method:  "accounts.Reader.Flow",
+    Nodes:   nodes,
+    MaxRows: 1000,
+    Decode: func(row namapper_pgsql.Row) (Account, error) {
+        var account Account
+        err := row.Scan(&account.ID, &account.Amount)
+        return account, err
+    },
+})
+if err != nil {
+    return err
+}
+result, err := flow.Run(ctx, []any{id}, func(account Account) (bool, error) {
+    // 同步完成当前行的消费；需要提前停止时返回false。
+    return true, nil
+})
+if err != nil {
+    return err
+}
+_ = result
+```
+
+消费者返回 true 继续、false 主动停止，错误立即停止并可通过 errors.Is/As 识别原原因。
+StreamResult.Rows 表示已经进入消费者的完整行数，包括消费者返回错误的那一行；Exhausted 只表示
+真实读取到无错误 EOF，空流成功为0和true。主动停止成功为已交付数和false，不把正常停止当作驱动故障，
+实际关闭确认后健康池连接可复用。失败也保留此前交付数，不能据此忽略错误或撤销已经产生的外部效果；
+EOF 事实本身不证明后续 Rows/Stmt 关闭成功或外层已提交。
+
+MaxRows 为1至65536的本次交付总预算，超限的下一行不进入解码器或消费者，返回 ErrRowCapacity；
+它不限制服务器工作量、驱动缓冲、单列或宿主对象图。消费者自行保存全部行仍会占用相应内存。
+构造和零值 Run 不取得连接，调用 Run 后才实际准备和读取，不返回需要自行 Close 的拥有型游标，
+不依赖 finalizer 或后台清理。
+
+Decode、Scanner、消费者及其 defer 都在同一同步责任内。解码后再次核对取消，已经失效的预算不再
+进入下一个消费步骤；正在运行的消费者不能被观察期限抢占，必须自行收敛且等待派生工作。消费者
+不得重入 SQL、控制事务或把 Row/连接泄漏到未等待的任务。主动停止仍等待驱动实际关闭剩余响应，
+不能把消费者停止当作服务器已经停止执行。
+
+空消费者或参数数量不符在 SQL 前拒绝；事务内先保留 rollback-only。消费、映射、容量、读取或关闭
+失败被忽略后，原事务也不能提交此前写入。池外已自动提交的数据库效果和消费者的外部效果不受
+本地回滚保护。ErrStreamFailed 为稳定流失败类别，默认摘要不包含原始 SQL、值或错误正文。
+
+流共用 Client.Calls 和 Client.Database 的静态方法身份。成功 EOF 或主动停止且关闭确认后，数据库
+Rows 累加本次交付数；失败时数据库 Rows 记0，StreamResult 仍保留此前交付事实。数据库 Open 包含
+消费者、Scanner/defer、Rows/Stmt 关闭和同步分类，终态 stream 日志仍保留原 Source 与逻辑调用。
+这里的耗时包含消费者处理；当前没有独立首行、活跃取行、消费者间隔或未消费游标丢弃指标。
+
 ## 写命令与影响量
 
 NewCommand 接收 CommandConfig，冻结 Method、Nodes 与正 MaxAffectedRows。目录的 Driver、Datasource、
@@ -284,7 +364,7 @@ Client.Database 独立观察实际尝试：Open、十六类 Completed、完整�
 Open 保持到实际 Rows/Stmt、宿主 Scanner/defer 和同步分类完成，超时不清零。数据库完成先于终态
 日志，日志仍持有事务或普通借用及逻辑调用责任。连接返池及物理退役另由原 Source 持有，数据库尝试
 完成不证明这段来源责任已经退出。耗时包含本条客户端占用和宿主处理，不含外层取池和 Begin，
-不表示服务器纯执行时间。Rows 只累计完整成功集合、首行或命令影响量，失败及必需未命中不累计，不表示扫描量
+结果流还包含同步消费者处理，不表示服务器纯执行时间。Rows 累计完整成功集合、首行、关闭已确认的成功流交付数或命令影响量，失败及必需未命中不累计，不表示扫描量
 或提交量。累计饱和标记明确，不环绕；各方法快照内部自洽，跨方法及逻辑/数据库不提供整体原子视图。
 
 SQLState 只接受原驱动对应的 pq.Error 或 pgconn.PgError 名义类型，不解析正文。23505、23503、23502、

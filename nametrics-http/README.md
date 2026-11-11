@@ -4,6 +4,7 @@
 已受理请求的并发额度覆盖真实读者、编码、ResponseWriter写入、defer和终态日志，
 取消或超时不会把仍在执行的工作当作已经退出。可选Bearer验证在申请采集额度前生效，
 凭据材料不进入默认格式化、日志或响应。
+StopAdmission 撤销新请求的采集资格，Wait 和 Drain 观察停止前请求与生命周期日志的实际排干。
 
 处理器借用[nametrics-core](../nametrics-core/README.md)的固定Reader。
 它不监听端口、安装全局路由、关闭读者或接管HTTP服务器生命周期。
@@ -52,7 +53,7 @@ AccessToken为nil时保留宿主外部访问策略；非nil零值拒绝构造，
 公开凭据句柄清空、重新赋值或配置改动不会取消已有处理器的验证要求。
 变更凭据时由宿主构造并切换新处理器。
 
-GET/HEAD方法门禁之后、申请采集额度之前核验Authorization。
+处理器开放时，在GET/HEAD方法门禁之后、申请采集额度之前核验Authorization。
 只接受一个大小写无关的头键且仅一个值；重复键、重复值、错误前缀或超长正文均拒绝。
 前缀严格为Bearer加一个空格，正文不做trim；长度与固定32字节摘要均匹配才通过，
 摘要比较使用恒定时间函数。这里不声明整个HTTP处理的耗时恒定。
@@ -72,24 +73,58 @@ Cache-Control为no-store。其它方法返回405和Allow: GET, HEAD，不调用�
 读者通过派生context接收读取和编码期限；不创建额外后台读取或超时后提前返回的工作。
 ReadTimeout不强制打断忽略预算的读者，也不为ResponseWriter安装写期限。
 宿主使用HTTP服务器的连接和写入预算约束网络等待；取消后仍阻塞的正文或defer继续占用实际额度。
-方法拒绝及忙时503短响应由宿主服务器约束网络写入，不计入已受理采集额度。
+方法、凭据拒绝及忙时503短响应由宿主服务器约束网络写入，不计入已受理采集额度。
 
 完整正文取得后才发布200；部分写入、短写或写错误发生后不追加第二个错误响应。
 完整本地Write返回不代表客户端已收到字节，宿主服务器后续缓冲刷新也不属于处理器额度。
 panic与Goexit保留原栈，真实defer和异常终态日志完成后才解除已取得的额度。
 编码和数据读取只使用原固定目录及标签域，不能由请求建立新指标。
 
+## 停止与排干
+
+StopAdmission 不可逆关闭本实例的新请求采集入口，仅操作短内存门禁并登记唯一停止观察任务，
+不等待来源、响应或同步日志。停止之后进入的所有方法都返回503，HEAD不写正文，不再调用读者。
+它不取消停止之前已进入的请求；这些请求继续沿原认证、容量和预算规则处理。
+重复停止不会建立新任务，也不会把原请求期限延长。
+
+Wait(ctx) 观察停止前已进入的全部请求，不仅是取得采集额度的请求。
+此前的401、405、忙拒绝等响应也保留责任，直到其真实写入、defer和终态日志结束。
+Wait 还等待唯一停止观察任务及其日志真实返回；context只约束本次观察，超时后可再次Wait。
+已真实排干时，完成事实优先于调用者已经取消的context。未停止返回ErrNotStopped，
+nil观察预算或零值处理器返回ErrInvalid。Drain(ctx)先停止再Wait，固定同一原实例状态。
+
+```go
+// 将这两个动作分别接入宿主消费者组件的停止和排干阶段。
+handler.StopAdmission()
+if err := handler.Wait(ctx); err != nil {
+    return err
+}
+```
+
+停止与实际请求结束各记录一次INFO。观察期限超时独立计数，实际排干阶段汇总一次WARN，
+等待调用不执行日志I/O。停止日志异常不跳过请求排干，其正文和defer也必须实际结束；
+日志panic或Goexit隔离为ErrLifecycleObservation，Wait保留此错误，Drained仍报告实际责任是否全部退出。
+最多一个停止观察任务和一个同步日志执行责任同时存在，不启动数据读取后台循环。
+
+PendingRequests记录停止前进入并尚未退出的处理责任，InFlight仍只记录采集额度，二者含义不同。
+停止后新请求的503写入不加入已经封口的排干集合，由宿主路由、监听器和连接关闭负责；
+Wait不承诺未来无人再调用ServeHTTP，也不替代HTTP服务器自己的停机。
+宿主先撤销路由或监听准入、停止并排干处理器，再关闭来源依赖；本包始终不关闭借用读者。
+
 ## 观测
 
 所有日志借用nalog.For("nametrics-http")，不初始化或关闭全局日志。
-准备完成与恢复INFO，容量、方法、凭据及超时WARN，采集、编码、写入和异常ERROR，
+准备完成、停止、实际排干与恢复INFO，容量、方法、凭据、停止拒绝及超时WARN，采集、编码、写入和异常ERROR，
 正常客户端取消DEBUG，成功本地写入DEBUG。
 固定故障来源限频，恢复携带抑制数；日志不带原错误、URI、SQL、标签或凭据。
 原context有非unnamed任务标识时保留任务关联，没有标识时不添加空任务列。
 
-Handler.Snapshot交付ID、Authentication、MaxConcurrent、实际InFlight，以及饱和累计的阶段计数：
+Handler.Snapshot交付ID、Authentication、MaxConcurrent、实际InFlight、StopRequested、PendingRequests、Drained，
+以及饱和累计的阶段计数：
 Accepted、Rejected、Unauthorized、ResponsesWritten、BytesWritten、CollectionsFailed、EncodingsFailed、
-WritesFailed、Canceled和Abnormal。ID只标识进程内实例，阶段计数可以重叠，不承诺整体同一时刻。
+WritesFailed、Canceled、Abnormal、StoppedRejections和ObserverTimeouts。
+StoppedRejections也计入Rejected；ObserverTimeouts只记录等待阶段的标准期限错误。
+ID只标识进程内实例，阶段计数可以重叠，不承诺整体同一时刻。
 ResponsesWritten记录完整本地200处理，BytesWritten只累计完整GET正文，HEAD不增加正文字节。
 一个来源失败后又发生错误响应写失败，会分别增加对应阶段事实。
 零值处理器返回503，零值统计查询返回ErrInvalid。

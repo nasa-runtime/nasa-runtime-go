@@ -41,6 +41,7 @@ type handlerState struct {
 	textLimits     metrics.PrometheusLimits
 	counts         handlerCounters
 	faults         handlerFaults
+	lifetime       handlerLifetime
 }
 
 // DefaultConfig 业务作用：为宿主显式挂载的指标处理器预设有限采集、文本和实际响应并发预算。
@@ -107,6 +108,10 @@ func NewHandler(config Config) (*Handler, error) {
 		readTimeout:    config.ReadTimeout,
 		snapshotLimits: config.SnapshotLimits,
 		textLimits:     config.TextLimits,
+		lifetime: handlerLifetime{
+			idle: make(chan struct{}),
+			done: make(chan struct{}),
+		},
 	}
 	normal = true
 	observePreparation(true, false)
@@ -133,7 +138,7 @@ func nextHandlerID() (uint64, error) {
 // 参数说明：
 // - writer：宿主管理的同步响应写入者及网络写期限。
 // - request：GET或HEAD请求，原context中的任务标识继续用于日志与读者预算。
-// 返回：授权后GET交付文本、HEAD交付同正文长度的头；凭据不符401，其它拒绝或失败使用固定响应，取消不提前释放实际责任。
+// 返回：开放时授权GET交付文本、HEAD交付同正文长度的头；凭据不符401，停止后新请求503，取消不提前释放实际责任。
 func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if h == nil || h.state == nil || request == nil {
 		observePreparation(false, false)
@@ -143,8 +148,13 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	state := h.state
 	parent := request.Context()
 	head := request.Method == http.MethodHead
+	tracked, stopped := state.enterRequest()
 	normal, admitted := false, false
 	defer func() {
+		if tracked {
+			// 生命周期计费还覆盖未通过方法、认证或采集容量门禁的既有响应及其终态日志。
+			defer state.leaveRequest()
+		}
 		if admitted {
 			// 即使终态日志异常退出也保留解除责任的defer；日志真实返回前不开放下一份采集容量。
 			defer func() {
@@ -156,6 +166,21 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			state.observe(parent, faultAbnormal)
 		}
 	}()
+	if !tracked {
+		state.counts.rejected.add(1)
+		category := faultCapacity
+		if stopped {
+			state.counts.stoppedRejections.add(1)
+			category = faultStopped
+		}
+		state.observe(parent, category)
+		if !writeFailure(writer, http.StatusServiceUnavailable, head) {
+			state.counts.writesFailed.add(1)
+			state.observe(parent, faultWrite)
+		}
+		normal = true
+		return
+	}
 	if request.Method != http.MethodGet && !head {
 		state.counts.rejected.add(1)
 		state.observe(parent, faultMethod)

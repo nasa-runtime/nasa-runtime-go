@@ -16,6 +16,7 @@ const (
 	faultTimeout
 	faultAbnormal
 	faultAuthorization
+	faultStopped
 	faultCount
 )
 
@@ -55,7 +56,7 @@ func observePreparation(success, sourceFailure bool) {
 // 参数说明：
 // - ctx：原请求任务日志元数据。
 // - category：本包固定故障枚举。
-// 返回：容量、方法、凭据或超时WARN，其它失败ERROR；门禁锁在日志I/O前解除。
+// 返回：容量、方法、凭据、停止拒绝或超时WARN，其它失败ERROR；门禁锁在日志I/O前解除。
 func (s *handlerState) observe(ctx context.Context, category int) {
 	event := s.faults[category].Failure()
 	if !event.Emit {
@@ -71,8 +72,9 @@ func (s *handlerState) observe(ctx context.Context, category int) {
 		"timeout",
 		"abnormal",
 		"authorization",
+		"stopped",
 	}
-	if category == faultBusy || category == faultMethod || category == faultCapacity || category == faultTimeout || category == faultAuthorization {
+	if category == faultBusy || category == faultMethod || category == faultCapacity || category == faultTimeout || category == faultAuthorization || category == faultStopped {
 		httpLogger.WarnContext(ctx, "Metrics HTTP stage rejected", "operation", "http_rejected", "owner_id", s.id, "reason", reasons[category], "suppressed", event.Suppressed)
 	} else {
 		httpLogger.ErrorContext(ctx, "Metrics HTTP stage failed", "operation", "http_failed", "owner_id", s.id, "reason", reasons[category], "suppressed", event.Suppressed)
@@ -82,9 +84,13 @@ func (s *handlerState) observe(ctx context.Context, category int) {
 // recover 业务作用：成功完整写入后记录固定故障来源恢复，不把来源快照成功误写成网络交付确认。
 // 参数说明：
 // - ctx：原请求任务日志元数据。
-// 返回：各门禁恢复INFO；不持容量或来源控制锁执行日志I/O。
+// 返回：可恢复门禁的恢复INFO；永久停止不记录恢复，不持容量或来源控制锁执行日志I/O。
 func (s *handlerState) recover(ctx context.Context) {
 	for i := range s.faults {
+		if i == faultStopped {
+			// 停止资格不可逆，旧请求成功不能被解释为本实例重新开放了采集入口。
+			continue
+		}
 		if event := s.faults[i].Recovery(); event.Emit {
 			httpLogger.InfoContext(ctx, "Metrics HTTP stage recovered", "operation", "http_recovered", "owner_id", s.id, "category", i, "suppressed", event.Suppressed)
 		}

@@ -18,6 +18,7 @@ type handlerCounters struct {
 	writesFailed      saturatedCounter
 	canceled          saturatedCounter
 	abnormal          saturatedCounter
+	stoppedRejections saturatedCounter
 }
 
 type Snapshot struct {
@@ -25,6 +26,11 @@ type Snapshot struct {
 	MaxConcurrent     int
 	InFlight          int
 	Authentication    bool
+	StopRequested     bool
+	PendingRequests   int
+	Drained           bool
+	ObserverTimeouts  uint64
+	StoppedRejections uint64
 	Accepted          uint64
 	Rejected          uint64
 	Unauthorized      uint64
@@ -67,12 +73,21 @@ func (h *Handler) Snapshot() (Snapshot, error) {
 		return Snapshot{}, ErrInvalid
 	}
 	state := h.state
+	state.lifetime.mu.Lock()
+	stopping, pending, drained, observerTimeouts := state.lifetime.stopping, state.lifetime.pending, state.lifetime.drained, state.lifetime.observerTimeouts
+	timeoutsSaturated := state.lifetime.timeoutsSaturated
+	state.lifetime.mu.Unlock()
 	counters := &state.counts
 	result := Snapshot{
 		ID:                state.id,
 		MaxConcurrent:     cap(state.slots),
 		InFlight:          len(state.slots),
 		Authentication:    state.token != nil,
+		StopRequested:     stopping,
+		PendingRequests:   pending,
+		Drained:           drained,
+		ObserverTimeouts:  observerTimeouts,
+		StoppedRejections: counters.stoppedRejections.value.Load(),
 		Accepted:          counters.accepted.value.Load(),
 		Rejected:          counters.rejected.value.Load(),
 		Unauthorized:      counters.unauthorized.value.Load(),
@@ -95,8 +110,10 @@ func (h *Handler) Snapshot() (Snapshot, error) {
 		&counters.writesFailed,
 		&counters.canceled,
 		&counters.abnormal,
+		&counters.stoppedRejections,
 	} {
 		result.Saturated = result.Saturated || counter.saturated.Load()
 	}
+	result.Saturated = result.Saturated || timeoutsSaturated
 	return result, nil
 }

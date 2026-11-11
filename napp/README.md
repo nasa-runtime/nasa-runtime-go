@@ -590,6 +590,9 @@ Catalog 返回固定目标合同的独立句柄，Identity 返回原进程内 Re
 绑定本身没有并发槽，宿主使用 Collector 或 Handler 约束并发，并负责停止 HTTP 等消费者、
 排干其编码与传输责任，再允许关闭来源依赖；来源借用在 Snapshot 和资源日志结束时归还，
 不自动延伸到调用者随后的网络写入。
+使用 nametrics-http.Handler 时，将 handler.StopAdmission 接入消费者的 StopAdmission，
+将 handler.Wait 接入 Drain；Wait 包含停止前全部响应的编码、写入、defer及生命周期日志。
+宿主另行撤销路由或监听准入，停止后的503拒绝写入不加入处理器已经封口的排干集合。
 
 ## 执行、调度与容量
 

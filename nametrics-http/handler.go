@@ -19,6 +19,7 @@ var handlerSequence atomic.Uint64
 
 type Config struct {
 	Reader         metrics.Reader
+	AccessToken    *AccessToken
 	MaxConcurrent  int
 	ReadTimeout    time.Duration
 	GroupLimits    metrics.GroupLimits
@@ -32,6 +33,7 @@ type Handler struct {
 
 type handlerState struct {
 	id             uint64
+	token          *accessTokenState
 	reader         *metrics.Collector
 	slots          chan struct{}
 	readTimeout    time.Duration
@@ -56,7 +58,7 @@ func DefaultConfig() Config {
 
 // NewHandler 业务作用：完整审计借用读者后准备HTTP适配，确保请求不能临时扩展指标目录或标签域。
 // 参数说明：
-// - config：固定读者、1至64并发、1毫秒至1分钟读取预算，以及独立目录、标签和文本上限。
+// - config：固定读者、可选原Bearer校验资格、1至64并发、1毫秒至1分钟读取预算及独立容量上限。
 // 返回：可由宿主挂载的处理器；无效或不足预算拒绝，不监听端口、安装路由或取得读者关闭权限。
 func NewHandler(config Config) (*Handler, error) {
 	normal := false
@@ -71,6 +73,16 @@ func NewHandler(config Config) (*Handler, error) {
 		observePreparation(false, false)
 		return nil, ErrInvalid
 	}
+	var token *accessTokenState
+	if config.AccessToken != nil {
+		token = config.AccessToken.state
+		if token == nil {
+			normal = true
+			observePreparation(false, false)
+			return nil, ErrInvalid
+		}
+	}
+	// 元数据调用属于宿主代码，先保留原凭据资格，后续清空公开句柄不能把已配置验证降为匿名。
 	collection := metrics.DefaultCollectorConfig()
 	collection.Readers = []metrics.Reader{config.Reader}
 	collection.GroupLimits = config.GroupLimits
@@ -89,6 +101,7 @@ func NewHandler(config Config) (*Handler, error) {
 	}
 	state := &handlerState{
 		id:             id,
+		token:          token,
 		reader:         reader,
 		slots:          make(chan struct{}, config.MaxConcurrent),
 		readTimeout:    config.ReadTimeout,
@@ -97,7 +110,7 @@ func NewHandler(config Config) (*Handler, error) {
 	}
 	normal = true
 	observePreparation(true, false)
-	httpLogger.Info("Metrics handler prepared", "operation", "handler_prepared", "owner_id", id, "max_concurrent", config.MaxConcurrent)
+	httpLogger.Info("Metrics handler prepared", "operation", "handler_prepared", "owner_id", id, "max_concurrent", config.MaxConcurrent, "authentication", token != nil)
 	return &Handler{state: state}, nil
 }
 
@@ -120,7 +133,7 @@ func nextHandlerID() (uint64, error) {
 // 参数说明：
 // - writer：宿主管理的同步响应写入者及网络写期限。
 // - request：GET或HEAD请求，原context中的任务标识继续用于日志与读者预算。
-// 返回：GET交付文本、HEAD交付同正文长度的头；拒绝或失败使用固定响应，取消不提前释放已进入的读者或写入。
+// 返回：授权后GET交付文本、HEAD交付同正文长度的头；凭据不符401，其它拒绝或失败使用固定响应，取消不提前释放实际责任。
 func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if h == nil || h.state == nil || request == nil {
 		observePreparation(false, false)
@@ -148,6 +161,19 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		state.observe(parent, faultMethod)
 		writer.Header().Set("Allow", "GET, HEAD")
 		if !writeFailure(writer, http.StatusMethodNotAllowed, false) {
+			state.counts.writesFailed.add(1)
+			state.observe(parent, faultWrite)
+		}
+		normal = true
+		return
+	}
+	if state.token != nil && !authorize(state.token, request.Header) {
+		// 凭据必须先于采集额度生效，未授权请求不能消耗或探测原读者的实际采集责任。
+		state.counts.rejected.add(1)
+		state.counts.unauthorized.add(1)
+		state.observe(parent, faultAuthorization)
+		writer.Header().Set("WWW-Authenticate", "Bearer")
+		if !writeFailure(writer, http.StatusUnauthorized, head) {
 			state.counts.writesFailed.add(1)
 			state.observe(parent, faultWrite)
 		}
@@ -247,13 +273,15 @@ func (s *handlerState) readFailure(parent, ctx context.Context, encoding bool, f
 // writeFailure 业务作用：只交付固定且有界的协议错误，避免来源错误、路径或凭据进入响应。
 // 参数说明：
 // - writer：宿主响应写入者。
-// - status：本包固定405或503状态。
+// - status：本包固定401、405或503状态。
 // - head：HEAD只发布头而不写正文。
 // 返回：所有同步写入完整返回时true；短写或错误false，不重试、不追加第二个响应。
 func writeFailure(writer http.ResponseWriter, status int, head bool) bool {
 	body := "metrics unavailable\n"
 	if status == http.StatusMethodNotAllowed {
 		body = "method not allowed\n"
+	} else if status == http.StatusUnauthorized {
+		body = "unauthorized\n"
 	}
 	writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")

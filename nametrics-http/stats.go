@@ -10,6 +10,7 @@ type saturatedCounter struct {
 type handlerCounters struct {
 	accepted          saturatedCounter
 	rejected          saturatedCounter
+	unauthorized      saturatedCounter
 	responsesWritten  saturatedCounter
 	bytesWritten      saturatedCounter
 	collectionsFailed saturatedCounter
@@ -23,8 +24,10 @@ type Snapshot struct {
 	ID                uint64
 	MaxConcurrent     int
 	InFlight          int
+	Authentication    bool
 	Accepted          uint64
 	Rejected          uint64
+	Unauthorized      uint64
 	ResponsesWritten  uint64
 	BytesWritten      uint64
 	CollectionsFailed uint64
@@ -69,8 +72,10 @@ func (h *Handler) Snapshot() (Snapshot, error) {
 		ID:                state.id,
 		MaxConcurrent:     cap(state.slots),
 		InFlight:          len(state.slots),
+		Authentication:    state.token != nil,
 		Accepted:          counters.accepted.value.Load(),
 		Rejected:          counters.rejected.value.Load(),
+		Unauthorized:      counters.unauthorized.value.Load(),
 		ResponsesWritten:  counters.responsesWritten.value.Load(),
 		BytesWritten:      counters.bytesWritten.value.Load(),
 		CollectionsFailed: counters.collectionsFailed.value.Load(),
@@ -82,6 +87,7 @@ func (h *Handler) Snapshot() (Snapshot, error) {
 	for _, counter := range []*saturatedCounter{
 		&counters.accepted,
 		&counters.rejected,
+		&counters.unauthorized,
 		&counters.responsesWritten,
 		&counters.bytesWritten,
 		&counters.collectionsFailed,

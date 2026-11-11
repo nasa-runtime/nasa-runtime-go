@@ -2,7 +2,8 @@
 
 宿主显式挂载的Prometheus HTTP处理器。先取得完整有界快照和文本，再发布成功响应；
 已受理请求的并发额度覆盖真实读者、编码、ResponseWriter写入、defer和终态日志，
-取消或超时不会把仍在执行的工作当作已经退出。
+取消或超时不会把仍在执行的工作当作已经退出。可选Bearer验证在申请采集额度前生效，
+凭据材料不进入默认格式化、日志或响应。
 
 处理器借用[nametrics-core](../nametrics-core/README.md)的固定Reader。
 它不监听端口、安装全局路由、关闭读者或接管HTTP服务器生命周期。
@@ -28,14 +29,43 @@ mux.Handle("/metrics", handler)
 NewHandler同步读取并冻结元数据，完整审计后才交付句柄，不在构造时调用数据Snapshot。
 构造参数后续重赋不改变实例；借用读者的实际状态和关闭仍由宿主管理。
 元数据错误原样返回，异常保留原栈，不展开读者错误正文到日志。
-处理器没有内置Bearer token验证，宿主通过路由和鉴权中间件管理访问、TLS及监听地址。
+宿主管理路由、TLS、监听地址及业务访问策略，也可为抓取入口配置下述固定Bearer验证。
+
+## 可选Bearer验证
+
+NewAccessToken(value)接收启动期注入的1至4096字节ASCII可见非空白凭据，不裁剪或规范化。
+AccessToken只保存SHA256校验值与长度，不提供原文回读；
+String、GoString和LogValue均输出固定类型摘要，不展开校验值或长度。
+原始输入及凭据来源由宿主管理，本接口不提供材料轮换或销毁承诺。
+
+```go
+access, err := nametrics_http.NewAccessToken(tokenValue)
+if err != nil {
+    return err
+}
+config.AccessToken = access
+handler, err := nametrics_http.NewHandler(config)
+```
+
+AccessToken为nil时保留宿主外部访问策略；非nil零值拒绝构造，不能降为匿名。
+处理器在调用借用读者元数据前固定原校验材料，
+公开凭据句柄清空、重新赋值或配置改动不会取消已有处理器的验证要求。
+变更凭据时由宿主构造并切换新处理器。
+
+GET/HEAD方法门禁之后、申请采集额度之前核验Authorization。
+只接受一个大小写无关的头键且仅一个值；重复键、重复值、错误前缀或超长正文均拒绝。
+前缀严格为Bearer加一个空格，正文不做trim；长度与固定32字节摘要均匹配才通过，
+摘要比较使用恒定时间函数。这里不声明整个HTTP处理的耗时恒定。
+不符返回401、WWW-Authenticate: Bearer及固定unauthorized正文，HEAD不写正文。
+未授权请求不调用Reader或占用采集额度；已有采集满载时仍先返回凭据裁决。
+拒绝日志使用固定authorization类别和限频门禁，不包含Authorization或token原文。
 
 ## 协议与真实责任
 
 GET返回完整文本，HEAD执行相同采集与编码但只交付响应头，两者Content-Length均为完整正文长度。
 成功为200，Content-Type使用text/plain; version=0.0.4; charset=utf-8，
 Cache-Control为no-store。其它方法返回405和Allow: GET, HEAD，不调用读者。
-忙、采集或编码失败返回503及固定正文metrics unavailable，
+未授权返回401；忙、采集或编码失败返回503及固定正文metrics unavailable，
 错误响应不包含原错误、请求路径、凭据或SQL。HEAD错误同样不写正文。
 
 请求受理前检查外层并发额度，已受理额度持续到全部本地响应工作和日志真实结束。
@@ -52,17 +82,17 @@ panic与Goexit保留原栈，真实defer和异常终态日志完成后才解除�
 ## 观测
 
 所有日志借用nalog.For("nametrics-http")，不初始化或关闭全局日志。
-准备完成与恢复INFO，容量、方法及超时WARN，采集、编码、写入和异常ERROR，
+准备完成与恢复INFO，容量、方法、凭据及超时WARN，采集、编码、写入和异常ERROR，
 正常客户端取消DEBUG，成功本地写入DEBUG。
 固定故障来源限频，恢复携带抑制数；日志不带原错误、URI、SQL、标签或凭据。
 原context有非unnamed任务标识时保留任务关联，没有标识时不添加空任务列。
 
-Handler.Snapshot交付ID、MaxConcurrent、实际InFlight，以及饱和累计的阶段计数：
-Accepted、Rejected、ResponsesWritten、BytesWritten、CollectionsFailed、EncodingsFailed、
+Handler.Snapshot交付ID、Authentication、MaxConcurrent、实际InFlight，以及饱和累计的阶段计数：
+Accepted、Rejected、Unauthorized、ResponsesWritten、BytesWritten、CollectionsFailed、EncodingsFailed、
 WritesFailed、Canceled和Abnormal。ID只标识进程内实例，阶段计数可以重叠，不承诺整体同一时刻。
 ResponsesWritten记录完整本地200处理，BytesWritten只累计完整GET正文，HEAD不增加正文字节。
 一个来源失败后又发生错误响应写失败，会分别增加对应阶段事实。
 零值处理器返回503，零值统计查询返回ErrInvalid。
 
-本包当前提供显式文本HTTP适配，不提供自动采集调度、来源关闭、内置鉴权、部署身份附加、
+本包当前提供显式文本HTTP适配和可选固定Bearer验证，不提供自动采集调度、来源关闭、凭据自动轮换、部署身份附加、
 OTLP、remote-write或外部监控平台控制。

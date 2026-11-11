@@ -15,6 +15,7 @@ const (
 	faultCapacity
 	faultTimeout
 	faultAbnormal
+	faultAuthorization
 	faultCount
 )
 
@@ -54,7 +55,7 @@ func observePreparation(success, sourceFailure bool) {
 // 参数说明：
 // - ctx：原请求任务日志元数据。
 // - category：本包固定故障枚举。
-// 返回：容量、方法或超时WARN，其它失败ERROR；门禁锁在日志I/O前解除。
+// 返回：容量、方法、凭据或超时WARN，其它失败ERROR；门禁锁在日志I/O前解除。
 func (s *handlerState) observe(ctx context.Context, category int) {
 	event := s.faults[category].Failure()
 	if !event.Emit {
@@ -69,8 +70,9 @@ func (s *handlerState) observe(ctx context.Context, category int) {
 		"capacity",
 		"timeout",
 		"abnormal",
+		"authorization",
 	}
-	if category == faultBusy || category == faultMethod || category == faultCapacity || category == faultTimeout {
+	if category == faultBusy || category == faultMethod || category == faultCapacity || category == faultTimeout || category == faultAuthorization {
 		httpLogger.WarnContext(ctx, "Metrics HTTP stage rejected", "operation", "http_rejected", "owner_id", s.id, "reason", reasons[category], "suppressed", event.Suppressed)
 	} else {
 		httpLogger.ErrorContext(ctx, "Metrics HTTP stage failed", "operation", "http_failed", "owner_id", s.id, "reason", reasons[category], "suppressed", event.Suppressed)

@@ -49,6 +49,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [namigrate-core](namigrate-core/README.md) | `nasa/namigrate-core` | 有界迁移元数据、不可变历史差异、dirty与checksum门禁、冻结运行模式与锁预算；不执行数据库迁移 |
 | [namapper-core](namapper-core/README.md) | `nasa/namapper-core` | 受检分页、同步借用批次、结构化PostgreSQL/MySQL占位符、按方言隔离的trim/where/set、白名单排序、有界缓存身份、显式强类型/有界JSON codec、静态目录、逻辑调用、数据库尝试、独立流观测、冻结慢阈值计数、有界结构化指标源、Prometheus文本与显式中立指标桥；不拥有数据库或事务 |
 | [nametrics-core](nametrics-core/README.md) | `nasa/nametrics-core` | 冻结指标定义、固定标签域、完整序列与命名冲突审计、预分配counter/gauge/histogram记录器、受检快照及其分组合并、有界Prometheus文本和显式有界同步采集；不自动轮询或监听端口 |
+| [nametrics-http](nametrics-http/README.md) | `nasa/nametrics-http` | 宿主显式挂载的GET/HEAD指标端点，完整正文预算、真实采集/写入/日志并发责任与有限事件；不接管监听器或借用读者关闭 |
 | [namapper](namapper/README.md) | `nasa/namapper` | 固定MySQL来源的强类型集合/单行/标量查询、同步逐行结果流、auto/mandatory/never查询连接选择、mandatory写命令、受控Scan、无符号结果、数据库尝试、流首行/消费占用、慢执行计数、结构化指标源与有界Prometheus文本；不创建池或隐式事务 |
 | [namapper-pgsql](namapper-pgsql/README.md) | `nasa/namapper-pgsql` | 固定PostgreSQL来源的强类型集合/单行/标量查询、同步逐行结果流及DML命令、pq/pgx驱动、auto/mandatory/never查询连接选择、mandatory写命令、真实prepared绑定、受控Scan、影响量门禁、数据库尝试、流首行/消费占用、慢执行计数、结构化指标源与有界Prometheus文本；不创建池或自动事务 |
 | [namigrate](namigrate/README.md) | `nasa/namigrate` | 固定原生MySQL同会话迁移门禁、冻结SQLx脚本、显式Apply与dirty保护、提交未知及确认下界、有界历史与真实关闭 |
@@ -81,7 +82,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 
 ## 配置、安全与运行边界
 
-宿主投影构造参数并管理凭据、外部连接和唯一关闭者。napp 支持本地候选准备、安装发布、真实回收，以及显式接线的文件来源自动驱动；没有统一的健康路由或 Prometheus/OTLP exporter。支持的 Snapshot/Stats 与所需权限在组件文档中列明。
+宿主投影构造参数并管理凭据、外部连接和唯一关闭者。napp 支持本地候选准备、安装发布、真实回收，以及显式接线的文件来源自动驱动；健康路由由宿主安装，指标可通过 nametrics-core 与 nametrics-http 显式接线。当前不提供自动指标轮询或 OTLP exporter。支持的 Snapshot/Stats 与所需权限在组件文档中列明。
 
 - hystrix 提供并发隔离和超时，没有 circuit breaker 状态机。
 - naws-proto 的 FastFixed 可识别但不支持编解码；长连接单帧限制不是进程总内存预算。

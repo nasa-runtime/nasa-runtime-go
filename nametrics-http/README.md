@@ -1,0 +1,68 @@
+# nametrics-http
+
+宿主显式挂载的Prometheus HTTP处理器。先取得完整有界快照和文本，再发布成功响应；
+已受理请求的并发额度覆盖真实读者、编码、ResponseWriter写入、defer和终态日志，
+取消或超时不会把仍在执行的工作当作已经退出。
+
+处理器借用[nametrics-core](../nametrics-core/README.md)的固定Reader。
+它不监听端口、安装全局路由、关闭读者或接管HTTP服务器生命周期。
+
+## 构造与挂载
+
+DefaultConfig要求显式设置Reader，默认MaxConcurrent=1、ReadTimeout=5秒，
+并使用默认目录组、1MiB标签值和1MiB文本预算。
+MaxConcurrent必须为1至64，ReadTimeout为1毫秒至1分钟；
+标签及文本分别允许1字节至16MiB，目录和固定域预算按GroupLimits完整审计。
+Reader的全部族须有固定Domain，可直接使用Recorder、MapperMetricsBridge或Collector。
+
+```go
+config := nametrics_http.DefaultConfig()
+config.Reader = reader
+handler, err := nametrics_http.NewHandler(config)
+if err != nil {
+    return err
+}
+mux.Handle("/metrics", handler)
+```
+
+NewHandler同步读取并冻结元数据，完整审计后才交付句柄，不在构造时调用数据Snapshot。
+构造参数后续重赋不改变实例；借用读者的实际状态和关闭仍由宿主管理。
+元数据错误原样返回，异常保留原栈，不展开读者错误正文到日志。
+处理器没有内置Bearer token验证，宿主通过路由和鉴权中间件管理访问、TLS及监听地址。
+
+## 协议与真实责任
+
+GET返回完整文本，HEAD执行相同采集与编码但只交付响应头，两者Content-Length均为完整正文长度。
+成功为200，Content-Type使用text/plain; version=0.0.4; charset=utf-8，
+Cache-Control为no-store。其它方法返回405和Allow: GET, HEAD，不调用读者。
+忙、采集或编码失败返回503及固定正文metrics unavailable，
+错误响应不包含原错误、请求路径、凭据或SQL。HEAD错误同样不写正文。
+
+请求受理前检查外层并发额度，已受理额度持续到全部本地响应工作和日志真实结束。
+读者通过派生context接收读取和编码期限；不创建额外后台读取或超时后提前返回的工作。
+ReadTimeout不强制打断忽略预算的读者，也不为ResponseWriter安装写期限。
+宿主使用HTTP服务器的连接和写入预算约束网络等待；取消后仍阻塞的正文或defer继续占用实际额度。
+方法拒绝及忙时503短响应由宿主服务器约束网络写入，不计入已受理采集额度。
+
+完整正文取得后才发布200；部分写入、短写或写错误发生后不追加第二个错误响应。
+完整本地Write返回不代表客户端已收到字节，宿主服务器后续缓冲刷新也不属于处理器额度。
+panic与Goexit保留原栈，真实defer和异常终态日志完成后才解除已取得的额度。
+编码和数据读取只使用原固定目录及标签域，不能由请求建立新指标。
+
+## 观测
+
+所有日志借用nalog.For("nametrics-http")，不初始化或关闭全局日志。
+准备完成与恢复INFO，容量、方法及超时WARN，采集、编码、写入和异常ERROR，
+正常客户端取消DEBUG，成功本地写入DEBUG。
+固定故障来源限频，恢复携带抑制数；日志不带原错误、URI、SQL、标签或凭据。
+原context有非unnamed任务标识时保留任务关联，没有标识时不添加空任务列。
+
+Handler.Snapshot交付ID、MaxConcurrent、实际InFlight，以及饱和累计的阶段计数：
+Accepted、Rejected、ResponsesWritten、BytesWritten、CollectionsFailed、EncodingsFailed、
+WritesFailed、Canceled和Abnormal。ID只标识进程内实例，阶段计数可以重叠，不承诺整体同一时刻。
+ResponsesWritten记录完整本地200处理，BytesWritten只累计完整GET正文，HEAD不增加正文字节。
+一个来源失败后又发生错误响应写失败，会分别增加对应阶段事实。
+零值处理器返回503，零值统计查询返回ErrInvalid。
+
+本包当前提供显式文本HTTP适配，不提供自动采集调度、来源关闭、内置鉴权、部署身份附加、
+OTLP、remote-write或外部监控平台控制。

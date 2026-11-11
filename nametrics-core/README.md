@@ -246,7 +246,8 @@ Stats交付Readers、MaxConcurrent和实际InFlight。InFlight不包括已经交
 采集器不提供HTTP路由、定时轮询、自动重试或读者关闭能力；宿主自行接线传输和生命周期。
 
 本包当前提供不可变定义、预算合同、固定域原生记录器、整批样本校验、目录组、快照合并、有界文本及显式同步采集，
-不提供外部指标源生命周期管理、全局Hub、运行时拒绝诊断、自动轮询、HTTP或OTLP服务。
+不提供外部指标源生命周期管理、全局Hub、运行时拒绝诊断、自动轮询或OTLP服务。
+HTTP适配由宿主显式挂载[nametrics-http](../nametrics-http/README.md)，本包不监听端口或安装路由。
 静态预算不预留任何后台诊断序列。Mapper自己的观察源及有界文本见
 [namapper-core](../namapper-core/README.md#有界结构化指标源)；可使用其
 [显式中立指标桥](../namapper-core/README.md#显式中立指标桥)生成固定目录及受检快照，没有全局自动注册。

@@ -1,0 +1,160 @@
+# namapper
+
+固定命名来源的 MySQL 强类型结果集查询。静态 SQL 通过结构化节点渲染，值使用真实 prepared 参数；
+查询只加入原 Source 的活跃事务，跨来源或同名新代际在 SQL 前拒绝。结果按明确行数和列数上限
+收集，解码、实际扫描、Rows/Stmt 关闭及终态诊断完成前保留事务责任。
+
+导入 `nasa/namapper`，配合 `nasa/natx` 与 `nasa/namapper-core`。本组件不创建或关闭连接池、不安装
+默认数据源、不生成 Mapper 代码，也不拥有后台查询任务。
+
+## 固定来源与静态声明
+
+宿主先配置实际 MySQL 连接器、连接数量和驱动 I/O 超时，准备命名 natx.Source 及冻结方法目录，
+再在独立启动 context 内调用 NewClient。当前支持 github.com/go-sql-driver/mysql 的实际驱动描述；
+驱动描述用于选择适配实现，连接器、代理、远端服务与数据库权限的信任仍由宿主负责。
+
+Client 保留原 Source 与目录的值副本。原对象被重新赋值不会改绑到默认池或同名新来源，Source 的
+关闭状态仍由共享的原代际控制。Client 不接管来源寿命；没有独立 Close，宿主通过 Source 撤权与排干，
+最后关闭原池。
+
+NewQuery 接收 QueryConfig，冻结方法、节点渲染结果、绑定数、MaxRows 和解码器引用。选定方法须
+同时满足以下声明：
+
+| 字段 | 合同 |
+| --- | --- |
+| Driver | mysql |
+| Datasource | 与原 Source.Identity().Name 精确相同，不按别名或大小写猜测 |
+| Operation | query |
+| TxMode | mandatory |
+| SQLTemplate | 与 RenderMySQL 的最终 SQL 完全相同 |
+| MaxRows | 1 至 MaxQueryRows，即 65536 |
+| Decode | 必填同步函数，接收 Row 并返回一个业务值 |
+
+SQL 节点遵守 namapper-core 的引用、参数与展开预算。构造不准备远端语句或验证列存在；声明冻结
+不会把 SQL 变成授权凭证。SQL 必须受信，不能改变事务控制、autocommit、数据库来源或执行隐式提交
+语句；本组件不审核 SQL 的只读属性、完整语法或数据库权限。
+
+当前查询入口只支持静态 SQL 与 mandatory 模式，auto、never、其它操作类别或模板不匹配返回
+ErrMethodMismatch，不自动改变执行方式。动态 SQL 可在构造前由宿主明确选择节点，但冻结后的查询
+不会按每次请求重新渲染。
+
+## 强类型映射
+
+以下代码中的 orders 是宿主已经准备的命名 Source，startupCtx 不携带 SQL 作用域：
+
+```go
+type Account struct {
+    ID     uint64
+    Amount int64
+}
+
+text, err := namapper_core.SQLText("SELECT id,amount FROM account WHERE id = ")
+if err != nil {
+    return err
+}
+nodes := []namapper_core.SQLNode{
+    text,
+    namapper_core.SQLBind(),
+}
+preparedSQL, _, err := namapper_core.RenderMySQL(nodes)
+if err != nil {
+    return err
+}
+catalog, err := namapper_core.NewMapperMethodCatalog([]namapper_core.MapperMethodConfig{
+    {
+        Method:      "accounts.Reader.Find",
+        Mapper:      "accounts.Reader",
+        Driver:      "mysql",
+        Datasource:  "orders",
+        Operation:   "query",
+        TxMode:      "mandatory",
+        SQLTemplate: preparedSQL,
+    },
+})
+if err != nil {
+    return err
+}
+client, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:  orders,
+    Catalog: catalog,
+})
+if err != nil {
+    return err
+}
+query, err := namapper.NewQuery(startupCtx, client, namapper.QueryConfig[Account]{
+    Method:  "accounts.Reader.Find",
+    Nodes:   nodes,
+    MaxRows: 1,
+    Decode: func(row namapper.Row) (Account, error) {
+        var account Account
+        err := row.Scan(&account.ID, &account.Amount)
+        return account, err
+    },
+})
+if err != nil {
+    return err
+}
+
+var accounts []Account
+err = orders.Run(ctx, func(txCtx context.Context) error {
+    var err error
+    accounts, err = query.Run(txCtx, []any{id})
+    return err
+})
+if err != nil {
+    return err
+}
+// 此处外层事务已经确认提交，再按业务规则交付accounts。
+```
+
+参数按占位符顺序传入，只复制外层列表；参数对象图及宿主 driver.Valuer 的稳定性由调用方负责。
+不匹配的参数数在同源嵌套作用域中拒绝，不准备 SQL。行数上限是交付容量，不给 SQL 自动追加 LIMIT；
+业务应把查询本身的代价、稳定排序和权限纳入自己的 SQL 合同。
+
+## 行作用域与容量
+
+每个实际结果集最多 MaxQueryColumns，即 1024 列，超过时在 Next 和 Decode 前拒绝。每行映射器
+必须成功调用一次 Row.Scan；重复、并发、未扫描及结束后的访问分别拒绝。Row 只提供 Scan，
+不交付 Next、Close 或原始 Rows。映射失败不返回部分集合，空结果返回有效空切片。
+
+基本目标由 database/sql 映射；宿主 sql.Scanner 的列先复制为独立值，再在标准库扫描返回后依次
+调用。宿主 Scanner 的 panic 或 Goexit 不会把标准库扫描的关闭锁留给后续 Rows.Close。基本目标
+可能在宿主 Scanner 前被赋值，失败时目标可能已经部分改变，解码器须按错误处理结果。
+sql.RawBytes 目标拒绝，避免借用字节跨下一行失效。
+
+映射器返回后先封闭本行准入，再等待已经进入的 Scan 及 Scanner 的 defer 实际结束，之后才推进
+下一行。取消不代表任意宿主 Scanner 已退出，也不会另起工作让调用先返回；宿主应为自己的阻塞
+设置收敛条件。映射器只能映射当前行，不应重新执行 SQL、操作事务或保留未完成的子工作。
+
+结果切片独立，不深复制业务类型的对象图；映射器须为每行产生符合业务寿命的结果。行数与列数上限
+不约束单列字节数、驱动解析内存或业务对象图，宿主仍需限制查询列、值大小和解码器分配。
+
+## 事务结果与关闭责任
+
+Query.Run 必须收到原 Source.Run 传播的 context。没有事务、默认事务、其它来源、同名新代际或
+独占 Session 都不回退到另一池或新建事务。同源嵌套先复验来源，参数、驱动、容量、解码及关闭失败
+在日志前保留为原事务的 rollback-only；即使调用者忽略错误，外层也不能提交之前的部分写入。
+
+Query.Run 成功只表示本次查询和收尾完成，原事务之后仍可能回滚或提交未知。外层返回、提交证据和
+显式恢复责任沿用 natx，不自动重放查询或解码器。解码器的数据库外副作用不受本地事务回滚保护。
+
+Rows 和 Stmt 的实际 Close 以及已准入扫描都在原事务责任内，失败不因后续关闭错误而被覆盖。
+Source.Close 等待超时保留尚未退出的责任，可再次观察；来源停止后已受理事务继续完成原有工作。
+宿主应在事务作用域内等待查询完成，关闭新入口后等待 Source 排干，再关闭池。
+
+默认错误只显示固定阶段，ErrQueryFailed 及 errors.Is/As 保留原原因；原原因可能包含敏感驱动或
+业务材料，需要显式处理和脱敏。ErrArgumentCount、ErrRowCapacity、ErrColumnCapacity 与各行作用域
+错误可单独识别，普通格式化不展开 SQL、参数、解码器或原始失败。
+
+## 观测
+
+Client.Calls 返回静态目录的逻辑调用快照。SQL 准备前保留执行前路径，真正开始 Prepare 后进入
+Database 逻辑路径；这里不提供独立物理 SQL、行数或流指标，不因模板声明就伪造数据库完成。
+
+日志通过 nalog.For("namapper")。来源与查询绑定 INFO，普通成功 DEBUG，拒绝和容量 WARN，
+驱动、解码、关闭与异常 ERROR，协作取消 INFO；固定类别限频并保留恢复和抑制数。关闭失败不因
+同时取消而降为普通取消。字段只含来源代际、目录槽位、固定类别与有界行数，不输出 SQL、参数、
+连接串或原错误。context 中 nalog 任务标识继续关联，日志管理器由宿主持有。
+
+当前不提供代码生成、自动事务、never 模式、写入 API、单行或标量快捷入口、结果流、共享缓存、
+提交后失效或数据库通知。业务可以按本入口构造明确的 typed DAO，后续能力须按各自合同接入。

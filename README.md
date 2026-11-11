@@ -48,6 +48,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [natx](natx/README.md) | `nasa/natx` | 本地SQL事务、命名来源、提交后通知、PostgreSQL提交结果证据、有界独占会话、原连接结构化事务与pgx底层清理排干 |
 | [namigrate-core](namigrate-core/README.md) | `nasa/namigrate-core` | 有界迁移元数据、不可变历史差异、dirty与checksum门禁、冻结运行模式与锁预算；不执行数据库迁移 |
 | [namapper-core](namapper-core/README.md) | `nasa/namapper-core` | 受检分页、同步借用批次、结构化PostgreSQL/MySQL占位符、按方言隔离的trim/where/set、白名单排序、有界缓存身份、强类型codec、静态方法目录与逻辑调用观测；不拥有数据库或事务 |
+| [namapper](namapper/README.md) | `nasa/namapper` | 固定MySQL来源的强类型结果集查询、mandatory同源事务、有界行列与受控Scan寿命；不创建池或自动事务 |
 | [namigrate](namigrate/README.md) | `nasa/namigrate` | 固定原生MySQL同会话迁移门禁、冻结SQLx脚本、显式Apply与dirty保护、提交未知及确认下界、有界历史与真实关闭 |
 | [namigrate-pgsql](namigrate-pgsql/README.md) | `nasa/namigrate-pgsql` | 固定原生PostgreSQL会话锁迁移门禁、精确schema与事务Apply、非事务三态完成证据与单次阶段预算、确认下界及未知事实、有界历史与真实关闭 |
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL/PostgreSQL同事务幂等、Redis有界TTL响应重放 |

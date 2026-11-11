@@ -129,4 +129,5 @@ PrometheusContentType为text/plain; version=0.0.4; charset=utf-8。
 
 本包当前提供不可变定义、预算合同、整批样本校验和有界文本，不提供可变累加写入、指标源所有权、
 全局Hub、运行时拒绝诊断、自动采集、HTTP或OTLP服务。静态预算不预留任何后台诊断序列。Mapper自己的观察源及有界文本见
-[namapper-core](../namapper-core/README.md#有界结构化指标源)；它们当前没有自动注册到这个目录。
+[namapper-core](../namapper-core/README.md#有界结构化指标源)；可使用其
+[显式中立指标桥](../namapper-core/README.md#显式中立指标桥)生成固定目录及受检快照，没有全局自动注册。

@@ -454,3 +454,6 @@ source不取得连接或创建后台采集，已结束来源的统计仍可读�
 source.Prometheus(ctx, namapper_core.DefaultMapperPrometheusLimits())可取得有界文本：默认1MiB、
 最多16MiB，完整uint64直接编码，直方图转换为累计le桶；取消或超限不交付部分正文。内容类型使用
 MapperPrometheusContentType；宿主负责传输、访问边界、请求期限与写入失败，当前不自动安装HTTP或OTLP服务。
+需要中立目录时，可对该source显式调用Neutral(DefaultMapperMetricsBridgeConfig())，
+由原静态方法生成固定标签域，再用桥的Snapshot取得受检中立快照；
+完整预算和gauge精度边界见[显式中立指标桥](../namapper-core/README.md#显式中立指标桥)。

@@ -501,6 +501,41 @@ if err != nil {
 
 编码不查询数据库、不输出日志、不创建后台任务、不监听端口或安装路由；一次请求取消不改变观察域、
 数据库执行和来源的关闭权限。读取与编码仍遵循上述跨方法和观察域非整体原子的边界。
+## 显式中立指标桥
+
+MapperMetricsSource.Neutral(config)把原观察源显式接入[nametrics-core](../nametrics-core/README.md)。
+DefaultMapperMetricsBridgeConfig分别使用中立目录预算和每族固定域预算，默认目录最多100000条序列、
+每族最多100000个标签组合与1MiB标签值。原Mapper源最多允许1000000序列，
+较小的中立预算不足时整体返回容量错误，不遗漏方法或状态；可在中立硬上限内显式调整各项配置。
+
+构造只读取原静态方法和固定状态矩阵，枚举每个族全部许可标签组合，
+不会把当前采集值作为新身份学习。每个实际参与的族都有固定Domain；
+没有stream方法时不注册流专属族，空方法目录得到空中立目录。
+Catalog返回原中立目录的独立公开句柄，外部改动句柄或描述值不改变桥的绑定。
+
+MapperMetricsBridge.Snapshot(ctx, limits)真实读取原Call、Database、Stream观察域，
+再通过原中立目录的固定域和累计标签字节审计，失败或取消不交付半份样本。
+Counter保持完整uint64，直方图保留原秒单位、非累计桶与饱和事实。
+中立Gauge使用float64；桥只转换不大于2^53的原整数，在此范围内保持精确，
+更大时返回ErrMapperMetricPrecision，整个快照拒绝。
+直接使用原Mapper结构化快照或文本时，Gauge仍按原uint64合同交付。
+
+```go
+bridge, err := metrics.Neutral(namapper_core.DefaultMapperMetricsBridgeConfig())
+if err != nil {
+    return err
+}
+snapshot, err := bridge.Snapshot(ctx, nametrics_core.DefaultSnapshotLimits())
+if err != nil {
+    return err
+}
+body, err := snapshot.Prometheus(ctx, nametrics_core.DefaultPrometheusLimits())
+```
+
+桥和快照只提供观察能力，不取得SQL连接、事务或关闭权限；原公开源句柄重新赋值不重绑已创建的桥。
+创建桥不登记全局Hub、不安装HTTP路由、不启动周期采集或OTLP导出，传输和生命周期仍由宿主管理。
+跨方法和观察域的非整体原子边界保持原样。
+
 本包当前不提供动态模板解析、typed Mapper、缓存存取或OTLP出口。
 固定 MySQL 来源的强类型结果集、同步逐行查询与 DML 命令可使用 [namapper](../namapper/README.md)。
 固定 PostgreSQL 来源的强类型集合、单行、标量、同步逐行查询、auto/mandatory/never 连接选择及 mandatory DML 命令可使用 [namapper-pgsql](../namapper-pgsql/README.md)。

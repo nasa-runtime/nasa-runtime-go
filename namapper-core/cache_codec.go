@@ -54,19 +54,21 @@ func NewCacheCodec[T any](config CacheCodecConfig[T]) (*CacheCodec[T], error) {
 // 参数说明：
 // - ctx：原调用context，不可为空；取消不会提前释放尚未退出的回调责任。
 // - value：实际查询结果，回调执行期间的对象图稳定性由宿主负责。
-// 返回：成功后的独立编码；空编码合法，失败无部分材料，不执行缓存写入或重试，panic与Goexit保持原语义。
+// 返回：基于入口声明的独立编码；空编码合法，失败无部分材料，不执行缓存写入或重试，panic与Goexit保持原语义。
 func (c *CacheCodec[T]) Encode(ctx context.Context, value T) ([]byte, error) {
 	if c == nil || c.state == nil || ctx == nil {
 		return nil, ErrCacheCodecInvalid
 	}
+	// 本次容量和编码器绑定到入口声明，宿主在回调中改写公开句柄不能切换正在执行的合同。
+	state := c.state
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	encoded, err := c.state.encode(ctx, value)
+	encoded, err := state.encode(ctx, value)
 	if err = cacheCodecResult(ctx, "encode", err); err != nil {
 		return nil, err
 	}
-	if len(encoded) > c.state.maximum {
+	if len(encoded) > state.maximum {
 		return nil, ErrCacheCodecCapacity
 	}
 	// 返回材料独立于宿主复用的编码缓冲；这里只约束交付大小，不能限制宿主回调内部的分配。
@@ -79,35 +81,37 @@ func (c *CacheCodec[T]) Encode(ctx context.Context, value T) ([]byte, error) {
 // 参数说明：
 // - ctx：原调用context，不可为空，所有阶段共用同一期限并等待实际回调退出。
 // - encoded：调用期间不得修改的原缓存字节；空编码合法，宿主回调只收到独立副本。
-// 返回：业务结果及回写建议；任一阶段失败返回零值与false，不自动加载数据库、回写或重放查询。
+// 返回：基于同一入口声明的业务结果及回写建议；任一阶段失败返回零值与false，不自动加载数据库、回写或重放查询。
 func (c *CacheCodec[T]) Decode(ctx context.Context, encoded []byte) (T, bool, error) {
 	var zero T
 	if c == nil || c.state == nil || ctx == nil {
 		return zero, false, ErrCacheCodecInvalid
 	}
+	// 解码与旧格式判定必须使用同一份原声明，不能因正文修改句柄而改用另一个codec或容量。
+	state := c.state
 	if err := ctx.Err(); err != nil {
 		return zero, false, err
 	}
-	if len(encoded) > c.state.maximum {
+	if len(encoded) > state.maximum {
 		return zero, false, ErrCacheCodecCapacity
 	}
 	// 先限制输入再分配；解码器可消费自己的缓冲，但不能改变缓存原文或后续旧格式判定的材料。
 	decodeInput := make([]byte, len(encoded))
 	copy(decodeInput, encoded)
 	var rewriteInput []byte
-	if c.state.rewrite != nil {
+	if state.rewrite != nil {
 		rewriteInput = make([]byte, len(encoded))
 		copy(rewriteInput, encoded)
 	}
-	value, err := c.state.decode(ctx, decodeInput)
+	value, err := state.decode(ctx, decodeInput)
 	if err = cacheCodecResult(ctx, "decode", err); err != nil {
 		return zero, false, err
 	}
-	if c.state.rewrite == nil {
+	if state.rewrite == nil {
 		return value, false, nil
 	}
 	// 解码未确认或原期限已失效时不得进入回写判定，防止失败路径附带新的宿主动作。
-	rewrite, err := c.state.rewrite(ctx, rewriteInput)
+	rewrite, err := state.rewrite(ctx, rewriteInput)
 	if err = cacheCodecResult(ctx, "rewrite", err); err != nil {
 		return zero, false, err
 	}

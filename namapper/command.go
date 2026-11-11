@@ -115,9 +115,13 @@ func (c *Command) Run(ctx context.Context, args []any) (CommandResult, error) {
 	}
 	state := c.state
 	return runBound(ctx, boundCall[CommandResult]{
-		client:  state.client,
-		method:  state.method,
-		binds:   state.binds,
+		client: state.client,
+		method: state.method,
+		binds:  state.binds,
+		kind:   "command",
+		rows: func(result CommandResult) uint64 {
+			return result.RowsAffected
+		},
 		execute: state.execute,
 		fail: func(stage string, cause error) error {
 			return commandFailure{

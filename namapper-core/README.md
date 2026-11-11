@@ -301,5 +301,40 @@ Nanoseconds 保留每次单调观察的完整纳秒后再累计，不先把每�
 DAO、不确认来源资格，也不提供 Prometheus 或 OTLP 出口。物理 SQL 与连接等待的独立边界
 仍须由数据库 adapter 管理，SQLTemplate 不作为动态指标标签。
 
-本包当前不提供动态模板解析、typed Mapper、缓存存取或物理数据库执行指标。
+## 数据库尝试观测
+
+NewMapperDatabaseObserver 为同一冻结目录预留独立的数据库单元。ObserveMapperDatabase 围绕 adapter
+真正受理的同步尝试运行，action 返回业务值、MapperDatabaseCompletion 和原错误。Completion 包含
+固定 Outcome 与确认 Rows；本包不执行 SQL、不验证来源资格，也不通过逻辑 SetPath 自动增加计数。
+已有 MySQL 适配器会接入自己的固定观测域，应用无需重复包裹其方法。
+
+入口已经取消时不进入 action，也不产生数据库尝试。原目录资格确认后保留私有状态，宿主重新赋值
+公开 observer 不会改变本次责任。action 的真实工作及 defer 全部退出后才记录完成；执行中取消不会
+提前返回，明确成功仍保留成功。当前栈的 panic 记录后继续传播原值，Goexit 在真实展开后记录取消。
+
+固定分类如下，错误正文、数据库码和约束名不成为标签：
+
+| 固定标签 | 含义 |
+| --- | --- |
+| ok、not_found | 完整成功或正常未命中，延迟归入成功 |
+| constraint、database | 数据库约束拒绝或其它服务器错误 |
+| configuration、invalid_argument | 驱动配置不成立或执行参数/容量约束拒绝 |
+| io、tls、protocol | 通信、TLS 或协议失败 |
+| encode、decode、schema、driver | 参数编码、结果映射、列结构或驱动失败 |
+| cancelled、panic、other | 取消、当前栈展开或未归类原因 |
+
+adapter 必须在类型擦除前依据实际结构证据提供分类，本包不读取任意错误正文。无效分类、正常返回时
+声称 panic、或与 nil/非 nil 错误矛盾的完成材料归入 other，原业务值和错误保持不变。panic 终态由实际
+当前栈展开产生。Rows 只累加 ok 且无错误的完整结果；未命中、失败、取消与异常不累加部分结果。
+
+Snapshot 按目录交付 MapperDatabaseSnapshot：Open、十六类 Completed、确认 Rows、三类 Durations
+和 Saturated。Count 按固定枚举读取完成量。延迟类别顺序仍为成功、失败、取消，沿用相同的十五个
+有限上界及无限桶、完整纳秒累计和饱和规则；计数、行数与延迟在同一方法锁内发布，快照可以独立修改。
+不同方法以及逻辑/数据库两个观测域不承诺同一瞬间的原子视图。
+
+耗时范围由 adapter 的实际尝试边界决定，应包含其 Rows、Stmt、宿主映射与关闭责任。它表示客户端
+占用时间，不等于服务器纯执行时间、网络发送次数、扫描总行数或外层事务提交证据。数据库适配器应在
+故障分类访问宿主错误方法前保留必要的事务保护，并自行管理连接等待与来源门禁。
+
+本包当前不提供动态模板解析、typed Mapper、缓存存取、流指标或 Prometheus/OTLP 出口。
 固定 MySQL 来源的强类型结果集查询与 DML 命令可使用 [namapper](../namapper/README.md)。

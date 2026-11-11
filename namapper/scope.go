@@ -11,6 +11,8 @@ type boundCall[T any] struct {
 	client  *clientState
 	method  core.MapperMethod
 	binds   int
+	kind    string
+	rows    func(T) uint64
 	execute func(context.Context, natx.DBTX, []any, *int) (T, error)
 	fail    func(string, error) error
 	observe func(context.Context, int, T, bool)
@@ -59,7 +61,20 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 				if err := scope.SetPath(core.MapperCallDatabase); err != nil {
 					return err
 				}
-				value, err = binding.execute(sqlCtx, conn, frozenArgs, &category)
+				value, err = core.ObserveMapperDatabase(sqlCtx, binding.client.database, binding.method, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
+					var result T
+					// 数据库失败先由本层保留rollback-only，再允许分类访问宿主错误的Is、As或Unwrap。
+					cause := binding.client.source.Run(databaseCtx, func(operationCtx context.Context) error {
+						var cause error
+						result, cause = binding.execute(operationCtx, conn, frozenArgs, &category)
+						return cause
+					})
+					var rows uint64
+					if cause == nil {
+						rows = binding.rows(result)
+					}
+					return result, databaseCompletion(binding.kind, cause, category, rows), cause
+				})
 				return err
 			})
 			if !innerEntered {

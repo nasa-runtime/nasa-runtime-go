@@ -122,9 +122,13 @@ func (q *Query[T]) Run(ctx context.Context, args []any) ([]T, error) {
 	}
 	state := q.state
 	values, err := runBound(ctx, boundCall[[]T]{
-		client:  state.client,
-		method:  state.method,
-		binds:   state.binds,
+		client: state.client,
+		method: state.method,
+		binds:  state.binds,
+		kind:   "query",
+		rows: func(values []T) uint64 {
+			return uint64(len(values))
+		},
 		execute: state.execute,
 		fail: func(stage string, cause error) error {
 			return queryFailure{

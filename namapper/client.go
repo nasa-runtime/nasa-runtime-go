@@ -28,6 +28,7 @@ type clientState struct {
 	identity natx.SourceIdentity
 	catalog  core.MapperMethodCatalog
 	observer *core.MapperCallObserver
+	database *core.MapperDatabaseObserver
 }
 
 // NewClient 业务作用：冻结实际MySQL来源与静态方法目录，禁止读写按名称回退到默认池或同名新代际。
@@ -59,11 +60,17 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
+	database, err := core.NewMapperDatabaseObserver(&catalog)
+	if err != nil {
+		observePreparation(ctx, false)
+		return nil, ErrInvalid
+	}
 	client := &Client{state: &clientState{
 		source:   source,
 		identity: identity,
 		catalog:  catalog,
 		observer: observer,
+		database: database,
 	}}
 	observePreparation(ctx, true)
 	queryLogger.InfoContext(ctx, "MySQL Mapper source bound", "operation", "client_bound", "source_generation", identity.Generation)
@@ -78,6 +85,16 @@ func (c *Client) Calls() ([]core.MapperCallSnapshot, error) {
 		return nil, ErrInvalid
 	}
 	return c.state.observer.Snapshot()
+}
+
+// Database 业务作用：读取固定方法的数据库尝试事实，与缓存或执行前拒绝的逻辑调用分开观察。
+// 参数说明: 无。
+// 返回：独立在途、固定终态、完整结果行数及客户端占用耗时；不代表服务器执行次数或外层已提交。
+func (c *Client) Database() ([]core.MapperDatabaseSnapshot, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrInvalid
+	}
+	return c.state.database.Snapshot()
 }
 
 // String 业务作用：client默认诊断不展开来源、方法目录或连接材料。

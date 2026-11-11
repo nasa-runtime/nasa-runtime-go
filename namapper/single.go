@@ -50,6 +50,13 @@ func (q *Query[T]) single(ctx context.Context, args []any, required bool) (singl
 		client: state.client,
 		method: state.method,
 		binds:  state.binds,
+		kind:   "query",
+		rows: func(result singleValue[T]) uint64 {
+			if result.found {
+				return 1
+			}
+			return 0
+		},
 		execute: func(ctx context.Context, conn natx.DBTX, args []any, category *int) (singleValue[T], error) {
 			values, err := state.collect(ctx, conn, args, category, true)
 			if err != nil {

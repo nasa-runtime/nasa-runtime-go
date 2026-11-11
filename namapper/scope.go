@@ -8,17 +8,18 @@ import (
 )
 
 type boundCall[T any] struct {
-	client    *clientState
-	method    core.MapperMethod
-	binds     int
-	kind      string
-	mode      string
-	preflight error
-	rows      func(T) uint64
-	execute   func(context.Context, natx.DBTX, []any, *int) (T, error)
-	pooled    func(context.Context, *natx.Connection, []any, *int) (T, error)
-	fail      func(string, error) error
-	observe   func(context.Context, int, T, bool)
+	client       *clientState
+	method       core.MapperMethod
+	binds        int
+	kind         string
+	mode         string
+	preflight    error
+	streamReport *core.MapperStreamReport
+	rows         func(T) uint64
+	execute      func(context.Context, natx.DBTX, []any, *int) (T, error)
+	pooled       func(context.Context, *natx.Connection, []any, *int) (T, error)
+	fail         func(string, error) error
+	observe      func(context.Context, int, T, bool)
 }
 
 // runBound 业务作用：统一固定来源及冻结事务模式，事务内失败先行，池外路径不隐式BEGIN或回退默认来源。
@@ -106,7 +107,8 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 				}
 				// 数据库观察入口仍可能取消，只有真正异常退出才由外层改记aborted。
 				category = 2
-				value, err = core.ObserveMapperDatabase(sqlCtx, binding.client.database, binding.method, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
+				var report core.MapperDatabaseReport
+				value, report, err = core.ObserveMapperDatabaseWithReport(sqlCtx, binding.client.database, binding.method, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
 					var result T
 					// 数据库失败先由本层保留rollback-only，再允许分类访问宿主错误的Is、As或Unwrap。
 					cause := binding.client.source.Run(databaseCtx, func(operationCtx context.Context) error {
@@ -120,6 +122,8 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 					}
 					return result, databaseCompletion(binding.kind, cause, category, rows), cause
 				})
+				// 真实SQL累计先完成，日志仍位于原嵌套责任内；慢写入不能提前释放来源或污染执行计时。
+				binding.client.observeSlow(sqlCtx, binding.kind, report, binding.streamReport)
 				return err
 			})
 			if !innerEntered {

@@ -9,10 +9,11 @@ import (
 // 参数说明：
 // - ctx：已经取得原连接的执行预算，取池等待不计入本范围。
 // - category：已冻结的实际执行阶段，硬关闭失败不因取消降级。
+// - report：本次局部完成事实位置，仅供外层数据库范围结束后处理慢日志，不进入共享声明状态。
 // - action：真实读取、逐行交付和Rows/Stmt关闭，消费通过原scope同步交付。
 // 返回：原消费事实与原因，EOF与主动停止单列；只按原context事实记取消，不调用宿主错误的任意方法。
-func (s *queryState[T]) observeStream(ctx context.Context, category *int, action func(context.Context, *core.MapperStreamScope) (StreamResult, error)) (StreamResult, error) {
-	return core.ObserveMapperStream(ctx, s.client.streams, s.method, func(ctx context.Context, scope *core.MapperStreamScope) (StreamResult, core.MapperStreamOutcome, error) {
+func (s *queryState[T]) observeStream(ctx context.Context, category *int, report *core.MapperStreamReport, action func(context.Context, *core.MapperStreamScope) (StreamResult, error)) (StreamResult, error) {
+	result, completed, err := core.ObserveMapperStreamWithReport(ctx, s.client.streams, s.method, func(ctx context.Context, scope *core.MapperStreamScope) (StreamResult, core.MapperStreamOutcome, error) {
 		result, err := action(ctx, scope)
 		outcome := core.MapperStreamCompleted
 		if err == nil {
@@ -28,4 +29,6 @@ func (s *queryState[T]) observeStream(ctx context.Context, category *int, action
 		}
 		return result, outcome, err
 	})
+	*report = completed
+	return result, err
 }

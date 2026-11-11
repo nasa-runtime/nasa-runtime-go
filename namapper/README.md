@@ -2,7 +2,8 @@
 
 固定命名来源的 MySQL 强类型结果集、同步逐行查询与 INSERT、UPDATE、DELETE 命令。静态 SQL 通过结构化节点渲染，值使用真实 prepared 参数；
 查询按冻结事务模式加入原 Source 事务或借用固定原池，跨来源或同名新代际在 SQL 前拒绝。结果按明确行数和列数上限
-收集，解码、实际扫描、Rows/Stmt 关闭及终态诊断完成前保留事务责任。
+收集，解码、实际扫描、Rows/Stmt 关闭及终态诊断完成前保留事务责任。慢执行日志默认WARN且不带SQL，
+可按原静态方法独立冷却；流查询按排除消费者的Active时长判断。
 
 导入 `nasa/namapper`，配合 `nasa/natx` 与 `nasa/namapper-core`。本组件不创建或关闭连接池、不安装
 默认数据源、不生成 Mapper 代码，也不拥有后台查询任务。
@@ -501,8 +502,48 @@ if err != nil {
 
 普通query与command在Database中按本条真实执行范围计慢；结果流只在Streams按Active计慢，
 排除同步消费者及其defer，避免下游处理抬高数据库慢计数。失败、取消或异常在真实终态仍可计慢，
-Source/args/consumer预检和普通取池失败均不产生慢尝试。当前没有自动慢日志级别、冷却、SQL输出、
-告警通知、应用YAML策略装配或指标协议出口。
+Source/args/consumer预检和普通取池失败均不产生慢尝试。阈值可配合以下日志策略使用；
+当前不提供告警通知或应用YAML策略装配。
+
+## 慢执行日志
+
+NewClient默认安装原目录策略：启用、WARN、冷却0、不带SQL，使用同一份SlowThresholds；
+未声明阈值时为1000毫秒。ClientConfig.SlowLogPolicy可显式提供原目录政策，此时不能同时声明
+SlowThresholds，以免指标与事件使用不同阈值。同名新目录或非nil零值政策拒绝，原公开句柄被重新
+赋值不改变已绑定client。显式复用同一政策的多个client共享每方法冷却与许可累计；默认client各自独立。
+
+```go
+logConfig := namapper_core.DefaultMapperSlowLogConfig()
+logConfig.CooldownMilliseconds = 60000
+policy, err := namapper_core.NewMapperSlowLogPolicy(catalog, slowThresholds, logConfig)
+if err != nil {
+    return err
+}
+client, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:        orders,
+    Catalog:       catalog,
+    SlowLogPolicy: policy,
+})
+if err != nil {
+    return err
+}
+```
+
+策略级别只接受Info、Warn或Error，冷却0至24小时，SQL字符预算128至16384。零冷却每次慢事件均
+取得许可，正冷却为每个静态方法独立的单调窗口，下次允许时附带suppressed；没有定时补发。
+真实执行错误优先已有固定类别错误事件，不同时发慢事件或消耗慢冷却窗口；错误事件受其原门禁约束。
+正常未命中和协作取消仍可按真实慢时长输出，错误、取消与慢执行的指标累计规则保持独立。
+
+普通query/command使用数据库报告中的同一原始Duration，stream只使用流报告中的Active，
+事件duration_ns保留完整纳秒；流事件另带consumer_ns、lifetime_ns和stream_outcome。
+真实Rows/Stmt关闭、失败保护及累计发布先于日志；日志阻塞期间Calls和原Source责任仍保持，
+但数据库与流耗时已经完成，不把慢日志写入时间反向算入数据库耗时。没有后台日志代理或提前释放。
+
+默认字段为原来源代际、静态槽位、固定outcome、阈值、耗时、许可sequence和抑制数。
+只有显式IncludeSQL才预先清理并裁剪原静态SQLTemplate，控制字符替换为空格，按Unicode字符上限截断；
+不会展开绑定参数、扫描结果、连接串、原错误或数据库错误码。模板本身可能含业务字面量，应由宿主决定是否允许输出。
+Client.SlowLogs返回独立的Slow、Allowed、Suppressed、PendingSuppressed与Saturated快照，
+只覆盖已选择为慢事件的调用；Allowed表示政策许可，日志级别过滤或输出失败不会退还，不能解释为实际写入成功。
 
 ## 观测
 
@@ -534,12 +575,13 @@ decode，参数转换计 encode，命令结果协议失败计 protocol。关闭�
 
 实际执行错误先保留为原事务 rollback-only，或由普通查询连接停止后续 SQL，再访问宿主错误的 Is、As 或 Unwrap。宿主错误方法仍须
 自行收敛；阻塞、panic 或 Goexit 不会让已发生的失败重新获得提交资格。各方法快照内部自洽，
-逻辑与数据库快照、不同方法之间不提供整体原子视图。当前不提供自动慢日志、告警通知、应用策略装配或指标协议出口。
+逻辑与数据库快照、不同方法之间不提供整体原子视图。当前不提供告警通知或应用YAML策略装配；指标出口须显式接线。
 
 日志通过 nalog.For("namapper")。来源、查询与命令绑定 INFO，普通成功 DEBUG，拒绝和容量 WARN，
 驱动、解码、命令结果、关闭与异常 ERROR，协作取消 INFO；固定类别限频并保留恢复和抑制数。关闭失败不因
-同时取消而降为普通取消。字段只含来源代际、目录槽位、固定类别与有界行数，不输出 SQL、参数、
-连接串、生成 ID 或原错误。context 中 nalog 任务标识继续关联，日志管理器由宿主持有。
+同时取消而降为普通取消。普通诊断字段只含来源代际、目录槽位、固定类别与有界行数，不输出SQL、参数、
+连接串、生成ID或原错误；慢事件SQL只有显式IncludeSQL时按上述策略输出。
+context中nalog任务标识继续关联，日志管理器由宿主持有。
 
 当前不提供代码生成、自动创建外层事务、DDL、拥有型游标、共享缓存、
 提交后失效或数据库通知。业务可以按本入口构造明确的 typed DAO，后续能力须按各自合同接入。

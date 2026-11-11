@@ -139,11 +139,6 @@ func ObserveMapperCall[T any](ctx context.Context, observer *MapperCallObserver,
 			finishMapperCall(cell, scopeState, MapperCallCancelled, start)
 		}
 	}()
-	if err = ctx.Err(); err != nil {
-		finishMapperCall(cell, scopeState, MapperCallCancelled, start)
-		finished = true
-		return value, err
-	}
 	returned := false
 	var panicValue any
 	outcome := MapperCallError
@@ -153,6 +148,12 @@ func ObserveMapperCall[T any](ctx context.Context, observer *MapperCallObserver,
 				panicValue = recover()
 			}
 		}()
+		// context预检同样可能由宿主实现，须在同一异常作用域内辨认终态，不能把其展开当作普通取消。
+		if err = ctx.Err(); err != nil {
+			outcome = MapperCallCancelled
+			returned = true
+			return
+		}
 		value, err = action(ctx, scope)
 		outcome = mapperCallResult(err)
 		returned = true

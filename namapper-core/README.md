@@ -278,7 +278,7 @@ SetPath 返回 ErrMapperCallClosed。正文必须等待自己的子工作结束�
 | MapperCallNotFound | 错误链匹配 ErrMapperNotFound，未找到与成功共用耗时累计类别 |
 | MapperCallError | 其它显式错误，完整保留原错误 |
 | MapperCallCancelled | 入口已取消、错误链匹配 context 取消或期限，或正文通过 Goexit 退出 |
-| MapperCallPanic | 正文或错误分类展开，记录后继续传播原 panic 值，包括 panic(nil) |
+| MapperCallPanic | context 预检、正文或错误分类展开，记录后继续传播原 panic 值，包括 panic(nil) |
 
 错误同时携带取消与未找到时优先记录取消。入口已经取消时不调用正文，仍记录一次执行前取消；
 执行中取消不会另起 goroutine 提前返回或归还在途数。异常收尾只更新有限计数，不输出日志、调用

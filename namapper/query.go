@@ -35,6 +35,7 @@ type queryState[T any] struct {
 	sql     string
 	binds   int
 	maximum int
+	scalar  bool
 	decode  func(Row) (T, error)
 	faults  [7]nalog.EventGate
 }
@@ -51,6 +52,17 @@ type queryFailure struct {
 // - config：精确方法名、静态节点、1至MaxQueryRows行上限与必填同步解码器；闭包状态由宿主负责。
 // 返回：不可变查询；方法领域、数据源、事务模式或模板与最终渲染不匹配时拒绝，不准备或执行远端SQL。
 func NewQuery[T any](ctx context.Context, client *Client, config QueryConfig[T]) (*Query[T], error) {
+	return newQuery(ctx, client, config, false)
+}
+
+// newQuery 业务作用：统一冻结集合与标量的实际来源、静态SQL和列形状，不在声明安装后另改映射策略。
+// 参数说明：
+// - ctx：独立启动context，不允许SQL作用域。
+// - client：已经绑定原来源及目录的client。
+// - config：受信方法、结构化节点、正行数上限与同步解码器。
+// - scalar：是否在实际Next及解码前强制结果只有一列。
+// 返回：完整冻结的查询；资格、模板或容量失败时拒绝，不执行远端SQL。
+func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T], scalar bool) (*Query[T], error) {
 	if ctx == nil || client == nil || client.state == nil || config.MaxRows < 1 || config.MaxRows > MaxQueryRows || config.Decode == nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
@@ -90,6 +102,7 @@ func NewQuery[T any](ctx context.Context, client *Client, config QueryConfig[T])
 		sql:     sqlText,
 		binds:   binds,
 		maximum: config.MaxRows,
+		scalar:  scalar,
 		decode:  config.Decode,
 	}}
 	observePreparation(ctx, true)
@@ -202,6 +215,14 @@ func (s *queryState[T]) collect(ctx context.Context, conn natx.DBTX, args []any,
 		return nil, queryFailure{
 			stage: "column_limit",
 			cause: ErrColumnCapacity,
+		}
+	}
+	if s.scalar && len(columns) != 1 {
+		// 单列声明必须先于Next和宿主转换确认，不能把额外列静默忽略为有效业务值。
+		*category = 3
+		return nil, queryFailure{
+			stage: "scalar_columns",
+			cause: ErrScalarColumns,
 		}
 	}
 	capacity := min(s.maximum, 64)

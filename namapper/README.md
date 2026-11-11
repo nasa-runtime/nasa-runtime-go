@@ -165,6 +165,71 @@ One 无行时返回零值与 ErrNotFound，errors.Is 可以识别。未命中裁
 责任。关闭或解码失败不交付已经映射的首行。One 的正常未命中记录 DEBUG，不进入警告或 ERROR
 副本；成功完成的空读取同样解除之前固定类别的故障观察。
 
+## 单列标量
+
+NewScalarQuery[T] 接收 ScalarQueryConfig 的 Method 和 Nodes，冻结单列映射及一行集合上限，
+不需要提供 Decode。目录方法仍须是同源 mysql/query/mandatory，模板必须等于最终渲染 SQL。
+实际结果必须刚好一列，否则在 Next 与转换前返回 ErrScalarColumns，不把额外列静默当作有效标量。
+该检查包括没有数据行的结果，列类型在实际读取时按 database/sql 的转换合同核对。
+
+```go
+countText, err := namapper_core.SQLText("SELECT COUNT(*) FROM account")
+if err != nil {
+    return err
+}
+countCatalog, err := namapper_core.NewMapperMethodCatalog([]namapper_core.MapperMethodConfig{
+    {
+        Method:      "accounts.Reader.Count",
+        Mapper:      "accounts.Reader",
+        Driver:      "mysql",
+        Datasource:  "orders",
+        Operation:   "query",
+        TxMode:      "mandatory",
+        SQLTemplate: "SELECT COUNT(*) FROM account",
+    },
+})
+if err != nil {
+    return err
+}
+countClient, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:  orders,
+    Catalog: countCatalog,
+})
+if err != nil {
+    return err
+}
+countQuery, err := namapper.NewScalarQuery[int64](startupCtx, countClient, namapper.ScalarQueryConfig{
+    Method: "accounts.Reader.Count",
+    Nodes: []namapper_core.SQLNode{
+        countText,
+    },
+})
+if err != nil {
+    return err
+}
+var count int64
+err = orders.Run(ctx, func(txCtx context.Context) error {
+    var err error
+    count, err = countQuery.One(txCtx, nil)
+    return err
+})
+if err != nil {
+    return err
+}
+```
+
+返回的 Query[T] 使用 One 取必需首值、Optional 取可选首值。Run 仍是集合入口，至多收集一行，
+出现第二行返回 ErrRowCapacity；One 与 Optional 不验证唯一性。SQL 应自行限制执行成本和顺序。
+
+T 可以是受 database/sql 支持的整数、布尔、字符串、字节、时间、可空目标或直接 sql.Scanner。
+整数按目标位宽转换，uint64 高位不会先经浮点数。[]byte 结果独立复制；自定义 Scanner 继续承担
+自己的对象图与阻塞收敛责任。指针目标和 sql.RawBytes 沿用行作用域门禁，不自动做 JSON 或结构体
+字段映射；不支持的转换在本次原事务中失败，并保留 rollback-only。
+
+SQL NULL 与没有结果行分别处理：T 为 *int64 时 NULL 是成功的 nil 值；T 为 sql.Null[int64] 时
+为 Valid=false；Optional 此时仍返回 found=true。非可空 int64 接收 NULL 返回转换失败，
+没有结果行则遵守 One 的 ErrNotFound 或 Optional 的 found=false 合同。
+
 ## 写命令与结果
 
 NewCommand 接收 CommandConfig，冻结 Method、Nodes 与正 MaxAffectedRows。目录中的 Driver、
@@ -273,5 +338,5 @@ Database 逻辑路径；这里不提供独立物理 SQL、行数或流指标，�
 同时取消而降为普通取消。字段只含来源代际、目录槽位、固定类别与有界行数，不输出 SQL、参数、
 连接串、生成 ID 或原错误。context 中 nalog 任务标识继续关联，日志管理器由宿主持有。
 
-当前不提供代码生成、自动事务、never 模式、DDL、标量快捷入口、结果流、共享缓存、
+当前不提供代码生成、自动事务、never 模式、DDL、结果流、共享缓存、
 提交后失效或数据库通知。业务可以按本入口构造明确的 typed DAO，后续能力须按各自合同接入。

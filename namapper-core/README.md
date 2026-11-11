@@ -302,4 +302,4 @@ DAO、不确认来源资格，也不提供 Prometheus 或 OTLP 出口。物理 S
 仍须由数据库 adapter 管理，SQLTemplate 不作为动态指标标签。
 
 本包当前不提供动态模板解析、typed Mapper、缓存存取或物理数据库执行指标。
-固定 MySQL 来源的强类型结果集查询可使用 [namapper](../namapper/README.md)。
+固定 MySQL 来源的强类型结果集查询与 DML 命令可使用 [namapper](../namapper/README.md)。

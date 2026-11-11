@@ -108,67 +108,25 @@ func (q *Query[T]) Run(ctx context.Context, args []any) ([]T, error) {
 		return nil, ErrInvalid
 	}
 	state := q.state
-	return core.ObserveMapperCall(ctx, state.client.observer, state.method, func(ctx context.Context, scope *core.MapperCallScope) ([]T, error) {
-		// 先确认已存在的原来源资格，随后Run只允许加入这笔事务，不能因mandatory缺失另建事务。
-		if _, err := state.client.source.Conn(ctx); err != nil {
-			state.observe(ctx, 0, 0, false)
-			return nil, queryFailure{
-				stage: "source",
-				cause: err,
+	values, err := runBound(ctx, boundCall[[]T]{
+		client:  state.client,
+		method:  state.method,
+		binds:   state.binds,
+		execute: state.execute,
+		fail: func(stage string, cause error) error {
+			return queryFailure{
+				stage: stage,
+				cause: cause,
 			}
-		}
-		var values []T
-		entered := false
-		err := state.client.source.Run(ctx, func(txCtx context.Context) (runErr error) {
-			entered = true
-			category := 6
-			completed := false
-			defer func() {
-				if !completed {
-					category = 6
-				}
-				state.observe(txCtx, category, len(values), completed && runErr == nil)
-			}()
-			// 内层先保留失败及rollback-only，再在仍被外层嵌套作用域持有的责任内输出诊断。
-			innerEntered := false
-			runErr = state.client.source.Run(txCtx, func(sqlCtx context.Context) error {
-				innerEntered = true
-				if len(args) != state.binds {
-					category = 1
-					return queryFailure{
-						stage: "arguments",
-						cause: ErrArgumentCount,
-					}
-				}
-				frozenArgs := append([]any(nil), args...)
-				conn, err := state.client.source.Conn(sqlCtx)
-				if err != nil {
-					category = 0
-					return queryFailure{
-						stage: "source",
-						cause: err,
-					}
-				}
-				if err := scope.SetPath(core.MapperCallDatabase); err != nil {
-					return err
-				}
-				values, err = state.execute(sqlCtx, conn, frozenArgs, &category)
-				return err
-			})
-			if !innerEntered {
-				category = 0
-			}
-			completed = true
-			return runErr
-		})
-		if !entered {
-			state.observe(ctx, 0, 0, false)
-		}
-		if err != nil {
-			return nil, err
-		}
-		return values[:len(values):len(values)], nil
-	})
+		},
+		observe: func(ctx context.Context, category int, values []T, success bool) {
+			state.observe(ctx, category, len(values), success)
+		},
+	}, args)
+	if err != nil {
+		return nil, err
+	}
+	return values[:len(values):len(values)], nil
 }
 
 // execute 业务作用：在已批准的原连接上真实prepare、绑定、逐行解码并关闭结果与语句，错误不交付半个集合。
@@ -196,6 +154,14 @@ func (s *queryState[T]) execute(ctx context.Context, conn natx.DBTX, args []any,
 			})
 		}
 	}()
+	// 参数回调先于标准库事务借用锁执行，使panic或Goexit仍能完成原事务回滚。
+	if cause := resolveArguments(args); cause != nil {
+		*category = 1
+		return nil, queryFailure{
+			stage: "argument_value",
+			cause: cause,
+		}
+	}
 	rows, cause := statement.QueryContext(ctx, args...)
 	if cause != nil {
 		return nil, queryFailure{

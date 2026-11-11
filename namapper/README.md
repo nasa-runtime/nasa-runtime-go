@@ -1,6 +1,6 @@
 # namapper
 
-固定命名来源的 MySQL 强类型结果集查询。静态 SQL 通过结构化节点渲染，值使用真实 prepared 参数；
+固定命名来源的 MySQL 强类型结果集查询与 INSERT、UPDATE、DELETE 命令。静态 SQL 通过结构化节点渲染，值使用真实 prepared 参数；
 查询只加入原 Source 的活跃事务，跨来源或同名新代际在 SQL 前拒绝。结果按明确行数和列数上限
 收集，解码、实际扫描、Rows/Stmt 关闭及终态诊断完成前保留事务责任。
 
@@ -108,6 +108,11 @@ if err != nil {
 ```
 
 参数按占位符顺序传入，只复制外层列表；参数对象图及宿主 driver.Valuer 的稳定性由调用方负责。
+宿主 Valuer 在实际 Prepare 后、驱动取得执行借用锁之前同步求值一次，回调和 defer 真正结束后才
+执行 SQL；原 panic 或 Goexit 沿当前作用域退出，原事务仍能回滚。查询与命令使用同一规则。
+参数间接指针最多 32 层，值接收者的空指针按 SQL NULL 处理；不支持命名参数。Valuer 返回值遵守
+驱动值类型并允许完整 uint64，不递归执行其返回值中的另一个 Valuer。ErrArgumentValue 表示值或
+间接层不成立，回调的原失败通过 errors.Is/As 保留。
 不匹配的参数数在同源嵌套作用域中拒绝，不准备 SQL。行数上限是交付容量，不给 SQL 自动追加 LIMIT；
 业务应把查询本身的代价、稳定排序和权限纳入自己的 SQL 合同。
 
@@ -129,14 +134,93 @@ sql.RawBytes 目标拒绝，避免借用字节跨下一行失效。
 结果切片独立，不深复制业务类型的对象图；映射器须为每行产生符合业务寿命的结果。行数与列数上限
 不约束单列字节数、驱动解析内存或业务对象图，宿主仍需限制查询列、值大小和解码器分配。
 
+## 写命令与结果
+
+NewCommand 接收 CommandConfig，冻结 Method、Nodes 与正 MaxAffectedRows。目录中的 Driver、
+Datasource、TxMode、SQLTemplate 遵守相同来源合同，Operation 只接受 insert、update、delete，
+渲染后 SQL 的首词须与声明一致，大小写不敏感。当前不支持 WITH 前导写入或 execute/DDL 入口。
+SQL 必须受信，目标表须使用事务存储引擎；触发器及其它副作用同样需要宿主确认可以随事务回滚。
+
+以下写目录可与查询目录在启动时统一装配，orders 仍为宿主的同一个命名 Source：
+
+```go
+prefix, err := namapper_core.SQLText("UPDATE account SET amount = ")
+if err != nil {
+    return err
+}
+condition, err := namapper_core.SQLText(" WHERE id = ")
+if err != nil {
+    return err
+}
+writeNodes := []namapper_core.SQLNode{
+    prefix,
+    namapper_core.SQLBind(),
+    condition,
+    namapper_core.SQLBind(),
+}
+writeSQL, _, err := namapper_core.RenderMySQL(writeNodes)
+if err != nil {
+    return err
+}
+writeCatalog, err := namapper_core.NewMapperMethodCatalog([]namapper_core.MapperMethodConfig{
+    {
+        Method:      "accounts.Writer.Update",
+        Mapper:      "accounts.Writer",
+        Driver:      "mysql",
+        Datasource:  "orders",
+        Operation:   "update",
+        TxMode:      "mandatory",
+        SQLTemplate: writeSQL,
+    },
+})
+if err != nil {
+    return err
+}
+writer, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:  orders,
+    Catalog: writeCatalog,
+})
+if err != nil {
+    return err
+}
+update, err := namapper.NewCommand(startupCtx, writer, namapper.CommandConfig{
+    Method:          "accounts.Writer.Update",
+    Nodes:           writeNodes,
+    MaxAffectedRows: 1,
+})
+if err != nil {
+    return err
+}
+var outcome namapper.CommandResult
+err = orders.Run(ctx, func(txCtx context.Context) error {
+    var err error
+    outcome, err = update.Run(txCtx, []any{amount, id})
+    return err
+})
+if err != nil {
+    return err
+}
+```
+
+Command.Run 真实 Prepare/Exec 后完整读取 RowsAffected 与 LastInsertID，并等待 Stmt.Close。
+两个字段使用 uint64 保留 MySQL 协议位宽，生成 ID 超过 int64 上限也不会截断。零影响合法，
+不自动解释为未找到；影响量沿用连接器的 MySQL CLIENT_FOUND_ROWS 策略，宿主须固定该策略。
+LastInsertID 直接表示本条服务器响应，普通 UPDATE/DELETE 通常为零；不推算连续 ID，也不把它
+当作外层提交证据。最终是否提交仍以 Source.Run 的外层结果为准。
+
+MaxAffectedRows 是执行后的提交门禁，不限制服务器已经执行的工作量。超过上限返回
+ErrAffectedCapacity，并在诊断前把原事务保留为 rollback-only；即使错误被忽略，也不能提交本条
+或此前的部分写入。该保护不撤销非事务表、外部调用或隐式提交的副作用。元数据、驱动或关闭失败
+均返回零 CommandResult，ErrCommandFailed 保留原原因；结果信息不完整可识别为 ErrCommandResult。
+
 ## 事务结果与关闭责任
 
-Query.Run 必须收到原 Source.Run 传播的 context。没有事务、默认事务、其它来源、同名新代际或
+Query.Run 与 Command.Run 必须收到原 Source.Run 传播的 context。没有事务、默认事务、其它来源、同名新代际或
 独占 Session 都不回退到另一池或新建事务。同源嵌套先复验来源，参数、驱动、容量、解码及关闭失败
 在日志前保留为原事务的 rollback-only；即使调用者忽略错误，外层也不能提交之前的部分写入。
 
-Query.Run 成功只表示本次查询和收尾完成，原事务之后仍可能回滚或提交未知。外层返回、提交证据和
-显式恢复责任沿用 natx，不自动重放查询或解码器。解码器的数据库外副作用不受本地事务回滚保护。
+方法成功只表示本次语句和收尾完成，原事务之后仍可能回滚或提交未知。外层返回、提交证据和
+显式恢复责任沿用 natx，不自动重放语句、参数回调或解码器。宿主回调的数据库外副作用不受本地事务回滚保护。
 
 Rows 和 Stmt 的实际 Close 以及已准入扫描都在原事务责任内，失败不因后续关闭错误而被覆盖。
 Source.Close 等待超时保留尚未退出的责任，可再次观察；来源停止后已受理事务继续完成原有工作。
@@ -151,10 +235,10 @@ Source.Close 等待超时保留尚未退出的责任，可再次观察；来源�
 Client.Calls 返回静态目录的逻辑调用快照。SQL 准备前保留执行前路径，真正开始 Prepare 后进入
 Database 逻辑路径；这里不提供独立物理 SQL、行数或流指标，不因模板声明就伪造数据库完成。
 
-日志通过 nalog.For("namapper")。来源与查询绑定 INFO，普通成功 DEBUG，拒绝和容量 WARN，
-驱动、解码、关闭与异常 ERROR，协作取消 INFO；固定类别限频并保留恢复和抑制数。关闭失败不因
+日志通过 nalog.For("namapper")。来源、查询与命令绑定 INFO，普通成功 DEBUG，拒绝和容量 WARN，
+驱动、解码、命令结果、关闭与异常 ERROR，协作取消 INFO；固定类别限频并保留恢复和抑制数。关闭失败不因
 同时取消而降为普通取消。字段只含来源代际、目录槽位、固定类别与有界行数，不输出 SQL、参数、
-连接串或原错误。context 中 nalog 任务标识继续关联，日志管理器由宿主持有。
+连接串、生成 ID 或原错误。context 中 nalog 任务标识继续关联，日志管理器由宿主持有。
 
-当前不提供代码生成、自动事务、never 模式、写入 API、单行或标量快捷入口、结果流、共享缓存、
+当前不提供代码生成、自动事务、never 模式、DDL、单行或标量快捷入口、结果流、共享缓存、
 提交后失效或数据库通知。业务可以按本入口构造明确的 typed DAO，后续能力须按各自合同接入。

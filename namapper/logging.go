@@ -43,22 +43,48 @@ func observePreparation(ctx context.Context, success bool) {
 // - success：全部查询及关闭是否成功；成功不代表外层事务已经提交。
 // 返回：成功DEBUG与恢复INFO，调用拒绝和容量WARN，执行、解码、关闭或异常ERROR，取消单独INFO。
 func (s *queryState[T]) observe(ctx context.Context, category, rows int, success bool) {
+	observeExecution(ctx, "query", s.client.identity.Generation, s.slot, &s.faults, category, uint64(rows), success)
+}
+
+// observe 业务作用：在真实DML、结果核验与关闭退出后记录有限写入事实，不输出生成ID、参数或SQL。
+// 参数说明：
+// - ctx：原事务任务元数据。
+// - category：来源、参数、驱动、结果、影响容量、关闭或异常固定类别。
+// - affected：协议确认的影响量，失败时不表示结果已交付或外层已提交。
+// - success：执行、结果与关闭是否全部成功。
+// 返回：成功DEBUG与恢复INFO，来源、参数及容量WARN，驱动、结果、关闭及异常ERROR，协作取消INFO。
+func (s *commandState) observe(ctx context.Context, category int, affected uint64, success bool) {
+	observeExecution(ctx, "command", s.client.identity.Generation, s.slot, &s.faults, category, affected, success)
+}
+
+// observeExecution 业务作用：统一读写的固定诊断规则，使失败保护与真实收尾先于日志，不把敏感结果混入默认事件。
+// 参数说明：
+// - ctx：原任务元数据。
+// - kind：本包固定的query或command，不从请求派生。
+// - generation：原来源的进程内代际。
+// - slot：冻结方法目录内的位置。
+// - faults：预留的七个固定来源门禁。
+// - category：本次固定失败类别。
+// - rows：集合行数或影响量，只在成功DEBUG中观察。
+// - success：执行及全部收尾是否成功。
+// 返回：有限级别与恢复事件；不持事务或目录控制锁输出，不调用错误或结果的任意格式化。
+func observeExecution(ctx context.Context, kind string, generation uint64, slot int, faults *[7]nalog.EventGate, category int, rows uint64, success bool) {
 	if success {
-		for i := range s.faults {
-			if event := s.faults[i].Recovery(); event.Emit {
-				queryLogger.InfoContext(ctx, "MySQL Mapper query recovered", "operation", "query_recovered", "source_generation", s.client.identity.Generation, "method_slot", s.slot, "category", i, "suppressed", event.Suppressed)
+		for i := range faults {
+			if event := faults[i].Recovery(); event.Emit {
+				queryLogger.InfoContext(ctx, "MySQL Mapper "+kind+" recovered", "operation", kind+"_recovered", "source_generation", generation, "method_slot", slot, "category", i, "suppressed", event.Suppressed)
 			}
 		}
-		queryLogger.DebugContext(ctx, "MySQL Mapper query completed", "operation", "query_completed", "source_generation", s.client.identity.Generation, "method_slot", s.slot, "rows", rows)
+		queryLogger.DebugContext(ctx, "MySQL Mapper "+kind+" completed", "operation", kind+"_completed", "source_generation", generation, "method_slot", slot, "rows", rows)
 		return
 	}
-	if event := s.faults[category].Failure(); event.Emit {
+	if event := faults[category].Failure(); event.Emit {
 		if ctx.Err() != nil && category != 5 && category != 6 {
-			queryLogger.InfoContext(ctx, "MySQL Mapper query canceled", "operation", "query_canceled", "source_generation", s.client.identity.Generation, "method_slot", s.slot, "category", category, "suppressed", event.Suppressed)
+			queryLogger.InfoContext(ctx, "MySQL Mapper "+kind+" canceled", "operation", kind+"_canceled", "source_generation", generation, "method_slot", slot, "category", category, "suppressed", event.Suppressed)
 		} else if category == 0 || category == 1 || category == 4 {
-			queryLogger.WarnContext(ctx, "MySQL Mapper query refused", "operation", "query_refused", "source_generation", s.client.identity.Generation, "method_slot", s.slot, "category", category, "suppressed", event.Suppressed)
+			queryLogger.WarnContext(ctx, "MySQL Mapper "+kind+" refused", "operation", kind+"_refused", "source_generation", generation, "method_slot", slot, "category", category, "suppressed", event.Suppressed)
 		} else {
-			queryLogger.ErrorContext(ctx, "MySQL Mapper query failed", "operation", "query_failed", "source_generation", s.client.identity.Generation, "method_slot", s.slot, "category", category, "suppressed", event.Suppressed)
+			queryLogger.ErrorContext(ctx, "MySQL Mapper "+kind+" failed", "operation", kind+"_failed", "source_generation", generation, "method_slot", slot, "category", category, "suppressed", event.Suppressed)
 		}
 	}
 }

@@ -1,5 +1,5 @@
-// Package namapper 提供固定来源、静态声明与同源事务绑定的MySQL强类型结果集查询。
-// 查询只加入已存在的命名事务，行解码、资源关闭与诊断完成前保留原作用域责任。
+// Package namapper 提供固定来源、静态声明与同源事务绑定的MySQL强类型查询及DML命令。
+// 读写只加入已存在的命名事务，参数回调、行解码、资源关闭与诊断完成前保留原作用域责任。
 package namapper
 
 import (
@@ -10,9 +10,9 @@ import (
 	"nasa/natx"
 )
 
-var ErrInvalid = errors.New("namapper: invalid MySQL query declaration")
+var ErrInvalid = errors.New("namapper: invalid MySQL declaration")
 var ErrDriverUnsupported = errors.New("namapper: unsupported MySQL source driver")
-var ErrMethodMismatch = errors.New("namapper: method does not match bound MySQL query")
+var ErrMethodMismatch = errors.New("namapper: method does not match bound MySQL operation")
 
 type ClientConfig struct {
 	Source  *natx.Source
@@ -30,7 +30,7 @@ type clientState struct {
 	observer *core.MapperCallObserver
 }
 
-// NewClient 业务作用：冻结实际MySQL来源与静态方法目录，禁止查询按名称回退到默认池或同名新代际。
+// NewClient 业务作用：冻结实际MySQL来源与静态方法目录，禁止读写按名称回退到默认池或同名新代际。
 // 参数说明：
 // - ctx：独立启动context，不得携带事务或独占会话；只用于控制资格及日志元数据。
 // - config：宿主已准备的Source与方法目录，本client不接管来源或连接池的关闭责任。

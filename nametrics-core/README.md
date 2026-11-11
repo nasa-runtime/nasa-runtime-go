@@ -84,6 +84,25 @@ Snapshot.Series和LabelBytes分别交付本次实际序列与标签字节占用�
 不能把用户、请求、任意key或错误正文不断替换进同一个样本位置。快照校验也不证明业务动作已发生，
 样本的采集时序和外部事实仍由原组件负责。
 
-本包当前提供不可变定义、预算合同和整批样本校验，不提供可变累加写入、指标源所有权、全局Hub、运行时拒绝诊断、
-Prometheus或OTLP统一出口。静态预算不预留任何后台诊断序列。Mapper自己的观察源及有界文本见
+## 有界Prometheus文本
+
+Snapshot.Prometheus(ctx, limits)只编码已经审计并冻结的原值，不重新调用采集方。
+PrometheusLimits.MaxBytes是完整文本的字节上限，默认1MiB，允许1字节至16MiB，
+与标签累计字节和静态序列预算分别生效。超限返回ErrPrometheusCapacity及nil，
+取消返回context错误及nil，均不交付部分族、桶或正文。底层文本缓冲区容量也不超过MaxBytes，
+返回字节独立持有。
+
+按目录名称顺序为每个族输出一次HELP和TYPE；同族样本保持输入顺序，
+没有样本的族仍输出声明，完全空的目录输出空正文。每批先按族分组一次，不逐族反复扫描全部样本。
+Counter直接输出完整十进制uint64；Gauge和sum以浮点文本编码，NaN、+Inf和-Inf分别保留。
+HistogramValue.Buckets在出口转换为饱和累计le桶，包含+Inf、sum和count，不改变原数组。
+桶上界使用原Unit的数值，不隐式转换为秒。Saturated元数据不展开成新的文本标签或序列。
+
+标签值转义反斜杠、双引号及换行，HELP转义反斜杠及换行。内容类型常量
+PrometheusContentType为text/plain; version=0.0.4; charset=utf-8。
+调用者先取得完整正文，再交给自己管理的传输层；访问控制、请求与写入期限、网络错误处理均由宿主管理。
+编码不执行I/O，不监听端口或安装HTTP路由，也不把取消当作原业务动作已经停止的证据。
+
+本包当前提供不可变定义、预算合同、整批样本校验和有界文本，不提供可变累加写入、指标源所有权、
+全局Hub、运行时拒绝诊断、自动采集、HTTP或OTLP服务。静态预算不预留任何后台诊断序列。Mapper自己的观察源及有界文本见
 [namapper-core](../namapper-core/README.md#有界结构化指标源)；它们当前没有自动注册到这个目录。

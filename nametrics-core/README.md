@@ -2,7 +2,8 @@
 
 中立的静态指标目录。启动时整批审计指标定义和完整标签域的最坏序列预算，取得冻结的族资格，
 让不同业务组件在合并指标前共享名称、类型、标签顺序、单位和直方图语义。
-实际样本可以按原目录做整批校验并冻结为独立快照，多个原目录也可以显式分组并合并各自快照。
+实际样本可以按原目录做整批校验并冻结为独立快照，也可以用预分配记录器累计原生指标；
+多个原目录可以显式分组并合并各自快照。
 本包不拥有数据库、采集器、后台任务或网络监听器。
 
 ## 冻结目录
@@ -34,6 +35,18 @@ Help为非空单行UTF-8，Help和Unit均拒绝NUL、回车与换行。
 ## 使用
 
 ```go
+domain, err := nametrics_core.NewLabelDomain(nametrics_core.LabelDomainConfig{
+    LabelNames: []string{"outcome"},
+    Values: [][]string{
+        {"ok"},
+        {"error"},
+        {"cancelled"},
+    },
+    Limits: nametrics_core.DefaultLabelDomainLimits(),
+})
+if err != nil {
+    return err
+}
 catalog, err := nametrics_core.NewCatalog([]nametrics_core.FamilyConfig{
     {
         Descriptor: nametrics_core.Descriptor{
@@ -43,6 +56,7 @@ catalog, err := nametrics_core.NewCatalog([]nametrics_core.FamilyConfig{
             LabelNames: []string{"outcome"},
         },
         MaxLabelSets: 3,
+        Domain: domain,
     },
 }, nametrics_core.DefaultLimits())
 if err != nil {
@@ -128,6 +142,53 @@ PrometheusContentType为text/plain; version=0.0.4; charset=utf-8。
 调用者先取得完整正文，再交给自己管理的传输层；访问控制、请求与写入期限、网络错误处理均由宿主管理。
 编码不执行I/O，不监听端口或安装HTTP路由，也不把取消当作原业务动作已经停止的证据。
 
+## 原生固定域记录器
+
+NewRecorder(catalog, limits)要求全部指标族都绑定固定Domain，按完整许可组合预分配所有单元，
+零值单元也始终参与快照。构造时先审计全部标签值的累计字节，再分配单元；
+limits使用SnapshotLimits，默认1MiB、允许1字节至16MiB，不足返回ErrCapacity，
+未封闭的族或无效目录返回ErrInvalid。空目录合法。
+
+Recorder.Catalog交付原目录的独立句柄。用原Family资格及固定Labels调用Bind取得Instrument，
+名称和内容相同的新目录不能替代原资格。域外值或标签形状不符返回ErrSampleInvalid，
+Bind不会新增单元。构造后不再注册标签、扩大容量或按请求建立状态表。
+公开Recorder、Catalog或绑定时的Labels重新赋值不会重绑已有Instrument。
+
+Instrument.Add(delta)只更新counter，完整uint64增量饱和累加，溢出后保留最大值并标记Saturated。
+Set(value)只更新float64 gauge，覆盖当前值并保留负数、NaN及正负无限值。
+Observe(value)只更新histogram，按原Unit把值计入首个满足value<=bound的有限桶，
+否则进入无限桶；同步累计非累计桶、浮点sum和饱和count。NaN进入无限桶并使sum保留NaN。
+零值Instrument返回ErrInvalid，使用不匹配的方法返回ErrSampleInvalid，拒绝不改变任何值。
+
+例如，固定counter族可以在启动时绑定一次，再用于业务计数：
+
+```go
+recorder, err := nametrics_core.NewRecorder(catalog, nametrics_core.DefaultSnapshotLimits())
+if err != nil {
+    return err
+}
+family, err := catalog.Lookup("orders_requests_total")
+if err != nil {
+    return err
+}
+completed, err := recorder.Bind(family, []nametrics_core.Label{
+    {
+        Name: "outcome",
+        Value: "ok",
+    },
+})
+if err != nil {
+    return err
+}
+err = completed.Add(1)
+```
+
+Recorder.Snapshot(ctx, limits)读取全部单元并通过原目录冻结为独立Snapshot，可直接参与Group.Merge或文本编码。
+本次标签预算小于完整预分配域时返回ErrCapacity，取消不交付部分单元。
+每个单元在同一锁内读写，直方图count与桶的饱和和保持一致；跨单元不承诺整体同一时刻。
+锁内只处理本地数值和数组，不调用宿主代码或执行I/O。返回值独立，可并发记录和读取。
+记录器不创建采集循环、监听端口或登记全局Hub。
+
 ## 多目录与快照合并
 
 NewGroup(catalogs, limits)冻结原Catalog集合并审计完整公共命名空间。
@@ -156,7 +217,7 @@ SnapshotLimits在合并后的全部标签值上累计计费，不能按每个来
 例如，分别使用mysql和postgresql标签的相同指标合同可以合并；
 同一PostgreSQL来源的两份驱动视图若具有相同标签域，则拒绝重复计数。
 
-本包当前提供不可变定义、预算合同、整批样本校验、目录组、快照合并和有界文本，不提供可变累加写入、指标源所有权、
+本包当前提供不可变定义、预算合同、固定域原生记录器、整批样本校验、目录组、快照合并和有界文本，不提供外部指标源管理、
 全局Hub、运行时拒绝诊断、自动采集、HTTP或OTLP服务。静态预算不预留任何后台诊断序列。Mapper自己的观察源及有界文本见
 [namapper-core](../namapper-core/README.md#有界结构化指标源)；可使用其
 [显式中立指标桥](../namapper-core/README.md#显式中立指标桥)生成固定目录及受检快照，没有全局自动注册。

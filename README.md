@@ -48,7 +48,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [natx](natx/README.md) | `nasa/natx` | 本地SQL事务、命名来源、提交后通知、PostgreSQL提交结果证据、有界独占会话、健康返池的受控prepared查询、原连接结构化事务与pgx底层清理排干 |
 | [namigrate-core](namigrate-core/README.md) | `nasa/namigrate-core` | 有界迁移元数据、不可变历史差异、dirty与checksum门禁、冻结运行模式与锁预算；不执行数据库迁移 |
 | [namapper-core](namapper-core/README.md) | `nasa/namapper-core` | 受检分页、同步借用批次、结构化PostgreSQL/MySQL占位符、按方言隔离的trim/where/set、白名单排序、有界缓存身份、显式强类型/有界JSON codec、静态目录、逻辑调用、数据库尝试、独立流观测、冻结慢阈值计数、有界结构化指标源与Prometheus文本；不拥有数据库或事务 |
-| [nametrics-core](nametrics-core/README.md) | `nasa/nametrics-core` | 冻结中立指标定义、有序标签合同、直方图展开名称冲突审计与完整标签域序列预算；不拥有采集器或网络出口 |
+| [nametrics-core](nametrics-core/README.md) | `nasa/nametrics-core` | 冻结中立指标定义、有序标签合同、直方图展开名称冲突审计、完整标签域序列预算与整批受检快照；不拥有采集器或网络出口 |
 | [namapper](namapper/README.md) | `nasa/namapper` | 固定MySQL来源的强类型集合/单行/标量查询、同步逐行结果流、auto/mandatory/never查询连接选择、mandatory写命令、受控Scan、无符号结果、数据库尝试、流首行/消费占用、慢执行计数、结构化指标源与有界Prometheus文本；不创建池或隐式事务 |
 | [namapper-pgsql](namapper-pgsql/README.md) | `nasa/namapper-pgsql` | 固定PostgreSQL来源的强类型集合/单行/标量查询、同步逐行结果流及DML命令、pq/pgx驱动、auto/mandatory/never查询连接选择、mandatory写命令、真实prepared绑定、受控Scan、影响量门禁、数据库尝试、流首行/消费占用、慢执行计数、结构化指标源与有界Prometheus文本；不创建池或自动事务 |
 | [namigrate](namigrate/README.md) | `nasa/namigrate` | 固定原生MySQL同会话迁移门禁、冻结SQLx脚本、显式Apply与dirty保护、提交未知及确认下界、有界历史与真实关闭 |

@@ -756,6 +756,81 @@ reference必须是精确小写secret://加合法材料ID：总长1至128字节�
 准备与恢复INFO，输入、缺失及期限WARN，绑定、读取和异常ERROR，取消INFO；
 固定故障来源限频，事件不输出材料ID、引用、字节、摘要或原错误，保留显式任务关联。
 
+## 固定抓取配置计划
+
+ConfigSnapshot.MetricsScrape 冻结同一快照的观测启用状态、Prometheus传输声明和抓取设置，
+只准备计划，不读取凭据、安装路由或建立监听器：
+
+```yaml
+grafana:
+  observability:
+    enabled: true
+    prometheus:
+      export_mode: scrape
+      scrape:
+        listener: web
+        path: /metrics
+        max_concurrent_requests: 4
+        request_timeout_ms: 2000
+        auth:
+          mode: bearer
+          token: secret://metrics/bearer
+```
+
+enabled缺失默认false，只接受原生bool。export_mode默认scrape；未知值拒绝，
+活跃的remote_write或both返回ErrMetricsScrapeUnsupported，不能静默丢失主动推送责任。
+缺失观测段得到停用默认计划，显式null或错误容器类型拒绝。
+observability、prometheus、scrape和auth拒绝未知字段；已知identity、collectors、provisioning和remote_write子树
+在本入口只确认对象形状，其完整业务验证仍由对应消费者执行。
+
+Endpoint交付独立元数据，包含Listener、可选Bind、Path、MaxConcurrentRequests、ReadTimeout和Authentication。
+listener只接受dedicated或web，默认dedicated；Bind省略为nil，出现时必须是IPv4或带方括号IPv6的字面IP:port，
+允许端口0，不支持DNS或IPv6 zone，不清洗或规范化原文。
+本计划不决定实际监听地址、平台曝光策略、Web端口或context_path前缀；这些仍由宿主复验和装配。
+
+path默认/metrics，必须以/开头、最多128个UTF-8字节，拒绝..、?、#、{、}、*及控制字符。
+校验保持字面路径，不解码百分号或替宿主执行实际路由匹配。
+max_concurrent_requests默认4，严格整数1至32；request_timeout_ms默认2000，严格整数100至10000。
+字符串或浮点数不做隐式转换。这些配置范围用于抓取声明，HTTPConfig的ReadTimeout仍只约束读者与编码，
+网络连接和实际写入期限沿HTTP宿主合同。
+
+```go
+plan, err := snapshot.MetricsScrape(ctx)
+if err != nil {
+    return err
+}
+enabled, err := plan.Enabled()
+if err != nil {
+    return err
+}
+if !enabled {
+    return nil
+}
+httpConfig, err := plan.HTTPConfig(ctx, nametrics_http.DefaultConfig())
+if err != nil {
+    return err
+}
+options := napp.DefaultMetricsHTTPOptions()
+options.ReaderOwner = "observations"
+options.HTTP = httpConfig
+```
+
+HTTPConfig保留宿主读者以及目录、快照、文本预算，只应用本计划的请求并发、期限和认证。
+不调用读者元数据或数据读取；输出可交给NewHandler，也可置入MetricsHTTPOptions后由应用准备。
+base.AccessToken必须为空，防止已有显式认证被配置覆盖。
+停用计划返回ErrMetricsScrapeDisabled，不因调用装配而启用或读取材料。
+
+auth.mode默认none，只接受none或bearer；token出现时始终要求原生字符串，显式null拒绝。
+启用的bearer必须声明合法secret://引用，HTTPConfig沿计划捕获的原快照调用MetricsAccessToken，
+因此配置换代不会把旧路径和新材料拼接。缺失或销毁材料、非法字节及取消返回零配置，不提供匿名回退。
+none不读取闲置token字段。计划借用原材料集合，宿主须在实际准备期间维持其存活。
+
+Enabled与Endpoint不授予监听或关闭权；Endpoint.Bind修改不会改变计划，默认及结构化格式化保持配置和引用私有。
+宿主用同一快照准备部署Identity，将组件和Web消费者接入依赖图，再按Endpoint.Path挂载BindMetricsHTTP返回的路由。
+本入口不提供remote-write、平台controller或自动资源采样。
+计划与HTTP配置准备分别使用固定故障门禁，准备/恢复INFO、结构/停用/不支持/期限WARN、来源和异常ERROR，
+取消INFO；不输出路径、地址、引用或外部错误，保留显式任务关联。
+
 ## 执行、调度与容量
 
 `nabudget.New(capacity)` 建立正的固定容量，`TryAcquire` 满载立即拒绝。许可在真实工作结束后 Release，值副本共享一次释放状态。Close 仅停止新许可，Wait 可以在取消后重新调用。

@@ -156,3 +156,5 @@ OTLP、remote-write或外部监控平台控制。固定部署身份可先通过n
 外层资源借用还包含真实响应及资源终态日志，使组件关闭等待这段责任归还。
 需要显式组件装配时，可使用 napp.NewMetricsHTTPComponent 绑定Reader资源、固定身份和HTTP配置，
 由应用准备、停止和排干；Web宿主仍负责监听器与路由。
+抓取声明可由 napp.ConfigSnapshot.MetricsScrape 冻结为计划，用HTTPConfig准备同代认证和请求预算，
+再交给本包构造；Endpoint中的监听归属与字面路径仍由宿主装配。

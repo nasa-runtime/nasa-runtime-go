@@ -1,6 +1,6 @@
 # namapper-core
 
-分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、有界缓存身份、强类型 codec 与静态方法目录。分页保留正 limit、非负 offset 及
+分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、有界缓存身份、强类型 codec、静态方法目录与逻辑调用观测。分页保留正 limit、非负 offset 及
 int64 范围；批次借用原切片，不改变事务边界；PostgreSQL 渲染按绑定节点分配序号，MySQL 渲染
 独立问号参数；排序只从已冻结目录选择字段与有限方向。
 
@@ -259,4 +259,38 @@ Datasource、Operation、TxMode 与 SQLTemplate。同一 Method 只能声明一�
 权限；TxMode 也不自行创建或加入事务。宿主 adapter 必须把真实执行路径绑定到相应声明。
 模板没有经过 SQL 渲染或语法审核，目录不选择数据源、不执行 SQL、不安装全局目录，也不自动采集指标。
 
-本包当前不提供动态模板解析、typed Mapper、缓存存取或数据库执行指标。
+## 逻辑调用观测
+
+NewMapperCallObserver 为一个冻结目录预留固定方法单元。ObserveMapperCall 接收原 context、观测域、
+原目录中的 MapperMethod 及同步业务正文，返回正文的原结果和错误；同名方法或相同槽位不能加入
+另一目录的观测域。观测域和目录互相独立，不修改静态声明，不安装全局指标或启动后台任务。
+
+正文开始前占用一个在途数，默认路径为 MapperCallPreExecution。正文通过 MapperCallScope.SetPath
+选择 MapperCallCache、MapperCallDatabase 或 MapperCallPreExecution，最终一次有效选择决定逻辑
+归属；未知领域值拒绝。正文及其 defer 全部退出后封闭作用域、发布唯一终态并归还在途数，迟到
+SetPath 返回 ErrMapperCallClosed。正文必须等待自己的子工作结束，本入口不监督逃逸的后台任务。
+
+| 终态 | 判定 |
+| --- | --- |
+| MapperCallOK | 正文返回 nil 错误，保留明确成功；原 context 在执行中取消不会把已成功结果改成失败 |
+| MapperCallNotFound | 错误链匹配 ErrMapperNotFound，未找到与成功共用耗时累计类别 |
+| MapperCallError | 其它显式错误，完整保留原错误 |
+| MapperCallCancelled | 入口已取消、错误链匹配 context 取消或期限，或正文通过 Goexit 退出 |
+| MapperCallPanic | 正文或错误分类展开，记录后继续传播原 panic 值，包括 panic(nil) |
+
+错误同时携带取消与未找到时优先记录取消。入口已经取消时不调用正文，仍记录一次执行前取消；
+执行中取消不会另起 goroutine 提前返回或归还在途数。异常收尾只更新有限计数，不输出日志、调用
+业务 observer 或发送通知。业务结果不因日志级别、慢阈值或通知开关改变。
+
+Snapshot 按目录顺序交付独立视图，每个方法包含 Open、三种路径乘五种终态的 Completed，以及
+成功、失败、取消三个 Durations 累计单元。Count 可用固定枚举读取完成量；Durations 的顺序为
+成功、失败、取消，每项包含 Count、Nanoseconds 和 Saturated。耗时使用单调时钟覆盖正文及 defer，
+不含最终计数单元发布的等待；累计超过 uint64 时保持最大值并设置饱和标记，不环绕。
+单个方法快照内部自洽，不同方法并非同一时刻的整体原子视图，修改快照不会改写原计数。
+
+这是逻辑方法指标。SetPath 只描述由 adapter 明确选择的逻辑路径，选择 Database 不证明执行过 SQL，
+也不增加物理数据库操作、行数或流指标；缓存命中不会因此伪造数据库访问。本入口不自动包裹已有
+DAO、不确认来源资格，也不提供直方图、Prometheus 或 OTLP 出口。物理 SQL 与连接等待的独立边界
+仍须由数据库 adapter 管理，SQLTemplate 不作为动态指标标签。
+
+本包当前不提供动态模板解析、typed Mapper、缓存存取或物理数据库执行指标。

@@ -137,6 +137,18 @@ func (q *Query[T]) Run(ctx context.Context, args []any) ([]T, error) {
 // - category：保留固定失败阶段供资源退出后的诊断使用。
 // 返回：全部行或真实原因；Rows和Stmt的Close返回及已进入Scan完成前不会退出。
 func (s *queryState[T]) execute(ctx context.Context, conn natx.DBTX, args []any, category *int) (values []T, err error) {
+	return s.collect(ctx, conn, args, category, false)
+}
+
+// collect 业务作用：统一真实prepared查询、受控行映射及关闭责任，首行模式不让剩余行进入宿主解码器。
+// 参数说明：
+// - ctx：原事务context，各阶段不刷新预算。
+// - conn：绑定Source复验后的原事务连接。
+// - args：已冻结外层列表的prepared参数。
+// - category：保存固定执行阶段，供事务保护生效后的观察使用。
+// - first：是否只映射首行，其余响应仍由实际Rows.Close收尾。
+// 返回：完整首行或有界集合；读取、解码或关闭失败不交付部分结果，原异常继续沿当前作用域退出。
+func (s *queryState[T]) collect(ctx context.Context, conn natx.DBTX, args []any, category *int, first bool) (values []T, err error) {
 	*category = 2
 	statement, cause := conn.PrepareContext(ctx, s.sql)
 	if cause != nil {
@@ -192,7 +204,11 @@ func (s *queryState[T]) execute(ctx context.Context, conn natx.DBTX, args []any,
 			cause: ErrColumnCapacity,
 		}
 	}
-	values = make([]T, 0, min(s.maximum, 64))
+	capacity := min(s.maximum, 64)
+	if first {
+		capacity = 1
+	}
+	values = make([]T, 0, capacity)
 	for rows.Next() {
 		if len(values) == s.maximum {
 			*category = 4
@@ -210,6 +226,9 @@ func (s *queryState[T]) execute(ctx context.Context, conn natx.DBTX, args []any,
 			}
 		}
 		values = append(values, value)
+		if first {
+			break
+		}
 	}
 	if cause := rows.Err(); cause != nil {
 		return nil, queryFailure{

@@ -38,7 +38,7 @@ func observePreparation(ctx context.Context, success bool) {
 // observe 业务作用：在真实查询与资源退出后记录有限阶段事实，保留恢复及容量观察，不展开原错误、参数或SQL。
 // 参数说明：
 // - ctx：原事务及任务日志元数据。
-// - category：source、arguments、driver、decode、capacity、close或aborted七个固定类别。
+// - category：source、arguments、driver、decode、capacity、close、aborted七个故障类别，另有正常未命中类别。
 // - rows：已完整收集的行数，失败路径不表示已交付。
 // - success：全部查询及关闭是否成功；成功不代表外层事务已经提交。
 // 返回：成功DEBUG与恢复INFO，调用拒绝和容量WARN，执行、解码、关闭或异常ERROR，取消单独INFO。
@@ -64,16 +64,20 @@ func (s *commandState) observe(ctx context.Context, category int, affected uint6
 // - generation：原来源的进程内代际。
 // - slot：冻结方法目录内的位置。
 // - faults：预留的七个固定来源门禁。
-// - category：本次固定失败类别。
+// - category：七个固定故障类别或正常未命中，不从请求派生。
 // - rows：集合行数或影响量，只在成功DEBUG中观察。
 // - success：执行及全部收尾是否成功。
 // 返回：有限级别与恢复事件；不持事务或目录控制锁输出，不调用错误或结果的任意格式化。
 func observeExecution(ctx context.Context, kind string, generation uint64, slot int, faults *[7]nalog.EventGate, category int, rows uint64, success bool) {
-	if success {
+	if success || category == 7 {
 		for i := range faults {
 			if event := faults[i].Recovery(); event.Emit {
 				queryLogger.InfoContext(ctx, "MySQL Mapper "+kind+" recovered", "operation", kind+"_recovered", "source_generation", generation, "method_slot", slot, "category", i, "suppressed", event.Suppressed)
 			}
+		}
+		if !success {
+			queryLogger.DebugContext(ctx, "MySQL Mapper "+kind+" not found", "operation", kind+"_not_found", "source_generation", generation, "method_slot", slot)
+			return
 		}
 		queryLogger.DebugContext(ctx, "MySQL Mapper "+kind+" completed", "operation", kind+"_completed", "source_generation", generation, "method_slot", slot, "rows", rows)
 		return

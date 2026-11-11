@@ -27,7 +27,7 @@ NewQuery 接收 QueryConfig，冻结方法、节点渲染结果、绑定数、Ma
 | Operation | query |
 | TxMode | mandatory |
 | SQLTemplate | 与 RenderMySQL 的最终 SQL 完全相同 |
-| MaxRows | 1 至 MaxQueryRows，即 65536 |
+| MaxRows | 集合入口 Run 的上限，1 至 MaxQueryRows，即 65536 |
 | Decode | 必填同步函数，接收 Row 并返回一个业务值 |
 
 SQL 节点遵守 namapper-core 的引用、参数与展开预算。构造不准备远端语句或验证列存在；声明冻结
@@ -134,6 +134,34 @@ sql.RawBytes 目标拒绝，避免借用字节跨下一行失效。
 结果切片独立，不深复制业务类型的对象图；映射器须为每行产生符合业务寿命的结果。行数与列数上限
 不约束单列字节数、驱动解析内存或业务对象图，宿主仍需限制查询列、值大小和解码器分配。
 
+## 必需单行与可选单行
+
+同一 Query 还提供 One 与 Optional，都只映射结果首行，不验证唯一性，不按集合 MaxRows 扫描
+额外行。多行时选择 SQL 返回顺序中的第一行，宿主须通过唯一条件或明确 ORDER BY 保证业务顺序。
+不自动增加 LIMIT，关闭结果时驱动仍可能读取剩余响应，服务器执行成本和关闭期限由原 SQL 与
+连接器 I/O 配置约束。
+
+```go
+var account Account
+err = orders.Run(ctx, func(txCtx context.Context) error {
+    var err error
+    account, err = query.One(txCtx, []any{id})
+    return err
+})
+if err != nil {
+    return err
+}
+```
+
+One 无行时返回零值与 ErrNotFound，errors.Is 可以识别。未命中裁决发生在同源嵌套作用域内，
+即使调用方忽略该错误，外层仍只能回滚。需要允许缺失并继续事务时，使用
+`value, found, err := query.Optional(txCtx, []any{id})`：空结果为零值、false、nil，不把业务值的
+零值当作是否命中的依据；成功首行返回 true。
+
+两种入口都沿用原行列门禁、一次 Scan、真实 Scanner/defer 等待、晚到扫描拒绝及 Rows/Stmt.Close
+责任。关闭或解码失败不交付已经映射的首行。One 的正常未命中记录 DEBUG，不进入警告或 ERROR
+副本；成功完成的空读取同样解除之前固定类别的故障观察。
+
 ## 写命令与结果
 
 NewCommand 接收 CommandConfig，冻结 Method、Nodes 与正 MaxAffectedRows。目录中的 Driver、
@@ -234,11 +262,13 @@ Source.Close 等待超时保留尚未退出的责任，可再次观察；来源�
 
 Client.Calls 返回静态目录的逻辑调用快照。SQL 准备前保留执行前路径，真正开始 Prepare 后进入
 Database 逻辑路径；这里不提供独立物理 SQL、行数或流指标，不因模板声明就伪造数据库完成。
+同一 Query 的 Run、One 与 Optional 共用目录方法身份；One 无行计 NotFound，Optional 的合法
+空结果计 OK。计数表示本次方法结果，不能据此推断外层事务已经提交。
 
 日志通过 nalog.For("namapper")。来源、查询与命令绑定 INFO，普通成功 DEBUG，拒绝和容量 WARN，
 驱动、解码、命令结果、关闭与异常 ERROR，协作取消 INFO；固定类别限频并保留恢复和抑制数。关闭失败不因
 同时取消而降为普通取消。字段只含来源代际、目录槽位、固定类别与有界行数，不输出 SQL、参数、
 连接串、生成 ID 或原错误。context 中 nalog 任务标识继续关联，日志管理器由宿主持有。
 
-当前不提供代码生成、自动事务、never 模式、DDL、单行或标量快捷入口、结果流、共享缓存、
+当前不提供代码生成、自动事务、never 模式、DDL、标量快捷入口、结果流、共享缓存、
 提交后失效或数据库通知。业务可以按本入口构造明确的 typed DAO，后续能力须按各自合同接入。

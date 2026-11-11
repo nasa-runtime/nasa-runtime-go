@@ -1,6 +1,6 @@
 # namapper-core
 
-分页绑定值、同步批次划分、结构化 SQL 节点与固定白名单排序。分页保留正 limit、非负 offset 及
+分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合与固定白名单排序。分页保留正 limit、非负 offset 及
 int64 范围；批次借用原切片，不改变事务边界；PostgreSQL 渲染按绑定节点分配序号，文本中的问号
 操作符不改写；排序只从已冻结目录选择字段与有限方向。
 
@@ -92,5 +92,27 @@ OrderRequest 是待校验材料，业务仍须先检查外部解码错误，不�
 
 业务必须根据查询语义明确批准目录，字段形状合法不证明列存在、可读权限、索引或分页快照稳定。
 名称不 trim 或折叠大小写，SQL 保留原字段拼写并使用数据库的普通标识符规则，不自动添加引号。
+
+## 动态 trim、where 与 set
+
+NewSQLTrim 冻结 SQLTrimConfig 中受信的 Prefix、Suffix、PrefixOverrides 与 SuffixOverrides。
+常见 WHERE 策略使用 Prefix 为 WHERE、PrefixOverrides 为 AND 和 OR；SET 策略使用 Prefix 为
+SET、两侧裁剪词为逗号。前后缀各最多 MaxSQLTrimAffixBytes 即 1024 字节，有效 UTF8 且无 NUL；
+每侧最多 MaxSQLTrimOverrides 即 16 个裁剪词，每项原文本最多 MaxSQLTrimTokenBytes 即 64 字节。
+裁剪词只能是普通 ASCII 词或逗号，空词和任意替换表达式拒绝。
+
+SQLTrim.Apply 接收已选择的结构化节点，先核实总预算与引用结构，再按声明顺序在首尾各删除一个
+完整匹配词。关键字忽略 ASCII 大小写，但不能从 ANDROID 等标识符中删除 AND；逗号作为分隔符
+匹配，与相邻值是参数、数字、字面量还是字段无关。每侧只处理第一个匹配项一次，不循环吞掉多个
+运算符或分隔符。Unicode 边缘空白、美元或 Unicode 标识符的歧义词边界明确拒绝。
+
+空节点、空白正文或裁空条件返回有效空文本节点和 false，不输出 WHERE、SET 或前后缀。非空返回
+冻结片段节点和 true，可继续嵌套或与原 SQLBind、SQLBindList 和其它节点组合；没有局部参数序号。
+最终 RenderPostgres 统一分配全局美元序号，再检查全部节点、完整 SQL 大小、绑定总数及绑定位置。
+前后缀不能把参数吞入引号、注释或标识符，失败没有部分 SQL。
+
+正文在裁剪前仍受普通节点和展开预算约束，裁剪不能绕过容量门禁；加上前后缀后再次核对 1MiB
+展开上限。局部片段通过不代表完整查询一定能通过最终预算。目录和已生成节点不受原候选列表变化
+影响，可并发独立应用；SQLTrim 的空指针和零值拒绝，默认格式化不展开静态 SQL 材料。
 
 本包当前不提供动态模板解析、typed Mapper、缓存或数据库观测。

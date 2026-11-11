@@ -23,6 +23,7 @@ const (
 	sqlText sqlNodeKind = iota + 1
 	sqlBind
 	sqlBindList
+	sqlFragment
 )
 
 type SQLNode struct {
@@ -80,20 +81,52 @@ func SQLBindList(count int) (SQLNode, error) {
 // - nodes：调用期间不得修改的文本、标量和非空列表节点，最多MaxSQLNodes项。
 // 返回：规范化文本与实际绑定数；容量、歧义文本或非执行位置绑定拒绝，不交付半成品，不执行SQL。
 func RenderPostgres(nodes []SQLNode) (string, int, error) {
-	if len(nodes) == 0 {
+	raw, maximum, binds, err := expandSQLNodes(nodes, false)
+	if err != nil {
+		return "", 0, err
+	}
+	sql, count, err := normalizePostgres(raw, maximum, false)
+	if err != nil {
+		return "", 0, err
+	}
+	if sql == "" || count != binds {
 		return "", 0, ErrSQLInvalid
 	}
+	return sql, count, nil
+}
+
+// sqlExpansionSize 业务作用：在分配前核实节点、绑定总数和完整展开量，内部片段也按最终全局序号计量。
+// 参数说明：
+// - nodes：本次固定节点顺序，不得并发修改。
+// - allowEmpty：只有动态片段允许没有节点，最终查询仍须非空。
+// 返回：展开字节数与绑定数；任何无效节点、内部计数不符或超限均拒绝，不构造部分SQL。
+func sqlExpansionSize(nodes []SQLNode, allowEmpty bool) (int, int, error) {
+	if len(nodes) == 0 && !allowEmpty {
+		return 0, 0, ErrSQLInvalid
+	}
 	if len(nodes) > MaxSQLNodes {
-		return "", 0, ErrSQLCapacity
+		return 0, 0, ErrSQLCapacity
 	}
 	bytes, binds := 0, 0
 	for _, node := range nodes {
 		switch node.kind {
 		case sqlText:
 			bytes += len(node.text)
+		case sqlFragment:
+			if len(node.text) > MaxSQLBytes || node.count < 0 || node.count > MaxSQLBinds-binds {
+				return 0, 0, ErrSQLCapacity
+			}
+			if strings.Count(node.text, "\x00") != node.count {
+				return 0, 0, ErrSQLInvalid
+			}
+			bytes += len(node.text) - node.count
+			for i := 0; i < node.count; i++ {
+				binds++
+				bytes += 1 + len(strconv.Itoa(binds))
+			}
 		case sqlBind, sqlBindList:
 			if node.count <= 0 || node.count > MaxSQLBinds-binds {
-				return "", 0, ErrSQLCapacity
+				return 0, 0, ErrSQLCapacity
 			}
 			for i := 0; i < node.count; i++ {
 				binds++
@@ -103,17 +136,30 @@ func RenderPostgres(nodes []SQLNode) (string, int, error) {
 				}
 			}
 		default:
-			return "", 0, ErrSQLInvalid
+			return 0, 0, ErrSQLInvalid
 		}
 		if bytes > MaxSQLBytes {
-			return "", 0, ErrSQLCapacity
+			return 0, 0, ErrSQLCapacity
 		}
+	}
+	return bytes, binds, nil
+}
+
+// expandSQLNodes 业务作用：全部预算通过后把结构化绑定转为内部标记，保留动态片段在最终查询中的统一编号来源。
+// 参数说明：
+// - nodes：原始标量、列表、受信文本或已经冻结的内部片段。
+// - allowEmpty：动态片段可为空；最终查询不开放该例外。
+// 返回：有界内部文本、完整展开上限与绑定数；拒绝时没有部分输出，不向宿主交付内部标记。
+func expandSQLNodes(nodes []SQLNode, allowEmpty bool) (string, int, int, error) {
+	bytes, binds, err := sqlExpansionSize(nodes, allowEmpty)
+	if err != nil {
+		return "", 0, 0, err
 	}
 	// 全部节点和展开总量先通过，才分配输出；内部NUL仅表示结构化bind，文本构造已经禁止该字节。
 	var raw strings.Builder
 	raw.Grow(bytes)
 	for _, node := range nodes {
-		if node.kind == sqlText {
+		if node.kind == sqlText || node.kind == sqlFragment {
 			raw.WriteString(node.text)
 			continue
 		}
@@ -124,22 +170,16 @@ func RenderPostgres(nodes []SQLNode) (string, int, error) {
 			raw.WriteByte(0)
 		}
 	}
-	sql, count, err := normalizePostgres(raw.String(), bytes)
-	if err != nil {
-		return "", 0, err
-	}
-	if sql == "" || count != binds {
-		return "", 0, ErrSQLInvalid
-	}
-	return sql, count, nil
+	return raw.String(), bytes, binds, nil
 }
 
 // normalizePostgres 业务作用：保持字面量、引用标识符与完整块注释内容，收紧不能安全规范化的SQL结构。
 // 参数说明：
 // - raw：已通过总量门禁的受信片段与内部NUL绑定标记。
 // - maximum：规范化前展开文本的已核定最大字节数。
+// - preserveBinds：动态片段保留内部标记，最终渲染才分配美元序号。
 // 返回：外部ASCII空白及逗号间隔规范化后的文本；绑定进入引号或注释、未知引用或未闭合结构拒绝。
-func normalizePostgres(raw string, maximum int) (string, int, error) {
+func normalizePostgres(raw string, maximum int, preserveBinds bool) (string, int, error) {
 	out := make([]byte, 0, maximum)
 	state := byte(0)
 	escapedString := false
@@ -238,8 +278,12 @@ func normalizePostgres(raw string, maximum int) (string, int, error) {
 				return "", 0, ErrSQLScope
 			}
 			binds++
-			out = append(out, '$')
-			out = strconv.AppendInt(out, int64(binds), 10)
+			if preserveBinds {
+				out = append(out, 0)
+			} else {
+				out = append(out, '$')
+				out = strconv.AppendInt(out, int64(binds), 10)
+			}
 			continue
 		}
 		if c == '\'' || c == '"' {

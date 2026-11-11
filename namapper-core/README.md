@@ -1,6 +1,6 @@
 # namapper-core
 
-分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合与固定白名单排序。分页保留正 limit、非负 offset 及
+分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序与标量缓存身份。分页保留正 limit、非负 offset 及
 int64 范围；批次借用原切片，不改变事务边界；PostgreSQL 渲染按绑定节点分配序号，文本中的问号
 操作符不改写；排序只从已冻结目录选择字段与有限方向。
 
@@ -115,4 +115,36 @@ SQLTrim.Apply 接收已选择的结构化节点，先核实总预算与引用结
 展开上限。局部片段通过不代表完整查询一定能通过最终预算。目录和已生成节点不受原候选列表变化
 影响，可并发独立应用；SQLTrim 的空指针和零值拒绝，默认格式化不展开静态 SQL 材料。
 
-本包当前不提供动态模板解析、typed Mapper、缓存或数据库观测。
+## 标量参数与缓存字段
+
+CacheNullArg、CacheBoolArg、CacheInt64Arg、CacheUint64Arg 和 CacheStringArg 接收明确参数名及实际
+绑定值，冻结不透明 CacheArg。名称为 1 至 MaxCacheArgNameBytes 即 64 字节普通 ASCII 标识符；
+参数对象和观察副本共享不可变事实，默认格式化不展开名称、标量或摘要，零值及空参数指针拒绝。
+
+整数完整保留 int64、uint64 范围，经过 JSON 值表示后不再区分原整数位宽。字符串必须是合法 UTF8，
+保留空串、控制字符、NUL 与 Unicode 内容，不 trim、规范化或进行 HTML 转义。空值与字符串 null、
+布尔值与同文字符串、整数与同文字符串各自具有不同 JSON 身份。
+
+CacheHashKey 使用实际最终 prepared SQL 及按占位符顺序排列的参数，输出共享缓存字段格式：
+
+```text
+sql:<最终SQL>:<参数一JSON的SHA256>:<参数二JSON的SHA256>
+```
+
+每个摘要为 64 个小写十六进制字符；没有绑定值时字段只有 sql: 与原 SQL。函数不再次规范化 SQL，
+名称不额外进入默认字段，参数顺序和重复项保留。宿主 adapter 负责提供与实际执行一致的完整绑定
+集合及顺序，不能把缺少参数、字段自洽或得到缓存身份当作获得查询权限。
+
+| 边界 | 合同 |
+| --- | --- |
+| MaxCacheArgJSONBytes | 每项实际 JSON 展开最多 1MiB，控制字符转义同样计量 |
+| MaxCacheArgs | 每次最多 4096 个绑定位置 |
+| MaxCacheIdentityJSONBytes | 各位置原 JSON 长度合计最多 4MiB，重复使用同对象仍逐位置计量 |
+| 最终 SQL | 1 至 MaxSQLBytes 字节、有效 UTF8 且无 NUL，原字节完整保留 |
+| MaxCacheHashKeyBytes | 字段最多为 4 加 MaxSQLBytes 加 65 乘 MaxCacheArgs 字节 |
+
+先核实全部参数和预算，再交付完整字段；失败没有半段字段。字段包含完整 SQL，属于显式缓存材料，
+普通诊断不输出完整字段。当前构造域限于上述标量，浮点数、集合、结构体与自定义后缀没有构造入口。
+本包不调用宿主 JSON 方法或选择编码器，也不执行查询、读写缓存、安装全局缓存或自动重试。
+
+本包当前不提供动态模板解析、typed Mapper、缓存存取或数据库观测。

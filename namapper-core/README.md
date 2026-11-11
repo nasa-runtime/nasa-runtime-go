@@ -357,7 +357,7 @@ Nanoseconds 保留每次单调观察的完整纳秒后再累计，不先把每�
 
 这是逻辑方法指标。SetPath 只描述由 adapter 明确选择的逻辑路径，选择 Database 不证明执行过 SQL，
 也不增加物理数据库操作、行数或流指标；缓存命中不会因此伪造数据库访问。本入口不自动包裹已有
-DAO、不确认来源资格，也不提供 Prometheus 或 OTLP 出口。物理 SQL 与连接等待的独立边界
+DAO、不确认来源资格；协议文本由指标源单独编码，网络出口由宿主管理。物理 SQL 与连接等待的独立边界
 仍须由数据库 adapter 管理，SQLTemplate 不作为动态指标标签。
 
 ## 数据库尝试观测
@@ -472,9 +472,35 @@ Count及饱和标记。时长出口以float64秒表示，精确纳秒仍可从�
 生命周期十一有限上界，Buckets各多一个无限桶；文本出口须自行计算累计前缀，不能把非累计桶直接
 当作Prometheus的le值。每个域内方法样本自洽，跨域及跨方法不提供整体原子快照。
 
-这个source提供只读结构化样本，宿主决定出口和访问边界；当前未自动安装HTTP/Prometheus/OTLP服务或
-接管napp生命周期。
+这个source提供只读结构化样本和有界Prometheus文本，宿主决定出口和访问边界；当前不自动安装HTTP或OTLP服务，
+也不接管napp生命周期。
 
-本包当前不提供动态模板解析、typed Mapper、缓存存取或 Prometheus/OTLP 出口。
+## 有界Prometheus文本
+
+MapperMetricsSource.Prometheus(ctx, limits)读取原绑定观察域的独立快照，交付Prometheus文本。
+MapperPrometheusLimits.MaxBytes必须为1至16MiB；DefaultMapperPrometheusLimits为1MiB。
+文本预算独立于MaxSeries：完整目录可以满足序列预算，但因方法名称、标签或数值长度超过文本预算而拒绝。
+超限返回ErrMapperPrometheusCapacity和nil，取消返回context错误和nil；不会交付截断的族或桶。
+缓冲区底层容量同样不超过MaxBytes，返回字节由调用者独立持有。
+
+每个固定族输出一次HELP和TYPE，随后按原标签顺序输出样本。counter和在途gauge直接编码完整uint64，
+不经float64中转；接收端可能另有浮点存储精度限制。非累计直方图转换为饱和前缀和，输出有限le桶、
++Inf桶、sum和count。sum仍是秒单位float64出口值；结构化快照中的Saturated标识不额外展开为文本标签。
+标签值转义反斜杠、双引号及换行，HELP转义反斜杠及换行；SQL、参数、DSN和错误不进入文本。
+MapperPrometheusContentType为text/plain; version=0.0.4; charset=utf-8。
+
+例如，宿主先取得完整正文，再交给自己管理的HTTP响应或其它传输层：
+
+```go
+body, err := metrics.Prometheus(ctx, namapper_core.DefaultMapperPrometheusLimits())
+if err != nil {
+    return err
+}
+// body由宿主交付；HTTP访问控制、请求期限与写入失败处理也由宿主管理。
+```
+
+编码不查询数据库、不输出日志、不创建后台任务、不监听端口或安装路由；一次请求取消不改变观察域、
+数据库执行和来源的关闭权限。读取与编码仍遵循上述跨方法和观察域非整体原子的边界。
+本包当前不提供动态模板解析、typed Mapper、缓存存取或OTLP出口。
 固定 MySQL 来源的强类型结果集、同步逐行查询与 DML 命令可使用 [namapper](../namapper/README.md)。
 固定 PostgreSQL 来源的强类型集合、单行、标量、同步逐行查询、auto/mandatory/never 连接选择及 mandatory DML 命令可使用 [namapper-pgsql](../namapper-pgsql/README.md)。

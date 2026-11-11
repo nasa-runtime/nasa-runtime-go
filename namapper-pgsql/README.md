@@ -451,4 +451,6 @@ client.Metrics(namapper_core.DefaultMapperMetricsLimits())冻结本client的目�
 
 source不取得连接或创建后台采集，已结束来源的统计仍可读取；它不授予执行SQL或关闭来源的权限。
 完整样本、桶、精度和跨域快照边界见[结构化指标源](../namapper-core/README.md#有界结构化指标源)。
-宿主负责实际指标出口及其访问边界，当前不自动安装HTTP或OTLP服务。
+source.Prometheus(ctx, namapper_core.DefaultMapperPrometheusLimits())可取得有界文本：默认1MiB、
+最多16MiB，完整uint64直接编码，直方图转换为累计le桶；取消或超限不交付部分正文。内容类型使用
+MapperPrometheusContentType；宿主负责传输、访问边界、请求期限与写入失败，当前不自动安装HTTP或OTLP服务。

@@ -45,6 +45,10 @@ func runPooled[T any](ctx context.Context, binding boundCall[T], scope *core.Map
 		binding.observe(ctx, 1, zero, false)
 		return zero, binding.fail("arguments", ErrArgumentCount)
 	}
+	if binding.preflight != nil {
+		binding.observe(ctx, 1, zero, false)
+		return zero, binding.fail("arguments", binding.preflight)
+	}
 	frozen := append([]any(nil), args...)
 	var value T
 	var notFound error

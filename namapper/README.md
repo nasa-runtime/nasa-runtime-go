@@ -1,6 +1,6 @@
 # namapper
 
-固定命名来源的 MySQL 强类型结果集查询与 INSERT、UPDATE、DELETE 命令。静态 SQL 通过结构化节点渲染，值使用真实 prepared 参数；
+固定命名来源的 MySQL 强类型结果集、同步逐行查询与 INSERT、UPDATE、DELETE 命令。静态 SQL 通过结构化节点渲染，值使用真实 prepared 参数；
 查询按冻结事务模式加入原 Source 事务或借用固定原池，跨来源或同名新代际在 SQL 前拒绝。结果按明确行数和列数上限
 收集，解码、实际扫描、Rows/Stmt 关闭及终态诊断完成前保留事务责任。
 
@@ -267,6 +267,86 @@ SQL NULL 与没有结果行分别处理：T 为 *int64 时 NULL 是成功的 nil
 为 Valid=false；Optional 此时仍返回 found=true。非可空 int64 接收 NULL 返回转换失败，
 没有结果行则遵守 One 的 ErrNotFound 或 Optional 的 found=false 合同。
 
+## 同步逐行结果流
+
+NewStreamQuery[T] 接收 StreamQueryConfig[T]，字段与 QueryConfig 相同：Method、Nodes、MaxRows、Decode。
+目录 Operation 必须为 stream、TxMode 必须为 auto，其余驱动、来源、静态模板和行列映射合同不变。
+方法在原同源事务中复用原连接，确实无 SQL 作用域时借原普通池，池外须开启 Source.MaxConnections；
+跨来源、同名新代际、默认事务、过期事务、独占会话或手工普通借用不能退回另一池。
+
+流按行调用同步消费者，不收集完整切片。以下 nodes、preparedSQL、Account 和 orders 沿用前述准备，
+startupCtx 为独立启动 context：
+
+```go
+flowCatalog, err := namapper_core.NewMapperMethodCatalog([]namapper_core.MapperMethodConfig{
+    {
+        Method:      "accounts.Reader.Flow",
+        Mapper:      "accounts.Reader",
+        Driver:      "mysql",
+        Datasource:  "orders",
+        Operation:   "stream",
+        TxMode:      "auto",
+        SQLTemplate: preparedSQL,
+    },
+})
+if err != nil {
+    return err
+}
+flowClient, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:  orders,
+    Catalog: flowCatalog,
+})
+if err != nil {
+    return err
+}
+flow, err := namapper.NewStreamQuery(startupCtx, flowClient, namapper.StreamQueryConfig[Account]{
+    Method:  "accounts.Reader.Flow",
+    Nodes:   nodes,
+    MaxRows: 1000,
+    Decode: func(row namapper.Row) (Account, error) {
+        var account Account
+        err := row.Scan(&account.ID, &account.Amount)
+        return account, err
+    },
+})
+if err != nil {
+    return err
+}
+result, err := flow.Run(ctx, []any{id}, func(account Account) (bool, error) {
+    // 同步完成当前行的消费；需要提前停止时返回false。
+    return true, nil
+})
+if err != nil {
+    return err
+}
+_ = result
+```
+
+消费者返回 true 继续、false 主动停止，错误立即停止并可通过 errors.Is/As 识别原原因。
+StreamResult.Rows 表示已经进入消费者的完整行数，包括消费者返回错误的那一行；Exhausted 只表示
+真实读取到无错误 EOF，空流成功为0和true。主动停止成功为已交付数和false，不把正常停止当作驱动故障，
+实际关闭确认后健康池连接可复用。失败也保留此前交付数，不能据此忽略错误或撤销已经产生的外部效果；
+EOF 事实本身不证明后续 Rows/Stmt 关闭成功或外层已提交。
+
+MaxRows 为1至65536的本次交付总预算，超限的下一行不进入解码器或消费者，返回 ErrRowCapacity；
+它不限制服务器工作量、驱动缓冲、单列或宿主对象图。消费者自行保存全部行仍会占用相应内存。
+构造和零值 Run 不取得连接，调用 Run 后才实际准备和读取，不返回需要自行 Close 的拥有型游标，
+不依赖 finalizer 或后台清理。
+
+Decode、Scanner、消费者及其 defer 都在同一同步责任内。解码后再次核对取消，已经失效的预算不再
+进入下一个消费步骤；正在运行的消费者不能被观察期限抢占，必须自行收敛且等待派生工作。消费者
+不得重入 SQL、控制事务或把 Row/连接泄漏到未等待的任务。主动停止仍等待驱动实际关闭剩余响应，
+不能把消费者停止当作服务器已经停止执行。
+
+空消费者或参数数量不符在 SQL 前拒绝；事务内先保留 rollback-only。消费、映射、容量、读取或关闭
+失败被忽略后，原事务也不能提交此前写入。池外已自动提交的数据库效果和消费者的外部效果不受
+本地回滚保护。ErrStreamFailed 为稳定流失败类别，默认摘要不包含原始 SQL、值或错误正文。
+
+流共用 Client.Calls 和 Client.Database 的静态方法身份。成功 EOF 或主动停止且关闭确认后，数据库
+Rows 累加本次交付数；失败时数据库 Rows 记0，StreamResult 仍保留此前交付事实。数据库 Open 包含
+消费者、Scanner/defer、Rows/Stmt 关闭和同步分类，终态 stream 日志仍保留原 Source 与逻辑调用。
+这里的耗时包含消费者处理；当前没有独立首行、活跃取行、消费者间隔或未消费游标丢弃指标。
+
 ## 写命令与结果
 
 NewCommand 接收 CommandConfig，冻结 Method、Nodes 与正 MaxAffectedRows。目录中的 Driver、
@@ -381,9 +461,9 @@ Open 保持到实际 Rows/Stmt、宿主 Scanner/defer 及分类完成；等待�
 成功取池后才进入本条数据库观察。连接返池及物理退役由原 Source 持有，数据库尝试完成不证明这段来源责任已经退出。
 完成先于终态日志发布，
 慢日志仍持有原事务和逻辑方法责任，数据库完成数可在日志尚未退出时观察到。耗时不包含外层事务的
-取池和 Begin，包含本次客户端实际占用及宿主处理，不表示服务器纯执行时间。
+取池和 Begin，包含本次客户端实际占用及宿主处理，结果流还包含同步消费者处理，不表示服务器纯执行时间。
 
-Rows 只累计完整成功集合、首行或命令影响量；空 Optional 和零影响命令记零，必需未命中、部分行、
+Rows 累计完整成功集合、首行、关闭已确认的成功流交付数或命令影响量；空 Optional 和零影响命令记零，必需未命中、部分行、
 转换或关闭失败不累加。它不表示扫描总量、已提交行数或生成 ID。更新成功后外层回滚或提交未知，也不
 抹去本条已经确认完成的客户端事实。完整 uint64 影响量和各累计超量均保留饱和标记，不环绕。
 
@@ -401,5 +481,5 @@ decode，参数转换计 encode，命令结果协议失败计 protocol。关闭�
 同时取消而降为普通取消。字段只含来源代际、目录槽位、固定类别与有界行数，不输出 SQL、参数、
 连接串、生成 ID 或原错误。context 中 nalog 任务标识继续关联，日志管理器由宿主持有。
 
-当前不提供代码生成、自动创建外层事务、DDL、结果流、共享缓存、
+当前不提供代码生成、自动创建外层事务、DDL、拥有型游标、共享缓存、
 提交后失效或数据库通知。业务可以按本入口构造明确的 typed DAO，后续能力须按各自合同接入。

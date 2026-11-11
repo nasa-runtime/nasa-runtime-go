@@ -16,7 +16,7 @@ import (
 
 // databaseCompletion 业务作用：在事务失败已经保留之后分类真实客户端尝试，不把原错误、SQL或生成ID变成指标标签。
 // 参数说明：
-// - kind：本包固定的query或command。
+// - kind：本包固定的query、stream或command。
 // - err：实际执行与关闭退出后的原原因，普通格式化不参与分类。
 // - category：本次执行保留的固定阶段，关闭失败优先于普通协作取消。
 // - rows：仅完整成功结果的行数或影响量，不表示服务器实际扫描量或已经提交。

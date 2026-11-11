@@ -8,16 +8,17 @@ import (
 )
 
 type boundCall[T any] struct {
-	client  *clientState
-	method  core.MapperMethod
-	binds   int
-	kind    string
-	mode    string
-	rows    func(T) uint64
-	execute func(context.Context, natx.DBTX, []any, *int) (T, error)
-	pooled  func(context.Context, *natx.Connection, []any, *int) (T, error)
-	fail    func(string, error) error
-	observe func(context.Context, int, T, bool)
+	client    *clientState
+	method    core.MapperMethod
+	binds     int
+	kind      string
+	mode      string
+	preflight error
+	rows      func(T) uint64
+	execute   func(context.Context, natx.DBTX, []any, *int) (T, error)
+	pooled    func(context.Context, *natx.Connection, []any, *int) (T, error)
+	fail      func(string, error) error
+	observe   func(context.Context, int, T, bool)
 }
 
 // runBound 业务作用：统一固定来源及冻结事务模式，事务内失败先行，池外路径不隐式BEGIN或回退默认来源。
@@ -89,6 +90,10 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 				if len(args) != binding.binds {
 					category = 1
 					return binding.fail("arguments", ErrArgumentCount)
+				}
+				if binding.preflight != nil {
+					category = 1
+					return binding.fail("arguments", binding.preflight)
 				}
 				frozenArgs := append([]any(nil), args...)
 				conn, err := binding.client.source.Conn(sqlCtx)

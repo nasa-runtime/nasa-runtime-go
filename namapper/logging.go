@@ -60,7 +60,7 @@ func (s *commandState) observe(ctx context.Context, category int, affected uint6
 // observeExecution 业务作用：统一读写的固定诊断规则，使失败保护与真实收尾先于日志，不把敏感结果混入默认事件。
 // 参数说明：
 // - ctx：原任务元数据。
-// - kind：本包固定的query或command，不从请求派生。
+// - kind：本包固定的query、stream或command，不从请求派生。
 // - generation：原来源的进程内代际。
 // - slot：冻结方法目录内的位置。
 // - faults：预留的七个固定来源门禁。

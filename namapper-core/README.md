@@ -1,6 +1,6 @@
 # namapper-core
 
-分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序与标量缓存身份。分页保留正 limit、非负 offset 及
+分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序与有界缓存身份。分页保留正 limit、非负 offset 及
 int64 范围；批次借用原切片，不改变事务边界；PostgreSQL 渲染按绑定节点分配序号，文本中的问号
 操作符不改写；排序只从已冻结目录选择字段与有限方向。
 
@@ -115,7 +115,7 @@ SQLTrim.Apply 接收已选择的结构化节点，先核实总预算与引用结
 展开上限。局部片段通过不代表完整查询一定能通过最终预算。目录和已生成节点不受原候选列表变化
 影响，可并发独立应用；SQLTrim 的空指针和零值拒绝，默认格式化不展开静态 SQL 材料。
 
-## 标量参数与缓存字段
+## 参数 JSON 与缓存字段
 
 CacheNullArg、CacheBoolArg、CacheInt64Arg、CacheUint64Arg 和 CacheStringArg 接收明确参数名及实际
 绑定值，冻结不透明 CacheArg。名称为 1 至 MaxCacheArgNameBytes 即 64 字节普通 ASCII 标识符；
@@ -144,7 +144,20 @@ sql:<最终SQL>:<参数一JSON的SHA256>:<参数二JSON的SHA256>
 | MaxCacheHashKeyBytes | 字段最多为 4 加 MaxSQLBytes 加 65 乘 MaxCacheArgs 字节 |
 
 先核实全部参数和预算，再交付完整字段；失败没有半段字段。字段包含完整 SQL，属于显式缓存材料，
-普通诊断不输出完整字段。当前构造域限于上述标量，浮点数、集合、结构体与自定义后缀没有构造入口。
+普通诊断不输出完整字段。浮点数、对象、结构体与自定义后缀没有构造入口。
 本包不调用宿主 JSON 方法或选择编码器，也不执行查询、读写缓存、安装全局缓存或自动重试。
+
+CacheListArg 将有序的已冻结 CacheArg 值组合成一个完整 JSON 数组参数。元素可以是上述标量或
+其它数组，保留顺序与嵌套；空切片表示空数组，与 CacheNullArg 的空值身份不同。空元素指针或
+零值元素拒绝，需要 JSON null 时显式使用 CacheNullArg。原元素对象或候选列表变化不改变父参数。
+
+每层最多 MaxCacheListItems 即 1024 个元素，最多 MaxCacheValueDepth 即 32 层数组，整值最多
+MaxCacheValueNodes 即 16384 个节点；标量深度为零，每个数组和元素按出现次数计量，复用同一
+子数组仍完整计量。实际 JSON 的括号、逗号与全部子值受单参数 1MiB 预算约束。全部门禁通过后
+才拼接独立 JSON 材料并冻结摘要，不保留可变的子元素引用，不递归调用宿主编码器。
+
+一个数组值对应一个缓存绑定位置，例如一个完整 JSON 参数；SQLBindList 表示多个独立 prepared
+参数时，应按实际各位置提供对应 CacheArg，不能用一个数组身份替代完整的绑定序列。本包只生成
+缓存身份，数据库 JSON 类型绑定与解码仍由宿主 adapter 明确处理。
 
 本包当前不提供动态模板解析、typed Mapper、缓存存取或数据库观测。

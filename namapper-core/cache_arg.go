@@ -24,10 +24,14 @@ type CacheArg struct {
 }
 
 type cacheArgState struct {
-	name      string
-	scalar    string
-	jsonBytes int
-	digest    [32]byte
+	name            string
+	scalar          string
+	scalarAvailable bool
+	encoded         []byte
+	jsonBytes       int
+	valueDepth      int
+	valueNodes      int
+	digest          [32]byte
 }
 
 // CacheNullArg 业务作用：为SQL空值冻结JSON null身份，避免与内容为null的字符串混用缓存。
@@ -138,17 +142,36 @@ func CacheStringArg(name, value string) (*CacheArg, error) {
 // - scalar：仅本显式参数持有的原标量文本，不适合普通诊断。
 // 返回：不可变身份；非法名称、空编码或超过单参数预算拒绝，不调用宿主编码器或方法。
 func newScalarCacheArg(name string, encoded []byte, scalar string) (*CacheArg, error) {
-	if !orderIdentifier(name, MaxCacheArgNameBytes) || len(encoded) == 0 {
+	return freezeCacheArg(name, encoded, scalar, true, 0, 1)
+}
+
+// freezeCacheArg 业务作用：统一冻结受检JSON及层级预算，使后续组合只能读取独立材料而不能改变原摘要。
+// 参数说明：
+// - name：明确的有界参数名。
+// - encoded：本包受检编码器产生的完整JSON，调用后不保留原切片。
+// - scalar：只有标量可用时保留的原始文本。
+// - scalarAvailable：数组不能以空字符串冒充可用于标量处理的值。
+// - depth：标量为零，数组为最大元素深度加一。
+// - nodes：本值及各元素按实际出现次数累计的值节点数。
+// 返回：字节、深度和节点均有界的不可变参数；任一不成立拒绝，不调用宿主编码器。
+func freezeCacheArg(name string, encoded []byte, scalar string, scalarAvailable bool, depth, nodes int) (*CacheArg, error) {
+	if !orderIdentifier(name, MaxCacheArgNameBytes) || len(encoded) == 0 || depth < 0 || nodes < 1 || scalarAvailable && (depth != 0 || nodes != 1) || !scalarAvailable && depth == 0 {
 		return nil, ErrCacheArgInvalid
 	}
-	if len(encoded) > MaxCacheArgJSONBytes {
+	if len(encoded) > MaxCacheArgJSONBytes || depth > MaxCacheValueDepth || nodes > MaxCacheValueNodes {
 		return nil, ErrCacheIdentityCapacity
 	}
+	// 原缓冲区不再具有修改已冻结身份的能力，摘要也只基于该独立副本计算。
+	frozen := append([]byte(nil), encoded...)
 	return &CacheArg{state: &cacheArgState{
-		name:      strings.Clone(name),
-		scalar:    strings.Clone(scalar),
-		jsonBytes: len(encoded),
-		digest:    sha256.Sum256(encoded),
+		name:            strings.Clone(name),
+		scalar:          strings.Clone(scalar),
+		scalarAvailable: scalarAvailable,
+		encoded:         frozen,
+		jsonBytes:       len(frozen),
+		valueDepth:      depth,
+		valueNodes:      nodes,
+		digest:          sha256.Sum256(frozen),
 	}}, nil
 }
 

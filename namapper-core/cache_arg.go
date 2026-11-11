@@ -81,11 +81,25 @@ func CacheStringArg(name, value string) (*CacheArg, error) {
 	if !orderIdentifier(name, MaxCacheArgNameBytes) {
 		return nil, ErrCacheArgInvalid
 	}
+	size, err := cacheStringSize(value)
+	if err != nil {
+		return nil, err
+	}
+	// 展开预算先于分配，控制字符不能以短原文绕过实际JSON材料的上限。
+	encoded := appendCacheString(make([]byte, 0, size), value)
+	return newScalarCacheArg(name, encoded, value)
+}
+
+// cacheStringSize 业务作用：在分配前核实UTF8字符串的完整JSON展开量，统一标量值与对象成员名的编码预算。
+// 参数说明：
+// - value：本次待编码的原始UTF8字符串，不做Unicode或HTML规范化。
+// 返回：含引号与全部控制字符转义的字节数；非法文本或超限拒绝。
+func cacheStringSize(value string) (int, error) {
 	if len(value) > MaxCacheArgJSONBytes {
-		return nil, ErrCacheIdentityCapacity
+		return 0, ErrCacheIdentityCapacity
 	}
 	if !utf8.ValidString(value) {
-		return nil, ErrCacheArgInvalid
+		return 0, ErrCacheArgInvalid
 	}
 	size := 2
 	for i := 0; i < len(value); i++ {
@@ -101,11 +115,18 @@ func CacheStringArg(name, value string) (*CacheArg, error) {
 			}
 		}
 		if size > MaxCacheArgJSONBytes {
-			return nil, ErrCacheIdentityCapacity
+			return 0, ErrCacheIdentityCapacity
 		}
 	}
-	// 先核实JSON展开量再分配，控制字符不能用短原文绕过缓存参数的实际材料预算。
-	encoded := make([]byte, 0, size)
+	return size, nil
+}
+
+// appendCacheString 业务作用：把受检字符串按共享JSON规则写入有界缓冲，不引入额外HTML转义或调用宿主方法。
+// 参数说明：
+// - encoded：已经按cacheStringSize及完整值预算预留容量的目标缓冲。
+// - value：已经通过长度与UTF8检查的原始字符串。
+// 返回：追加完整带引号JSON字符串后的缓冲，不改变原字符串。
+func appendCacheString(encoded []byte, value string) []byte {
 	encoded = append(encoded, '"')
 	const digits = "0123456789abcdef"
 	for i := 0; i < len(value); i++ {
@@ -132,7 +153,7 @@ func CacheStringArg(name, value string) (*CacheArg, error) {
 		}
 	}
 	encoded = append(encoded, '"')
-	return newScalarCacheArg(name, encoded, value)
+	return encoded
 }
 
 // newScalarCacheArg 业务作用：保存独立参数名、标量事实与JSON摘要，不让后续调用改变已冻结身份。
@@ -150,9 +171,9 @@ func newScalarCacheArg(name string, encoded []byte, scalar string) (*CacheArg, e
 // - name：明确的有界参数名。
 // - encoded：本包受检编码器产生的完整JSON，调用后不保留原切片。
 // - scalar：只有标量可用时保留的原始文本。
-// - scalarAvailable：数组不能以空字符串冒充可用于标量处理的值。
-// - depth：标量为零，数组为最大元素深度加一。
-// - nodes：本值及各元素按实际出现次数累计的值节点数。
+// - scalarAvailable：容器不能以空字符串冒充可用于标量处理的值。
+// - depth：标量为零，容器为最大子值深度加一。
+// - nodes：本值、成员名与各子值按实际出现次数累计的节点数。
 // 返回：字节、深度和节点均有界的不可变参数；任一不成立拒绝，不调用宿主编码器。
 func freezeCacheArg(name string, encoded []byte, scalar string, scalarAvailable bool, depth, nodes int) (*CacheArg, error) {
 	if !orderIdentifier(name, MaxCacheArgNameBytes) || len(encoded) == 0 || depth < 0 || nodes < 1 || scalarAvailable && (depth != 0 || nodes != 1) || !scalarAvailable && depth == 0 {

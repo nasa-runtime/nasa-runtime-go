@@ -23,6 +23,11 @@ type MapperSlowLogConfig struct {
 	MaxSQLCharacters     int
 }
 
+type MapperSlowMethodLogConfig struct {
+	Method string
+	Config MapperSlowLogConfig
+}
+
 type MapperSlowLogDecision struct {
 	Slow                  bool
 	Emit                  bool
@@ -49,7 +54,7 @@ type MapperSlowLogPolicy struct {
 type mapperSlowLogState struct {
 	catalog    *mapperMethodCatalogState
 	thresholds []uint64
-	config     MapperSlowLogConfig
+	configs    []MapperSlowLogConfig
 	start      time.Time
 	templates  []string
 	cells      []mapperSlowLogCell
@@ -83,27 +88,63 @@ func DefaultMapperSlowLogConfig() MapperSlowLogConfig {
 // - config：Info/Warn/Error级别、0至24小时冷却及128至16384字符SQL上限，SQL只在显式启用时预先清理。
 // 返回：独立政策；非法声明整体拒绝，不执行日志、通知、SQL或创建后台任务。
 func NewMapperSlowLogPolicy(catalog *MapperMethodCatalog, thresholds *MapperSlowThresholds, config MapperSlowLogConfig) (*MapperSlowLogPolicy, error) {
-	if catalog == nil || catalog.state == nil || config.Level != slog.LevelInfo && config.Level != slog.LevelWarn && config.Level != slog.LevelError || config.CooldownMilliseconds > MaxMapperLogCooldownMilliseconds || config.MaxSQLCharacters < MinMapperSQLLogCharacters || config.MaxSQLCharacters > MaxMapperSQLLogCharacters {
+	return NewMapperSlowLogPolicyWithMethods(catalog, thresholds, config, nil)
+}
+
+// NewMapperSlowLogPolicyWithMethods 业务作用：在原目录内冻结每方法完整日志政策，继承由宿主预先确定，不按调用动态扩张或切换模板权限。
+// 参数说明：
+// - catalog：原静态方法目录，空目录合法。
+// - thresholds：可选原目录阈值，nil使用1000毫秒，不接受同名新目录。
+// - config：未被覆盖的方法使用的完整默认政策，即使所有方法被覆盖也必须合法。
+// - methods：最多原目录方法数的精确Method及完整Config，不能重复或引用目录外方法，不是逐叶patch。
+// 返回：整份冻结政策；任一配置无效均拒绝，不交付部分冷却状态、SQL模板或执行日志I/O。
+func NewMapperSlowLogPolicyWithMethods(catalog *MapperMethodCatalog, thresholds *MapperSlowThresholds, config MapperSlowLogConfig, methods []MapperSlowMethodLogConfig) (*MapperSlowLogPolicy, error) {
+	if catalog == nil || catalog.state == nil || !validMapperSlowLogConfig(config) || len(methods) > len(catalog.state.methods) {
 		return nil, ErrMapperSlowLogPolicyInvalid
 	}
 	values, err := mapperSlowValues(catalog, thresholds)
 	if err != nil {
 		return nil, ErrMapperSlowLogPolicyInvalid
 	}
+	configs := make([]MapperSlowLogConfig, len(values))
+	for index := range configs {
+		configs[index] = config
+	}
+	seen := make(map[int]struct{}, len(methods))
+	for _, override := range methods {
+		method, err := catalog.Lookup(override.Method)
+		if err != nil || !validMapperSlowLogConfig(override.Config) {
+			return nil, ErrMapperSlowLogPolicyInvalid
+		}
+		// 同一原方法只能有一个完整覆盖，拒绝依赖输入顺序暗中替换模板输出权限。
+		if _, duplicate := seen[method.index]; duplicate {
+			return nil, ErrMapperSlowLogPolicyInvalid
+		}
+		seen[method.index] = struct{}{}
+		configs[method.index] = override.Config
+	}
 	state := &mapperSlowLogState{
 		catalog:    catalog.state,
 		thresholds: values,
-		config:     config,
+		configs:    configs,
 		start:      time.Now(),
 		templates:  make([]string, len(values)),
 		cells:      make([]mapperSlowLogCell, len(values)),
 	}
-	if config.IncludeSQL {
-		for index, method := range state.catalog.methods {
-			state.templates[index] = mapperSlowLogTemplate(method.SQLTemplate, config.MaxSQLCharacters)
+	for index, method := range state.catalog.methods {
+		if configs[index].IncludeSQL {
+			state.templates[index] = mapperSlowLogTemplate(method.SQLTemplate, configs[index].MaxSQLCharacters)
 		}
 	}
 	return &MapperSlowLogPolicy{state: state}, nil
+}
+
+// validMapperSlowLogConfig 业务作用：统一验证默认与方法覆盖的完整预算，停用不允许潜伏非法输出设置。
+// 参数说明：
+// - config：显式完整慢日志政策。
+// 返回：级别、冷却和SQL字符预算都合法时为true，不改变输入或建立日志状态。
+func validMapperSlowLogConfig(config MapperSlowLogConfig) bool {
+	return (config.Level == slog.LevelInfo || config.Level == slog.LevelWarn || config.Level == slog.LevelError) && config.CooldownMilliseconds <= MaxMapperLogCooldownMilliseconds && config.MaxSQLCharacters >= MinMapperSQLLogCharacters && config.MaxSQLCharacters <= MaxMapperSQLLogCharacters
 }
 
 // Thresholds 业务作用：让适配器使用与日志完全一致的原目录阈值建立指标观察域，避免慢计数和事件门禁漂移。
@@ -147,8 +188,9 @@ func (s *mapperSlowLogState) decide(method MapperMethod, duration time.Duration,
 	if method.catalog != s.catalog || method.index < 0 || method.index >= len(s.cells) || duration < 0 || now == 0 {
 		return MapperSlowLogDecision{}, ErrMapperSlowLogPolicyInvalid
 	}
+	config := s.configs[method.index]
 	decision := MapperSlowLogDecision{
-		Level:                 s.config.Level,
+		Level:                 config.Level,
 		ThresholdMilliseconds: s.thresholds[method.index],
 	}
 	decision.Slow = duration >= time.Duration(decision.ThresholdMilliseconds)*time.Millisecond
@@ -159,17 +201,17 @@ func (s *mapperSlowLogState) decide(method MapperMethod, duration time.Duration,
 	cell.mu.Lock()
 	defer cell.mu.Unlock()
 	cell.saturated = mapperCallAdd(&cell.slow, 1) || cell.saturated
-	if !s.config.Enabled {
+	if !config.Enabled {
 		return decision, nil
 	}
-	if s.config.CooldownMilliseconds != 0 && cell.next > now {
+	if config.CooldownMilliseconds != 0 && cell.next > now {
 		cell.saturated = mapperCallAdd(&cell.suppressed, 1) || cell.saturated
 		cell.saturated = mapperCallAdd(&cell.pending, 1) || cell.saturated
 		return decision, nil
 	}
-	if s.config.CooldownMilliseconds != 0 {
+	if config.CooldownMilliseconds != 0 {
 		// 先提交许可再交给日志层，慢写入或过滤不能重新分配同一冷却窗口。
-		cell.next = now + s.config.CooldownMilliseconds
+		cell.next = now + config.CooldownMilliseconds
 		if cell.next < now {
 			cell.next = ^uint64(0)
 		}

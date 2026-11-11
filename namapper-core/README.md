@@ -430,6 +430,13 @@ NewMapperSlowLogPolicy(catalog, thresholds, config)为原静态目录预留每�
 thresholds为nil使用1000毫秒；非nil须属于原目录。Thresholds(catalog)交付独立冻结阈值，
 让适配器建立数据库和流观察域时与慢日志保持同一门禁，同名新目录或公开句柄重赋不能重新绑定。
 
+NewMapperSlowLogPolicyWithMethods(catalog, thresholds, config, methods)接受完整的方法覆盖表。
+methods中的MapperSlowMethodLogConfig包含精确Method和完整Config，未列出的方法使用config；
+覆盖不是逐叶patch，宿主应先完成需要的继承。最多原目录方法数，重复、目录外方法或任一非法完整配置
+均整体拒绝；即使所有方法被覆盖，默认config仍须合法。构造后修改列表不改变生效策略。
+每方法可独立选择启用、级别、冷却、SQL权限和字符预算，阈值仍来自原thresholds。
+只有该方法允许SQL时才为其预先清理模板，一个方法的SQL权限与冷却不会传给其它方法。
+
 DefaultMapperSlowLogConfig默认启用、WARN、冷却0、不带SQL、最多2048个SQL字符。
 Level只接受slog.LevelInfo、LevelWarn或LevelError，CooldownMilliseconds为0至86400000，
 MaxSQLCharacters为128至16384，即使停用或不带SQL也验证完整配置。

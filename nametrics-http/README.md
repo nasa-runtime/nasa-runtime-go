@@ -52,6 +52,8 @@ if err != nil {
 material在此示例中是调用方拥有的独立副本。构造期间须保持稳定，函数只同步验证和计算摘要，
 不修改、复制保留或接管输入切片；成功后改写或清空原切片不改变固定资格。
 字节入口与字符串入口采用相同的ASCII、长度和不裁剪规则，不自动解码或把非法材料降为匿名。
+已经使用应用同代材料集合时，可由 napp.ConfigSnapshot.MetricsAccessToken 消费显式secret://引用，
+在字节副本清除后交付固定验证器，不增加来源读取权限。
 
 ```go
 access, err := nametrics_http.NewAccessToken(tokenValue)

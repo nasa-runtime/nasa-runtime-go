@@ -721,6 +721,41 @@ component, err := napp.NewMetricsHTTPComponent(options)
 准备与恢复INFO，结构、身份冲突及期限WARN，读取与异常ERROR，正常取消INFO；
 固定故障门禁分别限频，日志只记录操作和配置期望版本，不输出身份值、路径、遥测正文或来源错误。
 
+## 同代材料的指标Bearer验证
+
+ConfigSnapshot.MetricsAccessToken 从本配置已经绑定的同代材料构造固定HTTP验证资格：
+
+```go
+access, err := snapshot.MetricsAccessToken(ctx, "secret://metrics/bearer")
+if err != nil {
+    return err
+}
+options := napp.DefaultMetricsHTTPOptions()
+options.ReaderOwner = "observations"
+options.HTTP.AccessToken = access
+component, err := napp.NewMetricsHTTPComponent(options)
+```
+
+snapshot须通过WithSecrets或配置材料准备链绑定同代集合，方法复验配置期望版本与材料代号一致且当前可读。
+reference必须是精确小写secret://加合法材料ID：总长1至128字节的ASCII分段，
+拒绝空段、单独.或..、空白、查询参数、百分号编码或其它来源协议，不做trim、解码和名称回退。
+本入口不读取配置中的启用或auth模式，不解析外部来源，只消费已被宿主授权并准备好的材料集合。
+
+未绑定、代号不符或当前观察已销毁返回ErrConfigSecretBinding；引用或context非法返回ErrMetricsAccessTokenInput，
+材料缺失返回ErrMetricsAccessTokenMissing。底层复制错误原样交还，非法Bearer字节沿nametrics-http.ErrInvalid。
+所有失败都不交付验证器，不提供匿名回退。材料须是1至4096字节ASCII可见非空白token，
+副本读取仍受原nasecret材料预算约束，验证器不会自动解码、裁剪或拼接材料。
+
+入口在context执行宿主代码前固定原配置和材料句柄，公开变量重赋不能切换凭据代际。
+读取取得的独立字节只用于同步校验和SHA256，不生成额外凭据字符串；成功、错误、取消或异常退出，
+该副本都在本入口终态日志及返回前clear。原集合仍由宿主管理，方法不取得销毁权或额外来源权限。
+这不承诺运行环境级强擦除，也不销毁调用方或材料源已有的其它副本。
+
+验证器只保存固定摘要和长度，材料集合随后销毁不会自动撤销已构造的验证器。
+凭据轮换由宿主准备并切换新Handler或组件，再按真实责任排干旧出口。
+准备与恢复INFO，输入、缺失及期限WARN，绑定、读取和异常ERROR，取消INFO；
+固定故障来源限频，事件不输出材料ID、引用、字节、摘要或原错误，保留显式任务关联。
+
 ## 执行、调度与容量
 
 `nabudget.New(capacity)` 建立正的固定容量，`TryAcquire` 满载立即拒绝。许可在真实工作结束后 Release，值副本共享一次释放状态。Close 仅停止新许可，Wait 可以在取消后重新调用。

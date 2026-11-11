@@ -68,7 +68,7 @@ func DefaultSnapshotLimits() SnapshotLimits {
 // FreezeSnapshot 业务作用：按原冻结目录验证整批样本的类型、标签、分桶和实际序列占用，再发布独立只读快照。
 // 参数说明：
 // - ctx：覆盖校验和复制的取消预算，取消不交付部分样本。
-// - samples：本次采集得到的完整候选，可省略尚无样本的族，但不能重复同一族的标签组合。
+// - samples：本次采集得到的完整候选，可省略尚无样本的族；同族组合不得重复或超出其原固定域。
 // - limits：整批标签值的累计字节预算，必须为1至16MiB，不代表进程内存上限。
 // 返回：持有原目录的独立快照；形状错误、超预算或取消均返回nil，不调用采集器或执行I/O。
 func (c *Catalog) FreezeSnapshot(ctx context.Context, samples []Sample, limits SnapshotLimits) (*Snapshot, error) {
@@ -117,6 +117,12 @@ func (c *Catalog) FreezeSnapshot(ctx context.Context, samples []Sample, limits S
 		key := sampleKey{
 			family: index,
 			labels: labelKey(sample.Labels),
+		}
+		if family.domain != nil {
+			if _, allowed := family.domain.values[key.labels]; !allowed {
+				// 单批容量仍有空余也不能接纳原固定域之外的值，防止逐次替换标签积累无界序列。
+				return nil, ErrSampleInvalid
+			}
 		}
 		if _, duplicate := seen[key]; duplicate {
 			return nil, ErrSampleInvalid

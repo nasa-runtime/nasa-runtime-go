@@ -8,7 +8,8 @@
 
 NewCatalog(families, limits)接收FamilyConfig列表。每项包含Descriptor和正数MaxLabelSets，
 后者声明该族完整标签组合的上限，不能根据请求、用户或任意key无限扩张。
-这是启动期合同审计；调用者必须正确计算标签域，当前没有动态写入或运行时标签计数器。
+这是启动期合同审计；调用者必须正确计算标签域，可通过Domain显式冻结许可组合，
+当前没有动态写入或运行时标签计数器。
 
 Descriptor包含Name、Help、Unit、Kind、LabelNames、HistogramBounds。Kind为Counter、Gauge或Histogram；
 非直方图禁止分桶，直方图须有非空、有限且严格递增的边界。边界单位由Unit明确，不默认当作秒；
@@ -24,7 +25,7 @@ Help为非空单行UTF-8，Help和Unit均拒绝NUL、回车与换行。
 先检查完整剩余预算再做乘法，巨大MaxLabelSets不能通过整数溢出获得资格。整批不足返回ErrCapacity，
 不截断族、标签域或直方图。空目录合法，总预算为0。
 
-同名重复项仅在类型、说明、单位、有序标签、边界及MaxLabelSets全部相同时幂等。
+同名重复项仅在类型、说明、单位、有序标签、边界、MaxLabelSets及原Domain身份全部相同时幂等。
 不同语义返回ErrConflict。另检查直方图展开的_bucket、_sum、_count名称，
 避免标量与直方图使用同一个公开文本名称；nametrics_samples_rejected_total保留给进程诊断。
 无效定义返回ErrInvalid，所有构造错误均返回nil目录。
@@ -59,6 +60,29 @@ Family保留原目录身份，公开Catalog句柄重新赋值不改变已有Fami
 构造时复制字符串、标签与分桶，返回值也独立；固定目录可并发读取，调用者自行同步公共变量的重新赋值。
 零值Catalog或Family不授予资格，读取返回ErrInvalid。
 
+## 显式固定标签域
+
+NewLabelDomain接收LabelDomainConfig，其中LabelNames固定标签名称及顺序，Values逐项枚举许可值组合，
+Limits提供MaxCombinations和MaxLabelBytes。必须至少有一个组合，每个组合的值数量与标签名数量相同；
+无标签的族使用一个空组合。名称规则与Descriptor一致，每个值必须为合法UTF-8且最多4096字节。
+重复组合返回ErrConflict，不能作为额外容量重复计数。
+
+DefaultLabelDomainLimits允许最多100000个组合、1MiB累计标签值；显式上限分别为100000和16MiB且必须为正数。
+字节预算对每个组合内的重复值分别计费，组合数或累计字节超限返回ErrCapacity，
+形状或配置错误返回ErrInvalid，均不交付部分域。所有名称与组合键在构造时独立持有，
+不从后续采集学习新标签。Combinations交付精确组合数，LabelBytes交付构造时计费字节，
+Contains只查询成员资格，不修改原域；不符合标签形状时返回ErrSampleInvalid。
+
+将固定域赋给FamilyConfig.Domain时，名称及顺序必须与Descriptor.LabelNames完全相同，
+MaxLabelSets必须等于域中精确组合数。零值Domain句柄无效，不能降为未绑定策略。
+目录保留原域身份；公开Domain句柄置零或重新赋值不会重绑已取得的目录和族。
+Family.LabelDomain交付同一原域的独立句柄；未绑定时返回nil且无错误。
+重复族声明要求同一原域身份，独立构造但值相同的域不作为幂等别名。
+
+FreezeSnapshot在每次采集都检查原固定域成员资格，域外值返回ErrSampleInvalid，
+即使单批样本数低于MaxLabelSets也不能逐次替换成请求、用户或任意key。
+Domain为nil时保留声明预算模式，不自动推断许可值，也不声称跨采集域已经封闭。
+
 ## 受检样本快照
 
 Catalog.FreezeSnapshot(ctx, samples, limits)把本次采集值按原冻结目录整批校验。
@@ -80,7 +104,7 @@ Snapshot.Samples按输入顺序返回独立标签和值数组；输入及返回�
 Snapshot.Series和LabelBytes分别交付本次实际序列与标签字节占用；原Catalog句柄重新赋值不重绑快照。
 零值Snapshot不授予读取资格，返回ErrInvalid。
 
-单批组合上限不能证明跨采集周期的标签值域已经固定；采集方仍须从启动期封闭身份生成标签，
+未绑定Domain时，单批组合上限不能证明跨采集周期的标签值域已经固定；采集方仍须从启动期封闭身份生成标签，
 不能把用户、请求、任意key或错误正文不断替换进同一个样本位置。快照校验也不证明业务动作已发生，
 样本的采集时序和外部事实仍由原组件负责。
 

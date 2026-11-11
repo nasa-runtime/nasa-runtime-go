@@ -36,6 +36,7 @@ type Descriptor struct {
 type FamilyConfig struct {
 	Descriptor   Descriptor
 	MaxLabelSets uint64
+	Domain       *LabelDomain
 }
 
 // validDescriptor 业务作用：把固定指标语义限制在可安全合并的名称、标签与有限有序分桶内。

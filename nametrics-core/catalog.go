@@ -38,6 +38,7 @@ type frozenFamily struct {
 	descriptor Descriptor
 	labelSets  uint64
 	series     int
+	domain     *labelDomainState
 }
 
 // DefaultLimits 业务作用：为启动期固定指标目录提供有限的族数量和展开时间序列预算。
@@ -52,7 +53,7 @@ func DefaultLimits() Limits {
 
 // NewCatalog 业务作用：整批审计中立指标语义、文本名称和最坏序列预算，再发布不可变目录。
 // 参数说明：
-// - families：固定族及其完整标签组合上限；重复项仅在定义和上限完全相同时幂等。
+// - families：固定族及其完整标签组合上限；重复项须定义、上限和原固定域身份完全相同才幂等。
 // - limits：正数且不超过默认硬上限，输入声明数量也受MaxFamilies约束。
 // 返回：按名称有序的原目录；无效声明、语义或展开名称冲突、容量不足时返回nil，不交付部分目录。
 func NewCatalog(families []FamilyConfig, limits Limits) (*Catalog, error) {
@@ -69,13 +70,21 @@ func NewCatalog(families []FamilyConfig, limits Limits) (*Catalog, error) {
 		if !validDescriptor(descriptor) || family.MaxLabelSets == 0 {
 			return nil, ErrInvalid
 		}
+		var domain *labelDomainState
+		if family.Domain != nil {
+			domain = family.Domain.state
+			if domain == nil || !slices.Equal(domain.names, descriptor.LabelNames) || uint64(len(domain.values)) != family.MaxLabelSets {
+				// 固定域必须完整对应原定义和预算，不能以同名标签或少报组合数绕过跨采集约束。
+				return nil, ErrInvalid
+			}
+		}
 		if descriptor.Name == "nametrics_samples_rejected_total" {
 			// 进程诊断名称不能被业务定义占用，否则后续出口无法解释采样拒绝的原始事实。
 			return nil, ErrConflict
 		}
 		if index, found := state.lookup[descriptor.Name]; found {
 			existing := state.families[index]
-			if existing.labelSets != family.MaxLabelSets || !sameDescriptor(existing.descriptor, descriptor) {
+			if existing.labelSets != family.MaxLabelSets || existing.domain != domain || !sameDescriptor(existing.descriptor, descriptor) {
 				return nil, ErrConflict
 			}
 			continue
@@ -107,6 +116,7 @@ func NewCatalog(families []FamilyConfig, limits Limits) (*Catalog, error) {
 			descriptor: copyDescriptor(descriptor),
 			labelSets:  family.MaxLabelSets,
 			series:     series,
+			domain:     domain,
 		})
 		state.series += series
 	}
@@ -189,6 +199,20 @@ func (f Family) WorstCaseSeries() (int, error) {
 		return 0, ErrInvalid
 	}
 	return f.state.families[f.index].series, nil
+}
+
+// LabelDomain 业务作用：交付原族绑定的固定标签域身份，供宿主确认跨采集周期的标签约束。
+// 参数说明: 无。
+// 返回：有固定域时返回独立句柄，未绑定时返回nil且无错误；零值族返回ErrInvalid。
+func (f Family) LabelDomain() (*LabelDomain, error) {
+	if f.state == nil || f.index < 0 || f.index >= len(f.state.families) {
+		return nil, ErrInvalid
+	}
+	domain := f.state.families[f.index].domain
+	if domain == nil {
+		return nil, nil
+	}
+	return &LabelDomain{state: domain}, nil
 }
 
 // String 业务作用：目录默认诊断不展开业务名称或标签定义。

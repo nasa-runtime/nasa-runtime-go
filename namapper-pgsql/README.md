@@ -1,0 +1,183 @@
+# namapper-pgsql
+
+固定命名来源的 PostgreSQL 强类型集合、必需单行、可选单行和单列标量查询。结构化节点生成
+`$1`、`$2` 等真实 prepared 参数；查询只加入原 Source 的活跃事务，跨来源及同名新代际在 SQL 前
+拒绝。行映射、宿主回调、Rows/Stmt 关闭及终态诊断完成前保留原事务责任。
+
+导入 `nasa/namapper-pgsql`，包名 `namapper_pgsql`，配合 [natx](../natx/README.md) 和
+[namapper-core](../namapper-core/README.md)。本组件不创建或关闭池、不安装默认来源，没有后台查询任务。
+
+## 来源与声明
+
+宿主准备实际 PostgreSQL 连接器、连接数量和驱动 I/O 期限，创建命名 natx.Source 与静态方法目录，
+再在不携带 SQL 作用域的启动 context 中调用 NewClient。支持以下实际驱动描述：
+
+- `github.com/lib/pq.Driver`
+- `github.com/jackc/pgx/v5/stdlib.Driver`
+
+驱动描述用于选择适配实现，不替代连接器、代理、服务及数据库权限的信任。产品不隐式导入驱动，
+宿主按自己使用的连接器引入依赖。Client 保留原 Source 和目录的值副本，公开句柄重新赋值不会改绑；
+原代际的关闭状态仍共享。Client 没有独立 Close，宿主排干 Source 后关闭池。
+
+NewQuery 冻结方法、节点渲染结果、参数数量、行数上限和同步解码器引用。声明须全部匹配：
+
+| 字段 | 合同 |
+| --- | --- |
+| Driver | postgresql |
+| Datasource | 与原 Source.Identity().Name 精确相同 |
+| Operation | query |
+| TxMode | mandatory |
+| SQLTemplate | 与 RenderPostgres 的最终 SQL 完全相同 |
+| MaxRows | 集合上限为 1 至 MaxQueryRows，即 65536 |
+| Decode | 必填同步函数，通过 Row.Scan 映射当前行 |
+
+构造不准备远端语句、检查列存在或验证 SQL 只读性。SQL 必须受信，不得改变事务控制、来源或其它
+破坏原事务边界的状态；数据库外副作用不受本地回滚保护。query 声明本身不是权限证据。当前不提供
+DML 命令、代码生成、auto/never 执行、结果流、共享缓存、提交后失效或数据库通知。
+
+## 使用
+
+以下 orders 是宿主已准备的命名 Source，startupCtx 不携带事务或独占会话：
+
+```go
+type Account struct {
+    ID     int64
+    Amount int64
+}
+
+text, err := namapper_core.SQLText("SELECT id,amount FROM account WHERE id = ")
+if err != nil {
+    return err
+}
+nodes := []namapper_core.SQLNode{
+    text,
+    namapper_core.SQLBind(),
+}
+preparedSQL, _, err := namapper_core.RenderPostgres(nodes)
+if err != nil {
+    return err
+}
+catalog, err := namapper_core.NewMapperMethodCatalog([]namapper_core.MapperMethodConfig{
+    {
+        Method:      "accounts.Reader.Find",
+        Mapper:      "accounts.Reader",
+        Driver:      "postgresql",
+        Datasource:  "orders",
+        Operation:   "query",
+        TxMode:      "mandatory",
+        SQLTemplate: preparedSQL,
+    },
+})
+if err != nil {
+    return err
+}
+client, err := namapper_pgsql.NewClient(startupCtx, namapper_pgsql.ClientConfig{
+    Source:  orders,
+    Catalog: catalog,
+})
+if err != nil {
+    return err
+}
+query, err := namapper_pgsql.NewQuery(startupCtx, client, namapper_pgsql.QueryConfig[Account]{
+    Method:  "accounts.Reader.Find",
+    Nodes:   nodes,
+    MaxRows: 1,
+    Decode: func(row namapper_pgsql.Row) (Account, error) {
+        var account Account
+        err := row.Scan(&account.ID, &account.Amount)
+        return account, err
+    },
+})
+if err != nil {
+    return err
+}
+var account Account
+err = orders.Run(ctx, func(txCtx context.Context) error {
+    var err error
+    account, err = query.One(txCtx, []any{id})
+    return err
+})
+if err != nil {
+    return err
+}
+// 外层事务已经确认提交，再按业务规则交付account。
+```
+
+节点区分文本、引用和绑定，不全局替换问号；JSONB 的 `?` 运算符仍是 SQL 文本。参数按位置提供，
+不插值 SQL，不支持命名参数。数量不符在同源嵌套作用域内拒绝，尚不 Prepare。只复制外层参数列表，
+参数对象图在调用期间须稳定。
+
+宿主 driver.Valuer 在实际 Prepare 后、驱动取得事务执行借用锁之前同步求值一次，回调和 defer 真实
+结束后才执行 SQL。原 panic 或 Goexit 沿当前作用域退出，原事务仍可回滚。参数间接指针最多 32 层，
+值接收者的空指针按 SQL NULL 处理；不递归执行返回值中的另一个 Valuer。不支持的值可用
+ErrArgumentValue 识别。整数、数组、NUMERIC、时间等编码最终遵守选定驱动和 SQL 类型的合同，
+不自动提供跨驱动类型映射；明确 NUMERIC 结果可映射到 uint64，整数不经浮点数中转。
+
+## 集合、单行与标量
+
+Query.Run 返回最多 MaxRows 行的完整切片，空结果是有效空切片。超量返回 ErrRowCapacity；读取、
+映射或关闭失败不返回部分行。上限约束交付容量，不追加 LIMIT，不限制服务器工作量；业务须约束
+SQL 的代价、列值大小、权限和稳定顺序。
+
+Query.One 只映射首行，无行返回零值与 ErrNotFound，errors.Is 可识别；忽略该错误仍使原事务只能
+回滚。允许缺失时使用 `value, found, err := query.Optional(txCtx, args)`，无行为零值、false、nil。
+两种入口都不验证唯一性，多行时由 SQL 返回顺序决定首行；关闭结果时驱动仍可能读取剩余响应，
+关闭期限由原 SQL 和连接器配置约束。
+
+NewScalarQuery[T] 接收 ScalarQueryConfig 的 Method、Nodes，返回 Query[T]，不需要 Decode。
+实际结果必须刚好一列，否则在 Next 和转换前返回 ErrScalarColumns，包括没有数据行的结果。
+One 取必需首值，Optional 取可选首值；Run 至多收集一行，第二行返回 ErrRowCapacity。
+
+标量按 database/sql 转换到 T，类型及范围不成立时拒绝，不自动做 JSON 或结构体字段映射。
+SQL NULL 与无行分别处理：T 为 *int64 时 NULL 是成功的 nil 值，为 sql.Null[int64] 时是 Valid=false，
+Optional 此时仍为 found=true；非可空 int64 接收 NULL 是转换失败。[]byte 结果独立复制。
+
+## 行寿命与事务责任
+
+每个结果集最多 MaxQueryColumns，即 1024 列，超量在 Next 和宿主解码前拒绝。每行解码器必须成功
+调用一次 Row.Scan，重复、并发、未扫描和作用域结束后访问均拒绝。Row 不暴露 Next、Close 或原始
+Rows；忽略扫描错误不能使该行成为成功结果。
+
+基本目标由 database/sql 映射，宿主 sql.Scanner 的列先保存为独立值，标准库扫描退出后才调用宿主
+Scanner，避免异常退出遗留扫描关闭锁。失败时部分目标可能已赋值，须按错误处理。sql.RawBytes
+在任意指针层拒绝，基本目标最多 32 层，包括 `**int64` 接收 NULL。间接隐藏的 Scanner 以
+ErrRowScanTarget 拒绝；自定义 Scanner 应直接传入实际接收者，可空类型也可用直接 sql.Null[T]。
+
+解码器返回后先关闭本行扫描准入，再等已进入的 Scan 及 Scanner.defer 真实结束，之后推进下一行。
+晚到扫描返回 ErrRowClosed。取消不代表任意宿主回调已结束，宿主须为阻塞设置收敛条件。解码器只能
+处理当前行，不得重入 SQL、控制事务或保留未完成的子工作。业务结果对象图不深复制，Scanner 须按
+自身寿命复制需要保留的数据；行列上限不约束单列、驱动解析或宿主对象图的内存。
+
+查询须收到原 Source.Run 传播的 context。缺少事务、其它来源、同名新代际、默认事务或独占 Session
+都不回退到另一池或创建新事务。同源嵌套在诊断前保留失败及 rollback-only，忽略参数、驱动、容量、
+映射、必需未命中或关闭失败，也不能提交此前的部分写入。
+
+实际 Rows/Stmt.Close、已进入扫描和终态日志均属原事务责任。Source.Close 超时保留未退出工作，
+可继续等待；宿主先关闭业务入口，等 Source 排干后再关池。方法成功只表示本条查询及收尾完成，
+外层仍可能回滚或提交未知，不自动重放语句或回调。普通错误仅显示固定阶段；ErrQueryFailed 和
+errors.Is/As 保留原原因，原原因可能含敏感材料，须显式处理及脱敏。
+
+## 观测与日志
+
+Client.Calls 返回固定目录逻辑快照。Run、One、Optional 共用方法身份；One 无行计 NotFound，
+Optional 合法空结果计 OK。逻辑 Database 路径不证明服务器已执行 SQL，也不证明外层已提交。
+
+Client.Database 独立观察实际尝试：Open、十六类 Completed、完整成功 Rows、三类 Durations、固定
+延迟桶和 Saturated。事务缺失、来源或参数数量拒绝不增加尝试，实际 Prepare 失败计一次，因此次数
+不等于服务器执行次数；宿主直接调用 DB/Conn、外层 BEGIN/COMMIT 不计入本 Mapper。
+
+Open 保持到实际 Rows/Stmt、宿主 Scanner/defer 和同步分类完成，超时不清零。数据库完成先于终态
+日志，日志仍持有事务及逻辑调用责任。耗时包含本条客户端占用和宿主处理，不含外层取池和 Begin，
+不表示服务器纯执行时间。Rows 只累计完整成功集合或首行，失败及必需未命中不累计，不表示扫描量
+或提交量。累计饱和标记明确，不环绕；各方法快照内部自洽，跨方法及逻辑/数据库不提供整体原子视图。
+
+SQLState 只接受原驱动对应的 pq.Error 或 pgconn.PgError 名义类型，不解析正文。23505、23503、23502、
+23514 计 constraint，其它结构化服务端错误计 database；本地列约束计 schema，宿主映射计 decode，
+参数回调转换计 encode，行容量计 invalid_argument，硬关闭失败优先计 driver，协作取消计 cancelled，
+未知证据计 other。失败先保留 rollback-only，再访问宿主错误的 Is、As、Unwrap；这些方法须自行收敛。
+当前不提供流指标、慢 SQL 政策或指标协议出口。
+
+日志通过 nalog.For("namapper-pgsql")，绑定 INFO、成功 DEBUG、来源/参数/容量拒绝 WARN、执行/解码/
+关闭/异常 ERROR、协作取消 INFO、正常未命中 DEBUG。固定类别限频并保留恢复及抑制数，硬关闭失败
+不因同时取消降级。字段只含代际、槽位、固定类别和有界行数，不输出 SQL、参数、连接串或原错误。
+显式 nalog 任务标识非空且非 `unnamed` 时显示，日志管理器由宿主持有。

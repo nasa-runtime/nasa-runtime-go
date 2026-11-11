@@ -4,7 +4,7 @@ pgx在部分断连和取消路径先把连接标记为closed，再异步发送Ca
 
 ## 原连接证据
 
-对于实际github.com/jackc/pgx/v5/stdlib.Driver，事务在BEGIN前、独占会话在任何SQL前，从本次原物理借用捕获Conn().PgConn().CleanupDone()。链路必须是原生stdlib.Conn、pgx.Conn和pgconn.PgConn的非nil命名指针，访问器为无参数单返回方法，最终通道非nil。捕获不读取结构字段、不格式化原对象，也不向其它驱动调用同名方法。
+对于实际github.com/jackc/pgx/v5/stdlib.Driver，事务在BEGIN前、独占会话及普通连接在任何SQL前，从本次原物理借用捕获Conn().PgConn().CleanupDone()。链路必须是原生stdlib.Conn、pgx.Conn和pgconn.PgConn的非nil命名指针，访问器为无参数单返回方法，最终通道非nil。捕获不读取结构字段、不格式化原对象，也不向其它驱动调用同名方法。
 
 sql.DB的Driver描述不能让自定义driver.Conn包装冒充原生连接。连接池的全部连接必须提供一致合同；不具备所需链路时，该次调用在业务SQL前拒绝，命名Source永久停止新准入，并保留ErrDriverCleanup。NewSource的Ping不代表池内未来全部连接的清理能力已经认证，实际借用仍须复验。
 
@@ -17,6 +17,8 @@ sql.DB的Driver描述不能让自定义driver.Conn包装冒充原生连接。连
 独占WithSession结束后始终处置原连接，并等待同一个SDK清理通道。原链路可认证时，Source的事务或会话额度持续到SDK实际清理、框架收尾、最终观察及defer结束。Source.Close仅取消本次观察时，不停止原SDK执行者、不释放实际额度、不恢复新准入；可再次等待原来源。库不为这段等待创建续期、轮询器或替代清理goroutine。
 
 正常提交或确认回滚后归还健康连接到池时，不等待其CleanupDone：连接仍由原池持有，并未请求物理退役。Source不接管池，宿主仍须先排干Source和借用者，再按自己的所有权关闭sql.DB。
+
+普通WithConnection的健康返池还冻结原pgconn.PgConn.IsClosed观察器。本次返池直接触发原SDK逻辑关闭时，继续等待同一个CleanupDone后才归还普通容量；健康返池后的后续池策略退役仍由宿主持池者负责，不据此宣称捕获池内部未公开的物理Close错误。查询、消费或回调失败需要主动弃置时，沿首次Close证据与原CleanupDone的真实退役路径。普通连接的调用与边界见[普通池连接作用域](CONNECTION.md)。
 
 ## 失败与观察
 

@@ -20,12 +20,13 @@ var (
 	sourceGeneration  atomic.Uint64
 )
 
-// SourceConfig固定命名事务域与独立会话容量；MaxSessions为0时停用独占会话，池仍由宿主配置和关闭。
+// SourceConfig固定命名事务域及独立连接容量；MaxSessions和MaxConnections为0时分别停用对应入口，池仍由宿主配置和关闭。
 type SourceConfig struct {
 	Name            string
 	DB              *sql.DB
 	MaxTransactions int
 	MaxSessions     int
+	MaxConnections  int
 }
 
 // SourceIdentity 是来源的只读描述；Driver 是实际驱动类型，Generation 仅在当前进程内有效。
@@ -36,7 +37,7 @@ type SourceIdentity struct {
 	Generation uint64
 }
 
-// Source 拥有命名事务域的准入和排干责任；值复制共享同一代际与关闭状态。
+// Source 拥有命名事务、独占会话及普通连接的准入和排干责任；值复制共享同一代际与关闭状态。
 type Source struct {
 	state *sourceState
 }
@@ -50,6 +51,7 @@ type sourceState struct {
 	active       int
 	done         chan struct{}
 	sessions     sessionAccounting
+	connections  connectionAccounting
 	cleanupErr   error
 	cleanupWaits nalog.EventGate
 }
@@ -57,7 +59,7 @@ type sourceState struct {
 // NewSource 的业务作用：在开放命名事务准入前校验配置、探测连接并建立独立来源身份。
 // 参数说明:
 //   - ctx: 启动探测的 context，应由宿主设置明确期限。
-//   - config: 来源名称、已配置的池、正事务容量和0至1024独占会话容量；构造后修改不改变此来源。
+//   - config: 来源名称、已配置的池、正事务容量和各0至1024的独占会话及普通连接容量；构造后修改不改变此来源。
 //
 // 返回: 成功返回可使用的来源；配置、探测、期限或代际耗尽失败返回错误，不关闭宿主的池。
 func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
@@ -68,8 +70,8 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 	if driver == "" {
 		return nil, ErrSourceInvalid
 	}
-	// 独占退役需要驱动允许关闭后再次Close；未建立这一合同的驱动不能开启原生会话入口。
-	if config.MaxSessions > 0 && !validSessionDriver(driver) {
+	// 失败连接退役需要驱动允许关闭后再次Close；未建立这一合同的驱动不能开启独立连接入口。
+	if (config.MaxSessions > 0 || config.MaxConnections > 0) && !validSessionDriver(driver) {
 		return nil, ErrSourceInvalid
 	}
 	if err := config.DB.PingContext(ctx); err != nil {
@@ -99,19 +101,25 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 			Driver:     driver,
 			Generation: generation,
 		},
-		db:       config.DB,
-		limit:    config.MaxTransactions,
-		done:     make(chan struct{}),
-		sessions: sessionAccounting{limit: config.MaxSessions},
+		db:          config.DB,
+		limit:       config.MaxTransactions,
+		done:        make(chan struct{}),
+		sessions:    sessionAccounting{limit: config.MaxSessions},
+		connections: connectionAccounting{limit: config.MaxConnections},
 	}}
-	if config.MaxSessions > 0 {
+	if config.MaxSessions > 0 || config.MaxConnections > 0 {
 		delivered := false
 		defer func() {
 			if !delivered {
 				source.StopAdmission()
 			}
 		}()
-		transactionLogger.Info("SQL dedicated sessions prepared", "operation", "sessions_prepared", "source_generation", generation, "max_sessions", config.MaxSessions)
+		if config.MaxSessions > 0 {
+			transactionLogger.Info("SQL dedicated sessions prepared", "operation", "sessions_prepared", "source_generation", generation, "max_sessions", config.MaxSessions)
+		}
+		if config.MaxConnections > 0 {
+			transactionLogger.InfoContext(ctx, "SQL pooled connections prepared", "operation", "connections_prepared", "source_generation", generation, "max_connections", config.MaxConnections)
+		}
 		// 观察也消耗原启动预算，过期候选不交付给业务入口，日志异常同样撤销未交付资格。
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -141,10 +149,10 @@ func driverDescription(db *sql.DB) string {
 
 // ValidateSourceConfig 业务作用：在资源准备之前校验命名事务域的基本绑定，不提前发起连接或驱动探测。
 // 参数说明：
-// - config：固定来源名称、宿主池、正事务容量与0至1024独占会话容量，0停用独占会话。
+// - config：固定来源名称、宿主池、正事务容量及各0至1024的独占会话和普通连接容量，0停用对应入口。
 // 返回：名称、非nil池和容量有效时nil；错误不执行SQL、不检查远端能力或关闭宿主池。
 func ValidateSourceConfig(config SourceConfig) error {
-	if !validSourceName(config.Name) || config.DB == nil || config.MaxTransactions < 1 || config.MaxSessions < 0 || config.MaxSessions > 1024 {
+	if !validSourceName(config.Name) || config.DB == nil || config.MaxTransactions < 1 || config.MaxSessions < 0 || config.MaxSessions > 1024 || config.MaxConnections < 0 || config.MaxConnections > 1024 {
 		return ErrSourceInvalid
 	}
 	return nil
@@ -190,6 +198,9 @@ func (s *Source) Run(ctx context.Context, fn func(context.Context) error) error 
 	if ctx == nil || fn == nil {
 		return ErrInvalidCall
 	}
+	if connection := fromConnection(ctx); connection != nil {
+		return connection.refuse(ErrConnectionInScope)
+	}
 	if session := fromSession(ctx); session != nil {
 		return session.refuse(ErrSessionInScope)
 	}
@@ -210,10 +221,13 @@ func (s *Source) Run(ctx context.Context, fn func(context.Context) error) error 
 // 参数说明:
 //   - ctx: 本来源 Run 传播的事务 context。
 //
-// 返回: 同来源连接；会话、缺少事务、作用域关闭或来源身份不符时拒绝，不访问其它池。
+// 返回: 同来源事务连接；普通借用、会话、缺少事务、作用域关闭或身份不符时拒绝，不访问其它池。
 func (s *Source) Conn(ctx context.Context) (DBTX, error) {
 	if s == nil || s.state == nil {
 		return nil, ErrSourceInvalid
+	}
+	if connection := fromConnection(ctx); connection != nil {
+		return nil, connection.refuse(ErrConnectionInScope)
 	}
 	if session := fromSession(ctx); session != nil {
 		// 独占会话及其结构化事务只使用原交付句柄，不能经DAO入口借出另一个事务域。
@@ -278,12 +292,12 @@ func (s *sourceState) release() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.active--
-	if s.closed && s.active == 0 && s.sessions.active == 0 {
+	if s.closed && s.active == 0 && s.sessions.active == 0 && s.connections.active == 0 {
 		close(s.done)
 	}
 }
 
-// Close 的业务作用：关闭新事务与独占会话准入，等待真实驱动清理退出并保留首次未确认关闭证据。
+// Close 的业务作用：关闭全部新SQL域准入，等待真实驱动清理退出并保留首次未确认关闭证据。
 // 参数说明:
 //   - ctx: 本次等待的总期限；取消等待不会恢复准入，也不会归还尚未完成的名额。
 //
@@ -312,11 +326,14 @@ func (s *Source) Close(ctx context.Context) error {
 		if state.sessions.limit > 0 {
 			state.observeSessionWait(true)
 		}
+		if state.connections.limit > 0 {
+			state.observeConnectionWait(true)
+		}
 		return ctx.Err()
 	}
 }
 
-// StopAdmission 业务作用：无I/O撤销新的外层事务和独占会话资格，让应用先保护入口再等待实际责任排干。
+// StopAdmission 业务作用：无I/O撤销新的外层事务、独占会话和普通借用资格，让应用先保护入口再等待实际责任排干。
 // 参数说明: 无。
 // 返回：取消不可逆，已有同源事务仍可嵌套完成；不取消业务、等待驱动或关闭池，空来源无副作用。
 func (s *Source) StopAdmission() {
@@ -328,14 +345,14 @@ func (s *Source) StopAdmission() {
 	if !state.closed {
 		// 停止新准入后才观察排干，已受理事务仍允许同来源嵌套完成既有责任。
 		state.closed = true
-		if state.active == 0 && state.sessions.active == 0 {
+		if state.active == 0 && state.sessions.active == 0 && state.connections.active == 0 {
 			close(state.done)
 		}
 	}
 	state.mu.Unlock()
 }
 
-// InFlight 的业务作用：观察事务和独占会话的真实外层责任，包含实际取池、驱动、关闭及最终观察。
+// InFlight 的业务作用：观察事务、独占会话和普通借用的真实外层责任，包含实际取池、驱动、关闭及最终观察。
 // 参数说明: 无。
 // 返回: 当前责任数；同源嵌套不重复计费，零值来源返回 0。
 func (s *Source) InFlight() int {
@@ -344,5 +361,5 @@ func (s *Source) InFlight() int {
 	}
 	s.state.mu.Lock()
 	defer s.state.mu.Unlock()
-	return s.state.active + s.state.sessions.active
+	return s.state.active + s.state.sessions.active + s.state.connections.active
 }

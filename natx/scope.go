@@ -15,6 +15,10 @@ func RequireIndependentContext(ctx context.Context) error {
 	if ctx == nil {
 		return ErrInvalidCall
 	}
+	if connection := fromConnection(ctx); connection != nil {
+		// 普通借用内的控制动作同样不能获得独立资格，先停止该作用域后续SQL再拒绝。
+		return connection.refuse(ErrActiveSQLScope)
+	}
 	if session := fromSession(ctx); session != nil {
 		// 控制配置不能依赖一个已借出或已经退役的SQL会话context恢复独立资格。
 		return session.refuse(ErrActiveSQLScope)

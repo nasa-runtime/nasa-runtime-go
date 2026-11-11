@@ -88,7 +88,7 @@ return session.Transaction(func(txCtx context.Context, tx *natx.SessionTransacti
 
 MaxSessions与MaxTransactions分别限制独占会话及外层事务。会话额度在取池等待之前保留，覆盖整个闭包、实际SQL、行消费和关闭、物理连接退役及最终日志。满时立即ErrSessionCapacity，没有内部等待队列；宿主需要为两个责任域配置足够的池容量和原总期限。
 
-InFlight返回两种真实责任的合计，InFlightSessions只返回独占会话数。StopAdmission无I/O阻止新的事务与会话，已接纳工作仍按原合同收尾；Close等待两种责任全部结束。观察期限只结束当前等待，不取消或归还仍在运行的会话，也不关闭宿主池。
+InFlight返回事务、独占会话和普通连接三种真实责任的合计，InFlightSessions只返回独占会话数。StopAdmission无I/O阻止全部新SQL域，已接纳工作仍按原合同收尾；Close等待全部责任结束。观察期限只结束当前等待，不取消或归还仍在运行的会话，也不关闭宿主池。普通返池查询单独使用[WithConnection](CONNECTION.md)，它不提供会话锁退役合同。
 
 闭包必须同步等待全部SQL、发布与派生工作。框架能等待已经进入Session方法的SQL；闭包返回时仍有SQL运行，会先关闭新SQL门禁、请求取消并等待实际退出，返回ErrSessionUnjoinedWork。外部发布及其它派生工作仍由闭包自己等待，context取消不能代替这些工作完成。
 

@@ -45,7 +45,7 @@ Detailed component references below are currently Chinese.
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | Request deadlines and execution capacity |
 | [napart](napart/README.md) | `nasa/napart` | Fixed local partitions, bounded admission and outcomes |
 | [nasched](nasched/README.md) | `nasa/nasched` | One-shot, periodic, cron and time-wheel scheduling |
-| [natx](natx/README.md) | `nasa/natx` | Local SQL transactions, named sources, after-commit notifications, PostgreSQL commit evidence, bounded dedicated sessions, structured transactions on the original connection and draining of underlying pgx cleanup |
+| [natx](natx/README.md) | `nasa/natx` | Local SQL transactions, named sources, after-commit notifications, PostgreSQL commit evidence, bounded dedicated sessions, scoped prepared queries with healthy pool reuse, structured transactions on the original connection and draining of underlying pgx cleanup |
 | [namigrate-core](namigrate-core/README.md) | `nasa/namigrate-core` | Bounded migration metadata, immutable history comparisons, dirty/checksum gates and frozen mode/lock budgets; no database execution |
 | [namapper-core](namapper-core/README.md) | `nasa/namapper-core` | Checked pagination, borrowed batches, structured PostgreSQL/MySQL binds, dialect-specific trim/where/set, ordering allowlists, bounded cache identities, explicit typed/bounded JSON codecs, frozen catalogs, logical call and database attempt observations; no database or transaction ownership |
 | [namapper](namapper/README.md) | `nasa/namapper` | Typed MySQL collections, first-row/scalar queries, DML commands, mandatory same-source transactions, scoped scanning, unsigned results and actual database attempt observations; no pool or automatic transaction creation |

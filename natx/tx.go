@@ -1,7 +1,7 @@
 // Package natx 提供通过 context.Context 传播的本地数据库事务。
 // 嵌套 Run 共享外层事务，内层失败使整个事务只能回滚；连接池由安装方拥有。
 // 仅识别指定PostgreSQL驱动的确定性COMMIT拒绝，其它提交错误保守报告Unknown。
-// 独占Session支持在原物理连接上执行结构化事务，完整驱动与物理退役责任由原会话排干。
+// 独占Session支持原连接结构化事务；普通WithConnection提供健康返池的prepared查询，两者均保留真实驱动和关闭责任。
 package natx
 
 import (
@@ -72,6 +72,9 @@ func Run(ctx context.Context, fn func(context.Context) error) error {
 			CommitOutcome: CommitNotAttempted,
 			Cause:         ErrInvalidCall,
 		}
+	}
+	if connection := fromConnection(ctx); connection != nil {
+		return connection.refuse(ErrConnectionInScope)
 	}
 	if session := fromSession(ctx); session != nil {
 		return session.refuse(ErrSessionInScope)
@@ -319,8 +322,12 @@ func (s *txState) rollback(cause error, kind FailureKind) *RunError {
 // 参数说明:
 //   - ctx: 当前调用的 context；有事务时不会退回新安装的默认池。
 //
-// 返回: 当前*sql.Tx或*sql.DB；独占会话context拒绝默认池回退并返回nil，未安装默认池也为nil，已结束事务SQL返回ErrTxDone。
+// 返回: 当前*sql.Tx或*sql.DB；普通借用及独占会话context拒绝默认池回退并返回nil，未安装默认池也为nil，已结束事务SQL返回ErrTxDone。
 func Conn(ctx context.Context) DBTX {
+	if connection := fromConnection(ctx); connection != nil {
+		connection.refuse(ErrConnectionInScope)
+		return nil
+	}
 	if session := fromSession(ctx); session != nil {
 		session.refuse(ErrSessionInScope)
 		return nil
@@ -340,8 +347,11 @@ func Conn(ctx context.Context) DBTX {
 // 参数说明:
 //   - ctx: 必须由活跃 Run 传播的 context。
 //
-// 返回: 当前事务连接；会话context拒绝并撤销原作用域资格，缺少事务为ErrNoTx，关闭为ErrTxClosed。
+// 返回: 当前事务连接；普通借用及会话context拒绝并撤销原作用域资格，缺少事务为ErrNoTx，关闭为ErrTxClosed。
 func MandatoryConn(ctx context.Context) (DBTX, error) {
+	if connection := fromConnection(ctx); connection != nil {
+		return nil, connection.refuse(ErrConnectionInScope)
+	}
 	if session := fromSession(ctx); session != nil {
 		// 同连接会话事务不伪装为REQUIRED事务，忽略错误也不能让调用方继续提交部分意图。
 		return nil, session.refuse(ErrSessionInScope)

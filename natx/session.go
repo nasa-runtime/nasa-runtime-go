@@ -123,6 +123,9 @@ func (s *Source) WithSession(ctx context.Context, action func(context.Context, *
 	if ctx == nil || action == nil {
 		return ErrInvalidCall
 	}
+	if connection := fromConnection(ctx); connection != nil {
+		return connection.refuse(ErrConnectionInScope)
+	}
 	if outer := fromSession(ctx); outer != nil {
 		return outer.refuse(ErrSessionInScope)
 	}
@@ -258,7 +261,7 @@ func (s *sourceState) releaseSession() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessions.active--
-	if s.closed && s.active == 0 && s.sessions.active == 0 {
+	if s.closed && s.active == 0 && s.sessions.active == 0 && s.connections.active == 0 {
 		close(s.done)
 	}
 }

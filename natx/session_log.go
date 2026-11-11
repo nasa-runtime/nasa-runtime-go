@@ -22,6 +22,9 @@ func (s *sourceState) completedCloseResult() error {
 	if err == nil && pgxDriver(s.identity.Driver) {
 		s.observeDriverCleanupWait(false)
 	}
+	if err == nil && s.connections.limit > 0 {
+		s.observeConnectionWait(false)
+	}
 	return err
 }
 

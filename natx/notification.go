@@ -36,6 +36,9 @@ type notificationState struct {
 // 返回: 成功返回可等待的独立通知结果；缺少事务、作用域关闭或容量不足时拒绝。
 // 容量不足会使当前事务只能回滚，避免部分登记的通知集合随业务提交。
 func AfterCommit(ctx context.Context, callback func(context.Context) error) (*Notification, error) {
+	if connection := fromConnection(ctx); connection != nil {
+		return nil, connection.refuse(ErrConnectionInScope)
+	}
 	if session := fromSession(ctx); session != nil {
 		// 先识别控制作用域再检查回调，取消或空回调不能绕过会话事务的拒绝门禁。
 		return nil, session.refuse(ErrSessionInScope)

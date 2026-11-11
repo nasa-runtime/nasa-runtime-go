@@ -125,7 +125,10 @@ if err != nil {
 基本目标由 database/sql 映射；宿主 sql.Scanner 的列先复制为独立值，再在标准库扫描返回后依次
 调用。宿主 Scanner 的 panic 或 Goexit 不会把标准库扫描的关闭锁留给后续 Rows.Close。基本目标
 可能在宿主 Scanner 前被赋值，失败时目标可能已经部分改变，解码器须按错误处理结果。
-sql.RawBytes 目标拒绝，避免借用字节跨下一行失效。
+sql.RawBytes 在任意指针层都拒绝，避免借用字节跨下一行失效。基本目标允许最多 32 层指针，
+包括用 `**int64` 接收 SQL NULL；但间接目标中隐藏的 sql.Scanner 以 ErrRowScanTarget 拒绝，避免
+标准库递归转换时重新进入宿主代码。自定义 Scanner 应直接传入其实际接收者；需要组合空值处理时
+也可以使用直接的 sql.Null[T] 目标。目标检查不执行宿主方法，拒绝同样保留到行结束。
 
 映射器返回后先封闭本行准入，再等待已经进入的 Scan 及 Scanner 的 defer 实际结束，之后才推进
 下一行。取消不代表任意宿主 Scanner 已退出，也不会另起工作让调用先返回；宿主应为自己的阻塞

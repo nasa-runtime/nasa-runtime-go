@@ -3,6 +3,7 @@ package namapper
 import (
 	"database/sql"
 	"errors"
+	"reflect"
 	"sync"
 )
 
@@ -12,11 +13,15 @@ var ErrRowScanConcurrent = errors.New("namapper: row scan already in progress")
 var ErrRowNotScanned = errors.New("namapper: row decoder did not scan")
 var ErrRowScanAborted = errors.New("namapper: row scan interrupted")
 var ErrBorrowedBytes = errors.New("namapper: borrowed row bytes are not supported")
+var ErrRowScanTarget = errors.New("namapper: unsupported indirect row target")
+
+var scannerType = reflect.TypeFor[sql.Scanner]()
+var rawBytesType = reflect.TypeFor[sql.RawBytes]()
 
 type Row interface {
 	// Scan 业务作用：在当前行解码作用域内一次映射全部列，不交付Next、Close或原始Rows控制权。
 	// 参数说明：
-	// - destinations：基本列目标由database/sql映射；宿主sql.Scanner在列值复制后执行，不接受sql.RawBytes。
+	// - destinations：基本列目标由database/sql映射；直接sql.Scanner在列值复制后执行，不接受间接Scanner或任何指针层的sql.RawBytes。
 	// 返回：真实映射错误；并发、重复、已结束或借用字节目标拒绝，失败保留，失败时目标可能已被部分赋值。
 	Scan(destinations ...any) error
 }
@@ -51,10 +56,13 @@ func (r *rowReader) Scan(destinations ...any) (err error) {
 		refusal = ErrRowScanConcurrent
 	} else if state.used {
 		refusal = ErrRowScanRepeated
+	} else if len(destinations) > MaxQueryColumns {
+		refusal = ErrColumnCapacity
 	} else {
+		// 先封闭隐藏回调与借用字节的目标，不能让标准库的递归转换绕过行寿命保护。
 		for _, destination := range destinations {
-			if _, borrowed := destination.(*sql.RawBytes); borrowed {
-				refusal = ErrBorrowedBytes
+			if cause := validateScanTarget(destination); cause != nil {
+				refusal = cause
 				break
 			}
 		}
@@ -84,11 +92,6 @@ func (r *rowReader) Scan(destinations ...any) (err error) {
 		state.mu.Unlock()
 		state.running.Done()
 	}()
-	if len(destinations) > MaxQueryColumns {
-		err = ErrColumnCapacity
-		returned = true
-		return err
-	}
 	customScanner := false
 	for _, destination := range destinations {
 		if _, ok := destination.(sql.Scanner); ok {
@@ -133,6 +136,30 @@ func (r *rowReader) Scan(destinations ...any) (err error) {
 	}
 	returned = true
 	return err
+}
+
+// validateScanTarget 业务作用：在标准库递归映射前封闭间接目标，避免隐藏借用字节或在扫描关闭锁内执行宿主Scanner。
+// 参数说明：
+// - destination：单列实际目标，只检查静态指针形状，不调用宿主方法或修改对象。
+// 返回：最多32层的基本目标或直接Scanner允许；任意指针层的RawBytes、间接Scanner和更深目标拒绝。
+func validateScanTarget(destination any) error {
+	target := reflect.TypeOf(destination)
+	for depth := 0; target != nil && target.Kind() == reflect.Pointer; depth++ {
+		if depth == 32 {
+			return ErrRowScanTarget
+		}
+		if target.Elem() == rawBytesType {
+			return ErrBorrowedBytes
+		}
+		if target.Implements(scannerType) {
+			if depth == 0 {
+				return nil
+			}
+			return ErrRowScanTarget
+		}
+		target = target.Elem()
+	}
+	return nil
 }
 
 // seal 业务作用：先关闭行映射准入，再等待已经进入的Scan实际退出，避免晚到扫描读取下一行或已关闭Rows。

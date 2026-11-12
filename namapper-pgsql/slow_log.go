@@ -11,12 +11,12 @@ import (
 // 参数说明：
 // - ctx：原SQL执行及任务元数据，不刷新预算或异步转移日志责任。
 // - kind：固定query、command或stream。
-// - database：实际数据库完成报告，入口未执行或真实执行错误不发放慢日志许可。
+// - database：实际数据库完成报告，由调用方先裁决错误优先级，入口未执行不发放许可。
 // - stream：只对stream提供本次局部报告，活跃时间排除同步消费者和其defer。
-// 返回：无；真实执行错误优先已有错误事件，正常未命中和取消仍可按阈值输出，冷却许可先于锁外日志。
+// 返回：无；未选择执行错误事件的完成事实才可按阈值输出，冷却许可先于锁外日志。
 func (s *clientState) observeSlow(ctx context.Context, kind string, database core.MapperDatabaseReport, stream *core.MapperStreamReport) {
-	// 执行错误已经由原控制域保存且交给错误事件，不能再消耗慢许可或重复输出同次失败。
-	if !database.Observed || database.Outcome != core.MapperDatabaseOK && database.Outcome != core.MapperDatabaseNotFound && database.Outcome != core.MapperDatabaseCancelled {
+	// 调用方已裁决唯一错误或慢事件，只有实际完成报告才有资格消耗慢许可。
+	if !database.Observed {
 		return
 	}
 	method, duration, slow := database.Method, database.Duration, database.Slow

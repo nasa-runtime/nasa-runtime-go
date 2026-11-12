@@ -107,8 +107,8 @@ func (q *StreamQuery[T]) Run(ctx context.Context, args []any, yield func(T) (boo
 		fail: func(_ string, cause error) error {
 			return streamFailure{cause: cause}
 		},
-		observe: func(ctx context.Context, category int, result StreamResult, success bool) {
-			observeExecution(ctx, "stream", state.client.identity.Generation, state.slot, &state.faults, category, result.Rows, success)
+		observe: func(ctx context.Context, category int, result StreamResult, success bool, managedError bool) {
+			observeExecution(ctx, "stream", state.client.identity.Generation, state.slot, &state.faults, category, result.Rows, success, managedError)
 		},
 	}, args)
 	if err != nil {

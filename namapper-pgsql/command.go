@@ -130,8 +130,8 @@ func (c *Command) Run(ctx context.Context, args []any) (CommandResult, error) {
 				cause: cause,
 			}
 		},
-		observe: func(ctx context.Context, category int, result CommandResult, success bool) {
-			state.observe(ctx, category, result.RowsAffected, success)
+		observe: func(ctx context.Context, category int, result CommandResult, success bool, managedError bool) {
+			state.observe(ctx, category, result.RowsAffected, success, managedError)
 		},
 	}, args)
 }

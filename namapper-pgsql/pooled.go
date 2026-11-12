@@ -38,15 +38,15 @@ type queryRows interface {
 func runPooled[T any](ctx context.Context, binding boundCall[T], scope *core.MapperCallScope, args []any) (T, error) {
 	var zero T
 	if binding.pooled == nil {
-		binding.observe(ctx, 0, zero, false)
+		binding.observe(ctx, 0, zero, false, false)
 		return zero, binding.fail("source", ErrMethodMismatch)
 	}
 	if len(args) != binding.binds {
-		binding.observe(ctx, 1, zero, false)
+		binding.observe(ctx, 1, zero, false, false)
 		return zero, binding.fail("arguments", ErrArgumentCount)
 	}
 	if binding.preflight != nil {
-		binding.observe(ctx, 1, zero, false)
+		binding.observe(ctx, 1, zero, false, false)
 		return zero, binding.fail("arguments", binding.preflight)
 	}
 	frozen := append([]any(nil), args...)
@@ -57,18 +57,20 @@ func runPooled[T any](ctx context.Context, binding boundCall[T], scope *core.Map
 		entered = true
 		category := 6
 		completed := false
+		managedError := false
 		defer func() {
 			if !completed {
 				category = 6
 			}
 			// 普通借用仍持有原来源，日志阻塞不能让同一连接提前返池；参数和Rows失败已由连接保留。
-			binding.observe(ctx, category, value, completed && cause == nil && notFound == nil)
+			binding.observe(ctx, category, value, completed && cause == nil && notFound == nil, completed && managedError)
 		}()
 		if cause := scope.SetPath(core.MapperCallDatabase); cause != nil {
 			return cause
 		}
 		category = 2
 		var report core.MapperDatabaseReport
+		var databaseCode string
 		value, report, cause = core.ObserveMapperDatabaseWithReport(sqlCtx, binding.client.database, binding.method, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
 			result, cause := binding.pooled(databaseCtx, conn, frozen, &category)
 			var rows uint64
@@ -76,10 +78,10 @@ func runPooled[T any](ctx context.Context, binding boundCall[T], scope *core.Map
 				rows = binding.rows(result)
 			}
 			// Connection.Query已在分类前保留首错，宿主错误方法不能借诊断重开后续SQL资格。
-			return result, databaseCompletion(binding.driver, binding.kind, cause, category, rows), cause
+			return result, databaseCompletionWithCode(binding.driver, binding.kind, cause, category, rows, &databaseCode), cause
 		})
-		// 原Connection仍持有来源责任，先完成真实数据库指标再输出慢事件，日志不计入客户端耗时。
-		binding.client.observeSlow(sqlCtx, binding.kind, report, binding.streamReport)
+		// 原Connection仍持有来源责任，先完成真实数据库指标再输出错误或慢事件，日志不计入客户端耗时。
+		managedError = binding.client.observeDatabaseLogs(sqlCtx, binding.kind, category, report, binding.streamReport, databaseCode)
 		completed = true
 		if category == 7 && cause != nil {
 			// 空结果与资源关闭已经确认，必需未命中只是Mapper结果，不能让普通池把它记录为连接故障。
@@ -89,7 +91,7 @@ func runPooled[T any](ctx context.Context, binding boundCall[T], scope *core.Map
 		return cause
 	})
 	if !entered {
-		binding.observe(ctx, 0, zero, false)
+		binding.observe(ctx, 0, zero, false, false)
 	}
 	if err != nil {
 		return zero, binding.fail("pooled_scope", err)

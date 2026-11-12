@@ -497,8 +497,8 @@ Allowed、Suppressed、PendingSuppressed均饱和不回绕；单元自洽而非�
 按Unicode字符截断并替换控制字符，不包含绑定参数。数据库代码须显式结构化证据，
 仅允许最多32字节ASCII字母、数字和下划线，其它内容直接省略；IncludeDatabaseCode为false时省略。
 调用方必须在保护数据库失败状态后取得这些事实，不应调用任意错误对象的方法取得正文或代码。
-本策略不执行日志、数据库、通知或配置装配；MySQL适配器可默认或显式绑定原政策，
-其[错误日志入口](../namapper/README.md#执行错误日志)保留原来源和保护责任，PostgreSQL错误事件仍由其原控制域处理。
+本策略不执行日志、数据库、通知或配置装配；[MySQL](../namapper/README.md#执行错误日志)与
+[PostgreSQL](../namapper-pgsql/README.md#执行错误日志)适配器默认或显式绑定原政策，并保留原来源及保护责任。
 
 ## 独立逐行执行观察
 

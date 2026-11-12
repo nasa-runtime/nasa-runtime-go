@@ -31,6 +31,19 @@ type postgresSQLState interface {
 // - rows：完整成功结果行数或影响量，不表示服务器扫描量或已经提交。
 // 返回：后端中立分类及确认行数；失败和未命中不累加部分结果。
 func databaseCompletion(driverDescription, kind string, err error, category int, rows uint64) core.MapperDatabaseCompletion {
+	return databaseCompletionWithCode(driverDescription, kind, err, category, rows, nil)
+}
+
+// databaseCompletionWithCode 业务作用：沿同一次受保护分类保存名义驱动的SQLState，不为日志重复遍历错误链。
+// 参数说明：
+// - driverDescription：原Source冻结的实际pq或pgx驱动描述。
+// - kind：本包固定操作类别。
+// - err：保护已生效的原执行及关闭结果。
+// - category：原固定执行阶段，关闭失败优先于取消。
+// - rows：仅完整成功时确认的行数或影响量。
+// - code：可选本次局部接收位置，仅接收原名义类型确认的SQLState。
+// 返回：固定分类及确认行数，不读取正文，不因日志需要额外访问错误方法。
+func databaseCompletionWithCode(driverDescription, kind string, err error, category int, rows uint64, code *string) core.MapperDatabaseCompletion {
 	if err == nil {
 		return core.MapperDatabaseCompletion{
 			Outcome: core.MapperDatabaseOK,
@@ -57,7 +70,7 @@ func databaseCompletion(driverDescription, kind string, err error, category int,
 			outcome = core.MapperDatabaseDecode
 		}
 	} else {
-		outcome = databaseDriverOutcome(driverDescription, err)
+		outcome = databaseDriverOutcomeWithCode(driverDescription, err, code)
 	}
 	return core.MapperDatabaseCompletion{Outcome: outcome}
 }
@@ -68,7 +81,20 @@ func databaseCompletion(driverDescription, kind string, err error, category int,
 // - err：已经受原事务保护的执行失败，宿主Is、As和Unwrap方法仍须自行收敛。
 // 返回：十六类固定结果之一，未知证据保留other，不自动重试或替换原原因。
 func databaseDriverOutcome(driverDescription string, err error) core.MapperDatabaseOutcome {
+	return databaseDriverOutcomeWithCode(driverDescription, err, nil)
+}
+
+// databaseDriverOutcomeWithCode 业务作用：复用原驱动类型和SQLState证据同时确认类别与可选日志代码，不增加错误回调。
+// 参数说明：
+// - driverDescription：原来源冻结的实际驱动类型。
+// - err：原来源已经保留失败保护的原因，沿原分类允许Is、As、Unwrap且宿主须自行收敛。
+// - code：本次局部接收位置，仅赋已通过名义类型复验的SQLState。
+// 返回：固定数据库类别；任意同名接口不取得代码资格，不替换原原因或自动重试。
+func databaseDriverOutcomeWithCode(driverDescription string, err error, code *string) core.MapperDatabaseOutcome {
 	if state, known := postgresErrorState(driverDescription, err); known {
+		if code != nil {
+			*code = state
+		}
 		switch state {
 		case "23505", "23503", "23502", "23514":
 			return core.MapperDatabaseConstraint

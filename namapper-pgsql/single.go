@@ -96,12 +96,12 @@ func (q *Query[T]) single(ctx context.Context, args []any, required bool) (singl
 				cause: cause,
 			}
 		},
-		observe: func(ctx context.Context, category int, result singleValue[T], success bool) {
+		observe: func(ctx context.Context, category int, result singleValue[T], success bool, managedError bool) {
 			rows := 0
 			if result.found {
 				rows = 1
 			}
-			state.observe(ctx, category, rows, success)
+			state.observe(ctx, category, rows, success, managedError)
 		},
 	}, args)
 }

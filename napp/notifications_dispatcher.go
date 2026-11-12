@@ -65,7 +65,8 @@ type notificationDispatcherState struct {
 	wake      chan struct{}
 	done      chan struct{}
 	logFailed atomic.Bool
-	waits     nalog.EventGate
+	waits     [3]nalog.EventGate
+	declines  [6]nalog.EventGate
 }
 
 // NewNotificationDispatcher 业务作用：从原冻结渠道目录建立唯一有界队列与接收责任，不提前执行通知或取得业务客户端关闭权。
@@ -74,6 +75,7 @@ type notificationDispatcherState struct {
 // 返回：尚未启动的独立宿主执行域；无引用时不分配通知队列，非法目录拒绝，不创建goroutine或监听器。
 func NewNotificationDispatcher(directory *NotificationProviderDirectory) (*NotificationDispatcher, error) {
 	if directory == nil || directory.state == nil {
+		observeNotificationDispatcherRejection(nil, nil, ErrNotificationDispatcherInvalid)
 		return nil, ErrNotificationDispatcherInvalid
 	}
 	frozen := *directory
@@ -147,10 +149,12 @@ func (d *NotificationDispatcher) MetricsSource(config notify.QueueMetricsConfig)
 // 返回：唯一受理成功；重复或已停止拒绝，不等通知完成，后续Close或Wait观察真实退出。
 func (d *NotificationDispatcher) Start(ctx context.Context) error {
 	if d == nil || d.state == nil || ctx == nil {
+		observeNotificationDispatcherRejection(nil, ctx, ErrNotificationDispatcherInvalid)
 		return ErrNotificationDispatcherInvalid
 	}
 	state := d.state
 	if err := ctx.Err(); err != nil {
+		observeNotificationDispatcherRejection(state, ctx, err)
 		return err
 	}
 	stop := ctx.Done()
@@ -159,6 +163,8 @@ func (d *NotificationDispatcher) Start(ctx context.Context) error {
 	state.mu.Lock()
 	if state.claimed || state.stopping {
 		state.mu.Unlock()
+		// 原运行权已经固定，拒绝事实成立并解除控制锁后才记录，重复入口不能重开worker。
+		observeNotificationDispatcherRejection(state, ctx, ErrNotificationDispatcherUsed)
 		return ErrNotificationDispatcherUsed
 	}
 	// 运行权先发布再创建受管任务，Close与并发Start不能产生第二个接收端或替换执行域。
@@ -175,6 +181,7 @@ func (d *NotificationDispatcher) Start(ctx context.Context) error {
 // 返回：执行域完全退出后的结果，入口失败不启动；宿主需要有限观察时另用Close或Wait。
 func (d *NotificationDispatcher) Run(ctx context.Context) error {
 	if d == nil || d.state == nil {
+		observeNotificationDispatcherRejection(nil, ctx, ErrNotificationDispatcherInvalid)
 		return ErrNotificationDispatcherInvalid
 	}
 	state := d.state
@@ -215,6 +222,7 @@ func (s *notificationDispatcherState) requestNotificationStop() {
 // 返回：真实退出结果或本次原等待错误，未退出的worker及日志责任持续由本实例持有，不能据超时关闭业务客户端。
 func (d *NotificationDispatcher) Close(ctx context.Context) error {
 	if d == nil || d.state == nil || ctx == nil {
+		observeNotificationDispatcherRejection(nil, ctx, ErrNotificationDispatcherInvalid)
 		return ErrNotificationDispatcherInvalid
 	}
 	state := d.state
@@ -260,6 +268,7 @@ func (s *notificationDispatcherState) shortenNotificationDrain(deadline time.Tim
 // 返回：原退出结果或本次原等待错误，尚未Start或Close时拒绝；已完成优先于同时出现的观察取消。
 func (d *NotificationDispatcher) Wait(ctx context.Context) error {
 	if d == nil || d.state == nil || ctx == nil {
+		observeNotificationDispatcherRejection(nil, ctx, ErrNotificationDispatcherInvalid)
 		return ErrNotificationDispatcherInvalid
 	}
 	return d.state.waitNotificationOwner(ctx)
@@ -274,31 +283,36 @@ func (s *notificationDispatcherState) waitNotificationOwner(ctx context.Context)
 	claimed := s.claimed
 	s.mu.Unlock()
 	if !claimed {
+		observeNotificationDispatcherRejection(s, ctx, ErrNotificationDispatcherNotStarted)
 		return ErrNotificationDispatcherNotStarted
 	}
 	select {
 	case <-s.done:
-		observeNotificationDispatcherWait(s, ctx, false)
+		observeNotificationDispatcherWait(s, ctx, nil)
 		return s.notificationOwnerResult()
 	default:
 	}
 	if err := ctx.Err(); err != nil {
-		observeNotificationDispatcherWait(s, ctx, true)
+		observeNotificationDispatcherWait(s, ctx, err)
 		return err
 	}
 	select {
 	case <-s.done:
-		observeNotificationDispatcherWait(s, ctx, false)
+		observeNotificationDispatcherWait(s, ctx, nil)
 		return s.notificationOwnerResult()
 	case <-ctx.Done():
 		select {
 		case <-s.done:
-			observeNotificationDispatcherWait(s, ctx, false)
+			observeNotificationDispatcherWait(s, ctx, nil)
 			return s.notificationOwnerResult()
 		default:
 		}
 		err := ctx.Err()
-		observeNotificationDispatcherWait(s, ctx, true)
+		if err == nil {
+			// 关闭信号没有取消证据不能充当真实完成凭据，拒绝此观察但保留原执行域的全部在途责任。
+			err = ErrNotificationDispatcherInvalid
+		}
+		observeNotificationDispatcherWait(s, ctx, err)
 		return err
 	}
 }

@@ -2,8 +2,13 @@ package napp
 
 import (
 	"context"
+	"log/slog"
 	"time"
+
+	"nasa/nalog"
 )
+
+var notificationDispatcherInputFaults [6]nalog.EventGate
 
 type notificationDispatcherEvent uint8
 
@@ -45,7 +50,7 @@ func (s *notificationDispatcherState) writeNotificationDispatcherEvents(ctx cont
 		case notificationDispatcherComplete:
 			operation, message = "notification_dispatcher_completed", "Notification dispatcher actual tasks completed"
 		}
-		applicationLogger.InfoContext(ctx, message, "operation", operation, "version", s.directory.state.version)
+		applicationLogger.InfoContext(ctx, message, "operation", operation, "version", s.directory.state.version, "rejection_suppressed", notificationDispatcherSuppressed(s.declines[:]), "wait_suppressed", notificationDispatcherSuppressed(s.waits[:]))
 	}
 	returned = true
 }
@@ -54,16 +59,75 @@ func (s *notificationDispatcherState) writeNotificationDispatcherEvents(ctx cont
 // 参数说明：
 // - state：原执行域的固定等待门禁。
 // - ctx：本次观察任务身份。
-// - expired：是否尚未取得实际完成事实就结束等待。
-// 返回：期限观察有限WARN，之后真实完成INFO恢复，不持执行控制锁，也不输出原始错误。
-func observeNotificationDispatcherWait(state *notificationDispatcherState, ctx context.Context, expired bool) {
-	if expired {
-		if event := state.waits.Failure(); event.Emit {
-			applicationLogger.WarnContext(ctx, "Notification dispatcher completion wait expired", "operation", "notification_dispatcher_wait", "version", state.directory.state.version, "suppressed", event.Suppressed)
+// - err：本次原观察错误，nil只在实际完成凭据成立时提供，不调用错误方法。
+// 返回：取消INFO、期限WARN、未知上下文ERROR，各有固定独立窗口，实际完成后INFO恢复并报告抑制数，不持控制锁输出。
+func observeNotificationDispatcherWait(state *notificationDispatcherState, ctx context.Context, err error) {
+	if err == nil {
+		for category := range state.waits {
+			if event := state.waits[category].Recovery(); event.Emit {
+				applicationLogger.InfoContext(ctx, "Notification dispatcher actual completion observed", "operation", "notification_dispatcher_wait_recovered", "version", state.directory.state.version, "category", category, "suppressed", event.Suppressed)
+			}
 		}
-	} else if event := state.waits.Recovery(); event.Emit {
-		applicationLogger.InfoContext(ctx, "Notification dispatcher actual completion observed", "operation", "notification_dispatcher_wait_recovered", "version", state.directory.state.version, "suppressed", event.Suppressed)
+		return
 	}
+	category, level, reason := 2, slog.LevelError, "context"
+	switch err {
+	case context.Canceled:
+		category, level, reason = 0, slog.LevelInfo, "canceled"
+	case context.DeadlineExceeded:
+		category, level, reason = 1, slog.LevelWarn, "deadline_exceeded"
+	}
+	if event := state.waits[category].Failure(); event.Emit {
+		applicationLogger.Log(ctx, level, "Notification dispatcher wait ended without completion", "operation", "notification_dispatcher_wait", "version", state.directory.state.version, "reason", reason, "suppressed", event.Suppressed)
+	}
+}
+
+// observeNotificationDispatcherRejection 业务作用：在拒绝入口资格后以固定来源观察非法、重复或尚未启动调用，不访问渠道或原始错误。
+// 参数说明：
+// - state：已捕获原执行域，nil使用固定进程输入来源。
+// - ctx：原任务元数据，缺失时使用背景上下文。
+// - err：固定入口错误或原context错误，只比较静态哨兵，不执行Error、Is或Unwrap。
+// 返回：取消INFO、声明和期限WARN、未知上下文ERROR，每种原因独立限频并累计抑制数，不持执行控制锁输出。
+func observeNotificationDispatcherRejection(state *notificationDispatcherState, ctx context.Context, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	category, level, reason := 5, slog.LevelError, "context"
+	switch err {
+	case ErrNotificationDispatcherInvalid:
+		category, level, reason = 0, slog.LevelWarn, "invalid"
+	case ErrNotificationDispatcherUsed:
+		category, level, reason = 1, slog.LevelWarn, "claimed"
+	case ErrNotificationDispatcherNotStarted:
+		category, level, reason = 2, slog.LevelWarn, "not_started"
+	case context.Canceled:
+		category, level, reason = 3, slog.LevelInfo, "canceled"
+	case context.DeadlineExceeded:
+		category, level, reason = 4, slog.LevelWarn, "deadline_exceeded"
+	}
+	gate, version := &notificationDispatcherInputFaults[category], uint64(0)
+	if state != nil {
+		gate, version = &state.declines[category], state.directory.state.version
+	}
+	if event := gate.Failure(); event.Emit {
+		applicationLogger.Log(ctx, level, "Notification dispatcher entry declined", "operation", "notification_dispatcher_rejected", "version", version, "reason", reason, "suppressed", event.Suppressed)
+	}
+}
+
+// notificationDispatcherSuppressed 业务作用：为实际生命周期摘要交付固定门禁尚未报告的抑制总量，避免永久关闭后丢失拒绝诊断。
+// 参数说明：
+// - gates：原执行域固定原因集合，不按请求扩展。
+// 返回：各有限窗口当前抑制数的饱和总和，不解除故障或伪造新的受理资格。
+func notificationDispatcherSuppressed(gates []nalog.EventGate) uint64 {
+	var total uint64
+	for index := range gates {
+		value := gates[index].Snapshot().Suppressed
+		if value > ^uint64(0)-total {
+			return ^uint64(0)
+		}
+		total += value
+	}
+	return total
 }
 
 // observeNotificationDispatcherFailure 业务作用：在真实任务及原日志任务结束后保留固定收尾失败诊断，不重新使用可能异常的宿主元数据。

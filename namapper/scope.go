@@ -18,6 +18,7 @@ type boundCall[T any] struct {
 	rows         func(T) uint64
 	execute      func(context.Context, natx.DBTX, []any, *int) (T, error)
 	transaction  func(context.Context, func() error, *int) error
+	pooledCache  func(context.Context, *core.MapperCallScope, *int, func() (T, error)) (T, error)
 	pooled       func(context.Context, *natx.Connection, []any, *int) (T, error)
 	fail         func(string, error) error
 	observe      func(context.Context, int, T, bool, bool)

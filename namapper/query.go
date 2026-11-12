@@ -129,6 +129,16 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 // - args：按占位符顺序提供的实际值，调用期间对象图须稳定；只复制外层参数列表，不插值SQL。
 // 返回：完整独立结果切片，空集合合法；失败无部分行，同源事务内保留rollback-only，池外失败不撤销已自动提交的副作用。
 func (q *Query[T]) Run(ctx context.Context, args []any) ([]T, error) {
+	return q.run(ctx, args, nil)
+}
+
+// run 业务作用：在共同原来源和逻辑统计内执行集合查询，可选缓存仅包围已经取得普通连接的独立路径。
+// 参数说明：
+// - ctx：原调用预算与SQL作用域，不刷新期限。
+// - args：完整prepared参数，仍由原门禁核对数量和实际值。
+// - cache：可选冻结缓存执行者；原事务路径不调用它，不能共享未提交视图。
+// 返回：完整有界集合；错误无部分行，原Source责任覆盖缓存、解码、SQL及终态诊断。
+func (q *Query[T]) run(ctx context.Context, args []any, cache func(context.Context, *core.MapperCallScope, *int, func() ([]T, error)) ([]T, error)) ([]T, error) {
 	if ctx == nil || q == nil || q.state == nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
@@ -143,8 +153,9 @@ func (q *Query[T]) Run(ctx context.Context, args []any) ([]T, error) {
 		rows: func(values []T) uint64 {
 			return uint64(len(values))
 		},
-		execute: state.execute,
-		pooled:  state.executePooled,
+		execute:     state.execute,
+		pooled:      state.executePooled,
+		pooledCache: cache,
 		fail: func(stage string, cause error) error {
 			return queryFailure{
 				stage: stage,

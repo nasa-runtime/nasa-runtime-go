@@ -31,7 +31,7 @@ type queryRows interface {
 // runPooled 业务作用：以原命名来源的普通借用执行冻结查询，不隐式BEGIN，并在归还来源容量前完成Mapper终态观察。
 // 参数说明：
 // - ctx：已按auto或never通过SQL作用域门禁的原context。
-// - binding：本包固定的查询、结果计数及观察回调，不能用于命令或动态切池。
+// - binding：本包固定查询、结果计数及观察回调，可选缓存只在原普通借用内运行，不能用于命令或动态切池。
 // - scope：原逻辑方法的路径观察，缓存或执行前拒绝不伪造数据库尝试。
 // - args：稳定参数列表，通过数量核对后复制外层。
 // 返回：完整值或零值与原因；池外失败不回滚已自动提交效果，Rows/Stmt关闭及Mapper日志保留原Source责任。
@@ -65,23 +65,31 @@ func runPooled[T any](ctx context.Context, binding boundCall[T], scope *core.Map
 			// 普通借用仍持有原来源，日志阻塞不能让同一连接提前返池；参数和Rows失败已由连接保留。
 			binding.observe(ctx, category, value, completed && cause == nil && notFound == nil, completed && managedError)
 		}()
-		if cause := scope.SetPath(core.MapperCallDatabase); cause != nil {
-			return cause
-		}
-		category = 2
-		var report core.MapperDatabaseReport
-		var databaseCode string
-		value, report, cause = observeBoundDatabase(sqlCtx, binding, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
-			result, cause := binding.pooled(databaseCtx, conn, frozen, &category)
-			var rows uint64
-			if cause == nil {
-				rows = binding.rows(result)
+		operation := func() (T, error) {
+			if cause := scope.SetPath(core.MapperCallDatabase); cause != nil {
+				return zero, cause
 			}
-			// Connection.Query已在分类前保留首错，宿主错误方法不能借诊断重开后续SQL资格。
-			return result, databaseCompletionWithCode(binding.kind, cause, category, rows, &databaseCode), cause
-		})
-		// 原Connection仍持有来源责任，先完成真实数据库指标再输出错误或慢事件，日志不计入客户端耗时。
-		managedError = binding.client.observeDatabaseLogs(sqlCtx, binding.kind, category, report, binding.streamReport, databaseCode)
+			category = 2
+			var report core.MapperDatabaseReport
+			var databaseCode string
+			value, report, cause = observeBoundDatabase(sqlCtx, binding, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
+				result, cause := binding.pooled(databaseCtx, conn, frozen, &category)
+				var rows uint64
+				if cause == nil {
+					rows = binding.rows(result)
+				}
+				// Connection.Query已在分类前保留首错，宿主错误方法不能借诊断重开后续SQL资格。
+				return result, databaseCompletionWithCode(binding.kind, cause, category, rows, &databaseCode), cause
+			})
+			// 原Connection仍持有来源责任，先完成真实数据库指标再输出错误或慢事件，日志不计入客户端耗时。
+			managedError = binding.client.observeDatabaseLogs(sqlCtx, binding.kind, category, report, binding.streamReport, databaseCode)
+			return value, cause
+		}
+		if binding.pooledCache != nil {
+			value, cause = binding.pooledCache(sqlCtx, scope, &category, operation)
+		} else {
+			value, cause = operation()
+		}
 		completed = true
 		if category == 7 && cause != nil {
 			// 空结果与资源关闭已经确认，必需未命中只是Mapper结果，不能让普通池把它记录为连接故障。

@@ -57,6 +57,16 @@ func NewCacheCodec[T any](config CacheCodecConfig[T]) (*CacheCodec[T], error) {
 	}}, nil
 }
 
+// Validate 业务作用：在绑定查询前核对原codec声明，避免通过试运行宿主编码器验证配置。
+// 参数说明: 无。
+// 返回：有效声明为nil，空或零值为ErrCacheCodecInvalid；不调用宿主函数或访问缓存。
+func (c *CacheCodec[T]) Validate() error {
+	if c == nil || c.state == nil {
+		return ErrCacheCodecInvalid
+	}
+	return nil
+}
+
 // Encode 业务作用：同步取得完整业务缓存编码，核对实际完成、取消与输出预算后交付独立字节。
 // 参数说明：
 // - ctx：原调用context，不可为空；取消不会提前释放尚未退出的回调责任。

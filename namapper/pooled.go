@@ -53,7 +53,7 @@ func runPooled[T any](ctx context.Context, binding boundCall[T], scope *core.Map
 	var value T
 	var notFound error
 	entered := false
-	_, err := binding.client.source.WithObservedConnection(ctx, natx.ConnectionPurposeMapper, &binding.client.waitLog, func(sqlCtx context.Context, conn *natx.Connection) (cause error) {
+	_, err := binding.client.waitMonitor.WithConnection(ctx, natx.ConnectionPurposeMapper, func(sqlCtx context.Context, conn *natx.Connection) (cause error) {
 		entered = true
 		category := 6
 		completed := false

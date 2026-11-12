@@ -21,6 +21,7 @@ type ClientConfig struct {
 	SlowLogPolicy  *core.MapperSlowLogPolicy
 	ErrorLogPolicy *core.MapperErrorLogPolicy
 	WaitLogPolicy  *natx.ConnectionWaitLogPolicy
+	WaitObserver   *natx.ConnectionWaitObserver
 }
 
 type Client struct {
@@ -28,21 +29,22 @@ type Client struct {
 }
 
 type clientState struct {
-	source   natx.Source
-	identity natx.SourceIdentity
-	catalog  core.MapperMethodCatalog
-	observer *core.MapperCallObserver
-	database *core.MapperDatabaseObserver
-	streams  *core.MapperStreamObserver
-	slowLog  core.MapperSlowLogPolicy
-	errorLog core.MapperErrorLogPolicy
-	waitLog  natx.ConnectionWaitLogPolicy
+	source      natx.Source
+	identity    natx.SourceIdentity
+	catalog     core.MapperMethodCatalog
+	observer    *core.MapperCallObserver
+	database    *core.MapperDatabaseObserver
+	streams     *core.MapperStreamObserver
+	slowLog     core.MapperSlowLogPolicy
+	errorLog    core.MapperErrorLogPolicy
+	waitLog     natx.ConnectionWaitLogPolicy
+	waitMonitor natx.ConnectionWaitMonitor
 }
 
 // NewClient 业务作用：冻结实际MySQL来源与静态方法目录，禁止读写按名称回退到默认池或同名新代际。
 // 参数说明：
 // - ctx：独立启动context，不得携带事务或独占会话；只用于控制资格及日志元数据。
-// - config：固定Source与目录，可选原目录慢政策或独立阈值但不同时声明；错误政策绑定原目录，等待政策绑定原Source，等待默认停用且不计入SQL耗时。
+// - config：固定Source与目录，可选原目录慢政策或独立阈值但不同时声明；错误政策绑定原目录，等待政策及完整观察域绑定原Source，默认仅停用等待日志，完整统计与SQL耗时分开。
 // 返回：固定来源client；无效对象、不支持的实际驱动或非独立context拒绝，不建立额外连接或安装全局状态。
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if ctx == nil || config.Source == nil || config.Catalog == nil {
@@ -69,6 +71,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if config.WaitLogPolicy != nil {
 		frozen := *config.WaitLogPolicy
 		waitLog = &frozen
+	}
+	var waitObserver *natx.ConnectionWaitObserver
+	if config.WaitObserver != nil {
+		frozen := *config.WaitObserver
+		waitObserver = &frozen
 	}
 	identity := source.Identity()
 	if identity.Generation == 0 {
@@ -124,6 +131,19 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
+	if waitObserver == nil {
+		waitObserver, err = natx.NewConnectionWaitObserver(&source)
+		if err != nil {
+			observePreparation(ctx, false)
+			return nil, ErrInvalid
+		}
+	}
+	// 完整统计与日志都必须跟随同一个真实来源，不能按同名目录拼接获取责任。
+	waitMonitor, err := natx.NewConnectionWaitMonitor(&source, waitObserver, waitLog)
+	if err != nil {
+		observePreparation(ctx, false)
+		return nil, ErrInvalid
+	}
 	if err := natx.RequireIndependentContext(ctx); err != nil {
 		observePreparation(ctx, false)
 		return nil, err
@@ -144,15 +164,16 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		return nil, ErrInvalid
 	}
 	client := &Client{state: &clientState{
-		source:   source,
-		identity: identity,
-		catalog:  catalog,
-		observer: observer,
-		database: database,
-		streams:  streams,
-		slowLog:  *slowLog,
-		errorLog: *errorLog,
-		waitLog:  *waitLog,
+		source:      source,
+		identity:    identity,
+		catalog:     catalog,
+		observer:    observer,
+		database:    database,
+		streams:     streams,
+		slowLog:     *slowLog,
+		errorLog:    *errorLog,
+		waitLog:     *waitLog,
+		waitMonitor: *waitMonitor,
 	}}
 	observePreparation(ctx, true)
 	queryLogger.InfoContext(ctx, "MySQL Mapper source bound", "operation", "client_bound", "source_generation", identity.Generation)
@@ -187,6 +208,16 @@ func (c *Client) WaitLogs() ([]natx.ConnectionWaitLogSnapshot, error) {
 		return nil, ErrInvalid
 	}
 	return c.state.waitLog.Snapshot()
+}
+
+// ConnectionWaits 业务作用：读取原来源完整SDK取池统计，和延迟日志许可、方法SQL及流Active分别观察。
+// 参数说明: 无。
+// 返回：五个固定独立快照，仅实际普通池路径产生Mapper用途样本，同源事务不重复获取；显式共享原observer时包含其它使用者，默认client独立，零值拒绝。
+func (c *Client) ConnectionWaits() ([]natx.ConnectionWaitSnapshot, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrInvalid
+	}
+	return c.state.waitMonitor.Snapshot()
 }
 
 // Calls 业务作用：读取本client固定目录的逻辑调用快照，不把查询声明或缓存路径伪装成物理SQL指标。

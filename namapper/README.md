@@ -614,7 +614,48 @@ auto无事务和never的普通查询、One、Optional、Scalar及结果流，通
 Client.WaitLogs返回原政策两个固定类别的Delayed、Allowed、Suppressed、PendingSuppressed与Saturated独立快照，
 包含使用同一显式政策的其它调用，不是完整等待指标或日志写入成功证明。
 同代配置可由[napp等待配置计划](../napp/README.md#原来源目录的连接等待日志配置)按原Source目录投影，
-再显式传入WaitLogPolicy。本入口不装配事务连接槽等待、全量取池指标或超时通知。
+再显式传入WaitLogPolicy。本入口不装配事务连接槽等待、取池指标出口或超时通知。
+
+## 完整取池等待统计
+
+每个client默认建立独立的原Source完整等待观察域，和默认停用的等待日志分别运行。
+`ClientConfig.WaitObserver`可显式提供同一原Source的`natx.ConnectionWaitObserver`，
+nil使用独立默认值；零值或同名新Source的观察域返回ErrInvalid。
+来源、目录、日志政策及观察域在宿主context回调之前捕获，公开变量重赋不改变已绑定client。
+
+```go
+waitObserver, err := natx.NewConnectionWaitObserver(orders)
+if err != nil {
+    return err
+}
+client, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:       orders,
+    Catalog:      catalog,
+    WaitObserver: waitObserver,
+})
+if err != nil {
+    return err
+}
+waits, err := client.ConnectionWaits()
+```
+
+普通池路径通过原ConnectionWaitMonitor固定声明Mapper用途，只有真实db.Conn才开始计量，
+SDK返回即固定唯一耗时终点并分类发布，随后才进行清理证据、SQL或等待日志。
+取池成功不因后续SQL、解码、消费或关闭失败改写；真实池超时计Timeout，标准取消计Cancelled，
+其它获取失败计Other，不从错误文本推断Closed或Worker。
+参数、context、容量或原SQL作用域拒绝没有获取样本，也不产生数据库尝试。
+
+ConnectionWaits返回五个独立固定快照，含Open、六类完成量、success/failure/cancelled三类完整纳秒及非累积桶。
+本client仅实际普通池获取产生Mapper用途样本；同源事务直接复用原连接，
+外层Source.Run的取池由其调用方负责，不计入client默认观察域。
+显式共享同一observer的其它client或监测入口会共同累计，默认client各自独立；
+日志政策共享与完整统计共享分别显式指定，不因共享其中一项而暗中共享另一项。
+
+真实SDK等待期间Open为1；等待日志、业务或defer继续阻塞时，获取Open已归还，
+Source与逻辑调用仍持有实际责任，SQL与流Active保持各自的边界。
+完整等待统计不受日志启用、阈值或冷却影响，WaitLogs继续只表示延迟事件许可。
+固定桶、饱和及统计边界见[natx完整等待观察](../natx/README.md#固定原来源完整等待观察)。
+本接口不自动导出Prometheus等待系列、不创建队列或事务连接槽，不取代Source生命周期。
 
 ## 观测
 

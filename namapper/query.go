@@ -147,6 +147,12 @@ func (q *Query[T]) run(ctx context.Context, args []any, cache func(context.Conte
 		return nil, ErrInvalid
 	}
 	state := q.state
+	var cacheBypass func()
+	if cache != nil {
+		cacheBypass = func() {
+			state.client.recordCacheEvent(state.method, core.MapperCacheEventBypass)
+		}
+	}
 	execute, pooled := state.execute, state.executePooled
 	if first {
 		execute = func(ctx context.Context, conn natx.DBTX, args []any, category *int) ([]T, error) {
@@ -180,6 +186,7 @@ func (q *Query[T]) run(ctx context.Context, args []any, cache func(context.Conte
 		execute:     execute,
 		pooled:      pooled,
 		pooledCache: cache,
+		cacheBypass: cacheBypass,
 		arguments:   arguments,
 		fail: func(stage string, cause error) error {
 			return queryFailure{

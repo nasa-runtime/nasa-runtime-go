@@ -15,6 +15,7 @@ func (s *cachedQueryState[T]) bypassCache(ctx context.Context, reason string) bo
 	if s.errors != core.MapperCacheErrorsBypass || ctx.Err() != nil {
 		return false
 	}
+	s.recordCacheEvent(core.MapperCacheEventBypass)
 	if event := s.degraded.Failure(); event.Emit {
 		queryLogger.WarnContext(ctx, "MySQL Mapper cache bypassed", "operation", "cache_bypassed", "reason", reason, "source_generation", s.query.state.client.identity.Generation, "method_slot", s.query.state.slot, "suppressed", event.Suppressed)
 	}

@@ -175,6 +175,7 @@ func (q *CachedQuery[T]) run(ctx context.Context, args []any, first, required bo
 		copy(values, canonical)
 		field, err = bound.HashKey(state.query.state.sql)
 		if err != nil {
+			state.recordCacheEvent(core.MapperCacheEventHashKeyError)
 			return err
 		}
 		return ctx.Err()
@@ -226,6 +227,17 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 		return encoded, true, err
 	})
 	if err != nil {
+		s.recordCacheEvent(core.MapperCacheEventLoadError)
+		switch report.Stage {
+		case core.MapperCacheStageRead:
+			s.recordCacheEvent(core.MapperCacheEventGetError)
+		case core.MapperCacheStageWrite:
+			s.recordCacheEvent(core.MapperCacheEventPutError)
+		case core.MapperCacheStageLoader:
+			if loadedOK {
+				s.recordCacheEvent(core.MapperCacheEventEncodeError)
+			}
+		}
 		if loadedOK && report.LoaderCompleted && (report.Stage == core.MapperCacheStageLoader || report.Stage == core.MapperCacheStageWrite) {
 			reason := "encode"
 			if report.Stage == core.MapperCacheStageWrite {
@@ -250,16 +262,27 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 		}
 	}
 	if result.State == core.MapperCacheAbsent {
+		s.recordCacheEvent(core.MapperCacheEventMiss)
+		s.recordCacheEvent(core.MapperCacheEventLoad)
 		s.recoverCache(ctx)
 		return nil, missing
 	}
 	if result.State == core.MapperCacheLoaded {
+		s.recordCacheEvent(core.MapperCacheEventMiss)
+		s.recordCacheEvent(core.MapperCacheEventLoad)
+		s.recordCacheEvent(core.MapperCacheEventPut)
 		s.recoverCache(ctx)
 		return loaded, nil
+	}
+	if result.State == core.MapperCacheHitAfterWait {
+		s.recordCacheEvent(core.MapperCacheEventHitAfterWait)
+	} else {
+		s.recordCacheEvent(core.MapperCacheEventHit)
 	}
 	*category = 3
 	values, rewrite, err := s.codec.Decode(ctx, result.Bytes)
 	if err != nil {
+		s.recordCacheEvent(core.MapperCacheEventDecodeError)
 		if s.bypassCache(ctx, "decode") {
 			return load()
 		}
@@ -269,6 +292,7 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 		}
 	}
 	if len(values) > s.maximum {
+		s.recordCacheEvent(core.MapperCacheEventDecodeError)
 		*category = 4
 		return nil, queryFailure{
 			stage: "cache_rows",
@@ -278,8 +302,15 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 	if rewrite {
 		// 仅完整受检结果可迁移；普通Put没有代际栅栏，不能保证与并发业务清理或回填的全局顺序。
 		encoded, err := s.codec.Encode(ctx, values)
-		if err == nil {
+		if err != nil {
+			s.recordCacheEvent(core.MapperCacheEventEncodeError)
+		} else {
 			err = s.cache.Put(ctx, s.namespace, field, encoded, s.ttl)
+			if err != nil {
+				s.recordCacheEvent(core.MapperCacheEventPutError)
+			} else {
+				s.recordCacheEvent(core.MapperCacheEventPut)
+			}
 		}
 		if err != nil {
 			if s.bypassCache(ctx, "rewrite") {

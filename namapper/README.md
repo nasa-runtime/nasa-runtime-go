@@ -8,6 +8,7 @@
 收集，解码、实际扫描、Rows/Stmt 关闭及终态诊断完成前保留事务责任。慢执行日志默认WARN且不带SQL，
 可按原静态方法独立冷却；流查询按排除消费者的Active时长判断。
 可显式启用固定参数合同的集合、首行或标量缓存和写命令提交后清理；缓存命中仍持有原来源借用，事务内读取直接使用原事务视图。
+client默认保留固定方法的缓存事件计数，CacheEvents交付独立只读快照，不把缓存事件当作数据库尝试。
 
 导入 `nasa/namapper`，配合 `nasa/natx` 与 `nasa/namapper-core`。本组件不创建或关闭连接池、不安装
 默认数据源、不生成 Mapper 代码，也不拥有后台查询任务。
@@ -471,6 +472,33 @@ CachedQueryConfig.CacheErrors在构造时冻结，适用于集合、首行与标
 读取失败后，缓存SDK责任已经真实结束；后续SQL仍由原Source借用负责，缓存owner关闭不会冒充SQL已经结束。
 宿主应先排干原Source，再排干缓存owner，最后关闭借用后端。
 受控绕过记录固定声明级WARN并累计抑制次数；只有下一次完整缓存路径成功才记录恢复INFO，单纯SQL绕过成功不算缓存恢复。
+
+## 缓存事件观察
+
+Client.CacheEvents()返回固定绑定原client统计域的MapperCacheEventReader，Snapshot按原方法目录交付十二类计数。
+每个client使用独立计数域，默认不安装全局指标、不创建队列、不把namespace、字段或原始错误放进标签。
+公开client变量重赋、原Source或缓存owner关闭不改变已有读者，读者不取得SQL、缓存写入或关闭资格。
+本入口适用于显式CachedQuery、CachedFirstQuery与CachedScalarQuery；普通Query、流与写命令不伪造缓存事件。
+
+| 实际挂点 | 计数 |
+| --- | --- |
+| 合并加载完整成功并确认写入 | Miss、Load、Put各一次 |
+| 确认必需结果缺失且不写缓存 | Miss、Load各一次，不计LoadError或Put |
+| 首次读取或取得字段许可后命中 | Hit或HitAfterWait，随后仍可能有DecodeError |
+| 原事务槽与参数通过后绕过共享缓存 | Bypass一次，不增加缓存读写 |
+| 显式故障绕过选择 | Bypass一次，表示选择而非SQL成功 |
+| 合并加载路径失败 | LoadError一次，并按确认阶段补充GetError、EncodeError或PutError |
+| 缓存解码或结果行数核验失败 | DecodeError一次，不把原SQL行映射错误归到缓存解码 |
+| 同快照字段身份构造失败 | HashKeyError一次，不把普通参数类型拒绝伪装成字段失败 |
+| 历史迁移编码或写回失败 | EncodeError或PutError，仍保留原Hit事实 |
+| 历史迁移写回确认 | Put一次，不增加Load或数据库尝试 |
+
+Miss与Load在原SQL、Rows/Stmt关闭、数据库观察及合并加载成功之后确认；编码或写回失败不伪造加载完整成功。
+可选空结果可以成功写入；已有空结果被One判定为业务缺失时仍是Hit，不计缓存故障。
+来源、参数与事务资格在缓存路径前拒绝时不产生缓存事件；进入缓存路径后的owner拒绝属于LoadError。
+GetError与PutError描述对应阶段失败，可能包括原预算失效，不证明后端实际收到命令。
+事件可共存且会饱和，不能求和后当作逻辑调用或SQL次数；数据库尝试继续以Database快照为准。
+快照中每个方法内部自洽，不同方法不是同一时刻的原子快照；固定事件详情见[核心统计合同](../namapper-core/README.md#固定缓存事件统计)。
 
 ## 写命令与结果
 

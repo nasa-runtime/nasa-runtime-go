@@ -520,7 +520,7 @@ if err != nil {
 新投影建立新的窗口，已有client继续使用原政策，宿主决定替换与排干顺序。
 取消、读取失败或异常不交付计划，诊断只记录固定准备、拒绝与恢复事实，不输出配置、来源名或原错误正文。
 
-政策可显式交给MySQL、PostgreSQL的`ClientConfig.WaitLogPolicy`、`Source.WithObservedConnection`或`Source.RunObserved`。
+政策可显式交给MySQL、PostgreSQL的`ClientConfig.WaitLogPolicy`、`Source.WithObservedConnection`、`Source.WithObservedSession`或`Source.RunObserved`。
 实际取池日志保持原Source责任，见[显式等待日志](../natx/CONNECTION.md#显式等待日志)。
 本计划不自动安装client或全局配置，不创建队列、监听器、事务连接槽观测、完整等待指标或通知分发器。
 

@@ -65,6 +65,33 @@ Observed只在真正调用原`db.Conn`后为true，Duration止于同一次SDK返
 回调修改报告不改变返回值；panic或Goexit保持原传播与清理，不正常交付返回报告。
 旧WithSession没有新增等待计时，本入口不自动裁决等待日志许可或装配完整等待指标。
 
+## 显式取池等待日志
+
+`Source.WithObservedSession(ctx, purpose, policy, action)`使用原来源ConnectionWaitLogPolicy，
+返回同一次真实取池报告。政策和来源在宿主context回调之前固定；nil、零值或同名新来源政策
+在实际取池前拒绝，原SQL作用域的拒绝及保护优先，不因政策无效绕过原Session失败或事务rollback-only。
+
+成功取池并完成原清理证据和会话作用域准备后，先裁决并同步输出等待事件，再进入action。
+它与WithObservedConnection、RunObserved显式使用同一政策时共享取池窗口，四种用途不扩展窗口数量。
+日志使用natx目标的INFO或WARN，固定operation=connection_acquire_wait，
+只带原来源代际、purpose、报告duration_ns、阈值、抑制数和序号，沿context保留可选任务标识。
+SQL、参数、会话锁名、连接材料及原错误不进入事件；过滤须允许natx目标。
+政策可以从[napp原来源目录计划](../napp/README.md#原来源目录的连接等待日志配置)显式取得。
+
+```go
+report, err := source.WithObservedSession(ctx, natx.ConnectionPurposeMigration, waitPolicy,
+    func(scopeCtx context.Context, session *natx.Session) error {
+        return migrateInSession(scopeCtx, session)
+    },
+)
+```
+
+取池时长不含日志、业务会话锁、SQL或关闭，容量与获取失败不发本政策延迟事件。
+日志阻塞时会话及Source仍在途，业务SQL尚未开始；Close等待超时不释放连接。
+日志panic或Goexit仍完成原物理退役及pgx清理等待，首次关闭失败继续永久保护来源，原异常保持传播。
+许可在输出之前消费，过滤、阻塞或失败不退回，也没有后台补发。
+本接口不自动装配迁移器、业务锁超时通知、完整等待指标或事务连接槽观测。
+
 ## SQL作用域
 
 | 方法 | 同步责任 |

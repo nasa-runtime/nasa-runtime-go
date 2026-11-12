@@ -118,7 +118,7 @@ func fromSession(ctx context.Context) *sessionState {
 // - action：同步等待全部SQL、发布及派生工作的闭包；只能通过交付Session执行本会话SQL。
 // 返回：闭包、SQL及首次物理关闭均确认时nil；不声明SQL事务提交结果，未确认关闭永久停止来源准入并保留证据。
 func (s *Source) WithSession(ctx context.Context, action func(context.Context, *Session) error) (err error) {
-	return s.withSessionReport(ctx, ConnectionPurposeDirect, nil, action)
+	return s.withSessionReport(ctx, ConnectionPurposeDirect, nil, nil, action)
 }
 
 // withSessionReport 业务作用：固定原来源并复用独占会话的控制与退役顺序，可选记录单次真实取池事实。
@@ -126,9 +126,10 @@ func (s *Source) WithSession(ctx context.Context, action func(context.Context, *
 // - ctx：原SQL域传播与总预算。
 // - purpose：固定取池用途，不表示会话容量排队。
 // - report：可选独立报告目标，nil保持旧入口不计时。
+// - preflight：显式观察入口冻结的政策资格失败，不能抢在原SQL作用域保护之前处理。
 // - action：原会话准备完成后执行的同步正文。
 // 返回：原会话裁决，任何报告都不提前归还来源、会话额度或物理连接责任。
-func (s *Source) withSessionReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, action func(context.Context, *Session) error) (err error) {
+func (s *Source) withSessionReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, preflight error, action func(context.Context, *Session) error) (err error) {
 	if s == nil || s.state == nil {
 		return ErrSourceInvalid
 	}
@@ -150,6 +151,10 @@ func (s *Source) withSessionReport(ctx context.Context, purpose ConnectionPurpos
 		return outer.runNested(ctx, func(context.Context) error {
 			return ErrSessionInTransaction
 		})
+	}
+	// 原SQL域拒绝已经保留，政策失败不应取得会话额度或触发实际取池。
+	if preflight != nil {
+		return preflight
 	}
 	if purpose < ConnectionPurposeMapper || purpose > ConnectionPurposeDirect {
 		return ErrInvalidCall

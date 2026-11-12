@@ -15,7 +15,7 @@ func (s *Source) WithSessionWithReport(ctx context.Context, purpose ConnectionPu
 		}
 		return report, ErrInvalidCall
 	}
-	err = s.withSessionReport(ctx, purpose, &report, func(ctx context.Context, session *Session) error {
+	err = s.withSessionReport(ctx, purpose, &report, nil, func(ctx context.Context, session *Session) error {
 		return action(ctx, session, report)
 	})
 	return report, err

@@ -58,6 +58,11 @@ func (m *ConnectionWaitMonitor) CheckTransactionScope(ctx context.Context, requi
 			_ = state.observer.Reject(&state.source, ConnectionRejectionTxRequired)
 			return false, ErrNoTx
 		}
+		if requirement == TransactionOptional {
+			// 可选模式缺少事务只决定后续原池路径；取消仍由实际调用入口裁决，保留执行前错误归属。
+			independentCompleted = true
+			return false, nil
+		}
 		cause := ctx.Err()
 		independentCompleted = true
 		return false, cause

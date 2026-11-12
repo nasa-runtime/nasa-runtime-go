@@ -244,6 +244,27 @@ func (c *Client) WaitMetricsSource(config natx.ConnectionWaitMetricsConfig) (*na
 	return c.state.waitMonitor.MetricsSource(config)
 }
 
+// Rejections 业务作用：读取本client原观察域实际记录的执行前拒绝，默认观察域无需另建统计。
+// 参数说明: 无。
+// 返回：七个固定原因的独立快照，包含共享原observer的其它使用者；零值client拒绝，不增加SQL或获取样本。
+func (c *Client) Rejections() ([]natx.ConnectionRejectionSnapshot, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrInvalid
+	}
+	return c.state.waitMonitor.Rejections()
+}
+
+// RejectionMetricsSource 业务作用：为本client实际使用的原拒绝观察域创建独立指标Reader。
+// 参数说明：
+// - config：完整目录和标签预算，Observers必须为空，不能重绑来源或观察域。
+// 返回：固定原观察域的Reader，保留七类零值及共享事实；零值client或外部目录拒绝，不接管来源生命周期。
+func (c *Client) RejectionMetricsSource(config natx.ConnectionRejectionMetricsConfig) (*natx.ConnectionRejectionMetricsSource, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrInvalid
+	}
+	return c.state.waitMonitor.RejectionMetricsSource(config)
+}
+
 // Calls 业务作用：读取本client固定目录的逻辑调用快照，不把查询声明或缓存路径伪装成物理SQL指标。
 // 参数说明: 无。
 // 返回：独立方法快照；client零值或空指针拒绝，不暴露池、连接串或SQL模板。

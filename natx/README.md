@@ -434,7 +434,7 @@ Reader在构造时固定原观察域，公开monitor、Source或observer句柄�
 | TransactionRequired | false和ErrNoTx，记录tx_required | true和nil |
 | TransactionForbidden | false和nil，可继续独立路径 | false和ErrActiveSQLScope，记录tx_forbidden |
 
-可选及必需模式先核对原Source身份，再核对context预算；来源不符按前节规范记录
+已有事务的可选及必需模式先核对原Source身份，再核对context预算；来源不符按前节规范记录
 cross_datasource或cross_driver。禁止事务模式保留独立执行门禁先于取消和来源选择的顺序，
 即使子context已取消或请求另一来源，也先拒绝已有事务并记录tx_forbidden。
 普通连接及独占会话标记继续保护各自原作用域，但不会被记作事务禁止计数。
@@ -446,7 +446,8 @@ cross_datasource或cross_driver。禁止事务模式保留独立执行门禁先�
 实际使用仍须调用WithTransactionConnection复验原事务并取得独占槽，
 不可将该布尔值用于跨调用缓存或绕过后续门禁。
 资格检查与槽入口共享监测器的原observer；成功检查不增加任何获取样本。
-直接Source.Conn及已有Mapper资格入口不因构造监测器自动改为这一检查，需显式调用。
+无事务的可选模式只选择后续原池路径，取消由实际执行入口检查；该返回不代表剩余预算可用。
+MySQL Mapper资格入口使用此检查；直接Source.Conn及PostgreSQL Mapper资格入口不因构造监测器自动改接。
 
 ## 原池诊断指标Reader
 

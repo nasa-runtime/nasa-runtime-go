@@ -730,6 +730,34 @@ Reader持续读取原计数，client或Source公开变量重赋不改绑已构�
 多来源整批目录仍可将显式共享的WaitObserver交给[natx固定等待指标Reader](../natx/README.md#固定等待指标reader)。
 随后由宿主接Collector或HTTP入口；Reader不自动导出等待系列、不创建队列或控制连接槽，不取代Source生命周期。
 
+## 执行前拒绝计数
+
+本client的原等待观察域同时记录实际连接资格拒绝：mandatory缺少事务为tx_required，
+never遇到原事务为tx_forbidden，原Source身份不符为cross_datasource，
+两端已知命名后端不同为cross_driver，真实事务独占槽忙为tx_connection_busy。
+每次实际拒绝只记录一次，错误继续保留原Mapper分类和natx原因；忽略失败仍不能恢复原事务提交资格。
+never先于子context取消和目标来源选择；普通连接或独占会话标记不冒充事务禁止计数。
+已有事务中的取消继续保护原事务；无事务auto的取消由逻辑入口裁决，不产生资格拒绝计数。
+
+```go
+rejections, err := client.Rejections()
+if err != nil {
+    return err
+}
+rejectionReader, err := client.RejectionMetricsSource(natx.DefaultConnectionRejectionMetricsConfig())
+if err != nil {
+    return err
+}
+```
+
+Rejections完整保留七个原因及零值，默认client使用独立原observer，显式共享时包含其它使用者。
+RejectionMetricsSource固定原观察域，config.Observers必须为空；独立Reader只有
+natx_connection_rejections_total一个counter族，每来源七条固定系列，可与等待Reader显式组合。
+来源结束或公开client、Source句柄重赋不改绑已构造Reader，也不赋予任何SQL执行或关闭权限。
+资格拒绝不产生数据库或取池样本；忙槽保留真实Other槽获取样本，但不产生物理SQL尝试。
+普通参数、已结束事务、取消及零值错误不会被推断为unknown_datasource或registry_unavailable；
+这些目录状态须由另一个了解真实注册表的权威显式记录，本client不按请求名称创建回退标签。
+
 ## 观测
 
 Client.Calls 返回静态目录的逻辑调用快照。通过原来源和参数数量校验后选择 Database 逻辑路径，

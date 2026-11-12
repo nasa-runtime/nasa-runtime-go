@@ -155,6 +155,40 @@ Close等待超时不释放它们。日志panic或Goexit沿原事务回滚和驱�
 不会因为日志阻塞而提前宣布物理事务结束。它不自动开启事务连接槽观测、内部排队、完整等待指标或通知。
 同代配置可以通过[napp来源目录计划](../napp/README.md#原来源目录的连接等待日志配置)显式准备政策。
 
+## 固定原来源完整等待观察
+
+`NewConnectionWaitObserver(source)`为一个已构造原Source固定五个观察单元：
+取池的Mapper、Migration、Probe、Direct，以及独立的Direct事务连接槽。
+它不按请求或未知名称创建槽，不取得Source容量或关闭权，同名新来源不能借用原观察域。
+显式复制同一observer句柄共享统计，新建observer各自独立。
+
+`ObserveConnectionWait(ctx, observer, source, kind, purpose, action)`围绕同步获取动作及其defer，
+返回原值、独立ConnectionWaitReport和原错误。宿主须先完成实际来源准入，
+action只包含真实获取，不包含后续SQL、消费者、业务锁或日志；观察层不证明任意回调实际取过连接，
+也不自动包裹Source、Mapper或迁移器。事务槽观察类别不提供连接槽或内部排队实现。
+
+入口已取消、身份或参数无效不执行action、不产生报告或完成样本。
+开始后的取消不提前归还在途，action真实返回的成功仍按成功计量；
+panic及Goexit沿原栈传播，全部defer展开后记Cancelled，不重试或调用原错误的方法。
+原Source与observer状态在宿主context回调前捕获，公开句柄重赋不改绑完成责任。
+完成声明必须在驱动类型擦除前由调用方确定；未知分类、nil错误却声明失败或非nil错误却声明成功，
+仅将统计收敛为Other，原值和原错误保持不变。
+
+Snapshot按上述固定顺序返回五个独立值，包含Source描述、Kind、Purpose、Open、六类Completed及三类Durations。
+六类结果为ok、timeout、closed、worker、cancelled、other；耗时状态依次为success、failure、cancelled，
+只有OK进入success，Cancelled进入cancelled，其余四类进入failure。
+每个单元的完成量、耗时和在途在同一短锁下发布，快照单元自洽，跨单元不承诺同一时刻。
+Source描述不授予连接权限。
+
+ConnectionWaitDuration保存完整uint64次数与纳秒、十六个非累计桶和Saturated。
+ConnectionWaitLatencyBounds返回十五个升序有限上界的独立副本，从500微秒到30秒，末桶为超过30秒。
+每个样本只进入一个桶；次数、纳秒与桶溢出时饱和，不通过浮点中转或回绕。
+报告与累计共用同一次完成时长，发布累计后才返回报告；快照或报告的修改不改变原单元。
+
+完整观察与ConnectionWaitLogPolicy各自独立，日志停用、阈值或冷却不影响本观察域。
+该入口不登记全局指标、自动采集、Prometheus出口、通知或池诊断；
+ConnectionWaitLogPolicy.Snapshot仍只表示超阈值事件许可，不能替代这里的全部获取统计。
+
 ## 原来源等待日志许可
 
 NewConnectionWaitLogPolicy(source, acquire, transactionSlot)为已经构造的原Source冻结两份完整等待政策。

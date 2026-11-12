@@ -19,8 +19,9 @@ type MapperMetricsBridge struct {
 }
 
 type mapperMetricsBridgeState struct {
-	source  *mapperMetricsSourceState
-	catalog *metrics.Catalog
+	source      *mapperMetricsSourceState
+	cacheSource *mapperCacheMetricsSourceState
+	catalog     *metrics.Catalog
 }
 
 // DefaultMapperMetricsBridgeConfig 业务作用：为显式接入中立目录设置有限的序列与固定标签域预算。
@@ -127,7 +128,17 @@ func (b *MapperMetricsBridge) Snapshot(ctx context.Context, limits metrics.Snaps
 		return nil, metrics.ErrInvalid
 	}
 	state := b.state
-	samples, err := (&MapperMetricsSource{state: state.source}).Snapshot(ctx)
+	// 同一桥只能持有一种原统计域，不能把不一致的目录或两种采集身份拼成一份快照。
+	if (state.source == nil) == (state.cacheSource == nil) {
+		return nil, ErrMapperMetricsInvalid
+	}
+	var samples []MapperMetricSample
+	var err error
+	if state.cacheSource != nil {
+		samples, err = (&MapperCacheMetricsSource{state: state.cacheSource}).Snapshot(ctx)
+	} else {
+		samples, err = (&MapperMetricsSource{state: state.source}).Snapshot(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}

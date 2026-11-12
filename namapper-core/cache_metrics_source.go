@@ -98,36 +98,7 @@ func (s *MapperCacheMetricsSource) Snapshot(ctx context.Context) ([]MapperMetric
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		base := []MapperMetricLabel{
-			{
-				Name:  "method",
-				Value: method.Method,
-			},
-			{
-				Name:  "driver",
-				Value: method.Driver,
-			},
-			{
-				Name:  "datasource",
-				Value: method.Datasource,
-			},
-			{
-				Name:  "operation",
-				Value: method.Operation,
-			},
-		}
-		fact := facts[index]
-		for event := MapperCacheEventBypass; event <= MapperCacheEventPutError; event++ {
-			result = appendMapperMetric(result, "namapper_cache_events_total", MapperMetricCounter, base, fact.Events[event-1], fact.Saturated, MapperMetricLabel{
-				Name:  "event",
-				Value: event.String(),
-			})
-		}
-		var saturated uint64
-		if fact.Saturated {
-			saturated = 1
-		}
-		result = appendMapperMetric(result, "namapper_cache_events_saturated", MapperMetricGauge, base, saturated, fact.Saturated)
+		result = appendMapperCacheMethodMetrics(result, method, facts[index])
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -154,4 +125,43 @@ func (s MapperCacheMetricsSource) GoString() string {
 // 返回：固定类型摘要。
 func (s MapperCacheMetricsSource) LogValue() slog.Value {
 	return slog.StringValue(s.String())
+}
+
+// appendMapperCacheMethodMetrics 业务作用：以原静态方法和固定事件生成完整样本，让可见标签域不依赖当前计数。
+// 参数说明：
+// - samples：已按整份目录预留容量的样本列表。
+// - method：原目录的固定描述，只用方法、驱动、来源及操作标签。
+// - fact：原方法的缓存事件快照；全零也交付全部固定系列。
+// 返回：追加十三个独立样本，不读取SQL或任意缓存字段。
+func appendMapperCacheMethodMetrics(samples []MapperMetricSample, method MapperMethodConfig, fact MapperCacheEventSnapshot) []MapperMetricSample {
+	base := []MapperMetricLabel{
+		{
+			Name:  "method",
+			Value: method.Method,
+		},
+		{
+			Name:  "driver",
+			Value: method.Driver,
+		},
+		{
+			Name:  "datasource",
+			Value: method.Datasource,
+		},
+		{
+			Name:  "operation",
+			Value: method.Operation,
+		},
+	}
+	for event := MapperCacheEventBypass; event <= MapperCacheEventPutError; event++ {
+		samples = appendMapperMetric(samples, "namapper_cache_events_total", MapperMetricCounter, base, fact.Events[event-1], fact.Saturated, MapperMetricLabel{
+			Name:  "event",
+			Value: event.String(),
+		})
+	}
+	var saturated uint64
+	if fact.Saturated {
+		saturated = 1
+	}
+	samples = appendMapperMetric(samples, "namapper_cache_events_saturated", MapperMetricGauge, base, saturated, fact.Saturated)
+	return samples
 }

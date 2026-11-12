@@ -374,6 +374,15 @@ found为true时空编码仍是可写入及命中的真实值；false同时返回
 loader错误仍是错误，原预算失效也不能发布确认缺失；这些情况均不转换为MapperCacheAbsent。
 普通GetOrLoad保持原三种成功状态，不会把空编码当作业务缺失。
 
+GetOrLoadOptionalWithReport在相同执行与排干合同上额外交付MapperCacheLoadReport，不增加重试或后端调用。
+Stage使用固定MapperCacheStage枚举，区分Admission、TTL、Read、Flight、Wait、Loader、Value、Write和Complete；
+零值不代表已执行，只有无错误完成才使用Complete。首次或复读的后端错误属于Read；实际读回编码超过容量属于Value。
+Flight表示不同查询互斥表的容量拒绝，Admission表示入口无效、关闭、总容量或入口预算拒绝，不能混为缓存未命中。
+LoaderStarted只描述本次同步loader已经开始；LoaderCompleted表示其正常返回，包括返回错误，不证明SQL成功或提交。
+缓存命中和等待后复读命中不继承别人的loader事实。确认缺失可由MapperCacheAbsent与Complete共同识别。
+报告不持有原context、错误、字段或正文；原错误按原优先级直接返回，不调用其格式化或匹配方法来推断阶段。
+调用者不得仅因写入或编码失败重复已开始的数据库操作；报告本身不授予重试、绕过准入或数据库提交资格。
+
 空编码可命中，通过独立found标记与未命中区分。取得字段许可后必须再次读取，
 前一个调用失败时后一个调用使用自身loader重新加载，失败不会被当作共享成功或缓存未命中。
 每个调用持有自身原context；等待者取消只退出自身，当前实际回源继续按其自己的预算执行。

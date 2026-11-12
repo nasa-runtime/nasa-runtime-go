@@ -129,7 +129,7 @@ func (c *SingleFlightMapperL2Cache) Get(ctx context.Context, key, hashKey string
 	defer func() {
 		observeMapperCache(ctx, completed, err)
 	}()
-	value, found, err = state.read(ctx, key, hashKey)
+	value, found, err = state.read(ctx, key, hashKey, nil)
 	completed = true
 	return value, found, err
 }
@@ -246,22 +246,7 @@ func (c *SingleFlightMapperL2Cache) GetOrLoadOptional(ctx context.Context, key, 
 // - loader：有效同步回源，返回编码、存在事实及原错误。
 // 返回：完整状态与原原因，参数拒绝零后端调用，真实SDK及defer结束后才归还owner责任。
 func (c *SingleFlightMapperL2Cache) getOrLoad(ctx context.Context, key, hashKey string, ttlMilliseconds *uint64, loader func(context.Context) ([]byte, bool, error)) (result MapperCacheLoad, err error) {
-	if loader == nil {
-		observeMapperCache(ctx, true, ErrMapperCacheInvalid)
-		return result, ErrMapperCacheInvalid
-	}
-	ttl := mapperCacheTTL(ttlMilliseconds)
-	state, err := c.enter(ctx, key, hashKey, false)
-	if err != nil {
-		return result, err
-	}
-	defer state.leave()
-	completed := false
-	defer func() {
-		observeMapperCache(ctx, completed, err)
-	}()
-	result, err = state.load(ctx, key, hashKey, ttl, loader)
-	completed = true
+	result, _, err = c.GetOrLoadOptionalWithReport(ctx, key, hashKey, ttlMilliseconds, loader)
 	return result, err
 }
 
@@ -272,14 +257,17 @@ func (c *SingleFlightMapperL2Cache) getOrLoad(ctx context.Context, key, hashKey 
 // - hashKey：原查询字段。
 // - ttl：入口私有TTL副本。
 // - loader：取得当前字段许可并复读未命中后才执行的同步回源，明确缺失时不产生缓存写入。
+// - report：仅本次调用持有的阶段与loader事实，不接受宿主传入的可变报告。
 // 返回：命中、完成写回或确认缺失；写入不确定时返回失败，不自动重跑loader。
-func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey string, ttl *uint64, loader func(context.Context) ([]byte, bool, error)) (MapperCacheLoad, error) {
+func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey string, ttl *uint64, loader func(context.Context) ([]byte, bool, error), report *MapperCacheLoadReport) (MapperCacheLoad, error) {
+	report.Stage = MapperCacheStageTTL
 	if validator, ok := s.config.Inner.(mapperCacheTTLValidator); ok {
 		if err := validator.validateWriteTTL(ttl); err != nil {
 			return MapperCacheLoad{}, err
 		}
 	}
-	value, found, err := s.read(ctx, key, hashKey)
+	report.Stage = MapperCacheStageRead
+	value, found, err := s.read(ctx, key, hashKey, report)
 	if err != nil {
 		return MapperCacheLoad{}, err
 	}
@@ -290,6 +278,7 @@ func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey st
 		}, nil
 	}
 	identity := [2]string{key, hashKey}
+	report.Stage = MapperCacheStageFlight
 	s.mu.Lock()
 	flight := s.flights[identity]
 	if flight == nil {
@@ -304,6 +293,7 @@ func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey st
 	flight.refs++
 	s.mu.Unlock()
 	defer s.releaseFlight(identity, flight)
+	report.Stage = MapperCacheStageWait
 	select {
 	case <-ctx.Done():
 		return MapperCacheLoad{}, ctx.Err()
@@ -316,7 +306,8 @@ func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey st
 	if err := ctx.Err(); err != nil {
 		return MapperCacheLoad{}, err
 	}
-	value, found, err = s.read(ctx, key, hashKey)
+	report.Stage = MapperCacheStageRead
+	value, found, err = s.read(ctx, key, hashKey, report)
 	if err != nil {
 		return MapperCacheLoad{}, err
 	}
@@ -326,10 +317,15 @@ func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey st
 			State: MapperCacheHitAfterWait,
 		}, nil
 	}
+	// 执行事实先于宿主回调；正常返回错误也不能让外层误以为loader尚未开始。
+	report.Stage = MapperCacheStageLoader
+	report.LoaderStarted = true
 	value, found, err = loader(ctx)
+	report.LoaderCompleted = true
 	if err = mapperCacheResult(ctx, err); err != nil {
 		return MapperCacheLoad{}, err
 	}
+	report.Stage = MapperCacheStageValue
 	if !found {
 		if len(value) != 0 {
 			return MapperCacheLoad{}, ErrMapperCacheInvalid
@@ -342,6 +338,7 @@ func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey st
 	}
 	// 返回编码与后端写入各持独立副本，后端修改输入不能改变交付给当前业务的结果。
 	result := bytes.Clone(value)
+	report.Stage = MapperCacheStageWrite
 	if err := s.write(ctx, key, hashKey, result, ttl); err != nil {
 		return MapperCacheLoad{}, err
 	}
@@ -356,8 +353,9 @@ func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey st
 // - ctx：原预算。
 // - key：原命名空间。
 // - hashKey：原查询字段。
+// - report：可选的本次加载报告，编码超过原容量时与后端读取错误分阶段记录。
 // 返回：独立编码及命中，失败不交付材料；不限制后端内部的分配。
-func (s *singleFlightMapperCacheState) read(ctx context.Context, key, hashKey string) ([]byte, bool, error) {
+func (s *singleFlightMapperCacheState) read(ctx context.Context, key, hashKey string, report *MapperCacheLoadReport) ([]byte, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -369,6 +367,9 @@ func (s *singleFlightMapperCacheState) read(ctx context.Context, key, hashKey st
 		return nil, false, nil
 	}
 	if len(value) > s.config.MaxValueBytes {
+		if report != nil {
+			report.Stage = MapperCacheStageValue
+		}
 		return nil, false, ErrMapperCacheCapacity
 	}
 	return bytes.Clone(value), true, nil

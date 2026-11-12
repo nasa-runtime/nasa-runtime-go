@@ -85,6 +85,32 @@ DAO 构造时绑定 `*Source`，在事务内调用其 `Conn`。它要求当前�
 
 `ValidateSourceConfig(config)`只校验基本名称、非nil池、正事务容量及各0至1024的独占会话/普通连接容量，不探测连接或声明远端能力。NewSource额外核对开启独立连接时的实际驱动；Session.Transaction可在原物理连接上保持会话锁并原子写入，保留明确回滚、提交拒绝和未知结果证据。会话作用域及关闭边界见[独占会话说明](SESSION.md)。使用统一应用生命周期时，可通过[napp命名SQL组件](../napp/README.md)连接事务准备、撤权、排干与可选独占池关闭；直接Source继续保持宿主池所有权。
 
+## 原来源等待日志许可
+
+NewConnectionWaitLogPolicy(source, acquire, transactionSlot)为已经构造的原Source冻结两份完整等待政策。
+它只裁决日志许可，不安装政策或自动包裹Source.Run、WithConnection、WithSession，不取得连接，
+不为事务容量拒绝增加排队，不替调用方持有或释放来源在途责任。
+
+DefaultConnectionWaitLogConfig默认停用、阈值250毫秒、WARN、冷却60000毫秒。
+ThresholdMilliseconds只接受1至300000，Level只接受slog.LevelInfo或slog.LevelWarn，
+CooldownMilliseconds为0至86400000；两份政策即使停用也必须完整合法。
+原来源句柄在构造时绑定，同名新Source或公开Identity描述不能取得旧政策资格；
+ValidateSource复验同一原状态，来源关闭不抹去此前已受理等待的终态观察资格。
+
+Decide(source, kind, purpose, outcome, duration)接收已完成的真实等待事实。
+ConnectionWaitAcquire接受Mapper、Migration、Probe、Direct四种显式固定用途，它们共享同一冷却窗口；
+ConnectionWaitTransactionSlot使用独立窗口，purpose必须为ConnectionPurposeDirect。
+事务槽指既有事务连接的访问等待，不代表MaxTransactions容量准入或新建事务排队。
+ConnectionAcquireOutcome包含OK、Timeout、Closed、Worker、Cancelled、Other；只有OK且
+原始time.Duration达到阈值时Delayed为true，失败、取消和超时不申请本政策日志许可。
+等待时长不能混入SQL、消费者、连接持有或日志耗时；本入口不能证明调用方确实进行了连接获取。
+
+零冷却逐次许可；正冷却按单调毫秒时刻裁决，取池或事务槽的下一许可带出此前Suppressed数。
+许可先于输出交付，过滤、堵塞或写入失败不退还窗口，没有后台补发或请求动态状态。
+Snapshot只提供两个固定类别的Delayed、Allowed、Suppressed、PendingSuppressed及Saturated，
+计数饱和不回绕，单元内部自洽而非跨单元同一时刻；Allowed与Sequence只表示许可，不证明日志写入。
+本政策不携带SQL、错误或连接材料，也不提供全部等待指标、通知投递或连接池诊断。
+
 ## 提交后通知
 
 `AfterCommit(txCtx, callback)` 登记内存通知，返回独立的 `Notification`。同一物理事务最多登记 `MaxAfterCommitCallbacks` 个，同源嵌套共享上限；超限使整笔事务只能回滚。通知只在 COMMIT 明确成功、物理连接归还后按登记顺序执行，回滚或提交未知均跳过。回包丢失时，即使服务端实际上已经提交，也不能在本地缺少确认的情况下执行通知。

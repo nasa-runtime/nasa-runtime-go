@@ -65,6 +65,25 @@ var deliveryLatencyBounds = [...]time.Duration{
 	30 * time.Second,
 }
 
+// IgnoreDelivery 业务作用：在没有业务实现时一次消费已领取消息的处理资格，不制造投递失败或稍后补发旧事件。
+// 参数说明：
+// - envelope：原队列交付的消息，所有副本共享一次处理资格。
+// 返回：首次忽略成功，零值或已观察、已忽略消息拒绝；不调用渠道、不增加在途、完成或失败指标。
+func IgnoreDelivery(envelope Envelope) error {
+	if envelope.delivery == nil || envelope.notification.state == nil {
+		return ErrInvalid
+	}
+	token := envelope.delivery
+	token.queue.mu.Lock()
+	defer token.queue.mu.Unlock()
+	if token.claimed {
+		return ErrDeliveryObserved
+	}
+	// 未提供实现的消息在本次消费后终结，后续初始化不能借保留副本重获旧消息的发送资格。
+	token.claimed = true
+	return nil
+}
+
 // ObserveDelivery 业务作用：围绕已领取消息的同步投递动作记录唯一终态和真实在途，不把排队或重试次数当成独立投递。
 // 参数说明：
 // - ctx：原始投递预算与任务身份，已领取消息仍需宿主在取消时给出终态，不因取消提前解除执行责任。

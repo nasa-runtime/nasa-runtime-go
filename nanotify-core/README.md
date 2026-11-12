@@ -64,6 +64,8 @@
 
 最终结果固定为 `accepted`、`timeout`、`unavailable`、`rate_limited`、`rejected`、`authentication`、`invalid_request`、`other`、`panic`、`shutdown`。未知声明归为 `other`，`DeliveryOutcomeForErrorKind` 只映射稳定错误分类。上下文已取消也不会抹去已领取消息的终态责任，由动作给出最终结果。动作未实际退出前，渠道的 `Open` 保持在途；终态和完整时长先发布，在途随后归还。原panic与Goexit沿原栈展开，全部defer退出后计为 `panic`，观察层不提供异常隔离或强制结束。
 
+`IgnoreDelivery` 供没有业务实现时一次消费已领取消息的共享处理资格，不调用渠道、不造在途或完成失败计数。消息所有副本随后不能再观察或投递，避免稍后初始化后补发旧消息。
+
 原队列 `Snapshot` 同时包含每渠道的真实在途、事件与结果累计、以及按结果聚合的完整时长。分布为十五个有限上界及一个无限桶，有限上界从500微秒到30秒，可由 `DeliveryLatencyBounds` 读取独立副本。次数、非累积桶及纳秒总和使用uint64饱和累计，保留显式饱和事实。队列关闭不撤销已领取消息的原观察资格。
 
 ## 中立指标出口

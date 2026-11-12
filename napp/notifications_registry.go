@@ -46,9 +46,12 @@ type NotificationProviderDirectory struct {
 }
 
 type notificationDirectoryState struct {
-	version    uint64
-	references []string
-	custom     map[string]notify.Notifier
+	version            uint64
+	references         []string
+	custom             map[string]notify.Notifier
+	dispatcher         notify.DispatcherConfig
+	deliveryFaults     [10]nalog.EventGate
+	deliveryRejections nalog.EventGate
 }
 
 // NewNotificationProviderRegistry 业务作用：从原私有通知计划建立有界登记窗口，阻止返回字段副本扩大渠道权限。
@@ -152,6 +155,7 @@ func (r *NotificationProviderRegistry) Freeze(ctx context.Context) (directory *N
 		version:    state.plan.fields.SnapshotVersion,
 		references: append([]string(nil), state.plan.fields.References...),
 		custom:     make(map[string]notify.Notifier, len(state.plan.fields.References)),
+		dispatcher: state.plan.fields.Dispatcher,
 	}
 	for _, reference := range frozen.references {
 		// 缺失命名实现保留为nil，不能绕过原规则改投其它实现；default在真正读取时观察外部安装槽。

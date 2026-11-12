@@ -62,8 +62,9 @@ type ConnectionWaitObserver struct {
 }
 
 type connectionWaitObserverState struct {
-	source *sourceState
-	cells  [5]connectionWaitObservationCell
+	source     *sourceState
+	cells      [5]connectionWaitObservationCell
+	rejections [ConnectionRejectionCount]connectionRejectionCell
 }
 
 type connectionWaitObservationCell struct {
@@ -74,7 +75,7 @@ type connectionWaitObservationCell struct {
 	saturated bool
 }
 
-// NewConnectionWaitObserver 业务作用：为一个真实原来源预留四个取池用途及独立事务槽的完整等待单元，不按请求扩张维度。
+// NewConnectionWaitObserver 业务作用：为真实原来源预留五个完整等待单元及七个执行前拒绝单元，不按请求扩张维度。
 // 参数说明：
 // - source：已经构造的原来源，不接受零值，不按公开名称或代际描述授予观察资格。
 // 返回：全部固定单元为零的独立观察域，不取连接、不安装全局指标、不持有Source在途或关闭责任。

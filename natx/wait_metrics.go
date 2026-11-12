@@ -151,7 +151,7 @@ func connectionMetricDriver(description string) (string, bool) {
 
 // connectionWaitMetricDescriptors 业务作用：描述取池与事务槽六个固定族，避免请求、任务或错误扩张指标名称与标签。
 // 参数说明: 无。
-// 返回：独立中立描述符，耗时使用固定秒桶，未实现的拒绝或池诊断族不在目录中。
+// 返回：独立中立描述符，耗时使用固定秒桶，拒绝与池诊断由各自独立Reader提供，不在本目录中。
 func connectionWaitMetricDescriptors() []metrics.Descriptor {
 	result := make([]metrics.Descriptor, 0, 6)
 	for _, prefix := range []string{

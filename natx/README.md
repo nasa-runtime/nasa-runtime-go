@@ -338,6 +338,53 @@ ErrConnectionWaitMetricsPrecision，不静默舍入在途数；histogram的sum�
 原精确纳秒仍由Observer.Snapshot保留。桶为非累积存储，由中立文本出口求前缀和，饱和证据继续保留。
 每个等待单元自洽，跨单元及来源不承诺同时；公开Catalog、描述符及Snapshot副本修改不影响Reader。
 
+## 七类执行前拒绝计数
+
+`ConnectionWaitObserver.Reject(source, reason)`记录连接权威已经决定的执行前拒绝，
+必须属于同一原Source，不能以相同名称或代际描述替代。记录只增加固定计数，不执行拒绝本身，
+不访问数据库、产生获取样本、输出日志或改变原业务结果；连接权威仍须先保护并返回其原拒绝原因。
+调用方不得把计数成功当作业务准入，也不能因计数失败恢复已经失去的资格。
+
+| ConnectionRejection | reason标签 |
+| --- | --- |
+| ConnectionRejectionTxRequired | tx_required |
+| ConnectionRejectionTxForbidden | tx_forbidden |
+| ConnectionRejectionCrossDatasource | cross_datasource |
+| ConnectionRejectionCrossDriver | cross_driver |
+| ConnectionRejectionUnknownDatasource | unknown_datasource |
+| ConnectionRejectionRegistryUnavailable | registry_unavailable |
+| ConnectionRejectionTxConnectionBusy | tx_connection_busy |
+
+只有上述七个原因可记录，未知值或观察域与来源不符时返回ErrConnectionRejectionInvalid且不改变计数。
+热路径无分配或I/O，计数达到uint64上限后保持饱和，不回绕。
+`Rejections()`按表中顺序交付七个独立快照，包含原Source描述、Reason、Rejected及Saturated；
+保留零值，修改返回值不改变原单元。单元内自洽，跨单元和其它等待统计不承诺同一时刻。
+
+`NewConnectionRejectionMetricsSource(config)`为显式观察目录提供独立指标Reader：
+
+```go
+config := natx.DefaultConnectionRejectionMetricsConfig()
+config.Observers = []*natx.ConnectionWaitObserver{
+    waitObserver,
+}
+rejectionReader, err := natx.NewConnectionRejectionMetricsSource(config)
+if err != nil {
+    return err
+}
+```
+
+该Reader只有`natx_connection_rejections_total`一个counter族，固定标签为datasource、driver、reason。
+每来源完整保留七条系列，最多64个原观察域；MySQL及pq/pgx投影mysql、postgresql，
+同driver和datasource碰撞、零观察域、未知实际驱动或完整预算不足均拒绝，空目录交付空Catalog。
+来源及观察域在构造时固定，公开变量或快照字段重赋不会切换Reader的归属。
+counter保留完整uint64，可与等待Reader显式交给同一Collector：每来源完整目录为312条系列及57个结构化样本。
+等待Reader本身仍为305条系列，两者不重复记录获取或业务SQL，指标输出不会代替连接权威。
+
+这些入口只记录显式Reject调用，不自动包装Source、Mapper或数据源注册表。
+UnknownDatasource及RegistryUnavailable须由了解真实目录状态的权威给出，
+不从任意错误正文、零Source或请求名称推断，也不创建全局未知名称回退槽或动态标签。
+Reader读取和文本投影不取连接、不关闭来源、不创建后台采集、端口或通知任务。
+
 ## 原池诊断指标Reader
 
 `NewConnectionPoolMetricsSource(config)`把原Source实际借用的sql.DB统计接入中立Reader，

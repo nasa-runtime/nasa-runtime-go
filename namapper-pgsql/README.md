@@ -522,7 +522,8 @@ auto无事务和never的普通查询、One、Optional、Scalar及结果流，通
 原预算取消、来源或容量拒绝不产生数据库尝试；等待日志异常仍由原Source收尾，原异常保持传播。
 Client.WaitLogs返回原政策两个固定类别的Delayed、Allowed、Suppressed、PendingSuppressed与Saturated独立快照，
 包含使用同一显式政策的其它调用，不是完整等待指标或日志写入成功证明。
-本入口不装配事务连接槽等待、全量取池指标、等待配置或超时通知。
+同代配置可由[napp等待配置计划](../napp/README.md#原来源目录的连接等待日志配置)按原Source目录投影，
+再显式传入WaitLogPolicy。本入口不装配事务连接槽等待、全量取池指标或超时通知。
 
 ## 观测与日志
 

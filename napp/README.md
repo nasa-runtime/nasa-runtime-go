@@ -455,6 +455,75 @@ if err != nil {
 实际错误优先级、分类冷却和SQL及代码权限见[核心政策](../namapper-core/README.md#固定执行错误日志许可策略)，
 来源、容量、关闭及异常的保护诊断仍由适配器独立承担。
 
+
+## 原来源目录的连接等待日志配置
+
+`ParseConnectionWaitLogPlan(ctx, resolution, sources)`和
+`ConfigSnapshot.ConnectionWaitLogPlan(ctx, sources)`从同一已求值配置冻结等待政策。
+`sources`必须是宿主提供的完整原`[]natx.Source`目录，最多64项，空目录合法；
+零值来源、重复同一原来源及超额目录整体拒绝。不同原来源同名合法，配置按名称选择叶子，
+每个原来源仍有独立窗口；计划不按名称创建来源或授予连接权限，也不取得来源的关闭权。
+
+```yaml
+sql:
+  observability:
+    acquire_wait:
+      threshold_ms: 250
+      log_enabled: false
+      log_level: warn
+      log_cooldown_ms: 60000
+    transaction_slot_wait:
+      threshold_ms: 250
+      log_enabled: false
+    datasource_overrides:
+      orders:
+        acquire_wait:
+          threshold_ms: 100
+          log_enabled: true
+```
+
+```go
+plan, err := snapshot.ConnectionWaitLogPlan(ctx, []natx.Source{
+    *orders,
+    *ledger,
+})
+if err != nil {
+    return err
+}
+waitPolicy, err := plan.Policy(orders)
+if err != nil {
+    return err
+}
+client, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:        orders,
+    Catalog:       catalog,
+    WaitLogPolicy: waitPolicy,
+})
+if err != nil {
+    return err
+}
+```
+
+两个等待类别分别全局至来源逐叶继承，四叶均可省略；默认停用、250毫秒、WARN、60000毫秒冷却。
+空对象不重置，显式false和零冷却覆盖上层。`threshold_ms`为1至300000毫秒，
+`log_cooldown_ms`为0至86400000毫秒，`log_enabled`必须原生布尔，`log_level`仅小写info或warn。
+整数不从浮点或字符串转换，停用仍验证所有声明；null、未知字段、错误类型、越界及目录外来源覆盖
+返回`ErrConnectionWaitLogConfigInvalid`，不交付部分计划。两个类别各自独立冷却，取池的四种用途共享取池窗口。
+
+等待属于来源，`method_overrides`不能包含等待覆盖；该层仅接受slow_sql、execution_error和alerts对象，
+本入口不验证方法是否存在。其它已知观测子树仅验证对象形状，其内部叶子由对应入口解释，
+不能将这份计划当作完整SQL配置验收。含点来源名须为解码、Resolver及FileConfig的Overlay显式选择
+[AllowLiteralKeys](../naml/README.md#显式字面对象键)，名称保持原文。
+
+原Resolution、快照版本和来源值目录在宿主context回调之前固定。`plan.Policy(source)`只接受目录中的
+真实原来源，复制句柄合法，同名新来源拒绝；返回独立值句柄，同一计划内该来源的窗口和累计仍共享。
+新投影建立新的窗口，已有client继续使用原政策，宿主决定替换与排干顺序。
+取消、读取失败或异常不交付计划，诊断只记录固定准备、拒绝与恢复事实，不输出配置、来源名或原错误正文。
+
+政策可显式交给MySQL、PostgreSQL的`ClientConfig.WaitLogPolicy`或`Source.WithObservedConnection`。
+实际取池日志保持原Source责任，见[显式等待日志](../natx/CONNECTION.md#显式等待日志)。
+本计划不自动安装client或全局配置，不创建队列、监听器、事务连接槽观测、完整等待指标或通知分发器。
+
 ## 静态初始化屏障
 
 `NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，可使用显式条件工厂，不使用包init或运行期动态注册；Service的Hosted项可暂存受管任务。

@@ -233,6 +233,54 @@ I/O 期限；本包不强制终止任意宿主代码。panic 和 Goexit 保持�
 ErrCacheCodecCapacity，声明、零值及空 context 使用 ErrCacheCodecInvalid。这里的结果只表示
 编解码是否成功，不执行查询、读写缓存、失效或加载回退，也不撤销宿主回调的外部副作用。
 
+## 有界二级缓存合并加载
+
+`MapperL2Cache`由宿主提供并发安全的同步Get、Put、Evict及ClearKey，
+处理包含后端、来源和业务授权域的命名空间及SQL绑定派生的字段。
+`NewSingleFlightMapperL2Cache`包装该后端，在同一进程、同一包装器内合并同字段的未命中。
+声明需提供以下完整预算，不创建连接、后台loader或全局默认缓存：
+
+| 配置 | 范围与含义 |
+| --- | --- |
+| Inner | 有效的宿主缓存实现，由宿主拥有生命周期 |
+| MaxInFlight | 1至4096，全部同步调用与等待者合计上限 |
+| MaxFlights | 1至MaxInFlight，同时保留的不同查询互斥数量 |
+| MaxKeyBytes | 1至MaxCacheHashKeyBytes，命名空间与字段的合计字节数 |
+| MaxValueBytes | 1至MaxCacheCodecBytes，单次交付或写入的编码上限 |
+
+GetOrLoad接收原context、命名空间、字段、可选毫秒TTL及同步loader，返回MapperCacheLoad：
+
+| State | 业务事实 |
+| --- | --- |
+| MapperCacheHit | 首次读取即命中，未进入互斥表 |
+| MapperCacheHitAfterWait | 取得字段许可后复读命中，没有执行本调用loader |
+| MapperCacheLoaded | 本调用复读仍未命中，loader及缓存写入均确认完成 |
+
+空编码可命中，通过独立found标记与未命中区分。取得字段许可后必须再次读取，
+前一个调用失败时后一个调用使用自身loader重新加载，失败不会被当作共享成功或缓存未命中。
+每个调用持有自身原context；等待者取消只退出自身，当前实际回源继续按其自己的预算执行。
+返回、写入及TTL各有独立副本，后端修改写入输入不能改变当前业务得到的编码。
+TTL的nil、零值及完整uint64均保留，具体过期语义由后端解释。
+字节预算限制入口和交付材料，不限制宿主后端或loader内部的分配与计算。
+
+命名空间与字段按真实两段身份隔离，不用分隔符拼接，因此内嵌NUL不会混并不同查询。
+同一字段的所有loader必须具有相同数据及授权语义；调用不得在同一包装器内递归等待自身字段。
+最后一个真实加载者或等待者退出后回收互斥表项；不同字段超过MaxFlights时立即拒绝，
+全部调用超过MaxInFlight时在后端前拒绝。声明或输入无效使用ErrMapperCacheInvalid，
+容量或编码上限使用ErrMapperCacheCapacity，关闭后使用ErrMapperCacheClosed。
+后端与loader原错误直接返回，错误不会自动触发数据库重试，调用者按自身数据规则处理原材料。
+
+StopAdmission先关闭旧句柄的新调用准入，已接纳调用仍可完成写回。
+Close(ctx)等待真实后端、loader、defer及终态诊断退出；超时保留关闭态与实际在途责任，可再次观察。
+Snapshot报告Closed、Drained、InFlight及Flights，不输出缓存身份，也不将等待者计为SQL尝试。
+包装器不调用后端Close，宿主须先确认排干，再释放依赖。
+初始化、关闭准入、排干及故障恢复通过nalog.For("namapper-core")观察，
+拒绝与失败使用六个固定限频类别，不输出命名空间、SQL、缓存正文或原始错误，保留原任务身份。
+
+该入口不自动接入typed Mapper，不提供跨进程互斥、事务门禁、提交后失效或加载代际栅栏。
+Evict和ClearKey只透传后端删除，正在执行的loader仍可能随后写回；
+需要严格失效顺序时须另行提供原事务及可撤销写回权威。
+
 ## JSON缓存格式
 
 NewJSONCacheCodec[T] 提供显式的 Go JSON 映射，返回同样的 CacheCodec[T]，不安装全局默认 codec。
@@ -676,6 +724,6 @@ body, err := snapshot.Prometheus(ctx, nametrics_core.DefaultPrometheusLimits())
 创建桥不登记全局Hub、不安装HTTP路由、不启动周期采集或OTLP导出，传输和生命周期仍由宿主管理。
 跨方法和观察域的非整体原子边界保持原样。
 
-本包当前不提供动态模板解析、typed Mapper、缓存存取或OTLP出口。
+本包当前不提供动态模板解析、typed Mapper、具体缓存后端或OTLP出口。
 固定 MySQL 来源的强类型结果集、同步逐行查询与 DML 命令可使用 [namapper](../namapper/README.md)。
 固定 PostgreSQL 来源的强类型集合、单行、标量、同步逐行查询、auto/mandatory/never 连接选择及 mandatory DML 命令可使用 [namapper-pgsql](../namapper-pgsql/README.md)。

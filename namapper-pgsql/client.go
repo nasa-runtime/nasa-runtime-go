@@ -215,7 +215,7 @@ func (c *Client) ErrorLogs() ([]core.MapperErrorLogSnapshot, error) {
 
 // WaitLogs 业务作用：读取原来源的固定等待日志许可，不把取池等待混入方法SQL或流Active统计。
 // 参数说明: 无。
-// 返回：原等待政策两个类别的独立快照，仅本client的普通池路径使用Mapper用途；显式共享政策共享窗口和累计，零值拒绝。
+// 返回：原等待政策两个类别的独立快照，普通池使用Mapper用途，事务路径使用独立Direct槽类别；显式共享政策共享窗口和累计，零值拒绝。
 func (c *Client) WaitLogs() ([]natx.ConnectionWaitLogSnapshot, error) {
 	if c == nil || c.state == nil {
 		return nil, ErrInvalid
@@ -223,9 +223,9 @@ func (c *Client) WaitLogs() ([]natx.ConnectionWaitLogSnapshot, error) {
 	return c.state.waitLog.Snapshot()
 }
 
-// ConnectionWaits 业务作用：读取原来源完整SDK取池统计，和延迟日志许可、方法SQL及流Active分别观察。
+// ConnectionWaits 业务作用：分别读取原来源完整SDK取池及实际事务槽获取统计，和日志许可、方法SQL及流Active隔离。
 // 参数说明: 无。
-// 返回：五个固定独立快照，仅实际普通池路径产生Mapper用途样本，同源事务不重复获取；显式共享原observer时包含其它使用者，默认client独立，零值拒绝。
+// 返回：五个固定独立快照，普通池产生Mapper取池样本，原事务产生Direct槽的成功或busy样本但不重复取池；显式共享原observer时包含其它使用者，默认client独立，零值拒绝。
 func (c *Client) ConnectionWaits() ([]natx.ConnectionWaitSnapshot, error) {
 	if c == nil || c.state == nil {
 		return nil, ErrInvalid

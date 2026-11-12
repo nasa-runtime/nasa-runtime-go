@@ -34,7 +34,7 @@ func observeMapperCache(ctx context.Context, completed bool, err error) {
 	}
 	category, level, reason := 4, slog.LevelError, "callback"
 	switch err {
-	case ErrMapperCacheInvalid:
+	case ErrMapperCacheInvalid, ErrRedisMapperTTLInvalid, ErrRedisMapperFieldTTL:
 		category, level, reason = 0, slog.LevelWarn, "invalid"
 	case ErrMapperCacheCapacity:
 		category, level, reason = 1, slog.LevelWarn, "capacity"

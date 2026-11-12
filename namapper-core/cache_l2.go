@@ -242,6 +242,11 @@ func (c *SingleFlightMapperL2Cache) GetOrLoad(ctx context.Context, key, hashKey 
 // - loader：取得当前字段许可并复读未命中后才执行的同步回源。
 // 返回：命中或完成写回的独立值；写入不确定时返回失败，不自动重跑loader。
 func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey string, ttl *uint64, loader func(context.Context) ([]byte, error)) (MapperCacheLoad, error) {
+	if validator, ok := s.config.Inner.(mapperCacheTTLValidator); ok {
+		if err := validator.validateWriteTTL(ttl); err != nil {
+			return MapperCacheLoad{}, err
+		}
+	}
 	value, found, err := s.read(ctx, key, hashKey)
 	if err != nil {
 		return MapperCacheLoad{}, err

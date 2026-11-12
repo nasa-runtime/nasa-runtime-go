@@ -311,6 +311,45 @@ Snapshot报告Closed、Drained、InFlight及Flights，不输出缓存身份，�
 Evict和ClearKey只透传后端删除，正在执行的loader仍可能随后写回；
 需要严格失效顺序时须另行提供原事务及可撤销写回权威。
 
+## Redis Hash二级缓存
+
+`NewRedisMapperL2Cache(config)`借用原redis.Cmdable，返回上述有界SingleFlightMapperL2Cache。
+RedisMapperL2CacheConfig显式提供Client、TTLPolicy及MaxInFlight、MaxFlights、MaxKeyBytes、MaxValueBytes，
+不创建连接，不改写SDK超时或重试设置，不取得客户端Close权，也不自动安装到typed Mapper或应用资源。
+调用方传入的完整命名空间直接作为Hash键，查询字段直接作为Hash field，不自动追加来源或租户。
+必须由宿主在命名空间中隔离授权域、后端与数据来源。
+
+| TTLPolicy | 正TTL行为 |
+| --- | --- |
+| RedisMapperFieldTTLOnly | 只接受字段级过期，字段命令不可用时拒绝并撤下本次字段 |
+| RedisMapperFieldTTLWithKeyFallback | 优先字段级过期；仅明确识别命令不支持时允许对整个Hash设置期限 |
+
+TTLPolicy必须显式选择，零值拒绝。Put及GetOrLoad的非nil TTL须为1毫秒至365天，
+非法值在Redis命令或loader之前拒绝，即使GetOrLoad可能命中也须先提供合法声明。
+nil TTL执行普通HSET，不设置新期限；HSET取消目标字段原有的字段期限，但不会取消已有整键TTL。
+Get只有真实nil回复才未命中，空字节仍为命中；网络、权限或类型错误直接返回，不自动回源数据库。
+Evict映射HDEL，ClearKey映射DEL，后者会删除该命名空间全部查询结果。
+
+正TTL的写值、设置期限及失败时撤下字段由同一服务端脚本执行。
+脚本在写入前先检查HSET及HDEL权限，过期失败后删除本次字段；
+这不恢复被覆盖的旧字段，也不证明网络失败时远端没有生效，不能据此重跑业务SQL。
+字段命令的权限拒绝等其它错误不允许转成整键回退。
+整键回退识别unknown command、unsupported command及ERR Unknown Redis command开头的脚本命令缺失回复，
+不从客户端任意错误正文推断字段能力。
+整键回退会更新整个Hash的期限，可能让其它字段提前过期或延长存活；
+只有业务允许共享该期限时才能选择该政策，不能将其当作字段TTL能力。
+
+开放业务前可显式调用`AssertRedisMapperHashFieldTTL(ctx, client)`。
+它在随机隔离键上检查HPEXPIRE、HPTTL及PTTL，要求字段剩余期限为正且Hash没有整键期限，
+读取与清理在同一脚本完成。已有探针键拒绝且不修改，读取权限不足也不能跳过清理。
+探测需要脚本权限检查及EXISTS、HSET、HPEXPIRE、HPTTL、PTTL、DEL相关权限；
+成功只证明本次实际路由节点与探针键，不证明其它分片、业务键权限或后续可用性。
+该探测是独立同步启动调用，不计入缓存owner的Snapshot，宿主须等它实际退出再关闭客户端。
+
+原包装器继续覆盖真实SDK、loader和终态诊断责任，等待超时不提前释放已接纳调用。
+先停止使用者并确认cache.Close排干，再关闭宿主客户端。
+该后端不提供Redis集群所有分片的自动能力审计、跨进程加载互斥、提交后失效或在途回填栅栏。
+
 ## JSON缓存格式
 
 NewJSONCacheCodec[T] 提供显式的 Go JSON 映射，返回同样的 CacheCodec[T]，不安装全局默认 codec。
@@ -754,6 +793,6 @@ body, err := snapshot.Prometheus(ctx, nametrics_core.DefaultPrometheusLimits())
 创建桥不登记全局Hub、不安装HTTP路由、不启动周期采集或OTLP导出，传输和生命周期仍由宿主管理。
 跨方法和观察域的非整体原子边界保持原样。
 
-本包当前不提供动态模板解析、typed Mapper、具体缓存后端或OTLP出口。
+本包当前不提供动态模板解析、typed Mapper自动缓存装配或OTLP出口。
 固定 MySQL 来源的强类型结果集、同步逐行查询与 DML 命令可使用 [namapper](../namapper/README.md)。
 固定 PostgreSQL 来源的强类型集合、单行、标量、同步逐行查询、auto/mandatory/never 连接选择及 mandatory DML 命令可使用 [namapper-pgsql](../namapper-pgsql/README.md)。

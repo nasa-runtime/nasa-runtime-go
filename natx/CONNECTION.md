@@ -74,6 +74,25 @@ Duration从调用db.Conn到它返回的同一结束时刻确定，包括池等�
 需要在原来源责任内输出等待日志时，应在回调中使用该报告及原来源政策裁决。
 本入口不自动输出等待日志、建立等待指标或发送超时通知，也不改变池与来源容量。
 
+## 显式等待日志
+
+Source.WithObservedConnection(ctx, purpose, policy, action)返回与WithConnectionWithReport相同的取池报告，
+action使用普通func(context.Context, *Connection) error签名。policy必须是
+NewConnectionWaitLogPolicy为该原Source建立的政策，不接受nil、零值或同名新来源的政策。
+来源和政策句柄在宿主context回调前捕获；已有事务、会话或普通连接的拒绝先于政策资格错误，
+因此无效政策不能绕过原SQL作用域的失败保护。
+
+真实取池成功、原连接清理证据登记完成后，以同一报告裁决许可；命中时通过nalog.For("natx")
+按Info或Warn输出connection_acquire_wait，再执行action。四个取池用途共享该政策窗口，事务槽政策独立。
+日志字段仅为来源代际、固定用途、完整duration_ns、threshold_ms、许可sequence及suppressed，
+不输出SQL、参数、连接串或原错误。非空且非unnamed的nalog任务标识保持关联。
+
+等待日志调用及其defer结束前，连接、来源容量和清理责任都保持，业务SQL尚未开始。
+日志堵塞不改变已固定的取池耗时；日志panic或Goexit保持原传播并完成原物理收尾，不执行后续业务SQL。
+日志过滤或输出失败不退还许可，许可不证明实际写入成功；默认停用的政策仍交付报告并继续业务。
+取池失败继续原分类与保护诊断，不输出成功延迟日志；本入口不发送超时通知、不增加等待队列，
+也不自动把事务Run、独占会话或其它调用装配为等待观测。
+
 ## 查询与结果
 
 Connection 只提供 Query(ctx, query, args, consume)，没有 Raw、Close、Begin、Exec、池或提交接口。

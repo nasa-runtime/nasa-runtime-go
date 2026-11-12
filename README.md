@@ -45,7 +45,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nabudget](nabudget/README.md) | `nasa/nabudget` | 请求期限与真实工作容量 |
 | [napart](napart/README.md) | `nasa/napart` | 固定本地分区、有界受理与任务结果 |
 | [nasched](nasched/README.md) | `nasa/nasched` | 一次性、周期、cron 与时间轮 |
-| [natx](natx/README.md) | `nasa/natx` | 本地SQL事务、命名来源、提交后通知、PostgreSQL提交结果证据、有界独占会话、健康返池的受控prepared查询、原连接结构化事务、pgx底层清理排干与原来源两个固定等待日志许可单元 |
+| [natx](natx/README.md) | `nasa/natx` | 本地SQL事务、命名来源、提交后通知、PostgreSQL提交结果证据、有界独占会话、健康返池的受控prepared查询、原连接结构化事务、pgx底层清理排干、原来源真实取池报告与两个固定窗口的显式等待日志 |
 | [namigrate-core](namigrate-core/README.md) | `nasa/namigrate-core` | 有界迁移元数据、不可变历史差异、dirty与checksum门禁、冻结运行模式与锁预算；不执行数据库迁移 |
 | [namapper-core](namapper-core/README.md) | `nasa/namapper-core` | 受检分页、同步借用批次、结构化PostgreSQL/MySQL占位符、按方言隔离的trim/where/set、白名单排序、有界缓存身份、显式强类型/有界JSON codec、静态目录、逻辑调用、数据库尝试、独立流观测、冻结慢阈值计数、每方法独立冷却的慢日志许可与每方法分类隔离的错误日志许可、有界结构化指标源、Prometheus文本与显式中立指标桥；不拥有数据库或事务 |
 | [nametrics-core](nametrics-core/README.md) | `nasa/nametrics-core` | 冻结指标定义、固定标签域与部署身份投影、完整预算及命名审计、预分配counter/gauge/histogram记录器、受检快照及其分组合并、有界Prometheus文本和显式有界同步采集；不自动轮询或监听端口 |

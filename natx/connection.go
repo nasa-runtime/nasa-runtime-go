@@ -96,7 +96,7 @@ func fromConnection(ctx context.Context) *connectionState {
 // - action：同步组织并等待全部查询的闭包，健康连接完成后返池；不得用SQL留下事务或会话控制状态。
 // 返回：全部实际工作确认时nil；失败不撤销已自动提交的副作用，异常及失败连接保守退役，清理未确认会永久撤销来源准入。
 func (s *Source) WithConnection(ctx context.Context, action func(context.Context, *Connection) error) (err error) {
-	return s.withConnectionReport(ctx, ConnectionPurposeDirect, nil, action)
+	return s.withConnectionReport(ctx, ConnectionPurposeDirect, nil, nil, action)
 }
 
 // withConnectionReport 业务作用：统一原普通借用及可选取池报告，保持真实清理和原来源容量覆盖同步回调与终态日志。
@@ -104,9 +104,10 @@ func (s *Source) WithConnection(ctx context.Context, action func(context.Context
 // - ctx：原取池、执行及关闭总预算，不重新设置期限。
 // - purpose：已知固定用途，不改变事务或会话门禁。
 // - report：可选本次局部报告位置，nil不增加计时；预检拒绝不产生取池尝试。
+// - preflight：可选固定政策资格错误，仅在原SQL作用域门禁之后拒绝，不取得连接或改变原拒绝责任。
 // - action：实际取得连接且清理证据登记后执行的同步正文。
 // 返回：原普通借用结果；报告只描述db.Conn等待，SQL、消费者、后续证据及日志不进入等待时长。
-func (s *Source) withConnectionReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, action func(context.Context, *Connection) error) (err error) {
+func (s *Source) withConnectionReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, preflight error, action func(context.Context, *Connection) error) (err error) {
 	if s == nil || s.state == nil {
 		return ErrSourceInvalid
 	}
@@ -128,6 +129,11 @@ func (s *Source) withConnectionReport(ctx context.Context, purpose ConnectionPur
 		return outer.runNested(ctx, func(context.Context) error {
 			return ErrConnectionInTransaction
 		})
+	}
+	// 原SQL作用域的拒绝已经保留，政策不符不能再取得来源容量或开始取池。
+	if preflight != nil {
+		state.observeConnection(ctx, preflight, 1)
+		return preflight
 	}
 	if cause, canceled := state.acquireConnection(ctx); cause != nil {
 		category := 1

@@ -21,6 +21,24 @@ const (
 	ConnectionPurposeDirect
 )
 
+// String 业务作用：将显式连接用途映射为固定日志值，避免使用任务或SQL扩张用途维度。
+// 参数说明: 无。
+// 返回：四个固定小写名称之一，未知值为invalid且不能取得等待政策资格。
+func (p ConnectionPurpose) String() string {
+	switch p {
+	case ConnectionPurposeMapper:
+		return "mapper"
+	case ConnectionPurposeMigration:
+		return "migration"
+	case ConnectionPurposeProbe:
+		return "probe"
+	case ConnectionPurposeDirect:
+		return "direct"
+	default:
+		return "invalid"
+	}
+}
+
 type ConnectionWaitKind uint8
 
 const (

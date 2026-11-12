@@ -92,6 +92,8 @@ NewConnectionWaitLogPolicy(source, acquire, transactionSlot)为已经构造的�
 不为事务容量拒绝增加排队，不替调用方持有或释放来源在途责任。
 普通借用可用[WithConnectionWithReport](CONNECTION.md#真实取池等待报告)在实际取池后取得固定报告，
 并在仍持有原来源的回调中显式申请许可；报告不把后续SQL或消费者时间算作等待。
+[WithObservedConnection](CONNECTION.md#显式等待日志)可按该原政策同步裁决成功等待事件，
+保留原来源与连接清理责任，等待日志调用退出后才执行业务SQL。
 
 DefaultConnectionWaitLogConfig默认停用、阈值250毫秒、WARN、冷却60000毫秒。
 ThresholdMilliseconds只接受1至300000，Level只接受slog.LevelInfo或slog.LevelWarn，

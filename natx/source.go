@@ -192,7 +192,7 @@ func (s *Source) Identity() SourceIdentity {
 //
 // 返回: nil 仅确认外层提交或内层正常返回；新外层调用超容量、来源关闭或身份不匹配时拒绝。
 func (s *Source) Run(ctx context.Context, fn func(context.Context) error) error {
-	return s.runWithAcquireReport(ctx, ConnectionPurposeDirect, nil, fn)
+	return s.runWithAcquireReport(ctx, ConnectionPurposeDirect, nil, nil, fn)
 }
 
 // Conn 的业务作用：使 DAO 必须加入此来源的活跃事务，防止跨源或隐式 autocommit 写入。

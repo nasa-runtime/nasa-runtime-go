@@ -27,23 +27,40 @@ func (s *Source) WithObservedConnection(ctx context.Context, purpose ConnectionP
 	}
 	// 资格错误由原SQL作用域门禁之后处理，不能因政策无效让被忽略的嵌套拒绝重新获得提交权。
 	err = source.withConnectionReport(ctx, purpose, &report, preflight, func(ctx context.Context, conn *Connection) error {
-		decision, err := frozen.Decide(&source, ConnectionWaitAcquire, purpose, report.Outcome, report.Duration)
-		if err != nil {
+		if err := observeConnectionAcquireWait(ctx, &source, &frozen, report); err != nil {
 			return err
-		}
-		if decision.Emit {
-			// 原连接的清理证据及defer已经登记，日志阻塞或异常不能提前归还来源或跳过物理收尾。
-			transactionLogger.LogAttrs(ctx, decision.Level, "SQL pooled connection wait exceeded threshold",
-				slog.String("operation", "connection_acquire_wait"),
-				slog.Uint64("source_generation", source.state.identity.Generation),
-				slog.String("purpose", purpose.String()),
-				slog.Uint64("duration_ns", uint64(report.Duration)),
-				slog.Uint64("threshold_ms", decision.ThresholdMilliseconds),
-				slog.Uint64("suppressed", decision.Suppressed),
-				slog.Uint64("sequence", decision.Sequence),
-			)
 		}
 		return action(ctx, conn)
 	})
 	return report, err
+}
+
+// observeConnectionAcquireWait 业务作用：在调用方已经登记的原连接或事务收尾责任内同步输出成功取池事件，保持同来源跨用途窗口一致。
+// 参数说明：
+// - ctx：原预算与任务上下文，不延长日志或业务寿命。
+// - source：已经冻结并承担当前连接责任的原来源。
+// - policy：已经冻结且属于原来源的完整等待政策。
+// - report：本次真实SDK取池的固定完成事实，嵌套未取池时不消耗窗口。
+// 返回：许可校验失败或成功；许可先于I/O，输出异常沿调用方原收尾栈传播，不退还许可。
+func observeConnectionAcquireWait(ctx context.Context, source *Source, policy *ConnectionWaitLogPolicy, report ConnectionAcquireReport) error {
+	if !report.Observed {
+		return nil
+	}
+	decision, err := policy.Decide(source, ConnectionWaitAcquire, report.Purpose, report.Outcome, report.Duration)
+	if err != nil {
+		return err
+	}
+	if decision.Emit {
+		// 调用方已登记清理及回滚责任，日志阻塞或异常不能提前归还来源或跳过原收尾。
+		transactionLogger.LogAttrs(ctx, decision.Level, "SQL pooled connection wait exceeded threshold",
+			slog.String("operation", "connection_acquire_wait"),
+			slog.Uint64("source_generation", source.state.identity.Generation),
+			slog.String("purpose", report.Purpose.String()),
+			slog.Uint64("duration_ns", uint64(report.Duration)),
+			slog.Uint64("threshold_ms", decision.ThresholdMilliseconds),
+			slog.Uint64("suppressed", decision.Suppressed),
+			slog.Uint64("sequence", decision.Sequence),
+		)
+	}
+	return nil
 }

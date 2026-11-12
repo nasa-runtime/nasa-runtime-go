@@ -15,7 +15,7 @@ func (s *Source) RunWithReport(ctx context.Context, purpose ConnectionPurpose, a
 		}
 		return report, ErrInvalidCall
 	}
-	err = s.runWithAcquireReport(ctx, purpose, &report, func(ctx context.Context) error {
+	err = s.runWithAcquireReport(ctx, purpose, &report, nil, func(ctx context.Context) error {
 		return action(ctx, report)
 	})
 	return report, err
@@ -26,9 +26,10 @@ func (s *Source) RunWithReport(ctx context.Context, purpose ConnectionPurpose, a
 // - ctx：原事务传播及总预算。
 // - purpose：显式报告的固定用途，旧入口使用Direct且不计时。
 // - report：外层取池事实目标，nil保持旧入口没有等待计时的行为。
+// - preflight：显式观察入口冻结的政策资格失败，在原作用域门禁之后、取池之前处理。
 // - action：事务正文或嵌套正文，不拥有提交权。
 // 返回：原事务结果；资格拒绝先保留原作用域失败，报告只覆盖实际SDK取池而不创建等待队列。
-func (s *Source) runWithAcquireReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, action func(context.Context) error) error {
+func (s *Source) runWithAcquireReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, preflight error, action func(context.Context) error) error {
 	if s == nil || s.state == nil {
 		return ErrSourceInvalid
 	}
@@ -47,12 +48,21 @@ func (s *Source) runWithAcquireReport(ctx context.Context, purpose ConnectionPur
 		if err := state.checkSource(source); err != nil {
 			return err
 		}
+		if preflight != nil {
+			// 观察资格不合格也属于原事务中的失败，不能被调用者忽略后保留提交权。
+			return state.runNested(ctx, func(context.Context) error {
+				return preflight
+			})
+		}
 		if purpose < ConnectionPurposeMapper || purpose > ConnectionPurposeDirect {
 			return state.runNested(ctx, func(context.Context) error {
 				return ErrInvalidCall
 			})
 		}
 		return state.runNested(ctx, action)
+	}
+	if preflight != nil {
+		return preflight
 	}
 	if purpose < ConnectionPurposeMapper || purpose > ConnectionPurposeDirect {
 		return ErrInvalidCall

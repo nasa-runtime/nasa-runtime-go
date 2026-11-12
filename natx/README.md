@@ -123,6 +123,38 @@ SDK自身可能调用错误的Is或Unwrap，报告层不增加对原错误的方
 panic或Goexit沿原事务回滚及清理路径传播，不正常交付返回报告。旧Run不增加取池计时，
 本接口不自动输出等待事件或装配事务连接槽观测。
 
+## 外层事务显式等待日志
+
+`Source.RunObserved(ctx, purpose, policy, action)`使用原来源的完整ConnectionWaitLogPolicy，
+沿RunWithReport返回同一次真实取池报告。来源与政策在宿主context回调之前捕获，
+同名新来源、nil或零值政策在实际取池及BEGIN之前拒绝；其它原SQL作用域的拒绝先保留，
+事务内忽略政策失败也不能恢复外层提交资格。
+
+```go
+report, err := orders.RunObserved(ctx, natx.ConnectionPurposeDirect, waitPolicy,
+    func(txCtx context.Context) error {
+        return transfer(txCtx)
+    },
+)
+```
+
+只有外层真实取池且BEGIN成功，才在已登记原回滚责任的事务正文入口裁决等待事件，
+随后执行业务。同源嵌套仍可加入原事务，返回零报告，不重发或消耗取池许可；
+取池或BEGIN失败不发本入口等待事件，报告仍独立保留实际获取结果。
+它和WithObservedConnection共用同一政策的取池单元，四种purpose不另建窗口。
+
+事件使用natx目标的INFO或WARN，固定operation=connection_acquire_wait，
+包含原source_generation、purpose、duration_ns、threshold_ms、suppressed、sequence，
+沿原context保留可选任务标识，不带SQL、绑定参数、连接材料或原错误。
+等待纳秒来自固定报告，不包括BEGIN、日志或事务业务。日志过滤须允许natx目标；
+Allowed计数只证明许可已消费，不证明输出成功。
+
+日志阻塞时BEGIN已完成，原事务、连接和Source在途责任继续保留，业务尚未开始；
+Close等待超时不释放它们。日志panic或Goexit沿原事务回滚和驱动清理路径传播，
+回滚未确认仍保留原失败证据，已消费许可不退还。事务超时仍由原预算和驱动协作，
+不会因为日志阻塞而提前宣布物理事务结束。它不自动开启事务连接槽观测、内部排队、完整等待指标或通知。
+同代配置可以通过[napp来源目录计划](../napp/README.md#原来源目录的连接等待日志配置)显式准备政策。
+
 ## 原来源等待日志许可
 
 NewConnectionWaitLogPolicy(source, acquire, transactionSlot)为已经构造的原Source冻结两份完整等待政策。

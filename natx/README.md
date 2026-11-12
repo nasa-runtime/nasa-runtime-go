@@ -380,10 +380,48 @@ if err != nil {
 counter保留完整uint64，可与等待Reader显式交给同一Collector：每来源完整目录为312条系列及57个结构化样本。
 等待Reader本身仍为305条系列，两者不重复记录获取或业务SQL，指标输出不会代替连接权威。
 
-这些入口只记录显式Reject调用，不自动包装Source、Mapper或数据源注册表。
+基础计数及独立Reader只处理已经记录的路径，不自动包装Source.Conn、Run或数据源注册表；
+事务监测入口的自动记录范围见下节。
 UnknownDatasource及RegistryUnavailable须由了解真实目录状态的权威给出，
 不从任意错误正文、零Source或请求名称推断，也不创建全局未知名称回退槽或动态标签。
 Reader读取和文本投影不取连接、不关闭来源、不创建后台采集、端口或通知任务。
+
+## 事务监测入口的实际拒绝
+
+`ConnectionWaitMonitor.WithTransactionConnection`在原权威边界自动记录以下拒绝，
+无需宿主对其返回错误再调用Reject，避免同一次拒绝重复计数：
+
+| 实际拒绝 | reason |
+| --- | --- |
+| 缺少原事务，返回ErrNoTx | tx_required |
+| 原Source私有身份不符，返回ErrSourceMismatch | cross_datasource |
+| 原Source不符且两端已知命名后端不同，仍返回ErrSourceMismatch | cross_driver |
+| 原事务连接槽已占用，返回ErrTxConnectionBusy | tx_connection_busy |
+
+跨后端按mysql或postgresql规范身份判断，pq与pgx属于同一后端，不能因SDK类型不同记为cross_driver。
+相同名称但不同Source代际仍是来源不符；原默认池事务或未识别的自定义驱动不推断其后端，
+只按已确认的命名来源不符记录cross_datasource。
+原事务保护先于拒绝计数及日志，统计不会改写返回值、取得目标池或恢复外层提交资格。
+忙槽只在真实try拒绝处记录一次，向外传播的正文错误不再次记录该拒绝。
+缺少事务及跨来源不产生获取样本；忙槽同时保留一次真实Other槽获取终态。
+
+```go
+rejections, err := monitor.Rejections()
+if err != nil {
+    return err
+}
+rejectionReader, err := monitor.RejectionMetricsSource(natx.DefaultConnectionRejectionMetricsConfig())
+if err != nil {
+    return err
+}
+```
+
+这两个入口复用监测器的原observer，读取也包含其它显式共享该observer的调用。
+RejectionMetricsSource要求config.Observers为空，不能重绑外部目录；
+Reader在构造时固定原观察域，公开monitor、Source或observer句柄重赋不改变既有Reader，来源结束后仍可读已记录事实。
+原Source.WithTransactionConnection未显式提供观察域，不隐式创建拒绝统计。
+零输入、取消、观察配置无效、事务已经结束及普通连接或独占会话作用域拒绝，
+不会被本入口猜成unknown_datasource或registry_unavailable；不增加没有发生的SQL或取池事件。
 
 ## 原池诊断指标Reader
 

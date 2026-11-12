@@ -139,6 +139,29 @@ func (m *ConnectionWaitMonitor) Snapshot() ([]ConnectionWaitSnapshot, error) {
 	return m.state.observer.Snapshot()
 }
 
+// Rejections 业务作用：读取本入口同一原观察域的固定拒绝事实，不把获取失败或SQL错误混入七类门禁。
+// 参数说明: 无。
+// 返回：七个独立快照，含显式共享observer的其它调用；零监测入口拒绝，不读取数据库或重建来源。
+func (m *ConnectionWaitMonitor) Rejections() ([]ConnectionRejectionSnapshot, error) {
+	if m == nil || m.state == nil {
+		return nil, ErrConnectionRejectionInvalid
+	}
+	return m.state.observer.Rejections()
+}
+
+// RejectionMetricsSource 业务作用：为本入口实际使用的原拒绝观察域提供独立固定Reader，避免按同名来源另建统计。
+// 参数说明：
+// - config：拒绝族的完整目录及标签预算，Observers必须为空，由本入口提供原观察域。
+// 返回：仅绑定本原观察域的Reader；零入口或外部目录声明拒绝，不取池、不登记全局名称或取得来源关闭权。
+func (m *ConnectionWaitMonitor) RejectionMetricsSource(config ConnectionRejectionMetricsConfig) (*ConnectionRejectionMetricsSource, error) {
+	if m == nil || m.state == nil || len(config.Observers) != 0 {
+		return nil, ErrConnectionRejectionInvalid
+	}
+	observer := m.state.observer
+	config.Observers = []*ConnectionWaitObserver{&observer}
+	return NewConnectionRejectionMetricsSource(config)
+}
+
 // MetricsSource 业务作用：为当前原来源的完整等待域建立固定指标Reader，调用方无需取得或重建内部观察句柄。
 // 参数说明：
 // - config：固定目录和标签域预算，Observers必须为空，不能用外部来源覆盖本入口的原绑定。

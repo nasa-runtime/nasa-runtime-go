@@ -25,7 +25,7 @@ func (s *Source) WithTransactionConnection(ctx context.Context, action func(cont
 // 参数说明：
 // - ctx：已有原来源事务的总预算。
 // - action：同步关闭全部SQL资源并等待子工作的正文，不得把DBTX或Rows、Stmt带出回调。
-// 返回：固定TransactionSlot与Direct报告；成功及busy各记录一次实际尝试，业务执行和日志不计获取耗时，不拥有提交或来源关闭权。
+// 返回：固定TransactionSlot与Direct报告；成功及busy各记录一次实际尝试，缺事务、跨来源或已知跨后端及busy记录同原拒绝计数，业务和日志不计获取耗时，不拥有提交或关闭权。
 func (m *ConnectionWaitMonitor) WithTransactionConnection(ctx context.Context, action func(context.Context, DBTX) error) (ConnectionWaitReport, error) {
 	if m == nil || m.state == nil {
 		return ConnectionWaitReport{}, ErrConnectionWaitObservationInvalid
@@ -46,7 +46,7 @@ func (m *ConnectionWaitMonitor) WithTransactionConnection(ctx context.Context, a
 // - observer：可选原来源完整统计，入口冻结后不接受同名替换。
 // - policy：可选原来源等待日志，不能在错误统计域上发放许可。
 // - action：必须在返回前结束全部SQL与defer的同步正文。
-// 返回：原获取报告和原错误；未到槽获取时无样本，panic与Goexit保留原展开及回滚语义。
+// 返回：原获取报告和原错误；未到槽获取时无等待样本，固定拒绝只记原观察域，panic与Goexit保留原展开及回滚语义。
 func (s *Source) withTransactionConnection(ctx context.Context, observer *ConnectionWaitObserver, policy *ConnectionWaitLogPolicy, action func(context.Context, DBTX) error) (report ConnectionWaitReport, err error) {
 	if s == nil || s.state == nil {
 		observeTransactionConnection(ctx, false, ErrSourceInvalid)
@@ -87,10 +87,25 @@ func (s *Source) withTransactionConnection(ctx context.Context, observer *Connec
 	}
 	transaction := fromCtx(ctx)
 	if transaction == nil {
+		if frozenObserver != nil {
+			_ = frozenObserver.Reject(&source, ConnectionRejectionTxRequired)
+		}
 		observeTransactionConnection(ctx, false, ErrNoTx)
 		return report, ErrNoTx
 	}
 	if err := transaction.checkSource(source.state); err != nil {
+		if err == ErrSourceMismatch && frozenObserver != nil {
+			reason := ConnectionRejectionCrossDatasource
+			if transaction.source != nil {
+				original, originalKnown := connectionMetricDriver(transaction.source.identity.Driver)
+				requested, requestedKnown := connectionMetricDriver(source.state.identity.Driver)
+				if originalKnown && requestedKnown && original != requested {
+					reason = ConnectionRejectionCrossDriver
+				}
+			}
+			// 原checkSource已撤销提交资格；只凭两端冻结的实际后端分类，不把pq与pgx误认为跨driver。
+			_ = frozenObserver.Reject(&source, reason)
+		}
 		observeTransactionConnection(ctx, false, err)
 		return report, err
 	}
@@ -128,6 +143,11 @@ func (s *Source) withTransactionConnection(ctx context.Context, observer *Connec
 			}
 		}
 		if !acquired {
+			if cause == ErrTxConnectionBusy && frozenObserver != nil {
+				// 先保留原失败再发布拒绝统计，不能因观测成功或失败恢复外层提交资格。
+				transaction.refuseConnectionSlot(cause)
+				_ = frozenObserver.Reject(&source, ConnectionRejectionTxConnectionBusy)
+			}
 			return cause
 		}
 		// 先登记归还再进入日志和正文，异常展开也保留槽直到所有同步责任实际结束。

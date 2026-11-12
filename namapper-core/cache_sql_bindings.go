@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var ErrCacheSQLBindingInvalid = errors.New("namapper: invalid cache SQL binding declaration")
@@ -22,6 +23,7 @@ const (
 	CacheSQLFloat64
 	CacheSQLText
 	CacheSQLBytes
+	CacheSQLTimestampMicros
 )
 
 type CacheSQLParameter struct {
@@ -50,14 +52,14 @@ type cacheSQLArgumentState struct {
 
 // NewCacheSQLBindings 业务作用：冻结prepared位置的完整参数合同，使SQL规范值与缓存身份只能按同一声明生成。
 // 参数说明：
-// - parameters：最多4096个位置，Kind必须是六个有效标量或字节类型之一，Nullable显式允许SQL NULL；空列表合法。
+// - parameters：最多4096个位置，Kind必须是有效标量、字节或UTC微秒时间类型，Nullable显式允许SQL NULL；空列表合法。
 // 返回：独立绑定声明；无效类型或位置超限拒绝，不调用宿主方法、不执行SQL或缓存。
 func NewCacheSQLBindings(parameters []CacheSQLParameter) (*CacheSQLBindings, error) {
 	if len(parameters) > MaxCacheArgs {
 		return nil, ErrCacheIdentityCapacity
 	}
 	for _, parameter := range parameters {
-		if parameter.Kind < CacheSQLBool || parameter.Kind > CacheSQLBytes {
+		if parameter.Kind < CacheSQLBool || parameter.Kind > CacheSQLTimestampMicros {
 			return nil, ErrCacheSQLBindingInvalid
 		}
 	}
@@ -116,7 +118,7 @@ func (b *CacheSQLBindings) Bind(args []any) (*CacheSQLArguments, error) {
 // 参数说明：
 // - parameter：原位置的类型与可空性。
 // - value：尚未分配副本的稳定参数，nil字节切片按SQL NULL处理，非nil空切片仍是空字节值。
-// 返回：bool、int64、uint64、float64、string、字节视图或nil，以及完整JSON大小；不兼容值或超限拒绝。
+// 返回：规范基础值、字节视图、UTC微秒time.Time或nil，以及完整JSON大小；不兼容值或超限拒绝。
 func normalizeCacheSQLValue(parameter CacheSQLParameter, value any) (any, int, error) {
 	if _, callback := value.(driver.Valuer); callback {
 		return nil, 0, ErrCacheSQLBindingType
@@ -172,14 +174,38 @@ func normalizeCacheSQLValue(parameter CacheSQLParameter, value any) (any, int, e
 			}
 			return view, size, nil
 		}
+	case CacheSQLTimestampMicros:
+		if timestamp, ok := value.(time.Time); ok {
+			// 数据库共同精度先作用于实际绑定值，再生成身份，避免同一缓存字段代表不同SQL参数。
+			canonical := timestamp.UTC().Truncate(time.Microsecond)
+			if canonical.Year() < 1000 || canonical.Year() > 9999 {
+				return nil, 0, ErrCacheSQLBindingType
+			}
+			return canonical, len(cacheSQLTimestampText(canonical)) + 2, nil
+		}
 	}
 	return nil, 0, ErrCacheSQLBindingType
+}
+
+// cacheSQLTimestampText 业务作用：以UTC及整组三位小数表达微秒时间，使缓存字符串身份稳定对应同一SQL规范值。
+// 参数说明：
+// - timestamp：已限定年份、移除单调时钟并截断至微秒的UTC时间。
+// 返回：无小数或三位、六位小数的RFC3339字符串，不保留原时区名称或位置对象。
+func cacheSQLTimestampText(timestamp time.Time) string {
+	layout := "2006-01-02T15:04:05Z"
+	if timestamp.Nanosecond() != 0 {
+		layout = "2006-01-02T15:04:05.000000Z"
+		if timestamp.Nanosecond()%int(time.Millisecond) == 0 {
+			layout = "2006-01-02T15:04:05.000Z"
+		}
+	}
+	return timestamp.Format(layout)
 }
 
 // cacheSQLValueIdentity 业务作用：把完整预检后的规范SQL值编码为共享JSON摘要，不从任意业务对象另取缓存身份。
 // 参数说明：
 // - name：本包按prepared位置生成的有界名称，不参与字段摘要。
-// - value：整批预算已通过的六类规范值或nil。
+// - value：整批预算已通过的规范标量、字节、UTC微秒时间或nil。
 // 返回：独立不可变参数；字节值按JSON整数数组编码，与SQL NULL及文本保持区别。
 func cacheSQLValueIdentity(name string, value any) (*CacheArg, error) {
 	switch typed := value.(type) {
@@ -195,6 +221,8 @@ func cacheSQLValueIdentity(name string, value any) (*CacheArg, error) {
 		return CacheFloat64Arg(name, typed)
 	case string:
 		return CacheStringArg(name, typed)
+	case time.Time:
+		return CacheStringArg(name, cacheSQLTimestampText(typed))
 	case []byte:
 		encoded := make([]byte, 0, 2+4*len(typed))
 		encoded = append(encoded, '[')
@@ -212,7 +240,7 @@ func cacheSQLValueIdentity(name string, value any) (*CacheArg, error) {
 
 // Values 业务作用：交付与缓存摘要同源的规范SQL值，业务或驱动改写交付字节不能改变参数组的后续身份。
 // 参数说明: 无。
-// 返回：bool、int64、uint64、float64、string、非nil字节切片或nil组成的独立列表，字节逐项复制；零值参数组拒绝。
+// 返回：基础值、非nil字节切片、UTC微秒time.Time或nil组成的独立列表，字节逐项复制；零值参数组拒绝。
 func (a *CacheSQLArguments) Values() ([]any, error) {
 	if a == nil || a.state == nil {
 		return nil, ErrCacheSQLBindingInvalid

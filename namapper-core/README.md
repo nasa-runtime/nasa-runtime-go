@@ -220,11 +220,18 @@ SQL适配器须先在原来源责任内解除指针与driver.Valuer；本入口�
 | CacheSQLFloat64 | 有限float32或float64及名称类型，交付float64并保留正负零 |
 | CacheSQLText | 合法UTF8字符串及名称类型，交付string |
 | CacheSQLBytes | 最多1024个uint8元素的切片及名称类型，交付独立[]byte |
+| CacheSQLTimestampMicros | time.Time，交付移除单调时钟、转为UTC并向下截断到微秒的time.Time |
 
-有符号、无符号、布尔、文本与浮点声明不相互转换，不接受uintptr、时间、任意对象、数组或嵌套列表。
+有符号、无符号、布尔、文本、浮点与时间声明不相互转换，不接受uintptr、任意对象、数组或嵌套列表。
 Nullable为true时允许SQL NULL；nil字节切片按NULL处理，非nil空字节切片保留为空字节值。
 值的规范类型不表示任意数据库都支持它，实际驱动资格和prepared绑定仍由适配器裁决。
 同一缓存命名空间及SQL的使用者必须保持相同的参数类型合同，不能混用不同驱动绑定语义。
+
+CacheSQLTimestampMicros只接受标准time.Time及其类型别名，不接受具有同一底层结构的自定义类型。
+按UTC规范后的年份必须在1000至9999之间，零值时间拒绝；SQL NULL须用Nullable和nil显式表达。
+实际SQL值与缓存身份都先截断至微秒，同一瞬间的时区表示及同一微秒内的纳秒差异共享身份。
+时间身份使用UTC RFC3339字符串，小数按无、三位或六位表达；文本参数不自动解析成时间。
+该声明适用于数据库微秒精度；更低精度列的舍入、会话时区和SQL转换仍由宿主配置，不能假设任意列具有相同语义。
 
 每个身份仍使用前述共享JSON合同，字节切片编码为整数数组，文本、空数组与null各不相同。
 单参数JSON最多1MiB，完整列表累计最多4MiB，复用同一值仍逐位置计量；

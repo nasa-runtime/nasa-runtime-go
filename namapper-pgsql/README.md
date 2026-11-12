@@ -297,8 +297,10 @@ NewCachedQuery(ctx, query, config)将一个已经绑定的Query与CachedQueryCon
 SQL及解码器必须受信，查询须只读且适合共享结果，不应依赖临时表、连接会话变量、随机值或每次调用的副作用。
 同一命名空间及SQL的全部使用者必须具有相同的结果类型、编码与授权语义；名称前缀不授予业务权限。
 每次调用只接受实际SQL参数，不接收另一组可偏离SQL的缓存身份。
+CacheSQLTimestampMicros可显式绑定time.Time，SQL与缓存摘要共用UTC微秒规范值；原时区、纳秒尾部不参与身份。
+年份、零值与NULL边界遵循核心合同；数据库列精度和会话时区须由宿主与SQL配置保持一致。
 Parameters使用[规范SQL参数合同](../namapper-core/README.md#规范sql参数与共享身份)，
-支持布尔、有符号整数、有限浮点、UTF8文本及有界字节切片。
+支持布尔、有符号整数、有限浮点、UTF8文本、有界字节切片及UTC微秒时间。
 PostgreSQL没有完整uint64参数类型，构造时拒绝CacheSQLUint64声明，不以缓存命中绕过原驱动范围。
 类型、Nullable与字节预算在任何缓存读取或SQL尝试之前完整裁决；普通路径先取得原来源借用，
 事务路径先取得原独占连接槽，再同步解除Valuer与指针，Valuer每次调用只执行一次，命中同样不能跳过转换或声明检查。

@@ -20,6 +20,7 @@ type ClientConfig struct {
 	SlowThresholds *core.MapperSlowThresholds
 	SlowLogPolicy  *core.MapperSlowLogPolicy
 	ErrorLogPolicy *core.MapperErrorLogPolicy
+	AlertPolicy    *core.MapperAlertPolicy
 	WaitLogPolicy  *natx.ConnectionWaitLogPolicy
 	WaitObserver   *natx.ConnectionWaitObserver
 }
@@ -37,6 +38,7 @@ type clientState struct {
 	streams     *core.MapperStreamObserver
 	slowLog     core.MapperSlowLogPolicy
 	errorLog    core.MapperErrorLogPolicy
+	alerts      *core.MapperAlertPolicy
 	waitLog     natx.ConnectionWaitLogPolicy
 	waitMonitor natx.ConnectionWaitMonitor
 }
@@ -44,7 +46,7 @@ type clientState struct {
 // NewClient 业务作用：冻结实际PostgreSQL来源与静态方法目录，禁止读写按名称回退到默认池或同名新代际。
 // 参数说明：
 // - ctx：独立启动context，不得携带事务或独占会话；只用于控制资格及日志元数据。
-// - config：固定Source与目录，可选原目录慢政策或独立阈值但不同时声明；错误政策绑定原目录，等待政策及完整观察域绑定原Source，默认仅停用等待日志，完整统计与SQL耗时分开。
+// - config：固定Source与目录，可选原目录慢政策或独立阈值但不同时声明；错误政策绑定原目录，通知政策须共用完整慢阈值，等待政策及完整观察域绑定原Source，nil通知不创建队列或窗口。
 // 返回：固定来源client；无效对象、不支持的实际驱动或非独立context拒绝，不建立额外连接或安装全局状态。
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if ctx == nil || config.Source == nil || config.Catalog == nil {
@@ -66,6 +68,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if config.ErrorLogPolicy != nil {
 		frozen := *config.ErrorLogPolicy
 		errorLog = &frozen
+	}
+	var alerts *core.MapperAlertPolicy
+	if config.AlertPolicy != nil {
+		frozen := *config.AlertPolicy
+		alerts = &frozen
 	}
 	var waitLog *natx.ConnectionWaitLogPolicy
 	if config.WaitLogPolicy != nil {
@@ -101,6 +108,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	}
 	thresholds, err := slowLog.Thresholds(&catalog)
 	if err != nil {
+		observePreparation(ctx, false)
+		return nil, ErrInvalid
+	}
+	// 通知来源与慢定义先于宿主context回调冻结，同名目录或不同阈值不能借用原输出权限。
+	if alerts != nil && alerts.ValidateThresholds(&catalog, thresholds) != nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
@@ -172,6 +184,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		streams:     streams,
 		slowLog:     *slowLog,
 		errorLog:    *errorLog,
+		alerts:      alerts,
 		waitLog:     *waitLog,
 		waitMonitor: *waitMonitor,
 	}}

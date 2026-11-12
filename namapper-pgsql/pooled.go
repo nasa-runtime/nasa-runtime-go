@@ -71,7 +71,7 @@ func runPooled[T any](ctx context.Context, binding boundCall[T], scope *core.Map
 		category = 2
 		var report core.MapperDatabaseReport
 		var databaseCode string
-		value, report, cause = core.ObserveMapperDatabaseWithReport(sqlCtx, binding.client.database, binding.method, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
+		value, report, cause = observeBoundDatabase(sqlCtx, binding, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
 			result, cause := binding.pooled(databaseCtx, conn, frozen, &category)
 			var rows uint64
 			if cause == nil {

@@ -111,7 +111,7 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 				category = 2
 				var report core.MapperDatabaseReport
 				var databaseCode string
-				value, report, err = core.ObserveMapperDatabaseWithReport(sqlCtx, binding.client.database, binding.method, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
+				value, report, err = observeBoundDatabase(sqlCtx, binding, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
 					var result T
 					// 数据库失败先由本层保留rollback-only，再允许分类访问宿主错误的Is、As或Unwrap。
 					cause := binding.client.source.Run(databaseCtx, func(operationCtx context.Context) error {

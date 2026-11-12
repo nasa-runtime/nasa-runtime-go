@@ -541,7 +541,7 @@ Snapshot按原方法及固定窗口提供Matched、Allowed、Suppressed、Enqueu
 Ignored、Invalid、Exhausted和Saturated；计数饱和不回绕，每窗口自洽，跨窗口及队列非原子快照。
 本策略只尝试有界队列，不执行Notifier、日志、数据库、后台任务或等待，不取得队列关闭权。
 创建策略本身不执行SQL或装配应用配置。[MySQL client](../namapper/README.md#真实终态通知)可通过
-ClientConfig.AlertPolicy显式接入真实执行终点；PostgreSQL client当前不接受此配置。
+ClientConfig.AlertPolicy显式接入真实执行终点；[PostgreSQL client](../namapper-pgsql/README.md#真实终态通知)提供相同入口。
 
 ## 独立逐行执行观察
 

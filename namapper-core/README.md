@@ -233,6 +233,36 @@ I/O 期限；本包不强制终止任意宿主代码。panic 和 Goexit 保持�
 ErrCacheCodecCapacity，声明、零值及空 context 使用 ErrCacheCodecInvalid。这里的结果只表示
 编解码是否成功，不执行查询、读写缓存、失效或加载回退，也不撤销宿主回调的外部副作用。
 
+## 具名缓存协议头与历史读取
+
+`NewVersionedCacheCodec[T](config)`返回同样的强类型CacheCodec，当前写入格式为：
+
+```text
+namapper:codec:v1:<name>:<payload>
+```
+
+Name为当前payload编码名称，Primary提供实际编码和解码；名称须为1至64字节ASCII字母、
+数字、点、横线或下划线。MaxBytes限制头部与payload的完整长度，不能只按payload计量。
+NamedFallbacks最多16项，使用NamedCacheCodec声明历史名称及原codec，禁止重复或使用当前名称。
+构造时固定原编码器与目录，后续公开句柄、配置切片或context回调不能改绑当前操作。
+
+带当前名称的输入只交给Primary，已登记历史名称交给对应历史codec；
+未知名称、未知协议代号或缺失名称分隔符不调用其它解码器，也不能降级为无头格式。
+已登记历史格式仍须完整解码成功，随后Decode才返回needsRewrite=true；
+当前头部的needsRewrite为false，内部payload codec的NeedsRewrite不会另行运行。
+迁移建议由当前外层格式决定，不自动执行Redis写入、刷新TTL或证明数据库提交。
+
+LegacyJSON非nil时提供明确的JSONCacheCodecConfig，按原Go JSON类型映射和字节、深度、节点预算
+读取无头数据，成功后建议回写。LegacyJSON为nil时，无头数据仍交给Primary且不建议回写，
+不能把关闭JSON回退理解为只接受带头数据。带namapper:codec:前缀的未知协议始终拒绝。
+本入口不隐式启用JSON兼容；需要读取原无头JSON时，宿主须显式声明这些预算。
+编码名称长度、历史数量和重复声明有明确限制，不能据此推断其它实现接受相同的全部启动声明。
+
+非法声明使用ErrCacheCodecInvalid，完整编码超限使用ErrCacheCodecCapacity；
+协议头格式及未知协议或名称分别保留ErrCacheEnvelopeInvalid、ErrCacheEnvelopeUnknown，
+解码阶段仍由ErrCacheCodecFailed保留原原因。失败返回零值与false，不将坏值当作缓存未命中，
+不自动加载数据库或尝试任意历史codec。原payload与JSON映射继续受前述codec边界约束。
+
 ## 有界二级缓存合并加载
 
 `MapperL2Cache`由宿主提供并发安全的同步Get、Put、Evict及ClearKey，

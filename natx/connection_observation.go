@@ -26,7 +26,7 @@ func (s *Source) WithObservedConnection(ctx context.Context, purpose ConnectionP
 		return report, ErrInvalidCall
 	}
 	// 资格错误由原SQL作用域门禁之后处理，不能因政策无效让被忽略的嵌套拒绝重新获得提交权。
-	err = source.withConnectionReport(ctx, purpose, &report, preflight, func(ctx context.Context, conn *Connection) error {
+	err = source.withConnectionReport(ctx, purpose, &report, nil, preflight, func(ctx context.Context, conn *Connection) error {
 		if err := observeConnectionAcquireWait(ctx, &source, &frozen, report); err != nil {
 			return err
 		}

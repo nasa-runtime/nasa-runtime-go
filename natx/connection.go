@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
-	"time"
 
 	"nasa/nalog"
 )
@@ -96,18 +95,19 @@ func fromConnection(ctx context.Context) *connectionState {
 // - action：同步组织并等待全部查询的闭包，健康连接完成后返池；不得用SQL留下事务或会话控制状态。
 // 返回：全部实际工作确认时nil；失败不撤销已自动提交的副作用，异常及失败连接保守退役，清理未确认会永久撤销来源准入。
 func (s *Source) WithConnection(ctx context.Context, action func(context.Context, *Connection) error) (err error) {
-	return s.withConnectionReport(ctx, ConnectionPurposeDirect, nil, nil, action)
+	return s.withConnectionReport(ctx, ConnectionPurposeDirect, nil, nil, nil, action)
 }
 
 // withConnectionReport 业务作用：统一原普通借用及可选取池报告，保持真实清理和原来源容量覆盖同步回调与终态日志。
 // 参数说明：
 // - ctx：原取池、执行及关闭总预算，不重新设置期限。
 // - purpose：已知固定用途，不改变事务或会话门禁。
-// - report：可选本次局部报告位置，nil不增加计时；预检拒绝不产生取池尝试。
+// - report：可选本次局部报告位置，nil且无observer时不增加计时；预检拒绝不产生取池尝试。
+// - observer：可选原来源的完整等待单元，nil不增加统计责任。
 // - preflight：可选固定政策资格错误，仅在原SQL作用域门禁之后拒绝，不取得连接或改变原拒绝责任。
 // - action：实际取得连接且清理证据登记后执行的同步正文。
 // 返回：原普通借用结果；报告只描述db.Conn等待，SQL、消费者、后续证据及日志不进入等待时长。
-func (s *Source) withConnectionReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, preflight error, action func(context.Context, *Connection) error) (err error) {
+func (s *Source) withConnectionReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, observer *connectionWaitObserverState, preflight error, action func(context.Context, *Connection) error) (err error) {
 	if s == nil || s.state == nil {
 		return ErrSourceInvalid
 	}
@@ -193,40 +193,19 @@ func (s *Source) withConnectionReport(ctx context.Context, purpose ConnectionPur
 		}
 	}()
 	var cause error
-	var started time.Time
-	if report != nil {
-		*report = ConnectionAcquireReport{
-			Observed: true,
-			Source:   state.identity,
-			Purpose:  purpose,
-			Outcome:  ConnectionAcquireOther,
-		}
-		started = time.Now()
-	}
-	conn, cause = state.db.Conn(ctx)
-	if report != nil {
-		report.Duration = time.Since(started)
-		if cause == nil {
-			report.Outcome = ConnectionAcquireOK
-		}
-	}
+	var contextErr error
+	conn, cause, contextErr = acquireSQLConnection(ctx, state.db, state, purpose, report, observer)
 	if cause != nil {
 		err = cause
-		contextErr := ctx.Err()
+		if report == nil && observer == nil {
+			contextErr = ctx.Err()
+		}
 		if contextErr != nil {
 			category = 2
 		}
-		if report != nil {
-			// 只复用原取消检查的标准哨兵，不为报告访问驱动错误的任意方法或解析正文。
-			switch contextErr {
-			case context.DeadlineExceeded:
-				report.Outcome = ConnectionAcquireTimeout
-			case context.Canceled:
-				report.Outcome = ConnectionAcquireCancelled
-			}
-		}
 		return err
 	}
+
 	cleanup, cause = captureDriverCleanup(conn, state.identity.Driver)
 	if cause != nil {
 		state.poisonDriverCleanup(cause)

@@ -23,7 +23,7 @@ func (s *Source) WithObservedSession(ctx context.Context, purpose ConnectionPurp
 		return report, ErrInvalidCall
 	}
 	// 原作用域门禁先保护已有SQL责任，随后才能在取池前拒绝政策资格。
-	err = source.withSessionReport(ctx, purpose, &report, preflight, func(ctx context.Context, session *Session) error {
+	err = source.withSessionReport(ctx, purpose, &report, nil, preflight, func(ctx context.Context, session *Session) error {
 		if err := observeConnectionAcquireWait(ctx, &source, &frozen, report); err != nil {
 			return err
 		}

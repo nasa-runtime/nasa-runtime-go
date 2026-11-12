@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
-	"time"
 
 	"nasa/nalog"
 )
@@ -118,18 +117,19 @@ func fromSession(ctx context.Context) *sessionState {
 // - action：同步等待全部SQL、发布及派生工作的闭包；只能通过交付Session执行本会话SQL。
 // 返回：闭包、SQL及首次物理关闭均确认时nil；不声明SQL事务提交结果，未确认关闭永久停止来源准入并保留证据。
 func (s *Source) WithSession(ctx context.Context, action func(context.Context, *Session) error) (err error) {
-	return s.withSessionReport(ctx, ConnectionPurposeDirect, nil, nil, action)
+	return s.withSessionReport(ctx, ConnectionPurposeDirect, nil, nil, nil, action)
 }
 
 // withSessionReport 业务作用：固定原来源并复用独占会话的控制与退役顺序，可选记录单次真实取池事实。
 // 参数说明：
 // - ctx：原SQL域传播与总预算。
 // - purpose：固定取池用途，不表示会话容量排队。
-// - report：可选独立报告目标，nil保持旧入口不计时。
+// - report：可选独立报告目标，nil且无observer时保持旧入口不计时。
+// - observer：可选原来源的完整等待单元，nil不增加统计责任。
 // - preflight：显式观察入口冻结的政策资格失败，不能抢在原SQL作用域保护之前处理。
 // - action：原会话准备完成后执行的同步正文。
 // 返回：原会话裁决，任何报告都不提前归还来源、会话额度或物理连接责任。
-func (s *Source) withSessionReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, preflight error, action func(context.Context, *Session) error) (err error) {
+func (s *Source) withSessionReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, observer *connectionWaitObserverState, preflight error, action func(context.Context, *Session) error) (err error) {
 	if s == nil || s.state == nil {
 		return ErrSourceInvalid
 	}
@@ -215,30 +215,7 @@ func (s *Source) withSessionReport(ctx context.Context, purpose ConnectionPurpos
 		}
 	}()
 	var cause error
-	var started time.Time
-	if report != nil {
-		started = time.Now()
-	}
-	conn, cause = state.db.Conn(ctx)
-	if report != nil {
-		// 在任何清理证据、会话动作或取消分类之前固定SDK终点，后续失败不抹去成功取池事实。
-		*report = ConnectionAcquireReport{
-			Observed: true,
-			Source:   state.identity,
-			Purpose:  purpose,
-			Outcome:  ConnectionAcquireOK,
-			Duration: time.Since(started),
-		}
-		if cause != nil {
-			report.Outcome = ConnectionAcquireOther
-			switch ctx.Err() {
-			case context.DeadlineExceeded:
-				report.Outcome = ConnectionAcquireTimeout
-			case context.Canceled:
-				report.Outcome = ConnectionAcquireCancelled
-			}
-		}
-	}
+	conn, cause, _ = acquireSQLConnection(ctx, state.db, state, purpose, report, observer)
 	if cause != nil {
 		err = cause
 		return err

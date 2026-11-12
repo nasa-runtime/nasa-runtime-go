@@ -23,7 +23,7 @@ func (s *Source) RunObserved(ctx context.Context, purpose ConnectionPurpose, pol
 		return report, ErrInvalidCall
 	}
 	// 原SQL作用域门禁先保留拒绝，随后才处理政策资格，防止观察入口绕过原提交保护。
-	err = source.runWithAcquireReport(ctx, purpose, &report, preflight, func(ctx context.Context) error {
+	err = source.runWithAcquireReport(ctx, purpose, &report, nil, preflight, func(ctx context.Context) error {
 		if err := observeConnectionAcquireWait(ctx, &source, &frozen, report); err != nil {
 			return err
 		}

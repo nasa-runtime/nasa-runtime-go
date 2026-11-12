@@ -189,6 +189,54 @@ ConnectionWaitLatencyBounds返回十五个升序有限上界的独立副本，�
 该入口不登记全局指标、自动采集、Prometheus出口、通知或池诊断；
 ConnectionWaitLogPolicy.Snapshot仍只表示超阈值事件许可，不能替代这里的全部获取统计。
 
+## 实际SDK取池的显式完整监测
+
+`NewConnectionWaitMonitor(source, observer, policy)`冻结实际原Source、必须同原来源的
+ConnectionWaitObserver，以及可选的同原来源ConnectionWaitLogPolicy。nil政策只关闭本入口的延迟日志，
+完整统计照常记录；非nil零值或同名新来源的政策、观察域整体拒绝。
+构造不取池、不改全局配置，不取得来源或数据库的关闭权。
+
+```go
+observer, err := natx.NewConnectionWaitObserver(orders)
+if err != nil {
+    return err
+}
+monitor, err := natx.NewConnectionWaitMonitor(orders, observer, waitPolicy)
+if err != nil {
+    return err
+}
+report, err := monitor.Run(ctx, natx.ConnectionPurposeDirect,
+    func(txCtx context.Context) error {
+        return transfer(txCtx)
+    },
+)
+```
+
+monitor.WithConnection、WithSession、Run分别沿原普通借用、独占物理会话和REQUIRED事务合同执行，
+均返回ConnectionAcquireReport与原业务结果。每个入口仍使用原Source容量和SQL作用域门禁，
+不增加内部等待队列。外层事务同源嵌套直接加入原事务，不重复取池、统计或消费日志许可。
+预检、来源、停用、容量或原scope拒绝没有SDK等待样本，不改变原作用域保护和rollback-only。
+
+完整统计仅在真实`db.Conn`之前进入对应用途的Open，SDK返回时固定唯一耗时终点，
+再按原context的标准取消或期限证据分类并发布终态。报告与累计使用同一纳秒值，
+不包含后续清理证据、BEGIN、业务、SQL、消费者、日志、提交或物理退役。
+实际取池错误只区分Timeout、Cancelled及Other，不从错误文本推测Closed或Worker；
+原SDK错误保持，也不增加其Error、Is、As或Unwrap调用。SDK自身的错误方法访问仍属于驱动边界。
+SDK异常展开后记录Cancelled，不重试或提前丢弃正在退出的SDK动作。
+
+SDK成功后，即使清理证据、BEGIN、业务、日志或最终关闭失败，获取终态仍为OK；
+原error独立表达后续结果。可选等待日志只在原作用域及清理责任就绪后输出，
+日志阻塞时完整获取统计已经完成，原Source和连接责任仍在途，业务尚未开始。
+日志panic或Goexit不会把成功获取改写为取消，也不能绕过原回滚、物理退役或首次关闭保护。
+
+监测入口与原Source、observer、policy的公开变量独立，宿主context回调清空或重赋变量不改变原绑定。
+Snapshot返回所绑定observer的五个固定完整快照，包含其它显式共享该observer的调用，
+与日志许可Snapshot各自独立。统计层不取代Source的准入或关闭，宿主仍等待Source真实排干。
+
+旧Source入口只有显式使用监测入口才加入该observer；本入口不自动包装Mapper或迁移器，
+不建立事务连接槽、Prometheus指标源、桥接器、通知或池诊断。Source旧的无报告、无observer入口
+保持没有新增计时和取消读取，原显式报告及日志入口继续沿同一SDK完成边界。
+
 ## 原来源等待日志许可
 
 NewConnectionWaitLogPolicy(source, acquire, transactionSlot)为已经构造的原Source冻结两份完整等待政策。

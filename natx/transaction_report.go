@@ -15,7 +15,7 @@ func (s *Source) RunWithReport(ctx context.Context, purpose ConnectionPurpose, a
 		}
 		return report, ErrInvalidCall
 	}
-	err = s.runWithAcquireReport(ctx, purpose, &report, nil, func(ctx context.Context) error {
+	err = s.runWithAcquireReport(ctx, purpose, &report, nil, nil, func(ctx context.Context) error {
 		return action(ctx, report)
 	})
 	return report, err
@@ -25,11 +25,12 @@ func (s *Source) RunWithReport(ctx context.Context, purpose ConnectionPurpose, a
 // 参数说明：
 // - ctx：原事务传播及总预算。
 // - purpose：显式报告的固定用途，旧入口使用Direct且不计时。
-// - report：外层取池事实目标，nil保持旧入口没有等待计时的行为。
+// - report：外层取池事实目标，nil且无observer时保持旧入口没有等待计时的行为。
+// - observer：可选原来源的完整等待单元，nil不增加统计责任。
 // - preflight：显式观察入口冻结的政策资格失败，在原作用域门禁之后、取池之前处理。
 // - action：事务正文或嵌套正文，不拥有提交权。
 // 返回：原事务结果；资格拒绝先保留原作用域失败，报告只覆盖实际SDK取池而不创建等待队列。
-func (s *Source) runWithAcquireReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, preflight error, action func(context.Context) error) error {
+func (s *Source) runWithAcquireReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, observer *connectionWaitObserverState, preflight error, action func(context.Context) error) error {
 	if s == nil || s.state == nil {
 		return ErrSourceInvalid
 	}
@@ -72,5 +73,5 @@ func (s *Source) runWithAcquireReport(ctx context.Context, purpose ConnectionPur
 	}
 	// 名额覆盖取池、事务、真实驱动清理与通知，不因报告已经完成而提前归还。
 	defer source.release()
-	return runRootWithAcquireReport(ctx, source.db, source, purpose, report, action)
+	return runRootWithAcquireReport(ctx, source.db, source, purpose, report, observer, action)
 }

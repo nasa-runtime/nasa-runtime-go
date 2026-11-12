@@ -26,7 +26,7 @@ func (s *Source) WithConnectionWithReport(ctx context.Context, purpose Connectio
 		}
 		return report, ErrInvalidCall
 	}
-	err = s.withConnectionReport(ctx, purpose, &report, nil, func(ctx context.Context, conn *Connection) error {
+	err = s.withConnectionReport(ctx, purpose, &report, nil, nil, func(ctx context.Context, conn *Connection) error {
 		return action(ctx, conn, report)
 	})
 	return report, err

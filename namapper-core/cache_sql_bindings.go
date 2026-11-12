@@ -26,6 +26,7 @@ const (
 	CacheSQLTimestampMicros
 	CacheSQLJSON
 	CacheSQLCalendarDate
+	CacheSQLClockTimeMicros
 )
 
 type CacheSQLParameter struct {
@@ -57,6 +58,11 @@ type cacheSQLCalendarDate struct {
 	value time.Time
 }
 
+// cacheSQLClockTime保留一天内的钟面时间文本，不把日期或时区隐式送入SQL TIME。
+type cacheSQLClockTime struct {
+	value string
+}
+
 // NewCacheSQLBindings 业务作用：冻结prepared位置的完整参数合同，使SQL规范值与缓存身份只能按同一声明生成。
 // 参数说明：
 // - parameters：最多4096个位置，Kind必须是有效标量、字节、时间、日历日期或JSON类型；JSON不接受Nullable，其余类型可显式允许SQL NULL；空列表合法。
@@ -66,7 +72,7 @@ func NewCacheSQLBindings(parameters []CacheSQLParameter) (*CacheSQLBindings, err
 		return nil, ErrCacheIdentityCapacity
 	}
 	for _, parameter := range parameters {
-		if parameter.Kind < CacheSQLBool || parameter.Kind > CacheSQLCalendarDate {
+		if parameter.Kind < CacheSQLBool || parameter.Kind > CacheSQLClockTimeMicros {
 			return nil, ErrCacheSQLBindingInvalid
 		}
 		// JSON null与SQL NULL的共享摘要相同，但数据库值不同；在声明阶段拒绝混用资格。
@@ -129,7 +135,7 @@ func (b *CacheSQLBindings) Bind(args []any) (*CacheSQLArguments, error) {
 // 参数说明：
 // - parameter：原位置的类型与可空性。
 // - value：尚未分配副本的稳定参数，nil字节切片按SQL NULL处理，非nil空切片仍是空字节值。
-// 返回：规范基础值、字节视图、规范time.Time、受检JSON或日期句柄或nil，以及完整JSON大小；不兼容值或超限拒绝。
+// 返回：规范基础值、字节视图、规范time.Time、JSON、日期或钟面时间句柄或nil，以及完整JSON大小；不兼容值或超限拒绝。
 func normalizeCacheSQLValue(parameter CacheSQLParameter, value any) (any, int, error) {
 	if _, callback := value.(driver.Valuer); callback {
 		return nil, 0, ErrCacheSQLBindingType
@@ -207,6 +213,12 @@ func normalizeCacheSQLValue(parameter CacheSQLParameter, value any) (any, int, e
 			}
 			return cacheSQLCalendarDate{value: time.Date(year, month, day, 0, 0, 0, 0, time.UTC)}, 12, nil
 		}
+	case CacheSQLClockTimeMicros:
+		if timestamp, ok := value.(time.Time); ok {
+			// SQL TIME表示钟面值而非瞬间，忽略日期和偏移，但SQL与摘要必须先采用相同微秒精度。
+			clock := cacheSQLClockTimeText(timestamp.Truncate(time.Microsecond))
+			return cacheSQLClockTime{value: clock}, len(clock) + 2, nil
+		}
 	}
 	return nil, 0, ErrCacheSQLBindingType
 }
@@ -226,10 +238,25 @@ func cacheSQLTimestampText(timestamp time.Time) string {
 	return timestamp.Format(layout)
 }
 
+// cacheSQLClockTimeText 业务作用：把已截断微秒的钟面时间固定为数据库TIME文本及相同缓存身份。
+// 参数说明：
+// - timestamp：时分秒按输入自身日历读取，不进行时区转换；纳秒已按微秒截断。
+// 返回：无小数或三位、六位小数的HH:MM:SS文本，不包含日期或偏移。
+func cacheSQLClockTimeText(timestamp time.Time) string {
+	layout := "15:04:05"
+	if timestamp.Nanosecond() != 0 {
+		layout = "15:04:05.000000"
+		if timestamp.Nanosecond()%int(time.Millisecond) == 0 {
+			layout = "15:04:05.000"
+		}
+	}
+	return timestamp.Format(layout)
+}
+
 // cacheSQLValueIdentity 业务作用：把完整预检后的规范SQL值编码为共享JSON摘要，不从任意业务对象另取缓存身份。
 // 参数说明：
 // - name：本包按prepared位置生成的有界名称，不参与字段摘要。
-// - value：整批预算已通过的规范标量、字节、UTC微秒时间、JSON或日期句柄或nil。
+// - value：整批预算已通过的规范标量、字节、UTC微秒时间、JSON、日期或钟面时间句柄或nil。
 // 返回：独立不可变参数；字节值按JSON整数数组编码，与SQL NULL及文本保持区别。
 func cacheSQLValueIdentity(name string, value any) (*CacheArg, error) {
 	switch typed := value.(type) {
@@ -252,6 +279,8 @@ func cacheSQLValueIdentity(name string, value any) (*CacheArg, error) {
 		return freezeCacheArg(name, state.encoded, state.scalar, state.scalarAvailable, state.valueDepth, state.valueNodes)
 	case cacheSQLCalendarDate:
 		return CacheStringArg(name, typed.value.Format("2006-01-02"))
+	case cacheSQLClockTime:
+		return CacheStringArg(name, typed.value)
 	case []byte:
 		encoded := make([]byte, 0, 2+4*len(typed))
 		encoded = append(encoded, '[')
@@ -269,13 +298,16 @@ func cacheSQLValueIdentity(name string, value any) (*CacheArg, error) {
 
 // Values 业务作用：交付与缓存摘要同源的规范SQL值，业务或驱动改写交付字节不能改变参数组的后续身份。
 // 参数说明: 无。
-// 返回：基础值、非nil字节切片、规范time.Time或nil组成的独立列表，日期交付原日历的UTC零时，JSON交付同源string，字节逐项复制；零值参数组拒绝。
+// 返回：基础值、非nil字节切片、规范time.Time或nil组成的独立列表；日期交付UTC零时，JSON及钟面时间交付同源string，字节逐项复制；零值参数组拒绝。
 func (a *CacheSQLArguments) Values() ([]any, error) {
 	if a == nil || a.state == nil {
 		return nil, ErrCacheSQLBindingInvalid
 	}
 	values := append(make([]any, 0, len(a.state.values)), a.state.values...)
 	for index, value := range values {
+		if clock, ok := value.(cacheSQLClockTime); ok {
+			values[index] = clock.value
+		}
 		if date, ok := value.(cacheSQLCalendarDate); ok {
 			values[index] = date.value
 		}

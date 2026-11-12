@@ -223,6 +223,7 @@ SQL适配器须先在原来源责任内解除指针与driver.Valuer；本入口�
 | CacheSQLTimestampMicros | time.Time，交付移除单调时钟、转为UTC并向下截断到微秒的time.Time |
 | CacheSQLJSON | NewCacheSQLJSONValue产生的值，交付与缓存身份同源的JSON正文string，不接受Nullable |
 | CacheSQLCalendarDate | time.Time的日历年月日，交付该日期的UTC零时time.Time，忽略原时分秒与时区偏移 |
+| CacheSQLClockTimeMicros | time.Time自身的时分秒，交付微秒精度HH:MM:SS文本，忽略日期与时区偏移 |
 
 有符号、无符号、布尔、文本、浮点与时间声明不相互转换，不接受uintptr、任意对象、数组或嵌套列表。
 Nullable为true时允许SQL NULL；nil字节切片按NULL处理，非nil空字节切片保留为空字节值。
@@ -239,6 +240,11 @@ CacheSQLCalendarDate表达SQL DATE的日历值，先读取输入自己的年月�
 因此相同日历日期的不同时间或时区表示共享身份，同一瞬间在不同时区产生不同日历日期时保留不同身份。
 年份限1000至9999，零值时间拒绝，NULL沿Nullable/nil合同；身份字符串固定为YYYY-MM-DD。
 SQL须使用日期类型或明确DATE转换，不能把本声明用于需要保留时间或偏移的时间戳列。
+
+CacheSQLClockTimeMicros表达一天内的SQL TIME钟面值，不转换时区；实际SQL文本及缓存字符串身份都先向下截断至微秒。
+小数使用无、三位或六位表达；零值time.Time代表合法午夜00:00:00，NULL须用Nullable/nil显式表达。
+同一钟面时间的日期或时区不同不改变身份，小时范围始终为00至23，不表达负时长、超过一天的时长或闰秒。
+SQL须使用TIME类型或明确转换；需要日期、瞬间或偏移的查询应选择相应参数类型。
 
 NewCacheSQLJSONValue接收本包已冻结的CacheArg标量、列表或对象，固定原材料，不调用任意JSON、文本或Valuer方法。
 调用方传入返回的CacheSQLJSONValue值；它不实现driver.Valuer，只能由显式CacheSQLJSON声明转换为SQL文本。

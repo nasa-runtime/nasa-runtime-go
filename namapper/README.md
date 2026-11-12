@@ -503,7 +503,7 @@ if err != nil {
 普通query与command在Database中按本条真实执行范围计慢；结果流只在Streams按Active计慢，
 排除同步消费者及其defer，避免下游处理抬高数据库慢计数。失败、取消或异常在真实终态仍可计慢，
 Source/args/consumer预检和普通取池失败均不产生慢尝试。阈值可配合以下日志策略使用；
-当前不提供告警通知或完整SQL观测自动装配。
+可显式绑定下述通知策略；完整应用SQL观测自动装配仍由宿主负责。
 
 ## 慢执行日志
 
@@ -548,6 +548,47 @@ Client.SlowLogs返回独立的Slow、Allowed、Suppressed、PendingSuppressed与
 
 应用配置可用napp的[慢日志配置投影](../napp/README.md#mapper慢日志配置投影)，从同一ConfigSnapshot按全局、
 数据源和原方法逐叶冻结SlowLogPolicy，再显式交给NewClient；本组件不自动加载配置或更换已绑定策略。
+
+## 真实终态通知
+
+ClientConfig.AlertPolicy可显式绑定[原方法通知策略](../namapper-core/README.md#显式有界sql通知策略)。
+nil默认停用，不创建通知队列、窗口或后台任务。非nil必须属于原Catalog，并与本client的
+SlowThresholds或SlowLogPolicy逐方法完整阈值相同；同名新目录、零值政策或不同阈值在准备期整体拒绝。
+准备在访问宿主context前冻结原政策，公开句柄重新赋值不改变已绑定的路由、身份或窗口。
+
+```go
+slowAlert, errorAlert := namapper_core.DefaultMapperAlertRules()
+slowAlert.Enabled, errorAlert.Enabled = true, true
+slowAlert.Route, errorAlert.Route = slowRoute, errorRoute
+alerts, err := namapper_core.NewMapperAlertPolicy(catalog, slowThresholds, identity, slowAlert, errorAlert)
+if err != nil {
+    return err
+}
+client, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:         orders,
+    Catalog:        catalog,
+    SlowThresholds: slowThresholds,
+    AlertPolicy:    alerts,
+})
+```
+
+slowRoute与errorRoute由宿主持有的有界通知运行时提供，identity为显式冻结的部署身份。
+本组件不登记渠道实现或安装进程通知服务。查询、单行、标量及命令共用真实数据库完成报告，
+结果流使用同次报告的Active，排除同步消费者及其defer；取池、逻辑调用和完整流寿命不代替SQL耗时。
+实际驱动、映射及Rows/Stmt关闭退出后，先发布原数据库或流累计，再尝试通知，随后才执行日志。
+通知期间仍保留原Source责任；同步异常展开也读取真实报告，panic原值和Goexit保持原传播。
+异常或取消只有达到慢阈值才允许慢通知，不属于执行错误通知。
+
+已启用并接线的执行错误优先，冷却或队列拒绝后不补发慢通知。只有错误规则停用或未接线，
+慢规则才独立选择；日志开关和冷却不控制通知。参数或来源预检、未取到连接等没有实际尝试，
+不产生Mapper SQL通知。通知失败、满队列、停止或未安装default不改变SQL原结果与失败保护，
+不撤销已确认的rollback-only，也不替代原Rows、Stmt、物理连接及defer排干。
+
+消息只携带固定目录元数据、原时长、固定结果及冻结部署身份；默认无SQL、参数、TraceID或原始错误。
+IncludeSQL必须在通知规则中单独显式开启，只输出有界prepared模板。
+client.Alerts()返回原政策固定窗口快照和是否已配置；显式共享政策的client共享窗口与计数。
+Allowed只表示许可，Enqueued只表示进入原队列，均不代表渠道送达。来源或client没有队列关闭权。
+应用配置解析与渠道生命周期须由宿主显式装配。
 
 ## 执行错误日志
 
@@ -699,7 +740,7 @@ decode，参数转换计 encode，命令结果协议失败计 protocol。关闭�
 
 实际执行错误先保留为原事务 rollback-only，或由普通查询连接停止后续 SQL，再访问宿主错误的 Is、As 或 Unwrap。宿主错误方法仍须
 自行收敛；阻塞、panic 或 Goexit 不会让已发生的失败重新获得提交资格。各方法快照内部自洽，
-逻辑与数据库快照、不同方法之间不提供整体原子视图。当前不提供告警通知或完整SQL观测自动装配；指标出口须显式接线。
+逻辑与数据库快照、不同方法之间不提供整体原子视图。通知可按上述AlertPolicy显式接线；完整应用SQL配置与指标出口须由宿主装配。
 
 日志通过 nalog.For("namapper")。来源、查询与命令绑定 INFO，普通成功 DEBUG，拒绝和容量 WARN，
 驱动、解码和命令结果默认ERROR且可用原错误政策选择WARN或停用；关闭与异常ERROR，协作取消INFO。
@@ -709,7 +750,7 @@ decode，参数转换计 encode，命令结果协议失败计 protocol。关闭�
 context中nalog任务标识继续关联，日志管理器由宿主持有。
 
 当前不提供代码生成、自动创建外层事务、DDL、拥有型游标、共享缓存、
-提交后失效或数据库通知。业务可以按本入口构造明确的 typed DAO，后续能力须按各自合同接入。
+提交后失效或数据库事件订阅。业务可以按本入口构造明确的 typed DAO，后续能力须按各自合同接入。
 
 ## 结构化指标源
 

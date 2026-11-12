@@ -512,6 +512,7 @@ NewMapperAlertPolicy(catalog, thresholds, identity, slow, executionError)冻结�
 原慢阈值、[通知部署身份](../nanotify-core/README.md)和两个具体AlertRoute。
 NewMapperAlertPolicyWithMethods接收MapperAlertMethodConfig完整覆盖表；目录外、重复或超量整体拒绝。
 ValidateCatalog只接受原目录，公开句柄重新赋值或同名新目录不重绑政策。
+ValidateThresholds另外复验同一原目录的全部阈值，避免通知与实际数据库、流及日志的慢定义分离。
 
 DefaultMapperAlertRules返回两路默认停用规则：慢通知warning、60000毫秒冷却，
 执行错误通知error、30000毫秒冷却，均不带SQL、模板预算1024字符。
@@ -539,7 +540,8 @@ Sequence非零后EnqueueOutcome才是实际TrySend结果。入队不代表渠道
 Snapshot按原方法及固定窗口提供Matched、Allowed、Suppressed、Enqueued、Full、Stopping、
 Ignored、Invalid、Exhausted和Saturated；计数饱和不回绕，每窗口自洽，跨窗口及队列非原子快照。
 本策略只尝试有界队列，不执行Notifier、日志、数据库、后台任务或等待，不取得队列关闭权。
-当前为显式入口；创建策略不会自动接入MySQL/PostgreSQL client或应用SQL配置。
+创建策略本身不执行SQL或装配应用配置。[MySQL client](../namapper/README.md#真实终态通知)可通过
+ClientConfig.AlertPolicy显式接入真实执行终点；PostgreSQL client当前不接受此配置。
 
 ## 独立逐行执行观察
 

@@ -185,6 +185,28 @@ func (p *MapperAlertPolicy) ValidateCatalog(catalog *MapperMethodCatalog) error 
 	return nil
 }
 
+// ValidateThresholds 业务作用：在适配器准备期复验通知与数据库、流和日志共用同一原目录的完整慢阈值。
+// 参数说明：
+// - catalog：实际client的原静态目录，不能按名称替代。
+// - thresholds：实际观察域的冻结阈值，nil表示统一1000毫秒。
+// 返回：目录及每方法阈值全部相同时成功，差异整体拒绝，不改变窗口、发送通知或执行日志。
+func (p *MapperAlertPolicy) ValidateThresholds(catalog *MapperMethodCatalog, thresholds *MapperSlowThresholds) error {
+	// 输出与统计的慢定义必须一致，不能让同一次执行在不同出口被解释成不同阈值。
+	if err := p.ValidateCatalog(catalog); err != nil {
+		return err
+	}
+	values, err := mapperSlowValues(catalog, thresholds)
+	if err != nil {
+		return ErrMapperAlertPolicyInvalid
+	}
+	for index, value := range values {
+		if value != p.state.thresholds[index] {
+			return ErrMapperAlertPolicyInvalid
+		}
+	}
+	return nil
+}
+
 // Snapshot 业务作用：读取原方法固定窗口的匹配、许可与实际入队结果，不把许可当作渠道送达。
 // 参数说明: 无。
 // 返回：每窗口内部自洽的独立累计；跨窗口不承诺同一瞬间事务，零值政策拒绝，不包含SQL或路由材料。

@@ -3,6 +3,7 @@
 分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、有界缓存身份、强类型 codec、静态方法目录、逻辑调用观测与固定慢执行及错误日志许可策略。分页保留正 limit、非负 offset 及
 int64 范围；批次借用原切片，不改变事务边界；PostgreSQL 渲染按绑定节点分配序号，MySQL 渲染
 独立问号参数；排序只从已冻结目录选择字段与有限方向。
+固定方法目录还可预留十二类缓存事件计数，交付不含记录、执行及关闭能力的只读快照句柄。
 
 导入 `nasa/namapper-core`，Go 包名 `namapper_core`。本包没有数据库 I/O、连接池、后台任务或全局状态。
 
@@ -343,6 +344,34 @@ MaxBytes为完整输入及最终输出的独立字节上限，候选自身上限
 不得超过MaxCacheCodecDecodeWorkBytes即64MiB。这包含独立解码及可选回写判定副本的预算；
 超过时在任何候选解码前以ErrCacheCodecCompositionCapacity拒绝，空输入不消耗此字节预算。
 这些预算也适用于NewVersionedCacheCodec，不限制宿主单个回调内部的计算、对象图或分配。
+
+## 固定缓存事件统计
+
+NewMapperCacheObserver(catalog)按原静态方法目录一次预留每方法十二个计数，不按namespace、字段、SQL或错误扩张状态。
+Record(method, event)只接受原目录的方法身份；同名新目录、零值与未知枚举拒绝，不创建额外单元。
+空目录合法，最多沿用MaxMapperMethods即1024个固定方法；记录不访问缓存或数据库，不调用宿主代码。
+
+| 事件 | 含义 |
+| --- | --- |
+| MapperCacheEventBypass | 适配器确认绕过缓存 |
+| MapperCacheEventHit | 首次读取命中 |
+| MapperCacheEventHitAfterWait | 取得字段许可后复读命中 |
+| MapperCacheEventMiss | 适配器确认业务查询未命中缓存 |
+| MapperCacheEventLoad | 适配器确认回源加载事实 |
+| MapperCacheEventLoadError | 合并加载路径失败 |
+| MapperCacheEventPut | 缓存写入确认 |
+| MapperCacheEventHashKeyError | 字段身份构造失败 |
+| MapperCacheEventGetError | 后端读取失败 |
+| MapperCacheEventDecodeError | 缓存解码失败 |
+| MapperCacheEventEncodeError | 缓存编码失败 |
+| MapperCacheEventPutError | 缓存写入失败 |
+
+Reader()固定原统计域并只交付Snapshot和目录核验能力；重赋公开observer或目录变量不改变旧读者。
+Snapshot按原目录顺序返回独立MapperCacheEventSnapshot，Count(event)读取固定类别；默认格式化不展开原SQL或目录。
+每方法内部快照自洽，不同方法不是同一时刻的原子快照。累计溢出时保持uint64最大值与Saturated事实，不环绕。
+事件可以共存，一次方法调用可能产生多类事件，不能求和后当作逻辑调用数或数据库尝试数。
+核心统计域只记录显式确认的事件，不根据缓存值、错误正文或loader身份自动推断SQL尝试或提交；
+实际缓存、事务绕过和指标出口的挂接由执行适配器显式完成，不安装全局默认指标或后台导出任务。
 
 ## 有界二级缓存合并加载
 

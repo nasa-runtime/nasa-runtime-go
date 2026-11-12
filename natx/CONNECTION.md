@@ -50,6 +50,30 @@ WithConnection 只接受不携带本包 SQL 标记的 context。已有同源事�
 再拒绝，跨来源返回 ErrSourceMismatch；已有独占会话或普通借用内也不取得第二个连接。保存的旧
 scope context 不会恢复独立资格。
 
+## 真实取池等待报告
+
+Source.WithConnectionWithReport(ctx, purpose, action)提供与WithConnection相同的原来源和清理责任，
+action签名为func(context.Context, *Connection, ConnectionAcquireReport) error。
+purpose只能是ConnectionPurposeMapper、Migration、Probe、Direct四个固定用途；旧WithConnection
+继续使用Direct且不增加等待计时。两入口保留相同的事务、会话、旧作用域和容量拒绝规则。
+
+ConnectionAcquireReport包含Observed、原SourceIdentity描述、Purpose、Outcome及完整Duration。
+来源关闭、容量或SQL作用域拒绝等预检不会调用db.Conn，报告Observed为false；
+Observed为true只说明已实际调用SDK取池入口，不证明服务器执行过SQL或已经建立物理连接。
+Duration从调用db.Conn到它返回的同一结束时刻确定，包括池等待、建连和SDK重试，
+不包含后续清理证据检查、SQL、消费者、回调defer或日志。
+
+成功取得连接记ConnectionAcquireOK；只有原context检查明确给出标准DeadlineExceeded或Canceled时，
+取池失败才分别记Timeout或Cancelled，其它证据保留Other，不解析错误文本推测池关闭或worker失败。
+报告层不增加错误对象方法调用；驱动和database/sql自身的错误检查仍按其原合同执行。
+取得连接成功的报告不会因后续回调、取消或关闭失败改为取池失败，最终业务结果仍由返回error表达。
+
+先登记原连接的真实清理责任并确认驱动清理证据，再进入action交付独立报告副本。
+回调及其defer真正退出前Source仍持有责任，日志堵塞、panic或Goexit不能跳过物理收尾；
+异常保持原传播方式，不正常返回报告。最终返回的报告与回调副本独立，返回时普通借用已退出；
+需要在原来源责任内输出等待日志时，应在回调中使用该报告及原来源政策裁决。
+本入口不自动输出等待日志、建立等待指标或发送超时通知，也不改变池与来源容量。
+
 ## 查询与结果
 
 Connection 只提供 Query(ctx, query, args, consume)，没有 Raw、Close、Begin、Exec、池或提交接口。

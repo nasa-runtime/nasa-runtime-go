@@ -90,6 +90,8 @@ DAO 构造时绑定 `*Source`，在事务内调用其 `Conn`。它要求当前�
 NewConnectionWaitLogPolicy(source, acquire, transactionSlot)为已经构造的原Source冻结两份完整等待政策。
 它只裁决日志许可，不安装政策或自动包裹Source.Run、WithConnection、WithSession，不取得连接，
 不为事务容量拒绝增加排队，不替调用方持有或释放来源在途责任。
+普通借用可用[WithConnectionWithReport](CONNECTION.md#真实取池等待报告)在实际取池后取得固定报告，
+并在仍持有原来源的回调中显式申请许可；报告不把后续SQL或消费者时间算作等待。
 
 DefaultConnectionWaitLogConfig默认停用、阈值250毫秒、WARN、冷却60000毫秒。
 ThresholdMilliseconds只接受1至300000，Level只接受slog.LevelInfo或slog.LevelWarn，

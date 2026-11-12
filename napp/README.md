@@ -1791,3 +1791,18 @@ UserHook可用 `NotificationRoute(id)` 取得原固定队列路由并TrySend，�
 渠道缺失忽略，普通失败、panic及Goexit在原通知worker中隔离，后续消息继续，通知BackgroundTask失败不触发数据库readiness失效。已经记录失败但实际全部退出的通知域允许依赖关闭，保留固定失败日志及原任务或启动结果；不能把失败记录当作仍有执行责任，也不能在真实退出前释放依赖。
 
 `runner.NotificationState()` 返回配置是否存在及原运行时快照；未进入准备时仅有原计划版本，Prepared或Taken不能代替整个Service的Ready，Closed也不能代替Service.ResourcesClosed。SQL与连接告警政策仍须显式编译并绑定这些路由，本装配不创建HTTP通知协议适配器、持久送达或跨副本去重。
+
+
+## 取池超时通知的同代配置计划
+
+`ParseConnectionAcquireAlertPlan` 从一份已求值Resolution投影 `sql.observability.alerts.acquire_timeout` 及数据源覆盖，并结合宿主显式提供的NotificationIdentity、最多64个原SourceConfig生成冻结计划。固定ConfigSnapshot提供同名方法以保留原快照版本。来源名称须唯一、配置有效，且AcquireAlert尚未绑定；计划保留原池与容量，不通过配置名称创建、替换或连接数据库。
+
+五个叶子为enabled、provider_ref、severity、cooldown_ms、purposes。默认停用、可选default路由、error严重度、60000毫秒冷却及仅mapper用途。冷却允许0至86400000，严重度为info、warning、error、critical，用途为mapper、migration、probe、direct中的1至4个唯一值。类型、范围、显式null、未知叶子和停用规则中的非法值均拒绝，不隐式转换字符串、浮点数或布尔值。
+
+继承顺序为全局至 `datasource_overrides`，只覆盖显式叶子，空对象不恢复默认，purposes整组替换。覆盖名称只能来自原显式池目录；方法层不能声明acquire_timeout，即使其内容为空也拒绝。其它已知SQL观测子树只确认对象形状，不把本计划通过解释为慢SQL、执行错误或所有SQL配置已经生效。对象位置不接受空数组；其它实现可能将结构体位置的空数组解释为缺省对象，Go保持对象类型边界。
+
+实际启用规则的provider_ref去重后至多32项，未指定时选择default。停用规则不要求渠道已经声明，但其引用语法仍须合法；启用的命名渠道须在同份notifications中声明且启用。完整通知声明及dispatcher预算同时验证，无启用规则也不会放过非法声明。
+
+`Fields` 仅返回原版本与独立来源规则、用途切片，不暴露池或身份。`Notifications()` 返回本计划实际启用引用对应的原NotificationPlan值句柄，可交给ServiceOptions.Notifications；公开字段或返回句柄重赋不改变原计划，相同版本号本身不表示相同的配置或路由权威。
+
+本入口准备配置与引用，尚未自动把规则注入NewSQLSourceComponent或创建natx来源。部署身份由宿主在调用前明确冻结，当前不会从grafana、telemetry或运行期环境推断。实际SQL来源仍须在准备阶段取得原服务路由并构造SourceConfig.AcquireAlert；本计划不提前取池、不启动投递或取得池与客户端关闭权。

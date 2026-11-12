@@ -400,8 +400,9 @@ CacheSQLTimestampMicros可显式绑定time.Time，SQL与缓存摘要共用UTC微
 年份、零值与NULL边界遵循核心合同；数据库列精度和会话时区须由宿主与SQL配置保持一致。
 CacheSQLJSON可显式绑定NewCacheSQLJSONValue冻结的JSON正文，SQL文本与结构化缓存身份同源；不接受Nullable或nil。
 JSON null与SQL NULL必须分开建模，SQL须明确JSON类型转换，普通文本不会被自动解析。
+CacheSQLCalendarDate保留time.Time自身的日历年月日，以UTC零时绑定SQL DATE；不先转换瞬间时区，也不保留时分秒。
 Parameters使用[规范SQL参数合同](../namapper-core/README.md#规范sql参数与共享身份)，
-支持布尔、有符号整数、完整无符号整数、有限浮点、UTF8文本、有界字节切片、UTC微秒时间及受检JSON值。
+支持布尔、有符号整数、完整无符号整数、有限浮点、UTF8文本、有界字节切片、UTC微秒时间、日历日期及受检JSON值。
 类型、Nullable与字节预算在任何缓存读取或SQL尝试之前完整裁决；普通路径先取得原来源借用，
 事务路径先取得原独占连接槽，再同步解除Valuer与指针，Valuer每次调用只执行一次，命中同样不能跳过转换或声明检查。
 规范prepared值与最终SQL字段来自同一不可变参数组，字节逐项复制，不从可变业务对象重复生成摘要。

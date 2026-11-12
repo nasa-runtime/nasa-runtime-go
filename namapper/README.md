@@ -639,6 +639,21 @@ Client.ErrorLogs返回原目录乘16固定分类的Errors、Allowed、Suppressed
 应用可用napp的[执行错误日志配置投影](../napp/README.md#mapper执行错误日志配置投影)，
 从原快照逐叶冻结全局、数据源和原方法设置，再显式提供ErrorLogPolicy。
 
+## 事务连接独占槽
+
+mandatory查询和写命令、同源事务中的auto查询及结果流，在参数与来源门禁通过后，
+通过原ConnectionWaitMonitor.WithTransactionConnection取得[natx事务独占槽](../natx/README.md#原事务连接的独占执行范围)。
+同一原事务只有一个受管连接槽，与client和观察域是否共享无关；同来源的不同client也不能同时取得它。
+已占用立即拒绝并保留ErrTxConnectionBusy，查询、流及命令仍通过原方法错误类型暴露该原因，
+不阻塞等待当前参与者释放，也不回退到普通池。
+
+槽获取先于数据库尝试观察，竞争拒绝只结束本次逻辑调用，不产生额外数据库或流执行记录。
+实际SQL、解码、消费者、Rows/Stmt关闭、原defer及数据库日志完成后才归还槽；
+异常展开保留原panic或Goexit及真实清理责任，Source仍等待原调用终态。
+流消费者或解码器重入同事务SQL会被拒绝，忽略拒绝也不能恢复外层提交资格。
+普通池路径保持原连接容量与生命周期，不取得事务槽；宿主直接使用原DBTX的访问仍须遵守其独立约定，
+不要与受管Mapper范围在同一事务中并发混用。
+
 ## 取池等待日志
 
 ClientConfig.WaitLogPolicy可显式提供natx.NewConnectionWaitLogPolicy为原Source建立的政策，
@@ -648,7 +663,8 @@ ClientConfig.WaitLogPolicy可显式提供natx.NewConnectionWaitLogPolicy为原So
 
 auto无事务和never的普通查询、One、Optional、Scalar及结果流，通过原Source.WithObservedConnection
 固定声明ConnectionPurposeMapper。成功取得连接后先在原来源责任内裁决等待事件，再执行SQL；
-既有同源事务直接使用原事务，不再取池或消耗本等待窗口，mandatory命令的外层事务取池也不由本入口计量。
+既有同源事务使用原事务独占槽，不再取池或消耗取池等待窗口，mandatory命令的外层事务取池也不由本入口计量。
+事务槽使用独立的ConnectionWaitTransactionSlot、ConnectionPurposeDirect窗口，只有实际成功获取且超过阈值才产生等待日志。
 等待事件通过natx日志目标输出，其级别、原报告纳秒、固定用途、任务及抑制语义见
 [显式等待日志](../natx/CONNECTION.md#显式等待日志)，宿主日志过滤须允许natx目标。
 
@@ -658,7 +674,7 @@ auto无事务和never的普通查询、One、Optional、Scalar及结果流，通
 Client.WaitLogs返回原政策两个固定类别的Delayed、Allowed、Suppressed、PendingSuppressed与Saturated独立快照，
 包含使用同一显式政策的其它调用，不是完整等待指标或日志写入成功证明。
 同代配置可由[napp等待配置计划](../napp/README.md#原来源目录的连接等待日志配置)按原Source目录投影，
-再显式传入WaitLogPolicy。本入口不装配事务连接槽等待、取池指标出口或超时通知。
+再显式传入WaitLogPolicy。政策不自动安装指标出口或超时通知。
 
 ## 完整取池等待统计
 
@@ -687,11 +703,12 @@ waits, err := client.ConnectionWaits()
 SDK返回即固定唯一耗时终点并分类发布，随后才进行清理证据、SQL或等待日志。
 取池成功不因后续SQL、解码、消费或关闭失败改写；真实池超时计Timeout，标准取消计Cancelled，
 其它获取失败计Other，不从错误文本推断Closed或Worker。
-参数、context、容量或原SQL作用域拒绝没有获取样本，也不产生数据库尝试。
+参数、context、容量或不符合SQL作用域资格的预检拒绝没有获取样本，也不产生数据库尝试。
 
 ConnectionWaits返回五个独立固定快照，含Open、六类完成量、success/failure/cancelled三类完整纳秒及非累积桶。
-本client仅实际普通池获取产生Mapper用途样本；同源事务直接复用原连接，
-外层Source.Run的取池由其调用方负责，不计入client默认观察域。
+本client的实际普通池获取产生Mapper用途样本；同源事务的实际独占槽尝试写入第五个Direct单元，
+成功为OK、忙槽为Other，计时终点在进入SQL或等待日志之前，不包含连接持有、消费者或诊断。
+外层Source.Run的取池由其调用方负责，不计入client默认观察域，槽获取也不伪造取池样本。
 显式共享同一observer的其它client或监测入口会共同累计，默认client各自独立；
 日志政策共享与完整统计共享分别显式指定，不因共享其中一项而暗中共享另一项。
 
@@ -711,7 +728,7 @@ if err != nil {
 该入口只绑定本client实际使用的原观察域，config.Observers必须为空，不能从外部重绑来源。
 Reader持续读取原计数，client或Source公开变量重赋不改绑已构造Reader，不取得Source关闭权。
 多来源整批目录仍可将显式共享的WaitObserver交给[natx固定等待指标Reader](../natx/README.md#固定等待指标reader)。
-随后由宿主接Collector或HTTP入口；本接口不自动导出等待系列、不创建队列或事务连接槽，不取代Source生命周期。
+随后由宿主接Collector或HTTP入口；Reader不自动导出等待系列、不创建队列或控制连接槽，不取代Source生命周期。
 
 ## 观测
 

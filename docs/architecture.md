@@ -47,7 +47,7 @@ Saga client 冻结 Start 身份与原始 Payload，保留累计 Unknown，只有
 
 FileConfigDriver 通过固定文件观察和合并票据串行触发 FileConfigReloader，应用 Gate 开放后才安装候选。来源观察、期望视图、各目标实际应用和重扫确认分别记录；关闭先等驱动与观察器结束，再排干 reloader 中保留的对象。
 
-各 owner 提供自己的 Snapshot、Stats 或错误分类，没有统一 Prometheus/OTLP exporter。健康必须组合准入与关键资源事实；TCP 可连接、一个 Ping 成功或计数为零都不能单独证明全部业务就绪。
+各 owner 提供自己的 Snapshot、Stats 或错误分类。宿主可将明确支持的固定域读者接入 nametrics-core，再通过 nametrics-http 挂载有界 Prometheus 端点；Mapper 也提供直接文本导出及独立缓存指标源。出口和路由由宿主显式接线，当前未提供 OTLP exporter。健康必须组合准入与关键资源事实；TCP 可连接、一个 Ping 成功或计数为零都不能单独证明全部业务就绪。
 
 ## 失败与关闭
 

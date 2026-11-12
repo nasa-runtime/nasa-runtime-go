@@ -31,7 +31,7 @@ Saga Start preserves frozen identity and raw Payload. Unknown remains until a ma
 
 ## Configuration and operations
 
-Go uses constructor arguments and host wiring, without the Rust unified YAML, discovery or secret-rotation catalogs. Names do not establish feature or wire equivalence. Owners expose separate snapshots, counters and error classes, without a unified Prometheus/OTLP exporter.
+Go uses constructor arguments and host wiring, without the Rust unified YAML, discovery or secret-rotation catalogs. Names do not establish feature or wire equivalence. Owners expose separate snapshots, counters and error classes. The host can connect supported fixed-domain readers to nametrics-core and mount a bounded Prometheus endpoint through nametrics-http; Mapper also provides direct text export and an independent cache metric source. Exporters and routes require explicit host wiring. OTLP export is not provided.
 
 Readiness combines admission and critical-resource evidence. Shutdown deadlines bound observation, not responsibility. Pending dependencies remain open until drain succeeds. Recovery must use persistent facts and original identity; changing identity or deleting a ledger does not resolve uncertainty.
 

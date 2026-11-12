@@ -564,7 +564,8 @@ ConnectionWaits返回五个独立固定快照，含Open、六类完成量、succ
 Source与逻辑调用仍持有实际责任，SQL与流Active保持各自的边界。
 完整等待统计不受日志启用、阈值或冷却影响，WaitLogs继续只表示延迟事件许可。
 固定桶、饱和及统计边界见[natx完整等待观察](../natx/README.md#固定原来源完整等待观察)。
-本接口不自动导出Prometheus等待系列、不创建队列或事务连接槽，不取代Source生命周期。
+需要指标出口时，将显式共享的WaitObserver交给[natx固定等待指标Reader](../natx/README.md#固定等待指标reader)，
+再接Collector或HTTP入口。本接口不自动导出等待系列、不创建队列或事务连接槽，不取代Source生命周期。
 
 ## 观测与日志
 

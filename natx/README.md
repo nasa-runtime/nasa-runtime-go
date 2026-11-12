@@ -237,6 +237,65 @@ Snapshot返回所绑定observer的五个固定完整快照，包含其它显式�
 不建立事务连接槽、Prometheus指标源、桥接器、通知或池诊断。Source旧的无报告、无observer入口
 保持没有新增计时和取消读取，原显式报告及日志入口继续沿同一SDK完成边界。
 
+## 固定等待指标Reader
+
+`NewConnectionWaitMetricsSource(config)`实现`nametrics-core.Reader`，直接提供固定Catalog与中立Snapshot，
+可交给Collector、已有HTTP指标入口或Snapshot.Prometheus显式输出。构造不读取统计或数据库，
+没有内部采集循环，不取得观察域、来源或池的关闭权。
+
+```go
+config := natx.DefaultConnectionWaitMetricsConfig()
+config.Observers = []*natx.ConnectionWaitObserver{
+    waitObserver,
+}
+reader, err := natx.NewConnectionWaitMetricsSource(config)
+if err != nil {
+    return err
+}
+collectorConfig := nametrics_core.DefaultCollectorConfig()
+collectorConfig.Readers = []nametrics_core.Reader{
+    reader,
+}
+collector, err := nametrics_core.NewCollector(collectorConfig)
+if err != nil {
+    return err
+}
+```
+
+Observers最多64项，空目录得到空Catalog；只接受已经绑定实际原Source的非零观察域。
+当前支持原生MySQL及pq/pgx，driver标签分别为mysql、postgresql，SQLite和其它驱动拒绝。
+构造时固定观察域与来源身份，后续重赋公开变量不改绑；新来源或目录变更需要新建Reader。
+这里只采集显式Observer已记录的路径，不推导Source未接入的其它获取、SQL或池状态。
+
+| 指标 | 类型 | 固定标签 |
+| --- | --- | --- |
+| natx_connection_acquires_total | counter | datasource、driver、purpose、outcome |
+| natx_connection_acquire_duration_seconds | histogram | datasource、driver、purpose、status |
+| natx_connection_acquire_in_flight | gauge | datasource、driver、purpose |
+| natx_transaction_slot_waits_total | counter | datasource、driver、outcome |
+| natx_transaction_slot_wait_duration_seconds | histogram | datasource、driver、status |
+| natx_transaction_slot_wait_in_flight | gauge | datasource、driver |
+
+purpose只有四种固定用途，outcome只有六类获取结果，status只有success、failure、cancelled。
+不按SQL、错误、任务或请求创建标签。事务槽族仅投影显式事务槽观察值，不实现或伪造连接槽。
+当前Reader不包含拒绝、池连接数或通知系列，也不增加未知来源回退槽。
+
+固定标签不包含进程代际，同driver与datasource重复的条目整体拒绝，包括同一观察域重复、
+同一Source的独立观察域以及同名重建来源；不同原责任不能在出口暗中合并。
+需要多个client共同计量时，显式共享同一原Observer，并在目录中只登记一次。
+MySQL和PostgreSQL Mapper可通过ClientConfig.WaitObserver交入该Observer。
+
+每个来源固定50个结构化样本和305条展开序列，包含全部零值、六类结果、
+三个状态直方图的十五个有限桶、无限桶、sum/count及gauge。
+CatalogLimits与DomainLimits在构造时审计完整目录和每族全部标签组合，
+Snapshot(ctx, limits)另审计整批标签字节；预算不足或取消不截断或交付部分结果。
+目录和快照均保留原中立身份，可与其它无冲突指标族组合。
+
+counter与桶计数保持uint64，Prometheus文本不经浮点中转。gauge超过2^53时返回
+ErrConnectionWaitMetricsPrecision，不静默舍入在途数；histogram的sum转换为float64秒，
+原精确纳秒仍由Observer.Snapshot保留。桶为非累积存储，由中立文本出口求前缀和，饱和证据继续保留。
+每个等待单元自洽，跨单元及来源不承诺同时；公开Catalog、描述符及Snapshot副本修改不影响Reader。
+
 ## 原来源等待日志许可
 
 NewConnectionWaitLogPolicy(source, acquire, transactionSlot)为已经构造的原Source冻结两份完整等待政策。

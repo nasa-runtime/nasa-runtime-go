@@ -595,6 +595,26 @@ Client.ErrorLogs返回原目录乘16固定分类的Errors、Allowed、Suppressed
 应用可用napp的[执行错误日志配置投影](../napp/README.md#mapper执行错误日志配置投影)，
 从原快照逐叶冻结全局、数据源和原方法设置，再显式提供ErrorLogPolicy。
 
+## 取池等待日志
+
+ClientConfig.WaitLogPolicy可显式提供natx.NewConnectionWaitLogPolicy为原Source建立的政策，
+与绑定原Catalog的慢执行、错误政策分开验证。nil使用独立的默认停用政策：250毫秒、WARN、60000毫秒冷却。
+同名新Source或非nil零值政策返回ErrInvalid；原Source与政策在宿主context回调前捕获，
+公开句柄重赋不改变已绑定client。显式共享同一政策才共享来源窗口及许可累计，默认client各自独立。
+
+auto无事务和never的普通查询、One、Optional、Scalar及结果流，通过原Source.WithObservedConnection
+固定声明ConnectionPurposeMapper。成功取得连接后先在原来源责任内裁决等待事件，再执行SQL；
+既有同源事务直接使用原事务，不再取池或消耗本等待窗口，mandatory命令的外层事务取池也不由本入口计量。
+等待事件通过natx日志目标输出，其级别、原报告纳秒、固定用途、任务及抑制语义见
+[显式等待日志](../natx/CONNECTION.md#显式等待日志)，宿主日志过滤须允许natx目标。
+
+等待日志阻塞时，Calls与Source仍在途，Database与Streams尚未开始；
+池等待及等待日志都不进入SQL Duration、流Active或慢执行计数。
+原预算取消、来源或容量拒绝不产生数据库尝试；等待日志异常仍由原Source收尾，原异常保持传播。
+Client.WaitLogs返回原政策两个固定类别的Delayed、Allowed、Suppressed、PendingSuppressed与Saturated独立快照，
+包含使用同一显式政策的其它调用，不是完整等待指标或日志写入成功证明。
+本入口不装配事务连接槽等待、全量取池指标、等待配置或超时通知。
+
 ## 观测
 
 Client.Calls 返回静态目录的逻辑调用快照。通过原来源和参数数量校验后选择 Database 逻辑路径，

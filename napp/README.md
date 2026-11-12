@@ -911,6 +911,46 @@ component, err := napp.NewMetricsHTTPComponent(options)
 准备与恢复INFO，结构、身份冲突及期限WARN，读取与异常ERROR，正常取消INFO；
 固定故障门禁分别限频，日志只记录操作和配置期望版本，不输出身份值、路径、遥测正文或来源错误。
 
+## 通知复用完整观测身份
+
+`ParseNotificationIdentityFromMetrics(ctx, resolution, defaults)`与
+`ConfigSnapshot.NotificationIdentityFromMetrics(ctx, defaults)`沿上述完整身份规则，从同一份原配置读取身份、
+两个确切telemetry别名及宿主显式缺省，交付[有界通知身份](../nanotify-core/README.md#冻结部署身份)。
+字段映射如下，指标和通知保持相同部署归属：
+
+| 已冻结的指标标签 | 通知字段 |
+| --- | --- |
+| service_name | Service |
+| service_instance_id | Instance |
+| deployment_environment | Environment |
+| cluster | Cluster |
+
+Environment和Cluster在这条完整身份路径下均有值。region、zone、service_version仍参与完整观测身份校验，
+不附加到通知。指标字段的ASCII与字节预算已不大于通知字符预算，合法字段原值保留。
+同根或宿主telemetry归属冲突返回核心ErrConflict，身份缺失、类型非法、取消或异常不交付部分值。
+返回值独立，公开配置、指标身份或字段副本改变不重写后续事件归属；请求任务标识只关联诊断日志。
+
+`ParseSQLNotificationPlanWithMetricsIdentity`及`ConfigSnapshot.SQLNotificationPlanWithMetricsIdentity`
+在同一入口捕获原配置、版本、池目录、方法目录及显式缺省，再依次冻结完整身份与三类SQL通知规则。
+宿主可直接使用返回计划的Notifications、AcquireAlerts、Thresholds和BindMapperAlerts，
+不需要分开读取身份与规则；原显式NotificationIdentity参数入口仍可使用。
+
+```go
+defaults := nametrics_core.IdentityDefaults{
+    Application: "billing",
+    LocalInstance: "local-billing",
+}
+plan, err := snapshot.SQLNotificationPlanWithMetricsIdentity(startupCtx, sources, catalog, defaults)
+if err != nil {
+    return err
+}
+```
+
+这些入口显式要求完整指标身份，不判断出口enabled，不生成PID、主机名、环境变量或请求任务标识缺省。
+没有完整观测身份时，宿主可使用nanotify_core.NewNotificationIdentity明确提供部署归属；
+本入口不包含应用启动身份自动生成、通知服务安装、SQL连接或渠道任务。
+准备与恢复INFO，身份冲突或非法及期限WARN，正常取消INFO，读取及异常ERROR；固定门禁限频，日志不输出身份值。
+
 ## 同代材料的指标Bearer验证
 
 ConfigSnapshot.MetricsAccessToken 从本配置已经绑定的同代材料构造固定HTTP验证资格：
@@ -1873,7 +1913,7 @@ ClientConfig.AlertPolicy，并配合同计划Thresholds(catalog)。全部Mapper�
 
 `Fields` 仅返回原版本与独立来源规则、用途切片，不暴露池或身份。`Notifications()` 返回本计划实际启用引用对应的原NotificationPlan值句柄，可交给ServiceOptions.Notifications；公开字段或返回句柄重赋不改变原计划，相同版本号本身不表示相同的配置或路由权威。
 
-本入口只准备配置与引用；SQLSourceOptions.AcquireAlertPlan可把原计划显式接入下述SQL来源准备。部署身份由宿主在调用前明确冻结，当前不会从grafana、telemetry或运行期环境推断。计划本身不提前取池、不启动投递或取得池与客户端关闭权。
+本入口只准备配置与引用；SQLSourceOptions.AcquireAlertPlan可把原计划显式接入下述SQL来源准备。原入口的部署身份由宿主明确冻结，也可通过上述完整观测身份复用入口取得；统一SQL计划另提供WithMetricsIdentity入口使身份与规则同次冻结。计划不读取运行期环境，不提前取池、不启动投递或取得池与客户端关闭权。
 
 
 ## SQL来源的同代取池通知绑定

@@ -406,6 +406,12 @@ GetError与PutError描述对应阶段失败，可能包括原预算失效，不�
 快照中每个方法内部自洽，不同方法不是同一时刻的原子快照；固定事件详情见[核心统计合同](../namapper-core/README.md#固定缓存事件统计)。
 
 
+Client.CacheMetrics(limits)直接固定该client实际使用的缓存读者，构造独立MapperCacheMetricsSource。
+每个方法需要十三条系列，容量不足整体拒绝，构造和采集不执行SQL或缓存操作。
+该入口与原Client.Metrics的逻辑、数据库和流指标域独立，不扩张原入口的族或系列预算。
+返回源可显式调用Snapshot、Prometheus或Neutral；原Source关闭和公开client重赋不改绑已有源。
+中立目录、固定标签域、采集标签字节及文本正文各自执行独立预算，不安装全局出口或HTTP服务。
+
 ## 写命令与影响量
 
 NewCommand 接收 CommandConfig，冻结 Method、Nodes 与正 MaxAffectedRows。目录的 Driver、Datasource、

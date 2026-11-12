@@ -85,6 +85,44 @@ DAO 构造时绑定 `*Source`，在事务内调用其 `Conn`。它要求当前�
 
 `ValidateSourceConfig(config)`只校验基本名称、非nil池、正事务容量及各0至1024的独占会话/普通连接容量，不探测连接或声明远端能力。NewSource额外核对开启独立连接时的实际驱动；Session.Transaction可在原物理连接上保持会话锁并原子写入，保留明确回滚、提交拒绝和未知结果证据。会话作用域及关闭边界见[独占会话说明](SESSION.md)。使用统一应用生命周期时，可通过[napp命名SQL组件](../napp/README.md)连接事务准备、撤权、排干与可选独占池关闭；直接Source继续保持宿主池所有权。
 
+## 外层事务真实取池报告
+
+`Source.RunWithReport(ctx, purpose, action)`保留Run的REQUIRED、原来源、容量和事务裁决，
+并返回`ConnectionAcquireReport`。成功BEGIN后，action收到原事务context与报告的独立值。
+四个固定purpose沿用Mapper、Migration、Probe、Direct；用途必须显式声明，不从SQL或任务标识推断。
+
+```go
+report, err := orders.RunWithReport(ctx, natx.ConnectionPurposeDirect,
+    func(txCtx context.Context, acquired natx.ConnectionAcquireReport) error {
+        conn, err := orders.Conn(txCtx)
+        if err != nil {
+            return err
+        }
+        _, err = conn.ExecContext(txCtx,
+            "UPDATE accounts SET balance = balance - ? WHERE id = ?", amount, accountID)
+        return err
+    },
+)
+```
+
+只有真正进入外层`db.Conn`时Observed才为true，Duration止于同一次SDK返回，不含后续驱动清理证据、
+BEGIN、SQL、消费者、业务defer、COMMIT、ROLLBACK、通知或日志。取池成功Outcome为OK，
+后续BEGIN、业务或提交失败不将其改写成获取失败；事务结果继续由独立error及RunError.CommitOutcome表达。
+报告Source只作原来源描述，不是授权凭据。
+
+同源嵌套加入原事务，不取池、不重复计费，回调和返回报告均为零值。来源、容量或作用域预检拒绝也为零值；
+这不是等待时长为零的实际获取。跨源、普通连接或会话中的拒绝仍保护原SQL域，
+忽略无效用途等嵌套失败不能使外层恢复提交资格。事务容量达到上限立即拒绝，不增加内部排队。
+
+实际取池失败仅按原context的标准DeadlineExceeded或Canceled区分Timeout、Cancelled，其余为Other，
+不解析驱动错误文本，也不声称完整识别Closed或Worker。返回保留原SDK错误；
+SDK自身可能调用错误的Is或Unwrap，报告层不增加对原错误的方法访问。
+
+原Source在宿主context回调前固定。报告完成后，来源容量继续覆盖业务、真实事务收尾和提交后通知，
+调用者取消Close等待不会提前释放责任。回调报告被修改不影响返回报告；
+panic或Goexit沿原事务回滚及清理路径传播，不正常交付返回报告。旧Run不增加取池计时，
+本接口不自动输出等待事件或装配事务连接槽观测。
+
 ## 原来源等待日志许可
 
 NewConnectionWaitLogPolicy(source, acquire, transactionSlot)为已经构造的原Source冻结两份完整等待政策。

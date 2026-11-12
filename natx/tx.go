@@ -10,6 +10,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"sync"
+	"time"
 )
 
 // DBTX 使 DAO 显式选择事务连接或池；返回的 Rows 和 Stmt 由调用方在作用域内关闭。
@@ -104,7 +105,43 @@ func Run(ctx context.Context, fn func(context.Context) error) error {
 //
 // 返回: 确认提交时为 nil；其余结果保留分类，物理事务结束后才归还连接。
 func runRoot(ctx context.Context, db *sql.DB, source *sourceState, fn func(context.Context) error) (runErr error) {
+	return runRootWithAcquireReport(ctx, db, source, ConnectionPurposeDirect, nil, fn)
+}
+
+// runRootWithAcquireReport 业务作用：沿原物理事务裁决与清理顺序，可选冻结单次SDK取池事实，不重复计量后续阶段。
+// 参数说明：
+// - ctx：本次取池、BEGIN及整个事务的原预算。
+// - db：已经冻结的原连接池。
+// - source：已经取得容量的原来源，默认事务入口为nil且不生成报告。
+// - purpose：显式取池用途，调用方已经完成范围验证。
+// - report：可选独立报告目标，nil不增加计时或取消读取。
+// - fn：BEGIN之后执行的原事务正文。
+// 返回：保持原业务、提交及清理结果；报告成功只表示原db.Conn成功，不改写后续事务事实。
+func runRootWithAcquireReport(ctx context.Context, db *sql.DB, source *sourceState, purpose ConnectionPurpose, report *ConnectionAcquireReport, fn func(context.Context) error) (runErr error) {
+	var started time.Time
+	if report != nil {
+		started = time.Now()
+	}
 	conn, err := db.Conn(ctx)
+	if report != nil {
+		// 先固定SDK调用终点，再分类取消；BEGIN、清理证据及任何宿主动作均不进入取池时长。
+		*report = ConnectionAcquireReport{
+			Observed: true,
+			Source:   source.identity,
+			Purpose:  purpose,
+			Outcome:  ConnectionAcquireOK,
+			Duration: time.Since(started),
+		}
+		if err != nil {
+			report.Outcome = ConnectionAcquireOther
+			switch ctx.Err() {
+			case context.DeadlineExceeded:
+				report.Outcome = ConnectionAcquireTimeout
+			case context.Canceled:
+				report.Outcome = ConnectionAcquireCancelled
+			}
+		}
+	}
 	if err != nil {
 		return &RunError{
 			Kind:          InfrastructureFailure,

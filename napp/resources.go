@@ -52,6 +52,8 @@ type resourceValue[T any] struct {
 }
 
 type resourceOwner struct {
+	prepareScope  *Scope
+	prepareClosed atomic.Bool
 	mu            sync.Mutex
 	retired       bool
 	users         sync.WaitGroup
@@ -129,19 +131,22 @@ func (d *directory) scope(component Component, gate *Gate, index int) *Scope {
 		applicationID: d.applicationID,
 		componentID:   uint64(index + 1),
 	}
-	d.mu.Lock()
-	if d.owners == nil {
-		d.owners = make(map[string]*resourceOwner)
-	}
-	d.owners[component.Name] = owner
-	d.mu.Unlock()
-	return &Scope{
+	prepared := &Scope{
 		name:         component.Name,
 		dependencies: dependencies,
 		directory:    d,
 		gate:         gate,
 		owner:        owner,
 	}
+	// 原准备对象在发布owner前固定，后续路由绑定能拒绝保留未封口字段的Scope值副本。
+	owner.prepareScope = prepared
+	d.mu.Lock()
+	if d.owners == nil {
+		d.owners = make(map[string]*resourceOwner)
+	}
+	d.owners[component.Name] = owner
+	d.mu.Unlock()
+	return prepared
 }
 
 // Gate 业务作用：使本组件创建的执行器绑定应用共享准入。

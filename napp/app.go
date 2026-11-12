@@ -293,9 +293,13 @@ func (a *Application) startPlan(ctx context.Context) error {
 		a.prepared = i + 1
 		a.mu.Unlock()
 		scope := a.directory.scope(component, a.gate, i)
+		prepareOwner := scope.owner
 		err := a.runPhase(i, stagePrepare, func() error {
-			// 先冻结登记权限再发布阶段完成日志，输出延迟不能延长资源登记窗口。
-			defer scope.freeze()
+			// 原owner先结束准备权限再冻结登记和发布阶段日志，公开Scope重赋也不能重新取得路由绑定资格。
+			defer func() {
+				prepareOwner.prepareClosed.Store(true)
+				scope.freeze()
+			}()
 			if component.Prepare != nil {
 				return component.Prepare(ctx, scope)
 			}

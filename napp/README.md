@@ -1836,8 +1836,30 @@ thresholds, err := plan.Thresholds(catalog)
 
 Fields只交付版本、方法规则及独立来源用途副本，不暴露池、SQL、部署身份或路由绑定权限。
 通知计划必须来自上述同一原计划；仅版本号或字段相等不能替换准备期要求的私有身份。
-当前Mapper规则为配置元数据，具体MapperAlertPolicy及Prepare路由绑定仍由宿主显式处理；
+配置解析本身不接线运行资源；Mapper规则可按下述准备入口绑定具体路由，
 不会因解析成功就自动创建MySQL/PostgreSQL client、渠道worker或取得资源关闭权。
+
+## Mapper通知的原准备路由绑定
+
+`plan.BindMapperAlerts(ctx, scope, catalog)`只接受组件Prepare收到的原Scope对象及计划的原Catalog。
+启用规则从原直接依赖借用NotificationRoutes，验证资源为Service提供的具体实现、
+原应用Gate及原NotificationPlan私有身份均一致，再取得各方法实际启用的队列路由。
+同版本新解析计划、外来应用转授的窄接口或宿主自行实现的同名接口均不授予绑定资格。
+
+准备权限由原owner保留，阶段退出时先结束该权限再冻结Scope登记及发布阶段日志。
+Scope值副本、初始化回调的另一个视图、已封口或已停止应用均拒绝；恢复旧Scope字段不能重开准备权限。
+context回调后、全部规则构造后及诊断和资源借用退出后均复验原权限，输出堵塞期间发生的停止不交付新政策。
+启用绑定的完整构造及终态日志在原通知资源借用内完成，真实日志或defer未退出时仍保留该资源责任。
+
+返回MapperAlertPolicy固定原目录、同计划阈值、部署身份及具体路由，可交给
+[MySQL](../namapper/README.md#真实终态通知)或[PostgreSQL](../namapper-pgsql/README.md#真实终态通知)的
+ClientConfig.AlertPolicy，并配合同计划Thresholds(catalog)。全部Mapper规则停用时仍验证目录和准备权限，
+但不要求通知资源存在，不创建队列或投递任务。停用规则的引用不取得隐藏路由。
+
+绑定不会发送探测消息、调用Notifier、取得SQL连接或创建client，也不查找SQLTransactions或授予SQL来源权限；
+实际client继续执行自己的原来源、真实驱动及方法数据源校验。只有后续真实数据库终态才按绑定政策尝试入队。
+准备期入队消息仍等待Service共享Ready，启动失败按原通知生命周期丢弃；入队、通知成功或失败都不改写SQL结果。
+固定绑定诊断保留任务标识、版本、类别及抑制事实，不输出方法、SQL、渠道声明或部署身份材料。
 
 ## 取池超时通知的同代配置计划
 

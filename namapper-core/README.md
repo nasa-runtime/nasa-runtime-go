@@ -373,6 +373,24 @@ Snapshot按原目录顺序返回独立MapperCacheEventSnapshot，Count(event)读
 核心统计域只记录显式确认的事件，不根据缓存值、错误正文或loader身份自动推断SQL尝试或提交；
 实际缓存、事务绕过和指标出口的挂接由执行适配器显式完成，不安装全局默认指标或后台导出任务。
 
+## 独立缓存结构化指标
+
+NewMapperCacheMetricsSource使用MapperCacheMetricsConfig.Reader固定原只读统计域，Limits沿用MapperMetricsLimits。
+预算在构造时审计整份目录：每方法十二条事件counter与一条饱和gauge，总数为方法数乘以13。
+MaxSeries须为1至1000000，少于整份所需系列时使用ErrMapperMetricsCapacity整体拒绝，不省略零值事件或方法。
+空目录合法，WorstCaseSeries为零；指标族描述仍明确，Snapshot不产生虚构方法样本。
+
+| 指标族 | 类型 | 固定标签 |
+| --- | --- | --- |
+| namapper_cache_events_total | counter，保留原uint64 | method、driver、datasource、operation、event |
+| namapper_cache_events_saturated | gauge，0或1 | method、driver、datasource、operation |
+
+标签只来自原静态目录和十二类事件，不含SQL、namespace、字段、参数、异常正文或运行期新名称。
+Descriptors返回独立描述；Snapshot(ctx)返回独立样本及标签列表，保留原计数与Saturated事实，不将counter转成浮点。
+取消不交付半份样本；原绑定在读取宿主context前固定，重赋公开指标源或读者不改绑当前采集。
+每方法内部快照自洽，跨方法不承诺整体原子；事件可以共存，不等于数据库尝试或方法完成次数。
+该源独立于原逻辑、数据库和流指标源，不修改其族与系列预算，不接管来源、缓存关闭或HTTP服务。
+
 ## 有界二级缓存合并加载
 
 `MapperL2Cache`由宿主提供并发安全的同步Get、Put、Evict及ClearKey，

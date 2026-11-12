@@ -115,7 +115,7 @@ func observeNotificationRuntime(state *notificationRuntimeState, ctx context.Con
 		category, level, reason = 0, slog.LevelWarn, "invalid"
 	case ErrNotificationRuntimePhase:
 		category, level, reason = 1, slog.LevelWarn, "phase"
-	case ErrNotificationRuntimeStopped:
+	case ErrNotificationRuntimeStopped, ErrServiceHookClosed:
 		category, level, reason = 2, slog.LevelWarn, "stopping"
 	case ErrNotificationRuntimeBusy:
 		category, level, reason = 3, slog.LevelWarn, "capacity"

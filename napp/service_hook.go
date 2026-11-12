@@ -32,6 +32,7 @@ type ServiceHook struct {
 	resourceScope *Scope
 	resources     []*serviceResourceCleanup
 	shutdownTasks *shutdownTaskGroup
+	notifications *serviceNotifications
 }
 
 // withServiceHook 业务作用：把可选业务登记窗口固定在所有显式资源Prepare之前，保留统一图审计和失败回收顺序。

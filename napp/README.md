@@ -4,6 +4,8 @@
 
 `FileConfigSource` 为应用固定启动时的文件来源和控制字段，后续候选使用同一环境与读取权限。来源合同改变时要求重启，完整候选交给宿主准备和应用资源。`ConfigStore` 原子发布完整期望视图，业务可以固定同一份配置与目标状态，并通过有界订阅观察最新值。`FileConfigReloader` 处理显式触发的候选准备、目标生效状态和真实回收，保留尚未生效目标的最后成功配置。`FileConfigDriver` 可将固定文件来源的轮询、重扫票据、候选处理和真实停止接成自动循环。
 
+`ServiceOptions.Notifications` 把同代通知队列接入服务启动与停机：业务登记前提供有界生产能力，全部应用屏障通过后才由后台任务投递，真实投递及清理结束后才允许依赖关闭。通知渠道由业务提供，渠道失败独立于数据库就绪状态。
+
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
 ## 应用阶段
@@ -1739,7 +1741,7 @@ Go取消无法强制结束同步代码。适配器忽略取消或defer尚未退�
 
 Go从未Start的Close与已进入Ready后再调用Rust dispatcher.run不是同一生命周期阶段。Go准备期关闭保证零渠道调用并丢弃全部待处理消息，不能用其它运行阶段的已取消停止信号推断已经执行了同等的准备期清理。零排干时Go立即复验绝对上界并请求取消，不等待计时器下一次唤醒才收口。
 
-当前dispatcher由宿主显式创建、启动和关闭，不自动接入Application的UserHook、Prepare、Ready或受管资源目录，不自动编译SQL告警规则，也不改变数据库readiness。借用的Notifier由业务拥有，只有真实Done后才能关闭相关客户端；本组件不提供持久送达或跨副本去重。多个独立队列的无队列标签gauge不能在同一指标出口静默合并。
+独立dispatcher由宿主显式创建、启动和关闭；ServiceRunner可通过ServiceOptions.Notifications装配原通知运行时、UserHook登记、共享就绪屏障和资源目录。两种入口都不自动编译SQL告警规则，也不改变数据库readiness。借用的Notifier由业务拥有，只有真实Done后才能关闭相关客户端；本组件不提供持久送达或跨副本去重。多个独立队列的无队列标签gauge不能在同一指标出口静默合并。
 
 
 通知dispatcher的入口拒绝按非法、运行权已占用、尚未启动、取消、期限和未知上下文六种固定原因独立限频。等待观察另按取消、期限和未知上下文三个固定原因隔离窗口：取消为INFO、期限及声明拒绝为WARN、未知上下文为ERROR，不调用任意错误的Error、Is或Unwrap来猜测分类。生命周期摘要保留原实例当前尚未报告的拒绝与等待抑制总数，真实完成后等待窗口以INFO报告恢复和剩余抑制数；不会因为观察取消重新开放已经占用的运行权。
@@ -1759,4 +1761,33 @@ TakeDispatcher只能在完整Prepare及其生效日志退出后领取一次；�
 
 生命周期同时最多受理1024项登记或阶段调用，超出返回 `ErrNotificationRuntimeBusy`，不累计无界登记等待。Snapshot中的Operations表示仍在原栈执行的登记、封口和领取，Preparing包含封口生效日志，Prepared不单独授予领取权；Closed要求dispatcher真实完成且Operations为零。原panic与Goexit沿调用栈保留，异常封口先停止生产，不展开异常正文。
 
-该运行时提供显式阶段组合，尚未自动安装到Application或ServiceRunner，也不自动解析SQL告警规则。配置、来源依赖、实际就绪屏障、受管任务及客户端关闭顺序由宿主明确连接；不能用TakeDispatcher代替应用已经就绪的事实。
+该运行时提供显式阶段组合；ServiceRunner通过ServiceOptions.Notifications提供下述受管装配，普通Application仍由宿主连接阶段。通知计划不自动解析SQL告警规则；不能用TakeDispatcher代替应用已经就绪的事实。
+
+
+## Service通知生命周期装配
+
+给 `NewServiceRunner` 的 `ServiceOptions.Notifications` 提供原NotificationPlan即可启用同代装配，nil保持未配置状态。构造只冻结声明及依赖图，不创建客户端或队列。进入启动后，内部生产owner先于UserHook准备并持有唯一回收责任；UserHook可以登记渠道及生产通知，回调失败、panic或取消时，原队列仍进入准备期清理，不能发送启动期消息。
+
+```go
+options := napp.ServiceOptions{
+    Notifications: plan,
+    UserHook: func(ctx context.Context, hook *napp.ServiceHook) error {
+        return hook.RegisterNotificationProvider("operations", notifier)
+    },
+}
+runner, err := napp.NewServiceRunner(components, initializers, tasks, options)
+```
+
+plan由同代配置和明确启用规则引用生成，notifier由业务提供并支持并发调用。RegisterNotificationProvider只在当前UserHook窗口有效，使用原启动context，登记及其日志真实退出前保留窗口责任。default仍通过nanotify-core的一次安装入口初始化；未配置、停用、未知、重复或已封口登记不能扩张计划。
+
+UserHook可用 `NotificationRoute(id)` 取得原固定队列路由并TrySend，生产动作只做有界入队。回调实际退出后，内部准备屏障封口通知图，随后才执行显式组件Prepare及初始化。所有Start、初始化与任务工厂成功、共享Gate开放后，原TaskSupervisor才运行通知BackgroundTask并领取一次消费权；它与业务任务共享256项总量。无引用不建立通知队列、指标读者或后台通知任务。
+
+显式组件自动获得内部通知owner的直接依赖，可在Prepare中用 `LookupNotificationRoutes(scope)` 取得Handle[NotificationRoutes]。窄接口仅提供Route，不含登记、停止、领取或关闭权限；在Handle.Use内装配的固定AlertRoute可供后续规则非阻塞生产，停止后所有旧路由永久拒绝新入队。`LookupNotificationMetrics(scope)` 返回同一队列的Handle[nametrics_core.Reader]，可沿BindMetricsReader连接出口，持续采集必须保留原资源借用边界。未配置或无引用时没有通知指标资源。
+
+内部保留组件名 `napp.notifications`、`napp.notifications.prepare` 和任务名 `napp.notifications.dispatcher`；对应组件、全部依赖边和启用时的一项任务均计入原全局容量。调用方输入切片不被依赖注入修改，旧组件描述只能绑定原Gate，不能因同名新应用的失败清理停止仍运行的原实例。
+
+停止先保护共享Gate，再由原组件和任务监督器撤生产资格及请求协作排干。全部渠道、defer、退避、终态日志和窗口责任真实退出前，应用保留依赖，不能关闭业务拥有的渠道客户端。UserHook通过RegisterManagedServiceResource移交的客户端沿原应用顺序回收；未移交的客户端仍由业务在ResourcesClosed确认后释放。停机预算结束可以返回Pending，后续Wait继续观察原责任，不延长原期限或启动替代worker。
+
+渠道缺失忽略，普通失败、panic及Goexit在原通知worker中隔离，后续消息继续，通知BackgroundTask失败不触发数据库readiness失效。已经记录失败但实际全部退出的通知域允许依赖关闭，保留固定失败日志及原任务或启动结果；不能把失败记录当作仍有执行责任，也不能在真实退出前释放依赖。
+
+`runner.NotificationState()` 返回配置是否存在及原运行时快照；未进入准备时仅有原计划版本，Prepared或Taken不能代替整个Service的Ready，Closed也不能代替Service.ResourcesClosed。SQL与连接告警政策仍须显式编译并绑定这些路由，本装配不创建HTTP通知协议适配器、持久送达或跨副本去重。

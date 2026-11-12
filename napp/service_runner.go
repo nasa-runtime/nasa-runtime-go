@@ -20,6 +20,7 @@ var (
 // 启动期限撤销业务资格，但仍保留真实启动回调、任务和日志责任。
 type ServiceOptions struct {
 	UserHook        func(context.Context, *ServiceHook) error // 在显式资源Prepare前登记有限计划及业务资源，使用原启动预算。
+	Notifications   *NotificationPlan                         // 可选同代通知计划；生产能力早于UserHook，投递等待全应用就绪。
 	ShutdownTasks   []GracefulShutdownTask
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration
@@ -47,6 +48,7 @@ type ServiceRunner struct {
 	mu                *sync.Mutex
 	application       *Application
 	supervisor        *TaskSupervisor
+	notifications     *serviceNotifications
 	options           ServiceOptions
 	claimed           bool
 	started           bool
@@ -63,7 +65,7 @@ type ServiceRunner struct {
 // - components：显式组件，沿NewService的1024个输入及16384条依赖边边界。
 // - initializers：最多256个静态初始化项，非空时占用一个组件名额。
 // - tasks：最多256个明确角色的受管任务，正文必须等待自身派生工作。
-// - options：可选业务登记窗口、独立启动预算和首次停止起算的共享停机预算，零值采用默认预算。
+// - options：可选业务登记窗口与同代通知计划、独立启动预算和首次停止起算的共享停机预算，零值采用默认预算。
 // 返回：尚未执行回调的运行器；非法计划拒绝，不监听系统信号或初始化全局日志。
 func NewServiceRunner(components []Component, initializers []Initializer, tasks []ManagedTask, options ServiceOptions) (runner *ServiceRunner, err error) {
 	var owned *TaskSupervisor
@@ -86,6 +88,14 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 	if options.ShutdownTimeout == 0 {
 		options.ShutdownTimeout = 30 * time.Second
 	}
+	if options.Notifications != nil {
+		if options.Notifications.state == nil {
+			return nil, ErrNotificationConfigInvalid
+		}
+		// 原私有计划在任何后续构造观察之前捕获，公开句柄重赋不能替换本代声明。
+		plan := *options.Notifications
+		options.Notifications = &plan
+	}
 	components, shutdownTasks, err := withShutdownTaskRegistration(components, options.ShutdownTasks, options.UserHook != nil)
 	if err != nil {
 		return nil, err
@@ -98,6 +108,11 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 	if hook != nil {
 		hook.shutdownTasks = shutdownTasks
 	}
+	components, tasks, notifications, err := withServiceNotifications(components, tasks, hook, options.Notifications)
+	if err != nil {
+		return nil, err
+	}
+	options.Notifications = nil
 	options.UserHook = nil
 	a, supervisor, err := newServiceWithInitializers(components, initializers, tasks, hook)
 	if err != nil {
@@ -112,13 +127,14 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 		return nil, err
 	}
 	return &ServiceRunner{
-		mu:          new(sync.Mutex),
-		application: a,
-		supervisor:  supervisor,
-		options:     options,
-		startupDone: make(chan struct{}),
-		controlDone: make(chan struct{}),
-		runDone:     make(chan struct{}),
+		mu:            new(sync.Mutex),
+		application:   a,
+		supervisor:    supervisor,
+		notifications: notifications,
+		options:       options,
+		startupDone:   make(chan struct{}),
+		controlDone:   make(chan struct{}),
+		runDone:       make(chan struct{}),
 	}, nil
 }
 

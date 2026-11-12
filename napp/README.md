@@ -1957,6 +1957,40 @@ ClientConfig.AlertPolicy，并配合同计划Thresholds(catalog)。全部Mapper�
 本入口只准备配置与引用；SQLSourceOptions.AcquireAlertPlan可把原计划显式接入下述SQL来源准备。原入口的部署身份由宿主明确冻结，也可通过上述完整观测身份复用入口取得；统一SQL计划另提供WithMetricsIdentity入口使身份与规则同次冻结。计划不读取运行期环境，不提前取池、不启动投递或取得池与客户端关闭权。
 
 
+## 同一原SQLSource准备MySQL Mapper
+
+`SQLNotificationPlan.BindMySQLMapper(ctx, scope, sourceOwner, config)`在实际组件Prepare阶段，
+从其直接依赖的SQLSource资源取得原来源，为[MySQL Mapper](../namapper/README.md)构造客户端：
+
+```go
+client, err := plan.BindMySQLMapper(ctx, scope, "orders", namapper.ClientConfig{
+    Catalog: catalog,
+})
+if err != nil {
+    return err
+}
+```
+
+config的Catalog必须是计划的原静态目录；Source、AlertPolicy及SlowThresholds必须为空，
+由实际来源和原计划提供。ErrorLogPolicy、WaitLogPolicy及WaitObserver仍可显式传入，沿客户端原目录与来源校验；
+显式SlowLogPolicy必须共用原目录的全部慢阈值，未提供时使用客户端默认日志设置及本计划阈值。
+此入口不把SQL配置中的日志叶子自动装配为日志政策，宿主可从原快照投影后显式传入。
+
+SQLSource准备时将原池、完整容量配置、原Gate、资源owner及取池通知子计划随私有资源固定。
+绑定须匹配这些实际权威，不能用相同名称、版本、来源描述或任意SQLTransactions实现替代。
+已启用取池通知时，SQLSourceOptions.AcquireAlertPlan须使用本计划的原AcquireAlerts子计划；
+启用Mapper通知还须绑定同Gate与原渠道计划的具体Service队列。
+全部通知停用时无需通知运行时，但仍要求原来源与原Prepare权限。
+
+客户端构造与诊断在来源Handle.Use的真实借用内完成，公开计划、目录或可选政策句柄重赋不会改变已捕获材料。
+Prepare封口、停止或Scope改写后拒绝交付；满日志输出不会提前归还来源或释放启动责任。
+构造不再Ping、不执行SQL、不另建来源或队列。返回客户端不拥有关闭权，后续查询、事务和结果流仍计入原Source责任；
+原Source停止后旧客户端拒绝新SQL，借入池是否关闭仍由SQLSourceOptions.CloseDB决定。
+宿主自行发布业务需要的窄接口，并通过应用业务准入组织调用；本入口不代替Gate受理。
+
+固定准备和恢复INFO、取消INFO、资格及期限WARN、未知和异常ERROR，固定门禁限频；
+诊断保留context任务标识，不输出SQL、连接材料或部署身份。
+
 ## SQL来源的同代取池通知绑定
 
 给 `NewSQLSourceComponent` 的 `SQLSourceOptions.AcquireAlertPlan` 提供原ConnectionAcquireAlertPlan，并把该计划的 `Notifications()` 结果交给同一ServiceRunner的 `ServiceOptions.Notifications`。构造SQL组件时固定计划句柄，检查原SourceConfig的池指针、名称、事务容量、会话容量、普通借用容量和已有通知政策完全相同；改动任一项都会在连接之前拒绝，公开句柄重赋不改变已经声明的绑定。

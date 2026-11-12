@@ -56,7 +56,16 @@ type sqlSourceOwner struct {
 }
 
 type sqlTransactions struct {
-	source *natx.Source
+	source          *natx.Source
+	mapperAuthority *sqlMapperSourceAuthority
+}
+
+type sqlMapperSourceAuthority struct {
+	source  *natx.Source
+	config  natx.SourceConfig
+	gate    *Gate
+	owner   *resourceOwner
+	acquire *connectionAcquireAlertPlanState
 }
 
 type sqlSourceFailure struct {
@@ -195,7 +204,22 @@ func (o *sqlSourceOwner) prepare(ctx context.Context, scope *Scope) error {
 	}
 	// 发布日志失败也不能遗失来源责任；后续消费者只得到不含Close的私有实现。
 	o.source = source
-	if err := Provide[SQLTransactions](scope, SQLTransactionsResource, sqlTransactions{source: source}); err != nil {
+	var authority *sqlMapperSourceAuthority
+	if validResourceScope(scope) {
+		authority = &sqlMapperSourceAuthority{
+			source: source,
+			config: o.options.Source,
+			gate:   scope.gate,
+			owner:  scope.owner,
+		}
+		if o.options.AcquireAlertPlan != nil {
+			authority.acquire = o.options.AcquireAlertPlan.state
+		}
+	}
+	if err := Provide[SQLTransactions](scope, SQLTransactionsResource, sqlTransactions{
+		source:          source,
+		mapperAuthority: authority,
+	}); err != nil {
 		return err
 	}
 	if o.options.Source.MaxSessions > 0 {

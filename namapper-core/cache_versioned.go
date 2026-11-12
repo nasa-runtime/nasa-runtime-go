@@ -39,7 +39,7 @@ type versionedCacheCodecState[T any] struct {
 
 // NewVersionedCacheCodec 业务作用：冻结原强类型codec与具名历史读取目录，统一写入共享协议头并在完整解码后建议旧值迁移。
 // 参数说明：
-// - config：MaxBytes包含完整头部，名称为1至64字节ASCII字母、数字、点、横线或下划线；最多16个不重名且不同于当前名称的历史codec；LegacyJSON非nil时显式提供无头JSON的字节、深度及节点预算。
+// - config：MaxBytes包含完整头部，名称为1至64字节ASCII字母、数字、点、横线或下划线；最多16个不重名且不同于当前名称的历史codec；LegacyJSON显式提供无头JSON预算；组合最坏解码路径最多256个声明节点。
 // 返回：写入namapper:codec:v1:<name>:<payload>的codec；非法或重复声明不调用宿主编码器，nil的LegacyJSON让无头数据交由主codec读取，不表示只接受带头数据。
 func NewVersionedCacheCodec[T any](config VersionedCacheCodecConfig[T]) (*CacheCodec[T], error) {
 	if config.MaxBytes < 1 || config.MaxBytes > MaxCacheCodecBytes || !validCacheCodecName(config.Name) || len(config.NamedFallbacks) > MaxNamedCacheCodecs {
@@ -81,7 +81,17 @@ func NewVersionedCacheCodec[T any](config VersionedCacheCodecConfig[T]) (*CacheC
 		}
 		state.legacy = legacy
 	}
-	return NewCacheCodec(CacheCodecConfig[T]{
+	steps := state.primary.state.steps
+	for _, codec := range state.named {
+		steps = max(steps, codec.state.steps)
+	}
+	if state.legacy != nil {
+		steps = max(steps, state.legacy.state.steps)
+	}
+	if steps >= MaxCacheCodecDecodeSteps {
+		return nil, ErrCacheCodecCompositionCapacity
+	}
+	codec, err := NewCacheCodec(CacheCodecConfig[T]{
 		MaxBytes: state.maximum,
 		Encode: func(ctx context.Context, value T) ([]byte, error) {
 			return state.encode(ctx, value)
@@ -100,6 +110,11 @@ func NewVersionedCacheCodec[T any](config VersionedCacheCodecConfig[T]) (*CacheC
 			return rewrite, err
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	codec.state.steps = steps + 1
+	return codec, nil
 }
 
 // freezeCachePayloadCodec 业务作用：冻结原payload编码权限，同时由外层协议头独立裁决迁移，避免运行无关的内部回写回调。
@@ -112,6 +127,7 @@ func freezeCachePayloadCodec[T any](codec *CacheCodec[T]) (CacheCodec[T], bool) 
 	}
 	frozen := *codec.state
 	frozen.rewrite = nil
+	frozen.suppressRewrite = true
 	return CacheCodec[T]{state: &frozen}, true
 }
 

@@ -6,9 +6,12 @@ import (
 )
 
 const MaxCacheCodecBytes = 16 << 20
+const MaxCacheCodecDecodeSteps = 256
+const MaxCacheCodecDecodeWorkBytes = 64 << 20
 
 var ErrCacheCodecInvalid = errors.New("namapper: invalid cache codec declaration")
 var ErrCacheCodecCapacity = errors.New("namapper: cache codec byte capacity exceeded")
+var ErrCacheCodecCompositionCapacity = errors.New("namapper: cache codec composition capacity exceeded")
 var ErrCacheCodecFailed = errors.New("namapper: cache codec callback failed")
 
 type CacheCodecConfig[T any] struct {
@@ -23,10 +26,13 @@ type CacheCodec[T any] struct {
 }
 
 type cacheCodecState[T any] struct {
-	maximum int
-	encode  func(context.Context, T) ([]byte, error)
-	decode  func(context.Context, []byte) (T, error)
-	rewrite func(context.Context, []byte) (bool, error)
+	maximum         int
+	encode          func(context.Context, T) ([]byte, error)
+	decode          func(context.Context, []byte) (T, error)
+	rewrite         func(context.Context, []byte) (bool, error)
+	migrate         func(context.Context, []byte) (T, bool, error)
+	steps           int
+	suppressRewrite bool
 }
 
 type cacheCodecFailure struct {
@@ -47,6 +53,7 @@ func NewCacheCodec[T any](config CacheCodecConfig[T]) (*CacheCodec[T], error) {
 		encode:  config.Encode,
 		decode:  config.Decode,
 		rewrite: config.NeedsRewrite,
+		steps:   1,
 	}}, nil
 }
 
@@ -80,7 +87,7 @@ func (c *CacheCodec[T]) Encode(ctx context.Context, value T) ([]byte, error) {
 // Decode 业务作用：在访问宿主解码器前限制缓存输入，并仅在完整解码成功后判定旧格式是否需要回写。
 // 参数说明：
 // - ctx：原调用context，不可为空，所有阶段共用同一期限并等待实际回调退出。
-// - encoded：调用期间不得修改的原缓存字节；空编码合法，宿主回调只收到独立副本。
+// - encoded：调用期间不得修改的原缓存字节；空编码合法，各声明节点按两份完整输入预留64MiB总预算，宿主回调只收到独立副本。
 // 返回：基于同一入口声明的业务结果及回写建议；任一阶段失败返回零值与false，不自动加载数据库、回写或重放查询。
 func (c *CacheCodec[T]) Decode(ctx context.Context, encoded []byte) (T, bool, error) {
 	var zero T
@@ -95,9 +102,21 @@ func (c *CacheCodec[T]) Decode(ctx context.Context, encoded []byte) (T, bool, er
 	if len(encoded) > state.maximum {
 		return zero, false, ErrCacheCodecCapacity
 	}
+	if state.steps > 0 && len(encoded) > MaxCacheCodecDecodeWorkBytes/2/state.steps {
+		// 整个组合先预算最坏输入复制量，逐层独立的单值上限不能约束深层同时保留的材料。
+		return zero, false, ErrCacheCodecCompositionCapacity
+	}
 	// 先限制输入再分配；解码器可消费自己的缓冲，但不能改变缓存原文或后续旧格式判定的材料。
 	decodeInput := make([]byte, len(encoded))
 	copy(decodeInput, encoded)
+	if state.migrate != nil {
+		// 历史格式选择与迁移建议共享同一次真实解码，不能为了判断回写再次运行宿主转换。
+		value, rewrite, err := state.migrate(ctx, decodeInput)
+		if err = cacheCodecResult(ctx, "decode", err); err != nil {
+			return zero, false, err
+		}
+		return value, rewrite && !state.suppressRewrite, nil
+	}
 	var rewriteInput []byte
 	if state.rewrite != nil {
 		rewriteInput = make([]byte, len(encoded))

@@ -288,6 +288,31 @@ LegacyJSON非nil时提供明确的JSONCacheCodecConfig，按原Go JSON类型映�
 解码阶段仍由ErrCacheCodecFailed保留原原因。失败返回零值与false，不将坏值当作缓存未命中，
 不自动加载数据库或尝试任意历史codec。原payload与JSON映射继续受前述codec边界约束。
 
+## 有界顺序历史格式读取
+
+NewFallbackCacheCodec接收FallbackCacheCodecConfig，固定MaxBytes、原Primary与最多16个Fallbacks。
+只用Primary写入；读取先尝试Primary，失败后按声明顺序尝试历史codec，到首个完整成功即停止。
+每个候选得到原材料的独立副本，前一解码器消费输入不能改变后一候选或调用方原文。
+当前格式成功时迁移建议为false，历史候选成功时为true；结果与建议来自同一次解码，
+不为判定迁移再次运行解码器，也不调用任何候选的NeedsRewrite。
+该建议只表示本层历史候选被选中，不继承候选内部的迁移政策，也不自动执行回写。
+
+MaxBytes为完整输入及最终输出的独立字节上限，候选自身上限仍生效。
+任一声明缺失或历史候选超过16个使用ErrCacheCodecInvalid，整体字节超限使用ErrCacheCodecCapacity。
+全部候选失败时返回零值、false和ErrCacheFallbackFailed，显式解包可按顺序取得每个原失败；
+普通错误格式不展开缓存或宿主正文，不运行任意原错误的Error、Is或Unwrap。
+原context预算失效后不启动后续候选，panic和Goexit保持原展开语义，等待宿主真实defer结束。
+
+所有候选由宿主显式授权读取同一份数据。目录中的解码器应只执行可重复的格式转换；
+拒绝一种格式不撤销该解码器已经产生的外部副作用，也不应由该入口触发数据库或业务写入。
+组合的最坏解码路径最多MaxCacheCodecDecodeSteps即256个声明节点：
+普通codec计一个节点，顺序回退累加全部候选，具名协议头只计本层及最大的一条候选路径。
+复用同一codec仍按出现位置计量；超过预算的构造返回ErrCacheCodecCompositionCapacity。
+解码入口为每个声明节点预留两份完整输入，完整输入字节数乘以节点数再乘以二，
+不得超过MaxCacheCodecDecodeWorkBytes即64MiB。这包含独立解码及可选回写判定副本的预算；
+超过时在任何候选解码前以ErrCacheCodecCompositionCapacity拒绝，空输入不消耗此字节预算。
+这些预算也适用于NewVersionedCacheCodec，不限制宿主单个回调内部的计算、对象图或分配。
+
 ## 有界二级缓存合并加载
 
 `MapperL2Cache`由宿主提供并发安全的同步Get、Put、Evict及ClearKey，

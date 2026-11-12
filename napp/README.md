@@ -951,6 +951,47 @@ if err != nil {
 本入口不包含应用启动身份自动生成、通知服务安装、SQL连接或渠道任务。
 准备与恢复INFO，身份冲突或非法及期限WARN，正常取消INFO，读取及异常ERROR；固定门禁限频，日志不输出身份值。
 
+## 通知启动缺省
+
+没有使用完整观测身份的应用，可在准备配置前调用一次`NewNotificationStartup(application)`，
+固定应用名与`PID-启动纪元纳秒`实例，然后在同一次应用启动的配置准备中复用返回值。
+应用名去除首尾空白后必须非空；实例时刻是该构造调用捕获的墙钟时间，之后的时钟校正或配置换代不会改写它。
+早于Unix纪元的时刻按零纳秒处理，纪元纳秒编码不受int64纳秒范围限制。这是部署归属，不是跨主机唯一标识或资源权限。
+
+`ParseNotificationIdentityWithStartup(ctx, resolution, startup)`与
+`ConfigSnapshot.NotificationIdentityWithStartup(ctx, startup)`从同份原配置读取四项独立覆盖：
+
+| grafana.observability.identity字段 | 非空字符串 | 缺失、空字符串或其它类型 |
+| --- | --- | --- |
+| service_name | 服务覆盖值 | 原应用名 |
+| instance_id | 实例覆盖值 | 原PID与启动时刻 |
+| environment | 有值的可选环境 | nil |
+| cluster | 有值的可选集群 | nil |
+
+覆盖值不做trim，沿通知核心128字符预算清理控制字符与方向覆盖字符，超长以省略号收尾；
+可选字符串的显式存在性在清理后保留。只选择这四项，未知字段、其它标签及telemetry不参与本路径。
+源配置和启动缺省在宿主context回调前捕获，返回身份独立于公开句柄、可选字段副本及后续配置更新。
+
+`ParseSQLNotificationPlanWithStartupIdentity`和`ConfigSnapshot.SQLNotificationPlanWithStartupIdentity`
+把原启动缺省、配置版本、池目录和方法目录在同一入口捕获，再冻结身份与完整SQL通知计划：
+
+```go
+startup, err := napp.NewNotificationStartup("billing")
+if err != nil {
+    return err
+}
+plan, err := snapshot.SQLNotificationPlanWithStartupIdentity(startupCtx, sources, catalog, startup)
+if err != nil {
+    return err
+}
+```
+
+宿主在准备前明确选择身份模式：使用完整观测身份的装配应使用FromMetrics及WithMetricsIdentity入口，
+其中的非法或冲突不能通过捕获错误后切换启动缺省来绕过。启动入口不根据出口enabled自动判断模式，
+不读取环境、主机名或任务标识，不新建Application、连接池、队列或投递任务。
+零启动句柄、零快照、取消、期限或读取失败不交付身份或部分计划；启动句柄普通格式化和结构化日志不展开身份材料。
+准备、拒绝、恢复沿通知身份的固定日志门禁，诊断保留context任务标识，未命名任务不打印占位文本。
+
 ## 同代材料的指标Bearer验证
 
 ConfigSnapshot.MetricsAccessToken 从本配置已经绑定的同代材料构造固定HTTP验证资格：

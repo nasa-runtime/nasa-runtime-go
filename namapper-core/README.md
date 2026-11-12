@@ -205,6 +205,37 @@ JSON 对象。输入列表顺序不影响身份，不做大小写折叠或 Unico
 对象编码不能直接视为等价。完整 JSON 值应使用数组或对象构造器；把原始 JSON 正文交给
 CacheStringArg 得到的是字符串身份，其引号和内容都属于值，不能替代实际 JSON 对象绑定。
 
+## 规范SQL参数与共享身份
+
+NewCacheSQLBindings按prepared位置冻结CacheSQLParameter的Kind与Nullable，最多4096个位置，空列表合法。
+Bind(args)先完整核对数量、类型和累计JSON预算，再返回不公开材料的CacheSQLArguments。
+SQL适配器须先在原来源责任内解除指针与driver.Valuer；本入口拒绝Valuer且不调用Stringer、JSON方法或其它宿主转换。
+
+| Kind | 接受值及规范SQL类型 |
+| --- | --- |
+| CacheSQLBool | bool及同底层类型的名称类型，交付bool |
+| CacheSQLInt64 | int、int8、int16、int32、int64及名称类型，交付int64 |
+| CacheSQLUint64 | uint、uint8、uint16、uint32、uint64及名称类型，交付uint64 |
+| CacheSQLFloat64 | 有限float32或float64及名称类型，交付float64并保留正负零 |
+| CacheSQLText | 合法UTF8字符串及名称类型，交付string |
+| CacheSQLBytes | 最多1024个uint8元素的切片及名称类型，交付独立[]byte |
+
+有符号、无符号、布尔、文本与浮点声明不相互转换，不接受uintptr、时间、任意对象、数组或嵌套列表。
+Nullable为true时允许SQL NULL；nil字节切片按NULL处理，非nil空字节切片保留为空字节值。
+值的规范类型不表示任意数据库都支持它，实际驱动资格和prepared绑定仍由适配器裁决。
+同一缓存命名空间及SQL的使用者必须保持相同的参数类型合同，不能混用不同驱动绑定语义。
+
+每个身份仍使用前述共享JSON合同，字节切片编码为整数数组，文本、空数组与null各不相同。
+单参数JSON最多1MiB，完整列表累计最多4MiB，复用同一值仍逐位置计量；
+所有后项与累计预算通过后才分配正文副本，失败不交付半组SQL参数或部分身份。
+声明无效使用ErrCacheSQLBindingInvalid，数量、类型或可空性不成立使用ErrCacheSQLBindingType，
+容量及文本语义保留原CacheArg拒绝类别，不格式化实际值。
+
+参数组的Values()交付规范SQL值的独立列表及逐项字节副本，HashKey(finalSQL)只从同一私有快照生成字段。
+修改交付列表、原输入或字节副本不能改变后续Values或HashKey；普通格式化和JSON不展开声明、值或摘要。
+适配器必须执行同一快照的规范值和最终SQL，不能把该身份与另一份业务参数混合使用。
+本接口不执行SQL或缓存，不授予来源、事务或租户权限，也不自动为查询启用参数化缓存。
+
 ## 强类型缓存 codec
 
 NewCacheCodec 接收 CacheCodecConfig，明确一个查询结果类型的 Encode、Decode 及可选 NeedsRewrite

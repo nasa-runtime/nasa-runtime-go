@@ -88,3 +88,5 @@
 当前组件提供消息、适配接口、进程直接入口、有界队列、完整投递观察与指标Reader、失败及预算合同，不创建worker、网络连接或自动配置装配。未实现持久送达、跨副本去重或与SQL事务共同提交，通知失败不能改写已确认的数据库结果。SQL与连接生命周期见 [natx](../natx/README.md) 和 [namapper-core](../namapper-core/README.md)。
 
 通知渠道声明和统一预算可由 [napp](../napp/README.md) 从同一配置快照投影为显式计划，并建立受控命名实现登记和冻结目录；计划、登记与运行资源装配分别由宿主调用。
+
+需要受管投递时，napp提供由宿主显式启动和关闭的notification dispatcher，约束真实并发、隔离单个执行异常并等待真实排干；nanotify-core自身仍不创建worker。

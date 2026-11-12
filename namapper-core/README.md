@@ -336,6 +336,33 @@ Snapshot报告Closed、Drained、InFlight及Flights，不输出缓存身份，�
 Evict和ClearKey只透传后端删除，正在执行的loader仍可能随后写回；
 需要严格失效顺序时须另行提供原事务及可撤销写回权威。
 
+## 有界完整批次清理
+
+`SingleFlightMapperL2Cache.ClearKeys(ctx, keys)`在一次原准入内顺序清理完整列表，
+最多1024项且命名空间累计最多4MiB，每项非空并满足该owner的MaxKeyBytes。
+有效批次先完成全参数预检与复制，再检查context预算或调用后端；非法后项不会留下已经删除的半批目标。
+重复项按原顺序逐次调用和计量，不自动去重；可直接使用固定目录ClearTargets已经去重的输出。
+空列表合法且不调用后端，关闭或容量门禁仍按一次调用检查。
+
+单目标返回错误后继续其它目标，最终保留首个原错误，不调用原错误的Error、Is或Unwrap。
+原context预算失效时停止未开始的目标；已经确认的SDK结果保留，后续取消不改写这些事实。
+返回MapperCacheClearReport：
+
+| 字段 | 业务事实 |
+| --- | --- |
+| Requested | 完整预检后固定的目标项数，包含重复项 |
+| Attempted | 已实际进入后端的清理调用数 |
+| Confirmed | 后端确认成功数，包含目标本来已经缺失的情况 |
+| Failed | 后端明确返回错误或结果未确认的调用数，不证明远端未删除 |
+| Skipped | 尚未调用后端的目标数 |
+| Interrupted | 原context预算实际阻止了准入或继续执行 |
+
+全批共享一次真实在途责任；已接纳后StopAdmission不会截断余项，
+Close等待正在执行的SDK、defer、全部余项及终态诊断退出，等待超时不释放依赖。
+取消或部分失败不回滚已经确认的清理，也不自动重试失败目标。
+它不登记AfterCommit、不提供跨命名空间事务、持久投递或在途回源写回栅栏。
+命名空间完整授权及与实际事务成功提交的关联仍由调用方负责。
+
 ## Redis Hash二级缓存
 
 `NewRedisMapperL2Cache(config)`借用原redis.Cmdable，返回上述有界SingleFlightMapperL2Cache。

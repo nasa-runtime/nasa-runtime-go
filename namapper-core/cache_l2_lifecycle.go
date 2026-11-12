@@ -23,9 +23,20 @@ func (c *SingleFlightMapperL2Cache) enter(ctx context.Context, key, hashKey stri
 		observeMapperCache(ctx, true, ErrMapperCacheCapacity)
 		return nil, ErrMapperCacheCapacity
 	}
+	if _, err := state.admit(ctx); err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+// admit 业务作用：为已经完成参数预检的单次操作或完整批次登记原调用责任，关闭不能越过已接纳工作。
+// 参数说明：
+// - ctx：非nil原预算，宿主回调在控制锁外执行。
+// 返回：预算拒绝标记与原错误，成功为false和nil；关闭或容量拒绝标记为false，不从错误正文猜来源，成功后必须归还一次真实责任。
+func (state *singleFlightMapperCacheState) admit(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		observeMapperCache(ctx, true, err)
-		return nil, err
+		return true, err
 	}
 	state.mu.Lock()
 	var err error
@@ -39,9 +50,9 @@ func (c *SingleFlightMapperL2Cache) enter(ctx context.Context, key, hashKey stri
 	state.mu.Unlock()
 	if err != nil {
 		observeMapperCache(ctx, true, err)
-		return nil, err
+		return false, err
 	}
-	return state, nil
+	return false, nil
 }
 
 // releaseFlight 业务作用：只在最后一个真实加载者或等待者退出后删除原查询互斥，避免同字段出现两个并行loader。

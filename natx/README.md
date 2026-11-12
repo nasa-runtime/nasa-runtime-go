@@ -423,6 +423,31 @@ Reader在构造时固定原观察域，公开monitor、Source或observer句柄�
 零输入、取消、观察配置无效、事务已经结束及普通连接或独占会话作用域拒绝，
 不会被本入口猜成unknown_datasource或registry_unavailable；不增加没有发生的SQL或取池事件。
 
+## 连接获取前的事务资格
+
+`ConnectionWaitMonitor.CheckTransactionScope(ctx, requirement)`在原来源内检查当前事务资格，
+不会取池、BEGIN或占用事务连接槽：
+
+| requirement | 没有SQL作用域 | 当前活跃事务属于同一原Source |
+| --- | --- | --- |
+| TransactionOptional | false和nil，可继续原池路径 | true和nil |
+| TransactionRequired | false和ErrNoTx，记录tx_required | true和nil |
+| TransactionForbidden | false和nil，可继续独立路径 | false和ErrActiveSQLScope，记录tx_forbidden |
+
+可选及必需模式先核对原Source身份，再核对context预算；来源不符按前节规范记录
+cross_datasource或cross_driver。禁止事务模式保留独立执行门禁先于取消和来源选择的顺序，
+即使子context已取消或请求另一来源，也先拒绝已有事务并记录tx_forbidden。
+普通连接及独占会话标记继续保护各自原作用域，但不会被记作事务禁止计数。
+零输入、未知要求、已结束事务或取消不推断未知来源与注册表状态。
+
+已有事务中的资格失败先使原事务只能回滚，再发布计数和有限诊断；
+真实嵌套责任覆盖context回调和诊断退出，调用方忽略错误也不能恢复提交资格。
+当前返回true只说明本次资格检查通过，不是连接租约或稍后执行的永久权限。
+实际使用仍须调用WithTransactionConnection复验原事务并取得独占槽，
+不可将该布尔值用于跨调用缓存或绕过后续门禁。
+资格检查与槽入口共享监测器的原observer；成功检查不增加任何获取样本。
+直接Source.Conn及已有Mapper资格入口不因构造监测器自动改为这一检查，需显式调用。
+
 ## 原池诊断指标Reader
 
 `NewConnectionPoolMetricsSource(config)`把原Source实际借用的sql.DB统计接入中立Reader，

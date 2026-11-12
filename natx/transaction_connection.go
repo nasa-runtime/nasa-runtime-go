@@ -95,16 +95,8 @@ func (s *Source) withTransactionConnection(ctx context.Context, observer *Connec
 	}
 	if err := transaction.checkSource(source.state); err != nil {
 		if err == ErrSourceMismatch && frozenObserver != nil {
-			reason := ConnectionRejectionCrossDatasource
-			if transaction.source != nil {
-				original, originalKnown := connectionMetricDriver(transaction.source.identity.Driver)
-				requested, requestedKnown := connectionMetricDriver(source.state.identity.Driver)
-				if originalKnown && requestedKnown && original != requested {
-					reason = ConnectionRejectionCrossDriver
-				}
-			}
 			// 原checkSource已撤销提交资格；只凭两端冻结的实际后端分类，不把pq与pgx误认为跨driver。
-			_ = frozenObserver.Reject(&source, reason)
+			_ = frozenObserver.Reject(&source, connectionSourceRejection(transaction.source, source.state))
 		}
 		observeTransactionConnection(ctx, false, err)
 		return report, err
@@ -114,7 +106,7 @@ func (s *Source) withTransactionConnection(ctx context.Context, observer *Connec
 		defer func() {
 			if !observed {
 				// 观察前先保留失败；输出阻塞或异常不能恢复提交资格，外层嵌套责任仍未归还。
-				transaction.refuseConnectionSlot(cause)
+				transaction.refuseConnectionOperation(cause)
 				observeTransactionConnection(ctx, false, cause)
 			}
 		}()
@@ -145,7 +137,7 @@ func (s *Source) withTransactionConnection(ctx context.Context, observer *Connec
 		if !acquired {
 			if cause == ErrTxConnectionBusy && frozenObserver != nil {
 				// 先保留原失败再发布拒绝统计，不能因观测成功或失败恢复外层提交资格。
-				transaction.refuseConnectionSlot(cause)
+				transaction.refuseConnectionOperation(cause)
 				_ = frozenObserver.Reject(&source, ConnectionRejectionTxConnectionBusy)
 			}
 			return cause
@@ -183,11 +175,11 @@ func (s *txState) releaseConnectionSlot() {
 	s.mu.Unlock()
 }
 
-// refuseConnectionSlot 业务作用：在槽拒绝或异常诊断前同步撤销原事务提交资格，避免调用方忽略失败后提交部分意图。
+// refuseConnectionOperation 业务作用：在连接资格、槽拒绝或异常诊断前同步撤销原事务提交资格，避免忽略失败后提交部分意图。
 // 参数说明：
 // - cause：原失败原因，nil代表异常退出。
 // 返回：只保留首次失败，不执行原错误方法或I/O。
-func (s *txState) refuseConnectionSlot(cause error) {
+func (s *txState) refuseConnectionOperation(cause error) {
 	if cause == nil {
 		cause = ErrInterrupted
 	}
@@ -210,7 +202,7 @@ func (s *txState) useConnectionSlot(ctx context.Context, source *Source, policy 
 	completed := false
 	defer func() {
 		if !completed {
-			s.refuseConnectionSlot(nil)
+			s.refuseConnectionOperation(nil)
 		}
 		observeTransactionConnection(ctx, completed && err == nil, err)
 	}()

@@ -96,3 +96,19 @@ func (o *ConnectionWaitObserver) Rejections() ([]ConnectionRejectionSnapshot, er
 	}
 	return result, nil
 }
+
+// connectionSourceRejection 业务作用：在原私有来源已经确认不符后区分命名来源与已知后端拒绝，不按SDK名称猜测后端。
+// 参数说明：
+// - original：原事务冻结的命名来源，默认池事务为nil。
+// - requested：本次目标原来源。
+// 返回：两端已知且不同规范后端时CrossDriver，其它已确认身份不符为CrossDatasource；不执行权威门禁或读取错误。
+func connectionSourceRejection(original, requested *sourceState) ConnectionRejection {
+	if original != nil && requested != nil {
+		left, leftKnown := connectionMetricDriver(original.identity.Driver)
+		right, rightKnown := connectionMetricDriver(requested.identity.Driver)
+		if leftKnown && rightKnown && left != right {
+			return ConnectionRejectionCrossDriver
+		}
+	}
+	return ConnectionRejectionCrossDatasource
+}

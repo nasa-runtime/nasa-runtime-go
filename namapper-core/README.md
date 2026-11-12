@@ -361,10 +361,10 @@ Record(method, event)只接受原目录的方法身份；同名新目录、零�
 | MapperCacheEventLoadError | 合并加载路径失败 |
 | MapperCacheEventPut | 缓存写入确认 |
 | MapperCacheEventHashKeyError | 字段身份构造失败 |
-| MapperCacheEventGetError | 后端读取失败 |
+| MapperCacheEventGetError | 缓存读取阶段失败 |
 | MapperCacheEventDecodeError | 缓存解码失败 |
 | MapperCacheEventEncodeError | 缓存编码失败 |
-| MapperCacheEventPutError | 缓存写入失败 |
+| MapperCacheEventPutError | 缓存写入阶段失败 |
 
 Reader()固定原统计域并只交付Snapshot和目录核验能力；重赋公开observer或目录变量不改变旧读者。
 Snapshot按原目录顺序返回独立MapperCacheEventSnapshot，Count(event)读取固定类别；默认格式化不展开原SQL或目录。
@@ -390,6 +390,13 @@ Descriptors返回独立描述；Snapshot(ctx)返回独立样本及标签列表�
 取消不交付半份样本；原绑定在读取宿主context前固定，重赋公开指标源或读者不改绑当前采集。
 每方法内部快照自洽，跨方法不承诺整体原子；事件可以共存，不等于数据库尝试或方法完成次数。
 该源独立于原逻辑、数据库和流指标源，不修改其族与系列预算，不接管来源、缓存关闭或HTTP服务。
+
+缓存指标源的Prometheus(ctx, limits)交付Prometheus文本，Content-Type沿用MapperPrometheusContentType。
+limits使用MapperPrometheusLimits的独立字节预算，默认1MiB，合法范围1字节至16MiB；系列预算不替代正文预算。
+完整两族HELP、TYPE及全部零值系列必须同时满足预算；超限或取消只返回nil与错误，不交付可被误认为完整采集的前缀。
+事件counter按原uint64十进制编码，超过2^53也不经过浮点；饱和标记保持0或1。
+返回字节独立且以换行结束，修改本次正文不影响后续采集；空目录只输出族声明，不虚构方法样本。
+编码在宿主context回调前固定原统计域，不执行I/O或自动挂载HTTP路由。
 
 ## 有界二级缓存合并加载
 

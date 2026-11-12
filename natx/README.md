@@ -408,4 +408,4 @@ SDK等待终点先固定，完整等待统计先发布，再尝试原有界队�
 
 `AcquireAlertState` 返回是否配置及原来源固定快照：Matched为选中用途的真实SDK超时，Allowed为已取得许可，Suppressed为冷却拒绝，Enqueued、Full、Stopping、Ignored、Invalid为入队结果，Saturated保留计数、冷却或序号边界事实。来源关闭后仍可读取。计数和通知队列在不同短锁下发布，快照不构成跨来源与队列的同一时刻事务，也不新增指标族；队列完整指标仍由nanotify-core提供。
 
-政策当前须显式构造并传入SourceConfig；SQL告警配置解析、应用规则到路由的自动绑定，以及事务连接槽通知不由此入口提供。渠道缺失与拥塞只影响通知自身，不能当作数据库readiness失败。
+独立Source可显式构造政策并传入SourceConfig；napp提供严格同代配置计划，并可通过SQLSourceOptions.AcquireAlertPlan在原Service准备阶段绑定队列。事务连接槽通知不由此入口提供。渠道缺失与拥塞只影响通知自身，不能当作数据库readiness失败。

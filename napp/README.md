@@ -1805,4 +1805,15 @@ UserHook可用 `NotificationRoute(id)` 取得原固定队列路由并TrySend，�
 
 `Fields` 仅返回原版本与独立来源规则、用途切片，不暴露池或身份。`Notifications()` 返回本计划实际启用引用对应的原NotificationPlan值句柄，可交给ServiceOptions.Notifications；公开字段或返回句柄重赋不改变原计划，相同版本号本身不表示相同的配置或路由权威。
 
-本入口准备配置与引用，尚未自动把规则注入NewSQLSourceComponent或创建natx来源。部署身份由宿主在调用前明确冻结，当前不会从grafana、telemetry或运行期环境推断。实际SQL来源仍须在准备阶段取得原服务路由并构造SourceConfig.AcquireAlert；本计划不提前取池、不启动投递或取得池与客户端关闭权。
+本入口只准备配置与引用；SQLSourceOptions.AcquireAlertPlan可把原计划显式接入下述SQL来源准备。部署身份由宿主在调用前明确冻结，当前不会从grafana、telemetry或运行期环境推断。计划本身不提前取池、不启动投递或取得池与客户端关闭权。
+
+
+## SQL来源的同代取池通知绑定
+
+给 `NewSQLSourceComponent` 的 `SQLSourceOptions.AcquireAlertPlan` 提供原ConnectionAcquireAlertPlan，并把该计划的 `Notifications()` 结果交给同一ServiceRunner的 `ServiceOptions.Notifications`。构造SQL组件时固定计划句柄，检查原SourceConfig的池指针、名称、事务容量、会话容量、普通借用容量和已有通知政策完全相同；改动任一项都会在连接之前拒绝，公开句柄重赋不改变已经声明的绑定。
+
+进入SQL组件Prepare后，启用规则先沿原直接依赖借用NotificationRoutes，再检查资源来自原Service实现、原通知私有计划与原Gate。仅版本号、字段内容或来源名称相同不能代替这些原身份；从另一应用留存并转授的同一窄接口也因Gate不符拒绝。作用域已封口、应用已停止、计划不匹配或路由不存在时不执行SQL Ping。
+
+全部资格成立后才从固定规则、部署身份和原队列构造natx.ConnectionAcquireAlertPolicy，写入本次SourceConfig副本并调用natx.NewSource。调用方配置保持原状，来源、队列、业务客户端的关闭权也保持各自原合同。停用规则仍要求来源配置匹配，但无需通知运行时、路由或新增队列。未提供AcquireAlertPlan时沿原显式SourceConfig行为，不隐式覆盖已提供的政策。
+
+在初始化屏障中发生的真实取池超时可以入原队列，投递仍等待全部Start及共享Ready。准备或启动失败只清除这些消息，实际渠道、defer和终态日志退出前仍保留应用依赖。此装配不会把通知结果改写为SQL或数据库readiness结果，不自动安装任何渠道协议适配器。

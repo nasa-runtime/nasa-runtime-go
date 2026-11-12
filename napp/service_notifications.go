@@ -29,6 +29,7 @@ type serviceNotifications struct {
 
 type serviceNotificationRoutes struct {
 	runtime NotificationRuntime
+	gate    *Gate
 }
 
 // withServiceNotifications 业务作用：把启动期生产、业务登记后的封口与就绪后的后台消费固定到原Service依赖图。
@@ -136,7 +137,10 @@ func (o *serviceNotifications) prepareProducer(ctx context.Context, scope *Scope
 	}
 	// 先保留唯一回收句柄再发布任何资源，后续目录日志失败不能遗失队列责任。
 	o.runtime.Store(runtime)
-	if err := Provide[NotificationRoutes](scope, NotificationRoutesResource, serviceNotificationRoutes{runtime: *runtime}); err != nil {
+	if err := Provide[NotificationRoutes](scope, NotificationRoutesResource, serviceNotificationRoutes{
+		runtime: *runtime,
+		gate:    scope.gate,
+	}); err != nil {
 		return err
 	}
 	reader, enabled, err := runtime.MetricsSource(notify.DefaultQueueMetricsConfig())

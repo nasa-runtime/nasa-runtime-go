@@ -19,8 +19,9 @@ var (
 
 // SQLSourceOptions绑定宿主已经配置的独立池，CloseDB仅在明确移交独占池所有权时启用。
 type SQLSourceOptions struct {
-	Source  natx.SourceConfig
-	CloseDB bool
+	Source           natx.SourceConfig
+	CloseDB          bool
+	AcquireAlertPlan *ConnectionAcquireAlertPlan
 }
 
 // SQLTransactions只提供固定命名事务域的业务操作，不暴露来源撤权或池关闭权。
@@ -139,7 +140,7 @@ func (b *SQLTransactionBinding) Identity() natx.SourceIdentity {
 
 // NewSQLSourceComponent 业务作用：把命名SQL来源接入应用准备、撤权、真实排干与池关闭顺序。
 // 参数说明：
-// - options：固定名称、已配置池、正事务容量、可选独占会话和普通借用容量及独占池关闭权；返回描述不得由多个应用共享。
+// - options：固定原池与容量、可选取池通知配置计划及独占池关闭权；启用计划须在Prepare取得原Service路由，返回描述不得由多个应用共享。
 // 返回：尚未探测连接的组件，固定发布transactions，按显式容量额外发布sessions与connections；非法绑定拒绝且不关闭宿主池。
 func NewSQLSourceComponent(options SQLSourceOptions) (component Component, err error) {
 	defer func() {
@@ -153,6 +154,14 @@ func NewSQLSourceComponent(options SQLSourceOptions) (component Component, err e
 	}()
 	if err := natx.ValidateSourceConfig(options.Source); err != nil {
 		return Component{}, err
+	}
+	if options.AcquireAlertPlan != nil {
+		// 配置计划在构造时固定，公开句柄重赋不能切换后续Prepare所用的池绑定或通知声明。
+		plan := *options.AcquireAlertPlan
+		if _, err := plan.sourceRule(options.Source); err != nil {
+			return Component{}, err
+		}
+		options.AcquireAlertPlan = &plan
 	}
 	options.Source.Name = strings.Clone(options.Source.Name)
 	owner := &sqlSourceOwner{options: options}
@@ -169,10 +178,18 @@ func NewSQLSourceComponent(options SQLSourceOptions) (component Component, err e
 // 参数说明：
 // - ctx：原应用启动context。
 // - scope：当前命名来源的资源作用域。
-// 返回：连接探测及业务接口发布成功时nil；失败也保留已取得来源和显式池所有权供原组件回收。
+// 返回：计划、原路由资格与连接探测及发布均成功时nil；资格拒绝先于Ping，失败保留已取得来源和显式池所有权供原组件回收。
 func (o *sqlSourceOwner) prepare(ctx context.Context, scope *Scope) error {
 	o.prepared = true
-	source, err := natx.NewSource(ctx, o.options.Source)
+	config := o.options.Source
+	if o.options.AcquireAlertPlan != nil {
+		policy, err := o.options.AcquireAlertPlan.bindSourcePolicy(ctx, scope, config)
+		if err != nil {
+			return &sqlSourceFailure{cause: err}
+		}
+		config.AcquireAlert = policy
+	}
+	source, err := natx.NewSource(ctx, config)
 	if err != nil {
 		return &sqlSourceFailure{cause: err}
 	}

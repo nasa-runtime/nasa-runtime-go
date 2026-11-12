@@ -65,6 +65,13 @@ func runPooled[T any](ctx context.Context, binding boundCall[T], scope *core.Map
 			// 普通借用仍持有原来源，日志阻塞不能让同一连接提前返池；参数和Rows失败已由连接保留。
 			binding.observe(ctx, category, value, completed && cause == nil && notFound == nil, completed && managedError)
 		}()
+		if binding.arguments != nil {
+			category = 1
+			if err := binding.arguments(sqlCtx, frozen); err != nil {
+				completed = true
+				return binding.fail("arguments", err)
+			}
+		}
 		operation := func() (T, error) {
 			if cause := scope.SetPath(core.MapperCallDatabase); cause != nil {
 				return zero, cause

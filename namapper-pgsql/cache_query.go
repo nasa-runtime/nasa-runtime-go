@@ -40,7 +40,7 @@ type cachedQueryState[T any] struct {
 // - config：原owner、有效集合codec、HasCachedQuery固定目录项、以postgresql:原Source名称:开头的完整业务域、可选TTL及与prepared数量完全相同且不含CacheSQLUint64的Parameters。
 // 返回：只缓存集合Run的独立句柄；不执行SQL或缓存，不提供单行、标量或流缓存，关闭owner仍在实际调用时拒绝。
 func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedQuery[T], error) {
-	return newCachedQuery(ctx, query, config, false)
+	return newCachedQuery(ctx, query, config, false, false)
 }
 
 // newCachedQuery 业务作用：冻结集合或首行缓存的共同原来源和参数合同，不复制已有日志门禁或改写原查询状态。
@@ -49,15 +49,16 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // - query：原不可变SQL与行映射声明。
 // - config：完整缓存、codec、目录及固定参数合同。
 // - first：首行入口只接受零或一项编码结果，普通集合沿用原MaxRows。
+// - scalar：是否要求原查询声明单列标量，保持结果形状与实际SQL门禁一致。
 // 返回：独立缓存声明，构造不执行SDK或SQL，不转授事务内共享缓存能力。
-func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T], first bool) (*CachedQuery[T], error) {
+func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T], first, scalar bool) (*CachedQuery[T], error) {
 	if ctx == nil || query == nil || query.state == nil || config.Cache == nil || config.Codec == nil || config.Catalog == nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
 	frozenQuery, cache, codec, catalog := *query, *config.Cache, *config.Codec, *config.Catalog
 	state := frozenQuery.state
-	if state.binds != len(config.Parameters) || state.scalar || state.mode != "auto" && state.mode != "never" || !strings.HasPrefix(config.Namespace, "postgresql:"+state.client.identity.Name+":") {
+	if state.binds != len(config.Parameters) || state.scalar != scalar || state.mode != "auto" && state.mode != "never" || !strings.HasPrefix(config.Namespace, "postgresql:"+state.client.identity.Name+":") {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
@@ -126,6 +127,9 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 	operation, message := "cached_query_bound", "PostgreSQL Mapper cached collection bound"
 	if first {
 		operation, message = "cached_first_query_bound", "PostgreSQL Mapper cached first row bound"
+	}
+	if scalar {
+		operation, message = "cached_scalar_query_bound", "PostgreSQL Mapper cached scalar bound"
 	}
 	queryLogger.InfoContext(ctx, message, "operation", operation, "source_generation", state.client.identity.Generation, "method_slot", state.slot)
 	return &CachedQuery[T]{state: binding}, nil

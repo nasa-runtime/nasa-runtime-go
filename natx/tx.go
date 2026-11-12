@@ -113,8 +113,8 @@ func runRoot(ctx context.Context, db *sql.DB, source *sourceState, fn func(conte
 // - db：已经冻结的原连接池。
 // - source：已经取得容量的原来源，默认事务入口为nil且不生成报告。
 // - purpose：显式取池用途，调用方已经完成范围验证。
-// - report：可选独立报告目标，nil且无observer时不增加计时或取消读取。
-// - observer：可选固定原来源完整等待域，nil保持旧入口无统计。
+// - report：可选独立报告目标，仅当报告、observer和取池超时通知均停用时不增加计时或取消读取。
+// - observer：可选固定原来源完整等待域，nil不记录完整等待统计。
 // - fn：BEGIN之后执行的原事务正文。
 // 返回：保持原业务、提交及清理结果；报告成功只表示原db.Conn成功，不改写后续事务事实。
 func runRootWithAcquireReport(ctx context.Context, db *sql.DB, source *sourceState, purpose ConnectionPurpose, report *ConnectionAcquireReport, observer *connectionWaitObserverState, fn func(context.Context) error) (runErr error) {

@@ -24,8 +24,8 @@ func (s *Source) RunWithReport(ctx context.Context, purpose ConnectionPurpose, a
 // runWithAcquireReport 业务作用：复用原事务控制门禁并固定原来源，让可选报告不改变嵌套、容量或真实收尾责任。
 // 参数说明：
 // - ctx：原事务传播及总预算。
-// - purpose：显式报告的固定用途，旧入口使用Direct且不计时。
-// - report：外层取池事实目标，nil且无observer时保持旧入口没有等待计时的行为。
+// - purpose：显式报告的固定用途，旧入口使用Direct，不从SQL或任务推断。
+// - report：外层取池事实目标，仅当报告、observer和取池超时通知均停用时不计时。
 // - observer：可选原来源的完整等待单元，nil不增加统计责任。
 // - preflight：显式观察入口冻结的政策资格失败，在原作用域门禁之后、取池之前处理。
 // - action：事务正文或嵌套正文，不拥有提交权。

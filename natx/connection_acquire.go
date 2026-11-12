@@ -13,11 +13,15 @@ import (
 // - db：由原来源作用域冻结的实际池。
 // - source：已经取得原容量的实际来源，默认入口在不观察时可为nil。
 // - purpose：调用方已经验证的固定取池用途。
-// - report：可选本次原取池报告，nil且无observer时不增加计时或取消读取。
+// - report：可选本次原取池报告，仅当报告、observer和取池超时通知均停用时不增加计时或取消读取。
 // - observer：可选同原来源完整等待域，不按名称或代际授予资格。
 // 返回：原连接、原SDK错误与报告分类使用的原context错误；统计及报告共用一次SDK终点，异常沿原栈传播且在SDK实际退出后记Cancelled。
 func acquireSQLConnection(ctx context.Context, db *sql.DB, source *sourceState, purpose ConnectionPurpose, report *ConnectionAcquireReport, observer *connectionWaitObserverState) (conn *sql.Conn, err error, contextErr error) {
-	if report == nil && observer == nil {
+	var alert *connectionAcquireAlertState
+	if source != nil {
+		alert = source.acquireAlert
+	}
+	if report == nil && observer == nil && alert == nil {
 		conn, err = db.Conn(ctx)
 		return conn, err, nil
 	}
@@ -75,5 +79,9 @@ func acquireSQLConnection(ctx context.Context, db *sql.DB, source *sourceState, 
 		finishConnectionWaitObservation(cell, outcome, elapsed)
 	}
 	finished = true
+	if alert != nil && outcome == ConnectionAcquireTimeout {
+		// 完整等待事实先发布，再非阻塞生产通知；队列拥塞或停机不能改变原SDK错误或来源清理责任。
+		alert.notifyAcquireTimeout(purpose, elapsed)
+	}
 	return conn, err, contextErr
 }

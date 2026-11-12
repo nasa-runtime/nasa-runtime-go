@@ -134,10 +134,10 @@ func NewConnectionWaitMetricsSource(config ConnectionWaitMetricsConfig) (*Connec
 	return &ConnectionWaitMetricsSource{state: state}, nil
 }
 
-// connectionMetricDriver 业务作用：将实际受支持SQL驱动投影到固定指标后端，不从来源名、DSN或请求猜测驱动。
+// connectionMetricDriver 业务作用：将实际受支持SQL驱动投影到指标与通知共享的固定观测后端，不从来源名、DSN或请求猜测驱动。
 // 参数说明：
 // - description：原Source构造时读取的实际驱动类型描述。
-// 返回：MySQL或PostgreSQL协议标签及true，其它驱动拒绝，不授予SQL或来源资格。
+// 返回：MySQL或PostgreSQL后端标签及true，其它驱动拒绝，不授予SQL或来源资格。
 func connectionMetricDriver(description string) (string, bool) {
 	switch description {
 	case "github.com/go-sql-driver/mysql.MySQLDriver":

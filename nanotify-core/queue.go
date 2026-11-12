@@ -63,6 +63,13 @@ type AlertRoute struct {
 	requiresInitializedNotify bool
 }
 
+// Valid 业务作用：在政策装配时确认路由来自原固定队列目录，不以试投消息验证资格。
+// 参数说明: 无。
+// 返回：原私有队列和下标有效时true；已停止或尚未安装default仍是有效路由，不检查可接受状态或改变计数。
+func (r AlertRoute) Valid() bool {
+	return r.state != nil && r.provider >= 0 && r.provider < len(r.state.providers)
+}
+
 // Envelope 是已从等待深度移交给消费者的只读消息，不证明投递完成或下游受理。
 type Envelope struct {
 	provider     int

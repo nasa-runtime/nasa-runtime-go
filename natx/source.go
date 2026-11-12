@@ -27,6 +27,7 @@ type SourceConfig struct {
 	MaxTransactions int
 	MaxSessions     int
 	MaxConnections  int
+	AcquireAlert    ConnectionAcquireAlertPolicy
 }
 
 // SourceIdentity 是来源的只读描述；Driver 是实际驱动类型，Generation 仅在当前进程内有效。
@@ -54,12 +55,13 @@ type sourceState struct {
 	connections  connectionAccounting
 	cleanupErr   error
 	cleanupWaits nalog.EventGate
+	acquireAlert *connectionAcquireAlertState
 }
 
 // NewSource 的业务作用：在开放命名事务准入前校验配置、探测连接并建立独立来源身份。
 // 参数说明:
 //   - ctx: 启动探测的 context，应由宿主设置明确期限。
-//   - config: 来源名称、已配置的池、正事务容量和各0至1024的独占会话及普通连接容量；构造后修改不改变此来源。
+//   - config: 来源名称、已配置的池、正事务容量、各0至1024的独占会话及普通连接容量和可选冻结取池超时通知政策；构造后修改不改变此来源。
 //
 // 返回: 成功返回可使用的来源；配置、探测、期限或代际耗尽失败返回错误，不关闭宿主的池。
 func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
@@ -73,6 +75,13 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 	// 失败连接退役需要驱动允许关闭后再次Close；未建立这一合同的驱动不能开启独立连接入口。
 	if (config.MaxSessions > 0 || config.MaxConnections > 0) && !validSessionDriver(driver) {
 		return nil, ErrSourceInvalid
+	}
+	alert, err := bindConnectionAcquireAlert(config.AcquireAlert, SourceIdentity{
+		Name:   config.Name,
+		Driver: driver,
+	})
+	if err != nil {
+		return nil, err
 	}
 	if err := config.DB.PingContext(ctx); err != nil {
 		return nil, &RunError{
@@ -101,13 +110,18 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 			Driver:     driver,
 			Generation: generation,
 		},
-		db:          config.DB,
-		limit:       config.MaxTransactions,
-		done:        make(chan struct{}),
-		sessions:    sessionAccounting{limit: config.MaxSessions},
-		connections: connectionAccounting{limit: config.MaxConnections},
+		db:           config.DB,
+		limit:        config.MaxTransactions,
+		done:         make(chan struct{}),
+		sessions:     sessionAccounting{limit: config.MaxSessions},
+		connections:  connectionAccounting{limit: config.MaxConnections},
+		acquireAlert: alert,
 	}}
-	if config.MaxSessions > 0 || config.MaxConnections > 0 {
+	if alert != nil {
+		alert.source = source.state.identity
+		alert.facts.Source = source.state.identity
+	}
+	if config.MaxSessions > 0 || config.MaxConnections > 0 || alert != nil {
 		delivered := false
 		defer func() {
 			if !delivered {
@@ -119,6 +133,9 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 		}
 		if config.MaxConnections > 0 {
 			transactionLogger.InfoContext(ctx, "SQL pooled connections prepared", "operation", "connections_prepared", "source_generation", generation, "max_connections", config.MaxConnections)
+		}
+		if alert != nil {
+			transactionLogger.InfoContext(ctx, "SQL acquire timeout alert prepared", "operation", "acquire_alert_prepared", "source_generation", generation)
 		}
 		// 观察也消耗原启动预算，过期候选不交付给业务入口，日志异常同样撤销未交付资格。
 		if err := ctx.Err(); err != nil {

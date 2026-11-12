@@ -234,7 +234,7 @@ Snapshot返回所绑定observer的五个固定完整快照，包含其它显式�
 与日志许可Snapshot各自独立。统计层不取代Source的准入或关闭，宿主仍等待Source真实排干。
 
 旧Source入口只有显式使用监测入口才加入该observer；本入口不自动包装Mapper或迁移器，
-不建立事务连接槽、Prometheus指标源、桥接器、通知或池诊断。Source旧的无报告、无observer入口
+不建立事务连接槽、Prometheus指标源、桥接器、通知或池诊断。Source旧入口在报告、observer和取池超时通知均停用时
 保持没有新增计时和取消读取，原显式报告及日志入口继续沿同一SDK完成边界。
 
 ## 固定等待指标Reader
@@ -392,3 +392,20 @@ Snapshot只提供两个固定类别的Delayed、Allowed、Suppressed、PendingSu
 导入 `nasa/natx`，当前模块以源码替换接入，见 [快速开始](../docs/quickstart.md)。配置通过本组件的 Go 构造参数和宿主依赖显式注入，不自动读取 Rust 的统一 YAML。
 
 [组件索引](../README.md) · [架构](../docs/architecture.md) · [运维](../docs/operations.md)
+
+
+## 固定来源的取池超时通知
+
+`NewConnectionAcquireAlertPolicy` 冻结具体AlertRoute、NotificationIdentity、Severity、CooldownMilliseconds及Purposes，结果放入 `SourceConfig.AcquireAlert`。政策为只读值，零值停用，Source构造时固定原声明；不提供运行期安装、替换或按名称重绑。构造政策不取池、不调用渠道或日志，路由与身份必须已构造，用途必须为mapper、migration、probe、direct中的1至4个唯一值。
+
+NewSource在Ping之前验证实际驱动资格，目前取池超时通知支持原生mysql、pq及pgx，消息驱动统一为mysql或postgresql。每个Source代际独立维护一个冷却窗口，四种用途共享，复制Source句柄共享原窗口；同名新Source不会继承旧许可。冷却以非负单调毫秒判断，零允许每次命中，完整uint64上界采用饱和加法，不创建计时器、等待队列或延后补发。
+
+通知挂在真实db.Conn返回边界，只有SDK返回失败且原context明确为DeadlineExceeded时命中，并要求用途在原集合内。普通池借用、独占会话和外层REQUIRED事务，包括未请求报告或统计的Source入口，都使用同一边界；同源嵌套不额外取池。取消、来源关闭、容量拒绝、事务连接槽以及后续BEGIN、SQL或业务超时不产生取池超时通知。没有显式Source的包级入口不会借名字使用其它Source政策。
+
+SDK等待终点先固定，完整等待统计先发布，再尝试原有界队列。通知Event为acquire_timeout，Operation为acquire，Outcome和ErrorKind为timeout；Purpose来自固定用途，Duration与同次ConnectionAcquireReport完全相同，四个部署身份来自原NotificationIdentity。不附带SQL、绑定参数、原始错误或任务context。ID使用有界来源指纹、原进程内来源代际、事件毫秒与本来源序号，长度不超过103字符；这不提供跨副本持久去重。序号耗尽后停止生产并标记饱和，不回绕重复ID。
+
+许可在构造和入队前提交，满队列、停止或未安装default不会归还冷却许可，也不重发。热路径只做有界构造、固定短锁及TrySend，不调用通知实现、日志或后台任务；队列结果不改写原SQL错误、确认事实或Source清理责任。Source.Close不取得队列关闭权，也不改变已接受通知的宿主排干责任。
+
+`AcquireAlertState` 返回是否配置及原来源固定快照：Matched为选中用途的真实SDK超时，Allowed为已取得许可，Suppressed为冷却拒绝，Enqueued、Full、Stopping、Ignored、Invalid为入队结果，Saturated保留计数、冷却或序号边界事实。来源关闭后仍可读取。计数和通知队列在不同短锁下发布，快照不构成跨来源与队列的同一时刻事务，也不新增指标族；队列完整指标仍由nanotify-core提供。
+
+政策当前须显式构造并传入SourceConfig；SQL告警配置解析、应用规则到路由的自动绑定，以及事务连接槽通知不由此入口提供。渠道缺失与拥塞只影响通知自身，不能当作数据库readiness失败。

@@ -20,6 +20,7 @@ type ClientConfig struct {
 	SlowThresholds *core.MapperSlowThresholds
 	SlowLogPolicy  *core.MapperSlowLogPolicy
 	ErrorLogPolicy *core.MapperErrorLogPolicy
+	WaitLogPolicy  *natx.ConnectionWaitLogPolicy
 }
 
 type Client struct {
@@ -35,12 +36,13 @@ type clientState struct {
 	streams  *core.MapperStreamObserver
 	slowLog  core.MapperSlowLogPolicy
 	errorLog core.MapperErrorLogPolicy
+	waitLog  natx.ConnectionWaitLogPolicy
 }
 
 // NewClient 业务作用：冻结实际PostgreSQL来源与静态方法目录，禁止读写按名称回退到默认池或同名新代际。
 // 参数说明：
 // - ctx：独立启动context，不得携带事务或独占会话；只用于控制资格及日志元数据。
-// - config：固定Source与目录，可选SlowThresholds或含原阈值的SlowLogPolicy，两者不同时声明；默认1000毫秒WARN且不带SQL；ErrorLogPolicy可选原目录错误政策，默认ERROR、不带SQL。
+// - config：固定Source与目录，可选原目录慢政策或独立阈值但不同时声明；错误政策绑定原目录，等待政策绑定原Source，等待默认停用且不计入SQL耗时。
 // 返回：固定来源client；无效对象、不支持的实际驱动或非独立context拒绝，不建立额外连接或安装全局状态。
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if ctx == nil || config.Source == nil || config.Catalog == nil {
@@ -62,6 +64,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if config.ErrorLogPolicy != nil {
 		frozen := *config.ErrorLogPolicy
 		errorLog = &frozen
+	}
+	var waitLog *natx.ConnectionWaitLogPolicy
+	if config.WaitLogPolicy != nil {
+		frozen := *config.WaitLogPolicy
+		waitLog = &frozen
 	}
 	identity := source.Identity()
 	if identity.Generation == 0 {
@@ -103,6 +110,20 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
+	if waitLog == nil {
+		var err error
+		config := natx.DefaultConnectionWaitLogConfig()
+		waitLog, err = natx.NewConnectionWaitLogPolicy(&source, config, config)
+		if err != nil {
+			observePreparation(ctx, false)
+			return nil, ErrInvalid
+		}
+	}
+	// 等待政策只能属于实际承担取池责任的原Source，不能用同名新来源或目录身份替代。
+	if err := waitLog.ValidateSource(&source); err != nil {
+		observePreparation(ctx, false)
+		return nil, ErrInvalid
+	}
 	if err := natx.RequireIndependentContext(ctx); err != nil {
 		observePreparation(ctx, false)
 		return nil, err
@@ -131,6 +152,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		streams:  streams,
 		slowLog:  *slowLog,
 		errorLog: *errorLog,
+		waitLog:  *waitLog,
 	}}
 	observePreparation(ctx, true)
 	queryLogger.InfoContext(ctx, "PostgreSQL Mapper source bound", "operation", "client_bound", "source_generation", identity.Generation)
@@ -155,6 +177,16 @@ func (c *Client) ErrorLogs() ([]core.MapperErrorLogSnapshot, error) {
 		return nil, ErrInvalid
 	}
 	return c.state.errorLog.Snapshot()
+}
+
+// WaitLogs 业务作用：读取原来源的固定等待日志许可，不把取池等待混入方法SQL或流Active统计。
+// 参数说明: 无。
+// 返回：原等待政策两个类别的独立快照，仅本client的普通池路径使用Mapper用途；显式共享政策共享窗口和累计，零值拒绝。
+func (c *Client) WaitLogs() ([]natx.ConnectionWaitLogSnapshot, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrInvalid
+	}
+	return c.state.waitLog.Snapshot()
 }
 
 // Calls 业务作用：读取本client固定目录的逻辑调用快照，不把查询声明或缓存路径伪装成物理SQL指标。

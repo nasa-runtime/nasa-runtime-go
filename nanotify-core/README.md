@@ -58,4 +58,29 @@
 
 计数按三个事件与 `queue_full`、`stopping`、`shutdown_timeout` 三个原因预分配，uint64饱和不回绕。容量限制的是等待消息数量，单条消息文本上限不能替代进程总内存预算，队列之外的在途消息须由宿主另设容量。`DispatcherConfig` 除队列容量外的参数尚需宿主使用，本队列不自动执行超时、重试或关闭调度。
 
-当前组件提供消息、适配接口、进程直接入口、有界队列、失败与预算合同，不创建worker、网络连接或自动配置装配。未实现持久送达、跨副本去重或与SQL事务共同提交，通知失败不能改写已确认的数据库结果。SQL与连接生命周期见 [natx](../natx/README.md) 和 [namapper-core](../namapper-core/README.md)。
+## 完整投递观察
+
+`ObserveDelivery` 围绕消费者已领取的 `Envelope` 同步执行宿主动作。每个消息的全部副本共享一次观察资格，重复调用返回 `ErrDeliveryObserved`；非法输入不消耗资格。动作包括本条全部有限尝试、退避和真实defer，耗时不含排队；返回值只是宿主对实际投递的声明，观察层不自行调用渠道或证明送达。
+
+最终结果固定为 `accepted`、`timeout`、`unavailable`、`rate_limited`、`rejected`、`authentication`、`invalid_request`、`other`、`panic`、`shutdown`。未知声明归为 `other`，`DeliveryOutcomeForErrorKind` 只映射稳定错误分类。上下文已取消也不会抹去已领取消息的终态责任，由动作给出最终结果。动作未实际退出前，渠道的 `Open` 保持在途；终态和完整时长先发布，在途随后归还。原panic与Goexit沿原栈展开，全部defer退出后计为 `panic`，观察层不提供异常隔离或强制结束。
+
+原队列 `Snapshot` 同时包含每渠道的真实在途、事件与结果累计、以及按结果聚合的完整时长。分布为十五个有限上界及一个无限桶，有限上界从500微秒到30秒，可由 `DeliveryLatencyBounds` 读取独立副本。次数、非累积桶及纳秒总和使用uint64饱和累计，保留显式饱和事实。队列关闭不撤销已领取消息的原观察资格。
+
+## 中立指标出口
+
+`NotificationProducer.MetricsSource` 从同一私有队列状态构造 `QueueMetricsSource`，直接实现 [nametrics-core](../nametrics-core/README.md) 的 `Reader`，可交给Collector及宿主显式挂载的 [nametrics-http](../nametrics-http/README.md)。没有后台采样、全局安装、网络I/O或关闭权转移。
+
+| 名称 | 类型 | 固定标签 |
+| --- | --- | --- |
+| `nanotify_enqueued_total` | counter | provider、event |
+| `nanotify_dropped_total` | counter | provider、event、reason |
+| `nanotify_deliveries_total` | counter | provider、event、outcome |
+| `nanotify_delivery_duration_seconds` | histogram | provider、outcome |
+| `nanotify_queue_depth` | gauge | 无 |
+| `nanotify_queue_capacity` | gauge | 无 |
+
+每渠道52个结构样本及222条完整展开序列，另有两个队列gauge；32渠道共7106条序列。完整零值域也占预算，目录、标签域、快照复制与Prometheus正文预算独立校验，不截断后伪装完整交付。快照来自原队列同次控制锁，关闭后仍可读取，修改公开元数据或返回样本不改变原观察域。counter与桶保留完整uint64，耗时sum以纳秒总和转换为float64秒；其它实现可能先按微秒累计，不承诺跨语言亚微秒sum相同。
+
+等待深度只包含未领取消息，真实在途保留在 `Snapshot.Providers[].Open`，六族协议没有额外在途gauge。直接 `Notify` 不自动进入队列观察或此指标源。两个队列gauge没有队列标签，同一出口应只登记一个原队列；Collector拒绝重叠指标域，不能把多个队列静默合并。
+
+当前组件提供消息、适配接口、进程直接入口、有界队列、完整投递观察与指标Reader、失败及预算合同，不创建worker、网络连接或自动配置装配。未实现持久送达、跨副本去重或与SQL事务共同提交，通知失败不能改写已确认的数据库结果。SQL与连接生命周期见 [natx](../natx/README.md) 和 [namapper-core](../namapper-core/README.md)。

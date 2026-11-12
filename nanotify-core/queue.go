@@ -28,11 +28,15 @@ const (
 	DropShutdownTimeout
 )
 
-// ProviderQueueSnapshot 的数组依次使用EventKind与DropReason固定顺序，不建立动态标签。
+// ProviderQueueSnapshot 的Enqueued按EventKind索引，Dropped按EventKind及DropReason索引。
+// Deliveries按EventKind及DeliveryOutcome减一索引，Durations按DeliveryOutcome减一索引，Open是实际未退出动作。
 type ProviderQueueSnapshot struct {
-	ID       string
-	Enqueued [3]uint64
-	Dropped  [3][3]uint64
+	ID         string
+	Enqueued   [3]uint64
+	Dropped    [3][3]uint64
+	Open       uint64
+	Deliveries [3][10]uint64
+	Durations  [10]DeliveryDuration
 }
 
 type QueueSnapshot struct {
@@ -64,6 +68,7 @@ type Envelope struct {
 	provider     int
 	providerID   string
 	notification Notification
+	delivery     *deliveryToken
 }
 
 type queuedNotification struct {
@@ -203,7 +208,7 @@ func (p NotificationProducer) Close() {
 	}
 }
 
-// Snapshot 业务作用：交付固定目录下的等待深度、接受及丢弃累计事实，供宿主诊断且不执行I/O。
+// Snapshot 业务作用：交付固定目录下的等待深度、接受丢弃和完整投递观察事实，供宿主诊断且不执行I/O。
 // 参数说明: 无。
 // 返回：同次控制锁内完整副本，零值拒绝；已领取消息不再属于Depth，统计饱和时Saturated保持true。
 func (p NotificationProducer) Snapshot() (QueueSnapshot, error) {
@@ -305,7 +310,7 @@ func (r *NotificationReceiver) DiscardRemaining() (int, error) {
 	state.accepting = false
 	count := state.depth
 	for state.depth != 0 {
-		message := state.take()
+		message := state.popQueued()
 		state.increment(&state.providers[message.provider].Dropped[message.notification.state.fields.Event][DropShutdownTimeout])
 	}
 	state.signal()
@@ -346,15 +351,28 @@ func (s *queueState) signal() {
 // 参数说明: 无。
 // 返回：原消息及冻结渠道，不调用用户代码；调用前必须确认非空。
 func (s *queueState) take() Envelope {
-	message := s.ring[s.head]
-	s.ring[s.head] = queuedNotification{}
-	s.head = (s.head + 1) % len(s.ring)
-	s.depth--
+	message := s.popQueued()
 	return Envelope{
 		provider:     message.provider,
 		providerID:   s.providers[message.provider].ID,
 		notification: message.notification,
+		delivery: &deliveryToken{
+			queue:    s,
+			provider: message.provider,
+			event:    message.notification.state.fields.Event,
+		},
 	}
+}
+
+// popQueued 业务作用：在原控制锁内清除队头引用并归还等待深度，清理未投递消息时无需生成投递令牌。
+// 参数说明: 无。
+// 返回：非空队头原值，不执行回调；调用方须持原控制锁并确认非空。
+func (s *queueState) popQueued() queuedNotification {
+	message := s.ring[s.head]
+	s.ring[s.head] = queuedNotification{}
+	s.head = (s.head + 1) % len(s.ring)
+	s.depth--
+	return message
 }
 
 // increment 业务作用：在原控制锁内保持长期接受及丢弃计数单调，不因溢出返回较小值。

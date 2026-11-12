@@ -36,6 +36,35 @@ return source.WithSession(ctx, func(scopeCtx context.Context, session *natx.Sess
 
 示例中的GET_LOCK适用于MySQL。锁名、命名空间、owner、fencing及跨语言顺序合同由具体适配器确定；本入口不自动取锁、续租、派发、重试或判断控制资格。SQL成功不等于业务锁已取得，所有返回的业务值仍须检查。远端授权是否释放以数据库后续裁决为准，不能把本地作用域结束当作新owner已经取得控制权。
 
+## 真实取池等待报告
+
+`Source.WithSessionWithReport(ctx, purpose, action)`返回`ConnectionAcquireReport`与原会话结果，
+并在清理证据和会话作用域准备完成后，将报告独立值交给action的第三个参数。
+取池使用四个固定用途Mapper、Migration、Probe、Direct，原Source在宿主context回调之前捕获。
+
+```go
+report, err := source.WithSessionWithReport(ctx, natx.ConnectionPurposeMigration,
+    func(scopeCtx context.Context, session *natx.Session, acquired natx.ConnectionAcquireReport) error {
+        return migrateInSession(scopeCtx, session)
+    },
+)
+```
+
+Observed只在真正调用原`db.Conn`后为true，Duration止于同一次SDK返回，
+不含后续清理证据、会话锁、SQL、结构化事务、消费者、业务defer、物理退役或日志。
+成功获取Outcome为OK，后续预算取消、业务或首个物理关闭失败不改写这份获取事实；
+返回的原error继续表达会话和清理结果，取池成功不证明控制权已取得或会话动作成功。
+
+实际获取失败仅按原context的标准DeadlineExceeded或Canceled区分Timeout、Cancelled，其余为Other。
+报告层不解析驱动错误文本或增加原错误的方法调用；标准库自身可能访问错误的Is或Unwrap。
+非法purpose、停用、容量、来源或SQL作用域预检拒绝返回零报告，不新增排队或把拒绝记为等待。
+嵌套调用仍保留原Session失败或事务rollback-only，不回退到其它连接。
+
+报告完成不释放任何会话责任。回调包括defer真实退出后仍须等待原物理连接退役和pgx原CleanupDone；
+关闭未确认继续永久保护来源，不能以报告成功或第二次Close覆盖首次失败。
+回调修改报告不改变返回值；panic或Goexit保持原传播与清理，不正常交付返回报告。
+旧WithSession没有新增等待计时，本入口不自动裁决等待日志许可或装配完整等待指标。
+
 ## SQL作用域
 
 | 方法 | 同步责任 |

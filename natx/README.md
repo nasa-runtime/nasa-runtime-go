@@ -160,6 +160,7 @@ Close等待超时不释放它们。日志panic或Goexit沿原事务回滚和驱�
 NewConnectionWaitLogPolicy(source, acquire, transactionSlot)为已经构造的原Source冻结两份完整等待政策。
 它只裁决日志许可，不安装政策或自动包裹Source.Run、WithConnection、WithSession，不取得连接，
 不为事务容量拒绝增加排队，不替调用方持有或释放来源在途责任。
+独占会话可用[WithSessionWithReport](SESSION.md#真实取池等待报告)，外层事务可用前述RunWithReport。
 普通借用可用[WithConnectionWithReport](CONNECTION.md#真实取池等待报告)在实际取池后取得固定报告，
 并在仍持有原来源的回调中显式申请许可；报告不把后续SQL或消费者时间算作等待。
 [WithObservedConnection](CONNECTION.md#显式等待日志)可按该原政策同步裁决成功等待事件，

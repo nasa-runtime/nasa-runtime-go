@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+	"time"
 
 	"nasa/nalog"
 )
@@ -117,9 +118,21 @@ func fromSession(ctx context.Context) *sessionState {
 // - action：同步等待全部SQL、发布及派生工作的闭包；只能通过交付Session执行本会话SQL。
 // 返回：闭包、SQL及首次物理关闭均确认时nil；不声明SQL事务提交结果，未确认关闭永久停止来源准入并保留证据。
 func (s *Source) WithSession(ctx context.Context, action func(context.Context, *Session) error) (err error) {
+	return s.withSessionReport(ctx, ConnectionPurposeDirect, nil, action)
+}
+
+// withSessionReport 业务作用：固定原来源并复用独占会话的控制与退役顺序，可选记录单次真实取池事实。
+// 参数说明：
+// - ctx：原SQL域传播与总预算。
+// - purpose：固定取池用途，不表示会话容量排队。
+// - report：可选独立报告目标，nil保持旧入口不计时。
+// - action：原会话准备完成后执行的同步正文。
+// 返回：原会话裁决，任何报告都不提前归还来源、会话额度或物理连接责任。
+func (s *Source) withSessionReport(ctx context.Context, purpose ConnectionPurpose, report *ConnectionAcquireReport, action func(context.Context, *Session) error) (err error) {
 	if s == nil || s.state == nil {
 		return ErrSourceInvalid
 	}
+	state := s.state
 	if ctx == nil || action == nil {
 		return ErrInvalidCall
 	}
@@ -131,14 +144,16 @@ func (s *Source) WithSession(ctx context.Context, action func(context.Context, *
 	}
 	if outer := fromCtx(ctx); outer != nil {
 		// 会话锁与业务事务不能隐式分属两个连接，先撤销原事务提交资格再拒绝，无取池副作用。
-		if cause := outer.checkSource(s.state); cause != nil {
+		if cause := outer.checkSource(state); cause != nil {
 			return cause
 		}
 		return outer.runNested(ctx, func(context.Context) error {
 			return ErrSessionInTransaction
 		})
 	}
-	state := s.state
+	if purpose < ConnectionPurposeMapper || purpose > ConnectionPurposeDirect {
+		return ErrInvalidCall
+	}
 	if cause, canceled := state.acquireSession(ctx); cause != nil {
 		category := 1
 		if canceled {
@@ -195,7 +210,30 @@ func (s *Source) WithSession(ctx context.Context, action func(context.Context, *
 		}
 	}()
 	var cause error
+	var started time.Time
+	if report != nil {
+		started = time.Now()
+	}
 	conn, cause = state.db.Conn(ctx)
+	if report != nil {
+		// 在任何清理证据、会话动作或取消分类之前固定SDK终点，后续失败不抹去成功取池事实。
+		*report = ConnectionAcquireReport{
+			Observed: true,
+			Source:   state.identity,
+			Purpose:  purpose,
+			Outcome:  ConnectionAcquireOK,
+			Duration: time.Since(started),
+		}
+		if cause != nil {
+			report.Outcome = ConnectionAcquireOther
+			switch ctx.Err() {
+			case context.DeadlineExceeded:
+				report.Outcome = ConnectionAcquireTimeout
+			case context.Canceled:
+				report.Outcome = ConnectionAcquireCancelled
+			}
+		}
+	}
 	if cause != nil {
 		err = cause
 		return err

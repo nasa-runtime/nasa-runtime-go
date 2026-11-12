@@ -169,18 +169,36 @@ func ObserveMapperStream[T any](ctx context.Context, observer *MapperStreamObser
 // - action：真实读取、同步消费与Rows/Stmt关闭范围，分类前由适配器保留原控制域的失败保护。
 // 返回：原值、独立报告及原原因；入口拒绝报告为零，未等待消费仍须排干；panic与Goexit不正常返回报告且保持原终态。
 func ObserveMapperStreamWithReport[T any](ctx context.Context, observer *MapperStreamObserver, method MapperMethod, action func(context.Context, *MapperStreamScope) (T, MapperStreamOutcome, error)) (value T, report MapperStreamReport, err error) {
+	value, err = ObserveMapperStreamIntoReport(ctx, observer, method, &report, action)
+	return value, report, err
+}
+
+// ObserveMapperStreamIntoReport 业务作用：在原流封口且消费者与defer真实排干后写入终态及活跃时长，供外层收尾在异常展开时读取。
+// 参数说明：
+// - ctx：已准入的原执行context，本入口不取连接或重复取消预检。
+// - observer：原静态目录的独立流观察域。
+// - method：原目录中Operation为stream的方法身份。
+// - report：本调用独占的非nil输出位置；入口清零，执行或展开未结束前不能并发访问或与其它调用共享。
+// - action：真实读取、同步消费及Rows/Stmt关闭正文，失败分类前由适配器保留控制域保护。
+// 返回：原值及原原因，未等待的消费者仍须排干；累计先于报告写入，panic原值与Goexit传播，异常报告仍含部分行和排除消费者的Active。
+func ObserveMapperStreamIntoReport[T any](ctx context.Context, observer *MapperStreamObserver, method MapperMethod, report *MapperStreamReport, action func(context.Context, *MapperStreamScope) (T, MapperStreamOutcome, error)) (value T, err error) {
+	if report == nil {
+		return value, ErrMapperObservationInvalid
+	}
+	// 旧报告不是本次执行证据，必须在任何资格拒绝之前清空，防止外层收尾重复处理。
+	*report = MapperStreamReport{}
 	if ctx == nil || observer == nil || observer.state == nil || action == nil {
-		return value, report, ErrMapperObservationInvalid
+		return value, ErrMapperObservationInvalid
 	}
 	state := observer.state
 	if method.catalog != state.catalog || method.index < 0 || method.index >= len(state.cells) || state.catalog.methods[method.index].Operation != "stream" {
-		return value, report, ErrMapperObservationInvalid
+		return value, ErrMapperObservationInvalid
 	}
 	cell := &state.cells[method.index]
 	cell.mu.Lock()
 	if cell.open == math.MaxUint64 {
 		cell.mu.Unlock()
-		return value, report, ErrMapperObservationInvalid
+		return value, ErrMapperObservationInvalid
 	}
 	cell.open++
 	cell.mu.Unlock()
@@ -192,8 +210,10 @@ func ObserveMapperStreamWithReport[T any](ctx context.Context, observer *MapperS
 	finished := false
 	defer func() {
 		if !finished {
+			// 先禁止新交付并等待已进入消费者退出，再发布取消与同一次Active，不能以预算到期代替排干。
 			sealMapperStream(scope)
-			finishMapperStream(cell, scope, MapperStreamCancelled)
+			*report = finishMapperStream(cell, scope, MapperStreamCancelled)
+			report.Method = method
 		}
 	}()
 	returned := false
@@ -210,7 +230,8 @@ func ObserveMapperStreamWithReport[T any](ctx context.Context, observer *MapperS
 	}()
 	scopeErr, violated := sealMapperStream(scope)
 	if !returned {
-		finishMapperStream(cell, scope, MapperStreamPanic)
+		*report = finishMapperStream(cell, scope, MapperStreamPanic)
+		report.Method = method
 		finished = true
 		panic(panicValue)
 	}
@@ -223,10 +244,10 @@ func ObserveMapperStreamWithReport[T any](ctx context.Context, observer *MapperS
 	if outcome < MapperStreamCompleted || outcome > MapperStreamPanic || outcome == MapperStreamPanic || err == nil && outcome != MapperStreamCompleted && outcome != MapperStreamStopped || err != nil && outcome != MapperStreamError && outcome != MapperStreamCancelled {
 		outcome = MapperStreamError
 	}
-	report = finishMapperStream(cell, scope, outcome)
+	*report = finishMapperStream(cell, scope, outcome)
 	report.Method = method
 	finished = true
-	return value, report, err
+	return value, err
 }
 
 // Deliver 业务作用：在完整行进入消费者前记录交付与首行事实，消费者及其defer真实结束后才结束本段处理时间。

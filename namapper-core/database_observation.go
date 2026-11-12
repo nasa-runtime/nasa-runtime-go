@@ -133,22 +133,40 @@ func ObserveMapperDatabase[T any](ctx context.Context, observer *MapperDatabaseO
 // - action：真实同步正文，必须等待Rows、Stmt、映射及defer退出，并由适配器先保留失败保护。
 // 返回：原值、独立报告及原错误；累计先于报告交付，预检失败报告为零，panic与Goexit不正常返回报告但仍发布原终态。
 func ObserveMapperDatabaseWithReport[T any](ctx context.Context, observer *MapperDatabaseObserver, method MapperMethod, action func(context.Context) (T, MapperDatabaseCompletion, error)) (value T, report MapperDatabaseReport, err error) {
+	value, err = ObserveMapperDatabaseIntoReport(ctx, observer, method, &report, action)
+	return value, report, err
+}
+
+// ObserveMapperDatabaseIntoReport 业务作用：在真实数据库正文及defer退出后写入同一终态报告，让调用方的外层收尾也能观察异常完成事实。
+// 参数说明：
+// - ctx：原执行context，入口取消或资格拒绝不构成数据库尝试。
+// - observer：冻结原静态目录的独立观察域。
+// - method：原目录的精确方法身份，不能用同名目录代替。
+// - report：本次调用独占的非nil输出位置；入口清零，调用及展开实际退出前不得并发读写或与其它调用共享。
+// - action：等待真实驱动、Rows、Stmt、映射和defer结束的同步正文，失败分类前由适配器保留控制域保护。
+// 返回：原值与原原因；累计先于报告写入，panic原值继续传播，Goexit仍展开并写取消，拒绝时保持零报告，不调用外部observer。
+func ObserveMapperDatabaseIntoReport[T any](ctx context.Context, observer *MapperDatabaseObserver, method MapperMethod, report *MapperDatabaseReport, action func(context.Context) (T, MapperDatabaseCompletion, error)) (value T, err error) {
+	if report == nil {
+		return value, ErrMapperObservationInvalid
+	}
+	// 先撤销输出位置的旧完成证据，入口拒绝或宿主context异常不能遗留上次调用的成功事实。
+	*report = MapperDatabaseReport{}
 	if ctx == nil || observer == nil || observer.state == nil || action == nil {
-		return value, report, ErrMapperObservationInvalid
+		return value, ErrMapperObservationInvalid
 	}
 	state := observer.state
 	if method.catalog != state.catalog || method.index < 0 || method.index >= len(state.cells) {
-		return value, report, ErrMapperObservationInvalid
+		return value, ErrMapperObservationInvalid
 	}
 	// 预检不属于数据库尝试，先保留原私有身份，宿主context改写公开句柄不能改绑后续责任。
 	if err = ctx.Err(); err != nil {
-		return value, report, err
+		return value, err
 	}
 	cell := &state.cells[method.index]
 	cell.mu.Lock()
 	if cell.open == math.MaxUint64 {
 		cell.mu.Unlock()
-		return value, report, ErrMapperObservationInvalid
+		return value, ErrMapperObservationInvalid
 	}
 	cell.open++
 	cell.mu.Unlock()
@@ -156,7 +174,9 @@ func ObserveMapperDatabaseWithReport[T any](ctx context.Context, observer *Mappe
 	finished := false
 	defer func() {
 		if !finished {
-			finishMapperDatabase(cell, MapperDatabaseCancelled, 0, start)
+			// Goexit没有正常返回，仍须等正文defer退出后才发布真实取消及耗时。
+			*report = finishMapperDatabase(cell, MapperDatabaseCancelled, 0, start)
+			report.Method = method
 		}
 	}()
 	returned := false
@@ -173,7 +193,8 @@ func ObserveMapperDatabaseWithReport[T any](ctx context.Context, observer *Mappe
 	}()
 	if !returned {
 		// 正常返回证据独立于recover值，避免把兼容模式下的panic(nil)误当作Goexit或成功。
-		finishMapperDatabase(cell, MapperDatabasePanic, 0, start)
+		*report = finishMapperDatabase(cell, MapperDatabasePanic, 0, start)
+		report.Method = method
 		finished = true
 		panic(panicValue)
 	}
@@ -185,10 +206,10 @@ func ObserveMapperDatabaseWithReport[T any](ctx context.Context, observer *Mappe
 	if err != nil || outcome != MapperDatabaseOK {
 		rows = 0
 	}
-	report = finishMapperDatabase(cell, outcome, rows, start)
+	*report = finishMapperDatabase(cell, outcome, rows, start)
 	report.Method = method
 	finished = true
-	return value, report, err
+	return value, err
 }
 
 // finishMapperDatabase 业务作用：在真实正文退出后一次发布固定终态、确认行数与延迟，再归还在途责任。

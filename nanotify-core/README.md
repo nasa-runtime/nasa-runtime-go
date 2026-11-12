@@ -36,4 +36,12 @@
 | `RetryInitialBackoffMilliseconds` | 250 | 50至5000 |
 | `RetryMaxBackoffMilliseconds` | 2000 | 不低于初始退避且不超过10000 |
 
-当前组件提供消息、适配接口、失败与预算合同，不创建队列、worker、进程注册表、网络连接或自动配置装配。调用方负责直接调用的期限、异常和真实退出；context取消不等于业务代码已退出。未实现持久送达、跨副本去重或与SQL事务共同提交，通知失败不能改写已确认的数据库结果。SQL与连接生命周期见 [natx](../natx/README.md) 和 [namapper-core](../namapper-core/README.md)。
+## 进程实现与直接调用
+
+业务通过 `Init` 主动安装唯一 `Notifier`；空接口和类型化nil拒绝，首次有效安装成功，重复安装返回 `ErrAlreadyInitialized` 并保留原实现。没有替换、重置或卸载入口，业务继续拥有客户端关闭责任，不能把同一进程内某个应用停止当作卸载进程能力。实现必须自行支持并发调用。`Get` 只读取当前实现，不等待未来初始化或触发I/O；`DefaultProviderID` 为固定路由名 `default`。
+
+`Notify` 先冻结当前实现，再同步调用。未安装时返回nil回执和nil错误；非法context或零值消息始终拒绝。已安装时传递原context和消息，返回回执或原 `NotifyError`；`Accepted=false` 的回执原样交付，不自动转成失败或重试。回执的可选消息ID指针独立复制，标识内容由业务适配器负责约束。取消只通知适配器，函数仍等其正文和defer实际退出，原panic和Goexit保持原始展开语义。
+
+直接调用不获得队列、并发容量、自动期限、重试、指标或异常隔离；不能在SQL完成路径等待它。生效状态先于日志发布，日志I/O在控制权发布之外。安装生效、真实受理和故障恢复为INFO；固定故障分类独立限频，并在恢复时报告被抑制次数。日志通过nalog借用 `nanotify-core` 目标，保留context任务标识，不输出通知、消息ID、业务实现或原始异常正文。
+
+当前组件提供消息、适配接口、进程直接入口、失败与预算合同，不创建队列、worker、网络连接或自动配置装配。未实现持久送达、跨副本去重或与SQL事务共同提交，通知失败不能改写已确认的数据库结果。SQL与连接生命周期见 [natx](../natx/README.md) 和 [namapper-core](../namapper-core/README.md)。

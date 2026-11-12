@@ -1745,3 +1745,18 @@ Go从未Start的Close与已进入Ready后再调用Rust dispatcher.run不是同�
 通知dispatcher的入口拒绝按非法、运行权已占用、尚未启动、取消、期限和未知上下文六种固定原因独立限频。等待观察另按取消、期限和未知上下文三个固定原因隔离窗口：取消为INFO、期限及声明拒绝为WARN、未知上下文为ERROR，不调用任意错误的Error、Is或Unwrap来猜测分类。生命周期摘要保留原实例当前尚未报告的拒绝与等待抑制总数，真实完成后等待窗口以INFO报告恢复和剩余抑制数；不会因为观察取消重新开放已经占用的运行权。
 
 拒绝事实先成立并解除控制锁，再写诊断，输出堵塞不能阻止StopAdmission撤销旧路由。context仅关闭Done但Err仍为nil时，不具备取消或真实完成证据，返回固定入口错误并保留原执行域责任；Done始终只由全部真实任务及终态日志退出后发布。
+
+
+## 通知运行时的启动窗口
+
+`NewNotificationRuntime(plan)` 将同代声明、启动期队列、登记窗口和唯一消费权组合为一个执行域。构造不创建任务或客户端；有引用时立即提供 `Producer`、`Route` 和 `MetricsSource`，这些入口始终指向同一队列。登记窗口中的通知可有界入队，尚未安装的default仍直接忽略；队列满时沿原规则丢弃新消息。
+
+宿主按顺序调用 `RegisterCustom`、`Prepare`、`TakeDispatcher`。Prepare先永久撤销新登记资格，再等待已受理登记及其日志真正退出，最后冻结命名实现。缺失实现允许准备成功，后续忽略且不回退default。Prepare失败或异常会停止生产并禁止领取消费者，旧队列不会借关闭阶段发送。
+
+TakeDispatcher只能在完整Prepare及其生效日志退出后领取一次；启用时交付原队列dispatcher，无引用时交付nil及false，也消耗本次领取资格。领取本身不启动任务，宿主须在自己的就绪屏障通过后调用返回执行域的Start或Run。返回句柄重赋不改变运行时保留的原执行责任。
+
+`StopAdmission` 无I/O同时撤销登记和全部旧路由生产权。`Close(ctx)` 沿原dispatcher停止、有限排干或未启动清队列，并等待已受理登记、Prepare和领取的实际调用及日志退出；期限或取消只结束本次观察，业务实现的defer仍受原执行域管理。失败的半完成Prepare不允许重开，Close在实际清理后返回 `ErrNotificationRuntimeInterrupted`。业务仍拥有渠道客户端，只能在运行时实际全部退出后释放。
+
+生命周期同时最多受理1024项登记或阶段调用，超出返回 `ErrNotificationRuntimeBusy`，不累计无界登记等待。Snapshot中的Operations表示仍在原栈执行的登记、封口和领取，Preparing包含封口生效日志，Prepared不单独授予领取权；Closed要求dispatcher真实完成且Operations为零。原panic与Goexit沿调用栈保留，异常封口先停止生产，不展开异常正文。
+
+该运行时提供显式阶段组合，尚未自动安装到Application或ServiceRunner，也不自动解析SQL告警规则。配置、来源依赖、实际就绪屏障、受管任务及客户端关闭顺序由宿主明确连接；不能用TakeDispatcher代替应用已经就绪的事实。

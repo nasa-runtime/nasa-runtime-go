@@ -447,7 +447,7 @@ cross_datasource或cross_driver。禁止事务模式保留独立执行门禁先�
 不可将该布尔值用于跨调用缓存或绕过后续门禁。
 资格检查与槽入口共享监测器的原observer；成功检查不增加任何获取样本。
 无事务的可选模式只选择后续原池路径，取消由实际执行入口检查；该返回不代表剩余预算可用。
-MySQL Mapper资格入口使用此检查；直接Source.Conn及PostgreSQL Mapper资格入口不因构造监测器自动改接。
+MySQL和PostgreSQL Mapper资格入口使用此检查；直接Source.Conn不因构造监测器自动改接。
 
 ## 原池诊断指标Reader
 

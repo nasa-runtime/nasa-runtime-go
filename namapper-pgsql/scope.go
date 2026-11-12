@@ -30,29 +30,16 @@ type boundCall[T any] struct {
 // - args：对象图稳定的实际参数；事务内在嵌套范围核对，池外先核对再取池，只复制外层列表。
 // 返回：完整值或零值与失败；事务内先保留rollback-only，普通借用保持真实关闭和诊断责任但不能撤销自动提交副作用。
 func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, error) {
+	requirement := natx.TransactionRequired
+	switch binding.mode {
+	case "auto":
+		requirement = natx.TransactionOptional
+	case "never":
+		requirement = natx.TransactionForbidden
+	}
 	guard := func(ctx context.Context) error {
-		if binding.mode == "never" {
-			// never的原事务拒绝必须先于普通取消预检，已经取消的子context也不能恢复提交资格。
-			if err := natx.RequireIndependentContext(ctx); err != nil {
-				var zero T
-				binding.observe(ctx, 0, zero, false, false)
-				return binding.fail("source", err)
-			}
-			return nil
-		}
-		if _, err := binding.client.source.Conn(ctx); err != nil {
-			if binding.mode == "auto" && err == natx.ErrNoTx {
-				return nil
-			}
-			var zero T
-			binding.observe(ctx, 0, zero, false, false)
-			return binding.fail("source", err)
-		}
-		if cause := ctx.Err(); cause != nil {
-			// 原事务中的取消也必须保留为嵌套失败，不能因逻辑调用尚未进入SQL就恢复外层提交资格。
-			err := binding.client.source.Run(ctx, func(context.Context) error {
-				return cause
-			})
+		// 原监测器先保留控制拒绝及计数；never先于取消，无事务auto仍由逻辑入口裁决取消。
+		if _, err := binding.client.waitMonitor.CheckTransactionScope(ctx, requirement); err != nil {
 			var zero T
 			binding.observe(ctx, 0, zero, false, false)
 			return binding.fail("source", err)

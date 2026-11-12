@@ -299,6 +299,49 @@ ErrConnectionWaitMetricsPrecision，不静默舍入在途数；histogram的sum�
 原精确纳秒仍由Observer.Snapshot保留。桶为非累积存储，由中立文本出口求前缀和，饱和证据继续保留。
 每个等待单元自洽，跨单元及来源不承诺同时；公开Catalog、描述符及Snapshot副本修改不影响Reader。
 
+## 原池诊断指标Reader
+
+`NewConnectionPoolMetricsSource(config)`把原Source实际借用的sql.DB统计接入中立Reader，
+直接适配Collector及已有Prometheus、HTTP出口。它只在Snapshot时读取本地db.Stats，
+不探测数据库、取得连接、采样轮询或接管池关闭；Source的MaxTransactions、MaxSessions、MaxConnections
+是业务额度，不能代替SDK池上限。
+
+```go
+config := natx.DefaultConnectionPoolMetricsConfig()
+config.Sources = []natx.Source{
+    *orders,
+    *ledger,
+}
+poolReader, err := natx.NewConnectionPoolMetricsSource(config)
+if err != nil {
+    return err
+}
+```
+
+Sources最多64个原值句柄，MySQL及pq/pgx分别使用固定mysql、postgresql标签。
+空目录得到空Catalog；零值、不支持的驱动及同driver与datasource标签碰撞整体拒绝，
+不能按同名重建来源或公开身份描述合并池。构造时冻结真实原状态和目录，公开Source变量重赋不改绑。
+不同名称的原Source可以借用同一宿主池，此时按各自固定名称报告同一池，不应将这些别名相加为独立物理池总数。
+
+| 指标 | 固定标签与含义 |
+| --- | --- |
+| natx_pool_connections | datasource、driver、state；state为total、idle、in_use |
+| natx_pool_max_connections | datasource、driver；真实SDK MaxOpenConnections配置 |
+
+每池固定四条gauge序列，零值保留。total和idle来自同次Stats读取，in_use使用total减idle的饱和差，
+即使近似状态出现idle大于total也不下溢。Go的最大连接数为0表示不设上限，输出保留0，
+不能解释成连接不可用，也不从Source业务额度补出一个有限上限。
+
+单池一次读取、跨池近似，不是远端服务器、代理或物理清理协议的完成证据。
+Source.StopAdmission或Close仅处理原业务责任，不关闭宿主池；Reader仍可报告池状态，
+SDK已经归还的数量也不证明pgx底层清理或Source日志已经退出。
+宿主实际关闭池后读取反映SDK当前规模，Reader不会为了恢复旧规模发起连接。
+
+CatalogLimits和DomainLimits在构造时审计两族及全部固定标签组合，Snapshot另审计完整标签字节预算。
+任何预算不足、取消、负SDK值或超过2^53的gauge整体拒绝，不截断或舍入为其它数量。
+默认目录和快照句柄保持原中立身份，可与等待Reader组合，每个来源合计309条序列。
+它不包含等待结果、Source容量、拒绝、事务槽控制或通知，也不改变任何连接或业务路由。
+
 ## 原来源等待日志许可
 
 NewConnectionWaitLogPolicy(source, acquire, transactionSlot)为已经构造的原Source冻结两份完整等待政策。

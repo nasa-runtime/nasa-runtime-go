@@ -69,13 +69,8 @@ func NewConnectionWaitMetricsSource(config ConnectionWaitMetricsConfig) (*Connec
 			return nil, ErrConnectionWaitMetricsInvalid
 		}
 		identity := observer.state.source.identity
-		driver := ""
-		switch identity.Driver {
-		case "github.com/go-sql-driver/mysql.MySQLDriver":
-			driver = "mysql"
-		case "github.com/lib/pq.Driver", "github.com/jackc/pgx/v5/stdlib.Driver":
-			driver = "postgresql"
-		default:
+		driver, valid := connectionMetricDriver(identity.Driver)
+		if !valid {
 			return nil, ErrConnectionWaitMetricsInvalid
 		}
 		key := [2]string{
@@ -137,6 +132,21 @@ func NewConnectionWaitMetricsSource(config ConnectionWaitMetricsConfig) (*Connec
 	}
 	state.catalog = *catalog
 	return &ConnectionWaitMetricsSource{state: state}, nil
+}
+
+// connectionMetricDriver 业务作用：将实际受支持SQL驱动投影到固定指标后端，不从来源名、DSN或请求猜测驱动。
+// 参数说明：
+// - description：原Source构造时读取的实际驱动类型描述。
+// 返回：MySQL或PostgreSQL协议标签及true，其它驱动拒绝，不授予SQL或来源资格。
+func connectionMetricDriver(description string) (string, bool) {
+	switch description {
+	case "github.com/go-sql-driver/mysql.MySQLDriver":
+		return "mysql", true
+	case "github.com/lib/pq.Driver", "github.com/jackc/pgx/v5/stdlib.Driver":
+		return "postgresql", true
+	default:
+		return "", false
+	}
 }
 
 // connectionWaitMetricDescriptors 业务作用：描述取池与事务槽六个固定族，避免请求、任务或错误扩张指标名称与标签。

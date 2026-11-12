@@ -17,7 +17,7 @@ type CachedFirstQuery[T any] struct {
 // - config：同CachedQueryConfig，codec必须明确编码零或一项集合；不同fetch形状须使用分别授权的namespace，不能与完整集合混存。
 // 返回：One与Optional入口；不验证结果唯一性，缺失的One冷回源不写缓存，Optional可以缓存零项集合。
 func NewCachedFirstQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedFirstQuery[T], error) {
-	cached, err := newCachedQuery(ctx, query, config, true)
+	cached, err := newCachedQuery(ctx, query, config, true, false)
 	if err != nil {
 		return nil, err
 	}

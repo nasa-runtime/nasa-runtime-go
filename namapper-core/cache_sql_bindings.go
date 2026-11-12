@@ -24,6 +24,7 @@ const (
 	CacheSQLText
 	CacheSQLBytes
 	CacheSQLTimestampMicros
+	CacheSQLJSON
 )
 
 type CacheSQLParameter struct {
@@ -52,14 +53,18 @@ type cacheSQLArgumentState struct {
 
 // NewCacheSQLBindings 业务作用：冻结prepared位置的完整参数合同，使SQL规范值与缓存身份只能按同一声明生成。
 // 参数说明：
-// - parameters：最多4096个位置，Kind必须是有效标量、字节或UTC微秒时间类型，Nullable显式允许SQL NULL；空列表合法。
+// - parameters：最多4096个位置，Kind必须是有效标量、字节、UTC微秒时间或JSON类型；JSON不接受Nullable，其余类型可显式允许SQL NULL；空列表合法。
 // 返回：独立绑定声明；无效类型或位置超限拒绝，不调用宿主方法、不执行SQL或缓存。
 func NewCacheSQLBindings(parameters []CacheSQLParameter) (*CacheSQLBindings, error) {
 	if len(parameters) > MaxCacheArgs {
 		return nil, ErrCacheIdentityCapacity
 	}
 	for _, parameter := range parameters {
-		if parameter.Kind < CacheSQLBool || parameter.Kind > CacheSQLTimestampMicros {
+		if parameter.Kind < CacheSQLBool || parameter.Kind > CacheSQLJSON {
+			return nil, ErrCacheSQLBindingInvalid
+		}
+		// JSON null与SQL NULL的共享摘要相同，但数据库值不同；在声明阶段拒绝混用资格。
+		if parameter.Kind == CacheSQLJSON && parameter.Nullable {
 			return nil, ErrCacheSQLBindingInvalid
 		}
 	}
@@ -118,7 +123,7 @@ func (b *CacheSQLBindings) Bind(args []any) (*CacheSQLArguments, error) {
 // 参数说明：
 // - parameter：原位置的类型与可空性。
 // - value：尚未分配副本的稳定参数，nil字节切片按SQL NULL处理，非nil空切片仍是空字节值。
-// 返回：规范基础值、字节视图、UTC微秒time.Time或nil，以及完整JSON大小；不兼容值或超限拒绝。
+// 返回：规范基础值、字节视图、UTC微秒time.Time、受检JSON句柄或nil，以及完整JSON大小；不兼容值或超限拒绝。
 func normalizeCacheSQLValue(parameter CacheSQLParameter, value any) (any, int, error) {
 	if _, callback := value.(driver.Valuer); callback {
 		return nil, 0, ErrCacheSQLBindingType
@@ -183,6 +188,10 @@ func normalizeCacheSQLValue(parameter CacheSQLParameter, value any) (any, int, e
 			}
 			return canonical, len(cacheSQLTimestampText(canonical)) + 2, nil
 		}
+	case CacheSQLJSON:
+		if jsonValue, ok := value.(CacheSQLJSONValue); ok && jsonValue.state != nil {
+			return jsonValue, jsonValue.state.jsonBytes, nil
+		}
 	}
 	return nil, 0, ErrCacheSQLBindingType
 }
@@ -205,7 +214,7 @@ func cacheSQLTimestampText(timestamp time.Time) string {
 // cacheSQLValueIdentity 业务作用：把完整预检后的规范SQL值编码为共享JSON摘要，不从任意业务对象另取缓存身份。
 // 参数说明：
 // - name：本包按prepared位置生成的有界名称，不参与字段摘要。
-// - value：整批预算已通过的规范标量、字节、UTC微秒时间或nil。
+// - value：整批预算已通过的规范标量、字节、UTC微秒时间、JSON句柄或nil。
 // 返回：独立不可变参数；字节值按JSON整数数组编码，与SQL NULL及文本保持区别。
 func cacheSQLValueIdentity(name string, value any) (*CacheArg, error) {
 	switch typed := value.(type) {
@@ -223,6 +232,9 @@ func cacheSQLValueIdentity(name string, value any) (*CacheArg, error) {
 		return CacheStringArg(name, typed)
 	case time.Time:
 		return CacheStringArg(name, cacheSQLTimestampText(typed))
+	case CacheSQLJSONValue:
+		state := typed.state
+		return freezeCacheArg(name, state.encoded, state.scalar, state.scalarAvailable, state.valueDepth, state.valueNodes)
 	case []byte:
 		encoded := make([]byte, 0, 2+4*len(typed))
 		encoded = append(encoded, '[')
@@ -240,13 +252,16 @@ func cacheSQLValueIdentity(name string, value any) (*CacheArg, error) {
 
 // Values 业务作用：交付与缓存摘要同源的规范SQL值，业务或驱动改写交付字节不能改变参数组的后续身份。
 // 参数说明: 无。
-// 返回：基础值、非nil字节切片、UTC微秒time.Time或nil组成的独立列表，字节逐项复制；零值参数组拒绝。
+// 返回：基础值、非nil字节切片、UTC微秒time.Time或nil组成的独立列表，JSON交付与身份同源的string，字节逐项复制；零值参数组拒绝。
 func (a *CacheSQLArguments) Values() ([]any, error) {
 	if a == nil || a.state == nil {
 		return nil, ErrCacheSQLBindingInvalid
 	}
 	values := append(make([]any, 0, len(a.state.values)), a.state.values...)
 	for index, value := range values {
+		if jsonValue, ok := value.(CacheSQLJSONValue); ok {
+			values[index] = string(jsonValue.state.encoded)
+		}
 		if encoded, ok := value.([]byte); ok {
 			values[index] = append(make([]byte, 0, len(encoded)), encoded...)
 		}

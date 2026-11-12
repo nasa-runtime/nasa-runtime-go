@@ -221,6 +221,7 @@ SQL适配器须先在原来源责任内解除指针与driver.Valuer；本入口�
 | CacheSQLText | 合法UTF8字符串及名称类型，交付string |
 | CacheSQLBytes | 最多1024个uint8元素的切片及名称类型，交付独立[]byte |
 | CacheSQLTimestampMicros | time.Time，交付移除单调时钟、转为UTC并向下截断到微秒的time.Time |
+| CacheSQLJSON | NewCacheSQLJSONValue产生的值，交付与缓存身份同源的JSON正文string，不接受Nullable |
 
 有符号、无符号、布尔、文本、浮点与时间声明不相互转换，不接受uintptr、任意对象、数组或嵌套列表。
 Nullable为true时允许SQL NULL；nil字节切片按NULL处理，非nil空字节切片保留为空字节值。
@@ -232,6 +233,13 @@ CacheSQLTimestampMicros只接受标准time.Time及其类型别名，不接受具
 实际SQL值与缓存身份都先截断至微秒，同一瞬间的时区表示及同一微秒内的纳秒差异共享身份。
 时间身份使用UTC RFC3339字符串，小数按无、三位或六位表达；文本参数不自动解析成时间。
 该声明适用于数据库微秒精度；更低精度列的舍入、会话时区和SQL转换仍由宿主配置，不能假设任意列具有相同语义。
+
+NewCacheSQLJSONValue接收本包已冻结的CacheArg标量、列表或对象，固定原材料，不调用任意JSON、文本或Valuer方法。
+调用方传入返回的CacheSQLJSONValue值；它不实现driver.Valuer，只能由显式CacheSQLJSON声明转换为SQL文本。
+对象成员沿CacheObjectArg的固定顺序，数字保留既有整数与有限浮点JSON语义，所有结构仍受既有单值预算约束。
+JSON null是正文为null的JSON值，不能代替SQL NULL；CacheSQLJSON与Nullable同时声明会整体拒绝，nil及零值句柄也拒绝。
+这是为了避免两种不同数据库值共享null摘要；需要SQL NULL的查询应使用独立参数合同与命名空间。
+宿主SQL须显式选择数据库的JSON类型转换；普通文本声明仍把JSON外观视为文本，不根据正文自动推断类型。
 
 每个身份仍使用前述共享JSON合同，字节切片编码为整数数组，文本、空数组与null各不相同。
 单参数JSON最多1MiB，完整列表累计最多4MiB，复用同一值仍逐位置计量；

@@ -14,6 +14,14 @@
 
 `Fields` 显式交付字段副本及独立的可选指针，nil与显式空串不同。构造输入、返回副本的后续修改不改变消息。`Notification` 可共享，不持有原始大尾部；零值尚未构造，读取会失败。普通格式化与slog只展示固定类型名，JSON不自动输出私有字段。需要输出到渠道时由业务通过 `Fields` 映射自己的协议，禁止把显式字段副本直接交给普通诊断日志。
 
+## 冻结部署身份
+
+`NewNotificationIdentity(NotificationIdentityFields)` 在政策装配时冻结Service、Instance及可选Environment、Cluster，后续事件共享同一份有界部署归属。每字段使用原消息的128个Unicode字符上限及控制字符清理，合计至多512个字符；保留前缀中的非法UTF-8拒绝，不扫描或保留大尾部。显式空输入合法，nil与可选空串保持不同；零值NotificationIdentity尚未构造，读取或创建消息会拒绝。
+
+`identity.NewNotification(fields)` 以原冻结身份覆盖输入的四个同名字段，再沿NewNotification完整验证其它事件内容；调用方提供的同名身份字段不参与事件归属或验证。消息ID、事件、严重度、时间、驱动、数据源、用途、SQL及其它内容仍由明确的生产规则提供，不会被身份对象自动生成或推断。身份本身不读取环境、不保证跨进程唯一性，也不授予数据库来源或渠道鉴权权限。
+
+`Fields` 显式读取值副本及独立可选指针；修改构造输入、返回字段或某条消息的字段不能改变后续事件身份。普通格式化与slog只显示固定身份类型名，JSON不隐式公开字段。构造和消息映射不调用渠道、登记全局状态、分配worker或进行日志I/O。
+
 ## 失败与重试证据
 
 `Notifier.Notify` 同步接收调用方context，并等待自己的I/O和defer真正结束，返回 `NotifyReceipt` 或 `NotifyError`。适配器不得自行派生失去监督的后台任务。`Accepted` 只证明下游受理，不证明最终用户收到；`MessageID` 不得包含凭据或响应正文。
@@ -87,6 +95,6 @@
 
 当前组件提供消息、适配接口、进程直接入口、有界队列、完整投递观察与指标Reader、失败及预算合同，不创建worker、网络连接或自动配置装配。未实现持久送达、跨副本去重或与SQL事务共同提交，通知失败不能改写已确认的数据库结果。SQL与连接生命周期见 [natx](../natx/README.md) 和 [namapper-core](../namapper-core/README.md)。
 
-通知渠道声明和统一预算可由 [napp](../napp/README.md) 从同一配置快照投影为显式计划，并建立受控命名实现登记和冻结目录；计划、登记与运行资源装配分别由宿主调用。
+通知渠道声明和统一预算可由 [napp](../napp/README.md) 从同一配置快照投影为显式计划，并建立受控命名实现登记和冻结目录；宿主可显式组合计划、登记与运行资源，或通过ServiceOptions.Notifications接入ServiceRunner的登记窗口和共享就绪屏障。
 
-需要受管投递时，napp提供由宿主显式启动和关闭的notification dispatcher，约束真实并发、隔离单个执行异常并等待真实排干；nanotify-core自身仍不创建worker。
+需要受管投递时，napp提供显式notification dispatcher及可选Service生命周期装配，约束真实并发、隔离单个执行异常并等待真实排干；nanotify-core自身仍不创建worker。

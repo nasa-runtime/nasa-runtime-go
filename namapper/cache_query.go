@@ -10,11 +10,12 @@ import (
 )
 
 type CachedQueryConfig[T any] struct {
-	Cache     *core.SingleFlightMapperL2Cache
-	Codec     *core.CacheCodec[[]T]
-	Catalog   *core.MapperCacheCatalog
-	Namespace string
-	TTLMillis *uint64
+	Cache      *core.SingleFlightMapperL2Cache
+	Codec      *core.CacheCodec[[]T]
+	Catalog    *core.MapperCacheCatalog
+	Namespace  string
+	TTLMillis  *uint64
+	Parameters []core.CacheSQLParameter
 }
 
 // CachedQuery 在原普通来源借用中读取固定集合缓存；原事务路径直接执行查询，不读写共享缓存。
@@ -27,16 +28,16 @@ type cachedQueryState[T any] struct {
 	cache     core.SingleFlightMapperL2Cache
 	codec     core.CacheCodec[[]T]
 	namespace string
-	field     string
 	ttl       *uint64
+	bindings  core.CacheSQLBindings
 }
 
-// NewCachedQuery 业务作用：把无绑定参数的auto或never集合查询与原缓存、类型codec及完整授权域冻结为独立声明。
+// NewCachedQuery 业务作用：把auto或never集合查询与固定参数合同、原缓存、类型codec及完整授权域冻结为独立声明。
 // 参数说明：
 // - ctx：独立启动context，不允许SQL作用域，冻结声明后才读取宿主预算。
-// - query：原固定MySQL来源的集合查询，必须没有prepared绑定且模式为auto或never。
-// - config：原owner、有效集合codec、HasCachedQuery为true的固定目录项、以mysql:原Source名称:开头的完整业务命名空间及可选毫秒TTL。
-// 返回：只缓存集合Run的独立句柄；不执行SQL或缓存，不提供参数化、单行、标量或流缓存，关闭owner仍在实际调用时拒绝。
+// - query：原固定MySQL来源的集合查询，模式为auto或never。
+// - config：原owner、有效集合codec、HasCachedQuery固定目录项、以mysql:原Source名称:开头的完整业务域、可选TTL及与prepared数量完全相同的Parameters。
+// 返回：只缓存集合Run的独立句柄；不执行SQL或缓存，不提供单行、标量或流缓存，关闭owner仍在实际调用时拒绝。
 func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedQuery[T], error) {
 	if ctx == nil || query == nil || query.state == nil || config.Cache == nil || config.Codec == nil || config.Catalog == nil {
 		observePreparation(ctx, false)
@@ -44,9 +45,14 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 	}
 	frozenQuery, cache, codec, catalog := *query, *config.Cache, *config.Codec, *config.Catalog
 	state := frozenQuery.state
-	if state.binds != 0 || state.scalar || state.mode != "auto" && state.mode != "never" || !strings.HasPrefix(config.Namespace, "mysql:"+state.client.identity.Name+":") {
+	if state.binds != len(config.Parameters) || state.scalar || state.mode != "auto" && state.mode != "never" || !strings.HasPrefix(config.Namespace, "mysql:"+state.client.identity.Name+":") {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
+	}
+	bindings, err := core.NewCacheSQLBindings(config.Parameters)
+	if err != nil {
+		observePreparation(ctx, false)
+		return nil, err
 	}
 	if err := codec.Validate(); err != nil {
 		observePreparation(ctx, false)
@@ -72,7 +78,7 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
-	field, err := core.CacheHashKey(state.sql, nil)
+	_, err = core.CacheHashKey(state.sql, nil)
 	if err != nil {
 		observePreparation(ctx, false)
 		return nil, err
@@ -82,7 +88,7 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 		cache:     cache,
 		codec:     codec,
 		namespace: strings.Clone(config.Namespace),
-		field:     field,
+		bindings:  *bindings,
 	}
 	if config.TTLMillis != nil {
 		ttl := *config.TTLMillis
@@ -101,7 +107,7 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // Run 业务作用：在原普通来源责任内合并缓存未命中，同源事务中始终使用原事务视图并绕过共享缓存。
 // 参数说明：
 // - ctx：原总预算，cachehit仍取得原普通连接；来源关闭、事务模式及实际参数门禁先于缓存。
-// - args：当前无绑定声明必须为空，不能另行提供与SQL无关的缓存身份。
+// - args：按冻结Parameters提供的实际值，Valuer及指针先同步解除，SQL与摘要只使用同一份规范快照；无绑定声明仍必须为空。
 // 返回：完整独立集合切片；缓存或codec失败传播且不自动回源，命中不增加数据库尝试，回源才计真实SQL。
 func (q *CachedQuery[T]) Run(ctx context.Context, args []any) ([]T, error) {
 	if q == nil || q.state == nil || ctx == nil {
@@ -109,7 +115,34 @@ func (q *CachedQuery[T]) Run(ctx context.Context, args []any) ([]T, error) {
 		return nil, ErrInvalid
 	}
 	state := q.state
-	return state.query.run(ctx, args, state.runPooled)
+	var field string
+	arguments := func(ctx context.Context, values []any) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := resolveArguments(values); err != nil {
+			return err
+		}
+		bound, err := state.bindings.Bind(values)
+		if err != nil {
+			return err
+		}
+		canonical, err := bound.Values()
+		if err != nil {
+			return err
+		}
+		// 规范SQL值与身份来自同一私有参数组，回调后不能再从另一份可变业务输入构造摘要。
+		copy(values, canonical)
+		field, err = bound.HashKey(state.query.state.sql)
+		if err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+	cache := func(ctx context.Context, scope *core.MapperCallScope, category *int, load func() ([]T, error)) ([]T, error) {
+		return state.runPooled(ctx, scope, category, field, load)
+	}
+	return state.query.run(ctx, args, cache, arguments)
 }
 
 // runPooled 业务作用：在已经接纳的原Source借用中读取、解码或回源，不让缓存命中绕过来源关闭和真实排干。
@@ -117,15 +150,16 @@ func (q *CachedQuery[T]) Run(ctx context.Context, args []any) ([]T, error) {
 // - ctx：原普通连接context，缓存和codec沿用该预算，不另建后台loader。
 // - scope：本次原逻辑路径，只有真正进入SQL才转为database。
 // - category：为缓存、codec及结果容量保留原固定阶段。
+// - field：同一次规范SQL参数快照生成的完整字段，不接受独立业务缓存参数。
 // - load：原连接上的完整查询、资源关闭及数据库观察。
 // 返回：命中结果或真实回源结果，历史格式在完整解码后按当前codec回写；任何失败无部分交付，不自动重试。
-func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperCallScope, category *int, load func() ([]T, error)) ([]T, error) {
+func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperCallScope, category *int, field string, load func() ([]T, error)) ([]T, error) {
 	*category = 0
 	if err := scope.SetPath(core.MapperCallCache); err != nil {
 		return nil, err
 	}
 	var loaded []T
-	result, err := s.cache.GetOrLoad(ctx, s.namespace, s.field, s.ttl, func(original context.Context) ([]byte, error) {
+	result, err := s.cache.GetOrLoad(ctx, s.namespace, field, s.ttl, func(original context.Context) ([]byte, error) {
 		var err error
 		loaded, err = load()
 		if err != nil {
@@ -162,7 +196,7 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 		// 仅完整受检结果可迁移；普通Put没有代际栅栏，不能保证与并发业务清理或回填的全局顺序。
 		encoded, err := s.codec.Encode(ctx, values)
 		if err == nil {
-			err = s.cache.Put(ctx, s.namespace, s.field, encoded, s.ttl)
+			err = s.cache.Put(ctx, s.namespace, field, encoded, s.ttl)
 		}
 		if err != nil {
 			return nil, queryFailure{

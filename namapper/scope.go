@@ -19,6 +19,7 @@ type boundCall[T any] struct {
 	execute      func(context.Context, natx.DBTX, []any, *int) (T, error)
 	transaction  func(context.Context, func() error, *int) error
 	pooledCache  func(context.Context, *core.MapperCallScope, *int, func() (T, error)) (T, error)
+	arguments    func(context.Context, []any) error
 	pooled       func(context.Context, *natx.Connection, []any, *int) (T, error)
 	fail         func(string, error) error
 	observe      func(context.Context, int, T, bool, bool)
@@ -100,6 +101,13 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 					slotEntered := false
 					_, err = binding.client.waitMonitor.WithTransactionConnection(sqlCtx, func(connectionCtx context.Context, conn natx.DBTX) error {
 						slotEntered = true
+						if binding.arguments != nil {
+							// 参数回调同样占用原SQL槽，重入不能在计算缓存身份时旁路事务独占权。
+							category = 1
+							if err := binding.arguments(connectionCtx, frozenArgs); err != nil {
+								return binding.fail("arguments", err)
+							}
+						}
 						// 数据库观察入口仍可能取消，只有真正异常退出才由外层改记aborted。
 						category = 2
 						var report core.MapperDatabaseReport

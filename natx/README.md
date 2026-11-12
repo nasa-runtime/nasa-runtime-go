@@ -284,6 +284,9 @@ purpose只有四种固定用途，outcome只有六类获取结果，status只有
 同一Source的独立观察域以及同名重建来源；不同原责任不能在出口暗中合并。
 需要多个client共同计量时，显式共享同一原Observer，并在目录中只登记一次。
 MySQL和PostgreSQL Mapper可通过ClientConfig.WaitObserver交入该Observer。
+只导出单个监测入口或client的原观察域时，也可直接调用monitor.MetricsSource(config)或
+client.WaitMetricsSource(config)，此时config.Observers必须为空，不允许外部目录覆盖原绑定。
+这些入口支持默认观察域，Reader继续读取原计数，不因公开句柄重赋改绑。
 
 每个来源固定50个结构化样本和305条展开序列，包含全部零值、六类结果、
 三个状态直方图的十五个有限桶、无限桶、sum/count及gauge。

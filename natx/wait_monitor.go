@@ -139,6 +139,20 @@ func (m *ConnectionWaitMonitor) Snapshot() ([]ConnectionWaitSnapshot, error) {
 	return m.state.observer.Snapshot()
 }
 
+// MetricsSource 业务作用：为当前原来源的完整等待域建立固定指标Reader，调用方无需取得或重建内部观察句柄。
+// 参数说明：
+// - config：固定目录和标签域预算，Observers必须为空，不能用外部来源覆盖本入口的原绑定。
+// 返回：仅包含本监测入口原观察域的独立Reader；零值或外部目录声明拒绝，不取池或取得Source关闭权。
+func (m *ConnectionWaitMonitor) MetricsSource(config ConnectionWaitMetricsConfig) (*ConnectionWaitMetricsSource, error) {
+	if m == nil || m.state == nil || len(config.Observers) != 0 {
+		return nil, ErrConnectionWaitMetricsInvalid
+	}
+	// 只能从已经绑定的真实观察域生成目录，不能把调用方同名来源或另一组统计拼进该入口。
+	observer := m.state.observer
+	config.Observers = []*ConnectionWaitObserver{&observer}
+	return NewConnectionWaitMetricsSource(config)
+}
+
 // String 业务作用：格式化监测入口时隐藏来源、政策及内部完整统计。
 // 参数说明: 无。
 // 返回：固定类型标识，不读取业务或连接材料。

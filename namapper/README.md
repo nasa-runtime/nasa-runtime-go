@@ -655,8 +655,19 @@ ConnectionWaits返回五个独立固定快照，含Open、六类完成量、succ
 Source与逻辑调用仍持有实际责任，SQL与流Active保持各自的边界。
 完整等待统计不受日志启用、阈值或冷却影响，WaitLogs继续只表示延迟事件许可。
 固定桶、饱和及统计边界见[natx完整等待观察](../natx/README.md#固定原来源完整等待观察)。
-需要指标出口时，将显式共享的WaitObserver交给[natx固定等待指标Reader](../natx/README.md#固定等待指标reader)，
-再接Collector或HTTP入口。本接口不自动导出等待系列、不创建队列或事务连接槽，不取代Source生命周期。
+需要指标出口时，可直接使用默认或显式观察域：
+
+```go
+waitReader, err := client.WaitMetricsSource(natx.DefaultConnectionWaitMetricsConfig())
+if err != nil {
+    return err
+}
+```
+
+该入口只绑定本client实际使用的原观察域，config.Observers必须为空，不能从外部重绑来源。
+Reader持续读取原计数，client或Source公开变量重赋不改绑已构造Reader，不取得Source关闭权。
+多来源整批目录仍可将显式共享的WaitObserver交给[natx固定等待指标Reader](../natx/README.md#固定等待指标reader)。
+随后由宿主接Collector或HTTP入口；本接口不自动导出等待系列、不创建队列或事务连接槽，不取代Source生命周期。
 
 ## 观测
 

@@ -220,6 +220,17 @@ func (c *Client) ConnectionWaits() ([]natx.ConnectionWaitSnapshot, error) {
 	return c.state.waitMonitor.Snapshot()
 }
 
+// WaitMetricsSource 业务作用：为本client实际使用的完整取池统计创建固定Reader，默认观察域也能显式接入指标出口。
+// 参数说明：
+// - config：等待指标的完整目录和标签域预算，Observers必须为空，不能重绑本client的来源。
+// 返回：持有原观察域的独立Reader，包含显式共享该域的其它使用者；零值client拒绝，不执行SQL或接管生命周期。
+func (c *Client) WaitMetricsSource(config natx.ConnectionWaitMetricsConfig) (*natx.ConnectionWaitMetricsSource, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrInvalid
+	}
+	return c.state.waitMonitor.MetricsSource(config)
+}
+
 // Calls 业务作用：读取本client固定目录的逻辑调用快照，不把查询声明或缓存路径伪装成物理SQL指标。
 // 参数说明: 无。
 // 返回：独立方法快照；client零值或空指针拒绝，不暴露池、连接串或SQL模板。

@@ -367,6 +367,13 @@ GetOrLoad接收原context、命名空间、字段、可选毫秒TTL及同步load
 | MapperCacheHitAfterWait | 取得字段许可后复读命中，没有执行本调用loader |
 | MapperCacheLoaded | 本调用复读仍未命中，loader及缓存写入均确认完成 |
 
+GetOrLoadOptional使用相同原预算、容量、TTL政策及互斥表，loader额外返回found事实。
+found为false且没有错误时，编码必须为空；返回MapperCacheAbsent与空Bytes，不调用Put，也不进行负缓存。
+后续调用或同字段等待者仍复读缓存并执行自己的loader，不能沿用前一调用的业务缺失结论。
+found为true时空编码仍是可写入及命中的真实值；false同时返回非空编码使用ErrMapperCacheInvalid拒绝。
+loader错误仍是错误，原预算失效也不能发布确认缺失；这些情况均不转换为MapperCacheAbsent。
+普通GetOrLoad保持原三种成功状态，不会把空编码当作业务缺失。
+
 空编码可命中，通过独立found标记与未命中区分。取得字段许可后必须再次读取，
 前一个调用失败时后一个调用使用自身loader重新加载，失败不会被当作共享成功或缓存未命中。
 每个调用持有自身原context；等待者取消只退出自身，当前实际回源继续按其自己的预算执行。

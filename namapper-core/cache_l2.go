@@ -51,6 +51,7 @@ const (
 	MapperCacheHit MapperCacheLoadState = iota + 1
 	MapperCacheHitAfterWait
 	MapperCacheLoaded
+	MapperCacheAbsent
 )
 
 type MapperCacheLoad struct {
@@ -218,6 +219,37 @@ func (c *SingleFlightMapperL2Cache) GetOrLoad(ctx context.Context, key, hashKey 
 		observeMapperCache(ctx, true, ErrMapperCacheInvalid)
 		return result, ErrMapperCacheInvalid
 	}
+	return c.getOrLoad(ctx, key, hashKey, ttlMilliseconds, func(ctx context.Context) ([]byte, bool, error) {
+		encoded, err := loader(ctx)
+		return encoded, true, err
+	})
+}
+
+// GetOrLoadOptional 业务作用：在同一有界合并加载责任内区分完整编码与业务确认缺失，不把缺失当失败或写成空缓存。
+// 参数说明：
+// - ctx：原预算与任务身份，取消不提前释放真实后端或loader责任。
+// - key：包含完整来源与业务授权域的命名空间。
+// - hashKey：实际SQL及同源参数快照生成的字段。
+// - ttlMilliseconds：与普通加载相同的原写入政策，即使可能缺失仍须有效。
+// - loader：同步回源，found为false时编码必须为空；错误优先，缺失不缓存、不作为其它等待者的共享结果。
+// 返回：命中或加载时保留原三个状态；回源确认缺失为MapperCacheAbsent和空Bytes，不调用Put，后续调用仍自行回源。
+func (c *SingleFlightMapperL2Cache) GetOrLoadOptional(ctx context.Context, key, hashKey string, ttlMilliseconds *uint64, loader func(context.Context) ([]byte, bool, error)) (MapperCacheLoad, error) {
+	return c.getOrLoad(ctx, key, hashKey, ttlMilliseconds, loader)
+}
+
+// getOrLoad 业务作用：为普通与可缺失回源共用原准入、实际完成诊断及完整合并加载生命周期。
+// 参数说明：
+// - ctx：原执行预算，不刷新期限。
+// - key：原授权命名空间。
+// - hashKey：原字段身份。
+// - ttlMilliseconds：入口冻结的原TTL。
+// - loader：有效同步回源，返回编码、存在事实及原错误。
+// 返回：完整状态与原原因，参数拒绝零后端调用，真实SDK及defer结束后才归还owner责任。
+func (c *SingleFlightMapperL2Cache) getOrLoad(ctx context.Context, key, hashKey string, ttlMilliseconds *uint64, loader func(context.Context) ([]byte, bool, error)) (result MapperCacheLoad, err error) {
+	if loader == nil {
+		observeMapperCache(ctx, true, ErrMapperCacheInvalid)
+		return result, ErrMapperCacheInvalid
+	}
 	ttl := mapperCacheTTL(ttlMilliseconds)
 	state, err := c.enter(ctx, key, hashKey, false)
 	if err != nil {
@@ -239,9 +271,9 @@ func (c *SingleFlightMapperL2Cache) GetOrLoad(ctx context.Context, key, hashKey 
 // - key：原命名空间。
 // - hashKey：原查询字段。
 // - ttl：入口私有TTL副本。
-// - loader：取得当前字段许可并复读未命中后才执行的同步回源。
-// 返回：命中或完成写回的独立值；写入不确定时返回失败，不自动重跑loader。
-func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey string, ttl *uint64, loader func(context.Context) ([]byte, error)) (MapperCacheLoad, error) {
+// - loader：取得当前字段许可并复读未命中后才执行的同步回源，明确缺失时不产生缓存写入。
+// 返回：命中、完成写回或确认缺失；写入不确定时返回失败，不自动重跑loader。
+func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey string, ttl *uint64, loader func(context.Context) ([]byte, bool, error)) (MapperCacheLoad, error) {
 	if validator, ok := s.config.Inner.(mapperCacheTTLValidator); ok {
 		if err := validator.validateWriteTTL(ttl); err != nil {
 			return MapperCacheLoad{}, err
@@ -294,9 +326,16 @@ func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey st
 			State: MapperCacheHitAfterWait,
 		}, nil
 	}
-	value, err = loader(ctx)
+	value, found, err = loader(ctx)
 	if err = mapperCacheResult(ctx, err); err != nil {
 		return MapperCacheLoad{}, err
+	}
+	if !found {
+		if len(value) != 0 {
+			return MapperCacheLoad{}, ErrMapperCacheInvalid
+		}
+		// 确认缺失只属于本次实际回源，不能写入空编码或让其它等待者继承未经自身确认的结果。
+		return MapperCacheLoad{State: MapperCacheAbsent}, nil
 	}
 	if len(value) > s.config.MaxValueBytes {
 		return MapperCacheLoad{}, ErrMapperCacheCapacity

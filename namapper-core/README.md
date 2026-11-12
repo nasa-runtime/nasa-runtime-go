@@ -500,6 +500,41 @@ Allowed、Suppressed、PendingSuppressed均饱和不回绕；单元自洽而非�
 本策略不执行日志、数据库、通知或配置装配；[MySQL](../namapper/README.md#执行错误日志)与
 [PostgreSQL](../namapper-pgsql/README.md#执行错误日志)适配器默认或显式绑定原政策，并保留原来源及保护责任。
 
+## 显式有界SQL通知策略
+
+NewMapperAlertPolicy(catalog, thresholds, identity, slow, executionError)冻结原方法目录、
+原慢阈值、[通知部署身份](../nanotify-core/README.md)和两个具体AlertRoute。
+NewMapperAlertPolicyWithMethods接收MapperAlertMethodConfig完整覆盖表；目录外、重复或超量整体拒绝。
+ValidateCatalog只接受原目录，公开句柄重新赋值或同名新目录不重绑政策。
+
+DefaultMapperAlertRules返回两路默认停用规则：慢通知warning、60000毫秒冷却，
+执行错误通知error、30000毫秒冷却，均不带SQL、模板预算1024字符。
+完整默认及覆盖规则即使停用也须满足四种严重度、0至86400000毫秒冷却、128至4096字符模板预算。
+零路由表示未接线，不验证渠道客户端或登记全局通知服务。
+
+TryNotify(method, outcome, duration)只接受原方法、固定数据库结果和非负数据库活跃时长。
+流调用必须排除消费者时间，不能使用逻辑调用、连接获取或完整流寿命代替。
+正常、未命中、取消及panic不属于执行错误；达到原慢阈值时仍可命中慢通知。
+已启用且接线的执行错误优先，即使冷却抑制、队列已满或停止，也不补发慢通知；
+错误规则停用或未接线时才允许慢规则独立命中。两类通知与日志分别裁决。
+
+每方法一个慢窗口和十六个固定错误窗口，不按请求、错误文本或数据库码增加单元。
+零冷却每次允许，正冷却使用单调时钟，到点允许，没有定时补发。
+许可先于消息构造，EnqueueFull、EnqueueStopping及未安装default的EnqueueIgnored均消耗冷却。
+未匹配、未接线及被抑制时不构造消息、SQL副本或事件ID。
+
+消息四项部署身份冻结，Driver、Datasource、Operation、Method来自原目录，
+Duration和Outcome来自显式执行事实，不读取请求context、TraceID、绑定参数或原始错误。
+只有获许可且IncludeSQL为true才附带原prepared模板，按Unicode字符有界裁剪并清理控制字符。
+ID由实例指纹、墙钟毫秒及进程共享不回绕序号组成；序号耗尽拒绝新消息，
+不能据此推断跨进程唯一性或持久去重。Selected与Allowed分别表示候选和冷却许可；
+Sequence非零后EnqueueOutcome才是实际TrySend结果。入队不代表渠道送达。
+
+Snapshot按原方法及固定窗口提供Matched、Allowed、Suppressed、Enqueued、Full、Stopping、
+Ignored、Invalid、Exhausted和Saturated；计数饱和不回绕，每窗口自洽，跨窗口及队列非原子快照。
+本策略只尝试有界队列，不执行Notifier、日志、数据库、后台任务或等待，不取得队列关闭权。
+当前为显式入口；创建策略不会自动接入MySQL/PostgreSQL client或应用SQL配置。
+
 ## 独立逐行执行观察
 
 NewMapperStreamObserver按原静态目录预留固定单元，ObserveMapperStream只接受同一原目录中Operation

@@ -5,17 +5,19 @@ import (
 	"log/slog"
 	"strings"
 
+	"nasa/nalog"
 	core "nasa/namapper-core"
 	"nasa/natx"
 )
 
 type CachedQueryConfig[T any] struct {
-	Cache      *core.SingleFlightMapperL2Cache
-	Codec      *core.CacheCodec[[]T]
-	Catalog    *core.MapperCacheCatalog
-	Namespace  string
-	TTLMillis  *uint64
-	Parameters []core.CacheSQLParameter
+	Cache       *core.SingleFlightMapperL2Cache
+	Codec       *core.CacheCodec[[]T]
+	Catalog     *core.MapperCacheCatalog
+	Namespace   string
+	TTLMillis   *uint64
+	Parameters  []core.CacheSQLParameter
+	CacheErrors core.MapperCacheErrorPolicy
 }
 
 // CachedQuery 在原普通来源借用中读取固定集合缓存；原事务路径直接执行查询，不读写共享缓存。
@@ -31,13 +33,15 @@ type cachedQueryState[T any] struct {
 	ttl       *uint64
 	bindings  core.CacheSQLBindings
 	maximum   int
+	errors    core.MapperCacheErrorPolicy
+	degraded  nalog.EventGate
 }
 
 // NewCachedQuery 业务作用：把auto或never集合查询与固定参数合同、原缓存、类型codec及完整授权域冻结为独立声明。
 // 参数说明：
 // - ctx：独立启动context，不允许SQL作用域，冻结声明后才读取宿主预算。
 // - query：原固定MySQL来源的集合查询，模式为auto或never。
-// - config：原owner、有效集合codec、HasCachedQuery固定目录项、以mysql:原Source名称:开头的完整业务域、可选TTL及与prepared数量完全相同的Parameters。
+// - config：原owner、有效集合codec、HasCachedQuery固定目录项、完整mysql来源业务域、可选TTL、精确Parameters及冻结CacheErrors政策。
 // 返回：只缓存集合Run的独立句柄；不执行SQL或缓存，不提供单行、标量或流缓存，关闭owner仍在实际调用时拒绝。
 func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedQuery[T], error) {
 	return newCachedQuery(ctx, query, config, false, false)
@@ -47,7 +51,7 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // 参数说明：
 // - ctx：独立启动预算与任务身份。
 // - query：原不可变SQL与行映射声明。
-// - config：完整缓存、codec、目录及固定参数合同。
+// - config：完整缓存、codec、目录、固定参数及错误政策。
 // - first：首行入口只接受零或一项编码结果，普通集合沿用原MaxRows。
 // - scalar：是否要求原查询声明单列标量，保持结果形状与实际SQL门禁一致。
 // 返回：独立缓存声明，构造不执行SDK或SQL，不转授事务内共享缓存能力。
@@ -58,7 +62,7 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 	}
 	frozenQuery, cache, codec, catalog := *query, *config.Cache, *config.Codec, *config.Catalog
 	state := frozenQuery.state
-	if state.binds != len(config.Parameters) || state.scalar != scalar || state.mode != "auto" && state.mode != "never" || !strings.HasPrefix(config.Namespace, "mysql:"+state.client.identity.Name+":") {
+	if state.binds != len(config.Parameters) || state.scalar != scalar || state.mode != "auto" && state.mode != "never" || !strings.HasPrefix(config.Namespace, "mysql:"+state.client.identity.Name+":") || config.CacheErrors != core.MapperCacheErrorsStrict && config.CacheErrors != core.MapperCacheErrorsBypass {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
@@ -103,6 +107,7 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 		namespace: strings.Clone(config.Namespace),
 		bindings:  *bindings,
 		maximum:   state.maximum,
+		errors:    config.CacheErrors,
 	}
 	if first {
 		binding.maximum = 1
@@ -132,7 +137,7 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // 参数说明：
 // - ctx：原总预算，cachehit仍取得原普通连接；来源关闭、事务模式及实际参数门禁先于缓存。
 // - args：按冻结Parameters提供的实际值，Valuer及指针先同步解除，SQL与摘要只使用同一份规范快照；无绑定声明仍必须为空。
-// 返回：完整独立集合切片；缓存或codec失败传播且不自动回源，命中不增加数据库尝试，回源才计真实SQL。
+// 返回：完整独立集合切片；默认严格传播缓存或codec失败，显式绕过只运行尚未开始的原一次SQL或交付已完整值，命中不增加数据库尝试。
 func (q *CachedQuery[T]) Run(ctx context.Context, args []any) ([]T, error) {
 	return q.run(ctx, args, false, false)
 }
@@ -202,8 +207,9 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 		return nil, err
 	}
 	var loaded []T
+	loadedOK := false
 	var missing error
-	result, err := s.cache.GetOrLoadOptional(ctx, s.namespace, field, s.ttl, func(original context.Context) ([]byte, bool, error) {
+	result, report, err := s.cache.GetOrLoadOptionalWithReport(ctx, s.namespace, field, s.ttl, func(original context.Context) ([]byte, bool, error) {
 		var err error
 		loaded, err = load()
 		if err != nil {
@@ -214,11 +220,26 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 			}
 			return nil, false, err
 		}
+		loadedOK = true
 		*category = 3
 		encoded, err := s.codec.Encode(original, loaded)
 		return encoded, true, err
 	})
 	if err != nil {
+		if loadedOK && report.LoaderCompleted && (report.Stage == core.MapperCacheStageLoader || report.Stage == core.MapperCacheStageWrite) {
+			reason := "encode"
+			if report.Stage == core.MapperCacheStageWrite {
+				reason = "write"
+			}
+			// 已完整执行的SQL只能交付本次原值；编码或写回失败不能取得第二次SQL执行资格。
+			if s.bypassCache(ctx, reason) {
+				*category = 0
+				return loaded, nil
+			}
+		} else if !report.LoaderStarted && report.Stage == core.MapperCacheStageRead && s.bypassCache(ctx, "read") {
+			// 原缓存SDK已实际退出，后续SQL仍由原Source借用持有；不重新进入缓存或派生后台加载。
+			return load()
+		}
 		if missing != nil {
 			// 缺失后原预算失效仍是取消，不能借已有缺失分类把实际后续失败变成正常业务未命中。
 			*category = 0
@@ -229,14 +250,19 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 		}
 	}
 	if result.State == core.MapperCacheAbsent {
+		s.recoverCache(ctx)
 		return nil, missing
 	}
 	if result.State == core.MapperCacheLoaded {
+		s.recoverCache(ctx)
 		return loaded, nil
 	}
 	*category = 3
 	values, rewrite, err := s.codec.Decode(ctx, result.Bytes)
 	if err != nil {
+		if s.bypassCache(ctx, "decode") {
+			return load()
+		}
 		return nil, queryFailure{
 			stage: "cache_decode",
 			cause: err,
@@ -256,12 +282,17 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 			err = s.cache.Put(ctx, s.namespace, field, encoded, s.ttl)
 		}
 		if err != nil {
+			if s.bypassCache(ctx, "rewrite") {
+				*category = 0
+				return append(make([]T, 0, len(values)), values...), nil
+			}
 			return nil, queryFailure{
 				stage: "cache_rewrite",
 				cause: err,
 			}
 		}
 	}
+	s.recoverCache(ctx)
 	// 不把宿主复用的外层切片直接交给业务，元素对象图仍遵守原codec的业务所有权合同。
 	return append(make([]T, 0, len(values)), values...), nil
 }

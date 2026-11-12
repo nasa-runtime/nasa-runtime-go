@@ -69,7 +69,7 @@ func (s *singleFlightMapperCacheState) releaseFlight(identity [2]string, flight 
 	s.mu.Unlock()
 }
 
-// leave 业务作用：在真实后端、loader、defer及终态诊断退出后归还调用责任，关闭观察不能提前放行依赖释放。
+// leave 业务作用：在真实后端、loader、票据执行或撤销及终态诊断退出后归还责任，关闭观察不能提前放行依赖释放。
 // 参数说明: 无。
 // 返回：减少原在途数；关闭门禁及其诊断也已完成时发布排干事实。
 func (s *singleFlightMapperCacheState) leave() {
@@ -115,7 +115,7 @@ func (c *SingleFlightMapperL2Cache) StopAdmission() error {
 	return nil
 }
 
-// Close 业务作用：先停止新调用，再按原观察预算等待全部同步后端及loader真正退出。
+// Close 业务作用：先停止新调用，再按原观察预算等待全部同步后端、loader及清理票据真正结束。
 // 参数说明：
 // - ctx：本次等待预算，超时只结束观察，不释放实际调用责任或刷新其预算。
 // 返回：排干确认后nil；取消或期限保留关闭态及在途责任，可再次观察，不调用后端Close。
@@ -143,7 +143,7 @@ func (c *SingleFlightMapperL2Cache) Close(ctx context.Context) error {
 	return nil
 }
 
-// Snapshot 业务作用：读取本包装器的真实调用与互斥规模，不访问后端或暴露业务缓存身份。
+// Snapshot 业务作用：读取本包装器的真实调用、尚未消费的清理票据与互斥规模，不访问后端或暴露业务缓存身份。
 // 参数说明: 无。
 // 返回：固定关闭、排干、在途及活跃字段数快照；零值拒绝，不将等待者数解释为数据库尝试量。
 func (c *SingleFlightMapperL2Cache) Snapshot() (MapperCacheSnapshot, error) {

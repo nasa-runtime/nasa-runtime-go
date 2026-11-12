@@ -298,7 +298,7 @@ LegacyJSON非nil时提供明确的JSONCacheCodecConfig，按原Go JSON类型映�
 | 配置 | 范围与含义 |
 | --- | --- |
 | Inner | 有效的宿主缓存实现，由宿主拥有生命周期 |
-| MaxInFlight | 1至4096，全部同步调用与等待者合计上限 |
+| MaxInFlight | 1至4096，全部同步调用、等待者与尚未完成的清理票据合计上限 |
 | MaxFlights | 1至MaxInFlight，同时保留的不同查询互斥数量 |
 | MaxKeyBytes | 1至MaxCacheHashKeyBytes，命名空间与字段的合计字节数 |
 | MaxValueBytes | 1至MaxCacheCodecBytes，单次交付或写入的编码上限 |
@@ -326,8 +326,8 @@ TTL的nil、零值及完整uint64均保留，具体过期语义由后端解释�
 后端与loader原错误直接返回，错误不会自动触发数据库重试，调用者按自身数据规则处理原材料。
 
 StopAdmission先关闭旧句柄的新调用准入，已接纳调用仍可完成写回。
-Close(ctx)等待真实后端、loader、defer及终态诊断退出；超时保留关闭态与实际在途责任，可再次观察。
-Snapshot报告Closed、Drained、InFlight及Flights，不输出缓存身份，也不将等待者计为SQL尝试。
+Close(ctx)等待真实后端、loader、清理票据、defer及终态诊断退出；超时保留关闭态与实际在途责任，可再次观察。
+Snapshot报告Closed、Drained、InFlight及Flights，InFlight包含尚未执行或撤销的清理票据；不输出缓存身份，也不将等待者计为SQL尝试。
 包装器不调用后端Close，宿主须先确认排干，再释放依赖。
 初始化、关闭准入、排干及故障恢复通过nalog.For("namapper-core")观察，
 拒绝与失败使用六个固定限频类别，不输出命名空间、SQL、缓存正文或原始错误，保留原任务身份。
@@ -362,6 +362,28 @@ Close等待正在执行的SDK、defer、全部余项及终态诊断退出，等�
 取消或部分失败不回滚已经确认的清理，也不自动重试失败目标。
 它不登记AfterCommit、不提供跨命名空间事务、持久投递或在途回源写回栅栏。
 命名空间完整授权及与实际事务成功提交的关联仍由调用方负责。
+
+## 可执行或撤销的清理票据
+
+`SingleFlightMapperL2Cache.ReserveClear(ctx, keys)`按完整批次的预算预检并冻结目标，
+在当前准入开放时占用一次MaxInFlight容量，返回MapperCacheClearReservation。
+预留不调用后端、不创建goroutine，也不自动登记事务回调。
+票据只能被Execute或Cancel消费一次，复制句柄不增加执行权。
+
+Execute(ctx)在执行者的原预算内运行完整清理，报告语义与ClearKeys相同；
+已经预留的工作可在StopAdmission后执行，无需重新取得关闭门禁。
+事务适配器必须在确认提交后传入原提交回调context，不能刷新执行期限。
+Cancel只撤销尚未执行的票据，不进行删除；已经开始执行时返回false，
+不取消SDK或提前归还其真实责任。回滚、提交未确认及登记失败都须显式撤销尚未执行的票据。
+
+Wait(ctx)只观察最终报告及原因，观察超时不会执行、撤销或释放票据。
+完成后可重复观察；取消观察预算与终态同时存在时，已可观察的终态优先。
+已消费票据的Execute返回ErrMapperCacheClearUsed，撤销后的Wait返回ErrMapperCacheClearCancelled。
+执行发生panic或Goexit时保持原展开语义，真实defer及诊断退出后，Wait以ErrMapperCacheClearAbnormal报告已尝试事实。
+
+获得票据者必须负责执行或撤销。遗忘票据会持续占用容量并阻止Close排干，
+关闭等待超时不回收票据；应先让原事务完成裁决，再确认缓存排干，最后释放借用的后端。
+该票据不证明事务已提交，不授予命名空间权限，不提供持久投递、跨键事务或在途回填栅栏。
 
 ## Redis Hash二级缓存
 

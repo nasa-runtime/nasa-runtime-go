@@ -233,6 +233,31 @@ I/O 期限；本包不强制终止任意宿主代码。panic 和 Goexit 保持�
 ErrCacheCodecCapacity，声明、零值及空 context 使用 ErrCacheCodecInvalid。这里的结果只表示
 编解码是否成功，不执行查询、读写缓存、失效或加载回退，也不撤销宿主回调的外部副作用。
 
+## 固定缓存失效目录
+
+`NewMapperCacheCatalog(metadata)`冻结启动期MapperCacheMetadata，明确Namespace、HasCachedQuery、
+ClearAlso及ClearWhen，不按运行期请求扩张目录。空目录合法，同一命名空间不能重复声明，
+正向及反向引用必须属于这份完整目录；名称为非空UTF8，按原字节区分且不做裁剪或规范化。
+
+| 预算 | 上限 |
+| --- | --- |
+| 命名空间数量 | 1024 |
+| 每个完整命名空间 | 256字节 |
+| ClearAlso和ClearWhen引用槽合计 | 16384，重复引用同样计量 |
+| 全部名称和引用的原UTF8字节合计 | 4MiB，重复出现逐次计量 |
+
+`ClearTargets(namespace, flushReferences)`只接受原目录中的发起命名空间。
+false时只返回当前命名空间；true时合并当前声明的ClearAlso，以及直接声明ClearWhen包含当前名称的命名空间。
+结果去重并按原UTF8字节排序，不继续沿新增目标递归展开；循环、自引用或重复边均不会放大为传递闭包。
+返回列表和Metadata副本可由调用者修改，不改变原图，并发读取无需改变目录或窗口。
+非法、重复或目录外声明及请求使用ErrMapperCacheCatalogInvalid，整份规模超限使用ErrMapperCacheCatalogCapacity。
+
+RequiresL2报告是否存在HasCachedQuery声明，供宿主在开放业务前核对后端是否已安装且符合实际生命周期。
+该标记不检查缓存连接、就绪或准入，命名空间也不充当SQL来源或租户授权凭证。
+本入口只计算计划，不执行删除、登记AfterCommit或确认提交结果；
+后续实际清理仍须使用原事务的成功提交事实、原缓存句柄及真实排干责任。
+它不提供持久失效投递、跨进程顺序或在途loader的回写栅栏。
+
 ## 具名缓存协议头与历史读取
 
 `NewVersionedCacheCodec[T](config)`返回同样的强类型CacheCodec，当前写入格式为：

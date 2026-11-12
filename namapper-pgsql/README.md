@@ -501,6 +501,8 @@ IncludeSQL必须显式启用，模板来自原目录并按Unicode字符预算清
 完整政策覆盖、SQL字符及冷却边界见[核心许可策略](../namapper-core/README.md#固定执行错误日志许可策略)。
 Client.ErrorLogs返回原目录乘16固定分类的Errors、Allowed、Suppressed、PendingSuppressed与Saturated独立快照；
 仅包含实际交该政策的失败，Errors在停用时仍累计，Allowed不证明实际写入成功。
+应用可用napp的[执行错误日志配置投影](../napp/README.md#mapper执行错误日志配置投影)，
+从原快照逐叶冻结全局、数据源和原方法设置，再显式提供ErrorLogPolicy。
 
 ## 观测与日志
 

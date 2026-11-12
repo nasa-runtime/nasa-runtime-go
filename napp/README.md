@@ -396,6 +396,65 @@ console、metrics、execution_error、acquire_wait、transaction_slot_wait、ale
 生成的policy。取消、读取失败或异常不交付部分政策，原错误引用保持；准备及恢复INFO，结构和期限WARN，
 主动取消INFO，来源或异常ERROR，固定类别限频且不输出配置值、目录名称、SQL或原错误正文。
 
+## Mapper执行错误日志配置投影
+
+ParseMapperErrorLogPolicy(ctx, resolution, catalog)和ConfigSnapshot.MapperErrorLogPolicy(ctx, catalog)
+从同一份已求值配置投影sql.observability.execution_error，返回值显式交给MySQL或PostgreSQL的
+ClientConfig.ErrorLogPolicy。它不创建client、数据库连接或后台任务，也不改变已经绑定的政策。
+
+```yaml
+sql:
+  observability:
+    execution_error:
+      log_enabled: true
+      log_level: error
+      log_cooldown_ms: 60000
+      include_sql: false
+      include_database_code: true
+      max_sql_chars: 2048
+    datasource_overrides:
+      orders:
+        execution_error:
+          log_level: warn
+    method_overrides:
+      "accounts.Reader.Find":
+        execution_error:
+          log_cooldown_ms: 0
+          include_database_code: false
+```
+
+```go
+errorPolicy, err := snapshot.MapperErrorLogPolicy(ctx, catalog)
+if err != nil {
+    return err
+}
+client, err := namapper.NewClient(startupCtx, namapper.ClientConfig{
+    Source:         orders,
+    Catalog:        catalog,
+    ErrorLogPolicy: errorPolicy,
+})
+if err != nil {
+    return err
+}
+```
+
+缺省使用启用、ERROR、零冷却、不带SQL、允许结构化数据库代码、2048字符。
+全局至数据源至完整方法逐叶继承，省略和空对象不重置上层，显式false和零冷却正常覆盖。
+六叶分别为log_enabled、log_level、log_cooldown_ms、include_sql、include_database_code及max_sql_chars；
+级别仅小写warn或error，冷却0至86400000毫秒，字符128至16384，布尔和整数不从字符串或浮点转换。
+停用仍验证完整声明，未知字段、null、错误类型或越界返回ErrMapperErrorLogConfigInvalid。
+
+覆盖只接受原catalog内的精确方法和数据源，不为目录外名称建立隐藏状态。
+含点方法名或来源名仍须为来源解码、Resolver及FileConfig的Overlay显式选择
+[AllowLiteralKeys](../naml/README.md#显式字面对象键)，键不展开或改名。
+本入口只解释execution_error；已知console、metrics、slow_sql、等待、通知和dispatcher子树只验证对象形状，
+不取得其叶子验证或启用权限。慢政策需要独立调用前述投影，两份政策可交同一client显式绑定。
+
+原Resolution、ConfigSnapshot版本及catalog在宿主context回调前捕获，新快照和公开句柄重赋不改绑已生成政策。
+取消、读取失败或异常不交付部分结果；原错误引用保持，固定准备、拒绝和恢复日志不输出配置值、目录名、SQL或原错误文本。
+实际错误优先级、分类冷却和SQL及代码权限见[核心政策](../namapper-core/README.md#固定执行错误日志许可策略)，
+来源、容量、关闭及异常的保护诊断仍由适配器独立承担。
+
 ## 静态初始化屏障
 
 `NewServiceWithInitializers(components, initializers, tasks)`和`NewBatchWithInitializers(resources, initializers, workload, options)`把一次性初始化放在全部显式资源Prepare之后、任何组件Start、受管任务或Batch正文之前。初始化计划在资源I/O前冻结，可使用显式条件工厂，不使用包init或运行期动态注册；Service的Hosted项可暂存受管任务。

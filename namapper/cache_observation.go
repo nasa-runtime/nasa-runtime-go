@@ -12,6 +12,21 @@ func (c *Client) CacheEvents() (*core.MapperCacheEventReader, error) {
 	return c.state.cacheEvents.Reader()
 }
 
+// CacheMetrics 业务作用：从本client实际使用的原缓存统计域构造独立指标源，避免宿主用同名新目录拼接标签和计数。
+// 参数说明：
+// - limits：覆盖原完整方法目录及十二类事件的系列预算，每方法需要十三条系列。
+// 返回：只读结构化指标源，可显式导出Prometheus或中立快照；零值client或不足预算拒绝，不执行SQL或安装全局出口。
+func (c *Client) CacheMetrics(limits core.MapperMetricsLimits) (*core.MapperCacheMetricsSource, error) {
+	reader, err := c.CacheEvents()
+	if err != nil {
+		return nil, err
+	}
+	return core.NewMapperCacheMetricsSource(core.MapperCacheMetricsConfig{
+		Reader: reader,
+		Limits: limits,
+	})
+}
+
 // recordCacheEvent 业务作用：在原方法已经确认的挂点累计固定事件，观察不改变SQL、缓存或事务结果。
 // 参数说明：
 // - method：本client冻结目录内的原方法。

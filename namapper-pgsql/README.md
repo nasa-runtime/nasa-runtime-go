@@ -1,5 +1,8 @@
 # namapper-pgsql
 
+使用应用托管SQL来源时，可通过[napp原SQLSource准备绑定](../napp/README.md#同一原sqlsource准备postgresql-mapper)
+在原组件Prepare中取得同来源、目录、阈值和通知队列的客户端，支持实际pq与pgx驱动。客户端不取得池或队列关闭权。
+
 固定命名来源的 PostgreSQL 强类型集合、必需单行、可选单行、单列标量、同步逐行查询及 INSERT、UPDATE、DELETE 命令。结构化节点生成
 `$1`、`$2` 等真实 prepared 参数；查询按冻结模式加入原 Source 的活跃事务或借用原普通池，跨来源及同名新代际在 SQL 前
 拒绝。行映射、宿主回调、Rows/Stmt 关闭及终态诊断完成前保留原来源责任。

@@ -1991,6 +1991,27 @@ Prepare封口、停止或Scope改写后拒绝交付；满日志输出不会提�
 固定准备和恢复INFO、取消INFO、资格及期限WARN、未知和异常ERROR，固定门禁限频；
 诊断保留context任务标识，不输出SQL、连接材料或部署身份。
 
+## 同一原SQLSource准备PostgreSQL Mapper
+
+`SQLNotificationPlan.BindPostgreSQLMapper(ctx, scope, sourceOwner, config)`沿上述原来源、Prepare、
+目录、阈值及通知私有计划合同，为[PostgreSQL Mapper](../namapper-pgsql/README.md)创建客户端。
+实际Source驱动须为pq或pgx的database/sql适配器，不按目录中的driver文本推断实际后端。
+
+```go
+client, err := plan.BindPostgreSQLMapper(ctx, scope, "orders", namapper_pgsql.ClientConfig{
+    Catalog: catalog,
+})
+if err != nil {
+    return err
+}
+```
+
+config的Source、AlertPolicy和SlowThresholds同样由原来源与计划提供；可选日志及等待政策在宿主回调前捕获，
+并沿PostgreSQL客户端原资格验证。具体资源的原池、容量、Gate、resource owner及取池通知子计划不匹配时拒绝，
+任意SQLTransactions实现不能作为替代证据。构造、诊断和最终权限复验保留真实来源借用责任，
+不额外Ping或执行SQL，不接管池或队列关闭；后续执行保留原SQLState分类及同源事务边界。
+准备与恢复INFO、取消INFO、资格及期限WARN、未知及异常ERROR，固定门禁限频且不输出SQL或连接材料。
+
 ## SQL来源的同代取池通知绑定
 
 给 `NewSQLSourceComponent` 的 `SQLSourceOptions.AcquireAlertPlan` 提供原ConnectionAcquireAlertPlan，并把该计划的 `Notifications()` 结果交给同一ServiceRunner的 `ServiceOptions.Notifications`。构造SQL组件时固定计划句柄，检查原SourceConfig的池指针、名称、事务容量、会话容量、普通借用容量和已有通知政策完全相同；改动任一项都会在连接之前拒绝，公开句柄重赋不改变已经声明的绑定。

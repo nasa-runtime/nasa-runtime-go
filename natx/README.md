@@ -165,7 +165,7 @@ Close等待超时不释放它们。日志panic或Goexit沿原事务回滚和驱�
 `ObserveConnectionWait(ctx, observer, source, kind, purpose, action)`围绕同步获取动作及其defer，
 返回原值、独立ConnectionWaitReport和原错误。宿主须先完成实际来源准入，
 action只包含真实获取，不包含后续SQL、消费者、业务锁或日志；观察层不证明任意回调实际取过连接，
-也不自动包裹Source、Mapper或迁移器。事务槽观察类别不提供连接槽或内部排队实现。
+也不自动包裹Source、Mapper或迁移器。该通用观察函数不建立连接槽；实际受管事务连接使用下述WithTransactionConnection。
 
 入口已取消、身份或参数无效不执行action、不产生报告或完成样本。
 开始后的取消不提前归还在途，action真实返回的成功仍按成功计量；
@@ -233,9 +233,47 @@ SDK成功后，即使清理证据、BEGIN、业务、日志或最终关闭失败
 Snapshot返回所绑定observer的五个固定完整快照，包含其它显式共享该observer的调用，
 与日志许可Snapshot各自独立。统计层不取代Source的准入或关闭，宿主仍等待Source真实排干。
 
-旧Source入口只有显式使用监测入口才加入该observer；本入口不自动包装Mapper或迁移器，
+旧Source入口只有显式使用监测入口才加入该observer；这三个SDK入口不自动包装Mapper或迁移器，
 不建立事务连接槽、Prometheus指标源、桥接器、通知或池诊断。Source旧入口在报告、observer和取池超时通知均停用时
 保持没有新增计时和取消读取，原显式报告及日志入口继续沿同一SDK完成边界。
+
+## 原事务连接的独占执行范围
+
+`Source.WithTransactionConnection(ctx, action)`只加入当前原Source的活跃事务，
+以同步回调界定同一物理事务连接的独占执行范围。缺少事务时返回ErrNoTx，不隐式BEGIN或取池。
+已占用时立即返回ErrTxConnectionBusy，不排队等待持有者；递归调用也不会等待自己释放。
+竞争拒绝、正文错误、取消或异常会保留原事务首次失败，忽略这些失败也不能恢复外层提交资格。
+
+```go
+err := orders.Run(ctx, func(txCtx context.Context) error {
+    report, err := orders.WithTransactionConnection(txCtx,
+        func(operationCtx context.Context, conn natx.DBTX) error {
+            _, err := conn.ExecContext(operationCtx, "UPDATE accounts SET balance = balance - ? WHERE id = ?", amount, id)
+            return err
+        },
+    )
+    _ = report
+    return err
+})
+```
+
+回调必须同步完成SQL、关闭全部Rows和Stmt并等待子工作及defer，不能保存DBTX、断言底层事务后自行提交回滚，
+或把连接和结果带出回调。槽包含正文与终态诊断责任；日志阻塞或异常时也不提前释放。
+外层返回却留下未等待的槽正文时，事务先封口并保留rollback-only，等实际责任退出后才进行物理回滚；
+Source.Close的观察期限不代表连接、行关闭或defer已经结束。
+后续顺序调用可再次取得原槽，原事务结束后的context不能开启新执行范围。
+
+返回的ConnectionWaitReport固定Kind=ConnectionWaitTransactionSlot、Purpose=ConnectionPurposeDirect，
+只计实际尝试取得槽的时长，不包含SQL、连接持有、消费者或日志；成功为OK，忙槽为Other，
+预检、跨源或已有其它SQL作用域拒绝不产生获取样本。
+`ConnectionWaitMonitor.WithTransactionConnection`沿同一实际控制边界，把报告和完全相同的纳秒值写入
+原observer的第五单元，统计先于正文及可选等待日志完成，其它四个取池用途不产生样本。
+可选日志只对成功且超过事务槽阈值的获取发放许可，停用日志不影响完整统计。
+
+普通业务错误及异常ERROR、取消INFO、资格或busy及期限WARN；固定故障门禁限频，恢复只说明执行范围正常完成，
+不清除已保留的rollback-only。诊断保留任务标识，不输出SQL或任意错误正文。
+此控制只约束通过上述入口组织的访问；原Source.Conn、MandatoryConn及默认池入口不自动获得槽保护，
+也不改变其DBTX生命周期约定。调用方应避免将受管范围与同事务的原始并发访问混用。
 
 ## 固定等待指标Reader
 
@@ -277,7 +315,8 @@ Observers最多64项，空目录得到空Catalog；只接受已经绑定实际�
 | natx_transaction_slot_wait_in_flight | gauge | datasource、driver |
 
 purpose只有四种固定用途，outcome只有六类获取结果，status只有success、failure、cancelled。
-不按SQL、错误、任务或请求创建标签。事务槽族仅投影显式事务槽观察值，不实现或伪造连接槽。
+不按SQL、错误、任务或请求创建标签。事务槽族可投影实际monitor.WithTransactionConnection的完成事实，
+也可投影显式观察值；指标Reader本身不实现连接槽控制。
 当前Reader不包含拒绝、池连接数或通知系列，也不增加未知来源回退槽。
 
 固定标签不包含进程代际，同driver与datasource重复的条目整体拒绝，包括同一观察域重复、

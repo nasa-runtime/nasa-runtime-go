@@ -41,6 +41,7 @@ type txState struct {
 	mu            sync.Mutex
 	cause         error
 	closed        bool
+	slotHeld      bool
 	nested        sync.WaitGroup
 	running       int
 	notifications []*notificationState

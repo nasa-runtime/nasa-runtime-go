@@ -36,6 +36,7 @@ type clientState struct {
 	observer    *core.MapperCallObserver
 	database    *core.MapperDatabaseObserver
 	streams     *core.MapperStreamObserver
+	cacheEvents *core.MapperCacheObserver
 	slowLog     core.MapperSlowLogPolicy
 	errorLog    core.MapperErrorLogPolicy
 	alerts      *core.MapperAlertPolicy
@@ -175,6 +176,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
+	cacheEvents, err := core.NewMapperCacheObserver(&catalog)
+	if err != nil {
+		observePreparation(ctx, false)
+		return nil, ErrInvalid
+	}
 	client := &Client{state: &clientState{
 		source:      source,
 		identity:    identity,
@@ -182,6 +188,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observer:    observer,
 		database:    database,
 		streams:     streams,
+		cacheEvents: cacheEvents,
 		slowLog:     *slowLog,
 		errorLog:    *errorLog,
 		alerts:      alerts,

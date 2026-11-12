@@ -1793,6 +1793,52 @@ UserHook可用 `NotificationRoute(id)` 取得原固定队列路由并TrySend，�
 `runner.NotificationState()` 返回配置是否存在及原运行时快照；未进入准备时仅有原计划版本，Prepared或Taken不能代替整个Service的Ready，Closed也不能代替Service.ResourcesClosed。SQL与连接告警政策仍须显式编译并绑定这些路由，本装配不创建HTTP通知协议适配器、持久送达或跨副本去重。
 
 
+## SQL通知的统一配置计划
+
+`ParseSQLNotificationPlan(ctx, resolution, sources, catalog, identity)`从同一已求值配置冻结三类SQL通知。
+`ConfigSnapshot.SQLNotificationPlan`保留原快照版本。sources最多64个唯一且有效的原SourceConfig，
+尚未绑定AcquireAlert；catalog为实际Mapper使用的原静态目录，最多1024项，全部方法数据源须属于sources。
+构造前固定原配置、池及容量、方法目录和部署身份，不连接数据库、不建立队列或创建客户端。
+
+`sql.observability.alerts.slow_sql`与`execution_error`各有六个叶子：enabled、provider_ref、severity、
+cooldown_ms、include_sql、max_sql_chars。两路默认停用、default可选路由、不带SQL、1024字符预算；
+慢通知默认为warning和60000毫秒，执行错误默认为error和30000毫秒。严重度只接受info、warning、
+error、critical，冷却为0至86400000毫秒，通知模板预算为128至4096个Unicode字符。
+全局、datasource_overrides、method_overrides逐叶继承，省略保留上层值，空对象不重置。
+目录外覆盖、未知叶子、显式null、错误类型及停用规则中的非法预算均拒绝，整数不从字符串或浮点转换。
+
+取池超时保持下述五叶来源规则与用途边界，方法不能声明acquire_timeout。
+慢阈值沿同份slow_sql配置按全局、来源及方法继承，范围1至300000毫秒；
+`Thresholds(catalog)`只向同一原目录交付独立冻结句柄，供实际client的观察及通知共用。
+本入口同时验证slow_sql的现有叶子，但只交付阈值，不安装慢日志政策；其它已知SQL子树只检查对象形状。
+
+三类最终启用规则的渠道引用统一去重，最多32个；只有原方法实际使用的慢或错误规则参与收集。
+命名渠道须在同份notifications声明并启用，default不需要声明，停用规则仅验证引用语法。
+完整通知声明和dispatcher预算仍须合法。`Notifications()`返回合并引用对应的唯一原NotificationPlan，
+交给同一ServiceOptions.Notifications；`AcquireAlerts()`导出保持同一私有通知权威的取池子计划，
+可直接提供给SQLSourceOptions.AcquireAlertPlan。两个入口不重新解析配置，公开句柄重赋不改变绑定。
+
+```go
+plan, err := snapshot.SQLNotificationPlan(startupCtx, sources, catalog, identity)
+if err != nil {
+    return err
+}
+notificationPlan, err := plan.Notifications()
+if err != nil {
+    return err
+}
+acquirePlan, err := plan.AcquireAlerts()
+if err != nil {
+    return err
+}
+thresholds, err := plan.Thresholds(catalog)
+```
+
+Fields只交付版本、方法规则及独立来源用途副本，不暴露池、SQL、部署身份或路由绑定权限。
+通知计划必须来自上述同一原计划；仅版本号或字段相等不能替换准备期要求的私有身份。
+当前Mapper规则为配置元数据，具体MapperAlertPolicy及Prepare路由绑定仍由宿主显式处理；
+不会因解析成功就自动创建MySQL/PostgreSQL client、渠道worker或取得资源关闭权。
+
 ## 取池超时通知的同代配置计划
 
 `ParseConnectionAcquireAlertPlan` 从一份已求值Resolution投影 `sql.observability.alerts.acquire_timeout` 及数据源覆盖，并结合宿主显式提供的NotificationIdentity、最多64个原SourceConfig生成冻结计划。固定ConfigSnapshot提供同名方法以保留原快照版本。来源名称须唯一、配置有效，且AcquireAlert尚未绑定；计划保留原池与容量，不通过配置名称创建、替换或连接数据库。

@@ -1693,3 +1693,16 @@ sql:
 `Fields` 交付原快照版本、完整DispatcherConfig、有序渠道声明及有序引用的独立副本，修改返回值不改写计划。准备日志只含固定操作、版本和失败分类，保留任务身份，不输出渠道ID、配置值或原始错误。准备成功只表示声明合法，不证明实现、队列或worker已经生效。
 
 当前入口只准备通知计划，宿主负责从启用规则收集引用；它不自动发现SQL规则、不登记业务实现、不创建worker或改变数据库readiness。其它已知SQL观测直接子树仅检查对象形状，内部叶子由对应政策入口解释；不能把此入口通过视为全部SQL配置已经验收。含点的渠道ID须在配置解码和Resolution阶段显式允许字面键，并保持原样，不展开为路径。
+
+
+## 命名通知实现登记与冻结目录
+
+`NewNotificationProviderRegistry` 从原私有NotificationPlan建立独立登记域。宿主通过 `RegisterCustom` 在登记窗口提供业务 `Notifier`，再用 `Freeze` 一次封口并发布 `NotificationProviderDirectory`。登记只允许计划中已声明且启用的custom渠道，空接口、类型化nil、default、未知或停用渠道、重复登记和封口后登记均拒绝，不替换已登记实现。合法但未被规则引用的声明也可登记，目录只授予原规则引用范围内的解析资格。
+
+登记和封口不调用通知实现，不分配队列、不发送消息，也不接管客户端关闭。所有候选和封口映射有固定数量上限；命名实现图在封口时完整发布，之后不支持替换或重新开放登记。发布状态和解除控制锁均先于日志I/O，生效日志阻塞时 `Directory` 与 `Snapshot` 仍可读取已发布事实。
+
+`Directory` 在封口前返回 `ErrNotificationDirectoryNotReady`，封口后返回原目录的独立值句柄；重复 `Freeze` 返回 `ErrNotificationRegistrySealed`。`References` 提供原计划有序ID副本；`Resolve` 只接受这份引用目录，目录外名称返回固定错误。命名渠道返回封口时的共享实现，未提供实现为nil且无错误，由宿主忽略；不能因此回退到default。default每次读取nanotify-core进程入口，允许目录封口后由业务首次初始化进程能力；解析本身不会调用它。
+
+`Snapshot` 交付原快照版本、声明、登记和引用数量及Sealed状态。Sealed只表示目录已发布，不证明worker已经启动、消息已经投递或业务客户端可以关闭。业务实现须支持并发调用，宿主须在全部投递及其defer真实退出后再关闭自己拥有的客户端。登记和目录对象本身没有Close或卸载进程通知实现的权限。
+
+当前宿主仍须显式调用这些入口，独立登记域不自动接入UserHook或Prepare阶段，不创建受管worker、接收所有权或停机排干。登记与封口的固定诊断借用nalog，保留任务标识，隐藏渠道名、实现、通信材料与原始异常正文。

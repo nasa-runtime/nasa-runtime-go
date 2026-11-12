@@ -17,6 +17,7 @@ type boundCall[T any] struct {
 	streamReport *core.MapperStreamReport
 	rows         func(T) uint64
 	execute      func(context.Context, natx.DBTX, []any, *int) (T, error)
+	transaction  func(context.Context, func() error, *int) error
 	pooled       func(context.Context, *natx.Connection, []any, *int) (T, error)
 	fail         func(string, error) error
 	observe      func(context.Context, int, T, bool, bool)
@@ -25,7 +26,7 @@ type boundCall[T any] struct {
 // runBound 业务作用：统一固定来源、冻结事务模式和原事务独占槽，事务内失败先行，池外路径不隐式BEGIN或回退默认来源。
 // 参数说明：
 // - ctx：原调用预算；事务资格及是否可借池由冻结mode裁决，不刷新预算。
-// - binding：本包冻结的来源、方法、参数数量与执行适配，不接收请求动态路由。
+// - binding：本包冻结的来源、方法、参数数量与执行适配；可选事务动作在原嵌套责任内包围SQL，不接收请求动态路由。
 // - args：对象图稳定的实际参数；事务内在嵌套范围核对，池外先核对再取池，只复制外层列表。
 // 返回：完整值或零值与失败；事务内先保留rollback-only，普通借用保持真实关闭和诊断责任但不能撤销自动提交副作用。
 func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, error) {
@@ -90,43 +91,49 @@ func runBound[T any](ctx context.Context, binding boundCall[T], args []any) (T, 
 					category = 0
 					return binding.fail("source", err)
 				}
-				if err := scope.SetPath(core.MapperCallDatabase); err != nil {
-					return err
-				}
-				// 先取得原事务连接槽再进入数据库观察；竞争拒绝不能伪造一次物理SQL尝试。
-				slotEntered := false
-				_, err = binding.client.waitMonitor.WithTransactionConnection(sqlCtx, func(connectionCtx context.Context, conn natx.DBTX) error {
-					slotEntered = true
-					// 数据库观察入口仍可能取消，只有真正异常退出才由外层改记aborted。
-					category = 2
-					var report core.MapperDatabaseReport
-					var databaseCode string
-					var err error
-					value, report, err = observeBoundDatabase(connectionCtx, binding, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
-						var result T
-						// 数据库失败先由本层保留rollback-only，再允许分类访问宿主错误的Is、As或Unwrap。
-						cause := binding.client.source.Run(databaseCtx, func(operationCtx context.Context) error {
-							var cause error
-							result, cause = binding.execute(operationCtx, conn, frozenArgs, &category)
-							return cause
-						})
-						var rows uint64
-						if cause == nil {
-							rows = binding.rows(result)
-						}
-						return result, databaseCompletionWithCode(binding.kind, cause, category, rows, &databaseCode), cause
-					})
-					// SQL、结果资源及数据库诊断都退出后才归还槽，日志仍不进入数据库执行计时。
-					managedError = binding.client.observeDatabaseLogs(connectionCtx, binding.kind, category, report, binding.streamReport, databaseCode)
-					return err
-				})
-				if !slotEntered {
-					category = 0
-					if err != nil {
-						return binding.fail("source", err)
+				execute := func() error {
+					if err := scope.SetPath(core.MapperCallDatabase); err != nil {
+						return err
 					}
+					// 先取得原事务连接槽再进入数据库观察；竞争拒绝不能伪造一次物理SQL尝试。
+					slotEntered := false
+					_, err = binding.client.waitMonitor.WithTransactionConnection(sqlCtx, func(connectionCtx context.Context, conn natx.DBTX) error {
+						slotEntered = true
+						// 数据库观察入口仍可能取消，只有真正异常退出才由外层改记aborted。
+						category = 2
+						var report core.MapperDatabaseReport
+						var databaseCode string
+						var err error
+						value, report, err = observeBoundDatabase(connectionCtx, binding, func(databaseCtx context.Context) (T, core.MapperDatabaseCompletion, error) {
+							var result T
+							// 数据库失败先由本层保留rollback-only，再允许分类访问宿主错误的Is、As或Unwrap。
+							cause := binding.client.source.Run(databaseCtx, func(operationCtx context.Context) error {
+								var cause error
+								result, cause = binding.execute(operationCtx, conn, frozenArgs, &category)
+								return cause
+							})
+							var rows uint64
+							if cause == nil {
+								rows = binding.rows(result)
+							}
+							return result, databaseCompletionWithCode(binding.kind, cause, category, rows, &databaseCode), cause
+						})
+						// SQL、结果资源及数据库诊断都退出后才归还槽，日志仍不进入数据库执行计时。
+						managedError = binding.client.observeDatabaseLogs(connectionCtx, binding.kind, category, report, binding.streamReport, databaseCode)
+						return err
+					})
+					if !slotEntered {
+						category = 0
+						if err != nil {
+							return binding.fail("source", err)
+						}
+					}
+					return err
 				}
-				return err
+				if binding.transaction != nil {
+					return binding.transaction(sqlCtx, execute, &category)
+				}
+				return execute()
 			})
 			if !innerEntered {
 				category = 0

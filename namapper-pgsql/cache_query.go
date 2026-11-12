@@ -30,6 +30,7 @@ type cachedQueryState[T any] struct {
 	namespace string
 	ttl       *uint64
 	bindings  core.CacheSQLBindings
+	maximum   int
 }
 
 // NewCachedQuery 业务作用：把auto或never集合查询与固定参数合同、原缓存、类型codec及完整授权域冻结为独立声明。
@@ -39,6 +40,17 @@ type cachedQueryState[T any] struct {
 // - config：原owner、有效集合codec、HasCachedQuery固定目录项、以postgresql:原Source名称:开头的完整业务域、可选TTL及与prepared数量完全相同且不含CacheSQLUint64的Parameters。
 // 返回：只缓存集合Run的独立句柄；不执行SQL或缓存，不提供单行、标量或流缓存，关闭owner仍在实际调用时拒绝。
 func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedQuery[T], error) {
+	return newCachedQuery(ctx, query, config, false)
+}
+
+// newCachedQuery 业务作用：冻结集合或首行缓存的共同原来源和参数合同，不复制已有日志门禁或改写原查询状态。
+// 参数说明：
+// - ctx：独立启动预算与任务身份。
+// - query：原不可变SQL与行映射声明。
+// - config：完整缓存、codec、目录及固定参数合同。
+// - first：首行入口只接受零或一项编码结果，普通集合沿用原MaxRows。
+// 返回：独立缓存声明，构造不执行SDK或SQL，不转授事务内共享缓存能力。
+func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T], first bool) (*CachedQuery[T], error) {
 	if ctx == nil || query == nil || query.state == nil || config.Cache == nil || config.Codec == nil || config.Catalog == nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
@@ -96,6 +108,10 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 		codec:     codec,
 		namespace: strings.Clone(config.Namespace),
 		bindings:  *bindings,
+		maximum:   state.maximum,
+	}
+	if first {
+		binding.maximum = 1
 	}
 	if config.TTLMillis != nil {
 		ttl := *config.TTLMillis
@@ -107,7 +123,11 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 		return nil, err
 	}
 	observePreparation(ctx, true)
-	queryLogger.InfoContext(ctx, "PostgreSQL Mapper cached collection bound", "operation", "cached_query_bound", "source_generation", state.client.identity.Generation, "method_slot", state.slot)
+	operation, message := "cached_query_bound", "PostgreSQL Mapper cached collection bound"
+	if first {
+		operation, message = "cached_first_query_bound", "PostgreSQL Mapper cached first row bound"
+	}
+	queryLogger.InfoContext(ctx, message, "operation", operation, "source_generation", state.client.identity.Generation, "method_slot", state.slot)
 	return &CachedQuery[T]{state: binding}, nil
 }
 
@@ -117,6 +137,17 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // - args：按冻结Parameters提供的实际值，Valuer及指针先同步解除，SQL与摘要只使用同一份规范快照；无绑定声明仍必须为空。
 // 返回：完整独立集合切片；缓存或codec失败传播且不自动回源，命中不增加数据库尝试，回源才计真实SQL。
 func (q *CachedQuery[T]) Run(ctx context.Context, args []any) ([]T, error) {
+	return q.run(ctx, args, false, false)
+}
+
+// run 业务作用：共用同快照参数及原来源缓存入口，按冻结结果形状保留集合或首行的缺失与保护语义。
+// 参数说明：
+// - ctx：原调用预算和SQL作用域。
+// - args：按固定参数合同提供的实际值。
+// - first：是否只映射原SQL首行。
+// - required：是否必须存在首行，缓存空结果同样产生业务未命中。
+// 返回：完整有界集合或最多一项首行结果；required缺失在原控制域内处理，不能由外层包装补加失败。
+func (q *CachedQuery[T]) run(ctx context.Context, args []any, first, required bool) ([]T, error) {
 	if q == nil || q.state == nil || ctx == nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
@@ -147,9 +178,17 @@ func (q *CachedQuery[T]) Run(ctx context.Context, args []any) ([]T, error) {
 		return ctx.Err()
 	}
 	cache := func(ctx context.Context, scope *core.MapperCallScope, category *int, load func() ([]T, error)) ([]T, error) {
-		return state.runPooled(ctx, scope, category, field, load)
+		values, err := state.runPooled(ctx, scope, category, field, load)
+		if err == nil && required && len(values) == 0 {
+			*category = 7
+			return nil, queryFailure{
+				stage: "not_found",
+				cause: ErrNotFound,
+			}
+		}
+		return values, err
 	}
-	return state.query.run(ctx, args, cache, arguments)
+	return state.query.run(ctx, args, cache, arguments, first, required)
 }
 
 // runPooled 业务作用：在已经接纳的原Source借用中读取、解码或回源，不让缓存命中绕过来源关闭和真实排干。
@@ -166,20 +205,34 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 		return nil, err
 	}
 	var loaded []T
-	result, err := s.cache.GetOrLoad(ctx, s.namespace, field, s.ttl, func(original context.Context) ([]byte, error) {
+	var missing error
+	result, err := s.cache.GetOrLoadOptional(ctx, s.namespace, field, s.ttl, func(original context.Context) ([]byte, bool, error) {
 		var err error
 		loaded, err = load()
 		if err != nil {
-			return nil, err
+			if *category == 7 {
+				// 原SQL资源已关闭且确认必需首行缺失，只报告本次absence，不把它当缓存故障或写入空值。
+				missing = err
+				return nil, false, nil
+			}
+			return nil, false, err
 		}
 		*category = 3
-		return s.codec.Encode(original, loaded)
+		encoded, err := s.codec.Encode(original, loaded)
+		return encoded, true, err
 	})
 	if err != nil {
+		if missing != nil {
+			// 缺失后原预算失效仍是取消，不能借已有缺失分类把实际后续失败变成正常业务未命中。
+			*category = 0
+		}
 		return nil, queryFailure{
 			stage: "cache_load",
 			cause: err,
 		}
+	}
+	if result.State == core.MapperCacheAbsent {
+		return nil, missing
 	}
 	if result.State == core.MapperCacheLoaded {
 		return loaded, nil
@@ -192,7 +245,7 @@ func (s *cachedQueryState[T]) runPooled(ctx context.Context, scope *core.MapperC
 			cause: err,
 		}
 	}
-	if len(values) > s.query.state.maximum {
+	if len(values) > s.maximum {
 		*category = 4
 		return nil, queryFailure{
 			stage: "cache_rows",

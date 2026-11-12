@@ -1660,3 +1660,36 @@ if err != nil {
 导入 `nasa/napp`，当前模块以源码替换接入，见 [快速开始](../docs/quickstart.md)。配置通过本组件的 Go 构造参数和宿主依赖显式注入，不自动读取 Rust 的统一 YAML。
 
 [组件索引](../README.md) · [架构](../docs/architecture.md) · [运维](../docs/operations.md)
+
+
+## 通知声明的同代配置投影
+
+`ParseNotificationPlan` 从已经求值的Resolution读取 `notifications` 与 `sql.observability.dispatcher`；固定ConfigSnapshot通过 `NotificationPlan` 方法绑定原快照版本。两者同时冻结宿主显式提供的启用规则引用目录，全部验证后才交付 `NotificationPlan`，不读取渠道凭据、查询全局业务实现或执行网络I/O。
+
+```yaml
+notifications:
+  providers:
+    operations:
+      kind: custom
+      enabled: true
+sql:
+  observability:
+    dispatcher:
+      queue_capacity: 512
+      max_in_flight: 4
+      delivery_timeout_ms: 3000
+      shutdown_drain_timeout_ms: 3000
+      max_attempts: 1
+      retry_initial_backoff_ms: 250
+      retry_max_backoff_ms: 2000
+```
+
+渠道声明最多32个，ID遵循 [nanotify-core](../nanotify-core/README.md) 的ASCII名称边界。只接受 `kind: custom`，省略enabled为true；即使未引用或停用，未知字段、非法类型、显式null、非法名称和保留名称default也拒绝。通信协议、URL、token等材料由业务的独立配置根管理，不能放入此声明。
+
+通知配置以及sql、observability、dispatcher父节点必须是对象，空数组也拒绝。Rust serde可能把这些位置的空数组解释为缺省对象，Go保持明确的对象类型边界。
+
+引用目录须为最多32个唯一合法ID；default无需声明，其余必须已声明且启用，缺失或停用时不回退其它渠道。没有引用时仍检查全部声明和统一预算，但计划本身不分配队列。统一预算使用nanotify-core默认值与完整范围，数字必须是原生非负整数，字符串数字、浮点、布尔和null不能替代整数；只尝试一次也不放宽退避配置。
+
+`Fields` 交付原快照版本、完整DispatcherConfig、有序渠道声明及有序引用的独立副本，修改返回值不改写计划。准备日志只含固定操作、版本和失败分类，保留任务身份，不输出渠道ID、配置值或原始错误。准备成功只表示声明合法，不证明实现、队列或worker已经生效。
+
+当前入口只准备通知计划，宿主负责从启用规则收集引用；它不自动发现SQL规则、不登记业务实现、不创建worker或改变数据库readiness。其它已知SQL观测直接子树仅检查对象形状，内部叶子由对应政策入口解释；不能把此入口通过视为全部SQL配置已经验收。含点的渠道ID须在配置解码和Resolution阶段显式允许字面键，并保持原样，不展开为路径。

@@ -155,6 +155,16 @@ VerifiedToken.Principal、Times与Provenance显式交付原主体、整数时间
 返回句柄重赋或数组修改不会改写原已验证事实。零值token不能取得可信Principal，普通JSON不能构造其私有信任状态。
 结果不保留原token、签名或未知claims，不提供未验签claims入口；时间快照不重新核对当前时刻，也不授予跨请求持续权限。
 
+跨层provider交付可用CheckRequestBinding(token, verifiedAt)核对验证事实是否对应本次原输入及原验证时刻。
+verifiedAt须为调用provider前取得、保留单调信息的原time.Now值，且必须就是传给VerifyAccessToken的业务now。
+结果只额外保留私有SHA256摘要与原时刻，不输出摘要或原token；另一输入、另一时刻、缺失绑定或丢失单调信息均拒绝。
+该时刻不是全局唯一请求编号、外部fencing令牌或独立防重放存储，调用者应为每次认证重新取得自己的原时刻。
+
+摘要及原时刻匹配后，组件读取真实交付时刻，用原业务时钟加单调经过时间复验exp及原容差等时间约束；
+provider阻塞、摘要计算或墙钟回退不能续期，期限相等仍已失效。原有期公钥会额外复验当前停止及该事实使用的原取得期限，
+后来新公钥证据不能为旧事实续长。此检查不重新验签、不解析claims、不执行网络，不代替选择可信provider与原访问策略。
+错误沿ErrTokenRequestBinding、原时间类别或原有期类别返回；失败不改变Principal、Times和Provenance的历史读取语义。
+
 ## 固定远程JWKS来源
 
 ```go

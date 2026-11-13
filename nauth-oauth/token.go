@@ -76,6 +76,7 @@ type verifiedTokenState struct {
 	kid           string
 	keyGeneration uint64
 	times         TokenTimes
+	binding       *tokenRequestBinding
 }
 
 type TokenTimes struct {
@@ -252,6 +253,8 @@ func (v *Verifier) VerifyAccessToken(token string, now time.Time) (*VerifiedToke
 	if err != nil {
 		return nil, err
 	}
+	// 交付原验证输入与时刻的私有摘要，跨层provider不能将另一条token或旧验证时刻的事实用于本次输入。
+	verified.state.binding = newTokenRequestBinding(token, now, state, evidence)
 	if state.fresh != nil {
 		// 实际计算不能越过原期限或不可逆停止后继续交付主体，不以新帧时间为旧验签续期。
 		if err := state.fresh.recheck(evidence); err != nil {

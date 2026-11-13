@@ -30,7 +30,7 @@ if err != nil {
 _ = body
 ```
 
-`Generate` 要求宿主已完成实际路由及安全审核。它校验文档合同，不安装路由、认证、授权或请求验证。需要绑定真实静态 HTTP 目录时，使用 [naweb.NewOpenAPIPlan](../naweb/README.md) 并交给原授权 handler；其读取文档时合并原策略快照并返回代次。直接生成仍由宿主保证 method/path、身份声明、媒体类型和 DTO 与实际业务一致。不透明动态路由不能靠猜测加入文档。
+`Generate` 要求宿主已完成实际路由及安全审核。它校验文档合同，不安装路由、认证、授权或请求验证。需要绑定真实静态 HTTP 目录时，使用 [naweb.NewOpenAPIPlan](../naweb/README.md) 并交给原授权 handler；其读取文档时合并原策略快照并返回代次。接入应用生命周期时，[napp](../napp/README.md) 的 `AuthorizationOptions.OpenAPI` 发布最小 `OpenAPIDocuments` 资源，在原 Gate 与真实调用责任下读取。直接生成仍由宿主保证 method/path、身份声明、媒体类型和 DTO 与实际业务一致。不透明动态路由不能靠猜测加入文档。
 
 ## 路由与响应合同
 

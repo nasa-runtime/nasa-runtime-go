@@ -27,6 +27,7 @@ type AuthorizationOptions struct {
 	Policies               *naauthz.PolicyRegistry
 	Unmatched              naauthz.UnmatchedRoutePolicy
 	Bearer                 *naweb.BearerAuthenticator
+	OpenAPI                *naweb.OpenAPIPlan
 	OAuthProviderOwner     string
 	OAuthProviderResource  string
 	OAuthMaxInFlight       int
@@ -58,7 +59,7 @@ type applicationObjectAuthorizer struct {
 
 // NewAuthorizationComponent 业务作用：冻结授权声明并接入应用准备、共享准入、真实请求及对象调用排干。
 // 参数说明：
-// - options：独立组件名、完整静态路由及原策略；OAuth验证与对象授权分别指定原provider资源和有界预算。
+// - options：组件名、原静态路由和策略及可选固定OpenAPI计划；OAuth与对象授权分别指定原provider资源和有界预算。
 // 返回：Prepare发布最小http.Handler资源的单应用组件；构造不执行provider或安装覆盖合同，不拥有provider关闭权。
 func NewAuthorizationComponent(options AuthorizationOptions) (component Component, err error) {
 	defer func() {
@@ -84,6 +85,14 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 			return Component{}, err
 		}
 		options.Bearer = &bearer
+	}
+	if options.OpenAPI != nil {
+		plan := *options.OpenAPI
+		// 声明阶段只复验原计划身份与静态事实，不能提前安装原策略覆盖或把准备当作应用Ready。
+		if err := plan.CheckRoutes(options.Routes); err != nil {
+			return Component{}, err
+		}
+		options.OpenAPI = &plan
 	}
 	options.Name = strings.Clone(options.Name)
 	options.Routes = append([]naweb.AuthorizedRoute{}, options.Routes...)
@@ -147,7 +156,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	}, nil
 }
 
-// prepare 业务作用：固定原应用，按原直接依赖绑定OAuth与对象验证并完成HTTP覆盖后才发布最小路由资源。
+// prepare 业务作用：固定原应用，按原直接依赖绑定OAuth与对象验证并完成HTTP及文档合同后才发布最小资源。
 // 参数说明：
 // - ctx：原启动预算，不能保存为运行期请求context。
 // - scope：原应用准备作用域，资源来源必须是显式直接依赖。
@@ -201,6 +210,7 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		Unmatched:        o.options.Unmatched,
 		ObjectAuthorizer: o.objects.Load(),
 		Bearer:           bearer,
+		OpenAPI:          o.options.OpenAPI,
 	})
 	if err != nil {
 		return ErrAuthorizationComponent
@@ -209,7 +219,13 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return Provide[http.Handler](scope, AuthorizationHTTPResource, managedAuthorizationRoute{owner: o})
+	if err := Provide[http.Handler](scope, AuthorizationHTTPResource, managedAuthorizationRoute{owner: o}); err != nil {
+		return err
+	}
+	if o.options.OpenAPI != nil {
+		return Provide[OpenAPIDocuments](scope, OpenAPIDocumentResource, managedOpenAPIDocuments{owner: o})
+	}
+	return nil
 }
 
 // stopping 业务作用：确认原应用已不可逆撤权，阻止同一描述在其它应用失败时跨域停止原资源。
@@ -226,7 +242,7 @@ func (o *authorizationComponent) stopping() bool {
 	return stopping
 }
 
-// stop 业务作用：在共享Gate撤权后无IO地停止HTTP与对象调用准入，保留全部原实际执行责任。
+// stop 业务作用：在共享Gate撤权后无IO地停止HTTP、文档及对象调用准入，保留全部原实际执行责任。
 // 参数说明: 无。
 // 返回：短内存操作完成；未绑定或仍开放的原应用不受其它清理调用影响。
 func (o *authorizationComponent) stop() {
@@ -246,7 +262,7 @@ func (o *authorizationComponent) stop() {
 	}
 }
 
-// drain 业务作用：先等待HTTP真实正文与日志，再等待迟到对象provider及其日志，保护其依赖关闭顺序。
+// drain 业务作用：先等待HTTP与文档真实正文及日志，再等待迟到对象provider及其日志，保护依赖关闭顺序。
 // 参数说明：
 // - ctx：首次停止确定的应用共享预算，失败重试不延长原调用。
 // 返回：两类责任都真实退出才nil；观察超时保留组件及provider依赖，不关闭借用provider。
@@ -277,21 +293,7 @@ func (o *authorizationComponent) drain(ctx context.Context) error {
 // 返回：未就绪、停止或失效时固定503；已受理请求连同全部defer和同步日志退出前保留组件依赖。
 func (r managedAuthorizationRoute) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	o := r.owner
-	gate := o.gate.Load()
-	if gate == nil {
-		http.Error(writer, "service unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	err := gate.Admit(func() error {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		if o.stopped {
-			return ErrClosed
-		}
-		o.active++
-		return nil
-	})
-	if err != nil {
+	if err := o.beginCall(); err != nil {
 		http.Error(writer, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -304,7 +306,26 @@ func (r managedAuthorizationRoute) ServeHTTP(writer http.ResponseWriter, request
 	handler.ServeHTTP(writer, request)
 }
 
-// finishRequest 业务作用：在真实HTTP栈与全部defer退出后归还原责任，停止后最后请求发布idle。
+// beginCall 业务作用：把HTTP与文档实际调用统一登记到原共享准入和组件责任，不在控制锁内执行正文或日志。
+// 参数说明: 无。
+// 返回：已Ready且未停止时累计一次责任；未绑定、未就绪或已关闭拒绝，成功调用方必须defer归还。
+func (o *authorizationComponent) beginCall() error {
+	gate := o.gate.Load()
+	if gate == nil {
+		return ErrNotReady
+	}
+	return gate.Admit(func() error {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.stopped {
+			return ErrClosed
+		}
+		o.active++
+		return nil
+	})
+}
+
+// finishRequest 业务作用：在真实HTTP或文档调用栈与全部defer退出后归还原责任，停止后最后调用发布idle。
 // 参数说明: 无。
 // 返回：受理计数减一；不以客户端取消或调用者等待超时提前归还。
 func (o *authorizationComponent) finishRequest() {

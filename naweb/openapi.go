@@ -178,6 +178,29 @@ func copyOpenAPISchema(schema *naopenapi.SchemaContract) *naopenapi.SchemaContra
 	return &copy
 }
 
+// CheckRoutes 业务作用：在应用声明期纯预检原计划与完整待装配目录，避免到资源准备时才发现静态事实漂移。
+// 参数说明：
+// - routes：原AuthorizedRoute全集，调用期间保持稳定；不执行handler或读取策略登记表。
+// 返回：规范化目录及保护标志与原计划逐项相同才nil；不安装router、覆盖合同、日志或任何资源。
+func (p OpenAPIPlan) CheckRoutes(routes []AuthorizedRoute) error {
+	if p.state == nil || len(routes) != len(p.state.facts) {
+		return ErrOpenAPIInvalid
+	}
+	descriptions := make([]Route, len(routes))
+	protected := make([]bool, len(routes))
+	for index, route := range routes {
+		descriptions[index], protected[index] = route.Route, route.Protected
+	}
+	descriptions, err := validateRoutes(descriptions)
+	if err != nil {
+		return err
+	}
+	if !p.matches(descriptions, protected) {
+		return ErrOpenAPIInvalid
+	}
+	return nil
+}
+
 // matches 业务作用：在授权发布前复验计划确实描述同一静态目录，阻止方法、媒体或保护声明漂移。
 // 参数说明：
 // - routes：本次完整受检且规范化的原路由。

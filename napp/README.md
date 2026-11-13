@@ -189,11 +189,45 @@ HTTP接口自身在原Gate.Admit内只登记短本地责任，离开锁后才执
 provider错误先收敛到固定失败再进入资源日志，不自动展开其错误正文或执行其错误链方法。
 HTTP对象授权超时或取消之后，仍运行的provider和资源日志继续持有名额及依赖，迟到Permit不会重新放行原请求。
 
-停机先撤销共享Gate，再无IO停止本地HTTP及对象准入；Drain等待HTTP真实退出后再等待对象调用和关闭日志。
+停机先撤销共享Gate，再无IO停止本地HTTP、文档及对象准入；Drain等待HTTP和文档真实退出后再等待对象调用和关闭日志。
 任何观察超时都保留组件及其依赖，实际完成后可以再次Shutdown；不能用HTTP响应已返回代替后台provider退出。
 部分准备失败也沿相同回收顺序，已取得的对象域不会因后续覆盖或资源发布失败而遗失。
 授权组件不读取YAML认证配置；Bearer与OAuth资源接线均未配置时不自行启用JWT。不启动HTTP server，
 也不等待业务未显式纳入handler或provider的独立goroutine。
+
+## 受管 OpenAPI 文档
+
+`AuthorizationOptions.OpenAPI` 显式接收 [naweb.NewOpenAPIPlan](../naweb/README.md) 已冻结的原计划。声明阶段纯预检计划与本组件完整路由的精确一致性，再复制计划句柄；零值或漂移拒绝声明，不安装原策略覆盖、不执行 handler、不宣称应用已 Ready。Prepare 将该计划交给同一个授权 handler，完整文档和路由合同通过后才发布资源。
+
+启用时，除 `AuthorizationHTTPResource` 外，还发布 `OpenAPIDocumentResource`，精确类型为最小接口 `OpenAPIDocuments`。依赖该组件的消费者通过 `Lookup[OpenAPIDocuments]` 取得原句柄，不能扩大成具体 handler、策略表或关闭接口。未启用计划时不发布该资源。
+
+```go
+handle, err := napp.Lookup[napp.OpenAPIDocuments](scope, "authorization", napp.OpenAPIDocumentResource)
+if err != nil {
+    return err
+}
+return handle.Use(requestContext, func(documents napp.OpenAPIDocuments) error {
+    document, policyGeneration, err := documents.Document(requestContext)
+    if err != nil {
+        return err
+    }
+    body, err := document.Bytes()
+    if err != nil {
+        return err
+    }
+    _ = body
+    _ = policyGeneration
+    return nil
+})
+```
+
+`Document(ctx)` 在原共享 Gate 内只登记一次本地责任，随后锁外同步生成完整文档与终态日志；返回文档关联同一原策略快照的代次。Ready 前拒绝，停止后旧接口与旧资源稳定拒绝，不按名称绑定另一应用。成功后交付的不可变 `Document` 是历史文档快照，可由宿主继续保留，不是准入令牌。
+
+调用开始时先固定原 `Deadline`；生成及日志结束后，重新检查原取消、捕获的真实期限及共享 Gate，再交付候选。context 后来延长期限、定时通知延迟或组件停止回调尚未执行，都不能延长原交付资格。nil context、取消、期限或停止失败不返回文档及代次；任意外部 context 错误只归为固定取消类别，不检查其 `Error`、`Is` 或 `Unwrap`。
+
+同步生成不提供强制中断或超时后后台继续计算的包装。生成、日志、defer 或资源终态日志仍运行时，组件责任或原 `Handle.Use` 继续保留依赖；`Shutdown(ctx)` 观察超时不会提前 Close。panic 和 Goexit 保持原调用语义，并沿原 defer 归还实际责任。单次文档预算不限制总并发，宿主须限定同时读取数并保留额度到实际返回。
+
+本组件不自动注册文档 URL、不提供 YAML 文档来源，也不猜测外层挂载前缀或动态端点。文档访问控制、HTTP 输出及已返回正文的存储由宿主负责；启用文档不改变原 Bearer、scope 或对象授权语义。
 
 ## 应用阶段
 

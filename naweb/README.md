@@ -165,7 +165,7 @@ _ = policyGeneration
 
 该身份标记描述声明及 scope 要求，不证明 Bearer 已安装或 token 必需；原认证头缺席、可信上游主体和授权裁决语义保持前述合同。文档不安装认证、验证 DTO 或开放业务路由。新策略可能增加 security 与标准响应并超过原输出预算，此时读取明确失败，不交付部分文档或以旧文档冒充新代次。未启用计划返回 `ErrOpenAPIUnavailable`。
 
-本层不自动注册文档 URL，不扫描外部 router 或动态端点。宿主显式调用 `Document.Bytes()`、决定访问权限并安排 HTTP 输出。文档生成是同步工作，日志结束前仍未返回；宿主限制总在途生成数。计划准备 INFO、非法计划有限 ERROR；文档完成 INFO、失败有限 WARN、恢复 INFO 汇总抑制数，不记录路由、schema、业务默认值或错误正文。
+本层不自动注册文档 URL，不扫描外部 router 或动态端点。宿主显式调用 `Document.Bytes()`、决定访问权限并安排 HTTP 输出。需要应用阶段与依赖排干时，使用 [napp](../napp/README.md) 的 `AuthorizationOptions.OpenAPI` 和最小文档资源。文档生成是同步工作，日志结束前仍未返回；宿主限制总在途生成数。计划准备 INFO、非法计划有限 ERROR；文档完成 INFO、失败有限 WARN、恢复 INFO 汇总抑制数，不记录路由、schema、业务默认值或错误正文。
 
 ## 生命周期与观测
 

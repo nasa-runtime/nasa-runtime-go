@@ -71,7 +71,7 @@ Detailed component references below are currently Chinese.
 | [naauthz](naauthz/README.md) | `nasa/naauthz` | Bounded route scopes and atomic policy updates, frozen coverage gates, same-request principal/policy snapshots and bounded fail-closed object authorization; explicit naweb integration, no token authentication |
 | [nauth-oauth](nauth-oauth/README.md) | `nasa/nauth-oauth` | Bounded RSA keys, owned serial refresh, metadata discovery, atomic last-good rotation and actual verification freshness gates; explicit naweb/napp integration |
 | [naweb](naweb/README.md) | `nasa/naweb` | Explicit HTTP routes, RS256 and bounded trusted-provider Bearer authentication, media-type wrappers and static authorization with a frozen coverage contract |
-| [naopenapi](naopenapi/README.md) | `nasa/naopenapi` | Bounded deterministic OpenAPI 3.1 with explicit schemas, parameters and responses; naweb binds the original static directory and a single policy generation |
+| [naopenapi](naopenapi/README.md) | `nasa/naopenapi` | Bounded deterministic OpenAPI 3.1 with explicit schemas, parameters and responses; naweb binds the original directory and policy generation, napp exposes a minimal managed document resource |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | Concurrency isolation, wait timeouts and metrics stream |
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO and Redis notification |
 | [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | Message and control-schema codecs, plus bounded FAST_FIXED primitive layout plans |

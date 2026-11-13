@@ -1,0 +1,153 @@
+package natxsqlite
+
+import (
+	"context"
+	"log/slog"
+	"time"
+)
+
+// Run 业务作用：在回调原借用内同步执行唯一SQL，禁止并发、旧句柄或其它context改变物理归属。
+// 参数说明：
+// - ctx：回调提供或其派生context，必须保留原借用标记且不能延长总期限。
+// - statement：原冻结单语句计划，在任何宿主回调之前固定私有状态。
+// 返回：完整结果或固定ExecutionError；任一活跃域失败会撤销本域复用权，忽略错误不能恢复资格。
+func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQLResult, err error) {
+	var original *borrowState
+	var plan *statementState
+	if c != nil {
+		original = c.state
+	}
+	if statement != nil {
+		plan = statement.state
+	}
+	var operation *borrowOperation
+	var budget dataSourceBudget
+	completed, budgetReady := false, false
+	defer func() {
+		if operation != nil {
+			defer original.finish(operation)
+			if !completed {
+				original.refuse(ErrBorrowInterrupted)
+			}
+		}
+		observed := false
+		defer func() {
+			if operation != nil && (!completed || !observed) {
+				original.refuse(ErrBorrowInterrupted)
+			}
+		}()
+		sourceID := uint64(0)
+		if original != nil {
+			sourceID = original.source.identity.OwnerID
+		}
+		if err != nil || !completed {
+			logBorrowFailure(0, "borrow_run", sourceID, fixedStatementReason(err), original != nil && original.mayWrite.Load())
+		} else {
+			fileLogger.Info("SQLite borrowed SQL completed", "operation", "borrow_run_completed", "source_id", sourceID, "rows", len(result.Rows))
+			if decision := borrowFaults[0].Recovery(); decision.Emit {
+				fileLogger.Info("SQLite subsequent borrowed SQL completed", "operation", "borrow_run_recovered", "source_id", sourceID, "suppressed", decision.Suppressed)
+			}
+		}
+		if completed && err == nil && budgetReady {
+			late := original.checkDelivery(budget)
+			if late != nil {
+				original.refuse(late)
+				result, err = nil, &ExecutionError{
+					reason:         late,
+					MayHaveWritten: original.mayWrite.Load(),
+				}
+				logBorrowFailure(0, "borrow_run_late_rejected", sourceID, late, original.mayWrite.Load())
+			}
+		}
+		observed = true
+	}()
+	if original == nil {
+		completed = true
+		return nil, &ExecutionError{reason: ErrBorrowClosed}
+	}
+	operation, err = original.begin()
+	if err != nil {
+		completed = true
+		return nil, &ExecutionError{reason: err}
+	}
+	if ctx == nil || plan == nil {
+		completed = true
+		return nil, &ExecutionError{reason: original.refuse(ErrStatement)}
+	}
+	deadline := minTime(original.deadline, time.Now().Add(plan.options.Timeout))
+	if parent, exists := ctx.Deadline(); exists && parent.Before(deadline) {
+		deadline = parent
+	}
+	budget = dataSourceBudget{
+		ctx:      ctx,
+		done:     ctx.Done(),
+		deadline: deadline,
+		source:   original.source,
+	}
+	budgetReady = true
+	// SQL只允许在原私有域中执行；混入另一个活跃域必须同时撤权，不能让任一方误认为自身仍健康。
+	if marked := borrowFromContext(ctx); marked != original {
+		if marked != nil {
+			marked.refuse(ErrBorrowScope)
+		}
+		completed = true
+		return nil, &ExecutionError{reason: original.refuse(ErrBorrowScope)}
+	}
+	if cause := original.checkDelivery(budget); cause != nil {
+		completed = true
+		return nil, &ExecutionError{reason: original.refuse(cause)}
+	}
+	result, err = original.child.owner.runStatement(sourceDeadlineContext{
+		Context:  ctx,
+		deadline: deadline,
+		done:     budget.done,
+	}, &Statement{state: plan}, &original.mayWrite)
+	if err != nil {
+		original.refuse(fixedStatementReason(err))
+	}
+	completed = true
+	return result, err
+}
+
+// checkDelivery 业务作用：在日志及宿主回调之后复验原借用、文件权威和预算，封闭后的结果不能迟到交付。
+// 参数说明：
+// - budget：进入SQL时固定的原请求和总期限。
+// 返回：全部事实仍成立才nil；身份失效先停止来源，封闭或首次失败不会重新取得资格。
+func (s *borrowState) checkDelivery(budget dataSourceBudget) error {
+	if err := budget.check(); err != nil {
+		return err
+	}
+	if err := s.source.file.Check(); err != nil {
+		s.source.stop()
+		return err
+	}
+	if err := budget.check(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sealed {
+		return ErrBorrowClosed
+	}
+	return s.failure
+}
+
+// logBorrowFailure 业务作用：以固定有界来源记录借用失败，不访问宿主回调错误或SQL材料。
+// 参数说明：
+// - index：SQL方法或整个借用两个固定来源之一。
+// - operation：本包固定事件名。
+// - sourceID：原来源的进程身份。
+// - reason：本包已收敛的固定类别，不调用其Error或错误链方法。
+// - mayWrite：实际非只读step是否可能开始。
+// 返回：日志在控制锁外输出，抑制计数留待后续恢复事件。
+func logBorrowFailure(index int, operation string, sourceID uint64, reason error, mayWrite bool) {
+	level, category := slog.LevelError, "execution_failed"
+	if reason == context.Canceled {
+		level, category = slog.LevelDebug, "canceled"
+	} else if reason == context.DeadlineExceeded || reason == ErrBorrowClosed || reason == ErrBorrowScope || reason == ErrBorrowBusy || reason == ErrBorrowUnjoined || reason == ErrDataSourceClosed || reason == ErrDataSourceAcquire || reason == ErrDataSourceCapacity {
+		level, category = slog.LevelWarn, "admission_rejected"
+	}
+	if decision := borrowFaults[index].Failure(); decision.Emit {
+		fileLogger.Log(context.Background(), level, "SQLite connection borrow rejected", "operation", operation, "source_id", sourceID, "reason", category, "may_have_written", mayWrite, "suppressed", decision.Suppressed)
+	}
+}

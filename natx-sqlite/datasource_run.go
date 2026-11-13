@@ -117,6 +117,11 @@ func (s *DataSource) Run(ctx context.Context, statement *Statement) (result *SQL
 		source:   original,
 	}
 	budgetReady = true
+	// 借用context已经绑定原物理连接，独立入口必须拒绝并保留原域失败，不能绕开该域重新取池。
+	if marked := borrowFromContext(ctx); marked != nil {
+		completed = true
+		return nil, &ExecutionError{reason: marked.refuse(ErrBorrowScope)}
+	}
 	if cause := budget.check(); cause != nil {
 		completed = true
 		return nil, &ExecutionError{reason: cause}

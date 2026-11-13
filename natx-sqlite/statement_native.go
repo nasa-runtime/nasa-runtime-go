@@ -125,6 +125,9 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 		mayWrite = !readonly
 		if mayWrite {
 			budget.writeStarted.Store(true)
+			if budget.writeEffects != nil {
+				budget.writeEffects.Store(true)
+			}
 		}
 		code := sqlite.Xsqlite3_step(b.tls, statement)
 		if code == sqlite.SQLITE_DONE {

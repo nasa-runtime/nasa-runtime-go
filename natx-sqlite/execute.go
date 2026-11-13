@@ -29,6 +29,7 @@ type statementBudget struct {
 	deadline     time.Time
 	connection   *connectionState
 	writeStarted *atomic.Bool
+	writeEffects *atomic.Bool
 }
 
 // Run 业务作用：在原连接准入下同步执行冻结的单语句，真实prepare、消费、finalize及终态日志都保留活动责任。
@@ -37,6 +38,16 @@ type statementBudget struct {
 // - statement：已冻结的SQL、绑定与读写/结果预算，公开句柄重赋不更换本次计划。
 // 返回：实际原生完整成功且最终预算仍成立才交付独立结果；失败为ExecutionError，MayHaveWritten禁止盲目重试。
 func (o *ConnectionOwner) Run(ctx context.Context, statement *Statement) (result *SQLResult, err error) {
+	return o.runStatement(ctx, statement, nil)
+}
+
+// runStatement 业务作用：保持原生完整执行责任，同时向固定外层借用保留真实写入开始事实，异常退出也不丢失副作用证据。
+// 参数说明：
+// - ctx：原请求取消与期限。
+// - statement：原不可变语句计划。
+// - effects：外层借用的独立可能写入标志，nil表示无外层聚合，不向宿主授予改写原生控制权。
+// 返回：与Run相同的完整结果和固定错误；标志仅在真实非只读step之前置位，不在失败或关闭时回滚。
+func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement, effects *atomic.Bool) (result *SQLResult, err error) {
 	var original *connectionState
 	var plan *statementState
 	if o != nil {
@@ -134,6 +145,7 @@ func (o *ConnectionOwner) Run(ctx context.Context, statement *Statement) (result
 		deadline:     deadline,
 		connection:   original,
 		writeStarted: &writeStarted,
+		writeEffects: effects,
 	}
 	budgetReady = true
 	if err := budget.check(); err != nil {

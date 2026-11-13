@@ -57,6 +57,7 @@ VerifiedPrincipalFromContext返回独立句柄，重赋原句柄或返回值不�
 后续路由复验和AuthorizeObject保留原主体与原策略代次，登记表更新不会让同一请求跨代。
 对象授权仍由业务在读取或变更对象之前显式调用并处理拒绝，Allowed路由结果不能代替对象owner或租户授权。
 对象owner由宿主创建、复用并在关闭时等待实际排干，HTTP边界不关闭借用资源或强制结束不响应取消的provider。
+需要原应用共享准入及依赖排干时，使用[napp](../napp/README.md)的NewAuthorizationComponent发布最小HTTP资源。
 
 ```go
 handler, err := naweb.NewAuthorizedHandler(naweb.AuthorizationConfig{

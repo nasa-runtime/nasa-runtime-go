@@ -122,6 +122,7 @@ provider错误、panic、Goexit及未知/零值裁决统一使用ErrObjectProvid
 超时和取消会通知provider，并使当前观察失败封闭；无法强制终止不响应context的Go调用。
 仍在执行的provider继续占用实际名额，其同步终态日志也包含在该责任内；迟到Permit不能重新放行原请求。
 Close先永久停止新调用，再等待实际调用与关闭日志全部完成；观察超时可再次等待，不提前释放容量或关闭宿主provider。
+StopAdmission仅做无IO撤权，适用于应用的短保护阶段；随后调用Wait承担停止日志及实际排干，Close等价于完整Wait。
 Snapshot提供Pending、Closing及Closed，原请求持有的旧owner不会改绑同名新owner。
 
 对象owner借用nalog.For("naauthz")。准备、停止准入及实际排干为INFO，取消为INFO，期限/容量/已关闭拒绝为WARN，provider异常为ERROR。
@@ -129,5 +130,6 @@ Snapshot提供Pending、Closing及Closed，原请求持有的旧owner不会改�
 日志不展开主体、租户、动作、对象标识、provider错误或panic正文；宿主负责初始化与关闭日志。
 
 本包不提供JWT/JWKS认证、OAuth metadata或统一配置装配；静态HTTP授权接线见[naweb](../naweb/README.md)。
+应用共享准入、最小HTTP资源与provider依赖排干见[napp](../napp/README.md)的NewAuthorizationComponent。
 路由目录必须由宿主审计后显式交付。
 宿主须先完成认证和路由审计，再将本次冻结裁决用于实际业务门禁；允许结果不能代替下游数据面的租户授权。

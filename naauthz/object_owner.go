@@ -65,6 +65,7 @@ type objectAuthorizationState struct {
 	limit      int
 	pending    int
 	closing    bool
+	announcing bool
 	announced  bool
 	finalizing bool
 	closed     bool
@@ -238,14 +239,37 @@ func (s *objectAuthorizationState) release() {
 // - ctx：本次关闭观察预算；取消或期限耗尽不取消原调用预算、不丢失其真实退出责任。
 // 返回：真实排干完成才成功；等待超时可再次等待，借用provider本身始终由宿主管理。
 func (o *ObjectAuthorizationOwner) Close(ctx context.Context) error {
+	return o.Wait(ctx)
+}
+
+// StopAdmission 业务作用：无IO地永久撤销原provider域的新调用，供应用在排干前先进入保护态。
+// 参数说明: 无。
+// 返回：立即完成短内存状态变更；不取消原调用、不关闭provider，仍须Wait观察实际完成。
+func (o *ObjectAuthorizationOwner) StopAdmission() {
+	if o == nil || o.state == nil {
+		return
+	}
+	s := o.state
+	s.mu.Lock()
+	// 撤权不等待日志或实际调用，避免应用的保护阶段被外部I/O延迟。
+	s.closing = true
+	s.mu.Unlock()
+}
+
+// Wait 业务作用：停止原准入并承担停止日志、实际调用及最终排干的完整观察责任。
+// 参数说明：
+// - ctx：本次观察预算，原provider调用及同步日志结束前不能据此释放真实责任。
+// 返回：实际排干后原关闭结果；等待失败可再次观察，StopAdmission之后的初始日志由首次Wait承担。
+func (o *ObjectAuthorizationOwner) Wait(ctx context.Context) error {
 	if o == nil || o.state == nil || ctx == nil {
 		return ErrObjectInvalid
 	}
 	s := o.state
 	s.mu.Lock()
-	started := !s.closing
+	started := !s.announcing
 	// 永久撤销准入先于日志及宿主context回调，不能在等待取消后恢复新业务。
 	s.closing = true
+	s.announcing = true
 	s.mu.Unlock()
 	if started {
 		s.announceClose()

@@ -8,6 +8,33 @@
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
+## 受管静态HTTP授权
+
+NewAuthorizationComponent将完整静态路由、原naauthz策略登记域及可选对象provider接入同一个应用阶段。
+AuthorizationOptions显式指定Name、Routes、Policies、Unmatched及Dependencies；路由裁决与覆盖语义沿[naweb](../naweb/README.md)。
+声明阶段复制路由与依赖列表并固定原策略句柄，不执行provider、不安装覆盖合同、不打开监听器；完整路由与覆盖在Prepare验收。
+同一组件描述只允许一个Application取得准备资格，不得复制描述后交给第二应用复用。
+
+对象授权可选配置ObjectProviderOwner、ObjectProviderResource、正ObjectTimeout和1至1024的ObjectMaxInFlight。
+启用时自动把provider owner加入直接依赖，并且只以Handle[naauthz.ObjectAuthorizer]取得相应资源；
+provider组件应使用Provide[naauthz.ObjectAuthorizer]发布最小接口。任一对象字段单独残留、名称不合法、同名自依赖或容量无效都拒绝声明。
+Dependencies列出业务handler还会借用的其它资源owner，名称须唯一且不能指向自身，输入最多1024项，实际图容量继续按应用统一门禁。
+provider自身的准备、探测和物理Close仍归来源组件，授权组件不取得其关闭权。
+
+Prepare创建独立有界对象执行域并接管其回收责任，然后验收完整HTTP树和冻结覆盖合同，最后发布AuthorizationHTTPResource，
+资源精确类型仅为http.Handler。消费者显式依赖该组件后Lookup[http.Handler]，不能扩大成具体授权handler或取得其停止权限。
+HTTP接口自身在原Gate.Admit内只登记短本地责任，离开锁后才执行授权及业务；Ready前、停机后或旧应用的逃逸接口均返回503。
+此入口统一生命周期准入；动态依赖健康仍须宿主在相应业务入口使用Application.Admit，不自动推断handler闭包依赖。
+
+受理计数持续到HTTP正文、全部defer和同步日志实际退出。对象provider每次调用保留真实资源Handle.Use，
+provider错误先收敛到固定失败再进入资源日志，不自动展开其错误正文或执行其错误链方法。
+HTTP对象授权超时或取消之后，仍运行的provider和资源日志继续持有名额及依赖，迟到Permit不会重新放行原请求。
+
+停机先撤销共享Gate，再无IO停止本地HTTP及对象准入；Drain等待HTTP真实退出后再等待对象调用和关闭日志。
+任何观察超时都保留组件及其依赖，实际完成后可以再次Shutdown；不能用HTTP响应已返回代替后台provider退出。
+部分准备失败也沿相同回收顺序，已取得的对象域不会因后续覆盖或资源发布失败而遗失。
+授权组件不读取YAML认证配置、不验证JWT、不启动HTTP server，也不等待业务未显式纳入handler或provider的独立goroutine。
+
 ## 应用阶段
 
 `New` 复制并冻结组件计划，拒绝重复名称、缺失依赖及依赖环，不执行外部 I/O。每个 `Application` 只启动一次；再次运行需要创建新的应用实例。

@@ -68,6 +68,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client、原始 Payload、Start/Get/Query/Audit |
 | [nadis](nadis/README.md) | `nasa/nadis` | Redis 批次、锁、选主、编号；含 partition/search 子包 |
 | [cacheable](cacheable/README.md) | `nasa/cacheable` | 类型化纯本地、L1/L2、受管 Hash 分组与显式失效 |
+| [naauthz](naauthz/README.md) | `nasa/naauthz` | 有界不可变路由scope策略、已验证主体材料快照、显式All/Any与同快照未命中及公开入口豁免裁决；不执行token认证或安装中间件 |
 | [naweb](naweb/README.md) | `nasa/naweb` | 显式 HTTP 路由和媒体类型中间件 |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | 并发隔离、等待超时和指标流 |
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO 与 Redis 通知 |

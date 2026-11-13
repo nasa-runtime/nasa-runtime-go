@@ -2,6 +2,7 @@
 
 `nasa/nauth-oauth`以包名oauth提供有界、不可变的RSA签名公钥集合与RS256访问token校验。
 宿主先确认JWKS来源，通过NewKeySet完整校验，再由NewVerifier固定同一份公钥和访问策略。
+需要轮换时由NewKeyRegistry原子发布完整材料，NewRegistryVerifier固定策略并跟随原域的成功发布。
 只有原JWT签名、token类型、issuer、audience及时间策略全部通过，才交付可供授权层使用的Principal。
 
 ## 公钥集合合同
@@ -24,7 +25,26 @@ RSA签名密钥下限见[RFC 7518](https://www.rfc-editor.org/rfc/rfc7518.html)�
 KeyIDs显式交付排序且独立的kid列表，不授予密钥修改权限；nil或零值集合拒绝。
 默认fmt、JSON和结构化日志不展开kid、公钥或来源正文。构造及读取为纯内存操作，没有IO、后台任务、全局安装或资源关闭权。
 
-## 使用边界
+## 原子公钥轮换
+
+NewKeyRegistry(initial)接收原完整受检集合，初始代次为1；Rotate(candidate)只接收已经完整构造成功的KeySet。
+成功时将公钥集合与新代次作为一个不可变帧原子发布；nil或零值候选、失效登记域及代次耗尽都保留last-good，不消耗代次。
+每次成功Rotate都会推进代次，即使候选内容相同；达到uint64最大值后拒绝继续发布，不回绕。
+公钥来源可信性由调用方确认，结构通过不能自动取得轮换资格。
+
+Snapshot一次固定当前完整帧。KeySnapshot.Generation只读原代次，KeySet交付原集合的独立只读句柄；
+后续轮换、输入或返回公开句柄重赋不会改变该视图。Snapshot.Verifier(policy)创建绑定原帧的静态校验器，
+它继续信任该快照原钥；直接NewVerifier(keys, policy)同样是静态计划，Provenance.KeyGeneration为0。
+
+需要每次验证跟随轮换时使用NewRegistryVerifier(registry, policy)。该入口固定原登记域和策略，
+每次VerifyAccessToken开始只取得一个当前完整帧，选钥、验签与Provenance.KeyGeneration始终对应同代材料。
+验证进行中的轮换不会改绑该调用，失效当前帧不会回退到构造时旧钥，同名新登记域不能替换原句柄。
+
+原登记快照、静态校验器和已经形成的VerifiedToken不会被轮换撤回。需要停止信任旧钥时，
+宿主应让后续请求使用原登记域的动态校验器，并控制旧静态计划的使用；代次不代替下游业务授权或跨请求持续资格。
+本登记域只有进程内发布，没有持久化、共识、后台刷新、关闭权或外部fencing。
+
+## 访问token校验
 
 NewVerifier(keys, policy)固定原KeySet私有状态以及TokenPolicy的ExpectedIssuer、ExpectedAudience、AllowedAlgorithms和LeewaySeconds。
 issuer须非空白且最多2048个UTF8字节，audience须非空白且最多1024个UTF8字节；均按原文匹配，不trim或归一化。
@@ -51,6 +71,8 @@ VerifiedToken.Principal、Times与Provenance显式交付原主体、整数时间
 返回句柄重赋或数组修改不会改写原已验证事实。零值token不能取得可信Principal，普通JSON不能构造其私有信任状态。
 结果不保留原token、签名或未知claims，不提供未验签claims入口；时间快照不重新核对当前时刻，也不授予跨请求持续权限。
 
+## 失败与部署边界
+
 失败只使用固定错误类别，不保存token、alg原文、claims或密码学底层错误；多项同时失败时不保证优先级。
-这些入口均无IO、全局认证安装、轮换或关闭权。当前不提供远程JWKS拉取、metadata发现、last-good轮换、自动刷新、HTTP认证或YAML装配。
+这些入口均无IO、全局认证安装或关闭权。当前不提供远程JWKS拉取、metadata发现、自动刷新、HTTP认证或YAML装配。
 公钥来源、信任更新和上游可信时钟仍由宿主控制；token通过不代替路由scope或对象owner授权。

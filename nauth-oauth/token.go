@@ -55,10 +55,12 @@ type Verifier struct {
 }
 
 type verifierState struct {
-	keys     *keySetState
-	issuer   string
-	audience string
-	leeway   uint64
+	keys       *keySetState
+	registry   *keyRegistryState
+	generation uint64
+	issuer     string
+	audience   string
+	leeway     uint64
 }
 
 // VerifiedToken 仅在签名及全部访问策略通过后形成，不保留原token、签名或任意未知claims。
@@ -67,11 +69,12 @@ type VerifiedToken struct {
 }
 
 type verifiedTokenState struct {
-	principal naauthz.Principal
-	issuer    string
-	audiences []string
-	kid       string
-	times     TokenTimes
+	principal     naauthz.Principal
+	issuer        string
+	audiences     []string
+	kid           string
+	keyGeneration uint64
+	times         TokenTimes
 }
 
 type TokenTimes struct {
@@ -83,9 +86,10 @@ type TokenTimes struct {
 }
 
 type TokenProvenance struct {
-	Issuer    string
-	Audiences []string
-	KeyID     string
+	Issuer        string
+	Audiences     []string
+	KeyID         string
+	KeyGeneration uint64
 }
 
 // NewVerifier 业务作用：在接收token之前固定原受检公钥集合及唯一RS256访问策略，拒绝隐式信任缺省。
@@ -124,6 +128,16 @@ func (v *Verifier) VerifyAccessToken(token string, now time.Time) (*VerifiedToke
 		return nil, ErrPolicyInvalid
 	}
 	state := v.state
+	if state.registry != nil {
+		// 每次验证只固定一个当前帧，随后的轮换不能更换本次验签的key或代次归属。
+		frame := state.registry.current.Load()
+		if frame == nil {
+			return nil, ErrKeySetInvalid
+		}
+		original := *state
+		original.keys, original.generation = frame.keys, frame.generation
+		state = &original
+	}
 	if len(token) > MaxTokenBytes {
 		return nil, ErrCapacity
 	}
@@ -278,10 +292,11 @@ func (v *verifierState) validateClaims(claims map[string]any, kid string, now ti
 		return nil, err
 	}
 	return &VerifiedToken{state: &verifiedTokenState{
-		principal: *principal,
-		issuer:    v.issuer,
-		audiences: audiences,
-		kid:       strings.Clone(kid),
+		principal:     *principal,
+		issuer:        v.issuer,
+		audiences:     audiences,
+		kid:           strings.Clone(kid),
+		keyGeneration: v.generation,
 		times: TokenTimes{
 			ExpiresAt:    expiry,
 			NotBefore:    nbf,
@@ -457,15 +472,16 @@ func (t *VerifiedToken) Times() (TokenTimes, error) {
 
 // Provenance 业务作用：向授权宿主交付本次验签固定的发行方、完整受众和实际选钥身份。
 // 参数说明: 无。
-// 返回：含独立受众列表的原事实；零值token拒绝，字段不代表密钥来源的网络或租约权威。
+// 返回：含独立受众列表的原事实；KeyGeneration为原登记帧代次，直接KeySet校验为0；字段不是网络、租约或fencing权威。
 func (t *VerifiedToken) Provenance() (TokenProvenance, error) {
 	if t == nil || t.state == nil {
 		return TokenProvenance{}, ErrVerifiedTokenInvalid
 	}
 	return TokenProvenance{
-		Issuer:    t.state.issuer,
-		Audiences: append([]string{}, t.state.audiences...),
-		KeyID:     t.state.kid,
+		Issuer:        t.state.issuer,
+		Audiences:     append([]string{}, t.state.audiences...),
+		KeyID:         t.state.kid,
+		KeyGeneration: t.state.keyGeneration,
 	}, nil
 }
 

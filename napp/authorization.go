@@ -26,6 +26,7 @@ type AuthorizationOptions struct {
 	Routes                 []naweb.AuthorizedRoute
 	Policies               *naauthz.PolicyRegistry
 	Unmatched              naauthz.UnmatchedRoutePolicy
+	Bearer                 *naweb.BearerAuthenticator
 	ObjectProviderOwner    string
 	ObjectProviderResource string
 	ObjectTimeout          time.Duration
@@ -74,6 +75,13 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		return Component{}, err
 	}
 	options.Policies = &registry
+	if options.Bearer != nil {
+		bearer := *options.Bearer
+		if _, err := bearer.Snapshot(); err != nil {
+			return Component{}, err
+		}
+		options.Bearer = &bearer
+	}
 	options.Name = strings.Clone(options.Name)
 	options.Routes = append([]naweb.AuthorizedRoute{}, options.Routes...)
 	if len(options.Dependencies) > 1024 {
@@ -157,6 +165,7 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		Policies:         o.options.Policies,
 		Unmatched:        o.options.Unmatched,
 		ObjectAuthorizer: o.objects.Load(),
+		Bearer:           o.options.Bearer,
 	})
 	if err != nil {
 		return ErrAuthorizationComponent

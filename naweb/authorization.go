@@ -27,6 +27,7 @@ type AuthorizationConfig struct {
 	Policies         *naauthz.PolicyRegistry
 	Unmatched        naauthz.UnmatchedRoutePolicy
 	ObjectAuthorizer *naauthz.ObjectAuthorizationOwner
+	Bearer           *BearerAuthenticator
 }
 
 // AuthorizedHandler 持有独立、不可变chi路由树；不会安装到外部router或启动监听器。
@@ -38,6 +39,7 @@ type authorizationState struct {
 	router          http.Handler
 	policies        naauthz.PolicyRegistry
 	objects         *naauthz.ObjectAuthorizationOwner
+	bearer          *BearerAuthenticator
 	allowed         atomic.Uint64
 	denied          atomic.Uint64
 	observed        atomic.Uint64
@@ -119,6 +121,13 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	}
 	// 原登记域与对象owner先于媒体准备日志固定，宿主日志回调不能把本次装配改绑到新公开句柄。
 	state := &authorizationState{policies: *config.Policies}
+	if config.Bearer != nil {
+		bearer := *config.Bearer
+		if bearer.state == nil {
+			return nil, ErrAuthenticationInvalid
+		}
+		state.bearer = &bearer
+	}
 	if config.ObjectAuthorizer != nil {
 		objects := *config.ObjectAuthorizer
 		state.objects = &objects
@@ -188,10 +197,17 @@ func (h *AuthorizedHandler) ServeHTTP(writer http.ResponseWriter, request *http.
 // 参数说明：
 // - routeID：本目录产生的固定METHOD模板。
 // - next：已经准备的媒体及业务处理链。
-// 返回：先固定策略、主体与对象owner，再裁决及注入同请求安全句柄的handler；拒绝不调用next。
+// 返回：可选Bearer认证先完成，再固定策略、主体与对象owner并裁决；拒绝不调用媒体或业务。
 func (s *authorizationState) wrap(routeID string, next http.Handler) http.Handler {
 	var observed atomic.Bool
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if s.bearer != nil {
+			authenticated, ok := s.bearer.state.authenticate(writer, request)
+			if !ok {
+				return
+			}
+			request = authenticated
+		}
 		view, err := s.policies.Snapshot()
 		if err != nil {
 			// 没有完整原帧时不能以空策略或Permit继续；先拒绝响应，再执行锁外诊断。

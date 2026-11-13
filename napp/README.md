@@ -12,6 +12,7 @@
 
 NewAuthorizationComponent将完整静态路由、原naauthz策略登记域及可选对象provider接入同一个应用阶段。
 AuthorizationOptions显式指定Name、Routes、Policies、Unmatched及Dependencies；路由裁决与覆盖语义沿[naweb](../naweb/README.md)。
+可选Bearer固定已构造的naweb.BearerAuthenticator，HTTP认证先于scope及媒体，缺席凭据和无效凭据的语义沿同一认证边界。
 声明阶段复制路由与依赖列表并固定原策略句柄，不执行provider、不安装覆盖合同、不打开监听器；完整路由与覆盖在Prepare验收。
 同一组件描述只允许一个Application取得准备资格，不得复制描述后交给第二应用复用。
 
@@ -33,7 +34,7 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 停机先撤销共享Gate，再无IO停止本地HTTP及对象准入；Drain等待HTTP真实退出后再等待对象调用和关闭日志。
 任何观察超时都保留组件及其依赖，实际完成后可以再次Shutdown；不能用HTTP响应已返回代替后台provider退出。
 部分准备失败也沿相同回收顺序，已取得的对象域不会因后续覆盖或资源发布失败而遗失。
-授权组件不读取YAML认证配置、不验证JWT、不启动HTTP server，也不等待业务未显式纳入handler或provider的独立goroutine。
+授权组件不读取YAML认证配置，未配置Bearer时不自行启用JWT；不启动HTTP server，也不等待业务未显式纳入handler或provider的独立goroutine。
 
 ## 应用阶段
 

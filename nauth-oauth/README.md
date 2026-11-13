@@ -74,5 +74,6 @@ VerifiedToken.Principal、Times与Provenance显式交付原主体、整数时间
 ## 失败与部署边界
 
 失败只使用固定错误类别，不保存token、alg原文、claims或密码学底层错误；多项同时失败时不保证优先级。
-这些入口均无IO、全局认证安装或关闭权。当前不提供远程JWKS拉取、metadata发现、自动刷新、HTTP认证或YAML装配。
+这些入口均无IO、全局认证安装或关闭权。当前不提供远程JWKS拉取、metadata发现、自动刷新或YAML装配。
+显式HTTP Bearer接线见[naweb](../naweb/README.md)，共享应用准入与排干见[napp](../napp/README.md)。
 公钥来源、信任更新和上游可信时钟仍由宿主控制；token通过不代替路由scope或对象owner授权。

@@ -1,6 +1,6 @@
 # naweb
 
-为 `net/http` 和 chi 提供显式路由收集、媒体类型包装及受检静态路由授权边界。导入 `nasa/naweb`，宿主管理 HTTP server。
+为 `net/http` 和 chi 提供显式路由、媒体类型、RS256 Bearer认证与受检静态路由授权。导入 `nasa/naweb`，宿主管理 HTTP server。
 
 ## 接入与配置
 
@@ -29,7 +29,32 @@ Registry 每次 Add 都对已有和本批描述整体预检，失败保留原集
 
 Registry 的零值可用，使用后不可复制；Add、Routes 和 Snapshot 可并发观察，Routes 返回独立描述切片，handler 闭包的状态仍由应用管理。首次开始 Mount 后永久冻结；重复 Mount 或随后 Add 返回 `ErrRegistrySealed`，空 router 返回 `ErrRouterMissing` 且仍可继续收集。所有媒体包装准备完毕才调用目标 router.Method。配置预检失败时目标没有被修改；目标调用 panic 转为 `ErrRouteInstall`，Goexit 保持原退出语义并记录失败。两者均留下 failed 状态，目标可能已有部分路由，宿主须丢弃或自行处置，不能直接开放请求或使用同一 Registry 重试。
 
-预检只覆盖本集合，不能发现目标 router 之前或其它批次安装的冲突，也不证明不同正则的匹配集合互不重叠。宿主必须串行修改 router，在成功返回后才开放请求；Registry 不提供热更新或目标回滚。没有路由宏、自动 OpenAPI、加密策略链或统一认证 provider，也不自动发现散落的 controller。
+预检只覆盖本集合，不能发现目标 router 之前或其它批次安装的冲突，也不证明不同正则的匹配集合互不重叠。宿主必须串行修改 router，在成功返回后才开放请求；Registry 不提供热更新或目标回滚。没有路由宏、自动 OpenAPI、端点加密策略链或自动认证provider发现，也不自动发现散落的 controller。
+
+## 显式Bearer认证
+
+NewBearerAuthenticator(verifier)固定[nasa/nauth-oauth](../nauth-oauth/README.md)原静态或动态RS256校验器，
+nil、零值或当前来源失效拒绝装配。认证器不取得公钥轮换、网络刷新或关闭权；动态校验器仍只读取原登记域的一份当前完整帧。
+
+AuthorizationConfig.Bearer配置该认证器后，只在chi已经匹配的真实路由中执行：先认证，再读取授权帧并核对scope，随后才进入媒体与业务。
+未知路径和方法仍保留404/405。Bearer为nil时沿已有受信Principal context接线，不隐式启用JWT。
+独立Middleware(next)也可供宿主明确安装；它在该安装位置先认证再进入next，外层安装是否覆盖404由宿主路由层决定。
+
+Authorization头完全缺席时不新增主体，保留上游已经验证的Principal或匿名状态，后续scope授权仍可返回403。
+头已经出现但重复、大小写别名歧义、非ASCII、scheme错误、token为空或验签失败，一律固定401 application/problem+json，
+附加`WWW-Authenticate: Bearer error="invalid_token"`，不降级为匿名，也不回退到已有主体。
+单个头最多MaxAuthorizationHeaderBytes，Bearer前缀忽略ASCII大小写，须包含原空格，token仅去除头尾ASCII空白。
+其它身份头、cookie和URL参数不作为本认证器的凭据来源。
+
+每次实际验签使用可信系统当前时间，只有签名和全部访问策略通过才写入独立已验证Principal；
+token中的sub、client_id或tenant不会自动成为日志任务标识。原校验器、认证器公开句柄重赋不会切换已经装配的信任域。
+配置启用只表示有凭据时执行认证，不意味着Protected字段要求token必需；Protected仍只决定覆盖与未命中豁免。
+
+Snapshot交付Verified、Absent和Rejected三个饱和计数。Verified只证明token通过，不表示scope允许或业务完成；
+Absent是认证头缺席，不证明请求没有来自其它受信认证层的主体。框架不按token、kid或主体创建观测标签。
+准备INFO，配置拒绝WARN；头和token失败分两类有限WARN，只有随后真实token通过才记录恢复及抑制数，缺席不伪造恢复。
+响应写入失败与后续写入另有有限观测，固定401先于诊断；同步日志未退出仍属于HTTP责任，取消后不启动新业务。
+请求诊断保留nalog显式任务context，缺席或unnamed不生成线程/协程名称，不记录原头、token、claims、issuer或验签原因。
 
 ## 静态路由授权边界
 

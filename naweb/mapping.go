@@ -1,5 +1,5 @@
-// Package naweb 提供基于 net/http 与 chi 的路由注册和媒体类型中间件。
-// 路由显式装配；Produces 与 Consumes 约束不代替身份认证、授权或业务参数校验。
+// Package naweb 提供基于 net/http 与 chi 的路由注册、媒体类型及显式认证授权边界。
+// 路由与安全层显式装配；Produces与Consumes约束不代替身份验证、scope、对象或业务参数校验。
 package naweb
 
 import (

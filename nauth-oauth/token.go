@@ -109,6 +109,26 @@ func NewVerifier(keys *KeySet, policy TokenPolicy) (*Verifier, error) {
 	}}, nil
 }
 
+// Validate 业务作用：让装配入口确认原校验器的策略和公钥来源完整，区分配置可用性与实际令牌授权事实。
+// 参数说明: 无。
+// 返回：当前静态或原登记来源完整时nil；零值或失效来源拒绝，不验证token、不保证后续时刻仍就绪。
+func (v *Verifier) Validate() error {
+	if v == nil || v.state == nil {
+		return ErrPolicyInvalid
+	}
+	state := v.state
+	if state.registry != nil {
+		if frame := state.registry.current.Load(); frame == nil || frame.keys == nil {
+			return ErrKeySetInvalid
+		}
+		return nil
+	}
+	if state.keys == nil {
+		return ErrKeySetInvalid
+	}
+	return nil
+}
+
 // policyText 业务作用：保持明确策略身份有界、非空且按UTF8原文匹配，不自动修整信任范围。
 // 参数说明：
 // - value：固定issuer或audience。

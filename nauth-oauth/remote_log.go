@@ -12,6 +12,17 @@ var remotePlanFault nalog.EventGate
 
 type remoteFaults [6]nalog.EventGate
 
+// operation 业务作用：使共用网络责任域仍使用固定协议观测类别，避免metadata被记录为已取得公钥。
+// 参数说明：
+// - action：组件内部固定操作后缀，不接收请求或远端文本。
+// 返回：有限key或metadata操作名，不执行IO。
+func (s *remoteKeySourceState) operation(action string) string {
+	if s.metadata {
+		return "metadata_" + action
+	}
+	return "key_" + action
+}
+
 // observeRemotePlan 业务作用：以固定来源观察远程来源声明，不展开URL、host白名单或证书材料。
 // 参数说明：
 // - success：构造已经正常交付完整来源。
@@ -33,16 +44,16 @@ func observeRemotePlan(success bool) {
 // - ctx：调用者显式日志任务关联，值不交给原生HTTP传输。
 // - err：组件固定结果，nil只表示完整正文与密钥结构已经通过。
 // - bytes：已完整接收的正文规模，不是来源身份。
-// - keys：通过完整校验的密钥数量，不展开kid或材料。
+// - items：通过完整校验的协议项目数，不展开kid、URL或材料。
 // 返回：取消INFO，期限/容量/关闭WARN，失败ERROR，后续成功及完成INFO；不持来源控制锁。
-func (s *remoteKeySourceState) observe(ctx context.Context, err error, bytes, keys int) {
+func (s *remoteKeySourceState) observe(ctx context.Context, err error, bytes, items int) {
 	if err == nil {
 		for index := range s.faults {
 			if event := s.faults[index].Recovery(); event.Emit {
-				remoteLogger.InfoContext(ctx, "remote JWKS subsequent response validated", "operation", "key_fetch_recovered", "owner_id", s.id, "category", index, "suppressed", event.Suppressed, "event_sequence", event.Sequence)
+				remoteLogger.InfoContext(ctx, "remote authorization subsequent response validated", "operation", s.operation("fetch_recovered"), "owner_id", s.id, "category", index, "suppressed", event.Suppressed, "event_sequence", event.Sequence)
 			}
 		}
-		remoteLogger.InfoContext(ctx, "remote JWKS response validated", "operation", "key_fetch_validated", "owner_id", s.id, "bytes", bytes, "keys", keys)
+		remoteLogger.InfoContext(ctx, "remote authorization response validated", "operation", s.operation("fetch_validated"), "owner_id", s.id, "bytes", bytes, "items", items)
 		return
 	}
 	index, reason, level := 5, "fetch_failed", slog.LevelError
@@ -59,7 +70,7 @@ func (s *remoteKeySourceState) observe(ctx context.Context, err error, bytes, ke
 		index, reason, level = 4, "busy", slog.LevelWarn
 	}
 	if event := s.faults[index].Failure(); event.Emit {
-		remoteLogger.Log(ctx, level, "remote JWKS fetch rejected", "operation", "key_fetch_rejected", "owner_id", s.id, "reason", reason, "suppressed", event.Suppressed, "event_sequence", event.Sequence)
+		remoteLogger.Log(ctx, level, "remote authorization fetch rejected", "operation", s.operation("fetch_rejected"), "owner_id", s.id, "reason", reason, "suppressed", event.Suppressed, "event_sequence", event.Sequence)
 	}
 }
 

@@ -51,6 +51,7 @@ type RemoteKeySource struct {
 
 type remoteKeySourceState struct {
 	id                uint64
+	metadata          bool
 	uri               *url.URL
 	timeout           time.Duration
 	maxBytes          int
@@ -115,7 +116,17 @@ func NewRemoteKeySource(options RemoteKeySourceOptions) (source *RemoteKeySource
 	defer func() {
 		observeRemotePlan(err == nil && source != nil)
 	}()
-	if options.Timeout <= 0 || options.Timeout > MaxRemoteTimeout || options.MaxResponseBytes <= 0 || options.MaxResponseBytes > MaxJWKSBytes || options.MaxKeys <= 0 || options.MaxKeys > MaxKeys || options.MaxInFlight <= 0 || options.MaxInFlight > MaxRemoteFetches {
+	return newRemoteSource(options, MaxJWKSBytes, false)
+}
+
+// newRemoteSource 业务作用：为固定JWKS或metadata入口建立同一原生网络责任域，完整预检先于任何可重入观测。
+// 参数说明：
+// - options：已由对应入口约束的固定来源与TLS配置。
+// - bodyLimit：当前协议允许的正文硬上限，不能由远端响应扩展。
+// - metadata：固定观测类别；不改变URL、拨号、关闭或实际容量门禁。
+// 返回：拥有私有传输的来源；构造无网络副作用，调用方仍须承担排干。
+func newRemoteSource(options RemoteKeySourceOptions, bodyLimit int, metadata bool) (*RemoteKeySource, error) {
+	if options.Timeout <= 0 || options.Timeout > MaxRemoteTimeout || options.MaxResponseBytes <= 0 || options.MaxResponseBytes > bodyLimit || options.MaxKeys <= 0 || options.MaxKeys > MaxKeys || options.MaxInFlight <= 0 || options.MaxInFlight > MaxRemoteFetches {
 		return nil, ErrRemoteSourceInvalid
 	}
 	uri, err := remoteURL(options.URI, options.AllowedHosts)
@@ -157,6 +168,7 @@ func NewRemoteKeySource(options RemoteKeySourceOptions) (source *RemoteKeySource
 	}
 	state := &remoteKeySourceState{
 		id:        id,
+		metadata:  metadata,
 		uri:       uri,
 		timeout:   options.Timeout,
 		maxBytes:  options.MaxResponseBytes,
@@ -188,8 +200,8 @@ func NewRemoteKeySource(options RemoteKeySourceOptions) (source *RemoteKeySource
 		config.ServerName = uri.Hostname()
 		return call.dial(dialer, network, endpoint, config)
 	}
-	source = &RemoteKeySource{state: state}
-	remoteLogger.Info("remote JWKS source prepared", "operation", "key_source_ready", "owner_id", id, "capacity", options.MaxInFlight)
+	source := &RemoteKeySource{state: state}
+	remoteLogger.Info("remote authorization source prepared", "operation", state.operation("source_ready"), "owner_id", id, "capacity", options.MaxInFlight)
 	return source, nil
 }
 
@@ -217,9 +229,32 @@ func (s *RemoteKeySource) Fetch(ctx context.Context) (result *FetchedKeys, err e
 		return nil, ErrRemoteSourceInvalid
 	}
 	state := s.state
+	err = state.fetch(ctx, func(body []byte, received time.Time) (int, error) {
+		keys, err := newKeySet(body, state.maxKeys)
+		if err != nil {
+			return 0, err
+		}
+		result = &FetchedKeys{state: &fetchedKeysState{
+			keys:       keys.state,
+			observedAt: received,
+		}}
+		return len(keys.state.keys), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// fetch 业务作用：在原固定来源的真实责任域内完成网络、协议解码与同步观测，失败不授予材料交付资格。
+// 参数说明：
+// - ctx：调用者预算及显式日志任务关联，值不传入HTTP。
+// - validate：组件内部的完整协议校验，不接受外部插件或替换传输。
+// 返回：实际清理完成且预算仍有效才nil；异常退出仍保留关闭责任并按失败计费。
+func (state *remoteKeySourceState) fetch(ctx context.Context, validate func([]byte, time.Time) (int, error)) (err error) {
 	deadline := time.Now().Add(state.timeout)
 	if ctx.Err() != nil {
-		return nil, remoteParentError(ctx)
+		return remoteParentError(ctx)
 	}
 	if parentDeadline, exists := ctx.Deadline(); exists && parentDeadline.Before(deadline) {
 		deadline = parentDeadline
@@ -235,7 +270,7 @@ func (s *RemoteKeySource) Fetch(ctx context.Context) (result *FetchedKeys, err e
 		state.mu.Unlock()
 		cancel()
 		state.observe(ctx, failure, 0, 0)
-		return nil, failure
+		return failure
 	}
 	// 原来源先预约实际名额，再创建唯一取消桥接，防止拒绝请求产生不受容量约束的后台任务。
 	state.pending++
@@ -244,7 +279,7 @@ func (s *RemoteKeySource) Fetch(ctx context.Context) (result *FetchedKeys, err e
 	finished, bodyReturned := false, false
 	defer func() {
 		if !finished {
-			result, err = nil, ErrRemoteFetchAborted
+			err = ErrRemoteFetchAborted
 		}
 		state.finishFetch(err)
 	}()
@@ -262,7 +297,7 @@ func (s *RemoteKeySource) Fetch(ctx context.Context) (result *FetchedKeys, err e
 		cancel()
 		<-bridgeDone
 		if closeErr := lifetime.closeAndWait(); closeErr != nil {
-			result, err = nil, closeErr
+			err = closeErr
 			state.observe(ctx, err, 0, 0)
 		}
 		if !bodyReturned {
@@ -270,11 +305,11 @@ func (s *RemoteKeySource) Fetch(ctx context.Context) (result *FetchedKeys, err e
 		}
 		if err == nil {
 			if !time.Now().Before(deadline) {
-				result, err = nil, ErrRemoteFetchTimedOut
+				err = ErrRemoteFetchTimedOut
 			} else {
 				select {
 				case <-parentDone:
-					result, err = nil, context.Canceled
+					err = context.Canceled
 				default:
 				}
 			}
@@ -294,31 +329,20 @@ func (s *RemoteKeySource) Fetch(ctx context.Context) (result *FetchedKeys, err e
 	if budgetErr := remoteCallError(call); budgetErr != nil {
 		err = budgetErr
 	}
-	var keyCount int
+	var items int
 	if err == nil {
-		keys, parseErr := newKeySet(body, state.maxKeys)
-		err = parseErr
-		if err == nil {
-			keyCount = len(keys.state.keys)
-			result = &FetchedKeys{state: &fetchedKeysState{
-				keys:       keys.state,
-				observedAt: received,
-			}}
-		}
+		items, err = validate(body, received)
 	}
-	state.observe(ctx, err, len(body), keyCount)
+	state.observe(ctx, err, len(body), items)
 	// 解析与同步日志不得把已经结束的调用预算变成新的发布资格，取得时刻也不按延后交付重算。
 	if err == nil {
 		if budgetErr := remoteCallError(call); budgetErr != nil {
-			result, err = nil, budgetErr
+			err = budgetErr
 			state.observe(ctx, err, 0, 0)
 		}
 	}
-	if err != nil {
-		result = nil
-	}
 	bodyReturned = true
-	return result, err
+	return err
 }
 
 // read 业务作用：使用私有原生传输执行一次GET，长度声明与实际流量双重限制，正文真实Close后才返回。

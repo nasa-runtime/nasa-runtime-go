@@ -69,7 +69,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nadis](nadis/README.md) | `nasa/nadis` | Redis 批次、锁、选主、编号；含 partition/search 子包 |
 | [cacheable](cacheable/README.md) | `nasa/cacheable` | 类型化纯本地、L1/L2、受管 Hash 分组与显式失效 |
 | [naauthz](naauthz/README.md) | `nasa/naauthz` | 有界路由scope与原子策略更新、冻结覆盖门禁、同请求主体/策略快照及有界失败封闭对象授权；通过naweb显式接线，不执行token认证 |
-| [nauth-oauth](nauth-oauth/README.md) | `nasa/nauth-oauth` | 有界RSA公钥、固定远程JWKS来源、原子last-good轮换与完整RS256访问token验证；通过naweb及napp显式接线，当前不自动刷新 |
+| [nauth-oauth](nauth-oauth/README.md) | `nasa/nauth-oauth` | 有界RSA公钥、固定远程JWKS来源、受检metadata发现、原子last-good轮换与完整RS256访问token验证；通过naweb及napp显式接线，当前不自动刷新 |
 | [naweb](naweb/README.md) | `nasa/naweb` | 显式HTTP路由、RS256 Bearer认证、媒体类型包装与冻结覆盖合同的静态授权边界 |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | 并发隔离、等待超时和指标流 |
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO 与 Redis 通知 |

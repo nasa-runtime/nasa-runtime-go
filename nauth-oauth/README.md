@@ -4,6 +4,7 @@
 宿主先确认JWKS来源，通过NewKeySet完整校验，再由NewVerifier固定同一份公钥和访问策略。
 需要轮换时由NewKeyRegistry原子发布完整材料，NewRegistryVerifier固定策略并跟随原域的成功发布。
 需要网络取得材料时，由NewRemoteKeySource拥有固定来源的原生HTTP连接与有界实际调用。
+显式NewMetadataClient发现最小发行方投影，仅在原issuer与host合同通过后交付JWKS地址。
 只有原JWT签名、token类型、issuer、audience及时间策略全部通过，才交付可供授权层使用的Principal。
 
 ## 公钥集合合同
@@ -24,7 +25,7 @@ RSA签名密钥下限见[RFC 7518](https://www.rfc-editor.org/rfc/rfc7518.html)�
 任何失败都不返回部分集合，也不静默跳过不支持的key。
 
 KeyIDs显式交付排序且独立的kid列表，不授予密钥修改权限；nil或零值集合拒绝。
-默认fmt、JSON和结构化日志不展开kid、公钥或来源正文。构造及读取为纯内存操作，没有IO、后台任务、全局安装或资源关闭权。
+默认fmt、JSON和结构化日志不展开kid、公钥或来源正文。公钥集合的构造及读取为纯内存操作，没有IO、后台任务、全局安装或资源关闭权。
 
 ## 原子公钥轮换
 
@@ -122,10 +123,39 @@ Wait有独立观察预算，观察取消不会释放实际名额或发布Closed�
 Snapshot交付饱和计数与Pending/Closing/Closed/CloseFailed，不声称标准库全部内部goroutine已退出。
 无法证明原生连接关闭成功时永久停止新拉取，后续等待保留ErrRemoteSourceClose，不以重复Close覆盖失败。
 
+## 显式metadata发现
+
+NewMetadataClient(expectedIssuer, metadataURI, options)固定发行方原文和完整发现URL，不从token、请求头或未验证文档推导来源。
+expectedIssuer须为非空白UTF8文本，最多2048字节，按原文精确比较，不trim；发现入口不额外要求其符合issuer URL语法。
+metadataURI使用与固定远程JWKS相同的URL、host、TLS及实际loopback拨号门禁，不自动构造.well-known地址。
+这是[RFC 8414](https://www.rfc-editor.org/rfc/rfc8414.html)元数据的有界最小投影，不声称校验规范中的全部发行方或元数据字段。
+
+DefaultMetadataOptions提供3秒、256KiB、1个实际并发和空AllowedHosts；Timeout上限365天、正文上限8MiB、
+MaxInFlight上限16，均须为正。RootCAs、host列表、HTTP/1独立连接、拒绝代理/重定向/压缩、
+响应头及实际责任域规则与远程JWKS相同；每个客户端有自己的限额与owner身份，不与其它来源共用关闭权。
+
+Fetch(ctx)一次取得完整JSON，要求issuer与jwks_uri为字符串。issuer必须等于原expectedIssuer；
+jwks_uri须完整通过原URL与AllowedHosts合同。空名单时还要求其规范host与原metadataURI相同，端口不必相同；
+非空名单同时约束原发现URL与返回地址，可明确允许跨host。允许的本机HTTP例外继续适用，不额外承诺scheme或端口相同。
+不会因发现文档来自受信地址，就接受userinfo、fragment、非本机HTTP或未允许的新host。
+全部已知与未知字段继续受完整字节、严格JSON编码、重复名称、节点和深度门禁约束，任何失败不交付部分投影。
+
+token_endpoint可缺失或null，存在时须为最多4096个UTF8字节的字符串。该字段仅作为有界原文返回，
+不验证其URL或授予调用资格；客户端从不调用它，也不自动获取返回的jwks_uri、不轮换注册表或创建认证器。
+FetchedMetadata.Metadata显式交付独立AuthorizationServerMetadata值，Issuer、JWKSURI保留原文，TokenEndpoint为独立可选副本。
+ObservedAt保留完整正文取得时的单调时刻，不因校验、Close或日志延后续长。默认fmt、JSON与slog保持投影私有，
+零值或普通JSON不能构造可信结果；显式读取投影后的存储、日志与后续取钥仍由宿主负责。
+
+StopAdmission、Wait、Close和Snapshot沿用原网络责任域合同，等待预算不能替代真实读取、TLS、Close及日志退出。
+Snapshot使用RemoteKeySourceSnapshot作为共有网络账目类型；它不是发现结果仍新鲜、JWKS已取得或业务准入允许的证明。
+发现相关日志使用固定metadata操作类别，保留显式任务context，不输出发行方、地址、正文或底层错误。
+结构语义、发行方不符和JWKS地址拒绝分别使用ErrMetadataDocumentInvalid、ErrMetadataIssuerMismatch、ErrMetadataJWKSURIInvalid；
+严格JSON与容量沿用ErrDocumentInvalid、ErrCapacity，网络、预算、准入及关闭沿用远程来源的固定错误类别。
+
 ## 失败与部署边界
 
 失败只使用固定错误类别，不保存token、alg原文、claims或密码学底层错误；多项同时失败时不保证优先级。
-公钥、注册表与token校验核心均无IO、全局认证安装或关闭权；远程来源单独拥有其HTTP资源。
-当前不提供metadata发现、自动刷新、新鲜度管理owner或YAML装配，远程来源也不自动安装认证。
+公钥、注册表与token校验核心均无IO、全局认证安装或关闭权；远程来源和发现客户端各自拥有其HTTP资源。
+当前不提供自动刷新、新鲜度管理owner或YAML装配，远程来源和发现客户端也不自动安装认证。
 显式HTTP Bearer接线见[naweb](../naweb/README.md)，共享应用准入与排干见[napp](../napp/README.md)。
 公钥来源、信任更新和上游可信时钟仍由宿主控制；token通过不代替路由scope或对象owner授权。

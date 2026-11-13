@@ -123,7 +123,7 @@ func (s *remoteKeySourceState) announceClose() {
 			s.finishClose()
 		}
 	}()
-	remoteLogger.Info("remote JWKS source closing", "operation", "key_source_closing", "owner_id", s.id)
+	remoteLogger.Info("remote authorization source closing", "operation", s.operation("source_closing"), "owner_id", s.id)
 	observed = true
 }
 
@@ -158,9 +158,9 @@ func (s *remoteKeySourceState) finishClose() {
 	failed := s.closeErr != nil || s.nativeCloseFailed.Load()
 	s.mu.Unlock()
 	if failed {
-		remoteLogger.Error("remote JWKS source close failed", "operation", "key_source_drained", "owner_id", s.id)
+		remoteLogger.Error("remote authorization source close failed", "operation", s.operation("source_drained"), "owner_id", s.id)
 	} else {
-		remoteLogger.Info("remote JWKS source drained", "operation", "key_source_drained", "owner_id", s.id)
+		remoteLogger.Info("remote authorization source drained", "operation", s.operation("source_drained"), "owner_id", s.id)
 	}
 	observed = true
 }

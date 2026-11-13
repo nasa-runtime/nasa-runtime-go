@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -55,6 +56,7 @@ type Verifier struct {
 }
 
 type verifierState struct {
+	admission  *atomic.Bool
 	keys       *keySetState
 	registry   *keyRegistryState
 	fresh      *freshKeyRegistryState
@@ -98,7 +100,7 @@ type TokenProvenance struct {
 // 参数说明：
 // - keys：宿主已确认来源的受检公钥集合，nil或零值拒绝。
 // - policy：精确issuer/audience、必须仅为RS256的算法目录及显式秒级时钟容差。
-// 返回：不可变校验器；声明失败不交付半份策略，不调用网络、时钟回调或全局认证安装。
+// 返回：固定策略与独立停止域的校验器；声明失败无半份策略，不调用网络、时钟回调或全局认证安装。
 func NewVerifier(keys *KeySet, policy TokenPolicy) (*Verifier, error) {
 	if keys == nil || keys.state == nil {
 		return nil, ErrPolicyInvalid
@@ -107,10 +109,11 @@ func NewVerifier(keys *KeySet, policy TokenPolicy) (*Verifier, error) {
 		return nil, err
 	}
 	return &Verifier{state: &verifierState{
-		keys:     keys.state,
-		issuer:   strings.Clone(policy.ExpectedIssuer),
-		audience: strings.Clone(policy.ExpectedAudience),
-		leeway:   policy.LeewaySeconds,
+		admission: new(atomic.Bool),
+		keys:      keys.state,
+		issuer:    strings.Clone(policy.ExpectedIssuer),
+		audience:  strings.Clone(policy.ExpectedAudience),
+		leeway:    policy.LeewaySeconds,
 	}}, nil
 }
 
@@ -133,6 +136,9 @@ func (v *Verifier) Validate() error {
 		return ErrPolicyInvalid
 	}
 	state := v.state
+	if err := state.checkAdmission(); err != nil {
+		return err
+	}
 	if state.fresh != nil {
 		_, err := state.fresh.acquire()
 		return err
@@ -168,6 +174,9 @@ func (v *Verifier) VerifyAccessToken(token string, now time.Time) (*VerifiedToke
 		return nil, ErrPolicyInvalid
 	}
 	state := v.state
+	if err := state.checkAdmission(); err != nil {
+		return nil, err
+	}
 	var evidence *freshKeyFrame
 	if state.fresh != nil {
 		frame, err := state.fresh.acquire()
@@ -260,6 +269,10 @@ func (v *Verifier) VerifyAccessToken(token string, now time.Time) (*VerifiedToke
 		if err := state.fresh.recheck(evidence); err != nil {
 			return nil, err
 		}
+	}
+	// 实际签名与结果摘要完成后复验原停止域，停止先于交付生效，不能用已算完的主体继续发布。
+	if err := state.checkAdmission(); err != nil {
+		return nil, err
 	}
 	return verified, nil
 }

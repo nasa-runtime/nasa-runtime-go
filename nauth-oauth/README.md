@@ -129,6 +129,11 @@ Running仅表示循环仍开放，不代表当前证据仍新鲜；实际准入�
 ## 访问token校验
 
 NewVerifier(keys, policy)固定原KeySet私有状态以及TokenPolicy的ExpectedIssuer、ExpectedAudience、AllowedAlgorithms和LeewaySeconds。
+每次构造同时取得独立的验证停止域。Verifier.StopAdmission以无IO操作永久停止原校验器副本的新验证及交付；
+Validate与实际验签入口、完成处都复验该域，已完成验签的VerifiedToken在CheckRequestBinding中也复验原停止事实。
+该操作不等待已经执行的密码学，不关闭或停止借用的KeyRegistry、FreshKeyRegistry及HTTP来源，宿主仍须保留真实执行责任。
+另行构造的校验器有独立停止域；同一公开句柄的值副本继续共享原停止事实，不能通过重赋句柄重新开放。
+历史Principal、Times与Provenance读取不被改写；需要交给后续业务的事实仍须遵守原交付复验与业务准入。
 ValidateTokenPolicy可在装配取得公钥之前纯预检该策略，不创建主体、执行密码学、读取时钟或输出日志。
 issuer须非空白且最多2048个UTF8字节，audience须非空白且最多1024个UTF8字节；均按原文匹配，不trim或归一化。
 AllowedAlgorithms必须精确为单项RS256，不接受空白名单、重复项或声明其它能力。零秒容差为严格窗口，时间加法饱和而不回绕。

@@ -76,8 +76,68 @@ metadata只读取一次，运行期不会重新发现，不调用token_endpoint�
 定时刷新固定使用首次受检地址，原公钥期限始终从各次实际公钥完整正文的取得时刻计算；地址变化需要新的应用实例。
 元数据失败、部分准备、真实TLS未退出或关闭无法证明时不发布OAuthTokens，仍沿同一应用保留及排干依赖。
 
-该入口不读取YAML、不创建HTTP监听器，也不自动将资源装入Bearer路由。
+该选项入口不自行读取YAML，不创建HTTP监听器，也不自动将资源装入Bearer路由。
 HTTP调用者可显式使用验证结果形成可信主体，也可在NewAuthorizationComponent中声明OAuth资源接线；路由凭据要求仍由宿主策略决定。
+
+## 认证配置计划
+
+ParseOAuthPlan(ctx, resolution)从已经授权并完整求值的naml.Resolution读取auth，ConfigSnapshot.OAuthPlan(ctx)还固定原快照版本。
+计划在任何宿主context或日志回调前捕获原来源；字段不会从不同配置快照混合，解析也不重新读取环境、文件或秘密。
+OAuthPlan.Component(bindings)将该冻结声明装配为NewOAuthComponent，宿主提供名称、直接依赖、同应用Readiness和可选RootCAs。
+空名称使用auth；组件依赖、就绪权威和CA材料由宿主显式交付，不从YAML文本获得权限。
+
+```yaml
+auth:
+  issuer: https://issuer.example
+  audience: order-api
+  metadata_uri: https://issuer.example/.well-known/oauth-authorization-server
+  allowed_algorithms: [RS256]
+  leeway_secs: 60
+  jwks_refresh_secs: 300
+  jwks_timeout_ms: 3000
+  jwks_max_bytes: 1048576
+  jwks_max_keys: 128
+  jwks_allowed_hosts: [issuer.example]
+  jwks_stale_secs: 3600
+```
+
+```go
+plan, err := snapshot.OAuthPlan(ctx)
+if err != nil {
+    return err
+}
+auth, err := plan.Component(napp.OAuthPlanBindings{})
+if err != nil {
+    return err
+}
+```
+
+auth必须存在且是对象；未知字段、显式null、错误类型和不完整来源整体拒绝。
+jwks内联标准公钥对象、jwks_uri和metadata_uri必须恰好选择一种；仅为空白的可选地址视为缺席，有效地址保留原文。
+issuer和audience按原文固定，算法必须恰为单项RS256，不从token自动扩展策略。
+
+| 字段 | 缺省 | 边界 |
+| --- | --- | --- |
+| issuer、audience | 必填 | 沿原TokenPolicy的文本预算与精确匹配 |
+| allowed_algorithms | [RS256] | 必须恰为单项RS256 |
+| leeway_secs | 60 | 原生整数，0至3600 |
+| jwks_refresh_secs | 300 | 正整数，最多365天 |
+| jwks_timeout_ms | 3000 | 正整数，最多60000 |
+| jwks_max_bytes | 1048576 | 正整数，最多1MiB |
+| jwks_max_keys | 128 | 正整数，最多128；内联集合也受此项约束 |
+| jwks_allowed_hosts | 空列表 | 最多128项，全部按原精确host语法校验，重复项仍计费 |
+| jwks_stale_secs | 3600 | 正整数，最多365天，并严格大于刷新间隔 |
+
+整数不接受字符串、浮点或布尔替代；包含小数形式的1.0也不作为整数。所有声明字段完整验证，静态来源也不能保留非法网络预算。
+内联jwks在受限编码后进入原严格公钥校验器：全部已知及未知字段合计最多1MiB JSON、16384节点、32层结构，
+字符串转义同样消耗字节额度，任一超额不交付部分材料；naml来源自身的解析和求值预算仍独立成立。
+读取、编码、完整验证及同步诊断共同使用原ctx；诊断结束后再复验取消和真实期限，日志停顿不能延长装配资格。
+
+Fields显式返回独立的OAuthPlanFields，含SnapshotVersion、唯一Source及Options；数组和公钥句柄修改不影响原计划。
+SnapshotVersion只标识声明来源，不能当作运行公钥代次或已生效证据。计划的fmt、JSON及slog默认不展开策略、地址或公钥。
+解析和Component声明均不联网、不分配远程来源身份、不启动任务；真实首拉、资源发布及关闭继续由原应用生命周期承担。
+准备验证INFO，非法、容量或期限WARN，取消INFO，来源或异常ERROR；六类固定事件限频，后续验证汇总抑制数，不记录原配置或错误正文。
+计划不修改运行中的认证器；策略、来源或静态钥变化需要新应用实例，旧实例的实际责任仍须完成排干。
 
 ## 受管静态HTTP授权
 

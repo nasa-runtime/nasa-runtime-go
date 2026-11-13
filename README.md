@@ -83,7 +83,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 
 分区消费的公开 handler 注册、冻结路由、跨组共享容量和关闭责任见 [分区说明](nadis/docs/partition.md)。Snowflake 使用非复用编号账本，见 [ID 合同](nadis/SNOWFLAKE.md)。分组缓存正 TTL 依赖原子字段过期，见 [缓存合同](cacheable/GROUPED_CACHE.md)。
 
-[napp的OAuth资源接线](napp/README.md)可将受管取钥与有期验签显式交给同一应用的Bearer授权路由，真实验证、资源日志和HTTP调用退出前保留来源依赖。
+[napp的OAuth资源接线](napp/README.md)支持同一配置快照的静态JWKS、固定远程地址或metadata发现计划，并显式交给同一应用的Bearer授权路由；真实验证、资源日志和HTTP调用退出前保留来源依赖。
 
 ## 配置、安全与运行边界
 

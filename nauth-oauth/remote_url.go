@@ -15,6 +15,22 @@ const (
 	MaxAllowedHosts   = 128
 )
 
+// ValidateRemoteHosts 业务作用：让配置装配在选择实际地址前完整校验精确host权限，不用临时URL或网络试探声明。
+// 参数说明：
+// - hosts：最多MaxAllowedHosts项的原host列表，重复项在去重前计费，调用期间不得并发改写。
+// 返回：全部host符合原远程来源语法时nil；不解析DNS、不分配来源身份、不执行日志或取得连接权。
+func ValidateRemoteHosts(hosts []string) error {
+	if len(hosts) > MaxAllowedHosts {
+		return ErrRemoteSourceInvalid
+	}
+	for _, host := range hosts {
+		if _, err := remoteHost(host); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // remoteURL 业务作用：在任何HTTP连接前固定完整目的地址及精确host合同，拒绝URL凭据和重定向式信任扩张。
 // 参数说明：
 // - raw：配置交付的绝对来源URL，不从token或请求头读取。

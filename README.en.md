@@ -83,7 +83,7 @@ Detailed component references below are currently Chinese.
 
 See [partition consumption](nadis/docs/partition.md) for public handler registration, frozen routes, capacity shared across consumer groups and shutdown ownership, [Snowflake](nadis/SNOWFLAKE.md) for non-reusing IDs, and [grouped cache](cacheable/GROUPED_CACHE.md) for atomic positive field TTL.
 
-[napp OAuth resource binding](napp/README.md) explicitly connects owned key refresh and freshness-checked verification to Bearer authorization routes in the same application, retaining source dependencies until verification, resource logs and HTTP calls actually exit.
+[napp OAuth resource binding](napp/README.md) supports frozen configuration plans for static JWKS, a fixed remote URL or metadata discovery, with explicit Bearer authorization routes in the same application. Source dependencies remain until verification, resource logs and HTTP calls actually exit.
 
 ## Operational and security boundaries
 

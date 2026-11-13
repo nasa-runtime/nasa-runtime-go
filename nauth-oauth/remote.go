@@ -71,6 +71,7 @@ type remoteKeySourceState struct {
 	closed            bool
 	closeErr          error
 	nativeCloseFailed atomic.Bool
+	nativeAborted     atomic.Bool
 	done              chan struct{}
 	faults            remoteFaults
 }
@@ -286,6 +287,7 @@ func (state *remoteKeySourceState) fetch(ctx context.Context, validate func([]by
 		state.finishFetch(err)
 	}()
 	lifetime := newRemoteCall(call, state)
+	lifetime.cancel = cancel
 	bridgeDone := make(chan struct{})
 	go func() {
 		defer close(bridgeDone)
@@ -300,6 +302,10 @@ func (state *remoteKeySourceState) fetch(ctx context.Context, validate func([]by
 		<-bridgeDone
 		if closeErr := lifetime.closeAndWait(); closeErr != nil {
 			err = closeErr
+			state.observe(ctx, err, 0, 0)
+		}
+		if state.nativeAborted.Load() {
+			err = ErrRemoteFetchAborted
 			state.observe(ctx, err, 0, 0)
 		}
 		if !bodyReturned {

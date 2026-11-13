@@ -53,10 +53,13 @@ func (s *keyRefresherState) run() {
 			return
 		}
 		// 私有来源永久失去关闭证明后不再尝试刷新，保留该错误并使关键任务退出，不能无限等待自恢复。
-		if s.source.nativeCloseFailed.Load() || err == ErrRemoteSourceClosed {
+		if s.source.nativeCloseFailed.Load() || s.source.nativeAborted.Load() || err == ErrRemoteSourceClosed {
 			s.failures = remoteCount(s.failures)
 			if s.closeErr == nil {
 				s.closeErr = ErrKeyRefresherClose
+				if s.source.nativeAborted.Load() {
+					s.closeErr = ErrKeyRefresherAborted
+				}
 			}
 			s.mu.Unlock()
 			return

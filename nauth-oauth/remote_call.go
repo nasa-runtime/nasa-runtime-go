@@ -11,6 +11,7 @@ type remoteCallKey struct{}
 
 type remoteCallState struct {
 	ctx         context.Context
+	cancel      context.CancelFunc
 	source      *remoteKeySourceState
 	mu          sync.Mutex
 	changed     *sync.Cond
@@ -49,7 +50,7 @@ func newRemoteCall(ctx context.Context, source *remoteKeySourceState) *remoteCal
 // - endpoint：固定URL产生的实际连接目标。
 // - security：HTTPS时使用的原信任配置，nil代表受本机IP门禁保护的HTTP。
 // 返回：受本次作用域跟踪的原生连接；任何失败都完成实际连接Close，延迟调用在停止后拒绝。
-func (c *remoteCallState) dial(dialer *net.Dialer, network, endpoint string, security *tls.Config) (net.Conn, error) {
+func (c *remoteCallState) dial(dialer *net.Dialer, network, endpoint string, security *tls.Config) (result net.Conn, err error) {
 	c.mu.Lock()
 	// Stop与实际拨号受理共用门禁，关闭协调不能跨过尚未开始的后台连接动作。
 	if c.stopping {
@@ -64,11 +65,35 @@ func (c *remoteCallState) dial(dialer *net.Dialer, network, endpoint string, sec
 		c.changed.Broadcast()
 		c.mu.Unlock()
 	}()
+	completed := false
+	var tracked *remoteConn
+	defer func() {
+		_ = recover()
+		if !completed {
+			// 宿主CA约束在传输层goroutine异常时不能逃逸为进程崩溃，也不能遗失尚未关闭的socket。
+			c.source.nativeAborted.Store(true)
+			c.source.mu.Lock()
+			c.source.closing = true
+			if c.source.closeErr == nil {
+				c.source.closeErr = ErrRemoteFetchAborted
+			}
+			c.source.mu.Unlock()
+			if c.cancel != nil {
+				// Goexit不会向标准库拨号等待者交付返回值，必须先通知原请求失败，再等待真实关闭和栈退出。
+				c.cancel()
+			}
+			if tracked != nil {
+				_ = tracked.Close()
+			}
+			result, err = nil, ErrRemoteFetchAborted
+		}
+	}()
 	connection, err := dialer.DialContext(c.ctx, network, endpoint)
 	if err != nil {
+		completed = true
 		return nil, ErrRemoteFetchFailed
 	}
-	tracked := &remoteConn{
+	tracked = &remoteConn{
 		Conn: connection,
 		call: c,
 	}
@@ -79,16 +104,20 @@ func (c *remoteCallState) dial(dialer *net.Dialer, network, endpoint string, sec
 	if stopping {
 		// 迟到的拨号成功不能扩展旧调用资格，先实际关闭新连接，再交付固定拒绝。
 		_ = tracked.Close()
+		completed = true
 		return nil, ErrRemoteSourceClosed
 	}
 	if security == nil {
+		completed = true
 		return tracked, nil
 	}
 	tlsConnection := tls.Client(tracked, security)
 	if err := tlsConnection.HandshakeContext(c.ctx); err != nil {
 		_ = tlsConnection.Close()
+		completed = true
 		return nil, ErrRemoteFetchFailed
 	}
+	completed = true
 	return tlsConnection, nil
 }
 

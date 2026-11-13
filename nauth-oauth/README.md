@@ -188,6 +188,7 @@ Timeout须为正且最多365天，MaxResponseBytes为1至1MiB，MaxKeys为1至12
 来源拥有私有HTTP客户端和Transport：不读取环境代理，不借用全局客户端、Cookie Jar、外部RoundTripper或调用者httptrace。
 每次请求独立使用HTTP/1连接并关闭，不复用空闲连接，不自动解压。RootCAs非nil时在构造中Clone；
 nil使用平台系统根，不承诺冻结系统信任库。证书池内的约束函数仍是宿主交付的原回调，Clone不复制其闭包可变状态。
+池目录Clone也不承诺深复制已有证书对象；宿主须保持证书及约束依赖的信任配置不变，不能并发改写。
 日志经nalog只记录固定操作、有限错误分类、owner编号与规模；不展开URL、host、正文、公钥或网络错误。
 Fetch日志保留显式任务context；context值不会进入HTTP传输，任务标识不构成来源或访问资格。
 
@@ -203,6 +204,8 @@ Fetch使用自身与父context较早期限，父取消会通知原生调用；�
 Wait有独立观察预算，观察取消不会释放实际名额或发布Closed，可以再次等待；初始与最终关闭日志也计入该责任。
 Snapshot交付饱和计数与Pending/Closing/Closed/CloseFailed，不声称标准库全部内部goroutine已退出。
 无法证明原生连接关闭成功时永久停止新拉取，后续等待保留ErrRemoteSourceClose，不以重复Close覆盖失败。
+显式CA约束在私有拨号/TLS栈中panic或Goexit时，原请求以固定ErrRemoteFetchAborted失败，实际socket关闭和栈退出仍计入责任。
+该来源永久停止准入，不交付本次及仍在执行的其它调用候选，重复Wait保留原异常；不会输出原panic材料。
 
 ## 显式metadata发现
 

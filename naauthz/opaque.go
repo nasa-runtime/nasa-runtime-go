@@ -123,3 +123,45 @@ func (p UnmatchedRoutePolicy) String() string {
 		return "unknown"
 	}
 }
+
+// String 业务作用：默认格式化不展开策略、路由合同或当前授权材料。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (v PolicyRegistry) String() string {
+	return "naauthz.PolicyRegistry"
+}
+
+// GoString 业务作用：详细格式化同样保持策略、路由合同或当前授权材料私有。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (v PolicyRegistry) GoString() string {
+	return v.String()
+}
+
+// LogValue 业务作用：结构化日志不遍历策略、路由合同或当前授权材料。
+// 参数说明: 无。
+// 返回：固定类型摘要，不执行策略读取或发布。
+func (v PolicyRegistry) LogValue() slog.Value {
+	return slog.StringValue(v.String())
+}
+
+// String 业务作用：默认格式化不展开违规路由证据。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (v CoverageFailure) String() string {
+	return "naauthz.CoverageFailure"
+}
+
+// GoString 业务作用：详细格式化同样保持违规路由证据私有。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (v CoverageFailure) GoString() string {
+	return v.String()
+}
+
+// LogValue 业务作用：结构化日志不遍历违规路由证据。
+// 参数说明: 无。
+// 返回：固定类型摘要，不执行策略读取或发布。
+func (v CoverageFailure) LogValue() slog.Value {
+	return slog.StringValue(v.String())
+}

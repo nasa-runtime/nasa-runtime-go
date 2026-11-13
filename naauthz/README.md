@@ -58,6 +58,30 @@ Tenant保留独立存在标志，Scopes返回排序去重的独立副本；主�
 不会改写已构造快照。Generation是宿主指定的正业务策略代次，只关联当前快照，不是租约、令牌或外部访问资格。
 构造和裁决没有IO、后台任务或全局安装；快照可并发读取，不提供关闭权或可变策略更新入口。
 
+## 原子策略登记与覆盖门禁
+
+NewPolicyRegistry(initial, unmatched)建立初始代次为1的独立登记域。Snapshot一次读取当前完整帧；
+需要同请求进行多次裁决时固定该快照，随后登记表更新不会改变它。单次Registry.Decide也只读取一个完整帧。
+
+Reload(candidate)保留当前未命中政策；ReloadWithUnmatched(candidate, unmatched)同时替换候选及缺省。
+候选必须先由NewPolicySet完整构造。nil或零值候选、结构失败、覆盖失败及代次耗尽都保留last-good，
+不会消耗代次。成功发布把策略、缺省、公开入口豁免、覆盖账目及新代次一次交换，不能跨次读取拼接授权材料。
+
+InstallCoverage接收CoverageConfig中的完整Routes、其ProtectedRoutes子集及同时生效的Unmatched政策。
+两列表各最多MaxRoutes项，每项沿route文本上限，去重前计费；目录外保护名称拒绝。
+当前策略指向目录外route时使用ErrDanglingRoutes；Deny下受保护route没有策略时使用ErrUncoveredRoutes。
+Permit或Observe允许尚未覆盖的受保护入口，但CoverageAudit明确保留Covered与Uncovered数量。
+CoverageFailure的普通错误摘要不展开名称，Routes方法向授权宿主交付独立排序的完整违规列表。
+
+完整目录减去受保护子集生成公开入口豁免，显式策略仍优先。后续每次Reload均按同一冻结合同复验，
+合同只允许安装一次；与原目录及当前缺省完全相同的重试幂等，不推进代次，枚举顺序和重复输入不改变集合身份。
+不同合同不会覆盖已安装目录，失败安装不会改变原缺省、豁免或请求视图。
+
+首次安装覆盖也推进代次，因为它会改变实际裁决材料，已经持有的旧快照继续保留原代次。
+代次达到uint64最大值后拒绝任何需要推进的发布，不回绕；同合同幂等重试仍可返回原账目。
+DecisionSnapshot.Coverage从该请求原快照读取同代账目，不读取随后更新。登记表是进程内策略发布，
+没有持久化、多进程共识、运行期路由重建、请求撤回或下游数据fencing；上游仍须保证route ID来自已审计路由。
+
 ## 容量与失败边界
 
 | 项目 | 上限 |
@@ -76,5 +100,5 @@ Tenant保留独立存在标志，Scopes返回排序去重的独立副本；主�
 完整候选失败不交付半份主体、策略或快照；这些预算不代表调用者原输入、全部并发结果或进程RSS的上限。
 返回句柄不输出材料正文；业务需要读取身份或缺失scope时须显式调用相应入口并自行控制后续使用。
 
-当前不提供JWT/JWKS认证、OAuth metadata、HTTP中间件、路由覆盖审计、原子热更新登记、对象级授权或统一配置装配。
+当前不提供JWT/JWKS认证、OAuth metadata、HTTP中间件、对象级授权或统一配置装配；路由目录必须由宿主审计后显式交付。
 宿主须先完成认证和路由审计，再将本次冻结裁决用于实际业务门禁；允许结果不能代替下游数据面的租户授权。

@@ -46,6 +46,8 @@ type decisionState struct {
 	generation uint64
 	unmatched  UnmatchedRoutePolicy
 	exempt     map[string]struct{}
+	coverage   *coverageState
+	audit      CoverageAudit
 }
 
 // NewDecisionSnapshot 业务作用：固定完整授权视图，使显式策略、公开入口和未命中缺省不在同次裁决中混用不同材料。

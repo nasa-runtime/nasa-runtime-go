@@ -1,6 +1,62 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界单语句 SQL 和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。业务显式冻结语句及读写合同，执行、结果消费和收尾完成前持续持有连接及文件权威；当前没有连接池、事务、Mapper、迁移或备份 API。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、单语句 SQL 和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，执行、结果消费和收尾完成前持续持有实际容量及文件权威；当前没有借用闭包、环境事务、Mapper、迁移或备份 API。
+
+## 独立数据源与池
+
+```go
+// runLocalQuery 业务作用：在独立宿主中准备文件来源并执行一次有界读取，所有返回路径均观察原owner实际关闭。
+// 参数说明：
+// - startupContext：整个来源准备与预热共用的启动预算。
+// - requestContext：取池、SQL及结果交付共用的请求预算。
+// - shutdownContext：宿主给予实际关闭的观察预算。
+// 返回：SQL与关闭的共同错误；失败不代表先前写入已回滚。
+func runLocalQuery(startupContext, requestContext, shutdownContext context.Context) (err error) {
+    options := natxsqlite.DefaultDataSourceOptions()
+    options.File = natxsqlite.FileOptions{
+        Path:                    "./data/local.db",
+        CreateIfMissing:         true,
+        CreateParentDirectories: true,
+    }
+    owner, err := natxsqlite.OpenOwned(startupContext, "local", options)
+    if err != nil {
+        return err
+    }
+    defer func() {
+        err = errors.Join(err, owner.Close(shutdownContext))
+    }()
+    source, err := owner.DataSource()
+    if err != nil {
+        return err
+    }
+    statement, err := natxsqlite.NewStatement(
+        "SELECT 42 AS value",
+        nil,
+        natxsqlite.DefaultStatementOptions(),
+    )
+    if err != nil {
+        return err
+    }
+    _, err = source.Run(requestContext, statement)
+    return err
+}
+```
+
+示例使用标准库 `context` 与 `errors`。长期运行的宿主应在启动时保留唯一 owner，只向业务交付 `DataSource()` 使用句柄，在停机阶段调用 `StopAdmission()`/`Close(ctx)`；使用句柄只有身份、能力、快照和 `Run`，不授予整源关闭、原文件或裸连接权。
+
+`DefaultDataSourceOptions()` 为最大 4 个物理责任、预热 1 个连接、取池 3 秒、总操作 30 秒，以及 WAL/FULL 原生策略。文件路径及两种创建权限仍须显式提供。MaxConnections 为 1 至 64，MinConnections 为 0 至上限；即使为 0，也实际建立首连接确认文件、引擎和能力。取池与操作预算均为正整毫秒且最多 60 秒。来源名称为 1 至 128 个 ASCII 字母、数字、点、下划线或连字符，区分大小写，只用于固定身份，不安装全局名称或应用 Ready。
+
+文件准备、全部预热和交付日志共享启动时固定的 OpenTimeout 与更早请求期限。所有连接复用同一原文件、完整固定策略和能力基线；来源最终身份、日志及原预算复验成立才发布。部分打开的原生状态也在实际打开之前登记到来源；停止可以立即撤销其准入，但真实工厂、context 回调与日志退出之前不并发执行原生 close。
+
+`DataSource.Run` 每次取得一个独立逻辑借用，原生实际完成及来源终态日志退出后才归还；没有隐式 BEGIN 或跨调用事务。可复用的健康连接先从空闲池选择，没有候选且仍有物理名额才同步建连。准备中、关闭中或关闭未确认的原生责任继续占物理容量，只有原生 `done` 真正确认且来源观察结束才撤销记录。
+
+来源同时最多登记 64 项调用，包含执行、排队、context 回调和日志；不创建无界等待者。逻辑借用上限与物理上限相同，等待按独立凭证 FIFO 授予，取消只移走本次凭证。逻辑名额已授予就离开排队，慢建连不遮挡后面的健康空闲候选。请求期限、OperationTimeout、语句 Timeout 取最早值；局部 AcquireTimeout 从本次调用开始计算，覆盖等待和建连，不替换已接纳 SQL 的总期限。超时不重试 SQL，也不提前归还真实工作责任。
+
+`Snapshot()` 的 ActiveCalls 包含全部已登记调用，Waiting 为尚未授予逻辑名额的申请，LeasedConnections 为尚未实际归还的借用，Physical 为仍登记的原生责任，Watching 为尚未实际退出的原生关闭观察。数值是时刻事实，关闭中的物理责任与尚未归还的逻辑借用可以不同；原生已结束而来源日志仍阻塞时，借用和文件引用仍保留。
+
+来源停止先关闭业务与文件门禁，再通知全部已登记连接；已有调用按实际原生与同步收尾退出，停止不等于文件已经释放。来源持有的独立文件守护引用覆盖全部调用、建连及原生观察，最后才归还它并实际关闭文件。原生关闭未确认时，`Close` 保存 `ErrDataSourceClose`，保留来源根、原生上下文和 OS 锁；正常观察结束也不把该结果改写为成功。日志异常与真实物理关闭通过 `Close` 错误及 `Snapshot().Closed` 分别表达。
+
+最终来源日志后再次复验原文件身份、取消与固定期限，拒绝迟到结果。一次写入可能在取消、结果拒绝、context 或日志异常前已经生效，`ExecutionError.MayHaveWritten` 与下文单语句合同一致；来源不自动重试写入，不因回池或关闭恢复旧调用资格。源 owner 和公开使用句柄重赋不能更换已经捕获的原实例，关闭后的身份与能力只是历史描述。
 
 ## 文件权威
 
@@ -129,7 +185,7 @@ _ = result.Rows
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；只有显式 `OpenConnection` 才执行上述受管准备，只有显式 `Run` 才执行业务 SQL。当前不提供命名数据源/连接池、流消费、环境事务、迁移/维护、Mapper、缓存集成、磁盘/WAL压力准入或跨库原子事务；直接宿主须自行限制容量并处理磁盘空间与WAL增长。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行上述受管准备，只有显式 `Run` 才执行业务 SQL。当前不提供全局命名注册、应用装配、借用闭包、流消费、环境事务、迁移/维护、Mapper、缓存集成、磁盘/WAL压力准入或跨库原子事务；直接宿主须自行限制总容量并处理磁盘空间与WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

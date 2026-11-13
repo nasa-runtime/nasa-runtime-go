@@ -77,6 +77,7 @@ type connectionState struct {
 	closing      bool
 	closed       bool
 	finished     bool
+	preparing    bool
 	active       int
 	operation    chan struct{}
 	stopped      chan struct{}
@@ -154,6 +155,9 @@ func OpenConnection(ctx context.Context, file *FileOwner, options ConnectionOpti
 	delivered := false
 	defer func() {
 		defer func() {
+			if state != nil {
+				state.finishPreparation()
+			}
 			if callReference != nil {
 				callReference.release()
 			}
@@ -212,6 +216,7 @@ func OpenConnection(ctx context.Context, file *FileOwner, options ConnectionOpti
 		done:      make(chan struct{}),
 		operation: make(chan struct{}, 1),
 		stopped:   make(chan struct{}),
+		preparing: true,
 	}
 	if err := original.anchorNative(state); err != nil {
 		return nil, err
@@ -258,6 +263,9 @@ func OpenConnection(ctx context.Context, file *FileOwner, options ConnectionOpti
 		fileLogger.Info("SQLite native connection preparation recovered", "operation", "connection_open_recovered", "owner_id", original.id, "connection_id", state.id, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 	}
 	// 准备日志可能延后实际交付，必须再次核对原期限与原文件停止，不能把迟到连接当成新准入。
+	if err := original.verifyIdentity(); err != nil {
+		return nil, err
+	}
 	if err := budget.check(); err != nil {
 		return nil, err
 	}
@@ -290,7 +298,7 @@ func (s *fileState) retainNative() (*fileReference, *fileReference, error) {
 	if s.stopping || s.fault != nil {
 		return nil, nil, ErrFileClosed
 	}
-	if s.references > maxFileReferences-2 || s.nativeLive >= MaxNativeConnections {
+	if s.references > maxFileReferences-2 || s.nativeLive >= s.nativeLimit {
 		return nil, nil, ErrFileCapacity
 	}
 	s.references += 2
@@ -307,17 +315,36 @@ func (s *fileState) retainNative() (*fileReference, *fileReference, error) {
 // 返回：原文件仍可接纳且容量成立才nil；停止或重复身份拒绝，不执行原生或日志IO。
 func (s *fileState) anchorNative(owner *connectionState) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	// 文件停止不能借已经取得的引用重新开放原生准入，失败仍由调用栈交接真实关闭责任。
 	if s.stopping || s.fault != nil {
+		s.mu.Unlock()
 		return ErrFileClosed
 	}
 	if len(s.nativeOwners) >= MaxNativeConnections || s.nativeOwners[owner.id] != nil {
+		s.mu.Unlock()
 		return ErrFileCapacity
 	}
 	owner.reference.connectionID = owner.id
 	s.nativeOwners[owner.id] = owner
+	pool := s.pool
+	s.mu.Unlock()
+	if pool != nil {
+		return pool.recordNative(owner)
+	}
 	return nil
+}
+
+// finishPreparation 业务作用：让来源可提前撤销部分打开的连接，但只在真实工厂及其日志退出后启动原生析构。
+// 参数说明: 无。
+// 返回：准备责任结束；若已停止且无活动SQL才交接唯一关闭，不与尚在初始化的句柄并发Close。
+func (s *connectionState) finishPreparation() {
+	s.mu.Lock()
+	s.preparing = false
+	if s.stopping && !s.closing && !s.finished && s.active == 0 {
+		s.closing = true
+		go s.close()
+	}
+	s.mu.Unlock()
 }
 
 // check 业务作用：在原生准备步骤及最终交付边界复验原取消、固定期限与文件权威，不执行外部错误链。
@@ -363,14 +390,14 @@ func (o *ConnectionOwner) StopAdmission() {
 
 // stop 业务作用：线性化连接停止与唯一收尾，避免多次关闭并发进入同一SQLite原生析构。
 // 参数说明: 无。
-// 返回：首次停止启动一个实际收尾，其余只观察原责任，不持锁执行原生或日志。
+// 返回：停止先登记，初始化或SQL真实退出后启动唯一收尾；不持锁执行原生或日志。
 func (s *connectionState) stop() {
 	s.mu.Lock()
 	if !s.stopping {
 		s.stopping = true
 		close(s.stopped)
 	}
-	if !s.closing && !s.finished && s.active == 0 {
+	if !s.preparing && !s.closing && !s.finished && s.active == 0 {
 		s.closing = true
 		go s.close()
 	}

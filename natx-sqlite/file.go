@@ -1,14 +1,18 @@
-// Package natxsqlite 提供SQLite私有本地文件的独占权威与真实访问责任管理。
-// 文件权威不代表数据库内容可信，也不提供SQL执行；原生连接必须另行纳入同一实际生命周期。
+// Package natxsqlite 提供SQLite私有文件权威、受检原生连接及有界单语句SQL。
+// 文件权威不代表内容可信；实际原生退出之前持续保留文件锁，宿主必须显式关闭owner。
 package natxsqlite
 
 import (
 	"context"
 	"errors"
 	"log/slog"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"nasa/nalog"
 )
@@ -36,6 +40,26 @@ type FileOptions struct {
 	ReadOnly                bool
 }
 
+// Validate 业务作用：在任何文件IO之前核对本地文件声明的纯语法和创建权限，不把配置有效性当作文件身份已验证。
+// 参数说明: 无。
+// 返回：路径与只读/创建选择相容时nil；不解析符号链接、不创建目录、不取得文件权威。
+func (o FileOptions) Validate() error {
+	if len(o.Path) == 0 || len(o.Path) > 4096 || !utf8.ValidString(o.Path) || strings.TrimSpace(o.Path) == "" || strings.ContainsFunc(o.Path, unicode.IsControl) {
+		return ErrFileInvalid
+	}
+	if strings.ContainsAny(o.Path, "?#") || strings.Contains(o.Path, "://") || strings.HasPrefix(o.Path, "file:") || o.Path == ":memory:" || strings.HasSuffix(o.Path, "/") {
+		return ErrFileInvalid
+	}
+	if o.ReadOnly && (o.CreateIfMissing || o.CreateParentDirectories) {
+		return ErrFileInvalid
+	}
+	leaf := filepath.Base(o.Path)
+	if leaf == "." || leaf == ".." || leaf == "/" || len(leaf) > 200 {
+		return ErrFileInvalid
+	}
+	return nil
+}
+
 // FileOwner 是明确的文件权威关闭端，副本共享原实例；调用方必须显式停止并等待实际释放。
 type FileOwner struct {
 	state *fileState
@@ -54,6 +78,8 @@ type fileState struct {
 	nativeCapabilities *ConnectionCapabilities
 	nativeLive         int
 	nativeOwners       map[uint64]*connectionState
+	nativeLimit        int
+	pool               *dataSourceState
 	logger             *slog.Logger
 	references         int
 	stopping           bool
@@ -113,6 +139,7 @@ func AcquireFile(options FileOptions) (owner *FileOwner, created bool, err error
 		created:      created,
 		nativeInit:   make(chan struct{}, 1),
 		nativeOwners: make(map[uint64]*connectionState),
+		nativeLimit:  MaxNativeConnections,
 		logger:       fileLogger,
 		done:         make(chan struct{}),
 	}

@@ -5,9 +5,6 @@ package natxsqlite
 import (
 	"os"
 	"path/filepath"
-	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -36,11 +33,8 @@ type ownedFiles struct {
 // 返回：已复验主文件、锁及sidecar的实际文件责任；失败先实际关闭已取得材料，关闭未确认保留进程登记。
 func acquireFiles(options FileOptions) (result *ownedFiles, reservation *fileReservation, created bool, err error) {
 	path := options.Path
-	if len(path) == 0 || len(path) > 4096 || !utf8.ValidString(path) || strings.TrimSpace(path) == "" || strings.ContainsFunc(path, unicode.IsControl) || strings.ContainsAny(path, "?#") || strings.Contains(path, "://") || strings.HasPrefix(path, "file:") || path == ":memory:" || strings.HasSuffix(path, "/") || options.ReadOnly && (options.CreateIfMissing || options.CreateParentDirectories) {
-		return nil, nil, false, ErrFileInvalid
-	}
-	if leaf := filepath.Base(path); leaf == "." || leaf == ".." || leaf == "/" {
-		return nil, nil, false, ErrFileInvalid
+	if err := options.Validate(); err != nil {
+		return nil, nil, false, err
 	}
 	absolute, err := filepath.Abs(path)
 	if err != nil {

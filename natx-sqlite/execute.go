@@ -141,7 +141,7 @@ func (o *ConnectionOwner) Run(ctx context.Context, statement *Statement) (result
 		return nil, &ExecutionError{reason: err}
 	}
 	original.mu.Lock()
-	if original.stopping || original.closed {
+	if original.stopping || original.closed || original.preparing {
 		original.mu.Unlock()
 		completed = true
 		return nil, &ExecutionError{reason: ErrConnectionClosed}
@@ -262,7 +262,7 @@ func (b statementBudget) interrupted() error {
 func (s *connectionState) finishOperation() {
 	s.mu.Lock()
 	s.active--
-	if s.stopping && s.active == 0 && !s.closing && !s.finished {
+	if s.stopping && !s.preparing && s.active == 0 && !s.closing && !s.finished {
 		s.closing = true
 		go s.close()
 	}

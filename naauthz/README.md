@@ -128,5 +128,6 @@ Snapshot提供Pending、Closing及Closed，原请求持有的旧owner不会改�
 固定八类事件限频，非法声明及provider缺失为WARN，后续正常调用只记录恢复观察与抑制数，不表示先前业务已重试成功；正常对象拒绝不逐条记录。
 日志不展开主体、租户、动作、对象标识、provider错误或panic正文；宿主负责初始化与关闭日志。
 
-当前不提供JWT/JWKS认证、OAuth metadata、HTTP中间件或统一配置装配；路由目录必须由宿主审计后显式交付。
+本包不提供JWT/JWKS认证、OAuth metadata或统一配置装配；静态HTTP授权接线见[naweb](../naweb/README.md)。
+路由目录必须由宿主审计后显式交付。
 宿主须先完成认证和路由审计，再将本次冻结裁决用于实际业务门禁；允许结果不能代替下游数据面的租户授权。

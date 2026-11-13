@@ -1,0 +1,344 @@
+package naweb
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"sync/atomic"
+
+	"github.com/go-chi/chi/v5"
+	"nasa/naauthz"
+	"nasa/nalog"
+)
+
+var ErrAuthorizationInvalid = errors.New("naweb: invalid authorization boundary")
+var authorizationWriteFault nalog.EventGate
+var authorizationConfigFault nalog.EventGate
+
+// AuthorizedRoute 将固定HTTP描述与启动期受保护声明共同纳入覆盖目录。
+type AuthorizedRoute struct {
+	Route     Route
+	Protected bool
+}
+
+type AuthorizationConfig struct {
+	Routes           []AuthorizedRoute
+	Policies         *naauthz.PolicyRegistry
+	Unmatched        naauthz.UnmatchedRoutePolicy
+	ObjectAuthorizer *naauthz.ObjectAuthorizationOwner
+}
+
+// AuthorizedHandler 持有独立、不可变chi路由树；不会安装到外部router或启动监听器。
+type AuthorizedHandler struct {
+	state *authorizationState
+}
+
+type authorizationState struct {
+	router          http.Handler
+	policies        naauthz.PolicyRegistry
+	objects         *naauthz.ObjectAuthorizationOwner
+	allowed         atomic.Uint64
+	denied          atomic.Uint64
+	observed        atomic.Uint64
+	unmatchedDenied atomic.Uint64
+	faults          [3]nalog.EventGate
+}
+
+type AuthorizationSnapshot struct {
+	Allowed           uint64
+	Denied            uint64
+	UnmatchedObserved uint64
+	UnmatchedDenied   uint64
+	Generation        uint64
+	Coverage          naauthz.CoverageAudit
+}
+
+type verifiedPrincipalKey struct{}
+type requestSecurityKey struct{}
+
+// ContextWithVerifiedPrincipal 业务作用：由受信认证层把已经验证的主体固定到请求，不从请求头解析或授予scope。
+// 参数说明：
+// - ctx：上游请求context，nil拒绝。
+// - principal：上游已经核实的主体，nil代表匿名空scope，后续公开句柄重赋不改写该值。
+// 返回：保存独立主体句柄的子context；调用方仍须验证token及其claims，不接受未验证数据直接进入该入口。
+func ContextWithVerifiedPrincipal(ctx context.Context, principal *naauthz.Principal) (context.Context, error) {
+	if ctx == nil {
+		return nil, ErrAuthorizationInvalid
+	}
+	value := naauthz.Principal{}
+	if principal != nil {
+		value = *principal
+	}
+	return context.WithValue(ctx, verifiedPrincipalKey{}, value), nil
+}
+
+// VerifiedPrincipalFromContext 业务作用：读取认证层固定的原主体，缺席时保留匿名而非伪造认证身份。
+// 参数说明：
+// - ctx：本请求context，nil视为未交付主体。
+// 返回：独立只读句柄及存在标志，重赋返回句柄不会改变后续读取。
+func VerifiedPrincipalFromContext(ctx context.Context) (*naauthz.Principal, bool) {
+	if ctx == nil {
+		return &naauthz.Principal{}, false
+	}
+	value, exists := ctx.Value(verifiedPrincipalKey{}).(naauthz.Principal)
+	return &value, exists
+}
+
+// SecurityFromContext 业务作用：把HTTP边界冻结的同请求路由与对象授权材料交付下游业务。
+// 参数说明：
+// - ctx：已经通过授权边界的请求context。
+// 返回：独立安全句柄及存在标志；缺席不创建隐式放行快照，返回句柄重赋不改写原请求。
+func SecurityFromContext(ctx context.Context) (*naauthz.RequestSecurityContext, bool) {
+	if ctx == nil {
+		return &naauthz.RequestSecurityContext{}, false
+	}
+	value, exists := ctx.Value(requestSecurityKey{}).(naauthz.RequestSecurityContext)
+	return &value, exists
+}
+
+// NewAuthorizedHandler 业务作用：完整冻结静态路由、准备独立树并安装覆盖合同，通过后才交付可服务入口。
+// 参数说明：
+// - config：完整路由、原策略登记域、显式未命中政策及可选对象owner；不接收任意URL作为策略身份。
+// 返回：独立handler；路由、覆盖或配置失败不交付半批入口，不修改外部router，不关闭借用资源。
+func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandler, err error) {
+	defer func() {
+		if err != nil || handler == nil {
+			if decision := authorizationConfigFault.Failure(); decision.Emit {
+				webLogger.Error("HTTP authorization boundary rejected", "operation", "authorization_prepare", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			}
+			return
+		}
+		if decision := authorizationConfigFault.Recovery(); decision.Emit {
+			webLogger.Info("HTTP authorization subsequent configuration accepted", "operation", "authorization_prepare_recovered", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		webLogger.Info("HTTP authorization boundary ready", "operation", "authorization_ready", "routes", len(config.Routes))
+	}()
+	if config.Policies == nil || len(config.Routes) > naauthz.MaxRoutes {
+		return nil, ErrAuthorizationInvalid
+	}
+	// 原登记域与对象owner先于媒体准备日志固定，宿主日志回调不能把本次装配改绑到新公开句柄。
+	state := &authorizationState{policies: *config.Policies}
+	if config.ObjectAuthorizer != nil {
+		objects := *config.ObjectAuthorizer
+		state.objects = &objects
+	}
+	initial, err := state.policies.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := naauthz.NewRequestSecurityContext(naauthz.SecurityContextConfig{
+		Snapshot:         initial,
+		ObjectAuthorizer: state.objects,
+	}); err != nil {
+		return nil, err
+	}
+	routes := make([]Route, len(config.Routes))
+	protectedFlags := make([]bool, len(config.Routes))
+	for index, route := range config.Routes {
+		routes[index], protectedFlags[index] = route.Route, route.Protected
+	}
+	routes, err = validateRoutes(routes)
+	if err != nil {
+		return nil, err
+	}
+	coverage := naauthz.CoverageConfig{Unmatched: config.Unmatched}
+	for index, route := range routes {
+		id := route.Method + " " + route.Path
+		if len(id) > naauthz.MaxRouteIDBytes {
+			return nil, ErrAuthorizationInvalid
+		}
+		coverage.Routes = append(coverage.Routes, id)
+		if protectedFlags[index] {
+			coverage.ProtectedRoutes = append(coverage.ProtectedRoutes, id)
+		}
+	}
+	handlers, err := prepareRouteHandlers(routes)
+	if err != nil {
+		return nil, err
+	}
+	tree := chi.NewRouter()
+	for index, route := range routes {
+		// 每个包装只持有受检的固定模板，扫描器路径及用户参数不能扩展策略身份或Observe状态。
+		tree.Method(route.Method, route.Path, state.wrap(strings.Clone(coverage.Routes[index]), handlers[index]))
+	}
+	// 独立路由树已经准备完成后复验并安装原登记域合同；未取得覆盖证据不得交付业务入口。
+	if _, err := state.policies.InstallCoverage(coverage); err != nil {
+		return nil, err
+	}
+	state.router = tree
+	return &AuthorizedHandler{state: state}, nil
+}
+
+// ServeHTTP 业务作用：让独立chi树先匹配真实路由，再在该路由业务及媒体处理前执行固定身份授权。
+// 参数说明：
+// - writer：宿主响应出口，遵循net/http的单请求使用约定。
+// - request：上游可已附带验证主体的HTTP请求。
+// 返回：未匹配的404/405仍由chi处理；失效边界503，不启动监听器或绕过宿主准入。
+func (h *AuthorizedHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	if h == nil || h.state == nil || h.state.router == nil {
+		writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
+		return
+	}
+	state := h.state
+	state.router.ServeHTTP(writer, request)
+}
+
+// wrap 业务作用：为一个已审计路由固定身份并在同一请求帧上完成scope与未命中裁决。
+// 参数说明：
+// - routeID：本目录产生的固定METHOD模板。
+// - next：已经准备的媒体及业务处理链。
+// 返回：先固定策略、主体与对象owner，再裁决及注入同请求安全句柄的handler；拒绝不调用next。
+func (s *authorizationState) wrap(routeID string, next http.Handler) http.Handler {
+	var observed atomic.Bool
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		view, err := s.policies.Snapshot()
+		if err != nil {
+			// 没有完整原帧时不能以空策略或Permit继续；先拒绝响应，再执行锁外诊断。
+			writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
+			s.observeFailure(0, "snapshot_unavailable")
+			return
+		}
+		principal, _ := VerifiedPrincipalFromContext(request.Context())
+		if request.Context().Err() != nil {
+			writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
+			s.observeFailure(2, "request_canceled")
+			return
+		}
+		security, err := naauthz.NewRequestSecurityContext(naauthz.SecurityContextConfig{
+			Principal:        principal,
+			Snapshot:         view,
+			ObjectAuthorizer: s.objects,
+		})
+		if err != nil {
+			writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
+			s.observeFailure(0, "security_unavailable")
+			return
+		}
+		decision := security.DecideRoute(routeID)
+		if !decision.Allowed {
+			incrementAuthorization(&s.denied)
+			if decision.Reason == naauthz.DenyUnmatchedRoute {
+				incrementAuthorization(&s.unmatchedDenied)
+			}
+			// 先停止业务并提交固定拒绝，再记录漏配证据，日志不得改变访问门禁或展开scope。
+			writeAuthorizationProblem(writer, http.StatusForbidden)
+			if decision.Reason == naauthz.DenyUnmatchedRoute {
+				s.observeFailure(1, "unmatched_denied")
+			}
+			return
+		}
+		incrementAuthorization(&s.allowed)
+		if decision.Observed {
+			incrementAuthorization(&s.observed)
+			if observed.CompareAndSwap(false, true) {
+				webLogger.Warn("HTTP authorization unmatched route observed", "operation", "authorization_observed")
+			}
+		}
+		// 只有同请求裁决允许后才交付安全上下文，后续对象调用不再读取当前登记表。
+		ctx := context.WithValue(request.Context(), requestSecurityKey{}, *security)
+		// 同步Observe日志可能延后业务进入，原请求已经取消时不得在日志退出后启动新正文。
+		if ctx.Err() != nil {
+			writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
+			s.observeFailure(2, "request_canceled")
+			return
+		}
+		next.ServeHTTP(writer, request.WithContext(ctx))
+	})
+}
+
+// Snapshot 业务作用：观察本边界累计裁决和当前完整覆盖帧，供固定域指标读取。
+// 参数说明: 无。
+// 返回：饱和累计计数及一次当前策略的同代覆盖；计数与当前帧独立读取，不声称是一个业务事务。
+func (h *AuthorizedHandler) Snapshot() (AuthorizationSnapshot, error) {
+	if h == nil || h.state == nil {
+		return AuthorizationSnapshot{}, ErrAuthorizationInvalid
+	}
+	s := h.state
+	view, err := s.policies.Snapshot()
+	if err != nil {
+		return AuthorizationSnapshot{}, err
+	}
+	coverage, installed := view.Coverage()
+	if !installed {
+		return AuthorizationSnapshot{}, ErrAuthorizationInvalid
+	}
+	return AuthorizationSnapshot{
+		Allowed:           s.allowed.Load(),
+		Denied:            s.denied.Load(),
+		UnmatchedObserved: s.observed.Load(),
+		UnmatchedDenied:   s.unmatchedDenied.Load(),
+		Generation:        view.Generation(),
+		Coverage:          coverage,
+	}, nil
+}
+
+// incrementAuthorization 业务作用：使长期运行的授权计数保持单调，不在uint64耗尽后回绕。
+// 参数说明：
+// - counter：固定边界内的有限累计计数，不按任意请求名称创建。
+// 返回：计数递增或在最大值饱和，不获得访问资格。
+func incrementAuthorization(counter *atomic.Uint64) {
+	for {
+		current := counter.Load()
+		if current == ^uint64(0) || counter.CompareAndSwap(current, current+1) {
+			return
+		}
+	}
+}
+
+// observeFailure 业务作用：以固定三类来源记录授权帧失效、未命中拒绝与取消，不保存URL或主体历史。
+// 参数说明：
+// - index：零为帧失效，一为未命中拒绝，二为请求取消。
+// - reason：组件固定原因词表，不接受外部错误正文。
+// 返回：有限ERROR、WARN或取消INFO及抑制计数，不持授权控制锁，不改变已经完成的拒绝。
+func (s *authorizationState) observeFailure(index int, reason string) {
+	if decision := s.faults[index].Failure(); decision.Emit {
+		if index == 0 {
+			webLogger.Error("HTTP authorization state unavailable", "operation", "authorization_rejected", "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		} else if index == 1 {
+			webLogger.Warn("HTTP authorization unmatched route denied", "operation", "authorization_rejected", "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		} else {
+			webLogger.Info("HTTP authorization request canceled", "operation", "authorization_rejected", "reason", reason, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+	}
+}
+
+// writeAuthorizationProblem 业务作用：对拒绝和失效状态输出固定HTTP问题响应，避免暴露身份、scope或对象存在性。
+// 参数说明：
+// - writer：当前响应出口，不缓冲或重试底层写入。
+// - status：组件固定403或503状态。
+// 返回：提交固定状态及正文，底层I/O期限仍由HTTP宿主管理。
+func writeAuthorizationProblem(writer http.ResponseWriter, status int) {
+	writer.Header().Set("Content-Type", "application/problem+json")
+	writer.WriteHeader(status)
+	var body string
+	if status == http.StatusForbidden {
+		body = `{"type":"about:blank","title":"Forbidden","status":403,"code":"forbidden"}`
+	} else {
+		body = `{"type":"about:blank","title":"Service Unavailable","status":503,"code":"authorization_unavailable"}`
+	}
+	n, err := writer.Write([]byte(body))
+	if err != nil || n != len(body) {
+		if decision := authorizationWriteFault.Failure(); decision.Emit {
+			webLogger.Warn("HTTP authorization response write failed", "operation", "authorization_response", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		return
+	}
+	if decision := authorizationWriteFault.Recovery(); decision.Emit {
+		webLogger.Info("HTTP authorization subsequent response written", "operation", "authorization_response_recovered", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+	}
+}
+
+// String 业务作用：默认格式化不展开固定路由、主体或策略材料。
+// 参数说明: 无。
+// 返回：固定类型摘要，不执行请求或读取当前策略。
+func (h AuthorizedHandler) String() string {
+	return "naweb.AuthorizedHandler"
+}
+
+// GoString 业务作用：详细格式化同样保持边界路由及策略材料私有。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (h AuthorizedHandler) GoString() string {
+	return h.String()
+}

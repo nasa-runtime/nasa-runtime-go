@@ -1,6 +1,6 @@
 # naweb
 
-为 `net/http` 和 chi 提供显式路由收集与媒体类型包装。导入 `nasa/naweb`，宿主创建 router 和 HTTP server。
+为 `net/http` 和 chi 提供显式路由收集、媒体类型包装及受检静态路由授权边界。导入 `nasa/naweb`，宿主管理 HTTP server。
 
 ## 接入与配置
 
@@ -30,6 +30,56 @@ Registry 每次 Add 都对已有和本批描述整体预检，失败保留原集
 Registry 的零值可用，使用后不可复制；Add、Routes 和 Snapshot 可并发观察，Routes 返回独立描述切片，handler 闭包的状态仍由应用管理。首次开始 Mount 后永久冻结；重复 Mount 或随后 Add 返回 `ErrRegistrySealed`，空 router 返回 `ErrRouterMissing` 且仍可继续收集。所有媒体包装准备完毕才调用目标 router.Method。配置预检失败时目标没有被修改；目标调用 panic 转为 `ErrRouteInstall`，Goexit 保持原退出语义并记录失败。两者均留下 failed 状态，目标可能已有部分路由，宿主须丢弃或自行处置，不能直接开放请求或使用同一 Registry 重试。
 
 预检只覆盖本集合，不能发现目标 router 之前或其它批次安装的冲突，也不证明不同正则的匹配集合互不重叠。宿主必须串行修改 router，在成功返回后才开放请求；Registry 不提供热更新或目标回滚。没有路由宏、自动 OpenAPI、加密策略链或统一认证 provider，也不自动发现散落的 controller。
+
+## 静态路由授权边界
+
+NewAuthorizedHandler接收AuthorizationConfig的完整Routes、原naauthz.PolicyRegistry、显式Unmatched与可选ObjectAuthorizer，
+返回独立chi路由树的http.Handler，不修改外部router、不启动监听器。普通Register和Registry入口仍只装配媒体策略，
+需要授权的入口应显式使用AuthorizedHandler；宿主负责上游认证、HTTP准入、连接期限和排干。
+
+Routes中的每项AuthorizedRoute包含原Route及Protected声明。完整目录最多1024项，方法规范为大写后以`METHOD 路径模板`
+构成固定策略ID，例如`GET /orders/{id}`，完整ID最多1024个UTF8字节。请求实例`/orders/42`不会产生新的策略身份。
+路径按该handler的目录声明，不从请求URL重建；挂载前缀应在业务的固定策略命名合同中统一，不能把外层前缀临时拼入ID。
+目录、冲突、媒体及私有树准备全部完成后，才在原策略域安装一次冻结覆盖合同；Deny下保护入口缺策略、
+策略指向目录外或与已安装合同不一致均拒绝构造，不交付半批handler。
+
+Protected只决定覆盖审计及未命中豁免，不自动认证主体，也不让公开入口绕过显式策略。
+完整目录减去受保护集合生成公开入口豁免，All/Any、Permit/Observe/Deny与后续热更新都由同一naauthz快照裁决。
+每个已匹配路由在媒体和业务之前读取一次完整策略帧；未匹配的HTTP路径保留404，方法不符保留405，
+扫描器的任意URL不进入Observe计数。正常scope拒绝返回固定403 application/problem+json，不回显主体、scope或对象存在性。
+失效授权帧及业务进入前观察到的请求取消返回固定503，不以空策略继续。
+
+认证层在核实token、签名、issuer、audience和业务claims后，调用ContextWithVerifiedPrincipal(ctx, principal)交付已验证主体。
+本包不解析Authorization、X-Scopes或其它请求头，也不验证token。nil或缺席主体按匿名空scope处理；
+VerifiedPrincipalFromContext返回独立句柄，重赋原句柄或返回值不会改写已交付的主体。
+
+业务在已允许请求中调用SecurityFromContext(request.Context())取得同请求RequestSecurityContext；
+后续路由复验和AuthorizeObject保留原主体与原策略代次，登记表更新不会让同一请求跨代。
+对象授权仍由业务在读取或变更对象之前显式调用并处理拒绝，Allowed路由结果不能代替对象owner或租户授权。
+对象owner由宿主创建、复用并在关闭时等待实际排干，HTTP边界不关闭借用资源或强制结束不响应取消的provider。
+
+```go
+handler, err := naweb.NewAuthorizedHandler(naweb.AuthorizationConfig{
+    Policies: policyRegistry,
+    Unmatched: naauthz.UnmatchedDeny,
+    Routes: []naweb.AuthorizedRoute{
+        {
+            Route: naweb.Get("/orders/{id}", orderHandler),
+            Protected: true,
+        },
+    },
+})
+```
+
+policyRegistry须已包含`GET /orders/{id}`策略，宿主在处理err后才交付handler给HTTP server，并把认证层放在其外侧。
+Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完整策略帧的Generation/Coverage。
+前两项只统计授权裁决，不代表业务或HTTP响应成功；Observe计数不含公开豁免，Deny完整覆盖时未命中拒绝应保持为零。
+计数饱和而不回绕，与当前覆盖帧独立读取，不宣称是一个业务事务。
+
+准备为INFO，非法完整配置为有限ERROR并在后续有效构造时记录恢复；每个固定模板首次Observe为WARN，之后仅累计数量，内存状态由1024项静态目录约束。
+帧失效ERROR、未命中拒绝WARN、取消INFO分三个固定来源限频，固定拒绝响应写入失败及后续成功另有有限观测。
+拒绝响应先于诊断，业务调用责任包含同步日志实际返回；Observe日志阻塞后请求已取消时不再进入业务。
+日志不记录路由模板、原URL、主体、scope或错误正文；真实响应I/O退出仍依赖宿主连接期限。
 
 ## 生命周期与观测
 

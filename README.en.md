@@ -68,8 +68,8 @@ Detailed component references below are currently Chinese.
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client, raw Payload and Start/Get/Query/Audit |
 | [nadis](nadis/README.md) | `nasa/nadis` | Redis batching, locks, election, IDs and partition/search subpackages |
 | [cacheable](cacheable/README.md) | `nasa/cacheable` | Typed local cache, L1/L2, managed Hash caches and invalidation |
-| [naauthz](naauthz/README.md) | `nasa/naauthz` | Bounded route scopes and atomic policy updates, frozen coverage gates, same-request principal/policy snapshots and bounded fail-closed object authorization; no token authentication or middleware installation |
-| [naweb](naweb/README.md) | `nasa/naweb` | Explicit HTTP routes and media-type middleware |
+| [naauthz](naauthz/README.md) | `nasa/naauthz` | Bounded route scopes and atomic policy updates, frozen coverage gates, same-request principal/policy snapshots and bounded fail-closed object authorization; explicit naweb integration, no token authentication |
+| [naweb](naweb/README.md) | `nasa/naweb` | Explicit HTTP routes, media-type wrappers and static authorization with a frozen coverage contract |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | Concurrency isolation, wait timeouts and metrics stream |
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO and Redis notification |
 | [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | Message and control-schema codecs |

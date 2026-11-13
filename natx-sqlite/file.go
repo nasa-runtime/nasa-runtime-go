@@ -42,25 +42,32 @@ type FileOwner struct {
 }
 
 type fileState struct {
-	mu          sync.Mutex
-	path        string
-	id          uint64
-	reservation *fileReservation
-	files       *ownedFiles
-	logger      *slog.Logger
-	references  int
-	stopping    bool
-	closing     bool
-	closed      bool
-	finished    bool
-	fault       error
-	closeErr    error
-	done        chan struct{}
+	mu                 sync.Mutex
+	path               string
+	id                 uint64
+	reservation        *fileReservation
+	files              *ownedFiles
+	readOnly           bool
+	created            bool
+	nativeInit         chan struct{}
+	nativePolicy       *ConnectionOptions
+	nativeCapabilities *ConnectionCapabilities
+	nativeLive         int
+	logger             *slog.Logger
+	references         int
+	stopping           bool
+	closing            bool
+	closed             bool
+	finished           bool
+	fault              error
+	closeErr           error
+	done               chan struct{}
 }
 
 type fileReference struct {
-	state *fileState
-	once  sync.Once
+	state  *fileState
+	once   sync.Once
+	native bool
 }
 
 type fileReservation struct {
@@ -73,13 +80,14 @@ var fileProcess = struct {
 }{owners: make(map[string]*fileReservation)}
 
 type FileSnapshot struct {
-	OwnerID     uint64
-	References  int
-	Stopping    bool
-	Closing     bool
-	Closed      bool
-	Isolated    bool
-	CloseFailed bool
+	OwnerID           uint64
+	References        int
+	NativeConnections int
+	Stopping          bool
+	Closing           bool
+	Closed            bool
+	Isolated          bool
+	CloseFailed       bool
 }
 
 // AcquireFile 业务作用：取得固定私有主文件和稳定owner锁的唯一权威，给随后原生访问建立可保活的文件基础。
@@ -97,6 +105,9 @@ func AcquireFile(options FileOptions) (owner *FileOwner, created bool, err error
 		id:          reservation.id,
 		reservation: reservation,
 		files:       files,
+		readOnly:    options.ReadOnly,
+		created:     created,
+		nativeInit:  make(chan struct{}, 1),
 		logger:      fileLogger,
 		done:        make(chan struct{}),
 	}
@@ -139,19 +150,29 @@ func (o *FileOwner) Check() error {
 		return err
 	}
 	defer reference.release()
-	if err := o.state.files.verify(); err != nil {
-		o.state.mu.Lock()
-		if o.state.fault == nil {
-			o.state.fault = ErrFileIdentity
-		}
-		o.state.mu.Unlock()
-		// 身份证据失效先永久保护，再记录诊断；重新放回同名文件不能让旧实例恢复访问权。
-		o.state.stop()
-		observeFileFailure(1, o.state.id, "file_verify", "identity_rejected", false)
-		return ErrFileIdentity
+	if err := o.state.verifyIdentity(); err != nil {
+		return err
 	}
 	if decision := fileFaults[2].Recovery(); decision.Emit {
 		o.state.logger.Info("SQLite file reference observed available", "operation", "file_reference_recovered", "owner_id", o.state.id, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+	}
+	return nil
+}
+
+// verifyIdentity 业务作用：在已持有真实引用的检查或原生打开边界统一复验文件身份，失效时永久保护原实例。
+// 参数说明: 无。
+// 返回：原文件证据成立时nil；失效先停止准入再诊断，调用方须保留实际引用至本函数和日志返回。
+func (s *fileState) verifyIdentity() error {
+	if err := s.files.verify(); err != nil {
+		s.mu.Lock()
+		if s.fault == nil {
+			s.fault = ErrFileIdentity
+		}
+		s.mu.Unlock()
+		// 身份证据失效先永久保护，再记录诊断；重新放回同名文件不能让旧实例恢复访问权。
+		s.stop()
+		observeFileFailure(1, s.id, "file_verify", "identity_rejected", false)
+		return ErrFileIdentity
 	}
 	return nil
 }
@@ -249,13 +270,14 @@ func (o *FileOwner) Snapshot() (FileSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return FileSnapshot{
-		OwnerID:     s.id,
-		References:  s.references,
-		Stopping:    s.stopping,
-		Closing:     s.closing,
-		Closed:      s.closed,
-		Isolated:    s.fault != nil,
-		CloseFailed: s.closeErr != nil,
+		OwnerID:           s.id,
+		References:        s.references,
+		NativeConnections: s.nativeLive,
+		Stopping:          s.stopping,
+		Closing:           s.closing,
+		Closed:            s.closed,
+		Isolated:          s.fault != nil,
+		CloseFailed:       s.closeErr != nil,
 	}, nil
 }
 
@@ -283,6 +305,9 @@ func (r *fileReference) release() {
 		s := r.state
 		s.mu.Lock()
 		s.references--
+		if r.native {
+			s.nativeLive--
+		}
 		s.scheduleCloseLocked()
 		s.mu.Unlock()
 	})

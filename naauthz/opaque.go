@@ -165,3 +165,66 @@ func (v CoverageFailure) GoString() string {
 func (v CoverageFailure) LogValue() slog.Value {
 	return slog.StringValue(v.String())
 }
+
+// String 业务作用：默认格式化不展开原请求主体、策略与对象授权材料。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (v RequestSecurityContext) String() string {
+	return "naauthz.RequestSecurityContext"
+}
+
+// GoString 业务作用：详细格式化同样保留原请求主体、策略与对象授权材料的私有边界。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (v RequestSecurityContext) GoString() string {
+	return v.String()
+}
+
+// LogValue 业务作用：结构化日志不遍历原请求主体、策略与对象授权材料。
+// 参数说明: 无。
+// 返回：固定摘要，不执行授权或IO。
+func (v RequestSecurityContext) LogValue() slog.Value {
+	return slog.StringValue(v.String())
+}
+
+// String 业务作用：默认格式化不展开主体、对象、动作或策略代次。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (v ObjectAuthorizationRequest) String() string {
+	return "naauthz.ObjectAuthorizationRequest"
+}
+
+// GoString 业务作用：详细格式化同样保留主体、对象、动作或策略代次的私有边界。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (v ObjectAuthorizationRequest) GoString() string {
+	return v.String()
+}
+
+// LogValue 业务作用：结构化日志不遍历主体、对象、动作或策略代次。
+// 参数说明: 无。
+// 返回：固定摘要，不执行授权或IO。
+func (v ObjectAuthorizationRequest) LogValue() slog.Value {
+	return slog.StringValue(v.String())
+}
+
+// String 业务作用：默认格式化不展开provider及实际调用材料。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (v ObjectAuthorizationOwner) String() string {
+	return "naauthz.ObjectAuthorizationOwner"
+}
+
+// GoString 业务作用：详细格式化同样保留provider及实际调用材料的私有边界。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (v ObjectAuthorizationOwner) GoString() string {
+	return v.String()
+}
+
+// LogValue 业务作用：结构化日志不遍历provider及实际调用材料。
+// 参数说明: 无。
+// 返回：固定摘要，不执行授权或IO。
+func (v ObjectAuthorizationOwner) LogValue() slog.Value {
+	return slog.StringValue(v.String())
+}

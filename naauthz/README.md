@@ -100,5 +100,33 @@ DecisionSnapshot.Coverage从该请求原快照读取同代账目，不读取随�
 完整候选失败不交付半份主体、策略或快照；这些预算不代表调用者原输入、全部并发结果或进程RSS的上限。
 返回句柄不输出材料正文；业务需要读取身份或缺失scope时须显式调用相应入口并自行控制后续使用。
 
-当前不提供JWT/JWKS认证、OAuth metadata、HTTP中间件、对象级授权或统一配置装配；路由目录必须由宿主审计后显式交付。
+## 同请求对象授权
+
+NewRequestSecurityContext接收SecurityContextConfig中的已验证Principal、原DecisionSnapshot和可选ObjectAuthorizationOwner。
+请求上下文固定原主体和完整路由帧，DecideRoute、PolicyGeneration、RouteSnapshot与每次对象调用使用同一代事实。
+后续策略热更新、输入句柄重赋或返回主体句柄重赋不会改变原请求；nil主体仍按匿名空scope处理。
+
+宿主实现ObjectAuthorizer.AuthorizeObject(ctx, request)，由真实owner、租户或ACL关系决定ObjectPermit或ObjectDeny。
+ObjectAuthorizationRequest通过只读方法提供原Principal、Action、ObjectType、ObjectID与PolicyGeneration。
+策略代次只关联原路由事实，不是外部租约或fencing令牌；provider应只做授权读取，不代替实际业务写入。
+
+NewObjectAuthorizationOwner显式配置Provider、正Timeout和1至1024的MaxInFlight，不采用隐式无限并发。
+Timeout超过365天收敛到365天；每次调用仍受业务context更早的取消或期限约束。没有等待队列，容量不足使用ErrObjectCapacity。
+同一个owner应在其服务域复用，不要按请求创建新owner来绕过并发边界。借用provider自身的关闭权仍属于宿主。
+
+RequestSecurityContext.AuthorizeObject只有在预算内明确ObjectPermit才返回nil。明确拒绝使用ErrObjectDenied，未配置使用ErrObjectUnavailable，
+provider错误、panic、Goexit及未知/零值裁决统一使用ErrObjectProviderFailed，期限耗尽使用ErrObjectTimedOut，原取消使用context.Canceled。
+动作和对象类型各最多256个UTF8字节，对象标识最多4096个UTF8字节，均须非空且不能全空白，原文不归一化。
+本方法不自动重做路由裁决；宿主须先针对受信route调用DecideRoute并检查Allowed，再执行对象授权及业务门禁。
+
+超时和取消会通知provider，并使当前观察失败封闭；无法强制终止不响应context的Go调用。
+仍在执行的provider继续占用实际名额，其同步终态日志也包含在该责任内；迟到Permit不能重新放行原请求。
+Close先永久停止新调用，再等待实际调用与关闭日志全部完成；观察超时可再次等待，不提前释放容量或关闭宿主provider。
+Snapshot提供Pending、Closing及Closed，原请求持有的旧owner不会改绑同名新owner。
+
+对象owner借用nalog.For("naauthz")。准备、停止准入及实际排干为INFO，取消为INFO，期限/容量/已关闭拒绝为WARN，provider异常为ERROR。
+固定八类事件限频，非法声明及provider缺失为WARN，后续正常调用只记录恢复观察与抑制数，不表示先前业务已重试成功；正常对象拒绝不逐条记录。
+日志不展开主体、租户、动作、对象标识、provider错误或panic正文；宿主负责初始化与关闭日志。
+
+当前不提供JWT/JWKS认证、OAuth metadata、HTTP中间件或统一配置装配；路由目录必须由宿主审计后显式交付。
 宿主须先完成认证和路由审计，再将本次冻结裁决用于实际业务门禁；允许结果不能代替下游数据面的租户授权。

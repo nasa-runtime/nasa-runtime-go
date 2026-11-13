@@ -10,7 +10,7 @@
 // 图片 naimg 和文件存储 naobject。
 //
 // 调用方应显式传递 context.Context，并管理连接、任务与关闭句柄的生命周期。
-// hystrix 提供并发隔离和超时，不提供 circuit breaker；naws_proto.FastFixed 返回不支持错误。
+// hystrix 提供并发隔离和超时，不提供circuit breaker；naws_proto.FixedPlan支持定宽primitive，内置引用结构仍拒绝FastFixed。
 // 缓存采用最终一致性，不承担事务幂等责任。
 //
 // Java、Rust 与 Go 共享身份、线协议与持久状态合同。组件名称一致不代表能力全部等价；

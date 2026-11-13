@@ -29,12 +29,15 @@ var (
 	ErrUtf8 = errors.New("proto: invalid utf-8")
 )
 
-// ErrUnsupported 表示该 mode 尚未实现（FAST_FIXED）。
+// ErrUnsupported 表示请求模式不适用于当前schema；含引用字段的内置结构拒绝FAST_FIXED。
 // 对应 Rust CodecError::Unsupported(&'static str)。
 type ErrUnsupported struct {
 	Mode string
 }
 
+// Error 业务作用：向调用者说明当前schema未提供请求模式，不触发编码降级。
+// 参数说明: 无。
+// 返回：包含显式Mode说明的错误文本，不改变原处理结局。
 func (e *ErrUnsupported) Error() string {
 	return fmt.Sprintf("proto: unsupported mode: %s", e.Mode)
 }
@@ -47,6 +50,9 @@ type WireTypeMismatchError struct {
 	Actual   uint64
 }
 
+// Error 业务作用：描述已知字段的wire type冲突，避免调用方把同tag的不同布局当作兼容数据。
+// 参数说明: 无。
+// 返回：包含原tag及期望/实际类型编号的错误文本。
 func (e *WireTypeMismatchError) Error() string {
 	return fmt.Sprintf("proto: wire type mismatch (tag=%d expected=%d actual=%d)",
 		e.Tag, e.Expected, e.Actual)
@@ -58,6 +64,9 @@ type TrailingBytesError struct {
 	Remaining int
 }
 
+// Error 业务作用：明确完整对象解码后仍有未消费字节，防止调用方忽略拼接或错配的协议数据。
+// 参数说明: 无。
+// 返回：包含剩余字节数的错误文本，不读取原消息内容。
 func (e *TrailingBytesError) Error() string {
 	return fmt.Sprintf("proto: trailing bytes: %d", e.Remaining)
 }
@@ -68,6 +77,9 @@ type JSONError struct {
 	Msg string
 }
 
+// Error 业务作用：交付JSON编解码失败说明，保留该入口的错误分类与调用方可见上下文。
+// 参数说明: 无。
+// 返回：原Msg组成的JSON错误文本；其上下文由构造方控制，不构成自动脱敏诊断。
 func (e *JSONError) Error() string {
 	return "proto: json error: " + e.Msg
 }

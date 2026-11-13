@@ -73,7 +73,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [naweb](naweb/README.md) | `nasa/naweb` | 显式HTTP路由、RS256及有界可信provider Bearer认证、媒体类型包装与冻结覆盖合同的静态授权边界 |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | 并发隔离、等待超时和指标流 |
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO 与 Redis 通知 |
-| [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | 长连接消息和控制结构编解码 |
+| [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | 长连接消息和控制结构编解码、有界FAST_FIXED primitive布局计划 |
 | [nabase](nabase/README.md) | `nasa/nabase` | 响应壳与 nabase/date 日期工具 |
 | [nalog](nalog/README.md) | `nasa/nalog` | slog、按context可选的业务任务标识、文件滚动和级别配置 |
 | [nanum](nanum/README.md) | `nasa/nanum` | 有界定点、Decimal 和舍入 |
@@ -90,7 +90,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 宿主投影构造参数并管理凭据、外部连接和唯一关闭者。napp 支持本地候选准备、安装发布、真实回收，以及显式接线的文件来源自动驱动；健康路由由宿主安装，指标可通过 nametrics-core 与 nametrics-http 显式接线。当前不提供自动指标轮询或 OTLP exporter。支持的 Snapshot/Stats 与所需权限在组件文档中列明。
 
 - hystrix 提供并发隔离和超时，没有 circuit breaker 状态机。
-- naws-proto 的 FastFixed 可识别但不支持编解码；长连接单帧限制不是进程总内存预算。
+- naws-proto的FixedPlan支持非空primitive的FastFixed布局，含引用字段的内置消息仍拒绝该模式；长连接单帧限制不是进程总内存预算。
 - 普通 Redis 锁的本地编号不是远端数据源认可的 fence；消费去重仍需业务持久身份。
 - 图片和对象处理需要宿主限制输入、像素、路径、并发和暂存资源。
 - 密码兼容入口不能当作现代认证加密；Go 不提供 Rust NC1/NC2 令牌合同。见 [ncrypto](ncrypto/README.md)。

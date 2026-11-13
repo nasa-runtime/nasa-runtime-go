@@ -1,6 +1,6 @@
 # naws-proto
 
-长连接的消息与控制结构编解码。导入 `nasa/naws-proto`，Go package 标识符为 `naws_proto`。本组件不建立网络连接，也不执行鉴权。
+长连接的消息与控制结构编解码，以及独立有界的FAST_FIXED primitive布局计划。导入 `nasa/naws-proto`，Go package 标识符为 `naws_proto`。本组件不建立网络连接，也不执行鉴权。
 
 ## 模式与结构
 
@@ -9,9 +9,61 @@
 | `JsonBytes` | 0 | JSON 表示 |
 | `VarintTlv` | 1 | 标签与变长编码 |
 | `BitpackTlv` | 2 | presence bitmap 与按 tag 排列的字段 |
-| `FastFixed` | 3 | 标识可识别，编码/解码返回不支持错误 |
+| `FastFixed` | 3 | 独立FixedPlan支持非空primitive；内置五种结构拒绝 |
 
 内置 `Message`、`AuthRequest`、`AuthResponse`、`CloseReason`、`ClusterEvent`。每种结构通过 `Encode(mode)` 与 `Decode(mode, data)` 使用共同模式；字段 tag、整数宽度、空值和模式 ordinal 是线协议，不能根据字段声明次序随意变更。
+
+## 定宽primitive计划
+
+NewFixedPlan(schema, limits)接收宿主明确构造的FixedSchemaDescriptor并固定唯一FAST_FIXED布局。
+只允许bool、i8、i16、i32、i64、char、f32和f64，所有字段必须Nullable为false；字符串、字节、枚举、引用、集合及未知类型拒绝。
+内置五种消息结构含有可空或变量字段，因此它们的FastFixed入口继续返回ErrUnsupported，不因存在独立计划而自动启用。
+
+```go
+plan, err := naws_proto.NewFixedPlan(naws_proto.FixedSchemaDescriptor{
+    SchemaID: "sensor",
+    Fields: []naws_proto.FixedFieldDescriptor{
+        naws_proto.DefaultFixedField(20, "sequence", naws_proto.FixedI64),
+        naws_proto.DefaultFixedField(10, "active", naws_proto.FixedBool),
+    },
+}, naws_proto.DefaultFixedLimits())
+if err != nil {
+    return err
+}
+body, err := plan.Encode(map[string]naws_proto.FixedValue{
+    "sequence": naws_proto.NewFixedSigned(42),
+    "active": naws_proto.NewFixedBool(true),
+})
+```
+
+字段按tag升序排列，与声明顺序无关；正tag必须唯一且不超过int32上限，字段名必须唯一。
+SchemaID及字段名须为非空、最多128个UTF8字节且无Unicode控制字符的原文，不自动trim或改变大小写。
+一个对象最多256字段，空对象允许零长度业务区。Schema及返回的Descriptor都使用独立切片，公开句柄或原描述重赋不能改变已编译布局。
+
+| primitive | 字节 | 编码 |
+| --- | --- | --- |
+| bool | 1 | 只允许0和1 |
+| i8、i16、i32、i64 | 1、2、4、8 | 小端二进制补码，不使用zigzag |
+| char | 2 | 小端单个UTF16码元，二进制可保留surrogate，不等同于Unicode字符串 |
+| f32、f64 | 4、8 | 小端IEEE754原始位，保留NaN负载、Infinity和负零 |
+
+业务区没有bitmap、tag、长度前缀或可空标记；双方必须先固定同一schema和模式。
+DefaultFixedLimits提供MaxFields=4096、MaxMessageBytes=1MiB和MaxValues=65536；全部预算须为正，
+各硬上限为65536、64MiB和1000000，单对象仍受256字段限制。DefaultFixedField提供64KiB MaxBytes和1024 MaxElements；
+完整字段预算元数据也必须为正且落在对应消息/值上限内，即使primitive实际不使用变量内容。
+整个固定布局超过MaxMessageBytes时在编译阶段拒绝，不交付永远无法满足消息额度的计划。
+
+Encode接收精确字段名与FixedValue；nil与空对象等价，缺失primitive使用自己的零或false，显式零值FixedValue是null并被拒绝。
+NewFixedSigned保留完整i64，编码为较窄字段前验证范围，不隐式截断；布尔、char和浮点均使用各自明确构造器。
+NewFixedF32Bits与NewFixedF64Bits直接接收原始位，不经JSON或较宽浮点转换。各读取方法只接受同一原种类。
+输入值预算计入对象及全部字段，省略后的缺省字段也计费；显式输入对象的全部名字字节还计入MaxMessageBytes，未知或无界名字先拒绝再查找。
+所有值和预算通过后才分配最终输出，不交付部分帧。
+
+Decode要求准确固定长度并验证整个对象，非法布尔、截断、尾随字节或预算不足均不交付部分结果。
+返回值不借用输入切片；输入在调用期间不得并发修改，返回后可安全复用。不同请求可并发复用同一不可变计划。
+Size只交付布局长度，不证明任意同长度字节已通过校验。ErrFixedSchema、ErrFixedValue、ErrFixedLength和ErrLengthExceeds保持固定失败分类，不包含原schema或业务值。
+计划和值的默认fmt、JSON及slog不展开原描述或标量；显式读取通过Descriptor和类型化getter完成。
+此入口只提供定宽primitive业务区，无JSON导入导出、嵌套对象、远程schema目录或任意用户结构生成器，不改变宿主网络帧、协商或认证责任。
 
 ## 空值与所有权
 
@@ -21,6 +73,6 @@
 
 ## 配置与能力边界
 
-无 YAML 或全局初始化。模式必须由双方显式协商，不支持的模式不能静默降级。当前没有 Rust 的 ProtocolBytes 派生宏或任意用户结构 schema 生成器；内置结构可互通不代表所有业务 payload 都自动兼容。
+无 YAML 或全局初始化。模式必须由双方显式协商，不支持的模式不能静默降级。FixedPlan之外没有任意用户结构生成器；内置结构可互通不代表所有业务payload自动兼容。
 
 [长连接](../naws/README.md) · [接收容量](../naws/docs/receive-budget.md)

@@ -19,12 +19,14 @@ const (
 	VarintTlv Mode = 1
 	// BitpackTlv BITPACK_TLV（bitmap 头 + 按 tag 升序紧排值）。ordinal=2。
 	BitpackTlv Mode = 2
-	// FastFixed 固定布局快速编码，按路线图后置，尚未实现。ordinal=3。
+	// FastFixed 按原FixedPlan编码非空primitive；含引用字段的内置结构仍拒绝该模式。ordinal=3。
 	FastFixed Mode = 3
 )
 
-// ModeFromOrdinal 由 wire 上的 mode byte 还原 Mode；非法值返回 (0, false)。
-// 对照 Rust Mode::from_ordinal。
+// ModeFromOrdinal 业务作用：将线协议模式编号还原为固定枚举，不把未知编号降级为其它编码。
+// 参数说明：
+// - v：原帧交付的模式编号。
+// 返回：0至3对应的模式及true，未知编号为0和false；识别模式不代表当前schema适用。
 func ModeFromOrdinal(v uint8) (Mode, bool) {
 	switch v {
 	case 0:
@@ -40,7 +42,9 @@ func ModeFromOrdinal(v uint8) (Mode, bool) {
 	}
 }
 
-// Ordinal 返回 wire 上的 mode byte（即枚举次序）。对照 Rust Mode::ordinal。
+// Ordinal 业务作用：交付当前模式的线协议编号，保持帧头与集群事件的编码身份一致。
+// 参数说明: 无。
+// 返回：原uint8编号，不判断宿主是否已选择适用的schema。
 func (m Mode) Ordinal() uint8 {
 	return uint8(m)
 }

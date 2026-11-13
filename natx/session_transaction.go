@@ -58,7 +58,7 @@ func (s *Session) Transaction(action func(context.Context, *SessionTransaction) 
 		done:   make(chan struct{}),
 		driver: parent.driver,
 	}
-	child.ctx = context.WithValue(ctx, sessionKey{}, child)
+	child.ctx = bindSQLScope(context.WithValue(ctx, sessionKey{}, child), child.refuse)
 	native, cause := beginSessionTransaction(child)
 	if cause != nil {
 		// BEGIN没有交付有效驱动事务时不进入业务；原会话终止并物理退役，不能把未知状态还给下一笔SQL。

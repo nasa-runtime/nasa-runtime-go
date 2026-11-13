@@ -70,7 +70,9 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
 
 `BorrowError` 的默认格式化和结构化日志只给固定摘要，`MayHaveWritten` 汇总本域任何实际非只读 step 开始的事实，后续读取或回调失败不清除该标志。`errors.Is`/`errors.As` 可由业务主动识别固定原因及原回调错误；原宿主错误链可能含敏感材料，组件不遍历或打印它。失败、panic、Goexit 或终态日志异常先退役本次原连接，真实析构仍沿原生命周期完成；没有自动 SQL 重试、补偿或回滚。
 
-该借用标记约束本 SQLite 入口，不表示与其它数据库组件构成事务或跨库原子性。业务不得依靠丢弃 context 获得任何事务传播或隔离保证。
+该借用标记也由 natx 的事务、会话、普通借用、DAO、事务连接槽和提交后通知入口识别：跨后端调用在取池之前拒绝并保留原域失败。反向传入 natx 的 SQL context 时，SQLite 的 `OpenOwned`、`OpenConnection`、`DataSource.Run`、`WithConnection` 及独立 `ConnectionOwner.Run` 同样拒绝，不创建文件或取得独立连接，并使原事务只能回滚或原会话/借用停止后续 SQL。`natx.RequireIndependentContext` 也拒绝本借用 context，包括已经封闭的旧标记。混用两个活跃借用的 context 与句柄时，两端都保留失败；旧已封闭域不接触回池后的物理连接。
+
+共享门禁阻止隐式跨库副作用，不构成跨库原子事务，也不识别框架外的任意事务。业务不得依靠丢弃 context 获得任何事务传播或隔离保证。
 
 ## 文件权威
 

@@ -170,7 +170,7 @@ func OpenConnection(ctx context.Context, file *FileOwner, options ConnectionOpti
 			level, reason := slog.LevelError, "preparation_failed"
 			if err == context.Canceled {
 				level, reason = slog.LevelDebug, "canceled"
-			} else if err == context.DeadlineExceeded || err == ErrFileClosed || err == ErrFileCapacity {
+			} else if err == context.DeadlineExceeded || err == ErrFileClosed || err == ErrFileCapacity || err == ErrBorrowScope || err == ErrBorrowClosed {
 				level, reason = slog.LevelWarn, "admission_rejected"
 			}
 			if decision := connectionFaults[0].Failure(); decision.Emit {
@@ -182,6 +182,13 @@ func OpenConnection(ctx context.Context, file *FileOwner, options ConnectionOpti
 		return nil, ErrConnectionOptions
 	}
 	original := file.state
+	// 打开新原生连接属于独立资源动作，不能借已有SQL域的context绕过其执行或提交边界。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return nil, cause
+	}
+	if marked := borrowFromContext(ctx); marked != nil {
+		return nil, marked.refuse(ErrBorrowScope)
+	}
 	if err := options.Validate(); err != nil {
 		return nil, err
 	}

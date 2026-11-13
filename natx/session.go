@@ -137,6 +137,10 @@ func (s *Source) withSessionReport(ctx context.Context, purpose ConnectionPurpos
 	if ctx == nil || action == nil {
 		return ErrInvalidCall
 	}
+	// 不同后端的原域必须先受保护，不能静默退回独立池或事务。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return cause
+	}
 	if connection := fromConnection(ctx); connection != nil {
 		return connection.refuse(ErrConnectionInScope)
 	}
@@ -239,7 +243,7 @@ func (s *Source) withSessionReport(ctx context.Context, purpose ConnectionPurpos
 		done:   make(chan struct{}),
 		driver: state.identity.Driver,
 	}
-	scope.ctx = context.WithValue(scopeCtx, sessionKey{}, scope)
+	scope.ctx = bindSQLScope(context.WithValue(scopeCtx, sessionKey{}, scope), scope.refuse)
 	// 取池可能消耗全部原期限；闭包尚未进入时拒绝继续，仍完成已取得连接的真实退役。
 	if cause := scope.ctx.Err(); cause != nil {
 		err = cause

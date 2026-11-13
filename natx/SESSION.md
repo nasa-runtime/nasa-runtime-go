@@ -108,6 +108,8 @@ Session值副本共享原门禁和连接，没有Raw、Close、BeginTx、Prepare
 
 WithSession不能进入已有业务事务：同来源环境事务会被标记rollback-only，跨来源保留ErrSourceMismatch；均在取池前拒绝。业务DAO仍应留在原Source.Run中；同会话原子控制流程使用下述结构化入口，不能混接两个事务域。
 
+本会话及其结构化子事务的 context 也由 natx-sqlite 入口识别并拒绝；原会话停止后续 SQL，原子事务保留失败并回滚。反向传入 SQLite 受管借用 context 时，本包会话与其它 SQL 入口在取池之前拒绝并保护原借用。子事务保留自己的原状态，不能因只拒绝了父会话而继续提交；这不构成跨库原子事务。
+
 ## 同会话原子事务
 
 `Session.Transaction(action)`在原连接上执行一次原生BEGIN、同步业务闭包和一次COMMIT或ROLLBACK。不会额外取池，连接池最大连接数为1也可使用。MySQL的GET_LOCK等会话控制权跨COMMIT继续由原连接持有；事务成功后原Session仍可查询或开始下一笔事务，最终物理退役仍由WithSession承担。

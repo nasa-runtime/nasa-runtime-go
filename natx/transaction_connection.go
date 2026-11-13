@@ -75,6 +75,10 @@ func (s *Source) withTransactionConnection(ctx context.Context, observer *Connec
 	if action == nil {
 		preflight = ErrInvalidCall
 	}
+	// 不同后端的原域必须先受保护，不能静默退回独立池或事务。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return report, cause
+	}
 	if connection := fromConnection(ctx); connection != nil {
 		err = connection.refuse(ErrConnectionInScope)
 		observeTransactionConnection(ctx, false, err)

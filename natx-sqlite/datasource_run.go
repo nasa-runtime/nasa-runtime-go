@@ -51,7 +51,7 @@ func (s *DataSource) Run(ctx context.Context, statement *Statement) (result *SQL
 			fixed := fixedStatementReason(err)
 			if fixed == context.Canceled {
 				level, reason = slog.LevelDebug, "canceled"
-			} else if fixed == context.DeadlineExceeded || fixed == ErrDataSourceAcquire || fixed == ErrDataSourceCapacity || fixed == ErrDataSourceClosed {
+			} else if fixed == context.DeadlineExceeded || fixed == ErrDataSourceAcquire || fixed == ErrDataSourceCapacity || fixed == ErrDataSourceClosed || fixed == ErrBorrowScope || fixed == ErrBorrowClosed {
 				level, reason = slog.LevelWarn, "admission_rejected"
 			}
 			if decision := dataSourceFaults[3].Failure(); decision.Emit {
@@ -117,6 +117,11 @@ func (s *DataSource) Run(ctx context.Context, statement *Statement) (result *SQL
 		source:   original,
 	}
 	budgetReady = true
+	// 其它后端的事务不能经本入口静默变成独立SQLite写入，原域先撤权再拒绝取池。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		completed = true
+		return nil, &ExecutionError{reason: cause}
+	}
 	// 借用context已经绑定原物理连接，独立入口必须拒绝并保留原域失败，不能绕开该域重新取池。
 	if marked := borrowFromContext(ctx); marked != nil {
 		completed = true

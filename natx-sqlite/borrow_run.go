@@ -85,6 +85,11 @@ func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQL
 		source:   original.source,
 	}
 	budgetReady = true
+	// 另一后端的context不属于本物理借用，原域与当前借用都须先保留拒绝。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		completed = true
+		return nil, &ExecutionError{reason: original.refuse(cause)}
+	}
 	// SQL只允许在原私有域中执行；混入另一个活跃域必须同时撤权，不能让任一方误认为自身仍健康。
 	if marked := borrowFromContext(ctx); marked != original {
 		if marked != nil {

@@ -85,7 +85,7 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 				level, reason, source = slog.LevelDebug, "canceled", 1
 			} else if fixedStatementReason(err) == context.DeadlineExceeded {
 				level, reason, source = slog.LevelWarn, "deadline_exceeded", 1
-			} else if fixedStatementReason(err) == ErrStatementCapacity || fixedStatementReason(err) == ErrConnectionClosed || fixedStatementReason(err) == ErrStatementResult || fixedStatementReason(err) == ErrStatementBusy {
+			} else if fixedStatementReason(err) == ErrStatementCapacity || fixedStatementReason(err) == ErrConnectionClosed || fixedStatementReason(err) == ErrStatementResult || fixedStatementReason(err) == ErrStatementBusy || fixedStatementReason(err) == ErrBorrowScope || fixedStatementReason(err) == ErrBorrowClosed {
 				level, reason, source = slog.LevelWarn, "admission_or_result_rejected", 1
 			}
 			if decision := statementFaults[source].Failure(); decision.Emit {
@@ -133,6 +133,17 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 	if original == nil || ctx == nil || plan == nil {
 		completed = true
 		return nil, &ExecutionError{reason: ErrStatement}
+	}
+	if effects == nil {
+		// 独立原生入口不能绕开受管SQL域；借用自己的私有执行路径仍保留原唯一执行责任。
+		if cause := rejectForeignSQLContext(ctx); cause != nil {
+			completed = true
+			return nil, &ExecutionError{reason: cause}
+		}
+		if marked := borrowFromContext(ctx); marked != nil {
+			completed = true
+			return nil, &ExecutionError{reason: marked.refuse(ErrBorrowScope)}
+		}
 	}
 	started := time.Now()
 	deadline := started.Add(plan.options.Timeout)

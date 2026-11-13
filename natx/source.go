@@ -216,10 +216,14 @@ func (s *Source) Run(ctx context.Context, fn func(context.Context) error) error 
 // 参数说明:
 //   - ctx: 本来源 Run 传播的事务 context。
 //
-// 返回: 同来源事务连接；普通借用、会话、缺少事务、作用域关闭或身份不符时拒绝，不访问其它池。
+// 返回: 同来源事务连接；普通借用、会话、其它受管后端、缺少事务、作用域关闭或身份不符时拒绝，不访问其它池。
 func (s *Source) Conn(ctx context.Context) (DBTX, error) {
 	if s == nil || s.state == nil {
 		return nil, ErrSourceInvalid
+	}
+	// 不同后端的原域必须先受保护，不能静默退回独立池或事务。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return nil, cause
 	}
 	if connection := fromConnection(ctx); connection != nil {
 		return nil, connection.refuse(ErrConnectionInScope)

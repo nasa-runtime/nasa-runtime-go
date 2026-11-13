@@ -3,6 +3,8 @@ package natxsqlite
 import (
 	"context"
 	"time"
+
+	"nasa/internal/nasqlscope"
 )
 
 type borrowContext struct {
@@ -55,6 +57,7 @@ func (s *borrowState) bindContext(parent context.Context, done <-chan struct{}) 
 		parent:   parent,
 		deadline: s.deadline,
 	}, borrowKey{}, s)
+	s.ctx = nasqlscope.Mark(s.ctx, nasqlscope.SQLite, s.refuseForeignScope)
 	go func() {
 		defer close(s.watchDone)
 		defer cancel()

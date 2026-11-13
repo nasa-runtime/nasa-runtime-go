@@ -46,7 +46,7 @@ func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (own
 			level := slog.LevelError
 			if err == context.Canceled {
 				level = slog.LevelDebug
-			} else if err == context.DeadlineExceeded || err == ErrFileOwned || err == ErrFileCapacity {
+			} else if err == context.DeadlineExceeded || err == ErrFileOwned || err == ErrFileCapacity || err == ErrBorrowScope || err == ErrBorrowClosed {
 				level = slog.LevelWarn
 			}
 			if decision := dataSourceFaults[0].Failure(); decision.Emit {
@@ -56,6 +56,13 @@ func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (own
 	}()
 	if ctx == nil || !validDataSourceName(name) || options.Validate() != nil {
 		return nil, ErrDataSourceOptions
+	}
+	// 文件创建与来源发布不随SQL回滚，既有域必须先保留失败，拒绝发生在任何文件打开之前。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return nil, cause
+	}
+	if marked := borrowFromContext(ctx); marked != nil {
+		return nil, marked.refuse(ErrBorrowScope)
 	}
 	if !nativeConnectionSupported() {
 		return nil, ErrConnectionUnsupported

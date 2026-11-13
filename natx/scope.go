@@ -7,13 +7,17 @@ import (
 
 var ErrActiveSQLScope = errors.New("natx: independent context required outside SQL scopes")
 
-// RequireIndependentContext 业务作用：阻止不能随SQL回滚的控制动作在事务或独占会话context内生效。
+// RequireIndependentContext 业务作用：阻止不能随SQL回滚的控制动作在受管事务、会话或连接借用context内生效。
 // 参数说明：
-// - ctx：控制动作的原context，必须不携带本包既有SQL作用域。
+// - ctx：控制动作的原context，必须不携带本包或natx-sqlite既有SQL作用域。
 // 返回：独立且未取消时nil；作用域内拒绝并保留失败，使忽略错误也不能继续提交原事务或使用原会话。
 func RequireIndependentContext(ctx context.Context) error {
 	if ctx == nil {
 		return ErrInvalidCall
+	}
+	// 不同后端的原域必须先受保护，不能静默退回独立池或事务。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return cause
 	}
 	if connection := fromConnection(ctx); connection != nil {
 		// 普通借用内的控制动作同样不能获得独立资格，先停止该作用域后续SQL再拒绝。

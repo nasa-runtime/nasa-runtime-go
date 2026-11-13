@@ -74,6 +74,10 @@ func Run(ctx context.Context, fn func(context.Context) error) error {
 			Cause:         ErrInvalidCall,
 		}
 	}
+	// 不同后端的原域必须先受保护，不能静默退回独立池或事务。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return cause
+	}
 	if connection := fromConnection(ctx); connection != nil {
 		return connection.refuse(ErrConnectionInScope)
 	}
@@ -215,7 +219,7 @@ func runRootWithAcquireReport(ctx context.Context, db *sql.DB, source *sourceSta
 			panic(value)
 		}
 	}()
-	err = fn(context.WithValue(ctx, txKey, state))
+	err = fn(bindSQLScope(context.WithValue(ctx, txKey, state), state.refuseForeignScope))
 	cause := state.seal()
 	if err != nil {
 		failure := state.rollback(errors.Join(err, cause), BusinessRollback)
@@ -337,8 +341,12 @@ func (s *txState) rollback(cause error, kind FailureKind) *RunError {
 // 参数说明:
 //   - ctx: 当前调用的 context；有事务时不会退回新安装的默认池。
 //
-// 返回: 当前*sql.Tx或*sql.DB；普通借用及独占会话context拒绝默认池回退并返回nil，未安装默认池也为nil，已结束事务SQL返回ErrTxDone。
+// 返回: 当前*sql.Tx或*sql.DB；普通借用、独占会话或其它受管后端context拒绝默认池回退并返回nil，未安装默认池也为nil，已结束事务SQL返回ErrTxDone。
 func Conn(ctx context.Context) DBTX {
+	// 不同后端的原域必须先受保护，不能静默退回独立池或事务。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return nil
+	}
 	if connection := fromConnection(ctx); connection != nil {
 		connection.refuse(ErrConnectionInScope)
 		return nil
@@ -362,8 +370,12 @@ func Conn(ctx context.Context) DBTX {
 // 参数说明:
 //   - ctx: 必须由活跃 Run 传播的 context。
 //
-// 返回: 当前事务连接；普通借用及会话context拒绝并撤销原作用域资格，缺少事务为ErrNoTx，关闭为ErrTxClosed。
+// 返回: 当前事务连接；普通借用、会话或其它受管后端context拒绝并撤销原域资格，缺少事务为ErrNoTx，关闭为ErrTxClosed。
 func MandatoryConn(ctx context.Context) (DBTX, error) {
+	// 不同后端的原域必须先受保护，不能静默退回独立池或事务。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return nil, cause
+	}
 	if connection := fromConnection(ctx); connection != nil {
 		return nil, connection.refuse(ErrConnectionInScope)
 	}

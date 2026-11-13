@@ -115,6 +115,10 @@ func (s *Source) withConnectionReport(ctx context.Context, purpose ConnectionPur
 	if ctx == nil || action == nil || purpose < ConnectionPurposeMapper || purpose > ConnectionPurposeDirect {
 		return ErrInvalidCall
 	}
+	// 不同后端的原域必须先受保护，不能静默退回独立池或事务。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return cause
+	}
 	if outer := fromConnection(ctx); outer != nil {
 		return outer.refuse(ErrConnectionInScope)
 	}
@@ -229,7 +233,7 @@ func (s *Source) withConnectionReport(ctx context.Context, purpose ConnectionPur
 		active: true,
 		done:   make(chan struct{}),
 	}
-	scope.ctx = context.WithValue(scopeCtx, connectionKey{}, scope)
+	scope.ctx = bindSQLScope(context.WithValue(scopeCtx, connectionKey{}, scope), scope.refuse)
 	if cause := scope.ctx.Err(); cause != nil {
 		err = cause
 		category = 2
@@ -292,6 +296,10 @@ func (s *sourceState) releaseConnection() {
 // - ctx：从原借用context派生的查询预算，不能替换成独立context。
 // 返回：获得执行位时nil，失败不取得连接或发起新SQL。
 func (s *connectionState) begin(ctx context.Context) error {
+	// 混入其它后端context时同时保留两端失败，不能只拒绝当前句柄而让对方继续提交。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		return s.refuse(cause)
+	}
 	if other := fromConnection(ctx); other != s {
 		// 拒绝也必须保留到错误context所代表的原作用域，不能让跨域误用被忽略后继续副作用。
 		var cause error = ErrConnectionInScope

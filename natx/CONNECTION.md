@@ -148,6 +148,8 @@ Query 或控制冲突的首错停止该借用后续 SQL，不能撤销已自动�
 WithSession、WithConnection、AfterCommit、AfterCommitOnce 及 RequireIndependentContext 均识别普通
 scope 标记，不能从它回退到默认池、开启另一个 SQL 域或登记没有提交证据的通知。
 
+natx-sqlite 的受管连接借用也参与共同后端门禁。本包各 SQL 与控制入口拒绝其 context，SQLite 的独立入口同样拒绝本包普通借用；拒绝发生在取池之前，先保留原域失败。混用两个活跃后端的 context 与句柄会撤销两端资格，旧已结束 context 不影响原物理连接的后来使用者。该门禁不提供跨库事务。
+
 参数求值失败保留 ErrConnectionArguments 及宿主原原因，Rows/Stmt 关闭失败保留
 ErrConnectionQueryClose，供上层按固定阶段观察；原原因仍须显式脱敏。关闭失败不会因同时取消降级。
 

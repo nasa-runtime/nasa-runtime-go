@@ -79,7 +79,9 @@ DAO 构造时绑定 `*Source`，在事务内调用其 `Conn`。它要求当前�
 
 原生pgx在部分失败路径异步清理底层连接。默认Run、命名Source的弃置路径和独占会话会在SQL前捕获原CleanupDone，并把等待纳入实际调用寿命；驱动逻辑closed或再次Close的nil不提前释放责任。原链路不可认证时拒绝SQL，Source永久保留ErrDriverCleanup；清理证据不重写原CommitOutcome。详见[原生驱动清理责任](DRIVER_CLEANUP.md)。
 
-不能随SQL回滚的控制配置可先调用RequireIndependentContext(ctx)。它在本包事务、独占会话或普通借用context内返回ErrActiveSQLScope，并使原作用域保留失败；即使检查用的派生context已经取消，原事务也不能因调用者忽略错误而继续提交，其它原作用域不能继续SQL。已结束的SQL标记同样不能取得独立资格，应使用原独立父context。提交后通知收到的原context可通过这一检查。检查不取池、不执行SQL，不授予控制动作授权，也不识别框架外的任意SQL事务。
+不能随SQL回滚的控制配置可先调用RequireIndependentContext(ctx)。它在本包事务、独占会话、普通借用或 natx-sqlite 受管借用 context 内返回ErrActiveSQLScope，并使原作用域保留失败；即使检查用的派生context已经取消，原事务也不能因调用者忽略错误而继续提交，其它原作用域不能继续SQL。已结束的SQL标记同样不能取得独立资格，应使用原独立父context。提交后通知收到的原context可通过这一检查。检查不取池、不执行SQL，不授予控制动作授权，也不识别框架外的任意SQL事务。
+
+本包与 natx-sqlite 共享私有后端标记。事务、会话、普通连接、DAO、事务连接槽和提交后通知入口遇到 SQLite 借用 context 时，先撤销原域后拒绝，不借用默认池；SQLite 的来源、借用及独立原生入口也拒绝本包 SQL context，并使原事务只能回滚或原会话/借用停止后续 SQL。会话中的结构化子事务使用自己的原域标记，忽略跨后端错误不能让子事务继续提交。旧 context 不恢复独立资格，也不影响后来使用同一物理连接的业务。该门禁阻止隐式跨库副作用，不提供跨库原子事务；自行丢弃 context 或使用框架外连接的工作由宿主负责。
 
 `Source.StopAdmission()`无I/O关闭新的外层事务、独占会话与普通借用准入，不等待已有责任或关闭池；应用可先撤销全部入口，再统一排干。Source.Close包含同一不可逆撤权并等待已受理责任退出；等待超时保留责任，可重复观察。已受理事务仍可通过同源嵌套完成既有工作，其它已受理域继续按原合同收尾。来源关闭不会关闭宿主池，也不影响同名新代际。不要在SQL闭包中同步等待关闭自身来源；宿主应先停止入口，在闭包之外等待全部来源和其它借用者退出，再关闭池。InFlight返回三类真实责任合计，InFlightSessions和InFlightConnections分别观察会话和普通借用。独占物理关闭未确认会永久保留ErrSessionCleanup，普通借用的未确认退役保留ErrDriverCleanup，不能把再次Close当成已安全结束。
 

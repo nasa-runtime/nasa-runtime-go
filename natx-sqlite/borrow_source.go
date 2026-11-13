@@ -108,6 +108,11 @@ func (s *DataSource) WithConnection(ctx context.Context, action func(context.Con
 		source:   original,
 	}
 	budgetReady = true
+	// 不同后端的原SQL域必须保留失败，不能隐式再借出一个与原提交边界无关的连接。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		fixed, completed = cause, true
+		return cause
+	}
 	// 活跃或旧借用标记都不能退回独立取池路径，避免嵌套死等及失败域借新连接继续业务。
 	if marked := borrowFromContext(ctx); marked != nil {
 		fixed = marked.refuse(ErrBorrowScope)

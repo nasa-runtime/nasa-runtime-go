@@ -1,7 +1,8 @@
 # nauth-oauth
 
-`nasa/nauth-oauth`以包名oauth提供有界、不可变的RSA签名公钥集合。宿主先确认JWKS来源，再通过NewKeySet完整校验。
-集合不保留原始JWKS、不交付可变rsa.PublicKey指针，后续调用可固定同一份受信材料。
+`nasa/nauth-oauth`以包名oauth提供有界、不可变的RSA签名公钥集合与RS256访问token校验。
+宿主先确认JWKS来源，通过NewKeySet完整校验，再由NewVerifier固定同一份公钥和访问策略。
+只有原JWT签名、token类型、issuer、audience及时间策略全部通过，才交付可供授权层使用的Principal。
 
 ## 公钥集合合同
 
@@ -25,6 +26,31 @@ KeyIDs显式交付排序且独立的kid列表，不授予密钥修改权限；ni
 
 ## 使用边界
 
-当前入口只校验公钥集合结构，不验证token或构建Principal；不能因JWT可解码或kid存在就授予身份。
-不提供远程JWKS拉取、metadata发现、last-good轮换、自动刷新、HTTP认证或YAML装配。
-公钥来源、信任更新与实际访问令牌验证须由宿主另行控制。
+NewVerifier(keys, policy)固定原KeySet私有状态以及TokenPolicy的ExpectedIssuer、ExpectedAudience、AllowedAlgorithms和LeewaySeconds。
+issuer须非空白且最多2048个UTF8字节，audience须非空白且最多1024个UTF8字节；均按原文匹配，不trim或归一化。
+AllowedAlgorithms必须精确为单项RS256，不接受空白名单、重复项或声明其它能力。零秒容差为严格窗口，时间加法饱和而不回绕。
+宿主按真实时钟误差选择固定容差，校验不读取全局时间或执行时钟回调。
+
+VerifyAccessToken(token, now)只接受完整三段无填充Base64url JWT。总文本最多96KiB，解码后header最多4096字节、
+claims最多64KiB、签名最多512字节；段分配前先限额，全部JSON字段继续遵守节点、深度、编码和重复名称门禁。
+从原固定集合按精确kid选钥，不使用token中的jku、jwk或证书提示扩大信任来源，也不发送网络请求。
+签名输入为原前两段字节及原点号，执行RSA PKCS1v1.5/SHA256验证，不通过重编码JSON替代原文。
+不支持crit、b64或zip扩展，只要声明就拒绝，避免未知关键语义、未编码payload或压缩进入普通JWT路径。
+
+签名通过后要求typ忽略大小写等于简写at+jwt，issuer精确匹配，aud为匹配单串或包含预期值的完整字符串数组。
+数组最多128项且每项最多1024个UTF8字节，不能忽略错误元素。exp必需，now须严格小于exp与容差的饱和和；
+可选nbf、iat不能大于now与容差的饱和和。时间声明只接收uint64十进制整数，不接受负数、浮点、指数或舍入，null按缺失处理。
+now按epoch秒比较，epoch之前按零秒；不把uint64时间转换成可能溢出的time.Duration。
+
+sub、client_id、tenant及scope可选；tenant兼容tenant_id和tid，但两个别名同时出现即拒绝，即使值相同或null。
+scope按Unicode空白分割，交由[naauthz](../naauthz/README.md)完整主体预算校验，不补身份或缺失scope。
+当前要求上述验证子集，不额外强制iat、sub、client_id或jti存在，也不声称覆盖[RFC 9068](https://www.rfc-editor.org/rfc/rfc9068.html)的全部必需声明。
+业务若要求固定主体或租户，须在已验证Principal上继续核对该合同。
+
+VerifiedToken.Principal、Times与Provenance显式交付原主体、整数时间及发行方/受众/实际kid的独立副本；
+返回句柄重赋或数组修改不会改写原已验证事实。零值token不能取得可信Principal，普通JSON不能构造其私有信任状态。
+结果不保留原token、签名或未知claims，不提供未验签claims入口；时间快照不重新核对当前时刻，也不授予跨请求持续权限。
+
+失败只使用固定错误类别，不保存token、alg原文、claims或密码学底层错误；多项同时失败时不保证优先级。
+这些入口均无IO、全局认证安装、轮换或关闭权。当前不提供远程JWKS拉取、metadata发现、last-good轮换、自动刷新、HTTP认证或YAML装配。
+公钥来源、信任更新和上游可信时钟仍由宿主控制；token通过不代替路由scope或对象owner授权。

@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、稳定 owner 锁和原生连接的真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。可在同一文件权威下显式准备受检原生连接、读取实际能力并观察真实关闭；当前没有业务 SQL 数据源、连接池、事务、Mapper、迁移或备份 API。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界单语句 SQL 和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。业务显式冻结语句及读写合同，执行、结果消费和收尾完成前持续持有连接及文件权威；当前没有连接池、事务、Mapper、迁移或备份 API。
 
 ## 文件权威
 
@@ -72,15 +72,60 @@ return owner.Close(shutdownContext)
 
 每个文件最多保留 64 个实际原生连接责任，正在准备或关闭的连接继续占容量。首次打开前同时取得原生引用和本次调用栈引用，实际打开、失败 defer 和日志退出之前不能交回文件权威。取消或期限会拒绝迟到交付，不承诺中断底层文件系统 IO；原期限在调用开始时固定，后续 context 回调不能延长它。宿主须保留总在途额度直到调用实际返回。
 
-`ConnectionOwner.StopAdmission()` 是短内存停止；唯一收尾执行真实 `sqlite3_close`，成功才释放原生上下文，终态日志结束后归还文件引用。`Close(ctx)` 只观察这一真实责任，支持没有定时通知的 Deadline。未结束的 statement、BLOB 或 backup 会使真实 close 拒绝，不能用 `close_v2` 的延迟析构当作成功。关闭未确认时保留原生上下文、容量及文件权威，不自动重试未知析构；可能需要停止进程后重建。日志异常仍执行原生关闭，`ErrFileObservation` 与 `Snapshot().Closed` 分别表达观察异常和实际析构事实。
+`ConnectionOwner.StopAdmission()` 是短内存停止；活动操作实际退出后，唯一收尾执行真实 `sqlite3_close`，成功才释放原生上下文，终态日志结束后归还文件引用。`Close(ctx)` 只观察这一真实责任，支持没有定时通知的 Deadline。未结束的 statement、BLOB 或 backup 会使真实 close 拒绝，不能用 `close_v2` 的延迟析构当作成功。关闭未确认时保留原生上下文、容量及文件权威，不自动重试未知析构；可能需要停止进程后重建。日志异常仍执行原生关闭，`ErrFileObservation` 与 `Snapshot().Closed` 分别表达观察异常和实际析构事实。
 
 停止文件 owner 会禁止新连接；宿主还须逐个显式关闭已有 `ConnectionOwner`，文件 owner 才能完成关闭。原生关闭和日志未完成时，文件 `Snapshot().NativeConnections` 及真实引用仍保留，等待超时不使同名新实例取得文件。
+
+## 有界单语句 SQL
+
+```go
+statement, err := natxsqlite.NewStatement(
+    "SELECT ? AS value",
+    []natxsqlite.SQLValue{
+        {
+            Kind:    natxsqlite.Integer,
+            Integer: 42,
+        },
+    },
+    natxsqlite.DefaultStatementOptions(),
+)
+if err != nil {
+    return err
+}
+result, err := connection.Run(requestContext, statement)
+if err != nil {
+    var execution *natxsqlite.ExecutionError
+    if errors.As(err, &execution) && execution.MayHaveWritten {
+        return reconcileWrite(err)
+    }
+    return err
+}
+_ = result.Rows
+```
+
+示例中的 `errors` 为标准库；`reconcileWrite` 由业务按幂等键、数据库事实或补偿规则实现。组件不自动重试写入，不提供默认补偿。
+
+`NewStatement` 是纯内存冻结：SQL 为有效 UTF-8、无 NUL、最多 1 MiB，完整输入最多 16 MiB，包含 SQL、绑定结构和载荷，最多 32766 项绑定。`SQLValue` 只接受 `Null`、`Integer`、有限 `Real`、UTF-8 `Text`、`Blob`；只有 Kind 对应字段可有材料，字符串中的 NUL 按显式长度保留，空 BLOB 与 NULL 不同。BLOB 在返回计划前复制；没有隐式布尔、时间、JSON、整数窄化或宿主编码回调。计划副本共享不可变原事实，公开句柄重赋不更换正在执行的计划，fmt/JSON/slog 不自动展开 SQL 或绑定。
+
+绑定采用有序元组语义。匿名 `?` 顺序取值；`?NNN`、`$NNN` 显式选取从 1 开始的元组项，编号参数不推进匿名取值位置。SQLite 实际参数数量必须等于元组长度，编号形成的空洞也需要对应元组项。拒绝 `:name`、`@name`、非数字 `$name`、零及超出元组范围的编号，不把遗漏项静默当成 NULL。需要重复或重排参数时，建议完整使用显式编号并避免混用匿名参数。
+
+`DefaultStatementOptions()` 声明只读、总预算 30 秒、最多 10000 行和 16 MiB 结果。显式 Timeout 为正整毫秒且最多 60 秒，MaxRows 最多 1000000，MaxBytes 最多 64 MiB；都必须为正。结果额度包含列名、列与行结构、每个 `SQLValue` 及其文本/BLOB 载荷，复制前扣费，最多 1024 列。它限制完整逻辑结果与工作量，不承诺 Go 分配器或引擎内部内存等于该数字；宿主仍须限制总在途与持有的计划、结果数量。
+
+`Run` 在同一物理连接上串行执行原生操作，同时最多登记 64 项执行或等待责任。等待原生窗口也消耗原总预算及活动容量。计划与连接都先于任意 context 回调捕获，原请求期限与 Timeout 取更早值，准备、锁等待、VM、完整结果消费、finalize 与最终交付共用这一固定截止点。原生 progress 与 busy 回调只读取固定期限、原 Done 通知和框架停止状态，不进入宿主 context、日志或其它可异常退出的函数。没有假超时后台任务；取消仍等实际原生调用返回，不承诺硬中断文件系统 IO 或单个引擎指令。
+
+单语句边界由实际 SQLite prepare 的尾部编译确认，允许尾部空白、注释及 trigger 内分号，拒绝第二条语句或非法尾部。只读声明须同时通过原生 authorizer 与 `sqlite3_stmt_readonly`，写入必须显式设 `Write: true`，只读文件拒绝写合同。业务不取得事务或维护权限：BEGIN/COMMIT/ROLLBACK/SAVEPOINT、ATTACH/DETACH、TEMP/虚表、独立 PRAGMA、动态扩展及危险文件函数、`_sqlx_migrations` 写入均在真正编译或重新编译时拒绝。单条 ALTER ADD COLUMN CHECK 只允许引擎本身所需的 quick_check，不把该临时权限带给尾部或下一调用。
+
+`SQLResult` 只有完整消费、实际 finalize、安全策略恢复、原身份及最终预算复验通过才交付；失败不返回部分行。Columns、Rows、文本和 BLOB 均可独立持有，不包含仍借用原生内存的视图。读取的实数须有限，文本须 UTF-8。`ReadOnly` 是实际编译事实，`Changes` 为本条执行期间的 `sqlite3_total_changes64` 差值，包含 trigger 与外键级联影响；获取具体新主键应显式使用 RETURNING，不推断历史 last_insert_rowid。
+
+`ExecutionError` 支持 `errors.Is` 识别固定类别及取消/期限。`MayHaveWritten` 表示非只读 statement 已进入实际 step，失败不能据此推断提交或回滚。锁竞争、结果过限、取消、finalize、身份检查、context 回调或终态日志期间都可能发生在写入之后；返回失败或没有结果不证明数据未提交。写入开始后的正常失败会先停止这一连接复用，再记录固定诊断。宿主须核对实际数据库事实或执行自身幂等/补偿规则，不能直接重试。context 或日志异常退出同样撤销连接准入并沿 defer 完成真实责任。
+
+`Snapshot().ActiveOperations` 包括已登记的等待、真实执行、context 回调和终态日志。连接停止通知会唤醒本连接等待者，并让原生合作式回调停止继续执行；只有所有已登记责任实际退出，才开始物理关闭。原生 statement 已 finalize 而终态日志仍阻塞时，活动计数、连接容量和文件锁仍保留。终态日志之后再复验原文件身份、取消及固定期限；证据失效或跨过停止边界后拒绝迟到交付，完成过的写入仍可能已生效。
 
 ## 部署与边界
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；只有显式 `OpenConnection` 才执行上述受管准备。当前不开放业务 SQL 执行、流消费、连接借用、事务、维护或跨库事务能力。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；只有显式 `OpenConnection` 才执行上述受管准备，只有显式 `Run` 才执行业务 SQL。当前不提供命名数据源/连接池、流消费、环境事务、迁移/维护、Mapper、缓存集成、磁盘/WAL压力准入或跨库原子事务；直接宿主须自行限制容量并处理磁盘空间与WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

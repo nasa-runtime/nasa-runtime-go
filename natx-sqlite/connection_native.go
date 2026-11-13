@@ -308,30 +308,45 @@ func (b *sqliteConnectionBackend) configure(key, value int32) error {
 // - query：本包固定、无NUL的完整内部SQL。
 // 返回：成功时唯一statement由调用者同步finalize；失败不遗留部分statement，仅返回固定SQLite状态码。
 func (b *sqliteConnectionBackend) prepare(query string) (uintptr, int32) {
+	statement, consumed, code := b.prepareFirst(query)
+	if code == sqlite.SQLITE_OK && (statement == 0 || consumed != len(query)) {
+		if statement != 0 {
+			sqlite.Xsqlite3_finalize(b.tls, statement)
+		}
+		return 0, sqlite.SQLITE_MISUSE
+	}
+	return statement, code
+}
+
+// prepareFirst 业务作用：让实际SQLite识别第一条完整语句与尾部位置，支持trigger内分号而不按文本切分SQL。
+// 参数说明：
+// - query：已受字节预算约束且不含NUL的完整SQL候选。
+// 返回：第一条statement、消费字节数及固定引擎状态；无语句可能返回零statement，失败同步finalize部分对象。
+func (b *sqliteConnectionBackend) prepareFirst(query string) (uintptr, int, int32) {
 	text, err := libc.CString(query)
 	if err != nil {
-		return 0, sqlite.SQLITE_NOMEM
+		return 0, 0, sqlite.SQLITE_NOMEM
 	}
 	defer libc.Xfree(b.tls, text)
 	width := unsafe.Sizeof(uintptr(0))
 	output := libc.Xcalloc(b.tls, 2, libc.Tsize_t(width))
 	if output == 0 {
-		return 0, sqlite.SQLITE_NOMEM
+		return 0, 0, sqlite.SQLITE_NOMEM
 	}
 	defer libc.Xfree(b.tls, output)
 	code := sqlite.Xsqlite3_prepare_v3(b.tls, b.connection, text, int32(len(query)+1), 0, output, output+width)
 	statement := nativeRead[uintptr](output)
 	tail := nativeRead[uintptr](output + width)
-	if code != sqlite.SQLITE_OK || statement == 0 || tail != text+uintptr(len(query)) {
+	if code != sqlite.SQLITE_OK || tail < text || tail > text+uintptr(len(query)) {
 		if statement != 0 {
 			sqlite.Xsqlite3_finalize(b.tls, statement)
 		}
 		if code == sqlite.SQLITE_OK {
 			code = sqlite.SQLITE_MISUSE
 		}
-		return 0, code
+		return 0, 0, code
 	}
-	return statement, sqlite.SQLITE_OK
+	return statement, int(tail - text), sqlite.SQLITE_OK
 }
 
 // scalar 业务作用：完整消费并finalize私有单值查询，禁止借能力查询泄漏rows或延后原生析构。
@@ -415,6 +430,7 @@ func (b *sqliteConnectionBackend) close() error {
 		if sqlite.Xsqlite3_close(b.tls, b.connection) != sqlite.SQLITE_OK {
 			return ErrConnectionClose
 		}
+		nativeStatements.Delete(b.connection)
 		b.connection = 0
 	}
 	b.tls.Close()

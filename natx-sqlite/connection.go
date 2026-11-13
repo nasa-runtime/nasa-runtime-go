@@ -77,6 +77,9 @@ type connectionState struct {
 	closing      bool
 	closed       bool
 	finished     bool
+	active       int
+	operation    chan struct{}
+	stopped      chan struct{}
 	closeErr     error
 	done         chan struct{}
 }
@@ -100,12 +103,13 @@ type connectionBudget struct {
 }
 
 type ConnectionSnapshot struct {
-	OwnerID     uint64
-	FileOwnerID uint64
-	Stopping    bool
-	Closing     bool
-	Closed      bool
-	CloseFailed bool
+	OwnerID          uint64
+	FileOwnerID      uint64
+	Stopping         bool
+	Closing          bool
+	Closed           bool
+	CloseFailed      bool
+	ActiveOperations int
 }
 
 // DefaultConnectionOptions 业务作用：为原私有文件选择固定WAL持久策略及完整打开预算，不从待打开文件降低安全默认值。
@@ -206,6 +210,8 @@ func OpenConnection(ctx context.Context, file *FileOwner, options ConnectionOpti
 		file:      original,
 		reference: reference,
 		done:      make(chan struct{}),
+		operation: make(chan struct{}, 1),
+		stopped:   make(chan struct{}),
 	}
 	timer := time.NewTimer(max(0, time.Until(deadline)))
 	defer timer.Stop()
@@ -338,8 +344,11 @@ func (o *ConnectionOwner) StopAdmission() {
 // 返回：首次停止启动一个实际收尾，其余只观察原责任，不持锁执行原生或日志。
 func (s *connectionState) stop() {
 	s.mu.Lock()
-	s.stopping = true
-	if !s.closing && !s.finished {
+	if !s.stopping {
+		s.stopping = true
+		close(s.stopped)
+	}
+	if !s.closing && !s.finished && s.active == 0 {
 		s.closing = true
 		go s.close()
 	}
@@ -471,12 +480,13 @@ func (o *ConnectionOwner) Snapshot() (ConnectionSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return ConnectionSnapshot{
-		OwnerID:     s.id,
-		FileOwnerID: s.file.id,
-		Stopping:    s.stopping,
-		Closing:     s.closing,
-		Closed:      s.closed,
-		CloseFailed: s.closeErr != nil,
+		OwnerID:          s.id,
+		FileOwnerID:      s.file.id,
+		Stopping:         s.stopping,
+		Closing:          s.closing,
+		Closed:           s.closed,
+		CloseFailed:      s.closeErr != nil,
+		ActiveOperations: s.active,
 	}, nil
 }
 

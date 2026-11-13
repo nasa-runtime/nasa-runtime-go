@@ -1,0 +1,296 @@
+package natxsqlite
+
+import (
+	"context"
+	"log/slog"
+	"sync/atomic"
+	"time"
+
+	"nasa/nalog"
+)
+
+const MaxActiveOperations = 64
+
+var statementSequence atomic.Uint64
+var statementFaults [2]nalog.EventGate
+
+type statementBackend interface {
+	// execute 业务作用：在独占原生窗口内消费单条业务SQL，并在返回前收口全部原生对象。
+	// 参数说明：
+	// - plan：已冻结语句与完整绑定。
+	// - budget：原固定执行期限、停止及取消通知。
+	// 返回：完整结果、可能已写入事实及固定错误；失败不交付部分行。
+	execute(plan *statementState, budget statementBudget) (*SQLResult, bool, error)
+}
+
+type statementBudget struct {
+	ctx          context.Context
+	done         <-chan struct{}
+	deadline     time.Time
+	connection   *connectionState
+	writeStarted *atomic.Bool
+}
+
+// Run 业务作用：在原连接准入下同步执行冻结的单语句，真实prepare、消费、finalize及终态日志都保留活动责任。
+// 参数说明：
+// - ctx：原取消与期限，调用开始时固定，不能延长计划Timeout。
+// - statement：已冻结的SQL、绑定与读写/结果预算，公开句柄重赋不更换本次计划。
+// 返回：实际原生完整成功且最终预算仍成立才交付独立结果；失败为ExecutionError，MayHaveWritten禁止盲目重试。
+func (o *ConnectionOwner) Run(ctx context.Context, statement *Statement) (result *SQLResult, err error) {
+	var original *connectionState
+	var plan *statementState
+	if o != nil {
+		original = o.state
+	}
+	if statement != nil {
+		plan = statement.state
+	}
+	active, completed := false, false
+	var budget statementBudget
+	budgetReady, mayWrite := false, false
+	var id uint64
+	var writeStarted atomic.Bool
+	defer func() {
+		if active {
+			defer original.finishOperation()
+			if !completed {
+				original.stop()
+			}
+		}
+		observed := false
+		defer func() {
+			if active && (!completed || !observed) {
+				// 宿主context或终态日志异常时先撤销准入；真实清理与活动计数仍沿各自defer退出。
+				original.stop()
+			}
+		}()
+		connectionID := uint64(0)
+		if original != nil {
+			connectionID = original.id
+		}
+		if err != nil || !completed {
+			level, reason, source := slog.LevelError, "execution_failed", 0
+			if fixedStatementReason(err) == context.Canceled {
+				level, reason, source = slog.LevelDebug, "canceled", 1
+			} else if fixedStatementReason(err) == context.DeadlineExceeded {
+				level, reason, source = slog.LevelWarn, "deadline_exceeded", 1
+			} else if fixedStatementReason(err) == ErrStatementCapacity || fixedStatementReason(err) == ErrConnectionClosed || fixedStatementReason(err) == ErrStatementResult || fixedStatementReason(err) == ErrStatementBusy {
+				level, reason, source = slog.LevelWarn, "admission_or_result_rejected", 1
+			}
+			if decision := statementFaults[source].Failure(); decision.Emit {
+				fileLogger.Log(context.Background(), level, "SQLite statement rejected", "operation", "statement_run", "connection_id", connectionID, "statement_id", id, "reason", reason, "may_have_written", writeStarted.Load(), "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			}
+		} else {
+			fileLogger.Info("SQLite statement completed", "operation", "statement_completed", "connection_id", connectionID, "statement_id", id, "rows", len(result.Rows), "read_only", result.ReadOnly)
+			for index := range statementFaults {
+				if decision := statementFaults[index].Recovery(); decision.Emit {
+					fileLogger.Info("SQLite subsequent statement completed", "operation", "statement_recovered", "connection_id", connectionID, "statement_id", id, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+				}
+			}
+		}
+		// 终态输出与宿主回调可能跨过原期限或停止边界，只有最后复验仍成立才交付成功候选。
+		if completed && err == nil && budgetReady {
+			late := budget.check()
+			if late == nil {
+				late = original.file.verifyIdentity()
+			}
+			if late == nil {
+				late = budget.check()
+			}
+			if late != nil {
+				if mayWrite || late == ErrFileIdentity {
+					original.stop()
+				}
+				result, err = nil, &ExecutionError{
+					reason:         late,
+					MayHaveWritten: mayWrite,
+				}
+				level, source := slog.LevelWarn, 1
+				if late == ErrFileIdentity {
+					level, source = slog.LevelError, 0
+				}
+				if decision := statementFaults[source].Failure(); decision.Emit {
+					if late == context.Canceled {
+						level = slog.LevelDebug
+					}
+					fileLogger.Log(context.Background(), level, "SQLite completed statement delivery rejected", "operation", "statement_late_rejected", "connection_id", connectionID, "statement_id", id, "may_have_written", writeStarted.Load(), "suppressed", decision.Suppressed)
+				}
+			}
+		}
+		observed = true
+	}()
+	if original == nil || ctx == nil || plan == nil {
+		completed = true
+		return nil, &ExecutionError{reason: ErrStatement}
+	}
+	started := time.Now()
+	deadline := started.Add(plan.options.Timeout)
+	if parent, exists := ctx.Deadline(); exists && parent.Before(deadline) {
+		deadline = parent
+	}
+	budget = statementBudget{
+		ctx:          ctx,
+		done:         ctx.Done(),
+		deadline:     deadline,
+		connection:   original,
+		writeStarted: &writeStarted,
+	}
+	budgetReady = true
+	if err := budget.check(); err != nil {
+		completed = true
+		return nil, &ExecutionError{reason: err}
+	}
+	original.mu.Lock()
+	if original.stopping || original.closed {
+		original.mu.Unlock()
+		completed = true
+		return nil, &ExecutionError{reason: ErrConnectionClosed}
+	}
+	if original.active >= MaxActiveOperations {
+		original.mu.Unlock()
+		completed = true
+		return nil, &ExecutionError{reason: ErrStatementCapacity}
+	}
+	// 等待原生窗口的调用也保留活动责任；关闭不能越过尚未实际退出的等待、context或日志。
+	original.active++
+	active = true
+	original.mu.Unlock()
+	id, err = nextStatementID()
+	if err != nil {
+		completed = true
+		return nil, &ExecutionError{reason: err}
+	}
+	result, mayWrite, err = original.runCandidate(plan, budget)
+	if err != nil {
+		if mayWrite || err == ErrFileIdentity {
+			// 写入失败不证明未提交，身份失效也不能复用原连接；保护先于诊断，结果保留明确的可能写入标志。
+			original.stop()
+		}
+		completed = true
+		return nil, &ExecutionError{
+			reason:         err,
+			MayHaveWritten: mayWrite,
+		}
+	}
+	completed = true
+	return result, nil
+}
+
+// runCandidate 业务作用：以同一固定预算取得唯一原生窗口，完整执行后复验原取消与停止状态。
+// 参数说明：
+// - plan：原冻结计划。
+// - budget：原执行总预算与通知。
+// 返回：完整结果与可能写入事实；等待取消不启动SQL，迟到结果不交付，真实执行始终同步收口。
+func (s *connectionState) runCandidate(plan *statementState, budget statementBudget) (*SQLResult, bool, error) {
+	timer := time.NewTimer(max(0, time.Until(budget.deadline)))
+	defer timer.Stop()
+	select {
+	case s.operation <- struct{}{}:
+		defer func() {
+			<-s.operation
+		}()
+	case <-budget.done:
+		return nil, false, budget.check()
+	case <-s.stopped:
+		return nil, false, ErrConnectionClosed
+	case <-timer.C:
+		return nil, false, context.DeadlineExceeded
+	}
+	if err := budget.check(); err != nil {
+		return nil, false, err
+	}
+	if err := s.file.verifyIdentity(); err != nil {
+		return nil, false, err
+	}
+	backend, ok := s.backend.(statementBackend)
+	if !ok {
+		return nil, false, ErrConnectionUnsupported
+	}
+	result, mayWrite, err := backend.execute(plan, budget)
+	if err != nil {
+		return nil, mayWrite, err
+	}
+	if err := budget.check(); err != nil {
+		return nil, mayWrite, err
+	}
+	if err := s.file.verifyIdentity(); err != nil {
+		return nil, mayWrite, err
+	}
+	return result, mayWrite, nil
+}
+
+// check 业务作用：在原生调用之外复验原宿主取消，并与不调用宿主的原生合作式预算保持同一截止点。
+// 参数说明: 无。
+// 返回：仍可继续时nil；外部错误只收敛为固定取消或期限，不执行Error、Is或Unwrap。
+func (b statementBudget) check() error {
+	if err := b.ctx.Err(); err != nil {
+		if err == context.DeadlineExceeded {
+			return context.DeadlineExceeded
+		}
+		return context.Canceled
+	}
+	return b.interrupted()
+}
+
+// interrupted 业务作用：供原生progress/busy读取纯框架预算，不在引擎回调内执行任意宿主函数或日志。
+// 参数说明: 无。
+// 返回：固定停止、期限或取消类别；原预算有效时nil，不取得新执行权限。
+func (b statementBudget) interrupted() error {
+	if !time.Now().Before(b.deadline) {
+		return context.DeadlineExceeded
+	}
+	select {
+	case <-b.done:
+		return context.Canceled
+	default:
+	}
+	b.connection.mu.Lock()
+	stopped := b.connection.stopping
+	b.connection.mu.Unlock()
+	b.connection.file.mu.Lock()
+	fileStopped := b.connection.file.stopping || b.connection.file.fault != nil
+	b.connection.file.mu.Unlock()
+	if stopped || fileStopped {
+		return ErrConnectionClosed
+	}
+	return nil
+}
+
+// finishOperation 业务作用：在真实原生、宿主回调与终态日志全部退出后归还一次活动责任。
+// 参数说明: 无。
+// 返回：最后一项活动退出时才启动已停止连接的唯一原生关闭，不持锁做IO。
+func (s *connectionState) finishOperation() {
+	s.mu.Lock()
+	s.active--
+	if s.stopping && s.active == 0 && !s.closing && !s.finished {
+		s.closing = true
+		go s.close()
+	}
+	s.mu.Unlock()
+}
+
+// nextStatementID 业务作用：为受理SQL责任分配有限单调身份，耗尽后不与历史操作重号。
+// 参数说明: 无。
+// 返回：唯一正编号，耗尽固定容量拒绝。
+func nextStatementID() (uint64, error) {
+	for {
+		previous := statementSequence.Load()
+		if previous == ^uint64(0) {
+			return 0, ErrStatementCapacity
+		}
+		if statementSequence.CompareAndSwap(previous, previous+1) {
+			return previous + 1, nil
+		}
+	}
+}
+
+// fixedStatementReason 业务作用：仅拆开本包私有构造的执行错误，诊断分类不遍历任意错误链。
+// 参数说明：
+// - err：本包固定类别或ExecutionError。
+// 返回：固定原始类别；nil原样返回，不调用宿主错误方法。
+func fixedStatementReason(err error) error {
+	if execution, ok := err.(*ExecutionError); ok {
+		return execution.reason
+	}
+	return err
+}

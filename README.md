@@ -71,6 +71,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [naauthz](naauthz/README.md) | `nasa/naauthz` | 有界路由scope与原子策略更新、冻结覆盖门禁、同请求主体/策略快照及有界失败封闭对象授权；通过naweb显式接线，不执行token认证 |
 | [nauth-oauth](nauth-oauth/README.md) | `nasa/nauth-oauth` | 有界RSA公钥、固定来源串行刷新、metadata发现、同帧last-good与实际验签新鲜度门禁；通过naweb及napp显式接线 |
 | [naweb](naweb/README.md) | `nasa/naweb` | 显式HTTP路由、RS256及有界可信provider Bearer认证、媒体类型包装与冻结覆盖合同的静态授权边界 |
+| [naopenapi](naopenapi/README.md) | `nasa/naopenapi` | 有界确定 OpenAPI 3.1 生成，显式 schema、参数、响应与安全声明；静态路由审核由宿主负责 |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | 并发隔离、等待超时和指标流 |
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO 与 Redis 通知 |
 | [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | 长连接消息和控制结构编解码、有界FAST_FIXED primitive布局计划 |

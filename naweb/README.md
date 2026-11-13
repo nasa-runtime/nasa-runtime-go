@@ -1,6 +1,6 @@
 # naweb
 
-为 `net/http` 和 chi 提供显式路由、媒体类型、RS256 Bearer认证与受检静态路由授权。导入 `nasa/naweb`，宿主管理 HTTP server。
+为 `net/http` 和 chi 提供显式路由、媒体类型、RS256 Bearer认证、受检静态路由授权及同目录 OpenAPI 合同。导入 `nasa/naweb`，宿主管理 HTTP server。
 
 ## 接入与配置
 
@@ -29,7 +29,7 @@ Registry 每次 Add 都对已有和本批描述整体预检，失败保留原集
 
 Registry 的零值可用，使用后不可复制；Add、Routes 和 Snapshot 可并发观察，Routes 返回独立描述切片，handler 闭包的状态仍由应用管理。首次开始 Mount 后永久冻结；重复 Mount 或随后 Add 返回 `ErrRegistrySealed`，空 router 返回 `ErrRouterMissing` 且仍可继续收集。所有媒体包装准备完毕才调用目标 router.Method。配置预检失败时目标没有被修改；目标调用 panic 转为 `ErrRouteInstall`，Goexit 保持原退出语义并记录失败。两者均留下 failed 状态，目标可能已有部分路由，宿主须丢弃或自行处置，不能直接开放请求或使用同一 Registry 重试。
 
-预检只覆盖本集合，不能发现目标 router 之前或其它批次安装的冲突，也不证明不同正则的匹配集合互不重叠。宿主必须串行修改 router，在成功返回后才开放请求；Registry 不提供热更新或目标回滚。没有路由宏、自动 OpenAPI、端点加密策略链或自动认证provider发现，也不自动发现散落的 controller。
+预检只覆盖本集合，不能发现目标 router 之前或其它批次安装的冲突，也不证明不同正则的匹配集合互不重叠。宿主必须串行修改 router，在成功返回后才开放请求；Registry 不提供热更新或目标回滚。OpenAPI 需使用下述显式静态计划；没有路由宏、端点加密策略链或自动认证provider发现，也不自动发现散落的 controller。
 
 ## 显式Bearer认证
 
@@ -123,6 +123,49 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 帧失效ERROR、未命中拒绝WARN、取消INFO分三个固定来源限频，固定拒绝响应写入失败及后续成功另有有限观测。
 拒绝响应先于诊断，业务调用责任包含同步日志实际返回；Observe日志阻塞后请求已取消时不再进入业务。
 日志不记录路由模板、原URL、主体、scope或错误正文；真实响应I/O退出仍依赖宿主连接期限。
+
+## 同目录 OpenAPI
+
+`NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。
+
+```go
+plan, err := naweb.NewOpenAPIPlan(routes, naweb.OpenAPIConfig{
+    Title:   "Order API",
+    Version: "1.4.0",
+    Limits:  naopenapi.DefaultLimits(),
+    Operations: map[string]naweb.OpenAPIOperation{
+        "GET /orders/{id}": {
+            ID:            "orders.read",
+            SuccessStatus: 204,
+        },
+    },
+})
+if err != nil {
+    return err
+}
+handler, err := naweb.NewAuthorizedHandler(naweb.AuthorizationConfig{
+    Routes:    routes,
+    Policies:  policyRegistry,
+    Unmatched: naauthz.UnmatchedDeny,
+    OpenAPI:   plan,
+})
+if err != nil {
+    return err
+}
+document, policyGeneration, err := handler.OpenAPIDocument()
+_ = document
+_ = policyGeneration
+```
+
+计划构造先以真实 chi 解析器检查原目录，再完整验证文档预算，并在任何日志回调前深拷贝可变 schema 指针、参数和响应切片。业务 handler 不执行，计划不持有其关闭权。`NewAuthorizedHandler` 要求计划与实际目录的顺序、规范方法、原模板、完整媒体原文和保护声明逐项一致；漂移或零值计划会在覆盖安装前拒绝。handler 闭包实现与 DTO 相符仍由业务负责。
+
+支持普通静态路径及整段 `{name}` 参数。chi 正则、无名通配及其它不能精确对应本层合同的模板拒绝入档，不猜测其参数名或匹配语义。外层挂载前缀不会自动加入文档，宿主须在固定目录、策略 ID 与对外路径之间建立一致合同。
+
+构造授权 handler 时，先用准备阶段捕获的策略帧验证完整文档，再准备媒体及安装覆盖。读取 `OpenAPIDocument()` 时，重新从原策略域捕获一次完整快照；文档身份标记为静态 `Protected` 或该帧存在显式 scope 策略，返回的 `policyGeneration` 标识这一帧。随后策略更新不改写已经返回的文档；下一次读取使用新帧。公开句柄重赋、原输入修改或日志期间的策略更新不会让本次结果混用材料。
+
+该身份标记描述声明及 scope 要求，不证明 Bearer 已安装或 token 必需；原认证头缺席、可信上游主体和授权裁决语义保持前述合同。文档不安装认证、验证 DTO 或开放业务路由。新策略可能增加 security 与标准响应并超过原输出预算，此时读取明确失败，不交付部分文档或以旧文档冒充新代次。未启用计划返回 `ErrOpenAPIUnavailable`。
+
+本层不自动注册文档 URL，不扫描外部 router 或动态端点。宿主显式调用 `Document.Bytes()`、决定访问权限并安排 HTTP 输出。文档生成是同步工作，日志结束前仍未返回；宿主限制总在途生成数。计划准备 INFO、非法计划有限 ERROR；文档完成 INFO、失败有限 WARN、恢复 INFO 汇总抑制数，不记录路由、schema、业务默认值或错误正文。
 
 ## 生命周期与观测
 

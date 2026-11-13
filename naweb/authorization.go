@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"nasa/naauthz"
 	"nasa/nalog"
+	"nasa/naopenapi"
 )
 
 var ErrAuthorizationInvalid = errors.New("naweb: invalid authorization boundary")
@@ -28,6 +29,7 @@ type AuthorizationConfig struct {
 	Unmatched        naauthz.UnmatchedRoutePolicy
 	ObjectAuthorizer *naauthz.ObjectAuthorizationOwner
 	Bearer           *BearerAuthenticator
+	OpenAPI          *OpenAPIPlan
 }
 
 // AuthorizedHandler 持有独立、不可变chi路由树；不会安装到外部router或启动监听器。
@@ -45,6 +47,7 @@ type authorizationState struct {
 	observed        atomic.Uint64
 	unmatchedDenied atomic.Uint64
 	faults          [3]nalog.EventGate
+	documentation   *openAPIState
 }
 
 type AuthorizationSnapshot struct {
@@ -101,8 +104,8 @@ func SecurityFromContext(ctx context.Context) (*naauthz.RequestSecurityContext, 
 
 // NewAuthorizedHandler 业务作用：完整冻结静态路由、准备独立树并安装覆盖合同，通过后才交付可服务入口。
 // 参数说明：
-// - config：完整路由、原策略登记域、显式未命中政策及可选对象owner；不接收任意URL作为策略身份。
-// 返回：独立handler；路由、覆盖或配置失败不交付半批入口，不修改外部router，不关闭借用资源。
+// - config：完整路由、原策略域、显式未命中政策及可选对象owner、Bearer和固定OpenAPIPlan；不接收任意URL作为策略身份。
+// 返回：独立handler；原目录、初始文档、覆盖或配置失败不交付半批入口，不修改外部router，不关闭借用资源。
 func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandler, err error) {
 	defer func() {
 		if err != nil || handler == nil {
@@ -151,6 +154,18 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	if err != nil {
 		return nil, err
 	}
+	if config.OpenAPI != nil {
+		plan := *config.OpenAPI
+		// 文档只能绑定同一受检目录，不能用另一份方法、媒体或保护声明描述即将发布的业务树。
+		if !plan.matches(routes, protectedFlags) {
+			return nil, ErrOpenAPIInvalid
+		}
+		state.documentation = plan.state
+		// 在媒体准备日志和覆盖合同发布前完成文档生成，宿主日志不能再替换本次原schema或路由材料。
+		if _, err := state.documentation.generate(initial); err != nil {
+			return nil, err
+		}
+	}
 	coverage := naauthz.CoverageConfig{Unmatched: config.Unmatched}
 	for index, route := range routes {
 		id := route.Method + " " + route.Path
@@ -177,6 +192,37 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	}
 	state.router = tree
 	return &AuthorizedHandler{state: state}, nil
+}
+
+// OpenAPIDocument 业务作用：从本handler冻结的静态目录及一次原策略快照生成同代文档，不重新读取宿主路由输入。
+// 参数说明: 无。
+// 返回：完整独立文档及原策略代次；未启用、失效或预算拒绝时无部分结果，不将文档当作请求放行证据。
+func (h *AuthorizedHandler) OpenAPIDocument() (document *naopenapi.Document, generation uint64, err error) {
+	defer func() {
+		if err != nil {
+			if decision := openAPIGenerationFault.Failure(); decision.Emit {
+				webLogger.Warn("HTTP OpenAPI generation rejected", "operation", "openapi_generate", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			}
+			return
+		}
+		if decision := openAPIGenerationFault.Recovery(); decision.Emit {
+			webLogger.Info("HTTP OpenAPI generation recovered", "operation", "openapi_generate_recovered", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		webLogger.Info("HTTP OpenAPI document generated", "operation", "openapi_generated", "policy_generation", generation)
+	}()
+	if h == nil || h.state == nil || h.state.documentation == nil {
+		return nil, 0, ErrOpenAPIUnavailable
+	}
+	state := h.state
+	view, err := state.policies.Snapshot()
+	if err != nil {
+		return nil, 0, ErrOpenAPIUnavailable
+	}
+	document, err = state.documentation.generate(view)
+	if err != nil {
+		return nil, 0, err
+	}
+	return document, view.Generation(), nil
 }
 
 // ServeHTTP 业务作用：让独立chi树先匹配真实路由，再在该路由业务及媒体处理前执行固定身份授权。

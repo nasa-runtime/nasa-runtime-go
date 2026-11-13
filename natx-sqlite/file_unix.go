@@ -86,6 +86,10 @@ func acquireFiles(options FileOptions) (result *ownedFiles, reservation *fileRes
 			}
 		}
 	}()
+	// OS打开之前先固定未完整取得的责任；失败关闭未确认时，剩余句柄仍由原登记保活。
+	if !anchorFileAuthority(absolute, reservation, files, nil) {
+		return nil, reservation, false, ErrFileOwned
+	}
 	dirFD, err := unix.Open(parent, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, reservation, false, ErrFileIdentity

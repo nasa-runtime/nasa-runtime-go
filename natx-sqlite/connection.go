@@ -213,6 +213,9 @@ func OpenConnection(ctx context.Context, file *FileOwner, options ConnectionOpti
 		operation: make(chan struct{}, 1),
 		stopped:   make(chan struct{}),
 	}
+	if err := original.anchorNative(state); err != nil {
+		return nil, err
+	}
 	timer := time.NewTimer(max(0, time.Until(deadline)))
 	defer timer.Stop()
 	select {
@@ -296,6 +299,25 @@ func (s *fileState) retainNative() (*fileReference, *fileReference, error) {
 		state:  s,
 		native: true,
 	}, &fileReference{state: s}, nil
+}
+
+// anchorNative 业务作用：把真实原生责任挂到原文件锚点，句柄被遗失或析构未确认时仍保活SQLite上下文及文件锁。
+// 参数说明：
+// - owner：本次已经占用原生引用但尚未进入原生打开的独立关闭状态。
+// 返回：原文件仍可接纳且容量成立才nil；停止或重复身份拒绝，不执行原生或日志IO。
+func (s *fileState) anchorNative(owner *connectionState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 文件停止不能借已经取得的引用重新开放原生准入，失败仍由调用栈交接真实关闭责任。
+	if s.stopping || s.fault != nil {
+		return ErrFileClosed
+	}
+	if len(s.nativeOwners) >= MaxNativeConnections || s.nativeOwners[owner.id] != nil {
+		return ErrFileCapacity
+	}
+	owner.reference.connectionID = owner.id
+	s.nativeOwners[owner.id] = owner
+	return nil
 }
 
 // check 业务作用：在原生准备步骤及最终交付边界复验原取消、固定期限与文件权威，不执行外部错误链。

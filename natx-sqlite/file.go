@@ -53,6 +53,7 @@ type fileState struct {
 	nativePolicy       *ConnectionOptions
 	nativeCapabilities *ConnectionCapabilities
 	nativeLive         int
+	nativeOwners       map[uint64]*connectionState
 	logger             *slog.Logger
 	references         int
 	stopping           bool
@@ -65,13 +66,16 @@ type fileState struct {
 }
 
 type fileReference struct {
-	state  *fileState
-	once   sync.Once
-	native bool
+	state        *fileState
+	once         sync.Once
+	native       bool
+	connectionID uint64
 }
 
 type fileReservation struct {
-	id uint64
+	id    uint64
+	files *ownedFiles
+	state *fileState
 }
 
 var fileProcess = struct {
@@ -101,15 +105,16 @@ func AcquireFile(options FileOptions) (owner *FileOwner, created bool, err error
 		return nil, false, err
 	}
 	state := &fileState{
-		path:        files.path,
-		id:          reservation.id,
-		reservation: reservation,
-		files:       files,
-		readOnly:    options.ReadOnly,
-		created:     created,
-		nativeInit:  make(chan struct{}, 1),
-		logger:      fileLogger,
-		done:        make(chan struct{}),
+		path:         files.path,
+		id:           reservation.id,
+		reservation:  reservation,
+		files:        files,
+		readOnly:     options.ReadOnly,
+		created:      created,
+		nativeInit:   make(chan struct{}, 1),
+		nativeOwners: make(map[uint64]*connectionState),
+		logger:       fileLogger,
+		done:         make(chan struct{}),
 	}
 	delivered := false
 	defer func() {
@@ -118,6 +123,12 @@ func AcquireFile(options FileOptions) (owner *FileOwner, created bool, err error
 			state.stop()
 		}
 	}()
+	// 进程登记保活实际文件与原生责任，公开句柄不可达不能让Go文件清理先于真实原生析构解除OS锁。
+	if !anchorFileAuthority(files.path, reservation, files, state) {
+		state.stop()
+		observeFileFailure(0, state.id, "file_acquire", "authority_lost", false)
+		return nil, false, ErrFileOwned
+	}
 	if decision := fileFaults[0].Recovery(); decision.Emit {
 		state.logger.Info("SQLite file declaration recovered", "operation", "file_acquire_recovered", "owner_id", state.id, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 	}
@@ -307,6 +318,9 @@ func (r *fileReference) release() {
 		s.references--
 		if r.native {
 			s.nativeLive--
+			if owner := s.nativeOwners[r.connectionID]; owner != nil && owner.reference == r {
+				delete(s.nativeOwners, r.connectionID)
+			}
 		}
 		s.scheduleCloseLocked()
 		s.mu.Unlock()
@@ -392,6 +406,29 @@ func reserveFile(path string) (*fileReservation, error) {
 	reservation := &fileReservation{id: fileSequence.Add(1)}
 	fileProcess.owners[path] = reservation
 	return reservation, nil
+}
+
+// anchorFileAuthority 业务作用：把实际文件及其关闭状态保活在原有界进程登记中，未确认退出时不依赖公开句柄可达性。
+// 参数说明：
+// - path：原规范路径，用于复验同一进程登记。
+// - reservation：原私有登记凭证，不能替换同名新实例。
+// - files：本次实际文件责任，在首个OS打开之前固定，包含未完整取得或关闭未确认的句柄。
+// - state：完整文件状态；原文件准备阶段为nil，不撤销已经固定的文件锚点。
+// 返回：原登记及原文件仍一致时true；失权false，调用方不得继续打开或交付资源。
+func anchorFileAuthority(path string, reservation *fileReservation, files *ownedFiles, state *fileState) bool {
+	fileProcess.Lock()
+	defer fileProcess.Unlock()
+	if reservation == nil || files == nil || fileProcess.owners[path] != reservation {
+		return false
+	}
+	if reservation.files != nil && reservation.files != files || state != nil && state.files != files || reservation.state != nil && reservation.state != state {
+		return false
+	}
+	reservation.files = files
+	if state != nil {
+		reservation.state = state
+	}
+	return true
 }
 
 // releaseFileReservation 业务作用：仅让原实际释放者撤销其进程登记，迟到旧实例不能删除同名新owner权威。

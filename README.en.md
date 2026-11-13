@@ -77,7 +77,7 @@ Detailed component references below are currently Chinese.
 | [nabase](nabase/README.md) | `nasa/nabase` | Response envelopes and nabase/date utilities |
 | [nalog](nalog/README.md) | `nasa/nalog` | slog, optional business task identities from context, rolling files and level configuration |
 | [nanum](nanum/README.md) | `nasa/nanum` | Bounded fixed-point arithmetic, Decimal and rounding |
-| [ncrypto](ncrypto/README.md) | `nasa/ncrypto` | Cryptography, signatures, encoding and compatibility tools |
+| [ncrypto](ncrypto/README.md) | `nasa/ncrypto` | NC2 authenticated encryption, read-only NC1, signatures, encoding and compatibility tools |
 | [naimg](naimg/README.md) | `nasa/naimg` | Image resizing, compression and encoding |
 | [naobject](naobject/README.md) | `nasa/naobject` | S3/local files, chunked uploads and video frames |
 
@@ -87,7 +87,7 @@ See [partition consumption](nadis/docs/partition.md) for public handler registra
 
 ## Operational and security boundaries
 
-The host injects credentials and configurations, owns external clients and wires shutdown. napp supports local candidate preparation, installation, publication, resource draining and an explicitly wired automatic file source driver; health routes remain host-wired, and metrics use explicit nametrics-core and nametrics-http wiring. Automatic metric polling and OTLP export are not provided. hystrix is isolation rather than a circuit breaker. FixedPlan supports nonnullable FAST_FIXED primitives; built-in schemas with reference fields still reject this mode. Frame limits are not a process memory budget. Local Redis lock numbering is not durable data-plane fencing. Image/file inputs need host resource and path limits; NC1/NC2 currently provide structure, cost and AAD preflight only, without encryption or decryption.
+The host injects credentials and configurations, owns external clients and wires shutdown. napp supports local candidate preparation, installation, publication, resource draining and an explicitly wired automatic file source driver; health routes remain host-wired, and metrics use explicit nametrics-core and nametrics-http wiring. Automatic metric polling and OTLP export are not provided. hystrix is isolation rather than a circuit breaker. FixedPlan supports nonnullable FAST_FIXED primitives; built-in schemas with reference fields still reject this mode. Frame limits are not a process memory budget. Local Redis lock numbering is not durable data-plane fencing. Image/file inputs need host resource and path limits. NC2 uses Argon2id/AES-256-GCM with optional AAD; NC1 is read-only and compatibility cryptography retains its separate formats. KDF calls are synchronous; the host limits aggregate in-flight work and owns key lifecycles and secret cleanup beyond buffers held by this package.
 
 [Managed capabilities](docs/managed-capabilities.md), [deployment](docs/deployment.md), [operations](docs/operations.md), [Saga integration](docs/saga-production.md) and [delivery boundaries](docs/release-checklist.md) are Chinese. [Security policy](SECURITY.en.md) is available in English.
 

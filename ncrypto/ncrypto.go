@@ -2,7 +2,8 @@
 // AES key 直接使用字符串原始字节；随机密钥生成器的 Base64 输出需显式解码。
 // AES-GCM 密文使用 nonce、密文和认证 tag 的 Base64 表示，当前入口不接收 AAD。
 // 兼容 ECB、CBC 和 RSA 私钥运算不提供通用的现代认证加密合同，密钥与身份边界由宿主管理。
-// ParseModernToken 提供有界NC1/NC2结构与AAD预检，不执行口令认证或解密；密钥轮换由宿主负责。
+// EncryptModern 写入Argon2id/AES-256-GCM的NC2，DecryptModern兼容只读NC1，可显式绑定AAD。
+// ParseModernToken仅作有界结构与成本预检，不证明口令或明文有效；密钥轮换由宿主负责。
 package ncrypto
 
 import "fmt"

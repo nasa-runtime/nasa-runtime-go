@@ -77,7 +77,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nabase](nabase/README.md) | `nasa/nabase` | 响应壳与 nabase/date 日期工具 |
 | [nalog](nalog/README.md) | `nasa/nalog` | slog、按context可选的业务任务标识、文件滚动和级别配置 |
 | [nanum](nanum/README.md) | `nasa/nanum` | 有界定点、Decimal 和舍入 |
-| [ncrypto](ncrypto/README.md) | `nasa/ncrypto` | 密码、签名、编码与兼容协议工具 |
+| [ncrypto](ncrypto/README.md) | `nasa/ncrypto` | NC2 认证加密、只读 NC1、签名、编码与兼容协议工具 |
 | [naimg](naimg/README.md) | `nasa/naimg` | 内存图片缩放、压缩与格式编码 |
 | [naobject](naobject/README.md) | `nasa/naobject` | S3/本地文件、分片与视频取帧 |
 
@@ -93,7 +93,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 - naws-proto的FixedPlan支持非空primitive的FastFixed布局，含引用字段的内置消息仍拒绝该模式；长连接单帧限制不是进程总内存预算。
 - 普通 Redis 锁的本地编号不是远端数据源认可的 fence；消费去重仍需业务持久身份。
 - 图片和对象处理需要宿主限制输入、像素、路径、并发和暂存资源。
-- 密码兼容入口不能当作现代认证加密；NC1/NC2 目前仅有结构、成本与 AAD 预检，不提供相应加解密。见 [ncrypto](ncrypto/README.md)。
+- NC2 提供 Argon2id/AES-256-GCM 与 AAD 绑定，NC1 只读；兼容密码入口保持各自格式。KDF 为同步工作，宿主限制总在途数并负责密钥生命周期。见 [ncrypto](ncrypto/README.md)。
 
 ## 开源文档
 

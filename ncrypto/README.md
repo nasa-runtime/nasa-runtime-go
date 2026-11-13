@@ -1,6 +1,26 @@
 # ncrypto
 
-提供 AES、RSA、Ed25519、HMAC、哈希、KDF、随机值与编码工具。导入 `nasa/ncrypto`，密钥由宿主注入；本包没有密钥目录、轮换 owner 或配置加载器。
+提供 NC2 Argon2id/AES-256-GCM 认证加密及只读 NC1 兼容，也提供 AES、RSA、Ed25519、HMAC、哈希、KDF、随机值与编码工具。导入 `nasa/ncrypto`，口令和密钥由宿主注入；本包没有密钥目录、轮换 owner 或配置加载器。
+
+## 现代口令加密
+
+`EncryptModern`/`DecryptModern` 处理 UTF-8 文本，`EncryptModernBytes`/`DecryptModernBytes` 保留任意二进制字节。对应的 `WithAAD` 入口绑定租户、记录或协议上下文：外部 AAD 不写入 token，解密时必须逐字节一致。所有新密文只写 NC2；NC1 仅支持读取，不提供写入、自动重写或弱算法回退。
+
+NC2 使用 Argon2id（协议版本 0x13，内存 65536 KiB、3 轮、并行度 4）派生 32 字节 key，再执行 AES-256-GCM。每次加密从 `crypto/rand.Reader` 完整获取独立的 16 字节 salt 和 12 字节 nonce；宿主必须保持进程安全随机源的安全性及稳定性，熵失败不会生成 token。NC1 使用 token 中有界的 PBKDF2-HMAC-SHA256 迭代数派生 key，只允许空外部 AAD。
+
+```go
+token, err := ncrypto.EncryptModernWithAAD("业务正文", password, []byte("tenant/record"))
+if err != nil {
+    return err
+}
+plaintext, err := ncrypto.DecryptModernWithAAD(token, password, []byte("tenant/record"))
+if err != nil {
+    return err
+}
+_ = plaintext
+```
+
+口令必须为 1–1024 字节 UTF-8，不做 trim 或 Unicode 归一化。正文上限 16 MiB、外部 AAD 上限 64 KiB、完整 token 上限 24 MiB。解密先校验完整结构、编码、成本和上下文能力，再执行 KDF；错误口令、篡改认证字段或错误 AAD 不交付任何部分明文。文本入口还验证 UTF-8，字节入口没有文本限制。现代入口的错误为固定类别，不包含原 token、口令、AAD、明文或外部错误正文。
 
 ## AES 与编码合同
 
@@ -18,20 +38,24 @@ RSA/Ed25519 密钥采用 Base64 编码的公钥 SPKI、私钥 PKCS8。SHA256 默
 
 ## 自描述密文结构预检
 
-`ParseModernToken` 完整检查 `NC2.m_cost.t_cost.p_cost.salt.nonce.ciphertext` 或只读兼容格式 `NC1.iterations.salt.nonce.ciphertext`，不执行 KDF、AES 或口令验证。返回的 `ModernEnvelope` 和 `Info()` 仅代表未认证的结构、成本与规模，不能据此接纳请求或信任来源。
+`ParseModernToken` 完整检查 `NC2.m_cost.t_cost.p_cost.salt.nonce.ciphertext` 或只读兼容格式 `NC1.iterations.salt.nonce.ciphertext`，不执行 KDF、AES 或口令验证。返回的 `ModernEnvelope` 和 `Info()` 仅代表未认证的结构、成本与规模，不能据此接纳请求或信任来源；解密入口仍会执行完整认证。
 
 NC2 接受 Argon2id 内存 65536–131072 KiB、轮数 3–6、并行度 1–8；`DefaultModernParameters()` 为 65536/3/4。NC1 迭代数为 100000–10000000。参数按原协议解析十进制 u32，允许前导加号及零；规范化后的数值参与 AAD，不使用原十进制文本。salt 为 16 字节、nonce 为 12 字节，均为严格无填充 Base64url；密文包含至少 16 字节 tag，最大为 16 MiB + 16 字节。完整 token 上限 24 MiB，所有门禁在密码学工作前完成。
 
-`AssociatedData(external)` 返回独立认证数据：NC1 为前缀、迭代数大端 u32、salt 和 nonce，且拒绝非空外部上下文；NC2 为前缀、三个成本大端 u32、salt、nonce、外部长度大端 u64 与原外部字节。外部 AAD 最多 64 KiB，不写入 token；格式预检不提供任何认证成功保证。当前没有相应的 NC2 加密或 NC1/NC2 解密入口。
+`AssociatedData(external)` 返回独立认证数据：NC1 为前缀、迭代数大端 u32、salt 和 nonce，且拒绝非空外部上下文；NC2 为前缀、三个成本大端 u32、salt、nonce、外部长度大端 u64 与原外部字节。外部 AAD 最多 64 KiB，不写入 token；格式预检不提供任何认证成功保证。
 
 ## 兼容密码边界
 
 `EncryptAES` 使用兼容 ECB；CBC 便捷入口保留其兼容 IV 约定；RSA PKCS#1 v1.5 和私钥 type-1 运算仍可直接调用。它们不是现代认证加密协议，私钥运算也不是对外保密。`RSAAESSeal/Open` 属于既有互通格式。
 
-Go 当前仅提供上述 NC1/NC2 结构与 AAD 预检，没有 Argon2id 现代口令加密入口或相同的 feature/运行期开关隔离。不要从结构预检推导认证能力，也不要把同名算法视为字节布局相同。需要认证上下文绑定时，应选择具备明确 AAD/身份合同的方案。
+既有 AES、RSA 和 `RSAAESSeal/Open` 的编码保持各自合同，不是 NC1/NC2。Go 没有 Rust 相同的 feature/运行期开关隔离；兼容入口仍由宿主约束使用范围。结构预检、同名算法和认证解密是不同能力，不得据此推导来源身份或业务授权。
 
 ## 资源与观测
 
-纯同步工具，无后台关闭流程。密钥不写入日志、错误标签或源码；宿主负责存储权限、轮换和撤销。解密输出需要符合本包的 UTF-8 字符串合同，任意二进制协议不能直接套用字符串接口。
+纯同步工具，无后台关闭流程或取消后继续计算的包装。一次调用在真实 KDF、AEAD 和本包临时清理完成后返回；单次参数上限不限制进程总并发，宿主必须用执行额度限制同时在途数，并一直持有额度到实际返回。NC2 单次 Argon2 工作区可接近 128 MiB，正文、编码与其它缓冲区另计；多次并发会累加资源需求。
+
+本包清零其持有的派生 key、Argon2 口令副本、临时 AAD、加密明文快照及失败解密输出；文本解密在生成返回字符串后清零临时字节。该措施不保证 Go 运行时、第三方 Argon2 内部工作区、AES 密钥调度、原口令字符串或宿主副本立即擦除，也不保证返回后 OS 内存占用立即下降。成功交付的明文字节由宿主负责使用与清理。
+
+纯密码计算不写日志；宿主在业务边界记录成功与失败类别，禁止记录秘密正文。宿主负责存储权限、口令生命周期、轮换、撤销及业务授权；口令认证和 AAD 绑定不能代替这些责任。
 
 [安全策略](../SECURITY.md) · [接入与升级](../docs/migration.md)

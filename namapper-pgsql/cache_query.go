@@ -11,13 +11,14 @@ import (
 )
 
 type CachedQueryConfig[T any] struct {
-	Cache       *core.SingleFlightMapperL2Cache
-	Codec       *core.CacheCodec[[]T]
-	Catalog     *core.MapperCacheCatalog
-	Namespace   string
-	TTLMillis   *uint64
-	Parameters  []core.CacheSQLParameter
-	CacheErrors core.MapperCacheErrorPolicy
+	Cache         *core.SingleFlightMapperL2Cache
+	Codec         *core.CacheCodec[[]T]
+	Catalog       *core.MapperCacheCatalog
+	Namespace     string
+	TTLMillis     *uint64
+	Parameters    []core.CacheSQLParameter
+	CacheErrors   core.MapperCacheErrorPolicy
+	HashKeySuffix *string
 }
 
 // CachedQuery 在原普通来源借用中读取固定集合缓存；原事务路径直接执行查询，不读写共享缓存。
@@ -32,6 +33,7 @@ type cachedQueryState[T any] struct {
 	namespace string
 	ttl       *uint64
 	bindings  core.CacheSQLBindings
+	suffix    *core.CacheSQLSuffix
 	maximum   int
 	errors    core.MapperCacheErrorPolicy
 	degraded  nalog.EventGate
@@ -41,7 +43,7 @@ type cachedQueryState[T any] struct {
 // 参数说明：
 // - ctx：独立启动context，不允许SQL作用域，冻结声明后才读取宿主预算。
 // - query：原固定PostgreSQL来源的集合查询，模式为auto或never。
-// - config：原owner、有效集合codec、HasCachedQuery固定目录项、以postgresql:原Source名称:开头的完整业务域、可选TTL及与prepared数量完全相同且不含CacheSQLUint64的Parameters，及冻结CacheErrors政策。
+// - config：原owner、有效集合codec、HasCachedQuery固定目录项、完整postgresql来源业务域、可选TTL、精确且不含CacheSQLUint64的Parameters、CacheErrors及可选HashKeySuffix位置模板。
 // 返回：只缓存集合Run的独立句柄；不执行SQL或缓存，不提供单行、标量或流缓存，关闭owner仍在实际调用时拒绝。
 func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedQuery[T], error) {
 	return newCachedQuery(ctx, query, config, false, false)
@@ -51,7 +53,7 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // 参数说明：
 // - ctx：独立启动预算与任务身份。
 // - query：原不可变SQL与行映射声明。
-// - config：完整缓存、codec、目录、固定参数及错误政策。
+// - config：完整缓存、codec、目录、固定参数、可选显式后缀及错误政策。
 // - first：首行入口只接受零或一项编码结果，普通集合沿用原MaxRows。
 // - scalar：是否要求原查询声明单列标量，保持结果形状与实际SQL门禁一致。
 // 返回：独立缓存声明，构造不执行SDK或SQL，不转授事务内共享缓存能力。
@@ -76,6 +78,14 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 		if parameter.Kind == core.CacheSQLUint64 {
 			observePreparation(ctx, false)
 			return nil, ErrInvalid
+		}
+	}
+	var suffix *core.CacheSQLSuffix
+	if config.HashKeySuffix != nil {
+		suffix, err = core.NewCacheSQLSuffix(bindings, *config.HashKeySuffix)
+		if err != nil {
+			observePreparation(ctx, false)
+			return nil, err
 		}
 	}
 	if err := codec.Validate(); err != nil {
@@ -113,6 +123,7 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 		codec:     codec,
 		namespace: strings.Clone(config.Namespace),
 		bindings:  *bindings,
+		suffix:    suffix,
 		maximum:   state.maximum,
 		errors:    config.CacheErrors,
 	}
@@ -180,7 +191,12 @@ func (q *CachedQuery[T]) run(ctx context.Context, args []any, first, required bo
 		}
 		// 规范SQL值与身份来自同一私有参数组，回调后不能再从另一份可变业务输入构造摘要。
 		copy(values, canonical)
-		field, err = bound.HashKey(state.query.state.sql)
+		if state.suffix == nil {
+			field, err = bound.HashKey(state.query.state.sql)
+		} else {
+			// 后缀只读取本次实际SQL使用的原参数组，不能从另一组宿主值或同名新声明重建身份。
+			field, err = state.suffix.HashKey(state.query.state.sql, bound)
+		}
 		if err != nil {
 			state.recordCacheEvent(core.MapperCacheEventHashKeyError)
 			return err

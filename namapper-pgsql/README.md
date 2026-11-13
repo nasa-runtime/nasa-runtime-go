@@ -305,6 +305,14 @@ CacheSQLCalendarDate保留time.Time自身的日历年月日，以UTC零时绑定
 CacheSQLClockTimeMicros仅保留一天内时分秒并向下截断至微秒，以文本绑定SQL TIME；日期与时区不参与身份。
 Parameters使用[规范SQL参数合同](../namapper-core/README.md#规范sql参数与共享身份)，
 支持布尔、有符号整数、有限浮点、UTF8文本、有界字节切片、UTC微秒时间、日历日期、钟面时间及受检JSON值。
+
+CachedQueryConfig.HashKeySuffix为nil时使用原完整参数摘要；非nil时按{p0}、{p1}等prepared位置显式生成后缀，
+空字符串也表示显式后缀并保留末尾冒号。构造固定原参数声明与模板，未知位置、字节数组引用及语法错误在执行前拒绝。
+集合、首行及标量缓存共用此配置，字段始终来自实际SQL使用的同一规范参数快照；原事务内仍不读写共享缓存。
+后缀不自动加入未引用参数、不转义标量分隔符；宿主必须避免缺失参数、可空文本与null等身份歧义，
+并为共享缓存固定一致的参数类型、后缀策略、结果及授权合同。字段包含标量正文，不能作为普通诊断输出。
+实际JSON容器或展开容量拒绝发生在缓存SDK与SQL尝试之前；CacheErrorsBypass不改变此参数身份门禁。
+
 PostgreSQL没有完整uint64参数类型，构造时拒绝CacheSQLUint64声明，不以缓存命中绕过原驱动范围。
 类型、Nullable与字节预算在任何缓存读取或SQL尝试之前完整裁决；普通路径先取得原来源借用，
 事务路径先取得原独占连接槽，再同步解除Valuer与指针，Valuer每次调用只执行一次，命中同样不能跳过转换或声明检查。

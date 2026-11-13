@@ -10,6 +10,7 @@
 
 `NewOAuthComponent`将固定远程公钥来源、有期验签和实际刷新责任接入原应用。最小验证资源自行检查共享Gate，
 公钥过期还在真实验签处拒绝，不用readiness观察代替访问资格；来源和监督任务真实退出后才释放依赖。
+`NewAuthorizationComponent`可显式借用该最小资源完成Bearer认证，原验证、资源日志及HTTP责任结束前保留依赖。
 
 ## 受管远程OAuth验证
 
@@ -60,15 +61,42 @@ Application.IsReady/Admit合并该目录，普通Gate仅检查生命周期；受
 依赖仅在真实资源Handle借用与其日志结束后关闭；本组件不停止任何远端HTTP服务或宿主CA池。
 
 该入口只装配明确的JWKS URL，不读取YAML、不执行metadata来源选择、不创建HTTP监听器，也不自动将资源装入Bearer路由。
-HTTP调用者可显式使用验证结果形成可信主体；自动资源接线与路由必需凭据策略需由宿主明确选择。
+HTTP调用者可显式使用验证结果形成可信主体，也可在NewAuthorizationComponent中声明OAuth资源接线；路由凭据要求仍由宿主策略决定。
 
 ## 受管静态HTTP授权
 
 NewAuthorizationComponent将完整静态路由、原naauthz策略登记域及可选对象provider接入同一个应用阶段。
 AuthorizationOptions显式指定Name、Routes、Policies、Unmatched及Dependencies；路由裁决与覆盖语义沿[naweb](../naweb/README.md)。
 可选Bearer固定已构造的naweb.BearerAuthenticator，HTTP认证先于scope及媒体，缺席凭据和无效凭据的语义沿同一认证边界。
+另一种显式选择是OAuthProviderOwner、OAuthProviderResource与1至1024的OAuthMaxInFlight；这三个字段必须完整，
+并且与Bearer互斥。来源组件应使用Provide[OAuthTokens]发布精确接口；NewOAuthComponent的默认资源名为OAuthTokensResource。
+授权组件自动把来源owner加入直接依赖；与对象provider属于同一owner时只记一次，显式及自动依赖合计最多1024项。
+该选择只信任宿主明确指定的原资源，不按名称另找应用，不读取任意Verify之外的资源回调，也不转移关闭权。
 声明阶段复制路由与依赖列表并固定原策略句柄，不执行provider、不安装覆盖合同、不打开监听器；完整路由与覆盖在Prepare验收。
 同一组件描述只允许一个Application取得准备资格，不得复制描述后交给第二应用复用。
+
+```go
+authorization, err := napp.NewAuthorizationComponent(napp.AuthorizationOptions{
+    Name: "authorization",
+    Routes: routes,
+    Policies: policyRegistry,
+    Unmatched: naauthz.UnmatchedDeny,
+    OAuthProviderOwner: "auth",
+    OAuthProviderResource: napp.OAuthTokensResource,
+    OAuthMaxInFlight: 64,
+})
+if err != nil {
+    return err
+}
+```
+
+Prepare只从原Scope目录Lookup[OAuthTokens]并构造有界可信provider，不调用Validate、试签token或发起取钥。
+真实匹配路由才以原HTTP预算进入Handle.Use，并将完整token和本次原单调验证时刻传入VerifyAccessToken。
+回调及资源终态日志实际返回后，认证层复验同一输入、同一时刻与交付资格；资源停止或公钥过期不能因迟到返回恢复资格。
+普通凭据拒绝作为固定认证失败交还，不检查其Error、Is或Unwrap，不把正常401升级为资源操作故障；
+资源借用成功只表示调用完成。panic和Goexit仍经过资源异常观测及实际defer，不能交付主体或提前归还依赖。
+并发名额覆盖实际验证和provider日志，满额立即401，不排队；原预算取消或到期后不启动业务。
+认证头缺席保留上游已验证主体或匿名，非法头及token固定401，未知路径和方法保留404/405，不触发取钥。
 
 对象授权可选配置ObjectProviderOwner、ObjectProviderResource、正ObjectTimeout和1至1024的ObjectMaxInFlight。
 启用时自动把provider owner加入直接依赖，并且只以Handle[naauthz.ObjectAuthorizer]取得相应资源；
@@ -81,14 +109,15 @@ Prepare创建独立有界对象执行域并接管其回收责任，然后验收�
 HTTP接口自身在原Gate.Admit内只登记短本地责任，离开锁后才执行授权及业务；Ready前、停机后或旧应用的逃逸接口均返回503。
 此入口统一生命周期准入；动态依赖健康仍须宿主在相应业务入口使用Application.Admit，不自动推断handler闭包依赖。
 
-受理计数持续到HTTP正文、全部defer和同步日志实际退出。对象provider每次调用保留真实资源Handle.Use，
+受理计数持续到HTTP正文、全部defer和同步日志实际退出。OAuth与对象provider每次调用都保留真实资源Handle.Use，
 provider错误先收敛到固定失败再进入资源日志，不自动展开其错误正文或执行其错误链方法。
 HTTP对象授权超时或取消之后，仍运行的provider和资源日志继续持有名额及依赖，迟到Permit不会重新放行原请求。
 
 停机先撤销共享Gate，再无IO停止本地HTTP及对象准入；Drain等待HTTP真实退出后再等待对象调用和关闭日志。
 任何观察超时都保留组件及其依赖，实际完成后可以再次Shutdown；不能用HTTP响应已返回代替后台provider退出。
 部分准备失败也沿相同回收顺序，已取得的对象域不会因后续覆盖或资源发布失败而遗失。
-授权组件不读取YAML认证配置，未配置Bearer时不自行启用JWT；不启动HTTP server，也不等待业务未显式纳入handler或provider的独立goroutine。
+授权组件不读取YAML认证配置；Bearer与OAuth资源接线均未配置时不自行启用JWT。不启动HTTP server，
+也不等待业务未显式纳入handler或provider的独立goroutine。
 
 ## 应用阶段
 

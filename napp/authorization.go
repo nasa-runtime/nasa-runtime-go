@@ -19,7 +19,7 @@ const AuthorizationHTTPResource = "authorization_http"
 var authorizationPlanFault nalog.EventGate
 var ErrAuthorizationComponent = errors.New("napp: authorization component preparation failed")
 
-// AuthorizationOptions 固定静态路由及策略域，对象provider仅从明确声明的直接依赖资源借用。
+// AuthorizationOptions 固定静态路由及策略域，OAuth与对象provider仅从明确声明的直接依赖资源借用。
 type AuthorizationOptions struct {
 	Name                   string
 	Dependencies           []string
@@ -27,6 +27,9 @@ type AuthorizationOptions struct {
 	Policies               *naauthz.PolicyRegistry
 	Unmatched              naauthz.UnmatchedRoutePolicy
 	Bearer                 *naweb.BearerAuthenticator
+	OAuthProviderOwner     string
+	OAuthProviderResource  string
+	OAuthMaxInFlight       int
 	ObjectProviderOwner    string
 	ObjectProviderResource string
 	ObjectTimeout          time.Duration
@@ -55,7 +58,7 @@ type applicationObjectAuthorizer struct {
 
 // NewAuthorizationComponent 业务作用：冻结授权声明并接入应用准备、共享准入、真实请求及对象调用排干。
 // 参数说明：
-// - options：独立组件名、完整静态路由及原策略，启用对象授权时显式指定原provider资源和有界预算。
+// - options：独立组件名、完整静态路由及原策略；OAuth验证与对象授权分别指定原provider资源和有界预算。
 // 返回：Prepare发布最小http.Handler资源的单应用组件；构造不执行provider或安装覆盖合同，不拥有provider关闭权。
 func NewAuthorizationComponent(options AuthorizationOptions) (component Component, err error) {
 	defer func() {
@@ -87,7 +90,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	if len(options.Dependencies) > 1024 {
 		return Component{}, ErrResourceCapacity
 	}
-	dependencies := make([]string, 0, len(options.Dependencies)+1)
+	dependencies := make([]string, 0, len(options.Dependencies)+2)
 	seen := make(map[string]struct{}, len(options.Dependencies))
 	for _, dependency := range options.Dependencies {
 		if !validResourceName(dependency) || dependency == options.Name {
@@ -110,8 +113,25 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 				return Component{}, ErrResourceCapacity
 			}
 			dependencies = append(dependencies, options.ObjectProviderOwner)
+			seen[options.ObjectProviderOwner] = struct{}{}
 		}
 	} else if options.ObjectProviderResource != "" || options.ObjectTimeout != 0 || options.ObjectMaxInFlight != 0 {
+		return Component{}, ErrResourceInvalid
+	}
+	if options.OAuthProviderOwner != "" {
+		// 两个认证来源不能同时取得同一路由的信任权威，必须在声明期明确选择唯一接线。
+		if options.Bearer != nil || !validResourceName(options.OAuthProviderOwner) || !validResourceName(options.OAuthProviderResource) || options.OAuthProviderOwner == options.Name || options.OAuthMaxInFlight <= 0 || options.OAuthMaxInFlight > naweb.MaxBearerProviderCalls {
+			return Component{}, ErrResourceInvalid
+		}
+		options.OAuthProviderOwner = strings.Clone(options.OAuthProviderOwner)
+		options.OAuthProviderResource = strings.Clone(options.OAuthProviderResource)
+		if _, exists := seen[options.OAuthProviderOwner]; !exists {
+			if len(dependencies) == 1024 {
+				return Component{}, ErrResourceCapacity
+			}
+			dependencies = append(dependencies, options.OAuthProviderOwner)
+		}
+	} else if options.OAuthProviderResource != "" || options.OAuthMaxInFlight != 0 {
 		return Component{}, ErrResourceInvalid
 	}
 	owner := &authorizationComponent{
@@ -127,7 +147,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	}, nil
 }
 
-// prepare 业务作用：固定原应用，按原直接依赖绑定有界对象域并完成HTTP覆盖后才发布最小路由资源。
+// prepare 业务作用：固定原应用，按原直接依赖绑定OAuth与对象验证并完成HTTP覆盖后才发布最小路由资源。
 // 参数说明：
 // - ctx：原启动预算，不能保存为运行期请求context。
 // - scope：原应用准备作用域，资源来源必须是显式直接依赖。
@@ -143,6 +163,21 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 	o.gate.Store(scope.gate)
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	bearer := o.options.Bearer
+	if o.options.OAuthProviderOwner != "" {
+		handle, err := Lookup[OAuthTokens](scope, o.options.OAuthProviderOwner, o.options.OAuthProviderResource)
+		if err != nil {
+			return err
+		}
+		// 只绑定原目录和最小接口；构造认证器不调用资源，真正请求必须保留同一Handle.Use直到日志退出。
+		bearer, err = naweb.NewProviderBearerAuthenticator(naweb.BearerProviderOptions{
+			Provider:    applicationAccessTokenProvider{handle: handle},
+			MaxInFlight: o.options.OAuthMaxInFlight,
+		})
+		if err != nil {
+			return ErrAuthorizationComponent
+		}
 	}
 	if o.options.ObjectProviderOwner != "" {
 		handle, err := Lookup[naauthz.ObjectAuthorizer](scope, o.options.ObjectProviderOwner, o.options.ObjectProviderResource)
@@ -165,7 +200,7 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		Policies:         o.options.Policies,
 		Unmatched:        o.options.Unmatched,
 		ObjectAuthorizer: o.objects.Load(),
-		Bearer:           o.options.Bearer,
+		Bearer:           bearer,
 	})
 	if err != nil {
 		return ErrAuthorizationComponent

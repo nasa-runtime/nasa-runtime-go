@@ -6,6 +6,7 @@
 需要网络取得材料时，由NewRemoteKeySource拥有固定来源的原生HTTP连接与有界实际调用。
 显式NewMetadataClient发现最小发行方投影，仅在原issuer与host合同通过后交付JWKS地址。
 需要公钥证据期限时，用NewFreshKeyRegistry绑定原生响应的来源与原取得时刻，在实际验签前后执行门禁。
+需要长期取钥时，由KeyRefresher独占固定来源，首拉成功后串行刷新，并先保护验签资格再排干实际任务。
 只有原JWT签名、token类型、issuer、audience及时间策略全部通过，才交付可供授权层使用的Principal。
 
 ## 公钥集合合同
@@ -75,6 +76,55 @@ Snapshot只返回同帧SourceOwnerID、Generation、ObservedAt、ExpiresAt、Fre
 不会被此有期域停止或到期撤回。需要该门禁的真实请求必须使用registry.Verifier生成的原校验器，
 不能只将陈旧状态写入readiness，也不能把独立静态计划当作受管理的验证路径。
 ErrFreshKeysStale、ErrFreshKeysStopped、ErrKeySourceMismatch和ErrKeyReceiptNotNewer分别表示期限、停止、异源和非更新证据拒绝。
+
+## 独占串行刷新
+
+NewKeyRefresher(options)只构造固定来源和刷新声明，不联网。DefaultKeyRefresherOptions提供默认远程来源预算、
+30秒RefreshInterval和1小时MaxAge，Source.URI仍须明确填写。interval须为正，MaxAge须大于interval，
+两者均最多365天；Source.MaxInFlight必须为1。来源URL、限额、显式CA池与上述原生传输规则相同，
+不接受外部fetch回调、RoundTripper、共享客户端或可替换来源。owner拥有该来源关闭权，对外不交付来源或可变登记域。
+
+Start(ctx)只允许一次实际首拉，以调用方与来源较早期限覆盖首拉及启动观测，取消桥接同时响应原owner停止。
+仅完整、仍新鲜的原响应及启动观测全部通过后，才发布有期域并启动唯一循环；此前Verifier返回ErrKeyRefresherNotReady。
+首拉失败永久停止该owner并启动资源回收，不能用重复Start重试或重新绑定。普通失败由Start返回固定类别，
+Wait仍承担清理结局；启动异常则保留ErrKeyRefresherAborted。构造成功后的所有退出分支均须承担Wait或Close。
+
+```go
+options := oauth.DefaultKeyRefresherOptions()
+options.Source.URI = "https://issuer.example/keys"
+options.Source.AllowedHosts = []string{"issuer.example"}
+owner, err := oauth.NewKeyRefresher(options)
+if err != nil {
+    return err
+}
+defer owner.Close(shutdownCtx)
+if err := owner.Start(startupCtx); err != nil {
+    return err
+}
+verifier, err := owner.Verifier(policy)
+```
+
+shutdownCtx须为宿主独立关闭预算，实际使用中应观察Close错误。policy固定token的发行方、受众及算法，
+不从远端公钥推导主体或发行方资格。Verifier始终绑定原有期域，随后owner公开句柄或输入配置重赋不能切换该校验器。
+通过naweb Bearer或其它入口使用它时，每次真实验签仍执行原新鲜度与永久停止门禁。
+
+循环在上次实际请求及同步刷新观测退出后等待RefreshInterval，再执行一次原生GET；没有重叠、队列或即时重试。
+新完整响应经同源、更晚取得证据和当前期限检查后，才一次发布公钥、代次与原期限。
+下载、结构或候选失败保留last-good及其原取得时刻；超过期限后实际验签拒绝，后续原来源新响应仍可恢复。
+未知kid不会触发取钥。循环不重新发现metadata，不根据响应、token或配置回调更换来源。
+
+StopAdmission只做纯内存保护与取消通知：先永久停止原有期域的新验证和轮换，再停止来源受理，通知实际任务退出。
+它不执行日志、等待或宣称Closed。Wait/Close另行承担初始关闭观测，等待真实首拉、循环、原生TLS/Read/Close、
+取消桥接及全部同步终态日志退出，最终完成原来源清理和唯一关闭观测。
+独立等待预算耗尽时仍保留实际责任，可再次等待；实际日志或证书约束未退出时不会释放责任或关闭Done。
+关键任务panic、Goexit或私有来源永久失去关闭证明时，先撤销验证资格再启动清理，保留固定错误，不能无限尝试自恢复。
+
+Done是原稳定只读完成通道，晚于全部实际任务、来源和关闭观测；外层监督器应先等Done，再读取Err。
+Err在尚未完成时为nil不代表已退出；终态错误在重复Wait/Err中保持，不记录原panic、网络错误、URL或密钥。
+Snapshot包含Starting、Running、Stopping、Closed、CloseFailed、SuccessfulReceipts、FailedReceipts及独立Freshness、Source快照。
+成功计数包含首份资格；失败计数包含失败首拉和后续失败，计数饱和不回绕。各部分不承诺同一全局原子时刻，
+Running仅表示循环仍开放，不代表当前证据仍新鲜；实际准入使用原校验器，不能依赖该观察。
+常态初始化、发布、恢复和排干记录INFO，有限失败WARN，关闭或关键任务终态异常ERROR，日志不展开来源或材料。
 
 ## 访问token校验
 
@@ -187,6 +237,6 @@ Snapshot使用RemoteKeySourceSnapshot作为共有网络账目类型；它不是�
 
 失败只使用固定错误类别，不保存token、alg原文、claims或密码学底层错误；多项同时失败时不保证优先级。
 公钥、注册表与token校验核心均无IO、全局认证安装或关闭权；远程来源和发现客户端各自拥有其HTTP资源。
-当前不提供周期刷新与应用生命周期owner或YAML装配，远程来源和发现客户端也不自动安装认证。
+周期刷新须显式创建并启动KeyRefresher；当前不提供其napp资源/就绪/YAML自动装配，远程来源和发现客户端也不自动安装认证。
 显式HTTP Bearer接线见[naweb](../naweb/README.md)，共享应用准入与排干见[napp](../napp/README.md)。
 公钥来源、信任更新和上游可信时钟仍由宿主控制；token通过不代替路由scope或对象owner授权。

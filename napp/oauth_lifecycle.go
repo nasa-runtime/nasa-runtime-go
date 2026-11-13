@@ -37,6 +37,10 @@ func (o *oauthComponent) stop() {
 	}
 	cancel := o.metadataCancel
 	o.mu.Unlock()
+	if verifier := o.verifier.Load(); verifier != nil {
+		// 先撤原验证域的交付资格，静态结果也不能在资源或HTTP日志停顿后重新进入业务。
+		verifier.StopAdmission()
+	}
 	if refresher := o.refresher.Load(); refresher != nil {
 		refresher.StopAdmission()
 	}

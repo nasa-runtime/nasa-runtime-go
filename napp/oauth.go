@@ -40,6 +40,7 @@ type OAuthOptions struct {
 	Dependencies []string
 	Refresh      oauth.KeyRefresherOptions
 	MetadataURI  string
+	Keys         *oauth.KeySet
 	Policy       oauth.TokenPolicy
 	Readiness    ReadinessContributor
 }
@@ -67,7 +68,7 @@ type applicationOAuthTokens struct {
 
 // DefaultOAuthOptions 业务作用：提供显式远程OAuth组件名称、串行刷新预算与唯一算法声明。
 // 参数说明: 无。
-// 返回：auth组件及默认刷新，issuer、audience与Source.URI或MetadataURI仍须填写；不创建来源或就绪目录。
+// 返回：auth组件及默认刷新，issuer、audience与三种来源之一仍须填写；不创建来源或就绪目录。
 func DefaultOAuthOptions() OAuthOptions {
 	return OAuthOptions{
 		Name:    "auth",
@@ -78,8 +79,8 @@ func DefaultOAuthOptions() OAuthOptions {
 
 // NewOAuthComponent 业务作用：冻结远程取钥与访问策略，形成只绑定一个原应用的验证、监督与排干责任。
 // 参数说明：
-// - options：组件名、有限直接依赖、唯一固定来源及策略；MetadataURI与Source.URI互斥，可选Readiness须属于同一原应用。
-// 返回：Prepare首拉成功后发布OAuthTokens最小资源；构造无网络或任务，不隐式启用HTTP或YAML。
+// - options：组件名、有限依赖、唯一来源及策略；Keys、MetadataURI与Source.URI三选一，可选Readiness须属于同一原应用。
+// 返回：Prepare完整准备后发布OAuthTokens最小资源；静态来源不联网，构造无任务、不隐式启用HTTP或YAML。
 func NewOAuthComponent(options OAuthOptions) (component Component, err error) {
 	defer func() {
 		if err != nil {
@@ -91,14 +92,29 @@ func NewOAuthComponent(options OAuthOptions) (component Component, err error) {
 		}
 	}()
 	refresh := options.Refresh
+	sources := 0
+	if options.Keys != nil {
+		sources++
+	}
+	if refresh.Source.URI != "" {
+		sources++
+	}
 	if options.MetadataURI != "" {
-		// 发现与取钥共用同一网络权限及限额；声明两个来源会产生信任歧义，必须在任何IO前拒绝。
-		if refresh.Source.URI != "" {
-			return Component{}, ErrOAuthComponent
-		}
+		sources++
+		// 发现与取钥共用同一网络权限及限额，当前预检的真实地址是固定发现入口。
 		refresh.Source.URI = options.MetadataURI
 	}
-	if !validResourceName(options.Name) || len(options.Dependencies) > 1024 || oauth.ValidateTokenPolicy(options.Policy) != nil || oauth.ValidateKeyRefresherOptions(refresh) != nil {
+	// 来源必须唯一；不能用另一合法来源掩盖并存材料或无法确认的实际验签权威。
+	if sources != 1 || !validResourceName(options.Name) || len(options.Dependencies) > 1024 || oauth.ValidateTokenPolicy(options.Policy) != nil {
+		return Component{}, ErrOAuthComponent
+	}
+	if options.Keys != nil {
+		keys := *options.Keys
+		if _, err := oauth.NewVerifier(&keys, options.Policy); err != nil {
+			return Component{}, ErrOAuthComponent
+		}
+		options.Keys = &keys
+	} else if oauth.ValidateKeyRefresherOptions(refresh) != nil {
 		return Component{}, ErrOAuthComponent
 	}
 	dependencies := make([]string, len(options.Dependencies))
@@ -173,6 +189,9 @@ func (o *oauthComponent) prepare(ctx context.Context, scope *Scope) error {
 		defer func() {
 			_ = recover()
 			if !normal {
+				if verifier := o.verifier.Load(); verifier != nil {
+					verifier.StopAdmission()
+				}
 				if refresher := o.refresher.Load(); refresher != nil {
 					refresher.StopAdmission()
 				}
@@ -207,6 +226,9 @@ func (o *oauthComponent) prepareResources(ctx context.Context, scope *Scope, dir
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if o.options.Keys != nil {
+		return o.prepareStatic(ctx, scope, directory, resource, gate)
 	}
 	refresh := o.options.Refresh
 	if o.options.MetadataURI != "" {
@@ -253,7 +275,10 @@ func (o *oauthComponent) prepareResources(ctx context.Context, scope *Scope, dir
 	if err != nil {
 		return ErrOAuthComponent
 	}
-	o.verifier.Store(verifier)
+	verifier, err = o.installVerifier(verifier)
+	if err != nil {
+		return err
+	}
 	view, _ := refresher.Snapshot()
 	// 首拉后仍须复验原owner资格，关键任务已撤权时不能再发布就绪证据或半份验证资源。
 	if !view.Running || !view.Freshness.Fresh {

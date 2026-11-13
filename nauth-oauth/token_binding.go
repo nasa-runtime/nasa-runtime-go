@@ -12,6 +12,7 @@ var ErrTokenRequestBinding = errors.New("oauth: verified token request binding r
 
 type tokenRequestBinding struct {
 	admission  *atomic.Bool
+	stopSignal <-chan struct{}
 	digest     [sha256.Size]byte
 	checkedAt  time.Time
 	leeway     uint64
@@ -29,11 +30,12 @@ type tokenRequestBinding struct {
 // 返回：不可变交付证据；只有摘要、原时间与轻量有期引用，不提供来源修改或网络权。
 func newTokenRequestBinding(token string, checkedAt time.Time, verifier *verifierState, evidence *freshKeyFrame) *tokenRequestBinding {
 	binding := &tokenRequestBinding{
-		admission: verifier.admission,
-		digest:    sha256.Sum256([]byte(token)),
-		checkedAt: checkedAt,
-		leeway:    verifier.leeway,
-		fresh:     verifier.fresh,
+		admission:  verifier.admission,
+		stopSignal: verifier.stopSignal,
+		digest:     sha256.Sum256([]byte(token)),
+		checkedAt:  checkedAt,
+		leeway:     verifier.leeway,
+		fresh:      verifier.fresh,
 	}
 	if evidence != nil {
 		binding.observedAt, binding.expiresAt = evidence.observedAt, evidence.expiresAt
@@ -81,7 +83,7 @@ func (b *tokenRequestBinding) matches(token string, verifiedAt time.Time) error 
 // 返回：固定绑定、时间或有期错误，不执行密码学、网络或外部回调。
 func (b *tokenRequestBinding) checkDelivery(verifiedAt time.Time, claims TokenTimes, now time.Time) error {
 	// 只保留轻量停止域，不保留旧公钥帧；宿主停止后，已经完成验签的旧事实也不能穿过后续日志交付。
-	if b.admission == nil || b.admission.Load() {
+	if b.admission == nil || verificationAdmissionStopped(b.admission, b.stopSignal) {
 		return ErrVerifierStopped
 	}
 	if now.Before(verifiedAt) {

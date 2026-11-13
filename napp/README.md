@@ -8,15 +8,15 @@
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
-`NewOAuthComponent`将固定远程公钥来源、一次性metadata发现、有期验签和实际刷新责任接入原应用。最小验证资源自行检查共享Gate，
+`NewOAuthComponent`将固定静态公钥、远程来源、一次性metadata发现、有期验签和实际刷新责任接入原应用。最小验证资源自行检查共享Gate，
 公钥过期还在真实验签处拒绝，不用readiness观察代替访问资格；来源和监督任务真实退出后才释放依赖。
 `NewAuthorizationComponent`可显式借用该最小资源完成Bearer认证，原验证、资源日志及HTTP责任结束前保留依赖。
 
-## 受管远程OAuth验证
+## 受管OAuth验证
 
 DefaultOAuthOptions提供auth名称、唯一RS256算法及[nauth-oauth](../nauth-oauth/README.md)默认串行刷新预算。
 NewOAuthComponent(options)完整预检并冻结Name、最多1024项唯一直接依赖、Refresh固定来源和Policy的发行方、受众及算法。
-ExpectedIssuer、ExpectedAudience以及Refresh.Source.URI或MetadataURI须明确填写，两个来源地址互斥。
+ExpectedIssuer、ExpectedAudience以及Keys、Refresh.Source.URI、MetadataURI三种来源之一须明确填写，来源互斥。
 声明复制host及算法列表、显式CA池目录，不联网或启动任务；
 证书对象和约束函数仍须由宿主保持不变。一个组件描述只能由一个Application取得准备资格，同名新应用不能重用旧责任。
 
@@ -32,7 +32,13 @@ if err != nil {
 }
 ```
 
-Prepare固定原应用权威，先接管独占KeyRefresher，再使用启动预算取得完整首份公钥和原单调证据。
+Keys接收宿主已确认来源且通过oauth.NewKeySet校验的固定集合；构造固定其原私有状态，公开句柄重赋不会换钥。
+此路径在Prepare建立独立原验证停止域，不使用Refresh的网络及轮询预算，不创建HTTP来源、定时器或监督循环，
+也不伪造远程取得证据。返回事实的KeyGeneration为静态校验器的0；换钥需要新的应用实例。
+原验证域绑定同一Application.Stopping通知；共享停止一经发布，关闭日志或组件回调停顿都不能延迟交付撤权。
+应用先停止原验证域再排干，资源及HTTP日志尚未退出时保留依赖，迟到的静态结果同样失去交付资格。
+
+远程Prepare固定原应用权威，先接管独占KeyRefresher，再使用启动预算取得完整首份公钥和原单调证据。
 原访问策略及可选就绪证据通过后才发布OAuthTokensResource，精确资源类型为OAuthTokens；不暴露具体oauth.Verifier、
 刷新器、可变注册表、HTTP客户端或关闭权。部分准备、目录及日志失败仍有唯一停止和排干责任。
 准备期间的外部观测panic或Goexit收敛为固定失败，不遗失应用启动完成与已取得来源的回收责任。
@@ -46,6 +52,7 @@ now只控制token业务时间，真实有期公钥仍在验证前后检查原单
 Readiness可显式传入预声明ReadinessContributor，其Component必须等于options.Name，注册表须在Start前AttachReadiness到原应用。
 零值不装配动态健康项；未绑定、其它组件或其它应用的贡献者在取钥前拒绝。建议阈值为1、StaleAfter为0，
 使用公钥自身绝对期限；较大恢复阈值需要后续不同成功轮次，较短StaleAfter只会进一步收紧就绪。
+静态来源只在完整准备时Observe一次普通Ready，不设置远程租约或心跳；适合RecoveryThreshold为1、StaleAfter为0的声明。
 初始及后续不同公钥代次只发布原ExpiresAt，不因失败、轮询或日志延后重算。内部监督以原刷新间隔与一秒中的较短间隔读取，
 不另发HTTP请求；就绪更新可能落后新公钥，读取端仍独立拒绝已到期证据。
 Application.IsReady/Admit合并该目录，普通Gate仅检查生命周期；受管token验证始终额外复验原公钥资格，

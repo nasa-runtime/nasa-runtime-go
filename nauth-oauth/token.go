@@ -57,6 +57,7 @@ type Verifier struct {
 
 type verifierState struct {
 	admission  *atomic.Bool
+	stopSignal <-chan struct{}
 	keys       *keySetState
 	registry   *keyRegistryState
 	fresh      *freshKeyRegistryState

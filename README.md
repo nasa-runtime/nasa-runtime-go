@@ -93,7 +93,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 - naws-proto的FixedPlan支持非空primitive的FastFixed布局，含引用字段的内置消息仍拒绝该模式；长连接单帧限制不是进程总内存预算。
 - 普通 Redis 锁的本地编号不是远端数据源认可的 fence；消费去重仍需业务持久身份。
 - 图片和对象处理需要宿主限制输入、像素、路径、并发和暂存资源。
-- 密码兼容入口不能当作现代认证加密；Go 不提供 Rust NC1/NC2 令牌合同。见 [ncrypto](ncrypto/README.md)。
+- 密码兼容入口不能当作现代认证加密；NC1/NC2 目前仅有结构、成本与 AAD 预检，不提供相应加解密。见 [ncrypto](ncrypto/README.md)。
 
 ## 开源文档
 

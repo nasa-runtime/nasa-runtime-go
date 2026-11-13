@@ -2,7 +2,7 @@
 // AES key 直接使用字符串原始字节；随机密钥生成器的 Base64 输出需显式解码。
 // AES-GCM 密文使用 nonce、密文和认证 tag 的 Base64 表示，当前入口不接收 AAD。
 // 兼容 ECB、CBC 和 RSA 私钥运算不提供通用的现代认证加密合同，密钥与身份边界由宿主管理。
-// 本包没有 NC1/NC2 令牌或统一秘密轮换入口；跨语言调用需固定实际编码和参数。
+// ParseModernToken 提供有界NC1/NC2结构与AAD预检，不执行口令认证或解密；密钥轮换由宿主负责。
 package ncrypto
 
 import "fmt"
@@ -25,6 +25,9 @@ type CryptoError struct {
 	Msg  string
 }
 
+// Error 业务作用：展示既有密码学错误的类别与保存的原因，调用方须避免传入秘密正文。
+// 参数说明: 无。
+// 返回：带类别前缀的原因文本，不主动脱敏或记录日志。
 func (e *CryptoError) Error() string {
 	switch e.Kind {
 	case KindEncrypt:
@@ -38,15 +41,40 @@ func (e *CryptoError) Error() string {
 	}
 }
 
-// 三个内部构造器,对应 Rust 的 CryptoError::encrypt/decrypt/config。
+// errEncrypt 业务作用：为既有加密或编码入口封装阶段错误。
+// 参数说明：
+// - format：不含秘密的原因模板。
+// - a：用于模板的诊断参数，由调用方负责脱敏。
+// 返回：保留格式化原因的加密错误，不执行日志IO。
 func errEncrypt(format string, a ...any) *CryptoError {
-	return &CryptoError{Kind: KindEncrypt, Msg: fmt.Sprintf(format, a...)}
+	return &CryptoError{
+		Kind: KindEncrypt,
+		Msg:  fmt.Sprintf(format, a...),
+	}
 }
+
+// errDecrypt 业务作用：为既有解码、认证或解密入口封装阶段错误。
+// 参数说明：
+// - format：不含秘密的原因模板。
+// - a：用于模板的诊断参数，由调用方负责脱敏。
+// 返回：保留格式化原因的解密错误，不改变密码学状态。
 func errDecrypt(format string, a ...any) *CryptoError {
-	return &CryptoError{Kind: KindDecrypt, Msg: fmt.Sprintf(format, a...)}
+	return &CryptoError{
+		Kind: KindDecrypt,
+		Msg:  fmt.Sprintf(format, a...),
+	}
 }
+
+// errConfig 业务作用：在既有密码学入口拒绝不满足算法约束的配置。
+// 参数说明：
+// - format：不含秘密的约束说明模板。
+// - a：用于模板的诊断参数，由调用方负责脱敏。
+// 返回：保留格式化原因的配置错误，不尝试算法降级。
 func errConfig(format string, a ...any) *CryptoError {
-	return &CryptoError{Kind: KindConfig, Msg: fmt.Sprintf(format, a...)}
+	return &CryptoError{
+		Kind: KindConfig,
+		Msg:  fmt.Sprintf(format, a...),
+	}
 }
 
 // AesMode 选择 AES 加密模式(对照 Rust AesMode / Java transformation 的 ECB/CBC 选择)。

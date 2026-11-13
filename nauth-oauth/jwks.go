@@ -40,6 +40,18 @@ type keySetState struct {
 // - body：宿主已确认可信来源的原JWKS正文，调用期间不得修改；结构受检不证明来源身份。
 // 返回：独立不可变集合；字节、JSON、数量、重复kid或任一不可用密钥失败均拒绝整份，不跳过错误项。
 func NewKeySet(body []byte) (*KeySet, error) {
+	return newKeySet(body, MaxKeys)
+}
+
+// newKeySet 业务作用：让固定远程来源进一步收紧密钥数量，在构造任何RSA候选前拒绝完整输入超额。
+// 参数说明：
+// - body：已经取得且调用期间不修改的完整JWKS正文。
+// - limit：当前来源允许的密钥数，必须在1至MaxKeys之间。
+// 返回：完整受检集合；来源预算无效或任意材料失败不返回部分集合。
+func newKeySet(body []byte, limit int) (*KeySet, error) {
+	if limit <= 0 || limit > MaxKeys {
+		return nil, ErrKeySetInvalid
+	}
 	root, err := decodeObject(body, MaxJWKSBytes)
 	if err != nil {
 		return nil, err
@@ -48,7 +60,7 @@ func NewKeySet(body []byte) (*KeySet, error) {
 	if !ok || len(entries) == 0 {
 		return nil, ErrKeySetInvalid
 	}
-	if len(entries) > MaxKeys {
+	if len(entries) > limit {
 		return nil, ErrCapacity
 	}
 	state := &keySetState{

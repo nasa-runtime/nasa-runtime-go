@@ -3,6 +3,7 @@
 `nasa/nauth-oauth`以包名oauth提供有界、不可变的RSA签名公钥集合与RS256访问token校验。
 宿主先确认JWKS来源，通过NewKeySet完整校验，再由NewVerifier固定同一份公钥和访问策略。
 需要轮换时由NewKeyRegistry原子发布完整材料，NewRegistryVerifier固定策略并跟随原域的成功发布。
+需要网络取得材料时，由NewRemoteKeySource拥有固定来源的原生HTTP连接与有界实际调用。
 只有原JWT签名、token类型、issuer、audience及时间策略全部通过，才交付可供授权层使用的Principal。
 
 ## 公钥集合合同
@@ -71,9 +72,60 @@ VerifiedToken.Principal、Times与Provenance显式交付原主体、整数时间
 返回句柄重赋或数组修改不会改写原已验证事实。零值token不能取得可信Principal，普通JSON不能构造其私有信任状态。
 结果不保留原token、签名或未知claims，不提供未验签claims入口；时间快照不重新核对当前时刻，也不授予跨请求持续权限。
 
+## 固定远程JWKS来源
+
+```go
+options := oauth.DefaultRemoteKeySourceOptions()
+options.URI = "https://issuer.example/keys"
+options.AllowedHosts = []string{"issuer.example"}
+source, err := oauth.NewRemoteKeySource(options)
+if err != nil {
+    return err
+}
+defer source.Close(shutdownCtx)
+fetched, err := source.Fetch(ctx)
+if err != nil {
+    return err
+}
+keys, err := fetched.KeySet()
+```
+
+例中的shutdownCtx由宿主提供独立关闭预算，所有退出分支均须承担Close责任并观察关闭错误；不能复用已取消的请求预算声称排干。
+构造只冻结配置，不访问网络。URI最多4096个UTF8字节，须为有host的绝对HTTPS URL，无userinfo或fragment；
+HTTP仅允许精确localhost、127.0.0.1和::1，并在实际连接前复验解析结果为loopback IP。
+host使用ASCII DNS标签或规范IP，不隐式执行IDNA，不接受尾点、zone、通配或host内端口。
+AllowedHosts为空时仅使用原固定URL；非空时须精确包含其规范host，最多128项且去重前计费，DNS大小写统一为小写。
+URL允许查询参数，但拒绝空端口、零端口、超范围端口和不完整URL，不跟随HTTP重定向。
+HTTPS执行标准证书及原host验证，最低TLS1.2；不承诺DNS/IP固定、阻止私网HTTPS或校验远端身份之外的业务资格。
+
+DefaultRemoteKeySourceOptions提供3秒、1MiB、128项公钥、1个实际并发；调用方只能收紧正文、公钥和超时上限。
+Timeout须为正且最多365天，MaxResponseBytes为1至1MiB，MaxKeys为1至128，MaxInFlight为1至16。
+没有排队或重试。每次只发一次无Authorization和Cookie的GET，拒绝非2xx、超额响应头、非identity内容编码、
+声明长度或实际正文超额；完整材料继续通过严格JSON与RSA公钥集合门禁。失败不交付部分集合。
+
+来源拥有私有HTTP客户端和Transport：不读取环境代理，不借用全局客户端、Cookie Jar、外部RoundTripper或调用者httptrace。
+每次请求独立使用HTTP/1连接并关闭，不复用空闲连接，不自动解压。RootCAs非nil时在构造中Clone；
+nil使用平台系统根，不承诺冻结系统信任库。证书池内的约束函数仍是宿主交付的原回调，Clone不复制其闭包可变状态。
+日志经nalog只记录固定操作、有限错误分类、owner编号与规模；不展开URL、host、正文、公钥或网络错误。
+Fetch日志保留显式任务context；context值不会进入HTTP传输，任务标识不构成来源或访问资格。
+
+FetchedKeys.KeySet交付原完整集合的独立只读句柄，ObservedAt交付完整正文读完时的原time.Now值，包含单调时间信息。
+该时刻早于解析、Close及同步日志，不因延后交付重算；它不是远端签发时刻、租约或外部fencing证据。
+Fetch不发布KeyRegistry，也不把本次成功当作持续新鲜度授权。宿主若实施新鲜度窗口，应以原取得时刻计算，
+并在实际验证或业务准入处拒绝失效证据，不能仅修改观测状态。
+
+StopAdmission只做短内存门禁，不执行IO或取消已受理调用。Wait和Close永久停止准入，并等待实际读取、
+正文及socket关闭、已进入的拨号/TLS栈、取消桥接和同步终态日志全部退出，再完成唯一关闭观测。
+Fetch使用自身与父context较早期限，父取消会通知原生调用；预算耗尽后即使取得材料也不交付。
+超时不是强制终止任意回调的机制：若TLS约束、实际Close或日志仍在执行，Fetch继续承担名额直到真实退出。
+Wait有独立观察预算，观察取消不会释放实际名额或发布Closed，可以再次等待；初始与最终关闭日志也计入该责任。
+Snapshot交付饱和计数与Pending/Closing/Closed/CloseFailed，不声称标准库全部内部goroutine已退出。
+无法证明原生连接关闭成功时永久停止新拉取，后续等待保留ErrRemoteSourceClose，不以重复Close覆盖失败。
+
 ## 失败与部署边界
 
 失败只使用固定错误类别，不保存token、alg原文、claims或密码学底层错误；多项同时失败时不保证优先级。
-这些入口均无IO、全局认证安装或关闭权。当前不提供远程JWKS拉取、metadata发现、自动刷新或YAML装配。
+公钥、注册表与token校验核心均无IO、全局认证安装或关闭权；远程来源单独拥有其HTTP资源。
+当前不提供metadata发现、自动刷新、新鲜度管理owner或YAML装配，远程来源也不自动安装认证。
 显式HTTP Bearer接线见[naweb](../naweb/README.md)，共享应用准入与排干见[napp](../napp/README.md)。
 公钥来源、信任更新和上游可信时钟仍由宿主控制；token通过不代替路由scope或对象owner授权。

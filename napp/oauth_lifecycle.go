@@ -35,9 +35,16 @@ func (o *oauthComponent) stop() {
 			close(o.idle)
 		}
 	}
+	cancel := o.metadataCancel
 	o.mu.Unlock()
 	if refresher := o.refresher.Load(); refresher != nil {
 		refresher.StopAdmission()
+	}
+	if metadata := o.metadata.Load(); metadata != nil {
+		metadata.StopAdmission()
+	}
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -69,6 +76,19 @@ func (o *oauthComponent) drain(ctx context.Context) error {
 		case <-o.idle:
 		case <-ctx.Done():
 			return ctx.Err()
+		}
+	}
+	if metadata := o.metadata.Load(); metadata != nil {
+		if err := metadata.Wait(ctx); err != nil {
+			view, _ := metadata.Snapshot()
+			// 超时不是退出证明；原生关闭未知时，发现阶段的部分准备同样必须保留全部依赖。
+			if !view.Closed || view.NativeCloseFailed {
+				return err
+			}
+			if !o.closeReported.Swap(true) {
+				application := o.application.Load()
+				application.observeFailureHistory(application.recordFailure(ErrOAuthComponentTask))
+			}
 		}
 	}
 	if refresher := o.refresher.Load(); refresher != nil {

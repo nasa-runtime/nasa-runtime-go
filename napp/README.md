@@ -8,7 +8,7 @@
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
-`NewOAuthComponent`将固定远程公钥来源、有期验签和实际刷新责任接入原应用。最小验证资源自行检查共享Gate，
+`NewOAuthComponent`将固定远程公钥来源、一次性metadata发现、有期验签和实际刷新责任接入原应用。最小验证资源自行检查共享Gate，
 公钥过期还在真实验签处拒绝，不用readiness观察代替访问资格；来源和监督任务真实退出后才释放依赖。
 `NewAuthorizationComponent`可显式借用该最小资源完成Bearer认证，原验证、资源日志及HTTP责任结束前保留依赖。
 
@@ -16,7 +16,8 @@
 
 DefaultOAuthOptions提供auth名称、唯一RS256算法及[nauth-oauth](../nauth-oauth/README.md)默认串行刷新预算。
 NewOAuthComponent(options)完整预检并冻结Name、最多1024项唯一直接依赖、Refresh固定来源和Policy的发行方、受众及算法。
-Source.URI、ExpectedIssuer、ExpectedAudience须明确填写。声明复制host及算法列表、显式CA池目录，不联网或启动任务；
+ExpectedIssuer、ExpectedAudience以及Refresh.Source.URI或MetadataURI须明确填写，两个来源地址互斥。
+声明复制host及算法列表、显式CA池目录，不联网或启动任务；
 证书对象和约束函数仍须由宿主保持不变。一个组件描述只能由一个Application取得准备资格，同名新应用不能重用旧责任。
 
 ```go
@@ -60,7 +61,15 @@ Application.IsReady/Admit合并该目录，普通Gate仅检查生命周期；受
 该错误保留在应用有界历史，资源可以完成退役，不把历史错误误当作仍有活跃连接。
 依赖仅在真实资源Handle借用与其日志结束后关闭；本组件不停止任何远端HTTP服务或宿主CA池。
 
-该入口只装配明确的JWKS URL，不读取YAML、不执行metadata来源选择、不创建HTTP监听器，也不自动将资源装入Bearer路由。
+若明确填写MetadataURI，Prepare先按原ExpectedIssuer精确验证完整metadata，再把受检jwks_uri固定为该组件唯一取钥地址。
+发现与取钥共用Refresh.Source的host白名单、TLS根、正文上限和超时；空host名单要求返回地址与metadata同host，端口可不同。
+两个原生客户端各自拥有实际连接，metadata客户端的Read、Close及终态日志完成并实际排干后才开始取钥。
+发现、发现关闭与首次取钥合计只取得一次Source.Timeout，并受更早的调用方启动期限约束；观察超时不解除尚未退出的责任。
+metadata只读取一次，运行期不会重新发现，不调用token_endpoint，不从metadata取得公钥新鲜度资格。
+定时刷新固定使用首次受检地址，原公钥期限始终从各次实际公钥完整正文的取得时刻计算；地址变化需要新的应用实例。
+元数据失败、部分准备、真实TLS未退出或关闭无法证明时不发布OAuthTokens，仍沿同一应用保留及排干依赖。
+
+该入口不读取YAML、不创建HTTP监听器，也不自动将资源装入Bearer路由。
 HTTP调用者可显式使用验证结果形成可信主体，也可在NewAuthorizationComponent中声明OAuth资源接线；路由凭据要求仍由宿主策略决定。
 
 ## 受管静态HTTP授权

@@ -39,6 +39,7 @@ type OAuthOptions struct {
 	Name         string
 	Dependencies []string
 	Refresh      oauth.KeyRefresherOptions
+	MetadataURI  string
 	Policy       oauth.TokenPolicy
 	Readiness    ReadinessContributor
 }
@@ -48,6 +49,7 @@ type oauthComponent struct {
 	prepared       atomic.Bool
 	application    atomic.Pointer[Application]
 	refresher      atomic.Pointer[oauth.KeyRefresher]
+	metadata       atomic.Pointer[oauth.MetadataClient]
 	verifier       atomic.Pointer[oauth.Verifier]
 	monitorStarted atomic.Bool
 	closeReported  atomic.Bool
@@ -55,6 +57,7 @@ type oauthComponent struct {
 	mu             sync.Mutex
 	active         int
 	stopped        bool
+	metadataCancel context.CancelFunc
 	idle           chan struct{}
 }
 
@@ -64,7 +67,7 @@ type applicationOAuthTokens struct {
 
 // DefaultOAuthOptions 业务作用：提供显式远程OAuth组件名称、串行刷新预算与唯一算法声明。
 // 参数说明: 无。
-// 返回：auth组件及默认刷新，issuer、audience和Source.URI仍须填写；不创建来源或就绪目录。
+// 返回：auth组件及默认刷新，issuer、audience与Source.URI或MetadataURI仍须填写；不创建来源或就绪目录。
 func DefaultOAuthOptions() OAuthOptions {
 	return OAuthOptions{
 		Name:    "auth",
@@ -75,8 +78,8 @@ func DefaultOAuthOptions() OAuthOptions {
 
 // NewOAuthComponent 业务作用：冻结远程取钥与访问策略，形成只绑定一个原应用的验证、监督与排干责任。
 // 参数说明：
-// - options：组件名、有限直接依赖、固定来源及策略；可选Readiness须为预声明且属于同一原应用的贡献者。
-// 返回：Prepare首拉成功后发布OAuthTokens最小资源；构造无网络或任务，不隐式启用HTTP、metadata或YAML。
+// - options：组件名、有限直接依赖、唯一固定来源及策略；MetadataURI与Source.URI互斥，可选Readiness须属于同一原应用。
+// 返回：Prepare首拉成功后发布OAuthTokens最小资源；构造无网络或任务，不隐式启用HTTP或YAML。
 func NewOAuthComponent(options OAuthOptions) (component Component, err error) {
 	defer func() {
 		if err != nil {
@@ -87,7 +90,15 @@ func NewOAuthComponent(options OAuthOptions) (component Component, err error) {
 			applicationLogger.Info("OAuth component declaration accepted", "operation", "oauth_component_plan_recovered", "suppressed", event.Suppressed, "event_sequence", event.Sequence)
 		}
 	}()
-	if !validResourceName(options.Name) || len(options.Dependencies) > 1024 || oauth.ValidateTokenPolicy(options.Policy) != nil || oauth.ValidateKeyRefresherOptions(options.Refresh) != nil {
+	refresh := options.Refresh
+	if options.MetadataURI != "" {
+		// 发现与取钥共用同一网络权限及限额；声明两个来源会产生信任歧义，必须在任何IO前拒绝。
+		if refresh.Source.URI != "" {
+			return Component{}, ErrOAuthComponent
+		}
+		refresh.Source.URI = options.MetadataURI
+	}
+	if !validResourceName(options.Name) || len(options.Dependencies) > 1024 || oauth.ValidateTokenPolicy(options.Policy) != nil || oauth.ValidateKeyRefresherOptions(refresh) != nil {
 		return Component{}, ErrOAuthComponent
 	}
 	dependencies := make([]string, len(options.Dependencies))
@@ -108,6 +119,7 @@ func NewOAuthComponent(options OAuthOptions) (component Component, err error) {
 	options.Policy.ExpectedAudience = strings.Clone(options.Policy.ExpectedAudience)
 	options.Policy.AllowedAlgorithms = append([]string{}, options.Policy.AllowedAlgorithms...)
 	options.Refresh.Source.URI = strings.Clone(options.Refresh.Source.URI)
+	options.MetadataURI = strings.Clone(options.MetadataURI)
 	hosts := make([]string, len(options.Refresh.Source.AllowedHosts))
 	for index, host := range options.Refresh.Source.AllowedHosts {
 		hosts[index] = strings.Clone(host)
@@ -164,6 +176,9 @@ func (o *oauthComponent) prepare(ctx context.Context, scope *Scope) error {
 				if refresher := o.refresher.Load(); refresher != nil {
 					refresher.StopAdmission()
 				}
+				if metadata := o.metadata.Load(); metadata != nil {
+					metadata.StopAdmission()
+				}
 				result = ErrOAuthComponent
 			}
 		}()
@@ -193,12 +208,44 @@ func (o *oauthComponent) prepareResources(ctx context.Context, scope *Scope, dir
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	refresher, err := oauth.NewKeyRefresher(o.options.Refresh)
+	refresh := o.options.Refresh
+	if o.options.MetadataURI != "" {
+		// 单次发现、实际关闭与首份公钥共用一个启动额度，不能逐阶段重新取得完整超时。
+		budget, cancel := context.WithTimeout(ctx, refresh.Source.Timeout)
+		defer cancel()
+		o.mu.Lock()
+		if o.stopped {
+			o.mu.Unlock()
+			return ErrOAuthComponent
+		}
+		o.metadataCancel = cancel
+		o.mu.Unlock()
+		defer func() {
+			o.mu.Lock()
+			o.metadataCancel = nil
+			o.mu.Unlock()
+		}()
+		ctx = budget
+		uri, err := o.discoverKeys(ctx)
+		if err != nil {
+			return err
+		}
+		refresh.Source.URI = uri
+	}
+	refresher, err := oauth.NewKeyRefresher(refresh)
 	if err != nil {
 		return ErrOAuthComponent
 	}
 	// 首拉、外部TLS约束和同步观测可能失败；先保存实际owner，后续任何拒绝仍有唯一回收责任。
+	o.mu.Lock()
 	o.refresher.Store(refresher)
+	stopped := o.stopped
+	o.mu.Unlock()
+	if stopped {
+		// owner交接与停止同锁复验，先停止原信任再尝试首拉，避免停止窗口留下未登记来源。
+		refresher.StopAdmission()
+		return ErrOAuthComponent
+	}
 	if err := refresher.Start(ctx); err != nil {
 		return ErrOAuthComponent
 	}

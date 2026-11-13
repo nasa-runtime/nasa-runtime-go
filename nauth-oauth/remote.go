@@ -93,6 +93,7 @@ type FetchedKeys struct {
 
 type fetchedKeysState struct {
 	keys       *keySetState
+	source     *remoteKeySourceState
 	observedAt time.Time
 }
 
@@ -236,6 +237,7 @@ func (s *RemoteKeySource) Fetch(ctx context.Context) (result *FetchedKeys, err e
 		}
 		result = &FetchedKeys{state: &fetchedKeysState{
 			keys:       keys.state,
+			source:     state,
 			observedAt: received,
 		}}
 		return len(keys.state.keys), nil

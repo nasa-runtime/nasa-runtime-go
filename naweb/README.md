@@ -35,6 +35,8 @@ Registry 的零值可用，使用后不可复制；Add、Routes 和 Snapshot 可
 
 NewBearerAuthenticator(verifier)固定[nasa/nauth-oauth](../nauth-oauth/README.md)原静态或动态RS256校验器，
 nil、零值或当前来源失效拒绝装配。认证器不取得公钥轮换、网络刷新或关闭权；动态校验器仍只读取原登记域的一份当前完整帧。
+来自FreshKeyRegistry.Verifier的校验器会在实际验签前后核对原取得证据期限与停止状态；其失效沿固定401认证拒绝处理，
+不进入业务，也不自动刷新。认证头缺席仍沿上游可信主体合同，不表示该请求经过有期公钥验证。
 
 AuthorizationConfig.Bearer配置该认证器后，只在chi已经匹配的真实路由中执行：先认证，再读取授权帧并核对scope，随后才进入媒体与业务。
 未知路径和方法仍保留404/405。Bearer为nil时沿已有受信Principal context接线，不隐式启用JWT。

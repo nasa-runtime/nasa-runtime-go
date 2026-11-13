@@ -5,6 +5,7 @@
 需要轮换时由NewKeyRegistry原子发布完整材料，NewRegistryVerifier固定策略并跟随原域的成功发布。
 需要网络取得材料时，由NewRemoteKeySource拥有固定来源的原生HTTP连接与有界实际调用。
 显式NewMetadataClient发现最小发行方投影，仅在原issuer与host合同通过后交付JWKS地址。
+需要公钥证据期限时，用NewFreshKeyRegistry绑定原生响应的来源与原取得时刻，在实际验签前后执行门禁。
 只有原JWT签名、token类型、issuer、audience及时间策略全部通过，才交付可供授权层使用的Principal。
 
 ## 公钥集合合同
@@ -46,12 +47,42 @@ Snapshot一次固定当前完整帧。KeySnapshot.Generation只读原代次，Ke
 宿主应让后续请求使用原登记域的动态校验器，并控制旧静态计划的使用；代次不代替下游业务授权或跨请求持续资格。
 本登记域只有进程内发布，没有持久化、共识、后台刷新、关闭权或外部fencing。
 
+## 有期公钥信任
+
+NewFreshKeyRegistry(initial, maxAge)接收原RemoteKeySource.Fetch交付的完整FetchedKeys，固定其原私有来源，初始代次1。
+maxAge须为正且最多365天，严格从完整正文原取得时刻计算，构造、解析、Close、日志和交付延迟都不会续长期限。
+缺失、未来或已过期证据拒绝；普通KeySet、外部time.Time或JSON不能构造取钥证据。
+此登记域不拥有原HTTP来源，不创建定时器、刷新循环、日志或IO，也不取得其关闭权。
+
+Rotate(candidate)只接受同一原来源更晚且仍新鲜的完整FetchedKeys。即使URL相同，新RemoteKeySource的响应也不能替换原来源；
+同一响应重放或逆序交付拒绝。成功将公钥、递增代次、原取得时刻和期限作为一个不可变帧发布，
+即使公钥内容相同，也必须有新的实际响应证据。无效、异源、陈旧、重放、停止或代次耗尽保留原帧，
+失败不会清空last-good、刷新时间或消耗代次；已经陈旧的域可由原来源新的有效证据恢复。
+
+registry.Verifier(policy)固定该有期域和原token策略，每次VerifyAccessToken在入口取得一份当前完整帧，
+使用其原公钥与代次，签名及claims通过后、交付主体之前再次核对原帧期限和当前停止门禁。
+新鲜度使用组件真实单调time.Now，期限相等已失效；传给VerifyAccessToken的now只控制token业务时间，不能延长公钥资格。
+期间的新轮换不能用新取得时刻为旧材料验签续期，也不能改写该结果的Provenance.KeyGeneration。
+失效时不回退构造时旧钥，不按未知kid请求网络；Validate也会拒绝当前陈旧或已停止的有期域。
+
+StopAdmission以纯内存操作永久停止该域的新验证和轮换，不推进代次、不自动关闭原HTTP来源。
+外层owner应先停止此信任门禁，再停止来源准入并承担其Wait排干。已进入的验证在主体交付前复验停止，
+已交付VerifiedToken仍是先前时刻的事实，业务副作用须继续遵守自己的准入或权威规则。
+Snapshot只返回同帧SourceOwnerID、Generation、ObservedAt、ExpiresAt、Fresh和Stopped；Fresh同时要求证据未过期且未停止。
+快照是观察，不是未来准入授权，不交付静态公钥或可变来源句柄；默认fmt、JSON及slog保持域状态私有。
+
+通过FetchedKeys.KeySet另行创建的静态校验器，以及普通KeyRegistry的旧视图，仍遵循其原合同，
+不会被此有期域停止或到期撤回。需要该门禁的真实请求必须使用registry.Verifier生成的原校验器，
+不能只将陈旧状态写入readiness，也不能把独立静态计划当作受管理的验证路径。
+ErrFreshKeysStale、ErrFreshKeysStopped、ErrKeySourceMismatch和ErrKeyReceiptNotNewer分别表示期限、停止、异源和非更新证据拒绝。
+
 ## 访问token校验
 
 NewVerifier(keys, policy)固定原KeySet私有状态以及TokenPolicy的ExpectedIssuer、ExpectedAudience、AllowedAlgorithms和LeewaySeconds。
 issuer须非空白且最多2048个UTF8字节，audience须非空白且最多1024个UTF8字节；均按原文匹配，不trim或归一化。
 AllowedAlgorithms必须精确为单项RS256，不接受空白名单、重复项或声明其它能力。零秒容差为严格窗口，时间加法饱和而不回绕。
-宿主按真实时钟误差选择固定容差，校验不读取全局时间或执行时钟回调。
+宿主按真实时钟误差选择固定容差，静态与普通登记域校验使用显式业务now，不执行时钟回调。
+有期信任域额外以自身真实单调时钟核对公钥证据，该期限不使用token容差。
 
 VerifyAccessToken(token, now)只接受完整三段无填充Base64url JWT。总文本最多96KiB，解码后header最多4096字节、
 claims最多64KiB、签名最多512字节；段分配前先限额，全部JSON字段继续遵守节点、深度、编码和重复名称门禁。
@@ -156,6 +187,6 @@ Snapshot使用RemoteKeySourceSnapshot作为共有网络账目类型；它不是�
 
 失败只使用固定错误类别，不保存token、alg原文、claims或密码学底层错误；多项同时失败时不保证优先级。
 公钥、注册表与token校验核心均无IO、全局认证安装或关闭权；远程来源和发现客户端各自拥有其HTTP资源。
-当前不提供自动刷新、新鲜度管理owner或YAML装配，远程来源和发现客户端也不自动安装认证。
+当前不提供周期刷新与应用生命周期owner或YAML装配，远程来源和发现客户端也不自动安装认证。
 显式HTTP Bearer接线见[naweb](../naweb/README.md)，共享应用准入与排干见[napp](../napp/README.md)。
 公钥来源、信任更新和上游可信时钟仍由宿主控制；token通过不代替路由scope或对象owner授权。

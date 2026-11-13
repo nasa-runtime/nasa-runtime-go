@@ -57,6 +57,7 @@ type Verifier struct {
 type verifierState struct {
 	keys       *keySetState
 	registry   *keyRegistryState
+	fresh      *freshKeyRegistryState
 	generation uint64
 	issuer     string
 	audience   string
@@ -111,12 +112,16 @@ func NewVerifier(keys *KeySet, policy TokenPolicy) (*Verifier, error) {
 
 // Validate 业务作用：让装配入口确认原校验器的策略和公钥来源完整，区分配置可用性与实际令牌授权事实。
 // 参数说明: 无。
-// 返回：当前静态或原登记来源完整时nil；零值或失效来源拒绝，不验证token、不保证后续时刻仍就绪。
+// 返回：当前来源完整且有期信任域仍新鲜时nil；零值或失效拒绝，不验证token、不保证后续时刻仍就绪。
 func (v *Verifier) Validate() error {
 	if v == nil || v.state == nil {
 		return ErrPolicyInvalid
 	}
 	state := v.state
+	if state.fresh != nil {
+		_, err := state.fresh.acquire()
+		return err
+	}
 	if state.registry != nil {
 		if frame := state.registry.current.Load(); frame == nil || frame.keys == nil {
 			return ErrKeySetInvalid
@@ -141,14 +146,24 @@ func policyText(value string, limit int) bool {
 // VerifyAccessToken 业务作用：将同一原JWT的受限解析、可信kid选钥、RS256验签和完整访问策略绑定后才建立主体。
 // 参数说明：
 // - token：原始三段JWT文本，最多MaxTokenBytes，不得先解码后重编码替代签名输入。
-// - now：宿主可信当前时间，按epoch秒判断，epoch之前按零秒处理；不是token可控制的时间来源。
-// 返回：全部通过后的不可变已验证token；任何结构、签名、能力、身份或时间失败不交付主体。
+// - now：宿主可信token业务时钟，按epoch秒判断；不能替代有期信任域自身的真实单调新鲜度时钟。
+// 返回：全部通过后的不可变已验证token；结构、签名、策略或有期证据失效均不交付主体，不执行取钥。
 func (v *Verifier) VerifyAccessToken(token string, now time.Time) (*VerifiedToken, error) {
 	if v == nil || v.state == nil {
 		return nil, ErrPolicyInvalid
 	}
 	state := v.state
-	if state.registry != nil {
+	var evidence *freshKeyFrame
+	if state.fresh != nil {
+		frame, err := state.fresh.acquire()
+		if err != nil {
+			return nil, err
+		}
+		evidence = frame
+		original := *state
+		original.keys, original.generation = frame.keys, frame.generation
+		state = &original
+	} else if state.registry != nil {
 		// 每次验证只固定一个当前帧，随后的轮换不能更换本次验签的key或代次归属。
 		frame := state.registry.current.Load()
 		if frame == nil {
@@ -219,7 +234,17 @@ func (v *Verifier) VerifyAccessToken(token string, now time.Time) (*VerifiedToke
 	if !strings.EqualFold(typ, "at+jwt") {
 		return nil, ErrNotAccessToken
 	}
-	return state.validateClaims(claims, kid, now)
+	verified, err := state.validateClaims(claims, kid, now)
+	if err != nil {
+		return nil, err
+	}
+	if state.fresh != nil {
+		// 实际计算不能越过原期限或不可逆停止后继续交付主体，不以新帧时间为旧验签续期。
+		if err := state.fresh.recheck(evidence); err != nil {
+			return nil, err
+		}
+	}
+	return verified, nil
 }
 
 // tokenSegment 业务作用：在解码分配前限制每段协议容量，并拒绝标准库宽容接受的换行或非规范编码。

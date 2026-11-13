@@ -12,15 +12,17 @@ func (s *RemoteKeySource) Snapshot() (RemoteKeySourceSnapshot, error) {
 	state := s.state
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	nativeFailed := state.nativeCloseFailed.Load()
 	return RemoteKeySourceSnapshot{
-		OwnerID:     state.id,
-		Pending:     state.pending,
-		Started:     state.started,
-		Completed:   state.completed,
-		Failed:      state.failed,
-		Closing:     state.closing,
-		Closed:      state.closed,
-		CloseFailed: state.closeErr != nil || state.nativeCloseFailed.Load(),
+		OwnerID:           state.id,
+		Pending:           state.pending,
+		Started:           state.started,
+		Completed:         state.completed,
+		Failed:            state.failed,
+		Closing:           state.closing,
+		Closed:            state.closed,
+		CloseFailed:       state.closeErr != nil || nativeFailed,
+		NativeCloseFailed: nativeFailed,
 	}, nil
 }
 

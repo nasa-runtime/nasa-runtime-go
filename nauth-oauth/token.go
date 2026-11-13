@@ -99,8 +99,11 @@ type TokenProvenance struct {
 // - policy：精确issuer/audience、必须仅为RS256的算法目录及显式秒级时钟容差。
 // 返回：不可变校验器；声明失败不交付半份策略，不调用网络、时钟回调或全局认证安装。
 func NewVerifier(keys *KeySet, policy TokenPolicy) (*Verifier, error) {
-	if keys == nil || keys.state == nil || !policyText(policy.ExpectedIssuer, MaxIssuerBytes) || !policyText(policy.ExpectedAudience, MaxAudienceBytes) || len(policy.AllowedAlgorithms) != 1 || policy.AllowedAlgorithms[0] != "RS256" {
+	if keys == nil || keys.state == nil {
 		return nil, ErrPolicyInvalid
+	}
+	if err := ValidateTokenPolicy(policy); err != nil {
+		return nil, err
 	}
 	return &Verifier{state: &verifierState{
 		keys:     keys.state,
@@ -108,6 +111,17 @@ func NewVerifier(keys *KeySet, policy TokenPolicy) (*Verifier, error) {
 		audience: strings.Clone(policy.ExpectedAudience),
 		leeway:   policy.LeewaySeconds,
 	}}, nil
+}
+
+// ValidateTokenPolicy 业务作用：让装配先确认完整访问策略，不用虚构token或公钥触发验证。
+// 参数说明：
+// - policy：原发行方、受众、单项RS256白名单与显式容差。
+// 返回：策略元数据完整时nil；不创建Principal、执行密码学、读取时钟或进行网络IO。
+func ValidateTokenPolicy(policy TokenPolicy) error {
+	if !policyText(policy.ExpectedIssuer, MaxIssuerBytes) || !policyText(policy.ExpectedAudience, MaxAudienceBytes) || len(policy.AllowedAlgorithms) != 1 || policy.AllowedAlgorithms[0] != "RS256" {
+		return ErrPolicyInvalid
+	}
+	return nil
 }
 
 // Validate 业务作用：让装配入口确认原校验器的策略和公钥来源完整，区分配置可用性与实际令牌授权事实。

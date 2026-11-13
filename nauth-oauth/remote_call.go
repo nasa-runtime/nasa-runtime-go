@@ -71,9 +71,9 @@ func (c *remoteCallState) dial(dialer *net.Dialer, network, endpoint string, sec
 		_ = recover()
 		if !completed {
 			// 宿主CA约束在传输层goroutine异常时不能逃逸为进程崩溃，也不能遗失尚未关闭的socket。
-			c.source.nativeAborted.Store(true)
 			c.source.mu.Lock()
 			c.source.closing = true
+			c.source.nativeAborted.Store(true)
 			if c.source.closeErr == nil {
 				c.source.closeErr = ErrRemoteFetchAborted
 			}
@@ -133,9 +133,9 @@ func (c *remoteConn) Close() error {
 			}
 			if c.err != nil {
 				// 无法证明实际连接关闭时先停止来源，后续成功拉取不能清空该关闭证据。
-				c.call.source.nativeCloseFailed.Store(true)
 				c.call.source.mu.Lock()
 				c.call.source.closing = true
+				c.call.source.nativeCloseFailed.Store(true)
 				c.call.source.mu.Unlock()
 			}
 			c.call.mu.Lock()

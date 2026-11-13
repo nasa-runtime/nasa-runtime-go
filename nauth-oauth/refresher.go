@@ -85,8 +85,8 @@ func NewKeyRefresher(options KeyRefresherOptions) (owner *KeyRefresher, err erro
 	defer func() {
 		observeRefresherPlan(owner != nil && err == nil)
 	}()
-	if options.RefreshInterval <= 0 || options.RefreshInterval > MaxRemoteTimeout || options.MaxAge <= options.RefreshInterval || options.MaxAge > MaxRemoteTimeout || options.Source.MaxInFlight != 1 {
-		return nil, ErrKeyRefresherInvalid
+	if err := ValidateKeyRefresherOptions(options); err != nil {
+		return nil, err
 	}
 	state := &keyRefresherState{
 		interval: options.RefreshInterval,
@@ -101,6 +101,20 @@ func NewKeyRefresher(options KeyRefresherOptions) (owner *KeyRefresher, err erro
 	state.lifetime, state.cancel = context.WithCancel(context.Background())
 	remoteLogger.Info("key refresher prepared", "operation", "key_refresher_ready", "owner_id", state.source.id)
 	return &KeyRefresher{state: state}, nil
+}
+
+// ValidateKeyRefresherOptions 业务作用：让应用装配在取得owner之前完整检查固定刷新及来源合同。
+// 参数说明：
+// - options：显式间隔、新鲜度与原固定来源，不能并发改写。
+// 返回：声明完整时nil；不创建客户端、复制CA池、执行日志或启动任务，不证明远端可用。
+func ValidateKeyRefresherOptions(options KeyRefresherOptions) error {
+	if options.RefreshInterval <= 0 || options.RefreshInterval > MaxRemoteTimeout || options.MaxAge <= options.RefreshInterval || options.MaxAge > MaxRemoteTimeout || options.Source.MaxInFlight != 1 {
+		return ErrKeyRefresherInvalid
+	}
+	if _, err := validateRemoteSourceOptions(options.Source, MaxJWKSBytes); err != nil {
+		return ErrKeyRefresherInvalid
+	}
+	return nil
 }
 
 // Start 业务作用：单次首拉完整且仍新鲜的原响应，初始化信任域后才开放校验器并启动唯一串行循环。

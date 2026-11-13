@@ -129,6 +129,7 @@ Running仅表示循环仍开放，不代表当前证据仍新鲜；实际准入�
 ## 访问token校验
 
 NewVerifier(keys, policy)固定原KeySet私有状态以及TokenPolicy的ExpectedIssuer、ExpectedAudience、AllowedAlgorithms和LeewaySeconds。
+ValidateTokenPolicy可在装配取得公钥之前纯预检该策略，不创建主体、执行密码学、读取时钟或输出日志。
 issuer须非空白且最多2048个UTF8字节，audience须非空白且最多1024个UTF8字节；均按原文匹配，不trim或归一化。
 AllowedAlgorithms必须精确为单项RS256，不接受空白名单、重复项或声明其它能力。零秒容差为严格窗口，时间加法饱和而不回绕。
 宿主按真实时钟误差选择固定容差，静态与普通登记域校验使用显式业务now，不执行时钟回调。
@@ -203,6 +204,7 @@ Fetch使用自身与父context较早期限，父取消会通知原生调用；�
 超时不是强制终止任意回调的机制：若TLS约束、实际Close或日志仍在执行，Fetch继续承担名额直到真实退出。
 Wait有独立观察预算，观察取消不会释放实际名额或发布Closed，可以再次等待；初始与最终关闭日志也计入该责任。
 Snapshot交付饱和计数与Pending/Closing/Closed/CloseFailed，不声称标准库全部内部goroutine已退出。
+NativeCloseFailed单独表示原生socket的实际Close结果未知，区别于已经退出的日志或任务异常；它与CloseFailed在同次观察中一致读取。
 无法证明原生连接关闭成功时永久停止新拉取，后续等待保留ErrRemoteSourceClose，不以重复Close覆盖失败。
 显式CA约束在私有拨号/TLS栈中panic或Goexit时，原请求以固定ErrRemoteFetchAborted失败，实际socket关闭和栈退出仍计入责任。
 该来源永久停止准入，不交付本次及仍在执行的其它调用候选，重复Wait保留原异常；不会输出原panic材料。
@@ -240,6 +242,8 @@ Snapshot使用RemoteKeySourceSnapshot作为共有网络账目类型；它不是�
 
 失败只使用固定错误类别，不保存token、alg原文、claims或密码学底层错误；多项同时失败时不保证优先级。
 公钥、注册表与token校验核心均无IO、全局认证安装或关闭权；远程来源和发现客户端各自拥有其HTTP资源。
-周期刷新须显式创建并启动KeyRefresher；当前不提供其napp资源/就绪/YAML自动装配，远程来源和发现客户端也不自动安装认证。
+周期刷新须显式创建并启动KeyRefresher，或由[napp.NewOAuthComponent](../napp/README.md)接管首拉、原应用Gate、就绪与实际排干。
+ValidateKeyRefresherOptions可纯预检完整来源及刷新合同，不创建客户端、复制CA池、执行日志或启动任务。
+当前不提供metadata到刷新来源选择、Bearer资源接线或YAML自动装配，远程来源和发现客户端也不自动安装认证。
 显式HTTP Bearer接线见[naweb](../naweb/README.md)，共享应用准入与排干见[napp](../napp/README.md)。
 公钥来源、信任更新和上游可信时钟仍由宿主控制；token通过不代替路由scope或对象owner授权。

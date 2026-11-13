@@ -8,6 +8,60 @@
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
+`NewOAuthComponent`将固定远程公钥来源、有期验签和实际刷新责任接入原应用。最小验证资源自行检查共享Gate，
+公钥过期还在真实验签处拒绝，不用readiness观察代替访问资格；来源和监督任务真实退出后才释放依赖。
+
+## 受管远程OAuth验证
+
+DefaultOAuthOptions提供auth名称、唯一RS256算法及[nauth-oauth](../nauth-oauth/README.md)默认串行刷新预算。
+NewOAuthComponent(options)完整预检并冻结Name、最多1024项唯一直接依赖、Refresh固定来源和Policy的发行方、受众及算法。
+Source.URI、ExpectedIssuer、ExpectedAudience须明确填写。声明复制host及算法列表、显式CA池目录，不联网或启动任务；
+证书对象和约束函数仍须由宿主保持不变。一个组件描述只能由一个Application取得准备资格，同名新应用不能重用旧责任。
+
+```go
+options := napp.DefaultOAuthOptions()
+options.Refresh.Source.URI = "https://issuer.example/keys"
+options.Refresh.Source.AllowedHosts = []string{"issuer.example"}
+options.Policy.ExpectedIssuer = "https://issuer.example"
+options.Policy.ExpectedAudience = "order-api"
+auth, err := napp.NewOAuthComponent(options)
+if err != nil {
+    return err
+}
+```
+
+Prepare固定原应用权威，先接管独占KeyRefresher，再使用启动预算取得完整首份公钥和原单调证据。
+原访问策略及可选就绪证据通过后才发布OAuthTokensResource，精确资源类型为OAuthTokens；不暴露具体oauth.Verifier、
+刷新器、可变注册表、HTTP客户端或关闭权。部分准备、目录及日志失败仍有唯一停止和排干责任。
+准备期间的外部观测panic或Goexit收敛为固定失败，不遗失应用启动完成与已取得来源的回收责任。
+
+消费者声明该组件为直接依赖，通过Lookup[OAuthTokens]取得Handle，业务在Handle.Use内调用，不保存或异步泄漏原值。
+Validate可在准备阶段检查元数据完整性，不能开放业务。VerifyAccessToken自行通过原Gate登记真实验证，
+离开短锁后才执行密码学；Ready前返回ErrNotReady，停止后即使保留旧接口也返回ErrClosed。
+now只控制token业务时间，真实有期公钥仍在验证前后检查原单调期限。返回VerifiedToken是该次事实，后续业务仍须执行scope或对象授权。
+默认格式化与JSON不展开资源的发行方、来源或私有权威。
+
+Readiness可显式传入预声明ReadinessContributor，其Component必须等于options.Name，注册表须在Start前AttachReadiness到原应用。
+零值不装配动态健康项；未绑定、其它组件或其它应用的贡献者在取钥前拒绝。建议阈值为1、StaleAfter为0，
+使用公钥自身绝对期限；较大恢复阈值需要后续不同成功轮次，较短StaleAfter只会进一步收紧就绪。
+初始及后续不同公钥代次只发布原ExpiresAt，不因失败、轮询或日志延后重算。内部监督以原刷新间隔与一秒中的较短间隔读取，
+不另发HTTP请求；就绪更新可能落后新公钥，读取端仍独立拒绝已到期证据。
+Application.IsReady/Admit合并该目录，普通Gate仅检查生命周期；受管token验证始终额外复验原公钥资格，
+即使另有健康观察误标为Ready，也不能延长真实公钥期限。
+
+内部监督属于本组件的实际责任，不要求额外静态ManagedTask。原刷新owner在应用仍开放时完成或异常，
+监督会以固定ErrOAuthComponentTask调用原Application.Fail，先撤销共享业务资格并登记持续关闭，再完成报告。
+监督观测panic或Goexit同样保护原应用，不输出panic、token、来源地址或底层错误正文。
+
+停机先由应用撤销共享Gate，再无IO停止本地验证和原有期来源；Drain等待验证、真实刷新/TLS/Read/Close、
+取消桥接与监督日志全部结束。观察超时保留本组件及全部依赖，完成后可再次Shutdown；重试不延长原共享停机期限。
+原生Close无法证明成功时继续保留依赖。若只有固定终态观测或任务错误且原生作用域已经实际结束，
+该错误保留在应用有界历史，资源可以完成退役，不把历史错误误当作仍有活跃连接。
+依赖仅在真实资源Handle借用与其日志结束后关闭；本组件不停止任何远端HTTP服务或宿主CA池。
+
+该入口只装配明确的JWKS URL，不读取YAML、不执行metadata来源选择、不创建HTTP监听器，也不自动将资源装入Bearer路由。
+HTTP调用者可显式使用验证结果形成可信主体；自动资源接线与路由必需凭据策略需由宿主明确选择。
+
 ## 受管静态HTTP授权
 
 NewAuthorizationComponent将完整静态路由、原naauthz策略登记域及可选对象provider接入同一个应用阶段。

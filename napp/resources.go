@@ -68,6 +68,7 @@ type resourceOwner struct {
 
 type directory struct {
 	mu            sync.Mutex
+	application   *Application
 	entries       map[resourceKey]resourceEntry
 	initializers  map[resourceKey]resourceEntry
 	owners        map[string]*resourceOwner

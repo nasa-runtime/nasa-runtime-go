@@ -77,14 +77,15 @@ type remoteKeySourceState struct {
 }
 
 type RemoteKeySourceSnapshot struct {
-	OwnerID     uint64
-	Pending     int
-	Started     uint64
-	Completed   uint64
-	Failed      uint64
-	Closing     bool
-	Closed      bool
-	CloseFailed bool
+	OwnerID           uint64
+	Pending           int
+	Started           uint64
+	Completed         uint64
+	Failed            uint64
+	Closing           bool
+	Closed            bool
+	CloseFailed       bool
+	NativeCloseFailed bool
 }
 
 // FetchedKeys 绑定完整受检集合与远端完整正文的实际取得时刻，不在延后交付时刷新证据时间。
@@ -128,13 +129,32 @@ func NewRemoteKeySource(options RemoteKeySourceOptions) (source *RemoteKeySource
 // - metadata：固定观测类别；不改变URL、拨号、关闭或实际容量门禁。
 // 返回：拥有私有传输的来源；构造无网络副作用，调用方仍须承担排干。
 func newRemoteSource(options RemoteKeySourceOptions, bodyLimit int, metadata bool) (*RemoteKeySource, error) {
-	if options.Timeout <= 0 || options.Timeout > MaxRemoteTimeout || options.MaxResponseBytes <= 0 || options.MaxResponseBytes > bodyLimit || options.MaxKeys <= 0 || options.MaxKeys > MaxKeys || options.MaxInFlight <= 0 || options.MaxInFlight > MaxRemoteFetches {
-		return nil, ErrRemoteSourceInvalid
-	}
-	uri, err := remoteURL(options.URI, options.AllowedHosts)
+	uri, err := validateRemoteSourceOptions(options, bodyLimit)
 	if err != nil {
 		return nil, err
 	}
+	return prepareRemoteSource(options, uri, metadata)
+}
+
+// validateRemoteSourceOptions 业务作用：为装配声明纯内存预检完整网络限额与固定地址，不提前取得原生资源。
+// 参数说明：
+// - options：待冻结的原声明，调用期间不得并发改写。
+// - bodyLimit：当前协议的正文硬上限。
+// 返回：完整受检URL；失败不创建客户端、证书副本、日志或后台任务。
+func validateRemoteSourceOptions(options RemoteKeySourceOptions, bodyLimit int) (*url.URL, error) {
+	if options.Timeout <= 0 || options.Timeout > MaxRemoteTimeout || options.MaxResponseBytes <= 0 || options.MaxResponseBytes > bodyLimit || options.MaxKeys <= 0 || options.MaxKeys > MaxKeys || options.MaxInFlight <= 0 || options.MaxInFlight > MaxRemoteFetches {
+		return nil, ErrRemoteSourceInvalid
+	}
+	return remoteURL(options.URI, options.AllowedHosts)
+}
+
+// prepareRemoteSource 业务作用：在完整纯预检后复制显式信任目录并取得固定原生传输责任。
+// 参数说明：
+// - options：与受检URL对应的原限额和显式CA池。
+// - uri：仅由完整预检形成的独立URL。
+// - metadata：固定协议观测类别。
+// 返回：尚未联网的独立来源；私有客户端和关闭责任不交给外部替换。
+func prepareRemoteSource(options RemoteKeySourceOptions, uri *url.URL, metadata bool) (*RemoteKeySource, error) {
 	var roots *x509.CertPool
 	if options.RootCAs != nil {
 		roots = options.RootCAs.Clone()

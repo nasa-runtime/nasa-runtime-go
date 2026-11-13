@@ -214,7 +214,7 @@ func New(components ...Component) (application *Application, result error) {
 	}
 	id := applicationSequence.Add(1)
 	logger := newApplicationLogger(id)
-	return &Application{
+	application = &Application{
 		plan: plan,
 		gate: &Gate{
 			activated: make(chan struct{}),
@@ -230,7 +230,10 @@ func New(components ...Component) (application *Application, result error) {
 		id:            id,
 		logger:        logger,
 		observations:  make([]componentObservation, len(plan)),
-	}, nil
+	}
+	// 目录内的运行期owner只能把关键失败交回原应用，不能按名称或外部回调切换停止权威。
+	application.directory.application = application
+	return application, nil
 }
 
 // Gate 业务作用：提供属于本代应用的共享业务准入，供执行器和监听器绑定。

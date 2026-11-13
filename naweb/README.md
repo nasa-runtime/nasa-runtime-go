@@ -38,6 +38,18 @@ nil、零值或当前来源失效拒绝装配。认证器不取得公钥轮换�
 来自FreshKeyRegistry.Verifier的校验器会在实际验签前后核对原取得证据期限与停止状态；其失效沿固定401认证拒绝处理，
 不进入业务，也不自动刷新。认证头缺席仍沿上游可信主体合同，不表示该请求经过有期公钥验证。
 
+需要从受管资源同步借用验证能力时，显式使用NewProviderBearerAuthenticator(BearerProviderOptions)。
+Provider是宿主授予的可信AccessTokenProvider，MaxInFlight必须为1至MaxBearerProviderCalls（1024）；
+构造只固定接口值，不调用其方法、不建立后台任务，也不接管关闭权。宿主必须保持实现及其信任策略稳定，
+回调使用收到的原context、token和单调now，并同步等待自身真实操作、资源借用和日志退出。
+认证器不验证provider的来源配置；选择可信实现及其公钥策略属于宿主的明确装配责任。
+
+并发上限覆盖实际provider回调及认证器的provider终态日志；满额立即拒绝，无等待队列、超时替代或后台继续调用。
+普通错误、nil结果、panic统一拒绝，不执行外部错误的Error、Is或Unwrap；Goexit沿原HTTP栈退出，不交付主体，
+真实defer和诊断结束后才归还名额。取消与真实期限在调用前后复验，迟到结果不启动业务。
+回调返回后及认证恢复日志结束后，CheckRequestBinding核对原token、原验证时刻、签名声明期限、原公钥期限和停止状态；
+旧调用或其它输入的VerifiedToken不能成为本次主体，日志停顿也不能延长资格。具体校验器入口同样在交付前复验。
+
 AuthorizationConfig.Bearer配置该认证器后，只在chi已经匹配的真实路由中执行：先认证，再读取授权帧并核对scope，随后才进入媒体与业务。
 未知路径和方法仍保留404/405。Bearer为nil时沿已有受信Principal context接线，不隐式启用JWT。
 独立Middleware(next)也可供宿主明确安装；它在该安装位置先认证再进入next，外层安装是否覆盖404由宿主路由层决定。
@@ -52,11 +64,14 @@ Authorization头完全缺席时不新增主体，保留上游已经验证的Prin
 token中的sub、client_id或tenant不会自动成为日志任务标识。原校验器、认证器公开句柄重赋不会切换已经装配的信任域。
 配置启用只表示有凭据时执行认证，不意味着Protected字段要求token必需；Protected仍只决定覆盖与未命中豁免。
 
-Snapshot交付Verified、Absent和Rejected三个饱和计数。Verified只证明token通过，不表示scope允许或业务完成；
+Snapshot交付Verified、Absent和Rejected三个饱和计数及ProviderInFlight实际占用；后者在具体校验器入口为零。
+这些字段独立观察，不构成跨请求原子快照。Verified只证明token通过，不表示scope允许或业务完成；
 Absent是认证头缺席，不证明请求没有来自其它受信认证层的主体。框架不按token、kid或主体创建观测标签。
 准备INFO，配置拒绝WARN；头和token失败分两类有限WARN，只有随后真实token通过才记录恢复及抑制数，缺席不伪造恢复。
 响应写入失败与后续写入另有有限观测，固定401先于诊断；同步日志未退出仍属于HTTP责任，取消后不启动新业务。
 请求诊断保留nalog显式任务context，缺席或unnamed不生成线程/协程名称，不记录原头、token、claims、issuer或验签原因。
+provider容量、普通失败与异常退出分别使用三个固定事件状态：前两类WARN、异常ERROR，后续候选INFO汇总抑制数；
+候选返回不表示最终交付或授权成功。
 
 ## 静态路由授权边界
 

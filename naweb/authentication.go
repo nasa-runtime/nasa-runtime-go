@@ -19,13 +19,14 @@ var ErrAuthenticationInvalid = errors.New("naweb: invalid bearer authenticator")
 var authenticationPlanFault nalog.EventGate
 var authenticationWriteFault nalog.EventGate
 
-// BearerAuthenticator 固定原RS256校验器，缺席凭据不授予身份，出现但无效的凭据不能降级为匿名。
+// BearerAuthenticator 固定原RS256校验器或显式可信provider，缺席凭据不授予身份，无效凭据不能降级为匿名。
 type BearerAuthenticator struct {
 	state *bearerState
 }
 
 type bearerState struct {
 	verifier oauth.Verifier
+	provider *bearerProviderState
 	verified atomic.Uint64
 	absent   atomic.Uint64
 	rejected atomic.Uint64
@@ -33,9 +34,10 @@ type bearerState struct {
 }
 
 type AuthenticationSnapshot struct {
-	Verified uint64
-	Absent   uint64
-	Rejected uint64
+	Verified         uint64
+	Absent           uint64
+	Rejected         uint64
+	ProviderInFlight int64
 }
 
 // NewBearerAuthenticator 业务作用：在HTTP装配前固定原RS256校验器与信任域，拒绝隐式空认证器。
@@ -44,16 +46,7 @@ type AuthenticationSnapshot struct {
 // 返回：可复用的认证器；只读取已有来源，不验签、不拉取新钥、不安装全局中间件。
 func NewBearerAuthenticator(verifier *oauth.Verifier) (authenticator *BearerAuthenticator, err error) {
 	defer func() {
-		if err != nil {
-			if event := authenticationPlanFault.Failure(); event.Emit {
-				webLogger.Warn("Bearer authenticator declaration rejected", "operation", "authentication_prepare", "suppressed", event.Suppressed, "event_sequence", event.Sequence)
-			}
-			return
-		}
-		if event := authenticationPlanFault.Recovery(); event.Emit {
-			webLogger.Info("Bearer authenticator configuration accepted", "operation", "authentication_prepare_recovered", "suppressed", event.Suppressed, "event_sequence", event.Sequence)
-		}
-		webLogger.Info("Bearer authenticator prepared", "operation", "authentication_ready")
+		observeAuthenticationPlan(err)
 	}()
 	if verifier == nil {
 		return nil, ErrAuthenticationInvalid
@@ -63,6 +56,23 @@ func NewBearerAuthenticator(verifier *oauth.Verifier) (authenticator *BearerAuth
 		return nil, err
 	}
 	return &BearerAuthenticator{state: &bearerState{verifier: original}}, nil
+}
+
+// observeAuthenticationPlan 业务作用：对具体校验器与显式provider装配共用有限声明诊断，不展开信任材料。
+// 参数说明：
+// - err：本次构造的固定结局，不执行其Error或错误链方法。
+// 返回：拒绝WARN、恢复及完整准备INFO；不调用provider、不取得关闭权。
+func observeAuthenticationPlan(err error) {
+	if err != nil {
+		if event := authenticationPlanFault.Failure(); event.Emit {
+			webLogger.Warn("Bearer authenticator declaration rejected", "operation", "authentication_prepare", "suppressed", event.Suppressed, "event_sequence", event.Sequence)
+		}
+		return
+	}
+	if event := authenticationPlanFault.Recovery(); event.Emit {
+		webLogger.Info("Bearer authenticator configuration accepted", "operation", "authentication_prepare_recovered", "suppressed", event.Suppressed, "event_sequence", event.Sequence)
+	}
+	webLogger.Info("Bearer authenticator prepared", "operation", "authentication_ready")
 }
 
 // Middleware 业务作用：向宿主显式提供先认证再进入后续链的包装，不以缺席凭据替代下游授权。
@@ -79,7 +89,7 @@ func (a *BearerAuthenticator) Middleware(next http.Handler) (http.Handler, error
 		if !ok {
 			return
 		}
-		if request.Context().Err() != nil {
+		if authenticationContextEnded(request.Context()) {
 			writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
 			return
 		}
@@ -102,11 +112,26 @@ func (s *bearerState) authenticate(writer http.ResponseWriter, request *http.Req
 		incrementAuthorization(&s.absent)
 		return request, true
 	}
-	if request.Context().Err() != nil {
+	if authenticationContextEnded(request.Context()) {
 		writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
 		return nil, false
 	}
-	verified, err := s.verifier.VerifyAccessToken(token, time.Now())
+	ctx := request.Context()
+	checkedAt := time.Now()
+	var verified *oauth.VerifiedToken
+	if s.provider != nil {
+		verified, err = s.provider.verify(ctx, token, checkedAt)
+		if authenticationContextEnded(ctx) {
+			writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
+			return nil, false
+		}
+		if err == nil {
+			// provider及其真实资源日志退出后才复验原输入、原时刻与交付资格，旧事实不能直接成为本次主体。
+			err = verified.CheckRequestBinding(token, checkedAt)
+		}
+	} else {
+		verified, err = s.verifier.VerifyAccessToken(token, checkedAt)
+	}
 	if err != nil {
 		s.reject(writer, request.Context(), 1)
 		return nil, false
@@ -117,17 +142,30 @@ func (s *bearerState) authenticate(writer http.ResponseWriter, request *http.Req
 		return nil, false
 	}
 	// 只有同一原token的签名和访问策略全部成立才发布主体，解析成功或kid命中均不能越过该门禁。
-	ctx, err := ContextWithVerifiedPrincipal(request.Context(), principal)
+	ctx, err = ContextWithVerifiedPrincipal(ctx, principal)
 	if err != nil {
 		s.reject(writer, request.Context(), 1)
 		return nil, false
 	}
-	incrementAuthorization(&s.verified)
 	for index := range s.faults {
 		if event := s.faults[index].Recovery(); event.Emit {
 			webLogger.InfoContext(ctx, "Bearer authentication subsequent token verified", "operation", "authentication_recovered", "category", index, "suppressed", event.Suppressed, "event_sequence", event.Sequence)
 		}
 	}
+	if authenticationContextEnded(ctx) {
+		writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
+		return nil, false
+	}
+	// 同步恢复观测也可能停顿；真正交给后续链前再次复验原结果，不能让日志延长token或公钥资格。
+	if err := verified.CheckRequestBinding(token, checkedAt); err != nil {
+		s.reject(writer, ctx, 1)
+		return nil, false
+	}
+	if authenticationContextEnded(ctx) {
+		writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
+		return nil, false
+	}
+	incrementAuthorization(&s.verified)
 	return request.WithContext(ctx), true
 }
 
@@ -199,18 +237,23 @@ func (s *bearerState) reject(writer http.ResponseWriter, ctx context.Context, ca
 	}
 }
 
-// Snapshot 业务作用：观察原认证域固定三类累计事实，不按token、kid或主体创建标签或历史。
+// Snapshot 业务作用：观察原认证域累计事实与provider实际占用，不按token、kid或主体创建标签或历史。
 // 参数说明: 无。
-// 返回：饱和累计Verified、Absent和Rejected；分别读取，不构成跨请求事务，零值认证器拒绝。
+// 返回：饱和累计Verified、Absent和Rejected及ProviderInFlight；分别读取，不构成跨请求事务，零值认证器拒绝。
 func (a *BearerAuthenticator) Snapshot() (AuthenticationSnapshot, error) {
 	if a == nil || a.state == nil {
 		return AuthenticationSnapshot{}, ErrAuthenticationInvalid
 	}
 	state := a.state
+	var providerInFlight int64
+	if state.provider != nil {
+		providerInFlight = state.provider.active.Load()
+	}
 	return AuthenticationSnapshot{
-		Verified: state.verified.Load(),
-		Absent:   state.absent.Load(),
-		Rejected: state.rejected.Load(),
+		Verified:         state.verified.Load(),
+		Absent:           state.absent.Load(),
+		Rejected:         state.rejected.Load(),
+		ProviderInFlight: providerInFlight,
 	}, nil
 }
 

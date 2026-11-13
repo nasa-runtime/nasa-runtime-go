@@ -18,11 +18,11 @@ type cacheSuffixPart struct {
 // - args：实际绑定的完整不可变参数列表，沿原数量及累计JSON预算；同名重复项必须具有完全相同的JSON身份。
 // 返回：sql:原SQL:完整后缀；未知或非标量引用、括号不配对或超限时返回空字段和稳定错误，不调用宿主或执行缓存。
 func CacheHashKeyWithSuffix(normalizedSQL, suffixTemplate string, args []*CacheArg) (string, error) {
-	if len(normalizedSQL) > MaxSQLBytes || len(args) > MaxCacheArgs {
+	if len(args) > MaxCacheArgs {
 		return "", ErrCacheIdentityCapacity
 	}
-	if normalizedSQL == "" || !utf8.ValidString(normalizedSQL) || strings.IndexByte(normalizedSQL, 0) >= 0 {
-		return "", ErrCacheIdentityInvalid
+	if err := validateCacheSuffixSQL(normalizedSQL); err != nil {
+		return "", err
 	}
 	states := make(map[string]*cacheArgState, len(args))
 	remaining := MaxCacheIdentityJSONBytes
@@ -46,6 +46,20 @@ func CacheHashKeyWithSuffix(normalizedSQL, suffixTemplate string, args []*CacheA
 		return "", err
 	}
 	return renderCacheSuffixKey(normalizedSQL, parts, states)
+}
+
+// validateCacheSuffixSQL 业务作用：统一独立后缀入口与原参数声明计划的最终SQL身份门禁。
+// 参数说明：
+// - normalizedSQL：实际执行的完整prepared SQL，不在此处重新规范化。
+// 返回：非空、合法UTF8、无NUL且未超原SQL字节预算时nil；拒绝不输出SQL正文。
+func validateCacheSuffixSQL(normalizedSQL string) error {
+	if len(normalizedSQL) > MaxSQLBytes {
+		return ErrCacheIdentityCapacity
+	}
+	if normalizedSQL == "" || !utf8.ValidString(normalizedSQL) || strings.IndexByte(normalizedSQL, 0) >= 0 {
+		return ErrCacheIdentityInvalid
+	}
+	return nil
 }
 
 // parseCacheSuffixTemplate 业务作用：先完整编译有界模板结构，使交付字段前的括号、引用名称和工作量均已确定。

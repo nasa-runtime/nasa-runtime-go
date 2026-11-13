@@ -49,6 +49,7 @@ type CacheSQLArguments struct {
 }
 
 type cacheSQLArgumentState struct {
+	binding    *cacheSQLBindingState
 	values     []any
 	identities []*CacheArg
 }
@@ -85,7 +86,7 @@ func NewCacheSQLBindings(parameters []CacheSQLParameter) (*CacheSQLBindings, err
 	}}, nil
 }
 
-// Bind 业务作用：先完整核对类型与累计JSON预算，再冻结同一组SQL规范值和不可变缓存参数，非法后项不交付半批。
+// Bind 业务作用：先完整核对类型与累计JSON预算，再冻结原声明身份、SQL规范值和不可变缓存参数，非法后项不交付半批。
 // 参数说明：
 // - args：按位置稳定的实际值；SQL适配器须已在原来源责任内解除指针及Valuer，方法不会自行调用宿主转换。
 // 返回：完整独立参数组；声明零值、数量、类型、可空性或预算不成立时拒绝，不分配未通过整批预算的字节正文副本。
@@ -93,7 +94,8 @@ func (b *CacheSQLBindings) Bind(args []any) (*CacheSQLArguments, error) {
 	if b == nil || b.state == nil {
 		return nil, ErrCacheSQLBindingInvalid
 	}
-	parameters := b.state.parameters
+	binding := b.state
+	parameters := binding.parameters
 	if len(args) != len(parameters) {
 		return nil, ErrCacheSQLBindingType
 	}
@@ -126,6 +128,7 @@ func (b *CacheSQLBindings) Bind(args []any) (*CacheSQLArguments, error) {
 		}
 	}
 	return &CacheSQLArguments{state: &cacheSQLArgumentState{
+		binding:    binding,
 		values:     values,
 		identities: identities,
 	}}, nil

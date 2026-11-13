@@ -275,6 +275,14 @@ JSON null是正文为null的JSON值，不能代替SQL NULL；CacheSQLJSON与Null
 适配器必须执行同一快照的规范值和最终SQL，不能把该身份与另一份业务参数混合使用。
 本接口不执行SQL或缓存，不授予来源、事务或租户权限，也不自动为查询启用参数化缓存。
 
+NewCacheSQLSuffix(bindings, template)把显式后缀固定到原参数声明，按prepared位置使用{p0}、{p1}等名称。
+构造时拒绝未知位置、非规范位置名称及字节数组引用；模板语法、引用数量和字节预算沿显式后缀合同。
+JSON声明可引用，但实际JSON值必须为标量，数组或对象在HashKey时拒绝；Nullable值仍保留原null标量文本。
+计划的HashKey(finalSQL, arguments)只接受由原bindings.Bind生成的同一参数组，即使另一声明类型和内容完全相同也拒绝。
+公开bindings或计划变量重赋不改绑已构造计划；构造和生成字段都不执行SQL、缓存或任意宿主转换。
+模板不自动补入未引用位置，不能因此省略影响结果的身份；标量分隔歧义、可空文本与同文null等仍须由受信模板及业务合同避免。
+本入口提供显式接线材料，已有CachedQuery继续使用默认完整参数摘要，未自动启用后缀。
+
 ## 强类型缓存 codec
 
 NewCacheCodec 接收 CacheCodecConfig，明确一个查询结果类型的 Encode、Decode 及可选 NeedsRewrite

@@ -56,6 +56,7 @@ type Command struct {
 
 type commandState struct {
 	client   *clientState
+	method   core.MapperMethod
 	sql      string
 	binds    int
 	slot     int
@@ -120,6 +121,7 @@ func NewCommand(ctx context.Context, client *Client, config CommandConfig) (*Com
 	}
 	command := &Command{state: &commandState{
 		client:   state,
+		method:   method,
 		sql:      text,
 		binds:    binds,
 		slot:     slot,
@@ -147,6 +149,19 @@ func (c *Command) Run(ctx context.Context, args []sqlite.SQLValue) (CommandResul
 		Context: ctx,
 		maximum: time.Now().Add(state.options.Timeout),
 	}
+	return observeCall(state.client.calls, state.method, func(scope *core.MapperCallScope) (CommandResult, core.MapperCallOutcome, error) {
+		result, err := state.execute(bound, args, scope)
+		return result, commandCallOutcome(err), err
+	})
+}
+
+// execute 业务作用：在原Source资格与事务责任中完成真实命令及终态，观测降级不能另取连接或改变业务返回。
+// 参数说明：
+// - bound：原方法入场预算，不因观察或日志重新起算。
+// - args：原稳定显式参数图。
+// - call：原静态逻辑观察scope，nil只表示未登记而非免除SQL资格门禁。
+// 返回：完整命令结果或原固定包装；Source门禁、双影响量和失败撤权均保持原次序。
+func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, call *core.MapperCallScope) (CommandResult, error) {
 	stage := CommandSource
 	var result CommandResult
 	entered, callbackFailed := false, false
@@ -161,6 +176,7 @@ func (c *Command) Run(ctx context.Context, args []sqlite.SQLValue) (CommandResul
 				state.observe(CommandInterrupted, false, CommandResult{})
 			}
 		}()
+		state.client.calls.observeRegistration(call != nil, state.client.identity.OwnerID)
 		stage = CommandArguments
 		if len(args) != state.binds {
 			cause = ErrArgumentCount
@@ -169,6 +185,9 @@ func (c *Command) Run(ctx context.Context, args []sqlite.SQLValue) (CommandResul
 			statement, cause = sqlite.NewStatement(state.sql, args, state.options)
 			if cause == nil {
 				stage = CommandStatement
+				if call != nil {
+					_ = call.SetPath(core.MapperCallDatabase)
+				}
 				var native *sqlite.SQLResult
 				native, cause = connection.Run(scopeContext, statement)
 				if cause == nil {

@@ -133,7 +133,7 @@ Timeout 从每次方法调用开始固定，取请求、来源和方法期限的
 
 组件借用 `nalog.For("namapper-sqlite")`，不初始化或关闭全局日志。来源/查询绑定与后续恢复为 INFO，普通成功和取消为 DEBUG，参数、未命中及期限为有界 WARN，执行、映射和异常为有界 ERROR；来源门禁和最终交付失败由原 natx-sqlite 执行域记录，Mapper 不在其责任归还后追加日志。固定门禁保留抑制数，不按请求参数建立日志状态。日志只使用原来源数字身份、静态方法槽、固定阶段及行数，不记录 SQL 或解码材料。
 
-当前提供静态只读集合、首行查询、下述同步缓冲消费及事务内写命令；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、独立 Mapper 指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令和逻辑调用统计；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、物理数据库/流指标、Prometheus 出口或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步缓冲消费
 
@@ -193,3 +193,23 @@ if err != nil {
 命令不交付 RETURNING 结果：只要原结果包含列元数据就拒绝，即使没有返回行。需要返回主键时使用另外明确设计的业务 SQL 流程，不推断连接历史 last_insert_rowid。成功仅表示本条执行与两个门禁通过，不是外层事务已提交或持久化的证明；回滚后已经保存的独立计数仍表示曾发生的执行。
 
 CommandError 提供固定摘要和 CommandFailureStage，显式错误链保留 ErrCommandFailed、参数、容量、期限及原来源原因。总 Timeout 覆盖原资格、SQL和同步日志，不续期、不自动重试。失败不交付部分 CommandResult；日志只使用静态方法槽与计数，容量/参数/期限 WARN、取消 DEBUG、执行/结果/异常 ERROR，后续成功恢复 INFO。来源门禁和最后交付仍由原 Source frame 记录。当前不提供命令后自动缓存失效或提交后回调。
+
+## 逻辑调用统计
+
+NewClient 为原静态方法目录预留独立观察单元，Query 的四种交付入口、标量查询及 Command 都使用相同的固定方法身份。`client.Calls()` 交付按目录顺序排列的 `[]core.MapperCallSnapshot`；`client.CallReader()` 返回独立只读读者，`reader.Snapshot()` 交付 CallStatistics，包含 Calls、Skipped 和 SkippedSaturated。读者继续绑定原观察域，公开 client 重赋值、同名新来源或原 owner 关闭都不重绑；读者也不保留 Source 执行权或提供可写 observer。
+
+每个方法快照提供 Open、固定路径/终态矩阵和三类固定延迟分布，使用 core.MapperCallLatencyBounds 的十六槽解释。MapperCallPreExecution 表示未选择数据库路径的资格或参数阶段；MapperCallDatabase 在参数计划成立、即将调用原 Connection.Run 时选择，只表达逻辑执行路径，不能当成真实 SQLite prepare/step 尝试、物理 SQL 数量或提交行数。没有缓存路径事件。
+
+| 逻辑终态 | 当前事实 |
+| --- | --- |
+| MapperCallOK | 查询、可缺失空结果、完整消费或本条命令执行成功，仍不是外层事务提交证明 |
+| MapperCallNotFound | 必需查询未命中；消费函数返回的同名错误仍归消费失败 |
+| MapperCallCancelled | 已明确的标准取消/期限，或原调用通过 Goexit 实际展开退出 |
+| MapperCallError | 参数、来源、执行、映射、消费、结果或容量失败，原首错优先 |
+| MapperCallPanic | 原执行与同步收尾异常展开，记录后继续传播原 panic 值 |
+
+观察不在原 Source 登记责任之前调用宿主 context，也不在责任结束后为了分类遍历原错误。业务阶段已有明确失败时保持该终态，Source 撤权导致的后续取消不能覆盖映射或消费首错；来源阶段仅读取具体 BorrowError.Cancellation 的固定证据，没有明确取消证据的拒绝归错误。Open 与耗时持续覆盖原 Source 调用、同步映射/消费、defer 和日志，直到实际返回或展开，不通过超时提前归还。环境方法结束不等待外层事务以后才发生的提交或回滚。
+
+如果观察无法登记，组件仍以原方法、原 context 和入场时固定预算执行原 Source 门禁，不补开事务、不借独立来源、不重复执行业务正文。Skipped 饱和累计这些未登记调用，SkippedSaturated 表示其累计已经饱和；它们不伪造普通完成事件。观察降级 WARN 和下一次恢复 INFO 使用固定门禁，仅在已受理的原 Source 回调内记录；未受理调用保留跳过数与原来源诊断，不在资源责任结束后追加日志。
+
+各方法内部快照自洽，返回切片与数值独立；不同方法及跳过数不是同一时刻的原子全局视图。计数和完整纳秒累计采用饱和语义，不按任意请求、SQL或错误正文创建新标签。nil context、零值句柄和构造拒绝不产生有效方法调用；当前统计不包含真实数据库尝试、结果行数、慢 SQL、缓存或消费者空闲指标。

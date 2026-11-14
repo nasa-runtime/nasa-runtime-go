@@ -50,6 +50,7 @@ type queryDelivery[T any] struct {
 
 type queryState[T any] struct {
 	client      *clientState
+	method      core.MapperMethod
 	sql         string
 	binds       int
 	slot        int
@@ -134,6 +135,7 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 	}
 	query := &Query[T]{state: &queryState[T]{
 		client:      state,
+		method:      method,
 		sql:         text,
 		binds:       binds,
 		slot:        slot,
@@ -219,6 +221,20 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery que
 		Context: ctx,
 		maximum: time.Now().Add(state.options.Timeout),
 	}
+	return observeCall(state.client.calls, state.method, func(scope *core.MapperCallScope) ([]T, core.MapperCallOutcome, error) {
+		values, err := state.execute(bound, args, delivery, scope)
+		return values, queryCallOutcome(err), err
+	})
+}
+
+// execute 业务作用：在原Source frame内完成查询与交付，并让逻辑观察覆盖实际context、映射、消费和同步收尾。
+// 参数说明：
+// - bound：方法入场已经固定的总预算，不从观察正文重新起算。
+// - args：原稳定SQLValue参数图。
+// - delivery：原固定交付方式和同步消费函数。
+// - call：原逻辑观察scope，nil时仍严格执行原Source流程并只在其中诊断观察降级。
+// 返回：完整业务值和原错误；逻辑分类只读取明确阶段，不遍历宿主原因。
+func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue, delivery queryDelivery[T], call *core.MapperCallScope) ([]T, error) {
 	stage := StageSource
 	var values []T
 	mapped := 0
@@ -234,6 +250,7 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery que
 				state.observe(StageInterrupted, false, 0)
 			}
 		}()
+		state.client.calls.observeRegistration(call != nil, state.client.identity.OwnerID)
 		// 行访问只接受私有标准cancelCtx，避免任何宿主context函数进入行锁或越过原Source责任。
 		mappingContext, cancel := context.WithCancel(scopeContext)
 		defer cancel()
@@ -247,6 +264,9 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery que
 			statement, cause = sqlite.NewStatement(state.sql, args, state.options)
 			if cause == nil {
 				stage = StageStatement
+				if call != nil {
+					_ = call.SetPath(core.MapperCallDatabase)
+				}
 				var result *sqlite.SQLResult
 				result, cause = connection.Run(mappingContext, statement)
 				if cause == nil {

@@ -562,6 +562,7 @@ datasources:
     acquire_timeout_ms: 3000
     connect_timeout_ms: 3000
     operation_timeout_ms: 30000
+    transaction_timeout_ms: 30000
     migrations:
       mode: validate
       lock_timeout_ms: 30000
@@ -572,9 +573,11 @@ datasources:
 sqlite对象接受path、两种创建授权、read_only、journal_mode、synchronous、foreign_keys和busy_timeout_ms。
 foreign_keys缺省或true；false拒绝。journal_mode只接受wal/delete；synchronous只接受normal/full/extra，
 缺失或null时wal取full、delete取extra。连接数和全部Native选项遵守[natx-sqlite](../natx-sqlite/README.md)当前上限；
-四种普通期限为1至60000毫秒。min_free_bytes缺省64MiB且可为零，max_wal_bytes缺省256MiB且至少4096字节。
+四种普通期限为1至60000毫秒。独立事务总期限transaction_timeout_ms缺省30000，接受1至3600000毫秒，
+映射Native.TransactionTimeout，覆盖取池、BEGIN、正文及提交；每条SQL仍受operation_timeout_ms限制，嵌套不延长根期限。
+min_free_bytes缺省64MiB且可为零，max_wal_bytes缺省256MiB且至少4096字节。
 
-事务独立期限transaction_timeout_ms、流闲置期限stream_idle_timeout_ms、来源级max_result_rows/max_result_bytes，
+流闲置期限stream_idle_timeout_ms、来源级max_result_rows/max_result_bytes，
 以及非null的wal_autocheckpoint_pages当前返回ErrSQLiteSourcePlanUnsupported；不把它们当作已生效设置。
 业务语句和查询仍须显式声明自己的结果预算。url、schema、connection_topology和其它未知字段拒绝。
 字符串、布尔及浮点不转换为整数预算，URI/内存路径、只读创建和只读Apply在文件动作之前拒绝。

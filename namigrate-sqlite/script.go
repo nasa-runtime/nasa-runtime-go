@@ -1,4 +1,4 @@
-// Package namigratesqlite 提供有界SQLite事务迁移计划、原文SQLx SHA384与严格历史前缀比较，不读取或执行数据库迁移。
+// Package namigratesqlite 提供有界SQLite事务迁移计划、原文SQLx SHA384、严格历史前缀比较与同源原生整批迁移运行门禁。
 package namigratesqlite
 
 import (

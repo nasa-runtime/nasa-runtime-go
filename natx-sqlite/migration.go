@@ -49,6 +49,7 @@ type migrationDefinition struct {
 
 type MigrationRunOptions struct {
 	Apply            bool
+	Disabled         bool
 	LockTimeout      time.Duration
 	ExecutionTimeout time.Duration
 }
@@ -138,8 +139,8 @@ func DefaultMigrationRunOptions() MigrationRunOptions {
 // 参数说明：
 // - ctx：独立原预算，任何业务借用或SQL事务域拒绝并保留原域失败。
 // - batch：原已冻结批次，公开句柄在宿主方法前固定；脚本只取得业务DDL/DML权限，不取得历史或事务控制权。
-// - options：Apply选择IMMEDIATE并需要可写来源，验证使用DEFERRED；两个时长各1毫秒至1小时，执行预算从确认BEGIN后开始。
-// 返回：全部验证并真实回滚，或全部应用并确认提交后的完整报告；失败无部分报告，MigrationRunError保留提交事实，取消不跳过真实清理。
+// - options：Apply选择IMMEDIATE且需要可写来源，验证使用DEFERRED；Disabled只跳过数据库，不能同时Apply；两个时长各1毫秒至1小时，执行预算从确认BEGIN后开始。
+// 返回：有效Disabled无物理连接报告、验证真实回滚或应用确认提交后的完整报告；失败无部分报告，MigrationRunError保留提交事实，取消不跳过真实清理。
 func (s *DataSource) RunMigrations(ctx context.Context, batch *MigrationBatch, options MigrationRunOptions) (*MigrationRunReport, error) {
 	var source *dataSourceState
 	if s != nil {
@@ -221,7 +222,7 @@ func checkMigrationPrefix(batch *migrationBatchState, history *MigrationHistory,
 // 返回：完整成功INFO、取消DEBUG、资格/容量/预算WARN，其余ERROR；提交事实在失败日志中保留，IO不持控制锁。
 func observeMigration(sourceID uint64, request *migrationBatchRequest, cause error, returned bool) {
 	if returned && cause == nil {
-		fileLogger.Info("SQLite migration batch completed", "operation", "migration_completed", "source_id", sourceID, "apply", request.options.Apply, "embedded", request.report.Embedded, "applied", request.report.Applied, "committed", request.effects.committed.Load())
+		fileLogger.Info("SQLite migration batch completed", "operation", "migration_completed", "source_id", sourceID, "apply", request.options.Apply, "disabled", request.options.Disabled, "embedded", request.report.Embedded, "applied", request.report.Applied, "committed", request.effects.committed.Load())
 		if decision := migrationFault.Recovery(); decision.Emit {
 			fileLogger.Info("SQLite subsequent migration completed", "operation", "migration_recovered", "source_id", sourceID, "suppressed", decision.Suppressed)
 		}
@@ -245,11 +246,18 @@ func (e *MigrationRunError) Error() string {
 	return "natx-sqlite: migration batch failed"
 }
 
-// GoString 业务作用：详细格式保持迁移材料封闭。
+// String 业务作用：迁移错误的值副本不展开原生或宿主错误材料。
+// 参数说明: 无。
+// 返回：固定错误摘要，物理阶段仍须显式读取字段。
+func (e MigrationRunError) String() string {
+	return "natx-sqlite: migration batch failed"
+}
+
+// GoString 业务作用：值或指针的详细格式保持迁移材料封闭。
 // 参数说明: 无。
 // 返回：固定错误摘要。
-func (e *MigrationRunError) GoString() string {
-	return e.Error()
+func (e MigrationRunError) GoString() string {
+	return e.String()
 }
 
 // LogValue 业务作用：结构日志不隐式遍历迁移错误或材料。

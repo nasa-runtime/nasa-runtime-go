@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、同步只读游标流、环境事务、原生执行观察、存储压力准入、固定维护、SQLx迁移历史只读快照、同事务整批迁移、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布。强类型只读查询与事务内写命令由独立的 [namapper-sqlite](../namapper-sqlite/README.md) 绑定本组件来源。受信迁移批次在同一原生事务内执行脚本并登记SQLx历史，确认提交后才交付应用成功。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、同步只读游标流、环境事务、原生执行观察、存储压力准入、固定维护、SQLx迁移历史只读快照、同事务整批迁移、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布。业务迁移模式与冻结计划可使用独立的 [namigrate-sqlite](../namigrate-sqlite/README.md) 运行门禁。强类型只读查询与事务内写命令由独立的 [namapper-sqlite](../namapper-sqlite/README.md) 绑定本组件来源。受信迁移批次在同一原生事务内执行脚本并登记SQLx历史，确认提交后才交付应用成功。
 
 ## 独立数据源与池
 
@@ -390,7 +390,9 @@ MigrationHistoryError 的 Completed 只在原生完整读取及物理快照收�
 
 `source.RunMigrations(ctx, batch, options)` 拒绝任何业务借用、环境事务和其它后端SQL域。
 原Source、批次及选项在宿主context方法前固定，整次调用共用原维护互斥、物理借用和文件权威。
-`DefaultMigrationRunOptions()` 默认验证，`Apply=true` 显式选择应用；验证可使用只读来源，
+`DefaultMigrationRunOptions()` 默认验证，`Apply=true` 显式选择应用；`Disabled=true` 只跳过数据库，
+不能同时Apply，仍核对有效批次、预算和独立SQL域，并在终态日志退出前保留Source与文件责任。
+Disabled不借出物理连接、不读取历史或解析脚本；Source初始化仍会准备受检连接。验证可使用只读来源，
 应用需要可写来源。`LockTimeout` 与 `ExecutionTimeout` 各为1毫秒至1小时，默认各30秒。
 锁预算覆盖维护互斥、取池和BEGIN；确认BEGIN后才启动整个批次的固定执行预算。
 父context和Source的 `OperationTimeout` 仍共同限制整次调用，因此执行预算不能延长原总期限。

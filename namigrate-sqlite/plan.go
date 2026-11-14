@@ -1,6 +1,9 @@
 package namigratesqlite
 
-import core "nasa/namigrate-core"
+import (
+	core "nasa/namigrate-core"
+	"nasa/natx-sqlite"
+)
 
 // MigrationPlan仅固定原脚本及严格顺序，不持有数据源、文件或执行权限。
 type MigrationPlan struct {
@@ -9,6 +12,7 @@ type MigrationPlan struct {
 
 type migrationPlanState struct {
 	scripts []*migrationScriptState
+	native  *natxsqlite.MigrationBatch
 }
 
 // NewMigrationPlan 业务作用：在任何数据库动作前冻结有界正序事务脚本，阻止重复、回插或无界正文成为执行声明。
@@ -33,7 +37,22 @@ func NewMigrationPlan(scripts []*MigrationScript) (*MigrationPlan, error) {
 		previous = script.state.version
 		frozen = append(frozen, script.state)
 	}
-	return &MigrationPlan{state: &migrationPlanState{scripts: frozen}}, nil
+	definitions := make([]natxsqlite.MigrationDefinition, len(frozen))
+	for index, script := range frozen {
+		definitions[index] = natxsqlite.MigrationDefinition{
+			Version:     script.version,
+			Description: script.description,
+			SQL:         script.sql,
+		}
+	}
+	batch, err := natxsqlite.NewMigrationBatch(definitions)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	return &MigrationPlan{state: &migrationPlanState{
+		scripts: frozen,
+		native:  batch,
+	}}, nil
 }
 
 // Metadata 业务作用：交付原迁移计划的有序比较身份，不向只读门禁传播SQL正文。

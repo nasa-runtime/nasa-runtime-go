@@ -247,7 +247,7 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 			returned = true
 			return nil, ErrMigrationBatch
 		}
-		if migration.options.LockTimeout < time.Millisecond || migration.options.LockTimeout > time.Hour || migration.options.ExecutionTimeout < time.Millisecond || migration.options.ExecutionTimeout > time.Hour {
+		if migration.options.Disabled && migration.options.Apply || migration.options.LockTimeout < time.Millisecond || migration.options.LockTimeout > time.Hour || migration.options.ExecutionTimeout < time.Millisecond || migration.options.ExecutionTimeout > time.Hour {
 			returned = true
 			return nil, ErrMigrationOptions
 		}
@@ -270,6 +270,12 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 	if cause := sourceBorrowDelivery(original, budget); cause != nil {
 		returned = true
 		return nil, cause
+	}
+	if migration != nil && migration.options.Disabled {
+		// 停用仍核对原域、声明、来源及预算并保留日志责任，但不能取得维护门、物理连接或创建历史。
+		migration.report = MigrationRunReport{Embedded: len(migration.batch.scripts)}
+		returned = true
+		return nil, nil
 	}
 	lockBudget := budget
 	if migration != nil {

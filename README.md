@@ -9,6 +9,7 @@
 Go 与 Rust 项目按相同的业务概念组织文档和组件，实际能力、公开 API 与配置各自以源码为准。Go 当前使用显式构造与接线，提供 MySQL 与 PostgreSQL Mapper 的强类型查询、写命令、参数化缓存和观测入口，以及固定来源的 SQLite 受信运行期 SQL 构造、强类型只读行与单列标量集合、首行查询、同步缓冲与只读游标消费、事务内写命令与typed RETURNING、原生窗口统计、逻辑调用统计及有界Prometheus与中立指标出口。统一 YAML/feature 自动装配、Mapper 宏、Kafka、RedisJob 和完整 Saga 服务端尚未提供。各组件 README 明确支持范围，不能从相同名称推导全部能力等价。
 
 SQLite已准备owner可显式移交[napp来源组件](napp/README.md#sqlite来源生命周期)，在开放依赖前执行同源迁移，并在原Prepare中绑定强类型Mapper。原资源、回调、日志和文件实际排干后才确认关闭。
+也可使用NewSQLiteSourceFactoryComponent或对应Batch资源声明固定文件选项，在Prepare同步打开；未交付owner的初始化异常同样由原应用保留实际收尾责任。
 宿主需要观察初始化失败或异常的完整收尾时，可先建立[DataSourcePreparation](natx-sqlite/README.md#可观察的来源准备)，再同步打开同一来源。
 
 | 从哪里开始 | 中文 | English |

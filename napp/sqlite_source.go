@@ -102,15 +102,16 @@ type SQLiteSource interface {
 }
 
 type sqliteSourceOwner struct {
-	owner     sqlite.DataSourceOwner
-	source    sqlite.DataSource
-	name      string
-	migration *sqliteMigrationState
-	claimed   atomic.Bool
-	managed   bool
-	resources *resourceOwner
-	pin       *sqlite.LifecyclePin
-	drained   bool
+	owner       sqlite.DataSourceOwner
+	source      sqlite.DataSource
+	name        string
+	preparation *sqlite.DataSourcePreparation
+	migration   *sqliteMigrationState
+	claimed     atomic.Bool
+	managed     bool
+	resources   *resourceOwner
+	pin         *sqlite.LifecyclePin
+	drained     bool
 }
 
 type sqliteMigrationState struct {
@@ -139,13 +140,7 @@ type sqliteSourceAuthority struct {
 // 返回：以原Source名称命名的单次组件；纯声明失败不关闭宿主资源，独立Prepare资格成立后接管原owner，门禁成功才发布窄资源，不自动打开文件或安装全局来源。
 func NewSQLiteSourceComponent(options SQLiteSourceOptions) (component Component, err error) {
 	defer func() {
-		if err != nil {
-			if decision := sqliteSourcePlanFault.Failure(); decision.Emit {
-				applicationLogger.Warn("SQLite source component declaration rejected", "operation", "sqlite_source_plan_rejected", "suppressed", decision.Suppressed)
-			}
-		} else if decision := sqliteSourcePlanFault.Recovery(); decision.Emit {
-			applicationLogger.Info("SQLite source component declaration accepted", "operation", "sqlite_source_plan_recovered", "suppressed", decision.Suppressed)
-		}
+		observeSQLiteSourceDeclaration(err)
 	}()
 	if options.Owner == nil {
 		return Component{}, ErrSQLiteSourceOptions
@@ -172,31 +167,13 @@ func NewSQLiteSourceComponent(options SQLiteSourceOptions) (component Component,
 		name:   strings.Clone(identity.Name),
 	}
 	if options.Migration != nil {
-		config := *options.Migration
-		settings := config.Settings.Snapshot()
-		if config.Plan == nil || !settings.Valid || settings.LockTimeoutMS < 1 || settings.LockTimeoutMS > migration.MaxMigrationTimeoutMS {
-			return Component{}, ErrSQLiteSourceOptions
-		}
-		if _, err := config.Plan.Metadata(); err != nil {
-			return Component{}, err
-		}
-		if config.ExecutionTimeoutMS == 0 {
-			config.ExecutionTimeoutMS = migration.DefaultMigrationExecutionTimeoutMS
-		}
-		if config.ExecutionTimeoutMS > migration.MaxMigrationTimeoutMS {
-			return Component{}, ErrSQLiteSourceOptions
-		}
 		capabilities, err := source.Capabilities()
 		if err != nil {
 			return Component{}, err
 		}
-		if capabilities.ReadOnly && settings.Mode == core.Apply {
-			return Component{}, sqlite.ErrStatementAuthority
-		}
-		state.migration = &sqliteMigrationState{
-			plan:               *config.Plan,
-			settings:           *config.Settings,
-			executionTimeoutMS: config.ExecutionTimeoutMS,
+		state.migration, err = freezeSQLiteSourceMigration(options.Migration, capabilities.ReadOnly)
+		if err != nil {
+			return Component{}, err
 		}
 	}
 	return Component{
@@ -226,11 +203,11 @@ func NewSQLiteSourceResource(options SQLiteSourceOptions) (BatchResource, error)
 	}, nil
 }
 
-// prepare 业务作用：只在本组件原准备窗口接管既有owner，先保留外部生命周期，再在同源运行门禁成功后发布业务资源。
+// prepare 业务作用：只在本组件原准备窗口接管既有owner或打开冻结来源，先保留外部生命周期，再在同源运行门禁成功后发布业务资源。
 // 参数说明：
 // - ctx：原应用启动预算及独立SQL身份。
 // - scope：必须为同名称、未封口的应用实际Prepare对象，不接受值副本或其它组件转授。
-// 返回：原Source健康、门禁及资源发布全部成功才nil；移交前资格失败仍由宿主关闭，移交后失败保留原owner和pin供同组件真实回收，不交付半份业务能力。
+// 返回：原Source健康、门禁及资源发布全部成功才nil；既有owner移交前失败仍由宿主关闭，接管或打开后失败保留原准备端、owner和pin供同组件真实回收，不交付半份能力。
 func (o *sqliteSourceOwner) prepare(ctx context.Context, scope *Scope) error {
 	if !validResourceScope(scope) {
 		return ErrResourceInvalid
@@ -251,8 +228,14 @@ func (o *sqliteSourceOwner) prepare(ctx context.Context, scope *Scope) error {
 		return err
 	}
 	// 原业务事务不能在其正文中把自己的关闭端移交给启动清理，否则失败清理会等待尚未返回的原事务形成循环责任。
-	if _, err := o.source.CheckTransactionScope(ctx, sqlite.TransactionForbidden); err != nil {
-		return err
+	if o.preparation != nil {
+		if err := natx.RequireIndependentContext(ctx); err != nil {
+			return err
+		}
+	} else {
+		if _, err := o.source.CheckTransactionScope(ctx, sqlite.TransactionForbidden); err != nil {
+			return err
+		}
 	}
 	if err := prepared.validate(); err != nil {
 		return err
@@ -263,6 +246,22 @@ func (o *sqliteSourceOwner) prepare(ctx context.Context, scope *Scope) error {
 	// 从本次Prepare接管原关闭端；后续context或发布异常也必须沿本组件回收，不能把已取得责任还给不再知情的宿主。
 	o.managed = true
 	o.resources = prepared.owner
+	if o.preparation != nil {
+		// 准备控制端早于任何文件、context或原生工厂持有；Open未交付owner的异常同样由本组件Drain真实等待。
+		owner, err := o.preparation.Open(ctx)
+		if err != nil {
+			return err
+		}
+		o.owner = *owner
+		source, err := o.owner.DataSource()
+		if err != nil {
+			return err
+		}
+		o.source = *source
+		if err := prepared.validate(); err != nil {
+			return err
+		}
+	}
 	pin, err := o.owner.RetainLifecycle()
 	if err != nil {
 		return err
@@ -309,7 +308,11 @@ func (o *sqliteSourceOwner) prepare(ctx context.Context, scope *Scope) error {
 // 返回：无IO、不等待回调；尚未进入Prepare时不触碰宿主仍拥有的来源，重复停止不重新取得权威。
 func (o *sqliteSourceOwner) stop() {
 	if o.managed {
-		o.owner.StopAdmission()
+		if o.preparation != nil {
+			o.preparation.StopAdmission()
+		} else {
+			o.owner.StopAdmission()
+		}
 	}
 }
 
@@ -321,7 +324,7 @@ func (o *sqliteSourceOwner) drain(ctx context.Context) error {
 	if !o.managed {
 		return nil
 	}
-	o.owner.StopAdmission()
+	o.stop()
 	// Source停止会自行关闭原生并尝试释放文件，必须先让资源owner真实排干，再归还阻止提前放锁的独立pin。
 	if o.resources != nil {
 		o.resources.retire()
@@ -329,8 +332,14 @@ func (o *sqliteSourceOwner) drain(ctx context.Context) error {
 	if o.pin != nil {
 		o.pin.Release()
 	}
-	if err := o.owner.Close(ctx); err != nil {
-		return err
+	if o.preparation != nil {
+		if err := o.preparation.Close(ctx); err != nil {
+			return err
+		}
+	} else {
+		if err := o.owner.Close(ctx); err != nil {
+			return err
+		}
 	}
 	o.drained = true
 	return nil

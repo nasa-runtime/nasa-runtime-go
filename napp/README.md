@@ -538,9 +538,31 @@ Drain先撤销并真实等待全部资源借用与日志，再归还保活，最
 Shutdown观察超时不会释放这些责任，未知Native关闭继续保留原owner及Pending，不以零物理连接或取消声明完成。
 Source关闭和当前快照不代替业务整体健康策略；组件不自动注册探针、指标出口、全局来源或配置文件发现。
 
-文件打开和初始准备仍由宿主管理，本入口只接管明确移交的已有owner；它不解析DSN、自动建立SQLite来源，
+上述Owner入口只接管明确移交的已有来源，文件打开和初始准备由宿主管理；它不解析DSN，
 也不为SQLite提供Inbox、Outbox、Saga持久适配器或跨来源事务。应用整体业务开放仍使用原Gate，
 Handle.Use只管理资源借用，允许在后续Prepare中完成受管接线。
+
+### Prepare时打开SQLite来源
+
+`NewSQLiteSourceFactoryComponent(SQLiteSourceFactoryOptions)` 声明固定文件来源，在应用Prepare中同步打开；
+`NewSQLiteSourceFactoryResource(options)` 提供同一协议的Batch资源。
+Name是组件与来源名称，Source使用完整的natxsqlite.DataSourceOptions，Migration沿用SQLiteMigrationOptions。
+构造整体验证并冻结名称、文件和原生策略、池容量及可选迁移，不打开文件，不接受任意宿主工厂或DSN。
+只读Apply在任何打开之前拒绝；同一返回描述只能用于一个应用或Batch。
+
+工厂始终持有原DataSourcePreparation，先通过实际Prepare权限及独立SQL域门禁，再取得单次准备资格。
+随后同步Open、取得原owner和外部保活，在同一来源完成可选迁移后才发布SQLiteSource。
+已有环境事务、借用或其它后端SQL域先保留原失败再拒绝，不能创建文件或恢复原事务提交资格。
+消费者和BindSQLiteMapper使用与已准备Owner入口相同的资源、直接依赖及身份合同。
+
+Open尚未交付owner时发生取消、panic、Goexit或文件/原生失败，关闭端仍属于原组件；
+原工厂、context、日志及defer实际退出前保持应用Pending，完成后继续真实资源和文件收尾。
+Stop无IO停止原准备端及其来源；Drain先真实排干资源借用和终态日志，再归还pin，最后等待原准备Close。
+未知Native或文件关闭仍保留依赖，已占用文件的拒绝不取得或关闭其它owner。
+多个来源仍按依赖顺序独立准备，后续来源失败不会撤销先前已经提交的DDL。
+
+此入口显式接收固定配置值，不解析应用YAML，不安装全局名称、自动健康探针、指标出口或持久通知适配器。
+已准备Owner移交入口与工厂入口择一使用，不能同时管理同一文件owner。
 
 ### SQLite强类型客户端接线
 

@@ -17,6 +17,10 @@ import (
 // - budget：原固定执行预算，原生回调只读取其纯框架状态。
 // 返回：独立完整结果与可能已写入事实；失败不交付部分行，取消也等待实际step/finalize返回。
 func (b *sqliteConnectionBackend) execute(plan *statementState, budget statementBudget) (result *SQLResult, mayWrite bool, err error) {
+	if b.transaction != budget.transaction || (sqlite.Xsqlite3_get_autocommit(b.tls, b.connection) != 0) != (budget.transaction == nil) {
+		budget.connection.stop()
+		return nil, false, ErrTransactionContinuity
+	}
 	if plan.options.Write && b.file.readOnly {
 		return nil, false, ErrStatementAuthority
 	}
@@ -45,10 +49,13 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 		sqlite.Xsqlite3_progress_handler(b.tls, b.connection, 0, 0, 0)
 		authorization := sqlite.Xsqlite3_set_authorizer(b.tls, b.connection, nativeFunction(denyNativeAuthorization), 0)
 		busy := sqlite.Xsqlite3_busy_timeout(b.tls, b.connection, int32(b.options.BusyTimeout.Milliseconds()))
-		if authorization != sqlite.SQLITE_OK || busy != sqlite.SQLITE_OK || sqlite.Xsqlite3_get_autocommit(b.tls, b.connection) != 1 {
+		if authorization != sqlite.SQLITE_OK || busy != sqlite.SQLITE_OK || (sqlite.Xsqlite3_get_autocommit(b.tls, b.connection) != 0) != (budget.transaction == nil) {
 			// 收尾策略或事务连续性未确认时不能复用连接；回调状态仍保活到原生析构，避免悬空执行权。
 			budget.connection.stop()
-			result, err = nil, ErrStatementAuthority
+			result = nil
+			if err == nil || budget.transaction == nil {
+				err = ErrStatementAuthority
+			}
 			return
 		}
 		nativeStatements.Delete(b.connection)

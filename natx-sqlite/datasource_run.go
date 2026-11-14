@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Run 业务作用：在来源有限池中执行一次冻结SQL，取池、建连、原生、结果与来源终态日志共享原总预算及真实借用责任。
+// Run 业务作用：执行一次冻结SQL，无环境事务时从有限池借用，有原事务时复用同源物理连接并保留完整提交等待责任。
 // 参数说明：
 // - ctx：原请求取消和期限，不得延长来源OperationTimeout或语句Timeout。
 // - statement：原受检冻结计划，进入任何context回调前固定原私有状态。
@@ -14,6 +14,13 @@ import (
 func (s *DataSource) Run(ctx context.Context, statement *Statement) (result *SQLResult, err error) {
 	var original *dataSourceState
 	var plan *statementState
+	var transaction *transactionState
+	var transactionCall *transactionCall
+	defer func() {
+		if transactionCall != nil {
+			transaction.finishCall(transactionCall)
+		}
+	}()
 	if s != nil {
 		original = s.state
 	}
@@ -102,10 +109,30 @@ func (s *DataSource) Run(ctx context.Context, statement *Statement) (result *SQL
 	}
 	reference, err = original.beginCall()
 	if err != nil {
+		err = refuseTransactionContext(ctx, err)
 		completed = true
 		return nil, &ExecutionError{reason: err}
 	}
 	active = true
+	// 其它后端的事务不能经本入口静默变成独立SQLite写入，原域先撤权再拒绝取池。
+	if cause := rejectForeignSQLContext(ctx); cause != nil {
+		completed = true
+		return nil, &ExecutionError{reason: cause}
+	}
+	// 定位原事务后先登记包装责任，再进入Deadline等宿主方法；封闭不能越过尚未退出的已受理调用。
+	if marked := borrowFromContext(ctx); marked != nil {
+		if marked.transaction != nil {
+			transaction = marked.transaction
+			transactionCall, err = transaction.beginCall(original, TransactionDefault)
+			if err != nil {
+				completed = true
+				return nil, &ExecutionError{reason: err}
+			}
+		} else {
+			completed = true
+			return nil, &ExecutionError{reason: marked.refuse(ErrBorrowScope)}
+		}
+	}
 	deadline := started.Add(min(original.options.OperationTimeout, plan.options.Timeout))
 	if parent, exists := ctx.Deadline(); exists && parent.Before(deadline) {
 		deadline = parent
@@ -117,15 +144,12 @@ func (s *DataSource) Run(ctx context.Context, statement *Statement) (result *SQL
 		source:   original,
 	}
 	budgetReady = true
-	// 其它后端的事务不能经本入口静默变成独立SQLite写入，原域先撤权再拒绝取池。
-	if cause := rejectForeignSQLContext(ctx); cause != nil {
+	if transaction != nil {
+		// 环境事务只使用原物理连接，整个来源包装及日志真实退出前仍保留原提交等待凭证。
+		result, err = (&Connection{state: transaction.scope}).Run(ctx, &Statement{state: plan})
+		mayWrite = transaction.scope.mayWrite.Load()
 		completed = true
-		return nil, &ExecutionError{reason: cause}
-	}
-	// 借用context已经绑定原物理连接，独立入口必须拒绝并保留原域失败，不能绕开该域重新取池。
-	if marked := borrowFromContext(ctx); marked != nil {
-		completed = true
-		return nil, &ExecutionError{reason: marked.refuse(ErrBorrowScope)}
+		return result, err
 	}
 	if cause := budget.check(); cause != nil {
 		completed = true

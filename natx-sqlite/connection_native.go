@@ -19,10 +19,11 @@ var engineInitialization struct {
 }
 
 type sqliteConnectionBackend struct {
-	file       *fileState
-	options    ConnectionOptions
-	tls        *libc.TLS
-	connection uintptr
+	file        *fileState
+	options     ConnectionOptions
+	tls         *libc.TLS
+	connection  uintptr
+	transaction *transactionState
 }
 
 // nativeConnectionSupported 业务作用：只在有私有文件权威的受支持系统开放本地SQLite引擎。

@@ -26,18 +26,19 @@ type Connection struct {
 }
 
 type borrowState struct {
-	mu        sync.Mutex
-	source    *dataSourceState
-	child     *sourceConnection
-	deadline  time.Time
-	ctx       context.Context
-	stopped   chan struct{}
-	revoked   chan struct{}
-	watchDone chan struct{}
-	sealed    bool
-	failure   error
-	operation *borrowOperation
-	mayWrite  atomic.Bool
+	mu          sync.Mutex
+	source      *dataSourceState
+	child       *sourceConnection
+	deadline    time.Time
+	ctx         context.Context
+	stopped     chan struct{}
+	revoked     chan struct{}
+	watchDone   chan struct{}
+	sealed      bool
+	failure     error
+	operation   *borrowOperation
+	mayWrite    atomic.Bool
+	transaction *transactionState
 }
 
 type borrowOperation struct {
@@ -98,8 +99,16 @@ func borrowFromContext(ctx context.Context) *borrowState {
 // 返回：原首次固定失败；已经封闭的旧句柄只返回Closed，不接触已回池连接或后来使用者。
 func (s *borrowState) refuse(reason error) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refuseLocked(reason)
+}
+
+// refuseLocked 业务作用：在原域门禁内原子保留拒绝与撤权，使封闭不能越过已经识别的失败意图。
+// 参数说明：
+// - reason：本包固定失败类别。
+// 返回：首次失败或Closed；调用方须持mu，全程只有短内存保护，不进入宿主或日志IO。
+func (s *borrowState) refuseLocked(reason error) error {
 	if s.sealed {
-		s.mu.Unlock()
 		return ErrBorrowClosed
 	}
 	first := s.failure == nil
@@ -112,7 +121,6 @@ func (s *borrowState) refuse(reason error) error {
 	if first {
 		close(s.revoked)
 	}
-	s.mu.Unlock()
 	return failure
 }
 
@@ -165,13 +173,19 @@ func (s *borrowState) seal(interrupted bool) error {
 		close(s.stopped)
 	}
 	operation := s.operation
+	var nested []*transactionCall
+	if s.transaction != nil {
+		for call := range s.transaction.nested {
+			nested = append(nested, call)
+		}
+	}
 	if interrupted && s.failure == nil {
 		s.failure = ErrBorrowInterrupted
 	}
-	if operation != nil && s.failure == nil {
+	if (operation != nil || len(nested) != 0) && s.failure == nil {
 		s.failure = ErrBorrowUnjoined
 	}
-	retire := interrupted || operation != nil || s.failure != nil
+	retire := interrupted || operation != nil || len(nested) != 0 || s.failure != nil
 	s.mu.Unlock()
 	// 封闭先于取消和等待，源借用仍保留；已有工作未真正退出时不能让同一物理连接交给下一作用域。
 	if retire {
@@ -179,6 +193,9 @@ func (s *borrowState) seal(interrupted bool) error {
 	}
 	if operation != nil {
 		<-operation.done
+	}
+	for _, call := range nested {
+		<-call.done
 	}
 	if s.watchDone != nil {
 		<-s.watchDone

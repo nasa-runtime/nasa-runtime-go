@@ -106,7 +106,7 @@ func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQL
 		Context:  ctx,
 		deadline: deadline,
 		done:     budget.done,
-	}, &Statement{state: plan}, &original.mayWrite)
+	}, &Statement{state: plan}, &original.mayWrite, original.transaction)
 	if err != nil {
 		original.refuse(fixedStatementReason(err))
 	}

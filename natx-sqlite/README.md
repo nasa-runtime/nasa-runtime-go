@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、单语句 SQL、同步连接借用和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威；当前没有环境事务、Mapper、迁移或备份 API。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、单语句 SQL、同步连接借用、环境事务和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威；当前没有 Mapper、迁移或备份 API。
 
 ## 独立数据源与池
 
@@ -42,13 +42,13 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
 }
 ```
 
-示例使用标准库 `context` 与 `errors`。长期运行的宿主应在启动时保留唯一 owner，只向业务交付 `DataSource()` 使用句柄，在停机阶段调用 `StopAdmission()`/`Close(ctx)`；使用句柄提供身份、能力、快照、`Run` 和 `WithConnection`，不授予整源关闭、原文件或裸连接权。
+示例使用标准库 `context` 与 `errors`。长期运行的宿主应在启动时保留唯一 owner，只向业务交付 `DataSource()` 使用句柄，在停机阶段调用 `StopAdmission()`/`Close(ctx)`；使用句柄提供身份、能力、快照、`Run`、`WithConnection` 和 `Transaction`，不授予整源关闭、原文件或裸连接权。
 
 `DefaultDataSourceOptions()` 为最大 4 个物理责任、预热 1 个连接、取池 3 秒、总操作 30 秒，以及 WAL/FULL 原生策略。文件路径及两种创建权限仍须显式提供。MaxConnections 为 1 至 64，MinConnections 为 0 至上限；即使为 0，也实际建立首连接确认文件、引擎和能力。取池与操作预算均为正整毫秒且最多 60 秒。来源名称为 1 至 128 个 ASCII 字母、数字、点、下划线或连字符，区分大小写，只用于固定身份，不安装全局名称或应用 Ready。
 
 文件准备、全部预热和交付日志共享启动时固定的 OpenTimeout 与更早请求期限。所有连接复用同一原文件、完整固定策略和能力基线；来源最终身份、日志及原预算复验成立才发布。部分打开的原生状态也在实际打开之前登记到来源；停止可以立即撤销其准入，但真实工厂、context 回调与日志退出之前不并发执行原生 close。
 
-`DataSource.Run` 每次取得一个独立逻辑借用，原生实际完成及来源终态日志退出后才归还；没有隐式 BEGIN 或跨调用事务。可复用的健康连接先从空闲池选择，没有候选且仍有物理名额才同步建连。准备中、关闭中或关闭未确认的原生责任继续占物理容量，只有原生 `done` 真正确认且来源观察结束才撤销记录。
+`DataSource.Run` 在无环境事务时取得一个独立逻辑借用，原生实际完成及来源终态日志退出后才归还；单独调用不隐式 BEGIN。在 `Transaction` 提供的 context 内则加入原物理事务，不再取池。可复用的健康连接先从空闲池选择，没有候选且仍有物理名额才同步建连。准备中、关闭中或关闭未确认的原生责任继续占物理容量，只有原生 `done` 真正确认且来源观察结束才撤销记录。
 
 来源同时最多登记 64 项调用，包含执行、排队、context 回调和日志；不创建无界等待者。逻辑借用上限与物理上限相同，等待按独立凭证 FIFO 授予，取消只移走本次凭证。逻辑名额已授予就离开排队，慢建连不遮挡后面的健康空闲候选。请求期限、OperationTimeout、语句 Timeout 取最早值；局部 AcquireTimeout 从本次调用开始计算，覆盖等待和建连，不替换已接纳 SQL 的总期限。超时不重试 SQL，也不提前归还真实工作责任。
 
@@ -73,6 +73,42 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
 该借用标记也由 natx 的事务、会话、普通借用、DAO、事务连接槽和提交后通知入口识别：跨后端调用在取池之前拒绝并保留原域失败。反向传入 natx 的 SQL context 时，SQLite 的 `OpenOwned`、`OpenConnection`、`DataSource.Run`、`WithConnection` 及独立 `ConnectionOwner.Run` 同样拒绝，不创建文件或取得独立连接，并使原事务只能回滚或原会话/借用停止后续 SQL。`natx.RequireIndependentContext` 也拒绝本借用 context，包括已经封闭的旧标记。混用两个活跃借用的 context 与句柄时，两端都保留失败；旧已封闭域不接触回池后的物理连接。
 
 共享门禁阻止隐式跨库副作用，不构成跨库原子事务，也不识别框架外的任意事务。业务不得依靠丢弃 context 获得任何事务传播或隔离保证。
+
+## 环境事务
+
+`DataSource.Transaction(ctx, mode, action)` 使用同一来源和同一物理连接执行 BEGIN、同步正文及唯一最终 COMMIT 或 ROLLBACK。正文通过 `source.Run(scopeCtx, statement)` 执行受检单语句；必须传播回调收到的 context 或其派生 context。同源嵌套 `Transaction` 共享原物理事务，不发出新的 BEGIN、SAVEPOINT 或独立提交；内层成功只代表正文完成，最外层才裁决提交。
+
+```go
+err = source.Transaction(requestContext, natxsqlite.TransactionImmediate, func(scopeContext context.Context) error {
+    _, err := source.Run(scopeContext, statement)
+    return err
+})
+```
+
+`TransactionDefault` 在最外层使用 DEFERRED，嵌套时继承原模式；显式 `TransactionDeferred` 或 `TransactionImmediate` 在嵌套时必须一致。IMMEDIATE 在进入正文前取得写事务资格，只读来源拒绝 IMMEDIATE；DEFERRED 延后到实际读写时取得相应锁。来源按不可替换的实例身份裁决，名称相同不能代替原 owner。
+
+取池、BEGIN、全部正文和 SQL、提交及终态日志共享进入时固定的请求期限与 OperationTimeout，不因嵌套或下一条 SQL 重新计时。每条 SQL 仍受自身 Timeout 和结果预算约束。回滚另有固定 5 秒清理预算，允许在请求取消、来源停止或域失败后收口原 C 事务；该预算不恢复业务执行资格，也不保证硬中断底层文件 IO。来源最大 64 项调用包含外层、嵌套正文及 SQL 包装，嵌套不增加物理连接或建立无界等待队列。
+
+内层业务失败、SQL 失败、模式或来源不符、容量及控制冲突都保留 rollback-only。即使外层忽略返回错误，原事务也不能继续提交；业务或日志 panic、Goexit 和已恢复的内层 panic 同样撤销资格。回调必须等待全部派生工作。同一事务只接纳一条实际 SQL；context 可显式传播给其它 goroutine，但不能因此并行持有原生执行权。
+
+外层退出先永久封闭 SQL 与嵌套准入，再等待全部已登记正文、宿主 context 方法、SQL 包装及其同步日志实际退出，最后才裁决提交或回滚。未等待工作保留 `ErrBorrowUnjoined`，旧 context 此后不能执行 SQL 或退回独立池，也不影响后来使用原物理连接的业务。整个事务持有额外原生活动引用，停止来源不会并发关闭仍需真实回滚的 C 句柄；实际事务收口和终态日志之后才归还逻辑借用与文件权威。
+
+`TransactionError` 默认 fmt、详细格式化及 slog 只给固定摘要。业务可显式用 `errors.Is`/`errors.As` 读取原原因，但须自行脱敏宿主错误链。其字段含义为：
+
+| 字段 | 事实 |
+| --- | --- |
+| CommitNotAttempted | COMMIT 未进入真实 step，不表示正文没有执行写入 |
+| CommitConfirmed | 实际 COMMIT 成功且引擎已离开事务；后续取消或日志失败不撤销该事实 |
+| CommitRejected | 引擎明确拒绝 COMMIT、原事务仍存在，且后续真实 ROLLBACK 已确认 |
+| CommitUnknown | COMMIT 曾执行但缺少上述确认，必须按实际数据库事实协调，不能直接重试 |
+| RollbackNotNeeded | 没有需要回滚的已接纳物理事务，或已确认提交 |
+| RollbackConfirmed | 原生 ROLLBACK 实际成功并确认离开事务 |
+| RollbackUnconfirmed | 缺少真实回滚确认，不以观察超时、自动结束状态或 Close 成功补写该证据 |
+| MayHaveWritten | 本域曾进入非只读 step；不能单独据此推断提交、回滚或对其它连接可见性 |
+
+提交未知或回滚未确认会先停止整个来源，再记录固定诊断；宿主须关闭原 owner、核对实际数据并决定是否重新建立来源。真实 C 关闭成功只证明物理责任退出，不把未知事务结果改成已确认。实际 COMMIT 已确认后才发生的取消或交付检查失败，错误仍保留 CommitConfirmed，框架不再次回滚、不重放事务。异常退出没有正常错误返回通道，业务应同时考虑已发生提交与自身幂等规则。
+
+事务中的业务 SQL 继续拒绝任意 BEGIN/COMMIT/ROLLBACK/SAVEPOINT，只有框架固定控制命令取得对应原生授权。`WithConnection` 是独立普通借用，在环境事务内拒绝；当前没有事务连接槽公共回调、提交后通知、持久 Outbox 或跨库原子性。本包事务也参与共享后端 context 门禁，natx 的独立控制或 SQL 入口不能脱离原事务取池或写入。
 
 ## 文件权威
 
@@ -201,7 +237,7 @@ _ = result.Rows
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行上述受管准备，只有显式 `Run` 才执行业务 SQL。当前不提供全局命名注册、应用装配、流消费、环境事务、迁移/维护、Mapper、缓存集成、磁盘/WAL压力准入或跨库原子事务；直接宿主须自行限制总容量并处理磁盘空间与WAL增长。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行上述受管准备，显式 `Run` 执行业务 SQL，`Transaction` 才组织受管事务。当前不提供全局命名注册、应用装配、流消费、迁移/维护、Mapper、缓存集成、磁盘/WAL压力准入或跨库原子事务；直接宿主须自行限制总容量并处理磁盘空间与WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

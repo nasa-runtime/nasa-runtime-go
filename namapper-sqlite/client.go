@@ -22,6 +22,7 @@ type ClientConfig struct {
 	Source               *sqlite.DataSource
 	Catalog              *core.MapperMethodCatalog
 	NativeSlowThresholds *core.MapperSlowThresholds
+	NativeSlowLog        *NativeSlowLogConfig
 }
 
 type Client struct {
@@ -29,17 +30,18 @@ type Client struct {
 }
 
 type clientState struct {
-	source   sqlite.DataSource
-	identity sqlite.DataSourceIdentity
-	catalog  core.MapperMethodCatalog
-	calls    *callState
-	native   *nativeState
+	source     sqlite.DataSource
+	identity   sqlite.DataSourceIdentity
+	catalog    core.MapperMethodCatalog
+	calls      *callState
+	native     *nativeState
+	nativeLogs *nativeSlowLogState
 }
 
 // NewClient 业务作用：冻结真实SQLite来源与静态方法目录，旧client不按名称回退到同名新owner或其它driver。
 // 参数说明：
 // - ctx：独立启动context，不能处于任何受管SQL域。
-// - config：已准备来源、同一SQLite受信目录及可选原目录Native慢阈值，nil使用1000毫秒，显式无效策略拒绝。
+// - config：已准备来源、同一SQLite目录、可选原目录Native慢阈值及固定限频日志配置，nil使用1000毫秒和30秒日志间隔。
 // 返回：完整绑定client；来源、目录或资格不符拒绝，不创建连接、安装全局目录或接管owner。
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if ctx == nil || config.Source == nil || config.Catalog == nil {
@@ -47,6 +49,10 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		return nil, ErrInvalid
 	}
 	source, catalog := *config.Source, *config.Catalog
+	slowLogConfig := DefaultNativeSlowLogConfig()
+	if config.NativeSlowLog != nil {
+		slowLogConfig = *config.NativeSlowLog
+	}
 	identity, err := source.Identity()
 	if err != nil || identity.OwnerID == 0 {
 		observePreparation(false)
@@ -88,15 +94,21 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(false)
 		return nil, err
 	}
+	nativeLogs, err := newNativeSlowLogState(methods, thresholds, slowLogConfig)
+	if err != nil {
+		observePreparation(false)
+		return nil, err
+	}
 	if _, err := source.CheckTransactionScope(ctx, sqlite.TransactionForbidden); err != nil {
 		observePreparation(false)
 		return nil, err
 	}
 	client := &Client{state: &clientState{
-		source:   source,
-		identity: identity,
-		catalog:  catalog,
-		native:   native,
+		source:     source,
+		identity:   identity,
+		catalog:    catalog,
+		native:     native,
+		nativeLogs: nativeLogs,
 		calls: &callState{
 			observer: observer,
 			reader:   *observer,

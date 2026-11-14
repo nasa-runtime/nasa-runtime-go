@@ -165,12 +165,20 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 	err := state.client.source.WithExecution(bound, sqlite.TransactionRequired, func(scopeContext context.Context, connection *sqlite.Connection) (cause error) {
 		entered = true
 		bodyReturned, observed := false, false
+		var nativeReport sqlite.StatementReport
+		slowObserved := false
 		defer func() {
 			if !observed {
 				connection.Reject()
 			}
-			if !bodyReturned {
-				state.observe(CommandInterrupted, false, CommandResult{})
+			defer func() {
+				if !bodyReturned {
+					state.observe(CommandInterrupted, false, CommandResult{})
+				}
+			}()
+			if !slowObserved {
+				slowObserved = true
+				state.client.observeNativeSlow("command", state.slot, nativeReport)
 			}
 		}()
 		state.client.calls.observeRegistration(call != nil, state.client.identity.OwnerID)
@@ -187,7 +195,7 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 				}
 				var native *sqlite.SQLResult
 				// 原生执行历史在完整SQL收口后发布，之后影响量拒绝或事务回滚不能抹去曾执行的事实。
-				native, cause = connection.RunObserved(scopeContext, statement, &state.native, nil)
+				native, cause = connection.RunObserved(scopeContext, statement, &state.native, &nativeReport)
 				if cause == nil {
 					// 先确认完整原生元数据，再按两个不同影响范围裁决；RETURNING即使零行仍有列，不能绕过命令合同。
 					stage = CommandResultRejected
@@ -215,6 +223,9 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 			// 影响量超过门禁时真实写入可能已发生，必须先移除原事务提交资格，再运行任何日志或宿主诊断。
 			connection.Reject()
 		}
+		// 原窗口许可只消费一次，诊断异常沿原保护defer退出；后续仍按原总预算复验最终交付。
+		slowObserved = true
+		state.client.observeNativeSlow("command", state.slot, nativeReport)
 		bodyReturned = true
 		state.observe(stage, cause == nil, result)
 		if cause == nil {

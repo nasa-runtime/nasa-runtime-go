@@ -252,12 +252,20 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 	err := state.client.source.WithExecution(bound, state.requirement, func(scopeContext context.Context, connection *sqlite.Connection) (cause error) {
 		entered = true
 		bodyReturned, observed := false, false
+		var nativeReport sqlite.StatementReport
+		slowObserved := false
 		defer func() {
 			if !observed {
 				connection.Reject()
 			}
-			if !bodyReturned {
-				state.observe(StageInterrupted, false, 0)
+			defer func() {
+				if !bodyReturned {
+					state.observe(StageInterrupted, false, 0)
+				}
+			}()
+			if !slowObserved {
+				slowObserved = true
+				state.client.observeNativeSlow("query", state.slot, nativeReport)
 			}
 		}()
 		state.client.calls.observeRegistration(call != nil, state.client.identity.OwnerID)
@@ -279,7 +287,7 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 				}
 				var result *sqlite.SQLResult
 				// 物理事件只由原生prepare边界登记，逻辑Database路径或先前参数拒绝不构成SQL尝试。
-				result, cause = connection.RunObserved(mappingContext, statement, &state.native, nil)
+				result, cause = connection.RunObserved(mappingContext, statement, &state.native, &nativeReport)
 				if cause == nil {
 					stage = StageMapping
 					values, mapped, cause = state.collect(mappingContext, result, delivery, &stage)
@@ -311,6 +319,9 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 			// 原借用或事务先失去资格，宿主观察与错误对象不能让失败重新获得提交权。
 			connection.Reject()
 		}
+		// 单次标记先于任意诊断，日志异常展开不得重复消耗同一原生窗口许可；总预算仍在后面复验。
+		slowObserved = true
+		state.client.observeNativeSlow("query", state.slot, nativeReport)
 		bodyReturned = true
 		state.observe(stage, cause == nil, mapped)
 		if cause == nil {

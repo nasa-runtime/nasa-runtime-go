@@ -163,6 +163,28 @@ Timeout 从每次方法调用开始固定，取请求、来源和方法期限的
 
 组件借用 `nalog.For("namapper-sqlite")`，不初始化或关闭全局日志。来源/查询绑定与后续恢复为 INFO，普通成功和取消为 DEBUG，参数、未命中及期限为有界 WARN，执行、映射和异常为有界 ERROR；来源门禁和最终交付失败由原 natx-sqlite 执行域记录，Mapper 不在其责任归还后追加日志。固定门禁保留抑制数，不按请求参数建立日志状态。日志只使用原来源数字身份、静态方法槽、固定阶段及行数，不记录 SQL 或解码材料。
 
+### 原生慢窗口日志
+
+ClientConfig.NativeSlowLog 可指定 NativeSlowLogConfig；nil 使用 DefaultNativeSlowLogConfig()，
+默认 Enabled=true、IntervalMilliseconds=30000。间隔合法1至86400000毫秒，停用配置也必须完整有效；
+需要停用时从默认配置设置 Enabled=false，慢计数及业务执行仍按原阈值继续。
+日志阈值直接来自原 NativeSlowThresholds，与原生观察共用同一份启动冻结值，不按请求覆盖。
+
+每个原静态方法独立限频，真实慢窗口输出 WARN，期间重复慢窗口只保留抑制数。
+后续真实快窗口输出一次恢复 INFO，带走未报告抑制数并结束该窗口；参数、资格或取池拒绝没有原生报告，
+不能据此伪造恢复。没有恢复证据的终止窗口可由 NativeSlowLogReader 读取当前抑制事实。
+
+诊断只使用本次 sqlite.StatementReport.NativeDuration，覆盖原生 prepare 到实际清理，
+不使用含映射、消费或外层日志等待的逻辑总耗时。许可先于锁外日志，所有诊断在原 Source 回调或其 defer 内完成；
+已知失败先 Reject，日志异常展开也保留原事务失败及真实关闭责任，单次标记防止同一报告重复消耗许可。
+日志只含固定 source_id、method_slot、query/command 类别、duration_ns、slow_threshold_ms、suppressed 与序号，
+没有 SQL 输出开关，不记录模板、参数、路径、宿主错误或 panic 材料。
+
+`client.NativeSlowLogs()` 返回当前完整门禁快照；`client.NativeSlowLogReader()` 可独立保留只读历史，
+Snapshot() 提供每方法静态启用/间隔/阈值、Active、PendingSuppressed 和 Sequence。
+快照不含 Source 或输出权限，来源关闭和公开 client 重赋值不改变原读者，读取本身不产生恢复。
+许可和序号不证明日志实际写入或业务已提交；本入口不启动后台扫描、补发队列或通知发送。
+
 当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计及有界 Prometheus 与中立指标出口；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、完整流指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步缓冲消费

@@ -16,6 +16,7 @@ var ErrBorrowScope = errors.New("natx-sqlite: connection context scope rejected"
 var ErrBorrowBusy = errors.New("natx-sqlite: connection borrow already executing")
 var ErrBorrowUnjoined = errors.New("natx-sqlite: callback left connection work running")
 var ErrBorrowInterrupted = errors.New("natx-sqlite: connection borrow did not return normally")
+var ErrBorrowRejected = errors.New("natx-sqlite: connection borrow explicitly rejected")
 
 var borrowFaults [2]nalog.EventGate
 
@@ -23,6 +24,21 @@ type borrowKey struct{}
 
 type Connection struct {
 	state *borrowState
+}
+
+// Reject 业务作用：在宿主映射、校验或诊断之前永久拒绝本次借用，使吞掉业务错误也不能恢复其执行资格。
+// 参数说明: 无。
+// 返回：原首次固定失败；首次显式拒绝为ErrBorrowRejected，已封闭或无效句柄为ErrBorrowClosed，不触碰后来使用者。
+func (c *Connection) Reject() error {
+	var original *borrowState
+	if c != nil {
+		original = c.state
+	}
+	if original == nil {
+		return ErrBorrowClosed
+	}
+	// 先短内存撤销原生复用并通知原context，再由本次真实SQL和借用终态完成关闭与日志；不在此等待IO。
+	return original.refuse(ErrBorrowRejected)
 }
 
 type borrowState struct {

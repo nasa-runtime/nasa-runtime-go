@@ -9,7 +9,7 @@ import (
 // WithConnection 业务作用：在有限池中借用同一物理连接执行同步业务回调，回调退出先封闭资格，再等全部已受理工作真实排干。
 // 参数说明：
 // - ctx：原请求取消和期限，与来源OperationTimeout取早；回调须传播收到的受管context。
-// - action：只取得Connection.Run使用权的业务回调，不能关闭、替换原生连接或隐式开启事务。
+// - action：取得Connection.Run及只撤权Reject的业务回调，不能关闭、替换原生连接或隐式开启事务。
 // 返回：回调、全部SQL、最终身份及原预算均成立才nil；BorrowError保留原回调原因和实际可能写入事实，不自动重试或回滚。
 func (s *DataSource) WithConnection(ctx context.Context, action func(context.Context, *Connection) error) (err error) {
 	var original *dataSourceState

@@ -60,7 +60,7 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
 
 ## 同步连接借用
 
-`DataSource.WithConnection(ctx, action)` 在整个回调内保留同一原生连接，向回调交付受管 context 和只有 `Run(ctx, statement)` 的 `Connection`。多条单语句可在同一物理连接顺序执行，每条仍独立采用下文完整绑定、结果及原生安全门禁；不执行隐式 BEGIN，已经成功的写入不会因回调返回错误而撤回。
+`DataSource.WithConnection(ctx, action)` 在整个回调内保留同一物理连接的借用，向回调交付受管 context 和提供 `Run(ctx, statement)`、`Reject()` 的 `Connection`。多条单语句可在同一物理连接顺序执行，每条仍独立采用下文完整绑定、结果及原生安全门禁；不执行隐式 BEGIN，已经成功的写入不会因回调返回错误而撤回。
 
 回调及其每条 SQL 必须传播收到的 context 或保留私有标记的派生 context。取池、回调、SQL、封闭、实际排干和终态日志共享进入时固定的请求期限与 OperationTimeout；每条 SQL 还受自身 Timeout 约束。受管 context 在原请求取消、固定期限、来源停止、借用失败或封闭时取消，即使原 context 只有 Deadline 而无定时通知，也会发出 Done。取消只撤销资格，不证明业务回调或底层 IO 已退出。
 
@@ -69,6 +69,14 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
 回调须等待派生工作真正完成。退出先永久封闭旧句柄，再等待所有已受理 SQL、context 方法和日志实际退出；留下尚未结束操作时返回 `ErrBorrowUnjoined`，同时保留原来源调用、逻辑借用和文件引用。旧句柄及其 context 此后固定拒绝，不执行 SQL、不重新取池，也不能停止已回池连接上的后来使用者。回调自行脱离受管 context 的其它工作由宿主负责；组件不能追踪任意业务 goroutine。
 
 `BorrowError` 的默认格式化和结构化日志只给固定摘要，`MayHaveWritten` 汇总本域任何实际非只读 step 开始的事实，后续读取或回调失败不清除该标志。`errors.Is`/`errors.As` 可由业务主动识别固定原因及原回调错误；原宿主错误链可能含敏感材料，组件不遍历或打印它。失败、panic、Goexit 或终态日志异常先退役本次原连接，真实析构仍沿原生命周期完成；没有自动 SQL 重试、补偿或回滚。
+
+映射或业务校验已经失败、需要在回调内继续执行宿主诊断时，可先调用 `connection.Reject()`。
+该方法只做短内存撤权：保留首次固定失败、停止原生复用并通知原 context，不等待 C、文件或日志 IO。
+首次显式拒绝返回 ErrBorrowRejected；已有失败保留原首次原因，重复拒绝不能恢复资格。即使回调吞掉
+拒绝并返回 nil，整个借用仍失败，后续 Run 不能继续执行；原 SQL、宿主回调、defer 和同步观察仍须
+真实退出后才归还逻辑容量及文件权威。在途 C 调用不会被并发析构，已复制 Go 结果后的 C 关闭不代表
+宿主回调或整个借用已经结束。显式拒绝不撤回已经自动提交的写入，MayHaveWritten 仍保留原事实。
+已封闭、零值或 nil 的 Connection.Reject 返回 ErrBorrowClosed，旧句柄不能停止后来复用原连接的使用者。
 
 该借用标记也由 natx 的事务、会话、普通借用、DAO、事务连接槽和提交后通知入口识别：跨后端调用在取池之前拒绝并保留原域失败。反向传入 natx 的 SQL context 时，SQLite 的 `OpenOwned`、`OpenConnection`、`DataSource.Run`、`WithConnection` 及独立 `ConnectionOwner.Run` 同样拒绝，不创建文件或取得独立连接，并使原事务只能回滚或原会话/借用停止后续 SQL。`natx.RequireIndependentContext` 也拒绝本借用 context，包括已经封闭的旧标记。混用两个活跃借用的 context 与句柄时，两端都保留失败；旧已封闭域不接触回池后的物理连接。
 

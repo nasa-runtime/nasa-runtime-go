@@ -161,6 +161,13 @@ Timeout 从每次方法调用开始固定，取请求、来源和方法期限的
 
 执行失败以 QueryError 表达固定摘要与 FailureStage，不默认展开 SQL、参数、路径或宿主错误。业务可显式通过 errors.Is/As 识别 ErrQueryFailed、ErrNotFound、原来源错误、取消或解码原因；原错误链可能包含敏感材料，框架日志不遍历宿主 Error、Is 或 Unwrap。panic 和 Goexit 沿原调用栈退出，先封闭行令牌、保留失败，再由原执行域完成真实收尾。查询不自动重试。
 
+QueryError.NativeFailure() 与 CommandError.NativeFailure() 纯读取本条原生报告保留的 NativeFailure{Code,Class}，
+无需遍历宿主错误链。Class 是有限的 none/statement/constraint/busy/authority/interrupted/storage/capacity/
+bindings/schema/protocol/other；按SQLite主码分类，完整Code仍保留实际数值。一般ERROR只称statement，
+INTERRUPT只称interrupted，不从中断码推断用户取消。nil错误或没有明确码返回零，映射、消费、参数和影响量失败
+不能据此伪造原生失败；零不证明成功或未尝试。Stage、原错误引用、取消与事务回滚语义分别保留，
+该证据不授予重试或提交资格，默认Error/GoString/LogValue继续固定摘要。
+
 组件借用 `nalog.For("namapper-sqlite")`，不初始化或关闭全局日志。来源/查询绑定与后续恢复为 INFO，普通成功和取消为 DEBUG，参数、未命中及期限为有界 WARN，执行、映射和异常为有界 ERROR；来源门禁和最终交付失败由原 natx-sqlite 执行域记录，Mapper 不在其责任归还后追加日志。固定门禁保留抑制数，不按请求参数建立日志状态。日志只使用原来源数字身份、静态方法槽、固定阶段及行数，不记录 SQL 或解码材料。
 
 ### 原生慢窗口日志

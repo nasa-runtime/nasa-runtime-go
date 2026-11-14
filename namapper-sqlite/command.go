@@ -31,8 +31,9 @@ const (
 )
 
 type CommandError struct {
-	Stage CommandFailureStage
-	cause error
+	Stage  CommandFailureStage
+	cause  error
+	native NativeFailure
 }
 
 type CommandConfig struct {
@@ -162,10 +163,10 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 	stage := CommandSource
 	var result CommandResult
 	entered, callbackFailed := false, false
+	var nativeReport sqlite.StatementReport
 	err := state.client.source.WithExecution(bound, sqlite.TransactionRequired, func(scopeContext context.Context, connection *sqlite.Connection) (cause error) {
 		entered = true
 		bodyReturned, observed := false, false
-		var nativeReport sqlite.StatementReport
 		slowObserved := false
 		defer func() {
 			if !observed {
@@ -245,8 +246,9 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 			stage = CommandSource
 		}
 		return CommandResult{}, &CommandError{
-			Stage: stage,
-			cause: err,
+			Stage:  stage,
+			cause:  err,
+			native: classifyNativeFailure(nativeReport.FailureCode),
 		}
 	}
 	return result, nil

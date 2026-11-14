@@ -28,8 +28,9 @@ const (
 )
 
 type QueryError struct {
-	Stage FailureStage
-	cause error
+	Stage  FailureStage
+	cause  error
+	native NativeFailure
 }
 
 type QueryConfig[T any] struct {
@@ -249,10 +250,10 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 	var values []T
 	mapped := 0
 	entered, callbackFailed := false, false
+	var nativeReport sqlite.StatementReport
 	err := state.client.source.WithExecution(bound, state.requirement, func(scopeContext context.Context, connection *sqlite.Connection) (cause error) {
 		entered = true
 		bodyReturned, observed := false, false
-		var nativeReport sqlite.StatementReport
 		slowObserved := false
 		defer func() {
 			if !observed {
@@ -344,8 +345,9 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 			// 来源门禁与最终交付由原Source frame记录，不在其归还责任后追加可能阻塞的宿主日志。
 		}
 		return nil, &QueryError{
-			Stage: stage,
-			cause: err,
+			Stage:  stage,
+			cause:  err,
+			native: classifyNativeFailure(nativeReport.FailureCode),
 		}
 	}
 	return values[:len(values):len(values)], nil

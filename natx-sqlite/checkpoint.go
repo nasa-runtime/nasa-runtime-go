@@ -90,16 +90,17 @@ func (e *CheckpointError) Unwrap() error {
 // - mode：PASSIVE/FULL/RESTART/TRUNCATE之一，busy是实际未完成事实，不撤销已有提交。
 // 返回：实际结果及最终权威/预算成立才交付；CheckpointError保留可能改动和原生完成证据，不自动重试或删除活动WAL。
 func (o *DataSourceOwner) Checkpoint(ctx context.Context, mode CheckpointMode) (result *CheckpointResult, err error) {
-	return o.maintain(ctx, mode, nil)
+	return o.maintain(ctx, mode, nil, nil)
 }
 
-// maintain 业务作用：让固定checkpoint与只读检查共用原维护门、连接及真实终态责任，不在日志或取消时提前归还。
+// maintain 业务作用：让固定checkpoint、只读检查与独立备份共用原维护门、连接及真实终态责任，不在日志或取消时提前归还。
 // 参数说明：
 // - ctx：原独立维护预算。
 // - mode：checkpoint固定模式，检查分支不使用它授予其它权限。
-// - inspection：检查分支固定的私有报告位置；nil表示checkpoint，公开包装只在完整成功后交付报告。
-// 返回：checkpoint给出帧描述，检查通过既定报告发布；内部错误携带原生阶段，检查包装转换为InspectionError。
-func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, inspection *DatabaseInspection) (result *CheckpointResult, err error) {
+// - inspection：检查分支固定的私有报告位置；检查与备份均为nil才执行checkpoint。
+// - backup：固定备份目标及候选责任；非nil时不执行checkpoint或检查分支。
+// 返回：完整成功后由对应包装交付私有报告；内部错误携带原生阶段，公开包装转换为对应固定错误。
+func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, inspection *DatabaseInspection, backup *backupRequest) (result *CheckpointResult, err error) {
 	var original *dataSourceState
 	if o != nil {
 		original = o.state
@@ -125,6 +126,25 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 				defer child.owner.state.finishOperation()
 			}
 		}
+		if backup != nil {
+			// 候选锁覆盖终态日志与最终预算复验，随后才清理临时材料并归还原来源责任。
+			defer func() {
+				cause := backup.publication.finish()
+				if cause != nil {
+					backup.origin = BackupOriginTarget
+				} else if returned && err == nil && budgetReady {
+					// 实际目标关闭与文件终态日志也可能阻塞，收口后仍需用原预算决定能否交付。
+					cause = sourceBorrowDelivery(original, budget)
+				}
+				if cause != nil {
+					observeBackup(original, cause, backup, &effects)
+					err = &CheckpointError{
+						NativeCode: effects.code.Load(),
+						cause:      cause,
+					}
+				}
+			}()
+		}
 		observed := false
 		defer func() {
 			if child != nil && (!returned || !observed) {
@@ -136,7 +156,9 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 		if original != nil {
 			sourceID = original.identity.OwnerID
 		}
-		if err != nil || !returned {
+		if backup != nil {
+			observeBackup(original, err, backup, &effects)
+		} else if err != nil || !returned {
 			observeMaintenance(sourceID, err, &effects, false, inspection != nil)
 		} else if inspection != nil {
 			fileLogger.Info("SQLite database inspection completed", "operation", "inspection_completed", "source_id", sourceID, "user_version", inspection.UserVersion)
@@ -161,7 +183,11 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 		if returned && err == nil && budgetReady {
 			if late := sourceBorrowDelivery(original, budget); late != nil {
 				result, err = nil, late
-				observeMaintenance(sourceID, late, &effects, false, inspection != nil)
+				if backup != nil {
+					observeBackup(original, late, backup, &effects)
+				} else {
+					observeMaintenance(sourceID, late, &effects, false, inspection != nil)
+				}
 			}
 		}
 		if err != nil {
@@ -192,7 +218,7 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 		returned = true
 		return nil, marked.refuse(ErrBorrowScope)
 	}
-	if inspection == nil && (mode > CheckpointTruncate || original.file.state.readOnly) {
+	if inspection == nil && backup == nil && (mode > CheckpointTruncate || original.file.state.readOnly) {
 		returned = true
 		if mode > CheckpointTruncate {
 			return nil, ErrCheckpointMode
@@ -243,7 +269,7 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 		return nil, err
 	}
 	held = true
-	result, err = original.runMaintenance(child, mode, inspection, budget, &effects)
+	result, err = original.runMaintenance(child, mode, inspection, backup, budget, &effects)
 	returned = true
 	return result, err
 }
@@ -252,11 +278,12 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 // 参数说明：
 // - child：原池登记的唯一逻辑借用。
 // - mode：固定维护策略。
-// - inspection：检查分支私有报告位置，nil仅允许checkpoint。
+// - inspection：检查分支私有报告位置，不授予业务PRAGMA权限。
+// - backup：备份分支的固定目标及实际候选责任。
 // - budget：原总预算及来源身份。
 // - effects：原实际C调用证据。
 // 返回：完整原生结果和后置权威/预算复验；源原生失败先停止来源，busy不升级为文件损坏。
-func (s *dataSourceState) runMaintenance(child *sourceConnection, mode CheckpointMode, inspection *DatabaseInspection, budget dataSourceBudget, effects *checkpointState) (*CheckpointResult, error) {
+func (s *dataSourceState) runMaintenance(child *sourceConnection, mode CheckpointMode, inspection *DatabaseInspection, backup *backupRequest, budget dataSourceBudget, effects *checkpointState) (*CheckpointResult, error) {
 	state := child.owner.state
 	state.operation <- struct{}{}
 	defer func() {
@@ -273,7 +300,17 @@ func (s *dataSourceState) runMaintenance(child *sourceConnection, mode Checkpoin
 	}
 	var result *CheckpointResult
 	var err error
-	if inspection != nil {
+	if backup != nil {
+		backend, exists := state.backend.(backupBackend)
+		if !exists {
+			return nil, ErrConnectionUnsupported
+		}
+		err = backend.backup(backup, nativeBudget, effects)
+		if backup.origin == BackupOriginSource && err != nil {
+			// 只有原源权威失效等明确证据才保护来源，目标失败与未知归属不能冒充源库损坏。
+			s.stop()
+		}
+	} else if inspection != nil {
 		backend, exists := state.backend.(inspectionBackend)
 		if !exists {
 			return nil, ErrConnectionUnsupported
@@ -291,7 +328,7 @@ func (s *dataSourceState) runMaintenance(child *sourceConnection, mode Checkpoin
 		result, err = backend.checkpoint(mode, nativeBudget, effects)
 	}
 	if err != nil {
-		if err == ErrCheckpoint || err == ErrStatementAuthority || err == ErrTransactionContinuity || err == ErrInspection || err == ErrInspectionIntegrity || err == ErrInspectionForeignKey || err == ErrInspectionVersion {
+		if backup == nil && (err == ErrCheckpoint || err == ErrStatementAuthority || err == ErrTransactionContinuity || err == ErrInspection || err == ErrInspectionIntegrity || err == ErrInspectionForeignKey || err == ErrInspectionVersion) {
 			// 真实源引擎或策略失败不由另建连接掩盖，先停止来源再交付固定失败。
 			s.stop()
 		}

@@ -228,6 +228,10 @@ func OpenConnection(ctx context.Context, file *FileOwner, options ConnectionOpti
 	if err := original.anchorNative(state); err != nil {
 		return nil, err
 	}
+	if original.publication != nil {
+		// 候选必须保留打开阶段的原owner；失败交付返回nil也不能丢失真实C关闭及其历史证据。
+		original.publication.target = &ConnectionOwner{state: state}
+	}
 	timer := time.NewTimer(max(0, time.Until(deadline)))
 	defer timer.Stop()
 	select {

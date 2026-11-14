@@ -28,6 +28,7 @@ type statementBudget struct {
 	done         <-chan struct{}
 	deadline     time.Time
 	connection   *connectionState
+	authority    *connectionState
 	writeStarted *atomic.Bool
 	writeEffects *atomic.Bool
 	transaction  *transactionState
@@ -283,6 +284,12 @@ func (b statementBudget) interrupted() error {
 	b.connection.file.mu.Unlock()
 	if stopped || fileStopped {
 		return ErrConnectionClosed
+	}
+	// 独立备份目标只能延续原来源的资格，目标自己的新连接不能绕过原来源停止。
+	if b.authority != nil {
+		original := b
+		original.connection, original.authority = b.authority, nil
+		return original.interrupted()
 	}
 	return nil
 }

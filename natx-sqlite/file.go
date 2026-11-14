@@ -1,4 +1,4 @@
-// Package natxsqlite 提供SQLite文件权威、受检原生池、有界SQL、环境事务、存储压力、checkpoint及固定完整性检查。
+// Package natxsqlite 提供SQLite文件权威、受检原生池、有界SQL、环境事务、存储压力、固定维护及独立持久备份。
 // 文件权威不代表内容可信；实际原生退出之前持续保留文件锁，宿主必须显式关闭owner。
 package natxsqlite
 
@@ -54,7 +54,7 @@ func (o FileOptions) Validate() error {
 		return ErrFileInvalid
 	}
 	leaf := filepath.Base(o.Path)
-	if leaf == "." || leaf == ".." || leaf == "/" || len(leaf) > 200 {
+	if leaf == "." || leaf == ".." || leaf == "/" || len(leaf) > 200 || strings.HasPrefix(strings.ToLower(leaf), ".nasa-sqlite-") {
 		return ErrFileInvalid
 	}
 	return nil
@@ -68,6 +68,7 @@ type FileOwner struct {
 type fileState struct {
 	mu                 sync.Mutex
 	path               string
+	reservationPath    string
 	id                 uint64
 	reservation        *fileReservation
 	files              *ownedFiles
@@ -80,6 +81,7 @@ type fileState struct {
 	nativeOwners       map[uint64]*connectionState
 	nativeLimit        int
 	pool               *dataSourceState
+	publication        *publicationState
 	logger             *slog.Logger
 	references         int
 	stopping           bool
@@ -409,7 +411,11 @@ func (s *fileState) closeFiles() {
 			return
 		}
 		// 文件关闭已实际确认后才解除本进程权威；稳定锁文件保留原inode，不执行unlink。
-		releaseFileReservation(s.path, s.reservation)
+		path := s.path
+		if s.reservationPath != "" {
+			path = s.reservationPath
+		}
+		releaseFileReservation(path, s.reservation)
 		s.logger.Info("SQLite private file authority released", "operation", "file_closed", "owner_id", s.id)
 		terminalObserved = true
 	}()

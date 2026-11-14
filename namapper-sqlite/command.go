@@ -61,6 +61,7 @@ type commandState struct {
 	options  sqlite.StatementOptions
 	affected uint64
 	total    uint64
+	native   sqlite.StatementObserver
 	faults   [9]nalog.EventGate
 }
 
@@ -109,6 +110,7 @@ func NewCommand(ctx context.Context, client *Client, config CommandConfig) (*Com
 	if err != nil {
 		return nil, ErrMethodMismatch
 	}
+	native := state.native.observers[slot]
 	if _, err := state.source.CheckTransactionScope(ctx, sqlite.TransactionForbidden); err != nil {
 		observePreparation(false)
 		return nil, err
@@ -122,6 +124,7 @@ func NewCommand(ctx context.Context, client *Client, config CommandConfig) (*Com
 		options:  options,
 		affected: affected,
 		total:    total,
+		native:   native,
 	}}
 	observePreparation(true)
 	mapperLogger.Info("SQLite Mapper command bound", "operation", "command_bound", "source_id", state.identity.OwnerID, "method_slot", slot, "max_affected_rows", affected, "max_total_changes", total)
@@ -183,7 +186,8 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 					_ = call.SetPath(core.MapperCallDatabase)
 				}
 				var native *sqlite.SQLResult
-				native, cause = connection.Run(scopeContext, statement)
+				// 原生执行历史在完整SQL收口后发布，之后影响量拒绝或事务回滚不能抹去曾执行的事实。
+				native, cause = connection.RunObserved(scopeContext, statement, &state.native, nil)
 				if cause == nil {
 					// 先确认完整原生元数据，再按两个不同影响范围裁决；RETURNING即使零行仍有列，不能绕过命令合同。
 					stage = CommandResultRejected

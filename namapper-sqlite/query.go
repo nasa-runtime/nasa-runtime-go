@@ -60,6 +60,7 @@ type queryState[T any] struct {
 	options     sqlite.StatementOptions
 	decode      func(context.Context, Row) (T, error)
 	policy      queryPolicy
+	native      sqlite.StatementObserver
 	faults      [11]nalog.EventGate
 }
 
@@ -136,6 +137,7 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 	if err != nil {
 		return nil, ErrMethodMismatch
 	}
+	native := state.native.observers[slot]
 	if _, err := state.source.CheckTransactionScope(ctx, sqlite.TransactionForbidden); err != nil {
 		observePreparation(false)
 		return nil, err
@@ -150,6 +152,7 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 		options:     options,
 		decode:      decode,
 		policy:      policy,
+		native:      native,
 	}}
 	observePreparation(true)
 	mapperLogger.Info("SQLite Mapper query bound", "operation", "query_bound", "source_id", state.identity.OwnerID, "method_slot", slot, "max_rows", options.MaxRows)
@@ -275,7 +278,8 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 					_ = call.SetPath(core.MapperCallDatabase)
 				}
 				var result *sqlite.SQLResult
-				result, cause = connection.Run(mappingContext, statement)
+				// 物理事件只由原生prepare边界登记，逻辑Database路径或先前参数拒绝不构成SQL尝试。
+				result, cause = connection.RunObserved(mappingContext, statement, &state.native, nil)
 				if cause == nil {
 					stage = StageMapping
 					values, mapped, cause = state.collect(mappingContext, result, delivery, &stage)

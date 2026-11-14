@@ -1,6 +1,6 @@
 // Package namappersqlite 提供固定SQLite来源、静态方法的强类型查询、显式写返回、同步结果消费及mandatory写命令。
 // 实际SQL、结果映射与影响量门禁在原受管执行域内完成，不创建隐式事务或交付原生控制权。
-// 固定方法的逻辑统计与独立历史读者不授予业务执行权。
+// 固定方法的逻辑及原生窗口统计与独立历史读者不授予业务执行权。
 package namappersqlite
 
 import (
@@ -32,6 +32,7 @@ type clientState struct {
 	identity sqlite.DataSourceIdentity
 	catalog  core.MapperMethodCatalog
 	calls    *callState
+	native   *nativeState
 }
 
 // NewClient 业务作用：冻结真实SQLite来源与静态方法目录，旧client不按名称回退到同名新owner或其它driver。
@@ -67,6 +68,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(false)
 		return nil, err
 	}
+	native, err := newNativeState(methods)
+	if err != nil {
+		observePreparation(false)
+		return nil, err
+	}
 	if _, err := source.CheckTransactionScope(ctx, sqlite.TransactionForbidden); err != nil {
 		observePreparation(false)
 		return nil, err
@@ -75,6 +81,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		source:   source,
 		identity: identity,
 		catalog:  catalog,
+		native:   native,
 		calls: &callState{
 			observer: observer,
 			reader:   *observer,

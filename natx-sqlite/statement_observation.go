@@ -23,6 +23,8 @@ const (
 
 const StatementOutcomeCount = 4
 const StatementBucketCount = 16
+const DefaultStatementSlowMilliseconds uint64 = 1000
+const MaxStatementSlowMilliseconds uint64 = 300000
 
 var statementLatencyBounds = [...]time.Duration{
 	500 * time.Microsecond,
@@ -55,6 +57,7 @@ type StatementStatistics struct {
 	Rows             uint64
 	DirectChanges    uint64
 	TotalChanges     uint64
+	Slow             uint64
 	Durations        [3]StatementDuration
 	Saturated        bool
 	Skipped          uint64
@@ -70,16 +73,32 @@ type StatementReader struct {
 }
 
 type statementObserverState struct {
-	mu         sync.Mutex
-	statistics StatementStatistics
-	fault      nalog.EventGate
+	mu            sync.Mutex
+	statistics    StatementStatistics
+	fault         nalog.EventGate
+	slowThreshold uint64
 }
 
 // NewStatementObserver 业务作用：为显式原生SQL调用建立无动态标签的固定观察单元，不绑定或持有数据库权限。
 // 参数说明: 无。
-// 返回：独立纯内存观察器；不执行IO、安装全局状态或启动后台采集，使用者应按受信静态用途复用。
+// 返回：采用1000毫秒慢窗口阈值的独立纯内存观察器；不执行IO、安装全局状态或启动后台采集，使用者应按受信静态用途复用。
 func NewStatementObserver() *StatementObserver {
-	return &StatementObserver{state: &statementObserverState{}}
+	return &StatementObserver{state: &statementObserverState{
+		slowThreshold: DefaultStatementSlowMilliseconds,
+	}}
+}
+
+// NewStatementObserverWithSlowThreshold 业务作用：在开始观察前冻结原生慢窗口阈值，避免运行期配置变化重解释已经开始的尝试。
+// 参数说明：
+// - milliseconds：受信静态阈值，合法1至300000毫秒，边界相等也计为慢窗口。
+// 返回：完整独立观察器；非法阈值返回nil和ErrStatementObservation，不执行IO或任何宿主回调。
+func NewStatementObserverWithSlowThreshold(milliseconds uint64) (*StatementObserver, error) {
+	if milliseconds < 1 || milliseconds > MaxStatementSlowMilliseconds {
+		return nil, ErrStatementObservation
+	}
+	return &StatementObserver{state: &statementObserverState{
+		slowThreshold: milliseconds,
+	}}, nil
 }
 
 // Reader 业务作用：固定原观察域的独立只读入口，使公开观察器重赋值或来源关闭后仍可读取原执行历史。
@@ -90,6 +109,16 @@ func (o *StatementObserver) Reader() (*StatementReader, error) {
 		return nil, ErrStatementObservation
 	}
 	return &StatementReader{state: o.state}, nil
+}
+
+// SlowThresholdMilliseconds 业务作用：显式读取原观察域冻结的慢窗口判定基线，不把静态配置伪装成已经执行的事件。
+// 参数说明: 无。
+// 返回：原1至300000毫秒阈值；nil或零值读者拒绝，读取不授予SQL资格或改变历史。
+func (r *StatementReader) SlowThresholdMilliseconds() (uint64, error) {
+	if r == nil || r.state == nil {
+		return 0, ErrStatementObservation
+	}
+	return r.state.slowThreshold, nil
 }
 
 // Snapshot 业务作用：读取单一原生观察域内部自洽的在途、完整终态与延迟分布，不触碰数据库。
@@ -182,6 +211,10 @@ func (s *statementObserverState) finish(outcome StatementOutcome, elapsed uint64
 	defer s.mu.Unlock()
 	stats := &s.statistics
 	stats.Saturated = statementObservationAdd(&stats.Completed[outcome-1], 1) || stats.Saturated
+	// 慢窗口描述真实原生占用，取消或异常已经占用的时间也不能因业务未成功而遗漏。
+	if elapsed >= s.slowThreshold*uint64(time.Millisecond) {
+		stats.Saturated = statementObservationAdd(&stats.Slow, 1) || stats.Saturated
+	}
 	status := 1
 	if outcome == StatementOK {
 		status = 0

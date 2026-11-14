@@ -476,6 +476,11 @@ Open 为零不表示整个 SQL 方法、借用或来源已退出，原 Source �
 Completed 按 `StatementOutcome-1` 索引，固定记录 StatementOK、StatementError、StatementCancelled、StatementPanic。
 完整原生正常成功记 OK，即使外层后来取消或回滚；固定原生失败记 Error，标准取消和 Goexit 记 Cancelled，
 panic 保留原值并记 Panic，包括 panic(nil)。未进入 prepare 的资格、池或参数拒绝不增加完成量。
+默认慢窗口阈值为1000毫秒；`NewStatementObserverWithSlowThreshold(milliseconds)` 可在启动期冻结
+1至300000毫秒阈值，零或超出范围拒绝。Reader.SlowThresholdMilliseconds() 单独读取原静态基线，
+不把配置放入初始全零执行统计。Statistics.Slow 在完整原生窗口耗时大于或等于阈值时增加，
+包含成功、失败、取消和异常展开，并与同次终态一起发布；它不是成功数或提交量。
+纯慢窗口计数不运行日志、通知或宿主回调，观察器公开重赋值不会重解释原读者及运行中窗口的阈值。
 Rows、DirectChanges、TotalChanges 只累计原生完整成功的返回行数与影响量，失败不记录部分候选；
 这些执行事实均不是最终交付、事务提交或持久成功的证明。
 

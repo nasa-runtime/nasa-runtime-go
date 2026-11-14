@@ -381,7 +381,7 @@ func observeTransaction(transaction *transactionState, source *dataSourceState, 
 	index, level := 0, slog.LevelError
 	if cause == context.Canceled {
 		index, level = 1, slog.LevelDebug
-	} else if cause == context.DeadlineExceeded || cause == ErrStoragePressure || cause == ErrBorrowClosed || cause == ErrBorrowScope || cause == ErrBorrowUnjoined || cause == ErrTransactionRequired || cause == ErrTransactionSource || cause == ErrTransactionMode || cause == ErrTransactionRollbackOnly || cause == ErrDataSourceClosed || cause == ErrDataSourceAcquire || cause == ErrDataSourceCapacity {
+	} else if cause == context.DeadlineExceeded || cause == ErrStatementResult || cause == ErrStoragePressure || cause == ErrBorrowClosed || cause == ErrBorrowScope || cause == ErrBorrowUnjoined || cause == ErrTransactionRequired || cause == ErrTransactionSource || cause == ErrTransactionMode || cause == ErrTransactionRollbackOnly || cause == ErrDataSourceClosed || cause == ErrDataSourceAcquire || cause == ErrDataSourceCapacity {
 		index, level = 1, slog.LevelWarn
 	}
 	if commit == CommitUnknown || rollback == RollbackUnconfirmed {

@@ -29,6 +29,8 @@ type DataSourceOptions struct {
 	AcquireTimeout     time.Duration
 	OperationTimeout   time.Duration
 	TransactionTimeout time.Duration
+	MaxResultRows      int
+	MaxResultBytes     int
 	MinFreeBytes       uint64
 	MaxWALBytes        uint64
 }
@@ -107,7 +109,7 @@ type DataSourceSnapshot struct {
 
 // DefaultDataSourceOptions 业务作用：为独立文件数据源提供有限池和总预算，文件路径与创建权限仍由宿主显式决定。
 // 参数说明: 无。
-// 返回：四连接/预热一连接、取池3秒、普通操作及独立事务各30秒、WAL/FULL与64MiB可用空间/256MiB WAL阈值；尚未取得资源。
+// 返回：四连接/预热一连接、取池3秒、普通操作及独立事务各30秒、结果10000行/16MiB、WAL/FULL与64MiB可用空间/256MiB WAL阈值；尚未取得资源。
 func DefaultDataSourceOptions() DataSourceOptions {
 	return DataSourceOptions{
 		Connection:         DefaultConnectionOptions(),
@@ -116,6 +118,8 @@ func DefaultDataSourceOptions() DataSourceOptions {
 		AcquireTimeout:     3 * time.Second,
 		OperationTimeout:   30 * time.Second,
 		TransactionTimeout: 30 * time.Second,
+		MaxResultRows:      10000,
+		MaxResultBytes:     16 * 1024 * 1024,
 		MinFreeBytes:       64 * 1024 * 1024,
 		MaxWALBytes:        256 * 1024 * 1024,
 	}
@@ -123,7 +127,7 @@ func DefaultDataSourceOptions() DataSourceOptions {
 
 // Validate 业务作用：在任何文件或日志IO之前核对完整来源声明，避免初始化一半才发现无界容量或非法策略。
 // 参数说明: 无。
-// 返回：文件、原生策略、1至64物理容量、正整毫秒预算及至少4096字节WAL阈值成立才nil；事务总期限至多一小时，其它来源预算至多一分钟，MinConnections为零仍需首连确认。
+// 返回：文件、原生策略、1至64物理容量、正整毫秒预算及至少4096字节WAL阈值成立才nil；事务总期限至多一小时，其它来源预算至多一分钟，结果1至1000000行/1KiB至64MiB，MinConnections为零仍需首连确认。
 func (o DataSourceOptions) Validate() error {
 	if o.File.Validate() != nil || o.Connection.Validate() != nil || o.MaxConnections <= 0 || o.MaxConnections > MaxNativeConnections || o.MinConnections < 0 || o.MinConnections > o.MaxConnections || o.MaxWALBytes < 4096 {
 		return ErrDataSourceOptions
@@ -134,6 +138,9 @@ func (o DataSourceOptions) Validate() error {
 		}
 	}
 	if o.TransactionTimeout <= 0 || o.TransactionTimeout > time.Hour || o.TransactionTimeout%time.Millisecond != 0 {
+		return ErrDataSourceOptions
+	}
+	if o.MaxResultRows < 1 || o.MaxResultRows > MaxStatementRows || o.MaxResultBytes < 1024 || o.MaxResultBytes > MaxStatementOutput {
 		return ErrDataSourceOptions
 	}
 	return nil

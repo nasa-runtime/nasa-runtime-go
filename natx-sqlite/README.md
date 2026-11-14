@@ -62,6 +62,19 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
 
 最终来源日志后再次复验原文件身份、取消与固定期限，拒绝迟到结果。一次写入可能在取消、结果拒绝、context 或日志异常前已经生效，`ExecutionError.MayHaveWritten` 与下文单语句合同一致；来源不自动重试写入，不因回池或关闭恢复旧调用资格。源 owner 和公开使用句柄重赋不能更换已经捕获的原实例，关闭后的身份与能力只是历史描述。
 
+### 来源级业务结果上限
+
+DataSourceOptions.MaxResultRows缺省10000，范围1至1000000；MaxResultBytes缺省16MiB，范围1KiB至64MiB。
+实际业务SQL同时受原来源及Statement声明约束，行数和字节各取较小值，不改写原Statement。
+Source.Run、借用及事务Connection、只读资格检查与同步Stream共用这份原来源政策；Mapper实际SQL沿同一路径执行。
+游标仍累计全部已复制行，不因逐行交付而重置预算。只读资格检查只对实际元数据计费，不执行step或虚构行数。
+
+字节计费使用SQLResult.MaterializedBytes的逻辑复制合同，包含列元数据、行结构、单元格结构及载荷，
+不能解释为数据库文件、RSS、缓存编码或业务自行保留副本的总内存。该计费比只累计TEXT/BLOB及标量载荷更严格。
+来源业务上限不缩小内部迁移历史与维护操作的独立预算，不能以配置小行数跳过完整历史门禁。
+超过上限返回ErrStatementResult，不交付成功缓冲；流可能已有消费副作用，写入可能已经发生。
+活跃事务保留失败，忽略结果错误不能恢复提交资格；已确认写入与回滚仍以实际执行证据为准。
+
 ### 可观察的来源准备
 
 `NewDataSourcePreparation(name, options)` 纯内存验证并冻结名称和完整声明，不执行文件、context或日志IO。

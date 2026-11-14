@@ -90,17 +90,18 @@ func (e *CheckpointError) Unwrap() error {
 // - mode：PASSIVE/FULL/RESTART/TRUNCATE之一，busy是实际未完成事实，不撤销已有提交。
 // 返回：实际结果及最终权威/预算成立才交付；CheckpointError保留可能改动和原生完成证据，不自动重试或删除活动WAL。
 func (o *DataSourceOwner) Checkpoint(ctx context.Context, mode CheckpointMode) (result *CheckpointResult, err error) {
-	return o.maintain(ctx, mode, nil, nil)
+	return o.maintain(ctx, mode, nil, nil, nil)
 }
 
-// maintain 业务作用：让固定checkpoint、只读检查与独立备份共用原维护门、连接及真实终态责任，不在日志或取消时提前归还。
+// maintain 业务作用：让固定checkpoint、只读检查、历史快照与独立备份共用原维护门、连接及真实终态责任，不在日志或取消时提前归还。
 // 参数说明：
 // - ctx：原独立维护预算。
 // - mode：checkpoint固定模式，检查分支不使用它授予其它权限。
-// - inspection：检查分支固定的私有报告位置；检查与备份均为nil才执行checkpoint。
+// - inspection：检查分支固定的私有报告位置；检查、备份与历史均为nil才执行checkpoint。
 // - backup：固定备份目标及候选责任；非nil时不执行checkpoint或检查分支。
+// - history：可选固定SQLx历史读取，不授予迁移写入权，完整快照及收口仍保留原维护责任。
 // 返回：完整成功后由对应包装交付私有报告；内部错误携带原生阶段，公开包装转换为对应固定错误。
-func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, inspection *DatabaseInspection, backup *backupRequest) (result *CheckpointResult, err error) {
+func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, inspection *DatabaseInspection, backup *backupRequest, history *migrationHistoryRequest) (result *CheckpointResult, err error) {
 	var original *dataSourceState
 	if o != nil {
 		original = o.state
@@ -156,7 +157,9 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 		if original != nil {
 			sourceID = original.identity.OwnerID
 		}
-		if backup != nil {
+		if history != nil {
+			observeMigrationHistory(sourceID, history, err, returned)
+		} else if backup != nil {
 			observeBackup(original, err, backup, &effects)
 		} else if err != nil || !returned {
 			observeMaintenance(sourceID, err, &effects, false, inspection != nil)
@@ -183,7 +186,9 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 		if returned && err == nil && budgetReady {
 			if late := sourceBorrowDelivery(original, budget); late != nil {
 				result, err = nil, late
-				if backup != nil {
+				if history != nil {
+					observeMigrationHistory(sourceID, history, late, false)
+				} else if backup != nil {
 					observeBackup(original, late, backup, &effects)
 				} else {
 					observeMaintenance(sourceID, late, &effects, false, inspection != nil)
@@ -218,12 +223,16 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 		returned = true
 		return nil, marked.refuse(ErrBorrowScope)
 	}
-	if inspection == nil && backup == nil && (mode > CheckpointTruncate || original.file.state.readOnly) {
+	if inspection == nil && backup == nil && history == nil && (mode > CheckpointTruncate || original.file.state.readOnly) {
 		returned = true
 		if mode > CheckpointTruncate {
 			return nil, ErrCheckpointMode
 		}
 		return nil, ErrStatementAuthority
+	}
+	if history != nil && (history.maximum < 1 || history.maximum > MaxMigrationHistoryRecords) {
+		returned = true
+		return nil, ErrMigrationHistoryOptions
 	}
 	deadline := started.Add(original.options.OperationTimeout)
 	if parent, exists := ctx.Deadline(); exists && parent.Before(deadline) {
@@ -246,7 +255,11 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 	case original.maintenance <- struct{}{}:
 		gate = true
 	case <-budget.done:
+		cause := budget.check()
 		returned = true
+		if cause != nil {
+			return nil, cause
+		}
 		return nil, context.Canceled
 	case <-original.stopped:
 		returned = true
@@ -269,7 +282,7 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 		return nil, err
 	}
 	held = true
-	result, err = original.runMaintenance(child, mode, inspection, backup, budget, &effects)
+	result, err = original.runMaintenance(child, mode, inspection, backup, history, budget, &effects)
 	returned = true
 	return result, err
 }
@@ -280,10 +293,11 @@ func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, ins
 // - mode：固定维护策略。
 // - inspection：检查分支私有报告位置，不授予业务PRAGMA权限。
 // - backup：备份分支的固定目标及实际候选责任。
+// - history：只读历史分支的固定上限与私有完整报告。
 // - budget：原总预算及来源身份。
 // - effects：原实际C调用证据。
-// 返回：完整原生结果和后置权威/预算复验；源原生失败先停止来源，busy不升级为文件损坏。
-func (s *dataSourceState) runMaintenance(child *sourceConnection, mode CheckpointMode, inspection *DatabaseInspection, backup *backupRequest, budget dataSourceBudget, effects *checkpointState) (*CheckpointResult, error) {
+// 返回：完整原生结果和后置权威/预算复验；原策略或连续性失证先停止来源，历史不兼容只拒绝快照，busy不升级为文件损坏。
+func (s *dataSourceState) runMaintenance(child *sourceConnection, mode CheckpointMode, inspection *DatabaseInspection, backup *backupRequest, history *migrationHistoryRequest, budget dataSourceBudget, effects *checkpointState) (*CheckpointResult, error) {
 	state := child.owner.state
 	state.operation <- struct{}{}
 	defer func() {
@@ -300,7 +314,17 @@ func (s *dataSourceState) runMaintenance(child *sourceConnection, mode Checkpoin
 	}
 	var result *CheckpointResult
 	var err error
-	if backup != nil {
+	if history != nil {
+		backend, exists := state.backend.(migrationHistoryBackend)
+		if !exists {
+			return nil, ErrConnectionUnsupported
+		}
+		var report *MigrationHistory
+		report, err = backend.migrationHistory(history.maximum, nativeBudget, effects)
+		if err == nil {
+			history.report = *report
+		}
+	} else if backup != nil {
 		backend, exists := state.backend.(backupBackend)
 		if !exists {
 			return nil, ErrConnectionUnsupported

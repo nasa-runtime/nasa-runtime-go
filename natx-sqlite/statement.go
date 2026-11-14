@@ -63,6 +63,7 @@ type statementState struct {
 	options       StatementOptions
 	readonlyCheck bool
 	stream        *streamPlan
+	historyLayout bool
 }
 
 type SQLResult struct {

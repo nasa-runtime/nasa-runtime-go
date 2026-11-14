@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、同步只读游标流、环境事务、原生执行观察、存储压力准入、固定维护、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布。强类型只读查询与事务内写命令由独立的 [namapper-sqlite](../namapper-sqlite/README.md) 绑定本组件来源；当前没有迁移 API。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、同步只读游标流、环境事务、原生执行观察、存储压力准入、固定维护、SQLx迁移历史只读快照、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布。强类型只读查询与事务内写命令由独立的 [namapper-sqlite](../namapper-sqlite/README.md) 绑定本组件来源；当前不应用迁移脚本。
 
 ## 独立数据源与池
 
@@ -333,11 +333,52 @@ checkpoint 绕过业务写压力门禁以保留恢复路径，完成后按真实
 
 `owner.Inspect(ctx)` 在同一个维护门内，顺序执行固定 `PRAGMA main.quick_check`、`PRAGMA main.foreign_key_check` 和 `PRAGMA main.user_version`。只读来源也可调用；普通 DataSource 使用句柄不取得这项维护权限。调用必须来自独立 context，进入受管事务或普通借用时先拒绝并保留原域失败。取维护门、取池、全部检查、真实 statement 关闭、存储采样和终态日志共享原预算及实际责任。
 
-只有 quick_check 返回唯一的 `ok`、外键检查没有行、user_version 返回唯一非负 uint32 时，才交付 `DatabaseInspection.UserVersion`。检查只复制判定需要的最小证据，外键或错误行不收集为无界集合，也不写入日志。授权窗口仅允许当条固定只读 PRAGMA 及必要读取，不授予设置值、业务 SQL 或下一条命令其它权限；所有 statement 实际 finalize 后恢复原安全策略。
+只有 quick_check 返回唯一的 `ok`、外键检查没有行、user_version 返回唯一非负 uint32 时，才交付 `DatabaseInspection.UserVersion`。检查只复制判定需要的最小证据，外键或错误行不收集为无界集合，也不写入日志。授权窗口仅允许当条固定只读 PRAGMA 及必要读取；quick_check核对SQLx默认值时另允许无副作用的CURRENT_TIMESTAMP函数，不授予其它函数、设置值、业务 SQL 或下一条命令其它权限；所有 statement 实际 finalize 后恢复原安全策略。
 
 `InspectionError` 默认展示保持固定摘要，可显式识别 ErrInspection、ErrInspectionIntegrity、ErrInspectionForeignKey、ErrInspectionVersion 或取消。Completed 表示原生固定检查阶段曾全部通过，不能代替最终文件身份、原预算和交付检查；交付失败时不返回部分报告。结构、约束、schema 标识或源引擎失证会先停止来源，宿主必须核对原文件并明确决定后续处置，组件不修改错误数据或自动重新开放。
 
 检查结果是实际观察证据，不提供跨业务并发的一致快照，不保证检查后数据库不再变化，也不是备份、密码学校验或恶意内容可信证明。宿主应在受控启动或维护阶段组织它与业务入口的先后顺序。检查成功不代表 checkpoint 的忙碌读者已退出，不清除这项独立的 busy 事实。取消和日志异常仍等待真实资源收口，不能提前释放维护门或文件权威。
+
+## SQLx 迁移历史只读快照
+
+`source.ReadMigrationHistory(ctx, options)` 使用原 Source 的维护互斥、池和物理连接，在独立
+BEGIN DEFERRED 快照内核验并读取 `main._sqlx_migrations`，返回前确认 ROLLBACK 与安全策略恢复。
+普通 DataSource 只取得这项固定读取能力，不取得 owner、提交或历史写入权限。只读来源也可读取。
+调用必须来自独立 context；业务事务、普通借用、封闭域或其它后端 SQL 域拒绝并保留原域失败。
+门等待、取池、全部查询、真实清理、采样与终态日志共用原 Source 的固定总期限，不自动重试。
+
+建议从 `DefaultMigrationHistoryOptions()` 开始设置 MaxRecords，合法范围为 1 至 1024，默认 1024。
+原配置在任何宿主回调前固定，不接受请求表名、SQL 或 PRAGMA。累计记录超过上限时整体拒绝，
+不以截断前缀冒充完整历史；schema 对象最多 64 项，schema 与布局各有 64KiB 完整复制预算，
+记录复制最多 512KiB，仍受完整原生类型和字节门禁。
+
+`MigrationHistory.Exists=false` 区分缺表；有表时返回独立有序的 Records。每条 MigrationRecord 包含
+正 int64 Version、固定 `[48]byte` Checksum 与 Success。Success=false 保留未完成事实，不当作成功，
+具体 dirty、drift、extra 和计划前缀由 [namigrate-sqlite](../namigrate-sqlite/README.md) 的计划比较裁决。
+本次读取不提供后续 Apply 或启动路由权限，也不保持数据库快照直到调用者以后执行其它动作。
+
+读取只接受 SQLx 的真实历史表及其自动索引，拒绝同名 view、关联 trigger 和额外用户索引。
+六列依次为 version BIGINT、description TEXT、installed_on TIMESTAMP、success BOOLEAN、
+checksum BLOB、execution_time BIGINT，首列为唯一主键，其余列 NOT NULL，全部 hidden=0。
+表名与类型按 ASCII 不区分大小写；列名要求 SQLx 默认的小写形式，包括空表。
+这项明确约束避免空表通过后，有记录时其它按规范列名读取的实现才拒绝，不能据布局大小写比较推断
+所有实现的接受范围完全相同。固定复制预算同样是本入口的额外有界接入约束。
+
+实际记录要求 typeof(version)=integer 且大于零、success 为整数 0 或 1、checksum 为恰好 48 字节
+BLOB、description 与 installed_on 为 TEXT、execution_time 为不小于 -1 的整数，版本严格递增。
+同一 SQLite 快照覆盖 schema、布局、类型检查和记录查询，外部连接在其间提交的修改不会混入本报告；
+之后的新调用会取得新的快照，报告不提供与未来写入的原子性保证。
+
+MigrationHistoryError 的 Completed 只在原生完整读取及物理快照收口成立时为 true，最终交付仍可因
+迟到取消或 Source 终态失败而拒绝；NativeCode 仅保留明确的实际查询故障码，零不是成功证明。
+普通错误、格式化与日志不输出路径、版本、checksum 或 schema 材料。完整完成 INFO，容量、资格和
+期限拒绝 WARN，取消 DEBUG，历史不兼容及真实失败 ERROR，固定门禁保留抑制和恢复事件。
+历史不兼容只拒绝该快照；事务连续性或策略失证先停止原权威，不能靠换连接继续。
+
+取消、panic、Goexit 或 Close 等待超时不解除实际快照责任。清理使用原连接的独立有限回滚预算，
+必须确认 ROLLBACK 与安全策略恢复，不能把业务期限到达当作原生已经退出。
+业务 Statement 仍拒绝 `_sqlx_migrations` 写入和任意 PRAGMA；固定 table_xinfo 许可只属于内部历史读取。
+本入口不创建历史、应用脚本或提交迁移事务，不提供整批迁移运行门禁。
 
 ## 独立持久备份
 
@@ -688,7 +729,7 @@ Durations 依次为成功、失败和取消，Panic 归入失败；每个 Statem
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查，`BackupTo` 形成独立持久副本，`RestoreToNew` 恢复到不存在的新文件。静态强类型只读查询及事务内写命令可使用 namapper-sqlite，本组件不安装 Mapper 目录。当前不提供全局命名注册、应用装配、拥有型异步流、迁移、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查，`BackupTo` 形成独立持久副本，`RestoreToNew` 恢复到不存在的新文件。静态强类型只读查询及事务内写命令可使用 namapper-sqlite，本组件不安装 Mapper 目录。当前不提供全局命名注册、应用装配、拥有型异步流、迁移脚本应用、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

@@ -67,7 +67,7 @@ func (e *InspectionError) Unwrap() error {
 // 返回：quick_check唯一ok、外键检查无行且user_version为uint32时交付报告；失败不交付部分证据，结构或约束失证停止来源。
 func (o *DataSourceOwner) Inspect(ctx context.Context) (*DatabaseInspection, error) {
 	report := &DatabaseInspection{}
-	_, err := o.maintain(ctx, CheckpointPassive, report, nil)
+	_, err := o.maintain(ctx, CheckpointPassive, report, nil, nil)
 	if failure, exists := err.(*CheckpointError); exists {
 		return nil, &InspectionError{
 			Completed:  failure.Completed,

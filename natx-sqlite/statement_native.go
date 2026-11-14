@@ -18,6 +18,9 @@ import (
 // - budget：原固定执行预算，原生回调只读取其纯框架状态。
 // 返回：完整缓冲或游标累计逻辑字节与行数，或只读列元数据；逐行交付可能先于最终失败，检查不执行step，失败无成功统计，取消等待实际finalize退出。
 func (b *sqliteConnectionBackend) execute(plan *statementState, budget statementBudget) (result *SQLResult, mayWrite bool, err error) {
+	if plan.historyLayout && (plan.sql != migrationHistoryLayoutSQL || plan.options.Write || len(plan.values) != 0 || plan.readonlyCheck || plan.stream != nil) {
+		return nil, false, ErrStatementAuthority
+	}
 	if b.transaction != budget.transaction || (sqlite.Xsqlite3_get_autocommit(b.tls, b.connection) != 0) != (budget.transaction == nil) {
 		budget.connection.stop()
 		return nil, false, ErrTransactionContinuity
@@ -32,6 +35,9 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 		budget:      budget,
 		write:       plan.options.Write,
 		busyTimeout: b.options.BusyTimeout,
+	}
+	if plan.historyLayout {
+		operation.inspection = 4
 	}
 	if _, exists := nativeStatements.LoadOrStore(b.connection, operation); exists {
 		budget.connection.stop()

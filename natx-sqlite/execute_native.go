@@ -96,13 +96,22 @@ func statementAuthorization(tls *libc.TLS, connection uintptr, action int32, fir
 	left, right := libc.GoString(first), libc.GoString(second)
 	if state.inspection != 0 {
 		// 检查只编译框架固定只读PRAGMA，拒绝设置值及任何写入动作，权限不扩散到业务或下一命令。
+		if state.inspection == 1 && action == sqlite.SQLITE_FUNCTION && strings.EqualFold(right, "current_timestamp") {
+			// quick_check会重新核对SQLx历史的CURRENT_TIMESTAMP默认值；只开放该无副作用时钟函数，不授予其它函数或写权限。
+			return sqlite.SQLITE_OK
+		}
 		pragma := "quick_check"
+		argument := ""
 		if state.inspection == 2 {
 			pragma = "foreign_key_check"
 		} else if state.inspection == 3 {
 			pragma = "user_version"
+		} else if state.inspection == 4 {
+			// 只有内部固定main历史布局语句取得table_xinfo权限，不能把它扩散为业务PRAGMA或任意表检查。
+			pragma = "table_xinfo"
+			argument = "_sqlx_migrations"
 		}
-		if action == sqlite.SQLITE_READ || action == sqlite.SQLITE_SELECT || action == sqlite.SQLITE_PRAGMA && left == pragma && right == "" {
+		if action == sqlite.SQLITE_READ || action == sqlite.SQLITE_SELECT || action == sqlite.SQLITE_PRAGMA && left == pragma && right == argument {
 			return sqlite.SQLITE_OK
 		}
 		return sqlite.SQLITE_DENY

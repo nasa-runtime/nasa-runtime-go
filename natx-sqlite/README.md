@@ -466,6 +466,8 @@ _ = result.Rows
 
 `SQLResult` 只有完整消费、实际 finalize、安全策略恢复、原身份及最终预算复验通过才交付；失败不返回部分行。Columns、Rows、文本和 BLOB 均可独立持有，不包含仍借用原生内存的视图。读取的实数须有限，文本须 UTF-8。`ReadOnly` 是实际编译事实，`Changes` 为本条执行期间的 `sqlite3_total_changes64` 差值，包含 trigger 与外键级联影响。
 
+`MaterializedBytes` 是该完整结果按本次 `MaxBytes` 政策实际扣费的逻辑字节，包含列名、列与行结构、每个 `SQLValue` 及文本/BLOB 载荷；无列无行的结果为零，空集合仍计列元数据。它不包括引擎内部内存或分配器额外成本，不是编码后缓存大小。该数字不随结果副本后续改写而重算，也不证明事务已经提交；失败不交付数字或部分结果，仅编译的 `CheckReadOnly` 不提供完整结果字节事实。
+
 `DirectChanges` 是本条 INSERT、UPDATE 或 DELETE 直接影响的行数，按 `sqlite3_changes64` 读取，不包含 trigger、外键动作或 REPLACE 为解决冲突而删除的行；通过 INSTEAD OF trigger 写视图的直接影响量为零。没有本条累计变更时归零，避免 SELECT、DDL 或 CREATE TABLE AS SELECT 继承连接上一次 DML 的计数；不一致或负计数拒绝交付。两种计数都不是外层事务提交证明，也不能用于估算完整磁盘写入量。获取具体新主键应显式使用 RETURNING，不推断历史 last_insert_rowid。
 
 `ExecutionError` 支持 `errors.Is` 识别固定类别及取消/期限。`MayHaveWritten` 表示非只读 statement 已进入实际 step，失败不能据此推断提交或回滚。锁竞争、结果过限、取消、finalize、身份检查、context 回调或终态日志期间都可能发生在写入之后；返回失败或没有结果不证明数据未提交。写入开始后的正常失败会先停止这一连接复用，再记录固定诊断。宿主须核对实际数据库事实或执行自身幂等/补偿规则，不能直接重试。context 或日志异常退出同样撤销连接准入并沿 defer 完成真实责任。

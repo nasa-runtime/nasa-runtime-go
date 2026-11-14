@@ -15,7 +15,7 @@ import (
 // 参数说明：
 // - plan：原冻结SQL、绑定及读写/结果预算，只读检查计划禁止进入step。
 // - budget：原固定执行预算，原生回调只读取其纯框架状态。
-// 返回：独立完整结果或只读列元数据、直接及累计影响量与可能已写入事实；检查不执行step，失败无部分结果，取消等待实际finalize退出。
+// 返回：独立完整结果及其原预算逻辑字节，或只读列元数据；直接及累计影响量不是提交事实，检查不执行step，失败无部分结果，取消等待实际finalize退出。
 func (b *sqliteConnectionBackend) execute(plan *statementState, budget statementBudget) (result *SQLResult, mayWrite bool, err error) {
 	if b.transaction != budget.transaction || (sqlite.Xsqlite3_get_autocommit(b.tls, b.connection) != 0) != (budget.transaction == nil) {
 		budget.connection.stop()
@@ -187,6 +187,7 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 			return nil, mayWrite, ErrStatementResult
 		}
 	}
+	result.MaterializedBytes = uint64(plan.options.MaxBytes - remaining)
 	return result, mayWrite, nil
 }
 

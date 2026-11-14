@@ -70,6 +70,8 @@ type SQLResult struct {
 	ReadOnly      bool
 	Changes       int64
 	DirectChanges int64
+	// MaterializedBytes 是完整结果按原MaxBytes政策已扣费的逻辑字节，包含元数据、行结构及有效载荷，不代表引擎或分配器实际内存。
+	MaterializedBytes uint64
 }
 
 // ExecutionError 只保存固定失败类别与已开始写入的可能性，不保存SQLite错误正文或SQL材料。

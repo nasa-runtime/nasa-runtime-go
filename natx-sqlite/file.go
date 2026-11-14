@@ -1,4 +1,4 @@
-// Package natxsqlite 提供SQLite私有文件权威、受检原生池、有界单语句SQL、同步连接借用及环境事务。
+// Package natxsqlite 提供SQLite私有文件权威、受检原生池、有界SQL、连接借用、环境事务及磁盘/WAL压力准入。
 // 文件权威不代表内容可信；实际原生退出之前持续保留文件锁，宿主必须显式关闭owner。
 package natxsqlite
 

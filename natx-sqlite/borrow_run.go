@@ -149,7 +149,7 @@ func logBorrowFailure(index int, operation string, sourceID uint64, reason error
 	level, category := slog.LevelError, "execution_failed"
 	if reason == context.Canceled {
 		level, category = slog.LevelDebug, "canceled"
-	} else if reason == context.DeadlineExceeded || reason == ErrBorrowClosed || reason == ErrBorrowScope || reason == ErrBorrowBusy || reason == ErrBorrowUnjoined || reason == ErrDataSourceClosed || reason == ErrDataSourceAcquire || reason == ErrDataSourceCapacity {
+	} else if reason == context.DeadlineExceeded || reason == ErrStoragePressure || reason == ErrBorrowClosed || reason == ErrBorrowScope || reason == ErrBorrowBusy || reason == ErrBorrowUnjoined || reason == ErrDataSourceClosed || reason == ErrDataSourceAcquire || reason == ErrDataSourceCapacity {
 		level, category = slog.LevelWarn, "admission_rejected"
 	}
 	if decision := borrowFaults[index].Failure(); decision.Emit {

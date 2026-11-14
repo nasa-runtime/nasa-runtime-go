@@ -58,7 +58,7 @@ func (s *DataSource) Run(ctx context.Context, statement *Statement) (result *SQL
 			fixed := fixedStatementReason(err)
 			if fixed == context.Canceled {
 				level, reason = slog.LevelDebug, "canceled"
-			} else if fixed == context.DeadlineExceeded || fixed == ErrDataSourceAcquire || fixed == ErrDataSourceCapacity || fixed == ErrDataSourceClosed || fixed == ErrBorrowScope || fixed == ErrBorrowClosed {
+			} else if fixed == context.DeadlineExceeded || fixed == ErrDataSourceAcquire || fixed == ErrDataSourceCapacity || fixed == ErrDataSourceClosed || fixed == ErrBorrowScope || fixed == ErrBorrowClosed || fixed == ErrStoragePressure {
 				level, reason = slog.LevelWarn, "admission_rejected"
 			}
 			if decision := dataSourceFaults[3].Failure(); decision.Emit {

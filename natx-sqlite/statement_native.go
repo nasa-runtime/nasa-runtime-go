@@ -124,6 +124,12 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 		Columns:  columns,
 		ReadOnly: readonly,
 	}
+	if source := b.file.pool; source != nil {
+		// 只按实际编译的读写事实裁决压力；已接受事务的提交/回滚另走清理权，不能让压力阻断恢复。
+		if err := source.checkStorage(!readonly); err != nil {
+			return nil, false, err
+		}
+	}
 	before := sqlite.Xsqlite3_total_changes64(b.tls, b.connection)
 	for {
 		if err := budget.interrupted(); err != nil {

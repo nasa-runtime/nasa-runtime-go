@@ -88,7 +88,7 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 				level, reason, source = slog.LevelDebug, "canceled", 1
 			} else if fixedStatementReason(err) == context.DeadlineExceeded {
 				level, reason, source = slog.LevelWarn, "deadline_exceeded", 1
-			} else if fixedStatementReason(err) == ErrStatementCapacity || fixedStatementReason(err) == ErrConnectionClosed || fixedStatementReason(err) == ErrStatementResult || fixedStatementReason(err) == ErrStatementBusy || fixedStatementReason(err) == ErrBorrowScope || fixedStatementReason(err) == ErrBorrowClosed {
+			} else if fixedStatementReason(err) == ErrStatementCapacity || fixedStatementReason(err) == ErrConnectionClosed || fixedStatementReason(err) == ErrStatementResult || fixedStatementReason(err) == ErrStatementBusy || fixedStatementReason(err) == ErrBorrowScope || fixedStatementReason(err) == ErrBorrowClosed || fixedStatementReason(err) == ErrStoragePressure {
 				level, reason, source = slog.LevelWarn, "admission_or_result_rejected", 1
 			}
 			if decision := statementFaults[source].Failure(); decision.Emit {

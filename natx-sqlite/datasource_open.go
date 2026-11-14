@@ -136,6 +136,9 @@ func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (own
 			return nil, ErrConnectionPolicy
 		}
 	}
+	if err := original.checkStorage(false); err != nil {
+		return nil, err
+	}
 	if err := original.file.Check(); err != nil {
 		return nil, err
 	}

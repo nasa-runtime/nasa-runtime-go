@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、单语句 SQL、同步连接借用、环境事务和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威；当前没有 Mapper、迁移或备份 API。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、单语句 SQL、同步连接借用、环境事务、磁盘/WAL 压力准入和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。当前没有 Mapper、迁移或备份 API。
 
 ## 独立数据源与池
 
@@ -109,6 +109,20 @@ err = source.Transaction(requestContext, natxsqlite.TransactionImmediate, func(s
 提交未知或回滚未确认会先停止整个来源，再记录固定诊断；宿主须关闭原 owner、核对实际数据并决定是否重新建立来源。真实 C 关闭成功只证明物理责任退出，不把未知事务结果改成已确认。实际 COMMIT 已确认后才发生的取消或交付检查失败，错误仍保留 CommitConfirmed，框架不再次回滚、不重放事务。异常退出没有正常错误返回通道，业务应同时考虑已发生提交与自身幂等规则。
 
 事务中的业务 SQL 继续拒绝任意 BEGIN/COMMIT/ROLLBACK/SAVEPOINT，只有框架固定控制命令取得对应原生授权。`WithConnection` 是独立普通借用，在环境事务内拒绝；当前没有事务连接槽公共回调、提交后通知、持久 Outbox 或跨库原子性。本包事务也参与共享后端 context 门禁，natx 的独立控制或 SQL 入口不能脱离原事务取池或写入。
+
+## 磁盘与 WAL 压力
+
+`DataSourceOptions.MinFreeBytes` 默认 64 MiB，`MaxWALBytes` 默认 256 MiB。前者可为零，后者至少 4096 字节，配置在文件打开前整体验证并按值固定。可用空间小于 MinFreeBytes 或 WAL 字节数大于等于 MaxWALBytes 时，来源返回 `ErrStoragePressure` 拒绝实际写入；低空间优先于 WAL 压力分类。阈值是写入前的准入条件，不是磁盘预留，也不是单次写入量上限：已经开始的写入可能越过阈值，SQLite 仍可能遇到 FULL 或 IO 错误。
+
+来源启动及每条业务 SQL 真正 step 前采样。磁盘数据来自被文件权威保活的原目录 fd，使用当前账号可用块数和平台块/fragment 单位；宽乘积按 uint64 饱和。WAL 元数据通过原目录的相对名字取得，明确不跟随符号链接，并沿用私有普通单链接文件检查；已不存在为零。身份或权限失效先永久停止来源，不作为可自动恢复的普通压力。
+
+准入采用实际 `sqlite3_stmt_readonly`，不根据 SQL 文本或 Write 声明猜测读写。已知压力下仍允许真正读取，即使可写来源的计划声明 Write 但实际编译为只读；只读文件仍遵守其原写合同拒绝。统计不可用返回 `ErrStorageObservation`，不把失败解释为零 WAL 或充足空间。独立 `AcquireFile`/`OpenConnection` 没有来源配置；本压力门禁只对 `OpenOwned` 建立的受管来源生效。
+
+环境事务中的写入拒绝会保留 rollback-only，不能吞掉后提交；已经接纳的物理事务仍可沿原权限执行 COMMIT 或 ROLLBACK，避免压力阻断清理。普通空间/WAL 压力可在后来实际样本恢复后解除，不关闭整个来源；文件失权、未知事务和未确认物理关闭仍沿各自永久保护合同。
+
+`source.Snapshot().Storage` 不执行 IO，提供最近已发布样本：Observed、Sequence、AvailableBytes、WALBytes、Pressure、ObservationFailed 和三个固定类别的 Suppressed 计数。Pressure 为 StorageHealthy、StorageLowSpace、StorageWALLimit 或 StorageUnavailable；Suppressed 顺序为低空间、WAL、统计失证。失败保留前次成功字节值并标记失证，不能把它们当成当前可用容量。关闭后快照仍只是历史事实。
+
+并发采样按开始时固定序号发布，迟到旧样本不能覆盖后来已发布状态；观测日志后还会复验最近已知压力，不能因日志阻塞继续使用旧健康证据。事件限频与状态发布同序裁决，输出在控制锁外。没有后台空间扫描、自动 WAL 删除或持续空间承诺；闲置来源不会自行更新快照，可通过受管只读查询取得新样本。当前没有公共 checkpoint 入口，正常关闭并重新建立来源或其它受控维护后，只有新的真实采样才构成压力恢复证据。
 
 ## 文件权威
 
@@ -237,7 +251,7 @@ _ = result.Rows
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行上述受管准备，显式 `Run` 执行业务 SQL，`Transaction` 才组织受管事务。当前不提供全局命名注册、应用装配、流消费、迁移/维护、Mapper、缓存集成、磁盘/WAL压力准入或跨库原子事务；直接宿主须自行限制总容量并处理磁盘空间与WAL增长。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行上述受管准备，显式 `Run` 执行业务 SQL，`Transaction` 才组织受管事务。当前不提供全局命名注册、应用装配、流消费、迁移/维护、Mapper、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

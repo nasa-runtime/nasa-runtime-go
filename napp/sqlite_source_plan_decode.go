@@ -66,7 +66,7 @@ func parseSQLiteSourceDeclaration(name string, value any) (SQLiteSourceDeclarati
 	return declaration, nil
 }
 
-// readSQLiteFileDeclaration 业务作用：冻结本地文件和当前原生持久策略，禁止URI、外键关闭或没有对应执行能力的checkpoint配置。
+// readSQLiteFileDeclaration 业务作用：冻结本地文件、原生持久与自动checkpoint声明，禁止URI、外键关闭和无效写策略。
 // 参数说明：
 // - options：当前来源的独立候选，只在完整条目成功后交付。
 // - value：sqlite对象副本。
@@ -125,7 +125,11 @@ func readSQLiteFileDeclaration(options *sqlite.DataSourceOptions, value any) err
 			options.Connection.BusyTimeout = time.Duration(number) * time.Millisecond
 		case "wal_autocheckpoint_pages":
 			if value != nil {
-				return ErrSQLiteSourcePlanUnsupported
+				number, valid := sqliteSourceConfigUnsigned(value)
+				if !valid || number < 1 || number > uint64(sqlite.MaxWALAutoCheckpointPages) {
+					return ErrSQLiteSourcePlanInvalid
+				}
+				options.Connection.WALAutoCheckpointPages = uint32(number)
 			}
 		default:
 			return ErrSQLiteSourcePlanInvalid
@@ -133,6 +137,10 @@ func readSQLiteFileDeclaration(options *sqlite.DataSourceOptions, value any) err
 	}
 	if !explicitSync && options.Connection.JournalMode == sqlite.JournalDelete {
 		options.Connection.Synchronous = sqlite.SyncExtra
+	}
+	// 读取完整对象后才裁决写策略，不能让map遍历先后把只读冲突当成未声明；DELETE同样由完整连接策略拒绝。
+	if options.File.ReadOnly && options.Connection.WALAutoCheckpointPages != 0 {
+		return ErrSQLiteSourcePlanInvalid
 	}
 	if options.File.Validate() != nil || options.Connection.Validate() != nil {
 		return ErrSQLiteSourcePlanInvalid

@@ -57,7 +57,7 @@ type sqliteSourceConfigBudget struct {
 // 参数说明：
 // - ctx：完整投影、诊断及交付的原总预算，不读取运行期环境。
 // - source：原Resolution，只读取互斥database或datasources，所有条目须明确driver为sqlite。
-// 返回：1至64个按名称排序的完整私有计划；失败不交付前缀，不打开文件、创建准备控制端或装配组件，尚未实现的checkpoint配置明确拒绝。
+// 返回：1至64个按名称排序的完整私有计划；失败不交付前缀，不打开文件、创建准备控制端或装配组件。
 func ParseSQLiteSourcePlan(ctx context.Context, source *naml.Resolution) (*SQLiteSourcePlan, error) {
 	if source == nil || source.Report().Nodes == 0 {
 		observeSQLiteSourceConfig(ctx, 0, false, ErrSQLiteSourcePlanInvalid)

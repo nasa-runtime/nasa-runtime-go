@@ -557,6 +557,7 @@ datasources:
       path: ./data/local.db
       create_if_missing: true
       create_parent_directories: true
+      wal_autocheckpoint_pages: 1000
     max_connections: 4
     min_connections: 1
     acquire_timeout_ms: 3000
@@ -584,7 +585,8 @@ max_result_rows缺省10000，接受1至1000000；max_result_bytes缺省16MiB，�
 来源业务SQL及游标与原Statement各取更小预算，字节包含列、行结构与载荷；内部迁移历史和维护使用独立预算。
 stream_idle_timeout_ms缺省10000，接受1至3600000毫秒，对应原来源的同步逐行消费窗口；
 每行复制后开始，与原操作截止取早，数据库step不占闲置窗口，消费者和defer真实退出前不释放资源，不提供异步流。
-非null的wal_autocheckpoint_pages当前返回ErrSQLiteSourcePlanUnsupported；不把它当作已生效设置。
+wal_autocheckpoint_pages缺省或null保留Native零值，表示可写WAL采用1000页；显式接受1至2147483647页，
+只允许可写WAL，DELETE或只读来源拒绝显式声明。每个实际连接均设置并回读，不代表周期维护或WAL大小硬保证。
 业务语句和查询仍须显式声明自己的结果预算。url、schema、connection_topology和其它未知字段拒绝。
 字符串、布尔及浮点不转换为整数预算，URI/内存路径、只读创建和只读Apply在文件动作之前拒绝。
 

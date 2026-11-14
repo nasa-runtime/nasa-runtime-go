@@ -82,6 +82,40 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
 
 共享门禁阻止隐式跨库副作用，不构成跨库原子事务，也不识别框架外的任意事务。业务不得依靠丢弃 context 获得任何事务传播或隔离保证。
 
+## 统一受管执行回调
+
+`source.WithExecution(ctx, requirement, action)` 为显式 Mapper 等适配器提供同一受管回调形状：
+TransactionOptional 无事务时借原池、有原事务时加入；TransactionRequired 必须加入原同源环境事务；
+TransactionForbidden 只允许独立无事务。它不会为任何模式隐式创建 BEGIN，普通借用或其它后端仍拒绝。
+拒绝先保留原域失败，传播声明、来源或容量不符不能被吞掉后继续提交。
+
+```go
+err = source.WithExecution(requestContext, natxsqlite.TransactionOptional,
+    func(scopeContext context.Context, connection *natxsqlite.Connection) error {
+        _, err := connection.Run(scopeContext, statement)
+        if err != nil {
+            return err
+        }
+        return nil
+    },
+)
+```
+
+SQL、独立 Go 结果的映射、宿主回调、defer 和同步观察都应在 action 内完成。映射已经失败时可先
+connection.Reject 再访问宿主错误或记录诊断；独立借用保留失败，环境事务中也会撤销原提交资格。
+普通 SQL 结果已经完整复制到 Go 后，宿主处理仍持有原逻辑借用或嵌套凭证及文件权威，不用后台
+工作提前归还；调用必须等待已进入的工作真实退出，取消不证明它们已经结束。
+
+环境事务分支在 Deadline、Done、Err 等宿主方法之前登记原凭证，固定 Joined context 的原私有身份
+与标准取消树，传播业务值，既不取另一个连接，也不封闭整个父事务。回调内仍只有每条 Run 的
+单操作权限，不提供整个 action 的独占 SQL 槽；已确认写入及未知事务结果沿原合同裁决。
+
+回调得到的 Connection 只有本次许可。退出先永久封闭，再等待已经进入的 Run 及其同步日志；
+未等待的工作保留 ErrBorrowUnjoined，原事务不能提前提交。已封闭句柄的 Run/Reject 返回 Closed，
+即使父事务还活跃、后来回调复用同一物理连接，旧句柄也不能继续 SQL 或拒绝后来使用者。正常
+结束只取消本回调派生 context，不取消健康父事务。BorrowError 默认摘要保持不透明，环境分支的
+MayHaveWritten 是原事务内的聚合事实，不表示本回调独立提交或已经回滚。
+
 ## 环境事务
 
 `DataSource.Transaction(ctx, mode, action)` 使用同一来源和同一物理连接执行 BEGIN、同步正文及唯一最终 COMMIT 或 ROLLBACK。正文通过 `source.Run(scopeCtx, statement)` 执行受检单语句；必须传播回调收到的 context 或其派生 context。同源嵌套 `Transaction` 共享原物理事务，不发出新的 BEGIN、SAVEPOINT 或独立提交；内层成功只代表正文完成，最外层才裁决提交。
@@ -158,7 +192,7 @@ TransactionRequired 必须已有原同源环境事务，TransactionForbidden 拒
 的拒绝不停止后来复用物理连接的使用者。
 
 结果仅是本次控制观察，不是可缓存的后续执行许可证、健康证明或物理连接槽。适配器实际执行
-仍须通过 Run 或原受管连接复验上下文，并将映射、宿主回调及日志放在其真实责任内；不能仅凭
+仍须通过 WithExecution、Run 或原受管连接复验上下文，并将映射、宿主回调及日志放在其真实责任内；不能仅凭
 先前返回 true 就直接使用裸连接。本入口本身不提供 Mapper client、自动事务或缓存授权。
 
 ## 磁盘与 WAL 压力

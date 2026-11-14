@@ -23,7 +23,8 @@ var borrowFaults [2]nalog.EventGate
 type borrowKey struct{}
 
 type Connection struct {
-	state *borrowState
+	state      *borrowState
+	permission *connectionPermission
 }
 
 // Reject 业务作用：在宿主映射、校验或诊断之前永久拒绝本次借用，使吞掉业务错误也不能恢复其执行资格。
@@ -36,6 +37,13 @@ func (c *Connection) Reject() error {
 	}
 	if original == nil {
 		return ErrBorrowClosed
+	}
+	if c.permission != nil {
+		c.permission.mu.Lock()
+		defer c.permission.mu.Unlock()
+		if c.permission.sealed {
+			return ErrBorrowClosed
+		}
 	}
 	// 先短内存撤销原生复用并通知原context，再由本次真实SQL和借用终态完成关闭与日志；不在此等待IO。
 	return original.refuse(ErrBorrowRejected)

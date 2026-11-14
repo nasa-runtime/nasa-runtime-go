@@ -13,14 +13,22 @@ import (
 // 返回：完整结果或固定ExecutionError；任一活跃域失败会撤销本域复用权，忽略错误不能恢复资格。
 func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQLResult, err error) {
 	var original *borrowState
+	var permission *connectionPermission
 	var plan *statementState
 	if c != nil {
 		original = c.state
+		permission = c.permission
 	}
 	if statement != nil {
 		plan = statement.state
 	}
 	var operation *borrowOperation
+	permissionHeld := false
+	defer func() {
+		if permissionHeld {
+			permission.finish()
+		}
+	}()
 	var budget dataSourceBudget
 	completed, budgetReady := false, false
 	defer func() {
@@ -64,6 +72,13 @@ func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQL
 	if original == nil {
 		completed = true
 		return nil, &ExecutionError{reason: ErrBorrowClosed}
+	}
+	if permission != nil {
+		if cause := permission.begin(original); cause != nil {
+			completed = true
+			return nil, &ExecutionError{reason: cause}
+		}
+		permissionHeld = true
 	}
 	operation, err = original.begin()
 	if err != nil {
@@ -149,7 +164,7 @@ func logBorrowFailure(index int, operation string, sourceID uint64, reason error
 	level, category := slog.LevelError, "execution_failed"
 	if reason == context.Canceled {
 		level, category = slog.LevelDebug, "canceled"
-	} else if reason == context.DeadlineExceeded || reason == ErrStoragePressure || reason == ErrBorrowClosed || reason == ErrBorrowScope || reason == ErrBorrowBusy || reason == ErrBorrowUnjoined || reason == ErrBorrowRejected || reason == ErrDataSourceClosed || reason == ErrDataSourceAcquire || reason == ErrDataSourceCapacity {
+	} else if reason == context.DeadlineExceeded || reason == ErrStoragePressure || reason == ErrBorrowClosed || reason == ErrBorrowScope || reason == ErrBorrowBusy || reason == ErrBorrowUnjoined || reason == ErrBorrowRejected || reason == ErrTransactionRequired || reason == ErrTransactionForbidden || reason == ErrTransactionRequirement || reason == ErrTransactionSource || reason == ErrDataSourceClosed || reason == ErrDataSourceAcquire || reason == ErrDataSourceCapacity {
 		level, category = slog.LevelWarn, "admission_rejected"
 	}
 	if decision := borrowFaults[index].Failure(); decision.Emit {

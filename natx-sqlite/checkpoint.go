@@ -22,7 +22,7 @@ const (
 var ErrCheckpointMode = errors.New("natx-sqlite: checkpoint mode rejected")
 var ErrCheckpoint = errors.New("natx-sqlite: checkpoint failed")
 
-var checkpointFaults [2]nalog.EventGate
+var maintenanceFaults [2]nalog.EventGate
 
 type CheckpointResult struct {
 	Busy               bool
@@ -90,6 +90,16 @@ func (e *CheckpointError) Unwrap() error {
 // - mode：PASSIVE/FULL/RESTART/TRUNCATE之一，busy是实际未完成事实，不撤销已有提交。
 // 返回：实际结果及最终权威/预算成立才交付；CheckpointError保留可能改动和原生完成证据，不自动重试或删除活动WAL。
 func (o *DataSourceOwner) Checkpoint(ctx context.Context, mode CheckpointMode) (result *CheckpointResult, err error) {
+	return o.maintain(ctx, mode, nil)
+}
+
+// maintain 业务作用：让固定checkpoint与只读检查共用原维护门、连接及真实终态责任，不在日志或取消时提前归还。
+// 参数说明：
+// - ctx：原独立维护预算。
+// - mode：checkpoint固定模式，检查分支不使用它授予其它权限。
+// - inspection：检查分支固定的私有报告位置；nil表示checkpoint，公开包装只在完整成功后交付报告。
+// 返回：checkpoint给出帧描述，检查通过既定报告发布；内部错误携带原生阶段，检查包装转换为InspectionError。
+func (o *DataSourceOwner) maintain(ctx context.Context, mode CheckpointMode, inspection *DatabaseInspection) (result *CheckpointResult, err error) {
 	var original *dataSourceState
 	if o != nil {
 		original = o.state
@@ -127,7 +137,10 @@ func (o *DataSourceOwner) Checkpoint(ctx context.Context, mode CheckpointMode) (
 			sourceID = original.identity.OwnerID
 		}
 		if err != nil || !returned {
-			observeCheckpoint(sourceID, err, &effects, false)
+			observeMaintenance(sourceID, err, &effects, false, inspection != nil)
+		} else if inspection != nil {
+			fileLogger.Info("SQLite database inspection completed", "operation", "inspection_completed", "source_id", sourceID, "user_version", inspection.UserVersion)
+			observeMaintenance(sourceID, nil, &effects, true, inspection != nil)
 		} else {
 			frames, checkpointed := int64(-1), int64(-1)
 			if result.WALFrames != nil {
@@ -138,17 +151,17 @@ func (o *DataSourceOwner) Checkpoint(ctx context.Context, mode CheckpointMode) (
 			}
 			fileLogger.Info("SQLite checkpoint completed", "operation", "checkpoint_completed", "source_id", sourceID, "mode", mode, "busy", result.Busy, "wal_frames", frames, "checkpointed_frames", checkpointed)
 			if result.Busy {
-				if decision := checkpointFaults[1].Failure(); decision.Emit {
+				if decision := maintenanceFaults[1].Failure(); decision.Emit {
 					fileLogger.Warn("SQLite checkpoint still busy", "operation", "checkpoint_busy", "source_id", sourceID, "suppressed", decision.Suppressed)
 				}
 			} else {
-				observeCheckpoint(sourceID, nil, &effects, true)
+				observeMaintenance(sourceID, nil, &effects, true, inspection != nil)
 			}
 		}
 		if returned && err == nil && budgetReady {
 			if late := sourceBorrowDelivery(original, budget); late != nil {
 				result, err = nil, late
-				observeCheckpoint(sourceID, late, &effects, false)
+				observeMaintenance(sourceID, late, &effects, false, inspection != nil)
 			}
 		}
 		if err != nil {
@@ -179,7 +192,7 @@ func (o *DataSourceOwner) Checkpoint(ctx context.Context, mode CheckpointMode) (
 		returned = true
 		return nil, marked.refuse(ErrBorrowScope)
 	}
-	if mode > CheckpointTruncate || original.file.state.readOnly {
+	if inspection == nil && (mode > CheckpointTruncate || original.file.state.readOnly) {
 		returned = true
 		if mode > CheckpointTruncate {
 			return nil, ErrCheckpointMode
@@ -230,19 +243,20 @@ func (o *DataSourceOwner) Checkpoint(ctx context.Context, mode CheckpointMode) (
 		return nil, err
 	}
 	held = true
-	result, err = original.runCheckpoint(child, mode, budget, &effects)
+	result, err = original.runMaintenance(child, mode, inspection, budget, &effects)
 	returned = true
 	return result, err
 }
 
-// runCheckpoint 业务作用：在已保活的原连接上独占实际checkpoint，结束后刷新存储事实，不走业务写压力门禁。
+// runMaintenance 业务作用：在已保活的原连接上独占固定维护，结束后刷新存储事实，不走业务写压力门禁。
 // 参数说明：
 // - child：原池登记的唯一逻辑借用。
 // - mode：固定维护策略。
+// - inspection：检查分支私有报告位置，nil仅允许checkpoint。
 // - budget：原总预算及来源身份。
 // - effects：原实际C调用证据。
 // 返回：完整原生结果和后置权威/预算复验；源原生失败先停止来源，busy不升级为文件损坏。
-func (s *dataSourceState) runCheckpoint(child *sourceConnection, mode CheckpointMode, budget dataSourceBudget, effects *checkpointState) (*CheckpointResult, error) {
+func (s *dataSourceState) runMaintenance(child *sourceConnection, mode CheckpointMode, inspection *DatabaseInspection, budget dataSourceBudget, effects *checkpointState) (*CheckpointResult, error) {
 	state := child.owner.state
 	state.operation <- struct{}{}
 	defer func() {
@@ -251,18 +265,33 @@ func (s *dataSourceState) runCheckpoint(child *sourceConnection, mode Checkpoint
 	if err := sourceBorrowDelivery(s, budget); err != nil {
 		return nil, err
 	}
-	backend, exists := state.backend.(checkpointBackend)
-	if !exists {
-		return nil, ErrConnectionUnsupported
-	}
-	result, err := backend.checkpoint(mode, statementBudget{
+	nativeBudget := statementBudget{
 		ctx:        budget.ctx,
 		done:       budget.done,
 		deadline:   budget.deadline,
 		connection: state,
-	}, effects)
+	}
+	var result *CheckpointResult
+	var err error
+	if inspection != nil {
+		backend, exists := state.backend.(inspectionBackend)
+		if !exists {
+			return nil, ErrConnectionUnsupported
+		}
+		var report *DatabaseInspection
+		report, err = backend.inspect(nativeBudget, effects)
+		if err == nil {
+			*inspection = *report
+		}
+	} else {
+		backend, exists := state.backend.(checkpointBackend)
+		if !exists {
+			return nil, ErrConnectionUnsupported
+		}
+		result, err = backend.checkpoint(mode, nativeBudget, effects)
+	}
 	if err != nil {
-		if err == ErrCheckpoint || err == ErrStatementAuthority || err == ErrTransactionContinuity {
+		if err == ErrCheckpoint || err == ErrStatementAuthority || err == ErrTransactionContinuity || err == ErrInspection || err == ErrInspectionIntegrity || err == ErrInspectionForeignKey || err == ErrInspectionVersion {
 			// 真实源引擎或策略失败不由另建连接掩盖，先停止来源再交付固定失败。
 			s.stop()
 		}
@@ -277,18 +306,26 @@ func (s *dataSourceState) runCheckpoint(child *sourceConnection, mode Checkpoint
 	return result, nil
 }
 
-// observeCheckpoint 业务作用：用两个固定门禁保留维护拒绝、busy与恢复，日志不读取宿主错误链。
+// observeMaintenance 业务作用：用两个固定门禁保留固定维护的拒绝、busy与恢复，检查成功不伪造checkpoint忙碌解除。
 // 参数说明：
 // - sourceID：原来源身份。
 // - cause：本包固定失败或取消，不查询Error/Is/Unwrap。
 // - effects：实际C调用证据，不按日志完成猜测原生阶段。
 // - recovered：实际成功且非busy时允许解除原故障窗口。
+// - inspection：当前是否检查，检查成功只解除维护失败，不证明checkpoint不再忙碌。
 // 返回：取消DEBUG，资格/期限WARN，原生失败ERROR，恢复INFO；无控制锁IO。
-func observeCheckpoint(sourceID uint64, cause error, effects *checkpointState, recovered bool) {
+func observeMaintenance(sourceID uint64, cause error, effects *checkpointState, recovered, inspection bool) {
+	prefix := "checkpoint"
+	if inspection {
+		prefix = "inspection"
+	}
 	if recovered {
-		for index := range checkpointFaults {
-			if decision := checkpointFaults[index].Recovery(); decision.Emit {
-				fileLogger.Info("SQLite subsequent checkpoint recovered", "operation", "checkpoint_recovered", "source_id", sourceID, "category", index, "suppressed", decision.Suppressed)
+		for index := range maintenanceFaults {
+			if inspection && index == 1 {
+				continue
+			}
+			if decision := maintenanceFaults[index].Recovery(); decision.Emit {
+				fileLogger.Info("SQLite subsequent maintenance recovered", "operation", prefix+"_recovered", "source_id", sourceID, "category", index, "suppressed", decision.Suppressed)
 			}
 		}
 		return
@@ -299,7 +336,7 @@ func observeCheckpoint(sourceID uint64, cause error, effects *checkpointState, r
 	} else if cause == context.DeadlineExceeded || cause == ErrBorrowScope || cause == ErrBorrowClosed || cause == ErrCheckpointMode || cause == ErrStatementAuthority || cause == ErrDataSourceAcquire || cause == ErrDataSourceClosed || cause == ErrDataSourceCapacity {
 		level = slog.LevelWarn
 	}
-	if decision := checkpointFaults[0].Failure(); decision.Emit {
-		fileLogger.Log(context.Background(), level, "SQLite checkpoint rejected", "operation", "checkpoint_rejected", "source_id", sourceID, "native_started", effects.started.Load(), "native_completed", effects.completed.Load(), "suppressed", decision.Suppressed)
+	if decision := maintenanceFaults[0].Failure(); decision.Emit {
+		fileLogger.Log(context.Background(), level, "SQLite maintenance rejected", "operation", prefix+"_rejected", "source_id", sourceID, "native_started", effects.started.Load(), "native_completed", effects.completed.Load(), "suppressed", decision.Suppressed)
 	}
 }

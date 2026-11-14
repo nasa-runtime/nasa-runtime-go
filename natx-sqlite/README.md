@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、单语句 SQL、连接借用、环境事务、存储压力准入、受管 checkpoint 和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。当前没有 Mapper、迁移或备份 API。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、环境事务、存储压力准入、受管 checkpoint、完整性检查和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。当前没有 Mapper、迁移或备份 API。
 
 ## 独立数据源与池
 
@@ -144,7 +144,17 @@ _ = result
 
 `CheckpointError` 默认展示只给固定摘要，可显式识别固定原因和取消。MayHaveChanged 表示原生调用已开始，Completed 表示原生已返回有效 OK/BUSY 结果；二者都不代表所有帧已回写。NativeCode 只有对应原生调用返回后才有含义。取消、原文件复验或日志后的交付失败可以发生在实际 checkpoint 完成之后，错误仍保留这些证据，不自动重试。维护截止撤销后续资格，当前调用仍等待同步 C、context 和日志真实退出，不用后台任务提前返回；owner.Close 的观察期限可以结束单次等待，但不能释放这些仍在使用的责任。
 
-checkpoint 绕过业务写压力门禁以保留恢复路径，完成后按真实文件状态刷新 Storage 快照；这不绕过来源停止、文件身份或原预算。源引擎或策略失败先停止来源；普通 busy 保留业务读取与后续维护资格。当前仅提供固定 checkpoint，不开放任意 PRAGMA、原生句柄、文件替换、备份或恢复权限。
+checkpoint 绕过业务写压力门禁以保留恢复路径，完成后按真实文件状态刷新 Storage 快照；这不绕过来源停止、文件身份或原预算。源引擎或策略失败先停止来源；普通 busy 保留业务读取与后续维护资格。不开放任意 PRAGMA、原生句柄、文件替换、备份或恢复权限。
+
+## 固定完整性检查
+
+`owner.Inspect(ctx)` 在同一个维护门内，顺序执行固定 `PRAGMA main.quick_check`、`PRAGMA main.foreign_key_check` 和 `PRAGMA main.user_version`。只读来源也可调用；普通 DataSource 使用句柄不取得这项维护权限。调用必须来自独立 context，进入受管事务或普通借用时先拒绝并保留原域失败。取维护门、取池、全部检查、真实 statement 关闭、存储采样和终态日志共享原预算及实际责任。
+
+只有 quick_check 返回唯一的 `ok`、外键检查没有行、user_version 返回唯一非负 uint32 时，才交付 `DatabaseInspection.UserVersion`。检查只复制判定需要的最小证据，外键或错误行不收集为无界集合，也不写入日志。授权窗口仅允许当条固定只读 PRAGMA 及必要读取，不授予设置值、业务 SQL 或下一条命令其它权限；所有 statement 实际 finalize 后恢复原安全策略。
+
+`InspectionError` 默认展示保持固定摘要，可显式识别 ErrInspection、ErrInspectionIntegrity、ErrInspectionForeignKey、ErrInspectionVersion 或取消。Completed 表示原生固定检查阶段曾全部通过，不能代替最终文件身份、原预算和交付检查；交付失败时不返回部分报告。结构、约束、schema 标识或源引擎失证会先停止来源，宿主必须核对原文件并明确决定后续处置，组件不修改错误数据或自动重新开放。
+
+检查结果是实际观察证据，不提供跨业务并发的一致快照，不保证检查后数据库不再变化，也不是备份、密码学校验或恶意内容可信证明。宿主应在受控启动或维护阶段组织它与业务入口的先后顺序。检查成功不代表 checkpoint 的忙碌读者已退出，不清除这项独立的 busy 事实。取消和日志异常仍等待真实资源收口，不能提前释放维护门或文件权威。
 
 ## 文件权威
 
@@ -273,7 +283,7 @@ _ = result.Rows
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行上述受管准备，显式 `Run` 执行业务 SQL，`Transaction` 才组织受管事务。当前不提供全局命名注册、应用装配、流消费、迁移、完整性检查、备份恢复、Mapper、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查。当前不提供全局命名注册、应用装配、流消费、迁移、备份恢复、Mapper、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

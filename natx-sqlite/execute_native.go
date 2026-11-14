@@ -21,6 +21,7 @@ type nativeStatement struct {
 	busyStarted  time.Time
 	busyTimeout  time.Duration
 	control      transactionControl
+	inspection   uint8
 }
 
 // nativeStatementFor 业务作用：让静态原生回调只读取当前真实执行窗口，不把可移动Go指针传入原生ABI。
@@ -93,6 +94,19 @@ func statementAuthorization(tls *libc.TLS, connection uintptr, action int32, fir
 		return sqlite.SQLITE_DENY
 	}
 	left, right := libc.GoString(first), libc.GoString(second)
+	if state.inspection != 0 {
+		// 检查只编译框架固定只读PRAGMA，拒绝设置值及任何写入动作，权限不扩散到业务或下一命令。
+		pragma := "quick_check"
+		if state.inspection == 2 {
+			pragma = "foreign_key_check"
+		} else if state.inspection == 3 {
+			pragma = "user_version"
+		}
+		if action == sqlite.SQLITE_READ || action == sqlite.SQLITE_SELECT || action == sqlite.SQLITE_PRAGMA && left == pragma && right == "" {
+			return sqlite.SQLITE_OK
+		}
+		return sqlite.SQLITE_DENY
+	}
 	if state.control != 0 {
 		// 事务控制只由固定内部命令取得单一授权，不能把业务SQL的其它权限带入该窗口。
 		verb := "BEGIN"

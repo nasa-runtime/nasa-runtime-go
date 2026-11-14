@@ -133,7 +133,7 @@ Timeout 从每次方法调用开始固定，取请求、来源和方法期限的
 
 组件借用 `nalog.For("namapper-sqlite")`，不初始化或关闭全局日志。来源/查询绑定与后续恢复为 INFO，普通成功和取消为 DEBUG，参数、未命中及期限为有界 WARN，执行、映射和异常为有界 ERROR；来源门禁和最终交付失败由原 natx-sqlite 执行域记录，Mapper 不在其责任归还后追加日志。固定门禁保留抑制数，不按请求参数建立日志状态。日志只使用原来源数字身份、静态方法槽、固定阶段及行数，不记录 SQL 或解码材料。
 
-当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令和逻辑调用统计；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、物理数据库/流指标、Prometheus 出口或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令、逻辑调用统计及其有界 Prometheus 出口；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、物理数据库/流指标、中立指标桥或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步缓冲消费
 
@@ -213,3 +213,29 @@ NewClient 为原静态方法目录预留独立观察单元，Query 的四种交�
 如果观察无法登记，组件仍以原方法、原 context 和入场时固定预算执行原 Source 门禁，不补开事务、不借独立来源、不重复执行业务正文。Skipped 饱和累计这些未登记调用，SkippedSaturated 表示其累计已经饱和；它们不伪造普通完成事件。观察降级 WARN 和下一次恢复 INFO 使用固定门禁，仅在已受理的原 Source 回调内记录；未受理调用保留跳过数与原来源诊断，不在资源责任结束后追加日志。
 
 各方法内部快照自洽，返回切片与数值独立；不同方法及跳过数不是同一时刻的原子全局视图。计数和完整纳秒累计采用饱和语义，不按任意请求、SQL或错误正文创建新标签。nil context、零值句柄和构造拒绝不产生有效方法调用；当前统计不包含真实数据库尝试、结果行数、慢 SQL、缓存或消费者空闲指标。
+
+## 逻辑指标出口
+
+`client.CallMetrics(limits)` 使用原静态目录和历史观察读者，返回 core.MapperCallMetricsSource。
+它只输出 namapper_method_calls_total、namapper_method_duration_seconds、namapper_method_in_flight 三族，
+不以逻辑 Database 路径补造物理数据库尝试、行数或流指标。原来源关闭或公开 client 重赋值后，
+已构造源继续读取原域历史，不恢复SQL权限；录制入口降级时仍可读已登记事件，未登记数量继续单独从 CallReader 读取。
+
+```go
+callMetrics, err := client.CallMetrics(core.DefaultMapperMetricsLimits())
+if err != nil {
+    return err
+}
+body, err := callMetrics.Prometheus(context.Background(), core.DefaultMapperPrometheusLimits())
+if err != nil {
+    return err
+}
+```
+
+宿主可把 body 交付到自己管理的采集响应，Content-Type 使用 core.MapperPrometheusContentType。
+组件不安装HTTP路由、不启动后台采集。每个方法十九个结构样本、七十条完整展开序列，
+MapperMetricsLimits.MaxSeries 默认100000，必须覆盖整份目录；一个方法预算69拒绝、70完整成立。
+结构样本可通过 Snapshot(ctx) 读取，Descriptors 与 WorstCaseSeries 用于事先核对完整合同。
+Prometheus 的独立 MaxBytes 默认1MiB、合法1字节至16MiB，超限或取消不返回前缀或部分族。
+标签只取原受信 method、driver、datasource、operation 和固定 path/outcome/status，不含SQL、绑定或宿主错误。
+当前不提供该逻辑源的中立指标桥，亦不把命令逻辑成功解释为外层事务持久提交。

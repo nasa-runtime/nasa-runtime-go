@@ -139,6 +139,22 @@ func (c *Client) Calls() ([]core.MapperCallSnapshot, error) {
 	return statistics.Calls, err
 }
 
+// CallMetrics 业务作用：把原client历史逻辑观察绑定为独立结构化指标与有界Prometheus源，不以未实现的物理观察补零。
+// 参数说明：
+// - limits：整份静态方法目录的正序列预算，每方法包含完整路径终态、直方图与在途gauge。
+// 返回：原目录逻辑指标源；无效client或预算不符拒绝，不取得Source权限、安装HTTP路由或启动采集任务。
+func (c *Client) CallMetrics(limits core.MapperMetricsLimits) (*core.MapperCallMetricsSource, error) {
+	if c == nil || c.state == nil || c.state.calls == nil {
+		return nil, ErrInvalid
+	}
+	state := c.state
+	return core.NewMapperCallMetricsSource(core.MapperCallMetricsConfig{
+		Catalog: &state.catalog,
+		Calls:   &state.calls.reader,
+		Limits:  limits,
+	})
+}
+
 // Snapshot 业务作用：从原观察域复制完整有界历史与未登记计数，不因原来源关闭或公开client重赋值改绑。
 // 参数说明: 无。
 // 返回：每方法内部自洽的独立调用快照和跳过累计；不同方法及跳过数不是同一时刻原子快照，零值读者拒绝。

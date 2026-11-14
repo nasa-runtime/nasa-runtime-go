@@ -56,6 +56,7 @@ type queryState[T any] struct {
 	requirement sqlite.TransactionRequirement
 	options     sqlite.StatementOptions
 	decode      func(context.Context, Row) (T, error)
+	columns     int
 	faults      [9]nalog.EventGate
 }
 
@@ -73,6 +74,17 @@ type queryContext struct {
 // - config：精确方法名、基础SQL节点、完整正预算、Write=false及必填映射函数。
 // 返回：完整不可变查询；领域、模板、预算或传播模式不符拒绝，不prepare或执行SQL。
 func NewQuery[T any](ctx context.Context, client *Client, config QueryConfig[T]) (*Query[T], error) {
+	return newQuery(ctx, client, config, 0)
+}
+
+// newQuery 业务作用：共同冻结原来源、静态查询及可选列数合同，避免标量适配在宿主边界之后才追加结果权限。
+// 参数说明：
+// - ctx：独立准备context，来源检查在原Source真实frame内执行。
+// - client：已固定来源与方法目录。
+// - config：受信SQL节点、精确方法、完整只读预算及同步行映射。
+// - columns：零表示普通行映射，一表示在零行结果上也严格核对单列合同。
+// 返回：原来源和声明均成立时交付不可变查询，不执行SQL或接管来源owner。
+func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T], columns int) (*Query[T], error) {
 	if ctx == nil || client == nil || client.state == nil || config.Decode == nil || config.Options.Write {
 		observePreparation(false)
 		return nil, ErrInvalid
@@ -128,6 +140,7 @@ func NewQuery[T any](ctx context.Context, client *Client, config QueryConfig[T])
 		requirement: requirement,
 		options:     options,
 		decode:      decode,
+		columns:     columns,
 	}}
 	observePreparation(true)
 	mapperLogger.Info("SQLite Mapper query bound", "operation", "query_bound", "source_id", state.identity.OwnerID, "method_slot", slot, "max_rows", options.MaxRows)
@@ -306,6 +319,10 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery que
 func (s *queryState[T]) collect(ctx context.Context, result *sqlite.SQLResult, delivery queryDelivery[T], stage *FailureStage) ([]T, int, error) {
 	if result == nil || !result.ReadOnly {
 		return nil, 0, ErrInvalid
+	}
+	// 列合同先于空行和解码裁决，不能因没有调用Decode就把空多列查询当成合法标量结果。
+	if s.columns != 0 && len(result.Columns) != s.columns {
+		return nil, 0, ErrScalarColumn
 	}
 	if len(result.Rows) == 0 && delivery.required {
 		return nil, 0, ErrNotFound

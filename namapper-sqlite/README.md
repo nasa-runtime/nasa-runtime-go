@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读查询、同步逐行结果消费与 mandatory 写命令。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、同步逐行结果消费与 mandatory 写命令。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -108,6 +108,14 @@ func LoadIDs(ctx context.Context, source *sqlite.DataSource, minimum int64) ([]i
 | ForEach | 完整原生结果预算通过后逐行映射并同步调用消费函数；不积累完整 T 集合，空结果合法 |
 
 One 和 Optional 不验证唯一性，也不向 SQL 自动添加 LIMIT。底层仍完整消费全部原生结果并执行全部行数与字节预算检查；只需要首行时应在受信模板中明确 LIMIT。
+
+## 单列标量查询
+
+`NewScalarQuery(ctx, client, ScalarQueryConfig[T])` 与 NewQuery 使用同一静态方法、结构节点、只读预算和事务资格。ScalarQueryConfig 的 Decode 类型为 `func(context.Context, sqlite.SQLValue) (T, error)`，必须非空；它接收一个显式值，不取得 Row 或原生句柄。声明仍为 `Operation: "query"`，实际列数要等原生 prepare 和完整结果消费后核定，构造不证明数据库 schema。
+
+标量要求原生结果恰好一列，在进入任何值转换前核对元数据；即使查询零行，多列也返回 ErrScalarColumn 并保留原活跃域失败。转换仍在原执行回调中进行，失败、超期或异常沿用同一撤权与真实收尾，不通过隐式 Scanner、数字缩窄或字符串转换猜测 T。
+
+构造返回普通 `*Query[T]`：Run 映射全部单列行，One 读取必需首值，Optional 区分有行与缺行，ForEach 在完整原生缓冲后同步逐值消费。单列不表示唯一行；One/Optional 不验证唯一性。NULL 是 `SQLValue.Kind == sqlite.Null` 的真实列值，可以同时有 `present == true`；缺失行才令 Optional 的 present 为 false。BLOB 交付独立副本，空 BLOB 不成为 NULL；有限实数、带 NUL 的合法 UTF8 文本与完整 int64 原值由 SQLite 显式类型保留，是否接受或转换由业务 Decode 决定。
 
 ## 参数、行令牌与预算
 

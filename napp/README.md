@@ -564,6 +564,25 @@ Stop无IO停止原准备端及其来源；Drain先真实排干资源借用和终
 此入口显式接收固定配置值，不解析应用YAML，不安装全局名称、自动健康探针、指标出口或持久通知适配器。
 已准备Owner移交入口与工厂入口择一使用，不能同时管理同一文件owner。
 
+### SQLite原池指标接线
+
+`BindSQLiteConnectionPoolMetrics(ctx, scope, sourceOwners, config)` 在原Prepare中把最多64个唯一
+SQLite来源组件接成natxsqlite.ConnectionPoolMetricsSource，空来源列表合法。
+scope必须为本应用实际未封口对象，并直接依赖每个来源；config使用Native完整目录和标签域预算，Sources必须为空。
+来源名列表和预算在宿主context或日志之前冻结；同名重复、任意Source注入、转发接口或跨应用窄资源均拒绝。
+各来源的私有权威必须与原Gate、资源owner及Source身份完全一致，构造和终态复验不执行SQL。
+
+返回值实现nametrics-core.Reader，只提供Catalog及完整Snapshot；可用
+`Provide[metrics.Reader](scope, MetricsResource, reader)` 发布为指标资源，再通过BindMetricsReader及
+NewMetricsHTTPComponent显式连接受管出口。读者不授Source、owner、关闭或维护权，不保活文件。
+停止后原只读读者仍能观察真实物理归还及历史MaxConnections，同名新来源不能替换原统计目标；
+受管MetricsBinding退役后则拒绝新的应用资源借用。
+
+每个来源沿[Native原池指标](../natx-sqlite/README.md#原物理池指标)提供total、idle、in_use与配置上限四个gauge。
+物理连接、业务ActiveCalls及文件排干是不同事实；真实游标尚未finalize时仍计原Native责任，
+已经关闭的闲置C不会因为其它业务回调仍在运行而伪装成活跃连接。
+跨来源快照不承诺同一时刻，不自动安装轮询、全局指标、HTTP或健康探针。
+
 ### SQLite强类型客户端接线
 
 `BindSQLiteMapper(ctx, scope, sourceOwner, mapper.ClientConfig)` 在消费者实际Prepare窗口内绑定

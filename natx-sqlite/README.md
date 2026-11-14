@@ -90,6 +90,9 @@ OpenOwned原入口仍保留失败不交付部分owner的合同；需要观察初
 
 `DefaultConnectionPoolMetricsConfig()` 提供中立目录与标签域的默认预算。宿主将原使用句柄的值放入
 `config.Sources`，例如`[]natxsqlite.DataSource{*source}`，再调用`NewConnectionPoolMetricsSource(config)`。
+由napp组件管理的来源可在原Prepare中通过
+[`BindSQLiteConnectionPoolMetrics`](../napp/README.md#sqlite原池指标接线)取得同一只读读者，
+无需向业务交付原DataSource。来源必须属于原应用且声明直接依赖，不自动安装指标出口。
 目录最多64个已经准备的原来源，冻结原实例和名称，driver固定sqlite；关闭后仍可观察原历史。
 相同名称的重复声明或新owner不能合并到同一标签目录，空目录合法。构造不连接数据库或安装采样任务。
 

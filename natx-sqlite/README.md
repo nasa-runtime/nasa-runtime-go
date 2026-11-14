@@ -75,6 +75,17 @@ Source.Run、借用及事务Connection、只读资格检查与同步Stream共用
 超过上限返回ErrStatementResult，不交付成功缓冲；流可能已有消费副作用，写入可能已经发生。
 活跃事务保留失败，忽略结果错误不能恢复提交资格；已确认写入与回滚仍以实际执行证据为准。
 
+### 连接自动checkpoint策略
+
+ConnectionOptions.WALAutoCheckpointPages为零表示可写WAL采用1000页；显式页数接受1至2147483647，
+只能用于可写WAL，只读文件和DELETE模式拒绝显式声明。这里的零值表示缺省，不授予停用checkpoint的权限。
+缺省与显式1000页在同一FileOwner内按等价策略冻结；其它页数不能在该文件owner的连接间混用。
+
+每个连接在确认持久日志模式后设置自动checkpoint，再回读确认，失败不交付能力。
+该设置只作用于当前连接的写提交，不代表周期维护、磁盘容量预留、持续WAL大小保证或共享事务。
+ConnectionCapabilities.WALAutoCheckpointPages保存实际读到的连接阈值；只读或DELETE下的数值不代表可写WAL权限。
+普通业务SQL仍不能读取或设置PRAGMA，维护权限继续只属于原owner。
+
 ### 可观察的来源准备
 
 `NewDataSourcePreparation(name, options)` 纯内存验证并冻结名称和完整声明，不执行文件、context或日志IO。

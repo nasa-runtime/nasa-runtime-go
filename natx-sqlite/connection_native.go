@@ -173,6 +173,12 @@ func (b *sqliteConnectionBackend) initialize(budget connectionBudget) (Connectio
 			return ConnectionCapabilities{}, err
 		}
 	}
+	if !b.file.readOnly && b.options.JournalMode == JournalWAL {
+		// 持久模式已经确认后才给当前连接安装固定写提交策略；业务SQL没有设置或更换PRAGMA的权限。
+		if err := b.apply(budget, "PRAGMA wal_autocheckpoint="+strconv.FormatUint(uint64(b.options.WALAutoCheckpointPages), 10)); err != nil {
+			return ConnectionCapabilities{}, err
+		}
+	}
 	jsonValue, err := b.scalar(`SELECT json_extract('{"value":1}','$.value')`)
 	if err != nil || jsonValue != int64(1) {
 		return ConnectionCapabilities{}, ErrConnectionPolicy
@@ -247,6 +253,21 @@ func (b *sqliteConnectionBackend) initialize(budget connectionBudget) (Connectio
 			return ConnectionCapabilities{}, ErrConnectionPolicy
 		}
 	}
+	if err := budget.check(); err != nil {
+		return ConnectionCapabilities{}, err
+	}
+	// 回读是交付连接策略的必要证据，设置调用成功不能代替实际阈值；只读及非WAL仅记录引擎事实，不取得写策略权限。
+	checkpoint, err := b.scalar("PRAGMA wal_autocheckpoint")
+	pages, valid := checkpoint.(int64)
+	if err != nil || !valid || pages < 0 || pages > int64(MaxWALAutoCheckpointPages) {
+		return ConnectionCapabilities{}, ErrConnectionPolicy
+	}
+	if !b.file.readOnly && b.options.JournalMode == JournalWAL && uint32(pages) != b.options.WALAutoCheckpointPages {
+		return ConnectionCapabilities{}, ErrConnectionPolicy
+	}
+	if err := budget.check(); err != nil {
+		return ConnectionCapabilities{}, err
+	}
 	bindings := int(sqlite.Xsqlite3_limit(b.tls, b.connection, sqlite.SQLITE_LIMIT_VARIABLE_NUMBER, -1))
 	if bindings <= 0 || sqlite.Xsqlite3_get_autocommit(b.tls, b.connection) != 1 {
 		return ConnectionCapabilities{}, ErrConnectionPolicy
@@ -263,22 +284,23 @@ func (b *sqliteConnectionBackend) initialize(budget connectionBudget) (Connectio
 		return ConnectionCapabilities{}, ErrConnectionPolicy
 	}
 	return ConnectionCapabilities{
-		EngineVersion:       version,
-		EngineNumber:        number,
-		JournalMode:         b.options.JournalMode,
-		Synchronous:         b.options.Synchronous,
-		ReadOnly:            b.file.readOnly,
-		ForeignKeys:         true,
-		FullFSync:           fullFSync,
-		CheckpointFullFSync: fullFSync,
-		JSON:                true,
-		Returning:           true,
-		MaxBindings:         bindings,
-		BusyTimeout:         b.options.BusyTimeout,
-		Authorizer:          true,
-		Defensive:           true,
-		SQLByteLimit:        1024 * 1024,
-		ValueByteLimit:      16 * 1024 * 1024,
+		EngineVersion:          version,
+		EngineNumber:           number,
+		JournalMode:            b.options.JournalMode,
+		Synchronous:            b.options.Synchronous,
+		ReadOnly:               b.file.readOnly,
+		ForeignKeys:            true,
+		FullFSync:              fullFSync,
+		CheckpointFullFSync:    fullFSync,
+		JSON:                   true,
+		Returning:              true,
+		MaxBindings:            bindings,
+		BusyTimeout:            b.options.BusyTimeout,
+		Authorizer:             true,
+		Defensive:              true,
+		SQLByteLimit:           1024 * 1024,
+		ValueByteLimit:         16 * 1024 * 1024,
+		WALAutoCheckpointPages: uint32(pages),
 	}, nil
 }
 

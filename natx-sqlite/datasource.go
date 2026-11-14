@@ -134,6 +134,10 @@ func (o DataSourceOptions) Validate() error {
 	if o.File.Validate() != nil || o.Connection.Validate() != nil || o.MaxConnections <= 0 || o.MaxConnections > MaxNativeConnections || o.MinConnections < 0 || o.MinConnections > o.MaxConnections || o.MaxWALBytes < 4096 {
 		return ErrDataSourceOptions
 	}
+	// 文件尚未取得之前完整拒绝只读与写提交策略冲突，不能先创建或打开原生连接再裁决。
+	if o.File.ReadOnly && o.Connection.WALAutoCheckpointPages != 0 {
+		return ErrDataSourceOptions
+	}
 	for _, duration := range []time.Duration{o.AcquireTimeout, o.OperationTimeout} {
 		if duration <= 0 || duration > time.Minute || duration%time.Millisecond != 0 {
 			return ErrDataSourceOptions

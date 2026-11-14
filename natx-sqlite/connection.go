@@ -33,33 +33,39 @@ var ErrConnectionUnsupported = errors.New("natx-sqlite: native connection requir
 var connectionSequence atomic.Uint64
 var connectionFaults [3]nalog.EventGate
 
+const MaxWALAutoCheckpointPages uint32 = 1<<31 - 1
+const defaultWALAutoCheckpointPages uint32 = 1000
+
 type ConnectionOptions struct {
 	JournalMode JournalMode
 	Synchronous Synchronous
 	BusyTimeout time.Duration
 	OpenTimeout time.Duration
+	// WALAutoCheckpointPages为零表示可写WAL采用1000页；显式正数只允许可写WAL，不表示停用checkpoint。
+	WALAutoCheckpointPages uint32
 }
 
 // ConnectionCapabilities 保存这一物理连接实际确认的策略，不是可转交给另一数据库的权限。
 type ConnectionCapabilities struct {
-	EngineVersion       string
-	EngineNumber        int
-	JournalMode         JournalMode
-	Synchronous         Synchronous
-	ReadOnly            bool
-	ForeignKeys         bool
-	TrustedSchema       bool
-	ReadUncommitted     bool
-	FullFSync           bool
-	CheckpointFullFSync bool
-	JSON                bool
-	Returning           bool
-	MaxBindings         int
-	BusyTimeout         time.Duration
-	Authorizer          bool
-	Defensive           bool
-	SQLByteLimit        int
-	ValueByteLimit      int
+	EngineVersion          string
+	EngineNumber           int
+	JournalMode            JournalMode
+	Synchronous            Synchronous
+	ReadOnly               bool
+	ForeignKeys            bool
+	TrustedSchema          bool
+	ReadUncommitted        bool
+	FullFSync              bool
+	CheckpointFullFSync    bool
+	JSON                   bool
+	Returning              bool
+	MaxBindings            int
+	BusyTimeout            time.Duration
+	Authorizer             bool
+	Defensive              bool
+	SQLByteLimit           int
+	ValueByteLimit         int
+	WALAutoCheckpointPages uint32
 }
 
 type ConnectionOwner struct {
@@ -115,7 +121,7 @@ type ConnectionSnapshot struct {
 
 // DefaultConnectionOptions 业务作用：为原私有文件选择固定WAL持久策略及完整打开预算，不从待打开文件降低安全默认值。
 // 参数说明: 无。
-// 返回：WAL/FULL、1秒busy及3秒打开预算，尚不取得原生连接或文件权威。
+// 返回：WAL/FULL、1秒busy及3秒打开预算，可写WAL自动checkpoint缺省1000页，尚不取得原生连接或文件权威。
 func DefaultConnectionOptions() ConnectionOptions {
 	return ConnectionOptions{
 		JournalMode: JournalWAL,
@@ -127,12 +133,15 @@ func DefaultConnectionOptions() ConnectionOptions {
 
 // Validate 业务作用：在原生打开前限定SQLite持久策略和等待工作，禁止关闭同步或隐式未知模式。
 // 参数说明: 无。
-// 返回：WAL/DELETE与NORMAL/FULL/EXTRA、正整毫秒且不超过60秒的预算成立时nil；不执行文件或引擎IO。
+// 返回：WAL/DELETE与NORMAL/FULL/EXTRA、正整毫秒且不超过60秒的预算成立时nil；显式自动checkpoint只允许WAL且不超过i32最大值，只读事实由原文件门禁继续核对，不执行IO。
 func (o ConnectionOptions) Validate() error {
 	if o.JournalMode != JournalWAL && o.JournalMode != JournalDelete {
 		return ErrConnectionOptions
 	}
 	if o.Synchronous != SyncNormal && o.Synchronous != SyncFull && o.Synchronous != SyncExtra {
+		return ErrConnectionOptions
+	}
+	if o.WALAutoCheckpointPages > MaxWALAutoCheckpointPages || o.WALAutoCheckpointPages != 0 && o.JournalMode != JournalWAL {
 		return ErrConnectionOptions
 	}
 	for _, duration := range []time.Duration{o.BusyTimeout, o.OpenTimeout} {
@@ -191,6 +200,14 @@ func OpenConnection(ctx context.Context, file *FileOwner, options ConnectionOpti
 	}
 	if err := options.Validate(); err != nil {
 		return nil, err
+	}
+	// 显式自动checkpoint属于写提交策略，只读文件不能借连接初始化取得这项权力。
+	if original.readOnly && options.WALAutoCheckpointPages != 0 {
+		return nil, ErrConnectionOptions
+	}
+	if !original.readOnly && options.JournalMode == JournalWAL && options.WALAutoCheckpointPages == 0 {
+		// 缺省与显式1000页先规范为同一固定策略，再参与同文件比较，不能把等价声明当成不同连接政策。
+		options.WALAutoCheckpointPages = defaultWALAutoCheckpointPages
 	}
 	if !nativeConnectionSupported() {
 		return nil, ErrConnectionUnsupported

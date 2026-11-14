@@ -542,6 +542,52 @@ Source关闭和当前快照不代替业务整体健康策略；组件不自动�
 也不为SQLite提供Inbox、Outbox、Saga持久适配器或跨来源事务。应用整体业务开放仍使用原Gate，
 Handle.Use只管理资源借用，允许在后续Prepare中完成受管接线。
 
+### SQLite配置声明计划
+
+`ParseSQLiteSourcePlan(ctx, resolution)` 从同一已求值naml.Resolution读取互斥的database或datasources；
+ConfigSnapshot.SQLiteSourcePlan(ctx)同时保留原SnapshotVersion。根级null与缺失等价，不能同时声明两个非null根。
+database使用来源名default；datasources须为1至64个唯一来源对象，按名称排序交付，名称为1至128个
+ASCII字母、数字、点、下划线或连字符。所有条目必须明确 `driver: sqlite`，不静默过滤其它driver。
+
+```yaml
+datasources:
+  local:
+    driver: sqlite
+    sqlite:
+      path: ./data/local.db
+      create_if_missing: true
+      create_parent_directories: true
+    max_connections: 4
+    min_connections: 1
+    acquire_timeout_ms: 3000
+    connect_timeout_ms: 3000
+    operation_timeout_ms: 30000
+    migrations:
+      mode: validate
+      lock_timeout_ms: 30000
+      execution_timeout_ms: 30000
+      allow_dirty: false
+```
+
+sqlite对象接受path、两种创建授权、read_only、journal_mode、synchronous、foreign_keys和busy_timeout_ms。
+foreign_keys缺省或true；false拒绝。journal_mode只接受wal/delete；synchronous只接受normal/full/extra，
+缺失或null时wal取full、delete取extra。连接数和全部Native选项遵守[natx-sqlite](../natx-sqlite/README.md)当前上限；
+四种普通期限为1至60000毫秒。min_free_bytes缺省64MiB且可为零，max_wal_bytes缺省256MiB且至少4096字节。
+
+事务独立期限transaction_timeout_ms、流闲置期限stream_idle_timeout_ms、来源级max_result_rows/max_result_bytes，
+以及非null的wal_autocheckpoint_pages当前返回ErrSQLiteSourcePlanUnsupported；不把它们当作已生效设置。
+业务语句和查询仍须显式声明自己的结果预算。url、schema、connection_topology和其它未知字段拒绝。
+字符串、布尔及浮点不转换为整数预算，URI/内存路径、只读创建和只读Apply在文件动作之前拒绝。
+
+migrations可缺席；Fields的Declared区分显式声明，缺省设置为validate、锁及执行各30秒。
+显式对象只接受mode、lock_timeout_ms、execution_timeout_ms、allow_dirty；dirty覆盖始终拒绝，
+锁与执行均为1至3600000毫秒，显式零值不作为默认。配置计划不包含脚本，也不读取SQL文件。
+
+Fields只交付原版本和完整独立Sources值；修改投影不会更改计划。该入口只投影配置，
+不创建工厂组件、准备端、文件、注册表或后台任务，不能把计划当作已经运行或迁移已经绑定。
+宿主须先完整绑定受信代码迁移计划，再显式创建来源组件；多个来源仍没有共同DDL事务。
+读取、逐节点复制及最终诊断共享首次固定期限，宿主改写公开句柄或延长Deadline不改变原计划。
+
 ### Prepare时打开SQLite来源
 
 `NewSQLiteSourceFactoryComponent(SQLiteSourceFactoryOptions)` 声明固定文件来源，在应用Prepare中同步打开；

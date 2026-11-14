@@ -27,6 +27,18 @@ type Connection struct {
 	permission *connectionPermission
 }
 
+// TransactionBound 业务作用：读取原连接句柄的固定事务归属，供共享缓存默认绕过事务视图。
+// 参数说明: 无。
+// 返回：曾绑定原事务时true，零句柄false；封闭后仍只是历史事实，不证明当前可执行或授予事务权限。
+func (c *Connection) TransactionBound() bool {
+	if c == nil || c.state == nil {
+		return false
+	}
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	return c.state.transaction != nil
+}
+
 // Reject 业务作用：在宿主映射、校验或诊断之前永久拒绝本次借用，使吞掉业务错误也不能恢复其执行资格。
 // 参数说明: 无。
 // 返回：原首次固定失败；首次显式拒绝为ErrBorrowRejected，已封闭或无效句柄为ErrBorrowClosed，不触碰后来使用者。

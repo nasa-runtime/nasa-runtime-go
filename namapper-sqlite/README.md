@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、显式事务内写返回、同步逐行结果消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、显式参数化集合缓存、显式事务内写返回、同步逐行结果消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -130,8 +130,8 @@ Options 必须明确 Write=true，SQL 首词必须是 DML，不接受 WITH、EXP
 
 One 缺行保留 ErrNotFound，Optional 区分空返回，ForEach 仍在全部原生结果缓冲后逐行映射与消费；
 它们不缩小实际写入范围，也不跳过未映射原生行的完整结果预算。返回值来自本条真实 RETURNING，
-不推断历史 last_insert_rowid；成功交付并不表示外层事务已经持久提交。当前组件没有缓存集成或自动失效，
-本入口不接管应用另行维护的缓存。
+不推断历史 last_insert_rowid；成功交付并不表示外层事务已经持久提交。写返回不访问共享集合缓存，
+本入口不接管应用另行维护的缓存或自动执行外部缓存清理。
 
 `NewReturningScalarQuery(ctx, client, ReturningScalarQueryConfig[T])` 提供相同写入权限与双影响量门禁，
 把 Decode 明确为 `func(context.Context, sqlite.SQLValue) (T, error)`。完整返回元数据必须恰好一列，
@@ -156,6 +156,50 @@ Row 仅在本次 Decode 返回之前有效。Columns 交付独立列名切片，
 Options 必须为完整合法的 StatementOptions，建议从 DefaultStatementOptions 开始设置。普通 NewQuery/NewScalarQuery 的 Write 必须为 false，实际只读性还由原生 authorizer 和 statement readonly 检查；写命令与显式 RETURNING 构造器必须声明 Write=true，写返回还要求 mandatory 和双影响量门禁。
 
 Timeout 从每次方法调用开始固定，取请求、来源和方法期限的更早值，覆盖取池、SQL、映射及同步收尾，不按行续期。MaxRows、MaxBytes 等原生限制针对完整 SQL 结果；任意业务类型 T、Decode 闭包及其自行分配的对象内存由应用负责，这些原生预算不构成业务对象大小上限。Decode 必须同步完成并响应 context，组件不会启动后台解码任务制造已退出的假象。
+
+## 集合缓存与来源隔离
+
+`NewCachedQuery(ctx, query, CachedQueryConfig[T])` 把现有 `Query[T]` 绑定为只缓存 `Run` 的集合声明。
+query须为auto或never、普通只读行查询；mandatory、标量和写返回声明拒绝。
+构造时冻结原query/cache/codec/目录、参数合同、可选TTL和后缀，不执行SQL、缓存或宿主codec。
+
+| 配置项 | 合同 |
+| --- | --- |
+| Cache | 有效的core.SingleFlightMapperL2Cache；同步合并同字段未命中，可包装RedisMapperL2Cache |
+| Codec | 显式core.CacheCodec[[]T]，核对完整输入输出预算；元素对象图的独立性与并发安全由宿主codec负责 |
+| Catalog、Namespace | 原MapperCacheCatalog中HasCachedQuery为true的完整静态域；名称须为`sqlite:原来源名:业务授权域`，业务域非空 |
+| Parameters | 按原SQL顺序声明Int64、Float64、Text或Bytes及Nullable，最多4096项；不支持隐式Bool、无符号、时间、JSON或宿主转换 |
+| TTLMillis | nil交给原后端解释，非nil固定入口副本；实际TTL仍遵守后端政策 |
+| CacheErrors | 默认MapperCacheErrorsStrict；显式MapperCacheErrorsBypass只允许已识别后端或codec错误的有限旁路 |
+| HashKeySuffix | 可选受检位置模板，如`{p0}`；只读同一次规范SQL参数，不另收缓存参数，不自动加入未引用位置，调用者须保证授权域和全部结果差异由字段区分 |
+
+`cached.Run(ctx, []sqlite.SQLValue{...})` 与普通查询采用相同显式SQLValue。
+先完整核对Native类型材料，再从同一规范快照形成实际绑定和最终SQL字段；nil Blob仍是非nil空Blob，
+与SQL NULL摘要不同。Namespace叠加原owner的随机隔离名，同名来源重开或进程重启不会读取旧owner共享值。
+随机身份不足时只旁路缓存；来源关闭、旧凭证、错源和never事务拒绝先于缓存访问。
+
+每次缓存路径仍取得原连接，在原Source.WithExecution内同步执行；先用实际CheckReadOnly完整编译、绑定、
+核对权限与列预算，禁止以SQL首字或后端命中跳过资格。该检查不执行VM表达式，不证明完整结果成功，
+也不计为业务原生尝试。有同源环境事务时直接执行原SQL，不读写共享缓存，保留未提交视图与回滚责任。
+
+封套包含资格前的保守隔离代际、实际完整原生行数、MaterializedBytes及列数，再附宿主编码。
+首读与字段许可后的复读都会校验候选；codec前后及最后宿主诊断后复验同owner、同代际、writer为零及未永久旁路。
+旧代际作为miss，codec期间跨越写窗口则只执行本次尚未开始的一次SQL；诊断后的最后复验失效返回
+ErrCacheGenerationChanged，不能用旧命中完成交付。已执行SQL的回填始终携带原代际，晚到填充不能冒充新代际，
+本次仍可返回其真实完整SQL结果，不重复查询。复验只描述各检查时刻，不提供与未来写入原子隔离的事务快照。
+只覆盖原Source管理的写入；绕过原owner的外部writer不在一致性保证内。
+
+命中先核对完整原生行数、逻辑字节与本次列数，再进入codec；小编码不能绕过更紧MaxRows或MaxBytes。
+解码集合长度须与完整行数相符。空集合合法并可缓存，损坏材料与预算拒绝不冒充缺失。
+历史codec只在完整受检后按相同事实回写；Put不保证与并发清理或更新的全局顺序，后续仍以代际校验。
+
+严格政策原样保留缓存或codec失败。显式旁路可在读或解码失败、尚未启动SQL时执行一次原查询；
+完整SQL后的编码或写回失败只能交付本次原值。SQL、来源、TTL、L2准入和值容量或原生结果门禁不能旁路；
+codec自身字节限额属于相应编码或解码失败。
+取消与异常不重试。全部后端、映射、codec及其defer由原Source等待，Close等待超时不代表它们已退出。
+阶段用StageCacheLoad/Encode/Decode/Rewrite/Result/Stale区分，默认错误格式化不展开材料；
+固定有界cache_bypassed WARN与cache_recovered INFO不记录SQL、字段、Namespace、payload或任意错误正文。
+组件不接管缓存后端关闭，不自动删除外部缓存，不提供首行/标量/流缓存、独立缓存操作指标或跨进程写入协调。
 
 ## 失败、日志与能力边界
 
@@ -218,7 +262,7 @@ TryNotify只尝试 [nanotify-core](../nanotify-core/README.md) 的固定有界�
 `client.Alerts()`返回独立政策快照及是否配置，保留匹配、许可、抑制及各类入队结果；
 未配置时为nil/false，来源关闭后仍可读。队列消费、投递预算与关闭由宿主负责。
 
-当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计、有界 Prometheus 与中立指标出口及可选原生窗口通知；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、完整流指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态只读集合、首行查询、显式参数化集合缓存、下述同步缓冲消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计、有界 Prometheus 与中立指标出口及可选原生窗口通知；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、首行或标量缓存、Mapper 宏、完整流指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步缓冲消费
 
@@ -277,13 +321,13 @@ if err != nil {
 
 命令不交付 RETURNING 结果：只要原结果包含列元数据就拒绝，即使没有返回行。需要返回主键时使用显式 NewReturningQuery，不推断连接历史 last_insert_rowid。成功仅表示本条执行与两个门禁通过，不是外层事务已提交或持久化的证明；回滚后已经保存的独立计数仍表示曾发生的执行。
 
-CommandError 提供固定摘要和 CommandFailureStage，显式错误链保留 ErrCommandFailed、参数、容量、期限及原来源原因。总 Timeout 覆盖原资格、SQL和同步日志，不续期、不自动重试。失败不交付部分 CommandResult；日志只使用静态方法槽与计数，容量/参数/期限 WARN、取消 DEBUG、执行/结果/异常 ERROR，后续成功恢复 INFO。来源门禁和最后交付仍由原 Source frame 记录。当前不提供命令后自动缓存失效或提交后回调。
+CommandError 提供固定摘要和 CommandFailureStage，显式错误链保留 ErrCommandFailed、参数、容量、期限及原来源原因。总 Timeout 覆盖原资格、SQL和同步日志，不续期、不自动重试。失败不交付部分 CommandResult；日志只使用静态方法槽与计数，容量/参数/期限 WARN、取消 DEBUG、执行/结果/异常 ERROR，后续成功恢复 INFO。来源门禁和最后交付仍由原 Source frame 记录。命令不自动删除外部缓存；本来源集合缓存按实际原生写窗口及隔离代际裁决，宿主的内存通知可显式使用原 DataSource.AfterCommit。
 
 ## 逻辑调用统计
 
 NewClient 为原静态方法目录预留独立观察单元，Query 的四种交付入口、标量查询及 Command 都使用相同的固定方法身份。`client.Calls()` 交付按目录顺序排列的 `[]core.MapperCallSnapshot`；`client.CallReader()` 返回独立只读读者，`reader.Snapshot()` 交付 CallStatistics，包含 Calls、Skipped 和 SkippedSaturated。读者继续绑定原观察域，公开 client 重赋值、同名新来源或原 owner 关闭都不重绑；读者也不保留 Source 执行权或提供可写 observer。
 
-每个方法快照提供 Open、固定路径/终态矩阵和三类固定延迟分布，使用 core.MapperCallLatencyBounds 的十六槽解释。MapperCallPreExecution 表示未选择数据库路径的资格或参数阶段；MapperCallDatabase 在参数计划成立、即将调用原 Connection.RunObserved 时选择，只表达逻辑执行路径，不能当成真实 SQLite prepare/step 尝试、物理 SQL 数量或提交行数。没有缓存路径事件。
+每个方法快照提供 Open、固定路径/终态矩阵和三类固定延迟分布，使用 core.MapperCallLatencyBounds 的十六槽解释。MapperCallPreExecution 表示未选择数据库或缓存路径的资格与参数阶段；MapperCallDatabase 在即将调用原 Connection.RunObserved 时选择，MapperCallCache 表示通过实际只读资格后进入集合缓存，真正回源时转为 Database。逻辑路径不能当成真实 SQLite prepare/step 尝试、物理 SQL 数量或提交行数；仅编译的只读资格与缓存命中不增加业务原生统计。
 
 ## 原生窗口统计与独立历史
 
@@ -330,7 +374,7 @@ Skipped 只表达真实原生观察登记容量不足，未登记不补造终态
 
 如果观察无法登记，组件仍以原方法、原 context 和入场时固定预算执行原 Source 门禁，不补开事务、不借独立来源、不重复执行业务正文。Skipped 饱和累计这些未登记调用，SkippedSaturated 表示其累计已经饱和；它们不伪造普通完成事件。观察降级 WARN 和下一次恢复 INFO 使用固定门禁，仅在已受理的原 Source 回调内记录；未受理调用保留跳过数与原来源诊断，不在资源责任结束后追加日志。
 
-各方法内部快照自洽，返回切片与数值独立；不同方法及跳过数不是同一时刻的原子全局视图。计数和完整纳秒累计采用饱和语义，不按任意请求、SQL或错误正文创建新标签。nil context、零值句柄和构造拒绝不产生有效方法调用；当前统计不包含真实数据库尝试、结果行数、慢 SQL、缓存或消费者空闲指标。
+各方法内部快照自洽，返回切片与数值独立；不同方法及跳过数不是同一时刻的原子全局视图。计数和完整纳秒累计采用饱和语义，不按任意请求、SQL或错误正文创建新标签。nil context、零值句柄和构造拒绝不产生有效方法调用；逻辑统计不包含原生尝试、结果行数、慢 SQL、缓存后端操作计数或消费者空闲指标，实际原生统计由独立入口提供。
 
 ## 逻辑指标出口
 

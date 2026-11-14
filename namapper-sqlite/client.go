@@ -1,5 +1,5 @@
-// Package namappersqlite 提供固定SQLite来源、静态方法的强类型查询、显式写返回、同步结果消费及mandatory写命令。
-// 实际SQL、结果映射与影响量门禁在原受管执行域内完成，不创建隐式事务或交付原生控制权。
+// Package namappersqlite 提供固定SQLite来源、静态方法的强类型查询、参数化集合缓存、显式写返回、同步结果消费及mandatory写命令。
+// 实际SQL、结果映射、缓存与codec和影响量门禁在原受管执行域内完成，不创建隐式事务或交付原生控制权。
 // 固定方法的逻辑及原生窗口统计与独立历史读者不授予业务执行权。
 package namappersqlite
 

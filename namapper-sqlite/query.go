@@ -25,6 +25,12 @@ const (
 	StageConsumer
 	StageAffectedLimit
 	StageTotalLimit
+	StageCacheLoad
+	StageCacheEncode
+	StageCacheDecode
+	StageCacheRewrite
+	StageCacheResult
+	StageCacheStale
 )
 
 type QueryError struct {
@@ -62,7 +68,7 @@ type queryState[T any] struct {
 	decode      func(context.Context, Row) (T, error)
 	policy      queryPolicy
 	native      sqlite.StatementObserver
-	faults      [11]nalog.EventGate
+	faults      [17]nalog.EventGate
 }
 
 type queryContext struct {
@@ -223,6 +229,17 @@ func (q *Query[T]) ForEach(ctx context.Context, args []sqlite.SQLValue, consume 
 // - delivery：固定本次集合、首行或同步逐行交付方式，消费函数在宿主context之前捕获。
 // 返回：完整结果；回调外的来源拒绝也保持固定错误摘要，不遍历宿主错误链。
 func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery queryDelivery[T]) ([]T, error) {
+	return q.runCached(ctx, args, delivery, nil)
+}
+
+// runCached 业务作用：在进入宿主context之前捕获原声明和可选缓存，逻辑观察保持覆盖同一次Source责任。
+// 参数说明：
+// - ctx：原请求预算及传播资格。
+// - args：稳定有序的显式SQLite参数。
+// - delivery：本次固定交付方式。
+// - cache：可选原集合缓存声明，nil保持普通查询的执行路径。
+// 返回：完整结果或固定阶段错误；缓存不另建来源借用、事务或后台加载责任。
+func (q *Query[T]) runCached(ctx context.Context, args []sqlite.SQLValue, delivery queryDelivery[T], cache *cachedQueryState[T]) ([]T, error) {
 	if q == nil || q.state == nil || ctx == nil {
 		observePreparation(false)
 		return nil, ErrInvalid
@@ -233,7 +250,7 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery que
 		maximum: time.Now().Add(state.options.Timeout),
 	}
 	return observeCall(state.client.calls, state.method, func(scope *core.MapperCallScope) ([]T, core.MapperCallOutcome, error) {
-		values, err := state.execute(bound, args, delivery, scope)
+		values, err := state.execute(bound, args, delivery, scope, cache)
 		return values, queryCallOutcome(err), err
 	})
 }
@@ -244,13 +261,15 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery que
 // - args：原稳定SQLValue参数图。
 // - delivery：原固定交付方式和同步消费函数。
 // - call：原逻辑观察scope，nil时仍严格执行原Source流程并只在其中诊断观察降级。
+// - cache：可选固定集合缓存，仅原来源接纳后才访问后端，事务中直接执行原SQL。
 // 返回：完整业务值和原错误；逻辑分类只读取明确阶段，不遍历宿主原因。
-func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue, delivery queryDelivery[T], call *core.MapperCallScope) ([]T, error) {
+func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue, delivery queryDelivery[T], call *core.MapperCallScope, cache *cachedQueryState[T]) ([]T, error) {
 	stage := StageSource
 	var values []T
 	mapped := 0
 	entered, callbackFailed := false, false
 	var nativeReport sqlite.StatementReport
+	var cached cachedDelivery
 	err := state.client.source.WithExecution(bound, state.requirement, func(scopeContext context.Context, connection *sqlite.Connection) (cause error) {
 		entered = true
 		bodyReturned, observed := false, false
@@ -280,20 +299,38 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 			cause = ErrArgumentCount
 		} else {
 			var statement *sqlite.Statement
-			statement, cause = sqlite.NewStatement(state.sql, args, state.options)
+			var field string
+			parameters := args
+			if cache != nil {
+				parameters, field, cause = cache.arguments(args)
+			}
 			if cause == nil {
-				stage = StageStatement
-				if call != nil {
-					_ = call.SetPath(core.MapperCallDatabase)
-				}
-				var result *sqlite.SQLResult
-				// 物理事件只由原生prepare边界登记，逻辑Database路径或先前参数拒绝不构成SQL尝试。
-				result, cause = connection.RunObserved(mappingContext, statement, &state.native, &nativeReport)
-				if cause == nil {
+				statement, cause = sqlite.NewStatement(state.sql, parameters, state.options)
+			}
+			if cause == nil {
+				load := func() ([]T, *sqlite.SQLResult, error) {
+					stage = StageStatement
+					if call != nil {
+						_ = call.SetPath(core.MapperCallDatabase)
+					}
+					// 物理事件只由原生prepare边界登记，只读资格和缓存命中不构成业务SQL尝试。
+					result, err := connection.RunObserved(mappingContext, statement, &state.native, &nativeReport)
+					if err != nil {
+						return nil, nil, err
+					}
 					stage = StageMapping
-					values, mapped, cause = state.collect(mappingContext, result, delivery, &stage)
-					if cause == ErrNotFound && stage != StageConsumer {
+					values, mapped, err = state.collect(mappingContext, result, delivery, &stage)
+					if err == ErrNotFound && stage != StageConsumer {
 						stage = StageNotFound
+					}
+					return values, result, err
+				}
+				if cache == nil {
+					values, _, cause = load()
+				} else {
+					values, cause = cache.execute(mappingContext, connection, statement, call, field, &stage, &cached, load)
+					if cause == nil {
+						mapped = len(values)
 					}
 				}
 			}
@@ -334,6 +371,12 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 				connection.Reject()
 				state.observe(stage, false, 0, classifyNativeFailure(nativeReport.FailureCode))
 			}
+		}
+		// 宿主诊断可能跨越真实写窗口，最后纯内存复验不能把旧命中当作当前可复用结果，也不能重放已开始的SQL。
+		if cause == nil && !cached.valid() {
+			stage, cause = StageCacheStale, ErrCacheGenerationChanged
+			connection.Reject()
+			state.observe(stage, false, 0, classifyNativeFailure(nativeReport.FailureCode))
 		}
 		callbackFailed = cause != nil
 		observed = true

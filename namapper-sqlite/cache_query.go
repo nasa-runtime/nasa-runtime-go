@@ -1,0 +1,241 @@
+package namappersqlite
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+
+	"nasa/nalog"
+	core "nasa/namapper-core"
+	sqlite "nasa/natx-sqlite"
+)
+
+var ErrCacheEntry = errors.New("namapper-sqlite: invalid cached result")
+var ErrCacheGenerationChanged = errors.New("namapper-sqlite: cache generation changed")
+
+type CachedQueryConfig[T any] struct {
+	Cache         *core.SingleFlightMapperL2Cache
+	Codec         *core.CacheCodec[[]T]
+	Catalog       *core.MapperCacheCatalog
+	Namespace     string
+	TTLMillis     *uint64
+	Parameters    []core.CacheSQLParameter
+	CacheErrors   core.MapperCacheErrorPolicy
+	HashKeySuffix *string
+}
+
+// CachedQuery只缓存原只读集合，事务中使用原事务视图，不访问共享缓存。
+type CachedQuery[T any] struct {
+	state *cachedQueryState[T]
+}
+
+type cachedQueryState[T any] struct {
+	query      Query[T]
+	cache      core.SingleFlightMapperL2Cache
+	codec      core.CacheCodec[[]T]
+	bindings   core.CacheSQLBindings
+	suffix     *core.CacheSQLSuffix
+	generation sqlite.CacheGenerationReader
+	namespace  string
+	ttl        *uint64
+	errors     core.MapperCacheErrorPolicy
+	degraded   nalog.EventGate
+}
+
+// NewCachedQuery 业务作用：冻结原SQLite集合查询、缓存、codec、业务域和精确参数合同，防止命中切换来源或绕过事务。
+// 参数说明：
+// - ctx：独立启动预算，不允许任何受管SQL域。
+// - query：原auto或never只读集合，不能是标量或写返回声明。
+// - config：原缓存及codec、HasCachedQuery目录项、完整sqlite来源业务域、可选TTL/后缀、固定Int64/Float64/Text/Bytes可空参数和错误政策。
+// 返回：不执行SQL或缓存的不可变声明；随机owner身份不可用时仍可构造并永久旁路共享缓存，不转授owner关闭权。
+func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedQuery[T], error) {
+	if ctx == nil || query == nil || query.state == nil || config.Cache == nil || config.Codec == nil || config.Catalog == nil {
+		observePreparation(false)
+		return nil, ErrInvalid
+	}
+	frozen, cache, codec, catalog := *query, *config.Cache, *config.Codec, *config.Catalog
+	state := frozen.state
+	prefix := "sqlite:" + state.client.identity.Name + ":"
+	if state.requirement == sqlite.TransactionRequired || state.policy.write || state.policy.columns != 0 || len(config.Parameters) != state.binds || !strings.HasPrefix(config.Namespace, prefix) || len(config.Namespace) <= len(prefix) || config.CacheErrors != core.MapperCacheErrorsStrict && config.CacheErrors != core.MapperCacheErrorsBypass {
+		observePreparation(false)
+		return nil, ErrInvalid
+	}
+	for _, parameter := range config.Parameters {
+		if parameter.Kind != core.CacheSQLInt64 && parameter.Kind != core.CacheSQLFloat64 && parameter.Kind != core.CacheSQLText && parameter.Kind != core.CacheSQLBytes {
+			observePreparation(false)
+			return nil, ErrInvalid
+		}
+	}
+	bindings, err := core.NewCacheSQLBindings(config.Parameters)
+	if err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	var suffix *core.CacheSQLSuffix
+	if config.HashKeySuffix != nil {
+		suffix, err = core.NewCacheSQLSuffix(bindings, *config.HashKeySuffix)
+		if err != nil {
+			observePreparation(false)
+			return nil, err
+		}
+	}
+	if err := codec.Validate(); err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	if _, err := cache.Snapshot(); err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	metadata, err := catalog.Metadata()
+	if err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	declared := false
+	for _, row := range metadata {
+		if row.Namespace == config.Namespace && row.HasCachedQuery {
+			declared = true
+			break
+		}
+	}
+	if !declared {
+		observePreparation(false)
+		return nil, ErrInvalid
+	}
+	if _, err := core.CacheHashKey(state.sql, nil); err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	reader, err := state.client.source.CacheGenerationReader()
+	if err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	ownerNamespace, identityErr := state.client.source.CacheNamespace()
+	binding := &cachedQueryState[T]{
+		query:      frozen,
+		cache:      cache,
+		codec:      codec,
+		bindings:   *bindings,
+		suffix:     suffix,
+		generation: *reader,
+		errors:     config.CacheErrors,
+	}
+	if identityErr == nil {
+		binding.namespace = ownerNamespace + ":" + strings.Clone(config.Namespace)
+	}
+	if config.TTLMillis != nil {
+		ttl := *config.TTLMillis
+		binding.ttl = &ttl
+	}
+	// 原来源、owner隔离名与完整合同均已固定，宿主context不能将声明改绑至同名新来源。
+	if _, err := state.client.source.CheckTransactionScope(ctx, sqlite.TransactionForbidden); err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	observePreparation(true)
+	mapperLogger.Info("SQLite Mapper cached collection bound", "operation", "cached_query_bound", "source_id", state.client.identity.OwnerID, "method_slot", state.slot)
+	return &CachedQuery[T]{state: binding}, nil
+}
+
+// Run 业务作用：在原Source同步责任内读取有界缓存或运行原一次查询，事务、来源和实际只读门禁不能由命中替代。
+// 参数说明：
+// - ctx：原总预算，覆盖取池、只读资格、后端、SQL、映射、codec及实际收尾。
+// - args：按固定Parameters提供的稳定显式SQLValue，SQL与摘要使用同一规范快照，空Blob与NULL不同。
+// 返回：完整独立外层集合；默认严格缓存错误，显式绕过仍不重放已执行SQL，不提供跨来源或外部writer的一致性保证。
+func (q *CachedQuery[T]) Run(ctx context.Context, args []sqlite.SQLValue) ([]T, error) {
+	if q == nil || q.state == nil {
+		observePreparation(false)
+		return nil, ErrInvalid
+	}
+	state := q.state
+	return state.query.runCached(ctx, args, queryDelivery[T]{}, state)
+}
+
+// arguments 业务作用：先核对完整SQLite值合同，再从同一基础参数组固定实际绑定与缓存摘要，避免丢弃不属于Kind的材料。
+// 参数说明：
+// - args：原稳定有序SQLValue，只有显式标签对应字段可携带值。
+// 返回：同一规范参数组的独立SQLite值及字段；非法、数量、可空性或累计缓存预算不成立时不访问后端或执行SQL。
+func (s *cachedQueryState[T]) arguments(args []sqlite.SQLValue) ([]sqlite.SQLValue, string, error) {
+	if _, err := sqlite.NewStatement(s.query.state.sql, args, s.query.state.options); err != nil {
+		return nil, "", err
+	}
+	values := make([]any, len(args))
+	for index, value := range args {
+		switch value.Kind {
+		case sqlite.Null:
+		case sqlite.Integer:
+			values[index] = value.Integer
+		case sqlite.Real:
+			values[index] = value.Real
+		case sqlite.Text:
+			values[index] = value.Text
+		case sqlite.Blob:
+			// Native的nil Blob仍为空Blob；Core的nil字节默认NULL，必须在生成同源身份前显式区分。
+			values[index] = append([]byte{}, value.Blob...)
+		}
+	}
+	bound, err := s.bindings.Bind(values)
+	if err != nil {
+		return nil, "", err
+	}
+	canonical, err := bound.Values()
+	if err != nil {
+		return nil, "", err
+	}
+	parameters := make([]sqlite.SQLValue, len(canonical))
+	for index, value := range canonical {
+		switch typed := value.(type) {
+		case int64:
+			parameters[index] = sqlite.SQLValue{
+				Kind:    sqlite.Integer,
+				Integer: typed,
+			}
+		case float64:
+			parameters[index] = sqlite.SQLValue{
+				Kind: sqlite.Real,
+				Real: typed,
+			}
+		case string:
+			parameters[index] = sqlite.SQLValue{
+				Kind: sqlite.Text,
+				Text: typed,
+			}
+		case []byte:
+			parameters[index] = sqlite.SQLValue{
+				Kind: sqlite.Blob,
+				Blob: typed,
+			}
+		}
+	}
+	var field string
+	if s.suffix == nil {
+		field, err = bound.HashKey(s.query.state.sql)
+	} else {
+		field, err = s.suffix.HashKey(s.query.state.sql, bound)
+	}
+	return parameters, field, err
+}
+
+// String 业务作用：默认诊断保护原来源、业务缓存域、SQL和codec。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (q CachedQuery[T]) String() string {
+	return "namappersqlite.CachedQuery"
+}
+
+// GoString 业务作用：详细格式化同样不展开缓存声明或闭包。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (q CachedQuery[T]) GoString() string {
+	return q.String()
+}
+
+// LogValue 业务作用：结构化日志不自动展开来源、SQL或业务材料。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (q CachedQuery[T]) LogValue() slog.Value {
+	return slog.StringValue(q.String())
+}

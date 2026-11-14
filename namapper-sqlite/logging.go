@@ -46,10 +46,10 @@ func (s *queryState[T]) observe(stage FailureStage, success bool, rows int, fail
 	level := slog.LevelError
 	if stage == StageContext {
 		level = slog.LevelDebug
-	} else if stage == StageArguments || stage == StageNotFound || stage == StageSource || stage == StageDeadline || stage == StageAffectedLimit || stage == StageTotalLimit {
+	} else if stage == StageArguments || stage == StageNotFound || stage == StageSource || stage == StageDeadline || stage == StageAffectedLimit || stage == StageTotalLimit || stage == StageCacheResult || stage == StageCacheStale {
 		level = slog.LevelWarn
 	}
-	if stage > StageTotalLimit {
+	if stage > StageCacheStale {
 		stage = StageInterrupted
 	}
 	if decision := s.faults[stage].Failure(); decision.Emit {

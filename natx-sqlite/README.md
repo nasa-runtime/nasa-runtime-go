@@ -70,6 +70,9 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
 
 `BorrowError` 的默认格式化和结构化日志只给固定摘要，`MayHaveWritten` 汇总本域任何实际非只读 step 开始的事实，后续读取或回调失败不清除该标志。`errors.Is`/`errors.As` 可由业务主动识别固定原因及原回调错误；原宿主错误链可能含敏感材料，组件不遍历或打印它。失败、panic、Goexit 或终态日志异常先退役本次原连接，真实析构仍沿原生命周期完成；没有自动 SQL 重试、补偿或回滚。
 
+`Connection.TransactionBound()` 只读取原句柄曾绑定事务的固定事实，供集合缓存默认绕过事务视图。
+零句柄为false，封闭后仍保留原历史值；两种返回值都不授予执行、提交或来源权限。
+
 `BorrowError.Cancellation()` 是独立的固定事实读取：仅返回原框架门禁、封闭或最后交付明确保留的
 context.Canceled、context.DeadlineExceeded，或 nil。读取不调用 context、日志、Error、Is 或 Unwrap，
 也不改变原原因链与 MayHaveWritten。nil 只表示没有明确框架取消证据，不能证明请求未取消；

@@ -210,6 +210,14 @@ err = source.JoinTransaction(requestContext, func(scopeContext context.Context) 
 诊断只使用固定来源数字、动作槽和有限类别，成功与恢复INFO、跳过或取消WARN、失败或异常ERROR，
 不输出闭包、业务错误正文、SQL或参数。动作只是本地尽力执行，不证明外部送达或持久投递。
 
+`source.AfterCommitOnce(transactionContext, key, callback)`可让同事务内多个组件复用一个完整动作意图。
+key必须是指向非零大小对象的非nil普通指针，不接受字符串、地址数字、零大小对象或其它任意值。
+同key复用原Notification状态和首次有效callback，保持首次登记顺序，不增加64项共享额度；
+即使额度已满，活跃健康域中的同key仍可复用，新的key超量则使原事务只能回滚。
+后续callback也必须非nil，非法key或回调同样拒绝并保留原失败。
+封闭与失权检查先于复用，旧context不能借已存在key取得新资格；不同物理事务各自独立，
+没有进程全局去重、跨进程保证或持久幂等。动作完成或跳过后清除key和闭包引用。
+
 ## 原来源事务资格检查
 
 `source.CheckTransactionScope(ctx, requirement)` 为 Mapper 等显式适配器核对当前来源和事务传播资格，

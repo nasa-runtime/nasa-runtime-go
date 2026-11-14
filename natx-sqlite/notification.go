@@ -28,6 +28,7 @@ type Notification struct {
 
 type notificationState struct {
 	callback func(context.Context) error
+	key      any
 	sourceID uint64
 	slot     int
 	done     chan struct{}
@@ -40,25 +41,46 @@ type notificationState struct {
 // - callback：确认提交且物理连接归还后同步等待的动作，收到无事务标记与业务值的独立标准context。
 // 返回：登记成功交付独立结果；回滚或未确认提交时跳过，回调失败不改提交事实，不自动重试或持久化意图。
 func (s *DataSource) AfterCommit(ctx context.Context, callback func(context.Context) error) (*Notification, error) {
+	return s.registerAfterCommit(ctx, nil, callback, false)
+}
+
+// registerAfterCommit 业务作用：在原来源Join责任内共用普通与去重动作登记，封闭与首次失败优先于已有身份复用。
+// 参数说明：
+// - ctx：活跃原同源事务context，缺失或冲突不能回退为独立执行。
+// - key：去重入口的稳定非零大小对象指针，普通入口为nil。
+// - callback：首次登记后保留的动作，不能在门禁内执行。
+// - once：是否要求合法指针并复用原动作状态。
+// 返回：共享或新登记的独立结果；无效意图与新动作超量先撤销原提交资格，重复身份不消耗新增容量。
+func (s *DataSource) registerAfterCommit(ctx context.Context, key any, callback func(context.Context) error, once bool) (*Notification, error) {
 	var notification *Notification
 	err := s.JoinTransaction(ctx, func(bound context.Context) error {
 		// JoinTransaction已经冻结原来源并登记真实凭证，不能因回调参数无效绕过原事务的失权责任。
 		transaction := borrowFromContext(bound).transaction
 		scope := transaction.scope
+		valid := callback != nil && (!once || validNotificationKey(key))
 		scope.mu.Lock()
 		var cause error
 		if scope.sealed {
 			cause = ErrBorrowClosed
 		} else if scope.failure != nil {
 			cause = scope.failure
-		} else if callback == nil {
+		} else if !valid {
 			cause = scope.refuseLocked(ErrCallbackInvalid)
-		} else if len(transaction.notifications) >= MaxAfterCommitCallbacks {
+		} else if once {
+			for _, registered := range transaction.notifications {
+				if registered.key == key {
+					notification = &Notification{state: registered}
+					break
+				}
+			}
+		}
+		if cause == nil && notification == nil && len(transaction.notifications) >= MaxAfterCommitCallbacks {
 			// 动作集合不可部分登记后仍提交业务，超限先撤销原提交资格，不在门禁内执行任何闭包。
 			cause = scope.refuseLocked(ErrCallbackLimit)
-		} else {
+		} else if cause == nil && notification == nil {
 			state := &notificationState{
 				callback: callback,
+				key:      key,
 				sourceID: scope.source.identity.OwnerID,
 				slot:     len(transaction.notifications),
 				done:     make(chan struct{}),
@@ -173,6 +195,7 @@ func (n *notificationState) complete(ctx context.Context, skipped error) {
 	defer func() {
 		defer func() {
 			n.callback = nil
+			n.key = nil
 			close(n.done)
 		}()
 		// 回调栈已经与事务裁决隔离，诊断异常只结束本条诊断，完成责任仍由外层defer发布。

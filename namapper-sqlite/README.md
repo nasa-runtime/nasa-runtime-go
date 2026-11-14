@@ -133,6 +133,12 @@ One 缺行保留 ErrNotFound，Optional 区分空返回，ForEach 仍在全部�
 不推断历史 last_insert_rowid；成功交付并不表示外层事务已经持久提交。当前组件没有缓存集成或自动失效，
 本入口不接管应用另行维护的缓存。
 
+`NewReturningScalarQuery(ctx, client, ReturningScalarQueryConfig[T])` 提供相同写入权限与双影响量门禁，
+把 Decode 明确为 `func(context.Context, sqlite.SQLValue) (T, error)`。完整返回元数据必须恰好一列，
+包括没有返回行的结果；两列零行不能绕过 ErrScalarColumn。列数、完整原生结果与双影响量先通过，
+再复制本行值并进入转换。NULL 值与 Optional 空行分别保留，BLOB 是独立副本，不做隐式 Scanner、
+数值窄化或历史主键查询。单列 INSERT RETURNING id 可用 One 交付主键，仍须由原事务最终决定提交。
+
 ## 单列标量查询
 
 `NewScalarQuery(ctx, client, ScalarQueryConfig[T])` 与 NewQuery 使用同一静态方法、结构节点、只读预算和事务资格。ScalarQueryConfig 的 Decode 类型为 `func(context.Context, sqlite.SQLValue) (T, error)`，必须非空；它接收一个显式值，不取得 Row 或原生句柄。声明仍为 `Operation: "query"`，实际列数要等原生 prepare 和完整结果消费后核定，构造不证明数据库 schema。
@@ -268,3 +274,50 @@ Prometheus 的独立 MaxBytes 默认1MiB、合法1字节至16MiB，超限或取�
 采集标签字节预算与文本预算独立生效，任何不足都不交付部分结果；桥只含该原逻辑源三族。
 Counter 保留完整 uint64，gauge 仅在不大于2^53时精确转换，超过时拒绝整份快照。
 桥不安装采集任务或恢复来源权限，命令逻辑成功仍不是外层事务持久提交。
+
+## 插入并返回主键
+
+以下片段使用独立准备的 source/client。目录方法 Records.InsertID 声明 query、mandatory，
+SQLTemplate 为 `INSERT INTO records(name) VALUES(?) RETURNING id`，Datasource 与原 source 同名。
+主键来自本条返回列；只有原 Transaction 成功返回，应用才能继续把它作为已提交记录使用。
+
+```go
+prefix, err := core.SQLText("INSERT INTO records(name) VALUES(")
+if err != nil {
+    return err
+}
+suffix, err := core.SQLText(") RETURNING id")
+if err != nil {
+    return err
+}
+options := sqlite.DefaultStatementOptions()
+options.Write = true
+insertID, err := mapper.NewReturningScalarQuery(context.Background(), client, mapper.ReturningScalarQueryConfig[int64]{
+    Method: "Records.InsertID",
+    Nodes: []core.SQLNode{prefix, core.SQLBind(), suffix},
+    Options: options,
+    MaxAffectedRows: 1,
+    MaxTotalChanges: 1,
+    Decode: func(ctx context.Context, value sqlite.SQLValue) (int64, error) {
+        if value.Kind != sqlite.Integer {
+            return 0, mapper.ErrInvalid
+        }
+        return value.Integer, ctx.Err()
+    },
+})
+if err != nil {
+    return err
+}
+var id int64
+err = source.Transaction(context.Background(), sqlite.TransactionDefault, func(ctx context.Context) error {
+    var queryErr error
+    id, queryErr = insertID.One(ctx, []sqlite.SQLValue{{
+        Kind: sqlite.Text,
+        Text: "created",
+    }})
+    return queryErr
+})
+if err != nil {
+    return err
+}
+```

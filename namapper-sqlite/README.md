@@ -163,7 +163,7 @@ Timeout 从每次方法调用开始固定，取请求、来源和方法期限的
 
 组件借用 `nalog.For("namapper-sqlite")`，不初始化或关闭全局日志。来源/查询绑定与后续恢复为 INFO，普通成功和取消为 DEBUG，参数、未命中及期限为有界 WARN，执行、映射和异常为有界 ERROR；来源门禁和最终交付失败由原 natx-sqlite 执行域记录，Mapper 不在其责任归还后追加日志。固定门禁保留抑制数，不按请求参数建立日志状态。日志只使用原来源数字身份、静态方法槽、固定阶段及行数，不记录 SQL 或解码材料。
 
-当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令与 RETURNING、原生窗口快照、逻辑调用统计及其有界 Prometheus 与中立指标出口；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、物理数据库/流指标出口或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计及有界 Prometheus 与中立指标出口；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、完整流指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步缓冲消费
 
@@ -253,7 +253,7 @@ DirectChanges 与 TotalChanges 保留直接及累计执行影响量。完整原�
 
 Durations 及 StatementLatencyBounds() 使用 natx-sqlite 固定的完整纳秒与十六非累计桶合同。
 Skipped 只表达真实原生观察登记容量不足，未登记不补造终态，业务仍原路一次；计数与分布饱和不环绕。
-当前原生读者不安装 Prometheus、中立指标、HTTP、慢执行通知或后台采集；逻辑指标出口仍只含逻辑三族。
+原生读者本身不安装 HTTP、慢执行通知或后台采集；原生指标由显式 NativeMetrics 构造，逻辑指标出口仍只含逻辑三族。
 
 | 逻辑终态 | 当前事实 |
 | --- | --- |
@@ -346,3 +346,50 @@ if err != nil {
     return err
 }
 ```
+
+## 独立原生指标出口
+
+`client.NativeMetrics(mapper.DefaultNativeMetricsConfig())` 返回实现 nametrics-core.Reader 的 NativeMetricsSource，
+其 Catalog() 和 Snapshot(ctx, limits) 可显式交给中立 Collector 或 Group；对应导入
+`metrics "nasa/nametrics-core"`。它直接绑定原 Native 只读历史与静态身份，不绑定 Source 权限，
+来源关闭、公开 client、目录或指标源句柄重赋值都不会重绑已经开始的采集。
+
+| 原生指标族 | 类型与固定业务含义 |
+| --- | --- |
+| namapper_sqlite_native_statements_total | Counter，outcome 为 ok/error/cancelled/panic，均为真实原生窗口终态 |
+| namapper_sqlite_native_duration_seconds | Histogram，status 为 success/failure/cancelled，Panic 归失败 |
+| namapper_sqlite_native_in_flight | Gauge，仅业务 prepare 到全部原生清理退出 |
+| namapper_sqlite_native_rows_total | Counter，原生完整成功返回行数，不是映射或消费成功数 |
+| namapper_sqlite_native_direct_changes_total | Counter，原生完整成功的直接影响量，不是提交量 |
+| namapper_sqlite_native_total_changes_total | Counter，包含 trigger/级联的累计执行影响量，不是持久量 |
+| namapper_sqlite_native_skipped_total | Counter，原生观察登记容量不足，业务仍沿原路径一次 |
+
+每个方法七族、十二结构样本、六十三展开序列，包括三个完整十六桶直方图及 sum/count。
+固定标签只有原目录的 method/driver/datasource/operation 和上表枚举，不含 SQL、参数、路径或请求身份。
+原生短窗口不使用现有逻辑或完整驱动尝试的指标名称；Native OK 可能同时对应逻辑失败、迟到取消或原事务回滚。
+
+NativeMetricsConfig 分别约束 CatalogLimits 的 MaxFamilies/MaxSeries 与 DomainLimits 的
+MaxCombinations/MaxLabelBytes；默认完整目录100000序列、每族100000组合及1MiB标签值。
+预算必须覆盖整份静态目录，单方法 MaxSeries=62 拒绝、63 完整成立，空目录没有族或序列。
+Snapshot 的 metrics.SnapshotLimits 是独立的累计标签值预算，默认1MiB；不足或取消不交付前缀。
+计数直接保留完整 uint64，直方图保留非累计整数桶和秒单位 Sum；gauge 仅在不大于2^53时精确转换，
+超过时整份拒绝 ErrNativeMetricPrecision。饱和事实沿原生统计保留，不用舍入替代。
+
+```go
+nativeMetrics, err := client.NativeMetrics(mapper.DefaultNativeMetricsConfig())
+if err != nil {
+    return err
+}
+nativeBody, err := nativeMetrics.Prometheus(
+    context.Background(),
+    metrics.DefaultSnapshotLimits(),
+    metrics.DefaultPrometheusLimits(),
+)
+if err != nil {
+    return err
+}
+```
+
+宿主自行交付 nativeBody，Content-Type 为 metrics.PrometheusContentType。
+PrometheusLimits 的独立文本预算默认1MiB、合法1字节至16MiB，超限或取消不交付部分文本。
+本入口不合并逻辑三族，不安装 HTTP、定时采集或慢执行通知；可在宿主中按中立固定目录显式组合。

@@ -56,6 +56,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [namapper-sqlite](namapper-sqlite/README.md) | `nasa/namapper-sqlite` | 固定原SQLite来源与静态目录的受信运行期SQL构造、强类型只读行与单列查询、必需及可缺失首行、参数化集合、首行与标量缓存及同owner写窗口隔离、事务内共享缓存旁路、实际缓存事件读者及独立缓存指标与中立桥、同步缓冲与只读游标消费，mandatory DML命令及typed RETURNING、直接/累计影响量双门禁、原方法逻辑与原生窗口统计、独立只读读者及独立的逻辑/原生Prometheus与中立指标出口、可选有界原生慢执行与错误通知，结构绑定、auto/mandatory/never查询传播，原执行域覆盖映射、缓存、codec和日志，封闭行令牌与失败撤权；不创建池或自动事务 |
 | [namigrate](namigrate/README.md) | `nasa/namigrate` | 固定原生MySQL同会话迁移门禁、冻结SQLx脚本、显式Apply与dirty保护、提交未知及确认下界、有界历史与真实关闭 |
 | [namigrate-pgsql](namigrate-pgsql/README.md) | `nasa/namigrate-pgsql` | 固定原生PostgreSQL会话锁迁移门禁、精确schema与事务Apply、非事务三态完成证据与单次阶段预算、确认下界及未知事实、有界历史与真实关闭 |
+| [namigrate-sqlite](namigrate-sqlite/README.md) | `nasa/namigrate-sqlite` | 有界SQLite事务迁移计划、原文SQLx SHA384、冻结正序脚本与严格历史前缀比较；不读取或执行数据库迁移 |
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL/PostgreSQL同事务幂等、Redis有界TTL响应重放 |
 | [naoutbox-core](naoutbox-core/README.md) | `nasa/naoutbox-core` | 稳定事件身份、受信租户归因、有界进程内队列、保序成功前缀、未知投递责任、本地提交唤醒、归档收据确认、冻结通道路由、租户配额与保留策略候选 |
 | [nainbox-core](nainbox-core/README.md) | `nasa/nainbox-core` | 同事务消费去重合同、稳定复合身份、已提交首次或重复处理结果、提交未知与回滚失败的持续重投裁决、受重投视界约束的冻结保留策略 |

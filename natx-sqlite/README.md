@@ -795,7 +795,7 @@ Durations 依次为成功、失败和取消，Panic 归入失败；每个 Statem
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查，`BackupTo` 形成独立持久副本，`RestoreToNew` 恢复到不存在的新文件。静态强类型只读查询及事务内写命令可使用 namapper-sqlite，本组件不安装 Mapper 目录。当前不提供全局命名注册、应用装配、拥有型异步流、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查，`BackupTo` 形成独立持久副本，`RestoreToNew` 恢复到不存在的新文件。静态强类型只读查询及事务内写命令可使用 namapper-sqlite，本组件不安装 Mapper 目录。已准备owner可显式移交给[napp SQLite来源组件](../napp/README.md#sqlite来源生命周期)，由应用运行可选同源迁移并等待真实资源、Native和文件排干。文件打开及初始准备仍由宿主管理。当前不提供全局命名注册、自动应用来源装配、拥有型异步流、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

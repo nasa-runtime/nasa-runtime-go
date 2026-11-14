@@ -442,6 +442,9 @@ func nilResourceValue(value any) bool {
 func resourceUseFailure(err error) int {
 	// 诊断不能执行业务错误的匹配或解包方法；未知包装只保留失败类别，原错误仍原样交给调用者显式判断。
 	cancellation := natx.CancellationCause(err)
+	if cancellation == nil {
+		cancellation = sqliteResourceCancellation(err)
+	}
 	if cancellation == context.Canceled {
 		return 10
 	}

@@ -496,6 +496,45 @@ Service先排干任务和初始化，再关闭业务停机任务与显式组件�
 
 清理panic、Goexit及终态观察异常分别使用ErrServiceResourcePanic、ErrServiceResourceExit和ErrServiceResourceObservation，原业务错误仍保留在有限生命周期历史中。正常Service停止的首因与退出码不被次要关闭失败覆盖。阶段封口、停止和过期后不允许新登记；资源不支持运行期替换，旧应用Handle不能取得同名新应用的资格。
 
+## SQLite来源生命周期
+
+`NewSQLiteSourceComponent(SQLiteSourceOptions)` 接管宿主已经通过
+[`natxsqlite.OpenOwned`](../natx-sqlite/README.md) 准备好的独占owner，以原Source名称作为组件名。
+`NewSQLiteSourceResource(options)` 使用同一协议提供BatchResource。声明阶段不打开文件或借出连接；
+Owner、可选迁移计划及设置在构造时冻结，后续修改公开指针不能更换实际来源。
+
+SQLiteSourceOptions.Owner必须为已准备且仍开放的原owner。Migration可为空，此时不隐式读取迁移历史。
+配置 `SQLiteMigrationOptions{Plan, Settings, ExecutionTimeoutMS}` 后，Plan与Settings必须有效；
+锁预算为1至3600000毫秒，执行预算零取30秒，其它值为1至3600000毫秒。只读来源的Apply在移交前拒绝。
+三种模式及原生边界见[SQLite迁移运行门禁](../namigrate-sqlite/README.md)。
+
+组件先核对独立SQL域及原Prepare权限，再接管关闭责任并取得外部生命周期保活，在同一原Source上运行门禁。
+业务借用、环境事务或其它后端SQL域不能移交owner，拒绝会先保留原业务Root的失败，避免启动清理等待其自身事务。
+原Scope、门禁或迁移失败不会发布窄资源；已经接管的owner及保活凭证仍由本组件真实回收。
+构造失败、应用计划失败或独立移交资格尚未通过时，owner仍由宿主负责。
+同一owner和返回的组件/资源描述只能移交一个应用，不得继续由宿主并行关闭或交给另一个应用。
+
+门禁完成后发布 `Handle[SQLiteSource]`，资源名为 `SQLiteSourceResource`。
+消费者声明来源组件为直接依赖，使用 `Lookup[SQLiteSource](scope, sourceName, SQLiteSourceResource)`，
+并在Handle.Use内同步调用，不保存或异步泄漏原资源值。窄接口提供Identity、Snapshot、MigrationReport，
+受检Run、同步Stream、Transaction、WithConnection、WithExecution、WithTransactionConnection，
+以及AfterCommit和AfterCommitOnce；不提供原DataSource、owner、关闭、重新开放、历史写入或维护入口。
+连接和行令牌仍受原Native回调作用域约束，SQL错误、真实提交及回滚证据保持，不自动重试。
+
+MigrationReport返回启动报告及是否配置门禁，二者均为独立历史事实。Disabled明确跳过数据库，不能当作历史已经验证；
+未配置时标记false。启动Apply只在全部脚本及历史共同确认COMMIT后成功，失败时不开放依赖组件或Batch正文。
+已确认的DDL不会因后续组件失败撤销；多个来源不共享原子事务。
+
+应用先关闭整体业务准入，组件StopAdmission无IO保护原Source和文件并启动Native真实关闭。
+原生连接和ActiveCalls全部归零时，外部资源回调或终态日志可能仍在运行；组件保活凭证持续保留原文件权威。
+Drain先撤销并真实等待全部资源借用与日志，再归还保活，最后等待Native owner.Close确认。
+Shutdown观察超时不会释放这些责任，未知Native关闭继续保留原owner及Pending，不以零物理连接或取消声明完成。
+Source关闭和当前快照不代替业务整体健康策略；组件不自动注册探针、指标出口、全局来源或配置文件发现。
+
+文件打开和初始准备仍由宿主管理，本入口只接管明确移交的已有owner；它不解析DSN、自动建立SQLite来源，
+也不为SQLite提供Inbox、Outbox、Saga持久适配器或跨来源事务。应用整体业务开放仍使用原Gate，
+Handle.Use只管理资源借用，允许在后续Prepare中完成受管接线。
+
 ## 命名SQL来源组件
 
 `NewSQLSourceComponent(options)`将一个宿主已配置的`*sql.DB`和`natx.SourceConfig`接入统一生命周期。Source.Name同时作为组件名，沿natx的1至128字节字母、数字、下划线、点和连字符规则，区分大小写。构造只校验基本绑定并冻结选项，不发起连接；Prepare使用原启动context探测池，创建独立事务代际，随后以固定`SQLTransactionsResource`名称发布事务接口；按显式容量发布独占会话和普通池连接接口。

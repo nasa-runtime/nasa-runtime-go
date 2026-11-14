@@ -23,6 +23,8 @@ const (
 	StageDeadline
 	StageInterrupted
 	StageConsumer
+	StageAffectedLimit
+	StageTotalLimit
 )
 
 type QueryError struct {
@@ -57,8 +59,8 @@ type queryState[T any] struct {
 	requirement sqlite.TransactionRequirement
 	options     sqlite.StatementOptions
 	decode      func(context.Context, Row) (T, error)
-	columns     int
-	faults      [9]nalog.EventGate
+	policy      queryPolicy
+	faults      [11]nalog.EventGate
 }
 
 type queryContext struct {
@@ -75,18 +77,18 @@ type queryContext struct {
 // - config：精确方法名、基础SQL节点、完整正预算、Write=false及必填映射函数。
 // 返回：完整不可变查询；领域、模板、预算或传播模式不符拒绝，不prepare或执行SQL。
 func NewQuery[T any](ctx context.Context, client *Client, config QueryConfig[T]) (*Query[T], error) {
-	return newQuery(ctx, client, config, 0)
+	return newQuery(ctx, client, config, queryPolicy{})
 }
 
-// newQuery 业务作用：共同冻结原来源、静态查询及可选列数合同，避免标量适配在宿主边界之后才追加结果权限。
+// newQuery 业务作用：共同冻结原来源、静态查询及列数/写入合同，避免适配器在宿主边界之后才追加结果权限。
 // 参数说明：
 // - ctx：独立准备context，来源检查在原Source真实frame内执行。
 // - client：已固定来源与方法目录。
-// - config：受信SQL节点、精确方法、完整只读预算及同步行映射。
-// - columns：零表示普通行映射，一表示在零行结果上也严格核对单列合同。
+// - config：受信SQL节点、精确方法、完整读写预算及同步行映射。
+// - policy：普通只读、单列或mandatory写返回合同，包含结果门禁所需固定上限。
 // 返回：原来源和声明均成立时交付不可变查询，不执行SQL或接管来源owner。
-func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T], columns int) (*Query[T], error) {
-	if ctx == nil || client == nil || client.state == nil || config.Decode == nil || config.Options.Write {
+func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T], policy queryPolicy) (*Query[T], error) {
+	if ctx == nil || client == nil || client.state == nil || config.Decode == nil || config.Options.Write != policy.write || policy.write && (policy.affected == 0 || policy.total == 0) {
 		observePreparation(false)
 		return nil, ErrInvalid
 	}
@@ -111,6 +113,11 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 		return nil, err
 	}
 	if text != description.SQLTemplate {
+		observePreparation(false)
+		return nil, ErrMethodMismatch
+	}
+	// 写返回只能在明确原事务中处理完整结果，不能以自动提交在映射失败前留下无法撤回的写入。
+	if policy.write && (description.TxMode != "mandatory" || dmlOperation(text) == "") {
 		observePreparation(false)
 		return nil, ErrMethodMismatch
 	}
@@ -142,7 +149,7 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 		requirement: requirement,
 		options:     options,
 		decode:      decode,
-		columns:     columns,
+		policy:      policy,
 	}}
 	observePreparation(true)
 	mapperLogger.Info("SQLite Mapper query bound", "operation", "query_bound", "source_id", state.identity.OwnerID, "method_slot", slot, "max_rows", options.MaxRows)
@@ -332,16 +339,32 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 // collect 业务作用：把完整物化的原生Go结果顺序映射或同步消费，行令牌先封闭再交付业务值，不积累消费模式的T集合。
 // 参数说明：
 // - ctx：私有标准取消context，不延长SQL和映射总期限。
-// - result：原受检只读结果，所有statement已经真实finalize，不含原生借用内存。
+// - result：原受检完整结果，所有statement已经真实finalize，不含原生借用内存。
 // - delivery：本次固定结果交付方式与同步消费函数。
 // - stage：保存映射或消费阶段，诊断不需要遍历宿主错误。
 // 返回：完整集合或首行及实际成功交付行数；消费模式不积累T，失败无部分集合但先前消费副作用可能已发生。
 func (s *queryState[T]) collect(ctx context.Context, result *sqlite.SQLResult, delivery queryDelivery[T], stage *FailureStage) ([]T, int, error) {
-	if result == nil || !result.ReadOnly {
+	if result == nil {
+		return nil, 0, ErrInvalid
+	}
+	if s.policy.write {
+		// 先核对完整写入事实与RETURNING列，再交付任何映射；超限后由原调用先撤权，外层必须真实回滚。
+		if result.ReadOnly || len(result.Columns) == 0 || result.DirectChanges < 0 || result.Changes < result.DirectChanges {
+			return nil, 0, ErrReturningResult
+		}
+		if uint64(result.DirectChanges) > s.policy.affected {
+			*stage = StageAffectedLimit
+			return nil, 0, ErrAffectedCapacity
+		}
+		if uint64(result.Changes) > s.policy.total {
+			*stage = StageTotalLimit
+			return nil, 0, ErrTotalChangesCapacity
+		}
+	} else if !result.ReadOnly {
 		return nil, 0, ErrInvalid
 	}
 	// 列合同先于空行和解码裁决，不能因没有调用Decode就把空多列查询当成合法标量结果。
-	if s.columns != 0 && len(result.Columns) != s.columns {
+	if s.policy.columns != 0 && len(result.Columns) != s.policy.columns {
 		return nil, 0, ErrScalarColumn
 	}
 	if len(result.Rows) == 0 && delivery.required {

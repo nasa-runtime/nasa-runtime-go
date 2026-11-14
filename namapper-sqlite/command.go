@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"strings"
 	"time"
-	"unicode"
 
 	"nasa/nalog"
 	core "nasa/namapper-core"
@@ -103,11 +101,7 @@ func NewCommand(ctx context.Context, client *Client, config CommandConfig) (*Com
 		observePreparation(false)
 		return nil, err
 	}
-	end := strings.IndexFunc(text, unicode.IsSpace)
-	if end < 0 {
-		end = len(text)
-	}
-	if text != description.SQLTemplate || !strings.EqualFold(text[:end], description.Operation) {
+	if text != description.SQLTemplate || dmlOperation(text) != description.Operation {
 		observePreparation(false)
 		return nil, ErrMethodMismatch
 	}

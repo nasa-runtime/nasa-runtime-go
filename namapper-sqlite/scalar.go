@@ -42,5 +42,7 @@ func NewScalarQuery[T any](ctx context.Context, client *Client, config ScalarQue
 			// Value已经复制BLOB并记录行访问，业务只接收显式值，不取得行令牌或原生控制权。
 			return decode(ctx, value)
 		},
-	}, 1)
+	}, queryPolicy{
+		columns: 1,
+	})
 }

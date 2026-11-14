@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、同步逐行结果消费与 mandatory 写命令。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、显式事务内写返回、同步逐行结果消费与 mandatory 写命令。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -109,6 +109,30 @@ func LoadIDs(ctx context.Context, source *sqlite.DataSource, minimum int64) ([]i
 
 One 和 Optional 不验证唯一性，也不向 SQL 自动添加 LIMIT。底层仍完整消费全部原生结果并执行全部行数与字节预算检查；只需要首行时应在受信模板中明确 LIMIT。
 
+## 显式写返回查询
+
+`NewReturningQuery(ctx, client, ReturningQueryConfig[T])` 为 INSERT、UPDATE 或 DELETE 的 RETURNING 结果
+提供同步 typed 映射。目录仍声明 `Operation: "query"`，TxMode 必须为 mandatory；配置包含同目录模板的
+Method/Nodes、完整 Options、MaxAffectedRows/MaxTotalChanges 两个正上限及必填 Row Decode。
+Options 必须明确 Write=true，SQL 首词必须是 DML，不接受 WITH、EXPLAIN、前导注释或 DDL。
+普通 NewQuery 和 NewScalarQuery 继续只读，不因模板带 RETURNING 取得写权限。
+
+例如受信模板可为 `INSERT INTO records(name) VALUES(?) RETURNING id`，问号由 SQLBind 结构产生，
+名称通过单独 Text SQLValue 绑定；Decode 显式从 Row.Value(0) 核对 Integer 后交付主键。
+应用先创建原 Source.Transaction，再在其 context 上调用返回 Query 的 Run、One、Optional 或 ForEach；
+没有原同源活跃事务时固定拒绝，不开启隐式事务或通过独立自动提交完成写入。
+
+原生 SQL 必须完整消费、真实 finalize 并通过原身份和预算复验，再核对实际非只读、有返回列元数据，
+以及本条 DirectChanges/Changes 各自的上限，之后才进入第一行 Decode 或消费。语句没有 RETURNING
+时即使写入已执行也拒绝；零行 RETURNING 仍有列元数据，Optional 合法空不会误拒绝。
+列结果、行数、字节数、双影响量、解码、消费、期限或同步收尾失败都先撤销原事务提交资格；
+吞掉错误也不能提交本条及先前同事务写入，原事务仍须完成真实回滚。
+
+One 缺行保留 ErrNotFound，Optional 区分空返回，ForEach 仍在全部原生结果缓冲后逐行映射与消费；
+它们不缩小实际写入范围，也不跳过未映射原生行的完整结果预算。返回值来自本条真实 RETURNING，
+不推断历史 last_insert_rowid；成功交付并不表示外层事务已经持久提交。当前组件没有缓存集成或自动失效，
+本入口不接管应用另行维护的缓存。
+
 ## 单列标量查询
 
 `NewScalarQuery(ctx, client, ScalarQueryConfig[T])` 与 NewQuery 使用同一静态方法、结构节点、只读预算和事务资格。ScalarQueryConfig 的 Decode 类型为 `func(context.Context, sqlite.SQLValue) (T, error)`，必须非空；它接收一个显式值，不取得 Row 或原生句柄。声明仍为 `Operation: "query"`，实际列数要等原生 prepare 和完整结果消费后核定，构造不证明数据库 schema。
@@ -190,7 +214,7 @@ if err != nil {
 
 两个上限分别裁决；例如 UPDATE 直接影响一行且 trigger 插入一行时结果为 1 和 2。通过 INSTEAD OF trigger 写视图时直接值可为零，累计门禁仍然有效。零命中合法，不把零解释为执行失败。超限发生在实际 SQL 之后，组件先撤销原事务提交资格再记录有界 WARN；必须等外层真实回滚，不能用返回错误推断写入从未发生。
 
-命令不交付 RETURNING 结果：只要原结果包含列元数据就拒绝，即使没有返回行。需要返回主键时使用另外明确设计的业务 SQL 流程，不推断连接历史 last_insert_rowid。成功仅表示本条执行与两个门禁通过，不是外层事务已提交或持久化的证明；回滚后已经保存的独立计数仍表示曾发生的执行。
+命令不交付 RETURNING 结果：只要原结果包含列元数据就拒绝，即使没有返回行。需要返回主键时使用显式 NewReturningQuery，不推断连接历史 last_insert_rowid。成功仅表示本条执行与两个门禁通过，不是外层事务已提交或持久化的证明；回滚后已经保存的独立计数仍表示曾发生的执行。
 
 CommandError 提供固定摘要和 CommandFailureStage，显式错误链保留 ErrCommandFailed、参数、容量、期限及原来源原因。总 Timeout 覆盖原资格、SQL和同步日志，不续期、不自动重试。失败不交付部分 CommandResult；日志只使用静态方法槽与计数，容量/参数/期限 WARN、取消 DEBUG、执行/结果/异常 ERROR，后续成功恢复 INFO。来源门禁和最后交付仍由原 Source frame 记录。当前不提供命令后自动缓存失效或提交后回调。
 

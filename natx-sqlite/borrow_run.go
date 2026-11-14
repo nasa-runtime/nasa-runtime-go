@@ -51,6 +51,9 @@ func (c *Connection) runStatement(ctx context.Context, statement *Statement, rep
 	if plan != nil && plan.stream != nil {
 		// 原借用及许可在任何宿主方法前固定，原生流终态诊断前只能撤销本次范围，不能读取可重赋的公开句柄。
 		frozen, stream := *plan, *plan.stream
+		if original != nil {
+			stream.idleTimeout = original.source.options.StreamIdleTimeout
+		}
 		stream.guard = &Connection{
 			state:      original,
 			permission: permission,

@@ -684,6 +684,13 @@ _ = result.Rows
 
 ### 同步只读游标流
 
+来源StreamIdleTimeout默认10秒，只接受1毫秒至1小时整毫秒，限制每一行完整同步消费及其defer。
+本行复制完成后才固定消费截止，与原操作期限取早；数据库step等待不占该闲置窗口，下一行可以开始新窗口，
+整次SQL的原OperationTimeout和请求期限始终不续期。消费者收到的context保留SQL身份，在本行期限到达时取消。
+即使回调忽略取消或不访问行，返回时仍复验原截止，不能交付下一行或恢复事务提交资格。
+取消不能强制结束宿主代码；消费者、Decode、日志和defer真实退出之前，原生statement、连接及文件责任继续保留。
+每行退出都会关闭自己的行令牌和context，旧行超期不能影响后面的独立借用；这里仍只提供同步流。
+
 `DataSource.Stream(ctx, statement, consume)` 与受管回调中 `Connection.Stream` 接受已有只读 Statement，
 consume 为必填的 `func(context.Context, StreamRow) error`。来源入口先按原 auto 资格加入同源环境事务
 或同步借用原池；跨后端、普通借用、错来源与已封闭域继续拒绝。原事务独占回调中使用收到的
@@ -706,7 +713,7 @@ MaxRows 限制本次累计消费行数，MaxBytes 按普通结果相同的列名
 完整结果 MaterializedBytes 使用相同逻辑计费；它不表示持有完整结果、编码大小或事务提交。
 失败不交付成功统计，但之前可能已交付若干行并产生外部副作用；后续 SQL、预算或消费失败不能撤回
 这些副作用。原同源事务保留失败，吞错也不能提交先前写入；外部副作用的原子性由业务安排。
-流不自动重试，不提供提前成功停止、拥有型异步 iterator、消费者独立空闲期限或共享缓存。
+流不自动重试，不提供提前成功停止、拥有型异步iterator或共享缓存。
 
 `StreamObserved(ctx, statement, consume, observer, report)` 在 DataSource 和 Connection 提供同样流程，
 可选原固定观察器与单次报告。NativeDuration、Open 和慢窗口计数覆盖真实 statement 尚未 finalize 的

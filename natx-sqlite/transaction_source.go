@@ -358,6 +358,10 @@ func (t *transactionState) runNested(budget dataSourceBudget, action func(contex
 // - cause：固定原因或仅用于失败存在性判断的原错误，不执行其方法。
 // 返回：真实BEGIN/提交/回滚INFO，取消DEBUG、资格与期限WARN、未知与清理失败ERROR；日志在控制锁外。
 func observeTransaction(transaction *transactionState, source *dataSourceState, operation string, cause error) {
+	if execution, known := cause.(*ExecutionError); known && execution != nil && execution.reason != nil {
+		// 本包SQL的固定预算原因可用于诊断分类，不展开任意业务错误，也不改变事务的真实裁决。
+		cause = execution.reason
+	}
 	sourceID := uint64(0)
 	if source != nil {
 		sourceID = source.identity.OwnerID
@@ -381,7 +385,7 @@ func observeTransaction(transaction *transactionState, source *dataSourceState, 
 	index, level := 0, slog.LevelError
 	if cause == context.Canceled {
 		index, level = 1, slog.LevelDebug
-	} else if cause == context.DeadlineExceeded || cause == ErrStatementResult || cause == ErrStoragePressure || cause == ErrBorrowClosed || cause == ErrBorrowScope || cause == ErrBorrowUnjoined || cause == ErrTransactionRequired || cause == ErrTransactionSource || cause == ErrTransactionMode || cause == ErrTransactionRollbackOnly || cause == ErrDataSourceClosed || cause == ErrDataSourceAcquire || cause == ErrDataSourceCapacity {
+	} else if cause == context.DeadlineExceeded || cause == ErrStatementResult || cause == ErrStoragePressure || cause == ErrBorrowClosed || cause == ErrBorrowScope || cause == ErrBorrowBusy || cause == ErrBorrowRejected || cause == ErrBorrowUnjoined || cause == ErrTransactionRequired || cause == ErrTransactionSource || cause == ErrTransactionMode || cause == ErrTransactionRollbackOnly || cause == ErrDataSourceClosed || cause == ErrDataSourceAcquire || cause == ErrDataSourceCapacity {
 		index, level = 1, slog.LevelWarn
 	}
 	if commit == CommitUnknown || rollback == RollbackUnconfirmed {

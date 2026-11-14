@@ -19,9 +19,10 @@ type SQLStreamResult struct {
 }
 
 type streamPlan struct {
-	consume  func(context.Context, StreamRow) error
-	guard    *Connection
-	progress *streamProgress
+	idleTimeout time.Duration
+	consume     func(context.Context, StreamRow) error
+	guard       *Connection
+	progress    *streamProgress
 }
 
 type streamProgress struct {
@@ -47,7 +48,7 @@ type streamRowState struct {
 // 参数说明：
 // - ctx：原回调context及其派生context，继续遵守原总期限和独占许可。
 // - statement：原冻结只读计划，不能使用写入或只读资格检查计划。
-// - consume：必填同步逐行回调，收到的context保留原SQL域且响应原取消、固定期限及连接停止。
+// - consume：必填同步逐行回调，收到的context保留原SQL域且响应原取消、总期限、本行StreamIdleTimeout及连接停止。
 // 返回：完整成功才交付累计行数、逻辑复制字节与元数据；失败前可能已有交付和外部副作用，原事务失败不可吞掉后提交，不自动重放。
 func (c *Connection) Stream(ctx context.Context, statement *Statement, consume func(context.Context, StreamRow) error) (*SQLStreamResult, error) {
 	return c.StreamObserved(ctx, statement, consume, nil, nil)
@@ -143,14 +144,18 @@ func streamResult(result *SQLResult, err error, plan *Statement) (*SQLStreamResu
 // deliver 业务作用：把已复制的当前行封闭在同步消费窗口，访问错误、取消与回调异常不能留下可继续使用的行令牌。
 // 参数说明：
 // - ctx：私有标准取消context，行锁内不进入宿主方法。
-// - deadline：原固定绝对期限，不随下一行续期。
+// - deadline：原操作固定绝对期限，本行闲置预算只能取更早截止，不能续期操作。
 // - columns：只读原元数据，不向回调交付可改写切片。
 // - values：本行独立Go值，已通过累计复制预算。
-// 返回：原回调错误优先，否则保留行访问首错；无论返回、panic或Goexit都先封闭令牌再离开本行。
+// 返回：原回调错误优先，否则保留本行取消/超期或访问首错；全部defer真实退出后才封闭本行，不并发finalize或强制结束消费者。
 func (s *streamPlan) deliver(ctx context.Context, deadline time.Time, columns []string, values []SQLValue) (err error) {
+	// 结果复制完成才开始等待消费，数据库step不占闲置窗口；每行的新窗口不能越过同一操作总截止。
+	deadline = minTime(deadline, time.Now().Add(s.idleTimeout))
+	consumer, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	row := &streamRowState{
 		active:   true,
-		ctx:      ctx,
+		ctx:      consumer,
 		deadline: deadline,
 		columns:  columns,
 		values:   values,
@@ -161,7 +166,10 @@ func (s *streamPlan) deliver(ctx context.Context, deadline time.Time, columns []
 			err = failure
 		}
 	}()
-	return s.consume(ctx, StreamRow{state: row})
+	if cause := row.check(); cause != nil {
+		return cause
+	}
+	return s.consume(consumer, StreamRow{state: row})
 }
 
 // Columns 业务作用：在当前真实逐行消费内读取独立列名，回调不能改写原游标元数据。

@@ -101,7 +101,12 @@ func (s *DataSource) withConnection(ctx context.Context, action func(context.Con
 			sourceID = original.identity.OwnerID
 		}
 		if err != nil || !completed {
-			logBorrowFailure(1, "source_borrow", sourceID, fixed, mayWrite)
+			diagnostic := fixed
+			if execution, known := err.(*ExecutionError); diagnostic == nil && known && execution != nil {
+				// 只为日志识别本包已封闭的SQL原因，不能把正文失败补造成当前借用的取消证据。
+				diagnostic = execution.reason
+			}
+			logBorrowFailure(1, "source_borrow", sourceID, diagnostic, mayWrite)
 		} else {
 			fileLogger.Info("SQLite connection borrow completed", "operation", "source_borrow_completed", "source_id", sourceID, "may_have_written", mayWrite)
 			if decision := borrowFaults[1].Recovery(); decision.Emit {

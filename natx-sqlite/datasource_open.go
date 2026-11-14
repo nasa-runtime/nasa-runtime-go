@@ -95,6 +95,7 @@ func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (own
 	if err != nil {
 		return nil, err
 	}
+	// 原文件与本次调用引用已固定，随机身份读取也由这次启动责任实际等待，不能脱离到后台补造owner身份。
 	original = &dataSourceState{
 		identity: DataSourceIdentity{
 			OwnerID:     id,
@@ -116,6 +117,7 @@ func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (own
 	file.state.pool = original
 	file.state.mu.Unlock()
 	budget.source = original
+	// 随机材料读取实际退出后才复验原预算，超时不会被误当作此前文件引用已经释放。
 	if err := budget.check(); err != nil {
 		return nil, err
 	}
@@ -144,6 +146,7 @@ func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (own
 	if err := original.file.Check(); err != nil {
 		return nil, err
 	}
+	original.cache.observe()
 	fileLogger.Info("SQLite datasource prepared", "operation", "source_prepared", "source_id", id, "max_connections", options.MaxConnections, "warm_connections", max(1, options.MinConnections))
 	if decision := dataSourceFaults[0].Recovery(); decision.Emit {
 		fileLogger.Info("SQLite subsequent datasource prepared", "operation", "source_open_recovered", "source_id", id, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)

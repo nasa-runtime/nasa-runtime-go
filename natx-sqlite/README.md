@@ -520,6 +520,16 @@ Reusable仅描述读取快照的当时条件，不是缓存读取、填充或交
 并在加载和交付前后落实完整门禁。原生只读检查通过或AfterCommit清理都不能单独证明缓存一致性。
 隔离历史只覆盖本进程、本owner的受管写入，不感知绕过文件权威的外部writer，也不提供跨进程强一致证明。
 
+`source.CacheNamespace()`显式读取启动时冻结的原owner缓存命名空间，格式为sqlite-及64位小写十六进制。
+它使用32字节系统随机材料，不包含路径、SQL、数据源名称、PID或时刻；同owner内不随写入或隔离代际变化，
+关闭后仍是原历史名称，同名新owner重新生成。命名空间用于避免进程重启或owner重建后的共享缓存旧值混用，
+不能单独证明来源当前有效、数据未变或缓存可交付；OwnerID仍只是进程内数字身份。
+
+随机读取属于原打开预算和真实启动责任。材料不足时保留SQL能力、永久旁路本owner缓存并有限WARN，
+CacheNamespace固定返回ErrCacheNamespaceUnavailable，不退回进程内编号或其它弱身份，也不后台重试。
+只有原启动预算、真实预热和最终身份检查均成立才交付来源；读取阻塞时不会提前放弃实际文件责任。
+历史名称是显式读取的非秘密隔离描述，不是SQL/关闭权限，也不自动进入普通诊断日志。
+
 ### 单次原生执行事实
 
 `ConnectionOwner.RunIntoReport`、借用 Connection 的 RunIntoReport 和 DataSource.RunIntoReport

@@ -26,14 +26,16 @@ type CacheGenerationReader struct {
 }
 
 type cacheGenerationState struct {
-	mu         sync.Mutex
-	ownerID    uint64
-	generation uint64
-	writers    uint64
-	enabled    bool
-	saturated  bool
-	uncertain  bool
-	faults     [2]nalog.EventGate
+	mu                  sync.Mutex
+	ownerID             uint64
+	generation          uint64
+	writers             uint64
+	enabled             bool
+	saturated           bool
+	uncertain           bool
+	namespace           string
+	identityUnavailable bool
+	faults              [3]nalog.EventGate
 }
 
 type cacheWriteFence struct {
@@ -42,15 +44,18 @@ type cacheWriteFence struct {
 	finished bool
 }
 
-// newCacheGeneration 业务作用：为原来源预留单个固定隔离域，不按SQL、方法或请求建立状态。
+// newCacheGeneration 业务作用：为原来源固定单个隔离域与随机命名空间，不按SQL、方法或请求建立状态。
 // 参数说明：
 // - ownerID：原来源不可复用的进程内数字身份。
-// 返回：初始代际1且尚无写窗口的独立状态；不创建缓存、任务或资源权限。
+// 返回：初始代际1且尚无写窗口的独立状态；随机身份不可用只永久旁路缓存，不阻止SQL，不创建任务或资源权限。
 func newCacheGeneration(ownerID uint64) *cacheGenerationState {
+	namespace, valid := newCacheNamespace()
 	return &cacheGenerationState{
-		ownerID:    ownerID,
-		generation: 1,
-		enabled:    true,
+		ownerID:             ownerID,
+		generation:          1,
+		enabled:             valid,
+		namespace:           namespace,
+		identityUnavailable: !valid,
 	}
 }
 
@@ -77,7 +82,7 @@ func (s *DataSource) CacheGeneration() (CacheGenerationSnapshot, error) {
 
 // Snapshot 业务作用：自洽读取原owner隔离代际、实际写窗口和永久旁路状态，不取得来源执行权。
 // 参数说明: 无。
-// 返回：独立值；停止、数值耗尽或自动提交写结果未确认后Reusable保持false，零读者拒绝。
+// 返回：独立值；身份不可用、停止、数值耗尽或自动提交写结果未确认后Reusable保持false，零读者拒绝。
 func (r *CacheGenerationReader) Snapshot() (CacheGenerationSnapshot, error) {
 	if r == nil || r.state == nil {
 		return CacheGenerationSnapshot{}, ErrCacheGeneration
@@ -187,15 +192,15 @@ func (t *transactionState) finishCacheWrite() {
 
 // observe 业务作用：在原调用责任内记录缓存永久旁路的固定原因，保护已先于诊断生效。
 // 参数说明: 无。
-// 返回：数值耗尽或写结果未确认各自有限WARN，不在锁内IO，不按SQL创建状态，不恢复本来源复用资格。
+// 返回：数值耗尽、写结果未确认或身份材料不足各自有限WARN，不在锁内IO，不按SQL创建状态，不恢复本来源复用资格。
 func (s *cacheGenerationState) observe() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	ownerID, saturated, uncertain := s.ownerID, s.saturated, s.uncertain
+	ownerID, saturated, uncertain, identityUnavailable := s.ownerID, s.saturated, s.uncertain, s.identityUnavailable
 	s.mu.Unlock()
-	for index, active := range [2]bool{saturated, uncertain} {
+	for index, active := range [3]bool{saturated, uncertain, identityUnavailable} {
 		if active {
 			if decision := s.faults[index].Failure(); decision.Emit {
 				fileLogger.Warn("SQLite cache reuse disabled", "operation", "cache_reuse_disabled", "source_id", ownerID, "category", index, "suppressed", decision.Suppressed)

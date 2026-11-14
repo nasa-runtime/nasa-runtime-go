@@ -728,6 +728,14 @@ guard 只检查并保留资格拒绝，不执行业务 SQL 或取得外部资源
 都在同一逻辑寿命内。资格失败不执行正文，原错误按固定终态分类；通过后仍使用原 context 进行
 取消预检，不刷新预算。目录、容量或参数无效时也不调用 guard。本包不自行判断事务或来源资格。
 
+ObserveMapperCallWithOutcome 面向已经承担真实资源责任的适配器，接收原 observer、method 和
+`func(*MapperCallScope) (T, MapperCallOutcome, error)`。本入口不接收或预检 context，也不调用原错误的
+Error、Is 或 Unwrap；资格、取消与失败保护必须由适配器在自己的真实执行域内完成，再提交固定终态。
+正常返回的业务值和原错误引用保持原样，未知终态仅按 MapperCallError 计数，不改写业务返回。
+这是显式观察事实，不授予数据库、事务或执行资格，也不会从错误正文推断成功、提交或重试安全性。
+正文仍须等全部同步工作和 defer 实际退出；异常 panic 原值继续传播，Goexit 归取消，迟到路径更新拒绝。
+该入口使用相同静态方法单元、在途上限、固定延迟分布与饱和计数，不按请求或错误材料扩展维度。
+
 正文开始前占用一个在途数，默认路径为 MapperCallPreExecution。正文通过 MapperCallScope.SetPath
 选择 MapperCallCache、MapperCallDatabase 或 MapperCallPreExecution，最终一次有效选择决定逻辑
 归属；未知领域值拒绝。正文及其 defer 全部退出后封闭作用域、发布唯一终态并归还在途数，迟到

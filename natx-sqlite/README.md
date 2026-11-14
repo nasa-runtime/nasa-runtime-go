@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、环境事务、存储压力准入、固定维护、独立持久备份和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布；当前没有 Mapper、迁移或恢复 API。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、环境事务、存储压力准入、固定维护、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布；当前没有 Mapper 或迁移 API。
 
 ## 独立数据源与池
 
@@ -189,7 +189,34 @@ _ = backup.Path
 
 固定原因可用 `errors.Is` 识别 ErrBackupTarget、ErrBackupCopy、ErrBackupClose、ErrBackupPublication、ErrBackupCleanup、固定检查失败及取消。当前没有逐文件 VFS 故障归属追踪，复制中的 IO、空间或其它引擎错误若无明确证据保留 BackupOriginUnknown；目标侧失败和未知归属不会被当成源库损坏而停止整个来源，明确源权威失效仍先保护来源。日志只记录固定阶段与数字证据，不打印路径、内容或原始引擎错误。
 
-取消、panic、Goexit 或日志阻塞不提前归还原来源调用、维护门、原生引用或目标锁。目标打开失败也保留实际原生 owner，待真实析构后才清理临时材料；未知关闭不自动重试、不开新同名实例，GC 不释放剩余权威。清理仅删除本次已核对身份的临时文件及其私有 sidecar，永不删除最终目标；稳定 owner 锁正常保留。底层文件 IO 和日志不承诺硬实时中断，异常退出也没有正常错误返回通道，宿主须结合实际文件协调后续动作。当前不提供备份轮换、远端上传、加密、自动重试或恢复入口。
+取消、panic、Goexit 或日志阻塞不提前归还原来源调用、维护门、原生引用或目标锁。目标打开失败也保留实际原生 owner，待真实析构后才清理临时材料；未知关闭不自动重试、不开新同名实例，GC 不释放剩余权威。清理仅删除本次已核对身份的临时文件及其私有 sidecar，永不删除最终目标；稳定 owner 锁正常保留。底层文件 IO 和日志不承诺硬实时中断，异常退出也没有正常错误返回通道，宿主须结合实际文件协调后续动作。当前不提供备份轮换、远端上传、加密或自动重试。
+
+## 恢复到新文件
+
+`RestoreToNew(ctx, backup, destination, mode)` 独占打开已经关闭的完整 DELETE 备份，以只读原生连接恢复到尚不存在的新目标。源主文件必须存在且 `-wal`、`-shm`、`-journal` 全部缺失；活动合规 owner 的稳定锁、WAL 格式源、未知 sidecar、符号链接或不可信权限都会拒绝。不会删除源 sidecar 来获得准入，不转换源日志模式，不以写方式打开源文件，也不覆盖活动数据库。
+
+```go
+restored, err := natxsqlite.RestoreToNew(
+    requestContext,
+    "./data/backups/snapshot.db",
+    "./data/restored.db",
+    natxsqlite.JournalWAL,
+)
+if err != nil {
+    return err
+}
+_ = restored.Path
+```
+
+mode 必须显式为 JournalDelete 或 JournalWAL，没有隐式模式。源和目标必须遵守前述私有本地文件及稳定锁合同，目标父目录已经存在，目标主文件和所有 sidecar 尚不存在。恢复使用独立唯一的源原生连接，不对业务开放临时数据源或全局名称。事务、普通借用及跨 natx 的 SQL context 在任何源文件打开或目标创建前拒绝，并保留原域失败；同名源与目标也不能绕过原进程登记。
+
+原请求期限和从入口起算的 30 秒取更早值，覆盖源打开、完整复制、检查、目标实际关闭、发布、日志及最终交付；源和目标准备各另受固定 3 秒打开上限约束，不因下个阶段续期。目标复用上述独立候选、真实 backup API、DELETE 归一、完整性/FK/schema 标识检查、真实 C 关闭、文件同步、不可覆盖链接与目录同步。WAL 恢复在副本检查之后只转换私有目标，实际回读确认模式，再关闭并确认目标无 sidecar 后发布。Report 的 JournalMode 反映最终声明模式，可按该模式显式 OpenOwned 使用新目标。
+
+目标清理完成之后才关闭原只读源 C 连接和源文件；已经取消的业务预算不能跳过实际清理。发布日志返回之前继续持有源原生责任、源锁和目标锁，日志 panic 或 Goexit 同样沿 defer 收口。全部关闭与日志结束后再次检查原取消和期限；同步底层 IO 与关闭观察可能超过该期限，调用仍等待真实责任退出，不把它们改成后台假超时成功。
+
+`RestoreError` 默认 fmt、详细格式化和 slog 保持固定摘要，可显式识别 ErrRestoreSource、ErrRestoreMode、ErrRestoreClose、共享备份固定失败或取消。Origin、Publication、TargetClosed、Retained、NativeCode 沿上述备份事实定义；额外 SourceClosed 表示本次取得的原源 C 和文件都已实际释放。没有取得源时该字段为 false，不能据此推断遗留资源。NativeCode 是复制或检查阶段的状态，不代替原生关闭结果。
+
+持久发布后源关闭可能失败，此时返回 nil 报告及 RestoreError，并保留 PublicationDurable 和 TargetClosed。SourceClosed 为 false、Retained 为 true 时，原 C/TLS 与文件权威继续由有界进程登记保活，GC 不释放锁，不自动重试未知关闭，也不删除已发布新目标。宿主须按实际发布与源关闭事实协调，不直接覆盖重试。恢复不提供自动切换业务路由、替换活动文件、备份可信认证、加密或跨文件原子事务；业务应明确关闭旧来源后，再决定如何使用新文件。
 
 ## 文件权威
 
@@ -318,7 +345,7 @@ _ = result.Rows
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查，`BackupTo` 才形成独立持久副本。当前不提供全局命名注册、应用装配、流消费、迁移、恢复、Mapper、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查，`BackupTo` 形成独立持久副本，`RestoreToNew` 恢复到不存在的新文件。当前不提供全局命名注册、应用装配、流消费、迁移、Mapper、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

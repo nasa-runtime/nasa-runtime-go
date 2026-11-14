@@ -69,6 +69,8 @@ type publicationState struct {
 
 type backupRequest struct {
 	destination string
+	mode        JournalMode
+	standalone  bool
 	report      BackupReport
 	publication *publicationState
 	origin      BackupErrorOrigin
@@ -159,7 +161,10 @@ type backupBackend interface {
 // - destination：已存在私有目录内的新普通文件路径，不接受URI、内存库或保留临时命名空间。
 // 返回：数据及目录持久确认、最终资格成立才交付报告；BackupError保留发布和真实关闭事实，失败不删除最终目标。
 func (o *DataSourceOwner) BackupTo(ctx context.Context, destination string) (*BackupReport, error) {
-	request := &backupRequest{destination: destination}
+	request := &backupRequest{
+		destination: destination,
+		mode:        JournalDelete,
+	}
 	_, err := o.maintain(ctx, CheckpointPassive, nil, request)
 	if failure, exists := err.(*CheckpointError); exists {
 		publication, closed, retained := PublicationNotAttempted, false, false

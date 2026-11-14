@@ -24,6 +24,12 @@ func (b *sqliteConnectionBackend) backup(request *backupRequest, budget statemen
 	if err := budget.check(); err != nil {
 		return err
 	}
+	if request.standalone {
+		if err := b.file.files.standalone(); err != nil {
+			request.origin = BackupOriginSource
+			return err
+		}
+	}
 	request.origin = BackupOriginTarget
 	p, err := reservePublication(request.destination)
 	request.publication = p
@@ -61,6 +67,12 @@ func (b *sqliteConnectionBackend) backup(request *backupRequest, budget statemen
 			request.origin = BackupOriginSource
 			return err
 		}
+		if request.standalone {
+			if err := b.file.files.standalone(); err != nil {
+				request.origin = BackupOriginSource
+				return err
+			}
+		}
 		return nil
 	}
 	if err := p.publish(check); err != nil {
@@ -68,7 +80,7 @@ func (b *sqliteConnectionBackend) backup(request *backupRequest, budget statemen
 	}
 	request.report.Path = p.destination
 	request.report.Bytes = uint64(stat.Size())
-	request.report.JournalMode = JournalDelete
+	request.report.JournalMode = request.mode
 	return nil
 }
 
@@ -102,13 +114,18 @@ func (b *sqliteConnectionBackend) copyCandidate(target *ConnectionOwner, budget 
 	}
 	request.report.Pages = pages
 	request.origin = BackupOriginTarget
-	if err := destination.normalizeBackup(targetBudget); err != nil {
+	if err := destination.normalizeBackup(targetBudget, JournalDelete); err != nil {
 		return err
 	}
 	var inspection checkpointState
 	if _, err := destination.inspect(targetBudget, &inspection); err != nil {
 		effects.code.Store(inspection.code.Load())
 		return err
+	}
+	if request.mode == JournalWAL {
+		if err := destination.normalizeBackup(targetBudget, JournalWAL); err != nil {
+			return err
+		}
 	}
 	return targetBudget.check()
 }
@@ -206,11 +223,15 @@ func (b *sqliteConnectionBackend) copyNative(target *sqliteConnectionBackend, so
 	}
 }
 
-// normalizeBackup 业务作用：复制数据库头之后把私有目标固定为独立DELETE副本，不保留活动WAL依赖。
+// normalizeBackup 业务作用：复制数据库头之后把私有目标归一为明确部署模式，发布前仍须真实关闭并检查sidecar缺失。
 // 参数说明：
 // - budget：同时受原来源与目标停止约束的固定预算。
-// 返回：实际唯一delete回读且恢复deny_authorizer后才成功；没有业务任意PRAGMA权限。
-func (b *sqliteConnectionBackend) normalizeBackup(budget statementBudget) (err error) {
+// - mode：框架已验证的DELETE或WAL部署模式，不接受任意PRAGMA材料。
+// 返回：实际唯一模式回读且恢复deny_authorizer后才成功；没有业务任意PRAGMA权限。
+func (b *sqliteConnectionBackend) normalizeBackup(budget statementBudget, mode JournalMode) (err error) {
+	if mode != JournalDelete && mode != JournalWAL {
+		return ErrConnectionPolicy
+	}
 	if err := budget.check(); err != nil {
 		return err
 	}
@@ -237,8 +258,8 @@ func (b *sqliteConnectionBackend) normalizeBackup(budget statementBudget) (err e
 		return ErrStatementAuthority
 	}
 	sqlite.Xsqlite3_progress_handler(b.tls, b.connection, 1000, nativeFunction(statementProgress), b.connection)
-	mode, err := b.scalar("PRAGMA journal_mode=DELETE")
-	if err != nil || mode != string(JournalDelete) {
+	actual, err := b.scalar("PRAGMA journal_mode=" + string(mode))
+	if err != nil || actual != string(mode) {
 		return ErrBackupCopy
 	}
 	return nil

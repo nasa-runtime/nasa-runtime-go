@@ -72,7 +72,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nauth-oauth](nauth-oauth/README.md) | `nasa/nauth-oauth` | 有界RSA公钥、固定来源串行刷新、metadata发现、同帧last-good与实际验签新鲜度门禁；通过naweb及napp显式接线 |
 | [naweb](naweb/README.md) | `nasa/naweb` | 显式HTTP路由、RS256及有界可信provider Bearer认证、媒体类型包装与冻结覆盖合同的静态授权边界 |
 | [naopenapi](naopenapi/README.md) | `nasa/naopenapi` | 有界确定 OpenAPI 3.1，显式 schema、参数与响应；naweb 原目录及同代策略，napp 最小受管文档资源 |
-| [natx-sqlite](natx-sqlite/README.md) | `nasa/natx-sqlite` | Linux/macOS 文件权威、有界池、SQL、事务、存储压力、固定维护、独立持久备份及真实排干；尚未提供 Mapper |
+| [natx-sqlite](natx-sqlite/README.md) | `nasa/natx-sqlite` | Linux/macOS 文件权威、有界池、SQL、事务、存储压力、固定维护、独立备份与恢复到新文件；尚未提供 Mapper |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | 并发隔离、等待超时和指标流 |
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO 与 Redis 通知 |
 | [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | 长连接消息和控制结构编解码、有界FAST_FIXED primitive布局计划 |

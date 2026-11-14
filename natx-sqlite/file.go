@@ -1,4 +1,4 @@
-// Package natxsqlite 提供SQLite文件权威、受检原生池、有界SQL、环境事务、存储压力、固定维护及独立持久备份。
+// Package natxsqlite 提供SQLite文件权威、受检原生池、有界SQL、环境事务、存储压力、固定维护、独立备份与恢复到新文件。
 // 文件权威不代表内容可信；实际原生退出之前持续保留文件锁，宿主必须显式关闭owner。
 package natxsqlite
 
@@ -82,6 +82,7 @@ type fileState struct {
 	nativeLimit        int
 	pool               *dataSourceState
 	publication        *publicationState
+	restoration        *restoreState
 	logger             *slog.Logger
 	references         int
 	stopping           bool

@@ -232,6 +232,10 @@ func OpenConnection(ctx context.Context, file *FileOwner, options ConnectionOpti
 		// 候选必须保留打开阶段的原owner；失败交付返回nil也不能丢失真实C关闭及其历史证据。
 		original.publication.target = &ConnectionOwner{state: state}
 	}
+	if original.restoration != nil {
+		// 恢复源的打开失败同样必须保留原owner，后续清理不能因未交付而遗漏真实C责任。
+		original.restoration.source = &ConnectionOwner{state: state}
+	}
 	timer := time.NewTimer(max(0, time.Until(deadline)))
 	defer timer.Stop()
 	select {

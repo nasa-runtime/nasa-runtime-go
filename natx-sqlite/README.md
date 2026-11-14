@@ -58,6 +58,33 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
 
 最终来源日志后再次复验原文件身份、取消与固定期限，拒绝迟到结果。一次写入可能在取消、结果拒绝、context 或日志异常前已经生效，`ExecutionError.MayHaveWritten` 与下文单语句合同一致；来源不自动重试写入，不因回池或关闭恢复旧调用资格。源 owner 和公开使用句柄重赋不能更换已经捕获的原实例，关闭后的身份与能力只是历史描述。
 
+### 原物理池指标
+
+`DefaultConnectionPoolMetricsConfig()` 提供中立目录与标签域的默认预算。宿主将原使用句柄的值放入
+`config.Sources`，例如`[]natxsqlite.DataSource{*source}`，再调用`NewConnectionPoolMetricsSource(config)`。
+目录最多64个已经准备的原来源，冻结原实例和名称，driver固定sqlite；关闭后仍可观察原历史。
+相同名称的重复声明或新owner不能合并到同一标签目录，空目录合法。构造不连接数据库或安装采样任务。
+
+指标使用与其它SQL后端相同的两族固定合同，每来源四条gauge系列：
+
+| 指标 | 标签与实际含义 |
+| --- | --- |
+| natx_pool_connections | datasource、driver、state；state为total、idle、in_use |
+| natx_pool_max_connections | datasource、driver；原固定MaxConnections，SQLite始终为1至64 |
+
+total来自一次原池Snapshot.Physical，保留已登记的准备、执行、关闭与未确认原生责任；
+尚未登记原生状态的纯准备名额不冒充已存在连接。idle只计来源仍接纳、child就绪、未借出、无未知状态且原生未停止/关闭的候选。
+in_use为total减idle的非负值，包含非空闲的准备或关闭责任，不等于正在执行SQL的数量。
+上限来自物理池配置，不能用64项逻辑调用准入或ActiveCalls替代。单池取同一原池快照，跨池不承诺同时。
+
+`Catalog()` 返回固定中立目录；`Snapshot(ctx, limits)` 仅本地读取与整份标签复制，返回的中立快照可调用Prometheus。
+目录必须完整容纳两族及每池四系列，标签域、快照复制与最终文本另有独立预算；不足或取消不交付部分样本/正文。
+标签不包含文件路径、SQL、请求或错误材料，公开目录和来源句柄重赋不改变已冻结的原实例。
+
+读者不登记业务活动或取得文件引用，也不拥有关闭权；采集context自身阻塞不妨碍原来源正常关闭。
+Source停止后闲置原生连接可以先实际关闭，而业务回调仍在退出；pool的total为零不表示Source或文件权威已经排干。
+原生调用或原生关闭仍未退出时保留其已登记物理责任，最终关闭证据仍须读取Owner.Close与来源Snapshot。
+
 ## 同步连接借用
 
 `DataSource.WithConnection(ctx, action)` 在整个回调内保留同一物理连接的借用，向回调交付受管 context 和提供 `Run(ctx, statement)`、`Reject()` 的 `Connection`。多条单语句可在同一物理连接顺序执行，每条仍独立采用下文完整绑定、结果及原生安全门禁；不执行隐式 BEGIN，已经成功的写入不会因回调返回错误而撤回。

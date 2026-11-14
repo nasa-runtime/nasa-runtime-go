@@ -26,6 +26,17 @@ type sourceDeadlineContext struct {
 // - options：完整文件、原生策略、物理容量及有限取池/操作预算，进入任何回调前按值固定。
 // 返回：完整预热、能力和最终身份/预算成立才交付owner；失败不交付部分来源，真实清理仍保留文件权威。
 func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (owner *DataSourceOwner, err error) {
+	return openOwned(ctx, name, options, nil)
+}
+
+// openOwned 业务作用：沿同一原生准备协议建立来源，并可在交付前把实际关闭对象登记到预先持有的准备控制端。
+// 参数说明：
+// - ctx：原固定启动预算及独立SQL身份。
+// - name：原固定来源名称。
+// - options：原完整准备声明。
+// - preparation：可选原准备责任，不是宿主工厂或可替换回调。
+// 返回：全部准备及交付门禁成立才返回owner；失败或异常仍保留原文件、工厂和Native关闭责任。
+func openOwned(ctx context.Context, name string, options DataSourceOptions, preparation *dataSourcePreparationState) (owner *DataSourceOwner, err error) {
 	var original *dataSourceState
 	var file *FileOwner
 	var root, call *fileReference
@@ -79,7 +90,20 @@ func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (own
 	if err := budget.check(); err != nil {
 		return nil, err
 	}
-	file, _, err = AcquireFile(options.File)
+	if preparation != nil {
+		preparation.observeOpening()
+		preparation.mu.Lock()
+		stopping := preparation.stopping
+		preparation.mu.Unlock()
+		// 新增准备诊断共享原打开期限；停止或日志迟到都必须在首次文件IO之前拒绝，不能为后续工厂续期。
+		if stopping {
+			return nil, ErrDataSourceClosed
+		}
+		if err := budget.check(); err != nil {
+			return nil, err
+		}
+	}
+	file, _, err = acquireFile(options.File, preparation)
 	if err != nil {
 		return nil, err
 	}
@@ -116,6 +140,9 @@ func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (own
 	file.state.nativeLimit = options.MaxConnections
 	file.state.pool = original
 	file.state.mu.Unlock()
+	if preparation != nil {
+		preparation.attachSource(original)
+	}
 	budget.source = original
 	// 随机材料读取实际退出后才复验原预算，超时不会被误当作此前文件引用已经释放。
 	if err := budget.check(); err != nil {

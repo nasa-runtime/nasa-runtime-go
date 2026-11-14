@@ -128,8 +128,22 @@ type FileSnapshot struct {
 // - options：原本地路径、仅启动期创建授权及只读选择，不接受URI或内存数据库。
 // 返回：完整文件owner及是否本次新建主文件；失败无部分owner，可能保留本次空主文件或稳定锁，不删除既有材料。
 func AcquireFile(options FileOptions) (owner *FileOwner, created bool, err error) {
+	return acquireFile(options, nil)
+}
+
+// acquireFile 业务作用：在文件发布及诊断之前把可选来源准备责任锚定到原文件，异常退出也能由同一控制端等待。
+// 参数说明：
+// - options：原固定文件声明。
+// - preparation：可选原来源准备控制端，仅接受包内固定状态，不执行宿主回调。
+// 返回：完整文件owner或原固定失败；部分文件关闭失证先记入准备责任，取得的引用保留到原工厂全部退出。
+func acquireFile(options FileOptions, preparation *dataSourcePreparationState) (owner *FileOwner, created bool, err error) {
 	files, reservation, created, err := acquireFiles(options)
 	if err != nil {
+		if preparation != nil && err == ErrFileClose {
+			preparation.mu.Lock()
+			preparation.fileCloseFailed = true
+			preparation.mu.Unlock()
+		}
 		observeFileFailure(0, 0, "file_acquire", "file_rejected", err == ErrFileOwned || err == ErrFileCapacity)
 		return nil, false, err
 	}
@@ -153,6 +167,11 @@ func AcquireFile(options FileOptions) (owner *FileOwner, created bool, err error
 			state.stop()
 		}
 	}()
+	if preparation != nil {
+		if err := preparation.attachFile(state); err != nil {
+			return nil, false, err
+		}
+	}
 	// 进程登记保活实际文件与原生责任，公开句柄不可达不能让Go文件清理先于真实原生析构解除OS锁。
 	if !anchorFileAuthority(files.path, reservation, files, state) {
 		state.stop()

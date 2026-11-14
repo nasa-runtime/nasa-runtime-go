@@ -9,6 +9,7 @@ The project separates resource preparation, business admission, actual execution
 The documentation and component organization follow the Rust project, while APIs and supported features follow the Go source. Go uses explicit construction and wiring, with typed MySQL and PostgreSQL Mapper queries, write commands, parameterized caching and observation APIs, plus SQLite typed readonly row and scalar collections, first-row queries, synchronous buffered consumption, transactional commands and typed RETURNING, native window snapshots, logical call statistics and bounded logical Prometheus export and a neutral metric bridge bound to the original source. Unified YAML/feature assembly, Mapper macros, Kafka, RedisJob and a complete Saga server are not provided. Each component documents its current scope; shared names do not establish full equivalence.
 
 An already prepared SQLite owner can be explicitly transferred to an [napp source component](napp/README.md#sqlite来源生命周期), with same-source migration before dependent components and typed Mapper binding in the original Prepare scope. Shutdown waits for resources, callbacks, logs and the actual file lifetime.
+Hosts that need to observe full cleanup after failed or abnormal initialization can retain a [DataSourcePreparation](natx-sqlite/README.md#可观察的来源准备) before synchronously opening the source.
 
 | Start here | English | 中文 |
 | --- | --- | --- |

@@ -5,7 +5,7 @@
 ## 独立数据源与池
 
 ```go
-// runLocalQuery 业务作用：在独立宿主中准备文件来源并执行一次有界读取，所有返回路径均观察原owner实际关闭。
+// runLocalQuery 业务作用：在独立宿主中准备文件来源并执行一次有界读取，打开失败与未交付owner同样保留原准备关闭观察。
 // 参数说明：
 // - startupContext：整个来源准备与预热共用的启动预算。
 // - requestContext：取池、SQL及结果交付共用的请求预算。
@@ -18,13 +18,17 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
         CreateIfMissing:         true,
         CreateParentDirectories: true,
     }
-    owner, err := natxsqlite.OpenOwned(startupContext, "local", options)
+    preparation, err := natxsqlite.NewDataSourcePreparation("local", options)
     if err != nil {
         return err
     }
     defer func() {
-        err = errors.Join(err, owner.Close(shutdownContext))
+        err = errors.Join(err, preparation.Close(shutdownContext))
     }()
+    owner, err := preparation.Open(startupContext)
+    if err != nil {
+        return err
+    }
     source, err := owner.DataSource()
     if err != nil {
         return err
@@ -57,6 +61,30 @@ func runLocalQuery(startupContext, requestContext, shutdownContext context.Conte
 来源停止先关闭业务与文件门禁，再通知全部已登记连接；已有调用按实际原生与同步收尾退出，停止不等于文件已经释放。来源持有的独立文件守护引用覆盖全部调用、建连及原生观察，最后才归还它并实际关闭文件。原生关闭未确认时，`Close` 保存 `ErrDataSourceClose`，保留来源根、原生上下文和 OS 锁；正常观察结束也不把该结果改写为成功。日志异常与真实物理关闭通过 `Close` 错误及 `Snapshot().Closed` 分别表达。
 
 最终来源日志后再次复验原文件身份、取消与固定期限，拒绝迟到结果。一次写入可能在取消、结果拒绝、context 或日志异常前已经生效，`ExecutionError.MayHaveWritten` 与下文单语句合同一致；来源不自动重试写入，不因回池或关闭恢复旧调用资格。源 owner 和公开使用句柄重赋不能更换已经捕获的原实例，关闭后的身份与能力只是历史描述。
+
+### 可观察的来源准备
+
+`NewDataSourcePreparation(name, options)` 纯内存验证并冻结名称和完整声明，不执行文件、context或日志IO。
+宿主先保留此控制端，再同步调用 `preparation.Open(ctx)`。它使用与OpenOwned相同的文件、原生策略、
+预热及最终门禁；同一控制端及值副本只能打开一次，重复返回ErrDataSourcePreparationUsed，
+已经停止则返回ErrDataSourceClosed，不重放打开。Open不创建后台工厂。
+
+文件取得诊断前，准备状态就锚定原文件及独立引用；随机身份读取时即使尚无完整Source，
+关闭端仍能观察原文件责任。该引用只持续到原Open及其全部context、日志和defer真实退出，
+不占业务ActiveCalls或Native物理连接，不替代业务生命周期的显式保活。
+准备开始诊断共享首次固定的OpenTimeout；停止、取消或期限在诊断后复验，不为后续文件IO续期。
+
+打开失败、panic或Goexit会先保护原准备、文件和已登记来源，再启动唯一收尾，原异常保持。
+`StopAdmission()`无IO撤销准入；尚未调用Open时关闭直接封口，不创建文件。
+`Close(ctx)`等待原工厂实际退出后，再观察同一Native及文件真实关闭和终态日志；观察预算取消不释放责任。
+成功交付的owner与准备端指向同一原来源，宿主应统一安排关闭，不能同时转授多个生命周期管理者。
+来源外部LifecyclePin同样可以延后准备Close，控制端不强放其它保活或未知原生责任。
+
+`Snapshot().Finished`只表示Open实际退出；关闭先于打开时Finished为true而Started为false。
+Prepared只记录曾成功交付；Closed表示已确认的物理状态，终态日志仍可能运行，完整等待以Close返回为准。
+原生关闭未确认保留ErrDataSourceClose及文件根；部分文件关闭未确认保留ErrFileClose和原进程登记；
+关闭观察异常保留ErrFileObservation。重复Close读取同一结果，不重试未知析构或按同名新文件换源。
+OpenOwned原入口仍保留失败不交付部分owner的合同；需要观察初始化失败的完整收尾时使用准备端。
 
 ### 原物理池指标
 

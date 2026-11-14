@@ -996,6 +996,27 @@ ObserveMapperStreamIntoReport使用同样的独占输出合同，入口清零，
 
 ## 有界结构化指标源
 
+仅需逻辑调用观察时，NewMapperCallMetricsSource 接收 MapperCallMetricsConfig 中同一原目录的
+Catalog、Calls 和 MapperMetricsLimits，不要求 Database 或 Streams，也不把未观察的其它域补成零值族。
+它只输出以下共同合同，标签继续使用固定 method、driver、datasource、operation：
+
+| 指标族 | 额外标签与含义 |
+| --- | --- |
+| namapper_method_calls_total | 固定 path/outcome，逻辑完成量 |
+| namapper_method_duration_seconds | 固定 status，逻辑调用完整客户端时长直方图 |
+| namapper_method_in_flight | 尚未实际结束的逻辑调用 gauge |
+
+每方法十五个完成量、三个直方图及一个在途样本，合计十九个结构样本；含有限桶、无限桶和
+sum/count 时展开为七十条序列。NewMapperCallMetricsSource 在交付前审核整目录 MaxSeries，
+局部方法合法不表示整个目录有足够预算；空目录合法，零值或同名其它目录的 observer 拒绝。
+WorstCaseSeries、Descriptors 和 Snapshot 提供独立只读事实，不含 SQL、参数或原错误，
+不同方法不承诺同一时刻原子快照。
+
+MapperCallMetricsSource.Prometheus 使用下述相同字节预算、类型、秒单位、累计桶和转义合同，
+只交付这三个逻辑族；取消和字节不足没有部分文本。它不发布数据库尝试、行数、慢执行、缓存、
+流或未登记调用的替代计数，不取得SQL权限、不安装HTTP路由或后台采集，也不提供中立指标桥。
+需要完整三域指标时使用下述 MapperMetricsSource。
+
 NewMapperMetricsSource接收同一原Catalog的Calls、Database、Streams与MapperMetricsLimits。
 它先核对原目录身份和整份序列预算，再冻结三个观察域；同名新目录、空观察对象和不足预算整体拒绝，
 不按名称拼接计数。MaxSeries必须为1至1000000，DefaultMapperMetricsLimits为100000。

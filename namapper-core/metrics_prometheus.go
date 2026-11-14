@@ -43,11 +43,39 @@ func (s *MapperMetricsSource) Prometheus(ctx context.Context, limits MapperProme
 	if err != nil {
 		return nil, err
 	}
+	return encodeMapperPrometheus(ctx, mapperMetricDescriptors(), samples, limits)
+}
+
+// Prometheus 业务作用：只编码原逻辑调用族的完整有界文本，不把未提供的物理执行观察补成零值族。
+// 参数说明：
+// - ctx：纯读取、转换与编码的总取消预算。
+// - limits：完整文本的独立正字节上限，最多MaxMapperPrometheusBytes。
+// 返回：拥有型完整HELP/TYPE/样本文本；无效输入、超限或取消不交付前缀，不执行I/O或安装路由。
+func (s *MapperCallMetricsSource) Prometheus(ctx context.Context, limits MapperPrometheusLimits) ([]byte, error) {
+	if ctx == nil || s == nil || s.state == nil || limits.MaxBytes < 1 || limits.MaxBytes > MaxMapperPrometheusBytes {
+		return nil, ErrMapperMetricsInvalid
+	}
+	state := s.state
+	samples, err := (&MapperCallMetricsSource{state: state}).Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return encodeMapperPrometheus(ctx, mapperCallMetricDescriptors(), samples, limits)
+}
+
+// encodeMapperPrometheus 业务作用：共用固定描述与完整样本的有界编码，不因观察域组合不同而改变转义、单位或累计桶合同。
+// 参数说明：
+// - ctx：原纯采集预算，不在编码中续期。
+// - descriptors：本包选择的完整固定族，调用期间只读。
+// - samples：已经完整生成的独立样本，仅包含对应观察域事实。
+// - limits：调用入口已验证的完整文本字节上限。
+// 返回：完整且换行结束的拥有型文本，超限或取消返回nil，不交付部分族或直方图。
+func encodeMapperPrometheus(ctx context.Context, descriptors []MapperMetricDescriptor, samples []MapperMetricSample, limits MapperPrometheusLimits) ([]byte, error) {
 	buffer := mapperPrometheusBuffer{
 		data: make([]byte, 0, min(limits.MaxBytes, 4096)),
 		max:  limits.MaxBytes,
 	}
-	for _, descriptor := range mapperMetricDescriptors() {
+	for _, descriptor := range descriptors {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

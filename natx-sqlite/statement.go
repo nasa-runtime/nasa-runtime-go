@@ -58,12 +58,14 @@ type Statement struct {
 }
 
 type statementState struct {
-	sql           string
-	values        []SQLValue
-	options       StatementOptions
-	readonlyCheck bool
-	stream        *streamPlan
-	historyLayout bool
+	sql                string
+	values             []SQLValue
+	options            StatementOptions
+	readonlyCheck      bool
+	stream             *streamPlan
+	historyLayout      bool
+	historyWrite       uint8
+	historyForeignKeys bool
 }
 
 type SQLResult struct {

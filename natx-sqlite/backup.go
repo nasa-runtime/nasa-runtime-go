@@ -165,7 +165,7 @@ func (o *DataSourceOwner) BackupTo(ctx context.Context, destination string) (*Ba
 		destination: destination,
 		mode:        JournalDelete,
 	}
-	_, err := o.maintain(ctx, CheckpointPassive, nil, request, nil)
+	_, err := o.maintain(ctx, CheckpointPassive, nil, request, nil, nil)
 	if failure, exists := err.(*CheckpointError); exists {
 		publication, closed, retained := PublicationNotAttempted, false, false
 		if p := request.publication; p != nil {

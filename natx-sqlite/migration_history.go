@@ -71,7 +71,7 @@ func (s *DataSource) ReadMigrationHistory(ctx context.Context, options Migration
 		state = s.state
 	}
 	request := &migrationHistoryRequest{maximum: options.MaxRecords}
-	_, err := (&DataSourceOwner{state: state}).maintain(ctx, CheckpointPassive, nil, nil, request)
+	_, err := (&DataSourceOwner{state: state}).maintain(ctx, CheckpointPassive, nil, nil, request, nil)
 	if failure, ok := err.(*CheckpointError); ok {
 		return nil, &MigrationHistoryError{
 			Completed:  failure.Completed,

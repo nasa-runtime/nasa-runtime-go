@@ -18,6 +18,12 @@ import (
 // - budget：原固定执行预算，原生回调只读取其纯框架状态。
 // 返回：完整缓冲或游标累计逻辑字节与行数，或只读列元数据；逐行交付可能先于最终失败，检查不执行step，失败无成功统计，取消等待实际finalize退出。
 func (b *sqliteConnectionBackend) execute(plan *statementState, budget statementBudget) (result *SQLResult, mayWrite bool, err error) {
+	if plan.historyWrite != 0 && (plan.historyWrite != 1 && plan.historyWrite != 2 || plan.historyWrite == 1 && (plan.sql != migrationCreateSQL || len(plan.values) != 0) || plan.historyWrite == 2 && (plan.sql != migrationRecordSQL || len(plan.values) != 4) || !plan.options.Write || plan.readonlyCheck || plan.stream != nil || plan.historyLayout || plan.historyForeignKeys) {
+		return nil, false, ErrStatementAuthority
+	}
+	if plan.historyForeignKeys && (plan.sql != migrationForeignKeySQL || plan.options.Write || len(plan.values) != 0 || plan.readonlyCheck || plan.stream != nil || plan.historyLayout) {
+		return nil, false, ErrStatementAuthority
+	}
 	if plan.historyLayout && (plan.sql != migrationHistoryLayoutSQL || plan.options.Write || len(plan.values) != 0 || plan.readonlyCheck || plan.stream != nil) {
 		return nil, false, ErrStatementAuthority
 	}
@@ -32,12 +38,15 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 		return nil, false, err
 	}
 	operation := &nativeStatement{
-		budget:      budget,
-		write:       plan.options.Write,
-		busyTimeout: b.options.BusyTimeout,
+		budget:       budget,
+		write:        plan.options.Write,
+		busyTimeout:  b.options.BusyTimeout,
+		historyWrite: plan.historyWrite,
 	}
 	if plan.historyLayout {
 		operation.inspection = 4
+	} else if plan.historyForeignKeys {
+		operation.inspection = 2
 	}
 	if _, exists := nativeStatements.LoadOrStore(b.connection, operation); exists {
 		budget.connection.stop()

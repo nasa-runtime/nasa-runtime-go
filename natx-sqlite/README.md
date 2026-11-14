@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、同步只读游标流、环境事务、原生执行观察、存储压力准入、固定维护、SQLx迁移历史只读快照、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布。强类型只读查询与事务内写命令由独立的 [namapper-sqlite](../namapper-sqlite/README.md) 绑定本组件来源；当前不应用迁移脚本。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、同步只读游标流、环境事务、原生执行观察、存储压力准入、固定维护、SQLx迁移历史只读快照、同事务整批迁移、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布。强类型只读查询与事务内写命令由独立的 [namapper-sqlite](../namapper-sqlite/README.md) 绑定本组件来源。受信迁移批次在同一原生事务内执行脚本并登记SQLx历史，确认提交后才交付应用成功。
 
 ## 独立数据源与池
 
@@ -378,7 +378,50 @@ MigrationHistoryError 的 Completed 只在原生完整读取及物理快照收�
 取消、panic、Goexit 或 Close 等待超时不解除实际快照责任。清理使用原连接的独立有限回滚预算，
 必须确认 ROLLBACK 与安全策略恢复，不能把业务期限到达当作原生已经退出。
 业务 Statement 仍拒绝 `_sqlx_migrations` 写入和任意 PRAGMA；固定 table_xinfo 许可只属于内部历史读取。
-本入口不创建历史、应用脚本或提交迁移事务，不提供整批迁移运行门禁。
+本只读入口不创建历史、应用脚本或提交迁移事务；整批执行使用下述独立入口。
+
+
+## 同事务整批迁移
+
+`NewMigrationBatch([]MigrationDefinition)` 冻结受信的正序事务脚本，每项包含正 `Version`、
+`Description` 与原始 `SQL`。业务版本严格递增且唯一，最多1024项；描述1至1024字节，
+单项SQL为1至1MiB，SQL合计最多16MiB，所有文本须合法UTF8且不含NUL。摘要由原文SHA384计算，
+不接受调用方自报checksum，不修剪空白或统一换行。空批次有效，零值批次无效。
+
+`source.RunMigrations(ctx, batch, options)` 拒绝任何业务借用、环境事务和其它后端SQL域。
+原Source、批次及选项在宿主context方法前固定，整次调用共用原维护互斥、物理借用和文件权威。
+`DefaultMigrationRunOptions()` 默认验证，`Apply=true` 显式选择应用；验证可使用只读来源，
+应用需要可写来源。`LockTimeout` 与 `ExecutionTimeout` 各为1毫秒至1小时，默认各30秒。
+锁预算覆盖维护互斥、取池和BEGIN；确认BEGIN后才启动整个批次的固定执行预算。
+父context和Source的 `OperationTimeout` 仍共同限制整次调用，因此执行预算不能延长原总期限。
+
+验证使用 BEGIN DEFERRED，应用使用 BEGIN IMMEDIATE。在同一事务内先核验完整SQLx历史，
+依次拒绝dirty、checksum变化、计划外记录及非连续前缀。验证还拒绝pending，成功后真实ROLLBACK，
+不创建历史或执行脚本。应用仅执行连续pending；缺表时用固定DDL创建 `_sqlx_migrations`，
+每项脚本完成后在同一未提交事务中写入原版本、描述、48字节checksum、success和实际非负纳秒耗时。
+完整脚本由SQLite自身逐条解析，保留引号、注释及trigger内部的分号语义，不按字符串拆分。
+
+迁移脚本仍不能执行BEGIN/COMMIT/ROLLBACK/SAVEPOINT、附加库、TEMP/虚表、独立PRAGMA、
+危险扩展或文件函数，也不能写入、删除或改变SQLx历史。创建和登记历史仅使用本包固定SQL的私有许可，
+不会扩散到脚本或后续业务Statement。脚本允许查询，但不交付查询结果或复制结果集合。
+Go明确拒绝包含未绑定占位符的脚本，避免把缺失参数静默解释为NULL；本入口没有业务参数绑定。
+
+全部脚本完成后，在原事务内再次核验完整历史和main外键；任何违规均阻止COMMIT。
+业务DDL、DML和历史须共同确认COMMIT才返回 `MigrationRunReport`，`Applied`只计本批新应用项。
+幂等应用仍确认零工作量COMMIT；空应用也会创建并提交空历史表。验证报告 `Committed=false`。
+所有失败均无部分成功报告，已执行脚本不自动重试。失败或取消仍等待独立最多5秒的受保护真实ROLLBACK；
+未知清理、原生安全策略或事务连续性失证先停止原来源，再记录诊断并等待真实关闭。
+
+`MigrationRunError` 显式保留 `Begun`、`MayHaveChanged`、`CommitAttempted`、`Committed`、
+`RolledBack` 和首个查询 `NativeCode`。MayHaveChanged表示实际非只读step已开始，
+不是提交；RolledBack只表示实际ROLLBACK收据。引擎自动结束事务而没有可确认收据时保持未知，
+不能根据autocommit或code零推断提交/回滚成功。确认COMMIT后，迟到取消、期限或日志失败仍可能拒绝交付，
+此时Committed保留true，不能据此重放脚本。已确认回滚的脚本策略拒绝不停止健康来源。
+
+首次实际写入前关闭本来源的缓存复用窗口，真实提交或回滚后推进保守代际再解除窗口；
+提交未知会永久旁路缓存并停止来源。独立读快照不能授权后续应用，外部绕过原owner写入仍不在缓存隔离保证内。
+实际原生收口、存储采样、同步日志及最终预算检查结束前持续持有原维护门、借用、Source和文件责任。
+日志只记录固定来源、模式、计数和物理阶段，不输出SQL、描述、版本、checksum、路径或任意错误正文。
 
 ## 独立持久备份
 
@@ -729,7 +772,7 @@ Durations 依次为成功、失败和取消，Panic 归入失败；每个 Statem
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查，`BackupTo` 形成独立持久副本，`RestoreToNew` 恢复到不存在的新文件。静态强类型只读查询及事务内写命令可使用 namapper-sqlite，本组件不安装 Mapper 目录。当前不提供全局命名注册、应用装配、拥有型异步流、迁移脚本应用、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查，`BackupTo` 形成独立持久副本，`RestoreToNew` 恢复到不存在的新文件。静态强类型只读查询及事务内写命令可使用 namapper-sqlite，本组件不安装 Mapper 目录。当前不提供全局命名注册、应用装配、拥有型异步流、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

@@ -22,6 +22,7 @@ type nativeStatement struct {
 	busyTimeout  time.Duration
 	control      transactionControl
 	inspection   uint8
+	historyWrite uint8
 }
 
 // nativeStatementFor 业务作用：让静态原生回调只读取当前真实执行窗口，不把可移动Go指针传入原生ABI。
@@ -94,6 +95,25 @@ func statementAuthorization(tls *libc.TLS, connection uintptr, action int32, fir
 		return sqlite.SQLITE_DENY
 	}
 	left, right := libc.GoString(first), libc.GoString(second)
+	if state.historyWrite != 0 {
+		// 该许可只由精确固定的创建/INSERT文本取得；原事务和布局先核验，触发器及任意函数仍不得借此执行。
+		if trigger != 0 && libc.GoString(trigger) != "" {
+			return sqlite.SQLITE_DENY
+		}
+		if action == sqlite.SQLITE_FUNCTION {
+			if strings.EqualFold(right, "current_timestamp") {
+				return sqlite.SQLITE_OK
+			}
+			return sqlite.SQLITE_DENY
+		}
+		if database != 0 && libc.GoString(database) != "main" {
+			return sqlite.SQLITE_DENY
+		}
+		if action == sqlite.SQLITE_INSERT && (left == "sqlite_master" || strings.EqualFold(left, "_sqlx_migrations")) || state.historyWrite == 1 && (action == sqlite.SQLITE_CREATE_TABLE || action == sqlite.SQLITE_CREATE_INDEX || action == sqlite.SQLITE_UPDATE && left == "sqlite_master") || action == sqlite.SQLITE_READ || action == sqlite.SQLITE_SELECT {
+			return sqlite.SQLITE_OK
+		}
+		return sqlite.SQLITE_DENY
+	}
 	if state.inspection != 0 {
 		// 检查只编译框架固定只读PRAGMA，拒绝设置值及任何写入动作，权限不扩散到业务或下一命令。
 		if state.inspection == 1 && action == sqlite.SQLITE_FUNCTION && strings.EqualFold(right, "current_timestamp") {

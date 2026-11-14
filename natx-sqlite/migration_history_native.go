@@ -76,13 +76,23 @@ func (b *sqliteConnectionBackend) migrationHistory(maximum int, budget statement
 	if !started.confirmed || !started.active {
 		return nil, ErrTransactionContinuity
 	}
+	report, err = b.readMigrationHistory(maximum, budget)
+	success = err == nil
+	return report, err
+}
+
+// readMigrationHistory 业务作用：在调用方已经固定的原迁移事务内核验完整SQLx布局与记录，不自行结束事务或授予写权限。
+// 参数说明：
+// - maximum：已验证的完整历史条数上限。
+// - budget：同一原生事务身份、固定期限与取消。
+// 返回：同一快照内的完整独立历史；失败无部分记录，不创建或更新历史。
+func (b *sqliteConnectionBackend) readMigrationHistory(maximum int, budget statementBudget) (*MigrationHistory, error) {
 	// schema、布局、类型核对和记录读取共用本快照，跨连接写入不能把不同查询拼成虚假的兼容历史。
 	objects, err := b.migrationHistoryQuery("SELECT type,name,tbl_name FROM main.sqlite_schema WHERE name = '_sqlx_migrations' COLLATE NOCASE OR tbl_name = '_sqlx_migrations' COLLATE NOCASE", 64, 64*1024, false, budget)
 	if err != nil {
 		return nil, err
 	}
 	if len(objects.Rows) == 0 {
-		success = true
 		return &MigrationHistory{Records: []MigrationRecord{}}, nil
 	}
 	tables := 0
@@ -179,7 +189,6 @@ func (b *sqliteConnectionBackend) migrationHistory(maximum int, budget statement
 		copy(record.Checksum[:], row[1].Blob)
 		records = append(records, record)
 	}
-	success = true
 	return &MigrationHistory{
 		Exists:  true,
 		Records: records,

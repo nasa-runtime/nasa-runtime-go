@@ -828,6 +828,9 @@ DefaultMapperSlowThresholdConfig提供1000毫秒基线，配置对象在构造�
 
 阈值只绑定原Catalog，名称相同的新目录不能借用旧策略。Milliseconds按原MapperMethod读取值，
 IsSlow直接比较原始time.Duration与毫秒阈值，达到阈值即命中，不截断为整数毫秒；负时长拒绝。
+`thresholds.Values(catalog)` 可在独立适配器启动时完整读取原目录槽顺序的阈值副本。
+它要求策略绑定的原目录身份，句柄副本合法，同名新目录及nil/零策略拒绝，空目录也执行同一身份核对。
+返回列表可以独立持有或修改，不改变原策略；显式无效策略不能通过空列表或默认值继续生效。
 NewMapperDatabaseObserverWithSlowThresholds和NewMapperStreamObserverWithSlowThresholds接受可选冻结
 集合，nil使用默认，非nil零值或目录不符拒绝，已经生效的观察域不受公开策略句柄重新赋值影响。
 

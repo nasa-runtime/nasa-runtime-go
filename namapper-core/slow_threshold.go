@@ -80,6 +80,17 @@ func (p *MapperSlowThresholds) Milliseconds(method MapperMethod) (uint64, error)
 	return p.state.values[method.index], nil
 }
 
+// Values 业务作用：为独立执行适配器完整冻结原目录阈值，避免只校验非空方法而遗漏空目录的身份约束。
+// 参数说明：
+// - catalog：必须是本策略原静态目录，句柄副本合法，同名新目录不接受。
+// 返回：按原目录槽顺序的独立毫秒列表，空目录合法；nil或零策略、目录身份或长度不符整体拒绝，不回退默认值。
+func (p *MapperSlowThresholds) Values(catalog *MapperMethodCatalog) ([]uint64, error) {
+	if p == nil || p.state == nil {
+		return nil, ErrMapperSlowPolicyInvalid
+	}
+	return mapperSlowValues(catalog, p)
+}
+
 // IsSlow 业务作用：以原始时长统一判定是否达到冻结阈值，不截断为整数毫秒。
 // 参数说明：
 // - method：原目录的方法身份。

@@ -299,9 +299,9 @@ func (s *queryState[T]) collect(ctx context.Context, result *sqlite.SQLResult, f
 	return values, nil
 }
 
-// Deadline 业务作用：在Source已经登记责任的边界首次固定原更早请求期限，后续调用不续期或再次进入宿主Deadline。
+// Deadline 业务作用：在Source已经登记责任的边界首次固定方法的原更早请求期限，后续调用不续期或再次进入宿主Deadline。
 // 参数说明: 无。
-// 返回：查询开始起算的固定总期限与原请求更早值，总是存在。
+// 返回：方法开始起算的固定总期限与原请求更早值，总是存在。
 func (c *queryContext) Deadline() (time.Time, bool) {
 	c.once.Do(func() {
 		c.deadline = c.maximum
@@ -312,7 +312,7 @@ func (c *queryContext) Deadline() (time.Time, bool) {
 	return c.deadline, true
 }
 
-// Err 业务作用：总期限覆盖取池、映射和Source终态日志，宿主错误只收敛为固定取消而不遍历材料。
+// Err 业务作用：方法总期限覆盖取池、SQL、结果和Source终态日志，宿主错误只收敛为固定取消而不遍历材料。
 // 参数说明: 无。
 // 返回：仍有效时nil，原取消或固定期限到期时对应标准错误。
 func (c *queryContext) Err() error {

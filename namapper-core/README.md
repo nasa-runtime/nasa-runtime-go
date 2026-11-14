@@ -111,7 +111,7 @@ MySQL 与 PostgreSQL 的冻结动态片段已经按各自引用规则解释，�
 RenderSQLite。当前 SQLite 渲染仅支持上述三种基础节点，没有 SQLite 动态 trim 片段、模板解析
 或类型映射。实际值须按同一顺序交给 `natx-sqlite` 的受检 Statement，不插值、不自动展开 BLOB。
 本入口不证明完整 SQL 语法、单语句、只读性、数据库权限或事务资格；这些仍由原生执行器裁决。
-固定来源、静态目录及受管映射可使用独立的 [namapper-sqlite](../namapper-sqlite/README.md) 只读查询入口。
+固定来源、静态目录、受管映射及事务内写命令可使用独立的 [namapper-sqlite](../namapper-sqlite/README.md)。
 
 ## 固定排序目录
 

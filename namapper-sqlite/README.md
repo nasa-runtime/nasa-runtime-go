@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读查询。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射和同步日志都在原受管执行域内完成。映射失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读查询与 mandatory 写命令。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射、影响量核对和同步日志都在原受管执行域内完成。映射、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -124,4 +124,53 @@ Timeout 从每次方法调用开始固定，取请求、来源和方法期限的
 
 组件借用 `nalog.For("namapper-sqlite")`，不初始化或关闭全局日志。来源/查询绑定与后续恢复为 INFO，普通成功和取消为 DEBUG，参数、未命中及期限为有界 WARN，执行、映射和异常为有界 ERROR；来源门禁和最终交付失败由原 natx-sqlite 执行域记录，Mapper 不在其责任归还后追加日志。固定门禁保留抑制数，不按请求参数建立日志状态。日志只使用原来源数字身份、静态方法槽、固定阶段及行数，不记录 SQL 或解码材料。
 
-当前提供静态只读集合及首行查询，不提供写命令、流消费、缓存、动态 trim/foreach、Mapper 宏、独立 Mapper 指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态只读集合、首行查询及下述事务内写命令，不提供流消费、缓存、动态 trim/foreach、Mapper 宏、独立 Mapper 指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+
+## 事务内写命令
+
+NewCommand 固定原 client、方法、基础 SQLNode、StatementOptions 及两个正影响量上限。目录必须声明 `Operation: "insert"`、`"update"` 或 `"delete"`，并使用 `TxMode: "mandatory"`；SQLTemplate 与 RenderSQLite 的输出完全一致，首个单词必须与操作名一致，大小写不敏感。不接受前导注释、WITH、EXPLAIN 或通用 DDL 声明。Options 从 DefaultStatementOptions 开始，并明确设置 Write=true；构造不 prepare，实际语法及写权限仍由原生引擎核定。
+
+在独立启动阶段，对包含 `Records.Rename` 的原目录使用以下声明。SQLTemplate 为 `UPDATE records SET name=? WHERE id=?`：
+
+```go
+options := sqlite.DefaultStatementOptions()
+options.Write = true
+prefix, err := core.SQLText("UPDATE records SET name=")
+if err != nil {
+    return err
+}
+middle, err := core.SQLText(" WHERE id=")
+if err != nil {
+    return err
+}
+rename, err := mapper.NewCommand(context.Background(), client, mapper.CommandConfig{
+    Method: "Records.Rename",
+    Nodes: []core.SQLNode{
+        prefix,
+        core.SQLBind(),
+        middle,
+        core.SQLBind(),
+    },
+    Options: options,
+    MaxAffectedRows: 1,
+    MaxTotalChanges: 8,
+})
+if err != nil {
+    return err
+}
+```
+
+业务随后显式进入 `source.Transaction(ctx, sqlite.TransactionDefault, action)`，在 action 收到的原 context 上调用 `rename.Run(txCtx, []sqlite.SQLValue{...})`。参数依次为 Text 名称和 Integer 主键。没有原同源活跃事务时固定拒绝，不创建 BEGIN、不等待独立池、不自动提交。旧来源或跨后端 context 同样拒绝。
+
+| 配置或结果 | 业务含义 |
+| --- | --- |
+| MaxAffectedRows | 正上限，限制本条 DML 直接影响量 |
+| MaxTotalChanges | 正上限，限制本条包含 trigger 和外键动作的累计变更 |
+| CommandResult.RowsAffected | 原生 DirectChanges，不包含 trigger、级联或 REPLACE 冲突删除 |
+| CommandResult.TotalChanges | 原生 Changes，包含 trigger 和外键动作 |
+
+两个上限分别裁决；例如 UPDATE 直接影响一行且 trigger 插入一行时结果为 1 和 2。通过 INSTEAD OF trigger 写视图时直接值可为零，累计门禁仍然有效。零命中合法，不把零解释为执行失败。超限发生在实际 SQL 之后，组件先撤销原事务提交资格再记录有界 WARN；必须等外层真实回滚，不能用返回错误推断写入从未发生。
+
+命令不交付 RETURNING 结果：只要原结果包含列元数据就拒绝，即使没有返回行。需要返回主键时使用另外明确设计的业务 SQL 流程，不推断连接历史 last_insert_rowid。成功仅表示本条执行与两个门禁通过，不是外层事务已提交或持久化的证明；回滚后已经保存的独立计数仍表示曾发生的执行。
+
+CommandError 提供固定摘要和 CommandFailureStage，显式错误链保留 ErrCommandFailed、参数、容量、期限及原来源原因。总 Timeout 覆盖原资格、SQL和同步日志，不续期、不自动重试。失败不交付部分 CommandResult；日志只使用静态方法槽与计数，容量/参数/期限 WARN、取消 DEBUG、执行/结果/异常 ERROR，后续成功恢复 INFO。来源门禁和最后交付仍由原 Source frame 记录。当前不提供命令后自动缓存失效或提交后回调。

@@ -62,7 +62,8 @@ type transactionState struct {
 }
 
 type transactionCall struct {
-	done chan struct{}
+	done       chan struct{}
+	connection bool
 }
 
 type transactionControl uint8
@@ -181,6 +182,10 @@ func refuseTransactionContext(ctx context.Context, cause error) error {
 func (t *transactionState) finishCall(call *transactionCall) {
 	t.scope.mu.Lock()
 	if _, exists := t.nested[call]; exists {
+		// 来源终态和同步诊断已经真实退出，只有本次原凭证才能解除整段连接独占。
+		if t.scope.connectionSlot == call {
+			t.scope.connectionSlot = nil
+		}
 		delete(t.nested, call)
 		close(call.done)
 	}

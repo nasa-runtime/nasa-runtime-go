@@ -161,6 +161,11 @@ func (s *DataSource) runStatement(ctx context.Context, statement *Statement, rep
 				completed = true
 				return nil, &ExecutionError{reason: err}
 			}
+			// 来源SQL包装与终态也属于连接范围，独占不能越过已接纳但尚未完成诊断的真实责任。
+			if err = transaction.beginConnectionCall(transactionCall, false); err != nil {
+				completed = true
+				return nil, &ExecutionError{reason: err}
+			}
 		} else {
 			completed = true
 			return nil, &ExecutionError{reason: marked.refuse(ErrBorrowScope)}

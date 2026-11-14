@@ -125,6 +125,30 @@ connection.Reject 再访问宿主错误或记录诊断；独立借用保留失�
 结束只取消本回调派生 context，不取消健康父事务。BorrowError 默认摘要保持不透明，环境分支的
 MayHaveWritten 是原事务内的聚合事实，不表示本回调独立提交或已经回滚。
 
+### 原事务连接独占范围
+
+`source.WithTransactionConnection(ctx, action)` 只接受已有原同源事务，在整个同步action及来源终态诊断中
+持有唯一连接槽，不独立取池、不创建BEGIN，也不提供提交或回滚权限。可在原JoinTransaction正文内使用。
+回调只通过收到的Connection.Run、CheckReadOnly及Reject使用原物理连接，并传播本次回调context。
+SQL还须保留本回调私有许可，父事务context不能替代；局部较早期限固定在许可中，删除期限不续期，
+调用方未提供Done通知时仍读取原许可的取消通知。
+
+已有普通WithExecution连接回调、尚未实际退出的Source.Run/CheckReadOnly包装或其它独占时，立即返回
+ErrBorrowBusy，不排队等待事务自己释放；拒绝先保留原Root失败，调用方忽略也不能提交先前写入。
+独占期间其它Source.Run、CheckReadOnly、WithExecution及重复独占同样拒绝，即使使用本回调context；
+业务须使用已交付的Connection执行多条SQL，不能再次借用来源或从Mapper取得另一连接范围。
+没有其它普通连接范围时，已有事务正文或JoinTransaction本身不妨碍取得槽。
+
+Connection每条SQL仍采用原单语句准入、编译、绑定、完整结果和实际finalize门禁；单个独占内并发SQL仍拒绝。
+回调须等待已开始的子工作及全部defer。退出先封闭本次Connection与context，再等待已受理的Run，
+逃逸工作保留ErrBorrowUnjoined并真实排干；来源终态日志结束之前仍持有槽和原事务等待凭证。
+取消或Close等待超时不能提前归还槽、原生责任或文件权威。正常退出不提交事务，也不取消健康父事务。
+
+旧Connection的Run/Reject及旧context的来源、资格或连接入口固定Closed，不能重入仍活跃的父事务，
+也不能撤销后来持有者。旧context仍保留SQL域标记，不能被其它后端当作独立请求；其跨后端拒绝只作用于
+原已封闭许可，不触碰后来使用者。活跃许可的跨后端冲突仍立即撤销原Root提交权。
+本入口复用固定有界Source/借用终态事件；不提供独立槽等待报告或指标，不把整段持有时间称为SQL执行时间。
+
 ## 环境事务
 
 `DataSource.Transaction(ctx, mode, action)` 使用同一来源和同一物理连接执行 BEGIN、同步正文及唯一最终 COMMIT 或 ROLLBACK。正文通过 `source.Run(scopeCtx, statement)` 执行受检单语句；必须传播回调收到的 context 或其派生 context。同源嵌套 `Transaction` 共享原物理事务，不发出新的 BEGIN、SAVEPOINT 或独立提交；内层成功只代表正文完成，最外层才裁决提交。

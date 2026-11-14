@@ -12,7 +12,7 @@ import (
 // - action：取得Connection.Run及只撤权Reject的业务回调，不能关闭、替换原生连接或隐式开启事务。
 // 返回：回调、全部SQL、最终身份及原预算均成立才nil；BorrowError保留原回调原因和实际可能写入事实，不自动重试或回滚。
 func (s *DataSource) WithConnection(ctx context.Context, action func(context.Context, *Connection) error) (err error) {
-	return s.withConnection(ctx, action, false, TransactionOptional)
+	return s.withConnection(ctx, action, false, TransactionOptional, false)
 }
 
 // WithExecution 业务作用：按传播声明在原独立池或同源环境事务内保留SQL、结果映射和同步观察，不隐式创建事务。
@@ -22,7 +22,7 @@ func (s *DataSource) WithConnection(ctx context.Context, action func(context.Con
 // - action：仅取得本回调有效的Connection.Run/Reject，必须等待已经开始的工作真实退出。
 // 返回：回调及最终资格完整成立才nil；失败保留原域，回调Connection封闭后不能影响父事务后续使用者。
 func (s *DataSource) WithExecution(ctx context.Context, requirement TransactionRequirement, action func(context.Context, *Connection) error) error {
-	return s.withConnection(ctx, action, true, requirement)
+	return s.withConnection(ctx, action, true, requirement, false)
 }
 
 // withConnection 业务作用：统一普通借用与事务适配回调的真实Source责任，环境分支只加入原事务且不封闭整个父域。
@@ -31,8 +31,9 @@ func (s *DataSource) WithExecution(ctx context.Context, requirement TransactionR
 // - action：同步SQL、映射及观察回调。
 // - allowTransaction：true允许按requirement加入原事务；false保持WithConnection独立借用合同。
 // - requirement：环境适配分支的固定传播声明，不授予创建新事务权。
+// - exclusive：仅原环境事务独占入口使用，覆盖整个回调及来源终态，不排队或接纳其它连接回调。
 // 返回：真实回调、已登记工作及终态日志完成后才归还Source；未知失败不伪造回池或提交。
-func (s *DataSource) withConnection(ctx context.Context, action func(context.Context, *Connection) error, allowTransaction bool, requirement TransactionRequirement) (err error) {
+func (s *DataSource) withConnection(ctx context.Context, action func(context.Context, *Connection) error, allowTransaction bool, requirement TransactionRequirement, exclusive bool) (err error) {
 	var original *dataSourceState
 	if s != nil {
 		original = s.state
@@ -184,6 +185,11 @@ func (s *DataSource) withConnection(ctx context.Context, action func(context.Con
 				fixed, completed = err, true
 				return err
 			}
+			// 连接回调先取得原范围资格，再进入宿主预算；独占窗口不能与另一个已经接纳的回调重叠。
+			if err = nested.beginConnectionCall(transactionCall, exclusive); err != nil {
+				fixed, completed = err, true
+				return err
+			}
 		} else if requirement == TransactionRequired {
 			fixed, completed = ErrTransactionRequired, true
 			return fixed
@@ -223,6 +229,10 @@ func (s *DataSource) withConnection(ctx context.Context, action func(context.Con
 		err = nested.runNested(joinedBudget, func(joined context.Context) (cause error) {
 			entered = true
 			permission := &connectionPermission{}
+			if exclusive {
+				permission.slot = transactionCall
+				joined = bindConnectionPermission(joined, permission, nested.scope)
+			}
 			returned := false
 			defer func() {
 				if refusal := permission.seal(nested.scope, !returned); refusal != nil {

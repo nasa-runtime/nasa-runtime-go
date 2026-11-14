@@ -1,12 +1,18 @@
 package natxsqlite
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
 type connectionPermission struct {
-	mu      sync.Mutex
-	sealed  bool
-	active  int
-	running sync.WaitGroup
+	mu       sync.Mutex
+	sealed   bool
+	active   int
+	running  sync.WaitGroup
+	slot     *transactionCall
+	deadline time.Time
+	done     <-chan struct{}
 }
 
 // begin 业务作用：在宿主context与原SQL门禁前登记本回调许可，封闭后的旧Connection不能借父事务仍活跃取得新SQL权力。

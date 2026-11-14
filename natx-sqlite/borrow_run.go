@@ -10,7 +10,7 @@ import (
 
 // Run 业务作用：在回调原借用内同步执行唯一SQL，禁止并发、旧句柄或其它context改变物理归属。
 // 参数说明：
-// - ctx：回调提供或其派生context，必须保留原借用标记且不能延长总期限。
+// - ctx：回调提供或其派生context，必须保留原借用标记且不能延长总期限；整段独占还须携带本回调许可，父事务context不能替代。
 // - statement：原冻结单语句计划，在任何宿主回调之前固定私有状态。
 // 返回：完整结果或固定ExecutionError；任一活跃域失败会撤销本域复用权，忽略错误不能恢复资格。
 func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQLResult, err error) {
@@ -115,7 +115,15 @@ func (c *Connection) runStatement(ctx context.Context, statement *Statement, rep
 		}
 		permissionHeld = true
 	}
-	operation, err = original.begin()
+	var slot *transactionCall
+	if permission != nil {
+		slot = permission.slot
+	}
+	if slot == nil {
+		operation, err = original.begin()
+	} else {
+		operation, err = original.beginWithSlot(slot)
+	}
 	if err != nil {
 		completed = true
 		return nil, &ExecutionError{reason: err}
@@ -125,6 +133,10 @@ func (c *Connection) runStatement(ctx context.Context, statement *Statement, rep
 		return nil, &ExecutionError{reason: original.refuse(ErrStatement)}
 	}
 	deadline := minTime(original.deadline, time.Now().Add(plan.options.Timeout))
+	if slot != nil {
+		// 独占的局部期限先于宿主Deadline固定，不能以父事务context或删除期限的派生context延长本次权限。
+		deadline = minTime(deadline, permission.deadline)
+	}
 	if parent, exists := ctx.Deadline(); exists && parent.Before(deadline) {
 		deadline = parent
 	}
@@ -134,11 +146,19 @@ func (c *Connection) runStatement(ctx context.Context, statement *Statement, rep
 		deadline: deadline,
 		source:   original.source,
 	}
+	if slot != nil && budget.done == nil {
+		budget.done = permission.done
+	}
 	budgetReady = true
 	// 另一后端的context不属于本物理借用，原域与当前借用都须先保留拒绝。
 	if cause := rejectForeignSQLContext(ctx); cause != nil {
 		completed = true
 		return nil, &ExecutionError{reason: original.refuse(cause)}
+	}
+	// 同一Root身份不能替代本回调许可，父context不得绕过较早局部预算取得独占Connection的SQL权。
+	if slot != nil && ctx.Value(connectionPermissionKey{}) != permission {
+		completed = true
+		return nil, &ExecutionError{reason: original.refuse(ErrBorrowScope)}
 	}
 	// SQL只允许在原私有域中执行；混入另一个活跃域必须同时撤权，不能让任一方误认为自身仍健康。
 	if marked := borrowFromContext(ctx); marked != original {

@@ -62,19 +62,20 @@ func (c *Connection) Reject() error {
 }
 
 type borrowState struct {
-	mu          sync.Mutex
-	source      *dataSourceState
-	child       *sourceConnection
-	deadline    time.Time
-	ctx         context.Context
-	stopped     chan struct{}
-	revoked     chan struct{}
-	watchDone   chan struct{}
-	sealed      bool
-	failure     error
-	operation   *borrowOperation
-	mayWrite    atomic.Bool
-	transaction *transactionState
+	mu             sync.Mutex
+	source         *dataSourceState
+	child          *sourceConnection
+	deadline       time.Time
+	ctx            context.Context
+	stopped        chan struct{}
+	revoked        chan struct{}
+	watchDone      chan struct{}
+	sealed         bool
+	failure        error
+	operation      *borrowOperation
+	connectionSlot *transactionCall
+	mayWrite       atomic.Bool
+	transaction    *transactionState
 }
 
 type borrowOperation struct {
@@ -175,6 +176,14 @@ func (s *borrowState) refuseLocked(reason error) error {
 // 参数说明: 无。
 // 返回：活跃健康且无其它SQL时登记独立操作；封闭或已有失败固定拒绝，不进入原生调用。
 func (s *borrowState) begin() (*borrowOperation, error) {
+	return s.beginWithSlot(nil)
+}
+
+// beginWithSlot 业务作用：在唯一SQL责任之外复验整段事务连接独占，未持原凭证者不能在空闲SQL间隙插入操作。
+// 参数说明：
+// - slot：原Connection捕获的独占凭证，普通SQL为nil，不能从宿主context取得或替换。
+// 返回：原域健康、槽归属及SQL互斥均成立时取得责任；旧凭证返回Closed，争用先保留原域失败，不进入原生调用。
+func (s *borrowState) beginWithSlot(slot *transactionCall) (*borrowOperation, error) {
 	s.mu.Lock()
 	// 封闭后的旧凭证不接触物理连接，避免后续使用者被历史句柄拒绝或停止路径影响。
 	if s.sealed {
@@ -183,6 +192,16 @@ func (s *borrowState) begin() (*borrowOperation, error) {
 	}
 	if s.failure != nil {
 		err := s.failure
+		s.mu.Unlock()
+		return nil, err
+	}
+	if slot != nil && s.connectionSlot != slot {
+		s.mu.Unlock()
+		return nil, ErrBorrowClosed
+	}
+	// 整段回调的持有权先于单条SQL互斥，不能因当前没有statement就从其它入口插入事务动作。
+	if s.connectionSlot != nil && s.connectionSlot != slot {
+		err := s.refuseLocked(ErrBorrowBusy)
 		s.mu.Unlock()
 		return nil, err
 	}

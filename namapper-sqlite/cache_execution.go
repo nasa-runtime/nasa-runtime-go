@@ -70,6 +70,7 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 	expected, err := s.generation.Snapshot()
 	// 事务视图、身份缺席、在途写入或永久保护都不能借共享值绕过原SQL视图，直接使用本次原权限。
 	if connection.TransactionBound() || s.namespace == "" || err != nil || !expected.Reusable || expected.ActiveWrites != 0 {
+		s.recordCacheEvent(core.MapperCacheEventBypass)
 		return direct()
 	}
 	*stage = StageStatement
@@ -85,6 +86,7 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 	}
 	// 资格期间跨越写窗口时不再复用刚才的隔离时刻，改由原连接执行完整查询。
 	if !cacheGenerationMatches(&s.generation, expected) {
+		s.recordCacheEvent(core.MapperCacheEventBypass)
 		return direct()
 	}
 	if call != nil {
@@ -94,11 +96,19 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 	var loaded []T
 	loadedOK := false
 	var missing error
+	cacheReturned := false
+	defer func() {
+		if !cacheReturned {
+			s.recordCacheEvent(core.MapperCacheEventLoadError)
+		}
+	}()
 	result, report, err := s.cache.GetOrLoadOptionalValidatedWithReport(ctx, s.namespace, field, s.ttl, func(_ context.Context, candidate []byte) (bool, error) {
 		facts, valid := readCachedResultFacts(candidate)
 		// 损坏编码交给明确解码阶段处理；已识别的旧代际、其它形状或首行缺失作为miss，不能继承不兼容结果。
 		return cacheGenerationMatches(&s.generation, expected) && (!valid || facts.shape == s.shape && facts.generation == expected.Generation && (s.shape == cacheCollection || facts.rows != 0)), nil
 	}, func(original context.Context) ([]byte, bool, error) {
+		s.recordCacheEvent(core.MapperCacheEventMiss)
+		s.recordCacheEvent(core.MapperCacheEventLoad)
 		var result *sqlite.SQLResult
 		var err error
 		loaded, result, err = load()
@@ -116,7 +126,7 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 			return nil, false, nil
 		}
 		*stage = StageCacheEncode
-		encoded, err := s.codec.Encode(original, loaded)
+		encoded, err := s.encode(original, loaded)
 		if err != nil {
 			return nil, false, err
 		}
@@ -129,11 +139,18 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 			columns:    uint32(len(result.Columns)),
 		}, encoded), true, nil
 	})
+	cacheReturned = true
 	if err != nil {
 		if missing != nil {
 			// 必需缺失已先撤销原权限，由此产生的预算取消不能覆盖先发生的业务未命中。
 			*stage = StageNotFound
 			return nil, missing
+		}
+		s.recordCacheEvent(core.MapperCacheEventLoadError)
+		if report.Stage == core.MapperCacheStageRead {
+			s.recordCacheEvent(core.MapperCacheEventGetError)
+		} else if report.Stage == core.MapperCacheStageWrite {
+			s.recordCacheEvent(core.MapperCacheEventPutError)
 		}
 		if loadedOK && report.LoaderCompleted && (report.Stage == core.MapperCacheStageLoader || report.Stage == core.MapperCacheStageWrite) {
 			reason := "encode"
@@ -159,16 +176,24 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 		return loaded, missing
 	}
 	if result.State == core.MapperCacheLoaded {
+		s.recordCacheEvent(core.MapperCacheEventPut)
 		s.recover(ctx)
 		return loaded, nil
 	}
+	if result.State == core.MapperCacheHitAfterWait {
+		s.recordCacheEvent(core.MapperCacheEventHitAfterWait)
+	} else {
+		s.recordCacheEvent(core.MapperCacheEventHit)
+	}
 	// 首读或许可后复读返回的候选在进入宿主codec前再次核对；失效只回源本次尚未执行的一次SQL。
 	if !cacheGenerationMatches(&s.generation, expected) {
+		s.recordCacheEvent(core.MapperCacheEventBypass)
 		return direct()
 	}
 	*stage = StageCacheDecode
 	facts, valid := readCachedResultFacts(result.Bytes)
 	if !valid || facts.shape != s.shape || facts.generation != expected.Generation {
+		s.recordCacheEvent(core.MapperCacheEventDecodeError)
 		if s.bypass(ctx, "decode") {
 			return direct()
 		}
@@ -177,10 +202,11 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 	options := s.query.state.options
 	// 先检查完整原生容量，再开放codec；不能用压缩编码或较少业务元素替代完整结果行数与字节预算。
 	if facts.rows > uint64(options.MaxRows) || facts.bytes > uint64(options.MaxBytes) || facts.columns != uint32(len(info.Columns)) {
+		s.recordCacheEvent(core.MapperCacheEventDecodeError)
 		*stage = StageCacheResult
 		return nil, sqlite.ErrStatementResult
 	}
-	values, rewrite, err := s.codec.Decode(ctx, result.Bytes[cacheResultHeaderBytes:])
+	values, rewrite, err := s.decode(ctx, result.Bytes[cacheResultHeaderBytes:])
 	if err != nil {
 		if s.bypass(ctx, "decode") {
 			return direct()
@@ -193,24 +219,27 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 	}
 	// 交付形状与完整原生行数分别核对，首行codec不能以一项编码缩小Native实际工作预算。
 	if uint64(len(values)) != count {
+		s.recordCacheEvent(core.MapperCacheEventDecodeError)
 		*stage = StageCacheResult
 		return nil, ErrCacheEntry
 	}
 	if !cacheGenerationMatches(&s.generation, expected) {
+		s.recordCacheEvent(core.MapperCacheEventBypass)
 		return direct()
 	}
 	if rewrite {
 		*stage = StageCacheRewrite
-		encoded, err := s.codec.Encode(ctx, values)
+		encoded, err := s.encode(ctx, values)
 		if err == nil && cacheGenerationMatches(&s.generation, expected) {
 			// 只有完整受检候选可回写，保留原代际；并发晚到写入仍由后续代际门禁隔离。
-			err = s.cache.Put(ctx, s.namespace, field, writeCachedResultFacts(facts, encoded), s.ttl)
+			err = s.put(ctx, field, writeCachedResultFacts(facts, encoded))
 		}
 		if err != nil && !s.bypass(ctx, "rewrite") {
 			return nil, err
 		}
 	}
 	if !cacheGenerationMatches(&s.generation, expected) {
+		s.recordCacheEvent(core.MapperCacheEventBypass)
 		return direct()
 	}
 	*delivery = cachedDelivery{
@@ -280,6 +309,7 @@ func (s *cachedQueryState[T]) bypass(ctx context.Context, reason string) bool {
 	if s.errors != core.MapperCacheErrorsBypass || ctx.Err() != nil {
 		return false
 	}
+	s.recordCacheEvent(core.MapperCacheEventBypass)
 	if event := s.degraded.Failure(); event.Emit {
 		mapperLogger.Warn("SQLite Mapper cache bypassed", "operation", "cache_bypassed", "reason", reason, "source_id", s.query.state.client.identity.OwnerID, "method_slot", s.query.state.slot, "suppressed", event.Suppressed)
 	}

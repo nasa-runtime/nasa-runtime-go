@@ -31,13 +31,14 @@ type Client struct {
 }
 
 type clientState struct {
-	source     sqlite.DataSource
-	identity   sqlite.DataSourceIdentity
-	catalog    core.MapperMethodCatalog
-	calls      *callState
-	native     *nativeState
-	nativeLogs *nativeSlowLogState
-	alerts     *core.MapperAlertPolicy
+	source      sqlite.DataSource
+	identity    sqlite.DataSourceIdentity
+	catalog     core.MapperMethodCatalog
+	calls       *callState
+	native      *nativeState
+	nativeLogs  *nativeSlowLogState
+	alerts      *core.MapperAlertPolicy
+	cacheEvents core.MapperCacheObserver
 }
 
 // NewClient 业务作用：冻结真实SQLite来源与静态方法目录，旧client不按名称回退到同名新owner或其它driver。
@@ -82,6 +83,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(false)
 		return nil, err
 	}
+	cacheEvents, err := core.NewMapperCacheObserver(&catalog)
+	if err != nil {
+		observePreparation(false)
+		return nil, err
+	}
 	thresholds := make([]uint64, len(methods))
 	var thresholdPolicy *core.MapperSlowThresholds
 	if config.NativeSlowThresholds == nil {
@@ -118,12 +124,13 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		return nil, err
 	}
 	client := &Client{state: &clientState{
-		source:     source,
-		identity:   identity,
-		catalog:    catalog,
-		native:     native,
-		nativeLogs: nativeLogs,
-		alerts:     alerts,
+		source:      source,
+		identity:    identity,
+		catalog:     catalog,
+		native:      native,
+		nativeLogs:  nativeLogs,
+		alerts:      alerts,
+		cacheEvents: *cacheEvents,
 		calls: &callState{
 			observer: observer,
 			reader:   *observer,

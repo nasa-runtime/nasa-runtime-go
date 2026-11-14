@@ -243,6 +243,9 @@ func (s *cachedQueryState[T]) arguments(args []sqlite.SQLValue) ([]sqlite.SQLVal
 	} else {
 		field, err = s.suffix.HashKey(s.query.state.sql, bound)
 	}
+	if err != nil {
+		s.recordCacheEvent(core.MapperCacheEventHashKeyError)
+	}
 	if s.shape == cacheFirst {
 		field = "first:" + field
 	} else if s.shape == cacheScalar {

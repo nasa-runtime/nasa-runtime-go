@@ -199,7 +199,7 @@ codec自身字节限额属于相应编码或解码失败。
 取消与异常不重试。全部后端、映射、codec及其defer由原Source等待，Close等待超时不代表它们已退出。
 阶段用StageCacheLoad/Encode/Decode/Rewrite/Result/Stale区分，默认错误格式化不展开材料；
 固定有界cache_bypassed WARN与cache_recovered INFO不记录SQL、字段、Namespace、payload或任意错误正文。
-组件不接管缓存后端关闭，不自动删除外部缓存，不提供流缓存、独立缓存操作指标或跨进程写入协调。
+组件不接管缓存后端关闭，不自动删除外部缓存，不提供流缓存或跨进程写入协调。
 
 ### 首行与标量缓存
 
@@ -217,6 +217,38 @@ Optional缺行是正常零值、false、nil；有行且值本身为零或nil仍�
 集合字段保持原SQL与参数派生形式；首行和标量分别增加固定`first:`与`scalar:`前缀，封套同步区分结果形状。
 同一SQL和业务Namespace不会在三种形状间互读不兼容结果。业务授权域和显式后缀仍须完整区分所有影响结果的参数，
 相同形状内的不同业务codec也须使用各自明确的业务域。
+
+### 缓存事件与独立指标
+
+`client.CacheEvents()` 返回原方法目录的独立只读Reader，`Snapshot()` 按原目录顺序交付十二类uint64事件与饱和事实。
+每方法内部自洽，跨方法不是同一时刻的原子视图；溢出饱和不回绕。读者只持原目录和计数，
+来源关闭、同名新owner或公开client重赋不改变历史，也不恢复SQL或缓存操作权限。
+
+| 事件 | 记录边界 |
+| --- | --- |
+| bypass | 事务、来源隔离条件或代际变化选择原SQL，以及显式缓存错误旁路决策；不代表后续SQL成功 |
+| hit、hit_after_wait | Core正常交付首读或等待后候选；后续解码、代际或Source最终门禁仍可能拒绝 |
+| miss、load | 实际进入本次Core同步loader，包含其后SQL、映射或编码失败；直接旁路SQL不计为该loader |
+| load_error | Core合并读取/加载入口返回失败或异常，按报告保留阶段；原业务必需未命中不算缓存失败 |
+| put | 合并入口确认Loaded或历史格式Put完整成功，不证明Source最终交付或事务提交 |
+| hash_key_error | 同源字段摘要或显式后缀生成失败；普通类型与数量拒绝不冒充摘要失败 |
+| get_error、put_error | 正常错误报告明确处于Read或Write，历史Put另记录其错误或异常；不推断后端未生效 |
+| decode_error、encode_error | 本地codec返回失败或异常；decode还包括封套、完整Native预算和交付形状拒绝 |
+
+事件可以共存。一次命中后显式解码旁路可以同时记hit/decode_error/bypass；SQL已完整但编码失败可同时记
+miss/load/encode_error/load_error。首行真实缺失记miss/load且不记put或load_error；事务默认旁路只记bypass。
+合并入口异常没有交付正常阶段报告时，只记已明确发生的本地阶段和load_error，不猜测后端阶段。
+这些是适配器决策与API完成事实，不能求和当作调用数、后端网络请求、实际SQL尝试或成功交付数。
+
+`client.CacheMetrics(core.MapperMetricsLimits{MaxSeries: ...})` 复用该原Reader，完整预留每方法十三条系列：
+`namapper_cache_events_total` 为十二事件counter，`namapper_cache_events_saturated` 为饱和gauge。
+固定标签只含method/driver/datasource/operation/event，不包含SQL、业务Namespace、字段、文件路径、payload或错误正文。
+没有缓存调用的普通方法保留零事件，空目录无样本；不足预算整体拒绝，不省略零值方法或事件。
+
+指标源提供Snapshot、WorstCaseSeries及有独立字节预算的Prometheus，取消或超限不交付部分正文。
+`Neutral(core.DefaultMapperMetricsBridgeConfig())` 显式绑定中立目录和固定域，再通过桥Snapshot及中立Prometheus导出；
+两种出口保留原uint64 counter。原逻辑三族与Native八族独立，不以缓存事件伪造它们的采样。
+宿主负责出口与采集时机，本组件不安装HTTP、全局指标目录或后台采集任务。
 
 ## 失败、日志与能力边界
 

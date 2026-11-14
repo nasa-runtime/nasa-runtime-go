@@ -125,8 +125,14 @@ func (s *DataSource) withConnection(ctx context.Context, action func(context.Con
 			}
 		}
 		if err != nil {
+			// fixed只来自原框架门禁与终态复验；任意正文err单独保留，不为观察展开其方法或原因链。
+			var cancellation error
+			if fixed == context.Canceled || fixed == context.DeadlineExceeded {
+				cancellation = fixed
+			}
 			err = &BorrowError{
 				cause:          err,
+				cancellation:   cancellation,
 				MayHaveWritten: mayWrite,
 			}
 		}
@@ -213,7 +219,9 @@ func (s *DataSource) withConnection(ctx context.Context, action func(context.Con
 		defer finish()
 		joinedBudget := budget
 		joinedBudget.ctx, joinedBudget.done = bound, bound.Done()
+		entered := false
 		err = nested.runNested(joinedBudget, func(joined context.Context) (cause error) {
+			entered = true
 			permission := &connectionPermission{}
 			returned := false
 			defer func() {
@@ -228,6 +236,10 @@ func (s *DataSource) withConnection(ctx context.Context, action func(context.Con
 			returned = true
 			return cause
 		})
+		// 只有原嵌套门禁尚未进入正文时，直接标准取消才是框架证据；正文原因不据此补推。
+		if !entered && (err == context.Canceled || err == context.DeadlineExceeded) {
+			fixed = err
+		}
 		completed = true
 		return err
 	}

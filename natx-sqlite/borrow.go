@@ -71,7 +71,18 @@ type borrowOperation struct {
 
 type BorrowError struct {
 	cause          error
+	cancellation   error
 	MayHaveWritten bool
+}
+
+// Cancellation 业务作用：读取原框架终态明确保留的标准取消事实，使适配器无需为观测遍历宿主回调错误链。
+// 参数说明: 无。
+// 返回：仅可能为context.Canceled、context.DeadlineExceeded或nil；nil表示没有明确框架证据，不证明请求未取消，也不推断业务错误原因。
+func (e *BorrowError) Cancellation() error {
+	if e == nil {
+		return nil
+	}
+	return e.cancellation
 }
 
 // Error 业务作用：默认错误展示不展开业务回调、SQL、绑定或文件材料。

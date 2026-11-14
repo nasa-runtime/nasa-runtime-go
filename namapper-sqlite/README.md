@@ -346,7 +346,7 @@ TryNotify只尝试 [nanotify-core](../nanotify-core/README.md) 的固定有界�
 `client.Alerts()`返回独立政策快照及是否配置，保留匹配、许可、抑制及各类入队结果；
 未配置时为nil/false，来源关闭后仍可读。队列消费、投递预算与关闭由宿主负责。
 
-当前提供静态与受信动态只读查询、首行与标量查询、显式参数化集合、首行与标量缓存、同步缓冲和真实只读游标消费、事务内写命令与 RETURNING、独立的原生窗口、逻辑及专用流统计、有界 Prometheus 与中立指标出口及可选原生窗口通知。静态节点须匹配原目录模板，NewDynamicQuery 固定受信 Build 并核对每次最终结构 SQL 与绑定。不提供条件模板字符串解析、SQL foreach DSL、异步拥有型行流、独立流指标、Mapper 宏或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态与受信动态只读查询、首行与标量查询、显式参数化集合、首行与标量缓存、同步缓冲和真实只读游标消费、事务内写命令与 RETURNING、独立的原生窗口、逻辑及专用流统计、有界 Prometheus 与中立指标出口及可选原生窗口通知。静态节点须匹配原目录模板，NewDynamicQuery 固定受信 Build 并核对每次最终结构 SQL 与绑定。不提供条件模板字符串解析、SQL foreach DSL、异步拥有型行流、Mapper 宏或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步只读游标消费
 
@@ -408,7 +408,14 @@ Lifetime 等于 Active 与 Consumer 之和，Consumer 仅包含用户消费函�
 core.MapperCallLatencyBounds。慢判定只使用 Active，阈值取构造时冻结的 NativeSlowThresholds 数值。
 原 NativeDuration 仍包含解码和消费占用，两个慢计数分别保留，不能互换。
 流 Open 为零不证明外层事务已提交，也不证明外层 Source 日志及文件关闭已经完成；真实关闭仍等待原 owner。
-当前独立流观察提供只读快照，逻辑与原生指标出口不补造流指标。
+`client.StreamMetrics(core.DefaultMapperMetricsLimits())` 绑定同一原流历史，返回
+core.MapperStreamMetricsSource，提供 Snapshot、Descriptors、WorstCaseSeries、Prometheus 和显式 Neutral 桥。
+每个stream方法十八个结构样本、完整176条序列；预算不足整份拒绝，普通query方法不贡献样本。
+八个指标族包含流终态、首行、生命周期、活跃、消费、在途及原部分行和慢计数，名称和标签沿用
+[Core流指标合同](../namapper-core/README.md#有界结构化指标源)。来源关闭后仍可读取历史，
+导出不取得连接、安装HTTP路由或创建采集任务。取消或字节预算不足不交付前缀；
+中立counter保留uint64，gauge超过2^53返回core.ErrMapperMetricPrecision，避免舍入。
+逻辑与原生指标出口各自保留原事实；同一原方法的重叠指标族由宿主选择一个出口，避免重复注册。
 
 ## 同步缓冲消费
 

@@ -85,13 +85,23 @@ func appendMapperMethodMetrics(samples []MapperMetricSample, method MapperMethod
 	if method.Operation != "stream" {
 		return samples
 	}
+	return appendMapperStreamMetrics(samples, streamBase, streams)
+}
+
+// appendMapperStreamMetrics 业务作用：共同投影原流终态、首行及实际活跃和消费时间，不重新计算已发布的流事实。
+// 参数说明：
+// - samples：本轮已核定容量的样本列表。
+// - streamBase：原方法、driver及datasource三个固定标签。
+// - streams：原独立流观察快照。
+// 返回：追加十六个流样本，生命周期与活跃时长保留各自固定分桶。
+func appendMapperStreamMetrics(samples []MapperMetricSample, streamBase []MapperMetricLabel, streams MapperStreamSnapshot) []MapperMetricSample {
 	for outcome := MapperStreamCompleted; outcome <= MapperStreamPanic; outcome++ {
 		samples = appendMapperMetric(samples, "namapper_streams_total", MapperMetricCounter, streamBase, streams.Completed[outcome-1], streams.Saturated, MapperMetricLabel{
 			Name:  "outcome",
 			Value: outcome.String(),
 		})
 	}
-	for i, status := range statuses {
+	for i, status := range [...]string{"success", "failure", "cancelled"} {
 		label := MapperMetricLabel{
 			Name:  "status",
 			Value: status,

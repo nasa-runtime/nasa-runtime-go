@@ -63,6 +63,23 @@ func (s *MapperCallMetricsSource) Prometheus(ctx context.Context, limits MapperP
 	return encodeMapperPrometheus(ctx, mapperCallMetricDescriptors(), samples, limits)
 }
 
+// Prometheus 业务作用：只编码原stream方法的完整流文本，不补入逻辑调用或数据库尝试族。
+// 参数说明：
+// - ctx：纯读取、转换及编码预算，不执行SQL或改变流状态。
+// - limits：完整文本的独立正字节上限，最多MaxMapperPrometheusBytes。
+// 返回：拥有型完整文本；无效、超限或取消不交付前缀，不安装路由或启动采集。
+func (s *MapperStreamMetricsSource) Prometheus(ctx context.Context, limits MapperPrometheusLimits) ([]byte, error) {
+	if ctx == nil || s == nil || s.state == nil || limits.MaxBytes < 1 || limits.MaxBytes > MaxMapperPrometheusBytes {
+		return nil, ErrMapperMetricsInvalid
+	}
+	state := s.state
+	samples, err := (&MapperStreamMetricsSource{state: state}).Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return encodeMapperPrometheus(ctx, mapperStreamMetricDescriptors(), samples, limits)
+}
+
 // encodeMapperPrometheus 业务作用：共用固定描述与完整样本的有界编码，不因观察域组合不同而改变转义、单位或累计桶合同。
 // 参数说明：
 // - ctx：原纯采集预算，不在编码中续期。

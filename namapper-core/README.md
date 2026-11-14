@@ -1032,6 +1032,20 @@ MapperCallMetricsSource.Prometheus 使用下述相同字节预算、类型、秒
 流或未登记调用的替代计数，不取得SQL权限、不安装HTTP路由或后台采集。需要中立采集时可用其 Neutral(config)。
 需要完整三域指标时使用下述 MapperMetricsSource。
 
+仅需独立流观察时，NewMapperStreamMetricsSource 接收 MapperStreamMetricsConfig 中原 Catalog、
+Streams 和 Limits，不要求逻辑调用或数据库观察。它只选择 Operation=stream 的原方法，输出
+namapper_streams_total、namapper_stream_time_to_first_row_seconds、namapper_stream_lifetime_seconds、
+namapper_stream_open、namapper_stream_active_duration_seconds、namapper_stream_consumer_duration_seconds，
+以及同一流事实的 namapper_rows_total(kind=returned) 和 namapper_slow_operations_total。
+行数保留真实终态前已经进入消费者的部分行，慢计数使用排除消费者的 Active。
+
+每个stream方法十八个结构样本，完整展开为176条序列；MaxSeries在交付前核对全部stream方法，
+普通query或写方法不产生零占位。Snapshot、Descriptors、WorstCaseSeries、Prometheus 和 Neutral
+均保持原观察身份，不取得SQL权限或创建采集任务。取消、字节或标签预算不足整份拒绝，
+不交付前缀。没有stream方法时样本及中立目录为空；直接文本保留八族HELP/TYPE说明。
+流专属六族标签为method、driver、datasource及固定outcome/status；行数和慢计数保留operation=stream，
+行数另有kind=returned。时长、固定分桶、饱和及整数精度沿用共同指标合同。
+
 NewMapperMetricsSource接收同一原Catalog的Calls、Database、Streams与MapperMetricsLimits。
 它先核对原目录身份和整份序列预算，再冻结三个观察域；同名新目录、空观察对象和不足预算整体拒绝，
 不按名称拼接计数。MaxSeries必须为1至1000000，DefaultMapperMetricsLimits为100000。
@@ -1092,6 +1106,7 @@ if err != nil {
 MapperMetricsSource.Neutral(config)把原观察源显式接入[nametrics-core](../nametrics-core/README.md)。
 MapperCallMetricsSource.Neutral(config)只绑定原逻辑调用三族，沿用相同固定标签域、精度与完整预算；
 没有方法时交付空目录，不额外注册数据库、行数、慢执行、缓存或流族。
+MapperStreamMetricsSource.Neutral(config)只绑定原stream方法的八族合同，没有stream方法时交付空目录。
 DefaultMapperMetricsBridgeConfig分别使用中立目录预算和每族固定域预算，默认目录最多100000条序列、
 每族最多100000个标签组合与1MiB标签值。原Mapper源最多允许1000000序列，
 较小的中立预算不足时整体返回容量错误，不遗漏方法或状态；可在中立硬上限内显式调整各项配置。
@@ -1101,7 +1116,7 @@ DefaultMapperMetricsBridgeConfig分别使用中立目录预算和每族固定域
 没有stream方法时不注册流专属族，空方法目录得到空中立目录。
 Catalog返回原中立目录的独立公开句柄，外部改动句柄或描述值不改变桥的绑定。
 
-每个桥恰好绑定完整执行、独立缓存或纯逻辑三种原域中的一种，拒绝无源或混合身份。
+每个桥恰好绑定完整执行、独立缓存、纯逻辑或独立流四种原域中的一种，拒绝无源或混合身份。
 MapperMetricsBridge.Snapshot(ctx, limits)读取该原源已经提供的观察事实，
 再通过原中立目录的固定域和累计标签字节审计，失败或取消不交付半份样本。
 Counter保持完整uint64，直方图保留原秒单位、非累计桶与饱和事实。

@@ -113,6 +113,22 @@ func (r *StreamReader) Snapshot() (StreamStatistics, error) {
 	}, nil
 }
 
+// StreamMetrics 业务作用：绑定原client独立流历史的有界指标出口，不以原生或逻辑观察推导流事实。
+// 参数说明：
+// - limits：原目录全部stream方法的完整展开序列预算。
+// 返回：只读结构源及显式Prometheus/中立桥入口，无效client或预算不符拒绝，不保留Source或安装路由。
+func (c *Client) StreamMetrics(limits core.MapperMetricsLimits) (*core.MapperStreamMetricsSource, error) {
+	if c == nil || c.state == nil || c.state.streams == nil {
+		return nil, ErrInvalid
+	}
+	state := c.state
+	return core.NewMapperStreamMetricsSource(core.MapperStreamMetricsConfig{
+		Catalog: &state.catalog,
+		Streams: &state.streams.reader,
+		Limits:  limits,
+	})
+}
+
 // String 业务作用：默认读者展示不展开流目录、模板或观察历史。
 // 参数说明: 无。
 // 返回：固定类型摘要。

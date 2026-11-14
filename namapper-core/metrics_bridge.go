@@ -19,10 +19,11 @@ type MapperMetricsBridge struct {
 }
 
 type mapperMetricsBridgeState struct {
-	source      *mapperMetricsSourceState
-	cacheSource *mapperCacheMetricsSourceState
-	callSource  *mapperCallMetricsSourceState
-	catalog     *metrics.Catalog
+	source       *mapperMetricsSourceState
+	cacheSource  *mapperCacheMetricsSourceState
+	callSource   *mapperCallMetricsSourceState
+	streamSource *mapperStreamMetricsSourceState
+	catalog      *metrics.Catalog
 }
 
 // DefaultMapperMetricsBridgeConfig 业务作用：为显式接入中立目录设置有限的序列与固定标签域预算。
@@ -129,7 +130,7 @@ func (b *MapperMetricsBridge) Snapshot(ctx context.Context, limits metrics.Snaps
 		return nil, metrics.ErrInvalid
 	}
 	state := b.state
-	// 同一桥只允许一个原观察域，不能混合逻辑、完整执行与缓存身份来拼装未经共同授权的快照。
+	// 同一桥只允许一个原观察域，不能混合逻辑、完整执行、流与缓存身份来拼装未经共同授权的快照。
 	domains := 0
 	if state.source != nil {
 		domains++
@@ -138,6 +139,9 @@ func (b *MapperMetricsBridge) Snapshot(ctx context.Context, limits metrics.Snaps
 		domains++
 	}
 	if state.callSource != nil {
+		domains++
+	}
+	if state.streamSource != nil {
 		domains++
 	}
 	if domains != 1 {
@@ -149,6 +153,8 @@ func (b *MapperMetricsBridge) Snapshot(ctx context.Context, limits metrics.Snaps
 		samples, err = (&MapperCacheMetricsSource{state: state.cacheSource}).Snapshot(ctx)
 	} else if state.callSource != nil {
 		samples, err = (&MapperCallMetricsSource{state: state.callSource}).Snapshot(ctx)
+	} else if state.streamSource != nil {
+		samples, err = (&MapperStreamMetricsSource{state: state.streamSource}).Snapshot(ctx)
 	} else {
 		samples, err = (&MapperMetricsSource{state: state.source}).Snapshot(ctx)
 	}

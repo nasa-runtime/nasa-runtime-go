@@ -11,6 +11,7 @@ The documentation and component organization follow the Rust project, while APIs
 An already prepared SQLite owner can be explicitly transferred to an [napp source component](napp/README.md#sqlite来源生命周期), with same-source migration before dependent components and typed Mapper binding in the original Prepare scope. Shutdown waits for resources, callbacks, logs and the actual file lifetime.
 NewSQLiteSourceFactoryComponent and its Batch resource counterpart can instead freeze explicit file options and open synchronously in Prepare, with application cleanup responsibility even when initialization fails before returning an owner.
 BindSQLiteConnectionPoolMetrics binds the original pool's four gauges to a readonly Reader in Prepare, ready for explicit integration with managed metric endpoints.
+SQLiteSourcePlan freezes resolved source declarations and creates Component or BatchResource descriptions after validating all trusted migration bindings; files still open individually in Prepare.
 Hosts that need to observe full cleanup after failed or abnormal initialization can retain a [DataSourcePreparation](natx-sqlite/README.md#可观察的来源准备) before synchronously opening the source.
 
 | Start here | English | 中文 |

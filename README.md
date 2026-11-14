@@ -11,6 +11,7 @@ Go 与 Rust 项目按相同的业务概念组织文档和组件，实际能力�
 SQLite已准备owner可显式移交[napp来源组件](napp/README.md#sqlite来源生命周期)，在开放依赖前执行同源迁移，并在原Prepare中绑定强类型Mapper。原资源、回调、日志和文件实际排干后才确认关闭。
 也可使用NewSQLiteSourceFactoryComponent或对应Batch资源声明固定文件选项，在Prepare同步打开；未交付owner的初始化异常同样由原应用保留实际收尾责任。
 原池四项指标可通过BindSQLiteConnectionPoolMetrics在原Prepare中绑定为只读Reader，再显式接入受管指标出口。
+SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移代码后生成Component或BatchResource；文件仍在Prepare中逐源打开。
 宿主需要观察初始化失败或异常的完整收尾时，可先建立[DataSourcePreparation](natx-sqlite/README.md#可观察的来源准备)，再同步打开同一来源。
 
 | 从哪里开始 | 中文 | English |

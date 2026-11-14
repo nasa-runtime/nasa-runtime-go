@@ -588,6 +588,40 @@ Fields只交付原版本和完整独立Sources值；修改投影不会更改计�
 宿主须先完整绑定受信代码迁移计划，再显式创建来源组件；多个来源仍没有共同DDL事务。
 读取、逐节点复制及最终诊断共享首次固定期限，宿主改写公开句柄或延长Deadline不改变原计划。
 
+### 从计划装配SQLite组件
+
+`plan.Components(ctx, bindings)` 将完整配置计划装配成按来源名称排序的Component切片；
+`plan.BatchResources(ctx, bindings)` 生成使用同一协议的BatchResource切片。
+bindings为SQLiteMigrationBinding，每项以SourceName明确指定配置中的来源，Plan为已经冻结的
+namigrate-sqlite.MigrationPlan。代码计划本身没有固有来源名，目标只能来自这份明确登记。
+
+全部登记在任一工厂描述创建之前核对：名称必须属于原配置，最多64项，不重复，不接受nil或零值计划。
+合法空计划仍是明确登记。显式配置migrations且mode不是disabled时，缺少登记返回ErrSQLiteMigrationBinding。
+未声明migrations且没有登记时不运行门禁；有登记时使用缺省validate策略。
+disabled可以没有登记；提供登记时仍验证完整代码计划，再由同源门禁记录停用报告而不执行脚本。
+
+```go
+components, err := plan.Components(ctx, []napp.SQLiteMigrationBinding{
+    {SourceName: "local", Plan: businessMigrations},
+})
+if err != nil {
+    return err
+}
+app, err := napp.New(components...)
+if err != nil {
+    return err
+}
+```
+
+装配只创建纯内存描述，不打开文件、运行迁移或自动安装组件。宿主显式把返回值交给Application或Batch；
+业务消费者须直接依赖对应来源，并在原Prepare中使用资源或绑定Mapper、指标。
+每次装配取得独立单次描述；同一描述不能被多个应用共享。计划可再次装配，实际文件权威仍在Prepare时核验，
+不能凭配置相同、名称相同或装配成功同时占用同一文件。全部代码句柄在宿主context及日志之前冻结，
+交付诊断退出后再核对首次固定期限；失败不交付任何前缀。
+
+全部来源独立执行各自迁移，后续来源失败会阻止业务开放并关闭本应用已取得的来源，
+但不会撤销其它来源已经提交的DDL。装配不创建全局registry、健康探针、重载任务或跨来源事务。
+
 ### Prepare时打开SQLite来源
 
 `NewSQLiteSourceFactoryComponent(SQLiteSourceFactoryOptions)` 声明固定文件来源，在应用Prepare中同步打开；

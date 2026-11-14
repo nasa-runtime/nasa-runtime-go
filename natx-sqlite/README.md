@@ -110,6 +110,27 @@ err = source.Transaction(requestContext, natxsqlite.TransactionImmediate, func(s
 
 事务中的业务 SQL 继续拒绝任意 BEGIN/COMMIT/ROLLBACK/SAVEPOINT，只有框架固定控制命令取得对应原生授权。`WithConnection` 是独立普通借用，在环境事务内拒绝；当前没有事务连接槽公共回调、提交后通知、持久 Outbox 或跨库原子性。本包事务也参与共享后端 context 门禁，natx 的独立控制或 SQL 入口不能脱离原事务取池或写入。
 
+## 原来源事务资格检查
+
+`source.CheckTransactionScope(ctx, requirement)` 为 Mapper 等显式适配器核对当前来源和事务传播资格，
+不取池、不执行 SQL、不创建隐式事务。TransactionOptional 允许独立调用或加入原同源环境事务，
+TransactionRequired 必须已有原同源环境事务，TransactionForbidden 拒绝环境事务；未知声明拒绝。
+返回 bool 表示这次检查成功时是否处于原同源事务，错误时固定为 false。
+
+普通 WithConnection context、其它来源、其它后端、已经封闭的旧域均不能冒充可加入的环境事务。
+来源按原实例身份核对，同名新 owner 不能替代；传播拒绝先保留活跃原域失败，忽略错误不能恢复
+提交资格。Forbidden 在原事务内先于取消裁决，返回 ErrTransactionForbidden 并保留 rollback-only；
+缺少事务返回 ErrTransactionRequired，未知声明为 ErrTransactionRequirement，其它拒绝沿原固定类别。
+
+检查在宿主 context 回调前登记来源调用；识别原事务后，在 Deadline、Done、Err 等宿主方法之前
+登记原提交等待凭证，保留到检查、文件权威复验和同步日志实际退出。超期、停止或日志异常不会
+提前解除这些责任；根回调未等待检查退出就结束时，原事务不能越过本次调用直接提交。旧已封闭域
+的拒绝不停止后来复用物理连接的使用者。
+
+结果仅是本次控制观察，不是可缓存的后续执行许可证、健康证明或物理连接槽。适配器实际执行
+仍须通过 Run 或原受管连接复验上下文，并将映射、宿主回调及日志放在其真实责任内；不能仅凭
+先前返回 true 就直接使用裸连接。本入口本身不提供 Mapper client、自动事务或缓存授权。
+
 ## 磁盘与 WAL 压力
 
 `DataSourceOptions.MinFreeBytes` 默认 64 MiB，`MaxWALBytes` 默认 256 MiB。前者可为零，后者至少 4096 字节，配置在文件打开前整体验证并按值固定。可用空间小于 MinFreeBytes 或 WAL 字节数大于等于 MaxWALBytes 时，来源返回 `ErrStoragePressure` 拒绝实际写入；低空间优先于 WAL 压力分类。阈值是写入前的准入条件，不是磁盘预留，也不是单次写入量上限：已经开始的写入可能越过阈值，SQLite 仍可能遇到 FULL 或 IO 错误。

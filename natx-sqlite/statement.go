@@ -62,6 +62,7 @@ type statementState struct {
 	values        []SQLValue
 	options       StatementOptions
 	readonlyCheck bool
+	stream        *streamPlan
 }
 
 type SQLResult struct {

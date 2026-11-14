@@ -98,7 +98,7 @@ func (s *DataSource) runStatement(ctx context.Context, statement *Statement, rep
 			if checking {
 				fileLogger.Info("SQLite datasource readonly checked", "operation", completionOperation, "source_id", sourceID, "columns", len(result.Columns))
 			} else {
-				fileLogger.Info("SQLite datasource SQL completed", "operation", completionOperation, "source_id", sourceID, "rows", len(result.Rows), "read_only", result.ReadOnly)
+				fileLogger.Info("SQLite datasource SQL completed", "operation", completionOperation, "source_id", sourceID, "rows", plan.stream.resultRows(result), "read_only", result.ReadOnly)
 			}
 			if decision := fault.Recovery(); decision.Emit {
 				fileLogger.Info(recoveryMessage, "operation", recoveryOperation, "source_id", sourceID, "suppressed", decision.Suppressed)

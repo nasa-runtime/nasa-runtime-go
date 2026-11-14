@@ -23,7 +23,7 @@ func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQL
 // - statement：原冻结计划。
 // - report：可选本次独占报告位置，入口清零，原生事实不随外层晚失败丢失。
 // - observer：已冻结的可选原生观察状态，不影响本借用资格。
-// 返回：与Run相同的完整结果及固定错误；报告只在原执行及同步收尾实际退出后发布。
+// 返回：完整缓冲或游标成功统计及原错误；报告只在原执行及同步收尾实际退出后发布，流可能已交付的行不被错误撤回。
 func (c *Connection) runStatement(ctx context.Context, statement *Statement, report *StatementReport, observer *statementObserverState) (result *SQLResult, err error) {
 	var nativeReport StatementReport
 	var output *StatementReport
@@ -43,6 +43,16 @@ func (c *Connection) runStatement(ctx context.Context, statement *Statement, rep
 	}
 	if statement != nil {
 		plan = statement.state
+	}
+	if plan != nil && plan.stream != nil {
+		// 原借用及许可在任何宿主方法前固定，原生流终态诊断前只能撤销本次范围，不能读取可重赋的公开句柄。
+		frozen, stream := *plan, *plan.stream
+		stream.guard = &Connection{
+			state:      original,
+			permission: permission,
+		}
+		frozen.stream = &stream
+		plan = &frozen
 	}
 	checking := plan != nil && plan.readonlyCheck
 	fault := &borrowFaults[0]
@@ -85,7 +95,7 @@ func (c *Connection) runStatement(ctx context.Context, statement *Statement, rep
 			if checking {
 				fileLogger.Info("SQLite borrowed readonly checked", "operation", completionOperation, "source_id", sourceID, "columns", len(result.Columns))
 			} else {
-				fileLogger.Info("SQLite borrowed SQL completed", "operation", completionOperation, "source_id", sourceID, "rows", len(result.Rows))
+				fileLogger.Info("SQLite borrowed SQL completed", "operation", completionOperation, "source_id", sourceID, "rows", plan.stream.resultRows(result))
 			}
 			if decision := fault.Recovery(); decision.Emit {
 				fileLogger.Info(recoveryMessage, "operation", recoveryOperation, "source_id", sourceID, "suppressed", decision.Suppressed)

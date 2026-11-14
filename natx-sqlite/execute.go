@@ -17,9 +17,9 @@ var statementFaults [2]nalog.EventGate
 type statementBackend interface {
 	// execute 业务作用：在独占原生窗口内消费或只读检查单条SQL，并在返回前收口全部原生对象。
 	// 参数说明：
-	// - plan：已冻结语句、完整绑定及禁止step的只读检查标志。
+	// - plan：已冻结语句、完整绑定及只读检查或同步逐行消费合同。
 	// - budget：原固定执行期限、停止及取消通知。
-	// 返回：完整结果、可能已写入事实及固定错误；失败不交付部分行。
+	// 返回：完整缓冲或游标成功统计、可能已写入事实及原错误；失败无成功结果，游标此前可能已经逐行交付。
 	execute(plan *statementState, budget statementBudget) (*SQLResult, bool, error)
 }
 
@@ -54,7 +54,7 @@ func (o *ConnectionOwner) Run(ctx context.Context, statement *Statement) (result
 // - transaction：原物理事务身份，nil要求自动提交状态，业务不能自行构造。
 // - report：可选本次独占报告位置，仅在真实退出时交付固定原生事实，不参与任何准入裁决。
 // - observer：可选已捕获的固定观察状态，不接收宿主实现。
-// 返回：与Run相同的完整结果和固定错误；标志仅在真实非只读step之前置位，不在失败或关闭时回滚。
+// 返回：完整缓冲或游标成功统计及原错误；标志仅在真实非只读step之前置位，不在失败或关闭时回滚。
 func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement, effects *atomic.Bool, transaction *transactionState, report *StatementReport, observer *statementObserverState) (result *SQLResult, err error) {
 	var evidence *statementEvidence
 	if report != nil || observer != nil {
@@ -75,6 +75,9 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 	if statement != nil {
 		plan = statement.state
 	}
+	if evidence != nil && plan != nil {
+		evidence.stream = plan.stream
+	}
 	checking := plan != nil && plan.readonlyCheck
 	faults := &statementFaults
 	rejectOperation, completionOperation, recoveryOperation, lateOperation := "statement_run", "statement_completed", "statement_recovered", "statement_late_rejected"
@@ -90,6 +93,10 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 	var id uint64
 	var writeStarted atomic.Bool
 	defer func() {
+		if plan != nil && plan.stream != nil && (err != nil || !completed) {
+			// 消费者、累计预算或原生失败已经成立，先封闭原业务资格再进入任何终态或观察日志。
+			plan.stream.refuse()
+		}
 		if active {
 			defer original.finishOperation()
 			if !completed {
@@ -123,7 +130,7 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 			if checking {
 				fileLogger.Info("SQLite statement readonly checked", "operation", completionOperation, "connection_id", connectionID, "statement_id", id, "columns", len(result.Columns))
 			} else {
-				fileLogger.Info("SQLite statement completed", "operation", completionOperation, "connection_id", connectionID, "statement_id", id, "rows", len(result.Rows), "read_only", result.ReadOnly)
+				fileLogger.Info("SQLite statement completed", "operation", completionOperation, "connection_id", connectionID, "statement_id", id, "rows", plan.stream.resultRows(result), "read_only", result.ReadOnly)
 			}
 			for index := range faults {
 				if decision := faults[index].Recovery(); decision.Emit {
@@ -145,6 +152,10 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 				late = budget.check()
 			}
 			if late != nil {
+				if plan.stream != nil {
+					// 原生成功后的迟到取消同样不能在拒绝日志阻塞期间保留父事务提交资格。
+					plan.stream.refuse()
+				}
 				if mayWrite || late == ErrFileIdentity {
 					original.stop()
 				}
@@ -237,11 +248,11 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 	return result, nil
 }
 
-// runCandidate 业务作用：以同一固定预算取得唯一原生窗口，完整执行后复验原取消与停止状态。
+// runCandidate 业务作用：以同一固定预算取得唯一原生窗口，完整执行及同步流消费后复验原取消与停止状态。
 // 参数说明：
 // - plan：原冻结计划。
 // - budget：原执行总预算与通知。
-// 返回：完整结果与可能写入事实；等待取消不启动SQL，迟到结果不交付，真实执行始终同步收口。
+// 返回：完整缓冲或游标成功统计与可能写入事实；等待取消不启动SQL，迟到成功统计不交付，真实执行始终同步收口。
 func (s *connectionState) runCandidate(plan *statementState, budget statementBudget) (*SQLResult, bool, error) {
 	timer := time.NewTimer(max(0, time.Until(budget.deadline)))
 	defer timer.Stop()
@@ -267,7 +278,7 @@ func (s *connectionState) runCandidate(plan *statementState, budget statementBud
 	if !ok {
 		return nil, false, ErrConnectionUnsupported
 	}
-	// 原生窗口在其全部defer之后结束，后续宿主context、身份复验和日志仍由原活动责任独立覆盖。
+	// 原生窗口覆盖同步流消费者及其defer，后置context、身份复验和终态日志仍由原活动责任独立覆盖。
 	result, mayWrite, err := executeStatementBackend(backend, plan, budget)
 	if err != nil {
 		return nil, mayWrite, err

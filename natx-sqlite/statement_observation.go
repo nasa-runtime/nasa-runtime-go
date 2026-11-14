@@ -205,8 +205,9 @@ func (s *statementObserverState) begin() bool {
 // - outcome：本包固定原生终态。
 // - elapsed：同一原生窗口的完整非负纳秒。
 // - result：仅原生完整成功时可计入的独立完整结果。
+// - rows：完整成功时按原缓冲或本次私有流计划取得的真实累计行数，不以空流缓冲冒充零行。
 // 返回：累计保持饱和，非成功不登记部分行或影响量，单次快照中的计数和分布共同发布。
-func (s *statementObserverState) finish(outcome StatementOutcome, elapsed uint64, result *SQLResult) {
+func (s *statementObserverState) finish(outcome StatementOutcome, elapsed uint64, result *SQLResult, rows uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	stats := &s.statistics
@@ -219,7 +220,7 @@ func (s *statementObserverState) finish(outcome StatementOutcome, elapsed uint64
 	if outcome == StatementOK {
 		status = 0
 		if result != nil {
-			stats.Saturated = statementObservationAdd(&stats.Rows, uint64(len(result.Rows))) || stats.Saturated
+			stats.Saturated = statementObservationAdd(&stats.Rows, rows) || stats.Saturated
 			stats.Saturated = statementObservationAdd(&stats.DirectChanges, uint64(result.DirectChanges)) || stats.Saturated
 			stats.Saturated = statementObservationAdd(&stats.TotalChanges, uint64(result.Changes)) || stats.Saturated
 		}

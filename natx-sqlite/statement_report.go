@@ -20,6 +20,7 @@ type statementEvidence struct {
 	report   StatementReport
 	observer *statementObserverState
 	observed bool
+	stream   *streamPlan
 }
 
 // RunIntoReport 业务作用：在原连接执行责任实际退出时交付本条SQL的原生入场事实，不靠错误链推断是否尝试。
@@ -86,7 +87,7 @@ func (e *statementEvidence) finish(returned bool, outcome StatementOutcome, resu
 		e.report.NativeDuration = max(0, time.Since(e.started))
 		e.report.Outcome = outcome
 		if e.observed {
-			e.observer.finish(outcome, uint64(e.report.NativeDuration), result)
+			e.observer.finish(outcome, uint64(e.report.NativeDuration), result, e.stream.resultRows(result))
 		}
 	}
 }

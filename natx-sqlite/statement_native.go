@@ -3,6 +3,7 @@
 package natxsqlite
 
 import (
+	"context"
 	"math"
 	"unicode/utf8"
 	"unsafe"
@@ -11,11 +12,11 @@ import (
 	sqlite "modernc.org/sqlite/lib"
 )
 
-// execute 业务作用：在唯一真实原生窗口中编译、绑定并按原计划完整消费或仅核对只读资格，所有对象收口前不归还活动责任。
+// execute 业务作用：在唯一真实原生窗口中编译、绑定并按原计划完整缓冲、同步逐行交付或仅核对只读资格，所有对象收口前不归还活动责任。
 // 参数说明：
-// - plan：原冻结SQL、绑定及读写/结果预算，只读检查计划禁止进入step。
+// - plan：原冻结SQL、绑定及读写/结果预算，可选同步流消费者；只读检查计划禁止进入step。
 // - budget：原固定执行预算，原生回调只读取其纯框架状态。
-// 返回：独立完整结果及其原预算逻辑字节，或只读列元数据；直接及累计影响量不是提交事实，检查不执行step，失败无部分结果，取消等待实际finalize退出。
+// 返回：完整缓冲或游标累计逻辑字节与行数，或只读列元数据；逐行交付可能先于最终失败，检查不执行step，失败无成功统计，取消等待实际finalize退出。
 func (b *sqliteConnectionBackend) execute(plan *statementState, budget statementBudget) (result *SQLResult, mayWrite bool, err error) {
 	if b.transaction != budget.transaction || (sqlite.Xsqlite3_get_autocommit(b.tls, b.connection) != 0) != (budget.transaction == nil) {
 		budget.connection.stop()
@@ -38,7 +39,7 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 	}
 	var statement uintptr
 	defer func() {
-		// 必须先收口真实statement，再撤销回调权限与状态；任何日志或宿主context都在该边界之外执行。
+		// 流消费者及其defer已经退出后，先收口真实statement再撤销原生回调权限；外层终态日志仍不得越过该责任。
 		if statement != 0 {
 			if code := sqlite.Xsqlite3_finalize(b.tls, statement); code != sqlite.SQLITE_OK && err == nil {
 				result, err = nil, nativeStatementFailure(code, budget)
@@ -134,8 +135,18 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 	if plan.readonlyCheck {
 		return result, false, nil
 	}
+	var streamContext context.Context
+	if plan.stream != nil {
+		if !readonly || plan.options.Write {
+			return nil, false, ErrStatementAuthority
+		}
+		var finish func()
+		streamContext, finish = budget.streamContext()
+		defer finish()
+	}
 	before := sqlite.Xsqlite3_total_changes64(b.tls, b.connection)
 	cacheStarted := false
+	rows := 0
 	for {
 		if err := budget.interrupted(); err != nil {
 			return nil, mayWrite, err
@@ -162,7 +173,7 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 		if code != sqlite.SQLITE_ROW {
 			return nil, mayWrite, nativeStatementFailure(code, budget)
 		}
-		if len(result.Rows) >= plan.options.MaxRows || !claimStatementBytes(&remaining, int(unsafe.Sizeof([]SQLValue{}))+len(columns)*int(unsafe.Sizeof(SQLValue{}))) {
+		if rows >= plan.options.MaxRows || !claimStatementBytes(&remaining, int(unsafe.Sizeof([]SQLValue{}))+len(columns)*int(unsafe.Sizeof(SQLValue{}))) {
 			return nil, mayWrite, ErrStatementResult
 		}
 		row := make([]SQLValue, len(columns))
@@ -173,7 +184,19 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 			}
 			row[index] = value
 		}
-		result.Rows = append(result.Rows, row)
+		rows++
+		if plan.stream != nil {
+			// 先完成本行复制与累计预算再交付；消费者及其defer真实退出前保留statement，不提前step或交付下一行。
+			if err := plan.stream.deliver(streamContext, budget.deadline, columns, row); err != nil {
+				return nil, mayWrite, err
+			}
+			if err := budget.check(); err != nil {
+				return nil, mayWrite, err
+			}
+			plan.stream.progress.rows = uint64(rows)
+		} else {
+			result.Rows = append(result.Rows, row)
+		}
 	}
 	result.Changes = sqlite.Xsqlite3_total_changes64(b.tls, b.connection) - before
 	if result.Changes < 0 {

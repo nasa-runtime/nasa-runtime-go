@@ -242,7 +242,12 @@ err = source.JoinTransaction(requestContext, func(scopeContext context.Context) 
 组件不展开原 Error、Is 或 Unwrap。JoinTransaction 不提供新的 SAVEPOINT、独立提交、整个回调的
 独占 SQL 槽或跨库原子性；每条 SQL 继续遵守原单操作门禁，宿主必须等待其派生工作实际退出。
 
-取池、BEGIN、全部正文和 SQL、提交及终态日志共享进入时固定的请求期限与 OperationTimeout，不因嵌套或下一条 SQL 重新计时。每条 SQL 仍受自身 Timeout 和结果预算约束。回滚另有固定 5 秒清理预算，允许在请求取消、来源停止或域失败后收口原 C 事务；该预算不恢复业务执行资格，也不保证硬中断底层文件 IO。来源最大 64 项调用包含外层、嵌套正文及 SQL 包装，嵌套不增加物理连接或建立无界等待队列。
+取池、BEGIN、全部正文和 SQL、提交及终态日志共享进入时固定的请求期限与 TransactionTimeout，不因嵌套或下一条 SQL 重新计时。
+TransactionTimeout默认30秒，只接受1毫秒至1小时的整毫秒；它独立于普通操作的OperationTimeout。
+缩短OperationTimeout不会缩短事务正文等待；整笔事务的取消必须传播回调context，并由TransactionTimeout或更早请求期限约束。
+每条SQL及显式WithExecution/WithTransactionConnection仍受各自OperationTimeout限制，SQL还受自身Timeout和结果预算约束，不能延长原事务总期限。
+回滚另有固定5秒清理预算，允许在请求取消、来源停止或域失败后收口原C事务；该预算不恢复业务执行资格，也不保证硬中断底层文件IO。
+来源最大64项调用包含外层、嵌套正文及SQL包装，嵌套不增加物理连接或建立无界等待队列。
 
 内层业务失败、SQL 失败、模式或来源不符、容量及控制冲突都保留 rollback-only。即使外层忽略返回错误，原事务也不能继续提交；业务或日志 panic、Goexit 和已恢复的内层 panic 同样撤销资格。回调必须等待全部派生工作。同一事务只接纳一条实际 SQL；context 可显式传播给其它 goroutine，但不能因此并行持有原生执行权。
 

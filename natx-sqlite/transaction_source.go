@@ -9,7 +9,7 @@ import (
 
 // Transaction 业务作用：在原来源执行一笔环境事务，同源嵌套共享原物理事务，内层失败不能被吞掉后继续提交。
 // 参数说明：
-// - ctx：原总预算，必须传播回调context；取池、BEGIN、业务、提交及日志不重新计时。
+// - ctx：与来源TransactionTimeout取早的原总预算，必须传播回调context；取池、BEGIN、业务、提交及日志不重新计时。
 // - mode：Default在外层为Deferred、内层继承，显式Deferred/Immediate在嵌套时必须一致。
 // - action：同步组织Source.Run及嵌套Transaction的业务正文，必须等待全部派生工作。
 // 返回：外层nil仅表示真实提交和最后交付检查均成功；TransactionError区分确认、拒绝、未知与真实回滚，失败不自动重放。
@@ -88,7 +88,8 @@ func (s *DataSource) transaction(ctx context.Context, mode TransactionMode, acti
 	if joinOnly && nested == nil {
 		return ErrTransactionRequired
 	}
-	deadline := started.Add(original.options.OperationTimeout)
+	// 整笔事务有独立总期限，不能被逐条普通操作重新起算，也不能因嵌套取得更晚的根截止。
+	deadline := started.Add(original.options.TransactionTimeout)
 	if parent, exists := ctx.Deadline(); exists && parent.Before(deadline) {
 		deadline = parent
 	}

@@ -196,7 +196,12 @@ func (s *DataSource) runStatement(ctx context.Context, statement *Statement, rep
 	budgetReady = true
 	if transaction != nil {
 		// 环境事务只使用原物理连接，整个来源包装及日志真实退出前仍保留原提交等待凭证。
-		result, err = (&Connection{state: transaction.scope}).runStatement(ctx, &Statement{state: plan}, output, observer)
+		// 来源入口固定的本次操作期限必须原样传入事务连接，不能在下层重新开始计时或只剩较长根期限。
+		result, err = (&Connection{state: transaction.scope}).runStatement(sourceDeadlineContext{
+			Context:  ctx,
+			deadline: deadline,
+			done:     budget.done,
+		}, &Statement{state: plan}, output, observer)
 		mayWrite = transaction.scope.mayWrite.Load()
 		completed = true
 		return result, err

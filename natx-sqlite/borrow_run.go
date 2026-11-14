@@ -10,7 +10,7 @@ import (
 
 // Run 业务作用：在回调原借用内同步执行唯一SQL，禁止并发、旧句柄或其它context改变物理归属。
 // 参数说明：
-// - ctx：回调提供或其派生context，必须保留原借用标记且不能延长总期限；整段独占还须携带本回调许可，父事务context不能替代。
+// - ctx：回调提供或其派生context，必须保留原借用标记，不能延长根期限或本次OperationTimeout；整段独占还须携带本回调许可，父事务context不能替代。
 // - statement：原冻结单语句计划，在任何宿主回调之前固定私有状态。
 // 返回：完整结果或固定ExecutionError；任一活跃域失败会撤销本域复用权，忽略错误不能恢复资格。
 func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQLResult, err error) {
@@ -25,6 +25,7 @@ func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQL
 // - observer：已冻结的可选原生观察状态，不影响本借用资格。
 // 返回：完整缓冲或游标成功统计及原错误；报告只在原执行及同步收尾实际退出后发布，流可能已交付的行不被错误撤回。
 func (c *Connection) runStatement(ctx context.Context, statement *Statement, report *StatementReport, observer *statementObserverState) (result *SQLResult, err error) {
+	started := time.Now()
 	var nativeReport StatementReport
 	var output *StatementReport
 	if report != nil {
@@ -142,7 +143,8 @@ func (c *Connection) runStatement(ctx context.Context, statement *Statement, rep
 		completed = true
 		return nil, &ExecutionError{reason: original.refuse(ErrStatement)}
 	}
-	deadline := minTime(original.deadline, time.Now().Add(plan.options.Timeout))
+	// 事务根期限可长于普通操作；每条SQL仍须在首次固定的操作和语句预算内收口，不能借根期限扩大执行窗口。
+	deadline := minTime(original.deadline, started.Add(min(plan.options.Timeout, original.source.options.OperationTimeout)))
 	if slot != nil {
 		// 独占的局部期限先于宿主Deadline固定，不能以父事务context或删除期限的派生context延长本次权限。
 		deadline = minTime(deadline, permission.deadline)

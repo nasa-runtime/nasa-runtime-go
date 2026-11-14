@@ -93,6 +93,26 @@ PostgreSQL 引用规则。非空冻结片段携带方言身份，不能跨方言
 本包不确认列存在、完整 SQL 语法、命令数量、数据库权限或连接模式，也不提供 MySQL 连接与事务。
 宿主仍须把静态 SQL、标识符目录和实际参数绑定作为同一查询合同管理。
 
+## 结构化 SQLite 渲染
+
+`RenderSQLite(nodes)` 接收有序 SQLText、SQLBind 和非空 SQLBindList，生成匿名问号及完整绑定数。
+总节点最多 MaxSQLNodes、展开 SQL 最多 MaxSQLBytes，总参数最多 MaxSQLiteBinds（32766）；共享
+SQLBindList 构造成功不表示最终 SQLite 总量一定合法。全部总预算在正文分配前核定，失败无部分 SQL。
+
+SQLite 字符串不把反斜线当成引号转义。单引号字符串、双引号或反引号标识符、方括号标识符和
+完整块注释保持原字节，包括内部空白、问号及其它参数形状；引号允许跨文本节点，双写引号规则
+按 SQLite 解释，方括号在首个右方括号结束。仅裁去最终文本首尾空白，不压缩内部间隔或改写注释。
+
+SQL 代码中的原始 `?`、`:name`、`@name`、`$name` 及其编号形式拒绝；绑定只能来自结构节点。
+行注释、手写模板占位文本、未闭合引用或块注释、落入引用或注释的结构绑定、与标识符或数字及
+另一绑定相邻的节点均拒绝。SQLText 是受信静态 SQL，不能承载请求文本、任意标识符或参数值。
+
+MySQL 与 PostgreSQL 的冻结动态片段已经按各自引用规则解释，即使同为问号也不能交给
+RenderSQLite。当前 SQLite 渲染仅支持上述三种基础节点，没有 SQLite 动态 trim 片段、模板解析
+或类型映射。实际值须按同一顺序交给 `natx-sqlite` 的受检 Statement，不插值、不自动展开 BLOB。
+本入口不证明完整 SQL 语法、单语句、只读性、数据库权限或事务资格；这些仍由原生执行器裁决，
+也不意味着已提供 SQLite Mapper client。
+
 ## 固定排序目录
 
 NewOrderCatalog 接收 OrderFieldConfig，明确业务 Name 到静态 SQL 字段的映射。名称为 1 至 64 字节

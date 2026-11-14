@@ -5,7 +5,7 @@ package namapper_core
 // - nodes：调用期间不得修改的受信文本、标量、列表或冻结动态片段，最多MaxSQLNodes项。
 // 返回：规范化SQL及绑定总数；非法引用、原始占位符、模式歧义或容量超限拒绝，不执行SQL或交付部分文本。
 func RenderMySQL(nodes []SQLNode) (string, int, error) {
-	raw, maximum, binds, err := expandSQLNodesWithStyle(nodes, false, true)
+	raw, maximum, binds, err := expandSQLNodesWithDialect(nodes, false, sqlMySQL)
 	if err != nil {
 		return "", 0, err
 	}

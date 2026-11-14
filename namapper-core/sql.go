@@ -19,6 +19,14 @@ var ErrSQLTextBinding = errors.New("namapper: SQL text contains positional bind"
 
 type sqlNodeKind uint8
 
+type sqlDialect uint8
+
+const (
+	sqlPostgres sqlDialect = iota
+	sqlMySQL
+	sqlSQLite
+)
+
 const (
 	sqlText sqlNodeKind = iota + 1
 	sqlBind
@@ -27,10 +35,10 @@ const (
 )
 
 type SQLNode struct {
-	kind     sqlNodeKind
-	text     string
-	count    int
-	question bool
+	kind    sqlNodeKind
+	text    string
+	count   int
+	dialect sqlDialect
 }
 
 // SQLText 业务作用：冻结受信的静态SQL片段，避免将值或未批准标识符隐式当作参数渲染。
@@ -96,18 +104,23 @@ func RenderPostgres(nodes []SQLNode) (string, int, error) {
 	return sql, count, nil
 }
 
-// sqlExpansionSizeWithStyle 业务作用：按目标占位符形式核实真实展开预算，避免数据库方言改变容量计算。
+// sqlExpansionSizeWithDialect 业务作用：按目标方言核实真实展开预算及片段身份，问号形式相同也不能跨引用语义复用。
 // 参数说明：
 // - nodes：本次固定节点顺序，不得并发修改。
 // - allowEmpty：动态片段可为空，最终查询仍须非空。
-// - question：true使用单字节问号，false使用带全局序号的美元参数。
+// - dialect：固定PostgreSQL、MySQL或SQLite，决定占位符大小、总参数上限及片段身份。
 // 返回：展开字节数和绑定数；节点、计数或容量不成立时拒绝，不分配正文。
-func sqlExpansionSizeWithStyle(nodes []SQLNode, allowEmpty, question bool) (int, int, error) {
+func sqlExpansionSizeWithDialect(nodes []SQLNode, allowEmpty bool, dialect sqlDialect) (int, int, error) {
 	if len(nodes) == 0 && !allowEmpty {
 		return 0, 0, ErrSQLInvalid
 	}
 	if len(nodes) > MaxSQLNodes {
 		return 0, 0, ErrSQLCapacity
+	}
+	question := dialect != sqlPostgres
+	limit := MaxSQLBinds
+	if dialect == sqlSQLite {
+		limit = MaxSQLiteBinds
 	}
 	bytes, binds := 0, 0
 	for _, node := range nodes {
@@ -116,10 +129,10 @@ func sqlExpansionSizeWithStyle(nodes []SQLNode, allowEmpty, question bool) (int,
 			bytes += len(node.text)
 		case sqlFragment:
 			// 片段已经按原方言解释过引用，禁止切换方言后再把改写的对象名当成原始受信文本。
-			if node.question != question {
+			if node.dialect != dialect {
 				return 0, 0, ErrSQLInvalid
 			}
-			if len(node.text) > MaxSQLBytes || node.count < 0 || node.count > MaxSQLBinds-binds {
+			if len(node.text) > MaxSQLBytes || node.count < 0 || node.count > limit-binds {
 				return 0, 0, ErrSQLCapacity
 			}
 			if strings.Count(node.text, "\x00") != node.count {
@@ -134,7 +147,7 @@ func sqlExpansionSizeWithStyle(nodes []SQLNode, allowEmpty, question bool) (int,
 				}
 			}
 		case sqlBind, sqlBindList:
-			if node.count <= 0 || node.count > MaxSQLBinds-binds {
+			if node.count <= 0 || node.count > limit-binds {
 				return 0, 0, ErrSQLCapacity
 			}
 			for i := 0; i < node.count; i++ {
@@ -163,17 +176,17 @@ func sqlExpansionSizeWithStyle(nodes []SQLNode, allowEmpty, question bool) (int,
 // - allowEmpty：动态片段可为空；最终查询不开放该例外。
 // 返回：有界内部文本、完整展开上限与绑定数；拒绝时没有部分输出，不向宿主交付内部标记。
 func expandSQLNodes(nodes []SQLNode, allowEmpty bool) (string, int, int, error) {
-	return expandSQLNodesWithStyle(nodes, allowEmpty, false)
+	return expandSQLNodesWithDialect(nodes, allowEmpty, sqlPostgres)
 }
 
-// expandSQLNodesWithStyle 业务作用：将通过目标方言总预算的节点转为内部绑定材料，保持同一展开路径中的绑定顺序。
+// expandSQLNodesWithDialect 业务作用：将通过目标方言总预算的节点转为内部绑定材料，保持同一展开路径中的绑定顺序。
 // 参数说明：
 // - nodes：受信文本、标量、列表或已冻结片段，调用期间不得修改。
 // - allowEmpty：动态片段可为空，最终查询不开放该例外。
-// - question：决定单字节问号或全局美元序号的容量预算。
+// - dialect：固定引用方言，同时决定参数样式、总预算及冻结片段的兼容范围。
 // 返回：有界内部文本、实际展开上限与绑定数；拒绝时没有部分输出。
-func expandSQLNodesWithStyle(nodes []SQLNode, allowEmpty, question bool) (string, int, int, error) {
-	bytes, binds, err := sqlExpansionSizeWithStyle(nodes, allowEmpty, question)
+func expandSQLNodesWithDialect(nodes []SQLNode, allowEmpty bool, dialect sqlDialect) (string, int, int, error) {
+	bytes, binds, err := sqlExpansionSizeWithDialect(nodes, allowEmpty, dialect)
 	if err != nil {
 		return "", 0, 0, err
 	}

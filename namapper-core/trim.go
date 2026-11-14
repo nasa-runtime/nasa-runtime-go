@@ -90,7 +90,7 @@ func freezeTrimTokens(tokens []string) ([]string, error) {
 // - nodes：已选择的动态节点；调用期间不得修改，遵守普通SQL节点和展开总预算。
 // 返回：非空片段为冻结节点和true；空或裁空为有效空文本和false；任一拒绝没有部分SQL或绑定序号。
 func (t *SQLTrim) Apply(nodes []SQLNode) (SQLNode, bool, error) {
-	return t.apply(nodes, false)
+	return t.apply(nodes, sqlPostgres)
 }
 
 // ApplyMySQL 业务作用：按MySQL的明确引用子集裁剪动态片段，保持反引号标识符与结构化绑定的原始语义。
@@ -98,25 +98,35 @@ func (t *SQLTrim) Apply(nodes []SQLNode) (SQLNode, bool, error) {
 // - nodes：已选择的MySQL动态节点，不得混入PostgreSQL冻结片段；调用期间不得修改。
 // 返回：非空为冻结MySQL片段及true；空或裁空为有效空文本及false；引用、容量或方言不成立时拒绝。
 func (t *SQLTrim) ApplyMySQL(nodes []SQLNode) (SQLNode, bool, error) {
-	return t.apply(nodes, true)
+	return t.apply(nodes, sqlMySQL)
+}
+
+// ApplySQLite 业务作用：按SQLite引用语义裁剪动态条件或赋值片段，保留反斜线、块注释及私有绑定身份。
+// 参数说明：
+// - nodes：已选择的SQLite基础节点或同方言冻结片段，调用期间不得修改。
+// 返回：非空为冻结SQLite片段及true；空或裁空为有效空文本及false；引用、边界或全局32766参数预算不成立时拒绝。
+func (t *SQLTrim) ApplySQLite(nodes []SQLNode) (SQLNode, bool, error) {
+	return t.apply(nodes, sqlSQLite)
 }
 
 // apply 业务作用：在同一方言下完成正文、裁剪与前后缀的逐阶段复验，防止组合后改变绑定位置或引用对象。
 // 参数说明：
 // - nodes：固定动态节点，片段必须与目标方言一致。
-// - question：true采用MySQL引用与问号预算，false采用PostgreSQL引用与美元序号预算。
+// - dialect：固定引用方言，决定词法、占位符总预算及冻结片段的身份。
 // 返回：带方言身份的冻结节点及是否非空；失败没有部分输出，不执行SQL。
-func (t *SQLTrim) apply(nodes []SQLNode, question bool) (SQLNode, bool, error) {
+func (t *SQLTrim) apply(nodes []SQLNode, dialect sqlDialect) (SQLNode, bool, error) {
 	if t == nil || t.state == nil {
 		return SQLNode{}, false, ErrSQLTrimInvalid
 	}
-	raw, maximum, binds, err := expandSQLNodesWithStyle(nodes, true, question)
+	raw, maximum, binds, err := expandSQLNodesWithDialect(nodes, true, dialect)
 	if err != nil {
 		return SQLNode{}, false, err
 	}
 	normalize := normalizePostgres
-	if question {
+	if dialect == sqlMySQL {
 		normalize = normalizeMySQL
+	} else if dialect == sqlSQLite {
+		normalize = normalizeSQLite
 	}
 	body, count, err := normalize(raw, maximum, true)
 	if err != nil {
@@ -159,12 +169,12 @@ func (t *SQLTrim) apply(nodes []SQLNode, question bool) (SQLNode, bool, error) {
 		return node, false, nil
 	}
 	// 局部片段不固化占位符文本；内部绑定标记必须继续受最终查询的全局顺序、方言和词法门禁监督。
-	size, _, err := sqlExpansionSizeWithStyle([]SQLNode{{
-		kind:     sqlFragment,
-		text:     body,
-		count:    binds,
-		question: question,
-	}}, false, question)
+	size, _, err := sqlExpansionSizeWithDialect([]SQLNode{{
+		kind:    sqlFragment,
+		text:    body,
+		count:   binds,
+		dialect: dialect,
+	}}, false, dialect)
 	if err != nil {
 		return SQLNode{}, false, err
 	}
@@ -197,10 +207,10 @@ func (t *SQLTrim) apply(nodes []SQLNode, question bool) (SQLNode, bool, error) {
 		return SQLNode{}, false, ErrSQLInvalid
 	}
 	return SQLNode{
-		kind:     sqlFragment,
-		text:     frozen,
-		count:    actual,
-		question: question,
+		kind:    sqlFragment,
+		text:    frozen,
+		count:   actual,
+		dialect: dialect,
 	}, true, nil
 }
 

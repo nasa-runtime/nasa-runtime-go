@@ -95,7 +95,7 @@ PostgreSQL 引用规则。非空冻结片段携带方言身份，不能跨方言
 
 ## 结构化 SQLite 渲染
 
-`RenderSQLite(nodes)` 接收有序 SQLText、SQLBind 和非空 SQLBindList，生成匿名问号及完整绑定数。
+`RenderSQLite(nodes)` 接收有序 SQLText、SQLBind、非空 SQLBindList 及 SQLite 冻结片段，生成匿名问号及完整绑定数。
 总节点最多 MaxSQLNodes、展开 SQL 最多 MaxSQLBytes，总参数最多 MaxSQLiteBinds（32766）；共享
 SQLBindList 构造成功不表示最终 SQLite 总量一定合法。全部总预算在正文分配前核定，失败无部分 SQL。
 
@@ -108,8 +108,9 @@ SQL 代码中的原始 `?`、`:name`、`@name`、`$name` 及其编号形式拒�
 另一绑定相邻的节点均拒绝。SQLText 是受信静态 SQL，不能承载请求文本、任意标识符或参数值。
 
 MySQL 与 PostgreSQL 的冻结动态片段已经按各自引用规则解释，即使同为问号也不能交给
-RenderSQLite。当前 SQLite 渲染仅支持上述三种基础节点，没有 SQLite 动态 trim 片段、模板解析
-或类型映射。实际值须按同一顺序交给 `natx-sqlite` 的受检 Statement，不插值、不自动展开 BLOB。
+RenderSQLite；SQLite 片段同样不能交给其它方言的 trim 或最终渲染。动态条件与赋值先使用
+SQLTrim.ApplySQLite，再由 RenderSQLite 统一生成绑定。实际值须按同一顺序交给 `natx-sqlite`
+的受检 Statement，不插值、不自动展开 BLOB；本组件不解析条件模板或执行类型映射。
 本入口不证明完整 SQL 语法、单语句、只读性、数据库权限或事务资格；这些仍由原生执行器裁决。
 固定来源、静态目录、受管映射及事务内写命令可使用独立的 [namapper-sqlite](../namapper-sqlite/README.md)。
 
@@ -144,19 +145,25 @@ SET、两侧裁剪词为逗号。前后缀各最多 MaxSQLTrimAffixBytes 即 102
 每侧最多 MaxSQLTrimOverrides 即 16 个裁剪词，每项原文本最多 MaxSQLTrimTokenBytes 即 64 字节。
 裁剪词只能是普通 ASCII 词或逗号，空词和任意替换表达式拒绝。
 
-SQLTrim.Apply 与 SQLTrim.ApplyMySQL 接收各自方言的结构化节点，先核实总预算与引用结构，再按声明顺序在首尾各删除一个
+SQLTrim.Apply、SQLTrim.ApplyMySQL 与 SQLTrim.ApplySQLite 接收各自方言的结构化节点，先核实总预算与引用结构，再按声明顺序在首尾各删除一个
 完整匹配词。关键字忽略 ASCII 大小写，但不能从 ANDROID 等标识符中删除 AND；逗号作为分隔符
 匹配，与相邻值是参数、数字、字面量还是字段无关。每侧只处理第一个匹配项一次，不循环吞掉多个
 运算符或分隔符。Unicode 边缘空白、美元或 Unicode 标识符的歧义词边界明确拒绝。
 
 空节点、空白正文或裁空条件返回有效空文本节点和 false，不输出 WHERE、SET 或前后缀。非空返回
 冻结片段节点和 true，可继续嵌套或与原 SQLBind、SQLBindList 和其它节点组合；没有局部参数序号。
-最终 RenderPostgres 或 RenderMySQL 统一生成美元序号或问号，再检查方言、全部节点、完整 SQL 大小、绑定总数及绑定位置。
+最终 RenderPostgres、RenderMySQL 或 RenderSQLite 统一生成美元序号或问号，再检查方言、全部节点、完整 SQL 大小、绑定总数及绑定位置。
 前后缀不能把参数吞入引号、注释或标识符，失败没有部分 SQL。
 
 正文在裁剪前仍受普通节点和展开预算约束，裁剪不能绕过容量门禁；加上前后缀后再次核对 1MiB
 展开上限。局部片段通过不代表完整查询一定能通过最终预算。目录和已生成节点不受原候选列表变化
 影响，可并发独立应用；SQLTrim 的空指针和零值拒绝，默认格式化不展开静态 SQL 材料。
+
+ApplySQLite 保留正文内部空白、反斜线字符串、引用标识符与完整块注释的原字节，不按其它方言压缩文本；
+局部裁剪仅移除 ASCII 外部空白，Unicode 边缘明确拒绝。SQLite 的局部片段和最终展开均受全局
+MaxSQLiteBinds 即 32766 个参数约束，不能通过嵌套多个已合法片段越过总上限。基础节点由应用先选择，
+例如 WHERE 的正文可由 `SQLText("AND id=")` 与 SQLBind 组成，随后把生成片段接到受信 SELECT 节点后；
+绑定值始终单独提供。片段成功只证明结构与预算成立，不能代替原生单语句、读写权限或事务门禁。
 
 ## 参数 JSON 与缓存字段
 

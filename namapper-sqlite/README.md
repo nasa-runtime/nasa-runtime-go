@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、显式事务内写返回、同步逐行结果消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、显式事务内写返回、同步逐行结果消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -194,7 +194,31 @@ Snapshot() 提供每方法静态启用/间隔/阈值、Active、PendingSuppresse
 快照不含 Source 或输出权限，来源关闭和公开 client 重赋值不改变原读者，读取本身不产生恢复。
 许可和序号不证明日志实际写入或业务已提交；本入口不启动后台扫描、补发队列或通知发送。
 
-当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计及有界 Prometheus 与中立指标出口；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、完整流指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+### 可选原生窗口通知
+
+`ClientConfig.AlertPolicy` 可显式绑定 [core.MapperAlertPolicy](../namapper-core/README.md)；nil不通知。
+政策必须属于同一原 Catalog，完整慢阈值必须与 NativeSlowThresholds 相同，缺省均为1000毫秒；
+空目录也核对身份。构造先复制政策和阈值，再进入宿主 context；之后改写公开句柄不会重绑旧client。
+显式复用同一政策会共享原方法的冷却和累计，不按请求或原生数值码创建新窗口。
+
+只有本条业务SQL实际进入prepare并保留单次原生终态，才会尝试通知。时长严格使用 NativeDuration，
+不包含取池、映射、消费者或外层日志。原生OK仍是OK，即使随后映射、消费、影响量或交付失败；
+零失败码的原生Error仍映射database，不把零码解释为成功。原生Cancelled和Panic使用同一终态，
+不从INTERRUPT码推断用户取消。原生Error按固定证据映射：约束constraint、权限configuration、
+存储io、绑定invalid_argument、schema与protocol保持同名、容量或未知other，其余database。
+这些类别不授予重试或提交资格，参数、资格或池拒绝没有原生窗口时不触发数据库通知。
+
+原回调在已知失败先撤权后，先调用政策的TryNotify，再进行可能阻塞或异常的日志；异常展开也只处理同次窗口一次。
+已启用且接线的执行错误优先于慢通知，错误被冷却或队列拒绝后不回退再发一条慢通知。
+取消和Panic不选执行错误通知，但真实窗口达到阈值时仍可选慢通知。默认规则停用且不含SQL；
+只有显式IncludeSQL允许原目录prepared模板按政策预算进入消息，绑定参数、路径和原始错误始终不进入通知。
+
+TryNotify只尝试 [nanotify-core](../nanotify-core/README.md) 的固定有界队列，不等待消费者、执行渠道或创建后台任务。
+满、停止、未安装default、冷却和构造拒绝只记录通知事实，不改变SQL结果；入队不表示最终送达或事务提交。
+`client.Alerts()`返回独立政策快照及是否配置，保留匹配、许可、抑制及各类入队结果；
+未配置时为nil/false，来源关闭后仍可读。队列消费、投递预算与关闭由宿主负责。
+
+当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计、有界 Prometheus 与中立指标出口及可选原生窗口通知；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、完整流指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步缓冲消费
 

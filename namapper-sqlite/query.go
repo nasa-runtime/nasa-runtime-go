@@ -254,7 +254,7 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 	err := state.client.source.WithExecution(bound, state.requirement, func(scopeContext context.Context, connection *sqlite.Connection) (cause error) {
 		entered = true
 		bodyReturned, observed := false, false
-		slowObserved := false
+		nativeObserved := false
 		defer func() {
 			if !observed {
 				connection.Reject()
@@ -264,9 +264,9 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 					state.observe(StageInterrupted, false, 0, classifyNativeFailure(nativeReport.FailureCode))
 				}
 			}()
-			if !slowObserved {
-				slowObserved = true
-				state.client.observeNativeSlow("query", state.slot, nativeReport)
+			if !nativeObserved {
+				nativeObserved = true
+				state.client.observeNativeCompletion("query", state.slot, state.method, nativeReport)
 			}
 		}()
 		state.client.calls.observeRegistration(call != nil, state.client.identity.OwnerID)
@@ -321,8 +321,8 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 			connection.Reject()
 		}
 		// 单次标记先于任意诊断，日志异常展开不得重复消耗同一原生窗口许可；总预算仍在后面复验。
-		slowObserved = true
-		state.client.observeNativeSlow("query", state.slot, nativeReport)
+		nativeObserved = true
+		state.client.observeNativeCompletion("query", state.slot, state.method, nativeReport)
 		bodyReturned = true
 		state.observe(stage, cause == nil, mapped, classifyNativeFailure(nativeReport.FailureCode))
 		if cause == nil {

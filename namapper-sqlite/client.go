@@ -23,6 +23,7 @@ type ClientConfig struct {
 	Catalog              *core.MapperMethodCatalog
 	NativeSlowThresholds *core.MapperSlowThresholds
 	NativeSlowLog        *NativeSlowLogConfig
+	AlertPolicy          *core.MapperAlertPolicy
 }
 
 type Client struct {
@@ -36,12 +37,13 @@ type clientState struct {
 	calls      *callState
 	native     *nativeState
 	nativeLogs *nativeSlowLogState
+	alerts     *core.MapperAlertPolicy
 }
 
 // NewClient 业务作用：冻结真实SQLite来源与静态方法目录，旧client不按名称回退到同名新owner或其它driver。
 // 参数说明：
 // - ctx：独立启动context，不能处于任何受管SQL域。
-// - config：已准备来源、同一SQLite目录、可选原目录Native慢阈值及固定限频日志配置，nil使用1000毫秒和30秒日志间隔。
+// - config：已准备来源、同一SQLite目录、可选原目录Native慢阈值、限频日志及通知政策；缺省使用1000毫秒、30秒日志间隔且不通知。
 // 返回：完整绑定client；来源、目录或资格不符拒绝，不创建连接、安装全局目录或接管owner。
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if ctx == nil || config.Source == nil || config.Catalog == nil {
@@ -49,6 +51,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		return nil, ErrInvalid
 	}
 	source, catalog := *config.Source, *config.Catalog
+	var alerts *core.MapperAlertPolicy
+	if config.AlertPolicy != nil {
+		frozen := *config.AlertPolicy
+		alerts = &frozen
+	}
 	slowLogConfig := DefaultNativeSlowLogConfig()
 	if config.NativeSlowLog != nil {
 		slowLogConfig = *config.NativeSlowLog
@@ -76,6 +83,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		return nil, err
 	}
 	thresholds := make([]uint64, len(methods))
+	var thresholdPolicy *core.MapperSlowThresholds
 	if config.NativeSlowThresholds == nil {
 		for index := range thresholds {
 			thresholds[index] = core.DefaultMapperSlowMilliseconds
@@ -83,11 +91,17 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	} else {
 		// 策略先按原目录完整冻结，空目录也不能绕过身份校验；宿主context不能重绑之后的原生判定。
 		policy := *config.NativeSlowThresholds
+		thresholdPolicy = &policy
 		thresholds, err = policy.Values(&catalog)
 		if err != nil {
 			observePreparation(false)
 			return nil, err
 		}
+	}
+	// 通知输出权限与实际原生慢定义必须在宿主context前绑定，同名目录或不同阈值不能借用原队列。
+	if alerts != nil && alerts.ValidateThresholds(&catalog, thresholdPolicy) != nil {
+		observePreparation(false)
+		return nil, ErrInvalid
 	}
 	native, err := newNativeState(methods, thresholds)
 	if err != nil {
@@ -109,13 +123,14 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		catalog:    catalog,
 		native:     native,
 		nativeLogs: nativeLogs,
+		alerts:     alerts,
 		calls: &callState{
 			observer: observer,
 			reader:   *observer,
 		},
 	}}
 	observePreparation(true)
-	mapperLogger.Info("SQLite Mapper source bound", "operation", "client_bound", "source_id", identity.OwnerID, "methods", len(methods))
+	mapperLogger.Info("SQLite Mapper source bound", "operation", "client_bound", "source_id", identity.OwnerID, "methods", len(methods), "alerts_configured", alerts != nil)
 	return client, nil
 }
 

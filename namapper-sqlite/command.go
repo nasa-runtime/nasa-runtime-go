@@ -167,7 +167,7 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 	err := state.client.source.WithExecution(bound, sqlite.TransactionRequired, func(scopeContext context.Context, connection *sqlite.Connection) (cause error) {
 		entered = true
 		bodyReturned, observed := false, false
-		slowObserved := false
+		nativeObserved := false
 		defer func() {
 			if !observed {
 				connection.Reject()
@@ -177,9 +177,9 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 					state.observe(CommandInterrupted, false, CommandResult{}, classifyNativeFailure(nativeReport.FailureCode))
 				}
 			}()
-			if !slowObserved {
-				slowObserved = true
-				state.client.observeNativeSlow("command", state.slot, nativeReport)
+			if !nativeObserved {
+				nativeObserved = true
+				state.client.observeNativeCompletion("command", state.slot, state.method, nativeReport)
 			}
 		}()
 		state.client.calls.observeRegistration(call != nil, state.client.identity.OwnerID)
@@ -225,8 +225,8 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 			connection.Reject()
 		}
 		// 原窗口许可只消费一次，诊断异常沿原保护defer退出；后续仍按原总预算复验最终交付。
-		slowObserved = true
-		state.client.observeNativeSlow("command", state.slot, nativeReport)
+		nativeObserved = true
+		state.client.observeNativeCompletion("command", state.slot, state.method, nativeReport)
 		bodyReturned = true
 		state.observe(stage, cause == nil, result, classifyNativeFailure(nativeReport.FailureCode))
 		if cause == nil {

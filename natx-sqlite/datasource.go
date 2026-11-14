@@ -56,6 +56,7 @@ type dataSourceState struct {
 	children        map[uint64]*sourceConnection
 	pending         []*sourceAcquire
 	active          int
+	lifecyclePins   int
 	leased          int
 	building        int
 	watching        int

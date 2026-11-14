@@ -561,3 +561,9 @@ SDK等待终点先固定，完整等待统计先发布，再尝试原有界队�
 `AcquireAlertState` 返回是否配置及原来源固定快照：Matched为选中用途的真实SDK超时，Allowed为已取得许可，Suppressed为冷却拒绝，Enqueued、Full、Stopping、Ignored、Invalid为入队结果，Saturated保留计数、冷却或序号边界事实。来源关闭后仍可读取。计数和通知队列在不同短锁下发布，快照不构成跨来源与队列的同一时刻事务，也不新增指标族；队列完整指标仍由nanotify-core提供。
 
 独立Source可显式构造政策并传入SourceConfig；napp提供严格同代配置计划，并可通过SQLSourceOptions.AcquireAlertPlan在原Service准备阶段绑定队列。事务连接槽通知不由此入口提供。渠道缺失与拥塞只影响通知自身，不能当作数据库readiness失败。
+
+
+`CancellationCause(err)` 为诊断读取明确标准取消事实，最多核对64个错误节点，只展开标准库实际名义包装和
+natx自身事务、连接及会话错误。未知业务错误的Error、Is、As或Unwrap方法不会执行，普通方法签名不能取得
+解包许可。未确认提交、回滚或驱动清理失败、panic及节点容量失证返回nil，避免被其它取消分支降低严重性。
+返回值只可能为context.Canceled、context.DeadlineExceeded或nil；nil不证明请求没有取消，函数也不授予重试或提交判断权。

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"nasa/nalog"
+	"nasa/natx"
 )
 
 const (
@@ -322,23 +323,32 @@ func (h Handle[T]) Use(ctx context.Context, action func(T) error) (err error) {
 		h.owner.mu.Unlock()
 		h.owner.users.Done()
 	}()
-	returned := false
+	returned, exited := false, true
 	defer func() {
-		failure := recover()
-		if !returned {
-			if failure != nil {
-				h.owner.observeFailure(13, h.id)
-				panic(failure)
-			}
+		if exited {
+			// 只有回调所在调用栈未实际返回才是Goexit；不能用recover的nil值替代真实退出证据。
 			h.owner.observeFailure(14, h.id)
-		} else if err != nil {
-			h.owner.observeFailure(resourceUseFailure(err), h.id)
-		} else {
-			h.owner.observeRecovery(h.id, 9, 10, 11, 12, 13, 14)
 		}
 	}()
-	err = action(h.value)
-	returned = true
+	var failure any
+	func() {
+		defer func() {
+			failure = recover()
+		}()
+		err = action(h.value)
+		returned = true
+	}()
+	exited = false
+	if !returned {
+		// 独立回调栈已返回而正文未完成，说明panic确实发生；旧nil语义也必须重新抛出，不能变成成功返回。
+		h.owner.observeFailure(13, h.id)
+		panic(failure)
+	}
+	if err != nil {
+		h.owner.observeFailure(resourceUseFailure(err), h.id)
+	} else {
+		h.owner.observeRecovery(h.id, 9, 10, 11, 12, 13, 14)
+	}
 	return err
 }
 
@@ -428,12 +438,14 @@ func nilResourceValue(value any) bool {
 // resourceUseFailure 业务作用：区分正常取消、期限和业务借用失败，不展开原始错误。
 // 参数说明：
 // - err：调用入口或正文返回的错误。
-// 返回：固定日志类别索引，取消 INFO、期限 WARN、其它失败 ERROR。
+// 返回：标准及原事务包装中明确取消INFO、期限WARN，其它错误按业务失败ERROR；不调用任意业务错误方法。
 func resourceUseFailure(err error) int {
-	if errors.Is(err, context.Canceled) {
+	// 诊断不能执行业务错误的匹配或解包方法；未知包装只保留失败类别，原错误仍原样交给调用者显式判断。
+	cancellation := natx.CancellationCause(err)
+	if cancellation == context.Canceled {
 		return 10
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if cancellation == context.DeadlineExceeded {
 		return 11
 	}
 	return 12

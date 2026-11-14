@@ -957,6 +957,10 @@ BatchReport分别报告Outcome、PrimaryErr、Signal、ExitCode，以及Lifecycl
 
 `Handle.Use(ctx, action)` 在整个同步回调及结果日志期间保留资源责任。组件真实排干后，框架撤销新借用、等待已有 Use 结束，再调用 Close。空 context 或 action 返回 `ErrResourceUseInvalid`；进入前已取消不执行正文。原业务 error、panic 和 Goexit 保持返回或退出语义，后两者也会归还真实借用责任；这不改变组件生命周期回调禁止 Goexit 的要求。旧句柄不会指向新一代同名资源，退役后稳定返回 `ErrClosed`。
 
+资源终态诊断不调用任意业务错误的Error、Is或Unwrap方法，只在有界的标准库及原事务包装中读取明确取消事实。
+context.Canceled记为INFO，context.DeadlineExceeded记为WARN；未知包装、未确认提交、清理失败及panic只记录固定业务失败类别，
+不展开原因。原错误仍原样返回，业务可以显式检查自己的错误链。
+
 资源句柄不授予业务准入；新任务仍通过 Gate，已受理任务可以在排干期间继续使用依赖。回调不得保存原始 client、启动未接管的后台借用、自行 Close，或同步等待包含自身借用的关闭完成；Go 类型系统不能阻止调用方主动泄漏回调参数。
 
 `Handle.Identity()` 返回进程内 ApplicationID、ComponentID、ResourceID，可分别关联日志的 owner_id、resource_owner_id、resource_id；它不授予业务权限。登记、退役和真实借用排干 INFO；容量、登记关闭、退役拒绝及期限 WARN；非法声明、依赖/类型/缺失和执行失败 ERROR；正常取消 INFO。每个固定组件 owner 只有 15 类故障状态，不按失败输入建立历史表；后续健康操作 INFO 只表示该 owner 内一次操作成功，不表示历史业务已补偿。事件不输出资源名称、值、原始错误或 panic。状态撤权先于日志，日志不持作用域、目录或资源锁；同步日志阻塞时调用仍有真实责任。

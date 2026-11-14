@@ -14,8 +14,10 @@ type StatementReport struct {
 }
 
 type statementEvidence struct {
-	started time.Time
-	report  StatementReport
+	started  time.Time
+	report   StatementReport
+	observer *statementObserverState
+	observed bool
 }
 
 // RunIntoReport 业务作用：在原连接执行责任实际退出时交付本条SQL的原生入场事实，不靠错误链推断是否尝试。
@@ -28,7 +30,7 @@ func (o *ConnectionOwner) RunIntoReport(ctx context.Context, statement *Statemen
 	if report == nil {
 		statement = nil
 	}
-	return o.runStatement(ctx, statement, nil, nil, report)
+	return o.runStatement(ctx, statement, nil, nil, report, nil)
 }
 
 // RunIntoReport 业务作用：保留原借用及事务资格，同时向适配器交付不会授予SQL权限的单次原生执行证据。
@@ -41,7 +43,7 @@ func (c *Connection) RunIntoReport(ctx context.Context, statement *Statement, re
 	if report == nil {
 		statement = nil
 	}
-	return c.runStatement(ctx, statement, report)
+	return c.runStatement(ctx, statement, report, nil)
 }
 
 // RunIntoReport 业务作用：在原来源执行、取池或环境事务路径中保留同一条SQL的实际原生入场事实。
@@ -54,7 +56,7 @@ func (s *DataSource) RunIntoReport(ctx context.Context, statement *Statement, re
 	if report == nil {
 		statement = nil
 	}
-	return s.runStatement(ctx, statement, report)
+	return s.runStatement(ctx, statement, report, nil)
 }
 
 // begin 业务作用：紧邻本条业务SQL首次实际prepare调用记录入场，不把连接控制检查或取池当成数据库尝试。
@@ -64,16 +66,24 @@ func (e *statementEvidence) begin() {
 	if e != nil && !e.report.Attempted {
 		e.started = time.Now()
 		e.report.Attempted = true
+		if e.observer != nil {
+			e.observed = e.observer.begin()
+		}
 	}
 }
 
 // finish 业务作用：在原生执行及其全部defer退出后固定本次窗口耗时，不把外层宿主检查或日志计入原生时间。
 // 参数说明：
 // - returned：原生执行函数是否正常返回，错误返回仍为true，异常展开为false。
+// - outcome：已由受信原生边界裁决的固定终态，不查询任意宿主错误。
+// - result：原生完整成功的结果候选，外层交付仍可因迟到预算或身份失败拒绝。
 // 返回：只更新已经实际prepare的报告；没有尝试仍保持全零，不推断finalize成功或提交。
-func (e *statementEvidence) finish(returned bool) {
+func (e *statementEvidence) finish(returned bool, outcome StatementOutcome, result *SQLResult) {
 	if e != nil && e.report.Attempted {
 		e.report.NativeReturned = returned
 		e.report.NativeDuration = max(0, time.Since(e.started))
+		if e.observed {
+			e.observer.finish(outcome, uint64(e.report.NativeDuration), result)
+		}
 	}
 }

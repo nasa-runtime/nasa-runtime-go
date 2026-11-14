@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、环境事务、存储压力准入、固定维护、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布。强类型只读查询与事务内写命令由独立的 [namapper-sqlite](../namapper-sqlite/README.md) 绑定本组件来源；当前没有迁移 API。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、环境事务、原生执行观察、存储压力准入、固定维护、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布。强类型只读查询与事务内写命令由独立的 [namapper-sqlite](../namapper-sqlite/README.md) 绑定本组件来源；当前没有迁移 API。
 
 ## 独立数据源与池
 
@@ -456,7 +456,36 @@ nil 输出按无效语句拒绝，不执行 SQL。
 实际 SQL 完成后发生晚取消、来源停止、日志 panic 或 Goexit，报告仍保留已发生的原生事实；
 对应结果和错误继续按原 Run 语义处理。报告不包含 SQL、路径、绑定、引擎错误正文或可执行句柄，
 不授予资格，也不证明提交、回滚、持久性或整个来源已关闭。已经完成回滚的事务仍可保留此前执行报告。
-当前报告用于单次读取，不提供可并发采集的在途读者、自动物理指标或后台观察。
+单次报告用于调用结束后的独占读取；并发观察可使用固定原生观察器，组件不安装自动物理指标或后台观察。
+
+### 固定原生观察器与只读历史
+
+`NewStatementObserver()` 创建一个纯内存固定单元，显式用于受信静态用途，不按请求、SQL、参数或错误文本
+建立索引。`observer.Reader()` 返回绑定原域的独立只读 StatementReader，Snapshot() 交付自洽的值副本。
+读者不包含 Source 或数据库权限，公开 observer 重赋值、Source 关闭和事务回滚均不改写原域执行历史。
+nil 或零值观察器不能创建读者，nil 或零值读者返回 ErrStatementObservation。
+
+ConnectionOwner、借用 Connection 和 DataSource 均提供 `RunObserved(ctx, statement, observer, report)`。
+report 是可选独占输出，可传 nil；observer 为 nil 或零值时只关闭观察，SQL 仍沿原路径执行一次。
+原观察私有状态在任何宿主 context 方法之前捕获，不以公开句柄的后来变化重绑。
+
+Open 只从真实业务 prepare 边界开始，到原生执行函数和全部原生 defer 退出后结束。
+窗口内的存储检查、同步压力诊断和清理仍属于 Open；窗口外的参数预检、取池、映射及终态日志不属于它。
+Open 为零不表示整个 SQL 方法、借用或来源已退出，原 Source 和 Connection 的活动容量继续保留到实际收尾。
+
+Completed 按 `StatementOutcome-1` 索引，固定记录 StatementOK、StatementError、StatementCancelled、StatementPanic。
+完整原生正常成功记 OK，即使外层后来取消或回滚；固定原生失败记 Error，标准取消和 Goexit 记 Cancelled，
+panic 保留原值并记 Panic，包括 panic(nil)。未进入 prepare 的资格、池或参数拒绝不增加完成量。
+Rows、DirectChanges、TotalChanges 只累计原生完整成功的返回行数与影响量，失败不记录部分候选；
+这些执行事实均不是最终交付、事务提交或持久成功的证明。
+
+Durations 依次为成功、失败和取消，Panic 归入失败；每个 StatementDuration 保留 Count、完整 Nanoseconds
+及十六个非累计桶。StatementLatencyBounds() 返回十五个固定有限上界的独立副本，边界相等归该桶，
+最后桶为超过最大值；一条尝试只进入一个桶。所有累计值饱和且显式标记，不发生整数环绕。
+
+观察在途容量耗尽时只增加饱和 Skipped，不阻止、重试或替代原业务；未登记的尝试不补造完成量。
+固定观察单元在原连接责任内记录有界 WARN 和后续真实登记恢复 INFO，诊断不持控制锁，也不进入原生回调。
+已登记的观察纯短锁发布，内部不执行宿主方法或日志。该入口不安装全局指标、HTTP 端点或后台采集。
 
 `Snapshot().ActiveOperations` 包括已登记的等待、真实执行、context 回调和终态日志。连接停止通知会唤醒本连接等待者，并让原生合作式回调停止继续执行；只有所有已登记责任实际退出，才开始物理关闭。原生 statement 已 finalize 而终态日志仍阻塞时，活动计数、连接容量和文件锁仍保留。终态日志之后再复验原文件身份、取消及固定期限；证据失效或跨过停止边界后拒绝迟到交付，完成过的写入仍可能已生效。
 

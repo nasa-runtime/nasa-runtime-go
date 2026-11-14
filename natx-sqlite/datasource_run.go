@@ -12,7 +12,7 @@ import (
 // - statement：原受检冻结计划，进入任何context回调前固定原私有状态。
 // 返回：完整SQL及最终来源/身份/预算复验成功才交付结果；失败不交付部分结果，可能已写入标志禁止盲目重试。
 func (s *DataSource) Run(ctx context.Context, statement *Statement) (result *SQLResult, err error) {
-	return s.runStatement(ctx, statement, nil)
+	return s.runStatement(ctx, statement, nil, nil)
 }
 
 // runStatement 业务作用：让来源普通执行与报告执行共用原取池及事务路径，报告不取得或扩大业务权限。
@@ -20,8 +20,9 @@ func (s *DataSource) Run(ctx context.Context, statement *Statement) (result *SQL
 // - ctx：原请求和环境事务标记。
 // - statement：原不可变计划；缺失计划在原来源及事务责任登记后拒绝，不取池或执行SQL。
 // - report：可选本次独占输出，原生事实与最终来源交付是否成功分别保留。
+// - observer：已捕获的可选原生观察状态，不替代实际来源与事务门禁。
 // 返回：原Run结果及错误；拒绝不造尝试，异常展开仍在全部同步责任退出后交付已有报告。
-func (s *DataSource) runStatement(ctx context.Context, statement *Statement, report *StatementReport) (result *SQLResult, err error) {
+func (s *DataSource) runStatement(ctx context.Context, statement *Statement, report *StatementReport, observer *statementObserverState) (result *SQLResult, err error) {
 	var nativeReport StatementReport
 	var output *StatementReport
 	if report != nil {
@@ -177,7 +178,7 @@ func (s *DataSource) runStatement(ctx context.Context, statement *Statement, rep
 	budgetReady = true
 	if transaction != nil {
 		// 环境事务只使用原物理连接，整个来源包装及日志真实退出前仍保留原提交等待凭证。
-		result, err = (&Connection{state: transaction.scope}).runStatement(ctx, &Statement{state: plan}, output)
+		result, err = (&Connection{state: transaction.scope}).runStatement(ctx, &Statement{state: plan}, output, observer)
 		mayWrite = transaction.scope.mayWrite.Load()
 		completed = true
 		return result, err
@@ -200,7 +201,7 @@ func (s *DataSource) runStatement(ctx context.Context, statement *Statement, rep
 		deadline: deadline,
 		done:     budget.done,
 	}
-	result, err = child.owner.runStatement(bound, &Statement{state: plan}, nil, nil, output)
+	result, err = child.owner.runStatement(bound, &Statement{state: plan}, nil, nil, output, observer)
 	if result != nil {
 		mayWrite = !result.ReadOnly
 	}

@@ -42,7 +42,7 @@ type statementBudget struct {
 // - statement：已冻结的SQL、绑定与读写/结果预算，公开句柄重赋不更换本次计划。
 // 返回：实际原生完整成功且最终预算仍成立才交付独立结果；失败为ExecutionError，MayHaveWritten禁止盲目重试。
 func (o *ConnectionOwner) Run(ctx context.Context, statement *Statement) (result *SQLResult, err error) {
-	return o.runStatement(ctx, statement, nil, nil, nil)
+	return o.runStatement(ctx, statement, nil, nil, nil, nil)
 }
 
 // runStatement 业务作用：保持原生完整执行责任，同时向固定外层借用保留真实写入开始事实，异常退出也不丢失副作用证据。
@@ -52,13 +52,16 @@ func (o *ConnectionOwner) Run(ctx context.Context, statement *Statement) (result
 // - effects：外层借用的独立可能写入标志，nil表示无外层聚合，不向宿主授予改写原生控制权。
 // - transaction：原物理事务身份，nil要求自动提交状态，业务不能自行构造。
 // - report：可选本次独占报告位置，仅在真实退出时交付固定原生事实，不参与任何准入裁决。
+// - observer：可选已捕获的固定观察状态，不接收宿主实现。
 // 返回：与Run相同的完整结果和固定错误；标志仅在真实非只读step之前置位，不在失败或关闭时回滚。
-func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement, effects *atomic.Bool, transaction *transactionState, report *StatementReport) (result *SQLResult, err error) {
+func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement, effects *atomic.Bool, transaction *transactionState, report *StatementReport, observer *statementObserverState) (result *SQLResult, err error) {
 	var evidence *statementEvidence
+	if report != nil || observer != nil {
+		evidence = &statementEvidence{observer: observer}
+	}
 	if report != nil {
 		// 入口拒绝或宿主异常不能让本次输出继承旧SQL的成功证据；报告本身不参与控制权裁决。
 		*report = StatementReport{}
-		evidence = &statementEvidence{}
 		defer func() {
 			*report = evidence.report
 		}()
@@ -114,6 +117,7 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 				}
 			}
 		}
+		evidence.observeRegistration(connectionID)
 		// 终态输出与宿主回调可能跨过原期限或停止边界，只有最后复验仍成立才交付成功候选。
 		if completed && err == nil && budgetReady {
 			late := budget.check()
@@ -246,18 +250,8 @@ func (s *connectionState) runCandidate(plan *statementState, budget statementBud
 	if !ok {
 		return nil, false, ErrConnectionUnsupported
 	}
-	var result *SQLResult
-	var mayWrite bool
-	var err error
 	// 原生窗口在其全部defer之后结束，后续宿主context、身份复验和日志仍由原活动责任独立覆盖。
-	func() {
-		returned := false
-		defer func() {
-			budget.evidence.finish(returned)
-		}()
-		result, mayWrite, err = backend.execute(plan, budget)
-		returned = true
-	}()
+	result, mayWrite, err := executeStatementBackend(backend, plan, budget)
 	if err != nil {
 		return nil, mayWrite, err
 	}

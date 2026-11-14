@@ -91,12 +91,12 @@ func NewQuery[T any](ctx context.Context, client *Client, config QueryConfig[T])
 	return newQuery(ctx, client, config, queryPolicy{})
 }
 
-// newQuery 业务作用：共同冻结原来源、静态查询及列数/写入合同，避免适配器在宿主边界之后才追加结果权限。
+// newQuery 业务作用：共同冻结原来源、静态query或stream身份及列数/写入合同，避免适配器在宿主边界之后才追加结果权限。
 // 参数说明：
 // - ctx：独立准备context，来源检查在原Source真实frame内执行。
 // - client：已固定来源与方法目录。
 // - config：受信SQL节点、精确方法、完整读写预算及同步行映射。
-// - policy：普通只读、单列或mandatory写返回合同，包含结果门禁所需固定上限。
+// - policy：普通只读、stream、单列或mandatory写返回合同，包含结果门禁所需固定上限。
 // 返回：原来源和声明均成立时交付不可变查询，不执行SQL或接管来源owner。
 func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T], policy queryPolicy) (*Query[T], error) {
 	if ctx == nil || client == nil || client.state == nil || config.Decode == nil || config.Options.Write != policy.write || policy.write && (policy.affected == 0 || policy.total == 0) {
@@ -114,7 +114,11 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 		return nil, ErrMethodMismatch
 	}
 	description, err := method.Description()
-	if err != nil || description.Driver != "sqlite" || description.Datasource != state.identity.Name || description.Operation != "query" {
+	operation := "query"
+	if policy.stream {
+		operation = "stream"
+	}
+	if err != nil || description.Driver != "sqlite" || description.Datasource != state.identity.Name || description.Operation != operation {
 		observePreparation(false)
 		return nil, ErrMethodMismatch
 	}
@@ -165,7 +169,11 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 		native:      native,
 	}}
 	observePreparation(true)
-	mapperLogger.Info("SQLite Mapper query bound", "operation", "query_bound", "source_id", state.identity.OwnerID, "method_slot", slot, "max_rows", options.MaxRows)
+	boundOperation := "query_bound"
+	if policy.stream {
+		boundOperation = "stream_query_bound"
+	}
+	mapperLogger.Info("SQLite Mapper query bound", "operation", boundOperation, "source_id", state.identity.OwnerID, "method_slot", slot, "max_rows", options.MaxRows)
 	return query, nil
 }
 
@@ -267,6 +275,10 @@ func (q *Query[T]) runCached(ctx context.Context, args []sqlite.SQLValue, delive
 // - cache：可选固定集合缓存，仅原来源接纳后才访问后端，事务中直接执行原SQL。
 // 返回：完整业务值和原错误；逻辑分类只读取明确阶段，不遍历宿主原因。
 func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue, delivery queryDelivery[T], call *core.MapperCallScope, cache *cachedQueryState[T]) ([]T, error) {
+	operation := "query"
+	if state.policy.stream {
+		operation = "stream"
+	}
 	stage := StageSource
 	var values []T
 	mapped := 0
@@ -288,7 +300,7 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 			}()
 			if !nativeObserved {
 				nativeObserved = true
-				state.client.observeNativeCompletion("query", state.slot, state.method, nativeReport)
+				state.client.observeNativeCompletion(operation, state.slot, state.method, nativeReport)
 			}
 		}()
 		state.client.calls.observeRegistration(call != nil, state.client.identity.OwnerID)
@@ -324,7 +336,12 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 						_ = call.SetPath(core.MapperCallDatabase)
 					}
 					if delivery.stream {
-						cause := state.streamRows(mappingContext, connection, statement, delivery.consume, &stage, &mapped, &nativeReport)
+						var cause error
+						if state.policy.stream {
+							cause = state.observeStream(mappingContext, connection, statement, delivery.consume, &stage, &mapped, &nativeReport)
+						} else {
+							cause = state.streamRows(mappingContext, connection, statement, delivery.consume, nil, &stage, &mapped, &nativeReport)
+						}
 						return nil, nil, cause
 					}
 					// 物理事件只由原生prepare边界登记，只读资格和缓存命中不构成业务SQL尝试。
@@ -377,7 +394,7 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 		}
 		// 单次标记先于任意诊断，日志异常展开不得重复消耗同一原生窗口许可；总预算仍在后面复验。
 		nativeObserved = true
-		state.client.observeNativeCompletion("query", state.slot, state.method, nativeReport)
+		state.client.observeNativeCompletion(operation, state.slot, state.method, nativeReport)
 		bodyReturned = true
 		state.observe(stage, cause == nil, mapped, classifyNativeFailure(nativeReport.FailureCode))
 		if cause == nil {

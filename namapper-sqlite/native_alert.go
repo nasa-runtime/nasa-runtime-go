@@ -7,7 +7,7 @@ import (
 
 // observeNativeCompletion 业务作用：在原Source责任内一次处理实际原生窗口的可选通知及慢日志，不把映射时间或结果解释为数据库事实。
 // 参数说明：
-// - kind：本包固定query或command类别。
+// - kind：本包固定query、stream或command类别。
 // - slot：原静态方法槽位，不按请求分配状态。
 // - method：已经绑定原目录的方法身份。
 // - report：本条原生执行及全部原生defer退出后的独立事实。

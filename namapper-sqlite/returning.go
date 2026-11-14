@@ -22,6 +22,7 @@ type ReturningQueryConfig[T any] struct {
 }
 
 type queryPolicy struct {
+	stream   bool
 	columns  int
 	write    bool
 	affected uint64

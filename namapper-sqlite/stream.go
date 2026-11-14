@@ -3,6 +3,7 @@ package namappersqlite
 import (
 	"context"
 
+	core "nasa/namapper-core"
 	sqlite "nasa/natx-sqlite"
 )
 
@@ -27,11 +28,12 @@ func (q *Query[T]) Stream(ctx context.Context, args []sqlite.SQLValue, consume f
 // - connection：原借用或同源环境事务连接，不转授给消费者。
 // - statement：已冻结的静态或动态只读SQL及同组实际参数。
 // - consume：原固定同步业务消费者，非nil已由原执行门禁核对。
+// - observation：可选原stream方法的独立消费观察，nil保留query方法原游标合同。
 // - stage：本次固定失败阶段；真实下一step前恢复Statement，不能把后续SQL错误归到先前成功映射。
 // - mapped：已正常完成消费的业务行数，不证明随后游标或外层事务成功。
 // - report：原单次原生窗口报告，消费等待属于真实尚未finalize的占用。
 // 返回：完整游标及全部消费成立才nil；原生或业务失败先由原连接保护，保留实际阶段及错误，不返回部分T或执行重放。
-func (s *queryState[T]) streamRows(ctx context.Context, connection *sqlite.Connection, statement *sqlite.Statement, consume func(context.Context, T) error, stage *FailureStage, mapped *int, report *sqlite.StatementReport) error {
+func (s *queryState[T]) streamRows(ctx context.Context, connection *sqlite.Connection, statement *sqlite.Statement, consume func(context.Context, T) error, observation *core.MapperStreamScope, stage *FailureStage, mapped *int, report *sqlite.StatementReport) error {
 	result, err := connection.StreamObserved(ctx, statement, func(bound context.Context, row sqlite.StreamRow) error {
 		*stage = StageMapping
 		if err := queryContextFailure(bound); err != nil {
@@ -61,8 +63,16 @@ func (s *queryState[T]) streamRows(ctx context.Context, connection *sqlite.Conne
 		if err := queryContextFailure(bound); err != nil {
 			return err
 		}
-		if err := consume(bound, value); err != nil {
-			return err
+		var consumed error
+		if observation == nil {
+			consumed = consume(bound, value)
+		} else {
+			consumed = observation.Deliver(func() error {
+				return consume(bound, value)
+			})
+		}
+		if consumed != nil {
+			return consumed
 		}
 		*mapped++
 		*stage = StageStatement

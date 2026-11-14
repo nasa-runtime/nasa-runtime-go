@@ -78,7 +78,7 @@ func newNativeSlowLogState(methods []core.MapperMethod, thresholds []uint64, con
 
 // observeNativeSlow 业务作用：只在原Source回调及其defer内处理本条真实原生窗口，许可发布先于锁外日志。
 // 参数说明：
-// - kind：本包固定query或command。
+// - kind：本包固定query、stream或command。
 // - slot：本调用原目录固定方法槽，不作为跨目录权限。
 // - report：本条原生完整窗口证据，不得以包含映射、消费或终态日志的逻辑耗时代替。
 // 返回：慢窗口有限WARN，后续真实快窗口恢复INFO并带抑制数；无尝试或停用时静默，失败须由调用方先撤权。

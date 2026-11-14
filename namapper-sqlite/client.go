@@ -1,6 +1,6 @@
 // Package namappersqlite 提供固定SQLite来源、静态方法的强类型查询、参数化集合缓存、显式写返回、同步结果消费及mandatory写命令。
 // 实际SQL、结果映射、缓存与codec和影响量门禁在原受管执行域内完成，不创建隐式事务或交付原生控制权。
-// 固定方法的逻辑及原生窗口统计与独立历史读者不授予业务执行权。
+// 固定方法的逻辑、原生窗口及独立stream统计与历史读者不授予业务执行权。
 package namappersqlite
 
 import (
@@ -39,12 +39,13 @@ type clientState struct {
 	nativeLogs  *nativeSlowLogState
 	alerts      *core.MapperAlertPolicy
 	cacheEvents core.MapperCacheObserver
+	streams     *streamState
 }
 
 // NewClient 业务作用：冻结真实SQLite来源与静态方法目录，旧client不按名称回退到同名新owner或其它driver。
 // 参数说明：
 // - ctx：独立启动context，不能处于任何受管SQL域。
-// - config：已准备来源、同一SQLite目录、可选原目录Native慢阈值、限频日志及通知政策；缺省使用1000毫秒、30秒日志间隔且不通知。
+// - config：已准备来源、同一SQLite目录、可选原目录Native慢阈值、限频日志及通知政策；阈值也作为stream独立Active基线，缺省1000毫秒、30秒日志间隔且不通知。
 // 返回：完整绑定client；来源、目录或资格不符拒绝，不创建连接、安装全局目录或接管owner。
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if ctx == nil || config.Source == nil || config.Catalog == nil {
@@ -114,6 +115,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(false)
 		return nil, err
 	}
+	streams, err := core.NewMapperStreamObserverWithSlowThresholds(&catalog, thresholdPolicy)
+	if err != nil {
+		observePreparation(false)
+		return nil, err
+	}
 	nativeLogs, err := newNativeSlowLogState(methods, thresholds, slowLogConfig)
 	if err != nil {
 		observePreparation(false)
@@ -131,6 +137,10 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		nativeLogs:  nativeLogs,
 		alerts:      alerts,
 		cacheEvents: *cacheEvents,
+		streams: &streamState{
+			observer: streams,
+			reader:   *streams,
+		},
 		calls: &callState{
 			observer: observer,
 			reader:   *observer,

@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲及真实只读游标消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、结果复制、业务映射与消费、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲及真实只读游标消费与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、结果复制、业务映射与消费、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -346,7 +346,7 @@ TryNotify只尝试 [nanotify-core](../nanotify-core/README.md) 的固定有界�
 `client.Alerts()`返回独立政策快照及是否配置，保留匹配、许可、抑制及各类入队结果；
 未配置时为nil/false，来源关闭后仍可读。队列消费、投递预算与关闭由宿主负责。
 
-当前提供静态与受信动态只读查询、首行与标量查询、显式参数化集合、首行与标量缓存、同步缓冲和真实只读游标消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计、有界 Prometheus 与中立指标出口及可选原生窗口通知。静态节点须匹配原目录模板，NewDynamicQuery 固定受信 Build 并核对每次最终结构 SQL 与绑定。不提供条件模板字符串解析、SQL foreach DSL、异步拥有型行流、独立流指标、Mapper 宏或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态与受信动态只读查询、首行与标量查询、显式参数化集合、首行与标量缓存、同步缓冲和真实只读游标消费、事务内写命令与 RETURNING、独立的原生窗口、逻辑及专用流统计、有界 Prometheus 与中立指标出口及可选原生窗口通知。静态节点须匹配原目录模板，NewDynamicQuery 固定受信 Build 并核对每次最终结构 SQL 与绑定。不提供条件模板字符串解析、SQL foreach DSL、异步拥有型行流、独立流指标、Mapper 宏或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步只读游标消费
 
@@ -376,7 +376,39 @@ QueryError 保留 StageMapping、StageConsumer 或后续 StageStatement 的原�
 时的解码、消费与 defer 等待；回调错误也属于该原生窗口的失败，但没有实际 SQLite 返回码时保持
 native_failure_code=0，不能据窗口失败推断引擎故障。完整成功时 Native.Rows 为实际消费完的原生行数，
 失败前部分交付不充当完整成功行数。逻辑窗口继续覆盖原 Source 终态日志，不提供独立消费者空闲指标。
-当前入口同步完成，不交付异步拥有型 iterator、提前成功停止或独立空闲计时器。
+来源的 StreamIdleTimeout 从每行复制完成起限制解码与消费，下一行取得新窗口，但方法总期限不续期。
+取消只撤销行访问资格；不终止尚未退出的宿主代码，不提前 finalize 或归还文件。
+当前入口同步完成，不交付异步拥有型 iterator 或提前成功停止。
+
+## 独立流方法与观察
+
+`NewStreamQuery(ctx, client, StreamQueryConfig[T])` 将静态只读模板、必填 Row Decode 和原来源绑定为
+专用同步流。配置字段与 QueryConfig 相同，目录必须明确 `Operation: "stream"`，Options.Write=false，
+TxMode 仍按 auto/mandatory/never 核对。普通 NewQuery 只接受 query 方法，两个身份不能互换；
+专用流不提供缓存、动态 Build、写返回或连接控制权。
+
+`stream.Run(ctx, args, consume)` 返回 `(StreamResult, error)`。Rows 记录已经进入消费者的业务行，
+即使该次消费失败也保留该行；Exhausted 仅在完整 EOF 和最终来源复验均成功时为 true。
+消费失败、后续 SQL 失败或取消不撤回之前的外部副作用，原事务仍保留失败资格并完成真实回滚。
+该入口使用相同的逐行原生累计预算、封闭 Row、消费期限及实际退出责任。
+
+`client.Streams()` 或固定的 `client.StreamReader().Snapshot()` 只返回原目录 stream 方法的
+core.MapperStreamSnapshot，普通 query 方法不产生流占位或补计；读者不授予 SQL 或观察登记权限，
+来源关闭或公开 client 重赋值后仍可读取原历史。StreamStatistics 另记录观察未登记的 Skipped 及饱和事实。
+观察不可用时在同一来源责任内记录有限 WARN 与恢复 INFO，实际 SQL 继续按原裁决执行。
+
+流窗口从取得原连接且参数和 statement 完整成立后开始，到真实游标 finalize 与同步原生收尾结束，
+不包含取池等待。TimeToFirstRow 在首个完整映射值进入消费者时记录，空结果没有首行样本。
+Rows 在终态累计已经进入消费者的部分行；Open 保留到该流正文及消费者全部 defer 实际退出。
+Completed 分别记录完整、停止、错误、取消与 panic；当前同步入口不提供成功提前停止。
+用户解码或消费错误保留错误分类，不因随后来源保护产生的取消而降级；已知原生期限或取消另行计数。
+
+Lifetime 等于 Active 与 Consumer 之和，Consumer 仅包含用户消费函数及其 defer，Decode 属于 Active。
+三组时长分别对应成功、错误与取消，生命周期桶使用 core.MapperStreamLifetimeBounds；首行使用
+core.MapperCallLatencyBounds。慢判定只使用 Active，阈值取构造时冻结的 NativeSlowThresholds 数值。
+原 NativeDuration 仍包含解码和消费占用，两个慢计数分别保留，不能互换。
+流 Open 为零不证明外层事务已提交，也不证明外层 Source 日志及文件关闭已经完成；真实关闭仍等待原 owner。
+当前独立流观察提供只读快照，逻辑与原生指标出口不补造流指标。
 
 ## 同步缓冲消费
 

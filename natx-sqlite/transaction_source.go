@@ -200,7 +200,7 @@ func (s *dataSourceState) runTransaction(budget dataSourceBudget, acquireDeadlin
 		returned = true
 		return err
 	}
-	if err = child.owner.state.retainTransaction(); err != nil {
+	if err = child.owner.state.retainControlCall(); err != nil {
 		returned = true
 		return err
 	}

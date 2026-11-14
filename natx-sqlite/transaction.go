@@ -256,10 +256,10 @@ func (t *transactionState) cleanup() {
 	}
 }
 
-// retainTransaction 业务作用：从BEGIN之前到真实终态日志之后保活原生，停止不能在事务清理时并发析构C句柄。
+// retainControlCall 业务作用：在框架控制流程及其终态日志期间保活原生，停止不能并发析构仍承担事务清理或维护的C句柄。
 // 参数说明: 无。
 // 返回：原连接仍接纳且活动容量足够时登记一次真实责任；失败无C调用，成功须恰一次finishOperation。
-func (s *connectionState) retainTransaction() error {
+func (s *connectionState) retainControlCall() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping || s.closed || s.preparing {

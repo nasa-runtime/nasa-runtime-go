@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、单语句 SQL、同步连接借用、环境事务、磁盘/WAL 压力准入和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。当前没有 Mapper、迁移或备份 API。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、单语句 SQL、连接借用、环境事务、存储压力准入、受管 checkpoint 和真实生命周期管理。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。当前没有 Mapper、迁移或备份 API。
 
 ## 独立数据源与池
 
@@ -122,7 +122,29 @@ err = source.Transaction(requestContext, natxsqlite.TransactionImmediate, func(s
 
 `source.Snapshot().Storage` 不执行 IO，提供最近已发布样本：Observed、Sequence、AvailableBytes、WALBytes、Pressure、ObservationFailed 和三个固定类别的 Suppressed 计数。Pressure 为 StorageHealthy、StorageLowSpace、StorageWALLimit 或 StorageUnavailable；Suppressed 顺序为低空间、WAL、统计失证。失败保留前次成功字节值并标记失证，不能把它们当成当前可用容量。关闭后快照仍只是历史事实。
 
-并发采样按开始时固定序号发布，迟到旧样本不能覆盖后来已发布状态；观测日志后还会复验最近已知压力，不能因日志阻塞继续使用旧健康证据。事件限频与状态发布同序裁决，输出在控制锁外。没有后台空间扫描、自动 WAL 删除或持续空间承诺；闲置来源不会自行更新快照，可通过受管只读查询取得新样本。当前没有公共 checkpoint 入口，正常关闭并重新建立来源或其它受控维护后，只有新的真实采样才构成压力恢复证据。
+并发采样按开始时固定序号发布，迟到旧样本不能覆盖后来已发布状态；观测日志后还会复验最近已知压力，不能因日志阻塞继续使用旧健康证据。事件限频与状态发布同序裁决，输出在控制锁外。没有后台空间扫描、自动 WAL 删除或持续空间承诺；闲置来源不会自行更新快照，可通过受管只读查询取得新样本。正常关闭并重新建立来源或下述受管 checkpoint 后，只有新的真实采样才构成压力恢复证据。
+
+## 受管 checkpoint
+
+关闭 owner 另提供固定维护入口 `owner.Checkpoint(ctx, mode)`；普通 `DataSource` 使用句柄不取得这项维护权。维护 context 必须独立于 SQLite 或 natx 的受管 SQL 作用域，拒绝会先保留原域失败；只读来源和未知模式拒绝，停机后不能开始新维护。
+
+```go
+result, err := owner.Checkpoint(maintenanceContext, natxsqlite.CheckpointTruncate)
+if err != nil {
+    return err
+}
+_ = result
+```
+
+`CheckpointPassive` 是零值，另外支持 `CheckpointFull`、`CheckpointRestart` 和 `CheckpointTruncate`，对应 SQLite 原生四种策略。PASSIVE 不等待读者释放快照；其它模式等待仍受原 BusyTimeout、请求期限与 OperationTimeout 约束。维护门、取池、真实原生调用、存储采样和终态日志共享进入时固定的预算，AcquireTimeout 也从本次调用开始，不因维护门等待重置。
+
+同一来源的 checkpoint 串行，维护门保留至实际原生、context 与终态日志退出。其它业务连接仍按原规则执行，活跃读取快照可能使 checkpoint 只能部分回写或返回忙碌。维护同样计入最大 64 项来源调用；Snapshot.ActiveCalls 包含等待维护门的调用，Waiting 只描述已经进入池队列的申请。
+
+`CheckpointResult.Busy` 只表示原生返回 SQLITE_BUSY；BUSY 是有效结果，不使原来源失效或撤销此前提交。WALFrames 和 CheckpointedFrames 是独立 `*uint32`，nil 表示引擎未提供（例如 DELETE 数据库），不是零帧。PASSIVE 即使 Busy 为 false，也可能已回写帧数少于 WAL 帧数；不能据此声称全部完成。TRUNCATE 在引擎条件成立后截短 WAL，组件不直接删除活动日志，也不保证未来 WAL 不再增长。
+
+`CheckpointError` 默认展示只给固定摘要，可显式识别固定原因和取消。MayHaveChanged 表示原生调用已开始，Completed 表示原生已返回有效 OK/BUSY 结果；二者都不代表所有帧已回写。NativeCode 只有对应原生调用返回后才有含义。取消、原文件复验或日志后的交付失败可以发生在实际 checkpoint 完成之后，错误仍保留这些证据，不自动重试。维护截止撤销后续资格，当前调用仍等待同步 C、context 和日志真实退出，不用后台任务提前返回；owner.Close 的观察期限可以结束单次等待，但不能释放这些仍在使用的责任。
+
+checkpoint 绕过业务写压力门禁以保留恢复路径，完成后按真实文件状态刷新 Storage 快照；这不绕过来源停止、文件身份或原预算。源引擎或策略失败先停止来源；普通 busy 保留业务读取与后续维护资格。当前仅提供固定 checkpoint，不开放任意 PRAGMA、原生句柄、文件替换、备份或恢复权限。
 
 ## 文件权威
 
@@ -251,7 +273,7 @@ _ = result.Rows
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行上述受管准备，显式 `Run` 执行业务 SQL，`Transaction` 才组织受管事务。当前不提供全局命名注册、应用装配、流消费、迁移/维护、Mapper、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行上述受管准备，显式 `Run` 执行业务 SQL，`Transaction` 才组织受管事务。当前不提供全局命名注册、应用装配、流消费、迁移、完整性检查、备份恢复、Mapper、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

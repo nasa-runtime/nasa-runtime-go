@@ -101,13 +101,14 @@ func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (own
 			FileOwnerID: file.state.id,
 			Name:        name,
 		},
-		options:  options,
-		file:     file,
-		root:     root,
-		children: make(map[uint64]*sourceConnection),
-		stopped:  make(chan struct{}),
-		changed:  make(chan struct{}),
-		done:     make(chan struct{}),
+		options:     options,
+		file:        file,
+		root:        root,
+		children:    make(map[uint64]*sourceConnection),
+		maintenance: make(chan struct{}, 1),
+		stopped:     make(chan struct{}),
+		changed:     make(chan struct{}),
+		done:        make(chan struct{}),
 	}
 	file.state.mu.Lock()
 	file.state.nativeLimit = options.MaxConnections

@@ -420,7 +420,9 @@ _ = result.Rows
 
 单语句边界由实际 SQLite prepare 的尾部编译确认，允许尾部空白、注释及 trigger 内分号，拒绝第二条语句或非法尾部。只读声明须同时通过原生 authorizer 与 `sqlite3_stmt_readonly`，写入必须显式设 `Write: true`，只读文件拒绝写合同。业务不取得事务或维护权限：BEGIN/COMMIT/ROLLBACK/SAVEPOINT、ATTACH/DETACH、TEMP/虚表、独立 PRAGMA、动态扩展及危险文件函数、`_sqlx_migrations` 写入均在真正编译或重新编译时拒绝。单条 ALTER ADD COLUMN CHECK 只允许引擎本身所需的 quick_check，不把该临时权限带给尾部或下一调用。
 
-`SQLResult` 只有完整消费、实际 finalize、安全策略恢复、原身份及最终预算复验通过才交付；失败不返回部分行。Columns、Rows、文本和 BLOB 均可独立持有，不包含仍借用原生内存的视图。读取的实数须有限，文本须 UTF-8。`ReadOnly` 是实际编译事实，`Changes` 为本条执行期间的 `sqlite3_total_changes64` 差值，包含 trigger 与外键级联影响；获取具体新主键应显式使用 RETURNING，不推断历史 last_insert_rowid。
+`SQLResult` 只有完整消费、实际 finalize、安全策略恢复、原身份及最终预算复验通过才交付；失败不返回部分行。Columns、Rows、文本和 BLOB 均可独立持有，不包含仍借用原生内存的视图。读取的实数须有限，文本须 UTF-8。`ReadOnly` 是实际编译事实，`Changes` 为本条执行期间的 `sqlite3_total_changes64` 差值，包含 trigger 与外键级联影响。
+
+`DirectChanges` 是本条 INSERT、UPDATE 或 DELETE 直接影响的行数，按 `sqlite3_changes64` 读取，不包含 trigger、外键动作或 REPLACE 为解决冲突而删除的行；通过 INSTEAD OF trigger 写视图的直接影响量为零。没有本条累计变更时归零，避免 SELECT、DDL 或 CREATE TABLE AS SELECT 继承连接上一次 DML 的计数；不一致或负计数拒绝交付。两种计数都不是外层事务提交证明，也不能用于估算完整磁盘写入量。获取具体新主键应显式使用 RETURNING，不推断历史 last_insert_rowid。
 
 `ExecutionError` 支持 `errors.Is` 识别固定类别及取消/期限。`MayHaveWritten` 表示非只读 statement 已进入实际 step，失败不能据此推断提交或回滚。锁竞争、结果过限、取消、finalize、身份检查、context 回调或终态日志期间都可能发生在写入之后；返回失败或没有结果不证明数据未提交。写入开始后的正常失败会先停止这一连接复用，再记录固定诊断。宿主须核对实际数据库事实或执行自身幂等/补偿规则，不能直接重试。context 或日志异常退出同样撤销连接准入并沿 defer 完成真实责任。
 

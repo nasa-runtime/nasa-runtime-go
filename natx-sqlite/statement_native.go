@@ -15,7 +15,7 @@ import (
 // 参数说明：
 // - plan：原冻结SQL、绑定及读写/结果预算。
 // - budget：原固定执行预算，原生回调只读取其纯框架状态。
-// 返回：独立完整结果与可能已写入事实；失败不交付部分行，取消也等待实际step/finalize返回。
+// 返回：独立完整结果、直接及累计影响量与可能已写入事实；失败不交付部分行，取消也等待实际step/finalize返回。
 func (b *sqliteConnectionBackend) execute(plan *statementState, budget statementBudget) (result *SQLResult, mayWrite bool, err error) {
 	if b.transaction != budget.transaction || (sqlite.Xsqlite3_get_autocommit(b.tls, b.connection) != 0) != (budget.transaction == nil) {
 		budget.connection.stop()
@@ -163,6 +163,17 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 		result.Rows = append(result.Rows, row)
 	}
 	result.Changes = sqlite.Xsqlite3_total_changes64(b.tls, b.connection) - before
+	if result.Changes < 0 {
+		return nil, mayWrite, ErrStatementResult
+	}
+	if result.Changes > 0 {
+		// 无本条变更的SELECT或DDL会保留连接上次DML计数，只在本条累计变更成立时读取直接影响量。
+		// trigger及外键动作只进入累计值，INSTEAD OF视图写入的直接影响量仍为零。
+		result.DirectChanges = sqlite.Xsqlite3_changes64(b.tls, b.connection)
+		if result.DirectChanges < 0 || result.DirectChanges > result.Changes {
+			return nil, mayWrite, ErrStatementResult
+		}
+	}
 	return result, mayWrite, nil
 }
 

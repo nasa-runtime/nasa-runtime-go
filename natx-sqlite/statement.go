@@ -64,10 +64,11 @@ type statementState struct {
 }
 
 type SQLResult struct {
-	Columns  []string
-	Rows     [][]SQLValue
-	ReadOnly bool
-	Changes  int64
+	Columns       []string
+	Rows          [][]SQLValue
+	ReadOnly      bool
+	Changes       int64
+	DirectChanges int64
 }
 
 // ExecutionError 只保存固定失败类别与已开始写入的可能性，不保存SQLite错误正文或SQL材料。

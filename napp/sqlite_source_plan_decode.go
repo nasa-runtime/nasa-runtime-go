@@ -15,7 +15,7 @@ import (
 // 参数说明：
 // - name：已经验证的原来源身份。
 // - value：原完整来源对象副本。
-// 返回：完整声明或固定拒绝；事务总期限和业务结果上限分别冻结，尚无对应执行能力的流闲置策略明确拒绝，不折叠成普通操作预算。
+// 返回：完整声明或固定拒绝；事务总期限、同步逐行消费期限和业务结果上限分别冻结，不折叠成普通操作预算。
 func parseSQLiteSourceDeclaration(name string, value any) (SQLiteSourceDeclaration, error) {
 	object, valid := value.(map[string]any)
 	if !valid || len(object) > 15 || object["driver"] != "sqlite" {
@@ -44,7 +44,7 @@ func parseSQLiteSourceDeclaration(name string, value any) (SQLiteSourceDeclarati
 				return SQLiteSourceDeclaration{}, err
 			}
 			declaration.Migration = settings
-		case "max_connections", "min_connections", "acquire_timeout_ms", "connect_timeout_ms", "operation_timeout_ms", "transaction_timeout_ms", "min_free_bytes", "max_wal_bytes", "max_result_rows", "max_result_bytes":
+		case "max_connections", "min_connections", "acquire_timeout_ms", "connect_timeout_ms", "operation_timeout_ms", "transaction_timeout_ms", "stream_idle_timeout_ms", "min_free_bytes", "max_wal_bytes", "max_result_rows", "max_result_bytes":
 			number, valid := sqliteSourceConfigUnsigned(value)
 			if !valid {
 				return SQLiteSourceDeclaration{}, ErrSQLiteSourcePlanInvalid
@@ -52,8 +52,6 @@ func parseSQLiteSourceDeclaration(name string, value any) (SQLiteSourceDeclarati
 			if err := setSQLiteSourceNumber(&declaration.Source, field, number); err != nil {
 				return SQLiteSourceDeclaration{}, err
 			}
-		case "stream_idle_timeout_ms":
-			return SQLiteSourceDeclaration{}, ErrSQLiteSourcePlanUnsupported
 		default:
 			return SQLiteSourceDeclaration{}, ErrSQLiteSourcePlanInvalid
 		}
@@ -163,11 +161,15 @@ func setSQLiteSourceNumber(options *sqlite.DataSourceOptions, field string, numb
 		options.MinFreeBytes = number
 	case "max_wal_bytes":
 		options.MaxWALBytes = number
-	case "transaction_timeout_ms":
+	case "transaction_timeout_ms", "stream_idle_timeout_ms":
 		if number < 1 || number > uint64(time.Hour/time.Millisecond) {
 			return ErrSQLiteSourcePlanInvalid
 		}
-		options.TransactionTimeout = time.Duration(number) * time.Millisecond
+		if field == "transaction_timeout_ms" {
+			options.TransactionTimeout = time.Duration(number) * time.Millisecond
+		} else {
+			options.StreamIdleTimeout = time.Duration(number) * time.Millisecond
+		}
 	case "max_result_rows":
 		if number < 1 || number > sqlite.MaxStatementRows {
 			return ErrSQLiteSourcePlanInvalid

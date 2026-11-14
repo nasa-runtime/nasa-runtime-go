@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、显式参数化集合、首行与标量缓存、显式事务内写返回、同步逐行结果消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步逐行结果消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -109,6 +109,35 @@ func LoadIDs(ctx context.Context, source *sqlite.DataSource, minimum int64) ([]i
 
 One 和 Optional 不验证唯一性，也不向 SQL 自动添加 LIMIT。底层仍完整消费全部原生结果并执行全部行数与字节预算检查；只需要首行时应在受信模板中明确 LIMIT。
 
+## 受信运行期 SQL 构造
+
+`NewDynamicQuery(ctx, client, DynamicQueryConfig[T])` 将同步 Build 固定到原方法与只读来源，返回同样支持
+Run、One、Optional 和 ForEach 的 Query。配置保留 Method、Nodes、Options 和必填 Row Decode，另有
+MaxArguments 与 `Build func(context.Context, []sqlite.SQLValue) ([]core.SQLNode, []sqlite.SQLValue, error)`。
+Build 和 MaxArguments 在构造时固定；构造不调用 Build、不 prepare SQL。
+
+Nodes 必须渲染为原目录 SQLTemplate，作为该方法的静态基线声明。实际每次 SQL 由 Build 交付，
+不要求等于基线；基线文本不表示所有实际 SQL，也不决定运行期输入数量。MaxArguments 为 0 至 32766，
+限制 Run 等入口的业务输入项数，Build 自行核对具体数量、类型与条件组合。有效输入先按原生类型与
+累计字节政策检查，并复制 BLOB 和文本，再交付给 Build；Build 可以修改该私有副本。
+
+Build 应由应用受信代码实现，SQLText 仅来自静态文本或白名单，业务值使用 SQLBind 或非空
+SQLBindList，并按相同顺序交付实际 SQLValue。可用 `SQLTrim.ApplySQLite` 合成条件片段，例如
+Prefix 为 `WHERE `、PrefixOverrides 为 `AND`/`OR`，按非 NULL 输入追加结构绑定及实际值；条件全空时
+不输出 WHERE。组件不会判断任意请求文本是否受信，不能把用户 SQL 拼入 SQLText。
+
+原 Source 先核对 auto/mandatory/never 及跨来源资格，才进入 Build。构造、全部 defer、最终结构渲染、
+参数冻结、真实执行、完整结果核对、Decode、消费与终态日志共用原固定总期限及真实责任。
+最终 SQL 的方言、字节与节点预算、绑定数和完整类型均须通过，SQL 与实际参数作为同一组冻结后才
+进入原生 prepare；实际只读性继续由 authorizer 与 statement readonly 核对，不凭基线或 SQL 前缀授予。
+Build 错误归 StagePlanning，明确框架输入拒绝归 StageArguments；尚未 prepare 不计原生执行尝试。
+失败保留原事务拒绝，即使上层吞错也必须回滚；不自动重试构造或重放 SQL。
+
+该入口提供显式受信构造，无模板字符串解析、Mapper 宏、动态写命令或动态标量声明。
+NewCachedQuery、NewCachedFirstQuery 和 NewCachedScalarQuery 拒绝动态查询，静态基线摘要不能代替
+最终 SQL 的缓存身份。One 和 ForEach 仍遵守完整原生结果预算，构造者自行分配的业务对象内存不受
+SQL 节点或结果字节预算约束；等待超时也不代表 Build 及其 defer 已退出。
+
 ## 显式写返回查询
 
 `NewReturningQuery(ctx, client, ReturningQueryConfig[T])` 为 INSERT、UPDATE 或 DELETE 的 RETURNING 结果
@@ -160,7 +189,7 @@ Timeout 从每次方法调用开始固定，取请求、来源和方法期限的
 ## 集合缓存与来源隔离
 
 `NewCachedQuery(ctx, query, CachedQueryConfig[T])` 把现有 `Query[T]` 绑定为只缓存 `Run` 的集合声明。
-query须为auto或never、普通只读行查询；mandatory、标量和写返回声明拒绝。
+query须为auto或never、普通静态只读行查询；mandatory、动态、标量和写返回声明拒绝。
 构造时冻结原query/cache/codec/目录、参数合同、可选TTL和后缀，不执行SQL、缓存或宿主codec。
 
 | 配置项 | 合同 |

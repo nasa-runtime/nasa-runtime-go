@@ -31,6 +31,7 @@ const (
 	StageCacheRewrite
 	StageCacheResult
 	StageCacheStale
+	StagePlanning
 )
 
 type QueryError struct {
@@ -68,7 +69,8 @@ type queryState[T any] struct {
 	decode      func(context.Context, Row) (T, error)
 	policy      queryPolicy
 	native      sqlite.StatementObserver
-	faults      [17]nalog.EventGate
+	dynamic     *dynamicQueryPlan
+	faults      [18]nalog.EventGate
 }
 
 type queryContext struct {
@@ -169,7 +171,7 @@ func newQuery[T any](ctx context.Context, client *Client, config QueryConfig[T],
 // Run 业务作用：在原受管执行回调内完整查询并映射为独立业务集合，不把解码或诊断移到Source责任之外。
 // 参数说明：
 // - ctx：方法冻结的auto/mandatory/never资格与原取消，所有阶段取更早固定期限。
-// - args：按结构绑定顺序提供的显式SQLValue，对象图在调用期间须稳定，不做宿主隐式转换。
+// - args：静态查询按结构绑定顺序提供，动态查询按原Build业务输入合同提供显式SQLValue；对象图在调用期间须稳定，不做宿主隐式转换。
 // 返回：完整业务集合，空集合合法；失败无部分值，原活跃域在观察前已拒绝，不自动重试或创建事务。
 func (q *Query[T]) Run(ctx context.Context, args []sqlite.SQLValue) ([]T, error) {
 	return q.run(ctx, args, queryDelivery[T]{})
@@ -178,7 +180,7 @@ func (q *Query[T]) Run(ctx context.Context, args []sqlite.SQLValue) ([]T, error)
 // One 业务作用：只映射完整查询结果的首行，缺失必须在原执行域内保留失败而非在返池后追加。
 // 参数说明：
 // - ctx：原请求及方法传播资格。
-// - args：有序显式SQLite参数。
+// - args：原静态绑定或动态Build业务输入组的有序显式SQLite值。
 // 返回：首个业务值；未命中ErrNotFound并保护原事务，不验证唯一性，全部原生行仍须完整消费及预算核对。
 func (q *Query[T]) One(ctx context.Context, args []sqlite.SQLValue) (T, error) {
 	values, err := q.run(ctx, args, queryDelivery[T]{
@@ -195,7 +197,7 @@ func (q *Query[T]) One(ctx context.Context, args []sqlite.SQLValue) (T, error) {
 // Optional 业务作用：读取可缺失首行，合法空结果不转为事务失败。
 // 参数说明：
 // - ctx：原请求及方法传播资格。
-// - args：有序显式SQLite参数。
+// - args：原静态绑定或动态Build业务输入组的有序显式SQLite值。
 // 返回：存在时值与true，空时零值与false；任何真实执行或映射失败不交付部分值。
 func (q *Query[T]) Optional(ctx context.Context, args []sqlite.SQLValue) (T, bool, error) {
 	values, err := q.run(ctx, args, queryDelivery[T]{
@@ -211,7 +213,7 @@ func (q *Query[T]) Optional(ctx context.Context, args []sqlite.SQLValue) (T, boo
 // ForEach 业务作用：在原执行域内逐行映射和同步消费完整有界原生缓冲结果，不另行积累业务T集合。
 // 参数说明：
 // - ctx：原请求与方法事务资格，原总期限同时覆盖完整消费。
-// - args：稳定有序SQLValue，完整原生结果预算通过后才进入第一个消费回调。
+// - args：稳定有序的静态绑定或动态Build业务输入SQLValue，完整原生结果预算通过后才进入第一个消费回调。
 // - consume：必填同步业务消费，Row在调用前已封闭；不得把异步工作误认为本回调已完成。
 // 返回：全部消费成功才nil；空结果合法，消费失败先撤权并保留原域失败，已发生业务副作用不能据此推断已撤回。
 func (q *Query[T]) ForEach(ctx context.Context, args []sqlite.SQLValue, consume func(context.Context, T) error) error {
@@ -295,7 +297,7 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 		stage = StageArguments
 		if delivery.each && delivery.consume == nil {
 			stage, cause = StageConsumer, ErrInvalid
-		} else if len(args) != state.binds {
+		} else if state.dynamic == nil && len(args) != state.binds || state.dynamic != nil && len(args) > state.dynamic.maximum {
 			cause = ErrArgumentCount
 		} else {
 			var statement *sqlite.Statement
@@ -305,7 +307,11 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 				parameters, field, cause = cache.arguments(args)
 			}
 			if cause == nil {
-				statement, cause = sqlite.NewStatement(state.sql, parameters, state.options)
+				if state.dynamic == nil {
+					statement, cause = sqlite.NewStatement(state.sql, parameters, state.options)
+				} else {
+					statement, cause = state.prepareDynamic(mappingContext, parameters, &stage)
+				}
 			}
 			if cause == nil {
 				load := func() ([]T, *sqlite.SQLResult, error) {

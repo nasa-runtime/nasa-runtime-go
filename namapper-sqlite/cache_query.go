@@ -47,7 +47,7 @@ type cachedQueryState[T any] struct {
 // NewCachedQuery 业务作用：冻结原SQLite集合查询、缓存、codec、业务域和精确参数合同，防止命中切换来源或绕过事务。
 // 参数说明：
 // - ctx：独立启动预算，不允许任何受管SQL域。
-// - query：原auto或never只读集合，不能是标量或写返回声明。
+// - query：原auto或never静态只读集合，不能是动态、标量或写返回声明。
 // - config：原缓存及codec、HasCachedQuery目录项、完整sqlite来源业务域、可选TTL/后缀、固定Int64/Float64/Text/Bytes可空参数和错误政策。
 // 返回：不执行SQL或缓存的不可变声明；随机owner身份不可用时仍可构造并永久旁路共享缓存，不转授owner关闭权。
 func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedQuery[T], error) {
@@ -57,7 +57,7 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // newCachedQuery 业务作用：按固定集合、首行或单列首值合同冻结原缓存声明，结果形状不能由请求或宿主codec替换。
 // 参数说明：
 // - ctx：独立启动预算。
-// - query：原auto或never只读声明，标量形状须由原NewScalarQuery建立。
+// - query：原auto或never静态只读声明，标量形状须由原NewScalarQuery建立，动态SQL不能使用基线缓存身份。
 // - config：完整原来源缓存、codec、业务域、参数、TTL及错误政策。
 // - shape：包内固定结果形状，用于字段与封套隔离，首行仍保留完整Native容量。
 // 返回：完整不可变声明或固定拒绝，不访问后端、不转授原Source或事务权限。
@@ -73,7 +73,7 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 	if shape == cacheScalar {
 		columns = 1
 	}
-	if shape > cacheScalar || state.requirement == sqlite.TransactionRequired || state.policy.write || state.policy.columns != columns || len(config.Parameters) != state.binds || !strings.HasPrefix(config.Namespace, prefix) || len(config.Namespace) <= len(prefix) || config.CacheErrors != core.MapperCacheErrorsStrict && config.CacheErrors != core.MapperCacheErrorsBypass {
+	if shape > cacheScalar || state.dynamic != nil || state.requirement == sqlite.TransactionRequired || state.policy.write || state.policy.columns != columns || len(config.Parameters) != state.binds || !strings.HasPrefix(config.Namespace, prefix) || len(config.Namespace) <= len(prefix) || config.CacheErrors != core.MapperCacheErrorsStrict && config.CacheErrors != core.MapperCacheErrorsBypass {
 		observePreparation(false)
 		return nil, ErrInvalid
 	}

@@ -11,6 +11,7 @@ type StatementReport struct {
 	StepStarted    bool
 	NativeReturned bool
 	NativeDuration time.Duration
+	FailureCode    uint32
 }
 
 type statementEvidence struct {

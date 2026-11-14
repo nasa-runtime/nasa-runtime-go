@@ -337,8 +337,12 @@ func claimStatementBytes(remaining *int, size int) bool {
 // 参数说明：
 // - code：实际SQLite返回码，含扩展状态时仅按固定主类别裁决。
 // - budget：当前原预算，用于区别合作式取消与真正执行失败。
-// 返回：固定失败或原取消/期限；不记录原始SQLite错误、SQL或绑定，不进行SQL重放。
+// 返回：固定失败或原取消/期限；可选报告保留本条首个实际失败码，不读取引擎错误正文、SQL或绑定，不进行SQL重放。
 func nativeStatementFailure(code int32, budget statementBudget) error {
+	if budget.evidence != nil && budget.evidence.report.FailureCode == 0 && code > 0 && code != sqlite.SQLITE_ROW && code != sqlite.SQLITE_DONE {
+		// 先保留引擎实际返回的数值证据，再裁决取消归类；后续取消或收尾不能覆盖本条首因，也不借此推断提交。
+		budget.evidence.report.FailureCode = uint32(code)
+	}
 	primary := code & 0xff
 	expired := budget.interrupted()
 	switch primary {

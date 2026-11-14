@@ -6,7 +6,7 @@
 
 本项目将资源准备、业务准入、实际执行与关闭责任放进可组合的流程。启动失败在开放业务前返回；等待超时不会提前归还仍在使用的容量；任务和借用真实退出后再关闭依赖。SQL 提交未知、Redis 消费确认与 Saga 发起结果保留各自的事实边界，避免把响应超时解释成没有副作用。
 
-Go 与 Rust 项目按相同的业务概念组织文档和组件，实际能力、公开 API 与配置各自以源码为准。Go 当前使用显式构造与接线，提供 MySQL 与 PostgreSQL Mapper 的强类型查询、写命令、参数化缓存和观测入口。统一 YAML/feature 自动装配、Mapper 宏、SQLite Mapper、Kafka、RedisJob 和完整 Saga 服务端尚未提供。各组件 README 明确支持范围，不能从相同名称推导全部能力等价。
+Go 与 Rust 项目按相同的业务概念组织文档和组件，实际能力、公开 API 与配置各自以源码为准。Go 当前使用显式构造与接线，提供 MySQL 与 PostgreSQL Mapper 的强类型查询、写命令、参数化缓存和观测入口，以及固定来源的 SQLite 强类型只读集合与首行查询。统一 YAML/feature 自动装配、Mapper 宏、Kafka、RedisJob 和完整 Saga 服务端尚未提供。各组件 README 明确支持范围，不能从相同名称推导全部能力等价。
 
 | 从哪里开始 | 中文 | English |
 | --- | --- | --- |
@@ -53,6 +53,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nanotify-core](nanotify-core/README.md) | `nasa/nanotify-core` | 渠道中立的有界只读通知、冻结部署身份、稳定失败与显式安全重试证据、有限宿主预算、一次安装的可选进程直接入口与固定目录的有界通知队列、唯一终态观察与完整中立指标Reader；业务自行提供通知服务适配 |
 | [namapper](namapper/README.md) | `nasa/namapper` | 固定MySQL来源的强类型集合/单行/标量查询、显式参数化集合、首行与标量缓存及同源UTC微秒时间、日历日期、钟面时间与受检JSON参数、原事务绕过、同步逐行结果流、auto/mandatory/never查询连接选择、mandatory写命令、显式有界提交后缓存清理与独立结果、受控Scan、无符号结果、数据库尝试、流首行/消费占用、慢执行计数与每方法冷却日志、按方法分类隔离的错误日志及结构化代码、原来源完整取池与实际事务独占槽统计和可选日志、实际资格拒绝计数与独立指标读者、真实终态的慢SQL与执行错误有界通知、结构化指标源与有界Prometheus文本、实际缓存事件只读快照及独立缓存指标和中立桥；不创建池或隐式事务 |
 | [namapper-pgsql](namapper-pgsql/README.md) | `nasa/namapper-pgsql` | 固定PostgreSQL来源的强类型集合/单行/标量查询、显式参数化集合、首行与标量缓存及同源UTC微秒时间、日历日期、钟面时间与受检JSON参数、原事务绕过、同步逐行结果流及DML命令、pq/pgx驱动、auto/mandatory/never查询连接选择、mandatory写命令、显式有界提交后缓存清理与独立结果、真实prepared绑定、受控Scan、影响量门禁、数据库尝试、流首行/消费占用、慢执行计数与每方法冷却日志、按方法分类隔离的错误日志及结构化代码、原来源完整取池与实际事务独占槽统计和可选日志、实际资格拒绝计数与独立指标读者、真实终态的慢SQL与执行错误有界通知、结构化指标源与有界Prometheus文本、实际缓存事件只读快照及独立缓存指标和中立桥；不创建池或自动事务 |
+| [namapper-sqlite](namapper-sqlite/README.md) | `nasa/namapper-sqlite` | 固定原SQLite来源与静态目录的强类型只读集合、首行及可缺失首行查询，结构绑定、auto/mandatory/never传播，原执行域覆盖映射和日志，封闭行令牌与失败撤权；不创建池或自动事务 |
 | [namigrate](namigrate/README.md) | `nasa/namigrate` | 固定原生MySQL同会话迁移门禁、冻结SQLx脚本、显式Apply与dirty保护、提交未知及确认下界、有界历史与真实关闭 |
 | [namigrate-pgsql](namigrate-pgsql/README.md) | `nasa/namigrate-pgsql` | 固定原生PostgreSQL会话锁迁移门禁、精确schema与事务Apply、非事务三态完成证据与单次阶段预算、确认下界及未知事实、有界历史与真实关闭 |
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL/PostgreSQL同事务幂等、Redis有界TTL响应重放 |

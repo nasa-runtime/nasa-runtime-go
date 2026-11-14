@@ -1,0 +1,106 @@
+// Package namappersqlite 提供固定SQLite来源、静态方法与受检只读SQL的显式强类型查询。
+// 实际SQL和完整物化结果的同步映射在原受管执行域内完成，不创建隐式事务或交付原生控制权。
+package namappersqlite
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+
+	core "nasa/namapper-core"
+	sqlite "nasa/natx-sqlite"
+)
+
+var ErrInvalid = errors.New("namapper-sqlite: invalid declaration")
+var ErrMethodMismatch = errors.New("namapper-sqlite: method does not match bound query")
+var ErrQueryFailed = errors.New("namapper-sqlite: query failed")
+var ErrArgumentCount = errors.New("namapper-sqlite: argument count mismatch")
+var ErrNotFound = core.ErrMapperNotFound
+
+type ClientConfig struct {
+	Source  *sqlite.DataSource
+	Catalog *core.MapperMethodCatalog
+}
+
+type Client struct {
+	state *clientState
+}
+
+type clientState struct {
+	source   sqlite.DataSource
+	identity sqlite.DataSourceIdentity
+	catalog  core.MapperMethodCatalog
+}
+
+// NewClient 业务作用：冻结真实SQLite来源与静态方法目录，旧client不按名称回退到同名新owner或其它driver。
+// 参数说明：
+// - ctx：独立启动context，不能处于任何受管SQL域。
+// - config：已准备来源与同一SQLite来源的受信有界目录，调用期间不得修改公开配置。
+// 返回：完整绑定client；来源、目录或资格不符拒绝，不创建连接、安装全局目录或接管owner。
+func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
+	if ctx == nil || config.Source == nil || config.Catalog == nil {
+		observePreparation(false)
+		return nil, ErrInvalid
+	}
+	source, catalog := *config.Source, *config.Catalog
+	identity, err := source.Identity()
+	if err != nil || identity.OwnerID == 0 {
+		observePreparation(false)
+		return nil, ErrInvalid
+	}
+	methods, err := catalog.Methods()
+	if err != nil {
+		observePreparation(false)
+		return nil, ErrInvalid
+	}
+	for _, method := range methods {
+		description, err := method.Description()
+		if err != nil || description.Driver != "sqlite" || description.Datasource != identity.Name {
+			observePreparation(false)
+			return nil, ErrMethodMismatch
+		}
+	}
+	if _, err := source.CheckTransactionScope(ctx, sqlite.TransactionForbidden); err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	client := &Client{state: &clientState{
+		source:   source,
+		identity: identity,
+		catalog:  catalog,
+	}}
+	observePreparation(true)
+	mapperLogger.Info("SQLite Mapper source bound", "operation", "client_bound", "source_id", identity.OwnerID, "methods", len(methods))
+	return client, nil
+}
+
+// Identity 业务作用：读取client固定的原来源历史身份，不能据此恢复关闭后的SQL权限。
+// 参数说明: 无。
+// 返回：原身份副本；无效client拒绝，不查询文件或按名称重绑。
+func (c *Client) Identity() (sqlite.DataSourceIdentity, error) {
+	if c == nil || c.state == nil {
+		return sqlite.DataSourceIdentity{}, ErrInvalid
+	}
+	return c.state.identity, nil
+}
+
+// String 业务作用：默认client展示不展开来源或静态SQL目录。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (c Client) String() string {
+	return "namappersqlite.Client"
+}
+
+// GoString 业务作用：详细格式化保持client业务材料私有。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (c Client) GoString() string {
+	return c.String()
+}
+
+// LogValue 业务作用：结构化日志不自动展开client声明或原来源。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (c Client) LogValue() slog.Value {
+	return slog.StringValue(c.String())
+}

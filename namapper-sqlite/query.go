@@ -1,0 +1,385 @@
+package namappersqlite
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"nasa/nalog"
+	core "nasa/namapper-core"
+	sqlite "nasa/natx-sqlite"
+)
+
+type FailureStage uint8
+
+const (
+	StageSource FailureStage = iota
+	StageArguments
+	StageStatement
+	StageMapping
+	StageNotFound
+	StageContext
+	StageDeadline
+	StageInterrupted
+)
+
+type QueryError struct {
+	Stage FailureStage
+	cause error
+}
+
+type QueryConfig[T any] struct {
+	Method  string
+	Nodes   []core.SQLNode
+	Options sqlite.StatementOptions
+	Decode  func(context.Context, Row) (T, error)
+}
+
+type Query[T any] struct {
+	state *queryState[T]
+}
+
+type queryState[T any] struct {
+	client      *clientState
+	sql         string
+	binds       int
+	slot        int
+	requirement sqlite.TransactionRequirement
+	options     sqlite.StatementOptions
+	decode      func(context.Context, Row) (T, error)
+	faults      [8]nalog.EventGate
+}
+
+type queryContext struct {
+	context.Context
+	maximum  time.Time
+	once     sync.Once
+	deadline time.Time
+}
+
+// NewQuery 业务作用：把只读SQL节点、原来源、方法传播模式及同步业务映射冻结到同一静态声明。
+// 参数说明：
+// - ctx：独立启动context，不允许任何受管SQL域。
+// - client：固定原SQLite来源与目录的client，不能按名称替换。
+// - config：精确方法名、基础SQL节点、完整正预算、Write=false及必填映射函数。
+// 返回：完整不可变查询；领域、模板、预算或传播模式不符拒绝，不prepare或执行SQL。
+func NewQuery[T any](ctx context.Context, client *Client, config QueryConfig[T]) (*Query[T], error) {
+	if ctx == nil || client == nil || client.state == nil || config.Decode == nil || config.Options.Write {
+		observePreparation(false)
+		return nil, ErrInvalid
+	}
+	state, options, decode := client.state, config.Options, config.Decode
+	if _, err := sqlite.NewStatement("SELECT 1", nil, options); err != nil {
+		observePreparation(false)
+		return nil, ErrInvalid
+	}
+	method, err := state.catalog.Lookup(config.Method)
+	if err != nil {
+		observePreparation(false)
+		return nil, ErrMethodMismatch
+	}
+	description, err := method.Description()
+	if err != nil || description.Driver != "sqlite" || description.Datasource != state.identity.Name || description.Operation != "query" {
+		observePreparation(false)
+		return nil, ErrMethodMismatch
+	}
+	text, binds, err := core.RenderSQLite(config.Nodes)
+	if err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	if text != description.SQLTemplate {
+		observePreparation(false)
+		return nil, ErrMethodMismatch
+	}
+	requirement := sqlite.TransactionOptional
+	switch description.TxMode {
+	case "auto":
+	case "mandatory":
+		requirement = sqlite.TransactionRequired
+	case "never":
+		requirement = sqlite.TransactionForbidden
+	default:
+		observePreparation(false)
+		return nil, ErrMethodMismatch
+	}
+	slot, err := method.Slot()
+	if err != nil {
+		return nil, ErrMethodMismatch
+	}
+	if _, err := state.source.CheckTransactionScope(ctx, sqlite.TransactionForbidden); err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	query := &Query[T]{state: &queryState[T]{
+		client:      state,
+		sql:         text,
+		binds:       binds,
+		slot:        slot,
+		requirement: requirement,
+		options:     options,
+		decode:      decode,
+	}}
+	observePreparation(true)
+	mapperLogger.Info("SQLite Mapper query bound", "operation", "query_bound", "source_id", state.identity.OwnerID, "method_slot", slot, "max_rows", options.MaxRows)
+	return query, nil
+}
+
+// Run 业务作用：在原受管执行回调内完整查询并映射为独立业务集合，不把解码或诊断移到Source责任之外。
+// 参数说明：
+// - ctx：方法冻结的auto/mandatory/never资格与原取消，所有阶段取更早固定期限。
+// - args：按结构绑定顺序提供的显式SQLValue，对象图在调用期间须稳定，不做宿主隐式转换。
+// 返回：完整业务集合，空集合合法；失败无部分值，原活跃域在观察前已拒绝，不自动重试或创建事务。
+func (q *Query[T]) Run(ctx context.Context, args []sqlite.SQLValue) ([]T, error) {
+	return q.run(ctx, args, false, false)
+}
+
+// One 业务作用：只映射完整查询结果的首行，缺失必须在原执行域内保留失败而非在返池后追加。
+// 参数说明：
+// - ctx：原请求及方法传播资格。
+// - args：有序显式SQLite参数。
+// 返回：首个业务值；未命中ErrNotFound并保护原事务，不验证唯一性，全部原生行仍须完整消费及预算核对。
+func (q *Query[T]) One(ctx context.Context, args []sqlite.SQLValue) (T, error) {
+	values, err := q.run(ctx, args, true, true)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return values[0], nil
+}
+
+// Optional 业务作用：读取可缺失首行，合法空结果不转为事务失败。
+// 参数说明：
+// - ctx：原请求及方法传播资格。
+// - args：有序显式SQLite参数。
+// 返回：存在时值与true，空时零值与false；任何真实执行或映射失败不交付部分值。
+func (q *Query[T]) Optional(ctx context.Context, args []sqlite.SQLValue) (T, bool, error) {
+	values, err := q.run(ctx, args, true, false)
+	if err != nil || len(values) == 0 {
+		var zero T
+		return zero, false, err
+	}
+	return values[0], true, nil
+}
+
+// run 业务作用：捕获原查询状态并用同一受管回调覆盖参数冻结、SQL、映射和终态观察，任何失败先撤权再日志。
+// 参数说明：
+// - ctx：原context，宿主方法由Source真实frame保护。
+// - args：原有序参数，运行期间对象图不得变化。
+// - first：只映射首行，其余原生结果仍完整消费。
+// - required：首行缺失是否作为原域失败。
+// 返回：完整结果；回调外的来源拒绝也保持固定错误摘要，不遍历宿主错误链。
+func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, first, required bool) ([]T, error) {
+	if q == nil || q.state == nil || ctx == nil {
+		observePreparation(false)
+		return nil, ErrInvalid
+	}
+	state := q.state
+	bound := &queryContext{
+		Context: ctx,
+		maximum: time.Now().Add(state.options.Timeout),
+	}
+	stage := StageSource
+	var values []T
+	entered, callbackFailed := false, false
+	err := state.client.source.WithExecution(bound, state.requirement, func(scopeContext context.Context, connection *sqlite.Connection) (cause error) {
+		entered = true
+		bodyReturned, observed := false, false
+		defer func() {
+			if !observed {
+				connection.Reject()
+			}
+			if !bodyReturned {
+				state.observe(StageInterrupted, false, 0)
+			}
+		}()
+		// 行访问只接受私有标准cancelCtx，避免任何宿主context函数进入行锁或越过原Source责任。
+		mappingContext, cancel := context.WithCancel(scopeContext)
+		defer cancel()
+		stage = StageArguments
+		if len(args) != state.binds {
+			cause = ErrArgumentCount
+		} else {
+			var statement *sqlite.Statement
+			statement, cause = sqlite.NewStatement(state.sql, args, state.options)
+			if cause == nil {
+				stage = StageStatement
+				var result *sqlite.SQLResult
+				result, cause = connection.Run(mappingContext, statement)
+				if cause == nil {
+					stage = StageMapping
+					values, cause = state.collect(mappingContext, result, first, required)
+					if cause == ErrNotFound {
+						stage = StageNotFound
+					}
+				}
+			}
+		}
+		if cause == nil {
+			cause = mappingContext.Err()
+		}
+		if cause == context.Canceled || cause == context.DeadlineExceeded {
+			stage = StageContext
+			if cause == context.DeadlineExceeded {
+				stage = StageDeadline
+			}
+		} else if stage == StageStatement {
+			if execution, ok := cause.(*sqlite.ExecutionError); ok {
+				// 名义原生错误只携带固定类别，不为诊断遍历宿主解码错误链。
+				if execution.Unwrap() == context.DeadlineExceeded {
+					stage = StageDeadline
+				} else if execution.Unwrap() == context.Canceled {
+					stage = StageContext
+				}
+			}
+		}
+		if cause != nil {
+			// 原借用或事务先失去资格，宿主观察与错误对象不能让失败重新获得提交权。
+			connection.Reject()
+		}
+		bodyReturned = true
+		state.observe(stage, cause == nil, len(values))
+		if cause == nil {
+			if late := mappingContext.Err(); late != nil {
+				stage, cause = StageContext, late
+				if late == context.DeadlineExceeded {
+					stage = StageDeadline
+				}
+				connection.Reject()
+				state.observe(stage, false, 0)
+			}
+		}
+		callbackFailed = cause != nil
+		observed = true
+		return cause
+	})
+	if err != nil {
+		if !entered || !callbackFailed {
+			stage = StageSource
+			// 来源门禁与最终交付由原Source frame记录，不在其归还责任后追加可能阻塞的宿主日志。
+		}
+		return nil, &QueryError{
+			Stage: stage,
+			cause: err,
+		}
+	}
+	return values[:len(values):len(values)], nil
+}
+
+// collect 业务作用：把已经完整物化的原生Go结果顺序映射为业务值，任何行失败都不交付半个集合。
+// 参数说明：
+// - ctx：私有标准取消context，不延长SQL和映射总期限。
+// - result：原受检只读结果，所有statement已经真实finalize，不含原生借用内存。
+// - first：是否只映射首行，不改变原SQL执行量。
+// - required：空结果是否ErrNotFound。
+// 返回：完整集合或首行；未读行、越界、超期或宿主映射失败不返回部分值。
+func (s *queryState[T]) collect(ctx context.Context, result *sqlite.SQLResult, first, required bool) ([]T, error) {
+	if result == nil || !result.ReadOnly {
+		return nil, ErrInvalid
+	}
+	if len(result.Rows) == 0 && required {
+		return nil, ErrNotFound
+	}
+	count := len(result.Rows)
+	if first {
+		count = min(count, 1)
+	}
+	values := make([]T, 0, count)
+	for _, row := range result.Rows[:count] {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		value, err := decodeRow(ctx, result.Columns, row, s.decode)
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, value)
+	}
+	return values, nil
+}
+
+// Deadline 业务作用：在Source已经登记责任的边界首次固定原更早请求期限，后续调用不续期或再次进入宿主Deadline。
+// 参数说明: 无。
+// 返回：查询开始起算的固定总期限与原请求更早值，总是存在。
+func (c *queryContext) Deadline() (time.Time, bool) {
+	c.once.Do(func() {
+		c.deadline = c.maximum
+		if parent, exists := c.Context.Deadline(); exists && parent.Before(c.deadline) {
+			c.deadline = parent
+		}
+	})
+	return c.deadline, true
+}
+
+// Err 业务作用：总期限覆盖取池、映射和Source终态日志，宿主错误只收敛为固定取消而不遍历材料。
+// 参数说明: 无。
+// 返回：仍有效时nil，原取消或固定期限到期时对应标准错误。
+func (c *queryContext) Err() error {
+	if err := c.Context.Err(); err != nil {
+		if err == context.DeadlineExceeded {
+			return context.DeadlineExceeded
+		}
+		return context.Canceled
+	}
+	deadline, _ := c.Deadline()
+	if !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// Error 业务作用：默认查询错误不展开SQL、绑定值、文件路径或宿主解码材料。
+// 参数说明: 无。
+// 返回：固定摘要，阶段由显式Stage表达。
+func (e *QueryError) Error() string {
+	return "namapper-sqlite: query failed"
+}
+
+// GoString 业务作用：详细格式化同样保持查询原因私有。
+// 参数说明: 无。
+// 返回：固定摘要。
+func (e *QueryError) GoString() string {
+	return e.Error()
+}
+
+// LogValue 业务作用：结构化日志不自动遍历宿主错误或SQL材料。
+// 参数说明: 无。
+// 返回：固定摘要。
+func (e *QueryError) LogValue() slog.Value {
+	return slog.StringValue(e.Error())
+}
+
+// Unwrap 业务作用：允许业务显式识别固定查询失败及原取消、作用域或解码原因，框架日志不遍历该链。
+// 参数说明: 无。
+// 返回：固定类别与原原因；原宿主原因可能含敏感材料，nil接收者为空。
+func (e *QueryError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	return []error{
+		ErrQueryFailed,
+		e.cause,
+	}
+}
+
+// String 业务作用：默认查询展示不展开静态模板、原来源或解码器。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (q Query[T]) String() string {
+	return "namappersqlite.Query"
+}
+
+// GoString 业务作用：详细查询格式化同样保护业务材料。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (q Query[T]) GoString() string {
+	return q.String()
+}
+
+// LogValue 业务作用：结构化日志不自动展开查询模板或闭包。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (q Query[T]) LogValue() slog.Value {
+	return slog.StringValue(q.String())
+}

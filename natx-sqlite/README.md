@@ -95,6 +95,28 @@ err = source.Transaction(requestContext, natxsqlite.TransactionImmediate, func(s
 
 `TransactionDefault` 在最外层使用 DEFERRED，嵌套时继承原模式；显式 `TransactionDeferred` 或 `TransactionImmediate` 在嵌套时必须一致。IMMEDIATE 在进入正文前取得写事务资格，只读来源拒绝 IMMEDIATE；DEFERRED 延后到实际读写时取得相应锁。来源按不可替换的实例身份裁决，名称相同不能代替原 owner。
 
+已有事务的适配器可使用 `source.JoinTransaction(ctx, action)` 保留同步 SQL、Go 结果映射和观察责任。
+它只加入活跃的原同源环境事务；缺少事务返回 ErrTransactionRequired，不取池、不新建 BEGIN，普通
+借用、其它来源和旧域仍按原作用域拒绝。成功仅说明内层正文和原资格完整成立，不表示外层提交。
+
+```go
+err = source.JoinTransaction(requestContext, func(scopeContext context.Context) error {
+    _, err := source.Run(scopeContext, statement)
+    return err
+})
+```
+
+原来源与事务凭证在宿主 Deadline、Done、Err 等方法之前固定。加入后的 context 优先保留原私有 SQL
+身份和标准取消树，同时传播调用方业务值；宿主后来改变 Value 不能让正文 SQL 回退成独立自动提交。
+原请求取消、原事务撤权或更早固定期限会通知 Done，Deadline-only context 同样有效。正文和同步日志
+真正结束后才取消本次派生 context、等待其唯一监督退出并归还原嵌套凭证，父事务 context 不因此取消。
+业务必须传播收到的 context 或保留其标记的派生 context，不能自行丢弃标记取得其它执行路径。
+
+任何内层业务错误或异常先保留 rollback-only，再进行原终态观察；调用方可以在外层加入回调里观察
+已经失败的内层结果，外层凭证仍持有真实责任。忽略内层错误不能恢复提交，错误方法由宿主显式调用，
+组件不展开原 Error、Is 或 Unwrap。JoinTransaction 不提供新的 SAVEPOINT、独立提交、整个回调的
+独占 SQL 槽或跨库原子性；每条 SQL 继续遵守原单操作门禁，宿主必须等待其派生工作实际退出。
+
 取池、BEGIN、全部正文和 SQL、提交及终态日志共享进入时固定的请求期限与 OperationTimeout，不因嵌套或下一条 SQL 重新计时。每条 SQL 仍受自身 Timeout 和结果预算约束。回滚另有固定 5 秒清理预算，允许在请求取消、来源停止或域失败后收口原 C 事务；该预算不恢复业务执行资格，也不保证硬中断底层文件 IO。来源最大 64 项调用包含外层、嵌套正文及 SQL 包装，嵌套不增加物理连接或建立无界等待队列。
 
 内层业务失败、SQL 失败、模式或来源不符、容量及控制冲突都保留 rollback-only。即使外层忽略返回错误，原事务也不能继续提交；业务或日志 panic、Goexit 和已恢复的内层 panic 同样撤销资格。回调必须等待全部派生工作。同一事务只接纳一条实际 SQL；context 可显式传播给其它 goroutine，但不能因此并行持有原生执行权。

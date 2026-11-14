@@ -14,6 +14,26 @@ import (
 // - action：同步组织Source.Run及嵌套Transaction的业务正文，必须等待全部派生工作。
 // 返回：外层nil仅表示真实提交和最后交付检查均成功；TransactionError区分确认、拒绝、未知与真实回滚，失败不自动重放。
 func (s *DataSource) Transaction(ctx context.Context, mode TransactionMode, action func(context.Context) error) (err error) {
+	return s.transaction(ctx, mode, action, false)
+}
+
+// JoinTransaction 业务作用：只加入已存在的原同源环境事务，保留同步回调及其观察责任，缺失事务绝不独立取池或创建BEGIN。
+// 参数说明：
+// - ctx：必须携带活跃原同源环境事务，取消和更早期限不恢复执行资格。
+// - action：同步处理原SQL及独立Go结果的回调，须传播收到的固定context并等待全部派生工作。
+// 返回：回调及原资格完整成立才nil，内层成功不是提交；任一失败或异常保留rollback-only，缺失为ErrTransactionRequired。
+func (s *DataSource) JoinTransaction(ctx context.Context, action func(context.Context) error) error {
+	return s.transaction(ctx, TransactionDefault, action, true)
+}
+
+// transaction 业务作用：统一独立事务与仅加入模式的原来源捕获、提交等待凭证及真实回调责任，不让资格缺失回退成新事务。
+// 参数说明：
+// - ctx：原SQL身份、取消与期限。
+// - mode：新事务模式或嵌套一致性声明，Default继承原模式。
+// - action：同步业务正文，不授予裸连接或提交权。
+// - joinOnly：true必须已有原同源事务，并向正文固定其私有身份；false保留Transaction独立创建合同。
+// 返回：完整回调与最终资格证据；异常也不提前归还原来源或已登记嵌套凭证。
+func (s *DataSource) transaction(ctx context.Context, mode TransactionMode, action func(context.Context) error, joinOnly bool) (err error) {
 	var original *dataSourceState
 	if s != nil {
 		original = s.state
@@ -65,6 +85,9 @@ func (s *DataSource) Transaction(ctx context.Context, mode TransactionMode, acti
 			return err
 		}
 	}
+	if joinOnly && nested == nil {
+		return ErrTransactionRequired
+	}
 	deadline := started.Add(original.options.OperationTimeout)
 	if parent, exists := ctx.Deadline(); exists && parent.Before(deadline) {
 		deadline = parent
@@ -77,6 +100,12 @@ func (s *DataSource) Transaction(ctx context.Context, mode TransactionMode, acti
 	}
 	if nested != nil {
 		entered = true
+		if joinOnly {
+			// 原身份已由真实凭证固定，宿主后来改写Value只能影响业务值，不能令正文SQL掉回独立自动提交。
+			bound, finish := nested.bindJoinedContext(budget)
+			defer finish()
+			budget.ctx, budget.done = bound, bound.Done()
+		}
 		return nested.runNested(budget, action)
 	}
 	if mode > TransactionImmediate {
@@ -328,7 +357,7 @@ func observeTransaction(transaction *transactionState, source *dataSourceState, 
 	index, level := 0, slog.LevelError
 	if cause == context.Canceled {
 		index, level = 1, slog.LevelDebug
-	} else if cause == context.DeadlineExceeded || cause == ErrStoragePressure || cause == ErrBorrowClosed || cause == ErrBorrowScope || cause == ErrBorrowUnjoined || cause == ErrTransactionSource || cause == ErrTransactionMode || cause == ErrTransactionRollbackOnly || cause == ErrDataSourceClosed || cause == ErrDataSourceAcquire || cause == ErrDataSourceCapacity {
+	} else if cause == context.DeadlineExceeded || cause == ErrStoragePressure || cause == ErrBorrowClosed || cause == ErrBorrowScope || cause == ErrBorrowUnjoined || cause == ErrTransactionRequired || cause == ErrTransactionSource || cause == ErrTransactionMode || cause == ErrTransactionRollbackOnly || cause == ErrDataSourceClosed || cause == ErrDataSourceAcquire || cause == ErrDataSourceCapacity {
 		index, level = 1, slog.LevelWarn
 	}
 	if commit == CommitUnknown || rollback == RollbackUnconfirmed {

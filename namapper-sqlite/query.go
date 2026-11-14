@@ -22,6 +22,7 @@ const (
 	StageContext
 	StageDeadline
 	StageInterrupted
+	StageConsumer
 )
 
 type QueryError struct {
@@ -40,6 +41,13 @@ type Query[T any] struct {
 	state *queryState[T]
 }
 
+type queryDelivery[T any] struct {
+	first    bool
+	required bool
+	each     bool
+	consume  func(context.Context, T) error
+}
+
 type queryState[T any] struct {
 	client      *clientState
 	sql         string
@@ -48,7 +56,7 @@ type queryState[T any] struct {
 	requirement sqlite.TransactionRequirement
 	options     sqlite.StatementOptions
 	decode      func(context.Context, Row) (T, error)
-	faults      [8]nalog.EventGate
+	faults      [9]nalog.EventGate
 }
 
 type queryContext struct {
@@ -132,7 +140,7 @@ func NewQuery[T any](ctx context.Context, client *Client, config QueryConfig[T])
 // - args：按结构绑定顺序提供的显式SQLValue，对象图在调用期间须稳定，不做宿主隐式转换。
 // 返回：完整业务集合，空集合合法；失败无部分值，原活跃域在观察前已拒绝，不自动重试或创建事务。
 func (q *Query[T]) Run(ctx context.Context, args []sqlite.SQLValue) ([]T, error) {
-	return q.run(ctx, args, false, false)
+	return q.run(ctx, args, queryDelivery[T]{})
 }
 
 // One 业务作用：只映射完整查询结果的首行，缺失必须在原执行域内保留失败而非在返池后追加。
@@ -141,7 +149,10 @@ func (q *Query[T]) Run(ctx context.Context, args []sqlite.SQLValue) ([]T, error)
 // - args：有序显式SQLite参数。
 // 返回：首个业务值；未命中ErrNotFound并保护原事务，不验证唯一性，全部原生行仍须完整消费及预算核对。
 func (q *Query[T]) One(ctx context.Context, args []sqlite.SQLValue) (T, error) {
-	values, err := q.run(ctx, args, true, true)
+	values, err := q.run(ctx, args, queryDelivery[T]{
+		first:    true,
+		required: true,
+	})
 	if err != nil {
 		var zero T
 		return zero, err
@@ -155,7 +166,9 @@ func (q *Query[T]) One(ctx context.Context, args []sqlite.SQLValue) (T, error) {
 // - args：有序显式SQLite参数。
 // 返回：存在时值与true，空时零值与false；任何真实执行或映射失败不交付部分值。
 func (q *Query[T]) Optional(ctx context.Context, args []sqlite.SQLValue) (T, bool, error) {
-	values, err := q.run(ctx, args, true, false)
+	values, err := q.run(ctx, args, queryDelivery[T]{
+		first: true,
+	})
 	if err != nil || len(values) == 0 {
 		var zero T
 		return zero, false, err
@@ -163,14 +176,27 @@ func (q *Query[T]) Optional(ctx context.Context, args []sqlite.SQLValue) (T, boo
 	return values[0], true, nil
 }
 
+// ForEach 业务作用：在原执行域内逐行映射和同步消费完整有界原生缓冲结果，不另行积累业务T集合。
+// 参数说明：
+// - ctx：原请求与方法事务资格，原总期限同时覆盖完整消费。
+// - args：稳定有序SQLValue，完整原生结果预算通过后才进入第一个消费回调。
+// - consume：必填同步业务消费，Row在调用前已封闭；不得把异步工作误认为本回调已完成。
+// 返回：全部消费成功才nil；空结果合法，消费失败先撤权并保留原域失败，已发生业务副作用不能据此推断已撤回。
+func (q *Query[T]) ForEach(ctx context.Context, args []sqlite.SQLValue, consume func(context.Context, T) error) error {
+	_, err := q.run(ctx, args, queryDelivery[T]{
+		each:    true,
+		consume: consume,
+	})
+	return err
+}
+
 // run 业务作用：捕获原查询状态并用同一受管回调覆盖参数冻结、SQL、映射和终态观察，任何失败先撤权再日志。
 // 参数说明：
 // - ctx：原context，宿主方法由Source真实frame保护。
 // - args：原有序参数，运行期间对象图不得变化。
-// - first：只映射首行，其余原生结果仍完整消费。
-// - required：首行缺失是否作为原域失败。
+// - delivery：固定本次集合、首行或同步逐行交付方式，消费函数在宿主context之前捕获。
 // 返回：完整结果；回调外的来源拒绝也保持固定错误摘要，不遍历宿主错误链。
-func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, first, required bool) ([]T, error) {
+func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery queryDelivery[T]) ([]T, error) {
 	if q == nil || q.state == nil || ctx == nil {
 		observePreparation(false)
 		return nil, ErrInvalid
@@ -182,6 +208,7 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, first, requi
 	}
 	stage := StageSource
 	var values []T
+	mapped := 0
 	entered, callbackFailed := false, false
 	err := state.client.source.WithExecution(bound, state.requirement, func(scopeContext context.Context, connection *sqlite.Connection) (cause error) {
 		entered = true
@@ -198,7 +225,9 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, first, requi
 		mappingContext, cancel := context.WithCancel(scopeContext)
 		defer cancel()
 		stage = StageArguments
-		if len(args) != state.binds {
+		if delivery.each && delivery.consume == nil {
+			stage, cause = StageConsumer, ErrInvalid
+		} else if len(args) != state.binds {
 			cause = ErrArgumentCount
 		} else {
 			var statement *sqlite.Statement
@@ -209,8 +238,8 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, first, requi
 				result, cause = connection.Run(mappingContext, statement)
 				if cause == nil {
 					stage = StageMapping
-					values, cause = state.collect(mappingContext, result, first, required)
-					if cause == ErrNotFound {
+					values, mapped, cause = state.collect(mappingContext, result, delivery, &stage)
+					if cause == ErrNotFound && stage != StageConsumer {
 						stage = StageNotFound
 					}
 				}
@@ -239,7 +268,7 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, first, requi
 			connection.Reject()
 		}
 		bodyReturned = true
-		state.observe(stage, cause == nil, len(values))
+		state.observe(stage, cause == nil, mapped)
 		if cause == nil {
 			if late := mappingContext.Err(); late != nil {
 				stage, cause = StageContext, late
@@ -267,36 +296,58 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, first, requi
 	return values[:len(values):len(values)], nil
 }
 
-// collect 业务作用：把已经完整物化的原生Go结果顺序映射为业务值，任何行失败都不交付半个集合。
+// collect 业务作用：把完整物化的原生Go结果顺序映射或同步消费，行令牌先封闭再交付业务值，不积累消费模式的T集合。
 // 参数说明：
 // - ctx：私有标准取消context，不延长SQL和映射总期限。
 // - result：原受检只读结果，所有statement已经真实finalize，不含原生借用内存。
-// - first：是否只映射首行，不改变原SQL执行量。
-// - required：空结果是否ErrNotFound。
-// 返回：完整集合或首行；未读行、越界、超期或宿主映射失败不返回部分值。
-func (s *queryState[T]) collect(ctx context.Context, result *sqlite.SQLResult, first, required bool) ([]T, error) {
+// - delivery：本次固定结果交付方式与同步消费函数。
+// - stage：保存映射或消费阶段，诊断不需要遍历宿主错误。
+// 返回：完整集合或首行及实际成功交付行数；消费模式不积累T，失败无部分集合但先前消费副作用可能已发生。
+func (s *queryState[T]) collect(ctx context.Context, result *sqlite.SQLResult, delivery queryDelivery[T], stage *FailureStage) ([]T, int, error) {
 	if result == nil || !result.ReadOnly {
-		return nil, ErrInvalid
+		return nil, 0, ErrInvalid
 	}
-	if len(result.Rows) == 0 && required {
-		return nil, ErrNotFound
+	if len(result.Rows) == 0 && delivery.required {
+		return nil, 0, ErrNotFound
 	}
 	count := len(result.Rows)
-	if first {
+	if delivery.first {
 		count = min(count, 1)
 	}
-	values := make([]T, 0, count)
+	var values []T
+	if !delivery.each {
+		values = make([]T, 0, count)
+	}
+	mapped := 0
+	deadline, bounded := ctx.Deadline()
 	for _, row := range result.Rows[:count] {
+		*stage = StageMapping
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, mapped, err
 		}
 		value, err := decodeRow(ctx, result.Columns, row, s.decode)
 		if err != nil {
-			return nil, err
+			return nil, mapped, err
 		}
-		values = append(values, value)
+		if delivery.each {
+			*stage = StageConsumer
+			// 解码期间也可能耗尽总预算；先按已固定期限和标准取消树复验，不能继续开放下一业务副作用。
+			if err := ctx.Err(); err != nil {
+				return nil, mapped, err
+			}
+			if bounded && !time.Now().Before(deadline) {
+				return nil, mapped, context.DeadlineExceeded
+			}
+			// 行访问权已封闭，业务消费只持有独立T；真实回调及其defer仍在原Source和事务责任之内。
+			if err := delivery.consume(ctx, value); err != nil {
+				return nil, mapped, err
+			}
+		} else {
+			values = append(values, value)
+		}
+		mapped++
 	}
-	return values, nil
+	return values, mapped, nil
 }
 
 // Deadline 业务作用：在Source已经登记责任的边界首次固定方法的原更早请求期限，后续调用不续期或再次进入宿主Deadline。

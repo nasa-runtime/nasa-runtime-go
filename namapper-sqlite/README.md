@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读查询与 mandatory 写命令。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射、影响量核对和同步日志都在原受管执行域内完成。映射、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读查询、同步逐行结果消费与 mandatory 写命令。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -105,6 +105,7 @@ func LoadIDs(ctx context.Context, source *sqlite.DataSource, minimum int64) ([]i
 | Run | 完整 `[]T`；空结果合法，失败不返回部分集合 |
 | One | 只映射首行；空结果为 ErrNotFound，并使原活跃域失败 |
 | Optional | 只映射首行，返回 `(T, bool, error)`；空结果为零值、false、nil |
+| ForEach | 完整原生结果预算通过后逐行映射并同步调用消费函数；不积累完整 T 集合，空结果合法 |
 
 One 和 Optional 不验证唯一性，也不向 SQL 自动添加 LIMIT。底层仍完整消费全部原生结果并执行全部行数与字节预算检查；只需要首行时应在受信模板中明确 LIMIT。
 
@@ -124,7 +125,17 @@ Timeout 从每次方法调用开始固定，取请求、来源和方法期限的
 
 组件借用 `nalog.For("namapper-sqlite")`，不初始化或关闭全局日志。来源/查询绑定与后续恢复为 INFO，普通成功和取消为 DEBUG，参数、未命中及期限为有界 WARN，执行、映射和异常为有界 ERROR；来源门禁和最终交付失败由原 natx-sqlite 执行域记录，Mapper 不在其责任归还后追加日志。固定门禁保留抑制数，不按请求参数建立日志状态。日志只使用原来源数字身份、静态方法槽、固定阶段及行数，不记录 SQL 或解码材料。
 
-当前提供静态只读集合、首行查询及下述事务内写命令；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 foreach、流消费、缓存、Mapper 宏、独立 Mapper 指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态只读集合、首行查询、下述同步缓冲消费及事务内写命令；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、独立 Mapper 指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+
+## 同步缓冲消费
+
+`query.ForEach(ctx, args, consume)` 复用该 Query 固定的来源、模板、只读预算、解码器与 auto/mandatory/never 资格。consume 的类型为 `func(context.Context, T) error`，必须非空；包括空查询，nil 消费函数也拒绝并保留原域失败。回调应同步完成，响应原 context；每行 Decode 返回并永久封闭 Row 后，才把独立 T 交给消费函数。旧 Row 不能通过消费回调继续读取。
+
+底层先完整读取并校验全部有界原生结果，再开始第一行业务消费。因此 MaxRows 或 MaxBytes 超限时不会调用 Decode 或 consume；首个业务回调也需要等待完整 SQL 结束。组件随后逐行映射、消费，不为 ForEach 额外积累 `[]T`，但完整原生 Go 缓冲仍占用内存，消费函数自行保存的 T 或其它对象由应用负责。该入口不交付原生游标或异步拥有型流，也不提供独立的消费者空闲计时器。
+
+方法总 Timeout 从本次调用开始，覆盖 SQL、逐行 Decode、实际消费、defer 和日志。Decode 耗尽期限后不再开放该行消费；消费失败、取消、超期、panic 或 Goexit 停止后续交付，先撤销原域资格，再记录固定消费阶段，原事务吞错也不能提交。已完成的消费可能已经产生外部副作用，返回错误不等于这些副作用被撤回；需要整体原子性时应在同一业务事务中设计相应动作。
+
+原 Source、池借用及环境事务责任持续覆盖实际消费函数与其 defer。Close 观察超时不会把仍在运行的消费声明为已退出。消费在完整 SQL 结束后进行，没有整段回调独占原生 SQL 槽；同源环境事务中后续 SQL 仍受原事务的单次 SQL 门禁，不构成仍持游标的并发读取权限。成功日志记录实际完成的消费行数，消费错误默认不展开业务值或宿主错误正文。
 
 ## 事务内写命令
 

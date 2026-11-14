@@ -31,7 +31,7 @@ func observePreparation(success bool) {
 // - stage：本包封闭阶段，不接受请求动态类别。
 // - success：SQL、映射及当前总预算是否已经成立，仍须Source最终复验。
 // - rows：成功映射行数，失败不报告部分结果。
-// 返回：成功DEBUG，参数/未命中/来源/期限WARN、取消DEBUG、执行/映射/异常ERROR与后续恢复INFO；状态限于原静态查询。
+// 返回：成功DEBUG，参数/未命中/来源/期限WARN、取消DEBUG、执行/映射/消费/异常ERROR与后续恢复INFO；状态限于原静态查询。
 func (s *queryState[T]) observe(stage FailureStage, success bool, rows int) {
 	if success {
 		mapperLogger.Debug("SQLite Mapper query mapped", "operation", "query_mapped", "source_id", s.client.identity.OwnerID, "method_slot", s.slot, "rows", rows)
@@ -48,7 +48,7 @@ func (s *queryState[T]) observe(stage FailureStage, success bool, rows int) {
 	} else if stage == StageArguments || stage == StageNotFound || stage == StageSource || stage == StageDeadline {
 		level = slog.LevelWarn
 	}
-	if stage > StageInterrupted {
+	if stage > StageConsumer {
 		stage = StageInterrupted
 	}
 	if decision := s.faults[stage].Failure(); decision.Emit {

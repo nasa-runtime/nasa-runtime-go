@@ -174,7 +174,7 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 			}
 			defer func() {
 				if !bodyReturned {
-					state.observe(CommandInterrupted, false, CommandResult{})
+					state.observe(CommandInterrupted, false, CommandResult{}, classifyNativeFailure(nativeReport.FailureCode))
 				}
 			}()
 			if !slowObserved {
@@ -228,12 +228,12 @@ func (state *commandState) execute(bound *queryContext, args []sqlite.SQLValue, 
 		slowObserved = true
 		state.client.observeNativeSlow("command", state.slot, nativeReport)
 		bodyReturned = true
-		state.observe(stage, cause == nil, result)
+		state.observe(stage, cause == nil, result, classifyNativeFailure(nativeReport.FailureCode))
 		if cause == nil {
 			if late := bound.Err(); late != nil {
 				stage, cause = commandCauseStage(stage, late), late
 				connection.Reject()
-				state.observe(stage, false, CommandResult{})
+				state.observe(stage, false, CommandResult{}, classifyNativeFailure(nativeReport.FailureCode))
 			}
 		}
 		callbackFailed = cause != nil
@@ -277,8 +277,9 @@ func commandCauseStage(stage CommandFailureStage, cause error) CommandFailureSta
 // - stage：本包固定命令阶段，不接受请求动态类别。
 // - success：实际执行、结果和当前预算是否完整通过，仍须Source最后复验。
 // - result：成功时的独立计数，失败不交付部分业务元数据。
+// - failure：本条固定原生数值证据，参数、影响量或外层失败不伪造数据库原因。
 // 返回：成功DEBUG、参数/容量/期限WARN、取消DEBUG、执行/结果/异常ERROR及后续恢复INFO，门禁只依附静态命令。
-func (s *commandState) observe(stage CommandFailureStage, success bool, result CommandResult) {
+func (s *commandState) observe(stage CommandFailureStage, success bool, result CommandResult, failure NativeFailure) {
 	if success {
 		mapperLogger.Debug("SQLite Mapper command executed", "operation", "command_executed", "source_id", s.client.identity.OwnerID, "method_slot", s.slot, "rows_affected", result.RowsAffected, "total_changes", result.TotalChanges)
 		for index := range s.faults {
@@ -298,7 +299,7 @@ func (s *commandState) observe(stage CommandFailureStage, success bool, result C
 		stage = CommandInterrupted
 	}
 	if decision := s.faults[stage].Failure(); decision.Emit {
-		mapperLogger.Log(context.Background(), level, "SQLite Mapper command rejected", "operation", "command_rejected", "source_id", s.client.identity.OwnerID, "method_slot", s.slot, "stage", stage, "suppressed", decision.Suppressed)
+		mapperLogger.Log(context.Background(), level, "SQLite Mapper command rejected", "operation", "command_rejected", "source_id", s.client.identity.OwnerID, "method_slot", s.slot, "stage", stage, "native_failure_code", failure.Code, "native_failure_class", failure.Class.String(), "suppressed", decision.Suppressed)
 	}
 }
 

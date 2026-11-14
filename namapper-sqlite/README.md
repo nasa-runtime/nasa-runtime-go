@@ -169,6 +169,8 @@ INTERRUPT只称interrupted，不从中断码推断用户取消。nil错误或没
 该证据不授予重试或提交资格，默认Error/GoString/LogValue继续固定摘要。
 
 组件借用 `nalog.For("namapper-sqlite")`，不初始化或关闭全局日志。来源/查询绑定与后续恢复为 INFO，普通成功和取消为 DEBUG，参数、未命中及期限为有界 WARN，执行、映射和异常为有界 ERROR；来源门禁和最终交付失败由原 natx-sqlite 执行域记录，Mapper 不在其责任归还后追加日志。固定门禁保留抑制数，不按请求参数建立日志状态。日志只使用原来源数字身份、静态方法槽、固定阶段及行数，不记录 SQL 或解码材料。
+query_rejected 和 command_rejected 额外带 native_failure_code/native_failure_class，直接取本条原生报告，
+没有明确码时固定为0/none。字段不改写阶段、级别或原门禁，不从宿主错误正文或错误链提取分类。
 
 ### 原生慢窗口日志
 

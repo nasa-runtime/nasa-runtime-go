@@ -31,8 +31,9 @@ func observePreparation(success bool) {
 // - stage：本包封闭阶段，不接受请求动态类别。
 // - success：SQL、映射及当前总预算是否已经成立，仍须Source最终复验。
 // - rows：成功映射行数，失败不报告部分结果。
+// - failure：本条报告直接保留的固定原生证据，零值表示没有明确码，不遍历任何宿主原因。
 // 返回：成功DEBUG，参数/未命中/来源/期限/影响量WARN、取消DEBUG、执行/映射/消费/异常ERROR与后续恢复INFO；状态限于原静态查询。
-func (s *queryState[T]) observe(stage FailureStage, success bool, rows int) {
+func (s *queryState[T]) observe(stage FailureStage, success bool, rows int, failure NativeFailure) {
 	if success {
 		mapperLogger.Debug("SQLite Mapper query mapped", "operation", "query_mapped", "source_id", s.client.identity.OwnerID, "method_slot", s.slot, "rows", rows)
 		for index := range s.faults {
@@ -52,6 +53,6 @@ func (s *queryState[T]) observe(stage FailureStage, success bool, rows int) {
 		stage = StageInterrupted
 	}
 	if decision := s.faults[stage].Failure(); decision.Emit {
-		mapperLogger.Log(context.Background(), level, "SQLite Mapper query rejected", "operation", "query_rejected", "source_id", s.client.identity.OwnerID, "method_slot", s.slot, "stage", stage, "suppressed", decision.Suppressed)
+		mapperLogger.Log(context.Background(), level, "SQLite Mapper query rejected", "operation", "query_rejected", "source_id", s.client.identity.OwnerID, "method_slot", s.slot, "stage", stage, "native_failure_code", failure.Code, "native_failure_class", failure.Class.String(), "suppressed", decision.Suppressed)
 	}
 }

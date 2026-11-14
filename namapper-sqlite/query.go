@@ -261,7 +261,7 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 			}
 			defer func() {
 				if !bodyReturned {
-					state.observe(StageInterrupted, false, 0)
+					state.observe(StageInterrupted, false, 0, classifyNativeFailure(nativeReport.FailureCode))
 				}
 			}()
 			if !slowObserved {
@@ -324,7 +324,7 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 		slowObserved = true
 		state.client.observeNativeSlow("query", state.slot, nativeReport)
 		bodyReturned = true
-		state.observe(stage, cause == nil, mapped)
+		state.observe(stage, cause == nil, mapped, classifyNativeFailure(nativeReport.FailureCode))
 		if cause == nil {
 			if late := mappingContext.Err(); late != nil {
 				stage, cause = StageContext, late
@@ -332,7 +332,7 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 					stage = StageDeadline
 				}
 				connection.Reject()
-				state.observe(stage, false, 0)
+				state.observe(stage, false, 0, classifyNativeFailure(nativeReport.FailureCode))
 			}
 		}
 		callbackFailed = cause != nil

@@ -497,6 +497,29 @@ StepStarted始终false。早取消、无效计划、资格或池拒绝不构成�
 检查不自动接入业务StatementObserver，也不安装缓存或后台任务；可选报告保留本次实际原生窗口。
 原Run与RunObserved继续执行完整查询及其全部行和影响量门禁。
 
+### 来源写窗口与保守缓存隔离历史
+
+`source.CacheGeneration()`及独立的 `source.CacheGenerationReader()`读取原owner的隔离历史。
+快照包含OwnerID、初始为1的Generation、ActiveWrites、Reusable和Saturated；每次读取内部自洽，
+返回值可独立修改。读者只持计数状态，不含DataSource、连接、SQL或关闭权限；
+原公开来源句柄改写、关闭或同名新owner不能重绑旧读者。
+
+本来源实际非只读SQL首次进入step之前先登记写窗口。自动提交窗口在真实原生执行、finalize及全部原生defer退出后结束；
+环境事务仅在首次实际写入时登记一次，全部同源嵌套和后续写SQL共享它，保持到真实COMMIT/ROLLBACK裁决收口。
+窗口结束先推进Generation再减少ActiveWrites，事务的隔离发布早于终态日志、物理回池与AfterCommit。
+只读SQL、只读资格检查、纯读事务、编译/绑定/压力等未step拒绝不推进；零影响量的实际写step仍推进。
+
+Generation是保守隔离代际，包含回滚与可能已写入但返回失败的窗口，不能解释为已提交次数、变更行数或数据库全局序号。
+存在写窗口时Reusable为false；自动提交写窗口失败或异常后，结果不足以授予缓存复用条件，本owner永久旁路。
+事务确认回滚仍可在收口后恢复无写窗口条件，提交未知或回滚未确认沿原来源停止合同永久旁路。
+来源停止先禁复用再通知关闭，历史读者在实际排干期间仍能看到真实在途写窗口。
+计数或代际耗尽不回绕，只永久禁用缓存并有限WARN，不拒绝或重放已经取得资格的SQL；旁路不自动恢复。
+
+Reusable仅描述读取快照的当时条件，不是缓存读取、填充或交付许可。本组件尚未安装缓存：
+未来适配器仍须先核对原来源与实际SQL只读资格，复验同owner代际与写窗口，事务内默认旁路，
+并在加载和交付前后落实完整门禁。原生只读检查通过或AfterCommit清理都不能单独证明缓存一致性。
+隔离历史只覆盖本进程、本owner的受管写入，不感知绕过文件权威的外部writer，也不提供跨进程强一致证明。
+
 ### 单次原生执行事实
 
 `ConnectionOwner.RunIntoReport`、借用 Connection 的 RunIntoReport 和 DataSource.RunIntoReport

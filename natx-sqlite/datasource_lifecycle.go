@@ -98,6 +98,8 @@ func (s *dataSourceState) stop() {
 	s.mu.Lock()
 	if !s.stopping {
 		s.stopping = true
+		// 历史缓存读者必须先看到永久旁路，关闭通知与日志不能形成仍可复用旧数据的窗口。
+		s.cache.disable()
 		close(s.stopped)
 	}
 	children := make([]*connectionState, 0, len(s.children))

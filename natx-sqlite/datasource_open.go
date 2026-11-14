@@ -106,6 +106,7 @@ func OpenOwned(ctx context.Context, name string, options DataSourceOptions) (own
 		root:        root,
 		children:    make(map[uint64]*sourceConnection),
 		maintenance: make(chan struct{}, 1),
+		cache:       newCacheGeneration(id),
 		stopped:     make(chan struct{}),
 		changed:     make(chan struct{}),
 		done:        make(chan struct{}),

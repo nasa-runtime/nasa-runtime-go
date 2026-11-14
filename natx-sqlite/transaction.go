@@ -58,6 +58,7 @@ type transactionState struct {
 	rollback      RollbackOutcome
 	controlError  error
 	notifications []*notificationState
+	cacheWrite    *cacheWriteFence
 }
 
 type transactionCall struct {

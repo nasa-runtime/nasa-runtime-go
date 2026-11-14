@@ -153,6 +153,9 @@ func (s *dataSourceState) runTransaction(budget dataSourceBudget, acquireDeadlin
 		observed := false
 		if child != nil {
 			defer func() {
+				if transaction != nil {
+					transaction.finishCacheWrite()
+				}
 				if held {
 					child.owner.state.finishOperation()
 				}
@@ -215,6 +218,9 @@ func (s *dataSourceState) runTransaction(budget dataSourceBudget, acquireDeadlin
 				// 事务事实缺少确认时停止整个来源，后续调用不得把新连接或缓存读取当作原事务已完成的证据。
 				s.stop()
 			}
+			// 先发布本次真实裁决对应的隔离代际，再输出终态、归还连接或运行提交后动作。
+			transaction.finishCacheWrite()
+			s.cache.observe()
 		}
 		if err != nil && child != nil {
 			child.owner.StopAdmission()

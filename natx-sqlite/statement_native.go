@@ -135,12 +135,18 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 		return result, false, nil
 	}
 	before := sqlite.Xsqlite3_total_changes64(b.tls, b.connection)
+	cacheStarted := false
 	for {
 		if err := budget.interrupted(); err != nil {
 			return nil, mayWrite, err
 		}
 		mayWrite = !readonly
 		if mayWrite {
+			if !cacheStarted {
+				// 先撤销共享复用条件再进入首个真实写step；事务保护不能随本条SQL返回而提前结束。
+				cacheStarted = true
+				beginCacheWrite(budget)
+			}
 			budget.writeStarted.Store(true)
 			if budget.writeEffects != nil {
 				budget.writeEffects.Store(true)

@@ -72,6 +72,7 @@ type dataSourceState struct {
 	storage         StorageSnapshot
 	storageFaults   [3]nalog.EventGate
 	maintenance     chan struct{}
+	cache           *cacheGenerationState
 }
 
 type sourceConnection struct {

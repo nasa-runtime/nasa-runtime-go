@@ -34,6 +34,7 @@ type statementBudget struct {
 	transaction  *transactionState
 	cleanup      bool
 	evidence     *statementEvidence
+	cacheWrite   **cacheWriteFence
 }
 
 // Run 业务作用：在原连接准入下同步执行冻结的单语句，真实prepare、消费、finalize及终态日志都保留活动责任。
@@ -129,6 +130,9 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 					fileLogger.Info(recoveryMessage, "operation", recoveryOperation, "connection_id", connectionID, "statement_id", id, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 				}
 			}
+		}
+		if original != nil && original.file != nil && original.file.pool != nil {
+			original.file.pool.cache.observe()
 		}
 		evidence.observeRegistration(connectionID)
 		// 终态输出与宿主回调可能跨过原期限或停止边界，只有最后复验仍成立才交付成功候选。

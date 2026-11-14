@@ -252,19 +252,24 @@ func statementObservationAdd(value *uint64, delta uint64) bool {
 	return false
 }
 
-// executeStatementBackend 业务作用：等待真实原生函数及全部清理退出再发布观察，异常原值继续传播且Goexit不伪装成正常返回。
+// executeStatementBackend 业务作用：等待真实原生函数及全部清理退出后收口自动提交写窗口并发布观察，异常原值继续传播且Goexit不伪装正常返回。
 // 参数说明：
 // - backend：原唯一物理窗口中的受信原生实现。
 // - plan：原冻结业务计划。
-// - budget：原固定预算与可选纯框架证据，不向原生注入宿主观察回调。
-// 返回：原完整结果、可能写入事实和固定错误；观察不遍历错误方法，不修改业务原因。
+// - budget：原固定预算、可选纯框架证据及原来源隔离登记，不向原生注入宿主观察回调。
+// 返回：原完整结果、可能写入事实和固定错误；隔离代际先于观察发布，不遍历错误方法或修改业务原因。
 func executeStatementBackend(backend statementBackend, plan *statementState, budget statementBudget) (result *SQLResult, mayWrite bool, err error) {
-	if budget.evidence == nil {
+	var cacheWrite *cacheWriteFence
+	if budget.connection != nil && budget.connection.file != nil && budget.connection.file.pool != nil && budget.connection.file.pool.cache != nil {
+		budget.cacheWrite = &cacheWrite
+	}
+	if budget.evidence == nil && budget.cacheWrite == nil {
 		return backend.execute(plan, budget)
 	}
 	finished := false
 	defer func() {
 		if !finished {
+			cacheWrite.finish(true)
 			budget.evidence.finish(false, StatementCancelled, nil)
 		}
 	}()
@@ -280,6 +285,7 @@ func executeStatementBackend(backend statementBackend, plan *statementState, bud
 		returned = true
 	}()
 	if !returned {
+		cacheWrite.finish(true)
 		budget.evidence.finish(false, StatementPanic, nil)
 		finished = true
 		panic(panicValue)
@@ -290,6 +296,8 @@ func executeStatementBackend(backend statementBackend, plan *statementState, bud
 	} else if err != nil {
 		outcome = StatementError
 	}
+	// 自动提交窗口在真实finalize与全部原生defer退出后推进，业务外层迟到失败不抹去已经发生的隔离事实。
+	cacheWrite.finish(outcome != StatementOK)
 	budget.evidence.finish(true, outcome, result)
 	finished = true
 	return result, mayWrite, err

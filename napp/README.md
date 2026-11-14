@@ -563,6 +563,8 @@ datasources:
     connect_timeout_ms: 3000
     operation_timeout_ms: 30000
     transaction_timeout_ms: 30000
+    max_result_rows: 10000
+    max_result_bytes: 16777216
     migrations:
       mode: validate
       lock_timeout_ms: 30000
@@ -577,8 +579,9 @@ foreign_keys缺省或true；false拒绝。journal_mode只接受wal/delete；sync
 映射Native.TransactionTimeout，覆盖取池、BEGIN、正文及提交；每条SQL仍受operation_timeout_ms限制，嵌套不延长根期限。
 min_free_bytes缺省64MiB且可为零，max_wal_bytes缺省256MiB且至少4096字节。
 
-流闲置期限stream_idle_timeout_ms、来源级max_result_rows/max_result_bytes，
-以及非null的wal_autocheckpoint_pages当前返回ErrSQLiteSourcePlanUnsupported；不把它们当作已生效设置。
+max_result_rows缺省10000，接受1至1000000；max_result_bytes缺省16MiB，接受1KiB至64MiB。
+来源业务SQL及游标与原Statement各取更小预算，字节包含列、行结构与载荷；内部迁移历史和维护使用独立预算。
+流闲置期限stream_idle_timeout_ms及非null的wal_autocheckpoint_pages当前返回ErrSQLiteSourcePlanUnsupported；不把它们当作已生效设置。
 业务语句和查询仍须显式声明自己的结果预算。url、schema、connection_topology和其它未知字段拒绝。
 字符串、布尔及浮点不转换为整数预算，URI/内存路径、只读创建和只读Apply在文件动作之前拒绝。
 

@@ -18,7 +18,7 @@ func (s *DataSource) Run(ctx context.Context, statement *Statement) (result *SQL
 // runStatement 业务作用：让来源普通执行与报告执行共用原取池及事务路径，报告不取得或扩大业务权限。
 // 参数说明：
 // - ctx：原请求和环境事务标记。
-// - statement：原不可变计划。
+// - statement：原不可变计划；缺失计划在原来源及事务责任登记后拒绝，不取池或执行SQL。
 // - report：可选本次独占输出，原生事实与最终来源交付是否成功分别保留。
 // 返回：原Run结果及错误；拒绝不造尝试，异常展开仍在全部同步责任退出后交付已有报告。
 func (s *DataSource) runStatement(ctx context.Context, statement *Statement, report *StatementReport) (result *SQLResult, err error) {
@@ -122,7 +122,7 @@ func (s *DataSource) runStatement(ctx context.Context, statement *Statement, rep
 		}
 		observed = true
 	}()
-	if original == nil || ctx == nil || plan == nil {
+	if original == nil || ctx == nil {
 		completed = true
 		return nil, &ExecutionError{reason: ErrDataSourceOptions}
 	}
@@ -150,6 +150,18 @@ func (s *DataSource) runStatement(ctx context.Context, statement *Statement, rep
 		} else {
 			completed = true
 			return nil, &ExecutionError{reason: marked.refuse(ErrBorrowScope)}
+		}
+	}
+	if plan == nil {
+		// 无效计划也属于原已识别事务的失败；先撤销其提交资格，吞掉参数拒绝不能提交先前写入。
+		if transaction != nil {
+			transaction.scope.refuse(ErrDataSourceOptions)
+			mayWrite = transaction.scope.mayWrite.Load()
+		}
+		completed = true
+		return nil, &ExecutionError{
+			reason:         ErrDataSourceOptions,
+			MayHaveWritten: mayWrite,
 		}
 	}
 	deadline := started.Add(min(original.options.OperationTimeout, plan.options.Timeout))

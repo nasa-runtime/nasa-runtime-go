@@ -323,6 +323,10 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 					if err == ErrNotFound && stage != StageConsumer {
 						stage = StageNotFound
 					}
+					if err != nil {
+						// 业务映射或必需缺失已失败，先撤销原执行资格，再把结果交给上层缓存及其同步诊断。
+						connection.Reject()
+					}
 					return values, result, err
 				}
 				if cache == nil {

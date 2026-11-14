@@ -40,6 +40,7 @@ type cachedQueryState[T any] struct {
 	namespace  string
 	ttl        *uint64
 	errors     core.MapperCacheErrorPolicy
+	shape      cacheQueryShape
 	degraded   nalog.EventGate
 }
 
@@ -50,6 +51,17 @@ type cachedQueryState[T any] struct {
 // - config：原缓存及codec、HasCachedQuery目录项、完整sqlite来源业务域、可选TTL/后缀、固定Int64/Float64/Text/Bytes可空参数和错误政策。
 // 返回：不执行SQL或缓存的不可变声明；随机owner身份不可用时仍可构造并永久旁路共享缓存，不转授owner关闭权。
 func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedQuery[T], error) {
+	return newCachedQuery(ctx, query, config, cacheCollection)
+}
+
+// newCachedQuery 业务作用：按固定集合、首行或单列首值合同冻结原缓存声明，结果形状不能由请求或宿主codec替换。
+// 参数说明：
+// - ctx：独立启动预算。
+// - query：原auto或never只读声明，标量形状须由原NewScalarQuery建立。
+// - config：完整原来源缓存、codec、业务域、参数、TTL及错误政策。
+// - shape：包内固定结果形状，用于字段与封套隔离，首行仍保留完整Native容量。
+// 返回：完整不可变声明或固定拒绝，不访问后端、不转授原Source或事务权限。
+func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T], shape cacheQueryShape) (*CachedQuery[T], error) {
 	if ctx == nil || query == nil || query.state == nil || config.Cache == nil || config.Codec == nil || config.Catalog == nil {
 		observePreparation(false)
 		return nil, ErrInvalid
@@ -57,7 +69,11 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 	frozen, cache, codec, catalog := *query, *config.Cache, *config.Codec, *config.Catalog
 	state := frozen.state
 	prefix := "sqlite:" + state.client.identity.Name + ":"
-	if state.requirement == sqlite.TransactionRequired || state.policy.write || state.policy.columns != 0 || len(config.Parameters) != state.binds || !strings.HasPrefix(config.Namespace, prefix) || len(config.Namespace) <= len(prefix) || config.CacheErrors != core.MapperCacheErrorsStrict && config.CacheErrors != core.MapperCacheErrorsBypass {
+	columns := 0
+	if shape == cacheScalar {
+		columns = 1
+	}
+	if shape > cacheScalar || state.requirement == sqlite.TransactionRequired || state.policy.write || state.policy.columns != columns || len(config.Parameters) != state.binds || !strings.HasPrefix(config.Namespace, prefix) || len(config.Namespace) <= len(prefix) || config.CacheErrors != core.MapperCacheErrorsStrict && config.CacheErrors != core.MapperCacheErrorsBypass {
 		observePreparation(false)
 		return nil, ErrInvalid
 	}
@@ -122,6 +138,7 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 		suffix:     suffix,
 		generation: *reader,
 		errors:     config.CacheErrors,
+		shape:      shape,
 	}
 	if identityErr == nil {
 		binding.namespace = ownerNamespace + ":" + strings.Clone(config.Namespace)
@@ -136,7 +153,7 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 		return nil, err
 	}
 	observePreparation(true)
-	mapperLogger.Info("SQLite Mapper cached collection bound", "operation", "cached_query_bound", "source_id", state.client.identity.OwnerID, "method_slot", state.slot)
+	mapperLogger.Info("SQLite Mapper cached query bound", "operation", "cached_query_bound", "source_id", state.client.identity.OwnerID, "method_slot", state.slot, "shape", shape)
 	return &CachedQuery[T]{state: binding}, nil
 }
 
@@ -146,12 +163,22 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // - args：按固定Parameters提供的稳定显式SQLValue，SQL与摘要使用同一规范快照，空Blob与NULL不同。
 // 返回：完整独立外层集合；默认严格缓存错误，显式绕过仍不重放已执行SQL，不提供跨来源或外部writer的一致性保证。
 func (q *CachedQuery[T]) Run(ctx context.Context, args []sqlite.SQLValue) ([]T, error) {
+	return q.run(ctx, args, queryDelivery[T]{})
+}
+
+// run 业务作用：让集合与首行包装共用原Source同步缓存入口，必需首行缺失在原执行域内处理。
+// 参数说明：
+// - ctx：原请求预算及传播资格。
+// - args：原显式SQLite参数组。
+// - delivery：包内固定集合或必需/可选首行交付，不由codec决定。
+// 返回：完整业务集合或最多一项首行；缺失不写首行缓存，错误不返回部分值。
+func (q *CachedQuery[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery queryDelivery[T]) ([]T, error) {
 	if q == nil || q.state == nil {
 		observePreparation(false)
 		return nil, ErrInvalid
 	}
 	state := q.state
-	return state.query.runCached(ctx, args, queryDelivery[T]{}, state)
+	return state.query.runCached(ctx, args, delivery, state)
 }
 
 // arguments 业务作用：先核对完整SQLite值合同，再从同一基础参数组固定实际绑定与缓存摘要，避免丢弃不属于Kind的材料。
@@ -215,6 +242,11 @@ func (s *cachedQueryState[T]) arguments(args []sqlite.SQLValue) ([]sqlite.SQLVal
 		field, err = bound.HashKey(s.query.state.sql)
 	} else {
 		field, err = s.suffix.HashKey(s.query.state.sql, bound)
+	}
+	if s.shape == cacheFirst {
+		field = "first:" + field
+	} else if s.shape == cacheScalar {
+		field = "scalar:" + field
 	}
 	return parameters, field, err
 }

@@ -10,6 +10,16 @@ import (
 
 const cacheResultHeaderBytes = 32
 const cacheResultMarker = "SQCR"
+const cacheFirstResultMarker = "SQFR"
+const cacheScalarResultMarker = "SQSC"
+
+type cacheQueryShape uint8
+
+const (
+	cacheCollection cacheQueryShape = iota
+	cacheFirst
+	cacheScalar
+)
 
 type cachedDelivery struct {
 	reader   *sqlite.CacheGenerationReader
@@ -17,6 +27,7 @@ type cachedDelivery struct {
 }
 
 type cachedResultFacts struct {
+	shape      cacheQueryShape
 	generation uint64
 	bytes      uint64
 	rows       uint64
@@ -40,7 +51,7 @@ func cacheGenerationMatches(reader *sqlite.CacheGenerationReader, expected sqlit
 	return err == nil && expected.Reusable && current.Reusable && current.ActiveWrites == 0 && current.OwnerID == expected.OwnerID && current.Generation == expected.Generation
 }
 
-// execute 业务作用：在原借用中先完成实际只读资格，再同步读取或加载完整集合，写入跨越时丢弃候选而不重放原SQL。
+// execute 业务作用：在原借用中先完成实际只读资格，再同步读取或加载固定集合或首行，写入跨越时丢弃候选而不重放原SQL。
 // 参数说明：
 // - ctx：原Source内的固定标准预算。
 // - connection：本次原执行权限，事务归属只用于默认旁路。
@@ -67,6 +78,11 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 	if err != nil {
 		return nil, err
 	}
+	// 标量列合同先于空结果和codec；仅凭没有首行不能绕过实际多列资格。
+	if s.shape == cacheScalar && len(info.Columns) != 1 {
+		*stage = StageMapping
+		return nil, ErrScalarColumn
+	}
 	// 资格期间跨越写窗口时不再复用刚才的隔离时刻，改由原连接执行完整查询。
 	if !cacheGenerationMatches(&s.generation, expected) {
 		return direct()
@@ -77,18 +93,28 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 	*stage = StageCacheLoad
 	var loaded []T
 	loadedOK := false
+	var missing error
 	result, report, err := s.cache.GetOrLoadOptionalValidatedWithReport(ctx, s.namespace, field, s.ttl, func(_ context.Context, candidate []byte) (bool, error) {
 		facts, valid := readCachedResultFacts(candidate)
-		// 损坏编码交给明确解码阶段处理；只有已识别的旧代际才作为miss，不能把损坏静默冒充正常缺失。
-		return cacheGenerationMatches(&s.generation, expected) && (!valid || facts.generation == expected.Generation), nil
+		// 损坏编码交给明确解码阶段处理；已识别的旧代际、其它形状或首行缺失作为miss，不能继承不兼容结果。
+		return cacheGenerationMatches(&s.generation, expected) && (!valid || facts.shape == s.shape && facts.generation == expected.Generation && (s.shape == cacheCollection || facts.rows != 0)), nil
 	}, func(original context.Context) ([]byte, bool, error) {
 		var result *sqlite.SQLResult
 		var err error
 		loaded, result, err = load()
 		if err != nil {
+			if s.shape != cacheCollection && *stage == StageNotFound && err == ErrNotFound {
+				// 必需首行缺失仍由原Mapper裁决，但不把它作为缓存错误或负缓存写入传播给等待者。
+				missing = err
+				return nil, false, nil
+			}
 			return nil, false, err
 		}
 		loadedOK = true
+		if s.shape != cacheCollection && len(loaded) == 0 {
+			// 可选首行缺失是本次真实SQL事实，不存为共享负缓存，也不让其它调用继承本次缺失。
+			return nil, false, nil
+		}
 		*stage = StageCacheEncode
 		encoded, err := s.codec.Encode(original, loaded)
 		if err != nil {
@@ -96,6 +122,7 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 		}
 		// 候选始终标记资格前的代际；并发写入即使晚于SQL或编码，也不能让该回填伪装为新代际。
 		return writeCachedResultFacts(cachedResultFacts{
+			shape:      s.shape,
 			generation: expected.Generation,
 			bytes:      result.MaterializedBytes,
 			rows:       uint64(len(result.Rows)),
@@ -103,6 +130,11 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 		}, encoded), true, nil
 	})
 	if err != nil {
+		if missing != nil {
+			// 必需缺失已先撤销原权限，由此产生的预算取消不能覆盖先发生的业务未命中。
+			*stage = StageNotFound
+			return nil, missing
+		}
 		if loadedOK && report.LoaderCompleted && (report.Stage == core.MapperCacheStageLoader || report.Stage == core.MapperCacheStageWrite) {
 			reason := "encode"
 			if report.Stage == core.MapperCacheStageWrite {
@@ -120,6 +152,12 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 		}
 		return nil, err
 	}
+	if result.State == core.MapperCacheAbsent {
+		if missing != nil {
+			*stage = StageNotFound
+		}
+		return loaded, missing
+	}
 	if result.State == core.MapperCacheLoaded {
 		s.recover(ctx)
 		return loaded, nil
@@ -130,7 +168,7 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 	}
 	*stage = StageCacheDecode
 	facts, valid := readCachedResultFacts(result.Bytes)
-	if !valid || facts.generation != expected.Generation {
+	if !valid || facts.shape != s.shape || facts.generation != expected.Generation {
 		if s.bypass(ctx, "decode") {
 			return direct()
 		}
@@ -149,8 +187,12 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 		}
 		return nil, err
 	}
-	// 集合codec必须保留完整行形状，不能以丢行或添行结果冒充原Native完整集合。
-	if uint64(len(values)) != facts.rows {
+	count := facts.rows
+	if s.shape != cacheCollection {
+		count = min(count, 1)
+	}
+	// 交付形状与完整原生行数分别核对，首行codec不能以一项编码缩小Native实际工作预算。
+	if uint64(len(values)) != count {
 		*stage = StageCacheResult
 		return nil, ErrCacheEntry
 	}
@@ -179,15 +221,26 @@ func (s *cachedQueryState[T]) execute(ctx context.Context, connection *sqlite.Co
 	return append(make([]T, 0, len(values)), values...), nil
 }
 
-// readCachedResultFacts 业务作用：只读取固定长度的集合封套事实，在任何宿主解码之前拒绝未识别材料。
+// readCachedResultFacts 业务作用：只读取固定长度的查询形状与封套事实，在任何宿主解码之前拒绝未识别材料。
 // 参数说明：
 // - encoded：完整缓存候选，调用期间保持不变。
 // 返回：固定原生预算及代际事实；格式或基础上界非法时false，不分配与输入大小相关的附加结构。
 func readCachedResultFacts(encoded []byte) (cachedResultFacts, bool) {
-	if len(encoded) < cacheResultHeaderBytes || string(encoded[:4]) != cacheResultMarker {
+	if len(encoded) < cacheResultHeaderBytes {
+		return cachedResultFacts{}, false
+	}
+	shape := cacheCollection
+	switch string(encoded[:4]) {
+	case cacheResultMarker:
+	case cacheFirstResultMarker:
+		shape = cacheFirst
+	case cacheScalarResultMarker:
+		shape = cacheScalar
+	default:
 		return cachedResultFacts{}, false
 	}
 	facts := cachedResultFacts{
+		shape:      shape,
 		generation: binary.BigEndian.Uint64(encoded[4:12]),
 		bytes:      binary.BigEndian.Uint64(encoded[12:20]),
 		rows:       binary.BigEndian.Uint64(encoded[20:28]),
@@ -203,7 +256,13 @@ func readCachedResultFacts(encoded []byte) (cachedResultFacts, bool) {
 // 返回：独立固定封套及编码；完整大小仍由实际L2配置核对，不代表缓存写入已经成功。
 func writeCachedResultFacts(facts cachedResultFacts, payload []byte) []byte {
 	encoded := make([]byte, cacheResultHeaderBytes+len(payload))
-	copy(encoded, cacheResultMarker)
+	marker := cacheResultMarker
+	if facts.shape == cacheFirst {
+		marker = cacheFirstResultMarker
+	} else if facts.shape == cacheScalar {
+		marker = cacheScalarResultMarker
+	}
+	copy(encoded, marker)
 	binary.BigEndian.PutUint64(encoded[4:12], facts.generation)
 	binary.BigEndian.PutUint64(encoded[12:20], facts.bytes)
 	binary.BigEndian.PutUint64(encoded[20:28], facts.rows)

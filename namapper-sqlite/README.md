@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、显式参数化集合缓存、显式事务内写返回、同步逐行结果消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、显式参数化集合、首行与标量缓存、显式事务内写返回、同步逐行结果消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -190,7 +190,7 @@ ErrCacheGenerationChanged，不能用旧命中完成交付。已执行SQL的回�
 只覆盖原Source管理的写入；绕过原owner的外部writer不在一致性保证内。
 
 命中先核对完整原生行数、逻辑字节与本次列数，再进入codec；小编码不能绕过更紧MaxRows或MaxBytes。
-解码集合长度须与完整行数相符。空集合合法并可缓存，损坏材料与预算拒绝不冒充缺失。
+集合Run解码长度须与完整行数相符。空集合合法并可缓存，损坏材料与预算拒绝不冒充缺失。
 历史codec只在完整受检后按相同事实回写；Put不保证与并发清理或更新的全局顺序，后续仍以代际校验。
 
 严格政策原样保留缓存或codec失败。显式旁路可在读或解码失败、尚未启动SQL时执行一次原查询；
@@ -199,7 +199,24 @@ codec自身字节限额属于相应编码或解码失败。
 取消与异常不重试。全部后端、映射、codec及其defer由原Source等待，Close等待超时不代表它们已退出。
 阶段用StageCacheLoad/Encode/Decode/Rewrite/Result/Stale区分，默认错误格式化不展开材料；
 固定有界cache_bypassed WARN与cache_recovered INFO不记录SQL、字段、Namespace、payload或任意错误正文。
-组件不接管缓存后端关闭，不自动删除外部缓存，不提供首行/标量/流缓存、独立缓存操作指标或跨进程写入协调。
+组件不接管缓存后端关闭，不自动删除外部缓存，不提供流缓存、独立缓存操作指标或跨进程写入协调。
+
+### 首行与标量缓存
+
+`NewCachedFirstQuery(ctx, query, config)` 接受普通只读Query，`NewCachedScalarQuery(ctx, scalarQuery, config)`
+只接受NewScalarQuery建立的严格单列声明；配置复用CachedQueryConfig，均提供One与Optional，参数仍是显式SQLValue。
+只映射首行，不验证唯一性，不自动添加LIMIT。底层仍完整消费全部原生行、核对MaxRows/MaxBytes并真实finalize。
+首行与标量codec使用零或一项的集合类型，但有行编码必须恰好一项；封套保留的是完整Native行数与逻辑字节，
+不能用单项业务编码绕过较紧结果预算。标量实际一列门禁先于空行和缓存读取，零行多列同样拒绝。
+
+One必需首值，缺行返回ErrNotFound；在原Source内先撤销权限再进入上层同步诊断，忽略错误也不能提交原事务。
+Optional缺行是正常零值、false、nil；有行且值本身为零或nil仍为true，包括NULL标量。
+两种首行入口的真实缺失都不写负缓存，codec不收到缺行编码，等待者必须自行确认缺失。
+集合Run的空集合缓存合同保持。事务内仍直接原SQL，One/Optional的缺失与回滚语义不变。
+
+集合字段保持原SQL与参数派生形式；首行和标量分别增加固定`first:`与`scalar:`前缀，封套同步区分结果形状。
+同一SQL和业务Namespace不会在三种形状间互读不兼容结果。业务授权域和显式后缀仍须完整区分所有影响结果的参数，
+相同形状内的不同业务codec也须使用各自明确的业务域。
 
 ## 失败、日志与能力边界
 
@@ -262,7 +279,7 @@ TryNotify只尝试 [nanotify-core](../nanotify-core/README.md) 的固定有界�
 `client.Alerts()`返回独立政策快照及是否配置，保留匹配、许可、抑制及各类入队结果；
 未配置时为nil/false，来源关闭后仍可读。队列消费、投递预算与关闭由宿主负责。
 
-当前提供静态只读集合、首行查询、显式参数化集合缓存、下述同步缓冲消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计、有界 Prometheus 与中立指标出口及可选原生窗口通知；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、首行或标量缓存、Mapper 宏、完整流指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态只读集合、首行查询、显式参数化集合、首行与标量缓存、下述同步缓冲消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计、有界 Prometheus 与中立指标出口及可选原生窗口通知；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、Mapper 宏、完整流指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步缓冲消费
 

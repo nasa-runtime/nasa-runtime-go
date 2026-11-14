@@ -58,9 +58,10 @@ type Statement struct {
 }
 
 type statementState struct {
-	sql     string
-	values  []SQLValue
-	options StatementOptions
+	sql           string
+	values        []SQLValue
+	options       StatementOptions
+	readonlyCheck bool
 }
 
 type SQLResult struct {

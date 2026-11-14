@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"time"
+
+	"nasa/nalog"
 )
 
 // Run 业务作用：在回调原借用内同步执行唯一SQL，禁止并发、旧句柄或其它context改变物理归属。
@@ -42,6 +44,15 @@ func (c *Connection) runStatement(ctx context.Context, statement *Statement, rep
 	if statement != nil {
 		plan = statement.state
 	}
+	checking := plan != nil && plan.readonlyCheck
+	fault := &borrowFaults[0]
+	rejectOperation, completionOperation, recoveryOperation, lateOperation := "borrow_run", "borrow_run_completed", "borrow_run_recovered", "borrow_run_late_rejected"
+	recoveryMessage := "SQLite subsequent borrowed SQL completed"
+	if checking {
+		fault = &readonlyBorrowFault
+		rejectOperation, completionOperation, recoveryOperation, lateOperation = "borrow_readonly_check", "borrow_readonly_checked", "borrow_readonly_check_recovered", "borrow_readonly_check_late_rejected"
+		recoveryMessage = "SQLite subsequent borrowed readonly check accepted"
+	}
 	var operation *borrowOperation
 	permissionHeld := false
 	defer func() {
@@ -69,11 +80,15 @@ func (c *Connection) runStatement(ctx context.Context, statement *Statement, rep
 			sourceID = original.source.identity.OwnerID
 		}
 		if err != nil || !completed {
-			logBorrowFailure(0, "borrow_run", sourceID, fixedStatementReason(err), original != nil && original.mayWrite.Load())
+			logBorrowFailureGate(fault, rejectOperation, sourceID, fixedStatementReason(err), original != nil && original.mayWrite.Load())
 		} else {
-			fileLogger.Info("SQLite borrowed SQL completed", "operation", "borrow_run_completed", "source_id", sourceID, "rows", len(result.Rows))
-			if decision := borrowFaults[0].Recovery(); decision.Emit {
-				fileLogger.Info("SQLite subsequent borrowed SQL completed", "operation", "borrow_run_recovered", "source_id", sourceID, "suppressed", decision.Suppressed)
+			if checking {
+				fileLogger.Info("SQLite borrowed readonly checked", "operation", completionOperation, "source_id", sourceID, "columns", len(result.Columns))
+			} else {
+				fileLogger.Info("SQLite borrowed SQL completed", "operation", completionOperation, "source_id", sourceID, "rows", len(result.Rows))
+			}
+			if decision := fault.Recovery(); decision.Emit {
+				fileLogger.Info(recoveryMessage, "operation", recoveryOperation, "source_id", sourceID, "suppressed", decision.Suppressed)
 			}
 		}
 		if completed && err == nil && budgetReady {
@@ -84,7 +99,7 @@ func (c *Connection) runStatement(ctx context.Context, statement *Statement, rep
 					reason:         late,
 					MayHaveWritten: original.mayWrite.Load(),
 				}
-				logBorrowFailure(0, "borrow_run_late_rejected", sourceID, late, original.mayWrite.Load())
+				logBorrowFailureGate(fault, lateOperation, sourceID, late, original.mayWrite.Load())
 			}
 		}
 		observed = true
@@ -181,13 +196,25 @@ func (s *borrowState) checkDelivery(budget dataSourceBudget) error {
 // - mayWrite：实际非只读step是否可能开始。
 // 返回：日志在控制锁外输出，抑制计数留待后续恢复事件。
 func logBorrowFailure(index int, operation string, sourceID uint64, reason error, mayWrite bool) {
+	logBorrowFailureGate(&borrowFaults[index], operation, sourceID, reason, mayWrite)
+}
+
+// logBorrowFailureGate 业务作用：共用固定失败级别而分别保留业务执行和只读检查的门禁，检查成功不能冒充执行恢复。
+// 参数说明：
+// - gate：调用方选择的固定有界门禁，不按SQL或请求分配。
+// - operation：本包固定执行或只读检查事件。
+// - sourceID：原来源数字身份。
+// - reason：已收敛的本包固定原因，不读取宿主错误方法。
+// - mayWrite：整个原域已经保留的可能写入事实，不由本条只读检查清除。
+// 返回：原级别与抑制数在锁外输出，不公开材料或调用原生。
+func logBorrowFailureGate(gate *nalog.EventGate, operation string, sourceID uint64, reason error, mayWrite bool) {
 	level, category := slog.LevelError, "execution_failed"
 	if reason == context.Canceled {
 		level, category = slog.LevelDebug, "canceled"
 	} else if reason == context.DeadlineExceeded || reason == ErrStoragePressure || reason == ErrBorrowClosed || reason == ErrBorrowScope || reason == ErrBorrowBusy || reason == ErrBorrowUnjoined || reason == ErrBorrowRejected || reason == ErrTransactionRequired || reason == ErrTransactionForbidden || reason == ErrTransactionRequirement || reason == ErrTransactionSource || reason == ErrDataSourceClosed || reason == ErrDataSourceAcquire || reason == ErrDataSourceCapacity {
 		level, category = slog.LevelWarn, "admission_rejected"
 	}
-	if decision := borrowFaults[index].Failure(); decision.Emit {
+	if decision := gate.Failure(); decision.Emit {
 		fileLogger.Log(context.Background(), level, "SQLite connection borrow rejected", "operation", operation, "source_id", sourceID, "reason", category, "may_have_written", mayWrite, "suppressed", decision.Suppressed)
 	}
 }

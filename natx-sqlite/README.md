@@ -470,6 +470,33 @@ _ = result.Rows
 
 `ExecutionError` 支持 `errors.Is` 识别固定类别及取消/期限。`MayHaveWritten` 表示非只读 statement 已进入实际 step，失败不能据此推断提交或回滚。锁竞争、结果过限、取消、finalize、身份检查、context 回调或终态日志期间都可能发生在写入之后；返回失败或没有结果不证明数据未提交。写入开始后的正常失败会先停止这一连接复用，再记录固定诊断。宿主须核对实际数据库事实或执行自身幂等/补偿规则，不能直接重试。context 或日志异常退出同样撤销连接准入并沿 defer 完成真实责任。
 
+### 原生只读资格检查
+
+`ConnectionOwner.CheckReadOnly(ctx, statement, report)`、借用Connection及DataSource的同名入口，
+沿原连接、借用或来源的实际责任核对SQL，只准备、绑定和finalize，不调用sqlite3_step，
+不执行表达式、不消费业务行，也不返回原生statement。statement原Write声明不授予检查写入权：
+检查始终采用只读authorizer，再核对实际sqlite3_stmt_readonly。
+完整参数数目与编号、冻结类型绑定、单语句尾部、列名字节预算、来源身份和压力门禁均保留。
+MaxRows仍须是有效声明，但检查不消费行，不能据其成功证明实际执行满足行数或结果值字节预算。
+
+成功返回独立 `ReadOnlyInfo`，Columns为当前完整列名，BindingCount为冻结参数数目；
+默认fmt、GoString和slog只给固定摘要，业务须显式读取字段。成功只说明本次原生只读资格，
+不执行查询、不证明查询表达式成功、业务结果或提交，也不授予后续SQL或缓存交付许可。
+schema、来源、取消和写入代际可能在后续变化，调用者仍须落实自己的完整执行与缓存一致性门禁。
+
+report可为nil；非nil时必须由本次调用独占，入口先清零，实际退出或异常展开后才可读取。
+进入prepare可保留Attempted、NativeReturned、NativeDuration、Outcome和FailureCode，
+StepStarted始终false。早取消、无效计划、资格或池拒绝不构成原生尝试。
+有效原Source或借用中的nil/零值计划、编译、权限、参数、列容量和其它失败仍保留原域失败；
+环境事务吞错不能提交先前写入。ExecutionError.MayHaveWritten在原事务内可能汇总先前写入，
+不能用本条检查不step来清除整域已有事实。
+
+总预算、实际finalize、日志及最后交付复验都沿原执行责任，等待超时或日志异常不提前释放容量。
+成功日志使用statement_readonly_checked、borrow_readonly_checked或source_readonly_checked，
+只记录固定数字身份与列数；检查使用独立固定限频/抑制/恢复门禁，不能用检查成功宣布业务SQL执行恢复。
+检查不自动接入业务StatementObserver，也不安装缓存或后台任务；可选报告保留本次实际原生窗口。
+原Run与RunObserved继续执行完整查询及其全部行和影响量门禁。
+
 ### 单次原生执行事实
 
 `ConnectionOwner.RunIntoReport`、借用 Connection 的 RunIntoReport 和 DataSource.RunIntoReport

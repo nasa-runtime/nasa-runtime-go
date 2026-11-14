@@ -47,6 +47,15 @@ func (s *DataSource) runStatement(ctx context.Context, statement *Statement, rep
 	if statement != nil {
 		plan = statement.state
 	}
+	checking := plan != nil && plan.readonlyCheck
+	fault := &dataSourceFaults[3]
+	rejectOperation, completionOperation, recoveryOperation, lateOperation := "source_run", "source_run_completed", "source_run_recovered", "source_run_late_rejected"
+	recoveryMessage := "SQLite subsequent datasource SQL completed"
+	if checking {
+		fault = &readonlySourceFault
+		rejectOperation, completionOperation, recoveryOperation, lateOperation = "source_readonly_check", "source_readonly_checked", "source_readonly_check_recovered", "source_readonly_check_late_rejected"
+		recoveryMessage = "SQLite subsequent datasource readonly check accepted"
+	}
 	started := time.Now()
 	var reference *fileReference
 	var child *sourceConnection
@@ -81,14 +90,18 @@ func (s *DataSource) runStatement(ctx context.Context, statement *Statement, rep
 			} else if fixed == context.DeadlineExceeded || fixed == ErrDataSourceAcquire || fixed == ErrDataSourceCapacity || fixed == ErrDataSourceClosed || fixed == ErrBorrowScope || fixed == ErrBorrowClosed || fixed == ErrStoragePressure {
 				level, reason = slog.LevelWarn, "admission_rejected"
 			}
-			if decision := dataSourceFaults[3].Failure(); decision.Emit {
+			if decision := fault.Failure(); decision.Emit {
 				possibleWrite := mayWrite || !completed && plan != nil && plan.options.Write
-				fileLogger.Log(context.Background(), level, "SQLite datasource SQL rejected", "operation", "source_run", "source_id", sourceID, "reason", reason, "may_have_written", possibleWrite, "suppressed", decision.Suppressed)
+				fileLogger.Log(context.Background(), level, "SQLite datasource SQL rejected", "operation", rejectOperation, "source_id", sourceID, "reason", reason, "may_have_written", possibleWrite, "suppressed", decision.Suppressed)
 			}
 		} else {
-			fileLogger.Info("SQLite datasource SQL completed", "operation", "source_run_completed", "source_id", sourceID, "rows", len(result.Rows), "read_only", result.ReadOnly)
-			if decision := dataSourceFaults[3].Recovery(); decision.Emit {
-				fileLogger.Info("SQLite subsequent datasource SQL completed", "operation", "source_run_recovered", "source_id", sourceID, "suppressed", decision.Suppressed)
+			if checking {
+				fileLogger.Info("SQLite datasource readonly checked", "operation", completionOperation, "source_id", sourceID, "columns", len(result.Columns))
+			} else {
+				fileLogger.Info("SQLite datasource SQL completed", "operation", completionOperation, "source_id", sourceID, "rows", len(result.Rows), "read_only", result.ReadOnly)
+			}
+			if decision := fault.Recovery(); decision.Emit {
+				fileLogger.Info(recoveryMessage, "operation", recoveryOperation, "source_id", sourceID, "suppressed", decision.Suppressed)
 			}
 		}
 		if completed && err == nil && budgetReady {
@@ -110,14 +123,14 @@ func (s *DataSource) runStatement(ctx context.Context, statement *Statement, rep
 					reason:         late,
 					MayHaveWritten: mayWrite,
 				}
-				if decision := dataSourceFaults[3].Failure(); decision.Emit {
+				if decision := fault.Failure(); decision.Emit {
 					level := slog.LevelWarn
 					if late == context.Canceled {
 						level = slog.LevelDebug
 					} else if late == ErrFileIdentity {
 						level = slog.LevelError
 					}
-					fileLogger.Log(context.Background(), level, "SQLite datasource completed delivery rejected", "operation", "source_run_late_rejected", "source_id", sourceID, "may_have_written", mayWrite, "suppressed", decision.Suppressed)
+					fileLogger.Log(context.Background(), level, "SQLite datasource completed delivery rejected", "operation", lateOperation, "source_id", sourceID, "may_have_written", mayWrite, "suppressed", decision.Suppressed)
 				}
 			}
 		}

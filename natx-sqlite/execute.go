@@ -15,9 +15,9 @@ var statementSequence atomic.Uint64
 var statementFaults [2]nalog.EventGate
 
 type statementBackend interface {
-	// execute 业务作用：在独占原生窗口内消费单条业务SQL，并在返回前收口全部原生对象。
+	// execute 业务作用：在独占原生窗口内消费或只读检查单条SQL，并在返回前收口全部原生对象。
 	// 参数说明：
-	// - plan：已冻结语句与完整绑定。
+	// - plan：已冻结语句、完整绑定及禁止step的只读检查标志。
 	// - budget：原固定执行期限、停止及取消通知。
 	// 返回：完整结果、可能已写入事实及固定错误；失败不交付部分行。
 	execute(plan *statementState, budget statementBudget) (*SQLResult, bool, error)
@@ -74,6 +74,15 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 	if statement != nil {
 		plan = statement.state
 	}
+	checking := plan != nil && plan.readonlyCheck
+	faults := &statementFaults
+	rejectOperation, completionOperation, recoveryOperation, lateOperation := "statement_run", "statement_completed", "statement_recovered", "statement_late_rejected"
+	recoveryMessage := "SQLite subsequent statement completed"
+	if checking {
+		faults = &readonlyStatementFaults
+		rejectOperation, completionOperation, recoveryOperation, lateOperation = "statement_readonly_check", "statement_readonly_checked", "statement_readonly_check_recovered", "statement_readonly_check_late_rejected"
+		recoveryMessage = "SQLite subsequent statement readonly check accepted"
+	}
 	active, completed := false, false
 	var budget statementBudget
 	budgetReady, mayWrite := false, false
@@ -106,14 +115,18 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 			} else if fixedStatementReason(err) == ErrStatementCapacity || fixedStatementReason(err) == ErrConnectionClosed || fixedStatementReason(err) == ErrStatementResult || fixedStatementReason(err) == ErrStatementBusy || fixedStatementReason(err) == ErrBorrowScope || fixedStatementReason(err) == ErrBorrowClosed || fixedStatementReason(err) == ErrStoragePressure {
 				level, reason, source = slog.LevelWarn, "admission_or_result_rejected", 1
 			}
-			if decision := statementFaults[source].Failure(); decision.Emit {
-				fileLogger.Log(context.Background(), level, "SQLite statement rejected", "operation", "statement_run", "connection_id", connectionID, "statement_id", id, "reason", reason, "may_have_written", writeStarted.Load(), "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			if decision := faults[source].Failure(); decision.Emit {
+				fileLogger.Log(context.Background(), level, "SQLite statement rejected", "operation", rejectOperation, "connection_id", connectionID, "statement_id", id, "reason", reason, "may_have_written", writeStarted.Load(), "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 			}
 		} else {
-			fileLogger.Info("SQLite statement completed", "operation", "statement_completed", "connection_id", connectionID, "statement_id", id, "rows", len(result.Rows), "read_only", result.ReadOnly)
-			for index := range statementFaults {
-				if decision := statementFaults[index].Recovery(); decision.Emit {
-					fileLogger.Info("SQLite subsequent statement completed", "operation", "statement_recovered", "connection_id", connectionID, "statement_id", id, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+			if checking {
+				fileLogger.Info("SQLite statement readonly checked", "operation", completionOperation, "connection_id", connectionID, "statement_id", id, "columns", len(result.Columns))
+			} else {
+				fileLogger.Info("SQLite statement completed", "operation", completionOperation, "connection_id", connectionID, "statement_id", id, "rows", len(result.Rows), "read_only", result.ReadOnly)
+			}
+			for index := range faults {
+				if decision := faults[index].Recovery(); decision.Emit {
+					fileLogger.Info(recoveryMessage, "operation", recoveryOperation, "connection_id", connectionID, "statement_id", id, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 				}
 			}
 		}
@@ -139,11 +152,11 @@ func (o *ConnectionOwner) runStatement(ctx context.Context, statement *Statement
 				if late == ErrFileIdentity {
 					level, source = slog.LevelError, 0
 				}
-				if decision := statementFaults[source].Failure(); decision.Emit {
+				if decision := faults[source].Failure(); decision.Emit {
 					if late == context.Canceled {
 						level = slog.LevelDebug
 					}
-					fileLogger.Log(context.Background(), level, "SQLite completed statement delivery rejected", "operation", "statement_late_rejected", "connection_id", connectionID, "statement_id", id, "may_have_written", writeStarted.Load(), "suppressed", decision.Suppressed)
+					fileLogger.Log(context.Background(), level, "SQLite completed statement delivery rejected", "operation", lateOperation, "connection_id", connectionID, "statement_id", id, "may_have_written", writeStarted.Load(), "suppressed", decision.Suppressed)
 				}
 			}
 		}

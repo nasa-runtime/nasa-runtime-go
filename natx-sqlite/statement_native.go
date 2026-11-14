@@ -11,11 +11,11 @@ import (
 	sqlite "modernc.org/sqlite/lib"
 )
 
-// execute 业务作用：在唯一真实原生窗口中编译、绑定及完整消费业务SQL，所有对象收口前不归还活动责任。
+// execute 业务作用：在唯一真实原生窗口中编译、绑定并按原计划完整消费或仅核对只读资格，所有对象收口前不归还活动责任。
 // 参数说明：
-// - plan：原冻结SQL、绑定及读写/结果预算。
+// - plan：原冻结SQL、绑定及读写/结果预算，只读检查计划禁止进入step。
 // - budget：原固定执行预算，原生回调只读取其纯框架状态。
-// 返回：独立完整结果、直接及累计影响量与可能已写入事实；失败不交付部分行，取消也等待实际step/finalize返回。
+// 返回：独立完整结果或只读列元数据、直接及累计影响量与可能已写入事实；检查不执行step，失败无部分结果，取消等待实际finalize退出。
 func (b *sqliteConnectionBackend) execute(plan *statementState, budget statementBudget) (result *SQLResult, mayWrite bool, err error) {
 	if b.transaction != budget.transaction || (sqlite.Xsqlite3_get_autocommit(b.tls, b.connection) != 0) != (budget.transaction == nil) {
 		budget.connection.stop()
@@ -129,6 +129,10 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 		if err := source.checkStorage(!readonly); err != nil {
 			return nil, false, err
 		}
+	}
+	// 缓存等资格入口只能在真实编译、绑定及压力核对后结束，不能为了证明只读而执行查询或保留原生句柄。
+	if plan.readonlyCheck {
+		return result, false, nil
 	}
 	before := sqlite.Xsqlite3_total_changes64(b.tls, b.connection)
 	for {

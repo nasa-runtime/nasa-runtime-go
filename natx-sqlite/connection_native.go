@@ -324,6 +324,15 @@ func (b *sqliteConnectionBackend) prepare(query string) (uintptr, int32) {
 // - query：已受字节预算约束且不含NUL的完整SQL候选。
 // 返回：第一条statement、消费字节数及固定引擎状态；无语句可能返回零statement，失败同步finalize部分对象。
 func (b *sqliteConnectionBackend) prepareFirst(query string) (uintptr, int, int32) {
+	return b.prepareStatement(query, nil)
+}
+
+// prepareStatement 业务作用：在实际编译调用边界可选记录业务尝试，使分配失败或控制准备不会伪造SQL入场。
+// 参数说明：
+// - query：完整受限候选SQL。
+// - evidence：仅本条业务SQL携带的私有证据，nil不记录连接控制或尾部编译。
+// 返回：实际statement、消费字节数及引擎码；失败同步收口部分对象，不返回SQL或引擎错误正文。
+func (b *sqliteConnectionBackend) prepareStatement(query string, evidence *statementEvidence) (uintptr, int, int32) {
 	text, err := libc.CString(query)
 	if err != nil {
 		return 0, 0, sqlite.SQLITE_NOMEM
@@ -335,6 +344,7 @@ func (b *sqliteConnectionBackend) prepareFirst(query string) (uintptr, int, int3
 		return 0, 0, sqlite.SQLITE_NOMEM
 	}
 	defer libc.Xfree(b.tls, output)
+	evidence.begin()
 	code := sqlite.Xsqlite3_prepare_v3(b.tls, b.connection, text, int32(len(query)+1), 0, output, output+width)
 	statement := nativeRead[uintptr](output)
 	tail := nativeRead[uintptr](output + width)

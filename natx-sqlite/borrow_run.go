@@ -12,6 +12,25 @@ import (
 // - statement：原冻结单语句计划，在任何宿主回调之前固定私有状态。
 // 返回：完整结果或固定ExecutionError；任一活跃域失败会撤销本域复用权，忽略错误不能恢复资格。
 func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQLResult, err error) {
+	return c.runStatement(ctx, statement, nil)
+}
+
+// runStatement 业务作用：让普通执行和报告执行共享原借用门禁，诊断输出不能改变真实SQL或事务责任。
+// 参数说明：
+// - ctx：原回调context及固定总预算。
+// - statement：原冻结计划。
+// - report：可选本次独占报告位置，入口清零，原生事实不随外层晚失败丢失。
+// 返回：与Run相同的完整结果及固定错误；报告只在原执行及同步收尾实际退出后发布。
+func (c *Connection) runStatement(ctx context.Context, statement *Statement, report *StatementReport) (result *SQLResult, err error) {
+	var nativeReport StatementReport
+	var output *StatementReport
+	if report != nil {
+		*report = StatementReport{}
+		output = &nativeReport
+		defer func() {
+			*report = nativeReport
+		}()
+	}
 	var original *borrowState
 	var permission *connectionPermission
 	var plan *statementState
@@ -121,7 +140,7 @@ func (c *Connection) Run(ctx context.Context, statement *Statement) (result *SQL
 		Context:  ctx,
 		deadline: deadline,
 		done:     budget.done,
-	}, &Statement{state: plan}, &original.mayWrite, original.transaction)
+	}, &Statement{state: plan}, &original.mayWrite, original.transaction, output)
 	if err != nil {
 		original.refuse(fixedStatementReason(err))
 	}

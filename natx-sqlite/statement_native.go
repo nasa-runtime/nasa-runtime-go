@@ -66,7 +66,7 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 	sqlite.Xsqlite3_progress_handler(b.tls, b.connection, 1000, nativeFunction(statementProgress), b.connection)
 	var code int32
 	var consumed int
-	statement, consumed, code = b.prepareFirst(plan.sql)
+	statement, consumed, code = b.prepareStatement(plan.sql, budget.evidence)
 	if code != sqlite.SQLITE_OK {
 		return nil, false, nativeStatementFailure(code, budget)
 	}
@@ -141,6 +141,9 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 			if budget.writeEffects != nil {
 				budget.writeEffects.Store(true)
 			}
+		}
+		if budget.evidence != nil {
+			budget.evidence.report.StepStarted = true
 		}
 		code := sqlite.Xsqlite3_step(b.tls, statement)
 		if code == sqlite.SQLITE_DONE {

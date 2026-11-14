@@ -19,8 +19,9 @@ var ErrArgumentCount = errors.New("namapper-sqlite: argument count mismatch")
 var ErrNotFound = core.ErrMapperNotFound
 
 type ClientConfig struct {
-	Source  *sqlite.DataSource
-	Catalog *core.MapperMethodCatalog
+	Source               *sqlite.DataSource
+	Catalog              *core.MapperMethodCatalog
+	NativeSlowThresholds *core.MapperSlowThresholds
 }
 
 type Client struct {
@@ -38,7 +39,7 @@ type clientState struct {
 // NewClient 业务作用：冻结真实SQLite来源与静态方法目录，旧client不按名称回退到同名新owner或其它driver。
 // 参数说明：
 // - ctx：独立启动context，不能处于任何受管SQL域。
-// - config：已准备来源与同一SQLite来源的受信有界目录，调用期间不得修改公开配置。
+// - config：已准备来源、同一SQLite受信目录及可选原目录Native慢阈值，nil使用1000毫秒，显式无效策略拒绝。
 // 返回：完整绑定client；来源、目录或资格不符拒绝，不创建连接、安装全局目录或接管owner。
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if ctx == nil || config.Source == nil || config.Catalog == nil {
@@ -68,7 +69,21 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		observePreparation(false)
 		return nil, err
 	}
-	native, err := newNativeState(methods)
+	thresholds := make([]uint64, len(methods))
+	if config.NativeSlowThresholds == nil {
+		for index := range thresholds {
+			thresholds[index] = core.DefaultMapperSlowMilliseconds
+		}
+	} else {
+		// 策略先按原目录完整冻结，空目录也不能绕过身份校验；宿主context不能重绑之后的原生判定。
+		policy := *config.NativeSlowThresholds
+		thresholds, err = policy.Values(&catalog)
+		if err != nil {
+			observePreparation(false)
+			return nil, err
+		}
+	}
+	native, err := newNativeState(methods, thresholds)
 	if err != nil {
 		observePreparation(false)
 		return nil, err

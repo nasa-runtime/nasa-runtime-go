@@ -236,6 +236,14 @@ NewClient 按原静态目录逐方法预留 natx-sqlite 的固定 StatementObser
 ForEach 与 Command 在原 Connection.RunObserved 上使用对应原单元，不按 SQL、参数或请求生成标签。
 同一 client 中同一方法的多个 Query 共享这一静态方法单元，不合并不同 client 或同名新来源。
 
+ClientConfig.NativeSlowThresholds 可显式传入绑定原 Catalog 的 core.MapperSlowThresholds，
+用统一默认及精确方法覆盖冻结1至300000毫秒阈值；nil 使用1000毫秒。
+显式零策略、同名新目录或任何不完整身份均拒绝，空目录也执行完整核对。
+构造在任何宿主 context 之前复制原完整阈值，后续 public policy 或配置重赋值不改变已经绑定的判定。
+NativeSnapshot.SlowThresholdMilliseconds 单独表达静态基线，Statistics 保持初始全零，
+Statistics.Slow 只在完整原生窗口耗时达到或超过阈值时增加，包括失败、取消和异常展开。
+窗口外的消费或日志等待不延长慢窗口，原生慢计数不代表方法交付或事务提交。
+
 `client.NativeStatements()` 返回原目录顺序的 `[]NativeSnapshot`；每项 Method 是原目录身份，
 Statistics 是独立的 sqlite.StatementStatistics 值。`client.NativeReader()` 取得可独立保留的只读入口，
 Snapshot() 不含 Source 或录制权限，原来源关闭和公开 client 重赋值后仍读原历史。空目录合法，
@@ -363,14 +371,15 @@ if err != nil {
 | namapper_sqlite_native_direct_changes_total | Counter，原生完整成功的直接影响量，不是提交量 |
 | namapper_sqlite_native_total_changes_total | Counter，包含 trigger/级联的累计执行影响量，不是持久量 |
 | namapper_sqlite_native_skipped_total | Counter，原生观察登记容量不足，业务仍沿原路径一次 |
+| namapper_sqlite_native_slow_total | Counter，原生完整窗口达到原方法冻结阈值，包含失败与取消 |
 
-每个方法七族、十二结构样本、六十三展开序列，包括三个完整十六桶直方图及 sum/count。
+每个方法八族、十三结构样本、六十四展开序列，包括三个完整十六桶直方图及 sum/count。
 固定标签只有原目录的 method/driver/datasource/operation 和上表枚举，不含 SQL、参数、路径或请求身份。
 原生短窗口不使用现有逻辑或完整驱动尝试的指标名称；Native OK 可能同时对应逻辑失败、迟到取消或原事务回滚。
 
 NativeMetricsConfig 分别约束 CatalogLimits 的 MaxFamilies/MaxSeries 与 DomainLimits 的
 MaxCombinations/MaxLabelBytes；默认完整目录100000序列、每族100000组合及1MiB标签值。
-预算必须覆盖整份静态目录，单方法 MaxSeries=62 拒绝、63 完整成立，空目录没有族或序列。
+预算必须覆盖整份静态目录，单方法 MaxSeries=63 拒绝、64 完整成立，空目录没有族或序列。
 Snapshot 的 metrics.SnapshotLimits 是独立的累计标签值预算，默认1MiB；不足或取消不交付前缀。
 计数直接保留完整 uint64，直方图保留非累计整数桶和秒单位 Sum；gauge 仅在不大于2^53时精确转换，
 超过时整份拒绝 ErrNativeMetricPrecision。饱和事实沿原生统计保留，不用舍入替代。

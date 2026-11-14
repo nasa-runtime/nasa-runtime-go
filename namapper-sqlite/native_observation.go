@@ -8,8 +8,9 @@ import (
 )
 
 type NativeSnapshot struct {
-	Method     core.MapperMethod
-	Statistics sqlite.StatementStatistics
+	Method                    core.MapperMethod
+	SlowThresholdMilliseconds uint64
+	Statistics                sqlite.StatementStatistics
 }
 
 type NativeReader struct {
@@ -33,8 +34,12 @@ type nativeReadMethod struct {
 // newNativeState 业务作用：为原静态目录的每个方法预留独立原生观察，读者与录制入口分离且不持有Source权限。
 // 参数说明：
 // - methods：原受信有界目录按槽位顺序交付的不可变方法身份。
+// - thresholds：同一原目录完整冻结的正毫秒阈值，不允许缺失方法或按请求补默认。
 // 返回：完整固定观察域，空目录合法；构造不执行SQL、日志或任何宿主回调。
-func newNativeState(methods []core.MapperMethod) (*nativeState, error) {
+func newNativeState(methods []core.MapperMethod, thresholds []uint64) (*nativeState, error) {
+	if len(methods) != len(thresholds) {
+		return nil, ErrInvalid
+	}
 	state := &nativeState{
 		observers: make([]sqlite.StatementObserver, len(methods)),
 		reader: &nativeReadState{
@@ -42,7 +47,10 @@ func newNativeState(methods []core.MapperMethod) (*nativeState, error) {
 		},
 	}
 	for index, method := range methods {
-		observer := sqlite.NewStatementObserver()
+		observer, err := sqlite.NewStatementObserverWithSlowThreshold(thresholds[index])
+		if err != nil {
+			return nil, err
+		}
 		reader, err := observer.Reader()
 		if err != nil {
 			return nil, err
@@ -79,7 +87,7 @@ func (c *Client) NativeStatements() ([]NativeSnapshot, error) {
 
 // Snapshot 业务作用：读取原目录各方法的原生执行历史，SQL完整成功与最终业务交付、事务提交分别保留。
 // 参数说明: 无。
-// 返回：完整目录独立值副本；只在真实prepare登记，预检拒绝无事件，空目录合法，读者无效或任一读取失败不交付前缀。
+// 返回：完整目录阈值与执行统计的独立值副本；只在真实prepare登记，预检拒绝无事件，空目录合法，读取失败不交付前缀。
 func (r *NativeReader) Snapshot() ([]NativeSnapshot, error) {
 	if r == nil || r.state == nil {
 		return nil, ErrInvalid
@@ -87,13 +95,18 @@ func (r *NativeReader) Snapshot() ([]NativeSnapshot, error) {
 	state := r.state
 	result := make([]NativeSnapshot, len(state.methods))
 	for index, method := range state.methods {
+		threshold, err := method.reader.SlowThresholdMilliseconds()
+		if err != nil {
+			return nil, err
+		}
 		statistics, err := method.reader.Snapshot()
 		if err != nil {
 			return nil, err
 		}
 		result[index] = NativeSnapshot{
-			Method:     method.method,
-			Statistics: statistics,
+			Method:                    method.method,
+			SlowThresholdMilliseconds: threshold,
+			Statistics:                statistics,
 		}
 	}
 	return result, nil

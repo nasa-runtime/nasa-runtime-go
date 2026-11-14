@@ -44,7 +44,7 @@ func DefaultNativeMetricsConfig() NativeMetricsConfig {
 // NativeMetrics 业务作用：把原client各方法的原生窗口历史绑定为固定域中立指标源，不混入逻辑调用或未提供的流指标。
 // 参数说明：
 // - config：整目录序列、族数量与每族标签域的完整正预算，不能通过省略零值样本满足不足预算。
-// 返回：只读原生指标源；每方法七族、十二结构样本和六十三展开序列，空目录合法，不取得Source权限。
+// 返回：只读原生指标源；每方法八族、十三结构样本和六十四展开序列，空目录合法，不取得Source权限。
 func (c *Client) NativeMetrics(config NativeMetricsConfig) (*NativeMetricsSource, error) {
 	reader, err := c.NativeReader()
 	if err != nil {
@@ -57,7 +57,7 @@ func (c *Client) NativeMetrics(config NativeMetricsConfig) (*NativeMetricsSource
 	if config.DomainLimits.MaxCombinations < 1 || config.DomainLimits.MaxCombinations > metrics.MaxMetricSeries || config.DomainLimits.MaxLabelBytes < 1 || config.DomainLimits.MaxLabelBytes > metrics.MaxSnapshotLabelBytes {
 		return nil, metrics.ErrInvalid
 	}
-	if len(reader.state.methods) > config.CatalogLimits.MaxSeries/63 {
+	if len(reader.state.methods) > config.CatalogLimits.MaxSeries/64 {
 		// 完整原目录与固定终态共同定义出口，不能以缺失方法、零值族或直方图桶缩减预算。
 		return nil, metrics.ErrCapacity
 	}
@@ -84,7 +84,7 @@ func (c *Client) NativeMetrics(config NativeMetricsConfig) (*NativeMetricsSource
 			domains[sample.Name] = append(domains[sample.Name], values)
 		}
 	}
-	families := make([]metrics.FamilyConfig, 0, 7)
+	families := make([]metrics.FamilyConfig, 0, 8)
 	for _, descriptor := range nativeMetricDescriptors() {
 		values := domains[descriptor.Name]
 		if len(values) == 0 {
@@ -138,7 +138,7 @@ func (s *NativeMetricsSource) Snapshot(ctx context.Context, limits metrics.Snaps
 		return nil, metrics.ErrInvalid
 	}
 	state := s.state
-	samples := make([]metrics.Sample, 0, len(state.methods)*12)
+	samples := make([]metrics.Sample, 0, len(state.methods)*13)
 	for _, method := range state.methods {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -172,7 +172,7 @@ func (s *NativeMetricsSource) Prometheus(ctx context.Context, snapshotLimits met
 
 // nativeMetricDescriptors 业务作用：声明原生短窗口专用固定指标族，不借用完整驱动或逻辑方法的耗时语义。
 // 参数说明: 无。
-// 返回：七族独立定义，三状态直方图使用原Native固定有限上界，标签只来自受信目录和固定枚举。
+// 返回：八族独立定义，三状态直方图使用原Native固定有限上界，标签只来自受信目录和固定枚举。
 func nativeMetricDescriptors() []metrics.Descriptor {
 	labels := []string{"method", "driver", "datasource", "operation"}
 	descriptors := []metrics.Descriptor{{
@@ -215,6 +215,10 @@ func nativeMetricDescriptors() []metrics.Descriptor {
 			name: "skipped",
 			help: "Native windows skipped by observation capacity without suppressing business execution.",
 		},
+		{
+			name: "slow",
+			help: "Completed native windows at or above the frozen method threshold, independent of delivery or commit.",
+		},
 	} {
 		descriptors = append(descriptors, metrics.Descriptor{
 			Name:       "namapper_sqlite_native_" + item.name + "_total",
@@ -242,7 +246,7 @@ func nativeMetricBounds() []float64 {
 // 参数说明：
 // - method：已冻结且不含模板正文的受信方法标签。
 // - stats：同一原生方法单元的内部自洽快照；构造目录时零值仅用于枚举形状，不记录事件。
-// 返回：十二个独立样本候选，gauge由调用方先核对统一精确整数范围，再由原目录审计完整域与容量。
+// 返回：十三个独立样本候选，gauge由调用方先核对统一精确整数范围，再由原目录审计完整域与容量。
 func nativeMetricSamples(method core.MapperMethodConfig, stats sqlite.StatementStatistics) []metrics.Sample {
 	labels := []metrics.Label{{
 		Name:  "method",
@@ -257,7 +261,7 @@ func nativeMetricSamples(method core.MapperMethodConfig, stats sqlite.StatementS
 		Name:  "operation",
 		Value: method.Operation,
 	}}
-	samples := make([]metrics.Sample, 0, 12)
+	samples := make([]metrics.Sample, 0, 13)
 	for index, outcome := range [...]string{"ok", "error", "cancelled", "panic"} {
 		extra := metrics.Label{
 			Name:  "outcome",
@@ -321,6 +325,11 @@ func nativeMetricSamples(method core.MapperMethodConfig, stats sqlite.StatementS
 			name:      "skipped",
 			value:     stats.Skipped,
 			saturated: stats.SkippedSaturated,
+		},
+		{
+			name:      "slow",
+			value:     stats.Slow,
+			saturated: stats.Saturated,
 		},
 	} {
 		samples = append(samples, metrics.Sample{

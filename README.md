@@ -53,7 +53,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nanotify-core](nanotify-core/README.md) | `nasa/nanotify-core` | 渠道中立的有界只读通知、冻结部署身份、稳定失败与显式安全重试证据、有限宿主预算、一次安装的可选进程直接入口与固定目录的有界通知队列、唯一终态观察与完整中立指标Reader；业务自行提供通知服务适配 |
 | [namapper](namapper/README.md) | `nasa/namapper` | 固定MySQL来源的强类型集合/单行/标量查询、显式参数化集合、首行与标量缓存及同源UTC微秒时间、日历日期、钟面时间与受检JSON参数、原事务绕过、同步逐行结果流、auto/mandatory/never查询连接选择、mandatory写命令、显式有界提交后缓存清理与独立结果、受控Scan、无符号结果、数据库尝试、流首行/消费占用、慢执行计数与每方法冷却日志、按方法分类隔离的错误日志及结构化代码、原来源完整取池与实际事务独占槽统计和可选日志、实际资格拒绝计数与独立指标读者、真实终态的慢SQL与执行错误有界通知、结构化指标源与有界Prometheus文本、实际缓存事件只读快照及独立缓存指标和中立桥；不创建池或隐式事务 |
 | [namapper-pgsql](namapper-pgsql/README.md) | `nasa/namapper-pgsql` | 固定PostgreSQL来源的强类型集合/单行/标量查询、显式参数化集合、首行与标量缓存及同源UTC微秒时间、日历日期、钟面时间与受检JSON参数、原事务绕过、同步逐行结果流及DML命令、pq/pgx驱动、auto/mandatory/never查询连接选择、mandatory写命令、显式有界提交后缓存清理与独立结果、真实prepared绑定、受控Scan、影响量门禁、数据库尝试、流首行/消费占用、慢执行计数与每方法冷却日志、按方法分类隔离的错误日志及结构化代码、原来源完整取池与实际事务独占槽统计和可选日志、实际资格拒绝计数与独立指标读者、真实终态的慢SQL与执行错误有界通知、结构化指标源与有界Prometheus文本、实际缓存事件只读快照及独立缓存指标和中立桥；不创建池或自动事务 |
-| [namapper-sqlite](namapper-sqlite/README.md) | `nasa/namapper-sqlite` | 固定原SQLite来源与静态目录的强类型只读行与单列查询、必需及可缺失首行、同步缓冲消费，mandatory DML命令及typed RETURNING、直接/累计影响量双门禁、原方法逻辑与原生窗口统计、独立只读读者及独立的逻辑/原生Prometheus与中立指标出口，结构绑定、auto/mandatory/never查询传播，原执行域覆盖映射和日志，封闭行令牌与失败撤权；不创建池或自动事务 |
+| [namapper-sqlite](namapper-sqlite/README.md) | `nasa/namapper-sqlite` | 固定原SQLite来源与静态目录的强类型只读行与单列查询、必需及可缺失首行、同步缓冲消费，mandatory DML命令及typed RETURNING、直接/累计影响量双门禁、原方法逻辑与原生窗口统计、独立只读读者及独立的逻辑/原生Prometheus与中立指标出口、可选有界原生慢执行与错误通知，结构绑定、auto/mandatory/never查询传播，原执行域覆盖映射和日志，封闭行令牌与失败撤权；不创建池或自动事务 |
 | [namigrate](namigrate/README.md) | `nasa/namigrate` | 固定原生MySQL同会话迁移门禁、冻结SQLx脚本、显式Apply与dirty保护、提交未知及确认下界、有界历史与真实关闭 |
 | [namigrate-pgsql](namigrate-pgsql/README.md) | `nasa/namigrate-pgsql` | 固定原生PostgreSQL会话锁迁移门禁、精确schema与事务Apply、非事务三态完成证据与单次阶段预算、确认下界及未知事实、有界历史与真实关闭 |
 | [naidempotency](naidempotency/README.md) | `nasa/naidempotency` | 请求指纹、执行租约、四种幂等裁决、有界进程内重放、固定来源MySQL/PostgreSQL同事务幂等、Redis有界TTL响应重放 |
@@ -73,7 +73,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nauth-oauth](nauth-oauth/README.md) | `nasa/nauth-oauth` | 有界RSA公钥、固定来源串行刷新、metadata发现、同帧last-good与实际验签新鲜度门禁；通过naweb及napp显式接线 |
 | [naweb](naweb/README.md) | `nasa/naweb` | 显式HTTP路由、RS256及有界可信provider Bearer认证、媒体类型包装与冻结覆盖合同的静态授权边界 |
 | [naopenapi](naopenapi/README.md) | `nasa/naopenapi` | 有界确定 OpenAPI 3.1，显式 schema、参数与响应；naweb 原目录及同代策略，napp 最小受管文档资源 |
-| [natx-sqlite](natx-sqlite/README.md) | `nasa/natx-sqlite` | Linux/macOS 文件权威、有界池、SQL、事务、存储压力、固定维护、独立备份与恢复到新文件；尚未提供 Mapper |
+| [natx-sqlite](natx-sqlite/README.md) | `nasa/natx-sqlite` | Linux/macOS 文件权威、有界池、受检SQL、环境事务、有界提交后动作与独立结果、原生执行观察、存储压力、固定维护、独立备份与恢复到新文件；强类型Mapper由独立namapper-sqlite绑定 |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | 并发隔离、等待超时和指标流 |
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO 与 Redis 通知 |
 | [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | 长连接消息和控制结构编解码、有界FAST_FIXED primitive布局计划 |

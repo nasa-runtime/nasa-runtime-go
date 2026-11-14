@@ -135,14 +135,31 @@ func (s *dataSourceState) runTransaction(budget dataSourceBudget, acquireDeadlin
 	var child *sourceConnection
 	var transaction *transactionState
 	held, returned := false, false
+	phaseCompleted := false
 	defer func() {
-		if child != nil {
-			defer s.returnNative(child)
-			if held {
-				defer child.owner.state.finishOperation()
+		if transaction == nil {
+			return
+		}
+		// 物理事务及其引用已经收口；仅来源调用与文件引用继续覆盖通知，单连接池可供回调读取提交事实。
+		handled := transaction.finishNotifications(budget)
+		if handled && phaseCompleted && transaction.commit == CommitConfirmed {
+			if late := sourceBorrowDelivery(s, budget); late != nil {
+				err = transaction.failure(errors.Join(err, late))
+				observeTransaction(transaction, s, "transaction_delivery_rejected", late)
 			}
 		}
+	}()
+	defer func() {
 		observed := false
+		if child != nil {
+			defer func() {
+				if held {
+					child.owner.state.finishOperation()
+				}
+				s.returnNative(child)
+				phaseCompleted = observed && returned
+			}()
+		}
 		defer func() {
 			if transaction != nil && !observed {
 				// 上下文、封闭或日志异常不能跳过真实回滚；原生活动引用到本defer退出之后才允许析构。

@@ -57,6 +57,7 @@ type transactionState struct {
 	commit        CommitOutcome
 	rollback      RollbackOutcome
 	controlError  error
+	notifications []*notificationState
 }
 
 type transactionCall struct {

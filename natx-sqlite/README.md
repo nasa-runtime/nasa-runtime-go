@@ -178,7 +178,37 @@ err = source.JoinTransaction(requestContext, func(scopeContext context.Context) 
 
 提交未知或回滚未确认会先停止整个来源，再记录固定诊断；宿主须关闭原 owner、核对实际数据并决定是否重新建立来源。真实 C 关闭成功只证明物理责任退出，不把未知事务结果改成已确认。实际 COMMIT 已确认后才发生的取消或交付检查失败，错误仍保留 CommitConfirmed，框架不再次回滚、不重放事务。异常退出没有正常错误返回通道，业务应同时考虑已发生提交与自身幂等规则。
 
-事务中的业务 SQL 继续拒绝任意 BEGIN/COMMIT/ROLLBACK/SAVEPOINT，只有框架固定控制命令取得对应原生授权。`WithConnection` 是独立普通借用，在环境事务内拒绝；当前没有事务连接槽公共回调、提交后通知、持久 Outbox 或跨库原子性。本包事务也参与共享后端 context 门禁，natx 的独立控制或 SQL 入口不能脱离原事务取池或写入。
+事务中的业务 SQL 继续拒绝任意 BEGIN/COMMIT/ROLLBACK/SAVEPOINT，只有框架固定控制命令取得对应原生授权。`WithConnection` 是独立普通借用，在环境事务内拒绝；当前没有事务连接槽公共回调、持久 Outbox 或跨库原子性。本包事务也参与共享后端 context 门禁，natx 的独立控制或 SQL 入口不能脱离原事务取池或写入。
+
+### 提交后动作与独立结果
+
+`source.AfterCommit(transactionContext, callback)`只加入活跃原同源环境事务，不取池或创建BEGIN。
+每笔物理事务及全部同源嵌套共享MaxAfterCommitCallbacks（64）个动作，按成功登记的顺序处理；
+缺失事务、普通借用、跨来源、跨后端与旧封闭域拒绝。nil回调或新增动作超量先保留原事务rollback-only，
+不能部分登记后仍提交业务；没有持久意图或自动重试。
+
+登记成功返回 `*Notification`，只有原生CommitConfirmed才允许启动。回滚、提交拒绝、提交未知或提交前异常时，
+动作不运行，结果为ErrCommitUnconfirmed。确认提交后先归还原物理连接与逻辑借用，再依次等待动作；
+单连接池中的动作可使用收到的独立context执行新的来源读取，不能使用已经封闭的事务context。
+原来源调用容量和文件引用持续覆盖全部动作及诊断，Close等待其真实退出，不把等待超时当作动作已经完成。
+
+回调收到独立标准context，不携带已结束事务标记或原业务值；所需业务材料由闭包显式冻结。
+全部动作共享原事务剩余期限与提交后五秒上限，原捕获请求取消及来源停止会通知Done；
+预算耗尽或来源停止后不再启动后续动作，其结果为ErrCallbackNotStarted。
+在途动作必须合作取消，正文及其全部defer真实退出前仍保留来源责任，不按动作续期或强制结束。
+需要较长或可靠执行的动作应在原业务事务中写入持久任务，再由独立宿主处理。
+
+普通回调错误保留原引用，panic（包括nil）归ErrCallbackPanic，Goexit归ErrCallbackExit；
+每条动作使用独立执行栈隔离异常，当前事务调用始终等待它结束，再处理下一条。
+这些结果不改写已确认提交、不触发回滚或重放；回调阶段结束后的来源、请求及原期限仍复验，
+晚取消或停止可拒绝最终交付，但TransactionError继续保留CommitConfirmed。
+提交后终态日志异常也不抹去已确认事实，动作仍受同一共享预算和实际责任约束。
+
+`notification.Wait(waitContext)`等待本条动作及其诊断真实结束；等待取消不取消动作，可再次等待。
+不得在登记它的事务正文中同步等待提交后结果。零值通知或nil等待context拒绝；
+默认fmt、GoString和slog只给固定摘要，显式Wait返回的宿主原因须由业务自行脱敏。
+诊断只使用固定来源数字、动作槽和有限类别，成功与恢复INFO、跳过或取消WARN、失败或异常ERROR，
+不输出闭包、业务错误正文、SQL或参数。动作只是本地尽力执行，不证明外部送达或持久投递。
 
 ## 原来源事务资格检查
 

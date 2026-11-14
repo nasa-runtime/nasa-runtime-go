@@ -21,6 +21,7 @@ type MapperMetricsBridge struct {
 type mapperMetricsBridgeState struct {
 	source      *mapperMetricsSourceState
 	cacheSource *mapperCacheMetricsSourceState
+	callSource  *mapperCallMetricsSourceState
 	catalog     *metrics.Catalog
 }
 
@@ -128,14 +129,26 @@ func (b *MapperMetricsBridge) Snapshot(ctx context.Context, limits metrics.Snaps
 		return nil, metrics.ErrInvalid
 	}
 	state := b.state
-	// 同一桥只能持有一种原统计域，不能把不一致的目录或两种采集身份拼成一份快照。
-	if (state.source == nil) == (state.cacheSource == nil) {
+	// 同一桥只允许一个原观察域，不能混合逻辑、完整执行与缓存身份来拼装未经共同授权的快照。
+	domains := 0
+	if state.source != nil {
+		domains++
+	}
+	if state.cacheSource != nil {
+		domains++
+	}
+	if state.callSource != nil {
+		domains++
+	}
+	if domains != 1 {
 		return nil, ErrMapperMetricsInvalid
 	}
 	var samples []MapperMetricSample
 	var err error
 	if state.cacheSource != nil {
 		samples, err = (&MapperCacheMetricsSource{state: state.cacheSource}).Snapshot(ctx)
+	} else if state.callSource != nil {
+		samples, err = (&MapperCallMetricsSource{state: state.callSource}).Snapshot(ctx)
 	} else {
 		samples, err = (&MapperMetricsSource{state: state.source}).Snapshot(ctx)
 	}

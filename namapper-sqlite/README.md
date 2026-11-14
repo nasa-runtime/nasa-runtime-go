@@ -133,7 +133,7 @@ Timeout 从每次方法调用开始固定，取请求、来源和方法期限的
 
 组件借用 `nalog.For("namapper-sqlite")`，不初始化或关闭全局日志。来源/查询绑定与后续恢复为 INFO，普通成功和取消为 DEBUG，参数、未命中及期限为有界 WARN，执行、映射和异常为有界 ERROR；来源门禁和最终交付失败由原 natx-sqlite 执行域记录，Mapper 不在其责任归还后追加日志。固定门禁保留抑制数，不按请求参数建立日志状态。日志只使用原来源数字身份、静态方法槽、固定阶段及行数，不记录 SQL 或解码材料。
 
-当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令、逻辑调用统计及其有界 Prometheus 出口；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、物理数据库/流指标、中立指标桥或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态只读集合、首行查询、下述同步缓冲消费、事务内写命令、逻辑调用统计及其有界 Prometheus 与中立指标出口；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、缓存、Mapper 宏、物理数据库/流指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步缓冲消费
 
@@ -238,4 +238,9 @@ MapperMetricsLimits.MaxSeries 默认100000，必须覆盖整份目录；一个�
 结构样本可通过 Snapshot(ctx) 读取，Descriptors 与 WorstCaseSeries 用于事先核对完整合同。
 Prometheus 的独立 MaxBytes 默认1MiB、合法1字节至16MiB，超限或取消不返回前缀或部分族。
 标签只取原受信 method、driver、datasource、operation 和固定 path/outcome/status，不含SQL、绑定或宿主错误。
-当前不提供该逻辑源的中立指标桥，亦不把命令逻辑成功解释为外层事务持久提交。
+`callMetrics.Neutral(core.DefaultMapperMetricsBridgeConfig())` 可显式建立中立目录与固定标签域，
+再用桥的 Snapshot(ctx, nametrics.DefaultSnapshotLimits()) 取得中立样本，nametrics 对应导入 `nasa/nametrics-core`。
+中立目录序列预算、每族标签域预算、
+采集标签字节预算与文本预算独立生效，任何不足都不交付部分结果；桥只含该原逻辑源三族。
+Counter 保留完整 uint64，gauge 仅在不大于2^53时精确转换，超过时拒绝整份快照。
+桥不安装采集任务或恢复来源权限，命令逻辑成功仍不是外层事务持久提交。

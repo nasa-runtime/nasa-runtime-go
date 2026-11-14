@@ -1014,7 +1014,7 @@ WorstCaseSeries、Descriptors 和 Snapshot 提供独立只读事实，不含 SQL
 
 MapperCallMetricsSource.Prometheus 使用下述相同字节预算、类型、秒单位、累计桶和转义合同，
 只交付这三个逻辑族；取消和字节不足没有部分文本。它不发布数据库尝试、行数、慢执行、缓存、
-流或未登记调用的替代计数，不取得SQL权限、不安装HTTP路由或后台采集，也不提供中立指标桥。
+流或未登记调用的替代计数，不取得SQL权限、不安装HTTP路由或后台采集。需要中立采集时可用其 Neutral(config)。
 需要完整三域指标时使用下述 MapperMetricsSource。
 
 NewMapperMetricsSource接收同一原Catalog的Calls、Database、Streams与MapperMetricsLimits。
@@ -1075,6 +1075,8 @@ if err != nil {
 ## 显式中立指标桥
 
 MapperMetricsSource.Neutral(config)把原观察源显式接入[nametrics-core](../nametrics-core/README.md)。
+MapperCallMetricsSource.Neutral(config)只绑定原逻辑调用三族，沿用相同固定标签域、精度与完整预算；
+没有方法时交付空目录，不额外注册数据库、行数、慢执行、缓存或流族。
 DefaultMapperMetricsBridgeConfig分别使用中立目录预算和每族固定域预算，默认目录最多100000条序列、
 每族最多100000个标签组合与1MiB标签值。原Mapper源最多允许1000000序列，
 较小的中立预算不足时整体返回容量错误，不遗漏方法或状态；可在中立硬上限内显式调整各项配置。
@@ -1084,7 +1086,8 @@ DefaultMapperMetricsBridgeConfig分别使用中立目录预算和每族固定域
 没有stream方法时不注册流专属族，空方法目录得到空中立目录。
 Catalog返回原中立目录的独立公开句柄，外部改动句柄或描述值不改变桥的绑定。
 
-MapperMetricsBridge.Snapshot(ctx, limits)真实读取原Call、Database、Stream观察域，
+每个桥恰好绑定完整执行、独立缓存或纯逻辑三种原域中的一种，拒绝无源或混合身份。
+MapperMetricsBridge.Snapshot(ctx, limits)读取该原源已经提供的观察事实，
 再通过原中立目录的固定域和累计标签字节审计，失败或取消不交付半份样本。
 Counter保持完整uint64，直方图保留原秒单位、非累计桶与饱和事实。
 中立Gauge使用float64；桥只转换不大于2^53的原整数，在此范围内保持精确，

@@ -258,8 +258,9 @@ func (c *SingleFlightMapperL2Cache) getOrLoad(ctx context.Context, key, hashKey 
 // - ttl：入口私有TTL副本。
 // - loader：取得当前字段许可并复读未命中后才执行的同步回源，明确缺失时不产生缓存写入。
 // - report：仅本次调用持有的阶段与loader事实，不接受宿主传入的可变报告。
+// - validate：可选原调用候选校验，首读与许可后复读都执行，拒绝候选按未命中处理。
 // 返回：命中、完成写回或确认缺失；写入不确定时返回失败，不自动重跑loader。
-func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey string, ttl *uint64, loader func(context.Context) ([]byte, bool, error), report *MapperCacheLoadReport) (MapperCacheLoad, error) {
+func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey string, ttl *uint64, loader func(context.Context) ([]byte, bool, error), report *MapperCacheLoadReport, validate func(context.Context, []byte) (bool, error)) (MapperCacheLoad, error) {
 	report.Stage = MapperCacheStageTTL
 	if validator, ok := s.config.Inner.(mapperCacheTTLValidator); ok {
 		if err := validator.validateWriteTTL(ttl); err != nil {
@@ -267,7 +268,7 @@ func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey st
 		}
 	}
 	report.Stage = MapperCacheStageRead
-	value, found, err := s.read(ctx, key, hashKey, report)
+	value, found, err := s.readValidated(ctx, key, hashKey, report, validate)
 	if err != nil {
 		return MapperCacheLoad{}, err
 	}
@@ -307,7 +308,7 @@ func (s *singleFlightMapperCacheState) load(ctx context.Context, key, hashKey st
 		return MapperCacheLoad{}, err
 	}
 	report.Stage = MapperCacheStageRead
-	value, found, err = s.read(ctx, key, hashKey, report)
+	value, found, err = s.readValidated(ctx, key, hashKey, report, validate)
 	if err != nil {
 		return MapperCacheLoad{}, err
 	}

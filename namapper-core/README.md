@@ -511,13 +511,25 @@ loader错误仍是错误，原预算失效也不能发布确认缺失；这些�
 普通GetOrLoad保持原三种成功状态，不会把空编码当作业务缺失。
 
 GetOrLoadOptionalWithReport在相同执行与排干合同上额外交付MapperCacheLoadReport，不增加重试或后端调用。
-Stage使用固定MapperCacheStage枚举，区分Admission、TTL、Read、Flight、Wait、Loader、Value、Write和Complete；
+Stage使用固定MapperCacheStage枚举，区分Admission、TTL、Read、Flight、Wait、Loader、Value、Write、Complete和Validate；
 零值不代表已执行，只有无错误完成才使用Complete。首次或复读的后端错误属于Read；实际读回编码超过容量属于Value。
 Flight表示不同查询互斥表的容量拒绝，Admission表示入口无效、关闭、总容量或入口预算拒绝，不能混为缓存未命中。
 LoaderStarted只描述本次同步loader已经开始；LoaderCompleted表示其正常返回，包括返回错误，不证明SQL成功或提交。
 缓存命中和等待后复读命中不继承别人的loader事实。确认缺失可由MapperCacheAbsent与Complete共同识别。
 报告不持有原context、错误、字段或正文；原错误按原优先级直接返回，不调用其格式化或匹配方法来推断阶段。
 调用者不得仅因写入或编码失败重复已开始的数据库操作；报告本身不授予重试、绕过准入或数据库提交资格。
+
+`GetOrLoadOptionalValidatedWithReport`在同一同步责任内增加非nil候选校验。
+首读及取得字段许可后的复读，只要后端确认命中且原字节预算成立，都会把独立候选副本交给validate；
+回调不得递归等待同一包装器的同字段。候选接受才按命中返回，false且无错误按未命中继续原加载流程，
+不主动删除候选、不向其它调用广播拒绝；校验错误及异常不转为未命中或SQL加载。
+Validate表示候选校验或其预算复验失败，LoaderStarted/Completed仍只描述本调用的真实loader。
+
+校验在控制锁外同步执行，正文和全部defer退出前保持原active及已取得的字段许可，Close不能提前宣布排干。
+回调修改输入不改变后端、其它调用或本次交付编码，校验前后复验原预算，不新增后台任务或重试。
+不存在候选时不调用校验器；本次loader新产生的完整值不再次校验，不因候选政策重放已执行的loader。
+旧Get、GetOrLoad、GetOrLoadOptional及其报告入口保持原命中语义。
+候选校验本身不提供数据库来源资格、事务或跨进程一致性，适配器仍须在原执行域内维护完整门禁。
 
 MapperCacheErrorPolicy为适配器提供明确的冻结政策枚举：零值MapperCacheErrorsStrict与显式MapperCacheErrorsBypass。
 核心L2调用仍返回原错误，不自行执行策略、重试SQL或转授来源准入；具体绕过位置由持有原SQL责任的适配器定义。

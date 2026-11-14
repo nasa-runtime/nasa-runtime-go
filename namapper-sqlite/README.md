@@ -6,6 +6,11 @@
 
 应用先通过 [natx-sqlite](../natx-sqlite/README.md) 创建 owner 和 DataSource，再用 [namapper-core](../namapper-core/README.md) 建立静态 MapperMethodCatalog。`NewClient` 按值固定来源句柄与目录，核对每个方法的 driver 和 datasource；`NewQuery` 固定具体方法、结构 SQL、预算和同步解码器。构造 context 必须独立于任何受管 SQL 域。组件不创建池、不安装全局名称、不接管 owner，也不按同名新来源重绑旧 client。
 
+使用napp显式移交已准备owner时，可在直接依赖该来源的原Prepare中调用
+[`napp.BindSQLiteMapper`](../napp/README.md#sqlite强类型客户端接线)，由原应用资源提供Source，
+ClientConfig.Source必须为空。目录及可选政策在宿主context之前冻结，接线与诊断实际完成后才交付client。
+后续查询沿同一原Source保留完整执行、映射和收口责任，不按来源名称重绑，不自动创建来源或方法目录。
+
 每次执行进入原 DataSource.WithExecution：先确定方法的事务资格，再在原连接上按固定读写声明执行受检 statement。Run、One、Optional 和 ForEach 等原生 statement 真实 finalize、完整结果复制到 Go 后才调用 Decode；Stream 每次真实 step 后复制当前行并同步解码、消费，回调和 defer 结束后才继续下一行。原 Source 调用、借用或嵌套事务责任持续覆盖映射、defer 和终态日志；等待超时不能证明宿主回调已经退出，也不提前归还其容量或文件权威。
 
 | 方法 TxMode | 执行行为 |

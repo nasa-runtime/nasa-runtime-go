@@ -535,6 +535,23 @@ Source关闭和当前快照不代替业务整体健康策略；组件不自动�
 也不为SQLite提供Inbox、Outbox、Saga持久适配器或跨来源事务。应用整体业务开放仍使用原Gate，
 Handle.Use只管理资源借用，允许在后续Prepare中完成受管接线。
 
+### SQLite强类型客户端接线
+
+`BindSQLiteMapper(ctx, scope, sourceOwner, mapper.ClientConfig)` 在消费者实际Prepare窗口内绑定
+`namapper-sqlite.Client`。消费者须直接依赖原SQLite来源组件，config.Source必须为空；
+原Catalog及可选NativeSlowThresholds、NativeSlowLog、AlertPolicy在任何宿主context或日志之前冻结。
+目录中的driver及datasource必须与原来源一致，各政策仍须通过Mapper自身的原目录和阈值校验。
+此入口不解析来源配置或自动创建方法目录、通知路由。
+
+绑定只承认本应用来源组件发布的私有权威，同时核对原Gate、资源owner、Source及进程身份。
+转发包装、其它应用窄接口、同名伪造来源、值复制或封口后的Scope均不取得准备权限；
+拒绝伪造接口前不会调用其Identity等宿主方法。构造及诊断在Handle.Use内保留原来源责任，
+终态日志实际退出后再次复验停止和Prepare权限，避免交付迟到客户端。
+
+返回客户端及其查询固定原Source；调用仍使用原Native执行域，包含Decode、缓存、codec、
+同步消费、defer及日志的真实责任。客户端不需要每次重新查找来源；宿主仍须通过原应用Gate控制业务准入。
+停止后旧client拒绝新调用，不回退到同名新owner，不取得关闭、维护或跨来源事务权限。
+
 ## 命名SQL来源组件
 
 `NewSQLSourceComponent(options)`将一个宿主已配置的`*sql.DB`和`natx.SourceConfig`接入统一生命周期。Source.Name同时作为组件名，沿natx的1至128字节字母、数字、下划线、点和连字符规则，区分大小写。构造只校验基本绑定并冻结选项，不发起连接；Prepare使用原启动context探测池，创建独立事务代际，随后以固定`SQLTransactionsResource`名称发布事务接口；按显式容量发布独占会话和普通池连接接口。

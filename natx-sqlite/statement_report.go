@@ -11,6 +11,7 @@ type StatementReport struct {
 	StepStarted    bool
 	NativeReturned bool
 	NativeDuration time.Duration
+	Outcome        StatementOutcome
 	FailureCode    uint32
 }
 
@@ -78,11 +79,12 @@ func (e *statementEvidence) begin() {
 // - returned：原生执行函数是否正常返回，错误返回仍为true，异常展开为false。
 // - outcome：已由受信原生边界裁决的固定终态，不查询任意宿主错误。
 // - result：原生完整成功的结果候选，外层交付仍可因迟到预算或身份失败拒绝。
-// 返回：只更新已经实际prepare的报告；没有尝试仍保持全零，不推断finalize成功或提交。
+// 返回：只更新已经实际prepare的报告；终态与原统计采用同一裁决，没有尝试仍保持全零，不证明外层交付或提交。
 func (e *statementEvidence) finish(returned bool, outcome StatementOutcome, result *SQLResult) {
 	if e != nil && e.report.Attempted {
 		e.report.NativeReturned = returned
 		e.report.NativeDuration = max(0, time.Since(e.started))
+		e.report.Outcome = outcome
 		if e.observed {
 			e.observer.finish(outcome, uint64(e.report.NativeDuration), result)
 		}

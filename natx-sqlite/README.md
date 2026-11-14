@@ -445,6 +445,7 @@ nil 输出按无效语句拒绝，不执行 SQL。
 - Attempted：本条业务 SQL 首次真正进入 sqlite3_prepare_v3，连接准备、事务控制、尾部编译不另计尝试。
 - StepStarted：至少开始一次本条 sqlite3_step；编译、权限、绑定或元数据拒绝可能只有 Attempted。
 - NativeReturned：已经尝试的原生执行函数及全部原生 defer 正常返回，错误返回同样为 true；不证明 finalize、安全策略或业务结果成功。
+- Outcome：同一原生边界裁决的 StatementOK、StatementError、StatementCancelled 或 StatementPanic，与原生统计采用同一终态；没有实际尝试时为0。成功不证明外层结果交付或事务提交，异常展开也保留已发生的终态。
 - NativeDuration：从首次业务 prepare 到原生执行及全部 defer 退出的单调耗时，包含本地编译、绑定、锁等待、消费、
   收口，以及窗口内已有的存储检查与同步诊断；不包含取池、编译前控制检查或窗口外的宿主 context 和日志，
   也不表示数据库纯 VM 时间。

@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	ErrNotReady = errors.New("napp: business admission not ready")
-	ErrClosed   = errors.New("napp: owner closed")
-	ErrStarted  = errors.New("napp: application already started")
+	ErrNotReady           = errors.New("napp: business admission not ready")
+	ErrClosed             = errors.New("napp: owner closed")
+	ErrStarted            = errors.New("napp: application already started")
+	ErrStartupInterrupted = errors.New("napp: startup did not return normally")
 )
 
 // Gate 是所有组件共用的业务准入；不能用单组件已完成 Start 代替它。
@@ -133,6 +134,7 @@ type Application struct {
 	prepared         int
 	released         map[string]bool
 	startupDone      chan struct{}
+	startupFacade    bool
 	stopAttempt      chan struct{}
 	startCancel      context.CancelFunc
 	stopControl      sync.Mutex
@@ -246,7 +248,7 @@ func (a *Application) Gate() *Gate {
 // Start 业务作用：按依赖准备并启动全部组件，成功后才开放一次共享准入。
 // 参数说明：
 // - ctx：整个启动的取消与期限；不是后台业务的永久运行 context。
-// 返回：成功表示全部 Start 完成；失败触发逆序回收，期限耗尽时剩余责任保留在应用中。
+// 返回：成功表示全部Start完成；失败触发逆序回收。启动栈异常退出同样在全部defer实际退出后交接回收，Goexit及未转为阶段错误的panic保留原语义，期限耗尽不解除剩余责任。
 func (a *Application) Start(ctx context.Context) error {
 	a.mu.Lock()
 	if a.started {
@@ -258,17 +260,52 @@ func (a *Application) Start(ctx context.Context) error {
 		return a.rejectStart(ErrClosed)
 	}
 	a.started = true
-	startup, cancel := context.WithCancel(ctx)
-	a.startCancel = cancel
 	a.mu.Unlock()
+	published, returned := false, false
+	defer func() {
+		if !returned {
+			// 最后一个defer才解除startupDone，任何启动诊断异常都不能跳过实际退出或遗失已准备资源。
+			defer func() {
+				if !published {
+					a.mu.Lock()
+					close(a.startupDone)
+					a.mu.Unlock()
+				}
+			}()
+			if a.startupFacade {
+				// 固定Service/Batch门面已经拥有原运行栈的异常收尾；由它保留自身panic/Goexit首因，不能被内层通用错误抢先替换。
+				return
+			}
+			a.mu.Lock()
+			truncated := a.failures.add(ErrStartupInterrupted)
+			a.mu.Unlock()
+			// 独立应用没有外层运行owner，必须先保护并交接唯一回收，再输出固定诊断。
+			a.beginStopReason(StopStartupFailure, ErrStartupInterrupted)
+			_ = nalog.Diagnostic(nalog.LevelError, "napp", "startup_interrupted", "abnormal_exit", slog.Uint64("owner_id", a.id))
+			a.observeFailureHistory(truncated)
+		}
+	}()
+	// 建立派生context会执行宿主方法，必须放在应用锁外；同期停止先保留取消意图，派生完成后立即复验。
+	startup, cancel := context.WithCancel(ctx)
 	defer cancel()
+	a.mu.Lock()
+	a.startCancel = cancel
+	stopping := a.stopping
+	a.mu.Unlock()
+	if stopping {
+		cancel()
+	}
 	a.logger.Info("application startup started", "operation", "startup", "components", len(a.plan))
 	err := a.startPlan(startup)
 	a.mu.Lock()
 	truncated := a.failures.add(err)
-	close(a.startupDone)
 	a.mu.Unlock()
 	a.observeFailureHistory(truncated)
+	// 原启动正文与诊断全部退出后才允许逆序清理，后续仅是对同一关闭责任的观察。
+	a.mu.Lock()
+	close(a.startupDone)
+	published = true
+	a.mu.Unlock()
 	if err != nil {
 		// 回收不使用已经取消的启动 context；调用者只限制观察时间，资源仍归原 owner。
 		attempt := a.beginStopReason(StopStartupFailure, err)
@@ -276,10 +313,15 @@ func (a *Application) Start(ctx context.Context) error {
 			// 失败启动自身的收尾观察也消费原停机期限，不能继续借用更长的启动预算等待Close。
 			observation, cancelObservation := context.WithDeadline(ctx, deadline)
 			defer cancelObservation()
-			return a.waitStopAttempt(observation, attempt)
+			result := a.waitStopAttempt(observation, attempt)
+			returned = true
+			return result
 		}
-		return a.waitStopAttempt(ctx, attempt)
+		result := a.waitStopAttempt(ctx, attempt)
+		returned = true
+		return result
 	}
+	returned = true
 	return nil
 }
 
@@ -523,14 +565,18 @@ func (a *Application) Snapshot() Report {
 // - name：当前组件的稳定名称。
 // - stage：当前生命周期阶段。
 // - action：该阶段的同步动作。
-// 返回：带阶段上下文的错误；panic 文本不进入默认错误消息。
+// 返回：带阶段上下文的错误；包含旧nil语义的panic也转为固定阶段失败，不展开panic文本，Goexit继续沿原栈退出。
 func phase(name, stage string, action func() error) (err error) {
+	returned := false
 	defer func() {
-		if recover() != nil {
+		_ = recover()
+		if !returned {
 			err = fmt.Errorf("napp: %s %s: %w", name, stage, errPhasePanic)
 		}
 	}()
-	if err = action(); err != nil {
+	err = action()
+	returned = true
+	if err != nil {
 		return fmt.Errorf("napp: %s %s: %w", name, stage, err)
 	}
 	return nil

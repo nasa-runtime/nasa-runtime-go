@@ -8,6 +8,13 @@
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
+`Application.Start` 在原启动正文、context回调、日志及defer实际退出后才交接逆序清理。
+派生启动context时不持应用控制锁，同期停止会在派生完成后立即取消原启动。
+生命周期正文的panic（包括旧nil语义）转为固定阶段失败，不展开panic材料。
+Goexit或未转为阶段失败的启动栈异常保持原调用语义；独立应用同时记录ErrStartupInterrupted、保护共享Gate并继续原资源回收。
+固定Service与Batch门面由各自原Run栈保存异常首因并负责收尾，内层Start不替换这些结局；
+等待取消不能使仍运行的启动责任提前完成，后续Shutdown可以继续观察实际结果。
+
 `NewOAuthComponent`将固定静态公钥、远程来源、一次性metadata发现、有期验签和实际刷新责任接入原应用。最小验证资源自行检查共享Gate，
 公钥过期还在真实验签处拒绝，不用readiness观察代替访问资格；来源和监督任务真实退出后才释放依赖。
 `NewAuthorizationComponent`可显式借用该最小资源完成Bearer认证，原验证、资源日志及HTTP责任结束前保留依赖。

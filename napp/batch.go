@@ -161,6 +161,8 @@ func NewBatch(resources []BatchResource, workload func(context.Context, *Scope) 
 	if err := b.application.SetShutdownTimeout(options.ShutdownTimeout); err != nil {
 		return nil, err
 	}
+	// Batch原Run栈负责业务与控制异常的首次结局，内层Start只解除真实准备屏障，不抢先发布其它首因。
+	b.application.startupFacade = true
 	return b, nil
 }
 

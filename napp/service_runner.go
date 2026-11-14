@@ -126,6 +126,8 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 	if err := a.SetShutdownTimeout(options.ShutdownTimeout); err != nil {
 		return nil, err
 	}
+	// 本门面在Run原栈的最终defer保存异常首因并执行收尾，内层Start只负责真实启动屏障，避免通用错误覆盖Service结局。
+	a.startupFacade = true
 	return &ServiceRunner{
 		mu:            new(sync.Mutex),
 		application:   a,

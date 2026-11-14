@@ -28,7 +28,7 @@ type dynamicQueryPlan struct {
 // - ctx：独立启动context，不允许受管SQL域。
 // - client：原SQLite来源与静态方法目录。
 // - config：基线Nodes须精确匹配原SQLTemplate，Options只读，MaxArguments为0至32766；Build接收私有业务SQLValue组并交付最终受检Nodes及同序实际绑定，Decode必填。
-// 返回：复用Run/One/Optional/ForEach的Query；构造不调用Build或SQL，动态查询不取得缓存、写入、裸连接或模板解析权限。
+// 返回：复用Run/One/Optional/ForEach/Stream的Query；构造不调用Build或SQL，动态查询不取得缓存、写入、裸连接或模板解析权限。
 func NewDynamicQuery[T any](ctx context.Context, client *Client, config DynamicQueryConfig[T]) (*Query[T], error) {
 	if config.Build == nil || config.MaxArguments < 0 || config.MaxArguments > sqlite.MaxStatementBindings {
 		observePreparation(false)
@@ -71,7 +71,7 @@ func (s *queryState[T]) prepareDynamic(ctx context.Context, args []sqlite.SQLVal
 			frozen[index].Text = strings.Clone(value.Text)
 		}
 	}
-	if err := dynamicContextFailure(ctx); err != nil {
+	if err := queryContextFailure(ctx); err != nil {
 		return nil, err
 	}
 	*stage = StagePlanning
@@ -84,7 +84,7 @@ func (s *queryState[T]) prepareDynamic(ctx context.Context, args []sqlite.SQLVal
 		}
 		return nil, err
 	}
-	if err := dynamicContextFailure(ctx); err != nil {
+	if err := queryContextFailure(ctx); err != nil {
 		return nil, err
 	}
 	*stage = StageArguments
@@ -99,11 +99,11 @@ func (s *queryState[T]) prepareDynamic(ctx context.Context, args []sqlite.SQLVal
 	return sqlite.NewStatement(text, values, s.options)
 }
 
-// dynamicContextFailure 业务作用：按原固定期限裁决构造前后取消，避免Source监督与标准子context同时结束时把已到期责任降为普通取消。
+// queryContextFailure 业务作用：按原固定期限裁决业务阶段取消，避免Source监督与标准子context同时结束时把已到期责任降为普通取消。
 // 参数说明：
 // - ctx：仅由原Source派生的私有标准context，不接受构造者替换预算。
-// 返回：固定期限已过时为DeadlineExceeded，否则保留标准context的取消状态；不解除真实构造或defer责任。
-func dynamicContextFailure(ctx context.Context) error {
+// 返回：固定期限已过时为DeadlineExceeded，否则保留标准context的取消状态；不解除真实业务回调或defer责任。
+func queryContextFailure(ctx context.Context) error {
 	if deadline, exists := ctx.Deadline(); exists && !time.Now().Before(deadline) {
 		return context.DeadlineExceeded
 	}

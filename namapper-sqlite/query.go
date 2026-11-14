@@ -55,6 +55,7 @@ type queryDelivery[T any] struct {
 	first    bool
 	required bool
 	each     bool
+	stream   bool
 	consume  func(context.Context, T) error
 }
 
@@ -297,6 +298,9 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 		stage = StageArguments
 		if delivery.each && delivery.consume == nil {
 			stage, cause = StageConsumer, ErrInvalid
+		} else if delivery.stream && state.policy.write {
+			// 写返回须先核对完整影响量才能交付，不能把该合同提升为可能先交付再失败的只读游标。
+			cause = ErrInvalid
 		} else if state.dynamic == nil && len(args) != state.binds || state.dynamic != nil && len(args) > state.dynamic.maximum {
 			cause = ErrArgumentCount
 		} else {
@@ -318,6 +322,10 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 					stage = StageStatement
 					if call != nil {
 						_ = call.SetPath(core.MapperCallDatabase)
+					}
+					if delivery.stream {
+						cause := state.streamRows(mappingContext, connection, statement, delivery.consume, &stage, &mapped, &nativeReport)
+						return nil, nil, cause
 					}
 					// 物理事件只由原生prepare边界登记，只读资格和缓存命中不构成业务SQL尝试。
 					result, err := connection.RunObserved(mappingContext, statement, &state.native, &nativeReport)

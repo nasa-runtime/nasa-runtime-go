@@ -33,6 +33,7 @@ type rowState struct {
 	ctx     context.Context
 	columns []string
 	values  []sqlite.SQLValue
+	cursor  *sqlite.StreamRow
 	active  bool
 	used    bool
 	cause   error
@@ -51,7 +52,7 @@ func (r *rowReader) Columns() ([]string, error) {
 	return append([]string(nil), s.columns...), nil
 }
 
-// Value 业务作用：在行令牌与固定取消树下读取显式列，越界或期限失败不能被解码器吞掉后交付成功。
+// Value 业务作用：在行令牌与固定取消树下读取缓冲或当前游标的显式列，越界或期限失败不能被解码器吞掉后交付成功。
 // 参数说明：
 // - index：本行零基列位置，不按不可信名称猜测或转换值类型。
 // 返回：整数、有限实数、UTF8文本、NULL或独立BLOB；失败返回零值，原行首错保留。
@@ -61,6 +62,19 @@ func (r *rowReader) Value(index int) (sqlite.SQLValue, error) {
 	defer s.mu.Unlock()
 	if !s.active {
 		return sqlite.SQLValue{}, ErrRowClosed
+	}
+	if s.cursor != nil {
+		if s.cause != nil {
+			return sqlite.SQLValue{}, s.cause
+		}
+		// 当前游标令牌自行核对固定期限和标准取消，不能先用派生context的普通取消覆盖已经到期的原生行责任。
+		value, err := s.cursor.Value(index)
+		if err == sqlite.ErrStreamRowColumn {
+			err = ErrRowColumn
+		}
+		s.cause = err
+		s.used = err == nil
+		return value, err
 	}
 	if s.cause == nil {
 		// ctx由当前执行域派生的标准cancelCtx固定，不在行锁内调用任意宿主context实现。
@@ -92,6 +106,7 @@ func (s *rowState) seal(requireRead bool) error {
 		s.cause = ErrRowNotRead
 	}
 	s.columns, s.values, s.ctx = nil, nil, nil
+	s.cursor = nil
 	return s.cause
 }
 
@@ -109,6 +124,16 @@ func decodeRow[T any](ctx context.Context, columns []string, values []sqlite.SQL
 		values:  values,
 		active:  true,
 	}
+	return decodePreparedRow(ctx, state, decode)
+}
+
+// decodePreparedRow 业务作用：在已固定的完整行或当前游标行内同步映射，统一封闭令牌并保留解码及访问首错。
+// 参数说明：
+// - ctx：本次真实执行内的私有标准取消context，不在行锁内调用宿主。
+// - state：本行独立令牌，缓冲值或当前只读游标互斥提供材料。
+// - decode：原固定同步业务映射，不取得下一行或连接权限。
+// 返回：完整业务值或原错误；正常成功必须读取至少一列，任何异常沿原栈退出并先封闭行。
+func decodePreparedRow[T any](ctx context.Context, state *rowState, decode func(context.Context, Row) (T, error)) (value T, err error) {
 	returned := false
 	defer func() {
 		if cause := state.seal(returned && err == nil); cause != nil {

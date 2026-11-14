@@ -1,12 +1,12 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步逐行结果消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、完整结果物化、业务映射与消费、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲及真实只读游标消费与 mandatory 写命令，以及分别保留的逻辑调用和原生窗口统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、结果复制、业务映射与消费、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
 应用先通过 [natx-sqlite](../natx-sqlite/README.md) 创建 owner 和 DataSource，再用 [namapper-core](../namapper-core/README.md) 建立静态 MapperMethodCatalog。`NewClient` 按值固定来源句柄与目录，核对每个方法的 driver 和 datasource；`NewQuery` 固定具体方法、结构 SQL、预算和同步解码器。构造 context 必须独立于任何受管 SQL 域。组件不创建池、不安装全局名称、不接管 owner，也不按同名新来源重绑旧 client。
 
-每次执行进入原 DataSource.WithExecution：先确定方法的事务资格，再在原连接上按固定读写声明执行受检 statement；原生 statement 已经真实 finalize、结果完整复制到 Go 后，才逐行调用 Decode。原 Source 调用、借用或嵌套事务责任持续覆盖映射、defer 和终态日志；等待超时不能证明宿主回调已经退出，也不提前归还其容量或文件权威。
+每次执行进入原 DataSource.WithExecution：先确定方法的事务资格，再在原连接上按固定读写声明执行受检 statement。Run、One、Optional 和 ForEach 等原生 statement 真实 finalize、完整结果复制到 Go 后才调用 Decode；Stream 每次真实 step 后复制当前行并同步解码、消费，回调和 defer 结束后才继续下一行。原 Source 调用、借用或嵌套事务责任持续覆盖映射、defer 和终态日志；等待超时不能证明宿主回调已经退出，也不提前归还其容量或文件权威。
 
 | 方法 TxMode | 执行行为 |
 | --- | --- |
@@ -106,13 +106,14 @@ func LoadIDs(ctx context.Context, source *sqlite.DataSource, minimum int64) ([]i
 | One | 只映射首行；空结果为 ErrNotFound，并使原活跃域失败 |
 | Optional | 只映射首行，返回 `(T, bool, error)`；空结果为零值、false、nil |
 | ForEach | 完整原生结果预算通过后逐行映射并同步调用消费函数；不积累完整 T 集合，空结果合法 |
+| Stream | 真实只读游标逐行复制、映射及同步消费，不积累完整原生或 T 集合；后续失败前可能已交付行，空结果合法 |
 
 One 和 Optional 不验证唯一性，也不向 SQL 自动添加 LIMIT。底层仍完整消费全部原生结果并执行全部行数与字节预算检查；只需要首行时应在受信模板中明确 LIMIT。
 
 ## 受信运行期 SQL 构造
 
 `NewDynamicQuery(ctx, client, DynamicQueryConfig[T])` 将同步 Build 固定到原方法与只读来源，返回同样支持
-Run、One、Optional 和 ForEach 的 Query。配置保留 Method、Nodes、Options 和必填 Row Decode，另有
+Run、One、Optional、ForEach 和 Stream 的 Query。配置保留 Method、Nodes、Options 和必填 Row Decode，另有
 MaxArguments 与 `Build func(context.Context, []sqlite.SQLValue) ([]core.SQLNode, []sqlite.SQLValue, error)`。
 Build 和 MaxArguments 在构造时固定；构造不调用 Build、不 prepare SQL。
 
@@ -306,7 +307,7 @@ ClientConfig.NativeSlowLog 可指定 NativeSlowLogConfig；nil 使用 DefaultNat
 不能据此伪造恢复。没有恢复证据的终止窗口可由 NativeSlowLogReader 读取当前抑制事实。
 
 诊断只使用本次 sqlite.StatementReport.NativeDuration，覆盖原生 prepare 到实际清理，
-不使用含映射、消费或外层日志等待的逻辑总耗时。许可先于锁外日志，所有诊断在原 Source 回调或其 defer 内完成；
+不使用整个逻辑调用耗时；Stream中尚未finalize的解码与消费等待属于实际原生窗口，外层日志不计入。许可先于锁外日志，所有诊断在原 Source 回调或其 defer 内完成；
 已知失败先 Reject，日志异常展开也保留原事务失败及真实关闭责任，单次标记防止同一报告重复消耗许可。
 日志只含固定 source_id、method_slot、query/command 类别、duration_ns、slow_threshold_ms、suppressed 与序号，
 没有 SQL 输出开关，不记录模板、参数、路径、宿主错误或 panic 材料。
@@ -324,7 +325,7 @@ Snapshot() 提供每方法静态启用/间隔/阈值、Active、PendingSuppresse
 显式复用同一政策会共享原方法的冷却和累计，不按请求或原生数值码创建新窗口。
 
 只有本条业务SQL实际进入prepare并保留单次原生终态，才会尝试通知。时长严格使用 NativeDuration，
-不包含取池、映射、消费者或外层日志。原生OK仍是OK，即使随后映射、消费、影响量或交付失败；
+不包含取池及外层日志；缓冲查询的映射和消费在窗口外，Stream的同步解码与消费在实际游标窗口内。原生OK仍是OK，即使随后窗口外映射、消费、影响量或交付失败；
 零失败码的原生Error仍映射database，不把零码解释为成功。原生Cancelled和Panic使用同一终态，
 不从INTERRUPT码推断用户取消。原生Error按固定证据映射：约束constraint、权限configuration、
 存储io、绑定invalid_argument、schema与protocol保持同名、容量或未知other，其余database。
@@ -340,7 +341,37 @@ TryNotify只尝试 [nanotify-core](../nanotify-core/README.md) 的固定有界�
 `client.Alerts()`返回独立政策快照及是否配置，保留匹配、许可、抑制及各类入队结果；
 未配置时为nil/false，来源关闭后仍可读。队列消费、投递预算与关闭由宿主负责。
 
-当前提供静态只读集合、首行查询、显式参数化集合、首行与标量缓存、下述同步缓冲消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计、有界 Prometheus 与中立指标出口及可选原生窗口通知；节点可包含 namapper-core 的 ApplySQLite 冻结片段，但最终 SQL 仍须与原目录模板完全一致。不提供按调用自动展开条件模板或 SQL foreach、原生游标、异步拥有型行流、Mapper 宏、完整流指标或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态与受信动态只读查询、首行与标量查询、显式参数化集合、首行与标量缓存、同步缓冲和真实只读游标消费、事务内写命令与 RETURNING、独立的原生窗口和逻辑统计、有界 Prometheus 与中立指标出口及可选原生窗口通知。静态节点须匹配原目录模板，NewDynamicQuery 固定受信 Build 并核对每次最终结构 SQL 与绑定。不提供条件模板字符串解析、SQL foreach DSL、异步拥有型行流、独立流指标、Mapper 宏或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+
+## 同步只读游标消费
+
+`query.Stream(ctx, args, consume)` 复用 Query 的原来源、静态绑定或动态 Build、预算、同步 Decode 和
+auto/mandatory/never 资格。consume 为必填的 `func(context.Context, T) error`，零行也不能省略。
+支持 NewQuery、NewDynamicQuery 和 NewScalarQuery；RETURNING 写形态拒绝，写入影响量必须完整
+成立后才能交付的合同不能用于先交付行的流。该入口直接使用原连接 StreamObserved，不访问共享缓存。
+
+真实游标每次只复制当前行，累计元数据、行结构及载荷通过预算后才 Decode，不保留完整原生集合或
+额外 T 集合。Decode 通过同一个 Row 接口按需读取当前 Go 值；Value 仍显式核对类型并复制 BLOB。
+解码至少读取一列，访问首错不能吞；Decode 及其 defer 退出后立即封闭 Row，再交付独立 T 给 consume。
+消费完成及其 defer 真实退出后才 step 下一行，旧 Row 不能读取后行或通过消费者重新取得权限。
+标量在第一行解码前核对列数，零行成功后也核对真实元数据，空多列查询不能绕过单列声明。
+
+MaxRows 和 MaxBytes 按同一 SQL 的完整累计结果核对，不按行重置；当前行不完整或超限就不交付。
+后续行的 SQL、容量或映射失败前，之前的行可能已被消费并产生外部副作用。流失败不撤回这些副作用，
+不重试或重放 SQL，原事务吞错也不能提交先前写入。若业务要求所有原生结果预算先通过再进入第一行
+消费，可使用 ForEach；它保留完整原生缓冲。T、消费者自行保存的值和业务分配仍由应用限制。
+
+方法总 Timeout 从调用开始固定，覆盖动态构造、取池、prepare、逐行解码与消费、全部 defer、
+finalize 和同步日志，不因下一行续期。收到的标准 context 保留原 SQL 域并响应取消、期限与连接停止。
+原生 statement 在消费及其 defer 退出前保持真实占用，同一原环境事务中不得重入其它 SQL；
+已经有事务连接独占窗口时仍按原门禁拒绝。Source.Close 等待超时不提前释放游标、池容量或文件权威。
+
+QueryError 保留 StageMapping、StageConsumer 或后续 StageStatement 的原失败阶段和业务错误，
+不从宿主错误方法推断 SQLite 故障。Stream 的 NativeDuration、Open 和慢计数包含游标尚未 finalize
+时的解码、消费与 defer 等待；回调错误也属于该原生窗口的失败，但没有实际 SQLite 返回码时保持
+native_failure_code=0，不能据窗口失败推断引擎故障。完整成功时 Native.Rows 为实际消费完的原生行数，
+失败前部分交付不充当完整成功行数。逻辑窗口继续覆盖原 Source 终态日志，不提供独立消费者空闲指标。
+当前入口同步完成，不交付异步拥有型 iterator、提前成功停止或独立空闲计时器。
 
 ## 同步缓冲消费
 
@@ -403,9 +434,9 @@ CommandError 提供固定摘要和 CommandFailureStage，显式错误链保留 E
 
 ## 逻辑调用统计
 
-NewClient 为原静态方法目录预留独立观察单元，Query 的四种交付入口、标量查询及 Command 都使用相同的固定方法身份。`client.Calls()` 交付按目录顺序排列的 `[]core.MapperCallSnapshot`；`client.CallReader()` 返回独立只读读者，`reader.Snapshot()` 交付 CallStatistics，包含 Calls、Skipped 和 SkippedSaturated。读者继续绑定原观察域，公开 client 重赋值、同名新来源或原 owner 关闭都不重绑；读者也不保留 Source 执行权或提供可写 observer。
+NewClient 为原静态方法目录预留独立观察单元，Query 的五种交付入口、标量查询及 Command 都使用相同的固定方法身份。`client.Calls()` 交付按目录顺序排列的 `[]core.MapperCallSnapshot`；`client.CallReader()` 返回独立只读读者，`reader.Snapshot()` 交付 CallStatistics，包含 Calls、Skipped 和 SkippedSaturated。读者继续绑定原观察域，公开 client 重赋值、同名新来源或原 owner 关闭都不重绑；读者也不保留 Source 执行权或提供可写 observer。
 
-每个方法快照提供 Open、固定路径/终态矩阵和三类固定延迟分布，使用 core.MapperCallLatencyBounds 的十六槽解释。MapperCallPreExecution 表示未选择数据库或缓存路径的资格与参数阶段；MapperCallDatabase 在即将调用原 Connection.RunObserved 时选择，MapperCallCache 表示通过实际只读资格后进入集合缓存，真正回源时转为 Database。逻辑路径不能当成真实 SQLite prepare/step 尝试、物理 SQL 数量或提交行数；仅编译的只读资格与缓存命中不增加业务原生统计。
+每个方法快照提供 Open、固定路径/终态矩阵和三类固定延迟分布，使用 core.MapperCallLatencyBounds 的十六槽解释。MapperCallPreExecution 表示未选择数据库或缓存路径的资格与参数阶段；MapperCallDatabase 在即将调用原 Connection.RunObserved 或 StreamObserved 时选择，MapperCallCache 表示通过实际只读资格后进入集合缓存，真正回源时转为 Database。逻辑路径不能当成真实 SQLite prepare/step 尝试、物理 SQL 数量或提交行数；仅编译的只读资格与缓存命中不增加业务原生统计。
 
 ## 原生窗口统计与独立历史
 
@@ -432,7 +463,7 @@ Snapshot() 不含 Source 或录制权限，原来源关闭和公开 client 重�
 
 Completed 按 sqlite.StatementOutcome 减一索引，使用 StatementOK/Error/Cancelled/Panic 四种固定终态，
 Goexit 属于 Cancelled。原生语法或权限失败是实际尝试，空查询成功仍为 Native OK；One 后来缺行才是逻辑 NotFound。
-Rows 为完整原生返回行数，One 只映射首行、ForEach 消费失败也不缩小已经完整消费的原生行数；
+Rows 为完整原生成功行数；One只映射首行、ForEach窗口外消费失败不缩小完整原生行数，Stream须游标及同步消费完整成功才计入累计行数；
 DirectChanges 与 TotalChanges 保留直接及累计执行影响量。完整原生成功后即使映射、消费、标量列数或双影响量门禁失败，
 原生 OK 仍保留，方法逻辑失败及原事务实际回滚分别表达，不能从任一原生计数推断提交。
 

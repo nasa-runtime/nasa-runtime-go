@@ -173,8 +173,20 @@ func (s *OwnedStream) NativeReport() (StatementReport, bool, error) {
 // - ctx：原请求取消与预算；独立声明拒绝所有SQL域，加入声明仅接受活跃原同源事务；普通借用及其它SQL域均拒绝。
 // 返回：准入及启动成功才nil，不保证SQL已prepare或首行可用；单次声明不重放。开始阶段宿主异常沿原栈传播，控制端Close仍等待其实际退出。
 func (s *OwnedStream) Start(ctx context.Context) (err error) {
-	if s == nil || s.state == nil || ctx == nil {
+	return s.start(ctx, nil)
+}
+
+// start 业务作用：统一调用方资格与已保留事务责任的启动，原生凭证在交付worker前固定且只移交一次。
+// 参数说明：
+// - ctx：普通Start的原调用方context，使用work时为空。
+// - work：可选原事务派生责任，仅使用其私有标准预算，不再次执行任意调用方context方法。
+// 返回：原准入和启动结果；所有异常在原来源内清理，已封闭责任不能加入仍活跃的父事务。
+func (s *OwnedStream) start(ctx context.Context, work *transactionWorkState) (err error) {
+	if s == nil || s.state == nil || ctx == nil && work == nil {
 		return ErrOwnedStream
+	}
+	if work != nil {
+		ctx = work.budget.ctx
 	}
 	state := s.state
 	started := time.Now()
@@ -196,14 +208,18 @@ func (s *OwnedStream) Start(ctx context.Context) (err error) {
 	}()
 	reference, err = state.source.beginCall()
 	if err != nil {
-		if state.joinOnly {
+		if work != nil {
+			err = work.refuseStreamStart(err)
+		} else if state.joinOnly {
 			err = refuseTransactionContext(parent, err)
 		}
 		returned = true
 		return err
 	}
 	// 先固定原域及提交等待和连接独占，宿主预算或后台任务都不能令本流脱离其声明的事务边界。
-	if state.joinOnly {
+	if work != nil {
+		err = state.admitWork(work)
+	} else if state.joinOnly {
 		err = state.admitTransaction(parent)
 	} else {
 		_, err = (&DataSource{state: state.source}).CheckTransactionScope(parent, TransactionForbidden)

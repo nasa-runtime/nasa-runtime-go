@@ -30,6 +30,47 @@ func NewJoinedOwnedStreamWithConfig(source *DataSource, statement *Statement, co
 	return newOwnedStream(source, statement, config, true)
 }
 
+// StartWithTransactionWork 业务作用：从已同步保留的原事务责任启动加入型只读流，避免再次查询可变调用方SQL身份。
+// 参数说明：
+// - work：原同源且尚未开始Finish的派生责任，私有预算与事务身份均已固定。
+// 返回：只为加入型声明登记本流原事务凭证和整段连接独占；不转移work，调用方仍须在流及后续处理全部退出后Finish。旧责任拒绝且不影响活跃父事务。
+func (s *OwnedStream) StartWithTransactionWork(work *TransactionWork) error {
+	if work == nil || work.state == nil {
+		return ErrTransactionWork
+	}
+	return s.start(nil, work.state)
+}
+
+// admitWork 业务作用：在同一短门禁内复验派生责任并登记本流原凭证，Finish不能越过尚未固定归属的流。
+// 参数说明：
+// - work：入口已冻结的原责任，只查询内部状态和标准context。
+// 返回：原责任活跃且加入声明成立才尝试独占；门禁内不调用宿主或日志，封闭责任不触碰父事务。
+func (s *ownedStreamState) admitWork(work *transactionWorkState) error {
+	work.mu.Lock()
+	defer work.mu.Unlock()
+	if work.finishing || work.finished {
+		return ErrBorrowClosed
+	}
+	if !s.joinOnly {
+		// 独立声明不能借已保留责任逃逸为另一笔自动提交，也不能吞掉传播冲突后继续提交原事务。
+		return work.transaction.scope.refuse(ErrTransactionRequirement)
+	}
+	return s.admitTransaction(work.budget.ctx)
+}
+
+// refuseStreamStart 业务作用：来源预检失败也按原责任封闭状态裁决撤权，旧work不能借失败路径影响活跃父事务。
+// 参数说明：
+// - cause：当前来源固定准入失败，不包含任意宿主材料。
+// 返回：活跃责任先保留原事务失败，封闭责任只返回Closed，不重新取得SQL或提交权。
+func (w *transactionWorkState) refuseStreamStart(cause error) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.finishing || w.finished {
+		return ErrBorrowClosed
+	}
+	return w.transaction.scope.refuse(cause)
+}
+
 // admitTransaction 业务作用：在读取宿主预算前保留原事务及其整段连接独占，使父正文提前退出也必须等待本流。
 // 参数说明：
 // - ctx：Start调用方的原SQL身份，只在当前同步栈查询。

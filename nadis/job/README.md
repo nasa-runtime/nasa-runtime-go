@@ -148,7 +148,7 @@ Redis脚本的运行时错误不回滚已执行命令，可能只写入了枚举
 来源容量保留到登记命令、解析和终态日志真实退出，取消或等待超时不释放仍在进行的调用。
 nalog记录实际登记与回执恢复，恢复事件只表示本次回执重新可解释，不撤销历史Unknown或证明索引完整；
 STALE、DELETED为有界WARN，CONFLICT、来源拒绝及Unknown为有界ERROR，
-默认日志不含任务名、定义、Schema、键或底层错误正文。删除或同修订冲突处置入口尚未提供，
+默认日志不含任务名、定义、Schema、键或底层错误正文。删除入口尚未提供，
 也不登记Worker、消费任务、获得租约或开放本地执行路由。
 
 ## 期望版本暂停
@@ -194,6 +194,22 @@ DISABLED、ENABLED、PAUSED可以恢复，CONFLICT、DELETED和未知状态返�
 响应丢失也可能已经恢复，不能把Unknown当成没有开放；后次明确比对不撤销先前未知事实。
 相同修订可再次明确恢复并设置新的时刻，恢复不证明旧Handler退出、新attempt执行或任何外部副作用完成。
 日志分别限频记录暂停和恢复的拒绝及回执恢复，INFO带本次期望修订；不输出原声明或任意错误正文。
+
+## 显式冲突选择
+
+`Layout.ResolveConflict(ctx, definition, nextFireAt)`只解除当前CONFLICT，并将所选定义置为ENABLED。
+宿主须先确认管理权限，再提供本Layout.Keyspace的原完整声明和符合Register约束的新时刻。
+所选修订与摘要必须仍等于Redis持久定义；竞争的同修订声明不能通过此入口替换原摘要或字段。
+需要改变调度语义时，应明确提交更高定义修订。
+
+在同一个EVAL内，先核对来源与CONFLICT状态，再复验修订、摘要及索引类型和零时刻成员门禁，
+随后按job_resolve_conflict.lua的共同算法写入状态与调度基准；资源中的控制分支展开书写。
+调用包含Go前置门禁，不承诺与其它实现的整个EVAL字节相同。
+索引错误返回STORAGE_MISMATCH；选择过期返回原协议STALE，二者均附ErrDefinitionControlRejected且不写入。
+其它状态返回STATE_MISMATCH；DELETED不会因此开放，已经解除的同一请求再次调用也返回STATE_MISMATCH。
+只有完整OK为成功，未知回复、命令或异常返回零code与Unknown；响应丢失可能已经解除冲突，
+后次STATE_MISMATCH不能单独证明是谁完成了选择，须重新读取持久事实。
+不改写定义内容、修订、摘要或既有Run和租约，也不重建jobs枚举；来源真实容量与日志规则同其它管理入口。
 
 ## 定义读取快照
 

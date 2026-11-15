@@ -20,11 +20,15 @@ var pauseDefinitionScript string
 //go:embed lua/job_resume.lua
 var resumeDefinitionScript string
 
+//go:embed lua/job_resolve_conflict.lua
+var resolveConflictScript string
+
 type definitionControlAction uint8
 
 const (
 	definitionPause definitionControlAction = iota
 	definitionResume
+	definitionResolveConflict
 )
 
 type definitionControlPlan struct {
@@ -77,6 +81,30 @@ if scheduleType ~= 'none' and scheduleType ~= 'zset' then
 end
 if ARGV[2] == '0' and redis.call('ZSCORE', KEYS[1], ARGV[1]) ~= false then
     -- 无自动时刻的定义不能带着既有调度成员重新开放，也不能在此静默删除异常证据。
+    return {'STORAGE_MISMATCH'}
+end
+`
+
+// 显式冲突选择只能释放仍匹配的持久定义，索引可预见的失败必须在解除CONFLICT前拒绝。
+const resolveConflictGuard = `
+if redis.call('EXISTS', KEYS[2]) == 0 then
+    return {'NOT_FOUND'}
+end
+if redis.call('HGET', KEYS[2], 'schedulerQualifier') ~= ARGV[6] then
+    return {'SOURCE_MISMATCH'}
+end
+if redis.call('HGET', KEYS[2], 'state') ~= 'CONFLICT' then
+    return {'STATE_MISMATCH'}
+end
+if redis.call('HGET', KEYS[2], 'definitionRevision') ~= ARGV[2]
+        or redis.call('HGET', KEYS[2], 'definitionDigest') ~= ARGV[3] then
+    return {'STALE'}
+end
+local scheduleType = redis.call('TYPE', KEYS[1]).ok
+if scheduleType ~= 'none' and scheduleType ~= 'zset' then
+    return {'STORAGE_MISMATCH'}
+end
+if ARGV[5] == '0' and redis.call('ZSCORE', KEYS[1], ARGV[1]) ~= false then
     return {'STORAGE_MISMATCH'}
 end
 `
@@ -162,6 +190,45 @@ func (l *Layout) Resume(
 	})
 }
 
+// ResolveConflict 业务作用：由宿主显式选择仍与持久定义一致的原声明，解除当前CONFLICT并设置新的触发基准。
+// 参数说明：
+// - ctx：存活且剩余期限最多30秒的显式管理调用。
+// - definition：本Layout.Keyspace的原完整声明；只有修订与摘要都匹配当前持久定义才可选择，不能用竞争声明覆盖它。
+// - nextFireAt：解除后的明确时刻，手工和定向为0，自动为共同精确域内正毫秒，Cron须匹配原计划。
+// 返回：完整OK表示当前CONFLICT已按所选声明变为ENABLED；STALE表示选择已过期，保护态保持。其它已知拒绝附固定错误，命令或异常为零code与Unknown，可能已开放；不证明Handler退出或外部作用完成。
+func (l *Layout) ResolveConflict(
+	ctx context.Context,
+	definition *Definition,
+	nextFireAt int64,
+) (DefinitionControlCode, error) {
+	if l == nil || l.state == nil {
+		return 0, ErrLayout
+	}
+	// 冲突选择仍须满足原声明来源和调度计划，显式管理不能把错误的时刻或契约带入开放路径。
+	registration, err := l.state.registrationPlan(definition, nextFireAt)
+	if err != nil {
+		return 0, ErrDefinitionControlInput
+	}
+	description := &definition.state.description
+	return l.executeDefinitionControl(ctx, definitionControlPlan{
+		action: definitionResolveConflict,
+		script: resolveConflictGuard + resolveConflictScript,
+		keys: []string{
+			registration.keys[1],
+			registration.keys[2],
+		},
+		args: []any{
+			description.Name,
+			strconv.FormatInt(description.DefinitionRevision, 10),
+			description.DefinitionDigest,
+			"ENABLED",
+			strconv.FormatInt(nextFireAt, 10),
+			description.Qualifier,
+		},
+		revision: description.DefinitionRevision,
+	})
+}
+
 // executeDefinitionControl 业务作用：在既有来源内执行冻结管理计划，容量责任覆盖命令、解释与终态日志的真实退出。
 // 参数说明：
 // - ctx：显式管理调用期限，不用等待取消替代底层退出。
@@ -175,6 +242,8 @@ func (l *Layout) executeDefinitionControl(
 	operation := "definition_pause"
 	if plan.action == definitionResume {
 		operation = "definition_resume"
+	} else if plan.action == definitionResolveConflict {
+		operation = "definition_resolve_conflict"
 	}
 	// 既有共同布局不成立时不能继续管理定义；确认不是租约，真正写入仍在脚本内复验版本与来源。
 	if err := l.Confirm(ctx); err != nil {
@@ -255,7 +324,13 @@ func parseDefinitionControlReply(raw any, action definitionControlAction) (Defin
 	if err != nil {
 		return 0, ErrDefinitionControlUnknown
 	}
-	if code == ControlStorageMismatch && action != definitionResume {
+	if code == ControlStorageMismatch && action == definitionPause {
+		return 0, ErrDefinitionControlUnknown
+	}
+	if code == ControlStale && action != definitionResolveConflict {
+		return 0, ErrDefinitionControlUnknown
+	}
+	if code == ControlDefinitionMismatch && action == definitionResolveConflict {
 		return 0, ErrDefinitionControlUnknown
 	}
 	if code != ControlApplied {
@@ -264,7 +339,7 @@ func parseDefinitionControlReply(raw any, action definitionControlAction) (Defin
 	return code, nil
 }
 
-// observeDefinitionControl 业务作用：分别记录显式暂停和恢复的实际回执与有限故障恢复，不将回执包装成Handler退出。
+// observeDefinitionControl 业务作用：分别记录显式定义管理的实际回执与有限故障恢复，不将回执包装成Handler退出。
 // 参数说明：
 // - action：私有封闭动作类别，隔离各动作的故障与恢复门禁。
 // - revision：原声明或快照期望修订，使动作回执不被误读为后续定义仍保持该状态。
@@ -280,6 +355,8 @@ func (s *layoutState) observeDefinitionControl(
 	operation, success := "definition_pause", "RedisJob definition paused"
 	if action == definitionResume {
 		operation, success = "definition_resume", "RedisJob definition resumed"
+	} else if action == definitionResolveConflict {
+		operation, success = "definition_resolve_conflict", "RedisJob definition conflict resolved"
 	}
 	gates := &s.definitionControl[action]
 	if err != nil {
@@ -292,6 +369,8 @@ func (s *layoutState) observeDefinitionControl(
 				index, reason = 1, "source_mismatch"
 			case ControlDefinitionMismatch:
 				index, reason, level = 2, "definition_mismatch", slog.LevelWarn
+			case ControlStale:
+				index, reason, level = 2, "stale", slog.LevelWarn
 			case ControlStateMismatch:
 				index, reason, level = 3, "state_mismatch", slog.LevelWarn
 			case ControlStorageMismatch:

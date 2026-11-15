@@ -9,6 +9,7 @@ const (
 	ControlDefinitionMismatch
 	ControlStateMismatch
 	ControlStorageMismatch
+	ControlStale
 )
 
 var definitionControlNames = [...]string{
@@ -18,6 +19,7 @@ var definitionControlNames = [...]string{
 	"DEFINITION_MISMATCH",
 	"STATE_MISMATCH",
 	"STORAGE_MISMATCH",
+	"STALE",
 }
 
 // ParseDefinitionControlCode 业务作用：解释显式定义管理的封闭结局，未知回复不能形成保护态变更证据。

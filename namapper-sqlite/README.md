@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲及真实只读游标消费与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；SQL、结果复制、业务映射与消费、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读游标消费、单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -20,6 +20,8 @@ ClientConfig.Source必须为空。目录及可选政策在宿主context之前冻
 | never | 仅允许独立调用；存在环境事务时拒绝 |
 
 普通借用、另一个来源、同名新 owner、旧封闭 context 和其它后端的 SQL 域不能取得本方法的事务资格。资格、执行或解码失败保留原域失败，不通过独立连接继续；成功查询不提交外层事务。
+
+拥有型流仅支持静态 stream 方法的独立调用：auto 和 never 的 Start 均拒绝所有已有 SQL 域，mandatory 不能准备拥有型流。同步入口的事务传播仍按上表执行。
 
 ## 显式查询
 
@@ -346,7 +348,7 @@ TryNotify只尝试 [nanotify-core](../nanotify-core/README.md) 的固定有界�
 `client.Alerts()`返回独立政策快照及是否配置，保留匹配、许可、抑制及各类入队结果；
 未配置时为nil/false，来源关闭后仍可读。队列消费、投递预算与关闭由宿主负责。
 
-当前提供静态与受信动态只读查询、首行与标量查询、显式参数化集合、首行与标量缓存、同步缓冲和真实只读游标消费、事务内写命令与 RETURNING、独立的原生窗口、逻辑及专用流统计、有界 Prometheus 与中立指标出口及可选原生窗口通知。静态节点须匹配原目录模板，NewDynamicQuery 固定受信 Build 并核对每次最终结构 SQL 与绑定。不提供条件模板字符串解析、SQL foreach DSL、异步拥有型行流、Mapper 宏或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
+当前提供静态与受信动态只读查询、首行与标量查询、显式参数化集合、首行与标量缓存、同步缓冲、真实只读游标消费和静态拥有型流、事务内写命令与 RETURNING、独立的原生窗口、逻辑及专用流统计、有界 Prometheus 与中立指标出口及可选原生窗口通知。静态节点须匹配原目录模板，NewDynamicQuery 固定受信 Build 并核对每次最终结构 SQL 与绑定。不提供条件模板字符串解析、SQL foreach DSL、Mapper 宏或自动应用装配。原 DataSource 的事务、存储压力、维护、备份和关闭合同仍由 natx-sqlite 管理；Identity 只是历史来源身份，不恢复关闭后的权限。
 
 ## 同步只读游标消费
 
@@ -383,7 +385,7 @@ native_failure_code=0，不能据窗口失败推断引擎故障。完整成功�
 ## 独立流方法与观察
 
 `NewStreamQuery(ctx, client, StreamQueryConfig[T])` 将静态只读模板、必填 Row Decode 和原来源绑定为
-专用同步流。配置字段与 QueryConfig 相同，目录必须明确 `Operation: "stream"`，Options.Write=false，
+专用流声明。配置字段与 QueryConfig 相同，目录必须明确 `Operation: "stream"`，Options.Write=false，
 TxMode 仍按 auto/mandatory/never 核对。普通 NewQuery 只接受 query 方法，两个身份不能互换；
 专用流不提供缓存、动态 Build、写返回或连接控制权。
 
@@ -416,6 +418,43 @@ core.MapperStreamMetricsSource，提供 Snapshot、Descriptors、WorstCaseSeries
 导出不取得连接、安装HTTP路由或创建采集任务。取消或字节预算不足不交付前缀；
 中立counter保留uint64，gauge超过2^53返回core.ErrMapperMetricPrecision，避免舍入。
 逻辑与原生指标出口各自保留原事实；同一原方法的重叠指标族由宿主选择一个出口，避免重复注册。
+
+## 单槽拥有型流
+
+`streamQuery.PrepareOwned(args)` 返回未开始的 `OwnedStream[T]`。准备只冻结原方法、来源、同步 Decode
+及显式参数，BLOB 独立复制，不执行 SQL、登记调用或读取请求 context。仅限 NewStreamQuery 的静态
+只读方法，mandatory 拒绝；不提供动态 Build、缓存或写返回。
+
+先持有控制端，再调用 `owned.Start(ctx)`。Start 单次执行，并在调用方栈内由原 Source 核对资格，
+auto 和 never 均须独立于事务、普通借用和其它后端 SQL 域；拒绝保留原域失败，吞错不能恢复事务提交。
+Start 返回 nil 只表示准入及启动成功，首行、SQL prepare 或最终 EOF 仍可失败。方法总 Timeout 从
+Start 开始固定，覆盖取池、解码、消费等待、defer 和终态日志，Next 不续期。
+
+`owned.Next()` 返回 `(T, bool, error)`：有效行为 true、nil；完整 EOF 为零值、false、nil；失败无部分 T。
+每个流只允许一个正在进行的 Next。单个原生 worker 保留真实游标，每次只向调用方交付一个行任务；
+Decode 在 Next 调用方栈内运行，沿用至少读取一列、访问首错不可吞和返回即封闭 Row 的合同。
+收到 T 后的消费区间持续到下一次 Next 或停止，不积累原生或 T 集合；应用自行保存的值由应用限制。
+T 是独立业务值，Next 外启动的应用工作须由应用自行等待，流关闭不证明这些工作已完成。
+来源 StreamIdleTimeout 覆盖当前行解码与消费等待，从不 Next 也会耗尽窗口并结束；总结果行数和字节
+预算仍累计。后续失败可能发生在已消费部分行之后，既有外部副作用不撤回、不自动重放 SQL。
+
+Decode 收到原行的私有标准取消与 SQL 域；业务 Value 回退原请求，仅在实际解码责任内访问，
+不能替换私有取消树或取得 SQL 重入权。所有派生工作须在 Decode 内实际等待结束。
+Decoder panic、nil panic 和 Goexit 沿 Next 原调用栈传播；后台只接收固定异常类别。
+已进入的解码及全部 defer 即使取消后也须实际退出，游标、Source 引用和文件权威不会提前释放。
+
+StopAdmission 先关闭本流交付资格，再通知原生取消，不关闭 Source。Close(ctx) 发出停止并等待
+原生、解码任务、日志以及逻辑和流观察全部结束；返回原查询原因，等待预算不足返回本次 context 错误，
+以后可继续 Close。未开始 Close 不执行 SQL，并永久拒绝 Start。Done() 返回只读完成通知，不主动停止；
+关闭后用 Next 或 Close 读取原因，不能据通知推断成功 EOF 或整个 Source 文件已关闭。原 owner 负责
+物理来源关闭。消费完最后一个 T 后仍须再 Next 确认 EOF；提前 Close 按取消处理，不伪造完整成功。
+
+逻辑统计从 Start 到真实终态；独立流统计从取得原连接开始，排除取池，结束前等待 Native 和来源内
+诊断实际退出。首个完整 T 进入交付消费区间时记录 TimeToFirstRow，Rows 保留已进入该区间的部分行；
+Consumer 包含交付到下次 Next 或停止的等待，Decode 属于 Active。NativeDuration 仍包含游标内
+解码与消费等待，两种慢判定分别保留。观察登记不可用只累计 Skipped 和有限诊断，SQL 仍执行一次。
+解码显式错误保持映射阶段，不被后来的取消覆盖；原生报告只保存真实原生窗口，日志异常不改写已确认
+的 SQLite 结果。不要在 Decoder 内无限预算等待本流 Close 或再次 Next，以免等待自身归还责任。
 
 ## 同步缓冲消费
 

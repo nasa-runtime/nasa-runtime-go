@@ -5,12 +5,28 @@ import (
 	"time"
 )
 
-// failure 业务作用：只用本行私有标准context和原绝对期限检查交付，不调用任意宿主方法或读取新预算。
+// failure 业务作用：同步核对原借用首错及本行私有预算，不依赖取消监督及时调度才能阻止失权交付。
 // 参数说明: 无。
-// 返回：原期限先于普通取消，仍有效才nil，不改变来源或计数。
+// 返回：原期限到达先于普通撤权，未到期时保留原借用首错；不改变来源或计数。
 func (p *ownedStreamPacket) failure() error {
 	if !time.Now().Before(p.deadline) {
 		return context.DeadlineExceeded
+	}
+	if p.scope != nil {
+		p.scope.mu.Lock()
+		cause, sealed := p.scope.failure, p.scope.sealed
+		p.scope.mu.Unlock()
+		if cause != nil {
+			return cause
+		}
+		if sealed {
+			return ErrBorrowClosed
+		}
+		select {
+		case <-p.scope.source.stopped:
+			return context.Canceled
+		default:
+		}
 	}
 	return p.ctx.Err()
 }
@@ -94,6 +110,9 @@ func (s *ownedStreamState) process(packet *ownedStreamPacket, action func(contex
 				cancel()
 			}
 		}
+		s.mu.Lock()
+		s.current = nil
+		s.mu.Unlock()
 		packet.complete(cause)
 	}()
 	if action != nil {
@@ -109,4 +128,23 @@ func (s *ownedStreamState) process(packet *ownedStreamPacket, action func(contex
 	}
 	returned = true
 	return cause
+}
+
+// CheckDelivery 业务作用：在已认领行的同步处理范围内复验本流停止、原借用首错及固定行期限，阻止上层迟到发布业务值。
+// 参数说明: 无。
+// 返回：当前行仍有效才nil；无活动处理拒绝，原域失败优先保留。只读短内存事实，不延长范围、不授SQL权或执行文件IO，完整Native收尾仍须等待。
+func (s *OwnedStream) CheckDelivery() error {
+	if s == nil || s.state == nil {
+		return ErrOwnedStream
+	}
+	state := s.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.current == nil || state.stopped || state.sealed {
+		return ErrOwnedStreamClosed
+	}
+	if cause := state.current.failure(); cause != nil {
+		return cause
+	}
+	return nil
 }

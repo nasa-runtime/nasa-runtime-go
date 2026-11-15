@@ -46,6 +46,7 @@ type ownedStreamState struct {
 	onNativeCompleted func(context.Context, StatementReport)
 	completionScope   context.Context
 	packets           chan *ownedStreamPacket
+	current           *ownedStreamPacket
 	done              chan struct{}
 	changed           chan struct{}
 	claimed           bool
@@ -69,6 +70,7 @@ type ownedStreamPacket struct {
 	mu       sync.Mutex
 	row      *RowSnapshot
 	ctx      context.Context
+	scope    *borrowState
 	deadline time.Time
 	done     chan struct{}
 	claimed  bool
@@ -320,6 +322,7 @@ func (s *OwnedStream) next(action func(context.Context, *RowSnapshot) error) (*R
 		}
 		if cause == nil {
 			state.delivered++
+			state.current = packet
 		}
 		state.mu.Unlock()
 		if cause != nil {

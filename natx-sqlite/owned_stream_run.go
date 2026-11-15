@@ -84,6 +84,7 @@ func (s *ownedStreamState) deliver(ctx context.Context, row StreamRow) error {
 	packet := &ownedStreamPacket{
 		row:      value,
 		ctx:      ctx,
+		scope:    borrowFromContext(ctx),
 		deadline: deadline,
 		done:     make(chan struct{}),
 	}

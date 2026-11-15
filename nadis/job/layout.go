@@ -63,7 +63,7 @@ type layoutState struct {
 	registrationBusy      nalog.EventGate
 	definitionRead        [5]nalog.EventGate
 	definitionReadBusy    nalog.EventGate
-	definitionControl     [4]nalog.EventGate
+	definitionControl     [2][5]nalog.EventGate
 	definitionControlBusy nalog.EventGate
 }
 

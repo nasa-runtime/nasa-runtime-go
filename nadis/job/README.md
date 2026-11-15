@@ -110,6 +110,29 @@ workerName仍为原规范能力名，节点身份须严格按字节升序且唯�
 SnapshotDigestMember只提供摘要字段，不能作为完整ClusterSnapshot或执行器JSON记录使用。
 返回摘要不证明成员仍存活、回执有效或当前持有租约，也不建立Fanout批次或选择新的执行目标。
 
+## 定义策略与载荷线名
+
+这些类型只解释共享名称，使用对应Parse入口、WireName、Text和JSON整值编解码。
+规则与状态类型一致：名称精确匹配、零值及未知值拒绝、null拒绝、失败保留接收者、JSON对象键使用线名。
+文本最多32字节，单个JSON输入最多256字节，不执行策略或形成默认配置。
+
+| 类型与解析入口 | 封闭线名 |
+| --- | --- |
+| Concurrency、ParseConcurrency | SERIAL_QUEUE、DISCARD_IF_RUNNING、PARALLEL |
+| Misfire、ParseMisfire | DO_NOTHING、FIRE_ONCE_NOW、CATCH_UP |
+| Trigger、ParseTrigger | SCHEDULED、FANOUT_ONLY |
+| ScheduleType、ParseScheduleType | CRON、FIXED_RATE、FIXED_DELAY、MANUAL、FANOUT_ONLY |
+| FanoutFailurePolicy、ParseFanoutFailurePolicy | REASSIGN_ON_FAILURE、STRICT_SNAPSHOT、BEST_EFFORT |
+| PubSubMode、ParsePubSubMode | SHARDED、BROADCAST |
+| SerialOverflowPolicy、ParseSerialOverflowPolicy | SKIP_OLDEST、SKIP_NEWEST |
+| WireCodec、ParseWireCodec | JSON、PROTOBUF、RAW |
+
+PubSubMode.PublishCommand只返回对应命令名：SHARDED为SPUBLISH，BROADCAST为PUBLISH，未知模式拒绝。
+它不选择Redis客户端、检查权限、订阅频道或实际发布；广播须由调用方明确声明，不能因未知模式静默降级。
+串行溢出策略是否可用、Fanout是否允许重新分配、误触发如何补偿及Cron时区语义，
+仍须由完整任务定义与持久状态机共同核对，读取一个策略名不授权丢弃、补发或取消业务。
+WireCodec仅标识共享载荷编码，不在此注册类型、序列化正文、解码Protobuf或校验JSON。
+
 ## 封闭名称
 
 | 类型 | 解析入口 | 线名 |

@@ -1,8 +1,41 @@
-# RedisJob定义、身份与键布局
+# RedisJob来源、定义与共享布局
 
-导入`nasa/nadis/job`，显式核对RedisJob持久状态、派生稳定运行身份，并为固定来源定位共享索引键。
+导入`nasa/nadis/job`，冻结显式Redis来源、确认共同持久布局、核对任务声明并派生稳定身份与共享索引键。
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
-本包提供纯内存协议值、不可变定义、严格载荷、身份与键布局，不连接Redis，不启动调度器、执行器、续租或Fanout任务。
+构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
+本包不启动调度器、执行器、续租或Fanout任务。
+
+## 来源登记与共同布局确认
+
+`NewSources([]SourceConfig)`一次冻结1至64项Qualifier到借用客户端的映射，规范化后重复的来源整体拒绝。
+`Sources.Source(qualifier)`只按原规范身份精确查找，不使用默认来源或回退客户端；改写配置切片或句柄头不改原登记。
+当前只接纳非空的直接*redis.Client，ClusterClient、Ring及自定义UniversalClient尚不接纳。
+客户端须关闭命令重试，启用ContextTimeoutEnabled，且DialTimeout、ReadTimeout、WriteTimeout和PoolTimeout都为正。
+go-redis创建客户端时须用MaxRetries=-1关闭重试，其归一化选项为0。
+每来源MaxInFlight为0时使用32，可显式设为1至1024；同来源的所有布局引用共享该容量。
+登记不连接Redis，也不拥有或关闭客户端。宿主须保持原客户端、Options与Hooks稳定，
+关闭客户端前先关闭应用准入，再等全部借用调用真实返回；本包不推断source身份与物理地址的对应关系。
+
+`Source.NewLayout(LayoutConfig)`只从该来源派生布局，调用时不再接收另一个Qualifier或客户端。
+须显式提供namespace、两种数量、ProtocolVersion=1、已规范的DispatchGroup及已知PubSubMode。
+DispatchGroup采用有界ASCII规范名称，不裁剪、不接分隔符|；不接原实现可能允许的任意消费组文本。
+`Layout.Keyspace()`返回原布局身份的独立句柄头，可继续构造定义和地址；`Layout.Description()`显式返回配置与指纹副本。
+
+`Layout.Confirm(ctx)`使用共享job_layout.lua，在registry的layout键上原子建立或逐字节比较以下指纹：
+protocolVersion|qualifier|namespace|shardCount|fanoutBucketCount|dispatchGroup|pubsubMode。
+首个节点以SETNX建立不带过期时间的marker，后续只有完全一致才收到OK；不一致返回ErrLayoutMismatch，
+保持原marker。确认每次实际调用Redis，不缓存成功，不改写既有指纹或自动迁移数量。
+ctx须存活且有期限，剩余时间最多MaxLayoutCallTimeout，即30秒；发命令前的期限或容量拒绝没有脚本副作用。
+只有完整单项OK视为成功；未知代码、畸形回复、命令失败或异常返回ErrLayoutUnknown，marker可能已经建立。
+相同固定指纹可以再次执行同一原子比对来确认事实，不能把响应丢失解释为尚未执行。
+
+调用同步承担命令、解析和终态日志，容量直到实际退出才归还；等待取消不能代替原调用退出。
+客户端Hooks属于宿主代码，期限不强制终止不协作的Hooks；真实收到OK时保留确认事实。
+INFO记录实际确认与恢复，WARN记录有界容量拒绝，ERROR记录布局冲突和未知结局；
+使用nalog固定来源限频，带抑制数与恢复事件，不输出来源、marker、指纹、凭据或底层错误正文。
+
+此入口只确认Java与Rust共同的基础布局marker。Rust额外的运行参数marker、完整运行能力协商、
+Cron时区合同、定义登记与节点资格尚未接入；基础确认不开放业务路由、不授予租约或允许混合运行。
 
 ## 显式载荷与严格JSON
 
@@ -135,7 +168,8 @@ ScheduleShard按原任务名、FanoutBucket按冻结批次标识计算FNV-1a 32�
 Go数量范围限定在Java正int与Rust正u32的共同表示范围内，不把Rust独有的更大数量静默窄化。
 
 已有持久状态时，名称、分片数和桶数必须与原布局合同一致；Config和layout键名不构成布局验证。
-本包不写入或检查marker，不授予调度、注册或脚本执行权，不能修改数量后直接接管旧命名空间。
+纯Keyspace不写入或检查marker；只有原来源的Layout.Confirm执行上面的共同基础确认。
+地址或基础确认不授予调度与注册权，不能修改数量后直接接管旧命名空间。
 
 ## 记录与通知地址
 
@@ -329,5 +363,6 @@ func main() {
 RUNNING不授予业务写权，终态记录也不证明本地Handler及全部defer已退出。
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
-当前提供含UTC数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要，尚不提供定义登记、共享Lua调用、Worker能力登记、调度、执行或接管。
+当前提供来源绑定、共同基础布局确认、含UTC数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
+仅执行布局确认脚本，定义登记、Worker能力登记、调度、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

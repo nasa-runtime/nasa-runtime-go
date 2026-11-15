@@ -219,7 +219,9 @@ if err != nil {
 
 解码器沿原Source、Row和方法预算运行，可用于缓冲查询、同步消费及静态拥有型流；实际读取失败
 仍是映射失败，原事务即使吞错也不能提交先前写入。数据库使用同一个映射不自动改变JSON编码，
-枚举缓存也须显式采用相同Ordinal；普通JSON codec按Go值编码，不会自动查找枚举映射。
+枚举缓存也须显式采用相同Ordinal。可用core.NewEnumListJSONCacheCodec生成CachedQueryConfig.Codec，
+集合及零或一项首行共享整数数组合同，并继续使用原缓存形状封套；普通JSON codec按Go值编码，
+不会自动查找枚举映射或迁移历史数据。
 
 ## 集合缓存与来源隔离
 

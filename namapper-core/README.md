@@ -1,6 +1,6 @@
 # namapper-core
 
-分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、稳定枚举序号映射、有界缓存身份、强类型 codec、静态方法目录、逻辑调用观测与固定慢执行及错误日志许可策略。分页保留正 limit、非负 offset 及
+分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、稳定枚举序号映射及显式Ordinal JSON codec、有界缓存身份、强类型 codec、静态方法目录、逻辑调用观测与固定慢执行及错误日志许可策略。分页保留正 limit、非负 offset 及
 int64 范围；批次借用原切片，不改变事务边界；PostgreSQL 渲染按绑定节点分配序号，MySQL 渲染
 独立问号参数；排序只从已冻结目录选择字段与有限方向。
 固定方法目录还可预留十二类缓存事件计数，交付不含记录、执行及关闭能力的只读快照句柄。
@@ -31,6 +31,31 @@ ErrMapperEnumValue；无效映射返回ErrMapperEnumDefinition。零值业务状
 映射只做显式转换，不执行数据库或缓存操作，也不调用业务String、Marshaler或日志方法；
 可并发读取，格式化只输出固定摘要。与Rust MapperEnum互通时按原ordinal合同填写映射，
 原派生实现使用变体声明位置，显式Rust判别值不作为该派生序号；手工实现可使用其它稳定i32序号。
+
+`NewEnumJSONCacheCodec(mapping, maxBytes)`返回显式CacheCodec[T]，只按原Ordinal编码单个枚举；
+`NewEnumListJSONCacheCodec(mapping, EnumListJSONCacheCodecConfig)`返回CacheCodec[[]T]，可用于
+查询集合及零或一项首行缓存。两者冻结原映射，沿用CacheCodec的同步完成、取消、独立输入/输出及
+字节上限，普通Go JSON编码器的业务MarshalJSON不会被调用，也不自动安装全局codec。
+
+标量输出规范十进制i32整数JSON。解码要求唯一整数字面量及已声明序号，JSON四种标准空白可出现
+在值两侧；负零`-0`、小数、指数、字符串、null、布尔、对象、尾随值和超出i32均拒绝。
+该接受集合与Rust serde EnumOrdinal的整数合同一致，不把Go常量值写入共享持久状态。
+
+集合输出整数JSON数组，nil及空Go切片均编码为`[]`，解码`[]`得到非nil空集合，JSON null拒绝。
+MaxBytes须为1至MaxCacheCodecBytes，MaxValues须为1至MaxEnumCacheValues；编码及解码在进入下一项
+之前核对集合长度，未知项、嵌套、类型或容量失败均不交付部分集合或编码。集合MaxValues独立于
+映射的4096成员上限，允许业务结果重复使用同一已知状态。输入解析仍受完整字节预算限制。
+
+```go
+codec, err := namapper_core.NewEnumListJSONCacheCodec(states, namapper_core.EnumListJSONCacheCodecConfig{
+    MaxBytes: 1024,
+    MaxValues: 100,
+})
+```
+
+无效映射返回ErrMapperEnumDefinition，非法预算返回ErrCacheCodecInvalid；实际未知/超范围值可用
+errors.Is识别ErrMapperEnumValue，JSON类型或语法拒绝为ErrJSONCacheInvalid，容量为ErrCacheCodecCapacity。
+codec不访问数据库或缓存、不自动迁移旧Go常量JSON，Decode的回写建议始终为false。
 
 ## 分页输入与绑定
 

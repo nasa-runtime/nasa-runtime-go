@@ -763,6 +763,24 @@ Next在领取时再次核对该行的原消费期限、取消及本流停止资�
 它等待原固定操作预算及真实终态，不另接收会续期的context；需要停止时可由其它goroutine调用
 StopAdmission或Close。已交付快照是独立数据，可在以后读取；部分交付不证明完整查询成功或任何外部副作用已回滚。
 
+需要把映射或同步业务处理保留在原游标范围内时，使用
+`NextWith(action func(context.Context, *RowSnapshot) error) (bool, error)`。
+action必填；有有效行且处理和最终行资格均成功才返回true、nil，完整EOF返回false、nil。
+处理失败返回false及原流原因，即使如此，action可能已经产生副作用，Delivered仍保留已经进入处理的行。
+Next和NextWith共享同一串行门禁，可以逐行混用；nil处理器直接拒绝，不推进当前行。
+
+行先在同一个私有短锁内核对并认领，worker才把它视为已进入的同步责任。
+没有领取者时闲置到期仍可结束游标；已经进入action时，idle、原请求取消或Stop只撤销资格并通知
+context，worker继续等待action及其全部defer真实退出，然后才finalize、归还借用并发布报告。
+NextWith收到的context保留原实际普通借用域，不能通过Source.Run重入其它SQL或取得独立写连接；
+快照本身仍只是数据，Value越界等读取错误由action显式决定，不自动改变原生行访问状态。
+action须等待全部派生工作，不应在内部用无期限预算等待本流自身Close或再次领取当前行。
+
+显式处理错误优先于随后取消，框架不调用其Error、Is或Unwrap。处理或最终行资格失败先关闭本流后续
+交付，再把原原因交给worker完成实际收尾；panic、panic(nil)和Goexit沿NextWith原调用栈传播，
+全部处理defer退出后才向worker归还固定中断收据。该跨goroutine收据记为原生处理错误，
+不伪造worker自身panic或SQLite故障码；Interrupted另记已经进入的处理异常。
+
 `StopAdmission()` 先关闭本流交付并通知私有操作取消，再记录INFO，不关闭Source或停止其它借用。
 `Close(ctx)` 发出同样信号并只以ctx观察本流完成；超时仅结束这次等待，后续可继续Close。
 未开始即Close为nil且以后不能Start；运行中主动停止保留取消原因，完整EOF后Close为nil。
@@ -772,7 +790,7 @@ Next等待及Close完成都覆盖worker、游标finalize、已接纳的控制诊
 
 Snapshot纯内存提供StreamID、原SourceID、Started、Stopped、Finished、Exhausted、Buffered及Delivered。
 Finished只在本流实际收尾后发布，Exhausted还要求完整EOF与最终原来源及预算复验成功。
-Delivered记录已经交付的部分行；Buffered最多1，终态清空。Interrupted另记开始或worker收尾异常，
+Delivered记录已经交付的部分行；Buffered最多1，终态清空。Interrupted另记开始、已进入的处理或worker收尾异常，
 不覆盖已经确认的原SQL首错。Start中的宿主panic/Goexit沿原调用栈传播；worker中异常不跨goroutine
 重放panic材料，Next及Close保留ErrOwnedStreamInterrupted，没有原首错时才使用该固定原因。
 原生失败、取消、控制拒绝与终态日志只输出固定类别及进程身份，不输出SQL、值、路径或任意错误正文。

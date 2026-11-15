@@ -72,23 +72,18 @@ func (s *ownedStreamState) deliver(ctx context.Context, row StreamRow) error {
 		return err
 	}
 	deadline, _ := ctx.Deadline()
-	packet := ownedStreamPacket{
+	packet := &ownedStreamPacket{
 		row:      value,
 		ctx:      ctx,
 		deadline: deadline,
-		ack:      make(chan error, 1),
+		done:     make(chan struct{}),
 	}
 	select {
 	case s.packets <- packet:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	select {
-	case cause := <-packet.ack:
-		return cause
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return packet.wait()
 }
 
 // finish 业务作用：先封闭交付并排干已进入的控制诊断，再归还来源引用，最后发布唯一真实终态。
@@ -113,7 +108,7 @@ func (s *ownedStreamState) finish(ctx context.Context, reference *fileReference,
 		}
 		s.mu.Lock()
 		s.err, s.finished = cause, true
-		s.interrupted = interrupted
+		s.interrupted = s.interrupted || interrupted
 		s.cancel = nil
 		select {
 		case <-s.packets:

@@ -42,7 +42,7 @@ type ownedStreamState struct {
 	statement   *statementState
 	observer    *statementObserverState
 	report      StatementReport
-	packets     chan ownedStreamPacket
+	packets     chan *ownedStreamPacket
 	done        chan struct{}
 	changed     chan struct{}
 	claimed     bool
@@ -63,10 +63,15 @@ type ownedStreamState struct {
 }
 
 type ownedStreamPacket struct {
+	mu       sync.Mutex
 	row      *RowSnapshot
 	ctx      context.Context
 	deadline time.Time
-	ack      chan error
+	done     chan struct{}
+	claimed  bool
+	closed   bool
+	finished bool
+	cause    error
 }
 
 // NewOwnedStream 业务作用：纯内存冻结原来源与完整只读语句，并提前交付可停止、等待的控制端。
@@ -93,7 +98,7 @@ func NewOwnedStream(source *DataSource, statement *Statement) (*OwnedStream, err
 		id:        id,
 		source:    source.state,
 		statement: statement.state,
-		packets:   make(chan ownedStreamPacket, 1),
+		packets:   make(chan *ownedStreamPacket, 1),
 		done:      make(chan struct{}),
 		changed:   make(chan struct{}),
 	}}, nil
@@ -229,6 +234,26 @@ func (s *OwnedStream) Start(ctx context.Context) (err error) {
 // 参数说明: 无。
 // 返回：有行为快照、true、nil；完整EOF为nil、false、nil；失败保留原原因。等待原操作固定预算及真实worker终态，可由StopAdmission撤销，不提供并发消费。
 func (s *OwnedStream) Next() (*RowSnapshot, bool, error) {
+	return s.next(nil)
+}
+
+// NextWith 业务作用：在原游标与来源责任内同步处理一行独立数据，取消不能提前结束已经进入的处理及defer。
+// 参数说明：
+// - action：必填同步行处理器，context保留原实际借用域及本行期限，不授予connection；须等待全部派生工作退出。
+// 返回：本行处理及最终行资格成立为true、nil，完整EOF为false、nil；失败为false及原流原因，可能已产生副作用，不自动重放。
+func (s *OwnedStream) NextWith(action func(context.Context, *RowSnapshot) error) (bool, error) {
+	if action == nil {
+		return false, ErrOwnedStream
+	}
+	_, ok, err := s.next(action)
+	return ok, err
+}
+
+// next 业务作用：共同串行接纳快照领取与同步处理，处理者进入后必须实际归还本行收据才能结束原生消费。
+// 参数说明：
+// - action：nil只领取独立数据，非nil在原行责任内同步处理，不扩展本行或总期限。
+// 返回：有效行和处理事实，或原完整终态；并发领取拒绝，错误不丢失已经交付的行。
+func (s *OwnedStream) next(action func(context.Context, *RowSnapshot) error) (*RowSnapshot, bool, error) {
 	if s == nil || s.state == nil {
 		return nil, false, ErrOwnedStream
 	}
@@ -272,20 +297,21 @@ func (s *OwnedStream) Next() (*RowSnapshot, bool, error) {
 	select {
 	case packet := <-state.packets:
 		state.mu.Lock()
-		cause := packet.ctx.Err()
-		if !time.Now().Before(packet.deadline) {
-			cause = context.DeadlineExceeded
-		}
-		if cause == nil && (state.stopped || state.sealed) {
+		var cause error
+		if state.stopped || state.sealed {
 			cause = context.Canceled
+		} else {
+			cause = packet.claim()
 		}
 		if cause == nil {
 			state.delivered++
 		}
 		state.mu.Unlock()
-		// 消费收据只属于这一行；过期候选先拒绝，再等待原生真实收尾交付原首错。
-		packet.ack <- cause
 		if cause != nil {
+			packet.complete(cause)
+			return state.terminal()
+		}
+		if cause = state.process(packet, action); cause != nil {
 			return state.terminal()
 		}
 		return packet.row, true, nil

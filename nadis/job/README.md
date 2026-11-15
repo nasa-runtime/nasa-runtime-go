@@ -6,6 +6,7 @@
 RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
 RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun与StartSerialRun分别提供并行及串行原子持久领取与完整回执。
 RuntimeProfile.NewRunRenewRequest冻结普通Run单次续租数据，RenewRun提供仍有效普通租约的单次持久续期。
+RuntimeProfile.NewRunFinishRequest冻结普通Run的结果、摘要与重试预算，构造请求本身不提交完成。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -776,6 +777,26 @@ Lua异常不回滚已经更新的HASH，新截止可能已保存但索引仍旧�
 固定有界事件记录执行失败、保护拒绝、容量与回执恢复，不展开来源正文、身份、token、时刻或原始错误，正常STATE_MISMATCH不产生ERROR。
 单次持久续期不替代本地保守单调租约窗口、已耗尽预算的永久撤权、业务fencing与幂等、Handler真实退出或自动续租监督。
 
+## 普通Run完成请求
+
+`profile.NewRunFinishRequest(declaration, runID, attemptToken, resultCode, summary)`冻结普通任务当前attempt的完成意图。
+声明须来自原私有Keyspace及完整运行参数，Fanout角色拒绝；Run身份采用32位小写hex，token采用共同正精确整数域。
+结果使用既有SUCCESS、RETRY、FAIL_PERMANENT、CANCELLED或TIMEOUT，不根据摘要正文推断业务结果。
+
+RunFinishRequest默认格式化、结构日志和JSON保持不透明；Description显式交付来源、任务、Worker、Run、执行器、token、结果、已截断摘要、重试延迟及独立命令数组副本。
+Keys沿普通完成顺序为Run、leases、visible、waiting、running、任务waitq、completion、Worker Dispatch、定义HASH及schedule，共10键且保持同一分片前缀。
+Arguments依次为runID、owner、token、jobName、结果码、摘要、MaxAttempts、重试延迟、RunRetentionMillis、NORMAL、VisibilityTimeoutMillis、0、0及分片前缀，共14项规范文本。
+
+原始summary须为合法UTF-8，最多MaxRunFinishInputBytes，即16MiB；超限或任意位置有非法编码时整体拒绝，即使该部分本来会被截断。
+保留摘要再按冻结MaxResultSummaryBytes在完整UTF-8字符边界截断，允许得到空串；不做Unicode归一化，不保证字素簇完整。
+请求只克隆保留的有界前缀，避免短结果持有原始大字符串；较大的配置保留上限不会按配置预分配内存。
+
+重试延迟由定义基数base、稳定Run身份与冻结MaxRunDurationMillis确定：`min(base + floorMod(hash(runID), max(1, base/5)), MaxRunDurationMillis)`。
+hash沿共享有符号32位字符串哈希及溢出规则，Run的ASCII身份保持跨语言一致；负哈希采用floorMod，基数与抖动先用整数求和再钳制，不引入进程随机值或指数退避。
+
+构造过程不访问Redis、不确认布局，不证明owner/token或租约仍有效，也不证明Handler、日志及defer已经退出。
+它不释放串行槽或租约、不推进重试、不写Completion或固定延迟下一触发时刻，不提供完成提交与未知响应收敛监督。
+
 ## Fanout根记录只读投影
 
 `layout.ReadFanoutRoot(ctx, fanoutID)`按原32位小写hex身份自动选择稳定桶，读取共同的二十三个根控制字段。
@@ -1413,5 +1434,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取与续租请求、并行及串行Run持久领取、普通Run单次持久续租和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行监督、自动续租监督、Handler完成提交和跨节点接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取、续租及完成请求、并行及串行Run持久领取、普通Run单次持久续租和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行监督、自动续租监督、Handler完成提交和跨节点接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

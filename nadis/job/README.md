@@ -4,7 +4,7 @@
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
 RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
-Layout.ReadFanoutRoot提供Fanout根控制字段的有界原子观察，供宿主按持久记录核对状态、游标与对账事实。
+Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
 ## 来源登记与共同布局确认
@@ -668,6 +668,35 @@ rootJobName须按冻结布局映射到记录rootScheduleShard，schedulerQualifi
 取消不提前释放仍活动的读取，正常缺席及取消不产生ERROR，固定来源限频记录拒绝、容量和恢复，不输出身份、来源正文或取消原因。
 投影只证明读取时刻的持久观察，不授权推进游标、投递、执行、取消、回填根Run或回收证据，也不证明当前Handler已经退出。
 
+## Fanout分片记录只读投影
+
+`layout.ReadFanoutShard(ctx, fanoutID, seq)`按冻结桶数读取原二十八个分片字段。
+fanoutID须为32位小写hex，seq为0至2147483646；读取先只读核对既有基础布局，再在单次Lua内完成来源、协议、身份和字段长度预检及HMGET。
+分片自带schedulerQualifier须明确等于当前source，protocolVersion须明确等于冻结协议；这两个隐藏字段在读取大参数前校验。
+较旧、缺席、未来或非规范协议均返回ErrFanoutShardProtocol，由宿主显式处置，不能按分片缺席处理。
+
+FanoutShardRecord.Description交付原fanoutId、rootRunId、snapshotId、Worker合同及codec、index/total/seq、executionKey、
+目标节点和startup、assignmentEpoch和次数、State、attempt及token、owner及lease、Base64参数、inbox消息ID、
+回执和ready次数、发起执行器、回执截止、ready可见时刻及目标心跳修订号，并携带已核对的来源、namespace、桶和协议。
+Description为独立值，默认格式化和结构日志保持不透明；显式交付的参数、owner与token由调用方按业务授权管理。
+
+record fanoutId和seq须匹配查询，shardIndex须等于seq且小于正shardTotal，executionKey须精确匹配原来源、namespace、批次和seq。
+rootRunId和snapshotId为规范身份；该投影没有rootAttempt，不能单凭这些字段证明根attempt与批次的派生关系。
+数字须为共同精确非负整数，index、total、attempt及计数使用共同int32范围；读取不按total分配内存。
+初始assignmentEpoch可以明确为0，assignmentCount及目标心跳修订号必须为正，核心零值字段也须实际持久化。
+未领取时token保持空串，与明确的"0"不同；非RUNNING状态可保留历史token。
+RUNNING观察必须包含正attempt、token和lease及非空owner，过去的lease仍按历史事实交付。
+State采用共同封闭线名，读取不证明该状态能够通过后续业务迁移门禁。
+
+文本须为有效UTF8，schema和owner各最多1024字节，原参数采用严格标准Base64并流式检查解码后最多16MiB。
+参数验证不解释业务JSON或Protobuf，不生成另一份完整明文；inbox消息ID保留共同无符号64位组成域。
+字段预检与正文读取保持同一原子观察，返回总预算为MaxFanoutShardRecordBytes，即24MiB。
+只有键干净缺席返回nil、nil；底层读取或异常退出为ErrFanoutShardRead，字段、类型、编码及预算非法为ErrFanoutShardRecord，
+来源或稳定身份不一致为ErrFanoutShardSource，布局和调用期限错误保留原语义。
+ctx须存活且剩余期限最多30秒；取消后仍保留来源额度至真实命令、完整解释及终态日志结束。
+固定事件域有界记录拒绝和恢复，协议不兼容及缺席布局为WARN，正常缺席和取消不产生ERROR，日志不输出执行材料。
+本入口不创建marker或消息，不确认inbox、不续租、不执行Handler，也不把目标、assignment或token观察变成当前执行权限。
+
 ## 两阶段注册表回收
 
 `profile.RegistryGC(ctx, limit)`显式推进registry slot内的过期回收，不创建后台循环。
@@ -1244,5 +1273,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照和Fanout根原子投影；自动心跳、扫描循环、执行或接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照和Fanout根及分片原子投影；自动心跳、扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

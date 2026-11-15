@@ -35,6 +35,33 @@ Go数量范围限定在Java正int与Rust正u32的共同表示范围内，不把R
 已有持久状态时，名称、分片数和桶数必须与原布局合同一致；Config和layout键名不构成布局验证。
 本包不写入或检查marker，不授予调度、注册或脚本执行权，不能修改数量后直接接管旧命名空间。
 
+## 记录与通知地址
+
+记录和频道使用同一原Keyspace，固定索引与动态地址共用前缀和下标门禁。
+任务定位接收已持久选择的shard，不在读取时重新哈希或迁移既有任务。
+名称要求已经规范，Run和Fanout身份要求32字符小写hex。
+
+| 入口 | 原位置内的后缀与边界 |
+| --- | --- |
+| Job(shard, jobName) | 调度分片内job:jobName与waitq:jobName，返回JobRecordKeys完整组 |
+| Run(shard, runID) | 调度分片内run:runID |
+| Dispatch(shard, workerName) | 调度分片内dispatch:完整WorkerKey摘要 |
+| Executor(executorID) | registry内executor:executorID，保留最多386字节复合身份 |
+| Capability(workerName) | registry内capability:workerName、capability-meta:workerName、worker-key:完整WorkerKey，返回CapabilityKeys完整组 |
+| Contract(workerName, revision) | registry内contract:workerName:正int64修订号 |
+| FanoutEvidence(nodeIdentity) | registry内fanout-evidence:完整节点身份，最多257字节 |
+| FanoutRoot(fanoutID) | 原批次桶内root:fanoutID |
+| FanoutShard(fanoutID, seq) | 原批次桶内shard:fanoutID:非负int64序号 |
+| FanoutInbox(fanoutID, nodeIdentity) | 原批次桶内inbox:节点身份，同一桶的多个批次共享目标节点入口 |
+| FanoutNotifyChannel(bucket, nodeIdentity) | 显式原桶内notify:节点身份，支持批次建立前准备订阅地址 |
+| FanoutReceiptChannel(bucket, executorID) | 显式原桶内receipt:完整执行器身份，保留启动代次 |
+
+这些入口只派生地址，不查询存在性、创建状态、发布能力、订阅或投递消息。
+组内失败不交付部分地址，非法来源、名称、身份、下标、修订或序号拒绝；
+完整int64十进制不经过浮点或窄化，真实持久整数范围仍由对应运行协议核对。
+复合节点和执行器只检查完整长度及字符合同，不重建组成部分或证明它们属于当前owner。
+频道可派生不代表目标已接收，inbox记录也不能代替持久回执、租约或assignment检查。
+
 ## 稳定运行身份
 
 以下入口采用共享字段次序，每个UTF8字段先写四字节大端字节长度，再写正文，随后计算SHA-256。
@@ -166,5 +193,5 @@ func main() {
 RUNNING不授予业务写权，终态记录也不证明本地Handler及全部defer已退出。
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
-当前提供固定索引键组、稳定身份与有序快照摘要，尚不提供任务或Run记录键、任务定义、共享Lua调用、Worker能力登记、调度、执行或接管。
+当前提供索引、记录和频道地址、稳定身份与有序快照摘要，尚不提供任务定义、共享Lua调用、Worker能力登记、调度、执行或接管。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

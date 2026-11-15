@@ -1,11 +1,36 @@
 # namapper-core
 
-分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、有界缓存身份、强类型 codec、静态方法目录、逻辑调用观测与固定慢执行及错误日志许可策略。分页保留正 limit、非负 offset 及
+分页绑定值、同步批次划分、结构化 SQL 节点、动态片段组合、固定白名单排序、稳定枚举序号映射、有界缓存身份、强类型 codec、静态方法目录、逻辑调用观测与固定慢执行及错误日志许可策略。分页保留正 limit、非负 offset 及
 int64 范围；批次借用原切片，不改变事务边界；PostgreSQL 渲染按绑定节点分配序号，MySQL 渲染
 独立问号参数；排序只从已冻结目录选择字段与有限方向。
 固定方法目录还可预留十二类缓存事件计数，交付不含记录、执行及关闭能力的只读快照句柄。
 
 导入 `nasa/namapper-core`，Go 包名 `namapper_core`。本包没有数据库 I/O、连接池、后台任务或全局状态。
+
+## 稳定枚举序号
+
+`NewMapperEnum([]MapperEnumMember[T])` 冻结Go整数枚举值与有符号32位持久序号的一对一关系，
+T支持有符号或无符号整数底层类型。Value是业务常量，Ordinal是数据库和缓存共同保存的值；
+两者可以不同，不按iota、常量数值或声明排列推断序号。重新排列映射成员不改变已有编码。
+
+```go
+type OrderState uint16
+
+states, err := namapper_core.NewMapperEnum([]namapper_core.MapperEnumMember[OrderState]{
+    {Value: OrderState(73), Ordinal: 0},
+    {Value: OrderState(19), Ordinal: 1},
+})
+```
+
+声明须包含1至MaxMapperEnumMembers（4096）个成员，Value和Ordinal各自唯一，重复或超量整体拒绝。
+构造冻结独立副本，Members返回原声明顺序的独立副本；公开句柄换头不改变已有副本的原映射。
+Ordinal(value)仅接受已声明的业务值，FromOrdinal(ordinal)仅接受已声明序号，未知值返回
+ErrMapperEnumValue；无效映射返回ErrMapperEnumDefinition。零值业务状态及零序号也须显式声明，
+错误返回的T零值不表示成功解码。较宽的数据库或JSON整数须先核对32位范围，不能先截断再查表。
+
+映射只做显式转换，不执行数据库或缓存操作，也不调用业务String、Marshaler或日志方法；
+可并发读取，格式化只输出固定摘要。与Rust MapperEnum互通时按原ordinal合同填写映射，
+原派生实现使用变体声明位置，显式Rust判别值不作为该派生序号；手工实现可使用其它稳定i32序号。
 
 ## 分页输入与绑定
 

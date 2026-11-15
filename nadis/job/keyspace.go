@@ -47,10 +47,11 @@ type ShardKeys struct {
 }
 
 type RegistryKeys struct {
-	Prefix    string
-	Layout    string
-	Executors string
-	GC        string
+	Prefix        string
+	Layout        string
+	RuntimeLayout string
+	Executors     string
+	GC            string
 }
 
 type FanoutKeys struct {
@@ -170,7 +171,7 @@ func (k *Keyspace) Shard(shard uint32) (ShardKeys, error) {
 	}, nil
 }
 
-// Registry 业务作用：交付独立registry slot的共享固定索引及基础布局marker，不依赖尚未确认的调度分片。
+// Registry 业务作用：交付独立registry slot的固定索引、基础布局与运行参数marker，不依赖尚未确认的调度分片。
 // 参数说明: 无。
 // 返回：原source与namespace的键组；空句柄拒绝，不读写marker或建立注册权威。
 func (k *Keyspace) Registry() (RegistryKeys, error) {
@@ -179,10 +180,11 @@ func (k *Keyspace) Registry() (RegistryKeys, error) {
 		return RegistryKeys{}, err
 	}
 	return RegistryKeys{
-		Prefix:    prefix,
-		Layout:    prefix + "layout",
-		Executors: prefix + "executors",
-		GC:        prefix + "gc",
+		Prefix:        prefix,
+		Layout:        prefix + "layout",
+		RuntimeLayout: prefix + "layout-runtime",
+		Executors:     prefix + "executors",
+		GC:            prefix + "gc",
 	}, nil
 }
 

@@ -44,7 +44,7 @@ INFO记录实际确认与恢复，WARN记录有界容量拒绝，ERROR记录布�
 使用nalog固定来源限频，带抑制数与恢复事件，不输出来源、marker、指纹、凭据或底层错误正文。
 
 此入口只确认Java与Rust共同的基础布局marker，定义登记使用下面单独的Register入口。
-Rust额外的运行参数marker、完整运行能力协商、节点tzdb协商与执行资格尚未接入；
+运行参数另由RuntimeProfile显式确认；完整命令探测、节点tzdb协商与执行资格尚未接入；
 基础确认不开放业务路由、不授予租约或允许混合运行。
 
 ## 显式载荷与严格JSON
@@ -72,6 +72,78 @@ JSON自动通过严格结构检查；RAW与Protobuf保留包括零字节、非UT
 大小写、外围空白和Schema正文都不转换，正文可解析不能替代精确合同。
 此检查只覆盖已冻结的本地声明，不验证业务字段、远端登记、能力存活或当前提交权限；
 后续提交仍须核对运行时参数预算和持久状态。当前不调用业务序列化器、解码器或Handler。
+
+## 运行参数声明与companion确认
+
+`job.DefaultRuntimeConfig()`提供独立的42项容量、时间、保留与Fanout参数，`RuntimeConfig.Validate()`可在建立连接前纯校验。
+零值不隐式变成默认值；计数使用共同有符号32位范围，时间使用毫秒且不得超过MaxRuntimeDurationMillis，
+确保转换为Go计时器或TTL时可表示。MaxParameterBytes不超过MaxPayloadBytes，CompletionMaxLen不超过MaxPersistentInteger，
+JSONDefaultTyping必须为false；枚举只接纳已有SerialOverflowPolicy线名。
+
+校验包含下列安全关系：
+
+- HandlerCapacity不超过ExecutorCapacity，MaxScanIntervalMillis不小于MinScanIntervalMillis，批量和重算上限为正。
+- LeaseMillis严格大于两次LeaseRenewMillis加MaxToleratedGCPauseMillis；续期RTT加漂移预算严格小于LeaseMillis整除3。
+- VisibilityTimeoutMillis不小于两倍LeaseMillis，ExecutorExpireMillis不小于两倍HeartbeatMillis。
+- MinScanIntervalMillis严格小于XAutoClaimMinIdleMillis，后者严格小于VisibilityTimeoutMillis。
+- Fanout投递批量不超过成员上限，累计参数不小于单参数上限，失联证据数大于1。
+- Fanout创建超时严格小于根等待期，根等待期严格小于注册表回收宽限；Completion保留覆盖根等待期。
+
+原Layout准备后，调用`layout.NewRuntimeProfile(config)`冻结完整声明，再以`profile.Confirm(ctx)`明确确认。
+来源、namespace、分片、协议、DispatchGroup和PubSubMode继承原私有Layout，不能通过运行配置改绑。
+`Description()`交付独立Layout、Config和Fingerprint值；默认格式化与结构日志不展开来源或完整指纹。
+
+companion使用RegistryKeys.RuntimeLayout，末段为layout-runtime，与基础registry marker同slot。
+按原Rust顺序使用以下35个字段，逐字段十进制或精确线名以竖线连接：
+
+| 位置 | 字段 |
+| --- | --- |
+| 1 | protocol_version |
+| 2 | lease_ms |
+| 3 | visibility_timeout_ms |
+| 4 | max_run_duration_ms |
+| 5 | max_result_summary_bytes |
+| 6 | max_dispatch_attempts |
+| 7 | max_serial_backlog |
+| 8 | serial_overflow_policy |
+| 9 | run_retention_ms |
+| 10 | completion_retention_ms |
+| 11 | completion_max_len |
+| 12 | completion_trim_batch_size |
+| 13 | tombstone_retention_ms |
+| 14 | max_parameter_bytes |
+| 15 | max_catch_up_runs |
+| 16 | max_catch_up_window_ms |
+| 17 | executor_expire_ms |
+| 18 | registry_gc_grace_ms |
+| 19 | ready_max_wakeups |
+| 20 | fanout_capacity_wait_ms |
+| 21 | fanout_max_assignments |
+| 22 | node_unready_evidence_count |
+| 23 | fanout_max_members |
+| 24 | fanout_delivery_batch_size |
+| 25 | fanout_create_timeout_ms |
+| 26 | fanout_max_wait_ms |
+| 27 | fanout_retention_ms |
+| 28 | fanout_cleanup_batch_size |
+| 29 | fanout_max_total_parameter_bytes |
+| 30 | json_default_typing，固定false |
+| 31 | dispatch_group |
+| 32 | pubsub_mode |
+| 33 | qualifier |
+| 34 | CronSemanticsID |
+| 35 | CronTZDBVersion |
+
+本地扫描、执行器与Handler容量、续期间隔、RTT与漂移、GC停顿、心跳及PEL空闲阈值不在35字段内，
+仍分别满足完整本地校验；相同companion不表示全部本地配置相同。
+这是Rust companion参数合同，Java基础布局确认不读取该额外marker，不能将其当成三端运行条件已全部一致。
+
+Confirm先独立确认基础七字段，再用同一个job_layout.lua对companion执行单key SETNX或精确比较。
+两步不是全局事务，基础已确认后companion仍可能失败；不撤销已建立marker、不缓存成功、不自动重发。
+companion冲突返回ErrRuntimeProfileMismatch，命令、异常或畸形回复返回ErrRuntimeProfileUnknown，可能已经建立marker。
+后次明确比对只证明当前回执，不撤销历史Unknown或授予节点资格。源容量保留到真实命令、解析和日志退出，取消不代替完成。
+nalog记录实际参数确认及有界冲突、Unknown和回执恢复，不输出参数、原来源或任意错误正文。
+声明与marker比较不执行配置对应的调度、租约、Handler或Fanout责任；命令探测、能力登记、实际时间预算与准入须由运行接线另行成立。
 
 ## 不可变定义
 

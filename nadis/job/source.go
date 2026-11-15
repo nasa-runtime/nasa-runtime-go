@@ -3,6 +3,7 @@ package job
 import (
 	"errors"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync/atomic"
 
@@ -41,14 +42,14 @@ type Source struct {
 
 type sourceState struct {
 	qualifier string
-	client    *redis.Client
+	client    redis.UniversalClient
 	slots     chan struct{}
 	id        uint64
 }
 
 // NewSources 业务作用：一次冻结语言无关source身份与真实借用客户端，后续布局只能从登记来源取得连接与操作容量。
 // 参数说明：
-// - configs：1至64项来源；当前只接纳非空*redis.Client，禁止命令重试，要求正I/O超时与ContextTimeoutEnabled。MaxInFlight零使用32，正值最多1024。
+// - configs：1至64项来源；只接纳有界的直接或Cluster客户端，禁止命令重试及Cluster请求内重定向，要求正I/O超时与ContextTimeoutEnabled。MaxInFlight零使用32，正值最多1024。
 // 返回：整批合法且规范来源不重复时返回登记表；构造无网络动作，不拥有或关闭客户端，调用方须保持客户端与Options、Hooks稳定并等待所有借用调用真实返回。
 func NewSources(configs []SourceConfig) (*Sources, error) {
 	if len(configs) == 0 || len(configs) > MaxSources {
@@ -57,8 +58,8 @@ func NewSources(configs []SourceConfig) (*Sources, error) {
 	byQualifier := make(map[string]*sourceState, len(configs))
 	for _, config := range configs {
 		qualifier, err := NormalizeName(config.Qualifier)
-		client, ok := config.Client.(*redis.Client)
-		if err != nil || strings.Contains(qualifier, ":") || !ok || client == nil {
+		client := config.Client
+		if err != nil || strings.Contains(qualifier, ":") || !boundedSourceClient(client) {
 			return nil, ErrSource
 		}
 		if _, exists := byQualifier[qualifier]; exists {
@@ -68,7 +69,7 @@ func NewSources(configs []SourceConfig) (*Sources, error) {
 		if limit == 0 {
 			limit = 32
 		}
-		if limit < 0 || limit > MaxSourceInFlight || !boundedSourceClient(client) {
+		if limit < 0 || limit > MaxSourceInFlight {
 			return nil, ErrSource
 		}
 		byQualifier[qualifier] = &sourceState{
@@ -87,12 +88,35 @@ func NewSources(configs []SourceConfig) (*Sources, error) {
 
 // boundedSourceClient 业务作用：核对当前借用客户端的有界I/O与禁重发前提，避免本地操作期限或未知结局被隐藏重试改变。
 // 参数说明：
-// - client：来源中固定的非空直接客户端。
-// 返回：命令重试关闭、上下文超时启用且连接、读取、写入、池等待均有正期限时true；不连接或修改选项。
-func boundedSourceClient(client *redis.Client) bool {
-	options := client.Options()
-	return options.MaxRetries == 0 && options.ContextTimeoutEnabled && options.DialTimeout > 0 &&
-		options.ReadTimeout > 0 && options.WriteTimeout > 0 && options.PoolTimeout > 0
+// - client：来源中显式提供的直接或Cluster客户端，不执行自定义UniversalClient方法。
+// 返回：已知具体类型非空、命令重试关闭、上下文与I/O期限成立时true；Cluster还须关闭请求内重定向和可变路由策略并使用标准节点工厂，不连接或修改选项。
+func boundedSourceClient(client redis.UniversalClient) bool {
+	switch value := client.(type) {
+	case *redis.Client:
+		if value == nil {
+			return false
+		}
+		options := value.Options()
+		return options.MaxRetries == 0 && options.ContextTimeoutEnabled && options.DialTimeout > 0 &&
+			options.ReadTimeout > 0 && options.WriteTimeout > 0 && options.PoolTimeout > 0
+	case *redis.ClusterClient:
+		if value == nil {
+			return false
+		}
+		options := value.Options()
+		// 节点工厂必须保留已核对的标准连接选项，不能让新节点绕开期限或禁重发前提。
+		if options.NewClient == nil || reflect.ValueOf(options.NewClient).Pointer() != reflect.ValueOf(redis.NewClient).Pointer() {
+			return false
+		}
+		// 一次布局调用不能因MOVED、ASK或网络错误在内部再次发出脚本，也不从只读或可变分片策略推导写路由。
+		if options.MaxRedirects != 0 || options.MaxRetries != -1 || !options.DisableRoutingPolicies || options.ReadOnly || options.RouteByLatency || options.RouteRandomly {
+			return false
+		}
+		return options.ContextTimeoutEnabled && options.DialTimeout > 0 && options.ReadTimeout > 0 &&
+			options.WriteTimeout > 0 && options.PoolTimeout > 0
+	default:
+		return false
+	}
 }
 
 // Source 业务作用：从原冻结登记表取得精确来源引用，未知source不能回退到另一个客户端。

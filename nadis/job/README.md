@@ -9,12 +9,21 @@
 
 `NewSources([]SourceConfig)`一次冻结1至64项Qualifier到借用客户端的映射，规范化后重复的来源整体拒绝。
 `Sources.Source(qualifier)`只按原规范身份精确查找，不使用默认来源或回退客户端；改写配置切片或句柄头不改原登记。
-当前只接纳非空的直接*redis.Client，ClusterClient、Ring及自定义UniversalClient尚不接纳。
+只接纳非空的直接*redis.Client或满足下列前提的*redis.ClusterClient；Ring及自定义UniversalClient不接纳。
 客户端须关闭命令重试，启用ContextTimeoutEnabled，且DialTimeout、ReadTimeout、WriteTimeout和PoolTimeout都为正。
 go-redis创建客户端时须用MaxRetries=-1关闭重试，其归一化选项为0。
 每来源MaxInFlight为0时使用32，可显式设为1至1024；同来源的所有布局引用共享该容量。
-登记不连接Redis，也不拥有或关闭客户端。宿主须保持原客户端、Options与Hooks稳定，
+登记不连接Redis，也不拥有或关闭客户端。宿主须从创建客户端起保持原Options、节点工厂与Hooks稳定，
 关闭客户端前先关闭应用准入，再等全部借用调用真实返回；本包不推断source身份与物理地址的对应关系。
+
+ClusterClient还须显式设置MaxRedirects=-1和DisableRoutingPolicies=true，保持ReadOnly、RouteByLatency和RouteRandomly为false，
+并保留驱动标准NewClient节点工厂。创建时MaxRetries=-1关闭节点命令重试；归一化Cluster选项的MaxRetries为-1、MaxRedirects为0，
+其节点客户端的归一化MaxRetries为0。连接、读、写及池等待期限都须显式为正，ContextTimeoutEnabled须启用。
+脚本按原registry键的slot路由到主节点；一次调用遇到MOVED、ASK、只读角色或网络错误时返回Unknown，
+不会在该请求内改投另一个节点或再次发送脚本。连接拓扑元数据的刷新不代表脚本已确认；
+宿主可在拓扑恢复后再次明确执行同一固定指纹的原子比对，不能从未知结果推断marker不存在。
+ClusterSlots、Dialer和Hooks属于宿主接线，须稳定且协作期限；调用容量不覆盖驱动自身的后台拓扑维护，
+这些后台资源仍随宿主ClusterClient生命周期管理。
 
 `Source.NewLayout(LayoutConfig)`只从该来源派生布局，调用时不再接收另一个Qualifier或客户端。
 须显式提供namespace、两种数量、ProtocolVersion=1、已规范的DispatchGroup及已知PubSubMode。

@@ -240,7 +240,7 @@ func (q *Query[T]) ForEach(ctx context.Context, args []sqlite.SQLValue, consume 
 // - delivery：固定本次集合、首行或同步逐行交付方式，消费函数在宿主context之前捕获。
 // 返回：完整结果；回调外的来源拒绝也保持固定错误摘要，不遍历宿主错误链。
 func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery queryDelivery[T]) ([]T, error) {
-	return q.runCached(ctx, args, delivery, nil)
+	return q.runCached(ctx, args, delivery, nil, nil)
 }
 
 // runCached 业务作用：在进入宿主context之前捕获原声明和可选缓存，逻辑观察保持覆盖同一次Source责任。
@@ -249,8 +249,9 @@ func (q *Query[T]) run(ctx context.Context, args []sqlite.SQLValue, delivery que
 // - args：稳定有序的显式SQLite参数。
 // - delivery：本次固定交付方式。
 // - cache：可选原集合缓存声明，nil保持普通查询的执行路径。
+// - argumentPlan：仅受检参数入口使用的原声明快照，nil保持原SQLValue路径。
 // 返回：完整结果或固定阶段错误；缓存不另建来源借用、事务或后台加载责任。
-func (q *Query[T]) runCached(ctx context.Context, args []sqlite.SQLValue, delivery queryDelivery[T], cache *cachedQueryState[T]) ([]T, error) {
+func (q *Query[T]) runCached(ctx context.Context, args []sqlite.SQLValue, delivery queryDelivery[T], cache *cachedQueryState[T], argumentPlan *core.CacheSQLArguments) ([]T, error) {
 	if q == nil || q.state == nil || ctx == nil {
 		observePreparation(false)
 		return nil, ErrInvalid
@@ -261,7 +262,7 @@ func (q *Query[T]) runCached(ctx context.Context, args []sqlite.SQLValue, delive
 		maximum: time.Now().Add(state.options.Timeout),
 	}
 	return observeCall(state.client.calls, state.method, func(scope *core.MapperCallScope) ([]T, core.MapperCallOutcome, error) {
-		values, err := state.execute(bound, args, delivery, scope, cache)
+		values, err := state.execute(bound, args, delivery, scope, cache, argumentPlan)
 		return values, queryCallOutcome(err), err
 	})
 }
@@ -273,8 +274,9 @@ func (q *Query[T]) runCached(ctx context.Context, args []sqlite.SQLValue, delive
 // - delivery：原固定交付方式和同步消费函数。
 // - call：原逻辑观察scope，nil时仍严格执行原Source流程并只在其中诊断观察降级。
 // - cache：可选固定集合缓存，仅原来源接纳后才访问后端，事务中直接执行原SQL。
+// - argumentPlan：可选原规范参数快照，只能与原缓存声明共同使用并在Source内复验来源身份。
 // 返回：完整业务值和原错误；逻辑分类只读取明确阶段，不遍历宿主原因。
-func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue, delivery queryDelivery[T], call *core.MapperCallScope, cache *cachedQueryState[T]) ([]T, error) {
+func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue, delivery queryDelivery[T], call *core.MapperCallScope, cache *cachedQueryState[T], argumentPlan *core.CacheSQLArguments) ([]T, error) {
 	operation := "query"
 	if state.policy.stream {
 		operation = "stream"
@@ -313,14 +315,21 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 		} else if delivery.stream && state.policy.write {
 			// 写返回须先核对完整影响量才能交付，不能把该合同提升为可能先交付再失败的只读游标。
 			cause = ErrInvalid
-		} else if state.dynamic == nil && len(args) != state.binds || state.dynamic != nil && len(args) > state.dynamic.maximum {
+		} else if argumentPlan != nil && cache == nil {
+			// 规范参数身份只由本次原缓存声明裁决，不能把该数据快照作为普通查询的新执行权。
+			cause = ErrInvalid
+		} else if argumentPlan == nil && (state.dynamic == nil && len(args) != state.binds || state.dynamic != nil && len(args) > state.dynamic.maximum) {
 			cause = ErrArgumentCount
 		} else {
 			var statement *sqlite.Statement
 			var field string
 			parameters := args
 			if cache != nil {
-				parameters, field, cause = cache.arguments(args)
+				if argumentPlan == nil {
+					parameters, field, cause = cache.arguments(args)
+				} else {
+					parameters, field, cause = cache.argumentPlan(argumentPlan)
+				}
 			}
 			if cause == nil {
 				if state.dynamic == nil {

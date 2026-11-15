@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受检JSON参数绑定与文本列解码、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读游标消费、单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受检JSON参数绑定与文本列解码、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、同一声明参数快照与JSON值字段缓存、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读游标消费、单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -205,6 +205,7 @@ JSON null绑定为文本`null`，SQL NULL仍须另用SQLValue的Null声明。原
 该函数不扩张CachedQueryConfig.Parameters支持的类型，JSON文本参数使用CacheSQLText。
 其缓存身份为JSON文本字符串的身份，不能与Rust Json<T>的JSON值摘要直接混用；
 普通文本、JSON对象与SQL NULL各自保持明确合同，不自动重解释历史缓存或调用宿主转换。
+需要按JSON值派生字段时，使用下述独立BoundCachedQuery参数快照入口。
 
 `NewJSONDecoder[T](column, core.JSONCacheCodecConfig)`纯内存冻结非负列位置和JSON的正字节、深度及
 节点预算，返回可直接赋给QueryConfig.Decode的同步函数。宿主UnmarshalJSON在原Mapper解码范围内
@@ -293,6 +294,34 @@ codec自身字节限额属于相应编码或解码失败。
 阶段用StageCacheLoad/Encode/Decode/Rewrite/Result/Stale区分，默认错误格式化不展开材料；
 固定有界cache_bypassed WARN与cache_recovered INFO不记录SQL、字段、Namespace、payload或任意错误正文。
 组件不接管缓存后端关闭，不自动删除外部缓存，不提供流缓存或跨进程写入协调。
+
+### 同一规范参数快照与JSON值字段
+
+`NewBoundCachedQuery(ctx, query, CachedQueryConfig[T])`为原静态只读集合提供显式参数快照入口。
+原auto/never来源、cache/codec、业务目录、TTL、错误政策、结果封套及来源代际门禁继续生效；
+Parameters支持原Int64/Float64/Text/Bytes及显式CacheSQLJSON，JSON不允许Nullable。
+动态、mandatory、写返回、专用stream及NewScalarQuery建立的形状拒绝。该类型提供集合Run，不改变原
+NewCachedQuery、首行或标量缓存的参数类型集合。
+
+先调用`bound.PrepareArguments([]any{jsonValue, int64(id)})`，参数顺序按原Parameters填写。
+JSON值须来自Core.NewCacheSQLJSONValue，基础值沿Core规范绑定类型处理；不接受从Text猜测JSON，
+也不执行Valuer、Marshal或其它宿主转换。枚举参数须先按业务映射取稳定Ordinal，不自动识别Go常量。
+完整数量、类型、可空性及累计JSON预算先通过才交付Core.CacheSQLArguments，参数计划只保留不可变
+数据，不占连接、Source借用或后台任务；应用负责限制持续保留的计划数量及总内存。
+
+随后调用`bound.Run(ctx, plan)`。方法从Run开始固定总预算，先通过原Source及事务资格，再验证
+计划来自本入口的原绑定声明；nil、零值或另一查询声明的计划均拒绝，即使类型、正文或摘要相同。
+原计划及原查询的值副本仍保持身份，Run入场复制参数句柄，宿主context重赋公开句柄不能切换本次执行。
+空参数查询也须用PrepareArguments(nil)交付原计划。计划可被并发复用，每次Run仍受原池和来源容量约束。
+
+实际SQL值与字段从同一原Core快照共同取得：JSON绑定为规范Text，默认字段按JSON值摘要派生，
+无需第二次宿主序列化或重新解析SQL文本。这个字段派生与原Rust JSON值合同相同；缓存仍沿本owner
+隔离名及原结果形状/代际封套，不能据字段相同混用其它格式或其它owner的数据。
+HashKeySuffix仍只展开显式引用的位置，JSON对象或数组不能作为标量后缀，未引用参数不会自动加入。
+
+在原同源环境事务内Run仍使用原连接视图并旁路共享缓存；来源、计划或SQL失败不能被缓存错误绕过
+政策恢复为成功，吞掉失败也不能提交先前写入。取消、映射、codec和同步日志继续等待真实退出，
+快照身份验证不授予Source、写入、事务或之后请求的执行权，也不保证来源仍健康。
 
 ### 首行与标量缓存
 

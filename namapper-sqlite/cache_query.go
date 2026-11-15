@@ -62,6 +62,18 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // - shape：包内固定结果形状，用于字段与封套隔离，首行仍保留完整Native容量。
 // 返回：完整不可变声明或固定拒绝，不访问后端、不转授原Source或事务权限。
 func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T], shape cacheQueryShape) (*CachedQuery[T], error) {
+	return prepareCachedQuery(ctx, query, config, shape, false)
+}
+
+// prepareCachedQuery 业务作用：固定原来源、结果形状及参数入口，使受检快照可显式增加JSON类型而不改变原SQLValue入口合同。
+// 参数说明：
+// - ctx：原独立启动预算，不能借环境SQL域构造。
+// - query：原静态只读查询，仍拒绝动态、写返回及mandatory缓存声明。
+// - config：完整原来源缓存、codec、业务域、参数、TTL及错误政策。
+// - shape：原固定集合、首行或标量结果形状。
+// - checkedArguments：仅新快照入口允许显式JSON声明，其余类型与原入口一致。
+// 返回：原不可变缓存声明或固定拒绝，不执行SQL或访问缓存后端，不转授Source权限。
+func prepareCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T], shape cacheQueryShape, checkedArguments bool) (*CachedQuery[T], error) {
 	if ctx == nil || query == nil || query.state == nil || config.Cache == nil || config.Codec == nil || config.Catalog == nil {
 		observePreparation(false)
 		return nil, ErrInvalid
@@ -73,12 +85,12 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 	if shape == cacheScalar {
 		columns = 1
 	}
-	if shape > cacheScalar || state.dynamic != nil || state.requirement == sqlite.TransactionRequired || state.policy.write || state.policy.columns != columns || len(config.Parameters) != state.binds || !strings.HasPrefix(config.Namespace, prefix) || len(config.Namespace) <= len(prefix) || config.CacheErrors != core.MapperCacheErrorsStrict && config.CacheErrors != core.MapperCacheErrorsBypass {
+	if shape > cacheScalar || state.dynamic != nil || state.requirement == sqlite.TransactionRequired || state.policy.write || state.policy.stream || state.policy.columns != columns || len(config.Parameters) != state.binds || !strings.HasPrefix(config.Namespace, prefix) || len(config.Namespace) <= len(prefix) || config.CacheErrors != core.MapperCacheErrorsStrict && config.CacheErrors != core.MapperCacheErrorsBypass {
 		observePreparation(false)
 		return nil, ErrInvalid
 	}
 	for _, parameter := range config.Parameters {
-		if parameter.Kind != core.CacheSQLInt64 && parameter.Kind != core.CacheSQLFloat64 && parameter.Kind != core.CacheSQLText && parameter.Kind != core.CacheSQLBytes {
+		if parameter.Kind != core.CacheSQLInt64 && parameter.Kind != core.CacheSQLFloat64 && parameter.Kind != core.CacheSQLText && parameter.Kind != core.CacheSQLBytes && !(checkedArguments && parameter.Kind == core.CacheSQLJSON) {
 			observePreparation(false)
 			return nil, ErrInvalid
 		}
@@ -178,7 +190,7 @@ func (q *CachedQuery[T]) run(ctx context.Context, args []sqlite.SQLValue, delive
 		return nil, ErrInvalid
 	}
 	state := q.state
-	return state.query.runCached(ctx, args, delivery, state)
+	return state.query.runCached(ctx, args, delivery, state, nil)
 }
 
 // arguments 业务作用：先核对完整SQLite值合同，再从同一基础参数组固定实际绑定与缓存摘要，避免丢弃不属于Kind的材料。
@@ -208,12 +220,27 @@ func (s *cachedQueryState[T]) arguments(args []sqlite.SQLValue) ([]sqlite.SQLVal
 	if err != nil {
 		return nil, "", err
 	}
+	return s.argumentPlan(bound)
+}
+
+// argumentPlan 业务作用：在原声明门禁后从同一规范快照取得SQL值及缓存字段，JSON正文不重新解析或按Text猜测身份。
+// 参数说明：
+// - bound：原bindings.Bind产生的完整参数组，外部等内容声明不能替代。
+// 返回：独立SQLite参数与对应字段；来源、类型或字段失败不交付半组，不执行SQL或访问缓存。
+func (s *cachedQueryState[T]) argumentPlan(bound *core.CacheSQLArguments) ([]sqlite.SQLValue, string, error) {
+	// 同一内容不足以证明同一声明，必须先拒绝外来或缺席的快照，再读取任何实际SQL值。
+	if err := s.bindings.ValidateArguments(bound); err != nil {
+		return nil, "", err
+	}
 	canonical, err := bound.Values()
 	if err != nil {
 		return nil, "", err
 	}
 	parameters := make([]sqlite.SQLValue, len(canonical))
 	for index, value := range canonical {
+		if value == nil {
+			continue
+		}
 		switch typed := value.(type) {
 		case int64:
 			parameters[index] = sqlite.SQLValue{
@@ -235,6 +262,9 @@ func (s *cachedQueryState[T]) arguments(args []sqlite.SQLValue) ([]sqlite.SQLVal
 				Kind: sqlite.Blob,
 				Blob: typed,
 			}
+		default:
+			// 声明不授予SQLite未支持的绑定类型，不能把其它规范产物静默替换为SQL NULL。
+			return nil, "", core.ErrCacheSQLBindingType
 		}
 	}
 	var field string

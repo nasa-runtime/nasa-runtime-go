@@ -4,7 +4,7 @@
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
 RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
-RuntimeProfile.NewRunStartRequest冻结普通Run的共同领取请求数据。
+RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun提供原子持久领取与完整回执。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -665,6 +665,45 @@ VisibilityTimeoutMillis用于协议或合同异常的退避；MaxScanIntervalMil
 本入口只准备数据，不确认marker、登记能力、借用本地执行槽、发送EVAL、ACK消息或授予attempt/token/租约。
 宿主仍须在真实副作用前核对当前来源、Handler容量、持久门禁及执行权，并保留未知结局与真实退出责任。
 
+## 普通并行Run持久领取
+
+`profile.StartParallelRun(ctx, request)`显式执行一次普通PARALLEL任务的持久领取。
+request须来自原私有Keyspace和完整运行参数，串行策略请求在任何I/O前拒绝；本入口不承担串行槽交接。
+先确认基础布局和运行参数，再借用同一来源额度执行单次Lua。ctx须存活且剩余期限最多30秒，额度覆盖真实命令、完整解释及终态日志。
+命令沿用请求的11键和20参数，并增加冻结Worker的独立记录校验；不读取或解码参数正文。
+
+RunStartResult默认格式化、结构日志和JSON保持不透明，Description显式交付Code、Attempt、AttemptToken、RedisNow及LeaseUntil的独立副本。
+STARTED表示新持久attempt，ADOPTED表示同owner仍在窗口内的原attempt；两者保留原服务端时刻，LeaseUntil精确等于RedisNow加冻结LeaseMillis。
+Attempt采用共同正int32范围，token及时刻采用共同正精确整数域；数字不会窄化为本地计时器。
+完整ACK在调用取消后仍保留原事实；发送后收到错误、异常退出或畸形回复返回ErrRunStartUnknown，可能已经发生全部或部分写入。
+
+Run键干净缺席返回NOT_FOUND并确认及删除当前消息。终态或他人持有等STALE情形仅ACK，保留Stream条目、Run和索引。
+同owner采用要求原租约严格晚于Redis TIME，过期返回LEASE_EXPIRED且只ACK，不复活旧token。
+尚未开始的QUEUED Run依次复验两端来源、永久删除fence、任务及命名空间暂停、协议与合同、取消请求。
+来源错误确定终态为FAILED；删除或取消进入对应终态，并在同一脚本完成索引、Completion、保留期和必要的固定延迟重排。
+固定延迟重排仅作用于仍ENABLED、仍FIXED_DELAY且修订与原Run相等的当前定义；旧Run不能覆盖新定义的调度时刻。
+暂停按MaxScanIntervalMillis延后；未来协议或合同不匹配按VisibilityTimeoutMillis延后。
+
+新领取先递增任务fence，只有严格高于历史token时才增加attempt并保存RUNNING、owner和租约，再发布索引、ACK及删除消息。
+fence回退返回FENCING_REGRESSION；该分支可以消耗一次fence计数和更新退避，不能据此开放业务副作用。
+成功领取清除已经解除的推进归因，并将dispatchAttempts归零；并行入口不会占用running中的串行槽。
+所有固定坐标先检查类型，控制字段先检查有界长度及共同整数域，所有可能的新截止先检查时刻加法范围。
+残缺HASH不按Run缺席处理，矛盾的本Run串行槽拒绝；确定终态需要的固定延迟快照须在发布前完整。
+
+记录runId、jobName和workerName须精确匹配请求；同owner采用还复验两端来源、协议、定义修订、合同、schema和codec，且当前fence不得低于历史token。
+这些采用门禁不成立时保留原Run及消息，不延长租约；它们是明确的保护边界，不能把同owner身份单独作为继续执行的依据。
+STORAGE_MISMATCH、CLOCK_MISMATCH、LIMIT及上述身份拒绝均作为已知类别交付；已知不领取返回完整类别及ErrRunStartRejected。
+共享RunStartCode解释领取协议的封闭类别，本并行入口不接受串行或Fanout专属分支回执，额外字段或不可能的类别整体Unknown。
+
+Lua运行时错误不回滚先前写入。失败可能留下RUNNING及fence但尚未发布lease索引，或已经发布索引但尚未ACK。
+本入口不隐式重试，也不保存宿主的未知账本；宿主须保留原身份并核对持久事实，不能把Unknown当成未发送。
+后续显式同owner调用可能得到ADOPTED，它只更新原租约、lease索引及当前消息，不补齐先前部分写入的可见性索引，也不解除先前未知责任。
+
+固定事件域有界记录拒绝及回执恢复，不输出Run、执行器、消息、token或原始错误；正常未命中、STALE和取消意图不产生ERROR。
+这些回执只报告持久领取及控制事实。本入口不登记或证明Handler、借用业务执行槽、启动回调、建立本地保守租约窗口、续租监督或完成回收流程。
+宿主在执行任何业务副作用前仍须核对调用取消、本地容量、完整往返与日志耗时、时钟和GC预算、当前owner/token以及业务幂等和fencing。
+并发重复调用可得到同一个attempt的多个ADOPTED回执，不能把回执数量作为可并行启动Handler的数量。
+
 ## Fanout根记录只读投影
 
 `layout.ReadFanoutRoot(ctx, fanoutID)`按原32位小写hex身份自动选择稳定桶，读取共同的二十三个根控制字段。
@@ -1302,5 +1341,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取请求和Fanout根及分片原子投影；自动心跳、扫描循环、执行或接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取请求、并行Run持久领取和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行监督、自动续租监督、Handler完成提交和跨节点接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

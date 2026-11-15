@@ -1,8 +1,47 @@
-# RedisJob状态与固定键布局
+# RedisJob定义、身份与键布局
 
 导入`nasa/nadis/job`，显式核对RedisJob持久状态、派生稳定运行身份，并为固定来源定位共享索引键。
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
-本包提供纯内存协议值、身份与不可变键布局，不连接Redis，不启动调度器、执行器、续租或Fanout任务。
+本包提供纯内存协议值、不可变非Cron定义、身份与键布局，不连接Redis，不启动调度器、执行器、续租或Fanout任务。
+
+## 不可变非Cron定义
+
+先通过`DefaultDefinitionConfig(name)`取得独立配置，再显式调整并交给原`Keyspace.NewDefinition(config)`。
+默认值是Scheduled、手工调度、SerialQueue、FireOnceNow、120000毫秒timeout、3次attempt、10000毫秒retry、
+contract revision 1、JSON编码、2000毫秒receipt timeout、3次receipt retry、ReassignOnFailure及definition revision 1。
+直接传入零配置不会补齐默认值，非法声明整体拒绝，不交付部分定义。
+
+| 调度声明 | 规范结果 |
+| --- | --- |
+| Scheduled且两个固定间隔均为0 | Manual，间隔0 |
+| 仅FixedRateMillis为正 | FixedRate，保留完整int64毫秒间隔 |
+| 仅FixedDelayMillis为正 | FixedDelay，保留完整int64毫秒间隔 |
+| FanoutOnly且两个间隔均为0 | FanoutOnly，WorkerName固定等于任务名 |
+
+负间隔、同时声明固定频率和固定延迟，或FanoutOnly带固定间隔都拒绝。
+当前不提供Cron定义或时区配置；描述中的Cron为空、Zone为UTC，读取CRON线名不代表具备Cron计算能力。
+TimeoutMillis、RetryDelayMillis、FanoutReceiptTimeoutMillis及两种revision均须为正int64，
+MaxAttempts须为正int32，FanoutReceiptMaxRetries须为非负int32。数值不经过浮点或窄化；
+定义合法不证明这些预算可直接写入调度持久状态，也不表示Handler已受到运行时间约束。
+
+任务名和普通WorkerName使用同一名称规范；普通WorkerName空白时使用任务名。
+FanoutOnly忽略提供的WorkerName，保持任务名就是定向能力身份。
+SchemaID原输入最多4096字节，去除共同ASCII六种外围空白后最多1024字节，空白时使用最终WorkerName。
+SchemaID须为合法UTF8，拒绝控制字符和其它Unicode外围空白，保留内部普通空格，不做Unicode规范化。
+Rust与Java对额外空白及控制字符的接受范围不同；此处只接纳上述有界共同文本。
+Codecs须非空、最多32项，允许重复，按JSON、PROTOBUF、RAW排序去重，未知值拒绝。
+这只是编码合同，不注册序列化器或验证业务Schema。
+
+`Definition.Description()`交付完整规范值及独立Codecs副本；改写输入、Keyspace句柄或描述不改变已形成的定义。
+WorkerKey沿用规范Worker名称的完整摘要。DefinitionDigest是18个字段依次进行四字节大端长度前缀的SHA-256：
+name、workerName、trigger、scheduleType、cron、zone、interval、concurrency、misfire、timeout、
+maxAttempts、retryDelay、contractRevision、schemaId、编码集合、receiptTimeout、receiptMaxRetries、fanoutFailurePolicy。
+数字用完整十进制，摘要中的编码字段带前导逗号；WireCodecs是普通逗号连接的线名，不带前导逗号。
+摘要为完整64字符小写hex；定义revision、qualifier及namespace不进入该语义摘要，来源与revision仍保留在原定义中，
+因此不同来源可以具有相同摘要，不能只凭摘要跨来源替换定义或忽略修订。
+
+构造不写入布局marker、不登记定义或能力、不安装Handler、不检查集群同修订冲突，也不取得调度权。
+定义摘要表达声明内容，不证明记录已经持久化、契约兼容或任何执行责任已经完成。
 
 ## 名称与固定键布局
 
@@ -216,5 +255,5 @@ func main() {
 RUNNING不授予业务写权，终态记录也不证明本地Handler及全部defer已退出。
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
-当前提供索引、记录和频道地址、稳定身份与有序快照摘要，尚不提供任务定义、共享Lua调用、Worker能力登记、调度、执行或接管。
+当前提供不可变非Cron定义、索引、记录和频道地址、稳定身份与有序快照摘要，尚不提供定义登记、共享Lua调用、Worker能力登记、调度、执行或接管。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

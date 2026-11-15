@@ -1,6 +1,6 @@
 # natx-sqlite
 
-为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、同步只读游标流与独立行数据快照、环境事务、原生执行观察、存储压力准入、固定维护、SQLx迁移历史只读快照、同事务整批迁移、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布。业务迁移模式与冻结计划可使用独立的 [namigrate-sqlite](../namigrate-sqlite/README.md) 运行门禁。强类型只读查询与事务内写命令由独立的 [namapper-sqlite](../namapper-sqlite/README.md) 绑定本组件来源。受信迁移批次在同一原生事务内执行脚本并登记SQLx历史，确认提交后才交付应用成功。
+为 SQLite 本地私有文件提供独占文件权威、受检原生连接、有界池、SQL、同步及单槽拥有型只读流与独立行数据快照、环境事务、原生执行观察、存储压力准入、固定维护、SQLx迁移历史只读快照、同事务整批迁移、独立持久备份及恢复到新文件。导入 `nasa/natx-sqlite`，包名 `natxsqlite`。独立数据源将关闭 owner 与业务使用句柄分离，按固定策略复用连接，在存储压力下拒绝新写入并保留读取诊断；回调、执行、结果消费和收尾完成前持续持有实际容量及文件权威。备份和恢复均从真实数据库复制、校验并关闭独立副本，再以不可覆盖方式发布。业务迁移模式与冻结计划可使用独立的 [namigrate-sqlite](../namigrate-sqlite/README.md) 运行门禁。强类型只读查询与事务内写命令由独立的 [namapper-sqlite](../namapper-sqlite/README.md) 绑定本组件来源。受信迁移批次在同一原生事务内执行脚本并登记SQLx历史，确认提交后才交付应用成功。
 
 ## 独立数据源与池
 
@@ -700,7 +700,7 @@ _ = result.Rows
 整次SQL的原OperationTimeout和请求期限始终不续期。消费者收到的context保留SQL身份，在本行期限到达时取消。
 即使回调忽略取消或不访问行，返回时仍复验原截止，不能交付下一行或恢复事务提交资格。
 取消不能强制结束宿主代码；消费者、Decode、日志和defer真实退出之前，原生statement、连接及文件责任继续保留。
-每行退出都会关闭自己的行令牌和context，旧行超期不能影响后面的独立借用；这里仍只提供同步流。
+每行退出都会关闭自己的行令牌和context，旧行超期不能影响后面的独立借用；同步回调与下述独立拥有型流均保留这些约束。
 
 `DataSource.Stream(ctx, statement, consume)` 与受管回调中 `Connection.Stream` 接受已有只读 Statement，
 consume 为必填的 `func(context.Context, StreamRow) error`。来源入口先按原 auto 资格加入同源环境事务
@@ -731,13 +731,55 @@ MaxRows 限制本次累计消费行数，MaxBytes 按普通结果相同的列名
 完整结果 MaterializedBytes 使用相同逻辑计费；它不表示持有完整结果、编码大小或事务提交。
 失败不交付成功统计，但之前可能已交付若干行并产生外部副作用；后续 SQL、预算或消费失败不能撤回
 这些副作用。原同源事务保留失败，吞错也不能提交先前写入；外部副作用的原子性由业务安排。
-流不自动重试，不提供提前成功停止、拥有型异步iterator或共享缓存。
+同步流不自动重试，不提供提前成功停止或共享缓存；独立拥有型消费使用下述控制端。
 
 `StreamObserved(ctx, statement, consume, observer, report)` 在 DataSource 和 Connection 提供同样流程，
 可选原固定观察器与单次报告。NativeDuration、Open 和慢窗口计数覆盖真实 statement 尚未 finalize 的
 逐行消费等待，不能把消费者耗时解释为纯引擎 CPU 时间。完整成功的真实累计行数进入原 Rows 计数，
 失败前已交付的行不充当完整成功结果计数；资格或参数拒绝不造原生尝试。取消、panic、Goexit 或
 Close 等待超时都不能提前释放真实 statement、池容量及文件权威，必须等待回调和原生清理实际退出。
+
+### 单槽拥有型只读流
+
+`NewOwnedStream(source, statement)` 纯内存固定原来源与只读语句，先交付 `*OwnedStream` 控制端，
+不执行SQL、不读取context或取得文件引用。Statement公开句柄后来重赋值不改变声明；写计划、
+只读资格检查计划和已有流计划拒绝。控制端须显式Start或Close，不使用GC、终结器或全局注册。
+
+`Start(ctx)` 只允许调用一次。它先在原来源登记真实调用和文件引用，再核对原请求的SQL域；
+环境事务、普通借用、其它来源或后端的域都拒绝，不通过后台独立连接逃逸，并保留原活跃域失败。
+确认无SQL域后，只为这一独立只读操作创建私有标准context，不向worker转授调用方Value或借用能力。
+原Deadline和Done在首次读取时固定，总期限从Start开始取请求、Source和Statement的更早值，
+覆盖取池、SQL、消费等待和同步收尾。单个取消转发器只等待原Done，不在后台执行宿主context方法；
+本流停止后也须实际等待转发器退出。
+
+Start成功表示已准入并启动单个worker，不保证已取得连接、prepare成功或已有首行。
+worker使用原Source及唯一只读借用执行真实游标，当前行完整通过累计预算后形成RowSnapshot，
+最多保留一个待领取行槽；收到Next收据前不step下一行。Start会主动开始查询，调用方从未Next时
+仍受原逐行StreamIdleTimeout及总期限约束，缓冲不能无限保留连接。
+
+`Next()` 返回 `(*RowSnapshot, bool, error)`。有行为快照、true、nil，完整EOF为nil、false、nil；
+失败为nil、false及原原因。必须串行调用，并发Next返回ErrOwnedStreamBusy且不重排行序。
+Next在领取时再次核对该行的原消费期限、取消及本流停止资格，旧缓冲不能在失效后迟到交付。
+它等待原固定操作预算及真实终态，不另接收会续期的context；需要停止时可由其它goroutine调用
+StopAdmission或Close。已交付快照是独立数据，可在以后读取；部分交付不证明完整查询成功或任何外部副作用已回滚。
+
+`StopAdmission()` 先关闭本流交付并通知私有操作取消，再记录INFO，不关闭Source或停止其它借用。
+`Close(ctx)` 发出同样信号并只以ctx观察本流完成；超时仅结束这次等待，后续可继续Close。
+未开始即Close为nil且以后不能Start；运行中主动停止保留取消原因，完整EOF后Close为nil。
+Next等待及Close完成都覆盖worker、游标finalize、已接纳的控制诊断、取消转发器和本流来源引用的实际归还。
+日志和context的宿主代码不能被强制结束。原池对退役物理连接的关闭仍由Source管理，
+本流Finished不表示整个Source或文件已关闭，最终文件权威仍须由原owner.Close确认。
+
+Snapshot纯内存提供StreamID、原SourceID、Started、Stopped、Finished、Exhausted、Buffered及Delivered。
+Finished只在本流实际收尾后发布，Exhausted还要求完整EOF与最终原来源及预算复验成功。
+Delivered记录已经交付的部分行；Buffered最多1，终态清空。Interrupted另记开始或worker收尾异常，
+不覆盖已经确认的原SQL首错。Start中的宿主panic/Goexit沿原调用栈传播；worker中异常不跨goroutine
+重放panic材料，Next及Close保留ErrOwnedStreamInterrupted，没有原首错时才使用该固定原因。
+原生失败、取消、控制拒绝与终态日志只输出固定类别及进程身份，不输出SQL、值、路径或任意错误正文。
+
+该入口只提供原生显式类型的独立只读流，没有环境事务拥有型流、写返回、缓存、成功提前停止或
+强类型Mapper观察接线。累计行数与复制字节仍沿原Source和Statement共同上限，应用须限制自己
+保留的快照及重复读取副本；单槽不表示业务持有数据总内存受一个行槽约束。
 
 ### 原生只读资格检查
 
@@ -869,7 +911,7 @@ Durations 依次为成功、失败和取消，Panic 归入失败；每个 Statem
 
 仅支持 Linux/macOS 的可信本地文件系统；其它平台明确返回 `ErrFileUnsupported`。不提供 NFS、SMB、多主共享卷、Windows 锁、SQLCipher 或透明加密。所有参与者必须遵循稳定锁协议，同账号绕过协议改写文件或替换锁不在互斥保证内，检查只在受控边界发现身份失效，不能撤回已发生的外部写入。
 
-数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查，`BackupTo` 形成独立持久副本，`RestoreToNew` 恢复到不存在的新文件。静态强类型只读查询及事务内写命令可使用 namapper-sqlite，本组件不安装 Mapper 目录。已准备owner可显式移交给[napp SQLite来源组件](../napp/README.md#sqlite来源生命周期)，由应用运行可选同源迁移并等待真实资源、Native和文件排干。需要由应用Prepare同步打开时，显式使用napp.NewSQLiteSourceFactoryComponent及固定文件选项；本组件不解析应用配置或安装全局来源。当前不提供全局命名注册、自动应用来源装配、拥有型异步流、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
+数据库及 sidecar 必须来自可信应用，权限与 owner 锁不验证恶意数据库内容。`AcquireFile`/`Check` 本身不打开引擎、不检查 SQLite 格式；显式原生连接或 `OpenOwned` 才执行受管准备，显式 `Run` 执行业务 SQL，`Transaction` 组织受管事务，`Inspect` 才执行上述固定完整性检查，`BackupTo` 形成独立持久副本，`RestoreToNew` 恢复到不存在的新文件。静态强类型只读查询及事务内写命令可使用 namapper-sqlite，本组件不安装 Mapper 目录。已准备owner可显式移交给[napp SQLite来源组件](../napp/README.md#sqlite来源生命周期)，由应用运行可选同源迁移并等待真实资源、Native和文件排干。需要由应用Prepare同步打开时，显式使用napp.NewSQLiteSourceFactoryComponent及固定文件选项；本组件不解析应用配置或安装全局来源。当前不提供全局命名注册、自动应用来源装配、环境事务中的拥有型流、缓存集成或跨库原子事务；宿主仍须限制总容量并处理实际磁盘故障与长期WAL增长。
 
 日志借用 `nalog.For("natx-sqlite")`：取得、停止、释放及等待完成 INFO；竞争、容量和等待期限有限 WARN；非法材料、身份失效或关闭未确认有限 ERROR；普通观察取消 DEBUG。关闭期间的等待失败走 `nalog.Diagnostic` 独立 stderr，避免把等待诊断再次投递到尚未退出的 owner 普通输出路径。固定来源保留抑制及恢复事件，不记录路径、OS 错误正文或文件内容。保护先于日志，日志在控制锁外；等待结束不表示文件已释放，宿主仍须检查实际结果，底层日志 IO 本身不承诺硬实时中断。
 

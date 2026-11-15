@@ -1,0 +1,368 @@
+package natxsqlite
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"nasa/nalog"
+)
+
+var ErrOwnedStream = errors.New("natx-sqlite: invalid owned stream")
+var ErrOwnedStreamStarted = errors.New("natx-sqlite: owned stream already claimed")
+var ErrOwnedStreamClosed = errors.New("natx-sqlite: owned stream closed before start")
+var ErrOwnedStreamBusy = errors.New("natx-sqlite: owned stream already reading")
+var ErrOwnedStreamInterrupted = errors.New("natx-sqlite: owned stream worker interrupted")
+var ownedStreamSequence atomic.Uint64
+
+// OwnedStream是预先持有的单次只读流控制端，须显式Start及Close；不通过GC归还真实执行责任。
+type OwnedStream struct {
+	state *ownedStreamState
+}
+
+type OwnedStreamSnapshot struct {
+	StreamID    uint64
+	SourceID    uint64
+	Started     bool
+	Stopped     bool
+	Finished    bool
+	Exhausted   bool
+	Interrupted bool
+	Buffered    int
+	Delivered   uint64
+}
+
+type ownedStreamState struct {
+	mu          sync.Mutex
+	id          uint64
+	source      *dataSourceState
+	statement   *statementState
+	packets     chan ownedStreamPacket
+	done        chan struct{}
+	changed     chan struct{}
+	claimed     bool
+	started     bool
+	launched    bool
+	stopped     bool
+	sealed      bool
+	finished    bool
+	interrupted bool
+	reading     bool
+	auxiliary   int
+	delivered   uint64
+	err         error
+	cancel      context.CancelFunc
+	watchDone   chan struct{}
+	nextFault   nalog.EventGate
+	waitFault   nalog.EventGate
+}
+
+type ownedStreamPacket struct {
+	row      *RowSnapshot
+	ctx      context.Context
+	deadline time.Time
+	ack      chan error
+}
+
+// NewOwnedStream 业务作用：纯内存冻结原来源与完整只读语句，并提前交付可停止、等待的控制端。
+// 参数说明：
+// - source：原已准备来源句柄，不按同名实例重绑或接管owner。
+// - statement：原不可变只读业务语句，拒绝写声明、资格检查与已有流计划。
+// 返回：尚未开始且只有一个行槽的独立控制端，不执行SQL或调用宿主；须显式Start或Close，不安装全局注册或终结器。
+func NewOwnedStream(source *DataSource, statement *Statement) (*OwnedStream, error) {
+	if source == nil || source.state == nil || statement == nil || statement.state == nil || statement.state.options.Write || statement.state.readonlyCheck || statement.state.stream != nil {
+		return nil, ErrOwnedStream
+	}
+	var id uint64
+	for {
+		previous := ownedStreamSequence.Load()
+		if previous == ^uint64(0) {
+			return nil, ErrOwnedStream
+		}
+		if ownedStreamSequence.CompareAndSwap(previous, previous+1) {
+			id = previous + 1
+			break
+		}
+	}
+	return &OwnedStream{state: &ownedStreamState{
+		id:        id,
+		source:    source.state,
+		statement: statement.state,
+		packets:   make(chan ownedStreamPacket, 1),
+		done:      make(chan struct{}),
+		changed:   make(chan struct{}),
+	}}, nil
+}
+
+// Start 业务作用：在原来源责任内核对独立SQL资格并固定总期限，随后由单个worker持有真实只读游标。
+// 参数说明：
+// - ctx：原请求取消与预算；环境事务、普通借用及其它SQL域均拒绝，不能通过后台执行逃逸原域。
+// 返回：准入及启动成功才nil，不保证SQL已prepare或首行可用；单次声明不重放。开始阶段宿主异常沿原栈传播，控制端Close仍等待其实际退出。
+func (s *OwnedStream) Start(ctx context.Context) (err error) {
+	if s == nil || s.state == nil || ctx == nil {
+		return ErrOwnedStream
+	}
+	state := s.state
+	started := time.Now()
+	state.mu.Lock()
+	if state.claimed {
+		state.mu.Unlock()
+		return ErrOwnedStreamStarted
+	}
+	state.claimed, state.started = true, true
+	state.mu.Unlock()
+	var reference *fileReference
+	var bound context.Context
+	parent := &ownedStreamStartContext{Context: ctx}
+	transferred, returned := false, false
+	defer func() {
+		if !transferred {
+			state.finish(bound, reference, err, !returned, false)
+		}
+	}()
+	reference, err = state.source.beginCall()
+	if err != nil {
+		returned = true
+		return err
+	}
+	// 开始资格必须先拒绝原SQL域，随后创建的worker不能成为事务或借用的逃逸通道。
+	if _, err = (&DataSource{state: state.source}).CheckTransactionScope(parent, TransactionForbidden); err != nil {
+		returned = true
+		return err
+	}
+	deadline := started.Add(min(state.source.options.OperationTimeout, state.statement.options.Timeout))
+	if limit, ok := parent.Deadline(); ok {
+		deadline = minTime(deadline, limit)
+	}
+	var cancel context.CancelFunc
+	parentDone := parent.Done()
+	// 原Start已在来源责任内确认不存在SQL域；私有标准context只授权这一独立只读任务，不转授调用方Value或借用能力。
+	bound, cancel = context.WithDeadline(context.Background(), deadline)
+	watchDone := make(chan struct{})
+	state.mu.Lock()
+	state.cancel = cancel
+	state.watchDone = watchDone
+	stopped := state.stopped
+	state.mu.Unlock()
+	if stopped {
+		cancel()
+	}
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-parentDone:
+			cancel()
+		case <-bound.Done():
+		}
+	}()
+	budget := dataSourceBudget{
+		ctx:      bound,
+		done:     bound.Done(),
+		deadline: deadline,
+		source:   state.source,
+	}
+	if err = normalizedDataSourceContext(parent); err == nil {
+		err = sourceBorrowDelivery(state.source, budget)
+	}
+	if err != nil {
+		returned = true
+		return err
+	}
+	fileLogger.Info("SQLite owned stream admitted", "operation", "owned_stream_started", "source_id", state.source.identity.OwnerID, "stream_id", state.id)
+	// 启动诊断仍消耗初次预算，不能在迟到后把来源责任转交给新的执行时间。
+	if err = normalizedDataSourceContext(parent); err == nil {
+		err = sourceBorrowDelivery(state.source, budget)
+	}
+	if err != nil {
+		returned = true
+		return err
+	}
+	state.mu.Lock()
+	state.launched = true
+	state.mu.Unlock()
+	transferred, returned = true, true
+	go state.run(bound, reference)
+	return nil
+}
+
+// Next 业务作用：串行取得一个仍具原行交付资格的独立数据快照，缓冲不能延长消费或操作期限。
+// 参数说明: 无。
+// 返回：有行为快照、true、nil；完整EOF为nil、false、nil；失败保留原原因。等待原操作固定预算及真实worker终态，可由StopAdmission撤销，不提供并发消费。
+func (s *OwnedStream) Next() (*RowSnapshot, bool, error) {
+	if s == nil || s.state == nil {
+		return nil, false, ErrOwnedStream
+	}
+	state := s.state
+	state.mu.Lock()
+	if state.finished || state.sealed {
+		state.mu.Unlock()
+		return state.terminal()
+	}
+	if !state.launched {
+		state.mu.Unlock()
+		return nil, false, ErrOwnedStream
+	}
+	if state.reading {
+		if state.auxiliary >= MaxDataSourceCalls {
+			state.mu.Unlock()
+			return nil, false, ErrOwnedStreamBusy
+		}
+		state.auxiliary++
+		state.mu.Unlock()
+		defer state.endAuxiliary()
+		if event := state.nextFault.Failure(); event.Emit {
+			fileLogger.Warn("SQLite owned stream concurrent read rejected", "operation", "owned_stream_next_busy", "source_id", state.source.identity.OwnerID, "stream_id", state.id, "suppressed", event.Suppressed)
+		}
+		return nil, false, ErrOwnedStreamBusy
+	}
+	state.reading = true
+	state.auxiliary++
+	state.mu.Unlock()
+	defer func() {
+		state.mu.Lock()
+		state.reading = false
+		state.mu.Unlock()
+	}()
+	func() {
+		defer state.endAuxiliary()
+		if event := state.nextFault.Recovery(); event.Emit {
+			fileLogger.Info("SQLite owned stream serial read resumed", "operation", "owned_stream_next_recovered", "source_id", state.source.identity.OwnerID, "stream_id", state.id, "suppressed", event.Suppressed)
+		}
+	}()
+	select {
+	case packet := <-state.packets:
+		state.mu.Lock()
+		cause := packet.ctx.Err()
+		if !time.Now().Before(packet.deadline) {
+			cause = context.DeadlineExceeded
+		}
+		if cause == nil && (state.stopped || state.sealed) {
+			cause = context.Canceled
+		}
+		if cause == nil {
+			state.delivered++
+		}
+		state.mu.Unlock()
+		// 消费收据只属于这一行；过期候选先拒绝，再等待原生真实收尾交付原首错。
+		packet.ack <- cause
+		if cause != nil {
+			return state.terminal()
+		}
+		return packet.row, true, nil
+	case <-state.done:
+		return state.terminal()
+	}
+}
+
+// StopAdmission 业务作用：先撤销本流后续交付并通知原操作取消，不影响原来源其它借用。
+// 参数说明: 无。
+// 返回：只发出本流停止信号；worker、原生及日志仍须实际退出，不能据此认定资源已经归还。
+func (s *OwnedStream) StopAdmission() {
+	if s == nil || s.state == nil {
+		return
+	}
+	state := s.state
+	state.mu.Lock()
+	if state.stopped || state.sealed {
+		state.mu.Unlock()
+		return
+	}
+	state.stopped = true
+	state.auxiliary++
+	finish := !state.claimed
+	state.claimed = true
+	cancel := state.cancel
+	state.mu.Unlock()
+	returned := false
+	defer func() {
+		state.endAuxiliary()
+		if finish {
+			state.finish(nil, nil, nil, !returned, false)
+		}
+	}()
+	if cancel != nil {
+		cancel()
+	}
+	fileLogger.Info("SQLite owned stream admission closed", "operation", "owned_stream_stopped", "source_id", state.source.identity.OwnerID, "stream_id", state.id)
+	returned = true
+}
+
+// Close 业务作用：停止本流并观察开始阶段、worker、原生及终态日志的真实完成，不关闭原Source。
+// 参数说明：
+// - ctx：仅本次等待预算，等待超时不清除正在进行的责任，后续可继续Close。
+// 返回：真实完成后保留原操作原因，未开始关闭为nil；取消或期限不足只结束本次等待，不制造已退出事实。
+func (s *OwnedStream) Close(ctx context.Context) error {
+	if s == nil || s.state == nil || ctx == nil {
+		return ErrOwnedStream
+	}
+	state := s.state
+	(&OwnedStream{state: state}).StopAdmission()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-state.done:
+		state.mu.Lock()
+		cause := state.err
+		state.mu.Unlock()
+		if event := state.waitFault.Recovery(); event.Emit {
+			fileLogger.Info("SQLite owned stream close observation completed", "operation", "owned_stream_close_recovered", "source_id", state.source.identity.OwnerID, "stream_id", state.id, "suppressed", event.Suppressed)
+		}
+		return cause
+	case <-ctx.Done():
+		if event := state.waitFault.Failure(); event.Emit {
+			fileLogger.Warn("SQLite owned stream close observation incomplete", "operation", "owned_stream_close_wait", "source_id", state.source.identity.OwnerID, "stream_id", state.id, "suppressed", event.Suppressed)
+		}
+		if cause := ctx.Err(); cause != nil {
+			return cause
+		}
+		return context.Canceled
+	}
+}
+
+// Snapshot 业务作用：读取同一原控制端的历史及单槽交付事实，不取得数据库执行或关闭权威。
+// 参数说明: 无。
+// 返回：纯内存自洽值；Finished仅表示本流实际收尾，Exhausted须完整EOF，无效句柄拒绝。
+func (s *OwnedStream) Snapshot() (OwnedStreamSnapshot, error) {
+	if s == nil || s.state == nil {
+		return OwnedStreamSnapshot{}, ErrOwnedStream
+	}
+	state := s.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return OwnedStreamSnapshot{
+		StreamID:    state.id,
+		SourceID:    state.source.identity.OwnerID,
+		Started:     state.started,
+		Stopped:     state.stopped,
+		Finished:    state.finished,
+		Exhausted:   state.finished && state.started && state.err == nil,
+		Interrupted: state.interrupted,
+		Buffered:    len(state.packets),
+		Delivered:   state.delivered,
+	}, nil
+}
+
+// String 业务作用：默认拥有型流展示不展开SQL、来源或缓冲数据。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (s OwnedStream) String() string {
+	return "natxsqlite.OwnedStream"
+}
+
+// GoString 业务作用：详细拥有型流展示保持执行材料封闭。
+// 参数说明: 无。
+// 返回：固定摘要。
+func (s OwnedStream) GoString() string {
+	return s.String()
+}
+
+// LogValue 业务作用：结构日志不会隐式读取流状态或业务行。
+// 参数说明: 无。
+// 返回：固定摘要值。
+func (s OwnedStream) LogValue() slog.Value {
+	return slog.StringValue(s.String())
+}

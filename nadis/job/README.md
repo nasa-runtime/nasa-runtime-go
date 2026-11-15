@@ -5,6 +5,7 @@
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
 RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
 RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun与StartSerialRun分别提供并行及串行原子持久领取与完整回执。
+RuntimeProfile.NewRunRenewRequest冻结普通Run单次续租数据，构造请求本身不更新租约。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -733,6 +734,20 @@ Lua运行时异常不回滚先前写入，可能留下无串行槽的RUNNING、�
 固定事件域独立记录串行操作，正常未命中和STALE不产生ERROR；BLOCKED为等待拒绝，SKIPPED为确定终态。
 持久串行槽及领取回执不替代本地Handler容量、单调租约安全窗口、业务幂等和fencing；本入口不执行Handler、续租、完成或接管。
 
+## 普通Run续租请求
+
+`profile.NewRunRenewRequest(declaration, runID, attemptToken)`冻结普通任务单次续租的共同命令数据。
+声明须来自原私有Keyspace及完整运行参数；相同公开描述或相同持久指纹不能代替来源归属，Fanout角色拒绝。
+runID须为32位小写hex，attemptToken须为共同正精确整数，最大为9007199254740991；它不按本地计时器或int32窄化。
+
+RunRenewRequest默认格式化、结构日志与JSON保持不透明；Description显式交付来源、任务、执行器、Run与token的独立值副本。
+Keys按共同续租顺序为Run HASH、leases ZSET、waiting ZSET；Arguments依次为runID、executorID、attemptToken与冻结LeaseMillis，全部使用规范文本。
+三个键保留相同分片前缀，数组按值复制，宿主修改描述副本或重新赋值原句柄不会改变请求。
+waiting坐标保留共同协议位置，本请求只允许普通任务，不能据此延长Fanout创建intent。
+
+构造过程不访问Redis、不确认布局、不证明Run存在或owner/token仍有效，不读取取消信号，不执行续租。
+宿主不能从请求构造成功推断可以开始或继续Handler；本地保守租约窗口、未知响应账本及续租监督仍需独立维护。
+
 ## Fanout根记录只读投影
 
 `layout.ReadFanoutRoot(ctx, fanoutID)`按原32位小写hex身份自动选择稳定桶，读取共同的二十三个根控制字段。
@@ -1370,5 +1385,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取请求、并行及串行Run持久领取和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行监督、自动续租监督、Handler完成提交和跨节点接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取与续租请求、并行及串行Run持久领取和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行监督、自动续租监督、Handler完成提交和跨节点接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

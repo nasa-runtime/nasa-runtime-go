@@ -50,6 +50,7 @@ type DefinitionRecord struct {
 
 type definitionRecordState struct {
 	description DefinitionRecordDescription
+	origin      *keyspaceState
 }
 
 // ReadDefinition 业务作用：从原来源取得定义核心与索引的同一事务快照，使不存在、部分记录和已有调度事实保持可区分。
@@ -256,6 +257,7 @@ func (s *layoutState) definitionRecord(
 	}
 	return &DefinitionRecord{
 		state: &definitionRecordState{
+			origin: s.keyspace,
 			description: DefinitionRecordDescription{
 				Qualifier:     s.source.qualifier,
 				Namespace:     s.keyspace.config.Namespace,

@@ -148,8 +148,30 @@ Redis脚本的运行时错误不回滚已执行命令，可能只写入了枚举
 来源容量保留到登记命令、解析和终态日志真实退出，取消或等待超时不释放仍在进行的调用。
 nalog记录实际登记与回执恢复，恢复事件只表示本次回执重新可解释，不撤销历史Unknown或证明索引完整；
 STALE、DELETED为有界WARN，CONFLICT、来源拒绝及Unknown为有界ERROR，
-默认日志不含任务名、定义、Schema、键或底层错误正文。当前只有定义登记，
-尚无暂停、恢复、删除或同修订冲突处置入口，也不登记Worker、消费任务、获得租约或开放本地执行路由。
+默认日志不含任务名、定义、Schema、键或底层错误正文。恢复、删除或同修订冲突处置入口尚未提供，
+也不登记Worker、消费任务、获得租约或开放本地执行路由。
+
+## 期望版本暂停
+
+宿主确认管理请求权限后，读取原`Layout.ReadDefinition`快照，再显式调用`Layout.Pause(ctx, expected)`。
+快照只是CAS期望条件；Layout和来源接线仍由宿主提供，读取结果不是角色、租约或管理授权。
+只接纳本Layout的原私有快照身份，不用可改写的Description或同字段的另一布局记录替代。
+DISABLED、ENABLED和PAUSED可以进入或保持PAUSED，CONFLICT、DELETED和未知状态拒绝普通暂停，
+避免将原保护态改成随后可普通恢复的状态。
+
+先确认原共同布局，再在一个EVAL内复验当前source、期望修订、完整摘要与允许状态，随后执行原job_pause.lua主体。
+Go增加上述原子前置门禁，原暂停脚本资源保持原字节；整个EVAL包含Go门禁，不能将其描述为与其它实现完全相同的调用字节。
+并发出现新修订或不同摘要时，旧快照只得到DEFINITION_MISMATCH，不改写新定义或调度成员。
+暂停只将定义置为PAUSED并移出schedule，保留内容、修订、原逻辑时刻及已取得执行权的Run和租约证据，
+不强制取消或结束Handler，也不声称外部副作用已经停止。
+
+DefinitionControlCode使用精确WireName、ParseDefinitionControlCode、Text和JSON名称编解码：
+OK成功且error为nil；NOT_FOUND、SOURCE_MISMATCH、DEFINITION_MISMATCH、STATE_MISMATCH返回完整类别和ErrDefinitionControlRejected。
+未知代码、畸形回复、命令或异常失败返回零code及ErrDefinitionControlUnknown。
+Lua错误可能已写入PAUSED而尚未完成移除索引，响应丢失也不能说明尚未暂停；
+应保留未知事实，排除故障后按相同原快照明确复验。相同版本已处于PAUSED时可以幂等再次暂停。
+来源容量持续覆盖命令、解释和终态日志的真实退出，取消不替代完成；日志记录期望修订，
+只表示该次动作回执，不证明其后更高修订仍为暂停状态。正常未命中不升级为ERROR。
 
 ## 定义读取快照
 
@@ -174,7 +196,8 @@ JobListed与Scheduled分别是该事务中的实际成员事实，Scheduled为fa
 NextFireAt和ScheduleScore分别保留，不静默对齐；读取不替持久控制协议解释它们差异的原因，
 也不把观察值包装成可执行、已恢复或索引一致的授权标记。快照随后可能过期，
 不能据此绕过共享脚本的来源、修订、状态、score或租约复验。
-记录不保留客户端，不是可传给Register的Definition；默认格式化与结构日志只有固定类型摘要。
+记录不保留客户端，不是可传给Register的Definition；其私有布局元数据可作为显式管理的CAS期望，
+不提供管理或执行授权。默认格式化与结构日志只有固定类型摘要。
 读取拒绝与恢复通过nalog固定来源限频，正常未命中和普通成功不产生逐次故障日志。
 
 ## UTC数字Cron
@@ -438,5 +461,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
 当前提供来源绑定、共同基础布局确认、含UTC数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
-执行共同布局确认、定义登记及定义核心快照读取，Worker能力登记、调度、执行或接管尚未提供。
+执行共同布局确认、定义登记、期望版本暂停及定义核心快照读取，Worker能力登记、调度、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

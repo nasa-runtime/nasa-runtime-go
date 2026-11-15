@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读游标消费、单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读游标消费、单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -193,6 +193,33 @@ Row 仅在本次 Decode 返回之前有效。Columns 交付独立列名切片，
 Options 必须为完整合法的 StatementOptions，建议从 DefaultStatementOptions 开始设置。普通 NewQuery/NewScalarQuery 的 Write 必须为 false，实际只读性还由原生 authorizer 和 statement readonly 检查；写命令与显式 RETURNING 构造器必须声明 Write=true，写返回还要求 mandatory 和双影响量门禁。
 
 Timeout 从每次方法调用开始固定，取请求、来源和方法期限的更早值，覆盖取池、SQL、映射及同步收尾，不按行续期。MaxRows、MaxBytes 等原生限制针对完整 SQL 结果；任意业务类型 T、Decode 闭包及其自行分配的对象内存由应用负责，这些原生预算不构成业务对象大小上限。Decode 必须同步完成并响应 context，组件不会启动后台解码任务制造已退出的假象。
+
+## 稳定枚举绑定与解码
+
+整数业务枚举可通过[Core稳定枚举映射](../namapper-core/README.md#稳定枚举序号)声明与数据库共同保存的
+有符号32位Ordinal。Go常量数值与Ordinal分别表达业务状态和持久编码，不能互相代替。
+`EnumSQLValue(mapping, value)`只把已声明的业务值转换为明确的SQLite Integer参数；未知值或无效
+映射拒绝，函数不执行SQL或调用业务转换方法。
+
+`NewEnumDecoder(mapping, column)`返回可直接赋给QueryConfig.Decode的同步函数，冻结原映射及
+非负列位置。公开映射重赋不改变已有解码器；实际列存在性由Row.Value核对，封闭、越界和行首错
+保留原原因。成功必须为Integer存储类型、完整落在有符号32位范围且属于已声明序号，随后才还原T。
+NULL、Real、Text、BLOB、超范围整数和未知序号均拒绝，不按字符串、浮点或截断后的值猜测状态。
+
+```go
+decode, err := mapper.NewEnumDecoder(states, 0)
+if err != nil {
+    return err
+}
+binding, err := mapper.EnumSQLValue(states, OrderState(73))
+if err != nil {
+    return err
+}
+```
+
+解码器沿原Source、Row和方法预算运行，可用于缓冲查询、同步消费及静态拥有型流；实际读取失败
+仍是映射失败，原事务即使吞错也不能提交先前写入。数据库使用同一个映射不自动改变JSON编码，
+枚举缓存也须显式采用相同Ordinal；普通JSON codec按Go值编码，不会自动查找枚举映射。
 
 ## 集合缓存与来源隔离
 

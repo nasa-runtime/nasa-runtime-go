@@ -50,6 +50,8 @@ type ownedQueryJob struct {
 type ownedQueryState[T any] struct {
 	mu           sync.Mutex
 	query        *queryState[T]
+	joinOnly     bool
+	work         *sqlite.TransactionWork
 	native       *sqlite.OwnedStream
 	nativeDone   <-chan struct{}
 	ready        chan struct{}
@@ -80,11 +82,28 @@ type ownedQueryState[T any] struct {
 // - args：原静态结构绑定顺序的显式SQLite值，BLOB与文本由原语句构造冻结。
 // 返回：未执行的强类型拥有型流；mandatory、动态或写形态拒绝，auto也只允许独立Start，不在环境事务中异步继续。
 func (q *StreamQuery[T]) PrepareOwned(args []sqlite.SQLValue) (*OwnedStream[T], error) {
+	return q.prepareOwned(args, false)
+}
+
+// PrepareJoinedOwned 业务作用：纯内存声明仅加入原环境事务的强类型流，保留原提交等待到映射及Core观察真实退出。
+// 参数说明：
+// - args：原静态绑定顺序的显式SQLite值，文本及BLOB由原语句构造冻结。
+// 返回：未开始的单次控制端；接受auto或mandatory，拒绝never、动态、非stream或写形态。Start必须已有同源事务，不创建BEGIN或独立取池，父正文须等待完整EOF及真实完成。
+func (q *StreamQuery[T]) PrepareJoinedOwned(args []sqlite.SQLValue) (*OwnedStream[T], error) {
+	return q.prepareOwned(args, true)
+}
+
+// prepareOwned 业务作用：冻结单次流的独立或加入合同及原观察回调，不按Start时的环境隐式改变传播方式。
+// 参数说明：
+// - args：原静态结构绑定顺序的显式值。
+// - joinOnly：true要求已有原事务，false要求独立执行。
+// 返回：未执行控制端；传播声明不符或参数不完整时拒绝，不登记来源、逻辑或原生尝试。
+func (q *StreamQuery[T]) prepareOwned(args []sqlite.SQLValue, joinOnly bool) (*OwnedStream[T], error) {
 	if q == nil || q.state == nil {
 		return nil, ErrInvalid
 	}
 	query := q.state
-	if !query.policy.stream || query.policy.write || query.dynamic != nil || query.requirement == sqlite.TransactionRequired {
+	if !query.policy.stream || query.policy.write || query.dynamic != nil || !joinOnly && query.requirement == sqlite.TransactionRequired || joinOnly && query.requirement == sqlite.TransactionForbidden {
 		return nil, ErrInvalid
 	}
 	if len(args) != query.binds {
@@ -96,6 +115,7 @@ func (q *StreamQuery[T]) PrepareOwned(args []sqlite.SQLValue) (*OwnedStream[T], 
 	}
 	state := &ownedQueryState[T]{
 		query:     query,
+		joinOnly:  joinOnly,
 		ready:     make(chan struct{}),
 		startup:   make(chan ownedQueryStart, 1),
 		entered:   make(chan context.Context, 1),
@@ -105,11 +125,16 @@ func (q *StreamQuery[T]) PrepareOwned(args []sqlite.SQLValue) (*OwnedStream[T], 
 		done:      make(chan struct{}),
 		stage:     StageSource,
 	}
-	state.native, err = sqlite.NewOwnedStreamWithConfig(&query.client.source, statement, sqlite.OwnedStreamConfig{
+	config := sqlite.OwnedStreamConfig{
 		Observer:          &query.native,
 		OnEntered:         state.onEntered,
 		OnNativeCompleted: state.onNativeCompleted,
-	})
+	}
+	if joinOnly {
+		state.native, err = sqlite.NewJoinedOwnedStreamWithConfig(&query.client.source, statement, config)
+	} else {
+		state.native, err = sqlite.NewOwnedStreamWithConfig(&query.client.source, statement, config)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +147,7 @@ func (q *StreamQuery[T]) PrepareOwned(args []sqlite.SQLValue) (*OwnedStream[T], 
 
 // Start 业务作用：开始原方法唯一逻辑调用，并在调用方原栈进入Native的来源资格及首次预算门禁。
 // 参数说明：
-// - ctx：原请求及SQL域，所有SQL域均拒绝；方法预算从本次Start开始，不按Next续期。
+// - ctx：原请求及SQL域；独立声明拒绝所有SQL域，加入声明仅原同源事务。方法预算从本次Start开始，不按Next续期。
 // 返回：原生准入成功才nil，不保证首行或完整SQL成功；开始阶段panic及Goexit原样传播，后台仍完成实际观察与排干。
 func (s *OwnedStream[T]) Start(ctx context.Context) error {
 	if s == nil || s.state == nil || ctx == nil {
@@ -161,10 +186,23 @@ func (s *OwnedStream[T]) Start(ctx context.Context) error {
 				panicValue = recover()
 			}
 		}()
-		receipt.cause = state.native.Start(&queryContext{
+		bound := &queryContext{
 			Context: ctx,
 			maximum: started.Add(state.query.options.Timeout),
-		})
+		}
+		if state.joinOnly {
+			work, cause := (&state.query.client.source).RetainTransactionWork(bound)
+			receipt.cause = cause
+			if cause == nil {
+				state.mu.Lock()
+				state.work = work
+				state.mu.Unlock()
+				// 只有原已登记责任能启动本流，不能在宿主预算之后重新读取可变SQL身份。
+				receipt.cause = state.native.StartWithTransactionWork(work)
+			}
+		} else {
+			receipt.cause = state.native.Start(bound)
+		}
 		returned = true
 	}()
 	if !returned {
@@ -275,7 +313,7 @@ func (s *OwnedStream[T]) Close(ctx context.Context) error {
 	}
 }
 
-// Done 业务作用：提供包含原生、任务收据及Core观察结束的只读完成通知，不主动停止或轮询。
+// Done 业务作用：提供包含原生、任务收据、Core观察及本流事务责任结束的只读完成通知，不主动停止或轮询。
 // 参数说明: 无。
 // 返回：原通知及合法性；关闭不证明成功EOF，原原因由Next或Close读取。
 func (s *OwnedStream[T]) Done() (<-chan struct{}, error) {

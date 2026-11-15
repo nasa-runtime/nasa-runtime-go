@@ -308,7 +308,8 @@ TransactionTimeout默认30秒，只接受1毫秒至1小时的整毫秒；它独�
 
 成功取得后，持有者必须在全部工作、子任务及defer真实退出后调用 `Finish(cause)`。
 cause非nil时只保存原失败引用，先保留原事务rollback-only再诊断，不遍历Error、Is或Unwrap；
-该显式失败优先于随后取消。cause为nil时仍复验原来源、事务及首次预算，终态日志后再次复验，
+该显式失败优先于随后取消。直接的context.Canceled和context.DeadlineExceeded保留标准取消类别；
+任意宿主封套不展开或猜测为取消。cause为nil时仍复验原来源、事务及首次预算，终态日志后再次复验，
 迟到成功不能取得提交资格。Finish的同步日志、取消监督及原来源引用结束后才归还原事务凭证。
 重复Finish读取已封闭的同一结果，不追加后来原因或影响新事务；并发收尾返回ErrTransactionWorkBusy。
 收尾日志panic或Goexit保持调用方原栈，原事务先保护，所有已登记责任仍在真实defer退出后归还。

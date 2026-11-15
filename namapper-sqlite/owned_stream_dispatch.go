@@ -12,16 +12,17 @@ type ownedQueryPanicMarker struct{}
 
 // dispatch 业务作用：以单个分发器把完整Native生命周期包进原逻辑观察，不能在原生退出前封闭计数。
 // 参数说明: 无。
-// 返回：终态及Core观察实际结束后发布done，不跨线程重放业务panic值，不创建逐行worker。
+// 返回：终态、Core观察及原事务派生责任实际结束后发布done，不跨线程重放业务panic值，不创建逐行worker。
 func (s *ownedQueryState[T]) dispatch() {
 	returned := false
+	finalized := false
 	var failure error
 	defer func() {
 		_ = recover()
 	}()
 	defer func() {
 		defer func() {
-			if !returned && failure == nil {
+			if (!returned || !finalized) && failure == nil {
 				s.mu.Lock()
 				if s.bodyCause == nil {
 					s.bodyCause, s.stage = ErrOwnedStreamInterrupted, StageInterrupted
@@ -31,11 +32,46 @@ func (s *ownedQueryState[T]) dispatch() {
 			}
 			s.mu.Lock()
 			s.failure, s.finished = failure, true
-			s.request, s.call = nil, nil
+			s.request, s.call, s.work = nil, nil, nil
 			close(s.done)
 			s.mu.Unlock()
 		}()
 		s.awaitNative()
+		s.mu.Lock()
+		work := s.work
+		s.mu.Unlock()
+		if work != nil {
+			cause := failure
+			if !returned && cause == nil {
+				cause = s.finalError()
+				if cause == nil {
+					cause = &QueryError{
+						Stage: StageInterrupted,
+						cause: ErrOwnedStreamInterrupted,
+					}
+				}
+			}
+			// 原生结束不代替Core观察及其defer，外层责任须在全部观察退出后才归还原提交等待。
+			workCause := cause
+			if queryCallOutcome(cause) == core.MapperCallCancelled {
+				// 只有本包受检阶段的框架取消才向外层传递标准类别，显式解码错误不能被随后取消降级。
+				workCause = context.Canceled
+				if query, known := cause.(*QueryError); known && query.Stage == StageDeadline {
+					workCause = context.DeadlineExceeded
+				}
+			}
+			late := work.Finish(workCause)
+			if failure == nil {
+				failure = cause
+				if failure == nil && late != nil {
+					failure = &QueryError{
+						Stage: StageSource,
+						cause: late,
+					}
+				}
+			}
+		}
+		finalized = true
 	}()
 	_, failure = observeCall(s.query.client.calls, s.query.method, func(call *core.MapperCallScope) (struct{}, core.MapperCallOutcome, error) {
 		s.mu.Lock()

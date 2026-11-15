@@ -150,7 +150,7 @@ func (s *ownedQueryState[T]) deliveryCause(ctx context.Context) error {
 
 // onEntered 业务作用：在真实借用内关联原逻辑路径并握手流观察，取池等待不进入独立流时长。
 // 参数说明：
-// - ctx：原Native普通借用及固定预算，不转授连接。
+// - ctx：原Native普通借用或事务连接许可及固定预算，不转授连接。
 // 返回：观察握手或取消结果；登记失败只降级日志，不跳过真实只读SQL。
 func (s *ownedQueryState[T]) onEntered(ctx context.Context) error {
 	s.mu.Lock()
@@ -188,7 +188,7 @@ func (s *ownedQueryState[T]) onNativeCompleted(ctx context.Context, report sqlit
 			stage = StageContext
 		}
 	}
-	// 原Native控制端已封闭交付和原借用，诊断不会成为仍可继续消费的窗口。
+	// 原Native控制端已封闭本流交付及连接许可，诊断不会成为仍可继续消费或重入SQL的窗口。
 	s.query.observe(stage, body == nil && exit == ownedQueryNormal && report.Outcome == sqlite.StatementOK, mapped, classifyNativeFailure(report.FailureCode))
 	s.query.client.observeNativeCompletion("stream", s.query.slot, s.query.method, report)
 }

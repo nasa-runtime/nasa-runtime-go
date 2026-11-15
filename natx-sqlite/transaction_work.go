@@ -163,8 +163,15 @@ func (w *TransactionWork) Finish(cause error) (err error) {
 	fixed := error(nil)
 	if cause != nil {
 		// 业务首错先保留在原事务，再进入任何诊断；不让后来的取消掩盖已完成工作的失败。
+		if cause == context.Canceled || cause == context.DeadlineExceeded {
+			// 标准取消具有明确身份，先按该类别撤权；不能把取消机械记成业务执行错误或展开任意错误链。
+			state.transaction.scope.refuse(cause)
+		}
 		state.transaction.preserveBusiness(cause)
 		fixed = ErrTransactionRollbackOnly
+		if cause == context.Canceled || cause == context.DeadlineExceeded {
+			fixed = cause
+		}
 	} else {
 		err = state.transaction.scope.checkDelivery(state.budget)
 		fixed = err

@@ -327,7 +327,7 @@ CATCH_UP只执行MaxCatchUpWindowMillis窗口内最近的MaxCatchUpRuns个刻度
 更早积压由前置SkipRun项跨过；之后每项的LogicalFireAt与前一项ProposedNextFireAt连续。
 DuePlan.Description交付独立Items切片，各DuePlanItem包含Request与MustEndInFuture。
 只有最后执行项要求未来后继；前置跳过及历史中间执行项保留false，不能用单项FireDue循环代替批量CAS。
-尚无提交整条历史追赶链的入口，当前可显式选择合法单项请求交给FireDue，并接受其当前状态和时间复验。
+完整追赶链可交给FireDueBatch显式分段提交；单项FireDue继续要求未来后继，不能代替历史中间项。
 
 ctx须存活且剩余期限最多30秒，共享原来源容量直到计算及终态日志真实退出；取消不交付部分计划。
 固定速率用精确算术跨越网格，Cron窗口定位与窗口枚举共享MaxDuePlanAdvances一百万次后继推进预算，逐次检查取消。
@@ -398,6 +398,34 @@ Unknown不能当成未写入或安全换新身份重试，须保留原稳定身�
 INFO记录实际创建、采用、跳过与回执恢复；WARN记录状态、STALE、未到期、重算及容量拒绝，ERROR记录来源、声明、存储、时钟及Unknown。
 使用固定有界分类保留抑制数，不记录任务名、runId、逻辑时刻、schema、消息身份或任意错误正文。
 创建或推进只建立持久事实，不建立Worker能力登记、调度领导权、Handler执行或跨语言节点资格。
+
+## 批量到期CAS触发
+
+`profile.FireDueBatch(ctx, plan, offset, count)`只提交原PlanDue形成的不可变计划片段。
+offset为零基起点，count为1至MaxDueBatchItems（256），必须完整落在计划内；过大、空、越界或另一私有Keyspace的计划返回ErrDueBatchInput。
+原RuntimeConfig全部字段必须相同，不能用不同追赶窗口或容忍参数重绑计划。相同描述的另一个Keyspace也不能替代原绑定。
+每次只处理一个定义的连续片段，调用方可显式分段处理更长计划；没有自动拆批、重算、补偿或命令重试。
+
+先确认原基础布局和35字段companion，再使用一次EVAL；ctx须存活且剩余期限最多30秒。
+取消不放弃仍在执行的写入与日志责任，发送后完整真实回执保留，发送前最后复验期限。
+键顺序为共同schedule、visible、control，然后每项definition、run、dispatch；均在同一slot。
+参数保持原批量十三项的顺序，每项另附完整冻结登记二十五项；字节、参数与原批量脚本不同。
+
+整批只读取一次Redis TIME，每项仍独立复验当前source、开放状态、修订、完整语义、存储类型和schedule score。
+历史中间项可以推进到仍已到期的后继，MustEndInFuture只在原计划要求的尾项生效；固定延迟执行项保持后继0。
+固定延迟DO_NOTHING跳过项也须保持未来后继，这是Go比原批量Lua更严格的时间门禁。
+每项副作用顺序和单项入口一致；前置跳过、已建Run、消息与索引不会因后项拒绝而撤销。
+采用既有Run不补消息、visible或score，因此后续链项可以返回STALE；先前拒绝也不停止解释其它项。
+
+DueBatchResult包含RedisNow和与所选片段等长的Items，各项使用DueFireResult的封闭类别。
+全部已知成功时err为nil；任何已知拒绝返回ErrDueBatchRejected，同时保留完整同序回执，包括其它已完成项。
+共享时刻在全局门禁不成立时，所有项为CLOCK_MISMATCH，RedisNow为0；逐项可见截止越界则保留有效共享时刻及各项结局。
+采用项仍只交付RunID，不把批次的共同时间伪装成该Run创建时间或score已推进的证明。
+某项未知、项数不符、消息不合法或因果关系不成立，整个回执返回零结果及ErrDueBatchUnknown，不交付局部可解释项。
+命令、异常或响应丢失也为Unknown，可能已有部分或全部写入；脚本串行不意味着运行时错误回滚。
+
+默认格式化与结构日志不展开身份、时刻或消息。每次调用每种拒绝最多更新一个固定gate，保留抑制数和恢复事件；
+完整回执的INFO计数只说明创建、采用、跳过和拒绝事实，不证明Handler执行、Worker资格或租约。
 
 ## 不可变定义
 
@@ -877,6 +905,6 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
-执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划和单项到期触发；
+执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
 Worker能力登记、自动扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

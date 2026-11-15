@@ -23,6 +23,7 @@ type dueFirePlan struct {
 	request    DueFireRequest
 	visibility int64
 	fixedDelay bool
+	mustFuture bool
 }
 
 // FireDue 业务作用：在原来源内复验单个自动调度时刻与冻结定义，明确创建普通Run或跳过该项，不把扫描值当作当前触发授权。
@@ -197,6 +198,7 @@ func (s *runtimeProfileState) dueFirePlan(definition *Definition, request DueFir
 		request:    request,
 		visibility: visibility,
 		fixedDelay: d.ScheduleType == ScheduleFixedDelay,
+		mustFuture: true,
 	}, nil
 }
 
@@ -238,7 +240,7 @@ func validateDueFireTimes(definition *Definition, request DueFireRequest) error 
 // parseDueFireReply 业务作用：按原请求复验到期回执的完整形状与因果关系，未知材料不能冒充Run、跳过或重算事实。
 // 参数说明：
 // - raw：脚本真实原始响应，不调用任意对象方法。
-// - plan：本次不可变运行身份、逻辑时刻、后继及可见性计划。
+// - plan：本次不可变运行身份、逻辑时刻、后继、可见性及是否必须结束于未来的约束。
 // 返回：完整成功或已知拒绝；结构、身份、整数或时刻关系不成立时全零Unknown，不输出部分副作用证据。
 func parseDueFireReply(raw any, plan dueFirePlan) (DueFireResult, error) {
 	fields, ok := raw.([]any)
@@ -299,13 +301,13 @@ func parseDueFireReply(raw any, plan dueFirePlan) (DueFireResult, error) {
 		return DueFireResult{}, ErrDueFireUnknown
 	}
 	if code == DueFireNeedRecompute {
-		if plan.fixedDelay && !plan.request.SkipRun || plan.request.ProposedNextFireAt > now {
+		if !plan.mustFuture || plan.fixedDelay && !plan.request.SkipRun || plan.request.ProposedNextFireAt > now {
 			return DueFireResult{}, ErrDueFireUnknown
 		}
 		return result, ErrDueFireRejected
 	}
 	if code == DueFireSkipped {
-		if !plan.request.SkipRun || plan.request.ProposedNextFireAt <= now {
+		if !plan.request.SkipRun || plan.mustFuture && plan.request.ProposedNextFireAt <= now {
 			return DueFireResult{}, ErrDueFireUnknown
 		}
 		next, ok := fields[2].(string)
@@ -316,7 +318,7 @@ func parseDueFireReply(raw any, plan dueFirePlan) (DueFireResult, error) {
 		return result, nil
 	}
 	message, ok := fields[2].(string)
-	if code != DueFireCreated || plan.request.SkipRun || !plan.fixedDelay && plan.request.ProposedNextFireAt <= now || plan.visibility > MaxPersistentInteger-now || !ok || !manualFireStreamID(message) {
+	if code != DueFireCreated || plan.request.SkipRun || plan.mustFuture && !plan.fixedDelay && plan.request.ProposedNextFireAt <= now || plan.visibility > MaxPersistentInteger-now || !ok || !manualFireStreamID(message) {
 		return DueFireResult{}, ErrDueFireUnknown
 	}
 	result.RunID, result.NextFireAt, result.MessageID = plan.runID, plan.request.ProposedNextFireAt, message

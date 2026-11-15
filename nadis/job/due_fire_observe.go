@@ -17,25 +17,7 @@ func (s *runtimeProfileState) observeDueFire(result DueFireResult, err error) {
 		}
 		index, reason, level := 0, "unknown", slog.LevelError
 		if err == ErrDueFireRejected {
-			index = int(result.Code) - 3
-			switch result.Code {
-			case DueFireStateMismatch:
-				reason, level = "admission", slog.LevelWarn
-			case DueFireStale:
-				reason, level = "stale", slog.LevelWarn
-			case DueFireNotDue:
-				reason, level = "not_due", slog.LevelWarn
-			case DueFireNeedRecompute:
-				reason, level = "recompute", slog.LevelWarn
-			case DueFireSourceMismatch:
-				reason = "source_mismatch"
-			case DueFireDefinitionMismatch:
-				reason = "definition_mismatch"
-			case DueFireStorageMismatch:
-				reason = "storage_mismatch"
-			case DueFireClockMismatch:
-				reason = "clock_contract"
-			}
+			index, reason, level = dueFireFailure(result.Code)
 		}
 		if decision := s.dueFire[index].Failure(); decision.Emit {
 			jobLogger.Log(
@@ -70,4 +52,31 @@ func (s *runtimeProfileState) observeDueFire(result DueFireResult, err error) {
 		"operation", "fire_due",
 		"outcome", code,
 	)
+}
+
+// dueFireFailure 业务作用：为单项和批量触发提供相同封闭拒绝分类，普通CAS与时间反馈不能被升级成未知写入错误。
+// 参数说明：
+// - code：已解析的拒绝类别；零值代表无法取得完整回执。
+// 返回：固定九类gate索引、稳定原因和严重级别，不输出原始响应或业务身份。
+func dueFireFailure(code DueFireCode) (int, string, slog.Level) {
+	switch code {
+	case DueFireStateMismatch:
+		return 1, "admission", slog.LevelWarn
+	case DueFireStale:
+		return 2, "stale", slog.LevelWarn
+	case DueFireNotDue:
+		return 3, "not_due", slog.LevelWarn
+	case DueFireNeedRecompute:
+		return 4, "recompute", slog.LevelWarn
+	case DueFireSourceMismatch:
+		return 5, "source_mismatch", slog.LevelError
+	case DueFireDefinitionMismatch:
+		return 6, "definition_mismatch", slog.LevelError
+	case DueFireStorageMismatch:
+		return 7, "storage_mismatch", slog.LevelError
+	case DueFireClockMismatch:
+		return 8, "clock_contract", slog.LevelError
+	default:
+		return 0, "unknown", slog.LevelError
+	}
 }

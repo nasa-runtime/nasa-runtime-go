@@ -234,6 +234,27 @@ STALE携带高于请求的当前Revision，其余拒绝没有时刻或删除成�
 本包只登记reaping责任，不启动后台回收、缩短保留期或删除定义；不终止已取得执行权的Handler或释放其租约。
 日志只记录本次成功删除修订及有界拒绝和回执恢复，不把删除回执包装成存量责任已经回收。
 
+## 逐分片命名空间准入
+
+宿主确认管理权限后，以`Layout.SetNamespaceState(ctx, shard, state, actor)`设置单个调度分片。
+state只接受DefinitionEnabled或DefinitionPaused，actor必须是已规范的有界名称，不裁剪或当作授权令牌。
+同一次Redis TIME与HSET发布namespaceState、updatedAt、updatedBy；时间须在共同精确整数域内，
+资源包含Go的时间边界及规范整数文本处理，不与其它实现的脚本字节相同。
+完整NamespaceStateResult提供本次State和RedisNow；已知脚本拒绝为ErrNamespaceStateRejected，
+命令、异常或畸形回复为零结果与ErrNamespaceStateUnknown，可能已生效。
+
+`Layout.ReadNamespaceState(ctx, shard)`只GET已匹配的基础marker，不建立布局或控制键，
+再以同slot MULTI/EXEC读取三个字段及EXISTS。控制键确实不存在时，返回Configured=false、State=ENABLED的默认快照。
+存在但字段残缺、未知状态、非规范actor或时刻返回ErrNamespaceStateSnapshot；命令失败为ErrNamespaceStateRead，
+正常读取取消使用上下文拒绝。不交付部分快照，不用残缺数据推断允许执行。
+NamespaceStateSnapshot的Description提供来源、namespace、Shard、Configured、State、UpdatedAt、UpdatedBy的独立值；
+默认格式化与结构日志保持不展开actor。快照及某次写回执都不提供管理授权或证明后续状态不变。
+
+命名空间暂停作用于普通Run的新触发、领取与可见性恢复，已取得的attempt不被该门禁撤销。
+每次只操作一个分片；整命名空间暂停或恢复须逐分片发布并读取核对，期间可能存在分片状态不同的窗口。
+该入口不提供跨slot原子切换、领导权或Fanout取消。源容量持续覆盖命令、解析与日志真实退出，取消不替代完成。
+nalog记录实际门禁发布及有界拒绝和回执恢复，普通读取不刷屏，日志不含actor、原键或任意错误正文。
+
 ## 定义读取快照
 
 `Layout.ReadDefinition(ctx, name)`只读取已存在且匹配的共同布局；不创建marker，也不执行登记或补偿。

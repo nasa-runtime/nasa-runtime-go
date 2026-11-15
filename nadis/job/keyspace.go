@@ -232,7 +232,16 @@ func (k *Keyspace) layout() (*keyspaceState, error) {
 // - name：候选规范名称。
 // 返回：长度及完整字符集合均合法才true，不去空白或创建副本。
 func canonicalName(name string) bool {
-	if len(name) == 0 || len(name) > MaxNameBytes {
+	return canonicalNameWithin(name, MaxNameBytes)
+}
+
+// canonicalNameWithin 业务作用：保持同一ASCII字符合同，并为已组合的节点或执行器身份保留完整原字节上限。
+// 参数说明：
+// - name：候选规范名称或已冻结复合身份，不在此拆分或重新拼接。
+// - maximum：本包固定的原名称或复合身份字节上限。
+// 返回：完整长度与字符集合均合法才true，不截断、裁剪或创建副本。
+func canonicalNameWithin(name string, maximum int) bool {
+	if len(name) == 0 || len(name) > maximum {
 		return false
 	}
 	for index := range len(name) {

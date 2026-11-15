@@ -136,7 +136,7 @@ func canonicalRunID(value string) bool {
 
 // framedJobDigest 业务作用：按共享长度前缀逐段计算身份摘要，保留字段边界并避免简单拼接的冒号歧义。
 // 参数说明：
-// - fields：本包入口已经完整受检的最多五个字段，每段最多128字节，顺序固定参与协议。
+// - fields：本包身份入口或有界快照已经完整受检的字段，数量和每段长度受对应声明限制，顺序固定参与协议。
 // 返回：SHA256完整32字节，不追加域标签、空字段或其它本地材料，不执行I/O或宿主回调。
 func framedJobDigest(fields ...string) [32]byte {
 	hash := sha256.New()

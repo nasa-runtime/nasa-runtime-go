@@ -65,6 +65,24 @@ rootAttempt先限定为1至2147483647，seq要求非负int64，拒绝后不返�
 布局数量不参与Run身份，身份相同不证明持久布局一致。
 这些摘要不使用认证密钥，不提供认证、租约、fencing或外部写入授权，不改变未知执行结局。
 
+## 有序能力快照摘要
+
+`Keyspace.SnapshotDigest(workerName, selectedAt, members)`计算原能力快照的完整64字符小写hex摘要，
+原snapshotId为该字符串的前32字符。材料依次为qualifier、namespace、workerName、完整十进制selectedAt，
+再按成员顺序分别加入NodeIdentity、ExecutorID和完整十进制HeartbeatRevision，每个字段独立使用原长度前缀。
+
+members使用SnapshotDigestMember投影，最多MaxSnapshotMembers，即1024项。
+NodeIdentity最大257字节，对应两个128字节规范名称及冒号；ExecutorID最大386字节，对应再加启动身份。
+保留完整复合身份，不以单个名称的128字节上限截断。字段遵守相同ASCII字符合同，不去空白或拆分重建组成部分。
+workerName仍为原规范能力名，节点身份须严格按字节升序且唯一；无序或重复成员返回ErrIdentifier，
+不在摘要阶段自动排序，以免改变原分片序号与目标的对应关系。
+
+输入稳定时重复或并发调用得到相同摘要，不保留成员列表或选择状态。
+空成员集合可计算摘要，不能据此认定存在兼容执行器。selectedAt和HeartbeatRevision按完整int64计算，
+时钟、持久整数范围、修订单调性、startup关联、完整成员字段及契约兼容性仍须由对应运行协议核对。
+SnapshotDigestMember只提供摘要字段，不能作为完整ClusterSnapshot或执行器JSON记录使用。
+返回摘要不证明成员仍存活、回执有效或当前持有租约，也不建立Fanout批次或选择新的执行目标。
+
 ## 封闭名称
 
 | 类型 | 解析入口 | 线名 |
@@ -148,5 +166,5 @@ func main() {
 RUNNING不授予业务写权，终态记录也不证明本地Handler及全部defer已退出。
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
-当前提供固定索引键组与稳定身份，尚不提供任务或Run记录键、任务定义、共享Lua调用、Worker能力登记、调度、执行或接管。
+当前提供固定索引键组、稳定身份与有序快照摘要，尚不提供任务或Run记录键、任务定义、共享Lua调用、Worker能力登记、调度、执行或接管。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

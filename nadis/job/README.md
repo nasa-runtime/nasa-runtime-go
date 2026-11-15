@@ -444,6 +444,28 @@ ExecutorIdentity不可变，Description显式交付ApplicationName、InstanceIde
 空或非法身份返回ErrExecutorIdentity且无部分状态；默认格式化、结构日志及直接JSON序列化不展开身份字段。
 身份可用于原registry键和能力快照摘要，构造成功不表示能力已经登记、心跳有效、获得租约或允许执行Handler。
 
+## 执行器登记声明
+
+`profile.NewExecutorDeclaration(identity, definition)`在原私有Keyspace冻结后续登记与注销所需的完整坐标、身份、Worker合同和预算。
+只形成数据，不发送Redis命令、不确认marker，也不建立存活、心跳或能力记录。
+identity必须由显式身份入口形成，definition必须来自原私有Keyspace；空句柄、来源重绑及超出共同精确整数域的持久数值整体拒绝。
+自动定义无需提供首个schedule score，因为本入口不安排调度；手工、自动和FANOUT_ONLY声明均可形成描述。
+
+ExecutorDeclaration.Description显式交付原身份、定义名、WorkerName、WorkerKey、ContractRevision、SchemaID、WireCodecs、
+Runtime、ImplementationDigest、CapabilityDigest、CanonicalDigest、FanoutCapable、Capacity和ExpireMillis。
+Runtime固定为`go`；ImplementationDigest按原worker_key算法处理`application:go:job`，只用于观测，不决定跨语言兼容。
+CapabilityDigest与CanonicalDigest相同，按原算法处理`worker:contractRevision:schemaId:wireCodecs`。
+这些复合材料均作为一个UTF-8字段添加四字节长度前缀，再取完整SHA256；不能改成多字段framing，也不能按普通名称长度截断Schema。
+摘要不能替代原Worker和合同字段复验，运行时标记或实现摘要不同也不能单独构成合同冲突。
+
+FanoutCapable只表示冻结定义的FANOUT_ONLY角色，不证明本地具有Handler；普通定义不应因此进入Fanout能力快照。
+Capacity与ExpireMillis来自原冻结RuntimeConfig，不读取后续可变配置；声明不保存客户端或承担后台心跳。
+默认格式化、结构日志及直接JSON序列化不展开身份、Schema或原始键，显式描述是独立值。
+失败返回ErrExecutorDeclaration，不形成部分声明或持久副作用；实际登记、续期、失权和注销责任仍须由注册表入口执行。
+
+ExecutorState只接受精确ACTIVE与DRAINING，ParseExecutorState及Text/JSON解码拒绝未知值、数字、null和外围空白，失败保持接收者原值。
+状态值表达登记协议中的开放或排干状态，读取或构造该值不执行任何准入转换或授予续期权。
+
 ## 不可变定义
 
 先通过`DefaultDefinitionConfig(name)`取得独立配置，再显式调整并交给原`Keyspace.NewDefinition(config)`。

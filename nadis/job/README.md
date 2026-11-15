@@ -311,6 +311,68 @@ Go对此返回ErrScheduleScanRecord，不能从正常字段一致推导非法响
 固定分类限频观察读取、来源与协议拒绝，布局缺席和容量为WARN，其它读取拒绝为ERROR；空批次及正常取消不升级错误。
 后续可解释快照产生INFO回执恢复，不代表获得调度领导权、执行租约或完整节点资格；日志不含任务名、时刻、修订或底层错误正文。
 
+## 单项到期CAS触发
+
+`profile.FireDue(ctx, definition, request)`在原来源和调度分片内处理一个明确的自动调度请求。
+definition必须来自原私有Keyspace，支持FIXED_RATE、FIXED_DELAY和已冻结的共同Cron域；手工或FANOUT_ONLY声明拒绝。
+DueFireRequest包含LogicalFireAt、ProposedNextFireAt、SkipRun和Misfire。调用方须按冻结定义与运行参数选择策略，
+本入口不从本地时钟推断误触发，不自动执行DO_NOTHING、FIRE_ONCE_NOW或构造CATCH_UP请求链。
+
+LogicalFireAt须为共同精确正整数，所有持久数值不得超过MaxPersistentInteger。
+普通非误触发请求恰好推进定义的一格；误触发的固定频率后继可跨多格，但须保持原网格，Cron后继须是同一冻结计划中的后续匹配整秒。
+固定延迟执行项只接纳ProposedNextFireAt=0，等待实际完成时再建立延迟锚点；固定延迟跳过项允许明确的正向后继，随后由Redis复验其仍在未来。
+SkipRun须同时明确Misfire=true。误触发决定使用MISFIRE作为稳定运行身份的触发类型，与同逻辑时刻的常规触发身份不同。
+未通过来源、数值、网格、Cron或标志门禁返回ErrDueFireInput，在任何Redis副作用前拒绝。
+
+先分别确认基础布局与35字段companion，确认失败不发送触发脚本；真正发送前复验原期限并获取同来源额度。
+ctx须存活且剩余期限最多30秒，确认、发送、解释和日志共用原期限，容量到真实退出才归还。
+写入前取消不新开发送；一旦发送，命令失败可能已有全部或部分写入，完整真实回执保留，即使调用方已经取消。
+
+脚本沿用原六键顺序：schedule、definition、run、visible、dispatch、control，全部同slot。
+原十三个参数保持位置，另附完整冻结登记声明用于语义门禁；字节和参数与原fire_due不同。
+先核对当前定义source、开放状态与命名空间，再比较修订及完整冻结语义字段，包括Cron、zone、间隔、并发、误触发、执行和Fanout合同。
+随后核对相关存储类型和当前schedule score。source不符、声明变化、保护态、存储异常或score已变都不能推进调度。
+schedule score是本次逻辑时刻的CAS权威，定义HASH中的nextFireAt不是这一门禁的替代。
+
+同一次Redis TIME决定是否到期、是否需要重算、创建时刻和可见截止；时刻与截止须处于共同精确正整数域。
+单项非固定延迟请求的后继必须晚于该时刻，固定延迟跳过项同样要求未来后继；否则返回NEED_RECOMPUTE并保留原score。
+本入口不提交具有历史中间后继的追赶链，不能把单项请求循环当成批量追赶事务。
+
+SkipRun只更新lastFireAt、nextFireAt和schedule成员，不创建Run或消息。
+执行项先建立QUEUED Run，再XADD原Dispatch信封、ZADD可见性，最后推进schedule；固定延迟执行项移除schedule成员，等待后续完成流程重挂。
+固定延迟移除成员时保留定义原有lastFireAt/nextFireAt字段，不能把这些历史字段误当成已建立完成锚点。
+自动Run使用冻结定义的首个编码，继承schema与合同，不提供新的手工参数正文；创建后无owner、attempt token或执行租约。
+Lua串行执行不等于运行时错误回滚：前面的Run或消息可能已经存在，而后面的索引尚未完成。
+
+DueFireResult按以下类别交付本次完整事实：
+
+| Code | 回执边界 |
+| --- | --- |
+| DueFireCreated / OK | 提供RunID、RedisNow、MessageID及已应用的NextFireAt；固定延迟执行项NextFireAt为0 |
+| DueFireSkipped / SKIPPED | 提供RedisNow和已应用NextFireAt，不提供RunID或MessageID |
+| DueFireAdopted / ADOPTED | 只提供原RunID，不提供时刻、消息或后继已完成的证据 |
+| DueFireStateMismatch / STATE_MISMATCH | 当前定义或命名空间未开放，或定义缺席 |
+| DueFireStale / STALE | 当前修订或score不再匹配请求 |
+| DueFireNotDue / NOT_DUE | 逻辑时刻仍晚于RedisNow，提供该权威时刻，不写Run |
+| DueFireNeedRecompute / NEED_RECOMPUTE | 后继已不在未来，提供RedisNow，不推进原score |
+| DueFireSourceMismatch / SOURCE_MISMATCH | 当前定义或已有Run来源不符 |
+| DueFireDefinitionMismatch / DEFINITION_MISMATCH | 同修订下的冻结语义或路由字段已不一致 |
+| DueFireStorageMismatch / STORAGE_MISMATCH | 类型、Control或已有Run逻辑身份不成立 |
+| DueFireClockMismatch / CLOCK_MISMATCH | 权威时刻或可见截止不能处于共同精确整数域 |
+
+后八种提供类别与ErrDueFireRejected；只有NOT_DUE和NEED_RECOMPUTE带RedisNow，其余不附时刻或身份。
+未知类别、畸形回复、错误身份或不成立的时刻因果关系，以及命令或异常失败，返回全零结果和ErrDueFireUnknown。
+回执默认格式化及结构日志不展开运行或时刻材料，显式读取字段才交付这些事实。
+
+普通成功会推进或移除原score，因此相同请求重放通常先返回STALE，不能把STALE解释为此前未创建。
+若先前HSET已完成而XADD失败，原score仍在，同请求可能ADOPTED；采用保留首次Run，不重发消息、不补visible，也不推进原score。
+采用仅核对source、runId、jobName、逻辑时刻和triggerType，不证明既有Run全部字段或索引完整。
+Unknown不能当成未写入或安全换新身份重试，须保留原稳定身份并另行读取事实；当前入口不执行后台补偿。
+
+INFO记录实际创建、采用、跳过与回执恢复；WARN记录状态、STALE、未到期、重算及容量拒绝，ERROR记录来源、声明、存储、时钟及Unknown。
+使用固定有界分类保留抑制数，不记录任务名、runId、逻辑时刻、schema、消息身份或任意错误正文。
+创建或推进只建立持久事实，不建立Worker能力登记、调度领导权、Handler执行或跨语言节点资格。
+
 ## 不可变定义
 
 先通过`DefaultDefinitionConfig(name)`取得独立配置，再显式调整并交给原`Keyspace.NewDefinition(config)`。
@@ -789,6 +851,6 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
-执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建和有界到期观察；
-Worker能力登记、自动调度、执行或接管尚未提供。
+执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察和单项到期触发；
+Worker能力登记、自动扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

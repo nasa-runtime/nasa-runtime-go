@@ -88,6 +88,11 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 		completed = true
 		return ExecutorHeartbeatResult{}, err
 	}
+	if s.heartbeatRetiredLocked(h) {
+		s.mu.Unlock()
+		completed = true
+		return ExecutorHeartbeatResult{}, ErrExecutorCapabilityWithdrawn
+	}
 	s.pendingHeartbeat, s.cleanupPending = h, true
 	s.mu.Unlock()
 	started := time.Now()
@@ -131,6 +136,10 @@ func (s *executorRegistryState) beginHeartbeat(request *executorHeartbeatState) 
 	}
 	if s.active {
 		return ErrExecutorRegistryBusy
+	}
+	if s.heartbeatRetiredLocked(request) {
+		// 撤销意图已经先行发布，即使旧请求结局未知也不能带原能力集合重新发送。
+		return ErrExecutorCapabilityWithdrawn
 	}
 	if s.pendingHeartbeat != nil && s.pendingHeartbeat != request {
 		return ErrExecutorHeartbeatPending

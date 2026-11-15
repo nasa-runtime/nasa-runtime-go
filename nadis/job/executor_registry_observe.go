@@ -28,6 +28,18 @@ func (s *executorRegistryState) observeRegistry(request executorRegistryRequest,
 	if err == ErrLayoutContext {
 		return
 	}
+	if err == ErrExecutorCapabilityWithdrawn {
+		if reply.registration.Code == ExecutorRegisterOK {
+			jobLogger.Info(
+				"RedisJob executor registration receipt confirmed after worker withdrawal",
+				"source_id", s.profile.layout.source.id,
+				"layout_id", s.profile.layout.id,
+				"operation", "executor_register",
+			)
+		}
+		s.observeCapabilityWithdrawal()
+		return
+	}
 	operation := "executor_register"
 	if request.unregister {
 		operation = "executor_unregister"

@@ -29,7 +29,7 @@ type executorRegistryReply struct {
 // - ctx：存活且剩余期限最多30秒的原调用，总期限覆盖确认、写入、解释与终态日志。
 // - declaration：原固定集合中的同一私有声明，不能用相同描述替换或临时追加Worker。
 // - state：明确ACTIVE或DRAINING，不从Handler或本地时钟推断状态。
-// 返回：完整存活与心跳回执；迟到OK仍交付持久事实，但本地窗口已耗尽时返回ErrExecutorAuthorityExpired并永久撤权。已知拒绝保留类别，未知为零结果且保留注销坐标。不安装Handler、不启动心跳或取得执行租约，普通定义不发布Fanout能力。
+// 返回：完整存活与心跳回执；迟到OK仍交付持久事实，本地窗口耗尽时返回ErrExecutorAuthorityExpired，Worker已退役时返回ErrExecutorCapabilityWithdrawn，不恢复对应入口。已知拒绝保留类别，未知为零结果且保留注销坐标。不安装Handler、不启动心跳或取得执行租约，普通定义不发布Fanout能力。
 func (r *ExecutorRegistry) Register(ctx context.Context, declaration *ExecutorDeclaration, state ExecutorState) (ExecutorRegisterResult, error) {
 	if r == nil || r.state == nil {
 		return ExecutorRegisterResult{}, ErrExecutorRegistry
@@ -47,6 +47,13 @@ func (r *ExecutorRegistry) Register(ctx context.Context, declaration *ExecutorDe
 	name, err := state.WireName()
 	if !member || err != nil {
 		return ExecutorRegisterResult{}, ErrExecutorRegistry
+	}
+	r.state.mu.Lock()
+	_, retired := r.state.retiredCapabilities[declaration.state]
+	r.state.mu.Unlock()
+	if retired {
+		r.state.observeRegistry(executorRegistryRequest{}, executorRegistryReply{}, ErrExecutorCapabilityWithdrawn)
+		return ExecutorRegisterResult{}, ErrExecutorCapabilityWithdrawn
 	}
 	reply, err := r.state.call(ctx, executorRegistryRequest{
 		declaration: declaration.state,
@@ -156,7 +163,7 @@ func (s *executorRegistryState) call(ctx context.Context, request executorRegist
 		completed = true
 		return executorRegistryReply{}, err
 	}
-	if err := s.authorize(!request.unregister); err != nil {
+	if err := s.authorize(request); err != nil {
 		completed = true
 		return executorRegistryReply{}, err
 	}
@@ -187,10 +194,14 @@ func (s *executorRegistryState) call(ctx context.Context, request executorRegist
 				identity: s.identity,
 				revision: s.confirmedRevision,
 			}
-			if request.declaration.description.FanoutCapable {
+			_, retired := s.retiredCapabilities[request.declaration]
+			if request.declaration.description.FanoutCapable && !retired {
 				s.confirmedFanout[request.declaration] = struct{}{}
 			}
 			err = s.adoptLivenessLocked(started, reply.registration.ExpireAt-reply.registration.RedisNow, reply.registration.HeartbeatRevision)
+			if err == nil && retired {
+				err = ErrExecutorCapabilityWithdrawn
+			}
 		} else if err == ErrExecutorRegistryUnknown {
 			s.registrationUncertain = true
 		}

@@ -27,6 +27,10 @@ func (s *executorRegistryState) observeHeartbeat(result ExecutorHeartbeatResult,
 	if err == ErrLayoutContext || err == ErrExecutorHeartbeatInput || err == ErrExecutorHeartbeatUnconfirmed {
 		return
 	}
+	if err == ErrExecutorCapabilityWithdrawn {
+		s.observeCapabilityWithdrawal()
+		return
+	}
 	if err == ErrExecutorRegistryBusy || err == ErrSourceBusy || err == ErrExecutorHeartbeatPending {
 		reason := "operation_active"
 		if err == ErrSourceBusy {

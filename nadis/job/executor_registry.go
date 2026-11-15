@@ -35,6 +35,7 @@ type ExecutorRegistryStatus struct {
 	ConfirmedFanoutWorkers int
 	RegistrationUncertain  bool
 	AuthorityExpired       bool
+	RetiredCapabilities    int
 }
 
 type executorRegistryState struct {
@@ -62,6 +63,8 @@ type executorRegistryState struct {
 	authorityRevision     int64
 	authorityExpired      bool
 	authorityExpiry       nalog.EventGate
+	retiredCapabilities   map[*executorDeclarationState]struct{}
+	capabilityFailures    [3]nalog.EventGate
 }
 
 // NewExecutorRegistry 业务作用：冻结一个进程的有界Worker集合与全部注销坐标，使未知登记结局仍可按原身份撤销。
@@ -76,9 +79,10 @@ func (p *RuntimeProfile) NewExecutorRegistry(declarations []*ExecutorDeclaration
 		return nil, ErrExecutorRegistry
 	}
 	s := &executorRegistryState{
-		profile:         p.state,
-		declarations:    make([]*executorDeclarationState, 0, len(declarations)),
-		confirmedFanout: make(map[*executorDeclarationState]struct{}, len(declarations)),
+		profile:             p.state,
+		declarations:        make([]*executorDeclarationState, 0, len(declarations)),
+		confirmedFanout:     make(map[*executorDeclarationState]struct{}, len(declarations)),
+		retiredCapabilities: make(map[*executorDeclarationState]struct{}, len(declarations)),
 	}
 	for _, declaration := range declarations {
 		if declaration == nil || declaration.state == nil || declaration.state.keyspace != p.state.layout.keyspace || declaration.state.config != p.state.description.Config {
@@ -163,10 +167,11 @@ func (r *ExecutorRegistry) Status() (ExecutorRegistryStatus, error) {
 		ConfirmedFanoutWorkers: len(s.confirmedFanout),
 		RegistrationUncertain:  s.registrationUncertain,
 		AuthorityExpired:       s.authorityExpired,
+		RetiredCapabilities:    len(s.retiredCapabilities),
 	}, nil
 }
 
-// begin 业务作用：串行化登记与注销，使全量撤销不越过仍可能发布能力的真实在途命令。
+// begin 业务作用：串行化登记、心跳、单Worker撤销及全量注销，使清理不越过仍可能发布能力的真实在途命令。
 // 参数说明：
 // - registering：为真时还须持有本地登记准入；注销不受已撤销入口限制。
 // 返回：取得唯一操作责任为nil；已撤权、仍有操作或未决心跳未解决时固定拒绝，不等待、不创建后台工作。
@@ -191,7 +196,7 @@ func (s *executorRegistryState) begin(registering bool) error {
 
 // finish 业务作用：只在命令、回执解释与终态日志真实结束后解除本地操作责任。
 // 参数说明: 无。
-// 返回：下一个显式注销可取得操作权；不会恢复已关闭的登记入口。
+// 返回：后续显式操作可取得操作权；不会恢复已关闭的进程或Worker入口。
 func (s *executorRegistryState) finish() {
 	s.mu.Lock()
 	s.active = false
@@ -200,14 +205,17 @@ func (s *executorRegistryState) finish() {
 
 // authorize 业务作用：在发送前复验本地撤权并保留可能写入的清理责任，日志和取消不能抹去未确定副作用。
 // 参数说明：
-// - registering：登记需要再次确认准入；注销即使没有主记录也必须处理固定坐标。
+// - request：登记需要再次确认整个进程及该Worker准入；注销即使没有主记录也必须处理固定坐标。
 // 返回：本次取得发送许可为nil；登记已撤权时不开发送。许可之后的并发StopAdmission保留本次在途责任。
-func (s *executorRegistryState) authorize(registering bool) error {
+func (s *executorRegistryState) authorize(request executorRegistryRequest) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if registering {
+	if !request.unregister {
 		if err := s.checkLivenessLocked(time.Now()); err != nil {
 			return err
+		}
+		if _, retired := s.retiredCapabilities[request.declaration]; retired {
+			return ErrExecutorCapabilityWithdrawn
 		}
 	}
 	s.cleanupPending = true

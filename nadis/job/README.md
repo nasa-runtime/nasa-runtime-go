@@ -527,13 +527,43 @@ ExecutorUnregisterOK和ExecutorUnregisterNotFound为已确认清理；身份覆�
 未知响应或执行失败为零类别及ErrExecutorRegistryUnknown，保留全部坐标和待清理责任，不能当作回滚或注销完成。
 清理已经确认且该操作与日志真实退出后，重复Unregister读取本地完成事实，不再次发送命令；登记入口始终不再开放。
 
-Status显式提供KnownWorkers、Withdrawn、OperationActive、CleanupPending及Unregistered，以及HeartbeatPending、ConfirmedRevision、ConfirmedFanoutWorkers、RegistrationUncertain和AuthorityExpired。
+Status显式提供KnownWorkers、Withdrawn、OperationActive、CleanupPending及Unregistered，以及HeartbeatPending、ConfirmedRevision、ConfirmedFanoutWorkers、RegistrationUncertain、AuthorityExpired和RetiredCapabilities。
 Unregistered可以在终态日志输出前成立，此时OperationActive仍为true；不能只看CleanupPending便提前关闭借用客户端。
 异常确认链退出时也保守保留CleanupPending，取消不代替真实完成；固定坐标须一直保留到清理结局明确。
 状态快照只描述这个本地注册表，不证明整个应用Handler已排干或其它节点已经停止投递。
 
 INFO记录实际登记、注销、本地撤权及回执恢复，WARN记录容量、已撤权入口与确认拒绝，ERROR记录未知副作用、合同、身份、存储、时钟及修订保护。
 所有类别使用固定有界gate保留抑制数；日志不展开身份、Worker、Schema、权威时间或底层错误正文，默认格式化与结构日志也不展开注册表和存活回执。
+
+## 单Worker能力撤销
+
+`registry.RemoveCapability(ctx, declaration)`先永久停止本注册表对一个Fanout Worker的登记及续期，
+再显式清理原成员索引、八项成员元数据及执行器主记录的对应反向字段。
+declaration必须是原固定集合中的同一私有Fanout声明；普通声明、相同描述的新对象及其它来源均在本地拒绝。
+宿主负责确认该Worker已无需要它的本地定义或Handler；本入口不计算引用计数，不等待Handler退出。
+
+本地先移出已确认心跳集合并使旧未发快照失效，即使ctx不成立、来源拒忙、命令未知或服务端拒绝，
+该Worker也不会重新进入后续心跳。重复Register返回ErrExecutorCapabilityWithdrawn；
+同一注册表不恢复已退役Worker，需要重新发布时由宿主以新的启动身份建立完整登记生命周期。
+其它正常Worker及整个执行器存活窗口仍保留，RetiredCapabilities只记录固定集合中已退役的数量。
+
+撤销与登记、心跳、全量注销共用唯一真实操作责任，活动操作未退出时拒忙，不提前删除远端记录。
+已经取得许可的登记仍可能完成写入，但其迟到确认不会重新加入本地续期集合；原始OK事实保留并返回ErrExecutorCapabilityWithdrawn。
+旧心跳若已经发送仍保留真实执行责任；若结局未知且冻结载荷包含已退役Worker，则禁止原样重发，
+PendingHeartbeat继续保留该事实，宿主须显式全量Unregister结束该进程生命周期。
+单Worker撤销不清除唯一未决心跳，也不把未知结局解释为已取消。
+
+ctx须存活且剩余期限最多30秒；清理不依赖原运行参数marker仍相同，StopAdmission或本地存活过期后仍可调用。
+Lua在首次删除前检查三项存储类型、既有主记录四项完整身份，以及非空成员身份字段。
+主记录缺席时仍清理已知成员残留；不删除其它执行器、其它Worker、共享合同、摘要绑定、存活索引或GC索引。
+
+ExecutorCapabilityCode使用封闭线名与原子Text/JSON转换：OK确认单成员撤销；STALE_EXECUTOR与STORAGE_MISMATCH
+保留类别并返回ErrExecutorRegistryRejected。命令、异常或响应不能完整解释时返回零值与ErrExecutorRegistryUnknown。
+运行时错误可能已经删除部分字段，不提供回滚；调用方可对原声明显式重试，不能把Unknown当作未执行。
+单成员OK也始终保留全量注销坐标和进程清理责任；全量注销已确认后再调用只读取该完成事实。
+
+正常本地能力退役与实际清理完成使用INFO，容量及再次发布拒绝使用限频WARN，未知、身份及存储拒绝使用限频ERROR。
+真实操作与来源额度保留到回执解释和终态日志退出，日志不持控制锁，也不输出Worker、身份、原始键或错误正文。
 
 ## 冻结请求与显式心跳
 
@@ -1108,5 +1138,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、冻结请求心跳、单调存活预算与过期撤权和全量注销；自动心跳、扫描循环、执行或接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权和全量注销；自动心跳、扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

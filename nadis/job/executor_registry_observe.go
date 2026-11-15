@@ -19,10 +19,12 @@ func (s *executorRegistryState) observeRegistry(request executorRegistryRequest,
 	if request.unregister {
 		operation = "executor_unregister"
 	}
-	if err == ErrExecutorRegistryBusy || err == ErrSourceBusy {
+	if err == ErrExecutorRegistryBusy || err == ErrSourceBusy || err == ErrExecutorHeartbeatPending {
 		reason := "operation_active"
 		if err == ErrSourceBusy {
 			reason = "source_capacity"
+		} else if err == ErrExecutorHeartbeatPending {
+			reason = "heartbeat_unresolved"
 		}
 		if decision := s.busy.Failure(); decision.Emit {
 			jobLogger.Warn(

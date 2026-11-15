@@ -107,6 +107,9 @@ func (s *executorRegistryState) call(ctx context.Context, request executorRegist
 			// 异常退出可能来自借用确认链，保守保留全部清理坐标，不能用缺少本地回执推断没有外部事实。
 			s.mu.Lock()
 			s.cleanupPending = true
+			if !request.unregister {
+				s.registrationUncertain = true
+			}
 			s.mu.Unlock()
 		}
 		s.observeRegistry(request, reply, err)
@@ -151,10 +154,35 @@ func (s *executorRegistryState) call(ctx context.Context, request executorRegist
 			// 完整撤销事实先于日志发布；操作与来源额度仍保留至日志真实退出。
 			s.mu.Lock()
 			s.cleanupPending, s.unregistered, s.lastUnregister = false, true, reply.unregister
+			s.pendingHeartbeat, s.heartbeatBinding = nil, nil
+			s.confirmedRevision = 0
+			clear(s.confirmedFanout)
 			s.mu.Unlock()
 		}
 	} else {
 		reply.registration, err = parseExecutorRegistration(raw, request.declaration.description.ExpireMillis)
+		s.mu.Lock()
+		if err == nil {
+			// 只有完整登记回执能初始化后续心跳权威，未知能力仍只保留注销坐标，不能被续租重新发布。
+			s.confirmedRevision = reply.registration.HeartbeatRevision
+			s.registrationUncertain = false
+			s.heartbeatBinding = &executorHeartbeatBinding{
+				keyspace: s.profile.layout.keyspace,
+				identity: s.identity,
+				revision: s.confirmedRevision,
+			}
+			if request.declaration.description.FanoutCapable {
+				s.confirmedFanout[request.declaration] = struct{}{}
+			}
+		} else if err == ErrExecutorRegistryUnknown {
+			s.registrationUncertain = true
+		}
+		s.mu.Unlock()
+	}
+	if commandErr != nil && !request.unregister {
+		s.mu.Lock()
+		s.registrationUncertain = true
+		s.mu.Unlock()
 	}
 	completed = true
 	return reply, err

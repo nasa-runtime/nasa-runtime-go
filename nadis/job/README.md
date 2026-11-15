@@ -3,7 +3,7 @@
 导入`nasa/nadis/job`，冻结显式Redis来源、确认共同持久布局、只读核对所需命令元数据、核对任务声明并派生稳定身份与共享索引键。
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
-本包不启动调度器、执行器、续租或Fanout任务。
+本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
 ## 来源登记与共同布局确认
 
@@ -507,7 +507,7 @@ Worker绑定先固定，合同不一致时持久化CONFLICT后拒绝；登记拒
 | ExecutorRegisterRevisionMismatch | 既有心跳修订非法或无法再精确加一 |
 
 已知拒绝返回类别与ErrExecutorRegistryRejected，不交付存活数字；命令失败、异常或不成立的回执因果关系返回零结果与ErrExecutorRegistryUnknown。
-某次OK只证明该次存活写入，不证明响应被使用时仍有效、Handler执行或获得租约；当前没有自动心跳续期。
+某次OK只证明该次存活写入，不证明响应被使用时仍有效、Handler执行或获得租约；显式心跳见下节，当前没有自动心跳续期。
 
 ### 撤权与全量注销
 
@@ -527,13 +527,83 @@ ExecutorUnregisterOK和ExecutorUnregisterNotFound为已确认清理；身份覆�
 未知响应或执行失败为零类别及ErrExecutorRegistryUnknown，保留全部坐标和待清理责任，不能当作回滚或注销完成。
 清理已经确认且该操作与日志真实退出后，重复Unregister读取本地完成事实，不再次发送命令；登记入口始终不再开放。
 
-Status显式提供KnownWorkers、Withdrawn、OperationActive、CleanupPending及Unregistered。
+Status显式提供KnownWorkers、Withdrawn、OperationActive、CleanupPending及Unregistered，以及HeartbeatPending、ConfirmedRevision、ConfirmedFanoutWorkers和RegistrationUncertain。
 Unregistered可以在终态日志输出前成立，此时OperationActive仍为true；不能只看CleanupPending便提前关闭借用客户端。
 异常确认链退出时也保守保留CleanupPending，取消不代替真实完成；固定坐标须一直保留到清理结局明确。
 状态快照只描述这个本地注册表，不证明整个应用Handler已排干或其它节点已经停止投递。
 
 INFO记录实际登记、注销、本地撤权及回执恢复，WARN记录容量、已撤权入口与确认拒绝，ERROR记录未知副作用、合同、身份、存储、时钟及修订保护。
 所有类别使用固定有界gate保留抑制数；日志不展开身份、Worker、Schema、权威时间或底层错误正文，默认格式化与结构日志也不展开注册表和存活回执。
+
+## 冻结请求与显式心跳
+
+成功登记后调用`registry.NewHeartbeat(state, inflight)`形成不可变逻辑请求，再显式调用`registry.Heartbeat(ctx, request)`。
+NewHeartbeat生成一次32位随机请求标识，冻结最后确认的修订、ACTIVE或DRAINING、非负int32在途观测值及已确认的Fanout Worker集合。
+随机读取在控制锁外；构造不发送Redis命令，也不预留执行槽或证明Handler存在。
+普通定义及结局未知的Fanout登记不进入续期集合；所有已知Worker仍保留完整注销坐标。
+若登记曾返回Unknown，必须先取得明确的重新登记OK，或注销；后次已知拒绝不能抹去此前不确定事实。
+
+ctx须存活且剩余期限最多30秒，原布局和运行参数确认后只发送一次心跳EVAL。
+同一注册表的登记、心跳和注销共用唯一真实操作责任，来源额度保留到解释与终态日志结束。
+发送前再次检查期限与本地撤权，取消不放弃仍可能写入的命令；已经发送后的完整回执保留。
+本地撤权后不再发送新的或待重发心跳，宿主可在真实操作退出后继续全量注销。
+
+### 未决请求与状态转换
+
+一旦发送，结局Unknown会保留唯一原请求。PendingHeartbeat显式交付同一不可变请求句柄，只能原样重发或继续注销。
+未决期间不能生成新请求、发送另一载荷或通过新登记推进修订；这些操作返回ErrExecutorHeartbeatPending且不发命令。
+Description返回独立Workers切片，改写观察值不能改变请求。确认后采用新修订并使所有旧请求快照失效，不能把一个已完成请求当成下一周期心跳。
+
+如果目标状态已从ACTIVE变为DRAINING，先明确解决旧请求，再生成新ID的DRAINING请求并确认。
+本入口不自动追加第二次RPC；不能把恢复旧ACTIVE请求的回执解释为新的DRAINING已经发布。
+多个尚未发送的请求可以观察同一确认，但第一个请求取得完整结局后，其它旧快照也会失效。
+这些私有绑定只防止本地快照混用，不是认证凭据或整个集群的节点唯一性证明。
+
+### 持久门禁与重放
+
+键顺序沿用原live、executor、nodeEvidence与已确认Worker成员键，最多259键，均在原registry slot。
+原七项参数保留顺序，另附完整节点、启动、应用身份、Worker集合摘要、capacity及各Worker名；脚本字节和参数与原实现不同。
+同一次Redis TIME决定过期与新截止，完整四身份、规范心跳修订、容量、已有存活窗口、状态及全部相关存储类型先于首次写入复验。
+已过期或缺席主记录不复活；DRAINING不会由普通ACTIVE心跳重新开放。
+每个待续期成员必须仍有反向能力标记和有效索引，不通过盲目ZADD恢复已经撤销或过期的能力。
+
+成功必须使修订恰好从ExpectedRevision推进到下一整数，所有数字处于共同精确正整数域。
+新请求按冻结ExpireMillis形成完整新窗口；原样重放不推进修订、不延长截止，只返回新的观察时刻及仍有效的原截止。
+因此重放剩余窗口可能短于ExpireMillis，不能把回执时间加完整窗口当成新的权威截止。
+
+主记录额外保存heartbeatRequestState、heartbeatRequestInflight、heartbeatRequestExpectedRevision、heartbeatRequestExpireMillis和heartbeatRequestWorkersDigest。
+同ID重放必须完整匹配这五项冻结载荷，且live及全部所选成员索引已精确发布到主记录截止，才接受原确认。
+原Lua会直接采用同ID而不比较新状态、在途数或预期修订；Go明确拒绝这种变参重放，也不把主记录已写而索引未完整发布的部分脚本执行解释为成功。
+这些附加字段不取代原身份与合同门禁，原节点可以忽略它们，但不能据此宣称所有非法输入或恢复路径完全相同。
+
+FANOUT_UNREADY的冷却截止未到时保留保护态与fanoutReady=false。
+只有新的逻辑请求在服务端时间越过冷却截止后才清除节点证据并发布请求状态；重放不执行该恢复动作。
+证据按原稳定NodeIdentity共享，这一操作仍依赖宿主实例身份唯一及原协作合同，不建立额外节点领导权。
+写入先推进修订、处理已经到期的保护证据，再固定主记录与整份去重载荷，最后发布存活及能力索引。
+运行时错误不回滚；部分索引会使后次重放明确拒绝，而不是隐式补发或补索引。
+
+### 心跳回执与保护
+
+ExecutorHeartbeatResult默认格式化及结构日志保持不透明，显式字段只交付本次持久事实。
+
+| ExecutorHeartbeatCode | 回执边界 |
+| --- | --- |
+| ExecutorHeartbeatOK | RedisNow、仍晚于该观察时刻且剩余不超过冻结窗口的ExpireAt、恰好加一的HeartbeatRevision |
+| ExecutorHeartbeatNotFound | 记录缺席或已过期，不提供存活数字 |
+| ExecutorHeartbeatStaleAuthority | 提供不同于原预期的当前HeartbeatRevision，不续期 |
+| ExecutorHeartbeatStorageMismatch / ExecutorHeartbeatCapabilityMismatch | 存储、索引、容量或已确认能力不再满足门禁 |
+| ExecutorHeartbeatStaleExecutor / ExecutorHeartbeatStateMismatch | 当前完整身份或保护状态不允许续期 |
+| ExecutorHeartbeatClockMismatch / ExecutorHeartbeatRevisionMismatch | 时钟、截止或修订不能精确成立 |
+| ExecutorHeartbeatReplayMismatch | 同ID的冻结载荷或连续修订证据不成立 |
+
+任何完整服务端拒绝返回类别与ErrExecutorHeartbeatRejected，先永久关闭本注册表的新登记和心跳，再输出日志；保留请求与清理责任供显式注销。
+命令、异常、未知类别或不成立的形状和因果关系返回零结果及ErrExecutorHeartbeatUnknown，保留唯一未决请求，允许调用方在原窗口内显式原样重发。
+成功或后次拒绝都不能证明此前未知调用没有执行；本入口不自动重发或更换身份。
+正常过期、STALE_AUTHORITY、容量及已撤权入口为WARN，其它协议与保护拒绝为ERROR，完整回执及可解释恢复为INFO；均使用固定有界gate，无原始载荷或错误正文。
+
+ConfirmedRevision及ConfirmedFanoutWorkers只是最后确认的历史事实，Unregistered确认后清空；OperationActive仍包含终态日志责任。
+本入口没有建立本地单调时钟的保守权威截止、最后确认过期门禁、Handler路由或执行租约。
+迟到的成功事实不能单独开放本地执行路由，宿主必须另行具备相应时钟预算、续租监督和执行权门禁。
 
 ## 不可变定义
 
@@ -1014,5 +1084,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、本地撤权和全量注销；自动心跳、扫描循环、执行或接管尚未提供。
+还提供固定Worker集合的显式执行器登记、冻结请求心跳、本地撤权和全量注销；自动心跳、扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

@@ -24,27 +24,37 @@ type ExecutorRegistry struct {
 }
 
 type ExecutorRegistryStatus struct {
-	KnownWorkers    int
-	Withdrawn       bool
-	OperationActive bool
-	CleanupPending  bool
-	Unregistered    bool
+	KnownWorkers           int
+	Withdrawn              bool
+	OperationActive        bool
+	CleanupPending         bool
+	Unregistered           bool
+	HeartbeatPending       bool
+	ConfirmedRevision      int64
+	ConfirmedFanoutWorkers int
+	RegistrationUncertain  bool
 }
 
 type executorRegistryState struct {
-	profile        *runtimeProfileState
-	identity       *executorIdentityState
-	declarations   []*executorDeclarationState
-	unregisterKeys []string
-	mu             sync.Mutex
-	withdrawn      bool
-	active         bool
-	cleanupPending bool
-	unregistered   bool
-	lastUnregister ExecutorUnregisterCode
-	failures       [8]nalog.EventGate
-	busy           nalog.EventGate
-	withdrawal     nalog.EventGate
+	profile               *runtimeProfileState
+	identity              *executorIdentityState
+	declarations          []*executorDeclarationState
+	unregisterKeys        []string
+	mu                    sync.Mutex
+	withdrawn             bool
+	active                bool
+	cleanupPending        bool
+	unregistered          bool
+	lastUnregister        ExecutorUnregisterCode
+	failures              [8]nalog.EventGate
+	busy                  nalog.EventGate
+	withdrawal            nalog.EventGate
+	confirmedRevision     int64
+	confirmedFanout       map[*executorDeclarationState]struct{}
+	registrationUncertain bool
+	heartbeatBinding      *executorHeartbeatBinding
+	pendingHeartbeat      *executorHeartbeatState
+	heartbeatFailures     [11]nalog.EventGate
 }
 
 // NewExecutorRegistry 业务作用：冻结一个进程的有界Worker集合与全部注销坐标，使未知登记结局仍可按原身份撤销。
@@ -59,8 +69,9 @@ func (p *RuntimeProfile) NewExecutorRegistry(declarations []*ExecutorDeclaration
 		return nil, ErrExecutorRegistry
 	}
 	s := &executorRegistryState{
-		profile:      p.state,
-		declarations: make([]*executorDeclarationState, 0, len(declarations)),
+		profile:         p.state,
+		declarations:    make([]*executorDeclarationState, 0, len(declarations)),
+		confirmedFanout: make(map[*executorDeclarationState]struct{}, len(declarations)),
 	}
 	for _, declaration := range declarations {
 		if declaration == nil || declaration.state == nil || declaration.state.keyspace != p.state.layout.keyspace || declaration.state.config != p.state.description.Config {
@@ -126,7 +137,7 @@ func (r *ExecutorRegistry) StopAdmission() error {
 
 // Status 业务作用：交付本地注册表的真实在途与清理责任，取消不能把仍活动的命令变成已注销。
 // 参数说明: 无。
-// 返回：固定集合大小、撤权、操作在途、待清理和已注销事实，不证明远端节点资格或Handler排干。
+// 返回：固定集合大小、撤权、真实在途、待清理、注销及最后确认的心跳证据；这些历史确认不证明当前远端资格或Handler排干。
 func (r *ExecutorRegistry) Status() (ExecutorRegistryStatus, error) {
 	if r == nil || r.state == nil {
 		return ExecutorRegistryStatus{}, ErrExecutorRegistry
@@ -135,23 +146,31 @@ func (r *ExecutorRegistry) Status() (ExecutorRegistryStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return ExecutorRegistryStatus{
-		KnownWorkers:    len(s.declarations),
-		Withdrawn:       s.withdrawn,
-		OperationActive: s.active,
-		CleanupPending:  s.cleanupPending,
-		Unregistered:    s.unregistered,
+		KnownWorkers:           len(s.declarations),
+		Withdrawn:              s.withdrawn,
+		OperationActive:        s.active,
+		CleanupPending:         s.cleanupPending,
+		Unregistered:           s.unregistered,
+		HeartbeatPending:       s.pendingHeartbeat != nil,
+		ConfirmedRevision:      s.confirmedRevision,
+		ConfirmedFanoutWorkers: len(s.confirmedFanout),
+		RegistrationUncertain:  s.registrationUncertain,
 	}, nil
 }
 
 // begin 业务作用：串行化登记与注销，使全量撤销不越过仍可能发布能力的真实在途命令。
 // 参数说明：
 // - registering：为真时还须持有本地登记准入；注销不受已撤销入口限制。
-// 返回：取得唯一操作责任为nil；已撤权或仍有操作时固定拒绝，不等待、不创建后台工作。
+// 返回：取得唯一操作责任为nil；已撤权、仍有操作或未决心跳未解决时固定拒绝，不等待、不创建后台工作。
 func (s *executorRegistryState) begin(registering bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if registering && s.withdrawn {
 		return ErrExecutorWithdrawn
+	}
+	if registering && s.pendingHeartbeat != nil {
+		// 先解决唯一旧逻辑心跳，不能让一次新登记推进修订后掩盖其未决结局。
+		return ErrExecutorHeartbeatPending
 	}
 	if s.active {
 		return ErrExecutorRegistryBusy

@@ -383,9 +383,13 @@ func observeTransaction(transaction *transactionState, source *dataSourceState, 
 		return
 	}
 	index, level := 0, slog.LevelError
+	if execution, known := cause.(*ExecutionError); known && execution != nil && execution.reason == ErrStatementColumns {
+		// 只识别本包已封闭的列数门禁，业务错误及任意封套不为诊断展开。
+		cause = ErrStatementColumns
+	}
 	if cause == context.Canceled {
 		index, level = 1, slog.LevelDebug
-	} else if cause == context.DeadlineExceeded || cause == ErrStatementResult || cause == ErrStoragePressure || cause == ErrBorrowClosed || cause == ErrBorrowScope || cause == ErrBorrowBusy || cause == ErrBorrowRejected || cause == ErrBorrowUnjoined || cause == ErrTransactionRequired || cause == ErrTransactionSource || cause == ErrTransactionMode || cause == ErrTransactionRollbackOnly || cause == ErrDataSourceClosed || cause == ErrDataSourceAcquire || cause == ErrDataSourceCapacity {
+	} else if cause == context.DeadlineExceeded || cause == ErrStatementResult || cause == ErrStatementColumns || cause == ErrStoragePressure || cause == ErrBorrowClosed || cause == ErrBorrowScope || cause == ErrBorrowBusy || cause == ErrBorrowRejected || cause == ErrBorrowUnjoined || cause == ErrTransactionRequired || cause == ErrTransactionSource || cause == ErrTransactionMode || cause == ErrTransactionRollbackOnly || cause == ErrDataSourceClosed || cause == ErrDataSourceAcquire || cause == ErrDataSourceCapacity {
 		index, level = 1, slog.LevelWarn
 	}
 	if commit == CommitUnknown || rollback == RollbackUnconfirmed {

@@ -82,7 +82,7 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 	sqlite.Xsqlite3_progress_handler(b.tls, b.connection, 1000, nativeFunction(statementProgress), b.connection)
 	var code int32
 	var consumed int
-	statement, consumed, code = b.prepareStatement(plan.sql, budget.evidence)
+	statement, consumed, code = b.prepareStatementMode(plan.sql, budget.evidence, plan.checkColumns)
 	if code != sqlite.SQLITE_OK {
 		return nil, false, nativeStatementFailure(code, budget)
 	}
@@ -135,6 +135,10 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 	columns, err := b.statementColumns(statement, &remaining)
 	if err != nil {
 		return nil, false, err
+	}
+	// 结果形状属于整条语句合同，空结果也须先核对；首个写step、缓存写窗口和业务行交付前拒绝部分意图。
+	if plan.checkColumns && len(columns) != plan.resultColumns {
+		return nil, false, ErrStatementColumns
 	}
 	result = &SQLResult{
 		Columns:  columns,
@@ -288,10 +292,10 @@ func (b *sqliteConnectionBackend) bindValue(statement uintptr, index int32, valu
 // 参数说明：
 // - statement：当前已编译且未finalize的原生statement。
 // - remaining：本次完整结果剩余逻辑字节，包含结构与有效载荷。
-// 返回：独立UTF-8列名；超过1024列、字节不足或原生材料异常时固定拒绝，尚不执行step。
+// 返回：独立UTF-8列名；超过MaxStatementColumns、字节不足或原生材料异常时固定拒绝，尚不执行step。
 func (b *sqliteConnectionBackend) statementColumns(statement uintptr, remaining *int) ([]string, error) {
 	count := int(sqlite.Xsqlite3_column_count(b.tls, statement))
-	if count < 0 || count > 1024 || !claimStatementBytes(remaining, count*int(unsafe.Sizeof(""))) {
+	if count < 0 || count > MaxStatementColumns || !claimStatementBytes(remaining, count*int(unsafe.Sizeof(""))) {
 		return nil, ErrStatementResult
 	}
 	columns := make([]string, count)

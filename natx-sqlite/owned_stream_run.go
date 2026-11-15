@@ -81,6 +81,11 @@ func (s *ownedStreamState) execute(ctx context.Context, connection *Connection, 
 		}
 	}
 	_, err := connection.StreamObserved(ctx, &Statement{state: s.statement}, s.deliver, &StatementObserver{state: s.observer}, report)
+	if fixedStatementReason(err) == ErrStatementColumns {
+		s.mu.Lock()
+		s.columnsRejected = true
+		s.mu.Unlock()
+	}
 	return err
 }
 
@@ -172,6 +177,7 @@ func (s *ownedStreamState) finish(ctx context.Context, reference *fileReference,
 	watchDone := s.watchDone
 	completionScope := s.completionScope
 	report := s.report
+	columnsRejected := s.columnsRejected
 	delivered := s.delivered
 	s.mu.Unlock()
 	if cancel != nil {
@@ -210,7 +216,7 @@ func (s *ownedStreamState) finish(ctx context.Context, reference *fileReference,
 			cancelled = cancelled || borrow.cancellation != nil
 			diagnostic = borrow.cause
 		}
-		if cancelled || diagnostic == context.Canceled || diagnostic == context.DeadlineExceeded || diagnostic == ErrDataSourceClosed || diagnostic == ErrDataSourceCapacity || diagnostic == ErrDataSourceAcquire || diagnostic == ErrTransactionRequired || diagnostic == ErrTransactionForbidden || diagnostic == ErrTransactionSource || diagnostic == ErrTransactionRequirement || diagnostic == ErrBorrowScope || diagnostic == ErrBorrowBusy || diagnostic == ErrBorrowClosed {
+		if cancelled || columnsRejected || diagnostic == context.Canceled || diagnostic == context.DeadlineExceeded || diagnostic == ErrDataSourceClosed || diagnostic == ErrDataSourceCapacity || diagnostic == ErrDataSourceAcquire || diagnostic == ErrTransactionRequired || diagnostic == ErrTransactionForbidden || diagnostic == ErrTransactionSource || diagnostic == ErrTransactionRequirement || diagnostic == ErrBorrowScope || diagnostic == ErrBorrowBusy || diagnostic == ErrBorrowClosed {
 			fileLogger.Warn("SQLite owned stream ended without EOF", "operation", "owned_stream_failed", "source_id", s.source.identity.OwnerID, "stream_id", s.id, "reason", "cancelled_or_rejected", "delivered", delivered)
 		} else {
 			fileLogger.Error("SQLite owned stream failed", "operation", "owned_stream_failed", "source_id", s.source.identity.OwnerID, "stream_id", s.id, "reason", reason, "delivered", delivered)

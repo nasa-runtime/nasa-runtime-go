@@ -711,6 +711,23 @@ _ = result.Rows
 
 `DefaultStatementOptions()` 声明只读、总预算 30 秒、最多 10000 行和 16 MiB 结果。显式 Timeout 为正整毫秒且最多 60 秒，MaxRows 最多 1000000，MaxBytes 最多 64 MiB；都必须为正。结果额度包含列名、列与行结构、每个 `SQLValue` 及其文本/BLOB 载荷，复制前扣费，最多 1024 列。它限制完整逻辑结果与工作量，不承诺 Go 分配器或引擎内部内存等于该数字；宿主仍须限制总在途与持有的计划、结果数量。
 
+需要精确结果形状时，使用
+`NewStatementWithResultColumns(sql, values, options, columns)`，同样只做纯内存冻结。
+columns为零至MaxStatementColumns（1024）的精确列数；零表示必须无结果列，不能用来停用检查。
+SQL、参数、写权限、总预算、单语句及完整结果门禁均与NewStatement相同，StatementOptions不增加新选项。
+原NewStatement继续接受任意符合原结果预算的列数。
+
+声明使用实际prepare后的完整列元数据，在首次step、写入、缓存写窗口及业务行回调之前核对。
+空结果同样必须匹配；只读检查、同步流与拥有型流的派生计划继续保留此合同。
+不匹配返回ErrStatementColumns且无部分结果，该次报告可为Attempted但StepStarted为false，
+该条语句没有因此执行写入；父事务可能已有其它写入，仍须按原事务结果判断真实提交或回滚。
+零列适用于不带RETURNING的命令，RETURNING按其实际结果列核对，不按影响行数推断列数。
+
+精确声明采用禁止step自动重编译的模式。编译后并发schema变化使原VM失效时执行失败，
+不自动换用另一种列形状或重放写入。普通NewStatement保持原自动重编译方式。
+列数不核对名字、类型或业务schema，也不授予后续SQL资格；其它阶段失败仍遵循原MayHaveWritten及
+真实事务证据合同，不能从精确列数声明推断所有执行失败都没有副作用。
+
 `Run` 在同一物理连接上串行执行原生操作，同时最多登记 64 项执行或等待责任。等待原生窗口也消耗原总预算及活动容量。计划与连接都先于任意 context 回调捕获，原请求期限与 Timeout 取更早值，准备、锁等待、VM、完整结果消费、finalize 与最终交付共用这一固定截止点。原生 progress 与 busy 回调只读取固定期限、原 Done 通知和框架停止状态，不进入宿主 context、日志或其它可异常退出的函数。没有假超时后台任务；取消仍等实际原生调用返回，不承诺硬中断文件系统 IO 或单个引擎指令。
 
 单语句边界由实际 SQLite prepare 的尾部编译确认，允许尾部空白、注释及 trigger 内分号，拒绝第二条语句或非法尾部。只读声明须同时通过原生 authorizer 与 `sqlite3_stmt_readonly`，写入必须显式设 `Write: true`，只读文件拒绝写合同。业务不取得事务或维护权限：BEGIN/COMMIT/ROLLBACK/SAVEPOINT、ATTACH/DETACH、TEMP/虚表、独立 PRAGMA、动态扩展及危险文件函数、`_sqlx_migrations` 写入均在真正编译或重新编译时拒绝。单条 ALTER ADD COLUMN CHECK 只允许引擎本身所需的 quick_check，不把该临时权限带给尾部或下一调用。

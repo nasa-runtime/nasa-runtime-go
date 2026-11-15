@@ -24,6 +24,7 @@ const (
 	MaxStatementBytes    = 1024 * 1024
 	MaxStatementInput    = 16 * 1024 * 1024
 	MaxStatementBindings = 32766
+	MaxStatementColumns  = 1024
 	MaxStatementRows     = 1000000
 	MaxStatementOutput   = 64 * 1024 * 1024
 )
@@ -31,6 +32,7 @@ const (
 var ErrStatement = errors.New("natx-sqlite: invalid statement contract")
 var ErrStatementLimit = errors.New("natx-sqlite: statement input limit exceeded")
 var ErrStatementResult = errors.New("natx-sqlite: statement result limit exceeded")
+var ErrStatementColumns = errors.New("natx-sqlite: result column count rejected")
 var ErrStatementAuthority = errors.New("natx-sqlite: statement authority rejected")
 var ErrStatementBindings = errors.New("natx-sqlite: statement bindings rejected")
 var ErrStatementExecute = errors.New("natx-sqlite: statement execution failed")
@@ -62,6 +64,8 @@ type statementState struct {
 	values             []SQLValue
 	options            StatementOptions
 	readonlyCheck      bool
+	checkColumns       bool
+	resultColumns      int
 	stream             *streamPlan
 	historyLayout      bool
 	historyWrite       uint8

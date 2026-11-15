@@ -355,6 +355,16 @@ func (b *sqliteConnectionBackend) prepareFirst(query string) (uintptr, int, int3
 // - evidence：仅本条业务SQL携带的私有证据，nil不记录连接控制或尾部编译。
 // 返回：实际statement、消费字节数及引擎码；失败同步收口部分对象，不返回SQL或引擎错误正文。
 func (b *sqliteConnectionBackend) prepareStatement(query string, evidence *statementEvidence) (uintptr, int, int32) {
+	return b.prepareStatementMode(query, evidence, false)
+}
+
+// prepareStatementMode 业务作用：按结果合同选择冻结编译或普通编译，精确列数不能被step中的自动重编译替换。
+// 参数说明：
+// - query：完整且已受限的候选SQL。
+// - evidence：可选业务尝试证据，仍紧邻实际编译登记。
+// - fixedColumns：true使用禁止step自动重编译的模式，schema变化时失败而不执行另一种结果形状。
+// 返回：原实际statement、消费字节及引擎码；失败同步finalize部分对象，普通模式保持既有自动重编译合同。
+func (b *sqliteConnectionBackend) prepareStatementMode(query string, evidence *statementEvidence, fixedColumns bool) (uintptr, int, int32) {
 	text, err := libc.CString(query)
 	if err != nil {
 		return 0, 0, sqlite.SQLITE_NOMEM
@@ -367,7 +377,13 @@ func (b *sqliteConnectionBackend) prepareStatement(query string, evidence *state
 	}
 	defer libc.Xfree(b.tls, output)
 	evidence.begin()
-	code := sqlite.Xsqlite3_prepare_v3(b.tls, b.connection, text, int32(len(query)+1), 0, output, output+width)
+	var code int32
+	if fixedColumns {
+		// 列元数据核对后不能在首次step暗中换用新schema的VM；旧编译失效只交付失败，不重放SQL或写入。
+		code = sqlite.Xsqlite3_prepare(b.tls, b.connection, text, int32(len(query)+1), output, output+width)
+	} else {
+		code = sqlite.Xsqlite3_prepare_v3(b.tls, b.connection, text, int32(len(query)+1), 0, output, output+width)
+	}
 	statement := nativeRead[uintptr](output)
 	tail := nativeRead[uintptr](output + width)
 	if code != sqlite.SQLITE_OK || tail < text || tail > text+uintptr(len(query)) {

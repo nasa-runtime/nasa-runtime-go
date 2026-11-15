@@ -249,7 +249,7 @@ func logBorrowFailureGate(gate *nalog.EventGate, operation string, sourceID uint
 	level, category := slog.LevelError, "execution_failed"
 	if reason == context.Canceled {
 		level, category = slog.LevelDebug, "canceled"
-	} else if reason == context.DeadlineExceeded || reason == ErrStatementResult || reason == ErrStoragePressure || reason == ErrBorrowClosed || reason == ErrBorrowScope || reason == ErrBorrowBusy || reason == ErrBorrowUnjoined || reason == ErrBorrowRejected || reason == ErrTransactionRequired || reason == ErrTransactionForbidden || reason == ErrTransactionRequirement || reason == ErrTransactionSource || reason == ErrDataSourceClosed || reason == ErrDataSourceAcquire || reason == ErrDataSourceCapacity {
+	} else if reason == context.DeadlineExceeded || reason == ErrStatementResult || reason == ErrStatementColumns || reason == ErrStoragePressure || reason == ErrBorrowClosed || reason == ErrBorrowScope || reason == ErrBorrowBusy || reason == ErrBorrowUnjoined || reason == ErrBorrowRejected || reason == ErrTransactionRequired || reason == ErrTransactionForbidden || reason == ErrTransactionRequirement || reason == ErrTransactionSource || reason == ErrDataSourceClosed || reason == ErrDataSourceAcquire || reason == ErrDataSourceCapacity {
 		level, category = slog.LevelWarn, "admission_rejected"
 	}
 	if decision := gate.Failure(); decision.Emit {

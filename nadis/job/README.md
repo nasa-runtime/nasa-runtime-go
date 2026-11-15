@@ -151,6 +151,32 @@ STALE、DELETED为有界WARN，CONFLICT、来源拒绝及Unknown为有界ERROR�
 默认日志不含任务名、定义、Schema、键或底层错误正文。当前只有定义登记，
 尚无暂停、恢复、删除或同修订冲突处置入口，也不登记Worker、消费任务、获得租约或开放本地执行路由。
 
+## 定义读取快照
+
+`Layout.ReadDefinition(ctx, name)`只读取已存在且匹配的共同布局；不创建marker，也不执行登记或补偿。
+名称须已经规范，期限和来源容量规则与其它持久操作相同。基础marker缺失返回ErrLayoutUnconfirmed，
+不一致返回ErrLayoutMismatch，不能把无法确定布局解释为任务不存在。
+
+先只读核对marker，再在一个同slot的MULTI/EXEC中取得八个固定核心字段、定义键EXISTS、
+jobs集合成员和schedule分数，避免将并发更新的不同瞬间拼成一份快照。
+只有定义键确实不存在、全部投影字段为空且两个索引均无成员时才返回nil、nil；
+存在但缺少关键字段的hash、孤立索引、非法状态或整数返回ErrDefinitionRecord，不交付部分快照。
+来源先于其它字段完整性检查；已有非空schedulerQualifier不同返回ErrDefinitionRecordSource，不交付另一来源材料。
+命令或异常失败返回ErrDefinitionRead，不能把读取不可用当成未命中；正常取消使用上下文拒绝，不机械记录ERROR。
+
+返回的DefinitionRecord只保存不可变核心投影，Description交付独立值，包括原来源、namespace、任务名、
+shard、ScheduleType、State、Revision、完整Digest、NextFireAt、JobListed、Scheduled及实际ScheduleScore。
+正修订与非负时刻遵守共同精确整数范围，摘要要求完整64字符小写hex；摘要仅作为已存字段读取，
+不会在此重新校验完整定义、Schema或业务契约。核心读取不重建UTC定义，因此可以观察已有IANA定义的核心事实，
+不能从可读取CRON类别推导Go已提供命名时区计算。
+
+JobListed与Scheduled分别是该事务中的实际成员事实，Scheduled为false时ScheduleScore为0。
+NextFireAt和ScheduleScore分别保留，不静默对齐；读取不替持久控制协议解释它们差异的原因，
+也不把观察值包装成可执行、已恢复或索引一致的授权标记。快照随后可能过期，
+不能据此绕过共享脚本的来源、修订、状态、score或租约复验。
+记录不保留客户端，不是可传给Register的Definition；默认格式化与结构日志只有固定类型摘要。
+读取拒绝与恢复通过nalog固定来源限频，正常未命中和普通成功不产生逐次故障日志。
+
 ## UTC数字Cron
 
 DefinitionConfig.Cron接受恰好六段的秒、分、时、日、月、星期，最多1024原始字节。
@@ -412,5 +438,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
 当前提供来源绑定、共同基础布局确认、含UTC数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
-执行共同布局确认与定义登记脚本，Worker能力登记、调度、执行或接管尚未提供。
+执行共同布局确认、定义登记及定义核心快照读取，Worker能力登记、调度、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

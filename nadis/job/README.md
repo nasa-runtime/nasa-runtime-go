@@ -4,6 +4,32 @@
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
 本包提供纯内存协议值、不可变非Cron定义、身份与键布局，不连接Redis，不启动调度器、执行器、续租或Fanout任务。
 
+## 显式载荷与严格JSON
+
+`NewPayload(PayloadConfig)`冻结SchemaID、WireCodec及原始Bytes，每次读取Bytes都取得独立副本。
+MaxBytes为0时使用DefaultPayloadBytes，即65536字节；可显式设为正值，最多MaxPayloadBytes，即16MiB。
+容量在复制或解析前核对，输入字节在构造期间不能并发修改。
+SchemaID必须是非空规范文本，遵守定义Schema的UTF8、1024字节及控制字符限制，
+载荷入口不会裁剪或以任务名补齐Schema，以免把另一份合同静默视为相同。
+JSON自动通过严格结构检查；RAW与Protobuf保留包括零字节、非UTF8和空正文在内的全部原始字节，不推断消息类型。
+
+`Payload.Description()`显式返回Schema、编码和大小，默认格式化及结构日志只显示固定类型摘要。
+`Payload.Base64()`使用标准Base64字母表和填充，与原始字节逐一对应；不重排JSON或重新序列化业务值。
+载荷不提供自动JSON信封编码，调用方须使用对应持久协议要求的字段，不能依赖Go对[]byte的默认JSON表示。
+
+`ValidateJSONPayload(body)`检查单个完整JSON值，不要求对象根，也不绑定静态业务类型。
+要求合法UTF8、完整Unicode代理对、有限数值，禁止BOM和尾随值；根深度为0，最大深度64。
+容器、标量和对象键共同计入100000节点上限，正文最多16MiB；相同对象内解码后重名的键拒绝，
+任意层级的精确@class和@type字段拒绝。空键、合法转义控制字符键、带点或方括号的键保持普通业务名称。
+错误固定为ErrPayload，不包含原文、Schema、键名或底层解析错误。
+此结构门禁与Rust严格载荷合同一致；Java当前JSON入口对重复键、尾随值和部分Unicode、预算输入有更宽接受范围，
+不能从正常载荷相同推导所有非法输入的三端裁决相同。
+
+`Definition.ValidatePayload(payload)`精确比较原定义Schema及允许的编码集合；
+大小写、外围空白和Schema正文都不转换，正文可解析不能替代精确合同。
+此检查只覆盖已冻结的本地声明，不验证业务字段、远端登记、能力存活或当前提交权限；
+后续提交仍须核对运行时参数预算和持久状态。当前不调用业务序列化器、解码器或Handler。
+
 ## 不可变非Cron定义
 
 先通过`DefaultDefinitionConfig(name)`取得独立配置，再显式调整并交给原`Keyspace.NewDefinition(config)`。

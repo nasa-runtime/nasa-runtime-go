@@ -20,7 +20,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 | ID | `WorkerIDNamespace.AllocateManaged` | 永久消耗 workerId，受管生成器限制批量和逻辑超前 |
 | 搜索 | `search.Bind[T]` | 需要 Redis Search，JSON 能力另需对应模块 |
 | 分区流 | `partition.PollCoordinator` | 持有任期、PEL 恢复、业务执行与 ACK 责任分别建模 |
-| RedisJob定义与协议 | `job.DefaultDefinitionConfig`、`Keyspace.NewDefinition`、`job.ParseState`、`job.NewKeyspace` | 不可变非Cron定义、封闭线名、稳定运行身份与原来源同slot索引，声明和键名不授予执行权，见[协议边界](job/README.md) |
+| RedisJob定义与协议 | `job.DefaultDefinitionConfig`、`Keyspace.NewDefinition`、`job.NewPayload`、`job.NewKeyspace` | 不可变非Cron定义、严格JSON载荷、封闭线名、稳定运行身份与原来源同slot索引，声明和键名不授予执行权，见[协议边界](job/README.md) |
 
 ## 锁、权威与失败
 

@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读游标消费、单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受检JSON文本列解码、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读游标消费、单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -193,6 +193,23 @@ Row 仅在本次 Decode 返回之前有效。Columns 交付独立列名切片，
 Options 必须为完整合法的 StatementOptions，建议从 DefaultStatementOptions 开始设置。普通 NewQuery/NewScalarQuery 的 Write 必须为 false，实际只读性还由原生 authorizer 和 statement readonly 检查；写命令与显式 RETURNING 构造器必须声明 Write=true，写返回还要求 mandatory 和双影响量门禁。
 
 Timeout 从每次方法调用开始固定，取请求、来源和方法期限的更早值，覆盖取池、SQL、映射及同步收尾，不按行续期。MaxRows、MaxBytes 等原生限制针对完整 SQL 结果；任意业务类型 T、Decode 闭包及其自行分配的对象内存由应用负责，这些原生预算不构成业务对象大小上限。Decode 必须同步完成并响应 context，组件不会启动后台解码任务制造已退出的假象。
+
+## 受检JSON文本列解码
+
+`NewJSONDecoder[T](column, core.JSONCacheCodecConfig)`纯内存冻结非负列位置和JSON的正字节、深度及
+节点预算，返回可直接赋给QueryConfig.Decode的同步函数。宿主UnmarshalJSON在原Mapper解码范围内
+执行，其panic、Goexit及全部defer沿原调用栈和Source实际责任；拥有型流同样通过Next任务收据等待，
+不会因取消而提前归还尚未退出的宿主责任。配置不安装缓存或重新创建SQL资格。
+
+只接受SQLite Text，SQL NULL、Integer、Real和BLOB返回ErrJSONColumn；Text中的JSON null与SQL NULL
+分别处理，前者按Go目标类型的JSON映射解码。原Row.Value的封闭、列及读取首错保持，目标列超MaxBytes
+先于额外文本复制拒绝，来源及statement的累计结果额度仍独立生效。字节、深度或节点超量不进入宿主
+类型方法。任何解码失败不交付部分T，原事务吞错仍保留失败并回滚先前写入。
+
+解码复用Core严格JSON合同：完整单值、有效UTF8、成对surrogate、唯一对象成员及有界形状；重复成员
+直接拒绝，而Rust serde默认对象会保留后值。Go目标字段、数值及自定义Unmarshal语义由Go类型声明
+决定，不推断与任意Rust DTO相同，也不自动执行必填字段或业务schema校验。返回原因沿原codec固定壳
+保留，映射观察不通过宿主错误方法推断类别或展开正文。
 
 ## 稳定枚举绑定与解码
 

@@ -43,6 +43,23 @@ maxAttempts、retryDelay、contractRevision、schemaId、编码集合、receiptT
 构造不写入布局marker、不登记定义或能力、不安装Handler、不检查集群同修订冲突，也不取得调度权。
 定义摘要表达声明内容，不证明记录已经持久化、契约兼容或任何执行责任已经完成。
 
+## 非Cron调度时刻
+
+`Definition.NextFireAt(logicalFireAt)`对固定频率与固定延迟返回逻辑毫秒加原间隔，
+不以扫描时间替换上一个逻辑时刻。`Definition.FirstFireAtAfter(logicalFireAt, redisNow)`用于跨过闲置窗口：
+固定频率保持原锚点网格，结果至少推进一格且严格晚于redisNow；固定延迟返回redisNow加原间隔。
+两者工作量不随遗漏周期数增加。手工与FanoutOnly都返回0，表示没有自动调度时刻。
+
+计算使用完整int64毫秒，不读取本地时钟、不转换时区、不循环逐格追赶。
+差值、步数、正跨度及最终和都须可表示；任何溢出返回固定ErrScheduleTime及0，不交付环绕结果。
+固定频率以向下取整计算负距离，再保证至少推进一格；即使redisNow早于锚点也不返回原锚点。
+Java在部分差值溢出输入上采用BigInteger，这部分不在Go接受范围内；
+Rust的步数饱和在极值处可能返回redisNow本身，Go依据严格前进合同拒绝这类输入。
+正常共同可表示范围的网格与两端一致，不能把额外极值接受范围视为相同。
+
+redisNow由调用方提供，函数不核对它是否来自Redis TIME，也不检查租约、角色、持久score精度或fencing。
+返回时刻不能直接证明允许写入schedule；固定延迟从真实终态重新建立的持久责任仍由对应运行状态机承担。
+
 ## 名称与固定键布局
 
 `NewKeyspace(KeyspaceConfig)`冻结Qualifier、Namespace、ShardCount和FanoutBucketCount。

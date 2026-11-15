@@ -749,7 +749,7 @@ Close 等待超时都不能提前释放真实 statement、池容量及文件权�
 环境事务、普通借用、其它来源或后端的域都拒绝，不通过后台独立连接逃逸，并保留原活跃域失败。
 确认无SQL域后，只为这一独立只读操作创建私有标准context，不向worker转授调用方Value或借用能力。
 原Deadline和Done在首次读取时固定，总期限从Start开始取请求、Source和Statement的更早值，
-覆盖取池、SQL、消费等待和同步收尾。单个取消转发器只等待原Done，不在后台执行宿主context方法；
+覆盖取池、SQL、消费等待和同步收尾。单个取消转发器只等待首次原Done、Source停止或私有Done，不在后台执行宿主context方法；
 本流停止后也须实际等待转发器退出。
 
 Start成功表示已准入并启动单个worker，不保证已取得连接、prepare成功或已有首行。
@@ -803,6 +803,28 @@ Delivered记录已经交付的部分行；Buffered最多1，终态清空。Inter
 原公开observer后来重赋值不改变该流归属；nil或零观察器保持无统计执行。只有真实prepare才登记
 原生尝试，构造、未开始Close、传播拒绝及取池前拒绝不产生事件。观察容量不能登记时只累计原
 Skipped，实际只读SQL及原生报告继续按原资格执行。
+
+需要在原来源责任内接线生命周期观察时，使用
+`NewOwnedStreamWithConfig(source, statement, OwnedStreamConfig)`。Config的Observer与上述原生观察相同，
+OnEntered和OnNativeCompleted均可为空，函数值在纯构造时固定，不在构造或未开始Close时执行。
+回调闭包捕获的可变对象仍由应用负责同步。
+
+OnEntered的类型为 `func(context.Context) error`，只在取得真实原借用后、业务prepare前同步调用一次。
+context保留该实际普通借用与原固定预算，不能用Source.Run取得独立连接；回调返回错误或异常时
+原Source保留失败，尚未prepare不产生原生尝试或完成回调。原生执行时长不包含开始回调占用，
+流或逻辑观察可使用这一明确边界区分取池等待与实际执行范围。
+
+OnNativeCompleted的类型为 `func(context.Context, StatementReport)`，仅实际prepare过时调用一次，
+位于原生及Source正文全部defer退出后、本流来源引用归还之前。此时原生统计可以已完成，
+控制端Finished和NativeReport最终副本仍未发布；回调及其defer结束之前，Source.Close继续等待。
+报告按值交付，改写不会改变原事实。回调context保留原标准总期限与取消树，但SQL域来自已封闭借用，
+不能重新借用、执行SQL或恢复旧连接权限，也不会把拒绝作用到后来复用的借用。
+本阶段可同步输出诊断或接线只读观察，不保留游标或连接，不在来源之外补造已排干的回调工作。
+
+Source停止、原取消或操作期限会通知完成context；收尾已经封口时Close仍可通知取消，
+但不强制结束忽略context的回调。所有回调须同步完成并等待其派生工作，不能用无期限预算等待
+自身流或来源关闭。worker回调panic/Goexit只留下固定中断及Interrupted，已确认的原SQL首错优先保留；
+原生报告不因后续回调异常改写。回调及终态日志之后继续复验原来源与总预算，失效时拒绝迟到EOF。
 
 所有OwnedStream都可调用 `NativeReport()`，返回 `(StatementReport, bool, error)`。
 报告位置由worker私有持有，本流尚未Finished时只返回零报告、false、nil；真实收尾后才返回

@@ -36,30 +36,33 @@ type OwnedStreamSnapshot struct {
 }
 
 type ownedStreamState struct {
-	mu          sync.Mutex
-	id          uint64
-	source      *dataSourceState
-	statement   *statementState
-	observer    *statementObserverState
-	report      StatementReport
-	packets     chan *ownedStreamPacket
-	done        chan struct{}
-	changed     chan struct{}
-	claimed     bool
-	started     bool
-	launched    bool
-	stopped     bool
-	sealed      bool
-	finished    bool
-	interrupted bool
-	reading     bool
-	auxiliary   int
-	delivered   uint64
-	err         error
-	cancel      context.CancelFunc
-	watchDone   chan struct{}
-	nextFault   nalog.EventGate
-	waitFault   nalog.EventGate
+	mu                sync.Mutex
+	id                uint64
+	source            *dataSourceState
+	statement         *statementState
+	observer          *statementObserverState
+	report            StatementReport
+	onEntered         func(context.Context) error
+	onNativeCompleted func(context.Context, StatementReport)
+	completionScope   context.Context
+	packets           chan *ownedStreamPacket
+	done              chan struct{}
+	changed           chan struct{}
+	claimed           bool
+	started           bool
+	launched          bool
+	stopped           bool
+	sealed            bool
+	finished          bool
+	interrupted       bool
+	reading           bool
+	auxiliary         int
+	delivered         uint64
+	err               error
+	cancel            context.CancelFunc
+	watchDone         chan struct{}
+	nextFault         nalog.EventGate
+	waitFault         nalog.EventGate
 }
 
 type ownedStreamPacket struct {
@@ -80,6 +83,20 @@ type ownedStreamPacket struct {
 // - statement：原不可变只读业务语句，拒绝写声明、资格检查与已有流计划。
 // 返回：尚未开始且只有一个行槽的独立控制端，不执行SQL或调用宿主；须显式Start或Close，不安装全局注册或终结器。
 func NewOwnedStream(source *DataSource, statement *Statement) (*OwnedStream, error) {
+	return NewOwnedStreamWithConfig(source, statement, OwnedStreamConfig{})
+}
+
+// NewOwnedStreamWithConfig 业务作用：纯内存冻结原来源、只读语句及可选生命周期观察，使回调始终属于本流真实来源责任。
+// 参数说明：
+// - source：原已准备来源，不转移owner。
+// - statement：原完整只读业务计划，不接纳写声明或只读资格检查。
+// - config：可选原生观察器、取池后同步开始回调及原生结束观察回调，函数值在交付前固定。
+// 返回：未开始控制端；不执行SQL、回调或IO，回调闭包自身并发与稳定性由调用方保证。
+func NewOwnedStreamWithConfig(source *DataSource, statement *Statement, config OwnedStreamConfig) (*OwnedStream, error) {
+	var observer *statementObserverState
+	if config.Observer != nil {
+		observer = config.Observer.state
+	}
 	if source == nil || source.state == nil || statement == nil || statement.state == nil || statement.state.options.Write || statement.state.readonlyCheck || statement.state.stream != nil {
 		return nil, ErrOwnedStream
 	}
@@ -95,12 +112,15 @@ func NewOwnedStream(source *DataSource, statement *Statement) (*OwnedStream, err
 		}
 	}
 	return &OwnedStream{state: &ownedStreamState{
-		id:        id,
-		source:    source.state,
-		statement: statement.state,
-		packets:   make(chan *ownedStreamPacket, 1),
-		done:      make(chan struct{}),
-		changed:   make(chan struct{}),
+		id:                id,
+		source:            source.state,
+		statement:         statement.state,
+		observer:          observer,
+		onEntered:         config.OnEntered,
+		onNativeCompleted: config.OnNativeCompleted,
+		packets:           make(chan *ownedStreamPacket, 1),
+		done:              make(chan struct{}),
+		changed:           make(chan struct{}),
 	}}, nil
 }
 
@@ -111,16 +131,9 @@ func NewOwnedStream(source *DataSource, statement *Statement) (*OwnedStream, err
 // - observer：可选原固定原生观察器，nil或零值保持无统计执行，观察不可登记不改变SQL裁决。
 // 返回：与NewOwnedStream相同的未开始控制端，不登记原生尝试；报告只通过完成后的NativeReport副本读取。
 func NewOwnedStreamObserved(source *DataSource, statement *Statement, observer *StatementObserver) (*OwnedStream, error) {
-	var native *statementObserverState
-	if observer != nil {
-		native = observer.state
-	}
-	stream, err := NewOwnedStream(source, statement)
-	if err != nil {
-		return nil, err
-	}
-	stream.state.observer = native
-	return stream, nil
+	return NewOwnedStreamWithConfig(source, statement, OwnedStreamConfig{
+		Observer: observer,
+	})
 }
 
 // NativeReport 业务作用：在本流真实收尾后复制同一次原生窗口证据，不开放后台仍在写入的报告位置。
@@ -196,6 +209,8 @@ func (s *OwnedStream) Start(ctx context.Context) (err error) {
 		defer close(watchDone)
 		select {
 		case <-parentDone:
+			cancel()
+		case <-state.source.stopped:
 			cancel()
 		case <-bound.Done():
 		}
@@ -329,11 +344,20 @@ func (s *OwnedStream) StopAdmission() {
 	}
 	state := s.state
 	state.mu.Lock()
-	if state.stopped || state.sealed {
+	if state.stopped || state.finished {
 		state.mu.Unlock()
 		return
 	}
 	state.stopped = true
+	if state.sealed {
+		// 已封口的完成观察仍须接收取消；不再登记新输出，避免关闭等待与收尾互等。
+		cancel := state.cancel
+		state.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
 	state.auxiliary++
 	finish := !state.claimed
 	state.claimed = true

@@ -55,6 +55,15 @@ func (s *ownedStreamState) run(ctx context.Context, reference *fileReference) {
 		s.finish(ctx, reference, cause, !returned, report.Outcome == StatementCancelled)
 	}()
 	cause = (&DataSource{state: s.source}).WithExecution(ctx, TransactionForbidden, func(bound context.Context, connection *Connection) error {
+		s.mu.Lock()
+		s.completionScope = bound
+		s.mu.Unlock()
+		// 取池后的观察仍在原普通借用内；失败必须保留原域拒绝，不能继续进入业务prepare。
+		if s.onEntered != nil {
+			if err := s.onEntered(bound); err != nil {
+				return err
+			}
+		}
 		_, err := connection.StreamObserved(bound, &Statement{state: s.statement}, s.deliver, &StatementObserver{state: s.observer}, &report)
 		return err
 	})
@@ -134,6 +143,8 @@ func (s *ownedStreamState) finish(ctx context.Context, reference *fileReference,
 	}
 	cancel := s.cancel
 	watchDone := s.watchDone
+	completionScope := s.completionScope
+	report := s.report
 	delivered := s.delivered
 	s.mu.Unlock()
 	if cancel != nil {
@@ -145,6 +156,21 @@ func (s *ownedStreamState) finish(ctx context.Context, reference *fileReference,
 			cancel()
 			<-watchDone
 		}()
+	}
+	if s.onNativeCompleted != nil && report.Attempted {
+		if ctx == nil || completionScope == nil {
+			// 缺少原执行域证据时不能为观察回调新建独立SQL资格，原首错仍优先保留。
+			interrupted = true
+			if cause == nil {
+				cause = ErrOwnedStreamInterrupted
+			}
+		} else {
+			// 来源正文已封闭原借用，保留其拒绝标记，观察阶段不能重新取得SQL执行资格。
+			s.onNativeCompleted(ownedStreamCompletionContext{
+				Context: ctx,
+				scope:   completionScope,
+			}, report)
+		}
 	}
 	if cause != nil {
 		reason := "execution_failed"

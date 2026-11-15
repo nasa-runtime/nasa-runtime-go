@@ -272,6 +272,45 @@ INFO记录实际创建/采用回执及回执恢复，WARN记录未命中、准�
 固定来源限频并保留抑制数；不记录requestID、runId、消息ID、任务名、schema、载荷或任意错误正文。
 回执默认格式化及结构日志为固定摘要，只有显式字段读取交付运行身份。
 
+## 有界只读到期扫描
+
+`layout.ScanScheduleDue(ctx, shard, limit)`在原来源与明确调度分片读取有限候选，不搜索其它分片。
+limit须为1至MaxScheduleScanItems，即4096，越界返回ErrScheduleScanInput，不隐式截断或把0解释为不限量。
+这是单次读取上限；RuntimeConfig.ScanBatchSize的声明不会自动启动扫描循环或改变此入口的界限。
+ctx须存活且剩余期限最多30秒，同来源容量保留到真实命令、解释和日志退出；正常取消不交付迟到快照或释放未退出额度。
+
+先GET复验既有基础marker，缺席或不一致沿用ErrLayoutUnconfirmed、ErrLayoutMismatch，不创建marker。
+随后在原schedule和control同slot的一个Lua调用内读取TIME、ZRANGEBYSCORE的有限到期项、ZRANGE的全索引最小score，
+以及namespaceState和每个本批候选的definitionRevision。快照不会移除、重排或推进索引，也不写入Run或消息。
+基础marker和分片读取分别执行，不能当作跨slot全局事务或持续布局锁。
+
+候选按score升序、同score按成员原始ASCII字节顺序交付，不能重复，数量不得超过本次limit。
+任务名须为共同规范名称并按原布局映射到该分片；所选定义的source和jobName须匹配，修订须为规范正整数。
+只检查本批候选和最小score，不扫描所有未来成员、重建完整定义、过滤定义状态或验证其完整语义摘要。
+例如暂停定义仍残留在schedule时，扫描继续报告它；真正触发必须重新复验定义状态、修订、score、合同与命名空间门禁。
+
+Redis时刻和返回的score须为共同精确正整数，修订不得超过MaxPersistentInteger。
+文本数值要求规范十进制；后端Lua返回原生数值score时，先确认其为精确正整数再转为规范文本，
+小数和越界值在RESP交付前拒绝，避免Lua数值序列化截断后看似合法。
+脚本在返回前限制名称最多128字节、数值最多16字节，并限制所选定义的来源和名称字段读取。
+这些门禁限制返回材料，不限制Redis已存储的其它内容、ZSET检索内部工作内存或进程RSS。
+脚本增加了来源、字节和数值约束，参数也增加原source，与原scan_due的字节和宽接受范围不同。
+
+ScheduleDueSnapshot的Description显式返回来源、namespace、shard、RedisNow、HasNext、NextFireAt、NamespaceState及独立Entries副本。
+空索引仍返回完整快照：HasNext=false、NextFireAt=0、Entries为空；正常空批次不作为故障。
+HasNext=true表示索引存在最小score，它可能已经到期，不能把NextFireAt当成所有到期项处理完后的未来时刻。
+有到期候选时首项score必须等于最小值，每项不晚于同次RedisNow；空批次不能同时声称最小值已到期。
+
+Control确实缺席才按ENABLED解释，已有残缺或未知状态拒绝；支持ENABLED和PAUSED两种观测状态。
+PAUSED时仍返回原候选和最小score，调用方须保留调度事实，不能因读到候选而绕过暂停。
+原Rust和Java解析器将未知namespace状态映射为关闭，Java还可忽略不完整尾部三元组并把部分缺数值视为零，
+Go对此返回ErrScheduleScanRecord，不能从正常字段一致推导非法响应也完全一致。
+
+命令或异常失败返回ErrScheduleScanRead；所选定义来源缺席或不符为ErrScheduleScanSource；字段、顺序、预算或时刻关系不成立为ErrScheduleScanRecord。
+任何失败都不交付部分候选，不改写、跳过或删除异常成员。零快照拒绝，默认格式化及结构日志不展开任务列表或时刻材料。
+固定分类限频观察读取、来源与协议拒绝，布局缺席和容量为WARN，其它读取拒绝为ERROR；空批次及正常取消不升级错误。
+后续可解释快照产生INFO回执恢复，不代表获得调度领导权、执行租约或完整节点资格；日志不含任务名、时刻、修订或底层错误正文。
+
 ## 不可变定义
 
 先通过`DefaultDefinitionConfig(name)`取得独立配置，再显式调整并交给原`Keyspace.NewDefinition(config)`。
@@ -750,6 +789,6 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
-执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取和幂等手工Run创建；
+执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建和有界到期观察；
 Worker能力登记、自动调度、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

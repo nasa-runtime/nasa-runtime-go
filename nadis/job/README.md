@@ -1,8 +1,8 @@
 # RedisJob状态与固定键布局
 
-导入`nasa/nadis/job`，显式核对RedisJob持久记录中的状态与Handler结果，并为固定来源派生共享索引键。
+导入`nasa/nadis/job`，显式核对RedisJob持久状态、派生稳定运行身份，并为固定来源定位共享索引键。
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
-本包提供纯内存协议值与不可变键布局，不连接Redis，不启动调度器、执行器、续租或Fanout任务。
+本包提供纯内存协议值、身份与不可变键布局，不连接Redis，不启动调度器、执行器、续租或Fanout任务。
 
 ## 名称与固定键布局
 
@@ -34,6 +34,36 @@ Go数量范围限定在Java正int与Rust正u32的共同表示范围内，不把R
 
 已有持久状态时，名称、分片数和桶数必须与原布局合同一致；Config和layout键名不构成布局验证。
 本包不写入或检查marker，不授予调度、注册或脚本执行权，不能修改数量后直接接管旧命名空间。
+
+## 稳定运行身份
+
+以下入口采用共享字段次序，每个UTF8字段先写四字节大端字节长度，再写正文，随后计算SHA-256。
+不加入本地前缀、分隔符、随机数、扫描时间、时区或语言标签。
+名称要求已经规范，不在身份阶段去空白；零布局不使用默认来源。
+
+| 入口 | 身份材料与输出 |
+| --- | --- |
+| Keyspace.ScheduledRunID | qualifier、namespace、jobName、完整十进制logicalFireAt、triggerType；前16字节小写hex |
+| Keyspace.ManualRunID | qualifier、namespace、jobName、MANUAL、requestID；前16字节小写hex |
+| FanoutID | 根Run身份、完整十进制rootAttempt；前16字节小写hex |
+| ShardRunID | Fanout身份、完整十进制seq；前16字节小写hex |
+| WorkerKey | Worker规范名称；完整32字节小写hex，source隔离由外层Keyspace前缀承担 |
+| Keyspace.ExecutionKey | qualifier:namespace:fanoutID:seq明文，不取摘要 |
+
+调度triggerType只接CRON、FIXED_RATE、FIXED_DELAY和MISFIRE，补偿触发与常规触发可具有不同Run身份。
+logicalFireAt按int64完整参与计算，表示逻辑毫秒；身份计算不验证时刻是否可写入Redis调度状态。
+手工requestID为规范名称，重试保持原值，payload与观测时刻不在该身份中；
+同requestID改变payload时须由后续持久协议检测冲突，摘要本身不完成去重或重试裁决。
+
+根Run和Fanout身份须为32字符小写hex；只核对格式，不证明记录存在或属于当前source。
+rootAttempt先限定为1至2147483647，seq要求非负int64，拒绝后不返回部分身份。
+序号不经过浮点或窄化；真实分片总数、持久整数范围和任务所有权须由对应运行协议另行验证。
+批次内重发与重新分配保留原Fanout身份和seq；根attempt变化会形成新批次，
+不能据executionKey推导跨根重试只执行一次。
+
+身份字段的边界保持独立，namespace含冒号时也不与任务名压成相同材料。
+布局数量不参与Run身份，身份相同不证明持久布局一致。
+这些摘要不使用认证密钥，不提供认证、租约、fencing或外部写入授权，不改变未知执行结局。
 
 ## 封闭名称
 
@@ -118,5 +148,5 @@ func main() {
 RUNNING不授予业务写权，终态记录也不证明本地Handler及全部defer已退出。
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
-当前只提供固定索引键组，尚不提供任务或Run记录键、任务定义、运行身份、共享Lua调用、Worker能力登记、调度、执行或接管。
+当前提供固定索引键组与稳定身份，尚不提供任务或Run记录键、任务定义、共享Lua调用、Worker能力登记、调度、执行或接管。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

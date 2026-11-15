@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"time"
 
 	"nasa/nalog"
 	core "nasa/namapper-core"
@@ -35,6 +36,7 @@ type cachedQueryState[T any] struct {
 	cache      core.SingleFlightMapperL2Cache
 	codec      core.CacheCodec[[]T]
 	bindings   core.CacheSQLBindings
+	parameters []core.CacheSQLParameter
 	suffix     *core.CacheSQLSuffix
 	generation sqlite.CacheGenerationReader
 	namespace  string
@@ -71,7 +73,7 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // - query：原静态只读查询，仍拒绝动态、写返回及mandatory缓存声明。
 // - config：完整原来源缓存、codec、业务域、参数、TTL及错误政策。
 // - shape：原固定集合、首行或标量结果形状。
-// - checkedArguments：仅新快照入口允许显式JSON声明，其余类型与原入口一致。
+// - checkedArguments：仅快照入口允许JSON及明确日期时间声明，其余类型与原入口一致。
 // 返回：原不可变缓存声明或固定拒绝，不执行SQL或访问缓存后端，不转授Source权限。
 func prepareCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T], shape cacheQueryShape, checkedArguments bool) (*CachedQuery[T], error) {
 	if ctx == nil || query == nil || query.state == nil || config.Cache == nil || config.Codec == nil || config.Catalog == nil {
@@ -89,13 +91,14 @@ func prepareCachedQuery[T any](ctx context.Context, query *Query[T], config Cach
 		observePreparation(false)
 		return nil, ErrInvalid
 	}
-	for _, parameter := range config.Parameters {
-		if parameter.Kind != core.CacheSQLInt64 && parameter.Kind != core.CacheSQLFloat64 && parameter.Kind != core.CacheSQLText && parameter.Kind != core.CacheSQLBytes && !(checkedArguments && parameter.Kind == core.CacheSQLJSON) {
+	parameters := append([]core.CacheSQLParameter(nil), config.Parameters...)
+	for _, parameter := range parameters {
+		if !cachedParameterSupported(parameter.Kind, checkedArguments) {
 			observePreparation(false)
 			return nil, ErrInvalid
 		}
 	}
-	bindings, err := core.NewCacheSQLBindings(config.Parameters)
+	bindings, err := core.NewCacheSQLBindings(parameters)
 	if err != nil {
 		observePreparation(false)
 		return nil, err
@@ -147,6 +150,7 @@ func prepareCachedQuery[T any](ctx context.Context, query *Query[T], config Cach
 		cache:      cache,
 		codec:      codec,
 		bindings:   *bindings,
+		parameters: parameters,
 		suffix:     suffix,
 		generation: *reader,
 		errors:     config.CacheErrors,
@@ -223,7 +227,7 @@ func (s *cachedQueryState[T]) arguments(args []sqlite.SQLValue) ([]sqlite.SQLVal
 	return s.argumentPlan(bound)
 }
 
-// argumentPlan 业务作用：在原声明门禁后从同一规范快照取得SQL值及缓存字段，JSON正文不重新解析或按Text猜测身份。
+// argumentPlan 业务作用：在原声明门禁后从同一规范快照取得SQL值及缓存字段，不按Text猜测JSON或日期时间身份。
 // 参数说明：
 // - bound：原bindings.Bind产生的完整参数组，外部等内容声明不能替代。
 // 返回：独立SQLite参数与对应字段；来源、类型或字段失败不交付半组，不执行SQL或访问缓存。
@@ -235,6 +239,9 @@ func (s *cachedQueryState[T]) argumentPlan(bound *core.CacheSQLArguments) ([]sql
 	canonical, err := bound.Values()
 	if err != nil {
 		return nil, "", err
+	}
+	if len(canonical) != len(s.parameters) {
+		return nil, "", core.ErrCacheSQLBindingType
 	}
 	parameters := make([]sqlite.SQLValue, len(canonical))
 	for index, value := range canonical {
@@ -262,6 +269,19 @@ func (s *cachedQueryState[T]) argumentPlan(bound *core.CacheSQLArguments) ([]sql
 				Kind: sqlite.Blob,
 				Blob: typed,
 			}
+		case time.Time:
+			// 瞬间和日历日期都由Core交付time.Time，必须按原冻结声明区分，不能从零时或时区反推业务类型。
+			switch s.parameters[index].Kind {
+			case core.CacheSQLTimestampMicros:
+				parameters[index], err = TimestampMicrosSQLValue(typed)
+			case core.CacheSQLCalendarDate:
+				parameters[index], err = CalendarDateSQLValue(typed)
+			default:
+				return nil, "", core.ErrCacheSQLBindingType
+			}
+			if err != nil {
+				return nil, "", err
+			}
 		default:
 			// 声明不授予SQLite未支持的绑定类型，不能把其它规范产物静默替换为SQL NULL。
 			return nil, "", core.ErrCacheSQLBindingType
@@ -282,6 +302,22 @@ func (s *cachedQueryState[T]) argumentPlan(bound *core.CacheSQLArguments) ([]sql
 		field = "scalar:" + field
 	}
 	return parameters, field, err
+}
+
+// cachedParameterSupported 业务作用：把只有规范参数快照能表达的JSON和时间语义限制在显式受检入口，不扩大旧SQLValue缓存合同。
+// 参数说明：
+// - kind：原位置声明的基础类型，不从运行期值猜测。
+// - checkedArguments：是否只接受原声明PrepareArguments快照。
+// 返回：旧Int64、Float64、Text和Bytes始终可用；JSON、时间戳、日历与钟面仅受检入口可用，其它类型拒绝。
+func cachedParameterSupported(kind core.CacheSQLParameterKind, checkedArguments bool) bool {
+	switch kind {
+	case core.CacheSQLInt64, core.CacheSQLFloat64, core.CacheSQLText, core.CacheSQLBytes:
+		return true
+	case core.CacheSQLJSON, core.CacheSQLTimestampMicros, core.CacheSQLCalendarDate, core.CacheSQLClockTimeMicros:
+		return checkedArguments
+	default:
+		return false
+	}
 }
 
 // String 业务作用：默认诊断保护原来源、业务缓存域、SQL和codec。

@@ -16,7 +16,7 @@ type BoundCachedScalarQuery[T any] struct {
 // 参数说明：
 // - ctx：原独立构造预算，不允许SQL域。
 // - query：原NewScalarQuery创建的auto或never静态只读Query，只映射首值且不验证唯一性。
-// - config：原缓存/零或一项集合codec/目录/政策及参数，另允许不可空JSON。
+// - config：原缓存、零或一项集合codec、目录与政策；参数另允许不可空JSON及可空时间戳、日历与钟面类型。
 // 返回：固定scalar字段与封套的原声明入口；普通行、动态、专用stream或写声明拒绝，缺失不写负缓存。
 func NewBoundCachedScalarQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*BoundCachedScalarQuery[T], error) {
 	cached, err := prepareCachedQuery(ctx, query, config, cacheScalar, true)
@@ -28,7 +28,7 @@ func NewBoundCachedScalarQuery[T any](ctx context.Context, query *Query[T], conf
 
 // PrepareArguments 业务作用：按原标量入口声明冻结SQL值与字段身份，不能把其它形状的等内容快照当作原计划。
 // 参数说明：
-// - args：原声明顺序的基础值及明确Core JSON值，沿完整累计预算。
+// - args：原声明顺序的基础值、明确Core JSON值或标准time.Time，沿完整累计预算。
 // 返回：本入口不可变计划；任何声明、类型或容量失败整体拒绝，不执行SQL或Host转换。
 func (q *BoundCachedScalarQuery[T]) PrepareArguments(args []any) (*core.CacheSQLArguments, error) {
 	if q == nil {

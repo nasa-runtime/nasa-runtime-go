@@ -12,11 +12,11 @@ type BoundCachedQuery[T any] struct {
 	state *cachedQueryState[T]
 }
 
-// NewBoundCachedQuery 业务作用：为显式规范参数及JSON值身份建立独立集合缓存入口，避免把JSON对象摘要误当普通Text摘要。
+// NewBoundCachedQuery 业务作用：为显式规范参数、JSON值和日期时间身份建立独立集合缓存入口，使SQL文本与摘要共用原规范值。
 // 参数说明：
 // - ctx：原独立启动预算，不允许SQL域。
 // - query：原auto或never静态只读集合查询。
-// - config：与集合缓存相同的原cache/codec/目录/政策，Parameters另允许不可空CacheSQLJSON。
+// - config：原cache、codec、目录与政策，Parameters另允许不可空CacheSQLJSON及可空时间戳、日历与钟面类型。
 // 返回：固定原声明的缓存入口；不执行SQL或访问缓存后端，不改变旧NewCachedQuery支持的参数类型。
 func NewBoundCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*BoundCachedQuery[T], error) {
 	cached, err := prepareCachedQuery(ctx, query, config, cacheCollection, true)
@@ -28,7 +28,7 @@ func NewBoundCachedQuery[T any](ctx context.Context, query *Query[T], config Cac
 
 // PrepareArguments 业务作用：纯内存按本入口的原声明一次冻结实际SQL规范值及缓存身份，Host转换不在此执行。
 // 参数说明：
-// - args：声明顺序的基础值，JSON只接受原Core.CacheSQLJSONValue，继续遵守完整数量、类型及累计预算。
+// - args：声明顺序的基础值，JSON只接受原Core.CacheSQLJSONValue，日期时间只接受标准time.Time；继续遵守完整数量、类型及累计预算。
 // 返回：可复用的不可变参数快照；未知类型、Valuer、缺席、可空性或预算失败整体拒绝，不访问Source或缓存。
 func (q *BoundCachedQuery[T]) PrepareArguments(args []any) (*core.CacheSQLArguments, error) {
 	if q == nil || q.state == nil {

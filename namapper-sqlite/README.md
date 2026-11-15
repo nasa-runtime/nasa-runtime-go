@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受检JSON参数绑定与文本列解码、显式日期时间文本绑定与列解码、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、同一声明参数快照及集合/首行/标量JSON值字段缓存、首行与标量缓存、显式事务内写返回、同步缓冲、静态与受信动态的只读行流、严格单列游标消费、独立或原事务内的单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受检JSON参数绑定与文本列解码、显式日期时间文本绑定与列解码、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、同一声明参数快照及集合/首行/标量JSON值与规范时间字段缓存、首行与标量缓存、显式事务内写返回、同步缓冲、静态与受信动态的只读行流、严格单列游标消费、独立或原事务内的单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -350,12 +350,13 @@ codec自身字节限额属于相应编码或解码失败。
 
 `NewBoundCachedQuery(ctx, query, CachedQueryConfig[T])`为原静态只读集合提供显式参数快照入口。
 原auto/never来源、cache/codec、业务目录、TTL、错误政策、结果封套及来源代际门禁继续生效；
-Parameters支持原Int64/Float64/Text/Bytes及显式CacheSQLJSON，JSON不允许Nullable。
+Parameters支持原Int64/Float64/Text/Bytes、显式CacheSQLJSON及CacheSQLTimestampMicros、
+CacheSQLCalendarDate、CacheSQLClockTimeMicros；JSON不允许Nullable，三种日期时间可显式允许SQL NULL。
 动态、mandatory、写返回、专用stream及NewScalarQuery建立的形状拒绝。该类型提供集合Run，不改变原
 NewCachedQuery、NewCachedFirstQuery或NewCachedScalarQuery的原参数类型集合。
 
 先调用`bound.PrepareArguments([]any{jsonValue, int64(id)})`，参数顺序按原Parameters填写。
-JSON值须来自Core.NewCacheSQLJSONValue，基础值沿Core规范绑定类型处理；不接受从Text猜测JSON，
+JSON值须来自Core.NewCacheSQLJSONValue，日期时间值只接受标准time.Time，基础值沿Core规范绑定类型处理；不接受从Text猜测JSON或日期时间，
 也不执行Valuer、Marshal或其它宿主转换。枚举参数须先按业务映射取稳定Ordinal，不自动识别Go常量。
 完整数量、类型、可空性及累计JSON预算先通过才交付Core.CacheSQLArguments，参数计划只保留不可变
 数据，不占连接、Source借用或后台任务；应用负责限制持续保留的计划数量及总内存。
@@ -370,13 +371,21 @@ JSON值须来自Core.NewCacheSQLJSONValue，基础值沿Core规范绑定类型�
 隔离名及原结果形状/代际封套，不能据字段相同混用其它格式或其它owner的数据。
 HashKeySuffix仍只展开显式引用的位置，JSON对象或数组不能作为标量后缀，未引用参数不会自动加入。
 
+三种日期时间声明共用原Core规范值及摘要：时间戳转UTC并截断微秒，日历日期保留输入年月日，
+钟面时间保留输入时分秒并截断微秒。日期和时间戳的规范年份须为1000至9999；
+钟面忽略日期年份。Nullable位置的nil产生SQL NULL，不把零time.Time当成NULL。
+实际SQLite参数采用对应显式日期时间绑定入口的Text，时间戳偏移为+00:00；
+缓存字段和显式后缀继续采用Core的原时间身份，UTC时间戳为Z，不从SQL文本重新解析或另取身份。
+日历日期与时间戳都由Core交付time.Time，适配器按原冻结Parameters区分，不能按零时或偏移猜测。
+这些字段派生与原Rust chrono规范值一致，Text字符串声明与时间戳声明仍是不同身份，不能混用。
+
 在原同源环境事务内Run仍使用原连接视图并旁路共享缓存；来源、计划或SQL失败不能被缓存错误绕过
 政策恢复为成功，吞掉失败也不能提交先前写入。取消、映射、codec和同步日志继续等待真实退出，
 快照身份验证不授予Source、写入、事务或之后请求的执行权，也不保证来源仍健康。
 
 受检参数还可使用`NewBoundCachedFirstQuery(ctx, query, config)`与
 `NewBoundCachedScalarQuery(ctx, query, config)`。两者提供本入口的PrepareArguments及One/Optional，
-允许相同的显式JSON参数；参数计划须分别从各自入口准备，另一形状的计划即使内容相同也拒绝。
+允许相同的显式JSON及日期时间参数；参数计划须分别从各自入口准备，另一形状的计划即使内容相同也拒绝。
 首行构造接普通行Query，标量构造只接NewScalarQuery建立的Query，实际SQL须恰好一列，零行也复验。
 两种包装保持独立Go底层结构，不能通过直接类型转换互换合同。
 

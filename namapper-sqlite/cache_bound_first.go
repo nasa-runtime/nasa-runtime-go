@@ -16,7 +16,7 @@ type BoundCachedFirstQuery[T any] struct {
 // 参数说明：
 // - ctx：原独立构造预算，不允许SQL域。
 // - query：原auto或never静态普通行查询，只映射首行且不验证唯一性。
-// - config：原缓存/零或一项集合codec/目录/政策及参数，另允许不可空JSON。
+// - config：原缓存、零或一项集合codec、目录与政策；参数另允许不可空JSON及可空时间戳、日历与钟面类型。
 // 返回：固定first字段与封套的原声明入口；动态、专用stream、标量或写声明拒绝，缺失不写负缓存。
 func NewBoundCachedFirstQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*BoundCachedFirstQuery[T], error) {
 	cached, err := prepareCachedQuery(ctx, query, config, cacheFirst, true)
@@ -28,7 +28,7 @@ func NewBoundCachedFirstQuery[T any](ctx context.Context, query *Query[T], confi
 
 // PrepareArguments 业务作用：按本首行入口的原声明纯冻结实际SQL值及共享字段身份，不从其它形状借用参数来源。
 // 参数说明：
-// - args：原声明顺序的基础值或明确Core JSON值，不调用Host转换。
+// - args：原声明顺序的基础值、明确Core JSON值或标准time.Time，不调用Host转换。
 // 返回：本入口完整不可变计划；数量、类型、来源声明或预算失败无部分产物，不执行SQL或缓存。
 func (q *BoundCachedFirstQuery[T]) PrepareArguments(args []any) (*core.CacheSQLArguments, error) {
 	if q == nil {

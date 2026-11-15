@@ -40,6 +40,8 @@ type ownedStreamState struct {
 	id                uint64
 	source            *dataSourceState
 	statement         *statementState
+	joinOnly          bool
+	joined            *ownedStreamTransaction
 	observer          *statementObserverState
 	report            StatementReport
 	onEntered         func(context.Context) error
@@ -95,6 +97,17 @@ func NewOwnedStream(source *DataSource, statement *Statement) (*OwnedStream, err
 // - config：可选原生观察器、取池后同步开始回调及原生结束观察回调，函数值在交付前固定。
 // 返回：未开始控制端；不执行SQL、回调或IO，回调闭包自身并发与稳定性由调用方保证。
 func NewOwnedStreamWithConfig(source *DataSource, statement *Statement, config OwnedStreamConfig) (*OwnedStream, error) {
+	return newOwnedStream(source, statement, config, false)
+}
+
+// newOwnedStream 业务作用：冻结只读流的来源、传播方式与生命周期，独立和加入入口不能在Start后相互转换。
+// 参数说明：
+// - source：原已准备来源，不转移owner。
+// - statement：原完整只读计划。
+// - config：原观察器及同步回调声明。
+// - joinOnly：true仅加入已有原事务，false仅允许独立执行。
+// 返回：未开始的单次控制端；无效声明拒绝，不执行宿主或SQL。
+func newOwnedStream(source *DataSource, statement *Statement, config OwnedStreamConfig, joinOnly bool) (*OwnedStream, error) {
 	var observer *statementObserverState
 	if config.Observer != nil {
 		observer = config.Observer.state
@@ -117,6 +130,7 @@ func NewOwnedStreamWithConfig(source *DataSource, statement *Statement, config O
 		id:                id,
 		source:            source.state,
 		statement:         statement.state,
+		joinOnly:          joinOnly,
 		observer:          observer,
 		onEntered:         config.OnEntered,
 		onNativeCompleted: config.OnNativeCompleted,
@@ -154,9 +168,9 @@ func (s *OwnedStream) NativeReport() (StatementReport, bool, error) {
 	return state.report, true, nil
 }
 
-// Start 业务作用：在原来源责任内核对独立SQL资格并固定总期限，随后由单个worker持有真实只读游标。
+// Start 业务作用：在原来源责任内核对声明的SQL资格并固定总期限，随后由单个worker持有真实只读游标。
 // 参数说明：
-// - ctx：原请求取消与预算；环境事务、普通借用及其它SQL域均拒绝，不能通过后台执行逃逸原域。
+// - ctx：原请求取消与预算；独立声明拒绝所有SQL域，加入声明仅接受活跃原同源事务；普通借用及其它SQL域均拒绝。
 // 返回：准入及启动成功才nil，不保证SQL已prepare或首行可用；单次声明不重放。开始阶段宿主异常沿原栈传播，控制端Close仍等待其实际退出。
 func (s *OwnedStream) Start(ctx context.Context) (err error) {
 	if s == nil || s.state == nil || ctx == nil {
@@ -182,21 +196,36 @@ func (s *OwnedStream) Start(ctx context.Context) (err error) {
 	}()
 	reference, err = state.source.beginCall()
 	if err != nil {
+		if state.joinOnly {
+			err = refuseTransactionContext(parent, err)
+		}
 		returned = true
 		return err
 	}
-	// 开始资格必须先拒绝原SQL域，随后创建的worker不能成为事务或借用的逃逸通道。
-	if _, err = (&DataSource{state: state.source}).CheckTransactionScope(parent, TransactionForbidden); err != nil {
+	// 先固定原域及提交等待和连接独占，宿主预算或后台任务都不能令本流脱离其声明的事务边界。
+	if state.joinOnly {
+		err = state.admitTransaction(parent)
+	} else {
+		_, err = (&DataSource{state: state.source}).CheckTransactionScope(parent, TransactionForbidden)
+	}
+	if err != nil {
 		returned = true
 		return err
 	}
 	deadline := started.Add(min(state.source.options.OperationTimeout, state.statement.options.Timeout))
+	var transactionStopped, transactionRevoked, transactionDone <-chan struct{}
+	if state.joined != nil {
+		scope := state.joined.transaction.scope
+		deadline = minTime(deadline, scope.deadline)
+		transactionStopped, transactionRevoked = scope.stopped, scope.revoked
+		transactionDone = scope.ctx.Done()
+	}
 	if limit, ok := parent.Deadline(); ok {
 		deadline = minTime(deadline, limit)
 	}
 	var cancel context.CancelFunc
 	parentDone := parent.Done()
-	// 原Start已在来源责任内确认不存在SQL域；私有标准context只授权这一独立只读任务，不转授调用方Value或借用能力。
+	// 私有标准预算只配合已证明的原域使用；后台不再执行调用方的Value、Deadline、Done或Err。
 	bound, cancel = context.WithDeadline(context.Background(), deadline)
 	watchDone := make(chan struct{})
 	state.mu.Lock()
@@ -214,6 +243,12 @@ func (s *OwnedStream) Start(ctx context.Context) (err error) {
 			cancel()
 		case <-state.source.stopped:
 			cancel()
+		case <-transactionStopped:
+			cancel()
+		case <-transactionRevoked:
+			cancel()
+		case <-transactionDone:
+			cancel()
 		case <-bound.Done():
 		}
 	}()
@@ -224,16 +259,16 @@ func (s *OwnedStream) Start(ctx context.Context) (err error) {
 		source:   state.source,
 	}
 	if err = normalizedDataSourceContext(parent); err == nil {
-		err = sourceBorrowDelivery(state.source, budget)
+		err = state.checkBudget(budget)
 	}
 	if err != nil {
 		returned = true
 		return err
 	}
-	fileLogger.Info("SQLite owned stream admitted", "operation", "owned_stream_started", "source_id", state.source.identity.OwnerID, "stream_id", state.id)
+	fileLogger.Info("SQLite owned stream admitted", "operation", "owned_stream_started", "source_id", state.source.identity.OwnerID, "stream_id", state.id, "transaction_bound", state.joined != nil)
 	// 启动诊断仍消耗初次预算，不能在迟到后把来源责任转交给新的执行时间。
 	if err = normalizedDataSourceContext(parent); err == nil {
-		err = sourceBorrowDelivery(state.source, budget)
+		err = state.checkBudget(budget)
 	}
 	if err != nil {
 		returned = true
@@ -338,7 +373,7 @@ func (s *OwnedStream) next(action func(context.Context, *RowSnapshot) error) (*R
 	}
 }
 
-// StopAdmission 业务作用：先撤销本流后续交付并通知原操作取消，不影响原来源其它借用。
+// StopAdmission 业务作用：先撤销本流后续交付并通知原操作取消，加入事务时未完整消费也保留原事务失败。
 // 参数说明: 无。
 // 返回：只发出本流停止信号；worker、原生及日志仍须实际退出，不能据此认定资源已经归还。
 func (s *OwnedStream) StopAdmission() {

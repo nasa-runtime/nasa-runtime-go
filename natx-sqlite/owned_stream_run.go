@@ -35,7 +35,7 @@ func (c *ownedStreamStartContext) Done() <-chan struct{} {
 	return c.done
 }
 
-// run 业务作用：由唯一worker保持原来源、独立借用与只读游标，异常也先完成原生及来源排干再发布终态。
+// run 业务作用：由唯一worker保持原来源、已声明的连接域与只读游标，异常也先完成原生及来源排干再发布终态。
 // 参数说明：
 // - ctx：Start固定的私有标准取消及绝对期限，保留原SQL资格复验。
 // - reference：Start已登记且只移交一次的来源调用与文件引用。
@@ -54,20 +54,34 @@ func (s *ownedStreamState) run(ctx context.Context, reference *fileReference) {
 		s.mu.Unlock()
 		s.finish(ctx, reference, cause, !returned, report.Outcome == StatementCancelled)
 	}()
-	cause = (&DataSource{state: s.source}).WithExecution(ctx, TransactionForbidden, func(bound context.Context, connection *Connection) error {
-		s.mu.Lock()
-		s.completionScope = bound
-		s.mu.Unlock()
-		// 取池后的观察仍在原普通借用内；失败必须保留原域拒绝，不能继续进入业务prepare。
-		if s.onEntered != nil {
-			if err := s.onEntered(bound); err != nil {
-				return err
-			}
-		}
-		_, err := connection.StreamObserved(bound, &Statement{state: s.statement}, s.deliver, &StatementObserver{state: s.observer}, &report)
-		return err
-	})
+	if s.joined != nil {
+		cause = s.runJoined(ctx, &report)
+	} else {
+		cause = (&DataSource{state: s.source}).WithExecution(ctx, TransactionForbidden, func(bound context.Context, connection *Connection) error {
+			return s.execute(bound, connection, &report)
+		})
+	}
 	returned = true
+}
+
+// execute 业务作用：在原实际连接范围内执行开始观察和唯一只读游标，保持同一原生报告及行收据。
+// 参数说明：
+// - ctx：原固定借用或事务许可及本流总预算。
+// - connection：本流实际持有的唯一连接句柄，不交付给观察回调。
+// - report：worker私有报告位置。
+// 返回：同步观察或原生首错；未通过开始观察时不prepare，所有defer仍在原来源内。
+func (s *ownedStreamState) execute(ctx context.Context, connection *Connection, report *StatementReport) error {
+	s.mu.Lock()
+	s.completionScope = ctx
+	s.mu.Unlock()
+	// 开始观察属于原连接责任；失败不能继续进入业务prepare或取得另一个独立连接。
+	if s.onEntered != nil {
+		if err := s.onEntered(ctx); err != nil {
+			return err
+		}
+	}
+	_, err := connection.StreamObserved(ctx, &Statement{state: s.statement}, s.deliver, &StatementObserver{state: s.observer}, report)
+	return err
 }
 
 // deliver 业务作用：在原行窗口内形成独立数据并通过单槽交付，等待真实Next收据前不推进游标。
@@ -127,11 +141,23 @@ func (s *ownedStreamState) finish(ctx context.Context, reference *fileReference,
 		close(s.done)
 		s.mu.Unlock()
 	}()
+	defer func() {
+		s.releaseTransaction(cause, interrupted || !returned || !released)
+	}()
 	if reference != nil {
 		defer func() {
 			s.source.finishCall(reference)
 			released = true
 		}()
+	}
+	if s.joined != nil {
+		if cause != nil || interrupted {
+			// 原生或开始阶段已经失败时先撤销父事务，不能在诊断期间继续接受其它事务动作。
+			s.joined.transaction.scope.refuse(ErrTransactionRollbackOnly)
+		}
+		if refusal := s.joined.permission.seal(s.joined.transaction.scope, interrupted); cause == nil && refusal != nil {
+			cause = refusal
+		}
 	}
 	s.mu.Lock()
 	// 封口先于任何终态诊断，新Next或Stop不能跨过此边界增加尚未等待的宿主输出。
@@ -166,7 +192,7 @@ func (s *ownedStreamState) finish(ctx context.Context, reference *fileReference,
 				cause = ErrOwnedStreamInterrupted
 			}
 		} else {
-			// 来源正文已封闭原借用，保留其拒绝标记，观察阶段不能重新取得SQL执行资格。
+			// 原连接范围已经封闭，保留其拒绝标记，观察阶段不能重新取得SQL执行资格。
 			s.onNativeCompleted(ownedStreamCompletionContext{
 				Context: ctx,
 				scope:   completionScope,
@@ -184,7 +210,7 @@ func (s *ownedStreamState) finish(ctx context.Context, reference *fileReference,
 			cancelled = cancelled || borrow.cancellation != nil
 			diagnostic = borrow.cause
 		}
-		if cancelled || diagnostic == context.Canceled || diagnostic == context.DeadlineExceeded || diagnostic == ErrDataSourceClosed || diagnostic == ErrDataSourceCapacity || diagnostic == ErrDataSourceAcquire || diagnostic == ErrTransactionForbidden || diagnostic == ErrTransactionSource || diagnostic == ErrTransactionRequirement || diagnostic == ErrBorrowScope {
+		if cancelled || diagnostic == context.Canceled || diagnostic == context.DeadlineExceeded || diagnostic == ErrDataSourceClosed || diagnostic == ErrDataSourceCapacity || diagnostic == ErrDataSourceAcquire || diagnostic == ErrTransactionRequired || diagnostic == ErrTransactionForbidden || diagnostic == ErrTransactionSource || diagnostic == ErrTransactionRequirement || diagnostic == ErrBorrowScope || diagnostic == ErrBorrowBusy || diagnostic == ErrBorrowClosed {
 			fileLogger.Warn("SQLite owned stream ended without EOF", "operation", "owned_stream_failed", "source_id", s.source.identity.OwnerID, "stream_id", s.id, "reason", "cancelled_or_rejected", "delivered", delivered)
 		} else {
 			fileLogger.Error("SQLite owned stream failed", "operation", "owned_stream_failed", "source_id", s.source.identity.OwnerID, "stream_id", s.id, "reason", reason, "delivered", delivered)
@@ -194,13 +220,17 @@ func (s *ownedStreamState) finish(ctx context.Context, reference *fileReference,
 	if cause == nil && ctx != nil {
 		deadline, _ := ctx.Deadline()
 		// 终态日志仍占用来源责任，已读EOF不能在来源停止或原预算失效后变成迟到的完整成功。
-		cause = sourceBorrowDelivery(s.source, dataSourceBudget{
+		cause = s.checkBudget(dataSourceBudget{
 			ctx:      ctx,
 			done:     ctx.Done(),
 			deadline: deadline,
 			source:   s.source,
 		})
 		if cause != nil {
+			if s.joined != nil {
+				// 迟到失败先保护原提交边界，再输出拒绝；只读EOF不能掩盖父域失权。
+				s.joined.transaction.scope.refuse(ErrTransactionRollbackOnly)
+			}
 			if cause == context.Canceled || cause == context.DeadlineExceeded || cause == ErrDataSourceClosed {
 				fileLogger.Warn("SQLite owned stream final delivery rejected", "operation", "owned_stream_delivery_rejected", "source_id", s.source.identity.OwnerID, "stream_id", s.id, "reason", "cancelled_or_closed")
 			} else {

@@ -788,6 +788,12 @@ Next等待及Close完成都覆盖worker、游标finalize、已接纳的控制诊
 日志和context的宿主代码不能被强制结束。原池对退役物理连接的关闭仍由Source管理，
 本流Finished不表示整个Source或文件已关闭，最终文件权威仍须由原owner.Close确认。
 
+`Done()` 返回 `(<-chan struct{}, error)`，提供原单次流的只读完成通知，不停止业务或轮询状态。
+通知只在worker、已进入回调及defer、取消转发器和本流来源引用真实收尾后关闭；取池失败及未开始Close
+同样有真实终态通知。零句柄拒绝，公开控制端重赋值不改变已经取得的旧通知。
+通知关闭后可读取Snapshot和NativeReport；整体失败仍须通过Next或Close的原原因识别，
+不能据通知关闭推断成功EOF或整个Source文件已释放。
+
 Snapshot纯内存提供StreamID、原SourceID、Started、Stopped、Finished、Exhausted、Buffered及Delivered。
 Finished只在本流实际收尾后发布，Exhausted还要求完整EOF与最终原来源及预算复验成功。
 Delivered记录已经交付的部分行；Buffered最多1，终态清空。Interrupted另记开始、已进入的处理或worker收尾异常，

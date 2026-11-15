@@ -410,6 +410,16 @@ func (s *OwnedStream) Close(ctx context.Context) error {
 	}
 }
 
+// Done 业务作用：提供原单次流真实完成的只读通知，使外部观察无需轮询或主动取消业务。
+// 参数说明: 无。
+// 返回：仅在本流worker、回调及defer和来源引用真实收尾后关闭的原通知；零句柄拒绝，不授予停止或SQL权限。
+func (s *OwnedStream) Done() (<-chan struct{}, error) {
+	if s == nil || s.state == nil {
+		return nil, ErrOwnedStream
+	}
+	return s.state.done, nil
+}
+
 // Snapshot 业务作用：读取同一原控制端的历史及单槽交付事实，不取得数据库执行或关闭权威。
 // 参数说明: 无。
 // 返回：纯内存自洽值；Finished仅表示本流实际收尾，Exhausted须完整EOF，无效句柄拒绝。

@@ -311,6 +311,32 @@ Go对此返回ErrScheduleScanRecord，不能从正常字段一致推导非法响
 固定分类限频观察读取、来源与协议拒绝，布局缺席和容量为WARN，其它读取拒绝为ERROR；空批次及正常取消不升级错误。
 后续可解释快照产生INFO回执恢复，不代表获得调度领导权、执行租约或完整节点资格；日志不含任务名、时刻、修订或底层错误正文。
 
+## 本地误触发计划
+
+`profile.PlanDue(ctx, definition, logicalFireAt, redisNow)`按原私有Keyspace定义与冻结运行参数，
+把一个逻辑score展开为不可变DuePlan。只计算，不发送Redis命令、不确认marker、不创建Run或更改索引。
+两个时刻都须为共同精确正整数，Cron锚点须匹配冻结计划；手工、FANOUT_ONLY及其它来源的定义拒绝。
+redisNow必须由调用方明确提供，本入口不证明其来自Redis、不证明新鲜度，也不读取本地时钟。
+
+当`redisNow-logicalFireAt > ScheduleRTTAllowanceMillis`时视为错过，等于容忍值仍按正常一格处理。
+FIXED_DELAY执行项后继为0，等待完成时建立锚点；只有错过且DO_NOTHING时跳过并以redisNow加间隔重建后继。
+该分支沿用Rust行为：Java在原逻辑下一格仍晚于redisNow时可保留原下一格，两者锚点并非所有输入都相同。
+其它自动计划未错过时推进一格；错过后DO_NOTHING跳过、FIRE_ONCE_NOW执行一次，后继都跨至观察时间之后。
+
+CATCH_UP只执行MaxCatchUpWindowMillis窗口内最近的MaxCatchUpRuns个刻度，窗口下界包含在内。
+更早积压由前置SkipRun项跨过；之后每项的LogicalFireAt与前一项ProposedNextFireAt连续。
+DuePlan.Description交付独立Items切片，各DuePlanItem包含Request与MustEndInFuture。
+只有最后执行项要求未来后继；前置跳过及历史中间执行项保留false，不能用单项FireDue循环代替批量CAS。
+尚无提交整条历史追赶链的入口，当前可显式选择合法单项请求交给FireDue，并接受其当前状态和时间复验。
+
+ctx须存活且剩余期限最多30秒，共享原来源容量直到计算及终态日志真实退出；取消不交付部分计划。
+固定速率用精确算术跨越网格，Cron窗口定位与窗口枚举共享MaxDuePlanAdvances一百万次后继推进预算，逐次检查取消。
+MaxDuePlanItems为4096，包含前置跳过；配置允许的实际链超量时整体返回ErrDuePlanLimit，不静默少执行Run或按DO_NOTHING降级。
+这比Rust分别限制两段枚举更严格；Java窗口内枚举超十万次会降级跳过，Go拒绝该类预算耗尽。
+巨大MaxCatchUpRuns不产生同等大小预分配，只有实际请求链超量才拒绝。
+私有来源或输入不符返回ErrDuePlanInput；无后继、计算越界或超出共同精确整数域为ErrDuePlanTime；异常计算为ErrDuePlanUnknown。
+默认格式化和结构日志不展开定义、配置、请求或时刻。计算失败按固定类别限频，取消不升级ERROR，成功INFO只说明本地计划形成。
+
 ## 单项到期CAS触发
 
 `profile.FireDue(ctx, definition, request)`在原来源和调度分片内处理一个明确的自动调度请求。
@@ -851,6 +877,6 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
-执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察和单项到期触发；
+执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划和单项到期触发；
 Worker能力登记、自动扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

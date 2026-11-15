@@ -215,6 +215,63 @@ parameterPayload保留原Base64文本，要求标准字母表、规范填充、�
 所有字段只代表该单Run读取瞬间，不能凭owner、attemptToken、leaseUntil或终态值提交副作用、推进状态、证明Handler已退出或接管任务。
 当前入口只观察普通Run，不启动消费、续租、恢复、回收或Fanout协调。
 
+## requestId幂等手工触发
+
+`profile.ManualFire(ctx, definition, requestID, payload)`继承原RuntimeProfile的来源、布局、VisibilityTimeoutMillis和MaxParameterBytes，
+不重新接收客户端或Qualifier。definition必须来自同一私有Keyspace，描述值相同的另一份布局声明不能代替原身份。
+requestID须为共同规范名称，不裁剪；同来源、namespace、任务与requestID按原ManualRunID合同得到稳定的32位runId。
+payload须来自NewPayload，Schema逐字相同且codec在定义集合内，原始字节还须满足冻结运行参数的上限。
+本地声明不成立返回ErrManualFireInput，在任何Redis调用和大载荷编码前拒绝。
+
+调用先明确确认基础布局与35字段companion，确认失败不发送手工创建脚本；确认可能已经建立marker，不能把此阶段当成全局事务。
+随后复验剩余期限、获取原来源共享额度，再编码Base64，避免容量拒绝前并发分配完整编码正文。
+ctx须存活且剩余期限最多30秒，所有步骤共用同一原期限；编码后再次复验，取消时不新开发送。
+一旦发送，命令失败或回执不可解释均可能已有写入；真实完整回执保留，即使调用方已取消，也不丢弃已确认的事实。
+容量持续保留到真实命令、解释及终态日志退出，等待超时不替代原操作完成。
+
+创建脚本使用原六键顺序：definition、run、visible、dispatch、completion、control，全部位于同一原调度slot。
+前九参数保持原runId、requestId、Base64载荷、schema、codec、visibility、protocol、shard、jobName，后续增加当前合同门禁参数。
+写入前按以下顺序复验：
+
+1. 当前定义必须存在且为HASH，schedulerQualifier须与原来源相同。
+2. 当前定义修订、完整摘要、任务与分片、Worker名及摘要路由、合同修订、schema、wireCodecs、trigger和scheduleType须与冻结声明一致。
+3. 定义与命名空间都须为ENABLED，FANOUT_ONLY不能独立触发；Control确实缺席才使用默认开放，已有残缺或未知Control拒绝。
+4. 相关键须为预期HASH、ZSET或Stream。若已有Run，还须核对其source、runId、requestId与jobName，不能采用其它身份或错误类型的记录。
+
+采用已有Run返回ADOPTED，保留首次参数和全部运行事实，不替换成当前传入的新参数、不重发消息、不补齐可见索引。
+当前定义或命名空间暂停后，同requestID仍先受准入门禁约束；幂等身份不绕过暂停、删除或当前定义合同。
+采用只核对这里列出的幂等身份，不证明已有Run的全部字段、索引、参数或消息完整；需要观测时另用ReadRun及相关持久事实核对。
+
+首次创建以同一次Redis TIME计算now与now+visibility，二者必须处于共同精确正整数域，并以规范十进制存储。
+先HSET建立QUEUED Run，再XADD建立Dispatch消息，最后ZADD建立visible成员；同slot Lua串行执行，不允许并发调用插入中间步骤，
+但Lua运行时错误不回滚已完成的命令。Dispatch信封继承原source、runId、jobName、workerName、protocolVersion与definitionRevision，
+使用原近似MAXLEN 100000的Stream策略，不改变现有消息字段或另建通道。completion键保留原六键位置，创建不写Completion事件。
+创建后attempt为0、无owner/token或租约；消息只是待消费事实，当前入口不调用Handler或分配执行权。
+
+ManualFireResult只在完整回执中提供事实：
+
+| Code | 字段与含义 |
+| --- | --- |
+| ManualFireCreated / OK | RunID、RedisNow和MessageID全部成立，消息ID须为完整规范Redis Stream ID |
+| ManualFireAdopted / ADOPTED | 只提供原RunID，RedisNow为0、MessageID为空，不伪造首次发布证据 |
+| ManualFireNotFound / NOT_FOUND | 定义缺席 |
+| ManualFireStateMismatch / STATE_MISMATCH | 定义或命名空间未开放，或FANOUT_ONLY不允许独立触发 |
+| ManualFireSourceMismatch / SOURCE_MISMATCH | 当前定义或已有Run的来源与原声明不符 |
+| ManualFireDefinitionMismatch / DEFINITION_MISMATCH | 当前定义合同已不同于本次冻结声明 |
+| ManualFireStorageMismatch / STORAGE_MISMATCH | 类型、Control或已有Run幂等身份不完整或不一致 |
+| ManualFireClockMismatch / CLOCK_MISMATCH | 权威时刻或可见截止不能处于共同精确整数域 |
+
+后六种返回完整类别及ErrManualFireRejected，不提供RunID、时刻或消息ID；布局与参数确认失败沿用对应固定错误。
+命令、异常、未知类别、畸形结构或身份/时刻/消息字段不成立返回零结果与ErrManualFireUnknown。
+Unknown不能当成未创建或安全采用新requestID；应保留原稳定身份并读取事实，明确继续也可能只收到ADOPTED。
+例如HSET已完成而XADD失败后，重放会采用已有Run，并不补发消息或建立缺失索引，当前入口不执行后台恢复。
+
+Go增加了当前定义CAS、存储及同次TIME整数门禁，并严格解释全部回执字段，与原Lua字节、参数及宽接受范围不同。
+参数marker、命令元数据与创建分别确认，均不构成Worker能力登记、执行ACL、时钟预算已执行或混合语言节点资格。
+INFO记录实际创建/采用回执及回执恢复，WARN记录未命中、准入及容量拒绝，ERROR记录来源/合同/存储/时钟或Unknown，
+固定来源限频并保留抑制数；不记录requestID、runId、消息ID、任务名、schema、载荷或任意错误正文。
+回执默认格式化及结构日志为固定摘要，只有显式字段读取交付运行身份。
+
 ## 不可变定义
 
 先通过`DefaultDefinitionConfig(name)`取得独立配置，再显式调整并交给原`Keyspace.NewDefinition(config)`。
@@ -693,5 +750,6 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
-执行共同布局确认、定义登记、期望版本暂停及定义核心快照读取，Worker能力登记、调度、执行或接管尚未提供。
+执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取和幂等手工Run创建；
+Worker能力登记、自动调度、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

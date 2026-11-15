@@ -148,8 +148,8 @@ Redis脚本的运行时错误不回滚已执行命令，可能只写入了枚举
 来源容量保留到登记命令、解析和终态日志真实退出，取消或等待超时不释放仍在进行的调用。
 nalog记录实际登记与回执恢复，恢复事件只表示本次回执重新可解释，不撤销历史Unknown或证明索引完整；
 STALE、DELETED为有界WARN，CONFLICT、来源拒绝及Unknown为有界ERROR，
-默认日志不含任务名、定义、Schema、键或底层错误正文。删除入口尚未提供，
-也不登记Worker、消费任务、获得租约或开放本地执行路由。
+默认日志不含任务名、定义、Schema、键或底层错误正文。
+本包不登记Worker、消费任务、获得租约或开放本地执行路由。
 
 ## 期望版本暂停
 
@@ -210,6 +210,29 @@ DISABLED、ENABLED、PAUSED可以恢复，CONFLICT、DELETED和未知状态返�
 只有完整OK为成功，未知回复、命令或异常返回零code与Unknown；响应丢失可能已经解除冲突，
 后次STATE_MISMATCH不能单独证明是谁完成了选择，须重新读取持久事实。
 不改写定义内容、修订、摘要或既有Run和租约，也不重建jobs枚举；来源真实容量与日志规则同其它管理入口。
+
+## 期望版本删除与永久fence
+
+`Layout.Delete(ctx, expected, deletionRevision, tombstoneRetentionMillis)`使用本Layout.ReadDefinition的原快照，
+宿主仍须显式确认管理权限。删除修订不得低于快照修订，保留毫秒必须为正，二者均在共同精确整数域内。
+脚本在原来源内原子复验当前修订、摘要与已知状态；旧快照不能删除后来登记的新修订或另一摘要。
+已有deletedRevision必须是规范正整数且不能高于本次删除修订，拒绝损坏编码或永久fence回退。
+来源、期望条件和永久fence校验是Go增加的门禁；删除资源及调用参数因此与其它实现的原脚本字节不同。
+
+以同一次Redis TIME取得权威毫秒，并在任何写入前验证now与now加保留期可精确表示。
+先写DELETED、定义删除修订、永久deletedRevision、deletedAt与tombstoneUntil，
+再保留jobs成员、移出schedule、加入reaping。时间字段使用规范整数文本，不用宿主时钟代替权威时间。
+相同删除修订再次明确调用会刷新保留截止但保留reap进度；新的删除周期清除旧游标及clean、dirty结论。
+更高修订重新登记可建立新定义，但永久deletedRevision仍保留，旧Run不会因此重新获得执行权。
+
+完整OK的DefinitionDeletionResult交付Code、Revision、RedisNow和TombstoneUntil；
+已知拒绝返回完整类别及ErrDefinitionDeletionRejected。NOT_FOUND不创建残行，
+来源、期望定义、状态、存储数字门禁分别使用SOURCE_MISMATCH、DEFINITION_MISMATCH、STATE_MISMATCH、STORAGE_MISMATCH。
+STALE携带高于请求的当前Revision，其余拒绝没有时刻或删除成功证据。
+命令、异常或畸形回复返回零结果与ErrDefinitionDeletionUnknown；Lua运行时错误不回滚，
+可能已写入永久fence而尚未完成索引或reaping。应保留未知事实并读取核对，排除故障后明确继续，不能假称未删除。
+本包只登记reaping责任，不启动后台回收、缩短保留期或删除定义；不终止已取得执行权的Handler或释放其租约。
+日志只记录本次成功删除修订及有界拒绝和回执恢复，不把删除回执包装成存量责任已经回收。
 
 ## 定义读取快照
 

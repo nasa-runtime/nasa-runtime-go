@@ -51,20 +51,22 @@ type Layout struct {
 }
 
 type layoutState struct {
-	source                *sourceState
-	keyspace              *keyspaceState
-	description           LayoutDescription
-	marker                string
-	id                    uint64
-	unknown               nalog.EventGate
-	mismatch              nalog.EventGate
-	busy                  nalog.EventGate
-	registration          [5]nalog.EventGate
-	registrationBusy      nalog.EventGate
-	definitionRead        [5]nalog.EventGate
-	definitionReadBusy    nalog.EventGate
-	definitionControl     [3][5]nalog.EventGate
-	definitionControlBusy nalog.EventGate
+	source                 *sourceState
+	keyspace               *keyspaceState
+	description            LayoutDescription
+	marker                 string
+	id                     uint64
+	unknown                nalog.EventGate
+	mismatch               nalog.EventGate
+	busy                   nalog.EventGate
+	registration           [5]nalog.EventGate
+	registrationBusy       nalog.EventGate
+	definitionRead         [5]nalog.EventGate
+	definitionReadBusy     nalog.EventGate
+	definitionControl      [3][5]nalog.EventGate
+	definitionControlBusy  nalog.EventGate
+	definitionDeletion     [5]nalog.EventGate
+	definitionDeletionBusy nalog.EventGate
 }
 
 // NewLayout 业务作用：从已登记来源派生不可变共同布局，固定连接、registry marker与七字段指纹，避免调用时改绑source。

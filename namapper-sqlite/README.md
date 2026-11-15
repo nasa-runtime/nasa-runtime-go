@@ -141,7 +141,8 @@ Prefix 为 `WHERE `、PrefixOverrides 为 `AND`/`OR`，按非 NULL 输入追加�
 Build 错误归 StagePlanning，明确框架输入拒绝归 StageArguments；尚未 prepare 不计原生执行尝试。
 失败保留原事务拒绝，即使上层吞错也必须回滚；不自动重试构造或重放 SQL。
 
-该入口提供显式受信构造，无模板字符串解析、Mapper 宏、动态写命令或动态标量声明。
+该入口提供显式受信构造，无模板字符串解析、Mapper 宏、动态写命令或动态缓冲标量声明；
+严格单列的同步动态游标使用NewDynamicScalarStreamQuery。
 NewCachedQuery、NewCachedFirstQuery 和 NewCachedScalarQuery 拒绝动态查询，静态基线摘要不能代替
 最终 SQL 的缓存身份。One 和 ForEach 仍遵守完整原生结果预算，构造者自行分配的业务对象内存不受
 SQL 节点或结果字节预算约束；等待超时也不代表 Build 及其 defer 已退出。
@@ -484,7 +485,7 @@ native_failure_code=0，不能据窗口失败推断引擎故障。完整成功�
 `NewStreamQuery(ctx, client, StreamQueryConfig[T])` 将静态只读模板、必填 Row Decode 和原来源绑定为
 专用流声明。配置字段与 QueryConfig 相同，目录必须明确 `Operation: "stream"`，Options.Write=false，
 TxMode 仍按 auto/mandatory/never 核对。普通 NewQuery 只接受 query 方法，两个身份不能互换；
-专用流不提供缓存、动态 Build、写返回或连接控制权。
+静态专用流不提供缓存、动态 Build、写返回或连接控制权；同步动态流使用独立的受信构造入口。
 
 `stream.Run(ctx, args, consume)` 返回 `(StreamResult, error)`。Rows 记录已经进入消费者的业务行，
 即使该次消费失败也保留该行；Exhausted 仅在完整 EOF 和最终来源复验均成功时为 true。
@@ -522,6 +523,15 @@ core.MapperStreamMetricsSource，提供 Snapshot、Descriptors、WorstCaseSeries
 配置与DynamicQueryConfig相同，基线Nodes仍须精确匹配原SQLTemplate，Options只读，MaxArguments限制业务输入。
 它返回StreamQuery[T]并以Run同步映射和消费真实游标，不解析模板字符串或根据输入猜测SQL类型。
 最终SQL只能由受信结构节点渲染，实际值必须单独绑定且与同次最终节点的占位符数量一致。
+
+`NewDynamicScalarStreamQuery(ctx, client, DynamicScalarStreamQueryConfig[T])` 使用相同的基线、
+MaxArguments、Options和Build合同，但Decode显式接收SQLValue，最终SQL必须精确返回一列。
+列数门禁作用于同次Build的最终语句，基线模板的列数不能代替实际结果形状。
+实际prepare元数据通过原预算后、首次step或业务转换前检查；即使结果为空，
+多列也返回ErrScalarColumn及底层ErrStatementColumns，保留Mapping阶段和原Source失败证据。
+schema使精确列数编译失效时失败，不自动换用另一种结果形状。
+SQL NULL仍交付一个实际单元格，Decode可返回nil；空结果不调用Decode或消费者。
+绑定与结果BLOB继续独立复制，不提供隐式Scanner、数值窄化或动态缓冲标量接口。
 
 每次Run先由原Source按auto、mandatory或never核对资格、取得实际连接并固定预算，再运行Build及其全部defer。
 原输入类型和累计字节先受检，失败不调用Build；最终渲染、参数或只读权限拒绝不能绕过原保护，

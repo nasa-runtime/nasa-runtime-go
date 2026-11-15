@@ -45,14 +45,22 @@ func newScalarQuery[T any](ctx context.Context, client *Client, config ScalarQue
 		Method:  config.Method,
 		Nodes:   config.Nodes,
 		Options: config.Options,
-		Decode: func(ctx context.Context, row Row) (T, error) {
-			value, err := row.Value(0)
-			if err != nil {
-				var zero T
-				return zero, err
-			}
-			// Value已经复制BLOB并记录行访问，业务只接收显式值，不取得行令牌或原生控制权。
-			return decode(ctx, value)
-		},
+		Decode:  scalarRowDecoder(decode),
 	}, policy)
+}
+
+// scalarRowDecoder 业务作用：在原Row令牌内显式读取唯一单元格，封闭映射和读取首错仍由原执行域承担。
+// 参数说明：
+// - decode：已经核对非nil的原SQLValue转换函数，不进行隐式Scanner或类型窄化。
+// 返回：供原Query或stream复用的同步Row解码器，Value失败不调用转换，成功交付已独立复制的值。
+func scalarRowDecoder[T any](decode func(context.Context, sqlite.SQLValue) (T, error)) func(context.Context, Row) (T, error) {
+	return func(ctx context.Context, row Row) (T, error) {
+		value, err := row.Value(0)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		// Value已经复制BLOB并记录行访问，业务只接收显式值，不取得行令牌或原生控制权。
+		return decode(ctx, value)
+	}
 }

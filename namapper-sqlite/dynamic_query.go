@@ -107,7 +107,7 @@ func (s *queryState[T]) prepareDynamic(ctx context.Context, args []sqlite.SQLVal
 	if len(values) != binds {
 		return nil, ErrArgumentCount
 	}
-	return sqlite.NewStatement(text, values, s.options)
+	return s.prepareResultStatement(text, values)
 }
 
 // queryContextFailure 业务作用：按原固定期限裁决业务阶段取消，避免Source监督与标准子context同时结束时把已到期责任降为普通取消。

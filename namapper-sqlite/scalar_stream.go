@@ -27,10 +27,19 @@ func NewScalarStreamQuery[T any](ctx context.Context, client *Client, config Sca
 // prepareStaticStatement 业务作用：冻结原静态SQL及同组参数，只有单列stream声明要求原生执行前精确列数。
 // 参数说明：
 // - args：已经按原结构顺序固定的显式SQLite绑定。
-// 返回：纯内存语句或原构造错误；旧普通查询、单列缓冲与写返回继续沿原语句合同，不扩大缓存或动态声明。
+// 返回：纯内存语句或原构造错误；普通查询、单列缓冲与写返回继续沿原语句合同，不取得缓存权限。
 func (s *queryState[T]) prepareStaticStatement(args []sqlite.SQLValue) (*sqlite.Statement, error) {
+	return s.prepareResultStatement(s.sql, args)
+}
+
+// prepareResultStatement 业务作用：冻结同次最终SQL及绑定并按stream单列声明固定原生形状，不把基线模板误作动态执行结果。
+// 参数说明：
+// - text：原静态SQL或同次受信Build已完整渲染的SQL。
+// - args：与最终节点同序的显式绑定，不能按基线占位符数量重解释。
+// 返回：原不可变语句及预算；只有stream单列声明要求精确列数，旧缓冲和写返回合同保持不变。
+func (s *queryState[T]) prepareResultStatement(text string, args []sqlite.SQLValue) (*sqlite.Statement, error) {
 	if s.policy.stream && s.policy.columns != 0 {
-		return sqlite.NewStatementWithResultColumns(s.sql, args, s.options, s.policy.columns)
+		return sqlite.NewStatementWithResultColumns(text, args, s.options, s.policy.columns)
 	}
-	return sqlite.NewStatement(s.sql, args, s.options)
+	return sqlite.NewStatement(text, args, s.options)
 }

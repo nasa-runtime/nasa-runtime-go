@@ -51,14 +51,16 @@ type Layout struct {
 }
 
 type layoutState struct {
-	source      *sourceState
-	keyspace    *keyspaceState
-	description LayoutDescription
-	marker      string
-	id          uint64
-	unknown     nalog.EventGate
-	mismatch    nalog.EventGate
-	busy        nalog.EventGate
+	source           *sourceState
+	keyspace         *keyspaceState
+	description      LayoutDescription
+	marker           string
+	id               uint64
+	unknown          nalog.EventGate
+	mismatch         nalog.EventGate
+	busy             nalog.EventGate
+	registration     [5]nalog.EventGate
+	registrationBusy nalog.EventGate
 }
 
 // NewLayout 业务作用：从已登记来源派生不可变共同布局，固定连接、registry marker与七字段指纹，避免调用时改绑source。
@@ -142,13 +144,8 @@ func (l *Layout) Confirm(ctx context.Context) (err error) {
 	if l == nil || l.state == nil {
 		return ErrLayout
 	}
-	if ctx == nil {
-		return ErrLayoutContext
-	}
-	deadline, ok := ctx.Deadline()
-	remaining := time.Until(deadline)
-	if !ok || ctx.Err() != nil || remaining <= 0 || remaining > MaxLayoutCallTimeout {
-		return ErrLayoutContext
+	if err := layoutCallContext(ctx); err != nil {
+		return err
 	}
 	state := l.state
 	// 共享容量在发命令前取得，不能把另一个同来源布局的在途工作隐匿到独立额度中。
@@ -207,6 +204,22 @@ func parseLayoutReply(raw any) error {
 		}
 	}
 	return ErrLayoutUnknown
+}
+
+// layoutCallContext 业务作用：在共享持久操作前限制调用期限，已取消或无界等待不能占用来源容量并发起写入。
+// 参数说明：
+// - ctx：宿主提供的本次调用上下文。
+// 返回：存活且剩余期限最多30秒时成功；空、过期、取消或过长固定拒绝，不执行网络操作。
+func layoutCallContext(ctx context.Context) error {
+	if ctx == nil {
+		return ErrLayoutContext
+	}
+	deadline, ok := ctx.Deadline()
+	remaining := time.Until(deadline)
+	if !ok || ctx.Err() != nil || remaining <= 0 || remaining > MaxLayoutCallTimeout {
+		return ErrLayoutContext
+	}
+	return nil
 }
 
 // observe 业务作用：在确认事实确定后记录固定来源的成功、拒绝与未知结局，不泄漏marker、指纹、连接或底层错误。

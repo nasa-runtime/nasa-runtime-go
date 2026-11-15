@@ -1,0 +1,297 @@
+package job
+
+import (
+	"errors"
+	"log/slog"
+	"strconv"
+	"strings"
+)
+
+const (
+	MaxNameBytes      = 128
+	MaxNameInputBytes = 1024
+	MaxLayoutCount    = 1<<31 - 1
+)
+
+var ErrName = errors.New("nadis/job: canonical name rejected")
+var ErrKeyspace = errors.New("nadis/job: keyspace declaration rejected")
+
+type KeyspaceConfig struct {
+	Qualifier         string
+	Namespace         string
+	ShardCount        uint32
+	FanoutBucketCount uint32
+}
+
+type Keyspace struct {
+	state *keyspaceState
+}
+
+type keyspaceState struct {
+	config KeyspaceConfig
+	scope  string
+}
+
+type ShardKeys struct {
+	Prefix     string
+	Schedule   string
+	Jobs       string
+	Control    string
+	Visible    string
+	Leases     string
+	Waiting    string
+	Running    string
+	Fences     string
+	Completion string
+	Reaping    string
+}
+
+type RegistryKeys struct {
+	Prefix    string
+	Layout    string
+	Executors string
+	GC        string
+}
+
+type FanoutKeys struct {
+	Prefix     string
+	Roots      string
+	GC         string
+	Receipts   string
+	Ready      string
+	Leases     string
+	Completion string
+}
+
+// NormalizeName 业务作用：把三端共同允许的首尾ASCII空白规范化，并限制能进入键或身份摘要的名称。
+// 参数说明：
+// - value：最多MaxNameInputBytes的原名称，仅允许移除空格、tab、CR、LF、垂直tab和换页。
+// 返回：独立的1至MaxNameBytes字节名称，首字节为ASCII字母或数字，其余另允许._:-；非法或超量返回ErrName。
+func NormalizeName(value string) (string, error) {
+	if len(value) > MaxNameInputBytes {
+		return "", ErrName
+	}
+	name := strings.Trim(value, " \t\r\n\v\f")
+	if !canonicalName(name) {
+		return "", ErrName
+	}
+	return strings.Clone(name), nil
+}
+
+// NewKeyspace 业务作用：冻结RedisJob的原source、命名空间及持久布局，仅派生固定索引键而不创建Redis状态。
+// 参数说明：
+// - config：Qualifier与Namespace按共同名称规则规范化；Qualifier禁止冒号，两种数量须为1至MaxLayoutCount。
+// 返回：不按数量预分配数组的不可变布局；任何字段非法整体拒绝，不读取布局marker或授予调度执行权。
+func NewKeyspace(config KeyspaceConfig) (*Keyspace, error) {
+	qualifier, err := NormalizeName(config.Qualifier)
+	if err != nil {
+		return nil, err
+	}
+	namespace, err := NormalizeName(config.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	// 第一个冒号必须唯一分隔source与namespace，否则不同来源组合可能拼成相同scope并共享执行状态。
+	if strings.Contains(qualifier, ":") {
+		return nil, ErrKeyspace
+	}
+	if config.ShardCount == 0 || config.ShardCount > MaxLayoutCount || config.FanoutBucketCount == 0 || config.FanoutBucketCount > MaxLayoutCount {
+		return nil, ErrKeyspace
+	}
+	config.Qualifier, config.Namespace = qualifier, namespace
+	return &Keyspace{state: &keyspaceState{
+		config: config,
+		scope:  qualifier + ":" + namespace,
+	}}, nil
+}
+
+// Config 业务作用：读取同一原布局的规范声明，供调用方核对部署身份及持久数量，不能改绑已创建布局。
+// 参数说明: 无。
+// 返回：独立配置值；空或零句柄拒绝，不查询Redis已有布局。
+func (k *Keyspace) Config() (KeyspaceConfig, error) {
+	state, err := k.layout()
+	if err != nil {
+		return KeyspaceConfig{}, err
+	}
+	return state.config, nil
+}
+
+// ScheduleShard 业务作用：按共享有符号FNV-1a及floorMod为已规范任务名选择持久调度分片。
+// 参数说明：
+// - jobName：已经规范的1至128字节ASCII任务名，不在路由时去空白或改变原身份。
+// 返回：原ShardCount范围内的下标；非法句柄或名称拒绝，不登记任务或选择执行器。
+func (k *Keyspace) ScheduleShard(jobName string) (uint32, error) {
+	state, err := k.layout()
+	if err != nil {
+		return 0, err
+	}
+	if !canonicalName(jobName) {
+		return 0, ErrName
+	}
+	return stablePartition(jobName, state.config.ShardCount), nil
+}
+
+// FanoutBucket 业务作用：按同一冻结批次标识选择Fanout原子边界，重发和目标变化不能改用另一桶。
+// 参数说明：
+// - fanoutID：已冻结的有界ASCII标识，仅核对名称字节，不据此证明批次已创建或拥有执行权。
+// 返回：原FanoutBucketCount范围内的下标；非法句柄或非规范标识拒绝。
+func (k *Keyspace) FanoutBucket(fanoutID string) (uint32, error) {
+	state, err := k.layout()
+	if err != nil {
+		return 0, err
+	}
+	if !canonicalName(fanoutID) {
+		return 0, ErrName
+	}
+	return stablePartition(fanoutID, state.config.FanoutBucketCount), nil
+}
+
+// Shard 业务作用：同次交付原调度分片的完整固定索引键，保证后续脚本无需从业务名称猜测同slot边界。
+// 参数说明：
+// - shard：已由原布局选定的分片下标，必须小于ShardCount。
+// 返回：同一hash tag的独立键组；越界拒绝，不返回部分键或扩大布局。
+func (k *Keyspace) Shard(shard uint32) (ShardKeys, error) {
+	state, err := k.layout()
+	if err != nil {
+		return ShardKeys{}, err
+	}
+	// 只允许冻结布局内的分片，避免把合法键形状误路由到未声明的控制域。
+	if shard >= state.config.ShardCount {
+		return ShardKeys{}, ErrKeyspace
+	}
+	prefix := "rjob:{" + state.scope + ":" + layoutIndex(shard) + "}:"
+	return ShardKeys{
+		Prefix:     prefix,
+		Schedule:   prefix + "schedule",
+		Jobs:       prefix + "jobs",
+		Control:    prefix + "control",
+		Visible:    prefix + "visible",
+		Leases:     prefix + "leases",
+		Waiting:    prefix + "waiting",
+		Running:    prefix + "running",
+		Fences:     prefix + "fences",
+		Completion: prefix + "completion",
+		Reaping:    prefix + "reaping",
+	}, nil
+}
+
+// Registry 业务作用：交付独立registry slot的共享固定索引及基础布局marker，不依赖尚未确认的调度分片。
+// 参数说明: 无。
+// 返回：原source与namespace的键组；空句柄拒绝，不读写marker或建立注册权威。
+func (k *Keyspace) Registry() (RegistryKeys, error) {
+	state, err := k.layout()
+	if err != nil {
+		return RegistryKeys{}, err
+	}
+	prefix := "rjob:{" + state.scope + ":registry}:"
+	return RegistryKeys{
+		Prefix:    prefix,
+		Layout:    prefix + "layout",
+		Executors: prefix + "executors",
+		GC:        prefix + "gc",
+	}, nil
+}
+
+// Fanout 业务作用：同次交付原Fanout桶内共享索引键，保持接收、执行与完成记录使用相同原子边界。
+// 参数说明：
+// - bucket：原批次路由的桶下标，必须小于FanoutBucketCount。
+// 返回：固定桶的完整键组；越界拒绝，不返回部分键、不证明回执或租约有效。
+func (k *Keyspace) Fanout(bucket uint32) (FanoutKeys, error) {
+	state, err := k.layout()
+	if err != nil {
+		return FanoutKeys{}, err
+	}
+	// 桶数是持久布局，越界不能通过格式化出另一个有效hash tag来继续参与状态迁移。
+	if bucket >= state.config.FanoutBucketCount {
+		return FanoutKeys{}, ErrKeyspace
+	}
+	prefix := "rjob:{" + state.scope + ":fanout:" + layoutIndex(bucket) + "}:"
+	return FanoutKeys{
+		Prefix:     prefix,
+		Roots:      prefix + "roots",
+		GC:         prefix + "gc",
+		Receipts:   prefix + "receipts",
+		Ready:      prefix + "ready",
+		Leases:     prefix + "lease",
+		Completion: prefix + "completion",
+	}, nil
+}
+
+// layout 业务作用：拒绝无原配置证据的句柄，避免零值悄然派生空namespace或默认来源键。
+// 参数说明: 无。
+// 返回：原不可变声明；空或已重赋为零的句柄固定拒绝。
+func (k *Keyspace) layout() (*keyspaceState, error) {
+	if k == nil || k.state == nil {
+		return nil, ErrKeyspace
+	}
+	return k.state, nil
+}
+
+// canonicalName 业务作用：在路由边界只接受已经规范的ASCII名称，不改变参与哈希或拼键的原字节。
+// 参数说明：
+// - name：候选规范名称。
+// 返回：长度及完整字符集合均合法才true，不去空白或创建副本。
+func canonicalName(name string) bool {
+	if len(name) == 0 || len(name) > MaxNameBytes {
+		return false
+	}
+	for index := range len(name) {
+		value := name[index]
+		letterOrDigit := value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' || value >= '0' && value <= '9'
+		if !letterOrDigit && (index == 0 || value != '.' && value != '_' && value != ':' && value != '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// stablePartition 业务作用：保留共享FNV-1a的32位回绕及有符号解释，避免高位哈希在不同语言落入不同分片。
+// 参数说明：
+// - value：已经受检的原ASCII身份字节。
+// - count：原声明的正数量，不在此窄化为有符号除数。
+// 返回：floorMod后的非负下标，不使用进程随机哈希。
+func stablePartition(value string, count uint32) uint32 {
+	hash := uint32(0x811c9dc5)
+	for index := range len(value) {
+		hash ^= uint32(value[index])
+		hash *= 0x01000193
+	}
+	part := int64(int32(hash)) % int64(count)
+	if part < 0 {
+		part += int64(count)
+	}
+	return uint32(part)
+}
+
+// layoutIndex 业务作用：保持共享hash tag编号至少两位的十进制表示，不把补零宽度误作下标上限。
+// 参数说明：
+// - value：已经按原布局核对的非负下标。
+// 返回：0至9前补一个零，其余保留完整十进制值。
+func layoutIndex(value uint32) string {
+	text := strconv.FormatUint(uint64(value), 10)
+	if value < 10 {
+		return "0" + text
+	}
+	return text
+}
+
+// String 业务作用：默认布局展示不展开source与namespace，避免隐式格式化泄露部署身份。
+// 参数说明: 无。
+// 返回：固定类型摘要，不读取原配置。
+func (k Keyspace) String() string {
+	return "job.Keyspace"
+}
+
+// GoString 业务作用：详细格式化同样保持原布局配置私有。
+// 参数说明: 无。
+// 返回：固定类型摘要。
+func (k Keyspace) GoString() string {
+	return k.String()
+}
+
+// LogValue 业务作用：结构日志不隐式展开持久键前缀或部署身份。
+// 参数说明: 无。
+// 返回：固定摘要，不执行Redis操作。
+func (k Keyspace) LogValue() slog.Value {
+	return slog.StringValue(k.String())
+}

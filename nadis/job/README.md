@@ -1,8 +1,39 @@
-# RedisJob状态与结果协议
+# RedisJob状态与固定键布局
 
-导入`nasa/nadis/job`，显式核对RedisJob持久记录与消息中的封闭状态和Handler结果。
+导入`nasa/nadis/job`，显式核对RedisJob持久记录中的状态与Handler结果，并为固定来源派生共享索引键。
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
-本包只提供协议值，不连接Redis，不启动调度器、执行器、续租或Fanout任务。
+本包提供纯内存协议值与不可变键布局，不连接Redis，不启动调度器、执行器、续租或Fanout任务。
+
+## 名称与固定键布局
+
+`NewKeyspace(KeyspaceConfig)`冻结Qualifier、Namespace、ShardCount和FanoutBucketCount。
+Qualifier是语言无关的source id，须显式提供；不能包含冒号，避免不同source与namespace组合拼出相同scope。
+Namespace可包含冒号，两个名称都保留大小写。数量为1至MaxLayoutCount，即2147483647；
+构造不按数量创建数组，也不读取Redis既有布局。
+
+`NormalizeName`只去除首尾共同允许的ASCII空格、tab、CR、LF、垂直tab和换页。
+原输入最多1024字节，结果为1至128字节；首字符为ASCII字母或数字，其余可含字母、数字及._:-。
+不接纳花括号、路径分隔符、内部空白或非ASCII字符。
+Rust的Unicode首尾空白与Java的低位控制字符裁剪具有不同接受范围；Go只接受上述共同规范及有界输入，
+不把其它裁剪行为当成相同名称。路由方法要求已经规范的名称，不再次裁剪输入。
+
+| 入口 | 返回的固定键组与hash tag |
+| --- | --- |
+| Shard(shard) | rjob:{qualifier:namespace:shard}:前缀；schedule、jobs、control、visible、leases、waiting、running、fences、completion、reaping |
+| Registry() | rjob:{qualifier:namespace:registry}:前缀；layout、executors、gc |
+| Fanout(bucket) | rjob:{qualifier:namespace:fanout:bucket}:前缀；roots、gc、receipts、ready、lease、completion |
+
+分片与桶下标至少两位十进制，0为00，10及以上保留完整数值；越界不返回部分键。
+同一键组共享hash tag，跨键组不提供原子提交。Config和返回键组都是副本，改写它们不能改绑原布局。
+零句柄拒绝，不使用隐含默认source、namespace或数量。
+
+ScheduleShard按原任务名、FanoutBucket按冻结批次标识计算FNV-1a 32位哈希，
+以有符号int32解释后对原正数量取floorMod，结果始终位于原范围。
+它们只核对有界规范名称，不证明任务或批次已经创建。
+Go数量范围限定在Java正int与Rust正u32的共同表示范围内，不把Rust独有的更大数量静默窄化。
+
+已有持久状态时，名称、分片数和桶数必须与原布局合同一致；Config和layout键名不构成布局验证。
+本包不写入或检查marker，不授予调度、注册或脚本执行权，不能修改数量后直接接管旧命名空间。
 
 ## 封闭名称
 
@@ -29,9 +60,9 @@ import (
 	job "nasa/nadis/job"
 )
 
-// main 业务作用：读取共享线名并在完整JSON解码后检查终态类别。
+// main 业务作用：读取共享线名、检查终态类别并定位原来源的固定调度索引。
 // 参数说明: 无。
-// 返回：输出规范状态和分类；无效输入立即终止，不执行Redis动作。
+// 返回：输出规范状态、终态分类和调度索引；无效输入立即终止，不执行Redis动作。
 func main() {
 	state, err := job.ParseState("RUNNING")
 	if err != nil {
@@ -50,6 +81,24 @@ func main() {
 		panic(err)
 	}
 	fmt.Println(terminal)
+	layout, err := job.NewKeyspace(job.KeyspaceConfig{
+		Qualifier:         "primary",
+		Namespace:         "jobs",
+		ShardCount:        7,
+		FanoutBucketCount: 11,
+	})
+	if err != nil {
+		panic(err)
+	}
+	shard, err := layout.ScheduleShard("a")
+	if err != nil {
+		panic(err)
+	}
+	keys, err := layout.Shard(shard)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(keys.Schedule)
 }
 ```
 
@@ -69,5 +118,5 @@ func main() {
 RUNNING不授予业务写权，终态记录也不证明本地Handler及全部defer已退出。
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
-当前不提供任务定义、键布局、运行身份、共享Lua调用、Worker能力登记、调度、执行或接管。
+当前只提供固定索引键组，尚不提供任务或Run记录键、任务定义、运行身份、共享Lua调用、Worker能力登记、调度、执行或接管。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

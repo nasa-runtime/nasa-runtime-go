@@ -44,7 +44,7 @@ INFO记录实际确认与恢复，WARN记录有界容量拒绝，ERROR记录布�
 使用nalog固定来源限频，带抑制数与恢复事件，不输出来源、marker、指纹、凭据或底层错误正文。
 
 此入口只确认Java与Rust共同的基础布局marker，定义登记使用下面单独的Register入口。
-Rust额外的运行参数marker、完整运行能力协商、Cron时区合同与节点资格尚未接入；
+Rust额外的运行参数marker、完整运行能力协商、节点tzdb协商与执行资格尚未接入；
 基础确认不开放业务路由、不授予租约或允许混合运行。
 
 ## 显式载荷与严格JSON
@@ -83,13 +83,13 @@ contract revision 1、JSON编码、2000毫秒receipt timeout、3次receipt retry
 | 调度声明 | 规范结果 |
 | --- | --- |
 | Scheduled、Cron为空且两个固定间隔均为0 | Manual，间隔0 |
-| Scheduled且仅Cron非空 | Cron，固定UTC，间隔0 |
+| Scheduled且仅Cron非空 | Cron，冻结Zone，间隔0 |
 | 仅FixedRateMillis为正 | FixedRate，保留完整int64毫秒间隔 |
 | 仅FixedDelayMillis为正 | FixedDelay，保留完整int64毫秒间隔 |
 | FanoutOnly、Cron为空且两个间隔均为0 | FanoutOnly，WorkerName固定等于任务名 |
 
 Cron、固定频率和固定延迟互斥，负间隔或FanoutOnly带自动调度声明拒绝。
-Cron只提供下面的UTC数字交集，不提供时区配置；非Cron描述中的Cron为空，全部定义Zone为UTC。
+Cron使用下述数字语法与冻结IANA范围，DefinitionConfig.Zone为空时默认UTC；非Cron只接受UTC且Cron字段为空。
 TimeoutMillis、RetryDelayMillis、FanoutReceiptTimeoutMillis及两种revision均须为正int64，
 MaxAttempts须为正int32，FanoutReceiptMaxRetries须为非负int32。数值不经过浮点或窄化；
 定义合法不证明这些预算可直接写入调度持久状态，也不表示Handler已受到运行时间约束。
@@ -119,7 +119,7 @@ maxAttempts、retryDelay、contractRevision、schemaId、编码集合、receiptT
 只接纳该Layout原私有键空间身份；字段相同的纯Keyspace、另一个Layout或其它来源形成的定义都不能代替原件。
 Register先复验共同基础布局，再按任务名选择原shard，使用同slot的jobs、schedule和定义hash执行共享job_register.lua。
 首个时刻由调用方显式提供，不读取本地时钟：手工和FanoutOnly必须为0，自动调度必须为正，
-Cron还须匹配原UTC计划及共同年份域。运行接线应使用权威逻辑时刻，不能把本地扫描时刻自动当成新身份。
+Cron还须匹配原冻结计划及共同年份域。运行接线应使用权威逻辑时刻，不能把本地扫描时刻自动当成新身份。
 
 所有进入持久操作的间隔、预算、修订及首个时刻最多MaxPersistentInteger，即9007199254740991，
 保持Lua数字与ZSET score的精确整数表示。纯定义与身份摘要的完整int64接受范围不等于可直接持久化；
@@ -178,7 +178,7 @@ Lua错误可能已写入PAUSED而尚未完成移除索引，响应丢失也不�
 宿主确认管理请求权限后，显式调用`Layout.Resume(ctx, definition, nextFireAt)`。
 definition必须是本Layout.Keyspace形成的原不可变声明，提供完整期望修订与摘要；
 只读核心快照不包含足够的调度契约，不能替代原声明。调度时刻与Register使用相同的精确整数和计划校验：
-手工、定向为0，自动调度为正毫秒，UTC Cron还须匹配共同年份域内的原计划。
+手工、定向为0，自动调度为正毫秒，Cron还须匹配共同年份域内的原冻结计划。
 
 先确认基础布局，再在同一EVAL内依次复验当前来源、修订、摘要与允许状态。
 DISABLED、ENABLED、PAUSED可以恢复，CONFLICT、DELETED和未知状态返回STATE_MISMATCH，
@@ -271,8 +271,8 @@ jobs集合成员和schedule分数，避免将并发更新的不同瞬间拼成�
 返回的DefinitionRecord只保存不可变核心投影，Description交付独立值，包括原来源、namespace、任务名、
 shard、ScheduleType、State、Revision、完整Digest、NextFireAt、JobListed、Scheduled及实际ScheduleScore。
 正修订与非负时刻遵守共同精确整数范围，摘要要求完整64字符小写hex；摘要仅作为已存字段读取，
-不会在此重新校验完整定义、Schema或业务契约。核心读取不重建UTC定义，因此可以观察已有IANA定义的核心事实，
-不能从可读取CRON类别推导Go已提供命名时区计算。
+不会在此重新校验完整定义、Schema或业务契约。核心读取不重建完整定义，因此可以观察已有IANA定义的核心事实，
+不能仅凭可读取CRON类别推断原时区属于本包可登记的共同范围。
 
 JobListed与Scheduled分别是该事务中的实际成员事实，Scheduled为false时ScheduleScore为0。
 NextFireAt和ScheduleScore分别保留，不静默对齐；读取不替持久控制协议解释它们差异的原因，
@@ -282,7 +282,7 @@ NextFireAt和ScheduleScore分别保留，不静默对齐；读取不替持久控
 不提供管理或执行授权。默认格式化与结构日志只有固定类型摘要。
 读取拒绝与恢复通过nalog固定来源限频，正常未命中和普通成功不产生逐次故障日志。
 
-## UTC数字Cron
+## 冻结IANA数字Cron
 
 DefinitionConfig.Cron接受恰好六段的秒、分、时、日、月、星期，最多1024原始字节。
 外围只去除共同ASCII六种空白，内部只能用一个或多个ASCII空格分隔，保留内部原文本进入定义摘要。
@@ -292,14 +292,22 @@ DefinitionConfig.Cron接受恰好六段的秒、分、时、日、月、星期�
 不接星期范围、步进或名称。日与星期至少一个必须为独立*或?，避免双日期条件的实现歧义。
 不接年字段、宏、月份名称、L、W、#或其它引擎扩展；非法语法返回固定ErrCron，不记录原表达式。
 
-CronSemanticsID为spring-numeric-intersection，当前位置固定UTC，不读取宿主Local或操作系统tzdb。
+CronSemanticsID为spring-numeric-intersection，CronTZDBVersion固定为2025b。
+DefinitionConfig.Zone最多128原始字节，只去除共同ASCII外围空白，空值默认UTC；名称区分大小写，别名保留原身份并参与摘要。
+位置来自[冻结时区归档](tzdata/README.md)，不读取宿主ZONEINFO、Local、系统tzdb或调用方可变Location。
+不接受Local、Z、自定义UTC偏移、路径或未知名字，非Cron不能声明其它时区。
+存在非整小时回拨的11个名称在定义构造时返回ErrCronZone，不进入共享登记；完整名称见归档说明。
+
 NextFireAt严格晚于logicalFireAt；FirstFireAtAfter从logicalFireAt与redisNow的较大值求严格后继。
-结果是UTC整秒毫秒，基准和结果都限定1970年至2100年，包含两端年份。
+结果是Unix整秒毫秒，UTC名称的基准和结果限定1970年至2100年；其它命名时区限定1970年至2099年，
+对应本地墙钟年份也须在各自范围内。命名时区使用该范围内的显式转换点，不以未来规则外推填补原引擎的范围差异。
 无日历后继、基准越界或后继超出该范围返回ErrScheduleTime及0，不将无后继当成手工调度成功。
-例如2月31日语法合法但没有日历后继。计算按日历字段跳转，不逐秒追赶遗漏周期。
+例如2月31日语法合法但没有日历后继。计算按冻结偏移区间与日历字段跳转，最多经过1024个偏移区间，不逐秒追赶遗漏周期。
+共同范围内的DST gap跳过不存在的本地时刻，整小时回拨按绝对先后交付两个offset实例，重复墙钟不是同一个执行时刻。
 
 Java还接纳其它Spring语法和更晚年份，Rust接纳更宽的内部空白；这些额外输入不在Go当前范围内。
-IANA命名时区、tzdb版本协商和DST跳时、重复时段尚未提供，UTC计算不能作为这些能力的互通证明。
+冻结材料不等于节点已完成tzdb协商。混部须确认承担计算的节点支持同一名称和规则；
+JVM可能没有本归档包含的新名称，不能通过替换别名或固定偏移冒充兼容节点。
 
 ## 非Cron调度时刻
 
@@ -542,6 +550,6 @@ func main() {
 RUNNING不授予业务写权，终态记录也不证明本地Handler及全部defer已退出。
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
-当前提供来源绑定、共同基础布局确认、含UTC数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
+当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局确认、定义登记、期望版本暂停及定义核心快照读取，Worker能力登记、调度、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

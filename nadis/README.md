@@ -20,7 +20,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 | ID | `WorkerIDNamespace.AllocateManaged` | 永久消耗 workerId，受管生成器限制批量和逻辑超前 |
 | 搜索 | `search.Bind[T]` | 需要 Redis Search，JSON 能力另需对应模块 |
 | 分区流 | `partition.PollCoordinator` | 持有任期、PEL 恢复、业务执行与 ACK 责任分别建模 |
-| RedisJob来源与协议 | `job.NewSources`、`Layout.Register`、`Layout.ReadDefinition`、`Layout.Pause`、`job.NewPayload` | 冻结来源、共同布局确认、定义登记与原子快照、期望版本暂停、UTC数字Cron及严格载荷，读取或管理不授予执行权，见[协议边界](job/README.md) |
+| RedisJob来源与协议 | `job.NewSources`、`job.Layout`、`job.NewPayload` | 冻结来源、共同布局确认、定义登记与原子快照、期望版本管理、逐分片准入、冻结IANA数字Cron及严格载荷，读取或管理不授予执行权，见[协议边界](job/README.md) |
 
 ## 锁、权威与失败
 
@@ -36,4 +36,4 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 ## 能力边界
 
-分区消费通过同一个 `SourceBudget` 共享记录、正文估算与确认预留，实际工作退出才归还；超量响应保护并保留 PEL。它不覆盖驱动输入、发布/管理调用或其它 Redis 组件，也不是 RSS 硬限。RedisJob子包目前提供冻结来源、共同基础布局确认、含UTC数字Cron的不可变定义与索引键布局，尚无RedisJob运行时或普通 Stream/Proxy 应用目录。组件名称一致不代表任意 Redis 布局都可互换；跨语言部署固定 profile、键、字段、槽与编码。
+分区消费通过同一个 `SourceBudget` 共享记录、正文估算与确认预留，实际工作退出才归还；超量响应保护并保留 PEL。它不覆盖驱动输入、发布/管理调用或其它 Redis 组件，也不是 RSS 硬限。RedisJob子包目前提供冻结来源、共同基础布局确认、含冻结IANA数字Cron的不可变定义与索引键布局、期望版本管理和逐分片准入，尚无RedisJob运行时或普通 Stream/Proxy 应用目录。组件名称一致不代表任意 Redis 布局都可互换；跨语言部署固定 profile、键、字段、槽与编码。

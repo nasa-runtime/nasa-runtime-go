@@ -7,7 +7,7 @@ import (
 
 var ErrScheduleTime = errors.New("nadis/job: schedule time rejected")
 
-// NextFireAt 业务作用：按原不可变定义计算下一逻辑调度时刻，固定间隔不随本地观察时间漂移，Cron使用冻结UTC计划。
+// NextFireAt 业务作用：按原不可变定义计算下一逻辑调度时刻，固定间隔不随本地观察时间漂移，Cron使用冻结IANA计划。
 // 参数说明：
 // - logicalFireAt：原权威逻辑时刻，使用完整int64毫秒，不转换为本地时区。
 // 返回：固定频率或延迟返回逻辑时刻加间隔，Cron返回共享年份域内下一匹配整秒，手工与定向任务返回0；空定义、溢出或无后继拒绝，不写入调度索引。

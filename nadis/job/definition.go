@@ -23,6 +23,7 @@ type DefinitionConfig struct {
 	WorkerName                 string
 	Trigger                    Trigger
 	Cron                       string
+	Zone                       string
 	FixedRateMillis            int64
 	FixedDelayMillis           int64
 	Concurrency                Concurrency
@@ -98,10 +99,10 @@ func DefaultDefinitionConfig(name string) DefinitionConfig {
 	}
 }
 
-// NewDefinition 业务作用：在原Keyspace内冻结UTC数字Cron、手工、固定周期或Fanout-only定义，使语义、能力路由和同修订冲突摘要来自同一声明。
+// NewDefinition 业务作用：在原Keyspace内冻结数字Cron及IANA时区、手工、固定周期或Fanout-only定义，使语义、能力路由和同修订冲突摘要来自同一声明。
 // 参数说明：
-// - config：显式默认配置或完整合法声明；Cron、固定速率与延迟互斥，Fanout-only不声明周期，编码非空且最多32项。
-// 返回：不可变定义；名称、策略、预算、Cron或组合不成立整体拒绝，不创建Redis记录、安装Handler或取得调度权，Cron时区固定UTC。
+// - config：显式默认配置或完整合法声明；Cron使用冻结IANA时区，空Zone默认UTC，非Cron只接受UTC；Cron、固定速率与延迟互斥，编码非空且最多32项。
+// 返回：不可变定义；名称、策略、预算、Cron、时区或组合不成立整体拒绝，不创建Redis记录、安装Handler或取得调度权。
 func (k *Keyspace) NewDefinition(config DefinitionConfig) (*Definition, error) {
 	source, err := k.layout()
 	if err != nil {
@@ -127,9 +128,13 @@ func (k *Keyspace) NewDefinition(config DefinitionConfig) (*Definition, error) {
 	if err != nil {
 		return nil, err
 	}
-	cronText, cronPlan, err := prepareCron(config.Cron)
+	cronText, cronPlan, err := prepareCron(config.Cron, config.Zone)
 	if err != nil {
 		return nil, err
+	}
+	zone := "UTC"
+	if cronPlan != nil {
+		zone = cronPlan.zone
 	}
 	invalidSchedule := config.FixedRateMillis < 0 || config.FixedDelayMillis < 0 || config.FixedRateMillis > 0 && config.FixedDelayMillis > 0
 	invalidCronCombination := cronPlan != nil && (config.FixedRateMillis > 0 || config.FixedDelayMillis > 0)
@@ -190,7 +195,7 @@ func (k *Keyspace) NewDefinition(config DefinitionConfig) (*Definition, error) {
 		triggerName,
 		scheduleName,
 		cronText,
-		"UTC",
+		zone,
 		strconv.FormatInt(interval, 10),
 		concurrencyName,
 		misfireName,
@@ -212,7 +217,7 @@ func (k *Keyspace) NewDefinition(config DefinitionConfig) (*Definition, error) {
 		Trigger:                    config.Trigger,
 		ScheduleType:               schedule,
 		Cron:                       cronText,
-		Zone:                       "UTC",
+		Zone:                       zone,
 		IntervalMillis:             interval,
 		Concurrency:                config.Concurrency,
 		Misfire:                    config.Misfire,

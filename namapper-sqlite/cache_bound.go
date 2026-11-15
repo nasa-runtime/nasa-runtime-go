@@ -43,6 +43,16 @@ func (q *BoundCachedQuery[T]) PrepareArguments(args []any) (*core.CacheSQLArgume
 // - arguments：本入口PrepareArguments的原完整快照；另一声明即使内容相同也拒绝。
 // 返回：完整业务集合；nil或外来快照失败保留原域拒绝，事务中仍旁路共享缓存，不授予新来源或写权限。
 func (q *BoundCachedQuery[T]) Run(ctx context.Context, arguments *core.CacheSQLArguments) ([]T, error) {
+	return q.run(ctx, arguments, queryDelivery[T]{})
+}
+
+// run 业务作用：让受检参数集合、首行及标量共用原Source与同一参数快照门禁，不能因结果包装改变身份或失败资格。
+// 参数说明：
+// - ctx：原请求及本次Run总预算。
+// - arguments：原声明的完整规范参数计划，nil仍在Source内保留拒绝。
+// - delivery：包内固定集合、必需或可选首行合同，不由codec或参数计划决定。
+// 返回：完整集合或最多一项首行；任何失败无部分结果，实际资源及Host责任沿原执行路径等待。
+func (q *BoundCachedQuery[T]) run(ctx context.Context, arguments *core.CacheSQLArguments, delivery queryDelivery[T]) ([]T, error) {
 	if q == nil || q.state == nil {
 		return nil, ErrInvalid
 	}
@@ -52,7 +62,7 @@ func (q *BoundCachedQuery[T]) Run(ctx context.Context, arguments *core.CacheSQLA
 		frozen = *arguments
 	}
 	// 先固定参数句柄，宿主context换头不能替换计划；nil仍进入原Source，再在其真实责任内保留声明拒绝。
-	return state.query.runCached(ctx, nil, queryDelivery[T]{}, state, &frozen)
+	return state.query.runCached(ctx, nil, delivery, state, &frozen)
 }
 
 // String 业务作用：默认展示不展开原来源、参数声明或JSON业务材料。

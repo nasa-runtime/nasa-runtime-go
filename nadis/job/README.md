@@ -1,6 +1,6 @@
 # RedisJob来源、定义与共享布局
 
-导入`nasa/nadis/job`，冻结显式Redis来源、确认共同持久布局、核对任务声明并派生稳定身份与共享索引键。
+导入`nasa/nadis/job`，冻结显式Redis来源、确认共同持久布局、只读核对所需命令元数据、核对任务声明并派生稳定身份与共享索引键。
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
 本包不启动调度器、执行器、续租或Fanout任务。
@@ -44,7 +44,7 @@ INFO记录实际确认与恢复，WARN记录有界容量拒绝，ERROR记录布�
 使用nalog固定来源限频，带抑制数与恢复事件，不输出来源、marker、指纹、凭据或底层错误正文。
 
 此入口只确认Java与Rust共同的基础布局marker，定义登记使用下面单独的Register入口。
-运行参数另由RuntimeProfile显式确认；完整命令探测、节点tzdb协商与执行资格尚未接入；
+运行参数另由RuntimeProfile显式确认，命令元数据另由ProbeCapabilities读取；节点tzdb协商与执行资格尚未接入；
 基础确认不开放业务路由、不授予租约或允许混合运行。
 
 ## 显式载荷与严格JSON
@@ -143,7 +143,42 @@ Confirm先独立确认基础七字段，再用同一个job_layout.lua对companio
 companion冲突返回ErrRuntimeProfileMismatch，命令、异常或畸形回复返回ErrRuntimeProfileUnknown，可能已经建立marker。
 后次明确比对只证明当前回执，不撤销历史Unknown或授予节点资格。源容量保留到真实命令、解析和日志退出，取消不代替完成。
 nalog记录实际参数确认及有界冲突、Unknown和回执恢复，不输出参数、原来源或任意错误正文。
-声明与marker比较不执行配置对应的调度、租约、Handler或Fanout责任；命令探测、能力登记、实际时间预算与准入须由运行接线另行成立。
+声明与marker比较不执行配置对应的调度、租约、Handler或Fanout责任；命令元数据读取、能力登记、实际时间预算与准入须分别成立。
+
+## 只读命令元数据探测
+
+`profile.ProbeCapabilities(ctx)`继承原来源和冻结的PubSubMode，只发送读取命令，不调用Confirm、不创建marker或业务记录。
+ctx须存活且有期限，剩余最多30秒；同一来源容量覆盖所有节点读取、解释和终态日志的真实退出。
+取消不能提前归还仍在执行的调用；客户端的连接、Hook和后台资源继续由宿主管理。
+
+一次批量`COMMAND INFO`读取TIME、EVALSHA、EVAL、XAUTOCLAIM、XREADGROUP、XGROUP、HSET、ZADD和SADD，
+SHARDED再读取SPUBLISH、SSUBSCRIBE和SUNSUBSCRIBE，BROADCAST再读取PUBLISH、SUBSCRIBE和UNSUBSCRIBE。
+服务端须接纳多命令批量INFO；单独读取各命令成功不能替代这个响应，不自动拆分或降级为其它模式。
+每项按请求顺序精确核对小写命令名、非零整数arity和前三个整数key位置字段，接纳6、7、10字段的定义形状。
+flags须为最多64个非空且各不超过64字节的字符串。其余扩展字段不解释；不要求各后端的flags相同。
+这是对完整定义的结构约束；原Rust的非nil定义判定更宽，不能从正常响应一致推导全部非法响应裁决相同。
+
+单端点还须以ROLE返回完整master形状、非负整数复制偏移及最多64个副本条目的数组。
+Cluster按以下顺序建立本次证据：
+
+1. 真实读取CLUSTER SLOTS，要求16384个slot各被覆盖一次，目录最多16384段、最多MaxCapabilityMasters即64个主节点。
+2. 从原ClusterClient为每个主节点的代表slot定位借用客户端，顺序读取CLUSTER MYID、ROLE和完整COMMAND INFO。
+3. 再次真实读取CLUSTER SLOTS，要求所有slot的主节点ID及每个主节点地址与探测前完全相同。
+
+主节点ID须为40位小写hex，地址须为不超过512字节的完整非通配host:port；同一ID在各段的地址必须相同。
+每段最多65个节点条目，ROLE副本条目最多64个。缺段、重叠、身份或角色变化、节点缺席及目录变化均拒绝，无部分成功或自动重跑。
+宿主ClusterSlots回调只负责驱动路由，不代替真实目录或节点身份。组件不另建节点工厂、不关闭借用节点，也不并发扇出节点命令。
+代表slot通过固定最多65536次的二字节CRC16枚举定位，选择值仅供驱动路由，不作为数据命令key发送或持久化。
+
+成功返回不可变CommandCapabilities；Description显式复制Commands和排序MasterIDs，单端点MasterCount为1且无Cluster ID。
+零快照返回ErrCapabilitiesSnapshot，默认格式化和结构日志不展开来源、namespace或节点目录。
+元数据缺项或结构不成立为ErrCapabilitiesUnsupported，读取失败或异常为ErrCapabilitiesUnavailable，目录或角色证据不成立为ErrCapabilitiesTopology。
+正常取消沿用ErrLayoutContext；容量不足为ErrSourceBusy。失败不交付部分快照，也不会缓存上一次成功。
+INFO记录本次元数据确认及恢复，WARN记录拓扑和容量拒绝，ERROR记录读取或命令表拒绝；固定来源限频，不输出底层错误正文、连接材料或节点目录。
+
+快照只描述本次读取窗口，不是持续拓扑锁或节点执行资格。COMMAND INFO可读和命令存在不证明这些命令的执行ACL、
+Lua内部命令权限、Pub/Sub订阅接线、实际时钟与GC预算、租约、worker能力登记或其它节点tzdb一致。
+探测后拓扑仍可能变化；参数marker与命令证据分别核对，成功不会启动调度器、开放业务路由或授予执行权。
 
 ## 不可变定义
 

@@ -34,6 +34,8 @@ type runtimeProfileState struct {
 	unknown     nalog.EventGate
 	mismatch    nalog.EventGate
 	busy        nalog.EventGate
+	probe       [3]nalog.EventGate
+	probeBusy   nalog.EventGate
 }
 
 // NewRuntimeProfile 业务作用：从原Layout冻结运行参数声明，完整复验安全关系后生成与Rust companion相同顺序的35字段指纹。

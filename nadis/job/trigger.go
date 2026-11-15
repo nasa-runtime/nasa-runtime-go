@@ -7,16 +7,18 @@ import (
 
 var ErrScheduleTime = errors.New("nadis/job: schedule time rejected")
 
-// NextFireAt 业务作用：按原不可变非Cron定义计算下一逻辑调度时刻，固定间隔不随本地观察时间漂移。
+// NextFireAt 业务作用：按原不可变定义计算下一逻辑调度时刻，固定间隔不随本地观察时间漂移，Cron使用冻结UTC计划。
 // 参数说明：
 // - logicalFireAt：原权威逻辑时刻，使用完整int64毫秒，不转换为本地时区。
-// 返回：固定频率或延迟返回逻辑时刻加间隔，手工与定向任务返回0；空定义或溢出拒绝，不写入调度索引。
+// 返回：固定频率或延迟返回逻辑时刻加间隔，Cron返回共享年份域内下一匹配整秒，手工与定向任务返回0；空定义、溢出或无后继拒绝，不写入调度索引。
 func (d *Definition) NextFireAt(logicalFireAt int64) (int64, error) {
 	if d == nil || d.state == nil {
 		return 0, ErrDefinition
 	}
 	description := &d.state.description
 	switch description.ScheduleType {
+	case ScheduleCron:
+		return d.state.cron.next(logicalFireAt)
 	case ScheduleFixedRate, ScheduleFixedDelay:
 		return addScheduleInterval(logicalFireAt, description.IntervalMillis)
 	case ScheduleManual, ScheduleFanoutOnly:
@@ -26,17 +28,19 @@ func (d *Definition) NextFireAt(logicalFireAt int64) (int64, error) {
 	}
 }
 
-// FirstFireAtAfter 业务作用：一步跨过闲置窗口定位后继逻辑时刻，使固定频率保持原网格、固定延迟以Redis时间重新建立延迟。
+// FirstFireAtAfter 业务作用：跨过闲置窗口定位后继逻辑时刻，使固定频率保持原网格、固定延迟以Redis时间重新建立延迟，Cron从较晚基准求匹配。
 // 参数说明：
-// - logicalFireAt：固定频率的原网格锚点；固定延迟不以该值重建基准。
+// - logicalFireAt：固定频率的原网格锚点或Cron已知逻辑时刻；固定延迟不以该值重建基准。
 // - redisNow：调用方提供的权威Redis毫秒，函数不读取时钟或校验来源。
-// 返回：自动调度结果严格晚于redisNow，固定频率至少推进一格；手工和定向任务返回0。空定义或任一有符号中间运算溢出拒绝，不授予调度权。
+// 返回：自动调度结果严格晚于redisNow，固定频率至少推进一格，Cron严格晚于两个输入；手工和定向任务返回0。空定义、溢出或Cron无共同后继拒绝，不授予调度权。
 func (d *Definition) FirstFireAtAfter(logicalFireAt, redisNow int64) (int64, error) {
 	if d == nil || d.state == nil {
 		return 0, ErrDefinition
 	}
 	description := &d.state.description
 	switch description.ScheduleType {
+	case ScheduleCron:
+		return d.state.cron.next(max(logicalFireAt, redisNow))
 	case ScheduleFixedRate:
 		return fixedGridAfter(logicalFireAt, redisNow, description.IntervalMillis)
 	case ScheduleFixedDelay:

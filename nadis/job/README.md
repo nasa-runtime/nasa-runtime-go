@@ -2,7 +2,7 @@
 
 导入`nasa/nadis/job`，显式核对RedisJob持久状态、派生稳定运行身份，并为固定来源定位共享索引键。
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
-本包提供纯内存协议值、不可变非Cron定义、身份与键布局，不连接Redis，不启动调度器、执行器、续租或Fanout任务。
+本包提供纯内存协议值、不可变定义、严格载荷、身份与键布局，不连接Redis，不启动调度器、执行器、续租或Fanout任务。
 
 ## 显式载荷与严格JSON
 
@@ -30,7 +30,7 @@ JSON自动通过严格结构检查；RAW与Protobuf保留包括零字节、非UT
 此检查只覆盖已冻结的本地声明，不验证业务字段、远端登记、能力存活或当前提交权限；
 后续提交仍须核对运行时参数预算和持久状态。当前不调用业务序列化器、解码器或Handler。
 
-## 不可变非Cron定义
+## 不可变定义
 
 先通过`DefaultDefinitionConfig(name)`取得独立配置，再显式调整并交给原`Keyspace.NewDefinition(config)`。
 默认值是Scheduled、手工调度、SerialQueue、FireOnceNow、120000毫秒timeout、3次attempt、10000毫秒retry、
@@ -39,13 +39,14 @@ contract revision 1、JSON编码、2000毫秒receipt timeout、3次receipt retry
 
 | 调度声明 | 规范结果 |
 | --- | --- |
-| Scheduled且两个固定间隔均为0 | Manual，间隔0 |
+| Scheduled、Cron为空且两个固定间隔均为0 | Manual，间隔0 |
+| Scheduled且仅Cron非空 | Cron，固定UTC，间隔0 |
 | 仅FixedRateMillis为正 | FixedRate，保留完整int64毫秒间隔 |
 | 仅FixedDelayMillis为正 | FixedDelay，保留完整int64毫秒间隔 |
-| FanoutOnly且两个间隔均为0 | FanoutOnly，WorkerName固定等于任务名 |
+| FanoutOnly、Cron为空且两个间隔均为0 | FanoutOnly，WorkerName固定等于任务名 |
 
-负间隔、同时声明固定频率和固定延迟，或FanoutOnly带固定间隔都拒绝。
-当前不提供Cron定义或时区配置；描述中的Cron为空、Zone为UTC，读取CRON线名不代表具备Cron计算能力。
+Cron、固定频率和固定延迟互斥，负间隔或FanoutOnly带自动调度声明拒绝。
+Cron只提供下面的UTC数字交集，不提供时区配置；非Cron描述中的Cron为空，全部定义Zone为UTC。
 TimeoutMillis、RetryDelayMillis、FanoutReceiptTimeoutMillis及两种revision均须为正int64，
 MaxAttempts须为正int32，FanoutReceiptMaxRetries须为非负int32。数值不经过浮点或窄化；
 定义合法不证明这些预算可直接写入调度持久状态，也不表示Handler已受到运行时间约束。
@@ -68,6 +69,25 @@ maxAttempts、retryDelay、contractRevision、schemaId、编码集合、receiptT
 
 构造不写入布局marker、不登记定义或能力、不安装Handler、不检查集群同修订冲突，也不取得调度权。
 定义摘要表达声明内容，不证明记录已经持久化、契约兼容或任何执行责任已经完成。
+
+## UTC数字Cron
+
+DefinitionConfig.Cron接受恰好六段的秒、分、时、日、月、星期，最多1024原始字节。
+外围只去除共同ASCII六种空白，内部只能用一个或多个ASCII空格分隔，保留内部原文本进入定义摘要。
+前五字段接纳数字、*、逗号列表、递增范围和正步进；单个数字带步进时从该数递增至字段上界。
+数字范围分别为0—59、0—59、0—23、1—31和1—12；步进上界分别为59、59、23、31和12。
+日可用独立?表示无约束。星期只接受*、?或0—7的数字列表，0与7都代表周日，重复项可用，
+不接星期范围、步进或名称。日与星期至少一个必须为独立*或?，避免双日期条件的实现歧义。
+不接年字段、宏、月份名称、L、W、#或其它引擎扩展；非法语法返回固定ErrCron，不记录原表达式。
+
+CronSemanticsID为spring-numeric-intersection，当前位置固定UTC，不读取宿主Local或操作系统tzdb。
+NextFireAt严格晚于logicalFireAt；FirstFireAtAfter从logicalFireAt与redisNow的较大值求严格后继。
+结果是UTC整秒毫秒，基准和结果都限定1970年至2100年，包含两端年份。
+无日历后继、基准越界或后继超出该范围返回ErrScheduleTime及0，不将无后继当成手工调度成功。
+例如2月31日语法合法但没有日历后继。计算按日历字段跳转，不逐秒追赶遗漏周期。
+
+Java还接纳其它Spring语法和更晚年份，Rust接纳更宽的内部空白；这些额外输入不在Go当前范围内。
+IANA命名时区、tzdb版本协商和DST跳时、重复时段尚未提供，UTC计算不能作为这些能力的互通证明。
 
 ## 非Cron调度时刻
 
@@ -240,9 +260,9 @@ import (
 	job "nasa/nadis/job"
 )
 
-// main 业务作用：读取共享线名、检查终态类别并定位原来源的固定调度索引。
+// main 业务作用：读取共享线名、检查终态类别、定位原来源的固定调度索引并计算UTC定义的逻辑后继。
 // 参数说明: 无。
-// 返回：输出规范状态、终态分类和调度索引；无效输入立即终止，不执行Redis动作。
+// 返回：输出规范状态、终态分类、调度索引和UTC逻辑后继；无效输入立即终止，不执行Redis动作。
 func main() {
 	state, err := job.ParseState("RUNNING")
 	if err != nil {
@@ -279,6 +299,17 @@ func main() {
 		panic(err)
 	}
 	fmt.Println(keys.Schedule)
+	config := job.DefaultDefinitionConfig("nightly")
+	config.Cron = "0 0 0 * * *"
+	definition, err := layout.NewDefinition(config)
+	if err != nil {
+		panic(err)
+	}
+	next, err := definition.NextFireAt(0)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(next)
 }
 ```
 
@@ -298,5 +329,5 @@ func main() {
 RUNNING不授予业务写权，终态记录也不证明本地Handler及全部defer已退出。
 定义状态不能替代持久CAS，结果码不自动发起重试、ACK、取消或外部补偿。
 
-当前提供不可变非Cron定义、索引、记录和频道地址、稳定身份与有序快照摘要，尚不提供定义登记、共享Lua调用、Worker能力登记、调度、执行或接管。
+当前提供含UTC数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要，尚不提供定义登记、共享Lua调用、Worker能力登记、调度、执行或接管。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

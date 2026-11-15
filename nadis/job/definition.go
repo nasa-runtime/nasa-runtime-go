@@ -22,6 +22,7 @@ type DefinitionConfig struct {
 	Name                       string
 	WorkerName                 string
 	Trigger                    Trigger
+	Cron                       string
 	FixedRateMillis            int64
 	FixedDelayMillis           int64
 	Concurrency                Concurrency
@@ -72,6 +73,7 @@ type Definition struct {
 type definitionState struct {
 	source      *keyspaceState
 	description DefinitionDescription
+	cron        *cronState
 }
 
 // DefaultDefinitionConfig 业务作用：提供与共享定义builder一致的手工调度默认值，每次交付独立编码声明供应用显式调整。
@@ -96,10 +98,10 @@ func DefaultDefinitionConfig(name string) DefinitionConfig {
 	}
 }
 
-// NewDefinition 业务作用：在原Keyspace内冻结手工、固定周期或Fanout-only定义，使语义、能力路由和同修订冲突摘要来自同一声明。
+// NewDefinition 业务作用：在原Keyspace内冻结UTC数字Cron、手工、固定周期或Fanout-only定义，使语义、能力路由和同修订冲突摘要来自同一声明。
 // 参数说明：
-// - config：显式默认配置或完整合法声明；固定速率与延迟互斥，Fanout-only不声明周期，编码非空且最多32项。
-// 返回：不可变定义；名称、策略、预算或组合不成立整体拒绝，不创建Redis记录、安装Handler或取得调度权，当前不提供Cron定义。
+// - config：显式默认配置或完整合法声明；Cron、固定速率与延迟互斥，Fanout-only不声明周期，编码非空且最多32项。
+// 返回：不可变定义；名称、策略、预算、Cron或组合不成立整体拒绝，不创建Redis记录、安装Handler或取得调度权，Cron时区固定UTC。
 func (k *Keyspace) NewDefinition(config DefinitionConfig) (*Definition, error) {
 	source, err := k.layout()
 	if err != nil {
@@ -125,22 +127,29 @@ func (k *Keyspace) NewDefinition(config DefinitionConfig) (*Definition, error) {
 	if err != nil {
 		return nil, err
 	}
+	cronText, cronPlan, err := prepareCron(config.Cron)
+	if err != nil {
+		return nil, err
+	}
 	invalidSchedule := config.FixedRateMillis < 0 || config.FixedDelayMillis < 0 || config.FixedRateMillis > 0 && config.FixedDelayMillis > 0
+	invalidCronCombination := cronPlan != nil && (config.FixedRateMillis > 0 || config.FixedDelayMillis > 0)
 	invalidExecution := config.TimeoutMillis <= 0 || config.MaxAttempts <= 0 || config.RetryDelayMillis <= 0
 	invalidRevision := config.ContractRevision <= 0 || config.DefinitionRevision <= 0
 	invalidReceipt := config.FanoutReceiptTimeoutMillis <= 0 || config.FanoutReceiptMaxRetries < 0
 	// 无效时间、修订和attempt必须在形成任何可交付定义前拒绝，不能通过零值默认开放另一套执行语义。
-	if invalidSchedule || invalidExecution || invalidRevision || invalidReceipt {
+	if invalidSchedule || invalidCronCombination || invalidExecution || invalidRevision || invalidReceipt {
 		return nil, ErrDefinition
 	}
 	schedule := ScheduleManual
 	interval := int64(0)
 	if config.Trigger == TriggerFanoutOnly {
 		// 定向能力不能同时进入普通周期调度，避免同一声明在集群形成两类触发责任。
-		if config.FixedRateMillis != 0 || config.FixedDelayMillis != 0 {
+		if cronPlan != nil || config.FixedRateMillis != 0 || config.FixedDelayMillis != 0 {
 			return nil, ErrDefinition
 		}
 		schedule = ScheduleFanoutOnly
+	} else if cronPlan != nil {
+		schedule = ScheduleCron
 	} else if config.FixedRateMillis != 0 {
 		schedule, interval = ScheduleFixedRate, config.FixedRateMillis
 	} else if config.FixedDelayMillis != 0 {
@@ -180,7 +189,7 @@ func (k *Keyspace) NewDefinition(config DefinitionConfig) (*Definition, error) {
 		workerName,
 		triggerName,
 		scheduleName,
-		"",
+		cronText,
 		"UTC",
 		strconv.FormatInt(interval, 10),
 		concurrencyName,
@@ -202,6 +211,7 @@ func (k *Keyspace) NewDefinition(config DefinitionConfig) (*Definition, error) {
 		WorkerName:                 workerName,
 		Trigger:                    config.Trigger,
 		ScheduleType:               schedule,
+		Cron:                       cronText,
 		Zone:                       "UTC",
 		IntervalMillis:             interval,
 		Concurrency:                config.Concurrency,
@@ -223,6 +233,7 @@ func (k *Keyspace) NewDefinition(config DefinitionConfig) (*Definition, error) {
 	return &Definition{state: &definitionState{
 		source:      source,
 		description: description,
+		cron:        cronPlan,
 	}}, nil
 }
 

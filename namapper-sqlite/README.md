@@ -141,11 +141,24 @@ Prefix 为 `WHERE `、PrefixOverrides 为 `AND`/`OR`，按非 NULL 输入追加�
 Build 错误归 StagePlanning，明确框架输入拒绝归 StageArguments；尚未 prepare 不计原生执行尝试。
 失败保留原事务拒绝，即使上层吞错也必须回滚；不自动重试构造或重放 SQL。
 
-该入口提供显式受信构造，无模板字符串解析、Mapper 宏、动态写命令或动态缓冲标量声明；
+该入口提供显式受信构造，无模板字符串解析、Mapper 宏或动态写命令；
 严格单列的同步动态游标使用NewDynamicScalarStreamQuery。
 NewCachedQuery、NewCachedFirstQuery 和 NewCachedScalarQuery 拒绝动态查询，静态基线摘要不能代替
 最终 SQL 的缓存身份。One 和 ForEach 仍遵守完整原生结果预算，构造者自行分配的业务对象内存不受
 SQL 节点或结果字节预算约束；等待超时也不代表 Build 及其 defer 已退出。
+
+`NewDynamicScalarQuery(ctx, client, DynamicScalarQueryConfig[T])` 将相同的受信Build接入普通query目录，
+Decode显式接收SQLValue。构造纯冻结基线、输入上限、只读预算、Build及Decode；最终节点与实际绑定
+必须来自同一次构造，基线的列数不能代替最终结果。它返回原Query[T]，支持Run集合、One必需首值、
+Optional可缺失首值、完整缓冲后ForEach及同步Stream，不增加动态缓存、写返回或隐式Scanner。
+
+缓冲行为与NewScalarQuery相同：先完整读取并结束原生语句，再按真实结果元数据检查精确一列，
+通过后才调用Decode；零行的多列结果同样返回ErrScalarColumn及Mapping阶段。
+One和Optional仅转换首行，完整结果仍受行数与字节预算约束，不自动添加LIMIT或验证唯一性。
+SQL NULL是一行中的实际值，Decode可返回nil且Optional仍为present；没有行才是缺失，
+One的ErrNotFound会保留原事务拒绝。普通query的Stream沿原逐行及部分交付合同，
+需要首次step前严格列数门禁和独立流观察时使用NewDynamicScalarStreamQuery。
+构造和转换的错误、异常、全部defer与日志都在原Source责任内等待真实结束，环境事务吞错也不能提交。
 
 ## 显式写返回查询
 
@@ -531,7 +544,7 @@ MaxArguments、Options和Build合同，但Decode显式接收SQLValue，最终SQL
 多列也返回ErrScalarColumn及底层ErrStatementColumns，保留Mapping阶段和原Source失败证据。
 schema使精确列数编译失效时失败，不自动换用另一种结果形状。
 SQL NULL仍交付一个实际单元格，Decode可返回nil；空结果不调用Decode或消费者。
-绑定与结果BLOB继续独立复制，不提供隐式Scanner、数值窄化或动态缓冲标量接口。
+绑定与结果BLOB继续独立复制，不提供隐式Scanner或数值窄化；动态缓冲单列使用NewDynamicScalarQuery。
 
 每次Run先由原Source按auto、mandatory或never核对资格、取得实际连接并固定预算，再运行Build及其全部defer。
 原输入类型和累计字节先受检，失败不调用Build；最终渲染、参数或只读权限拒绝不能绕过原保护，

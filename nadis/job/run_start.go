@@ -93,6 +93,16 @@ func (p *RuntimeProfile) StartParallelRun(ctx context.Context, request *RunStart
 // - leaseMillis：本次原请求冻结的租约毫秒，用于精确复验两个服务端时刻关系。
 // 返回：已知单项拒绝或完整五字段成功；未知、额外字段、非共同精确域或不可能的普通分支码整体Unknown，无部分token。
 func parseParallelRunStartReply(raw any, leaseMillis int64) (*RunStartResult, error) {
+	return parseRunStartReply(raw, leaseMillis, false)
+}
+
+// parseRunStartReply 业务作用：按明确的普通并发类别整体解释领取回执，串行结果不能被并行入口当成可达分支。
+// 参数说明：
+// - raw：一次真实脚本响应，只接纳固定数组与文本。
+// - leaseMillis：本次冻结租约毫秒，用于核对成功回执的精确时刻关系。
+// - serial：仅为真时接纳BLOCKED与SKIPPED，始终拒绝Fanout专属结果。
+// 返回：完整已知普通回执，非法或不可能结果整体Unknown，不授予本地Handler执行资格。
+func parseRunStartReply(raw any, leaseMillis int64, serial bool) (*RunStartResult, error) {
 	fields, ok := raw.([]any)
 	if !ok || len(fields) == 0 || len(fields) > 5 {
 		return nil, ErrRunStartUnknown
@@ -106,7 +116,10 @@ func parseParallelRunStartReply(raw any, leaseMillis int64) (*RunStartResult, er
 		return nil, ErrRunStartUnknown
 	}
 	switch code {
-	case RunStartNotCommitted, RunStartStaleAssignment, RunStartStateMismatch, RunStartContractMismatch, RunStartSkipped, RunStartBlocked:
+	case RunStartNotCommitted, RunStartStaleAssignment, RunStartStateMismatch, RunStartContractMismatch:
+		return nil, ErrRunStartUnknown
+	}
+	if !serial && (code == RunStartSkipped || code == RunStartBlocked) {
 		return nil, ErrRunStartUnknown
 	}
 	if code != RunStartStarted && code != RunStartAdopted {

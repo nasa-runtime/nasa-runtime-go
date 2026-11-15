@@ -4,7 +4,7 @@
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
 RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
-RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun提供原子持久领取与完整回执。
+RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun与StartSerialRun分别提供并行及串行原子持久领取与完整回执。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -705,6 +705,34 @@ Lua运行时错误不回滚先前写入。失败可能留下RUNNING及fence但�
 宿主在执行任何业务副作用前仍须核对调用取消、本地容量、完整往返与日志耗时、时钟和GC预算、当前owner/token以及业务幂等和fencing。
 并发重复调用可得到同一个attempt的多个ADOPTED回执，不能把回执数量作为可并行启动Handler的数量。
 
+## 普通串行Run持久领取
+
+`profile.StartSerialRun(ctx, request)`接受SERIAL_QUEUE或DISCARD_IF_RUNNING的冻结请求。
+私有来源、完整运行参数、ctx、单次命令、来源额度、回执精确整数域和Unknown责任与并行领取相同。
+本入口使用running中以jobName为字段的串行槽；无占槽者或本Run占槽时，先推进fence及attempt、保存RUNNING，再发布串行槽、租约索引并确认及删除消息。
+同owner重复领取仍须通过来源及合同等采用门禁，且串行槽必须仍指向本Run；缺槽或换主返回STORAGE_MISMATCH，不能用ADOPTED补造排他证据。
+
+其它Run占槽时，DISCARD_IF_RUNNING将当前Run终态化为SKIPPED，resultCode为RUNNING_EXISTS。
+SERIAL_QUEUE将当前Run改为BLOCKED并按自身logicalFireAt进入任务waitq，返回BLOCKED；这两个结果均带ErrRunStartRejected，不授予attempt。
+队列达到MaxSerialBacklog时，SKIP_NEWEST终态化当前Run；SKIP_OLDEST弹出一个最旧坐标，若其主记录为BLOCKED，则保存SKIPPED、Completion及保留期，再将当前Run入队。
+溢出的resultCode为SERIAL_BACKLOG_OVERFLOW。被淘汰的固定延迟Run按自己的逻辑时刻和修订收尾，只有当前定义仍ENABLED、仍FIXED_DELAY且修订相等时才重新排程。
+
+当前Run因来源、删除、取消或丢弃而确定终态时，只有它实际持有串行槽才释放并交接。
+交接单次最多弹出100个其它队首：缺席主记录或已有非BLOCKED状态仅移除队列坐标；删除fence内的BLOCKED成员进入CANCELLED、Completion及保留期。
+第一个删除fence外的BLOCKED成员改为QUEUED并进入visible，随后停止；即使命名空间暂停，也不在此直接投递Dispatch消息。
+处理满100个后仍有队列时，将jobName加入分片reaping集合，由宿主后续收敛；本入口不启动该收敛循环。
+
+所有固定坐标及reaping集合先核对类型，排队、淘汰及交接可能使用的控制快照在写入前有界核对。
+QUEUED请求读取至多101个waitq坐标，排除当前Run自身后只解释至多100个其它主记录，以覆盖先移除自身再交接的边界；不读取第101个其它主记录正文。
+候选身份须为32位小写hex，且主记录的runId、jobName和来源归属一致；Worker可随定义修订改变，必须保留其原身份。
+队列分数须为非负共同精确整数，BLOCKED成员须有完整逻辑时刻；残缺主记录、未知状态、非法数值、长度超限或必要固定延迟快照缺席均先拒绝。
+这一预检覆盖有界候选前缀，即使最终业务分支只访问其中一个成员，也可能因该前缀中的损坏记录而拒绝。
+
+Lua运行时异常不回滚先前写入，可能留下无串行槽的RUNNING、尚未入队的BLOCKED、尚未保存Completion的旧成员终态，或已释放槽但未完成交接。
+本入口不重试、不补偿或自动重建这些事实；后续STALE或ADOPTED也不表示此前部分写入已经收敛，宿主仍须保留原Unknown责任。
+固定事件域独立记录串行操作，正常未命中和STALE不产生ERROR；BLOCKED为等待拒绝，SKIPPED为确定终态。
+持久串行槽及领取回执不替代本地Handler容量、单调租约安全窗口、业务幂等和fencing；本入口不执行Handler、续租、完成或接管。
+
 ## Fanout根记录只读投影
 
 `layout.ReadFanoutRoot(ctx, fanoutID)`按原32位小写hex身份自动选择稳定桶，读取共同的二十三个根控制字段。
@@ -1342,5 +1370,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取请求、并行Run持久领取和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行监督、自动续租监督、Handler完成提交和跨节点接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取请求、并行及串行Run持久领取和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行监督、自动续租监督、Handler完成提交和跨节点接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

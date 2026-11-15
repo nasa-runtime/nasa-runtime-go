@@ -2,6 +2,7 @@ package namappersqlite
 
 import (
 	"context"
+	"errors"
 
 	core "nasa/namapper-core"
 	sqlite "nasa/natx-sqlite"
@@ -79,6 +80,11 @@ func (s *queryState[T]) streamRows(ctx context.Context, connection *sqlite.Conne
 		return nil
 	}, &s.native, report)
 	if err != nil {
+		if s.policy.stream && s.policy.columns != 0 && report != nil && report.ColumnsRejected {
+			// 只按原生已确认门禁解释单列拒绝，空流也不能因没有行回调而漏检；原来源原因继续显式保留。
+			*stage = StageMapping
+			return errors.Join(ErrScalarColumn, err)
+		}
 		if *stage != StageStatement {
 			if execution, ok := err.(*sqlite.ExecutionError); ok {
 				// 只拆开原Native包的固定执行壳，恢复同步业务首错；不遍历宿主错误推断SQL阶段或取消。

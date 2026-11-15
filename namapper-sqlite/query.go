@@ -333,7 +333,7 @@ func (state *queryState[T]) execute(bound *queryContext, args []sqlite.SQLValue,
 			}
 			if cause == nil {
 				if state.dynamic == nil {
-					statement, cause = sqlite.NewStatement(state.sql, parameters, state.options)
+					statement, cause = state.prepareStaticStatement(parameters)
 				} else {
 					statement, cause = state.prepareDynamic(mappingContext, parameters, &stage)
 				}

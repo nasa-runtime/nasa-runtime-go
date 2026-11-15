@@ -1002,8 +1002,9 @@ nil 输出按无效语句拒绝，不执行 SQL。
 有效来源与 context 的缺失或零值 Statement、nil 报告输出，会在原来源及环境事务责任登记后拒绝，
 不会取池或启动编译。已经识别的原事务先失去提交资格，吞掉这些参数错误也不能提交先前写入。
 
-- Attempted：本条业务 SQL 首次真正进入 sqlite3_prepare_v3，连接准备、事务控制、尾部编译不另计尝试。
+- Attempted：本条业务SQL首次真正进入sqlite3_prepare或sqlite3_prepare_v3，连接准备、事务控制、尾部编译不另计尝试。
 - StepStarted：至少开始一次本条 sqlite3_step；编译、权限、绑定或元数据拒绝可能只有 Attempted。
+- ColumnsRejected：仅实际精确列数门禁失败时true，此时尚未step；false不证明列数匹配，可能没有精确声明、尚未prepare或已在其它门禁失败。不虚构SQLite故障码。
 - NativeReturned：已经尝试的原生执行函数及全部原生 defer 正常返回，错误返回同样为 true；不证明 finalize、安全策略或业务结果成功。
 - Outcome：同一原生边界裁决的 StatementOK、StatementError、StatementCancelled 或 StatementPanic，与原生统计采用同一终态；没有实际尝试时为0。成功不证明外层结果交付或事务提交，异常展开也保留已发生的终态。
 - NativeDuration：从首次业务 prepare 到原生执行及全部 defer 退出的单调耗时，包含本地编译、绑定、锁等待、消费、

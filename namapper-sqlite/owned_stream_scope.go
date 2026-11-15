@@ -2,6 +2,7 @@ package namappersqlite
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	core "nasa/namapper-core"
@@ -177,6 +178,10 @@ func (s *ownedQueryState[T]) onEntered(ctx context.Context) error {
 // - report：原生完整窗口证据，不由Decoder或逻辑时长重建。
 // 返回：保持原Native政策及固定阶段日志，异常仍由原控制端等待并保留原首错。
 func (s *ownedQueryState[T]) onNativeCompleted(ctx context.Context, report sqlite.StatementReport) {
+	if s.query.policy.columns != 0 && report.ColumnsRejected {
+		// 原生在任何step或业务解码前已拒绝形状，完成观察只记录该固定事实，不查询宿主错误链。
+		s.record(StageMapping, ErrScalarColumn, ownedQueryNormal)
+	}
 	s.mu.Lock()
 	stage, body, exit, mapped := s.stage, s.bodyCause, s.exit, s.mapped
 	s.mu.Unlock()
@@ -203,6 +208,12 @@ func (s *ownedQueryState[T]) finalError() error {
 	s.mu.Lock()
 	stage, body, exit, stopped := s.stage, s.bodyCause, s.exit, s.stopped
 	s.mu.Unlock()
+	if s.query.policy.columns != 0 && report.ColumnsRejected {
+		if body == nil {
+			stage, body = StageMapping, ErrScalarColumn
+		}
+		cause = errors.Join(ErrScalarColumn, cause)
+	}
 	if body != nil {
 		if cause == nil || cause == sqlite.ErrOwnedStreamClosed {
 			cause = body

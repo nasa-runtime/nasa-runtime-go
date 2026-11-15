@@ -10,7 +10,7 @@ import (
 
 type StreamQueryConfig[T any] QueryConfig[T]
 
-// StreamQuery仅执行目录stream方法的同步只读游标，不提供缓存、完整缓冲、写返回或连接控制权。
+// StreamQuery声明目录stream方法的只读游标，可同步消费或显式准备拥有型流，不提供缓存、完整缓冲、写返回或连接控制权。
 type StreamQuery[T any] struct {
 	state *queryState[T]
 }
@@ -26,7 +26,7 @@ type StreamResult struct {
 // - ctx：独立准备预算，不携带SQL执行域。
 // - client：原固定来源与目录的client，不按名称更换实例。
 // - config：Operation必须stream，精确模板与必填同步Decode，Write=false及完整原生预算；TxMode保持auto/mandatory/never规则。
-// 返回：仅同步游标的不可变声明，不准备或执行SQL，不取得owner或自动创建事务。
+// 返回：可同步消费或纯准备拥有型流的不可变声明，不prepare或执行SQL，不取得owner或自动创建事务。
 func NewStreamQuery[T any](ctx context.Context, client *Client, config StreamQueryConfig[T]) (*StreamQuery[T], error) {
 	query, err := newQuery(ctx, client, QueryConfig[T](config), queryPolicy{
 		stream: true,

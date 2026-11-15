@@ -109,7 +109,7 @@ func (q *StreamQuery[T]) prepareOwned(args []sqlite.SQLValue, joinOnly bool) (*O
 	if len(args) != query.binds {
 		return nil, ErrArgumentCount
 	}
-	statement, err := sqlite.NewStatement(query.sql, args, query.options)
+	statement, err := query.prepareStaticStatement(args)
 	if err != nil {
 		return nil, err
 	}

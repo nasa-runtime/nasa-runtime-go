@@ -32,7 +32,7 @@ func NewScalarQuery[T any](ctx context.Context, client *Client, config ScalarQue
 // - ctx：独立准备context，实际来源检查仍由原Source受管。
 // - client：固定原SQLite来源与静态方法目录。
 // - config：受信模板、完整预算与显式SQLValue转换。
-// - policy：只读或mandatory写返回权限及双影响量上限，列数在此固定为一。
+// - policy：只读、stream或mandatory写返回权限及双影响量上限，列数在此固定为一。
 // 返回：严格单列Query；没有转换函数时拒绝，不执行SQL或隐式宿主类型转换。
 func newScalarQuery[T any](ctx context.Context, client *Client, config ScalarQueryConfig[T], policy queryPolicy) (*Query[T], error) {
 	if config.Decode == nil {

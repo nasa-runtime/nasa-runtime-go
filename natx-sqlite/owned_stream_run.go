@@ -81,11 +81,6 @@ func (s *ownedStreamState) execute(ctx context.Context, connection *Connection, 
 		}
 	}
 	_, err := connection.StreamObserved(ctx, &Statement{state: s.statement}, s.deliver, &StatementObserver{state: s.observer}, report)
-	if fixedStatementReason(err) == ErrStatementColumns {
-		s.mu.Lock()
-		s.columnsRejected = true
-		s.mu.Unlock()
-	}
 	return err
 }
 
@@ -177,7 +172,7 @@ func (s *ownedStreamState) finish(ctx context.Context, reference *fileReference,
 	watchDone := s.watchDone
 	completionScope := s.completionScope
 	report := s.report
-	columnsRejected := s.columnsRejected
+	columnsRejected := report.ColumnsRejected
 	delivered := s.delivered
 	s.mu.Unlock()
 	if cancel != nil {

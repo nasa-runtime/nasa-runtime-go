@@ -44,7 +44,6 @@ type ownedStreamState struct {
 	joined            *ownedStreamTransaction
 	observer          *statementObserverState
 	report            StatementReport
-	columnsRejected   bool
 	onEntered         func(context.Context) error
 	onNativeCompleted func(context.Context, StatementReport)
 	completionScope   context.Context

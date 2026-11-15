@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受检JSON参数绑定与文本列解码、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、同一声明参数快照及集合/首行/标量JSON值字段缓存、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读游标消费、独立或原事务内的单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受检JSON参数绑定与文本列解码、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、同一声明参数快照及集合/首行/标量JSON值字段缓存、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读行与严格单列游标消费、独立或原事务内的单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -515,6 +515,24 @@ core.MapperStreamMetricsSource，提供 Snapshot、Descriptors、WorstCaseSeries
 导出不取得连接、安装HTTP路由或创建采集任务。取消或字节预算不足不交付前缀；
 中立counter保留uint64，gauge超过2^53返回core.ErrMapperMetricPrecision，避免舍入。
 逻辑与原生指标出口各自保留原事实；同一原方法的重叠指标族由宿主选择一个出口，避免重复注册。
+
+## 严格单列流方法
+
+`NewScalarStreamQuery(ctx, client, ScalarStreamQueryConfig[T])` 声明静态只读stream方法，
+配置与ScalarQueryConfig相同，Decode显式接收一个SQLValue；目录Operation仍须为stream。
+它返回原StreamQuery[T]，可同步Run，或按原传播规则调用PrepareOwned及PrepareJoinedOwned，
+不提供缓存、动态Build、写返回或隐式SQLValue类型转换。
+
+该声明在实际prepare元数据通过原预算后、首次step及任何Decode或消费前核对精确一列。
+非空与空的多列SQL均返回ErrScalarColumn及Mapping阶段，不把第二列静默丢弃，
+也不先执行表达式再从首行猜测形状。底层继续保留ErrStatementColumns及原Source失败证据，
+原生报告的ColumnsRejected来自实际门禁，不通过宿主错误链推断。
+使用源组件的精确列数编译合同，schema使原编译失效时失败，不自动换用另一种形状。
+
+SQL NULL仍是一行中的实际单元格，Decode可以显式转换为nil业务值；拥有型Next此时仍返回true，
+空结果才返回false。BLOB按原绑定及行合同独立复制，业务值可以在流结束后持有。
+转换器、同步消费者和全部defer的真实责任、单槽、idle及总预算、原方法和原生及独立流观察，
+以及加入原事务后的完整提交等待均沿原StreamQuery合同，不按标量转换缩短。
 
 ## 单槽拥有型流
 

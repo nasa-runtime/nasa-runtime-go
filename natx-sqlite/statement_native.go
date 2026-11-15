@@ -138,6 +138,9 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 	}
 	// 结果形状属于整条语句合同，空结果也须先核对；首个写step、缓存写窗口和业务行交付前拒绝部分意图。
 	if plan.checkColumns && len(columns) != plan.resultColumns {
+		if budget.evidence != nil {
+			budget.evidence.report.ColumnsRejected = true
+		}
 		return nil, false, ErrStatementColumns
 	}
 	result = &SQLResult{

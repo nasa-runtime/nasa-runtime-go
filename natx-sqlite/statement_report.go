@@ -7,12 +7,13 @@ import (
 
 // StatementReport 只表达本条业务SQL的原生执行窗口，不证明结果交付、事务提交或资源关闭。
 type StatementReport struct {
-	Attempted      bool
-	StepStarted    bool
-	NativeReturned bool
-	NativeDuration time.Duration
-	Outcome        StatementOutcome
-	FailureCode    uint32
+	Attempted       bool
+	StepStarted     bool
+	NativeReturned  bool
+	ColumnsRejected bool
+	NativeDuration  time.Duration
+	Outcome         StatementOutcome
+	FailureCode     uint32
 }
 
 type statementEvidence struct {

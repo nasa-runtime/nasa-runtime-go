@@ -1,6 +1,6 @@
 # namapper-sqlite
 
-为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受检JSON文本列解码、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读游标消费、单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
+为显式准备的 SQLite 数据源提供强类型只读行与单列查询、受检JSON参数绑定与文本列解码、稳定枚举序号绑定与解码、受信运行期 SQL 构造、显式参数化集合、首行与标量缓存、显式事务内写返回、同步缓冲、真实只读游标消费、单槽拥有型流与 mandatory 写命令，以及分别保留的逻辑调用、原生窗口及独立流统计、可选的有界慢执行与错误通知。导入 `nasa/namapper-sqlite`，包名 `namappersqlite`。client 固定原数据源实例和静态方法目录；组件执行的 SQL、结果复制、业务映射、消费回调、缓存与codec、影响量核对和同步日志都在原受管执行域内完成。映射、消费、执行或容量失败先撤销原借用资格，环境事务即使吞掉错误也不能提交先前写入。
 
 ## 来源与执行架构
 
@@ -195,6 +195,16 @@ Options 必须为完整合法的 StatementOptions，建议从 DefaultStatementOp
 Timeout 从每次方法调用开始固定，取请求、来源和方法期限的更早值，覆盖取池、SQL、映射及同步收尾，不按行续期。MaxRows、MaxBytes 等原生限制针对完整 SQL 结果；任意业务类型 T、Decode 闭包及其自行分配的对象内存由应用负责，这些原生预算不构成业务对象大小上限。Decode 必须同步完成并响应 context，组件不会启动后台解码任务制造已退出的假象。
 
 ## 受检JSON文本列解码
+
+写入或查询条件需要JSON参数时，先用Core的标量、列表或对象CacheArg构造器冻结受检JSON树，
+再用core.NewCacheSQLJSONValue生成显式值，`JSONSQLValue(value)`返回SQLite SQLValue.Text。
+函数经原Core显式JSON绑定合同取得同源文本，不重复调用宿主Marshal或执行SQL；零值句柄拒绝。
+JSON null绑定为文本`null`，SQL NULL仍须另用SQLValue的Null声明。原JSON字节、深度与节点额度
+以及后续statement的累计输入预算都继续生效，文本内容不会进入结构SQL或取得写权限。
+
+该函数不扩张CachedQueryConfig.Parameters支持的类型，JSON文本参数使用CacheSQLText。
+其缓存身份为JSON文本字符串的身份，不能与Rust Json<T>的JSON值摘要直接混用；
+普通文本、JSON对象与SQL NULL各自保持明确合同，不自动重解释历史缓存或调用宿主转换。
 
 `NewJSONDecoder[T](column, core.JSONCacheCodecConfig)`纯内存冻结非负列位置和JSON的正字节、深度及
 节点预算，返回可直接赋给QueryConfig.Decode的同步函数。宿主UnmarshalJSON在原Mapper解码范围内

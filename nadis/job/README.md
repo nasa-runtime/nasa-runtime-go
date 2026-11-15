@@ -1,4 +1,4 @@
-# RedisJob来源、定义与共享布局
+# RedisJob来源、定义、登记与共享布局
 
 导入`nasa/nadis/job`，冻结显式Redis来源、确认共同持久布局、只读核对所需命令元数据、核对任务声明并派生稳定身份与共享索引键。
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
@@ -466,6 +466,75 @@ Capacity与ExpireMillis来自原冻结RuntimeConfig，不读取后续可变配�
 ExecutorState只接受精确ACTIVE与DRAINING，ParseExecutorState及Text/JSON解码拒绝未知值、数字、null和外围空白，失败保持接收者原值。
 状态值表达登记协议中的开放或排干状态，读取或构造该值不执行任何准入转换或授予续期权。
 
+## 有界执行器注册表
+
+`profile.NewExecutorRegistry(declarations)`冻结1至MaxExecutorDeclarations（256）份原登记声明，随后通过Register、StopAdmission、Unregister显式维护持久存活和能力事实。
+所有声明必须属于同一原私有Keyspace、完整相同RuntimeConfig及同一执行器身份；每个Worker只能有一份代表声明。
+复用同一Worker合同的多个定义由宿主明确选择一份代表，不能把同一成员元数据按本地调用顺序轮流覆盖。
+构造时复制并排序集合，提前保存全部注销坐标；未收到登记OK的Worker也保留坐标，不能在不确定写入后遗忘它们。
+同一进程身份须由一个注册表负责其完整Worker集合，宿主不能把同一身份拆给多个独立生命周期所有者。
+
+注册表借用原客户端，不修改连接、Options、节点工厂或Hooks，不关闭客户端。
+不安装Handler、不启动心跳、GC或后台补偿。登记前宿主必须已安装相应Handler，并自行保障实例及启动身份唯一。
+FANOUT_ONLY声明才发布Fanout能力和合同；普通定义只发布执行器存活及Worker路由绑定，不因同名Worker进入能力快照。
+
+### 显式登记
+
+`registry.Register(ctx, declaration, state)`只接受固定集合内的同一私有声明及合法ACTIVE或DRAINING。
+ctx须存活且剩余期限最多30秒，确认基础布局与35字段companion后，只发送一次原六键、十六参数顺序的登记脚本。
+同一注册表最多一个真实操作，拒忙不排队；来源额度及本地操作责任覆盖确认、命令、解释和终态日志。
+发送前再次检查期限和本地准入，取消不释放仍在执行的命令；完整真实回执保留，即使调用方已经取消。
+
+脚本先核对相关存储类型、同一次Redis TIME与精确未来截止。
+既有执行器必须完整匹配executorId、nodeIdentity、startupId和applicationName，心跳修订须为共同精确正整数且仍可加一。
+已有DRAINING记录不接受ACTIVE登记；已冲突合同继续返回CONTRACT_MISMATCH，不因后来字段相同而清除保护。
+已有Fanout合同还须具有正确Worker、合同修订、schema、wireCodecs和规范摘要，残缺或未知状态拒绝。
+普通定义不访问Fanout合同和成员存储，因此无关能力存储类型不改变其职责。
+
+Worker绑定先固定，合同不一致时持久化CONFLICT后拒绝；登记拒绝不等于完全没有副作用。
+成功依次推进heartbeatRevision、写执行器主记录与存活索引，再发布明确的Fanout成员和元数据。
+这些保护门禁及原四身份复验使脚本字节与原实现不同，参数顺序保持一致；Lua运行时错误仍不回滚前序写入。
+运行时`go`及实现摘要只用于观测，不代替Worker合同比较。
+
+| ExecutorRegisterCode | 回执边界 |
+| --- | --- |
+| ExecutorRegisterOK | 完整RedisNow、ExpireAt和HeartbeatRevision；截止必须恰为权威时刻加冻结ExpireMillis |
+| ExecutorRegisterWorkerConflict | Worker摘要绑定已属于其它Worker |
+| ExecutorRegisterContractMismatch | 合同不相容或已有CONFLICT，保护标志可能已经写入 |
+| ExecutorRegisterStorageMismatch | 存储类型或合同、状态材料残缺 |
+| ExecutorRegisterStaleExecutor | 既有进程身份不符，或试图重新开放已排干记录 |
+| ExecutorRegisterClockMismatch | 权威时间或存活截止不能在共同精确整数域内表示 |
+| ExecutorRegisterRevisionMismatch | 既有心跳修订非法或无法再精确加一 |
+
+已知拒绝返回类别与ErrExecutorRegistryRejected，不交付存活数字；命令失败、异常或不成立的回执因果关系返回零结果与ErrExecutorRegistryUnknown。
+某次OK只证明该次存活写入，不证明响应被使用时仍有效、Handler执行或获得租约；当前没有自动心跳续期。
+
+### 撤权与全量注销
+
+StopAdmission永久关闭本地新登记，状态先于日志生效，日志不持控制锁。
+此前已经取得发送许可的命令仍可完成发布；本地撤权不把它们解释为已取消或已退出。
+`registry.Unregister(ctx)`先执行本地撤权，再尝试唯一清理操作；如果登记或其终态日志仍活动，返回ErrExecutorRegistryBusy，不越过它发出注销。
+宿主须保留原注册表和借用客户端，等真实操作退出后显式再次调用；没有隐藏重试或后台注销。
+
+注销使用原executors、executor、GC与全部已知Worker的members/metadata坐标，另加完整四身份参数。
+不再次要求布局或companion一致，因为marker变化不能阻止清理先前已经发布的本进程能力。
+首次撤销前复验所有存储类型、主记录身份及已存在成员的节点、启动和应用字段。
+存在主记录时先写DRAINING及fanoutReady=false，再移除全部已知成员与本执行器元数据、存活和GC索引，最后删除主记录。
+主记录缺席时仍清理全部已知能力残留后返回NOT_FOUND；原脚本的该分支会提前返回，Go在此明确执行更完整的清理。
+只删除本执行器的精确字段，不删除其它执行器，不删除共享Worker绑定或合同。
+
+ExecutorUnregisterOK和ExecutorUnregisterNotFound为已确认清理；身份覆盖或存储异常分别返回ExecutorUnregisterStaleExecutor或ExecutorUnregisterStorageMismatch及ErrExecutorRegistryRejected。
+未知响应或执行失败为零类别及ErrExecutorRegistryUnknown，保留全部坐标和待清理责任，不能当作回滚或注销完成。
+清理已经确认且该操作与日志真实退出后，重复Unregister读取本地完成事实，不再次发送命令；登记入口始终不再开放。
+
+Status显式提供KnownWorkers、Withdrawn、OperationActive、CleanupPending及Unregistered。
+Unregistered可以在终态日志输出前成立，此时OperationActive仍为true；不能只看CleanupPending便提前关闭借用客户端。
+异常确认链退出时也保守保留CleanupPending，取消不代替真实完成；固定坐标须一直保留到清理结局明确。
+状态快照只描述这个本地注册表，不证明整个应用Handler已排干或其它节点已经停止投递。
+
+INFO记录实际登记、注销、本地撤权及回执恢复，WARN记录容量、已撤权入口与确认拒绝，ERROR记录未知副作用、合同、身份、存储、时钟及修订保护。
+所有类别使用固定有界gate保留抑制数；日志不展开身份、Worker、Schema、权威时间或底层错误正文，默认格式化与结构日志也不展开注册表和存活回执。
+
 ## 不可变定义
 
 先通过`DefaultDefinitionConfig(name)`取得独立配置，再显式调整并交给原`Keyspace.NewDefinition(config)`。
@@ -542,7 +611,7 @@ Redis脚本的运行时错误不回滚已执行命令，可能只写入了枚举
 nalog记录实际登记与回执恢复，恢复事件只表示本次回执重新可解释，不撤销历史Unknown或证明索引完整；
 STALE、DELETED为有界WARN，CONFLICT、来源拒绝及Unknown为有界ERROR，
 默认日志不含任务名、定义、Schema、键或底层错误正文。
-本包不登记Worker、消费任务、获得租约或开放本地执行路由。
+此定义登记入口不登记Worker、消费任务、获得租约或开放本地执行路由。
 
 ## 期望版本暂停
 
@@ -945,5 +1014,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-Worker能力登记、自动扫描循环、执行或接管尚未提供。
+还提供固定Worker集合的显式执行器登记、本地撤权和全量注销；自动心跳、扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

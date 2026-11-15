@@ -427,6 +427,23 @@ DueBatchResult包含RedisNow和与所选片段等长的Items，各项使用DueFi
 默认格式化与结构日志不展开身份、时刻或消息。每次调用每种拒绝最多更新一个固定gate，保留抑制数和恢复事件；
 完整回执的INFO计数只说明创建、采用、跳过和拒绝事实，不证明Handler执行、Worker资格或租约。
 
+## 执行器身份
+
+`NewExecutorIdentity(applicationName, instanceIdentity, startupID)`显式冻结稳定节点与本次启动的两层身份。
+每个组成字段最多1024输入字节，只去除共同首尾ASCII空白，规范后为1至128字节的ASCII名称；三段均禁止冒号。
+NodeIdentity为`application:instance`，ExecutorID为`application:instance:startup`，完整上限分别为257和386字节，不按普通名称上限截断。
+应用和实例应跨启动稳定，实例须在应用内唯一；startupID须由调用方为每次启动提供唯一值，重启不得复用。
+构造器只保证本地形状和字段边界，不证明这些外部唯一性条件已经成立。
+
+原Rust和Java名称规则允许组件含冒号，因此`a:b`加`c`与`a`加`b:c`可能形成同一节点身份。
+Go在该入口明确采用更窄的组件域以保留三段边界；这不改变原NormalizeName或已存完整身份的只读、键派生规则。
+共同域内组合字节与原实现一致；原实现对部分非ASCII首尾空白或更大原始输入的接受范围不扩展到本入口。
+Java注册表自行生成32位启动UUID，Rust独立配置入口可以使用主机环境作为实例降级；Go要求显式三段，不读取主机或环境、不生成启动标识。
+
+ExecutorIdentity不可变，Description显式交付ApplicationName、InstanceIdentity、NodeIdentity、ExecutorID和StartupID的值描述。
+空或非法身份返回ErrExecutorIdentity且无部分状态；默认格式化、结构日志及直接JSON序列化不展开身份字段。
+身份可用于原registry键和能力快照摘要，构造成功不表示能力已经登记、心跳有效、获得租约或允许执行Handler。
+
 ## 不可变定义
 
 先通过`DefaultDefinitionConfig(name)`取得独立配置，再显式调整并交给原`Keyspace.NewDefinition(config)`。

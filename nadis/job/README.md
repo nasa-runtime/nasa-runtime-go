@@ -4,6 +4,7 @@
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
 RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
+Layout.ReadFanoutRoot提供Fanout根控制字段的有界原子观察，供宿主按持久记录核对状态、游标与对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
 ## 来源登记与共同布局确认
@@ -635,6 +636,38 @@ ExecutorHeartbeatResult默认格式化及结构日志保持不透明，显式字
 ConfirmedRevision及ConfirmedFanoutWorkers只是最后确认的历史事实，Unregistered确认后清空；OperationActive仍包含终态日志责任。
 完整确认同时参与下述本地保守存活门禁；迟到的成功事实不能单独开放本地执行路由，宿主仍须具备相应时钟预算、续租监督和执行权门禁。
 
+## Fanout根记录只读投影
+
+`layout.ReadFanoutRoot(ctx, fanoutID)`按原32位小写hex身份自动选择稳定桶，读取共同的二十三个根控制字段。
+它先只读核对既有基础布局，再在同一Lua脚本内执行字段长度预检及HMGET，不创建marker、不修改根或搜索其它桶。
+ctx须存活且剩余期限最多30秒，来源额度保留到真实命令、完整解释和终态日志结束。
+只有根键干净缺席才返回nil、nil；错误类型、残缺HASH、外来记录或预算拒绝不被当作缺席。
+
+FanoutRootRecord.Description显式交付来源、桶、批次状态、根Run与attempt、根任务与调度分片、Worker合同、codec、分片数量、
+投递及能力/取消/清理游标、回执期限和重发上限、终态保留截止、对账时刻、取消原因及创建截止。
+ReceiptTimeoutMillis使用毫秒，其它At字段保留原Redis纪元毫秒，不转换为本地时钟或启动计时器。
+投影不包含snapshotId、snapshotPayload、分片参数、聚合结果计数或其它未声明HASH字段，不能据此重建完整根载荷。
+Description返回独立值，默认格式化和结构日志保持不透明，取消原因不会被自动记录。
+
+记录fanoutId须等于查询身份，并与根Run及正int32 attempt按原FanoutID规则派生的结果完全一致。
+rootJobName须按冻结布局映射到记录rootScheduleShard，schedulerQualifier须明确存在且等于当前source。
+来源声明缺席或不一致作为独立错误交付，由宿主显式处置，不能按根不存在或已经清理处理。
+名称、schema、编码及失败策略须完整合法，文本为有效UTF8，数字为共同精确非负整数；核心正数不得缺失。
+调度分片、分片总数、游标、attempt和重发次数还满足共同int32范围，游标不得超过分片总数；读取不按分片总数分配内存。
+分片总数可以明确写为0，核心零值字段必须实际存在，不能从缺席猜测空批次或初始分片。
+
+创建中尚未初始化的expireAt、cleanupCursor、reconciledAt、cancelReason、capabilityCursor及cancelCursor保留零或空值。
+已终态根必须有正保留截止，非终态不能带有终态保留、清理进度或对账完成事实。
+根状态使用独立FanoutRootState，包含CREATING、COMMITTED、WAITING_CHILDREN、CANCELLING、SUCCEEDED、PARTIAL_FAILED、FAILED及CANCELLED；
+它与普通Run或分片的State属于不同合同，不用数值序号互相转换或推断迁移顺序。
+取消原因是最多4096字节的业务文本，不猜测为封闭枚举；schema最多1024字节，投影总预算为MaxFanoutRootRecordBytes，即8KiB。
+各字段长度与总预算检查和正文读取处于同一原子观察，防止并发写者在预检后扩大返回正文。
+
+底层读取或异常退出返回ErrFanoutRootRead；字段、状态、编码、游标、类型或预算非法返回ErrFanoutRootRecord；
+来源、根派生身份或调度路由不一致返回ErrFanoutRootSource。布局未确认、布局不匹配和调用期限失效分别保留原错误。
+取消不提前释放仍活动的读取，正常缺席及取消不产生ERROR，固定来源限频记录拒绝、容量和恢复，不输出身份、来源正文或取消原因。
+投影只证明读取时刻的持久观察，不授权推进游标、投递、执行、取消、回填根Run或回收证据，也不证明当前Handler已经退出。
+
 ## 两阶段注册表回收
 
 `profile.RegistryGC(ctx, limit)`显式推进registry slot内的过期回收，不创建后台循环。
@@ -1119,6 +1152,7 @@ WireCodec仅标识共享载荷编码，不在此注册类型、序列化正文�
 | 类型 | 解析入口 | 线名 |
 | --- | --- | --- |
 | State | ParseState | CREATED、QUEUED、BLOCKED、RUNNING、RETRY_WAIT、FANOUT_CREATING、WAITING_CHILDREN、AWAITING_CAPABILITY、AWAITING_RECEIPT、RECEIVED、SUCCEEDED、FAILED、DEAD、SKIPPED、CANCELLED |
+| FanoutRootState | ParseFanoutRootState | CREATING、COMMITTED、WAITING_CHILDREN、CANCELLING、SUCCEEDED、PARTIAL_FAILED、FAILED、CANCELLED |
 | DefinitionState | ParseDefinitionState | DISABLED、ENABLED、PAUSED、CONFLICT、DELETED |
 | ResultCode | ParseResultCode | SUCCESS、RETRY、FAIL_PERMANENT、CANCELLED、TIMEOUT |
 
@@ -1210,5 +1244,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收和兼容能力快照；自动心跳、扫描循环、执行或接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照和Fanout根原子投影；自动心跳、扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

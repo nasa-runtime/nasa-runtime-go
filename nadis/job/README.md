@@ -180,6 +180,41 @@ INFO记录本次元数据确认及恢复，WARN记录拓扑和容量拒绝，ERR
 Lua内部命令权限、Pub/Sub订阅接线、实际时钟与GC预算、租约、worker能力登记或其它节点tzdb一致。
 探测后拓扑仍可能变化；参数marker与命令证据分别核对，成功不会启动调度器、开放业务路由或授予执行权。
 
+## 普通Run只读原子投影
+
+`layout.ReadRun(ctx, shard, runID)`按原来源、明确分片与32位小写hex身份读取普通Run，不搜索其它分片。
+先GET核对已有基础布局marker，再执行单key只读脚本；marker缺席为ErrLayoutUnconfirmed，不一致为ErrLayoutMismatch，
+均不创建marker或继续读取Run。marker与Run跨slot分别读取，不能将两次读取当成全局事务或布局迁移锁。
+ctx须存活且剩余期限最多30秒；原来源额度覆盖命令、字段解释与终态日志的真实退出，取消不释放未退出调用。
+
+脚本保持共同read_run的21字段顺序：runId、jobName、workerName、state、logicalFireAt、triggeredAt、attempt、
+attemptToken、owner、leaseUntil、resultCode、resultSummary、errorType、errorSummary、parameterPayload、schemaId、
+wireCodec、fanoutId、snapshotId、rootAttempt、createDeadlineAt。
+在同一Lua原子边界中先对这些字段执行HSTRLEN，累计原始字节不得超过MaxRunRecordBytes，即24MiB，再HMGET。
+因此并发写者不能在预算检查与取值之间扩大响应；脚本增加该预算前置，与原脚本字节和参数不同。
+此上限覆盖这21个字段，不限制HASH的其它字段、服务端总存储、驱动开销或进程RSS；同来源容量仍需由宿主合理配置。
+
+记录确实缺席返回nil、nil，存在但残缺不能当成未命中。成功返回不可变RunRecord；Description显式返回包含参数、
+结果与执行身份的独立描述，默认String、GoString和结构日志只显示固定类型摘要。
+jobName与workerName须为共同规范名称，runId须与查询一致，jobName按原布局计算的调度分片须等于明确分片。
+这只核对记录内身份与寻址的一致性，不能从分片相同证明runId的全部派生输入或业务归属。
+
+Go只接纳完整UTF8的文本或nil，不进行有损字符替换。缺失或空数值保留为零；非空数值须是规范十进制非负整数，
+且不超过MaxPersistentInteger。attempt和rootAttempt另受有符号32位上限约束，attemptToken保留原文本，空不转换为字符串0。
+state须是已知线名；非空wireCodec须为已知编码，空保持为空，不推断RAW。
+parameterPayload保留原Base64文本，要求标准字母表、规范填充、无换行且填充位为零；用流式解码验证，解码正文最多16MiB，
+不构造第二份完整正文，不重编码或解释业务JSON。schema、结果码、摘要、owner及Fanout关联材料保持原值，不据此认证或执行。
+
+原Rust投影允许更宽的文本转换与整数范围，Java还把空token投影为数值0、空codec投影为RAW，且可接纳部分未填充Base64。
+这些宽接受范围不由Go静默沿用；正常字段一致不代表全部非法或边界输入的裁决相同。
+读取或异常失败为ErrRunRead，字段或预算不成立为ErrRunRecord，查询身份或分片不符为ErrRunRecordSource，不交付部分记录。
+正常取消沿用ErrLayoutContext，容量不足为ErrSourceBusy；只读失败不改写、补齐或删除持久状态。
+固定分类限频记录不可用、记录违例、身份及布局冲突，布局缺席和容量为WARN，其余读取拒绝为ERROR，正常未命中与取消不升级故障。
+后续可解释回执产生INFO恢复事件，日志不含runId、任务名、owner/token、参数、摘要或任意错误正文。
+
+所有字段只代表该单Run读取瞬间，不能凭owner、attemptToken、leaseUntil或终态值提交副作用、推进状态、证明Handler已退出或接管任务。
+当前入口只观察普通Run，不启动消费、续租、恢复、回收或Fanout协调。
+
 ## 不可变定义
 
 先通过`DefaultDefinitionConfig(name)`取得独立配置，再显式调整并交给原`Keyspace.NewDefinition(config)`。

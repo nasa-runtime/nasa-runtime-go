@@ -69,6 +69,8 @@ type layoutState struct {
 	definitionDeletionBusy nalog.EventGate
 	namespaceState         [2][4]nalog.EventGate
 	namespaceBusy          [2]nalog.EventGate
+	runRead                [5]nalog.EventGate
+	runReadBusy            nalog.EventGate
 }
 
 // NewLayout 业务作用：从已登记来源派生不可变共同布局，固定连接、registry marker与七字段指纹，避免调用时改绑source。

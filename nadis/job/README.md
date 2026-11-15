@@ -4,6 +4,7 @@
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
 RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
+RuntimeProfile.NewRunStartRequest冻结普通Run的共同领取请求数据。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -635,6 +636,34 @@ ExecutorHeartbeatResult默认格式化及结构日志保持不透明，显式字
 
 ConfirmedRevision及ConfirmedFanoutWorkers只是最后确认的历史事实，Unregistered确认后清空；OperationActive仍包含终态日志责任。
 完整确认同时参与下述本地保守存活门禁；迟到的成功事实不能单独开放本地执行路由，宿主仍须具备相应时钟预算、续租监督和执行权门禁。
+
+## 普通Run领取请求
+
+`profile.NewRunStartRequest(declaration, runID, messageID)`从原私有执行器声明形成不可变RunStartRequest。
+声明须来自同一Layout的原Keyspace且完整运行参数相同，角色须为普通任务；Fanout-only声明使用另一套领取合同。
+runID须为32位小写hex，messageID须为规范Stream ID，两个组成部分保留完整无符号64位域，并拒绝0-0。
+消息ID只定位已见Dispatch消息，构造请求不证明消息归属、Run存在或已安装兼容Handler。
+
+请求冻结原定义的任务名、Worker、合同、schema、编码和并发策略，以及完整执行器startup身份与运行参数。
+Description显式交付来源、namespace、分片、任务/Worker、Run、执行器和消息身份，并交付按值复制的两个固定数组。
+Keys按共同普通领取脚本顺序包含Run HASH、leases、visible、running、任务waitq、fences、Worker Dispatch、completion、定义HASH、schedule及control。
+全部键由原定义任务名选择的分片派生，Worker派发键使用完整共同WorkerKey；不会按分片总数分配数组。
+Arguments的二十个文本保持以下顺序；所有数字使用规范十进制，不按通知内容覆盖冻结值：
+
+| 序号 | 内容 |
+| --- | --- |
+| 1至4 | 任务名、Run身份、执行器身份、消息ID |
+| 5至8 | LeaseMillis、Concurrency、MaxSerialBacklog、VisibilityTimeoutMillis |
+| 9至12 | DispatchGroup、RunRetentionMillis、NORMAL、SerialOverflowPolicy |
+| 13至16 | ProtocolVersion、DefinitionRevision、ContractRevision、SchemaID |
+| 17至20 | WireCodecs、原分片前缀、原source qualifier、MaxScanIntervalMillis |
+
+VisibilityTimeoutMillis用于协议或合同异常的退避；MaxScanIntervalMillis保留为暂停再扫描延迟，两者分别冻结。
+编码集合来自原定义的排序去重线文本，消费组来自原布局；不以修改Description副本改变请求。
+私有声明与完整配置的校验不被公开指纹或描述相同所替代，数据请求不持有Redis客户端。
+默认格式化、结构日志及JSON保持不透明；空句柄或来源、角色、身份非法返回固定错误。
+本入口只准备数据，不确认marker、登记能力、借用本地执行槽、发送EVAL、ACK消息或授予attempt/token/租约。
+宿主仍须在真实副作用前核对当前来源、Handler容量、持久门禁及执行权，并保留未知结局与真实退出责任。
 
 ## Fanout根记录只读投影
 
@@ -1273,5 +1302,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照和Fanout根及分片原子投影；自动心跳、扫描循环、执行或接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取请求和Fanout根及分片原子投影；自动心跳、扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

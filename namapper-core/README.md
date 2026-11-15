@@ -300,6 +300,11 @@ NewCacheSQLBindings按prepared位置冻结CacheSQLParameter的Kind与Nullable，
 Bind(args)先完整核对数量、类型和累计JSON预算，再返回不公开材料的CacheSQLArguments。
 SQL适配器须先在原来源责任内解除指针与driver.Valuer；本入口拒绝Valuer且不调用Stringer、JSON方法或其它宿主转换。
 
+`bindings.ValidateArguments(arguments)`复验快照是否来自原bindings.Bind，原绑定及快照的值副本
+保持同一身份；空、零值或另一份声明返回ErrCacheSQLBindingInvalid，即使参数类型、正文和摘要
+完全相同也不能替代原声明。实际SQL值和缓存字段应从这一份原快照共同导出，CacheSQLSuffix.HashKey
+使用同一声明门禁。该验证只读不可变身份，不授予Source、事务、SQL或后续执行资格。
+
 | Kind | 接受值及规范SQL类型 |
 | --- | --- |
 | CacheSQLBool | bool及同底层类型的名称类型，交付bool |

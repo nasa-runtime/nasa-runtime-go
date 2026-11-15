@@ -86,6 +86,21 @@ func NewCacheSQLBindings(parameters []CacheSQLParameter) (*CacheSQLBindings, err
 	}}, nil
 }
 
+// ValidateArguments 业务作用：确认规范参数快照来自本次原绑定声明，使SQL适配器和缓存字段不能分别接纳等内容的新声明。
+// 参数说明：
+// - arguments：由原bindings.Bind生成的完整不可变快照，原句柄的值副本保持同一身份。
+// 返回：来源身份一致才nil；空、零值或另一声明拒绝。只验证声明来源，不授予Source、SQL、事务或后续执行资格。
+func (b *CacheSQLBindings) ValidateArguments(arguments *CacheSQLArguments) error {
+	if b == nil || b.state == nil || arguments == nil || arguments.state == nil {
+		return ErrCacheSQLBindingInvalid
+	}
+	// 类型与正文相同仍不能替代原声明，执行值与摘要必须由同一规范参数组导出。
+	if arguments.state.binding != b.state {
+		return ErrCacheSQLBindingInvalid
+	}
+	return nil
+}
+
 // Bind 业务作用：先完整核对类型与累计JSON预算，再冻结原声明身份、SQL规范值和不可变缓存参数，非法后项不交付半批。
 // 参数说明：
 // - args：按位置稳定的实际值；SQL适配器须已在原来源责任内解除指针及Valuer，方法不会自行调用宿主转换。

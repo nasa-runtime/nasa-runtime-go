@@ -60,14 +60,15 @@ func NewCacheSQLSuffix(bindings *CacheSQLBindings, suffixTemplate string) (*Cach
 // - arguments：由构造计划时的原bindings.Bind交付的完整参数组，不接收独立CacheArg列表。
 // 返回：完整sql:原SQL:后缀字段；零值、声明来源不同、非标量实际值或展开超限时拒绝，不授予来源执行权限。
 func (p *CacheSQLSuffix) HashKey(normalizedSQL string, arguments *CacheSQLArguments) (string, error) {
-	if p == nil || p.state == nil || arguments == nil || arguments.state == nil {
+	if p == nil || p.state == nil {
 		return "", ErrCacheSQLBindingInvalid
 	}
-	state, bound := p.state, arguments.state
+	state := p.state
 	// 类型相同或内容相同都不能代替原绑定身份，防止缓存参数与实际SQL快照被分别替换。
-	if bound.binding != state.binding {
-		return "", ErrCacheSQLBindingInvalid
+	if err := (&CacheSQLBindings{state: state.binding}).ValidateArguments(arguments); err != nil {
+		return "", err
 	}
+	bound := arguments.state
 	if err := validateCacheSuffixSQL(normalizedSQL); err != nil {
 		return "", err
 	}

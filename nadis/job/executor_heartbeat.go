@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"strconv"
+	"time"
 )
 
 var (
@@ -63,10 +64,14 @@ func (r *ExecutorRegistry) NewHeartbeat(state ExecutorState, inflight int32) (*E
 	requestID := hex.EncodeToString(random[:])
 	s := r.state
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.withdrawn {
-		return nil, ErrExecutorWithdrawn
+	if err := s.checkLivenessLocked(time.Now()); err != nil {
+		s.mu.Unlock()
+		if err == ErrExecutorAuthorityExpired {
+			s.observeAuthorityExpiry()
+		}
+		return nil, err
 	}
+	defer s.mu.Unlock()
 	if s.active {
 		return nil, ErrExecutorRegistryBusy
 	}

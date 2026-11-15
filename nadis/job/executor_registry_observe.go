@@ -12,6 +12,19 @@ import (
 // - err：固定业务结局，不输出底层错误正文。
 // 返回：有界来源限频与回执恢复；INFO不表示Handler已执行或外部租约有效，取消不升级ERROR。
 func (s *executorRegistryState) observeRegistry(request executorRegistryRequest, reply executorRegistryReply, err error) {
+	if err == ErrExecutorAuthorityExpired {
+		if reply.registration.Code == ExecutorRegisterOK {
+			jobLogger.Info(
+				"RedisJob executor registration receipt confirmed after local expiry",
+				"source_id", s.profile.layout.source.id,
+				"layout_id", s.profile.layout.id,
+				"operation", "executor_register",
+				"admission_withdrawn", true,
+			)
+		}
+		s.observeAuthorityExpiry()
+		return
+	}
 	if err == ErrLayoutContext {
 		return
 	}

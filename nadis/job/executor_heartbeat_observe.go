@@ -11,6 +11,19 @@ import (
 // - err：固定调用结局，不展开请求、身份、时刻或底层错误材料。
 // 返回：固定gate的限频拒绝与回执恢复，正常取消不升级ERROR；已知服务端拒绝对应的本地撤权已经先于本函数生效。
 func (s *executorRegistryState) observeHeartbeat(result ExecutorHeartbeatResult, err error) {
+	if err == ErrExecutorAuthorityExpired {
+		if result.Code == ExecutorHeartbeatOK {
+			jobLogger.Info(
+				"RedisJob executor heartbeat receipt confirmed after local expiry",
+				"source_id", s.profile.layout.source.id,
+				"layout_id", s.profile.layout.id,
+				"operation", "executor_heartbeat",
+				"admission_withdrawn", true,
+			)
+		}
+		s.observeAuthorityExpiry()
+		return
+	}
 	if err == ErrLayoutContext || err == ErrExecutorHeartbeatInput || err == ErrExecutorHeartbeatUnconfirmed {
 		return
 	}

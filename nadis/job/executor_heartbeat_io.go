@@ -3,6 +3,7 @@ package job
 import (
 	"context"
 	_ "embed"
+	"time"
 )
 
 //go:embed lua/executor_heartbeat.lua
@@ -12,7 +13,7 @@ var executorHeartbeatScript string
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的原调用，额度覆盖确认、命令、解释与终态日志真实退出。
 // - request：原注册表从最后完整确认形成的不可变请求，不接受描述重建、其它注册表或已被后续确认替代的请求。
-// 返回：完整权威时间、仍有效截止与恰好加一的修订；重放保留原截止，不冒充新的完整续期窗口。已知服务端拒绝先关闭本地登记准入，未知保留唯一请求与清理责任；不自动重发、不建立本地执行租约或启动心跳循环。
+// 返回：完整权威时间、服务端观察时仍有效的截止与恰好加一的修订；重放保留原截止。旧本地窗口或新预算已耗尽时仍交付OK持久事实，但返回ErrExecutorAuthorityExpired并永久撤权。已知拒绝先撤权，未知保留唯一请求与清理责任；不自动重发、不建立执行租约或启动心跳循环。
 func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeartbeat) (result ExecutorHeartbeatResult, err error) {
 	if r == nil || r.state == nil {
 		return ExecutorHeartbeatResult{}, ErrExecutorRegistry
@@ -45,7 +46,21 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 			s.pendingHeartbeat, s.cleanupPending = h, true
 			s.mu.Unlock()
 		}
+		expired := s.recheckLiveness()
+		if expired {
+			if err == nil {
+				err = ErrExecutorAuthorityExpired
+			} else if err != ErrExecutorAuthorityExpired {
+				s.observeAuthorityExpiry()
+			}
+		}
 		s.observeHeartbeat(result, err)
+		if !expired && s.recheckLiveness() {
+			s.observeAuthorityExpiry()
+			if err == nil {
+				err = ErrExecutorAuthorityExpired
+			}
+		}
 	}()
 	// 现存记录不允许绕过已变化的来源或运行参数声明直接续期，确认失败不发送心跳脚本。
 	if err := (&RuntimeProfile{
@@ -68,13 +83,14 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 		return ExecutorHeartbeatResult{}, err
 	}
 	s.mu.Lock()
-	if s.withdrawn {
+	if err := s.checkLivenessLocked(time.Now()); err != nil {
 		s.mu.Unlock()
 		completed = true
-		return ExecutorHeartbeatResult{}, ErrExecutorWithdrawn
+		return ExecutorHeartbeatResult{}, err
 	}
 	s.pendingHeartbeat, s.cleanupPending = h, true
 	s.mu.Unlock()
+	started := time.Now()
 	raw, commandErr := s.profile.layout.source.client.Eval(ctx, executorHeartbeatScript, h.keys, h.args...).Result()
 	if commandErr != nil {
 		err = ErrExecutorHeartbeatUnknown
@@ -90,6 +106,7 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 				revision: result.HeartbeatRevision,
 			}
 			s.pendingHeartbeat = nil
+			err = s.adoptLivenessLocked(started, result.ExpireAt-result.RedisNow, result.HeartbeatRevision)
 			s.mu.Unlock()
 		} else if err == ErrExecutorHeartbeatRejected {
 			// 已知失权、过期或保护拒绝必须先关闭新登记，日志不能延迟撤权，也不能把旧截止当作新授权。
@@ -109,8 +126,8 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 func (s *executorRegistryState) beginHeartbeat(request *executorHeartbeatState) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.withdrawn {
-		return ErrExecutorWithdrawn
+	if err := s.checkLivenessLocked(time.Now()); err != nil {
+		return err
 	}
 	if s.active {
 		return ErrExecutorRegistryBusy

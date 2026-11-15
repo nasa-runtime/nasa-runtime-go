@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"strconv"
+	"time"
 )
 
 //go:embed lua/executor_register_capabilities.lua
@@ -28,7 +29,7 @@ type executorRegistryReply struct {
 // - ctx：存活且剩余期限最多30秒的原调用，总期限覆盖确认、写入、解释与终态日志。
 // - declaration：原固定集合中的同一私有声明，不能用相同描述替换或临时追加Worker。
 // - state：明确ACTIVE或DRAINING，不从Handler或本地时钟推断状态。
-// 返回：完整存活与心跳回执；已知拒绝保留类别，未知返回零结果且仍保留全部注销坐标。不安装Handler、不启动心跳或取得执行租约，普通定义不发布Fanout能力。
+// 返回：完整存活与心跳回执；迟到OK仍交付持久事实，但本地窗口已耗尽时返回ErrExecutorAuthorityExpired并永久撤权。已知拒绝保留类别，未知为零结果且保留注销坐标。不安装Handler、不启动心跳或取得执行租约，普通定义不发布Fanout能力。
 func (r *ExecutorRegistry) Register(ctx context.Context, declaration *ExecutorDeclaration, state ExecutorState) (ExecutorRegisterResult, error) {
 	if r == nil || r.state == nil {
 		return ExecutorRegisterResult{}, ErrExecutorRegistry
@@ -112,7 +113,21 @@ func (s *executorRegistryState) call(ctx context.Context, request executorRegist
 			}
 			s.mu.Unlock()
 		}
+		expired := !request.unregister && s.recheckLiveness()
+		if expired {
+			if err == nil {
+				err = ErrExecutorAuthorityExpired
+			} else if err != ErrExecutorAuthorityExpired {
+				s.observeAuthorityExpiry()
+			}
+		}
 		s.observeRegistry(request, reply, err)
+		if !request.unregister && !expired && s.recheckLiveness() {
+			s.observeAuthorityExpiry()
+			if err == nil {
+				err = ErrExecutorAuthorityExpired
+			}
+		}
 	}()
 	if !request.unregister {
 		// 新登记必须确认原布局和运行参数，不能把纯本地声明直接提升为持久能力。
@@ -145,6 +160,7 @@ func (s *executorRegistryState) call(ctx context.Context, request executorRegist
 		completed = true
 		return executorRegistryReply{}, err
 	}
+	started := time.Now()
 	raw, commandErr := s.profile.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if commandErr != nil {
 		err = ErrExecutorRegistryUnknown
@@ -174,6 +190,7 @@ func (s *executorRegistryState) call(ctx context.Context, request executorRegist
 			if request.declaration.description.FanoutCapable {
 				s.confirmedFanout[request.declaration] = struct{}{}
 			}
+			err = s.adoptLivenessLocked(started, reply.registration.ExpireAt-reply.registration.RedisNow, reply.registration.HeartbeatRevision)
 		} else if err == ErrExecutorRegistryUnknown {
 			s.registrationUncertain = true
 		}

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"time"
 
 	"nasa/nalog"
 )
@@ -33,6 +34,7 @@ type ExecutorRegistryStatus struct {
 	ConfirmedRevision      int64
 	ConfirmedFanoutWorkers int
 	RegistrationUncertain  bool
+	AuthorityExpired       bool
 }
 
 type executorRegistryState struct {
@@ -55,6 +57,11 @@ type executorRegistryState struct {
 	heartbeatBinding      *executorHeartbeatBinding
 	pendingHeartbeat      *executorHeartbeatState
 	heartbeatFailures     [11]nalog.EventGate
+	authorityStarted      time.Time
+	authorityBudget       time.Duration
+	authorityRevision     int64
+	authorityExpired      bool
+	authorityExpiry       nalog.EventGate
 }
 
 // NewExecutorRegistry 业务作用：冻结一个进程的有界Worker集合与全部注销坐标，使未知登记结局仍可按原身份撤销。
@@ -137,7 +144,7 @@ func (r *ExecutorRegistry) StopAdmission() error {
 
 // Status 业务作用：交付本地注册表的真实在途与清理责任，取消不能把仍活动的命令变成已注销。
 // 参数说明: 无。
-// 返回：固定集合大小、撤权、真实在途、待清理、注销及最后确认的心跳证据；这些历史确认不证明当前远端资格或Handler排干。
+// 返回：固定集合大小、撤权、真实在途、清理及历史心跳事实，AuthorityExpired只记录已经观察到的过期；本函数不读取时钟或记录日志，当前预算须调用Liveness复验。这些事实不证明远端资格或Handler排干。
 func (r *ExecutorRegistry) Status() (ExecutorRegistryStatus, error) {
 	if r == nil || r.state == nil {
 		return ExecutorRegistryStatus{}, ErrExecutorRegistry
@@ -155,6 +162,7 @@ func (r *ExecutorRegistry) Status() (ExecutorRegistryStatus, error) {
 		ConfirmedRevision:      s.confirmedRevision,
 		ConfirmedFanoutWorkers: len(s.confirmedFanout),
 		RegistrationUncertain:  s.registrationUncertain,
+		AuthorityExpired:       s.authorityExpired,
 	}, nil
 }
 
@@ -165,8 +173,10 @@ func (r *ExecutorRegistry) Status() (ExecutorRegistryStatus, error) {
 func (s *executorRegistryState) begin(registering bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if registering && s.withdrawn {
-		return ErrExecutorWithdrawn
+	if registering {
+		if err := s.checkLivenessLocked(time.Now()); err != nil {
+			return err
+		}
 	}
 	if registering && s.pendingHeartbeat != nil {
 		// 先解决唯一旧逻辑心跳，不能让一次新登记推进修订后掩盖其未决结局。
@@ -195,8 +205,10 @@ func (s *executorRegistryState) finish() {
 func (s *executorRegistryState) authorize(registering bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if registering && s.withdrawn {
-		return ErrExecutorWithdrawn
+	if registering {
+		if err := s.checkLivenessLocked(time.Now()); err != nil {
+			return err
+		}
 	}
 	s.cleanupPending = true
 	return nil

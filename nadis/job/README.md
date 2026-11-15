@@ -527,7 +527,7 @@ ExecutorUnregisterOK和ExecutorUnregisterNotFound为已确认清理；身份覆�
 未知响应或执行失败为零类别及ErrExecutorRegistryUnknown，保留全部坐标和待清理责任，不能当作回滚或注销完成。
 清理已经确认且该操作与日志真实退出后，重复Unregister读取本地完成事实，不再次发送命令；登记入口始终不再开放。
 
-Status显式提供KnownWorkers、Withdrawn、OperationActive、CleanupPending及Unregistered，以及HeartbeatPending、ConfirmedRevision、ConfirmedFanoutWorkers和RegistrationUncertain。
+Status显式提供KnownWorkers、Withdrawn、OperationActive、CleanupPending及Unregistered，以及HeartbeatPending、ConfirmedRevision、ConfirmedFanoutWorkers、RegistrationUncertain和AuthorityExpired。
 Unregistered可以在终态日志输出前成立，此时OperationActive仍为true；不能只看CleanupPending便提前关闭借用客户端。
 异常确认链退出时也保守保留CleanupPending，取消不代替真实完成；固定坐标须一直保留到清理结局明确。
 状态快照只描述这个本地注册表，不证明整个应用Handler已排干或其它节点已经停止投递。
@@ -602,8 +602,32 @@ ExecutorHeartbeatResult默认格式化及结构日志保持不透明，显式字
 正常过期、STALE_AUTHORITY、容量及已撤权入口为WARN，其它协议与保护拒绝为ERROR，完整回执及可解释恢复为INFO；均使用固定有界gate，无原始载荷或错误正文。
 
 ConfirmedRevision及ConfirmedFanoutWorkers只是最后确认的历史事实，Unregistered确认后清空；OperationActive仍包含终态日志责任。
-本入口没有建立本地单调时钟的保守权威截止、最后确认过期门禁、Handler路由或执行租约。
-迟到的成功事实不能单独开放本地执行路由，宿主必须另行具备相应时钟预算、续租监督和执行权门禁。
+完整确认同时参与下述本地保守存活门禁；迟到的成功事实不能单独开放本地执行路由，宿主仍须具备相应时钟预算、续租监督和执行权门禁。
+
+## 执行器本地存活预算
+
+`registry.Liveness()`显式复验当前注册表最后采用的单调存活窗口，成功交付Remaining和HeartbeatRevision。
+Remaining是调用观察时刻的保守剩余预算，快照会随时间失效；使用前须重新调用，复制或改写结果不会延长内部窗口。
+尚无完整登记、登记结局不确定或存在未决心跳时返回ErrExecutorHeartbeatUnconfirmed；StopAdmission后返回ErrExecutorWithdrawn。
+
+每次登记或心跳在真实EVAL之前记录单调起点，用回执ExpireAt减RedisNow取得服务端剩余窗口，
+再扣除从起点到本地处理时刻的全部耗时。重放使用原截止剩余值，不重新授予整个ExecutorExpireMillis。
+内部保存单调起点和有界时长，避免将巨大时长加到墙钟时刻；不使用本地Unix时间判断远端存活。
+
+首次完整登记可建立窗口；已有窗口只允许在旧窗口尚未耗尽时采用新的完整确认。
+旧窗口已耗尽或新预算已经在往返中耗尽时，永久关闭本注册表的登记和心跳入口，返回ErrExecutorAuthorityExpired。
+即使服务端已经成功写入，迟到回执仍保留OK、RedisNow、ExpireAt和HeartbeatRevision，不把已知写入改称Unknown，
+也不以该回执重新开放过期入口。ConfirmedRevision记录原始确认事实，可与最后采用的本地存活修订不同。
+未知结局不延长旧窗口；未决请求在原窗口耗尽后不能继续发送，但仍保留请求与全部清理坐标。
+
+发送前、完整确认采用前以及命令和终态日志真实返回时均复验预算，Liveness也执行同一过期门禁。
+保护状态先于限频WARN生效，日志不持控制锁。过期不代表命令、日志或Handler已经退出，
+真实操作及来源额度继续保留至其退出，宿主随后仍须显式Unregister，不能提前关闭借用客户端。
+Status不读取时钟或输出日志，AuthorityExpired只反映已被上述入口观察到的过期。
+
+本包不创建截止计时器或自动监督线程；无入口被调用时不承诺主动通知过期。
+本地预算只是一项时间门禁，不提供Handler路由、订阅资格、节点时钟速率证明、集群唯一身份或执行租约。
+宿主需要在业务副作用前结合当前节点资格、停止状态与相应执行权复验，不能持有一次快照长期执行。
 
 ## 不可变定义
 
@@ -1084,5 +1108,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、冻结请求心跳、本地撤权和全量注销；自动心跳、扫描循环、执行或接管尚未提供。
+还提供固定Worker集合的显式执行器登记、冻结请求心跳、单调存活预算与过期撤权和全量注销；自动心跳、扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

@@ -688,6 +688,7 @@ Run键干净缺席返回NOT_FOUND并确认及删除当前消息。终态或他�
 fence回退返回FENCING_REGRESSION；该分支可以消耗一次fence计数和更新退避，不能据此开放业务副作用。
 成功领取清除已经解除的推进归因，并将dispatchAttempts归零；并行入口不会占用running中的串行槽。
 所有固定坐标先检查类型，控制字段先检查有界长度及共同整数域，所有可能的新截止先检查时刻加法范围。
+恢复或完成后的空leaseUntil按未持租约的零值处理，保留历史attempt与token；RUNNING同owner采用仍须有正租约，空串不能开放执行窗口。
 残缺HASH不按Run缺席处理，矛盾的本Run串行槽拒绝；确定终态需要的固定延迟快照须在发布前完整。
 
 记录runId、jobName和workerName须精确匹配请求；同owner采用还复验两端来源、协议、定义修订、合同、schema和codec，且当前fence不得低于历史token。

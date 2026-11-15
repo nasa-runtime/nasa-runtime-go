@@ -27,10 +27,14 @@ end
 -- - key：本次固定同槽HASH。
 -- - field：固定数值字段或冻结任务的fence字段。
 -- - absent：共同合同明确的缺席默认值。
--- 返回：精确整数；非法文本记录STORAGE_MISMATCH，不能据此开启副作用。
+-- 返回：精确整数，或本Run无租约空串对应的缺席默认值；其它非法文本记录STORAGE_MISMATCH，不能据此开启副作用。
 local function number(key, field, absent)
     local value = text(key, field, 16)
     if not value then
+        return absent
+    end
+    -- 已撤权或已完成的Run使用空串保存无租约；例外只属于本Run字段，同名任务的fence仍必须是规范计数。
+    if key == KEYS[1] and field == 'leaseUntil' and value == '' then
         return absent
     end
     if value == '-1' and field == 'deletedRevision' then

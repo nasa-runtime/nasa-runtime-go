@@ -1,8 +1,9 @@
-# RedisJob来源、定义、登记与共享布局
+# RedisJob来源、定义、执行器与能力快照
 
 导入`nasa/nadis/job`，冻结显式Redis来源、确认共同持久布局、只读核对所需命令元数据、核对任务声明并派生稳定身份与共享索引键。
 线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
+RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
 ## 来源登记与共同布局确认
@@ -634,6 +635,44 @@ ExecutorHeartbeatResult默认格式化及结构日志保持不透明，显式字
 ConfirmedRevision及ConfirmedFanoutWorkers只是最后确认的历史事实，Unregistered确认后清空；OperationActive仍包含终态日志责任。
 完整确认同时参与下述本地保守存活门禁；迟到的成功事实不能单独开放本地执行路由，宿主仍须具备相应时钟预算、续租监督和执行权门禁。
 
+## 有界Fanout能力快照
+
+`profile.ReadFanoutSnapshot(ctx, declaration, codec)`在registry slot原子选择当前兼容成员，返回不可变ClusterSnapshot。
+declaration须由原私有Keyspace及完全相同RuntimeConfig形成，角色明确为Fanout，codec须属于该声明允许的封闭集合。
+当前进程不必登记这个Worker；本地声明不证明远端Handler存在。ctx须存活且剩余期限最多30秒。
+入口先沿Confirm语义核对或初始化布局及运行参数，选择脚本不改变执行器、能力、合同或索引。
+
+候选预算使用冻结的FanoutMaxMembers，须为1至MaxSnapshotMembers，即最多1024。
+只观察能力索引中截止严格晚于同一次Redis TIME的候选，多取一个用于检验完整性。
+超过预算返回ErrFanoutSnapshotLimit，不返回前缀、不自动分批，也不把重复节点去重后的较小数量当作完整性证明。
+候选中的残留记录也计入预算，宿主须另行处理清理责任，读取不会自动删除或补回成员。
+
+共享合同的Worker、修订、schema、codec及冲突状态必须满足本次声明。
+选中成员须同时具备ACTIVE、fanoutReady=true、有效主记录、存活索引、能力索引和对应反向能力字段。
+主记录和索引的截止须严格晚于选择时刻，索引不得超出主记录截止；心跳时刻及修订采用共同精确正整数域。
+完整进程四项身份与成员元数据必须一致，复合节点和执行器身份保留原字节；runtime及implementationDigest只用于观测，不参与兼容选择。
+可预见的存储类型与字段长度在取回正文前检查，非法或不完整的活动成员整体拒绝，不能静默变成较小目标集。
+主记录或存活索引缺席、期限已过、排干、未就绪、能力已撤销或合同明确不兼容的成员不被选择。
+
+结果按NodeIdentity升序，同一节点按HeartbeatRevision降序保留一个成员。
+同一节点最高修订对应多个ExecutorID时返回ErrFanoutSnapshotAmbiguous，避免按排序偶然性选择启动身份。
+这个选择规则不证明不同启动代次的真实时间顺序、节点唯一性或领导权，宿主仍须满足身份唯一和执行门禁。
+
+Description显式交付SnapshotID、WorkerName、SelectedAt、Members和SnapshotDigest的独立副本。
+成员字段顺序为NodeIdentity、ExecutorID、StartupID、ApplicationName、Runtime、ImplementationDigest及HeartbeatRevision。
+SnapshotDigest沿原source、namespace、Worker、选择时刻及严格有序成员派生，SnapshotID为完整64位摘要的前32位。
+WireJSON返回共同camelCase字段名及声明顺序的紧凑JSON副本，空成员保持数组，不自动Base64或写入Fanout根。
+默认格式化和结构日志不展开快照、成员或摘要；修改观察值或返回字节不会改变内部数据。
+
+合同、存储、时钟、候选超限及节点歧义分别返回ErrFanoutSnapshotContract、ErrFanoutSnapshotStorage、
+ErrFanoutSnapshotClock、ErrFanoutSnapshotLimit和ErrFanoutSnapshotAmbiguous，均无部分结果。
+命令、异常或响应不能完整解释时返回ErrFanoutSnapshotUnknown，不自动重发。
+来源额度保留到真实命令、完整解析和终态日志退出，取消不冒充资源已经退出。
+固定来源限频记录拒绝及恢复，不输出成员、Worker、时刻、摘要、原始键或错误正文。
+
+快照仅证明选择时刻的历史观察，形成后成员仍可能过期、退役或失联；空集合不表示任务可以提交或已经完成。
+本入口不创建Fanout根、分片、投递、租约或Handler路由，调用方须在相应业务副作用前执行后续权威门禁。
+
 ## 执行器本地存活预算
 
 `registry.Liveness()`显式复验当前注册表最后采用的单调存活窗口，成功交付Remaining和HeartbeatRevision。
@@ -1138,5 +1177,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权和全量注销；自动心跳、扫描循环、执行或接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销和有界兼容能力快照；自动心跳、扫描循环、执行或接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

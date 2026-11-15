@@ -28,22 +28,24 @@ type RuntimeProfileDescription struct {
 }
 
 type runtimeProfileState struct {
-	layout      *layoutState
-	description RuntimeProfileDescription
-	marker      string
-	unknown     nalog.EventGate
-	mismatch    nalog.EventGate
-	busy        nalog.EventGate
-	probe       [3]nalog.EventGate
-	probeBusy   nalog.EventGate
-	manualFire  [7]nalog.EventGate
-	manualBusy  nalog.EventGate
-	dueFire     [9]nalog.EventGate
-	dueBusy     nalog.EventGate
-	duePlan     [3]nalog.EventGate
-	planBusy    nalog.EventGate
-	batchFire   [9]nalog.EventGate
-	batchBusy   nalog.EventGate
+	layout           *layoutState
+	description      RuntimeProfileDescription
+	marker           string
+	unknown          nalog.EventGate
+	mismatch         nalog.EventGate
+	busy             nalog.EventGate
+	probe            [3]nalog.EventGate
+	probeBusy        nalog.EventGate
+	manualFire       [7]nalog.EventGate
+	manualBusy       nalog.EventGate
+	dueFire          [9]nalog.EventGate
+	dueBusy          nalog.EventGate
+	duePlan          [3]nalog.EventGate
+	planBusy         nalog.EventGate
+	batchFire        [9]nalog.EventGate
+	batchBusy        nalog.EventGate
+	snapshotFailures [7]nalog.EventGate
+	snapshotBusy     nalog.EventGate
 }
 
 // NewRuntimeProfile 业务作用：从原Layout冻结运行参数声明，完整复验安全关系后生成与Rust companion相同顺序的35字段指纹。

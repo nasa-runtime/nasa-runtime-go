@@ -781,6 +781,21 @@ Delivered记录已经交付的部分行；Buffered最多1，终态清空。Inter
 强类型Mapper观察接线。累计行数与复制字节仍沿原Source和Statement共同上限，应用须限制自己
 保留的快照及重复读取副本；单槽不表示业务持有数据总内存受一个行槽约束。
 
+`NewOwnedStreamObserved(source, statement, observer)` 在相同纯声明阶段固定可选StatementObserver，
+原公开observer后来重赋值不改变该流归属；nil或零观察器保持无统计执行。只有真实prepare才登记
+原生尝试，构造、未开始Close、传播拒绝及取池前拒绝不产生事件。观察容量不能登记时只累计原
+Skipped，实际只读SQL及原生报告继续按原资格执行。
+
+所有OwnedStream都可调用 `NativeReport()`，返回 `(StatementReport, bool, error)`。
+报告位置由worker私有持有，本流尚未Finished时只返回零报告、false、nil；真实收尾后才返回
+独立副本、true、nil，未prepare仍为全零报告。没有允许调用方并发读写的后台输出指针。
+NativeDuration和慢窗口包含游标尚未finalize时的取行等待，完整成功行数才进入原Rows计数；
+部分交付失败不补成完整原生行数。FailureCode及Outcome来自原真实窗口，不由外层错误链重建。
+
+原生窗口与控制端终态分开：NativeReport成功不证明最终EOF交付，原生Open为零也不证明本流收尾
+日志、Source引用或文件已释放。后续来源关闭或预算失效可以拒绝整体成功，同时保留真实原生报告。
+控制端报告及固定观察读者在来源关闭后仍可读取原历史；重赋返回报告不改变内部事实。
+
 ### 原生只读资格检查
 
 `ConnectionOwner.CheckReadOnly(ctx, statement, report)`、借用Connection及DataSource的同名入口，

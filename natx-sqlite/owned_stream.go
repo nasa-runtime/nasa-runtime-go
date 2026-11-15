@@ -40,6 +40,8 @@ type ownedStreamState struct {
 	id          uint64
 	source      *dataSourceState
 	statement   *statementState
+	observer    *statementObserverState
+	report      StatementReport
 	packets     chan ownedStreamPacket
 	done        chan struct{}
 	changed     chan struct{}
@@ -95,6 +97,41 @@ func NewOwnedStream(source *DataSource, statement *Statement) (*OwnedStream, err
 		done:      make(chan struct{}),
 		changed:   make(chan struct{}),
 	}}, nil
+}
+
+// NewOwnedStreamObserved 业务作用：在纯声明阶段固定拥有型流的原生观察域，原公开observer换头不改变实际窗口归属。
+// 参数说明：
+// - source：原已准备来源，不转移owner或按名称替换。
+// - statement：原冻结只读业务语句与完整预算。
+// - observer：可选原固定原生观察器，nil或零值保持无统计执行，观察不可登记不改变SQL裁决。
+// 返回：与NewOwnedStream相同的未开始控制端，不登记原生尝试；报告只通过完成后的NativeReport副本读取。
+func NewOwnedStreamObserved(source *DataSource, statement *Statement, observer *StatementObserver) (*OwnedStream, error) {
+	var native *statementObserverState
+	if observer != nil {
+		native = observer.state
+	}
+	stream, err := NewOwnedStream(source, statement)
+	if err != nil {
+		return nil, err
+	}
+	stream.state.observer = native
+	return stream, nil
+}
+
+// NativeReport 业务作用：在本流真实收尾后复制同一次原生窗口证据，不开放后台仍在写入的报告位置。
+// 参数说明: 无。
+// 返回：完成后为报告副本、true、nil，未完成为零报告、false、nil；零句柄拒绝，未prepare仍为零报告，不证明EOF或来源物理关闭。
+func (s *OwnedStream) NativeReport() (StatementReport, bool, error) {
+	if s == nil || s.state == nil {
+		return StatementReport{}, false, ErrOwnedStream
+	}
+	state := s.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.finished {
+		return StatementReport{}, false, nil
+	}
+	return state.report, true, nil
 }
 
 // Start 业务作用：在原来源责任内核对独立SQL资格并固定总期限，随后由单个worker持有真实只读游标。

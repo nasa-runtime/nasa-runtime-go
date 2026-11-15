@@ -49,10 +49,13 @@ func (s *ownedStreamState) run(ctx context.Context, reference *fileReference) {
 		_ = recover()
 	}()
 	defer func() {
+		s.mu.Lock()
+		s.report = report
+		s.mu.Unlock()
 		s.finish(ctx, reference, cause, !returned, report.Outcome == StatementCancelled)
 	}()
 	cause = (&DataSource{state: s.source}).WithExecution(ctx, TransactionForbidden, func(bound context.Context, connection *Connection) error {
-		_, err := connection.StreamObserved(bound, &Statement{state: s.statement}, s.deliver, nil, &report)
+		_, err := connection.StreamObserved(bound, &Statement{state: s.statement}, s.deliver, &StatementObserver{state: s.observer}, &report)
 		return err
 	})
 	returned = true

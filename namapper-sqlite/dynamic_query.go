@@ -30,6 +30,17 @@ type dynamicQueryPlan struct {
 // - config：基线Nodes须精确匹配原SQLTemplate，Options只读，MaxArguments为0至32766；Build接收私有业务SQLValue组并交付最终受检Nodes及同序实际绑定，Decode必填。
 // 返回：复用Run/One/Optional/ForEach/Stream的Query；构造不调用Build或SQL，动态查询不取得缓存、写入、裸连接或模板解析权限。
 func NewDynamicQuery[T any](ctx context.Context, client *Client, config DynamicQueryConfig[T]) (*Query[T], error) {
+	return newDynamicQuery(ctx, client, config, queryPolicy{})
+}
+
+// newDynamicQuery 业务作用：冻结受信动态构造与只读方法形态，使普通query和独立stream观察共用原Source及渲染门禁。
+// 参数说明：
+// - ctx：独立准备预算，不携带SQL执行域。
+// - client：原来源与静态目录。
+// - config：基线模板、输入上限及必须同步结束的构造和映射函数。
+// - policy：普通只读或stream方法形态，不授予动态写入或缓存权限。
+// 返回：尚未执行的原查询状态；纯准备不调用Build，实际构造继续由原Source内的prepareDynamic承担。
+func newDynamicQuery[T any](ctx context.Context, client *Client, config DynamicQueryConfig[T], policy queryPolicy) (*Query[T], error) {
 	if config.Build == nil || config.MaxArguments < 0 || config.MaxArguments > sqlite.MaxStatementBindings {
 		observePreparation(false)
 		return nil, ErrInvalid
@@ -43,7 +54,7 @@ func NewDynamicQuery[T any](ctx context.Context, client *Client, config DynamicQ
 		Nodes:   config.Nodes,
 		Options: config.Options,
 		Decode:  config.Decode,
-	}, queryPolicy{})
+	}, policy)
 	if err != nil {
 		return nil, err
 	}

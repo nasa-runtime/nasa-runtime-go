@@ -5,7 +5,7 @@
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
 RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
 RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun与StartSerialRun分别提供并行及串行原子持久领取与完整回执。
-RuntimeProfile.NewRunRenewRequest冻结普通Run单次续租数据，构造请求本身不更新租约。
+RuntimeProfile.NewRunRenewRequest冻结普通Run单次续租数据，RenewRun提供仍有效普通租约的单次持久续期。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -748,6 +748,34 @@ waiting坐标保留共同协议位置，本请求只允许普通任务，不能�
 构造过程不访问Redis、不确认布局、不证明Run存在或owner/token仍有效，不读取取消信号，不执行续租。
 宿主不能从请求构造成功推断可以开始或继续Handler；本地保守租约窗口、未知响应账本及续租监督仍需独立维护。
 
+## 普通Run持久续租
+
+`profile.RenewRun(ctx, request)`对原私有来源及完整运行参数的冻结普通续租请求执行一次Lua。
+它先确认基础布局及运行参数，再借来源额度；ctx须存活且剩余期限最多30秒，额度覆盖真实命令、完整解释与终态日志。
+请求描述保持共同3键4参数；发送时额外附加running、fences、定义HASH及冻结任务、Worker、来源、协议、修订、schema、codec和并发类别，形成6键13参数的保护裁决。
+入口只续期RUNNING，不延长FANOUT_CREATING的创建intent；缺席Run或非运行态返回STATE_MISMATCH，残缺HASH拒绝。
+
+RunRenewResult默认格式化、结构日志和JSON保持不透明，Description显式交付Code、RedisNow、LeaseUntil及CancellationRequested的独立副本。
+OK回执恰好包含4个字段，LeaseUntil严格等于RedisNow加冻结LeaseMillis；时刻使用共同正精确整数，不窄化为本地计时器。
+取消字段为空表示未收到信号，规范非负整数文本非空即表示已收到，包括文本0；取消信号不证明Handler已经退出。
+STATE_MISMATCH、STALE_OWNER、LEASE_EXPIRED、IDENTITY_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH、LIMIT和FENCING_REGRESSION均带完整拒绝回执及ErrRunRenewRejected。
+额外字段、未知类别、类型、非规范数字或不一致截止整体返回ErrRunRenewUnknown，无部分成功材料。
+
+续租先核对所有固定坐标类型及控制字段预算，Run的稳定身份、任务、Worker、两端来源与冻结合同须一致。
+owner与token必须仍匹配；attempt须为正int32，当前fence不得低于token，续租不递增attempt或fence。
+串行槽须仍指向本Run；并行Run不能携带矛盾的自身串行槽。
+Run的正leaseUntil须与leases中原分数相同；缺席或错位索引不能靠再次续租补造完整发布事实。
+这些保护边界比仅核对owner/token更严格，不把相同执行器身份单独当成有效权威。
+
+单次Redis TIME与新截止须处于共同精确域。原leaseUntil不晚于当前时刻时返回LEASE_EXPIRED，旧token不得复活；新截止早于已确认截止时返回CLOCK_MISMATCH，原截止保持。
+并发续租也不能假定各次服务端时刻样本单调，时刻回退的调用可能被拒绝；宿主不能用拒绝回执延长本地窗口。
+正常续租只更新Run租约与leases分数，不改waiting、attempt、fence、串行槽、可见性、Dispatch或Completion。
+
+Lua异常不回滚已经更新的HASH，新截止可能已保存但索引仍旧；后续Storage拒绝也不表示这条Unknown责任已收敛。
+本入口不自动重发、不保存宿主未知账本、不补偿索引。完整ACK在随后取消时仍保留持久事实；其余命令错误、异常退出和畸形响应为Unknown。
+固定有界事件记录执行失败、保护拒绝、容量与回执恢复，不展开来源正文、身份、token、时刻或原始错误，正常STATE_MISMATCH不产生ERROR。
+单次持久续期不替代本地保守单调租约窗口、已耗尽预算的永久撤权、业务fencing与幂等、Handler真实退出或自动续租监督。
+
 ## Fanout根记录只读投影
 
 `layout.ReadFanoutRoot(ctx, fanoutID)`按原32位小写hex身份自动选择稳定桶，读取共同的二十三个根控制字段。
@@ -1385,5 +1413,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取与续租请求、并行及串行Run持久领取和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行监督、自动续租监督、Handler完成提交和跨节点接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取与续租请求、并行及串行Run持久领取、普通Run单次持久续租和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行监督、自动续租监督、Handler完成提交和跨节点接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

@@ -6,7 +6,7 @@
 RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
 RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun与StartSerialRun分别提供并行及串行原子持久领取与完整回执。
 RuntimeProfile.NewRunRenewRequest冻结普通Run单次续租数据，RenewRun提供仍有效普通租约的单次持久续期。
-RuntimeProfile.NewRunFinishRequest冻结普通Run的结果、摘要与重试预算，构造请求本身不提交完成。
+RuntimeProfile.NewRunFinishRequest冻结普通Run的结果、摘要与重试预算，FinishRun在仍有效的普通attempt内提交一次持久完成；构造请求本身不提交。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -795,7 +795,25 @@ Arguments依次为runID、owner、token、jobName、结果码、摘要、MaxAtte
 hash沿共享有符号32位字符串哈希及溢出规则，Run的ASCII身份保持跨语言一致；负哈希采用floorMod，基数与抖动先用整数求和再钳制，不引入进程随机值或指数退避。
 
 构造过程不访问Redis、不确认布局，不证明owner/token或租约仍有效，也不证明Handler、日志及defer已经退出。
-它不释放串行槽或租约、不推进重试、不写Completion或固定延迟下一触发时刻，不提供完成提交与未知响应收敛监督。
+它不释放串行槽或租约、不推进重试、不写Completion或固定延迟下一触发时刻；提交须显式调用下述FinishRun，未知响应收敛监督仍由宿主管理。
+
+## 普通Run持久完成
+
+`profile.FinishRun(ctx, request)`提交本profile原私有来源及完整运行参数的冻结普通完成请求。先确认布局和运行合同，再在原来源真实额度内执行一次Lua；前10键14参数保留普通完成合同，另附fences键及Worker、来源、协议、定义/合同、schema、codec和并发类别门禁。不接受Fanout角色，不从公开描述重建提交权限。ctx须存活且剩余期限最多30秒。
+
+Run须仍为RUNNING，稳定身份、Worker、Run和定义两端来源、冻结定义/合同修订、schema及codec均须一致；owner与token同时匹配，attempt为正int32，持久fence不低于token。正leaseUntil与leases分数须相同且严格晚于服务端当前时刻，过期旧token拒绝并交给恢复状态机。串行Run须仍持有本任务槽，并行Run不能冒领串行槽；固定坐标类型、控制文本预算和所有可能产生的截止先在写前验证。
+
+结果沿共享普通完成状态机推进：SUCCESS为SUCCEEDED，CANCELLED为CANCELLED，RETRY未达MaxAttempts进入RETRY_WAIT，否则为DEAD，FAIL_PERMANENT或TIMEOUT为FAILED。完成移除原租约、等待和可见坐标并清空owner及lease；成功清除errorType，其他结局保留原归因。重试写下一可见时刻；终态写Completion并设置RunRetentionMillis。删除fence使新重试及协作取消以JOB_DELETED收敛，已完成的成功、失败或超时保留本attempt真实结果。
+
+固定延迟只在当前Run触发为FIXED_DELAY、当前定义仍ENABLED及FIXED_DELAY、两端definitionRevision相等时重排；旧修订不能覆盖新定义的调度时刻。确实释放当前串行槽后，最多处理100个其他队首：删除fence内成员终态取消，首个有效BLOCKED成员转QUEUED并进入统一visible索引，后续由promoter复验暂停和派发。未处理余量登记reaping，本入口不启动该收敛循环。队首动态键、同任务/来源、状态、Worker、修订与有限数值在本Run写入前预检；BLOCKED不能同时持有活动owner或租约。
+
+`RunFinishResult.Description()`交付Code、State、RedisNow和WakeDelayMillis。OK必须是完整四字段回执，只接受普通完成可能的五种状态和共同精确正时刻；终态唤醒为-1或0，RETRY_WAIT唤醒为0或本请求冻结重试延迟。-1表示本回执没有唤醒，0表示立即检查visible，正值表示重试延迟；宿主显式接入唤醒机制，不由本入口隐式通知。默认格式化、结构日志和JSON不展开完成事实。
+
+固定拒绝包括STATE_MISMATCH、STALE_OWNER、LEASE_EXPIRED、IDENTITY_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH、LIMIT及FENCING_REGRESSION，以完整回执及ErrRunFinishRejected交付。Java/Rust原普通完成可接受已过期但尚未恢复的RUNNING owner/token；本入口要求仍有效租约，保护门禁及严格回复接受域更窄，不能将正常共享状态推进扩大为所有异常输入裁决相同。
+
+命令、解码或回复结构异常返回ErrRunFinishUnknown，不自动重发。Lua运行时错误不回滚：可能已移除租约/串行槽而Run仍RUNNING，也可能已写终态却尚无Completion或保留期。再次调用的STATE_MISMATCH不是解除原Unknown的证据，不会自动补写部分发布。宿主须保留原attempt和持久对账责任，源额度直到真实命令、完整解释及日志结束才归还；取消不把已完整收到的ACK改成未知。
+
+本入口不执行或证明Handler及其子任务、defer、业务日志已经退出，不授予本地安全窗口，不提供自动续租、恢复、业务幂等或未知完成监督。完成结果应在宿主已确认实际业务退出后提交，持久OK不能倒推这一事实。事件使用固定有限来源记录容量、拒绝、Unknown及回执恢复，不输出Run、执行器、token、摘要或原始错误正文。
 
 ## Fanout根记录只读投影
 
@@ -1434,5 +1452,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取、续租及完成请求、并行及串行Run持久领取、普通Run单次持久续租和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行监督、自动续租监督、Handler完成提交和跨节点接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取、续租及完成请求、并行及串行Run持久领取、普通Run单次持久续租与完成和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行及真实退出监督、自动续租监督、未知完成收敛和跨节点接管尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

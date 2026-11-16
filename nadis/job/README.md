@@ -10,6 +10,7 @@ RuntimeProfile.NewRunFinishRequest冻结普通Run的结果、摘要与重试预�
 RuntimeProfile.NewRunRecoverRequest冻结普通Run过期恢复的共同材料，不依赖旧owner或token；RecoverRun按服务端到期证据撤销旧owner并推进持久状态，构造请求本身不裁决过期或恢复执行权。
 RuntimeProfile.NewRunDeferRequest冻结原普通Worker消息的延后材料，DeferRun在同槽内恢复QUEUED可见性并确认消息，删除fence内的Run直接终态化。
 RuntimeProfile.PromoteVisible显式提升一个原分片内到期普通Run，复验任务分片与Worker摘要后重建派发入口，暂停延后及删除fence在提交时重新裁决。
+Layout.ScanLeasesDue及ScanWaitingDue只读交付原分片内有界到期Run坐标和同次Redis时刻，供宿主安排后续租约恢复或创建等待收敛。
 RuntimeProfile.NewRunAttempt提供显式普通attempt本地租约门禁：从调用前单调时刻扣除安全余量，只在旧窗口仍有效时采用续租；取消、失权和过期不能被迟到成功重新开放。
 RunAttempt.LoadExecution在原owner窗口内原子复验完整执行合同并冻结有界载荷，Execution继续共享原checkpoint及取消门禁，不执行Handler。
 NewOutcome冻结Handler的明确结果及有界摘要，NewRunFinishRequestFromOutcome按原任务声明及配置形成普通完成请求；结果构造不代表业务已经退出或终态提交成功。
@@ -978,6 +979,20 @@ jobName、runId及schedulerQualifier必须存在并满足规范身份及原来�
 `StopAdmission()`先关闭消费与内部执行器新准入，再记录事件。已经受理的业务继续保留续租、defer及资源退出责任；已接管但未开始业务的消息执行延后。`Wait(ctx)`要求存活且最多30秒的预算，等待真实读取、业务、续租、延后和最终日志结束，超时不减少Active；真实排干后仍有未收口持久事实时返回ErrHandlerUnsettled。节点注销、来源关闭及持久核对由宿主继续承担。
 
 一个消费责任应复用同一DispatchConsumer，多个独立实例不共享本地Run去重表。完整命令元数据与拓扑启动检查由宿主通过ProbeCapabilities显式完成，单条消费按实际脚本及精确回执裁决。该入口不自动轮询所有Worker、不提升visible、不调度过期恢复、不发送完成唤醒，也不消费Fanout投递。
+
+## 租约与创建等待的到期索引
+
+`layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。
+
+读取先通过有界只读Lua核对既有基础布局marker；缺席返回ErrLayoutUnconfirmed，类型、指纹或长度不符返回ErrLayoutMismatch，不补建或替换marker。marker核对与索引读取是分别执行的操作，不构成跨槽事务。索引读取按同次Redis TIME选择score不晚于当前时刻的候选，并返回当前最小score；命名空间暂停不遮蔽已经到期的恢复坐标。
+
+候选身份须为32位小写hex，score和服务端时刻须处于共同精确整数范围。结果按score及同分RunID字节序严格有序，重复、数量超额、残缺、未来候选或与最小score矛盾的回复整体拒绝。缺席索引是正常空快照，非ZSET、损坏成员及非法分数返回ErrRunDueScanRecord。读取不移除已到期成员，不清理孤儿Run，也不读取业务载荷或任意Run HASH。
+
+`RunDueSnapshot.Description()`显式交付Qualifier、Namespace、Shard、Index、RedisNow、HasNext、NextDueAt及Entries的独立副本；每个Entry包含RunID和DueAt。Index区分RunDueLeases及RunDueWaiting。HasNext区分确实没有剩余坐标与合法零分数，NextDueAt是当前索引最小分数，可能仍为到期成员。重复调用会再次观察尚未迁移的同一项，不提供消费游标。默认格式化、结构日志及JSON保持不透明。
+
+快照只证明读取时刻的索引事实。宿主仍须按原分片读取Run、选择原兼容声明并调用相应状态迁移入口。普通RecoverRun必须再次复验当前HASH租约、leases、owner、fence、定义及服务端时间；快照之后已有续租不能被旧候选撤销。waiting属于创建等待路径，不能按普通Run租约恢复处理，也不证明Fanout根或分片已经失权。
+
+I/O或异常返回ErrRunDueScanRead，不交付部分快照，不自动重发。取消或等待超时不代表底层读取与日志已退出，真实责任继续占用来源容量。两种索引各使用固定有限故障及恢复事件域，不记录Run、索引key、候选时刻或原始错误正文。本入口不取得扫描领导权、不创建恢复循环、不执行Handler、不推进assignment或自动关闭借用客户端。
 
 ## 普通Run可见提升
 

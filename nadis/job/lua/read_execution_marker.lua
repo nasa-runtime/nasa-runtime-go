@@ -1,4 +1,4 @@
--- 业务作用：有界只读核对已存在的执行布局marker，读取执行材料时不能补建或替换来源合同。
+-- 业务作用：有界只读核对已存在的布局marker，读取执行材料或恢复索引时不能补建或替换来源合同。
 -- KEYS[1]为原单key marker，ARGV[1]为冻结指纹；返回OK、ABSENT、MISMATCH或LIMIT，不返回存储正文。
 local kind = redis.call('TYPE', KEYS[1]).ok
 if kind == 'none' then

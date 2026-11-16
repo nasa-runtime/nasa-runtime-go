@@ -24,6 +24,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 普通Run还可通过`RuntimeProfile.PromoteVisible`显式提升到期可见项，保持原任务分片及Worker路由，在提交时复验删除与暂停，并在连续派发超过阈值后保留长退避恢复入口。该入口有界处理一批，不启动后台扫描或消费循环，详见[可见提升](job/README.md#普通run可见提升)。
 
+`Layout.ScanLeasesDue`及`ScanWaitingDue`提供原分片租约和创建等待索引的有界只读候选。快照不移除索引或授予恢复权，后续状态迁移必须重新复验当前持久事实，详见[到期索引](job/README.md#租约与创建等待的到期索引)。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

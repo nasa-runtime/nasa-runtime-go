@@ -73,6 +73,8 @@ type layoutState struct {
 	runReadBusy            nalog.EventGate
 	scheduleScan           [5]nalog.EventGate
 	scheduleScanBusy       nalog.EventGate
+	runDueScan             [2][4]nalog.EventGate
+	runDueScanBusy         [2]nalog.EventGate
 	fanoutRootRead         [5]nalog.EventGate
 	fanoutRootReadBusy     nalog.EventGate
 	fanoutShardRead        [6]nalog.EventGate

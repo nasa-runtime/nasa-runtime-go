@@ -33,6 +33,7 @@ RuntimeProfile.NewFanoutAddShardsRequest从已确认桶创建冻结完整参数�
 RuntimeProfile.AddFanoutShards在原创建窗口内发布固定批次，以完整计划、全部分片字段及根批次证据确认新增，不自动补账或开放投递。
 RuntimeProfile.NewFanoutCommitRequest从整个冻结分片计划保留原提交坐标及创建截止，构造不确认持久分片齐全或执行Commit。
 RuntimeProfile.CommitFanout复验全部原分片与批次账本，在完成事件和watch发布后最后开放COMMITTED；普通根完成与业务投递仍须显式接线。
+RuntimeProfile.NewFanoutRootWaitingRequest只从真实提交确认冻结普通根等待转换的原六键十一参数及固定截止，构造不转换状态或释放串行槽。
 本包不启动未显式Run的节点、循环或Fanout任务；共享定义与能力探测由宿主显式管理。
 
 ## 来源登记与共同布局确认
@@ -1293,6 +1294,16 @@ payloads必须与原快照成员按位置一一对应，非空且完整等于Sha
 提交发送后传输、panic、Goexit或畸形回执整体ErrFanoutCommitUnknown，不自动重放或清账；取消不抹去迟到完整ACK。Source额度保持到真实I/O、defer、解释及最终日志退出。普通节点工作链中的Unknown先关闭共同准入并保留独立任务未决，再输出日志，已确认准备、Begin、分片与元数据注销都不能清除此账本。日志在固定root、commit及control阶段记录确认、有限拒绝、容量、抑制及恢复，不输出身份、正文、摘要、原始异常、时刻或事件ID。
 
 当前提交入口不完成普通根转换、不发送通知或投递、不执行分片业务，也不聚合或启动watchdog。桶已提交与普通根完成属于独立阶段，宿主须保留原跨槽责任，不能根据单次提交回执直接运行子任务。
+
+## Fanout普通根等待请求
+
+`profile.NewFanoutRootWaitingRequest(committed)`只接受本profile同私有Keyspace及完整RuntimeConfig的真实OK或ADOPTED提交回执，须保留原准备和完整提交意图的私有关联。公开描述、JSON副本、拒绝结果、外来来源或任一运行参数变化都不能成为依据；相同私有Keyspace及完整配置的新profile句柄可以共享原确认。
+
+请求保留原普通根身份与调度分片、Fanout桶、原attempt、ExecutorID/AttemptToken、snapshot、计划及提交摘要、CommittedAt/CompletionID和原创建截止。MaximumWaitMillis沿原配置，WaitDeadlineAt固定为原CommittedAt加MaximumWaitMillis，不从构造时刻、采用时刻或后续回填时刻重新起算；加法超出共同精确整数范围时整体拒绝，不截断。构造不读取本地或Redis当前时刻，历史回执可以形成材料，当前窗口和控制状态仍须在实际转换时复验。
+
+`request.Description()`按值交付标量及独立固定数组。Keys依次为普通run、waiting、running、visible、原job.waitq、普通completion；Arguments依次为rootRunId、fanoutId、rootAttempt、COMMITTED、空errorType、最大等待毫秒、空resultSummary、rootJobName、Run保留期、可见性延迟、原分片前缀。共同参数保持原顺序，固定WaitDeadlineAt单独保留；改写描述或公开回执wrapper不会改变原请求。默认格式化、JSON及结构日志不展开根控制令牌、提交身份、时刻或事件证据，请求不继续持有全部分片参数正文。
+
+本入口纯内存，不确认当前桶或普通根、不写入WAITING_CHILDREN、不重置waiting、不释放serial running槽、不唤醒下一项、不发布普通终态completion，也不通知、投递或执行业务。桶提交、普通根等待转换和终态回填是独立阶段；已提交桶遇根删除或取消时仍须显式保护桶的新执行权，冻结请求不能替代取消协调。
 
 ## Fanout根记录只读投影
 

@@ -62,6 +62,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.CommitFanout`在原创建窗口内核对全部实际分片和批次证据，先发布完成事件及watch、最后开放COMMITTED；采用须复验原事件及完整初态，详见[整批持久提交](job/README.md#fanout整批持久提交)。普通根完成与业务投递仍须显式接线。
 
+`RuntimeProfile.NewFanoutRootWaitingRequest`从真实提交确认冻结普通根等待材料，最大等待固定以原提交时刻起算，构造不转换根或释放串行槽，详见[普通根等待请求](job/README.md#fanout普通根等待请求)。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

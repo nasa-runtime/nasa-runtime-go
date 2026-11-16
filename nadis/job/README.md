@@ -8,6 +8,7 @@ RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun�
 RuntimeProfile.NewRunRenewRequest冻结普通Run单次续租数据，RenewRun提供仍有效普通租约的单次持久续期。
 RuntimeProfile.NewRunFinishRequest冻结普通Run的结果、摘要与重试预算，FinishRun在仍有效的普通attempt内提交一次持久完成；构造请求本身不提交。
 RuntimeProfile.NewRunRecoverRequest冻结普通Run过期恢复的共同材料，不依赖旧owner或token；RecoverRun按服务端到期证据撤销旧owner并推进持久状态，构造请求本身不裁决过期或恢复执行权。
+RuntimeProfile.NewRunDeferRequest冻结原普通Worker消息的延后材料，DeferRun在同槽内恢复QUEUED可见性并确认消息，删除fence内的Run直接终态化。
 RuntimeProfile.NewRunAttempt提供显式普通attempt本地租约门禁：从调用前单调时刻扣除安全余量，只在旧窗口仍有效时采用续租；取消、失权和过期不能被迟到成功重新开放。
 RunAttempt.LoadExecution在原owner窗口内原子复验完整执行合同并冻结有界载荷，Execution继续共享原checkpoint及取消门禁，不执行Handler。
 NewOutcome冻结Handler的明确结果及有界摘要，NewRunFinishRequestFromOutcome按原任务声明及配置形成普通完成请求；结果构造不代表业务已经退出或终态提交成功。
@@ -15,7 +16,7 @@ NewHandlerCatalog整批冻结普通任务、原登记声明与本地函数引用
 HandlerCatalog.NewHandlerExecutor提供有界普通Handler同步调用：领取前取得总容量、Worker容量及物理Run唯一责任，初始节点与租约窗口内监督取消、真实退出及一次持久完成。
 HandlerCatalog.NewRenewingHandlerExecutor显式启用普通Handler自动续租，独立监督旧窗口与节点确认，业务返回后等待在途续租真实退出再完成。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
-本包不启动调度器、执行器、后台心跳续期或Fanout任务。
+本包不自动装配调度器、Dispatch消费循环、节点心跳或Fanout任务。
 
 ## 来源登记与共同布局确认
 
@@ -850,6 +851,24 @@ Run须仍为RUNNING，稳定身份、Worker、Run和定义两端来源、冻结�
 
 恢复只撤销持久执行权，不停止或证明旧Handler、子任务、defer及日志已经退出，不建立本地租约安全窗口，也不提供业务幂等或自动监督。事件通过固定有限来源记录拒绝、Unknown和恢复，不输出Run、执行器、token、摘要或原始错误正文；NOT_DUE为正常未到期观察，STALE为索引检查事实。
 
+## 普通Run持久延后
+
+`profile.NewRunDeferRequest(declaration, runID, messageID)`冻结原普通声明对应的任务、Worker Stream、Run及消息。声明须来自原私有Keyspace及完整运行配置；同名描述不能替换来源，Fanout声明拒绝。runID使用32字符小写hex，messageID使用两个规范无符号64位整数且不能为0-0。构造无Redis调用，不证明Run或PEL存在。
+
+Description交付独立值副本：Keys依次为Run HASH、visible ZSET、原Worker Dispatch Stream、定义HASH及completion Stream；Arguments依次为runID、messageID、MinScanIntervalMillis、DispatchGroup及RunRetentionMillis。请求与结果默认格式化、结构日志和JSON均保持不透明。
+
+`profile.DeferRun(ctx, request)`先确认共同布局与运行参数，再借用来源额度执行一次同槽Lua。ctx须存活且剩余期限最多30秒；真实命令、解释、defer和最终日志退出前持续保留额度，取消不表示ACK或可见性没有写入。操作不执行Handler、取得owner、投递唤醒或启动消费循环。
+
+所有固定坐标先核对类型，控制字段有独立字节预算。存在的Run必须保持原runId、任务、Worker、来源及受支持协议，且属于普通状态；Fanout创建和聚合记录拒绝。Run缺席或已经不处QUEUED时返回STALE，只ACK当前PEL，保留Stream正文及原Run、租约、可见索引，迟到消息不能把已运行或终态Run写回队列。明确声明另一来源的定义同样拒绝ACK。
+
+QUEUED继续核对当前定义身份、来源、规范修订及删除fence，当前修订不得早于Run。首次领取前缺席attemptToken表示零；已有attempt/token须规范，带owner或租约的矛盾QUEUED记录拒绝。当前定义的Worker、schema或合同可以更新，延后保持旧Run原合同及原消息Stream，不把新定义参数覆盖到旧Run。定义删除或Run修订落入deletedRevision时，提交CANCELLED/JOB_DELETED、完成通知和保留期，移除可见项并ACK/删除当前消息，重建定义不能绕过删除fence。
+
+其它QUEUED按同一次服务端TIME设置nextVisibleAt与visible，随后ACK/删除当前消息；延迟固定为MinScanIntervalMillis。服务端时刻、延后时刻与保留截止都须处于共同精确整数范围。完成Stream沿共同延后合同使用近似MAXLEN 100000；普通延后保留现有Run TTL，删除终态设置RunRetentionMillis。
+
+RunDeferResult.Description交付Code及WakeDelayMillis。DEFERRED恰有两个字段且延迟等于原冻结值；JOB_DELETED恰为两个字段且唤醒值为-1；STALE仅一个字段且本地描述的唤醒值为零，均为已知正常事实。IDENTITY_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH和LIMIT带回执及ErrRunDeferRejected。未知类别、额外或缺失字段、错误类型和非规范或不一致延迟整体返回ErrRunDeferUnknown，不交付部分成功材料。
+
+Lua运行时错误不会回滚先前写入，Unknown可能已经更新HASH、可见性、完成通知或PEL。入口不自动重发；宿主应保留原消息及持久责任并显式核对，不能把未知当成未执行。所有固定类型与字段检查先于首次写入；损坏记录即使在某个分支不会触及其全部坐标，也会被保守拒绝。本入口仅定位原声明的Worker Stream，实际Dispatch读取、接管、消息校验与后续重新派发仍须显式接线。
+
 ## 普通Handler冻结绑定
 
 `profile.NewHandlerCatalog(bindings)`接受1至MaxExecutorDeclarations项HandlerBinding，每项包含原ExecutorDeclaration及非nil Handler函数。声明须属于本profile原私有Keyspace及完整运行参数，执行器身份相同；普通计划不接受FANOUT_ONLY角色。任务名或Worker重复整体拒绝，不按输入顺序覆盖。验证通过前不调用Handler、不访问Redis，也不创建执行协程。
@@ -1484,6 +1503,7 @@ WireCodec仅标识共享载荷编码，不在此注册类型、序列化正文�
 | FanoutRootState | ParseFanoutRootState | CREATING、COMMITTED、WAITING_CHILDREN、CANCELLING、SUCCEEDED、PARTIAL_FAILED、FAILED、CANCELLED |
 | DefinitionState | ParseDefinitionState | DISABLED、ENABLED、PAUSED、CONFLICT、DELETED |
 | ResultCode | ParseResultCode | SUCCESS、RETRY、FAIL_PERMANENT、CANCELLED、TIMEOUT |
+| RunDeferCode | ParseRunDeferCode | DEFERRED、STALE、JOB_DELETED、IDENTITY_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH、LIMIT |
 
 解析要求精确名称，不去空白、改大小写或把未知值转为默认状态。
 每个类型的WireName返回共享线名；零值和未声明的整数返回ErrWireValue。

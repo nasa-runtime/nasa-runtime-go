@@ -48,6 +48,16 @@ type visiblePromotionCandidate struct {
 // - shard：原私有Keyspace内的分片，不跨来源或临时重分片。
 // 返回：完整提升数量、跳过数量、下一可见时刻及同次提交Redis时间；计划失败不发布，提交失败可能已部分写入且返回Unknown，不重发、不执行Handler或启动扫描循环。
 func (p *RuntimeProfile) PromoteVisible(ctx context.Context, shard uint32) (result *VisiblePromotionResult, err error) {
+	return p.promoteObservedVisible(ctx, shard, nil)
+}
+
+// promoteObservedVisible 业务作用：同步执行原可见提升，在最终日志之前通知受管owner已知或未知结局，使发布保护不依赖输出进度。
+// 参数说明：
+// - ctx：原单次总预算，来源责任覆盖计划、提交、解释与日志。
+// - shard：原私有调度分片，不替换Worker路由或提交材料。
+// - observe：可选内部同步观察，只发布短控制状态，不执行I/O或输出日志。
+// 返回：与公开提升入口相同的完整回执或固定失败；Unknown不重发，观察不释放来源额度或授予执行权。
+func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint32, observe func(*VisiblePromotionResult, error)) (result *VisiblePromotionResult, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
 	}
@@ -86,6 +96,9 @@ func (p *RuntimeProfile) PromoteVisible(ctx context.Context, shard uint32) (resu
 				err = ErrVisiblePromotionUnknown
 			}
 			result = nil
+		}
+		if observe != nil {
+			observe(result, err)
 		}
 		s.observeVisiblePromotion(result, err)
 	}()

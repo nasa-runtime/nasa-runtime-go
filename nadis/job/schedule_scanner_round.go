@@ -21,6 +21,11 @@ func (s *scheduleScannerState) scanScheduleRounds(ctx context.Context, shard uin
 			return err
 		}
 		view := snapshot.description
+		progress.hint = scheduleScanHint{
+			now:     view.RedisNow,
+			next:    view.NextFireAt,
+			hasNext: view.HasNext,
+		}
 		progress.view.Rounds++
 		progress.view.Candidates += len(view.Entries)
 		// 暂停只改变本轮准入观察，不推进持久score或生成必然被拒绝的触发请求。

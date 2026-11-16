@@ -62,6 +62,13 @@ type ScheduleScanDescription struct {
 type ScheduleScanResult struct {
 	description ScheduleScanDescription
 	valid       bool
+	hint        scheduleScanHint
+}
+
+type scheduleScanHint struct {
+	now     int64
+	next    int64
+	hasNext bool
 }
 
 type scheduleScannerState struct {
@@ -80,6 +87,7 @@ type scheduleScanProgress struct {
 	view               ScheduleScanDescription
 	counts             [len(dueFireNames)]int
 	publicationPending bool
+	hint               scheduleScanHint
 }
 
 // NewScheduleScanner 业务作用：冻结有限本地定义及完整运行参数，为显式调度轮次建立独立准入与真实退出责任。
@@ -315,6 +323,7 @@ func (p *scheduleScanProgress) result() *ScheduleScanResult {
 	return &ScheduleScanResult{
 		description: view,
 		valid:       true,
+		hint:        p.hint,
 	}
 }
 

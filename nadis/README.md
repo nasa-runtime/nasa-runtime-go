@@ -20,7 +20,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 | ID | `WorkerIDNamespace.AllocateManaged` | 永久消耗 workerId，受管生成器限制批量和逻辑超前 |
 | 搜索 | `search.Bind[T]` | 需要 Redis Search，JSON 能力另需对应模块 |
 | 分区流 | `partition.PollCoordinator` | 持有任期、PEL 恢复、业务执行与 ACK 责任分别建模 |
-| RedisJob来源与协议 | `job.NewSources`、`job.Layout`、`job.RuntimeProfile`、`job.NewExecutorIdentity`、`job.ExecutorRegistry`、`job.NewPayload` | 冻结来源、布局与运行参数确认、只读全主节点命令元数据、显式执行器身份与有界登记/单Worker能力退役/心跳/保守单调存活预算/撤权/注销、有界两阶段注册表回收与Fanout兼容能力快照、冻结普通Handler绑定、有界同步Handler调用与初始租约监督及显式自动续租、普通Dispatch单条非阻塞消费与PEL优先接管/有界元数据/真实排干、有界业务结果与普通Run冻结领取/续租/完成/过期恢复/延后请求、并行及串行持久领取与普通Run单次持久续租/完成/过期恢复/受控延后与显式attempt本地单调租约门禁与原子冻结执行上下文、Fanout根控制及分片执行材料原子投影、定义登记与定义/Run原子快照、幂等手工Run创建、有界到期扫描、本地误触发计划与单项及批量CAS触发、期望版本管理、逐分片准入、冻结IANA数字Cron及严格载荷；节点心跳及完整消费循环仍由宿主接线，见[协议边界](job/README.md) |
+| RedisJob普通任务与协议 | `job.NewSources`、`job.Layout`、`job.RuntimeProfile`、`job.NewExecutorIdentity`、`job.ExecutorRegistry`、`job.MaintenanceLoop`、`job.DispatchLoop`、`job.NewPayload` | 冻结来源、布局与运行参数确认、只读全主节点命令元数据、显式执行器身份与有界登记/单Worker能力退役/心跳/保守单调存活预算/撤权/注销、有界两阶段注册表回收与Fanout兼容能力快照、冻结普通Handler绑定、有界同步Handler调用与初始租约监督及显式自动续租、普通Dispatch单条非阻塞消费与PEL优先接管/有界元数据/真实排干、有界业务结果与普通Run冻结领取/续租/完成/过期恢复/延后请求、并行及串行持久领取与普通Run单次持久续租/完成/过期恢复/受控延后与显式attempt本地单调租约门禁与原子冻结执行上下文、Fanout根控制及分片执行材料原子投影、定义登记与定义/Run原子快照、幂等手工Run创建、有界到期扫描、本地误触发计划与单项及批量CAS触发、期望版本管理、逐分片准入、冻结IANA数字Cron及严格载荷；节点登记、心跳、维护与消费需宿主显式装配，见[协议边界](job/README.md) |
 
 普通Run还可通过`RuntimeProfile.PromoteVisible`显式提升到期可见项，保持原任务分片及Worker路由，在提交时复验删除与暂停，并在连续派发超过阈值后保留长退避恢复入口。该入口有界处理一批，不启动后台扫描或消费循环，详见[可见提升](job/README.md#普通run可见提升)。
 
@@ -42,6 +42,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewRunRecoveryScanner`将普通到期租约候选与原Run恢复连接为有界轮次，提交时重新核对当前租约、合同和fencing，未知保护先于日志且保留前序确认计数，详见[普通到期租约恢复扫描](job/README.md#普通到期租约恢复扫描)。
 
+`RuntimeProfile.NewMaintenanceLoop`持续连接普通分片的调度、visible提升和租约恢复，固定单周期及共享总预算，未知停止且保留前序完整计数，详见[普通持久维护循环](job/README.md#普通持久维护循环)。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。
@@ -56,4 +58,4 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 ## 能力边界
 
-分区消费通过同一个 `SourceBudget` 共享记录、正文估算与确认预留，实际工作退出才归还；超量响应保护并保留 PEL。它不覆盖驱动输入、发布/管理调用或其它 Redis 组件，也不是 RSS 硬限。RedisJob子包目前提供冻结来源、共同基础布局确认、含冻结IANA数字Cron的不可变定义与索引键布局、期望版本管理和逐分片准入，尚无RedisJob运行时或普通 Stream/Proxy 应用目录。组件名称一致不代表任意 Redis 布局都可互换；跨语言部署固定 profile、键、字段、槽与编码。
+分区消费通过同一个 `SourceBudget` 共享记录、正文估算与确认预留，实际工作退出才归还；超量响应保护并保留 PEL。它不覆盖驱动输入、发布/管理调用或其它 Redis 组件，也不是 RSS 硬限。RedisJob子包提供显式普通任务心跳、持久维护及消费循环，完整节点启动与关闭装配仍由宿主承担，尚无普通 Stream/Proxy 应用目录。组件名称一致不代表任意 Redis 布局都可互换；跨语言部署固定 profile、键、字段、槽与编码。

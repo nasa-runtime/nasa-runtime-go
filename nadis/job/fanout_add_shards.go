@@ -143,10 +143,6 @@ func (p *RuntimeProfile) AddFanoutShards(ctx context.Context, batch *FanoutAddSh
 func (s *runtimeProfileState) fanoutAddShardsPlan(batch *fanoutAddShardsBatchState, rootDigest string) ([]string, []any) {
 	v := batch.description
 	begin := s.fanoutBeginArguments(batch.begun, rootDigest)
-	parts := []string{"fanout_shard_batch", v.PlanDigest, strconv.FormatInt(int64(v.Offset), 10), strconv.FormatInt(int64(v.Count), 10)}
-	parts = append(parts, v.Keys...)
-	parts = append(parts, v.Arguments...)
-	digest := framedJobDigest(parts...)
 	args := make([]any, 0, len(v.Arguments)+30)
 	for _, value := range v.Arguments {
 		args = append(args, value)
@@ -154,7 +150,7 @@ func (s *runtimeProfileState) fanoutAddShardsPlan(batch *fanoutAddShardsBatchSta
 	batchSize := int64(batch.config.FanoutDeliveryBatchSize)
 	args = append(args,
 		v.PlanDigest,
-		hex.EncodeToString(digest[:]),
+		fanoutAddShardsBatchDigest(batch),
 		begin[17],
 		rootDigest,
 		strconv.FormatInt(v.PreparedDeadlineAt, 10),
@@ -173,6 +169,19 @@ func (s *runtimeProfileState) fanoutAddShardsPlan(batch *fanoutAddShardsBatchSta
 	keys := append([]string{}, v.Keys...)
 	keys = append(keys, batch.begun.description.Keys[1])
 	return keys, args
+}
+
+// fanoutAddShardsBatchDigest 业务作用：让分片写入与整批提交使用同一原批次证据，避免只核对数量或改换分批边界。
+// 参数说明：
+// - batch：原不可变完整计划内的固定批次。
+// 返回：绑定完整计划、位置、全部键与共同参数的规范SHA256文本，不访问持久状态。
+func fanoutAddShardsBatchDigest(batch *fanoutAddShardsBatchState) string {
+	v := batch.description
+	parts := []string{"fanout_shard_batch", v.PlanDigest, strconv.FormatInt(int64(v.Offset), 10), strconv.FormatInt(int64(v.Count), 10)}
+	parts = append(parts, v.Keys...)
+	parts = append(parts, v.Arguments...)
+	digest := framedJobDigest(parts...)
+	return hex.EncodeToString(digest[:])
 }
 
 // parseFanoutAddShardsReply 业务作用：整体核对当前批次新增与根计数，不能用部分回执或重复采用虚构新增。

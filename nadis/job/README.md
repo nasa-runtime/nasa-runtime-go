@@ -32,6 +32,7 @@ RuntimeProfile.BeginFanout先只读复验普通根创建等待，再沿原截止
 RuntimeProfile.NewFanoutAddShardsRequest从已确认桶创建冻结完整参数及有序批次，先校验数量、合同和原始字节预算，构造不写入分片。
 RuntimeProfile.AddFanoutShards在原创建窗口内发布固定批次，以完整计划、全部分片字段及根批次证据确认新增，不自动补账或开放投递。
 RuntimeProfile.NewFanoutCommitRequest从整个冻结分片计划保留原提交坐标及创建截止，构造不确认持久分片齐全或执行Commit。
+RuntimeProfile.CommitFanout复验全部原分片与批次账本，在完成事件和watch发布后最后开放COMMITTED；普通根完成与业务投递仍须显式接线。
 本包不启动未显式Run的节点、循环或Fanout任务；共享定义与能力探测由宿主显式管理。
 
 ## 来源登记与共同布局确认
@@ -1276,6 +1277,22 @@ payloads必须与原快照成员按位置一一对应，非空且完整等于Sha
 `request.Description()`显式交付Qualifier、Namespace、Bucket、FanoutID、RootRunID、SnapshotID、ShardTotal、BatchSize、BatchCount、PayloadBytes、PreparedDeadlineAt及PlanDigest，并保留原三键一参数：Keys依次为root、roots/watch、completion，Arguments只有原FanoutID。标量与固定数组按值复制，改写描述不影响原请求；请求共享原不可变完整计划，不重复编码正文，公开wrapper或原payload的后续改写不能替换已保存材料。默认格式化、JSON及结构日志不展开身份、摘要或分片正文。
 
 构造纯内存，不访问Redis、不读取分片或补计数、不发布COMMITTED、watch或completion事件，不延长原创建截止。它允许尚未发布的完整计划形成提交材料，因此构造成功、PlanDigest一致或旧Begin已确认都不能证明当前窗口、所有分片或批次证据有效。持久提交须另行核对原意图、全部实际分片与批次账本；普通根完成、通知、投递、执行及聚合仍须显式接线。
+
+## Fanout整批持久提交
+
+`profile.CommitFanout(ctx, request)`只接受本profile同私有Keyspace及完整RuntimeConfig的整个FanoutCommitRequest。ctx须存活且剩余期限最多30秒。请求在借用I/O前冻结原来源及全计划；先只读复验普通根仍处于原FANOUT_CREATING等待，完整准备意图、合同、owner/token、fence、删除取消、串行槽及原waiting截止均须成立，普通lease索引已经撤除。证明与提交共用原预算，单调起点扣除I/O、RTT和drift余量；桶脚本再次检查TIME与原创建截止，不因分片齐全、旧ACK或显式重复调用重置窗口。
+
+同槽提交以原root、roots/watch和completion为前三键，随后加入全部原序分片。除完整Begin及普通根准备意图外，根必须匹配完整计划摘要、原分批边界和原始字节预算；createdShardCount等于总数且每批完成证据逐值匹配。全部分片须存在，完整十五字段、稳定seq和目标、snapshot/source/protocol、计划及批次摘要逐项核对，严格保持原26字段的AWAITING_RECEIPT初态及初始执行计数，额外执行或取消控制字段拒绝。根、watch、既有completion及所有分片的有限TTL须覆盖原剩余创建窗口，不自动续期。最多1024成员的完整扫描比单批写入工作量更大，客户端I/O期限和ctx须覆盖整个调用；期限不足仍按实际命令结局保留未决。
+
+确定的合同、计数、类型、字段、时刻及保留期限拒绝先于首写。首次提交先在根保存commitIntentDigest及commitPreparedAt，再追加一条FANOUT_COMMITTED事件并更新watch，最后以一条根HSET发布COMMITTED、committedAt、nextWatchAt及commitEventId。事件沿原fanoutId/rootRunId追加提交及完整计划摘要。Lua意外失败不回滚：根可保留CREATING及提交意图，可能已有孤立事件或watch变化；显式重复调用也拒绝补齐或重发。消费者必须重新核对根提交状态、同一提交意图及事件身份，孤立事件不能成为普通根完成、投递或业务执行许可。
+
+采用只接受仍在原创建窗口且所有分片保持初态的COMMITTED。除重新核对完整计划及全部实际分片外，commitIntentDigest、原提交时刻、watch及nextWatchAt须一致；commitEventId必须是完整规范Stream ID，按原ID读取的一条事件须保留全部原绑定字段。缺失或替换事件、仅有COMMITTED、损坏账本、已推进投递或执行的数据均拒绝，不补事件、不恢复索引、不重置进度；已进入WAITING_CHILDREN等后续状态也不在本采用范围内。
+
+`result.Description()`交付Code、RedisNow、CommittedAt、CompletionID及可选RootRefusalCode。OK和ADOPTED都要求完整四字段回执，首次提交两个时刻相等，采用保留原时刻及事件ID。确定拒绝为ROOT_REJECTED、STATE_MISMATCH、CONFLICT、IDENTITY_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH、DEADLINE_EXPIRED、INTENT_MISMATCH、PLAN_MISMATCH、INCOMPLETE、LIMIT或RETENTION_LIMIT，返回ErrFanoutCommitRejected且不交付成功时刻或事件；根拒绝单独保留封闭原因。根证明不可用为ErrFanoutCommitVerification且不发送桶命令，已经移交的普通根等待责任仍须保留。成功回执关联原私有准备意图及提交材料，不从公开描述重建确认，也不继续持有全部分片参数正文。
+
+提交发送后传输、panic、Goexit或畸形回执整体ErrFanoutCommitUnknown，不自动重放或清账；取消不抹去迟到完整ACK。Source额度保持到真实I/O、defer、解释及最终日志退出。普通节点工作链中的Unknown先关闭共同准入并保留独立任务未决，再输出日志，已确认准备、Begin、分片与元数据注销都不能清除此账本。日志在固定root、commit及control阶段记录确认、有限拒绝、容量、抑制及恢复，不输出身份、正文、摘要、原始异常、时刻或事件ID。
+
+当前提交入口不完成普通根转换、不发送通知或投递、不执行分片业务，也不聚合或启动watchdog。桶已提交与普通根完成属于独立阶段，宿主须保留原跨槽责任，不能根据单次提交回执直接运行子任务。
 
 ## Fanout根记录只读投影
 

@@ -13,6 +13,7 @@ RunAttempt.LoadExecution在原owner窗口内原子复验完整执行合同并冻
 NewOutcome冻结Handler的明确结果及有界摘要，NewRunFinishRequestFromOutcome按原任务声明及配置形成普通完成请求；结果构造不代表业务已经退出或终态提交成功。
 NewHandlerCatalog整批冻结普通任务、原登记声明与本地函数引用，精确解析及同计划Registry交付不调用Handler或启动运行循环。
 HandlerCatalog.NewHandlerExecutor提供有界普通Handler同步调用：领取前取得总容量、Worker容量及物理Run唯一责任，初始节点与租约窗口内监督取消、真实退出及一次持久完成。
+HandlerCatalog.NewRenewingHandlerExecutor显式启用普通Handler自动续租，独立监督旧窗口与节点确认，业务返回后等待在途续租真实退出再完成。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -871,7 +872,15 @@ Run须仍为RUNNING，稳定身份、Worker、Run和定义两端来源、冻结�
 
 Execute同步执行领取、LoadExecution、原Handler、defer和一次FinishRun。总容量、Worker容量及`(shard, RunID)`唯一责任在领取前一起取得；本执行域内不同任务名也不能绕过同一物理Run去重。多个独立执行域之间不共享该表，宿主须为同一消费责任复用一个实例。容量不足返回ErrHandlerCapacity，重复物理Run返回ErrHandlerDuplicate，不发起领取，也不隐式延后、重放或ACK消息。
 
-当前调用使用首次节点存活窗口和首次attempt租约，不自动续租或启动心跳。业务context取宿主取消、冻结节点截止、初始租约截止及`min(定义timeout, MaxRunDuration)`的最早边界；后来的心跳不会延长本次调用窗口。ctx允许没有deadline，每次Redis调用另受30秒及原权威截止限制。节点撤权在checkpoint及完成前继续复验，不轮询远端取消或节点变化。长业务应等待具备续租监督的运行入口，不能把本入口当作无限执行期限。
+`NewHandlerExecutor()`调用使用首次节点存活窗口和首次attempt租约，不自动续租或启动心跳。业务context取宿主取消、冻结节点截止、初始租约截止及`min(定义timeout, MaxRunDuration)`的最早边界；后来的心跳不会延长本次调用窗口。ctx允许没有deadline，每次Redis调用另受30秒及原权威截止限制。节点撤权在checkpoint及完成前继续复验，不轮询远端取消或节点变化。
+
+长业务可显式使用`catalog.NewRenewingHandlerExecutor()`，其Execute、容量、物理Run唯一责任、StopAdmission及Wait合同相同，Status.AutomaticRenewal为真。该模式按LeaseRenewMillis串行调用原RunAttempt.Renew，完整命令及最终日志返回后才安排下一次；不补发积压刻度、不重试未知命令、同一Run至多一个续租在途。调用前单调起点及RTT/漂移余量继续由原attempt控制，迟到ACK不能复活已过期或撤权窗口。
+
+自动模式将定义时限与业务取消保留在context上，另外用独立监督责任观察已确认的节点、attempt截止和本地控制状态。有效控制复验间隔最多`min(LeaseRenewMillis, 100ms)`，原截止本身始终限制下一次等待；RPC或日志堵塞不会阻止先关闭checkpoint及取消业务。固定一次读取的快照不延长窗口，宿主在原节点窗口内取得的新完整心跳确认才可供正在运行的业务继续使用；本入口仍不自动启动节点心跳。正在执行的心跳可沿已确认旧窗口继续，命令真实返回后仍未确认则关闭业务，旧窗口耗尽也不会等待它恢复。
+
+业务取消、定义超时或回调返回后停止发起新续租；已取得许可的命令保留独立有界预算，不因业务ctx关闭就伪装成已退出。业务checkpoint先关闭，真正的Finish必须等待在途续租的I/O、defer和日志全部结束。续租失败、结局Unknown或节点/旧窗口失权时，先关闭执行器新准入与本attempt，再输出固定事件；仍不退出的业务继续占用原容量与Run责任。
+
+完整续租回执携带持久取消时立即保持取消粘性并停止新续租，不采用该回执延长业务窗口。只有业务真实返回且原旧窗口仍有效时才允许提交CANCELLED；超过旧窗口则保留Unsettled，不能用取消回执重新授予业务权威。完成后的已保存Execution持续拒绝checkpoint。
 
 业务须协作处理ctx取消、执行checkpoint，并在回调返回前等待自己创建的子任务及资源退出。取消、超时、StopAdmission或Wait超时均不等于业务已经退出。执行器持续保留容量和唯一责任，直到回调、defer、在途Redis和全部自身日志真实返回；已经保存的Execution在回调返回后不能继续通过checkpoint。
 
@@ -879,7 +888,7 @@ Execute同步执行领取、LoadExecution、原Handler、defer和一次FinishRun
 
 领取之后载荷读取失败、节点或租约失权、完成被拒绝或结局Unknown，均不自动再次调用业务或重发完成。新准入永久关闭，原Run保留在有界待核对集合；完整已知回执仍由HandlerExecutionResult.Start/Finish交付。Status区分Active和Unsettled：Active为真实在途，Unsettled为未收口的持久责任。`Wait(ctx)`须有最多30秒的存活预算，等待全部受理调用真实退出；有待核对责任时返回ErrHandlerUnsettled，不能据此注销或关闭仍供外部核对与恢复使用的来源。宿主需使用原身份和持久记录显式收敛该责任，本执行域不重新开放入口。
 
-本入口不自动读取Dispatch、不接管PEL、不调度恢复、不投递完成唤醒，也不实现Fanout。日志只包含固定原因和来源/布局本地标识，不展开任务名、Run、token、载荷、结果摘要或错误正文。
+两种入口都不自动读取Dispatch、不接管PEL、不调度恢复、不投递完成唤醒，也不实现Fanout。日志只包含固定原因和来源/布局本地标识，不展开任务名、Run、token、载荷、结果摘要或错误正文。
 
 ## Handler业务结果
 

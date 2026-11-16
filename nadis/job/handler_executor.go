@@ -29,11 +29,12 @@ type HandlerExecutor struct {
 }
 
 type HandlerExecutorStatus struct {
-	Accepting      bool
-	Capacity       int
-	WorkerCapacity int
-	Active         int
-	Unsettled      int
+	Accepting        bool
+	Capacity         int
+	WorkerCapacity   int
+	Active           int
+	Unsettled        int
+	AutomaticRenewal bool
 }
 
 type HandlerExecutionResult struct {
@@ -51,6 +52,7 @@ type handlerRunKey struct {
 type handlerExecutorState struct {
 	mu        sync.Mutex
 	catalog   *handlerCatalogState
+	renewing  bool
 	stopped   bool
 	active    int
 	unsettled int
@@ -75,6 +77,7 @@ type handlerCall struct {
 	deadlines     []context.CancelFunc
 	watchStop     func() bool
 	watchDone     chan struct{}
+	supervision   *handlerLeaseSupervision
 }
 
 // NewHandlerExecutor 业务作用：为冻结普通绑定建立独立有界执行域，在领取之前保留总容量、Worker容量及物理Run唯一责任。
@@ -98,11 +101,23 @@ func (c *HandlerCatalog) NewHandlerExecutor() (*HandlerExecutor, error) {
 	}}, nil
 }
 
+// NewRenewingHandlerExecutor 业务作用：显式建立自动续租的普通执行域，动态观察原节点及attempt窗口并保留所有真实续租责任。
+// 参数说明: 无。
+// 返回：与初始窗口执行器相同的容量及唯一责任门禁；调用期间自动串行续租，异常或迟到证据不能重新开放旧owner。不启动节点心跳、消费循环或恢复调度，构造不访问Redis。
+func (c *HandlerCatalog) NewRenewingHandlerExecutor() (*HandlerExecutor, error) {
+	executor, err := c.NewHandlerExecutor()
+	if err != nil {
+		return nil, err
+	}
+	executor.state.renewing = true
+	return executor, nil
+}
+
 // Execute 业务作用：同步接管一次普通领取、载荷核对、业务调用和持久完成，所有真实退出之前持续保留本地责任。
 // 参数说明：
 // - ctx：业务协作取消及可选总期限；允许没有deadline，单次Redis调用另受30秒及原权威窗口约束。
 // - request：本catalog原绑定声明产生的领取请求，相同公开描述不能改绑函数。
-// 返回：已知领取、业务结果及完成事实；错误不抹去已有回执。初始节点或租约窗口不延长、不自动续租；取消或超时等待回调及defer真实返回才可能提交结果。未收口领取或未知完成关闭新准入并保留待核对身份，不自动重试。
+// 返回：已知领取、业务结果及完成事实；错误不抹去已有回执。普通构造保持初始窗口，NewRenewingHandlerExecutor仅采用原完整续租与节点确认动态窗口；取消或超时等待回调及defer真实返回才可能提交结果。未收口领取或未知完成关闭新准入并保留待核对身份，不自动重试。
 func (e *HandlerExecutor) Execute(ctx context.Context, request *RunStartRequest) (result HandlerExecutionResult, err error) {
 	if e == nil || e.state == nil {
 		return result, ErrHandlerExecutor
@@ -212,11 +227,12 @@ func (e *HandlerExecutor) Status() (HandlerExecutorStatus, error) {
 	defer s.mu.Unlock()
 	config := s.catalog.profile.description.Config
 	return HandlerExecutorStatus{
-		Accepting:      !s.stopped,
-		Capacity:       int(config.ExecutorCapacity),
-		WorkerCapacity: int(config.HandlerCapacity),
-		Active:         s.active,
-		Unsettled:      s.unsettled,
+		Accepting:        !s.stopped,
+		Capacity:         int(config.ExecutorCapacity),
+		WorkerCapacity:   int(config.HandlerCapacity),
+		Active:           s.active,
+		Unsettled:        s.unsettled,
+		AutomaticRenewal: s.renewing,
 	}, nil
 }
 

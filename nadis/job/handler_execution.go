@@ -10,6 +10,7 @@ type handlerExecutionGuard struct {
 	ctx      context.Context
 	registry *executorRegistryState
 	owner    *runAttemptState
+	renewing bool
 }
 
 // execute 业务作用：在既有本地责任内顺序推进领取、冻结载荷、同步业务和唯一持久出口。
@@ -22,6 +23,7 @@ func (c *handlerCall) execute(ctx context.Context) (result HandlerExecutionResul
 	if err != nil {
 		return result, err
 	}
+	c.owner.state.managedRenewal = c.executor.renewing
 	rpc, cancel := c.rpcContext(ctx)
 	// 先保留可能已经领取的责任；中途panic或Goexit不能把未知发送当作未执行。
 	c.claimed = true
@@ -60,10 +62,14 @@ func (c *handlerCall) execute(ctx context.Context) (result HandlerExecutionResul
 		ctx:      business,
 		registry: c.executor.catalog.registry,
 		owner:    c.owner.state,
+		renewing: c.executor.renewing,
 	}
 	managed := *execution.state
 	managed.guard = guard
 	execution = &Execution{state: &managed}
+	if c.executor.renewing {
+		c.supervision = newHandlerLeaseSupervision(c, ctx, business)
+	}
 	// 先安装截止观察再输出开始事件；输出阻塞期间仍取消业务上下文，之后必须重新过门禁。
 	c.watchDone = make(chan struct{})
 	c.watchStop = context.AfterFunc(business, func() {
@@ -89,6 +95,7 @@ func (c *handlerCall) execute(ctx context.Context) (result HandlerExecutionResul
 	cause := context.Cause(business)
 	// 回调及defer已经返回，先撤回向业务交付的执行权，再构造持久出口，迟到子任务不能继续使用checkpoint。
 	c.cancel(errHandlerReturned)
+	c.joinRenewal()
 	c.joinWatch()
 	invocationErr := err
 	if cause != nil && cause != errHandlerReturned {
@@ -134,13 +141,14 @@ func (c *handlerCall) execute(ctx context.Context) (result HandlerExecutionResul
 	return result, invocationErr
 }
 
-// rpcContext 业务作用：把单次真实Redis调用限定在原节点、初始租约及30秒共同预算内，不重置已经消耗的时间。
+// rpcContext 业务作用：把单次真实Redis调用限定在原节点、已确认租约及30秒共同预算内，不重置已经消耗的时间。
 // 参数说明：
 // - parent：本阶段协作取消来源；完成阶段只保留值而移除已结束的业务取消。
 // 返回：独立可取消上下文，最早截止已经过去时立即取消；调用方仍须等真实I/O退出。
 func (c *handlerCall) rpcContext(parent context.Context) (context.Context, context.CancelFunc) {
 	deadline := time.Now().Add(30 * time.Second)
-	for _, bound := range []time.Time{c.nodeDeadline, c.leaseDeadline} {
+	node, lease := c.currentAuthorityDeadlines()
+	for _, bound := range []time.Time{node, lease} {
 		if !bound.IsZero() && bound.Before(deadline) {
 			deadline = bound
 		}
@@ -148,17 +156,19 @@ func (c *handlerCall) rpcContext(parent context.Context) (context.Context, conte
 	return context.WithDeadline(parent, deadline)
 }
 
-// businessContext 业务作用：为同步Handler组合原业务、节点、初始租约及定义时限，截止自动取消且不假定业务已停止。
+// businessContext 业务作用：为同步Handler组合业务取消及定义时限，普通模式同时固定初始窗口，自动续租模式由独立监督者撤权。
 // 参数说明：
 // - parent：宿主原业务上下文。
 // 返回：最早截止生效的上下文；毫秒先受运行上限约束再转Duration，全部timer在真实退出时清理。
 func (c *handlerCall) businessContext(parent context.Context) context.Context {
 	ctx, cancel := context.WithCancelCause(parent)
 	c.cancel = cancel
-	for _, deadline := range []time.Time{c.nodeDeadline, c.leaseDeadline} {
-		var stop context.CancelFunc
-		ctx, stop = context.WithDeadlineCause(ctx, deadline, ErrHandlerAuthority)
-		c.deadlines = append(c.deadlines, stop)
+	if !c.executor.renewing {
+		for _, deadline := range []time.Time{c.nodeDeadline, c.leaseDeadline} {
+			var stop context.CancelFunc
+			ctx, stop = context.WithDeadlineCause(ctx, deadline, ErrHandlerAuthority)
+			c.deadlines = append(c.deadlines, stop)
+		}
 	}
 	config := c.executor.catalog.profile.description.Config
 	millis := min(c.request.declaration.definition.description.TimeoutMillis, config.MaxRunDurationMillis)
@@ -169,8 +179,15 @@ func (c *handlerCall) businessContext(parent context.Context) context.Context {
 
 // authorityError 业务作用：在业务进入和持久出口前核对原节点及attempt，不能用业务取消覆盖失权原因。
 // 参数说明: 无。
-// 返回：仍具原窗口时nil；节点失权、初始截止或owner拒绝均返回固定权威错误，不输出锁内日志。
+// 返回：仍具已确认窗口时nil；节点失权、截止或owner拒绝均返回固定权威错误，不输出锁内日志。
 func (c *handlerCall) authorityError() error {
+	if c.executor.renewing {
+		if c.supervision != nil && c.supervision.failed.Load() {
+			return ErrHandlerAuthority
+		}
+		allowCancellation := c.supervision != nil && c.supervision.cancelled.Load()
+		return c.renewingAuthorityError(allowCancellation)
+	}
 	if !time.Now().Before(c.nodeDeadline) || !c.leaseDeadline.IsZero() && !time.Now().Before(c.leaseDeadline) {
 		return ErrHandlerAuthority
 	}
@@ -202,7 +219,7 @@ func (g *handlerExecutionGuard) checkpoint() error {
 	}
 	r := g.registry
 	r.mu.Lock()
-	valid := r.checkLivenessLocked(time.Now()) == nil && !r.registrationUncertain && r.pendingHeartbeat == nil
+	valid := r.checkLivenessLocked(time.Now()) == nil && !r.registrationUncertain && (r.pendingHeartbeat == nil || g.renewing && r.active)
 	r.mu.Unlock()
 	if !valid {
 		return ErrHandlerAuthority
@@ -274,6 +291,7 @@ func (c *handlerCall) end() {
 		c.owner.state.revoked = true
 		c.owner.state.mu.Unlock()
 	}
+	c.joinRenewal()
 	c.joinWatch()
 	for _, cancel := range c.deadlines {
 		cancel()

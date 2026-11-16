@@ -40,6 +40,7 @@ type runAttemptState struct {
 	token            int64
 	events           [8]nalog.EventGate
 	execution        *executionState
+	managedRenewal   bool
 }
 
 // NewRunAttempt 业务作用：为原普通领取请求建立单次本地attempt责任，后续只采用该owner真实调用得到的持久租约证据。
@@ -169,7 +170,11 @@ func (a *RunAttempt) Renew(ctx context.Context) (result *RunRenewResult, err err
 	if inputErr != nil {
 		err = inputErr
 	} else {
-		result, err = p.RenewRun(ctx, request)
+		if s.managedRenewal {
+			result, err = p.renewRun(ctx, request, s)
+		} else {
+			result, err = p.RenewRun(ctx, request)
+		}
 	}
 	if err != nil {
 		// 续租失败没有新的持权证据；先永久关门，调用方仍保留原持久回执或Unknown责任。

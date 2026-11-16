@@ -21,6 +21,16 @@ var (
 // - request：本profile原私有来源及完整运行参数的冻结普通续租请求，不接受描述重建或Fanout角色。
 // 返回：完整持久回执；已知拒绝带回执及ErrRunRenewRejected，异常或畸形回复为nil及Unknown，可能已部分续期。不自动重发、不建立本地租约安全窗口、不启动Handler或续租监督；完整ACK不因随后取消丢失。
 func (p *RuntimeProfile) RenewRun(ctx context.Context, request *RunRenewRequest) (result *RunRenewResult, err error) {
+	return p.renewRun(ctx, request, nil)
+}
+
+// renewRun 业务作用：为原普通续租保留统一协议与真实退出边界，受管owner在终态日志前先观察已经确定的取消或失败。
+// 参数说明：
+// - ctx：原单次命令预算，不重建截止。
+// - request：原私有普通续租请求。
+// - observer：仅受管调用传入的原attempt，nil保持独立持久入口，不授予新窗口。
+// 返回：原完整回执或固定错误；只提前发布保护，成功预算仍在全部日志退出后由RunAttempt采用。
+func (p *RuntimeProfile) renewRun(ctx context.Context, request *RunRenewRequest, observer *runAttemptState) (result *RunRenewResult, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
 	}
@@ -54,6 +64,9 @@ func (p *RuntimeProfile) RenewRun(ctx context.Context, request *RunRenewRequest)
 		if !completed {
 			_ = recover()
 			result, err = nil, ErrRunRenewUnknown
+		}
+		if observer != nil {
+			observer.observeManagedRenewalReply(result, err)
 		}
 		s.observeRunRenew(result, err)
 	}()

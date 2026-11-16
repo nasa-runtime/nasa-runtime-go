@@ -26,6 +26,7 @@ HandlerCatalog.NewDispatchConsumer提供显式单条非阻塞消费：闲置PEL�
 DispatchConsumer.NewDispatchLoop提供普通冻结Worker集合的受管并发轮询，固定worker、原容量、节点窗口与真实排干共同限制消费，正常停止保留在跑业务及续租。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 RuntimeProfile.NewFanoutRootPrepareRequest冻结普通根attempt及非空原Fanout快照的基础准备材料，构造不提交intent或移交本地完成权威。
+RuntimeProfile.PrepareFanoutRoot显式持久准备普通根；RunAttempt及Execution入口连接本地完成权威移交，防止普通续租或Finish覆盖创建等待。
 本包不启动未显式Run的节点、循环或Fanout任务；共享定义与能力探测由宿主显式管理。
 
 ## 来源登记与共同布局确认
@@ -951,7 +952,7 @@ Execute同步执行领取、LoadExecution、原Handler、defer和一次FinishRun
 
 领取之后载荷读取失败、节点或租约失权、完成被拒绝或结局Unknown，均不自动再次调用业务或重发完成。新准入永久关闭，原Run保留在有界待核对集合；完整已知回执仍由HandlerExecutionResult.Start/Finish交付。Status区分Active和Unsettled：Active为真实在途，Unsettled为未收口的持久责任。`Wait(ctx)`须有最多30秒的存活预算，等待全部受理调用真实退出；有待核对责任时返回ErrHandlerUnsettled，不能据此注销或关闭仍供外部核对与恢复使用的来源。宿主需使用原身份和持久记录显式收敛该责任，本执行域不重新开放入口。
 
-两种入口都不自动读取Dispatch、不接管PEL、不调度恢复、不投递完成唤醒，也不实现Fanout。日志只包含固定原因和来源/布局本地标识，不展开任务名、Run、token、载荷、结果摘要或错误正文。
+两种入口都不自动读取Dispatch、不接管PEL、不调度恢复或投递完成唤醒。业务可显式调用Execution.PrepareFanoutRoot准备根移交；跨槽批次创建、分片投递和聚合仍须另行接线。日志只包含固定原因和来源/布局本地标识，不展开任务名、Run、token、载荷、结果摘要或错误正文。
 
 ## Handler业务结果
 
@@ -1173,7 +1174,27 @@ runID使用规范32位小写hex，rootAttempt为1至2147483647，attemptToken为
 
 `request.Description()`交付独立标量及数组：普通根来源、调度分片、任务与Worker、执行器、attempt及token、FanoutID、SnapshotID、目标Worker/contract/schema/codec、分片总数与创建超时。四键为普通根Run、leases、waiting和根定义，七个基础参数为runID、owner、attemptToken、FanoutID、SnapshotID、shardTotal、createTimeoutMillis；它们位于普通根原调度slot，尚未指向Fanout桶。输入wrapper与返回副本的修改不能改写原声明或快照，默认格式化、JSON和结构日志保持不透明。
 
-本入口仅准备内存意图，不访问Redis、不确认布局、不建立或提交Fanout批次，也不撤销普通checkpoint、续租或完成权威。历史快照不是当前目标存活或执行资格的证明，构造成功也不证明根Run存在、owner/token有效或根attempt仍持有租约。持久准备、本地完成权威移交及后续跨槽创建尚未由本入口提供，不能把材料冻结当成Fanout已经受理。
+本构造仅准备内存意图，不访问Redis、不确认布局、不建立或提交Fanout批次，也不撤销普通checkpoint、续租或完成权威。历史快照不是当前目标存活或执行资格的证明，构造成功也不证明根Run存在、owner/token有效或根attempt仍持有租约。持久准备及本地移交使用下面的显式入口，不能把材料冻结当成Fanout已经受理。
+
+## Fanout普通根持久准备与本地移交
+
+`profile.PrepareFanoutRoot(ctx, request)`先确认原布局与完整运行参数，再以来源额度执行一次普通根同槽准备。ctx须存活且剩余期限最多30秒。四键七个基础参数之外附加串行running槽、永久fences及可信普通合同；完整准备意图还绑定目标Worker、contract、schema、codec和原快照JSON字节，以fanoutIntentDigest保存在根Run中。
+
+首写前核对全部固定类型、有界控制字段、原普通合同、来源、owner/token、正int32 attempt、未回退的定义及fence、删除与取消门禁、串行排他槽、HASH和leases一致且仍有效的租约。只有RUNNING可首次准备；HASH有限TTL须严格覆盖创建预算，无自动到期的活动根继续由状态机收口。服务端TIME与新截止须处于共同精确整数范围，不延长原记录TTL。
+
+PREPARED先将普通根写为FANOUT_CREATING并保存批次、快照、数量、attempt、截止及完整意图摘要，再撤普通leases并加入原waiting；owner、token、旧lease历史和串行槽保留。ADOPTED要求完整冻结意图与持久材料完全相同、普通租约索引已撤且waiting等于原截止；不补旧记录缺少的摘要、不更换目标、不刷新创建截止。原截止已到期的ADOPTED只交付历史事实，不授予新的创建窗口。
+
+`result.Description()`交付Code、RedisNow、CreateDeadlineAt。PREPARED交付同一次服务端时刻与原预算形成的截止；ADOPTED仅交付原截止，RedisNow为零。STATE_MISMATCH、STALE_OWNER、JOB_DELETED、LEASE_EXPIRED、IDENTITY_MISMATCH、INTENT_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH、LIMIT、FENCING_REGRESSION、CANCELLED、RETENTION_LIMIT以完整单项回执及ErrFanoutRootPrepareRejected交付，不虚构时刻。异常、畸形响应及协议未知整体返回ErrFanoutRootPrepareUnknown，不交付部分回执或自动重发。
+
+Lua运行时错误不回滚，可能已经发布FANOUT_CREATING但索引尚未切换。随后重复同意图不能自动补偿部分索引；宿主仍须核对原未知责任。来源额度保留到真实I/O、解释与最终日志结束。低层profile入口只负责持久准备，宿主自行连接本地业务与完成门禁。
+
+`attempt.PrepareFanoutRoot(ctx, snapshot)`与`execution.PrepareFanoutRoot(ctx, snapshot)`沿原owner真实取得的attempt和token派生请求。准备预约先暂停新的普通续租、读取与业务checkpoint，并等待旧调用及日志真实退出，等待、发送共同消耗原单调窗口。准备期间Checkpoint和Renew返回ErrRunAttemptPreparing；预算到期不丢弃旧调用责任。非法材料、确认或确定未发送的容量拒绝不移交权威；确定拒绝仍沿原普通完成门禁收口。
+
+完整PREPARED、ADOPTED及已发送Unknown在低层日志前不可逆移交普通完成权威，此后Checkpoint、Renew及再次准备返回ErrRunAttemptTransferred，不能通过迟到ACK、复制句柄或重新提供快照复活。Status增加PreparingFanout、TransferredToFanout和FanoutOutcomeUnknown，InFlight包含准备预约、真实命令及日志；Wait覆盖已受理的准备责任。业务仍须在外部副作用中使用fencing和幂等。
+
+受管Execution还绑定原业务取消与节点窗口。已移交会撤回业务意图；此原因不被CancellationRequested误记为业务取消。回调及defer、已受理的派生准备调用、自动续租和日志全部真实退出后，HandlerExecutionResult以TransferredToFanout及FanoutPrepare交付事实，Outcome与Finish为空，业务返回RETRY或异常也不能提交普通完成覆盖根等待。已知准备表示完成权威交给持久创建流程；Unknown立即关闭新准入并保留唯一待核对身份，元数据注销不能清任务未决。回调返回后保存的Execution不能再受理控制调用。
+
+本入口尚不建立Fanout桶、执行Begin/AddShards/Commit、投递分片、聚合或协调跨槽完成。准备成功不表示分片已受理或完整Fanout已提交；宿主必须继续原创建流程并遵守原截止，不能将普通根移交当成业务成功。
 
 ## Fanout根记录只读投影
 

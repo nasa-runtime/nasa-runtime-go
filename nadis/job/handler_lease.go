@@ -64,14 +64,16 @@ func (s *handlerLeaseSupervision) run() {
 	defer func() {
 		if !completed {
 			_ = recover()
-			s.protect()
+			protected := s.protect()
 			if cancel != nil {
 				cancel()
 			}
 			if pending != nil {
 				<-pending
 			}
-			s.call.executor.observeHandlerFailure(4)
+			if protected {
+				s.call.executor.observeHandlerFailure(4)
+			}
 		}
 	}()
 	interval := time.Duration(s.call.executor.catalog.profile.description.Config.LeaseRenewMillis) * time.Millisecond
@@ -81,6 +83,11 @@ func (s *handlerLeaseSupervision) run() {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
+		transferred, _, _ := s.call.fanoutTransfer()
+		if transferred {
+			// 持久准备已经接管完成路径，停止普通续租而不把有意移交归为权威故障。
+			stopping = true
+		}
 		if pending != nil && !s.failed.Load() && !s.cancelled.Load() {
 			owner := s.call.owner.state
 			owner.mu.Lock()
@@ -93,21 +100,23 @@ func (s *handlerLeaseSupervision) run() {
 				stopping = true
 			}
 		}
-		if err := s.call.renewingAuthorityError(s.cancelled.Load()); err != nil && !s.failed.Load() {
+		if err := s.call.renewingAuthorityError(s.cancelled.Load()); err != nil && !s.failed.Load() && !transferred {
 			// 旧窗口耗尽或节点失权先永久撤权，再取消命令及记录事件；迟到续租不能复活业务。
-			s.protect()
+			protected := s.protect()
 			if cancel != nil {
 				cancel()
 			}
 			stopping = true
-			s.call.executor.observeHandlerFailure(5)
+			if protected {
+				s.call.executor.observeHandlerFailure(5)
+			}
 		}
 		if stopping && pending == nil {
 			completed = true
 			return
 		}
 		delay := time.Duration(1<<63 - 1)
-		if !s.failed.Load() {
+		if !s.failed.Load() && !transferred {
 			node, lease := s.call.currentAuthorityDeadlines()
 			// 控制状态可在RPC或其日志期间改变，有界复验不等待另一份新租约到达，更不延长原截止。
 			delay = min(time.Until(node), time.Until(lease), interval, 100*time.Millisecond)
@@ -124,14 +133,20 @@ func (s *handlerLeaseSupervision) run() {
 			pending = nil
 			cancel()
 			cancel = nil
-			if reply.err != nil {
+			if reply.err == ErrRunAttemptPreparing {
+				// 发送前遇到准备预约没有副作用，保留旧截止并等待预约完成，不把暂停视为续租失败。
+				next = time.Now().Add(interval)
+			} else if reply.err == ErrRunAttemptTransferred {
+				stopping = true
+			} else if reply.err != nil {
 				if reply.err == ErrRunAttemptCancelled && reply.result != nil && reply.result.description != nil && reply.result.description.CancellationRequested && !s.failed.Load() {
 					// 持久取消只允许在仍有效的旧窗口内收口，不采用取消回执扩大已经撤回的业务权威。
 					s.cancelled.Store(true)
 					s.call.cancel(ErrRunAttemptCancelled)
 				} else {
-					s.protect()
-					s.call.executor.observeHandlerFailure(4)
+					if s.protect() {
+						s.call.executor.observeHandlerFailure(4)
+					}
 				}
 				stopping = true
 			} else {
@@ -145,6 +160,14 @@ func (s *handlerLeaseSupervision) run() {
 			if s.business.Err() != nil || s.call.renewingAuthorityError(false) != nil {
 				continue
 			}
+			owner := s.call.owner.state
+			owner.mu.Lock()
+			preparing := owner.preparing
+			owner.mu.Unlock()
+			if preparing {
+				next = time.Now().Add(interval)
+				continue
+			}
 			rpc, stop := s.call.rpcContext(context.WithoutCancel(s.parent))
 			cancel = stop
 			result := make(chan handlerLeaseReply, 1)
@@ -156,11 +179,16 @@ func (s *handlerLeaseSupervision) run() {
 
 // protect 业务作用：在任何日志或等待之前关闭业务与新领取，保留仍在执行的回调、续租及外部事实。
 // 参数说明: 无。
-// 返回：原owner永久撤权，重复调用幂等；不提前归还容量或将未知完成解释为无副作用。
-func (s *handlerLeaseSupervision) protect() {
-	s.failed.Store(true)
+// 返回：普通权威被保护为真；已经移交时为假，迟到监督观察不能把有意移交改成普通失权。重复调用幂等，不提前归还容量或清除未知责任。
+func (s *handlerLeaseSupervision) protect() bool {
 	owner := s.call.owner.state
 	owner.mu.Lock()
+	// 完成路径的归属与撤权共用原owner锁，监督者先前读取的普通窗口不能覆盖已经发布的移交。
+	if owner.fanoutTransferred {
+		owner.mu.Unlock()
+		return false
+	}
+	s.failed.Store(true)
 	owner.revoked = true
 	owner.mu.Unlock()
 	executor := s.call.executor
@@ -169,6 +197,7 @@ func (s *handlerLeaseSupervision) protect() {
 	executor.stopped = true
 	executor.mu.Unlock()
 	s.call.cancel(ErrHandlerAuthority)
+	return true
 }
 
 // renewManagedHandler 业务作用：隔离单个真实续租调用并在所有defer和日志返回后交付完成证据。

@@ -38,10 +38,12 @@ type HandlerExecutorStatus struct {
 }
 
 type HandlerExecutionResult struct {
-	Start   *RunStartResult
-	Finish  *RunFinishResult
-	Outcome *Outcome
-	Invoked bool
+	Start               *RunStartResult
+	Finish              *RunFinishResult
+	Outcome             *Outcome
+	Invoked             bool
+	FanoutPrepare       *FanoutRootPrepareResult
+	TransferredToFanout bool
 }
 
 type handlerRunKey struct {
@@ -79,6 +81,7 @@ type handlerCall struct {
 	watchStop     func() bool
 	watchDone     chan struct{}
 	supervision   *handlerLeaseSupervision
+	guard         *handlerExecutionGuard
 }
 
 // NewHandlerExecutor 业务作用：为冻结普通绑定建立独立有界执行域，在领取之前保留总容量、Worker容量及物理Run唯一责任。
@@ -118,7 +121,7 @@ func (c *HandlerCatalog) NewRenewingHandlerExecutor() (*HandlerExecutor, error) 
 // 参数说明：
 // - ctx：业务协作取消及可选总期限；允许没有deadline，单次Redis调用另受30秒及原权威窗口约束。
 // - request：本catalog原绑定声明产生的领取请求，相同公开描述不能改绑函数。
-// 返回：已知领取、业务结果及完成事实；错误不抹去已有回执。普通构造保持初始窗口，NewRenewingHandlerExecutor仅采用原完整续租与节点确认动态窗口；取消或超时等待回调及defer真实返回才可能提交结果。未收口领取或未知完成关闭新准入并保留待核对身份，不自动重试。
+// 返回：已知领取、业务结果及完成事实；Fanout移交单独交付准备事实，Outcome与Finish为空，错误不抹去已有回执。普通构造保持初始窗口，自动续租只采用原完整证据；回调、defer和已受理控制调用真实返回后才归还容量。未知关闭新准入并保留待核对身份，不自动重试。
 func (e *HandlerExecutor) Execute(ctx context.Context, request *RunStartRequest) (result HandlerExecutionResult, err error) {
 	if e == nil || e.state == nil {
 		return result, ErrHandlerExecutor

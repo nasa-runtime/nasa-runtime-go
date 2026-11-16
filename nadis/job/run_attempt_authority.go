@@ -15,11 +15,14 @@ type RunAttemptStatus struct {
 	Remaining             time.Duration
 	Attempt               int32
 	AttemptToken          int64
+	PreparingFanout       bool
+	TransferredToFanout   bool
+	FanoutOutcomeUnknown  bool
 }
 
 // Checkpoint 业务作用：在业务安全点复验本地单调窗口和永久撤权标记，拒绝失权后的新副作用。
 // 参数说明: 无。
-// 返回：该观察时刻可用时nil；未领取、取消、过期、撤权或空owner返回固定错误。不锁住外部业务，后续写入仍须使用fencing及业务幂等。
+// 返回：该观察时刻可用时nil；准备预约返回ErrRunAttemptPreparing，移交后返回ErrRunAttemptTransferred，未领取、取消、过期或撤权分别拒绝。不锁住外部业务，后续写入仍须使用fencing及业务幂等。
 func (a *RunAttempt) Checkpoint() error {
 	if a == nil || a.state == nil {
 		return ErrRunAttempt
@@ -27,6 +30,9 @@ func (a *RunAttempt) Checkpoint() error {
 	s := a.state
 	s.mu.Lock()
 	err := s.authorityErrorLocked(time.Now())
+	if err == nil && s.preparing {
+		err = ErrRunAttemptPreparing
+	}
 	s.mu.Unlock()
 	if err == ErrRunAttemptExpired {
 		s.observeAttempt(2)
@@ -53,13 +59,16 @@ func (a *RunAttempt) Status() (RunAttemptStatus, error) {
 	}
 	status := RunAttemptStatus{
 		Started:               s.started,
-		InFlight:              s.busy,
+		InFlight:              s.busy || s.preparing,
 		Revoked:               s.revoked,
 		Expired:               s.expired,
 		CancellationRequested: s.cancelled,
 		Remaining:             remaining,
 		Attempt:               s.attempt,
 		AttemptToken:          s.token,
+		PreparingFanout:       s.preparing,
+		TransferredToFanout:   s.fanoutTransferred,
+		FanoutOutcomeUnknown:  s.fanoutUnknown,
 	}
 	s.mu.Unlock()
 	if err == ErrRunAttemptExpired {
@@ -97,7 +106,16 @@ func (a *RunAttempt) Wait(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	done, busy := s.done, s.busy
+	prepareDone, preparing := s.prepareDone, s.preparing
 	s.mu.Unlock()
+	if preparing {
+		select {
+		case <-prepareDone:
+		case <-ctx.Done():
+			s.observeAttempt(7)
+			return ErrLayoutContext
+		}
+	}
 	if busy {
 		select {
 		case <-done:
@@ -171,8 +189,11 @@ func (s *runAttemptState) remainingAttemptLocked(now time.Time) time.Duration {
 // authorityErrorLocked 业务作用：先永久记录过期及失权，再裁决本次业务安全点，迟到续租不能重新开放。
 // 参数说明：
 // - now：控制锁内的当前单调时刻。
-// 返回：窗口可用时nil；取消、过期、撤权或未建立分别返回固定错误。调用方持锁，日志只能解锁后输出。
+// 返回：窗口可用时nil；移交优先保留独立原因，取消、过期、撤权或未建立分别拒绝。准备预约仍保留旧窗口供独立监督，业务checkpoint另行暂停；调用方持锁，日志只能解锁后输出。
 func (s *runAttemptState) authorityErrorLocked(now time.Time) error {
+	if s.fanoutTransferred {
+		return ErrRunAttemptTransferred
+	}
 	if s.callContext != nil && s.callContext.Err() != nil {
 		// 取消不终止真实命令，但业务安全点必须先关门，不能等网络或日志返回后才失权。
 		s.revoked = true

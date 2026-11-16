@@ -77,7 +77,7 @@ func (e *Execution) CancellationRequested() (bool, error) {
 	}
 	if g := e.state.guard; g != nil && g.ctx.Err() != nil {
 		cause := context.Cause(g.ctx)
-		if cause != errHandlerReturned && cause != ErrHandlerAuthority {
+		if cause != errHandlerReturned && cause != ErrHandlerAuthority && cause != ErrRunAttemptTransferred {
 			return true, nil
 		}
 	}

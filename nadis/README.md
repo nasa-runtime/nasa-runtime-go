@@ -48,6 +48,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutRootPrepareRequest`冻结普通根attempt与原非空Fanout快照的基础准备材料，构造不写入Redis或转移完成权威，详见[Fanout根准备请求](job/README.md#fanout根准备请求)。
 
+`RuntimeProfile.PrepareFanoutRoot`在活普通租约内持久切换创建等待；`RunAttempt.PrepareFanoutRoot`与`Execution.PrepareFanoutRoot`连接本地完成权威，已知准备或已发送Unknown先关闭普通续租与完成出口，并保留真实排干责任，详见[普通根移交](job/README.md#fanout普通根持久准备与本地移交)。跨槽批次创建及分片执行仍须另行接线。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

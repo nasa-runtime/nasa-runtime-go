@@ -3,14 +3,19 @@ package job
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 )
 
 type handlerExecutionGuard struct {
-	ctx      context.Context
-	registry *executorRegistryState
-	owner    *runAttemptState
-	renewing bool
+	mu          sync.Mutex
+	closed      bool
+	controlDone chan struct{}
+	call        *handlerCall
+	ctx         context.Context
+	registry    *executorRegistryState
+	owner       *runAttemptState
+	renewing    bool
 }
 
 // execute 业务作用：在既有本地责任内顺序推进领取、冻结载荷、同步业务和唯一持久出口。
@@ -59,11 +64,13 @@ func (c *handlerCall) execute(ctx context.Context) (result HandlerExecutionResul
 	}
 	business := c.businessContext(ctx)
 	guard := &handlerExecutionGuard{
+		call:     c,
 		ctx:      business,
 		registry: c.executor.catalog.registry,
 		owner:    c.owner.state,
 		renewing: c.executor.renewing,
 	}
+	c.guard = guard
 	managed := *execution.state
 	managed.guard = guard
 	execution = &Execution{state: &managed}
@@ -75,7 +82,7 @@ func (c *handlerCall) execute(ctx context.Context) (result HandlerExecutionResul
 	c.watchStop = context.AfterFunc(business, func() {
 		defer close(c.watchDone)
 		cause := context.Cause(business)
-		if cause != errHandlerReturned {
+		if cause != errHandlerReturned && cause != ErrRunAttemptTransferred {
 			kind := 9
 			if cause == ErrHandlerTimeout {
 				kind = 6
@@ -95,8 +102,13 @@ func (c *handlerCall) execute(ctx context.Context) (result HandlerExecutionResul
 	cause := context.Cause(business)
 	// 回调及defer已经返回，先撤回向业务交付的执行权，再构造持久出口，迟到子任务不能继续使用checkpoint。
 	c.cancel(errHandlerReturned)
+	guard.closeAndWait()
 	c.joinRenewal()
 	c.joinWatch()
+	if transferred, _, _ := c.fanoutTransfer(); transferred {
+		err = c.completeFanoutTransfer(&result)
+		return result, err
+	}
 	invocationErr := err
 	if cause != nil && cause != errHandlerReturned {
 		code := ResultCancelled
@@ -214,6 +226,12 @@ func (c *handlerCall) authorityError() error {
 // 参数说明: 无。
 // 返回：当前安全点可用为nil；取消或失权返回固定错误，后续业务副作用仍须fencing和幂等。
 func (g *handlerExecutionGuard) checkpoint() error {
+	g.mu.Lock()
+	closed := g.closed
+	g.mu.Unlock()
+	if closed {
+		return ErrRunAttemptStopped
+	}
 	if g.ctx.Err() != nil {
 		return ErrRunAttemptStopped
 	}
@@ -226,6 +244,9 @@ func (g *handlerExecutionGuard) checkpoint() error {
 	}
 	g.owner.mu.Lock()
 	err := g.owner.authorityErrorLocked(time.Now())
+	if err == nil && g.owner.preparing {
+		err = ErrRunAttemptPreparing
+	}
 	g.owner.mu.Unlock()
 	return err
 }
@@ -270,6 +291,16 @@ func (c *handlerCall) joinWatch() {
 // 返回：无；Goexit不会丢失责任，保护和业务撤权在日志之前发布，最终释放只发生在观察者与日志返回之后。
 func (c *handlerCall) end() {
 	s := c.executor
+	if c.cancel != nil {
+		c.cancel(errHandlerReturned)
+	}
+	if c.guard != nil {
+		c.guard.closeAndWait()
+	}
+	if transferred, unknown, _ := c.fanoutTransfer(); transferred {
+		c.claimed = unknown
+		c.unsettled = unknown
+	}
 	if !c.returned {
 		c.unsettled = c.claimed
 	}
@@ -279,8 +310,10 @@ func (c *handlerCall) end() {
 		s.admission.close()
 		s.stopped = true
 		if c.unsettled {
-			s.runs[c.key] = true
-			s.unsettled++
+			if !s.runs[c.key] {
+				s.runs[c.key] = true
+				s.unsettled++
+			}
 		}
 		s.mu.Unlock()
 	}

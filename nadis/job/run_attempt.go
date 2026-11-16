@@ -10,13 +10,15 @@ import (
 )
 
 var (
-	ErrRunAttempt          = errors.New("nadis/job: run attempt owner rejected")
-	ErrRunAttemptStarted   = errors.New("nadis/job: run attempt already started")
-	ErrRunAttemptBusy      = errors.New("nadis/job: run attempt call still running")
-	ErrRunAttemptInactive  = errors.New("nadis/job: run attempt has no local authority")
-	ErrRunAttemptStopped   = errors.New("nadis/job: run attempt permanently revoked")
-	ErrRunAttemptExpired   = errors.New("nadis/job: run attempt local authority expired")
-	ErrRunAttemptCancelled = errors.New("nadis/job: run attempt cancellation requested")
+	ErrRunAttempt            = errors.New("nadis/job: run attempt owner rejected")
+	ErrRunAttemptStarted     = errors.New("nadis/job: run attempt already started")
+	ErrRunAttemptBusy        = errors.New("nadis/job: run attempt call still running")
+	ErrRunAttemptInactive    = errors.New("nadis/job: run attempt has no local authority")
+	ErrRunAttemptStopped     = errors.New("nadis/job: run attempt permanently revoked")
+	ErrRunAttemptExpired     = errors.New("nadis/job: run attempt local authority expired")
+	ErrRunAttemptCancelled   = errors.New("nadis/job: run attempt cancellation requested")
+	ErrRunAttemptTransferred = errors.New("nadis/job: run attempt transferred to fanout")
+	ErrRunAttemptPreparing   = errors.New("nadis/job: run attempt preparing fanout")
 )
 
 type RunAttempt struct {
@@ -24,23 +26,28 @@ type RunAttempt struct {
 }
 
 type runAttemptState struct {
-	mu               sync.Mutex
-	profile          *runtimeProfileState
-	request          *runStartRequestState
-	started          bool
-	busy             bool
-	done             chan struct{}
-	callContext      context.Context
-	revoked          bool
-	expired          bool
-	cancelled        bool
-	authorityStarted time.Time
-	budget           time.Duration
-	attempt          int32
-	token            int64
-	events           [8]nalog.EventGate
-	execution        *executionState
-	managedRenewal   bool
+	mu                sync.Mutex
+	profile           *runtimeProfileState
+	request           *runStartRequestState
+	started           bool
+	busy              bool
+	done              chan struct{}
+	callContext       context.Context
+	revoked           bool
+	expired           bool
+	cancelled         bool
+	authorityStarted  time.Time
+	budget            time.Duration
+	attempt           int32
+	token             int64
+	events            [8]nalog.EventGate
+	execution         *executionState
+	managedRenewal    bool
+	preparing         bool
+	prepareDone       chan struct{}
+	fanoutTransferred bool
+	fanoutUnknown     bool
+	fanoutPrepared    *FanoutRootPrepareResult
 }
 
 // NewRunAttempt 业务作用：为原普通领取请求建立单次本地attempt责任，后续只采用该owner真实调用得到的持久租约证据。
@@ -131,13 +138,17 @@ func (a *RunAttempt) Start(ctx context.Context) (result *RunStartResult, err err
 // Renew 业务作用：仅为仍处保守窗口的原attempt续租，旧窗口或新证据已耗尽时永久撤权，不用迟到成功重新开门。
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的总调用，不能提前归还仍在运行的命令及日志责任。
-// 返回：原完整续租回执及错误；取消信号立即关门，命令、确认或解码失败不延长窗口。本地拒绝与完整持久ACK可同时交付，不隐式完成Run或停止业务代码。
+// 返回：原完整续租回执及错误；准备预约以ErrRunAttemptPreparing暂停发送，已移交以ErrRunAttemptTransferred拒绝。取消信号立即关门，命令、确认或解码失败不延长窗口，本地拒绝与完整持久ACK可同时交付，不隐式完成Run。
 func (a *RunAttempt) Renew(ctx context.Context) (result *RunRenewResult, err error) {
 	if a == nil || a.state == nil {
 		return nil, ErrRunAttempt
 	}
 	s := a.state
 	s.mu.Lock()
+	if s.preparing {
+		s.mu.Unlock()
+		return nil, ErrRunAttemptPreparing
+	}
 	if s.busy {
 		s.mu.Unlock()
 		s.observeAttempt(3)

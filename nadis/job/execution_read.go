@@ -44,6 +44,10 @@ func (a *RunAttempt) LoadExecution(ctx context.Context) (execution *Execution, e
 	}
 	s := a.state
 	s.mu.Lock()
+	if s.preparing {
+		s.mu.Unlock()
+		return nil, ErrRunAttemptPreparing
+	}
 	err = s.authorityErrorLocked(time.Now())
 	// 首次读取及其日志尚未退出时不能从缓存旁路交付；同owner真实调用责任仍须串行保留。
 	if err == nil && s.busy {

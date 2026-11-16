@@ -7,6 +7,7 @@ RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合
 RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun与StartSerialRun分别提供并行及串行原子持久领取与完整回执。
 RuntimeProfile.NewRunRenewRequest冻结普通Run单次续租数据，RenewRun提供仍有效普通租约的单次持久续期。
 RuntimeProfile.NewRunFinishRequest冻结普通Run的结果、摘要与重试预算，FinishRun在仍有效的普通attempt内提交一次持久完成；构造请求本身不提交。
+RuntimeProfile.NewRunRecoverRequest冻结普通Run过期恢复的共同材料，不依赖旧owner或token；构造请求本身不裁决过期或恢复执行权。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -814,6 +815,16 @@ Run须仍为RUNNING，稳定身份、Worker、Run和定义两端来源、冻结�
 命令、解码或回复结构异常返回ErrRunFinishUnknown，不自动重发。Lua运行时错误不回滚：可能已移除租约/串行槽而Run仍RUNNING，也可能已写终态却尚无Completion或保留期。再次调用的STATE_MISMATCH不是解除原Unknown的证据，不会自动补写部分发布。宿主须保留原attempt和持久对账责任，源额度直到真实命令、完整解释及日志结束才归还；取消不把已完整收到的ACK改成未知。
 
 本入口不执行或证明Handler及其子任务、defer、业务日志已经退出，不授予本地安全窗口，不提供自动续租、恢复、业务幂等或未知完成监督。完成结果应在宿主已确认实际业务退出后提交，持久OK不能倒推这一事实。事件使用固定有限来源记录容量、拒绝、Unknown及回执恢复，不输出Run、执行器、token、摘要或原始错误正文。
+
+## 普通Run过期恢复请求
+
+`profile.NewRunRecoverRequest(declaration, runID)`从原私有Keyspace及完整运行参数的普通任务声明冻结一次恢复意图。Fanout角色拒绝，Run身份须为32字符小写hex。请求不要求调用方持有旧owner或attemptToken；声明只绑定来源和策略，不证明本地执行器或旧Handler已退出。
+
+`RunRecoverRequest.Description()`显式交付来源、命名空间、分片、任务、Worker、Run、重试延迟和独立数组副本。Keys依次为Run、leases、visible、running、任务waitq、waiting、completion、定义HASH及schedule，共9项。Arguments依次为runID、jobName、MaxAttempts、稳定重试延迟、RunRetentionMillis、NORMAL、VisibilityTimeoutMillis、0、0及分片前缀，共10项。
+
+重试延迟沿普通完成的共同有符号字符串哈希、floorMod抖动及MaxRunDurationMillis钳制，不使用本地时间或进程随机数。默认格式化、结构日志和JSON不展开命令，Description数组按值复制；改写描述不能改变原请求或取得恢复权。
+
+构造过程不持有客户端、不访问Redis、不确认布局，不证明Run存在、两份租约一致或服务端租约已经过期。它不清理leases、不撤销owner、不推进重试、终态或串行队首，也不启动恢复循环、Handler或本地租约窗口；当前此请求尚未接入实际恢复入口。
 
 ## Fanout根记录只读投影
 

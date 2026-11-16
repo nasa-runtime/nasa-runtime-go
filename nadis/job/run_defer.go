@@ -25,7 +25,7 @@ func (p *RuntimeProfile) DeferRun(ctx context.Context, request *RunDeferRequest)
 		return nil, ErrRuntimeProfile
 	}
 	s := p.state
-	if request == nil || request.state == nil || request.state.declaration.keyspace != s.layout.keyspace || request.state.config != s.description.Config {
+	if request == nil || request.state == nil || request.state.keyspace != s.layout.keyspace || request.state.config != s.description.Config {
 		return nil, ErrRunDeferRequest
 	}
 	if err := layoutCallContext(ctx); err != nil {

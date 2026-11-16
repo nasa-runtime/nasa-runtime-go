@@ -27,6 +27,7 @@ type RunDeferRequest struct {
 
 type runDeferRequestState struct {
 	declaration *executorDeclarationState
+	keyspace    *keyspaceState
 	config      RuntimeConfig
 	description RunDeferRequestDescription
 }
@@ -75,6 +76,7 @@ func (p *RuntimeProfile) NewRunDeferRequest(declaration *ExecutorDeclaration, ru
 	config := s.description.Config
 	return &RunDeferRequest{state: &runDeferRequestState{
 		declaration: d,
+		keyspace:    d.keyspace,
 		config:      config,
 		description: RunDeferRequestDescription{
 			Qualifier:  s.layout.source.qualifier,

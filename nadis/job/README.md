@@ -15,6 +15,7 @@ NewOutcome冻结Handler的明确结果及有界摘要，NewRunFinishRequestFromO
 NewHandlerCatalog整批冻结普通任务、原登记声明与本地函数引用，精确解析及同计划Registry交付不调用Handler或启动运行循环。
 HandlerCatalog.NewHandlerExecutor提供有界普通Handler同步调用：领取前取得总容量、Worker容量及物理Run唯一责任，初始节点与租约窗口内监督取消、真实退出及一次持久完成。
 HandlerCatalog.NewRenewingHandlerExecutor显式启用普通Handler自动续租，独立监督旧窗口与节点确认，业务返回后等待在途续租真实退出再完成。
+HandlerCatalog.NewDispatchConsumer提供显式单条非阻塞消费：闲置PEL优先于新消息，读取、受管业务或延后及最终日志共用有界责任，宿主显式安排轮询与节点心跳。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不自动装配调度器、Dispatch消费循环、节点心跳或Fanout任务。
 
@@ -954,6 +955,28 @@ Start及Renew的ctx须存活且剩余期限最多30秒。并发调用返回ErrRu
 已受理的读取遇到来源容量、marker、存储、身份、合同、时钟、fence、载荷或响应错误时永久关闭本owner并整体拒绝，不交付部分上下文，不自动重发或补偿。服务端到期及持久取消分别沿ErrRunAttemptExpired和ErrRunAttemptCancelled交付；其它固定错误由ErrExecutionRead、ErrExecutionRecord及相应身份、合同、状态、owner、存储、时钟、fencing和限额错误区分。命令、解析及终态日志真实退出前，owner在途责任与来源额度持续保留；取消和等待超时不提前释放。日志等待耗尽窗口时，完整材料也不能成为可执行上下文。
 
 本入口不取得Handler容量、不创建全进程Run去重表、不调用业务或安装自动续租与执行监督。宿主仍须在Start之前取得唯一Run责任及真实容量，在外部写入前执行checkpoint、fencing和业务幂等。读取拒绝及恢复按profile固定有限事件域观测，恢复事件不重新开放已关闭的旧owner，也不记录身份、token、schema、载荷或原始错误正文。
+
+## 普通Dispatch单条消费
+
+`catalog.NewDispatchConsumer()`冻结原普通Worker Stream集合，内部使用自动续租HandlerExecutor并共享同一Registry。构造不访问Redis或启动轮询循环，借用原来源客户端；宿主为每个原声明完成ACTIVE登记并保持节点心跳后，调用`consumer.ConsumeOnce(ctx, jobName)`。任务名必须精确匹配本catalog，用于选择原Worker Stream，未知名称不回退。
+
+每次调用在读取之前取得总容量和该Worker容量，均沿RuntimeConfig.ExecutorCapacity与HandlerCapacity。最多读取或接管一条消息，无BLOCK，宿主决定下一轮时刻及Worker轮询顺序。每个Worker同时最多一个真实读取操作，仍有读取时返回ErrDispatchBusy；总量或Worker容量满额返回ErrHandlerCapacity，均不先拉取消息。读取、解析、内部执行或延后以及最终日志都占用同一外层责任，内部执行容量只是它的子集。
+
+消费组从起始位置0以MKSTREAM建立；已存在组通过后续实际操作确认可用。按XAutoClaimMinIdleMillis先执行普通XAUTOCLAIM，沿共享PEL投递计数语义接管旧消费者待办；没有合格项再执行XREADGROUP读取新消息。每Worker保留固定游标并继续扫描，近期PEL前缀不会把后方已闲置项永久挡住。消费组及Stream为持久共享状态，停止不会删除它们。
+
+Dispatch仅携带定位元数据，业务载荷仍由原Run HASH及LoadExecution核对。每条元数据最多MaxDispatchFields（16）对字段，字段名最多64字节、单值最多MaxDispatchFieldBytes（1024）字节、名称与值累计最多MaxDispatchMetadataBytes（4096）字节，重复字段拒绝。服务器读取既有Stream条目时仍会处理原字段，生产者须保持该元数据合同；应用侧只接收固定数量的定位字段。
+
+jobName、runId及schedulerQualifier必须存在并满足规范身份及原来源。workerName若提供须等于实际Worker，protocolVersion若提供须为受支持规范正整数。任务派生分片必须等于实际Stream分片，客户端也会独立复验回复形状、预算与来源。消息中的定义提示不能替代真实Run合同、owner、token及租约验证。
+
+有原本地兼容绑定时用其原声明领取、加载并同步执行Handler，自动续租及真实完成沿原执行器合同。没有本地Handler但消息仍属于同一实际Worker及分片时，使用该原读取责任构造受控延后，恢复visible并ACK/删除当前消息。停止或业务取消发生在消息读取之后、业务开始之前时，同样保留独立有界清理预算进行延后。不会从消息的任意Worker字段重新拼接其它Stream。
+
+`DispatchResult.Description()`显式交付Received、Reclaimed、实际Shard/Worker、JobName、RunID、MessageID、DeletedPending及HandlerInvoked的独立副本。`Execution()`交付原领取、业务和完成回执，`Deferral()`交付实际延后回执；没有发生的阶段为空。默认格式化、结构日志及JSON保持不透明。Received为真只确认消息读取，不证明业务成功；空轮询为已知正常事实。
+
+损坏、超限、跨源或跨分片消息保留PEL及正文，不调用业务、ACK或删除，消费器关闭新准入并保留待核对责任。读取Unknown可能已经建组、接管或拉取PEL，不自动重放；延后或内部完成Unknown也不能被解释为没有持久副作用。Status.Unsettled合并消费侧与内部执行侧事实，同一内部Run责任不重复计数；有界物理Run集合持续保留到最终日志退出，未收口项保持关闭。
+
+`StopAdmission()`先关闭消费与内部执行器新准入，再记录事件。已经受理的业务继续保留续租、defer及资源退出责任；已接管但未开始业务的消息执行延后。`Wait(ctx)`要求存活且最多30秒的预算，等待真实读取、业务、续租、延后和最终日志结束，超时不减少Active；真实排干后仍有未收口持久事实时返回ErrHandlerUnsettled。节点注销、来源关闭及持久核对由宿主继续承担。
+
+一个消费责任应复用同一DispatchConsumer，多个独立实例不共享本地Run去重表。完整命令元数据与拓扑启动检查由宿主通过ProbeCapabilities显式完成，单条消费按实际脚本及精确回执裁决。该入口不自动轮询所有Worker、不提升visible、不调度过期恢复、不发送完成唤醒，也不消费Fanout投递。
 
 ## Fanout根记录只读投影
 

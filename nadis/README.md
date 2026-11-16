@@ -40,6 +40,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `DispatchConsumer.NewDispatchLoop`显式轮询冻结普通Handler集合，固定worker与原容量共同限制并发，DRAINING保留当前业务和续租，未知停止且真实I/O、defer与日志退出后才排干，详见[普通受管消费轮询](job/README.md#普通受管消费轮询)。
 
+`RuntimeProfile.NewRunRecoveryScanner`将普通到期租约候选与原Run恢复连接为有界轮次，提交时重新核对当前租约、合同和fencing，未知保护先于日志且保留前序确认计数，详见[普通到期租约恢复扫描](job/README.md#普通到期租约恢复扫描)。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

@@ -21,6 +21,16 @@ var (
 // - request：原私有来源及完整运行配置的普通冻结恢复意图，不要求持有旧owner或token。
 // 返回：完整回执；STALE、NOT_DUE和保护拒绝带回执及ErrRunRecoverRejected，异常或畸形回复为Unknown且可能已部分撤权。不自动重发、不停止旧Handler、不启动新执行或隐式唤醒。
 func (p *RuntimeProfile) RecoverRun(ctx context.Context, request *RunRecoverRequest) (result *RunRecoverResult, err error) {
+	return p.recoverObservedRun(ctx, request, nil)
+}
+
+// recoverObservedRun 业务作用：同步提交原恢复意图，在最终日志之前通知受管owner完整或未知结局，使保护不依赖输出进度。
+// 参数说明：
+// - ctx：原单次总预算，来源额度覆盖真实命令和全部观测。
+// - request：原冻结恢复材料，不替换目标、策略或来源。
+// - observe：可选内部同步观察，只发布短控制状态，不执行I/O或输出日志。
+// 返回：与公开恢复入口相同的完整回执或固定失败；观察不解除来源责任、不自动重发或开放新执行。
+func (p *RuntimeProfile) recoverObservedRun(ctx context.Context, request *RunRecoverRequest, observe func(*RunRecoverResult, error)) (result *RunRecoverResult, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
 	}
@@ -54,6 +64,9 @@ func (p *RuntimeProfile) RecoverRun(ctx context.Context, request *RunRecoverRequ
 		if !completed {
 			_ = recover()
 			result, err = nil, ErrRunRecoverUnknown
+		}
+		if observe != nil {
+			observe(result, err)
 		}
 		s.observeRunRecover(result, err)
 	}()

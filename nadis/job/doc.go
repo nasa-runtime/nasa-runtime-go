@@ -5,5 +5,6 @@
 // ScheduleScanner冻结本地定义并显式连接到期读取、整轮计划、同槽分批CAS与有界重算；未知发布在低层日志前关闭准入，StopAdmission与Wait持续保留真实责任。ReapMarkedJob推进持久收敛标记，RetireTombstone仅退出到期索引并保留删除与fencing历史。
 // HeartbeatLoop显式维护完整登记的普通节点，独立于请求准备、RPC和日志监督单调截止；首次未知停止且保留请求，真实调用与日志全部退出前持续保留唯一owner。
 // DispatchLoop对冻结普通bindings进行固定worker轮询，正常停止保留在跑业务与续租，取消、失权及未知按原消息责任保护并真实排干。
+// RunRecoveryScanner连接普通到期租约候选、原Run投影与单次原子恢复，未知先保护并保留前序完整计数，不自动重发或授予执行权。
 // 当前不提供完整节点自动装配、后台调度与恢复循环、Fanout跨槽协调执行或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

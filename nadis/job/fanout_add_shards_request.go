@@ -56,9 +56,10 @@ type FanoutAddShardsBatch struct {
 }
 
 type fanoutAddShardsBatchState struct {
-	begun       *fanoutBeginRequestState
-	config      RuntimeConfig
-	description FanoutAddShardsBatchDescription
+	begun        *fanoutBeginRequestState
+	config       RuntimeConfig
+	payloadBytes int64
+	description  FanoutAddShardsBatchDescription
 }
 
 // NewFanoutAddShardsRequest 业务作用：从已确认桶创建及原成员顺序冻结完整分片参数和有界写入批次，任何不一致在形成计划前整体拒绝。
@@ -159,8 +160,9 @@ func (p *RuntimeProfile) NewFanoutAddShardsRequest(begun *FanoutBeginResult, pay
 			parts = append(parts, fields...)
 		}
 		batches = append(batches, &fanoutAddShardsBatchState{
-			begun:  r,
-			config: r.config,
+			begun:        r,
+			config:       r.config,
+			payloadBytes: total,
 			description: FanoutAddShardsBatchDescription{
 				FanoutID:           v.FanoutID,
 				SnapshotID:         v.SnapshotID,

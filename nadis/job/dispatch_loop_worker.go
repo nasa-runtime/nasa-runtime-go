@@ -11,7 +11,7 @@ import (
 // - ctx：由主控先关门再协作取消的实际任务上下文。
 // - done：每worker只在真实调用与所有低层日志退出后发送一次完成通知。
 // - first：将循环启动日志归入一个实际worker，主控保持独立节点监督。
-// 返回：关闭后的worker不再受理新读取；异常先关闭两层准入并保留固定错误，真实Goexit仍发布完成通知。
+// 返回：关闭后的worker不再受理新读取；轮询与实际准入之间的停止按未读消息正常排干，异常仍关闭两层准入并保留固定错误，真实Goexit仍发布完成通知。
 func (s *dispatchLoopState) dispatchLoopWorker(ctx context.Context, done chan<- struct{}, first bool) {
 	normal := false
 	defer func() {
@@ -73,9 +73,11 @@ func (s *dispatchLoopState) dispatchLoopWorker(ctx context.Context, done chan<- 
 			continue
 		}
 		result, err := s.consumeDispatchLoop(ctx, index)
+		preRead := result == nil || !result.description.Received
 		status, _ = (&DispatchConsumer{state: s.consumer}).Status()
 		if !status.Accepting {
-			if err != nil && ctx.Err() == nil {
+			// 外层轮询判断与实际准入之间可以正常关门；只有确定未读消息的准入拒绝可视为排干，已接管消息或未知仍须保留错误。
+			if err != nil && ctx.Err() == nil && !(preRead && err == ErrHandlerAdmission) {
 				s.recordDispatchLoopError(err)
 			}
 			s.stopDispatchLoop(false)
@@ -89,7 +91,6 @@ func (s *dispatchLoopState) dispatchLoopWorker(ctx context.Context, done chan<- 
 			normal = true
 			return
 		}
-		preRead := result == nil || !result.description.Received
 		if preRead && (err == ErrSourceBusy || err == ErrHandlerCapacity || err == ErrDispatchBusy || err == ErrHandlerDuplicate) {
 			if !s.waitDispatchPoll(ctx, period) {
 				normal = true

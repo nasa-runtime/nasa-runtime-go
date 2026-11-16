@@ -56,6 +56,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutAddShardsRequest`从已确认创建回执冻结完整参数及有序批次，先校验成员数量、所选合同、单片与累计原始字节预算；构造不发布分片，详见[分片写入计划](job/README.md#fanout分片写入计划)。
 
+`RuntimeProfile.AddFanoutShards`在原创建窗口内发布固定批次，先复验完整计划、全部分片字段与根账本，再共同确认本批计数和证据；未知不自动补账或重发，详见[分片批次发布](job/README.md#fanout分片批次持久发布)。提交、投递及业务执行仍须分别接线。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

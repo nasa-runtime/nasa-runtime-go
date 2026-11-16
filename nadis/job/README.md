@@ -30,6 +30,7 @@ RuntimeProfile.PrepareFanoutRoot显式持久准备普通根；RunAttempt及Execu
 RuntimeProfile.NewFanoutBeginRequest从原已确认准备回执冻结Fanout桶创建请求，保留原目标快照字节、根通知参数与显式失败策略，构造不创建批次。
 RuntimeProfile.BeginFanout先只读复验普通根创建等待，再沿原截止建立完整桶意图及watch；后续分片写入、提交、投递与聚合仍须分别接线。
 RuntimeProfile.NewFanoutAddShardsRequest从已确认桶创建冻结完整参数及有序批次，先校验数量、合同和原始字节预算，构造不写入分片。
+RuntimeProfile.AddFanoutShards在原创建窗口内发布固定批次，以完整计划、全部分片字段及根批次证据确认新增，不自动补账或开放投递。
 本包不启动未显式Run的节点、循环或Fanout任务；共享定义与能力探测由宿主显式管理。
 
 ## 来源登记与共同布局确认
@@ -1033,7 +1034,7 @@ jobName、runId及schedulerQualifier必须存在并满足规范身份及原来�
 
 主控独立于worker的I/O和日志监督原节点单调窗口。真实心跳在途且旧窗口有效时暂停新读取；心跳真实退出后仍未确认、登记不确定、缺失确认或永久失权时停止。读取之后才出现心跳未确认等情况时，底层仍可按原合同安全延后该消息；后续visible提升须由宿主安排，轮询不会自动重建投递。
 
-`loop.StopAdmission()`先关闭本owner的消费与内部执行新准入，不取消当前合法Handler。外部consumer.StopAdmission或节点确认DRAINING也按相同方式排干。父ctx取消、节点失权或worker异常先关门再协作取消；即使已进入正常排干，主控仍监督父取消和节点窗口。节点心跳须持续到业务和续租真实退出，随后宿主停止心跳并显式注销节点。未取得控制权的竞争句柄只停止自身，不关闭健康owner。
+`loop.StopAdmission()`先关闭本owner的消费与内部执行新准入，不取消当前合法Handler。外部consumer.StopAdmission或节点确认DRAINING也按相同方式排干。轮询判断之后、实际消费准入之前发生的停止，只有明确尚未读取消息的准入拒绝按正常排干；已接管消息或未知结局仍保留错误与未决责任。父ctx取消、节点失权或worker异常先关门再协作取消；即使已进入正常排干，主控仍监督父取消和节点窗口。节点心跳须持续到业务和续租真实退出，随后宿主停止心跳并显式注销节点。未取得控制权的竞争句柄只停止自身，不关闭健康owner。
 
 Run和`loop.Wait(ctx)`保留全部真实读取、业务defer、续租、Finish/Defer及最终日志责任，等待超时不会减少Calling或释放唯一owner。Loop单生命期，已结束后不能重新Run；未Run时Wait观察当前idle，不是后续启动屏障。消息未知时Unsettled保持，真实idle的Wait仍返回ErrDispatchLoopUnsettled，不能以取消、停止或迟到日志清账。
 
@@ -1244,6 +1245,28 @@ payloads必须与原快照成员按位置一一对应，非空且完整等于Sha
 `plan.Batch(index)`按零起始批次编号交付不可变FanoutAddShardsBatch，越界整体拒绝。`batch.Description()`复制Keys与Arguments切片，修改不改变原材料；默认格式化、结构日志及JSON不展开计划或正文。Keys首项为原Fanout根，其后为本批每片HASH；四个共同头参数为SnapshotID、本批数量、Qualifier及ProtocolVersion。每片十五项依次为index、FanoutID、RootRunID、WorkerName、ContractRevision、SchemaID、codec、ShardTotal、seq、executionKey、targetNodeIdentity、targetStartupId、targetHeartbeatRevision、originExecutorId及标准Base64参数。
 
 本入口只冻结完整计划和有界批次，不调用AddShards、不增加createdShardCount、不创建分片HASH、发布ready或执行Commit，也不执行通知、投递或分片业务。宿主继续持有原已移交根及Unknown责任，实际发布仍须逐阶段复验当前完整意图与原截止；构造成功或取得一个批次不证明前序已经成功。
+
+## Fanout分片批次持久发布
+
+`profile.AddFanoutShards(ctx, batch)`只接纳本profile同私有Keyspace及完整RuntimeConfig的FanoutAddShardsBatch。它每次处理一个固定批次，ctx须存活且剩余期限最多30秒，不自动遍历计划或推进下一批。入口在借用I/O前保存原profile、批次及全部可信参数，修改公开wrapper不能改绑目标或正文。
+
+发布先复用普通根的六键只读创建证明，要求仍FANOUT_CREATING、原完整准备意图及合同、删除取消与fence、串行槽、普通lease已撤、waiting与原截止一致且当前有效。证明失败不发送分片，ErrFanoutAddShardsVerification不代表已有分片Unknown；已移交根的持久等待责任仍须保留。证明前单调起点扣除全部等待、RTT及drift余量，剩余与原ctx取早者；分片脚本再次核对TIME与原截止，不为批次重新提供整段创建期。
+
+同槽命令沿原root及N个分片键追加roots/watch，保留共同四头参数和逐片十五字段，内部追加完整计划、当前批次、Begin及普通根准备摘要、原截止、固定分批规模、字节预算及原创建合同。根完整Begin合同、两份创建摘要、CREATING状态、createdAt、原deadline/watch及全部控制计数须成立；全部分片类型与已有状态在首写前核对，后片错误不能留下本次新增前片。
+
+根以shardPlanDigest、shardPlanBatchSize、shardPlanBatchCount及shardPlanPayloadBytes绑定完整参数计划。首次计划字段同条写入且先于分片；已绑定计划不能换正文、成员、参数预算或分批边界，缺失部分字段不自动补全。固定批次编号采用有界shardBatch记录，createdShardCount须恰等于已有批次证据对应的尺寸之和，残缺或矛盾计数在数据写入前拒绝。
+
+当前批次没有完成证据时，全部本批分片必须缺席；任一已有分片属于未确认发布，不能通过重复调用补计数或标记。本批证据存在时，摘要须匹配且全部分片HASH存在，完整十五字段、snapshot、source/protocol、两份分片计划摘要、AWAITING_RECEIPT状态及初始执行控制字段逐值相同，有限TTL须覆盖原剩余窗口。正文、目标、seq或状态损坏不会被只比index的采用掩盖；采用保持所有字段、TTL与根计数不变。
+
+首次发布在全批核对后保存完整计划、写入本批所有新片，最后以同一条根HSET同时发布createdShardCount及本批证据，避免计数与证据分离。新片为AWAITING_RECEIPT、attempt与assignmentEpoch为零、assignmentCount为一、receipt重试及唤醒计数为零；没有ready或inbox发布。单批只确认本批与根账本的一致性，不能据此推断其他批次的实际数据完整；最终提交仍须核对全部计划、分片及完成证据。
+
+`result.Description()`交付Code、AddedCount、CreatedShardCount及可选RootRefusalCode。OK严格接受原三字段回执：AddedCount只能为本批完整数量或零，CreatedShardCount不少于本批数量且不超过总片数；零新增表示本批已有完整证据，不能计为再次新增。ROOT_REJECTED单独保留普通根封闭拒绝原因，其他确定拒绝为STATE_MISMATCH、CONFLICT、IDENTITY_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH、DEADLINE_EXPIRED、INTENT_MISMATCH、PLAN_MISMATCH、LIMIT或RETENTION_LIMIT，均以ErrFanoutAddShardsRejected及零计数交付。空子拒绝码在显式描述的JSON中省略，默认格式化、结构日志及回执JSON保持不透明。
+
+分片发送后传输、panic、Goexit、畸形或矛盾回执整体为ErrFanoutAddShardsUnknown，不交付本批局部计数，也不自动重发。Lua意外失败可能留下仅计划绑定、部分或全部未确认分片；有未确认分片的重复调用拒绝补账。有完整批次证据时，宿主可显式提交同一原批次核对采用，原Unknown仍须独立保留；仅计划已绑定但本批全片缺席时，同一冻结计划可继续发布新数据。取消不抹去迟到完整ACK，Source额度持续保留至所有真实I/O、defer、解释与最终日志退出。
+
+日志区分固定root、shards及control阶段，在有限原因域内记录新增确认、拒绝、容量、Unknown、抑制数及诊断恢复，不输出身份、token、目标、正文、摘要或原始异常。普通节点原工作上下文中的分片Unknown在低层日志前关闭共同准入并保留独立任务未决，已知准备、桶确认及元数据注销不能清账。独立低层宿主负责整个发布循环和前序ACK；任一拒绝或Unknown后停止后续批次，等待真实调用与日志退出再处理资源。
+
+当前入口不执行Commit、普通根完成转换、通知、投递、分片业务、聚合或超时恢复。分片已确认和根累计数量齐全都不等于Fanout已经提交，也不提供直接开放业务的许可。
 
 ## Fanout根记录只读投影
 

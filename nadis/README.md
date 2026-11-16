@@ -38,6 +38,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `ExecutorRegistry.NewHeartbeatLoop`为完整登记的普通节点提供显式周期心跳，独立监督单调截止，状态报告不替换未决请求，Unknown停止且真实调用排干后才退出，详见[普通节点受管心跳](job/README.md#普通节点受管心跳循环)。
 
+`DispatchConsumer.NewDispatchLoop`显式轮询冻结普通Handler集合，固定worker与原容量共同限制并发，DRAINING保留当前业务和续租，未知停止且真实I/O、defer与日志退出后才排干，详见[普通受管消费轮询](job/README.md#普通受管消费轮询)。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

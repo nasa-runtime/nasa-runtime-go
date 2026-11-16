@@ -20,6 +20,7 @@ NewHandlerCatalog整批冻结普通任务、原登记声明与本地函数引用
 HandlerCatalog.NewHandlerExecutor提供有界普通Handler同步调用：领取前取得总容量、Worker容量及物理Run唯一责任，初始节点与租约窗口内监督取消、真实退出及一次持久完成。
 HandlerCatalog.NewRenewingHandlerExecutor显式启用普通Handler自动续租，独立监督旧窗口与节点确认，业务返回后等待在途续租真实退出再完成。
 HandlerCatalog.NewDispatchConsumer提供显式单条非阻塞消费：闲置PEL优先于新消息，读取、受管业务或延后及最终日志共用有界责任，宿主显式安排轮询与节点心跳。
+DispatchConsumer.NewDispatchLoop提供普通冻结Worker集合的受管并发轮询，固定worker、原容量、节点窗口与真实排干共同限制消费，正常停止保留在跑业务及续租。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不自动装配调度器、Dispatch消费循环、节点心跳或Fanout任务。
 
@@ -1016,6 +1017,22 @@ jobName、runId及schedulerQualifier必须存在并满足规范身份及原来�
 
 一个消费责任应复用同一DispatchConsumer，多个独立实例不共享本地Run去重表。完整命令元数据与拓扑启动检查由宿主通过ProbeCapabilities显式完成，单条消费按实际脚本及精确回执裁决。该入口不自动轮询所有Worker、不提升visible、不调度过期恢复、不发送完成唤醒，也不消费Fanout投递。
 
+## 普通受管消费轮询
+
+`consumer.NewDispatchLoop(workers)`为原冻结普通Handler集合建立显式轮询句柄，构造不访问Redis或启动任务。workers必须为1至`min(MaxDispatchLoopWorkers, ExecutorCapacity)`，MaxDispatchLoopWorkers为256；固定数量worker同步调用原ConsumeOnce，总容量和单Worker容量仍沿原配置，不建立额外消息队列。同一消费者同时只有一个loop owner，活动单次消费也阻止loop取得初始占用。Run期间应由该loop统一安排消费，避免宿主另行调用ConsumeOnce改变轮询顺序。
+
+完成全部原声明的ACTIVE登记后显式调用`loop.Run(ctx)`，ctx可以不带deadline。Loop使用有界共享游标轮询原bindings，单binding空轮及预读压力按MinScanIntervalMillis等待，完整收到消息后可继续下一条；长业务占用一个worker，其它可用worker继续其它binding。只有明确尚未读取的来源忙、容量或读取冲突可以等待；完整Finish确认的业务失败可以继续轮询，Finish回执不代表业务成功。已受理消息的Unknown及未收口事实不会按空轮重发。
+
+主控独立于worker的I/O和日志监督原节点单调窗口。真实心跳在途且旧窗口有效时暂停新读取；心跳真实退出后仍未确认、登记不确定、缺失确认或永久失权时停止。读取之后才出现心跳未确认等情况时，底层仍可按原合同安全延后该消息；后续visible提升须由宿主安排，轮询不会自动重建投递。
+
+`loop.StopAdmission()`先关闭本owner的消费与内部执行新准入，不取消当前合法Handler。外部consumer.StopAdmission或节点确认DRAINING也按相同方式排干。父ctx取消、节点失权或worker异常先关门再协作取消；即使已进入正常排干，主控仍监督父取消和节点窗口。节点心跳须持续到业务和续租真实退出，随后宿主停止心跳并显式注销节点。未取得控制权的竞争句柄只停止自身，不关闭健康owner。
+
+Run和`loop.Wait(ctx)`保留全部真实读取、业务defer、续租、Finish/Defer及最终日志责任，等待超时不会减少Calling或释放唯一owner。Loop单生命期，已结束后不能重新Run；未Run时Wait观察当前idle，不是后续启动屏障。消息未知时Unsettled保持，真实idle的Wait仍返回ErrDispatchLoopUnsettled，不能以取消、停止或迟到日志清账。
+
+`loop.Snapshot()`返回独立标量：Started、Active、Stopped、Unsettled、Workers、Calling及Polls、Received、Invoked、Finished。Polls包含本loop发起的原单次调用及预读拒绝；Received和Invoked只在完整已知返回后增加，Finished统计完整Finish回执，包含业务失败或已知拒绝，不解释为成功数量。Calling直到低层全部日志返回才减少，Active直到loop最终日志退出才解除。默认格式化、JSON和结构日志不展开节点、任务或消息坐标。
+
+本入口不自动登记、启动HeartbeatLoop、提升visible、扫描调度、恢复到期Run、发送完成唤醒或消费Fanout，也不关闭借用客户端。宿主应组合相应原入口，并继续承担未知事实的持久核对。
+
 ## 分片收敛标记
 
 `profile.ReapMarkedJob(ctx, shard)`从原分片reaping SET只读选择一个任务，按本地共同路由算法复验任务确实属于该分片，再在同槽Lua中推进。操作依赖持久定义或tombstone，宿主不必仍保留该任务的本地Handler或冻结Definition。删除最后一个本地任务后，原分片的存量仍可通过本入口继续收敛。
@@ -1736,5 +1753,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、普通节点受管HeartbeatLoop、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结请求与持久领取、续租、完成、恢复、延后和取消，以及Fanout根及分片原子投影。冻结Handler绑定、受管真实执行与自动租约续期、PEL优先单条Dispatch消费、显式ScheduleScanner轮次、visible提升、持久标记收敛及保留历史的tombstone索引退出均由宿主显式接线；完整节点自动装配、后台调度与消费恢复循环、Fanout跨槽协调执行和未知事实自动清账尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、普通节点受管HeartbeatLoop、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结请求与持久领取、续租、完成、恢复、延后和取消，以及Fanout根及分片原子投影。冻结Handler绑定、受管真实执行与自动租约续期、PEL优先单条Dispatch消费及受管DispatchLoop、显式ScheduleScanner轮次、visible提升、持久标记收敛及保留历史的tombstone索引退出均由宿主显式接线；完整节点自动装配、后台调度与恢复循环、Fanout跨槽协调执行和未知事实自动清账尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

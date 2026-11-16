@@ -69,6 +69,7 @@ type dispatchConsumerState struct {
 	unsettled int
 	idle      chan struct{}
 	events    [8]nalog.EventGate
+	loop      *dispatchLoopState
 }
 
 type dispatchPoll struct {

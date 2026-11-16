@@ -49,16 +49,12 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		s.observe(nil, err)
 		return nil, err
 	}
-	select {
-	case s.slots <- struct{}{}:
-	default:
-		s.observe(nil, ErrBusy)
-		return nil, ErrBusy
+	if admissionErr := s.admit(); admissionErr != nil {
+		s.observe(nil, admissionErr)
+		return nil, admissionErr
 	}
 	// 真实额度覆盖后续所有defer、正文关闭与终态日志，等待取消不能提前归还。
-	defer func() {
-		<-s.slots
-	}()
+	defer s.release()
 	mainDone := false
 	abnormalKind := ErrEncode
 	closeStarted, closeDone := false, false

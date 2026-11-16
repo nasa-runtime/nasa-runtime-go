@@ -16,6 +16,12 @@ var httpLogger = nalog.For("nabase.httpclient")
 // - err：终态错误或固定拒绝，日志只识别类别。
 // 返回：必要的锁外限频事件；调用额度须由原调用保留到本方法真实退出，取消意图不升级为执行错误。
 func (s *clientState) observe(response *Response, err error) {
+	if errors.Is(err, ErrClosed) {
+		if decision := s.stopping.Failure(); decision.Emit {
+			httpLogger.Warn("HTTP client admission refused", "client_id", s.id, "reason", "stopped", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
+		}
+		return
+	}
 	if errors.Is(err, ErrBusy) {
 		if decision := s.busy.Failure(); decision.Emit {
 			httpLogger.Warn("HTTP client capacity refused", "client_id", s.id, "reason", "capacity", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)

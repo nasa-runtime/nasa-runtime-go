@@ -1,0 +1,86 @@
+package httpclient
+
+import (
+	"net"
+	"net/http"
+	"time"
+)
+
+type TransportConfig struct {
+	ConnectTimeout      time.Duration
+	TLSHandshakeTimeout time.Duration
+	IdleTimeout         time.Duration
+	MaxIdleConnections  int
+	MaxIdlePerHost      int
+	MaxConnectionsHost  int
+}
+
+// DefaultTransportConfig 业务作用：为组件自有连接池提供独立有限配置，不读取环境代理或修改标准库全局传输。
+// 参数说明: 无。
+// 返回：2秒连接及TLS握手、90秒空闲、100总空闲/10每主机空闲/64每主机连接；不建立任何连接。
+func DefaultTransportConfig() TransportConfig {
+	return TransportConfig{
+		ConnectTimeout:      2 * time.Second,
+		TLSHandshakeTimeout: 2 * time.Second,
+		IdleTimeout:         90 * time.Second,
+		MaxIdleConnections:  100,
+		MaxIdlePerHost:      10,
+		MaxConnectionsHost:  64,
+	}
+}
+
+// NewOwnedClient 业务作用：创建由客户端生命周期独占管理的标准HTTP连接池，提供无需宿主另建传输的普通远程调用。
+// 参数说明：
+// - config：调用总预算与容量。
+// - transport：独立连接与空闲预算；TLS使用系统信任，需自定义信任或代理时借用宿主传输。
+// 返回：无网络动作的自有客户端；完整校验失败不发布句柄，关闭只在真实调用排干后清理池连接。
+func NewOwnedClient(config Config, transport TransportConfig) (*Client, error) {
+	return newOwnedClient(config, transport, nil)
+}
+
+// NewOwnedDiscoveryClient 业务作用：组合自有HTTP连接池与宿主发现能力，同时提供内部和普通远程调用。
+// 参数说明：
+// - config：调用与发现目录的有限预算。
+// - transport：自有连接池配置。
+// - discovery：共享发现来源，只借用，不接管其注册和关闭责任。
+// 返回：双模式自有客户端；空发现或无效预算拒绝，不发生HTTP或发现请求。
+func NewOwnedDiscoveryClient(config Config, transport TransportConfig, discovery Discovery) (*Client, error) {
+	if nilDependency(discovery) {
+		return nil, ErrConfig
+	}
+	return newOwnedClient(config, transport, discovery)
+}
+
+// newOwnedClient 业务作用：先验证池配置再构造私有传输，发布前明确其唯一关闭责任。
+// 参数说明：
+// - config：客户端运行预算。
+// - options：连接池完整正预算。
+// - discovery：可选的借用发现来源。
+// 返回：独占传输的客户端；任意装配失败关闭尚未使用的池，不泄漏或修改借用资源。
+func newOwnedClient(config Config, options TransportConfig, discovery Discovery) (*Client, error) {
+	if options.ConnectTimeout <= 0 || options.ConnectTimeout > MaxTimeout || options.TLSHandshakeTimeout <= 0 || options.TLSHandshakeTimeout > MaxTimeout || options.IdleTimeout <= 0 || options.IdleTimeout > MaxTimeout || options.MaxIdleConnections <= 0 || options.MaxIdleConnections > MaxInFlight || options.MaxIdlePerHost <= 0 || options.MaxIdlePerHost > options.MaxIdleConnections || options.MaxConnectionsHost <= 0 || options.MaxConnectionsHost > MaxInFlight || options.MaxIdlePerHost > options.MaxConnectionsHost {
+		return nil, ErrConfig
+	}
+	dialer := &net.Dialer{
+		Timeout:   options.ConnectTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		DialContext:            dialer.DialContext,
+		ForceAttemptHTTP2:      true,
+		MaxIdleConns:           options.MaxIdleConnections,
+		MaxIdleConnsPerHost:    options.MaxIdlePerHost,
+		MaxConnsPerHost:        options.MaxConnectionsHost,
+		IdleConnTimeout:        options.IdleTimeout,
+		TLSHandshakeTimeout:    options.TLSHandshakeTimeout,
+		MaxResponseHeaderBytes: MaxHeaderBytes,
+		DisableCompression:     true,
+	}
+	client, err := newClient(config, transport, discovery)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, err
+	}
+	client.state.owned = transport
+	return client, nil
+}

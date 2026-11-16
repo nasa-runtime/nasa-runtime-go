@@ -1,10 +1,10 @@
 # HTTP客户端
 
-`nasa/nabase/httpclient` 提供共享HTTP传输、具名场景和服务发现调用。普通远程URL与内部服务使用同一套User-Agent、总期限、容量和响应预算。没有全局客户端缓存或隐式发现运行时。
+`nasa/nabase/httpclient` 提供共享HTTP传输、具名场景、服务发现调用和真实排干。普通远程URL与内部服务使用同一套User-Agent、总期限、容量和响应预算。没有全局客户端缓存或隐式发现运行时。
 
 ## 普通远程请求
 
-宿主创建并关闭Transport，客户端只借用它。业务为每次调用提供context：
+`NewClient`借用宿主创建并关闭的Transport。业务为每次调用提供context：
 
 ```go
 transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -67,6 +67,14 @@ response, err := caller.Do(ctx, request)
 
 客户端只调用一次借用的`RoundTripper`，不跟随重定向，不提供正文重放工厂。底层传输可能自行进行协议重试；`ErrTransport`表示结局不明，不能据此自动重放业务。不会隐式使用或修改`http.DefaultClient`、`http.DefaultTransport`及全局TLS信任。
 
-调用额度直到发现回调、RoundTrip、正文Read、两个方向的Body.Close及最终日志真实退出才归还。总期限在这些边界复验；忽略context或不关闭请求Body的实现会继续占用额度，组件不新建goroutine来伪装退出。当前借用客户端没有停机或资源关闭入口，宿主须等待自身调用退出后关闭资源。
+调用额度直到编码、发现回调、RoundTrip、正文Read、状态和解码回调、两个方向的Body.Close及最终日志真实退出才归还。总期限在这些边界复验；忽略context或不关闭请求Body的实现会继续占用额度，组件不新建goroutine来伪装退出。
+
+## 停机与连接池所有权
+
+`StopAdmission()`先永久拒绝新调用，首次返回true；它不等待日志、请求或资源关闭，也不取消已受理的业务。唯一后台过程继续承担排干与关闭，`Close(ctx)`先停止再观察它，等待超时只结束本次等待；稍后可再次Close，已经完成的结果优先于等待context取消。nil等待context拒绝且不改变准入。`Snapshot()`分别呈现AdmissionStopped、Active、Closed和OwnedTransport；同一ClientSet中的句柄共享原生命周期。
+
+`Close`在全部受理调用及其defer和最终日志实际退出后完成，并等待停止、关闭和等待恢复日志。停止后的新拒绝诊断不属于原已受理调用。借用的RoundTripper和Discovery不被修改或关闭，宿主在客户端排干后处置它们。关闭后不能重新开放，替换配置需装配新客户端。
+
+`NewOwnedClient(config, DefaultTransportConfig())`创建独立标准连接池；`NewOwnedDiscoveryClient`增加借用发现来源。默认2秒连接及TLS握手、90秒空闲、100总空闲连接、每主机10空闲及64总连接；正预算和各项关系在创建前验证。自有池使用系统TLS信任、启用HTTP/2、限制响应头为32KiB，不读取环境代理、不自动压缩或解压正文。需要自定义代理、CA或传输策略时使用借用入口。Close仅在真实排干后调用自有池的CloseIdleConnections，不停止远端服务。
 
 事件通过`nalog.For("nabase.httpclient")`输出，固定有限失败域保留抑制数和恢复事件。日志仅包含进程内client_id、固定原因、已知状态等，不默认展开URL、query、请求/响应头、正文或原始错误。

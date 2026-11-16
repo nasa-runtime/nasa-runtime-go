@@ -37,6 +37,8 @@ var (
 	ErrEncode            = errors.New("nabase/httpclient: request encoding failed")
 	ErrDecode            = errors.New("nabase/httpclient: JSON response decoding failed")
 	ErrEmptyResponse     = errors.New("nabase/httpclient: JSON response empty")
+	ErrClosed            = errors.New("nabase/httpclient: admission stopped")
+	ErrClose             = errors.New("nabase/httpclient: close incomplete")
 )
 
 type Config struct {
@@ -58,12 +60,20 @@ type clientState struct {
 	config    Config
 	transport http.RoundTripper
 	discovery Discovery
-	slots     chan struct{}
 	mu        sync.Mutex
+	active    int
+	stopped   bool
+	closed    bool
+	owned     *http.Transport
+	drained   chan struct{}
+	done      chan struct{}
+	closeErr  error
 	services  map[string]uint64
 	seed      maphash.Seed
 	failures  [17]nalog.EventGate
 	busy      nalog.EventGate
+	stopping  nalog.EventGate
+	waiting   nalog.EventGate
 }
 
 var clientSequence atomic.Uint64
@@ -130,7 +140,8 @@ func newClient(config Config, transport http.RoundTripper, discovery Discovery) 
 		config:    config,
 		transport: transport,
 		discovery: discovery,
-		slots:     make(chan struct{}, config.MaxInFlight),
+		drained:   make(chan struct{}),
+		done:      make(chan struct{}),
 		services:  make(map[string]uint64),
 		seed:      maphash.MakeSeed(),
 	}}

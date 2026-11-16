@@ -9,6 +9,7 @@ RuntimeProfile.NewRunRenewRequest冻结普通Run单次续租数据，RenewRun提
 RuntimeProfile.NewRunFinishRequest冻结普通Run的结果、摘要与重试预算，FinishRun在仍有效的普通attempt内提交一次持久完成；构造请求本身不提交。
 RuntimeProfile.NewRunRecoverRequest冻结普通Run过期恢复的共同材料，不依赖旧owner或token；RecoverRun按服务端到期证据撤销旧owner并推进持久状态，构造请求本身不裁决过期或恢复执行权。
 RuntimeProfile.NewRunAttempt提供显式普通attempt本地租约门禁：从调用前单调时刻扣除安全余量，只在旧窗口仍有效时采用续租；取消、失权和过期不能被迟到成功重新开放。
+NewOutcome冻结Handler的明确结果及有界摘要，NewRunFinishRequestFromOutcome按原任务声明及配置形成普通完成请求；结果构造不代表业务已经退出或终态提交成功。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -844,6 +845,16 @@ Run须仍为RUNNING，稳定身份、Worker、Run和定义两端来源、冻结�
 命令或解码异常返回ErrRunRecoverUnknown，不自动重发。Lua运行时错误不回滚：可能已经移除租约及串行槽但Run仍RUNNING，或已写终态却尚无Completion及保留期。随后得到STALE也不能解除原Unknown，入口不自动补偿部分发布。宿主保留持久对账责任，来源额度直到真实命令、完整解释及终态日志结束才归还；取消不丢弃已经完整收到的ACK。
 
 恢复只撤销持久执行权，不停止或证明旧Handler、子任务、defer及日志已经退出，不建立本地租约安全窗口，也不提供业务幂等或自动监督。事件通过固定有限来源记录拒绝、Unknown和恢复，不输出Run、执行器、token、摘要或原始错误正文；NOT_DUE为正常未到期观察，STALE为索引检查事实。
+
+## Handler业务结果
+
+`job.NewOutcome(code, summary)`冻结SUCCESS、RETRY、FAIL_PERMANENT、CANCELLED或TIMEOUT结果。零值及未知码拒绝，summary必须是最多MaxRunFinishInputBytes的合法UTF-8文本，构造时完整保留，不提前按某份运行配置截断。结果码表达当前业务判定；RETRY仍由持久次数与删除策略裁决，不保证一定再执行。
+
+`Outcome.Description()`显式交付Code和Summary的独立值副本，默认格式化、结构日志和JSON不展开业务结果。空或零句柄不能作为默认成功使用。调用方负责排除摘要中的凭据或敏感载荷；组件不把任意error、panic或动态类型声明隐式转换为摘要。
+
+`profile.NewRunFinishRequestFromOutcome(declaration, runID, attemptToken, outcome)`复用普通完成请求的来源、角色、Run、token及完整运行参数检查。摘要按该profile的MaxResultSummaryBytes在UTF-8字符边界截断，形成原10键14参数的冻结请求；同一Outcome可由不同明确配置各自生成请求，不能通过改写Description改变原结果。
+
+以上构造均无Redis调用，不执行Handler、不证明业务真实退出，也不建立执行权或完成远端CAS。宿主须在真实业务及资源退出后，使用对应attempt的原声明与token提交FinishRun；完整持久回执、Unknown及本地关闭各自保留原语义。
 
 ## 普通attempt本地租约门禁
 

@@ -50,6 +50,7 @@ type handlerRunKey struct {
 }
 
 type handlerExecutorState struct {
+	admission *ordinaryAdmission
 	mu        sync.Mutex
 	catalog   *handlerCatalogState
 	renewing  bool
@@ -170,7 +171,7 @@ func (s *handlerExecutorState) admit(ctx context.Context, request *RunStartReque
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.stopped || s.admission.closed() {
 		return nil, ErrHandlerAdmission
 	}
 	if _, exists := s.runs[key]; exists {
@@ -207,6 +208,7 @@ func (e *HandlerExecutor) StopAdmission() error {
 	s.mu.Lock()
 	changed := !s.stopped
 	// 准入撤销必须先于输出，阻塞日志不能让后续领取越过停机边界。
+	s.admission.close()
 	s.stopped = true
 	s.mu.Unlock()
 	if changed {
@@ -227,7 +229,7 @@ func (e *HandlerExecutor) Status() (HandlerExecutorStatus, error) {
 	defer s.mu.Unlock()
 	config := s.catalog.profile.description.Config
 	return HandlerExecutorStatus{
-		Accepting:        !s.stopped,
+		Accepting:        !s.stopped && !s.admission.closed(),
 		Capacity:         int(config.ExecutorCapacity),
 		WorkerCapacity:   int(config.HandlerCapacity),
 		Active:           s.active,

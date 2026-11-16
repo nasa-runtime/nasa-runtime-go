@@ -54,6 +54,10 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 				s.observeAuthorityExpiry()
 			}
 		}
+		if err != nil {
+			// 本次心跳失败后节点不再进入新业务，已有业务仍依原窗口排干。
+			s.admission.close()
+		}
 		s.observeHeartbeat(result, err)
 		if !expired && s.recheckLiveness() {
 			s.observeAuthorityExpiry()
@@ -117,6 +121,7 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 		} else if err == ErrExecutorHeartbeatRejected {
 			// 已知失权、过期或保护拒绝必须先关闭新登记，日志不能延迟撤权，也不能把旧截止当作新授权。
 			s.mu.Lock()
+			s.admission.close()
 			s.withdrawn = true
 			s.mu.Unlock()
 		}

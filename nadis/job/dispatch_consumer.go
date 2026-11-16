@@ -56,6 +56,7 @@ type dispatchBinding struct {
 }
 
 type dispatchConsumerState struct {
+	admission *ordinaryAdmission
 	mu        sync.Mutex
 	catalog   *handlerCatalogState
 	executor  *handlerExecutorState
@@ -192,7 +193,7 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string) (*d
 	s.executor.mu.Lock()
 	closed := s.executor.stopped
 	s.executor.mu.Unlock()
-	if s.stopped || closed {
+	if s.stopped || s.admission.closed() || closed {
 		return nil, ErrHandlerAdmission
 	}
 	config := s.catalog.profile.description.Config
@@ -228,6 +229,7 @@ func (c *DispatchConsumer) StopAdmission() error {
 	s.mu.Lock()
 	changed := !s.stopped
 	// 两层准入在日志之前同时关门，阻塞输出不能让已经停止的消费器重新调用新业务。
+	s.admission.close()
 	s.stopped = true
 	s.executor.mu.Lock()
 	s.executor.stopped = true
@@ -253,7 +255,7 @@ func (c *DispatchConsumer) Status() (DispatchConsumerStatus, error) {
 	defer s.executor.mu.Unlock()
 	config := s.catalog.profile.description.Config
 	return DispatchConsumerStatus{
-		Accepting:      !s.stopped && !s.executor.stopped,
+		Accepting:      !s.stopped && !s.executor.stopped && !s.admission.closed(),
 		Capacity:       int(config.ExecutorCapacity),
 		WorkerCapacity: int(config.HandlerCapacity),
 		Active:         s.active,

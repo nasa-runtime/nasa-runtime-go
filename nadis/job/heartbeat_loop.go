@@ -232,6 +232,7 @@ func (s *heartbeatLoopState) stopHeartbeatLoop() bool {
 	changed := !s.stopped
 	// 只有实际owner可以撤销节点，未启动或抢占失败的句柄不能干扰已有健康循环。
 	if r.heartbeatLoop == s {
+		r.admission.close()
 		r.withdrawn = true
 	}
 	if changed {

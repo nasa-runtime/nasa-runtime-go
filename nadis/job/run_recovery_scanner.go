@@ -60,6 +60,7 @@ type RunRecoveryScanResult struct {
 }
 
 type runRecoveryScannerState struct {
+	admission    *ordinaryAdmission
 	profile      *runtimeProfileState
 	declarations map[string]*executorDeclarationState
 	mu           sync.Mutex
@@ -131,7 +132,7 @@ func (c *RunRecoveryScanner) ScanOnce(ctx context.Context, shard, limit uint32) 
 		return nil, err
 	}
 	s.mu.Lock()
-	if s.stopped {
+	if s.stopped || s.admission.closed() {
 		s.mu.Unlock()
 		s.observeRecoveryScan(nil, ErrRunRecoveryScannerStopped)
 		return nil, ErrRunRecoveryScannerStopped
@@ -153,6 +154,7 @@ func (c *RunRecoveryScanner) ScanOnce(ctx context.Context, shard, limit uint32) 
 			err = ErrRunRecoveryScannerUnknown
 			s.mu.Lock()
 			// 异常发生在恢复调用范围内时可能已有撤权副作用，先关闭准入并保留未解决事实再记录日志。
+			s.admission.close()
 			s.stopped = true
 			if progress.publicationPending {
 				s.unsettled = true
@@ -193,7 +195,7 @@ func (s *runRecoveryScannerState) endRecoveryScan() {
 func (s *runRecoveryScannerState) recoveryScanAdmission() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if s.stopped || s.admission.closed() {
 		return ErrRunRecoveryScannerStopped
 	}
 	return nil
@@ -209,6 +211,7 @@ func (c *RunRecoveryScanner) StopAdmission() error {
 	s := c.state
 	s.mu.Lock()
 	changed := !s.stopped
+	s.admission.close()
 	s.stopped = true
 	s.mu.Unlock()
 	if changed {
@@ -260,7 +263,7 @@ func (c *RunRecoveryScanner) Snapshot() (RunRecoveryScannerStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return RunRecoveryScannerStatus{
-		Accepting: !s.stopped,
+		Accepting: !s.stopped && !s.admission.closed(),
 		Active:    s.active,
 		Unsettled: s.unsettled,
 	}, nil

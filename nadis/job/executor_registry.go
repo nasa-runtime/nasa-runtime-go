@@ -39,6 +39,7 @@ type ExecutorRegistryStatus struct {
 }
 
 type executorRegistryState struct {
+	admission             *ordinaryAdmission
 	profile               *runtimeProfileState
 	identity              *executorIdentityState
 	declarations          []*executorDeclarationState
@@ -137,6 +138,7 @@ func (r *ExecutorRegistry) StopAdmission() error {
 	s.mu.Lock()
 	changed := !s.withdrawn
 	// 先撤销本地授权再解锁和输出日志，阻塞日志不能让另一个调用重新开放登记。
+	s.admission.close()
 	s.withdrawn = true
 	s.mu.Unlock()
 	if changed {
@@ -183,6 +185,10 @@ func (s *executorRegistryState) begin(registering bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if registering {
+		if s.admission.closed() {
+			// 装配节点已经关闭时不能再登记，但排干心跳由独立入口继续保留原窗口。
+			return ErrExecutorWithdrawn
+		}
 		if err := s.checkLivenessLocked(time.Now()); err != nil {
 			return err
 		}
@@ -215,6 +221,9 @@ func (s *executorRegistryState) authorize(request executorRegistryRequest) error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !request.unregister {
+		if s.admission.closed() {
+			return ErrExecutorWithdrawn
+		}
 		if err := s.checkLivenessLocked(time.Now()); err != nil {
 			return err
 		}

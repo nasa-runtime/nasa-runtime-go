@@ -94,6 +94,7 @@ func (s *runRecoveryScannerState) acceptRecoveryObservation(result *RunRecoverRe
 	defer s.mu.Unlock()
 	if err == ErrRunRecoverUnknown {
 		// 撤权命令可能已经生效，必须在任何日志之前禁止后续恢复并保留持久核对责任。
+		s.admission.close()
 		s.stopped, s.unsettled = true, true
 		return
 	}
@@ -101,6 +102,7 @@ func (s *runRecoveryScannerState) acceptRecoveryObservation(result *RunRecoverRe
 		code := result.description.Code
 		if code != RunRecoverOK && code != RunRecoverStale && code != RunRecoverNotDue {
 			// 合同、存储、时钟或fencing证据不成立时不能继续处理其它候选，完整拒绝仍不是未知副作用。
+			s.admission.close()
 			s.stopped = true
 		}
 	}

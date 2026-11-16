@@ -48,6 +48,8 @@ func (p *RuntimeProfile) StartSerialRun(ctx context.Context, request *RunStartRe
 			_ = recover()
 			result, err = nil, ErrRunStartUnknown
 		}
+		// 串行槽或派发可能已改变，先保护同节点其它阶段，不能等待未知诊断输出。
+		protectOrdinaryUnknown(ctx, err)
 		s.observeSerialRunStart(result, err)
 	}()
 	if decision := s.serialStartBusy.Recovery(); decision.Emit {

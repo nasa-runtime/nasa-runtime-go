@@ -22,6 +22,7 @@ func (s *heartbeatLoopState) heartbeatLoopWindow() (time.Duration, error) {
 	}
 	remaining := r.remainingLocked(time.Now())
 	if remaining <= 0 {
+		r.admission.close()
 		r.authorityExpired, r.withdrawn = true, true
 		return 0, ErrExecutorAuthorityExpired
 	}

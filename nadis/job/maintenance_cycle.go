@@ -29,7 +29,7 @@ func (s *maintenanceLoopState) maintenanceProtection() (bool, bool) {
 	defer s.schedule.mu.Unlock()
 	s.recovery.mu.Lock()
 	defer s.recovery.mu.Unlock()
-	return s.stopped || s.schedule.stopped || s.recovery.stopped, s.unsettled || s.schedule.unsettled || s.recovery.unsettled
+	return s.admission.closed() || s.stopped || s.schedule.stopped || s.recovery.stopped, s.unsettled || s.schedule.unsettled || s.recovery.unsettled
 }
 
 // maintenanceAdmission 业务作用：在进入下一持久阶段前复验原loop准入，阻止停止后从已完成阶段继续推进后续写入。
@@ -50,7 +50,7 @@ func (s *maintenanceLoopState) maintenanceAdmission(ctx context.Context) error {
 // 返回：已受理且最多30秒总预算的唯一调用；停止后不建立新实际周期。
 func (s *maintenanceLoopState) startMaintenanceCycle(parent context.Context, index int) (*maintenanceCycle, error) {
 	s.mu.Lock()
-	if s.stopped {
+	if s.stopped || s.admission.closed() {
 		s.mu.Unlock()
 		return nil, ErrMaintenanceLoopStopped
 	}

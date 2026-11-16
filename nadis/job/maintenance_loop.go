@@ -45,6 +45,7 @@ type MaintenanceLoopStatus struct {
 }
 
 type maintenanceLoopState struct {
+	admission  *ordinaryAdmission
 	profile    *runtimeProfileState
 	schedule   *scheduleScannerState
 	recovery   *runRecoveryScannerState
@@ -168,10 +169,10 @@ func (s *maintenanceLoopState) reserveMaintenanceLoop() error {
 	defer p.maintenanceMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped || s.started && !s.active {
+	if s.stopped || s.admission.closed() || s.started && !s.active {
 		return ErrMaintenanceLoopStopped
 	}
-	if s.active || p.maintenanceLoop != nil {
+	if s.active || p.maintenanceLoop != nil || p.ordinaryNode != nil && p.ordinaryNode.maintenance != s {
 		return ErrMaintenanceLoopBusy
 	}
 	// 唯一活动占用先于worker启动，直到其所有最终日志真实退出才允许其它句柄接替。
@@ -196,6 +197,7 @@ func (s *maintenanceLoopState) stopMaintenanceLoop(force bool) bool {
 	s.recovery.stopped = true
 	s.recovery.mu.Unlock()
 	if changed {
+		s.admission.close()
 		s.stopped = true
 		close(s.stop)
 	}
@@ -282,7 +284,7 @@ func (l *MaintenanceLoop) Snapshot() (MaintenanceLoopStatus, error) {
 	return MaintenanceLoopStatus{
 		Started:          s.started,
 		Active:           s.active,
-		Stopped:          s.stopped || s.schedule.stopped || s.recovery.stopped,
+		Stopped:          s.admission.closed() || s.stopped || s.schedule.stopped || s.recovery.stopped,
 		Unsettled:        s.unsettled || s.schedule.unsettled || s.recovery.unsettled,
 		Calling:          s.calling,
 		Shards:           len(s.shards),

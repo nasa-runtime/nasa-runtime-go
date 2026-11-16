@@ -54,6 +54,7 @@ func (s *scheduleScannerState) scanScheduleRounds(ctx context.Context, shard uin
 				if commandErr == ErrDueBatchUnknown {
 					// 低层日志尚未开始，先发布未知保护，日志阻塞期间也不能显示为继续接受新轮次。
 					s.mu.Lock()
+					s.admission.close()
 					s.stopped, s.unsettled = true, true
 					s.mu.Unlock()
 					return
@@ -61,6 +62,7 @@ func (s *scheduleScannerState) scanScheduleRounds(ctx context.Context, shard uin
 				for _, item := range reply.Items {
 					if item.Code == DueFireSourceMismatch || item.Code == DueFireDefinitionMismatch || item.Code == DueFireStorageMismatch || item.Code == DueFireClockMismatch {
 						s.mu.Lock()
+						s.admission.close()
 						s.stopped = true
 						s.mu.Unlock()
 						return
@@ -94,6 +96,7 @@ func (s *scheduleScannerState) scanScheduleRounds(ctx context.Context, shard uin
 			if protected {
 				// 合同或存储证据不成立时停止后续批次，完整同批已确认事实仍保留，不能用重算掩盖保护拒绝。
 				s.mu.Lock()
+				s.admission.close()
 				s.stopped = true
 				s.mu.Unlock()
 				return ErrScheduleScannerRejected

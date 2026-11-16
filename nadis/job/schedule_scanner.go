@@ -72,6 +72,7 @@ type scheduleScanHint struct {
 }
 
 type scheduleScannerState struct {
+	admission   *ordinaryAdmission
 	mu          sync.Mutex
 	profile     *runtimeProfileState
 	definitions map[string]*definitionState
@@ -163,7 +164,7 @@ func (c *ScheduleScanner) ScanOnce(ctx context.Context, shard uint32) (result *S
 		return nil, ErrScheduleScanner
 	}
 	s.mu.Lock()
-	if s.stopped {
+	if s.stopped || s.admission.closed() {
 		s.mu.Unlock()
 		s.observeScheduleScanner(nil, ErrScheduleScannerStopped)
 		return nil, ErrScheduleScannerStopped
@@ -186,12 +187,14 @@ func (c *ScheduleScanner) ScanOnce(ctx context.Context, shard uint32) (result *S
 			err = ErrScheduleScannerUnknown
 			// 非正常退出不能继续受理新轮次；已进入发布调用时保留可能未交付的持久事实。
 			s.mu.Lock()
+			s.admission.close()
 			s.stopped = true
 			s.mu.Unlock()
 		}
 		if progress.publicationPending {
 			// 撤销准入必须先于任何日志，未知批次不能被下一轮读取或命令自动重放。
 			s.mu.Lock()
+			s.admission.close()
 			s.stopped, s.unsettled = true, true
 			s.mu.Unlock()
 			progress.view.Uncertain = true
@@ -220,7 +223,7 @@ func (s *scheduleScannerState) endScheduleScan() {
 // 返回：准入已关闭时固定拒绝；检查不能取消已经受理的真实低层调用。
 func (s *scheduleScannerState) scheduleAdmission() error {
 	s.mu.Lock()
-	stopped := s.stopped
+	stopped := s.stopped || s.admission.closed()
 	s.mu.Unlock()
 	if stopped {
 		return ErrScheduleScannerStopped
@@ -238,6 +241,7 @@ func (c *ScheduleScanner) StopAdmission() error {
 	s := c.state
 	s.mu.Lock()
 	changed := !s.stopped
+	s.admission.close()
 	s.stopped = true
 	s.mu.Unlock()
 	if changed {
@@ -288,7 +292,7 @@ func (c *ScheduleScanner) Snapshot() (ScheduleScannerStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return ScheduleScannerStatus{
-		Accepting:   !s.stopped,
+		Accepting:   !s.stopped && !s.admission.closed(),
 		Active:      s.active,
 		Unsettled:   s.unsettled,
 		Definitions: len(s.definitions),

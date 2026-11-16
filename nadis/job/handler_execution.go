@@ -276,6 +276,7 @@ func (c *handlerCall) end() {
 	if c.unsettled || !c.returned {
 		s.mu.Lock()
 		// 持久结局不明时不能再领取新的业务；Run坐标只保留在容量上界内，等待显式远端核对。
+		s.admission.close()
 		s.stopped = true
 		if c.unsettled {
 			s.runs[c.key] = true

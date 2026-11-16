@@ -133,7 +133,7 @@ func (l *DispatchLoop) Run(ctx context.Context) (err error) {
 // 返回：取得单生命期责任为nil；停止、重启、活动消费者或其它loop均拒绝，不读取消息或改变其所有权。
 func (s *dispatchLoopState) reserveDispatchLoop() error {
 	s.mu.Lock()
-	closed, active := s.stopped || s.started && !s.active, s.active
+	closed, active := s.consumer.admission.closed() || s.stopped || s.started && !s.active, s.active
 	s.mu.Unlock()
 	if closed {
 		return ErrDispatchLoopStopped
@@ -155,7 +155,7 @@ func (s *dispatchLoopState) reserveDispatchLoop() error {
 	defer c.executor.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped || c.stopped || c.executor.stopped || s.started && !s.active {
+	if s.consumer.admission.closed() || s.stopped || c.stopped || c.executor.stopped || s.started && !s.active {
 		return ErrDispatchLoopStopped
 	}
 	if s.active || c.loop != nil || c.active != 0 {
@@ -180,6 +180,7 @@ func (s *dispatchLoopState) stopDispatchLoop(force bool) bool {
 	changed := !s.stopped
 	if c.loop == s {
 		// 两层新准入必须在取消和日志之前同时关闭，原在跑Handler的续租与真实退出仍由其owner承担。
+		c.admission.close()
 		c.stopped, c.executor.stopped = true, true
 	}
 	if changed {
@@ -270,7 +271,7 @@ func (l *DispatchLoop) Snapshot() (DispatchLoopStatus, error) {
 	return DispatchLoopStatus{
 		Started:   s.started,
 		Active:    s.active,
-		Stopped:   s.stopped,
+		Stopped:   s.stopped || s.consumer.admission.closed(),
 		Unsettled: s.unsettled,
 		Workers:   s.workers,
 		Calling:   s.calling,

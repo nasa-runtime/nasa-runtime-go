@@ -55,6 +55,8 @@ func (p *RuntimeProfile) StartParallelRun(ctx context.Context, request *RunStart
 			_ = recover()
 			result, err = nil, ErrRunStartUnknown
 		}
+		// 领取可能已改变owner或fence，节点共同保护必须先于任何未知诊断生效。
+		protectOrdinaryUnknown(ctx, err)
 		s.observeParallelRunStart(result, err)
 	}()
 	if decision := s.parallelStartBusy.Recovery(); decision.Emit {

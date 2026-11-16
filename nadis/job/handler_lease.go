@@ -165,6 +165,7 @@ func (s *handlerLeaseSupervision) protect() {
 	owner.mu.Unlock()
 	executor := s.call.executor
 	executor.mu.Lock()
+	executor.admission.close()
 	executor.stopped = true
 	executor.mu.Unlock()
 	s.call.cancel(ErrHandlerAuthority)

@@ -55,6 +55,8 @@ func (p *RuntimeProfile) FinishRun(ctx context.Context, request *RunFinishReques
 			_ = recover()
 			result, err = nil, ErrRunFinishUnknown
 		}
+		// 完成可能已推进重试或串行队首，先保留节点未决责任，避免日志期间继续新业务。
+		protectOrdinaryUnknown(ctx, err)
 		s.observeRunFinish(result, err)
 	}()
 	if decision := s.runFinishBusy.Recovery(); decision.Emit {

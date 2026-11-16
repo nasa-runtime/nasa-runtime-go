@@ -68,6 +68,8 @@ func (p *RuntimeProfile) renewRun(ctx context.Context, request *RunRenewRequest,
 		if observer != nil {
 			observer.observeManagedRenewalReply(result, err)
 		}
+		// 原续租owner已先处理回执，节点共同门禁也必须在低层未知日志之前关闭。
+		protectOrdinaryUnknown(ctx, err)
 		s.observeRunRenew(result, err)
 	}()
 	if decision := s.runRenewBusy.Recovery(); decision.Emit {

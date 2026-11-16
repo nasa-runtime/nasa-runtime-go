@@ -48,7 +48,7 @@ func (p *dispatchPoll) consume(ctx context.Context) (*DispatchResult, error) {
 		s.runs[p.runKey] = false
 		p.hasRun = true
 	}
-	stopped := s.stopped
+	stopped := s.stopped || s.admission.closed()
 	s.mu.Unlock()
 	index, known := s.catalog.byJob[reply.jobName]
 	compatible := known && s.bindings[index].worker == binding.worker
@@ -180,6 +180,7 @@ func (p *dispatchPoll) deferralRequest() (*RunDeferRequest, error) {
 func (p *dispatchPoll) protect() {
 	s := p.consumer
 	s.mu.Lock()
+	s.admission.close()
 	s.stopped = true
 	s.executor.mu.Lock()
 	s.executor.stopped = true

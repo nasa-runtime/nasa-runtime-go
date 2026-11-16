@@ -32,6 +32,7 @@ func (r *ExecutorRegistry) Liveness() (result ExecutorLiveness, err error) {
 			HeartbeatRevision: s.authorityRevision,
 		}
 		if result.Remaining == 0 {
+			s.admission.close()
 			s.authorityExpired, s.withdrawn = true, true
 			result, err = ExecutorLiveness{}, ErrExecutorAuthorityExpired
 		}
@@ -65,6 +66,7 @@ func (s *executorRegistryState) remainingLocked(now time.Time) time.Duration {
 func (s *executorRegistryState) checkLivenessLocked(now time.Time) error {
 	if s.authorityExpired || (!s.authorityStarted.IsZero() && s.remainingLocked(now) == 0) {
 		// 过期是本实例的终态；远端迟到成功不能重新开放本地入口，全部注销责任继续保留。
+		s.admission.close()
 		s.authorityExpired, s.withdrawn = true, true
 		return ErrExecutorAuthorityExpired
 	}
@@ -83,16 +85,19 @@ func (s *executorRegistryState) checkLivenessLocked(now time.Time) error {
 func (s *executorRegistryState) adoptLivenessLocked(started time.Time, remainingMillis, revision int64) error {
 	now := time.Now()
 	if s.authorityExpired || (!s.authorityStarted.IsZero() && s.remainingLocked(now) == 0) {
+		s.admission.close()
 		s.authorityExpired, s.withdrawn = true, true
 		return ErrExecutorAuthorityExpired
 	}
 	if remainingMillis <= 0 || remainingMillis > MaxRuntimeDurationMillis {
+		s.admission.close()
 		s.authorityExpired, s.withdrawn = true, true
 		return ErrExecutorAuthorityExpired
 	}
 	budget := time.Duration(remainingMillis) * time.Millisecond
 	elapsed := now.Sub(started)
 	if elapsed < 0 || elapsed >= budget {
+		s.admission.close()
 		s.authorityExpired, s.withdrawn = true, true
 		return ErrExecutorAuthorityExpired
 	}

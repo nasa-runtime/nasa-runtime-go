@@ -55,6 +55,8 @@ func (p *RuntimeProfile) DeferRun(ctx context.Context, request *RunDeferRequest)
 			_ = recover()
 			result, err = nil, ErrRunDeferUnknown
 		}
+		// ACK及可见性可能已改变，先保留节点未知责任，不能让阻塞诊断开放后续消费。
+		protectOrdinaryUnknown(ctx, err)
 		s.observeRunDefer(result, err)
 	}()
 	s.recoverRunDeferCapacity()

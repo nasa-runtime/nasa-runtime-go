@@ -416,8 +416,7 @@ handoff = function()
     return redis.call('ZCARD', waitqKey) == 0
 end
 
--- 第一段：waitq。成员按逻辑时刻有序，旧存量必然先出队；fence 外成员说明该任务已被更高修订号
--- 重新登记且旧存量已清完，放回并视为本段收敛完成。
+-- waitq按逻辑时刻处理旧存量；更高修订的终态或缺席队首只清坐标，首个有效新队首仍保持持有者门禁。
 local waitqClean = false
 for index = 1, batch do
     if handoffQueued then
@@ -434,10 +433,12 @@ for index = 1, batch do
         break
     end
     local runKey = prefix .. 'run:' .. entry[1]
-    if not fenced(runKey) then
+    local state = redis.call('HGET', runKey, 'state')
+    -- 终态或缺席队首已无可执行事实，只解除坐标，不能因新修订而把它重新排回队首。
+    if state and not terminalState(state) and not fenced(runKey) then
         -- 旧 owner 已被收敛且槽位空闲时，reaper 承担最后一次队首唤醒；
         -- 槽位仍有主时保留原顺序，由真正的 owner 结束后移交。
-        if redis.call('HGET', runKey, 'state') == 'BLOCKED'
+        if state == 'BLOCKED'
                 and not redis.call('HGET', runningKey, jobName) then
             redis.call('HSET', runKey, 'state', 'QUEUED', 'nextVisibleAt', now)
             redis.call('ZADD', KEYS[2], now, entry[1])
@@ -447,7 +448,6 @@ for index = 1, batch do
         waitqClean = true
         break
     end
-    local state = redis.call('HGET', runKey, 'state')
     if state == 'BLOCKED' or state == 'QUEUED' or state == 'RETRY_WAIT' then
         terminate(entry[1], runKey, false)
     end

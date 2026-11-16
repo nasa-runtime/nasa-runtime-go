@@ -1,0 +1,237 @@
+package httpclient
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/textproto"
+	"strings"
+)
+
+// Do 业务作用：在同一次总预算与真实并发额度内选址并执行一次HTTP传输，保留完整响应和全部读取、关闭及日志责任。
+// 参数说明：
+// - ctx：调用方的存活上下文；无期限时仍受冻结客户端总超时约束。
+// - request：由NewRequest冻结的普通、强制外部或显式服务意图，允许并发复用但不能从描述反向重建权限。
+// 返回：完整读取的响应；非2xx同时带ErrStatus，关闭失败仍保留已收到的完整事实并带ErrBodyClose。其它失败可能已发出请求，无自动重试或重定向。底层传输内部行为归宿主传输合同；取消不等于Body、传输或日志已经退出。
+func (c *Client) Do(ctx context.Context, request *Request) (response *Response, err error) {
+	if c == nil || c.state == nil {
+		return nil, ErrClient
+	}
+	s := c.state
+	if request == nil || request.state == nil || len(request.state.body) > s.config.MaxRequestBytes {
+		s.observe(nil, ErrRequest)
+		return nil, ErrRequest
+	}
+	if ctx == nil {
+		s.observe(nil, ErrContext)
+		return nil, ErrContext
+	}
+	if cause := ctx.Err(); cause != nil {
+		err = newCallError(ErrContext, cause)
+		s.observe(nil, err)
+		return nil, err
+	}
+	select {
+	case s.slots <- struct{}{}:
+	default:
+		s.observe(nil, ErrBusy)
+		return nil, ErrBusy
+	}
+	// 真实额度覆盖后续所有defer、正文关闭与终态日志，等待取消不能提前归还。
+	defer func() {
+		<-s.slots
+	}()
+	mainDone := false
+	abnormalKind := ErrDiscovery
+	closeStarted, closeDone := false, false
+	var outgoing *requestBody
+	var incoming io.ReadCloser
+	defer func() {
+		if !mainDone || incoming != nil && !closeDone {
+			_ = recover()
+			if incoming != nil && closeStarted && !closeDone {
+				err = newCallError(ErrBodyClose, err)
+			} else {
+				err = newCallError(abnormalKind, err)
+			}
+		}
+		s.observe(response, err)
+	}()
+	defer func() {
+		// RoundTrip可以在返回后异步关闭请求正文，响应结束并不能代替这个独立的真实退出信号。
+		if outgoing != nil {
+			<-outgoing.done
+		}
+	}()
+	defer func() {
+		if incoming != nil {
+			closeStarted = true
+			if closeErr := incoming.Close(); closeErr != nil {
+				err = newCallError(ErrBodyClose, errors.Join(err, closeErr))
+			}
+			closeDone = true
+		}
+	}()
+	callContext, cancel := context.WithTimeout(ctx, s.config.Timeout)
+	defer cancel()
+	s.observeCapacityRecovery()
+	if cause := callContext.Err(); cause != nil {
+		mainDone = true
+		return nil, newCallError(ErrContext, cause)
+	}
+	plan := request.state
+	target, resolveErr := s.resolveTarget(callContext, plan)
+	if resolveErr != nil {
+		mainDone = true
+		return nil, resolveErr
+	}
+	var body io.Reader
+	if len(plan.body) > 0 {
+		outgoing = newRequestBody(plan.body)
+		body = outgoing
+	}
+	rawRequest, buildErr := http.NewRequestWithContext(callContext, plan.method, target.String(), body)
+	if buildErr != nil {
+		// 尚未把正文交给传输，构造拒绝时由本调用解除自己的内存读取责任。
+		if outgoing != nil {
+			_ = outgoing.Close()
+		}
+		mainDone = true
+		return nil, newCallError(ErrRequest, buildErr)
+	}
+	rawRequest.Header = plan.headers.Clone()
+	rawRequest.ContentLength = int64(len(plan.body))
+	// 不提供正文重放工厂，组件只调用一次RoundTrip；不把底层错误当成确定未发送。
+	rawRequest.GetBody = nil
+	if cause := callContext.Err(); cause != nil {
+		if outgoing != nil {
+			_ = outgoing.Close()
+		}
+		mainDone = true
+		return nil, newCallError(ErrContext, cause)
+	}
+	abnormalKind = ErrTransport
+	raw, transportErr := s.transport.RoundTrip(rawRequest)
+	if raw != nil {
+		incoming = raw.Body
+	}
+	if transportErr != nil {
+		mainDone = true
+		return nil, newCallError(ErrTransport, errors.Join(transportErr, callContext.Err()))
+	}
+	abnormalKind = ErrResponse
+	if raw == nil || incoming == nil || raw.StatusCode < 200 || raw.StatusCode > 999 || len(raw.Proto) > 16 {
+		mainDone = true
+		return nil, ErrResponse
+	}
+	// HEAD和无正文状态的Content-Length描述目标表示，不是本次实际接收的正文预算。
+	if plan.method != http.MethodHead && raw.StatusCode != http.StatusNotModified && raw.StatusCode != http.StatusNoContent && raw.ContentLength > int64(s.config.MaxResponseBytes) {
+		mainDone = true
+		return nil, ErrResponseLimit
+	}
+	data, readErr := io.ReadAll(io.LimitReader(&responseReader{
+		ctx:    callContext,
+		reader: incoming,
+	}, int64(s.config.MaxResponseBytes)+1))
+	if len(data) > s.config.MaxResponseBytes {
+		mainDone = true
+		return nil, ErrResponseLimit
+	}
+	if readErr != nil {
+		mainDone = true
+		return nil, newCallError(ErrResponse, errors.Join(readErr, callContext.Err()))
+	}
+	budget := responseHeaderBudget{}
+	headers, headerErr := freezeResponseHeaders(raw.Header, &budget)
+	if headerErr != nil {
+		mainDone = true
+		return nil, headerErr
+	}
+	trailers, trailerErr := freezeResponseHeaders(raw.Trailer, &budget)
+	if trailerErr != nil {
+		mainDone = true
+		return nil, trailerErr
+	}
+	response = &Response{
+		StatusCode: raw.StatusCode,
+		Proto:      strings.Clone(raw.Proto),
+		Headers:    headers,
+		Trailers:   trailers,
+		Body:       data,
+	}
+	mainDone = true
+	if raw.StatusCode < 200 || raw.StatusCode >= 300 {
+		return response, &StatusError{StatusCode: raw.StatusCode}
+	}
+	return response, nil
+}
+
+// Get 业务作用：通过统一请求入口执行普通URL或lb服务GET，复用User-Agent、查询、发现和响应责任规则。
+// 参数说明：
+// - ctx：同一次调用总预算的父上下文。
+// - target：HTTP(S)或lb目标；需要业务请求头或查询集合时使用NewRequest和Do。
+// 返回：完整原始响应及固定错误，所有资源真实退出前不返回。
+func (c *Client) Get(ctx context.Context, target string) (*Response, error) {
+	request, err := NewRequest(RequestConfig{URL: target})
+	if err != nil {
+		return nil, err
+	}
+	return c.Do(ctx, request)
+}
+
+type responseHeaderBudget struct {
+	fields int
+	values int
+	bytes  int
+}
+
+// freezeResponseHeaders 业务作用：在正文完成后保留有限响应头和trailer元数据，拒绝异常别名与无界响应结构。
+// 参数说明：
+// - headers：传输完成后不再修改的本次响应头。
+// - budget：响应头与trailer共同使用的有限保留预算。
+// 返回：独立副本；非法内容或共享预算超限拒绝，不输出字段或正文。
+func freezeResponseHeaders(headers http.Header, budget *responseHeaderBudget) (http.Header, error) {
+	if len(headers) > MaxHeaderFields-budget.fields {
+		return nil, ErrResponseLimit
+	}
+	budget.fields += len(headers)
+	result := make(http.Header, len(headers))
+	for key, values := range headers {
+		if key == "" || len(key) > 128 {
+			return nil, ErrResponse
+		}
+		if len(key) > MaxHeaderBytes-budget.bytes || len(values) > MaxHeaderValues-budget.values {
+			return nil, ErrResponseLimit
+		}
+		budget.bytes += len(key)
+		budget.values += len(values)
+		for index := 0; index < len(key); index++ {
+			value := key[index]
+			if !(value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' || value >= '0' && value <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", rune(value))) {
+				return nil, ErrResponse
+			}
+		}
+		canonical := textproto.CanonicalMIMEHeaderKey(key)
+		if _, exists := result[canonical]; exists {
+			return nil, ErrResponse
+		}
+		for _, value := range values {
+			if len(value) > MaxHeaderBytes-budget.bytes {
+				return nil, ErrResponseLimit
+			}
+			budget.bytes += len(value)
+			for index := 0; index < len(value); index++ {
+				if value[index] < 32 && value[index] != '\t' || value[index] == 127 {
+					return nil, ErrResponse
+				}
+			}
+		}
+		owned := make([]string, len(values))
+		for index, value := range values {
+			owned[index] = strings.Clone(value)
+		}
+		result[strings.Clone(canonical)] = owned
+	}
+	return result, nil
+}

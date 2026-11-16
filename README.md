@@ -84,7 +84,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | 并发隔离、等待超时和指标流 |
 | [naws](naws/README.md) | `nasa/naws` | TCP/WebSocket/Socket.IO 与 Redis 通知 |
 | [naws-proto](naws-proto/README.md) | `nasa/naws-proto` | 长连接消息和控制结构编解码、有界FAST_FIXED primitive布局计划 |
-| [nabase](nabase/README.md) | `nasa/nabase` | 响应壳与 nabase/date 日期工具 |
+| [nabase](nabase/README.md) | `nasa/nabase` | 响应壳、日期工具与[共享HTTP/服务发现客户端](nabase/httpclient/README.md) |
 | [nalog](nalog/README.md) | `nasa/nalog` | slog、按context可选的业务任务标识、文件滚动和级别配置 |
 | [nanum](nanum/README.md) | `nasa/nanum` | 有界定点、Decimal 和舍入 |
 | [ncrypto](ncrypto/README.md) | `nasa/ncrypto` | NC2 认证加密、只读 NC1、签名、编码与兼容协议工具 |

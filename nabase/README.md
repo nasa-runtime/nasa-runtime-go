@@ -1,6 +1,6 @@
 # nabase
 
-提供通用响应结构与日期辅助。导入 `nasa/nabase` 或 `nasa/nabase/date`，不创建后台任务或外部资源。
+提供通用响应结构、日期辅助及[共享HTTP客户端](httpclient/README.md)。响应与日期工具不创建后台任务或外部资源；`nasa/nabase/httpclient`显式借用共享传输和可选发现后端，支持普通远程请求与注册发现调用。
 
 ## 响应壳
 

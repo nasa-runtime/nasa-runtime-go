@@ -52,6 +52,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutBeginRequest`从同一原私有来源的已确认准备回执冻结桶创建请求，保留原快照Base64、根通知参数及显式失败策略，构造不创建批次或重置截止，详见[桶创建请求](job/README.md#fanout桶创建请求)。
 
+`RuntimeProfile.BeginFanout`先只读复验普通根创建等待，再以完整冻结意图和原截止建立桶及watch；采用不补摘要、索引或重置期限，未知不自动重发，详见[桶持久创建](job/README.md#fanout桶持久创建)。分片写入、提交、投递与聚合仍须分别接线。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

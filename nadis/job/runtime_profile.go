@@ -57,6 +57,7 @@ type runtimeProfileState struct {
 	runRenewBusy          nalog.EventGate
 	fanoutRootPrepare     [15]nalog.EventGate
 	fanoutRootPrepareBusy nalog.EventGate
+	fanoutBegin           [32]nalog.EventGate
 	runFinish             [11]nalog.EventGate
 	runFinishBusy         nalog.EventGate
 	runRecover            [11]nalog.EventGate

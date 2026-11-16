@@ -9,6 +9,7 @@ RuntimeProfile.NewRunRenewRequest冻结普通Run单次续租数据，RenewRun提
 RuntimeProfile.NewRunFinishRequest冻结普通Run的结果、摘要与重试预算，FinishRun在仍有效的普通attempt内提交一次持久完成；构造请求本身不提交。
 RuntimeProfile.NewRunRecoverRequest冻结普通Run过期恢复的共同材料，不依赖旧owner或token；RecoverRun按服务端到期证据撤销旧owner并推进持久状态，构造请求本身不裁决过期或恢复执行权。
 RuntimeProfile.NewRunAttempt提供显式普通attempt本地租约门禁：从调用前单调时刻扣除安全余量，只在旧窗口仍有效时采用续租；取消、失权和过期不能被迟到成功重新开放。
+RunAttempt.LoadExecution在原owner窗口内原子复验完整执行合同并冻结有界载荷，Execution继续共享原checkpoint及取消门禁，不执行Handler。
 NewOutcome冻结Handler的明确结果及有界摘要，NewRunFinishRequestFromOutcome按原任务声明及配置形成普通完成请求；结果构造不代表业务已经退出或终态提交成功。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
@@ -871,6 +872,26 @@ Start及Renew的ctx须存活且剩余期限最多30秒。并发调用返回ErrRu
 `attempt.Revoke(cancelled)`先永久关门再输出事件，为真时还永久记录协作取消。它不修改远端Run、不取消或等待正在运行的Redis命令，也不强停业务代码。`attempt.Wait(ctx)`只等待当前在途调用及最终日志真实退出，采用最多30秒的等待预算；超时返回ErrLayoutContext并保留责任。停止流程应先Revoke再Wait，防止观察空闲后又受理新续租。Wait不等待Handler、子任务或外部业务资源，不关闭借用客户端。
 
 本入口不创建全进程Run去重表、不取得Handler并发槽、不安装自动续租、到期计时器或执行监督。不同owner可以对同一持久attempt取得各自局部门禁；宿主必须在Start前建立唯一Run责任并取得真实容量，不能据此并发调用同一Run的Handler。失权只约束配合Checkpoint的本地新动作，不能证明旧业务已经退出。组件按固定事件域记录激活、续期、过期、取消、异常及等待责任，保护先于锁外日志，不输出Run、执行器、token或原始错误正文。
+
+## 普通Handler执行上下文
+
+`attempt.LoadExecution(ctx)`只接受已经通过Start建立且仍有效的原attempt。ctx须存活且剩余期限最多30秒；输入、未领取、已关闭或在途冲突在网络调用前拒绝。调用不会从公开Run快照、任意owner/token或调用方提供的时刻重建执行权，也不会延长本地预算。
+
+首次加载先用有界单key只读Lua分别核对既有基础布局和运行参数marker，缺席、错误类型、指纹不同或超过2048字节整体拒绝，不补建或替换marker。两个marker与Run处于各自的读取步骤，不能将它们当成跨槽事务。随后在原同槽的Run、leases、running、fences及定义键内，用一次Lua取得控制字段和载荷。
+
+主读取要求Run仍为RUNNING，Run、任务、Worker和来源符合原领取声明，owner、attempt和token未被替换；Run携带的定义修订、合同修订、SchemaID及codec须仍对应原冻结合同，协议不高于原布局。fence不得低于token，HASH租约与leases分数须一致且严格晚于服务端TIME；串行槽仍指向本Run，并行Run不能冒领自己的串行槽。Fanout材料拒绝，持久取消及删除fence覆盖的旧Run不交付业务载荷。
+
+当前定义可以已经更新，旧RUNNING attempt继续使用原Run和原声明的Worker、schema及编码，不把新定义的合同写回旧Run。当前定义须属于原任务及来源，修订不得早于Run；删除重建后保留的删除fence仍使旧记录取消。暂停、停用或冲突不由本读取接口改写为已运行attempt的远端取消。
+
+载荷在HMGET同一原子段先经过字段长度、总预算及本profile的MaxParameterBytes限制，解码后再次核对精确字节数，最多MaxPayloadBytes。Base64使用标准字母表、填充及规范尾位，不接受CR/LF；编码长度相同也不能绕过解码后的上限。JSON继续使用Payload的重复键、动态类型元数据、Unicode、数值、深度和节点预算；RAW与Protobuf保留原始字节。SchemaID按冻结字符串匹配，不执行业务schema验证或业务反序列化回调，不读取结果摘要及未声明的载荷字段。
+
+全部解析、终态日志和本地窗口复验完成后，首次成功才发布冻结Execution。重复LoadExecution只复验原本地门禁并交付该对象，不重新读取可变化的载荷；原owner仍有真实调用或日志在途时返回ErrRunAttemptBusy。缓存不轮询远端取消或owner变化，宿主显式续租、撤权和安全点继续承担持权观察。
+
+`Execution.Description()`显式交付来源、命名空间、分片、Run/任务/Worker、逻辑与实际触发时刻、attempt/token、定义及合同修订、schema、codec、协议及载荷大小的独立值。`Execution.Payload()`返回不可变Payload句柄，Bytes仍交付独立副本；`Execution.Checkpoint()`共享原owner的单调门禁，`CancellationRequested()`读取已经观察到的粘性取消。关闭后的既有对象仍可读取冻结数据，数据访问不授予副作用权限。默认格式化、结构日志和JSON不展开执行材料。
+
+已受理的读取遇到来源容量、marker、存储、身份、合同、时钟、fence、载荷或响应错误时永久关闭本owner并整体拒绝，不交付部分上下文，不自动重发或补偿。服务端到期及持久取消分别沿ErrRunAttemptExpired和ErrRunAttemptCancelled交付；其它固定错误由ErrExecutionRead、ErrExecutionRecord及相应身份、合同、状态、owner、存储、时钟、fencing和限额错误区分。命令、解析及终态日志真实退出前，owner在途责任与来源额度持续保留；取消和等待超时不提前释放。日志等待耗尽窗口时，完整材料也不能成为可执行上下文。
+
+本入口不取得Handler容量、不创建全进程Run去重表、不调用业务或安装自动续租与执行监督。宿主仍须在Start之前取得唯一Run责任及真实容量，在外部写入前执行checkpoint、fencing和业务幂等。读取拒绝及恢复按profile固定有限事件域观测，恢复事件不重新开放已关闭的旧owner，也不记录身份、token、schema、载荷或原始错误正文。
 
 ## Fanout根记录只读投影
 

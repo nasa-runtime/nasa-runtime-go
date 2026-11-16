@@ -39,6 +39,7 @@ type runAttemptState struct {
 	attempt          int32
 	token            int64
 	events           [8]nalog.EventGate
+	execution        *executionState
 }
 
 // NewRunAttempt 业务作用：为原普通领取请求建立单次本地attempt责任，后续只采用该owner真实调用得到的持久租约证据。

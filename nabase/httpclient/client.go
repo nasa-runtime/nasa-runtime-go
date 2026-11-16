@@ -120,7 +120,7 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		outgoing = newRequestBody(plan.body)
 		body = outgoing
 	}
-	rawRequest, buildErr := http.NewRequestWithContext(callContext, plan.method, target.String(), body)
+	rawRequest, buildErr := http.NewRequestWithContext(callContext, plan.method, target.url.String(), body)
 	if buildErr != nil {
 		// 尚未把正文交给传输，构造拒绝时由本调用解除自己的内存读取责任。
 		if outgoing != nil {
@@ -141,12 +141,20 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		return nil, newCallError(ErrContext, cause)
 	}
 	abnormalKind = ErrTransport
-	raw, transportErr := s.transport.RoundTrip(rawRequest)
-	if raw != nil {
-		incoming = raw.Body
-	}
+	raw, transportErr := s.roundTrip(rawRequest, target, func(received *http.Response) {
+		if received != nil {
+			incoming = received.Body
+		}
+	})
 	if transportErr != nil {
 		mainDone = true
+		if errors.Is(transportErr, ErrAdmission) && !errors.Is(transportErr, ErrTransport) {
+			// 没有移交传输的正文仍由本调用持有，发现门禁拒绝不能留下等待传输关闭的责任。
+			if outgoing != nil {
+				_ = outgoing.Close()
+			}
+			return nil, transportErr
+		}
 		return nil, newCallError(ErrTransport, errors.Join(transportErr, callContext.Err()))
 	}
 	abnormalKind = ErrResponse

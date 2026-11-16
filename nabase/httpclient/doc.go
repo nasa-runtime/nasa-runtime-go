@@ -3,6 +3,8 @@
 // 普通HTTP(S)目标默认直连，lb目标及Service+Path使用借用的Discovery；
 // HTTPHostAsService可将明确选定场景中的普通HTTP主机解释为服务名。
 // 强制External永远直连，内部发现失败或空集不回退到DNS或其他场景。
+// 来源实现AdmissionDiscovery时，在原候选撤权边界内一次提交有界传输工作；
+// 撤权不抹去已提交责任，来源错误不能证明请求未发送。
 // 未显式声明User-Agent时统一发送nasa-runtime-go，业务显式值包括空值优先。
 //
 // NewClient借用并发安全RoundTripper，NewOwnedClient创建独立连接池；

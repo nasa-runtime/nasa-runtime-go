@@ -31,18 +31,38 @@ type Discovery interface {
 	Discover(ctx context.Context, service string) ([]Instance, error)
 }
 
+// AdmissionDiscovery在原发现owner的资格保护范围内提交一次不可隐式重放的HTTP工作。
+type AdmissionDiscovery interface {
+	Discovery
+	// SubmitIfCurrent 业务作用：在与候选撤销共用的保护边界内复验当前完整实例，再同步提交本次传输工作。
+	// 参数说明：
+	// - ctx：同一次HTTP调用总预算。
+	// - service：此前读取事实的同一逻辑服务。
+	// - instance：从该事实中选定的完整候选，不仅是主机和端口。
+	// - submit：只在当前资格成立时同步调用一次；回调仅向客户端有限责任域提交传输，不等待网络或重入发现接口。
+	// 返回：接受且回调成功时返回nil，拒绝时不得调用回调；不得保存回调或在返回后调用。已提交后返回错误属于结局可能已发生，不能当作未发送。
+	SubmitIfCurrent(ctx context.Context, service string, instance Instance, submit func() error) error
+}
+
+type resolvedTarget struct {
+	url      *url.URL
+	service  string
+	instance Instance
+	internal bool
+}
+
 // resolveTarget 业务作用：在唯一选定的发现来源内校验当前实例并轮询选址，强制外部URL不被同名服务接管，普通URL仅按显式场景策略解释。
 // 参数说明：
 // - ctx：同一次调用总期限。
 // - request：已经冻结且未被外部修改的路由意图。
 // 返回：完整物理HTTP(S)目标；内部发现缺席、出错、空集、畸形或目录满时拒绝，不尝试普通DNS或其他场景。
-func (s *clientState) resolveTarget(ctx context.Context, request *requestState) (*url.URL, error) {
+func (s *clientState) resolveTarget(ctx context.Context, request *requestState) (*resolvedTarget, error) {
 	if request.kind == TargetExternal || request.kind == TargetURL && !s.config.HTTPHostAsService {
 		parsed, err := url.Parse(request.target)
 		if err != nil {
 			return nil, ErrRequest
 		}
-		return parsed, nil
+		return &resolvedTarget{url: parsed}, nil
 	}
 	service := request.service
 	scheme := ""
@@ -111,7 +131,12 @@ func (s *clientState) resolveTarget(ctx context.Context, request *requestState) 
 	}
 	parsed.Host = net.JoinHostPort(selected.Host, strconv.Itoa(int(selected.Port)))
 	parsed.RawQuery = request.query
-	return parsed, nil
+	return &resolvedTarget{
+		url:      parsed,
+		service:  service,
+		instance: selected,
+		internal: true,
+	}, nil
 }
 
 // validInstanceHost 业务作用：确认实例只提供物理主机身份，不能用URL、凭据或路径替换当前服务的路由边界。

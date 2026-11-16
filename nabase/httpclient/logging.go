@@ -49,6 +49,11 @@ func (s *clientState) observe(response *Response, err error) {
 		index, reason, level = 0, "input", slog.LevelWarn
 	case errors.Is(err, ErrDiscoveryDisabled):
 		index, reason, level = 3, "discovery_disabled", slog.LevelWarn
+	case errors.Is(err, ErrAdmission):
+		index, reason, level = 17, "discovery_admission", slog.LevelWarn
+		if errors.Is(err, ErrTransport) {
+			index, reason, level = 18, "discovery_submission", slog.LevelError
+		}
 	case errors.Is(err, ErrDiscovery):
 		index, reason = 4, "discovery"
 	case errors.Is(err, ErrNoInstances):

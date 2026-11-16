@@ -39,6 +39,7 @@ var (
 	ErrEmptyResponse     = errors.New("nabase/httpclient: JSON response empty")
 	ErrClosed            = errors.New("nabase/httpclient: admission stopped")
 	ErrClose             = errors.New("nabase/httpclient: close incomplete")
+	ErrAdmission         = errors.New("nabase/httpclient: discovery admission rejected")
 )
 
 type Config struct {
@@ -70,7 +71,7 @@ type clientState struct {
 	closeErr  error
 	services  map[string]uint64
 	seed      maphash.Seed
-	failures  [17]nalog.EventGate
+	failures  [19]nalog.EventGate
 	busy      nalog.EventGate
 	stopping  nalog.EventGate
 	waiting   nalog.EventGate

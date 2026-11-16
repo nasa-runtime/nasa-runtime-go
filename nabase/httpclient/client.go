@@ -14,12 +14,29 @@ import (
 // - ctx：调用方的存活上下文；无期限时仍受冻结客户端总超时约束。
 // - request：由NewRequest冻结的普通、强制外部或显式服务意图，允许并发复用但不能从描述反向重建权限。
 // 返回：完整读取的响应；非2xx同时带ErrStatus，关闭失败仍保留已收到的完整事实并带ErrBodyClose。其它失败可能已发出请求，无自动重试或重定向。底层传输内部行为归宿主传输合同；取消不等于Body、传输或日志已经退出。
-func (c *Client) Do(ctx context.Context, request *Request) (response *Response, err error) {
+func (c *Client) Do(ctx context.Context, request *Request) (*Response, error) {
+	return c.execute(ctx, callPlan{request: request})
+}
+
+type callPlan struct {
+	request *Request
+	prepare func(context.Context, int) (*Request, error)
+	status  StatusHandler
+	consume func(context.Context, *Response) error
+}
+
+// execute 业务作用：把编码、发现、发送、状态裁决及解码纳入同一次真实调用，防止业务回调逃离总期限和并发额度。
+// 参数说明：
+// - ctx：业务调用的父上下文。
+// - operation：私有调用计划，准备器与冻结请求二选一；回调只在本次额度内同步执行。
+// 返回：完整原始响应与精确失败类别；取消不代替回调和资源真实退出，回调异常不隐式重放请求。
+func (c *Client) execute(ctx context.Context, operation callPlan) (response *Response, err error) {
 	if c == nil || c.state == nil {
 		return nil, ErrClient
 	}
 	s := c.state
-	if request == nil || request.state == nil || len(request.state.body) > s.config.MaxRequestBytes {
+	request := operation.request
+	if operation.prepare == nil && (request == nil || request.state == nil || len(request.state.body) > s.config.MaxRequestBytes) {
 		s.observe(nil, ErrRequest)
 		return nil, ErrRequest
 	}
@@ -43,7 +60,7 @@ func (c *Client) Do(ctx context.Context, request *Request) (response *Response, 
 		<-s.slots
 	}()
 	mainDone := false
-	abnormalKind := ErrDiscovery
+	abnormalKind := ErrEncode
 	closeStarted, closeDone := false, false
 	var outgoing *requestBody
 	var incoming io.ReadCloser
@@ -80,7 +97,23 @@ func (c *Client) Do(ctx context.Context, request *Request) (response *Response, 
 		mainDone = true
 		return nil, newCallError(ErrContext, cause)
 	}
+	if operation.prepare != nil {
+		request, err = operation.prepare(callContext, s.config.MaxRequestBytes)
+		if err != nil {
+			mainDone = true
+			return nil, err
+		}
+		if request == nil || request.state == nil || len(request.state.body) > s.config.MaxRequestBytes {
+			mainDone = true
+			return nil, ErrRequest
+		}
+	}
+	if cause := callContext.Err(); cause != nil {
+		mainDone = true
+		return nil, newCallError(ErrContext, cause)
+	}
 	plan := request.state
+	abnormalKind = ErrDiscovery
 	target, resolveErr := s.resolveTarget(callContext, plan)
 	if resolveErr != nil {
 		mainDone = true
@@ -160,10 +193,32 @@ func (c *Client) Do(ctx context.Context, request *Request) (response *Response, 
 		Trailers:   trailers,
 		Body:       data,
 	}
-	mainDone = true
-	if raw.StatusCode < 200 || raw.StatusCode >= 300 {
+	if operation.status != nil {
+		abnormalKind = ErrStatus
+		if cause := callContext.Err(); cause != nil {
+			mainDone = true
+			return response, newCallError(ErrContext, cause)
+		}
+		if statusErr := operation.status(callContext, raw.StatusCode); statusErr != nil {
+			mainDone = true
+			return response, newCallError(ErrStatus, errors.Join(statusErr, callContext.Err()))
+		}
+		if cause := callContext.Err(); cause != nil {
+			mainDone = true
+			return response, newCallError(ErrContext, cause)
+		}
+	} else if raw.StatusCode < 200 || raw.StatusCode >= 300 {
+		mainDone = true
 		return response, &StatusError{StatusCode: raw.StatusCode}
 	}
+	if operation.consume != nil {
+		abnormalKind = ErrDecode
+		if consumeErr := operation.consume(callContext, response); consumeErr != nil {
+			mainDone = true
+			return response, consumeErr
+		}
+	}
+	mainDone = true
 	return response, nil
 }
 

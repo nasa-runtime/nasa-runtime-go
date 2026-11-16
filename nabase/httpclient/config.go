@@ -34,6 +34,9 @@ var (
 	ErrResponseLimit     = errors.New("nabase/httpclient: response budget exceeded")
 	ErrBodyClose         = errors.New("nabase/httpclient: response close failed")
 	ErrStatus            = errors.New("nabase/httpclient: HTTP status rejected")
+	ErrEncode            = errors.New("nabase/httpclient: request encoding failed")
+	ErrDecode            = errors.New("nabase/httpclient: JSON response decoding failed")
+	ErrEmptyResponse     = errors.New("nabase/httpclient: JSON response empty")
 )
 
 type Config struct {
@@ -59,7 +62,7 @@ type clientState struct {
 	mu        sync.Mutex
 	services  map[string]uint64
 	seed      maphash.Seed
-	failures  [14]nalog.EventGate
+	failures  [17]nalog.EventGate
 	busy      nalog.EventGate
 }
 

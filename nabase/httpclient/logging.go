@@ -60,6 +60,12 @@ func (s *clientState) observe(response *Response, err error) {
 		}
 	case errors.Is(err, ErrResponse):
 		index, reason = 11, "response"
+	case errors.Is(err, ErrEncode):
+		index, reason = 14, "encode"
+	case errors.Is(err, ErrDecode):
+		index, reason = 15, "decode"
+	case errors.Is(err, ErrEmptyResponse):
+		index, reason, level = 16, "empty_response", slog.LevelWarn
 	}
 	status := 0
 	if response != nil {

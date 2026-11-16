@@ -28,9 +28,19 @@ if err != nil {
 response, err := caller.Do(ctx, request)
 ```
 
-导入标准库`context`、`net/http`、`net/url`及`nasa/nabase/httpclient`。`Get(ctx, target)`走同一执行入口；其他标准方法通过`RequestConfig.Method`显式声明。请求冻结时复制Header、Query和Body，可供多个调用并发读取；构造期间不得并发修改输入。`Description()`返回独立副本，包含业务数据，应由调用方自行控制访问。
+导入标准库`net/http`、`net/url`及`nasa/nabase/httpclient`，`ctx`为业务提供的`context.Context`。`Get(ctx, target)`走同一执行入口；其他标准方法通过`RequestConfig.Method`显式声明。请求冻结时复制Header、Query和Body，可供多个调用并发读取；构造期间不得并发修改输入。`Description()`返回独立副本，包含业务数据，应由调用方自行控制访问。
 
 缺省`User-Agent`精确为`nasa-runtime-go`。Header名大小写不敏感，业务显式值优先；显式空值或nil值表示不发送，多个不同大小写的同名键作为歧义拒绝。不自动复制入站凭据、Cookie或其他请求头。Host和连接层字段由传输控制，不接受业务覆盖。
+
+## JSON、表单与状态处理
+
+`GetJSON[T](ctx, caller, target, options)`及`DoJSON[T](ctx, caller, request, options)`交付`JSONResponse[T]`：`Response`保留完整原始响应，`Decoded`只在唯一JSON值完整解码且总期限复验通过后为真，`Value`才可作为解码结果使用。JSON的`null`也是成功值，不能仅根据Value是否为零值判断成功。默认使用标准库JSON语义，不按Content-Type猜测、忽略正文或代替业务校验；未知字段按标准库规则处理。
+
+`PostJSON[T](ctx, caller, config, payload, options)`在调用额度内编码POST并解码响应，自动设置`application/json`。编码使用标准库Encoder，正文包含结尾换行，换行也计入请求预算。`PostForm(ctx, caller, config, fields, options)`提交`url.Values`并返回原始响应，自动设置`application/x-www-form-urlencoded`；多值顺序保留、键排序，UTF-8和转义后的实际字节在编码前检查。两种POST的config.Method只能为空或POST、Body必须为空；已有Content-Type须与对应固定值完全相同，冲突不执行编码或发送。
+
+`CallOptions{}`保留默认仅2xx成功；`CallOptions.Status`非空时替代本次完整响应的默认状态裁决，接收本次context和状态码，返回nil表示接受，包括非2xx。回调拒绝保留原始响应但不解码；使用`DoWithOptions`也可只取得原始响应。选项按值交付，不存入共享客户端。回调的闭包状态及业务编码输入图不得被业务并发修改。
+
+空或纯空白JSON正文返回`ErrEmptyResponse`，包括204；无效JSON、类型不匹配或多个顶层值返回`ErrDecode`，不发布部分Value。编码失败或编码后字节超限返回`ErrEncode`，不发送。编码、状态处理和解码均同步执行且包含在同一总期限与额度中，返回后复验取消；自定义MarshalJSON、UnmarshalJSON及状态回调的内部内存与终止能力由业务负责，context不强行中断它们。组件限制其保留和发送的编码字节，不保证标准编码器构造输出前的内部内存。已成功解码后若Body.Close失败，原始响应和Decoded事实保留，调用仍返回关闭错误。
 
 ## 注册发现与具名场景
 

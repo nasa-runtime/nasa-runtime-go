@@ -31,6 +31,7 @@ RuntimeProfile.NewFanoutBeginRequest从原已确认准备回执冻结Fanout桶�
 RuntimeProfile.BeginFanout先只读复验普通根创建等待，再沿原截止建立完整桶意图及watch；后续分片写入、提交、投递与聚合仍须分别接线。
 RuntimeProfile.NewFanoutAddShardsRequest从已确认桶创建冻结完整参数及有序批次，先校验数量、合同和原始字节预算，构造不写入分片。
 RuntimeProfile.AddFanoutShards在原创建窗口内发布固定批次，以完整计划、全部分片字段及根批次证据确认新增，不自动补账或开放投递。
+RuntimeProfile.NewFanoutCommitRequest从整个冻结分片计划保留原提交坐标及创建截止，构造不确认持久分片齐全或执行Commit。
 本包不启动未显式Run的节点、循环或Fanout任务；共享定义与能力探测由宿主显式管理。
 
 ## 来源登记与共同布局确认
@@ -1267,6 +1268,14 @@ payloads必须与原快照成员按位置一一对应，非空且完整等于Sha
 日志区分固定root、shards及control阶段，在有限原因域内记录新增确认、拒绝、容量、Unknown、抑制数及诊断恢复，不输出身份、token、目标、正文、摘要或原始异常。普通节点原工作上下文中的分片Unknown在低层日志前关闭共同准入并保留独立任务未决，已知准备、桶确认及元数据注销不能清账。独立低层宿主负责整个发布循环和前序ACK；任一拒绝或Unknown后停止后续批次，等待真实调用与日志退出再处理资源。
 
 当前入口不执行Commit、普通根完成转换、通知、投递、分片业务、聚合或超时恢复。分片已确认和根累计数量齐全都不等于Fanout已经提交，也不提供直接开放业务的许可。
+
+## Fanout提交请求
+
+`profile.NewFanoutCommitRequest(shards)`只接受本profile同私有Keyspace与完整RuntimeConfig产生的FanoutAddShardsRequest。请求保留原已确认Begin、全部固定批次、参数及目标所绑定的完整不可变计划，不能用单批ACK、公开描述、外部FanoutID或另一来源代替。相同私有Keyspace及完整参数的新profile句柄可以共享原计划；任一运行参数改变则拒绝。
+
+`request.Description()`显式交付Qualifier、Namespace、Bucket、FanoutID、RootRunID、SnapshotID、ShardTotal、BatchSize、BatchCount、PayloadBytes、PreparedDeadlineAt及PlanDigest，并保留原三键一参数：Keys依次为root、roots/watch、completion，Arguments只有原FanoutID。标量与固定数组按值复制，改写描述不影响原请求；请求共享原不可变完整计划，不重复编码正文，公开wrapper或原payload的后续改写不能替换已保存材料。默认格式化、JSON及结构日志不展开身份、摘要或分片正文。
+
+构造纯内存，不访问Redis、不读取分片或补计数、不发布COMMITTED、watch或completion事件，不延长原创建截止。它允许尚未发布的完整计划形成提交材料，因此构造成功、PlanDigest一致或旧Begin已确认都不能证明当前窗口、所有分片或批次证据有效。持久提交须另行核对原意图、全部实际分片与批次账本；普通根完成、通知、投递、执行及聚合仍须显式接线。
 
 ## Fanout根记录只读投影
 

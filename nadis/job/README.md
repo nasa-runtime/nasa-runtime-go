@@ -12,6 +12,7 @@ RuntimeProfile.NewRunAttempt提供显式普通attempt本地租约门禁：从调
 RunAttempt.LoadExecution在原owner窗口内原子复验完整执行合同并冻结有界载荷，Execution继续共享原checkpoint及取消门禁，不执行Handler。
 NewOutcome冻结Handler的明确结果及有界摘要，NewRunFinishRequestFromOutcome按原任务声明及配置形成普通完成请求；结果构造不代表业务已经退出或终态提交成功。
 NewHandlerCatalog整批冻结普通任务、原登记声明与本地函数引用，精确解析及同计划Registry交付不调用Handler或启动运行循环。
+HandlerCatalog.NewHandlerExecutor提供有界普通Handler同步调用：领取前取得总容量、Worker容量及物理Run唯一责任，初始节点与租约窗口内监督取消、真实退出及一次持久完成。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -860,7 +861,25 @@ Run须仍为RUNNING，稳定身份、Worker、Run和定义两端来源、冻结�
 
 `catalog.Registry()`反复交付同一ExecutorRegistry状态的独立句柄，登记、心跳、撤权及注销继续使用原接口和语义。一个句柄撤权后，其它句柄不能重新开放；改写句柄头不会改变catalog内部注册状态。构造及取句柄不自动发布能力，宿主须保留catalog和注册owner的生命周期，并明确执行注销。
 
-宿主可显式取得绑定与注册owner，完成Register后从catalog生成请求，再使用RunAttempt领取及加载Execution。业务函数真实返回后，宿主按原token和Outcome构造普通完成请求并提交FinishRun，最终撤权、注销并等待相应责任真实退出。绑定表不实施自动Handler调用、续租、容量分配、全进程Run去重或未知完成监督；这些责任不能由能力已登记或函数引用已存在推断。
+宿主可显式取得绑定与注册owner，完成Register后从catalog生成请求，再使用RunAttempt领取及加载Execution。业务函数真实返回后，宿主按原token和Outcome构造普通完成请求并提交FinishRun，最终撤权、注销并等待相应责任真实退出。也可将原绑定交给下述HandlerExecutor统一调用。绑定表本身不实施Handler调用、续租、容量分配或Run去重；这些责任不能由能力已登记或函数引用已存在推断。
+
+### 有界普通Handler调用
+
+`catalog.NewHandlerExecutor()`建立独立执行域，使用原RuntimeConfig.ExecutorCapacity及HandlerCapacity作为总容量和每Worker容量。总容量最多MaxHandlerExecutorCapacity（65536），超过此值整体拒绝。构造不访问Redis或启动后台循环，借用原catalog的来源与Registry，不管理它们的关闭。
+
+宿主先通过同一catalog.Registry()为每个原声明完成ACTIVE登记，再调用`executor.Execute(ctx, request)`。请求必须来自原冻结绑定；相同公开字段的新声明不能改绑函数。未确认、未决或已撤权节点、未登记Worker及DRAINING节点拒绝新调用。停止新调用应先执行`executor.StopAdmission()`；已受理调用继续保留责任，可以随后由宿主发布DRAINING并排干，不要求强停回调。
+
+Execute同步执行领取、LoadExecution、原Handler、defer和一次FinishRun。总容量、Worker容量及`(shard, RunID)`唯一责任在领取前一起取得；本执行域内不同任务名也不能绕过同一物理Run去重。多个独立执行域之间不共享该表，宿主须为同一消费责任复用一个实例。容量不足返回ErrHandlerCapacity，重复物理Run返回ErrHandlerDuplicate，不发起领取，也不隐式延后、重放或ACK消息。
+
+当前调用使用首次节点存活窗口和首次attempt租约，不自动续租或启动心跳。业务context取宿主取消、冻结节点截止、初始租约截止及`min(定义timeout, MaxRunDuration)`的最早边界；后来的心跳不会延长本次调用窗口。ctx允许没有deadline，每次Redis调用另受30秒及原权威截止限制。节点撤权在checkpoint及完成前继续复验，不轮询远端取消或节点变化。长业务应等待具备续租监督的运行入口，不能把本入口当作无限执行期限。
+
+业务须协作处理ctx取消、执行checkpoint，并在回调返回前等待自己创建的子任务及资源退出。取消、超时、StopAdmission或Wait超时均不等于业务已经退出。执行器持续保留容量和唯一责任，直到回调、defer、在途Redis和全部自身日志真实返回；已经保存的Execution在回调返回后不能继续通过checkpoint。
+
+正常结果须显式NewOutcome。业务error、panic或空结果以固定摘要转为RETRY，返回ErrHandlerInvocation并同时保留可能已经成功的Finish回执；不调用任意错误或panic对象的格式化方法。业务取消或定义时限到达后，只有回调真实返回且节点与执行租约仍可用时才提交CANCELLED或TIMEOUT，晚到SUCCESS不能覆盖已观察到的取消。完成使用独立有界预算，宿主取消不会把已提交结果误报成未执行。Goexit继续退出原调用协程，保护守卫先关闭入口并保留待核对责任。
+
+领取之后载荷读取失败、节点或租约失权、完成被拒绝或结局Unknown，均不自动再次调用业务或重发完成。新准入永久关闭，原Run保留在有界待核对集合；完整已知回执仍由HandlerExecutionResult.Start/Finish交付。Status区分Active和Unsettled：Active为真实在途，Unsettled为未收口的持久责任。`Wait(ctx)`须有最多30秒的存活预算，等待全部受理调用真实退出；有待核对责任时返回ErrHandlerUnsettled，不能据此注销或关闭仍供外部核对与恢复使用的来源。宿主需使用原身份和持久记录显式收敛该责任，本执行域不重新开放入口。
+
+本入口不自动读取Dispatch、不接管PEL、不调度恢复、不投递完成唤醒，也不实现Fanout。日志只包含固定原因和来源/布局本地标识，不展开任务名、Run、token、载荷、结果摘要或错误正文。
 
 ## Handler业务结果
 

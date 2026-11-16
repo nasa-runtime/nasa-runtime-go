@@ -180,6 +180,8 @@ func (s *executorRegistryState) call(ctx context.Context, request executorRegist
 			s.pendingHeartbeat, s.heartbeatBinding = nil, nil
 			s.confirmedRevision = 0
 			clear(s.confirmedFanout)
+			clear(s.confirmedWorkers)
+			s.confirmedState = ""
 			s.mu.Unlock()
 		}
 	} else {
@@ -188,6 +190,8 @@ func (s *executorRegistryState) call(ctx context.Context, request executorRegist
 		if err == nil {
 			// 只有完整登记回执能初始化后续心跳权威，未知能力仍只保留注销坐标，不能被续租重新发布。
 			s.confirmedRevision = reply.registration.HeartbeatRevision
+			s.confirmedWorkers[request.declaration] = struct{}{}
+			s.confirmedState = request.state
 			s.registrationUncertain = false
 			s.heartbeatBinding = &executorHeartbeatBinding{
 				keyspace: s.profile.layout.keyspace,

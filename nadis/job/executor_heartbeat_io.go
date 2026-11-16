@@ -105,6 +105,7 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 			s.mu.Lock()
 			// 连续完整确认先于本地权威发布，随后使其它旧快照失效；重放不会额外推进服务端修订。
 			s.confirmedRevision = result.HeartbeatRevision
+			s.confirmedState, _ = h.description.State.WireName()
 			s.heartbeatBinding = &executorHeartbeatBinding{
 				keyspace: s.profile.layout.keyspace,
 				identity: s.identity,

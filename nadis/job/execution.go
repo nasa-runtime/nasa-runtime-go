@@ -1,6 +1,9 @@
 package job
 
-import "log/slog"
+import (
+	"context"
+	"log/slog"
+)
 
 type ExecutionDescription struct {
 	Qualifier          string
@@ -29,6 +32,7 @@ type executionState struct {
 	owner       *runAttemptState
 	description ExecutionDescription
 	payload     *payloadState
+	guard       *handlerExecutionGuard
 }
 
 // Description 业务作用：显式交付原attempt已经核对的冻结业务身份与合同，使业务使用原token执行下游fencing。
@@ -51,22 +55,31 @@ func (e *Execution) Payload() (*Payload, error) {
 	return &Payload{state: e.state.payload}, nil
 }
 
-// Checkpoint 业务作用：让冻结业务上下文继续使用原owner的单调门禁，失权不能通过复制上下文绕过。
+// Checkpoint 业务作用：让冻结业务上下文继续使用原owner的单调门禁及受管调用取消边界，失权不能通过复制上下文绕过。
 // 参数说明: 无。
 // 返回：当前安全点可用时nil；空上下文、取消、过期或撤权固定拒绝。后续外部写入仍须使用原token及业务幂等。
 func (e *Execution) Checkpoint() error {
 	if e == nil || e.state == nil {
 		return ErrExecution
 	}
+	if e.state.guard != nil {
+		return e.state.guard.checkpoint()
+	}
 	return (&RunAttempt{state: e.state.owner}).Checkpoint()
 }
 
-// CancellationRequested 业务作用：读取原attempt已经观察到的粘性取消事实，不把未取消等同于仍持权。
+// CancellationRequested 业务作用：读取原attempt已经观察到的粘性取消事实及受管业务取消，不把未取消等同于仍持权。
 // 参数说明: 无。
 // 返回：已记录取消为真；空上下文拒绝，不轮询远端或启动取消监视器。
 func (e *Execution) CancellationRequested() (bool, error) {
 	if e == nil || e.state == nil {
 		return false, ErrExecution
+	}
+	if g := e.state.guard; g != nil && g.ctx.Err() != nil {
+		cause := context.Cause(g.ctx)
+		if cause != errHandlerReturned && cause != ErrHandlerAuthority {
+			return true, nil
+		}
 	}
 	s := e.state.owner
 	s.mu.Lock()

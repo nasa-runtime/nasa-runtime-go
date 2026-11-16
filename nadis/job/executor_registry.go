@@ -53,6 +53,8 @@ type executorRegistryState struct {
 	busy                  nalog.EventGate
 	withdrawal            nalog.EventGate
 	confirmedRevision     int64
+	confirmedWorkers      map[*executorDeclarationState]struct{}
+	confirmedState        string
 	confirmedFanout       map[*executorDeclarationState]struct{}
 	registrationUncertain bool
 	heartbeatBinding      *executorHeartbeatBinding
@@ -82,6 +84,7 @@ func (p *RuntimeProfile) NewExecutorRegistry(declarations []*ExecutorDeclaration
 		profile:             p.state,
 		declarations:        make([]*executorDeclarationState, 0, len(declarations)),
 		confirmedFanout:     make(map[*executorDeclarationState]struct{}, len(declarations)),
+		confirmedWorkers:    make(map[*executorDeclarationState]struct{}, len(declarations)),
 		retiredCapabilities: make(map[*executorDeclarationState]struct{}, len(declarations)),
 	}
 	for _, declaration := range declarations {

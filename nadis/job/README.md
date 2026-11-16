@@ -29,6 +29,7 @@ RuntimeProfile.NewFanoutRootPrepareRequest冻结普通根attempt及非空原Fano
 RuntimeProfile.PrepareFanoutRoot显式持久准备普通根；RunAttempt及Execution入口连接本地完成权威移交，防止普通续租或Finish覆盖创建等待。
 RuntimeProfile.NewFanoutBeginRequest从原已确认准备回执冻结Fanout桶创建请求，保留原目标快照字节、根通知参数与显式失败策略，构造不创建批次。
 RuntimeProfile.BeginFanout先只读复验普通根创建等待，再沿原截止建立完整桶意图及watch；后续分片写入、提交、投递与聚合仍须分别接线。
+RuntimeProfile.NewFanoutAddShardsRequest从已确认桶创建冻结完整参数及有序批次，先校验数量、合同和原始字节预算，构造不写入分片。
 本包不启动未显式Run的节点、循环或Fanout任务；共享定义与能力探测由宿主显式管理。
 
 ## 来源登记与共同布局确认
@@ -1229,6 +1230,20 @@ ADOPTED只确认仍处CREATING、完整合同与摘要逐值一致、创建时�
 事件区分固定root、bucket及control阶段，并在有限原因域内记录拒绝、Unknown、容量、抑制数及诊断恢复，不输出根身份、token、快照、合同、摘要、时刻或原始异常。普通节点原工作上下文中的桶Unknown先关闭共同准入并保留任务未决；已知普通根移交和后续元数据注销都不能清除此账本。独立低层调用由宿主保留控制生命周期与未知核对责任，不自动接管Handler、关闭客户端或启动watchdog。
 
 当前入口仅建立或确认创建意图，不执行AddShards、Commit、根完成转换、通知、投递、分片执行、聚合或创建超时恢复。OK不表示完整批次已经提交，宿主必须沿原截止继续各阶段并保留中断后的持久责任。
+
+## Fanout分片写入计划
+
+`profile.NewFanoutAddShardsRequest(begun, payloads)`只从本profile原私有Keyspace及完整RuntimeConfig下OK或ADOPTED桶创建回执派生。回执须携带原私有创建请求，公开描述、空句柄、其它来源的成功、确定拒绝或Unknown不能成为依据。构造不访问Redis、不确认布局或延长原窗口，不证明桶当前仍可写。
+
+payloads必须与原快照成员按位置一一对应，非空且完整等于ShardTotal，不截断、补缺项或重新排序。每片须由NewPayload冻结，SchemaID与所选codec逐值匹配目标合同。单片原始字节不得超过MaxParameterBytes，累计不得超过FanoutMaxTotalParameterBytes；先完整校验再Base64及分批，超量不交付部分计划。JSON原字节不重新序列化，RAW和Protobuf继续保留原二进制语义；空RAW参数允许。
+
+每批最多FanoutDeliveryBatchSize个成员，数量与原SnapshotID、Worker、contract、schema及codec保持一致。originExecutorId沿原普通根执行器身份；targetNodeIdentity、targetStartupId和targetHeartbeatRevision沿原成员顺序，index与seq均为该成员从零开始的全局位置，executionKey由原Keyspace按FanoutID及seq派生。原准备截止始终保留，计划构造不授予新的创建时段。
+
+`plan.Description()`交付来源、桶、根关联、目标合同、origin、总片数、批量配置、BatchCount、PayloadBytes、原截止及PlanDigest。完整摘要同时绑定原创建合同、原快照字节、普通根token、全部分片分配与正文，各批次共享同一摘要；后续批次的参数改变也改变前序批次携带的核对依据。摘要只供冻结意图核对，不能单独形成发布权限。
+
+`plan.Batch(index)`按零起始批次编号交付不可变FanoutAddShardsBatch，越界整体拒绝。`batch.Description()`复制Keys与Arguments切片，修改不改变原材料；默认格式化、结构日志及JSON不展开计划或正文。Keys首项为原Fanout根，其后为本批每片HASH；四个共同头参数为SnapshotID、本批数量、Qualifier及ProtocolVersion。每片十五项依次为index、FanoutID、RootRunID、WorkerName、ContractRevision、SchemaID、codec、ShardTotal、seq、executionKey、targetNodeIdentity、targetStartupId、targetHeartbeatRevision、originExecutorId及标准Base64参数。
+
+本入口只冻结完整计划和有界批次，不调用AddShards、不增加createdShardCount、不创建分片HASH、发布ready或执行Commit，也不执行通知、投递或分片业务。宿主继续持有原已移交根及Unknown责任，实际发布仍须逐阶段复验当前完整意图与原截止；构造成功或取得一个批次不证明前序已经成功。
 
 ## Fanout根记录只读投影
 

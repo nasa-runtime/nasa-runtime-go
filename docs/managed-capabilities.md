@@ -37,6 +37,7 @@ Go 的受管能力来自显式接线，不来自同名包、全局 Init 或配�
 | 本地调度 | nasched.NewScheduler | 依赖 Runner，Start 等 Activation，先停止触发再排干 |
 | 请求/容量预算 | nabudget | 同一调用链不延长期限，真实工作结束才 Release |
 | 命名事务 | natx.NewSource | Prepare Ping，Close 等事务/通知，最后宿主关闭 sql.DB |
+| HTTP客户端 | httpclient.NewClient、NewOwnedClient、NewDiscoveryClient、NewOwnedDiscoveryClient | 显式场景及发现来源，StopAdmission先撤权，Close等真实编码/传输/解码/Body/日志，仅清理自有池；借用发现由原owner负责，见[接线示例](../nabase/httpclient/README.md) |
 | Saga client | NewHTTPClient | 独立调用预算、容量与 Close；远端事实仍由协调服务管理 |
 | 分区消费 | NewWithHandlers、PollCoordinator、SourceBudget | 冻结有限路由、拒绝空计划；共享最坏记录/正文/确认预留，历史工作真实退出才归还；锁释放后关闭宿主客户端 |
 | Redis L2 缓存 | TryNewCacheLayer、CacheLayer | 读取/回源/写入/删除共享有限执行，等待取消独立；真实排干后才关闭宿主 Redis |

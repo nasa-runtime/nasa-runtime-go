@@ -81,4 +81,47 @@ response, err := caller.Do(ctx, request)
 
 `NewOwnedClient(config, DefaultTransportConfig())`创建独立标准连接池；`NewOwnedDiscoveryClient`增加借用发现来源。默认2秒连接及TLS握手、90秒空闲、100总空闲连接、每主机10空闲及64总连接；正预算和各项关系在创建前验证。自有池使用系统TLS信任、启用HTTP/2、限制响应头为32KiB，不读取环境代理、不自动压缩或解压正文。需要自定义代理、CA或传输策略时使用借用入口。Close仅在真实排干后调用自有池的CloseIdleConnections，不停止远端服务。
 
+## 应用生命周期接线
+
+应用可通过[napp](../../napp/README.md)原有Component显式装配，HTTP基础包不依赖应用容器。以下代码放在宿主装配函数内，导入`context`、`nasa/napp`及`nasa/nabase/httpclient`：
+
+```go
+var caller *httpclient.Client
+httpComponent := napp.Component{
+	Name: "http",
+	Prepare: func(ctx context.Context, scope *napp.Scope) error {
+		var err error
+		caller, err = httpclient.NewOwnedClient(
+			httpclient.DefaultConfig(),
+			httpclient.DefaultTransportConfig(),
+		)
+		if err != nil {
+			return err
+		}
+		return napp.Provide(scope, "primary", caller)
+	},
+	StopAdmission: func() {
+		if caller != nil {
+			caller.StopAdmission()
+		}
+	},
+	Drain: func(ctx context.Context) error {
+		if caller == nil {
+			return nil
+		}
+		return caller.Close(ctx)
+	},
+}
+```
+
+消费者在自己的Component.Dependencies声明`http`，准备阶段通过`napp.Lookup[*httpclient.Client](scope, "http", "primary")`取得精确类型Handle；只在`Handle.Use`同步作用域内调用，不保存或异步泄漏原值，也不自行关闭它。宿主不再单独关闭示例中的自有池，部分准备失败仍沿同一组件收尾。
+
+资源借用不授予新业务准入。宿主必须先通过原Application或任务的门禁登记有限工作；Application.Admit的回调只进行短暂受理，不能直接执行HTTP、编码或日志I/O。关闭先停止业务生产者与HTTP准入，再等待生产者、真实请求、回调和日志，最终释放依赖。Drain等待超时继续保留资源，不能以一个取消的等待context宣告停机完成。
+
+需要发现时在Prepare借用已声明的发现owner资源，使用NewOwnedDiscoveryClient并把该owner列为直接依赖；HTTP组件始终不关闭共享发现。具名场景可在同一owner中明确装配ClientSet，各客户端均须纳入其停止与真实排干。HTTP不会自动寻找容器中同类型的资源或从名称猜测发现环境。
+
+自定义拦截逻辑通过宿主并发安全RoundTripper装配，遵守请求正文关闭和单次调用合同。跨目标传播Header须按业务显式白名单构造RequestConfig，先决定目标的信任域，再决定可传字段；不把所有入站头或凭据直接交给任意URL。拦截器及发现实现不得修改已交付请求材料或绕过调用方context启动未跟踪的业务。
+
+服务端下载、缓存、可信代理IP及浏览器声明位于[naweb](../../naweb/README.md)，不与出站客户端共享请求状态。
+
 事件通过`nalog.For("nabase.httpclient")`输出，固定有限失败域保留抑制数和恢复事件。日志仅包含进程内client_id、固定原因、已知状态等，不默认展开URL、query、请求/响应头、正文或原始错误。

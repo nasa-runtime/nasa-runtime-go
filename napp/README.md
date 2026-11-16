@@ -8,6 +8,8 @@
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
+[HTTP客户端](../nabase/httpclient/README.md)可在Prepare创建并以精确类型命名资源提供给消费者。StopAdmission永久拒绝新增HTTP，Drain调用原Client.Close等待请求、正文、业务回调与日志真实结束；自有连接池在排干后清理，借用的传输和发现后端仍由原owner负责。HTTP消费者必须声明直接依赖并在Handle.Use内同步使用，资源借用不能代替业务门禁。
+
 `Application.Start` 在原启动正文、context回调、日志及defer实际退出后才交接逆序清理。
 派生启动context时不持应用控制锁，同期停止会在派生完成后立即取消原启动。
 生命周期正文的panic（包括旧nil语义）转为固定阶段失败，不展开panic材料。

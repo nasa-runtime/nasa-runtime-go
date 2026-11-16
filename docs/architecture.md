@@ -33,6 +33,10 @@ Runner 的成功受理、业务正文返回、远端提交和调用者收到响�
 
 本地 Runner 的顺序域是固定分区，多个 key 可能同分区；Redis 消费还有持有任期、分桶与 ACK 边界，不能套用相同顺序口径。定时任务只产生受理尝试，不构成持久调度。
 
+## 出站HTTP与服务发现
+
+[nabase/httpclient](../nabase/httpclient/README.md)显式复用具名HTTP传输，普通URL和服务发现调用共享总期限、有限正文和真实并发责任。缺省User-Agent为nasa-runtime-go，业务显式值优先；不隐式跟随重定向或在组件层重试。内部服务只使用选定发现来源，空集或失败不回退DNS；AdmissionDiscovery可在原撤权边界一次提交有限传输工作，提交后撤权不能抹去已受理责任。Client.Close先停止准入，再等编码、网络、解码、正文关闭和日志真实退出，只清理自有池。通过napp原Component显式接入；[naweb](../naweb/README.md)负责独立的下载、缓存和可信代理元数据边界。
+
 ## 事务、缓存与 Saga
 
 natx 只管理一笔数据库本地事务。嵌套 REQUIRED 共用物理事务；跨来源拒绝，嵌套失败撤销提交资格。COMMIT 错误保留 Unknown，不能重放整个闭包。AfterCommit 在确认提交且连接归还后执行，通知失败不改变业务提交；通知驻内存，不是 Outbox。

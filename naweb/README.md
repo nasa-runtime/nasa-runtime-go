@@ -2,6 +2,14 @@
 
 为 `net/http` 和 chi 提供显式路由、媒体类型、RS256 Bearer认证、受检静态路由授权及同目录 OpenAPI 合同。导入 `nasa/naweb`，宿主管理 HTTP server。
 
+## 下载与缓存响应头
+
+`SetDownloadHeaders(w.Header(), filename, contentType)`接受含扩展名的UTF-8单文件名和明确具体媒体类型，在完整校验后设置Content-Disposition、Content-Type及`X-Content-Type-Options: nosniff`。标准库MIME编码处理引号、分号与Unicode文件名；路径分隔符、控制字符、点目录、空或超过255字节文件名拒绝，媒体类型最多4096字节且不接受通配类型。不根据扩展名猜测类型，不读取文件或写状态和正文。
+
+`SetNoCacheHeaders(w.Header())`设置唯一`Cache-Control: no-store, no-cache, must-revalidate`及Pragma、Expires，覆盖大小写别名而不丢失no-store。两个入口均要求非nil且最多256字段的独占响应头，输入失败原头不变；必须在WriteHeader、Write或Flush之前调用，不能追溯更改已提交响应。它们不控制代理的实际行为，也不清理已经存储的缓存。
+
+头声明拒绝使用两个固定来源的有限WARN，后续有效应用INFO汇总抑制数，不记录文件名或媒体参数。实际头变更先于恢复诊断，调用责任包含同步日志返回。
+
 ## 接入与配置
 
 `Get(path, handler, options...)` 和 `Post` 构造 Route；`Register(router, routes...)` 安装。需要分阶段收集时用 `NewRegistry().Add(...)`，最后 `Mount(router)`。`TryRegister`、`TryAdd` 和 `TryMount` 返回错误，兼容入口对相同错误 panic。其它 HTTP 方法可直接构造 `Route`；方法名称规范为大写，必须已被 chi 支持，应用自定义方法应在所有装配之前完成 chi 的全局登记。

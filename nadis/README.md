@@ -20,7 +20,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 | ID | `WorkerIDNamespace.AllocateManaged` | 永久消耗 workerId，受管生成器限制批量和逻辑超前 |
 | 搜索 | `search.Bind[T]` | 需要 Redis Search，JSON 能力另需对应模块 |
 | 分区流 | `partition.PollCoordinator` | 持有任期、PEL 恢复、业务执行与 ACK 责任分别建模 |
-| RedisJob来源与协议 | `job.NewSources`、`job.Layout`、`job.RuntimeProfile`、`job.NewExecutorIdentity`、`job.ExecutorRegistry`、`job.NewPayload` | 冻结来源、布局与运行参数确认、只读全主节点命令元数据、显式执行器身份与有界登记/单Worker能力退役/心跳/保守单调存活预算/撤权/注销、有界两阶段注册表回收与Fanout兼容能力快照、有界Handler业务结果与普通Run冻结领取/续租/完成/过期恢复请求、并行及串行持久领取与普通Run单次持久续租/完成/过期恢复与显式attempt本地单调租约门禁与原子冻结执行上下文、Fanout根控制及分片执行材料原子投影、定义登记与定义/Run原子快照、幂等手工Run创建、有界到期扫描、本地误触发计划与单项及批量CAS触发、期望版本管理、逐分片准入、冻结IANA数字Cron及严格载荷，持久回执不替代本地Handler容量、租约安全窗口与执行监督，见[协议边界](job/README.md) |
+| RedisJob来源与协议 | `job.NewSources`、`job.Layout`、`job.RuntimeProfile`、`job.NewExecutorIdentity`、`job.ExecutorRegistry`、`job.NewPayload` | 冻结来源、布局与运行参数确认、只读全主节点命令元数据、显式执行器身份与有界登记/单Worker能力退役/心跳/保守单调存活预算/撤权/注销、有界两阶段注册表回收与Fanout兼容能力快照、冻结普通Handler绑定、有界业务结果与普通Run冻结领取/续租/完成/过期恢复请求、并行及串行持久领取与普通Run单次持久续租/完成/过期恢复与显式attempt本地单调租约门禁与原子冻结执行上下文、Fanout根控制及分片执行材料原子投影、定义登记与定义/Run原子快照、幂等手工Run创建、有界到期扫描、本地误触发计划与单项及批量CAS触发、期望版本管理、逐分片准入、冻结IANA数字Cron及严格载荷，持久回执不替代本地Handler容量、租约安全窗口与执行监督，见[协议边界](job/README.md) |
 
 ## 锁、权威与失败
 

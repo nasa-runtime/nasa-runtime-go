@@ -11,6 +11,7 @@ RuntimeProfile.NewRunRecoverRequest冻结普通Run过期恢复的共同材料，
 RuntimeProfile.NewRunAttempt提供显式普通attempt本地租约门禁：从调用前单调时刻扣除安全余量，只在旧窗口仍有效时采用续租；取消、失权和过期不能被迟到成功重新开放。
 RunAttempt.LoadExecution在原owner窗口内原子复验完整执行合同并冻结有界载荷，Execution继续共享原checkpoint及取消门禁，不执行Handler。
 NewOutcome冻结Handler的明确结果及有界摘要，NewRunFinishRequestFromOutcome按原任务声明及配置形成普通完成请求；结果构造不代表业务已经退出或终态提交成功。
+NewHandlerCatalog整批冻结普通任务、原登记声明与本地函数引用，精确解析及同计划Registry交付不调用Handler或启动运行循环。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -846,6 +847,20 @@ Run须仍为RUNNING，稳定身份、Worker、Run和定义两端来源、冻结�
 命令或解码异常返回ErrRunRecoverUnknown，不自动重发。Lua运行时错误不回滚：可能已经移除租约及串行槽但Run仍RUNNING，或已写终态却尚无Completion及保留期。随后得到STALE也不能解除原Unknown，入口不自动补偿部分发布。宿主保留持久对账责任，来源额度直到真实命令、完整解释及终态日志结束才归还；取消不丢弃已经完整收到的ACK。
 
 恢复只撤销持久执行权，不停止或证明旧Handler、子任务、defer及日志已经退出，不建立本地租约安全窗口，也不提供业务幂等或自动监督。事件通过固定有限来源记录拒绝、Unknown和恢复，不输出Run、执行器、token、摘要或原始错误正文；NOT_DUE为正常未到期观察，STALE为索引检查事实。
+
+## 普通Handler冻结绑定
+
+`profile.NewHandlerCatalog(bindings)`接受1至MaxExecutorDeclarations项HandlerBinding，每项包含原ExecutorDeclaration及非nil Handler函数。声明须属于本profile原私有Keyspace及完整运行参数，执行器身份相同；普通计划不接受FANOUT_ONLY角色。任务名或Worker重复整体拒绝，不按输入顺序覆盖。验证通过前不调用Handler、不访问Redis，也不创建执行协程。
+
+`Handler`的签名为`func(context.Context, *Execution) (*Outcome, error)`。业务结果须显式构造，空结果不表示默认成功；错误正文不自动进入日志或摘要。调用者保留同步回调、defer、子任务及业务资源的真实退出责任，协作取消不等于代码已经退出。
+
+构造复制绑定切片、声明的私有状态引用及函数值，之后替换输入项、改写原声明wrapper或修改返回描述都不能替换原计划。函数闭包捕获的业务状态继续由调用方持有并同步，不承诺复制这些状态。Description显式交付来源、命名空间、执行器及按任务名排序的独立绑定描述；默认格式化、结构日志和JSON不展开任务或函数材料。
+
+`catalog.Resolve(jobName)`按规范精确任务名返回新的声明wrapper和原函数引用，不裁剪或变换大小写；未知名称返回ErrHandlerNotFound，不回退。直接调用返回函数时，真实执行责任属于调用方。`catalog.NewRunStartRequest(jobName, runID, messageID)`仅从原绑定冻结领取材料，复用原输入及来源门禁，不证明消息、容量、Run唯一责任或租约成立。
+
+`catalog.Registry()`反复交付同一ExecutorRegistry状态的独立句柄，登记、心跳、撤权及注销继续使用原接口和语义。一个句柄撤权后，其它句柄不能重新开放；改写句柄头不会改变catalog内部注册状态。构造及取句柄不自动发布能力，宿主须保留catalog和注册owner的生命周期，并明确执行注销。
+
+宿主可显式取得绑定与注册owner，完成Register后从catalog生成请求，再使用RunAttempt领取及加载Execution。业务函数真实返回后，宿主按原token和Outcome构造普通完成请求并提交FinishRun，最终撤权、注销并等待相应责任真实退出。绑定表不实施自动Handler调用、续租、容量分配、全进程Run去重或未知完成监督；这些责任不能由能力已登记或函数引用已存在推断。
 
 ## Handler业务结果
 

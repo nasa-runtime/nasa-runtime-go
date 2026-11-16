@@ -46,6 +46,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewOrdinaryNode`显式装配普通节点，完整登记及首次心跳后才启动业务，共同停止准入并保持DRAINING心跳直到真实排干后才注销，详见[普通节点受管装配](job/README.md#普通节点受管装配)。
 
+`RuntimeProfile.NewFanoutRootPrepareRequest`冻结普通根attempt与原非空Fanout快照的基础准备材料，构造不写入Redis或转移完成权威，详见[Fanout根准备请求](job/README.md#fanout根准备请求)。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

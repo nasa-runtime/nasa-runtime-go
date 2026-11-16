@@ -25,6 +25,7 @@ HandlerCatalog.NewRenewingHandlerExecutor显式启用普通Handler自动续租�
 HandlerCatalog.NewDispatchConsumer提供显式单条非阻塞消费：闲置PEL优先于新消息，读取、受管业务或延后及最终日志共用有界责任，宿主显式安排轮询与节点心跳。
 DispatchConsumer.NewDispatchLoop提供普通冻结Worker集合的受管并发轮询，固定worker、原容量、节点窗口与真实排干共同限制消费，正常停止保留在跑业务及续租。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
+RuntimeProfile.NewFanoutRootPrepareRequest冻结普通根attempt及非空原Fanout快照的基础准备材料，构造不提交intent或移交本地完成权威。
 本包不启动未显式Run的节点、循环或Fanout任务；共享定义与能力探测由宿主显式管理。
 
 ## 来源登记与共同布局确认
@@ -1163,6 +1164,16 @@ I/O或异常返回ErrRunDueScanRead，不交付部分快照，不自动重发。
 只读计划失败返回ErrVisiblePromotionRead且不进入发布。提交命令发送后遇到I/O、异常、部分写入或不完整回复，返回ErrVisiblePromotionUnknown；可能已经发布部分或全部事实，不隐式重发或补偿。调用取消和等待超时不证明Redis及日志已经退出。保护、未知及恢复采用有限事件域，不记录任务、Run、Worker摘要、原始key、载荷或任意错误正文。
 
 本入口不创建定时扫描、节点心跳、消费或租约恢复循环，不投递额外唤醒，也不推进Fanout。宿主显式安排下一次提升，并将派发消费及过期Run恢复接入相应原入口。
+
+## Fanout根准备请求
+
+`profile.NewFanoutRootPrepareRequest(rootDeclaration, runID, rootAttempt, attemptToken, snapshot)`把普通根声明和原非空Fanout能力快照冻结为不可变准备材料。根声明与快照须来自同一私有Keyspace及完整RuntimeConfig，相同文本前缀或持久指纹不能替代这些约束；根必须为普通任务，目标必须来自FanoutOnly声明及已选择的允许编码。
+
+runID使用规范32位小写hex，rootAttempt为1至2147483647，attemptToken为共同正精确整数。批次FanoutID从runID和完整attempt派生，不提供可独立更换的批次参数。分片总数严格等于快照成员数，必须非空且不超过FanoutMaxMembers与1024，不通过截短成员改变既有快照。FanoutMaxAssignments限制重新分配次数，不是成员数量上限。
+
+`request.Description()`交付独立标量及数组：普通根来源、调度分片、任务与Worker、执行器、attempt及token、FanoutID、SnapshotID、目标Worker/contract/schema/codec、分片总数与创建超时。四键为普通根Run、leases、waiting和根定义，七个基础参数为runID、owner、attemptToken、FanoutID、SnapshotID、shardTotal、createTimeoutMillis；它们位于普通根原调度slot，尚未指向Fanout桶。输入wrapper与返回副本的修改不能改写原声明或快照，默认格式化、JSON和结构日志保持不透明。
+
+本入口仅准备内存意图，不访问Redis、不确认布局、不建立或提交Fanout批次，也不撤销普通checkpoint、续租或完成权威。历史快照不是当前目标存活或执行资格的证明，构造成功也不证明根Run存在、owner/token有效或根attempt仍持有租约。持久准备、本地完成权威移交及后续跨槽创建尚未由本入口提供，不能把材料冻结当成Fanout已经受理。
 
 ## Fanout根记录只读投影
 

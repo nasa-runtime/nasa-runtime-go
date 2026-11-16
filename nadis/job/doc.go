@@ -1,5 +1,7 @@
 // Package job 提供RedisJob的冻结来源、共同布局与运行参数确认、命令元数据探测、显式执行器身份与有界登记心跳撤销、单Worker能力退役、保守单调存活预算与过期门禁、有界两阶段注册表回收与Fanout兼容能力快照、普通Run冻结领取、续租及完成请求、并行及串行持久领取与普通Run单次持久续租与完成、Fanout根控制及分片执行材料原子投影、定义登记及期望版本管理、幂等手工Run创建、有界到期观察、本地误触发计划与单项及批量CAS触发、永久删除fence、命名空间逐分片门禁、只读快照、冻结IANA数字Cron、严格载荷及稳定身份，供显式维护共享声明与基础合同。
 // FinishRun在仍有效的普通attempt内提交一次持久结果，并推进重试、终态、同修订固定延迟和有界串行交接。
 // NewRunRecoverRequest冻结普通过期恢复的9键10参数意图，不依赖旧owner或token，不访问Redis或取得恢复执行权。
-// 当前不提供调度循环、Handler执行及真实退出监督、本地租约安全窗口、自动续租、未知完成收敛或跨节点接管；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
+// HandlerCatalog冻结普通绑定；HandlerExecutor在领取前保留容量与Run唯一责任，执行期间核对本地租约窗口，并在真实回调退出后提交结果。NewRenewingHandlerExecutor显式接入自动续租，DispatchConsumer提供PEL优先接管及单条同步消费。
+// ScheduleScanner冻结本地定义并显式连接到期读取、整轮计划、同槽分批CAS与有界重算；未知发布在低层日志前关闭准入，StopAdmission与Wait持续保留真实责任。ReapMarkedJob推进持久收敛标记，RetireTombstone仅退出到期索引并保留删除与fencing历史。
+// 当前不提供完整节点自动装配、后台调度与消费循环、节点心跳循环、Fanout跨槽协调执行或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

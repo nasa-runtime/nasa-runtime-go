@@ -58,6 +58,16 @@ func (p *RuntimeProfile) FireDueBatch(ctx context.Context, plan *DuePlan, offset
 // - batch：全部键、参数与同序解释条件都已固定的私有批次。
 // 返回：完整同序事实及已知拒绝；命令、异常或畸形回执为Unknown，不重发或丢弃可能已发生的部分副作用。
 func (s *runtimeProfileState) submitDueBatch(ctx context.Context, batch dueBatchPlan) (result DueBatchResult, err error) {
+	return s.submitObservedDueBatch(ctx, batch, nil)
+}
+
+// submitObservedDueBatch 业务作用：在低层终态日志前通知原受管调用者发布结局，使未知或持久门禁可以先关闭外层准入。
+// 参数说明：
+// - ctx：本次已核对的总预算。
+// - batch：全部键、参数和解释条件已经冻结的原同槽批次。
+// - observe：内部责任通知，仅更新原调用者状态，不调用业务或输出日志；空值保持普通单次提交语义。
+// 返回：完整已知回执或Unknown；通知与日志均真实退出前持续保留来源额度，不重发命令。
+func (s *runtimeProfileState) submitObservedDueBatch(ctx context.Context, batch dueBatchPlan, observe func(DueBatchResult, error)) (result DueBatchResult, err error) {
 	// 计划只提供计算证据；当前基础布局和运行参数仍须确认，不能把本地绑定提升为持久授权。
 	if err := (&RuntimeProfile{
 		state: s,
@@ -92,6 +102,10 @@ func (s *runtimeProfileState) submitDueBatch(ctx context.Context, batch dueBatch
 		if !completed {
 			_ = recover()
 			result, err = DueBatchResult{}, ErrDueBatchUnknown
+		}
+		// 外层撤权先于可能阻塞的日志，通知只传递已核对的封闭事实，不在控制锁内输出。
+		if observe != nil {
+			observe(result, err)
 		}
 		s.observeDueBatch(result, err)
 	}()

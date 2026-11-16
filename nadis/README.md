@@ -34,6 +34,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.FireDuePlansBatch`按显式片段顺序把同一调度分片的多个误触发计划提交为单次有界CAS，所有项共享Redis时刻与完整同序回执，详见[批量到期CAS](job/README.md#批量到期cas触发)。
 
+`RuntimeProfile.NewScheduleScanner`冻结本地定义，显式ScanOnce连接到期观察、整轮计划、有界分批提交及明确重算；StopAdmission与Wait保留真实退出，未知发布关闭准入并保留未解决事实，详见[调度扫描轮次](job/README.md#调度扫描轮次)。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

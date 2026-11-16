@@ -417,6 +417,22 @@ INFO记录实际创建、采用、跳过与回执恢复；WARN记录状态、STA
 使用固定有界分类保留抑制数，不记录任务名、runId、逻辑时刻、schema、消息身份或任意错误正文。
 创建或推进只建立持久事实，不建立Worker能力登记、调度领导权、Handler执行或跨语言节点资格。
 
+## 调度扫描轮次
+
+`profile.NewScheduleScanner(definitions)`冻结本profile原私有Keyspace的本地定义，同名拒绝，数量为1至MaxScheduleScannerDefinitions（256）。ScanBatchSize不得超过256，NeedRecomputeMaxRetries不得超过MaxScheduleScannerRounds（64），不静默缩小已有配置。构造不访问Redis、不登记节点、不需要Handler或ExecutorIdentity，也不启动后台循环。
+
+`scanner.ScanOnce(ctx, shard)`在原分片执行显式轮次，ctx须存活且剩余期限最多30秒，覆盖全部读取、计算、分批CAS和日志。每个owner同时只受理一个调用，其它调用返回ErrScheduleScannerBusy；不同owner仍通过服务端score CAS与稳定RunID保持持久唯一性。本入口不取得分片领导权或Handler执行权。
+
+每轮先读取到期候选与同刻命名空间状态。暂停时不计算或推进score；缺少本地声明、本地修订不同、手工或Fanout能力定义只忽略，候选留给具备自动合同的节点。使用同一Redis观察时刻逐项PlanDue，全部计划完成且累计不超过MaxScheduleRoundItems（4096）后才允许本轮第一次发布；任何计算或预算失败都停止本轮，不能交付部分计划后继续其它任务。单个计划仍受自身数量、Cron推进及整次ctx预算约束。
+
+完整计划按候选顺序和冻结ScanBatchSize拆成FireDuePlansBatch对应的同槽批次。只有明确NEED_RECOMPUTE才停止旧余量、重新读取权威score与时刻并计算下一轮；重算次数耗尽后返回RecomputePending，保留完整已确认计数。正常状态、STALE或NOT_DUE属于完整观察；来源、定义合同、存储或时刻的持久门禁拒绝停止后续批次并关闭该owner，完整同批事实仍保留。
+
+ScheduleScanResult通过Description显式交付Rounds、Candidates、Ignored、Submitted、Created、Adopted、Skipped、ScheduleLagMillis、NamespacePaused、RecomputePending、Uncertain及封闭Results分布。候选数与结果数是累计观察，不保证跨轮次唯一；Submitted只统计完整已知批次的项，包含明确拒绝，不能当作实际写入数或Handler完成数。后批失败保留前批已确认计数；未知批次整体不加入局部计数。
+
+未知发布在低层终态日志之前关闭扫描准入并保留Unsettled，畸形回复、响应丢失、异常退出都不能触发自动重发。Snapshot中的Active持续覆盖整轮及所有最终日志，日志阻塞时也不能提前释放；Unsettled不因真实idle自动清除。纯读取失败不会伪造未知发布，但异常退出可以关闭owner。结果默认格式化不展开材料，日志只记录本地身份、固定原因与已确认计数。
+
+`StopAdmission()`幂等关闭后续轮次、计算与批次，不强杀当前调用或接管来源关闭。`Wait(ctx)`等待真实退出；等待超时返回ctx错误并继续保留Active，真实排干但仍有未知事实时返回ErrScheduleScannerUnsettled。未关闭准入的Wait不阻止此后受理新轮次。本入口没有自动清账或重新开放；节点心跳、promote、消费、恢复、Fanout与循环调度仍由宿主显式接线。
+
 ## 批量到期CAS触发
 
 `profile.FireDueBatch(ctx, plan, offset, count)`只提交原PlanDue形成的不可变计划片段。

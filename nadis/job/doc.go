@@ -10,5 +10,6 @@
 // OrdinaryNode显式装配普通任务的私有登记、首次心跳确认、消费与维护，共同停止准入并保留DRAINING心跳直到真实排干后才注销。
 // FanoutRootPrepareRequest冻结普通根attempt与原目标快照的基础准备意图，构造不写入Redis或转移本地完成权威。
 // PrepareFanoutRoot以活普通租约持久切换创建等待；RunAttempt及Execution入口在已知准备或已发送Unknown后先移交普通完成权威，并持续保留业务、控制调用及日志的真实退出责任。
+// NewFanoutBeginRequest只从同一私有来源及完整运行参数的已确认准备回执冻结桶创建材料与显式失败策略，构造不建立批次或重置原截止。
 // 当前不提供Fanout跨槽协调执行、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

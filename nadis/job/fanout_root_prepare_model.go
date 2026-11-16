@@ -46,6 +46,7 @@ type FanoutRootPrepareResultDescription struct {
 
 type FanoutRootPrepareResult struct {
 	description *FanoutRootPrepareResultDescription
+	prepared    *fanoutRootPrepareRequestState
 }
 
 // ParseFanoutRootPrepareCode 业务作用：解释普通根持久准备的封闭结局，未知名称不能形成完成权威已经移交的证明。

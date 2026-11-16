@@ -95,6 +95,10 @@ func (p *RuntimeProfile) prepareFanoutRoot(ctx context.Context, request *FanoutR
 		result, err = nil, ErrFanoutRootPrepareUnknown
 	} else {
 		result, err = parseFanoutRootPrepareReply(raw, r.config.FanoutCreateTimeoutMillis)
+		if err == nil {
+			// 只有完整准备确认才携带原冻结请求，后续跨槽创建不能借用另一来源或另一份意图的回执。
+			result.prepared = r
+		}
 	}
 	completed = true
 	return result, err

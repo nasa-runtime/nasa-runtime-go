@@ -32,6 +32,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `Layout.RetireTombstone`以原删除快照让保留期已到且reaping已清的任务退出枚举与调度，持续保留定义删除修订和fencing计数，避免晚到旧消息或后续新Run失去历史保护，详见[到期删除任务退出索引](job/README.md#到期删除任务退出索引)。
 
+`RuntimeProfile.FireDuePlansBatch`按显式片段顺序把同一调度分片的多个误触发计划提交为单次有界CAS，所有项共享Redis时刻与完整同序回执，详见[批量到期CAS](job/README.md#批量到期cas触发)。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

@@ -422,7 +422,11 @@ INFO记录实际创建、采用、跳过与回执恢复；WARN记录状态、STA
 `profile.FireDueBatch(ctx, plan, offset, count)`只提交原PlanDue形成的不可变计划片段。
 offset为零基起点，count为1至MaxDueBatchItems（256），必须完整落在计划内；过大、空、越界或另一私有Keyspace的计划返回ErrDueBatchInput。
 原RuntimeConfig全部字段必须相同，不能用不同追赶窗口或容忍参数重绑计划。相同描述的另一个Keyspace也不能替代原绑定。
-每次只处理一个定义的连续片段，调用方可显式分段处理更长计划；没有自动拆批、重算、补偿或命令重试。
+FireDueBatch每次只处理一个定义的连续片段，调用方可显式分段处理更长计划；没有自动拆批、重算、补偿或命令重试。
+
+`profile.FireDuePlansBatch(ctx, slices)`可把同一分片多个原计划的连续片段按显式顺序合为一批。每个DuePlanSlice包含Plan、Offset、Count；片段数量及所有Count之和均为1至256，每个片段都须完整落在原计划内。所有计划必须来自本profile原私有Keyspace和完整相同的RuntimeConfig，三个共同索引键必须一致；跨分片、跨来源、配置差异、空片段或超总预算在任何Redis调用前整体拒绝。调用期间不得并发改写输入，发送前已固定的键、参数和同序解释条件不受随后调整公开描述影响。
+
+合批保持调用方给出的片段顺序及片段内顺序，不排序、去重、补接缺失项或自动拆批。同一任务的后续片段仍受当前schedule score的逐项CAS约束，未提交前段或重复逻辑项可能得到已知拒绝；不能把本地计划组合当成持久授权。所有项与单计划入口共享以下同一脚本、时刻、回执和Unknown边界。
 
 先确认原基础布局和35字段companion，再使用一次EVAL；ctx须存活且剩余期限最多30秒。
 取消不放弃仍在执行的写入与日志责任，发送后完整真实回执保留，发送前最后复验期限。

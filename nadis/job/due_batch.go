@@ -49,6 +49,15 @@ func (p *RuntimeProfile) FireDueBatch(ctx context.Context, plan *DuePlan, offset
 	if err != nil {
 		return DueBatchResult{}, err
 	}
+	return s.submitDueBatch(ctx, batch)
+}
+
+// submitDueBatch 业务作用：对已完整冻结的同槽批次保留单次提交及真实来源责任，使单任务和多任务入口共享同一发布边界。
+// 参数说明：
+// - ctx：已经过入口核对的最多30秒总预算，发送前仍须复验。
+// - batch：全部键、参数与同序解释条件都已固定的私有批次。
+// 返回：完整同序事实及已知拒绝；命令、异常或畸形回执为Unknown，不重发或丢弃可能已发生的部分副作用。
+func (s *runtimeProfileState) submitDueBatch(ctx context.Context, batch dueBatchPlan) (result DueBatchResult, err error) {
 	// 计划只提供计算证据；当前基础布局和运行参数仍须确认，不能把本地绑定提升为持久授权。
 	if err := (&RuntimeProfile{
 		state: s,

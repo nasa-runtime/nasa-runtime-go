@@ -8,6 +8,7 @@ RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun�
 RuntimeProfile.NewRunRenewRequest冻结普通Run单次续租数据，RenewRun提供仍有效普通租约的单次持久续期。
 RuntimeProfile.NewRunFinishRequest冻结普通Run的结果、摘要与重试预算，FinishRun在仍有效的普通attempt内提交一次持久完成；构造请求本身不提交。
 RuntimeProfile.NewRunRecoverRequest冻结普通Run过期恢复的共同材料，不依赖旧owner或token；RecoverRun按服务端到期证据撤销旧owner并推进持久状态，构造请求本身不裁决过期或恢复执行权。
+RuntimeProfile.NewRunAttempt提供显式普通attempt本地租约门禁：从调用前单调时刻扣除安全余量，只在旧窗口仍有效时采用续租；取消、失权和过期不能被迟到成功重新开放。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 本包不启动调度器、执行器、后台心跳续期或Fanout任务。
 
@@ -843,6 +844,22 @@ Run须仍为RUNNING，稳定身份、Worker、Run和定义两端来源、冻结�
 命令或解码异常返回ErrRunRecoverUnknown，不自动重发。Lua运行时错误不回滚：可能已经移除租约及串行槽但Run仍RUNNING，或已写终态却尚无Completion及保留期。随后得到STALE也不能解除原Unknown，入口不自动补偿部分发布。宿主保留持久对账责任，来源额度直到真实命令、完整解释及终态日志结束才归还；取消不丢弃已经完整收到的ACK。
 
 恢复只撤销持久执行权，不停止或证明旧Handler、子任务、defer及日志已经退出，不建立本地租约安全窗口，也不提供业务幂等或自动监督。事件通过固定有限来源记录拒绝、Unknown和恢复，不输出Run、执行器、token、摘要或原始错误正文；NOT_DUE为正常未到期观察，STALE为索引检查事实。
+
+## 普通attempt本地租约门禁
+
+`profile.NewRunAttempt(request)`绑定本profile原私有Keyspace及完整运行参数的普通领取请求，创建尚无执行权的owner。构造没有Redis调用，不接受公开Description、任意服务端时刻或调用方指定的本地起点来重建权威。复制RunAttempt句柄仍共享同一状态，默认格式化、结构日志及JSON不展开材料。
+
+`attempt.Start(ctx)`按冻结并发类别调用一次StartParallelRun或StartSerialRun。只有完整STARTED或ADOPTED回执才可建立窗口；起点在布局确认、网络等待、回复解释及日志之前。可用预算为同次LeaseUntil减RedisNow，再减RuntimeConfig的RenewRTTAllowanceMillis及ClockDriftAllowanceMillis，实际等待从这一预算持续扣除。没有可用窗口则永久关闭；墙钟变化不重新授予预算。
+
+`attempt.Renew(ctx)`只在当前本地窗口仍有效且本owner没有在途调用时，使用原任务声明、Run和已确认token执行一次普通续租。只有旧窗口与新回执窗口均仍有效时采用新预算。命令、确认或解码失败永久撤权；持久取消信号保持粘性。旧窗口耗尽后，即使新的服务端租约仍在未来，迟到成功也不能开放本地权限。等待或日志阻塞消耗窗口，调用上下文取消在安全点立即封闭本地门禁，完整持久回执仍保留。
+
+Start及Renew的ctx须存活且剩余期限最多30秒。并发调用返回ErrRunAttemptBusy且不重发；第一次有效Start消耗本owner的唯一领取机会，重复调用返回ErrRunAttemptStarted或已关闭原因。原持久回执可与ErrRunAttemptExpired、ErrRunAttemptStopped或ErrRunAttemptCancelled同时返回，不能因本地不可执行而把已发生的远端领取或续租当成未执行。原Unknown及持久拒绝继续交付，不自动重试、补偿或完成Run。
+
+`attempt.Checkpoint()`在当前安全点复验窗口；未建立、永久撤权、过期和取消分别返回ErrRunAttemptInactive、ErrRunAttemptStopped、ErrRunAttemptExpired和ErrRunAttemptCancelled。它不锁住后续外部操作，业务仍须携带attemptToken执行下游fencing及幂等。`attempt.Status()`显式交付Started、InFlight、Revoked、Expired、CancellationRequested、Remaining、Attempt及AttemptToken的独立快照；失权时Remaining为零，快照不提供持续授权。
+
+`attempt.Revoke(cancelled)`先永久关门再输出事件，为真时还永久记录协作取消。它不修改远端Run、不取消或等待正在运行的Redis命令，也不强停业务代码。`attempt.Wait(ctx)`只等待当前在途调用及最终日志真实退出，采用最多30秒的等待预算；超时返回ErrLayoutContext并保留责任。停止流程应先Revoke再Wait，防止观察空闲后又受理新续租。Wait不等待Handler、子任务或外部业务资源，不关闭借用客户端。
+
+本入口不创建全进程Run去重表、不取得Handler并发槽、不安装自动续租、到期计时器或执行监督。不同owner可以对同一持久attempt取得各自局部门禁；宿主必须在Start前建立唯一Run责任并取得真实容量，不能据此并发调用同一Run的Handler。失权只约束配合Checkpoint的本地新动作，不能证明旧业务已经退出。组件按固定事件域记录激活、续期、过期、取消、异常及等待责任，保护先于锁外日志，不输出Run、执行器、token或原始错误正文。
 
 ## Fanout根记录只读投影
 

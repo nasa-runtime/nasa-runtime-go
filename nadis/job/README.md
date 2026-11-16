@@ -545,7 +545,7 @@ Worker绑定先固定，合同不一致时持久化CONFLICT后拒绝；登记拒
 | ExecutorRegisterRevisionMismatch | 既有心跳修订非法或无法再精确加一 |
 
 已知拒绝返回类别与ErrExecutorRegistryRejected，不交付存活数字；命令失败、异常或不成立的回执因果关系返回零结果与ErrExecutorRegistryUnknown。
-某次OK只证明该次存活写入，不证明响应被使用时仍有效、Handler执行或获得租约；显式心跳见下节，当前没有自动心跳续期。
+某次OK只证明该次存活写入，不证明响应被使用时仍有效、Handler执行或获得租约；单次Register不启动续期，显式请求心跳和普通节点HeartbeatLoop见下文。
 
 ### 撤权与全量注销
 
@@ -602,6 +602,20 @@ ExecutorCapabilityCode使用封闭线名与原子Text/JSON转换：OK确认单�
 
 正常本地能力退役与实际清理完成使用INFO，容量及再次发布拒绝使用限频WARN，未知、身份及存储拒绝使用限频ERROR。
 真实操作与来源额度保留到回执解释和终态日志退出，日志不持控制锁，也不输出Worker、身份、原始键或错误正文。
+
+## 普通节点受管心跳循环
+
+`registry.NewHeartbeatLoop()`只为原普通Worker集合建立循环句柄，含Fanout能力时拒绝；构造不登记或启动后台，不接管来源客户端。`loop.Run(ctx)`显式开始单生命期循环，可由宿主的受管任务调用，ctx可无deadline。启动时必须有原Registry的完整ACTIVE确认、有效单调窗口、全部未退役Worker已登记且无未决请求或真实操作；同一Registry最多一个循环owner，失败竞争者不能撤销健康owner，本句柄不能重启。
+
+`Report(state, inflight)`保存ACTIVE或DRAINING及非负int32在途观测。每次逻辑心跳开始时冻结报告；报告变化不替换已经准备或发送的请求。状态变化可唤醒下一周期，单纯计数更新不制造额外并发或任意频率心跳。本句柄请求DRAINING后不能再报告ACTIVE，不能凭后来的意图撤销可能已发布的排干状态；Run启动时仍须先有完整ACTIVE登记。
+
+主控按HeartbeatMillis安排周期，并独立于请求准备、随机标识生成、RPC和日志复验最后保守单调截止。最多一个实际周期在途，每次调用受30秒和原节点剩余窗口共同约束；往返与日志已消耗窗口时可提前安排下一周期。旧窗口耗尽或停止时先关闭原节点准入，再取消和真实等待调用。迟到完整ACK可保留为持久确认，但不能恢复已过期或撤销的本地授权。
+
+首次Unknown停止循环并保留原请求与清理责任，不自动重发或换新requestId、预期修订、状态、计数或Worker集合。终止会撤销本Registry，保留请求用于核对和显式注销，不提供原实例重发后重新开放。Snapshot交付Started、Active、Calling、Stopped、Unsettled、当前报告及Attempts、Acknowledged、LastAcknowledgedRevision；Attempts统计受理周期及准备阶段，不能当作EVAL次数，Acknowledged只计完整持久ACK，不证明当前仍有本地资格。调用和所有日志真实返回前，Calling与Active持续保留相应责任。Registry可能为已知拒绝保留清理坐标，Loop不会仅凭该pending坐标把完整拒绝改称Unknown。
+
+`StopAdmission()`关闭本owner的节点与后续周期，不伪造DRAINING确认、Handler排干或远端注销；尚未取得Registry控制权的句柄只停止自身。`Wait(ctx)`超时不释放实际责任，真实idle但仍有未知事实时返回ErrHeartbeatLoopUnsettled，等待成功不证明已经注销。Run期间不得并发操作同Registry的登记、能力退役或注销；底层互斥和binding仍会保护冲突，循环遇故障保守停止。
+
+优雅排干应先停止消费者新准入，报告DRAINING并继续心跳，等待Handler真实退出，再停止循环、等待所有实际操作与日志，最后显式Registry.Unregister。来源容量、确认或传输失败不会被无限重试掩盖。本入口不装配消费者、调度和恢复循环，不提供Fanout ready或跨槽协调执行，也不关闭借用客户端。
 
 ## 冻结请求与显式心跳
 
@@ -1722,5 +1736,5 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 
 当前提供来源绑定、共同基础布局确认、含冻结IANA数字Cron的不可变定义、严格载荷、索引、记录和频道地址、稳定身份与有序快照摘要。
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
-还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结领取、续租及完成请求、并行及串行Run持久领取、普通Run单次持久续租与完成和Fanout根及分片原子投影；自动心跳、扫描循环、Handler执行及真实退出监督、自动续租监督、未知完成收敛和跨节点接管尚未提供。
+还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、普通节点受管HeartbeatLoop、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结请求与持久领取、续租、完成、恢复、延后和取消，以及Fanout根及分片原子投影。冻结Handler绑定、受管真实执行与自动租约续期、PEL优先单条Dispatch消费、显式ScheduleScanner轮次、visible提升、持久标记收敛及保留历史的tombstone索引退出均由宿主显式接线；完整节点自动装配、后台调度与消费恢复循环、Fanout跨槽协调执行和未知事实自动清账尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。

@@ -67,6 +67,7 @@ type executorRegistryState struct {
 	authorityExpiry       nalog.EventGate
 	retiredCapabilities   map[*executorDeclarationState]struct{}
 	capabilityFailures    [3]nalog.EventGate
+	heartbeatLoop         *heartbeatLoopState
 }
 
 // NewExecutorRegistry 业务作用：冻结一个进程的有界Worker集合与全部注销坐标，使未知登记结局仍可按原身份撤销。

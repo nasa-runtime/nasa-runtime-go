@@ -36,6 +36,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewScheduleScanner`冻结本地定义，显式ScanOnce连接到期观察、整轮计划、有界分批提交及明确重算；StopAdmission与Wait保留真实退出，未知发布关闭准入并保留未解决事实，详见[调度扫描轮次](job/README.md#调度扫描轮次)。
 
+`ExecutorRegistry.NewHeartbeatLoop`为完整登记的普通节点提供显式周期心跳，独立监督单调截止，状态报告不替换未决请求，Unknown停止且真实调用排干后才退出，详见[普通节点受管心跳](job/README.md#普通节点受管心跳循环)。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

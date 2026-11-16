@@ -1363,6 +1363,16 @@ DISABLED、ENABLED、PAUSED可以恢复，CONFLICT、DELETED和未知状态返�
 相同删除修订再次明确调用会刷新保留截止但保留reap进度；新的删除周期清除旧游标及clean、dirty结论。
 更高修订重新登记可建立新定义，但永久deletedRevision仍保留，旧Run不会因此重新获得执行权。
 
+### 到期删除任务退出索引
+
+`Layout.RetireTombstone(ctx, expected)`接收本Layout.ReadDefinition形成的原DELETED快照，单次处理一个明确任务。ctx须存活且剩余期限最多30秒；来源、任务名、分片、期望修订与摘要都在同槽Lua内复验。定义、jobs、schedule、fences和reaping类型，以及规范删除时刻和当前Redis TIME，均在第一次写入前核对。
+
+保留期未到或仍在reaping中时，完整回执提供RedisNow、RemainingMillis与Reaping，索引保持。满足两个条件后，只从jobs与schedule移除任务，Retired为true；RemovedJob和RemovedSchedule区分本次实际变化与重复确认。新定义已建立或快照过期时拒绝，不能凭旧删除快照退出新任务的索引。
+
+完整定义tombstone与fences计数持续保留。晚到的旧Dispatch可能没有visible等索引，索引扫描结束不能证明这些消息全部消失；删除记录保护旧修订，fencing历史避免后续新Run复用较小token。更高修订重新登记恢复jobs枚举，旧删除修订及旧Run仍受原fence约束。本入口不承诺删除历史占用空间的完全回收，也不声称存量Handler已退出。
+
+同一键空间内的所有清理器都必须保留删除与fencing历史。部署仍会删除定义HASH或fences字段的其它清理器时，持久历史保证不能成立，不能依靠本入口抵消并发删除。命令失败、异常或畸形回执返回ErrTombstoneRetirementUnknown，可能已有部分索引变化，不自动重放；来源、快照、状态、存储或时刻门禁返回ErrTombstoneRetirementRejected，不交付部分结果。调用方仍须提供显式管理授权，本地快照不授予权限。
+
 完整OK的DefinitionDeletionResult交付Code、Revision、RedisNow和TombstoneUntil；
 已知拒绝返回完整类别及ErrDefinitionDeletionRejected。NOT_FOUND不创建残行，
 来源、期望定义、状态、存储数字门禁分别使用SOURCE_MISMATCH、DEFINITION_MISMATCH、STATE_MISMATCH、STORAGE_MISMATCH。

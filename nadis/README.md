@@ -30,6 +30,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.ReapMarkedJob`从持久标记推进原分片的删除存量与串行交接余量，保持活租约及原业务终态，并交付仍需跨槽处理的Fanout坐标，详见[分片收敛](job/README.md#分片收敛标记)。
 
+`Layout.RetireTombstone`以原删除快照让保留期已到且reaping已清的任务退出枚举与调度，持续保留定义删除修订和fencing计数，避免晚到旧消息或后续新Run失去历史保护，详见[到期删除任务退出索引](job/README.md#到期删除任务退出索引)。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

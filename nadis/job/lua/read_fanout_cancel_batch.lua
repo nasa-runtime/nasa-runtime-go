@@ -111,7 +111,10 @@ if now <= 0 or now > maximum or protectedAt <= 0 or protectedAt > now then
     return {'CLOCK_MISMATCH'}
 end
 -- 读取不延长保护，当前watch和无物理过期约束仍须完整，不为缺席索引自动补账。
-if nextWatchAt < protectedAt or tonumber(redis.call('ZSCORE', KEYS[2], ARGV[1])) ~= nextWatchAt then
+local expectedWatchAt = nextWatchAt
+-- 专用对账组合只有完整结束材料成立时才选择后续watch；原批次历史与普通观察仍沿原值核对。
+-- CANCELLATION_RECONCILIATION_WATCH_POLICY
+if nextWatchAt < protectedAt or tonumber(redis.call('ZSCORE', KEYS[2], ARGV[1])) ~= expectedWatchAt then
     return {'STORAGE_MISMATCH'}
 end
 if redis.call('PTTL', KEYS[1]) ~= -1 or redis.call('PTTL', KEYS[2]) ~= -1 then

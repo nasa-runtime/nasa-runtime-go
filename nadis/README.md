@@ -34,6 +34,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.MarkFanoutAbsentCreationCancelReconciled`在普通根当前完成和整桶缺席终态内发布完整对账标记并沿原保留期移动watch，严格采用保留首次历史；GC仍须独立接线，详见[整桶缺席取消持久对账](job/README.md#整桶缺席取消持久对账)。
 
+`RuntimeProfile.MarkFanoutCreatingCancelReconciled`沿原Add计划的物理取消及独立缺席账发布完整对账标记，保留全部批次和原最终历史；部分不补、采用不清旧Unknown，详见[原Add计划创建取消持久对账](job/README.md#原add计划创建取消持久对账)。
+
 `RuntimeProfile.ReapMarkedJob`从持久标记推进原分片的删除存量与串行交接余量，保持活租约及原业务终态，并交付仍需跨槽处理的Fanout坐标，详见[分片收敛](job/README.md#分片收敛标记)。
 
 `Layout.RetireTombstone`以原删除快照让保留期已到且reaping已清的任务退出枚举与调度，持续保留定义删除修订和fencing计数，避免晚到旧消息或后续新Run失去历史保护，详见[到期删除任务退出索引](job/README.md#到期删除任务退出索引)。

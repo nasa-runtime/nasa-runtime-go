@@ -120,9 +120,13 @@ if not allowCreatingFinalized then
         end
     end
 end
+local allowCreatingReconciled = false
+-- 专用对账采用会独立完整核对标记，普通观察和最终化仍拒绝非零对账字段。
+-- CREATING_RECONCILIATION_PUBLICATION_POLICY
 for _, name in ipairs({'expireAt', 'cleanupCursor', 'reconciledAt'}) do
     local value = field(root, name, 16)
-    if value and value ~= '0' and not (allowCreatingFinalized and name == 'expireAt') then
+    if value and value ~= '0' and not (allowCreatingFinalized and name == 'expireAt')
+            and not (allowCreatingReconciled and name == 'reconciledAt') then
         return {failure or 'PUBLICATION_MISMATCH'}
     end
 end

@@ -30,5 +30,6 @@
 // FinishFanoutRootCancel以原等待请求及当前完整取消桶后置收尾普通等待根，根终态先于串行槽释放及最多100项队首交接，余量持久委托reaper；部分不补，采用保留原事件与期限，不标记对账或清除旧未知。
 // FinishFanoutCreatingRootCancel以原Begin请求完成创建态普通根，复验历史owner/token、固定创建截止及完整准备退出，拒绝任何部分等待转换；共享有界交接与未知保护，不生成等待证明或推断缺席成员责任。
 // ReadFanoutCreatingPublication在完整取消保护内按原Add计划原子核对全量物理控制及逐批发布账本；未确认且当前缺席不证明从未发布，不授予缺席取消、终态或GC权，也不清除未知责任。
+// NewFanoutCreatingCancelBatchRequest固定原全量创建观察、全部预检坐标及不重叠的有界范围，缺席与物理取消分开计数；构造不访问Redis、不登记取消或发布终态，不授予无需当前复验的动作权。
 // 当前不提供Fanout跨槽协调执行、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

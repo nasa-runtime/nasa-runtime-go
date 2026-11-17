@@ -35,6 +35,9 @@ func (s *runtimeProfileState) observeFanoutRootCancel(result *FanoutRootCancelRe
 			"operation", "fanout_root_cancel",
 			"outcome", outcome,
 			"state", state,
+			"handoff_processed", result.description.ProcessedQueuedRuns,
+			"handoff_cancelled", result.description.CancelledQueuedRuns,
+			"handoff_delegated", result.description.ReapingDelegated,
 		)
 		return
 	}

@@ -39,14 +39,19 @@ var fanoutRootCancelNames = [...]string{
 }
 
 type FanoutRootCancelResultDescription struct {
-	Code              FanoutRootCancelCode
-	BucketRefusalCode FanoutCancelFinalizationCode `json:"BucketRefusalCode,omitempty"`
-	State             State                        `json:"State,omitempty"`
-	ResultCode        string
-	FinishedAt        int64
-	ExpireAt          int64
-	CompletionID      string
-	RedisNow          int64
+	Code                FanoutRootCancelCode
+	BucketRefusalCode   FanoutCancelFinalizationCode `json:"BucketRefusalCode,omitempty"`
+	State               State                        `json:"State,omitempty"`
+	ResultCode          string
+	FinishedAt          int64
+	ExpireAt            int64
+	CompletionID        string
+	RedisNow            int64
+	WakeDelayMillis     int64
+	ProcessedQueuedRuns int64
+	CancelledQueuedRuns int64
+	HandedOffRunID      string
+	ReapingDelegated    bool
 }
 
 type FanoutRootCancelResult struct {

@@ -30,7 +30,7 @@ var finishFanoutRootCancelScript string
 // - ctx：存活且剩余期限最多30秒的原总预算，覆盖所有实际读写、解释、defer及最终日志。
 // - request：本profile原私有完整最终确认冻结的普通根取消完成请求。
 // - waiting：同私有来源、完整配置及同一根的原等待请求，保留原普通合同、token与固定等待证据。
-// 返回：完整普通根完成或同原意图严格采用；当前只收尾完整WAITING_CHILDREN且串行队列无需交接的根，其它情形确定拒绝。桶复验失败不发送普通根；普通根已发后的异常整体Unknown并先保护Node，不补部分发布或清旧未知，不标记对账或证明真实业务已经退出。
+// 返回：完整普通根完成及最多100个队首交接，或同原意图严格采用；当前只收尾完整WAITING_CHILDREN。桶复验失败不发送普通根；普通根已发后的异常整体Unknown并先保护Node，不补部分发布或清旧未知，不标记对账或证明真实业务已经退出。
 func (p *RuntimeProfile) FinishFanoutRootCancel(ctx context.Context, request *FanoutRootCancelRequest, waiting *FanoutRootWaitingRequest) (result *FanoutRootCancelResult, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
@@ -114,13 +114,15 @@ func (p *RuntimeProfile) FinishFanoutRootCancel(ctx context.Context, request *Fa
 		return nil, ErrFanoutRootCancelRequest
 	}
 	material, planErr := json.Marshal(struct {
-		Request    FanoutRootCancelRequestDescription
-		Waiting    FanoutRootWaitingRequestDescription
-		Definition DefinitionDescription
+		Request      FanoutRootCancelRequestDescription
+		Waiting      FanoutRootWaitingRequestDescription
+		Definition   DefinitionDescription
+		HandoffLimit int
 	}{
-		Request:    r.description,
-		Waiting:    w.description,
-		Definition: c.begun.prepared.declaration.definition.description,
+		Request:      r.description,
+		Waiting:      w.description,
+		Definition:   c.begun.prepared.declaration.definition.description,
+		HandoffLimit: 100,
 	})
 	if planErr != nil {
 		completed = true
@@ -212,10 +214,10 @@ func (p *RuntimeProfile) FinishFanoutRootCancel(ctx context.Context, request *Fa
 // - config：原完整参数，限定Run保留期限及跨槽时钟容差。
 // - bucketNow：发送普通根前实际桶复验时刻，不重新取得等待窗口。
 // - proofWindow：桶复验开始时原上下文的剩余毫秒预算，限定两阶段耗时且不延长原调用。
-// 返回：完整完成或严格采用；确定拒绝仅Code，畸形、精度、期限或时钟矛盾整体Unknown，无前缀结果。
+// 返回：完整完成或严格采用，非空队列还须整体解释处理/删除计数、唯一开放身份与持久委托；确定拒绝仅Code，畸形、精度、期限、交接或时钟矛盾整体Unknown，无前缀结果。
 func parseFanoutRootCancelReply(raw any, request FanoutRootCancelRequestDescription, config RuntimeConfig, bucketNow, proofWindow int64) (*FanoutRootCancelResult, error) {
 	fields, ok := raw.([]any)
-	if !ok || len(fields) == 0 || len(fields) > 8 {
+	if !ok || len(fields) == 0 || len(fields) > 12 {
 		return nil, ErrFanoutRootCancelUnknown
 	}
 	name, ok := fields[0].(string)
@@ -232,12 +234,50 @@ func parseFanoutRootCancelReply(raw any, request FanoutRootCancelRequestDescript
 		}
 		return &FanoutRootCancelResult{description: &FanoutRootCancelResultDescription{Code: code}}, ErrFanoutRootCancelRejected
 	}
-	if len(fields) != 8 {
+	if len(fields) != 8 && len(fields) != 12 {
 		return nil, ErrFanoutRootCancelUnknown
 	}
 	state, _ := request.RootState.WireName()
-	if fields[1] != state || fields[3] != "-1" || fields[7] != request.ResultCode {
+	if fields[1] != state || fields[7] != request.ResultCode {
 		return nil, ErrFanoutRootCancelUnknown
+	}
+	wake := int64(-1)
+	var processed, cancelled int64
+	opened, delegated := "", false
+	if len(fields) == 8 {
+		if fields[3] != "-1" {
+			return nil, ErrFanoutRootCancelUnknown
+		}
+	} else {
+		for offset, target := range []*int64{&processed, &cancelled} {
+			text, valid := fields[8+offset].(string)
+			if !valid {
+				return nil, ErrFanoutRootCancelUnknown
+			}
+			value, parseErr := runRecordInteger(text)
+			if parseErr != nil {
+				return nil, ErrFanoutRootCancelUnknown
+			}
+			*target = value
+		}
+		var valid bool
+		opened, valid = fields[10].(string)
+		if !valid || opened != "" && (!canonicalRunID(opened) || opened == request.RootRunID) || processed < 1 || processed > 100 || cancelled > processed {
+			return nil, ErrFanoutRootCancelUnknown
+		}
+		if fields[11] != "0" && fields[11] != "1" {
+			return nil, ErrFanoutRootCancelUnknown
+		}
+		delegated = fields[11] == "1"
+		if opened != "" {
+			wake = 0
+			if cancelled == processed || delegated {
+				return nil, ErrFanoutRootCancelUnknown
+			}
+		}
+		if delegated && (processed != 100 || opened != "") || fields[3] != strconv.FormatInt(wake, 10) {
+			return nil, ErrFanoutRootCancelUnknown
+		}
 	}
 	event, ok := fields[5].(string)
 	if !ok || !manualFireStreamID(event) {
@@ -263,12 +303,17 @@ func parseFanoutRootCancelReply(raw any, request FanoutRootCancelRequestDescript
 		return nil, ErrFanoutRootCancelUnknown
 	}
 	return &FanoutRootCancelResult{description: &FanoutRootCancelResultDescription{
-		Code:         code,
-		State:        request.RootState,
-		ResultCode:   request.ResultCode,
-		FinishedAt:   values[2],
-		ExpireAt:     values[4],
-		CompletionID: event,
-		RedisNow:     values[6],
+		Code:                code,
+		State:               request.RootState,
+		ResultCode:          request.ResultCode,
+		FinishedAt:          values[2],
+		ExpireAt:            values[4],
+		CompletionID:        event,
+		RedisNow:            values[6],
+		WakeDelayMillis:     wake,
+		ProcessedQueuedRuns: processed,
+		CancelledQueuedRuns: cancelled,
+		HandedOffRunID:      opened,
+		ReapingDelegated:    delegated,
 	}}, nil
 }

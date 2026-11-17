@@ -1,4 +1,4 @@
--- 业务作用：沿原普通根等待证据持久收尾取消结果，先保留意图，再发布事件和根终态，最后释放无队首交接责任的旧串行槽。
+-- 业务作用：沿原普通根等待证据持久收尾取消结果，根终态先于串行槽释放及有界队首交接，完整后置最后确认。
 -- KEYS为原六键及definition/fences/leases；ARGV为原十一参数、动作摘要、原等待三十七参数、桶最终确认、完成流容量、期望结果、桶当前时刻及原剩余预算。
 -- 返回原四项前缀加保留期/事件/当前时刻/结果码，或确定拒绝；部分发布不补齐，持久终态不证明真实业务已经退出。
 local maximum = 9007199254740991
@@ -81,10 +81,10 @@ end
 -- - key：已确认类型的固定HASH。
 -- - name：明确的数字字段。
 -- - absent：仅显式允许初始缺席时使用的缺省值。
--- 返回：规范非负整数；deletedRevision另允许-1，非法记录STORAGE_MISMATCH，不补字段。
+-- 返回：规范非负整数；deletedRevision另允许-1，leaseUntil仅显式给定缺省时允许空串，非法记录STORAGE_MISMATCH，不补字段。
 local function number(key, name, absent)
     local text = field(key, name, 16)
-    if not text and absent ~= nil then
+    if (not text or name == 'leaseUntil' and text == '') and absent ~= nil then
         return absent
     end
     if name == 'deletedRevision' and text == '-1' then
@@ -172,10 +172,6 @@ elseif concurrency == 'SERIAL_QUEUE' or concurrency == 'DISCARD_IF_RUNNING' then
     if (not adopted and occupied ~= ARGV[1]) or (adopted and occupied == ARGV[1]) then
         return {'STORAGE_MISMATCH'}
     end
-    -- 有待交接队首时不能以完成旧根绕过后续发布责任；有界交接须另有完整证据。
-    if not adopted and redis.call('ZCARD', KEYS[5]) ~= 0 then
-        return {'HANDOFF_REQUIRED'}
-    end
 else
     return {'IDENTITY_MISMATCH'}
 end
@@ -250,6 +246,325 @@ if not retention or retention <= 0 or retention > maximum - finished
     return {'LIMIT'}
 end
 local expiry = finished + retention
+local handoffField = 'fanoutRootCancelHandoff'
+local handoffDigestField = 'fanoutRootCancelHandoffDigest'
+local handoffMarker = 'fanoutRootHandoffIntentDigest'
+local reaping = ARGV[11] .. 'reaping'
+local projectionFields = {
+    {'runId', 32},
+    {'jobName', 128},
+    {'schedulerQualifier', 128},
+    {'workerName', 128},
+    {'protocolVersion', 16},
+    {'definitionRevision', 16},
+    {'contractRevision', 16},
+    {'schemaId', 1024},
+    {'wireCodec', 8},
+    {'attempt', 16},
+    {'attemptToken', 16},
+    {'owner', 386},
+    {'leaseUntil', 16},
+    {'logicalFireAt', 16},
+    {'state', 32},
+    {'nextVisibleAt', 16},
+    {'finishedAt', 16},
+    {'resultCode', 32},
+    {handoffMarker, 64}
+}
+local terminal = {
+    SUCCEEDED = true,
+    FAILED = true,
+    DEAD = true,
+    SKIPPED = true,
+    CANCELLED = true
+}
+
+-- controlText 业务作用：拒绝非法Unicode控制材料，损坏schema或状态字段不能经交接进入新的可见状态或持久见证。
+-- 参数说明：
+-- - value：已受独立字节预算限制的控制文本，不含业务载荷。
+-- 返回：仅规范UTF-8返回true，不转换或截断原文本。
+local function controlText(value)
+    local index = 1
+    while index <= string.len(value) do
+        local first = string.byte(value, index)
+        local width = 1
+        if first >= 194 and first <= 223 then
+            width = 2
+        elseif first >= 224 and first <= 239 then
+            width = 3
+        elseif first >= 240 and first <= 244 then
+            width = 4
+        elseif first >= 128 then
+            return false
+        end
+        if index + width - 1 > string.len(value) then
+            return false
+        end
+        for offset = 1, width - 1 do
+            local current = string.byte(value, index + offset)
+            if current < 128 or current > 191 then
+                return false
+            end
+        end
+        local second = width > 1 and string.byte(value, index + 1) or 0
+        if first == 224 and second < 160 or first == 237 and second > 159
+                or first == 240 and second < 144 or first == 244 and second > 143 then
+            return false
+        end
+        index = index + width
+    end
+    return true
+end
+
+-- projection 业务作用：冻结交接所涉及的有界控制投影，避免读取载荷或用裸状态代替后置证据。
+-- 参数说明：
+-- - key：已经确认类型的候选Run。
+-- 返回：固定字段数组，缺席保留false；字节超限由共同读取门禁记录，不隐式补字段。
+local function projection(key)
+    local result = {}
+    for index, item in ipairs(projectionFields) do
+        result[index] = field(key, item[1], item[2]) or false
+        if result[index] and not controlText(result[index]) then
+            failure = failure or 'STORAGE_MISMATCH'
+        end
+    end
+    return result
+end
+
+-- clearIndexes 业务作用：确认候选没有另一份可见、等待或租约责任，队列清理不能隐藏正在执行的业务。
+-- 参数说明：
+-- - member：本次候选的规范Run身份。
+-- - visible：仅完整开放后置允许的固定可见时刻，nil要求缺席。
+-- 返回：三索引与指定后置一致时true；不执行索引写入。
+local function clearIndexes(member, visible)
+    if redis.call('ZSCORE', KEYS[2], member) or redis.call('ZSCORE', KEYS[9], member) then
+        return false
+    end
+    local score = redis.call('ZSCORE', KEYS[4], member)
+    return visible and tonumber(score) == visible or not visible and not score
+end
+
+-- streamEntry 业务作用：复验本次交接生成的原完成事件，缺席或字段矛盾不能被重复发布掩盖。
+-- 参数说明：
+-- - id：首次发布保存的事件ID。
+-- - member：被删除fence收口的候选Run。
+-- 返回：原事件精确存在时true，不写入Stream。
+local function streamEntry(id, member)
+    if type(id) ~= 'string' or string.len(id) > 41 or not string.match(id, '^[0-9]+%-[0-9]+$') then
+        return false
+    end
+    local left, right = string.match(id, '^([0-9]+)%-([0-9]+)$')
+    for _, part in ipairs({left, right}) do
+        if string.len(part) > 20 or (string.len(part) > 1 and string.sub(part, 1, 1) == '0')
+                or string.len(part) == 20 and part > '18446744073709551615' then
+            return false
+        end
+    end
+    if id == '0-0' then
+        return false
+    end
+    local rows = redis.call('XRANGE', KEYS[6], id, id, 'COUNT', 1)
+    local expected = {'runId', member, 'state', 'CANCELLED', 'resultCode', 'JOB_DELETED',
+        'fanoutRootCancelIntentDigest', ARGV[12]}
+    if #rows ~= 1 or rows[1][1] ~= id or #rows[1][2] ~= #expected then
+        return false
+    end
+    for index, value in ipairs(expected) do
+        if rows[1][2][index] ~= value then
+            return false
+        end
+    end
+    return true
+end
+
+-- queuePlan 业务作用：在父根首写前解释最多100个潜在队首，坏后项不能等旧槽释放后才被发现。
+-- 参数说明: 无。
+-- 返回：只含缺席清坐标、终态清坐标、删除收口及第一合法开放的有序计划；矛盾或活动候选确定拒绝，不写Redis。
+local function queuePlan()
+    local entries, stopped = {}, false
+    if concurrency == 'PARALLEL' then
+        return entries
+    end
+    local kind = redis.call('TYPE', reaping).ok
+    if kind ~= 'none' and kind ~= 'set' then
+        return nil, 'STORAGE_MISMATCH'
+    end
+    if kind ~= 'none' and redis.call('PTTL', reaping) ~= -1 then
+        return nil, 'RETENTION_LIMIT'
+    end
+    local candidates = redis.call('ZRANGE', KEYS[5], 0, 99, 'WITHSCORES')
+    for index = 1, #candidates, 2 do
+        local member, score = candidates[index], tonumber(candidates[index + 1])
+        if string.len(member) ~= 32 or not string.match(member, '^[0-9a-f]+$') or member == ARGV[1] then
+            return nil, 'IDENTITY_MISMATCH'
+        end
+        if not score or score < 0 or score > maximum or score ~= math.floor(score) then
+            return nil, 'STORAGE_MISMATCH'
+        end
+        if not clearIndexes(member, nil) then
+            return nil, 'STORAGE_MISMATCH'
+        end
+        local key = ARGV[11] .. 'run:' .. member
+        local kind = redis.call('TYPE', key).ok
+        local image, action = {}, 'MISSING'
+        if kind ~= 'none' then
+            if kind ~= 'hash' then
+                return nil, 'STORAGE_MISMATCH'
+            end
+            image = projection(key)
+            if failure then
+                return nil, failure
+            end
+            if image[1] ~= member or image[2] ~= ARGV[8] or image[3] ~= original(29) then
+                return nil, 'IDENTITY_MISMATCH'
+            end
+            local revision = number(key, 'definitionRevision', nil)
+            local protocol = number(key, 'protocolVersion', nil)
+            if not image[4] or not string.match(image[4], '^[A-Za-z0-9][A-Za-z0-9._:%-]*$')
+                    or revision <= 0 or revision > currentRevision or protocol <= 0 or protocol > tonumber(original(30))
+                    or number(key, 'contractRevision', nil) <= 0 or not image[8] or image[8] == ''
+                    or (image[9] ~= 'JSON' and image[9] ~= 'PROTOBUF' and image[9] ~= 'RAW')
+                    or number(key, 'logicalFireAt', nil) ~= score then
+                return nil, failure or 'STORAGE_MISMATCH'
+            end
+            if terminal[image[15]] then
+                local terminalFinished = number(key, 'finishedAt', nil)
+                if not image[18] or image[18] == '' then
+                    return nil, 'STORAGE_MISMATCH'
+                end
+                if terminalFinished <= 0 or redis.call('PTTL', key) <= 0 then
+                    return nil, failure or 'RETENTION_LIMIT'
+                end
+                if terminalFinished > now then
+                    return nil, 'CLOCK_MISMATCH'
+                end
+                action = 'REMOVE'
+            elseif image[15] ~= 'BLOCKED' then
+                -- 活动或其它非终态不能靠弹出坐标消失，其独立控制责任须先由对应状态机收敛。
+                return nil, 'HANDOFF_REQUIRED'
+            else
+                local attempt = number(key, 'attempt', nil)
+                -- 尚未领取的真实BLOCKED记录可以没有token；已有attempt不能以缺省零掩盖遗失的历史权威。
+                local attemptToken = number(key, 'attemptToken', attempt == 0 and 0 or nil)
+                local previousFinished = number(key, 'finishedAt', 0)
+                number(key, 'nextVisibleAt', 0)
+                if image[12] and image[12] ~= '' or number(key, 'leaseUntil', 0) ~= 0
+                        or attempt > 2147483647 or attempt > 0 and attemptToken <= 0
+                        or attempt == 0 and attemptToken ~= 0
+                        or attempt == 0 and previousFinished ~= 0 or image[19] then
+                    return nil, failure or 'STORAGE_MISMATCH'
+                end
+                -- 重试重新排队可保留上一次完成时刻，但历史token不得高于当前fence，不能借交接掩盖控制权回退。
+                if attemptToken > fence then
+                    return nil, 'FENCING_REGRESSION'
+                end
+                if previousFinished > now then
+                    return nil, 'CLOCK_MISMATCH'
+                end
+                if redis.call('PTTL', key) ~= -1 then
+                    return nil, 'RETENTION_LIMIT'
+                end
+                action = (jobState == 'DELETED' or revision <= deletedRevision) and 'CANCEL' or 'OPEN'
+            end
+        end
+        if failure then
+            return nil, failure
+        end
+        if not stopped then
+            entries[#entries + 1] = {member, string.format('%.0f', score), action, image, ''}
+            stopped = action == 'OPEN'
+        end
+    end
+    return entries
+end
+
+-- verifyHandoff 业务作用：采用原交接时逐项复验完成后的控制投影、事件、保留期与持久委托，不补齐半完成副作用。
+-- 参数说明：
+-- - encoded：首次完整动作保存的有界见证文本。
+-- - digest：见证的固定完整性摘要。
+-- 返回：原处理计数、删除计数、开放身份及委托标记；证据缺损或后续状态无法完整证明时拒绝且不回滚业务。
+local function verifyHandoff(encoded, digest)
+    if type(encoded) ~= 'string' or type(digest) ~= 'string' or string.len(digest) ~= 40
+            or redis.sha1hex(encoded) ~= digest then
+        return nil
+    end
+    local ok, proof = pcall(cjson.decode, encoded)
+    if not ok or type(proof) ~= 'table' or #proof ~= 5 or proof[1] ~= ARGV[12]
+            or proof[2] ~= string.format('%.0f', finished) or proof[3] ~= string.format('%.0f', expiry)
+            or type(proof[4]) ~= 'boolean' or type(proof[5]) ~= 'table'
+            or #proof[5] < 1 or #proof[5] > 100 or concurrency == 'PARALLEL' then
+        return nil
+    end
+    local deleted, opened, previousScore, previousID = 0, '', -1, ''
+    for index, entry in ipairs(proof[5]) do
+        if type(entry) ~= 'table' or #entry ~= 5 or type(entry[1]) ~= 'string'
+                or string.len(entry[1]) ~= 32 or not string.match(entry[1], '^[0-9a-f]+$')
+                or entry[1] == ARGV[1] or type(entry[2]) ~= 'string' or type(entry[4]) ~= 'table'
+                or type(entry[5]) ~= 'string' or opened ~= '' then
+            return nil
+        end
+        local score = tonumber(entry[2])
+        if not score or score < 0 or score > maximum or score ~= math.floor(score)
+                or entry[2] ~= string.format('%.0f', score) or score < previousScore
+                or score == previousScore and entry[1] <= previousID
+                or redis.call('ZSCORE', KEYS[5], entry[1]) then
+            return nil
+        end
+        previousScore, previousID = score, entry[1]
+        local key = ARGV[11] .. 'run:' .. entry[1]
+        if entry[3] == 'MISSING' then
+            if next(entry[4]) ~= nil or entry[5] ~= '' or redis.call('TYPE', key).ok ~= 'none' or not clearIndexes(entry[1], nil) then
+                return nil
+            end
+        else
+            if #entry[4] ~= #projectionFields or redis.call('TYPE', key).ok ~= 'hash' then
+                return nil
+            end
+            local current = projection(key)
+            for column, value in ipairs(current) do
+                if (type(entry[4][column]) ~= 'string' and entry[4][column] ~= false) or value ~= entry[4][column] then
+                    return nil
+                end
+            end
+            if failure or current[1] ~= entry[1] or current[2] ~= ARGV[8] or current[3] ~= original(29) then
+                return nil
+            end
+            if entry[3] == 'OPEN' then
+                if index ~= #proof[5] or current[15] ~= 'QUEUED' or current[16] ~= proof[2]
+                        or current[19] ~= ARGV[12] or entry[5] ~= '' or redis.call('PTTL', key) ~= -1
+                        or not clearIndexes(entry[1], finished) then
+                    return nil
+                end
+                opened = entry[1]
+            elseif entry[3] == 'CANCEL' then
+                local checkedAt = clock()
+                local ttl = redis.call('PTTL', key)
+                if current[15] ~= 'CANCELLED' or current[17] ~= proof[2] or current[18] ~= 'JOB_DELETED'
+                        or current[19] ~= ARGV[12] or ttl <= 0 or ttl > expiry - enteredAt + 1
+                        or not checkedAt or checkedAt < now or ttl < expiry - checkedAt - 1
+                        or not clearIndexes(entry[1], nil) or not streamEntry(entry[5], entry[1]) then
+                    return nil
+                end
+                deleted = deleted + 1
+            elseif entry[3] ~= 'REMOVE' or not terminal[current[15]] or entry[5] ~= '' or not clearIndexes(entry[1], nil) then
+                return nil
+            end
+        end
+    end
+    if proof[4] then
+        if #proof[5] ~= 100 or opened ~= '' or redis.call('TYPE', reaping).ok ~= 'set'
+                or redis.call('PTTL', reaping) ~= -1 or redis.call('SISMEMBER', reaping, ARGV[8]) ~= 1 then
+            return nil
+        end
+    end
+    return {tostring(#proof[5]), tostring(deleted), opened, proof[4] and '1' or '0'}
+end
+
+local storedHandoff = field(root, handoffField, 262144)
+local storedDigest = field(root, handoffDigestField, 40)
+if failure then
+    return {failure}
+end
 if adopted then
     local ttl = redis.call('PTTL', root)
     -- PTTL使用服务端命令时刻，TIME仍会随脚本真实工作推进；用本次进入至当前的边界核对绝对保留期。
@@ -278,9 +593,43 @@ if adopted then
             return {'STORAGE_MISMATCH'}
         end
     end
-    return {'ADOPTED', ARGV[55], string.format('%.0f', finished), '-1', string.format('%.0f', expiry), event, string.format('%.0f', now), ARGV[56]}
+    local reply = {'ADOPTED', ARGV[55], string.format('%.0f', finished), '-1', string.format('%.0f', expiry), event, string.format('%.0f', now), ARGV[56]}
+    if storedHandoff or storedDigest then
+        local handoff = verifyHandoff(storedHandoff, storedDigest)
+        if not handoff then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+        if handoff[3] ~= '' then
+            reply[4] = '0'
+        end
+        for _, value in ipairs(handoff) do
+            reply[#reply + 1] = value
+        end
+    end
+    return reply
+end
+if storedHandoff or storedDigest then
+    return {'INTENT_MISMATCH'}
+end
+local handoff, rejected = queuePlan()
+if not handoff then
+    return {rejected}
 end
 local nowText, expiryText = string.format('%.0f', finished), string.format('%.0f', expiry)
+-- JSON转义及新增时刻、摘要和事件都纳入写前字节余量，不能完成父根后才发现见证超过上限。
+if #handoff > 0 and string.len(cjson.encode({ARGV[12], nowText, expiryText, false, handoff})) + #handoff * 256 > 262144 then
+    return {'LIMIT'}
+end
+local requiredEvents = 1
+for _, entry in ipairs(handoff) do
+    if entry[3] == 'CANCEL' then
+        requiredEvents = requiredEvents + 1
+    end
+end
+-- 同次交接必须容纳全部原事件，不能由本次后续子事件裁掉自己的父根或先前子事件后仍宣称完整。
+if streamLimit < requiredEvents then
+    return {'LIMIT'}
+end
 -- 意图先于任何共享副作用，后部异常保留原请求责任，不能借重复命令补齐或重新计时。
 redis.call('HSET', root, names[1], ARGV[12], names[2], nowText)
 event = redis.call('XADD', KEYS[6], 'MAXLEN', '~', ARGV[54], '*',
@@ -294,6 +643,46 @@ redis.call('PEXPIRE', root, ARGV[9])
 if concurrency ~= 'PARALLEL' then
     redis.call('HDEL', KEYS[3], ARGV[8])
 end
+local wake, deletedCount, opened, delegated = '-1', 0, '', false
+-- 所有候选已在父根首写前复验，根终态及旧槽释放后才发布子Run后置；发生运行时异常仍保留父根意图且不重放。
+for _, entry in ipairs(handoff) do
+    local member, action = entry[1], entry[3]
+    local key = ARGV[11] .. 'run:' .. member
+    redis.call('ZREM', KEYS[5], member)
+    if action == 'CANCEL' then
+        redis.call('HSET', key, 'state', 'CANCELLED', 'finishedAt', nowText,
+            'resultCode', 'JOB_DELETED', handoffMarker, ARGV[12])
+        entry[5] = redis.call('XADD', KEYS[6], 'MAXLEN', '~', ARGV[54], '*',
+            'runId', member, 'state', 'CANCELLED', 'resultCode', 'JOB_DELETED', 'fanoutRootCancelIntentDigest', ARGV[12])
+        redis.call('PEXPIRE', key, ARGV[9])
+        deletedCount = deletedCount + 1
+    elseif action == 'OPEN' then
+        redis.call('HSET', key, 'state', 'QUEUED', 'nextVisibleAt', nowText, handoffMarker, ARGV[12])
+        redis.call('ZADD', KEYS[4], nowText, member)
+        wake, opened = '0', member
+    end
+    if action ~= 'MISSING' then
+        entry[4] = projection(key)
+    end
+end
+if #handoff == 100 and opened == '' and redis.call('ZCARD', KEYS[5]) > 0 then
+    -- 超过原子工作上限的职责必须先真实登记给reaper，不能只返回一个建议让宿主猜测是否仍需推进。
+    redis.call('SADD', reaping, ARGV[8])
+    delegated = true
+end
+if #handoff > 0 then
+    local encoded = cjson.encode({ARGV[12], nowText, expiryText, delegated, handoff})
+    if failure or string.len(encoded) > 262144 then
+        return redis.error_reply('HANDOFF_EVIDENCE_LIMIT')
+    end
+    redis.call('HSET', root, handoffField, encoded, handoffDigestField, redis.sha1hex(encoded))
+end
 -- 完整动作结束标记最后发布，父根裸终态或已释放槽不能单独成为采用或桶对账证明。
 redis.call('HSET', root, names[3], ARGV[12], names[4], nowText)
-return {'OK', ARGV[55], nowText, '-1', expiryText, event, string.format('%.0f', now), ARGV[56]}
+local reply = {'OK', ARGV[55], nowText, wake, expiryText, event, string.format('%.0f', now), ARGV[56]}
+if #handoff > 0 then
+    for _, value in ipairs({tostring(#handoff), tostring(deletedCount), opened, delegated and '1' or '0'}) do
+        reply[#reply + 1] = value
+    end
+end
+return reply

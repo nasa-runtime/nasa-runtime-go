@@ -16,7 +16,7 @@ var (
 //go:embed lua/request_cancel.lua
 var requestCancelScript string
 
-// RequestCancel 业务作用：在原普通定义及来源内提交取消意图，运行中仅发布协作信号，未开始Run才直接收口与交接队首。
+// RequestCancel 业务作用：在原普通定义及来源内提交取消意图，运行中及Fanout创建、等待根仅发布协作信号，未开始Run才直接收口与交接队首。
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的调用预算，覆盖真实命令、解释及最终日志。
 // - definition：本profile原私有Keyspace的冻结普通定义，用于定位原任务分片，不要求调用方持有执行器租约。

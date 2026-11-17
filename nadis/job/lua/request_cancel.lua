@@ -1,4 +1,4 @@
--- 业务作用：取消原普通Run；运行中只发布协作信号，未开始的Run原子收口并按实际串行槽资格交接队首。
+-- 业务作用：取消原普通Run；运行中及Fanout创建、等待根只发布协作信号，未开始的Run原子收口并按实际串行槽资格交接队首。
 -- KEYS沿共同9键合同；ARGV前四项为runId、jobName、retention及prefix，随后为原来源与最大协议。
 -- 返回NOT_FOUND、ALREADY_COMPLETED、{OK}、{OK,-1或0}或固定拒绝；全部可预见门禁在第一次写入前检查。
 local maxInteger = 9007199254740991
@@ -84,15 +84,18 @@ local fanout = text(KEYS[1], 'fanoutId', 32)
 local snapshot = text(KEYS[1], 'snapshotId', 64)
 local rootAttempt = text(KEYS[1], 'rootAttempt', 16)
 local createDeadline = text(KEYS[1], 'createDeadlineAt', 16)
+local fanoutState = state == 'FANOUT_CREATING' or state == 'WAITING_CHILDREN'
 if failure then
     return {failure}
 end
 if runID ~= ARGV[1] or jobName ~= ARGV[2] or source ~= ARGV[5]
         or not worker or not string.match(worker, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$')
-        or protocol <= 0 or protocol > tonumber(ARGV[6])
-        or fanout and fanout ~= '' or snapshot and snapshot ~= ''
+        or protocol <= 0 or protocol > tonumber(ARGV[6]) then
+    return {'IDENTITY_MISMATCH'}
+end
+if not fanoutState and (fanout and fanout ~= '' or snapshot and snapshot ~= ''
         or rootAttempt and rootAttempt ~= '' and rootAttempt ~= '0'
-        or createDeadline and createDeadline ~= '' and createDeadline ~= '0' then
+        or createDeadline and createDeadline ~= '' and createDeadline ~= '0') then
     return {'IDENTITY_MISMATCH'}
 end
 local ordinaryStates = {
@@ -107,8 +110,8 @@ local ordinaryStates = {
     SKIPPED = true,
     CANCELLED = true
 }
--- Fanout取消涉及桶内准入和跨槽对账，普通入口不能伪造这些状态已经退出。
-if not ordinaryStates[state] or runRevision <= 0 then
+-- 创建和等待根只接收信号，桶保护、跨槽对账与普通终态仍由各自的当前权威推进。
+if (not ordinaryStates[state] and not fanoutState) or runRevision <= 0 then
     return {'IDENTITY_MISMATCH'}
 end
 if state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'SKIPPED' or state == 'CANCELLED' then
@@ -137,7 +140,7 @@ if state == 'RUNNING' then
     if not owner or owner == '' or lease <= 0 or attempt <= 0 or token <= 0 then
         return {'STORAGE_MISMATCH'}
     end
-elseif owner and owner ~= '' or lease ~= 0 then
+elseif not fanoutState and (owner and owner ~= '' or lease ~= 0) then
     -- 未开始记录仍持有活动owner或租约意味着半完成发布，取消不能把真实业务伪装成已经终止。
     return {'STORAGE_MISMATCH'}
 end
@@ -158,6 +161,80 @@ if failure then
 end
 if occupied and (#occupied ~= 32 or string.find(occupied, '[^0-9a-f]')) then
     return {'IDENTITY_MISMATCH'}
+end
+local cooperative = state == 'RUNNING' or fanoutState
+if fanoutState then
+    local total = number(KEYS[1], 'shardTotal', nil)
+    local originalAttempt = number(KEYS[1], 'rootAttempt', nil)
+    local deadline = number(KEYS[1], 'createDeadlineAt', nil)
+    local prepareIntent = text(KEYS[1], 'fanoutIntentDigest', 64)
+    local waitingIntent = text(KEYS[1], 'fanoutWaitingIntentDigest', 64)
+    local commitIntent = text(KEYS[1], 'fanoutCommitIntentDigest', 64)
+    local commitTime = text(KEYS[1], 'fanoutCommittedAt', 16)
+    local completion = text(KEYS[1], 'fanoutCompletionId', 41)
+    local waitingAt = text(KEYS[1], 'waitDeadlineAt', 16)
+    if failure then
+        return {failure}
+    end
+    if not fanout or #fanout ~= 32 or string.find(fanout, '[^0-9a-f]')
+            or not snapshot or #snapshot ~= 32 or string.find(snapshot, '[^0-9a-f]')
+            or not prepareIntent or #prepareIntent ~= 64 or string.find(prepareIntent, '[^0-9a-f]')
+            or total <= 0 or total > 1024 or attempt <= 0 or originalAttempt ~= attempt
+            or deadline <= 0 or lease <= 0 or token <= 0 then
+        return {'STORAGE_MISMATCH'}
+    end
+    local expectedWaiting = deadline
+    if state == 'FANOUT_CREATING' then
+        -- 准备完成后普通lease已撤销；等待转换的任一先写字段出现都代表尚未完成的责任移交。
+        if not owner or owner == '' or waitingIntent or commitIntent or commitTime or completion or waitingAt then
+            return {'STORAGE_MISMATCH'}
+        end
+    else
+        local committed = number(KEYS[1], 'fanoutCommittedAt', nil)
+        expectedWaiting = number(KEYS[1], 'waitDeadlineAt', nil)
+        if failure then
+            return {failure}
+        end
+        if owner ~= '' or not waitingIntent or #waitingIntent ~= 64 or string.find(waitingIntent, '[^0-9a-f]')
+                or not commitIntent or #commitIntent ~= 64 or string.find(commitIntent, '[^0-9a-f]')
+                or committed <= 0 or committed >= deadline or expectedWaiting <= committed then
+            return {'STORAGE_MISMATCH'}
+        end
+        -- 完成消息坐标必须规范且非零，不能把部分提交的等待状态当作已交接的根。
+        local left, right = string.match(completion or '', '^([0-9]+)%-([0-9]+)$')
+        for _, part in ipairs({left or '', right or ''}) do
+            if part == '' or #part > 20 or (#part > 1 and string.sub(part, 1, 1) == '0')
+                    or (#part == 20 and part > '18446744073709551615') then
+                return {'STORAGE_MISMATCH'}
+            end
+        end
+        if completion == '0-0' then
+            return {'STORAGE_MISMATCH'}
+        end
+        if committed > checkedNow then
+            return {'CLOCK_MISMATCH'}
+        end
+    end
+    -- 信号不能掩盖普通执行索引残留或丢失的恢复坐标，也不能通过重复取消补齐半完成转换。
+    if tonumber(redis.call('ZSCORE', KEYS[4], ARGV[1])) ~= expectedWaiting
+            or redis.call('ZSCORE', KEYS[2], ARGV[1]) or redis.call('ZSCORE', KEYS[3], ARGV[1])
+            or redis.call('ZSCORE', KEYS[6], ARGV[1]) then
+        return {'STORAGE_MISMATCH'}
+    end
+end
+if cooperative then
+    local cancelled = number(KEYS[1], 'cancelRequestedAt', 0)
+    if failure then
+        return {failure}
+    end
+    if cancelled > checkedNow then
+        return {'CLOCK_MISMATCH'}
+    end
+    -- 首次信号决定截止前取消的归因；重复受理不改时刻，不释放owner、历史租约、槽位或等待坐标。
+    if cancelled == 0 then
+        redis.call('HSET', KEYS[1], 'cancelRequestedAt', checkedNow)
+    end
+    return {'OK'}
 end
 if state ~= 'RUNNING' then
     if checkedNow > maxInteger - tonumber(ARGV[3]) then
@@ -257,11 +334,6 @@ if state ~= 'RUNNING' and (occupied == ARGV[1] or state == 'QUEUED' and not occu
     end
 end
 local now = checkedNow
-if state == 'RUNNING' then
-    -- 业务线程可能正在执行外部副作用，此处只设置协作式门禁，由 checkpoint/续期传递。
-    redis.call('HSET', KEYS[1], 'cancelRequestedAt', now)
-    return {'OK'}
-end
 redis.call('HSET', KEYS[1], 'state', 'CANCELLED', 'finishedAt', now, 'resultCode', 'CANCELLED')
 redis.call('ZREM', KEYS[2], ARGV[1])
 redis.call('ZREM', KEYS[3], ARGV[1])

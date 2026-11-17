@@ -51,5 +51,6 @@
 // FanoutCancelCleanupRequest只从真实完整对账确认冻结各自原来源、原保留时刻、共同坐标与分批策略；构造不重新计时、执行GC或清旧未知，实际清理仍须当前完整门禁。
 // ReadFanoutCancelCleanup沿原来源只读复验当前完整标记与冻结确认，到期观察不授予删除权；读取失败不产生持久Unknown，观察不清旧未知或提供自动恢复闭环。
 // CleanupFanoutAbsentCreationCancel只在真实整桶缺席对账完整且原到期已到时释放载荷，先CLEANING保护、最后CLEANED确认；保留原控制根防止旧写重建，不触碰共享inbox、自动重入或清旧未知。
+// FanoutReentryRequest将同身份真实已知回收和更高token的新准备共同冻结，新目标合同可独立选择；纯构造不访问Redis、重新计时、开放创建或清旧未知，实际重入仍须当前完整门禁。
 // 当前不提供Fanout完整投递与执行循环、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

@@ -1161,6 +1161,16 @@ CREATED、QUEUED、BLOCKED及RETRY_WAIT在没有活动owner或租约时直接进
 
 结果与错误沿`FanoutCancelReconciliationResult`，普通根确定拒绝为ROOT_REJECTED并保留RootRefusalCode；读取阶段异常为ErrFanoutCancelReconciliationVerification，APPLY已发送后的异常或畸形回复为ErrFanoutCancelReconciliationUnknown，先保护Node再输出有限诊断。明确采用、注销和普通Run过期不清除旧Unknown，也不证明旧Handler、I/O或defer已真实退出。当前不执行GC，回收仍须独立复验完整标记、原保留期和精确有界目标；默认格式化、结构日志及JSON不展开控制材料。
 
+## 取消完成清理请求
+
+`profile.NewFanoutCancelCleanupRequest(completed)`从真实`FanoutCancelReconciliationResult`的OK或ADOPTED确认冻结`FanoutCancelCleanupRequest`。原全物理等待或创建、原Add计划创建、整桶缺席的具体私有链继续保留；仅同私有Keyspace和完整RuntimeConfig可用，公开Description、JSON或裸终态不能代替完整标记。
+
+`Description()`交付来源、原普通根角色与最终种类、成员总数、原FanoutCleanupBatchSize及固定批次数、原对账意图、完整标记确认、七个共同控制坐标和fanoutID参数。键顺序为root、watch、completion、GC、receipts、ready、leases；意图同时绑定完整运行参数与全部冻结材料。描述中的标量和数组按值复制，覆盖原结果或公开wrapper不改变既有请求，默认格式化、JSON和结构日志不展开控制材料。
+
+构造和Description均纯内存，不访问Redis或读取时钟，不重新取得证明窗口、不修改原保留期。原合法晚对账的ReconciledAt可以晚于ExpireAt，历史采用的RedisNow可以达到MaxPersistentInteger；请求保存这些纪元整数，不转换为本地计时期限。
+
+当前尚未提供持久清理入口。请求不删除数据、移动游标、开放回收或清除旧Unknown，也不证明旧Handler、I/O及defer已经退出。后续清理仍须当前完整标记、原到期、精确有界目标及游标、共享inbox归属和终态控制门禁；请求存在不替代这些当前条件，也不提供自动崩溃恢复闭环。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

@@ -38,6 +38,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.MarkFanoutCancelReconciled`沿原等待或创建权威复验全量物理终态、动作及最终历史，持久标记对账并保留原到期；部分不补、采用不清旧Unknown，详见[全物理取消持久对账](job/README.md#全物理取消持久对账)。
 
+`RuntimeProfile.NewFanoutCancelCleanupRequest`从三类真实完整对账确认冻结清理坐标、原保留历史和分批策略，构造不执行GC或清除旧Unknown，详见[取消完成清理请求](job/README.md#取消完成清理请求)。
+
 `RuntimeProfile.ReapMarkedJob`从持久标记推进原分片的删除存量与串行交接余量，保持活租约及原业务终态，并交付仍需跨槽处理的Fanout坐标，详见[分片收敛](job/README.md#分片收敛标记)。
 
 `Layout.RetireTombstone`以原删除快照让保留期已到且reaping已清的任务退出枚举与调度，持续保留定义删除修订和fencing计数，避免晚到旧消息或后续新Run失去历史保护，详见[到期删除任务退出索引](job/README.md#到期删除任务退出索引)。

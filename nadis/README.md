@@ -84,7 +84,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutRootCancelRequest`从原私有最终确认冻结普通根取消完成材料，详见[普通根取消完成请求](job/README.md#普通根取消完成请求)。显式业务分类及有界摘要与全部原证据绑定，构造不访问Redis、完成普通根或清除旧未知。
 
-`RuntimeProfile.FinishFanoutRootCancel`以原私有等待请求和当前完整取消桶后置完成普通等待根，详见[普通根取消持久完成](job/README.md#普通根取消持久完成)。根终态先于旧串行槽释放及最多100项队首交接，余量持久委托reaper；部分发布不补齐，严格采用核对原交接后置并保留事件与TTL，对账与清理仍须独立接线。
+`RuntimeProfile.FinishFanoutRootCancel`以原私有等待请求和当前完整取消桶后置完成普通等待根，详见[普通根取消持久完成](job/README.md#普通根取消持久完成)。当前桶还须保持原真实最终确认历史，观察不得倒退；根终态先于旧串行槽释放及最多100项队首交接，余量持久委托reaper。部分发布不补齐，严格采用核对原交接后置并保留事件与TTL，对账与清理仍须独立接线。
 
 `RuntimeProfile.FinishFanoutCreatingRootCancel`以原私有Begin请求完成尚未转换为普通等待的创建态根，详见[创建态普通根取消完成](job/README.md#创建态普通根取消完成)。固定创建截止及历史owner/token保持，部分准备或等待转换拒绝；当前要求桶全部物理成员已经完整最终取消，不能据缺席推断责任已经结束。
 

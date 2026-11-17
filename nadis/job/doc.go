@@ -27,7 +27,7 @@
 // NewFanoutCancelFinalizationRequest保留同私有来源及完整配置的原全量证据和最终坐标，固定摘要且不重新计时，构造不发布终态或清未知。
 // FinalizeFanoutCancel在同次当前全量复验后先发布完成事件与GC，最后将根收敛为CANCELLED；严格采用保留原时刻与全部后置，部分发布不补，不完成普通根或清除未知责任。
 // NewFanoutRootCancelRequest只从同私有来源及完整参数的已确认取消终态冻结普通根六键十一参数，显式业务分类及有界摘要进入完整意图；构造不回填、对账、释放槽或清未知。
-// FinishFanoutRootCancel以原等待请求及当前完整取消桶后置收尾普通等待根，根终态先于串行槽释放及最多100项队首交接，余量持久委托reaper；部分不补，采用保留原事件与期限，不标记对账或清除旧未知。
+// FinishFanoutRootCancel以原等待请求及当前完整取消桶后置收尾普通等待根，当前桶须保持原真实确认历史且观察不倒退；根终态先于串行槽释放及最多100项队首交接，余量持久委托reaper。部分不补，采用保留原事件与期限，不标记对账或清除旧未知。
 // FinishFanoutCreatingRootCancel以原Begin请求完成创建态普通根，复验历史owner/token、固定创建截止及完整准备退出，拒绝任何部分等待转换；共享有界交接与未知保护，不生成等待证明或推断缺席成员责任。
 // ReadFanoutCreatingPublication在完整取消保护内按原Add计划原子核对全量物理控制及逐批发布账本；未确认且当前缺席不证明从未发布，不授予缺席取消、终态或GC权，也不清除未知责任。
 // NewFanoutCreatingCancelBatchRequest固定原全量创建观察、全部预检坐标及不重叠的有界范围，缺席与物理取消分开计数；构造不访问Redis、不登记取消或发布终态，不授予无需当前复验的动作权。

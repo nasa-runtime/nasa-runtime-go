@@ -41,7 +41,7 @@ func (p *RuntimeProfile) FinishFanoutRootCancel(ctx context.Context, request *Fa
 // - request：同私有来源的完整最终桶确认及显式普通根结果政策。
 // - waiting：等待态原权威，与beginning恰有一项非空。
 // - beginning：创建态原Begin请求，传递真实Prepare确认、普通声明与完整创建选择。
-// 返回：完整终态及有界交接确认或确定拒绝；桶读取失败不发送父根，父根已发后的异常整体Unknown且先保护Node，不补半发布或清除旧未决。
+// 返回：完整终态及有界交接确认或确定拒绝；桶读取失败、原确认历史变化或已知观察倒退不发送父根，父根已发后的异常整体Unknown且先保护Node，不补半发布或清除旧未决。
 func (p *RuntimeProfile) finishFanoutRootCancel(ctx context.Context, request *FanoutRootCancelRequest, waiting *FanoutRootWaitingRequest, beginning *FanoutBeginRequest) (result *FanoutRootCancelResult, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
@@ -211,6 +211,20 @@ func (p *RuntimeProfile) finishFanoutRootCancel(ctx context.Context, request *Fa
 	if proofErr != nil || bucket == nil || bucket.description.Code != FanoutCancelFinalizationAdopted {
 		completed = true
 		return nil, ErrFanoutRootCancelVerification
+	}
+	// 当前桶内部自洽不能替换原真实确认的完成历史；只有原事件与固定期限相同、观察自然推进才取得普通根发送许可。
+	observed := *bucket.description
+	observed.Code, observed.RedisNow = r.description.Confirmation.Code, r.description.Confirmation.RedisNow
+	refusal := FanoutCancelFinalizationStale
+	if bucket.description.RedisNow < r.description.Confirmation.RedisNow {
+		refusal = FanoutCancelFinalizationClockMismatch
+	}
+	if observed != r.description.Confirmation || refusal == FanoutCancelFinalizationClockMismatch {
+		completed = true
+		return &FanoutRootCancelResult{description: &FanoutRootCancelResultDescription{
+			Code:              FanoutRootCancelBucketRejected,
+			BucketRefusalCode: refusal,
+		}}, ErrFanoutRootCancelRejected
 	}
 	rootState, stateErr := r.description.RootState.WireName()
 	if stateErr != nil {

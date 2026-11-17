@@ -27,8 +27,22 @@ type FanoutCancelShardMetadata struct {
 	ResultCode              ResultCode `json:"ResultCode,omitempty"`
 }
 
+type FanoutCancelActionMetadata struct {
+	Revision     int64
+	IntentDigest string
+	StartedAt    int64
+	CompletedAt  int64
+	Start        int32
+	Count        int32
+	NextCursor   int32
+	NextWatchAt  int64
+	Cancelled    int32
+	Signalled    int32
+}
+
 type FanoutCancelBatchDescription struct {
 	Root              FanoutRootRecordDescription
+	Action            FanoutCancelActionMetadata
 	SnapshotID        string
 	Start             int32
 	Count             int32

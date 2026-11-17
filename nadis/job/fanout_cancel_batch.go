@@ -221,7 +221,7 @@ func (s *runtimeProfileState) parseFanoutCancelBatch(raw any, root FanoutRootRec
 		}
 		return nil, fanoutCancelBatchRefusal(name)
 	}
-	if len(fields) != 12 {
+	if len(fields) != 13 {
 		return nil, ErrFanoutCancelBatchRecord
 	}
 	used := len(name)
@@ -254,6 +254,10 @@ func (s *runtimeProfileState) parseFanoutCancelBatch(raw any, root FanoutRootRec
 	if !ok || len(rows) != int(count) {
 		return nil, ErrFanoutCancelBatchRecord
 	}
+	action, err := parseFanoutCancelActionMetadata(fields[12], root, numbers[1], numbers[2], numbers[4], &used)
+	if err != nil {
+		return nil, err
+	}
 	k := &Keyspace{state: s.layout.keyspace}
 	indices, err := k.Fanout(root.Bucket)
 	if err != nil {
@@ -265,6 +269,7 @@ func (s *runtimeProfileState) parseFanoutCancelBatch(raw any, root FanoutRootRec
 	}
 	v := FanoutCancelBatchDescription{
 		Root:              root,
+		Action:            action,
 		SnapshotID:        snapshotID,
 		Start:             root.CancelCursor,
 		Count:             count,
@@ -328,6 +333,73 @@ func (s *runtimeProfileState) parseFanoutCancelBatch(raw any, root FanoutRootRec
 		config:      s.description.Config,
 		description: v,
 	}}, nil
+}
+
+// parseFanoutCancelActionMetadata 业务作用：区分从未开始动作与已完整结束的取消动作修订，半写材料不能成为下一轮请求依据。
+// 参数说明：
+// - raw：同次原子观察的十项动作元数据。
+// - root：原固定合同、总分片数及当前游标。
+// - now：同次Redis时刻，历史动作不能来自未来。
+// - protectedAt：原取消保护起点，动作不能早于封闭新执行权。
+// - nextWatch：当前根与watch共同确认的再扫描时刻。
+// - used：整个批次累计字符串预算。
+// 返回：全部缺席对应初始零值，完整动作交付精确修订和结果；类型、时间、范围或完成事实不成立整体拒绝，不授予执行或重放权。
+func parseFanoutCancelActionMetadata(raw any, root FanoutRootRecordDescription, now, protectedAt, nextWatch int64, used *int) (FanoutCancelActionMetadata, error) {
+	fields, ok := raw.([]any)
+	if !ok || len(fields) != 10 {
+		return FanoutCancelActionMetadata{}, ErrFanoutCancelBatchRecord
+	}
+	var texts [10]string
+	var numbers [10]int64
+	for index := range fields {
+		limit := 16
+		if index == 1 {
+			limit = 64
+		}
+		text, err := cancelMetadataText(fields[index], limit, used)
+		if err != nil {
+			return FanoutCancelActionMetadata{}, ErrFanoutCancelBatchRecord
+		}
+		texts[index] = text
+		if index != 1 {
+			if text == "" {
+				return FanoutCancelActionMetadata{}, ErrFanoutCancelBatchRecord
+			}
+			numbers[index], err = runRecordInteger(text)
+			if err != nil {
+				return FanoutCancelActionMetadata{}, ErrFanoutCancelBatchRecord
+			}
+		}
+	}
+	if numbers[0] == 0 {
+		for index := range texts {
+			if index == 1 && texts[index] != "" || index != 1 && texts[index] != "0" {
+				return FanoutCancelActionMetadata{}, ErrFanoutCancelBatchRecord
+			}
+		}
+		return FanoutCancelActionMetadata{}, nil
+	}
+	first, count, total := numbers[4], numbers[5], int64(root.ShardTotal)
+	nextCursor := first + count
+	if nextCursor == total {
+		nextCursor = 0
+	}
+	// 当前游标和watch必须保留最后完整动作的发布结果，外来进展不能隐式复用旧动作修订。
+	if !snapshotDigestText(texts[1]) || numbers[2] < protectedAt || numbers[3] < numbers[2] || numbers[3] > now || first > total || count > total-first || count == 0 && first < total || numbers[8] > count || numbers[9] > count-numbers[8] || numbers[6] != nextCursor || numbers[6] != int64(root.CancelCursor) || numbers[7] < numbers[3] || numbers[7] != nextWatch {
+		return FanoutCancelActionMetadata{}, ErrFanoutCancelBatchRecord
+	}
+	return FanoutCancelActionMetadata{
+		Revision:     numbers[0],
+		IntentDigest: texts[1],
+		StartedAt:    numbers[2],
+		CompletedAt:  numbers[3],
+		Start:        int32(first),
+		Count:        int32(count),
+		NextCursor:   int32(numbers[6]),
+		NextWatchAt:  numbers[7],
+		Cancelled:    int32(numbers[8]),
+		Signalled:    int32(numbers[9]),
+	}, nil
 }
 
 // parseFanoutCancelShardMetadata 业务作用：区分当前缺席和完整受检分片控制，残缺终态不能被当作已证明归属的取消材料。

@@ -113,6 +113,47 @@ end
 if redis.call('PTTL', KEYS[1]) ~= -1 or redis.call('PTTL', KEYS[2]) ~= -1 then
     return {'RETENTION_LIMIT'}
 end
+local actionNames = {'cancelActionRevision', 'cancelActionPendingDigest', 'cancelActionCompletedDigest',
+    'cancelActionStartedAt', 'cancelActionCompletedAt', 'cancelActionStart', 'cancelActionCount',
+    'cancelActionNextCursor', 'cancelActionNextWatchAt', 'cancelActionCancelled', 'cancelActionSignalled'}
+local action = {}
+local present = 0
+for index, name in ipairs(actionNames) do
+    action[index] = field(KEYS[1], name, (index == 2 or index == 3) and 64 or 16) or false
+    if action[index] then
+        present = present + 1
+    end
+end
+if failure then
+    return {failure}
+end
+local actionObservation = {'0', '', '0', '0', '0', '0', '0', '0', '0', '0'}
+if present ~= 0 then
+    -- 不完整动作不能因游标再次相同而变成新一轮授权，读取也不能替部分副作用补完成材料。
+    if present ~= #actionNames or string.len(action[2]) ~= 64 or not string.match(action[2], '^[0-9a-f]+$')
+            or action[2] ~= action[3] then
+        return {'STORAGE_MISMATCH'}
+    end
+    local values = {}
+    for _, index in ipairs({1, 4, 5, 6, 7, 8, 9, 10, 11}) do
+        local value = tonumber(action[index])
+        if not value or value > maximum or (action[index] ~= '0' and not string.match(action[index], '^[1-9][0-9]*$')) then
+            return {'STORAGE_MISMATCH'}
+        end
+        values[index] = value
+    end
+    local revision, started, completed = values[1], values[4], values[5]
+    local first, size, nextCursor = values[6], values[7], values[8]
+    local actionWatch, cancelled, signalled = values[9], values[10], values[11]
+    if revision <= 0 or started < protectedAt or completed < started or completed > now
+            or first > total or size > total - first or (size == 0 and first < total)
+            or cancelled > size or signalled > size - cancelled
+            or nextCursor ~= (first + size < total and first + size or 0)
+            or actionWatch < completed or nextCursor ~= cursor or actionWatch ~= nextWatchAt then
+        return {'STORAGE_MISMATCH'}
+    end
+    actionObservation = {action[1], action[3], action[4], action[5], action[6], action[7], action[8], action[9], action[10], action[11]}
+end
 local rowNames = {'seq', 'executionKey', 'targetNodeIdentity', 'targetStartupId', 'targetHeartbeatRevision',
     'assignmentEpoch', 'assignmentCount', 'state', 'attempt', 'attemptToken', 'owner', 'leaseUntil',
     'inboxMessageId', 'originExecutorId', 'receiptRetryCount', 'readyWakeupCount',
@@ -168,4 +209,4 @@ for index = 1, count do
 end
 return {'OK', string.format('%.0f', now), string.format('%.0f', protectedAt), snapshot,
     string.format('%.0f', nextWatchAt), string.format('%.0f', created),
-    counts[1], counts[2], counts[3], counts[4], counts[5], rows}
+    counts[1], counts[2], counts[3], counts[4], counts[5], rows, actionObservation}

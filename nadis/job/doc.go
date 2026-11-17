@@ -32,5 +32,6 @@
 // ReadFanoutCreatingPublication在完整取消保护内按原Add计划原子核对全量物理控制及逐批发布账本；未确认且当前缺席不证明从未发布，不授予缺席取消、终态或GC权，也不清除未知责任。
 // NewFanoutCreatingCancelBatchRequest固定原全量创建观察、全部预检坐标及不重叠的有界范围，缺席与物理取消分开计数；构造不访问Redis、不登记取消或发布终态，不授予无需当前复验的动作权。
 // CancelFanoutCreatingBatch在同次全量门禁内有界取消真实片并独立登记缺席，不生成stub或凑物理终态计数；任一部分批次阻止继续，完整采用保留原时刻，发送后异常沿通用取消Unknown先保护Node，不最终化或完成普通根。
+// ReadFanoutCreatingCancelFinalization以独立类型同次核对原计划、全部完整取消批次、真实物理终态与逐批缺席覆盖；不凭计数相加或旧全物理证明授予权威，不写终态、完成普通根或清除未知责任。
 // 当前不提供Fanout跨槽协调执行、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

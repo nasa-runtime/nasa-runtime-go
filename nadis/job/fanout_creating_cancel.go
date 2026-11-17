@@ -3,7 +3,6 @@ package job
 import (
 	"context"
 	_ "embed"
-	"encoding/hex"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -12,7 +11,10 @@ import (
 //go:embed lua/cancel_fanout_creating_batch.lua
 var cancelFanoutCreatingBatchTemplate string
 
-var cancelFanoutCreatingBatchScript = strings.Replace(cancelFanoutCreatingBatchTemplate, "-- CREATING_PUBLICATION_READER", readFanoutCreatingPublicationScript, 1)
+var cancelFanoutCreatingBatchScript = strings.Replace(
+	strings.Replace(cancelFanoutCreatingBatchTemplate, "-- CREATING_PUBLICATION_READER", readFanoutCreatingPublicationScript, 1),
+	"-- CREATING_CANCEL_LEDGER_READER", verifyFanoutCreatingCancelLedgerScript, 1,
+)
 
 // CancelFanoutCreatingBatch 业务作用：在原创建取消保护内有界取消真实成员并独立登记当前缺席责任，不以缺席生成业务终态记录。
 // 参数说明：
@@ -107,7 +109,7 @@ func (s *runtimeProfileState) fanoutCreatingCancelPlan(request *fanoutCreatingCa
 	if err != nil {
 		return nil, nil, ErrFanoutCancelApplyRequest
 	}
-	_, protection, err := s.fanoutCancelPlan(v.Publication.Batch.Root, v.Publication.Batch.Root.CancelReason)
+	ledger, err := s.fanoutCreatingCancelLedgerDigest(publication.plan, v.Publication.Batch.Root)
 	if err != nil {
 		return nil, nil, ErrFanoutCancelApplyRequest
 	}
@@ -115,16 +117,11 @@ func (s *runtimeProfileState) fanoutCreatingCancelPlan(request *fanoutCreatingCa
 	if err != nil || len(body) > MaxFanoutCancelApplyBytes {
 		return nil, nil, ErrFanoutCancelApplyRequest
 	}
-	config, err := json.Marshal(publication.batch.config)
-	if err != nil {
-		return nil, nil, ErrFanoutCancelApplyRequest
-	}
-	ledger := framedJobDigest("fanout_creating_cancel_ledger", s.layout.description.Fingerprint, s.description.Fingerprint, string(config), publication.plan.description.PlanDigest, protection[16].(string))
 	args = append(args,
 		control,
 		string(body),
 		request.description.IntentDigest,
-		hex.EncodeToString(ledger[:]),
+		ledger,
 		strconv.FormatInt(int64(publication.batch.config.FanoutCleanupBatchSize), 10),
 		strconv.FormatInt(publication.batch.config.MinScanIntervalMillis, 10),
 	)

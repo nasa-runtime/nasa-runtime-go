@@ -58,6 +58,7 @@ type runtimeProfileState struct {
 	fanoutRootPrepare            [15]nalog.EventGate
 	fanoutRootPrepareBusy        nalog.EventGate
 	fanoutBegin                  [32]nalog.EventGate
+	fanoutReentry                [32]nalog.EventGate
 	fanoutAddShards              [32]nalog.EventGate
 	fanoutCommit                 [32]nalog.EventGate
 	fanoutRootWaiting            [64]nalog.EventGate

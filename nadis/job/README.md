@@ -1190,7 +1190,7 @@ CREATED、QUEUED、BLOCKED及RETRY_WAIT在没有活动owner或租约时直接进
 
 回收先将根置为CLEANING并保存原清理意图、实际开始时刻、原attemptToken及运行合同摘要，使旧创建、标记和清理入口先失去准入；随后释放snapshotPayload、snapshotId及不再需要的最终化材料，只移除本批watch与GC，最后同时发布完整结束标记和CLEANED。成员自始至终独立缺席，本入口不删除Shard、共享inbox、消费组或消息。普通根、完成流及其它批次索引保持不变。
 
-CLEANED保留原身份与目标合同的固定控制投影、原到期和完整对账事实、已覆盖全部缺席范围的cleanupCursor及原token。根不设置TTL、不删除，避免已经取得普通证明但延迟到达的旧Begin在空窗内重建CREATING。公开`ReadFanoutRoot`可读取CLEANING/CLEANED；它们不授予业务执行或旧阶段采用权。通用Begin仍拒绝这些状态，当前只有纯内存重入请求，尚无显式重入执行入口；不能通过手工删除控制根绕过该边界。
+CLEANED保留原身份与目标合同的固定控制投影、原到期和完整对账事实、已覆盖全部缺席范围的cleanupCursor及原token。根不设置TTL、不删除，避免已经取得普通证明但延迟到达的旧Begin在空窗内重建CREATING。公开`ReadFanoutRoot`可读取CLEANING/CLEANED；它们不授予业务执行或旧阶段采用权。通用Begin仍拒绝这些状态，显式重入须经`BeginFanoutAfterCleanup`重新复验当前普通根与已知完整旧栅栏；不能通过手工删除控制根绕过该边界。
 
 完整CLEANED采用复验固定控制字段、原清理意图与合同、首次时刻和结束标记、当前全部物理及执行索引缺席、已退出的本批watch/GC及共享控制类型和寿命，保持首次CleanedAt与原ExpireAt。完成流沿原保留/裁剪策略存续，采用不要求原完成事件永久保留；首次回收已经严格复验原事件。部分CLEANING或残缺结束标记拒绝，不补齐或自动重发。
 
@@ -1204,7 +1204,19 @@ CLEANED保留原身份与目标合同的固定控制投影、原到期和完整�
 
 构造和Description均纯内存，不访问Redis、读取时钟、借用Source额度、删除根、清旧Unknown或开放路由。历史确认可以包含MaxPersistentInteger，原创建截止和旧回收时刻保持纪元整数，不转换为本地计时期限或重设窗口；新Prepare可以早于旧GC完成，实际执行仍须位于它原有的有效窗口内。
 
-两个Keys只描述创建坐标，不是完整传输包。当前尚未提供实际重入执行；后续执行仍须当前普通根证明、更高实际token、旧完整控制栅栏、类型与寿命及原单调窗口，并保证旧保护根不出现DEL空窗。同来源写入者的增强合同及现有Rust/Java协调器不支持同源并行的边界保持，也不提供自动崩溃恢复。
+两个Keys只描述创建坐标，不是完整传输包。`profile.BeginFanoutAfterCleanup(ctx, request)`执行前重新取得当前普通根证明，并复验更高实际token、旧完整控制栅栏、类型与寿命及原单调窗口，保证旧保护根不出现DEL空窗。同来源写入者的增强合同及现有Rust/Java协调器不支持同源并行的边界保持，也不提供自动崩溃恢复。
+
+
+## 显式执行回收后的新创建
+
+`profile.BeginFanoutAfterCleanup(ctx, request)`只接受上述私有重入请求。入口读取已有运行合同，重新只读验证新Prepare对应的当前普通根、fencing token与原创建截止；证明窗口使用单调计时扣除RTT和时钟余量，不能借请求构造、重试或旧GC完成时刻重新计时。首次替换时桶内再次核对旧回收根全部44个控制字段、原清理意图、首次CleanedAt、已知GC当前观察下界、全部旧成员与本批索引缺席、共享控制键类型和持久寿命。不同目标Worker、Schema、成员总数与失败策略可以属于新代次，不能以新目标相同替代上述权威。
+
+执行只使用同FanoutID的一个固定同槽暂存键（规范根键加`:reentry`）。当前旧根仍完整CLEANED时，先在暂存键保存完整正常Begin合同，再用`RENAME`原子替换规范根，最后发布watch。需要后端支持并允许Lua执行`RENAME`以及正常创建与读取命令；基础命令能力探测不能替代此增强入口的命令与ACL配置。暂存不进入业务路由、不设置TTL；已有暂存一律拒绝，不覆盖、删除或自动恢复。RENAME前异常保留完整旧控制根和可能的暂存，RENAME后watch发布前异常保留完整新CREATING根；没有DEL空窗或只剩部分控制字段的规范根。
+
+完整成功返回真实`FanoutBeginResult`，可继续原`NewFanoutAddShardsRequest`、`AddFanoutShards`与`CommitFanout`。重复调用仅在当前新根与原新Begin合同、进度、截止及watch完全一致且无旧回收残留时只读ADOPTED；新根缺watch或暂存未退出都拒绝，不借采用补写。旧GC、旧创建意图和其它新意图不能覆盖当前代次。当前只提供整桶缺席来源的显式重入，不扩展其它取消来源或共享inbox清理。
+
+桶动作发出后EOF、异常或无法解释的回包整体为`ErrFanoutBeginUnknown`，Node先进入保护并保留未决责任，Source持有至真实I/O、解析、defer及日志退出。当前证明失败不发送桶动作。已知迟到完整回包保留真实结局；后续完整采用不清除旧Unknown。没有自动补写、自动重发、暂存恢复循环或完整崩溃恢复能力。所有同来源写入者仍须遵守增强合同，现有Rust/Java协调器同source并行仍不支持。
+
 
 ## 租约与创建等待的到期索引
 

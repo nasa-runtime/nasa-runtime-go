@@ -1111,6 +1111,14 @@ CREATED、QUEUED、BLOCKED及RETRY_WAIT在没有活动owner或租约时直接进
 
 已知身份、存储、时钟及限额保护拒绝返回完整回执及ErrRunCancelRejected；命令异常、I/O或畸形回复返回ErrRunCancelUnknown，可能已经发布全部或部分事实，不自动重发或补偿。取消和等待超时不抹去真实责任。组件只记录有限来源事件、受理及恢复，不输出任务、Run、token、原始key、摘要或底层错误正文。
 
+## Fanout取消完成对账请求
+
+普通根取消收尾完整确认后，可冻结`FanoutCancelReconciliationRequest`。全物理取消的等待或创建根使用`profile.NewFanoutCancelReconciliationRequest(completed)`；原Add计划下的独立创建取消使用`profile.NewFanoutCreatingCancelReconciliationRequest(completed)`；整桶缺席取消使用`profile.NewFanoutAbsentCreationCancelReconciliationRequest(completed)`。三个入口分别接受对应真实普通根结果，仅同私有Keyspace及完整RuntimeConfig的OK或ADOPTED可用，公开描述、JSON或裸终态不能替代。
+
+请求保持原具体私有证据链，并冻结桶root/watch二键、fanoutID一个原参数、完整普通根确认、原普通收尾动作意图与桶最终发布意图和历史。`Description()`返回独立值及数组副本；RootOrigin为原FANOUT_CREATING或WAITING_CHILDREN，FinalizationKind空文本表示全物理取消，其它两类沿原CREATING或ABSENT_CREATION。完整请求摘要同时绑定来源布局、完整参数、原Begin合同及全部确认历史；同一组公开根结果不抹去不同原动作的区别。
+
+构造纯内存，不访问Redis或读取时钟，不重设保留期。当前只提供请求冻结，尚无对账写入或GC入口；请求本身不发布reconciledAt、不移动watch、不开放回收或清除旧Unknown，也不证明当前普通根和桶后置仍成立。默认格式化、结构日志及JSON保持对账材料私有。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

@@ -44,5 +44,6 @@
 // NewFanoutAbsentCreationCancelRootRequest从真实独立最终确认冻结普通创建根六键十一参数、显式结果政策及完整原意图，纯构造不重新计时、完成普通根、释放槽或清除旧未知。
 // FinishFanoutAbsentCreationCancelRoot只读核对原独立最终桶及确认历史，再沿原Begin权威完成普通创建根与有界串行交接；已发Unknown先保护Node，成功不清旧未知或标记对账。
 // FanoutCancelReconciliationRequest通过三个显式构造入口保留全物理、原Add计划或整桶缺席的真实普通根完成链，纯内存冻结共同坐标、原动作意图及完整确认历史；当前不写对账标记、开放GC或清旧未知。
+// ReadFanoutCancelReconciliationRoot只读复验原普通根持久完成、完整原事件、索引退出及有界交接历史，允许后继和定义合法推进，不重放交接、标记桶对账、开放GC或清旧未知。
 // 当前不提供Fanout跨槽协调执行、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

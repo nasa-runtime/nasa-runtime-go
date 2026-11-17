@@ -30,6 +30,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `FanoutCancelReconciliationRequest`从三类真实普通根取消完成结果冻结共同对账坐标，保留各自原私有证据链及完整确认历史。构造不写reconciledAt或开放GC，详见[取消完成对账请求](job/README.md#fanout取消完成对账请求)。
 
+`RuntimeProfile.ReadFanoutCancelReconciliationRoot`只读复验原普通根持久完成、事件、索引退出及有界交接历史，允许后继继续运行，不重放交接或标记桶对账，详见[普通根复验](job/README.md#取消对账前的普通根复验)。
+
 `RuntimeProfile.ReapMarkedJob`从持久标记推进原分片的删除存量与串行交接余量，保持活租约及原业务终态，并交付仍需跨槽处理的Fanout坐标，详见[分片收敛](job/README.md#分片收敛标记)。
 
 `Layout.RetireTombstone`以原删除快照让保留期已到且reaping已清的任务退出枚举与调度，持续保留定义删除修订和fencing计数，避免晚到旧消息或后续新Run失去历史保护，详见[到期删除任务退出索引](job/README.md#到期删除任务退出索引)。

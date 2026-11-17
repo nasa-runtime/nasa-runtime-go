@@ -70,6 +70,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.ReadFanoutCancelBatch`只读冻结当前游标范围的target、assignment与租约元数据，保留共同键参数，详见[取消批次元数据](job/README.md#fanout取消批次元数据)。不读取业务正文或创建marker；物理缺席与声明计数均不代表业务已排干，后续取消仍须当前权威门禁。
 
+`RuntimeProfile.NewFanoutCancelBatchRequest`保留原完整观察、配置及请求摘要，详见[取消批次请求](job/README.md#fanout取消批次请求)。构造不访问Redis或重新选择目标，摘要不授予执行或自动重放权。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

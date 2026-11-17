@@ -37,6 +37,7 @@ RuntimeProfile.NewFanoutRootWaitingRequest只从真实提交确认冻结普通�
 RuntimeProfile.MarkFanoutRootWaiting复验当前桶提交证据及普通根控制门禁，先保存等待证据和索引、最后开放WAITING_CHILDREN，等待截止始终沿原提交时刻。
 RuntimeProfile.RequestFanoutCancel先持久将桶转入CANCELLING以关闭新执行权，再建立取消watch；保护确认不代表运行中分片已退出或普通根已完成。
 RuntimeProfile.ReadFanoutCancelBatch只读冻结当前取消游标范围的路由及租约元数据，保留原共同键参数，不读取业务正文，也不推进取消或声明物理完成。
+RuntimeProfile.NewFanoutCancelBatchRequest保留原完整观察并固定请求意图摘要，构造不重新选择目标或访问Redis；后续执行仍须当前权威门禁。
 本包不启动未显式Run的节点、循环或Fanout任务；共享定义与能力探测由宿主显式管理。
 
 ## 来源登记与共同布局确认
@@ -1353,6 +1354,14 @@ WaitDeadlineAt始终是原CommittedAt加FanoutMaxWaitMillis。合法原提交可
 根缺席、未取消、游标变化、身份或意图、来源、协议、存储、时钟、预算和保留门禁分别交付ErrFanoutCancelBatchMissing、ErrFanoutCancelBatchState、ErrFanoutCancelBatchStale、ErrFanoutCancelBatchIdentity、ErrFanoutCancelBatchIntent、ErrFanoutCancelBatchSource、ErrFanoutCancelBatchProtocol、ErrFanoutCancelBatchStorage、ErrFanoutCancelBatchClock、ErrFanoutCancelBatchLimit和ErrFanoutCancelBatchRetention。完整解释不成立为ErrFanoutCancelBatchRecord，真实读取或异常退出为ErrFanoutCancelBatchRead；布局、配置、容量和上下文错误保留原类别，均无部分结果。Source持续覆盖真实读取、完整解释、defer及最终日志，取消不提前释放责任；只读失败不会制造新的持久发布未决。
 
 本入口不推进cancelCursor、不确认消息、不取消分片、不修改owner/token/lease，不发布完成事件或GC，也不完成普通根。持久取消批次和最终物理终态收敛仍须独立处理。
+
+## Fanout取消批次请求
+
+`profile.NewFanoutCancelBatchRequest(batch)`只接受本profile同私有Keyspace及完整RuntimeConfig的原FanoutCancelBatch。公开Description、JSON、外来来源和参数不同的profile均不能替代；同私有Keyspace及完整参数的新profile可以接入原观察。空材料或来源、配置不一致返回ErrFanoutCancelBatchRequest。
+
+请求保留原根合同、snapshot、固定范围、观察与保护时刻、watch、创建及五类声明计数，全部逐片路由、assignment、状态、owner/token/lease、消息、信号和终态元数据，以及原共同七键、逐片配对键和七参数。覆盖旧batch或profile包装不会改变原请求。`request.Description()`交付独立Batch副本和IntentDigest，Shards及Keys深拷贝；默认格式化、JSON和结构日志不展开材料。
+
+IntentDigest按明确长度边界绑定原布局fingerprint、完整运行配置与全部原观察，后片控制变化也形成不同意图。相同原观察重复构造得到相同摘要；不更新RedisNow、不延长原时间窗口、不读取正文、不访问Redis或推进取消。摘要仅标识请求，不能代替当前游标、assignment、动作身份与真实执行权威的复验，也不构成完成证据或游标归零后自动重放的许可。缺席与声明计数的边界沿用原观察，实际取消及最终聚合须独立处理。
 
 ## Fanout根记录只读投影
 

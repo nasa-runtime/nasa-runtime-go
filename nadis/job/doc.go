@@ -25,5 +25,6 @@
 // CancelFanoutBatch按原精确动作修订取消完整现有分片，RUNNING仅保留首次协作信号和真实租约；pending先副作用后完整发布，根继续CANCELLING，Unknown先保护且不补账。
 // ReadFanoutCancelFinalization原子核对全部现有持久终态、五类实际计数和执行索引退出；全量历史证据不扩大普通取消批次权限，也不代表所有旧Handler真实退出或授予最终发布权。
 // NewFanoutCancelFinalizationRequest保留同私有来源及完整配置的原全量证据和最终坐标，固定摘要且不重新计时，构造不发布终态或清未知。
+// FinalizeFanoutCancel在同次当前全量复验后先发布完成事件与GC，最后将根收敛为CANCELLED；严格采用保留原时刻与全部后置，部分发布不补，不完成普通根或清除未知责任。
 // 当前不提供Fanout跨槽协调执行、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

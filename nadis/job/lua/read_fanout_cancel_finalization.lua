@@ -37,6 +37,13 @@ local observed = observe()
 if observed[1] ~= 'OK' then
     return observed
 end
+-- 已有最终意图不能由新只读证据绕过；部分事件或GC发布须保留原请求与未决责任，不重新取得另一份完成许可。
+for _, name in ipairs({'cancelFinalizationIntentDigest', 'cancelFinalizationStartedAt',
+        'cancelFinalizationCompletedDigest', 'cancelFinalizationCompletedAt', 'cancelFinalizationEventId'}) do
+    if redis.call('HEXISTS', allKeys[1], name) == 1 then
+        return {'STORAGE_MISMATCH'}
+    end
+end
 -- 未完成根不能夹带既有回收或回填进度，新的终态证明不能据此重新延长旧保留窗口。
 for _, name in ipairs({'expireAt', 'cleanupCursor', 'reconciledAt'}) do
     if redis.call('HSTRLEN', allKeys[1], name) > 16 then

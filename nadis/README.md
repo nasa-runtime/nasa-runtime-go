@@ -106,6 +106,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutAbsentCreationCancelRequest`及`CancelAbsentFanoutCreation`沿原Prepare与Begin意图，为整桶缺席建立独立CANCELLING屏障，详见[整桶缺席创建取消屏障](job/README.md#整桶缺席创建取消屏障)。全量当前缺席门禁先于持久保护，保护先于watch及完整确认；屏障关闭迟到创建，保留普通根和旧未知，不生成片终态、完成事件或GC。
 
+`RuntimeProfile.NewFanoutAbsentCreationCancelFinalizationRequest`从真实独立屏障冻结原完整意图、确认历史和最终坐标，详见[整桶缺席取消最终请求](job/README.md#整桶缺席取消最终请求)。纯构造不取得当前发布权、不重新计时或完成普通根。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

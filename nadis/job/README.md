@@ -1117,7 +1117,7 @@ CREATED、QUEUED、BLOCKED及RETRY_WAIT在没有活动owner或租约时直接进
 
 请求保持原具体私有证据链，并冻结桶root/watch二键、fanoutID一个原参数、完整普通根确认、原普通收尾动作意图与桶最终发布意图和历史。`Description()`返回独立值及数组副本；RootOrigin为原FANOUT_CREATING或WAITING_CHILDREN，FinalizationKind空文本表示全物理取消，其它两类沿原CREATING或ABSENT_CREATION。完整请求摘要同时绑定来源布局、完整参数、原Begin合同及全部确认历史；同一组公开根结果不抹去不同原动作的区别。
 
-构造纯内存，不访问Redis或读取时钟，不重设保留期。当前只提供请求冻结，尚无对账写入或GC入口；请求本身不发布reconciledAt、不移动watch、不开放回收或清除旧Unknown，也不证明当前普通根和桶后置仍成立。默认格式化、结构日志及JSON保持对账材料私有。
+构造纯内存，不访问Redis或读取时钟，不重设保留期。桶与普通根的原完成时刻及已知观察时刻沿原ClockDriftAllowanceMillis保留跨槽容差，不要求两端时钟严格递增，也不重写历史时刻。当前只提供请求冻结，尚无对账写入或GC入口；请求本身不发布reconciledAt、不移动watch、不开放回收或清除旧Unknown，也不证明当前普通根和桶后置仍成立。默认格式化、结构日志及JSON保持对账材料私有。
 
 ## 租约与创建等待的到期索引
 

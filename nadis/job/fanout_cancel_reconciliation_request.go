@@ -161,11 +161,13 @@ func (s *runtimeProfileState) newFanoutCancelReconciliationRequest(r *fanoutCanc
 		return nil, ErrFanoutCancelReconciliationRequest
 	}
 	v := r.description
-	// 持久根的完整收尾确认必须晚于原桶完成；未来对账仍须逐域复验，不能用已知历史消除当前门禁。
-	if ack.FinishedAt < v.FinalizationFinishedAt || ack.ExpireAt <= ack.FinishedAt ||
+	// 桶与普通根分属不同槽，原完成确认允许配置内的时钟漂移；保留两端原时刻，不能靠构造消除当前复验。
+	if ack.FinishedAt <= 0 || ack.ExpireAt <= ack.FinishedAt ||
 		ack.RedisNow < ack.FinishedAt || ack.RedisNow > MaxPersistentInteger ||
 		v.FinalizationFinishedAt <= 0 || v.FinalizationExpireAt <= v.FinalizationFinishedAt ||
-		v.FinalizationRedisNow < v.FinalizationFinishedAt || v.FinalizationRedisNow > ack.RedisNow ||
+		v.FinalizationRedisNow < v.FinalizationFinishedAt ||
+		v.FinalizationFinishedAt > ack.FinishedAt && v.FinalizationFinishedAt-ack.FinishedAt > r.config.ClockDriftAllowanceMillis ||
+		v.FinalizationRedisNow > ack.RedisNow && v.FinalizationRedisNow-ack.RedisNow > r.config.ClockDriftAllowanceMillis ||
 		(ack.State != StateCancelled && ack.State != StateFailed) {
 		return nil, ErrFanoutCancelReconciliationRequest
 	}

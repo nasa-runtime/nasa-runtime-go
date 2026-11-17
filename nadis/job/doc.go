@@ -33,5 +33,6 @@
 // NewFanoutCreatingCancelBatchRequest固定原全量创建观察、全部预检坐标及不重叠的有界范围，缺席与物理取消分开计数；构造不访问Redis、不登记取消或发布终态，不授予无需当前复验的动作权。
 // CancelFanoutCreatingBatch在同次全量门禁内有界取消真实片并独立登记缺席，不生成stub或凑物理终态计数；任一部分批次阻止继续，完整采用保留原时刻，发送后异常沿通用取消Unknown先保护Node，不最终化或完成普通根。
 // ReadFanoutCreatingCancelFinalization以独立类型同次核对原计划、全部完整取消批次、真实物理终态与逐批缺席覆盖；不凭计数相加或旧全物理证明授予权威，不写终态、完成普通根或清除未知责任。
+// NewFanoutCreatingCancelFinalizationRequest保留同私有来源及完整配置的原创建取消最终证据、全部动作和最终坐标，纯内存固定意图，不重新计时、发布桶终态或完成普通根。
 // 当前不提供Fanout跨槽协调执行、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

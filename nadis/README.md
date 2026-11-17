@@ -112,6 +112,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutAbsentCreationCancelRootRequest`从真实独立最终确认冻结普通创建根结果、原六键十一参数与完整意图，详见[整桶缺席取消普通根请求](job/README.md#整桶缺席取消普通根请求)。纯构造不取得当前完成权、不释放串行槽或清除旧未知。
 
+`RuntimeProfile.FinishFanoutAbsentCreationCancelRoot`只读核对原独立最终桶及确认历史，再沿原Begin权威完成普通创建根和最多100项串行交接，详见[整桶缺席取消普通根持久完成](job/README.md#整桶缺席取消普通根持久完成)。余量持久委托reaper，部分发布保留责任，成功不清除旧Unknown或标记对账。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

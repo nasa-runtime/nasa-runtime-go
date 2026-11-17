@@ -47,5 +47,6 @@
 // ReadFanoutCancelReconciliationRoot只读复验原普通根持久完成、完整原事件、索引退出及有界交接历史，允许后继和定义合法推进，不重放交接、标记桶对账、开放GC或清旧未知。
 // MarkFanoutAbsentCreationCancelReconciled在普通根当前完成及全量独立缺席终态内发布完整对账标记，先意图和证明、再reconciled及watch、最后完整结束；后续严格采用保留首次历史，部分不补且未知先保护，不执行GC或清旧未知。
 // MarkFanoutCreatingCancelReconciled沿原Add计划核对完整物理与独立缺席账、原最终历史及当前普通根完成，发布完整对账后只读采用；物理与批次不重写，保留原到期，部分不补且未知先保护，不执行GC或清旧未知。
+// MarkFanoutCancelReconciled保留原等待或创建权威，核对全部物理终态、原动作和最终历史及当前普通完成后持久标记对账；完整采用保留首次证明和原到期，部分不补且未知先保护，不执行GC或清旧未知。
 // 当前不提供Fanout完整投递与执行循环、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

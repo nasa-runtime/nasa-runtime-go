@@ -123,11 +123,14 @@ local now = seconds * 1000 + math.floor(micros / 1000)
 if now <= 0 or now > maximum or now < expected.RedisNow then
     return {'CLOCK_MISMATCH'}
 end
+local expectedReconciledAt, expectedWatchScore = 0, expected.NextWatchAt
+-- 专用对账采用先完整核对结束材料，才允许后续reconciled及watch；原最终化始终保持原阶段门禁。
+-- PHYSICAL_CANCEL_RECONCILIATION_POLICY
 if integer('cancelProtectedAt', false) ~= expected.ProtectedAt or expected.ProtectedAt <= 0 or expected.ProtectedAt > now
         or integer('cancelCursor', false) ~= 0 or integer('nextWatchAt', false) ~= expected.NextWatchAt
         or integer('createdShardCount', false) ~= expected.CreatedShardCount
-        or integer('cleanupCursor', true) ~= 0 or integer('reconciledAt', true) ~= 0
-        or tonumber(redis.call('ZSCORE', KEYS[2], ARGV[1])) ~= expected.NextWatchAt then
+        or integer('cleanupCursor', true) ~= 0 or integer('reconciledAt', true) ~= expectedReconciledAt
+        or tonumber(redis.call('ZSCORE', KEYS[2], ARGV[1])) ~= expectedWatchScore then
     return {failure or 'STALE'}
 end
 local actionNames = {'cancelActionRevision', 'cancelActionPendingDigest', 'cancelActionCompletedDigest',

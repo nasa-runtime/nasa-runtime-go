@@ -108,26 +108,10 @@ func (p *RuntimeProfile) ReadFanoutCancelBatch(ctx context.Context, fanoutID str
 		return nil, ErrFanoutCancelBatchLimit
 	}
 	count := min(s.description.Config.FanoutCleanupBatchSize, v.ShardTotal-v.CancelCursor)
-	keys, args, planErr := s.fanoutCancelPlan(v, v.CancelReason)
+	keys, args, planErr := s.fanoutCancelMetadataPlan(v, count)
 	if planErr != nil {
 		completed = true
 		return nil, ErrFanoutCancelBatchRecord
-	}
-	args = append(args, strconv.FormatInt(int64(v.CancelCursor), 10), strconv.FormatInt(int64(count), 10), strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10), strconv.Itoa(MaxFanoutCancelBatchBytes))
-	for offset := int32(0); offset < count; offset++ {
-		seq := int64(v.CancelCursor + offset)
-		key, keyErr := k.FanoutShard(fanoutID, seq)
-		if keyErr != nil {
-			completed = true
-			return nil, ErrFanoutCancelBatchRecord
-		}
-		execution, keyErr := k.ExecutionKey(fanoutID, seq)
-		if keyErr != nil {
-			completed = true
-			return nil, ErrFanoutCancelBatchRecord
-		}
-		keys = append(keys, key)
-		args = append(args, strconv.FormatInt(seq, 10), execution)
 	}
 	if err = layoutCallContext(ctx); err != nil {
 		completed = true
@@ -147,6 +131,37 @@ func (p *RuntimeProfile) ReadFanoutCancelBatch(ctx context.Context, fanoutID str
 	}
 	completed = true
 	return batch, err
+}
+
+// fanoutCancelMetadataPlan 业务作用：沿原完整保护派生指定有界范围的只读控制参数，保持普通批次与全量终态证据使用同一身份规则。
+// 参数说明：
+// - root：已经完整读取的原根合同及当前游标，不代表当前执行权。
+// - count：从原游标开始的固定数量，不得越过原总数或1024项硬上限。
+// 返回：原root/watch和逐片键、完整保护及逐片稳定身份参数；派生失败整体拒绝，不访问Redis或改变游标。
+func (s *runtimeProfileState) fanoutCancelMetadataPlan(root FanoutRootRecordDescription, count int32) ([]string, []any, error) {
+	if count < 0 || root.ShardTotal < 0 || int64(root.ShardTotal) > MaxSnapshotMembers || root.CancelCursor < 0 || root.CancelCursor > root.ShardTotal || count > root.ShardTotal-root.CancelCursor {
+		return nil, nil, ErrFanoutCancelBatchRecord
+	}
+	keys, args, err := s.fanoutCancelPlan(root, root.CancelReason)
+	if err != nil {
+		return nil, nil, ErrFanoutCancelBatchRecord
+	}
+	args = append(args, strconv.FormatInt(int64(root.CancelCursor), 10), strconv.FormatInt(int64(count), 10), strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10), strconv.Itoa(MaxFanoutCancelBatchBytes))
+	k := &Keyspace{state: s.layout.keyspace}
+	for offset := int32(0); offset < count; offset++ {
+		seq := int64(root.CancelCursor + offset)
+		key, err := k.FanoutShard(root.FanoutID, seq)
+		if err != nil {
+			return nil, nil, ErrFanoutCancelBatchRecord
+		}
+		execution, err := k.ExecutionKey(root.FanoutID, seq)
+		if err != nil {
+			return nil, nil, ErrFanoutCancelBatchRecord
+		}
+		keys = append(keys, key)
+		args = append(args, strconv.FormatInt(seq, 10), execution)
+	}
+	return keys, args, nil
 }
 
 // fanoutCancelBatchRefusal 业务作用：将只读取消观察的封闭拒绝映射为固定错误，不把异常正文作为身份或日志维度。

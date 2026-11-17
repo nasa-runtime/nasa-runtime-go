@@ -76,6 +76,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.CancelFanoutBatch`按原精确修订复验整批控制后取消完整现有分片，RUNNING仅接收首次协作信号并保留真实租约，详见[有界持久取消](job/README.md#fanout有界持久取消)。部分动作不补写，历史采用仍须完整当前后置，原共享Stream存在时保守拒绝消息消失采用；根继续CANCELLING，最终物理收敛及普通根终态须另行协调。
 
+`RuntimeProfile.ReadFanoutCancelFinalization`只读核对全部现有分片的持久终态、实际分类计数和控制索引退出，详见[取消终态证据](job/README.md#fanout取消终态证据)。证据不扩大普通取消批次权限，不发布根终态，也不代表所有旧Handler已经真实退出；最终副作用仍须当前复验。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

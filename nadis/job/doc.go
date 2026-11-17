@@ -23,5 +23,6 @@
 // NewFanoutCancelBatchRequest固定同私有来源及完整配置的原观察摘要，构造不重新读取或推进取消；请求身份不替代当前权威或持久完成证据。
 // 取消观察包含同次Action业务修订，仅全部动作字段缺席才接受初始零值，部分意图、完成摘要或当前游标/watch不一致整体拒绝且不补账。
 // CancelFanoutBatch按原精确动作修订取消完整现有分片，RUNNING仅保留首次协作信号和真实租约；pending先副作用后完整发布，根继续CANCELLING，Unknown先保护且不补账。
+// ReadFanoutCancelFinalization原子核对全部现有持久终态、五类实际计数和执行索引退出；全量历史证据不扩大普通取消批次权限，也不代表所有旧Handler真实退出或授予最终发布权。
 // 当前不提供Fanout跨槽协调执行、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

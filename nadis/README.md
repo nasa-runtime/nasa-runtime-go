@@ -64,6 +64,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutRootWaitingRequest`从真实提交确认冻结普通根等待材料，最大等待固定以原提交时刻起算，构造不转换根或释放串行槽，详见[普通根等待请求](job/README.md#fanout普通根等待请求)。
 
+`RuntimeProfile.MarkFanoutRootWaiting`复验当前桶提交证据及普通根控制状态，先保存证据和固定等待索引、最后开放WAITING_CHILDREN；采用同样检查当前删除取消，半发布不补齐，详见[普通根持久等待](job/README.md#fanout普通根持久等待)。等待确认不释放串行槽，也不授予投递权；已提交桶的取消仍需独立协调。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

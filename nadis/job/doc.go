@@ -17,5 +17,6 @@
 // NewFanoutCommitRequest从整个不可变分片计划冻结原三键一参数与创建截止，构造不确认持久分片齐全、不提交或开放投递。
 // CommitFanout复验全部实际初始分片与批次证据，事件和watch之后最后开放COMMITTED；半发布不重放，采用须保完整原事件，普通根完成及投递仍须显式接线。
 // NewFanoutRootWaitingRequest只从真实提交确认冻结普通根等待材料，以原CommittedAt固定最大截止，构造不转换根、不释放串行槽或投递。
+// MarkFanoutRootWaiting先复验当前桶提交及普通根控制，再保存证据和索引、最后开放WAITING_CHILDREN；采用仍检查删除取消，半发布不补齐，不释放串行槽或授予投递权。
 // 当前不提供Fanout跨槽协调执行、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

@@ -36,5 +36,6 @@
 // NewFanoutCreatingCancelFinalizationRequest保留同私有来源及完整配置的原创建取消最终证据、全部动作和最终坐标，纯内存固定意图，不重新计时、发布桶终态或完成普通根。
 // FinalizeFanoutCreatingCancel复验原完整物理取消与独立缺席账后，先保存最终意图、发布完成事件与GC，最后收敛CANCELLED；部分不补，严格采用保留原事件与期限，不完成普通根或清旧未知。
 // NewFanoutCreatingCancelRootRequest只从独立创建取消的真实最终确认冻结普通根结果、六键十一参数及完整原意图，显式分类和UTF-8摘要受预算约束；构造不执行收尾、对账、槽释放或清未知。
+// FinishFanoutCreatingCancelRoot只读核对独立创建取消的完整桶后置及原确认历史，再沿原Begin权威完成普通创建根和最多100项串行交接；部分副作用保留责任，已发Unknown先保护Node，不清旧未知或标记对账。
 // 当前不提供Fanout跨槽协调执行、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

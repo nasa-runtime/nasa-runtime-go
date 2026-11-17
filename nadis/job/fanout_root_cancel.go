@@ -271,104 +271,14 @@ func (p *RuntimeProfile) finishFanoutRootCancel(ctx context.Context, request *Fa
 // - proofWindow：桶复验开始时原上下文的剩余毫秒预算，限定两阶段耗时且不延长原调用。
 // 返回：完整完成或严格采用，非空队列还须整体解释处理/删除计数、唯一开放身份与持久委托；确定拒绝仅Code，畸形、精度、期限、交接或时钟矛盾整体Unknown，无前缀结果。
 func parseFanoutRootCancelReply(raw any, request FanoutRootCancelRequestDescription, config RuntimeConfig, bucketNow, proofWindow int64) (*FanoutRootCancelResult, error) {
-	fields, ok := raw.([]any)
-	if !ok || len(fields) == 0 || len(fields) > 12 {
-		return nil, ErrFanoutRootCancelUnknown
+	description, err := parseFanoutRootCancelDescription(raw, fanoutRootCancelReplyExpectation{
+		state:            request.RootState,
+		resultCode:       request.ResultCode,
+		runID:            request.RootRunID,
+		bucketFinishedAt: request.Confirmation.FinishedAt,
+	}, config, bucketNow, proofWindow)
+	if description == nil {
+		return nil, err
 	}
-	name, ok := fields[0].(string)
-	if !ok || len(name) > 32 {
-		return nil, ErrFanoutRootCancelUnknown
-	}
-	code, err := ParseFanoutRootCancelCode(name)
-	if err != nil || code == FanoutRootCancelBucketRejected {
-		return nil, ErrFanoutRootCancelUnknown
-	}
-	if code != FanoutRootCancelOK && code != FanoutRootCancelAdopted {
-		if len(fields) != 1 {
-			return nil, ErrFanoutRootCancelUnknown
-		}
-		return &FanoutRootCancelResult{description: &FanoutRootCancelResultDescription{Code: code}}, ErrFanoutRootCancelRejected
-	}
-	if len(fields) != 8 && len(fields) != 12 {
-		return nil, ErrFanoutRootCancelUnknown
-	}
-	state, _ := request.RootState.WireName()
-	if fields[1] != state || fields[7] != request.ResultCode {
-		return nil, ErrFanoutRootCancelUnknown
-	}
-	wake := int64(-1)
-	var processed, cancelled int64
-	opened, delegated := "", false
-	if len(fields) == 8 {
-		if fields[3] != "-1" {
-			return nil, ErrFanoutRootCancelUnknown
-		}
-	} else {
-		for offset, target := range []*int64{&processed, &cancelled} {
-			text, valid := fields[8+offset].(string)
-			if !valid {
-				return nil, ErrFanoutRootCancelUnknown
-			}
-			value, parseErr := runRecordInteger(text)
-			if parseErr != nil {
-				return nil, ErrFanoutRootCancelUnknown
-			}
-			*target = value
-		}
-		var valid bool
-		opened, valid = fields[10].(string)
-		if !valid || opened != "" && (!canonicalRunID(opened) || opened == request.RootRunID) || processed < 1 || processed > 100 || cancelled > processed {
-			return nil, ErrFanoutRootCancelUnknown
-		}
-		if fields[11] != "0" && fields[11] != "1" {
-			return nil, ErrFanoutRootCancelUnknown
-		}
-		delegated = fields[11] == "1"
-		if opened != "" {
-			wake = 0
-			if cancelled == processed || delegated {
-				return nil, ErrFanoutRootCancelUnknown
-			}
-		}
-		if delegated && (processed != 100 || opened != "") || fields[3] != strconv.FormatInt(wake, 10) {
-			return nil, ErrFanoutRootCancelUnknown
-		}
-	}
-	event, ok := fields[5].(string)
-	if !ok || !manualFireStreamID(event) {
-		return nil, ErrFanoutRootCancelUnknown
-	}
-	var values [8]int64
-	for _, index := range []int{2, 4, 6} {
-		text, ok := fields[index].(string)
-		if !ok || text == "" {
-			return nil, ErrFanoutRootCancelUnknown
-		}
-		values[index], err = runRecordInteger(text)
-		if err != nil {
-			return nil, ErrFanoutRootCancelUnknown
-		}
-	}
-	if values[2] <= 0 || values[6] < values[2] ||
-		config.RunRetentionMillis > MaxPersistentInteger-values[2] ||
-		values[4] != values[2]+config.RunRetentionMillis ||
-		bucketNow > values[6] && bucketNow-values[6] > config.ClockDriftAllowanceMillis ||
-		values[6] > bucketNow && values[6]-bucketNow > config.ClockDriftAllowanceMillis+proofWindow ||
-		request.Confirmation.FinishedAt > values[2] && request.Confirmation.FinishedAt-values[2] > config.ClockDriftAllowanceMillis {
-		return nil, ErrFanoutRootCancelUnknown
-	}
-	return &FanoutRootCancelResult{description: &FanoutRootCancelResultDescription{
-		Code:                code,
-		State:               request.RootState,
-		ResultCode:          request.ResultCode,
-		FinishedAt:          values[2],
-		ExpireAt:            values[4],
-		CompletionID:        event,
-		RedisNow:            values[6],
-		WakeDelayMillis:     wake,
-		ProcessedQueuedRuns: processed,
-		CancelledQueuedRuns: cancelled,
-		HandedOffRunID:      opened,
-		ReapingDelegated:    delegated,
-	}}, nil
+	return &FanoutRootCancelResult{description: description}, err
 }

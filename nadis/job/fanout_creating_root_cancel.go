@@ -21,14 +21,24 @@ func (p *RuntimeProfile) FinishFanoutCreatingRootCancel(ctx context.Context, req
 // - beginning：原私有Begin选择，包含真实Prepare确认和普通声明。
 // 返回：九键及三十七项控制材料，等待/commit证据位置为空并由创建态Lua要求持久字段缺席；非法派生整体拒绝，不访问Redis或读取新时钟。
 func (s *runtimeProfileState) fanoutCreatingRootCancelPlan(request *fanoutRootCancelRequestState, beginning *fanoutBeginRequestState) ([]string, []any, error) {
+	return s.fanoutCreatingRootCancelControl(request.description.Keys, request.description.Arguments, beginning)
+}
+
+// fanoutCreatingRootCancelControl 业务作用：复用普通创建根的原Prepare坐标及固定创建截止，不依赖某一种桶取消证明的私有结构。
+// 参数说明：
+// - ordinaryKeys：真实私有普通根请求的六个原坐标。
+// - ordinaryArgs：原显式普通根结果及十一项业务参数。
+// - beginning：同私有来源及完整配置的原Begin选择，保留真实Prepare及普通声明。
+// 返回：九键及三十七项控制材料；等待及commit位置保持空，派生失败拒绝，不访问Redis或重新计时。
+func (s *runtimeProfileState) fanoutCreatingRootCancelControl(ordinaryKeys [6]string, ordinaryArgs [11]string, beginning *fanoutBeginRequestState) ([]string, []any, error) {
 	preparedKeys, preparedArgs, err := s.fanoutRootPreparePlan(beginning.prepared)
 	if err != nil {
 		return nil, nil, ErrFanoutRootCancelRequest
 	}
-	keys := append([]string{}, request.description.Keys[:]...)
+	keys := append([]string{}, ordinaryKeys[:]...)
 	keys = append(keys, preparedKeys[3], preparedKeys[5], preparedKeys[1])
 	args := make([]any, 0, 37)
-	for _, value := range request.description.Arguments {
+	for _, value := range ordinaryArgs {
 		args = append(args, value)
 	}
 	deadline := strconv.FormatInt(beginning.description.PreparedDeadlineAt, 10)

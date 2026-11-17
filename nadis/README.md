@@ -98,9 +98,11 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutCreatingCancelFinalizationRequest`冻结上述独立证据、全部动作、最终坐标及保留期参数，详见[创建取消最终请求](job/README.md#创建取消最终请求)。纯内存构造不取得当前最终发布权或重新计时。
 
-`RuntimeProfile.FinalizeFanoutCreatingCancel`复验原完整创建取消证据，先发布完成事件与GC、最后收敛桶终态，详见[创建取消最终发布](job/README.md#创建取消最终发布)。部分发布保留责任，严格采用保持原事件及期限，普通根完成仍须独立接线。
+`RuntimeProfile.FinalizeFanoutCreatingCancel`复验原完整创建取消证据，先发布完成事件与GC、最后收敛桶终态，详见[创建取消最终发布](job/README.md#创建取消最终发布)。部分发布保留责任，严格采用保持原事件及期限，普通根完成须继续通过独立请求及FinishFanoutCreatingCancelRoot执行。
 
 `RuntimeProfile.NewFanoutCreatingCancelRootRequest`从独立创建取消的真实最终确认冻结普通根结果与完整意图，详见[创建取消普通根请求](job/README.md#创建取消普通根请求)。纯内存构造不完成普通根、释放串行槽或标记对账。
+
+`RuntimeProfile.FinishFanoutCreatingCancelRoot`先只读复验独立创建取消的完整桶后置及原确认历史，再沿原Begin权威完成普通创建根和有界串行交接，详见[创建取消普通根持久完成](job/README.md#创建取消普通根持久完成)。普通根已发Unknown先保护Node，部分副作用保留责任，成功不清除旧未知或标记对账。
 
 ## 锁、权威与失败
 

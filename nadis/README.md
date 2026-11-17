@@ -92,6 +92,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutCreatingCancelBatchRequest`冻结原创建发布观察的全量预检坐标与不重叠的有界作用范围，详见[创建取消批次请求](job/README.md#创建取消批次请求)。构造不读写Redis，缺席与物理取消分别保留，持久动作仍须独立复验。
 
+`RuntimeProfile.CancelFanoutCreatingBatch`在同次全量门禁内有界取消真实片并独立登记缺席，详见[创建取消持久有界动作](job/README.md#创建取消持久有界动作)。缺席不生成Shard stub或计入物理终态；任何部分批次阻止后续继续，根最终化与普通根完成仍须匹配的独立证据。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

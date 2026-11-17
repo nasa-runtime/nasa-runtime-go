@@ -86,6 +86,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.FinishFanoutRootCancel`以原私有等待请求和当前完整取消桶后置完成普通等待根，详见[普通根取消持久完成](job/README.md#普通根取消持久完成)。根终态先于旧串行槽释放及最多100项队首交接，余量持久委托reaper；部分发布不补齐，严格采用核对原交接后置并保留事件与TTL，对账与清理仍须独立接线。
 
+`RuntimeProfile.FinishFanoutCreatingRootCancel`以原私有Begin请求完成尚未转换为普通等待的创建态根，详见[创建态普通根取消完成](job/README.md#创建态普通根取消完成)。固定创建截止及历史owner/token保持，部分准备或等待转换拒绝；当前要求桶全部物理成员已经完整最终取消，不能据缺席推断责任已经结束。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

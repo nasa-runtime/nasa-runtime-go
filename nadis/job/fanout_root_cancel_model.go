@@ -19,6 +19,7 @@ const (
 	FanoutRootCancelLimit
 	FanoutRootCancelPolicyMismatch
 	FanoutRootCancelHandoffRequired
+	FanoutRootCancelNotCreating
 )
 
 var fanoutRootCancelNames = [...]string{
@@ -36,6 +37,7 @@ var fanoutRootCancelNames = [...]string{
 	"LIMIT",
 	"POLICY_MISMATCH",
 	"HANDOFF_REQUIRED",
+	"NOT_CREATING",
 }
 
 type FanoutRootCancelResultDescription struct {
@@ -60,9 +62,10 @@ type FanoutRootCancelResult struct {
 }
 
 type fanoutRootCancelConfirmation struct {
-	request *fanoutRootCancelRequestState
-	waiting *fanoutRootWaitingRequestState
-	intent  string
+	request  *fanoutRootCancelRequestState
+	waiting  *fanoutRootWaitingRequestState
+	creating *fanoutBeginRequestState
+	intent   string
 }
 
 // ParseFanoutRootCancelCode 业务作用：封闭解释普通根取消收尾及当前门禁结局，未知线名不能形成持久完成证明。

@@ -57,7 +57,7 @@ func (s *runtimeProfileState) observeFanoutRootCancel(result *FanoutRootCancelRe
 		index = int(code) + 2
 		reason, _ = code.WireName()
 		switch code {
-		case FanoutRootCancelNotWaiting, FanoutRootCancelStaleOwner, FanoutRootCancelIntentMismatch, FanoutRootCancelRetentionLimit, FanoutRootCancelLimit, FanoutRootCancelPolicyMismatch, FanoutRootCancelHandoffRequired:
+		case FanoutRootCancelNotWaiting, FanoutRootCancelNotCreating, FanoutRootCancelStaleOwner, FanoutRootCancelIntentMismatch, FanoutRootCancelRetentionLimit, FanoutRootCancelLimit, FanoutRootCancelPolicyMismatch, FanoutRootCancelHandoffRequired:
 			level = slog.LevelWarn
 		case FanoutRootCancelBucketRejected:
 			bucket := result.description.BucketRefusalCode

@@ -32,28 +32,64 @@ var finishFanoutRootCancelScript string
 // - waiting：同私有来源、完整配置及同一根的原等待请求，保留原普通合同、token与固定等待证据。
 // 返回：完整普通根完成及最多100个队首交接，或同原意图严格采用；当前只收尾完整WAITING_CHILDREN。桶复验失败不发送普通根；普通根已发后的异常整体Unknown并先保护Node，不补部分发布或清旧未知，不标记对账或证明真实业务已经退出。
 func (p *RuntimeProfile) FinishFanoutRootCancel(ctx context.Context, request *FanoutRootCancelRequest, waiting *FanoutRootWaitingRequest) (result *FanoutRootCancelResult, err error) {
+	return p.finishFanoutRootCancel(ctx, request, waiting, nil)
+}
+
+// finishFanoutRootCancel 业务作用：按已冻结的等待或创建权威共享两阶段取消收尾，保护、真实资源责任及完整交接不能因入口不同而分离。
+// 参数说明：
+// - ctx：覆盖桶复验、普通根操作及真实日志退出的原总预算。
+// - request：同私有来源的完整最终桶确认及显式普通根结果政策。
+// - waiting：等待态原权威，与beginning恰有一项非空。
+// - beginning：创建态原Begin请求，传递真实Prepare确认、普通声明与完整创建选择。
+// 返回：完整终态及有界交接确认或确定拒绝；桶读取失败不发送父根，父根已发后的异常整体Unknown且先保护Node，不补半发布或清除旧未决。
+func (p *RuntimeProfile) finishFanoutRootCancel(ctx context.Context, request *FanoutRootCancelRequest, waiting *FanoutRootWaitingRequest, beginning *FanoutBeginRequest) (result *FanoutRootCancelResult, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
 	}
 	s := p.state
-	if request == nil || request.state == nil || waiting == nil || waiting.state == nil {
+	if request == nil || request.state == nil || (waiting == nil) == (beginning == nil) {
 		return nil, ErrFanoutRootCancelRequest
 	}
-	r, w := request.state, waiting.state
-	c := w.committed
-	root, begun := r.finalized.proof.batch.description.Root, c.begun.description
-	// 原等待请求保留普通根合同与控制令牌，不能以桶目标Worker或另一根的等待材料取得回填权威。
+	r := request.state
+	var w *fanoutRootWaitingRequestState
+	var b *fanoutBeginRequestState
+	origin := "FANOUT_CREATING"
+	if waiting != nil {
+		if waiting.state == nil {
+			return nil, ErrFanoutRootCancelRequest
+		}
+		w, origin = waiting.state, "WAITING_CHILDREN"
+		b = w.committed.begun
+	} else {
+		if beginning.state == nil {
+			return nil, ErrFanoutRootCancelRequest
+		}
+		b = beginning.state
+	}
+	root, begun := r.finalized.proof.batch.description.Root, b.description
+	// 原声明和准备确认保留普通根控制令牌，不能以桶目标Worker、公开描述或另一根材料取得回填权威。
 	if r.finalized.proof.batch.keyspace != s.layout.keyspace ||
 		r.finalized.proof.batch.config != s.description.Config ||
-		c.begun.prepared.declaration.keyspace != s.layout.keyspace ||
-		c.config != s.description.Config || c.begun.config != s.description.Config ||
-		c.begun.prepared.config != s.description.Config ||
+		b.prepared.declaration.keyspace != s.layout.keyspace ||
+		b.config != s.description.Config || b.prepared.config != s.description.Config ||
+		b.prepared.declaration.config != s.description.Config ||
+		r.description.FanoutID != begun.FanoutID ||
+		r.description.RootRunID != begun.RootRunID ||
+		r.description.RootAttempt != begun.RootAttempt ||
+		r.description.RootJobName != begun.RootJobName ||
+		r.description.RootScheduleShard != begun.RootScheduleShard ||
+		r.description.FanoutBucket != begun.Bucket ||
+		r.finalized.proof.batch.description.SnapshotID != begun.SnapshotID ||
+		root.ShardTotal != begun.ShardTotal {
+		return nil, ErrFanoutRootCancelRequest
+	}
+	if w != nil && (w.committed.config != s.description.Config ||
 		r.description.Keys != w.description.Keys ||
 		r.description.FanoutID != w.description.FanoutID ||
 		r.description.RootRunID != w.description.RootRunID ||
 		r.description.RootAttempt != w.description.RootAttempt ||
 		r.finalized.proof.batch.description.SnapshotID != w.description.SnapshotID ||
-		r.finalized.proof.batch.description.Root.ShardTotal != c.request.ShardTotal {
+		root.ShardTotal != w.committed.request.ShardTotal) {
 		return nil, ErrFanoutRootCancelRequest
 	}
 	// 同一根身份仍须保持原创建合同，不能把变更后的策略或目标合同与旧普通等待权威拼接。
@@ -108,21 +144,36 @@ func (p *RuntimeProfile) FinishFanoutRootCancel(ctx context.Context, request *Fa
 		completed = true
 		return nil, ErrFanoutRootCancelRequest
 	}
-	_, _, keys, waitArgs, planErr := s.fanoutRootWaitingPlan(w)
+	var keys []string
+	var controlArgs []any
+	if w != nil {
+		_, _, keys, controlArgs, planErr = s.fanoutRootWaitingPlan(w)
+	} else {
+		keys, controlArgs, planErr = s.fanoutCreatingRootCancelPlan(r, b)
+	}
 	if planErr != nil {
 		completed = true
 		return nil, ErrFanoutRootCancelRequest
 	}
+	var waitingView *FanoutRootWaitingRequestDescription
+	var creatingView *FanoutBeginRequestDescription
+	if w != nil {
+		waitingView = &w.description
+	} else {
+		creatingView = &b.description
+	}
 	material, planErr := json.Marshal(struct {
 		Request      FanoutRootCancelRequestDescription
-		Waiting      FanoutRootWaitingRequestDescription
+		Waiting      *FanoutRootWaitingRequestDescription `json:"Waiting,omitempty"`
 		Definition   DefinitionDescription
 		HandoffLimit int
+		Creating     *FanoutBeginRequestDescription `json:"Creating,omitempty"`
 	}{
 		Request:      r.description,
-		Waiting:      w.description,
-		Definition:   c.begun.prepared.declaration.definition.description,
+		Waiting:      waitingView,
+		Definition:   b.prepared.declaration.definition.description,
 		HandoffLimit: 100,
+		Creating:     creatingView,
 	})
 	if planErr != nil {
 		completed = true
@@ -166,23 +217,24 @@ func (p *RuntimeProfile) FinishFanoutRootCancel(ctx context.Context, request *Fa
 		completed = true
 		return nil, ErrFanoutRootCancelRequest
 	}
-	args := make([]any, 0, 58)
+	args := make([]any, 0, 59)
 	for _, value := range r.description.Arguments {
 		args = append(args, value)
 	}
 	args = append(args, intent)
-	args = append(args, waitArgs...)
+	args = append(args, controlArgs...)
 	ack := r.description.Confirmation
 	args = append(args,
 		strconv.FormatInt(ack.FinishedAt, 10),
 		strconv.FormatInt(ack.ExpireAt, 10),
 		ack.CompletionID,
 		r.description.FinalizationIntentDigest,
-		strconv.FormatInt(c.config.CompletionMaxLen, 10),
+		strconv.FormatInt(b.config.CompletionMaxLen, 10),
 		rootState,
 		r.description.ResultCode,
 		strconv.FormatInt(bucket.description.RedisNow, 10),
 		strconv.FormatInt(proofWindow, 10),
+		origin,
 	)
 	if err = layoutCallContext(ctx); err != nil {
 		completed = true
@@ -194,12 +246,15 @@ func (p *RuntimeProfile) FinishFanoutRootCancel(ctx context.Context, request *Fa
 	if commandErr != nil {
 		result, err = nil, ErrFanoutRootCancelUnknown
 	} else {
-		result, err = parseFanoutRootCancelReply(raw, r.description, c.config, bucket.description.RedisNow, proofWindow)
+		result, err = parseFanoutRootCancelReply(raw, r.description, b.config, bucket.description.RedisNow, proofWindow)
 		if err == nil {
 			result.confirmed = &fanoutRootCancelConfirmation{
 				request: r,
 				waiting: w,
 				intent:  intent,
+			}
+			if w == nil {
+				result.confirmed.creating = b
 			}
 		}
 	}

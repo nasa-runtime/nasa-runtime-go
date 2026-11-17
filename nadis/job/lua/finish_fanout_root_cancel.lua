@@ -1,15 +1,17 @@
--- 业务作用：沿原普通根等待证据持久收尾取消结果，根终态先于串行槽释放及有界队首交接，完整后置最后确认。
--- KEYS为原六键及definition/fences/leases；ARGV为原十一参数、动作摘要、原等待三十七参数、桶最终确认、完成流容量、期望结果、桶当前时刻及原剩余预算。
+-- 业务作用：沿原普通根等待或创建权威持久收尾取消结果，根终态先于串行槽释放及有界队首交接，完整后置最后确认。
+-- KEYS为原六键及definition/fences/leases；ARGV为原十一参数、动作摘要、三十七项根控制材料、桶最终确认、完成流容量、期望结果、桶当前时刻、原剩余预算及明确来源状态。
 -- 返回原四项前缀加保留期/事件/当前时刻/结果码，或确定拒绝；部分发布不补齐，持久终态不证明真实业务已经退出。
 local maximum = 9007199254740991
-if #KEYS ~= 9 or #ARGV ~= 58 or ARGV[4] ~= 'CANCELLED'
+local origin = ARGV[59]
+if #KEYS ~= 9 or #ARGV ~= 59 or ARGV[4] ~= 'CANCELLED'
+        or (origin ~= 'WAITING_CHILDREN' and origin ~= 'FANOUT_CREATING')
         or string.len(ARGV[12]) ~= 64 or not string.match(ARGV[12], '^[0-9a-f]+$') then
     return {'LIMIT'}
 end
 
--- original 业务作用：按原等待合同读取固定控制参数，收尾不能重新选择其它token、定义或等待窗口。
+-- original 业务作用：按原根权威读取固定控制参数，收尾不能重新选择其它token、定义或创建及等待窗口。
 -- 参数说明：
--- - index：原等待请求的明确参数位置。
+-- - index：原根控制材料的明确参数位置。
 -- 返回：对应原文本，不读取Redis或推断当前权威。
 local function original(index)
     return ARGV[index + 12]
@@ -99,8 +101,8 @@ local function number(key, name, absent)
 end
 
 local state = field(root, 'state', 32)
-if state ~= 'WAITING_CHILDREN' and state ~= ARGV[55] then
-    return {failure or 'NOT_WAITING'}
+if state ~= origin and state ~= ARGV[55] then
+    return {failure or (origin == 'FANOUT_CREATING' and 'NOT_CREATING' or 'NOT_WAITING')}
 end
 local adopted = state == ARGV[55]
 local codec = field(root, 'wireCodec', 8)
@@ -131,24 +133,53 @@ if number(root, 'attempt', nil) ~= tonumber(ARGV[3])
             and jobState ~= 'CONFLICT' and jobState ~= 'DELETED') then
     return {failure or 'STORAGE_MISMATCH'}
 end
--- 完成权已经移交，旧token历史与fence不能回退；等待态的空owner不能被另一执行器替换。
-if token ~= original(21) or field(root, 'owner', 386) ~= '' then
+-- 完成权已经移交，旧token历史与fence不能回退；创建保留原owner，等待态已经清空，任一状态均不能替换为另一执行器。
+local expectedOwner = origin == 'FANOUT_CREATING' and original(20) or ''
+if token ~= original(21) or field(root, 'owner', 386) ~= expectedOwner then
     return {failure or 'STALE_OWNER'}
 end
 if fence < tonumber(original(21)) then
     return {failure or 'FENCING_REGRESSION'}
 end
 local deadline = tonumber(original(13))
+if not deadline or deadline <= 0 or deadline > maximum or not string.match(original(13), '^[1-9][0-9]*$') then
+    return {'LIMIT'}
+end
 if field(root, 'fanoutId', 32) ~= ARGV[2] or field(root, 'snapshotId', 32) ~= original(23)
         or number(root, 'shardTotal', nil) ~= tonumber(original(24))
         or field(root, 'fanoutIntentDigest', 64) ~= original(36)
-        or number(root, 'createDeadlineAt', nil) ~= tonumber(original(18))
-        or field(root, 'fanoutWaitingIntentDigest', 64) ~= original(12)
-        or field(root, 'fanoutCommitIntentDigest', 64) ~= original(16)
-        or field(root, 'fanoutCommittedAt', 16) ~= original(14)
-        or field(root, 'fanoutCompletionId', 41) ~= original(15)
-        or number(root, 'waitDeadlineAt', nil) ~= deadline then
+        or number(root, 'createDeadlineAt', nil) ~= tonumber(original(18)) then
     return {failure or 'INTENT_MISMATCH'}
+end
+if origin == 'WAITING_CHILDREN' then
+    if field(root, 'fanoutWaitingIntentDigest', 64) ~= original(12)
+            or field(root, 'fanoutCommitIntentDigest', 64) ~= original(16)
+            or field(root, 'fanoutCommittedAt', 16) ~= original(14)
+            or field(root, 'fanoutCompletionId', 41) ~= original(15)
+            or number(root, 'waitDeadlineAt', nil) ~= deadline then
+        return {failure or 'INTENT_MISMATCH'}
+    end
+else
+    if original(13) ~= original(18) then
+        return {'INTENT_MISMATCH'}
+    end
+    for _, index in ipairs({12, 14, 15, 16, 17}) do
+        if original(index) ~= '' then
+            return {'INTENT_MISMATCH'}
+        end
+    end
+    -- 部分等待转换仍有独立发布责任，不能把创建态当作缺少几个等待字段后继续完成或补齐。
+    for _, item in ipairs({
+        {'fanoutWaitingIntentDigest', 64},
+        {'fanoutCommitIntentDigest', 64},
+        {'fanoutCommittedAt', 16},
+        {'fanoutCompletionId', 41},
+        {'waitDeadlineAt', 16}
+    }) do
+        if field(root, item[1], item[2]) ~= nil then
+            return {failure or 'INTENT_MISMATCH'}
+        end
+    end
 end
 local waiting = redis.call('ZSCORE', KEYS[2], ARGV[1])
 if (not adopted and tonumber(waiting) ~= deadline) or (adopted and waiting) then

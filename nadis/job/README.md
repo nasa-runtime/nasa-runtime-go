@@ -1171,6 +1171,14 @@ CREATED、QUEUED、BLOCKED及RETRY_WAIT在没有活动owner或租约时直接进
 
 当前尚未提供持久清理入口。请求不删除数据、移动游标、开放回收或清除旧Unknown，也不证明旧Handler、I/O及defer已经退出。后续清理仍须当前完整标记、原到期、精确有界目标及游标、共享inbox归属和终态控制门禁；请求存在不替代这些当前条件，也不提供自动崩溃恢复闭环。
 
+## 取消完成清理材料的当前观察
+
+`profile.ReadFanoutCancelCleanup(ctx, request)`接受原`FanoutCancelCleanupRequest`，按其具体取消来源只读复验当前完整最终材料、持久标记、原证明及摘要。ctx须存活且剩余期限最多30秒；同一Source额度覆盖全量规划、已有运行合同读取、实际桶PEEK、完整解释与最终日志。入口不调用标记发布、不读取新的普通根证明，已经按原保留期自然消失的普通Run无需重新出现。
+
+成功的`FanoutCancelCleanupProof.Description()`包含ADOPTED、原清理意图和当前完整Confirmation。除当前Code和RedisNow外，所有首次标记事实必须等于冻结确认，当前时刻还不能低于冻结时刻。`RetentionElapsed`仅比较当前桶时刻与原固定ExpireAt；它不证明精确清理目标、游标、共享inbox归属或终态控制门禁成立，也不授予删除权。
+
+确定拒绝返回`ErrFanoutCancelCleanupRejected`和仅Code的证据；完整标记缺席时为INCOMPLETE，不补齐或进入APPLY。畸形回执、确认变化、时刻回退及读取异常返回`ErrFanoutCancelCleanupRead`，上下文、Source容量和运行合同错误保留各自固定错误。只读失败不产生持久Unknown，成功观察不清除旧Unknown。证据按值复制，默认格式化、JSON和结构日志不展开控制材料；当前不提供持久清理或自动恢复闭环。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

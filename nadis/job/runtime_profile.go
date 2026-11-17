@@ -75,6 +75,7 @@ type runtimeProfileState struct {
 	fanoutAbsentReconcile        [64]nalog.EventGate
 	fanoutCreatingReconcile      [64]nalog.EventGate
 	fanoutPhysicalReconcile      [64]nalog.EventGate
+	fanoutCleanupRead            [24]nalog.EventGate
 	fanoutCreatingPublication    [19]nalog.EventGate
 	fanoutCreatingCancel         [32]nalog.EventGate
 	fanoutCreatingFinalization   [20]nalog.EventGate

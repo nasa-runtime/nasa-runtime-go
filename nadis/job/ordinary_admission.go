@@ -37,7 +37,7 @@ func (a *ordinaryAdmission) closed() bool {
 // - err：原严格解释的固定命令结局，仅可能改变任务持久状态的未知类别触发保护。
 // 返回：未知先保留待核对再关闭所有新准入，不重放命令、不撤销真实责任或清除已确认回执；元数据注销不能清除此账本。
 func protectOrdinaryUnknown(ctx context.Context, err error) {
-	if err != ErrRunStartUnknown && err != ErrRunRenewUnknown && err != ErrRunFinishUnknown && err != ErrRunDeferUnknown && err != ErrFanoutRootPrepareUnknown && err != ErrFanoutBeginUnknown && err != ErrFanoutAddShardsUnknown && err != ErrFanoutCommitUnknown && err != ErrFanoutRootWaitingUnknown && err != ErrFanoutCancelUnknown && err != ErrFanoutCancelApplyUnknown && err != ErrFanoutCancelFinalizationUnknown && err != ErrFanoutRootCancelUnknown {
+	if err != ErrRunStartUnknown && err != ErrRunRenewUnknown && err != ErrRunFinishUnknown && err != ErrRunDeferUnknown && err != ErrFanoutRootPrepareUnknown && err != ErrFanoutBeginUnknown && err != ErrFanoutAddShardsUnknown && err != ErrFanoutCommitUnknown && err != ErrFanoutRootWaitingUnknown && err != ErrFanoutCancelUnknown && err != ErrFanoutCancelApplyUnknown && err != ErrFanoutCancelFinalizationUnknown && err != ErrFanoutRootCancelUnknown && err != ErrFanoutCancelReconciliationUnknown {
 		return
 	}
 	admission, _ := ctx.Value(ordinaryWorkAdmissionKey{}).(*ordinaryAdmission)

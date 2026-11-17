@@ -12,7 +12,7 @@ import (
 
 var (
 	ErrFanoutCancelReconciliationRead     = errors.New("nadis/job: cancellation reconciliation observation unavailable")
-	ErrFanoutCancelReconciliationRejected = errors.New("nadis/job: cancellation reconciliation observation refused")
+	ErrFanoutCancelReconciliationRejected = errors.New("nadis/job: cancellation reconciliation refused")
 )
 
 //go:embed lua/read_fanout_cancel_reconciliation_root.lua

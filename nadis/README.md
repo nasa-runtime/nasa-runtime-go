@@ -82,6 +82,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.FinalizeFanoutCancel`在当前根、全部终态分片、分类计数和执行索引均匹配后，先发布完成事件与GC，再将桶根收敛为CANCELLED，详见[取消最终发布](job/README.md#fanout取消最终发布)。部分发布不补齐，历史采用须原意图、固定时刻及完整当前后置；普通根完成、对账和清理仍须显式接线。
 
+`RuntimeProfile.NewFanoutRootCancelRequest`从原私有最终确认冻结普通根取消完成材料，详见[普通根取消完成请求](job/README.md#普通根取消完成请求)。显式业务分类及有界摘要与全部原证据绑定，构造不访问Redis、完成普通根或清除旧未知。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

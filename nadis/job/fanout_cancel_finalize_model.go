@@ -55,6 +55,7 @@ type FanoutCancelFinalizationResultDescription struct {
 
 type FanoutCancelFinalizationResult struct {
 	description *FanoutCancelFinalizationResultDescription
+	confirmed   *fanoutCancelFinalizationRequestState
 }
 
 // ParseFanoutCancelFinalizationCode 业务作用：封闭解释取消最终发布、同原证据采用和确定拒绝，未知类别不能形成最终确认。

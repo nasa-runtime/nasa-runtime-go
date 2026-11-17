@@ -88,6 +88,10 @@ func (p *RuntimeProfile) FinalizeFanoutCancel(ctx context.Context, request *Fano
 		result, err = nil, ErrFanoutCancelFinalizationUnknown
 	} else {
 		result, err = parseFanoutCancelFinalizationReply(raw, r.proof.batch.description, r.proof.batch.config)
+		if err == nil {
+			// 只有完整最终确认才保留原私有来源与意图，公开描述或确定拒绝不能被后续普通根请求当作完成证明。
+			result.confirmed = r
+		}
 	}
 	completed = true
 	return result, err

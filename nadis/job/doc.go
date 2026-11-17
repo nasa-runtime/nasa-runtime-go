@@ -39,5 +39,6 @@
 // FinishFanoutCreatingCancelRoot只读核对独立创建取消的完整桶后置及原确认历史，再沿原Begin权威完成普通创建根和最多100项串行交接；部分副作用保留责任，已发Unknown先保护Node，不清旧未知或标记对账。
 // NewFanoutAbsentCreationCancelRequest及CancelAbsentFanoutCreation沿原Prepare和Begin意图核对全部桶坐标缺席，先持久关闭迟到创建、再登记watch及完整屏障；保留原普通根和未知责任，不生成分片终态、完成事件或GC。
 // NewFanoutAbsentCreationCancelFinalizationRequest从真实独立屏障确认冻结原完整控制材料、确认历史、最终坐标及完整意图，纯构造不重新计时、发布终态或完成普通根。
+// FinalizeFanoutAbsentCreationCancel复验原独立屏障历史及全量当前缺席，先保存完成事件与GC、最后发布完整CANCELLED及独立缺席数；部分不补，严格采用保原时刻，不完成普通根或清除旧未知。
 // 当前不提供Fanout跨槽协调执行、共享定义自动管理或未知事实自动清账；持久回执与状态值不能单独开放本地业务执行或证明任务实际退出。
 package job

@@ -35,6 +35,7 @@ type fanoutCreatingCancelFinalizationProofState struct {
 	absent      int32
 	actions     []FanoutCreatingCancelBatchEvidence
 	keys        []string
+	wire        string
 }
 
 // Description 业务作用：交付同次真实物理取消与完整独立缺席覆盖的最终观察，不冒充旧全物理终态证明。

@@ -109,15 +109,20 @@ for _, name in ipairs({'commitIntentDigest', 'commitPreparedAt', 'commitEventId'
         return {'COMMIT_PRESENT'}
     end
 end
-for _, name in ipairs({'cancelFinalizationIntentDigest', 'cancelFinalizationStartedAt',
-        'cancelFinalizationCompletedDigest', 'cancelFinalizationCompletedAt', 'cancelFinalizationEventId'}) do
-    if redis.call('HEXISTS', root, name) == 1 then
-        return {'PUBLICATION_MISMATCH'}
+local allowCreatingFinalized = false
+-- CREATING_FINALIZATION_PUBLICATION_POLICY
+-- 普通观察始终拒绝最终发布责任；只有专用最终采用入口在完整后置复验之前允许读取已取消根。
+if not allowCreatingFinalized then
+    for _, name in ipairs({'cancelFinalizationKind', 'cancelFinalizationIntentDigest', 'cancelFinalizationStartedAt',
+            'cancelFinalizationCompletedDigest', 'cancelFinalizationCompletedAt', 'cancelFinalizationEventId'}) do
+        if redis.call('HEXISTS', root, name) == 1 then
+            return {'PUBLICATION_MISMATCH'}
+        end
     end
 end
 for _, name in ipairs({'expireAt', 'cleanupCursor', 'reconciledAt'}) do
     local value = field(root, name, 16)
-    if value and value ~= '0' then
+    if value and value ~= '0' and not (allowCreatingFinalized and name == 'expireAt') then
         return {failure or 'PUBLICATION_MISMATCH'}
     end
 end

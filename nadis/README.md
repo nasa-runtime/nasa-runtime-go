@@ -98,6 +98,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutCreatingCancelFinalizationRequest`冻结上述独立证据、全部动作、最终坐标及保留期参数，详见[创建取消最终请求](job/README.md#创建取消最终请求)。纯内存构造不取得当前最终发布权或重新计时。
 
+`RuntimeProfile.FinalizeFanoutCreatingCancel`复验原完整创建取消证据，先发布完成事件与GC、最后收敛桶终态，详见[创建取消最终发布](job/README.md#创建取消最终发布)。部分发布保留责任，严格采用保持原事件及期限，普通根完成仍须独立接线。
+
 ## 锁、权威与失败
 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。

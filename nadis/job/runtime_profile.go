@@ -70,6 +70,7 @@ type runtimeProfileState struct {
 	fanoutCreatingPublication    [19]nalog.EventGate
 	fanoutCreatingCancel         [32]nalog.EventGate
 	fanoutCreatingFinalization   [20]nalog.EventGate
+	fanoutCreatingFinalize       [32]nalog.EventGate
 	runFinish                    [11]nalog.EventGate
 	runFinishBusy                nalog.EventGate
 	runRecover                   [11]nalog.EventGate

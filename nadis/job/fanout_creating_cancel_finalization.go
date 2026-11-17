@@ -3,6 +3,7 @@ package job
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -275,6 +276,11 @@ func (s *runtimeProfileState) parseFanoutCreatingFinalization(raw any, request *
 	if totalPhysical != int64(v.CancelledCount) || totalAbsent != absent || totalAbsent != int64(root.ShardTotal-v.CreatedShardCount) || lastWatch != v.NextWatchAt {
 		return nil, ErrFanoutCreatingFinalizationLedger
 	}
+	// 保留已整体解释的原wire控制，最终发布逐项复验全部范围，不能由重新拼装的部分投影省略既有责任。
+	wire, wireErr := json.Marshal(fields)
+	if wireErr != nil || len(wire) > MaxFanoutCancelFinalizationBytes {
+		return nil, ErrFanoutCreatingFinalizationRecord
+	}
 	return &FanoutCreatingCancelFinalizationProof{state: &fanoutCreatingCancelFinalizationProofState{
 		publication: publication.state,
 		ledger:      ledger,
@@ -282,5 +288,6 @@ func (s *runtimeProfileState) parseFanoutCreatingFinalization(raw any, request *
 		absent:      int32(absent),
 		actions:     actions,
 		keys:        append([]string(nil), keys...),
+		wire:        string(wire),
 	}}, nil
 }

@@ -60,7 +60,11 @@ for index, name in ipairs(names) do
     end
 end
 -- 既有状态本身不能替代完整保护证据，旧半写或其它配置不能据此派生可误用的批次。
-if field(KEYS[1], 'state', 32) ~= 'CANCELLING' then
+-- 普通观察保持完整取消保护域；专用最终采用组合必须另外核对原意图、事件和GC才可交付确认。
+local allowCreatingFinalized = false
+-- CREATING_FINALIZATION_STATE_POLICY
+local rootState = field(KEYS[1], 'state', 32)
+if rootState ~= 'CANCELLING' and not (allowCreatingFinalized and rootState == 'CANCELLED') then
     return {failure or 'NOT_CANCELLING'}
 end
 if field(KEYS[1], 'cancelIntentDigest', 64) ~= ARGV[17] or field(KEYS[1], 'cancelReason', 4096) ~= ARGV[16] then

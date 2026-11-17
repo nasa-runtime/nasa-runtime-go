@@ -1172,6 +1172,16 @@ CREATED、QUEUED、BLOCKED及RETRY_WAIT在没有活动owner或租约时直接进
 
 请求不删除数据、移动游标、开放回收或清除旧Unknown，也不证明旧Handler、I/O及defer已经退出。实际清理仍须当前完整标记、原到期、精确有界目标及游标、共享inbox归属和终态控制门禁；请求存在不替代这些当前条件，也不提供自动崩溃恢复闭环。整桶缺席来源可显式调用独立回收入口，其它来源尚无持久清理入口。
 
+## 全物理取消的分批清理计划
+
+`profile.NewFanoutPhysicalCancelCleanupPlan(request)`只接受同私有Keyspace与完整RuntimeConfig下真实全物理取消的`FanoutCancelCleanupRequest`，保留原WAITING_CHILDREN或FANOUT_CREATING普通根责任。原Add计划和独立整桶缺席来源不能通过共同描述转成全物理计划。原完整最终证明中的Root、Action、全部终态成员、有序shard/inbox坐标，与完整已知对账确认、原保留期和清理批量共同绑定到计划意图；公开Description或JSON不能恢复私有链。
+
+`plan.Description()`交付完整Cleanup与Finalization副本。`plan.Batch(index)`按原FanoutCleanupBatchSize划分连续Start/Count，返回`FanoutPhysicalCancelCleanupBatchRequest`，保留父计划与原清理意图、RootOrigin、原七控制坐标和本批shard/inbox对、全部本批终态元数据；最后一批可小于配置批量。批次编号从零开始且严格小于原BatchCount，不截断非法编号或以最大int绕过范围。当前原准备不接受零成员，不通过伪造空物理链制造批次。
+
+计划控制材料最多32MiB，本批描述最多4MiB，成员最多1024；超限整体拒绝。构造、Description和Batch均纯内存，不读取时钟、访问Redis、占Source、推进游标、重新计时、删除记录或清除旧Unknown。历史确认中的MaxPersistentInteger保持纪元整数；原Run自然过期不改变已知标记材料。全部嵌套数组及切片副本独立，替换原公开wrapper不改变既有计划与批次；默认格式化、JSON和结构日志保持不透明。
+
+本批Keys只描述原控制与成员坐标，尚无全物理清理执行入口。历史终态不能证明Handler、I/O或defer已经实际退出，也不能替代未来执行时对完整当前标记、固定到期、精确持久游标与消息归属的复验。共享inbox为空或仅本消费组无PEL不代表其它消费组没有未决责任，不授予整stream删除权。现有整桶缺席GC和显式重入仍只接受各自独立来源；现有Rust/Java协调器同source并行仍不支持，不提供自动崩溃恢复或未知事实自动清账。
+
 ## 取消完成清理材料的当前观察
 
 `profile.ReadFanoutCancelCleanup(ctx, request)`接受原`FanoutCancelCleanupRequest`，按其具体取消来源只读复验当前完整最终材料、持久标记、原证明及摘要。ctx须存活且剩余期限最多30秒；同一Source额度覆盖全量规划、已有运行合同读取、实际桶PEEK、完整解释与最终日志。入口不调用标记发布、不读取新的普通根证明，已经按原保留期自然消失的普通Run无需重新出现。

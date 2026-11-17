@@ -26,6 +26,8 @@ SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移�
 `nadis/job`支持以真实已知整桶缺席回收和更高token的新准备显式重入：当前普通根与完整旧栅栏复验后，同槽暂存、RENAME替换、watch依次发布，成功沿原Add/Commit继续；部分发布不补写、旧未知不自动清除，现有Rust/Java协调器同source并行不支持。
 
 
+全物理取消可显式冻结完整已知终态与原清理批量，通过 `FanoutPhysicalCancelCleanupPlan` 派生连续成员和共享 inbox 坐标；当前计划不执行删除，不替代持久游标及消息归属门禁。
+
 ## 核心价值与运行架构
 
 ```text

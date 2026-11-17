@@ -9,7 +9,7 @@ import (
 
 var (
 	ErrFanoutCancelCleanupRead     = errors.New("nadis/job: cancellation cleanup observation unavailable")
-	ErrFanoutCancelCleanupRejected = errors.New("nadis/job: cancellation cleanup observation refused")
+	ErrFanoutCancelCleanupRejected = errors.New("nadis/job: cancellation cleanup refused")
 )
 
 // ReadFanoutCancelCleanup 业务作用：沿原取消责任链只读复验当前完整持久标记，保存固定保留期与当前桶时刻，不授予删除权。

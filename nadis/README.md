@@ -32,7 +32,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.ReadFanoutCancelReconciliationRoot`只读复验原普通根持久完成、事件、索引退出及有界交接历史，允许后继继续运行，不重放交接或标记桶对账，详见[普通根复验](job/README.md#取消对账前的普通根复验)。
 
-`RuntimeProfile.MarkFanoutAbsentCreationCancelReconciled`在普通根当前完成和整桶缺席终态内发布完整对账标记并沿原保留期移动watch，严格采用保留首次历史；GC仍须独立接线，详见[整桶缺席取消持久对账](job/README.md#整桶缺席取消持久对账)。
+`RuntimeProfile.MarkFanoutAbsentCreationCancelReconciled`在普通根当前完成和整桶缺席终态内发布完整对账标记并沿原保留期移动watch，严格采用保留首次历史；回收通过独立入口执行，详见[整桶缺席取消持久对账](job/README.md#整桶缺席取消持久对账)。
 
 `RuntimeProfile.MarkFanoutCreatingCancelReconciled`沿原Add计划的物理取消及独立缺席账发布完整对账标记，保留全部批次和原最终历史；部分不补、采用不清旧Unknown，详见[原Add计划创建取消持久对账](job/README.md#原add计划创建取消持久对账)。
 
@@ -41,6 +41,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 `RuntimeProfile.NewFanoutCancelCleanupRequest`从三类真实完整对账确认冻结清理坐标、原保留历史和分批策略，构造不执行GC或清除旧Unknown，详见[取消完成清理请求](job/README.md#取消完成清理请求)。
 
 `RuntimeProfile.ReadFanoutCancelCleanup`沿原私有链只读核对当前完整标记与冻结确认，保留原到期及当前时刻；到期观察不授予删除权，详见[取消完成清理材料的当前观察](job/README.md#取消完成清理材料的当前观察)。
+
+`RuntimeProfile.CleanupFanoutAbsentCreationCancel`仅在真实整桶缺席取消已完整对账且原保留期到达后释放载荷，先CLEANING保护、最后CLEANED确认，保留阻止旧写的控制根；不触碰共享inbox或清旧未知，详见[整桶缺席取消的载荷回收](job/README.md#整桶缺席取消的载荷回收)。
 
 `RuntimeProfile.ReapMarkedJob`从持久标记推进原分片的删除存量与串行交接余量，保持活租约及原业务终态，并交付仍需跨槽处理的Fanout坐标，详见[分片收敛](job/README.md#分片收敛标记)。
 

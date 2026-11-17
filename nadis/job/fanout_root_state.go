@@ -11,6 +11,8 @@ const (
 	FanoutRootPartialFailed
 	FanoutRootFailed
 	FanoutRootCancelled
+	FanoutRootCleaning
+	FanoutRootCleaned
 )
 
 var fanoutRootStateNames = [...]string{
@@ -22,6 +24,8 @@ var fanoutRootStateNames = [...]string{
 	"PARTIAL_FAILED",
 	"FAILED",
 	"CANCELLED",
+	"CLEANING",
+	"CLEANED",
 }
 
 // ParseFanoutRootState 业务作用：解释Fanout根持久状态，未知状态不能开放监视动作或被误当作终态。

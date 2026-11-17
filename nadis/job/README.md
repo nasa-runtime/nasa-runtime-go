@@ -1,7 +1,8 @@
 # RedisJob来源、定义、执行器与能力快照
 
 导入`nasa/nadis/job`，冻结显式Redis来源、确认共同持久布局、只读核对所需命令元数据、核对任务声明并派生稳定身份与共享索引键。
-线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
+普通协议线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
+载荷回收阶段CLEANING和CLEANED属于当前Go增强合同；当前不支持与现有Rust/Java Fanout协调器在同来源并行推进回收，共同线名和控制投影不能替代混合运行资格。
 构造器准备内存协议值、不可变定义、严格载荷及来源绑定，Layout.Confirm显式执行原子布局确认。
 RuntimeProfile还提供有界Fanout能力快照选择，复验当前存活与合同后冻结成员、摘要和共同JSON字节。
 RuntimeProfile.NewRunStartRequest冻结普通Run领取数据，StartParallelRun与StartSerialRun分别提供并行及串行原子持久领取与完整回执。
@@ -1169,7 +1170,7 @@ CREATED、QUEUED、BLOCKED及RETRY_WAIT在没有活动owner或租约时直接进
 
 构造和Description均纯内存，不访问Redis或读取时钟，不重新取得证明窗口、不修改原保留期。原合法晚对账的ReconciledAt可以晚于ExpireAt，历史采用的RedisNow可以达到MaxPersistentInteger；请求保存这些纪元整数，不转换为本地计时期限。
 
-当前尚未提供持久清理入口。请求不删除数据、移动游标、开放回收或清除旧Unknown，也不证明旧Handler、I/O及defer已经退出。后续清理仍须当前完整标记、原到期、精确有界目标及游标、共享inbox归属和终态控制门禁；请求存在不替代这些当前条件，也不提供自动崩溃恢复闭环。
+请求不删除数据、移动游标、开放回收或清除旧Unknown，也不证明旧Handler、I/O及defer已经退出。实际清理仍须当前完整标记、原到期、精确有界目标及游标、共享inbox归属和终态控制门禁；请求存在不替代这些当前条件，也不提供自动崩溃恢复闭环。整桶缺席来源可显式调用独立回收入口，其它来源尚无持久清理入口。
 
 ## 取消完成清理材料的当前观察
 
@@ -1177,7 +1178,23 @@ CREATED、QUEUED、BLOCKED及RETRY_WAIT在没有活动owner或租约时直接进
 
 成功的`FanoutCancelCleanupProof.Description()`包含ADOPTED、原清理意图和当前完整Confirmation。除当前Code和RedisNow外，所有首次标记事实必须等于冻结确认，当前时刻还不能低于冻结时刻。`RetentionElapsed`仅比较当前桶时刻与原固定ExpireAt；它不证明精确清理目标、游标、共享inbox归属或终态控制门禁成立，也不授予删除权。
 
-确定拒绝返回`ErrFanoutCancelCleanupRejected`和仅Code的证据；完整标记缺席时为INCOMPLETE，不补齐或进入APPLY。畸形回执、确认变化、时刻回退及读取异常返回`ErrFanoutCancelCleanupRead`，上下文、Source容量和运行合同错误保留各自固定错误。只读失败不产生持久Unknown，成功观察不清除旧Unknown。证据按值复制，默认格式化、JSON和结构日志不展开控制材料；当前不提供持久清理或自动恢复闭环。
+确定拒绝返回`ErrFanoutCancelCleanupRejected`和仅Code的证据；完整标记缺席时为INCOMPLETE，不补齐或进入APPLY。畸形回执、确认变化、时刻回退及读取异常返回`ErrFanoutCancelCleanupRead`，上下文、Source容量和运行合同错误保留各自固定错误。只读失败不产生持久Unknown，成功观察不清除旧Unknown。证据按值复制，默认格式化、JSON和结构日志不展开控制材料；该入口不执行清理或提供自动恢复，回收后的控制根属于独立阶段，不再通过本入口采用旧标记。
+
+## 整桶缺席取消的载荷回收
+
+`profile.CleanupFanoutAbsentCreationCancel(ctx, request)`仅接受真实整桶缺席取消链的`FanoutCancelCleanupRequest`。全物理取消或原Add计划取消来源拒绝，不把当前记录缺席推断为从未发布。ctx须存活且剩余期限最多30秒，Source额度覆盖全部规划、已有运行合同读取、实际桶命令、整体解释、defer与最终日志。
+
+同来源的Fanout写入者必须共同遵守对应状态、完整意图和fencing门禁。当前不支持与现有Rust/Java Fanout协调器在同来源并行推进回收：旧聚合、watch和能力游标等入口未共同实施回收态门禁，可能改写已回收控制材料。旧Begin、Add、Commit、标记和清理入口的局部状态拒绝不能替代整套协调器的混合准入；基础布局与运行参数相同也不能解除这一边界。
+
+首写前，同次桶Lua严格PEEK原完整终态、首次标记与冻结确认、原完成事件与GC、全部最多1024个成员及其执行索引缺席；当前时刻不得低于冻结观察，且必须达到固定原ExpireAt。未到期返回NOT_DUE和原到期/当前时刻，固定材料拒绝返回REFUSED和RefusalCode，两种结果均不写入。不读取新的普通根证明，也不延长保留期。
+
+回收先将根置为CLEANING并保存原清理意图、实际开始时刻、原attemptToken及运行合同摘要，使旧创建、标记和清理入口先失去准入；随后释放snapshotPayload、snapshotId及不再需要的最终化材料，只移除本批watch与GC，最后同时发布完整结束标记和CLEANED。成员自始至终独立缺席，本入口不删除Shard、共享inbox、消费组或消息。普通根、完成流及其它批次索引保持不变。
+
+CLEANED保留原身份与目标合同的固定控制投影、原到期和完整对账事实、已覆盖全部缺席范围的cleanupCursor及原token。根不设置TTL、不删除，避免已经取得普通证明但延迟到达的旧Begin在空窗内重建CREATING。公开`ReadFanoutRoot`可读取CLEANING/CLEANED；它们不授予业务执行或旧阶段采用权。通用Begin仍拒绝这些状态，当前尚无同身份新代次的显式重入入口；不能通过手工删除控制根绕过该边界。
+
+完整CLEANED采用复验固定控制字段、原清理意图与合同、首次时刻和结束标记、当前全部物理及执行索引缺席、已退出的本批watch/GC及共享控制类型和寿命，保持首次CleanedAt与原ExpireAt。完成流沿原保留/裁剪策略存续，采用不要求原完成事件永久保留；首次回收已经严格复验原事件。部分CLEANING或残缺结束标记拒绝，不补齐或自动重发。
+
+`FanoutCancelCleanupResult.Description()`显式交付Code、RefusalCode、RequestIntentDigest、CleanedAt、ExpireAt、RedisNow和ShardTotal。命令已发送后的I/O、panic、Goexit或畸形整体回执返回`ErrFanoutCancelCleanupUnknown`，先保护Node再输出有限诊断；完整迟到回执仍按真实结果解释。成功、严格采用和元数据注销不清旧Unknown，也不证明旧Handler、I/O及defer已退出。当前不提供其它取消域回收、自动崩溃恢复或回收循环。
 
 ## 租约与创建等待的到期索引
 
@@ -1751,7 +1768,7 @@ rootJobName须按冻结布局映射到记录rootScheduleShard，schedulerQualifi
 
 创建中尚未初始化的expireAt、cleanupCursor、reconciledAt、cancelReason、capabilityCursor及cancelCursor保留零或空值。
 已终态根必须有正保留截止，非终态不能带有终态保留、清理进度或对账完成事实。
-根状态使用独立FanoutRootState，包含CREATING、COMMITTED、WAITING_CHILDREN、CANCELLING、SUCCEEDED、PARTIAL_FAILED、FAILED及CANCELLED；
+根状态使用独立FanoutRootState，包含CREATING、COMMITTED、WAITING_CHILDREN、CANCELLING、SUCCEEDED、PARTIAL_FAILED、FAILED、CANCELLED，以及载荷回收阶段CLEANING和CLEANED；
 它与普通Run或分片的State属于不同合同，不用数值序号互相转换或推断迁移顺序。
 取消原因是最多4096字节的业务文本，不猜测为封闭枚举；schema最多1024字节，投影总预算为MaxFanoutRootRecordBytes，即8KiB。
 各字段长度与总预算检查和正文读取处于同一原子观察，防止并发写者在预检后扩大返回正文。
@@ -2284,7 +2301,8 @@ WireCodec仅标识共享载荷编码，不在此注册类型、序列化正文�
 | 类型 | 解析入口 | 线名 |
 | --- | --- | --- |
 | State | ParseState | CREATED、QUEUED、BLOCKED、RUNNING、RETRY_WAIT、FANOUT_CREATING、WAITING_CHILDREN、AWAITING_CAPABILITY、AWAITING_RECEIPT、RECEIVED、SUCCEEDED、FAILED、DEAD、SKIPPED、CANCELLED |
-| FanoutRootState | ParseFanoutRootState | CREATING、COMMITTED、WAITING_CHILDREN、CANCELLING、SUCCEEDED、PARTIAL_FAILED、FAILED、CANCELLED |
+| FanoutRootState | ParseFanoutRootState | CREATING、COMMITTED、WAITING_CHILDREN、CANCELLING、SUCCEEDED、PARTIAL_FAILED、FAILED、CANCELLED、CLEANING、CLEANED |
+| FanoutCancelCleanupCode | ParseFanoutCancelCleanupCode | OK、ADOPTED、NOT_DUE、REFUSED |
 | DefinitionState | ParseDefinitionState | DISABLED、ENABLED、PAUSED、CONFLICT、DELETED |
 | ResultCode | ParseResultCode | SUCCESS、RETRY、FAIL_PERMANENT、CANCELLED、TIMEOUT |
 | RunDeferCode | ParseRunDeferCode | DEFERRED、STALE、JOB_DELETED、IDENTITY_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH、LIMIT |

@@ -234,7 +234,8 @@ func (s *layoutState) parseFanoutRootRecord(fanoutID string, raw any) (*FanoutRo
 			return nil, ErrFanoutRootRecord
 		}
 	}
-	terminal := state == FanoutRootSucceeded || state == FanoutRootPartialFailed || state == FanoutRootFailed || state == FanoutRootCancelled
+	// 回收阶段沿已完成业务的原到期与控制投影继续保护旧写，不能因释放载荷而重新解释为未完成批次。
+	terminal := state == FanoutRootSucceeded || state == FanoutRootPartialFailed || state == FanoutRootFailed || state == FanoutRootCancelled || state == FanoutRootCleaning || state == FanoutRootCleaned
 	if terminal && numbers[15] == 0 || !terminal && (numbers[15] > 0 || numbers[16] > 0 || numbers[17] > 0) {
 		return nil, ErrFanoutRootRecord
 	}

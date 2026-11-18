@@ -12,7 +12,7 @@ var (
 	ErrHandlerNotFound = errors.New("nadis/job: handler not found")
 )
 
-// Handler 业务作用：表达原普通执行上下文对应的同步业务调用合同，真实调用者保留回调及其子任务责任。
+// Handler 业务作用：表达已冻结执行上下文对应的同步业务调用合同，真实调用者保留回调及其子任务责任。
 // 参数说明：
 // - ctx：实际执行的协作取消与期限，取消不等同于业务代码已经退出。
 // - execution：已经核对合同、载荷及本地窗口的原上下文，副作用前仍须执行checkpoint和下游fencing。

@@ -43,6 +43,7 @@ RuntimeProfile.NewFanoutAcceptRequest将原通知与同私有来源的待接收�
 RuntimeProfile.ReadFanoutDeliveryRootProof沿原接收请求有界读取已发布普通根合同，重新核对来源、配置及全部路由，读取不授予当前接收权。
 RuntimeProfile.VerifyFanoutAcceptRoot重新核对当前桶证明后只读复验普通根完整等待责任，不接收、转换或执行业务。
 RuntimeProfile.VerifyFanoutAcceptTarget只读检查当前唯一目标、完整Worker登记及有限存活截止，声明和验证均不代替本地Handler或业务permit。
+RuntimeProfile.NewFanoutHandlerCatalog整批冻结原Fanout声明与本地Handler函数，按精确Worker建立通知和接收请求路由，不自动接收或执行业务。
 RuntimeProfile.RequestFanoutCancel先持久将桶转入CANCELLING以关闭新执行权，再建立取消watch；保护确认不代表运行中分片已退出或普通根已完成。
 RuntimeProfile.ReadFanoutCancelBatch只读冻结当前取消游标范围的路由及租约元数据，保留原共同键参数，不读取业务正文，也不推进取消或声明物理完成。
 RuntimeProfile.NewFanoutCancelBatchRequest保留原完整观察并固定请求意图摘要，构造不重新选择目标或访问Redis；后续执行仍须当前权威门禁。
@@ -1626,6 +1627,18 @@ registry slot内一次观察复用完整候选选择：候选最多FanoutMaxMemb
 Source覆盖marker、完整选择、解释及终态日志真实退出，取消、超时、EOF、panic或Goexit不提前归还。固定原因事件有抑制与恢复，不输出目标、合同、候选正文或原始错误。默认JSON、格式化与结构日志不展开验证内容。
 
 本结果只是本次有时刻和截止的registry观察，不证明Handler已经安装，也不是跨槽事务或可复用接收许可。当前普通根、真实本地Handler与业务准入、原inbox和receipt以及最终桶裁决仍须在实际接收时同次刷新；本入口不接收、执行或清除旧Unknown。
+
+## Fanout本地Handler绑定
+
+`profile.NewFanoutHandlerCatalog(bindings)`使用现有`HandlerBinding`和`Handler`函数引用，整批接受1至MaxExecutorDeclarations项本profile原FANOUT_ONLY声明及非nil函数。声明须属于同私有Keyspace及完整RuntimeConfig，完整ExecutorIdentity相同；任务名与Worker分别唯一。当前FANOUT_ONLY定义会把Worker固定为任务名，输入中的另一WorkerName不会建立额外路由。普通`NewHandlerCatalog`仍只接受普通角色。
+
+构造冻结原声明状态和函数引用，不保留输入切片或可改写wrapper；不深拷贝闭包捕获的业务状态。`catalog.Resolve(workerName)`按精确Worker交付独立声明wrapper与原函数，不裁剪、改变大小写或回退。`catalog.Description()`交付按Worker排序的独立值和切片，默认JSON、格式化和结构日志不展开函数、节点或声明。
+
+`catalog.Registry()`交付同计划的共享登记owner。多次取得的wrapper共享撤回、在途、未决及已注销状态，取新wrapper不会重开实例。宿主仍须显式登记、心跳、撤回和注销；catalog不自动与其它同身份Registry合并，不能以分别构造的owner替代统一的登记责任。
+
+`catalog.ParseNotification(workerName, channel, envelope)`使用原绑定声明调用严格通知定位入口。`catalog.NewAcceptRequest(notification, observed)`先要求通知receiver为本表精确原声明，再按原接收请求合同验证真实ReadFanoutShard观察；`catalog.ResolveRequest(request)`找回该私有关联的原函数。相同公开描述、JSON或重新构造的不同声明都不能代替该关联。直接沿原声明wrapper产生的合法通知仍可绑定，无须伪造发送端私有链。
+
+上述操作纯内存，不占Source、读时钟、访问Redis、创建协程或调用Handler。绑定证明本地函数引用存在，不证明当前能力已登记、业务permit可用或执行权成立。当前Execution仍由真实普通attempt提供；本表不构造Fanout执行上下文，不能通过伪造普通Execution调用分片业务。持久接收、Fanout start、续租、完成和执行监督仍须独立接线，实际接收还须同次刷新当前Root、target、原inbox/receipt和最终桶裁决。
 
 ## Fanout定向通知定位
 

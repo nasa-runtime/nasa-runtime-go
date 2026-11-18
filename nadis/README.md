@@ -86,6 +86,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.MarkFanoutRootWaiting`复验当前桶提交证据及普通根控制状态，先保存证据和固定等待索引、最后开放WAITING_CHILDREN；采用同样检查当前删除取消，半发布不补齐，详见[普通根持久等待](job/README.md#fanout普通根持久等待)。等待确认不释放串行槽，也不授予投递权；已提交桶的取消仍需独立协调。
 
+`RuntimeProfile.NewFanoutDeliveryPlan`从真实普通根等待确认冻结首次分片目标、稳定执行身份和连续批次，保持原提交截止及通知模式；构造不访问Redis或推进投递，详见[首次分片投递计划](job/README.md#fanout首次分片投递计划)。
+
 `RuntimeProfile.RequestFanoutCancel`先持久发布CANCELLING、再建立取消watch，关闭新执行权不依赖当前Worker或分片正文；采用保留原原因、保护时刻和合法游标，详见[桶持久取消保护](job/README.md#fanout桶持久取消保护)。保护确认不代表在跑分片已退出，不完成普通根或释放串行槽。
 
 `RuntimeProfile.ReadFanoutCancelBatch`只读冻结当前游标范围的target、assignment与租约元数据，保留共同键参数，详见[取消批次元数据](job/README.md#fanout取消批次元数据)。不读取业务正文或创建marker；物理缺席与声明计数均不代表业务已排干，后续取消仍须当前权威门禁。

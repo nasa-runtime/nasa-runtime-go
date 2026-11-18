@@ -42,6 +42,7 @@ RuntimeProfile.ParseFanoutNotification把匹配本地Fanout声明与定向频道
 RuntimeProfile.NewFanoutAcceptRequest将原通知与同私有来源的待接收分片观察绑定为原请求，只保留有界元数据和参数摘要。
 RuntimeProfile.ReadFanoutDeliveryRootProof沿原接收请求有界读取已发布普通根合同，重新核对来源、配置及全部路由，读取不授予当前接收权。
 RuntimeProfile.VerifyFanoutAcceptRoot重新核对当前桶证明后只读复验普通根完整等待责任，不接收、转换或执行业务。
+RuntimeProfile.VerifyFanoutAcceptTarget只读检查当前唯一目标、完整Worker登记及有限存活截止，声明和验证均不代替本地Handler或业务permit。
 RuntimeProfile.RequestFanoutCancel先持久将桶转入CANCELLING以关闭新执行权，再建立取消watch；保护确认不代表运行中分片已退出或普通根已完成。
 RuntimeProfile.ReadFanoutCancelBatch只读冻结当前取消游标范围的路由及租约元数据，保留原共同键参数，不读取业务正文，也不推进取消或声明物理完成。
 RuntimeProfile.NewFanoutCancelBatchRequest保留原完整观察并固定请求意图摘要，构造不重新选择目标或访问Redis；后续执行仍须当前权威门禁。
@@ -1586,7 +1587,7 @@ ADOPTED只接受当前恰好完成本批、规范完整原账、每条原ID的�
 
 后续批次和严格只读采用必须逐字节匹配同一原证明与摘要。首批遇预存任一证明字段会拒绝；已有投递缺少、变更或超量证明时也会拒绝，不自动补写、替换或继续发布。证明保留原token、来源与合同、串行责任和固定等待截止，不按下一批或重复调用重新计时；当前普通根仍在每次投递前独立只读复验。
 
-这些材料记录原投递合同，摘要提供字节一致性见证，不是签名或接收权。目标端可显式[读取原投递证明](#目标端读取投递普通根证明)，当前普通根可通过[接收前复验](#目标接收前的当前普通根复验)显式检查；目标登记、持久接收或执行仍须另行实现。通知、历史证明或自洽JSON均不能代替当前普通根与桶、目标登记和原消息回执的完整校验；同源协调仍须保持现有明确边界。
+这些材料记录原投递合同，摘要提供字节一致性见证，不是签名或接收权。目标端可显式[读取原投递证明](#目标端读取投递普通根证明)，当前普通根可通过[接收前复验](#目标接收前的当前普通根复验)显式检查；目标登记可通过[当前登记复验](#目标接收前的当前登记复验)检查，持久接收或执行仍须另行实现。通知、历史证明或自洽JSON均不能代替当前普通根与桶、目标登记和原消息回执的完整校验；同源协调仍须保持现有明确边界。
 
 ## 目标端读取投递普通根证明
 
@@ -1610,7 +1611,21 @@ Source从marker读取覆盖真实I/O、JSON与摘要和路由验证、defer与�
 
 Source覆盖两marker、当前桶读取、普通根脚本、完整解析、defer与终态日志实际退出；取消、超时、EOF、panic或Goexit不提前归还额度。纯只读错误不产生写入Unknown，也不清除旧Unknown，有限事件有抑制和恢复，恢复不等于接收许可。
 
-本结果记录本次观察，不构成跨槽事务或可无限复用的执行权。目标ACTIVE登记、Startup与Heartbeat、原inbox消息和receipt、最终桶裁决及持久接收仍须另行实现；实际接收必须在同次动作刷新全部当前权威，不能只传入此前的成功观察便执行业务。
+本结果记录本次观察，不构成跨槽事务或可无限复用的执行权。目标ACTIVE、Startup与Heartbeat可显式[复验当前登记](#目标接收前的当前登记复验)，原inbox消息和receipt、最终桶裁决及持久接收仍须另行实现；实际接收必须在同次动作刷新全部当前权威，不能只传入此前的成功观察便执行业务。
+
+## 目标接收前的当前登记复验
+
+`profile.VerifyFanoutAcceptTarget(ctx, request)`只接受同私有Keyspace及完整运行配置的真实`FanoutAcceptRequest`，返回不透明`FanoutAcceptTargetVerification`。原调用须存活且剩余期限最多30秒。入口只读核对既有布局和runtime marker，不以确认或读取名义创建marker、刷新心跳或补合同。
+
+registry slot内一次观察复用完整候选选择：候选最多FanoutMaxMembers且不超过1024，多取一项证明没有截断；同一NodeIdentity必须仍由最高HeartbeatRevision的唯一Startup代表。最高修订并列会拒绝，明确旧ExecutorID仍ACTIVE也不能绕过新的当前Startup。当前修订可以高于原分配快照，但不能低于它。该选择按完整候选预算工作，超量时不会只检查前缀或仅查旧ID。
+
+明确目标还须保持完整四身份、ACTIVE及fanoutReady、有效心跳和主记录/live/cap三个存活截止、reverse capability、成员元数据、完整Worker合同与canonicalDigest和binding。主记录与索引、合同和binding的类型、字段预算与足够寿命须成立。runtime和implementation只作为观察，不作Worker兼容权限；主capabilityDigest可能是多Worker整体摘要，不与单个声明摘要盲比。
+
+同次观察固定一份规范TIME供候选及目标共用，兼容Redis实现的文本或数值原生组件，拒绝非法类型、小数、越界及不规范文本。`verification.Description()`交付Member、RedisNow、ValidUntil、HeartbeatAt、Capacity、Inflight、CapabilityDigest、RequestIntentDigest、ExpectedHeartbeatRevision与六键数组的独立值；键依次为live、members、metadata、contract、executor、binding。ValidUntil取三个存活截止的最早值，所有时刻与修订保持共同精确整数域。Capacity与Inflight是观测，满容量不会被本入口当作缺席，也不能据此取得本地业务permit。
+
+Source覆盖marker、完整选择、解释及终态日志真实退出，取消、超时、EOF、panic或Goexit不提前归还。固定原因事件有抑制与恢复，不输出目标、合同、候选正文或原始错误。默认JSON、格式化与结构日志不展开验证内容。
+
+本结果只是本次有时刻和截止的registry观察，不证明Handler已经安装，也不是跨槽事务或可复用接收许可。当前普通根、真实本地Handler与业务准入、原inbox和receipt以及最终桶裁决仍须在实际接收时同次刷新；本入口不接收、执行或清除旧Unknown。
 
 ## Fanout定向通知定位
 

@@ -1204,7 +1204,17 @@ Keys按原七控制坐标及全成员规范shard/inbox对排列，缺席成员�
 
 `FanoutPhysicalCancelCleanupBatchResult.Description()`交付Code、RefusalCode、父计划与本批意图、Index/Start/Count/NextCursor/ShardTotal、StartedAt/BatchCompletedAt/ExpireAt/RedisNow及Completed。确定材料拒绝返回`ErrFanoutCancelCleanupRejected`，发送前读取异常为`ErrFanoutCancelCleanupRead`；命令已发后的I/O、panic、Goexit或畸形整体回包为`ErrFanoutPhysicalCancelCleanupUnknown`，Node先保护再输出有限日志。部分删除或部分检查点拒绝且不补齐；缺少真实已知前批时不能继续中间进度，完整已应用的最后一批可以严格只读采用。采用、成功和注销均不清旧Unknown，不提供自动重发或崩溃恢复。
 
-ctx须存活且剩余期限最多30秒，同一Source额度覆盖全量规划、已有运行合同读取、真实桶动作、整体解释、defer及日志。每批的全量控制复验仍与原成员总数有关，调用方须按后端、成员数和业务预算配置客户端I/O期限；调用超时不证明服务端没有发生删除或Source已经退出。当前增强合同不支持现有Rust/Java协调器同source并行，现有显式重入仍仅支持独立整桶缺席来源。
+ctx须存活且剩余期限最多30秒，同一Source额度覆盖全量规划、已有运行合同读取、真实桶动作、整体解释、defer及日志。每批的全量控制复验仍与原成员总数有关，调用方须按后端、成员数和业务预算配置客户端I/O期限；调用超时不证明服务端没有发生删除或Source已经退出。当前增强合同不支持现有Rust/Java协调器同source并行，现有持久显式重入仍仅支持独立整桶缺席来源。
+
+## 全物理回收后的显式重入材料
+
+`profile.NewFanoutPhysicalCancelReentryRequest(beginning, completed)`将真实全物理回收的完整末批确认与同身份更高token的新准备冻结为独立`FanoutPhysicalCancelReentryRequest`。只接受同私有Keyspace及完整RuntimeConfig下的最终OK或ADOPTED，Completed必须为true，末批范围和NextCursor完整覆盖全部原成员。原WAITING_CHILDREN与FANOUT_CREATING责任分别保留，部分、拒绝、未知、公开描述、JSON和其它取消来源不能替代真实确认。
+
+材料绑定原完整计划、已知最终根内容摘要及全部字段长度、原首次开始和最终完成时刻、固定ExpireAt、RedisNow下界和完整新Begin合同。新RunID、FanoutID、RootAttempt、JobName、调度分片、桶与创建二键须一致，真实新attemptToken严格大于旧token且保持共同精确整数域。新Worker、Schema、快照、成员数和失败策略可独立选择，不把旧目标合同当作新代限制。
+
+构造和Description纯内存，不读时钟、访问Redis或占Source，完整材料最多32MiB。新准备保持原截止，历史最大纪元不转为本地duration；公开描述的标量和嵌套数组均为独立副本，默认JSON、格式化与结构日志不展开私有材料。PreviousCleanupIntentDigest表示原完整分批清理计划意图，PreviousConfirmation保留完整末批确认；Keys只描述创建坐标，不是完整传输包或当前替换授权。
+
+当前该材料没有持久执行入口，不替换规范根、开放创建、重设窗口或清除旧Unknown，也不证明Handler、I/O或defer已经退出。现有`BeginFanoutAfterCleanup`仍仅接受独立整桶缺席请求。实际替换必须另行重新取得当前普通根证明、复验完整旧栅栏与全部成员缺席、原deadline和单调窗口，并保持规范根无DEL空窗；现有Rust/Java协调器同source并行仍不受支持。
 
 ## 原Add计划创建取消的分批载荷回收
 
@@ -1263,7 +1273,7 @@ CLEANED保留原身份与目标合同的固定控制投影、原到期和完整�
 
 执行只使用同FanoutID的一个固定同槽暂存键（规范根键加`:reentry`）。当前旧根仍完整CLEANED时，先在暂存键保存完整正常Begin合同，再用`RENAME`原子替换规范根，最后发布watch。需要后端支持并允许Lua执行`RENAME`以及正常创建与读取命令；基础命令能力探测不能替代此增强入口的命令与ACL配置。暂存不进入业务路由、不设置TTL；已有暂存一律拒绝，不覆盖、删除或自动恢复。RENAME前异常保留完整旧控制根和可能的暂存，RENAME后watch发布前异常保留完整新CREATING根；没有DEL空窗或只剩部分控制字段的规范根。
 
-完整成功返回真实`FanoutBeginResult`，可继续原`NewFanoutAddShardsRequest`、`AddFanoutShards`与`CommitFanout`。重复调用仅在当前新根与原新Begin合同、进度、截止及watch完全一致且无旧回收残留时只读ADOPTED；新根缺watch或暂存未退出都拒绝，不借采用补写。旧GC、旧创建意图和其它新意图不能覆盖当前代次。当前只提供整桶缺席来源的显式重入，不扩展其它取消来源或共享inbox清理。
+完整成功返回真实`FanoutBeginResult`，可继续原`NewFanoutAddShardsRequest`、`AddFanoutShards`与`CommitFanout`。重复调用仅在当前新根与原新Begin合同、进度、截止及watch完全一致且无旧回收残留时只读ADOPTED；新根缺watch或暂存未退出都拒绝，不借采用补写。旧GC、旧创建意图和其它新意图不能覆盖当前代次。当前持久显式重入只接受整桶缺席来源；全物理来源的独立请求仅冻结材料，共享inbox清理不在该入口范围。
 
 桶动作发出后EOF、异常或无法解释的回包整体为`ErrFanoutBeginUnknown`，Node先进入保护并保留未决责任，Source持有至真实I/O、解析、defer及日志退出。当前证明失败不发送桶动作。已知迟到完整回包保留真实结局；后续完整采用不清除旧Unknown。没有自动补写、自动重发、暂存恢复循环或完整崩溃恢复能力。所有同来源写入者仍须遵守增强合同，现有Rust/Java协调器同source并行仍不支持。
 

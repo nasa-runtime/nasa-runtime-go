@@ -36,10 +36,7 @@ type fanoutPhysicalCleanupBatchConfirmation struct {
 	rootFields []fanoutPhysicalCleanupRootField
 }
 
-type fanoutPhysicalCleanupRootField struct {
-	name   string
-	length int64
-}
+type fanoutPhysicalCleanupRootField = fanoutCleanupRootField
 
 // Description 业务作用：显式交付本批已知进度与原保留历史，不把公开游标或终态描述转换为下一批删除权。
 // 参数说明: 无。
@@ -61,42 +58,9 @@ func parsePhysicalCleanupRootFields(raw any, plan *fanoutPhysicalCancelCleanupPl
 	if err != nil {
 		return nil, ErrFanoutPhysicalCancelCleanupUnknown
 	}
-	allowed := make(map[string]bool, len(candidates))
-	for _, name := range candidates {
-		allowed[name] = true
-	}
-	rows, ok := raw.([]any)
-	if !ok || len(rows) == 0 || len(rows) > 1280 {
+	fields, valid := parseFanoutCleanupRootFields(raw, candidates, 1280)
+	if !valid {
 		return nil, ErrFanoutPhysicalCancelCleanupUnknown
-	}
-	fields := make([]fanoutPhysicalCleanupRootField, 0, len(rows))
-	previous := ""
-	var used int64
-	for _, raw := range rows {
-		pair, ok := raw.([]any)
-		if !ok || len(pair) != 2 {
-			return nil, ErrFanoutPhysicalCancelCleanupUnknown
-		}
-		name, nameOK := pair[0].(string)
-		text, textOK := pair[1].(string)
-		if !nameOK || !textOK || len(text) == 0 || len(text) > 16 || len(name) == 0 || len(name) > 128 || name <= previous || !allowed[name] {
-			return nil, ErrFanoutPhysicalCancelCleanupUnknown
-		}
-		for _, c := range []byte(name) {
-			if c != ':' && c != '_' && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
-				return nil, ErrFanoutPhysicalCancelCleanupUnknown
-			}
-		}
-		length, err := runRecordInteger(text)
-		if err != nil || length > int64(MaxFanoutCancelFinalizationBytes)-used {
-			return nil, ErrFanoutPhysicalCancelCleanupUnknown
-		}
-		used += length
-		fields = append(fields, fanoutPhysicalCleanupRootField{
-			name:   name,
-			length: length,
-		})
-		previous = name
 	}
 	return fields, nil
 }

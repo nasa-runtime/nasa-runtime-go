@@ -52,6 +52,7 @@
 // FanoutPhysicalCancelCleanupPlan仅从真实全物理清理请求冻结完整终态与原批量，Batch派生连续成员及原shard/inbox坐标；全纯内存、独立副本、不占Source，不授予当前游标、消息或整stream删除权。
 // FanoutCreatingCancelCleanupPlan保留原Add计划、全部取消账及物理与独立缺席分类，按原目标派生连续shard/inbox范围；计划与描述纯内存，不占Source、不执行删除或清旧未知。
 // CleanupFanoutPhysicalCancelBatch以同计划真实已知前批推进原连续范围，先CLEANING保护、仅删本批规范shard、最后确认cursor；全部完成后保留44字段CLEANED根，共享inbox及所有group和PEL不变，部分不补且未知先保护。
+// CleanupFanoutCreatingCancelBatch沿真实已知前批及逐成员原动作归属回收原创建取消范围，物理与独立缺席分别保留；先CLEANING后有界删除，最后49字段CLEANED根保留原账，共享消息和全部group/PEL不变，未知先保护且不补部分。
 // ReadFanoutCancelCleanup沿原来源只读复验当前完整标记与冻结确认，到期观察不授予删除权；读取失败不产生持久Unknown，观察不清旧未知或提供自动恢复闭环。
 // CleanupFanoutAbsentCreationCancel只在真实整桶缺席对账完整且原到期已到时释放载荷，先CLEANING保护、最后CLEANED确认；保留原控制根防止旧写重建，不触碰共享inbox、自动重入或清旧未知。
 // FanoutReentryRequest将同身份真实已知回收和更高token的新准备共同冻结，新目标合同可独立选择；纯构造不访问Redis、重新计时、开放创建或清旧未知。

@@ -28,7 +28,7 @@ SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移�
 
 全物理取消通过 `FanoutPhysicalCancelCleanupPlan` 冻结原完整终态与批量，`CleanupFanoutPhysicalCancelBatch` 沿真实已知前批连续回收规范 shard，最后释放旧根载荷并保留控制栅栏。共享 inbox、消息和全部消费组 PEL 保持原样；部分进度不自动补齐，未知责任先保护且不自动清账。
 
-原 Add 计划创建取消可通过 `FanoutCreatingCancelCleanupPlan` 冻结物理与独立缺席账，按原目标派生连续清理范围；构造与描述纯内存，实际创建取消回收仍须独立执行门禁。
+原 Add 计划创建取消通过 `FanoutCreatingCancelCleanupPlan` 冻结物理与独立缺席账，`CleanupFanoutCreatingCancelBatch` 沿真实已知前批和原动作归属连续回收，最终保留 49 字段控制栅栏。共享消息和全部消费组 PEL 保持原样，部分状态不补齐，成功与采用不自动清除旧未知。
 
 ## 核心价值与运行架构
 

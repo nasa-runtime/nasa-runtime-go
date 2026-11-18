@@ -92,6 +92,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.ParseFanoutNotification`按本私有Fanout声明与完整定向频道冻结四字段定位，保持稳定执行身份和完整uint64消息ID；构造不访问Redis或确认接收，详见[定向通知定位](job/README.md#fanout定向通知定位)。
 
+`RuntimeProfile.NewFanoutAcceptRequest`将原通知与同私有来源的待接收观察冻结为五键十二参数及有界元数据，保留原参数摘要而不持有正文；详见[接收原请求](job/README.md#fanout接收原请求)。当前尚不执行持久接收。
+
 `RuntimeProfile.RequestFanoutCancel`先持久发布CANCELLING、再建立取消watch，关闭新执行权不依赖当前Worker或分片正文；采用保留原原因、保护时刻和合法游标，详见[桶持久取消保护](job/README.md#fanout桶持久取消保护)。保护确认不代表在跑分片已退出，不完成普通根或释放串行槽。
 
 `RuntimeProfile.ReadFanoutCancelBatch`只读冻结当前游标范围的target、assignment与租约元数据，保留共同键参数，详见[取消批次元数据](job/README.md#fanout取消批次元数据)。不读取业务正文或创建marker；物理缺席与声明计数均不代表业务已排干，后续取消仍须当前权威门禁。

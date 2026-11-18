@@ -63,6 +63,7 @@ type FanoutShardRecordDescription struct {
 }
 
 type FanoutShardRecord struct {
+	keyspace    *keyspaceState
 	description *FanoutShardRecordDescription
 }
 
@@ -71,7 +72,7 @@ type FanoutShardRecord struct {
 // - ctx：存活且剩余期限最多30秒的原调用，来源额度覆盖真实读取、参数验证和终态日志。
 // - fanoutID：原32字符小写hex批次身份，按冻结桶数自动定位。
 // - seq：0至2147483646的明确稳定序号，实际记录还须满足seq等于shardIndex且小于shardTotal。
-// 返回：完整不可变观察，干净缺席为nil、nil；来源、协议、字段或预算不成立整体拒绝。不建立marker、不确认inbox、不解码业务JSON，也不授予读取到的owner、token或assignment对应的执行权。
+// 返回：保留原私有Keyspace的完整不可变观察，干净缺席为nil、nil；来源、协议、字段或预算不成立整体拒绝。公开投影不能转成另一来源的接收材料；不建立marker、确认inbox或解码业务JSON，也不授予读取到的owner、token或assignment对应的执行权。
 func (l *Layout) ReadFanoutShard(ctx context.Context, fanoutID string, seq int64) (record *FanoutShardRecord, err error) {
 	if l == nil || l.state == nil {
 		return nil, ErrLayout
@@ -282,6 +283,7 @@ func (s *layoutState) parseFanoutShardRecord(fanoutID string, seq int64, executi
 		return nil, ErrFanoutShardRecord
 	}
 	return &FanoutShardRecord{
+		keyspace: s.keyspace,
 		description: &FanoutShardRecordDescription{
 			Qualifier:               s.source.qualifier,
 			Namespace:               s.keyspace.config.Namespace,

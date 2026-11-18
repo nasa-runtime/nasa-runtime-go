@@ -1,0 +1,367 @@
+-- 业务作用：复验原提交、完整参数与已知前批，先建立持久消息和回执，再发布连续投递账及通知。
+-- KEYS保留root/receipts及本批shard/inbox/notify，随后为watch/completion和全部原序shard/inbox/notify。
+-- ARGV保留共同四头和每片四参数，最后追加最多32MiB的冻结原计划与普通根当前证明。
+-- 返回完整OK/ADOPTED、当前及原投递时刻、原receipt期限、连续cursor、消息ID和本批账，或单项固定拒绝。
+local maximum = 9007199254740991
+local count = tonumber(ARGV[1])
+if not count or count < 1 or count > 1024 or count ~= math.floor(count)
+        or #ARGV ~= 5 + count * 4 or string.len(ARGV[#ARGV]) > 33554432 then
+    return {'LIMIT'}
+end
+local p = cjson.decode(ARGV[#ARGV])
+local total, start, index = p.Total, p.Start, p.Index
+if not total or total < 1 or total > 1024 or total ~= math.floor(total)
+        or not start or start < 0 or start ~= math.floor(start)
+        or not index or index < 0 or index ~= math.floor(index)
+        or p.Count ~= count or start ~= index * p.AddBatchSize
+        or count ~= math.min(p.AddBatchSize, total - start)
+        or #p.Members ~= total or #p.ShardRunIDs ~= total or #p.Previous ~= index
+        or #KEYS ~= 4 + count * 3 + total * 3
+        or #p.AddMarkers ~= math.floor((total - 1) / p.AddBatchSize) + 1
+        or (ARGV[3] ~= 'PUBLISH' and ARGV[3] ~= 'SPUBLISH') or ARGV[4] ~= '1' then
+    return {'LIMIT'}
+end
+local root, receipts = KEYS[1], KEYS[2]
+local control = 3 + count * 3
+local watch, completion = KEYS[control], KEYS[control + 1]
+local first = control + 2
+local failure
+
+-- field 业务作用：按原期望字节预算读取控制字段，异常大字段不能扩大投递证明的分配或读取责任。
+-- 参数说明：
+-- - key：已经确认类型的原HASH。
+-- - name：本阶段允许读取的固定字段名。
+-- - limit：原字段的最大合法字节数。
+-- 返回：原文本或缺席nil；超量记录LIMIT并阻止写入。
+local function field(key, name, limit)
+    if redis.call('HSTRLEN', key, name) > limit then
+        failure = 'LIMIT'
+        return nil
+    end
+    return redis.call('HGET', key, name) or nil
+end
+
+-- number 业务作用：仅让规范共同非负整数进入时间和连续游标计算，缺失不被补为有效零值。
+-- 参数说明：
+-- - key：已确认类型的原HASH。
+-- - name：本阶段必须存在的有界整数。
+-- 返回：精确整数；异常记录STORAGE_MISMATCH，不改变持久材料。
+local function number(key, name)
+    local text = field(key, name, 16)
+    local value = text and tonumber(text)
+    if not value or value > maximum or (text ~= '0' and not string.match(text, '^[1-9][0-9]*$')) then
+        failure = failure or 'STORAGE_MISMATCH'
+        return 0
+    end
+    return value
+end
+
+-- retained 业务作用：要求共享索引、消息与原分片覆盖固定业务等待和本次receipt责任，投递不能自动续期。
+-- 参数说明：
+-- - key：已经确认类型或允许缺席的新共享坐标。
+-- - remaining：本次必须覆盖的剩余毫秒。
+-- 返回：永久、足够寿命或允许新建时为true；已有短寿命拒绝。
+local function retained(key, remaining)
+    local ttl = redis.call('PTTL', key)
+    return ttl == -1 or ttl == -2 or ttl > remaining
+end
+
+-- streamId 业务作用：按完整uint64十进制域识别消息ID，不用Lua浮点截断合法Stream坐标。
+-- 参数说明：
+-- - id：原消息ID文本，不能为零ID。
+-- 返回：两部分均规范且未越界时为true，否则拒绝。
+local function streamId(id)
+    if type(id) ~= 'string' or id == '0-0' or string.len(id) > 41 then
+        return false
+    end
+    local left, right = string.match(id, '^([0-9]+)%-([0-9]+)$')
+    for _, part in ipairs({left or '', right or ''}) do
+        if part == '' or string.len(part) > 20
+                or (string.len(part) > 1 and string.sub(part, 1, 1) == '0')
+                or (string.len(part) == 20 and part > '18446744073709551615') then
+            return false
+        end
+    end
+    return true
+end
+
+-- 全部读取和发布坐标先核类型，后片损坏不能留在前片XADD之后才被发现。
+if redis.call('TYPE', root).ok ~= 'hash' or redis.call('TYPE', watch).ok ~= 'zset'
+        or redis.call('TYPE', completion).ok ~= 'stream' then
+    return {'STORAGE_MISMATCH'}
+end
+local receiptType = redis.call('TYPE', receipts).ok
+if receiptType ~= 'none' and receiptType ~= 'zset' then
+    return {'STORAGE_MISMATCH'}
+end
+for seq = 0, total - 1 do
+    local key, inbox = KEYS[first + seq * 3], KEYS[first + seq * 3 + 1]
+    if redis.call('TYPE', key).ok ~= 'hash' then
+        return {'INCOMPLETE'}
+    end
+    local kind = redis.call('TYPE', inbox).ok
+    if kind ~= 'none' and kind ~= 'stream' then
+        return {'STORAGE_MISMATCH'}
+    end
+end
+for offset = 0, count - 1 do
+    for coordinate = 0, 2 do
+        if KEYS[3 + offset * 3 + coordinate] ~= KEYS[first + (start + offset) * 3 + coordinate] then
+            return {'IDENTITY_MISMATCH'}
+        end
+    end
+end
+local stamp = redis.call('TIME')
+local seconds, micros = tonumber(stamp[1]), tonumber(stamp[2])
+if not seconds or not micros or seconds < 0 or seconds ~= math.floor(seconds)
+        or micros < 0 or micros >= 1000000 or micros ~= math.floor(micros) then
+    return {'CLOCK_MISMATCH'}
+end
+local now = seconds * 1000 + math.floor(micros / 1000)
+local waitDeadline, committed = tonumber(p.WaitDeadline), tonumber(p.CommittedAt)
+local proof, priorWait, timeout = tonumber(p.OrdinaryProofAt), tonumber(p.PriorWaitingAt), tonumber(p.ReceiptTimeout)
+local minimumBucketNow = tonumber(p.MinimumBucketNow)
+if now <= 0 or now > maximum or not proof or proof <= 0 or proof > maximum
+        or not priorWait or priorWait <= 0 or proof < priorWait
+        or not p.ProofBudgetMillis or p.ProofBudgetMillis <= 0 or p.ProofBudgetMillis > 30000
+        or not minimumBucketNow or minimumBucketNow <= 0 or now < minimumBucketNow
+        or now - proof > p.ProofBudgetMillis + p.DriftMillis
+        or now < proof - p.DriftMillis or not committed or committed <= 0 or now < committed
+        or not waitDeadline or waitDeadline <= committed or waitDeadline > maximum
+        or not timeout or timeout <= 0 or timeout > maximum or now > maximum - timeout then
+    return {'CLOCK_MISMATCH'}
+end
+-- 普通根的当前证明不能续期，桶自身还必须处于原固定等待内；精确加法不能产生越界receipt。
+if now >= waitDeadline then
+    return {'DEADLINE_EXPIRED'}
+end
+if field(root, 'state', 32) ~= 'COMMITTED' then
+    return {failure or 'STATE_MISMATCH'}
+end
+for name, expected in pairs(p.Root) do
+    if field(root, name, string.len(expected)) ~= expected then
+        return {failure or 'CONFLICT'}
+    end
+end
+local created = number(root, 'createdAt')
+if created <= 0 or created > committed or number(root, 'committedAt') ~= committed
+        or number(root, 'commitPreparedAt') ~= committed or number(root, 'createdShardCount') ~= total
+        or field(root, 'commitEventId', 41) ~= p.CompletionID
+        or number(root, 'nextWatchAt') ~= committed
+        or tonumber(redis.call('ZSCORE', watch, ARGV[2])) ~= committed or ARGV[2] ~= p.Root.fanoutId then
+    return {failure or 'STORAGE_MISMATCH'}
+end
+-- 当前入口只接未开始分片业务的首次投递阶段；终态计数或其它协调进度不能被当作初投采用。
+for _, name in ipairs({'successCount', 'failedCount', 'deadCount', 'skippedCount', 'cancelledCount'}) do
+    if number(root, name) ~= 0 then
+        return {failure or 'STATE_MISMATCH'}
+    end
+end
+for i, digest in ipairs(p.AddMarkers) do
+    if field(root, 'shardBatch:' .. tostring(i - 1), 64) ~= digest then
+        return {failure or 'PLAN_MISMATCH'}
+    end
+end
+local cursor = number(root, 'deliveryCursor')
+local markerName = 'deliveryBatch:' .. tostring(index)
+local marker = field(root, markerName, 131072)
+local adopted = marker ~= nil
+if cursor ~= start and cursor ~= start + count then
+    return {failure or 'INTENT_MISMATCH'}
+end
+if (adopted and cursor ~= start + count) or (not adopted and cursor ~= start)
+        or redis.call('HEXISTS', root, 'deliveryPendingIndex') ~= 0
+        or redis.call('HEXISTS', root, 'deliveryPendingDigest') ~= 0 then
+    return {'INCOMPLETE'}
+end
+local planIntent = field(root, 'deliveryPlanIntentDigest', 64)
+if (start == 0 and not adopted and planIntent ~= nil)
+        or ((start > 0 or adopted) and planIntent ~= p.PlanIntent) then
+    return {failure or 'INTENT_MISMATCH'}
+end
+local previousMessages = {}
+for i, known in ipairs(p.Previous) do
+    if known.Index ~= i - 1 or field(root, 'deliveryBatch:' .. tostring(i - 1), 131072) ~= known.Marker then
+        return {failure or 'INTENT_MISMATCH'}
+    end
+    local record = cjson.decode(known.Marker)
+    local finish = tonumber(record[4])
+    local begin = (i - 1) * p.AddBatchSize
+    if finish ~= begin + #record[5] or finish > start then
+        return {'INTENT_MISMATCH'}
+    end
+    for offset, id in ipairs(record[5]) do
+        previousMessages[begin + offset] = {id, record[3]}
+    end
+end
+local ids, deliveredAt, deadline = {}, now, now + timeout
+if adopted then
+    local decoded, record = pcall(cjson.decode, marker)
+    if not decoded or type(record) ~= 'table' or #record ~= 5
+            or type(record[1]) ~= 'string' or type(record[2]) ~= 'string'
+            or type(record[3]) ~= 'string' or type(record[4]) ~= 'string'
+            or type(record[5]) ~= 'table' then
+        return {'INTENT_MISMATCH'}
+    end
+    for _, text in ipairs({record[2], record[3], record[4]}) do
+        if string.len(text) > 16 or not string.match(text, '^[1-9][0-9]*$') then
+            return {'INTENT_MISMATCH'}
+        end
+    end
+    deliveredAt, deadline, ids = tonumber(record[2]), tonumber(record[3]), record[5]
+    if record[1] ~= p.BatchIntent or record[4] ~= tostring(cursor) or #ids ~= count
+            or not deliveredAt or deliveredAt < committed or deliveredAt < priorWait - p.DriftMillis
+            or deliveredAt > now or deliveredAt > maximum - timeout
+            or deadline ~= deliveredAt + timeout then
+        return {'INTENT_MISMATCH'}
+    end
+    -- 采用只确认本入口保存的规范完整账，等价JSON或非消息类型不能变成新的已知批次证明。
+    if cjson.encode(record) ~= marker then
+        return {'INTENT_MISMATCH'}
+    end
+    for offset, id in ipairs(ids) do
+        if not streamId(id) then
+            return {'INTENT_MISMATCH'}
+        end
+        previousMessages[start + offset] = {id, record[3]}
+    end
+end
+local expectedFields = 38 + #p.AddMarkers
+if start > 0 or adopted then
+    expectedFields = expectedFields + 1 + index + (adopted and 1 or 0)
+end
+-- 已知字段数与完整原合同共同封闭控制权限，额外取消、回收或未知阶段字段不能在投递时被忽略。
+if failure or redis.call('HLEN', root) ~= expectedFields then
+    return {failure or 'STORAGE_MISMATCH'}
+end
+local remaining = math.max(waitDeadline, deadline) - now
+for _, key in ipairs({root, watch, completion, receipts}) do
+    if not retained(key, remaining) then
+        return {'RETENTION_LIMIT'}
+    end
+end
+if not streamId(p.CompletionID) then
+    return {'STORAGE_MISMATCH'}
+end
+local entries = redis.call('XRANGE', completion, p.CompletionID, p.CompletionID, 'COUNT', 1)
+local event = {'event', 'FANOUT_COMMITTED', 'fanoutId', ARGV[2], 'rootRunId', p.Root.rootRunId,
+    'commitIntentDigest', p.Root.commitIntentDigest, 'shardPlanDigest', p.Root.shardPlanDigest}
+if #entries ~= 1 or entries[1][1] ~= p.CompletionID or #entries[1][2] ~= #event then
+    return {'STORAGE_MISMATCH'}
+end
+for i, value in ipairs(event) do
+    if entries[1][2][i] ~= value then
+        return {'STORAGE_MISMATCH'}
+    end
+end
+local memberFields = {'shardIndex', 'fanoutId', 'rootRunId', 'workerName', 'contractRevision',
+    'schemaId', 'wireCodec', 'shardTotal', 'seq', 'executionKey', 'targetNodeIdentity',
+    'targetStartupId', 'targetHeartbeatRevision', 'originExecutorId', 'parameterPayload'}
+for seq = 0, total - 1 do
+    local key, inbox = KEYS[first + seq * 3], KEYS[first + seq * 3 + 1]
+    local values = p.Members[seq + 1]
+    if #values ~= 15 or values[1] ~= tostring(seq) or values[9] ~= tostring(seq)
+            or values[2] ~= ARGV[2] or string.len(values[15]) > math.floor((p.SingleLimit + 2) / 3) * 4 then
+        return {'LIMIT'}
+    end
+    -- 原正文逐字节与原Add私有材料比较，保留摘要相同不能掩盖被替换的持久参数。
+    for i, name in ipairs(memberFields) do
+        if field(key, name, string.len(values[i])) ~= values[i] then
+            return {failure or 'CONFLICT'}
+        end
+    end
+    local expected = {
+        snapshotId = p.Root.snapshotId,
+        schedulerQualifier = p.Root.schedulerQualifier,
+        protocolVersion = p.Protocol,
+        shardPlanDigest = p.Root.shardPlanDigest,
+        shardBatchDigest = p.AddMarkers[math.floor(seq / p.AddBatchSize) + 1],
+        state = 'AWAITING_RECEIPT',
+        attempt = '0',
+        assignmentEpoch = '0',
+        assignmentCount = '1',
+        receiptRetryCount = '0',
+        readyWakeupCount = '0'
+    }
+    for name, value in pairs(expected) do
+        if field(key, name, string.len(value)) ~= value then
+            return {failure or 'CONFLICT'}
+        end
+    end
+    local published = previousMessages[seq + 1]
+    local score = redis.call('ZSCORE', receipts, ARGV[2] .. ':' .. tostring(seq))
+    if published then
+        if not streamId(published[1]) or field(key, 'inboxMessageId', 41) ~= published[1]
+                or field(key, 'receiptDeadlineAt', 16) ~= published[2]
+                or tonumber(score) ~= tonumber(published[2]) or redis.call('HLEN', key) ~= 28 then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+        local messages = redis.call('XRANGE', inbox, published[1], published[1], 'COUNT', 1)
+        local message = {'fanoutId', ARGV[2], 'seq', tostring(seq), 'assignmentEpoch', '0',
+            'shardRunId', p.ShardRunIDs[seq + 1], 'schedulerQualifier', p.Root.schedulerQualifier}
+        -- 每个原ID只读取一条消息，前缀与本批均须匹配原稳定执行身份，不能仅凭收据存在采用。
+        if #messages ~= 1 or messages[1][1] ~= published[1] or #messages[1][2] ~= 10 then
+            return {'STORAGE_MISMATCH'}
+        end
+        for i = 1, 10 do
+            if message[i] and messages[1][2][i] ~= message[i] then
+                return {'STORAGE_MISMATCH'}
+            end
+        end
+    elseif redis.call('HLEN', key) ~= 26 or redis.call('HEXISTS', key, 'inboxMessageId') ~= 0
+            or redis.call('HEXISTS', key, 'receiptDeadlineAt') ~= 0 or score then
+        return {'INCOMPLETE'}
+    end
+    if not retained(key, remaining) or not retained(inbox, remaining) then
+        return {'RETENTION_LIMIT'}
+    end
+    if seq >= start and seq < start + count then
+        local arg = 5 + (seq - start) * 4
+        if ARGV[arg] ~= tostring(seq) or ARGV[arg + 1] ~= '0'
+                or ARGV[arg + 3] ~= p.ReceiptTimeout or ARGV[arg + 2] ~= p.ShardRunIDs[seq + 1]
+                or not string.match(ARGV[arg + 2], '^[0-9a-f]+$')
+                or string.len(ARGV[arg + 2]) ~= 32 then
+            return {'IDENTITY_MISMATCH'}
+        end
+        if not adopted and redis.call('TYPE', inbox).ok == 'stream' then
+            local info = redis.call('XINFO', 'STREAM', inbox)
+            for i = 1, #info, 2 do
+                if info[i] == 'last-generated-id' and info[i + 1] == '18446744073709551615-18446744073709551615' then
+                    return {'STORAGE_MISMATCH'}
+                end
+            end
+        end
+    end
+end
+if failure then
+    return {failure}
+end
+local nowText = string.format('%.0f', now)
+if adopted then
+    return {'ADOPTED', nowText, string.format('%.0f', deliveredAt), string.format('%.0f', deadline),
+        tostring(cursor), ids, marker}
+end
+local deadlineText = string.format('%.0f', deadline)
+-- 先持久pending再建立消息，后部异常保留不可自动重放的责任，不把缺完整marker当作可以重试的新批。
+redis.call('HSET', root, 'deliveryPlanIntentDigest', p.PlanIntent,
+    'deliveryPendingIndex', tostring(index), 'deliveryPendingDigest', p.BatchIntent)
+for offset = 0, count - 1 do
+    local seq, key = start + offset, KEYS[3 + offset * 3]
+    local id = redis.call('XADD', KEYS[4 + offset * 3], '*', 'fanoutId', ARGV[2],
+        'seq', tostring(seq), 'assignmentEpoch', '0', 'shardRunId', ARGV[7 + offset * 4],
+        'schedulerQualifier', p.Root.schedulerQualifier)
+    ids[offset + 1] = id
+    redis.call('HSET', key, 'inboxMessageId', id, 'receiptDeadlineAt', deadlineText)
+    redis.call('ZADD', receipts, deadlineText, ARGV[2] .. ':' .. tostring(seq))
+end
+cursor = start + count
+marker = cjson.encode({p.BatchIntent, nowText, deadlineText, tostring(cursor), ids})
+-- 完整本批账和连续cursor同次发布，解除pending最后完成；半账或半解除状态均不能采用或补齐。
+redis.call('HSET', root, markerName, marker, 'deliveryCursor', tostring(cursor))
+redis.call('HDEL', root, 'deliveryPendingIndex', 'deliveryPendingDigest')
+-- 通知只跟在持久消息、receipt和完整本批证据之后；通知失败保留Unknown，不能自动重发消息。
+for offset, id in ipairs(ids) do
+    redis.call(ARGV[3], KEYS[5 + (offset - 1) * 3], ARGV[2] .. '|' .. tostring(start + offset - 1)
+        .. '|0|' .. id)
+end
+return {'OK', nowText, nowText, deadlineText, tostring(cursor), ids, marker}

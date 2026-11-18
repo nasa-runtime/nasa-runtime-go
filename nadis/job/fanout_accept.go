@@ -229,7 +229,7 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 	return result, err
 }
 
-// StopAccepting 业务作用：永久关闭本catalog的新持久接收，保留已受理I/O与未决责任。
+// StopAccepting 业务作用：永久关闭本catalog的新持久接收与分片领取，保留已授权I/O与两类独立未决责任。
 // 参数说明: 无。
 // 返回：本地关闭先于INFO诊断生效；不取消或假定在途命令已退出，不注销能力、清除旧Unknown或停止已经取得的业务执行权。
 func (c *FanoutHandlerCatalog) StopAccepting() error {

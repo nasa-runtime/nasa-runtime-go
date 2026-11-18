@@ -34,6 +34,7 @@ type fanoutDeliveryPacket struct {
 	PriorWaitingAt    string
 	ReceiptTimeout    string
 	StartDelay        string
+	LeaseMillis       string
 	Protocol          string
 	SingleLimit       int32
 	ParameterBytes    int64
@@ -166,6 +167,7 @@ func (s *runtimeProfileState) fanoutDeliveryPacket(batch *FanoutDeliveryBatchReq
 		PriorWaitingAt:    strconv.FormatInt(p.description.WaitingConfirmation.RedisNow, 10),
 		ReceiptTimeout:    strconv.FormatInt(p.description.Beginning.ReceiptTimeoutMillis, 10),
 		StartDelay:        strconv.FormatInt(s.description.Config.MinScanIntervalMillis, 10),
+		LeaseMillis:       strconv.FormatInt(s.description.Config.LeaseMillis, 10),
 		Protocol:          strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10),
 		SingleLimit:       s.description.Config.MaxParameterBytes,
 		ParameterBytes:    original.description.PayloadBytes,
@@ -238,7 +240,7 @@ func (s *runtimeProfileState) fanoutDeliveryPacket(batch *FanoutDeliveryBatchReq
 		return nil, nil, ErrFanoutDeliveryRequest
 	}
 	// 已接收前缀的ready必须与原receipt互斥且分数精确；显式传同桶键以保留Cluster键声明。
-	keys = append(keys, indices.Ready)
+	keys = append(keys, indices.Ready, indices.Leases)
 	args := make([]any, 0, len(batch.description.Arguments)+1)
 	for _, v := range batch.description.Arguments {
 		args = append(args, v)

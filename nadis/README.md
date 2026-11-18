@@ -3,6 +3,7 @@
 提供 Redis 批次命令、微批、锁、选主、Pub/Sub、Snowflake 编号与消息分区协调。导入 `nasa/nadis`，搜索和分区消费分别导入子包。
 
 `RuntimeProfile.NewFanoutStartRequest`和`FanoutHandlerCatalog.NewStartRequest`沿真实原接收请求冻结原九键二十三参数，`ResolveStartRequest`保持同catalog原函数路由。构造不确认当前分片状态、取得执行权或确认消息，见[Fanout领取原请求](job/README.md#fanout领取原请求)。
+`FanoutHandlerCatalog.Start`提供[首次分片持久领取](job/README.md#fanout首次持久领取)，完整当前门禁后发布fence和租约，只ACK自己的固定组并保留原消息。它返回持久事实；真实Handler调用与本地权威由宿主管理。
 
 ## 连接与配置
 

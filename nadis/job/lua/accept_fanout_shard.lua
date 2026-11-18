@@ -95,7 +95,7 @@ if now <= 0 or now > maximum or now % 1 ~= 0 or not rootNow or not targetNow or 
         or not p.Drift or p.Drift < 0 or p.Drift % 1 ~= 0
         or now < rootNow - p.Drift or now - rootNow > p.ProofBudget + p.Drift
         or now < targetNow - p.Drift or now - targetNow > p.ProofBudget + p.Drift
-        or now < committed or now > maximum - delay then
+        or now < committed or (p.SeenState == 'AWAITING_RECEIPT' and now > maximum - delay) then
     return {'CLOCK_MISMATCH'}
 end
 -- 历史观察不能续期；任一原权威截止到达后，即使分片仍AWAITING也不能建立新的接收承诺。
@@ -128,7 +128,37 @@ if not cursor or not seq or not total or total < 1 or total > 1024 or total % 1 
 end
 local batches = math.floor((total - 1) / batch) + 1
 local published = math.floor((cursor - 1) / batch) + 1
-if redis.call('HLEN', root) ~= 38 + batches + 3 + published then
+local baseFields = 38 + batches + 3 + published
+local rootFields = redis.call('HLEN', root)
+-- fence是独立分片的执行历史；先封总量再核规范坐标，其它控制字段仍不能借字段数混入根。
+if rootFields < baseFields or rootFields > baseFields + total then
+    return {'STORAGE_MISMATCH'}
+end
+-- 相同字段总数不能证明字段集合相同；逐一确认全部规范批次名，防止未知控制替换未选中批次。
+-- 这里只检查固定字段是否存在，不复制其它分片的批次正文或任意字段名。
+for index = 0, batches - 1 do
+    if redis.call('HEXISTS', root, 'shardBatch:' .. tostring(index)) ~= 1 then
+        return {'INCOMPLETE'}
+    end
+end
+for index = 0, published - 1 do
+    if redis.call('HEXISTS', root, 'deliveryBatch:' .. tostring(index)) ~= 1 then
+        return {'INCOMPLETE'}
+    end
+end
+local fences, fenceCount = {}, 0
+-- 按已发布序号读取固定fence名，损坏HASH的任意超长字段名不会进入枚举回复。
+for index = 0, cursor - 1 do
+    local name = 'fence:' .. tostring(index)
+    if redis.call('HEXISTS', root, name) ~= 0 then
+        if field(root, name, 1) ~= '1' then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+        fences[index] = true
+        fenceCount = fenceCount + 1
+    end
+end
+if rootFields ~= baseFields + fenceCount then
     return {'STORAGE_MISMATCH'}
 end
 for _, name in ipairs({'successCount', 'failedCount', 'deadCount', 'skippedCount', 'cancelledCount'}) do
@@ -210,22 +240,31 @@ end
 local member = ARGV[1] .. ':' .. ARGV[2]
 local receipt = redis.call('ZSCORE', receipts, member)
 local readyScore = redis.call('ZSCORE', ready, member)
-if redis.call('ZSCORE', KEYS[10], member) then
+local leaseScore = redis.call('ZSCORE', KEYS[10], member)
+if leaseScore and not (p.Starting == true and p.SeenState == 'RUNNING') then
     return {'STATE_MISMATCH'}
 end
-local at, visible = now, now + delay
+local at, visible = now, nil
 if p.SeenState == 'AWAITING_RECEIPT' then
-    if tonumber(receipt) ~= receiptDeadline or readyScore or redis.call('HLEN', shard) ~= 28 then
+    visible = now + delay
+    if fences[seq] or tonumber(receipt) ~= receiptDeadline or readyScore or redis.call('HLEN', shard) ~= 28 then
         return {'STORAGE_MISMATCH'}
     end
-elseif p.SeenState == 'RECEIVED' then
+elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNING' then
     at, visible = integer(p.ReceivedAt, false), integer(p.StartVisibleAt, false)
     -- 严格采用必须复验完整当前接收事实，不沿原弱状态早退跳过目标、消息、合同或索引。
     if not at or not visible or at < deliveredAt or at > now or at > maximum - delay or visible ~= at + delay
             or p.ReceivedBy ~= ARGV[4] or field(shard, 'receivedByExecutorId', 386) ~= p.ReceivedBy
             or field(shard, 'receivedAt', 16) ~= p.ReceivedAt or field(shard, 'startVisibleAt', 16) ~= p.StartVisibleAt
-            or receipt or tonumber(readyScore) ~= visible or redis.call('HLEN', shard) ~= 31 then
+            or receipt then
         return {failure or 'STORAGE_MISMATCH'}
+    end
+    if p.SeenState == 'RECEIVED' then
+        if fences[seq] or tonumber(readyScore) ~= visible or redis.call('HLEN', shard) ~= 31 then
+            return {'STORAGE_MISMATCH'}
+        end
+    elseif readyScore or not fences[seq] or redis.call('HLEN', shard) ~= 35 then
+        return {'STORAGE_MISMATCH'}
     end
 else
     return {'STATE_MISMATCH'}
@@ -241,6 +280,71 @@ if failure then
     return {failure}
 end
 local nowText, atText, visibleText = string.format('%.0f', now), string.format('%.0f', at), string.format('%.0f', visible)
+if p.Starting == true then
+    local lease = integer(p.StartLease, false)
+    if not lease or type(p.StartIntent) ~= 'string'
+            or #p.StartIntent ~= 64 or not string.match(p.StartIntent, '^[0-9a-f]+$') then
+        return {'CLOCK_MISMATCH'}
+    end
+    if visible > now then
+        return {'NOT_DUE'}
+    end
+    local startedAt, leaseUntil = now, nil
+    local code = 'STARTED'
+    if p.SeenState == 'RUNNING' then
+        startedAt = integer(p.StartedAt, false)
+        leaseUntil = integer(p.Shard.leaseUntil, false)
+        if not startedAt or startedAt < visible or startedAt > now or startedAt > maximum - lease
+                or not leaseUntil or leaseUntil ~= startedAt + lease
+                or p.Shard.attempt ~= '1' or p.Shard.attemptToken ~= '1'
+                or p.Shard.owner ~= ARGV[4] or tonumber(leaseScore) ~= leaseUntil then
+            return {'STORAGE_MISMATCH'}
+        end
+        -- 只观察原租约，过期不ACK、不改索引，更不能用采用延长或复活旧token。
+        if leaseUntil <= now then
+            return {'LEASE_EXPIRED'}
+        end
+        code = 'ADOPTED'
+    else
+        -- 只有首次领取需要建立新截止；采用原租约不重算期限，仍可在共同整数上界前保持原事实。
+        if now > maximum - lease then
+            return {'CLOCK_MISMATCH'}
+        end
+        leaseUntil = now + lease
+    end
+    for _, key in ipairs({root, shard, receipts, ready, KEYS[6], KEYS[8], KEYS[9], KEYS[10]}) do
+        local ttl = redis.call('PTTL', key)
+        if ttl ~= -1 and ttl ~= -2 and ttl <= math.max(wait, leaseUntil) - now then
+            return {'RETENTION_LIMIT'}
+        end
+    end
+    -- 零ID不可能成为Stream消息，用空范围有界确认固定组存在，避免读取任意消费者名或全组列表。
+    local pending = redis.pcall('XPENDING', KEYS[6], 'redis-job-fanout', '0-0', '0-0', 1)
+    -- 部分服务端在pcall错误文本保留RESP错误前缀，接受精确NOGROUP类别而不吞掉其它错误。
+    local missing = type(pending) == 'table' and type(pending.err) == 'string'
+            and (string.sub(pending.err, 1, 8) == 'NOGROUP '
+                or string.sub(pending.err, 1, 9) == '-NOGROUP ')
+    if type(pending) ~= 'table' or (pending.err and not missing) then
+        return {'STORAGE_MISMATCH'}
+    end
+    if code == 'ADOPTED' and missing then
+        return {'STORAGE_MISMATCH'}
+    end
+    if code == 'STARTED' then
+        -- 当前真实消息已存在，先建立自己的固定组再发布fence；后部错误保留未知，不自动补齐或重放。
+        if missing then
+            redis.call('XGROUP', 'CREATE', KEYS[6], 'redis-job-fanout', '0-0')
+        end
+        redis.call('HSET', root, 'fence:' .. ARGV[2], '1')
+        redis.call('HSET', shard, 'state', 'RUNNING', 'attempt', '1', 'attemptToken', '1',
+            'owner', ARGV[4], 'startedAt', nowText, 'leaseUntil', string.format('%.0f', leaseUntil))
+        redis.call('ZADD', KEYS[10], leaseUntil, member)
+        redis.call('ZREM', ready, member)
+    end
+    -- 原消息仍是后续投递和租约裁决的见证；只确认自己的PEL，不XDEL或影响其它组。
+    redis.call('XACK', KEYS[6], 'redis-job-fanout', p.Shard.inboxMessageId)
+    return {code, '1', '1', nowText, string.format('%.0f', leaseUntil), string.format('%.0f', startedAt)}
+end
 if p.SeenState == 'RECEIVED' then
     return {'ADOPTED', nowText, atText, visibleText}
 end

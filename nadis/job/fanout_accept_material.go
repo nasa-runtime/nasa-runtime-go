@@ -18,6 +18,9 @@ var ErrFanoutAcceptMaterial = errors.New("nadis/job: fanout accept current mater
 //go:embed lua/read_fanout_accept_material.lua
 var readFanoutAcceptMaterialTail string
 
+//go:embed lua/read_fanout_start_material.lua
+var readFanoutStartMaterialTail string
+
 var readFanoutAcceptMaterialScript = `
 if #KEYS ~= 2 or #ARGV ~= 13 then
     return {'LIMIT'}
@@ -29,6 +32,8 @@ end
 local function currentShard()
 ` + readFanoutShardScript + "\nend\n" + readFanoutAcceptMaterialTail
 
+var readFanoutStartMaterialScript = readFanoutAcceptMaterialScript[:len(readFanoutAcceptMaterialScript)-len(readFanoutAcceptMaterialTail)] + readFanoutStartMaterialTail
+
 type fanoutAcceptMaterial struct {
 	record      *FanoutShardRecord
 	snapshot    string
@@ -37,6 +42,7 @@ type fanoutAcceptMaterial struct {
 	selectedAt  int64
 	rootFields  [6]string
 	beginDigest string
+	startedAt   int64
 }
 
 // readFanoutAcceptMaterial 业务作用：在同次Source责任内绑定当前完整分片、原根快照成员和请求参数见证，不信任单独被改写的assignment。
@@ -46,13 +52,39 @@ type fanoutAcceptMaterial struct {
 // - plan：本声明与原codec对应的完整快照接受域。
 // 返回：供同次最终桶复验使用的私有材料；快照、分片、参数、接收字段或来源不成立整体拒绝，不输出日志或写入。
 func (s *runtimeProfileState) readFanoutAcceptMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan) (*fanoutAcceptMaterial, error) {
+	return s.readFanoutCurrentMaterial(ctx, request, plan, false)
+}
+
+// readFanoutStartMaterial 业务作用：读取首次领取或同owner原租约采用所需的完整当前材料，执行控制只能沿本次服务器观察解释。
+// 参数说明：
+// - ctx：已持Source的原总预算。
+// - request：本catalog原接收链的不可变材料。
+// - plan：本声明与codec的完整快照接受域。
+// 返回：完整RECEIVED或首次RUNNING材料；缺失、外来控制或原参数见证不符整体拒绝，不写入。
+func (s *runtimeProfileState) readFanoutStartMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan) (*fanoutAcceptMaterial, error) {
+	return s.readFanoutCurrentMaterial(ctx, request, plan, true)
+}
+
+// readFanoutCurrentMaterial 业务作用：统一原根与参数的当前读取和重派生，接收与领取保持各自封闭状态边界。
+// 参数说明：
+// - ctx：同次已持Source的存活总预算。
+// - request：本地原请求，历史元数据不能代替当前分配。
+// - plan：完整快照、合同与成员数接受域。
+// - starting：仅内部领取路径允许读取首次RUNNING；普通接收仍拒绝执行中状态。
+// 返回：绑定原快照与创建合同的当前材料；任何字段、状态或预算不成立拒绝，不输出正文或改写记录。
+func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan, starting bool) (*fanoutAcceptMaterial, error) {
+
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
 	}
 	d := request.description
 	n := d.Notification
 	codec, _ := d.WireCodec.WireName()
-	raw, err := s.layout.source.client.Eval(ctx, readFanoutAcceptMaterialScript, []string{
+	script := readFanoutAcceptMaterialScript
+	if starting {
+		script = readFanoutStartMaterialScript
+	}
+	raw, err := s.layout.source.client.Eval(ctx, script, []string{
 		n.Keys[1],
 		n.Keys[0],
 	}, MaxFanoutShardRecordBytes, n.Receiver.Qualifier, strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10),
@@ -67,7 +99,11 @@ func (s *runtimeProfileState) readFanoutAcceptMaterial(ctx context.Context, requ
 		return nil, ErrFanoutAcceptMaterial
 	}
 	fields, ok := raw.([]any)
-	if !ok || len(fields) != 5 {
+	expectedFields := 5
+	if starting {
+		expectedFields = 6
+	}
+	if !ok || len(fields) != expectedFields {
 		return nil, ErrFanoutAcceptMaterial
 	}
 	encoded, ok := fields[0].(string)
@@ -75,7 +111,7 @@ func (s *runtimeProfileState) readFanoutAcceptMaterial(ctx context.Context, requ
 		return nil, ErrFanoutAcceptMaterial
 	}
 	record, err := s.layout.parseFanoutShardRecord(n.FanoutID, n.Seq, n.ExecutionKey, fields[1])
-	if err != nil || !s.matchFanoutAcceptRecord(request, record) {
+	if err != nil || !s.matchFanoutCurrentRecord(request, record, starting) {
 		return nil, ErrFanoutAcceptMaterial
 	}
 	snapshot, err := decodeFanoutAcceptSnapshot(encoded, plan)
@@ -105,7 +141,7 @@ func (s *runtimeProfileState) readFanoutAcceptMaterial(ctx context.Context, requ
 		}
 		material.rootFields[i] = strings.Clone(text)
 	}
-	if record.description.State == StateReceived {
+	if record.description.State == StateReceived || starting && record.description.State == StateRunning {
 		by, ok := fields[2].(string)
 		at, atOK := fields[3].(string)
 		if !ok || !atOK || by != n.Receiver.Identity.ExecutorID || at == "" || len(at) > 16 {
@@ -120,6 +156,20 @@ func (s *runtimeProfileState) readFanoutAcceptMaterial(ctx context.Context, requ
 	} else if fields[2] != nil && fields[2] != false || fields[3] != nil && fields[3] != false {
 		return nil, ErrFanoutAcceptMaterial
 	}
+	if starting {
+		text, present := fields[5].(string)
+		if record.description.State == StateRunning {
+			value, parseErr := runRecordInteger(text)
+			lease := s.description.Config.LeaseMillis
+			if !present || text == "" || parseErr != nil || value <= 0 || value < record.description.StartVisibleAt || value > MaxPersistentInteger-lease || record.description.LeaseUntil != value+lease {
+				return nil, ErrFanoutAcceptMaterial
+			}
+			material.startedAt = value
+		} else if fields[5] != nil && fields[5] != false {
+			return nil, ErrFanoutAcceptMaterial
+		}
+	}
+
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
 	}
@@ -173,6 +223,39 @@ func (s *runtimeProfileState) bindFanoutAcceptRootMaterial(request *fanoutAccept
 	}
 	material.beginDigest = beginDigest
 	return nil
+}
+
+// matchFanoutCurrentRecord 业务作用：仅为首次执行的当前控制做独立核对，再复用原不可变身份与参数见证比较。
+// 参数说明：
+// - request：原接收链的私有元数据与参数摘要。
+// - record：本次同源完整分片观察，不在调用中修改。
+// - starting：当前内部入口是否允许首次领取或原owner采用。
+// 返回：初投接收或首次执行的全部原材料保持时true；执行token、owner、状态或参数不符为false，不归还或授予权限。
+func (s *runtimeProfileState) matchFanoutCurrentRecord(request *fanoutAcceptRequestState, record *FanoutShardRecord, starting bool) bool {
+	if !starting {
+		return s.matchFanoutAcceptRecord(request, record)
+	}
+	if record == nil || record.description == nil {
+		return false
+	}
+	description := *record.description
+	if description.State != StateReceived && description.State != StateRunning {
+		return false
+	}
+	if description.State == StateRunning {
+		if description.Attempt != 1 || description.AttemptToken != "1" || description.Owner != request.description.Notification.Receiver.Identity.ExecutorID || description.LeaseUntil <= 0 {
+			return false
+		}
+		// 比较副本只复用历史不变量；原执行字段独立保留，最终桶仍须复验原owner/token、fence与租约索引。
+		description.State = StateReceived
+		description.Attempt = 0
+		description.AttemptToken = ""
+		description.Owner = ""
+		description.LeaseUntil = 0
+	}
+	copy := *record
+	copy.description = &description
+	return s.matchFanoutAcceptRecord(request, &copy)
 }
 
 // matchFanoutAcceptRecord 业务作用：将当前完整分片与入口原观察逐项绑定，接收状态前进不能掩盖参数替换或执行控制。

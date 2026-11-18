@@ -30,6 +30,10 @@ type fanoutAcceptPacket struct {
 	ShardRunID       string
 	ProofBudget      int64
 	Drift            int64
+	Starting         bool   `json:",omitempty"`
+	StartLease       string `json:",omitempty"`
+	StartedAt        string `json:",omitempty"`
+	StartIntent      string `json:",omitempty"`
 }
 
 // fanoutAcceptPacket 业务作用：将同次当前权威与原快照、参数字节固定为最终桶材料，读后替换不能绕过原子裁决。
@@ -42,6 +46,34 @@ type fanoutAcceptPacket struct {
 // - budget：原总预算的剩余毫秒，不重新计时。
 // 返回：保留原五键十二参数前缀的十键十三参数材料，完整JSON不超过32MiB；不访问Redis或输出原正文。
 func (s *runtimeProfileState) fanoutAcceptPacket(request *fanoutAcceptRequestState, proof *FanoutDeliveryRootProofRecord, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, material *fanoutAcceptMaterial, budget int64) ([]string, []any, error) {
+	return s.fanoutCurrentPacket(request, proof, root, target, material, budget, nil)
+}
+
+// fanoutStartPacket 业务作用：保留原领取九键二十三参数前缀，将同次完整证据与首次租约控制一起交给最终桶裁决。
+// 参数说明：
+// - request：本catalog已固定的原领取请求。
+// - proof：本次重新读取的原普通根投递合同。
+// - root：当前普通根WAITING_CHILDREN完整只读观察。
+// - target：当前唯一启动身份及有限登记窗口。
+// - material：当前完整接收或首次运行材料。
+// - budget：原总预算毫秒，包含全部同次观察跨度。
+// 返回：同槽十二键二十五参数，JSON仍受32MiB总量约束；不读取Redis或授予业务permit。
+func (s *runtimeProfileState) fanoutStartPacket(request *fanoutStartRequestState, proof *FanoutDeliveryRootProofRecord, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, material *fanoutAcceptMaterial, budget int64) ([]string, []any, error) {
+	return s.fanoutCurrentPacket(request.accept, proof, root, target, material, budget, request)
+}
+
+// fanoutCurrentPacket 业务作用：统一封闭接收与领取的完整原字节证据，入口只改变其明确承担的执行控制。
+// 参数说明：
+// - request：原私有接收链。
+// - proof：本次原普通根证明。
+// - root：本次普通根当前等待确认。
+// - target：本次当前目标及有效截止。
+// - material：本次完整快照、参数及状态观察。
+// - budget：原调用的固定总预算。
+// - starting：仅内部领取入口携带原九键二十三参数，接收入口为空。
+// 返回：对应封闭命令及有界JSON；过量拒绝，不复制多份超量正文或输出身份。
+func (s *runtimeProfileState) fanoutCurrentPacket(request *fanoutAcceptRequestState, proof *FanoutDeliveryRootProofRecord, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, material *fanoutAcceptMaterial, budget int64, starting *fanoutStartRequestState) ([]string, []any, error) {
+
 	d := request.description
 	n := d.Notification
 	codec, _ := d.WireCodec.WireName()
@@ -121,6 +153,20 @@ func (s *runtimeProfileState) fanoutAcceptPacket(request *fanoutAcceptRequestSta
 		ProofBudget:      budget,
 		Drift:            s.description.Config.ClockDriftAllowanceMillis,
 	}
+	if starting != nil {
+		packet.Starting = true
+		packet.StartLease = strconv.FormatInt(s.description.Config.LeaseMillis, 10)
+		packet.StartIntent = starting.description.IntentDigest
+		if material.record.description.State == StateRunning {
+			packet.StartedAt = strconv.FormatInt(material.startedAt, 10)
+			packet.Shard["attempt"] = "1"
+			packet.Shard["attemptToken"] = "1"
+			packet.Shard["owner"] = n.Receiver.Identity.ExecutorID
+			packet.Shard["leaseUntil"] = strconv.FormatInt(material.record.description.LeaseUntil, 10)
+			packet.Shard["startedAt"] = packet.StartedAt
+		}
+	}
+
 	// 大正文都是规范Base64，先剥离后准确预检JSON预算，避免先分配超量完整编码副本。
 	bounded := packet
 	encodedBytes := len(packet.Snapshot) + len(packet.ParameterPayload)
@@ -139,6 +185,17 @@ func (s *runtimeProfileState) fanoutAcceptPacket(request *fanoutAcceptRequestSta
 	if err != nil {
 		return nil, nil, ErrFanoutAcceptMaterial
 	}
+	if starting != nil {
+		keys := append([]string{}, starting.description.Keys[:]...)
+		keys = append(keys, d.Keys[4], d.NotifyChannel, indices.Roots)
+		args := make([]any, 0, 25)
+		for _, value := range starting.description.Arguments {
+			args = append(args, value)
+		}
+		args = append(args, string(body), d.Arguments[6])
+		return keys, args, nil
+	}
+
 	keys := append([]string{}, d.Keys[:]...)
 	keys = append(keys, d.InboxKey, d.NotifyChannel, indices.Roots, indices.Completion, indices.Leases)
 	args := make([]any, 0, 13)

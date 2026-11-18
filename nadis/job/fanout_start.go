@@ -1,0 +1,195 @@
+package job
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"time"
+)
+
+var (
+	ErrFanoutStartRequestBinding = errors.New("nadis/job: fanout start binding rejected")
+	ErrFanoutStartClosed         = errors.New("nadis/job: fanout start admission closed")
+	ErrFanoutStartVerification   = errors.New("nadis/job: fanout start verification unavailable")
+	ErrFanoutStartExpired        = errors.New("nadis/job: fanout start authority window expired")
+	ErrFanoutStartRejected       = errors.New("nadis/job: fanout start refused")
+	ErrFanoutStartUnknown        = errors.New("nadis/job: fanout start outcome unknown")
+)
+
+//go:embed lua/start_fanout_shard.lua
+var startFanoutShardPrefix string
+
+var startFanoutShardScript = startFanoutShardPrefix + "\n" + acceptFanoutShardScript + "\nend\nreturn currentClaim()\n"
+
+// Start 业务作用：在本地精确函数绑定和同次当前根、目标、原材料与消息门禁后领取首次分片或确认同owner原租约，不自动执行业务。
+// 参数说明：
+// - ctx：存活且剩余期限最多30秒的原总预算，Source和Active覆盖全部I/O、parse、defer及日志实际退出。
+// - request：本catalog原FANOUT_ONLY声明及真实接收链形成的原九键二十三参数，不可从公开描述恢复。
+// 返回：完整STARTED或保持原lease的ADOPTED；尚未可见、过期或其它确定拒绝不写业务事实。发送后异常为Unknown，先关接收与领取准入、保存独立未决并传播原Node保护。只ACK自己的固定组且保共享消息，不分配业务permit、运行Handler、自动续租、重发或清除旧未知。
+func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRequest) (result *FanoutStartResult, err error) {
+	if c == nil || c.state == nil {
+		return nil, ErrFanoutHandlerCatalog
+	}
+	c = &FanoutHandlerCatalog{
+		state: c.state,
+	}
+	if _, bindErr := c.ResolveStartRequest(request); bindErr != nil {
+		return nil, ErrFanoutStartRequestBinding
+	}
+	startRequest := request.state
+	r := startRequest.accept
+	// 本入口只承担初次分片领取；重分配或容量协调已有独立持久责任，不能仅凭相同目标重新纳入初投。
+	if r.description.Notification.AssignmentEpoch != 0 || r.description.AssignmentCount != 1 || r.description.ReceiptRetryCount != 0 || r.description.ReadyWakeupCount != 0 {
+		return nil, ErrFanoutStartRequestBinding
+	}
+	s := c.state.profile
+	if err := layoutCallContext(ctx); err != nil {
+		return nil, err
+	}
+	plan, planErr := s.fanoutSnapshotPlan(&ExecutorDeclaration{
+		state: r.notification.receiver,
+	}, r.description.WireCodec)
+	if planErr != nil {
+		return nil, ErrFanoutStartRequestBinding
+	}
+	select {
+	case s.layout.source.slots <- struct{}{}:
+	default:
+		c.state.observeFanoutStart(nil, ErrSourceBusy)
+		return nil, ErrSourceBusy
+	}
+	defer func() {
+		<-s.layout.source.slots
+	}()
+	common := &c.state.accept
+	control := &c.state.start
+	common.mu.Lock()
+	control.mu.Lock()
+	if common.stopped || control.stopped || c.state.registry.admission.closed() {
+		control.mu.Unlock()
+		common.mu.Unlock()
+		c.state.observeFanoutStart(nil, ErrFanoutStartClosed)
+		return nil, ErrFanoutStartClosed
+	}
+	control.active++
+	control.mu.Unlock()
+	common.mu.Unlock()
+	defer func() {
+		control.mu.Lock()
+		control.active--
+		control.mu.Unlock()
+	}()
+	completed, sent := false, false
+	defer func() {
+		if !completed {
+			_ = recover()
+			result, err = nil, ErrFanoutStartVerification
+			if sent {
+				err = ErrFanoutStartUnknown
+			}
+		}
+		if sent && err == ErrFanoutStartUnknown {
+			common.mu.Lock()
+			control.mu.Lock()
+			common.stopped = true
+			// 首次领取可能已留下group、fence或执行索引，先共同关准入并独立留账，再允许任何日志阻塞。
+			control.stopped = true
+			if control.unsettled == nil {
+				control.unsettled = make(map[fanoutAcceptPendingKey]FanoutStartPendingDescription)
+			}
+			n := r.description.Notification
+			key := fanoutAcceptPendingKey{
+				fanoutID: n.FanoutID,
+				seq:      n.Seq,
+				epoch:    n.AssignmentEpoch,
+				message:  n.MessageID,
+			}
+			if _, exists := control.unsettled[key]; !exists {
+				control.unsettled[key] = FanoutStartPendingDescription{
+					FanoutID:            n.FanoutID,
+					Seq:                 n.Seq,
+					AssignmentEpoch:     n.AssignmentEpoch,
+					MessageID:           n.MessageID,
+					WorkerName:          n.Receiver.WorkerName,
+					RequestIntentDigest: startRequest.description.IntentDigest,
+				}
+			}
+			control.mu.Unlock()
+			common.mu.Unlock()
+			protectOrdinaryUnknown(ctx, err)
+		}
+		c.state.observeFanoutStart(result, err)
+	}()
+	started := time.Now()
+	deadline, _ := ctx.Deadline()
+	budget := deadline.Sub(started).Milliseconds()
+	if err = s.readFanoutDeliveryMarkers(ctx); err != nil {
+		completed = true
+		return nil, err
+	}
+	proof, readErr := s.readFanoutDeliveryRootProof(ctx, r)
+	if readErr != nil || proof == nil {
+		completed = true
+		if readErr == ErrLayoutContext {
+			return nil, readErr
+		}
+		return nil, ErrFanoutStartVerification
+	}
+	root, rootErr := s.verifyFanoutAcceptOrdinary(ctx, r, proof)
+	if rootErr != nil {
+		completed = true
+		return nil, rootErr
+	}
+	target, targetErr := s.verifyFanoutAcceptTarget(ctx, r, plan)
+	if targetErr != nil {
+		completed = true
+		return nil, targetErr
+	}
+	material, materialErr := s.readFanoutStartMaterial(ctx, r, plan)
+	if materialErr != nil {
+		completed = true
+		return nil, materialErr
+	}
+	if err = s.bindFanoutAcceptRootMaterial(r, proof, material); err != nil {
+		completed = true
+		return nil, err
+	}
+	usable := min(root.description.Root.WaitDeadlineAt-root.description.Root.RedisNow,
+		target.description.ValidUntil-target.description.RedisNow) - s.description.Config.RenewRTTAllowanceMillis - s.description.Config.ClockDriftAllowanceMillis
+	keys, args, packetErr := s.fanoutStartPacket(startRequest, proof, root, target, material, budget)
+	if packetErr != nil {
+		completed = true
+		return nil, packetErr
+	}
+	if usable <= 0 || time.Since(started) >= time.Duration(usable)*time.Millisecond {
+		completed = true
+		return nil, ErrFanoutStartExpired
+	}
+	rpc, cancel := context.WithDeadline(ctx, started.Add(time.Duration(usable)*time.Millisecond))
+	defer cancel()
+	if err = layoutCallContext(rpc); err != nil {
+		completed = true
+		return nil, err
+	}
+	common.mu.Lock()
+	control.mu.Lock()
+	closed := common.stopped || control.stopped || c.state.registry.admission.closed()
+	if !closed {
+		sent = true
+	}
+	control.mu.Unlock()
+	common.mu.Unlock()
+	// 关闭发生在发送授权之前时必须拒绝；已经取得授权的命令保留真实退出和未知责任。
+	if closed {
+		completed = true
+		return nil, ErrFanoutStartClosed
+	}
+	raw, writeErr := s.layout.source.client.Eval(rpc, startFanoutShardScript, keys, args...).Result()
+	if writeErr != nil {
+		err = ErrFanoutStartUnknown
+	} else {
+		result, err = parseFanoutStartReply(raw, startRequest, material, root, target, budget)
+	}
+	completed = true
+	return result, err
+}

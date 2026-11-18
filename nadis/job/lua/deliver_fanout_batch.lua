@@ -1,5 +1,5 @@
 -- 业务作用：复验原提交、完整参数与已知前批，先建立持久消息和回执，再发布连续投递账及通知。
--- KEYS保留root/receipts及本批shard/inbox/notify，随后为watch/completion和全部原序shard/inbox/notify，末项为只读ready。
+-- KEYS保留root/receipts及本批shard/inbox/notify，随后为watch/completion和全部原序shard/inbox/notify，末两项为只读ready和leases。
 -- ARGV保留共同四头和每片四参数，最后追加最多32MiB的冻结原计划与普通根当前证明。
 -- 返回完整OK/ADOPTED、当前及原投递时刻、原receipt期限、连续cursor、消息ID和本批账，或单项固定拒绝。
 local maximum = 9007199254740991
@@ -16,7 +16,7 @@ if not total or total < 1 or total > 1024 or total ~= math.floor(total)
         or p.Count ~= count or start ~= index * p.AddBatchSize
         or count ~= math.min(p.AddBatchSize, total - start)
         or #p.Members ~= total or #p.ShardRunIDs ~= total or #p.Previous ~= index
-        or #KEYS ~= 5 + count * 3 + total * 3
+        or #KEYS ~= 6 + count * 3 + total * 3
         or #p.AddMarkers ~= math.floor((total - 1) / p.AddBatchSize) + 1
         or (ARGV[3] ~= 'PUBLISH' and ARGV[3] ~= 'SPUBLISH') or ARGV[4] ~= '1' then
     return {'LIMIT'}
@@ -28,7 +28,7 @@ if type(p.RootProof) ~= 'string' or string.len(p.RootProof) == 0 or string.len(p
     return {'LIMIT'}
 end
 local root, receipts = KEYS[1], KEYS[2]
-local ready = KEYS[#KEYS]
+local ready, leases = KEYS[#KEYS - 1], KEYS[#KEYS]
 local control = 3 + count * 3
 local watch, completion = KEYS[control], KEYS[control + 1]
 local first = control + 2
@@ -103,6 +103,10 @@ if receiptType ~= 'none' and receiptType ~= 'zset' then
 end
 local readyType = redis.call('TYPE', ready).ok
 if readyType ~= 'none' and readyType ~= 'zset' then
+    return {'STORAGE_MISMATCH'}
+end
+local leaseType = redis.call('TYPE', leases).ok
+if leaseType ~= 'none' and leaseType ~= 'zset' then
     return {'STORAGE_MISMATCH'}
 end
 for seq = 0, total - 1 do
@@ -251,12 +255,35 @@ local expectedFields = 38 + #p.AddMarkers
 if start > 0 or adopted then
     expectedFields = expectedFields + 3 + index + (adopted and 1 or 0)
 end
--- 已知字段数与完整原合同共同封闭控制权限，额外取消、回收或未知阶段字段不能在投递时被忽略。
-if failure or redis.call('HLEN', root) ~= expectedFields then
+-- 先封闭根字段预算再枚举规范分片fence；其它控制字段不能借执行历史混入本次发布。
+local actualFields = redis.call('HLEN', root)
+if failure or actualFields < expectedFields or actualFields > expectedFields + total then
     return {failure or 'STORAGE_MISMATCH'}
 end
+local fences, fenceCount = {}, 0
+-- 固定序号封闭可读字段名，未知字段只由总数字段拒绝，不复制其名称或内容。
+for seq = 0, cursor - 1 do
+    local name = 'fence:' .. tostring(seq)
+    if redis.call('HEXISTS', root, name) ~= 0 then
+        if field(root, name, 1) ~= '1' then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+        fences[seq] = true
+        fenceCount = fenceCount + 1
+    end
+end
+if actualFields ~= expectedFields + fenceCount then
+    return {'STORAGE_MISMATCH'}
+end
+local lease = tonumber(p.LeaseMillis)
+if type(p.LeaseMillis) ~= 'string' or not lease or lease <= 0 or lease > maximum
+        or not string.match(p.LeaseMillis, '^[1-9][0-9]*$')
+        or string.format('%.0f', lease) ~= p.LeaseMillis then
+    return {'LIMIT'}
+end
+
 local remaining = math.max(waitDeadline, deadline) - now
-for _, key in ipairs({root, watch, completion, receipts, ready}) do
+for _, key in ipairs({root, watch, completion, receipts, ready, leases}) do
     if not retained(key, remaining) then
         return {'RETENTION_LIMIT'}
     end
@@ -297,7 +324,6 @@ for seq = 0, total - 1 do
         protocolVersion = p.Protocol,
         shardPlanDigest = p.Root.shardPlanDigest,
         shardBatchDigest = p.AddMarkers[math.floor(seq / p.AddBatchSize) + 1],
-        attempt = '0',
         assignmentEpoch = '0',
         assignmentCount = '1',
         receiptRetryCount = '0',
@@ -311,6 +337,7 @@ for seq = 0, total - 1 do
     local published = previousMessages[seq + 1]
     local score = redis.call('ZSCORE', receipts, ARGV[2] .. ':' .. tostring(seq))
     local readyScore = redis.call('ZSCORE', ready, ARGV[2] .. ':' .. tostring(seq))
+    local leaseScore = redis.call('ZSCORE', leases, ARGV[2] .. ':' .. tostring(seq))
     local state = field(key, 'state', 32)
     if published then
         if not streamId(published[1]) or field(key, 'inboxMessageId', 41) ~= published[1]
@@ -318,19 +345,37 @@ for seq = 0, total - 1 do
             return {failure or 'STORAGE_MISMATCH'}
         end
         if state == 'AWAITING_RECEIPT' then
-            if tonumber(score) ~= tonumber(published[2]) or readyScore or redis.call('HLEN', key) ~= 28 then
+            if tonumber(score) ~= tonumber(published[2]) or readyScore or leaseScore or fences[seq]
+                    or field(key, 'attempt', 1) ~= '0' or redis.call('HLEN', key) ~= 28 then
                 return {failure or 'STORAGE_MISMATCH'}
             end
-        elseif state == 'RECEIVED' then
+        elseif state == 'RECEIVED' or state == 'RUNNING' then
             local receivedAt = number(key, 'receivedAt')
             local visibleAt = number(key, 'startVisibleAt')
             local receiver = values[11] .. ':' .. values[12]
-            -- 完整接收事实才能解除receipt责任；仅改状态不能掩盖消息缺席、假接收者或半完成索引。
+            -- 接收历史与原分配保持后，执行许可仍只能由本片完整owner、token、fence和lease共同证明。
             if receivedAt <= 0 or receivedAt < tonumber(published[3]) or receivedAt > now
                     or receivedAt > maximum - startDelay or visibleAt ~= receivedAt + startDelay
-                    or field(key, 'receivedByExecutorId', string.len(receiver)) ~= receiver
-                    or score or tonumber(readyScore) ~= visibleAt or redis.call('HLEN', key) ~= 31 then
+                    or field(key, 'receivedByExecutorId', string.len(receiver)) ~= receiver or score then
                 return {failure or 'STORAGE_MISMATCH'}
+            end
+            if state == 'RECEIVED' then
+                if tonumber(readyScore) ~= visibleAt or leaseScore or fences[seq]
+                        or field(key, 'attempt', 1) ~= '0' or redis.call('HLEN', key) ~= 31 then
+                    return {failure or 'STORAGE_MISMATCH'}
+                end
+            else
+                local startedAt = number(key, 'startedAt')
+                local leaseUntil = number(key, 'leaseUntil')
+                -- 这里只观察完整历史以继续发布，不续期或恢复该片执行权；到期后的恢复仍由独立入口裁决。
+                if readyScore or not fences[seq] or field(key, 'attempt', 1) ~= '1'
+                        or field(key, 'attemptToken', 1) ~= '1'
+                        or field(key, 'owner', string.len(receiver)) ~= receiver
+                        or startedAt < visibleAt or startedAt > now or startedAt > maximum - lease
+                        or leaseUntil ~= startedAt + lease or tonumber(leaseScore) ~= leaseUntil
+                        or redis.call('HLEN', key) ~= 35 then
+                    return {failure or 'STORAGE_MISMATCH'}
+                end
             end
         else
             return {failure or 'CONFLICT'}
@@ -347,7 +392,8 @@ for seq = 0, total - 1 do
                 return {'STORAGE_MISMATCH'}
             end
         end
-    elseif state ~= 'AWAITING_RECEIPT' or redis.call('HLEN', key) ~= 26
+    elseif state ~= 'AWAITING_RECEIPT' or field(key, 'attempt', 1) ~= '0' or fences[seq]
+            or leaseScore or redis.call('HLEN', key) ~= 26
             or redis.call('HEXISTS', key, 'inboxMessageId') ~= 0
             or redis.call('HEXISTS', key, 'receiptDeadlineAt') ~= 0 or score or readyScore then
         return {'INCOMPLETE'}

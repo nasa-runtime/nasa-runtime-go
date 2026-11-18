@@ -1793,6 +1793,16 @@ Raw日志退出后先复验旧窗口，再记录有限renewal_ack确认事件；
 
 续租在途时Checkpoint及缓存Execution的安全点继续消费旧窗口；重复Renew、LoadExecution仍串行拒绝。Wait和Status.InFlight保持到本地最终日志真实退出，Raw责任可能已结束而owner仍在交付确认。完整持久成功可以与ErrFanoutAttemptExpired、ErrFanoutAttemptCancelled、ErrFanoutAttemptStopped或ErrFanoutAttemptRenewalAuthority同时返回，宿主须分别保留事实与本地执行结果。本入口不安装自动监督、不取得业务permit、不调用Handler或提交完成，唯一执行域、fencing与业务幂等仍由宿主管理。
 
+## Fanout完成请求
+
+`catalog.NewFinishRequest(observed, outcome)`从同私有Keyspace读取的完整RUNNING分片与原NewOutcome结果冻结完成意图。owner、目标NodeIdentity与StartupID、Worker、schema、合同、允许编码及正attempt/token须匹配本catalog原精确FANOUT_ONLY声明。历史已经过期的RUNNING观察仍只是定位数据，构造不读取时钟、借用Source、访问Redis、确认业务退出或授予完成权。
+
+FanoutFinishRequest.Description显式交付原控制、结果及独立八键十四参数。键依次为shard、leases、ready、receipts、根HASH、roots/watch、completion和GC；参数依次为稳定ShardRunID、owner、token、Worker、ResultCode、保留摘要、MaxAttempts、定义原RetryDelayMillis、FanoutRetentionMillis、FANOUT、FanoutID、seq、assignmentEpoch及原Keyspace重新派生的ExecutionKey。Fanout重试延迟使用定义基数，不应用普通任务的RunID抖动；请求不提前推断是否会重试或进入哪一种根终态。
+
+Outcome沿既有五种封闭结果码及16MiB合法UTF-8原输入上限；摘要按完整RuntimeConfig的MaxResultSummaryBytes在字符边界截断并独立冻结。控制材料单独受MaxFanoutFinishControlBytes（32KiB）限制，摘要单独最多min(MaxResultSummaryBytes, MaxRunFinishInputBytes)。允许配置较大摘要，不把整个请求误限为32KiB。IntentDigest绑定完整运行配置、原执行控制、结果码及最终保留摘要，大摘要不参与重复JSON转义。请求不保留参数或快照正文，修改描述数组不改变原意图，默认JSON、格式化及slog不展开身份、token或摘要。
+
+`catalog.ResolveFinishRequest(request)`只找回原精确声明与函数，公开描述、JSON、另一声明或不同完整配置不能恢复绑定。复制请求保留相同不可变意图；纯请求不释放租约、不写结果或Completion、不增加根计数，也不证明Handler已真实退出。持久提交、未知结局核对和执行监督仍须通过相应运行流程管理。
+
 ## Fanout桶持久取消保护
 
 `profile.RequestFanoutCancel(ctx, fanoutID, reason)`沿冻结来源和原稳定桶关闭新的分片执行权。fanoutID须为原32字符小写hex身份；reason须为1至4096字节、非全空白的UTF-8原文，不自动进入诊断。ctx须存活且剩余期限最多30秒；原profile、来源和输入在首次借用I/O前冻结。基础布局及运行参数必须确认，当前持久根仍须通过有界身份、来源和不可变合同复验；根缺席不重建。

@@ -8,7 +8,7 @@ import (
 // runMaintenanceLoop 业务作用：独立监督停止、父取消及唯一周期，排干期间仍响应取消，不遗弃真实I/O或日志。
 // 参数说明：
 // - ctx：原显式生命期，值传给实际周期，取消由主控先关门再通知。
-// 返回：正常排干或固定失败，所有出口都join当前call并统计其完整前序事实，不自动重放未知。
+// 返回：正常排干或固定失败，未受理新周期的停止拒绝按正常排干；所有出口都join当前call并统计其完整前序事实，不自动重放未知。
 func (s *maintenanceLoopState) runMaintenanceLoop(ctx context.Context) (err error) {
 	var call *maintenanceCycle
 	completed := false
@@ -66,6 +66,11 @@ func (s *maintenanceLoopState) runMaintenanceLoop(ctx context.Context) (err erro
 			wait = delay
 			if ready {
 				call, err = s.startMaintenanceCycle(ctx, index)
+				// 停止可能落在门禁观察与周期受理之间；尚未受理任何动作时正常排干，外层仍保留既有故障与未决。
+				if err == ErrMaintenanceLoopStopped && ctx.Err() == nil {
+					completed = true
+					return nil
+				}
 				if err != nil {
 					completed = true
 					return err

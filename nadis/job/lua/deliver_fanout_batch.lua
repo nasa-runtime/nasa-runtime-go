@@ -21,6 +21,12 @@ if not total or total < 1 or total > 1024 or total ~= math.floor(total)
         or (ARGV[3] ~= 'PUBLISH' and ARGV[3] ~= 'SPUBLISH') or ARGV[4] ~= '1' then
     return {'LIMIT'}
 end
+-- 原普通根材料必须在首写前有界，不能建立pending或消息后才发现证明缺失或预算不成立。
+if type(p.RootProof) ~= 'string' or string.len(p.RootProof) == 0 or string.len(p.RootProof) > 16384
+        or type(p.RootProofDigest) ~= 'string' or string.len(p.RootProofDigest) ~= 64
+        or not string.match(p.RootProofDigest, '^[0-9a-f]+$') then
+    return {'LIMIT'}
+end
 local root, receipts = KEYS[1], KEYS[2]
 local control = 3 + count * 3
 local watch, completion = KEYS[control], KEYS[control + 1]
@@ -179,6 +185,13 @@ if (start == 0 and not adopted and planIntent ~= nil)
         or ((start > 0 or adopted) and planIntent ~= p.PlanIntent) then
     return {failure or 'INTENT_MISMATCH'}
 end
+local rootProof = field(root, 'deliveryRootProof', 16384)
+local rootProofDigest = field(root, 'deliveryRootProofDigest', 64)
+-- 原证明在首次pending同次建立，后续必须保持全部原字节；缺失或单边预存不能被重复投递补成新权威。
+if (start == 0 and not adopted and (rootProof ~= nil or rootProofDigest ~= nil))
+        or ((start > 0 or adopted) and (rootProof ~= p.RootProof or rootProofDigest ~= p.RootProofDigest)) then
+    return {failure or 'INTENT_MISMATCH'}
+end
 local previousMessages = {}
 for i, known in ipairs(p.Previous) do
     if known.Index ~= i - 1 or field(root, 'deliveryBatch:' .. tostring(i - 1), 131072) ~= known.Marker then
@@ -228,7 +241,7 @@ if adopted then
 end
 local expectedFields = 38 + #p.AddMarkers
 if start > 0 or adopted then
-    expectedFields = expectedFields + 1 + index + (adopted and 1 or 0)
+    expectedFields = expectedFields + 3 + index + (adopted and 1 or 0)
 end
 -- 已知字段数与完整原合同共同封闭控制权限，额外取消、回收或未知阶段字段不能在投递时被忽略。
 if failure or redis.call('HLEN', root) ~= expectedFields then
@@ -343,7 +356,9 @@ if adopted then
 end
 local deadlineText = string.format('%.0f', deadline)
 -- 先持久pending再建立消息，后部异常保留不可自动重放的责任，不把缺完整marker当作可以重试的新批。
-redis.call('HSET', root, 'deliveryPlanIntentDigest', p.PlanIntent,
+-- 原普通根合同与pending同次持久化，消息和通知只能沿这一完整证明继续，不能先开放路由再补材料。
+redis.call('HSET', root, 'deliveryRootProof', p.RootProof, 'deliveryRootProofDigest', p.RootProofDigest,
+    'deliveryPlanIntentDigest', p.PlanIntent,
     'deliveryPendingIndex', tostring(index), 'deliveryPendingDigest', p.BatchIntent)
 for offset = 0, count - 1 do
     local seq, key = start + offset, KEYS[3 + offset * 3]

@@ -11,6 +11,8 @@ type fanoutDeliveryKnownBatch struct {
 }
 
 type fanoutDeliveryPacket struct {
+	RootProof         string
+	RootProofDigest   string
 	PlanIntent        string
 	BatchIntent       string
 	Index             int32
@@ -139,7 +141,13 @@ func (s *runtimeProfileState) fanoutDeliveryPacket(batch *FanoutDeliveryBatchReq
 	root["shardPlanBatchCount"] = strconv.FormatInt(int64(original.description.BatchCount), 10)
 	root["shardPlanPayloadBytes"] = strconv.FormatInt(original.description.PayloadBytes, 10)
 	root["createDeadlineAt"] = strconv.FormatInt(w.description.PreparedDeadlineAt, 10)
+	rootProof, rootProofDigest, err := s.fanoutDeliveryRootProof(w)
+	if err != nil {
+		return nil, nil, err
+	}
 	packet := fanoutDeliveryPacket{
+		RootProof:         rootProof,
+		RootProofDigest:   rootProofDigest,
 		PlanIntent:        p.description.IntentDigest,
 		BatchIntent:       batch.description.IntentDigest,
 		Index:             batch.description.Index,

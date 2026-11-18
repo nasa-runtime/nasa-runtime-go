@@ -88,7 +88,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutDeliveryPlan`从真实普通根等待确认冻结首次分片目标、稳定执行身份和连续批次，保持原提交截止及通知模式；构造不访问Redis或推进投递，详见[首次分片投递计划](job/README.md#fanout首次分片投递计划)。
 
-`RuntimeProfile.DeliverFanoutBatch`显式接入原Add参数与真实连续前批，在当前普通根和桶完整复验后，先持久建立inbox/receipt、再发布游标和通知；严格采用不补写，详见[首次分片持久投递](job/README.md#fanout首次分片持久投递)。当前仍不提供Fanout接收、业务执行或聚合闭环。
+`RuntimeProfile.DeliverFanoutBatch`显式接入原Add参数与真实连续前批，在当前普通根和桶完整复验后，先持久建立inbox/receipt、再发布游标和通知；严格采用不补写，详见[首次分片持久投递](job/README.md#fanout首次分片持久投递)。投递随pending保存[有界普通根证明](job/README.md#fanout投递的普通根证明)，后批与严格采用逐字节复验。当前仍不提供Fanout接收、业务执行或聚合闭环。
 
 `RuntimeProfile.ParseFanoutNotification`按本私有Fanout声明与完整定向频道冻结四字段定位，保持稳定执行身份和完整uint64消息ID；构造不访问Redis或确认接收，详见[定向通知定位](job/README.md#fanout定向通知定位)。
 

@@ -1242,7 +1242,7 @@ ctx须存活且剩余期限最多30秒，同一Source额度覆盖全量规划、
 
 已有运行合同读取、全量规划、真实桶动作、整体解释、defer和日志共用同一Source额度，ctx须存活且剩余期限最多30秒。原创建账候选最多6144字段、字段内容合计最多32MiB，附加控制包最多1MiB；全物理来源保持其独立1280字段额度。每批仍完整复验原成员与原账，客户端I/O期限应符合后端和业务预算，超时不证明服务端无副作用或调用已经真实退出。
 
-发送前读取异常为`ErrFanoutCancelCleanupRead`，命令已发送后的I/O、panic、Goexit或畸形整体回包为`ErrFanoutCreatingCancelCleanupUnknown`，Node先停止准入并保留未决，再输出有限日志。部分写入拒绝且不补齐；首次中间批虽已持久完成但调用方未取得真实确认时，也不能凭远端cursor继续。已有真实前批时，可严格采用完整应用的最后一批。成功、采用和注销均不清除旧Unknown，不证明旧Handler及外部I/O已经退出，不提供自动重发或崩溃恢复。共享消息级回收和该来源的持久显式重入仍须独立合同，现有Rust/Java协调器同source并行仍不受支持。
+发送前读取异常为`ErrFanoutCancelCleanupRead`，命令已发送后的I/O、panic、Goexit或畸形整体回包为`ErrFanoutCreatingCancelCleanupUnknown`，Node先停止准入并保留未决，再输出有限日志。部分写入拒绝且不补齐；首次中间批虽已持久完成但调用方未取得真实确认时，也不能凭远端cursor继续。已有真实前批时，可严格采用完整应用的最后一批。成功、采用和注销均不清除旧Unknown，不证明旧Handler及外部I/O已经退出，不提供自动重发或崩溃恢复。共享消息级回收仍须独立合同，现有Rust/Java协调器同source并行仍不受支持。
 
 ## 原Add计划创建取消回收后的显式重入材料
 
@@ -1252,7 +1252,19 @@ ctx须存活且剩余期限最多30秒，同一Source额度覆盖全量规划、
 
 新准备的RunID、FID、RootAttempt、JobName、调度分片、Fanout桶及创建二键必须与原身份一致，实际attemptToken严格更高且不超过精确整数上限。新Worker、Schema、快照、成员数量和失败策略属于新合同，可独立变化。新准备可以早于旧回收完成；构造不会重新授予原创建截止窗口。
 
-构造及`Description()`纯内存，不读取时钟、占Source、访问Redis、替换控制根、开放创建或清除旧Unknown。描述提供独立标量与数组副本，默认JSON、格式化和结构日志不展开私有材料。当前该来源只提供重入材料，尚无持久重入入口；不能以此删除49字段控制根，也不证明旧Handler、I/O或defer已实际退出。共享消息级回收和现有Rust/Java完整协调器同source并行仍不受支持。
+构造及`Description()`纯内存，不读取时钟、占Source、访问Redis、替换控制根、开放创建或清除旧Unknown。描述提供独立标量与数组副本，默认JSON、格式化和结构日志不展开私有材料。持久重入须交给`BeginFanoutAfterCreatingCancelCleanup`重新复验当前普通根与完整旧栅栏；不能以此手工删除49字段控制根，也不证明旧Handler、I/O或defer已实际退出。共享消息级回收和现有Rust/Java完整协调器同source并行仍不受支持。
+
+## 原Add计划创建取消回收后的持久显式重入
+
+`profile.BeginFanoutAfterCreatingCancelCleanup(ctx, request)`仅接受上述独立`FanoutCreatingCancelReentryRequest`。入口读取已有运行合同，重新验证新Prepare对应的当前普通根、同身份真实更高token与原创建截止；以单调计时扣除RTT和漂移余量，新准备早于旧GC时仍保持原窗口。
+
+桶内首写前完整复验原最终末批确认、原开始和完成时刻、固定到期、已知当前观察下界、完整49字段控制及其已知内容摘要和长度，以及全部原成员与索引缺席。原Add、取消账和物理、独立缺席分类保持；最终逐成员归属向量及摘要必须为空。仅在外层已经确定CLEANED后复用原GC同一真实末批的严格只读采用分支，CANCELLED和CLEANING不能进入该分支。迟到原成员重建、类型或永久寿命不同、旧控制不完整均拒绝。
+
+规范根始终存在且不设置TTL。固定同槽暂存坐标必须不存在，完整旧栅栏复验后再次检查桶时钟，再写完整标准新CREATING合同、RENAME替换规范根，最后发布watch。暂存已有或部分watch不自动补齐。已完整替换的新根只可沿同一新Begin合同与合法Add进度只读采用；旧creatingCancel*账、清理、取消或对账残留及未知字段均不能被采用掩盖。成功返回原`FanoutBeginResult`，沿原`NewFanoutAddShardsRequest`和`NewFanoutCommitRequest`继续。
+
+ctx须存活且剩余期限最多30秒。Source自原快照摘要与全量编码起覆盖运行合同GET、当前普通根证明、桶动作、整体解释、defer及日志实际退出；取消或超时不表示服务端无副作用或调用已退出。已发送后的异常为`ErrFanoutBeginUnknown`，Node先停止准入并保留未决再输出日志。完整应用但回包丢失时，可由业务侧显式重试当前复验并严格采用；不会自动重放、补写、延长窗口或清除旧Unknown。
+
+共享inbox、消息、全部消费组和PEL、完成流保持原样；旧Handler和外部I/O仍由原调用方承担真实退出责任。全物理与整桶缺席持久入口继续仅消费各自独立来源，不从共同终态描述转换权威。现有Rust/Java完整协调器同source并行仍不受支持，不提供自动崩溃恢复。
 
 ## 取消完成清理材料的当前观察
 

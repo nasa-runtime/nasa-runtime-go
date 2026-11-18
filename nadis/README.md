@@ -46,7 +46,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutReentryRequest`从真实已知回收及更高token的新准备冻结同身份重入材料，保留两代各自合同；构造不访问Redis或开放创建，详见[回收后显式重入请求](job/README.md#回收后显式重入请求)。
 
-`RuntimeProfile.NewFanoutCreatingCancelReentryRequest`从原Add计划创建取消的完整末批回收确认和更高token的新准备冻结独立材料，保留49字段见证与物理、独立缺席责任。构造不访问Redis或替换控制根，当前该来源尚无持久重入入口，详见[原Add计划创建取消回收后的显式重入材料](job/README.md#原add计划创建取消回收后的显式重入材料)。
+`RuntimeProfile.NewFanoutCreatingCancelReentryRequest`从原Add计划创建取消的完整末批回收确认和更高token的新准备冻结独立材料，保留49字段见证与物理、独立缺席责任。构造不访问Redis或替换控制根，`BeginFanoutAfterCreatingCancelCleanup`重新复验完整旧栅栏及当前普通根后建立新代次并继续原Add/Commit，详见[原Add计划创建取消回收后的显式重入材料](job/README.md#原add计划创建取消回收后的显式重入材料)。
 
 `RuntimeProfile.ReapMarkedJob`从持久标记推进原分片的删除存量与串行交接余量，保持活租约及原业务终态，并交付仍需跨槽处理的Fanout坐标，详见[分片收敛](job/README.md#分片收敛标记)。
 

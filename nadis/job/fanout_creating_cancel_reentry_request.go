@@ -44,7 +44,7 @@ type fanoutCreatingCancelReentryRequestState struct {
 // 参数说明：
 // - beginning：同私有来源和完整配置下由真实新Prepare形成的Begin，新目标合同可独立变化。
 // - completed：同私有计划最后一批完整OK或ADOPTED确认，不接受部分、拒绝、未知或其它取消来源。
-// 返回：纯内存显式重入材料；来源、配置、最终范围、完整确认、身份或token不同拒绝。不读取时钟、占Source、访问Redis、替换根、重设窗口或清除旧Unknown，当前不提供持久执行入口。
+// 返回：纯内存显式重入材料；来源、配置、最终范围、完整确认、身份或token不同拒绝。不读取时钟、占Source、访问Redis、替换根、重设窗口或清除旧Unknown；持久执行须通过BeginFanoutAfterCreatingCancelCleanup重新复验当前普通根与完整旧栅栏。
 func (p *RuntimeProfile) NewFanoutCreatingCancelReentryRequest(beginning *FanoutBeginRequest, completed *FanoutCreatingCancelCleanupBatchResult) (*FanoutCreatingCancelReentryRequest, error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile

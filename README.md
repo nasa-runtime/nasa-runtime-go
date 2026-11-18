@@ -32,7 +32,7 @@ SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移�
 
 原 Add 计划创建取消通过 `FanoutCreatingCancelCleanupPlan` 冻结物理与独立缺席账，`CleanupFanoutCreatingCancelBatch` 沿真实已知前批和原动作归属连续回收，最终保留 49 字段控制栅栏。共享消息和全部消费组 PEL 保持原样，部分状态不补齐，成功与采用不自动清除旧未知。
 
-原 Add 计划创建取消的完整末批确认与更高 token 新准备可冻结为独立 `FanoutCreatingCancelReentryRequest`，保留完整 49 字段见证及物理、独立缺席责任。构造不访问 Redis 或替换控制根，当前该来源尚无持久重入入口。
+原 Add 计划创建取消的完整末批确认与更高 token 新准备可冻结为独立 `FanoutCreatingCancelReentryRequest`，保留完整 49 字段见证及物理、独立缺席责任。`BeginFanoutAfterCreatingCancelCleanup` 复验当前普通根和完整旧栅栏后，以完整暂存、原子替换和最后发布 watch 建立新代次，成功沿原 Add/Commit 继续；部分不补，旧未知不自动清除。
 
 ## 核心价值与运行架构
 

@@ -87,6 +87,17 @@ func (p *RuntimeProfile) ReadFanoutDeliveryRootProof(ctx context.Context, reques
 		completed = true
 		return nil, err
 	}
+	record, err = s.readFanoutDeliveryRootProof(ctx, r)
+	completed = true
+	return record, err
+}
+
+// readFanoutDeliveryRootProof 业务作用：在调用方已持Source且确认marker后读取并完整解释同源原证明，供历史读取和当前复验共用。
+// 参数说明：
+// - ctx：已持原来源额度的同次总期限。
+// - r：入口已固定的本私有接收请求。
+// 返回：完整读记录、干净缺席或固定只读错误；不自行取得额度、输出日志、核验当前普通根或写入数据，调用方承担至真实退出的责任。
+func (s *runtimeProfileState) readFanoutDeliveryRootProof(ctx context.Context, r *fanoutAcceptRequestState) (*FanoutDeliveryRootProofRecord, error) {
 	d := r.description
 	codec, _ := d.WireCodec.WireName()
 	raw, readErr := s.layout.source.client.Eval(ctx, readFanoutDeliveryRootProofScript, []string{d.Notification.Keys[0]},
@@ -95,16 +106,12 @@ func (p *RuntimeProfile) ReadFanoutDeliveryRootProof(ctx context.Context, reques
 		d.Notification.Receiver.SchemaID, codec, strconv.FormatInt(int64(d.ShardTotal), 10), strconv.FormatInt(d.Notification.Seq, 10),
 	).Result()
 	if ctx.Err() != nil {
-		completed = true
 		return nil, ErrLayoutContext
 	}
 	if readErr != nil {
-		completed = true
 		return nil, ErrFanoutDeliveryProofRead
 	}
-	record, err = s.parseFanoutDeliveryRootProof(r, raw)
-	completed = true
-	return record, err
+	return s.parseFanoutDeliveryRootProof(r, raw)
 }
 
 // parseFanoutDeliveryRootProof 业务作用：整体验证原证明、完整配置与本Keyspace坐标，拒绝自洽但属于其它请求的历史材料。

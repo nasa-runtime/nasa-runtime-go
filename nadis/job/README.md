@@ -41,6 +41,7 @@ RuntimeProfile.DeliverFanoutBatch接入同一原Add参数与已知连续前批�
 RuntimeProfile.ParseFanoutNotification把匹配本地Fanout声明与定向频道的有界四字段信封冻结为定位材料，构造不接收或执行分片。
 RuntimeProfile.NewFanoutAcceptRequest将原通知与同私有来源的待接收分片观察绑定为原请求，只保留有界元数据和参数摘要。
 RuntimeProfile.ReadFanoutDeliveryRootProof沿原接收请求有界读取已发布普通根合同，重新核对来源、配置及全部路由，读取不授予当前接收权。
+RuntimeProfile.VerifyFanoutAcceptRoot重新核对当前桶证明后只读复验普通根完整等待责任，不接收、转换或执行业务。
 RuntimeProfile.RequestFanoutCancel先持久将桶转入CANCELLING以关闭新执行权，再建立取消watch；保护确认不代表运行中分片已退出或普通根已完成。
 RuntimeProfile.ReadFanoutCancelBatch只读冻结当前取消游标范围的路由及租约元数据，保留原共同键参数，不读取业务正文，也不推进取消或声明物理完成。
 RuntimeProfile.NewFanoutCancelBatchRequest保留原完整观察并固定请求意图摘要，构造不重新选择目标或访问Redis；后续执行仍须当前权威门禁。
@@ -1585,7 +1586,7 @@ ADOPTED只接受当前恰好完成本批、规范完整原账、每条原ID的�
 
 后续批次和严格只读采用必须逐字节匹配同一原证明与摘要。首批遇预存任一证明字段会拒绝；已有投递缺少、变更或超量证明时也会拒绝，不自动补写、替换或继续发布。证明保留原token、来源与合同、串行责任和固定等待截止，不按下一批或重复调用重新计时；当前普通根仍在每次投递前独立只读复验。
 
-这些材料记录原投递合同，摘要提供字节一致性见证，不是签名或接收权。目标端可显式[读取原投递证明](#目标端读取投递普通根证明)，当前普通根核验与目标登记检查、持久接收或执行仍须另行实现。通知、历史证明或自洽JSON均不能代替当前普通根与桶、目标登记和原消息回执的完整校验；同源协调仍须保持现有明确边界。
+这些材料记录原投递合同，摘要提供字节一致性见证，不是签名或接收权。目标端可显式[读取原投递证明](#目标端读取投递普通根证明)，当前普通根可通过[接收前复验](#目标接收前的当前普通根复验)显式检查；目标登记、持久接收或执行仍须另行实现。通知、历史证明或自洽JSON均不能代替当前普通根与桶、目标登记和原消息回执的完整校验；同源协调仍须保持现有明确边界。
 
 ## 目标端读取投递普通根证明
 
@@ -1598,6 +1599,18 @@ ADOPTED只接受当前恰好完成本批、规范完整原账、每条原ID的�
 Source从marker读取覆盖真实I/O、JSON与摘要和路由验证、defer与终态日志全部实际退出。取消或超时不会提前归还仍在读取的额度；固定原因事件限频并报告完整读取后的恢复，不输出证明、控制令牌、身份、参数或原始错误。
 
 本入口观察原持久合同，不执行当前普通根脚本、目标ACTIVE登记与Heartbeat门禁、原消息和receipt裁决，不接收或执行分片，也不清除旧Unknown。自洽历史合同不证明当前普通根仍符合它；实际接收须另行进行当前权威校验和最终桶原子动作。
+
+## 目标接收前的当前普通根复验
+
+`profile.VerifyFanoutAcceptRoot(ctx, request, proof)`接入原`FanoutAcceptRequest`和同一次私有请求绑定的真实`FanoutDeliveryRootProofRecord`，返回不透明`FanoutAcceptRootVerification`。相同公开字段、JSON、外来来源或另一份请求不能替代私有关联；完整RuntimeConfig必须相同，原调用剩余期限最多30秒。
+
+入口先重新只读核对两个既有marker及当前桶证明。原证明字节、摘要、rootAttempt、committedAt和completion ID必须保持，投递游标允许前进、拒绝回退；当前缺席、pending或损坏不补齐。随后只沿本Keyspace重新派生的九键和原三十七参数，执行强制WAITING_CHILDREN的只读采用路径，复验原token、空owner、普通lease缺席、原串行槽责任、定义来源与修订、删除取消、fence、完整等待意图与索引、固定截止及足够保留期。PARALLEL不得占同一Run槽，SERIAL_QUEUE与DISCARD_IF_RUNNING在等待期间仍保留原槽；验证不重新转换创建态或续期。
+
+只有完整ADOPTED五字段回执形成成功观察。`verification.Description()`交付Root、RequestIntentDigest、ProofDigest、BucketDeliveryCursor和CommittedAt的独立值。Root保留本次正精确RedisNow、原WaitDeadlineAt及WAITING_CHILDREN；确定拒绝返回`ErrFanoutAcceptRootRejected`并只保留有限Root.Code。OK、未知、部分或矛盾回复不能成为验证，默认JSON、格式化和结构日志不展开私有材料。
+
+Source覆盖两marker、当前桶读取、普通根脚本、完整解析、defer与终态日志实际退出；取消、超时、EOF、panic或Goexit不提前归还额度。纯只读错误不产生写入Unknown，也不清除旧Unknown，有限事件有抑制和恢复，恢复不等于接收许可。
+
+本结果记录本次观察，不构成跨槽事务或可无限复用的执行权。目标ACTIVE登记、Startup与Heartbeat、原inbox消息和receipt、最终桶裁决及持久接收仍须另行实现；实际接收必须在同次动作刷新全部当前权威，不能只传入此前的成功观察便执行业务。
 
 ## Fanout定向通知定位
 

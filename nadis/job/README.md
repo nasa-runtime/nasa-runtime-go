@@ -1242,7 +1242,17 @@ ctx须存活且剩余期限最多30秒，同一Source额度覆盖全量规划、
 
 已有运行合同读取、全量规划、真实桶动作、整体解释、defer和日志共用同一Source额度，ctx须存活且剩余期限最多30秒。原创建账候选最多6144字段、字段内容合计最多32MiB，附加控制包最多1MiB；全物理来源保持其独立1280字段额度。每批仍完整复验原成员与原账，客户端I/O期限应符合后端和业务预算，超时不证明服务端无副作用或调用已经真实退出。
 
-发送前读取异常为`ErrFanoutCancelCleanupRead`，命令已发送后的I/O、panic、Goexit或畸形整体回包为`ErrFanoutCreatingCancelCleanupUnknown`，Node先停止准入并保留未决，再输出有限日志。部分写入拒绝且不补齐；首次中间批虽已持久完成但调用方未取得真实确认时，也不能凭远端cursor继续。已有真实前批时，可严格采用完整应用的最后一批。成功、采用和注销均不清除旧Unknown，不证明旧Handler及外部I/O已经退出，不提供自动重发或崩溃恢复。共享消息级回收和该来源的显式重入仍须独立合同，现有Rust/Java协调器同source并行仍不受支持。
+发送前读取异常为`ErrFanoutCancelCleanupRead`，命令已发送后的I/O、panic、Goexit或畸形整体回包为`ErrFanoutCreatingCancelCleanupUnknown`，Node先停止准入并保留未决，再输出有限日志。部分写入拒绝且不补齐；首次中间批虽已持久完成但调用方未取得真实确认时，也不能凭远端cursor继续。已有真实前批时，可严格采用完整应用的最后一批。成功、采用和注销均不清除旧Unknown，不证明旧Handler及外部I/O已经退出，不提供自动重发或崩溃恢复。共享消息级回收和该来源的持久显式重入仍须独立合同，现有Rust/Java协调器同source并行仍不受支持。
+
+## 原Add计划创建取消回收后的显式重入材料
+
+`profile.NewFanoutCreatingCancelReentryRequest(beginning, completed)`将原Add计划创建取消的完整末批确认与同身份更高token的新准备冻结为独立`FanoutCreatingCancelReentryRequest`。仅接受同私有Keyspace及完整RuntimeConfig下真实最终OK或ADOPTED；Completed为true，末批与NextCursor覆盖全部原成员，原FANOUT_CREATING及CREATING来源必须保持。部分、拒绝、未知、公开描述、JSON及其它取消来源不能代替真实确认。
+
+意图绑定原完整计划、原Add与取消Actions、物理和独立缺席责任、完整末批确认、已知49字段根摘要与长度，以及新RuntimeConfig和Begin。最终归属向量及摘要必须为空，不把已结束批次的归属材料转换为未来推进权。保留原StartedAt、BatchCompletedAt、ExpireAt和RedisNow；PhysicalCount与AbsentCount仍表示原末批分类，不表示新目标数量。完整编码最多32MiB。
+
+新准备的RunID、FID、RootAttempt、JobName、调度分片、Fanout桶及创建二键必须与原身份一致，实际attemptToken严格更高且不超过精确整数上限。新Worker、Schema、快照、成员数量和失败策略属于新合同，可独立变化。新准备可以早于旧回收完成；构造不会重新授予原创建截止窗口。
+
+构造及`Description()`纯内存，不读取时钟、占Source、访问Redis、替换控制根、开放创建或清除旧Unknown。描述提供独立标量与数组副本，默认JSON、格式化和结构日志不展开私有材料。当前该来源只提供重入材料，尚无持久重入入口；不能以此删除49字段控制根，也不证明旧Handler、I/O或defer已实际退出。共享消息级回收和现有Rust/Java完整协调器同source并行仍不受支持。
 
 ## 取消完成清理材料的当前观察
 

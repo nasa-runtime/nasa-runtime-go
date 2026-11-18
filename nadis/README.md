@@ -4,7 +4,7 @@
 
 `RuntimeProfile.NewFanoutStartRequest`和`FanoutHandlerCatalog.NewStartRequest`沿真实原接收请求冻结原九键二十三参数，`ResolveStartRequest`保持同catalog原函数路由。构造不确认当前分片状态、取得执行权或确认消息，见[Fanout领取原请求](job/README.md#fanout领取原请求)。
 `FanoutHandlerCatalog.Start`提供[首次分片持久领取](job/README.md#fanout首次持久领取)，完整当前门禁后发布fence和租约，只ACK自己的固定组并保留原消息。它返回持久事实；真实Handler调用与本地权威由宿主管理。
-`FanoutHandlerCatalog.NewFanoutAttempt`提供[本地单次attempt](job/README.md#fanout本地attempt)，从自身真实领取结果建立保守单调窗口，支持不可逆撤权及真实在途等待；`LoadExecution`只读复验并交付绑定原owner的不可变Fanout业务上下文。
+`FanoutHandlerCatalog.NewFanoutAttempt`提供[本地单次attempt](job/README.md#fanout本地attempt)，从自身真实领取结果建立保守单调窗口，支持不可逆撤权及真实在途等待；`LoadExecution`只读复验并交付绑定原owner的不可变Fanout业务上下文。 `catalog.NewRenewRequest`可从同私有来源的RUNNING观察冻结[续租定位材料](job/README.md#fanout续租请求)，构造不发送命令。
 
 ## 连接与配置
 

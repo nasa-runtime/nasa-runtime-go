@@ -1753,6 +1753,16 @@ StartPending与AcceptPending各自保留独立列表，成功观察、元数据�
 
 Execution的Checkpoint和CancellationRequested继续共享真实Fanout owner；复制上下文不能绕过撤权或粘性取消。描述及Payload仅提供数据，不代表持续授权，业务外部写入仍须使用原token及稳定ExecutionKey实施fencing和幂等。Fanout Execution.PrepareFanoutRoot在任何控制调用前拒绝递归Fanout。加载不自动调用Handler、借用业务permit、建立跨owner唯一执行责任、续租或完成。
 
+## Fanout续租请求
+
+`catalog.NewRenewRequest(observed)`接受同私有Keyspace读取的完整RUNNING分片观察，按本catalog冻结的Worker声明核对owner、目标NodeIdentity与StartupID、schema、contractRevision及允许编码。attempt及token须为共同正精确整数，token最多MaxPersistentInteger；真实记录已经核对的稳定FID、seq、ExecutionKey及assignmentEpoch/count保持原值。公开描述、JSON、空记录或另一私有来源不能恢复请求。
+
+FanoutRenewRequest.Description交付三键四参数及独立控制描述：键依次为原Fanout shard HASH、桶leases ZSET和桶roots ZSET；参数依次为FID:seq、owner、attemptToken及LeaseMillis。原本地声明、完整RuntimeConfig与私有来源保留在不公开的状态中，IntentDigest绑定配置和控制材料。请求最多MaxFanoutRenewRequestBytes（32KiB），不保存或复制参数正文、快照及消息正文；默认JSON、格式化与slog不展开私有材料。
+
+`catalog.ResolveRenewRequest(request)`仅找回相同私有来源、完整运行参数和原精确声明的函数绑定。同形但重新构造的另一声明不能替换原函数。描述及数组是独立值副本，复制请求共享不可变状态，不调用Handler、取得permit或授予执行权。
+
+本入口是纯请求构造，不读取时钟、确认marker、借用Source或发送续租。历史或已经过期的RUNNING观察仍可形成定位材料，原租约、fence、assignment及取消状态在实际持久操作时仍须重新复验；构造成功不证明当前仍持权，也不延长任何FanoutAttempt或Execution的本地窗口。该请求自身不提供命令重放、批量续租或自动监督。
+
 ## Fanout桶持久取消保护
 
 `profile.RequestFanoutCancel(ctx, fanoutID, reason)`沿冻结来源和原稳定桶关闭新的分片执行权。fanoutID须为原32字符小写hex身份；reason须为1至4096字节、非全空白的UTF-8原文，不自动进入诊断。ctx须存活且剩余期限最多30秒；原profile、来源和输入在首次借用I/O前冻结。基础布局及运行参数必须确认，当前持久根仍须通过有界身份、来源和不可变合同复验；根缺席不重建。

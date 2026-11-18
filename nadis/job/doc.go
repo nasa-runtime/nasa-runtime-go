@@ -50,6 +50,7 @@
 // MarkFanoutCancelReconciled保留原等待或创建权威，核对全部物理终态、原动作和最终历史及当前普通完成后持久标记对账；完整采用保留首次证明和原到期，部分不补且未知先保护，不执行GC或清旧未知。
 // FanoutCancelCleanupRequest只从真实完整对账确认冻结各自原来源、原保留时刻、共同坐标与分批策略；构造不重新计时、执行GC或清旧未知，实际清理仍须当前完整门禁。
 // FanoutPhysicalCancelCleanupPlan仅从真实全物理清理请求冻结完整终态与原批量，Batch派生连续成员及原shard/inbox坐标；全纯内存、独立副本、不占Source，不授予当前游标、消息或整stream删除权。
+// FanoutCreatingCancelCleanupPlan保留原Add计划、全部取消账及物理与独立缺席分类，按原目标派生连续shard/inbox范围；计划与描述纯内存，不占Source、不执行删除或清旧未知。
 // CleanupFanoutPhysicalCancelBatch以同计划真实已知前批推进原连续范围，先CLEANING保护、仅删本批规范shard、最后确认cursor；全部完成后保留44字段CLEANED根，共享inbox及所有group和PEL不变，部分不补且未知先保护。
 // ReadFanoutCancelCleanup沿原来源只读复验当前完整标记与冻结确认，到期观察不授予删除权；读取失败不产生持久Unknown，观察不清旧未知或提供自动恢复闭环。
 // CleanupFanoutAbsentCreationCancel只在真实整桶缺席对账完整且原到期已到时释放载荷，先CLEANING保护、最后CLEANED确认；保留原控制根防止旧写重建，不触碰共享inbox、自动重入或清旧未知。

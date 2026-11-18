@@ -23,7 +23,7 @@ SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移�
 
 > 名称声明：本项目是独立开源项目，与美国国家航空航天局不存在隶属、赞助、认可或官方项目关系，不使用其官方视觉标识。见 [NOTICE](NOTICE)。
 
-`nadis/job`可从真实普通根等待确认冻结首次 Fanout 分片投递计划，并通过 `DeliverFanoutBatch` 显式接入原 Add 参数与已知连续前批，持久建立消息、回执和游标后再通知。当前不提供完整 Fanout 接收、执行或聚合，详见[首次分片持久投递](nadis/job/README.md#fanout首次分片持久投递)。
+`nadis/job`可从真实普通根等待确认冻结首次 Fanout 分片投递计划，并通过 `DeliverFanoutBatch` 显式接入原 Add 参数与已知连续前批，持久建立消息、回执和游标后再通知。当前不提供完整 Fanout 接收、执行或聚合，详见[首次分片持久投递](nadis/job/README.md#fanout首次分片持久投递)。 目标端可通过[定向通知定位](nadis/job/README.md#fanout定向通知定位)冻结本地接收期望，当前持久接收权仍须独立复验。
 
 `nadis/job`支持以真实已知整桶缺席回收和更高token的新准备显式重入：当前普通根与完整旧栅栏复验后，同槽暂存、RENAME替换、watch依次发布，成功沿原Add/Commit继续；部分发布不补写、旧未知不自动清除，现有Rust/Java协调器同source并行不支持。
 

@@ -23,6 +23,16 @@ var renewFanoutShardScript string
 // - request：本catalog原私有来源、完整运行参数及精确Worker声明形成的冻结三键四参数请求。
 // 返回：完整持久OK及取消信号，或带有限Code的确定拒绝；发送后异常整体Unknown，先关新续租和接收领取准入并留账。不重发、补索引、ACK消息或延长任何FanoutAttempt窗口，完整回执不因随后调用取消丢弃。
 func (c *FanoutHandlerCatalog) Renew(ctx context.Context, request *FanoutRenewRequest) (result *FanoutRenewResult, err error) {
+	return c.renewFanout(ctx, request, nil)
+}
+
+// renewFanout 业务作用：在单次真实持久续租责任内先交付本地保护，再输出终态诊断，并可附加原owner的只读新窗证据。
+// 参数说明：
+// - ctx：已裁剪至原owner窗口或原Raw预算的总调用期限。
+// - request：原catalog精确绑定的冻结续租控制。
+// - observer：仅本地owner路径持有的私有责任；nil保持公开Raw只交付持久事实。
+// 返回：原持久事实与Raw错误；附加只读证据失败只关闭owner，不把已确认事实转换为Unknown。
+func (c *FanoutHandlerCatalog) renewFanout(ctx context.Context, request *FanoutRenewRequest, observer *fanoutRenewal) (result *FanoutRenewResult, err error) {
 	if c == nil || c.state == nil {
 		return nil, ErrFanoutHandlerCatalog
 	}
@@ -38,6 +48,7 @@ func (c *FanoutHandlerCatalog) Renew(ctx context.Context, request *FanoutRenewRe
 	select {
 	case s.layout.source.slots <- struct{}{}:
 	default:
+		observer.protect(nil, ErrSourceBusy)
 		c.state.observeFanoutRenew(nil, ErrSourceBusy)
 		return nil, ErrSourceBusy
 	}
@@ -49,6 +60,7 @@ func (c *FanoutHandlerCatalog) Renew(ctx context.Context, request *FanoutRenewRe
 	control.mu.Lock()
 	if control.stopped {
 		control.mu.Unlock()
+		observer.protect(nil, ErrFanoutRenewClosed)
 		c.state.observeFanoutRenew(nil, ErrFanoutRenewClosed)
 		return nil, ErrFanoutRenewClosed
 	}
@@ -68,6 +80,8 @@ func (c *FanoutHandlerCatalog) Renew(ctx context.Context, request *FanoutRenewRe
 				err = ErrFanoutRenewUnknown
 			}
 		}
+		// 本地旧窗口、取消和异常必须在任何终态日志之前生效，阻塞诊断不能继续放行业务。
+		observer.protect(result, err)
 		if sent && err == ErrFanoutRenewUnknown {
 			c.state.protectFanoutRenewUnknown(ctx, r)
 		}
@@ -104,6 +118,9 @@ func (c *FanoutHandlerCatalog) Renew(ctx context.Context, request *FanoutRenewRe
 		result, err = parseFanoutRenewReply(raw, r.config.LeaseMillis)
 	}
 	completed = true
+	if observer != nil {
+		observer.refresh(ctx, result, err)
+	}
 	return result, err
 }
 

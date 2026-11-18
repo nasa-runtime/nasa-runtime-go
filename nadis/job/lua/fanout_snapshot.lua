@@ -71,6 +71,8 @@ if #candidates > limit * 2 then
     return {'CANDIDATE_LIMIT'}
 end
 local members = {}
+-- 已有租约必须看到同Node全部兼容存活Startup，不能因新启动暂未就绪而沿用较旧执行权；普通快照仍只选ACTIVE。
+local existingLease = #ARGV == 15 and ARGV[14] == 'EXISTING_LEASE' and ARGV[15] == ARGV[8]
 for index = 1, #candidates, 2 do
     local executorId = candidates[index]
     if not name(executorId, 386) then
@@ -96,7 +98,7 @@ for index = 1, #candidates, 2 do
         end
         local liveExpiry = tonumber(redis.call('ZSCORE', KEYS[1], executorId))
         -- 主记录和两个索引都须仍活跃；缺席或过期是不可选，不由快照读取重新发布资格。
-        if state == 'ACTIVE' and ready == 'true' and expireAt > now and liveExpiry and liveExpiry > now then
+        if (existingLease or (state == 'ACTIVE' and ready == 'true')) and expireAt > now and liveExpiry and liveExpiry > now then
             if liveExpiry > maximum or liveExpiry % 1 ~= 0 or liveExpiry > expireAt or capExpiry > expireAt then
                 return {'STORAGE_MISMATCH'}
             end

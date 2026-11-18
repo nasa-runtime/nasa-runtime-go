@@ -88,15 +88,6 @@ func (c *FanoutHandlerCatalog) NewRenewRequest(observed *FanoutShardRecord) (*Fa
 	if !allowed {
 		return nil, ErrFanoutRenewRequest
 	}
-	k := &Keyspace{state: d.keyspace}
-	indices, err := k.Fanout(v.Bucket)
-	if err != nil {
-		return nil, ErrFanoutRenewRequest
-	}
-	shard, err := k.FanoutShard(v.FanoutID, v.Seq)
-	if err != nil {
-		return nil, ErrFanoutRenewRequest
-	}
 	description := FanoutRenewRequestDescription{
 		Qualifier:          v.Qualifier,
 		Namespace:          v.Namespace,
@@ -119,17 +110,37 @@ func (c *FanoutHandlerCatalog) NewRenewRequest(observed *FanoutShardRecord) (*Fa
 		Attempt:            v.Attempt,
 		AttemptToken:       token,
 		Owner:              v.Owner,
-		Keys: [3]string{
-			shard,
-			indices.Leases,
-			indices.Roots,
-		},
-		Arguments: [4]string{
-			v.FanoutID + ":" + strconv.FormatInt(v.Seq, 10),
-			v.Owner,
-			strconv.FormatInt(token, 10),
-			strconv.FormatInt(d.config.LeaseMillis, 10),
-		},
+	}
+	return freezeFanoutRenewRequest(d, description)
+}
+
+// freezeFanoutRenewRequest 业务作用：让真实分片观察和原本地owner共用同一续租坐标与配置摘要冻结规则，内部来源由各入口分别验证。
+// 参数说明：
+// - d：原精确Worker声明，不从公开描述恢复。
+// - description：已由原私有观察或领取链核对的控制身份，不含业务正文。
+// 返回：固定三键四参数及有界摘要；坐标或材料预算异常拒绝，无时钟或持久副作用。
+func freezeFanoutRenewRequest(d *executorDeclarationState, description FanoutRenewRequestDescription) (*FanoutRenewRequest, error) {
+	k := &Keyspace{
+		state: d.keyspace,
+	}
+	indices, err := k.Fanout(description.Bucket)
+	if err != nil {
+		return nil, ErrFanoutRenewRequest
+	}
+	shard, err := k.FanoutShard(description.FanoutID, description.Seq)
+	if err != nil {
+		return nil, ErrFanoutRenewRequest
+	}
+	description.Keys = [3]string{
+		shard,
+		indices.Leases,
+		indices.Roots,
+	}
+	description.Arguments = [4]string{
+		description.FanoutID + ":" + strconv.FormatInt(description.Seq, 10),
+		description.Owner,
+		strconv.FormatInt(description.AttemptToken, 10),
+		strconv.FormatInt(d.config.LeaseMillis, 10),
 	}
 	material, err := json.Marshal(struct {
 		Config  RuntimeConfig

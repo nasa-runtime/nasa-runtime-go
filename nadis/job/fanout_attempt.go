@@ -29,6 +29,7 @@ type fanoutAttemptState struct {
 	request          *fanoutStartRequestState
 	started          bool
 	busy             bool
+	renewing         bool
 	done             chan struct{}
 	callContext      context.Context
 	revoked          bool
@@ -41,7 +42,7 @@ type fanoutAttemptState struct {
 	leaseUntil       int64
 	startedAt        int64
 	execution        *executionState
-	events           [7]nalog.EventGate
+	events           [8]nalog.EventGate
 	executionEvents  [16]nalog.EventGate
 }
 
@@ -155,6 +156,7 @@ func (s *fanoutAttemptState) beginFanoutCallLocked(ctx context.Context) time.Tim
 func (s *fanoutAttemptState) endFanoutCall() {
 	s.mu.Lock()
 	s.busy = false
+	s.renewing = false
 	s.callContext = nil
 	close(s.done)
 	s.mu.Unlock()

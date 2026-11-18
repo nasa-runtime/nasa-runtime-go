@@ -58,8 +58,9 @@ if not state or (state ~= 'ACTIVE' and state ~= 'DRAINING' and state ~= 'FANOUT_
         or (ready ~= 'true' and ready ~= 'false') then
     return {failure or 'STORAGE_MISMATCH'}
 end
--- 排干或撤回就绪不能因仍留在索引中而接收新任务，读取过程不得重新发布ACTIVE。
-if state ~= 'ACTIVE' or ready ~= 'true' then
+-- 原RUNNING可在DRAINING期间排干；普通接收仍要求ACTIVE且就绪，任何读取都不能重新发布ACTIVE。
+local existingLease = #ARGV == 15 and ARGV[14] == 'EXISTING_LEASE' and ARGV[15] == ARGV[8]
+if not (state == 'ACTIVE' and ready == 'true') and not (existingLease and state == 'DRAINING') then
     return {'NOT_ACTIVE'}
 end
 local expiry = integer(field(KEYS[5], 'expireAt', 16), false)
@@ -101,7 +102,7 @@ end
 if not member then
     return {'NOT_ACTIVE'}
 end
--- 仅确认旧进程仍ACTIVE也不足以授权，同Node最高修订的唯一当前Startup必须仍是原接收者。
+-- 仅确认旧进程存活不足以授权，同Node最高修订的唯一当前Startup必须仍是原接收者。
 if selected[member + 1] ~= ARGV[8] or selected[member + 2] ~= ARGV[9]
         or selected[member + 3] ~= ARGV[10] then
     return {'STALE_TARGET'}

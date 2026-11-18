@@ -19,7 +19,7 @@ type FanoutAttemptStatus struct {
 
 // Checkpoint 业务作用：在业务安全点复验本地单调窗口和永久撤权标记，拒绝失权后的新副作用。
 // 参数说明: 无。
-// 返回：本owner当前命令及全部日志已经退出且该观察时刻可用时nil；仍在交付返回ErrFanoutAttemptBusy；未领取、取消、过期或撤权分别拒绝。不锁住外部业务，后续写入仍须使用fencing及业务幂等。
+// 返回：当前旧窗口可用时nil；续租在途仍只使用旧窗口，Start或Load尚未交付返回ErrFanoutAttemptBusy；未领取、取消、过期或撤权分别拒绝。不锁住外部业务，后续写入仍须使用fencing及业务幂等。
 func (a *FanoutAttempt) Checkpoint() error {
 	if a == nil || a.state == nil {
 		return ErrFanoutAttempt
@@ -27,7 +27,7 @@ func (a *FanoutAttempt) Checkpoint() error {
 	s := a.state
 	s.mu.Lock()
 	err := s.fanoutAuthorityErrorLocked(time.Now())
-	if err == nil && s.busy {
+	if err == nil && s.busy && !s.renewing {
 		err = ErrFanoutAttemptBusy
 	}
 	s.mu.Unlock()

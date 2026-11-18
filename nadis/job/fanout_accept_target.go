@@ -23,7 +23,8 @@ var verifyFanoutAcceptTargetTail string
 
 // 同一原子registry观察只使用一份规范TIME，候选选择与明确目标不能依赖两份不同的时钟解释。
 const fanoutAcceptTargetPrefix = `
-if #KEYS ~= 6 or #ARGV ~= 13 then
+if #KEYS ~= 6 or (#ARGV ~= 13 and #ARGV ~= 15)
+        or (#ARGV == 15 and (ARGV[14] ~= 'EXISTING_LEASE' or ARGV[15] ~= ARGV[8])) then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991
@@ -161,6 +162,17 @@ func (p *RuntimeProfile) VerifyFanoutAcceptTarget(ctx context.Context, request *
 // - plan：从本地真实声明冻结的完整候选与Worker合同。
 // 返回：完整当前目标观察或固定只读错误，不自行取得额度、输出日志或制造Unknown。
 func (s *runtimeProfileState) verifyFanoutAcceptTarget(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan) (*FanoutAcceptTargetVerification, error) {
+	return s.verifyFanoutCurrentTarget(ctx, request, plan, false)
+}
+
+// verifyFanoutCurrentTarget 业务作用：以完整当前选举区分新接收资格与原RUNNING租约的排干资格，排干不发布新工作。
+// 参数说明：
+// - ctx：仍受原窗口约束的同次有界期限。
+// - request：原私有接收链，目标不能由公开材料替换。
+// - plan：原声明冻结的完整合同及候选预算。
+// - existingLease：仅原owner续租路径允许DRAINING目标继续已有责任，并把所有兼容存活Startup纳入唯一性裁决。
+// 返回：原明确目标的当前观察或固定拒绝；不写状态、不续心跳、不产生持久Unknown。
+func (s *runtimeProfileState) verifyFanoutCurrentTarget(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan, existingLease bool) (*FanoutAcceptTargetVerification, error) {
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
 	}
@@ -172,6 +184,9 @@ func (s *runtimeProfileState) verifyFanoutAcceptTarget(ctx context.Context, requ
 	args = append(args, d.Identity.NodeIdentity, d.Identity.ExecutorID, d.Identity.StartupID, d.Identity.ApplicationName,
 		strconv.FormatInt(request.description.TargetHeartbeatRevision, 10), d.WireCodecs, d.CanonicalDigest,
 	)
+	if existingLease {
+		args = append(args, "EXISTING_LEASE", d.Identity.ExecutorID)
+	}
 	raw, readErr := s.layout.source.client.Eval(ctx, verifyFanoutAcceptTargetScript, keys, args...).Result()
 	if ctx.Err() != nil {
 		return nil, ErrLayoutContext

@@ -2513,3 +2513,10 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 执行共同布局与运行参数确认、命令元数据探测、定义登记及期望版本管理、逐分片准入、定义/Run快照读取、幂等手工Run创建、有界到期观察、本地误触发计划及单项与批量到期触发；
 还提供固定Worker集合的显式执行器登记、单Worker能力退役、冻结请求心跳、普通节点受管HeartbeatLoop、单调存活预算与过期撤权、全量注销、有界两阶段注册表回收、兼容能力快照、普通Run冻结请求与持久领取、续租、完成、恢复、延后和取消，以及Fanout根及分片原子投影。冻结Handler绑定、受管真实执行与自动租约续期、PEL优先单条Dispatch消费及受管DispatchLoop、显式ScheduleScanner与RunRecoveryScanner轮次、普通MaintenanceLoop、visible提升、持久标记收敛及保留历史的tombstone索引退出提供显式入口。OrdinaryNode连接普通任务的私有登记、心跳、消费、维护及真实排干，宿主仍管理共享定义及持久未知核对；Fanout跨槽协调执行和未知事实自动清账尚未提供。
 这些协议值不能单独建立混合语言运行节点，不能从读取名称相同推导运行时已经互通。
+
+
+## 新创建根的显式重入采用边界
+
+`BeginFanoutAfterCleanup`、`BeginFanoutAfterPhysicalCancelCleanup`和`BeginFanoutAfterCreatingCancelCleanup`分别保留各自取消来源，只在同一新Begin完整合同、当前普通根权威和原窗口下只读采用新CREATING。新根仅允许正常Begin控制、Add计划的`shardPlanDigest`、`shardPlanBatchSize`、`shardPlanBatchCount`、`shardPlanPayloadBytes`及按新成员总数限定的`shardBatch:`标记；合法Add进度可继续采用并完成原Commit。
+
+额外取消、清理、对账、提交或能力动作控制及未知字段均拒绝，不能以共同字段候选或旧阶段名单推导当前权限。检查只访问有限已知字段并核对完整字段数量，不枚举未知字段名或读取其正文。拒绝不删除额外字段、重置进度、补齐watch或清除旧Unknown；新成员总数可以独立于旧代变化。

@@ -35,8 +35,8 @@ local function integer(text)
     return value
 end
 
-local total = integer(oldArgs[10])
-if not total or total > 1024 or #KEYS ~= 8 + total then
+local total, nextTotal = integer(oldArgs[10]), integer(newArgs[10])
+if not total or total > 1024 or not nextTotal or nextTotal > 1024 or #KEYS ~= 8 + total then
     return {'LIMIT'}
 end
 local cleaned, observed = integer(ARGV[73]), integer(ARGV[74])
@@ -80,16 +80,56 @@ if redis.call('HSTRLEN', KEYS[1], 'state') > 16 then
 end
 local state = redis.call('HGET', KEYS[1], 'state')
 if state == 'CREATING' then
-    -- 已发布的新代只允许原Begin的完整只读采用；旧回收残留或未退出暂存不能被采用掩盖。
-    for _, name in ipairs({'cleanupIntentDigest', 'cleanupStartedAt', 'cleanupCompletedAt', 'cleanupAttemptToken',
-            'cleanupRuntimeDigest', 'cleanupCursor', 'reconciliationIntentDigest', 'reconciledAt',
-            'protocolVersion', 'cancelCursor', 'cancelReason', 'finishedAt', 'expireAt',
-            'reconciliationStartedAt', 'reconciliationRootObservedAt', 'reconciliationRootHandoffDigest',
-            'reconciliationProofWindowMillis', 'reconciliationCompletedDigest', 'reconciliationCompletedAt'}) do
-        if redis.call('HEXISTS', KEYS[1], name) ~= 0 then
-            return {'INTENT_MISMATCH'}
+    -- 创建阶段只接受原Begin与Add可产生的控制，旧取消、提交或能力动作残留不能借只读采用获得认可。
+    local allowed = {
+        beginIntentDigest = true,
+        cancelledCount = true,
+        contractRevision = true,
+        createDeadlineAt = true,
+        createTimeoutMs = true,
+        createdAt = true,
+        createdShardCount = true,
+        deadCount = true,
+        deliveryCursor = true,
+        failedCount = true,
+        failurePolicy = true,
+        fanoutId = true,
+        fanoutReceiptMaxRetries = true,
+        fanoutReceiptTimeoutMs = true,
+        nextWatchAt = true,
+        rootAttempt = true,
+        rootJobName = true,
+        rootPrepareIntentDigest = true,
+        rootRunId = true,
+        rootScheduleShard = true,
+        schedulerQualifier = true,
+        schemaId = true,
+        shardPlanBatchCount = true,
+        shardPlanBatchSize = true,
+        shardPlanDigest = true,
+        shardPlanPayloadBytes = true,
+        shardTotal = true,
+        skippedCount = true,
+        snapshotId = true,
+        snapshotPayload = true,
+        state = true,
+        successCount = true,
+        wireCodec = true,
+        workerName = true,
+    }
+    for index = 0, nextTotal - 1 do
+        allowed['shardBatch:' .. string.format('%.0f', index)] = true
+    end
+    local found = 0
+    for name in pairs(allowed) do
+        if redis.call('HEXISTS', KEYS[1], name) == 1 then
+            found = found + 1
         end
     end
+    if redis.call('HLEN', KEYS[1]) ~= found then
+        return {'INTENT_MISMATCH'}
+    end
+
     local KEYS, ARGV = {oldKeys[1], oldKeys[2]}, newArgs
 
     -- adopt 业务作用：只采用完整同意图的新创建根，保持正常Begin原有合同、进度和watch门禁。

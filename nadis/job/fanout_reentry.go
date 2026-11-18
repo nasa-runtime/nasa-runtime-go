@@ -23,6 +23,7 @@ var beginFanoutAfterCleanupScript = strings.NewReplacer(
 // - ctx：存活且剩余期限最多30秒的整次预算，包含原根证明、桶命令、解释及最终日志。
 // - request：本私有来源及完整配置下真实旧GC确认与更高token的新Begin共同冻结的请求。
 // 返回：完整OK或只读ADOPTED继续原Add/Commit私有链；根证明不可用不发送桶动作，桶发送后异常为Unknown并先保护Node。暂存或部分watch不补齐，不重设窗口、不清旧未知，不授予旧协调器同源并行资格。
+// 采用边界：新根仅允许正常Begin与Add控制和新成员数以内的批次标记，额外旧阶段或未知字段拒绝且不补写。
 func (p *RuntimeProfile) BeginFanoutAfterCleanup(ctx context.Context, request *FanoutReentryRequest) (result *FanoutBeginResult, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile

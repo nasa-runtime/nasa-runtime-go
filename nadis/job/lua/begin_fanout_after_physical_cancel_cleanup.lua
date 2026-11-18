@@ -104,23 +104,43 @@ if redis.call('HSTRLEN', KEYS[1], 'state') > 16 then
 end
 local state = redis.call('HGET', KEYS[1], 'state')
 if state == 'CREATING' then
-    local allowed = {}
-    for _, name in ipairs(spec.RootCandidates) do
-        if type(name) ~= 'string' or #name == 0 or #name > 128 then
-            return {'LIMIT'}
-        end
-        if string.sub(name, 1, 7) == 'cleanup' or string.sub(name, 1, 9) == 'reconcili'
-                or name == 'reconciledAt' or string.sub(name, 1, 12) == 'cancelAction'
-                or string.sub(name, 1, 18) == 'cancelFinalization' or name == 'protocolVersion'
-                or name == 'cancelCursor' or name == 'cancelReason' or name == 'finishedAt' or name == 'expireAt' then
-            -- 新根与任何旧回收、取消或对账控制并存不属于完整原子替换，不借采用清理残留。
-            if redis.call('HEXISTS', KEYS[1], name) ~= 0 then
-                return {'INTENT_MISMATCH'}
-            end
-        elseif not string.match(name, '^shardBatch:') then
-            allowed[name] = true
-        end
-    end
+    -- 创建阶段只接受原Begin与Add可产生的控制，旧取消、提交或能力动作残留不能借只读采用获得认可。
+    local allowed = {
+        beginIntentDigest = true,
+        cancelledCount = true,
+        contractRevision = true,
+        createDeadlineAt = true,
+        createTimeoutMs = true,
+        createdAt = true,
+        createdShardCount = true,
+        deadCount = true,
+        deliveryCursor = true,
+        failedCount = true,
+        failurePolicy = true,
+        fanoutId = true,
+        fanoutReceiptMaxRetries = true,
+        fanoutReceiptTimeoutMs = true,
+        nextWatchAt = true,
+        rootAttempt = true,
+        rootJobName = true,
+        rootPrepareIntentDigest = true,
+        rootRunId = true,
+        rootScheduleShard = true,
+        schedulerQualifier = true,
+        schemaId = true,
+        shardPlanBatchCount = true,
+        shardPlanBatchSize = true,
+        shardPlanDigest = true,
+        shardPlanPayloadBytes = true,
+        shardTotal = true,
+        skippedCount = true,
+        snapshotId = true,
+        snapshotPayload = true,
+        state = true,
+        successCount = true,
+        wireCodec = true,
+        workerName = true,
+    }
     for index = 0, nextTotal - 1 do
         allowed['shardBatch:' .. string.format('%.0f', index)] = true
     end

@@ -130,3 +130,6 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 ## 许可证
 
 采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可证，使用者可选择其一。许可说明见 [LICENSE](LICENSE)。
+
+
+显式重入的新创建根采用拒绝旧阶段控制和未知字段，保留合法Add进度及其后续Commit；各取消来源的私有权威保持独立。

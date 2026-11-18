@@ -161,7 +161,8 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 		if record.description.State == StateRunning {
 			value, parseErr := runRecordInteger(text)
 			lease := s.description.Config.LeaseMillis
-			if !present || text == "" || parseErr != nil || value <= 0 || value < record.description.StartVisibleAt || value > MaxPersistentInteger-lease || record.description.LeaseUntil != value+lease {
+			// 当前截止可以由已确认续租推进，最初startedAt仍须成立；最终同槽门禁继续限制未来跨度和索引。
+			if !present || text == "" || parseErr != nil || value <= 0 || value < record.description.StartVisibleAt || value > MaxPersistentInteger-lease || record.description.LeaseUntil < value+lease {
 				return nil, ErrFanoutAcceptMaterial
 			}
 			material.startedAt = value

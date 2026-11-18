@@ -97,7 +97,7 @@ func (c *FanoutHandlerCatalog) StartPending() ([]FanoutStartPendingDescription, 
 	return values, nil
 }
 
-// parseFanoutStartReply 业务作用：仅让完整首次租约或同owner原租约成为事实，畸形、矛盾或部分ACK均保留未知。
+// parseFanoutStartReply 业务作用：仅让完整首次租约或同owner当前存活租约成为事实，畸形、矛盾或部分ACK均保留未知。
 // 参数说明：
 // - raw：本次真实桶命令的原始回执，不调用动态格式化方法。
 // - request：本次入口固定的私有领取请求。
@@ -147,11 +147,11 @@ func parseFanoutStartReply(raw any, request *fanoutStartRequestState, material *
 	attempt, token, now, leaseUntil, startedAt := values[0], values[1], values[2], values[3], values[4]
 	config := request.accept.notification.config
 	if attempt != 1 || token != 1 || startedAt < material.record.description.StartVisibleAt || startedAt > now ||
-		startedAt > MaxPersistentInteger-config.LeaseMillis || leaseUntil != startedAt+config.LeaseMillis || leaseUntil <= now ||
+		startedAt > MaxPersistentInteger-config.LeaseMillis || leaseUntil < startedAt+config.LeaseMillis || leaseUntil <= now || leaseUntil-now > config.LeaseMillis ||
 		now >= root.description.Root.WaitDeadlineAt || now >= target.description.ValidUntil ||
 		now < root.description.Root.RedisNow-config.ClockDriftAllowanceMillis || now-root.description.Root.RedisNow > budget+config.ClockDriftAllowanceMillis ||
 		now < target.description.RedisNow-config.ClockDriftAllowanceMillis || now-target.description.RedisNow > budget+config.ClockDriftAllowanceMillis ||
-		code == "STARTED" && (material.record.description.State != StateReceived || startedAt != now) ||
+		code == "STARTED" && (material.record.description.State != StateReceived || startedAt != now || leaseUntil != startedAt+config.LeaseMillis) ||
 		code == "ADOPTED" && (material.record.description.State != StateRunning || startedAt != material.startedAt || leaseUntil != material.record.description.LeaseUntil) {
 		return nil, ErrFanoutStartUnknown
 	}

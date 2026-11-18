@@ -367,12 +367,13 @@ for seq = 0, total - 1 do
             else
                 local startedAt = number(key, 'startedAt')
                 local leaseUntil = number(key, 'leaseUntil')
-                -- 这里只观察完整历史以继续发布，不续期或恢复该片执行权；到期后的恢复仍由独立入口裁决。
+                -- 续租可推进当前截止但不改变首次startedAt；这里只观察有界完整历史继续发布，不恢复该片执行权。
                 if readyScore or not fences[seq] or field(key, 'attempt', 1) ~= '1'
                         or field(key, 'attemptToken', 1) ~= '1'
                         or field(key, 'owner', string.len(receiver)) ~= receiver
                         or startedAt < visibleAt or startedAt > now or startedAt > maximum - lease
-                        or leaseUntil ~= startedAt + lease or tonumber(leaseScore) ~= leaseUntil
+                        or leaseUntil < startedAt + lease or leaseUntil - now > lease
+                        or tonumber(leaseScore) ~= leaseUntil
                         or redis.call('HLEN', key) ~= 35 then
                     return {failure or 'STORAGE_MISMATCH'}
                 end

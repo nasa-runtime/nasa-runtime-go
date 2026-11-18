@@ -295,12 +295,12 @@ if p.Starting == true then
         startedAt = integer(p.StartedAt, false)
         leaseUntil = integer(p.Shard.leaseUntil, false)
         if not startedAt or startedAt < visible or startedAt > now or startedAt > maximum - lease
-                or not leaseUntil or leaseUntil ~= startedAt + lease
+                or not leaseUntil or leaseUntil < startedAt + lease or leaseUntil - now > lease
                 or p.Shard.attempt ~= '1' or p.Shard.attemptToken ~= '1'
                 or p.Shard.owner ~= ARGV[4] or tonumber(leaseScore) ~= leaseUntil then
             return {'STORAGE_MISMATCH'}
         end
-        -- 只观察原租约，过期不ACK、不改索引，更不能用采用延长或复活旧token。
+        -- 只观察当前已持久截止，采用本身不续期；过期不ACK、不改索引，也不能复活旧token。
         if leaseUntil <= now then
             return {'LEASE_EXPIRED'}
         end

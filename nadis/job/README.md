@@ -40,6 +40,7 @@ RuntimeProfile.NewFanoutDeliveryPlan从真实普通根等待确认冻结首次�
 RuntimeProfile.DeliverFanoutBatch接入同一原Add参数与已知连续前批，完整当前复验后先随pending保存有界普通根证明，再持久建立inbox和receipt、发布游标与通知；部分状态不补齐。
 RuntimeProfile.ParseFanoutNotification把匹配本地Fanout声明与定向频道的有界四字段信封冻结为定位材料，构造不接收或执行分片。
 RuntimeProfile.NewFanoutAcceptRequest将原通知与同私有来源的待接收分片观察绑定为原请求，只保留有界元数据和参数摘要。
+RuntimeProfile.ReadFanoutDeliveryRootProof沿原接收请求有界读取已发布普通根合同，重新核对来源、配置及全部路由，读取不授予当前接收权。
 RuntimeProfile.RequestFanoutCancel先持久将桶转入CANCELLING以关闭新执行权，再建立取消watch；保护确认不代表运行中分片已退出或普通根已完成。
 RuntimeProfile.ReadFanoutCancelBatch只读冻结当前取消游标范围的路由及租约元数据，保留原共同键参数，不读取业务正文，也不推进取消或声明物理完成。
 RuntimeProfile.NewFanoutCancelBatchRequest保留原完整观察并固定请求意图摘要，构造不重新选择目标或访问Redis；后续执行仍须当前权威门禁。
@@ -1584,7 +1585,19 @@ ADOPTED只接受当前恰好完成本批、规范完整原账、每条原ID的�
 
 后续批次和严格只读采用必须逐字节匹配同一原证明与摘要。首批遇预存任一证明字段会拒绝；已有投递缺少、变更或超量证明时也会拒绝，不自动补写、替换或继续发布。证明保留原token、来源与合同、串行责任和固定等待截止，不按下一批或重复调用重新计时；当前普通根仍在每次投递前独立只读复验。
 
-这些材料记录原投递合同，摘要提供字节一致性见证，不是签名或接收权。当前尚不提供目标端的证明读取与核验入口，也不进行目标登记检查、持久接收或执行。通知、历史证明或自洽JSON均不能代替当前普通根与桶、目标登记和原消息回执的完整校验；同源协调仍须保持现有明确边界。
+这些材料记录原投递合同，摘要提供字节一致性见证，不是签名或接收权。目标端可显式[读取原投递证明](#目标端读取投递普通根证明)，当前普通根核验与目标登记检查、持久接收或执行仍须另行实现。通知、历史证明或自洽JSON均不能代替当前普通根与桶、目标登记和原消息回执的完整校验；同源协调仍须保持现有明确边界。
+
+## 目标端读取投递普通根证明
+
+`profile.ReadFanoutDeliveryRootProof(ctx, request)`沿同私有Keyspace及完整RuntimeConfig的真实`FanoutAcceptRequest`读取`FanoutDeliveryRootProofRecord`。原调用须存活且剩余期限最多30秒。入口只读核对既有布局与runtime marker，再在单桶原子读取最多16KiB证明、摘要和固定根元数据；不创建marker、读取快照或参数正文。
+
+根须仍为COMMITTED，来源、FID、RootRunID、SnapshotID、目标Worker合同及总数匹配原请求，原序号须属于已完整发布的前缀。根缺席或序号尚未完整投递时返回nil、nil；pending、单边证明、已有证明却为零发布游标、字段缺失、类型异常或超量均拒绝，不补写。完整读取仍核对规范唯一JSON、SHA-256、完整配置与指纹、原originExecutorID、全部三十七参数的形状与关系、固定等待加法及根元数据，并从本Keyspace重新计算普通根调度分片与全部九坐标。
+
+`record.Description()`交付完整配置、指纹、九键三十七参数、ProofDigest、RootAttempt、CommittedAt、CompletionID、DeliveryCursor和RequestIntentDigest的独立值副本。默认JSON、格式化与结构日志保持不透明。历史最大整数时刻按原精确纪元保留；读取不依靠本地墙钟改写或续期原窗口。
+
+Source从marker读取覆盖真实I/O、JSON与摘要和路由验证、defer与终态日志全部实际退出。取消或超时不会提前归还仍在读取的额度；固定原因事件限频并报告完整读取后的恢复，不输出证明、控制令牌、身份、参数或原始错误。
+
+本入口观察原持久合同，不执行当前普通根脚本、目标ACTIVE登记与Heartbeat门禁、原消息和receipt裁决，不接收或执行分片，也不清除旧Unknown。自洽历史合同不证明当前普通根仍符合它；实际接收须另行进行当前权威校验和最终桶原子动作。
 
 ## Fanout定向通知定位
 

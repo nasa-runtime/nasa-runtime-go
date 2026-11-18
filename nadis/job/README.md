@@ -1697,6 +1697,18 @@ Source覆盖marker、完整选择、解释及终态日志真实退出，取消�
 
 本入口确认持久接收，不调用Handler、不取得业务permit、不授予执行、续租或完成权。Fanout执行上下文、start、执行监督、续租、finish、watch、聚合与共享消息和投递账的终态责任仍须显式接线。
 
+## Fanout领取原请求
+
+`profile.NewFanoutStartRequest(acceptRequest)`沿原私有Keyspace、完整RuntimeConfig和FANOUT_ONLY/FanoutCapable声明冻结领取材料。原接收请求只提供不可改绑的历史消息、目标与参数见证；构造不读取当前RECEIVED、登记或普通根状态，不证明可以领取执行权。
+
+`catalog.NewStartRequest(acceptRequest)`还要求接收请求来自本catalog精确原声明。`catalog.ResolveStartRequest(request)`返回原函数引用和独立声明wrapper；同名合同的另一声明、公开描述或JSON不能替代该关系。纯构造和函数路由不借Source、不读时钟或Redis，不因owner已停止而重新开放执行入口。
+
+材料保留原接收元数据、ParameterBytes与ParameterDigest，不保存参数正文。九个键依次为shard、leases、ready、root、receipts、root、inbox、completion、root；原二十三参数包含Worker、ShardRunID、ExecutorID、messageID、原LeaseMillis、PARALLEL、零串行积压、MinScanIntervalMillis、固定组`redis-job-fanout`、FanoutRetentionMillis、FANOUT、NodeIdentity、assignmentEpoch、FID、seq、ExecutionKey、两个空保留项、qualifier、protocol、contractRevision、schema和codec集合。原root重复键及空项保持精确顺序，不通过普通Run请求推断。
+
+完整配置和请求摘要材料限制为MaxFanoutStartRequestBytes，即32KiB。`Description()`交付原接收描述、九键与二十三参数数组和IntentDigest的独立值；修改副本不改变原请求。空请求或不成立的profile私有关系返回ErrFanoutStartRequest，空profile保留ErrRuntimeProfile；catalog绑定不成立保留ErrFanoutHandlerCatalog。默认JSON、格式化和slog不展开原材料。共同精确整数域内的epoch和完整uint64消息ID保留原规范文本；纯数据请求不扩大当前持久接收支持的分配范围。
+
+本入口不订阅、创建组、ACK或XDEL消息，不保留业务permit、分配attempt/token、开放checkpoint或调用Handler。历史接收和领取意图不能作为当前持久权威；Fanout持久start、真实执行上下文、租约监督与完成仍须显式提供。
+
 ## Fanout桶持久取消保护
 
 `profile.RequestFanoutCancel(ctx, fanoutID, reason)`沿冻结来源和原稳定桶关闭新的分片执行权。fanoutID须为原32字符小写hex身份；reason须为1至4096字节、非全空白的UTF-8原文，不自动进入诊断。ctx须存活且剩余期限最多30秒；原profile、来源和输入在首次借用I/O前冻结。基础布局及运行参数必须确认，当前持久根仍须通过有界身份、来源和不可变合同复验；根缺席不重建。

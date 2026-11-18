@@ -2,6 +2,8 @@
 
 提供 Redis 批次命令、微批、锁、选主、Pub/Sub、Snowflake 编号与消息分区协调。导入 `nasa/nadis`，搜索和分区消费分别导入子包。
 
+`RuntimeProfile.NewFanoutStartRequest`和`FanoutHandlerCatalog.NewStartRequest`沿真实原接收请求冻结原九键二十三参数，`ResolveStartRequest`保持同catalog原函数路由。构造不确认当前分片状态、取得执行权或确认消息，见[Fanout领取原请求](job/README.md#fanout领取原请求)。
+
 ## 连接与配置
 
 宿主创建 `go-redis/v9` 客户端，配置认证、TLS、连接池、I/O 期限及重试，再显式注入组件。这里没有统一的 Redis YAML 加载器或自动创建连接的应用目录。共享客户端必须有唯一关闭者，依赖它的任务真实退出后才关闭。

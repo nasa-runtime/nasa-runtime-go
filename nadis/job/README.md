@@ -1170,7 +1170,7 @@ CREATED、QUEUED、BLOCKED及RETRY_WAIT在没有活动owner或租约时直接进
 
 构造和Description均纯内存，不访问Redis或读取时钟，不重新取得证明窗口、不修改原保留期。原合法晚对账的ReconciledAt可以晚于ExpireAt，历史采用的RedisNow可以达到MaxPersistentInteger；请求保存这些纪元整数，不转换为本地计时期限。
 
-请求不删除数据、移动游标、开放回收或清除旧Unknown，也不证明旧Handler、I/O及defer已经退出。实际清理仍须当前完整标记、原到期、精确有界目标及游标、共享inbox归属和终态控制门禁；请求存在不替代这些当前条件，也不提供自动崩溃恢复闭环。整桶缺席来源可显式调用独立回收入口，其它来源尚无持久清理入口。
+请求不删除数据、移动游标、开放回收或清除旧Unknown，也不证明旧Handler、I/O及defer已经退出。实际清理仍须当前完整标记、原到期、精确有界目标及游标、共享inbox归属和终态控制门禁；请求存在不替代这些当前条件，也不提供自动崩溃恢复闭环。整桶缺席和全物理来源可显式调用各自独立回收入口，原Add计划来源尚无持久清理入口。
 
 ## 全物理取消的分批清理计划
 
@@ -1180,7 +1180,19 @@ CREATED、QUEUED、BLOCKED及RETRY_WAIT在没有活动owner或租约时直接进
 
 计划控制材料最多32MiB，本批描述最多4MiB，成员最多1024；超限整体拒绝。构造、Description和Batch均纯内存，不读取时钟、访问Redis、占Source、推进游标、重新计时、删除记录或清除旧Unknown。历史确认中的MaxPersistentInteger保持纪元整数；原Run自然过期不改变已知标记材料。全部嵌套数组及切片副本独立，替换原公开wrapper不改变既有计划与批次；默认格式化、JSON和结构日志保持不透明。
 
-本批Keys只描述原控制与成员坐标，尚无全物理清理执行入口。历史终态不能证明Handler、I/O或defer已经实际退出，也不能替代未来执行时对完整当前标记、固定到期、精确持久游标与消息归属的复验。共享inbox为空或仅本消费组无PEL不代表其它消费组没有未决责任，不授予整stream删除权。现有整桶缺席GC和显式重入仍只接受各自独立来源；现有Rust/Java协调器同source并行仍不支持，不提供自动崩溃恢复或未知事实自动清账。
+本批Keys描述原控制与成员坐标，可交给独立的`CleanupFanoutPhysicalCancelBatch`执行。历史终态不能证明Handler、I/O或defer已经实际退出，也不能替代执行时对完整当前标记、固定到期和精确持久游标的复验。共享inbox为空或仅本消费组无PEL不代表其它消费组没有未决责任，不授予整stream删除权。现有整桶缺席GC和显式重入仍只接受各自独立来源；现有Rust/Java协调器同source并行仍不支持，不提供自动崩溃恢复或未知事实自动清账。
+
+## 全物理取消的分批载荷回收
+
+`profile.CleanupFanoutPhysicalCancelBatch(ctx, batch, previous)`消费上述私有计划的连续批次。首批首次调用传nil；后批必须提供同一计划的真实已知前批结果，前批的NextCursor必须恰为本批Start，不能由公开Description、另一份计划或裸持久游标接管进度。同一已知批次可只读采用；最终完整CLEANED仅由原计划的最后一批采用。
+
+首批同次桶Lua严格复验原完整对账确认、最终事件、固定原ExpireAt、全量物理终态及执行索引退出，未到期返回NOT_DUE；后批绑定前批真实确认中的完整根控制摘要和字段长度、原全量证明帧摘要及精确连续检查点。所有已删前缀必须仍缺席，全部余项必须保持原终态、目标合同、空owner、零租约、类型与永久寿命；晚到重建、未知字段或残留自身索引均拒绝。只按长度核对参数与结果摘要预算，不读取分片业务正文。当前桶时刻须不低于原确认和前批观察，首写前再次检查时钟。
+
+每批先发布CLEANING保护及完整待执行意图，再仅删除本批规范shard，最后发布完整批次确认和连续cursor。最后一批才释放旧根载荷和不再需要的证明材料、退出本批watch/GC并发布固定44字段CLEANED投影；规范根始终存在、不设置TTL且可通过`ReadFanoutRoot`读取。首次StartedAt、最终BatchCompletedAt和原ExpireAt不会被采用重新计时。共享inbox键、消息、全部消费组和PEL保持原样，完成流、普通根及其它批次索引不被修改；本入口不执行消息级回收或整stream删除。
+
+`FanoutPhysicalCancelCleanupBatchResult.Description()`交付Code、RefusalCode、父计划与本批意图、Index/Start/Count/NextCursor/ShardTotal、StartedAt/BatchCompletedAt/ExpireAt/RedisNow及Completed。确定材料拒绝返回`ErrFanoutCancelCleanupRejected`，发送前读取异常为`ErrFanoutCancelCleanupRead`；命令已发后的I/O、panic、Goexit或畸形整体回包为`ErrFanoutPhysicalCancelCleanupUnknown`，Node先保护再输出有限日志。部分删除或部分检查点拒绝且不补齐；缺少真实已知前批时不能继续中间进度，完整已应用的最后一批可以严格只读采用。采用、成功和注销均不清旧Unknown，不提供自动重发或崩溃恢复。
+
+ctx须存活且剩余期限最多30秒，同一Source额度覆盖全量规划、已有运行合同读取、真实桶动作、整体解释、defer及日志。每批的全量控制复验仍与原成员总数有关，调用方须按后端、成员数和业务预算配置客户端I/O期限；调用超时不证明服务端没有发生删除或Source已经退出。当前增强合同不支持现有Rust/Java协调器同source并行，现有显式重入仍仅支持独立整桶缺席来源。
 
 ## 取消完成清理材料的当前观察
 
@@ -1204,7 +1216,7 @@ CLEANED保留原身份与目标合同的固定控制投影、原到期和完整�
 
 完整CLEANED采用复验固定控制字段、原清理意图与合同、首次时刻和结束标记、当前全部物理及执行索引缺席、已退出的本批watch/GC及共享控制类型和寿命，保持首次CleanedAt与原ExpireAt。完成流沿原保留/裁剪策略存续，采用不要求原完成事件永久保留；首次回收已经严格复验原事件。部分CLEANING或残缺结束标记拒绝，不补齐或自动重发。
 
-`FanoutCancelCleanupResult.Description()`显式交付Code、RefusalCode、RequestIntentDigest、CleanedAt、ExpireAt、RedisNow和ShardTotal。命令已发送后的I/O、panic、Goexit或畸形整体回执返回`ErrFanoutCancelCleanupUnknown`，先保护Node再输出有限诊断；完整迟到回执仍按真实结果解释。成功、严格采用和元数据注销不清旧Unknown，也不证明旧Handler、I/O及defer已退出。当前不提供其它取消域回收、自动崩溃恢复或回收循环。
+`FanoutCancelCleanupResult.Description()`显式交付Code、RefusalCode、RequestIntentDigest、CleanedAt、ExpireAt、RedisNow和ShardTotal。命令已发送后的I/O、panic、Goexit或畸形整体回执返回`ErrFanoutCancelCleanupUnknown`，先保护Node再输出有限诊断；完整迟到回执仍按真实结果解释。成功、严格采用和元数据注销不清旧Unknown，也不证明旧Handler、I/O及defer已退出。其它取消域须使用各自独立入口，当前不提供自动崩溃恢复或回收循环。
 
 ## 回收后显式重入请求
 

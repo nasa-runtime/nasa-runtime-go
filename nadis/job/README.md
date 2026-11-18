@@ -44,6 +44,7 @@ RuntimeProfile.ReadFanoutDeliveryRootProof沿原接收请求有界读取已发�
 RuntimeProfile.VerifyFanoutAcceptRoot重新核对当前桶证明后只读复验普通根完整等待责任，不接收、转换或执行业务。
 RuntimeProfile.VerifyFanoutAcceptTarget只读检查当前唯一目标、完整Worker登记及有限存活截止，声明和验证均不代替本地Handler或业务permit。
 RuntimeProfile.NewFanoutHandlerCatalog整批冻结原Fanout声明与本地Handler函数，按精确Worker建立通知和接收请求路由，不自动接收或执行业务。
+FanoutHandlerCatalog.Accept在同次当前根、目标、完整快照、参数和原消息门禁后持久接收，提供严格只读采用、不可逆本地关闭与独立待核对身份。
 RuntimeProfile.RequestFanoutCancel先持久将桶转入CANCELLING以关闭新执行权，再建立取消watch；保护确认不代表运行中分片已退出或普通根已完成。
 RuntimeProfile.ReadFanoutCancelBatch只读冻结当前取消游标范围的路由及租约元数据，保留原共同键参数，不读取业务正文，也不推进取消或声明物理完成。
 RuntimeProfile.NewFanoutCancelBatchRequest保留原完整观察并固定请求意图摘要，构造不重新选择目标或访问Redis；后续执行仍须当前权威门禁。
@@ -1598,7 +1599,7 @@ RECEIVED保留原inboxMessageId、receiptDeadlineAt、目标NodeIdentity/Startup
 
 后续批次和严格只读采用必须逐字节匹配同一原证明与摘要。首批遇预存任一证明字段会拒绝；已有投递缺少、变更或超量证明时也会拒绝，不自动补写、替换或继续发布。证明保留原token、来源与合同、串行责任和固定等待截止，不按下一批或重复调用重新计时；当前普通根仍在每次投递前独立只读复验。
 
-这些材料记录原投递合同，摘要提供字节一致性见证，不是签名或接收权。目标端可显式[读取原投递证明](#目标端读取投递普通根证明)，当前普通根可通过[接收前复验](#目标接收前的当前普通根复验)显式检查；目标登记可通过[当前登记复验](#目标接收前的当前登记复验)检查，持久接收或执行仍须另行实现。通知、历史证明或自洽JSON均不能代替当前普通根与桶、目标登记和原消息回执的完整校验；同源协调仍须保持现有明确边界。
+这些材料记录原投递合同，摘要提供字节一致性见证，不是签名或接收权。目标端可显式[读取原投递证明](#目标端读取投递普通根证明)，当前普通根可通过[接收前复验](#目标接收前的当前普通根复验)显式检查；目标登记可通过[当前登记复验](#目标接收前的当前登记复验)检查，[持久接收](#fanout持久接收)由catalog.Accept显式执行；业务执行仍须独立接线。通知、历史证明或自洽JSON均不能代替当前普通根与桶、目标登记和原消息回执的完整校验；同源协调仍须保持现有明确边界。
 
 ## 目标端读取投递普通根证明
 
@@ -1622,7 +1623,7 @@ Source从marker读取覆盖真实I/O、JSON与摘要和路由验证、defer与�
 
 Source覆盖两marker、当前桶读取、普通根脚本、完整解析、defer与终态日志实际退出；取消、超时、EOF、panic或Goexit不提前归还额度。纯只读错误不产生写入Unknown，也不清除旧Unknown，有限事件有抑制和恢复，恢复不等于接收许可。
 
-本结果记录本次观察，不构成跨槽事务或可无限复用的执行权。目标ACTIVE、Startup与Heartbeat可显式[复验当前登记](#目标接收前的当前登记复验)，原inbox消息和receipt、最终桶裁决及持久接收仍须另行实现；实际接收必须在同次动作刷新全部当前权威，不能只传入此前的成功观察便执行业务。
+本结果记录本次观察，不构成跨槽事务或可无限复用的执行权。目标ACTIVE、Startup与Heartbeat可显式[复验当前登记](#目标接收前的当前登记复验)，[持久接收](#fanout持久接收)由catalog.Accept同次刷新这些权威并核对原inbox、receipt和最终桶裁决；实际接收必须在同次动作刷新全部当前权威，不能只传入此前的成功观察便执行业务。
 
 ## 目标接收前的当前登记复验
 
@@ -1648,7 +1649,7 @@ Source覆盖marker、完整选择、解释及终态日志真实退出，取消�
 
 `catalog.ParseNotification(workerName, channel, envelope)`使用原绑定声明调用严格通知定位入口。`catalog.NewAcceptRequest(notification, observed)`先要求通知receiver为本表精确原声明，再按原接收请求合同验证真实ReadFanoutShard观察；`catalog.ResolveRequest(request)`找回该私有关联的原函数。相同公开描述、JSON或重新构造的不同声明都不能代替该关联。直接沿原声明wrapper产生的合法通知仍可绑定，无须伪造发送端私有链。
 
-上述操作纯内存，不占Source、读时钟、访问Redis、创建协程或调用Handler。绑定证明本地函数引用存在，不证明当前能力已登记、业务permit可用或执行权成立。当前Execution仍由真实普通attempt提供；本表不构造Fanout执行上下文，不能通过伪造普通Execution调用分片业务。持久接收、Fanout start、续租、完成和执行监督仍须独立接线，实际接收还须同次刷新当前Root、target、原inbox/receipt和最终桶裁决。
+上述操作纯内存，不占Source、读时钟、访问Redis、创建协程或调用Handler。绑定证明本地函数引用存在，不证明当前能力已登记、业务permit可用或执行权成立。当前Execution仍由真实普通attempt提供；本表不构造Fanout执行上下文，不能通过伪造普通Execution调用分片业务。[catalog.Accept](#fanout持久接收)提供显式持久接收，同次刷新当前Root、target、原inbox/receipt和最终桶裁决。Fanout start、续租、完成和执行监督仍须独立接线。
 
 ## Fanout定向通知定位
 
@@ -1670,7 +1671,31 @@ Source覆盖marker、完整选择、解释及终态日志真实退出，取消�
 
 原参数由读取路径验证标准Base64，本入口按真实解码长度核对当前MaxParameterBytes，并用固定4KiB缓冲对原规范Base64字节分段计算SHA-256，避免整份编码正文的临时副本。请求只保留ParameterBytes与十六进制ParameterDigest，不持有原参数正文或读观察；摘要绑定完整配置、原通知与元数据，材料上限16KiB。默认JSON、格式化和结构日志不展开私有材料。
 
-纯构造不借用Source、不访问Redis、不创建消费组、读取或确认PEL、不接收或执行分片，也不清除未决。未来持久动作仍须重新核对当前目标登记、Startup及Heartbeat、合同、根与分片窗口、原inbox消息和receipt；历史请求、正文摘要和本地声明都不能代替当前权威。
+纯构造不借用Source、不访问Redis、不创建消费组、读取或确认PEL、不接收或执行分片，也不清除未决。catalog.Accept在持久接收时重新核对当前目标登记、Startup及Heartbeat、合同、根与分片窗口、原inbox消息和receipt；历史请求、正文摘要和本地声明都不能代替当前权威。
+
+## Fanout持久接收
+
+`catalog.Accept(ctx, request)`在本地FanoutHandlerCatalog精确原声明和函数路由上确认接收。ctx须存活且剩余期限最多30秒；request须由本表原声明形成，同私有Keyspace和完整RuntimeConfig。公开描述、JSON、重新构造的不同声明及历史verification不能取得写入权。当前接受初投assignmentEpoch=0、assignmentCount=1、receiptRetryCount和readyWakeupCount均为零，以及尚未开始执行的完整RECEIVED；重分配、容量协调、RUNNING和终态不在此入口范围。
+
+同次Source责任内先只读核对现有布局和runtime marker，再重新读取桶原投递证明、执行当前普通根WAITING_CHILDREN完整只读门禁、检查完整当前target候选及同Node唯一Startup和不低于原快照的HeartbeatRevision。原根定义、删除取消、token/fence、串行责任、等待索引及固定截止均须保持。登记容量、runtime和implementation仍是观察，不代替本地业务permit。注册表与普通根、桶之间使用有界当前观察，不构成跨slot事务或可无限复用的权威。
+
+当前根snapshotPayload最多4MiB规范标准Base64。快照成员在逐项解码前按FanoutMaxMembers及1024封闭预算，完整身份、排序唯一性、规范JSON、SnapshotDigest与SnapshotID重新派生。此seq的原NodeIdentity、ExecutorID、StartupID及HeartbeatRevision须与原请求和当前shard一致。原17项创建材料连同完整快照重算Begin摘要，再重算Commit摘要并与当前普通根保留的原合同相符，当前根的策略、快照或计划不能单独被替换。
+
+当前参数按规范Base64字节核对原请求ParameterDigest与真实字节数；使用固定4KiB分段哈希，不解码业务JSON。读取和最终材料编码共享原总预算。最终JSON最多32MiB，在完整编码前剥离Base64正文准确预检预算；当前快照和参数的原字节会在同槽最终裁决中再次比较，读取之后发生的替换也会拒绝。
+
+最终命令保留原root、shard、receipts、ready、origin receiptChannel五键及十二参数前缀，并显式声明inbox、notify、watch、completion和leases，总计十键十三参数。首写前同槽核对COMMITTED根及原proof、完整创建提交合同、未回退的已发布cursor与规范原账、原提交事件和watch、完整原消息十字段及精确ShardRunID、原epoch和目标Startup、参数、空执行控制、字段数和足够寿命。AWAITING_RECEIPT须完整28字段，原receipt分数存在且ready/lease缺席。receipt截止已经到达但assignment仍为原分配时可以接收，不重计原receipt期限。
+
+两份当前观察的跨度受原总预算、ClockDriftAllowanceMillis和有限有效截止约束；本地单调耗时扣除RTT及drift余量后才授权发送。原生TIME兼容数值和文本组件，整数及加法保持MaxPersistentInteger域。所有可预测拒绝在首写之前完成；本入口的拒绝不写rejected证据或补齐半态。
+
+首次成功先HSET完整RECEIVED、receivedByExecutorId、receivedAt、startVisibleAt，再删除receipt、建立精确ready分数，最后向原origin发送`FID|seq|epoch|RECEIVED`。startVisibleAt精确等于receivedAt加原MinScanIntervalMillis。完整31字段RECEIVED只有在所有当前门禁、原消息、接收者、时刻、receipt缺席与ready分数同时成立时才可ADOPTED；采用零写、不再次通知、不改变原接收时刻。共享inbox、其它Fanout索引成员、消费组及PEL不由本入口删除、裁剪或确认。
+
+`result.Description()`交付独立Code、RedisNow、ReceivedAt、StartVisibleAt与RequestIntentDigest。OK和ADOPTED只接受完整规范四字段回执；确定拒绝只交付有限Code，不包含时刻或请求见证。桶拒绝类别为STATE_MISMATCH、IDENTITY_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH、DEADLINE_EXPIRED、INTENT_MISMATCH、INCOMPLETE、CONTRACT_MISMATCH、LIMIT和RETENTION_LIMIT，返回ErrFanoutAcceptRejected。绑定、当前材料、权威窗口及各只读门禁另保留相应固定组件错误。默认JSON、格式化和结构日志不展开私有材料。
+
+发送后异常、EOF、panic、Goexit、畸形或矛盾回复均为ErrFanoutAcceptUnknown。Source和Active覆盖真实I/O、完整解析、defer及终态日志；取消、超时或日志堵塞不会提前归还额度，已经收到的完整真实写入回执仍保留。Unknown在任何可能阻塞的诊断之前永久关闭本catalog新接收，并保留独立待核对身份；携带原OrdinaryNode工作上下文时同时进入节点共同保护。命令不自动重发或补写，成功观察、严格采用及元数据注销都不自动清除旧Unknown。
+
+`catalog.StopAccepting()`永久关闭新准入和尚未获得写入授权的调用；已授权命令继续承担真实退出和未知责任。`catalog.AcceptStatus()`区分Accepting、Active与按稳定分配去重的Unsettled。`catalog.AcceptPending()`显式交付按FID、seq、epoch和messageID排序的独立待核对描述，保留Worker及原RequestIntentDigest，不保存参数正文。复制wrapper、恢复诊断或取新Registry句柄不能重开原实例；独立构造的owner仍须由宿主管理，不能代替旧未决核对。
+
+本入口确认持久接收，不调用Handler、不取得业务permit、不授予执行、续租或完成权。Fanout执行上下文、start、执行监督、续租、finish、watch、聚合与共享消息和投递账的终态责任仍须显式接线。
 
 ## Fanout桶持久取消保护
 

@@ -24,6 +24,7 @@ type fanoutHandlerCatalogState struct {
 	registry *executorRegistryState
 	ordered  []handlerBindingState
 	byWorker map[string]int
+	accept   fanoutAcceptControl
 }
 
 // NewFanoutHandlerCatalog 业务作用：整批冻结Fanout能力与本地函数引用，使通知定位和接收请求始终沿原Worker声明路由。

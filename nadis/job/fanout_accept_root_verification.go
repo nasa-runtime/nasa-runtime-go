@@ -85,8 +85,19 @@ func (p *RuntimeProfile) VerifyFanoutAcceptRoot(ctx context.Context, request *Fa
 		completed = true
 		return nil, ErrFanoutAcceptRootChanged
 	}
-	if err = layoutCallContext(ctx); err != nil {
-		completed = true
+	result, err = s.verifyFanoutAcceptOrdinary(ctx, r, fresh)
+	completed = true
+	return result, err
+}
+
+// verifyFanoutAcceptOrdinary 业务作用：在已持Source且重新读到原桶证明后复验当前普通根，供只读观察和同次持久接收共用。
+// 参数说明：
+// - ctx：原调用的同次有界预算，不重新取得期限。
+// - r：入口已固定的同私有来源接收请求。
+// - fresh：本次重新核对的完整原桶证明，不能使用未经当前读取的公开材料。
+// 返回：完整只读ADOPTED或固定拒绝，不自行取得Source或输出日志，不转换创建态、接收或清除未决。
+func (s *runtimeProfileState) verifyFanoutAcceptOrdinary(ctx context.Context, r *fanoutAcceptRequestState, fresh *FanoutDeliveryRootProofRecord) (*FanoutAcceptRootVerification, error) {
+	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
 	}
 	keys := append([]string{}, fresh.description.Keys[:]...)
@@ -97,17 +108,14 @@ func (p *RuntimeProfile) VerifyFanoutAcceptRoot(ctx context.Context, request *Fa
 	// 前缀强制当前WAITING_CHILDREN，同脚本只能进入原只读采用分支，创建态绝不能被验证入口重新转换。
 	raw, rootErr := s.layout.source.client.Eval(ctx, verifyFanoutDeliveryRootScript, keys, args...).Result()
 	if ctx.Err() != nil {
-		completed = true
 		return nil, ErrLayoutContext
 	}
 	if rootErr != nil {
-		completed = true
 		return nil, ErrFanoutAcceptRootVerification
 	}
 	deadline, _ := runRecordInteger(fresh.description.Arguments[12])
 	root, parseErr := parseFanoutRootWaitingReply(raw, deadline, s.description.Config.FanoutMaxWaitMillis, s.description.Config.ClockDriftAllowanceMillis)
 	if parseErr == ErrFanoutRootWaitingRejected && root != nil && root.description != nil {
-		completed = true
 		return &FanoutAcceptRootVerification{
 			description: &FanoutAcceptRootVerificationDescription{
 				Root: *root.description,
@@ -116,10 +124,8 @@ func (p *RuntimeProfile) VerifyFanoutAcceptRoot(ctx context.Context, request *Fa
 	}
 	// 只读前缀只能产生ADOPTED；OK属于写入路径的回复，未知或半回执也不能成为当前验证证据。
 	if parseErr != nil || root == nil || root.description == nil || root.description.Code != FanoutRootWaitingAdopted {
-		completed = true
 		return nil, ErrFanoutAcceptRootVerification
 	}
-	completed = true
 	return &FanoutAcceptRootVerification{
 		request: r,
 		proof:   fresh,

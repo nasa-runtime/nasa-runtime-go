@@ -101,6 +101,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 `DeliverFanoutBatch`可在完整已接收前缀上继续投递，精确核对接收者、规范时刻及receipt/ready互斥，不要求全部成员先投完；详见[已接收前缀与连续投递](job/README.md#fanout已接收前缀与连续投递)。
 `RuntimeProfile.VerifyFanoutAcceptTarget`按完整候选预算与同Node唯一最高心跳修订检查当前目标，核对完整登记、合同及最早有效截止；详见[接收前当前登记复验](job/README.md#目标接收前的当前登记复验)。验证不代替本地Handler或业务permit。
 `RuntimeProfile.NewFanoutHandlerCatalog`冻结原Fanout声明和本地函数，提供精确Worker、通知及原接收请求路由和同计划Registry；详见[Fanout本地Handler绑定](job/README.md#fanout本地handler绑定)。绑定不接收或执行业务。
+`FanoutHandlerCatalog.Accept`提供[持久接收](job/README.md#fanout持久接收)，同次复验当前根、唯一目标、完整快照、参数、原消息和receipt，再原子建立RECEIVED/ready。它不调用Handler；未知结局先闭准入并保留独立待核对身份。
 
 `RuntimeProfile.RequestFanoutCancel`先持久发布CANCELLING、再建立取消watch，关闭新执行权不依赖当前Worker或分片正文；采用保留原原因、保护时刻和合法游标，详见[桶持久取消保护](job/README.md#fanout桶持久取消保护)。保护确认不代表在跑分片已退出，不完成普通根或释放串行槽。
 

@@ -33,6 +33,7 @@ type fanoutDeliveryPacket struct {
 	MinimumBucketNow  string
 	PriorWaitingAt    string
 	ReceiptTimeout    string
+	StartDelay        string
 	Protocol          string
 	SingleLimit       int32
 	ParameterBytes    int64
@@ -101,7 +102,7 @@ func (s *runtimeProfileState) bindFanoutDelivery(batch *FanoutDeliveryBatchReque
 // - previous：同一原计划已知前批的不可变链。
 // - ordinaryNow：本次只读普通根完整确认的正精确Redis时刻。
 // - proofBudgetMillis：原调用deadline在普通根证明开始时的剩余毫秒，限制跨槽正向时差，不重新计时。
-// 返回：原共同键参数前缀后追加完整有界证明；最多32MiB，不访问Redis，编码由调用方持有的Source责任覆盖。
+// 返回：原共同键参数前缀后追加完整有界证明及同桶只读ready坐标；最多32MiB，不访问Redis，编码由调用方持有的Source责任覆盖。
 func (s *runtimeProfileState) fanoutDeliveryPacket(batch *FanoutDeliveryBatchRequest, original *fanoutAddShardsRequestState, previous *fanoutDeliveryConfirmation, ordinaryNow, proofBudgetMillis int64) ([]string, []any, error) {
 	p := batch.state
 	w := p.waiting
@@ -164,6 +165,7 @@ func (s *runtimeProfileState) fanoutDeliveryPacket(batch *FanoutDeliveryBatchReq
 		MinimumBucketNow:  strconv.FormatInt(w.description.CommittedAt, 10),
 		PriorWaitingAt:    strconv.FormatInt(p.description.WaitingConfirmation.RedisNow, 10),
 		ReceiptTimeout:    strconv.FormatInt(p.description.Beginning.ReceiptTimeoutMillis, 10),
+		StartDelay:        strconv.FormatInt(s.description.Config.MinScanIntervalMillis, 10),
 		Protocol:          strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10),
 		SingleLimit:       s.description.Config.MaxParameterBytes,
 		ParameterBytes:    original.description.PayloadBytes,
@@ -229,6 +231,14 @@ func (s *runtimeProfileState) fanoutDeliveryPacket(batch *FanoutDeliveryBatchReq
 	keys := append([]string{}, batch.description.Keys...)
 	keys = append(keys, w.committed.request.Keys[1], w.committed.request.Keys[2])
 	keys = append(keys, p.description.Keys[2:]...)
+	indices, err := (&Keyspace{
+		state: s.layout.keyspace,
+	}).Fanout(p.description.Beginning.Bucket)
+	if err != nil {
+		return nil, nil, ErrFanoutDeliveryRequest
+	}
+	// 已接收前缀的ready必须与原receipt互斥且分数精确；显式传同桶键以保留Cluster键声明。
+	keys = append(keys, indices.Ready)
 	args := make([]any, 0, len(batch.description.Arguments)+1)
 	for _, v := range batch.description.Arguments {
 		args = append(args, v)

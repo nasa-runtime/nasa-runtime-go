@@ -1,5 +1,5 @@
 -- 业务作用：复验原提交、完整参数与已知前批，先建立持久消息和回执，再发布连续投递账及通知。
--- KEYS保留root/receipts及本批shard/inbox/notify，随后为watch/completion和全部原序shard/inbox/notify。
+-- KEYS保留root/receipts及本批shard/inbox/notify，随后为watch/completion和全部原序shard/inbox/notify，末项为只读ready。
 -- ARGV保留共同四头和每片四参数，最后追加最多32MiB的冻结原计划与普通根当前证明。
 -- 返回完整OK/ADOPTED、当前及原投递时刻、原receipt期限、连续cursor、消息ID和本批账，或单项固定拒绝。
 local maximum = 9007199254740991
@@ -16,7 +16,7 @@ if not total or total < 1 or total > 1024 or total ~= math.floor(total)
         or p.Count ~= count or start ~= index * p.AddBatchSize
         or count ~= math.min(p.AddBatchSize, total - start)
         or #p.Members ~= total or #p.ShardRunIDs ~= total or #p.Previous ~= index
-        or #KEYS ~= 4 + count * 3 + total * 3
+        or #KEYS ~= 5 + count * 3 + total * 3
         or #p.AddMarkers ~= math.floor((total - 1) / p.AddBatchSize) + 1
         or (ARGV[3] ~= 'PUBLISH' and ARGV[3] ~= 'SPUBLISH') or ARGV[4] ~= '1' then
     return {'LIMIT'}
@@ -28,6 +28,7 @@ if type(p.RootProof) ~= 'string' or string.len(p.RootProof) == 0 or string.len(p
     return {'LIMIT'}
 end
 local root, receipts = KEYS[1], KEYS[2]
+local ready = KEYS[#KEYS]
 local control = 3 + count * 3
 local watch, completion = KEYS[control], KEYS[control + 1]
 local first = control + 2
@@ -100,6 +101,10 @@ local receiptType = redis.call('TYPE', receipts).ok
 if receiptType ~= 'none' and receiptType ~= 'zset' then
     return {'STORAGE_MISMATCH'}
 end
+local readyType = redis.call('TYPE', ready).ok
+if readyType ~= 'none' and readyType ~= 'zset' then
+    return {'STORAGE_MISMATCH'}
+end
 for seq = 0, total - 1 do
     local key, inbox = KEYS[first + seq * 3], KEYS[first + seq * 3 + 1]
     if redis.call('TYPE', key).ok ~= 'hash' then
@@ -127,6 +132,7 @@ local now = seconds * 1000 + math.floor(micros / 1000)
 local waitDeadline, committed = tonumber(p.WaitDeadline), tonumber(p.CommittedAt)
 local proof, priorWait, timeout = tonumber(p.OrdinaryProofAt), tonumber(p.PriorWaitingAt), tonumber(p.ReceiptTimeout)
 local minimumBucketNow = tonumber(p.MinimumBucketNow)
+local startDelay = tonumber(p.StartDelay)
 if now <= 0 or now > maximum or not proof or proof <= 0 or proof > maximum
         or not priorWait or priorWait <= 0 or proof < priorWait
         or not p.ProofBudgetMillis or p.ProofBudgetMillis <= 0 or p.ProofBudgetMillis > 30000
@@ -134,7 +140,9 @@ if now <= 0 or now > maximum or not proof or proof <= 0 or proof > maximum
         or now - proof > p.ProofBudgetMillis + p.DriftMillis
         or now < proof - p.DriftMillis or not committed or committed <= 0 or now < committed
         or not waitDeadline or waitDeadline <= committed or waitDeadline > maximum
-        or not timeout or timeout <= 0 or timeout > maximum or now > maximum - timeout then
+        or not timeout or timeout <= 0 or timeout > maximum or now > maximum - timeout
+        or not startDelay or startDelay <= 0 or startDelay > maximum or startDelay % 1 ~= 0
+        or string.format('%.0f', startDelay) ~= p.StartDelay then
     return {'CLOCK_MISMATCH'}
 end
 -- 普通根的当前证明不能续期，桶自身还必须处于原固定等待内；精确加法不能产生越界receipt。
@@ -157,7 +165,7 @@ if created <= 0 or created > committed or number(root, 'committedAt') ~= committ
         or tonumber(redis.call('ZSCORE', watch, ARGV[2])) ~= committed or ARGV[2] ~= p.Root.fanoutId then
     return {failure or 'STORAGE_MISMATCH'}
 end
--- 当前入口只接未开始分片业务的首次投递阶段；终态计数或其它协调进度不能被当作初投采用。
+-- 接收仍未取得业务执行权，终态计数或其它协调进度不能被当作初投采用。
 for _, name in ipairs({'successCount', 'failedCount', 'deadCount', 'skippedCount', 'cancelledCount'}) do
     if number(root, name) ~= 0 then
         return {failure or 'STATE_MISMATCH'}
@@ -204,7 +212,7 @@ for i, known in ipairs(p.Previous) do
         return {'INTENT_MISMATCH'}
     end
     for offset, id in ipairs(record[5]) do
-        previousMessages[begin + offset] = {id, record[3]}
+        previousMessages[begin + offset] = {id, record[3], record[2]}
     end
 end
 local ids, deliveredAt, deadline = {}, now, now + timeout
@@ -236,7 +244,7 @@ if adopted then
         if not streamId(id) then
             return {'INTENT_MISMATCH'}
         end
-        previousMessages[start + offset] = {id, record[3]}
+        previousMessages[start + offset] = {id, record[3], record[2]}
     end
 end
 local expectedFields = 38 + #p.AddMarkers
@@ -248,7 +256,7 @@ if failure or redis.call('HLEN', root) ~= expectedFields then
     return {failure or 'STORAGE_MISMATCH'}
 end
 local remaining = math.max(waitDeadline, deadline) - now
-for _, key in ipairs({root, watch, completion, receipts}) do
+for _, key in ipairs({root, watch, completion, receipts, ready}) do
     if not retained(key, remaining) then
         return {'RETENTION_LIMIT'}
     end
@@ -289,7 +297,6 @@ for seq = 0, total - 1 do
         protocolVersion = p.Protocol,
         shardPlanDigest = p.Root.shardPlanDigest,
         shardBatchDigest = p.AddMarkers[math.floor(seq / p.AddBatchSize) + 1],
-        state = 'AWAITING_RECEIPT',
         attempt = '0',
         assignmentEpoch = '0',
         assignmentCount = '1',
@@ -303,11 +310,30 @@ for seq = 0, total - 1 do
     end
     local published = previousMessages[seq + 1]
     local score = redis.call('ZSCORE', receipts, ARGV[2] .. ':' .. tostring(seq))
+    local readyScore = redis.call('ZSCORE', ready, ARGV[2] .. ':' .. tostring(seq))
+    local state = field(key, 'state', 32)
     if published then
         if not streamId(published[1]) or field(key, 'inboxMessageId', 41) ~= published[1]
-                or field(key, 'receiptDeadlineAt', 16) ~= published[2]
-                or tonumber(score) ~= tonumber(published[2]) or redis.call('HLEN', key) ~= 28 then
+                or field(key, 'receiptDeadlineAt', 16) ~= published[2] then
             return {failure or 'STORAGE_MISMATCH'}
+        end
+        if state == 'AWAITING_RECEIPT' then
+            if tonumber(score) ~= tonumber(published[2]) or readyScore or redis.call('HLEN', key) ~= 28 then
+                return {failure or 'STORAGE_MISMATCH'}
+            end
+        elseif state == 'RECEIVED' then
+            local receivedAt = number(key, 'receivedAt')
+            local visibleAt = number(key, 'startVisibleAt')
+            local receiver = values[11] .. ':' .. values[12]
+            -- 完整接收事实才能解除receipt责任；仅改状态不能掩盖消息缺席、假接收者或半完成索引。
+            if receivedAt <= 0 or receivedAt < tonumber(published[3]) or receivedAt > now
+                    or receivedAt > maximum - startDelay or visibleAt ~= receivedAt + startDelay
+                    or field(key, 'receivedByExecutorId', string.len(receiver)) ~= receiver
+                    or score or tonumber(readyScore) ~= visibleAt or redis.call('HLEN', key) ~= 31 then
+                return {failure or 'STORAGE_MISMATCH'}
+            end
+        else
+            return {failure or 'CONFLICT'}
         end
         local messages = redis.call('XRANGE', inbox, published[1], published[1], 'COUNT', 1)
         local message = {'fanoutId', ARGV[2], 'seq', tostring(seq), 'assignmentEpoch', '0',
@@ -321,8 +347,9 @@ for seq = 0, total - 1 do
                 return {'STORAGE_MISMATCH'}
             end
         end
-    elseif redis.call('HLEN', key) ~= 26 or redis.call('HEXISTS', key, 'inboxMessageId') ~= 0
-            or redis.call('HEXISTS', key, 'receiptDeadlineAt') ~= 0 or score then
+    elseif state ~= 'AWAITING_RECEIPT' or redis.call('HLEN', key) ~= 26
+            or redis.call('HEXISTS', key, 'inboxMessageId') ~= 0
+            or redis.call('HEXISTS', key, 'receiptDeadlineAt') ~= 0 or score or readyScore then
         return {'INCOMPLETE'}
     end
     if not retained(key, remaining) or not retained(inbox, remaining) then

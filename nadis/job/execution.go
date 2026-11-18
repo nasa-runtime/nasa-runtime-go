@@ -30,6 +30,8 @@ type Execution struct {
 
 type executionState struct {
 	owner       *runAttemptState
+	fanoutOwner *fanoutAttemptState
+	fanout      *fanoutContextState
 	description ExecutionDescription
 	payload     *payloadState
 	guard       *handlerExecutionGuard
@@ -65,6 +67,9 @@ func (e *Execution) Checkpoint() error {
 	if e.state.guard != nil {
 		return e.state.guard.checkpoint()
 	}
+	if e.state.fanoutOwner != nil {
+		return (&FanoutAttempt{state: e.state.fanoutOwner}).Checkpoint()
+	}
 	return (&RunAttempt{state: e.state.owner}).Checkpoint()
 }
 
@@ -80,6 +85,12 @@ func (e *Execution) CancellationRequested() (bool, error) {
 		if cause != errHandlerReturned && cause != ErrHandlerAuthority && cause != ErrRunAttemptTransferred {
 			return true, nil
 		}
+	}
+	if s := e.state.fanoutOwner; s != nil {
+		s.mu.Lock()
+		cancelled := s.cancelled
+		s.mu.Unlock()
+		return cancelled, nil
 	}
 	s := e.state.owner
 	s.mu.Lock()

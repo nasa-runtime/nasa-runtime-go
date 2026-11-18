@@ -98,10 +98,14 @@ func (a *RunAttempt) prepareFanoutRoot(ctx context.Context, snapshot *ClusterSna
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的总调用预算，受管调用还受原节点和业务取消约束。
 // - snapshot：同一私有来源与完整运行参数的非空目标快照。
-// 返回：原完整准备事实或固定错误；受管调用在持久移交或已发送Unknown后先关闭业务及普通完成出口，Handler和派生控制调用真实退出之前持续占用容量。
+// 返回：原完整准备事实或固定错误；Fanout分片上下文拒绝递归创建。受管普通调用在持久移交或已发送Unknown后先关闭业务及普通完成出口，Handler和派生控制调用真实退出之前持续占用容量。
 func (e *Execution) PrepareFanoutRoot(ctx context.Context, snapshot *ClusterSnapshot) (*FanoutRootPrepareResult, error) {
 	if e == nil || e.state == nil {
 		return nil, ErrExecution
+	}
+	// 分片的完成责任属于原Fanout，不能将其身份冒充普通根进入另一条移交路径。
+	if e.state.fanoutOwner != nil {
+		return nil, ErrFanoutRootPrepareRequest
 	}
 	if g := e.state.guard; g != nil {
 		return g.prepareFanoutRoot(ctx, snapshot)

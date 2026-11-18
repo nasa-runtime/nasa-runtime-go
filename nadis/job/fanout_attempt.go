@@ -38,7 +38,11 @@ type fanoutAttemptState struct {
 	budget           time.Duration
 	attempt          int32
 	token            int64
+	leaseUntil       int64
+	startedAt        int64
+	execution        *executionState
 	events           [7]nalog.EventGate
+	executionEvents  [16]nalog.EventGate
 }
 
 // NewFanoutAttempt 业务作用：为本catalog原领取链建立单次本地持权责任，历史数据和纯构造不能开放业务安全点。
@@ -120,6 +124,7 @@ func (a *FanoutAttempt) Start(ctx context.Context) (result *FanoutStartResult, e
 		view := result.description
 		s.mu.Lock()
 		s.attempt, s.token = view.Attempt, view.AttemptToken
+		s.leaseUntil, s.startedAt = view.LeaseUntil, view.StartedAt
 		s.mu.Unlock()
 		err = s.adoptFanoutLease(started, result)
 		if err == nil {

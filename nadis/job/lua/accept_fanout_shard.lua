@@ -330,6 +330,13 @@ if p.Starting == true then
     if code == 'ADOPTED' and missing then
         return {'STORAGE_MISMATCH'}
     end
+    if p.Loading == true then
+        -- 载荷只读加载复验全部当前事实后立即返回，不能确认PEL、建立组或改变任何持久责任。
+        if code ~= 'ADOPTED' then
+            return {'NOT_RUNNING'}
+        end
+        return {code, '1', '1', nowText, string.format('%.0f', leaseUntil), string.format('%.0f', startedAt)}
+    end
     if code == 'STARTED' then
         -- 当前真实消息已存在，先建立自己的固定组再发布fence；后部错误保留未知，不自动补齐或重放。
         if missing then

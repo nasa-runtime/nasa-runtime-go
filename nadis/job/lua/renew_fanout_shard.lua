@@ -123,7 +123,14 @@ for _, name in ipairs(fields) do
     end
 end
 local cancellation = field(shard, 'cancelRequestedAt', 16)
-if redis.call('HLEN', shard) ~= #fields + (cancellation and 1 or 0)
+-- 后续attempt保留规范重试结果；续租只验证字段存在和长度，不读取业务摘要正文。
+local history = attempt > 1
+if history and (field(shard, 'resultCode', 5) ~= 'RETRY'
+        or redis.call('HEXISTS', shard, 'resultSummary') ~= 1
+        or redis.call('HSTRLEN', shard, 'resultSummary') > 16777216) then
+    return {failure or 'STORAGE_MISMATCH'}
+end
+if redis.call('HLEN', shard) ~= #fields + (history and 2 or 0) + (cancellation and 1 or 0)
         or (cancellation and cancellation ~= '' and not integer(cancellation, true)) then
     return {failure or 'STORAGE_MISMATCH'}
 end

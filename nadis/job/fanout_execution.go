@@ -3,6 +3,7 @@ package job
 import (
 	"context"
 	_ "embed"
+	"strconv"
 	"time"
 )
 
@@ -155,7 +156,7 @@ func (s *fanoutAttemptState) readFanoutExecution(ctx context.Context) (*executio
 	if err != nil {
 		return nil, err
 	}
-	if d.State != StateRunning || d.Attempt != attempt || d.AttemptToken != "1" || token != 1 ||
+	if d.State != StateRunning || d.Attempt != attempt || d.AttemptToken != strconv.FormatInt(token, 10) || token <= 0 ||
 		d.Owner != r.description.Notification.Receiver.Identity.ExecutorID || d.LeaseUntil != leaseUntil || material.startedAt != startedAt {
 		return nil, ErrExecutionStaleOwner
 	}

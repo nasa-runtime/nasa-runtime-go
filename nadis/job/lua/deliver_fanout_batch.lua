@@ -265,10 +265,11 @@ local fences, fenceCount = {}, 0
 for seq = 0, cursor - 1 do
     local name = 'fence:' .. tostring(seq)
     if redis.call('HEXISTS', root, name) ~= 0 then
-        if field(root, name, 1) ~= '1' then
+        local token = number(root, name)
+        if token <= 0 then
             return {failure or 'STORAGE_MISMATCH'}
         end
-        fences[seq] = true
+        fences[seq] = token
         fenceCount = fenceCount + 1
     end
 end
@@ -352,29 +353,50 @@ for seq = 0, total - 1 do
         elseif state == 'RECEIVED' or state == 'RUNNING' then
             local receivedAt = number(key, 'receivedAt')
             local visibleAt = number(key, 'startVisibleAt')
+            local attempt = number(key, 'attempt')
             local receiver = values[11] .. ':' .. values[12]
-            -- 接收历史与原分配保持后，执行许可仍只能由本片完整owner、token、fence和lease共同证明。
+            local history = (state == 'RECEIVED' and attempt > 0) or (state == 'RUNNING' and attempt > 1)
+            -- 投递只观察原接收历史，不代替执行节点的重试定义；任何已有执行权仍须由原token和索引证明。
             if receivedAt <= 0 or receivedAt < tonumber(published[3]) or receivedAt > now
-                    or receivedAt > maximum - startDelay or visibleAt ~= receivedAt + startDelay
-                    or field(key, 'receivedByExecutorId', string.len(receiver)) ~= receiver or score then
+                    or receivedAt > maximum - startDelay or attempt > 2147483647
+                    or field(key, 'receivedByExecutorId', string.len(receiver)) ~= receiver or score
+                    or (not history and visibleAt ~= receivedAt + startDelay)
+                    or (history and visibleAt <= receivedAt + startDelay) then
                 return {failure or 'STORAGE_MISMATCH'}
             end
+            if history then
+                -- 大摘要不进入投递材料，只核对封闭字段与共同输入上限，避免节点保留配置差异扩张或阻断历史观察。
+                if field(key, 'resultCode', 5) ~= 'RETRY' or redis.call('HEXISTS', key, 'resultSummary') ~= 1
+                        or redis.call('HSTRLEN', key, 'resultSummary') > 16777216 or redis.call('HLEN', key) ~= 37 then
+                    return {failure or 'STORAGE_MISMATCH'}
+                end
+            end
             if state == 'RECEIVED' then
-                if tonumber(readyScore) ~= visibleAt or leaseScore or fences[seq]
-                        or field(key, 'attempt', 1) ~= '0' or redis.call('HLEN', key) ~= 31 then
+                if tonumber(readyScore) ~= visibleAt or leaseScore then
+                    return {failure or 'STORAGE_MISMATCH'}
+                end
+                if history then
+                    local token = number(key, 'attemptToken')
+                    local startedAt = number(key, 'startedAt')
+                    if token <= 0 or fences[seq] ~= token or startedAt < receivedAt + startDelay
+                            or startedAt >= visibleAt or startedAt > now
+                            or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= '' then
+                        return {failure or 'STORAGE_MISMATCH'}
+                    end
+                elseif fences[seq] or attempt ~= 0 or redis.call('HLEN', key) ~= 31 then
                     return {failure or 'STORAGE_MISMATCH'}
                 end
             else
                 local startedAt = number(key, 'startedAt')
                 local leaseUntil = number(key, 'leaseUntil')
-                -- 续租可推进当前截止但不改变首次startedAt；这里只观察有界完整历史继续发布，不恢复该片执行权。
-                if readyScore or not fences[seq] or field(key, 'attempt', 1) ~= '1'
-                        or field(key, 'attemptToken', 1) ~= '1'
+                local token = number(key, 'attemptToken')
+                -- 当前租约可以续期，采用历史前缀不重置开始时刻，也不复活已经过期的本地owner。
+                if readyScore or attempt <= 0 or token <= 0 or fences[seq] ~= token
                         or field(key, 'owner', string.len(receiver)) ~= receiver
                         or startedAt < visibleAt or startedAt > now or startedAt > maximum - lease
                         or leaseUntil < startedAt + lease or leaseUntil - now > lease
                         or tonumber(leaseScore) ~= leaseUntil
-                        or redis.call('HLEN', key) ~= 35 then
+                        or (not history and redis.call('HLEN', key) ~= 35) then
                     return {failure or 'STORAGE_MISMATCH'}
                 end
             end

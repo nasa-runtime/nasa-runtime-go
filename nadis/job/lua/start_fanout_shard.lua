@@ -1,4 +1,4 @@
--- 业务作用：保留原领取九键二十三参数，在同次完整当前证据中领取首次分片或确认原owner尚存租约。
+-- 业务作用：保留原领取九键二十三参数，在同次完整当前证据中递增领取分片或确认原owner尚存租约。
 -- KEYS追加origin receiptChannel、notify、watch；ARGV追加32MiB内完整材料和原PUBLISH/SPUBLISH期望。
 -- 返回STARTED/ADOPTED及attempt、token、redisNow、原leaseUntil和startedAt；不删除共享消息或调用Handler。
 if #KEYS ~= 12 or #ARGV ~= 25 or #ARGV[24] > 33554432 then
@@ -18,7 +18,7 @@ end
 
 -- currentClaim 业务作用：复用同一完整当前根、目标、原消息与参数门禁，领取和接收不分叉证据解释。
 -- 参数说明: 无。
--- 返回：完整首次领取/原租约采用或封闭拒绝；首写之后的异常交给调用方保留未知责任。
+-- 返回：完整递增领取/原租约采用或封闭拒绝；首写之后的异常交给调用方保留未知责任。
 local function currentClaim()
     local KEYS = {
         sourceKeys[4],

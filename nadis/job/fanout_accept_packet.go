@@ -8,33 +8,36 @@ import (
 const MaxFanoutAcceptPacketBytes = 32 * 1024 * 1024
 
 type fanoutAcceptPacket struct {
-	Root             map[string]string
-	Shard            map[string]string
-	Snapshot         string
-	ParameterPayload string
-	Proof            string
-	ProofDigest      string
-	MinimumCursor    int32
-	Total            int32
-	BatchSize        int32
-	SeenState        string
-	ReceivedBy       string
-	ReceivedAt       string
-	StartVisibleAt   string
-	RootNow          string
-	TargetNow        string
-	TargetUntil      string
-	WaitDeadline     string
-	CommittedAt      string
-	CompletionID     string
-	ShardRunID       string
-	ProofBudget      int64
-	Drift            int64
-	Starting         bool   `json:",omitempty"`
-	Loading          bool   `json:",omitempty"`
-	StartLease       string `json:",omitempty"`
-	StartedAt        string `json:",omitempty"`
-	StartIntent      string `json:",omitempty"`
+	Root              map[string]string
+	Shard             map[string]string
+	Snapshot          string
+	ParameterPayload  string
+	Proof             string
+	ProofDigest       string
+	MinimumCursor     int32
+	Total             int32
+	BatchSize         int32
+	SeenState         string
+	ReceivedBy        string
+	ReceivedAt        string
+	StartVisibleAt    string
+	RootNow           string
+	TargetNow         string
+	TargetUntil       string
+	WaitDeadline      string
+	CommittedAt       string
+	CompletionID      string
+	ShardRunID        string
+	ProofBudget       int64
+	Drift             int64
+	Starting          bool   `json:",omitempty"`
+	Loading           bool   `json:",omitempty"`
+	StartLease        string `json:",omitempty"`
+	StartedAt         string `json:",omitempty"`
+	StartIntent       string `json:",omitempty"`
+	StartMaxAttempts  string `json:",omitempty"`
+	StartRetryDelay   string `json:",omitempty"`
+	StartSummaryLimit string `json:",omitempty"`
 }
 
 // fanoutAcceptPacket 业务作用：将同次当前权威与原快照、参数字节固定为最终桶材料，读后替换不能绕过原子裁决。
@@ -50,13 +53,13 @@ func (s *runtimeProfileState) fanoutAcceptPacket(request *fanoutAcceptRequestSta
 	return s.fanoutCurrentPacket(request, proof, root, target, material, budget, nil, false)
 }
 
-// fanoutStartPacket 业务作用：保留原领取九键二十三参数前缀，将同次完整证据与首次租约控制一起交给最终桶裁决。
+// fanoutStartPacket 业务作用：保留原领取九键二十三参数前缀，将同次完整证据与原执行控制一起交给最终桶裁决。
 // 参数说明：
 // - request：本catalog已固定的原领取请求。
 // - proof：本次重新读取的原普通根投递合同。
 // - root：当前普通根WAITING_CHILDREN完整只读观察。
 // - target：当前唯一启动身份及有限登记窗口。
-// - material：当前完整接收或首次运行材料。
+// - material：当前完整接收、重试或运行材料。
 // - budget：原总预算毫秒，包含全部同次观察跨度。
 // 返回：同槽十二键二十五参数，JSON仍受32MiB总量约束；不读取Redis或授予业务permit。
 func (s *runtimeProfileState) fanoutStartPacket(request *fanoutStartRequestState, proof *FanoutDeliveryRootProofRecord, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, material *fanoutAcceptMaterial, budget int64) ([]string, []any, error) {
@@ -160,12 +163,19 @@ func (s *runtimeProfileState) fanoutCurrentPacket(request *fanoutAcceptRequestSt
 		packet.Loading = loading
 		packet.StartLease = strconv.FormatInt(s.description.Config.LeaseMillis, 10)
 		packet.StartIntent = starting.description.IntentDigest
-		if material.record.description.State == StateRunning {
+		definition := request.notification.receiver.definition.description
+		packet.StartMaxAttempts = strconv.FormatInt(int64(definition.MaxAttempts), 10)
+		packet.StartRetryDelay = strconv.FormatInt(definition.RetryDelayMillis, 10)
+		packet.StartSummaryLimit = strconv.FormatInt(min(int64(s.description.Config.MaxResultSummaryBytes), int64(MaxRunFinishInputBytes)), 10)
+		if material.record.description.Attempt > 0 {
 			packet.StartedAt = strconv.FormatInt(material.startedAt, 10)
-			packet.Shard["attempt"] = "1"
-			packet.Shard["attemptToken"] = "1"
-			packet.Shard["owner"] = n.Receiver.Identity.ExecutorID
-			packet.Shard["leaseUntil"] = strconv.FormatInt(material.record.description.LeaseUntil, 10)
+			packet.Shard["attempt"] = strconv.FormatInt(int64(material.record.description.Attempt), 10)
+			packet.Shard["attemptToken"] = material.record.description.AttemptToken
+			packet.Shard["owner"] = material.record.description.Owner
+			packet.Shard["leaseUntil"] = ""
+			if material.record.description.State == StateRunning {
+				packet.Shard["leaseUntil"] = strconv.FormatInt(material.record.description.LeaseUntil, 10)
+			}
 			packet.Shard["startedAt"] = packet.StartedAt
 		}
 	}

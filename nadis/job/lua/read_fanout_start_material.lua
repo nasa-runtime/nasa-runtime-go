@@ -1,4 +1,4 @@
--- 业务作用：有界读取领取前原分片、根快照和首次执行时刻，不以历史观察授予租约。
+-- 业务作用：有界读取领取前原分片、根快照和已有执行时刻，不以历史观察授予租约。
 -- KEYS为shard、root；ARGV前六项保留原分片读取合同，其后为rootRun、snapshot、Worker、revision、schema、codec、total。
 -- 返回快照、原二十八字段投影、接收者和时刻、原创建合同及startedAt；不写记录、建立marker或授予租约。
 local shard = currentShard()

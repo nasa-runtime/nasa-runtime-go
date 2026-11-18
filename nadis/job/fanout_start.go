@@ -21,7 +21,7 @@ var startFanoutShardPrefix string
 
 var startFanoutShardScript = startFanoutShardPrefix + "\n" + acceptFanoutShardScript + "\nend\nreturn currentClaim()\n"
 
-// Start 业务作用：在本地精确函数绑定和同次当前根、目标、原材料与消息门禁后领取首次分片或确认同owner原租约，不自动执行业务。
+// Start 业务作用：在本地精确函数绑定和同次当前根、目标、原材料与消息门禁后领取初次或重试分片或确认同owner原租约，不自动执行业务。
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的原总预算，Source和Active覆盖全部I/O、parse、defer及日志实际退出。
 // - request：本catalog原FANOUT_ONLY声明及真实接收链形成的原九键二十三参数，不可从公开描述恢复。
@@ -92,7 +92,7 @@ func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRe
 			common.mu.Lock()
 			control.mu.Lock()
 			common.stopped = true
-			// 首次领取可能已留下group、fence或执行索引，先共同关准入并独立留账，再允许任何日志阻塞。
+			// 领取可能已留下group、fence或执行索引，先共同关准入并独立留账，再允许任何日志阻塞。
 			control.stopped = true
 			if control.unsettled == nil {
 				control.unsettled = make(map[fanoutAcceptPendingKey]FanoutStartPendingDescription)

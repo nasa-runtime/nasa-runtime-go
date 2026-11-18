@@ -151,10 +151,11 @@ local fences, fenceCount = {}, 0
 for index = 0, cursor - 1 do
     local name = 'fence:' .. tostring(index)
     if redis.call('HEXISTS', root, name) ~= 0 then
-        if field(root, name, 1) ~= '1' then
+        local token = integer(field(root, name, 16), false)
+        if not token then
             return {failure or 'STORAGE_MISMATCH'}
         end
-        fences[index] = true
+        fences[index] = token
         fenceCount = fenceCount + 1
     end
 end
@@ -245,6 +246,21 @@ if leaseScore and not (p.Starting == true and p.SeenState == 'RUNNING') then
     return {'STATE_MISMATCH'}
 end
 local at, visible = now, nil
+local currentAttempt = integer(p.Shard.attempt, true)
+local currentToken = p.Shard.attemptToken and integer(p.Shard.attemptToken, false) or nil
+local maximumAttempts, retryDelay, summaryLimit
+if p.Starting == true then
+    maximumAttempts = integer(p.StartMaxAttempts, false)
+    retryDelay = integer(p.StartRetryDelay, false)
+    summaryLimit = integer(p.StartSummaryLimit, false)
+    if not maximumAttempts or maximumAttempts > 2147483647 or not retryDelay
+            or not summaryLimit or summaryLimit > 16777216 or not currentAttempt
+            or currentAttempt > maximumAttempts then
+        return {'LIMIT'}
+    end
+end
+local retried = (p.SeenState == 'RECEIVED' and currentAttempt and currentAttempt > 0)
+        or (p.SeenState == 'RUNNING' and currentAttempt and currentAttempt > 1)
 if p.SeenState == 'AWAITING_RECEIPT' then
     visible = now + delay
     if fences[seq] or tonumber(receipt) ~= receiptDeadline or readyScore or redis.call('HLEN', shard) ~= 28 then
@@ -252,23 +268,43 @@ if p.SeenState == 'AWAITING_RECEIPT' then
     end
 elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNING' then
     at, visible = integer(p.ReceivedAt, false), integer(p.StartVisibleAt, false)
-    -- 严格采用必须复验完整当前接收事实，不沿原弱状态早退跳过目标、消息、合同或索引。
-    if not at or not visible or at < deliveredAt or at > now or at > maximum - delay or visible ~= at + delay
+    -- 接收来源和原时刻始终保持；重试只改变可见时刻，不能伪造另一份接收历史。
+    if not at or not visible or at < deliveredAt or at > now or at > maximum - delay
             or p.ReceivedBy ~= ARGV[4] or field(shard, 'receivedByExecutorId', 386) ~= p.ReceivedBy
             or field(shard, 'receivedAt', 16) ~= p.ReceivedAt or field(shard, 'startVisibleAt', 16) ~= p.StartVisibleAt
             or receipt then
         return {failure or 'STORAGE_MISMATCH'}
     end
+    if retried then
+        local previousStart = integer(p.StartedAt, false)
+        local finished = visible - (retryDelay or 0)
+        -- 结果摘要仅作有界历史字段，不读取正文；RETRY不得越过原开始时刻、定义延迟或当前时间建立执行权。
+        if p.Starting ~= true or not currentToken or fences[seq] ~= currentToken
+                or not previousStart or visible <= at + delay or finished < at + delay or finished > now
+                or (p.SeenState == 'RECEIVED' and (finished < previousStart or currentAttempt >= maximumAttempts))
+                or (p.SeenState == 'RUNNING' and finished > previousStart)
+                or field(shard, 'resultCode', 5) ~= 'RETRY'
+                or redis.call('HEXISTS', shard, 'resultSummary') ~= 1
+                or redis.call('HSTRLEN', shard, 'resultSummary') > summaryLimit
+                or redis.call('HLEN', shard) ~= 37 then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+    elseif visible ~= at + delay then
+        return {'STORAGE_MISMATCH'}
+    end
     if p.SeenState == 'RECEIVED' then
-        if fences[seq] or tonumber(readyScore) ~= visible or redis.call('HLEN', shard) ~= 31 then
+        if tonumber(readyScore) ~= visible
+                or (not retried and (fences[seq] or currentAttempt ~= 0 or redis.call('HLEN', shard) ~= 31))
+                or (retried and (p.Shard.owner ~= '' or p.Shard.leaseUntil ~= '')) then
             return {'STORAGE_MISMATCH'}
         end
-    elseif readyScore or not fences[seq] or redis.call('HLEN', shard) ~= 35 then
+    elseif readyScore or not fences[seq] or (not retried and redis.call('HLEN', shard) ~= 35) then
         return {'STORAGE_MISMATCH'}
     end
 else
     return {'STATE_MISMATCH'}
 end
+
 local remaining = math.max(wait, visible) - now
 for _, key in ipairs({root, shard, receipts, ready, KEYS[6], KEYS[8], KEYS[9], KEYS[10]}) do
     local ttl = redis.call('PTTL', key)
@@ -291,12 +327,13 @@ if p.Starting == true then
     end
     local startedAt, leaseUntil = now, nil
     local code = 'STARTED'
+    local nextAttempt, nextToken = currentAttempt, currentToken
     if p.SeenState == 'RUNNING' then
         startedAt = integer(p.StartedAt, false)
         leaseUntil = integer(p.Shard.leaseUntil, false)
         if not startedAt or startedAt < visible or startedAt > now or startedAt > maximum - lease
                 or not leaseUntil or leaseUntil < startedAt + lease or leaseUntil - now > lease
-                or p.Shard.attempt ~= '1' or p.Shard.attemptToken ~= '1'
+                or not currentAttempt or currentAttempt <= 0 or not currentToken or fences[seq] ~= currentToken
                 or p.Shard.owner ~= ARGV[4] or tonumber(leaseScore) ~= leaseUntil then
             return {'STORAGE_MISMATCH'}
         end
@@ -306,12 +343,21 @@ if p.Starting == true then
         end
         code = 'ADOPTED'
     else
-        -- 只有首次领取需要建立新截止；采用原租约不重算期限，仍可在共同整数上界前保持原事实。
+        -- 只有新attempt领取需要建立新截止；采用原租约不重算期限，仍可在共同整数上界前保持原事实。
         if now > maximum - lease then
             return {'CLOCK_MISMATCH'}
         end
+        -- 先证明递增仍可精确表示；fence发布后任何异常只能保留未知责任，不能靠回滚掩盖半完成。
+        if currentAttempt >= 2147483647 or currentAttempt >= maximumAttempts then
+            return {'LIMIT'}
+        end
+        if currentToken and currentToken >= maximum then
+            return {'FENCING_REGRESSION'}
+        end
+        nextAttempt, nextToken = currentAttempt + 1, (currentToken or 0) + 1
         leaseUntil = now + lease
     end
+    local attemptText, tokenText = string.format('%.0f', nextAttempt), string.format('%.0f', nextToken)
     for _, key in ipairs({root, shard, receipts, ready, KEYS[6], KEYS[8], KEYS[9], KEYS[10]}) do
         local ttl = redis.call('PTTL', key)
         if ttl ~= -1 and ttl ~= -2 and ttl <= math.max(wait, leaseUntil) - now then
@@ -327,7 +373,8 @@ if p.Starting == true then
     if type(pending) ~= 'table' or (pending.err and not missing) then
         return {'STORAGE_MISMATCH'}
     end
-    if code == 'ADOPTED' and missing then
+    -- 已有执行历史不能重建丢失的消费组；否则重试会把损坏的消息责任当作首次初始化掩盖。
+    if (code == 'ADOPTED' or currentAttempt > 0) and missing then
         return {'STORAGE_MISMATCH'}
     end
     if p.Loading == true then
@@ -335,22 +382,22 @@ if p.Starting == true then
         if code ~= 'ADOPTED' then
             return {'NOT_RUNNING'}
         end
-        return {code, '1', '1', nowText, string.format('%.0f', leaseUntil), string.format('%.0f', startedAt)}
+        return {code, attemptText, tokenText, nowText, string.format('%.0f', leaseUntil), string.format('%.0f', startedAt)}
     end
     if code == 'STARTED' then
         -- 当前真实消息已存在，先建立自己的固定组再发布fence；后部错误保留未知，不自动补齐或重放。
         if missing then
             redis.call('XGROUP', 'CREATE', KEYS[6], 'redis-job-fanout', '0-0')
         end
-        redis.call('HSET', root, 'fence:' .. ARGV[2], '1')
-        redis.call('HSET', shard, 'state', 'RUNNING', 'attempt', '1', 'attemptToken', '1',
+        redis.call('HSET', root, 'fence:' .. ARGV[2], tokenText)
+        redis.call('HSET', shard, 'state', 'RUNNING', 'attempt', attemptText, 'attemptToken', tokenText,
             'owner', ARGV[4], 'startedAt', nowText, 'leaseUntil', string.format('%.0f', leaseUntil))
         redis.call('ZADD', KEYS[10], leaseUntil, member)
         redis.call('ZREM', ready, member)
     end
     -- 原消息仍是后续投递和租约裁决的见证；只确认自己的PEL，不XDEL或影响其它组。
     redis.call('XACK', KEYS[6], 'redis-job-fanout', p.Shard.inboxMessageId)
-    return {code, '1', '1', nowText, string.format('%.0f', leaseUntil), string.format('%.0f', startedAt)}
+    return {code, attemptText, tokenText, nowText, string.format('%.0f', leaseUntil), string.format('%.0f', startedAt)}
 end
 if p.SeenState == 'RECEIVED' then
     return {'ADOPTED', nowText, atText, visibleText}

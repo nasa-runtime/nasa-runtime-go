@@ -55,12 +55,12 @@ func (s *runtimeProfileState) readFanoutAcceptMaterial(ctx context.Context, requ
 	return s.readFanoutCurrentMaterial(ctx, request, plan, false)
 }
 
-// readFanoutStartMaterial 业务作用：读取首次领取或同owner原租约采用所需的完整当前材料，执行控制只能沿本次服务器观察解释。
+// readFanoutStartMaterial 业务作用：读取初次或重试领取及同owner租约采用所需的完整当前材料，执行控制只能沿本次服务器观察解释。
 // 参数说明：
 // - ctx：已持Source的原总预算。
 // - request：本catalog原接收链的不可变材料。
 // - plan：本声明与codec的完整快照接受域。
-// 返回：完整RECEIVED或首次RUNNING材料；缺失、外来控制或原参数见证不符整体拒绝，不写入。
+// 返回：完整RECEIVED或RUNNING材料；缺失、外来控制或原参数见证不符整体拒绝，不写入。
 func (s *runtimeProfileState) readFanoutStartMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan) (*fanoutAcceptMaterial, error) {
 	return s.readFanoutCurrentMaterial(ctx, request, plan, true)
 }
@@ -70,7 +70,7 @@ func (s *runtimeProfileState) readFanoutStartMaterial(ctx context.Context, reque
 // - ctx：同次已持Source的存活总预算。
 // - request：本地原请求，历史元数据不能代替当前分配。
 // - plan：完整快照、合同与成员数接受域。
-// - starting：仅内部领取路径允许读取首次RUNNING；普通接收仍拒绝执行中状态。
+// - starting：仅内部领取路径允许读取执行或重试历史；普通接收仍拒绝这些状态。
 // 返回：绑定原快照与创建合同的当前材料；任何字段、状态或预算不成立拒绝，不输出正文或改写记录。
 func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan, starting bool) (*fanoutAcceptMaterial, error) {
 
@@ -148,8 +148,11 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 			return nil, ErrFanoutAcceptMaterial
 		}
 		value, parseErr := runRecordInteger(at)
+		visible := record.description.StartVisibleAt
+		initial := record.description.Attempt == 0 || record.description.State == StateRunning && record.description.Attempt == 1
 		if parseErr != nil || value <= 0 || value > MaxPersistentInteger-s.description.Config.MinScanIntervalMillis ||
-			record.description.StartVisibleAt != value+s.description.Config.MinScanIntervalMillis {
+			initial && visible != value+s.description.Config.MinScanIntervalMillis ||
+			!initial && visible <= value+s.description.Config.MinScanIntervalMillis {
 			return nil, ErrFanoutAcceptMaterial
 		}
 		material.receivedBy, material.receivedAt = strings.Clone(by), value
@@ -158,11 +161,13 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 	}
 	if starting {
 		text, present := fields[5].(string)
-		if record.description.State == StateRunning {
+		if record.description.Attempt > 0 {
 			value, parseErr := runRecordInteger(text)
 			lease := s.description.Config.LeaseMillis
-			// 当前截止可以由已确认续租推进，最初startedAt仍须成立；最终同槽门禁继续限制未来跨度和索引。
-			if !present || text == "" || parseErr != nil || value <= 0 || value < record.description.StartVisibleAt || value > MaxPersistentInteger-lease || record.description.LeaseUntil < value+lease {
+			// 重试保留上一attempt的开始时刻；运行态则保留当前开始时刻，后置桶门禁继续复验原子因果与索引。
+			if !present || text == "" || parseErr != nil || value <= 0 || value > MaxPersistentInteger-lease ||
+				record.description.State == StateRunning && (value < record.description.StartVisibleAt || record.description.LeaseUntil < value+lease) ||
+				record.description.State == StateReceived && value >= record.description.StartVisibleAt {
 				return nil, ErrFanoutAcceptMaterial
 			}
 			material.startedAt = value
@@ -226,12 +231,12 @@ func (s *runtimeProfileState) bindFanoutAcceptRootMaterial(request *fanoutAccept
 	return nil
 }
 
-// matchFanoutCurrentRecord 业务作用：仅为首次执行的当前控制做独立核对，再复用原不可变身份与参数见证比较。
+// matchFanoutCurrentRecord 业务作用：独立核对初次、重试和当前执行控制，再复用原不可变身份与参数见证比较。
 // 参数说明：
 // - request：原接收链的私有元数据与参数摘要。
 // - record：本次同源完整分片观察，不在调用中修改。
-// - starting：当前内部入口是否允许首次领取或原owner采用。
-// 返回：初投接收或首次执行的全部原材料保持时true；执行token、owner、状态或参数不符为false，不归还或授予权限。
+// - starting：当前内部入口是否允许领取或原owner采用。
+// 返回：初投接收或执行历史保持原材料时true；执行token、owner、状态或参数不符为false，不归还或授予权限。
 func (s *runtimeProfileState) matchFanoutCurrentRecord(request *fanoutAcceptRequestState, record *FanoutShardRecord, starting bool) bool {
 	if !starting {
 		return s.matchFanoutAcceptRecord(request, record)
@@ -243,8 +248,12 @@ func (s *runtimeProfileState) matchFanoutCurrentRecord(request *fanoutAcceptRequ
 	if description.State != StateReceived && description.State != StateRunning {
 		return false
 	}
-	if description.State == StateRunning {
-		if description.Attempt != 1 || description.AttemptToken != "1" || description.Owner != request.description.Notification.Receiver.Identity.ExecutorID || description.LeaseUntil <= 0 {
+	if description.Attempt > 0 {
+		token, err := runRecordInteger(description.AttemptToken)
+		maximum := request.notification.receiver.definition.description.MaxAttempts
+		if err != nil || token <= 0 || description.AttemptToken != strconv.FormatInt(token, 10) || description.Attempt > maximum ||
+			description.State == StateRunning && (description.Owner != request.description.Notification.Receiver.Identity.ExecutorID || description.LeaseUntil <= 0) ||
+			description.State == StateReceived && (description.Attempt >= maximum || description.Owner != "" || description.LeaseUntil != 0) {
 			return false
 		}
 		// 比较副本只复用历史不变量；原执行字段独立保留，最终桶仍须复验原owner/token、fence与租约索引。

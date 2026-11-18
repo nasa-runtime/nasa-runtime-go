@@ -67,7 +67,7 @@ func (c *FanoutHandlerCatalog) StartStatus() (FanoutStartStatus, error) {
 	}, nil
 }
 
-// StartPending 业务作用：显式交付待核对的首次领取身份，元数据注销或其它分片成功不能覆盖原不确定责任。
+// StartPending 业务作用：显式交付待核对的分片领取身份，元数据注销或其它分片成功不能覆盖原不确定责任。
 // 参数说明: 无。
 // 返回：按稳定分配排序的独立列表，不含参数正文；空catalog拒绝，不补写或重放。
 func (c *FanoutHandlerCatalog) StartPending() ([]FanoutStartPendingDescription, error) {
@@ -97,11 +97,11 @@ func (c *FanoutHandlerCatalog) StartPending() ([]FanoutStartPendingDescription, 
 	return values, nil
 }
 
-// parseFanoutStartReply 业务作用：仅让完整首次租约或同owner当前存活租约成为事实，畸形、矛盾或部分ACK均保留未知。
+// parseFanoutStartReply 业务作用：仅让完整递增领取或同owner当前存活租约成为事实，畸形、矛盾或部分ACK均保留未知。
 // 参数说明：
 // - raw：本次真实桶命令的原始回执，不调用动态格式化方法。
 // - request：本次入口固定的私有领取请求。
-// - material：本次已核对的原接收或首次执行材料。
+// - material：本次已核对的原接收或执行历史材料。
 // - root：同次当前普通根等待证据。
 // - target：同次唯一目标与登记截止。
 // - budget：原总预算毫秒，不能为回复重新计时。
@@ -146,7 +146,17 @@ func parseFanoutStartReply(raw any, request *fanoutStartRequestState, material *
 	}
 	attempt, token, now, leaseUntil, startedAt := values[0], values[1], values[2], values[3], values[4]
 	config := request.accept.notification.config
-	if attempt != 1 || token != 1 || startedAt < material.record.description.StartVisibleAt || startedAt > now ||
+	previous := material.record.description
+	expectedAttempt, expectedToken := int64(previous.Attempt), int64(0)
+	if previous.AttemptToken != "" {
+		expectedToken, _ = runRecordInteger(previous.AttemptToken)
+	}
+	if code == "STARTED" {
+		expectedAttempt++
+		expectedToken++
+	}
+	if attempt != expectedAttempt || attempt > 2147483647 || token != expectedToken ||
+		startedAt < material.record.description.StartVisibleAt || startedAt > now ||
 		startedAt > MaxPersistentInteger-config.LeaseMillis || leaseUntil < startedAt+config.LeaseMillis || leaseUntil <= now || leaseUntil-now > config.LeaseMillis ||
 		now >= root.description.Root.WaitDeadlineAt || now >= target.description.ValidUntil ||
 		now < root.description.Root.RedisNow-config.ClockDriftAllowanceMillis || now-root.description.Root.RedisNow > budget+config.ClockDriftAllowanceMillis ||
@@ -160,8 +170,8 @@ func parseFanoutStartReply(raw any, request *fanoutStartRequestState, material *
 		authorityUntil: min(root.description.Root.WaitDeadlineAt, target.description.ValidUntil),
 		description: FanoutStartResultDescription{
 			Code:                code,
-			Attempt:             1,
-			AttemptToken:        1,
+			Attempt:             int32(attempt),
+			AttemptToken:        token,
 			RedisNow:            now,
 			LeaseUntil:          leaseUntil,
 			StartedAt:           startedAt,
@@ -182,7 +192,7 @@ func (r *FanoutStartResult) Description() (FanoutStartResultDescription, error) 
 
 // String 业务作用：默认格式化保持分片、原消息、token和参数见证私有。
 // 参数说明: 无。
-// 返回：固定首次领取事实类别。
+// 返回：固定分片领取事实类别。
 func (r FanoutStartResult) String() string {
 	return "job.FanoutStartResult"
 }

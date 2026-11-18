@@ -43,8 +43,9 @@ type FanoutStartResultDescription struct {
 }
 
 type FanoutStartResult struct {
-	request     *fanoutStartRequestState
-	description FanoutStartResultDescription
+	request        *fanoutStartRequestState
+	authorityUntil int64
+	description    FanoutStartResultDescription
 }
 
 // StartStatus 业务作用：区分当前新领取准入、真实调用与独立未决，不将接收完成等同于分片已执行。
@@ -104,7 +105,7 @@ func (c *FanoutHandlerCatalog) StartPending() ([]FanoutStartPendingDescription, 
 // - root：同次当前普通根等待证据。
 // - target：同次唯一目标与登记截止。
 // - budget：原总预算毫秒，不能为回复重新计时。
-// 返回：完整六字段事实或固定只读拒绝；不符原状态、窗口、token或租约关系时返回Unknown，不授予本地业务许可。
+// 返回：完整六字段事实并私有保留同次根与目标共同截止，或固定只读拒绝；不符原状态、窗口、token或租约关系时返回Unknown，不授予本地业务许可。
 func parseFanoutStartReply(raw any, request *fanoutStartRequestState, material *fanoutAcceptMaterial, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, budget int64) (*FanoutStartResult, error) {
 	fields, ok := raw.([]any)
 	if !ok || len(fields) == 0 {
@@ -155,7 +156,8 @@ func parseFanoutStartReply(raw any, request *fanoutStartRequestState, material *
 		return nil, ErrFanoutStartUnknown
 	}
 	return &FanoutStartResult{
-		request: request,
+		request:        request,
+		authorityUntil: min(root.description.Root.WaitDeadlineAt, target.description.ValidUntil),
 		description: FanoutStartResultDescription{
 			Code:                code,
 			Attempt:             1,

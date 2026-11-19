@@ -21,6 +21,7 @@ var (
 	ErrFanoutHandlerTimeout    = errors.New("nadis/job: fanout handler execution timeout")
 	ErrFanoutHandlerInvocation = errors.New("nadis/job: fanout handler invocation failed")
 	ErrFanoutHandlerUnsettled  = errors.New("nadis/job: fanout handler requires reconciliation")
+	ErrFanoutHandlerRenewal    = errors.New("nadis/job: managed fanout renewal unavailable")
 	errFanoutHandlerReturned   = errors.New("nadis/job: fanout handler returned")
 )
 
@@ -29,12 +30,13 @@ type FanoutHandlerExecutor struct {
 }
 
 type FanoutHandlerExecutorStatus struct {
-	Accepting      bool
-	Capacity       int
-	WorkerCapacity int
-	Active         int
-	ControlActive  int
-	Unsettled      int
+	AutomaticRenewal bool
+	Accepting        bool
+	Capacity         int
+	WorkerCapacity   int
+	Active           int
+	ControlActive    int
+	Unsettled        int
 }
 
 type FanoutHandlerExecutionResult struct {
@@ -71,42 +73,46 @@ type fanoutHandlerExecutorState struct {
 	mu            sync.Mutex
 	catalog       *fanoutHandlerCatalogState
 	stopped       bool
+	renewing      bool
 	active        int
 	controlActive int
 	unsettled     int
 	workers       []int
 	runs          map[fanoutHandlerRunKey]fanoutHandlerResponsibility
 	idle          chan struct{}
-	events        [11]nalog.EventGate
+	events        [12]nalog.EventGate
 }
 
 type fanoutHandlerCall struct {
-	executor      *fanoutHandlerExecutorState
-	request       *fanoutStartRequestState
-	parent        context.Context
-	worker        int
-	key           fanoutHandlerRunKey
-	owner         *FanoutAttempt
-	nodeDeadline  time.Time
-	leaseDeadline time.Time
-	claimed       bool
-	granted       atomic.Bool
-	returned      bool
-	unsettled     atomic.Bool
-	failed        atomic.Bool
-	cancel        context.CancelCauseFunc
-	deadlines     []context.CancelFunc
-	guard         *fanoutHandlerExecutionGuard
-	watchDone     chan struct{}
-	watchStop     chan struct{}
-	watchStopOnce sync.Once
-	startMu       sync.Mutex
-	startObserved time.Time
-	startDeadline time.Time
-	startRPCStop  context.CancelFunc
-	startStop     chan struct{}
-	startDone     chan struct{}
-	startStopOnce sync.Once
+	executor       *fanoutHandlerExecutorState
+	request        *fanoutStartRequestState
+	parent         context.Context
+	worker         int
+	key            fanoutHandlerRunKey
+	owner          *FanoutAttempt
+	nodeDeadline   time.Time
+	leaseDeadline  time.Time
+	claimed        bool
+	granted        atomic.Bool
+	returned       bool
+	unsettled      atomic.Bool
+	failed         atomic.Bool
+	cancel         context.CancelCauseFunc
+	deadlines      []context.CancelFunc
+	guard          *fanoutHandlerExecutionGuard
+	dynamic        bool
+	renewCancelled atomic.Bool
+	supervision    *fanoutLeaseSupervision
+	watchDone      chan struct{}
+	watchStop      chan struct{}
+	watchStopOnce  sync.Once
+	startMu        sync.Mutex
+	startObserved  time.Time
+	startDeadline  time.Time
+	startRPCStop   context.CancelFunc
+	startStop      chan struct{}
+	startDone      chan struct{}
+	startStopOnce  sync.Once
 }
 
 // NewHandlerExecutor 业务作用：为冻结Fanout绑定建立独立执行域，在领取前保留总容量、Worker容量与物理分片唯一责任。
@@ -131,11 +137,23 @@ func (c *FanoutHandlerCatalog) NewHandlerExecutor() (*FanoutHandlerExecutor, err
 	}, nil
 }
 
+// NewRenewingHandlerExecutor 业务作用：建立沿原已确认节点与attempt窗口周期续租的独立Fanout执行域，保留原容量及物理分片唯一责任。
+// 参数说明: 无。
+// 返回：尚无后台工作的动态执行域；空catalog及容量越界与NewHandlerExecutor一致拒绝。宿主仍管理登记和心跳，只有实际业务准备完成才启动单次调用的续租监督。
+func (c *FanoutHandlerCatalog) NewRenewingHandlerExecutor() (*FanoutHandlerExecutor, error) {
+	executor, err := c.NewHandlerExecutor()
+	if err != nil {
+		return nil, err
+	}
+	executor.state.renewing = true
+	return executor, nil
+}
+
 // Execute 业务作用：同步监督原已接收分片的领取、载荷、业务及单次完成，真实退出前持续保留全部本地责任。
 // 参数说明：
 // - ctx：业务取消及可选总期限，可无deadline；内部Redis调用仍受30秒、原节点和初始租约共同限制。
 // - request：本catalog精确原声明冻结的领取请求，不能从公开描述或另一声明重建。
-// 返回：已知领取、业务结果和完成事实，错误不抹去完整回执；回调、defer、监督、控制和日志真实退出才退容量，已领取未收口保留有界Pending并关新准入。不自动续租或消费通知。
+// 返回：已知领取、业务结果和完成事实，错误不抹去完整回执；回调、defer、监督、控制和日志真实退出才退容量，已领取未收口保留有界Pending并关新准入。续租由构造入口决定，不消费通知或管理心跳。
 func (e *FanoutHandlerExecutor) Execute(ctx context.Context, request *FanoutStartRequest) (result FanoutHandlerExecutionResult, err error) {
 	if e == nil || e.state == nil {
 		return result, ErrFanoutHandlerExecutor
@@ -288,7 +306,7 @@ func (e *FanoutHandlerExecutor) StopAdmission() error {
 
 // Status 业务作用：区分业务容量、有效控制真实在途及待核对账，取消不能制造已经排干的快照。
 // 参数说明: 无。
-// 返回：独立标量；Active为已受理业务，ControlActive包含有效Execute及StopAdmission的拒绝和确认日志，观察方法不新占业务槽。Accepting仅为共同门禁，不替代当前登记或容量裁决。
+// 返回：独立标量；AutomaticRenewal仅指示构造模式，Active为已受理业务，ControlActive包含有效Execute及StopAdmission的拒绝和确认日志，观察方法不新占业务槽。Accepting仅为共同门禁，不替代当前登记或容量裁决。
 func (e *FanoutHandlerExecutor) Status() (FanoutHandlerExecutorStatus, error) {
 	if e == nil || e.state == nil {
 		return FanoutHandlerExecutorStatus{}, ErrFanoutHandlerExecutor
@@ -298,12 +316,13 @@ func (e *FanoutHandlerExecutor) Status() (FanoutHandlerExecutorStatus, error) {
 	defer s.mu.Unlock()
 	config := s.catalog.profile.description.Config
 	return FanoutHandlerExecutorStatus{
-		Accepting:      !s.stopped && !s.catalogClosed(),
-		Capacity:       int(config.ExecutorCapacity),
-		WorkerCapacity: int(config.HandlerCapacity),
-		Active:         s.active,
-		ControlActive:  s.controlActive,
-		Unsettled:      s.unsettled,
+		AutomaticRenewal: s.renewing,
+		Accepting:        !s.stopped && !s.catalogClosed(),
+		Capacity:         int(config.ExecutorCapacity),
+		WorkerCapacity:   int(config.HandlerCapacity),
+		Active:           s.active,
+		ControlActive:    s.controlActive,
+		Unsettled:        s.unsettled,
 	}, nil
 }
 

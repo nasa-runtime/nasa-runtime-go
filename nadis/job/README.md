@@ -48,6 +48,7 @@ FanoutHandlerCatalog.Accept在同次当前根、目标、完整快照、参数�
 FanoutHandlerCatalog.Start显式领取首次分片租约或确认同owner原租约，保留共享原消息；Unknown先关闭准入并保留独立领取未决。
 FanoutHandlerCatalog.NewFanoutAttempt为原领取链建立单次本地窗口，取原租约、当前根和目标截止的最小值并扣除全部调用耗时；LoadExecution只读复验当前材料，冻结共享原owner门禁的业务上下文，失权后不恢复。
 FanoutHandlerCatalog.NewHandlerExecutor在领取前预约总容量、Worker容量及物理分片唯一责任，同步监督初始窗口内业务与单次完成，真实控制及日志退出后才归还责任。
+FanoutHandlerCatalog.NewRenewingHandlerExecutor沿原Registry和owner已确认的动态窗口串行续租，等待真实回调、续租及日志退出后再提交完成；原初始执行入口保持固定窗口。
 RuntimeProfile.RequestFanoutCancel先持久将桶转入CANCELLING以关闭新执行权，再建立取消watch；保护确认不代表运行中分片已退出或普通根已完成。
 RuntimeProfile.ReadFanoutCancelBatch只读冻结当前取消游标范围的路由及租约元数据，保留原共同键参数，不读取业务正文，也不推进取消或声明物理完成。
 RuntimeProfile.NewFanoutCancelBatchRequest保留原完整观察并固定请求意图摘要，构造不重新选择目标或访问Redis；后续执行仍须当前权威门禁。
@@ -2845,3 +2846,18 @@ ctx须存活，可没有deadline；每次内部Redis调用另受30秒、捕获�
 `Pending()`交付按FanoutID/seq排序的独立有界值，保留原Start意图、已知attempt/token和已形成的完成意图，不长期保留载荷、Handler或执行上下文。存在Pending时Wait返回`ErrFanoutHandlerUnsettled`。这一物理责任账与Raw Start、Renew、Finish账及父OrdinaryNode责任分别保留；明确的失权或旧令牌完成拒绝不会伪造Raw Unknown。后来的完成、成功等待、句柄复制或元数据注销均不清除旧Pending；需要宿主结合原意图核对持久事实与业务外部副作用，不能自动重放。
 
 该入口只监督初始窗口，不自动续租、注册心跳、消费通知、轮询远端持久取消、重分配或推进普通等待根聚合。真实持久取消在完成时仍服从原原子门禁。正常开始和完成为INFO，异常按有限原因限频，日志不展开Worker、FanoutID、owner、token、意图或业务摘要。
+
+
+## 受管Fanout自动续租
+
+`catalog.NewRenewingHandlerExecutor()`建立动态续租执行域，复用原私有绑定、总容量、Worker容量和FanoutID/seq物理唯一责任，`Status().AutomaticRenewal`为true。构造不登记节点或启动后台；现有`NewHandlerExecutor()`继续只监督初始窗口。宿主仍负责同一执行域的复用、节点注册、心跳及停止上游投递。
+
+领取和载荷准备阶段仍受当时捕获的节点及首次租约约束。准备真实结束后，业务context保留caller取消和`min(定义TimeoutMillis, MaxRunDurationMillis)`，节点与lease由独立监督及checkpoint复验原Registry和原owner已经完整发布的当前单调窗口。完整心跳可延长动态节点窗口；持久续租还须在同次当前普通根及唯一目标证据成立、Raw和本地确认日志全部返回、旧窗口仍活时才能采用。收到Raw OK或阻塞确认都不能提前延长业务权威，迟到完整回执只保留事实。
+
+周期来自`LeaseRenewMillis`，每次真实返回后重新计时，最多一个续租调用在途，不补发积压时刻。续租复用同一owner和已冻结Execution，不重复读取参数正文。网络、解释或日志等待期间，独立业务监督继续检查旧窗口和节点；真正失权先关闭业务与完成权、停止新准入并保留物理Pending，再交付诊断。Source额度不足同样停止该已领取责任，不排队或隐式重试；明确未发送的失败不会伪造Raw Unknown。
+
+正常业务返回、caller取消和定义超时停止新的续租预约；已经授权的调用保留到全部I/O、defer及日志真实退出，之后才允许唯一Finish并归还容量。持久取消在Raw诊断前关闭业务，不采用取消回复扩大旧窗口；回调及真实defer退出、全部续租完成且原权威仍活时以Cancelled收口。超时以Timeout收口，真正失权不会借取消原因重新获得完成权。
+
+`StopAdmission()`只停止新工作，已有工作继续必要续租以完成排干；宿主应让心跳持续到已有责任实际退出。完整DRAINING心跳允许已有分片续租及完成，新工作仍要求ACTIVE；注销、存活过期或未决心跳真实退出后未确认会关闭动态权威。Active和ControlActive持续到业务、续租监督及全部日志真实退出，Raw Source可能已经释放而本地控制仍在交付确认。Wait及Pending保持原独立责任合同，元数据清理或后来成功不清除旧账。
+
+正常续租和完成保留INFO，失败按有限原因限频，不打印业务身份、token、意图、任意错误正文或摘要。此入口不启动注册心跳、消费通知、批量续租、重分配或普通根聚合；外部副作用仍须使用原token实施fencing与业务幂等。

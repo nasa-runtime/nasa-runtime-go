@@ -92,6 +92,7 @@ func (c *fanoutHandlerCall) execute(ctx context.Context) (result FanoutHandlerEx
 		c.protectUnsettled()
 		return result, loadErr
 	}
+	c.dynamic = c.executor.renewing
 	business := c.businessContext(ctx)
 	guard := &fanoutHandlerExecutionGuard{
 		ctx:  business,
@@ -102,6 +103,9 @@ func (c *fanoutHandlerCall) execute(ctx context.Context) (result FanoutHandlerEx
 	managed.fanoutGuard = guard
 	execution = &Execution{
 		state: &managed,
+	}
+	if c.dynamic {
+		c.supervision = newFanoutLeaseSupervision(c, ctx, business)
 	}
 	// 先安装独立监督再输出开始事件，控制输出堵塞不能延迟旧窗口或节点失权时的业务关闭。
 	c.watchDone = make(chan struct{})
@@ -121,7 +125,12 @@ func (c *fanoutHandlerCall) execute(ctx context.Context) (result FanoutHandlerEx
 	// 回调及defer已真实结束，先关闭所有业务副本；完成owner仍保留旧权威，不能用Revoke(false)误封正常出口。
 	guard.close()
 	c.cancel(errFanoutHandlerReturned)
+	// 已授权续租仍可能解释或输出确认，必须等其真实结束才能提交完成，避免同一owner并行副作用。
+	c.joinRenewal()
 	c.joinWatch()
+	if c.renewCancelled.Load() {
+		cause = ErrFanoutAttemptCancelled
+	}
 	if cause != nil && cause != errFanoutHandlerReturned && cause != ErrFanoutHandlerAuthority {
 		code := ResultCancelled
 		if cause == ErrFanoutHandlerTimeout {
@@ -158,13 +167,17 @@ func (c *fanoutHandlerCall) execute(ctx context.Context) (result FanoutHandlerEx
 	return result, nil
 }
 
-// rpcContext 业务作用：把内部真实命令限定在30秒和原节点、初始租约共同截止内，并安装仅内部可见的未决保护。
+// rpcContext 业务作用：把内部真实命令限定在30秒和当前已确认权威共同截止内，并安装仅内部可见的未决保护。
 // 参数说明：
 // - parent：本阶段取消来源，完成阶段只保留原值和父节点责任。
 // 返回：独立可取消预算，过期时立即取消；私有受管hook不传入业务上下文，不接管回调任意派生Raw命令。
 func (c *fanoutHandlerCall) rpcContext(parent context.Context) (context.Context, context.CancelFunc) {
 	deadline := time.Now().Add(30 * time.Second)
-	for _, bound := range []time.Time{c.nodeDeadline, c.leaseDeadline} {
+	node, lease := c.nodeDeadline, c.leaseDeadline
+	if c.dynamic {
+		node, lease = c.currentFanoutDeadlines()
+	}
+	for _, bound := range []time.Time{node, lease} {
 		if !bound.IsZero() && bound.Before(deadline) {
 			deadline = bound
 		}
@@ -172,17 +185,19 @@ func (c *fanoutHandlerCall) rpcContext(parent context.Context) (context.Context,
 	return context.WithDeadline(context.WithValue(parent, fanoutHandlerWorkKey{}, c), deadline)
 }
 
-// businessContext 业务作用：组合原caller、节点、初始租约及定义时限，后来的心跳不能扩张本次初始执行窗口。
+// businessContext 业务作用：组合caller与定义时限，初始模式冻结权威截止，动态模式由独立监督复验已确认节点和租约。
 // 参数说明：
 // - parent：原业务取消来源及公开业务值，不包含内部RPC的受管hook。
-// 返回：最早截止生效的上下文；所有timer在真实退出时清理，不安装自动续租。
+// 返回：最早业务期限生效的上下文；所有timer在真实退出时清理，动态权威不由无法延展的旧timer决定。
 func (c *fanoutHandlerCall) businessContext(parent context.Context) context.Context {
 	ctx, cancel := context.WithCancelCause(parent)
 	c.cancel = cancel
-	for _, deadline := range []time.Time{c.nodeDeadline, c.leaseDeadline} {
-		var stop context.CancelFunc
-		ctx, stop = context.WithDeadlineCause(ctx, deadline, ErrFanoutHandlerAuthority)
-		c.deadlines = append(c.deadlines, stop)
+	if !c.dynamic {
+		for _, deadline := range []time.Time{c.nodeDeadline, c.leaseDeadline} {
+			var stop context.CancelFunc
+			ctx, stop = context.WithDeadlineCause(ctx, deadline, ErrFanoutHandlerAuthority)
+			c.deadlines = append(c.deadlines, stop)
+		}
 	}
 	config := c.executor.catalog.profile.description.Config
 	definition := c.executor.catalog.ordered[c.worker].declaration.definition.description
@@ -192,12 +207,12 @@ func (c *fanoutHandlerCall) businessContext(parent context.Context) context.Cont
 	return ctx
 }
 
-// authorityError 业务作用：复验捕获的初始截止与当前私有节点、attempt，协作取消不能掩盖真正失权或过期。
+// authorityError 业务作用：复验构造模式允许的已确认窗口及私有节点、attempt，协作取消不能掩盖真正失权或过期。
 // 参数说明: 无。
 // 返回：仍活的原预算可收口时nil；节点未决、撤权、旧窗口耗尽或owner失败固定拒绝。已有责任可沿完整DRAINING排干，新准入另要求ACTIVE。
 func (c *fanoutHandlerCall) authorityError() error {
 	if c.failed.Load() || c.nodeAuthorityError() != nil ||
-		(!c.leaseDeadline.IsZero() && !time.Now().Before(c.leaseDeadline)) {
+		(!c.dynamic && !c.leaseDeadline.IsZero() && !time.Now().Before(c.leaseDeadline)) {
 		return ErrFanoutHandlerAuthority
 	}
 	if c.owner == nil {
@@ -220,11 +235,11 @@ func (c *fanoutHandlerCall) authorityError() error {
 	return nil
 }
 
-// nodeAuthorityError 业务作用：在领取及业务监督中复用原私有节点和捕获截止，不用后来的心跳扩张本次预算。
+// nodeAuthorityError 业务作用：复验原私有节点，初始及准备阶段冻结捕获截止，动态业务只使用当前实际确认的存活窗口。
 // 参数说明: 无。
 // 返回：原节点仍可承担已有责任时nil，过期、未决或撤权固定拒绝；本函数不输出锁内日志。
 func (c *fanoutHandlerCall) nodeAuthorityError() error {
-	if !time.Now().Before(c.nodeDeadline) {
+	if !c.dynamic && !time.Now().Before(c.nodeDeadline) {
 		return ErrFanoutHandlerAuthority
 	}
 	registry := c.executor.catalog.registry
@@ -501,6 +516,7 @@ func (c *fanoutHandlerCall) end() {
 		c.executor.mu.Unlock()
 	}
 	c.joinStartWatch()
+	c.joinRenewal()
 	c.joinWatch()
 	for _, cancel := range c.deadlines {
 		cancel()

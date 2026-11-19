@@ -152,7 +152,9 @@ func (o *fanoutRenewal) protect(result *FanoutRenewResult, failure error) error 
 			local = ErrFanoutAttemptStopped
 		}
 	}
+	callContext := s.callContext
 	s.mu.Unlock()
+	observeFanoutHandlerRenewal(callContext, result, local)
 	if local != nil && o.err == nil {
 		o.err = local
 	}
@@ -197,7 +199,9 @@ func (o *fanoutRenewal) failAuthority() {
 		o.err = ErrFanoutAttemptRenewalAuthority
 	}
 	s.revoked, s.completionBlocked = true, true
+	callContext := s.callContext
 	s.mu.Unlock()
+	observeFanoutHandlerRenewal(callContext, nil, o.err)
 }
 
 // readAuthority 业务作用：把当前普通根等待和唯一存活目标截止与已确认租约相交，已有排干目标不能被另一Startup替代。

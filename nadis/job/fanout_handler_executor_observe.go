@@ -49,6 +49,8 @@ func (s *fanoutHandlerExecutorState) observeFanoutHandlerFailure(err error) {
 		index, reason, level = 7, "wait_timeout", slog.LevelWarn
 	case context.Canceled:
 		index, reason, level = 8, "cancelled", slog.LevelInfo
+	case ErrFanoutHandlerRenewal:
+		index, reason = 11, "renewal"
 	}
 	s.emitFanoutHandlerFailure(index, reason, level)
 }

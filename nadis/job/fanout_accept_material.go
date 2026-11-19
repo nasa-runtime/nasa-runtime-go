@@ -161,11 +161,10 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 		initial := record.description.Attempt == 0
 		capacity := material.capacityAt != ""
 		running := starting && record.description.State == StateRunning
-		// 原生领取会清除容量标记，运行态不能再从可见时刻反推初始延迟；真实开始、租约及当前owner仍在后续原子门禁复验。
+		// 容量超窗可使实际开始早于初始接收延迟，标记清除后的重试和运行态沿真实因果核对，不能反推未发生的固定等待。
 		if parseErr != nil || value <= 0 || value > MaxPersistentInteger-s.description.Config.MinScanIntervalMillis ||
 			!running && !capacity && initial && visible != value+s.description.Config.MinScanIntervalMillis ||
-			!running && !capacity && !initial && visible <= value+s.description.Config.MinScanIntervalMillis ||
-			(running || capacity) && visible < value {
+			visible < value {
 			return nil, ErrFanoutAcceptMaterial
 		}
 		material.receivedBy, material.receivedAt = strings.Clone(by), value
@@ -178,7 +177,7 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 			value, parseErr := runRecordInteger(text)
 			lease := s.description.Config.LeaseMillis
 			// 重试保留上一attempt的开始时刻；运行态则保留当前开始时刻，后置桶门禁继续复验原子因果与索引。
-			if !present || text == "" || parseErr != nil || value <= 0 || value > MaxPersistentInteger-lease ||
+			if !present || text == "" || parseErr != nil || value <= 0 || value < material.receivedAt || value > MaxPersistentInteger-lease ||
 				record.description.State == StateRunning && (value < record.description.StartVisibleAt || record.description.LeaseUntil < value+lease) ||
 				record.description.State == StateReceived && value >= record.description.StartVisibleAt {
 				return nil, ErrFanoutAcceptMaterial

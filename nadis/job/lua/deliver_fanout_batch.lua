@@ -337,8 +337,7 @@ for seq = 0, total - 1 do
         shardBatchDigest = p.AddMarkers[math.floor(seq / p.AddBatchSize) + 1],
         assignmentEpoch = '0',
         assignmentCount = '1',
-        receiptRetryCount = '0',
-        readyWakeupCount = '0'
+        receiptRetryCount = '0'
     }
     for name, value in pairs(expected) do
         if field(key, name, string.len(value)) ~= value then
@@ -350,6 +349,14 @@ for seq = 0, total - 1 do
     local readyScore = redis.call('ZSCORE', ready, ARGV[2] .. ':' .. tostring(seq))
     local leaseScore = redis.call('ZSCORE', leases, ARGV[2] .. ':' .. tostring(seq))
     local state = field(key, 'state', 32)
+    local capacityText = field(key, 'capacityDeferredAt', 16)
+    local capacityAt = capacityText and number(key, 'capacityDeferredAt') or nil
+    local capacityFields = capacityText and 1 or 0
+    local wakeups = number(key, 'readyWakeupCount')
+    -- 容量起点只属于未持权Received；已执行历史可保留有界唤醒计数，但不能据此伪造首次接收或执行权。
+    if wakeups > 2147483647 or (capacityText and (state ~= 'RECEIVED' or capacityAt <= 0 or capacityAt > now)) then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
     local executed = false
     if published then
         if not streamId(published[1]) or field(key, 'inboxMessageId', 41) ~= published[1]
@@ -357,7 +364,7 @@ for seq = 0, total - 1 do
             return {failure or 'STORAGE_MISMATCH'}
         end
         if state == 'AWAITING_RECEIPT' then
-            if tonumber(score) ~= tonumber(published[2]) or readyScore or leaseScore or fences[seq]
+            if tonumber(score) ~= tonumber(published[2]) or readyScore or leaseScore or fences[seq] or wakeups ~= 0
                     or field(key, 'attempt', 1) ~= '0' or redis.call('HLEN', key) ~= 28 then
                 return {failure or 'STORAGE_MISMATCH'}
             end
@@ -367,19 +374,21 @@ for seq = 0, total - 1 do
             local attempt = number(key, 'attempt')
             local receiver = values[11] .. ':' .. values[12]
             local history = (state == 'RECEIVED' and attempt > 0) or (state == 'RUNNING' and attempt > 1)
-            -- 投递只观察原接收历史，不代替执行节点的重试定义；任何已有执行权仍须由原token和索引证明。
+            -- 容量会改写可见时刻且启动后清除起点，投递只沿真实接收与执行因果观察，不代替执行节点的重试定义。
             if receivedAt <= 0 or receivedAt < tonumber(published[3]) or receivedAt > now
                     or receivedAt > maximum - startDelay or attempt > 2147483647
                     or field(key, 'receivedByExecutorId', string.len(receiver)) ~= receiver or score
-                    or (not history and visibleAt ~= receivedAt + startDelay)
-                    or (history and visibleAt <= receivedAt + startDelay) then
+                    or visibleAt < receivedAt
+                    or (capacityAt and (capacityAt < receivedAt or visibleAt < capacityAt))
+                    or (state == 'RECEIVED' and not history and not capacityAt
+                        and (visibleAt ~= receivedAt + startDelay or wakeups ~= 0)) then
                 return {failure or 'STORAGE_MISMATCH'}
             end
             executed = history or state == 'RUNNING'
             if history then
                 -- 大摘要不进入投递材料，只核对封闭字段与共同输入上限，避免节点保留配置差异扩张或阻断历史观察。
                 if field(key, 'resultCode', 5) ~= 'RETRY' or redis.call('HEXISTS', key, 'resultSummary') ~= 1
-                        or redis.call('HSTRLEN', key, 'resultSummary') > 16777216 or redis.call('HLEN', key) ~= 37 then
+                        or redis.call('HSTRLEN', key, 'resultSummary') > 16777216 or redis.call('HLEN', key) ~= 37 + capacityFields then
                     return {failure or 'STORAGE_MISMATCH'}
                 end
             end
@@ -390,12 +399,13 @@ for seq = 0, total - 1 do
                 if history then
                     local token = number(key, 'attemptToken')
                     local startedAt = number(key, 'startedAt')
-                    if token <= 0 or fences[seq] ~= token or startedAt < receivedAt + startDelay
+                    if token <= 0 or fences[seq] ~= token or startedAt < receivedAt
                             or startedAt >= visibleAt or startedAt > now
+                            or (capacityAt and capacityAt < startedAt)
                             or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= '' then
                         return {failure or 'STORAGE_MISMATCH'}
                     end
-                elseif fences[seq] or attempt ~= 0 or redis.call('HLEN', key) ~= 31 then
+                elseif fences[seq] or attempt ~= 0 or redis.call('HLEN', key) ~= 31 + capacityFields then
                     return {failure or 'STORAGE_MISMATCH'}
                 end
             else
@@ -421,9 +431,7 @@ for seq = 0, total - 1 do
             -- 执行终态须完整退出租约和唤醒索引，裸state、根计数或消息缺席都不能单独作为完成证明。
             if attempt <= 0 or attempt > 2147483647 or token <= 0 or fences[seq] ~= token
                     or receivedAt < tonumber(published[3]) or receivedAt <= 0 or receivedAt > now
-                    or receivedAt > maximum - startDelay or visibleAt < receivedAt + startDelay
-                    or (attempt == 1 and visibleAt ~= receivedAt + startDelay)
-                    or (attempt > 1 and visibleAt <= receivedAt + startDelay)
+                    or receivedAt > maximum - startDelay or visibleAt < receivedAt
                     or startedAt < visibleAt or finishedAt < startedAt or finishedAt > now
                     or field(key, 'receivedByExecutorId', #receiver) ~= receiver
                     or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
@@ -461,7 +469,7 @@ for seq = 0, total - 1 do
                 end
             end
         end
-    elseif state ~= 'AWAITING_RECEIPT' or field(key, 'attempt', 1) ~= '0' or fences[seq]
+    elseif state ~= 'AWAITING_RECEIPT' or field(key, 'attempt', 1) ~= '0' or fences[seq] or wakeups ~= 0
             or leaseScore or redis.call('HLEN', key) ~= 26
             or redis.call('HEXISTS', key, 'inboxMessageId') ~= 0
             or redis.call('HEXISTS', key, 'receiptDeadlineAt') ~= 0 or score or readyScore then

@@ -277,7 +277,9 @@ local wakeups = integer(p.Shard.readyWakeupCount, true)
 if capacityText and (p.Starting ~= true or p.SeenState ~= 'RECEIVED' or not capacityAt
         or capacityAt > now or capacityText ~= p.CapacityDeferredAt)
         or (not capacityText and p.CapacityDeferredAt and p.CapacityDeferredAt ~= '')
-        or not wakeups or wakeups > 2147483647 or (not capacityText and wakeups ~= 0) then
+        or not wakeups or wakeups > 2147483647
+        or (not capacityText and wakeups ~= 0 and not (p.Starting == true and currentAttempt and currentAttempt > 0
+            and (p.SeenState == 'RECEIVED' or p.SeenState == 'RUNNING'))) then
     return {failure or 'STORAGE_MISMATCH'}
 end
 if p.SeenState == 'AWAITING_RECEIPT' then
@@ -300,12 +302,12 @@ elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNI
     if retried then
         local previousStart = integer(p.StartedAt, false)
         local finished = visible - (retryDelay or 0)
-        -- 容量等待会覆盖重试可见时刻，不能再反推旧完成时刻；原开始、fence及RETRY摘要存在性仍须成立。
+        -- 容量等待可提前实际开始且随后清标记；重试只沿真实开始和本定义退避复验，不要求旧执行等待过初始接收延迟。
         if p.Starting ~= true or not currentToken or fences[seq] ~= currentToken
-                or not previousStart or previousStart > now
+                or not previousStart or previousStart < at or previousStart > now
                 or (capacityAt and (capacityAt < previousStart or currentAttempt >= maximumAttempts))
                 or (not capacityAt and p.SeenState == 'RECEIVED'
-                    and (visible <= at + delay or finished < at + delay or finished > now
+                    and (finished < at or finished > now
                         or finished < previousStart or currentAttempt >= maximumAttempts))
                 or field(shard, 'resultCode', 5) ~= 'RETRY'
                 or redis.call('HEXISTS', shard, 'resultSummary') ~= 1

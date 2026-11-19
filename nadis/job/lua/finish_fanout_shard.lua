@@ -439,7 +439,7 @@ for position = 0, total - 1 do
                 or received > now or received > maximum - startDelay or not visible
                 or field(key, 'receivedByExecutorId', #receiver) ~= receiver
                 or (not hasHistory and not capacityAt and visible ~= received + startDelay)
-                or (hasHistory and ((not capacityAt and visible <= received + startDelay) or not started
+                or (hasHistory and (not started
                     or started < received or started >= visible or not finished or started > finished)))
                 or (hasHistory and not hasReceived) then
             return {failure or 'STORAGE_MISMATCH'}
@@ -492,8 +492,7 @@ for position = 0, total - 1 do
             local rowToken = integer(field(key, 'attemptToken', 16), false)
             local started = integer(field(key, 'startedAt', 16), false)
             if not present(key, runningFields) or not rowToken or fence ~= rowToken or not started or started > now
-                    or rowAttempt <= 0
-                    or (state == 'RECEIVED' and not capacityAt and visible <= received + startDelay) then
+                    or rowAttempt <= 0 then
                 return {failure or 'STORAGE_MISMATCH'}
             end
             if state == 'RECEIVED' or state == 'RUNNING' then

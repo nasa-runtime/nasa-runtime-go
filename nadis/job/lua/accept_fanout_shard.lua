@@ -269,6 +269,17 @@ if p.Starting == true then
 end
 local retried = (p.SeenState == 'RECEIVED' and currentAttempt and currentAttempt > 0)
         or (p.SeenState == 'RUNNING' and currentAttempt and currentAttempt > 1)
+local capacityText = field(shard, 'capacityDeferredAt', 16)
+local capacityAt = capacityText and integer(capacityText, false) or nil
+local capacityFields = capacityText and 1 or 0
+local wakeups = integer(p.Shard.readyWakeupCount, true)
+-- 容量证据只解释未持权分片的可见性，原始文本须与同次观察完全一致；不能借历史时刻绕过当前消息、目标或租约门禁。
+if capacityText and (p.Starting ~= true or p.SeenState ~= 'RECEIVED' or not capacityAt
+        or capacityAt > now or capacityText ~= p.CapacityDeferredAt)
+        or (not capacityText and p.CapacityDeferredAt and p.CapacityDeferredAt ~= '')
+        or not wakeups or wakeups > 2147483647 or (not capacityText and wakeups ~= 0) then
+    return {failure or 'STORAGE_MISMATCH'}
+end
 if p.SeenState == 'AWAITING_RECEIPT' then
     visible = now + delay
     if fences[seq] or tonumber(receipt) ~= receiptDeadline or readyScore or redis.call('HLEN', shard) ~= 28 then
@@ -283,26 +294,32 @@ elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNI
             or receipt then
         return {failure or 'STORAGE_MISMATCH'}
     end
+    if capacityAt and (capacityAt < at or visible < capacityAt) then
+        return {'STORAGE_MISMATCH'}
+    end
     if retried then
         local previousStart = integer(p.StartedAt, false)
         local finished = visible - (retryDelay or 0)
-        -- 结果摘要仅作有界历史字段，不读取正文；RETRY不得越过原开始时刻、定义延迟或当前时间建立执行权。
+        -- 容量等待会覆盖重试可见时刻，不能再反推旧完成时刻；原开始、fence及RETRY摘要存在性仍须成立。
         if p.Starting ~= true or not currentToken or fences[seq] ~= currentToken
-                or not previousStart or visible <= at + delay or finished < at + delay or finished > now
-                or (p.SeenState == 'RECEIVED' and (finished < previousStart or currentAttempt >= maximumAttempts))
-                or (p.SeenState == 'RUNNING' and finished > previousStart)
+                or not previousStart or previousStart > now
+                or (capacityAt and (capacityAt < previousStart or currentAttempt >= maximumAttempts))
+                or (not capacityAt and p.SeenState == 'RECEIVED'
+                    and (visible <= at + delay or finished < at + delay or finished > now
+                        or finished < previousStart or currentAttempt >= maximumAttempts))
                 or field(shard, 'resultCode', 5) ~= 'RETRY'
                 or redis.call('HEXISTS', shard, 'resultSummary') ~= 1
                 or redis.call('HSTRLEN', shard, 'resultSummary') > summaryLimit
-                or redis.call('HLEN', shard) ~= 37 then
+                or redis.call('HLEN', shard) ~= 37 + capacityFields then
             return {failure or 'STORAGE_MISMATCH'}
         end
-    elseif visible ~= at + delay then
+    elseif (p.SeenState == 'RECEIVED' and not capacityAt and visible ~= at + delay)
+            or (p.SeenState == 'RUNNING' and visible < at) then
         return {'STORAGE_MISMATCH'}
     end
     if p.SeenState == 'RECEIVED' then
         if tonumber(readyScore) ~= visible
-                or (not retried and (fences[seq] or currentAttempt ~= 0 or redis.call('HLEN', shard) ~= 31))
+                or (not retried and (fences[seq] or currentAttempt ~= 0 or redis.call('HLEN', shard) ~= 31 + capacityFields))
                 or (retried and (p.Shard.owner ~= '' or p.Shard.leaseUntil ~= '')) then
             return {'STORAGE_MISMATCH'}
         end
@@ -397,9 +414,13 @@ if p.Starting == true then
         if missing then
             redis.call('XGROUP', 'CREATE', KEYS[6], 'redis-job-fanout', '0-0')
         end
+        -- 当前执行槽和全部权威已经成立，清除容量归因后才发布新fence；后部异常仍由原Unknown账承担，不能自动补做。
+        if capacityText then
+            redis.call('HDEL', shard, 'capacityDeferredAt')
+        end
         redis.call('HSET', root, 'fence:' .. ARGV[2], tokenText)
         redis.call('HSET', shard, 'state', 'RUNNING', 'attempt', attemptText, 'attemptToken', tokenText,
-            'owner', ARGV[4], 'startedAt', nowText, 'leaseUntil', string.format('%.0f', leaseUntil))
+            'owner', ARGV[4], 'startedAt', nowText, 'leaseUntil', string.format('%.0f', leaseUntil), 'readyWakeupCount', '0')
         redis.call('ZADD', KEYS[10], leaseUntil, member)
         redis.call('ZREM', ready, member)
     end

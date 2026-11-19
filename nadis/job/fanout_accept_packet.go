@@ -8,36 +8,37 @@ import (
 const MaxFanoutAcceptPacketBytes = 32 * 1024 * 1024
 
 type fanoutAcceptPacket struct {
-	Root              map[string]string
-	Shard             map[string]string
-	Snapshot          string
-	ParameterPayload  string
-	Proof             string
-	ProofDigest       string
-	MinimumCursor     int32
-	Total             int32
-	BatchSize         int32
-	SeenState         string
-	ReceivedBy        string
-	ReceivedAt        string
-	StartVisibleAt    string
-	RootNow           string
-	TargetNow         string
-	TargetUntil       string
-	WaitDeadline      string
-	CommittedAt       string
-	CompletionID      string
-	ShardRunID        string
-	ProofBudget       int64
-	Drift             int64
-	Starting          bool   `json:",omitempty"`
-	Loading           bool   `json:",omitempty"`
-	StartLease        string `json:",omitempty"`
-	StartedAt         string `json:",omitempty"`
-	StartIntent       string `json:",omitempty"`
-	StartMaxAttempts  string `json:",omitempty"`
-	StartRetryDelay   string `json:",omitempty"`
-	StartSummaryLimit string `json:",omitempty"`
+	Root               map[string]string
+	Shard              map[string]string
+	Snapshot           string
+	ParameterPayload   string
+	Proof              string
+	ProofDigest        string
+	MinimumCursor      int32
+	Total              int32
+	BatchSize          int32
+	SeenState          string
+	ReceivedBy         string
+	ReceivedAt         string
+	StartVisibleAt     string
+	RootNow            string
+	TargetNow          string
+	TargetUntil        string
+	WaitDeadline       string
+	CommittedAt        string
+	CompletionID       string
+	ShardRunID         string
+	ProofBudget        int64
+	Drift              int64
+	Starting           bool   `json:",omitempty"`
+	Loading            bool   `json:",omitempty"`
+	StartLease         string `json:",omitempty"`
+	StartedAt          string `json:",omitempty"`
+	StartIntent        string `json:",omitempty"`
+	StartMaxAttempts   string `json:",omitempty"`
+	StartRetryDelay    string `json:",omitempty"`
+	StartSummaryLimit  string `json:",omitempty"`
+	CapacityDeferredAt string `json:",omitempty"`
 }
 
 // fanoutAcceptPacket 业务作用：将同次当前权威与原快照、参数字节固定为最终桶材料，读后替换不能绕过原子裁决。
@@ -161,6 +162,8 @@ func (s *runtimeProfileState) fanoutCurrentPacket(request *fanoutAcceptRequestSt
 	if starting != nil {
 		packet.Starting = true
 		packet.Loading = loading
+		packet.CapacityDeferredAt = material.capacityAt
+		packet.Shard["readyWakeupCount"] = strconv.FormatInt(int64(material.record.description.ReadyWakeupCount), 10)
 		packet.StartLease = strconv.FormatInt(s.description.Config.LeaseMillis, 10)
 		packet.StartIntent = starting.description.IntentDigest
 		definition := request.notification.receiver.definition.description

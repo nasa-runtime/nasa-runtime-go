@@ -43,6 +43,7 @@ type fanoutAcceptMaterial struct {
 	rootFields  [6]string
 	beginDigest string
 	startedAt   int64
+	capacityAt  string
 }
 
 // readFanoutAcceptMaterial 业务作用：在同次Source责任内绑定当前完整分片、原根快照成员和请求参数见证，不信任单独被改写的assignment。
@@ -60,7 +61,7 @@ func (s *runtimeProfileState) readFanoutAcceptMaterial(ctx context.Context, requ
 // - ctx：已持Source的原总预算。
 // - request：本catalog原接收链的不可变材料。
 // - plan：本声明与codec的完整快照接受域。
-// 返回：完整RECEIVED或RUNNING材料；缺失、外来控制或原参数见证不符整体拒绝，不写入。
+// 返回：完整RECEIVED或RUNNING材料及有界容量历史；缺失、外来控制或原参数见证不符整体拒绝，不写入。
 func (s *runtimeProfileState) readFanoutStartMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan) (*fanoutAcceptMaterial, error) {
 	return s.readFanoutCurrentMaterial(ctx, request, plan, true)
 }
@@ -101,7 +102,7 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 	fields, ok := raw.([]any)
 	expectedFields := 5
 	if starting {
-		expectedFields = 6
+		expectedFields = 7
 	}
 	if !ok || len(fields) != expectedFields {
 		return nil, ErrFanoutAcceptMaterial
@@ -129,6 +130,14 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 		snapshot:   strings.Clone(encoded),
 		selectedAt: snapshot.state.description.SelectedAt,
 	}
+	if starting && fields[6] != nil && fields[6] != false {
+		text, present := fields[6].(string)
+		value, parseErr := runRecordInteger(text)
+		if !present || len(text) == 0 || len(text) > 16 || parseErr != nil || value <= 0 || strconv.FormatInt(value, 10) != text || record.description.State != StateReceived {
+			return nil, ErrFanoutAcceptMaterial
+		}
+		material.capacityAt = strings.Clone(text)
+	}
 	rootFields, ok := fields[4].([]any)
 	if !ok || len(rootFields) != 6 {
 		return nil, ErrFanoutAcceptMaterial
@@ -149,10 +158,14 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 		}
 		value, parseErr := runRecordInteger(at)
 		visible := record.description.StartVisibleAt
-		initial := record.description.Attempt == 0 || record.description.State == StateRunning && record.description.Attempt == 1
+		initial := record.description.Attempt == 0
+		capacity := material.capacityAt != ""
+		running := starting && record.description.State == StateRunning
+		// 原生领取会清除容量标记，运行态不能再从可见时刻反推初始延迟；真实开始、租约及当前owner仍在后续原子门禁复验。
 		if parseErr != nil || value <= 0 || value > MaxPersistentInteger-s.description.Config.MinScanIntervalMillis ||
-			initial && visible != value+s.description.Config.MinScanIntervalMillis ||
-			!initial && visible <= value+s.description.Config.MinScanIntervalMillis {
+			!running && !capacity && initial && visible != value+s.description.Config.MinScanIntervalMillis ||
+			!running && !capacity && !initial && visible <= value+s.description.Config.MinScanIntervalMillis ||
+			(running || capacity) && visible < value {
 			return nil, ErrFanoutAcceptMaterial
 		}
 		material.receivedBy, material.receivedAt = strings.Clone(by), value
@@ -248,6 +261,8 @@ func (s *runtimeProfileState) matchFanoutCurrentRecord(request *fanoutAcceptRequ
 	if description.State != StateReceived && description.State != StateRunning {
 		return false
 	}
+	// 唤醒计数会随容量协调改变；这里只复用不可变接收见证，最终桶仍须核对当前计数、容量字段及ready索引。
+	description.ReadyWakeupCount = request.description.ReadyWakeupCount
 	if description.Attempt > 0 {
 		token, err := runRecordInteger(description.AttemptToken)
 		maximum := request.notification.receiver.definition.description.MaxAttempts

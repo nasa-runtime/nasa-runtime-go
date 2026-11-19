@@ -1,6 +1,6 @@
 -- 业务作用：有界读取领取前原分片、根快照和已有执行时刻，不以历史观察授予租约。
 -- KEYS为shard、root；ARGV前六项保留原分片读取合同，其后为rootRun、snapshot、Worker、revision、schema、codec、total。
--- 返回快照、原二十八字段投影、接收者和时刻、原创建合同及startedAt；不写记录、建立marker或授予租约。
+-- 返回快照、原二十八字段投影、接收者和时刻、原创建合同、startedAt及容量等待时刻；不写记录、建立marker或授予租约。
 local shard = currentShard()
 if #shard == 0 then
     return {'ABSENT'}
@@ -33,7 +33,8 @@ local size = redis.call('HSTRLEN', KEYS[2], 'snapshotPayload')
 if size == 0 or size > 4194304
         or redis.call('HSTRLEN', KEYS[1], 'receivedByExecutorId') > 386
         or redis.call('HSTRLEN', KEYS[1], 'receivedAt') > 16
-        or redis.call('HSTRLEN', KEYS[1], 'startedAt') > 16 then
+        or redis.call('HSTRLEN', KEYS[1], 'startedAt') > 16
+        or redis.call('HSTRLEN', KEYS[1], 'capacityDeferredAt') > 16 then
     return {'LIMIT'}
 end
 local names = {'fanoutReceiptTimeoutMs', 'fanoutReceiptMaxRetries', 'failurePolicy',
@@ -50,5 +51,6 @@ return {
     redis.call('HGET', KEYS[1], 'receivedByExecutorId'),
     redis.call('HGET', KEYS[1], 'receivedAt'),
     redis.call('HMGET', KEYS[2], unpack(names)),
-    redis.call('HGET', KEYS[1], 'startedAt')
+    redis.call('HGET', KEYS[1], 'startedAt'),
+    redis.call('HGET', KEYS[1], 'capacityDeferredAt')
 }

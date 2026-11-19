@@ -383,12 +383,17 @@ for position = 0, total - 1 do
     local protocol = integer(field(key, 'protocolVersion', 16), false)
     local node, startup = field(key, 'targetNodeIdentity', 257), field(key, 'targetStartupId', 128)
     local receiver = node and startup and (node .. ':' .. startup) or nil
+    local capacityText = field(key, 'capacityDeferredAt', 16)
+    local capacityAt = capacityText and integer(capacityText, false) or nil
+    local wakeups = integer(field(key, 'readyWakeupCount', 16), true)
     if not present(key, baseFields) or not protocol or protocol > tonumber(ARGV[16])
             or not rowAttempt or rowAttempt > 2147483647 or not receiver or node == '' or startup == ''
             or field(key, 'seq', 16) ~= tostring(position) or field(key, 'shardIndex', 16) ~= tostring(position)
             or field(key, 'executionKey', 512) ~= ARGV[15] .. ':' .. ARGV[34] .. ':' .. member
             or field(key, 'assignmentEpoch', 16) ~= '0' or field(key, 'assignmentCount', 16) ~= '1'
-            or field(key, 'receiptRetryCount', 16) ~= '0' or field(key, 'readyWakeupCount', 16) ~= '0'
+            or field(key, 'receiptRetryCount', 16) ~= '0' or not wakeups or wakeups > 2147483647
+            or (capacityText and (not capacityAt or capacityAt > now or state ~= 'RECEIVED'))
+            or (not capacityText and wakeups ~= 0)
             or field(key, 'originExecutorId', #origin) ~= origin
             or not integer(field(key, 'targetHeartbeatRevision', 16), false)
             or field(key, 'shardPlanDigest', 64) ~= planDigest
@@ -458,24 +463,27 @@ for position = 0, total - 1 do
         local visible = integer(field(key, 'startVisibleAt', 16), false)
         local cancellation = field(key, 'cancelRequestedAt', 16)
         local cancellationAt = cancellation and integer(cancellation, true) or nil
+        -- 可见时刻可以经过容量等待改写，运行态沿真实接收与开始时序核对，不能从已清除的容量历史反推固定延迟。
         if not received or received < deliveredTimes[position] or received > now or received > maximum - startDelay
-                or not visible or visible < received + startDelay
+                or not visible or visible < received
+                or (capacityAt and (capacityAt < received or visible < capacityAt))
                 or field(key, 'receivedByExecutorId', #receiver) ~= receiver or receiptScore
                 or (cancellation and (not cancellationAt or cancellationAt > now)) then
             return {failure or 'STORAGE_MISMATCH'}
         end
-        local extra = cancellation and 1 or 0
+        local extra = (cancellation and 1 or 0) + (capacityAt and 1 or 0)
         if state == 'RECEIVED' and rowAttempt == 0 then
-            if fence or leaseScore or tonumber(readyScore) ~= visible or visible ~= received + startDelay
-                    or redis.call('HLEN', key) ~= 31 or extra ~= 0 then
+            if fence or leaseScore or tonumber(readyScore) ~= visible
+                    or (not capacityAt and visible ~= received + startDelay)
+                    or redis.call('HLEN', key) ~= 31 + extra or cancellation then
                 return {'STORAGE_MISMATCH'}
             end
         else
             local rowToken = integer(field(key, 'attemptToken', 16), false)
             local started = integer(field(key, 'startedAt', 16), false)
             if not present(key, runningFields) or not rowToken or fence ~= rowToken or not started or started > now
-                    or rowAttempt <= 0 or (rowAttempt == 1 and visible ~= received + startDelay)
-                    or (rowAttempt > 1 and visible <= received + startDelay) then
+                    or rowAttempt <= 0
+                    or (state == 'RECEIVED' and not capacityAt and visible <= received + startDelay) then
                 return {failure or 'STORAGE_MISMATCH'}
             end
             if state == 'RECEIVED' or state == 'RUNNING' then
@@ -488,8 +496,10 @@ for position = 0, total - 1 do
                     return {'STORAGE_MISMATCH'}
                 end
                 if state == 'RECEIVED' then
-                    if leaseScore or tonumber(readyScore) ~= visible or started < received + startDelay or started >= visible
-                            or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= '' or extra ~= 0 then
+                    -- 容量改写只影响待执行可见时刻；历史attempt的fence、RETRY结果及空owner仍须共同成立。
+                    if leaseScore or tonumber(readyScore) ~= visible or started < received or started >= visible
+                            or (capacityAt and capacityAt < started)
+                            or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= '' or cancellation then
                         return {failure or 'STORAGE_MISMATCH'}
                     end
                 else

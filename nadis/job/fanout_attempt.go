@@ -113,6 +113,7 @@ func (a *FanoutAttempt) Start(ctx context.Context) (result *FanoutStartResult, e
 	defer func() {
 		if !completed {
 			_ = recover()
+			protectFanoutHandlerUnsettled(ctx, false)
 			s.revokeFanoutAttempt(false)
 			s.observeFanoutAttempt(5)
 			result, err = nil, ErrFanoutAttemptStopped
@@ -180,6 +181,9 @@ func (a *FanoutAttempt) checkFanoutAfterCall(ctx context.Context) error {
 	s.mu.Lock()
 	err := s.fanoutAuthorityErrorLocked(time.Now())
 	s.mu.Unlock()
+	if err != nil {
+		protectFanoutHandlerUnsettled(ctx, false)
+	}
 	if err == ErrFanoutAttemptExpired {
 		s.observeFanoutAttempt(1)
 	} else if err == ErrFanoutAttemptStopped {

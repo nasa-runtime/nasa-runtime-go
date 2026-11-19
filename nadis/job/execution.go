@@ -35,6 +35,7 @@ type executionState struct {
 	description ExecutionDescription
 	payload     *payloadState
 	guard       *handlerExecutionGuard
+	fanoutGuard *fanoutHandlerExecutionGuard
 }
 
 // Description 业务作用：显式交付原attempt已经核对的冻结业务身份与合同，使业务使用原token执行下游fencing。
@@ -67,6 +68,9 @@ func (e *Execution) Checkpoint() error {
 	if e.state.guard != nil {
 		return e.state.guard.checkpoint()
 	}
+	if e.state.fanoutGuard != nil {
+		return e.state.fanoutGuard.checkpoint()
+	}
 	if e.state.fanoutOwner != nil {
 		return (&FanoutAttempt{state: e.state.fanoutOwner}).Checkpoint()
 	}
@@ -85,6 +89,9 @@ func (e *Execution) CancellationRequested() (bool, error) {
 		if cause != errHandlerReturned && cause != ErrHandlerAuthority && cause != ErrRunAttemptTransferred {
 			return true, nil
 		}
+	}
+	if g := e.state.fanoutGuard; g != nil && g.cancellationRequested() {
+		return true, nil
 	}
 	if s := e.state.fanoutOwner; s != nil {
 		s.mu.Lock()

@@ -277,5 +277,6 @@ func (s *fanoutHandlerCatalogState) protectFanoutFinishUnknown(ctx context.Conte
 	}
 	control.mu.Unlock()
 	common.mu.Unlock()
+	protectFanoutHandlerUnsettled(ctx, true)
 	protectOrdinaryUnknown(ctx, ErrFanoutFinishUnknown)
 }

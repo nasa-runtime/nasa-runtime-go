@@ -47,6 +47,7 @@ RuntimeProfile.NewFanoutHandlerCatalog整批冻结原Fanout声明与本地Handle
 FanoutHandlerCatalog.Accept在同次当前根、目标、完整快照、参数和原消息门禁后持久接收，提供严格只读采用、不可逆本地关闭与独立待核对身份。
 FanoutHandlerCatalog.Start显式领取首次分片租约或确认同owner原租约，保留共享原消息；Unknown先关闭准入并保留独立领取未决。
 FanoutHandlerCatalog.NewFanoutAttempt为原领取链建立单次本地窗口，取原租约、当前根和目标截止的最小值并扣除全部调用耗时；LoadExecution只读复验当前材料，冻结共享原owner门禁的业务上下文，失权后不恢复。
+FanoutHandlerCatalog.NewHandlerExecutor在领取前预约总容量、Worker容量及物理分片唯一责任，同步监督初始窗口内业务与单次完成，真实控制及日志退出后才归还责任。
 RuntimeProfile.RequestFanoutCancel先持久将桶转入CANCELLING以关闭新执行权，再建立取消watch；保护确认不代表运行中分片已退出或普通根已完成。
 RuntimeProfile.ReadFanoutCancelBatch只读冻结当前取消游标范围的路由及租约元数据，保留原共同键参数，不读取业务正文，也不推进取消或声明物理完成。
 RuntimeProfile.NewFanoutCancelBatchRequest保留原完整观察并固定请求意图摘要，构造不重新选择目标或访问Redis；后续执行仍须当前权威门禁。
@@ -2827,3 +2828,20 @@ RUNNING不授予业务写权，终态记录也不证明本地Handler及全部def
 `BeginFanoutAfterCleanup`、`BeginFanoutAfterPhysicalCancelCleanup`和`BeginFanoutAfterCreatingCancelCleanup`分别保留各自取消来源，只在同一新Begin完整合同、当前普通根权威和原窗口下只读采用新CREATING。新根仅允许正常Begin控制、Add计划的`shardPlanDigest`、`shardPlanBatchSize`、`shardPlanBatchCount`、`shardPlanPayloadBytes`及按新成员总数限定的`shardBatch:`标记；合法Add进度可继续采用并完成原Commit。
 
 额外取消、清理、对账、提交或能力动作控制及未知字段均拒绝，不能以共同字段候选或旧阶段名单推导当前权限。检查只访问有限已知字段并核对完整字段数量，不枚举未知字段名或读取其正文。拒绝不删除额外字段、重置进度、补齐watch或清除旧Unknown；新成员总数可以独立于旧代变化。
+
+
+## 受管Fanout Handler
+
+`catalog.NewHandlerExecutor()`为原Fanout绑定建立独立执行域，使用`RuntimeConfig.ExecutorCapacity`和`HandlerCapacity`限制总责任数与每Worker责任数；总容量最多`MaxHandlerExecutorCapacity`（65536）。构造不登记节点或启动后台工作。复制执行器句柄共享门禁，分别构造的执行域不提供跨域或跨进程的内存去重；宿主应为本地接收入口复用同一执行域，并继续管理注册、心跳、业务幂等及外部写入的fencing。
+
+`executor.Execute(ctx, startRequest)`同步执行原`FanoutAttempt.Start`、`LoadExecution`、精确原Handler及一次`Finish`。请求须来自本catalog精确原声明、同私有来源和完整配置；公开描述及JSON不能恢复绑定。开始Redis调用前，执行器要求本catalog的Registry已完整确认当前Worker的ACTIVE能力、没有未决且仍在存活窗口内，再原子取得总容量、Worker容量和`FanoutID/seq`物理责任。epoch、attempt或token变化不能让同一分片在旧回调仍活时重入。容量、重复、停止和登记证据不足的拒绝不先领取持久执行权。
+
+ctx须存活，可没有deadline；每次内部Redis调用另受30秒、捕获的节点截止与初始租约共同限制。业务context还受`min(定义TimeoutMillis, MaxRunDurationMillis)`约束，后来的心跳不会扩张本次初始窗口。领取、载荷准备及其确认日志都有独立权威监督；业务监督不等待诊断输出，超时日志堵塞时仍继续检查节点和旧租约。节点撤权、未决或旧窗口耗尽会先关闭业务与完成权、停止新准入并保留已领取责任，再交付日志；无法强制终止忽略context的业务代码。
+
+业务同步返回且全部defer真实退出后，执行器永久关闭保存的Execution业务副本，再沿仍有效的旧权威完成。返回的Outcome保留原结果合同；错误、nil或panic转为固定Retry及有限摘要，不格式化任意Error或String对象。caller取消及定义超时在实际退出后分别以Cancelled或Timeout收口，完成使用独立取消链但不增加权威预算。Goexit和已领取未收口的异常保留原物理责任，不伪作业务成功。真实DRAINING心跳允许已有工作排干，新工作仍要求ACTIVE；注销属于实际撤权。Fanout业务上下文继续拒绝普通根Prepare。
+
+`Status()`的Active计已受理业务责任，ControlActive计有效Execute及StopAdmission控制调用，包括可能阻塞的拒绝或确认日志；观察方法不新占业务槽。回调、defer、监督、底层控制及最终日志实际退出后才归还容量。`StopAdmission()`先关闭本执行域新准入再交付INFO，已有工作继续承担收口责任。宿主先停止上游投递并调用StopAdmission，再用存活且剩余期限最多30秒的ctx调用`Wait(ctx)`；等待超时或caller取消不能提前归还真实在途责任。
+
+`Pending()`交付按FanoutID/seq排序的独立有界值，保留原Start意图、已知attempt/token和已形成的完成意图，不长期保留载荷、Handler或执行上下文。存在Pending时Wait返回`ErrFanoutHandlerUnsettled`。这一物理责任账与Raw Start、Renew、Finish账及父OrdinaryNode责任分别保留；明确的失权或旧令牌完成拒绝不会伪造Raw Unknown。后来的完成、成功等待、句柄复制或元数据注销均不清除旧Pending；需要宿主结合原意图核对持久事实与业务外部副作用，不能自动重放。
+
+该入口只监督初始窗口，不自动续租、注册心跳、消费通知、轮询远端持久取消、重分配或推进普通等待根聚合。真实持久取消在完成时仍服从原原子门禁。正常开始和完成为INFO，异常按有限原因限频，日志不展开Worker、FanoutID、owner、token、意图或业务摘要。

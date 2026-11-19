@@ -116,8 +116,11 @@ func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRe
 			}
 			control.mu.Unlock()
 			common.mu.Unlock()
+			protectFanoutHandlerUnsettled(ctx, true)
 			protectOrdinaryUnknown(ctx, err)
 		}
+		// 领取事实先于诊断交付受管责任，输出异常不能丢失已经授予的token或伪造确定拒绝。
+		observeFanoutHandlerStartResult(ctx, result)
 		c.state.observeFanoutStart(result, err)
 	}()
 	started := time.Now()
@@ -184,6 +187,7 @@ func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRe
 		completed = true
 		return nil, ErrFanoutStartClosed
 	}
+	authorizeFanoutHandlerStart(ctx)
 	raw, writeErr := s.layout.source.client.Eval(rpc, startFanoutShardScript, keys, args...).Result()
 	if writeErr != nil {
 		err = ErrFanoutStartUnknown

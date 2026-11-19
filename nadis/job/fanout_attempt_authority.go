@@ -154,7 +154,11 @@ func (s *fanoutAttemptState) adoptFanoutLease(started time.Time, result *FanoutS
 			s.authorityStarted, s.budget = started, time.Duration(usable)*time.Millisecond
 		}
 	}
+	callContext := s.callContext
 	s.mu.Unlock()
+	if err != nil && callContext != nil {
+		protectFanoutHandlerUnsettled(callContext, false)
+	}
 	if err == ErrFanoutAttemptExpired {
 		s.observeFanoutAttempt(1)
 	}

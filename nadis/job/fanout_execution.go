@@ -38,6 +38,7 @@ func (a *FanoutAttempt) LoadExecution(ctx context.Context) (execution *Execution
 	}
 	if err != nil {
 		s.mu.Unlock()
+		protectFanoutHandlerUnsettled(ctx, false)
 		if err == ErrFanoutAttemptBusy {
 			s.observeFanoutAttempt(2)
 		} else {
@@ -73,6 +74,7 @@ func (a *FanoutAttempt) LoadExecution(ctx context.Context) (execution *Execution
 				s.expired = true
 			}
 			s.mu.Unlock()
+			protectFanoutHandlerUnsettled(ctx, false)
 			if local == ErrFanoutAttemptExpired || local == ErrFanoutAttemptCancelled {
 				err = local
 			}

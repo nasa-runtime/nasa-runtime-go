@@ -8,7 +8,7 @@ import (
 // observeFanoutAttempt 业务作用：按固定事件域记录本地窗口、撤权及真实等待责任，保护状态在锁外输出前已经生效。
 // 参数说明：
 // - kind：内部固定事件序号，不使用Run、owner、token或任意错误正文扩张日志域。
-// 返回：首次建立及续租确认逐条INFO，其余有限事件保留抑制数；不持控制锁，不证明业务代码退出。
+// 返回：首次建立、续租及完成确认逐条INFO，其余有限事件保留抑制数；不持控制锁，不证明业务代码退出。
 func (s *fanoutAttemptState) observeFanoutAttempt(kind uint8) {
 	events := [...]struct {
 		reason string
@@ -46,12 +46,16 @@ func (s *fanoutAttemptState) observeFanoutAttempt(kind uint8) {
 			"renewal_ack",
 			slog.LevelInfo,
 		},
+		{
+			"completion_ack",
+			slog.LevelInfo,
+		},
 	}
 	if int(kind) >= len(events) {
 		return
 	}
 	suppressed, sequence := uint64(0), uint64(0)
-	if kind > 0 && kind != 7 {
+	if kind > 0 && kind != 7 && kind != 8 {
 		decision := s.events[kind].Failure()
 		if !decision.Emit {
 			return

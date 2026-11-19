@@ -10,40 +10,46 @@ import (
 )
 
 var (
-	ErrFanoutAttempt          = errors.New("nadis/job: fanout attempt owner rejected")
-	ErrFanoutAttemptStarted   = errors.New("nadis/job: fanout attempt already started")
-	ErrFanoutAttemptBusy      = errors.New("nadis/job: fanout attempt call still running")
-	ErrFanoutAttemptInactive  = errors.New("nadis/job: fanout attempt has no local authority")
-	ErrFanoutAttemptStopped   = errors.New("nadis/job: fanout attempt permanently revoked")
-	ErrFanoutAttemptExpired   = errors.New("nadis/job: fanout attempt local authority expired")
-	ErrFanoutAttemptCancelled = errors.New("nadis/job: fanout attempt cancellation requested")
+	ErrFanoutAttempt           = errors.New("nadis/job: fanout attempt owner rejected")
+	ErrFanoutAttemptStarted    = errors.New("nadis/job: fanout attempt already started")
+	ErrFanoutAttemptBusy       = errors.New("nadis/job: fanout attempt call still running")
+	ErrFanoutAttemptInactive   = errors.New("nadis/job: fanout attempt has no local authority")
+	ErrFanoutAttemptStopped    = errors.New("nadis/job: fanout attempt permanently revoked")
+	ErrFanoutAttemptExpired    = errors.New("nadis/job: fanout attempt local authority expired")
+	ErrFanoutAttemptCancelled  = errors.New("nadis/job: fanout attempt cancellation requested")
+	ErrFanoutAttemptCompletion = errors.New("nadis/job: fanout attempt completion already requested")
 )
 
 type FanoutAttempt struct {
 	state *fanoutAttemptState
 }
 type fanoutAttemptState struct {
-	mu               sync.Mutex
-	catalog          *fanoutHandlerCatalogState
-	profile          *runtimeProfileState
-	request          *fanoutStartRequestState
-	started          bool
-	busy             bool
-	renewing         bool
-	done             chan struct{}
-	callContext      context.Context
-	revoked          bool
-	expired          bool
-	cancelled        bool
-	authorityStarted time.Time
-	budget           time.Duration
-	attempt          int32
-	token            int64
-	leaseUntil       int64
-	startedAt        int64
-	execution        *executionState
-	events           [8]nalog.EventGate
-	executionEvents  [16]nalog.EventGate
+	mu                  sync.Mutex
+	catalog             *fanoutHandlerCatalogState
+	profile             *runtimeProfileState
+	request             *fanoutStartRequestState
+	started             bool
+	busy                bool
+	renewing            bool
+	done                chan struct{}
+	callContext         context.Context
+	revoked             bool
+	completionBlocked   bool
+	completionRequested bool
+	completionConfirmed bool
+	completionUnknown   bool
+	completionIntent    *fanoutFinishPendingKey
+	expired             bool
+	cancelled           bool
+	authorityStarted    time.Time
+	budget              time.Duration
+	attempt             int32
+	token               int64
+	leaseUntil          int64
+	startedAt           int64
+	execution           *executionState
+	events              [9]nalog.EventGate
+	executionEvents     [16]nalog.EventGate
 }
 
 // NewFanoutAttempt 业务作用：为本catalog原领取链建立单次本地持权责任，历史数据和纯构造不能开放业务安全点。

@@ -19,7 +19,7 @@ type fanoutRenewal struct {
 // Renew 业务作用：为原RUNNING责任显式续租，持久成功与本地新窗口分别确认，旧窗口失效后永不恢复。
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的原调用；实际网络预算同时受原单调窗口限制。
-// 返回：完整持久事实及Raw或本地错误，可同时存在成功事实与本地拒绝；只有当前根、目标和全部日志退出后旧窗口仍有效才发布新窗口。不自动执行Handler或重新加载缓存正文。
+// 返回：完整持久事实及Raw或本地错误，可同时存在成功事实与本地拒绝；只有当前根、目标和全部日志退出后旧窗口仍有效才发布新窗口。不自动执行Handler或重新加载缓存正文；除完整协作取消外，失败同时关闭后续本地完成权。
 func (a *FanoutAttempt) Renew(ctx context.Context) (result *FanoutRenewResult, err error) {
 	if a == nil || a.state == nil {
 		return nil, ErrFanoutAttempt
@@ -143,7 +143,11 @@ func (o *fanoutRenewal) protect(result *FanoutRenewResult, failure error) error 
 	}
 	local := s.fanoutAuthorityErrorLocked(time.Now())
 	if failure != nil {
+		// 完整持久取消只关闭业务权，仍活的原预算可以收口；其它失败不能借取消原因重新取得完成权。
 		s.revoked = true
+		if failure != ErrFanoutAttemptCancelled || result == nil || !result.description.CancellationRequested {
+			s.completionBlocked = true
+		}
 		if local == nil {
 			local = ErrFanoutAttemptStopped
 		}
@@ -192,7 +196,7 @@ func (o *fanoutRenewal) failAuthority() {
 	if o.err == nil {
 		o.err = ErrFanoutAttemptRenewalAuthority
 	}
-	s.revoked = true
+	s.revoked, s.completionBlocked = true, true
 	s.mu.Unlock()
 }
 
@@ -255,12 +259,12 @@ func (o *fanoutRenewal) localError() error {
 		return err
 	}
 	if o.err != nil || !o.ready {
-		s.revoked = true
+		s.revoked, s.completionBlocked = true, true
 		return ErrFanoutAttemptRenewalAuthority
 	}
 	elapsed := time.Since(o.started)
 	if elapsed < 0 || elapsed >= o.budget {
-		s.expired, s.revoked = true, true
+		s.expired, s.revoked, s.completionBlocked = true, true, true
 		return ErrFanoutAttemptExpired
 	}
 	return nil
@@ -279,11 +283,11 @@ func (o *fanoutRenewal) publish(result *FanoutRenewResult) error {
 		return err
 	}
 	if !o.ready || o.err != nil || result == nil {
-		s.revoked = true
+		s.revoked, s.completionBlocked = true, true
 		return ErrFanoutAttemptRenewalAuthority
 	}
 	if elapsed := now.Sub(o.started); elapsed < 0 || elapsed >= o.budget {
-		s.expired, s.revoked = true, true
+		s.expired, s.revoked, s.completionBlocked = true, true, true
 		return ErrFanoutAttemptExpired
 	}
 	// 原窗口在同一锁内仍活才允许采用新事实，防止Checkpoint观察过期后被迟到回执重新开放。

@@ -12,6 +12,9 @@ type FanoutAttemptStatus struct {
 	Revoked               bool
 	Expired               bool
 	CancellationRequested bool
+	CompletionRequested   bool
+	CompletionConfirmed   bool
+	CompletionUnknown     bool
 	Remaining             time.Duration
 	Attempt               int32
 	AttemptToken          int64
@@ -19,7 +22,7 @@ type FanoutAttemptStatus struct {
 
 // Checkpoint 业务作用：在业务安全点复验本地单调窗口和永久撤权标记，拒绝失权后的新副作用。
 // 参数说明: 无。
-// 返回：当前旧窗口可用时nil；续租在途仍只使用旧窗口，Start或Load尚未交付返回ErrFanoutAttemptBusy；未领取、取消、过期或撤权分别拒绝。不锁住外部业务，后续写入仍须使用fencing及业务幂等。
+// 返回：当前旧窗口可用时nil；续租在途仍只使用旧窗口，Start或Load尚未交付返回ErrFanoutAttemptBusy；未领取、取消、过期、撤权或已受理完成分别拒绝。不锁住外部业务，后续写入仍须使用fencing及业务幂等。
 func (a *FanoutAttempt) Checkpoint() error {
 	if a == nil || a.state == nil {
 		return ErrFanoutAttempt
@@ -41,7 +44,7 @@ func (a *FanoutAttempt) Checkpoint() error {
 
 // Status 业务作用：交付本owner当前保守预算及真实在途责任，观察过期时先永久关门再输出事件。
 // 参数说明: 无。
-// 返回：独立状态快照，失权时Remaining为零；空owner拒绝。快照不提供持续授权，InFlight只描述本owner命令和日志，不证明Handler已退出。
+// 返回：独立状态快照，失权时Remaining为零；空owner拒绝。快照不提供持续授权；CompletionConfirmed只表示本owner完整Raw OK，CompletionUnknown对应原Raw未决，InFlight覆盖命令和本地确认日志，不证明Handler已退出。
 func (a *FanoutAttempt) Status() (FanoutAttemptStatus, error) {
 	if a == nil || a.state == nil {
 		return FanoutAttemptStatus{}, ErrFanoutAttempt
@@ -60,11 +63,19 @@ func (a *FanoutAttempt) Status() (FanoutAttemptStatus, error) {
 		Revoked:               s.revoked,
 		Expired:               s.expired,
 		CancellationRequested: s.cancelled,
+		CompletionRequested:   s.completionRequested,
+		CompletionConfirmed:   s.completionConfirmed,
+		CompletionUnknown:     s.completionUnknown,
 		Remaining:             remaining,
 		Attempt:               s.attempt,
 		AttemptToken:          s.token,
 	}
+	intent := s.completionIntent
 	s.mu.Unlock()
+	// Raw在诊断之前已留账时立即交付真实未决，不能等阻塞输出结束才让本地状态看见保护。
+	if intent != nil && !status.CompletionUnknown {
+		status.CompletionUnknown = s.fanoutCompletionUnsettled(intent)
+	}
 	if err == ErrFanoutAttemptExpired {
 		s.observeFanoutAttempt(1)
 	} else if err == ErrFanoutAttemptStopped {
@@ -75,7 +86,7 @@ func (a *FanoutAttempt) Status() (FanoutAttemptStatus, error) {
 
 // Revoke 业务作用：永久关闭当前owner的本地执行门禁，可同时记录协作取消；保护先于任何可能阻塞的日志。
 // 参数说明：
-// - cancelled：为真时永久记录取消，为假时仅撤销本地执行权。
+// - cancelled：为真时永久记录协作取消，为假时同时关闭本owner的后续完成权；后补取消不能撤销已有失权。
 // 返回：有效owner关门后nil；空owner拒绝。不取消或等待正在运行的Redis调用、不强停Handler、不写远端取消或完成状态。
 func (a *FanoutAttempt) Revoke(cancelled bool) error {
 	if a == nil || a.state == nil {
@@ -125,7 +136,7 @@ func (s *fanoutAttemptState) adoptFanoutLease(started time.Time, result *FanoutS
 	now := time.Now()
 	if s.callContext != nil && s.callContext.Err() != nil {
 		// 调用取消撤回本地继续执行意图，服务端随后成功只能作为持久事实保留。
-		s.revoked = true
+		s.revoked, s.completionBlocked = true, true
 	}
 	var err error
 	if s.revoked {
@@ -137,7 +148,7 @@ func (s *fanoutAttemptState) adoptFanoutLease(started time.Time, result *FanoutS
 		usable := span - config.RenewRTTAllowanceMillis - config.ClockDriftAllowanceMillis
 		if span <= 0 || span > MaxRuntimeDurationMillis || usable <= 0 || started.IsZero() || now.Sub(started) < 0 || now.Sub(started) >= time.Duration(usable)*time.Millisecond {
 			// 根或目标先到期同样不能继续执行；不将巨大绝对纪元或回复到达时刻变成新的完整租期。
-			s.expired, s.revoked = true, true
+			s.expired, s.revoked, s.completionBlocked = true, true, true
 			err = ErrFanoutAttemptExpired
 		} else {
 			s.authorityStarted, s.budget = started, time.Duration(usable)*time.Millisecond
@@ -168,11 +179,14 @@ func (s *fanoutAttemptState) remainingFanoutAttemptLocked(now time.Time) time.Du
 // fanoutAuthorityErrorLocked 业务作用：先永久记录过期及失权，再裁决本次业务安全点，迟到事实不能重新开放。
 // 参数说明：
 // - now：控制锁内的当前单调时刻。
-// 返回：窗口可用时nil；取消、过期、撤权或未建立分别拒绝。调用方持锁，日志只能解锁后输出。
+// 返回：窗口可用时nil；已受理完成、取消、过期、撤权或未建立分别拒绝。调用方持锁，日志只能解锁后输出。
 func (s *fanoutAttemptState) fanoutAuthorityErrorLocked(now time.Time) error {
+	if s.completionRequested {
+		return ErrFanoutAttemptCompletion
+	}
 	if s.callContext != nil && s.callContext.Err() != nil {
 		// 取消不终止真实命令，但业务安全点必须先关门，不能等网络或日志返回后才失权。
-		s.revoked = true
+		s.revoked, s.completionBlocked = true, true
 	}
 	if s.cancelled {
 		return ErrFanoutAttemptCancelled
@@ -188,7 +202,7 @@ func (s *fanoutAttemptState) fanoutAuthorityErrorLocked(now time.Time) error {
 	}
 	if s.remainingFanoutAttemptLocked(now) == 0 {
 		// 过期是当前owner的永久终态，后续服务端成功只交付持久事实，不恢复本地业务权限。
-		s.expired, s.revoked = true, true
+		s.expired, s.revoked, s.completionBlocked = true, true, true
 		return ErrFanoutAttemptExpired
 	}
 	return nil
@@ -201,6 +215,10 @@ func (s *fanoutAttemptState) fanoutAuthorityErrorLocked(now time.Time) error {
 func (s *fanoutAttemptState) revokeFanoutAttempt(cancelled bool) {
 	s.mu.Lock()
 	changed := !s.revoked || cancelled && !s.cancelled
+	// 协作取消只关闭业务权；已有非协作失权仍永久阻止完成，后补取消不能洗去失权原因。
+	if !cancelled {
+		s.completionBlocked = true
+	}
 	s.revoked = true
 	s.cancelled = s.cancelled || cancelled
 	s.mu.Unlock()

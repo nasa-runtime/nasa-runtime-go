@@ -54,7 +54,7 @@ func (s *fanoutAttemptState) observeFanoutExecution(err error) {
 		index, reason, level = 13, "capacity", slog.LevelWarn
 	case ErrFanoutAttemptExpired:
 		index, reason, level = 14, "expired", slog.LevelWarn
-	case ErrFanoutAttemptStopped, ErrFanoutAttemptCancelled, ErrFanoutAttemptInactive, ErrLayoutContext:
+	case ErrFanoutAttemptStopped, ErrFanoutAttemptCancelled, ErrFanoutAttemptInactive, ErrFanoutAttemptCompletion, ErrLayoutContext:
 		index, reason, level = 15, "closed", slog.LevelInfo
 	}
 	if decision := s.executionEvents[index].Failure(); decision.Emit {

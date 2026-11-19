@@ -15,7 +15,7 @@ var readFanoutExecutionScript = startFanoutShardPrefix + "\n" + readFanoutExecut
 // LoadExecution 业务作用：在原Fanout持权窗口内只读复验当前根、目标与分片，再冻结与原owner绑定的业务上下文。
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的原总调用，读取还受原owner单调截止约束。
-// 返回：完整门禁、载荷解释、日志及最终窗口复验通过后才交付Execution；已受理读取失败永久撤权，不创建持久未决或调用Handler。重复成功只交付原缓存，不延长窗口或重新解释远端材料。
+// 返回：完整门禁、载荷解释、日志及最终窗口复验通过后才交付Execution；已受理读取失败永久关闭业务与后续本地完成权，不创建持久未决或调用Handler。重复成功只交付原缓存，不延长窗口或重新解释远端材料。
 func (a *FanoutAttempt) LoadExecution(ctx context.Context) (execution *Execution, err error) {
 	if a == nil || a.state == nil {
 		return nil, ErrFanoutAttempt
@@ -68,7 +68,7 @@ func (a *FanoutAttempt) LoadExecution(ctx context.Context) (execution *Execution
 			s.mu.Lock()
 			local := s.fanoutAuthorityErrorLocked(time.Now())
 			// 部分读取、异常或迟到回复均不能留下可用owner；先关门再允许诊断阻塞。
-			s.revoked = true
+			s.revoked, s.completionBlocked = true, true
 			if err == ErrFanoutAttemptExpired {
 				s.expired = true
 			}

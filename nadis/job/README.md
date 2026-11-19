@@ -1841,6 +1841,18 @@ RETRY且attempt小于原MaxAttempts时，退出执行租约，保存RECEIVED、�
 
 `FinishStatus()`和`FinishPending()`独立交付完成域真实在途与未决，Pending按原分片、assignment、token及结果意图区分，同一attempt的不同结果不能折叠。Unknown在任何诊断前关闭新接收、领取与本完成域，并传播绑定的OrdinaryNode保护；成功、包装副本和注销不清除旧未决。Active覆盖有效调用至日志真实退出，包括容量或关闭拒绝；已经借用的Source覆盖全部读取、提交、解释、defer和日志，取消不代替退出。日志使用有限原因域并限频，恢复不重新开放未知责任，默认结果格式化不展开身份或摘要。
 
+## Fanout本地单次完成
+
+`attempt.Finish(ctx, outcome)`只沿本FanoutAttempt真实领取确认的原attempt、token及私有合同提交一次结果。outcome须来自NewOutcome，ctx须存活且剩余期限最多30秒，实际提交预算还受原本地单调窗口限制。宿主须先确保业务及defer真实退出；入口不会停止任意业务代码或等待派生子任务。
+
+摘要准备在控制锁外完成，受理前再次核对旧预算、在途状态与调用取消。有效受理在任何Raw读取或诊断前关闭所有缓存Execution及owner副本的业务安全点；`Checkpoint()`返回ErrFanoutAttemptCompletion，后续Start、Renew、LoadExecution或第二次Finish不能重新开放业务或重放结果。该错误表示已经受理完成意图，不等于持久状态已经提交。输入及构造拒绝不消耗单次完成权，在途Renew或Load返回Busy时须等待其真实退出后再决定是否完成；普通StopAccepting仍允许已有责任收口。
+
+协作取消在仍活的旧预算内固定为CANCELLED，摘要遵守原独立限额。显式Revoke(false)、续租Unknown、载荷读取失败、原调用取消或过期永久阻止本地完成；随后Revoke(true)不能把失权改成合法取消收口。取消标记不会延长旧窗口，也不能掩盖已耗尽的预算。持久CANCELLING仍由Raw脚本在最终同槽门禁内强制取消。
+
+`Status()`分别交付CompletionRequested、CompletionConfirmed和CompletionUnknown。Requested在受理时发布，Confirmed在完整Raw OK返回后、本地确认日志之前发布；Unknown还沿相同原意图观察Raw已经发布的未决，因此阻塞诊断不能隐藏既有保护。已确认事实与原未决分别保留，成功不清除旧账。状态只保存有界意图坐标，不额外保留已交付的结果摘要正文。
+
+完整迟到Raw ACK保持原事实，即使调用随后取消、旧窗口耗尽或本地日志仍在阻塞，也不改成假Unknown或重新开放业务。Raw Source责任与本地InFlight分别按实际退出结束；`Wait(ctx)`覆盖本地调用、解释、defer及确认日志，取消等待不抹去仍在运行的责任。正常完成输出INFO，已受理完成后的上下文拒绝不冒充权威异常。已发送Unknown仍在Raw诊断前关闭共同准入并传播绑定的OrdinaryNode保护；本入口不提供Handler监督、业务容量、物理分片唯一责任或自动核对。
+
 ## Fanout桶持久取消保护
 
 `profile.RequestFanoutCancel(ctx, fanoutID, reason)`沿冻结来源和原稳定桶关闭新的分片执行权。fanoutID须为原32字符小写hex身份；reason须为1至4096字节、非全空白的UTF-8原文，不自动进入诊断。ctx须存活且剩余期限最多30秒；原profile、来源和输入在首次借用I/O前冻结。基础布局及运行参数必须确认，当前持久根仍须通过有界身份、来源和不可变合同复验；根缺席不重建。

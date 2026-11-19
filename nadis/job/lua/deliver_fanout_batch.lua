@@ -169,12 +169,22 @@ if created <= 0 or created > committed or number(root, 'committedAt') ~= committ
         or tonumber(redis.call('ZSCORE', watch, ARGV[2])) ~= committed or ARGV[2] ~= p.Root.fanoutId then
     return {failure or 'STORAGE_MISMATCH'}
 end
--- 接收仍未取得业务执行权，终态计数或其它协调进度不能被当作初投采用。
-for _, name in ipairs({'successCount', 'failedCount', 'deadCount', 'skippedCount', 'cancelledCount'}) do
-    if number(root, name) ~= 0 then
+local rootCounters, terminalCounters = {}, {}
+local counterNames = {'successCount', 'failedCount', 'deadCount', 'skippedCount', 'cancelledCount'}
+local terminalCount = 0
+-- 根计数不能代替各片真实终态，先封规范范围，完整原序分类结束后再逐项复验。
+for _, name in ipairs(counterNames) do
+    local value = number(root, name)
+    if value > total then
         return {failure or 'STATE_MISMATCH'}
     end
+    rootCounters[name], terminalCounters[name] = value, 0
+    terminalCount = terminalCount + value
 end
+if terminalCount >= total then
+    return {'STATE_MISMATCH'}
+end
+
 for i, digest in ipairs(p.AddMarkers) do
     if field(root, 'shardBatch:' .. tostring(i - 1), 64) ~= digest then
         return {failure or 'PLAN_MISMATCH'}
@@ -340,6 +350,7 @@ for seq = 0, total - 1 do
     local readyScore = redis.call('ZSCORE', ready, ARGV[2] .. ':' .. tostring(seq))
     local leaseScore = redis.call('ZSCORE', leases, ARGV[2] .. ':' .. tostring(seq))
     local state = field(key, 'state', 32)
+    local executed = false
     if published then
         if not streamId(published[1]) or field(key, 'inboxMessageId', 41) ~= published[1]
                 or field(key, 'receiptDeadlineAt', 16) ~= published[2] then
@@ -364,6 +375,7 @@ for seq = 0, total - 1 do
                     or (history and visibleAt <= receivedAt + startDelay) then
                 return {failure or 'STORAGE_MISMATCH'}
             end
+            executed = history or state == 'RUNNING'
             if history then
                 -- 大摘要不进入投递材料，只核对封闭字段与共同输入上限，避免节点保留配置差异扩张或阻断历史观察。
                 if field(key, 'resultCode', 5) ~= 'RETRY' or redis.call('HEXISTS', key, 'resultSummary') ~= 1
@@ -400,19 +412,53 @@ for seq = 0, total - 1 do
                     return {failure or 'STORAGE_MISMATCH'}
                 end
             end
+        elseif state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'CANCELLED' then
+            local receivedAt, visibleAt = number(key, 'receivedAt'), number(key, 'startVisibleAt')
+            local startedAt, finishedAt = number(key, 'startedAt'), number(key, 'finishedAt')
+            local attempt, token = number(key, 'attempt'), number(key, 'attemptToken')
+            local receiver = values[11] .. ':' .. values[12]
+            local result = field(key, 'resultCode', 14)
+            -- 执行终态须完整退出租约和唤醒索引，裸state、根计数或消息缺席都不能单独作为完成证明。
+            if attempt <= 0 or attempt > 2147483647 or token <= 0 or fences[seq] ~= token
+                    or receivedAt < tonumber(published[3]) or receivedAt <= 0 or receivedAt > now
+                    or receivedAt > maximum - startDelay or visibleAt < receivedAt + startDelay
+                    or (attempt == 1 and visibleAt ~= receivedAt + startDelay)
+                    or (attempt > 1 and visibleAt <= receivedAt + startDelay)
+                    or startedAt < visibleAt or finishedAt < startedAt or finishedAt > now
+                    or field(key, 'receivedByExecutorId', #receiver) ~= receiver
+                    or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
+                    or score or readyScore or leaseScore or redis.call('HLEN', key) ~= 38
+                    or redis.call('HEXISTS', key, 'resultSummary') ~= 1
+                    or redis.call('HSTRLEN', key, 'resultSummary') > 16777216
+                    or (state == 'SUCCEEDED' and result ~= 'SUCCESS')
+                    or (state == 'FAILED' and result ~= 'FAIL_PERMANENT' and result ~= 'TIMEOUT')
+                    or (state == 'DEAD' and result ~= 'RETRY')
+                    or (state == 'CANCELLED' and result ~= 'CANCELLED') then
+                return {failure or 'STORAGE_MISMATCH'}
+            end
+            local counter = state == 'SUCCEEDED' and 'successCount' or (state == 'FAILED' and 'failedCount'
+                    or (state == 'DEAD' and 'deadCount' or 'cancelledCount'))
+            terminalCounters[counter] = terminalCounters[counter] + 1
+            executed = true
         else
             return {failure or 'CONFLICT'}
         end
         local messages = redis.call('XRANGE', inbox, published[1], published[1], 'COUNT', 1)
         local message = {'fanoutId', ARGV[2], 'seq', tostring(seq), 'assignmentEpoch', '0',
             'shardRunId', p.ShardRunIDs[seq + 1], 'schedulerQualifier', p.Root.schedulerQualifier}
-        -- 每个原ID只读取一条消息，前缀与本批均须匹配原稳定执行身份，不能仅凭收据存在采用。
-        if #messages ~= 1 or messages[1][1] ~= published[1] or #messages[1][2] ~= 10 then
-            return {'STORAGE_MISMATCH'}
-        end
-        for i = 1, 10 do
-            if message[i] and messages[1][2][i] ~= message[i] then
+        -- 原执行器可以在确认后退出消息；只有完整执行历史可凭原冻结账观察缺席，初投仍必须原消息。
+        if #messages == 0 then
+            if not executed or redis.call('TYPE', inbox).ok ~= 'stream' then
                 return {'STORAGE_MISMATCH'}
+            end
+        else
+            if #messages ~= 1 or messages[1][1] ~= published[1] or #messages[1][2] ~= 10 then
+                return {'STORAGE_MISMATCH'}
+            end
+            for i = 1, 10 do
+                if message[i] and messages[1][2][i] ~= message[i] then
+                    return {'STORAGE_MISMATCH'}
+                end
             end
         end
     elseif state ~= 'AWAITING_RECEIPT' or field(key, 'attempt', 1) ~= '0' or fences[seq]
@@ -440,6 +486,12 @@ for seq = 0, total - 1 do
                 end
             end
         end
+    end
+end
+-- 五类计数必须与完整物理分类逐项相等，不能用总和相同掩盖错误类别或缺席终态。
+for _, name in ipairs(counterNames) do
+    if terminalCounters[name] ~= rootCounters[name] then
+        return {failure or 'STATE_MISMATCH'}
     end
 end
 if failure then

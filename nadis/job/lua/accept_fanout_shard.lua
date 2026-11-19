@@ -162,11 +162,19 @@ end
 if rootFields ~= baseFields + fenceCount then
     return {'STORAGE_MISMATCH'}
 end
+local terminal = 0
+-- 根计数只裁决当前尚未完成的控制边界；当前片的消息、合同和执行权仍须独立成立，不以计数替代其它片的物理证明。
 for _, name in ipairs({'successCount', 'failedCount', 'deadCount', 'skippedCount', 'cancelledCount'}) do
-    if integer(field(root, name, 16), true) ~= 0 then
+    local count = integer(field(root, name, 16), true)
+    if not count or count > total then
         return {failure or 'STATE_MISMATCH'}
     end
+    terminal = terminal + count
 end
+if terminal >= total then
+    return {'STATE_MISMATCH'}
+end
+
 local created = integer(field(root, 'createdAt', 16), false)
 if not created or created > committed or integer(field(root, 'createdShardCount', 16), false) ~= total
         or field(root, 'committedAt', 16) ~= p.CommittedAt

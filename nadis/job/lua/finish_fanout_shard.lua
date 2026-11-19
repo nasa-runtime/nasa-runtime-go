@@ -386,14 +386,18 @@ for position = 0, total - 1 do
     local capacityText = field(key, 'capacityDeferredAt', 16)
     local capacityAt = capacityText and integer(capacityText, false) or nil
     local wakeups = integer(field(key, 'readyWakeupCount', 16), true)
+    local cancelledBeforeExecution = state == 'CANCELLED' and redis.call('HEXISTS', key, 'cancelBatchIntentDigest') == 1
+    local executionHistory = rowAttempt and rowAttempt > 0 and (state == 'RECEIVED' or state == 'RUNNING'
+        or state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'CANCELLED')
+    -- 原生领取会清容量标记但保留唤醒计数，取消也可保留容量字段；历史只提供数据，后续仍须完整证明执行或取消责任。
     if not present(key, baseFields) or not protocol or protocol > tonumber(ARGV[16])
             or not rowAttempt or rowAttempt > 2147483647 or not receiver or node == '' or startup == ''
             or field(key, 'seq', 16) ~= tostring(position) or field(key, 'shardIndex', 16) ~= tostring(position)
             or field(key, 'executionKey', 512) ~= ARGV[15] .. ':' .. ARGV[34] .. ':' .. member
             or field(key, 'assignmentEpoch', 16) ~= '0' or field(key, 'assignmentCount', 16) ~= '1'
             or field(key, 'receiptRetryCount', 16) ~= '0' or not wakeups or wakeups > 2147483647
-            or (capacityText and (not capacityAt or capacityAt > now or state ~= 'RECEIVED'))
-            or (not capacityText and wakeups ~= 0)
+            or (capacityText and (not capacityAt or capacityAt > now or (state ~= 'RECEIVED' and not cancelledBeforeExecution)))
+            or (not capacityText and wakeups ~= 0 and not executionHistory and not cancelledBeforeExecution)
             or field(key, 'originExecutorId', #origin) ~= origin
             or not integer(field(key, 'targetHeartbeatRevision', 16), false)
             or field(key, 'shardPlanDigest', 64) ~= planDigest
@@ -403,7 +407,6 @@ for position = 0, total - 1 do
     end
     local receiptScore, readyScore, leaseScore = redis.call('ZSCORE', receipts, member), redis.call('ZSCORE', ready, member), redis.call('ZSCORE', leases, member)
     local publishedRow = position < cursor
-    local cancelledBeforeExecution = state == 'CANCELLED' and redis.call('HEXISTS', key, 'cancelBatchIntentDigest') == 1
     if publishedRow then
         if field(key, 'inboxMessageId', 41) ~= messages[position]
                 or field(key, 'receiptDeadlineAt', 16) ~= receiptDeadlines[position] then
@@ -422,15 +425,22 @@ for position = 0, total - 1 do
         local hasReceived = redis.call('HEXISTS', key, 'receivedAt') == 1
         local hasHistory = rowAttempt > 0
         local expectedCount = 26 + (publishedRow and 2 or 0) + (hasReceived and 3 or 0) + 6 + (hasHistory and 3 or 0)
+            + (capacityAt and 1 or 0)
         local received = hasReceived and integer(field(key, 'receivedAt', 16), false) or nil
         local visible = hasReceived and integer(field(key, 'startVisibleAt', 16), false) or nil
         local started = hasHistory and integer(field(key, 'startedAt', 16), false) or nil
+        -- 取消可以早于原可见时刻，容量历史必须先于真实完成且不早于原接收及执行；不能用未来或孤立容量字段解释终态。
+        if capacityAt and (not hasReceived or not received or not visible or capacityAt < received
+                or visible < capacityAt or not finished or capacityAt > finished
+                or (hasHistory and (not started or capacityAt < started))) then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
         if hasReceived and (not publishedRow or not received or received < deliveredTimes[position]
                 or received > now or received > maximum - startDelay or not visible
                 or field(key, 'receivedByExecutorId', #receiver) ~= receiver
-                or (not hasHistory and visible ~= received + startDelay)
-                or (hasHistory and (visible <= received + startDelay or not started
-                    or started < received + startDelay or started >= visible or not finished or started > finished)))
+                or (not hasHistory and not capacityAt and visible ~= received + startDelay)
+                or (hasHistory and ((not capacityAt and visible <= received + startDelay) or not started
+                    or started < received or started >= visible or not finished or started > finished)))
                 or (hasHistory and not hasReceived) then
             return {failure or 'STORAGE_MISMATCH'}
         end

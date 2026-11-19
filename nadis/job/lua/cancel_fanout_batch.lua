@@ -276,7 +276,10 @@ for index, row in ipairs(expected.Shards) do
         end
         local raw = field(key, name, limits[offset])
         if type(value) == 'number' then
-            if raw ~= string.format('%.0f', value) and not (value == 0 and not raw) then
+            -- 原重试完成保留空文本租约；仅首次取消该完整闲置历史时按零值解释，历史采用仍要求动作已写入的规范控制。
+            local idleRetryLease = not adopted and name == 'leaseUntil' and value == 0 and raw == ''
+                and row.State == 'RECEIVED' and row.Attempt > 0 and row.AttemptToken > 0 and row.ResultCode == 'RETRY'
+            if raw ~= string.format('%.0f', value) and not (value == 0 and not raw) and not idleRetryLease then
                 return {failure or (offset <= 2 and 'IDENTITY_MISMATCH' or 'STALE')}
             end
         elseif (raw or '') ~= (value or '') then

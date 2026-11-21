@@ -1,6 +1,7 @@
 -- 业务作用：按完整进程身份、连续修订和冻结载荷续期已确认成员，重放只确认原窗口而不重新开放保护态。
 -- KEYS沿原live、executor、nodeEvidence及已确认Worker成员；ARGV原七项后为node、startup、application、Worker集合摘要、capacity及各Worker名。
--- 返回NOT_FOUND、STALE_AUTHORITY/currentRevision、固定拒绝，或原四项OK/RedisNow/expireAt/revision；运行时错误不回滚。
+-- 受控恢复在Worker之后增加RECOVER_ACTIVE标记；普通心跳不能凭ACTIVE状态解除DRAINING。
+-- 返回NOT_FOUND、STALE_AUTHORITY/currentRevision、固定拒绝，或原四项OK/RedisNow/expireAt/revision；私有恢复额外交付实际发布状态，运行时错误不回滚。
 local maximum = 9007199254740991
 
 -- positive业务作用：限制当前权威数字为共同精确正整数，避免修订或截止在解析后漂移。
@@ -28,7 +29,12 @@ local function score(value)
     return number
 end
 
-if #KEYS < 3 or #KEYS > 259 or #ARGV ~= 12 + #KEYS - 3 then
+local ordinaryArgumentCount = 12 + #KEYS - 3
+local recovery = #ARGV == ordinaryArgumentCount + 1 and ARGV[ordinaryArgumentCount + 1] == 'RECOVER_ACTIVE'
+if #KEYS < 3 or #KEYS > 259 or (#ARGV ~= ordinaryArgumentCount and not recovery) then
+    return {'REPLAY_MISMATCH'}
+end
+if recovery and (ARGV[2] ~= 'ACTIVE' or ARGV[5] ~= 'true') then
     return {'REPLAY_MISMATCH'}
 end
 local types = {
@@ -98,7 +104,7 @@ if currentState ~= 'ACTIVE' and currentState ~= 'DRAINING' and currentState ~= '
     return {'STATE_MISMATCH'}
 end
 -- 排干没有新的订阅与准入证据时不得被普通续期重新开放。
-if currentState == 'DRAINING' and ARGV[2] == 'ACTIVE' then
+if currentState == 'DRAINING' and ARGV[2] == 'ACTIVE' and not recovery then
     return {'STATE_MISMATCH'}
 end
 local liveScore = score(redis.call('ZSCORE', KEYS[1], ARGV[1]))
@@ -118,8 +124,19 @@ for index = 4, #KEYS do
     end
     memberScores[index] = member
 end
+if redis.call('HSTRLEN', KEYS[2], 'heartbeatRequestRecovery') > 5 then
+    return {'REPLAY_MISMATCH'}
+end
+local previousRecovery = redis.call('HGET', KEYS[2], 'heartbeatRequestRecovery')
+if previousRecovery and previousRecovery ~= 'true' and previousRecovery ~= 'false' then
+    return {'REPLAY_MISMATCH'}
+end
 local replay = redis.call('HSTRLEN', KEYS[2], 'heartbeatRequestId') == #ARGV[6] and redis.call('HGET', KEYS[2], 'heartbeatRequestId') == ARGV[6]
 if replay then
+    -- 同一标识不能在普通续期与解除排干之间改换含义，缺席标记仅兼容既有普通请求。
+    if (previousRecovery == 'true') ~= recovery then
+        return {'REPLAY_MISMATCH'}
+    end
     local fields = {
         {'heartbeatRequestState', ARGV[2]},
         {'heartbeatRequestInflight', ARGV[4]},
@@ -147,6 +164,9 @@ if replay then
         if memberScores[index] ~= currentExpire then
             return {'CAPABILITY_MISMATCH'}
         end
+    end
+    if recovery then
+        return {'OK', string.format('%.0f', now), string.format('%.0f', currentExpire), string.format('%.0f', currentRevision), currentState}
     end
     return {'OK', string.format('%.0f', now), string.format('%.0f', currentExpire), string.format('%.0f', currentRevision)}
 end
@@ -186,8 +206,16 @@ redis.call('HSET', KEYS[2],
     'heartbeatRequestId', ARGV[6], 'heartbeatRequestState', ARGV[2],
     'heartbeatRequestInflight', ARGV[4], 'heartbeatRequestExpectedRevision', ARGV[7],
     'heartbeatRequestExpireMillis', ARGV[3], 'heartbeatRequestWorkersDigest', ARGV[11])
+-- 只为真实恢复历史记录额外意图；后续普通请求同步压低该标记，避免旧恢复许可进入新请求的重放证据。
+if recovery or previousRecovery then
+    redis.call('HSET', KEYS[2], 'heartbeatRequestRecovery', recovery and 'true' or 'false')
+end
 redis.call('ZADD', KEYS[1], expireText, ARGV[1])
 for index = 4, #KEYS do
     redis.call('ZADD', KEYS[index], expireText, ARGV[1])
+end
+-- 续期成功不等于保护态已经解除；恢复调用必须取得同次脚本实际发布的状态后才能开放本地资格。
+if recovery then
+    return {'OK', nowText, expireText, string.format('%.0f', revision), requestedState}
 end
 return {'OK', nowText, expireText, string.format('%.0f', revision)}

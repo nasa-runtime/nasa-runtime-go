@@ -41,6 +41,7 @@ type executorHeartbeatState struct {
 	keys        []string
 	args        []any
 	expiry      int64
+	recovery    *fanoutHeartbeatRecovery
 }
 
 // NewHeartbeat 业务作用：从完整登记或心跳确认的私有权威冻结单个逻辑请求，重发期间不得替换状态、在途数或Worker集合。
@@ -49,6 +50,16 @@ type executorHeartbeatState struct {
 // - inflight：0至int32上限的在途Handler观测值，不据此证明Handler存在或扩大执行容量。
 // 返回：带独立随机标识和已确认修订的不可变请求，无Redis命令；撤权、活动操作、未确认登记或已有未决请求时拒绝。绑定订阅已失效或已排干时不能生成新的ACTIVE请求。请求只提供续租计算证据，不授予本地执行资格。
 func (r *ExecutorRegistry) NewHeartbeat(state ExecutorState, inflight int32) (*ExecutorHeartbeat, error) {
+	return r.newHeartbeat(state, inflight, nil)
+}
+
+// newHeartbeat 业务作用：从完整原权威冻结普通请求或唯一私有恢复责任，公开调用不能取得恢复旁路。
+// 参数说明：
+// - state：冻结发布状态，恢复只允许ACTIVE。
+// - inflight：非负在途业务观测。
+// - recovery：监督器已取得唯一Calling责任的私有证明；公开入口始终为nil。
+// 返回：同原binding及连续修订的不可变请求；恢复证据不完整或已使用时拒绝，无网络和持久副作用。
+func (r *ExecutorRegistry) newHeartbeat(state ExecutorState, inflight int32, recovery *fanoutHeartbeatRecovery) (*ExecutorHeartbeat, error) {
 	if r == nil || r.state == nil {
 		return nil, ErrExecutorRegistry
 	}
@@ -79,8 +90,11 @@ func (r *ExecutorRegistry) NewHeartbeat(state ExecutorState, inflight int32) (*E
 		return nil, ErrExecutorHeartbeatPending
 	}
 	// 绑定订阅失效或已请求排干时，外部报告也不能生成新的ACTIVE意图；已冻结请求的持久事实仍独立保留。
-	if state == ExecutorActive && !s.fanoutHeartbeatAdmissionLocked() {
+	if state == ExecutorActive && !s.fanoutHeartbeatAdmissionLocked() && (recovery == nil || !s.authorizeFanoutRecoveryLocked(recovery)) {
 		return nil, ErrFanoutSubscriptionUnavailable
+	}
+	if recovery != nil && (state != ExecutorActive || recovery.request != nil || !s.authorizeFanoutRecoveryLocked(recovery)) {
+		return nil, ErrFanoutHeartbeatRecovery
 	}
 	// 不能用可能已经写入但尚无完整回执的登记初始化新的权威，必须先明确重新登记或注销。
 	if s.registrationUncertain || s.heartbeatBinding == nil || s.confirmedRevision <= 0 {
@@ -130,7 +144,11 @@ func (r *ExecutorRegistry) NewHeartbeat(state ExecutorState, inflight int32) (*E
 	for _, worker := range workers {
 		args = append(args, worker)
 	}
-	return &ExecutorHeartbeat{
+	if recovery != nil {
+		// 专用尾标记只来自唯一私有恢复责任，普通请求的参数形状及DRAINING门禁保持原合同。
+		args = append(args, "RECOVER_ACTIVE")
+	}
+	request := &ExecutorHeartbeat{
 		state: &executorHeartbeatState{
 			binding: s.heartbeatBinding,
 			description: ExecutorHeartbeatDescription{
@@ -140,11 +158,16 @@ func (r *ExecutorRegistry) NewHeartbeat(state ExecutorState, inflight int32) (*E
 				Inflight:         inflight,
 				Workers:          workers,
 			},
-			keys:   keys,
-			args:   args,
-			expiry: expiry,
+			keys:     keys,
+			args:     args,
+			expiry:   expiry,
+			recovery: recovery,
 		},
-	}, nil
+	}
+	if recovery != nil {
+		recovery.request = request.state
+	}
+	return request, nil
 }
 
 // PendingHeartbeat 业务作用：交付本注册表唯一未决逻辑请求，调用方只能显式原样重发或继续全量注销。

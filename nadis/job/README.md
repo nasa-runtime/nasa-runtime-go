@@ -2956,6 +2956,26 @@ ctx沿用Process的存活取消及可选总期限，每次寻址另受30秒及�
 
 本入口只绑定一个真实订阅生命期，不自动Open、Close、Register、Unregister、重连或恢复ACTIVE。即使替换订阅已经取得更高代次完整ACK，旧循环仍保持DRAINING。订阅恢复后的心跳交接、持久ready重驱、receipt/watch及完整Fanout节点协调仍由宿主负责。
 
+## Fanout订阅恢复监督
+
+`registry.NewFanoutHeartbeatSupervisor(subscription)`建立可显式交接更高订阅代次的监督句柄。构造遵循原私有profile、完整ExecutorIdentity及Fanout声明规则；启动仍须先完成订阅全部ACK，再完整Register为ACTIVE，最后显式`Run(ctx)`。同Registry只允许一个心跳owner；普通`NewHeartbeatLoop`和单生命期`NewFanoutHeartbeatLoop`继续保持原有边界。
+
+传输失效后监督器先关闭新工作资格，继续发布DRAINING并监督旧窗口。宿主须等待旧订阅真实关闭，再用同一profile和身份创建候选订阅并完成`Open(ctx)`全部ACK。随后显式调用`supervisor.RecoverSubscription(ctx, replacement)`；候选就绪本身不开放业务。恢复只受理更高原代次、完整已知排干心跳、仍有效节点窗口且无普通周期、另一恢复或未决操作的状态，竞争返回`ErrHeartbeatLoopBusy`，不排队或替换已有责任。
+
+恢复在原Registry连续修订中提交唯一逻辑ACTIVE心跳。完整回执、实际发布状态、候选全部当前健康窗口和未停止事实必须共同成立，并在同一控制临界区交接订阅引用与generation。旧消息永不恢复当前资格；新代次重复提示也不能重复执行已经受理的物理分片。业务继续使用原attempt/token和任务租约，传输交接不会取消仍有效的Handler。
+
+`FanoutHeartbeatRecoveryResult`中的`Generation`为本次候选代次，`Heartbeat`为完整已知心跳事实，`EffectiveState`为同次脚本实际发布的`ACTIVE`或`FANOUT_UNREADY`，`Adopted`才表示本地资格已采用。正常心跳保留原参数及回执合同；私有恢复内部取得实际状态，不能把请求中的ACTIVE当作服务端已经解除保护。`ErrFanoutHeartbeatRecoveryHeld`表示冷却保护仍在：完整租约续期事实保留，候选未采用，监督继续排干；保护期结束且节点仍有效时，可再次显式提交同一仍健康的更高候选。
+
+`RecoverSubscription`需要存活且剩余最多30秒的ctx，实际调用还受受理时捕获的旧节点截止约束。后续确认不能延长本次调用预算。取消只协作通知实际操作，底层忽略取消或诊断阻塞时仍须真实结束才退出；主控独立检查节点窗口，不能用网络或输出等待续命。候选在写入授权前失效不产生写入Unknown；已授权请求的完整迟到ACTIVE保留事实但不采用失效候选，随后以连续修订发布DRAINING。真正Unknown保原唯一意图并停止，不隐式重发，完整注销也不能抹掉监督器的未决事实。
+
+`Report(state, inflight)`继续只允许ACTIVE或DRAINING，后者为宿主永久排干意图，不能被更高代次或恢复回执解除。只有订阅故障产生的临时DRAINING可恢复。`StopAdmission()`永久关闭本owner；停止与恢复并发时，晚到确认不能重新开放本地资格。ctx取消、停止和过期都保留实际调用、Raw诊断与本地回执诊断的真实退出责任，`Wait(ctx)`超时不移交owner，也不证明已经注销或关闭订阅。
+
+`Snapshot()`在同一控制锁内提供原心跳字段及`Recovering`、`RecoveryAttempts`、`RecoveryAcknowledged`、`Recovered`和`ExplicitDraining`。恢复尝试按已受理逻辑周期计数，完整租约回执包括仍处保护态的事实，实际采用另计`Recovered`；计数不代表业务授权。`Recovering`持续到主控收取真实完成通知，API返回后可短暂保留该状态。日志只记录有限类别和实际发布状态，不展开身份、频道、请求或任意底层错误；Raw日志结束才归还其Source，本地诊断继续由监督owner承担。
+
+Source的`MaxInFlight`同时约束宿主订阅初始化、节点心跳及业务控制；配置须覆盖实际并行责任。恢复与普通心跳串行，共用完整RuntimeConfig中的`HeartbeatMillis`和`ExecutorExpireMillis`，不扩大Handler或Worker容量。宿主应先停止上游新通知并报告DRAINING，保持监督直到已有业务真实退出，再停止心跳、显式注销及关闭借用订阅。
+
+监督器不自动Open、Close、Register、Unregister、重连、扫描持久ready、处理receipt/watch或核对Unknown，也不自动聚合普通及Fanout执行域。完整节点装配仍由宿主承担；同身份不能并行运行两个独立Registry推进心跳。业务外部写入继续需要原token的fencing与幂等。
+
 ## Fanout固定桶订阅计划
 
 `profile.NewFanoutSubscriptionPlan(identity)`冻结同一来源、布局、完整RuntimeConfig及原`ExecutorIdentity`的订阅寻址合同。每个固定桶同时需要稳定NodeIdentity的通知频道和本次ExecutorID的回执频道；重启后通知地址保持，回执地址随StartupID变化。仅发起普通根的进程也可准备回执订阅，构造无需本地FANOUT_ONLY Handler。

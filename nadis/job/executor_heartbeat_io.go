@@ -37,14 +37,19 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 			<-s.profile.layout.source.slots
 		}
 	}()
-	completed := false
+	completed, sent := false, false
 	defer func() {
 		if !completed {
 			_ = recover()
 			result, err = ExecutorHeartbeatResult{}, ErrExecutorHeartbeatUnknown
-			s.mu.Lock()
-			s.pendingHeartbeat, s.cleanupPending = h, true
-			s.mu.Unlock()
+			if h.recovery != nil && !sent {
+				// 私有恢复在写入授权前异常退出只失去本次控制责任，不能把只读确认制造成持久未知。
+				err = ErrHeartbeatLoopUnknown
+			} else {
+				s.mu.Lock()
+				s.pendingHeartbeat, s.cleanupPending = h, true
+				s.mu.Unlock()
+			}
 		}
 		expired := s.recheckLiveness()
 		if expired {
@@ -54,7 +59,7 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 				s.observeAuthorityExpiry()
 			}
 		}
-		if err != nil {
+		if err != nil && !(h.recovery != nil && !sent) {
 			// 本次心跳失败后节点不再进入新业务，已有业务仍依原窗口排干。
 			s.admission.close()
 		}
@@ -97,7 +102,14 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 		completed = true
 		return ExecutorHeartbeatResult{}, ErrExecutorCapabilityWithdrawn
 	}
+	// 恢复候选可能在只读确认期间失效，最终写入授权仍须原控制owner和同一真实新代次完整成立。
+	if h.recovery != nil && (h.recovery.request != h || !s.authorizeFanoutRecoveryLocked(h.recovery)) {
+		s.mu.Unlock()
+		completed = true
+		return ExecutorHeartbeatResult{}, ErrFanoutSubscriptionUnavailable
+	}
 	s.pendingHeartbeat, s.cleanupPending = h, true
+	sent = true
 	s.mu.Unlock()
 	started := time.Now()
 	raw, commandErr := s.profile.layout.source.client.Eval(ctx, executorHeartbeatScript, h.keys, h.args...).Result()
@@ -105,11 +117,24 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 		err = ErrExecutorHeartbeatUnknown
 	} else {
 		result, err = parseExecutorHeartbeat(raw, h)
+		if h.recovery != nil && (err == nil || err == ErrExecutorHeartbeatRejected) {
+			s.mu.Lock()
+			// 完整已知回复先于可能异常退出的诊断发布，恢复主控不能把已知拒绝的清理坐标当作Unknown。
+			h.recovery.receipt, h.recovery.receiptKnown = result, true
+			if err == nil {
+				h.recovery.effectiveState = raw.([]any)[4].(string)
+			}
+			s.mu.Unlock()
+		}
 		if err == nil {
 			s.mu.Lock()
 			// 连续完整确认先于本地权威发布，随后使其它旧快照失效；重放不会额外推进服务端修订。
 			s.confirmedRevision = result.HeartbeatRevision
 			s.confirmedState, _ = h.description.State.WireName()
+			if h.recovery != nil {
+				// 私有恢复使用同次实际发布状态，冷却期内的续期OK不能伪装成ACTIVE确认。
+				s.confirmedState = h.recovery.effectiveState
+			}
 			s.heartbeatBinding = &executorHeartbeatBinding{
 				keyspace: s.profile.layout.keyspace,
 				identity: s.identity,
@@ -164,10 +189,14 @@ func (s *executorRegistryState) beginHeartbeat(request *executorHeartbeatState) 
 // 参数说明：
 // - raw：真实脚本原始响应，不执行其中任意对象方法。
 // - request：本次不可变预期修订和失效时长。
-// 返回：成功必须恰好推进一次、截止晚于观察时刻且剩余不超过冻结窗口；已知拒绝保留类别，STALE_AUTHORITY还提供不同于原预期的当前修订，其它未知材料整体拒绝为零结果。
+// 返回：成功必须恰好推进一次、截止晚于观察时刻且剩余不超过冻结窗口；私有恢复还须第五项实际ACTIVE或FANOUT_UNREADY。已知拒绝保留类别，STALE_AUTHORITY提供不同于原预期的修订，其它材料整体拒绝为零结果。
 func parseExecutorHeartbeat(raw any, request *executorHeartbeatState) (ExecutorHeartbeatResult, error) {
 	fields, ok := raw.([]any)
-	if !ok || len(fields) == 0 || len(fields) > 4 {
+	maximumFields := 4
+	if request.recovery != nil {
+		maximumFields = 5
+	}
+	if !ok || len(fields) == 0 || len(fields) > maximumFields {
 		return ExecutorHeartbeatResult{}, ErrExecutorHeartbeatUnknown
 	}
 	name, ok := fields[0].(string)
@@ -198,8 +227,14 @@ func parseExecutorHeartbeat(raw any, request *executorHeartbeatState) (ExecutorH
 		}
 		return result, ErrExecutorHeartbeatRejected
 	}
-	if len(fields) != 4 {
+	if len(fields) != maximumFields {
 		return ExecutorHeartbeatResult{}, ErrExecutorHeartbeatUnknown
+	}
+	if request.recovery != nil {
+		state, ok := fields[4].(string)
+		if !ok || state != "ACTIVE" && state != "FANOUT_UNREADY" {
+			return ExecutorHeartbeatResult{}, ErrExecutorHeartbeatUnknown
+		}
 	}
 	var values [3]int64
 	for index := range values {

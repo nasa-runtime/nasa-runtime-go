@@ -2,6 +2,7 @@ package job
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -43,6 +44,14 @@ func (s *heartbeatLoopState) runHeartbeatLoop(ctx context.Context) (err error) {
 			<-call.done
 			s.acceptHeartbeatCall(call)
 		}
+		if recovery := s.currentFanoutRecovery(); recovery != nil {
+			// 恢复由同步宿主调用承担，但停止必须先撤权并取消，再真实join，不能提前交接Registry占用。
+			recovery.cancel()
+			<-recovery.done
+			if recoveryErr := s.acceptFanoutRecovery(recovery); recoveryErr != nil {
+				err = errors.Join(err, recoveryErr)
+			}
+		}
 	}()
 	next := time.Now()
 	period := time.Duration(s.registry.profile.description.Config.HeartbeatMillis) * time.Millisecond
@@ -69,14 +78,19 @@ func (s *heartbeatLoopState) runHeartbeatLoop(ctx context.Context) (err error) {
 			}
 			return err
 		}
-		if call == nil && !time.Now().Before(next) {
+		recovery := s.currentFanoutRecovery()
+		if call == nil && recovery == nil && !time.Now().Before(next) {
 			call, err = s.startHeartbeatCall(ctx, remaining)
+			if err == errHeartbeatRecoveryActive {
+				// 恢复可以在主控快照之后取得Calling，重新观察唯一责任而不另发普通周期。
+				continue
+			}
 			if err != nil {
 				return err
 			}
 		}
 		wait := min(remaining, 100*time.Millisecond)
-		if call == nil {
+		if call == nil && recovery == nil {
 			wait = min(wait, max(time.Nanosecond, time.Until(next)))
 		}
 		if !timer.Stop() {
@@ -89,6 +103,10 @@ func (s *heartbeatLoopState) runHeartbeatLoop(ctx context.Context) (err error) {
 		var done <-chan struct{}
 		if call != nil {
 			done = call.done
+		}
+		var recoveryDone <-chan struct{}
+		if recovery != nil {
+			recoveryDone = recovery.done
 		}
 		var subscriptionLost <-chan struct{}
 		s.mu.Lock()
@@ -109,6 +127,12 @@ func (s *heartbeatLoopState) runHeartbeatLoop(ctx context.Context) (err error) {
 			}
 		case <-subscriptionLost:
 			// 断线先关闭本地新工作资格，已受理心跳仍真实join，随后由同一修订序列发布DRAINING。
+		case <-recoveryDone:
+			if err := s.acceptFanoutRecovery(recovery); err != nil {
+				return err
+			}
+			// 未采用的已知ACTIVE回执仍推进了revision，下一周期立即按当前资格发布DRAINING或ACTIVE。
+			next = time.Now()
 		case <-done:
 			finished := call
 			call = nil
@@ -155,6 +179,10 @@ func (s *heartbeatLoopState) startHeartbeatCall(parent context.Context, remainin
 		s.mu.Unlock()
 		return nil, ErrHeartbeatLoopStopped
 	}
+	if s.recovery != nil {
+		s.mu.Unlock()
+		return nil, errHeartbeatRecoveryActive
+	}
 	call := &heartbeatLoopCall{
 		done:     make(chan struct{}),
 		intent:   s.intent,
@@ -198,7 +226,7 @@ func (s *heartbeatLoopState) executeHeartbeatCall(ctx context.Context, call *hea
 	r := &ExecutorRegistry{state: s.registry}
 	// 每周期只从最后完整确认创建原请求，pending拒绝不能由新报告或新请求标识绕过。
 	request, err := r.NewHeartbeat(call.intent, call.inflight)
-	if err == ErrFanoutSubscriptionUnavailable && s.subscription != nil {
+	if err == ErrFanoutSubscriptionUnavailable {
 		// 请求尚未形成时订阅可以并发失效，此时只改用DRAINING，不把未发送的意图记为Unknown或撤销已有任务。
 		s.syncFanoutHeartbeat()
 		call.intent = ExecutorDraining

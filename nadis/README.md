@@ -184,3 +184,5 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 `consumer.ProcessSignal(ctx, signal)`将[当前真实通知](job/README.md#fanout真实信号处理)接入同一私有通知消费者：有界只读选择精确Worker后才进入原处理流程，回执、外来profile及过期代次拒绝。Resolving与Active合计受通知总容量限制，Source在交接子流程前归还。
 
 `registry.NewFanoutHeartbeatLoop(subscription)`提供[Fanout订阅绑定心跳](job/README.md#fanout订阅绑定心跳)。原私有订阅全部ACK、同节点完整登记和旧窗口仍活才可Run；断线后新通知及受管Handler准入立即受门禁限制，后续心跳只发布DRAINING并维持已有业务排干。循环复用原Registry唯一owner和真实调用等待，不接管借用订阅或自动恢复ACTIVE。
+
+`registry.NewFanoutHeartbeatSupervisor(subscription)`提供[更高订阅代次的恢复监督](job/README.md#fanout订阅恢复监督)。宿主完成候选订阅的真实全部ACK后，显式`RecoverSubscription`沿同一Registry连续心跳修订取得实际ACTIVE，再原子交接本地资格；FANOUT_UNREADY续期回执保持原保护和排干。Snapshot区分恢复尝试、完整回执与实际采用，显式排干、停止和未知事实不能被重连解除。

@@ -50,14 +50,21 @@ func newHeartbeatLoop(registry *executorRegistryState, subscription *fanoutSubsc
 // 参数说明: 无。
 // 返回：首次发现本代次失效时true，主控可立即安排DRAINING；不重建订阅、不输出可能阻塞的日志。
 func (s *heartbeatLoopState) syncFanoutHeartbeat() bool {
-	if s.subscription == nil {
+	s.mu.Lock()
+	subscription := s.subscription
+	s.mu.Unlock()
+	if subscription == nil {
 		return false
 	}
-	s.subscription.ready()
+	subscription.ready()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.subscription.mu.Lock()
-	defer s.subscription.mu.Unlock()
+	// 恢复可以在锁外健康复验期间完成，旧引用不得再改变新代次的状态。
+	if s.subscription != subscription {
+		return false
+	}
+	subscription.mu.Lock()
+	defer subscription.mu.Unlock()
 	return s.loseFanoutHeartbeatLocked()
 }
 
@@ -78,11 +85,11 @@ func (s *heartbeatLoopState) loseFanoutHeartbeatLocked() bool {
 // - call：当前唯一真实周期，结果槽只在done关闭后被主控读取。
 // 返回：更新本周期意图和一次有限断线诊断标记；已实际受理的旧请求保持原事实，下一周期使用DRAINING。
 func (s *heartbeatLoopState) freezeFanoutHeartbeat(call *heartbeatLoopCall) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.subscription == nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.subscription.mu.Lock()
 	defer s.subscription.mu.Unlock()
 	s.loseFanoutHeartbeatLocked()

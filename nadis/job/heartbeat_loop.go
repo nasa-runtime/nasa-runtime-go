@@ -17,6 +17,7 @@ var (
 	ErrHeartbeatLoopUnconfirmed = errors.New("nadis/job: heartbeat loop requires complete active registration")
 	ErrHeartbeatLoopUnknown     = errors.New("nadis/job: heartbeat loop call exited without a complete result")
 	ErrHeartbeatLoopUnsettled   = errors.New("nadis/job: heartbeat loop persistence requires reconciliation")
+	errHeartbeatRecoveryActive  = errors.New("nadis/job: heartbeat recovery owns current call")
 )
 
 var heartbeatLoopSequence atomic.Uint64
@@ -42,27 +43,34 @@ type HeartbeatLoopStatus struct {
 }
 
 type heartbeatLoopState struct {
-	registry     *executorRegistryState
-	mu           sync.Mutex
-	id           uint64
-	started      bool
-	active       bool
-	calling      bool
-	stopped      bool
-	unsettled    bool
-	intent       ExecutorState
-	inflight     int32
-	attempts     uint64
-	acknowledged uint64
-	lastRevision int64
-	idle         chan struct{}
-	stop         chan struct{}
-	wake         chan struct{}
-	subscription *fanoutSubscriptionState
-	generation   uint64
-	lost         bool
-	lossReported bool
-	events       [7]nalog.EventGate
+	registry             *executorRegistryState
+	mu                   sync.Mutex
+	id                   uint64
+	started              bool
+	active               bool
+	calling              bool
+	stopped              bool
+	unsettled            bool
+	intent               ExecutorState
+	inflight             int32
+	attempts             uint64
+	acknowledged         uint64
+	lastRevision         int64
+	idle                 chan struct{}
+	stop                 chan struct{}
+	wake                 chan struct{}
+	subscription         *fanoutSubscriptionState
+	generation           uint64
+	lost                 bool
+	lossReported         bool
+	recoverable          bool
+	explicitDrain        bool
+	recovery             *fanoutHeartbeatRecovery
+	recoveryAttempts     uint64
+	recoveryAcknowledged uint64
+	recovered            uint64
+	recoveryEvents       [2]nalog.EventGate
+	events               [7]nalog.EventGate
 }
 
 type heartbeatLoopCall struct {
@@ -117,6 +125,10 @@ func (l *HeartbeatLoop) Report(state ExecutorState, inflight int32) error {
 		return ErrHeartbeatLoop
 	}
 	changed := s.intent != state
+	if state == ExecutorDraining {
+		// 宿主显式排干是永久业务意图，订阅故障恢复不能解除这个门禁。
+		s.explicitDrain = true
+	}
 	s.intent, s.inflight = state, inflight
 	if changed {
 		select {
@@ -179,7 +191,10 @@ func (l *HeartbeatLoop) Run(ctx context.Context) (err error) {
 // 返回：仅完整ACTIVE登记、全部未退役声明已确认且旧窗口仍有效时受理；Fanout还须原订阅当前代次完整就绪。未决、撤权、活动命令或其它loop均拒绝而不改写其权威。
 func (s *heartbeatLoopState) reserveHeartbeatLoop() error {
 	r := s.registry
-	if s.subscription != nil && !s.subscription.ready() {
+	s.mu.Lock()
+	subscription := s.subscription
+	s.mu.Unlock()
+	if subscription != nil && !subscription.ready() {
 		return ErrFanoutSubscriptionUnavailable
 	}
 	r.mu.Lock()
@@ -327,6 +342,13 @@ func (l *HeartbeatLoop) Snapshot() (HeartbeatLoopStatus, error) {
 	s := l.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.heartbeatSnapshotLocked(), nil
+}
+
+// heartbeatSnapshotLocked 业务作用：在单个控制锁临界区提供一致的心跳标量观察，供普通和可恢复owner共用。
+// 参数说明: 无。
+// 返回：独立快照；调用方持mu，观察不授予节点或订阅资格。
+func (s *heartbeatLoopState) heartbeatSnapshotLocked() HeartbeatLoopStatus {
 	return HeartbeatLoopStatus{
 		Started:                  s.started,
 		Active:                   s.active,
@@ -341,5 +363,5 @@ func (l *HeartbeatLoop) Snapshot() (HeartbeatLoopStatus, error) {
 		SubscriptionBound:        s.subscription != nil,
 		SubscriptionGeneration:   s.generation,
 		SubscriptionLost:         s.lost,
-	}, nil
+	}
 }

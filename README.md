@@ -35,6 +35,7 @@ SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移�
 `consumer.ProcessSignal(ctx, signal)`提供[真实信号处理](nadis/job/README.md#fanout真实信号处理)，从当前订阅通知只读寻找本地Worker，在发布通知责任时复验原代次，再交接持久接收和受管业务；寻址不读取参数正文，回执由宿主另行分流。
 `registry.NewFanoutHeartbeatLoop(subscription)`提供[订阅绑定心跳](nadis/job/README.md#fanout订阅绑定心跳)，只在原订阅完整ACK和节点完整登记后启动。订阅失效先关闭新工作资格，再沿同一心跳修订发布DRAINING，已有业务按真实租约排干；更高代次订阅不会隐式恢复旧owner。
 `registry.NewFanoutHeartbeatSupervisor(subscription)`提供[订阅恢复监督](nadis/job/README.md#fanout订阅恢复监督)，以同一节点owner串行确认更高代次及实际ACTIVE后交接资格。保护态的续期OK继续排干，主动停止不会被晚到回执解除，已有业务保持原租约与真实退出责任。
+`profile.NewRuntimeHandlerCatalog(bindings)`提供[普通与Fanout运行时绑定](nadis/job/README.md#普通与fanout运行时绑定)，将两角色的原声明与Handler整批冻结为同一全量Registry及独立路由视图，共享登记、心跳和注销事实；执行容量及节点装配仍由宿主组合。
 
 `nadis/job`支持以真实已知整桶缺席回收和更高token的新准备显式重入：当前普通根与完整旧栅栏复验后，同槽暂存、RENAME替换、watch依次发布，成功沿原Add/Commit继续；部分发布不补写、旧未知不自动清除，现有Rust/Java协调器同source并行不支持。
 

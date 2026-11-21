@@ -26,8 +26,9 @@ type FanoutStartRequest struct {
 }
 
 type fanoutStartRequestState struct {
-	accept      *fanoutAcceptRequestState
-	description FanoutStartRequestDescription
+	receivedOrigin bool
+	accept         *fanoutAcceptRequestState
+	description    FanoutStartRequestDescription
 }
 
 // NewFanoutStartRequest 业务作用：沿原接收请求冻结分片领取的同槽坐标与本地Worker期望，避免历史通知被改绑来源、函数合同或消息。
@@ -49,6 +50,16 @@ func (p *RuntimeProfile) NewFanoutStartRequest(request *FanoutAcceptRequest) (*F
 		!n.receiver.description.FanoutCapable || n.receiver.definition.description.Trigger != TriggerFanoutOnly {
 		return nil, ErrFanoutStartRequest
 	}
+	return s.freezeFanoutStartRequest(a, false)
+}
+
+// freezeFanoutStartRequest 业务作用：保持共同领取协议的坐标与预算，并将两条私有定位链的意图独立冻结。
+// 参数说明：
+// - a：对应入口已核对来源、完整配置和状态边界的私有通知定位。
+// - receivedOrigin：仅真实RECEIVED观察入口为真，允许保留当前唤醒计数，不声明存在历史首次接收请求。
+// 返回：原九键二十三参数与最多32KiB的独立控制；过量拒绝，构造不读取当前权威或借用Source。
+func (s *runtimeProfileState) freezeFanoutStartRequest(a *fanoutAcceptRequestState, receivedOrigin bool) (*FanoutStartRequest, error) {
+	n := a.notification
 	k := &Keyspace{
 		state: n.keyspace,
 	}
@@ -109,12 +120,17 @@ func (p *RuntimeProfile) NewFanoutStartRequest(request *FanoutAcceptRequest) (*F
 	if err != nil || len(material) > MaxFanoutStartRequestBytes-64 {
 		return nil, ErrFanoutStartRequest
 	}
-	digest := framedJobDigest("fanout_start_request", s.layout.description.Fingerprint, string(material))
+	domain := "fanout_start_request"
+	if receivedOrigin {
+		domain = "fanout_received_start_request"
+	}
+	digest := framedJobDigest(domain, s.layout.description.Fingerprint, string(material))
 	description.IntentDigest = hex.EncodeToString(digest[:])
 	return &FanoutStartRequest{
 		state: &fanoutStartRequestState{
-			accept:      a,
-			description: description,
+			receivedOrigin: receivedOrigin,
+			accept:         a,
+			description:    description,
 		},
 	}, nil
 }
@@ -146,7 +162,7 @@ func (c *FanoutHandlerCatalog) NewStartRequest(request *FanoutAcceptRequest) (*F
 
 // ResolveStartRequest 业务作用：从冻结领取请求找回同catalog原声明和函数引用，避免公开材料替代本地绑定关系。
 // 参数说明：
-// - request：原私有接收链形成的领取请求，不从JSON或公开描述恢复。
+// - request：原私有接收链或已接收通知定位链形成的领取请求，不从JSON或公开描述恢复。
 // 返回：独立声明wrapper和原函数；空句柄、外来来源或不同原声明拒绝。不确认当前租约或执行Handler。
 func (c *FanoutHandlerCatalog) ResolveStartRequest(request *FanoutStartRequest) (HandlerBinding, error) {
 	if request == nil || request.state == nil || request.state.accept == nil {
@@ -157,7 +173,7 @@ func (c *FanoutHandlerCatalog) ResolveStartRequest(request *FanoutStartRequest) 
 
 // Description 业务作用：显式交付原领取坐标、完整元数据见证及Worker期望的独立值，供宿主核对共同协议。
 // 参数说明: 无。
-// 返回：原九键二十三参数和定长摘要；数组及嵌套描述均按值复制。空请求拒绝，修改副本不能改变原请求或授予执行权。
+// 返回：原九键二十三参数、关联接收定位和定长摘要；数组及嵌套描述均按值复制。空请求拒绝，修改副本不能改变原请求或授予执行权。
 func (r *FanoutStartRequest) Description() (FanoutStartRequestDescription, error) {
 	if r == nil || r.state == nil {
 		return FanoutStartRequestDescription{}, ErrFanoutStartRequest

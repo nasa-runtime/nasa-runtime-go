@@ -38,8 +38,9 @@ func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRe
 	}
 	startRequest := request.state
 	r := startRequest.accept
-	// 本入口只承担初次分片领取；重分配或容量协调已有独立持久责任，不能仅凭相同目标重新纳入初投。
-	if r.description.Notification.AssignmentEpoch != 0 || r.description.AssignmentCount != 1 || r.description.ReceiptRetryCount != 0 || r.description.ReadyWakeupCount != 0 {
+	// 原接收链保持首次唤醒0；已接收定位可带当前计数，实际容量与执行历史仍须由同次材料和最终桶门禁裁决。
+	if r.description.Notification.AssignmentEpoch != 0 || r.description.AssignmentCount != 1 || r.description.ReceiptRetryCount != 0 ||
+		!startRequest.receivedOrigin && r.description.ReadyWakeupCount != 0 {
 		return nil, ErrFanoutStartRequestBinding
 	}
 	s := c.state.profile

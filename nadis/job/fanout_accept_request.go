@@ -53,7 +53,28 @@ func (p *RuntimeProfile) NewFanoutAcceptRequest(notification *FanoutNotification
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
 	}
-	s := p.state
+	if observed == nil || observed.description == nil {
+		return nil, ErrFanoutAcceptRequest
+	}
+	o := observed.description
+	// 首次接收入口不能把已接收或已有执行控制的观察当作原AWAITING事实，后续通知定位有独立入口。
+	if o.State != StateAwaitingReceipt || o.Attempt != 0 || o.AttemptToken != "" || o.Owner != "" ||
+		o.LeaseUntil != 0 || o.StartVisibleAt != 0 {
+		return nil, ErrFanoutAcceptRequest
+	}
+	return p.state.freezeFanoutAcceptReference(notification, observed, "fanout_accept_request")
+}
+
+// freezeFanoutAcceptReference 业务作用：共享冻结通知的不可变定位和参数见证，使不同状态入口保持同一来源与合同约束。
+// 参数说明：
+// - notification：原私有来源、完整配置与本地声明绑定的通知。
+// - observed：对应入口已核对状态的同源完整投影，调用期间不得并发替换。
+// - intentDomain：内部入口固定的意图类别，区分首次接收与已接收定位，不能作为授权证据。
+// 返回：仅保存有界元数据及参数摘要的私有定位；身份、配置、合同或预算不成立拒绝，不访问Redis或把历史状态提升为当前权威。
+func (s *runtimeProfileState) freezeFanoutAcceptReference(notification *FanoutNotification, observed *FanoutShardRecord, intentDomain string) (*FanoutAcceptRequest, error) {
+	if s == nil {
+		return nil, ErrRuntimeProfile
+	}
 	if notification == nil || notification.state == nil || observed == nil || observed.description == nil {
 		return nil, ErrFanoutAcceptRequest
 	}
@@ -78,10 +99,8 @@ func (p *RuntimeProfile) NewFanoutAcceptRequest(notification *FanoutNotification
 	if err != nil || !strings.Contains(","+r.WireCodecs+",", ","+codec+",") {
 		return nil, ErrFanoutAcceptRequest
 	}
-	// 已领取、已接收或残留执行控制的观察不能重新包装成首次接收；未领取token必须保持空值。
-	if o.State != StateAwaitingReceipt || o.Attempt != 0 || o.AttemptToken != "" || o.Owner != "" ||
-		o.LeaseUntil != 0 || o.StartVisibleAt != 0 || o.ReceiptDeadlineAt <= 0 ||
-		o.TargetHeartbeatRevision <= 0 || o.AssignmentCount <= 0 {
+	// 通知定位仍须具有原投递截止和目标修订，缺少这些控制不能形成后续当前权威的比较基准。
+	if o.ReceiptDeadlineAt <= 0 || o.TargetHeartbeatRevision <= 0 || o.AssignmentCount <= 0 {
 		return nil, ErrFanoutAcceptRequest
 	}
 	parts := strings.Split(o.OriginExecutorID, ":")
@@ -169,7 +188,7 @@ func (p *RuntimeProfile) NewFanoutAcceptRequest(notification *FanoutNotification
 	if err != nil || len(material) > MaxFanoutAcceptRequestBytes {
 		return nil, ErrFanoutAcceptRequest
 	}
-	digest := framedJobDigest("fanout_accept_request", s.layout.description.Fingerprint, string(material))
+	digest := framedJobDigest(intentDomain, s.layout.description.Fingerprint, string(material))
 	description.IntentDigest = hex.EncodeToString(digest[:])
 	return &FanoutAcceptRequest{
 		state: &fanoutAcceptRequestState{

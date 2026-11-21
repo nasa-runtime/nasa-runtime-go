@@ -1727,9 +1727,19 @@ Source覆盖marker、完整选择、解释及终态日志真实退出，取消�
 
 本入口不订阅、创建组、ACK或XDEL消息，不保留业务permit、分配attempt/token、开放checkpoint或调用Handler。历史接收和领取意图不能作为当前持久权威；持久领取使用下述独立入口，真实执行上下文、租约监督与完成仍须显式提供。
 
+## 已接收通知的领取定位
+
+`catalog.NewReceivedStartRequest(notification, observed)`用于宿主首次处理通知时，持久分片已经是RECEIVED的情况。通知须由本catalog精确原声明、同私有来源及完整RuntimeConfig解析，观察须来自同私有Keyspace，消息、目标NodeIdentity及StartupID、Worker合同、schema和编码均须一致。当前范围为assignmentEpoch=0、assignmentCount=1及receiptRetryCount=0；首次接收须空token，重试历史须为规范正token且attempt未耗尽，owner及lease为空，可见时刻为正。
+
+该入口交付现有FanoutStartRequest，供`catalog.Start`、`NewFanoutAttempt`或受管执行器继续使用，九键二十三参数和32KiB预算保持。嵌套AcceptRequest描述提供关联接收定位与参数见证，保留观察中的唤醒计数；它不代表宿主保存过AWAITING_RECEIPT请求，也不交付可用于Accept的请求。原`NewFanoutAcceptRequest`和`NewAcceptRequest`仍只接受未执行的AWAITING_RECEIPT观察。已接收定位和原接收链使用不同意图，公开描述或JSON不能恢复私有函数绑定。
+
+构造只校验输入的attempt/token资格，不持有执行token或把旧可见时刻、唤醒计数当作当前许可。实际Start重新读取当前接收、容量及执行历史，复验原消息、完整快照、根证明、当前目标、fence、索引、保留期及固定预算，再决定当前attempt；合法容量或重试推进不会因旧观察中的计数不同而绕过或替代这些门禁。原生消息已退出时仍拒绝领取，不重建消息。
+
+构造、ResolveStartRequest及Description不访问Redis、读取时钟、登记、建组、订阅或取得业务容量，参数仅保留规范Base64正文的摘要与真实字节数。Source忙或已停止时仍可形成历史定位，不改变Source责任、停止或未决状态。wrapper、描述和数组为独立副本，默认JSON、格式化及slog保持不透明。宿主仍须管理通知generation、订阅及本地接收准入；纯构造不证明目标持续在线或业务已经开始。
+
 ## Fanout首次持久领取
 
-`catalog.Start(ctx, startRequest)`沿本catalog精确原FANOUT_ONLY声明及完整RuntimeConfig执行一次领取。ctx须存活且剩余期限最多30秒，当前仅接受assignmentEpoch=0、assignmentCount=1、receiptRetryCount和readyWakeupCount为零的初投分片。请求的公开描述或历史接收事实不能替代当前权威。
+`catalog.Start(ctx, startRequest)`沿本catalog精确原FANOUT_ONLY声明及完整RuntimeConfig执行一次领取。ctx须存活且剩余期限最多30秒，当前仅接受assignmentEpoch=0、assignmentCount=1及receiptRetryCount=0的原接收分配。原接收请求保持readyWakeupCount=0的初投期望；已接收通知定位可保留观察中的当前计数，实际唤醒、容量及执行历史仍由同次当前材料和最终桶门禁裁决。请求的公开描述或历史接收事实不能替代当前权威。
 
 同次Source责任覆盖两个marker、最新桶proof、普通根WAITING_CHILDREN只读复验、唯一当前Startup及完整登记候选、规范原快照成员和参数见证，再执行最终同桶命令。原九键二十三参数保持前缀，追加receiptChannel、notify、watch及有界packet和原PubSub命令，共十二键二十五参数。整个链条使用原总预算、单调耗时、RTT和时钟余量，不重新计时；最终首写前复验原合同、完整投递账和十字段消息、字段数、类型、TTL及共同精确整数。根的全部规范创建与投递批次字段须存在，相同字段总数不能替代字段集合。
 

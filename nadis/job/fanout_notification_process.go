@@ -363,6 +363,8 @@ func (p *fanoutNotificationCall) end(result *FanoutNotificationResult, err *erro
 	}
 	s.mu.Unlock()
 	if pending, exists := snapshot.publishedPending(); exists {
+		// 原意图已经证明未收口，先发布共同未决再等待最终消费者诊断，不重复增加角色任务账。
+		s.executor.runtime.protectRuntimeHandler(true)
 		p.protect()
 		s.mu.Lock()
 		s.pending[p.key] = pending
@@ -374,11 +376,12 @@ func (p *fanoutNotificationCall) end(result *FanoutNotificationResult, err *erro
 	s.observeNotification(result, *err)
 }
 
-// protect 业务作用：在最终诊断前关闭新通知及子业务，已有已授权命令和正在排干的回调继续承担原责任。
+// protect 业务作用：在最终诊断前关闭新通知、子业务及可选共同域，已有已授权命令和正在排干的回调继续承担原责任。
 // 参数说明: 无。
 // 返回：无；不取消已有业务续租、不清Raw或执行器账，不在保护锁内输出。
 func (p *fanoutNotificationCall) protect() {
 	s := p.consumer
+	s.executor.runtime.protectRuntimeHandler(false)
 	s.mu.Lock()
 	s.stopped = true
 	s.executor.mu.Lock()

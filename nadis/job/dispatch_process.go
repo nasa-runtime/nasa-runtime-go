@@ -99,7 +99,7 @@ func (p *dispatchPoll) consume(ctx context.Context) (*DispatchResult, error) {
 	return p.deferDelivery(ctx)
 }
 
-// deferDelivery 业务作用：在原真实消息坐标内收口未开始的业务，调用方取消不抹除已经接管的PEL。
+// deferDelivery 业务作用：在原真实消息坐标内收口未开始的业务并保留可选共同域的未知保护，调用方取消不抹除已接管PEL。
 // 参数说明：
 // - ctx：原业务上下文，仅保留其值，清理另有最多30秒预算。
 // 返回：原延后回执；构造或持久提交失败先关门并保留待核对责任，不自动重发。
@@ -112,6 +112,9 @@ func (p *dispatchPoll) deferDelivery(ctx context.Context) (*DispatchResult, erro
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
+	if p.consumer.executor.runtime != nil {
+		cleanup = context.WithValue(cleanup, runtimeHandlerAdmissionKey{}, p.consumer.executor.runtime.admission)
+	}
 	p.result.deferral, err = (&RuntimeProfile{state: p.consumer.catalog.profile}).DeferRun(cleanup, request)
 	if err != nil {
 		p.unsettled, p.retainRun = true, p.hasRun
@@ -174,11 +177,13 @@ func (p *dispatchPoll) deferralRequest() (*RunDeferRequest, error) {
 	}}, nil
 }
 
-// protect 业务作用：在任何可能阻塞的输出之前关闭消费及子执行器新准入，不终止已经受理的业务或真实I/O。
+// protect 业务作用：在任何可能阻塞的输出之前关闭消费、子执行器及可选共同域新准入，不终止已经受理的业务或真实I/O。
 // 参数说明: 无。
 // 返回：两层永久关闭，所有原责任继续保留；不注销节点或关闭借用来源。
 func (p *dispatchPoll) protect() {
 	s := p.consumer
+	// 原消息或子执行责任先发布共同保护，可能阻塞的本地诊断不能留下另一角色的新入口。
+	s.executor.runtime.protectRuntimeHandler(p.unsettled || p.retainRun)
 	s.mu.Lock()
 	s.admission.close()
 	s.stopped = true

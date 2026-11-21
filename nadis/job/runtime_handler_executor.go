@@ -39,16 +39,18 @@ type RuntimeHandlerExecutorStatus struct {
 }
 
 type runtimeHandlerExecutorState struct {
-	mu        sync.Mutex
-	catalog   *runtimeHandlerCatalogState
-	ordinary  *handlerExecutorState
-	fanout    *fanoutHandlerExecutorState
-	admission *ordinaryAdmission
-	renewing  bool
-	active    int
-	roles     [2]int
-	control   int
-	idle      chan struct{}
+	mu           sync.Mutex
+	catalog      *runtimeHandlerCatalogState
+	ordinary     *handlerExecutorState
+	fanout       *fanoutHandlerExecutorState
+	dispatch     *dispatchConsumerState
+	notification *fanoutNotificationConsumerState
+	admission    *ordinaryAdmission
+	renewing     bool
+	active       int
+	roles        [2]int
+	control      int
+	idle         chan struct{}
 }
 
 // NewHandlerExecutor 业务作用：为同一运行时绑定建立两角色共同总容量与永久保护域，保持各自Worker及物理任务责任。

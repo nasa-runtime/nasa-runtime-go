@@ -7,7 +7,7 @@ import (
 
 type fanoutNotificationWorkKey struct{}
 
-// prepareFanoutNotificationWrite 业务作用：将通知关闭与本次写入准入串行化，不把尚未通过Raw共同门禁的同形意图记为已发送。
+// prepareFanoutNotificationWrite 业务作用：复验通知及可选共同域关闭和本次写入准入，不把未通过Raw门禁的同形意图记为已发送。
 // 参数说明：
 // - ctx：仅内部接收或容量RPC携带的控制上下文，不传入业务Handler。
 // - stage：内部固定accept或capacity阶段。
@@ -22,7 +22,8 @@ func prepareFanoutNotificationWrite(ctx context.Context, stage, intent string) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// 捕获的接收窗口不能被后来心跳复活，停止之前尚未授权的通知也不能再调整持久可见性。
-	if s.stopped || !time.Now().Before(call.nodeDeadline) || call.description.Stage != stage || call.description.RequestIntentDigest != intent {
+	commonClosed := s.executor.runtime != nil && s.executor.runtime.admission.closed()
+	if s.stopped || commonClosed || !time.Now().Before(call.nodeDeadline) || call.description.Stage != stage || call.description.RequestIntentDigest != intent {
 		return nil, false
 	}
 	return call, stage == "accept" || stage == "capacity"
@@ -72,7 +73,7 @@ func (s *fanoutNotificationConsumerState) notificationNodeDeadline(worker int) (
 	return now.Add(remaining), nil
 }
 
-// rpcContext 业务作用：按原通知窗口、原调用和单次30秒限制内部RPC，不把后来节点刷新当成本调用重新计时。
+// rpcContext 业务作用：按原通知窗口、原调用和单次30秒限制内部RPC并保留可选共同域保护，不以后来节点刷新重新计时。
 // 参数说明：
 // - ctx：原业务协作取消及可选总预算。
 // - write：接收及容量写入时为真，才携带本通知发送授权控制。
@@ -81,6 +82,9 @@ func (p *fanoutNotificationCall) rpcContext(ctx context.Context, write bool) (co
 	deadline := time.Now().Add(30 * time.Second)
 	if p.nodeDeadline.Before(deadline) {
 		deadline = p.nodeDeadline
+	}
+	if p.consumer.executor.runtime != nil {
+		ctx = context.WithValue(ctx, runtimeHandlerAdmissionKey{}, p.consumer.executor.runtime.admission)
 	}
 	bounded, cancel := context.WithDeadline(ctx, deadline)
 	if write {

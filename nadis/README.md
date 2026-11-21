@@ -12,6 +12,8 @@
 `profile.NewRuntimeHandlerCatalog(bindings)`提供[普通与Fanout运行时绑定](job/README.md#普通与fanout运行时绑定)，两角色复用同一全量Registry，保留独立的任务/Worker路由、部分登记事实与注销责任；不自动启动节点或合并执行容量。
 
 `runtimeCatalog.NewHandlerExecutor()`及`NewRenewingHandlerExecutor()`提供[普通与Fanout共同执行域](job/README.md#普通与fanout共同执行域)，显式合并两角色总容量与停止保护，保持各Worker、物理任务及未决账；实际业务、控制和诊断退出后才排干。
+
+`runtimeExecutor.NewDispatchConsumer()`及`NewNotificationConsumer()`提供[两角色消费者共同装配](job/README.md#普通与fanout消费者共同装配)，复用原有执行器与共同业务容量，保留读取、通知、循环和日志的真实控制责任；停止后等待全部实际退出，再由宿主管理节点及借用资源。
 `consumer.NewSignalLoop(supervisor, workers)`提供[受管Fanout信号循环](job/README.md#fanout受管信号循环)，固定处理worker跟随监督器已确认的当前订阅，临时失效暂停新读取，真实I/O、业务、defer和诊断结束后才交还消费责任。
 
 ## 连接与配置

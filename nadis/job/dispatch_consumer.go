@@ -97,18 +97,27 @@ func (c *HandlerCatalog) NewDispatchConsumer() (*DispatchConsumer, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newDispatchConsumer(inner.state)
+}
+
+// newDispatchConsumer 业务作用：从已冻结的自动续租执行器建立独立消息游标与读取责任，不重建其业务容量。
+// 参数说明：
+// - executor：与原catalog和Registry一致、尚未装配本消费者的私有执行器。
+// 返回：纯内存消费owner及固定路由；布局不成立拒绝，不取得动态锁、访问Redis或修改原执行器。
+func newDispatchConsumer(executor *handlerExecutorState) (*DispatchConsumer, error) {
+	catalog := executor.catalog
 	s := &dispatchConsumerState{
-		catalog:  c.state,
-		executor: inner.state,
-		bindings: make([]dispatchBinding, len(c.state.ordered)),
-		cursors:  make([]string, len(c.state.ordered)),
-		workers:  make([]int, len(c.state.ordered)),
-		readers:  make([]bool, len(c.state.ordered)),
+		catalog:  catalog,
+		executor: executor,
+		bindings: make([]dispatchBinding, len(catalog.ordered)),
+		cursors:  make([]string, len(catalog.ordered)),
+		workers:  make([]int, len(catalog.ordered)),
+		readers:  make([]bool, len(catalog.ordered)),
 		runs:     make(map[handlerRunKey]bool),
 		idle:     make(chan struct{}),
 	}
-	keyspace := &Keyspace{state: c.state.profile.layout.keyspace}
-	for index, binding := range c.state.ordered {
+	keyspace := &Keyspace{state: catalog.profile.layout.keyspace}
+	for index, binding := range catalog.ordered {
 		definition := binding.declaration.definition.description
 		shard, err := keyspace.ScheduleShard(definition.Name)
 		if err != nil {
@@ -148,6 +157,8 @@ func (c *DispatchConsumer) ConsumeOnce(ctx context.Context, jobName string) (res
 	if c == nil || c.state == nil {
 		return nil, ErrDispatchConsumer
 	}
+	c.state.executor.runtime.beginRuntimeControl()
+	defer c.state.executor.runtime.endRuntimeControl()
 	poll, err := c.state.reserve(ctx, jobName)
 	if err != nil {
 		c.state.observeDispatch(err)
@@ -218,7 +229,7 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string) (*d
 	}, nil
 }
 
-// StopAdmission 业务作用：先永久关闭消费与内部执行器新准入，已有读取及业务仍保留真实排干和消息处置责任。
+// StopAdmission 业务作用：先永久关闭消费、内部执行器及可选共同域的新准入，已有读取及业务保留真实排干与消息处置责任。
 // 参数说明: 无。
 // 返回：本地关门后nil；空句柄拒绝。不停止已受理Handler的续租，不注销节点或关闭借用客户端。
 func (c *DispatchConsumer) StopAdmission() error {
@@ -226,6 +237,10 @@ func (c *DispatchConsumer) StopAdmission() error {
 		return ErrDispatchConsumer
 	}
 	s := c.state
+	s.executor.runtime.beginRuntimeControl()
+	defer s.executor.runtime.endRuntimeControl()
+	// 共同角色先关新门，停止诊断不能使另一侧继续开始业务或新的通知写入。
+	s.executor.runtime.protectRuntimeHandler(false)
 	s.mu.Lock()
 	changed := !s.stopped
 	// 两层准入在日志之前同时关门，阻塞输出不能让已经停止的消费器重新调用新业务。

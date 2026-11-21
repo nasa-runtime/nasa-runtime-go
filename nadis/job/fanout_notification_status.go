@@ -26,7 +26,8 @@ func (c *FanoutNotificationConsumer) Status() (FanoutNotificationConsumerStatus,
 	s.catalog.accept.mu.Lock()
 	closed = closed || s.catalog.accept.stopped
 	s.catalog.accept.mu.Unlock()
-	value.Accepting = value.Accepting && !closed && !s.catalog.registry.admission.closed()
+	commonClosed := s.executor.runtime != nil && s.executor.runtime.admission.closed()
+	value.Accepting = value.Accepting && !closed && !commonClosed && !s.catalog.registry.admission.closed()
 	pending, err := c.Pending()
 	if err != nil {
 		return FanoutNotificationConsumerStatus{}, err

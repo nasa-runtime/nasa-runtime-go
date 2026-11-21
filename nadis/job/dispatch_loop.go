@@ -98,6 +98,8 @@ func (l *DispatchLoop) Run(ctx context.Context) (err error) {
 		return ErrLayoutContext
 	}
 	s := l.state
+	s.consumer.executor.runtime.beginRuntimeControl()
+	defer s.consumer.executor.runtime.endRuntimeControl()
 	if err = s.reserveDispatchLoop(); err != nil {
 		s.observeDispatchLoop(err, false)
 		return err
@@ -180,6 +182,7 @@ func (s *dispatchLoopState) stopDispatchLoop(force bool) bool {
 	changed := !s.stopped
 	if c.loop == s {
 		// 两层新准入必须在取消和日志之前同时关闭，原在跑Handler的续租与真实退出仍由其owner承担。
+		c.executor.runtime.protectRuntimeHandler(false)
 		c.admission.close()
 		c.stopped, c.executor.stopped = true, true
 	}
@@ -205,6 +208,8 @@ func (l *DispatchLoop) StopAdmission() error {
 		return ErrDispatchLoop
 	}
 	s := l.state
+	s.consumer.executor.runtime.beginRuntimeControl()
+	defer s.consumer.executor.runtime.endRuntimeControl()
 	if s.stopDispatchLoop(false) {
 		jobLogger.Info("RedisJob dispatch loop admission stopped", "source_id", s.consumer.catalog.profile.layout.source.id, "layout_id", s.consumer.catalog.profile.layout.id, "loop_id", s.id, "operation", "dispatch_loop")
 	}

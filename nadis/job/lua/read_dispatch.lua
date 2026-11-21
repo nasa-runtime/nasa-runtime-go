@@ -30,9 +30,13 @@ else
     if not fresh or type(fresh) == 'table' and #fresh == 0 then
         return {'EMPTY', cursor, tostring(deleted)}
     end
-    if type(fresh) ~= 'table' or #fresh ~= 1 or type(fresh[1]) ~= 'table'
-            or fresh[1][1] ~= KEYS[1] or type(fresh[1][2]) ~= 'table' or #fresh[1][2] ~= 1 then
+    if type(fresh) ~= 'table' or #fresh ~= 1 or type(fresh[1]) ~= 'table' or #fresh[1] ~= 2
+            or fresh[1][1] ~= KEYS[1] or type(fresh[1][2]) ~= 'table' or #fresh[1][2] > 1 then
         error('dispatch new entry shape rejected')
+    end
+    -- 精确目标也可携带规范空消息数组；它只证明本轮无新消息，不能借此忽略其它键或畸形行。
+    if #fresh[1][2] == 0 then
+        return {'EMPTY', cursor, tostring(deleted)}
     end
     origin, entry = 'NEW', fresh[1][2][1]
 end

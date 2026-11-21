@@ -985,7 +985,23 @@ Lua运行时错误不会回滚先前写入，Unknown可能已经更新HASH、可
 
 `Status()`分别交付Capacity、WorkerCapacity、Active、OrdinaryActive、FanoutActive、ControlActive、AutomaticRenewal、Accepting、Unsettled及两角色原Unsettled数量。共同Active与角色Active来自同一预算快照，原未决数量分别观察；Accepting只表示本地共同门禁，实际领取仍须完整原权威。有效子Execute和Stop包含可能阻塞的拒绝或停止诊断，本域Stop还保留自己的控制责任；ControlActive不占业务permit。`Wait(ctx)`等待当前全部业务、控制及日志真实结束，允许没有deadline；等待取消返回ctx错误，真实未决返回ErrRuntimeHandlerUnsettled。尚无调用时的idle不是未来启动屏障，完整停机须先停止上游并关闭准入。
 
-宿主须为同一执行域复用一个实例。另造共同域、原单角色构造器及直接Raw调用继续有各自边界，不提供全局容量或跨进程物理去重；业务外部副作用仍须fencing与幂等。此入口借用Registry、Source及客户端，不登记、运行心跳、订阅、消费通知或Dispatch，不自动装配混合节点、维护、ready重驱或聚合。消费者各自构造的执行器也不会自动加入本域，宿主必须按公开装配能力选择一致的执行入口。
+宿主须为同一执行域复用一个实例。另造共同域、原单角色构造器及直接Raw调用继续有各自边界，不提供全局容量或跨进程物理去重；业务外部副作用仍须fencing与幂等。此入口借用Registry、Source及客户端，不登记、运行心跳、订阅、消费通知或Dispatch，不自动装配混合节点、维护、ready重驱或聚合。各catalog原有消费者构造器仍使用独立执行器；需要复用本域时，通过域的NewDispatchConsumer和NewNotificationConsumer[显式共同装配](#普通与fanout消费者共同装配)。
+
+## 普通与Fanout消费者共同装配
+
+在同一`RuntimeHandlerCatalog`上调用`NewRenewingHandlerExecutor()`，再通过返回域的`NewDispatchConsumer()`与`NewNotificationConsumer()`装配两类消费者。两个入口直接复用本域原有子执行器、全量Registry和共同业务容量；反复调用或复制返回句柄共用同一消费者的读取游标、物理任务责任及唯一loop占用。构造不访问Redis、登记、订阅或建立后台任务。空域及初始窗口域返回ErrRuntimeHandlerExecutor，缺少所求角色返回ErrHandlerNotFound。
+
+普通消费者继续使用`ConsumeOnce`或原`NewDispatchLoop`，Fanout消费者继续使用`Process`、`ProcessSignal`或原`NewSignalLoop`。完整ACTIVE登记、原来源与声明、当前节点和任务窗口、Worker限制及物理任务去重仍须成立。两个消费者不会各自创建第二份业务总容量；发送领取前仍须取得共同ExecutorCapacity与原HandlerCapacity。各catalog原有的消费者构造器继续建立独立执行域，另造共同域也不形成全局预算，宿主须为本地运行时复用一致的装配。
+
+普通读取与Fanout通知各自保留原有界控制许可，业务permit只由共同子执行器管理。普通消息实际读入后遇到共同业务满载，会沿原`DeferRun`确认原PEL并发布持久可见性，由宿主通过`PromoteVisible`及后续消费重新交付；Fanout已接收分片沿原`DeferForCapacity`交付持久延后，由宿主按ready或等待时刻重驱。两条路径都不先领取再等待，不增加消息队列或隐式重发。原普通读取接受精确单Stream的规范空消息列表，无消息不会创建业务或未决；外来键、额外行字段、多Stream及畸形条目仍拒绝，读取Unknown仍保留可能已变更PEL的责任。
+
+共同域、任一消费者或已经取得消费者控制权的loop停止时，先关闭两侧新准入，再交付停止诊断或必要取消；竞争失败的loop只停止自身。正常停止不取消合法旧业务，其续租和完成继续沿原窗口；已受理普通读取的必要延后收口也保留。域不停止借用的心跳、不关闭订阅、Source或客户端，不代替宿主注销完整Registry。
+
+共同`Status().Active`仅计两角色原Handler permit；消费者自己的Active覆盖其实际读取或通知流程，不能与共同Active再次相加作为业务数量。ControlActive另计有效消费、信号寻址及父子交接、两类loop的Run/Stop和拒绝诊断，一个流程可同时持有多层控制责任。即使当前没有Handler，仍在运行的已装配loop也保留Run控制。宿主先停止上游并关闭共同准入，再调用域的`Wait(ctx)`；只有真实I/O、worker、业务defer、续租和最终日志全部退出才排干，等待取消不释放责任。仍有未决返回ErrRuntimeHandlerUnsettled；纯等待及快照不会计入自身屏障。
+
+实际读取、接收、普通延后、容量延后或子执行Unknown在慢诊断之前关闭共同新入口。原消费者、Raw及Handler物理账分别保留，域的Unsettled可在两角色Handler未决数量均为零时为true，表示消息或接收流程尚待核对。原节点工作链的保护继续保留。纯布局或寻址失败不虚构任务Raw Unknown；完整迟到回执仍交付实际事实，停止后不能据此开始新的业务。后来成功、日志恢复、复制句柄或元数据注销均不清除旧账，不自动重放。
+
+宿主为并发读取、接收、续租及心跳保留足够Source额度，SourceBusy不能被当作排队或自动重试许可。该装配不提供订阅临时暂停恢复入口、完整混合节点、receipt/watch轮询、持久ready自动重驱、重分配或普通等待根聚合。原DispatchLoop对DRAINING仍执行永久排干；与Fanout订阅恢复组合时须使用明确支持该生命期的装配能力。
 
 ## 普通Handler冻结绑定
 

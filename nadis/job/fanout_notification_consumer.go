@@ -104,23 +104,31 @@ func (c *FanoutHandlerCatalog) NewNotificationConsumer() (*FanoutNotificationCon
 	if err != nil {
 		return nil, err
 	}
-	cfg := c.state.profile.description.Config
+	return newFanoutNotificationConsumer(executor.state), nil
+}
+
+// newFanoutNotificationConsumer 业务作用：从原自动续租执行器建立通知许可与物理处理责任，不另造业务预算。
+// 参数说明：
+// - executor：与原catalog和Registry一致的私有自动续租执行器，构造不改动其动态状态。
+// 返回：尚未读取或运行的独立通知owner；不取得动态锁、调用外部代码或创建后台任务。
+func newFanoutNotificationConsumer(executor *fanoutHandlerExecutorState) *FanoutNotificationConsumer {
+	cfg := executor.catalog.profile.description.Config
 	capacity := min(int64(MaxHandlerExecutorCapacity), max(int64(16), int64(cfg.ExecutorCapacity)*4))
 	workerCapacity := min(capacity, max(int64(16), int64(cfg.HandlerCapacity)*4))
 	idle := make(chan struct{})
 	close(idle)
 	return &FanoutNotificationConsumer{
 		state: &fanoutNotificationConsumerState{
-			catalog:        c.state,
-			executor:       executor.state,
+			catalog:        executor.catalog,
+			executor:       executor,
 			capacity:       int(capacity),
 			workerCapacity: int(workerCapacity),
-			workers:        make([]int, len(c.state.ordered)),
+			workers:        make([]int, len(executor.catalog.ordered)),
 			runs:           make(map[fanoutHandlerRunKey]*fanoutNotificationCall),
 			pending:        make(map[fanoutHandlerRunKey]FanoutNotificationPendingDescription),
 			idle:           idle,
 		},
-	}, nil
+	}
 }
 
 // Registry 业务作用：交付通知处理和内部业务监督共同使用的原登记owner。
@@ -135,7 +143,7 @@ func (c *FanoutNotificationConsumer) Registry() (*ExecutorRegistry, error) {
 	}, nil
 }
 
-// StopAdmission 业务作用：在诊断前同时关闭新通知及内部业务准入，保留已授权I/O和原业务排干责任。
+// StopAdmission 业务作用：在诊断前关闭新通知、内部业务及可选共同域准入，保留已授权I/O和原业务排干责任。
 // 参数说明: 无。
 // 返回：本地关闭后nil；空处理器拒绝。停止日志计真实控制，不停止已有业务续租、不注销能力或清除任何未决。
 func (c *FanoutNotificationConsumer) StopAdmission() error {
@@ -145,6 +153,8 @@ func (c *FanoutNotificationConsumer) StopAdmission() error {
 	s := c.state
 	s.beginControl()
 	defer s.endControl()
+	// 共同域必须先于消费者停止日志关闭另一侧新入口，合法旧业务继续承担原责任。
+	s.executor.runtime.protectRuntimeHandler(false)
 	s.mu.Lock()
 	changed := !s.stopped
 	// 通知和子执行器一起关门，关闭后已知Received只能交付事实，不能再作为新业务或容量写入授权。
@@ -189,10 +199,11 @@ func (c *FanoutNotificationConsumer) Wait(ctx context.Context) error {
 	return nil
 }
 
-// beginControl 业务作用：在有效处理或停止进入诊断前记录控制责任，使拒绝日志也纳入真实排干。
+// beginControl 业务作用：在有效处理或停止进入诊断前记录本消费及可选共同域的控制责任，使拒绝日志纳入真实排干。
 // 参数说明: 无。
 // 返回：无；不取得业务或Source许可，必须在全部真实出口配对endControl。
 func (s *fanoutNotificationConsumerState) beginControl() {
+	s.executor.runtime.beginRuntimeControl()
 	s.mu.Lock()
 	if s.controlActive == 0 {
 		s.idle = make(chan struct{})
@@ -201,7 +212,7 @@ func (s *fanoutNotificationConsumerState) beginControl() {
 	s.mu.Unlock()
 }
 
-// endControl 业务作用：在控制、异常展开及其诊断真正结束后交付排干，不提前释放同步调用责任。
+// endControl 业务作用：在控制、异常展开及其诊断真正结束后交付本消费及可选共同域的排干，不提前释放同步调用责任。
 // 参数说明: 无。
 // 返回：无；最后真实控制关闭当前等待通道，不清除持久未决。
 func (s *fanoutNotificationConsumerState) endControl() {
@@ -211,6 +222,7 @@ func (s *fanoutNotificationConsumerState) endControl() {
 		close(s.idle)
 	}
 	s.mu.Unlock()
+	s.executor.runtime.endRuntimeControl()
 }
 
 // String 业务作用：默认格式化不展开通知、节点及处理中的业务坐标。

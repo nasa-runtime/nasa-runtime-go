@@ -6,10 +6,11 @@ import (
 	"log/slog"
 )
 
-// beginSignalLoopControl 业务作用：保留Run和有效Stop的真实控制责任，使拒绝或停止日志阻塞也不能被Wait忽略。
+// beginSignalLoopControl 业务作用：在循环及可选共同域保留Run和有效Stop的真实控制，使拒绝或停止日志阻塞不能被Wait忽略。
 // 参数说明: 无。
 // 返回：本次控制计入idle屏障，不授予消费者唯一占用或业务资格。
 func (s *fanoutSignalLoopState) beginSignalLoopControl() {
+	s.consumer.executor.runtime.beginRuntimeControl()
 	s.mu.Lock()
 	if s.control == 0 {
 		s.idle = make(chan struct{})
@@ -18,7 +19,7 @@ func (s *fanoutSignalLoopState) beginSignalLoopControl() {
 	s.mu.Unlock()
 }
 
-// endSignalLoopControl 业务作用：仅在本次控制及全部defer真实结束后解除等待责任。
+// endSignalLoopControl 业务作用：仅在本次控制及全部defer真实结束后解除循环及可选共同域的等待责任。
 // 参数说明: 无。
 // 返回：最后一个控制结束时发布idle，不清除已关闭准入或历史未知。
 func (s *fanoutSignalLoopState) endSignalLoopControl() {
@@ -28,6 +29,7 @@ func (s *fanoutSignalLoopState) endSignalLoopControl() {
 		close(s.idle)
 	}
 	s.mu.Unlock()
+	s.consumer.executor.runtime.endRuntimeControl()
 }
 
 // stopSignalLoop 业务作用：先同时关闭本owner的通知与子业务新准入，再取消读取及必要的业务等待。
@@ -41,6 +43,7 @@ func (s *fanoutSignalLoopState) stopSignalLoop(force bool) bool {
 	s.mu.Lock()
 	if c.signalLoop == s {
 		// 两个新入口先于取消和任何诊断关闭，已授权I/O及续租仍归原调用直到真实退出。
+		c.executor.runtime.protectRuntimeHandler(false)
 		c.stopped, c.executor.stopped = true, true
 	}
 	changed := !s.stopped

@@ -38,6 +38,8 @@ SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移�
 `profile.NewRuntimeHandlerCatalog(bindings)`提供[普通与Fanout运行时绑定](nadis/job/README.md#普通与fanout运行时绑定)，将两角色的原声明与Handler整批冻结为同一全量Registry及独立路由视图，共享登记、心跳和注销事实；执行容量及节点装配仍由宿主组合。
 
 `runtimeCatalog.NewHandlerExecutor()`及`NewRenewingHandlerExecutor()`提供[普通与Fanout共同执行域](nadis/job/README.md#普通与fanout共同执行域)，两角色共用总容量与停止保护，回调、defer、控制和日志真实退出后才归还容量；宿主继续管理登记、心跳、消费及排干顺序。
+
+`runtimeExecutor.NewDispatchConsumer()`及`NewNotificationConsumer()`提供[两角色消费者共同装配](nadis/job/README.md#普通与fanout消费者共同装配)，复用原有执行器与共同业务容量，保留读取、通知、循环和日志的真实控制责任；停止后等待全部实际退出，再由宿主管理节点及借用资源。
 `consumer.NewSignalLoop(supervisor, workers)`提供[受管Fanout信号循环](nadis/job/README.md#fanout受管信号循环)，固定worker读取监督器已正式采用的订阅代次；恢复期间暂停新提示，正常停止保留旧业务及续租，全部真实调用和诊断退出后才归还消费owner。
 
 `nadis/job`支持以真实已知整桶缺席回收和更高token的新准备显式重入：当前普通根与完整旧栅栏复验后，同槽暂存、RENAME替换、watch依次发布，成功沿原Add/Commit继续；部分发布不补写、旧未知不自动清除，现有Rust/Java协调器同source并行不支持。

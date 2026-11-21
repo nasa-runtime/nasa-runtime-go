@@ -1787,7 +1787,7 @@ Execution的Checkpoint和CancellationRequested继续共享真实Fanout owner；�
 
 CONTINUE保持首段容量等待时刻。正常延后清除失联唤醒计数；严格快照超窗保留既有可见退避，非严格策略超窗可使当前目标立即可见并达到容量路由阈值。取得执行槽后，Start只有在全部门禁通过时才清除容量标记、归零唤醒计数并发布新fence；后部异常继续保留独立Unknown，不能自动补做或重放。沿同一原请求采用RUNNING记录仍保留原lease和token，不延长租约。
 
-容量协调会改写可见时刻，领取又会清除容量标记；LoadExecution和完成校验沿真实接收、可见、开始与租约的因果关系核对，不从可见时刻反推已经消失的固定延迟或旧完成时刻。当前完成可同时核对仍在容量等待的兄弟RECEIVED分片，保留它们的目标、ready索引及执行历史，根计数仍须与全部真实终态逐类一致。收到过容量延后的业务可继续沿同次owner加载、续租、受管执行和完成；外部写入仍须使用原ExecutionKey和token实施幂等与fencing。本能力沿既有原接收请求使用，不提供容量提交、重新开放等待窗口或容量重分配入口。
+容量协调会改写可见时刻，领取又会清除容量标记；LoadExecution和完成校验沿真实接收、可见、开始与租约的因果关系核对，不从可见时刻反推已经消失的固定延迟或旧完成时刻。当前完成可同时核对仍在容量等待的兄弟RECEIVED分片，保留它们的目标、ready索引及执行历史，根计数仍须与全部真实终态逐类一致。收到过容量延后的业务可继续沿同次owner加载、续租、受管执行和完成；外部写入仍须使用原ExecutionKey和token实施幂等与fencing。显式容量提交见[Fanout持久容量延后](#fanout持久容量延后)，本能力不重新开放等待窗口或重分配目标。
 
 完成校验也接受容量等待后的完整取消历史：取消动作可以保留`capacityDeferredAt`，但它必须不早于接收及已有执行开始、不晚于取消完成，当前保护动作、意图、精确字段、空owner及退出的恢复索引仍须完整成立。原生领取清除容量标记后保留的规范`readyWakeupCount`可作为已有运行、重试或终态的历史数据，范围为0至2147483647；该计数不能代替初次RECEIVED的容量证据，也不授予执行权。完成不会改写兄弟分片历史或重建已删除的收件消息。
 
@@ -1800,6 +1800,22 @@ CONTINUE保持首段容量等待时刻。正常延后清除失联唤醒计数；
 `FanoutCapacityDeferRequest.Description()`交付三键八参数及有界历史见证。键依次为分片HASH、桶ready ZSET及Fanout根HASH；参数依次为FanoutID、seq、本地NodeIdentity、assignmentEpoch、MinScanIntervalMillis、FanoutCapacityWaitMillis、ReadyMaxWakeups及固定CONTINUE。入口不提供REOPEN模式，不能重新开放已开始的容量等待窗口。IntentDigest绑定完整RuntimeConfig与控制材料，请求最多MaxFanoutCapacityDeferRequestBytes（32KiB），不保留参数正文。
 
 `catalog.ResolveCapacityDeferRequest(request)`只找回相同私有来源、完整配置及精确原声明的业务绑定。描述和数组为独立副本，默认JSON、格式化及slog不展开控制材料，公开JSON不能恢复私有请求。构造和解析不读取时钟、借用Source、访问Redis或改变接收门禁；Source忙或已停止接收时仍可处理历史材料。本入口不执行持久延后、创建收件组、订阅通知或授予执行容量，实际提交仍须重新复验当前状态和assignment。
+
+## Fanout持久容量延后
+
+`catalog.DeferForCapacity(ctx, request)`提交原`NewCapacityDeferRequest`冻结的CONTINUE意图。宿主须先确认本地接收准入仍开放且当前确因执行容量不足而不能开始业务；本入口不自动登记、续心跳或订阅，也不证明目标持续在线。冻结的NodeIdentity及StartupID只限定当前可调整的记录，不能替代宿主对Registry、订阅状态和本地容量的监督。结果不授予执行权或路由权。
+
+请求须绑定同私有来源、完整RuntimeConfig及精确原FANOUT_ONLY声明，ctx须存活且剩余期限最多30秒。两marker和原普通根attempt复算后，最终同槽命令沿原三键八参数追加必要控制，共八键二十九参数、最多32KiB。参数正文、快照正文及历史摘要不进入容量RPC，持久校验只检查它们的存在及有界长度；消息不被读取、确认、删除或重建。
+
+当前支持`assignmentEpoch=0`且`assignmentCount=1`的原接收链。分片须仍为RECEIVED，目标、进程、合同、attempt及token须与请求一致；首次接收保持原完整字段与时序，重试接收须保留完整RETRY历史、空owner与lease及原fence。当前ready须精确对应可见时刻，leases和receipts须已退出。根须仍为原COMMITTED批次，创建、当前投递账、提交事件、watch、规范终态计数、必要类型和保留期均须成立；读取后被换根也拒绝。校验覆盖当前分片及必要的有界根控制，不逐一审计兄弟分片的物理分类。所有可预测拒绝、时钟加法和保留期判断均先于首写，原固定等待截止不会因容量操作延长。
+
+正常`DEFERRED`保留首个`capacityDeferredAt`，将`startVisibleAt`和ready分数设为同次服务器时间加MinScanIntervalMillis，唤醒计数归零。连续等待达到FanoutCapacityWaitMillis时，`CAPACITY_EXHAUSTED`交付原起点和经过毫秒数；严格快照保留既有可见时刻与唤醒计数，已有容量起点时零写入；其它策略将当前目标立即可见并设置ReadyMaxWakeups。超窗证据不会更换目标、累加失联证据或开放新容量窗口。实际Start仍须完整复验当前执行权，原消息已退出时不能靠容量延后重新取得执行。
+
+`FanoutCapacityDeferResult.Description()`仅显式交付完整延后时刻、超窗证据或封闭拒绝码；确定拒绝返回ErrFanoutCapacityDeferRejected，畸形、额外字段及未知码整体成为ErrFanoutCapacityDeferUnknown，不交付部分事实。默认格式化及slog不展开控制材料。正常延后和容量超窗为INFO；失败原因按有限类别限频，不记录动态身份、正文或原异常内容。
+
+`CapacityDeferStatus()`区分Accepting、Active及独立Unsettled。有效调用即使因关闭或Source忙而拒绝，Active仍持续到日志真实退出；已经借用的Source覆盖命令、解释、defer及全部诊断，调用取消不代表服务端停止。`StopAccepting()`关闭尚未获得发送授权的新容量调用；已授权调用保留真实迟到确认或未决责任。
+
+发送后EOF、panic、异常退出或不明确回复先关闭本容量域及共同接收、领取准入，再保存原FID、seq、epoch、attempt、token和意图的独立Pending，并传播已绑定的节点保护，最后输出诊断。`CapacityDeferPending()`交付按这些坐标及数值token排序的独立有界描述。一次CONTINUE即使意图相同也可能再次改变可见性，因此不自动重发、补做或自行清账；其它阶段成功、复制wrapper、等待、诊断恢复及注销均不能清除未决或重新开放准入。
 
 ## Fanout续租请求
 

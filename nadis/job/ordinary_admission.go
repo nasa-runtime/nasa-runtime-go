@@ -31,7 +31,7 @@ func (a *ordinaryAdmission) closed() bool {
 	return a != nil && a.stopped.Load()
 }
 
-// protectOrdinaryUnknown 业务作用：将普通节点实际业务链中的未知领取、续租、完成、延后、根准备、桶创建、分片发布、整批提交、根等待转换、持久投递、接收、分片领取、续租与完成、桶取消保护、分片取消动作、取消最终发布、普通根取消收尾、持久对账、载荷回收或受管Fanout领取未收口责任，在底层日志之前发布到共同保护与独立未决账本。
+// protectOrdinaryUnknown 业务作用：将普通节点实际业务链中的未知领取、续租、完成、延后、根准备、桶创建、分片发布、整批提交、根等待转换、持久投递、接收、分片领取、续租、完成与容量延后、桶取消保护、分片取消动作、取消最终发布、普通根取消收尾、持久对账、载荷回收或受管Fanout领取未收口责任，在底层日志之前发布到共同保护与独立未决账本。
 // 参数说明：
 // - ctx：节点私有工作链原上下文，取消隔离仍保留同一责任标记；独立公开调用没有此标记。
 // - err：原严格解释的固定结局，可能改变任务持久状态的Unknown及已领取未收口责任触发保护，不伪造Raw Unknown。
@@ -47,7 +47,7 @@ func protectOrdinaryUnknown(ctx context.Context, err error) {
 		err != ErrFanoutCommitUnknown &&
 		err != ErrFanoutRootWaitingUnknown &&
 		err != ErrFanoutDeliveryUnknown && err != ErrFanoutCancelUnknown && err != ErrFanoutCancelApplyUnknown && err != ErrFanoutCancelFinalizationUnknown && err != ErrFanoutRootCancelUnknown &&
-		err != ErrFanoutAcceptUnknown && err != ErrFanoutStartUnknown && err != ErrFanoutRenewUnknown && err != ErrFanoutFinishUnknown &&
+		err != ErrFanoutAcceptUnknown && err != ErrFanoutStartUnknown && err != ErrFanoutRenewUnknown && err != ErrFanoutFinishUnknown && err != ErrFanoutCapacityDeferUnknown &&
 		err != ErrFanoutHandlerUnsettled &&
 		err != ErrFanoutCancelReconciliationUnknown && err != ErrFanoutCancelCleanupUnknown && err != ErrFanoutPhysicalCancelCleanupUnknown && err != ErrFanoutCreatingCancelCleanupUnknown {
 		return

@@ -210,6 +210,12 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 		completed = true
 		return nil, err
 	}
+	// 通知先限定本次接收窗口，再由Raw共同门禁决定发送；两层锁不交叠，避免停止与业务准入形成锁环。
+	notificationCall, allowed := prepareFanoutNotificationWrite(rpc, "accept", r.description.IntentDigest)
+	if !allowed {
+		completed = true
+		return nil, ErrFanoutAcceptClosed
+	}
 	control.mu.Lock()
 	closed := control.stopped || c.state.registry.admission.closed()
 	control.mu.Unlock()
@@ -219,6 +225,7 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 		return nil, ErrFanoutAcceptClosed
 	}
 	sent = true
+	recordFanoutNotificationSend(notificationCall, "accept")
 	raw, writeErr := s.layout.source.client.Eval(rpc, acceptFanoutShardScript, keys, args...).Result()
 	if writeErr != nil {
 		err = ErrFanoutAcceptUnknown

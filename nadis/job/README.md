@@ -2911,3 +2911,21 @@ ctx须存活，可没有deadline；每次内部Redis调用另受30秒、捕获�
 `StopAdmission()`只停止新工作，已有工作继续必要续租以完成排干；宿主应让心跳持续到已有责任实际退出。完整DRAINING心跳允许已有分片续租及完成，新工作仍要求ACTIVE；注销、存活过期或未决心跳真实退出后未确认会关闭动态权威。Active和ControlActive持续到业务、续租监督及全部日志真实退出，Raw Source可能已经释放而本地控制仍在交付确认。Wait及Pending保持原独立责任合同，元数据清理或后来成功不清除旧账。
 
 正常续租和完成保留INFO，失败按有限原因限频，不打印业务身份、token、意图、任意错误正文或摘要。此入口不启动注册心跳、消费通知、批量续租、重分配或普通根聚合；外部副作用仍须使用原token实施fencing与业务幂等。
+
+## Fanout显式通知处理
+
+`catalog.NewNotificationConsumer()`将本catalog解析的定向通知接到持久接收、可见性等待、容量背压和受管自动续租业务。`consumer.Process(ctx, notification)`同步完成本次处理，不启动后台工作；构造和观察不登记节点、续心跳或订阅频道。宿主通过`consumer.Registry()`管理同一私有登记域，开始处理前须完整确认精确Worker的ACTIVE能力。通知须来自同私有来源、完整配置及精确原声明；公开描述和JSON不能恢复处理资格。当前接收范围为初投assignmentEpoch=0、assignmentCount=1和receiptRetryCount=0。
+
+AWAITING_RECEIPT沿原持久Accept接收后重新读取；当前RECEIVED沿`NewReceivedStartRequest`形成领取定位，支持原消息仍存在的容量和重试历史。缺席或已经前进的通知正常跳过。实际Start继续完整复验普通根、唯一目标、Worker合同、原消息、参数见证、fence与当前租约。固定收件组由首次Start在全部门禁成立后按需准备，不创建空Stream；正attempt或运行采用丢组仍拒绝，只ACK自己的组并保留共享消息。
+
+可见性由同桶服务器TIME及有界shard、ready和root控制只读观察，不读取业务正文、更新TTL或授予执行权。正常等待交付`Description().Code == "waiting"`、NextVisibleAt和RetryAfterMillis，不调用Handler、不忙等。提示保留原持久ready，**宿主必须按等待结果或持久ready再次交付通知**；本入口不自动重驱。时间提示可能落后于并发状态，实际执行仍以最终领取校验为准。初次处理捕获的节点窗口只会收紧，后来心跳不能复活旧接收；业务启动后沿受管执行器已确认的当前节点和租约窗口续租。
+
+通知许可与业务许可分别计算。通知总量为`min(65536, max(16, 4*ExecutorCapacity))`，每Worker通知量为`min(通知总量, max(16, 4*HandlerCapacity))`；业务槽继续使用原ExecutorCapacity及HandlerCapacity。通知开始访问Redis前取得总量、Worker及FanoutID/seq唯一责任，同一物理片的epoch或token变化不能绕过尚未退出的调用。真实业务槽不足时，消费者在原接收窗口仍有效且准入开放的条件下提交`DeferForCapacity`，保留CONTINUE固定容量窗口，正常交付延后或超窗事实。停止、重复和失权不作为容量不足处理。
+
+Process的ctx须存活，可没有deadline；每次内部RPC另受30秒、原调用及捕获节点窗口限制。`FanoutNotificationResult`分别通过Description、Acceptance、Deferral和Execution交付独立副本，只记录本调用实际获得的完整事实。后续读取、取消或业务失败不会抹去已知接收回执；底层在取消后才完整返回时，仍保留已知事实并交付调用取消结果。Observed只表示本次形成了已接收定位，Accepted只表示本次获得完整Accept回执，均不等于已经调用Handler或持续持权。
+
+`Status()`的Active覆盖已受理通知的全部真实I/O、业务、defer、续租及最终日志；ControlActive还计有效处理拒绝和停止诊断。Source由各实际RPC持有到其真实退出；直接等待探测在最终诊断结束后归还，进入子执行器前先交接Source额度，支持MaxInFlight=1。取消、超时和停止不能提前归还真实责任。`StopAdmission()`先同时关闭新通知和子业务，已授权接收保留迟到事实，已有业务继续续租排干。宿主先停止上游、关闭新准入，再以存活且剩余期限最多30秒的ctx调用`Wait(ctx)`。
+
+`Pending()`按FanoutID/seq交付有界阶段、原意图和已知执行身份，不保留参数或摘要。Raw Accept、容量、Start、Renew、Finish及子执行器继续承担各自独立账；消费者只归属本通知实际授权的发送和子执行责任，在底层未知诊断仍阻塞时即可观察，不重复计算同一物理责任，也不归入共享catalog其它调用的同形意图。存在未决时Wait返回ErrFanoutNotificationUnsettled；复制句柄、注销、后来成功和日志恢复均不清账或自动重放。
+
+复制消费者句柄共享准入和物理责任，独立构造的消费者不提供全局内存去重；宿主应为同一本地接收域复用一个实例，并管理订阅generation、注册心跳、上游停止及持久ready重驱。正常等待、容量延后和完成使用INFO，有限拒绝不展开业务标识、意图、正文或任意错误文本。本入口不提供订阅管理、Fanout节点自动协调、watch轮询、重分配、普通等待根聚合或未知事实自动核对；业务外部写入仍须使用原token实施fencing与幂等。

@@ -97,6 +97,12 @@ func (c *FanoutHandlerCatalog) DeferForCapacity(ctx context.Context, request *Fa
 		completed = true
 		return nil, err
 	}
+	// 通知窗口先授权本次意图，Raw随后复验共同保护；不在共同锁内取得通知锁，避免停止和业务准入形成锁环。
+	notificationCall, allowed := prepareFanoutNotificationWrite(ctx, "capacity", r.description.IntentDigest)
+	if !allowed {
+		completed = true
+		return nil, ErrFanoutCapacityDeferClosed
+	}
 	common.mu.Lock()
 	control.mu.Lock()
 	closed = common.stopped || control.stopped || c.state.registry.admission.closed()
@@ -110,6 +116,7 @@ func (c *FanoutHandlerCatalog) DeferForCapacity(ctx context.Context, request *Fa
 		completed = true
 		return nil, ErrFanoutCapacityDeferClosed
 	}
+	recordFanoutNotificationSend(notificationCall, "capacity")
 	raw, commandErr := s.layout.source.client.Eval(ctx, deferFanoutCapacityScript, keys, args...).Result()
 	if commandErr != nil {
 		err = ErrFanoutCapacityDeferUnknown

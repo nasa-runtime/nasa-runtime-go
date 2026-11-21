@@ -179,3 +179,4 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 显式重入对新创建根的只读采用仅接受正常Begin/Add字段和按新成员总数限定的批次标记；旧阶段控制与未知字段拒绝且不补写，详见[新创建根的显式重入采用边界](job/README.md#新创建根的显式重入采用边界)。
 
 `catalog.NewNotificationConsumer()`提供[Fanout显式通知处理](job/README.md#fanout显式通知处理)，同步衔接定向接收、服务器可见性提示、CONTINUE容量背压和受管自动续租业务。WAIT保留持久ready并要求宿主重新交付；Status、Pending、StopAdmission与Wait覆盖真实处理责任，宿主继续管理注册心跳、订阅generation及节点协调。
+`profile.NewFanoutSubscriptionPlan(identity)`提供[固定桶订阅计划](job/README.md#fanout固定桶订阅计划)，按同一完整配置冻结通知模式、稳定节点与本次启动回执身份；Bucket惰性派生原同slot频道，构造无需本地Fanout Handler或网络操作。

@@ -2929,3 +2929,15 @@ Process的ctx须存活，可没有deadline；每次内部RPC另受30秒、原调
 `Pending()`按FanoutID/seq交付有界阶段、原意图和已知执行身份，不保留参数或摘要。Raw Accept、容量、Start、Renew、Finish及子执行器继续承担各自独立账；消费者只归属本通知实际授权的发送和子执行责任，在底层未知诊断仍阻塞时即可观察，不重复计算同一物理责任，也不归入共享catalog其它调用的同形意图。存在未决时Wait返回ErrFanoutNotificationUnsettled；复制句柄、注销、后来成功和日志恢复均不清账或自动重放。
 
 复制消费者句柄共享准入和物理责任，独立构造的消费者不提供全局内存去重；宿主应为同一本地接收域复用一个实例，并管理订阅generation、注册心跳、上游停止及持久ready重驱。正常等待、容量延后和完成使用INFO，有限拒绝不展开业务标识、意图、正文或任意错误文本。本入口不提供订阅管理、Fanout节点自动协调、watch轮询、重分配、普通等待根聚合或未知事实自动核对；业务外部写入仍须使用原token实施fencing与幂等。
+
+## Fanout固定桶订阅计划
+
+`profile.NewFanoutSubscriptionPlan(identity)`冻结同一来源、布局、完整RuntimeConfig及原`ExecutorIdentity`的订阅寻址合同。每个固定桶同时需要稳定NodeIdentity的通知频道和本次ExecutorID的回执频道；重启后通知地址保持，回执地址随StartupID变化。仅发起普通根的进程也可准备回执订阅，构造无需本地FANOUT_ONLY Handler。
+
+`Description()`交付Runtime、Identity、PubSubMode、SubscribeCommand、BucketCount、ChannelCount及IntentDigest的独立标量快照。命令严格继承冻结模式：SHARDED对应SSUBSCRIBE，BROADCAST对应SUBSCRIBE，不按能力或错误静默改换模式。全部材料含摘要最多`MaxFanoutSubscriptionPlanBytes`（32KiB），完整运行配置和布局参与独立计划意图。
+
+`Bucket(bucket)`只派生指定合法桶的两条原频道，Channels顺序固定为notify、receipt，两者属于同一Redis slot。方法复用原Keyspace地址规则，越界返回ErrFanoutSubscriptionPlan。计划不分配全量桶数组；BucketCount保持1至2147483647的完整布局域，ChannelCount使用uint64，最大为4294967294。支持如此大的纯寻址范围不代表已经配置或建立相应规模的实际订阅。
+
+构造、Description及Bucket不读取时钟、借Source、访问Redis、登记或启动后台。Source忙或相关消费者已停止时仍可准备历史计划，不重新开放准入。复制wrapper共享不可变状态，修改输入wrapper、描述或频道数组不改变原计划；默认JSON、格式化和slog保持不透明，公开描述不能恢复私有来源关系。
+
+计划提供订阅输入，不交付ACK、generation或fanoutReady。宿主建立实际会话时仍须遵守连接与队列预算、按冻结模式逐一确认全部频道后才开放接收，并在断线、协议异常或队列失去完整性时废弃旧代次。命令已经写出、Ping成功或客户端自动重连均不能替代完整订阅确认；持久receipt和ready索引继续承担通知丢失后的重驱责任。

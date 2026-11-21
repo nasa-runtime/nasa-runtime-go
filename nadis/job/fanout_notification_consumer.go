@@ -28,6 +28,7 @@ type FanoutNotificationConsumerStatus struct {
 	Capacity       int
 	WorkerCapacity int
 	Active         int
+	Resolving      int
 	ControlActive  int
 	Unsettled      int
 }
@@ -70,6 +71,7 @@ type fanoutNotificationConsumerState struct {
 	workerCapacity int
 	workers        []int
 	active         int
+	resolving      int
 	controlActive  int
 	stopped        bool
 	runs           map[fanoutHandlerRunKey]*fanoutNotificationCall

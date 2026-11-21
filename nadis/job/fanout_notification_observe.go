@@ -48,7 +48,7 @@ func (s *fanoutNotificationConsumerState) observeNotification(result *FanoutNoti
 	}
 	index, reason, level := 0, "unavailable", slog.LevelError
 	switch err {
-	case ErrFanoutNotificationAdmission, ErrFanoutHandlerAdmission, ErrFanoutAcceptClosed, ErrFanoutCapacityDeferClosed:
+	case ErrFanoutNotificationAdmission, ErrFanoutHandlerAdmission, ErrFanoutAcceptClosed, ErrFanoutCapacityDeferClosed, ErrFanoutSubscriptionUnavailable:
 		index, reason, level = 1, "admission", slog.LevelWarn
 	case ErrFanoutNotificationCapacity, ErrSourceBusy:
 		index, reason, level = 2, "capacity", slog.LevelWarn

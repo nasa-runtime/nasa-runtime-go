@@ -2,6 +2,7 @@ package job
 
 import (
 	"context"
+	"time"
 )
 
 // Process 业务作用：同步处理一条原定向通知，交接真实接收、持久等待、容量背压及受管业务完成责任。
@@ -10,6 +11,16 @@ import (
 // - notification：本catalog精确原声明、私有来源及完整配置解析的通知，调用期间不得并发替换wrapper。
 // 返回：保留完整已知接收、等待、延后和子执行事实；WAIT须由宿主按持久ready再次交付，不后台重驱。未知或子业务未收口关闭准入并保留原独立账，真实I/O、defer和日志退出才归还通知容量。
 func (c *FanoutNotificationConsumer) Process(ctx context.Context, notification *FanoutNotification) (result *FanoutNotificationResult, err error) {
+	return c.processNotification(ctx, notification, nil)
+}
+
+// processNotification 业务作用：在同一受管通知流程处理显式定位与实际订阅输入，保持共同的容量及持久权威门禁。
+// 参数说明：
+// - ctx：原业务取消及可选总期限。
+// - notification：原catalog精确Worker声明解析的私有通知。
+// - signal：实际订阅入口的原代次和旧节点截止；显式Process为空，不凭外部描述授予订阅资格。
+// 返回：原处理事实与固定错误，所有实际发送和未决继续归同一消费域。
+func (c *FanoutNotificationConsumer) processNotification(ctx context.Context, notification *FanoutNotification, signal *fanoutSignalAdmission) (result *FanoutNotificationResult, err error) {
 	if c == nil || c.state == nil {
 		return nil, ErrFanoutNotificationConsumer
 	}
@@ -32,7 +43,7 @@ func (c *FanoutNotificationConsumer) Process(ctx context.Context, notification *
 	}
 	s.beginControl()
 	defer s.endControl()
-	call, err := s.reserve(n)
+	call, err := s.reserve(n, signal)
 	if err != nil {
 		s.observeNotification(nil, err)
 		return nil, err
@@ -55,8 +66,9 @@ func (c *FanoutNotificationConsumer) Process(ctx context.Context, notification *
 // reserve 业务作用：在任何Redis操作之前取得通知及Worker容量和物理片责任，业务容量继续由子执行器独立管理。
 // 参数说明：
 // - notification：已验证精确私有绑定的不可变通知。
+// - signal：可选的真实信号准入材料，旧截止及原会话必须在责任发布时仍有效。
 // 返回：持有原节点截止和唯一FID/seq责任的调用；关闭、重复、满载或本地登记不足不访问Redis。
-func (s *fanoutNotificationConsumerState) reserve(notification *fanoutNotificationState) (*fanoutNotificationCall, error) {
+func (s *fanoutNotificationConsumerState) reserve(notification *fanoutNotificationState, signal *fanoutSignalAdmission) (*fanoutNotificationCall, error) {
 	n := notification.description
 	worker := s.catalog.byWorker[n.Receiver.WorkerName]
 	deadline, err := s.notificationNodeDeadline(worker)
@@ -78,6 +90,20 @@ func (s *fanoutNotificationConsumerState) reserve(notification *fanoutNotificati
 	if s.stopped {
 		return nil, ErrFanoutNotificationAdmission
 	}
+	if signal != nil {
+		if signal.deadline.Before(deadline) {
+			deadline = signal.deadline
+		}
+		if !time.Now().Before(deadline) {
+			return nil, ErrFanoutHandlerAuthority
+		}
+		// 与订阅失效使用同一把锁发布责任，读后换代或旧健康窗口耗尽不能跨过接收门禁。
+		signal.session.mu.Lock()
+		defer signal.session.mu.Unlock()
+		if !signal.currentLocked() {
+			return nil, ErrFanoutSubscriptionUnavailable
+		}
+	}
 	// 稳定物理片先去重，epoch或token变化不能让旧业务尚未退出时再处理同一分片。
 	if _, exists := s.runs[key]; exists {
 		return nil, ErrFanoutNotificationDuplicate
@@ -85,7 +111,7 @@ func (s *fanoutNotificationConsumerState) reserve(notification *fanoutNotificati
 	if _, exists := s.pending[key]; exists {
 		return nil, ErrFanoutNotificationDuplicate
 	}
-	if s.active >= s.capacity || s.workers[worker] >= s.workerCapacity {
+	if s.active+s.resolving >= s.capacity || s.workers[worker] >= s.workerCapacity {
 		return nil, ErrFanoutNotificationCapacity
 	}
 	call := &fanoutNotificationCall{

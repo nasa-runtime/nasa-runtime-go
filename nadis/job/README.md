@@ -2924,11 +2924,23 @@ AWAITING_RECEIPT沿原持久Accept接收后重新读取；当前RECEIVED沿`NewR
 
 Process的ctx须存活，可没有deadline；每次内部RPC另受30秒、原调用及捕获节点窗口限制。`FanoutNotificationResult`分别通过Description、Acceptance、Deferral和Execution交付独立副本，只记录本调用实际获得的完整事实。后续读取、取消或业务失败不会抹去已知接收回执；底层在取消后才完整返回时，仍保留已知事实并交付调用取消结果。Observed只表示本次形成了已接收定位，Accepted只表示本次获得完整Accept回执，均不等于已经调用Handler或持续持权。
 
-`Status()`的Active覆盖已受理通知的全部真实I/O、业务、defer、续租及最终日志；ControlActive还计有效处理拒绝和停止诊断。Source由各实际RPC持有到其真实退出；直接等待探测在最终诊断结束后归还，进入子执行器前先交接Source额度，支持MaxInFlight=1。取消、超时和停止不能提前归还真实责任。`StopAdmission()`先同时关闭新通知和子业务，已授权接收保留迟到事实，已有业务继续续租排干。宿主先停止上游、关闭新准入，再以存活且剩余期限最多30秒的ctx调用`Wait(ctx)`。
+`Status()`的Active覆盖已受理通知的全部真实I/O、业务、defer、续租及最终日志；Resolving另计[真实信号处理](#fanout真实信号处理)中尚未交接的Worker寻址，与Active合计受通知总容量限制。ControlActive计有效处理、寻址、父子交接、拒绝和停止诊断，一个信号在父子流程中可承担多项控制责任。Source由各实际RPC持有到其真实退出；直接等待探测在最终诊断结束后归还，进入子执行器前先交接Source额度，支持MaxInFlight=1。取消、超时和停止不能提前归还真实责任。`StopAdmission()`先同时关闭新通知和子业务，已授权接收保留迟到事实，已有业务继续续租排干。宿主先停止上游、关闭新准入，再以存活且剩余期限最多30秒的ctx调用`Wait(ctx)`。
 
 `Pending()`按FanoutID/seq交付有界阶段、原意图和已知执行身份，不保留参数或摘要。Raw Accept、容量、Start、Renew、Finish及子执行器继续承担各自独立账；消费者只归属本通知实际授权的发送和子执行责任，在底层未知诊断仍阻塞时即可观察，不重复计算同一物理责任，也不归入共享catalog其它调用的同形意图。存在未决时Wait返回ErrFanoutNotificationUnsettled；复制句柄、注销、后来成功和日志恢复均不清账或自动重放。
 
 复制消费者句柄共享准入和物理责任，独立构造的消费者不提供全局内存去重；宿主应为同一本地接收域复用一个实例，并管理订阅generation、注册心跳、上游停止及持久ready重驱。正常等待、容量延后和完成使用INFO，有限拒绝不展开业务标识、意图、正文或任意错误文本。本入口不提供订阅管理、Fanout节点自动协调、watch轮询、重分配、普通等待根聚合或未知事实自动核对；业务外部写入仍须使用原token实施fencing与幂等。
+
+## Fanout真实信号处理
+
+`consumer.ProcessSignal(ctx, signal)`将`FanoutSubscription.Next(ctx)`交付的真实notify信号接入原通知消费者。会话必须来自构造catalog的同一个私有RuntimeProfile，并使用相同NodeIdentity和StartupID；公开同形配置、描述或JSON不能替代原绑定。Receipt信号、错误桶、非规范四字段信封、非初投epoch及不再当前的代次在寻址前拒绝，不转为业务通知。接收回执须由宿主另行路由。
+
+四字段信封不含Worker。入口复用原信封与Keyspace合同取得坐标，再于已确认ACTIVE登记的捕获窗口内执行两项只读marker比较和单桶Worker探测。探测仅访问固定小控制字段，先HSTRLEN再HGET，Worker最多128字节；不读取parameterPayload、历史摘要或根正文，不创组、确认消息、修改索引或TTL。来源、协议和稳定坐标不符返回只读验证失败；目标、消息或assignment已前进正常跳过。未知本地Worker正常跳过，不以catalog首声明替代实际Worker；随后原Process仍完整复验任务合同、参数见证、普通根和最终持久权威。
+
+Resolving与通知Active合计不得超过通知总容量，尚未定位Worker时不预留或猜测某个Worker业务槽。寻址Source持有到真实RPC与只读失败诊断结束，成功交接前先归还，再进入原有接收与执行RPC，支持MaxInFlight=1。只读异常、取消、panic、Goexit及诊断阻塞不产生任务写入Unknown或Pending；原持久写入和业务未决继续归同一消费者的原独立账。
+
+ctx沿用Process的存活取消及可选总期限，每次寻址另受30秒及本次捕获节点截止约束，后来心跳不延长旧输入窗口。发布通知容量与FanoutID/seq物理责任时，会话失效与准入使用同一状态锁串行化，并复验全部旧健康窗口。完整Worker提示在返回后失效，也不能开始新通知。已经受理后的任务继续按原Registry与任务租约处理；后来传输关闭不会被解释为已经授权的接收Unknown，也不会撤销仍有效的业务写权。
+
+等待结果仍要求宿主按服务器可见性或持久ready重交付。当前信号可继续交付ProcessSignal；订阅已经失效时，应完成更高代次的实际通道确认，或通过显式`Process(ctx, notification)`接入经过持久复验的恢复定位。本入口不自动重连、扫描、登记/HB、处理receipt或装配完整Fanout节点。宿主先停止上游及新准入，再等待真实控制和已有业务排干。
 
 ## Fanout固定桶订阅计划
 

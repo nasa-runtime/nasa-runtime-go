@@ -32,6 +32,7 @@ SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移�
 `catalog.NewHandlerExecutor()`提供[受管Fanout Handler](nadis/job/README.md#受管fanout-handler)：领取前取得总容量、Worker容量和FID/seq唯一责任，沿初始节点与租约窗口同步监督业务、真实退出及一次完成；已领取未收口保留独立待核对记录。
 `catalog.NewRenewingHandlerExecutor()`提供[受管Fanout自动续租](nadis/job/README.md#受管fanout自动续租)，沿实际确认的节点及attempt窗口维持原业务责任，所有已发续租和日志真实退出后才提交完成。
 `profile.NewFanoutSubscriptionPlan(identity)`提供[固定桶订阅计划](nadis/job/README.md#fanout固定桶订阅计划)，冻结稳定节点通知及本次启动回执的频道合同，按桶惰性派生。`plan.NewSubscription()`提供[实际订阅会话](nadis/job/README.md#fanout实际订阅会话)，全部频道真实ACK后才Ready，连接失效或队列溢出永久关闭当前代次，Close与Wait保留真实资源责任；节点登记、任务处理及持久重驱由宿主组合。
+`consumer.ProcessSignal(ctx, signal)`提供[真实信号处理](nadis/job/README.md#fanout真实信号处理)，从当前订阅通知只读寻找本地Worker，在发布通知责任时复验原代次，再交接持久接收和受管业务；寻址不读取参数正文，回执由宿主另行分流。
 
 `nadis/job`支持以真实已知整桶缺席回收和更高token的新准备显式重入：当前普通根与完整旧栅栏复验后，同槽暂存、RENAME替换、watch依次发布，成功沿原Add/Commit继续；部分发布不补写、旧未知不自动清除，现有Rust/Java协调器同source并行不支持。
 

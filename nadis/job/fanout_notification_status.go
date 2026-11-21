@@ -4,7 +4,7 @@ import "sort"
 
 // Status 业务作用：分别观察通知许可、所有有效控制和归属本处理域的独立未决，不把共享catalog其它调用归为己有。
 // 参数说明: 无。
-// 返回：独立标量快照，子业务仍属于原通知Active；关闭或诊断恢复不重新开放准入，空处理器拒绝。
+// 返回：独立标量快照，Resolving为尚未交接的有界Worker寻址，子业务仍属于原通知Active；关闭或诊断恢复不重新开放准入，空处理器拒绝。
 func (c *FanoutNotificationConsumer) Status() (FanoutNotificationConsumerStatus, error) {
 	if c == nil || c.state == nil {
 		return FanoutNotificationConsumerStatus{}, ErrFanoutNotificationConsumer
@@ -16,6 +16,7 @@ func (c *FanoutNotificationConsumer) Status() (FanoutNotificationConsumerStatus,
 		Capacity:       s.capacity,
 		WorkerCapacity: s.workerCapacity,
 		Active:         s.active,
+		Resolving:      s.resolving,
 		ControlActive:  s.controlActive,
 	}
 	s.mu.Unlock()

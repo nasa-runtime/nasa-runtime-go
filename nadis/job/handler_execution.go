@@ -153,7 +153,7 @@ func (c *handlerCall) execute(ctx context.Context) (result HandlerExecutionResul
 	return result, invocationErr
 }
 
-// rpcContext 业务作用：把单次真实Redis调用限定在原节点、已确认租约及30秒共同预算内，不重置已经消耗的时间。
+// rpcContext 业务作用：把单次真实Redis调用限定在原节点、已确认租约及30秒共同预算内，安装可选共同域保护而不重置已消耗时间。
 // 参数说明：
 // - parent：本阶段协作取消来源；完成阶段只保留值而移除已结束的业务取消。
 // 返回：独立可取消上下文，最早截止已经过去时立即取消；调用方仍须等真实I/O退出。
@@ -164,6 +164,9 @@ func (c *handlerCall) rpcContext(parent context.Context) (context.Context, conte
 		if !bound.IsZero() && bound.Before(deadline) {
 			deadline = bound
 		}
+	}
+	if c.executor.runtime != nil {
+		parent = context.WithValue(parent, runtimeHandlerAdmissionKey{}, c.executor.runtime.admission)
 	}
 	return context.WithDeadline(parent, deadline)
 }
@@ -305,6 +308,8 @@ func (c *handlerCall) end() {
 		c.unsettled = c.claimed
 	}
 	if c.unsettled || !c.returned {
+		// 共同角色在任何末尾诊断前一起关门；只有真实未收口证据才发布共同未决。
+		s.runtime.protectRuntimeHandler(c.unsettled)
 		s.mu.Lock()
 		// 持久结局不明时不能再领取新的业务；Run坐标只保留在容量上界内，等待显式远端核对。
 		s.admission.close()
@@ -339,6 +344,7 @@ func (c *handlerCall) end() {
 	}
 	s.workers[c.worker]--
 	s.active--
+	s.runtime.releaseRuntimeWork(runtimeHandlerOrdinary)
 	if s.active == 0 {
 		close(s.idle)
 	}

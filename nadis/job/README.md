@@ -971,7 +971,21 @@ Lua运行时错误不会回滚先前写入，Unknown可能已经更新HASH、可
 
 含Fanout声明时，宿主先用同profile及完整身份取得订阅的全部真实ACK，再通过共享Registry逐项登记，完整登记后启动NewFanoutHeartbeatLoop或NewFanoutHeartbeatSupervisor。从普通视图取得的Registry仍包含Fanout声明，不能用NewHeartbeatLoop绕过订阅门禁。登记中途失败也保留整份声明的清理坐标；Unknown不能当作未写入，宿主须沿原owner显式核对或注销。普通登记只更新节点与Worker路由，Fanout登记另发布能力成员；两者共享节点修订和本地租约窗口。
 
-该计划统一绑定及登记事实。两角色分别派生的HandlerExecutor仍各自管理总容量、Worker容量、物理任务去重、业务续租及真实退出，不形成跨角色共享permit。心跳inflight是宿主上报的观测，不能代替容量控制。混合节点的共同准入、维护、消费、订阅恢复和停止顺序仍须宿主装配；停止两类新工作并等待原业务及控制调用实际退出后，再沿共享owner完成排干和全量注销。计划不拥有客户端，不自动Open、Close、Register或Unregister。
+该计划统一绑定及登记事实。从两个角色视图分别派生的HandlerExecutor仍各自管理容量及真实责任；需要共同总容量时，使用下面的运行时执行域入口。心跳inflight是宿主上报的观测，不能代替容量控制。维护、消费、订阅恢复和停止顺序仍须宿主装配；停止两类新工作并等待原业务及控制调用实际退出后，再沿共享owner完成排干和全量注销。计划不拥有客户端，不自动Open、Close、Register或Unregister。
+
+## 普通与Fanout共同执行域
+
+`runtimeCatalog.NewHandlerExecutor()`返回`RuntimeHandlerExecutor`，为同一完整绑定计划建立普通与Fanout共用的总容量及永久停止保护。`NewRenewingHandlerExecutor()`显式启用两角色的原自动续租；前者只监督初始窗口。构造只操作内存，接受普通、Fanout及混合计划；总容量为RuntimeConfig.ExecutorCapacity，最多MaxHandlerExecutorCapacity（65536），每Worker仍受原HandlerCapacity限制。
+
+通过`OrdinaryExecutor()`、`FanoutExecutor()`取得原角色执行器，通过`Registry()`取得同一全量登记owner。所求角色为空返回ErrHandlerNotFound；反复取句柄或复制wrapper共用同一状态。节点完整ACTIVE登记、原声明、私有来源、配置、当前节点与任务窗口、物理Run或FanoutID/seq唯一责任仍须全部成立。在发送领取之前，局部Worker、物理任务与共同总容量一起取得或整体拒绝；总容量不足返回该角色原Capacity错误，不排队或先领取再等待。
+
+同一共同域中，一个普通任务占用的总容量不能同时分配给Fanout，反之亦然。容量持续到回调及全部defer、真实Redis调用、续租监督和最后诊断退出。完整持久完成回执、业务取消或Wait超时均不提前归还容量。各角色原物理任务账、Raw未知账和已知回执分别保留；共同预算不更改任务token或把心跳inflight当作执行授权。
+
+`StopAdmission()`先关闭共同门禁，再完成两角色停止诊断。从任一子执行器停止也会关闭同一共同域的两侧新入口，合法旧业务继续沿各自原窗口续租与完成。真正失权、异常退出或未知结局同样先关门；可能改变持久状态的Unknown在底层日志之前发布共同Unsettled，保留原节点保护与原角色账。只读异常不虚构Raw Unknown，已经领取但未完成仍保留真实物理责任。停止保护不可逆，不通过后来的成功、注销或复制句柄重新开放。
+
+`Status()`分别交付Capacity、WorkerCapacity、Active、OrdinaryActive、FanoutActive、ControlActive、AutomaticRenewal、Accepting、Unsettled及两角色原Unsettled数量。共同Active与角色Active来自同一预算快照，原未决数量分别观察；Accepting只表示本地共同门禁，实际领取仍须完整原权威。有效子Execute和Stop包含可能阻塞的拒绝或停止诊断，本域Stop还保留自己的控制责任；ControlActive不占业务permit。`Wait(ctx)`等待当前全部业务、控制及日志真实结束，允许没有deadline；等待取消返回ctx错误，真实未决返回ErrRuntimeHandlerUnsettled。尚无调用时的idle不是未来启动屏障，完整停机须先停止上游并关闭准入。
+
+宿主须为同一执行域复用一个实例。另造共同域、原单角色构造器及直接Raw调用继续有各自边界，不提供全局容量或跨进程物理去重；业务外部副作用仍须fencing与幂等。此入口借用Registry、Source及客户端，不登记、运行心跳、订阅、消费通知或Dispatch，不自动装配混合节点、维护、ready重驱或聚合。消费者各自构造的执行器也不会自动加入本域，宿主必须按公开装配能力选择一致的执行入口。
 
 ## 普通Handler冻结绑定
 

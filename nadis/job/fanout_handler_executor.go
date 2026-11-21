@@ -72,6 +72,7 @@ type fanoutHandlerResponsibility struct {
 type fanoutHandlerExecutorState struct {
 	mu            sync.Mutex
 	catalog       *fanoutHandlerCatalogState
+	runtime       *runtimeHandlerExecutorState
 	stopped       bool
 	renewing      bool
 	active        int
@@ -201,7 +202,7 @@ func (e *FanoutHandlerExecutor) execute(ctx context.Context, request *FanoutStar
 	return result, err
 }
 
-// admit 业务作用：以当前私有Worker登记和完整容量原子预约物理分片，不能先取得Redis执行权再等待业务槽。
+// admit 业务作用：以当前私有Worker登记和局部及可选共同容量原子预约物理分片，不能先取得Redis执行权再等待业务槽。
 // 参数说明：
 // - ctx：已验证存活的业务上下文，仅保留其原父节点责任。
 // - request：精确原绑定的不可变领取请求。
@@ -242,6 +243,13 @@ func (s *fanoutHandlerExecutorState) admit(ctx context.Context, request *fanoutS
 	if s.active >= int(config.ExecutorCapacity) || s.workers[worker] >= int(config.HandlerCapacity) {
 		return nil, ErrFanoutHandlerCapacity
 	}
+	// 两角色共用总量时先取得共同permit，再发布局部key；拒绝不能留下已领取的持久责任。
+	if accepted, closed := s.runtime.reserveRuntimeWork(runtimeHandlerFanout); !accepted {
+		if closed {
+			return nil, ErrFanoutHandlerAdmission
+		}
+		return nil, ErrFanoutHandlerCapacity
+	}
 	s.runs[key] = fanoutHandlerResponsibility{
 		description: FanoutHandlerPendingDescription{
 			FanoutID:          n.FanoutID,
@@ -269,6 +277,7 @@ func (s *fanoutHandlerExecutorState) admit(ctx context.Context, request *fanoutS
 // 参数说明: 无。
 // 返回：无；不借用业务容量或Source，调用方必须在全部实际defer及日志退出后配对endControl。
 func (s *fanoutHandlerExecutorState) beginControl() {
+	s.runtime.beginRuntimeControl()
 	s.mu.Lock()
 	if s.controlActive == 0 {
 		s.idle = make(chan struct{})
@@ -287,12 +296,16 @@ func (s *fanoutHandlerExecutorState) endControl() {
 		close(s.idle)
 	}
 	s.mu.Unlock()
+	s.runtime.endRuntimeControl()
 }
 
-// catalogClosed 业务作用：合取原接收及领取共同保护，Raw Unknown诊断尚未结束也不能开放受管新业务。
+// catalogClosed 业务作用：合取原接收、领取及可选共同执行域保护，Raw Unknown诊断尚未结束也不能开放受管新业务。
 // 参数说明: 无。
-// 返回：原catalog已停止为真；Raw保护释放共同锁后才调用执行域hook，锁次序不跨日志或I/O。
+// 返回：原catalog或共同执行域已停止为真；Raw保护释放共同锁后才调用执行域hook，锁次序不跨日志或I/O。
 func (s *fanoutHandlerExecutorState) catalogClosed() bool {
+	if s.runtime != nil && s.runtime.admission.closed() {
+		return true
+	}
 	control := &s.catalog.accept
 	control.mu.Lock()
 	stopped := control.stopped
@@ -300,7 +313,7 @@ func (s *fanoutHandlerExecutorState) catalogClosed() bool {
 	return stopped
 }
 
-// StopAdmission 业务作用：永久停止本执行域新工作，既有回调和已授权控制保持真实收口责任。
+// StopAdmission 业务作用：永久停止本执行域新工作，装配共同域时同时关闭其两角色入口，已有回调及控制保留真实收口责任。
 // 参数说明: 无。
 // 返回：门禁先关闭再INFO，控制责任持续到输出真实结束；空句柄拒绝，不注销节点或取消在跑业务。
 func (e *FanoutHandlerExecutor) StopAdmission() error {
@@ -310,6 +323,8 @@ func (e *FanoutHandlerExecutor) StopAdmission() error {
 	s := e.state
 	s.beginControl()
 	defer s.endControl()
+	// 共同门禁先于本角色停止日志，避免另一个角色在输出期间继续取得新许可。
+	s.runtime.protectRuntimeHandler(false)
 	s.mu.Lock()
 	changed := !s.stopped
 	// 正常停机只撤销新准入，不能借日志或停止请求提前释放已有物理分片和容量。

@@ -53,6 +53,7 @@ type handlerRunKey struct {
 
 type handlerExecutorState struct {
 	admission *ordinaryAdmission
+	runtime   *runtimeHandlerExecutorState
 	mu        sync.Mutex
 	catalog   *handlerCatalogState
 	renewing  bool
@@ -127,6 +128,8 @@ func (e *HandlerExecutor) Execute(ctx context.Context, request *RunStartRequest)
 		return result, ErrHandlerExecutor
 	}
 	s := e.state
+	s.runtime.beginRuntimeControl()
+	defer s.runtime.endRuntimeControl()
 	call, err := s.admit(ctx, request)
 	if err != nil {
 		s.observeHandlerRejection(err)
@@ -139,7 +142,7 @@ func (e *HandlerExecutor) Execute(ctx context.Context, request *RunStartRequest)
 	return result, err
 }
 
-// admit 业务作用：在任何Redis调用或日志之前原子取得完整容量与Run责任，拒绝未确认节点和歧义绑定。
+// admit 业务作用：在任何Redis调用或日志之前原子取得局部及可选共同容量与Run责任，拒绝未确认节点和歧义绑定。
 // 参数说明：
 // - ctx：尚未取消的原业务上下文。
 // - request：待核对的原私有领取请求。
@@ -185,6 +188,13 @@ func (s *handlerExecutorState) admit(ctx context.Context, request *RunStartReque
 	if s.active >= int(config.ExecutorCapacity) || s.workers[index] >= int(config.HandlerCapacity) {
 		return nil, ErrHandlerCapacity
 	}
+	// 共同总量必须在局部责任发布之前取得；不足或关闭时不发送领取，也不留下半份容量。
+	if accepted, closed := s.runtime.reserveRuntimeWork(runtimeHandlerOrdinary); !accepted {
+		if closed {
+			return nil, ErrHandlerAdmission
+		}
+		return nil, ErrHandlerCapacity
+	}
 	if s.active == 0 {
 		s.idle = make(chan struct{})
 	}
@@ -200,7 +210,7 @@ func (s *handlerExecutorState) admit(ctx context.Context, request *RunStartReque
 	}, nil
 }
 
-// StopAdmission 业务作用：永久停止新的普通领取，已经受理的同步业务及持久调用继续保留真实退出责任。
+// StopAdmission 业务作用：永久停止新的普通领取，装配共同域时同时关闭其两角色入口，已有业务及持久调用保留真实退出责任。
 // 参数说明: 无。
 // 返回：本地入口关闭后nil；空句柄拒绝。不取消正在运行的Handler，不注销节点或关闭借用客户端。
 func (e *HandlerExecutor) StopAdmission() error {
@@ -208,6 +218,8 @@ func (e *HandlerExecutor) StopAdmission() error {
 		return ErrHandlerExecutor
 	}
 	s := e.state
+	s.runtime.beginRuntimeControl()
+	defer s.runtime.endRuntimeControl()
 	s.mu.Lock()
 	changed := !s.stopped
 	// 准入撤销必须先于输出，阻塞日志不能让后续领取越过停机边界。

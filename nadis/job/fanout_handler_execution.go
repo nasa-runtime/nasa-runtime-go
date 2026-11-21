@@ -182,6 +182,9 @@ func (c *fanoutHandlerCall) rpcContext(parent context.Context) (context.Context,
 			deadline = bound
 		}
 	}
+	if c.executor.runtime != nil {
+		parent = context.WithValue(parent, runtimeHandlerAdmissionKey{}, c.executor.runtime.admission)
+	}
 	return context.WithDeadline(context.WithValue(parent, fanoutHandlerWorkKey{}, c), deadline)
 }
 
@@ -369,6 +372,8 @@ func (c *fanoutHandlerCall) joinWatch() {
 // 返回：无；不强停Handler、不重发命令，未知或未收口账不会因取消而清除。
 func (c *fanoutHandlerCall) stopAuthority() {
 	c.failed.Store(true)
+	// 真正失权先关闭共同新入口，已有另一角色业务仍沿自己的原窗口收口。
+	c.executor.runtime.protectRuntimeHandler(false)
 	if c.owner != nil {
 		owner := c.owner.state
 		owner.mu.Lock()
@@ -390,6 +395,7 @@ func (c *fanoutHandlerCall) stopAuthority() {
 // 参数说明: 无。
 // 返回：无；只存有界身份及意图，不保留正文，不解除active，不重放或清除原Raw未决。
 func (c *fanoutHandlerCall) protectUnsettled() {
+	c.executor.runtime.protectRuntimeHandler(true)
 	c.unsettled.Store(true)
 	attempt, token := int32(0), int64(0)
 	completion := ""
@@ -431,6 +437,7 @@ func (c *fanoutHandlerCall) protectUnsettled() {
 func protectFanoutHandlerUnsettled(ctx context.Context, sentUnknown bool) {
 	call, _ := ctx.Value(fanoutHandlerWorkKey{}).(*fanoutHandlerCall)
 	if call != nil {
+		call.executor.runtime.protectRuntimeHandler(sentUnknown || call.claimed)
 		call.executor.mu.Lock()
 		call.executor.stopped = true
 		call.executor.mu.Unlock()
@@ -511,6 +518,7 @@ func (c *fanoutHandlerCall) end() {
 		// 正常返回错误与异常展开都不能假称已收口；先保存物理账再等待或记录诊断。
 		c.protectUnsettled()
 	} else if !c.returned {
+		c.executor.runtime.protectRuntimeHandler(false)
 		c.executor.mu.Lock()
 		c.executor.stopped = true
 		c.executor.mu.Unlock()
@@ -545,5 +553,6 @@ func (c *fanoutHandlerCall) releaseWork() {
 	}
 	s.workers[c.worker]--
 	s.active--
+	s.runtime.releaseRuntimeWork(runtimeHandlerFanout)
 	s.mu.Unlock()
 }

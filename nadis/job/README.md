@@ -2940,4 +2940,20 @@ Process的ctx须存活，可没有deadline；每次内部RPC另受30秒、原调
 
 构造、Description及Bucket不读取时钟、借Source、访问Redis、登记或启动后台。Source忙或相关消费者已停止时仍可准备历史计划，不重新开放准入。复制wrapper共享不可变状态，修改输入wrapper、描述或频道数组不改变原计划；默认JSON、格式化和slog保持不透明，公开描述不能恢复私有来源关系。
 
-计划提供订阅输入，不交付ACK、generation或fanoutReady。宿主建立实际会话时仍须遵守连接与队列预算、按冻结模式逐一确认全部频道后才开放接收，并在断线、协议异常或队列失去完整性时废弃旧代次。命令已经写出、Ping成功或客户端自动重连均不能替代完整订阅确认；持久receipt和ready索引继续承担通知丢失后的重驱责任。
+计划提供订阅输入，不交付ACK、generation或fanoutReady。宿主可通过[实际订阅会话](#fanout实际订阅会话)完成有界连接与逐频道确认，再组合节点登记和通知处理。命令已经写出、Ping成功或客户端自动重连均不能替代完整订阅确认；持久receipt和ready索引继续承担通知丢失后的重驱责任。
+
+## Fanout实际订阅会话
+
+`plan.NewSubscription()`纯构造一次性`FanoutSubscription`。实际连接上限为`MaxFanoutSubscriptionBuckets`（64桶），每桶一条连接订阅同slot的notify与receipt，接收队列为max(64,4*桶数)，最多256项。更大布局可继续使用纯计划寻址，但实际会话入口拒绝。每个原RuntimeProfile同一时间只允许一个实际会话；它无需本地Fanout Handler，也不代替节点能力登记。
+
+`subscription.Open(ctx)`使用存活且剩余不超过30秒的初始化期限，全部频道逐一收到正确模式、精确频道、唯一且计数递增的ACK后才Ready。初始化消息丢弃；成功后的连接生命周期独立于初始化ctx。Open期间占用原Source调用额度直到真实初始化返回，健康订阅不长期占用普通Source槽位。Generation在原profile内单调递增，耗尽拒绝，不能由公开材料恢复。
+
+会话拥有专用客户端和连接，复制原来源的地址、Dialer/TLS、常规凭证提供器、数据库和OnConnect；Cluster通过原MasterForKey选取桶slot的主节点。宿主须保持借用客户端选项稳定，初始化回调须保留普通连接语义，不能自行改变订阅模式或频道。专用连接固定RESP2、关闭维护handoff、禁重试，每桶只允许一次物理拨号。SDK内部重连尝试在新网络调用前失效并拒绝，不沿用旧ACK；不静默降级SSUBSCRIBE或SUBSCRIBE。StreamingCredentialsProvider的动态重认证未纳入此连接合同，实际打开拒绝。会话不修改或关闭借用业务客户端。
+
+线协议在交付SDK前验证完整RESP2帧，最大64KiB、128个值、八层嵌套及1024字节头行，长度超限在申请远端声明大小的内存前拒绝。订阅阶段只接受准确频道与模式的ACK、消息和健康回执；消息正文最多`MaxFanoutSignalBytes`（128字节）且须为UTF-8。通知不携带任务正文，业务仍应从持久合同核对实际记录。固定payload PING只监督已确认的同一连接，不替代初始ACK；健康窗口最多三秒且不超过原ReadTimeout，以发送前单调时刻扣除往返耗时，迟到PONG不能恢复旧窗口。
+
+`Next(ctx)`使用同样最长30秒的等待期限，只交付当前Ready会话中的不透明`FanoutSignal`。`signal.Description()`显式返回Generation、Bucket、Receipt及Payload的独立快照；Receipt区分本次启动回执和节点通知。`signal.Current()`是原会话当前代次的瞬时观察，不证明任务状态、节点登记或租约，也不单独授予业务写权。默认JSON、格式化和slog不展开连接或信号内容。
+
+任一断线、无及时健康回执、异常帧、意外订阅变化或队列溢出会先永久关闭本代Ready，再安排清理；旧队列和已取信号不能恢复为当前输入。业务应停止以该代次接收新提示，并依靠持久索引重驱遗漏，不能认为内存通知提供可靠投递。会话不自动登记/HB、执行Handler、扫描ready或receipt、恢复消息和重连。
+
+`Close(ctx)`先失效，`Wait(ctx)`等待实际初始化、读取、健康监督和物理关闭责任结束。Status中的Active在这些责任结束前保持true，历史ConfirmedChannels不表示当前Ready。等待超时不释放profile独占；物理Close不确定时保留精确原连接，后续再次Close可重试，SDK已关闭自身对象不算物理关闭证据。只有旧会话真实退出后，宿主才能从计划新建并Open更高代次；原会话不能重复Open。上述控制与等待均使用最长30秒的调用预算，过期或无界输入拒绝。

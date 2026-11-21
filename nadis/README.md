@@ -10,6 +10,7 @@
 `catalog.NewHandlerExecutor()`提供[受管Fanout Handler](job/README.md#受管fanout-handler)：领取前取得总容量、Worker容量和FID/seq唯一责任，沿初始节点与租约窗口同步监督业务、真实退出及一次完成；已领取未收口保留独立待核对记录。
 `catalog.NewRenewingHandlerExecutor()`提供[受管Fanout自动续租](job/README.md#受管fanout自动续租)，沿实际确认的节点及attempt窗口维持原业务责任，所有已发续租和日志真实退出后才提交完成。
 `profile.NewRuntimeHandlerCatalog(bindings)`提供[普通与Fanout运行时绑定](job/README.md#普通与fanout运行时绑定)，两角色复用同一全量Registry，保留独立的任务/Worker路由、部分登记事实与注销责任；不自动启动节点或合并执行容量。
+`consumer.NewSignalLoop(supervisor, workers)`提供[受管Fanout信号循环](job/README.md#fanout受管信号循环)，固定处理worker跟随监督器已确认的当前订阅，临时失效暂停新读取，真实I/O、业务、defer和诊断结束后才交还消费责任。
 
 ## 连接与配置
 

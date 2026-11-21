@@ -74,6 +74,7 @@ type fanoutNotificationConsumerState struct {
 	resolving      int
 	controlActive  int
 	stopped        bool
+	signalLoop     *fanoutSignalLoopState
 	runs           map[fanoutHandlerRunKey]*fanoutNotificationCall
 	pending        map[fanoutHandlerRunKey]FanoutNotificationPendingDescription
 	idle           chan struct{}

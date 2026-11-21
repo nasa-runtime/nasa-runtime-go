@@ -217,7 +217,7 @@ func (s *fanoutHandlerExecutorState) admit(ctx context.Context, request *fanoutS
 	_, retired := registry.retiredCapabilities[declaration]
 	valid := registry.checkLivenessLocked(now) == nil && !registry.authorityStarted.IsZero() &&
 		!registry.active && !registry.registrationUncertain && registry.pendingHeartbeat == nil &&
-		registry.confirmedState == "ACTIVE" && registered && fanout && !retired
+		registry.confirmedState == "ACTIVE" && registered && fanout && !retired && registry.fanoutHeartbeatAdmissionLocked()
 	remaining := registry.remainingLocked(now)
 	registry.mu.Unlock()
 	// 远端存在相同节点不能替代本catalog完整确认，证据不足时不取得业务或持久责任。

@@ -2940,7 +2940,21 @@ Resolving与通知Active合计不得超过通知总容量，尚未定位Worker�
 
 ctx沿用Process的存活取消及可选总期限，每次寻址另受30秒及本次捕获节点截止约束，后来心跳不延长旧输入窗口。发布通知容量与FanoutID/seq物理责任时，会话失效与准入使用同一状态锁串行化，并复验全部旧健康窗口。完整Worker提示在返回后失效，也不能开始新通知。已经受理后的任务继续按原Registry与任务租约处理；后来传输关闭不会被解释为已经授权的接收Unknown，也不会撤销仍有效的业务写权。
 
-等待结果仍要求宿主按服务器可见性或持久ready重交付。当前信号可继续交付ProcessSignal；订阅已经失效时，应完成更高代次的实际通道确认，或通过显式`Process(ctx, notification)`接入经过持久复验的恢复定位。本入口不自动重连、扫描、登记/HB、处理receipt或装配完整Fanout节点。宿主先停止上游及新准入，再等待真实控制和已有业务排干。
+等待结果仍要求宿主按服务器可见性或持久ready重交付。当前信号可继续交付ProcessSignal；订阅已经失效时，恢复定位仍须持久复验及节点准入。未绑定订阅心跳的显式处理域可通过`Process(ctx, notification)`接入恢复定位；绑定订阅心跳的节点在原代次失效后保持排干，显式定位也不能绕过该门禁。本入口不自动重连、扫描、登记/HB、处理receipt或装配完整Fanout节点。宿主先停止上游及新准入，再等待真实控制和已有业务排干。
+
+## Fanout订阅绑定心跳
+
+`registry.NewFanoutHeartbeatLoop(subscription)`为原Registry准备一个`HeartbeatLoop`，必须使用同一私有RuntimeProfile和完整ExecutorIdentity的真实订阅，且Registry至少包含一个Fanout能力。构造无I/O，可在Open之前进行；普通`NewHeartbeatLoop()`继续拒绝Fanout声明。普通与Fanout声明可以共享同一个完整Registry和心跳修订，不能以同一身份并行维护两个独立Registry。
+
+启动顺序为：先`subscription.Open(ctx)`收齐全部固定桶的准确频道ACK，再将该Registry全部声明显式Register为ACTIVE，最后显式调用`loop.Run(ctx)`。Run复验原代次全部健康窗口、完整登记和最后保守节点窗口；没有ACK、部分登记、未知结果、过期或另一个活动owner均拒绝。构造和订阅Ready不代替节点登记，更不授予任务租约。Run使用宿主提供的生命期，每次实际调用仍受30秒及原节点剩余预算约束。
+
+订阅失效先使原代次不能接纳新工作。循环独立于网络和诊断等待，将意图永久降为DRAINING，并在同一连续修订序列发送后续心跳；新通知、显式通知、直接受管Handler及新的ACTIVE心跳请求均检查绑定资格。失效之前已冻结的逻辑心跳保持原载荷和完整回执，随后必须发布DRAINING，不把迟到的已知结果伪装为Unknown。正在运行的业务仍由节点存活窗口、原attempt/token和实际任务续租监督，DRAINING允许其真实排干和一次完成。
+
+`Report(state, inflight)`保留原显式在途观测，DRAINING不能恢复ACTIVE。`Snapshot()`除真实Calling、Active、Attempts和Acknowledged外，提供`SubscriptionBound`、`SubscriptionGeneration`及永久`SubscriptionLost`；历史ACK数和新订阅Ready都不能恢复旧owner。断线只产生有限类别的WARN，日志不展开身份、频道或底层错误材料；输出阻塞不延迟本地门禁或旧窗口撤权。
+
+循环保留同Registry唯一owner、原Unknown请求及真实Source、I/O和日志退出责任。`StopAdmission()`停止本owner的节点心跳，不能代替优雅排干；宿主应先停止上游和新通知，报告DRAINING并保持循环到已有业务真实退出，再停止心跳、显式注销并关闭借用订阅。`Wait(ctx)`超时不移交owner，成功也不证明订阅已关闭或远端已注销；未知事实沿原独立账继续待核对。
+
+本入口只绑定一个真实订阅生命期，不自动Open、Close、Register、Unregister、重连或恢复ACTIVE。即使替换订阅已经取得更高代次完整ACK，旧循环仍保持DRAINING。订阅恢复后的心跳交接、持久ready重驱、receipt/watch及完整Fanout节点协调仍由宿主负责。
 
 ## Fanout固定桶订阅计划
 

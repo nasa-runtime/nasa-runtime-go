@@ -182,3 +182,5 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 `profile.NewFanoutSubscriptionPlan(identity)`提供[固定桶订阅计划](job/README.md#fanout固定桶订阅计划)，按同一完整配置冻结通知模式、稳定节点与本次启动回执身份；Bucket惰性派生原同slot频道，构造无需本地Fanout Handler或网络操作。
 `plan.NewSubscription()`提供[实际订阅会话](job/README.md#fanout实际订阅会话)：最多64桶，每桶专用连接，全部精确ACK才交付当前代次信号，失败不自动重连；Close、Wait及Status区分就绪失效与真实资源退出，不关闭借用客户端。
 `consumer.ProcessSignal(ctx, signal)`将[当前真实通知](job/README.md#fanout真实信号处理)接入同一私有通知消费者：有界只读选择精确Worker后才进入原处理流程，回执、外来profile及过期代次拒绝。Resolving与Active合计受通知总容量限制，Source在交接子流程前归还。
+
+`registry.NewFanoutHeartbeatLoop(subscription)`提供[Fanout订阅绑定心跳](job/README.md#fanout订阅绑定心跳)。原私有订阅全部ACK、同节点完整登记和旧窗口仍活才可Run；断线后新通知及受管Handler准入立即受门禁限制，后续心跳只发布DRAINING并维持已有业务排干。循环复用原Registry唯一owner和真实调用等待，不接管借用订阅或自动恢复ACTIVE。

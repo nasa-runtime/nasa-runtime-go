@@ -36,6 +36,9 @@ type HeartbeatLoopStatus struct {
 	Attempts                 uint64
 	Acknowledged             uint64
 	LastAcknowledgedRevision int64
+	SubscriptionBound        bool
+	SubscriptionGeneration   uint64
+	SubscriptionLost         bool
 }
 
 type heartbeatLoopState struct {
@@ -55,6 +58,10 @@ type heartbeatLoopState struct {
 	idle         chan struct{}
 	stop         chan struct{}
 	wake         chan struct{}
+	subscription *fanoutSubscriptionState
+	generation   uint64
+	lost         bool
+	lossReported bool
 	events       [7]nalog.EventGate
 }
 
@@ -68,6 +75,7 @@ type heartbeatLoopCall struct {
 	err      error
 	entered  bool
 	abnormal bool
+	lost     bool
 }
 
 // NewHeartbeatLoop 业务作用：为原普通注册表建立单生命期心跳owner，保留同一节点登记、连续修订和真实退出责任。
@@ -82,16 +90,7 @@ func (r *ExecutorRegistry) NewHeartbeatLoop() (*HeartbeatLoop, error) {
 			return nil, ErrHeartbeatLoop
 		}
 	}
-	idle := make(chan struct{})
-	close(idle)
-	return &HeartbeatLoop{state: &heartbeatLoopState{
-		registry: r.state,
-		id:       heartbeatLoopSequence.Add(1),
-		intent:   ExecutorActive,
-		idle:     idle,
-		stop:     make(chan struct{}),
-		wake:     make(chan struct{}, 1),
-	}}, nil
+	return newHeartbeatLoop(r.state, nil), nil
 }
 
 // Report 业务作用：保存后续逻辑心跳的显式状态和在途观测，当前已冻结请求不因新的意图被替换。
@@ -133,7 +132,7 @@ func (l *HeartbeatLoop) Report(state ExecutorState, inflight int32) error {
 	return nil
 }
 
-// Run 业务作用：显式维护普通节点周期心跳，并独立于真实RPC及日志按最后保守单调窗口监督撤权。
+// Run 业务作用：显式维护原节点周期心跳，并独立于真实RPC及日志按最后保守单调窗口监督撤权。
 // 参数说明：
 // - ctx：循环生命期的协作取消，可无deadline；每次心跳另受30秒及当前节点剩余窗口约束。
 // 返回：显式停止且真实排干时成功，取消或故障返回固定错误；未知事实同时保留ErrHeartbeatLoopUnsettled。不自动Register、重发Unknown、注销或关闭借用客户端，同Registry最多一个真实owner且本句柄不能重启。
@@ -177,9 +176,12 @@ func (l *HeartbeatLoop) Run(ctx context.Context) (err error) {
 
 // reserveHeartbeatLoop 业务作用：原注册表与loop在同一锁序内取得唯一控制责任，失败竞争者不能撤销健康owner。
 // 参数说明: 无。
-// 返回：仅完整ACTIVE登记、全部未退役普通声明已确认且旧窗口仍有效时受理；未决、撤权、活动命令或其它loop均拒绝而不改写其权威。
+// 返回：仅完整ACTIVE登记、全部未退役声明已确认且旧窗口仍有效时受理；Fanout还须原订阅当前代次完整就绪。未决、撤权、活动命令或其它loop均拒绝而不改写其权威。
 func (s *heartbeatLoopState) reserveHeartbeatLoop() error {
 	r := s.registry
+	if s.subscription != nil && !s.subscription.ready() {
+		return ErrFanoutSubscriptionUnavailable
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s.mu.Lock()
@@ -214,6 +216,16 @@ func (s *heartbeatLoopState) reserveHeartbeatLoop() error {
 	}
 	if confirmed == 0 {
 		return ErrHeartbeatLoopUnconfirmed
+	}
+	if s.subscription != nil {
+		s.subscription.mu.Lock()
+		defer s.subscription.mu.Unlock()
+		generation := s.subscription.status.Generation
+		// 全部ACK与同代次健康窗口必须仍成立；失效与owner发布共用会话锁，迟到启动不得取得ACTIVE权威。
+		if !s.subscription.currentGenerationLocked(generation) {
+			return ErrFanoutSubscriptionUnavailable
+		}
+		s.generation = generation
 	}
 	// 先保留原Registry的唯一占用再启动真实周期，竞争者不能同时为一个节点推进两条心跳序列。
 	r.heartbeatLoop = s
@@ -326,5 +338,8 @@ func (l *HeartbeatLoop) Snapshot() (HeartbeatLoopStatus, error) {
 		Attempts:                 s.attempts,
 		Acknowledged:             s.acknowledged,
 		LastAcknowledgedRevision: s.lastRevision,
+		SubscriptionBound:        s.subscription != nil,
+		SubscriptionGeneration:   s.generation,
+		SubscriptionLost:         s.lost,
 	}, nil
 }

@@ -49,6 +49,9 @@ func (s *heartbeatLoopState) runHeartbeatLoop(ctx context.Context) (err error) {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
+		if s.syncFanoutHeartbeat() && call == nil {
+			next = time.Now()
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -87,6 +90,12 @@ func (s *heartbeatLoopState) runHeartbeatLoop(ctx context.Context) (err error) {
 		if call != nil {
 			done = call.done
 		}
+		var subscriptionLost <-chan struct{}
+		s.mu.Lock()
+		if s.subscription != nil && !s.lost {
+			subscriptionLost = s.subscription.bad
+		}
+		s.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -98,6 +107,8 @@ func (s *heartbeatLoopState) runHeartbeatLoop(ctx context.Context) (err error) {
 			if call == nil {
 				next = time.Now()
 			}
+		case <-subscriptionLost:
+			// 断线先关闭本地新工作资格，已受理心跳仍真实join，随后由同一修订序列发布DRAINING。
 		case <-done:
 			finished := call
 			call = nil
@@ -180,9 +191,19 @@ func (s *heartbeatLoopState) executeHeartbeatCall(ctx context.Context, call *hea
 		s.recoverHeartbeatLoopStart()
 		jobLogger.Info("RedisJob heartbeat loop started", "source_id", s.registry.profile.layout.source.id, "layout_id", s.registry.profile.layout.id, "loop_id", s.id, "operation", "heartbeat_loop")
 	}
+	s.freezeFanoutHeartbeat(call)
+	if call.lost {
+		jobLogger.Warn("RedisJob fanout heartbeat subscription lost", "source_id", s.registry.profile.layout.source.id, "layout_id", s.registry.profile.layout.id, "loop_id", s.id, "operation", "heartbeat_loop", "reason", "subscription_unavailable")
+	}
 	r := &ExecutorRegistry{state: s.registry}
 	// 每周期只从最后完整确认创建原请求，pending拒绝不能由新报告或新请求标识绕过。
 	request, err := r.NewHeartbeat(call.intent, call.inflight)
+	if err == ErrFanoutSubscriptionUnavailable && s.subscription != nil {
+		// 请求尚未形成时订阅可以并发失效，此时只改用DRAINING，不把未发送的意图记为Unknown或撤销已有任务。
+		s.syncFanoutHeartbeat()
+		call.intent = ExecutorDraining
+		request, err = r.NewHeartbeat(call.intent, call.inflight)
+	}
 	if err != nil {
 		call.err = err
 		completed = true

@@ -5,6 +5,26 @@ import (
 	"time"
 )
 
+// currentGenerationLocked 业务作用：在会话锁内核对完整ACK及全部旧健康窗口，使资格发布与代次失效互斥。
+// 参数说明：
+// - generation：实际受理时捕获的原非零代次，不接受公开描述重建的资格。
+// 返回：当前同代次仍完整就绪时true；调用方必须持mu，不访问网络或日志，也不恢复过期窗口。
+func (s *fanoutSubscriptionState) currentGenerationLocked(generation uint64) bool {
+	if generation == 0 || s.invalid || !s.status.Ready || s.status.Generation != generation {
+		return false
+	}
+	now := time.Now()
+	for _, lane := range s.lanes {
+		lane.mu.Lock()
+		valid := now.Before(lane.validUntil)
+		lane.mu.Unlock()
+		if !valid {
+			return false
+		}
+	}
+	return true
+}
+
 // ready 业务作用：在交付资格前同步复验全部单调健康窗口，避免监督调度延迟留下过期Ready。
 // 参数说明: 无。
 // 返回：所有初始确认仍就绪且各桶旧窗口未经过时true；任一过期永久失效，不因后续PONG恢复。

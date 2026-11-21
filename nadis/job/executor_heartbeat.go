@@ -47,7 +47,7 @@ type executorHeartbeatState struct {
 // 参数说明：
 // - state：本逻辑请求明确发布的ACTIVE或DRAINING，不从其它可变字段推断。
 // - inflight：0至int32上限的在途Handler观测值，不据此证明Handler存在或扩大执行容量。
-// 返回：带独立随机标识和已确认修订的不可变请求，无Redis命令；撤权、活动操作、未确认登记或已有未决请求时拒绝。请求只提供续租计算证据，不授予本地执行资格。
+// 返回：带独立随机标识和已确认修订的不可变请求，无Redis命令；撤权、活动操作、未确认登记或已有未决请求时拒绝。绑定订阅已失效或已排干时不能生成新的ACTIVE请求。请求只提供续租计算证据，不授予本地执行资格。
 func (r *ExecutorRegistry) NewHeartbeat(state ExecutorState, inflight int32) (*ExecutorHeartbeat, error) {
 	if r == nil || r.state == nil {
 		return nil, ErrExecutorRegistry
@@ -77,6 +77,10 @@ func (r *ExecutorRegistry) NewHeartbeat(state ExecutorState, inflight int32) (*E
 	}
 	if s.pendingHeartbeat != nil {
 		return nil, ErrExecutorHeartbeatPending
+	}
+	// 绑定订阅失效或已请求排干时，外部报告也不能生成新的ACTIVE意图；已冻结请求的持久事实仍独立保留。
+	if state == ExecutorActive && !s.fanoutHeartbeatAdmissionLocked() {
+		return nil, ErrFanoutSubscriptionUnavailable
 	}
 	// 不能用可能已经写入但尚无完整回执的登记初始化新的权威，必须先明确重新登记或注销。
 	if s.registrationUncertain || s.heartbeatBinding == nil || s.confirmedRevision <= 0 {

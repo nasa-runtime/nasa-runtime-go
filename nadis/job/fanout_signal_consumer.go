@@ -154,7 +154,7 @@ func (s *fanoutNotificationConsumerState) reserveSignalResolution(signal *fanout
 	registry.mu.Lock()
 	now := time.Now()
 	valid := registry.checkLivenessLocked(now) == nil && !registry.authorityStarted.IsZero() && !registry.active &&
-		!registry.registrationUncertain && registry.pendingHeartbeat == nil && registry.confirmedState == "ACTIVE" && len(registry.confirmedFanout) > 0
+		!registry.registrationUncertain && registry.pendingHeartbeat == nil && registry.confirmedState == "ACTIVE" && len(registry.confirmedFanout) > 0 && registry.fanoutHeartbeatAdmissionLocked()
 	remaining := registry.remainingLocked(now)
 	registry.mu.Unlock()
 	if !valid || remaining <= 0 {
@@ -195,20 +195,7 @@ func (s *fanoutNotificationConsumerState) releaseSignalResolution() {
 // 参数说明: 无。
 // 返回：仍属于原完整Ready代次时true；调用方必须持session.mu，不访问网络、日志或业务回调。
 func (p *fanoutSignalAdmission) currentLocked() bool {
-	s := p.session
-	if !s.status.Ready || s.status.Generation != p.signal.Generation {
-		return false
-	}
-	now := time.Now()
-	for _, lane := range s.lanes {
-		lane.mu.Lock()
-		valid := now.Before(lane.validUntil)
-		lane.mu.Unlock()
-		if !valid {
-			return false
-		}
-	}
-	return true
+	return p.session.currentGenerationLocked(p.signal.Generation)
 }
 
 // minSignalDeadline 业务作用：将只读寻址限制在一次30秒和已捕获节点窗口以内。

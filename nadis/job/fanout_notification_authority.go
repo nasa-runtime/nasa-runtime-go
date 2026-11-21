@@ -62,7 +62,7 @@ func (s *fanoutNotificationConsumerState) notificationNodeDeadline(worker int) (
 	_, retired := registry.retiredCapabilities[declaration]
 	valid := registry.checkLivenessLocked(now) == nil && !registry.authorityStarted.IsZero() &&
 		!registry.active && !registry.registrationUncertain && registry.pendingHeartbeat == nil &&
-		registry.confirmedState == "ACTIVE" && registered && fanout && !retired
+		registry.confirmedState == "ACTIVE" && registered && fanout && !retired && registry.fanoutHeartbeatAdmissionLocked()
 	remaining := registry.remainingLocked(now)
 	registry.mu.Unlock()
 	// 远端相同目标不代表本地处理域已经确认可接收，证据不足不能承诺新工作。

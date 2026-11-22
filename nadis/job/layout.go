@@ -81,6 +81,8 @@ type layoutState struct {
 	fanoutRootReadBusy      nalog.EventGate
 	fanoutShardRead         [6]nalog.EventGate
 	fanoutShardReadBusy     nalog.EventGate
+	fanoutDueScan           [4]nalog.EventGate
+	fanoutDueScanBusy       nalog.EventGate
 }
 
 // NewLayout 业务作用：从已登记来源派生不可变共同布局，固定连接、registry marker与七字段指纹，避免调用时改绑source。

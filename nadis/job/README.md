@@ -1385,6 +1385,16 @@ CLEANED保留原身份与目标合同的固定控制投影、原到期和完整�
 桶动作发出后EOF、异常或无法解释的回包整体为`ErrFanoutBeginUnknown`，Node先进入保护并保留未决责任，Source持有至真实I/O、解析、defer及日志退出。当前证明失败不发送桶动作。已知迟到完整回包保留真实结局；后续完整采用不清除旧Unknown。没有自动补写、自动重发、暂存恢复循环或完整崩溃恢复能力。所有同来源写入者仍须遵守增强合同，现有Rust/Java协调器同source并行仍不支持。
 
 
+## Fanout桶到期索引
+
+`layout.ScanFanoutDue(ctx, bucket, limit)`在同一次Redis TIME观察下读取原桶的receipt、ready、lease和GC四类到期索引。bucket须属于冻结布局，limit为1至MaxFanoutDueScanItems（4096），分别约束每组；ctx须存活且剩余期限最多30秒。入口先只读复验已有布局marker，缺席或不符分别返回ErrLayoutUnconfirmed、ErrLayoutMismatch，不补建marker；两次读取不构成跨槽事务。
+
+`FanoutDueSnapshot.Description()`返回Qualifier、Namespace、Bucket、RedisNow、RootCount及四组独立切片。RootCount是roots/watch索引的总成员数，既不是到期根列表，也不保证每个根仍在运行。Receipts、Ready、Leases使用`FanoutDueIndex`，每项包含FanoutID、完整非负int64 Seq与DueAt；原成员为`fanoutID:seq`。GC使用`FanoutDueRootIndex`，每项只有FanoutID和DueAt，原成员是纯根身份。候选定位不证明当前根或分片存在。
+
+每组HasNext区分空索引与合法零分数，NextDueAt是该组当前最小score，可能仍已到期；Entries只包含不晚于RedisNow的有界候选，按score与同分成员的Redis字典序排序。重复调用可返回同一未推进候选，没有消费游标。身份必须规范且属于原桶，期限必须是0至MaxPersistentInteger的精确整数。数量超限、结构残缺、错桶、重复、污染或最小score矛盾时整体返回ErrFanoutDueScanRecord，不交部分快照；缺席索引是正常空组。
+
+读取不改变索引、TTL、消息或持久状态，不取得领导权、租约、清理权或执行权，也不自动调用Handler。后续推进必须重新读取并核对当前根、分片及相应动作权威。默认格式化、JSON和结构日志不展开候选。I/O或异常返回ErrFanoutDueScanRead，取消返回ErrLayoutContext；Source额度保留至真实读取、完整解释、defer和最终日志全部退出。只读失败不产生写入Unknown或关闭其它业务准入，故障与恢复使用固定有限日志，不披露索引坐标或原始错误。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

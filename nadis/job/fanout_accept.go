@@ -84,8 +84,8 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 		return nil, ErrFanoutAcceptRequestBinding
 	}
 	r := request.state
-	// 本入口只承担初投接收；重分配或容量协调已有独立持久责任，不能仅凭相同目标重新纳入初投。
-	if r.description.Notification.AssignmentEpoch != 0 || r.description.AssignmentCount != 1 || r.description.ReceiptRetryCount != 0 || r.description.ReadyWakeupCount != 0 {
+	// 同一初始分配可保留真实回执重发历史；重分配和容量唤醒仍由独立责任处理，最终桶须复验当前计数与截止。
+	if r.description.Notification.AssignmentEpoch != 0 || r.description.AssignmentCount != 1 || r.description.ReceiptRetryCount < 0 || r.description.ReadyWakeupCount != 0 {
 		return nil, ErrFanoutAcceptRequestBinding
 	}
 	s := c.state.profile

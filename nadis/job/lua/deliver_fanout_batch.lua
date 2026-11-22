@@ -316,6 +316,7 @@ end
 local memberFields = {'shardIndex', 'fanoutId', 'rootRunId', 'workerName', 'contractRevision',
     'schemaId', 'wireCodec', 'shardTotal', 'seq', 'executionKey', 'targetNodeIdentity',
     'targetStartupId', 'targetHeartbeatRevision', 'originExecutorId', 'parameterPayload'}
+local receiptLimit = number(root, 'fanoutReceiptMaxRetries')
 for seq = 0, total - 1 do
     local key, inbox = KEYS[first + seq * 3], KEYS[first + seq * 3 + 1]
     local values = p.Members[seq + 1]
@@ -336,8 +337,7 @@ for seq = 0, total - 1 do
         shardPlanDigest = p.Root.shardPlanDigest,
         shardBatchDigest = p.AddMarkers[math.floor(seq / p.AddBatchSize) + 1],
         assignmentEpoch = '0',
-        assignmentCount = '1',
-        receiptRetryCount = '0'
+        assignmentCount = '1'
     }
     for name, value in pairs(expected) do
         if field(key, name, string.len(value)) ~= value then
@@ -345,6 +345,13 @@ for seq = 0, total - 1 do
         end
     end
     local published = previousMessages[seq + 1]
+    local receiptCount = number(key, 'receiptRetryCount')
+    -- 已投递片保留真实接收重发历史，未投递片仍没有该历史；普通策略不能借投递采用绕过原根的重发上限。
+    if failure or receiptCount > 2147483647 or receiptLimit > 2147483647
+            or (p.Root.failurePolicy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptLimit)
+            or (not published and receiptCount ~= 0) then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
     local score = redis.call('ZSCORE', receipts, ARGV[2] .. ':' .. tostring(seq))
     local readyScore = redis.call('ZSCORE', ready, ARGV[2] .. ':' .. tostring(seq))
     local leaseScore = redis.call('ZSCORE', leases, ARGV[2] .. ':' .. tostring(seq))
@@ -359,12 +366,17 @@ for seq = 0, total - 1 do
     end
     local executed = false
     if published then
+        local currentReceiptDeadline = number(key, 'receiptDeadlineAt')
+        local initialReceiptDeadline = tonumber(published[2])
+        -- 初投账固定消息和最初截止，当前截止只可随同一分配的合法重发前进；后继执行也不重写该历史。
         if not streamId(published[1]) or field(key, 'inboxMessageId', 41) ~= published[1]
-                or field(key, 'receiptDeadlineAt', 16) ~= published[2] then
+                or failure or currentReceiptDeadline <= 0
+                or (receiptCount == 0 and currentReceiptDeadline ~= initialReceiptDeadline)
+                or (receiptCount > 0 and currentReceiptDeadline <= initialReceiptDeadline) then
             return {failure or 'STORAGE_MISMATCH'}
         end
         if state == 'AWAITING_RECEIPT' then
-            if tonumber(score) ~= tonumber(published[2]) or readyScore or leaseScore or fences[seq] or wakeups ~= 0
+            if tonumber(score) ~= currentReceiptDeadline or readyScore or leaseScore or fences[seq] or wakeups ~= 0
                     or field(key, 'attempt', 1) ~= '0' or redis.call('HLEN', key) ~= 28 then
                 return {failure or 'STORAGE_MISMATCH'}
             end

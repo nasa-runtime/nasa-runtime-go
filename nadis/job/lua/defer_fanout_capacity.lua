@@ -313,9 +313,12 @@ local capacity = capacityText and integer(capacityText, false) or nil
 local received = integer(field(shard, 'receivedAt', 16), false)
 local visible = integer(field(shard, 'startVisibleAt', 16), false)
 local wakeups = integer(field(shard, 'readyWakeupCount', 16), true)
+local receiptCount = integer(field(shard, 'receiptRetryCount', 16), true)
+local currentReceiptDeadline = integer(field(shard, 'receiptDeadlineAt', 16), false)
 local origin = field(shard, 'originExecutorId', 386)
 local member = ARGV[1] .. ':' .. ARGV[2]
 local fence = field(root, 'fence:' .. ARGV[2], 16)
+-- 容量等待只能延后启动，原消息的回执重发历史必须完整保留且仍受根冻结策略约束。
 if not present(shard, fields) or redis.call('HLEN', shard) ~= #fields + (attempt > 0 and 6 or 0) + (capacityText and 1 or 0)
         or not received or received < delivered or received > now or not visible or visible < received
         or not wakeups or wakeups > 2147483647 or (not capacityText and attempt == 0 and wakeups ~= 0)
@@ -323,11 +326,13 @@ if not present(shard, fields) or redis.call('HLEN', shard) ~= #fields + (attempt
         or field(shard, 'receivedByExecutorId', #ARGV[3] + #ARGV[20] + 1) ~= ARGV[3] .. ':' .. ARGV[20]
         or not integer(field(shard, 'targetHeartbeatRevision', 16), false)
         or not origin or not string.match(origin, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$')
-        or field(shard, 'receiptRetryCount', 16) ~= '0'
+        or not receiptCount or receiptCount > 2147483647 or not currentReceiptDeadline
+        or (policy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptRetries)
         or field(shard, 'shardPlanDigest', 64) ~= planDigest
         or field(shard, 'shardBatchDigest', 64) ~= field(root, 'shardBatch:' .. tostring(batchIndex), 64)
         or field(shard, 'inboxMessageId', 41) ~= ledger[5][seq - begin + 1]
-        or field(shard, 'receiptDeadlineAt', 16) ~= ledger[3]
+        or (receiptCount == 0 and currentReceiptDeadline ~= deadline)
+        or (receiptCount > 0 and currentReceiptDeadline <= deadline)
         or tonumber(redis.call('ZSCORE', ready, member)) ~= visible
         or redis.call('ZSCORE', leases, member) or redis.call('ZSCORE', receipts, member)
         or redis.call('HSTRLEN', shard, 'parameterPayload') > math.floor((maxPayload + 2) / 3) * 4 then

@@ -228,8 +228,19 @@ local begin = batchIndex * batch
 if not deliveredAt or not receiptDeadline or not finish or not timeout or deliveredAt < committed or deliveredAt > now
         or deliveredAt > maximum - timeout or receiptDeadline ~= deliveredAt + timeout
         or finish ~= math.min(begin + batch, total) or #ledger[5] ~= finish - begin or finish > cursor
-        or ledger[5][seq - begin + 1] ~= p.Shard.inboxMessageId or ledger[3] ~= p.Shard.receiptDeadlineAt then
+        or ledger[5][seq - begin + 1] ~= p.Shard.inboxMessageId then
     return {'INTENT_MISMATCH'}
+end
+local receiptCount = integer(p.Shard.receiptRetryCount, true)
+local currentReceiptDeadline = integer(p.Shard.receiptDeadlineAt, false)
+local maximumReceipts = integer(p.Root.fanoutReceiptMaxRetries, true)
+-- 初投批次固定原消息与初次截止，真实重发只推进当前截止；缺失、倒退或单独增加计数不能取得接收或执行权。
+if not receiptCount or receiptCount > 2147483647 or not currentReceiptDeadline
+        or not maximumReceipts or maximumReceipts > 2147483647
+        or (p.Root.failurePolicy ~= 'STRICT_SNAPSHOT' and receiptCount > maximumReceipts)
+        or (receiptCount == 0 and currentReceiptDeadline ~= receiptDeadline)
+        or (receiptCount > 0 and currentReceiptDeadline <= receiptDeadline) then
+    return {'STORAGE_MISMATCH'}
 end
 local messages = redis.call('XRANGE', KEYS[6], p.Shard.inboxMessageId, p.Shard.inboxMessageId, 'COUNT', 1)
 local message = {'fanoutId', ARGV[1], 'seq', ARGV[2], 'assignmentEpoch', ARGV[5],
@@ -284,7 +295,7 @@ if capacityText and (p.Starting ~= true or p.SeenState ~= 'RECEIVED' or not capa
 end
 if p.SeenState == 'AWAITING_RECEIPT' then
     visible = now + delay
-    if fences[seq] or tonumber(receipt) ~= receiptDeadline or readyScore or redis.call('HLEN', shard) ~= 28 then
+    if fences[seq] or tonumber(receipt) ~= currentReceiptDeadline or readyScore or redis.call('HLEN', shard) ~= 28 then
         return {'STORAGE_MISMATCH'}
     end
 elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNING' then

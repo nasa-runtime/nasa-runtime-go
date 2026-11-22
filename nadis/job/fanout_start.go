@@ -38,8 +38,8 @@ func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRe
 	}
 	startRequest := request.state
 	r := startRequest.accept
-	// 原接收链保持首次唤醒0；已接收定位可带当前计数，实际容量与执行历史仍须由同次材料和最终桶门禁裁决。
-	if r.description.Notification.AssignmentEpoch != 0 || r.description.AssignmentCount != 1 || r.description.ReceiptRetryCount != 0 ||
+	// 原接收链保留当前回执历史和首次唤醒0；已接收定位可带当前唤醒计数，容量与执行历史仍由同次材料和最终桶裁决。
+	if r.description.Notification.AssignmentEpoch != 0 || r.description.AssignmentCount != 1 || r.description.ReceiptRetryCount < 0 ||
 		!startRequest.receivedOrigin && r.description.ReadyWakeupCount != 0 {
 		return nil, ErrFanoutStartRequestBinding
 	}

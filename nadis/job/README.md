@@ -1403,11 +1403,21 @@ CLEANED保留原身份与目标合同的固定控制投影、原到期和完整�
 
 到期后按根冻结ReceiptTimeoutMillis推进截止，依次更新receiptRetryCount、receiptDeadlineAt和原receipts成员，最后按PubSubMode发布`FID|seq|assignmentEpoch|原inboxMessageId`。BEST_EFFORT及REASSIGN_ON_FAILURE达到根ReceiptMaxRetries后交付RETRY_EXHAUSTED；STRICT_SNAPSHOT保持原目标，超过普通上限后按最多16的指数退避并由MaxScanIntervalMillis封顶。原根等待截止保持不变。动作不创建或消费Stream消息，不取得执行权、不调用Handler，也不完成普通根。
 
-`FanoutReceiptRetryResult.Description()`显式交付Code、Count、NextDeadlineAt：OK表示完整重发，NOT_DUE交付当前截止，RETRY_EXHAUSTED交付当前计数；这些都是正常业务事实。合法当前assignment变化返回STALE_ASSIGNMENT且不改新索引；同原根、目标和消息已进入封闭后继状态时，STALE只移除该陈旧receipt成员。缺席根或分片、污染控制、关闭根和不完整投递整体拒绝，不借清理重建材料。当前受管接收、启动和后续分片控制入口仍只接受无回执重发历史的初始投递，宿主装配须遵守各入口的当前约束。
+`FanoutReceiptRetryResult.Description()`显式交付Code、Count、NextDeadlineAt：OK表示完整重发，NOT_DUE交付当前截止，RETRY_EXHAUSTED交付当前计数；这些都是正常业务事实。合法当前assignment变化返回STALE_ASSIGNMENT且不改新索引；同原根、目标和消息已进入封闭后继状态时，STALE只移除该陈旧receipt成员。缺席根或分片、污染控制、关闭根和不完整投递整体拒绝，不借清理重建材料。同一初始分配的完整接收重发历史可沿下述接收与执行入口继续，不改变原目标或消息。
 
 输入或marker复验失败不形成写入Pending；确定服务端拒绝返回ErrFanoutReceiptRetryRejected和封闭Code。发送授权后EOF、异常或无法完整解释的回包返回ErrFanoutReceiptRetryUnknown：诊断前永久停止本域新准入、保存有界原定位及意图，并保护同原工作上下文的共同任务域。部分写不能通过自动重发探测；其它成功、重新观察、停止或元数据注销均不清旧账。完整迟到回包保留实际结局，不因ctx取消或停止改写为Unknown。
 
 `Status()`交付Accepting、Active和Unsettled，`Pending()`交付按原坐标排序的独立值副本，不保留正文或完整请求。`StopAdmission()`与发送授权串行化，停止后新授权返回ErrFanoutReceiptRetryClosed；已授权I/O继续保留实际结果。宿主先停止新准入，再以`Wait(ctx)`等待全部调用、拒绝和停止日志真实退出。等待取消不释放底层责任，Source许可覆盖实际I/O、解释、defer及诊断退出；借用Source和client由宿主关闭。正常结局使用INFO，故障及恢复原因固定有限，不输出任务身份、消息、截止或底层异常正文。
+
+## Fanout接收重发历史
+
+同一初始assignment（epoch为0、assignmentCount为1）的`receiptRetryCount`和`receiptDeadlineAt`随真实重发保留，后续`Accept`、`Start`、`NewReceivedStartRequest`、`DeferForCapacity`、`DeliverFanoutBatch`、`Renew`及`Finish`共同遵守原消息、目标与冻结根策略。计数为规范非负int32：零次时截止必须等于原投递批次的初次截止，正数时当前截止必须严格晚于初次截止；普通策略不得超过根ReceiptMaxRetries，STRICT_SNAPSHOT可沿有界计数继续。只增加计数、只推进截止、倒退截止或错配索引不能成为完整接续材料。
+
+AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后移除receipt成员，接收、容量等待、业务RETRY、再次领取和终态均不清零原回执历史。原投递批次仍绑定最初消息及初次截止，已经重发的兄弟分片可与后续批次投递、只读采用及其它分片完成并存。未投递片必须保持零次且无inbox消息或回执截止；完成仍逐片核对实际状态、计数、fence、owner和token，不以合法兄弟代替当前片的证明。
+
+通知只提供原定位。`FanoutNotificationConsumer.Process`重新读取当前记录，从AWAITING_RECEIPT持久接收，或从当前RECEIVED形成领取请求；可见后由同一受管执行域取得容量、运行Handler、自动续租并提交完成。手工保留的旧请求若与当前计数或截止不符会拒绝，宿主须重新观察并构造新请求；原请求本身不被改写。纯RECEIVED定位保留历史，不授予执行权，最终桶仍复验同次当前材料及原等待和目标窗口。
+
+历史接续保留各阶段独立责任：完整重发之后接收或执行成功，不会清除既有FanoutReceiptRetrier Pending。停止、排干或注销元数据也不重开原重发域，不把曾经无法确认的发布改写为确定未发生。业务重试延迟、原根等待截止、目标进程、消息和稳定executionKey保持各自原语义；重分配及其它assignment的恢复仍由对应动作独立裁决。
 
 ## Fanout桶到期索引
 

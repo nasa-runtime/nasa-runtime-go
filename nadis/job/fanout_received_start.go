@@ -5,7 +5,7 @@ import "strconv"
 // NewReceivedStartRequest 业务作用：从已接收通知的同源观察冻结领取定位，使后续通知不依赖宿主仍保存首次待接收请求。
 // 参数说明：
 // - notification：本catalog精确原声明、私有来源及完整配置形成的定向通知。
-// - observed：同私有Keyspace的RECEIVED投影，保留原消息、目标和首次或RETRY历史；调用期间不得并发替换wrapper。
+// - observed：同私有Keyspace的RECEIVED投影，保留原消息、目标及接收重发和执行RETRY历史；调用期间不得并发替换wrapper。
 // 返回：独立意图的原九键二十三参数Start请求，嵌套接收描述只提供关联定位，不证明曾有首次接收请求。状态、身份或预算不成立拒绝；不借用Source、登记、确认消息、交付可用于接收的请求、启动业务或重开准入，当前完整权威仍须沿实际Start复验。
 func (c *FanoutHandlerCatalog) NewReceivedStartRequest(notification *FanoutNotification, observed *FanoutShardRecord) (*FanoutStartRequest, error) {
 	if c == nil || c.state == nil {
@@ -21,8 +21,8 @@ func (c *FanoutHandlerCatalog) NewReceivedStartRequest(notification *FanoutNotif
 		return nil, err
 	}
 	n, o := notification.state, observed.description
-	// 已接收观察只能定位当前原分配；重分配、残留持权或耗尽历史不能从纯数据入口重新进入业务链。
-	if o.State != StateReceived || o.AssignmentEpoch != 0 || o.AssignmentCount != 1 || o.ReceiptRetryCount != 0 ||
+	// 接收重发次数属于同一原分配历史，不能在领取前清零；重分配、残留持权或耗尽执行次数仍不能从纯定位重新进入业务链。
+	if o.State != StateReceived || o.AssignmentEpoch != 0 || o.AssignmentCount != 1 || o.ReceiptRetryCount < 0 ||
 		o.ReadyWakeupCount < 0 || o.Owner != "" || o.LeaseUntil != 0 || o.StartVisibleAt <= 0 ||
 		o.Attempt < 0 || o.Attempt >= n.receiver.definition.description.MaxAttempts {
 		return nil, ErrFanoutStartRequest

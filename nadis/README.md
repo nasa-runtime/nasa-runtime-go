@@ -203,3 +203,5 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 `RuntimeProfile.NewFanoutReceiptRetryRequest`可从同一原Layout的根与分片观察冻结[Fanout回执重发请求](job/README.md#fanout回执重发请求)，保留创建时回执策略、原目标和消息；纯构造不访问Redis或发送通知。
 
 `RuntimeProfile.NewFanoutReceiptRetrier`提供[Fanout持久回执重发](job/README.md#fanout持久回执重发)：复验当前根和原assignment后推进到期回执，按冻结策略有界退避并发布原消息通知；结果无法确认时先停止新准入并保留独立未决责任。
+
+[Fanout接收重发历史](job/README.md#fanout接收重发历史)可贯穿同一初始分配的接收、容量等待、投递、领取、续租和完成；受管通知处理会重新读取当前记录，保持原消息与策略，独立重发未决账持续保留。

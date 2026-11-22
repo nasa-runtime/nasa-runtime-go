@@ -386,6 +386,7 @@ for position = 0, total - 1 do
     local capacityText = field(key, 'capacityDeferredAt', 16)
     local capacityAt = capacityText and integer(capacityText, false) or nil
     local wakeups = integer(field(key, 'readyWakeupCount', 16), true)
+    local receiptCount = integer(field(key, 'receiptRetryCount', 16), true)
     local cancelledBeforeExecution = state == 'CANCELLED' and redis.call('HEXISTS', key, 'cancelBatchIntentDigest') == 1
     local executionHistory = rowAttempt and rowAttempt > 0 and (state == 'RECEIVED' or state == 'RUNNING'
         or state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'CANCELLED')
@@ -395,7 +396,9 @@ for position = 0, total - 1 do
             or field(key, 'seq', 16) ~= tostring(position) or field(key, 'shardIndex', 16) ~= tostring(position)
             or field(key, 'executionKey', 512) ~= ARGV[15] .. ':' .. ARGV[34] .. ':' .. member
             or field(key, 'assignmentEpoch', 16) ~= '0' or field(key, 'assignmentCount', 16) ~= '1'
-            or field(key, 'receiptRetryCount', 16) ~= '0' or not wakeups or wakeups > 2147483647
+            or not receiptCount or receiptCount > 2147483647
+            or (policy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptRetries)
+            or not wakeups or wakeups > 2147483647
             or (capacityText and (not capacityAt or capacityAt > now or (state ~= 'RECEIVED' and not cancelledBeforeExecution)))
             or (not capacityText and wakeups ~= 0 and not executionHistory and not cancelledBeforeExecution)
             or field(key, 'originExecutorId', #origin) ~= origin
@@ -407,12 +410,17 @@ for position = 0, total - 1 do
     end
     local receiptScore, readyScore, leaseScore = redis.call('ZSCORE', receipts, member), redis.call('ZSCORE', ready, member), redis.call('ZSCORE', leases, member)
     local publishedRow = position < cursor
+    local currentReceiptDeadline = publishedRow and integer(field(key, 'receiptDeadlineAt', 16), false) or nil
     if publishedRow then
+        local initialReceiptDeadline = integer(receiptDeadlines[position], false)
+        -- 完成与兄弟分类必须保留同一消息的接收重发历史，不能把已确认重发的片误当作污染或把半写计数当作完整进展。
         if field(key, 'inboxMessageId', 41) ~= messages[position]
-                or field(key, 'receiptDeadlineAt', 16) ~= receiptDeadlines[position] then
+                or not currentReceiptDeadline or not initialReceiptDeadline
+                or (receiptCount == 0 and currentReceiptDeadline ~= initialReceiptDeadline)
+                or (receiptCount > 0 and currentReceiptDeadline <= initialReceiptDeadline) then
             return {failure or 'INTENT_MISMATCH'}
         end
-    elseif redis.call('HEXISTS', key, 'inboxMessageId') ~= 0 or redis.call('HEXISTS', key, 'receiptDeadlineAt') ~= 0 then
+    elseif receiptCount ~= 0 or redis.call('HEXISTS', key, 'inboxMessageId') ~= 0 or redis.call('HEXISTS', key, 'receiptDeadlineAt') ~= 0 then
         return {'INCOMPLETE'}
     end
     if cancelledBeforeExecution then
@@ -461,7 +469,7 @@ for position = 0, total - 1 do
     elseif state == 'AWAITING_RECEIPT' then
         if rowAttempt ~= 0 or fence or readyScore or leaseScore
                 or redis.call('HLEN', key) ~= 26 + (publishedRow and 2 or 0)
-                or (publishedRow and tonumber(receiptScore) ~= tonumber(receiptDeadlines[position]))
+                or (publishedRow and tonumber(receiptScore) ~= currentReceiptDeadline)
                 or (not publishedRow and receiptScore) then
             return {'STORAGE_MISMATCH'}
         end

@@ -61,7 +61,7 @@ func (s *runtimeProfileState) readFanoutAcceptMaterial(ctx context.Context, requ
 // - ctx：已持Source的原总预算。
 // - request：本catalog原接收链的不可变材料。
 // - plan：本声明与codec的完整快照接受域。
-// 返回：完整RECEIVED或RUNNING材料及有界容量历史；缺失、外来控制或原参数见证不符整体拒绝，不写入。
+// 返回：完整RECEIVED或RUNNING材料及有界容量和Ready唤醒历史；缺失、外来控制或原参数见证不符整体拒绝，不写入。
 func (s *runtimeProfileState) readFanoutStartMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan) (*fanoutAcceptMaterial, error) {
 	return s.readFanoutCurrentMaterial(ctx, request, plan, true)
 }
@@ -161,9 +161,11 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 		initial := record.description.Attempt == 0
 		capacity := material.capacityAt != ""
 		running := starting && record.description.State == StateRunning
-		// 容量超窗可使实际开始早于初始接收延迟，标记清除后的重试和运行态沿真实因果核对，不能反推未发生的固定等待。
+		plainReady := starting && record.description.State == StateReceived && record.description.ReadyWakeupCount > 0
+		// 无容量的初次Ready唤醒必须同时推进原可见点；容量、重试和运行态仍沿各自真实因果核对，历史计数不单独授予执行权。
 		if parseErr != nil || value <= 0 || value > MaxPersistentInteger-s.description.Config.MinScanIntervalMillis ||
-			!running && !capacity && initial && visible != value+s.description.Config.MinScanIntervalMillis ||
+			!running && !capacity && initial && ((!plainReady && visible != value+s.description.Config.MinScanIntervalMillis) ||
+				(plainReady && visible <= value+s.description.Config.MinScanIntervalMillis)) ||
 			visible < value {
 			return nil, ErrFanoutAcceptMaterial
 		}
@@ -260,7 +262,7 @@ func (s *runtimeProfileState) matchFanoutCurrentRecord(request *fanoutAcceptRequ
 	if description.State != StateReceived && description.State != StateRunning {
 		return false
 	}
-	// 唤醒计数会随容量协调改变；这里只复用不可变接收见证，最终桶仍须核对当前计数、容量字段及ready索引。
+	// Ready唤醒或容量协调可改变计数；这里只复用不可变接收见证，最终桶仍须核对当前计数、容量字段及ready索引。
 	description.ReadyWakeupCount = request.description.ReadyWakeupCount
 	if description.Attempt > 0 {
 		token, err := runRecordInteger(description.AttemptToken)

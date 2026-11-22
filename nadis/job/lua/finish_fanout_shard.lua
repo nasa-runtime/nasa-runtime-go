@@ -400,7 +400,7 @@ for position = 0, total - 1 do
             or (policy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptRetries)
             or not wakeups or wakeups > 2147483647
             or (capacityText and (not capacityAt or capacityAt > now or (state ~= 'RECEIVED' and not cancelledBeforeExecution)))
-            or (not capacityText and wakeups ~= 0 and not executionHistory and not cancelledBeforeExecution)
+            or (not capacityText and wakeups ~= 0 and state ~= 'RECEIVED' and not executionHistory and not cancelledBeforeExecution)
             or field(key, 'originExecutorId', #origin) ~= origin
             or not integer(field(key, 'targetHeartbeatRevision', 16), false)
             or field(key, 'shardPlanDigest', 64) ~= planDigest
@@ -437,6 +437,10 @@ for position = 0, total - 1 do
         local received = hasReceived and integer(field(key, 'receivedAt', 16), false) or nil
         local visible = hasReceived and integer(field(key, 'startVisibleAt', 16), false) or nil
         local started = hasHistory and integer(field(key, 'startedAt', 16), false) or nil
+        -- 未接收片不可能有Ready唤醒历史，取消意图不能让孤立计数变成已接收证据。
+        if not hasReceived and wakeups ~= 0 then
+            return {'STORAGE_MISMATCH'}
+        end
         -- 取消可以早于原可见时刻，容量历史必须先于真实完成且不早于原接收及执行；不能用未来或孤立容量字段解释终态。
         if capacityAt and (not hasReceived or not received or not visible or capacityAt < received
                 or visible < capacityAt or not finished or capacityAt > finished
@@ -446,7 +450,9 @@ for position = 0, total - 1 do
         if hasReceived and (not publishedRow or not received or received < deliveredTimes[position]
                 or received > now or received > maximum - startDelay or not visible
                 or field(key, 'receivedByExecutorId', #receiver) ~= receiver
-                or (not hasHistory and not capacityAt and visible ~= received + startDelay)
+                or (not hasHistory and not capacityAt
+                    and ((wakeups == 0 and visible ~= received + startDelay)
+                        or (wakeups > 0 and visible <= received + startDelay)))
                 or (hasHistory and (not started
                     or started < received or started >= visible or not finished or started > finished)))
                 or (hasHistory and not hasReceived) then
@@ -491,8 +497,10 @@ for position = 0, total - 1 do
         end
         local extra = (cancellation and 1 or 0) + (capacityAt and 1 or 0)
         if state == 'RECEIVED' and rowAttempt == 0 then
+            -- 已唤醒兄弟仍没有执行权，当前Ready分数与推进后的可见点共同证明它不应阻断另一片真实完成。
             if fence or leaseScore or tonumber(readyScore) ~= visible
-                    or (not capacityAt and visible ~= received + startDelay)
+                    or (not capacityAt and ((wakeups == 0 and visible ~= received + startDelay)
+                        or (wakeups > 0 and visible <= received + startDelay)))
                     or redis.call('HLEN', key) ~= 31 + extra or cancellation then
                 return {'STORAGE_MISMATCH'}
             end

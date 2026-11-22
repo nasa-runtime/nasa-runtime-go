@@ -1395,6 +1395,16 @@ CLEANED保留原身份与目标合同的固定控制投影、原到期和完整�
 
 原记录只代表历史读取瞬间，构造不证明当前仍未接收、已经到期、目标仍兼容或允许发送。持久动作由独立FanoutReceiptRetrier再次核对当前证据，监视循环由宿主显式装配。
 
+## Fanout已接收唤醒历史
+
+同一初始assignment（epoch为0、assignmentCount为1）的RECEIVED分片可以带有普通Ready唤醒的正`readyWakeupCount`，无需`capacityDeferredAt`。计数保持规范非负int32，初次接收无容量字段时，零计数的`startVisibleAt`必须精确等于原`receivedAt + MinScanIntervalMillis`，正计数则须严格晚于初次可见点；当前ready索引分数须等于该可见时刻。只改计数、只推进可见点、倒退时刻、残留receipt或lease、错配fence和额外持权字段均不能成为执行材料。未接收片及未投递片仍须零唤醒历史。
+
+fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`及`Finish`沿原消息、目标和合同继续。Go新领取没有容量字段时保留普通Ready计数，有真实容量字段时按容量合同清除归因并重设计数；`DeferForCapacity`建立或延续独立容量窗口，成功CONTINUE仍将计数设为零，不把节点忙碌归为目标失联。后续批次投递、只读采用、其它片完成和完整取消交接可以保留未执行兄弟的合法Ready历史，不从计数推导执行权、取消权或整根终态。
+
+`FanoutNotificationConsumer.Process`重新读取当前RECEIVED观察，等待当前可见点后沿同一受管域取得容量、调用原Handler、自动续租并完成。普通Ready计数和业务RETRY历史不被领取、续租或完成擦除，原定义重试间隔保持。根等待截止、当前目标进程、原消息、owner、token、fence、索引及保留期仍按各自当前证据复验；历史计数不扩大通知发送额度或授权其它目标。
+
+原执行器已经XDEL的消息不会被投递或完成审计重建；这些历史可被只读采用，但Go再次领取仍要求原inbox消息存在。重新观察、停止、排干和元数据注销均不清除原领取或完成Unknown账，部分提交不能通过自动重放补齐。本组件的Ready纯请求仍只冻结定位，不执行持久唤醒发布。
+
 ## Fanout已接收分片唤醒纯请求
 
 `profile.NewFanoutReadyPromotionRequest(root, shard)`从同一原Layout的根与分片观察冻结已接收分片的唤醒定位。根须为COMMITTED或WAITING_CHILDREN，分片须为RECEIVED、无owner和租约、有原inbox消息及正startVisibleAt；批次、普通根、成员数量、Worker、合同修订、Schema与Codec须一致。容量等待、已有Ready唤醒及业务RETRY的规范历史可以保留，正attempt须带原规范正整数token；这些历史不授予当前执行权。

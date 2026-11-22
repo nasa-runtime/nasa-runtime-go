@@ -284,13 +284,13 @@ local capacityText = field(shard, 'capacityDeferredAt', 16)
 local capacityAt = capacityText and integer(capacityText, false) or nil
 local capacityFields = capacityText and 1 or 0
 local wakeups = integer(p.Shard.readyWakeupCount, true)
--- 容量证据只解释未持权分片的可见性，原始文本须与同次观察完全一致；不能借历史时刻绕过当前消息、目标或租约门禁。
+-- 容量与Ready历史分别解释未持权分片的可见性，原始文本须与同次观察一致；历史计数不能替代当前消息、目标或租约门禁。
 if capacityText and (p.Starting ~= true or p.SeenState ~= 'RECEIVED' or not capacityAt
         or capacityAt > now or capacityText ~= p.CapacityDeferredAt)
         or (not capacityText and p.CapacityDeferredAt and p.CapacityDeferredAt ~= '')
         or not wakeups or wakeups > 2147483647
-        or (not capacityText and wakeups ~= 0 and not (p.Starting == true and currentAttempt and currentAttempt > 0
-            and (p.SeenState == 'RECEIVED' or p.SeenState == 'RUNNING'))) then
+        or (not capacityText and wakeups ~= 0 and not (p.Starting == true
+            and (p.SeenState == 'RECEIVED' or (currentAttempt and currentAttempt > 0 and p.SeenState == 'RUNNING')))) then
     return {failure or 'STORAGE_MISMATCH'}
 end
 if p.SeenState == 'AWAITING_RECEIPT' then
@@ -300,7 +300,7 @@ if p.SeenState == 'AWAITING_RECEIPT' then
     end
 elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNING' then
     at, visible = integer(p.ReceivedAt, false), integer(p.StartVisibleAt, false)
-    -- 接收来源和原时刻始终保持；重试只改变可见时刻，不能伪造另一份接收历史。
+    -- 接收来源和原时刻始终保持；Ready唤醒与重试可推进可见时刻，不能伪造另一份接收历史。
     if not at or not visible or at < deliveredAt or at > now or at > maximum - delay
             or p.ReceivedBy ~= ARGV[4] or field(shard, 'receivedByExecutorId', 386) ~= p.ReceivedBy
             or field(shard, 'receivedAt', 16) ~= p.ReceivedAt or field(shard, 'startVisibleAt', 16) ~= p.StartVisibleAt
@@ -326,7 +326,8 @@ elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNI
                 or redis.call('HLEN', shard) ~= 37 + capacityFields then
             return {failure or 'STORAGE_MISMATCH'}
         end
-    elseif (p.SeenState == 'RECEIVED' and not capacityAt and visible ~= at + delay)
+    elseif (p.SeenState == 'RECEIVED' and not capacityAt
+            and ((wakeups == 0 and visible ~= at + delay) or (wakeups > 0 and visible <= at + delay)))
             or (p.SeenState == 'RUNNING' and visible < at) then
         return {'STORAGE_MISMATCH'}
     end
@@ -427,13 +428,14 @@ if p.Starting == true then
         if missing then
             redis.call('XGROUP', 'CREATE', KEYS[6], 'redis-job-fanout', '0-0')
         end
-        -- 当前执行槽和全部权威已经成立，清除容量归因后才发布新fence；后部异常仍由原Unknown账承担，不能自动补做。
+        -- 当前执行槽和全部权威已经成立，清除容量归因后才发布新fence；普通Ready计数保留真实唤醒历史，只有容量归因的计数按原合同归零。
         if capacityText then
             redis.call('HDEL', shard, 'capacityDeferredAt')
         end
         redis.call('HSET', root, 'fence:' .. ARGV[2], tokenText)
         redis.call('HSET', shard, 'state', 'RUNNING', 'attempt', attemptText, 'attemptToken', tokenText,
-            'owner', ARGV[4], 'startedAt', nowText, 'leaseUntil', string.format('%.0f', leaseUntil), 'readyWakeupCount', '0')
+            'owner', ARGV[4], 'startedAt', nowText, 'leaseUntil', string.format('%.0f', leaseUntil),
+            'readyWakeupCount', capacityText and '0' or p.Shard.readyWakeupCount)
         redis.call('ZADD', KEYS[10], leaseUntil, member)
         redis.call('ZREM', ready, member)
     end

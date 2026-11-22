@@ -386,14 +386,15 @@ for seq = 0, total - 1 do
             local attempt = number(key, 'attempt')
             local receiver = values[11] .. ':' .. values[12]
             local history = (state == 'RECEIVED' and attempt > 0) or (state == 'RUNNING' and attempt > 1)
-            -- 容量会改写可见时刻且启动后清除起点，投递只沿真实接收与执行因果观察，不代替执行节点的重试定义。
+            -- Ready唤醒和容量会改写可见时刻，投递沿当前计数与真实接收、执行因果观察，不代替执行节点的重试定义。
             if receivedAt <= 0 or receivedAt < tonumber(published[3]) or receivedAt > now
                     or receivedAt > maximum - startDelay or attempt > 2147483647
                     or field(key, 'receivedByExecutorId', string.len(receiver)) ~= receiver or score
                     or visibleAt < receivedAt
                     or (capacityAt and (capacityAt < receivedAt or visibleAt < capacityAt))
                     or (state == 'RECEIVED' and not history and not capacityAt
-                        and (visibleAt ~= receivedAt + startDelay or wakeups ~= 0)) then
+                        and ((wakeups == 0 and visibleAt ~= receivedAt + startDelay)
+                            or (wakeups > 0 and visibleAt <= receivedAt + startDelay))) then
                 return {failure or 'STORAGE_MISMATCH'}
             end
             executed = history or state == 'RUNNING'

@@ -321,7 +321,7 @@ local fence = field(root, 'fence:' .. ARGV[2], 16)
 -- 容量等待只能延后启动，原消息的回执重发历史必须完整保留且仍受根冻结策略约束。
 if not present(shard, fields) or redis.call('HLEN', shard) ~= #fields + (attempt > 0 and 6 or 0) + (capacityText and 1 or 0)
         or not received or received < delivered or received > now or not visible or visible < received
-        or not wakeups or wakeups > 2147483647 or (not capacityText and attempt == 0 and wakeups ~= 0)
+        or not wakeups or wakeups > 2147483647
         or (capacityText and (not capacity or capacity < received or capacity > now or visible < capacity))
         or field(shard, 'receivedByExecutorId', #ARGV[3] + #ARGV[20] + 1) ~= ARGV[3] .. ':' .. ARGV[20]
         or not integer(field(shard, 'targetHeartbeatRevision', 16), false)
@@ -339,7 +339,10 @@ if not present(shard, fields) or redis.call('HLEN', shard) ~= #fields + (attempt
     return {failure or 'STORAGE_MISMATCH'}
 end
 if attempt == 0 then
-    if fence or ARGV[19] ~= '' or (not capacity and (received > maximum - delay or visible ~= received + delay)) then
+    -- 普通Ready唤醒已推进原可见点，容量操作仍须先核完整历史，再独立建立自己的等待起点并重设计数。
+    if fence or ARGV[19] ~= '' or (not capacity and (received > maximum - delay
+            or (wakeups == 0 and visible ~= received + delay)
+            or (wakeups > 0 and visible <= received + delay))) then
         return {'FENCING_REGRESSION'}
     end
 else

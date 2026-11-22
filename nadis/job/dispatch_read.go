@@ -27,7 +27,7 @@ type dispatchReadReply struct {
 	runID     string
 }
 
-// readDispatch 业务作用：在来源与运行参数确认后读取原Worker的一条消息，Source额度覆盖真实命令、解释及诊断。
+// readDispatch 业务作用：在来源、运行参数及可选恢复监督授权后读取原Worker消息，Source额度覆盖真实命令、解释及诊断。
 // 参数说明：
 // - parent：原业务上下文，读取还受原节点及30秒预算约束。
 // 返回：精确有界读取事实；未知可能已接管或拉取PEL，先关闭准入并保留待核对责任，不自动重发。
@@ -74,6 +74,13 @@ func (p *dispatchPoll) readDispatch(parent context.Context) (reply *dispatchRead
 	if err = layoutCallContext(ctx); err != nil {
 		completed = true
 		return nil, err
+	}
+	if p.heartbeat != nil {
+		// 来源确认可能经过网络或外部hook；最终读取授权必须重新核对原监督，暂停不产生PEL未知。
+		if authorityErr := supervisedDispatchReadAuthority(s.catalog.registry, p.heartbeat); authorityErr != nil {
+			completed = true
+			return nil, authorityErr
+		}
 	}
 	binding := s.bindings[p.worker]
 	config := s.catalog.profile.description.Config

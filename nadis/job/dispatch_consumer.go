@@ -75,6 +75,7 @@ type dispatchConsumerState struct {
 
 type dispatchPoll struct {
 	consumer       *dispatchConsumerState
+	heartbeat      *heartbeatLoopState
 	worker         int
 	nodeDeadline   time.Time
 	cursor         string
@@ -154,12 +155,22 @@ func (c *DispatchConsumer) Registry() (*ExecutorRegistry, error) {
 // - jobName：本catalog精确任务名，用于选择已登记的原Worker Stream，不裁剪或回退。
 // 返回：完整已知读取、执行或延后事实；为空时Received为假。未知读取、损坏消息或未收口持久责任关闭新准入，不自动重试；取消或等待超时不释放真实在途。不启动轮询循环或节点心跳。
 func (c *DispatchConsumer) ConsumeOnce(ctx context.Context, jobName string) (result *DispatchResult, err error) {
+	return c.consumeOnce(ctx, jobName, nil)
+}
+
+// consumeOnce 业务作用：为单条原消息保留完整消费责任，并把可选监督只绑定到本次读取授权。
+// 参数说明：
+// - ctx：原业务协作上下文，不安装可泄露给Handler的监督标记。
+// - jobName：冻结计划内的精确任务名。
+// - heartbeat：仅显式受管循环传入的同Registry恢复监督；为空保持独立消费合同。
+// 返回：原读取、业务或延后事实；暂停在授权读取前拒绝，不虚构PEL或任务未知。
+func (c *DispatchConsumer) consumeOnce(ctx context.Context, jobName string, heartbeat *heartbeatLoopState) (result *DispatchResult, err error) {
 	if c == nil || c.state == nil {
 		return nil, ErrDispatchConsumer
 	}
 	c.state.executor.runtime.beginRuntimeControl()
 	defer c.state.executor.runtime.endRuntimeControl()
-	poll, err := c.state.reserve(ctx, jobName)
+	poll, err := c.state.reserve(ctx, jobName, heartbeat)
 	if err != nil {
 		c.state.observeDispatch(err)
 		return nil, err
@@ -176,8 +187,9 @@ func (c *DispatchConsumer) ConsumeOnce(ctx context.Context, jobName string) (res
 // 参数说明：
 // - ctx：尚未取消的宿主上下文。
 // - jobName：原冻结绑定的精确任务名。
+// - heartbeat：本次读取的可选同Registry监督，暂停不能取得新消息责任。
 // 返回：唯一有界消费责任；未登记、非ACTIVE、失权、停止或满额在I/O前拒绝。
-func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string) (*dispatchPoll, error) {
+func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, heartbeat *heartbeatLoopState) (*dispatchPoll, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return nil, ErrLayoutContext
 	}
@@ -187,6 +199,12 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string) (*d
 	index, exists := s.catalog.byJob[jobName]
 	if !exists {
 		return nil, ErrHandlerNotFound
+	}
+	if heartbeat != nil {
+		// 监督暂停不能通过原节点尚未完成的DRAINING发布窗口取得新的读取许可。
+		if err := supervisedDispatchReadAuthority(s.catalog.registry, heartbeat); err != nil {
+			return nil, err
+		}
 	}
 	registry := s.catalog.registry
 	registry.mu.Lock()
@@ -223,6 +241,7 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string) (*d
 	s.readers[index] = true
 	return &dispatchPoll{
 		consumer:     s,
+		heartbeat:    heartbeat,
 		worker:       index,
 		nodeDeadline: now.Add(remaining),
 		cursor:       s.cursors[index],

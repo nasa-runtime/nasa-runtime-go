@@ -16,11 +16,14 @@ var dispatchReasons = [...]string{
 	"wait",
 }
 
-// observeDispatch 业务作用：在既定保护状态后记录固定消费失败或拒绝，不按消息或任务建立无界诊断状态。
+// observeDispatch 业务作用：在既定保护状态后记录固定消费失败或拒绝，明确未读的临时监督等候不记失败。
 // 参数说明：
 // - err：组件固定错误，不读取任意错误正文。
-// 返回：限频WARN或ERROR，抑制数保留；输出不持控制锁，真实调用继续承担最终退出责任。
+// 返回：临时等候静默，其它拒绝限频WARN或ERROR且保留抑制数；输出不持控制锁，真实调用承担最终退出责任。
 func (s *dispatchConsumerState) observeDispatch(err error) {
+	if err == errDispatchSupervisionPaused {
+		return
+	}
 	index, level := 6, slog.LevelWarn
 	switch err {
 	case ErrSourceBusy:

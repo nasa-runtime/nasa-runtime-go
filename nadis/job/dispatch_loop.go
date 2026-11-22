@@ -31,6 +31,7 @@ type DispatchLoopStatus struct {
 	Started   bool
 	Active    bool
 	Stopped   bool
+	Paused    bool
 	Unsettled bool
 	Workers   int
 	Calling   int
@@ -42,12 +43,14 @@ type DispatchLoopStatus struct {
 
 type dispatchLoopState struct {
 	consumer  *dispatchConsumerState
+	heartbeat *heartbeatLoopState
 	mu        sync.Mutex
 	id        uint64
 	workers   int
 	started   bool
 	active    bool
 	stopped   bool
+	paused    bool
 	unsettled bool
 	calling   int
 	next      int
@@ -226,7 +229,7 @@ func (s *dispatchLoopState) finishDispatchLoop() {
 	if c.loop == s {
 		c.loop = nil
 	}
-	s.active = false
+	s.active, s.paused = false, false
 	close(s.idle)
 	s.mu.Unlock()
 	c.mu.Unlock()
@@ -277,6 +280,7 @@ func (l *DispatchLoop) Snapshot() (DispatchLoopStatus, error) {
 		Started:   s.started,
 		Active:    s.active,
 		Stopped:   s.stopped || s.consumer.admission.closed(),
+		Paused:    s.paused,
 		Unsettled: s.unsettled,
 		Workers:   s.workers,
 		Calling:   s.calling,

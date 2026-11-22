@@ -77,7 +77,7 @@ func (s *dispatchLoopState) dispatchLoopWorker(ctx context.Context, done chan<- 
 		status, _ = (&DispatchConsumer{state: s.consumer}).Status()
 		if !status.Accepting {
 			// 外层轮询判断与实际准入之间可以正常关门；只有确定未读消息的准入拒绝可视为排干，已接管消息或未知仍须保留错误。
-			if err != nil && ctx.Err() == nil && !(preRead && err == ErrHandlerAdmission) {
+			if err != nil && ctx.Err() == nil && !(preRead && (err == ErrHandlerAdmission || err == errDispatchSupervisionPaused)) {
 				s.recordDispatchLoopError(err)
 			}
 			s.stopDispatchLoop(false)
@@ -90,6 +90,14 @@ func (s *dispatchLoopState) dispatchLoopWorker(ctx context.Context, done chan<- 
 		if ctx.Err() != nil {
 			normal = true
 			return
+		}
+		if preRead && err == errDispatchSupervisionPaused {
+			// 这次授权明确尚未读取；后来ACTIVE不能把已知暂停变成失权，也不能据此重放任何已接管消息。
+			if !s.waitDispatchPoll(ctx, period) {
+				normal = true
+				return
+			}
+			continue
 		}
 		if preRead && (err == ErrSourceBusy || err == ErrHandlerCapacity || err == ErrDispatchBusy || err == ErrHandlerDuplicate) {
 			if !s.waitDispatchPoll(ctx, period) {
@@ -159,7 +167,7 @@ func (s *dispatchLoopState) consumeDispatchLoop(ctx context.Context, index int) 
 		s.mu.Unlock()
 	}()
 	name := s.consumer.catalog.ordered[index].declaration.definition.description.Name
-	result, err = (&DispatchConsumer{state: s.consumer}).ConsumeOnce(ctx, name)
+	result, err = (&DispatchConsumer{state: s.consumer}).consumeOnce(ctx, name, s.heartbeat)
 	returned = true
 	return result, err
 }

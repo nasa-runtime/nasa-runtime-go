@@ -13,10 +13,13 @@ const (
 	dispatchNodeDraining
 )
 
-// dispatchNodeState 业务作用：在短控制锁内复验原节点窗口、完整确认和真实心跳状态，使阻塞I/O及日志不能延后失权观察。
+// dispatchNodeState 业务作用：复验原节点及可选绑定监督，使临时订阅暂停与永久排干各按原权威处理。
 // 参数说明: 无。
 // 返回：可消费、等待真实心跳或已排干准入的封闭状态及原剩余预算；未知确认、永久失权或缺失声明拒绝，不读取任何Stream。
 func (s *dispatchLoopState) dispatchNodeState() (dispatchNodePhase, time.Duration, error) {
+	if s.heartbeat != nil {
+		return supervisedDispatchPhase(s.consumer.catalog.registry, s.heartbeat)
+	}
 	c := s.consumer
 	r := c.catalog.registry
 	r.mu.Lock()
@@ -93,6 +96,9 @@ func (s *dispatchLoopState) runDispatchLoop(ctx context.Context) (err error) {
 				err, forced = nodeErr, true
 				s.stopDispatchLoop(true)
 			} else {
+				s.mu.Lock()
+				s.paused = !s.stopped && s.heartbeat != nil && phase == dispatchNodeWaiting
+				s.mu.Unlock()
 				status, _ := (&DispatchConsumer{state: s.consumer}).Status()
 				if phase == dispatchNodeDraining || !status.Accepting {
 					// 关门后仍继续监督父取消及节点窗口，不能在等待真实worker时遗失协作取消。

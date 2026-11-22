@@ -27,6 +27,7 @@ HandlerCatalog.NewHandlerExecutor提供有界普通Handler同步调用：领取�
 HandlerCatalog.NewRenewingHandlerExecutor显式启用普通Handler自动续租，独立监督旧窗口与节点确认，业务返回后等待在途续租真实退出再完成。
 HandlerCatalog.NewDispatchConsumer提供显式单条非阻塞消费：闲置PEL优先于新消息，读取、受管业务或延后及最终日志共用有界责任，宿主显式安排轮询与节点心跳。
 DispatchConsumer.NewDispatchLoop提供普通冻结Worker集合的受管并发轮询，固定worker、原容量、节点窗口与真实排干共同限制消费，正常停止保留在跑业务及续租。
+DispatchConsumer.NewSupervisedDispatchLoop将普通新读取显式绑定同Registry的订阅恢复监督，临时失联暂停，正式ACTIVE采用后继续，原窗口失权和永久排干不能复活。
 Layout.ReadFanoutRoot及ReadFanoutShard提供根控制与分片执行材料的有界原子观察，供宿主核对持久状态、assignment和对账事实。
 RuntimeProfile.NewFanoutRootPrepareRequest冻结普通根attempt及非空原Fanout快照的基础准备材料，构造不提交intent或移交本地完成权威。
 RuntimeProfile.PrepareFanoutRoot显式持久准备普通根；RunAttempt及Execution入口连接本地完成权威移交，防止普通续租或Finish覆盖创建等待。
@@ -1001,7 +1002,21 @@ Lua运行时错误不会回滚先前写入，Unknown可能已经更新HASH、可
 
 实际读取、接收、普通延后、容量延后或子执行Unknown在慢诊断之前关闭共同新入口。原消费者、Raw及Handler物理账分别保留，域的Unsettled可在两角色Handler未决数量均为零时为true，表示消息或接收流程尚待核对。原节点工作链的保护继续保留。纯布局或寻址失败不虚构任务Raw Unknown；完整迟到回执仍交付实际事实，停止后不能据此开始新的业务。后来成功、日志恢复、复制句柄或元数据注销均不清除旧账，不自动重放。
 
-宿主为并发读取、接收、续租及心跳保留足够Source额度，SourceBusy不能被当作排队或自动重试许可。该装配不提供订阅临时暂停恢复入口、完整混合节点、receipt/watch轮询、持久ready自动重驱、重分配或普通等待根聚合。原DispatchLoop对DRAINING仍执行永久排干；与Fanout订阅恢复组合时须使用明确支持该生命期的装配能力。
+宿主为并发读取、接收、续租及心跳保留足够Source额度，SourceBusy不能被当作排队或自动重试许可。普通读取需跟随订阅恢复时，显式使用[NewSupervisedDispatchLoop](#普通消费的订阅恢复监督)；原NewDispatchLoop对DRAINING仍执行永久排干。共同装配不自动提供完整混合节点、receipt/watch轮询、持久ready重驱、重分配或普通等待根聚合。
+
+## 普通消费的订阅恢复监督
+
+`consumer.NewSupervisedDispatchLoop(supervisor, workers)`返回原`DispatchLoop`，将本循环的新读取绑定到同一私有完整Registry的`FanoutHeartbeatSupervisor`。可从同一自动续租共同执行域取得普通和Fanout消费者，再以其Registry及原订阅创建监督器。宿主先完成全部ACTIVE登记并运行监督器；循环启动仍须已有真实心跳确认与有效原节点窗口。worker沿原1至min(MaxDispatchLoopWorkers, ExecutorCapacity)边界，构造不登记、订阅、访问Redis或建立后台任务。
+
+订阅失效、恢复调用在途或连续心跳尚未确认时，本循环暂时停止授权新读取；`Snapshot().Paused`为真且循环仍Active。候选订阅的完整ACK及服务端ACTIVE回执都不足以继续消费，只有原监督器完成连续确认并正式采用当前订阅后才恢复。显式DRAINING、永久Stop、父取消、真实节点失权或Unknown保持原保护，后来会话及迟到成功不能重新开放已经停止的消费者。Paused是当前等候观察，不授予业务权威。
+
+来源和运行参数确认可能经过网络，真正读取前还会复验同一监督。只有确定未读取的临时暂停进入有界等候；已经授权的旧读取保留实际Source及消息责任，不能通过取消假释放。若旧消息返回时原节点已DRAINING，按原`DeferRun`保留可见性，后续由宿主显式`PromoteVisible`及消费重驱；真实读取Unknown仍保留可能已改变PEL的原账，不重放。普通消费者的公开`ConsumeOnce`及原`NewDispatchLoop`保持各自独立合同，宿主应选择与其生命周期一致的入口。
+
+临时暂停保留消费者唯一占用、共同业务容量及合法旧业务的续租与完成。已经受理的Handler、defer、Raw调用和最终日志真正退出后才交还责任。共同执行域会持续计入本循环的Run、Stop和拒绝控制，暂停期间没有Handler也不代表已经idle。复制句柄或竞争失败的loop不能更换健康owner或停止其共同域。
+
+`loop.StopAdmission()`先永久关闭本owner的新准入再输出停止诊断，正常停止保留旧业务及续租；父取消或真实失权继续沿原协作取消。`loop.Wait(ctx)`等待本循环全部实际worker及日志退出，共同域的Wait还覆盖同域两角色业务和控制。借用监督器的心跳I/O及日志须由宿主另行Wait，域idle不能证明它们已退出；节点心跳未决继续保留在Registry及监督器，不转记为没有发生的任务领取。
+
+循环不自动重建订阅、调用RecoverSubscription、报告inflight、停止借用心跳、关闭Source或注销节点。宿主显式完成旧订阅关闭、候选Open、正式恢复及完整停机顺序。原`NewDispatchLoop`看到DRAINING仍永久排干；需要临时恢复时须在构造阶段选择本入口。本入口不装配完整混合节点、维护、receipt/watch、持久ready重驱、重分配或普通等待根聚合。
 
 ## 普通Handler冻结绑定
 

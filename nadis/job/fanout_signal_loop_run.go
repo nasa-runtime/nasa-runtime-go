@@ -17,39 +17,7 @@ const (
 // 参数说明: 无。
 // 返回：可读取、临时暂停或永久排干状态及剩余窗口；失权、未知或未启动监督拒绝，不读取网络、不采用候选代次。
 func (s *fanoutSignalLoopState) signalLoopPhase() (fanoutSignalPhase, time.Duration, *fanoutSubscriptionState, error) {
-	r, h := s.consumer.catalog.registry, s.heartbeat
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	// 旧节点窗口耗尽必须立即永久撤权，不能等待可能阻塞在诊断中的心跳主控先观察。
-	if r.checkLivenessLocked(time.Now()) != nil || r.authorityStarted.IsZero() || r.registrationUncertain || r.heartbeatLoop != h || !h.started || !h.active || h.stopped || h.acknowledged == 0 {
-		return 0, 0, nil, ErrFanoutSignalLoopAuthority
-	}
-	remaining := r.remainingLocked(time.Now())
-	if remaining <= 0 {
-		return 0, 0, nil, ErrFanoutSignalLoopAuthority
-	}
-	for _, declaration := range r.declarations {
-		if _, retired := r.retiredCapabilities[declaration]; retired {
-			continue
-		}
-		if _, confirmed := r.confirmedWorkers[declaration]; !confirmed {
-			// 同一owner中的缺席声明不能由另一个角色的历史确认补足。
-			return 0, remaining, nil, ErrFanoutSignalLoopAuthority
-		}
-	}
-	if h.explicitDrain {
-		return fanoutSignalDraining, remaining, nil, nil
-	}
-	if h.lost || h.recovery != nil || h.intent != ExecutorActive || r.active || r.pendingHeartbeat != nil || r.confirmedState != "ACTIVE" {
-		// 恢复候选即使已经全ACK也不能读取，只有主控真正发布ACTIVE及新引用后才能继续。
-		return fanoutSignalPaused, remaining, h.subscription, nil
-	}
-	if h.subscription == nil {
-		return 0, remaining, nil, ErrFanoutSignalLoopAuthority
-	}
-	return fanoutSignalReady, remaining, h.subscription, nil
+	return supervisedConsumerPhase(s.consumer.catalog.registry, s.heartbeat)
 }
 
 // runSignalLoop 业务作用：以一个读取主控和固定处理worker监督代次切换、停止及真实排干，绝不按通知数量派生goroutine。

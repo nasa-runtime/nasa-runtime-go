@@ -10,6 +10,8 @@ type FanoutReceiptRetryRequestDescription struct {
 	FanoutID             string
 	RootRunID            string
 	RootAttempt          int32
+	RootJobName          string
+	RootScheduleShard    uint32
 	SnapshotID           string
 	Seq                  int64
 	ShardTotal           int32

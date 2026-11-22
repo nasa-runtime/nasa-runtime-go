@@ -161,3 +161,5 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 `Layout.ScanFanoutDue`提供[Fanout桶到期索引只读扫描](nadis/job/README.md#fanout桶到期索引)，同一次服务端时刻返回三类分片候选与独立GC根候选，各组最多4096项。扫描不推进状态，后续动作须重新核对当前权威。
 
 `RuntimeProfile.NewFanoutReceiptRetryRequest`可从同一原Layout的根与分片观察冻结[Fanout回执重发请求](nadis/job/README.md#fanout回执重发请求)，保留创建时回执策略、原目标和消息；纯构造不访问Redis或发送通知。
+
+`RuntimeProfile.NewFanoutReceiptRetrier`提供[Fanout持久回执重发](nadis/job/README.md#fanout持久回执重发)：复验当前根和原assignment后推进到期回执，按冻结策略有界退避并发布原消息通知；结果无法确认时先停止新准入并保留独立未决责任。

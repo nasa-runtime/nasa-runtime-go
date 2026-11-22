@@ -73,6 +73,8 @@ func (p *RuntimeProfile) NewFanoutReceiptRetryRequest(root *FanoutRootRecord, sh
 		FanoutID:             strings.Clone(v.FanoutID),
 		RootRunID:            strings.Clone(v.RootRunID),
 		RootAttempt:          r.RootAttempt,
+		RootJobName:          strings.Clone(r.RootJobName),
+		RootScheduleShard:    r.RootScheduleShard,
 		SnapshotID:           strings.Clone(v.SnapshotID),
 		Seq:                  v.Seq,
 		ShardTotal:           v.ShardTotal,

@@ -1385,6 +1385,16 @@ CLEANED保留原身份与目标合同的固定控制投影、原到期和完整�
 桶动作发出后EOF、异常或无法解释的回包整体为`ErrFanoutBeginUnknown`，Node先进入保护并保留未决责任，Source持有至真实I/O、解析、defer及日志退出。当前证明失败不发送桶动作。已知迟到完整回包保留真实结局；后续完整采用不清除旧Unknown。没有自动补写、自动重发、暂存恢复循环或完整崩溃恢复能力。所有同来源写入者仍须遵守增强合同，现有Rust/Java协调器同source并行仍不支持。
 
 
+## Fanout回执重发请求
+
+`profile.NewFanoutReceiptRetryRequest(root, shard)`从同一原Layout读取的`FanoutRootRecord`和`FanoutShardRecord`冻结回执重发定位材料。根须为COMMITTED或WAITING_CHILDREN，分片须为AWAITING_RECEIPT、无owner或租约并带有原inbox消息；批次、普通根、成员数量、Worker、合同修订、Schema与Codec必须相容。相同公开描述或同名来源不能替代原记录的私有关联。
+
+结果`FanoutReceiptRetryRequest.Description()`包含原根attempt、完整分片寻址、目标Node与Startup、assignment、原消息、根冻结回执策略及确定IntentDigest。固定三键为原shard、receipts和目标notify频道，八参数依次为FanoutID、Seq、AssignmentEpoch、根ReceiptMaxRetries、根ReceiptTimeoutMillis、原PubSub发布命令、根FailurePolicy与当前运行参数的MaxScanIntervalMillis。请求保留完整运行配置和布局指纹形成的意图；目标消息、Startup、根策略或配置变化不会混为同一意图。
+
+构造纯本地执行，不读取时钟、借用Source、检查marker、访问Redis、发送通知或启动后台任务。控制材料最多MaxFanoutReceiptRetryRequestBytes（32KiB），仅复制有界控制字符串，不保留原分片业务正文。Description固定数组按值复制，默认JSON、格式化与结构日志不展开原坐标；反序列化不能恢复请求。无效材料返回ErrFanoutReceiptRetryRequest，空profile返回ErrRuntimeProfile。
+
+原记录只代表历史读取瞬间，构造不证明当前仍未接收、已经到期、目标仍兼容或允许发送。本请求入口只提供冻结材料；持久重发、计数、退避、陈旧索引处理及监视循环仍需独立动作和当前证据复验。
+
 ## Fanout桶到期索引
 
 `layout.ScanFanoutDue(ctx, bucket, limit)`在同一次Redis TIME观察下读取原桶的receipt、ready、lease和GC四类到期索引。bucket须属于冻结布局，limit为1至MaxFanoutDueScanItems（4096），分别约束每组；ctx须存活且剩余期限最多30秒。入口先只读复验已有布局marker，缺席或不符分别返回ErrLayoutUnconfirmed、ErrLayoutMismatch，不补建marker；两次读取不构成跨槽事务。

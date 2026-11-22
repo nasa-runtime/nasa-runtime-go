@@ -159,3 +159,5 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 显式重入的新创建根采用拒绝旧阶段控制和未知字段，保留合法Add进度及其后续Commit；各取消来源的私有权威保持独立。
 
 `Layout.ScanFanoutDue`提供[Fanout桶到期索引只读扫描](nadis/job/README.md#fanout桶到期索引)，同一次服务端时刻返回三类分片候选与独立GC根候选，各组最多4096项。扫描不推进状态，后续动作须重新核对当前权威。
+
+`RuntimeProfile.NewFanoutReceiptRetryRequest`可从同一原Layout的根与分片观察冻结[Fanout回执重发请求](nadis/job/README.md#fanout回执重发请求)，保留创建时回执策略、原目标和消息；纯构造不访问Redis或发送通知。

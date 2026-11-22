@@ -52,6 +52,7 @@ type FanoutRootRecordDescription struct {
 }
 
 type FanoutRootRecord struct {
+	keyspace    *keyspaceState
 	description *FanoutRootRecordDescription
 }
 
@@ -244,6 +245,7 @@ func (s *layoutState) parseFanoutRootRecord(fanoutID string, raw any) (*FanoutRo
 		return nil, ErrFanoutRootRecord
 	}
 	return &FanoutRootRecord{
+		keyspace: s.keyspace,
 		description: &FanoutRootRecordDescription{
 			Qualifier:            s.source.qualifier,
 			Namespace:            s.keyspace.config.Namespace,

@@ -1395,6 +1395,16 @@ CLEANED保留原身份与目标合同的固定控制投影、原到期和完整�
 
 原记录只代表历史读取瞬间，构造不证明当前仍未接收、已经到期、目标仍兼容或允许发送。持久动作由独立FanoutReceiptRetrier再次核对当前证据，监视循环由宿主显式装配。
 
+## Fanout已接收分片唤醒纯请求
+
+`profile.NewFanoutReadyPromotionRequest(root, shard)`从同一原Layout的根与分片观察冻结已接收分片的唤醒定位。根须为COMMITTED或WAITING_CHILDREN，分片须为RECEIVED、无owner和租约、有原inbox消息及正startVisibleAt；批次、普通根、成员数量、Worker、合同修订、Schema与Codec须一致。容量等待、已有Ready唤醒及业务RETRY的规范历史可以保留，正attempt须带原规范正整数token；这些历史不授予当前执行权。
+
+`FanoutReadyPromotionRequest.Description()`显式交付原普通根定位、分片、目标Node与Startup、assignment、原消息、接收重发及Ready计数、业务attempt与token、当前可见点和确定IntentDigest。固定三键为shard、ready和原目标notify频道，八参数依次为FanoutID、Seq、AssignmentEpoch、当前ReadyMaxWakeups、MinScanIntervalMillis、原PubSub发布命令、根FailurePolicy及MaxScanIntervalMillis。Ready预算来自完整RuntimeConfig，独立于根冻结的回执重发预算；ReadyMaxWakeups为零时仍可构造，不在本地提前裁决耗尽或到期。
+
+构造不读取时钟、检查marker、借用Source、访问Redis、记录日志、发送通知或启动后台。控制材料最多MaxFanoutReadyPromotionRequestBytes（32KiB），只复制有界控制字符串，不保留原观察或业务正文。Description固定数组按值复制，默认JSON、格式化与结构日志不展开控制定位，反序列化不能恢复私有请求。完整布局、运行配置、根策略和当前历史共同形成意图，改写副本或后续重新观察不改变旧请求。材料不相容返回ErrFanoutReadyPromotionRequest，空profile返回ErrRuntimeProfile。
+
+该入口只提供纯请求，不执行Ready持久推进、清理陈旧索引、重开容量窗口、改派目标或恢复租约。历史读取不证明当前状态、目标、时钟、索引或保留期限仍然有效，不能直接作为发布通知或开始业务的许可。
+
 ## Fanout持久回执重发
 
 `profile.NewFanoutReceiptRetrier()`纯构造独立协调域，`retrier.Retry(ctx, request)`使用同一私有Layout及完整运行配置形成的原FanoutReceiptRetryRequest。复制wrapper共享停止状态和未决账，不同实例各自保存责任；构造不访问Redis或启动后台。ctx须存活且剩余预算最多30秒。入口先只读复验已有布局和运行marker，不补建确认；最终同槽Lua核对当前原根、普通根路由、快照、投递计划与批次、目标进程、assignment、原消息、索引和根等待窗口。

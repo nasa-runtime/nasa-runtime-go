@@ -8,6 +8,8 @@
 
 Go 与 Rust 项目按相同的业务概念组织文档和组件，实际能力、公开 API 与配置各自以源码为准。Go 当前使用显式构造与接线，提供 MySQL 与 PostgreSQL Mapper 的强类型查询、写命令、参数化缓存和观测入口，以及固定来源的 SQLite 受信运行期 SQL 构造、强类型只读行与单列标量集合、首行查询、同步缓冲与只读游标消费、事务内写命令与typed RETURNING、原生窗口统计、逻辑调用及独立流统计和有界Prometheus与中立指标出口。RedisJob提供显式OrdinaryNode，完整登记及首次心跳后才开普通业务，保持DRAINING心跳直到真实排干后再注销。统一 YAML/feature 自动装配、Mapper 宏、Kafka、完整RedisJob Fanout运行时和完整 Saga 服务端尚未提供。各组件 README 明确支持范围，不能从相同名称推导全部能力等价。
 
+`profile.NewRuntimeNode(bindings, subscription, ordinaryWorkers, fanoutWorkers)`提供[普通与Fanout统一运行节点](nadis/job/README.md#普通与fanout统一运行节点)，两角色共用完整登记、心跳、业务容量及停止保护。全部订阅ACK、完整登记和首次心跳确认后才开放业务，真实排干后最后注销；持久ready重驱、receipt/watch及普通等待根聚合仍由宿主接线。
+
 SQLite已准备owner可显式移交[napp来源组件](napp/README.md#sqlite来源生命周期)，在开放依赖前执行同源迁移，并在原Prepare中绑定强类型Mapper。原资源、回调、日志和文件实际排干后才确认关闭。
 也可使用NewSQLiteSourceFactoryComponent或对应Batch资源声明固定文件选项，在Prepare同步打开；未交付owner的初始化异常同样由原应用保留实际收尾责任。
 原池四项指标可通过BindSQLiteConnectionPoolMetrics在原Prepare中绑定为只读Reader，再显式接入受管指标出口。

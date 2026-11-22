@@ -106,6 +106,7 @@ type runtimeProfileState struct {
 	maintenanceMu                sync.Mutex
 	maintenanceLoop              *maintenanceLoopState
 	ordinaryNode                 *ordinaryNodeState
+	runtimeNode                  *runtimeNodeState
 	fanoutSubscription           *fanoutSubscriptionState
 	fanoutSubscriptionGeneration uint64
 }

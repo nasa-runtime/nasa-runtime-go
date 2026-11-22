@@ -172,7 +172,8 @@ func (s *maintenanceLoopState) reserveMaintenanceLoop() error {
 	if s.stopped || s.admission.closed() || s.started && !s.active {
 		return ErrMaintenanceLoopStopped
 	}
-	if s.active || p.maintenanceLoop != nil || p.ordinaryNode != nil && p.ordinaryNode.maintenance != s {
+	// 节点已经保留的维护责任只能由其原子owner取得，不能与另一种节点或独立循环并行发布。
+	if s.active || p.maintenanceLoop != nil || p.ordinaryNode != nil && p.ordinaryNode.maintenance != s || p.runtimeNode != nil && p.runtimeNode.maintenance != s {
 		return ErrMaintenanceLoopBusy
 	}
 	// 唯一活动占用先于worker启动，直到其所有最终日志真实退出才允许其它句柄接替。

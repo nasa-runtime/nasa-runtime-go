@@ -76,9 +76,16 @@ func (p *dispatchPoll) readDispatch(parent context.Context) (reply *dispatchRead
 		return nil, err
 	}
 	if p.heartbeat != nil {
+		if s.dispatchReadClosed() {
+			completed = true
+			return nil, ErrHandlerAdmission
+		}
 		// 来源确认可能经过网络或外部hook；最终读取授权必须重新核对原监督，暂停不产生PEL未知。
 		if authorityErr := supervisedDispatchReadAuthority(s.catalog.registry, p.heartbeat); authorityErr != nil {
 			completed = true
+			if s.dispatchReadClosed() {
+				return nil, ErrHandlerAdmission
+			}
 			return nil, authorityErr
 		}
 	}

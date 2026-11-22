@@ -201,8 +201,14 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, hea
 		return nil, ErrHandlerNotFound
 	}
 	if heartbeat != nil {
+		if s.dispatchReadClosed() {
+			return nil, ErrHandlerAdmission
+		}
 		// 监督暂停不能通过原节点尚未完成的DRAINING发布窗口取得新的读取许可。
 		if err := supervisedDispatchReadAuthority(s.catalog.registry, heartbeat); err != nil {
+			if s.dispatchReadClosed() {
+				return nil, ErrHandlerAdmission
+			}
 			return nil, err
 		}
 	}
@@ -215,6 +221,9 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, hea
 	registry.mu.Unlock()
 	// 只接受完整ACTIVE登记和仍活跃的原节点证据，声明存在不等于当前进程拥有消费资格。
 	if !valid || remaining <= 0 {
+		if heartbeat != nil && s.dispatchReadClosed() {
+			return nil, ErrHandlerAdmission
+		}
 		return nil, ErrHandlerAuthority
 	}
 	s.mu.Lock()
@@ -246,6 +255,18 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, hea
 		nodeDeadline: now.Add(remaining),
 		cursor:       s.cursors[index],
 	}, nil
+}
+
+// dispatchReadClosed 业务作用：仅为尚未读取的受管流程核对本消费门禁，避免共享Registry关闭先于来源确认返回而误归因。
+// 参数说明: 无。
+// 返回：本消费或原执行器已经停止时为true；不取得业务许可、读取消息或把已经发送的I/O解释为未发生。
+func (s *dispatchConsumerState) dispatchReadClosed() bool {
+	s.mu.Lock()
+	s.executor.mu.Lock()
+	closed := s.stopped || s.admission.closed() || s.executor.stopped
+	s.executor.mu.Unlock()
+	s.mu.Unlock()
+	return closed
 }
 
 // StopAdmission 业务作用：先永久关闭消费、内部执行器及可选共同域的新准入，已有读取及业务保留真实排干与消息处置责任。

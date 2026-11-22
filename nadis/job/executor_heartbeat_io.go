@@ -60,7 +60,10 @@ func (r *ExecutorRegistry) Heartbeat(ctx context.Context, request *ExecutorHeart
 			}
 		}
 		if err != nil && !(h.recovery != nil && !sent) {
-			// 本次心跳失败后节点不再进入新业务，已有业务仍依原窗口排干。
+			// 失败先于诊断发布，使装配宿主能及时协作取消；独立执行器仍按原窗口保留真实退出责任。
+			if s.admission != nil {
+				s.admission.failed.Store(true)
+			}
 			s.admission.close()
 		}
 		s.observeHeartbeat(result, err)

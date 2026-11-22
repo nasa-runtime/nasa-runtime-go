@@ -21,6 +21,8 @@
 
 ## 连接与配置
 
+`profile.NewRuntimeNode(bindings, subscription, ordinaryWorkers, fanoutWorkers)`提供[普通与Fanout统一运行节点](job/README.md#普通与fanout统一运行节点)，共享全量Registry、唯一心跳及业务总容量，订阅恢复时共同暂停新读取，永久停止后保持Draining直到真实排干。宿主仍负责借用订阅、定义准备、持久提示重驱和普通等待根聚合。
+
 宿主创建 `go-redis/v9` 客户端，配置认证、TLS、连接池、I/O 期限及重试，再显式注入组件。这里没有统一的 Redis YAML 加载器或自动创建连接的应用目录。共享客户端必须有唯一关闭者，依赖它的任务真实退出后才关闭。
 
 Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 [Snowflake](SNOWFLAKE.md)。其它入口是否允许重试取决于命令幂等和未知结果的恢复协议，不能统一重放所有命令。

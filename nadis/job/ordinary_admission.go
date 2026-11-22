@@ -10,6 +10,7 @@ type ordinaryWorkAdmissionKey struct{}
 type ordinaryAdmission struct {
 	stopped   atomic.Bool
 	unsettled atomic.Bool
+	failed    atomic.Bool
 	done      chan struct{}
 }
 

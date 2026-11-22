@@ -72,7 +72,8 @@ func (n *OrdinaryNode) CleanupMetadata(ctx context.Context) (err error) {
 	s, p := n.state, n.state.profile
 	p.maintenanceMu.Lock()
 	s.mu.Lock()
-	if s.active || s.cleanup || p.ordinaryNode != nil {
+	// 新节点或独立维护已开始发布时，旧成员清理不能并行撤销同profile的运行责任。
+	if s.active || s.cleanup || p.ordinaryNode != nil || p.runtimeNode != nil || p.maintenanceLoop != nil {
 		s.mu.Unlock()
 		p.maintenanceMu.Unlock()
 		return ErrOrdinaryNodeBusy

@@ -152,7 +152,8 @@ func (s *ordinaryNodeState) reserveOrdinaryNode() error {
 	if s.admission.closed() || s.started && !s.active {
 		return ErrOrdinaryNodeStopped
 	}
-	if s.active || p.ordinaryNode != nil || p.maintenanceLoop != nil {
+	// 两种节点不能同时发布同profile的周期维护或能力，即使它们持有独立的构造句柄。
+	if s.active || p.ordinaryNode != nil || p.runtimeNode != nil || p.maintenanceLoop != nil {
 		return ErrOrdinaryNodeBusy
 	}
 	// 唯一占用覆盖启动、真实排干、注销和最终日志，不能按取消或迟到回执提前交接。

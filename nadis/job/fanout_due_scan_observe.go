@@ -7,7 +7,7 @@ import (
 
 // observeFanoutDueScan 业务作用：用固定有界分类记录扫描拒绝和恢复，不让正常候选轮次成为逐条业务日志。
 // 参数说明：
-// - err：扫描读取、原布局或记录解释的固定结果；nil表示四组都已完整验证。
+// - err：扫描读取、原布局或记录解释的固定结果；nil表示本次所选索引已完整验证。
 // 返回：锁外有限事件，不包含桶、namespace、成员、期限或底层错误，不宣称持久推进成功。
 func (s *layoutState) observeFanoutDueScan(err error) {
 	if err != nil {

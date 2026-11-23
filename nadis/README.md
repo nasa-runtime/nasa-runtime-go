@@ -198,7 +198,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `registry.NewFanoutHeartbeatSupervisor(subscription)`提供[更高订阅代次的恢复监督](job/README.md#fanout订阅恢复监督)。宿主完成候选订阅的真实全部ACK后，显式`RecoverSubscription`沿同一Registry连续心跳修订取得实际ACTIVE，再原子交接本地资格；FANOUT_UNREADY续期回执保持原保护和排干。Snapshot区分恢复尝试、完整回执与实际采用，显式排干、停止和未知事实不能被重连解除。
 
-`Layout.ScanFanoutDue`提供[Fanout桶到期索引只读扫描](job/README.md#fanout桶到期索引)，同一次服务端时刻返回三类分片候选与独立GC根候选，各组最多4096项。扫描不推进状态，后续动作须重新核对当前权威。
+`Layout.ScanFanoutDue`返回三类分片候选与独立GC根候选。`Layout.ScanFanoutWatchDue`单独选取看门狗到期根。每组最多4096项，实际推进时须重新核对当前状态。[Fanout桶到期索引](job/README.md#fanout桶到期索引)
 
 `RuntimeProfile.NewFanoutReceiptRetryRequest`可从同一原Layout的根与分片观察冻结[Fanout回执重发请求](job/README.md#fanout回执重发请求)，保留创建时回执策略、原目标和消息；纯构造不访问Redis或发送通知。
 

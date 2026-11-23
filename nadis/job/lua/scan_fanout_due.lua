@@ -1,7 +1,7 @@
--- 业务作用：用同一次服务端时刻只读取得原桶根数量与四类期限索引候选。
--- KEYS[1..5]：原桶roots、receipts、ready、leases、gc。
+-- 业务作用：用同一次服务端时刻只读取得原桶根数量，并独立选择根看门狗或四类期限候选。
+-- KEYS[1]：原桶 roots/watch。完整期限扫描额外传入 KEYS[2..5]：receipts、ready、leases、gc。
 -- ARGV[1]：每个期限索引的候选上限。
--- 返回：共同时间、根数量及四组nextScore、count、member和score；不删除、迁移或发布状态。
+-- 返回：共同时间、根数量及所选组的 nextScore、count、member 和 score；不删除、迁移或发布状态。
 
 local maxInteger = 9007199254740991
 for index = 1, #KEYS do
@@ -46,7 +46,8 @@ end
 
 local limit = tonumber(ARGV[1])
 local result = {string.format('%.0f', now), string.format('%.0f', redis.call('ZCARD', KEYS[1]))}
-for keyIndex = 2, #KEYS do
+local firstKey = #KEYS == 1 and 1 or 2
+for keyIndex = firstKey, #KEYS do
     local key = KEYS[keyIndex]
     local due = redis.call('ZRANGEBYSCORE', key, '-inf', now, 'WITHSCORES', 'LIMIT', 0, limit)
     local nextEntry = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')

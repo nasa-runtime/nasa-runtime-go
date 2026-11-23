@@ -32,24 +32,82 @@ func (s *layoutState) parseFanoutDueScan(raw any, bucket, limit uint32) (*Fanout
 		RootCount: count,
 	}
 	cursor := 2
-	var gc FanoutDueIndex
-	for position, index := range []*FanoutDueIndex{&v.Receipts, &v.Ready, &v.Leases, &gc} {
-		if err := s.parseFanoutDueIndex(fields, &cursor, index, bucket, limit, now, position == 3); err != nil {
+	for _, index := range []*FanoutDueIndex{&v.Receipts, &v.Ready, &v.Leases} {
+		if err := s.parseFanoutDueIndex(fields, &cursor, index, bucket, limit, now, false); err != nil {
 			return nil, err
 		}
 	}
-	v.GC.HasNext, v.GC.NextDueAt = gc.HasNext, gc.NextDueAt
-	v.GC.Entries = make([]FanoutDueRootEntry, len(gc.Entries))
-	for i, entry := range gc.Entries {
-		v.GC.Entries[i] = FanoutDueRootEntry{
-			FanoutID: entry.FanoutID,
-			DueAt:    entry.DueAt,
-		}
+	v.GC, err = s.parseFanoutDueRootIndex(fields, &cursor, bucket, limit, now)
+	if err != nil {
+		return nil, err
 	}
 	if cursor != len(fields) {
 		return nil, ErrFanoutDueScanRecord
 	}
 	return &FanoutDueSnapshot{description: v}, nil
+}
+
+// parseFanoutWatchDueScan 业务作用：在根看门狗的同次观察内核对根总数、最小分数与原桶到期成员。
+// 参数说明：
+// - raw：一次 roots/watch 扫描的完整回执。
+// - bucket：原冻结桶，成员必须属于此寻址域。
+// - limit：本次候选上限。
+// 返回：完整可复验的根候选快照；数量、成员或分数存在冲突则拒绝整个快照。
+func (s *layoutState) parseFanoutWatchDueScan(raw any, bucket, limit uint32) (*FanoutWatchDueSnapshot, error) {
+	fields, ok := raw.([]any)
+	if !ok || len(fields) < 4 || len(fields) > 4+2*int(limit) {
+		return nil, ErrFanoutDueScanRecord
+	}
+	now, err := fanoutDueNumber(fields[0])
+	if err != nil || now <= 0 {
+		return nil, ErrFanoutDueScanRecord
+	}
+	total, err := fanoutDueNumber(fields[1])
+	if err != nil {
+		return nil, err
+	}
+	cursor := 2
+	roots, err := s.parseFanoutDueRootIndex(fields, &cursor, bucket, limit, now)
+	if err != nil || cursor != len(fields) || int64(len(roots.Entries)) > total || roots.HasNext != (total > 0) {
+		return nil, ErrFanoutDueScanRecord
+	}
+	return &FanoutWatchDueSnapshot{
+		description: &FanoutWatchDueDescription{
+			Qualifier: s.source.qualifier,
+			Namespace: s.keyspace.config.Namespace,
+			Bucket:    bucket,
+			RedisNow:  now,
+			RootCount: total,
+			Roots:     roots,
+		},
+	}, nil
+}
+
+// parseFanoutDueRootIndex 业务作用：用共同成员和分数门禁解释 GC 或根看门狗坐标，禁止把分片成员当整根使用。
+// 参数说明：
+// - fields：原扫描回执，游标定位当前组。
+// - cursor：当前组的位置，完整解释后推进到下一组。
+// - bucket：原冻结桶。
+// - limit：当前组最大候选数量。
+// - now：同一次扫描的服务端时刻。
+// 返回：只有完整且有序的纯根坐标可形成根索引，失败不返回部分候选。
+func (s *layoutState) parseFanoutDueRootIndex(fields []any, cursor *int, bucket, limit uint32, now int64) (FanoutDueRootIndex, error) {
+	var raw FanoutDueIndex
+	if err := s.parseFanoutDueIndex(fields, cursor, &raw, bucket, limit, now, true); err != nil {
+		return FanoutDueRootIndex{}, err
+	}
+	index := FanoutDueRootIndex{
+		HasNext:   raw.HasNext,
+		NextDueAt: raw.NextDueAt,
+		Entries:   make([]FanoutDueRootEntry, len(raw.Entries)),
+	}
+	for i, entry := range raw.Entries {
+		index.Entries[i] = FanoutDueRootEntry{
+			FanoutID: entry.FanoutID,
+			DueAt:    entry.DueAt,
+		}
+	}
+	return index, nil
 }
 
 // parseFanoutDueIndex 业务作用：在实际回复和请求数量内解释一组索引，保留Redis同分数字典序与完整原寻址域。
@@ -60,7 +118,7 @@ func (s *layoutState) parseFanoutDueScan(raw any, bucket, limit uint32) (*Fanout
 // - bucket：原寻址桶，禁止成员跨桶混入。
 // - limit：本组最大候选数量。
 // - now：四组共享的已验证服务端时刻。
-// - rootOnly：GC使用纯根身份，其它三组使用分片身份，不能相互替代。
+// - rootOnly：根看门狗和GC使用纯根身份，收据、Ready和租约使用分片身份。
 // 返回：完整有序且自洽时nil；重复、污染、未到期、最小值不符或截断整体拒绝。
 func (s *layoutState) parseFanoutDueIndex(fields []any, cursor *int, index *FanoutDueIndex, bucket, limit uint32, now int64, rootOnly bool) error {
 	if len(fields)-*cursor < 2 {
@@ -93,7 +151,7 @@ func (s *layoutState) parseFanoutDueIndex(fields []any, cursor *int, index *Fano
 			return ErrFanoutDueScanRecord
 		}
 		var seq int64
-		// 清理索引定位整根，只有其余索引可携带seq，避免把分片误认成可清理桶。
+		// 根索引定位整根，不能把带有seq的分片成员解释为看门狗或清理坐标。
 		if rootOnly {
 			if len(member) != 32 {
 				return ErrFanoutDueScanRecord

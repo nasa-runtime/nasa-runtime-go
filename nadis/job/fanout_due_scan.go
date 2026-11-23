@@ -24,7 +24,30 @@ var scanFanoutDueScript string
 // - bucket：原冻结布局内的Fanout桶，不接收其它来源的自由索引键。
 // - limit：每个期限索引1至MaxFanoutDueScanItems的明确候选上限。
 // 返回：四组全部有效时交付独立快照；输入、布局或记录不成立整体拒绝，不补marker、授予租约或隐式重发通知。
-func (l *Layout) ScanFanoutDue(ctx context.Context, bucket, limit uint32) (snapshot *FanoutDueSnapshot, err error) {
+func (l *Layout) ScanFanoutDue(ctx context.Context, bucket, limit uint32) (*FanoutDueSnapshot, error) {
+	return scanFanoutIndexes(l, ctx, bucket, limit, false, (*layoutState).parseFanoutDueScan)
+}
+
+// ScanFanoutWatchDue 业务作用：在原桶的 roots/watch 索引内选取已到期根，供根观察与对账协调器确定候选顺序。
+// 参数说明：
+// - ctx：存活且剩余最多30秒的调用预算，覆盖只读确认、扫描和诊断的真实退出。
+// - bucket：原冻结布局内的 Fanout 桶。
+// - limit：1至MaxFanoutDueScanItems的候选上限。
+// 返回：同次服务端时刻、根索引总数、最小分数和有界候选；布局、时钟或候选不成立时整体拒绝。候选不保证根仍存在，后续推进必须复验当前状态。
+func (l *Layout) ScanFanoutWatchDue(ctx context.Context, bucket, limit uint32) (*FanoutWatchDueSnapshot, error) {
+	return scanFanoutIndexes(l, ctx, bucket, limit, true, (*layoutState).parseFanoutWatchDueScan)
+}
+
+// scanFanoutIndexes 业务作用：在共同的只读确认与来源责任内扫描原桶索引，按入口的固定合同解释整个回执。
+// 参数说明：
+// - l：冻结布局，决定私有来源和桶键。
+// - ctx：本次扫描与解释共享的存活预算。
+// - bucket：原冻结布局内的 Fanout 桶。
+// - limit：每组候选上限。
+// - watchOnly：选择只读 roots/watch；否则读取根总数与四类期限索引。
+// - parse：入口固定的回执解释，必须在释放来源额度前结束。
+// 返回：通过整批验证的快照或固定错误；不补建布局证据，不推进任何索引状态。
+func scanFanoutIndexes[T any](l *Layout, ctx context.Context, bucket, limit uint32, watchOnly bool, parse func(*layoutState, any, uint32, uint32) (*T, error)) (snapshot *T, err error) {
 	if l == nil || l.state == nil {
 		return nil, ErrLayout
 	}
@@ -97,17 +120,15 @@ func (l *Layout) ScanFanoutDue(ctx context.Context, bucket, limit uint32) (snaps
 		completed = true
 		return nil, err
 	}
-	raw, commandErr = s.source.client.Eval(ctx, scanFanoutDueScript, []string{
-		indexes.Roots,
-		indexes.Receipts,
-		indexes.Ready,
-		indexes.Leases,
-		indexes.GC,
-	}, strconv.FormatUint(uint64(limit), 10)).Result()
+	keys := []string{indexes.Roots}
+	if !watchOnly {
+		keys = append(keys, indexes.Receipts, indexes.Ready, indexes.Leases, indexes.GC)
+	}
+	raw, commandErr = s.source.client.Eval(ctx, scanFanoutDueScript, keys, strconv.FormatUint(uint64(limit), 10)).Result()
 	if commandErr != nil {
 		err = ErrFanoutDueScanRead
 	} else {
-		snapshot, err = s.parseFanoutDueScan(raw, bucket, limit)
+		snapshot, err = parse(s, raw, bucket, limit)
 	}
 	if ctx.Err() != nil {
 		snapshot, err = nil, ErrLayoutContext

@@ -1435,6 +1435,10 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 ## Fanout持久回执重发
 
+`profile.NewFanoutMonitor(catalog)` 使用同一运行实例的 Worker 声明冻结回执看门责任。`monitor.SweepReceipts(ctx, bucket)` 在一次有界调用内扫描原桶的到期回执，并逐片复验当前消息和截止。严格快照继续退避，尽力策略在耗尽后跳过，故障改派策略选择其它兼容目标后投递当前新代次，或让原片进入能力等待。
+
+来自同一监视器的各轮串行。结果交付已经确认的观察、重发、跳过、改派和能力等待计数。发生未知持久写入时，本监视实例关闭新准入。宿主从持久状态核对原动作后可创建新的实例。新分配已经建立而投递失败时，该分配仍保留待收件责任。
+
 `profile.NewFanoutReceiptRetrier()`纯构造独立协调域，`retrier.Retry(ctx, request)`使用同一私有Layout及完整运行配置形成的原FanoutReceiptRetryRequest。复制wrapper共享停止状态和未决账，不同实例各自保存责任；构造不访问Redis或启动后台。ctx须存活且剩余预算最多30秒。入口先只读复验已有布局和运行marker，不补建确认；最终同槽Lua核对当前原根、普通根路由、快照、投递计划与批次、目标进程、assignment、原消息、索引和根等待窗口。
 
 当前动作处理最多1024成员批次的初始及改派分配。AWAITING_RECEIPT分片须保留完整投递材料、合法计数与有效当前截止，执行者、租期及活动执行索引须已退出。初始分配还要求无fence，改派可保留原根的历史fence。控制包沿原三键八参数前缀，正代次另带当前inbox与物理分片RunID；总量最多32KiB。改派重发前核对当前消息确实存在并且计数与截止仍等于冻结观察，随后只发布当前原消息。发布前核对整数运算及键保留期限，时刻溢出或TTL不足在首写前拒绝。

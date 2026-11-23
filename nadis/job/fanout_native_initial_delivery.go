@@ -13,6 +13,14 @@ var readNativeFanoutInitialDeliveryScript string
 //go:embed lua/read_native_fanout_initial_wait.lua
 var readNativeFanoutInitialWaitScript string
 
+type nativeInitialDeliveryObservation struct {
+	description FanoutInitialDeliveryWindowDescription
+	targets     []FanoutDeliveryTarget
+	keys        []string
+	arguments   []any
+	started     time.Time
+}
+
 // ReadNativeFanoutInitialDeliveryWindow 业务作用：读取以共同原生合同建立的原冻结快照、已发范围与下一首投批次。
 // 参数说明：
 // - ctx：覆盖两槽只读证据核对的同一实际期限，剩余最多30秒。
@@ -23,15 +31,8 @@ func (p *RuntimeProfile) ReadNativeFanoutInitialDeliveryWindow(ctx context.Conte
 		return nil, ErrRuntimeProfile
 	}
 	s := p.state
-	if root == nil || root.keyspace != s.layout.keyspace || root.description == nil {
-		return nil, ErrFanoutInitialDeliveryInput
-	}
-	v := *root.description
-	cfg := s.description.Config
-	if (v.State != FanoutRootCommitted && v.State != FanoutRootWaitingChildren) ||
-		v.ShardTotal < 1 || v.ShardTotal > cfg.FanoutMaxMembers || v.ShardTotal > MaxSnapshotMembers ||
-		v.DeliveryCursor < 0 || v.DeliveryCursor > v.ShardTotal {
-		return nil, ErrFanoutInitialDeliveryInput
+	if err := s.checkNativeFanoutInitialDeliveryRoot(root); err != nil {
+		return nil, err
 	}
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
@@ -49,9 +50,29 @@ func (p *RuntimeProfile) ReadNativeFanoutInitialDeliveryWindow(ctx context.Conte
 			window, err = nil, ErrFanoutInitialDeliveryRead
 		}
 	}()
-	window, err = s.readNativeFanoutInitialDeliveryWindow(ctx, v)
+	observation, err := s.readNativeFanoutInitialDeliveryWindow(ctx, *root.description)
 	completed = true
-	return window, err
+	if err != nil || observation == nil {
+		return nil, err
+	}
+	return &FanoutInitialDeliveryWindow{description: observation.description}, nil
+}
+
+// checkNativeFanoutInitialDeliveryRoot 业务作用：确认原生首投入口接受的是本布局仍开放且游标在范围内的原根。
+// 参数说明：
+// - root：待核对来源、状态和范围的原根观察。
+// 返回：本布局开放根校验成功，否则拒绝在该范围读取或发布。
+func (s *runtimeProfileState) checkNativeFanoutInitialDeliveryRoot(root *FanoutRootRecord) error {
+	if root == nil || root.keyspace != s.layout.keyspace || root.description == nil {
+		return ErrFanoutInitialDeliveryInput
+	}
+	v := root.description
+	if (v.State != FanoutRootCommitted && v.State != FanoutRootWaitingChildren) ||
+		v.ShardTotal < 1 || v.ShardTotal > s.description.Config.FanoutMaxMembers || v.ShardTotal > MaxSnapshotMembers ||
+		v.DeliveryCursor < 0 || v.DeliveryCursor > v.ShardTotal {
+		return ErrFanoutInitialDeliveryInput
+	}
+	return nil
 }
 
 // readNativeFanoutInitialDeliveryWindow 业务作用：在同一来源额度内读取冻结快照，再以声明键精确核对物理前缀与普通根等待。
@@ -59,7 +80,7 @@ func (p *RuntimeProfile) ReadNativeFanoutInitialDeliveryWindow(ctx context.Conte
 // - ctx：已取得来源额度后的原期限。
 // - root：来源、根尝试和原游标已经受检的开放根。
 // 返回：有界只读观察或确切拒绝，任一槽失败时不交付部分窗口。
-func (s *runtimeProfileState) readNativeFanoutInitialDeliveryWindow(ctx context.Context, root FanoutRootRecordDescription) (*FanoutInitialDeliveryWindow, error) {
+func (s *runtimeProfileState) readNativeFanoutInitialDeliveryWindow(ctx context.Context, root FanoutRootRecordDescription) (*nativeInitialDeliveryObservation, error) {
 	if err := s.readFanoutDeliveryMarkers(ctx); err != nil {
 		return nil, err
 	}
@@ -110,14 +131,15 @@ func (s *runtimeProfileState) readNativeFanoutInitialDeliveryWindow(ctx context.
 	if err != nil {
 		return nil, ErrFanoutInitialDeliveryRead
 	}
-	window, err := s.parseNativeFanoutInitialDelivery(k, root, snapshot, raw)
-	if err != nil || window == nil {
+	observation, err := s.parseNativeFanoutInitialDelivery(k, root, snapshot, raw)
+	if err != nil || observation == nil {
 		return nil, err
 	}
-	if err := s.readNativeFanoutInitialWait(ctx, k, root, &window.description, started); err != nil {
+	if err := s.readNativeFanoutInitialWait(ctx, k, root, &observation.description, started); err != nil {
 		return nil, err
 	}
-	return window, nil
+	observation.keys, observation.arguments, observation.started = keys, args, started
+	return observation, nil
 }
 
 // nativeFanoutInitialDeliveryPacket 业务作用：从原范围和冻结成员派生所有显式同桶键，供 Cluster 核对原收件。
@@ -182,7 +204,7 @@ func (s *runtimeProfileState) nativeFanoutInitialDeliveryPacket(k *Keyspace, roo
 // 返回：只读待发窗口、完整已投递的空结果或明确拒绝。
 func (s *runtimeProfileState) parseNativeFanoutInitialDelivery(k *Keyspace, root FanoutRootRecordDescription, snapshot ClusterSnapshotDescription,
 	raw any,
-) (*FanoutInitialDeliveryWindow, error) {
+) (*nativeInitialDeliveryObservation, error) {
 	fields, ok := raw.([]any)
 	if !ok || len(fields) == 0 {
 		return nil, ErrFanoutInitialDeliveryRecord
@@ -237,20 +259,23 @@ func (s *runtimeProfileState) parseNativeFanoutInitialDelivery(k *Keyspace, root
 	if want == root.DeliveryCursor {
 		return nil, nil
 	}
-	return &FanoutInitialDeliveryWindow{description: FanoutInitialDeliveryWindowDescription{
-		FanoutID:         root.FanoutID,
-		Bucket:           root.Bucket,
-		RootRunID:        root.RootRunID,
-		Cursor:           root.DeliveryCursor,
-		NextCursor:       want,
-		ShardTotal:       root.ShardTotal,
-		CommittedAt:      committed,
-		CreateDeadlineAt: creation,
-		CommitEventID:    event,
-		SnapshotID:       snapshot.SnapshotID,
-		BucketObservedAt: observed,
-		Targets:          targets[root.DeliveryCursor:want],
-	}}, nil
+	return &nativeInitialDeliveryObservation{
+		description: FanoutInitialDeliveryWindowDescription{
+			FanoutID:         root.FanoutID,
+			Bucket:           root.Bucket,
+			RootRunID:        root.RootRunID,
+			Cursor:           root.DeliveryCursor,
+			NextCursor:       want,
+			ShardTotal:       root.ShardTotal,
+			CommittedAt:      committed,
+			CreateDeadlineAt: creation,
+			CommitEventID:    event,
+			SnapshotID:       snapshot.SnapshotID,
+			BucketObservedAt: observed,
+			Targets:          targets[root.DeliveryCursor:want],
+		},
+		targets: targets,
+	}, nil
 }
 
 // readNativeFanoutInitialWait 业务作用：用原普通槽实际等待截止界定首投观察，不重算等待起点。

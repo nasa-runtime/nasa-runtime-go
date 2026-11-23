@@ -4,6 +4,7 @@
 -- 返回：原快照或有界首投窗口；陈旧、部分投递和不相容的持久合同分别拒绝。
 local maximum, root = 9007199254740991, KEYS[1]
 local oversized = false
+local writing = false
 
 -- field 业务作用：限制从持久业务记录取出的字段长度，异常正文不能进入观察结果。
 -- 参数说明：
@@ -45,6 +46,10 @@ local state = field(root, 'state', 32)
 if field(root, 'fanoutId', 32) ~= ARGV[1] or (state ~= 'COMMITTED' and state ~= 'WAITING_CHILDREN') then
     return {oversized and 'RECORD' or 'STALE'}
 end
+-- 已越过原生写入边界的批次保留自己的未决责任，不能从空收件推断允许重发。
+if redis.call('HEXISTS', root, 'nativeDeliveryPendingCursor') == 1 then
+    return {'UNSETTLED'}
+end
 -- 已出现独立提交或发布账时，使用对应原合同，不能把缺字段解释为可采用的原生记录。
 for _, name in ipairs({'rootPrepareIntentDigest', 'beginIntentDigest', 'commitIntentDigest', 'shardPlanDigest',
         'deliveryPlanIntentDigest', 'deliveryRootProof', 'deliveryRootProofDigest', 'deliveryPendingIndex',
@@ -65,8 +70,13 @@ end
 local total, cursor, batch = integer(ARGV[11]), integer(ARGV[12]), integer(ARGV[13])
 local drift, protocol, bodyLimit, totalLimit = integer(ARGV[14]), integer(ARGV[15]), integer(ARGV[16]), integer(ARGV[17])
 if not total or total < 1 or total > 1024 or not cursor or cursor > total or not batch or batch < 1 or batch > 1024
-        or not drift or not protocol or protocol < 1 or not bodyLimit or bodyLimit < 1 or not totalLimit or totalLimit < bodyLimit
-        or #KEYS ~= 4 + 2 * total or #ARGV ~= 23 + total then
+        or not drift or not protocol or protocol < 1 or not bodyLimit or bodyLimit < 1 or not totalLimit or totalLimit < bodyLimit then
+    return {'RECORD'}
+end
+local endCursor = math.min(total, cursor + batch)
+local baseKeys, baseArgs = 4 + 2 * total, 23 + total
+if (writing and (cursor == endCursor or #KEYS ~= baseKeys + endCursor - cursor or #ARGV ~= baseArgs + 9 + 4 * total))
+        or (not writing and (#KEYS ~= baseKeys or #ARGV ~= baseArgs)) then
     return {'RECORD'}
 end
 local names = {'fanoutId', 'rootRunId', 'rootAttempt', 'rootJobName', 'rootScheduleShard', 'schedulerQualifier',
@@ -128,7 +138,6 @@ if not event then
     return {'RECORD'}
 end
 
-local endCursor = math.min(total, cursor + batch)
 local rows, encodedBytes = {}, 0
 for seq = 0, total - 1 do
     local shard, inbox = KEYS[5 + 2 * seq], KEYS[6 + 2 * seq]
@@ -188,15 +197,17 @@ for seq = 0, total - 1 do
         end
         rows[seq + 1] = {coordinate, target, startup, heartbeat, execution, origin, envelope[8]}
     else
-        -- 游标之后存在任何收件字段或回执索引意味着原批只写了一部分，不能作为待发计划返回。
-        if message or deadlineText or score or oversized then
+        -- 原目标只承接一个初始分片。已存在的 inbox 即使尚未登记消息，也可能是中断的首写。
+        local inboxType = redis.call('TYPE', inbox).ok
+        if message or deadlineText or score or oversized or inboxType == 'stream' then
             return {'UNSETTLED'}
         end
-        if shardState ~= 'AWAITING_RECEIPT' or attempt ~= 0 or epoch ~= 0 or count ~= 1
+        if inboxType ~= 'none' or shardState ~= 'AWAITING_RECEIPT' or attempt ~= 0 or epoch ~= 0 or count ~= 1
                 or field(shard, 'receiptRetryCount', 1) ~= '0' or field(shard, 'readyWakeupCount', 1) ~= '0' then
             return {'RECORD'}
         end
         rows[seq + 1] = {coordinate, target, startup, heartbeat, execution, origin}
     end
 end
+-- NATIVE_INITIAL_DELIVERY_WRITE
 return {'OK', string.format('%.0f', now), committedText, string.format('%.0f', creation), event, tostring(endCursor), rows}

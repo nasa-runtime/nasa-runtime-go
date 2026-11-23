@@ -114,13 +114,18 @@ local rootAttempt = integer(ARGV[13], false)
 local oldReceiptCount, oldDeadline = integer(ARGV[30], true), integer(ARGV[31], false)
 local oldAttempt, oldCount, oldVisible = integer(ARGV[32], true), integer(ARGV[34], true), integer(ARGV[35], false)
 local maxSummary = integer(ARGV[39], false)
-if not total or total > 1024 or not seq or seq >= total or ARGV[3] ~= '0' or ARGV[25] ~= '1'
+local requestedEpoch, assignments = integer(ARGV[3], true), integer(ARGV[25], false)
+local reassigned = requestedEpoch and requestedEpoch > 0
+if not total or total > 1024 or not seq or seq >= total or not requestedEpoch or not assignments
+        or assignments > 2147483647 or assignments - 1 > requestedEpoch
+        or (reassigned and (ARGV[7] ~= 'REASSIGN_ON_FAILURE' or oldReceiptCount ~= 0))
         or not maxWakeups or maxWakeups > 2147483647 or not baseDelay or not maxDelay or baseDelay > maxDelay
         or not maxWait or not batch or batch > 1024 or not maxPayload or maxPayload > 16777216
         or not rootAttempt or rootAttempt > 2147483647 or not oldCount or oldCount > 2147483647 or not oldDeadline
         or not oldReceiptCount or oldReceiptCount > 2147483647 or not oldAttempt or oldAttempt > 2147483647
         or not oldVisible or not maxSummary or maxSummary > 16777216
-        or (oldAttempt == 0 and ARGV[33] ~= '') or (oldAttempt > 0 and not integer(ARGV[33], false))
+        or (oldAttempt == 0 and ARGV[33] ~= '')
+        or (oldAttempt > 0 and not (reassigned and ARGV[33] == '') and not integer(ARGV[33], false))
         or (ARGV[6] ~= 'PUBLISH' and ARGV[6] ~= 'SPUBLISH')
         or (ARGV[7] ~= 'BEST_EFFORT' and ARGV[7] ~= 'REASSIGN_ON_FAILURE' and ARGV[7] ~= 'STRICT_SNAPSHOT') then
     return {'LIMIT'}
@@ -324,7 +329,8 @@ for _, id in ipairs(ledger[5]) do
         return {'INTENT_MISMATCH'}
     end
 end
-if ledger[5][seq - begin + 1] ~= ARGV[26]
+-- 正代次仍沿本物理位置的首投账复验原计划，当前消息另按目标和代次复验。
+if (not reassigned and ledger[5][seq - begin + 1] ~= ARGV[26])
         or field(shard, 'shardPlanDigest', 64) ~= planDigest
         or field(shard, 'shardBatchDigest', 64) ~= field(root, 'shardBatch:' .. tostring(batchIndex), 64) then
     return {failure or 'INTENT_MISMATCH'}
@@ -350,15 +356,17 @@ if not at or at < delivered or at > now or not visible or visible < at
         or not attempt or attempt > 2147483647 or not count or count > 2147483647
         or not receiptCount or receiptCount > 2147483647 or not deadline
         or (policy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptRetries)
-        or (receiptCount == 0 and deadline ~= originalDeadline)
-        or (receiptCount > 0 and deadline <= originalDeadline)
+        or (not reassigned and (receiptCount == 0 and deadline ~= originalDeadline
+            or receiptCount > 0 and deadline <= originalDeadline))
+        or (reassigned and (receiptCount ~= 0 or deadline - timeout < delivered or deadline - timeout > at))
         or field(shard, 'receivedByExecutorId', #receiver) ~= receiver
         or field(shard, 'originExecutorId', #ARGV[36]) ~= ARGV[36]
         or field(shard, 'targetHeartbeatRevision', #ARGV[37]) ~= ARGV[37]
         or not integer(ARGV[37], false) or not hexadecimal(ARGV[38], 32)
         or (capacityText and (not capacity or capacity < at or capacity > now or visible < capacity))
-        or (attempt == 0 and (token or fence))
-        or (attempt > 0 and (not integer(token, false) or token ~= fence or not started or started < at or started > now))
+        or (not reassigned and attempt == 0 and (token or fence))
+        or (attempt > 0 and (not reassigned or state ~= 'RECEIVED')
+            and (not integer(token, false) or token ~= fence or not started or started < at or started > now))
         or receiptScore then
     return {failure or 'STORAGE_MISMATCH'}
 end
@@ -430,39 +438,53 @@ local fields = {'fanoutId', 'rootRunId', 'schedulerQualifier', 'protocolVersion'
     'parameterPayload', 'state', 'attempt', 'assignmentEpoch', 'assignmentCount', 'receiptRetryCount',
     'readyWakeupCount', 'shardPlanDigest', 'shardBatchDigest', 'inboxMessageId', 'receiptDeadlineAt',
     'receivedByExecutorId', 'receivedAt', 'startVisibleAt'}
-local historyFields, historyValid, expiredRetry = 0, true, false
-if attempt > 0 then
-    local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
-    local retry = summary and field(shard, 'resultCode', 5) == 'RETRY'
-        and redis.call('HSTRLEN', shard, 'resultSummary') <= maxSummary
-    expiredRetry = field(shard, 'errorType', 13) == 'LEASE_EXPIRED'
-    local bareExpiry = expiredRetry and not summary and redis.call('HEXISTS', shard, 'resultCode') == 0
-    historyFields = 4 + (bareExpiry and 1 or (expiredRetry and 3 or 2))
-    historyValid = bareExpiry or retry and (not expiredRetry or attempt > 1)
-end
 if not present(shard, fields)
-        or redis.call('HLEN', shard) ~= #fields + historyFields + (capacityText and 1 or 0)
-        or tonumber(readyScore) ~= visible or leaseScore
         or redis.call('HSTRLEN', shard, 'parameterPayload') > math.floor((maxPayload + 2) / 3) * 4 then
     return {failure or 'STORAGE_MISMATCH'}
 end
-if attempt == 0 then
-    -- 非容量等待的正计数必须有真实可见性推进，孤立计数不能凭空得到新的发布资格。
-    if not capacity and (at > maximum - baseDelay
-            or (count == 0 and visible ~= at + baseDelay) or (count > 0 and visible <= at + baseDelay)) then
-        return {'STORAGE_MISMATCH'}
+local historicalMessageExit
+if reassigned then
+    -- PENDING_REASSIGNMENT
+    -- 原根只固定初投物理位置；当前唤醒须沿本代次退避或首次交接的真实 Ready、接收者及已退出权威。
+    if not reassignedHandoff(shard, currentEpoch, integer(fence, false), now, delivered, timeout, receiptScore,
+            readyScore, leaseScore, baseDelay, nil, state) or redis.call('HSTRLEN', shard, 'resultSummary') > maxSummary then
+        return {failure or 'STORAGE_MISMATCH'}
     end
-elseif started >= visible or (capacity and capacity < started)
-        or field(shard, 'owner', 0) ~= '' or field(shard, 'leaseUntil', 0) ~= ''
-        or not historyValid then
-    -- 已过期的接收者仍需真实旧尝试和空租约；唤醒不会借过期归因生成新的执行权。
-    return {failure or 'STORAGE_MISMATCH'}
+    historicalMessageExit = token ~= ''
+else
+    local historyFields, historyValid, expiredRetry = 0, true, false
+    if attempt > 0 then
+        local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
+        local retry = summary and field(shard, 'resultCode', 5) == 'RETRY'
+            and redis.call('HSTRLEN', shard, 'resultSummary') <= maxSummary
+        expiredRetry = field(shard, 'errorType', 13) == 'LEASE_EXPIRED'
+        local bareExpiry = expiredRetry and not summary and redis.call('HEXISTS', shard, 'resultCode') == 0
+        historyFields = 4 + (bareExpiry and 1 or (expiredRetry and 3 or 2))
+        historyValid = bareExpiry or retry and (not expiredRetry or attempt > 1)
+    end
+    if redis.call('HLEN', shard) ~= #fields + historyFields + (capacityText and 1 or 0)
+            or tonumber(readyScore) ~= visible or leaseScore then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
+    if attempt == 0 then
+        -- 非容量等待的正计数必须有真实可见性推进，孤立计数不能凭空得到新的发布资格。
+        if not capacity and (at > maximum - baseDelay
+                or (count == 0 and visible ~= at + baseDelay) or (count > 0 and visible <= at + baseDelay)) then
+            return {'STORAGE_MISMATCH'}
+        end
+    elseif started >= visible or (capacity and capacity < started)
+            or field(shard, 'owner', 0) ~= '' or field(shard, 'leaseUntil', 0) ~= ''
+            or not historyValid then
+        -- 已过期的接收者仍需真实旧尝试和空租约；唤醒不会借过期归因生成新的执行权。
+        return {failure or 'STORAGE_MISMATCH'}
+    end
+    historicalMessageExit = expiredRetry
 end
--- 通知携带原持久投递定位。原生领取已经删除原消息时，只能沿已复验的过期重试及原消费组重新唤醒。
+-- 通知携带当前持久投递定位。原生领取已经删除原消息时，只能沿已复验的执行历史和原消费组重新唤醒。
 local messages = redis.call('XRANGE', inbox, ARGV[26], ARGV[26], 'COUNT', 1)
 local original = {'fanoutId', ARGV[1], 'seq', ARGV[2], 'assignmentEpoch', ARGV[3],
     'shardRunId', ARGV[38], 'schedulerQualifier', ARGV[9]}
-if #messages == 0 and expiredRetry then
+if #messages == 0 and historicalMessageExit then
     -- 空ID范围只检查固定组仍存在，失去原组时保留当前索引，不创建组或重写共享消息。
     local pending = redis.pcall('XPENDING', inbox, 'redis-job-fanout', '0-0', '0-0', 1)
     if type(pending) ~= 'table' or pending.err then

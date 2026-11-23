@@ -3,12 +3,15 @@ package job
 import (
 	"context"
 	_ "embed"
+	"strings"
 )
 
 //go:embed lua/promote_fanout_ready.lua
 var promoteFanoutReadyScript string
 
-// Promote 业务作用：在当前完整桶与原初始assignment门禁下唤醒到期分片或清理同一后继状态的陈旧Ready坐标。
+var promoteReassignedFanoutReadyScript = strings.Replace(promoteFanoutReadyScript, "-- PENDING_REASSIGNMENT", verifyPendingFanoutReassignmentScript, 1)
+
+// Promote 业务作用：在当前完整桶与当前assignment门禁下唤醒到期分片或清理同一后继状态的陈旧Ready坐标。
 // 参数说明：
 // - ctx：存活且剩余最多30秒的总预算，覆盖Source、marker复验、提交、解释及诊断真实退出。
 // - request：同原私有来源与完整配置形成的Ready请求，仅冻结定位，不单独授予当前发布权。
@@ -85,7 +88,11 @@ func (r *FanoutReadyPromoter) Promote(ctx context.Context, request *FanoutReadyP
 		completed = true
 		return nil, ErrFanoutReadyPromotionClosed
 	}
-	raw, commandErr := s.profile.layout.source.client.Eval(ctx, promoteFanoutReadyScript, keys, args...).Result()
+	script := promoteFanoutReadyScript
+	if intent.description.AssignmentEpoch > 0 {
+		script = promoteReassignedFanoutReadyScript
+	}
+	raw, commandErr := s.profile.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if commandErr != nil {
 		err = ErrFanoutReadyPromotionUnknown
 	} else {

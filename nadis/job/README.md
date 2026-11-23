@@ -1407,7 +1407,7 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 ## Fanout已接收分片唤醒纯请求
 
-`profile.NewFanoutReadyPromotionRequest(root, shard)`从同一原Layout的根与分片观察冻结已接收分片的唤醒定位。根须为COMMITTED或WAITING_CHILDREN，分片须为RECEIVED、无owner和租约、有原inbox消息及正startVisibleAt；批次、普通根、成员数量、Worker、合同修订、Schema与Codec须一致。容量等待、已有Ready唤醒及业务RETRY的规范历史可以保留，正attempt须带原规范正整数token；这些历史不授予当前执行权。
+`profile.NewFanoutReadyPromotionRequest(root, shard)`从同一原Layout的根与分片观察冻结已接收分片的唤醒定位。根须为COMMITTED或WAITING_CHILDREN，分片须为RECEIVED、无owner和租约、有当前inbox消息坐标及正startVisibleAt，批次、普通根、成员数量、Worker、合同修订、Schema与Codec须一致。容量等待、已有Ready唤醒及业务RETRY的规范历史可以保留。已做过本代次执行的重试保留规范正整数token，改派首次待领保留旧attempt且当前token为空。历史定位只用于复验。
 
 `FanoutReadyPromotionRequest.Description()`显式交付原普通根定位、分片、目标Node与Startup、assignment、原消息、接收重发及Ready计数、业务attempt与token、当前可见点和确定IntentDigest。固定三键为shard、ready和原目标notify频道，八参数依次为FanoutID、Seq、AssignmentEpoch、当前ReadyMaxWakeups、MinScanIntervalMillis、原PubSub发布命令、根FailurePolicy及MaxScanIntervalMillis。Ready预算来自完整RuntimeConfig，独立于根冻结的回执重发预算；ReadyMaxWakeups为零时仍可构造，不在本地提前裁决耗尽或到期。
 
@@ -1417,7 +1417,7 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 ## Fanout持久Ready唤醒
 
-`profile.NewFanoutReadyPromoter()`建立独立执行域。宿主可用`ScanFanoutDue`找出Ready候选，重新读取当前根和分片，构造`FanoutReadyPromotionRequest`，再调用`promoter.Promote(ctx, request)`。调用共用最多30秒的存活预算。在当前初始分配、原根等待窗口、接收历史、原inbox消息和Ready索引齐备时，原子推进唤醒计数、可见时刻与Ready分数，然后通知原目标。业务重试结果和接收身份保留，领取方仍须验证当前执行权。唤醒方不创建消息、改变分配或授予租约。
+`profile.NewFanoutReadyPromoter()`建立独立执行域。宿主可用`ScanFanoutDue`找出Ready候选，重新读取当前根和分片，构造`FanoutReadyPromotionRequest`，再调用`promoter.Promote(ctx, request)`。调用共用最多30秒的存活预算。当前分配、原根等待窗口、接收历史、inbox消息和Ready索引齐备时，原子推进唤醒计数、可见时刻与Ready分数，然后通知当前目标。改派代次的已执行重试如由原生运行时确认并删除消息，须持有完整重试历史及现存原消费组。业务重试结果和接收身份保留，领取方仍须验证当前执行权。唤醒方不创建消息、改变分配或授予租约。
 
 `FanoutReadyPromotionResult.Description()`交付`Code`、`Count`与`NextVisibleAt`。`OK`交付新计数和可见点，`NOT_DUE`交付当前可见点。普通策略达到唤醒上限后，已有容量证据返回`CAPACITY_EXHAUSTED`，其它返回`WAKEUP_EXHAUSTED`，两类结果均保留原状态。严格快照保留原目标，超限后按`MinScanIntervalMillis × 2^min(计数－ReadyMaxWakeups, 16)`退避，并受`MaxScanIntervalMillis`约束。宿主负责后续耗尽裁决、watch和普通等待根聚合。
 

@@ -2,7 +2,7 @@ package job
 
 import "strconv"
 
-// packet 业务作用：将原唤醒坐标与同槽根、原消息和恢复索引绑定，拒绝外来来源或尚未支持的改派状态。
+// packet 业务作用：将当前代次的唤醒坐标与同槽根、当前消息和恢复索引绑定，拒绝外来来源和不完整改派。
 // 参数说明：
 // - request：同原私有Keyspace和完整运行配置的冻结位置与历史见证。
 // 返回：保留原三键八参数前缀的十键三十九参数，控制数据最多32KiB；来源或坐标不相容时不访问Redis。
@@ -12,9 +12,11 @@ func (s *fanoutReadyPromoterState) packet(request *fanoutReadyPromotionRequestSt
 		return nil, nil, ErrFanoutReadyPromotionRequest
 	}
 	d, cfg := request.description, request.config
-	// 只有明确的初始分配可以使用本入口，避免把原投递账用于尚未接入的改派历史。
+	// 改派次数只按当前代次解释，历史初投账不会被当作当前目标的消息证明。
 	if d.ShardTotal <= 0 || d.ShardTotal > MaxSnapshotMembers || d.ShardTotal > cfg.FanoutMaxMembers ||
-		d.Seq < 0 || d.Seq >= int64(d.ShardTotal) || d.AssignmentEpoch != 0 || d.AssignmentCount != 1 ||
+		d.Seq < 0 || d.Seq >= int64(d.ShardTotal) || d.AssignmentEpoch < 0 ||
+		d.AssignmentCount <= 0 || int64(d.AssignmentCount)-1 > d.AssignmentEpoch ||
+		d.AssignmentEpoch > 0 && (d.FailurePolicy != FanoutReassignOnFailure || d.ReceiptRetryCount != 0) ||
 		d.Attempt < 0 || d.ReceiptRetryCount < 0 || d.ReceiptDeadlineAt <= 0 || d.ReadyWakeupCount < 0 || d.StartVisibleAt <= 0 {
 		return nil, nil, ErrFanoutReadyPromotionRequest
 	}

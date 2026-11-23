@@ -42,13 +42,15 @@ func (p *RuntimeProfile) NewFanoutReadyPromotionRequest(root *FanoutRootRecord, 
 		v.Attempt < 0 || v.ReceiptRetryCount < 0 || v.ReadyWakeupCount < 0 {
 		return nil, ErrFanoutReadyPromotionRequest
 	}
-	if v.Attempt == 0 {
-		if v.AttemptToken != "" {
+	reassigned := v.AssignmentEpoch > 0
+	// 改派首次待领保留旧尝试但没有本代次 token；同代次重试则保留真实退出的 token。
+	if v.AttemptToken == "" {
+		if v.Attempt > 0 && !reassigned {
 			return nil, ErrFanoutReadyPromotionRequest
 		}
 	} else {
 		token, err := runRecordInteger(v.AttemptToken)
-		if err != nil || token <= 0 || strconv.FormatInt(token, 10) != v.AttemptToken {
+		if v.Attempt == 0 || err != nil || token <= 0 || strconv.FormatInt(token, 10) != v.AttemptToken {
 			return nil, ErrFanoutReadyPromotionRequest
 		}
 	}

@@ -4,24 +4,26 @@ import "context"
 
 // FanoutRootSweepResult 记录一轮原桶看门及两阶段回填。首投批次和只读采用分别计数，OrdinaryFinished 包含已持久完成的最新采用。
 type FanoutRootSweepResult struct {
-	Observed               int
-	Watched                int
-	Stale                  int
-	OrphansRemoved         int
-	AdvanceRequired        int
-	MissingRootDefinition  int
-	OrdinaryFinished       int
-	Reconciled             int
-	CapabilityBatches      int
-	CapabilityWaiting      int
-	CapabilityReassigned   int
-	PendingDelivered       int
-	InitialDeliveryBatches int
-	InitialDeliveryAdopted int
-	WaitingHandoffs        int
-	MissingWorker          int
-	NativeWatchesAdopted   int
-	CreationsExpired       int
+	Observed                     int
+	Watched                      int
+	Stale                        int
+	OrphansRemoved               int
+	AdvanceRequired              int
+	MissingRootDefinition        int
+	OrdinaryFinished             int
+	Reconciled                   int
+	CapabilityBatches            int
+	CapabilityWaiting            int
+	CapabilityReassigned         int
+	PendingDelivered             int
+	InitialDeliveryBatches       int
+	InitialDeliveryAdopted       int
+	WaitingHandoffs              int
+	MissingWorker                int
+	NativeWatchesAdopted         int
+	CreationsExpired             int
+	NativeCancellationBatches    int
+	NativeCancellationsCompleted int
 }
 
 // SweepRoots 业务作用：推进同桶到期根看门，接续已提交的普通根交接与待发批次，恢复分片能力等待并对账普通根。
@@ -98,6 +100,12 @@ func (s *fanoutMonitorState) sweepRoot(ctx context.Context, layout *Layout, due 
 			if expired {
 				result.CreationsExpired++
 				return nil
+			}
+		}
+		if watched.State == FanoutRootCancelling {
+			handled, err := s.sweepNativeFanoutCancellation(ctx, layout, watched, result)
+			if err != nil || handled {
+				return err
 			}
 		}
 		result.AdvanceRequired++

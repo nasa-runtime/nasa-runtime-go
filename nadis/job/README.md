@@ -2027,9 +2027,9 @@ CONTINUE保持首段容量等待时刻。正常延后清除失联唤醒计数；
 
 `catalog.DeferForCapacity(ctx, request)`提交原`NewCapacityDeferRequest`冻结的CONTINUE意图。宿主须先确认本地接收准入仍开放且当前确因执行容量不足而不能开始业务；本入口不自动登记、续心跳或订阅，也不证明目标持续在线。冻结的NodeIdentity及StartupID只限定当前可调整的记录，不能替代宿主对Registry、订阅状态和本地容量的监督。结果不授予执行权或路由权。
 
-请求须绑定同私有来源、完整RuntimeConfig及精确原FANOUT_ONLY声明，ctx须存活且剩余期限最多30秒。两marker和原普通根attempt复算后，最终同槽命令沿原三键八参数追加必要控制，共八键二十九参数、最多32KiB。参数正文、快照正文及历史摘要不进入容量RPC，持久校验只检查它们的存在及有界长度；消息不被读取、确认、删除或重建。
+请求须绑定同私有来源、完整RuntimeConfig及精确原FANOUT_ONLY声明，ctx须存活且剩余期限最多30秒。两marker和原普通根attempt复算后，最终同槽命令沿原三键八参数追加必要控制，共八键、至多三十参数及32KiB。改派代次额外绑定当前接收的消息坐标。参数正文、快照正文及历史摘要不进入容量RPC，持久校验只检查它们的存在及有界长度；消息不被读取、确认、删除或重建。
 
-当前支持`assignmentEpoch=0`且`assignmentCount=1`的原接收链。分片须仍为RECEIVED，目标、进程、合同、attempt及token须与请求一致；首次接收保持原完整字段与时序，重试接收须保留完整RETRY历史、空owner与lease及原fence。当前ready须精确对应可见时刻，leases和receipts须已退出。根须仍为原COMMITTED批次，创建、当前投递账、提交事件、watch、规范终态计数、必要类型和保留期均须成立；读取后被换根也拒绝。校验覆盖当前分片及必要的有界根控制，不逐一审计兄弟分片的物理分类。所有可预测拒绝、时钟加法和保留期判断均先于首写，原固定等待截止不会因容量操作延长。
+初次分配与改派后的当前分配均可延后。分片须仍为RECEIVED，目标、进程、合同、attempt及token须与请求一致。改派代次沿当前消息、接收、Ready 及物理 fence 接续，首投账只证明原分片位置。同代次的业务重试须保留完整RETRY历史、空owner与lease及原fence。当前ready须精确对应可见时刻，leases和receipts须已退出。根须仍为原COMMITTED批次，创建、当前投递账、提交事件、watch、规范终态计数、必要类型和保留期均须成立；读取后被换根也拒绝。校验覆盖当前分片及必要的有界根控制。所有可预测拒绝、时钟加法和保留期判断均先于首写，原固定等待截止不会因容量操作延长。
 
 正常`DEFERRED`保留首个`capacityDeferredAt`，将`startVisibleAt`和ready分数设为同次服务器时间加MinScanIntervalMillis，唤醒计数归零。连续等待达到FanoutCapacityWaitMillis时，`CAPACITY_EXHAUSTED`交付原起点和经过毫秒数；严格快照保留既有可见时刻与唤醒计数，已有容量起点时零写入；其它策略将当前目标立即可见并设置ReadyMaxWakeups。超窗证据不会更换目标、累加失联证据或开放新容量窗口。实际Start仍须完整复验当前执行权，原消息已退出时不能靠容量延后重新取得执行。
 
@@ -3134,7 +3134,7 @@ AWAITING_RECEIPT沿原持久Accept接收后重新读取；当前RECEIVED沿`NewR
 
 可见性由同桶服务器TIME及有界shard、ready和root控制只读观察，不读取业务正文、更新TTL或授予执行权。正常等待交付`Description().Code == "waiting"`、NextVisibleAt和RetryAfterMillis，不调用Handler、不忙等。提示保留原持久ready，**宿主必须按等待结果或持久ready再次交付通知**；本入口不自动重驱。时间提示可能落后于并发状态，实际执行仍以最终领取校验为准。初次处理捕获的节点窗口只会收紧，后来心跳不能复活旧接收；业务启动后沿受管执行器已确认的当前节点和租约窗口续租。
 
-通知许可与业务许可分别计算。通知总量为`min(65536, max(16, 4*ExecutorCapacity))`，每Worker通知量为`min(通知总量, max(16, 4*HandlerCapacity))`；业务槽继续使用原ExecutorCapacity及HandlerCapacity。通知开始访问Redis前取得总量、Worker及FanoutID/seq唯一责任，同一物理片的epoch或token变化不能绕过尚未退出的调用。初投分片真实业务槽不足时，在原接收窗口仍有效且准入开放的条件下提交`DeferForCapacity`，保留CONTINUE固定容量窗口，正常交付延后或超窗事实；改派分片的 Ready 仍由持久状态保留。停止、重复和失权不作为容量不足处理。
+通知许可与业务许可分别计算。通知总量为`min(65536, max(16, 4*ExecutorCapacity))`，每Worker通知量为`min(通知总量, max(16, 4*HandlerCapacity))`；业务槽继续使用原ExecutorCapacity及HandlerCapacity。通知开始访问Redis前取得总量、Worker及FanoutID/seq唯一责任，同一物理片的epoch或token变化不能绕过尚未退出的调用。当前分片因本地业务槽不足未能执行时，在同一接收窗口仍有效且准入开放的条件下提交`DeferForCapacity`，保留该代次的CONTINUE固定容量窗口，正常交付延后或超窗事实。停止、重复和失权不作为容量不足处理。
 
 Process的ctx须存活，可没有deadline；每次内部RPC另受30秒、原调用及捕获节点窗口限制。`FanoutNotificationResult`分别通过Description、Acceptance、Deferral和Execution交付独立副本，只记录本调用实际获得的完整事实。后续读取、取消或业务失败不会抹去已知接收回执；底层在取消后才完整返回时，仍保留已知事实并交付调用取消结果。Observed只表示本次形成了已接收定位，Accepted只表示本次获得完整Accept回执，均不等于已经调用Handler或持续持权。
 

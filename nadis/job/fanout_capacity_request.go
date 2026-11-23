@@ -46,6 +46,7 @@ type fanoutCapacityDeferRequestState struct {
 	declaration *executorDeclarationState
 	config      RuntimeConfig
 	description FanoutCapacityDeferRequestDescription
+	messageID   string
 }
 
 // NewCapacityDeferRequest 业务作用：沿本catalog原Worker及真实RECEIVED观察冻结容量延后意图，不把执行槽不足归为目标失联。
@@ -84,6 +85,14 @@ func (c *FanoutHandlerCatalog) NewCapacityDeferRequest(observed *FanoutShardReco
 	}
 	if !allowed {
 		return nil, ErrFanoutCapacityDeferRequest
+	}
+	var messageID string
+	if v.AssignmentEpoch > 0 {
+		// 改派后的消息独立于首投账，容量意图须绑定当前消息，不能延后后来替换的接收。
+		if v.InboxMessageID == "" || v.AssignmentCount < 1 || int64(v.AssignmentCount)-1 > v.AssignmentEpoch {
+			return nil, ErrFanoutCapacityDeferRequest
+		}
+		messageID = v.InboxMessageID
 	}
 	k := &Keyspace{state: d.keyspace}
 	indices, err := k.Fanout(v.Bucket)
@@ -135,9 +144,11 @@ func (c *FanoutHandlerCatalog) NewCapacityDeferRequest(observed *FanoutShardReco
 	material, err := json.Marshal(struct {
 		Config  RuntimeConfig
 		Request FanoutCapacityDeferRequestDescription
+		Message string `json:",omitempty"`
 	}{
 		Config:  config,
 		Request: description,
+		Message: messageID,
 	})
 	if err != nil || len(material) > MaxFanoutCapacityDeferRequestBytes-64 {
 		return nil, ErrFanoutCapacityDeferRequest
@@ -148,6 +159,7 @@ func (c *FanoutHandlerCatalog) NewCapacityDeferRequest(observed *FanoutShardReco
 		declaration: d,
 		config:      config,
 		description: description,
+		messageID:   messageID,
 	}}, nil
 }
 

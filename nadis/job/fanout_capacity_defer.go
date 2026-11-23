@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"strconv"
+	"strings"
 )
 
 var (
@@ -16,6 +17,8 @@ var (
 
 //go:embed lua/defer_fanout_capacity.lua
 var deferFanoutCapacityScript string
+
+var deferReassignedFanoutCapacityScript = strings.Replace(deferFanoutCapacityScript, "-- PENDING_REASSIGNMENT", verifyPendingFanoutReassignmentScript, 1)
 
 // DeferForCapacity 业务作用：在本地执行槽不足时显式延后原已接收分片，保留当前目标及连续容量等待起点。
 // 参数说明：
@@ -117,7 +120,11 @@ func (c *FanoutHandlerCatalog) DeferForCapacity(ctx context.Context, request *Fa
 		return nil, ErrFanoutCapacityDeferClosed
 	}
 	recordFanoutNotificationSend(notificationCall, "capacity")
-	raw, commandErr := s.layout.source.client.Eval(ctx, deferFanoutCapacityScript, keys, args...).Result()
+	script := deferFanoutCapacityScript
+	if r.description.AssignmentEpoch > 0 {
+		script = deferReassignedFanoutCapacityScript
+	}
+	raw, commandErr := s.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if commandErr != nil {
 		err = ErrFanoutCapacityDeferUnknown
 	} else {
@@ -177,7 +184,7 @@ func (s *runtimeProfileState) readFanoutCapacityRootIdentity(ctx context.Context
 // 参数说明：
 // - request：已通过精确原声明和完整配置绑定的不可变容量请求。
 // - rootAttempt：同次只读且已复算批次ID的普通根attempt。
-// 返回：八键二十九参数且总控制最多32KiB；非法坐标或合同拒绝，不读取Redis或授予执行权。
+// 返回：八键、至多三十参数且总控制最多32KiB；改派代次附同一接收的消息坐标，非法合同拒绝。
 func (s *runtimeProfileState) fanoutCapacityDeferPacket(request *fanoutCapacityDeferRequestState, rootAttempt int64) ([]string, []any, error) {
 	d, cfg := request.description, request.config
 	if d.ShardTotal <= 0 || d.ShardTotal > MaxSnapshotMembers || d.ShardTotal > cfg.FanoutMaxMembers || d.Seq < 0 || d.Seq >= int64(d.ShardTotal) || rootAttempt <= 0 || rootAttempt > 2147483647 {
@@ -194,7 +201,7 @@ func (s *runtimeProfileState) fanoutCapacityDeferPacket(request *fanoutCapacityD
 	}
 	keys := append([]string{}, d.Keys[:]...)
 	keys = append(keys, indices.Leases, indices.Receipts, indices.Roots, indices.Completion, indices.GC)
-	args := make([]any, 0, 29)
+	args := make([]any, 0, 30)
 	for _, value := range d.Arguments {
 		args = append(args, value)
 	}
@@ -222,6 +229,9 @@ func (s *runtimeProfileState) fanoutCapacityDeferPacket(request *fanoutCapacityD
 		strconv.FormatInt(int64(definition.MaxAttempts), 10),
 		strconv.FormatInt(definition.RetryDelayMillis, 10),
 	)
+	if d.AssignmentEpoch > 0 {
+		args = append(args, request.messageID)
+	}
 	size := 0
 	for _, key := range keys {
 		size += len(key)

@@ -1,7 +1,8 @@
 -- 业务作用：仅为原目标的未持权RECEIVED分片延后可见性，保留连续容量等待及原assignment。
 -- KEYS保留原shard、ready、root，追加leases、receipts、watch、completion及gc；ARGV前八项保持CONTINUE合同，其后为冻结身份与有界门禁。
+-- 改派代次额外携带当前物理接收的消息ID，由当前接收和索引证明容量责任。
 -- 返回原DEFERRED、CAPACITY_EXHAUSTED及封闭拒绝；不授予执行权、不读取业务正文或重建收件消息。
-if #KEYS ~= 8 or #ARGV ~= 29 then
+if #KEYS ~= 8 or (#ARGV ~= 29 and #ARGV ~= 30) then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991
@@ -105,16 +106,21 @@ local function streamId(id)
 end
 
 
+-- PENDING_REASSIGNMENT
+
 local shard, ready, root, leases, receipts, watch, completion, gc = unpack(KEYS)
 local total, seq = integer(ARGV[21], false), integer(ARGV[2], true)
 local delay, window, maxWakeups = integer(ARGV[5], false), integer(ARGV[6], false), integer(ARGV[7], true)
 local attempt, count = integer(ARGV[18], true), integer(ARGV[17], false)
+local epoch = integer(ARGV[4], true)
 local maxWait, batch, maxPayload = integer(ARGV[24], false), integer(ARGV[25], false), integer(ARGV[26], false)
 local rootAttempt = integer(ARGV[27], false)
 local maxAttempts, retryDelay = integer(ARGV[28], false), integer(ARGV[29], false)
 if not total or total > 1024 or not seq or seq >= total or not delay or not window
         or not maxWakeups or maxWakeups > 2147483647 or ARGV[8] ~= 'CONTINUE'
-        or ARGV[4] ~= '0' or count ~= 1 or not attempt or attempt > 2147483647
+        or not epoch or not count or count > 2147483647 or count - 1 > epoch
+        or #ARGV ~= (epoch > 0 and 30 or 29) or (epoch > 0 and not streamId(ARGV[30]))
+        or not attempt or attempt > 2147483647
         or not maxWait or not batch or batch > 1024 or not maxPayload or maxPayload > 16777216
         or not rootAttempt or rootAttempt > 2147483647
         or not maxAttempts or maxAttempts > 2147483647 or attempt >= maxAttempts or not retryDelay then
@@ -316,64 +322,86 @@ local capacityText = field(shard, 'capacityDeferredAt', 16)
 local capacity = capacityText and integer(capacityText, false) or nil
 local received = integer(field(shard, 'receivedAt', 16), false)
 local visible = integer(field(shard, 'startVisibleAt', 16), false)
-local wakeups = integer(field(shard, 'readyWakeupCount', 16), true)
-local receiptCount = integer(field(shard, 'receiptRetryCount', 16), true)
-local currentReceiptDeadline = integer(field(shard, 'receiptDeadlineAt', 16), false)
-local origin = field(shard, 'originExecutorId', 386)
 local member = ARGV[1] .. ':' .. ARGV[2]
 local fence = field(root, 'fence:' .. ARGV[2], 16)
-local historySize, historyValid = 0, true
-if attempt > 0 then
-    local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
-    local retry = summary and field(shard, 'resultCode', 5) == 'RETRY'
-        and redis.call('HSTRLEN', shard, 'resultSummary') <= 16777216
-    local expired = field(shard, 'errorType', 13) == 'LEASE_EXPIRED'
-    local bareExpiry = expired and not summary and redis.call('HEXISTS', shard, 'resultCode') == 0
-    historySize = 4 + (bareExpiry and 1 or (expired and 3 or 2))
-    historyValid = bareExpiry or retry and (not expired or attempt > 1)
-end
--- 容量等待只能延后启动，原消息的回执重发历史必须完整保留且仍受根冻结策略约束。
-if not present(shard, fields) or redis.call('HLEN', shard) ~= #fields + historySize + (capacityText and 1 or 0)
-        or not received or received < delivered or received > now or not visible or visible < received
-        or not wakeups or wakeups > 2147483647
-        or (capacityText and (not capacity or capacity < received or capacity > now or visible < capacity))
-        or field(shard, 'receivedByExecutorId', #ARGV[3] + #ARGV[20] + 1) ~= ARGV[3] .. ':' .. ARGV[20]
-        or not integer(field(shard, 'targetHeartbeatRevision', 16), false)
-        or not origin or not string.match(origin, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$')
-        or not receiptCount or receiptCount > 2147483647 or not currentReceiptDeadline
-        or (policy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptRetries)
-        or field(shard, 'shardPlanDigest', 64) ~= planDigest
+local readyScore = redis.call('ZSCORE', ready, member)
+local leaseScore = redis.call('ZSCORE', leases, member)
+local receiptScore = redis.call('ZSCORE', receipts, member)
+if not present(shard, fields) or field(shard, 'shardPlanDigest', 64) ~= planDigest
         or field(shard, 'shardBatchDigest', 64) ~= field(root, 'shardBatch:' .. tostring(batchIndex), 64)
-        or field(shard, 'inboxMessageId', 41) ~= ledger[5][seq - begin + 1]
-        or (receiptCount == 0 and currentReceiptDeadline ~= deadline)
-        or (receiptCount > 0 and currentReceiptDeadline <= deadline)
-        or tonumber(redis.call('ZSCORE', ready, member)) ~= visible
-        or redis.call('ZSCORE', leases, member) or redis.call('ZSCORE', receipts, member)
         or redis.call('HSTRLEN', shard, 'parameterPayload') > math.floor((maxPayload + 2) / 3) * 4 then
     return {failure or 'STORAGE_MISMATCH'}
 end
-if attempt == 0 then
-    -- 普通Ready唤醒已推进原可见点，容量操作仍须先核完整历史，再独立建立自己的等待起点并重设计数。
-    if fence or ARGV[19] ~= '' or (not capacity and (received > maximum - delay
-            or (wakeups == 0 and visible ~= received + delay)
-            or (wakeups > 0 and visible <= received + delay))) then
-        return {'FENCING_REGRESSION'}
+if epoch > 0 then
+    -- 正代次沿当前回执和 Ready 延后。首投账只证明同一物理序号，不能替代本代次的消息或旧 token。
+    if policy ~= 'REASSIGN_ON_FAILURE' or field(shard, 'inboxMessageId', 41) ~= ARGV[30] then
+        return {failure or 'STALE_ASSIGNMENT'}
     end
-else
-    local historyFields = {'attemptToken', 'owner', 'startedAt', 'leaseUntil'}
-    local token = integer(ARGV[19], false)
-    local started = integer(field(shard, 'startedAt', 16), false)
-    -- 旧业务重试或过期撤权只提供已发生的执行历史，容量等待仍须核对原 token 和空租约。
-    if not present(shard, historyFields) or not token or fence ~= ARGV[19]
-            or field(shard, 'attemptToken', 16) ~= ARGV[19] then
+    if (field(shard, 'attemptToken', 16) or '') ~= ARGV[19] then
         return {failure or 'FENCING_REGRESSION'}
     end
-    if not started or started < received or started > now or started >= visible
-            or (capacity and capacity < started)
-            or (not capacity and (started > maximum - retryDelay or visible < started + retryDelay))
-            or field(shard, 'owner', 0) ~= '' or field(shard, 'leaseUntil', 0) ~= ''
-            or not historyValid then
+    if not reassignedHandoff(shard, epoch, integer(fence, false), now, delivered, timeout, receiptRetries,
+            receiptScore, readyScore, leaseScore, delay, nil, 'RECEIVED') then
         return {failure or 'STORAGE_MISMATCH'}
+    end
+    local started = integer(field(shard, 'startedAt', 16), false)
+    if ARGV[19] ~= '' and not capacity and (not started or visible - started < retryDelay) then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
+else
+    local wakeups = integer(field(shard, 'readyWakeupCount', 16), true)
+    local receiptCount = integer(field(shard, 'receiptRetryCount', 16), true)
+    local currentReceiptDeadline = integer(field(shard, 'receiptDeadlineAt', 16), false)
+    local origin = field(shard, 'originExecutorId', 386)
+    local historySize, historyValid = 0, true
+    if attempt > 0 then
+        local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
+        local retry = summary and field(shard, 'resultCode', 5) == 'RETRY'
+            and redis.call('HSTRLEN', shard, 'resultSummary') <= 16777216
+        local expired = field(shard, 'errorType', 13) == 'LEASE_EXPIRED'
+        local bareExpiry = expired and not summary and redis.call('HEXISTS', shard, 'resultCode') == 0
+        historySize = 4 + (bareExpiry and 1 or (expired and 3 or 2))
+        historyValid = bareExpiry or retry and (not expired or attempt > 1)
+    end
+    -- 容量等待只能延后启动，原消息的回执重发历史必须完整保留且仍受根冻结策略约束。
+    if redis.call('HLEN', shard) ~= #fields + historySize + (capacityText and 1 or 0)
+            or not received or received < delivered or received > now or not visible or visible < received
+            or not wakeups or wakeups > 2147483647
+            or (capacityText and (not capacity or capacity < received or capacity > now or visible < capacity))
+            or field(shard, 'receivedByExecutorId', #ARGV[3] + #ARGV[20] + 1) ~= ARGV[3] .. ':' .. ARGV[20]
+            or not integer(field(shard, 'targetHeartbeatRevision', 16), false)
+            or not origin or not string.match(origin, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$')
+            or not receiptCount or receiptCount > 2147483647 or not currentReceiptDeadline
+            or (policy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptRetries)
+            or field(shard, 'inboxMessageId', 41) ~= ledger[5][seq - begin + 1]
+            or (receiptCount == 0 and currentReceiptDeadline ~= deadline)
+            or (receiptCount > 0 and currentReceiptDeadline <= deadline)
+            or tonumber(readyScore) ~= visible or leaseScore or receiptScore then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
+    if attempt == 0 then
+        -- 普通Ready唤醒已推进原可见点，容量操作仍须先核完整历史，再独立建立自己的等待起点并重设计数。
+        if fence or ARGV[19] ~= '' or (not capacity and (received > maximum - delay
+                or (wakeups == 0 and visible ~= received + delay)
+                or (wakeups > 0 and visible <= received + delay))) then
+            return {'FENCING_REGRESSION'}
+        end
+    else
+        local historyFields = {'attemptToken', 'owner', 'startedAt', 'leaseUntil'}
+        local token = integer(ARGV[19], false)
+        local started = integer(field(shard, 'startedAt', 16), false)
+        -- 旧业务重试或过期撤权只提供已发生的执行历史，容量等待仍须核对原 token 和空租约。
+        if not present(shard, historyFields) or not token or fence ~= ARGV[19]
+                or field(shard, 'attemptToken', 16) ~= ARGV[19] then
+            return {failure or 'FENCING_REGRESSION'}
+        end
+        if not started or started < received or started > now or started >= visible
+                or (capacity and capacity < started)
+                or (not capacity and (started > maximum - retryDelay or visible < started + retryDelay))
+                or field(shard, 'owner', 0) ~= '' or field(shard, 'leaseUntil', 0) ~= ''
+                or not historyValid then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
     end
 end
 if failure then

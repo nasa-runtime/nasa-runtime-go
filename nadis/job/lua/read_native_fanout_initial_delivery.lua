@@ -298,28 +298,65 @@ end
 -- - member：待核对的原桶索引成员。
 -- - attempt：也可能存在的历史执行次数。
 -- - messageAt：唯一首投消息从原 Stream 恢复的毫秒。
--- 返回：改派策略、持权字段、已撤索引及历史 fence 一致时为真，保留后续能力或定向发布责任。
-local function retiredInitialAssignment(shard, coordinate, member, attempt, messageAt)
+-- - receivedCurrent：当前新分配已持久接收时由当前 Ready 合同单独核对接收字段。
+-- 返回：可信的历史领取时刻，未执行过时为零。旧执行权未退出或历史不一致时为空。
+local function retiredInitialAssignment(shard, coordinate, member, attempt, messageAt, receivedCurrent)
     if ARGV[22] ~= 'REASSIGN_ON_FAILURE' or attempt > 2147483647
-            or redis.call('ZSCORE', ready, member) or redis.call('ZSCORE', leases, member) then
-        return false
+            or redis.call('ZSCORE', leases, member) then
+        return nil
     end
-    -- 撤原目标后既不能保留收件和执行权，也不能由旧容量记录推断当前分片可以重新开放。
-    for _, name in ipairs({'owner', 'attemptToken', 'leaseUntil', 'receivedByExecutorId', 'receivedAt', 'startVisibleAt'}) do
+    -- 新代次接收不继承旧执行权，当前执行权仍须由领取入口重新建立。
+    for _, name in ipairs({'owner', 'attemptToken', 'leaseUntil'}) do
         if field(shard, name, 0) ~= '' then
-            return false
+            return nil
         end
     end
-    for _, name in ipairs({'capacityDeferredAt', 'capacityRouteCount', 'capacityRouteBlockedAt'}) do
-        if redis.call('HEXISTS', shard, name) == 1 then
-            return false
+    if not receivedCurrent then
+        if redis.call('ZSCORE', ready, member) then
+            return nil
+        end
+        for _, name in ipairs({'receivedByExecutorId', 'receivedAt', 'startVisibleAt'}) do
+            if field(shard, name, 0) ~= '' then
+                return nil
+            end
+        end
+        for _, name in ipairs({'capacityDeferredAt', 'capacityRouteCount', 'capacityRouteBlockedAt'}) do
+            if redis.call('HEXISTS', shard, name) == 1 then
+                return nil
+            end
         end
     end
     local fence = integer(field(root, 'fence:' .. coordinate, 16))
     local started = integer(field(shard, 'startedAt', 16))
-    return not oversized and ((attempt == 0 and redis.call('HEXISTS', shard, 'startedAt') == 0
-            and redis.call('HEXISTS', root, 'fence:' .. coordinate) == 0)
-        or (attempt > 0 and fence and fence >= attempt and started and started >= messageAt and started <= now))
+    if not oversized and attempt == 0 and redis.call('HEXISTS', shard, 'startedAt') == 0
+            and redis.call('HEXISTS', root, 'fence:' .. coordinate) == 0 then
+        return 0
+    end
+    if not oversized and attempt > 0 and fence and fence >= attempt and started and started >= messageAt and started <= now then
+        return started
+    end
+    return nil
+end
+
+-- receivedReplacement 业务作用：核对新代次真实收件与当前 Ready，保持旧领取事实只作历史。
+-- 参数说明：
+-- - shard：原目标已重新分配且仍未开始的分片。
+-- - member：当前 Ready 索引成员。
+-- - receiver：当前目标节点与新启动标识组成的执行器。
+-- - publishedAt：当前代次实际消息时刻。
+-- - previousStart：旧执行开始时刻或未执行时的零值。
+-- 返回：实际接收者、接收因果和当前 Ready 一致时为真。
+local function receivedReplacement(shard, member, receiver, publishedAt, previousStart)
+    local received = integer(field(shard, 'receivedAt', 16))
+    local visible = integer(field(shard, 'startVisibleAt', 16))
+    local capacityText = field(shard, 'capacityDeferredAt', 16)
+    local capacityAt = integer(capacityText)
+    -- 新代次已经撤销 receipt，但仍由本目标的真实 Ready 负责；旧 attempt 和容量观测不能替代当前索引。
+    return received and received >= publishedAt and received >= previousStart and received <= now
+        and visible and visible >= received and tonumber(redis.call('ZSCORE', ready, member)) == visible
+        and field(shard, 'receivedByExecutorId', #receiver) == receiver
+        and (not capacityText or (capacityAt and capacityAt >= received and capacityAt <= now and visible >= capacityAt))
+        and not oversized
 end
 
 -- expiredInitialTarget 业务作用：确认真实退权已经成对唤醒看门，允许其它分片继续原首投。
@@ -372,11 +409,12 @@ for seq = 0, total - 1 do
             or field(shard, 'executionKey', #execution) ~= execution or oversized then
         return {'RECORD'}
     end
-    local restarted = seq < cursor and epoch > 0 and count == 1 and shardState == 'AWAITING_RECEIPT'
+    local sameNodeReplacement = seq < cursor and epoch > 0 and count == 1
+        and (shardState == 'AWAITING_RECEIPT' or shardState == 'RECEIVED')
         and target == initialTarget and string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$') and integer(heartbeat) > 0
         and (startup ~= initialStartup or integer(heartbeat) > integer(initialHeartbeat))
     -- 当前目标更替只用于核对旧首投，待发原序号必须严格保持冻结目标和原分配代次。
-    if not restarted and (epoch ~= 0 or target ~= initialTarget or startup ~= initialStartup or heartbeat ~= initialHeartbeat) then
+    if not sameNodeReplacement and (epoch ~= 0 or target ~= initialTarget or startup ~= initialStartup or heartbeat ~= initialHeartbeat) then
         return {'RECORD'}
     end
     local size = redis.call('HSTRLEN', shard, 'parameterPayload')
@@ -397,8 +435,9 @@ for seq = 0, total - 1 do
         local unavailable = shardState == 'AWAITING_CAPABILITY' and field(shard, 'errorType', 128)
         local withdrawn = unavailable == 'NO_CAPABLE_EXECUTOR'
         local expired = unavailable == 'LEASE_EXPIRED'
-        local retired = withdrawn or restarted
-        local replacement = restarted and message and message ~= ''
+        local retired = withdrawn or sameNodeReplacement
+        local replacement = sameNodeReplacement and message and message ~= ''
+        local receivedCurrent = sameNodeReplacement and shardState == 'RECEIVED'
         local hasPublication = not retired or replacement
         local observedMessage = message
         if replacement then
@@ -413,23 +452,28 @@ for seq = 0, total - 1 do
                 and shardState ~= 'AWAITING_CAPABILITY' and shardState ~= 'SUCCEEDED' and shardState ~= 'FAILED'
                 and shardState ~= 'SKIPPED' and shardState ~= 'DEAD' and shardState ~= 'CANCELLED')
                 or count ~= 1 or not messageAt or messageAt < committed or messageAt > now
+                or (receivedCurrent and not replacement)
                 or (hasPublication and (not publishedAt or publishedAt > now or not deadline or deadline <= committed or deadline < publishedAt))
                 or (not hasPublication and (message ~= '' or deadlineText ~= ''))
                 or (shardState == 'AWAITING_RECEIPT' and hasPublication and tonumber(receiptScore) ~= deadline)
                 or ((shardState ~= 'AWAITING_RECEIPT' or not hasPublication) and receiptScore) or oversized then
             return {'RECORD'}
         end
-        if retired and not retiredInitialAssignment(shard, coordinate, member, attempt, messageAt) then
-            return {'RECORD'}
-        end
-        if restarted then
-            local retries = integer(field(shard, 'receiptRetryCount', 16))
-            if not retries or retries > integer(ARGV[21]) or (not replacement and retries ~= 0)
-                    or field(shard, 'readyWakeupCount', 1) ~= '0' or oversized then
+        local receiver = target .. ':' .. startup
+        if retired then
+            local previousStart = retiredInitialAssignment(shard, coordinate, member, attempt, messageAt, receivedCurrent)
+            if not previousStart or (receivedCurrent and not receivedReplacement(shard, member, receiver, publishedAt, previousStart)) then
                 return {'RECORD'}
             end
         end
-        local receiver = target .. ':' .. startup
+        if sameNodeReplacement then
+            local retries = integer(field(shard, 'receiptRetryCount', 16))
+            local wakeups = integer(field(shard, 'readyWakeupCount', 16))
+            if not retries or retries > integer(ARGV[21]) or (not replacement and retries ~= 0)
+                    or not wakeups or wakeups > 2147483647 or (not receivedCurrent and wakeups ~= 0) or oversized then
+                return {'RECORD'}
+            end
+        end
         local started = not retired and attempt > 0 and claimedPrefix(shard, coordinate, receiver, attempt, messageAt)
         local terminal = outcomes[shardState]
         if expired then
@@ -443,7 +487,7 @@ for seq = 0, total - 1 do
                     or redis.call('ZSCORE', ready, member) or field(shard, 'owner', #receiver) ~= receiver or oversized then
                 return {'RECORD'}
             end
-        elseif terminal or (shardState == 'RECEIVED' and attempt > 0) then
+        elseif terminal or (shardState == 'RECEIVED' and not receivedCurrent and attempt > 0) then
             if not settledPrefix(shard, shardState, member, attempt, started, messageAt) then
                 return {'RECORD'}
             end

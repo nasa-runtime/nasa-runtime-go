@@ -110,7 +110,7 @@ func (c *FanoutNotificationConsumer) ProcessSignal(ctx context.Context, signal *
 	return result, err
 }
 
-// prepareSignal 业务作用：以原私有会话和纯信封合同冻结寻址坐标，阻止外来回执、桶或描述选择本地Handler。
+// prepareSignal 业务作用：以原私有会话冻结初投或改派的寻址坐标，阻止外来回执、桶或描述选择本地Handler。
 // 参数说明：
 // - signal：真实订阅交付的有界信号。
 // 返回：只含冻结会话、信号和临时坐标的内部材料；不访问Redis，临时首声明不授Worker选择权。
@@ -129,7 +129,7 @@ func (s *fanoutNotificationConsumerState) prepareSignal(signal *FanoutSignal) (*
 	}
 	n, err := (&RuntimeProfile{state: s.catalog.profile}).ParseFanoutNotification(
 		&ExecutorDeclaration{state: s.catalog.ordered[0].declaration}, pair.Channels[0], []byte(d.Payload))
-	if err != nil || n.state.description.Bucket != d.Bucket || n.state.description.AssignmentEpoch != 0 {
+	if err != nil || n.state.description.Bucket != d.Bucket {
 		return nil, ErrFanoutNotification
 	}
 	return &fanoutSignalAdmission{

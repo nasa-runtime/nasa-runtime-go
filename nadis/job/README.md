@@ -3142,9 +3142,9 @@ Process的ctx须存活，可没有deadline；每次内部RPC另受30秒、原调
 
 ## Fanout真实信号处理
 
-`consumer.ProcessSignal(ctx, signal)`将`FanoutSubscription.Next(ctx)`交付的真实notify信号接入原通知消费者。会话必须来自构造catalog的同一个私有RuntimeProfile，并使用相同NodeIdentity和StartupID；公开同形配置、描述或JSON不能替代原绑定。Receipt信号、错误桶、非规范四字段信封、非初投epoch及不再当前的代次在寻址前拒绝，不转为业务通知。接收回执须由宿主另行路由。
+`consumer.ProcessSignal(ctx, signal)`将`FanoutSubscription.Next(ctx)`交付的真实notify信号接入原通知消费者，支持初投与当前改派分片。会话必须来自构造catalog的同一个私有RuntimeProfile，并使用相同NodeIdentity和StartupID；公开同形配置、描述或JSON不能替代原绑定。Receipt信号、错误桶、非规范四字段信封及已失效的订阅代次在寻址前拒绝。接收回执须由宿主另行路由。
 
-四字段信封不含Worker。入口复用原信封与Keyspace合同取得坐标，再于已确认ACTIVE登记的捕获窗口内执行两项只读marker比较和单桶Worker探测。探测仅访问固定小控制字段，先HSTRLEN再HGET，Worker最多128字节；不读取parameterPayload、历史摘要或根正文，不创组、确认消息、修改索引或TTL。来源、协议和稳定坐标不符返回只读验证失败；目标、消息或assignment已前进正常跳过。未知本地Worker正常跳过，不以catalog首声明替代实际Worker；随后原Process仍完整复验任务合同、参数见证、普通根和最终持久权威。
+四字段信封不含Worker。入口复用原信封与Keyspace合同取得坐标，再于已确认ACTIVE登记的捕获窗口内执行两项只读marker比较和单桶Worker探测。探测仅访问固定小控制字段，先HSTRLEN再HGET，Worker最多128字节；不读取parameterPayload、历史摘要或根正文，不创组、确认消息、修改索引或TTL。来源、协议和稳定坐标不符返回只读验证失败；目标、消息或分配代次已前进时跳过，累计分配数须与当前代次相容。未知本地Worker正常跳过；随后原Process仍完整复验任务合同、参数见证、普通根和最终持久权威。
 
 Resolving与通知Active合计不得超过通知总容量，尚未定位Worker时不预留或猜测某个Worker业务槽。寻址Source持有到真实RPC与只读失败诊断结束，成功交接前先归还，再进入原有接收与执行RPC，支持MaxInFlight=1。只读异常、取消、panic、Goexit及诊断阻塞不产生任务写入Unknown或Pending；原持久写入和业务未决继续归同一消费者的原独立账。
 

@@ -122,15 +122,18 @@ for i = 1, count do
         local epoch = field(key, 'assignmentEpoch', 16)
         local assignments = field(key, 'assignmentCount', 16)
         local assignmentCount = integer(assignments)
+        local heartbeat = field(key, 'targetHeartbeatRevision', 16)
+        local message = field(key, 'inboxMessageId', 41) or ''
         -- 仍持权、之前未决或工作合同不一致的记录不能提供候选；轮询不改上一次的执行定位。
         if owner ~= '' or lease ~= '' and lease ~= '0' or not target or target == '' or not startup or startup == ''
                 or not integer(epoch) or not assignmentCount or assignmentCount < 1 or assignmentCount > 2147483647
+                or (integer(heartbeat) or 0) <= 0
                 or field(key, 'workerName', #ARGV[12]) ~= ARGV[12] or field(key, 'contractRevision', #ARGV[13]) ~= ARGV[13]
                 or field(key, 'schemaId', #ARGV[14]) ~= ARGV[14] or field(key, 'wireCodec', #ARGV[15]) ~= ARGV[15] or oversized
                 or redis.call('HEXISTS', key, 'fanoutLeaseRecoveryIntent') == 1 then
             return {'RECORD'}
         end
-        rows[#rows + 1] = {seq, target, startup, epoch, assignments}
+        rows[#rows + 1] = {seq, target, startup, epoch, assignments, heartbeat, message}
     end
 end
 return {'OK', nowText, rows}

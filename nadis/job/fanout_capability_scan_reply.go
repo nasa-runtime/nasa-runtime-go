@@ -53,7 +53,7 @@ func parseFanoutCapabilityReply(raw any, batch FanoutCapabilityBatchDescription,
 	last, total := int64(-1), int64(batch.ShardTotal)
 	for _, rawRow := range rows {
 		row, ok := rawRow.([]any)
-		if !ok || len(row) != 5 {
+		if !ok || len(row) != 7 {
 			return FanoutCapabilityBatchDescription{}, invalid
 		}
 		seq, seqErr := fanoutDueNumber(row[0])
@@ -61,8 +61,11 @@ func parseFanoutCapabilityReply(raw any, batch FanoutCapabilityBatchDescription,
 		startup, startupOK := row[2].(string)
 		epoch, epochErr := fanoutDueNumber(row[3])
 		assignments, countErr := fanoutDueNumber(row[4])
-		if seqErr != nil || epochErr != nil || countErr != nil || seq >= total || assignments <= 0 || assignments > 1<<31-1 ||
-			!targetOK || !startupOK || !canonicalNameWithin(target, MaxNodeIdentityBytes) || !canonicalName(startup) {
+		heartbeat, heartbeatErr := fanoutDueNumber(row[5])
+		message, messageOK := row[6].(string)
+		if seqErr != nil || epochErr != nil || countErr != nil || heartbeatErr != nil || heartbeat <= 0 || seq >= total || assignments <= 0 || assignments > 1<<31-1 ||
+			!targetOK || !startupOK || !messageOK || message != "" && !manualFireStreamID(message) ||
+			!canonicalNameWithin(target, MaxNodeIdentityBytes) || !canonicalName(startup) {
 			return FanoutCapabilityBatchDescription{}, invalid
 		}
 		offset := (seq + total - int64(batch.Cursor)) % total
@@ -71,11 +74,13 @@ func parseFanoutCapabilityReply(raw any, batch FanoutCapabilityBatchDescription,
 		}
 		last = offset
 		batch.Members = append(batch.Members, FanoutCapabilityMember{
-			Seq:                seq,
-			TargetNodeIdentity: target,
-			TargetStartupID:    startup,
-			AssignmentEpoch:    epoch,
-			AssignmentCount:    int32(assignments),
+			Seq:                     seq,
+			TargetNodeIdentity:      target,
+			TargetStartupID:         startup,
+			TargetHeartbeatRevision: heartbeat,
+			InboxMessageID:          message,
+			AssignmentEpoch:         epoch,
+			AssignmentCount:         int32(assignments),
 		})
 	}
 	return batch, nil

@@ -21,11 +21,13 @@ var (
 var scanFanoutCapabilityScript string
 
 type FanoutCapabilityMember struct {
-	Seq                int64
-	TargetNodeIdentity string
-	TargetStartupID    string
-	AssignmentEpoch    int64
-	AssignmentCount    int32
+	Seq                     int64
+	TargetNodeIdentity      string
+	TargetStartupID         string
+	TargetHeartbeatRevision int64
+	InboxMessageID          string
+	AssignmentEpoch         int64
+	AssignmentCount         int32
 }
 
 type FanoutCapabilityBatchDescription struct {

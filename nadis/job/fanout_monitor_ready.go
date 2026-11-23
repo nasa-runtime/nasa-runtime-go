@@ -13,11 +13,11 @@ type FanoutReadySweepResult struct {
 	CapacityReopened   int
 }
 
-// SweepReady 业务作用：按桶唤醒当前 Ready 分片，并按根冻结策略收敛普通启动超时。
+// SweepReady 业务作用：按桶唤醒当前 Ready 分片，并按根冻结策略处置启动超时及容量耗尽。
 // 参数说明：
 // - ctx：扫描、状态观察与各次实际动作共享的总预算，剩余最多30秒。
 // - bucket：原布局的 Fanout 桶。
-// 返回：本轮已确认的推进、普通故障或独立容量候选。持久结果不明时关闭本实例的回执与 Ready 准入。
+// 返回：本轮已确认的唤醒、改派、等待及仍待处置的容量候选。持久结果不明时关闭本实例的回执与 Ready 准入。
 func (m *FanoutMonitor) SweepReady(ctx context.Context, bucket uint32) (result FanoutReadySweepResult, err error) {
 	if m == nil || m.state == nil {
 		return result, ErrFanoutMonitorInput
@@ -78,7 +78,7 @@ func (s *fanoutMonitorState) sweepReady(ctx context.Context, layout *Layout, can
 		result.Stale++
 		return nil
 	case "CAPACITY_EXHAUSTED":
-		return s.resolveExhaustedCapacity(ctx, layout, root, request, result)
+		return s.resolveExhaustedCapacity(ctx, layout, root, shard, request, result)
 	case "WAKEUP_EXHAUSTED":
 		return s.resolveExhaustedReady(ctx, layout, root, shard, request, result)
 	}
@@ -127,30 +127,34 @@ func (s *fanoutMonitorState) resolveExhaustedReady(ctx context.Context, layout *
 	return err
 }
 
-// resolveExhaustedCapacity 业务作用：为仍在线的容量耗尽分配换兼容目标或重开原等待窗口。
+// resolveExhaustedCapacity 业务作用：根据当前兼容快照区分在线容量等待与原稳定节点已失联的故障出口。
 // 参数说明：
 // - ctx：同一轮到期检查和实际路由的剩余预算。
 // - layout：监视使用的原布局。
 // - root：原分片的开放根和 Worker 合同。
+// - shard：当前容量耗尽的分片观察，提供原目标与物理消息。
 // - ready：真实容量耗尽所用的原 Ready 请求。
 // - result：本轮已确认的动作计数。
-// 返回：已知换目标、重开或待处置，未知写入保持未决。缺少原启动的在线证据时交给失联裁决。
-func (s *fanoutMonitorState) resolveExhaustedCapacity(ctx context.Context, layout *Layout, root *FanoutRootRecord, ready *FanoutReadyPromotionRequest, result *FanoutReadySweepResult) error {
+// 返回：已知改派、重开、能力等待或待处置，未知写入保持未决。
+func (s *fanoutMonitorState) resolveExhaustedCapacity(ctx context.Context, layout *Layout, root *FanoutRootRecord, shard *FanoutShardRecord, ready *FanoutReadyPromotionRequest, result *FanoutReadySweepResult) error {
 	snapshot, err := s.compatibleSweepSnapshot(ctx, root)
 	if err != nil {
 		return err
 	}
 	d := ready.state.description
-	online := false
+	currentFound, online := false, false
 	for _, member := range snapshot.state.description.Members {
-		if member.NodeIdentity == d.TargetNodeIdentity && member.StartupID == d.TargetStartupID &&
-			member.HeartbeatRevision >= d.TargetHeartbeatRevision {
-			online = true
+		if member.NodeIdentity == d.TargetNodeIdentity {
+			currentFound = true
+			online = member.StartupID == d.TargetStartupID && member.HeartbeatRevision >= d.TargetHeartbeatRevision
 			break
 		}
 	}
-	// 在线容量和失联有不同的配额与失败证据。缺少当前启动时，先保留原 Ready 责任。
+	// 只有稳定节点从完整兼容集缺席才能启用失联出口。同节点换启动时保留原责任，避免撤销已恢复目标的分配。
 	if !online {
+		if !currentFound && root.description.FailurePolicy == FanoutReassignOnFailure {
+			return s.resolveLostCapacityTarget(ctx, layout, root, shard, ready, snapshot, result)
+		}
 		result.CapacityPending++
 		return nil
 	}
@@ -165,6 +169,31 @@ func (s *fanoutMonitorState) resolveExhaustedCapacity(ctx context.Context, layou
 	if err == ErrFanoutReassignmentCapacityExhausted {
 		return s.reopenSweepCapacity(ctx, ready, result)
 	}
+	result.recordAssignment(moved, stale)
+	return err
+}
+
+// resolveLostCapacityTarget 业务作用：当原稳定节点确实失去 Fanout 能力时，按故障策略改派或退出旧收件进入能力等待。
+// 参数说明：
+// - ctx：本轮实际剩余期限。
+// - layout：监视使用的原布局，用于重读已建立的代次。
+// - root：当前开放的故障改派根。
+// - shard：原不可用归因对应的当前分片。
+// - ready：实际容量耗尽的原 Ready 观察。
+// - snapshot：当前 Worker 完整兼容快照，原稳定节点已缺席。
+// - result：本轮已确认的动作累计。
+// 返回：确定改派、能力等待、旧观察被拒绝或原错误。替代资格及原节点缺席在提交前复验。
+func (s *fanoutMonitorState) resolveLostCapacityTarget(ctx context.Context, layout *Layout, root *FanoutRootRecord, shard *FanoutShardRecord, ready *FanoutReadyPromotionRequest, snapshot *ClusterSnapshot, result *FanoutReadySweepResult) error {
+	p := s.profile
+	request, err := p.NewFanoutCapacityTargetLostRequest(root, ready, snapshot)
+	if err != nil {
+		return err
+	}
+	// 只有已观察到的失联才归入故障证据。当前启动或心跳变更时，登记层拒绝影响新权威。
+	if _, err := p.RecordFanoutEvidence(ctx, root, shard); err != nil {
+		return err
+	}
+	moved, stale, err := s.publishSweepAssignment(ctx, layout, root, request)
 	result.recordAssignment(moved, stale)
 	return err
 }

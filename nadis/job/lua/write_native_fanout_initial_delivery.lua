@@ -1,6 +1,6 @@
 -- 业务作用：普通槽仍在原等待期间，仅发布同桶已核对的原生首投范围。
 -- KEYS：共同观察键之后按本批顺序追加目标通知通道。
--- ARGV：共同观察载荷后追加等待直证、原提交坐标和全部冻结目标材料。
+-- ARGV：共同观察载荷后追加等待直证、原提交坐标、通知方式和原发起方。
 -- 返回：一次成功的时刻、期限、连续游标和实际消息 ID，或首写前的确定拒绝。
 do
     local proofAt, budget, waitUntil = integer(ARGV[baseArgs + 1]), integer(ARGV[baseArgs + 2]), integer(ARGV[baseArgs + 3])
@@ -26,11 +26,9 @@ do
         end
     end
     for seq = 0, total - 1 do
-        local expected = baseArgs + 10 + 3 * seq
         local row = rows[seq + 1]
-        -- 全部原目标与核过摘要的冻结成员相符才可下发，避免把当前篡改的分片目标发到原 inbox。
-        if row[2] ~= ARGV[expected] or row[3] ~= ARGV[expected + 1] or row[4] ~= ARGV[expected + 2]
-                or row[6] ~= origin then
+        -- 当前原发起方须和前次观察一致，目标已由共同读取合同绑定到原冻结成员及实际退权证据。
+        if row[6] ~= origin then
             return {'RECORD'}
         end
         if seq >= cursor then

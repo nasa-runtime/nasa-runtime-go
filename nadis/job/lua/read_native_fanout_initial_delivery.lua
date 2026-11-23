@@ -1,6 +1,6 @@
 -- 业务作用：只读取原生根的冻结成员、完整提交与待发窗口，核对已发前缀的真实收件。
 -- KEYS：根、看门、完成流、收件索引，按序的分片与原 inbox，最后是 Ready 和租约；读取快照仅需根。
--- ARGV：原根身份、范围、协议与正文预算、原快照及租约时长，随后为分片执行键及 Run ID。
+-- ARGV：原根身份、范围、协议与正文预算、原快照及租约时长，随后为分片执行键、Run ID 和冻结目标。
 -- 返回：原快照或有界首投窗口；陈旧、部分投递和不相容的持久合同分别拒绝。
 local maximum, root = 9007199254740991, KEYS[1]
 local oversized = false
@@ -123,8 +123,8 @@ if not total or total < 1 or total > 1024 or not cursor or cursor > total or not
 end
 local endCursor = math.min(total, cursor + batch)
 local coordinateStart = 25
-local baseKeys, baseArgs = 6 + 2 * total, coordinateStart - 1 + 2 * total
-if (writing and (cursor == endCursor or #KEYS ~= baseKeys + endCursor - cursor or #ARGV ~= baseArgs + 9 + 3 * total))
+local baseKeys, baseArgs = 6 + 2 * total, coordinateStart - 1 + 5 * total
+if (writing and (cursor == endCursor or #KEYS ~= baseKeys + endCursor - cursor or #ARGV ~= baseArgs + 9))
         or (not writing and (#KEYS ~= baseKeys or #ARGV ~= baseArgs)) then
     return {'RECORD'}
 end
@@ -259,15 +259,15 @@ local function settledPrefix(shard, state, member, attempt, started, messageAt)
         and (started or state == 'SKIPPED' or state == 'CANCELLED') and not oversized
 end
 
--- withdrawnInitialTarget 业务作用：核对原目标失效后尚未选出新目标的同代次退权事实。
+-- retiredInitialAssignment 业务作用：核对已撤销的原分配及尚未开放新收件的事实。
 -- 参数说明：
--- - shard：仍保留冻结目标、原 seq 与原代次的分片。
+-- - shard：仍绑定原 seq 与稳定节点的分片。
 -- - coordinate：对应原根 fence 字段的分片序号。
 -- - member：待核对的原桶索引成员。
 -- - attempt：也可能存在的历史执行次数。
 -- - messageAt：唯一首投消息从原 Stream 恢复的毫秒。
--- 返回：换目标策略、持权字段、已撤索引及历史 fence 一致时为真，由后续能力入口决定新目标。
-local function withdrawnInitialTarget(shard, coordinate, member, attempt, messageAt)
+-- 返回：改派策略、持权字段、已撤索引及历史 fence 一致时为真，保留后续能力或定向发布责任。
+local function retiredInitialAssignment(shard, coordinate, member, attempt, messageAt)
     if ARGV[22] ~= 'REASSIGN_ON_FAILURE' or attempt > 2147483647
             or redis.call('ZSCORE', ready, member) or redis.call('ZSCORE', leases, member) then
         return false
@@ -328,6 +328,8 @@ for seq = 0, total - 1 do
     local origin = field(shard, 'originExecutorId', 386)
     local execution = ARGV[coordinateStart + seq]
     local runID = ARGV[coordinateStart + total + seq]
+    local frozen = coordinateStart + 2 * total + 3 * seq
+    local initialTarget, initialStartup, initialHeartbeat = ARGV[frozen], ARGV[frozen + 1], ARGV[frozen + 2]
     if not revision or revision < 1 or revision > protocol or not attempt or not epoch or not count or not target or not startup
             or not integer(heartbeat) or not origin or #runID ~= 32 or not string.match(runID, '^[0-9a-f]+$')
             or field(shard, 'fanoutId', 32) ~= ARGV[1]
@@ -337,6 +339,13 @@ for seq = 0, total - 1 do
             or field(shard, 'wireCodec', #ARGV[10]) ~= ARGV[10] or field(shard, 'shardTotal', 16) ~= ARGV[11]
             or field(shard, 'seq', 16) ~= coordinate or field(shard, 'shardIndex', 16) ~= coordinate
             or field(shard, 'executionKey', #execution) ~= execution or oversized then
+        return {'RECORD'}
+    end
+    local restarted = seq < cursor and epoch > 0 and count == 1 and shardState == 'AWAITING_RECEIPT'
+        and target == initialTarget and string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$') and integer(heartbeat) > 0
+        and (startup ~= initialStartup or integer(heartbeat) > integer(initialHeartbeat))
+    -- 当前目标更替只用于核对旧首投，待发原序号必须严格保持冻结目标和原分配代次。
+    if not restarted and (epoch ~= 0 or target ~= initialTarget or startup ~= initialStartup or heartbeat ~= initialHeartbeat) then
         return {'RECORD'}
     end
     local size = redis.call('HSTRLEN', shard, 'parameterPayload')
@@ -357,26 +366,30 @@ for seq = 0, total - 1 do
         local unavailable = shardState == 'AWAITING_CAPABILITY' and field(shard, 'errorType', 128)
         local withdrawn = unavailable == 'NO_CAPABLE_EXECUTOR'
         local expired = unavailable == 'LEASE_EXPIRED'
+        local retired = withdrawn or restarted
         local observedMessage = message
-        if withdrawn then
-            -- 原生撤目标会清除分片中的消息定位，原 inbox 的唯一生成与删除事实仍能证明原首投已经发生。
+        if retired then
+            -- 原生撤目标及同节点新代次都会清除旧消息定位，原 inbox 的唯一生成与删除事实仍能证明原首投已经发生。
             observedMessage = retiredInitialMessage(inbox)
         end
         local messageAt = streamTime(observedMessage)
         if (shardState ~= 'AWAITING_RECEIPT' and shardState ~= 'RECEIVED' and shardState ~= 'RUNNING'
                 and shardState ~= 'AWAITING_CAPABILITY' and shardState ~= 'SUCCEEDED' and shardState ~= 'FAILED'
                 and shardState ~= 'SKIPPED' and shardState ~= 'DEAD' and shardState ~= 'CANCELLED')
-                or epoch ~= 0 or count ~= 1 or not messageAt or messageAt < committed or messageAt > now
-                or (not withdrawn and (not deadline or deadline <= committed or deadline < messageAt))
-                or (shardState == 'AWAITING_RECEIPT' and tonumber(receiptScore) ~= deadline)
-                or (shardState ~= 'AWAITING_RECEIPT' and receiptScore) or oversized then
+                or count ~= 1 or not messageAt or messageAt < committed or messageAt > now
+                or (not retired and (not deadline or deadline <= committed or deadline < messageAt))
+                or (shardState == 'AWAITING_RECEIPT' and not restarted and tonumber(receiptScore) ~= deadline)
+                or ((shardState ~= 'AWAITING_RECEIPT' or restarted) and receiptScore) or oversized then
             return {'RECORD'}
         end
-        if withdrawn and not withdrawnInitialTarget(shard, coordinate, member, attempt, messageAt) then
+        if retired and not retiredInitialAssignment(shard, coordinate, member, attempt, messageAt) then
+            return {'RECORD'}
+        end
+        if restarted and (field(shard, 'receiptRetryCount', 1) ~= '0' or field(shard, 'readyWakeupCount', 1) ~= '0') then
             return {'RECORD'}
         end
         local receiver = target .. ':' .. startup
-        local started = attempt > 0 and claimedPrefix(shard, coordinate, receiver, attempt, messageAt)
+        local started = not retired and attempt > 0 and claimedPrefix(shard, coordinate, receiver, attempt, messageAt)
         local terminal = outcomes[shardState]
         if expired then
             if not expiredInitialTarget(shard, member, started) then
@@ -398,7 +411,7 @@ for seq = 0, total - 1 do
                 terminalCounts[name] = (terminalCounts[name] or 0) + 1
             end
         end
-        if not withdrawn then
+        if not retired then
             local messages = redis.call('XRANGE', inbox, message, message, 'COUNT', 1)
             if #messages == 1 and messages[1][1] == message then
                 local envelope = messages[1][2]
@@ -415,7 +428,7 @@ for seq = 0, total - 1 do
                 end
             end
         end
-        rows[seq + 1] = {coordinate, target, startup, heartbeat, execution, origin, runID}
+        rows[seq + 1] = {coordinate, initialTarget, initialStartup, initialHeartbeat, execution, origin, runID}
     else
         -- 原目标只承接一个初始分片。已存在的 inbox 即使尚未登记消息，也可能是中断的首写。
         local inboxType = redis.call('TYPE', inbox).ok

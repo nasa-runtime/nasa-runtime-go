@@ -15,7 +15,7 @@ var readNativeFanoutInitialWaitScript string
 
 type nativeInitialDeliveryObservation struct {
 	description FanoutInitialDeliveryWindowDescription
-	targets     []FanoutDeliveryTarget
+	origin      string
 	keys        []string
 	arguments   []any
 	started     time.Time
@@ -200,6 +200,9 @@ func (s *runtimeProfileState) nativeFanoutInitialDeliveryPacket(k *Keyspace, roo
 		}
 		args = append(args, run)
 	}
+	for _, member := range snapshot.Members {
+		args = append(args, member.NodeIdentity, member.StartupID, strconv.FormatInt(member.HeartbeatRevision, 10))
+	}
 	return keys, args, nil
 }
 
@@ -282,7 +285,7 @@ func (s *runtimeProfileState) parseNativeFanoutInitialDelivery(k *Keyspace, root
 			BucketObservedAt: observed,
 			Targets:          targets[root.DeliveryCursor:want],
 		},
-		targets: targets,
+		origin: targets[0].OriginExecutorID,
 	}, nil
 }
 

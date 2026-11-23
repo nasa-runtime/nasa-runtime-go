@@ -1485,6 +1485,12 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 重复调用可只读采用完整的原结果，保留原保留期限、完成事件和队首交接。`ErrFanoutRootFinishUnknown`表示需要核对原普通槽，部分写入保持原意图，受管上下文关闭新工作准入。普通根完成后的桶内对账由独立流程执行。
 
+## Fanout 根对账
+
+拿到 `FinishFanoutRoot` 的完整回执后，调用 `profile.MarkFanoutRootReconciled(ctx, finished)`。入口只读核对原普通槽的完成与交接结果，并在原桶同槽重验终态分片和原 GC 截止。随后写入 `reconciledAt`，将根看门索引指向原 `expireAt`。迟于原保留期的成功对账可立即进入到期回收。
+
+已完成的对账可只读采用，交付原对账时间。`ErrFanoutRootReconcileUnknown`表示需要核对原桶意图、索引和对账标记。入口保留半写证据，回收仍由独立动作复验。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

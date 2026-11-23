@@ -4,7 +4,8 @@
 
 local maximum = 9007199254740991
 local root, queue, completion, definition = KEYS[1], KEYS[5], KEYS[6], KEYS[7]
-if #KEYS ~= 10 or #ARGV ~= 20 then
+local observeOnly = #ARGV == 21 and ARGV[21] == 'OBSERVE'
+if #KEYS ~= 10 or (#ARGV ~= 20 and not observeOnly) then
     return {'LIMIT'}
 end
 
@@ -149,6 +150,10 @@ if state == 'SUCCEEDED' or state == 'FAILED' or state == 'CANCELLED' then
     return {'ADOPTED', state, result, finishedText, expireText, nowText, event, '', '0', '0'}
 end
 
+-- 桶对账只允许确认已经持久完成的普通根，不能从只读计划进入任何写阶段。
+if observeOnly then
+    return {'STATE_MISMATCH'}
+end
 if state ~= 'FANOUT_CREATING' and state ~= 'WAITING_CHILDREN' then
     return {'STATE_MISMATCH'}
 end

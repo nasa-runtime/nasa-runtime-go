@@ -107,37 +107,12 @@ func (s *runtimeProfileState) readFanoutTerminal(ctx context.Context, k *Keyspac
 	if !fanoutRootTerminalResult(v.State) {
 		return nil, nil
 	}
-	total := int(v.ShardTotal)
-	if total <= 0 {
+	if v.ShardTotal <= 0 {
 		return nil, ErrFanoutTerminalCoordination
 	}
-	if total > MaxSnapshotMembers || total > int(s.description.Config.FanoutMaxMembers) {
-		return nil, ErrFanoutRootRecord
-	}
-	indexes, err := k.Fanout(v.Bucket)
+	keys, args, err := s.fanoutTerminalPacket(k, fanoutTerminalIdentity(v))
 	if err != nil {
-		return nil, ErrFanoutRootSource
-	}
-	stateName, err := v.State.WireName()
-	if err != nil {
-		return nil, ErrFanoutRootRecord
-	}
-	keys := make([]string, 5, 5+total)
-	keys[0], keys[1], keys[2], keys[3], keys[4] = rootKey, indexes.GC, indexes.Receipts, indexes.Ready, indexes.Leases
-	args := make([]any, 0, 10+total)
-	args = append(args, v.FanoutID, v.Qualifier, v.RootRunID, strconv.FormatInt(int64(v.RootAttempt), 10), v.RootJobName,
-		strconv.FormatUint(uint64(v.RootScheduleShard), 10), stateName, strconv.Itoa(total), strconv.FormatInt(v.ExpireAt, 10), v.CancelReason)
-	for seq := range total {
-		key, err := k.FanoutShard(fanoutID, int64(seq))
-		if err != nil {
-			return nil, ErrFanoutRootSource
-		}
-		identity, err := k.ExecutionKey(fanoutID, int64(seq))
-		if err != nil {
-			return nil, ErrFanoutRootSource
-		}
-		keys = append(keys, key)
-		args = append(args, identity)
+		return nil, err
 	}
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
@@ -150,6 +125,79 @@ func (s *runtimeProfileState) readFanoutTerminal(ctx context.Context, k *Keyspac
 		return nil, ErrFanoutRootRead
 	}
 	return s.parseFanoutTerminal(raw, v)
+}
+
+// fanoutTerminalPacket 业务作用：为终态观察与对账复验派生同一桶的全部原序地址和稳定控制参数。
+// 参数说明：
+// - k：同原私有来源与运行声明的 Keyspace。
+// - v：已经验证原来源与根定位的终态控制材料。
+// 返回：键、参数及派生错误，成员数量和访问地址受原配置约束，不读取 Redis。
+func (s *runtimeProfileState) fanoutTerminalPacket(k *Keyspace, v FanoutTerminalDescription) ([]string, []any, error) {
+	total := int(v.ShardTotal)
+	if total <= 0 || total > MaxSnapshotMembers || total > int(s.description.Config.FanoutMaxMembers) {
+		return nil, nil, ErrFanoutRootRecord
+	}
+	rootKey, err := k.FanoutRoot(v.FanoutID)
+	if err != nil {
+		return nil, nil, ErrFanoutRootSource
+	}
+	indexes, err := k.Fanout(v.Bucket)
+	if err != nil {
+		return nil, nil, ErrFanoutRootSource
+	}
+	stateName, err := v.State.WireName()
+	if err != nil {
+		return nil, nil, ErrFanoutRootRecord
+	}
+	keys := make([]string, 5, 5+total)
+	keys[0], keys[1], keys[2], keys[3], keys[4] = rootKey, indexes.GC, indexes.Receipts, indexes.Ready, indexes.Leases
+	args := make([]any, 0, 10+total)
+	args = append(args, v.FanoutID, v.Qualifier, v.RootRunID, strconv.FormatInt(int64(v.RootAttempt), 10), v.RootJobName,
+		strconv.FormatUint(uint64(v.RootScheduleShard), 10), stateName, strconv.Itoa(total), strconv.FormatInt(v.ExpireAt, 10), v.CancelReason)
+	for seq := range total {
+		key, err := k.FanoutShard(v.FanoutID, int64(seq))
+		if err != nil {
+			return nil, nil, ErrFanoutRootSource
+		}
+		identity, err := k.ExecutionKey(v.FanoutID, int64(seq))
+		if err != nil {
+			return nil, nil, ErrFanoutRootSource
+		}
+		keys = append(keys, key)
+		args = append(args, identity)
+	}
+	return keys, args, nil
+}
+
+// fanoutTerminalIdentity 业务作用：复用已完整核对来源的原根定位，后续终态生产再补入实际观察事实。
+// 参数说明：
+// - v：原私有布局产生的已验证根投影。
+// 返回：根控制字段副本。不建立终态授权，未读取的结果和时刻留空。
+func fanoutTerminalIdentity(v *FanoutRootRecordDescription) FanoutTerminalDescription {
+	return FanoutTerminalDescription{
+		Qualifier:         v.Qualifier,
+		Namespace:         v.Namespace,
+		Bucket:            v.Bucket,
+		FanoutID:          v.FanoutID,
+		RootRunID:         v.RootRunID,
+		RootAttempt:       v.RootAttempt,
+		RootJobName:       v.RootJobName,
+		RootScheduleShard: v.RootScheduleShard,
+		State:             v.State,
+		ShardTotal:        v.ShardTotal,
+		CancelReason:      v.CancelReason,
+		ExpireAt:          v.ExpireAt,
+	}
+}
+
+// sameFanoutTerminal 业务作用：判断两次观察能否沿同一稳定业务终态交接，将读时钟和后续对账进度留给各阶段独立验证。
+// 参数说明：
+// - original：调用方冻结的桶内终态。
+// - current：当前位置近期的完整终态观察。
+// 返回：原根、计数、结果和截止均一致时为 true，不因后续对账时间改变原结果。
+func sameFanoutTerminal(original, current FanoutTerminalDescription) bool {
+	original.RedisNow, original.ReconciledAt = current.RedisNow, current.ReconciledAt
+	return original == current
 }
 
 // fanoutRootTerminalResult 业务作用：选择可以映射到普通根业务结果的桶内状态。

@@ -114,8 +114,7 @@ func (s *runtimeProfileState) finishFanoutRoot(ctx context.Context, terminal *Fa
 		return nil, ErrFanoutRootFinishVerification
 	}
 	v := current.description
-	original.RedisNow, original.ReconciledAt = v.RedisNow, v.ReconciledAt
-	if original != v {
+	if !sameFanoutTerminal(original, v) {
 		return nil, ErrFanoutRootFinishVerification
 	}
 	keys, args, finish, err := s.fanoutRootFinishPacket(k, v, budget)

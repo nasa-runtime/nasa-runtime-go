@@ -52,31 +52,13 @@ func (s *runtimeProfileState) parseFanoutTerminal(raw any, root *FanoutRootRecor
 	if sum != root.ShardTotal || !fanoutTerminalCountsAgree(root.State, root.CancelReason, counts, sum) {
 		return nil, ErrFanoutRootRecord
 	}
+	v := fanoutTerminalIdentity(root)
+	v.SuccessCount, v.FailedCount, v.DeadCount = counts[0], counts[1], counts[2]
+	v.SkippedCount, v.CancelledCount, v.ErrorType = counts[3], counts[4], errorType
+	v.FinishedAt, v.ReconciledAt, v.RedisNow = finished, reconciled, now
 	return &FanoutTerminalRecord{
-		profile: s,
-		description: FanoutTerminalDescription{
-			Qualifier:         root.Qualifier,
-			Namespace:         root.Namespace,
-			Bucket:            root.Bucket,
-			FanoutID:          root.FanoutID,
-			RootRunID:         root.RootRunID,
-			RootAttempt:       root.RootAttempt,
-			RootJobName:       root.RootJobName,
-			RootScheduleShard: root.RootScheduleShard,
-			State:             root.State,
-			ShardTotal:        root.ShardTotal,
-			SuccessCount:      counts[0],
-			FailedCount:       counts[1],
-			DeadCount:         counts[2],
-			SkippedCount:      counts[3],
-			CancelledCount:    counts[4],
-			CancelReason:      root.CancelReason,
-			ErrorType:         errorType,
-			FinishedAt:        finished,
-			ExpireAt:          expiry,
-			ReconciledAt:      reconciled,
-			RedisNow:          now,
-		},
+		profile:     s,
+		description: v,
 	}, nil
 }
 

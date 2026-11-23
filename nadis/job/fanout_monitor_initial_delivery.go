@@ -20,7 +20,7 @@ func (s *fanoutMonitorState) resumeWatchedFanoutRoot(ctx context.Context, layout
 		return nil
 	}
 	v := root.description
-	if v.State == FanoutRootCommitted && v.DeliveryCursor < v.ShardTotal {
+	if v.DeliveryCursor < v.ShardTotal {
 		root, err = s.sweepInitialFanoutDelivery(ctx, layout, root, watched, result)
 		if err != nil || root == nil {
 			return err
@@ -40,7 +40,17 @@ func (s *fanoutMonitorState) resumeWatchedFanoutRoot(ctx context.Context, layout
 func (s *fanoutMonitorState) sweepInitialFanoutDelivery(ctx context.Context, layout *Layout, root *FanoutRootRecord,
 	watched FanoutRootWatchDescription, result *FanoutRootSweepResult,
 ) (*FanoutRootRecord, error) {
-	ack, err := s.profile.ResumeFanoutInitialDelivery(ctx, root)
+	var ack *FanoutDeliveryResultDescription
+	var err error
+	if root.description.State == FanoutRootWaitingChildren {
+		ack, err = s.profile.ResumeNativeFanoutInitialDelivery(ctx, root)
+	} else {
+		ack, err = s.profile.ResumeFanoutInitialDelivery(ctx, root)
+		if err == ErrFanoutInitialDeliveryContract {
+			// 仅明确不适用原 Go 账时进入共同原生合同。原生入口独立复验持久原等待和首投证据。
+			ack, err = s.profile.ResumeNativeFanoutInitialDelivery(ctx, root)
+		}
+	}
 	switch err {
 	case nil:
 		if ack.Code == FanoutDeliveryAdopted {

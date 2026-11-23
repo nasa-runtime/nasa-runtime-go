@@ -114,10 +114,10 @@ func (s *runtimeProfileState) finishFanoutRoot(ctx context.Context, terminal *Fa
 		return nil, ErrFanoutRootFinishVerification
 	}
 	v := current.description
-	if !sameFanoutTerminal(original, v) {
+	if !sameFanoutTerminal(original, v) || terminal.creation != current.creation {
 		return nil, ErrFanoutRootFinishVerification
 	}
-	keys, args, finish, err := s.fanoutRootFinishPacket(k, v, budget)
+	keys, args, finish, err := s.fanoutRootFinishPacket(k, current, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -144,10 +144,11 @@ type fanoutOrdinaryOutcome struct {
 // fanoutRootFinishPacket 业务作用：把同一桶结果绑定到原普通槽的固定键与跨节点时钟预算。
 // 参数说明：
 // - k：来源与布局已经冻结的 Keyspace。
-// - v：同一次桶内核验取得的终态。
+// - terminal：同一次桶内核验取得的终态，原生创建失败须附原完成事件。
 // - budget：复验开始前的剩余预算毫秒，不为后续普通槽重置。
 // 返回：同槽键、固定控制参数与预期普通根结果。派生失败不发送任何写入。
-func (s *runtimeProfileState) fanoutRootFinishPacket(k *Keyspace, v FanoutTerminalDescription, budget int64) ([]string, []any, fanoutOrdinaryOutcome, error) {
+func (s *runtimeProfileState) fanoutRootFinishPacket(k *Keyspace, terminal *FanoutTerminalRecord, budget int64) ([]string, []any, fanoutOrdinaryOutcome, error) {
+	v := terminal.description
 	shard, err := k.Shard(v.RootScheduleShard)
 	if err != nil {
 		return nil, nil, fanoutOrdinaryOutcome{}, ErrFanoutRootFinishInput
@@ -189,12 +190,19 @@ func (s *runtimeProfileState) fanoutRootFinishPacket(k *Keyspace, v FanoutTermin
 	config := s.description.Config
 	attempt := strconv.FormatInt(int64(v.RootAttempt), 10)
 	count := strconv.FormatInt(int64(v.ShardTotal), 10)
-	intent := framedJobDigest(v.Qualifier, v.Namespace, v.FanoutID, v.RootRunID, v.RootJobName, attempt, count,
-		stateName, finish.errorType, v.CancelReason, strconv.FormatInt(v.FinishedAt, 10), strconv.FormatInt(v.ExpireAt, 10))
+	identity := []string{v.Qualifier, v.Namespace, v.FanoutID, v.RootRunID, v.RootJobName, attempt, count,
+		stateName, finish.errorType, v.CancelReason, strconv.FormatInt(v.FinishedAt, 10), strconv.FormatInt(v.ExpireAt, 10)}
+	if v.CreationTimedOut {
+		identity = append(identity, terminal.creation.snapshotID, terminal.creation.eventID, strconv.FormatInt(terminal.creation.built, 10))
+	}
+	intent := framedJobDigest(identity...)
 	args := []any{v.RootRunID, v.FanoutID, attempt, stateName, finish.errorType,
 		strconv.FormatInt(config.FanoutMaxWaitMillis, 10), v.CancelReason, v.RootJobName, strconv.FormatInt(config.RunRetentionMillis, 10),
 		strconv.FormatInt(config.VisibilityTimeoutMillis, 10), shard.Prefix, v.Qualifier, hex.EncodeToString(intent[:]), ordinary, finish.resultCode,
 		strconv.FormatInt(v.RedisNow, 10), strconv.FormatInt(budget, 10), strconv.FormatInt(config.ClockDriftAllowanceMillis, 10),
 		strconv.FormatInt(config.CompletionMaxLen, 10), count}
+	if v.CreationTimedOut {
+		args = append(args, "NATIVE_CREATION", terminal.creation.snapshotID, terminal.creation.eventID)
+	}
 	return keys, args, finish, nil
 }

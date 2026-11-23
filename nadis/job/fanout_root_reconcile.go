@@ -102,11 +102,11 @@ func (s *runtimeProfileState) markFanoutRootReconciled(ctx context.Context, fini
 	if err != nil {
 		return empty, err
 	}
-	if current == nil || !sameFanoutTerminal(original, current.description) {
+	if current == nil || !sameFanoutTerminal(original, current.description) || finished.terminal.creation != current.creation {
 		return empty, ErrFanoutRootReconcileVerification
 	}
 	v := current.description
-	ordinaryKeys, ordinaryArgs, expected, err := s.fanoutRootFinishPacket(k, v, budget)
+	ordinaryKeys, ordinaryArgs, expected, err := s.fanoutRootFinishPacket(k, current, budget)
 	if err != nil {
 		return empty, err
 	}
@@ -130,22 +130,36 @@ func (s *runtimeProfileState) markFanoutRootReconciled(ctx context.Context, fini
 		fact.FinishedAt != before.FinishedAt || fact.ExpireAt != before.ExpireAt || fact.CompletionID != before.CompletionID {
 		return empty, ErrFanoutRootReconcileVerification
 	}
-	keys, args, err := s.fanoutTerminalPacket(k, v)
-	if err != nil {
-		return empty, err
-	}
-	indexes, err := k.Fanout(v.Bucket)
-	if err != nil {
-		return empty, err
-	}
-	keys = append(keys, indexes.Roots)
-	finishTime := strconv.FormatInt(fact.FinishedAt, 10)
-	intent := framedJobDigest(ordinaryArgs[12].(string), finishTime, strconv.FormatInt(fact.ExpireAt, 10), fact.CompletionID)
 	drift := s.description.Config.ClockDriftAllowanceMillis
-	args = append(args, strconv.FormatInt(v.FinishedAt, 10), v.ErrorType, strconv.FormatInt(int64(v.SuccessCount), 10),
-		strconv.FormatInt(int64(v.FailedCount), 10), strconv.FormatInt(int64(v.DeadCount), 10), strconv.FormatInt(int64(v.SkippedCount), 10),
-		strconv.FormatInt(int64(v.CancelledCount), 10), strconv.FormatInt(fact.RedisNow, 10), finishTime,
-		strconv.FormatInt(budget, 10), strconv.FormatInt(drift, 10), hex.EncodeToString(intent[:]), strconv.FormatInt(v.RedisNow, 10))
+	script := markFanoutRootReconciledScript
+	var keys []string
+	var args []any
+	if v.CreationTimedOut {
+		script = nativeFanoutCreationTerminalScript
+		keys, args, err = s.nativeFanoutCreationTerminalPacket(k, v, "RECONCILE")
+		if err != nil {
+			return empty, err
+		}
+		proof := current.creation
+		args = append(args, strconv.FormatInt(v.FinishedAt, 10), proof.snapshotID, proof.eventID, strconv.FormatInt(proof.built, 10),
+			strconv.FormatInt(fact.RedisNow, 10), strconv.FormatInt(fact.FinishedAt, 10), strconv.FormatInt(budget, 10), strconv.FormatInt(v.RedisNow, 10))
+	} else {
+		keys, args, err = s.fanoutTerminalPacket(k, v)
+		if err != nil {
+			return empty, err
+		}
+		indexes, err := k.Fanout(v.Bucket)
+		if err != nil {
+			return empty, err
+		}
+		keys = append(keys, indexes.Roots)
+		finishTime := strconv.FormatInt(fact.FinishedAt, 10)
+		intent := framedJobDigest(ordinaryArgs[12].(string), finishTime, strconv.FormatInt(fact.ExpireAt, 10), fact.CompletionID)
+		args = append(args, strconv.FormatInt(v.FinishedAt, 10), v.ErrorType, strconv.FormatInt(int64(v.SuccessCount), 10),
+			strconv.FormatInt(int64(v.FailedCount), 10), strconv.FormatInt(int64(v.DeadCount), 10), strconv.FormatInt(int64(v.SkippedCount), 10),
+			strconv.FormatInt(int64(v.CancelledCount), 10), strconv.FormatInt(fact.RedisNow, 10), finishTime,
+			strconv.FormatInt(budget, 10), strconv.FormatInt(drift, 10), hex.EncodeToString(intent[:]), strconv.FormatInt(v.RedisNow, 10))
+	}
 	if err := layoutCallContext(ctx); err != nil {
 		return empty, err
 	}
@@ -153,7 +167,7 @@ func (s *runtimeProfileState) markFanoutRootReconciled(ctx context.Context, fini
 		return empty, ErrFanoutRootReconcileClosed
 	}
 	*sent = true
-	raw, err = s.layout.source.client.Eval(ctx, markFanoutRootReconciledScript, keys, args...).Result()
+	raw, err = s.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if err != nil {
 		return empty, ErrFanoutRootReconcileUnknown
 	}

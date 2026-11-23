@@ -35,18 +35,21 @@ type FanoutTerminalDescription struct {
 	ExpireAt          int64
 	ReconciledAt      int64
 	RedisNow          int64
+	// CreationTimedOut 表示桶从未提交；此时计数不包含桶内尚未运行的分片。
+	CreationTimedOut bool `json:"CreationTimedOut,omitempty"`
 }
 
 type FanoutTerminalRecord struct {
 	profile     *runtimeProfileState
 	description FanoutTerminalDescription
+	creation    nativeFanoutCreationTimeoutProof
 }
 
 // ReadFanoutTerminal 业务作用：在同一桶内验证已结束的分片及根结果，为普通根的后续结果回填提供持久事实。
 // 参数说明：
 // - ctx：存活且剩余最多30秒的预算，覆盖确认、根定位、单槽观察、解释和诊断。
 // - fanoutID：从原普通根和 attempt 派生的规范 Fanout 身份。
-// 返回：完整终态快照。根缺席或未终态时返回 nil、nil，独立创建和取消结果需沿原控制路径处理。索引、状态或计数矛盾时整体拒绝，不回填、标记对账或清理。
+// 返回：完整分片终态或确认的原生创建超时。根缺席或未终态时为空，独立创建和取消沿原控制路径处理；事实矛盾时拒绝。
 func (p *RuntimeProfile) ReadFanoutTerminal(ctx context.Context, fanoutID string) (record *FanoutTerminalRecord, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
@@ -124,7 +127,11 @@ func (s *runtimeProfileState) readFanoutTerminal(ctx context.Context, k *Keyspac
 	if err != nil {
 		return nil, ErrFanoutRootRead
 	}
-	return s.parseFanoutTerminal(raw, v)
+	terminal, err := s.parseFanoutTerminal(raw, v)
+	if err == ErrFanoutTerminalCoordination && v.State == FanoutRootFailed {
+		return s.readNativeFanoutCreationTerminal(ctx, k, v)
+	}
+	return terminal, err
 }
 
 // fanoutTerminalPacket 业务作用：为终态观察与对账复验派生同一桶的全部原序地址和稳定控制参数。

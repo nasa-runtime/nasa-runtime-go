@@ -4,8 +4,9 @@
 
 local maximum = 9007199254740991
 local root, queue, completion, definition = KEYS[1], KEYS[5], KEYS[6], KEYS[7]
-local observeOnly = #ARGV == 21 and ARGV[21] == 'OBSERVE'
-if #KEYS ~= 10 or (#ARGV ~= 20 and not observeOnly) then
+local nativeCreation = (#ARGV == 23 or #ARGV == 24 and ARGV[24] == 'OBSERVE') and ARGV[21] == 'NATIVE_CREATION'
+local observeOnly = #ARGV == 21 and ARGV[21] == 'OBSERVE' or nativeCreation and #ARGV == 24
+if #KEYS ~= 10 or (#ARGV ~= 20 and not observeOnly and not nativeCreation) then
     return {'LIMIT'}
 end
 
@@ -94,6 +95,19 @@ if field(root, 'attempt', 16) ~= ARGV[3] or field(definition, 'jobName', #ARGV[8
         or field(definition, 'schedulerQualifier', #ARGV[12]) ~= ARGV[12] then
     return {overLimit and 'LIMIT' or 'STALE'}
 end
+if nativeCreation then
+    if bucketState ~= 'FAILED' or errorType ~= 'FANOUT_CREATE_TIMEOUT' or #ARGV[22] ~= 32
+            or not string.match(ARGV[22], '^[0-9a-f]+$') or not string.match(ARGV[23], '^[0-9]+%-[0-9]+$')
+            or field(root, 'snapshotId', 32) ~= ARGV[22] then
+        return {'INTENT_MISMATCH'}
+    end
+    -- 原生创建失败只回填共同普通账，不采用混有独立提交、等待材料的记录。
+    for _, name in ipairs({'fanoutIntentDigest', 'fanoutWaitingIntentDigest', 'fanoutCommitIntentDigest', 'waitDeadlineAt'}) do
+        if redis.call('HEXISTS', root, name) == 1 then
+            return {'INTENT_MISMATCH'}
+        end
+    end
+end
 local runRevision = integer(field(root, 'definitionRevision', 16))
 local revision = integer(field(definition, 'definitionRevision', 16))
 local deletedText = field(definition, 'deletedRevision', 16)
@@ -128,7 +142,9 @@ if state == 'SUCCEEDED' or state == 'FAILED' or state == 'CANCELLED' then
     local finishedText, expireText = string.format('%.0f', finished), string.format('%.0f', finished + retention)
     if not pending and not completed and not event then
         -- 另一运行时的同一终态沿原结果只读采用。Java 把 FanoutID 用作摘要，Rust 保留原取消原因。
-        if summary ~= ARGV[7] and summary ~= ARGV[2] then
+        local nativeExpired = nativeCreation and summary == 'fanout root was not committed before create deadline'
+        local nativeCutoff = nativeExpired and integer(field(root, 'createDeadlineAt', 16))
+        if summary ~= ARGV[7] and summary ~= ARGV[2] and (not nativeCutoff or nativeCutoff <= 0 or finished < nativeCutoff) then
             return {'INTENT_MISMATCH'}
         end
         return {'ALREADY_COMPLETED', state, result, finishedText, expireText, nowText, '', '', '0', '0'}
@@ -157,6 +173,9 @@ end
 if state ~= 'FANOUT_CREATING' and state ~= 'WAITING_CHILDREN' then
     return {'STATE_MISMATCH'}
 end
+if nativeCreation and state ~= 'FANOUT_CREATING' then
+    return {'STATE_MISMATCH'}
+end
 if pending or completed or event then
     return {'INTENT_MISMATCH'}
 end
@@ -168,6 +187,16 @@ if state == 'WAITING_CHILDREN' and (field(root, 'owner', 0) or '') ~= '' or over
     return {overLimit and 'LIMIT' or 'STATE_MISMATCH'}
 end
 local owned = occupied == ARGV[1]
+if nativeCreation then
+    local owner = field(root, 'owner', 386)
+    local token = integer(field(root, 'attemptToken', 16))
+    local fence = integer(field(KEYS[9], ARGV[8], 16))
+    -- 普通创建仍须属于同一原尝试。普通可见或队列索引残留表示半完成，不能借超时开放队首。
+    if overLimit or not owner or not string.match(owner, '^[^:]+:[^:]+:[^:]+$') or not token or token <= 0
+            or not fence or fence < token or redis.call('ZSCORE', KEYS[4], ARGV[1]) or redis.call('ZSCORE', queue, ARGV[1]) then
+        return {overLimit and 'LIMIT' or 'STORAGE_MISMATCH'}
+    end
+end
 if owned then
     -- 只有当前串行槽和原 Run 的持久 fencing 同时成立，回填才可触发新队首路由。
     local token = integer(field(root, 'attemptToken', 16))

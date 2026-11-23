@@ -1527,6 +1527,8 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 故障改派策略下，正代次分片到期进入 `AWAITING_CAPABILITY` 时保留该代次的收件和已撤销的 fence。其兄弟可继续投递和完成。复验要求原 owner 及三个活动索引均已退出，后继分配仍从原能力快照和当前桶取得新权威。
 
+到期处理只更新 watch 索引时，可在继续投递或改派前调用 `profile.AdoptFanoutLeaseExpiryWatch(ctx, root, shard)`。同槽复验原收件、退权 fence、活动索引及实际到期后的 watch 分数，随后只同步根上的 `nextWatchAt`。已同步时返回同一时刻。
+
 其它分片的投递和完成可采用已撤权分片的 `LEASE_EXPIRED` 重试记录。该记录须有原执行尝试、原 fencing、接收历史和匹配的 Ready 分数，且原租约和回执索引已经退出。
 
 待重试分片可继续 Ready 唤醒、容量等待和重新领取。重新领取复验原 inbox 消息，并在新执行权成立时清除 `LEASE_EXPIRED`，保留原业务重试结果及已确认的执行历史。

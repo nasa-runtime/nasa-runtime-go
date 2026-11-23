@@ -52,6 +52,18 @@ local function streamTime(id)
     return millis, sequence
 end
 
+-- earlierStreamID 业务作用：按 Stream 实际顺序比较两条规范消息，保留同毫秒序号的完整精度。
+-- 参数说明：
+-- - first：待确认较早的完整消息 ID。
+-- - second：待确认较晚的完整消息 ID。
+-- 返回：两条 ID 规范且第一条严格早于第二条时为真。
+local function earlierStreamID(first, second)
+    local firstAt, firstIndex = streamTime(first)
+    local secondAt, secondIndex = streamTime(second)
+    return firstAt and secondAt and (firstAt < secondAt or (firstAt == secondAt and
+        (#firstIndex < #secondIndex or (#firstIndex == #secondIndex and firstIndex < secondIndex))))
+end
+
 -- initialInboxHistory 业务作用：读取原收件流的生成和删除历史，区分旧首投与同节点当前代次。
 -- 参数说明：
 -- - inbox：原冻结目标的收件 Stream。
@@ -103,11 +115,8 @@ local function replacedInitialMessage(inbox, current)
     if generated ~= current or tonumber(added) ~= 2 then
         return nil
     end
-    local previousAt, previousIndex = streamTime(deleted)
-    local currentAt, currentIndex = streamTime(current)
     -- 新旧两条必须来自同一 Stream 的真实递进，对应已经退出的首投和当前仍待收件的代次。
-    if previousAt and currentAt and (previousAt < currentAt or (previousAt == currentAt and
-            (#previousIndex < #currentIndex or (#previousIndex == #currentIndex and previousIndex < currentIndex)))) then
+    if earlierStreamID(deleted, current) then
         return deleted
     end
     return nil
@@ -427,9 +436,9 @@ end
 
 -- nativeAlternateRoutes 业务作用：从有界已发范围采集当前改派坐标，供 Go 声明对应的 Cluster 键。
 -- 参数说明: 无。
--- 返回：按原序号列出的路由候选；缺字段或越界时为空，候选本身不能授权投递。
+-- 返回：按原序号列出的路由候选及已读坐标；缺字段或越界时为空，候选本身不能授权投递。
 local function nativeAlternateRoutes()
-    local candidates = {}
+    local candidates, projection = {}, {}
     for seq = 0, cursor - 1 do
         local key = KEYS[5 + 2 * seq]
         if redis.call('TYPE', key).ok ~= 'hash' then
@@ -437,6 +446,10 @@ local function nativeAlternateRoutes()
         end
         local epoch = field(key, 'assignmentEpoch', 16)
         local target = field(key, 'targetNodeIdentity', 257)
+        if not epoch or not target then
+            return nil
+        end
+        projection[seq] = {epoch, target}
         if epoch == '1' and target and target ~= ARGV[coordinateStart + 2 * total + 3 * seq] then
             local startup = field(key, 'targetStartupId', 128)
             local heartbeat = field(key, 'targetHeartbeatRevision', 16)
@@ -446,10 +459,10 @@ local function nativeAlternateRoutes()
             candidates[#candidates + 1] = {tostring(seq), epoch, target, startup, heartbeat}
         end
     end
-    if oversized or #candidates == 0 then
+    if oversized then
         return nil
     end
-    return candidates
+    return candidates, projection
 end
 
 -- sharedPendingInboxRejection 业务作用：复验已声明目标的 inbox 仅保存冻结兄弟分片自己的原生历史。
@@ -482,6 +495,47 @@ local function sharedPendingInboxRejection(inbox, targetPosition)
     return nil
 end
 
+-- sharedPublishedInbox 业务作用：确认同一冻结目标 inbox 中不同分片的实际发布与卸载历史。
+-- 参数说明：
+-- - inbox：同一稳定节点的已声明共享 Stream。
+-- - targetPosition：该节点原本承接的分片序号。
+-- - currentMessage：改派分片的新代次消息，当前必须仍可读取。
+-- 返回：区分当前改派与原兄弟的物理证据，历史数量、坐标或内容缺席不相符时整体拒绝。
+local function sharedPublishedInbox(inbox, targetPosition, currentMessage)
+    if not streamTime(currentMessage) then
+        return nil
+    end
+    if targetPosition >= cursor then
+        -- 原兄弟尚未首投，只能看到已经核对的当前改派消息占用这一个物理 Stream。
+        if alternateInboxRejection(inbox, currentMessage, false) then
+            return nil
+        end
+        return {current = currentMessage}
+    end
+    local own = KEYS[5 + 2 * targetPosition]
+    if redis.call('TYPE', own).ok ~= 'hash' or field(own, 'assignmentEpoch', 16) ~= '0'
+            or redis.call('TYPE', inbox).ok ~= 'stream' then
+        return nil
+    end
+    local original = field(own, 'inboxMessageId', 41)
+    if not streamTime(original) or original == currentMessage or oversized then
+        return nil
+    end
+    local originals = redis.call('XRANGE', inbox, original, original, 'COUNT', 1)
+    local replacements = redis.call('XRANGE', inbox, currentMessage, currentMessage, 'COUNT', 1)
+    if #replacements ~= 1 or replacements[1][1] ~= currentMessage or redis.call('XLEN', inbox) ~= #originals + 1 then
+        return nil
+    end
+    local generated, deleted, added = initialInboxHistory(inbox)
+    local latest = earlierStreamID(original, currentMessage) and currentMessage or original
+    local originalRemoved = #originals == 0
+    -- 两次加入且没有额外记录才能区分共享 Stream 中的两项责任。原分片的本序验证仍负责证明合法领取。
+    if generated ~= latest or deleted ~= (originalRemoved and original or '0-0') or tonumber(added) ~= 2 then
+        return nil
+    end
+    return {current = currentMessage, original = original, originalRemoved = originalRemoved}
+end
+
 -- expiredInitialTarget 业务作用：确认真实退权已经成对唤醒看门，允许其它分片继续原首投。
 -- 参数说明：
 -- - shard：保留原接收和执行坐标的等待能力分片。
@@ -500,6 +554,48 @@ local function expiredInitialTarget(shard, member, started)
         and redis.call('HEXISTS', shard, 'cancelRequestedAt') == 0 and not oversized
 end
 
+local projection
+if routeCount == 0 then
+    local candidates
+    candidates, projection = nativeAlternateRoutes()
+    if not candidates then
+        return {'RECORD'}
+    end
+    if #candidates > 0 then
+        -- 先发现全部跨节点目标，再解释原分片消息；共享目标的原序可能早于改派分片。
+        if writing then
+            return {'STALE'}
+        end
+        return {'ROUTES', candidates}
+    end
+end
+local sharedPublications = {}
+for seq, route in pairs(routes) do
+    local position, inbox = route[1], route[2]
+    local siblingPosition = frozenNodes[ARGV[position + 2]]
+    if siblingPosition then
+        local shard = KEYS[5 + 2 * seq]
+        if redis.call('TYPE', shard).ok ~= 'hash' or field(shard, 'assignmentEpoch', 16) ~= ARGV[position + 1]
+                or field(shard, 'targetNodeIdentity', 257) ~= ARGV[position + 2]
+                or field(shard, 'targetStartupId', 128) ~= ARGV[position + 3]
+                or field(shard, 'targetHeartbeatRevision', 16) ~= ARGV[position + 4] then
+            return {'STALE'}
+        end
+        local message = field(shard, 'inboxMessageId', 41)
+        if message and message ~= '' then
+            if sharedPublications[siblingPosition] then
+                return {'RECORD'}
+            end
+            local proof = sharedPublishedInbox(inbox, siblingPosition, message)
+            if not proof then
+                return {'RECORD'}
+            end
+            proof.source = seq
+            sharedPublications[siblingPosition] = proof
+        end
+    end
+end
+
 local rows, encodedBytes, usedRoutes = {}, 0, 0
 local terminalCounts = {}
 for seq = 0, total - 1 do
@@ -511,9 +607,10 @@ for seq = 0, total - 1 do
     local revision = integer(field(shard, 'protocolVersion', 16))
     local shardState = field(shard, 'state', 32)
     local attempt = integer(field(shard, 'attempt', 16))
-    local epoch = integer(field(shard, 'assignmentEpoch', 16))
+    local projected = projection and projection[seq]
+    local epoch = integer(projected and projected[1] or field(shard, 'assignmentEpoch', 16))
     local count = integer(field(shard, 'assignmentCount', 16))
-    local target = field(shard, 'targetNodeIdentity', 257)
+    local target = projected and projected[2] or field(shard, 'targetNodeIdentity', 257)
     local startup = field(shard, 'targetStartupId', 128)
     local heartbeat = field(shard, 'targetHeartbeatRevision', 16)
     local origin = field(shard, 'originExecutorId', 386)
@@ -549,14 +646,7 @@ for seq = 0, total - 1 do
         end
         usedRoutes = usedRoutes + 1
     elseif alternate then
-        if writing or routeCount ~= 0 then
-            return {'STALE'}
-        end
-        local candidates = nativeAlternateRoutes()
-        if not candidates then
-            return {'RECORD'}
-        end
-        return {'ROUTES', candidates}
+        return {'STALE'}
     end
     -- 当前目标更替只用于核对旧首投，待发原序号必须严格保持冻结目标和原分配代次。
     if not sameNodeReplacement and not alternate
@@ -573,6 +663,7 @@ for seq = 0, total - 1 do
     local deadline = integer(deadlineText)
     local member = ARGV[1] .. ':' .. coordinate
     local receiptScore = redis.call('ZSCORE', receipts, member)
+    local shared = sharedPublications[seq]
     if seq < cursor then
         -- 只有已经完整写入原初始收件的范围可以作为连续前缀。分片改派有自己的后续投递证据。
         if redis.call('TYPE', inbox).ok ~= 'stream' then
@@ -598,9 +689,13 @@ for seq = 0, total - 1 do
             local rejection, removed
             if siblingPosition then
                 if replacement then
-                    return {'RECORD'}
+                    local proof = sharedPublications[siblingPosition]
+                    if not proof or proof.source ~= seq or proof.current ~= message or executedCurrent then
+                        return {'RECORD'}
+                    end
+                else
+                    rejection = sharedPendingInboxRejection(publicationInbox, siblingPosition)
                 end
-                rejection = sharedPendingInboxRejection(publicationInbox, siblingPosition)
             else
                 rejection, removed = alternateInboxRejection(publicationInbox, replacement and message, executedCurrent)
             end
@@ -688,8 +783,9 @@ for seq = 0, total - 1 do
             else
                 -- 卸载的旧正文由实际领取和当前状态共同作证，不能借历史重新开放该分片的执行权。
                 local executed = started and (shardState == 'RUNNING' or shardState == 'RECEIVED' or terminal or expired)
+                local sharedRemoval = shared and shared.originalRemoved and shared.original == message
                 if not executed or #messages ~= 0 or (replacement and not historyClaimed)
-                        or (not replacement and retiredInitialMessage(inbox) ~= message) then
+                        or (not replacement and not sharedRemoval and retiredInitialMessage(inbox) ~= message) then
                     return {'RECORD'}
                 end
             end
@@ -698,11 +794,12 @@ for seq = 0, total - 1 do
     else
         -- 原目标只承接一个初始分片。已存在的 inbox 即使尚未登记消息，也可能是中断的首写。
         local inboxType = redis.call('TYPE', inbox).ok
-        if message or deadlineText or receiptScore or oversized or inboxType == 'stream'
+        local sharedPending = shared and not shared.original and inboxType == 'stream'
+        if message or deadlineText or receiptScore or oversized or (inboxType == 'stream' and not sharedPending)
                 or redis.call('ZSCORE', ready, member) or redis.call('ZSCORE', leases, member) then
             return {'UNSETTLED'}
         end
-        if inboxType ~= 'none' or shardState ~= 'AWAITING_RECEIPT' or attempt ~= 0 or epoch ~= 0 or count ~= 1
+        if (inboxType ~= 'none' and not sharedPending) or shardState ~= 'AWAITING_RECEIPT' or attempt ~= 0 or epoch ~= 0 or count ~= 1
                 or field(shard, 'receiptRetryCount', 1) ~= '0' or field(shard, 'readyWakeupCount', 1) ~= '0' then
             return {'RECORD'}
         end

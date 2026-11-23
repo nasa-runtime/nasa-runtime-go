@@ -12,9 +12,11 @@ do
     local summaryLimit = integer(p.StartSummaryLimit, false)
     local previousFence = integer(p.PreviousFence, true)
     local wakeups = integer(p.Shard.readyWakeupCount, true)
+    local capacityText = field(shard, 'capacityDeferredAt', 16)
     if not epoch or epoch < 1 or p.Starting ~= true or p.Root.failurePolicy ~= 'REASSIGN_ON_FAILURE'
             or (not running and p.SeenState ~= 'RECEIVED') or not lease or not attempt or not limit or not summaryLimit or not retryDelay
             or not wakeups
+            or (capacityText or '') ~= (p.CapacityDeferredAt or '')
             or not previousFence or (fences[seq] or 0) ~= previousFence or not p.StartIntent or #p.StartIntent ~= 64
             or (p.RetiredToken and not retiredToken)
             or (retiredToken and (running and previousFence - 1 ~= retiredToken or not running and previousFence ~= retiredToken))
@@ -34,11 +36,10 @@ do
     local at = integer(p.ReceivedAt, false)
     local visible = integer(p.StartVisibleAt, false)
     if not at or not visible or p.ReceivedBy ~= ARGV[4] or field(shard, 'receivedByExecutorId', #ARGV[4]) ~= ARGV[4]
-            or field(shard, 'receivedAt', 16) ~= p.ReceivedAt or field(shard, 'startVisibleAt', 16) ~= p.StartVisibleAt
-            or (running and (retiredToken and visible <= at + delay or not retiredToken and wakeups == 0 and visible ~= at + delay)) then
+            or field(shard, 'receivedAt', 16) ~= p.ReceivedAt or field(shard, 'startVisibleAt', 16) ~= p.StartVisibleAt then
         return {failure or 'IDENTITY_MISMATCH'}
     end
-    if restarting then
+    if restarting and not capacityText then
         local startedAt = integer(p.StartedAt, false)
         local completedAt = visible - retryDelay
         -- 唤醒可以延后退避可见点；仍要求足额的原退避，当前 Ready 未到期时不能取得新 token。
@@ -97,11 +98,15 @@ do
     end
     local attemptText, tokenText = string.format('%.0f', attempt + 1), string.format('%.0f', previousFence + 1)
     local leaseText = string.format('%.0f', leaseUntil)
+    if capacityText then
+        -- 新执行权成立后结束本片的容量等待，旧唤醒次数不能延续为当前压力。
+        redis.call('HDEL', shard, 'capacityDeferredAt')
+    end
     -- 先推进原物理 fence，再发布新 owner 与租约；旧超时归因随新执行权成立而解除。
     redis.call('HSET', root, 'fence:' .. ARGV[2], tokenText)
     redis.call('HDEL', shard, 'errorType')
     redis.call('HSET', shard, 'state', 'RUNNING', 'attempt', attemptText, 'attemptToken', tokenText,
-        'owner', ARGV[4], 'startedAt', nowText, 'leaseUntil', leaseText)
+        'owner', ARGV[4], 'startedAt', nowText, 'leaseUntil', leaseText, 'readyWakeupCount', capacityText and '0' or p.Shard.readyWakeupCount)
     redis.call('ZADD', KEYS[10], leaseText, member)
     redis.call('ZREM', ready, member)
     if messagePresent then

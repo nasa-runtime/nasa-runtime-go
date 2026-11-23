@@ -51,6 +51,11 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     end
     local receiver = node .. ':' .. startup
     local terminalState = reassignedTerminalCounters[observedState] and observedState or nil
+    local capacityText = field(key, 'capacityDeferredAt', 16)
+    local capacityAt = reassignmentInteger(capacityText)
+    if capacityText and (not capacityAt or capacityAt == 0 or capacityAt > now or observedState ~= 'RECEIVED') then
+        return false
+    end
     local retryToken
     if observedState == 'RECEIVED' then
         local text = field(key, 'attemptToken', 16)
@@ -75,7 +80,7 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
             or deadline - now > receiptTimeout) then
         return false
     end
-    local receivedAt, visible, initialVisible
+    local receivedAt, visible
     if receiveDelay == nil then
         if leaseDuration or terminalState or retryToken or readyScore
                 or field(key, 'receivedByExecutorId', 0) ~= '' or field(key, 'receivedAt', 0) ~= ''
@@ -95,18 +100,24 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
         -- 本代次的可见点必须源于当前目标接收；运行或结束后不能再留有 Ready 唤醒。
         if receiptScore or id == '' or not deadline
                 or not receivedAt or receivedAt < deadline - receiptTimeout or receivedAt > now
-                or receivedAt > maximum - receiveDelay or not visible
+                or receivedAt > maximum - receiveDelay or not visible or visible < receivedAt
                 or ((leaseDuration or terminalState) and readyScore)
                 or (not leaseDuration and not terminalState and tonumber(readyScore) ~= visible)
                 or field(key, 'receivedByExecutorId', #receiver) ~= receiver then
             return false
         end
-        initialVisible = receivedAt + receiveDelay
-        -- 唤醒只在 Ready 已到期后推进可见点。未执行过本代次时，推进后的等待至多覆盖一次唤醒间隔。
-        if visible < initialVisible or (wakeups > 0 and visible <= initialVisible)
-                or (not retryToken and not leaseDuration and not terminalState
-                    and (wakeups == 0 and visible ~= initialVisible or wakeups > 0 and visible - now > receiveDelay)) then
-            return false
+        local initialVisible = receivedAt + receiveDelay
+        if capacityAt then
+            -- 容量起点由原接收承担，改写后的可见点仍须在该段等待之后，不能借独立字段伪造排队历史。
+            if capacityAt < receivedAt or visible < capacityAt then
+                return false
+            end
+        elseif not leaseDuration and not terminalState then
+            -- 普通唤醒只能推进原可见时刻，已取得过真实执行权的记录沿其执行时序接续。
+            if visible < initialVisible or (wakeups > 0 and visible <= initialVisible)
+                    or (not retryToken and (wakeups == 0 and visible ~= initialVisible or wakeups > 0 and visible - now > receiveDelay)) then
+                return false
+            end
         end
     end
     local history = field(key, 'startedAt', 16)
@@ -124,8 +135,7 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
         -- 当前 owner、根 fence 和租约索引共同证明这是另一片真实在途责任；兄弟完成不能代表它结算。
         if attempt == 0 or not token or token <= 0 or fence ~= token or not startedAt or startedAt < visible or startedAt > now
                 or startedAt > maximum - leaseDuration or not untilAt or untilAt < startedAt + leaseDuration
-                or untilAt - now > leaseDuration or tonumber(leaseScore) ~= untilAt or field(key, 'owner', #receiver) ~= receiver
-                or (wakeups == 0 and visible > initialVisible and not summary) then
+                or untilAt - now > leaseDuration or tonumber(leaseScore) ~= untilAt or field(key, 'owner', #receiver) ~= receiver then
             return false
         end
     elseif terminalState then
@@ -151,7 +161,8 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
         terminalFields = 2 + (summary and 1 or 0) + (cancellation and 1 or 0)
     elseif retryToken then
         -- Ready 退避必须在真实执行之后；兄弟只承认等待责任，领取者另按定义校验重试间隔。
-        if attempt == 0 or not startedAt or startedAt < initialVisible or startedAt > now or startedAt >= visible
+        if attempt == 0 or not startedAt or startedAt < receivedAt or startedAt > now or startedAt >= visible
+                or (capacityAt and capacityAt < startedAt)
                 or reason or result ~= 'RETRY' or not summary then
             return false
         end
@@ -179,6 +190,6 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     end
     local fields = 32 + (plan and 2 or 0) + (history and 1 or 0) + (reason and 1 or 0)
         + terminalFields + (not terminalState and summary and 2 or 0)
-        + (routeTotal and 1 or 0) + (escaped and 1 or 0)
+        + (capacityAt and 1 or 0) + (routeTotal and 1 or 0) + (escaped and 1 or 0)
     return not failure and redis.call('HLEN', key) == fields
 end

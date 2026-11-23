@@ -34,7 +34,7 @@ type FanoutReceiptSweepResult struct {
 	AwaitingCapability int
 }
 
-// NewFanoutMonitor 业务作用：冻结同一运行实例的 Worker 目录以及回执、Ready 看门责任。
+// NewFanoutMonitor 业务作用：冻结同一运行实例的 Worker 目录以及回执、Ready 和租约看门责任。
 // 参数说明：
 // - catalog：同运行实例的不可变 Fanout Worker 目录，提供兼容快照的原合同。
 // 返回：独立监视实例或确定输入拒绝。构造只保留控制责任，实际扫描由调用者发起。
@@ -83,7 +83,7 @@ func (m *FanoutMonitor) SweepReceipts(ctx context.Context, bucket uint32) (resul
 	if err != nil {
 		return result, err
 	}
-	for _, candidate := range snapshot.Receipts.Entries {
+	for _, candidate := range snapshot.description.Receipts.Entries {
 		result.Observed++
 		if err := s.sweepReceipt(ctx, layout, candidate, &result); err != nil {
 			return result, err
@@ -110,7 +110,8 @@ func (s *fanoutMonitorState) reserveSweep(ctx context.Context) (func(error), err
 	return func(err error) {
 		switch err {
 		case ErrFanoutReceiptRetryUnknown, ErrFanoutReadyPromotionUnknown, ErrFanoutEvidenceUnknown,
-			ErrFanoutSkipUnknown, ErrFanoutReassignmentUnknown, ErrFanoutDeliveryUnknown:
+			ErrFanoutSkipUnknown, ErrFanoutReassignmentUnknown, ErrFanoutDeliveryUnknown,
+			ErrFanoutRecoveryUnknown, ErrFanoutRecoveryUnsettled:
 			// 下一个桶可能仍见到首写留下的旧截止，未决动作先封闭监视准入，再交给持久对账。
 			s.closed = true
 		}
@@ -122,16 +123,15 @@ func (s *fanoutMonitorState) reserveSweep(ctx context.Context) (func(error), err
 // 参数说明：
 // - ctx：覆盖原扫描与同轮动作的总预算。
 // - bucket：原布局的桶下标。
-// 返回：私有布局及同次只读快照，无法确认时保留原错误。
-func (s *fanoutMonitorState) scanSweepBucket(ctx context.Context, bucket uint32) (*Layout, FanoutDueDescription, error) {
+// 返回：私有布局及同次有来源的只读快照，无法确认时保留原错误。
+func (s *fanoutMonitorState) scanSweepBucket(ctx context.Context, bucket uint32) (*Layout, *FanoutDueSnapshot, error) {
 	layout := &Layout{state: s.profile.state.layout}
 	limit := min(uint32(s.profile.state.description.Config.ScanBatchSize), uint32(MaxFanoutDueScanItems))
 	due, err := layout.ScanFanoutDue(ctx, bucket, limit)
 	if err != nil {
-		return nil, FanoutDueDescription{}, err
+		return nil, nil, err
 	}
-	snapshot, err := due.Description()
-	return layout, snapshot, err
+	return layout, due, nil
 }
 
 // readSweepCandidate 业务作用：只在当前开放根下重读同一物理分片，封闭已消失或正在退出的候选。

@@ -37,7 +37,7 @@ func (m *FanoutMonitor) SweepReady(ctx context.Context, bucket uint32) (result F
 	if err != nil {
 		return result, err
 	}
-	for _, candidate := range snapshot.Ready.Entries {
+	for _, candidate := range snapshot.description.Ready.Entries {
 		result.Observed++
 		if err := s.sweepReady(ctx, layout, candidate, &result); err != nil {
 			return result, err

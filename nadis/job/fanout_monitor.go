@@ -110,7 +110,7 @@ func (s *fanoutMonitorState) reserveSweep(ctx context.Context) (func(error), err
 	return func(err error) {
 		switch err {
 		case ErrFanoutReceiptRetryUnknown, ErrFanoutReadyPromotionUnknown, ErrFanoutEvidenceUnknown,
-			ErrFanoutSkipUnknown, ErrFanoutReassignmentUnknown, ErrFanoutDeliveryUnknown,
+			ErrFanoutSkipUnknown, ErrFanoutReassignmentUnknown, ErrFanoutDeliveryUnknown, ErrFanoutInitialDeliveryUnsettled,
 			ErrFanoutRecoveryUnknown, ErrFanoutRecoveryUnsettled,
 			ErrFanoutRootWatchUnknown, ErrFanoutRootFinishUnknown, ErrFanoutRootReconcileUnknown,
 			ErrFanoutCleanupUnknown, ErrFanoutCleanupUnsettled, ErrFanoutCapabilityUnknown:

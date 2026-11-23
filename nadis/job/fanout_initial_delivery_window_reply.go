@@ -310,6 +310,8 @@ func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Ke
 // 返回：陈旧、原未完成事实或记录拒绝。
 func initialDeliveryReadRejection(raw any) error {
 	switch raw {
+	case "CONTRACT":
+		return ErrFanoutInitialDeliveryContract
 	case "STALE":
 		return ErrFanoutInitialDeliveryStale
 	case "UNSETTLED":

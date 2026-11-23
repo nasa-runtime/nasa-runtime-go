@@ -1,6 +1,6 @@
 -- 业务作用：只读恢复已提交 Fanout 根的首投账和下一段仍未建立收件的原始分片定位。
 -- KEYS：根、watch、完成流、收件/Ready/租约索引，随后为下一原批次的固定分片。
--- ARGV：根身份、业务合同、实际首投游标及配置中的批次上限。
+-- ARGV：根身份、业务合同、实际首投游标、配置中的批次上限以及观察或投递用途。
 -- 返回：确定提交证据、已发前缀与下一批，或当前陈旧、结束或记录拒绝。不发布消息或移动责任。
 local maximum = 9007199254740991
 local oversized = false
@@ -65,7 +65,8 @@ local function streamId(text)
 end
 
 local total, cursor, limit = integer(ARGV[11]), integer(ARGV[12]), integer(ARGV[13])
-if #ARGV ~= 13 or not total or total < 1 or total > 1024 or not cursor or cursor > total
+local mode = ARGV[14]
+if #ARGV ~= 14 or (mode ~= 'observe' and mode ~= 'deliver') or not total or total < 1 or total > 1024 or not cursor or cursor > total
         or not limit or limit < 1 or limit > 1024 or #KEYS ~= 6 + math.min(limit, total - cursor) then
     return {'LIMIT'}
 end
@@ -76,6 +77,17 @@ if kind == 'none' then
 end
 if kind ~= 'hash' then
     return {'RECORD'}
+end
+-- 另一种首投合同由原持久入口处理；发现任一当前账字段就执行完整核查，避免跳过半写记录。
+if mode == 'deliver' and field(root, 'fanoutId', #ARGV[1]) == ARGV[1]
+        and redis.call('HEXISTS', root, 'rootPrepareIntentDigest') == 0
+        and redis.call('HEXISTS', root, 'beginIntentDigest') == 0
+        and redis.call('HEXISTS', root, 'commitIntentDigest') == 0
+        and redis.call('HEXISTS', root, 'shardPlanDigest') == 0
+        and redis.call('HEXISTS', root, 'deliveryPendingIndex') == 0
+        and redis.call('HEXISTS', root, 'deliveryPendingDigest') == 0
+        and redis.call('HEXISTS', root, 'deliveryRootProof') == 0 then
+    return {'CONTRACT'}
 end
 for index, expected in ipairs({'zset', 'stream', 'zset', 'zset', 'zset'}) do
     local actual = redis.call('TYPE', KEYS[index + 1]).ok

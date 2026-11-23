@@ -10,7 +10,7 @@ import (
 // 参数说明：
 // - ctx：跨槽复验、原计划复算和一次同桶写入共用的总期限，剩余最多30秒。
 // - root：同一布局已完整提交且仍有待发分片的原根观察。
-// 返回：下一批已发布、严格采用或确定拒绝。发送后未知保持未决，后续批次重新读取当前根。
+// 返回：下一批已发布、严格采用或确定拒绝。根使用不同持久合同、发现不完整批次或发送后未知时返回对应错误。后续批次重新读取当前根。
 func (p *RuntimeProfile) ResumeFanoutInitialDelivery(ctx context.Context, root *FanoutRootRecord) (result *FanoutDeliveryResultDescription, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
@@ -51,6 +51,10 @@ func (p *RuntimeProfile) ResumeFanoutInitialDelivery(ctx context.Context, root *
 		}
 	}()
 	result, err = s.resumeFanoutInitialDelivery(ctx, *root.description, &sent)
+	if err == ErrFanoutDeliveryRejected && result != nil && result.Code == FanoutDeliveryIncomplete {
+		// 两槽读取后可能出现残缺写入，仍由原批次保留责任并关闭受管入口。
+		err = ErrFanoutInitialDeliveryUnsettled
+	}
 	completed = true
 	return result, err
 }

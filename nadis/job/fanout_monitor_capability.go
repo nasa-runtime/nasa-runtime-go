@@ -5,25 +5,14 @@ import (
 	"slices"
 )
 
-// resumeRootCapabilities 业务作用：在根看门轮到当前批次时，补齐尚未建立的收件并恢复可改派的能力等待。
+// resumeRootCapabilities 业务作用：按当前原根游标补齐尚未建立的收件，并恢复可改派的能力等待。
 // 参数说明：
 // - ctx：本轮剩余预算，涵盖兼容快照、同桶改派、投递和移动游标。
 // - layout：监视使用的原私有布局。
-// - watched：原到期根经过当前看门核对后取得的开放观察。
+// - root：看门与可能的首投之后重新确认的同一开放根。
 // - result：本轮已确认的批次和分片进展。
 // 返回：已确认改派与游标事实、已知陈旧或原错误。实际动作失败时保留原轮询位置。
-func (s *fanoutMonitorState) resumeRootCapabilities(ctx context.Context, layout *Layout, watched FanoutRootWatchDescription, result *FanoutRootSweepResult) error {
-	root, err := layout.ReadFanoutRoot(ctx, watched.FanoutID)
-	if err != nil {
-		return err
-	}
-	// 看门后如果原根已退出或身份已变化，留给当前终态的对账，旧根观察不再发放下一分配。
-	if root == nil || root.description.RootRunID != watched.RootRunID || root.description.RootAttempt != watched.RootAttempt ||
-		root.description.RootJobName != watched.RootJobName || root.description.RootScheduleShard != watched.RootScheduleShard ||
-		(root.description.State != FanoutRootCommitted && root.description.State != FanoutRootWaitingChildren) {
-		result.Stale++
-		return nil
-	}
+func (s *fanoutMonitorState) resumeRootCapabilities(ctx context.Context, layout *Layout, root *FanoutRootRecord, result *FanoutRootSweepResult) error {
 	if !root.description.FailurePolicy.permitsCapacityReassignment() {
 		return nil
 	}

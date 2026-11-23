@@ -2,25 +2,27 @@ package job
 
 import "context"
 
-// FanoutRootSweepResult 记录一轮原桶看门及两阶段回填。OrdinaryFinished 同时包含已持久完成的最新采用。
+// FanoutRootSweepResult 记录一轮原桶看门及两阶段回填。首投批次和只读采用分别计数，OrdinaryFinished 包含已持久完成的最新采用。
 type FanoutRootSweepResult struct {
-	Observed              int
-	Watched               int
-	Stale                 int
-	OrphansRemoved        int
-	AdvanceRequired       int
-	MissingRootDefinition int
-	OrdinaryFinished      int
-	Reconciled            int
-	CapabilityBatches     int
-	CapabilityWaiting     int
-	CapabilityReassigned  int
-	PendingDelivered      int
-	MissingWorker         int
-	NativeWatchesAdopted  int
+	Observed               int
+	Watched                int
+	Stale                  int
+	OrphansRemoved         int
+	AdvanceRequired        int
+	MissingRootDefinition  int
+	OrdinaryFinished       int
+	Reconciled             int
+	CapabilityBatches      int
+	CapabilityWaiting      int
+	CapabilityReassigned   int
+	PendingDelivered       int
+	InitialDeliveryBatches int
+	InitialDeliveryAdopted int
+	MissingWorker          int
+	NativeWatchesAdopted   int
 }
 
-// SweepRoots 业务作用：推进同桶到期根看门，恢复等待能力的分片并对账已完成的普通根。
+// SweepRoots 业务作用：推进同桶到期根看门，续投原待发批次、恢复等待能力的分片并对账已完成的普通根。
 // 参数说明：
 // - ctx：本轮观察、普通根回填和桶对账共用的实际期限，剩余最多30秒。
 // - bucket：监视实例所属布局内的 Fanout 桶。
@@ -91,7 +93,7 @@ func (s *fanoutMonitorState) sweepRoot(ctx context.Context, layout *Layout, due 
 	}
 	result.Watched++
 	if watched.State == FanoutRootCommitted || watched.State == FanoutRootWaitingChildren {
-		return s.resumeRootCapabilities(ctx, layout, watched, result)
+		return s.resumeWatchedFanoutRoot(ctx, layout, watched, result)
 	}
 	if !fanoutRootTerminalResult(watched.State) || watched.ReconciledAt > 0 {
 		return nil

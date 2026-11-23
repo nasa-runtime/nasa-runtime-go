@@ -10,6 +10,7 @@ import (
 
 var (
 	ErrFanoutInitialDeliveryInput     = errors.New("nadis/job: initial fanout recovery observation rejected")
+	ErrFanoutInitialDeliveryContract  = errors.New("nadis/job: initial fanout recovery contract is unavailable")
 	ErrFanoutInitialDeliveryRead      = errors.New("nadis/job: initial fanout recovery observation unavailable")
 	ErrFanoutInitialDeliveryStale     = errors.New("nadis/job: initial fanout recovery observation is stale")
 	ErrFanoutInitialDeliveryRecord    = errors.New("nadis/job: initial fanout recovery record rejected")
@@ -100,6 +101,11 @@ func (s *runtimeProfileState) readFanoutInitialDeliveryWindow(ctx context.Contex
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
 	}
+	mode := "observe"
+	if forDelivery {
+		mode = "deliver"
+	}
+	args = append(args, mode)
 	started := time.Now()
 	raw, err := s.layout.source.client.Eval(ctx, readFanoutInitialDeliveryWindowScript, keys, args...).Result()
 	if ctx.Err() != nil {

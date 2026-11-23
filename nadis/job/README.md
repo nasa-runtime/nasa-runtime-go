@@ -1415,6 +1415,16 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 该入口只提供纯请求，不执行Ready持久推进、清理陈旧索引、重开容量窗口、改派目标或恢复租约。历史读取不证明当前状态、目标、时钟、索引或保留期限仍然有效，不能直接作为发布通知或开始业务的许可。
 
+## Fanout持久Ready唤醒
+
+`profile.NewFanoutReadyPromoter()`建立独立执行域。宿主可用`ScanFanoutDue`找出Ready候选，重新读取当前根和分片，构造`FanoutReadyPromotionRequest`，再调用`promoter.Promote(ctx, request)`。调用共用最多30秒的存活预算。在当前初始分配、原根等待窗口、接收历史、原inbox消息和Ready索引齐备时，原子推进唤醒计数、可见时刻与Ready分数，然后通知原目标。业务重试结果和接收身份保留，领取方仍须验证当前执行权。唤醒方不创建消息、改变分配或授予租约。
+
+`FanoutReadyPromotionResult.Description()`交付`Code`、`Count`与`NextVisibleAt`。`OK`交付新计数和可见点，`NOT_DUE`交付当前可见点。普通策略达到唤醒上限后，已有容量证据返回`CAPACITY_EXHAUSTED`，其它返回`WAKEUP_EXHAUSTED`，两类结果均保留原状态。严格快照保留原目标，超限后按`MinScanIntervalMillis × 2^min(计数－ReadyMaxWakeups, 16)`退避，并受`MaxScanIntervalMillis`约束。宿主负责后续耗尽裁决、watch和普通等待根聚合。
+
+合法的新分配返回`STALE_ASSIGNMENT`并保留其索引。已进入同一分片的合法后继状态时，`STALE`仅移除请求实际观察过的旧Ready坐标。到期时若观察已改变，`STALE_OBSERVATION`要求宿主重新读取并构造请求。标记、状态、消息、时钟或保留期限不完整时已知拒绝，保持原数据。
+
+`StopAdmission()`与发送授权串行化，已授权的Redis调用及诊断由原执行域保留到真实退出，完整的迟到回执继续交付。发送后的EOF、部分写或畸形回执产生`ErrFanoutReadyPromotionUnknown`。执行域先停止新准入并保留原意图，再记录诊断。`Status()`、`Pending()`和`Wait(ctx)`分别观察状态、取得有界未决信息和等待实际排干。后续成功或元数据注销不清除旧未决，宿主保留原责任并按权威证据另行处置。
+
 ## Fanout持久回执重发
 
 `profile.NewFanoutReceiptRetrier()`纯构造独立协调域，`retrier.Retry(ctx, request)`使用同一私有Layout及完整运行配置形成的原FanoutReceiptRetryRequest。复制wrapper共享停止状态和未决账，不同实例各自保存责任；构造不访问Redis或启动后台。ctx须存活且剩余预算最多30秒。入口先只读复验已有布局和运行marker，不补建确认；最终同槽Lua核对当前原根、普通根路由、快照、投递计划与批次、目标进程、assignment、原消息、索引和根等待窗口。

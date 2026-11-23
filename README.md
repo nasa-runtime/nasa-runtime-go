@@ -164,6 +164,8 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 
 `RuntimeProfile.NewFanoutReadyPromotionRequest`提供[已接收分片唤醒纯请求](nadis/job/README.md#fanout已接收分片唤醒纯请求)，保留原目标、消息与接收及重试历史，使用当前Ready运行配置；构造不发布通知或取得执行权。
 
+`RuntimeProfile.NewFanoutReadyPromoter`提供[Fanout持久Ready唤醒](nadis/job/README.md#fanout持久ready唤醒)，复验当前分片后推进Ready索引并通知原目标。容量耗尽与唤醒耗尽分别交付，发布未知保留独立未决。
+
 原生Ready唤醒后的同目标历史可沿[接收后的完整执行流程](nadis/job/README.md#fanout已接收唤醒历史)继续，普通唤醒计数与真实容量等待分别处理；当前消息、可见点、fence和租约仍须完整复验。
 
 `RuntimeProfile.NewFanoutReceiptRetrier`提供[Fanout持久回执重发](nadis/job/README.md#fanout持久回执重发)：复验当前根和原assignment后推进到期回执，按冻结策略有界退避并发布原消息通知；结果无法确认时先停止新准入并保留独立未决责任。

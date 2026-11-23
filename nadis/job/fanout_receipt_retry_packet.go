@@ -102,11 +102,11 @@ func (s *fanoutReceiptRetrierState) packet(request *fanoutReceiptRetryRequestSta
 	return keys, args, nil
 }
 
-// receiptRetryContextClosed 业务作用：复验原工作链共同门禁，节点停止后存活旧Handler不能借重发开始新的通知发布。
+// fanoutNotificationContextClosed 业务作用：复验原工作链共同门禁，节点停止后存活旧Handler不能借回执重发或Ready唤醒开始新的通知发布。
 // 参数说明：
 // - ctx：已经通过调用预算校验的原工作上下文。
 // 返回：同原普通或共同执行域任一准入已关闭时为true；独立公开调用没有该标记，不伪造Redis权威或改变旧责任。
-func receiptRetryContextClosed(ctx context.Context) bool {
+func fanoutNotificationContextClosed(ctx context.Context) bool {
 	for _, key := range []any{ordinaryWorkAdmissionKey{}, runtimeHandlerAdmissionKey{}} {
 		admission, _ := ctx.Value(key).(*ordinaryAdmission)
 		if admission.closed() {

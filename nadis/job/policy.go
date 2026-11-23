@@ -320,6 +320,13 @@ var fanoutFailurePolicyNames = [...]string{
 	"BEST_EFFORT",
 }
 
+// permitsCapacityReassignment 业务作用：识别可以接续容量换节点历史的根策略。
+// 参数说明: 无。
+// 返回：故障改派与尽力完成均允许容量换节点；具体分片的持久权限仍由原桶核对。
+func (v FanoutFailurePolicy) permitsCapacityReassignment() bool {
+	return v == FanoutReassignOnFailure || v == FanoutBestEffort
+}
+
 // ParseFanoutFailurePolicy 业务作用：读取Fanout目标失效处理策略的封闭线名，未知策略不能改变重新分配或聚合责任。
 // 参数说明：
 // - text：精确大写线名，不去空白或更改大小写。

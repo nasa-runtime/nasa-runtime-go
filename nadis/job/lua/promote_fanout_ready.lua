@@ -125,7 +125,7 @@ local requestedEpoch, assignments = integer(ARGV[3], true), integer(ARGV[25], fa
 local reassigned = requestedEpoch and requestedEpoch > 0
 if not total or total > 1024 or not seq or seq >= total or not requestedEpoch or not assignments
         or assignments > 2147483647 or assignments - 1 > requestedEpoch
-        or (reassigned and ARGV[7] ~= 'REASSIGN_ON_FAILURE')
+        or (reassigned and ARGV[7] == 'STRICT_SNAPSHOT')
         or (readySkip and (reassigned or ARGV[7] ~= 'BEST_EFFORT' or #KEYS ~= 10 + total))
         or not maxWakeups or maxWakeups > 2147483647 or not baseDelay or not maxDelay or baseDelay > maxDelay
         or not maxWait or not batch or batch > 1024 or not maxPayload or maxPayload > 16777216
@@ -462,7 +462,7 @@ local historicalMessageExit
 if reassigned then
     -- PENDING_REASSIGNMENT
     -- 原根只固定初投物理位置；当前唤醒须沿本代次退避或首次交接的真实 Ready、接收者及已退出权威。
-    if not reassignedHandoff(shard, currentEpoch, integer(fence, false), now, delivered, timeout, receiptRetries, receiptScore,
+    if not reassignedHandoff(shard, policy, currentEpoch, integer(fence, false), now, delivered, timeout, receiptRetries, receiptScore,
             readyScore, leaseScore, baseDelay, nil, state) or redis.call('HSTRLEN', shard, 'resultSummary') > maxSummary then
         return {failure or 'STORAGE_MISMATCH'}
     end

@@ -3,12 +3,12 @@
 do
     local epoch = reassignmentInteger(ARGV[5])
     local receiveDelay = p.SeenState == 'RECEIVED' and delay or nil
-    if not epoch or epoch < 1 or p.Starting == true or p.Root.failurePolicy ~= 'REASSIGN_ON_FAILURE'
+    if not epoch or epoch < 1 or p.Starting == true
             or (p.SeenState ~= 'AWAITING_RECEIPT' and p.SeenState ~= 'RECEIVED') or not messagePresent
             or redis.call('HEXISTS', shard, 'fanoutRedeliveryPending') == 1
             or redis.call('HEXISTS', shard, 'fanoutLeaseRecoveryIntent') == 1
             or redis.call('HEXISTS', shard, 'cancelRequestedAt') == 1
-            or not reassignedHandoff(shard, epoch, fences[seq], now, deliveredAt, timeout, maximumReceipts,
+            or not reassignedHandoff(shard, p.Root.failurePolicy, epoch, fences[seq], now, deliveredAt, timeout, maximumReceipts,
                 receipt, readyScore, leaseScore, receiveDelay) then
         -- 当前消息、旧 fence 与待接收证据必须同时成立，不采用部分写入或其它代次的控制材料。
         return {failure or 'STORAGE_MISMATCH'}

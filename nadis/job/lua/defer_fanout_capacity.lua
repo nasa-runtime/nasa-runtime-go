@@ -334,13 +334,13 @@ if not present(shard, fields) or field(shard, 'shardPlanDigest', 64) ~= planDige
 end
 if epoch > 0 then
     -- 正代次沿当前回执和 Ready 延后。首投账只证明同一物理序号，不能替代本代次的消息或旧 token。
-    if policy ~= 'REASSIGN_ON_FAILURE' or field(shard, 'inboxMessageId', 41) ~= ARGV[30] then
+    if field(shard, 'inboxMessageId', 41) ~= ARGV[30] then
         return {failure or 'STALE_ASSIGNMENT'}
     end
     if (field(shard, 'attemptToken', 16) or '') ~= ARGV[19] then
         return {failure or 'FENCING_REGRESSION'}
     end
-    if not reassignedHandoff(shard, epoch, integer(fence, false), now, delivered, timeout, receiptRetries,
+    if not reassignedHandoff(shard, policy, epoch, integer(fence, false), now, delivered, timeout, receiptRetries,
             receiptScore, readyScore, leaseScore, delay, nil, 'RECEIVED') then
         return {failure or 'STORAGE_MISMATCH'}
     end

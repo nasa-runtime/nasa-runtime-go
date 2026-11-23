@@ -121,7 +121,8 @@ local rootAttempt, oldCount, oldDeadline = integer(ARGV[13], false), integer(ARG
 local requestedEpoch, assignments = integer(ARGV[3], true), integer(ARGV[25], false)
 if not total or total > 1024 or not seq or seq >= total or not requestedEpoch or not assignments
         or assignments > 2147483647 or assignments - 1 > requestedEpoch
-        or ((reassigned or receiptFailure) and (ARGV[7] ~= 'REASSIGN_ON_FAILURE' or not hexadecimal(ARGV[32], 32)))
+        or ((reassigned or receiptFailure) and not hexadecimal(ARGV[32], 32))
+        or (reassigned and ARGV[7] == 'STRICT_SNAPSHOT') or (receiptFailure and ARGV[7] ~= 'REASSIGN_ON_FAILURE')
         or (receiptSkip and (ARGV[7] ~= 'BEST_EFFORT' or not hexadecimal(ARGV[32], 32) or #KEYS ~= 10 + total))
         or not maxRetries or maxRetries > 2147483647 or not baseDelay or not maxDelay
         or not maxWait or not batch or batch > 1024 or not maxPayload or maxPayload > 16777216
@@ -373,7 +374,7 @@ local fence = field(root, 'fence:' .. ARGV[2], 16)
 if reassigned then
     -- PENDING_REASSIGNMENT
     -- 重发只沿当前未接收形态，校验旧尝试已退出及当前消息完整后才能推进本次冻结的截止。
-    if not reassignedHandoff(shard, currentEpoch, integer(fence, false), now, delivered, timeout, receiptRetries,
+    if not reassignedHandoff(shard, policy, currentEpoch, integer(fence, false), now, delivered, timeout, receiptRetries,
             receiptScore, readyScore, leaseScore) then
         return {failure or 'STORAGE_MISMATCH'}
     end

@@ -101,7 +101,7 @@ func (s *runtimeProfileState) reassignedDeliveryPacket(root *FanoutRootRecord, s
 	}
 	r, row := root.description, shard.description
 	if (r.State != FanoutRootCommitted && r.State != FanoutRootWaitingChildren) || row.State != StateAwaitingReceipt ||
-		r.FailurePolicy != FanoutReassignOnFailure || r.FanoutID != row.FanoutID || r.RootRunID != row.RootRunID || r.Bucket != row.Bucket ||
+		!r.FailurePolicy.permitsCapacityReassignment() || r.FanoutID != row.FanoutID || r.RootRunID != row.RootRunID || r.Bucket != row.Bucket ||
 		r.WorkerName != row.WorkerName || r.ContractRevision != row.ContractRevision || r.SchemaID != row.SchemaID || r.WireCodec != row.WireCodec ||
 		r.ShardTotal != row.ShardTotal || row.AssignmentEpoch <= 0 || row.AssignmentCount <= 0 || row.Seq < 0 || row.Seq >= int64(r.DeliveryCursor) ||
 		row.Owner != "" || row.AttemptToken != "" || row.LeaseUntil != 0 || row.ReadyWakeupCount != 0 ||
@@ -116,8 +116,10 @@ func (s *runtimeProfileState) reassignedDeliveryPacket(root *FanoutRootRecord, s
 	channel, channelErr := k.FanoutNotifyChannel(r.Bucket, row.TargetNodeIdentity)
 	runID, runErr := ShardRunID(r.FanoutID, row.Seq)
 	codec, codecErr := r.WireCodec.WireName()
+	policy, policyErr := r.FailurePolicy.WireName()
 	publish, publishErr := s.layout.description.PubSubMode.PublishCommand()
-	if rootErr != nil || shardErr != nil || indexErr != nil || inboxErr != nil || channelErr != nil || runErr != nil || codecErr != nil || publishErr != nil {
+	if rootErr != nil || shardErr != nil || indexErr != nil || inboxErr != nil || channelErr != nil ||
+		runErr != nil || codecErr != nil || policyErr != nil || publishErr != nil {
 		return nil, nil, ErrFanoutDeliveryRequest
 	}
 	keys := []string{rootKey, indexes.Receipts, shardKey, inbox, channel, indexes.Ready, indexes.Leases}
@@ -128,7 +130,7 @@ func (s *runtimeProfileState) reassignedDeliveryPacket(root *FanoutRootRecord, s
 		row.SnapshotID, r.WorkerName, strconv.FormatInt(r.ContractRevision, 10), r.SchemaID, codec,
 		strconv.FormatInt(int64(r.ShardTotal), 10), row.ExecutionKey, strconv.FormatInt(int64(row.ProtocolVersion), 10),
 		row.TargetNodeIdentity, row.TargetStartupID, strconv.FormatInt(row.TargetHeartbeatRevision, 10), strconv.FormatInt(int64(row.AssignmentCount), 10),
-		row.InboxMessageID, strconv.FormatInt(row.ReceiptDeadlineAt, 10),
+		row.InboxMessageID, strconv.FormatInt(row.ReceiptDeadlineAt, 10), policy,
 	}
 	return keys, args, nil
 }

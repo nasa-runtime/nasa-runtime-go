@@ -13,7 +13,7 @@ do
     local previousFence = integer(p.PreviousFence, true)
     local wakeups = integer(p.Shard.readyWakeupCount, true)
     local capacityText = field(shard, 'capacityDeferredAt', 16)
-    if not epoch or epoch < 1 or p.Starting ~= true or p.Root.failurePolicy ~= 'REASSIGN_ON_FAILURE'
+    if not epoch or epoch < 1 or p.Starting ~= true
             or (not running and p.SeenState ~= 'RECEIVED') or not lease or not attempt or not limit or not summaryLimit or not retryDelay
             or not wakeups
             or (capacityText or '') ~= (p.CapacityDeferredAt or '')
@@ -29,7 +29,7 @@ do
         return {failure or 'STORAGE_MISMATCH'}
     end
     local duration = running and lease or nil
-    if not reassignedHandoff(shard, epoch, fences[seq], now, deliveredAt, timeout, maximumReceipts,
+    if not reassignedHandoff(shard, p.Root.failurePolicy, epoch, fences[seq], now, deliveredAt, timeout, maximumReceipts,
             receipt, readyScore, leaseScore, delay, duration, p.SeenState) then
         return {failure or 'STORAGE_MISMATCH'}
     end

@@ -18,6 +18,7 @@ local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, CANCELL
 -- reassignedHandoff 业务作用：核对改派代次或已撤销目标的持久状态，使同批兄弟独立推进并按物理结果计数。
 -- 参数说明：
 -- - key：本桶已经核对原物理身份和负载预算的分片 HASH。
+-- - policy：从原根冻结合同核对的失败策略。
 -- - epoch：当前持久代次；原分配已撤销进入能力等待时允许零。
 -- - fence：原根保留的最近一次物理执行权威。
 -- - now：本次操作的 Redis 毫秒时刻。
@@ -31,7 +32,7 @@ local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, CANCELL
 -- - leaseDuration：观察正在执行的代次时需提供原租约窗口；其它状态传 nil。
 -- - observedState：观察或领取时提供的持久状态，用于区分能力等待、Ready、同代次业务重试与终态。
 -- 返回：当前改派控制字段与其索引完整时为 true，仅读取有限控制字段，不确认消息或刷新租约。
-local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptLimit, receiptScore, readyScore, leaseScore,
+local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, receiptTimeout, receiptLimit, receiptScore, readyScore, leaseScore,
         receiveDelay, leaseDuration, observedState)
     local assignments = reassignmentInteger(field(key, 'assignmentCount', 16))
     local attempt = reassignmentInteger(field(key, 'attempt', 16))
@@ -193,6 +194,11 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     local currentRoutes = reassignmentInteger(routeCount)
     local blockedAt = reassignmentInteger(routeBlocked)
     local escaped = field(key, 'capacityTargetLostEscapeUsed', 1)
+    -- 尽力策略的正代次只能逐次来自容量换节点，普通失联不会增加代次、消耗故障配额或进入能力等待。
+    if policy ~= 'REASSIGN_ON_FAILURE' and (policy ~= 'BEST_EFFORT' or awaitingCapability
+            or assignments ~= 1 or totalRoutes ~= epoch or escaped) then
+        return false
+    end
     -- 路由累计不得超出实际代次。短期计数和封锁时刻只随尚未执行的分配保留，不能充当当前租约或终态证据。
     if (routeTotal and (not totalRoutes or totalRoutes < 1 or totalRoutes > epoch))
             or (routeCount and (leaseDuration or terminalState or awaitingCapability or not currentRoutes or currentRoutes < 1

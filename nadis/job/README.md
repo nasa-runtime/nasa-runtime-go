@@ -1559,6 +1559,8 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 重读当前根和分片后，调用 `profile.DeliverReassignedFanoutShard(ctx, root, shard)`。同桶脚本为当前目标写入 inbox 消息和回执期限，完成后发送通知。已有消息可凭实际正文和回执索引只读采用。首次投递游标与原批次投递账保持原定位。发布结局不明时按当前持久记录核对，部分发布状态会阻止再次发送。
 
+`BEST_EFFORT` 的容量改派可沿同一入口继续投递、接收、唤醒和执行。每次核对当前分配时，原物理代次必须与累计容量迁移量一致，故障分配次数保持为一。存在普通故障迁移、失联出口或能力等待证据时拒绝将其作为当前容量分配接续。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

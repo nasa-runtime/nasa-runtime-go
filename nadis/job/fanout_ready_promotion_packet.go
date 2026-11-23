@@ -16,7 +16,7 @@ func (s *fanoutReadyPromoterState) packet(request *fanoutReadyPromotionRequestSt
 	if d.ShardTotal <= 0 || d.ShardTotal > MaxSnapshotMembers || d.ShardTotal > cfg.FanoutMaxMembers ||
 		d.Seq < 0 || d.Seq >= int64(d.ShardTotal) || d.AssignmentEpoch < 0 ||
 		d.AssignmentCount <= 0 || int64(d.AssignmentCount)-1 > d.AssignmentEpoch ||
-		d.AssignmentEpoch > 0 && d.FailurePolicy != FanoutReassignOnFailure ||
+		d.AssignmentEpoch > 0 && !d.FailurePolicy.permitsCapacityReassignment() ||
 		d.Attempt < 0 || d.ReceiptRetryCount < 0 || d.ReceiptDeadlineAt <= 0 || d.ReadyWakeupCount < 0 || d.StartVisibleAt <= 0 {
 		return nil, nil, ErrFanoutReadyPromotionRequest
 	}

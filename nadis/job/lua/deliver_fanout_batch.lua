@@ -336,7 +336,7 @@ for seq = 0, total - 1 do
     local published = previousMessages[seq + 1]
     local epoch = number(key, 'assignmentEpoch')
     local reassigned = epoch > 0
-    if reassigned and (not published or p.Root.failurePolicy ~= 'REASSIGN_ON_FAILURE') then
+    if reassigned and (not published or p.Root.failurePolicy == 'STRICT_SNAPSHOT') then
         return {failure or 'CONFLICT'}
     end
     -- 原正文逐字节与原Add私有材料比较，保留摘要相同不能掩盖被替换的持久参数。
@@ -383,9 +383,9 @@ for seq = 0, total - 1 do
         local class = reassignedTerminalCounters[state]
         local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or class) and startDelay or nil
         local leaseDuration = state == 'RUNNING' and lease or nil
-        if not published or p.Root.failurePolicy ~= 'REASSIGN_ON_FAILURE'
+        if not published
                 or (state ~= 'AWAITING_RECEIPT' and not receiveDelay and not awaitingCapability)
-                or not reassignedHandoff(key, epoch, fences[seq], now, tonumber(published[3]),
+                or not reassignedHandoff(key, p.Root.failurePolicy, epoch, fences[seq], now, tonumber(published[3]),
                 tonumber(p.ReceiptTimeout), receiptLimit, score, readyScore, leaseScore, receiveDelay, leaseDuration, state) then
             return {failure or 'STORAGE_MISMATCH'}
         end

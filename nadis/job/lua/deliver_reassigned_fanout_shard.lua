@@ -1,10 +1,10 @@
 -- 业务作用：为已提交根下当前改派代次建立可恢复收件消息，不推进首次投递游标。
 -- KEYS 依次为 root、receipts、shard、目标 inbox、通知频道、ready、leases。
--- ARGV 为当前代次、原物理分片和 Worker 合同、目标和已观察回执。
+-- ARGV 为当前代次、原物理分片和 Worker 合同、目标、已观察回执及原根冻结策略。
 -- 返回：新消息或已有完整消息的同代次定位；半写状态拒绝隐式补写或重发。
 local maximum = 9007199254740991
 local root, receipts, shard, inbox, notify, ready, leases = unpack(KEYS)
-if #KEYS ~= 7 or #ARGV ~= 25 or (ARGV[6] ~= 'PUBLISH' and ARGV[6] ~= 'SPUBLISH') then
+if #KEYS ~= 7 or #ARGV ~= 26 or (ARGV[6] ~= 'PUBLISH' and ARGV[6] ~= 'SPUBLISH') then
     return {'RECORD'}
 end
 local failure = false
@@ -88,7 +88,7 @@ end
 local cursor = reassignmentInteger(field(root, 'deliveryCursor', 16))
 local committed = reassignmentInteger(field(root, 'committedAt', 16))
 if not cursor or cursor <= seq or cursor > total or not committed or committed < 1
-        or field(root, 'failurePolicy', 32) ~= 'REASSIGN_ON_FAILURE' or field(shard, 'protocolVersion', 16) ~= ARGV[19]
+        or field(root, 'failurePolicy', 32) ~= ARGV[26] or field(shard, 'protocolVersion', 16) ~= ARGV[19]
         or field(shard, 'seq', 16) ~= ARGV[2] or field(shard, 'shardIndex', 16) ~= ARGV[2]
         or field(shard, 'executionKey', #ARGV[18]) ~= ARGV[18] or redis.call('HEXISTS', shard, 'cancelRequestedAt') == 1 then
     return {'RECORD'}
@@ -114,7 +114,7 @@ local member = ARGV[1] .. ':' .. ARGV[2]
 local fenceText = field(root, 'fence:' .. ARGV[2], 16)
 local fence = reassignmentInteger(fenceText)
 local receiptLimit = reassignmentInteger(field(root, 'fanoutReceiptMaxRetries', 16))
-if (fenceText and (not fence or fence < 1)) or not reassignedHandoff(shard, epoch, fence, now, committed, timeout, receiptLimit,
+if (fenceText and (not fence or fence < 1)) or not reassignedHandoff(shard, ARGV[26], epoch, fence, now, committed, timeout, receiptLimit,
         redis.call('ZSCORE', receipts, member), redis.call('ZSCORE', ready, member), redis.call('ZSCORE', leases, member)) then
     return {'RECORD'}
 end

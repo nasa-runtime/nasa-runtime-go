@@ -1,12 +1,13 @@
 -- 业务作用：复验未持权分片的Ready，重新唤醒当前目标，或处置容量耗尽后的等待与改派。
 -- KEYS[1..3]：原shard、ready、notify；后续为root、receipts、leases、watch、completion、gc和inbox。
 -- ARGV[1..8]：原唤醒参数；后续为当前根和分片合同、原消息定位、观察计数、时刻与保留门禁。
--- ARGV[40] 可选 REOPEN、CAPACITY 或 CAPACITY_TARGET_LOST，改派追加新目标、配额与登记窗口。
+-- ARGV[40] 可选 REOPEN、FAILURE、CAPACITY 或 CAPACITY_TARGET_LOST，改派追加候选、配额与登记窗口。
 -- 返回：原正常唤醒、等待或耗尽结果，或已知拒绝。陈旧索引清理属于持久写，不能重放未知结果。
 local reopenCapacity = #ARGV == 40 and ARGV[40] == 'REOPEN'
 local targetLost = #ARGV == 49 and ARGV[40] == 'CAPACITY_TARGET_LOST'
-local routeCapacity = targetLost or (#ARGV == 49 and ARGV[40] == 'CAPACITY')
-if #KEYS ~= 10 or (#ARGV ~= 39 and not reopenCapacity and not routeCapacity) then
+local readyFailure = #ARGV == 49 and ARGV[40] == 'FAILURE'
+local reassignReady = readyFailure or targetLost or (#ARGV == 49 and ARGV[40] == 'CAPACITY')
+if #KEYS ~= 10 or (#ARGV ~= 39 and not reopenCapacity and not reassignReady) then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991
@@ -173,7 +174,7 @@ if currentTarget ~= ARGV[23] or currentStartup ~= ARGV[24] or currentEpochText ~
 end
 local state = field(shard, 'state', 32)
 -- 能力等待会清除本代次的收件定位，旧容量裁决须在比较消息前识别该已推进状态。
-if routeCapacity and state ~= 'RECEIVED' then
+if reassignReady and state ~= 'RECEIVED' then
     return {failure or 'STALE_OBSERVATION'}
 end
 local shardPairs = {{'fanoutId', 1}, {'seq', 2}, {'rootRunId', 12}, {'snapshotId', 16},
@@ -519,7 +520,7 @@ if not retained(math.max(wait, visible)) then
     return {'RETENTION_LIMIT'}
 end
 if visible > now then
-    if routeCapacity then
+    if reassignReady then
         return {'STALE_OBSERVATION'}
     end
     return {'NOT_DUE', string.format('%.0f', visible)}
@@ -530,9 +531,10 @@ if attempt ~= oldAttempt or (token or '') ~= ARGV[33] or count ~= oldCount or vi
     return {'STALE_OBSERVATION'}
 end
 local strict = policy == 'STRICT_SNAPSHOT'
-if routeCapacity then
-    -- 容量换目标只继承仍成立的接收与耗尽证据，普通唤醒次数不能冒充容量压力。
-    if policy ~= 'REASSIGN_ON_FAILURE' or not capacity or count < maxWakeups then
+if reassignReady then
+    -- 普通启动失败与容量处置各自要求对应的实际状态。仍有容量证据时不能消耗普通故障额度。
+    if policy ~= 'REASSIGN_ON_FAILURE' or count < maxWakeups
+            or (readyFailure and capacity) or (not readyFailure and not capacity) then
         return {'STALE_OBSERVATION'}
     end
     local target, startup = ARGV[41], ARGV[42]
@@ -543,7 +545,7 @@ if routeCapacity then
     if (hasTarget and (#target > 257 or not string.match(target, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
                 or not string.find(target, ':', 1, true) or target == currentTarget
                 or #startup > 128 or not string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:-]*$') or not heartbeat))
-            or (not hasTarget and (not targetLost or startup ~= '' or ARGV[43] ~= '0'))
+            or (not hasTarget and ((not targetLost and not readyFailure) or startup ~= '' or ARGV[43] ~= '0'))
             or currentEpoch >= maximum or not assignmentsLimit or assignmentsLimit > 2147483647
             or not window or window > math.floor(maximum / assignmentsLimit) then
         return {'LIMIT'}
@@ -565,17 +567,17 @@ if routeCapacity then
         return {failure or 'STORAGE_MISMATCH'}
     end
     local nextCount, useEscape, routeLimit = assignments, false, assignmentsLimit - 1
-    local waitForCapability = targetLost and not hasTarget
-    if targetLost then
+    local waitForCapability = (targetLost or readyFailure) and not hasTarget
+    if targetLost or readyFailure then
         local escaped = field(shard, 'capacityTargetLostEscapeUsed', 1)
         if (escaped and escaped ~= '1') or failure then
             return {failure or 'STORAGE_MISMATCH'}
         end
-        -- 失联沿独立故障计数处理。已到顶的分片只允许利用真实容量证据退出一次。
+        -- 普通故障按固定次数收敛；只有容量目标实际失联才允许使用一次特殊出口。
         if hasTarget then
             if assignments < assignmentsLimit then
                 nextCount = assignments + 1
-            elseif escaped then
+            elseif readyFailure or escaped then
                 waitForCapability = true
             else
                 useEscape = true
@@ -632,7 +634,7 @@ if routeCapacity then
     redis.call('ZREM', leases, member)
     redis.call('HDEL', shard, 'capacityDeferredAt', 'capacityRouteBlockedAt')
     local nowText = string.format('%.0f', now)
-    if targetLost then
+    if targetLost or readyFailure then
         -- 故障改派开始新的路由窗口；累计迁移量和已经使用的一次出口随物理分片保留。
         redis.call('HDEL', shard, 'capacityRouteCount')
         if waitForCapability then

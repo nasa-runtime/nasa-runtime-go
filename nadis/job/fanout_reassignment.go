@@ -29,7 +29,7 @@ type FanoutReassignmentResult struct {
 	AwaitingCapability bool
 }
 
-// ReassignFanoutShard 业务作用：撤销能力等待或容量耗尽分片的旧收件和截止责任，再为当前相容执行器建立同一物理分片的新代次。
+// ReassignFanoutShard 业务作用：退出能力等待、启动超时或容量耗尽分片的旧收件和截止，推进兼容新目标或独立等待。
 // 参数说明：
 // - ctx：存活且剩余最多30秒的总预算，覆盖布局、当前登记、同桶写入及解释。
 // - request：同一私有运行实例冻结的失败或容量改派意图，要求原目标、原代次及当前新目标仍成立。
@@ -82,7 +82,7 @@ func (p *RuntimeProfile) ReassignFanoutShard(ctx context.Context, request *Fanou
 	var target FanoutReassignmentTargetDescription
 	var targetErr error
 	if request.description.Target.NodeIdentity == "" {
-		target, targetErr = s.verifyFanoutCapacityWait(ctx, request)
+		target, targetErr = s.verifyFanoutReassignmentWait(ctx, request)
 	} else {
 		target, targetErr = s.verifyFanoutReassignmentTarget(ctx, request)
 	}
@@ -115,7 +115,7 @@ func (p *RuntimeProfile) ReassignFanoutShard(ctx context.Context, request *Fanou
 	// registry 的观察只提供有限时间证据；新代次由原桶在实际撤旧之前复验并只提交一次。
 	sent = true
 	script := reassignFanoutShardScript
-	if request.capacityReady != nil {
+	if request.readyObservation != nil {
 		script = promoteFanoutReadyScript
 		if request.description.Observed.AssignmentEpoch > 0 {
 			script = promoteReassignedFanoutReadyScript
@@ -143,8 +143,8 @@ func (s *runtimeProfileState) fanoutReassignmentPacket(request *FanoutReassignme
 		target.Member.HeartbeatRevision < plan.Target.HeartbeatRevision || request.bucketObservedAt <= 0 || budget <= 0 {
 		return nil, nil, ErrFanoutReassignmentInput
 	}
-	if request.capacityReady != nil {
-		return s.fanoutCapacityRoutePacket(request, target, budget)
+	if request.readyObservation != nil {
+		return s.fanoutReadyReassignmentPacket(request, target, budget)
 	}
 	k := &Keyspace{state: s.layout.keyspace}
 	rootKey, rootErr := k.FanoutRoot(root.FanoutID)
@@ -172,14 +172,14 @@ func (s *runtimeProfileState) fanoutReassignmentPacket(request *FanoutReassignme
 	return keys, args, nil
 }
 
-// fanoutCapacityRoutePacket 业务作用：将当前 Ready 的完整控制与新节点的活跃窗口绑定，提交时同时复验当前压力与新目标资格。
+// fanoutReadyReassignmentPacket 业务作用：将当前 Ready 的控制与新节点或候选缺席的登记证据绑定。
 // 参数说明：
-// - request：由容量耗尽 Ready 和兼容快照冻结的改派请求。
-// - target：同次登记复验确认的当前新目标及其有效期。
+// - request：由普通唤醒或容量耗尽的 Ready 与兼容快照冻结的改派请求。
+// - target：同次登记复验的活跃目标或候选缺席事实。
 // - budget：从目标复验开始可用的最大毫秒数。
 // 返回：受原 Ready 预算限制的同槽命令，超量或私有来源无效时拒绝。
-func (s *runtimeProfileState) fanoutCapacityRoutePacket(request *FanoutReassignmentRequest, target FanoutReassignmentTargetDescription, budget int64) ([]string, []any, error) {
-	keys, args, err := (&fanoutReadyPromoterState{profile: s}).packet(request.capacityReady)
+func (s *runtimeProfileState) fanoutReadyReassignmentPacket(request *FanoutReassignmentRequest, target FanoutReassignmentTargetDescription, budget int64) ([]string, []any, error) {
+	keys, args, err := (&fanoutReadyPromoterState{profile: s}).packet(request.readyObservation)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -235,7 +235,7 @@ func parseFanoutReassignmentReply(raw any, request *FanoutReassignmentRequest, t
 		case "CLOCK_MISMATCH":
 			return empty, ErrFanoutSnapshotClock
 		}
-		if request.capacityReady != nil {
+		if request.readyObservation != nil {
 			switch code {
 			case "STALE_ASSIGNMENT", "STALE_OBSERVATION", "ROOT_CLOSED":
 				return empty, ErrFanoutReassignmentStale
@@ -255,7 +255,8 @@ func parseFanoutReassignmentReply(raw any, request *FanoutReassignmentRequest, t
 	d := request.description
 	expectedEpoch, expectedCount := d.NextAssignmentEpoch, d.NextAssignmentCount
 	if waiting {
-		if request.capacityReady == nil || d.Arguments[9] != "CAPACITY_TARGET_LOST" ||
+		mode := d.Arguments[9]
+		if request.readyObservation == nil || (mode != "CAPACITY_TARGET_LOST" && mode != "FAILURE") ||
 			(d.Target.NodeIdentity != "" && d.Observed.AssignmentCount < request.profile.description.Config.FanoutMaxAssignments) {
 			return empty, ErrFanoutReassignmentUnknown
 		}

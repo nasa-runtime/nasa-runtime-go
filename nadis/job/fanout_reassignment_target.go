@@ -112,14 +112,15 @@ func (s *runtimeProfileState) verifyFanoutReassignmentTarget(ctx context.Context
 	}, nil
 }
 
-// verifyFanoutCapacityWait 业务作用：在当前不可用目标且无替代节点时，重新确认同一 Worker 的完整兼容集合仍空。
+// verifyFanoutReassignmentWait 业务作用：在无替代或配额耗尽时，重新确认同一 Worker 仍缺少本次动作可用的候选。
 // 参数说明：
 // - ctx：已持有本次来源额度的原调用总期限。
-// - request：从原开放根、容量耗尽观察和完整空快照冻结的私有等待意图。
-// 返回：用于同槽重查的权威时刻；出现任一兼容成员或登记/时钟不一致时拒绝旧等待意图。
-func (s *runtimeProfileState) verifyFanoutCapacityWait(ctx context.Context, request *FanoutReassignmentRequest) (FanoutReassignmentTargetDescription, error) {
+// - request：从开放根、Ready 耗尽观察和兼容快照冻结的私有等待意图。
+// 返回：用于同槽重查的权威时刻；出现可替代节点或登记/时钟不一致时拒绝旧观察。
+func (s *runtimeProfileState) verifyFanoutReassignmentWait(ctx context.Context, request *FanoutReassignmentRequest) (FanoutReassignmentTargetDescription, error) {
 	var empty FanoutReassignmentTargetDescription
-	if request.capacityReady == nil || request.description.Arguments[9] != "CAPACITY_TARGET_LOST" {
+	mode := request.description.Arguments[9]
+	if request.readyObservation == nil || (mode != "CAPACITY_TARGET_LOST" && mode != "FAILURE") {
 		return empty, ErrFanoutReassignmentInput
 	}
 	plan, err := s.fanoutSnapshotPlan(&ExecutorDeclaration{state: request.declaration}, request.root.WireCodec)
@@ -138,14 +139,19 @@ func (s *runtimeProfileState) verifyFanoutCapacityWait(ctx context.Context, requ
 		return empty, err
 	}
 	d := snapshot.state.description
-	// 有候选表示原空快照已经不可用于关闭当前分配，宿主必须重新判定目标。
-	if len(d.Members) != 0 {
-		return empty, ErrFanoutAcceptTargetStale
+	// 普通故障在额度尚余时只允许排除原稳定节点；容量失联则要求完整空集合。
+	limitReached := mode == "FAILURE" && request.description.Observed.AssignmentCount >= s.description.Config.FanoutMaxAssignments
+	if !limitReached {
+		for _, member := range d.Members {
+			if mode == "CAPACITY_TARGET_LOST" || member.NodeIdentity != request.description.Observed.TargetNodeIdentity {
+				return empty, ErrFanoutAcceptTargetStale
+			}
+		}
 	}
 	if d.SelectedAt < request.description.SelectedAt {
 		return empty, ErrFanoutSnapshotClock
 	}
-	// 空集合没有成员租期，本次跨槽写入仍受原调用总期限和实际登记观察时刻共同约束。
+	// 没有选中成员提供租期，本次跨槽写入仍受原调用总期限和实际登记观察时刻共同约束。
 	return FanoutReassignmentTargetDescription{
 		RedisNow:   d.SelectedAt,
 		ValidUntil: MaxPersistentInteger,

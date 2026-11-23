@@ -8,7 +8,7 @@
 local reassigned = ARGV[3] ~= '0'
 local extra = reassigned and 1 or 0
 local receiptFailure = #KEYS == 10 and #ARGV == 42 and ARGV[33] == 'FAILURE'
-local receiptSkip = not reassigned and #ARGV == 36 and ARGV[33] == 'SKIP'
+local receiptSkip = #ARGV == 36 and ARGV[33] == 'SKIP'
 if not receiptFailure and not receiptSkip and (#KEYS ~= 9 + extra or #ARGV ~= 31 + extra) then
     return {'LIMIT'}
 end

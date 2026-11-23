@@ -13,7 +13,7 @@ local function reassignmentInteger(text)
     return value
 end
 
-local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, CANCELLED = 5}
+local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, SKIPPED = 4, CANCELLED = 5}
 
 -- reassignedHandoff 业务作用：核对改派代次或已撤销目标的持久状态，使同批兄弟独立推进并按物理结果计数。
 -- 参数说明：
@@ -51,8 +51,16 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
             or (wakeups > 0 and not awaitingCapability and (not observedState or receiveDelay == nil)) then
         return false
     end
+    local receiptSkipped = observedState == 'SKIPPED'
+    if receiptSkipped then
+        -- 当前代次在接收前即被跳过，仅保留投递账、到期事实和原物理片的旧执行历史。
+        if policy ~= 'BEST_EFFORT' or field(key, 'resultSummary', 15) ~= 'RECEIPT_TIMEOUT' then
+            return false
+        end
+        receiveDelay = nil
+    end
     local receiver = node .. ':' .. startup
-    local terminalState = reassignedTerminalCounters[observedState] and observedState or nil
+    local terminalState = not receiptSkipped and reassignedTerminalCounters[observedState] and observedState or nil
     local capacityText = field(key, 'capacityDeferredAt', 16)
     local capacityAt = reassignmentInteger(capacityText)
     if capacityText and (not capacityAt or capacityAt == 0 or capacityAt > now or observedState ~= 'RECEIVED') then
@@ -97,7 +105,7 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
             if deadlineText ~= '' or receiptScore or (retries ~= 0 and not awaitingCapability) then
                 return false
             end
-        elseif tonumber(receiptScore) ~= deadline then
+        elseif receiptSkipped and receiptScore or not receiptSkipped and tonumber(receiptScore) ~= deadline then
             return false
         end
     else
@@ -136,7 +144,7 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
     if summary and redis.call('HSTRLEN', key, 'resultSummary') > 16777216 then
         return false
     end
-    local result = field(key, 'resultCode', terminalState and 14 or 5)
+    local result = field(key, 'resultCode', terminalState and 14 or (receiptSkipped and 7 or 5))
     local terminalFields = 0
     if leaseDuration then
         local token = reassignmentInteger(field(key, 'attemptToken', 16))
@@ -147,6 +155,18 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
                 or untilAt - now > leaseDuration or tonumber(leaseScore) ~= untilAt or field(key, 'owner', #receiver) ~= receiver then
             return false
         end
+    elseif receiptSkipped then
+        local finishedAt = reassignmentInteger(field(key, 'finishedAt', 16))
+        -- 终态仍绑定同一耗尽截止；旧 fence 可以审计，但不能在已经撤销的代次恢复执行。
+        if id == '' or not deadline or retries ~= receiptLimit or wakeups ~= 0 or not finishedAt
+                or finishedAt < deadline or finishedAt > now or result ~= 'SKIPPED' or not summary
+                or (reason and (attempt == 0 or reason ~= 'LEASE_EXPIRED'))
+                or (attempt == 0 and (history or fence))
+                or (attempt > 0 and (not fence or not startedAt or startedAt < initialAt
+                    or startedAt > deadline - receiptTimeout * (retries + 1))) then
+            return false
+        end
+        terminalFields = 3
     elseif terminalState then
         local token = reassignmentInteger(field(key, 'attemptToken', 16))
         local finishedAt = reassignmentInteger(field(key, 'finishedAt', 16))
@@ -179,7 +199,7 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
             or (attempt > 0 and (not fence or not startedAt or startedAt < initialAt or startedAt > (receivedAt or now))) then
         return false
     end
-    if not terminalState then
+    if not terminalState and not receiptSkipped then
         if reason and (leaseDuration or (reason ~= 'LEASE_EXPIRED' and reason ~= 'NO_CAPABLE_EXECUTOR')) then
             return false
         end
@@ -214,7 +234,7 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
         return false
     end
     local fields = 32 + (plan and 2 or 0) + (history and 1 or 0) + (reason and 1 or 0)
-        + terminalFields + (not terminalState and summary and 2 or 0)
+        + terminalFields + (not terminalState and not receiptSkipped and summary and 2 or 0)
         + (capacityAt and 1 or 0) + (routeTotal and 1 or 0) + (escaped and 1 or 0)
         + (routeCount and 1 or 0) + (routeBlocked and 1 or 0)
     return not failure and redis.call('HLEN', key) == fields

@@ -21,6 +21,7 @@ var (
 var skipFanoutShardScript string
 
 var skipFanoutReceiptScript = assembleFanoutSkipScript(retryFanoutReceiptScript)
+var skipReassignedFanoutReceiptScript = assembleFanoutSkipScript(retryReassignedFanoutReceiptScript)
 var skipFanoutReadyScript = assembleFanoutSkipScript(promoteFanoutReadyScript)
 
 // assembleFanoutSkipScript 业务作用：让原收件和 Ready 的不同耗尽门禁共用安全撤旧及物理终态聚合。
@@ -57,7 +58,12 @@ func (p *RuntimeProfile) SkipFanoutReceipt(ctx context.Context, request *FanoutR
 	if err != nil {
 		return FanoutSkipResult{}, err
 	}
-	return s.skipFanoutShard(ctx, skipFanoutReceiptScript, keys, args, request.state.description.ShardTotal, request.state.description.ReceiptDeadlineAt)
+	d := request.state.description
+	script := skipFanoutReceiptScript
+	if d.AssignmentEpoch > 0 {
+		script = skipReassignedFanoutReceiptScript
+	}
+	return s.skipFanoutShard(ctx, script, keys, args, d.ShardTotal, d.ReceiptDeadlineAt)
 }
 
 // SkipFanoutReady 业务作用：按 BEST_EFFORT 裁决监视器确认的普通启动超时，结束尚未取得新执行权的原分片。
@@ -96,29 +102,32 @@ func (p *RuntimeProfile) SkipFanoutReady(ctx context.Context, request *FanoutRea
 // 返回：有界聚合命令；策略、计数或身份冲突时在访问 Redis 前拒绝。
 func (s *runtimeProfileState) fanoutReceiptSkipPacket(request *fanoutReceiptRetryRequestState) ([]string, []any, error) {
 	d, cfg := request.description, s.description.Config
-	if d.FailurePolicy != FanoutBestEffort || d.AssignmentEpoch != 0 ||
-		d.ReceiptRetryCount != d.ReceiptMaxRetries || request.targetHeartbeatRevision <= 0 {
+	if d.FailurePolicy != FanoutBestEffort || d.ReceiptRetryCount != d.ReceiptMaxRetries || request.targetHeartbeatRevision <= 0 {
 		return nil, nil, ErrFanoutSkipInput
 	}
 	keys, args, err := (&fanoutReceiptRetrierState{profile: s}).packet(request)
 	if err != nil {
 		return nil, nil, ErrFanoutSkipInput
 	}
-	k := &Keyspace{state: s.layout.keyspace}
-	inbox, err := k.FanoutInbox(d.FanoutID, d.TargetNodeIdentity)
-	if err != nil {
-		return nil, nil, ErrFanoutSkipInput
+	if d.AssignmentEpoch == 0 {
+		k := &Keyspace{state: s.layout.keyspace}
+		inbox, err := k.FanoutInbox(d.FanoutID, d.TargetNodeIdentity)
+		if err != nil {
+			return nil, nil, ErrFanoutSkipInput
+		}
+		runID, err := ShardRunID(d.FanoutID, d.Seq)
+		if err != nil {
+			return nil, nil, ErrFanoutSkipInput
+		}
+		keys = append(keys, inbox)
+		args = append(args, runID)
 	}
-	runID, err := ShardRunID(d.FanoutID, d.Seq)
-	if err != nil {
-		return nil, nil, ErrFanoutSkipInput
-	}
-	args = append(args, runID, "SKIP",
+	args = append(args, "SKIP",
 		strconv.FormatInt(request.targetHeartbeatRevision, 10),
 		strconv.FormatInt(cfg.FanoutRetentionMillis, 10),
 		strconv.FormatInt(cfg.CompletionMaxLen, 10),
 	)
-	return s.fanoutSkipPacket(append(keys, inbox), args, d.FanoutID, d.ShardTotal)
+	return s.fanoutSkipPacket(keys, args, d.FanoutID, d.ShardTotal)
 }
 
 // fanoutSkipPacket 业务作用：为跳过决策追加同一桶的完整原序物理片，使聚合按实际状态逐类核对。

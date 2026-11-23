@@ -38,6 +38,7 @@ type FanoutDueDescription struct {
 }
 
 type FanoutDueSnapshot struct {
+	layout      *layoutState
 	description *FanoutDueDescription
 }
 

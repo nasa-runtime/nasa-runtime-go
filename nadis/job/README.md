@@ -1499,6 +1499,12 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 成功时 `OK` 交付下一游标，`COMPLETED` 表示此根回收结束。`ErrFanoutCleanupStale` 后需要重新观察原根。`ErrFanoutCleanupUnknown` 表示本批需要核对持久结果。部分写入保留 `CLEANING` 和原批次意图并返回 `ErrFanoutCleanupUnsettled`，防止半成清理被重放为新批次。
 
+## Fanout 到期租约观察
+
+从同一布局的 `ScanFanoutDue` 快照选择 `Leases` 成员，再调用 `profile.ReadFanoutRecoveryLease(ctx, due, entry)`。入口在原桶用 Redis 时间核对租约 HASH 和索引分数，同时验证运行中分片、根的当前状态、稳定分片身份和当前 fencing。已续租、退出运行或缺席的候选返回 `ErrFanoutRecoveryLeaseStale`。租约或 fencing 冲突返回 `ErrFanoutRecoveryLeaseRecord`。
+
+`FanoutRecoveryLease.Description()`交付原租约时刻、任务与 Worker 合同。业务载荷、旧 owner 和 token 不会进入公开结果。读取保持原执行状态与索引，任何后续恢复还需复验当前租约。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

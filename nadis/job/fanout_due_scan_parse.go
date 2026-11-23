@@ -44,7 +44,10 @@ func (s *layoutState) parseFanoutDueScan(raw any, bucket, limit uint32) (*Fanout
 	if cursor != len(fields) {
 		return nil, ErrFanoutDueScanRecord
 	}
-	return &FanoutDueSnapshot{description: v}, nil
+	return &FanoutDueSnapshot{
+		layout:      s,
+		description: v,
+	}, nil
 }
 
 // parseFanoutWatchDueScan 业务作用：在根看门狗的同次观察内核对根总数、最小分数与原桶到期成员。

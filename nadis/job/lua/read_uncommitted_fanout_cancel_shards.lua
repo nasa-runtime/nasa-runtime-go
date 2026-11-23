@@ -7,8 +7,9 @@
 -- - built：原根登记的已建物理分片数。
 -- - reason：已关闭原根保存的取消原因。
 -- - executionStart：原控制参数中第一个分片执行身份的下标。
+-- - cleaned：已对账回收的逻辑前缀长度。回收前为零。
 -- 返回：确切拒绝，或以原位置索引的尚未取消物理键；旧占位与真缺席都不生成新分片。
-local function inspectUncommittedCancellation(snapshot, now, cursor, total, built, reason, executionStart)
+local function inspectUncommittedCancellation(snapshot, now, cursor, total, built, reason, executionStart, cleaned)
     local realCount, actions = 0, {}
     for seq = 0, total - 1 do
         local shard = KEYS[8 + seq]
@@ -19,6 +20,10 @@ local function inspectUncommittedCancellation(snapshot, now, cursor, total, buil
             return 'UNSETTLED'
         end
         local shardKind = redis.call('TYPE', shard).ok
+        if seq < cleaned and shardKind ~= 'none' then
+            -- 旧游标宣称已回收的位置仍有实物，末批不能销毁唯一原根责任。
+            return 'UNSETTLED'
+        end
         if shardKind == 'hash' then
             local state = field(shard, 'state', 32)
             local finished = integer(field(shard, 'finishedAt', 16))
@@ -60,7 +65,8 @@ local function inspectUncommittedCancellation(snapshot, now, cursor, total, buil
             return 'RECORD'
         end
     end
-    if oversized or realCount ~= built then
+    -- 已完成回收的前缀至多曾包含同样数量的真实分片，现有余量必须与原创建计数相容。
+    if oversized or realCount > built or realCount < built - cleaned then
         return 'RECORD'
     end
     return nil, actions

@@ -55,12 +55,12 @@ func (s *runtimeProfileState) readNativeFanoutCreationTerminal(ctx context.Conte
 	return s.parseNativeFanoutCreationTerminal(raw, v)
 }
 
-// appendNativeCreationCancelRange 业务作用：为提交前取消的终态或对账追加全部原分片与执行索引。
+// appendNativeCreationCancelRange 业务作用：为提交前取消的终态、对账及回收追加全部原分片与执行索引。
 // 参数说明：
 // - k：同一原桶 Keyspace。
 // - v：原取消根的固定物理范围。
 // - keys：已派生的根、GC、完成与看门键。
-// - args：原终态定位以及本次对账参数。
+// - args：原终态定位以及本次对账或回收参数。
 // 返回：符合原槽验证顺序的物理键和执行坐标，原范围或派生不成立时拒绝。
 func appendNativeCreationCancelRange(k *Keyspace, v FanoutTerminalDescription, keys []string, args []any) ([]string, []any, error) {
 	if len(keys) != 4 || v.ShardTotal <= 0 || v.ShardTotal > MaxSnapshotMembers {
@@ -88,7 +88,7 @@ func appendNativeCreationCancelRange(k *Keyspace, v FanoutTerminalDescription, k
 // 参数说明：
 // - k：原私有 Keyspace。
 // - v：已核对的原桶根身份、截止与调度坐标。
-// - mode：只读终态或对账发布方式。
+// - mode：只读终态、对账发布或分批回收方式。
 // 返回：原槽键和固定参数，派生失败时拒绝发送。
 func (s *runtimeProfileState) nativeFanoutCreationTerminalPacket(k *Keyspace, v FanoutTerminalDescription, mode string) ([]string, []any, error) {
 	root, rootErr := k.FanoutRoot(v.FanoutID)

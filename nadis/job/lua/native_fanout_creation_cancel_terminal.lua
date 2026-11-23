@@ -1,6 +1,6 @@
--- 业务作用：验证尚未提交的原生取消已核销全部原位置，并在普通根结束之后记录同一原桶的对账事实。
--- KEYS：原根、watch、completion、GC、receipts、ready、leases 与计划分片。ARGV：原身份、期限和普通结果证据。
--- 返回：实际终态证明、确认的原对账或固定拒绝。不存在的原位置无需构造持久分片结果。
+-- 业务作用：验证尚未提交的原生取消范围，记录普通根对账并按原固定截止回收已核对的物理键。
+-- KEYS：原根、watch、completion、GC、receipts、ready、leases 与计划分片。ARGV：原身份、期限和本次对账或回收证据。
+-- 返回：实际终态、原对账、本批删除数与游标或固定拒绝。未建位置只推进逻辑进度。
 local maximum = 9007199254740991
 local root, watch, completion, gc, receipts, ready, leases = unpack(KEYS)
 local oversized = false
@@ -38,16 +38,16 @@ end
 
 local total = integer(ARGV[7])
 local writing = ARGV[11] == 'RECONCILE'
-local executionStart = writing and 21 or 13
+local cleaning = ARGV[11] == 'CLEANUP'
+local applying = writing or cleaning
+local executionStart = applying and 21 or 13
 if not total or total <= 0 or total > 1024 or #KEYS ~= 7 + total or #ARGV ~= executionStart - 1 + total
-        or not writing and ARGV[11] ~= 'OBSERVE' then
+        or not applying and ARGV[11] ~= 'OBSERVE' then
     return {'LIMIT'}
 end
-for i, expected in ipairs({'hash', 'zset', 'stream', 'zset', 'zset', 'zset', 'zset'}) do
-    local kind = redis.call('TYPE', KEYS[i]).ok
-    if kind ~= expected and (i <= 4 or kind ~= 'none') then
-        return {'COORDINATION'}
-    end
+local rootKind = redis.call('TYPE', root).ok
+if rootKind ~= 'hash' then
+    return {rootKind == 'none' and 'STALE' or 'COORDINATION'}
 end
 for i, name in ipairs({'fanoutId', 'rootRunId', 'rootAttempt', 'rootJobName', 'rootScheduleShard', 'schedulerQualifier', 'shardTotal'}) do
     if field(root, name, #ARGV[i]) ~= ARGV[i] then
@@ -60,6 +60,12 @@ if redis.call('HEXISTS', root, 'nativeCancellationPendingCursor') == 1
         or redis.call('HEXISTS', root, 'nativeCreationReconcilePendingAt') == 1
         or redis.call('HEXISTS', root, 'nativeCreationCleanupPendingAt') == 1 then
     return {'UNSETTLED'}
+end
+for i, expected in ipairs({'zset', 'stream', 'zset', 'zset', 'zset', 'zset'}) do
+    local kind = redis.call('TYPE', KEYS[i + 1]).ok
+    if kind ~= expected and (i <= 3 or kind ~= 'none') then
+        return {'COORDINATION'}
+    end
 end
 for _, name in ipairs({'rootPrepareIntentDigest', 'beginIntentDigest', 'commitIntentDigest', 'shardPlanDigest', 'cancelIntentDigest'}) do
     if redis.call('HEXISTS', root, name) == 1 then
@@ -86,12 +92,14 @@ local cutoff = integer(field(root, 'createDeadlineAt', 16))
 local finished = integer(field(root, 'finishedAt', 16))
 local expiry, retention, drift = integer(ARGV[8]), integer(ARGV[9]), integer(ARGV[10])
 local reconciled = integer(field(root, 'reconciledAt', 16) or '0')
+local cleanupCursor = integer(field(root, 'cleanupCursor', 16) or '0')
 local snapshot = field(root, 'snapshotId', 32)
 local watchAt = tonumber(redis.call('ZSCORE', watch, ARGV[1]))
 if oversized or not built or built > total or not created or created <= 0 or not cutoff or cutoff <= created or not finished or finished < created
         or not expiry or not retention or expiry - finished ~= retention or retention <= 0 or field(root, 'expireAt', 16) ~= ARGV[8]
         or tonumber(redis.call('ZSCORE', gc, ARGV[1])) ~= expiry or not drift or not watchAt or watchAt < created
         or not reconciled or (reconciled > 0 and (reconciled < finished or watchAt ~= expiry))
+        or not cleanupCursor or cleanupCursor > total
         or not snapshot or #snapshot ~= 32 or not string.match(snapshot, '^[0-9a-f]+$') then
     return {'COORDINATION'}
 end
@@ -105,8 +113,30 @@ local now = seconds * 1000 + math.floor(micros / 1000)
 if now > maximum or now < finished or now < reconciled then
     return {'CLOCK_MISMATCH'}
 end
--- 终态之后只采用原有真实分片、确切旧占位或从未建立的位置，不凭根计数授予普通回填。
-local refusal = inspectUncommittedCancellation(snapshot, finished, total, total, built, reason, executionStart)
+if cleanupCursor > 0 and (reconciled == 0 or now < expiry) then
+    return {'UNSETTLED'}
+end
+local nextCursor
+if cleaning then
+    local observed, count = integer(ARGV[17]), integer(ARGV[18])
+    local expectedReconciled, bucketAt = integer(ARGV[19]), integer(ARGV[20])
+    -- 同一根的普通回填、实际到期和当前游标同时成立后，才允许删除原范围。
+    if reconciled == 0 then
+        return {'NOT_RECONCILED'}
+    end
+    if now < expiry then
+        return {'NOT_DUE'}
+    end
+    if observed ~= cleanupCursor or expectedReconciled ~= reconciled then
+        return {'STALE'}
+    end
+    if not count or count > total - cleanupCursor or (count == 0 and cleanupCursor < total) or not bucketAt or now < bucketAt then
+        return {'LIMIT'}
+    end
+    nextCursor = cleanupCursor + count
+end
+-- 终态只采用真实分片、确切旧占位、未建位置及已证明退出的原前缀。
+local refusal = inspectUncommittedCancellation(snapshot, finished, total, total, built, reason, executionStart, cleanupCursor)
 if refusal then
     return {refusal == 'UNSETTLED' and refusal or 'COORDINATION'}
 end
@@ -135,14 +165,33 @@ if #rows > 1024 or not event then
     return {'COORDINATION'}
 end
 local builtText = tostring(built)
-if not writing then
+if not applying then
     return {'OK', nowText, finishedText, ARGV[8], string.format('%.0f', reconciled), snapshot, event, builtText}
 end
-local ordinaryAt, ordinaryFinished, budget, bucketAt = integer(ARGV[17]), integer(ARGV[18]), integer(ARGV[19]), integer(ARGV[20])
--- 普通结果持久后才复验同一原桶终态与跨槽时序，防止错误回执开放回收。
+-- 同桶重新核对回执所绑定的原终态，避免在原事件或快照变化后回填或销毁证据。
 if ARGV[13] ~= finishedText or ARGV[14] ~= snapshot or ARGV[15] ~= event or ARGV[16] ~= builtText then
     return {'INTENT_MISMATCH'}
 end
+if cleaning then
+    -- 先持久保留清理责任，部分删除不能被下一轮解释成尚未建立的位置。
+    redis.call('HSET', root, 'nativeCreationCleanupPendingAt', nowText)
+    local deleted = 0
+    for seq = cleanupCursor, nextCursor - 1 do
+        deleted = deleted + redis.call('DEL', KEYS[8 + seq])
+    end
+    if nextCursor < total then
+        redis.call('HSET', root, 'cleanupCursor', tostring(nextCursor))
+        redis.call('HDEL', root, 'nativeCreationCleanupPendingAt')
+        return {'OK', tostring(deleted), tostring(nextCursor), nowText}
+    end
+    -- 末批覆盖全部原位置后释放根及其索引，共享流按独立保留规则继续服务其它身份。
+    redis.call('ZREM', watch, ARGV[1])
+    redis.call('ZREM', gc, ARGV[1])
+    redis.call('DEL', root)
+    return {'COMPLETED', tostring(deleted), tostring(nextCursor), nowText}
+end
+local ordinaryAt, ordinaryFinished, budget, bucketAt = integer(ARGV[17]), integer(ARGV[18]), integer(ARGV[19]), integer(ARGV[20])
+-- 普通结果持久后才复验跨槽时序，防止错误回执开放回收。
 if not ordinaryAt or not ordinaryFinished or ordinaryAt < ordinaryFinished or not bucketAt or now < bucketAt
         or not budget or budget <= 0 or budget > 30000 or ordinaryAt - now > drift or now - ordinaryAt > budget + drift
         or (reconciled > 0 and ordinaryFinished - reconciled > drift) then

@@ -5,14 +5,15 @@ import (
 	"strconv"
 )
 
-// cleanupNativeFanoutCreation 业务作用：在原生创建超时已对账后，回收原桶当前范围内实际存在的未运行分片。
+// cleanupNativeFanoutCreation 业务作用：原生提交前终态已对账后，回收原桶当前范围内的未运行分片和旧占位。
 // 参数说明：
 // - ctx：同一 GC 轮次的剩余期限。
 // - root：本次 GC 到期索引对应的原根投影。
 // 返回：已确认的物理删除数及当前游标，或到期、责任或持久事实变化的固定结果。
 func (p *RuntimeProfile) cleanupNativeFanoutCreation(ctx context.Context, root FanoutRootRecordDescription) (result FanoutCleanupResult, err error) {
 	s := p.state
-	if root.State != FanoutRootFailed || root.ShardTotal <= 0 || root.ShardTotal > s.description.Config.FanoutMaxMembers ||
+	if (root.State != FanoutRootFailed && root.State != FanoutRootCancelled) ||
+		root.ShardTotal <= 0 || root.ShardTotal > s.description.Config.FanoutMaxMembers ||
 		root.CleanupCursor < 0 || root.CleanupCursor > root.ShardTotal {
 		return result, ErrFanoutTerminalCoordination
 	}
@@ -49,7 +50,7 @@ func (p *RuntimeProfile) cleanupNativeFanoutCreation(ctx context.Context, root F
 	return result, err
 }
 
-// runNativeFanoutCreationCleanup 业务作用：刷新原生创建超时的完成和对账证明，并只发送当前有界删除批。
+// runNativeFanoutCreationCleanup 业务作用：刷新原生提交前终态的完成和对账证明，并只发送当前有界删除批。
 // 参数说明：
 // - ctx：已占用来源额度的原期限。
 // - root：冻结初始到期观察和清理游标。
@@ -89,20 +90,24 @@ func (s *runtimeProfileState) runNativeFanoutCreationCleanup(ctx context.Context
 	if fanoutControlContextClosed(ctx) {
 		return empty, ErrFanoutCleanupClosed
 	}
+	script := nativeFanoutCreationTerminalScript
+	if v.CreationCancelled {
+		script = nativeFanoutCreationCancelTerminalScript
+	}
 	// 普通根的对账只提供原责任定位；删除前在桶内再次核对实际截止、完整事件和最新游标。
 	*sent = true
-	raw, err := s.layout.source.client.Eval(ctx, nativeFanoutCreationTerminalScript, keys, args...).Result()
+	raw, err := s.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if err != nil {
 		return empty, ErrFanoutCleanupUnknown
 	}
 	return parseNativeFanoutCreationCleanup(raw, root, count, v.RedisNow)
 }
 
-// nativeFanoutCreationCleanupPacket 业务作用：派生同桶准确删除范围与末批需要重查的前缀物理键。
+// nativeFanoutCreationCleanupPacket 业务作用：派生同桶准确删除范围及原分片核对坐标，提交前取消须复验原生占位和缺席位置。
 // 参数说明：
 // - k：原私有 Keyspace。
 // - root：清理前冻结的游标及分片范围。
-// - terminal：已经核验的创建超时与普通根对账事实。
+// - terminal：已经核验的原生提交前终态与普通根对账事实。
 // - count：当前有界范围的长度，可能包含从未建立的分片。
 // 返回：同槽键和用于复验的固定参数，原物理坐标无法派生时拒绝。
 func (s *runtimeProfileState) nativeFanoutCreationCleanupPacket(k *Keyspace, root FanoutRootRecordDescription,
@@ -113,14 +118,20 @@ func (s *runtimeProfileState) nativeFanoutCreationCleanupPacket(k *Keyspace, roo
 	if err != nil {
 		return nil, nil, err
 	}
+	if v.CreationCancelled {
+		args = append(args, v.CancelReason)
+	}
+	args = append(args, strconv.FormatInt(v.FinishedAt, 10), proof.snapshotID, proof.eventID, strconv.FormatInt(proof.built, 10),
+		strconv.FormatInt(int64(root.CleanupCursor), 10), strconv.FormatInt(int64(count), 10),
+		strconv.FormatInt(v.ReconciledAt, 10), strconv.FormatInt(v.RedisNow, 10))
+	if v.CreationCancelled {
+		return appendNativeCreationCancelRange(k, v, keys, args)
+	}
 	indexes, err := k.Fanout(v.Bucket)
 	if err != nil {
 		return nil, nil, ErrFanoutCleanupInput
 	}
 	keys = append(keys, indexes.Receipts, indexes.Ready, indexes.Leases)
-	args = append(args, strconv.FormatInt(v.FinishedAt, 10), proof.snapshotID, proof.eventID, strconv.FormatInt(proof.built, 10),
-		strconv.FormatInt(int64(root.CleanupCursor), 10), strconv.FormatInt(int64(count), 10),
-		strconv.FormatInt(v.ReconciledAt, 10), strconv.FormatInt(v.RedisNow, 10))
 	end := root.CleanupCursor + count
 	for seq := root.CleanupCursor; seq < end; seq++ {
 		shard, shardErr := k.FanoutShard(root.FanoutID, int64(seq))

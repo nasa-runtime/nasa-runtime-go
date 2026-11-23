@@ -109,7 +109,7 @@ if now < created or now < due or now < observed or now > maximum - retention the
 end
 
 -- UNCOMMITTED_CANCEL_SHARDS
-local rejection, actions = inspectUncommittedCancellation(snapshot, now, cursor, total, built, reason, 17)
+local rejection, actions = inspectUncommittedCancellation(snapshot, now, cursor, total, built, reason, 17, 0)
 if rejection then
     return {rejection}
 end

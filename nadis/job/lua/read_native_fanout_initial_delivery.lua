@@ -423,8 +423,9 @@ for seq = 0, total - 1 do
             or field(shard, 'executionKey', #execution) ~= execution or oversized then
         return {'RECORD'}
     end
+    local terminal = outcomes[shardState]
     local sameNodeReplacement = seq < cursor and epoch > 0 and count == 1 and ARGV[22] == 'REASSIGN_ON_FAILURE'
-        and (shardState == 'AWAITING_RECEIPT' or shardState == 'RECEIVED' or shardState == 'RUNNING')
+        and (shardState == 'AWAITING_RECEIPT' or shardState == 'RECEIVED' or shardState == 'RUNNING' or terminal)
         and target == initialTarget and string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$') and integer(heartbeat) > 0
         and (startup ~= initialStartup or integer(heartbeat) > integer(initialHeartbeat))
     -- 当前目标更替只用于核对旧首投，待发原序号必须严格保持冻结目标和原分配代次。
@@ -451,11 +452,12 @@ for seq = 0, total - 1 do
         local expired = unavailable == 'LEASE_EXPIRED'
         local retired = withdrawn or sameNodeReplacement
         local replacement = sameNodeReplacement and message and message ~= ''
-        local receivedCurrent = sameNodeReplacement and shardState == 'RECEIVED'
-        local runningCurrent = sameNodeReplacement and shardState == 'RUNNING'
+        local receivedCurrent = sameNodeReplacement and shardState == 'RECEIVED' and field(shard, 'attemptToken', 16) == ''
+        local executedCurrent = sameNodeReplacement and (shardState == 'RUNNING' or terminal
+            or (shardState == 'RECEIVED' and not receivedCurrent))
         local hasPublication = not retired or replacement
         local observedMessage = message
-        local historyClaimed = replacement and runningCurrent and epoch == 1 and claimedReplacementHistory(inbox, message)
+        local historyClaimed = replacement and executedCurrent and epoch == 1 and claimedReplacementHistory(inbox, message)
         if replacement then
             if not historyClaimed then
                 observedMessage = replacedInitialMessage(inbox, message)
@@ -470,7 +472,7 @@ for seq = 0, total - 1 do
                 and shardState ~= 'AWAITING_CAPABILITY' and shardState ~= 'SUCCEEDED' and shardState ~= 'FAILED'
                 and shardState ~= 'SKIPPED' and shardState ~= 'DEAD' and shardState ~= 'CANCELLED')
                 or count ~= 1 or not messageAt or messageAt < committed or messageAt > now
-                or ((receivedCurrent or runningCurrent) and not replacement)
+                or ((receivedCurrent or executedCurrent) and not replacement)
                 or (hasPublication and (not publishedAt or publishedAt > now or not deadline or deadline <= committed or deadline < publishedAt))
                 or (not hasPublication and (message ~= '' or deadlineText ~= ''))
                 or (shardState == 'AWAITING_RECEIPT' and hasPublication and tonumber(receiptScore) ~= deadline)
@@ -478,7 +480,7 @@ for seq = 0, total - 1 do
             return {'RECORD'}
         end
         local receiver = target .. ':' .. startup
-        if retired and not runningCurrent then
+        if retired and not executedCurrent then
             local previousStart = retiredInitialAssignment(shard, coordinate, member, attempt, messageAt, receivedCurrent)
             if not previousStart or (receivedCurrent and not receivedReplacement(shard, member, receiver, publishedAt, previousStart)) then
                 return {'RECORD'}
@@ -488,14 +490,17 @@ for seq = 0, total - 1 do
             local retries = integer(field(shard, 'receiptRetryCount', 16))
             local wakeups = integer(field(shard, 'readyWakeupCount', 16))
             if not retries or retries > integer(ARGV[21]) or (not replacement and retries ~= 0)
-                    or not wakeups or wakeups > 2147483647 or (not receivedCurrent and not runningCurrent and wakeups ~= 0)
+                    or not wakeups or wakeups > 2147483647 or (not receivedCurrent and not executedCurrent and wakeups ~= 0)
                     or oversized then
                 return {'RECORD'}
             end
         end
-        local started = (not retired or runningCurrent) and attempt > 0
+        local started = (not retired or executedCurrent) and attempt > 0
             and claimedPrefix(shard, coordinate, receiver, attempt, publishedAt)
-        local terminal = outcomes[shardState]
+        -- 正代次退出后仍须证明这次领取真实发生，原接收或旧令牌不能替代当前执行历史。
+        if executedCurrent and not started then
+            return {'RECORD'}
+        end
         if expired then
             if not expiredInitialTarget(shard, member, started) then
                 return {'RECORD'}

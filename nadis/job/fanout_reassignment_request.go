@@ -72,10 +72,10 @@ func (p *RuntimeProfile) NewFanoutReassignmentRequest(batch *FanoutCapabilityBat
 
 // NewFanoutCapacityReassignmentRequest 业务作用：为已达普通容量路由阈值的当前分片选择其它兼容活跃节点，并冻结独立容量改派。
 // 参数说明：
-// - root：与当前 Ready 观察同一私有来源的开放根，提供原合同和失败策略。
+// - root：同一私有来源的开放根，策略为 REASSIGN_ON_FAILURE 或 BEST_EFFORT，提供冻结 Worker 合同。
 // - ready：监视器用于判定 CAPACITY_EXHAUSTED 的原 Ready 观察。
 // - compatible：原 Worker 合同的兼容快照，须同时见到原目标的当前进程和其它可用节点。
-// 返回：容量改派请求或无候选等确定拒绝，原故障分配计数保持；实际提交再复验当前容量、分配与新目标登记。
+// 返回：容量改派请求或无候选等确定拒绝，原故障分配计数保持；实际提交再复验容量、分配与两端登记。
 func (p *RuntimeProfile) NewFanoutCapacityReassignmentRequest(root *FanoutRootRecord, ready *FanoutReadyPromotionRequest, compatible *ClusterSnapshot) (*FanoutReassignmentRequest, error) {
 	return p.newFanoutReadyReassignmentRequest(root, ready, compatible, "CAPACITY")
 }
@@ -179,8 +179,9 @@ func (p *RuntimeProfile) newFanoutReadyReassignmentRequest(root *FanoutRootRecor
 		return nil, ErrFanoutReassignmentInput
 	}
 	r, d := *root.description, ready.state.description
+	policyAllowed := r.FailurePolicy == FanoutReassignOnFailure || (mode == "CAPACITY" && r.FailurePolicy == FanoutBestEffort)
 	if (r.State != FanoutRootCommitted && r.State != FanoutRootWaitingChildren) ||
-		r.FailurePolicy != FanoutReassignOnFailure || d.FailurePolicy != r.FailurePolicy ||
+		!policyAllowed || d.FailurePolicy != r.FailurePolicy ||
 		r.FanoutID != d.FanoutID || r.RootRunID != d.RootRunID || r.RootAttempt != d.RootAttempt ||
 		r.RootJobName != d.RootJobName || r.RootScheduleShard != d.RootScheduleShard ||
 		r.WorkerName != d.WorkerName || r.ContractRevision != d.ContractRevision ||

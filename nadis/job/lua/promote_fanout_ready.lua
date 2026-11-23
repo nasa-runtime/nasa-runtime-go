@@ -544,8 +544,9 @@ if readySkip then
     return skipFanoutShard(integer(ARGV[41], false), integer(ARGV[42], false), 'START_TIMEOUT', #messages == 1)
 end
 if reassignReady then
-    -- 普通启动失败与容量处置各自要求对应的实际状态。仍有容量证据时不能消耗普通故障额度。
-    if policy ~= 'REASSIGN_ON_FAILURE' or count < maxWakeups
+    -- 尽力策略只允许容量迁移。普通启动失败和容量失联由根策略终止分片，容量证据不能消耗故障配额。
+    local policyAllowed = policy == 'REASSIGN_ON_FAILURE' or (policy == 'BEST_EFFORT' and ARGV[40] == 'CAPACITY')
+    if not policyAllowed or count < maxWakeups
             or (readyFailure and capacity) or (not readyFailure and not capacity) then
         return {'STALE_OBSERVATION'}
     end

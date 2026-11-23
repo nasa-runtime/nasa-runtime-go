@@ -23,12 +23,16 @@ var verifyFanoutAcceptTargetTail string
 
 // 同一原子registry观察只使用一份规范TIME，候选选择与明确目标不能依赖两份不同的时钟解释。
 const fanoutAcceptTargetPrefix = `
-if #KEYS ~= 6 or (#ARGV ~= 13 and #ARGV ~= 14 and #ARGV ~= 15)
+if #KEYS ~= 6 or (#ARGV ~= 13 and #ARGV ~= 14 and #ARGV ~= 15 and #ARGV ~= 17)
         or (#ARGV == 14 and (ARGV[14] ~= 'REASSIGN_TARGET' or ARGV[12] ~= '' or ARGV[13] ~= ''))
         or (#ARGV == 15 and not ((ARGV[14] == 'EXISTING_LEASE' and ARGV[15] == ARGV[8])
             or (ARGV[14] == 'REASSIGN_TARGET_LOST' and ARGV[12] == '' and ARGV[13] == ''
                 and #ARGV[15] <= 257 and ARGV[15] ~= ARGV[7]
-                and string.match(ARGV[15], '^[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*$')))) then
+                and string.match(ARGV[15], '^[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*$'))))
+        or (#ARGV == 17 and (ARGV[14] ~= 'REASSIGN_CAPACITY' or ARGV[12] ~= '' or ARGV[13] ~= ''
+            or #ARGV[15] > 257 or ARGV[15] == ARGV[7]
+            or not string.match(ARGV[15], '^[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*$')
+            or #ARGV[16] > 128 or not string.match(ARGV[16], '^[A-Za-z0-9][A-Za-z0-9._:%-]*$'))) then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991

@@ -92,8 +92,9 @@ end
 if selected[2] ~= string.format('%.0f', registryNow) then
     return {'CLOCK_MISMATCH'}
 end
-local member
+local member, previous
 local targetLost = #ARGV == 15 and ARGV[14] == 'REASSIGN_TARGET_LOST'
+local capacityRoute = #ARGV == 17 and ARGV[14] == 'REASSIGN_CAPACITY'
 for i = 3, #selected, 7 do
     -- 原目标已恢复兼容时，旧容量失联裁决不能消耗失败配额或撤销其收件。
     if targetLost and selected[i] == ARGV[15] then
@@ -101,6 +102,9 @@ for i = 3, #selected, 7 do
     end
     if selected[i] == ARGV[7] then
         member = i
+    end
+    if capacityRoute and selected[i] == ARGV[15] then
+        previous = i
     end
 end
 if not member then
@@ -114,7 +118,7 @@ end
 if selected[member + 6] ~= revisionText or selected[member + 4] ~= runtime then
     return {'STORAGE_MISMATCH'}
 end
-local reassignment = targetLost or (#ARGV == 14 and ARGV[14] == 'REASSIGN_TARGET')
+local reassignment = targetLost or capacityRoute or (#ARGV == 14 and ARGV[14] == 'REASSIGN_TARGET')
 local memberCodecs = field(KEYS[3], ARGV[8] .. '|wireCodecs', 32)
 local contractCodecs = field(KEYS[4], 'wireCodecs', 32)
 local contractDigest = field(KEYS[4], 'canonicalDigest', 64)
@@ -134,6 +138,28 @@ if live > maximum or capability > maximum or live % 1 ~= 0 or capability % 1 ~= 
     return {'STORAGE_MISMATCH'}
 end
 local untilAt = math.min(expiry, live, capability)
+if capacityRoute then
+    local originalRevision = integer(ARGV[17], false)
+    -- 已丢失兼容登记或已经被同节点新启动取代时，旧容量意图不能继续撤换；同一快照同时证明两端。
+    if not originalRevision or not previous or selected[previous + 2] ~= ARGV[16] then
+        return {'STALE_TARGET'}
+    end
+    if tonumber(selected[previous + 6]) < originalRevision then
+        return {'HEARTBEAT_REGRESSION'}
+    end
+    local oldExecutor = selected[previous + 1]
+    local oldLive = tonumber(redis.call('ZSCORE', KEYS[1], oldExecutor))
+    local oldCapability = tonumber(redis.call('ZSCORE', KEYS[2], oldExecutor))
+    local oldTTL = redis.call('PTTL', ARGV[6] .. 'executor:' .. oldExecutor)
+    if not oldLive or not oldCapability or oldLive <= registryNow or oldCapability <= registryNow
+            or (oldTTL ~= -1 and oldTTL <= 0) then
+        return {'STALE_TARGET'}
+    end
+    untilAt = math.min(untilAt, oldLive, oldCapability)
+    if oldTTL ~= -1 and oldTTL < untilAt - registryNow then
+        untilAt = registryNow + oldTTL
+    end
+end
 -- 观察不得承诺超过任一原依赖的真实寿命；共享登记键不由本入口续期。
 for _, key in ipairs(KEYS) do
     local ttl = redis.call('PTTL', key)

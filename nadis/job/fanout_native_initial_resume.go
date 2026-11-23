@@ -20,7 +20,7 @@ var writeNativeFanoutInitialDeliveryScript = strings.Replace(
 // 参数说明：
 // - ctx：覆盖两槽观察、等待复验和一次同桶写入的原期限，剩余最多30秒。
 // - root：本布局仍开放的原生根及当前未投游标。
-// 返回：已发布批次和实际消息 ID；已过期、外部游标推进或证据不符时拒绝；原批未决或写入结果未知时保留责任。
+// 返回：已发布批次和实际消息 ID。普通槽仍需交接等待时返回 ErrFanoutInitialDeliveryHandoff；过期或游标变化时拒绝；部分写入或未知时保留原责任。
 func (p *RuntimeProfile) ResumeNativeFanoutInitialDelivery(ctx context.Context, root *FanoutRootRecord) (result *FanoutDeliveryResultDescription, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
@@ -106,7 +106,7 @@ func (s *runtimeProfileState) resumeNativeFanoutInitialDelivery(ctx context.Cont
 	}
 	// 键和实际区间派生后复验普通槽，只允许继续原等待截止内仍开放的同一个尝试。
 	proof := d
-	if err := s.readNativeFanoutInitialWait(ctx, k, root, &proof, observation.started); err != nil {
+	if err := s.readNativeFanoutInitialWait(ctx, k, root, &proof, observation.origin, observation.started); err != nil {
 		return nil, err
 	}
 	if proof.OrdinaryObservedAt < d.OrdinaryObservedAt || proof.WaitDeadlineAt != d.WaitDeadlineAt {

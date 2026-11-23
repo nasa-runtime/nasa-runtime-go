@@ -1,7 +1,7 @@
--- 业务作用：只读核对原生普通根的子任务等待和固定截止，保留实际写入的等待窗口。
+-- 业务作用：核对原生普通根的子任务等待，或为已提交且仍持有创建责任的原尝试建立等待。
 -- KEYS：普通 Run、等待索引、单活记录、定义、fence、租约索引。
--- ARGV：原 Run 与 Fanout 关联坐标、等待上限、时钟漂移和同桶观察时刻。
--- 返回：当前时刻与原等待截止。普通根退出、删除、取消或索引不匹配时拒绝。
+-- ARGV：原 Run 与 Fanout 关联坐标、等待上限、时钟漂移、同桶观察时刻、原执行器、操作方式与预算。
+-- 返回：当前时刻与固定等待截止，或待交接、未决或拒绝。删除、取消或失权后不能开放等待。
 local maximum = 9007199254740991
 local oversized = false
 
@@ -34,7 +34,11 @@ local function integer(value)
     return number
 end
 
-if #KEYS ~= 6 or #ARGV ~= 10 then
+if #KEYS ~= 6 or #ARGV ~= 13 then
+    return {'RECORD'}
+end
+local mode = ARGV[12]
+if mode ~= 'read' and mode ~= 'inspect' and mode ~= 'handoff' then
     return {'RECORD'}
 end
 local run, waiting, running, definition, fences, leases = unpack(KEYS)
@@ -43,11 +47,13 @@ for i, expected in ipairs({'hash', 'zset', 'hash', 'hash', 'hash', 'zset'}) do
     if actual == 'none' and (i == 1 or i == 4) then
         return {'STALE'}
     end
-    if actual ~= expected and (actual ~= 'none' or (i ~= 3 and i ~= 6)) then
+    if actual ~= expected and (actual ~= 'none' or (i ~= 2 and i ~= 3 and i ~= 6)) then
         return {'RECORD'}
     end
 end
-if field(run, 'state', 32) ~= 'WAITING_CHILDREN' then
+local current = field(run, 'state', 32)
+local creating = current == 'FANOUT_CREATING' and mode ~= 'read'
+if current ~= 'WAITING_CHILDREN' and not creating then
     return {oversized and 'RECORD' or 'STALE'}
 end
 -- 两槽必须使用同一种等待合同，已有接续记录必须按其原提交证据处理。
@@ -62,7 +68,7 @@ for i, name in ipairs(names) do
         return {oversized and 'RECORD' or 'STALE'}
     end
 end
-local deadline = integer(field(run, 'waitDeadlineAt', 16))
+local waitText = field(run, 'waitDeadlineAt', 16)
 local createdDeadline = integer(field(run, 'createDeadlineAt', 16))
 local token = integer(field(run, 'attemptToken', 16))
 local fence = integer(field(fences, ARGV[2], 16))
@@ -73,11 +79,11 @@ local deleted = (not deletedText or deletedText == '-1') and -1 or integer(delet
 local cancelText = field(run, 'cancelRequestedAt', 16)
 local cancel = not cancelText and 0 or integer(cancelText)
 local state = field(definition, 'state', 32)
-if not deadline or not createdDeadline or createdDeadline < 1 or not token or token < 1 or not fence or fence < token
+if not createdDeadline or createdDeadline < 1 or not token or token < 1 or not fence or fence < token
         or not runRevision or runRevision < 1 or not revision or revision < runRevision or not deleted or not cancel
-        or field(run, 'attempt', 16) ~= ARGV[4] or field(run, 'owner', 0) ~= ''
+        or field(run, 'attempt', 16) ~= ARGV[4]
         or field(definition, 'jobName', #ARGV[2]) ~= ARGV[2] or field(definition, 'schedulerQualifier', #ARGV[3]) ~= ARGV[3]
-        or tonumber(redis.call('ZSCORE', waiting, ARGV[1])) ~= deadline or redis.call('ZSCORE', leases, ARGV[1]) or oversized then
+        or redis.call('ZSCORE', leases, ARGV[1]) or oversized then
     return {'RECORD'}
 end
 if state == 'DELETED' or deleted >= runRevision or cancel > 0 then
@@ -97,20 +103,51 @@ if (concurrency ~= 'PARALLEL' and concurrency ~= 'SERIAL_QUEUE' and concurrency 
         or ((concurrency == 'PARALLEL') == (occupied == ARGV[1])) or oversized then
     return {'RECORD'}
 end
-local duration, drift, bucketAt = integer(ARGV[8]), integer(ARGV[9]), integer(ARGV[10])
+local owner = field(run, 'owner', 386)
+if not owner or oversized then
+    return {'RECORD'}
+end
+-- 只采用同一个原尝试，已变更 owner 的普通创建记录仍由现有责任方处理。
+if creating and owner ~= ARGV[11] then
+    return {'STALE'}
+end
+local deadline = integer(waitText)
+local score = tonumber(redis.call('ZSCORE', waiting, ARGV[1]))
+-- 转换可能在移动索引或写入等待字段后中断；不从不一致的普通记录推断完整等待。
+if (creating and (waitText or score ~= createdDeadline))
+        or (not creating and deadline and deadline > 0 and score ~= deadline) then
+    return {'UNSETTLED'}
+end
+if not creating and (owner ~= '' or not deadline or deadline <= 0) then
+    return {'RECORD'}
+end
+local duration, drift, bucketAt, budget = integer(ARGV[8]), integer(ARGV[9]), integer(ARGV[10]), integer(ARGV[13])
 local stamp = redis.call('TIME')
 -- 按时间数值核验两槽时序，兼容后端的 TIME 标量表示不改变普通根的截止。
 local seconds, micros = tonumber(stamp[1]), tonumber(stamp[2])
-if not duration or duration <= 0 or not drift or not bucketAt or not seconds or seconds < 0 or seconds % 1 ~= 0
+if not duration or duration <= 0 or not drift or not bucketAt or not budget or budget <= 0 or budget > 30000
+        or not seconds or seconds < 0 or seconds % 1 ~= 0
         or seconds > math.floor(maximum / 1000)
         or not micros or micros < 0 or micros >= 1000000 or micros % 1 ~= 0 then
     return {'RECORD'}
 end
 local now = seconds * 1000 + math.floor(micros / 1000)
-if now <= 0 or now > maximum or bucketAt - now > drift or deadline - now > duration + drift then
+if now <= 0 or now > maximum or bucketAt - now > drift or now - bucketAt > budget + drift then
     return {'RECORD'}
 end
--- 普通根已经到期时保留原退出责任，不从读时刻重开窗口。
+if creating then
+    if mode == 'inspect' then
+        return {'HANDOFF'}
+    end
+    -- 原桶已合法提交，普通创建截止仅用于对账。真实普通等待从本次转换开始计时。
+    if now > maximum - duration then
+        return {'RECORD'}
+    end
+    deadline = now + duration
+elseif deadline - now > duration + drift then
+    return {'RECORD'}
+end
+-- 已建立的普通等待到期时保留退出责任，采用路径不得重开原窗口。
 if now >= deadline then
     return {'STALE'}
 end
@@ -120,4 +157,12 @@ for _, key in ipairs({run, waiting}) do
         return {'RECORD'}
     end
 end
-return {'OK', string.format('%.0f', now), string.format('%.0f', deadline)}
+local code = 'OK'
+if creating then
+    -- 先持久化真实等待索引，最后才清空 owner 并开放等待。串行槽和普通完成记录保持原责任。
+    redis.call('ZADD', waiting, deadline, ARGV[1])
+    redis.call('HSET', run, 'state', 'WAITING_CHILDREN', 'owner', '', 'waitDeadlineAt', string.format('%.0f', deadline))
+elseif mode == 'handoff' then
+    code = 'ADOPTED'
+end
+return {code, string.format('%.0f', now), string.format('%.0f', deadline)}

@@ -42,12 +42,14 @@ func (s *fanoutMonitorState) sweepInitialFanoutDelivery(ctx context.Context, lay
 ) (*FanoutRootRecord, error) {
 	var ack *FanoutDeliveryResultDescription
 	var err error
-	if root.description.State == FanoutRootWaitingChildren {
+	native := root.description.State == FanoutRootWaitingChildren
+	if native {
 		ack, err = s.profile.ResumeNativeFanoutInitialDelivery(ctx, root)
 	} else {
 		ack, err = s.profile.ResumeFanoutInitialDelivery(ctx, root)
 		if err == ErrFanoutInitialDeliveryContract {
 			// 仅明确不适用原 Go 账时进入共同原生合同。原生入口独立复验持久原等待和首投证据。
+			native = true
 			ack, err = s.profile.ResumeNativeFanoutInitialDelivery(ctx, root)
 		}
 	}
@@ -61,7 +63,7 @@ func (s *fanoutMonitorState) sweepInitialFanoutDelivery(ctx context.Context, lay
 	case ErrFanoutInitialDeliveryContract:
 		return root, nil
 	case ErrFanoutInitialDeliveryHandoff:
-		waiting, waitErr := s.profile.resumeFanoutRootWaiting(ctx, root)
+		waiting, waitErr := s.profile.resumeFanoutRootWaiting(ctx, root, native)
 		if waitErr == ErrFanoutInitialDeliveryStale ||
 			(waitErr == ErrFanoutRootWaitingRejected && waiting != nil && waiting.description.Code == FanoutRootWaitingDeadlineExpired) {
 			result.AdvanceRequired++

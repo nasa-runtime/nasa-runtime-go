@@ -10,8 +10,9 @@ import (
 // 参数说明：
 // - ctx：跨槽复验与一次普通槽转换共享的期限，剩余最多30秒。
 // - root：同布局看门已观察的零首投游标原提交根。
+// - native：按原生普通账恢复，并以实际首次转换时刻计算等待截止。
 // 返回：已确认交接或只读采用。部分写入、交接结果未知或原根已退出时保留相应责任。
-func (p *RuntimeProfile) resumeFanoutRootWaiting(ctx context.Context, root *FanoutRootRecord) (result *FanoutRootWaitingResult, err error) {
+func (p *RuntimeProfile) resumeFanoutRootWaiting(ctx context.Context, root *FanoutRootRecord, native bool) (result *FanoutRootWaitingResult, err error) {
 	s := p.state
 	if root == nil || root.keyspace != s.layout.keyspace || root.description == nil ||
 		root.description.State != FanoutRootCommitted || root.description.DeliveryCursor != 0 {
@@ -46,9 +47,73 @@ func (p *RuntimeProfile) resumeFanoutRootWaiting(ctx context.Context, root *Fano
 			protectOrdinaryUnknown(ctx, err)
 		}
 	}()
-	result, err = s.handoffCommittedFanoutRoot(ctx, *root.description, &sent)
+	if native {
+		result, err = s.handoffNativeCommittedFanoutRoot(ctx, *root.description, &sent)
+	} else {
+		result, err = s.handoffCommittedFanoutRoot(ctx, *root.description, &sent)
+	}
 	completed = true
 	return result, err
+}
+
+// handoffNativeCommittedFanoutRoot 业务作用：将仍持有原创建责任的普通根转入子任务等待，或采用当前已建立的原生等待。
+// 参数说明：
+// - ctx：已经占用原来源额度的剩余期限。
+// - root：原生已提交的零游标原根。
+// - sent：向普通槽提交写命令的边界，用于保留异常退出时可能已经转移的责任。
+// 返回：本次转换或只读采用的等待确认。原桶或普通权威退出时拒绝，未知结果不重放。
+func (s *runtimeProfileState) handoffNativeCommittedFanoutRoot(ctx context.Context, root FanoutRootRecordDescription, sent *bool) (*FanoutRootWaitingResult, error) {
+	// 同次转换前刷新原桶身份、真实提交和零游标原材料。两槽使用有界观察，普通槽仍须独立复验当前控制权。
+	observation, err := s.readNativeFanoutInitialBucket(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	if observation == nil {
+		return nil, ErrFanoutInitialDeliveryStale
+	}
+	k := &Keyspace{state: s.layout.keyspace}
+	window := observation.description
+	keys, args, budget, err := s.nativeFanoutInitialWaitPacket(ctx, k, root, window, observation.origin, observation.started, "handoff")
+	if err != nil {
+		return nil, err
+	}
+	if fanoutControlContextClosed(ctx) {
+		return nil, ErrFanoutRootWaitingVerification
+	}
+	*sent = true
+	raw, err := s.layout.source.client.Eval(ctx, nativeFanoutInitialWaitScript, keys, args...).Result()
+	if err != nil {
+		return nil, ErrFanoutRootWaitingUnknown
+	}
+	fields, ok := raw.([]any)
+	if !ok || len(fields) == 0 {
+		return nil, ErrFanoutRootWaitingUnknown
+	}
+	if len(fields) == 1 {
+		switch fields[0] {
+		case "STALE", "CONTRACT", "UNSETTLED", "RECORD":
+			return nil, initialDeliveryReadRejection(fields[0])
+		default:
+			return nil, ErrFanoutRootWaitingUnknown
+		}
+	}
+	if len(fields) != 3 || (fields[0] != "OK" && fields[0] != "ADOPTED") ||
+		!s.parseNativeFanoutInitialWait(fields, &window, budget) {
+		return nil, ErrFanoutRootWaitingUnknown
+	}
+	code := FanoutRootWaitingAdopted
+	if fields[0] == "OK" {
+		if window.WaitDeadlineAt-window.OrdinaryObservedAt != s.description.Config.FanoutMaxWaitMillis {
+			return nil, ErrFanoutRootWaitingUnknown
+		}
+		code = FanoutRootWaitingOK
+	}
+	return &FanoutRootWaitingResult{description: &FanoutRootWaitingResultDescription{
+		Code:           code,
+		State:          StateWaitingChildren,
+		WaitDeadlineAt: window.WaitDeadlineAt,
+		RedisNow:       window.OrdinaryObservedAt,
+	}}, nil
 }
 
 // handoffCommittedFanoutRoot 业务作用：重新取得原提交及普通根准备证据，将原责任一次性转为子任务等待。

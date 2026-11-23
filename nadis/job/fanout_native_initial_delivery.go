@@ -10,8 +10,8 @@ import (
 //go:embed lua/read_native_fanout_initial_delivery.lua
 var readNativeFanoutInitialDeliveryScript string
 
-//go:embed lua/read_native_fanout_initial_wait.lua
-var readNativeFanoutInitialWaitScript string
+//go:embed lua/native_fanout_initial_wait.lua
+var nativeFanoutInitialWaitScript string
 
 type nativeInitialDeliveryObservation struct {
 	description FanoutInitialDeliveryWindowDescription
@@ -25,7 +25,7 @@ type nativeInitialDeliveryObservation struct {
 // 参数说明：
 // - ctx：覆盖两槽只读证据核对的同一实际期限，剩余最多30秒。
 // - root：来自本布局的开放原根和当前首投游标。
-// 返回：两槽当前仍相符的有界窗口，完整已投递时返回空。原生账不提供 ShardPlanDigest，字段为空；半写、当前状态变化或证据不符时拒绝。
+// 返回：两槽当前相符的有界窗口，完整已投递时返回空。零游标的已提交桶仍需交接普通创建责任时返回 ErrFanoutInitialDeliveryHandoff。原生账的 ShardPlanDigest 为空；半写或证据不符时拒绝。
 func (p *RuntimeProfile) ReadNativeFanoutInitialDeliveryWindow(ctx context.Context, root *FanoutRootRecord) (window *FanoutInitialDeliveryWindow, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
@@ -81,6 +81,23 @@ func (s *runtimeProfileState) checkNativeFanoutInitialDeliveryRoot(root *FanoutR
 // - root：来源、根尝试和原游标已经受检的开放根。
 // 返回：有界只读观察或确切拒绝，任一槽失败时不交付部分窗口。
 func (s *runtimeProfileState) readNativeFanoutInitialDeliveryWindow(ctx context.Context, root FanoutRootRecordDescription) (*nativeInitialDeliveryObservation, error) {
+	observation, err := s.readNativeFanoutInitialBucket(ctx, root)
+	if err != nil || observation == nil {
+		return nil, err
+	}
+	k := &Keyspace{state: s.layout.keyspace}
+	if err := s.readNativeFanoutInitialWait(ctx, k, root, &observation.description, observation.origin, observation.started); err != nil {
+		return nil, err
+	}
+	return observation, nil
+}
+
+// readNativeFanoutInitialBucket 业务作用：为普通等待交接和首投建立同一份原提交、游标及完整物理范围的当前桶证明。
+// 参数说明：
+// - ctx：已经占用来源额度的原期限。
+// - root：同布局原根及受检游标。
+// 返回：有界原桶观察，已无待发范围时为空；原合同、状态或证据不成立时拒绝。
+func (s *runtimeProfileState) readNativeFanoutInitialBucket(ctx context.Context, root FanoutRootRecordDescription) (*nativeInitialDeliveryObservation, error) {
 	if err := s.readFanoutDeliveryMarkers(ctx); err != nil {
 		return nil, err
 	}
@@ -135,9 +152,6 @@ func (s *runtimeProfileState) readNativeFanoutInitialDeliveryWindow(ctx context.
 	}
 	observation, err := s.parseNativeFanoutInitialDelivery(k, root, snapshot, raw)
 	if err != nil || observation == nil {
-		return nil, err
-	}
-	if err := s.readNativeFanoutInitialWait(ctx, k, root, &observation.description, started); err != nil {
 		return nil, err
 	}
 	observation.keys, observation.arguments, observation.started = keys, args, started
@@ -356,28 +370,21 @@ func (s *runtimeProfileState) parseNativeFanoutInitialDelivery(k *Keyspace, root
 // - k：原普通槽的键派生入口。
 // - root：原调度任务和批次。
 // - window：已经核对原提交与前缀的桶窗口，成功后补齐普通槽时刻。
+// - origin：该桶冻结的原普通执行器，用于识别仍在创建的原尝试。
 // - started：前一次桶核对开始时刻，约束跨槽观察跨度。
-// 返回：普通根仍合法等待时成功；退出、存储异常或时钟不一致时拒绝。
+// 返回：普通根仍合法等待时成功；普通根仍持有零游标创建责任时返回待交接，其它不符时拒绝。
 func (s *runtimeProfileState) readNativeFanoutInitialWait(ctx context.Context, k *Keyspace, root FanoutRootRecordDescription,
-	window *FanoutInitialDeliveryWindowDescription, started time.Time,
+	window *FanoutInitialDeliveryWindowDescription, origin string, started time.Time,
 ) error {
-	run, runErr := k.Run(root.RootScheduleShard, root.RootRunID)
-	index, indexErr := k.Shard(root.RootScheduleShard)
-	definition, definitionErr := k.Job(root.RootScheduleShard, root.RootJobName)
-	if runErr != nil || indexErr != nil || definitionErr != nil {
-		return ErrFanoutInitialDeliveryInput
+	mode := "read"
+	if root.State == FanoutRootCommitted && root.DeliveryCursor == 0 {
+		mode = "inspect"
 	}
-	if err := layoutCallContext(ctx); err != nil {
+	keys, args, budget, err := s.nativeFanoutInitialWaitPacket(ctx, k, root, *window, origin, started, mode)
+	if err != nil {
 		return err
 	}
-	cfg := s.description.Config
-	keys := []string{run, index.Waiting, index.Running, definition.Definition, index.Fences, index.Leases}
-	raw, err := s.layout.source.client.Eval(ctx, readNativeFanoutInitialWaitScript, keys,
-		root.RootRunID, root.RootJobName, root.SchedulerQualifier, strconv.FormatInt(int64(root.RootAttempt), 10),
-		root.FanoutID, window.SnapshotID, strconv.FormatInt(int64(root.ShardTotal), 10),
-		strconv.FormatInt(cfg.FanoutMaxWaitMillis, 10), strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10),
-		strconv.FormatInt(window.BucketObservedAt, 10),
-	).Result()
+	raw, err := s.layout.source.client.Eval(ctx, nativeFanoutInitialWaitScript, keys, args...).Result()
 	if ctx.Err() != nil {
 		return ErrLayoutContext
 	}
@@ -391,17 +398,66 @@ func (s *runtimeProfileState) readNativeFanoutInitialWait(ctx context.Context, k
 	if len(fields) == 1 {
 		return initialDeliveryReadRejection(fields[0])
 	}
-	if len(fields) != 3 || fields[0] != "OK" {
+	if len(fields) != 3 || fields[0] != "OK" || !s.parseNativeFanoutInitialWait(fields, window, budget) {
 		return ErrFanoutInitialDeliveryRecord
 	}
+	return nil
+}
+
+// nativeFanoutInitialWaitPacket 业务作用：派生原普通槽的完整同槽坐标及与上次桶证明共享的时限。
+// 参数说明：
+// - ctx：两槽共同的实际期限。
+// - k：原普通槽的键派生入口。
+// - root：原调度任务和批次。
+// - window：已确认的同桶提交及观察时刻。
+// - origin：原分片冻结的普通执行器。
+// - started：上一轮桶证明开始时刻。
+// - mode：只读、识别交接或同槽交接的操作方式。
+// 返回：同槽键、固定参数及两槽时限；无有效期限或不能派生原键时拒绝。
+func (s *runtimeProfileState) nativeFanoutInitialWaitPacket(ctx context.Context, k *Keyspace, root FanoutRootRecordDescription,
+	window FanoutInitialDeliveryWindowDescription, origin string, started time.Time, mode string,
+) ([]string, []any, int64, error) {
+	if err := layoutCallContext(ctx); err != nil {
+		return nil, nil, 0, err
+	}
+	deadline, _ := ctx.Deadline()
+	budget := deadline.Sub(started).Milliseconds()
+	if budget <= 0 {
+		return nil, nil, 0, ErrLayoutContext
+	}
+	run, runErr := k.Run(root.RootScheduleShard, root.RootRunID)
+	index, indexErr := k.Shard(root.RootScheduleShard)
+	definition, definitionErr := k.Job(root.RootScheduleShard, root.RootJobName)
+	if runErr != nil || indexErr != nil || definitionErr != nil {
+		return nil, nil, 0, ErrFanoutInitialDeliveryInput
+	}
+	cfg := s.description.Config
+	keys := []string{run, index.Waiting, index.Running, definition.Definition, index.Fences, index.Leases}
+	args := []any{
+		root.RootRunID, root.RootJobName, root.SchedulerQualifier, strconv.FormatInt(int64(root.RootAttempt), 10),
+		root.FanoutID, window.SnapshotID, strconv.FormatInt(int64(root.ShardTotal), 10),
+		strconv.FormatInt(cfg.FanoutMaxWaitMillis, 10), strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10),
+		strconv.FormatInt(window.BucketObservedAt, 10), origin, mode, strconv.FormatInt(budget, 10),
+	}
+	return keys, args, budget, nil
+}
+
+// parseNativeFanoutInitialWait 业务作用：只用完整且在原两槽时限内的响应确认当前原生等待。
+// 参数说明：
+// - fields：已核对长度及类别的三字段普通槽回应。
+// - window：用于核对桶时刻并接收普通槽证明的原窗口。
+// - budget：允许两槽观察间经过的毫秒数。
+// 返回：时刻与原生等待期限相符时为真并保存两者；超界或损坏时保留原窗口。
+func (s *runtimeProfileState) parseNativeFanoutInitialWait(fields []any, window *FanoutInitialDeliveryWindowDescription, budget int64) bool {
 	now, nowErr := fanoutDueNumber(fields[1])
 	waitUntil, waitErr := fanoutDueNumber(fields[2])
-	deadline, _ := ctx.Deadline()
+	cfg := s.description.Config
 	drift := cfg.ClockDriftAllowanceMillis
 	if nowErr != nil || waitErr != nil || now <= 0 || waitUntil <= now ||
-		now-window.BucketObservedAt < -drift || now-window.BucketObservedAt > deadline.Sub(started).Milliseconds()+drift {
-		return ErrFanoutInitialDeliveryRecord
+		waitUntil-now > cfg.FanoutMaxWaitMillis+drift ||
+		now-window.BucketObservedAt < -drift || now-window.BucketObservedAt > budget+drift {
+		return false
 	}
 	window.OrdinaryObservedAt, window.WaitDeadlineAt = now, waitUntil
-	return nil
+	return true
 }

@@ -42,7 +42,7 @@ func (r *FanoutReadyPromoter) Promote(ctx context.Context, request *FanoutReadyP
 		<-s.profile.layout.source.slots
 	}()
 	s.mu.Lock()
-	closed := s.stopped || fanoutNotificationContextClosed(ctx)
+	closed := s.stopped || fanoutControlContextClosed(ctx)
 	s.mu.Unlock()
 	if closed {
 		s.observe(nil, ErrFanoutReadyPromotionClosed)
@@ -75,7 +75,7 @@ func (r *FanoutReadyPromoter) Promote(ctx context.Context, request *FanoutReadyP
 		return nil, err
 	}
 	s.mu.Lock()
-	closed = s.stopped || fanoutNotificationContextClosed(ctx)
+	closed = s.stopped || fanoutControlContextClosed(ctx)
 	if !closed {
 		sent = true
 	}

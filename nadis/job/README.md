@@ -1463,6 +1463,14 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 读取不改变索引、TTL、消息或持久状态，不取得领导权、租约、清理权或执行权，也不自动调用Handler。后续推进必须重新读取并核对当前根、分片及相应动作权威。默认格式化、JSON和结构日志不展开候选。I/O或异常返回ErrFanoutDueScanRead，取消返回ErrLayoutContext；Source额度保留至真实读取、完整解释、defer和最终日志全部退出。只读失败不产生写入Unknown或关闭其它业务准入，故障与恢复使用固定有限日志，不披露索引坐标或原始错误。
 
+## Fanout 根看门观察
+
+从 `ScanFanoutWatchDue` 取得快照和候选后，调用 `profile.WatchFanoutRoot(ctx, snapshot, entry)`。入口采用同一私有布局，复验运行参数和根身份。Redis 在同槽核对当前索引分数与根记录。期间分数或根身份被其它节点改变时返回 `STALE`，宿主可从最新一轮候选继续。根缺席时返回 `NOT_FOUND` 并移除仍与候选一致的孤儿坐标。
+
+进行中根以 `MaxScanIntervalMillis` 推进成对看门点。可观察的终态只重排索引，已对账的终态按保留期限安排。`ADVANCE_REQUIRED` 交付需要沿已有创建、取消或清理凭据处理的根，保留原动作分数。`OK` 和 `ADVANCE_REQUIRED` 均交付普通根定位、桶内状态及服务端时刻，便于宿主选择后续操作。
+
+调用使用最多30秒的存活预算。`ErrFanoutRootWatchUnknown` 表示需要复验根字段和索引后决定如何继续。受管上下文在该状态下先关闭新工作准入，已进入真实调用的责任持续到回执和诊断退出。普通根结果回填和对账各使用独立持久证据。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

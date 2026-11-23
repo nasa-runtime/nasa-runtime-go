@@ -42,7 +42,7 @@ func (r *FanoutReceiptRetrier) Retry(ctx context.Context, request *FanoutReceipt
 		<-s.profile.layout.source.slots
 	}()
 	s.mu.Lock()
-	closed := s.stopped || fanoutNotificationContextClosed(ctx)
+	closed := s.stopped || fanoutControlContextClosed(ctx)
 	s.mu.Unlock()
 	if closed {
 		s.observe(nil, ErrFanoutReceiptRetryClosed)
@@ -75,7 +75,7 @@ func (r *FanoutReceiptRetrier) Retry(ctx context.Context, request *FanoutReceipt
 		return nil, err
 	}
 	s.mu.Lock()
-	closed = s.stopped || fanoutNotificationContextClosed(ctx)
+	closed = s.stopped || fanoutControlContextClosed(ctx)
 	if !closed {
 		sent = true
 	}

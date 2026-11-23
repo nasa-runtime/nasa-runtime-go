@@ -135,6 +135,16 @@ func (s *layoutState) readFanoutRoot(ctx context.Context, fanoutID, key string) 
 	if marker != s.description.Fingerprint {
 		return nil, ErrLayoutMismatch
 	}
+	return s.readFanoutRootFields(ctx, fanoutID, key)
+}
+
+// readFanoutRootFields 业务作用：读取已确认布局中的有界根投影，供同来源的显式根控制入口复验身份。
+// 参数说明：
+// - ctx：调用方确认布局并取得来源额度后的原预算。
+// - fanoutID：从原布局派生根键的规范身份。
+// - key：原 Keyspace 派生的根 HASH 键。
+// 返回：核对根身份后的完整控制投影或干净缺席，预算失效时不交付投影。
+func (s *layoutState) readFanoutRootFields(ctx context.Context, fanoutID, key string) (*FanoutRootRecord, error) {
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
 	}

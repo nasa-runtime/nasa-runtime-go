@@ -72,6 +72,7 @@ func (s *layoutState) parseFanoutWatchDueScan(raw any, bucket, limit uint32) (*F
 		return nil, ErrFanoutDueScanRecord
 	}
 	return &FanoutWatchDueSnapshot{
+		layout: s,
 		description: &FanoutWatchDueDescription{
 			Qualifier: s.source.qualifier,
 			Namespace: s.keyspace.config.Namespace,

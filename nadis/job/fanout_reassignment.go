@@ -1,0 +1,200 @@
+package job
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"strconv"
+	"time"
+)
+
+var (
+	ErrFanoutReassignmentClosed       = errors.New("nadis/job: fanout reassignment admission closed")
+	ErrFanoutReassignmentVerification = errors.New("nadis/job: fanout reassignment verification unavailable")
+	ErrFanoutReassignmentStale        = errors.New("nadis/job: fanout reassignment is stale")
+	ErrFanoutReassignmentRecord       = errors.New("nadis/job: fanout reassignment record rejected")
+	ErrFanoutReassignmentExpired      = errors.New("nadis/job: fanout reassignment target window expired")
+	ErrFanoutReassignmentUnknown      = errors.New("nadis/job: fanout reassignment outcome unknown")
+)
+
+//go:embed lua/reassign_fanout_shard.lua
+var reassignFanoutShardScript string
+
+// FanoutReassignmentResult 记录当前桶确认的新分配代次与时刻；投递仍须观察当前分片。
+type FanoutReassignmentResult struct {
+	AssignmentEpoch int64
+	AssignmentCount int32
+	RedisNow        int64
+}
+
+// ReassignFanoutShard 业务作用：撤销能力等待分片的旧收件和截止责任，再为当前相容执行器建立同一物理分片的新代次。
+// 参数说明：
+// - ctx：存活且剩余最多30秒的总预算，覆盖布局、当前登记、同桶写入及解释。
+// - request：同一私有运行实例冻结的失败改派意图，要求原目标、原代次及当前新目标仍成立。
+// 返回：确定的新代次与计数，或确定拒绝。发送后结局不明时保留未决，需重新读取原分片；本操作不投递或授予执行租约。
+func (p *RuntimeProfile) ReassignFanoutShard(ctx context.Context, request *FanoutReassignmentRequest) (result FanoutReassignmentResult, err error) {
+	if p == nil || p.state == nil {
+		return result, ErrRuntimeProfile
+	}
+	s := p.state
+	if request == nil || request.profile != s || request.declaration == nil {
+		return result, ErrFanoutReassignmentInput
+	}
+	if err := layoutCallContext(ctx); err != nil {
+		return result, err
+	}
+	if fanoutControlContextClosed(ctx) {
+		return result, ErrFanoutReassignmentClosed
+	}
+	select {
+	case s.layout.source.slots <- struct{}{}:
+	default:
+		return result, ErrSourceBusy
+	}
+	defer func() {
+		<-s.layout.source.slots
+	}()
+	completed, sent := false, false
+	defer func() {
+		if !completed {
+			_ = recover()
+			result, err = FanoutReassignmentResult{}, ErrFanoutReassignmentVerification
+			if sent {
+				err = ErrFanoutReassignmentUnknown
+			}
+		}
+		if err == ErrFanoutReassignmentUnknown {
+			// 旧消息可能已撤销或新代次已经发布，先关闭关联准入并保留真实未决责任。
+			protectFanoutHandlerUnsettled(ctx, true)
+			protectOrdinaryUnknown(ctx, err)
+		}
+	}()
+	if err = s.readFanoutDeliveryMarkers(ctx); err != nil {
+		completed = true
+		if err == ErrFanoutDeliveryVerification {
+			err = ErrFanoutReassignmentVerification
+		}
+		return result, err
+	}
+	started := time.Now()
+	target, targetErr := s.verifyFanoutReassignmentTarget(ctx, request)
+	if targetErr != nil {
+		completed = true
+		return result, targetErr
+	}
+	cfg := s.description.Config
+	deadline, _ := ctx.Deadline()
+	usable := min(deadline.Sub(started).Milliseconds(), target.ValidUntil-target.RedisNow-cfg.RenewRTTAllowanceMillis-cfg.ClockDriftAllowanceMillis)
+	if usable <= 0 || time.Since(started) >= time.Duration(usable)*time.Millisecond {
+		completed = true
+		return result, ErrFanoutReassignmentExpired
+	}
+	keys, args, packetErr := s.fanoutReassignmentPacket(request, target, usable)
+	if packetErr != nil {
+		completed = true
+		return result, packetErr
+	}
+	rpc, cancel := context.WithDeadline(ctx, started.Add(time.Duration(usable)*time.Millisecond))
+	defer cancel()
+	if err := layoutCallContext(rpc); err != nil {
+		completed = true
+		return result, err
+	}
+	if fanoutControlContextClosed(ctx) {
+		completed = true
+		return result, ErrFanoutReassignmentClosed
+	}
+	// registry 的观察只提供有限时间证据；新代次由原桶在实际撤旧之前复验并只提交一次。
+	sent = true
+	raw, commandErr := s.layout.source.client.Eval(rpc, reassignFanoutShardScript, keys, args...).Result()
+	if commandErr != nil {
+		err = ErrFanoutReassignmentUnknown
+	} else {
+		result, err = parseFanoutReassignmentReply(raw, request, target, cfg.ClockDriftAllowanceMillis, usable)
+	}
+	completed = true
+	return result, err
+}
+
+// fanoutReassignmentPacket 业务作用：将当前目标与原物理分片和固定同桶定位绑定，封闭写入坐标及共同整数预算。
+// 参数说明：
+// - request：同一运行实例冻结的原等待分片和拟用目标。
+// - target：本次原 registry 实际确认的目标、心跳与有效期。
+// - budget：从本次目标复验开始允许消耗的毫秒数。
+// 返回：同槽固定键与有界控制参数；目标或来源矛盾时拒绝，不发 Redis 命令。
+func (s *runtimeProfileState) fanoutReassignmentPacket(request *FanoutReassignmentRequest, target FanoutReassignmentTargetDescription, budget int64) ([]string, []any, error) {
+	plan, root, previous := request.description, request.root, request.description.Observed
+	if target.Member.NodeIdentity != plan.Target.NodeIdentity || target.Member.StartupID != plan.Target.StartupID ||
+		target.Member.HeartbeatRevision < plan.Target.HeartbeatRevision || request.bucketObservedAt <= 0 || budget <= 0 {
+		return nil, nil, ErrFanoutReassignmentInput
+	}
+	k := &Keyspace{state: s.layout.keyspace}
+	rootKey, rootErr := k.FanoutRoot(root.FanoutID)
+	execution, executionErr := k.ExecutionKey(plan.FanoutID, plan.Seq)
+	runID, runErr := ShardRunID(plan.FanoutID, plan.Seq)
+	codec, codecErr := root.WireCodec.WireName()
+	if rootErr != nil || executionErr != nil || runErr != nil || codecErr != nil {
+		return nil, nil, ErrFanoutReassignmentInput
+	}
+	keys := append([]string{rootKey}, plan.Keys[:]...)
+	args := make([]any, 0, 35)
+	for _, value := range plan.Arguments {
+		args = append(args, value)
+	}
+	args[6] = strconv.FormatInt(target.Member.HeartbeatRevision, 10)
+	args = append(args,
+		previous.TargetStartupID, strconv.FormatInt(previous.TargetHeartbeatRevision, 10), strconv.FormatInt(int64(previous.AssignmentCount), 10),
+		previous.InboxMessageID, strconv.FormatInt(plan.NextAssignmentEpoch, 10), strconv.FormatInt(int64(plan.NextAssignmentCount), 10),
+		root.SchedulerQualifier, root.RootRunID, strconv.FormatInt(int64(root.RootAttempt), 10), root.RootJobName,
+		strconv.FormatUint(uint64(root.RootScheduleShard), 10), root.WorkerName, strconv.FormatInt(root.ContractRevision, 10), root.SchemaID,
+		codec, strconv.FormatInt(int64(root.ShardTotal), 10), execution, strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10), runID,
+		strconv.FormatInt(target.RedisNow, 10), strconv.FormatInt(target.ValidUntil, 10), strconv.FormatInt(s.description.Config.ClockDriftAllowanceMillis, 10),
+		strconv.FormatInt(budget, 10), strconv.FormatInt(request.bucketObservedAt, 10),
+	)
+	return keys, args, nil
+}
+
+// parseFanoutReassignmentReply 业务作用：仅由原桶的完整响应确认改派，验证代次、原桶时刻与目标可用窗口。
+// 参数说明：
+// - raw：原桶固定写入脚本的回复。
+// - request：原冻结改派请求及旧桶观察。
+// - target：本次登记复验的时刻及排他有效截止。
+// - drift：冻结运行配置允许的跨槽时钟漂移。
+// - budget：从当前登记复验开始的最大毫秒跨度。
+// 返回：确切的写成或零写拒绝。发送后未知回复保留 Unknown，不能从候选描述推断写成。
+func parseFanoutReassignmentReply(raw any, request *FanoutReassignmentRequest, target FanoutReassignmentTargetDescription, drift, budget int64) (FanoutReassignmentResult, error) {
+	var empty FanoutReassignmentResult
+	fields, ok := raw.([]any)
+	if !ok || len(fields) == 0 || len(fields) > 4 {
+		return empty, ErrFanoutReassignmentUnknown
+	}
+	code, _ := fields[0].(string)
+	if len(fields) == 1 {
+		switch code {
+		case "STALE":
+			return empty, ErrFanoutReassignmentStale
+		case "EXPIRED":
+			return empty, ErrFanoutReassignmentExpired
+		case "RECORD":
+			return empty, ErrFanoutReassignmentRecord
+		case "CLOCK_MISMATCH":
+			return empty, ErrFanoutSnapshotClock
+		}
+	}
+	if len(fields) != 4 || code != "OK" {
+		return empty, ErrFanoutReassignmentUnknown
+	}
+	epoch, epochErr := fanoutDueNumber(fields[1])
+	count, countErr := fanoutDueNumber(fields[2])
+	now, nowErr := fanoutDueNumber(fields[3])
+	if epochErr != nil || countErr != nil || nowErr != nil || epoch != request.description.NextAssignmentEpoch ||
+		count != int64(request.description.NextAssignmentCount) || now < request.bucketObservedAt ||
+		now-target.RedisNow < -drift || now-target.RedisNow > budget+drift || now >= target.ValidUntil-drift {
+		return empty, ErrFanoutReassignmentUnknown
+	}
+	return FanoutReassignmentResult{
+		AssignmentEpoch: epoch,
+		AssignmentCount: int32(count),
+		RedisNow:        now,
+	}, nil
+}

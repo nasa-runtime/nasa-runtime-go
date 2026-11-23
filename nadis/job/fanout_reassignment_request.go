@@ -26,10 +26,11 @@ type FanoutReassignmentRequestDescription struct {
 }
 
 type FanoutReassignmentRequest struct {
-	profile     *runtimeProfileState
-	root        FanoutRootRecordDescription
-	declaration *executorDeclarationState
-	description FanoutReassignmentRequestDescription
+	profile          *runtimeProfileState
+	root             FanoutRootRecordDescription
+	declaration      *executorDeclarationState
+	bucketObservedAt int64
+	description      FanoutReassignmentRequestDescription
 }
 
 // NewFanoutReassignmentRequest 业务作用：从原等待能力分片及相容执行器快照冻结一次失败改派，保持原执行身份和分配限制。
@@ -70,7 +71,7 @@ func (p *RuntimeProfile) NewFanoutReassignmentRequest(batch *FanoutCapabilityBat
 	if !ok {
 		return nil, ErrFanoutReassignmentNoTarget
 	}
-	return s.freezeFanoutReassignment(batch.root, snapshot, current, target, nextCount)
+	return s.freezeFanoutReassignment(batch, snapshot, current, target, nextCount)
 }
 
 // chooseFanoutReassignmentTarget 业务作用：优先选择不同的兼容节点；没有可换节点时，原节点只凭新存活事实接续。
@@ -96,13 +97,14 @@ func chooseFanoutReassignmentTarget(current FanoutCapabilityMember, members []Ex
 
 // freezeFanoutReassignment 业务作用：派生同桶旧收件坐标和稳定分片协议参数，避免宿主替换目标、模式或地址。
 // 参数说明：
-// - root：原批次中确认的根及 Worker 合同。
+// - batch：确认原根、Worker 合同及等待分片的桶内观察。
 // - snapshot：真实选取该成员的兼容性观察。
 // - current：原未持权的能力等待分片。
 // - target：从原兼容快照选出的确定目标。
 // - nextCount：按换节点限制计算的新计数。
 // 返回：完整冻结请求或定位错误，不改旧消息、索引、assignment 或兼容成员登记。
-func (s *runtimeProfileState) freezeFanoutReassignment(root FanoutRootRecordDescription, snapshot *clusterSnapshotState, current FanoutCapabilityMember, target ExecutorMember, nextCount int32) (*FanoutReassignmentRequest, error) {
+func (s *runtimeProfileState) freezeFanoutReassignment(batch *FanoutCapabilityBatch, snapshot *clusterSnapshotState, current FanoutCapabilityMember, target ExecutorMember, nextCount int32) (*FanoutReassignmentRequest, error) {
+	root := batch.root
 	k := &Keyspace{state: s.layout.keyspace}
 	indexes, err := k.Fanout(root.Bucket)
 	if err != nil {
@@ -117,9 +119,10 @@ func (s *runtimeProfileState) freezeFanoutReassignment(root FanoutRootRecordDesc
 		return nil, ErrFanoutReassignmentInput
 	}
 	return &FanoutReassignmentRequest{
-		profile:     s,
-		root:        root,
-		declaration: snapshot.declaration,
+		profile:          s,
+		root:             root,
+		declaration:      snapshot.declaration,
+		bucketObservedAt: batch.description.RedisNow,
 		description: FanoutReassignmentRequestDescription{
 			FanoutID:            root.FanoutID,
 			Bucket:              root.Bucket,

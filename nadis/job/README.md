@@ -1527,6 +1527,8 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 原分片已改派且等待接收时，首次投递账仍保留原消息定位。同批其它分片可以继续首次投递和完成。改派后的空收件坐标或成对的新消息与接收期限会独立核对；这些交接记录都继续计作未完成分片。
 
+`profile.ReassignFanoutShard(ctx, request)` 再次读取当前登记，然后在分片所在桶内核对原根与旧代次。成功时先撤销旧收件与截止索引，再发布同一物理分片的新 `AWAITING_RECEIPT` 代次。只有通过正文核对的旧消息可确认，自有组与其它组共享的正文保留。登记与分片位于不同槽时，写入受本次登记有效期和时钟漂移预算约束。返回 `ErrFanoutReassignmentUnknown` 时，从原分片重新观察持久代次。新代次的收件投递由独立操作推进。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

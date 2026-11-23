@@ -48,7 +48,7 @@ func protectOrdinaryUnknown(ctx context.Context, err error) {
 		err != ErrFanoutCommitUnknown &&
 		err != ErrFanoutRootWaitingUnknown &&
 		err != ErrFanoutRootFinishUnknown && err != ErrFanoutRootReconcileUnknown && err != ErrFanoutCleanupUnknown &&
-		err != ErrFanoutRecoveryUnknown &&
+		err != ErrFanoutRecoveryUnknown && err != ErrFanoutReassignmentUnknown &&
 		err != ErrFanoutDeliveryUnknown && err != ErrFanoutCancelUnknown && err != ErrFanoutCancelApplyUnknown && err != ErrFanoutCancelFinalizationUnknown && err != ErrFanoutRootCancelUnknown &&
 		err != ErrFanoutAcceptUnknown && err != ErrFanoutStartUnknown && err != ErrFanoutRenewUnknown && err != ErrFanoutFinishUnknown && err != ErrFanoutCapacityDeferUnknown &&
 		err != ErrFanoutHandlerUnsettled &&

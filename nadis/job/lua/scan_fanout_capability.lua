@@ -1,4 +1,4 @@
--- 业务作用：读取一个环形等待能力窗口，或以旧游标为条件推进原根的轮询位置。
+-- 业务作用：读取同一环形窗口内等待能力及未建立收件的分片，或以旧游标推进轮询位置。
 -- KEYS 为原根，观察时附带按原序派生的分片。ARGV 为源身份、游标、上限、时刻及稳定执行标识。
 -- 返回：当前候选及同次 Redis 时刻，或已确认的游标变更；拒绝只读返回。
 
@@ -38,7 +38,7 @@ end
 
 local total, cursor, count, observed = integer(ARGV[8]), integer(ARGV[9]), integer(ARGV[10]), integer(ARGV[11])
 if not total or total < 1 or total > 1024 or not cursor or cursor > total or not count or count < 1 or count > total or not observed
-        or #KEYS ~= 1 + (observed == 0 and count or 0) or #ARGV ~= 15 + (observed == 0 and count or 0) then
+        or #KEYS ~= 1 + (observed == 0 and count or 0) or #ARGV ~= 16 + (observed == 0 and count or 0) then
     return {'LIMIT'}
 end
 local kind = redis.call('TYPE', root).ok
@@ -87,6 +87,15 @@ if observed > 0 then
     end
     return {'ADVANCED', nowText, tostring(cursor), tostring(nextCursor)}
 end
+local deliveryText = field(root, 'deliveryCursor', 16)
+local delivered = integer(deliveryText)
+if oversized or not delivered or delivered > total then
+    return {'RECORD'}
+end
+-- 已投递范围变化时重新采样，避免把独立首投阶段当作改派后未发消息。
+if deliveryText ~= ARGV[16] then
+    return {'STALE'}
+end
 
 local states = {
     AWAITING_CAPABILITY = true,
@@ -107,33 +116,42 @@ for i = 1, count do
         return {'RECORD'}
     end
     local state = field(key, 'state', 20)
-    local execution = ARGV[15 + i]
+    local execution = ARGV[16 + i]
     if not states[state or ''] or field(key, 'seq', 16) ~= seq or field(key, 'shardIndex', 16) ~= seq
             or field(key, 'fanoutId', 32) ~= ARGV[1] or field(key, 'schedulerQualifier', #ARGV[2]) ~= ARGV[2]
             or field(key, 'rootRunId', 32) ~= ARGV[3] or field(key, 'executionKey', #execution) ~= execution
             or field(key, 'shardTotal', 16) ~= ARGV[8] or oversized then
         return {'RECORD'}
     end
-    if state == 'AWAITING_CAPABILITY' then
+    local epoch, message, epochNumber, pending
+    if state == 'AWAITING_CAPABILITY' or (state == 'AWAITING_RECEIPT' and tonumber(seq) < delivered) then
+        epoch = field(key, 'assignmentEpoch', 16)
+        message = field(key, 'inboxMessageId', 41) or ''
+        epochNumber = integer(epoch)
+        pending = state == 'AWAITING_RECEIPT' and epochNumber and epochNumber > 0 and message == ''
+    end
+    if oversized then
+        return {'RECORD'}
+    end
+    if state == 'AWAITING_CAPABILITY' or pending then
         local owner = field(key, 'owner', 0) or ''
         local lease = field(key, 'leaseUntil', 16) or ''
         local target = field(key, 'targetNodeIdentity', 257)
         local startup = field(key, 'targetStartupId', 128)
-        local epoch = field(key, 'assignmentEpoch', 16)
         local assignments = field(key, 'assignmentCount', 16)
         local assignmentCount = integer(assignments)
         local heartbeat = field(key, 'targetHeartbeatRevision', 16)
-        local message = field(key, 'inboxMessageId', 41) or ''
         -- 仍持权、之前未决或工作合同不一致的记录不能提供候选；轮询不改上一次的执行定位。
         if owner ~= '' or lease ~= '' and lease ~= '0' or not target or target == '' or not startup or startup == ''
-                or not integer(epoch) or not assignmentCount or assignmentCount < 1 or assignmentCount > 2147483647
+                or not epochNumber or not assignmentCount or assignmentCount < 1 or assignmentCount > 2147483647
                 or (integer(heartbeat) or 0) <= 0
                 or field(key, 'workerName', #ARGV[12]) ~= ARGV[12] or field(key, 'contractRevision', #ARGV[13]) ~= ARGV[13]
                 or field(key, 'schemaId', #ARGV[14]) ~= ARGV[14] or field(key, 'wireCodec', #ARGV[15]) ~= ARGV[15] or oversized
-                or redis.call('HEXISTS', key, 'fanoutLeaseRecoveryIntent') == 1 then
+                or redis.call('HEXISTS', key, 'fanoutLeaseRecoveryIntent') == 1
+                or (pending and field(key, 'receiptDeadlineAt', 0) ~= '') or oversized then
             return {'RECORD'}
         end
-        rows[#rows + 1] = {seq, target, startup, epoch, assignments, heartbeat, message}
+        rows[#rows + 1] = {seq, target, startup, epoch, assignments, heartbeat, message, pending and 'DELIVERY' or 'CAPABILITY'}
     end
 end
 return {'OK', nowText, rows}

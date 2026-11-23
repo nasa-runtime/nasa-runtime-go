@@ -5,7 +5,7 @@ import (
 	"slices"
 )
 
-// resumeRootCapabilities 业务作用：在根看门轮到当前批次时，恢复可改派的能力等待并按原环形游标公平推进。
+// resumeRootCapabilities 业务作用：在根看门轮到当前批次时，补齐尚未建立的收件并恢复可改派的能力等待。
 // 参数说明：
 // - ctx：本轮剩余预算，涵盖兼容快照、同桶改派、投递和移动游标。
 // - layout：监视使用的原私有布局。
@@ -24,7 +24,7 @@ func (s *fanoutMonitorState) resumeRootCapabilities(ctx context.Context, layout 
 		result.Stale++
 		return nil
 	}
-	if root.description.FailurePolicy != FanoutReassignOnFailure {
+	if !root.description.FailurePolicy.permitsCapacityReassignment() {
 		return nil
 	}
 	p := s.profile
@@ -36,7 +36,15 @@ func (s *fanoutMonitorState) resumeRootCapabilities(ctx context.Context, layout 
 	if err != nil {
 		return err
 	}
+	for _, member := range batch.description.PendingDeliveries {
+		if err := s.deliverPendingSweepAssignment(ctx, layout, root, member, result); err != nil {
+			return err
+		}
+	}
 	if len(batch.description.Members) != 0 {
+		if root.description.FailurePolicy != FanoutReassignOnFailure {
+			return ErrFanoutCapabilityRecord
+		}
 		handled, err := s.routeWaitingFanoutBatch(ctx, layout, root, batch, result)
 		if err != nil || !handled {
 			return err
@@ -50,6 +58,43 @@ func (s *fanoutMonitorState) resumeRootCapabilities(ctx context.Context, layout 
 	}
 	if err == nil {
 		result.CapabilityBatches++
+	}
+	return err
+}
+
+// deliverPendingSweepAssignment 业务作用：只补投已经持久改派而尚未创建当前收件的同一物理分片。
+// 参数说明：
+// - ctx：本轮未消耗的实际期限。
+// - layout：原分片所在的私有布局。
+// - root：同一开放根与已首投的范围。
+// - member：原环形批次观察到的正代次和目标。
+// - result：本轮已确认的新投递与陈旧计数。
+// 返回：当前代次完成或已推进的确定事实，已发结果未知时保留未决并向上传递。
+func (s *fanoutMonitorState) deliverPendingSweepAssignment(ctx context.Context, layout *Layout, root *FanoutRootRecord, member FanoutCapabilityMember, result *FanoutRootSweepResult) error {
+	shard, err := layout.ReadFanoutShard(ctx, root.description.FanoutID, member.Seq)
+	if err != nil {
+		return err
+	}
+	// 观察以后已经接收、已发或换代的分片有自己的责任，不能从旧窗口重新创建消息。
+	if shard == nil {
+		result.Stale++
+		return nil
+	}
+	v := shard.description
+	if v.State != StateAwaitingReceipt || v.InboxMessageID != "" || v.AssignmentEpoch != member.AssignmentEpoch ||
+		v.AssignmentCount != member.AssignmentCount || v.TargetNodeIdentity != member.TargetNodeIdentity ||
+		v.TargetStartupID != member.TargetStartupID || v.TargetHeartbeatRevision != member.TargetHeartbeatRevision {
+		result.Stale++
+		return nil
+	}
+	// 只有仍属于这一原桶分配且已完成首投账的当前代次可以建立收件。
+	delivery, err := s.profile.DeliverReassignedFanoutShard(ctx, root, shard)
+	if err == ErrFanoutReassignmentStale {
+		result.Stale++
+		return nil
+	}
+	if err == nil && delivery.Code == FanoutDeliveryOK {
+		result.PendingDelivered++
 	}
 	return err
 }

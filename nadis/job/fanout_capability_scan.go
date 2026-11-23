@@ -31,14 +31,15 @@ type FanoutCapabilityMember struct {
 }
 
 type FanoutCapabilityBatchDescription struct {
-	FanoutID   string
-	Bucket     uint32
-	Cursor     int32
-	NextCursor int32
-	Scanned    int32
-	ShardTotal int32
-	RedisNow   int64
-	Members    []FanoutCapabilityMember
+	FanoutID          string
+	Bucket            uint32
+	Cursor            int32
+	NextCursor        int32
+	Scanned           int32
+	ShardTotal        int32
+	RedisNow          int64
+	Members           []FanoutCapabilityMember
+	PendingDeliveries []FanoutCapabilityMember
 }
 
 type FanoutCapabilityBatch struct {
@@ -53,11 +54,11 @@ type FanoutCapabilityCursorResult struct {
 	RedisNow   int64
 }
 
-// ScanFanoutCapabilityBatch 业务作用：从原环形游标读取等待兼容执行器的同桶成员，限制一轮协调所需读取量。
+// ScanFanoutCapabilityBatch 业务作用：从原环形游标读取等待兼容执行器或仍需建立收件的同桶成员。
 // 参数说明：
 // - ctx：存活且剩余最多30秒的总预算，包含复验、真实读取、解释和诊断退出。
 // - root：同一私有布局的已提交或等待根投影，提供旧游标与原分片总数。
-// 返回：当前有界候选、下一游标或确定拒绝。读取不调整游标，不读取参数正文，不授予重分配或执行权。
+// 返回：当前有界的等待和待投递候选、下一游标或确定拒绝。读取不调整游标、加载正文或授权执行。
 func (p *RuntimeProfile) ScanFanoutCapabilityBatch(ctx context.Context, root *FanoutRootRecord) (*FanoutCapabilityBatch, error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
@@ -168,7 +169,7 @@ func (s *runtimeProfileState) callFanoutCapability(ctx context.Context, root Fan
 	} else if commandErr != nil {
 		err = ErrFanoutCapabilityRead
 	} else {
-		result, err = parseFanoutCapabilityReply(raw, batch, observedAt)
+		result, err = parseFanoutCapabilityReply(raw, batch, root.DeliveryCursor, observedAt)
 	}
 	completed = true
 	return result, err
@@ -206,6 +207,7 @@ func (s *runtimeProfileState) fanoutCapabilityPacket(root FanoutRootRecordDescri
 		strconv.FormatUint(uint64(root.RootScheduleShard), 10), state, strconv.FormatInt(int64(total), 10),
 		strconv.FormatInt(int64(cursor), 10), strconv.FormatInt(int64(count), 10), strconv.FormatInt(observedAt, 10),
 		root.WorkerName, strconv.FormatInt(root.ContractRevision, 10), root.SchemaID, codec,
+		strconv.FormatInt(int64(root.DeliveryCursor), 10),
 	}
 	if observedAt == 0 {
 		for offset := range count {
@@ -238,6 +240,7 @@ func (b *FanoutCapabilityBatch) Description() (FanoutCapabilityBatchDescription,
 	}
 	v := b.description
 	v.Members = append([]FanoutCapabilityMember(nil), v.Members...)
+	v.PendingDeliveries = append([]FanoutCapabilityMember(nil), v.PendingDeliveries...)
 	return v, nil
 }
 

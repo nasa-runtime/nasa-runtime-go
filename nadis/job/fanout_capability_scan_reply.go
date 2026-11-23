@@ -4,9 +4,10 @@ package job
 // 参数说明：
 // - raw：真实脚本的完整回执。
 // - batch：本次冻结的游标、分片总数和窗口上限。
+// - delivered：原根冻结的首投前缀，限制待补投候选。
 // - observedAt：写路径的原观察时刻；零为只读路径。
 // 返回：同一轮的全部候选或已确认推进。发送后出现异常形状时返回 Unknown。
-func parseFanoutCapabilityReply(raw any, batch FanoutCapabilityBatchDescription, observedAt int64) (FanoutCapabilityBatchDescription, error) {
+func parseFanoutCapabilityReply(raw any, batch FanoutCapabilityBatchDescription, delivered int32, observedAt int64) (FanoutCapabilityBatchDescription, error) {
 	invalid := ErrFanoutCapabilityRecord
 	if observedAt > 0 {
 		invalid = ErrFanoutCapabilityUnknown
@@ -53,7 +54,7 @@ func parseFanoutCapabilityReply(raw any, batch FanoutCapabilityBatchDescription,
 	last, total := int64(-1), int64(batch.ShardTotal)
 	for _, rawRow := range rows {
 		row, ok := rawRow.([]any)
-		if !ok || len(row) != 7 {
+		if !ok || len(row) != 8 {
 			return FanoutCapabilityBatchDescription{}, invalid
 		}
 		seq, seqErr := fanoutDueNumber(row[0])
@@ -73,7 +74,7 @@ func parseFanoutCapabilityReply(raw any, batch FanoutCapabilityBatchDescription,
 			return FanoutCapabilityBatchDescription{}, invalid
 		}
 		last = offset
-		batch.Members = append(batch.Members, FanoutCapabilityMember{
+		member := FanoutCapabilityMember{
 			Seq:                     seq,
 			TargetNodeIdentity:      target,
 			TargetStartupID:         startup,
@@ -81,7 +82,18 @@ func parseFanoutCapabilityReply(raw any, batch FanoutCapabilityBatchDescription,
 			InboxMessageID:          message,
 			AssignmentEpoch:         epoch,
 			AssignmentCount:         int32(assignments),
-		})
+		}
+		switch row[7] {
+		case "CAPABILITY":
+			batch.Members = append(batch.Members, member)
+		case "DELIVERY":
+			if seq >= int64(delivered) || epoch <= 0 || message != "" {
+				return FanoutCapabilityBatchDescription{}, invalid
+			}
+			batch.PendingDeliveries = append(batch.PendingDeliveries, member)
+		default:
+			return FanoutCapabilityBatchDescription{}, invalid
+		}
 	}
 	return batch, nil
 }

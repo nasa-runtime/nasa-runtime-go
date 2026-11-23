@@ -15,6 +15,7 @@ type FanoutRootSweepResult struct {
 	CapabilityBatches     int
 	CapabilityWaiting     int
 	CapabilityReassigned  int
+	PendingDelivered      int
 	MissingWorker         int
 	NativeWatchesAdopted  int
 }

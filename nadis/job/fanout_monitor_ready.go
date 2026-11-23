@@ -10,6 +10,7 @@ type FanoutReadySweepResult struct {
 	Reassigned         int
 	AwaitingCapability int
 	CapacityPending    int
+	CapacityReopened   int
 }
 
 // SweepReady 业务作用：按桶唤醒当前 Ready 分片，并按根冻结策略收敛普通启动超时。
@@ -77,8 +78,7 @@ func (s *fanoutMonitorState) sweepReady(ctx context.Context, layout *Layout, can
 		result.Stale++
 		return nil
 	case "CAPACITY_EXHAUSTED":
-		// 容量证据仍承担同一节点的排队责任，不能借普通启动超时释放分片或消耗故障配额。
-		result.CapacityPending++
+		return s.resolveExhaustedCapacity(ctx, layout, root, request, result)
 	case "WAKEUP_EXHAUSTED":
 		return s.resolveExhaustedReady(ctx, layout, root, shard, request, result)
 	}
@@ -123,6 +123,83 @@ func (s *fanoutMonitorState) resolveExhaustedReady(ctx context.Context, layout *
 		return err
 	}
 	moved, stale, err := s.publishSweepAssignment(ctx, layout, root, request)
+	result.recordAssignment(moved, stale)
+	return err
+}
+
+// resolveExhaustedCapacity 业务作用：为仍在线的容量耗尽分配换兼容目标或重开原等待窗口。
+// 参数说明：
+// - ctx：同一轮到期检查和实际路由的剩余预算。
+// - layout：监视使用的原布局。
+// - root：原分片的开放根和 Worker 合同。
+// - ready：真实容量耗尽所用的原 Ready 请求。
+// - result：本轮已确认的动作计数。
+// 返回：已知换目标、重开或待处置，未知写入保持未决。缺少原启动的在线证据时交给失联裁决。
+func (s *fanoutMonitorState) resolveExhaustedCapacity(ctx context.Context, layout *Layout, root *FanoutRootRecord, ready *FanoutReadyPromotionRequest, result *FanoutReadySweepResult) error {
+	snapshot, err := s.compatibleSweepSnapshot(ctx, root)
+	if err != nil {
+		return err
+	}
+	d := ready.state.description
+	online := false
+	for _, member := range snapshot.state.description.Members {
+		if member.NodeIdentity == d.TargetNodeIdentity && member.StartupID == d.TargetStartupID &&
+			member.HeartbeatRevision >= d.TargetHeartbeatRevision {
+			online = true
+			break
+		}
+	}
+	// 在线容量和失联有不同的配额与失败证据。缺少当前启动时，先保留原 Ready 责任。
+	if !online {
+		result.CapacityPending++
+		return nil
+	}
+	request, err := s.profile.NewFanoutCapacityReassignmentRequest(root, ready, snapshot)
+	if err == ErrFanoutReassignmentNoTarget || err == ErrFanoutReassignmentCapacityExhausted {
+		return s.reopenSweepCapacity(ctx, ready, result)
+	}
+	if err != nil {
+		return err
+	}
+	moved, stale, err := s.publishSweepAssignment(ctx, layout, root, request)
+	if err == ErrFanoutReassignmentCapacityExhausted {
+		return s.reopenSweepCapacity(ctx, ready, result)
+	}
+	result.recordAssignment(moved, stale)
+	return err
+}
+
+// reopenSweepCapacity 业务作用：同一在线目标缺少替代或容量配额时，继续当前代次的持久排队责任。
+// 参数说明：
+// - ctx：本轮实际剩余期限。
+// - ready：同一容量耗尽观察，仍须由原槽复验。
+// - result：本轮已确认的动作计数。
+// 返回：确定重开、陈旧或原执行错误；保持原失败次数和目标进程。
+func (s *fanoutMonitorState) reopenSweepCapacity(ctx context.Context, ready *FanoutReadyPromotionRequest, result *FanoutReadySweepResult) error {
+	reopened, reopenErr := s.ready.ReopenCapacity(ctx, ready)
+	if reopened == nil {
+		return reopenErr
+	}
+	value, err := reopened.Description()
+	if err != nil {
+		return err
+	}
+	switch value.Code {
+	case "DEFERRED":
+		result.CapacityReopened++
+	case "STALE", "STALE_ASSIGNMENT", "STALE_OBSERVATION", "ROOT_CLOSED", "NOT_DUE":
+		result.Stale++
+		return nil
+	}
+	return reopenErr
+}
+
+// recordAssignment 业务作用：保留本轮已经落盘的改派或能力等待，即使后续投递另有结果。
+// 参数说明：
+// - moved：分片桶已经确认的分配结果。
+// - stale：持久观察是否已因其它执行者推进而退出。
+// 返回：无直接返回值，累加已确认的动作。
+func (result *FanoutReadySweepResult) recordAssignment(moved FanoutReassignmentResult, stale bool) {
 	if stale {
 		result.Stale++
 	}
@@ -131,5 +208,4 @@ func (s *fanoutMonitorState) resolveExhaustedReady(ctx context.Context, layout *
 	} else if moved.RedisNow > 0 {
 		result.Reassigned++
 	}
-	return err
 }

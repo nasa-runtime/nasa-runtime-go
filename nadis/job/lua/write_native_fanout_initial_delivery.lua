@@ -26,13 +26,11 @@ do
         end
     end
     for seq = 0, total - 1 do
-        local expected = baseArgs + 10 + 4 * seq
+        local expected = baseArgs + 10 + 3 * seq
         local row = rows[seq + 1]
-        local runID = ARGV[expected + 3]
         -- 全部原目标与核过摘要的冻结成员相符才可下发，避免把当前篡改的分片目标发到原 inbox。
         if row[2] ~= ARGV[expected] or row[3] ~= ARGV[expected + 1] or row[4] ~= ARGV[expected + 2]
-                or row[6] ~= origin or #runID ~= 32 or not string.match(runID, '^[0-9a-f]+$')
-                or (seq < cursor and row[7] ~= runID) then
+                or row[6] ~= origin then
             return {'RECORD'}
         end
         if seq >= cursor then
@@ -51,7 +49,7 @@ do
         local coordinate = tostring(seq)
         local shard, inbox = KEYS[5 + 2 * seq], KEYS[6 + 2 * seq]
         local message = redis.call('XADD', inbox, '*', 'fanoutId', ARGV[1], 'seq', coordinate,
-            'assignmentEpoch', '0', 'shardRunId', ARGV[baseArgs + 13 + 4 * seq], 'schedulerQualifier', ARGV[6])
+            'assignmentEpoch', '0', 'shardRunId', ARGV[24 + total + seq], 'schedulerQualifier', ARGV[6])
         ids[#ids + 1] = message
         redis.call('HSET', shard, 'inboxMessageId', message, 'receiptDeadlineAt', expiryText)
         redis.call('ZADD', receipts, expiryText, ARGV[1] .. ':' .. coordinate)

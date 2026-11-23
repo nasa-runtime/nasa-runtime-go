@@ -169,7 +169,7 @@ func (s *runtimeProfileState) nativeFanoutInitialDeliveryPacket(k *Keyspace, roo
 	encodedSingle := (int64(cfg.MaxParameterBytes) + 2) / 3 * 4
 	// 每个分片独立补齐 Base64，累计预算包括所有原分片各自的尾部补齐。
 	encodedTotal := (int64(cfg.FanoutMaxTotalParameterBytes) + 2*int64(root.ShardTotal) + 2) / 3 * 4
-	keys := make([]string, 0, 4+2*int(root.ShardTotal))
+	keys := make([]string, 0, 6+2*int(root.ShardTotal))
 	keys = append(keys, key, index.Roots, index.Completion, index.Receipts)
 	args := []any{
 		root.FanoutID, root.RootRunID, strconv.FormatInt(int64(root.RootAttempt), 10), root.RootJobName,
@@ -191,6 +191,14 @@ func (s *runtimeProfileState) nativeFanoutInitialDeliveryPacket(k *Keyspace, roo
 		}
 		keys = append(keys, shard, inbox)
 		args = append(args, execution)
+	}
+	keys = append(keys, index.Ready, index.Leases)
+	for seq := range snapshot.Members {
+		run, err := ShardRunID(root.FanoutID, int64(seq))
+		if err != nil {
+			return nil, nil, ErrFanoutInitialDeliveryInput
+		}
+		args = append(args, run)
 	}
 	return keys, args, nil
 }

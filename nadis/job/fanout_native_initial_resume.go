@@ -122,7 +122,7 @@ func (s *runtimeProfileState) resumeNativeFanoutInitialDelivery(ctx context.Cont
 		strconv.FormatInt(d.CommittedAt, 10), d.CommitEventID, publish, observation.targets[0].OriginExecutorID)
 	for _, target := range observation.targets {
 		args = append(args, target.TargetNodeIdentity, target.TargetStartupID,
-			strconv.FormatInt(target.TargetHeartbeatRevision, 10), target.ShardRunID)
+			strconv.FormatInt(target.TargetHeartbeatRevision, 10))
 	}
 	rpc, cancel := context.WithDeadline(ctx, started.Add(time.Duration(usable)*time.Millisecond))
 	defer cancel()

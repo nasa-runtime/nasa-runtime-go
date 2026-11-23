@@ -1447,7 +1447,7 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 `profile.ReadFanoutInitialDeliveryWindow(ctx, root)` 读取原提交、已投递前缀及下一批仍待首次投递的原目标。普通根须仍处于原等待期限内。观察可以用于检查中断位置，不发布收件或移动游标。
 
-`profile.ReadNativeFanoutInitialDeliveryWindow(ctx, root)` 读取以共同原生合同建立的开放根。它核对真实提交事件、冻结快照、已发前缀的持久收件和普通根原等待截止，交付下一待发范围。原生窗口的 `ShardPlanDigest` 为空。未确认的部分发布保留原责任。
+`profile.ReadNativeFanoutInitialDeliveryWindow(ctx, root)` 读取以共同原生合同建立的开放根。它核对真实提交事件、冻结快照、已发前缀的持久收件和普通根原等待截止，交付下一待发范围。原执行器已领取并移除收件时，原 Stream 历史、当前 owner、fence 与活动租约共同证明原代次仍在执行。原生窗口的 `ShardPlanDigest` 为空。未确认的部分发布保留原责任。
 
 `profile.ResumeNativeFanoutInitialDelivery(ctx, root)` 以同一原生合同接续一批，先复验普通根当前等待，再在原桶内确认当前游标和完整待发范围。实际消息与回执索引全部写入后才推进游标，随后发送通知。检测到原批不完整或写入结果未知时保留责任。并发已经推进的游标必须从新观察读取。共同运行的投递器须为同一原生根确定首投责任，仍使用直接累加游标的投递器须由其宿主避免并行投递同一批次。
 

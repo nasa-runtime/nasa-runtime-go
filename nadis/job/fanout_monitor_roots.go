@@ -1,0 +1,123 @@
+package job
+
+import "context"
+
+// FanoutRootSweepResult 记录一轮原桶看门及两阶段回填。OrdinaryFinished 同时包含已持久完成的最新采用。
+type FanoutRootSweepResult struct {
+	Observed              int
+	Watched               int
+	Stale                 int
+	OrphansRemoved        int
+	AdvanceRequired       int
+	MissingRootDefinition int
+	OrdinaryFinished      int
+	Reconciled            int
+}
+
+// SweepRoots 业务作用：推进同桶到期根看门，将已经结束的普通 Fanout 根回填并确认桶对账。
+// 参数说明：
+// - ctx：本轮观察、普通根回填和桶对账共用的实际期限，剩余最多30秒。
+// - bucket：监视实例所属布局内的 Fanout 桶。
+// - roots：同一运行实例下的普通任务目录，决定当前节点可以回填的根。nil 时仅观察并安排看门。
+// 返回：本轮已确认的观察、回填及对账或首个错误。需要独立协调的根保留其原控制入口，未知写入关闭本监视实例。
+func (m *FanoutMonitor) SweepRoots(ctx context.Context, bucket uint32, roots *HandlerCatalog) (result FanoutRootSweepResult, err error) {
+	if m == nil || m.state == nil {
+		return result, ErrFanoutMonitorInput
+	}
+	s := m.state
+	if roots != nil && (roots.state == nil || roots.state.profile != s.profile.state) {
+		return result, ErrFanoutMonitorInput
+	}
+	release, err := s.reserveSweep(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer func() {
+		release(err)
+	}()
+	layout := &Layout{state: s.profile.state.layout}
+	limit := min(uint32(s.profile.state.description.Config.ScanBatchSize), uint32(MaxFanoutDueScanItems))
+	due, err := layout.ScanFanoutWatchDue(ctx, bucket, limit)
+	if err != nil {
+		return result, err
+	}
+	for _, entry := range due.description.Roots.Entries {
+		result.Observed++
+		if err := s.sweepRoot(ctx, due, entry, roots, &result); err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+// sweepRoot 业务作用：区分当前有效的看门、孤儿、需要专用协调或可以完成普通根回填的原根。
+// 参数说明：
+// - ctx：本轮实际剩余预算。
+// - due：同一原桶的根看门扫描及时间证据。
+// - entry：根身份及原看门分数。
+// - roots：本地普通根任务目录，可缺席。
+// - result：本轮已确认动作累计。
+// 返回：精确看门推进、两阶段回填、陈旧或原错误。
+func (s *fanoutMonitorState) sweepRoot(ctx context.Context, due *FanoutWatchDueSnapshot, entry FanoutDueRootEntry, roots *HandlerCatalog, result *FanoutRootSweepResult) error {
+	p := s.profile
+	watched, err := p.WatchFanoutRoot(ctx, due, entry)
+	if err != nil {
+		return err
+	}
+	switch watched.Code {
+	case FanoutRootWatchNotFound:
+		result.OrphansRemoved++
+		return nil
+	case FanoutRootWatchStale:
+		result.Stale++
+		return nil
+	case FanoutRootWatchAdvanceRequired:
+		result.AdvanceRequired++
+		return nil
+	}
+	result.Watched++
+	if !fanoutRootTerminalResult(watched.State) || watched.ReconciledAt > 0 {
+		return nil
+	}
+	// 普通根定义缺席的执行器保留看门责任，由拥有原普通任务定义的节点回填。
+	if roots == nil {
+		result.MissingRootDefinition++
+		return nil
+	}
+	if _, err := roots.Resolve(watched.RootJobName); err != nil {
+		if err == ErrHandlerNotFound {
+			result.MissingRootDefinition++
+			return nil
+		}
+		return err
+	}
+	terminal, err := p.ReadFanoutTerminal(ctx, entry.FanoutID)
+	if err == ErrFanoutTerminalCoordination {
+		result.AdvanceRequired++
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// 缺席或替换后的观察不能使用当前监视所确认的普通任务身份进入回填。
+	if terminal == nil || terminal.description.RootJobName != watched.RootJobName ||
+		terminal.description.RootRunID != watched.RootRunID || terminal.description.RootAttempt != watched.RootAttempt ||
+		terminal.description.RootScheduleShard != watched.RootScheduleShard || terminal.description.State != watched.State {
+		result.Stale++
+		return nil
+	}
+	if terminal.description.ReconciledAt > 0 {
+		return nil
+	}
+	// 普通槽持久完成后才发布桶对账及原回收期限，避免清理先于唯一结果回填。
+	finished, err := p.FinishFanoutRoot(ctx, terminal)
+	if err != nil {
+		return err
+	}
+	result.OrdinaryFinished++
+	if _, err := p.MarkFanoutRootReconciled(ctx, finished); err != nil {
+		return err
+	}
+	result.Reconciled++
+	return nil
+}

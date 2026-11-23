@@ -34,7 +34,7 @@ type FanoutReceiptSweepResult struct {
 	AwaitingCapability int
 }
 
-// NewFanoutMonitor 业务作用：冻结同一运行实例的 Worker 目录以及回执、Ready 和租约看门责任。
+// NewFanoutMonitor 业务作用：冻结同一运行实例的 Worker 目录及 Fanout 看门责任。
 // 参数说明：
 // - catalog：同运行实例的不可变 Fanout Worker 目录，提供兼容快照的原合同。
 // 返回：独立监视实例或确定输入拒绝。构造只保留控制责任，实际扫描由调用者发起。
@@ -111,7 +111,8 @@ func (s *fanoutMonitorState) reserveSweep(ctx context.Context) (func(error), err
 		switch err {
 		case ErrFanoutReceiptRetryUnknown, ErrFanoutReadyPromotionUnknown, ErrFanoutEvidenceUnknown,
 			ErrFanoutSkipUnknown, ErrFanoutReassignmentUnknown, ErrFanoutDeliveryUnknown,
-			ErrFanoutRecoveryUnknown, ErrFanoutRecoveryUnsettled:
+			ErrFanoutRecoveryUnknown, ErrFanoutRecoveryUnsettled,
+			ErrFanoutRootWatchUnknown, ErrFanoutRootFinishUnknown, ErrFanoutRootReconcileUnknown:
 			// 下一个桶可能仍见到首写留下的旧截止，未决动作先封闭监视准入，再交给持久对账。
 			s.closed = true
 		}

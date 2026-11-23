@@ -3,11 +3,13 @@
 -- ARGV[1..8]：原回执前缀；其后为当前源、根、目标、消息及有界提交门禁。
 -- 正代次另外提供当前inbox和原物理分片RunID，保证重发信号能定位现存正文。
 -- FAILURE 在原回执耗尽后携带同槽收件及候选登记证据，撤销旧责任并推进故障改派或等待。
+-- SKIP 在 BEST_EFFORT 原回执耗尽时携带同桶物理位置，原子跳过并推进聚合。
 -- 返回：原正常回执结局或封闭拒绝，不创建消息、授予执行权或完成普通根。
 local reassigned = ARGV[3] ~= '0'
 local extra = reassigned and 1 or 0
 local receiptFailure = #KEYS == 10 and #ARGV == 42 and ARGV[33] == 'FAILURE'
-if not receiptFailure and (#KEYS ~= 9 + extra or #ARGV ~= 31 + extra) then
+local receiptSkip = not reassigned and #ARGV == 36 and ARGV[33] == 'SKIP'
+if not receiptFailure and not receiptSkip and (#KEYS ~= 9 + extra or #ARGV ~= 31 + extra) then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991
@@ -120,6 +122,7 @@ local requestedEpoch, assignments = integer(ARGV[3], true), integer(ARGV[25], fa
 if not total or total > 1024 or not seq or seq >= total or not requestedEpoch or not assignments
         or assignments > 2147483647 or assignments - 1 > requestedEpoch
         or ((reassigned or receiptFailure) and (ARGV[7] ~= 'REASSIGN_ON_FAILURE' or not hexadecimal(ARGV[32], 32)))
+        or (receiptSkip and (ARGV[7] ~= 'BEST_EFFORT' or not hexadecimal(ARGV[32], 32) or #KEYS ~= 10 + total))
         or not maxRetries or maxRetries > 2147483647 or not baseDelay or not maxDelay
         or not maxWait or not batch or batch > 1024 or not maxPayload or maxPayload > 16777216
         or not rootAttempt or rootAttempt > 2147483647 or not oldCount or oldCount > 2147483647 or not oldDeadline
@@ -166,7 +169,7 @@ if currentTarget ~= ARGV[23] or currentStartup ~= ARGV[24] or currentEpochText ~
 end
 local state = field(shard, 'state', 32)
 -- 已接收分片或能力等待已退出原回执阶段，旧耗尽请求不能借陈旧索引改变后继责任。
-if receiptFailure and state ~= 'AWAITING_RECEIPT' then
+if (receiptFailure or receiptSkip) and state ~= 'AWAITING_RECEIPT' then
     return {failure or 'STALE_OBSERVATION'}
 end
 local shardPairs = {{'fanoutId', 1}, {'seq', 2}, {'rootRunId', 12}, {'snapshotId', 16},
@@ -380,7 +383,7 @@ elseif redis.call('HLEN', shard) ~= #fields or field(shard, 'attempt', 16) ~= '0
         or (count > 0 and deadline <= originalDeadline) then
     return {failure or 'STORAGE_MISMATCH'}
 end
-if reassigned or receiptFailure then
+if reassigned or receiptFailure or receiptSkip then
     local original = {'fanoutId', ARGV[1], 'seq', ARGV[2], 'assignmentEpoch', ARGV[3],
         'shardRunId', ARGV[32], 'schedulerQualifier', ARGV[9]}
     local messages = redis.call('XRANGE', inbox, ARGV[26], ARGV[26], 'COUNT', 1)
@@ -400,12 +403,21 @@ if failure then
     return {failure}
 end
 if deadline > now then
-    if receiptFailure then
+    if receiptFailure or receiptSkip then
         return {'STALE_OBSERVATION'}
     end
     return {'NOT_DUE', string.format('%.0f', deadline)}
 end
 local strict = policy == 'STRICT_SNAPSHOT'
+-- RETIRE_FANOUT_INBOX
+-- SKIP_FANOUT_SHARD
+if receiptSkip then
+    -- 耗尽必须仍属于当前消息、计数、截止及同一心跳观察，已接收或未到期的分片保留原责任。
+    if count ~= maxRetries or heartbeat ~= integer(ARGV[34], false) then
+        return {'STALE_OBSERVATION'}
+    end
+    return skipFanoutShard(integer(ARGV[35], false), integer(ARGV[36], false))
+end
 if receiptFailure then
     -- 普通失联只消费当前已经耗尽的原消息；心跳观察改变或重发仍可继续时保留原责任。
     if count ~= maxRetries or heartbeat ~= integer(ARGV[42], false) then
@@ -439,7 +451,6 @@ if receiptFailure then
             end
         end
     end
-    -- RETIRE_FANOUT_INBOX
     local refusal = retireFanoutInbox(inbox, ARGV[26])
     if refusal then
         return {refusal}

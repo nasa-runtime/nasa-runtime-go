@@ -489,6 +489,19 @@ for seq = 0, total - 1 do
                 return {failure or 'STORAGE_MISMATCH'}
             end
             executed = true
+        elseif state == 'SKIPPED' and field(key, 'resultSummary', 15) == 'RECEIPT_TIMEOUT' then
+            local finished = number(key, 'finishedAt')
+            -- 已耗尽的原收件可以先于后续批次完成，保留首投消息历史且只以完整跳过状态计入根。
+            if p.Root.failurePolicy ~= 'BEST_EFFORT' or receiptCount ~= receiptLimit
+                    or finished < currentReceiptDeadline or finished > now
+                    or field(key, 'attempt', 1) ~= '0' or wakeups ~= 0 or fences[seq] or score or readyScore or leaseScore
+                    or field(key, 'resultCode', 7) ~= 'SKIPPED'
+                    or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
+                    or redis.call('HLEN', key) ~= 33 then
+                return {failure or 'STORAGE_MISMATCH'}
+            end
+            terminalCounters.skippedCount = terminalCounters.skippedCount + 1
+            executed = true
         elseif state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'CANCELLED' then
             local receivedAt, visibleAt = number(key, 'receivedAt'), number(key, 'startVisibleAt')
             local startedAt, finishedAt = number(key, 'startedAt'), number(key, 'finishedAt')

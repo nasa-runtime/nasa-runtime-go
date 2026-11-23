@@ -497,6 +497,18 @@ for position = 0, total - 1 do
         if reassignedClass then
             actualCounters[reassignedClass] = actualCounters[reassignedClass] + 1
         end
+    elseif state == 'SKIPPED' and field(key, 'resultSummary', 15) == 'RECEIPT_TIMEOUT' then
+        local finished = integer(field(key, 'finishedAt', 16), false)
+        -- 回执耗尽可在首次接收前终止，只有同一原消息、完整耗尽时刻及退权后的结果才能供兄弟完成对账。
+        if policy ~= 'BEST_EFFORT' or not publishedRow or receiptCount ~= receiptRetries
+                or not finished or finished < currentReceiptDeadline or finished > now
+                or rowAttempt ~= 0 or wakeups ~= 0 or fence or receiptScore or readyScore or leaseScore
+                or field(key, 'resultCode', 7) ~= 'SKIPPED'
+                or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
+                or redis.call('HLEN', key) ~= 33 then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+        actualCounters[4] = actualCounters[4] + 1
     elseif state == 'AWAITING_RECEIPT' then
         if rowAttempt ~= 0 or fence or readyScore or leaseScore
                 or redis.call('HLEN', key) ~= 26 + (publishedRow and 2 or 0)

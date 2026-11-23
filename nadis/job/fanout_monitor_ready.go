@@ -1,6 +1,9 @@
 package job
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type FanoutReadySweepResult struct {
 	Observed           int
@@ -152,7 +155,7 @@ func (s *fanoutMonitorState) resolveExhaustedCapacity(ctx context.Context, layou
 	}
 	// 只有稳定节点从完整兼容集缺席才能启用失联出口。同节点换启动时保留原责任，避免撤销已恢复目标的分配。
 	if !online {
-		if !currentFound && root.description.FailurePolicy == FanoutReassignOnFailure {
+		if !currentFound {
 			return s.resolveLostCapacityTarget(ctx, layout, root, shard, ready, snapshot, result)
 		}
 		result.CapacityPending++
@@ -173,28 +176,70 @@ func (s *fanoutMonitorState) resolveExhaustedCapacity(ctx context.Context, layou
 	return err
 }
 
-// resolveLostCapacityTarget 业务作用：当原稳定节点确实失去 Fanout 能力时，按故障策略改派或退出旧收件进入能力等待。
+// resolveLostCapacityTarget 业务作用：当原稳定节点确实失去 Fanout 能力时，按冻结策略跳过、改派或进入能力等待。
 // 参数说明：
 // - ctx：本轮实际剩余期限。
 // - layout：监视使用的原布局，用于重读已建立的代次。
-// - root：当前开放的故障改派根。
+// - root：当前开放根及冻结的失败策略。
 // - shard：原不可用归因对应的当前分片。
 // - ready：实际容量耗尽的原 Ready 观察。
 // - snapshot：当前 Worker 完整兼容快照，原稳定节点已缺席。
 // - result：本轮已确认的动作累计。
-// 返回：确定改派、能力等待、旧观察被拒绝或原错误。替代资格及原节点缺席在提交前复验。
+// 返回：确定跳过、改派、能力等待、陈旧或原错误。原节点缺席及所需候选资格在提交前复验。
 func (s *fanoutMonitorState) resolveLostCapacityTarget(ctx context.Context, layout *Layout, root *FanoutRootRecord, shard *FanoutShardRecord, ready *FanoutReadyPromotionRequest, snapshot *ClusterSnapshot, result *FanoutReadySweepResult) error {
 	p := s.profile
-	request, err := p.NewFanoutCapacityTargetLostRequest(root, ready, snapshot)
-	if err != nil {
-		return err
-	}
 	// 只有已观察到的失联才归入故障证据。当前启动或心跳变更时，登记层拒绝影响新权威。
 	if _, err := p.RecordFanoutEvidence(ctx, root, shard); err != nil {
 		return err
 	}
+	if root.description.FailurePolicy == FanoutBestEffort {
+		return s.skipLostCapacityTarget(ctx, root, ready, snapshot.state.description.SelectedAt, result)
+	}
+	request, err := p.NewFanoutCapacityTargetLostRequest(root, ready, snapshot)
+	if err != nil {
+		return err
+	}
 	moved, stale, err := s.publishSweepAssignment(ctx, layout, root, request)
 	result.recordAssignment(moved, stale)
+	return err
+}
+
+// skipLostCapacityTarget 业务作用：复查原稳定节点缺席后，按尽力策略终止当前已耗尽容量的物理分片。
+// 参数说明：
+// - ctx：原观察、登记复查和桶内跳过的实际总期限。
+// - root：提供同一 Worker 合同及尽力失败策略的开放根。
+// - ready：容量耗尽时原分配、消息和可见点的私有观察。
+// - observedAt：首个兼容快照的登记时刻。
+// - result：本轮已确认的动作累计。
+// 返回：一次跳过、确定陈旧或原错误。恢复兼容的原节点保留旧分配。
+func (s *fanoutMonitorState) skipLostCapacityTarget(ctx context.Context, root *FanoutRootRecord, ready *FanoutReadyPromotionRequest, observedAt int64, result *FanoutReadySweepResult) error {
+	started := time.Now()
+	fresh, err := s.compatibleSweepSnapshot(ctx, root)
+	if err != nil {
+		return err
+	}
+	// 原节点在最终登记复查中出现时保留原责任，即使它已换成新的启动。
+	for _, member := range fresh.state.description.Members {
+		if member.NodeIdentity == ready.state.description.TargetNodeIdentity {
+			result.Stale++
+			return nil
+		}
+	}
+	selectedAt := fresh.state.description.SelectedAt
+	if selectedAt < observedAt {
+		return ErrFanoutSnapshotClock
+	}
+	deadline, _ := ctx.Deadline()
+	budget := deadline.Sub(started).Milliseconds()
+	// 登记结果只在原总期限内有效。原桶在撤销消息前还要核对两个槽的时钟和当前 Ready。
+	_, err = s.profile.skipFanoutReady(ctx, ready, selectedAt, budget)
+	if err == ErrFanoutSkipStale {
+		result.Stale++
+		return nil
+	}
+	if err == nil {
+		result.Skipped++
+	}
 	return err
 }
 

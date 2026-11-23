@@ -1437,7 +1437,7 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 `profile.NewFanoutMonitor(catalog)` 使用同一运行实例的 Worker 声明冻结回执看门责任。`monitor.SweepReceipts(ctx, bucket)` 在一次有界调用内扫描原桶的到期回执，并逐片复验当前消息和截止。严格快照继续退避，尽力策略在耗尽后跳过，故障改派策略选择其它兼容目标后投递当前新代次，或让原片进入能力等待。
 
-`monitor.SweepReady(ctx, bucket)` 扫描同一桶的 Ready 可见时刻，重新唤醒当前代次。普通唤醒耗尽后按根策略跳过、换目标或进入能力等待。容量耗尽且原启动仍在线时使用独立容量配额换目标，无替代或配额受限时重开等待并计入 `CapacityReopened`。原稳定节点离开兼容集时，`REASSIGN_ON_FAILURE` 使用失联出口改派或转入能力等待，并在提交前复验原节点仍缺席。其余待处置容量观察计入 `CapacityPending`。两个入口共享串行准入和未知写入保护。
+`monitor.SweepReady(ctx, bucket)` 扫描同一桶的 Ready 可见时刻，重新唤醒当前代次。普通唤醒耗尽后按根策略跳过、换目标或进入能力等待。容量耗尽且原启动仍在线时使用独立容量配额换目标，无替代或配额受限时重开等待并计入 `CapacityReopened`。原稳定节点离开兼容集时，`REASSIGN_ON_FAILURE` 使用失联出口改派或转入能力等待，`BEST_EFFORT` 以 `CAPACITY_TARGET_LOST` 跳过分片并参与原根聚合。两种裁决均在提交前复验原节点仍缺席。同一稳定节点已有不同启动时保留分配，并计入 `CapacityPending`。两个入口共享串行准入和未知写入保护。
 
 来自同一监视器的各轮串行。结果交付已经确认的观察、重发、跳过、改派和能力等待计数。发生未知持久写入时，本监视实例关闭新准入。宿主从持久状态核对原动作后可创建新的实例。新分配已经建立而投递失败时，该分配仍保留待收件责任。
 

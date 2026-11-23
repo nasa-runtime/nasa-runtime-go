@@ -2,13 +2,14 @@
 -- KEYS[1..3]：原shard、ready、notify；后续为root、receipts、leases、watch、completion、gc和inbox。
 -- ARGV[1..8]：原唤醒参数；后续为当前根和分片合同、原消息定位、观察计数、时刻与保留门禁。
 -- ARGV[40] 可选 REOPEN、FAILURE、CAPACITY 或 CAPACITY_TARGET_LOST，改派追加候选、配额与登记窗口。
--- SKIP 按 BEST_EFFORT 结束普通启动超时，附带同桶物理分片及完成流配置。
+-- SKIP 与 SKIP_CAPACITY_TARGET_LOST 按 BEST_EFFORT 结束普通启动超时或容量失联；失联还携带登记时刻与时钟预算。
 -- 返回：原正常唤醒、等待或耗尽结果，或已知拒绝。陈旧索引清理属于持久写，不能重放未知结果。
 local reopenCapacity = #ARGV == 40 and ARGV[40] == 'REOPEN'
 local targetLost = #ARGV == 49 and ARGV[40] == 'CAPACITY_TARGET_LOST'
 local readyFailure = #ARGV == 49 and ARGV[40] == 'FAILURE'
 local reassignReady = readyFailure or targetLost or (#ARGV == 49 and ARGV[40] == 'CAPACITY')
-local readySkip = #ARGV == 42 and ARGV[40] == 'SKIP'
+local capacitySkip = #ARGV == 45 and ARGV[40] == 'SKIP_CAPACITY_TARGET_LOST'
+local readySkip = capacitySkip or (#ARGV == 42 and ARGV[40] == 'SKIP')
 if not readySkip and (#KEYS ~= 10 or (#ARGV ~= 39 and not reopenCapacity and not reassignReady)) then
     return {'LIMIT'}
 end
@@ -537,11 +538,20 @@ local strict = policy == 'STRICT_SNAPSHOT'
 -- RETIRE_FANOUT_INBOX
 -- SKIP_FANOUT_SHARD
 if readySkip then
-    -- 普通启动超时只允许在当前 Ready 已耗尽且无容量证据时结束物理分片。
-    if count < maxWakeups or capacity then
+    -- 按当前耗尽类型裁决，禁止把普通超时当成失联容量，或用旧故障观察撤销仍在线的容量等待。
+    if count < maxWakeups or (capacitySkip and not capacity) or (not capacitySkip and capacity) then
         return {'STALE_OBSERVATION'}
     end
-    return skipFanoutShard(integer(ARGV[41], false), integer(ARGV[42], false), 'START_TIMEOUT', #messages == 1)
+    if capacitySkip then
+        local selectedAt, drift, budget = integer(ARGV[43], false), integer(ARGV[44], true), integer(ARGV[45], false)
+        -- 仅接纳当前跨槽复查窗口内的缺席观察，避免过期的兼容集合撤销后来恢复的目标。
+        if not selectedAt or not drift or not budget or budget > 30000
+                or now - selectedAt < -drift or now - selectedAt > budget + drift then
+            return {'CLOCK_MISMATCH'}
+        end
+    end
+    local reason = capacitySkip and 'CAPACITY_TARGET_LOST' or 'START_TIMEOUT'
+    return skipFanoutShard(integer(ARGV[41], false), integer(ARGV[42], false), reason, #messages == 1)
 end
 if reassignReady then
     -- 尽力策略只允许容量迁移。普通启动失败和容量失联由根策略终止分片，容量证据不能消耗故障配额。

@@ -372,8 +372,11 @@ for seq = 0, total - 1 do
     local capacityAt = capacityText and number(key, 'capacityDeferredAt') or nil
     local capacityFields = capacityText and 1 or 0
     local wakeups = number(key, 'readyWakeupCount')
-    -- 容量起点只属于未持权Received；已执行历史可保留有界唤醒计数，但不能据此伪造首次接收或执行权。
-    if wakeups > 2147483647 or (capacityText and (state ~= 'RECEIVED' or capacityAt <= 0 or capacityAt > now)) then
+    local skipReason = state == 'SKIPPED' and field(key, 'resultSummary', 20) or nil
+    local capacitySkipped = skipReason == 'CAPACITY_TARGET_LOST'
+    -- 容量起点只属于未持权的 Ready 或因真实失联已终止的分片，保留它是为了复验跳过来源。
+    if wakeups > 2147483647 or (capacitySkipped and (not capacityAt or wakeups == 0))
+            or (capacityText and ((state ~= 'RECEIVED' and not capacitySkipped) or capacityAt <= 0 or capacityAt > now)) then
         return {failure or 'STORAGE_MISMATCH'}
     end
     local executed = false
@@ -490,7 +493,7 @@ for seq = 0, total - 1 do
                 return {failure or 'STORAGE_MISMATCH'}
             end
             executed = true
-        elseif state == 'SKIPPED' and field(key, 'resultSummary', 15) == 'RECEIPT_TIMEOUT' then
+        elseif skipReason == 'RECEIPT_TIMEOUT' then
             local finished = number(key, 'finishedAt')
             -- 已耗尽的原收件可以先于后续批次完成，保留首投消息历史且只以完整跳过状态计入根。
             if p.Root.failurePolicy ~= 'BEST_EFFORT' or receiptCount ~= receiptLimit
@@ -503,24 +506,26 @@ for seq = 0, total - 1 do
             end
             terminalCounters.skippedCount = terminalCounters.skippedCount + 1
             executed = true
-        elseif state == 'SKIPPED' and field(key, 'resultSummary', 15) == 'START_TIMEOUT' then
+        elseif skipReason == 'START_TIMEOUT' or capacitySkipped then
             local finished = number(key, 'finishedAt')
             local received, visible = number(key, 'receivedAt'), number(key, 'startVisibleAt')
             local attempt = number(key, 'attempt')
             local receiver = values[11] .. ':' .. values[12]
             local expiry = field(key, 'errorType', 13)
-            local fields = 36
+            local fields = 36 + capacityFields
             local historyValid = not fences[seq] and not expiry and received <= maximum - startDelay
-                and (wakeups == 0 and visible == received + startDelay or wakeups > 0 and visible > received + startDelay)
+                and (capacitySkipped or (wakeups == 0 and visible == received + startDelay
+                    or wakeups > 0 and visible > received + startDelay))
             if attempt > 0 then
                 local started, token = number(key, 'startedAt'), number(key, 'attemptToken')
-                fields = 38 + (expiry and 1 or 0)
+                fields = 38 + (expiry and 1 or 0) + capacityFields
                 historyValid = token > 0 and fences[seq] == token and started >= received and started < visible
-                    and (not expiry or expiry == 'LEASE_EXPIRED')
+                    and (not expiry or expiry == 'LEASE_EXPIRED') and (not capacityAt or capacityAt >= started)
             end
             -- 已跳过的旧 Ready 仍依赖同一消息和真实接收历史，不能借后批采用掩盖保留的执行权。
             if p.Root.failurePolicy ~= 'BEST_EFFORT' or received < tonumber(published[3]) or received <= 0
                     or visible < received or finished < visible or finished > now or not historyValid or attempt > 2147483647
+                    or (capacityAt and (capacityAt < received or visible <= capacityAt))
                     or field(key, 'receivedByExecutorId', #receiver) ~= receiver
                     or field(key, 'resultCode', 7) ~= 'SKIPPED'
                     or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''

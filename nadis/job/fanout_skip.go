@@ -73,6 +73,17 @@ func (p *RuntimeProfile) SkipFanoutReceipt(ctx context.Context, request *FanoutR
 // - request：对应普通唤醒耗尽的同来源 Ready 观察，须保留原尝试、消息、计数和可见时刻。
 // 返回：分片一次性计入后的根进展；存在容量证据、已取得新执行权或观察过期时拒绝。无法确认的提交保持未决。
 func (p *RuntimeProfile) SkipFanoutReady(ctx context.Context, request *FanoutReadyPromotionRequest) (FanoutSkipResult, error) {
+	return p.skipFanoutReady(ctx, request, 0, 0)
+}
+
+// skipFanoutReady 业务作用：使用同一原桶聚合处理普通启动超时或已复核的容量失联。
+// 参数说明：
+// - ctx：覆盖来源复验及写入的实际总预算。
+// - request：同一来源的原 Ready 耗尽观察。
+// - selectedAt：容量失联最后一次兼容集合的登记时刻，普通超时为零。
+// - budget：自最终登记复查开始允许消耗的毫秒数，普通超时为零。
+// 返回：缺席证据仍可用且原 Ready 尚未取得执行权时跳过；原观察变化或写入未知时保留确定错误。
+func (p *RuntimeProfile) skipFanoutReady(ctx context.Context, request *FanoutReadyPromotionRequest, selectedAt, budget int64) (FanoutSkipResult, error) {
 	if p == nil || p.state == nil {
 		return FanoutSkipResult{}, ErrRuntimeProfile
 	}
@@ -89,7 +100,17 @@ func (p *RuntimeProfile) SkipFanoutReady(ctx context.Context, request *FanoutRea
 		return FanoutSkipResult{}, ErrFanoutSkipInput
 	}
 	cfg := s.description.Config
-	args = append(args, "SKIP", strconv.FormatInt(cfg.FanoutRetentionMillis, 10), strconv.FormatInt(cfg.CompletionMaxLen, 10))
+	operation := "SKIP"
+	if selectedAt > 0 {
+		if budget <= 0 || budget > 30000 {
+			return FanoutSkipResult{}, ErrLayoutContext
+		}
+		operation = "SKIP_CAPACITY_TARGET_LOST"
+	}
+	args = append(args, operation, strconv.FormatInt(cfg.FanoutRetentionMillis, 10), strconv.FormatInt(cfg.CompletionMaxLen, 10))
+	if selectedAt > 0 {
+		args = append(args, strconv.FormatInt(selectedAt, 10), strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10), strconv.FormatInt(budget, 10))
+	}
 	keys, args, err = s.fanoutSkipPacket(keys, args, d.FanoutID, d.ShardTotal)
 	if err != nil {
 		return FanoutSkipResult{}, err

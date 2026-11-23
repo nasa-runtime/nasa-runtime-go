@@ -57,9 +57,10 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
         return false
     end
     local skipped = observedState == 'SKIPPED'
-    local skipReason = skipped and field(key, 'resultSummary', 15) or nil
+    local skipReason = skipped and field(key, 'resultSummary', 20) or nil
     local receiptSkipped = skipReason == 'RECEIPT_TIMEOUT'
-    local startupSkipped = skipReason == 'START_TIMEOUT'
+    local capacitySkipped = skipReason == 'CAPACITY_TARGET_LOST'
+    local startupSkipped = skipReason == 'START_TIMEOUT' or capacitySkipped
     if skipped then
         if policy ~= 'BEST_EFFORT' or (not receiptSkipped and (not startupSkipped or not receiveDelay)) then
             return false
@@ -73,7 +74,9 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
     local terminalState = not skipped and reassignedTerminalCounters[observedState] and observedState or nil
     local capacityText = field(key, 'capacityDeferredAt', 16)
     local capacityAt = reassignmentInteger(capacityText)
-    if capacityText and (not capacityAt or capacityAt == 0 or capacityAt > now or observedState ~= 'RECEIVED') then
+    if (capacitySkipped and (not capacityAt or wakeups == 0))
+            or (capacityText and (not capacityAt or capacityAt == 0 or capacityAt > now
+                or (observedState ~= 'RECEIVED' and not capacitySkipped))) then
         return false
     end
     local retryToken
@@ -133,7 +136,7 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
         local initialVisible = receivedAt + receiveDelay
         if capacityAt then
             -- 容量起点由原接收承担，改写后的可见点仍须在该段等待之后，不能借独立字段伪造排队历史。
-            if capacityAt < receivedAt or visible < capacityAt then
+            if capacityAt < receivedAt or visible < capacityAt or (capacitySkipped and visible == capacityAt) then
                 return false
             end
         elseif not leaseDuration and not terminalState and not awaitingLease then
@@ -176,7 +179,8 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
         local previousBefore = receiptSkipped and deadline - receiptTimeout * (retries + 1) or receivedAt
         if retryToken then
             -- 本代次执行后退回 Ready，当前接收之后的开始时刻和同一 fence 须保留。
-            if attempt == 0 or not startedAt or startedAt < receivedAt or startedAt >= visible then
+            if attempt == 0 or not startedAt or startedAt < receivedAt or startedAt >= visible
+                    or (capacityAt and capacityAt < startedAt) then
                 return false
             end
         elseif (attempt == 0 and (history or fence))

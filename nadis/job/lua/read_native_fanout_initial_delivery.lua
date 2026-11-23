@@ -113,6 +113,20 @@ local function replacedInitialMessage(inbox, current)
     return nil
 end
 
+-- claimedReplacementHistory 业务作用：确认同一稳定节点第一次换代的当前消息已经由真实领取卸载。
+-- 参数说明：
+-- - inbox：原节点与新代次共用的 Stream。
+-- - current：当前正代次保存的消息 ID。
+-- 返回：恰好一次原首投和一次当前发送都已退出且当前是最后生成、删除记录时为真。
+local function claimedReplacementHistory(inbox, current)
+    if redis.call('XLEN', inbox) ~= 0 then
+        return false
+    end
+    local generated, deleted, added = initialInboxHistory(inbox)
+    -- 当前 XDEL 会覆盖较早的删除坐标。只在两条实际加入和同一当前删除记录都可核实时采用这段历史。
+    return generated == current and deleted == current and tonumber(added) == 2
+end
+
 local kind = redis.call('TYPE', root).ok
 if kind == 'none' then
     return {'STALE'}
@@ -409,8 +423,8 @@ for seq = 0, total - 1 do
             or field(shard, 'executionKey', #execution) ~= execution or oversized then
         return {'RECORD'}
     end
-    local sameNodeReplacement = seq < cursor and epoch > 0 and count == 1
-        and (shardState == 'AWAITING_RECEIPT' or shardState == 'RECEIVED')
+    local sameNodeReplacement = seq < cursor and epoch > 0 and count == 1 and ARGV[22] == 'REASSIGN_ON_FAILURE'
+        and (shardState == 'AWAITING_RECEIPT' or shardState == 'RECEIVED' or shardState == 'RUNNING')
         and target == initialTarget and string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$') and integer(heartbeat) > 0
         and (startup ~= initialStartup or integer(heartbeat) > integer(initialHeartbeat))
     -- 当前目标更替只用于核对旧首投，待发原序号必须严格保持冻结目标和原分配代次。
@@ -438,10 +452,14 @@ for seq = 0, total - 1 do
         local retired = withdrawn or sameNodeReplacement
         local replacement = sameNodeReplacement and message and message ~= ''
         local receivedCurrent = sameNodeReplacement and shardState == 'RECEIVED'
+        local runningCurrent = sameNodeReplacement and shardState == 'RUNNING'
         local hasPublication = not retired or replacement
         local observedMessage = message
+        local historyClaimed = replacement and runningCurrent and epoch == 1 and claimedReplacementHistory(inbox, message)
         if replacement then
-            observedMessage = replacedInitialMessage(inbox, message)
+            if not historyClaimed then
+                observedMessage = replacedInitialMessage(inbox, message)
+            end
         elseif retired then
             -- 原生撤目标及同节点新代次都会清除旧消息定位，原 inbox 的唯一生成与删除事实仍能证明原首投已经发生。
             observedMessage = retiredInitialMessage(inbox)
@@ -452,7 +470,7 @@ for seq = 0, total - 1 do
                 and shardState ~= 'AWAITING_CAPABILITY' and shardState ~= 'SUCCEEDED' and shardState ~= 'FAILED'
                 and shardState ~= 'SKIPPED' and shardState ~= 'DEAD' and shardState ~= 'CANCELLED')
                 or count ~= 1 or not messageAt or messageAt < committed or messageAt > now
-                or (receivedCurrent and not replacement)
+                or ((receivedCurrent or runningCurrent) and not replacement)
                 or (hasPublication and (not publishedAt or publishedAt > now or not deadline or deadline <= committed or deadline < publishedAt))
                 or (not hasPublication and (message ~= '' or deadlineText ~= ''))
                 or (shardState == 'AWAITING_RECEIPT' and hasPublication and tonumber(receiptScore) ~= deadline)
@@ -460,7 +478,7 @@ for seq = 0, total - 1 do
             return {'RECORD'}
         end
         local receiver = target .. ':' .. startup
-        if retired then
+        if retired and not runningCurrent then
             local previousStart = retiredInitialAssignment(shard, coordinate, member, attempt, messageAt, receivedCurrent)
             if not previousStart or (receivedCurrent and not receivedReplacement(shard, member, receiver, publishedAt, previousStart)) then
                 return {'RECORD'}
@@ -470,11 +488,13 @@ for seq = 0, total - 1 do
             local retries = integer(field(shard, 'receiptRetryCount', 16))
             local wakeups = integer(field(shard, 'readyWakeupCount', 16))
             if not retries or retries > integer(ARGV[21]) or (not replacement and retries ~= 0)
-                    or not wakeups or wakeups > 2147483647 or (not receivedCurrent and wakeups ~= 0) or oversized then
+                    or not wakeups or wakeups > 2147483647 or (not receivedCurrent and not runningCurrent and wakeups ~= 0)
+                    or oversized then
                 return {'RECORD'}
             end
         end
-        local started = not retired and attempt > 0 and claimedPrefix(shard, coordinate, receiver, attempt, messageAt)
+        local started = (not retired or runningCurrent) and attempt > 0
+            and claimedPrefix(shard, coordinate, receiver, attempt, publishedAt)
         local terminal = outcomes[shardState]
         if expired then
             if not expiredInitialTarget(shard, member, started) then
@@ -510,7 +530,8 @@ for seq = 0, total - 1 do
             else
                 -- 卸载的旧正文由实际领取和当前状态共同作证，不能借历史重新开放该分片的执行权。
                 local executed = started and (shardState == 'RUNNING' or shardState == 'RECEIVED' or terminal or expired)
-                if replacement or not executed or #messages ~= 0 or retiredInitialMessage(inbox) ~= message then
+                if not executed or #messages ~= 0 or (replacement and not historyClaimed)
+                        or (not replacement and retiredInitialMessage(inbox) ~= message) then
                     return {'RECORD'}
                 end
             end

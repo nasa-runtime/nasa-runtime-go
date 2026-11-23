@@ -74,7 +74,7 @@ func (p *RuntimeProfile) ReadFanoutInitialDeliveryWindow(ctx context.Context, ro
 			window, err = nil, ErrFanoutInitialDeliveryRead
 		}
 	}()
-	bucket, err := s.readFanoutInitialDeliveryWindow(ctx, *root.description)
+	bucket, err := s.readFanoutInitialDeliveryWindow(ctx, *root.description, false)
 	completed = true
 	if err != nil || bucket == nil {
 		return nil, err
@@ -86,8 +86,9 @@ func (p *RuntimeProfile) ReadFanoutInitialDeliveryWindow(ctx context.Context, ro
 // 参数说明：
 // - ctx：两个槽共享的剩余期限。
 // - root：已核对私有来源的开放根和已观察游标。
+// - forDelivery：后续是否用原完整证明重新复验普通槽。
 // 返回：两个槽均确认的只读范围，或保留原失败。已投递完毕交付空结果。
-func (s *runtimeProfileState) readFanoutInitialDeliveryWindow(ctx context.Context, root FanoutRootRecordDescription) (*initialDeliveryBucket, error) {
+func (s *runtimeProfileState) readFanoutInitialDeliveryWindow(ctx context.Context, root FanoutRootRecordDescription, forDelivery bool) (*initialDeliveryBucket, error) {
 	k := &Keyspace{state: s.layout.keyspace}
 	keys, args, err := s.fanoutInitialDeliveryWindowPacket(k, root)
 	if err != nil {
@@ -111,7 +112,7 @@ func (s *runtimeProfileState) readFanoutInitialDeliveryWindow(ctx context.Contex
 	if err != nil || bucket == nil {
 		return nil, err
 	}
-	if err := s.readInitialDeliveryWait(ctx, k, root, bucket, started); err != nil {
+	if err := s.readInitialDeliveryWait(ctx, k, root, bucket, started, forDelivery); err != nil {
 		return nil, err
 	}
 	return bucket, nil

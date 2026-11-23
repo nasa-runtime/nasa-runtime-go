@@ -24,6 +24,7 @@ type initialDeliveryBucket struct {
 	snapshotWire string
 	waitIntent   string
 	rootFence    int64
+	preparation  [6]string
 }
 
 // parseInitialDeliveryBucket 业务作用：复验原桶读出的唯一快照、提交佐证、已发前缀和下一段物理定位。
@@ -231,8 +232,9 @@ func parseInitialDeliveryTargets(k *Keyspace, root FanoutRootRecordDescription, 
 // - root：原普通根、业务身份和已发范围。
 // - bucket：前一槽获得的提交事实和原桶时刻。
 // - started：第一次观察发起时的本地单调时刻，用于限制跨槽跨度。
+// - forDelivery：实际投递随后复验原普通根证明，缺少原证明的首批须额外取得原准备字段。
 // 返回：最新只读等待时刻或明确拒绝，原期限一直固定。
-func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Keyspace, root FanoutRootRecordDescription, bucket *initialDeliveryBucket, started time.Time) error {
+func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Keyspace, root FanoutRootRecordDescription, bucket *initialDeliveryBucket, started time.Time, forDelivery bool) error {
 	run, runErr := k.Run(root.RootScheduleShard, root.RootRunID)
 	shard, shardErr := k.Shard(root.RootScheduleShard)
 	definition, definitionErr := k.Job(root.RootScheduleShard, root.RootJobName)
@@ -245,11 +247,18 @@ func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Ke
 	d := &bucket.description
 	cfg := s.description.Config
 	keys := []string{run, shard.Waiting, shard.Running, definition.Definition, shard.Fences, shard.Leases}
+	witness := "observe"
+	if forDelivery {
+		witness = "proof"
+		if root.DeliveryCursor == 0 {
+			witness = "prepare"
+		}
+	}
 	args := []any{
 		root.RootRunID, root.RootJobName, root.SchedulerQualifier, strconv.FormatInt(int64(root.RootAttempt), 10),
 		root.FanoutID, d.SnapshotID, strconv.FormatInt(int64(root.ShardTotal), 10), bucket.prepare, bucket.commitDigest,
 		strconv.FormatInt(d.CommittedAt, 10), d.CommitEventID, strconv.FormatInt(cfg.FanoutMaxWaitMillis, 10),
-		strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10), strconv.FormatInt(d.BucketObservedAt, 10),
+		strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10), strconv.FormatInt(d.BucketObservedAt, 10), witness,
 	}
 	raw, err := s.layout.source.client.Eval(ctx, readFanoutInitialDeliveryWaitScript, keys, args...).Result()
 	if ctx.Err() != nil {
@@ -265,7 +274,11 @@ func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Ke
 	if len(fields) == 1 {
 		return initialDeliveryReadRejection(fields[0])
 	}
-	if len(fields) != 5 || fields[0] != "OK" {
+	want := 5
+	if witness == "prepare" {
+		want += len(bucket.preparation)
+	}
+	if len(fields) != want || fields[0] != "OK" {
 		return ErrFanoutInitialDeliveryRecord
 	}
 	now, nowErr := fanoutDueNumber(fields[1])
@@ -278,6 +291,13 @@ func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Ke
 		now-d.BucketObservedAt < -cfg.ClockDriftAllowanceMillis ||
 		now-d.BucketObservedAt > deadline.Sub(started).Milliseconds()+cfg.ClockDriftAllowanceMillis {
 		return ErrFanoutInitialDeliveryRecord
+	}
+	for i, value := range fields[5:] {
+		text, ok := value.(string)
+		if !ok || (text == "" && i != 5) {
+			return ErrFanoutInitialDeliveryRecord
+		}
+		bucket.preparation[i] = text
 	}
 	d.OrdinaryObservedAt, d.WaitDeadlineAt = now, wait
 	bucket.waitIntent, bucket.rootFence = intent, token

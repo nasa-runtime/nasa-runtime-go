@@ -6,10 +6,10 @@ import (
 	"time"
 )
 
-// ResumeFanoutInitialDelivery 业务作用：已有完整已发前缀时，沿原普通根与持久计划将下一批首投接续到原收件。
+// ResumeFanoutInitialDelivery 业务作用：沿原普通根与持久计划恢复首投，将首批或下一批接续到原收件。
 // 参数说明：
 // - ctx：跨槽复验、原计划复算和一次同桶写入共用的总期限，剩余最多30秒。
-// - root：同一布局的原开放根及已发布前缀观察。
+// - root：同一布局已完整提交且仍有待发分片的原根观察。
 // 返回：下一批已发布、严格采用或确定拒绝。发送后未知保持未决，后续批次重新读取当前根。
 func (p *RuntimeProfile) ResumeFanoutInitialDelivery(ctx context.Context, root *FanoutRootRecord) (result *FanoutDeliveryResultDescription, err error) {
 	if p == nil || p.state == nil {
@@ -17,7 +17,7 @@ func (p *RuntimeProfile) ResumeFanoutInitialDelivery(ctx context.Context, root *
 	}
 	s := p.state
 	if root == nil || root.keyspace != s.layout.keyspace || root.description == nil ||
-		root.description.State != FanoutRootCommitted || root.description.DeliveryCursor <= 0 ||
+		root.description.State != FanoutRootCommitted || root.description.DeliveryCursor < 0 ||
 		root.description.DeliveryCursor >= root.description.ShardTotal {
 		return nil, ErrFanoutInitialDeliveryInput
 	}
@@ -58,27 +58,33 @@ func (p *RuntimeProfile) ResumeFanoutInitialDelivery(ctx context.Context, root *
 // resumeFanoutInitialDelivery 业务作用：复算已发布分片计划，并将新取得的普通根证明交给同一个首投写入脚本。
 // 参数说明：
 // - ctx：已持有来源额度的原任务预算。
-// - root：已有完整发布前缀的原根及游标。
+// - root：已完整提交的原根及待发游标。
 // - sent：提交边界，供异常退出区分只读失败和可能已经写入。
 // 返回：已确认的当前原批次或固定错误；不会因一次不明回执重新发送。
 func (s *runtimeProfileState) resumeFanoutInitialDelivery(ctx context.Context, root FanoutRootRecordDescription, sent *bool) (*FanoutDeliveryResultDescription, error) {
-	bucket, err := s.readFanoutInitialDeliveryWindow(ctx, root)
+	bucket, err := s.readFanoutInitialDeliveryWindow(ctx, root, true)
 	if err != nil {
 		return nil, err
 	}
 	if bucket == nil {
 		return nil, ErrFanoutInitialDeliveryStale
 	}
-	proof, err := s.restoreInitialDeliveryProof(root, bucket)
-	if err != nil {
-		return nil, err
-	}
 	k := &Keyspace{state: s.layout.keyspace}
 	material, err := s.readInitialResumeMaterial(ctx, k, root, bucket)
 	if err != nil {
 		return nil, err
 	}
-	batch, plan, err := s.initialResumeBatch(k, bucket, material)
+	var proof fanoutDeliveryRootProof
+	var waitingRequest FanoutRootWaitingRequestDescription
+	if root.DeliveryCursor == 0 {
+		proof, waitingRequest, err = s.restoreFirstFanoutDeliveryProof(k, root, bucket, material.begin)
+	} else {
+		proof, err = s.restoreInitialDeliveryProof(root, bucket)
+	}
+	if err != nil {
+		return nil, err
+	}
+	batch, plan, err := s.initialResumeBatch(k, bucket, material, waitingRequest)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +142,7 @@ func (s *runtimeProfileState) resumeFanoutInitialDelivery(ctx context.Context, r
 		timeout:      root.ReceiptTimeoutMillis,
 		committed:    d.CommittedAt,
 		waitDeadline: d.WaitDeadlineAt,
-		priorWaiting: d.CommittedAt,
+		priorWaiting: d.OrdinaryObservedAt,
 		previousNow:  d.BucketObservedAt,
 		drift:        cfg.ClockDriftAllowanceMillis,
 		proofNow:     proofAt,
@@ -145,13 +151,14 @@ func (s *runtimeProfileState) resumeFanoutInitialDelivery(ctx context.Context, r
 	return result, err
 }
 
-// initialResumeBatch 业务作用：按持久原投递计划摘要生成与创立者相同的下一原批次。
+// initialResumeBatch 业务作用：生成与原发布者相同的待发批次，已有前缀继续使用原持久计划摘要。
 // 参数说明：
 // - k：原同桶分片、收件与通知坐标派生入口。
-// - bucket：当前游标和持久的原投递计划摘要。
+// - bucket：当前游标、原冻结快照及此前可能已保存的计划摘要。
 // - material：已经复算完整原摘要的物理分片材料。
+// - waiting：空前缀经摘要复核的原等待描述，已有前缀沿已保存的计划摘要。
 // 返回：同一格式的原批次与计划键，异常时无可提交请求。
-func (s *runtimeProfileState) initialResumeBatch(k *Keyspace, bucket *initialDeliveryBucket, material *initialResumeMaterial) (*FanoutDeliveryBatchRequest, FanoutDeliveryPlanDescription, error) {
+func (s *runtimeProfileState) initialResumeBatch(k *Keyspace, bucket *initialDeliveryBucket, material *initialResumeMaterial, waiting FanoutRootWaitingRequestDescription) (*FanoutDeliveryBatchRequest, FanoutDeliveryPlanDescription, error) {
 	var empty FanoutDeliveryPlanDescription
 	begin := material.begin
 	index, err := k.Fanout(begin.Bucket)
@@ -185,6 +192,14 @@ func (s *runtimeProfileState) initialResumeBatch(k *Keyspace, bucket *initialDel
 		Targets:        material.targets,
 		Keys:           keys,
 		IntentDigest:   bucket.planIntent,
+	}
+	if bucket.description.Cursor == 0 {
+		description.WaitingRequest = waiting
+		intent, err := s.fanoutDeliveryPlanIntent(description, bucket.snapshot)
+		if err != nil {
+			return nil, empty, err
+		}
+		description.IntentDigest = intent
 	}
 	plan := &FanoutDeliveryPlan{state: &fanoutDeliveryPlanState{description: description}}
 	batch, err := plan.Batch(int(bucket.description.Cursor / size))
@@ -253,7 +268,7 @@ func (s *runtimeProfileState) initialResumePacket(k *Keyspace, bucket *initialDe
 		OrdinaryProofAt:   strconv.FormatInt(proofAt, 10),
 		ProofBudgetMillis: budget,
 		MinimumBucketNow:  strconv.FormatInt(d.BucketObservedAt, 10),
-		PriorWaitingAt:    strconv.FormatInt(d.CommittedAt, 10),
+		PriorWaitingAt:    strconv.FormatInt(d.OrdinaryObservedAt, 10),
 		ReceiptTimeout:    strconv.FormatInt(begin.ReceiptTimeoutMillis, 10),
 		StartDelay:        strconv.FormatInt(cfg.MinScanIntervalMillis, 10),
 		LeaseMillis:       strconv.FormatInt(cfg.LeaseMillis, 10),

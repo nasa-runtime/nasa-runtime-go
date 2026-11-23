@@ -1447,7 +1447,7 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 `profile.ReadFanoutInitialDeliveryWindow(ctx, root)` 读取原提交、已投递前缀及下一批仍待首次投递的原目标。普通根须仍处于原等待期限内。观察可以用于检查中断位置，不发布收件或移动游标。
 
-`profile.ResumeFanoutInitialDelivery(ctx, root)` 在已有完整首投前缀时按同一原计划继续一批。发布前核对原分片正文、创建摘要和普通根当前等待证明，使用与原调用相同的批次摘要与持久账。并发已经完整发布的同一批次可只读采用。持久阶段未决时保留原批次责任。
+`profile.ResumeFanoutInitialDelivery(ctx, root)` 在原桶已完整提交且普通根仍处于原等待期限内时，沿原计划投递一批。首批恢复核对原准备与等待证据，已有完整前缀时复用持久计划和证明。发布前复验原分片正文和普通根当前等待，使用同一批次摘要与持久账。并发已经完整发布的同一批次可只读采用。持久阶段未决时保留原批次责任。
 
 `monitor.SweepGC(ctx, bucket)` 对账完成且原保留期到达后，每轮为每个到期根回收一个有界批次，末批清除根及其索引。各入口共享串行准入，持久写入未确认或发现不完整的撤权与清理时停止本实例的后续处理。
 

@@ -65,8 +65,8 @@ func (s *runtimeProfileState) restoreInitialDeliveryProof(root FanoutRootRecordD
 // 参数说明：
 // - ctx：恢复原计划与后继实际写入共用的剩余期限。
 // - k：原布局的私有 Keyspace。
-// - root：带已发前缀的原开放根投影。
-// - bucket：同一时刻已核对的原冻结快照和原证明。
+// - root：待投递且已完整提交的原根投影。
+// - bucket：同一时刻已核对的原冻结快照、提交及可能已有的前缀证明。
 // 返回：全部经过原摘要复算的材料或明确拒绝。只读期间原游标或证明变化即停止采用。
 func (s *runtimeProfileState) readInitialResumeMaterial(ctx context.Context, k *Keyspace, root FanoutRootRecordDescription, bucket *initialDeliveryBucket) (*initialResumeMaterial, error) {
 	key, err := k.FanoutRoot(root.FanoutID)

@@ -136,6 +136,25 @@ func (s *runtimeProfileState) fanoutRootPreparePlan(request *fanoutRootPrepareRe
 		d.WireCodecs,
 		concurrency,
 	}
+	guard = append(guard, s.fanoutRootPrepareDigest(v, guard, codec, string(request.snapshot.wireJSON)))
+	args := make([]any, 0, 18)
+	for _, value := range v.Arguments {
+		args = append(args, value)
+	}
+	for _, value := range guard {
+		args = append(args, value)
+	}
+	return append(v.Keys[:], indexes.Running, indexes.Fences), args, nil
+}
+
+// fanoutRootPrepareDigest 业务作用：将准备时冻结的普通根合同和目标快照绑定到同一跨槽意图。
+// 参数说明：
+// - v：原准备参数与目标合同描述。
+// - guard：十个有序的普通根身份与定义字段。
+// - codec：目标快照的原选定编码。
+// - snapshotWire：原快照的规范 JSON 字节。
+// 返回：完整准备摘要，供写入口或持久材料接续逐项比对。
+func (s *runtimeProfileState) fanoutRootPrepareDigest(v FanoutRootPrepareRequestDescription, guard []string, codec, snapshotWire string) string {
 	parts := append([]string{}, v.Arguments[:]...)
 	parts = append(parts, guard...)
 	parts = append(parts,
@@ -146,18 +165,10 @@ func (s *runtimeProfileState) fanoutRootPreparePlan(request *fanoutRootPrepareRe
 		strconv.FormatInt(v.TargetContractRevision, 10),
 		v.TargetSchemaID,
 		codec,
-		string(request.snapshot.wireJSON),
+		snapshotWire,
 	)
 	digest := framedJobDigest(parts...)
-	guard = append(guard, hex.EncodeToString(digest[:]))
-	args := make([]any, 0, 18)
-	for _, value := range v.Arguments {
-		args = append(args, value)
-	}
-	for _, value := range guard {
-		args = append(args, value)
-	}
-	return append(v.Keys[:], indexes.Running, indexes.Fences), args, nil
+	return hex.EncodeToString(digest[:])
 }
 
 // parseFanoutRootPrepareReply 业务作用：整体核对根准备类别、完整时刻及原创建截止，畸形回执不能形成已移交证明。

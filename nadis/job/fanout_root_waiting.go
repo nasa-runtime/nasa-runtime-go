@@ -178,28 +178,39 @@ func (s *runtimeProfileState) fanoutRootWaitingPlan(request *fanoutRootWaitingRe
 			c.begun.prepared.description.ExecutorID,
 		)
 	}
-	parts := []string{"fanout_root_waiting", v.CommitIntentDigest, v.PlanDigest, strconv.FormatInt(v.CommittedAt, 10), v.CompletionID, strconv.FormatInt(v.PreparedDeadlineAt, 10), strconv.FormatInt(v.WaitDeadlineAt, 10), rootDigest, s.layout.description.Fingerprint, s.description.Fingerprint}
-	parts = append(parts, v.Keys[:]...)
-	parts = append(parts, v.Arguments[:]...)
-	digest := framedJobDigest(parts...)
 	keys := append([]string{}, v.Keys[:]...)
 	keys = append(keys, preparedKeys[3], preparedKeys[5], preparedKeys[1])
 	args := make([]any, 0, 37)
-	for _, value := range v.Arguments {
+	for _, value := range s.fanoutRootWaitingArguments(v, rootDigest) {
 		args = append(args, value)
 	}
-	args = append(args,
-		hex.EncodeToString(digest[:]),
-		strconv.FormatInt(v.WaitDeadlineAt, 10),
-		strconv.FormatInt(v.CommittedAt, 10),
-		v.CompletionID,
-		v.CommitIntentDigest,
-		v.PlanDigest,
-		strconv.FormatInt(v.PreparedDeadlineAt, 10),
-	)
 	args = append(args, preparedArgs...)
 	args = append(args, strconv.FormatInt(c.config.ClockDriftAllowanceMillis, 10))
 	return proofKeys, proofArgs, keys, args, nil
+}
+
+// fanoutRootWaitingArguments 业务作用：冻结原普通根等待和提交关联参数，供初次转换及只读接续使用。
+// 参数说明：
+// - v：原等待请求与提交时刻锚定的截止。
+// - rootDigest：原普通根准备摘要。
+// 返回：共同十一参数及固定等待关联的七参数，过程不读取 Redis。
+func (s *runtimeProfileState) fanoutRootWaitingArguments(v FanoutRootWaitingRequestDescription, rootDigest string) [18]string {
+	parts := []string{"fanout_root_waiting", v.CommitIntentDigest, v.PlanDigest, strconv.FormatInt(v.CommittedAt, 10), v.CompletionID,
+		strconv.FormatInt(v.PreparedDeadlineAt, 10), strconv.FormatInt(v.WaitDeadlineAt, 10), rootDigest,
+		s.layout.description.Fingerprint, s.description.Fingerprint}
+	parts = append(parts, v.Keys[:]...)
+	parts = append(parts, v.Arguments[:]...)
+	digest := framedJobDigest(parts...)
+	var result [18]string
+	copy(result[:], v.Arguments[:])
+	result[11] = hex.EncodeToString(digest[:])
+	result[12] = strconv.FormatInt(v.WaitDeadlineAt, 10)
+	result[13] = strconv.FormatInt(v.CommittedAt, 10)
+	result[14] = v.CompletionID
+	result[15] = v.CommitIntentDigest
+	result[16] = v.PlanDigest
+	result[17] = strconv.FormatInt(v.PreparedDeadlineAt, 10)
+	return result
 }
 
 // parseFanoutRootWaitingProof 业务作用：只接受当前完整桶提交及原最大等待证明，读取失败不能发送普通根转换。

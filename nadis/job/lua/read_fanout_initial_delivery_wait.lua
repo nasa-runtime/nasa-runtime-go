@@ -1,7 +1,7 @@
 -- 业务作用：确认同一普通根的原等待责任仍有效，为中断首投提供只读跨槽材料。
 -- KEYS：普通 Run、等待索引、单活记录、任务定义、fence、租约索引。
--- ARGV：原 Run、任务、来源、attempt、Fanout 批次、快照、总数、准备与提交佐证、原等待窗口。
--- 返回：固定等待截止、原fence和当前 Redis 时刻，或明确拒绝。不转换状态、发任务或延长等待。
+-- ARGV：原 Run、任务、来源、attempt、Fanout 批次、快照、总数、准备与提交佐证、原等待窗口及恢复证明所需材料。
+-- 返回：固定等待截止、原fence和当前 Redis 时刻，首批恢复同时返回原普通定义坐标；证据不成立时明确拒绝。不转换状态、发任务或延长等待。
 local maximum = 9007199254740991
 local oversized = false
 
@@ -34,7 +34,8 @@ local function integer(text)
     return value
 end
 
-if #KEYS ~= 6 or #ARGV ~= 14 then
+local purpose = ARGV[15]
+if #KEYS ~= 6 or #ARGV ~= 15 or (purpose ~= 'observe' and purpose ~= 'proof' and purpose ~= 'prepare') then
     return {'RECORD'}
 end
 local run, waiting, running, definition, fences, leases = unpack(KEYS)
@@ -95,9 +96,14 @@ if not concurrency and jobRevision == runRevision then
 end
 local occupied = field(running, ARGV[2], 32)
 -- 已等待的串行根仍应拥有原槽；平行根不能据此借用其它运行者的单活字段。
-if (concurrency == 'PARALLEL' and occupied == ARGV[1])
-        or ((concurrency == 'SERIAL_QUEUE' or concurrency == 'DISCARD_IF_RUNNING') and occupied ~= ARGV[1])
-        or (concurrency ~= 'PARALLEL' and concurrency ~= 'SERIAL_QUEUE' and concurrency ~= 'DISCARD_IF_RUNNING') or oversized then
+if occupied and (#occupied ~= 32 or not string.match(occupied, '^[0-9a-f]+$')) then
+    return {'RECORD'}
+end
+-- 定义已更新且原并发模式只保留在准备摘要时，实际投递必须还原原模式并通过完整普通槽证明。
+if ((concurrency or purpose == 'observe') and concurrency ~= 'PARALLEL'
+        and concurrency ~= 'SERIAL_QUEUE' and concurrency ~= 'DISCARD_IF_RUNNING')
+        or (concurrency == 'PARALLEL' and occupied == ARGV[1])
+        or ((concurrency == 'SERIAL_QUEUE' or concurrency == 'DISCARD_IF_RUNNING') and occupied ~= ARGV[1]) or oversized then
     return {'RECORD'}
 end
 local stamp = redis.call('TIME')
@@ -120,4 +126,16 @@ for _, key in ipairs({run, waiting}) do
         return {'RECORD'}
     end
 end
-return {'OK', string.format('%.0f', now), string.format('%.0f', deadline), string.format('%.0f', token), intent}
+local reply = {'OK', string.format('%.0f', now), string.format('%.0f', deadline), string.format('%.0f', token), intent}
+if purpose == 'prepare' then
+    local worker = field(run, 'workerName', 128)
+    local contract = field(run, 'contractRevision', 16)
+    local schema = field(run, 'schemaId', 1024)
+    local codec = field(run, 'wireCodec', 8)
+    if oversized or not worker or not integer(contract) or not schema or not codec then
+        return {'RECORD'}
+    end
+    reply[6], reply[7], reply[8] = worker, string.format('%.0f', runRevision), contract
+    reply[9], reply[10], reply[11] = schema, codec, occupied or ''
+end
+return reply

@@ -40,6 +40,14 @@ func (s *runtimeProfileState) fanoutDeliveryRootProof(waiting *fanoutRootWaiting
 		}
 		proof.Arguments[i] = text
 	}
+	return encodeFanoutDeliveryRootProof(proof)
+}
+
+// encodeFanoutDeliveryRootProof 业务作用：为原持久普通根合同生成相同的规范字节与摘要。
+// 参数说明：
+// - proof：已经派生固定路由和完整原参数的普通根证明。
+// 返回：有界证明及 SHA256，超过存储预算时拒绝。
+func encodeFanoutDeliveryRootProof(proof fanoutDeliveryRootProof) (string, string, error) {
 	body, err := json.Marshal(proof)
 	if err != nil || len(body) > MaxFanoutDeliveryRootProofBytes {
 		return "", "", ErrFanoutDeliveryRequest

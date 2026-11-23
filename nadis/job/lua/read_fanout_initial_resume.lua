@@ -1,4 +1,4 @@
--- 业务作用：沿完整已发前缀取得重建原首投计划所需的分片正文和创建账。
+-- 业务作用：沿原待发窗口取得重建原首投计划所需的分片正文和创建账。
 -- KEYS：原根，随后为按物理顺序派生的全部原分片。ARGV：根、游标、计划、原发布证明和读取上限。
 -- 返回：规范计划字段及有界正文，或确定陈旧、未决、记录拒绝。本次读取不建立或修改收件责任。
 local root = KEYS[1]
@@ -36,7 +36,7 @@ end
 
 local cursor, total = integer(ARGV[2]), integer(ARGV[3])
 local aggregate, single = integer(ARGV[8]), integer(ARGV[9])
-if #ARGV ~= 9 or not cursor or not total or cursor < 1 or cursor >= total or total > 1024 or #KEYS ~= total + 1
+if #ARGV ~= 9 or not cursor or not total or cursor >= total or total > 1024 or #KEYS ~= total + 1
         or not aggregate or aggregate < 1 or aggregate > 33554432 or not single or single < 1 or single > aggregate then
     return {'RECORD'}
 end
@@ -46,8 +46,7 @@ if kind ~= 'hash' then
 end
 if field(root, 'fanoutId', 32) ~= ARGV[1] or field(root, 'state', 32) ~= 'COMMITTED'
         or field(root, 'deliveryCursor', 16) ~= ARGV[2] or field(root, 'shardTotal', 16) ~= ARGV[3]
-        or field(root, 'shardPlanDigest', 64) ~= ARGV[4] or field(root, 'deliveryPlanIntentDigest', 64) ~= ARGV[5]
-        or field(root, 'deliveryRootProofDigest', 64) ~= ARGV[6] then
+        or field(root, 'shardPlanDigest', 64) ~= ARGV[4] then
     return {oversized and 'RECORD' or 'STALE'}
 end
 -- 原实例可能只写入了部分收件。发现该责任时停止读取材料供新批写入，不推测其结局。
@@ -55,6 +54,16 @@ if redis.call('HEXISTS', root, 'deliveryPendingDigest') == 1
         or redis.call('HEXISTS', root, 'deliveryPendingIndex') == 1
         or redis.call('HEXISTS', root, 'cancelIntentDigest') == 1 then
     return {'UNSETTLED'}
+end
+if cursor == 0 then
+    -- 已出现任一首投控制字段就保留给原未决责任，避免用空前缀重新开启同一批次。
+    if redis.call('HEXISTS', root, 'deliveryPlanIntentDigest') == 1
+            or redis.call('HEXISTS', root, 'deliveryRootProofDigest') == 1
+            or redis.call('HEXISTS', root, 'deliveryRootProof') == 1 then
+        return {'UNSETTLED'}
+    end
+elseif field(root, 'deliveryPlanIntentDigest', 64) ~= ARGV[5] or field(root, 'deliveryRootProofDigest', 64) ~= ARGV[6] then
+    return {oversized and 'RECORD' or 'STALE'}
 end
 local create, payloadBytes = field(root, 'createTimeoutMs', 16), field(root, 'shardPlanPayloadBytes', 16)
 local batchSizeText, batchCountText = field(root, 'shardPlanBatchSize', 16), field(root, 'shardPlanBatchCount', 16)

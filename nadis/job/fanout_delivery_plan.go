@@ -144,25 +144,44 @@ func (p *RuntimeProfile) NewFanoutDeliveryPlan(waiting *FanoutRootWaitingResult)
 		Targets:             targets,
 		Keys:                keys,
 	}
+	intent, err := s.fanoutDeliveryPlanIntent(description, snapshot.description)
+	if err != nil {
+		return nil, err
+	}
+	description.IntentDigest = intent
+	return &FanoutDeliveryPlan{state: &fanoutDeliveryPlanState{
+		waiting:     w,
+		config:      s.description.Config,
+		description: description,
+	}}, nil
+}
+
+// fanoutDeliveryPlanIntent 业务作用：以原持久等待合同和冻结快照确定唯一首投计划，原发布者和接续进程可采用同一批次。
+// 参数说明：
+// - description：原根等待、目标及全部路由，不包含新的后台选择。
+// - snapshot：已核对的原冻结快照。
+// 返回：与进程和观察时刻无关的有界计划摘要。读取到的等待时刻仍由发布入口验证。
+func (s *runtimeProfileState) fanoutDeliveryPlanIntent(description FanoutDeliveryPlanDescription, snapshot ClusterSnapshotDescription) (string, error) {
+	// 观察回执仅提供本次时序门禁，不能让两次有效观察为同一原等待产生两份投递责任。
+	description.WaitingConfirmation = FanoutRootWaitingResultDescription{
+		Code:           FanoutRootWaitingOK,
+		State:          StateWaitingChildren,
+		WaitDeadlineAt: description.WaitingRequest.WaitDeadlineAt,
+	}
 	material, err := json.Marshal(struct {
 		Config   RuntimeConfig
 		Snapshot ClusterSnapshotDescription
 		Plan     FanoutDeliveryPlanDescription
 	}{
 		Config:   s.description.Config,
-		Snapshot: snapshot.description,
+		Snapshot: snapshot,
 		Plan:     description,
 	})
 	if err != nil || len(material) > MaxFanoutDeliveryPlanBytes {
-		return nil, ErrFanoutDeliveryPlan
+		return "", ErrFanoutDeliveryPlan
 	}
 	digest := framedJobDigest("fanout_initial_delivery_plan", s.layout.description.Fingerprint, string(material))
-	description.IntentDigest = hex.EncodeToString(digest[:])
-	return &FanoutDeliveryPlan{state: &fanoutDeliveryPlanState{
-		waiting:     w,
-		config:      s.description.Config,
-		description: description,
-	}}, nil
+	return hex.EncodeToString(digest[:]), nil
 }
 
 // Description 业务作用：交付原等待确认和首次目标坐标的独立副本，避免调用方改写未来批次或借历史快照声称当前可执行。

@@ -130,14 +130,23 @@ func (p *RuntimeProfile) BeginFanout(ctx context.Context, request *FanoutBeginRe
 // 返回：原十七参数及创建摘要、原截止、根准备摘要；纯内存，不复位任何窗口或丢弃原快照字节。
 func (s *runtimeProfileState) fanoutBeginArguments(request *fanoutBeginRequestState, rootDigest string) []any {
 	view := request.description
-	parts := append([]string{}, view.Arguments[:]...)
-	parts = append(parts, strconv.FormatInt(view.PreparedDeadlineAt, 10), rootDigest, s.layout.description.Fingerprint, s.description.Fingerprint, view.Namespace)
-	digest := framedJobDigest(parts...)
 	args := make([]any, 0, 20)
 	for _, value := range view.Arguments {
 		args = append(args, value)
 	}
-	return append(args, hex.EncodeToString(digest[:]), strconv.FormatInt(view.PreparedDeadlineAt, 10), rootDigest)
+	return append(args, s.fanoutBeginIntent(view, rootDigest), strconv.FormatInt(view.PreparedDeadlineAt, 10), rootDigest)
+}
+
+// fanoutBeginIntent 业务作用：约束原桶创建正文、原准备摘要及两槽声明，使持久材料接续能核对原冻结意图。
+// 参数说明：
+// - view：原创建坐标、目标快照和固定截止。
+// - rootDigest：原普通根准备摘要。
+// 返回：完整创建意图摘要，不访问 Redis。
+func (s *runtimeProfileState) fanoutBeginIntent(view FanoutBeginRequestDescription, rootDigest string) string {
+	parts := append([]string{}, view.Arguments[:]...)
+	parts = append(parts, strconv.FormatInt(view.PreparedDeadlineAt, 10), rootDigest, s.layout.description.Fingerprint, s.description.Fingerprint, view.Namespace)
+	digest := framedJobDigest(parts...)
+	return hex.EncodeToString(digest[:])
 }
 
 // parseFanoutBeginProof 业务作用：完整解释原普通根的只读证明，根拒绝不能伪装成已发送桶命令或新的创建期限。

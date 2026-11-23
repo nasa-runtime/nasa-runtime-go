@@ -89,12 +89,9 @@ func (s *runtimeProfileState) readNativeFanoutInitialDeliveryWindow(ctx context.
 	if err != nil {
 		return nil, err
 	}
-	raw, err := s.layout.source.client.Eval(ctx, readNativeFanoutInitialDeliveryScript, []string{key}, root.FanoutID).Result()
-	if ctx.Err() != nil {
-		return nil, ErrLayoutContext
-	}
+	raw, err := s.observeNativeFanoutBucket(ctx, []string{key}, []any{root.FanoutID})
 	if err != nil {
-		return nil, ErrFanoutInitialDeliveryRead
+		return nil, err
 	}
 	fields, ok := raw.([]any)
 	if !ok || len(fields) == 0 {
@@ -119,17 +116,22 @@ func (s *runtimeProfileState) readNativeFanoutInitialDeliveryWindow(ctx context.
 	if err != nil {
 		return nil, err
 	}
-	if err := layoutCallContext(ctx); err != nil {
-		return nil, err
-	}
 	started := time.Now()
 	// 用快照派生全部 inbox 后，原槽须重新核对原字节、物理分片和消息，旧快照不能代替当前记录。
-	raw, err = s.layout.source.client.Eval(ctx, readNativeFanoutInitialDeliveryScript, keys, args...).Result()
-	if ctx.Err() != nil {
-		return nil, ErrLayoutContext
-	}
+	raw, err = s.observeNativeFanoutBucket(ctx, keys, args)
 	if err != nil {
-		return nil, ErrFanoutInitialDeliveryRead
+		return nil, err
+	}
+	if fields, ok := raw.([]any); ok && len(fields) == 2 && fields[0] == "ROUTES" {
+		keys, args, err = nativeFanoutInitialRoutes(k, root, snapshot, keys, args, fields[1])
+		if err != nil {
+			return nil, err
+		}
+		// 当前目标只作派生候选。同桶重读须确认同一代次和实际 inbox，竞争变动不能成为跨槽直证。
+		raw, err = s.observeNativeFanoutBucket(ctx, keys, args)
+		if err != nil {
+			return nil, err
+		}
 	}
 	observation, err := s.parseNativeFanoutInitialDelivery(k, root, snapshot, raw)
 	if err != nil || observation == nil {
@@ -140,6 +142,69 @@ func (s *runtimeProfileState) readNativeFanoutInitialDeliveryWindow(ctx context.
 	}
 	observation.keys, observation.arguments, observation.started = keys, args, started
 	return observation, nil
+}
+
+// observeNativeFanoutBucket 业务作用：在既有来源额度内执行一次原桶的完整只读观察。
+// 参数说明：
+// - ctx：同一轮两槽观察的原期限。
+// - keys：由原布局与受检目标派生的全部同槽键。
+// - args：本次读快照、读候选或复验原前缀的精确合同。
+// 返回：原脚本有界回复，取消及后端失败分别拒绝。
+func (s *runtimeProfileState) observeNativeFanoutBucket(ctx context.Context, keys []string, args []any) (any, error) {
+	if err := layoutCallContext(ctx); err != nil {
+		return nil, err
+	}
+	raw, err := s.layout.source.client.Eval(ctx, readNativeFanoutInitialDeliveryScript, keys, args...).Result()
+	if ctx.Err() != nil {
+		return nil, ErrLayoutContext
+	}
+	if err != nil {
+		return nil, ErrFanoutInitialDeliveryRead
+	}
+	return raw, nil
+}
+
+// nativeFanoutInitialRoutes 业务作用：为已经首投并改派到其它节点的当前候选声明原桶物理 inbox。
+// 参数说明：
+// - k：原布局派生同一桶 inbox 的入口。
+// - root：绑定原身份及已首投游标的读观察。
+// - snapshot：原冻结成员和精确顺序。
+// - keys：原布局已派生的历史物理键。
+// - args：原读取载荷，末位为当前没有额外候选的声明。
+// - candidate：原桶返回的有界当前交接候选。
+// 返回：补齐待复验的键和候选身份，乱序、越界或冻结集合内路由拒绝。
+func nativeFanoutInitialRoutes(k *Keyspace, root FanoutRootRecordDescription, snapshot ClusterSnapshotDescription, keys []string, args []any, candidate any) ([]string, []any, error) {
+	rows, ok := candidate.([]any)
+	if !ok || len(rows) == 0 || len(rows) > int(root.DeliveryCursor) {
+		return nil, nil, ErrFanoutInitialDeliveryRecord
+	}
+	frozen := make(map[string]struct{}, len(snapshot.Members))
+	for _, member := range snapshot.Members {
+		frozen[member.NodeIdentity] = struct{}{}
+	}
+	args[len(args)-1] = strconv.Itoa(len(rows))
+	last := int64(-1)
+	for _, value := range rows {
+		row, ok := value.([]any)
+		if !ok || len(row) != 5 {
+			return nil, nil, ErrFanoutInitialDeliveryRecord
+		}
+		seq, seqErr := fanoutDueNumber(row[0])
+		node, nodeOK := row[2].(string)
+		startup, startupOK := row[3].(string)
+		heartbeat, heartbeatErr := fanoutDueNumber(row[4])
+		_, alreadyFrozen := frozen[node]
+		inbox, inboxErr := k.FanoutInbox(root.FanoutID, node)
+		if seqErr != nil || seq <= last || seq >= int64(root.DeliveryCursor) || row[1] != "1" ||
+			!nodeOK || alreadyFrozen || !startupOK || !canonicalName(startup) ||
+			heartbeatErr != nil || heartbeat <= 0 || inboxErr != nil {
+			return nil, nil, ErrFanoutInitialDeliveryRecord
+		}
+		last = seq
+		keys = append(keys, inbox)
+		args = append(args, row...)
+	}
+	return keys, args, nil
 }
 
 // nativeFanoutInitialDeliveryPacket 业务作用：从原范围和冻结成员派生所有显式同桶键，供 Cluster 核对原收件。
@@ -203,6 +268,7 @@ func (s *runtimeProfileState) nativeFanoutInitialDeliveryPacket(k *Keyspace, roo
 	for _, member := range snapshot.Members {
 		args = append(args, member.NodeIdentity, member.StartupID, strconv.FormatInt(member.HeartbeatRevision, 10))
 	}
+	args = append(args, "0")
 	return keys, args, nil
 }
 

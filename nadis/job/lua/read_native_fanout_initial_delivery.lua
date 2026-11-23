@@ -1,6 +1,6 @@
 -- 业务作用：只读取原生根的冻结成员、完整提交与待发窗口，核对已发前缀的真实收件。
--- KEYS：根、看门、完成流、收件索引，按序的分片与原 inbox，最后是 Ready 和租约；读取快照仅需根。
--- ARGV：原根身份、范围、协议与正文预算、原快照及租约时长，随后为分片执行键、Run ID 和冻结目标。
+-- KEYS：根、看门、完成流、收件索引，按序的分片与原 inbox、Ready、租约及受检的改派 inbox；读取快照仅需根。
+-- ARGV：原根身份、范围、协议、预算、原快照、租约、物理坐标、冻结目标及本次额外声明的改派候选。
 -- 返回：原快照或有界首投窗口；陈旧、部分投递和不相容的持久合同分别拒绝。
 local maximum, root = 9007199254740991, KEYS[1]
 local oversized = false
@@ -169,10 +169,30 @@ if not total or total < 1 or total > 1024 or not cursor or cursor > total or not
 end
 local endCursor = math.min(total, cursor + batch)
 local coordinateStart = 25
-local baseKeys, baseArgs = 6 + 2 * total, coordinateStart - 1 + 5 * total
+local originalKeys, originalArgs = 6 + 2 * total, coordinateStart - 1 + 5 * total
+local routeCount = integer(ARGV[originalArgs + 1])
+if not routeCount or routeCount > cursor then
+    return {'RECORD'}
+end
+local routeStart = originalArgs + 2
+local baseKeys, baseArgs = originalKeys + routeCount, originalArgs + 1 + 5 * routeCount
 if (writing and (cursor == endCursor or #KEYS ~= baseKeys + endCursor - cursor or #ARGV ~= baseArgs + 9))
         or (not writing and (#KEYS ~= baseKeys or #ARGV ~= baseArgs)) then
     return {'RECORD'}
+end
+local frozenNodes = {}
+for seq = 0, total - 1 do
+    frozenNodes[ARGV[coordinateStart + 2 * total + 3 * seq]] = true
+end
+local routes, priorRoute = {}, -1
+for offset = 0, routeCount - 1 do
+    local position = routeStart + 5 * offset
+    local seq = integer(ARGV[position])
+    if not seq or seq <= priorRoute or seq >= cursor or ARGV[position + 1] ~= '1' or frozenNodes[ARGV[position + 2]] then
+        return {'RECORD'}
+    end
+    routes[seq] = {position, KEYS[originalKeys + 1 + offset]}
+    priorRoute = seq
 end
 local names = {'fanoutId', 'rootRunId', 'rootAttempt', 'rootJobName', 'rootScheduleShard', 'schedulerQualifier',
     'workerName', 'contractRevision', 'schemaId', 'wireCodec', 'shardTotal', 'deliveryCursor'}
@@ -189,7 +209,7 @@ if snapshotID ~= ARGV[18] or snapshot ~= ARGV[19]
     return {oversized and 'RECORD' or 'STALE'}
 end
 local watch, completion, receipts = KEYS[2], KEYS[3], KEYS[4]
-local ready, leases = KEYS[baseKeys - 1], KEYS[baseKeys]
+local ready, leases = KEYS[originalKeys - 1], KEYS[originalKeys]
 local receiptType = redis.call('TYPE', receipts).ok
 if redis.call('TYPE', watch).ok ~= 'zset' or redis.call('TYPE', completion).ok ~= 'stream'
         or (receiptType ~= 'zset' and receiptType ~= 'none') then
@@ -373,6 +393,33 @@ local function receivedReplacement(shard, member, receiver, publishedAt, previou
         and not oversized
 end
 
+-- nativeAlternateRoutes 业务作用：从有界已发范围采集当前改派坐标，供 Go 声明对应的 Cluster 键。
+-- 参数说明: 无。
+-- 返回：按原序号列出的路由候选；缺字段或越界时为空，候选本身不能授权投递。
+local function nativeAlternateRoutes()
+    local candidates = {}
+    for seq = 0, cursor - 1 do
+        local key = KEYS[5 + 2 * seq]
+        if redis.call('TYPE', key).ok ~= 'hash' then
+            return nil
+        end
+        local epoch = field(key, 'assignmentEpoch', 16)
+        local target = field(key, 'targetNodeIdentity', 257)
+        if epoch == '1' and target and not frozenNodes[target] then
+            local startup = field(key, 'targetStartupId', 128)
+            local heartbeat = field(key, 'targetHeartbeatRevision', 16)
+            if not startup or not heartbeat then
+                return nil
+            end
+            candidates[#candidates + 1] = {tostring(seq), epoch, target, startup, heartbeat}
+        end
+    end
+    if oversized or #candidates == 0 then
+        return nil
+    end
+    return candidates
+end
+
 -- expiredInitialTarget 业务作用：确认真实退权已经成对唤醒看门，允许其它分片继续原首投。
 -- 参数说明：
 -- - shard：保留原接收和执行坐标的等待能力分片。
@@ -391,7 +438,7 @@ local function expiredInitialTarget(shard, member, started)
         and redis.call('HEXISTS', shard, 'cancelRequestedAt') == 0 and not oversized
 end
 
-local rows, encodedBytes = {}, 0
+local rows, encodedBytes, usedRoutes = {}, 0, 0
 local terminalCounts = {}
 for seq = 0, total - 1 do
     local shard, inbox = KEYS[5 + 2 * seq], KEYS[6 + 2 * seq]
@@ -428,8 +475,33 @@ for seq = 0, total - 1 do
         and (shardState == 'AWAITING_RECEIPT' or shardState == 'RECEIVED' or shardState == 'RUNNING' or terminal)
         and target == initialTarget and string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$') and integer(heartbeat) > 0
         and (startup ~= initialStartup or integer(heartbeat) > integer(initialHeartbeat))
+    local alternate = seq < cursor and epoch == 1 and count == 2 and ARGV[22] == 'REASSIGN_ON_FAILURE'
+        and shardState == 'AWAITING_RECEIPT' and not frozenNodes[target] and integer(heartbeat) > 0
+    local route = routes[seq]
+    if route then
+        local position = route[1]
+        -- 改派候选由原桶提供，目标变化后旧候选的 inbox 不能作为当前待发证据。
+        if not alternate or target ~= ARGV[position + 2] or startup ~= ARGV[position + 3] or heartbeat ~= ARGV[position + 4] then
+            return {'STALE'}
+        end
+        local currentKind = redis.call('TYPE', route[2]).ok
+        if currentKind ~= 'none' then
+            return {currentKind == 'stream' and 'UNSETTLED' or 'RECORD'}
+        end
+        usedRoutes = usedRoutes + 1
+    elseif alternate then
+        if writing or routeCount ~= 0 then
+            return {'STALE'}
+        end
+        local candidates = nativeAlternateRoutes()
+        if not candidates then
+            return {'RECORD'}
+        end
+        return {'ROUTES', candidates}
+    end
     -- 当前目标更替只用于核对旧首投，待发原序号必须严格保持冻结目标和原分配代次。
-    if not sameNodeReplacement and (epoch ~= 0 or target ~= initialTarget or startup ~= initialStartup or heartbeat ~= initialHeartbeat) then
+    if not sameNodeReplacement and not alternate
+            and (epoch ~= 0 or target ~= initialTarget or startup ~= initialStartup or heartbeat ~= initialHeartbeat) then
         return {'RECORD'}
     end
     local size = redis.call('HSTRLEN', shard, 'parameterPayload')
@@ -450,7 +522,7 @@ for seq = 0, total - 1 do
         local unavailable = shardState == 'AWAITING_CAPABILITY' and field(shard, 'errorType', 128)
         local withdrawn = unavailable == 'NO_CAPABLE_EXECUTOR'
         local expired = unavailable == 'LEASE_EXPIRED'
-        local retired = withdrawn or sameNodeReplacement
+        local retired = withdrawn or sameNodeReplacement or alternate
         local replacement = sameNodeReplacement and message and message ~= ''
         local receivedCurrent = sameNodeReplacement and shardState == 'RECEIVED' and field(shard, 'attemptToken', 16) == ''
         local executedCurrent = sameNodeReplacement and (shardState == 'RUNNING' or terminal
@@ -471,7 +543,7 @@ for seq = 0, total - 1 do
         if (shardState ~= 'AWAITING_RECEIPT' and shardState ~= 'RECEIVED' and shardState ~= 'RUNNING'
                 and shardState ~= 'AWAITING_CAPABILITY' and shardState ~= 'SUCCEEDED' and shardState ~= 'FAILED'
                 and shardState ~= 'SKIPPED' and shardState ~= 'DEAD' and shardState ~= 'CANCELLED')
-                or count ~= 1 or not messageAt or messageAt < committed or messageAt > now
+                or (count ~= 1 and not alternate) or not messageAt or messageAt < committed or messageAt > now
                 or ((receivedCurrent or executedCurrent) and not replacement)
                 or (hasPublication and (not publishedAt or publishedAt > now or not deadline or deadline <= committed or deadline < publishedAt))
                 or (not hasPublication and (message ~= '' or deadlineText ~= ''))
@@ -486,7 +558,7 @@ for seq = 0, total - 1 do
                 return {'RECORD'}
             end
         end
-        if sameNodeReplacement then
+        if sameNodeReplacement or alternate then
             local retries = integer(field(shard, 'receiptRetryCount', 16))
             local wakeups = integer(field(shard, 'readyWakeupCount', 16))
             if not retries or retries > integer(ARGV[21]) or (not replacement and retries ~= 0)
@@ -564,6 +636,9 @@ for _, outcome in pairs(outcomes) do
         return {'RECORD'}
     end
     terminalTotal = terminalTotal + count
+end
+if usedRoutes ~= routeCount then
+    return {'STALE'}
 end
 if terminalTotal >= total or oversized then
     return {'RECORD'}

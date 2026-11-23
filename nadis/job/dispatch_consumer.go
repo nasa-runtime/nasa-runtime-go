@@ -188,7 +188,7 @@ func (c *DispatchConsumer) consumeOnce(ctx context.Context, jobName string, hear
 // - ctx：尚未取消的宿主上下文。
 // - jobName：原冻结绑定的精确任务名。
 // - heartbeat：本次读取的可选同Registry监督，暂停不能取得新消息责任。
-// 返回：唯一有界消费责任；未登记、非ACTIVE、失权、停止或满额在I/O前拒绝。
+// 返回：唯一有界消费责任；未登记、非ACTIVE、失权、停止或满额在I/O前拒绝。已关闭的本地准入优先于并发排干心跳带来的权威拒绝。
 func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, heartbeat *heartbeatLoopState) (*dispatchPoll, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return nil, ErrLayoutContext
@@ -221,7 +221,8 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, hea
 	registry.mu.Unlock()
 	// 只接受完整ACTIVE登记和仍活跃的原节点证据，声明存在不等于当前进程拥有消费资格。
 	if !valid || remaining <= 0 {
-		if heartbeat != nil && s.dispatchReadClosed() {
+		// 停机先关本地准入再发布DRAINING，未读消息遇到已关闭的门禁直接排干，避免把正常停机报告为失权。
+		if s.dispatchReadClosed() {
 			return nil, ErrHandlerAdmission
 		}
 		return nil, ErrHandlerAuthority
@@ -257,7 +258,7 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, hea
 	}, nil
 }
 
-// dispatchReadClosed 业务作用：仅为尚未读取的受管流程核对本消费门禁，避免共享Registry关闭先于来源确认返回而误归因。
+// dispatchReadClosed 业务作用：为尚未读取的消费请求核对本地门禁，区分已有的停机与Registry拒绝。
 // 参数说明: 无。
 // 返回：本消费或原执行器已经停止时为true；不取得业务许可、读取消息或把已经发送的I/O解释为未发生。
 func (s *dispatchConsumerState) dispatchReadClosed() bool {

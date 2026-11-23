@@ -23,6 +23,7 @@ var skipFanoutShardScript string
 var skipFanoutReceiptScript = assembleFanoutSkipScript(retryFanoutReceiptScript)
 var skipReassignedFanoutReceiptScript = assembleFanoutSkipScript(retryReassignedFanoutReceiptScript)
 var skipFanoutReadyScript = assembleFanoutSkipScript(promoteFanoutReadyScript)
+var skipReassignedFanoutReadyScript = assembleFanoutSkipScript(promoteReassignedFanoutReadyScript)
 
 // assembleFanoutSkipScript 业务作用：让原收件和 Ready 的不同耗尽门禁共用安全撤旧及物理终态聚合。
 // 参数说明：
@@ -80,7 +81,7 @@ func (p *RuntimeProfile) SkipFanoutReady(ctx context.Context, request *FanoutRea
 	}
 	s := p.state
 	d := request.state.description
-	if d.FailurePolicy != FanoutBestEffort || d.AssignmentEpoch != 0 || d.ReadyWakeupCount < d.ReadyMaxWakeups {
+	if d.FailurePolicy != FanoutBestEffort || d.ReadyWakeupCount < d.ReadyMaxWakeups {
 		return FanoutSkipResult{}, ErrFanoutSkipInput
 	}
 	keys, args, err := (&fanoutReadyPromoterState{profile: s}).packet(request.state)
@@ -93,7 +94,11 @@ func (p *RuntimeProfile) SkipFanoutReady(ctx context.Context, request *FanoutRea
 	if err != nil {
 		return FanoutSkipResult{}, err
 	}
-	return s.skipFanoutShard(ctx, skipFanoutReadyScript, keys, args, d.ShardTotal, d.StartVisibleAt)
+	script := skipFanoutReadyScript
+	if d.AssignmentEpoch > 0 {
+		script = skipReassignedFanoutReadyScript
+	}
+	return s.skipFanoutShard(ctx, script, keys, args, d.ShardTotal, d.StartVisibleAt)
 }
 
 // fanoutReceiptSkipPacket 业务作用：绑定同一桶的耗尽回执、原收件和逐物理片的聚合事实。

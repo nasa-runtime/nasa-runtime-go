@@ -126,7 +126,7 @@ local reassigned = requestedEpoch and requestedEpoch > 0
 if not total or total > 1024 or not seq or seq >= total or not requestedEpoch or not assignments
         or assignments > 2147483647 or assignments - 1 > requestedEpoch
         or (reassigned and ARGV[7] == 'STRICT_SNAPSHOT')
-        or (readySkip and (reassigned or ARGV[7] ~= 'BEST_EFFORT' or #KEYS ~= 10 + total))
+        or (readySkip and (ARGV[7] ~= 'BEST_EFFORT' or #KEYS ~= 10 + total))
         or not maxWakeups or maxWakeups > 2147483647 or not baseDelay or not maxDelay or baseDelay > maxDelay
         or not maxWait or not batch or batch > 1024 or not maxPayload or maxPayload > 16777216
         or not rootAttempt or rootAttempt > 2147483647 or not oldCount or oldCount > 2147483647 or not oldDeadline

@@ -1555,7 +1555,7 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 监视器确认普通`WAKEUP_EXHAUSTED`代表当前分片启动失败后，可用`NewFanoutReadyFailureRequest`与`ReassignFanoutShard`按故障改派策略收敛。持久提交要求同一已到期 Ready 观察、原目标和当前消息，存在容量证据时须走容量处置。仍有故障配额和不同兼容节点时增加一次分配，缺少候选或配额用尽时进入能力等待。已有容量迁移量和容量失联出口保持原值。
 
-对于 `BEST_EFFORT`，监视器可将初始分配的普通启动超时交给 `profile.SkipFanoutReady(ctx, request)`。同槽裁决要求当前 Ready 已耗尽、无容量证据、无当前执行权，旧尝试存在时仍需核对已退出的 fence。结果为 `SKIPPED`，摘要为 `START_TIMEOUT`，继续沿同一物理批次聚合。
+对于 `BEST_EFFORT`，监视器可将初始分配或容量改派分配的普通启动超时交给 `profile.SkipFanoutReady(ctx, request)`。同槽裁决要求当前 Ready 已耗尽、无容量证据、无当前执行权。上一分配保留的执行起点以当前接收时刻为上限，当前分配已退租的尝试须匹配同一 fence。结果为 `SKIPPED`，摘要为 `START_TIMEOUT`，继续沿同一物理批次聚合。
 
 重读当前根和分片后，调用 `profile.DeliverReassignedFanoutShard(ctx, root, shard)`。同桶脚本为当前目标写入 inbox 消息和回执期限，完成后发送通知。已有消息可凭实际正文和回执索引只读采用。首次投递游标与原批次投递账保持原定位。发布结局不明时按当前持久记录核对，部分发布状态会阻止再次发送。
 

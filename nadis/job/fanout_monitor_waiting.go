@@ -8,23 +8,25 @@ import (
 	"time"
 )
 
-//go:embed lua/read_native_absent_fanout_wait.lua
-var readNativeAbsentFanoutWaitScript string
+//go:embed lua/read_due_native_fanout_wait.lua
+var readDueNativeFanoutWaitScript string
 
 //go:embed lua/seal_absent_native_fanout_creation.lua
 var sealAbsentNativeFanoutCreationScript string
 
 // FanoutWaitingSweepResult 记录一个普通分片的创建到期对账。OrdinaryFinished 累计本轮确认的普通结束。
 type FanoutWaitingSweepResult struct {
-	Observed              int
-	Stale                 int
-	AdvanceRequired       int
-	MissingRootDefinition int
-	CreationsProtected    int
-	OrdinaryFinished      int
+	Observed               int
+	Stale                  int
+	AdvanceRequired        int
+	MissingRootDefinition  int
+	CreationsProtected     int
+	OrdinaryFinished       int
+	CancellationsProtected int
+	CancellationsAdopted   int
 }
 
-// SweepWaiting 业务作用：从原普通分片的等待索引收敛到期且仍缺桶的原生创建尝试。
+// SweepWaiting 业务作用：从原普通分片等待索引收敛原生缺桶创建或关闭已经到期的子任务等待。
 // 参数说明：
 // - ctx：同一轮索引查询、桶保护和普通收尾的真实预算，剩余最多30秒。
 // - shard：本布局的原普通调度分片。
@@ -53,14 +55,14 @@ func (m *FanoutMonitor) SweepWaiting(ctx context.Context, shard uint32, roots *H
 	}
 	for _, entry := range due.description.Entries {
 		result.Observed++
-		if err := s.sweepWaitingCreation(ctx, layout, roots, due.description, entry, &result); err != nil {
+		if err := s.sweepWaitingEntry(ctx, layout, roots, due.description, entry, &result); err != nil {
 			return result, err
 		}
 	}
 	return result, nil
 }
 
-// sweepWaitingCreation 业务作用：以普通 Run 身份和本地业务定义选择当前缺桶创建候选。
+// sweepWaitingEntry 业务作用：以原普通 Run 身份和本地业务目录选择当前到期协调路径。
 // 参数说明：
 // - ctx：本轮剩余期限。
 // - layout：原调度分片所属布局。
@@ -69,22 +71,22 @@ func (m *FanoutMonitor) SweepWaiting(ctx context.Context, shard uint32, roots *H
 // - entry：一条真实到期定位。
 // - result：当前已确认进度的累计。
 // 返回：当前已处理、确定仍由其它流程负责或第一处固定错误。
-func (s *fanoutMonitorState) sweepWaitingCreation(ctx context.Context, layout *Layout, roots *HandlerCatalog,
+func (s *fanoutMonitorState) sweepWaitingEntry(ctx context.Context, layout *Layout, roots *HandlerCatalog,
 	due *RunDueDescription, entry RunDueEntry, result *FanoutWaitingSweepResult,
 ) error {
 	record, err := layout.ReadRun(ctx, due.Shard, entry.RunID)
 	if err != nil {
 		return err
 	}
-	if record != nil && record.description.State == StateWaitingChildren {
-		result.AdvanceRequired++
-		return nil
-	}
-	if record == nil || record.description.State != StateFanoutCreating || record.description.CreateDeadlineAt != entry.DueAt {
+	if record == nil {
 		result.Stale++
 		return nil
 	}
 	run := *record.description
+	if run.State != StateWaitingChildren && (run.State != StateFanoutCreating || run.CreateDeadlineAt != entry.DueAt) {
+		result.Stale++
+		return nil
+	}
 	if roots == nil {
 		result.MissingRootDefinition++
 		return nil
@@ -96,13 +98,20 @@ func (s *fanoutMonitorState) sweepWaitingCreation(ctx context.Context, layout *L
 		}
 		return err
 	}
-	protected, err := s.profile.finishMissingNativeFanout(ctx, run, due.RedisNow)
-	if protected {
+	progress, err := s.profile.progressNativeFanoutWaiting(ctx, run, entry.DueAt, due.RedisNow)
+	if progress.creationProtected {
 		result.CreationsProtected++
 	}
 	switch err {
 	case nil:
-		result.OrdinaryFinished++
+		switch progress.cancellationCode {
+		case "OK":
+			result.CancellationsProtected++
+		case "ADOPTED":
+			result.CancellationsAdopted++
+		default:
+			result.OrdinaryFinished++
+		}
 	case ErrFanoutInitialDeliveryStale:
 		result.Stale++
 	case ErrFanoutInitialDeliveryContract, ErrFanoutTerminalCoordination:
@@ -113,7 +122,7 @@ func (s *fanoutMonitorState) sweepWaitingCreation(ctx context.Context, layout *L
 	return nil
 }
 
-type missingNativeFanoutProof struct {
+type nativeFanoutWaitingProof struct {
 	shardTotal int64
 	ordinaryAt int64
 	protected  int64
@@ -121,21 +130,27 @@ type missingNativeFanoutProof struct {
 	intent     string
 }
 
-// finishMissingNativeFanout 业务作用：按先保护原缺席桶再完成普通根的顺序收敛同一到期创建。
+type nativeFanoutWaitingProgress struct {
+	creationProtected bool
+	cancellationCode  string
+}
+
+// progressNativeFanoutWaiting 业务作用：在同一来源额度内保护缺桶创建或已到期的原生子任务等待。
 // 参数说明：
 // - ctx：跨槽动作的原期限。
-// - run：本次等待扫描选出的同一普通创建尝试。
+// - run：本次等待扫描选出的同一普通创建或等待尝试。
+// - due：已观察的原普通等待截止。
 // - observed：原到期索引使用的同槽采样时刻。
-// 返回：已确认缺席保护与当前普通结果；任何已送出而无法确认的动作保留原责任。
-func (p *RuntimeProfile) finishMissingNativeFanout(ctx context.Context, run RunRecordDescription, observed int64) (protected bool, err error) {
+// 返回：真实确认的缺席或取消保护，以及当前原结果。写入无法确认时保留原责任并关闭新操作。
+func (p *RuntimeProfile) progressNativeFanoutWaiting(ctx context.Context, run RunRecordDescription, due, observed int64) (result nativeFanoutWaitingProgress, err error) {
 	s := p.state
 	if err := layoutCallContext(ctx); err != nil {
-		return false, err
+		return result, err
 	}
 	select {
 	case s.layout.source.slots <- struct{}{}:
 	default:
-		return false, ErrSourceBusy
+		return result, ErrSourceBusy
 	}
 	defer func() {
 		<-s.layout.source.slots
@@ -150,68 +165,79 @@ func (p *RuntimeProfile) finishMissingNativeFanout(ctx context.Context, run RunR
 				err = ErrFanoutRootWatchVerification
 			}
 		}
-		if err == ErrFanoutRootWatchUnknown || err == ErrFanoutRootFinishUnknown || err == ErrFanoutInitialDeliveryUnsettled {
-			// 旧创建可能已被封锁，普通根可能已收尾。保留各自持久状态并关闭本监视器的新操作。
+		if err == ErrFanoutRootWatchUnknown || err == ErrFanoutRootFinishUnknown || err == ErrFanoutInitialDeliveryUnsettled ||
+			err == ErrFanoutRootWaitingUnknown {
+			// 桶可能已保护或普通根已经收尾。保留各自持久状态并关闭本监视器的新操作。
 			protectFanoutHandlerUnsettled(ctx, true)
 			protectOrdinaryUnknown(ctx, err)
 		}
 	}()
-	protected, err = s.finishNativeAbsence(ctx, run, observed, &pending)
+	result, err = s.progressDueNativeFanoutWaiting(ctx, run, due, observed, &pending)
 	completed = true
-	return protected, err
+	return result, err
 }
 
-// finishNativeAbsence 业务作用：刷新普通创建索引，建立完全缺桶时的保护，再复用普通根完成合同。
+// progressDueNativeFanoutWaiting 业务作用：刷新普通到期观察，按原当前阶段建立缺席保护或关闭子任务执行。
 // 参数说明：
 // - ctx：已持有来源额度的原调用期限。
-// - run：此次到期原生普通尝试。
+// - run：此次到期的普通原生尝试。
+// - due：普通槽原索引的固定截止。
 // - observed：原索引真实服务端时刻。
 // - pending：当前可能已经发送写命令的阶段，供异常退出保留责任。
-// 返回：保护是否已确认以及普通结束的具体结局。现有桶或独立合同保留原协调入口。
-func (s *runtimeProfileState) finishNativeAbsence(ctx context.Context, run RunRecordDescription, observed int64, pending *error) (bool, error) {
+// 返回：已确认的缺席或取消保护及当前普通结果。独立合同保留其原协调入口。
+func (s *runtimeProfileState) progressDueNativeFanoutWaiting(ctx context.Context, run RunRecordDescription, due, observed int64, pending *error) (nativeFanoutWaitingProgress, error) {
+	var result nativeFanoutWaitingProgress
 	if err := s.readFanoutDeliveryMarkers(ctx); err != nil {
-		return false, err
+		return result, err
 	}
 	k := &Keyspace{state: s.layout.keyspace}
 	deadline, _ := ctx.Deadline()
 	budget := time.Until(deadline).Milliseconds()
 	if budget <= 0 {
-		return false, ErrLayoutContext
+		return result, ErrLayoutContext
 	}
-	proof, err := s.readMissingNativeFanoutRun(ctx, k, run, observed)
+	proof, err := s.readDueNativeFanoutRun(ctx, k, run, due, observed)
 	if err != nil {
-		return false, err
+		return result, err
+	}
+	if run.State == StateWaitingChildren {
+		result.cancellationCode, err = s.protectExpiredNativeFanoutWait(ctx, k, run, proof, due, budget, pending)
+		return result, err
 	}
 	if err := s.sealMissingNativeFanout(ctx, k, run, proof, budget, pending); err != nil {
-		return false, err
+		return result, err
 	}
-	return true, s.finishProtectedNativeAbsence(ctx, k, run, proof, budget, pending)
+	result.creationProtected = true
+	return result, s.finishProtectedNativeAbsence(ctx, k, run, proof, budget, pending)
 }
 
-// readMissingNativeFanoutRun 业务作用：确认原普通截止和控制权仍属于同一原生创建尝试。
+// readDueNativeFanoutRun 业务作用：确认原普通截止和控制权仍属于同一原生创建或等待尝试。
 // 参数说明：
 // - ctx：当前普通读及后续保护的共同期限。
 // - k：原普通槽的键派生入口。
 // - run：从原普通分片读取的尝试和快照身份。
+// - due：原等待索引给出的真实截止。
 // - observed：原扫描已确认的到期时刻。
 // 返回：本次普通确认时刻、原物理范围及独立保护摘要；不发布信号或变更普通根。
-func (s *runtimeProfileState) readMissingNativeFanoutRun(ctx context.Context, k *Keyspace, run RunRecordDescription, observed int64) (*missingNativeFanoutProof, error) {
+func (s *runtimeProfileState) readDueNativeFanoutRun(ctx context.Context, k *Keyspace, run RunRecordDescription, due, observed int64) (*nativeFanoutWaitingProof, error) {
 	index, indexErr := k.Shard(run.Shard)
 	key, keyErr := k.Run(run.Shard, run.RunID)
 	definition, definitionErr := k.Job(run.Shard, run.JobName)
 	derived, identityErr := FanoutID(run.RunID, int64(run.RootAttempt))
+	state, stateErr := run.State.WireName()
 	if indexErr != nil || keyErr != nil || definitionErr != nil || identityErr != nil || derived != run.FanoutID ||
-		!canonicalRunID(run.SnapshotID) || run.Owner == "" {
+		!canonicalRunID(run.SnapshotID) || stateErr != nil {
 		return nil, ErrFanoutInitialDeliveryRecord
 	}
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
 	}
 	attempt := strconv.FormatInt(int64(run.RootAttempt), 10)
-	cutoff := strconv.FormatInt(run.CreateDeadlineAt, 10)
+	cutoff := strconv.FormatInt(due, 10)
 	keys := []string{key, index.Waiting, index.Leases, index.Running, index.Fences, definition.Definition, index.Visible, definition.WaitQueue}
-	args := []any{run.RunID, run.JobName, run.Qualifier, run.FanoutID, run.SnapshotID, attempt, run.AttemptToken, run.Owner, cutoff, strconv.FormatInt(observed, 10)}
-	raw, err := s.layout.source.client.Eval(ctx, readNativeAbsentFanoutWaitScript, keys, args...).Result()
+	args := []any{run.RunID, run.JobName, run.Qualifier, run.FanoutID, run.SnapshotID, attempt, run.AttemptToken, run.Owner,
+		cutoff, strconv.FormatInt(observed, 10), state, strconv.FormatInt(run.CreateDeadlineAt, 10)}
+	raw, err := s.layout.source.client.Eval(ctx, readDueNativeFanoutWaitScript, keys, args...).Result()
 	if ctx.Err() != nil {
 		return nil, ErrLayoutContext
 	}
@@ -232,7 +258,7 @@ func (s *runtimeProfileState) readMissingNativeFanoutRun(ctx context.Context, k 
 	}
 	intent := framedJobDigest(run.Qualifier, run.Namespace, run.FanoutID, run.RunID, run.JobName, attempt,
 		run.SnapshotID, strconv.FormatInt(total, 10), cutoff, run.AttemptToken, run.Owner)
-	return &missingNativeFanoutProof{
+	return &nativeFanoutWaitingProof{
 		shardTotal: total,
 		ordinaryAt: now,
 		intent:     hex.EncodeToString(intent[:]),
@@ -249,7 +275,7 @@ func (s *runtimeProfileState) readMissingNativeFanoutRun(ctx context.Context, k 
 // - pending：发送异常时用来保留可能的桶保护。
 // 返回：原屏障已确认，或实际桶先赢、存储不完整及写后结果未知。
 func (s *runtimeProfileState) sealMissingNativeFanout(ctx context.Context, k *Keyspace, run RunRecordDescription,
-	proof *missingNativeFanoutProof, budget int64, pending *error,
+	proof *nativeFanoutWaitingProof, budget int64, pending *error,
 ) error {
 	bucket, bucketErr := k.FanoutBucket(run.FanoutID)
 	root, rootErr := k.FanoutRoot(run.FanoutID)
@@ -324,7 +350,7 @@ func (s *runtimeProfileState) sealMissingNativeFanout(ctx context.Context, k *Ke
 // - pending：普通终态曾经送出后的可能责任。
 // 返回：真实普通完成或固定拒绝；已发送后结果无法确认时保留责任。
 func (s *runtimeProfileState) finishProtectedNativeAbsence(ctx context.Context, k *Keyspace, run RunRecordDescription,
-	proof *missingNativeFanoutProof, budget int64, pending *error,
+	proof *nativeFanoutWaitingProof, budget int64, pending *error,
 ) error {
 	terminal := &FanoutTerminalRecord{
 		description: FanoutTerminalDescription{

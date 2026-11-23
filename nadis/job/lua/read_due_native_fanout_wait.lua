@@ -1,4 +1,4 @@
--- 业务作用：从当前普通槽确认原生创建等待确实到期，交付保护原缺桶尝试的有界定位。
+-- 业务作用：从当前普通槽确认原生创建或子任务等待确实到期，交付同一尝试的有界定位。
 -- KEYS：Run、waiting、leases、running、fences、定义、visible 和 waitq。ARGV：本轮同一普通尝试与原扫描时刻。
 -- 返回：原分片数及普通时刻，或确定退出、独立合同及原记录拒绝。全程保留普通创建责任。
 local maximum = 9007199254740991
@@ -34,7 +34,11 @@ local function integer(value)
     return nil
 end
 
-if #KEYS ~= 8 or #ARGV ~= 10 then
+if #KEYS ~= 8 or #ARGV ~= 12 then
+    return {'RECORD'}
+end
+local creating = ARGV[11] == 'FANOUT_CREATING'
+if (not creating and ARGV[11] ~= 'WAITING_CHILDREN') or (creating and ARGV[8] == '') or (not creating and ARGV[8] ~= '') then
     return {'RECORD'}
 end
 for i, expected in ipairs({'hash', 'zset', 'zset', 'hash', 'hash', 'hash', 'zset', 'zset'}) do
@@ -46,7 +50,7 @@ for i, expected in ipairs({'hash', 'zset', 'zset', 'hash', 'hash', 'hash', 'zset
         return {'RECORD'}
     end
 end
-if field(run, 'state', 32) ~= 'FANOUT_CREATING' then
+if field(run, 'state', 32) ~= ARGV[11] then
     return {oversized and 'RECORD' or 'STALE'}
 end
 for _, name in ipairs({'fanoutIntentDigest', 'fanoutWaitingIntentDigest', 'fanoutCommitIntentDigest', 'fanoutRootCancelIntentDigest'}) do
@@ -54,7 +58,8 @@ for _, name in ipairs({'fanoutIntentDigest', 'fanoutWaitingIntentDigest', 'fanou
         return {'CONTRACT'}
     end
 end
-local names = {'runId', 'jobName', 'schedulerQualifier', 'fanoutId', 'snapshotId', 'rootAttempt', 'attemptToken', 'owner', 'createDeadlineAt'}
+local names = {'runId', 'jobName', 'schedulerQualifier', 'fanoutId', 'snapshotId', 'rootAttempt', 'attemptToken', 'owner',
+    creating and 'createDeadlineAt' or 'waitDeadlineAt'}
 for i, name in ipairs(names) do
     if field(run, name, #ARGV[i]) ~= ARGV[i] then
         return {oversized and 'RECORD' or 'STALE'}
@@ -67,13 +72,15 @@ local fence = integer(field(fences, ARGV[2], 16))
 local runRevision = integer(field(run, 'definitionRevision', 16))
 local revision = integer(field(definition, 'definitionRevision', 16))
 local occupied = field(running, ARGV[2], 32)
+local created = integer(ARGV[12])
 if not count or count < 1 or count > 1024 or not due or due <= 0 or not observed or observed < due or not token or token <= 0
         or not fence or fence < token or (occupied == ARGV[1] and fence ~= token)
         or not runRevision or runRevision <= 0 or not revision or revision < runRevision
         or field(run, 'attempt', 16) ~= ARGV[6] or field(definition, 'jobName', #ARGV[2]) ~= ARGV[2]
         or field(definition, 'schedulerQualifier', #ARGV[3]) ~= ARGV[3]
         or redis.call('ZSCORE', leases, ARGV[1]) or redis.call('ZSCORE', visible, ARGV[1])
-        or redis.call('ZSCORE', queue, ARGV[1]) or redis.call('HEXISTS', run, 'waitDeadlineAt') == 1 or oversized then
+        or redis.call('ZSCORE', queue, ARGV[1]) or (creating and redis.call('HEXISTS', run, 'waitDeadlineAt') == 1)
+        or not created or created <= 0 or field(run, 'createDeadlineAt', 16) ~= ARGV[12] or oversized then
     return {'RECORD'}
 end
 if tonumber(redis.call('ZSCORE', waiting, ARGV[1])) ~= due then
@@ -86,7 +93,7 @@ if not seconds or seconds < 0 or seconds % 1 ~= 0 or seconds > math.floor(maximu
     return {'RECORD'}
 end
 local now = seconds * 1000 + math.floor(micros / 1000)
--- 普通槽原等待未过期或时钟倒退时不向桶申请超时保护。
+-- 普通原截止已经由本槽真实时刻确认，否则不能发起桶保护。
 if now < observed or now > maximum then
     return {'RECORD'}
 end

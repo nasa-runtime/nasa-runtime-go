@@ -15,6 +15,15 @@ type initialDeliveryBucket struct {
 	description  FanoutInitialDeliveryWindowDescription
 	prepare      string
 	commitDigest string
+	beginDigest  string
+	planIntent   string
+	proof        string
+	proofDigest  string
+	priorBatches []fanoutDeliveryKnownBatch
+	snapshot     ClusterSnapshotDescription
+	snapshotWire string
+	waitIntent   string
+	rootFence    int64
 }
 
 // parseInitialDeliveryBucket 业务作用：复验原桶读出的唯一快照、提交佐证、已发前缀和下一段物理定位。
@@ -83,7 +92,22 @@ func (s *runtimeProfileState) parseInitialDeliveryBucket(k *Keyspace, root Fanou
 	} else if material[6] != "" || material[7] != "" || material[8] != "" {
 		return nil, ErrFanoutInitialDeliveryRecord
 	}
-	snapshot, err := parseInitialDeliverySnapshot(k, fields[15], root, snapshotID)
+	previous := make([]fanoutDeliveryKnownBatch, 0, len(prefix))
+	for index, raw := range prefix {
+		marker, ok := raw.(string)
+		if !ok || len(marker) == 0 || len(marker) > 256+45*int(cfg.FanoutDeliveryBatchSize) {
+			return nil, ErrFanoutInitialDeliveryRecord
+		}
+		previous = append(previous, fanoutDeliveryKnownBatch{
+			Index:  int32(index),
+			Marker: marker,
+		})
+	}
+	wire, ok := fields[15].(string)
+	if !ok {
+		return nil, ErrFanoutInitialDeliveryRecord
+	}
+	snapshot, err := parseInitialDeliverySnapshot(k, wire, root, snapshotID)
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +119,13 @@ func (s *runtimeProfileState) parseInitialDeliveryBucket(k *Keyspace, root Fanou
 	return &initialDeliveryBucket{
 		prepare:      material[2],
 		commitDigest: material[4],
+		beginDigest:  material[3],
+		planIntent:   material[6],
+		proof:        material[7],
+		proofDigest:  material[8],
+		priorBatches: previous,
+		snapshot:     snapshot,
+		snapshotWire: wire,
 		description: FanoutInitialDeliveryWindowDescription{
 			FanoutID:         root.FanoutID,
 			Bucket:           root.Bucket,
@@ -116,14 +147,13 @@ func (s *runtimeProfileState) parseInitialDeliveryBucket(k *Keyspace, root Fanou
 // parseInitialDeliverySnapshot 业务作用：核对首投原成员快照的规范字节与跨实现摘要，保护原目标顺序。
 // 参数说明：
 // - k：决定原快照摘要命名空间的 Keyspace。
-// - raw：原槽回执中的有界 Base64 快照。
+// - text：原槽回执中的有界 Base64 快照。
 // - root：读取目标时使用的原 Worker 及物理分片范围。
 // - id：原根持久保存的短快照身份。
 // 返回：原冻结快照或证据拒绝，历史成员不授予当前注册权威。
-func parseInitialDeliverySnapshot(k *Keyspace, raw any, root FanoutRootRecordDescription, id string) (ClusterSnapshotDescription, error) {
+func parseInitialDeliverySnapshot(k *Keyspace, text string, root FanoutRootRecordDescription, id string) (ClusterSnapshotDescription, error) {
 	var snapshot ClusterSnapshotDescription
-	text, ok := raw.(string)
-	if !ok || len(text) == 0 || len(text) > 2*1024*1024 {
+	if len(text) == 0 || len(text) > 2*1024*1024 {
 		return snapshot, ErrFanoutInitialDeliveryRecord
 	}
 	payload, err := base64.StdEncoding.Strict().DecodeString(text)
@@ -250,6 +280,7 @@ func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Ke
 		return ErrFanoutInitialDeliveryRecord
 	}
 	d.OrdinaryObservedAt, d.WaitDeadlineAt = now, wait
+	bucket.waitIntent, bucket.rootFence = intent, token
 	return nil
 }
 

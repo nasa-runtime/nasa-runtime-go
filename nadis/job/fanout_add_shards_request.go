@@ -110,17 +110,7 @@ func (p *RuntimeProfile) NewFanoutAddShardsRequest(begun *FanoutBeginResult, pay
 	// 批次数不先相加，避免极大合法批量配置在32位节点溢出后形成错误的分配预算。
 	batchCount := (len(members)-1)/batchSize + 1
 	batches := make([]*fanoutAddShardsBatchState, 0, batchCount)
-	parts := []string{
-		"fanout_shard_plan",
-		v.Qualifier,
-		v.Namespace,
-		origin,
-		strconv.FormatInt(r.prepared.description.AttemptToken, 10),
-		strconv.FormatInt(v.PreparedDeadlineAt, 10),
-		s.layout.description.Fingerprint,
-		s.description.Fingerprint,
-	}
-	parts = append(parts, v.Arguments[:]...)
+	parts := s.fanoutShardPlanDigestHeader(v, origin, r.prepared.description.AttemptToken)
 	for offset := 0; offset < len(members); offset += batchSize {
 		end := min(offset+batchSize, len(members))
 		keys := make([]string, 1, end-offset+1)
@@ -203,6 +193,26 @@ func (p *RuntimeProfile) NewFanoutAddShardsRequest(begun *FanoutBeginResult, pay
 		},
 		batches: batches,
 	}}, nil
+}
+
+// fanoutShardPlanDigestHeader 业务作用：使用同一准备身份为首建与接续复算冻结原完整分片计划的摘要前缀。
+// 参数说明：
+// - begin：持久提交所对应的原始有序参数和布局身份。
+// - origin：初次创建分片的原普通执行者。
+// - token：该执行者原开始创建前取得的普通根 fence。
+// 返回：供调用者按原物理顺序追加分片字段的独立摘要材料，不形成任何持久写资格。
+func (s *runtimeProfileState) fanoutShardPlanDigestHeader(begin FanoutBeginRequestDescription, origin string, token int64) []string {
+	parts := []string{
+		"fanout_shard_plan",
+		begin.Qualifier,
+		begin.Namespace,
+		origin,
+		strconv.FormatInt(token, 10),
+		strconv.FormatInt(begin.PreparedDeadlineAt, 10),
+		s.layout.description.Fingerprint,
+		s.description.Fingerprint,
+	}
+	return append(parts, begin.Arguments[:]...)
 }
 
 // Description 业务作用：显式交付完整分片计划的原身份、预算及批次规模，不隐式展开参数正文。

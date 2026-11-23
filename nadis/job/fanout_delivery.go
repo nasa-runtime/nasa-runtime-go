@@ -195,96 +195,136 @@ func (s *runtimeProfileState) readFanoutDeliveryMarkers(ctx context.Context) err
 // - proofBudgetMillis：原调用用于普通根证明及桶动作的有界剩余预算，不续期。
 // 返回：完整成功与不可变前批链，或确定零写拒绝；未知形状整体Unknown，不交付部分消息或游标。
 func parseFanoutDeliveryReply(raw any, batch *FanoutDeliveryBatchRequest, previous *fanoutDeliveryConfirmation, proofNow, proofBudgetMillis int64) (*FanoutDeliveryResult, error) {
+	p, v := batch.state, batch.description
+	bounds := fanoutDeliveryReceiptBounds{
+		total:        p.description.ShardTotal,
+		timeout:      p.description.Beginning.ReceiptTimeoutMillis,
+		committed:    p.waiting.description.CommittedAt,
+		waitDeadline: p.waiting.description.WaitDeadlineAt,
+		priorWaiting: p.description.WaitingConfirmation.RedisNow,
+		drift:        p.config.ClockDriftAllowanceMillis,
+		proofNow:     proofNow,
+		proofBudget:  proofBudgetMillis,
+	}
+	if previous != nil {
+		bounds.previousNow = previous.description.RedisNow
+	}
+	d, marker, err := parseFanoutDeliveryReceipt(raw, v, bounds)
+	if d == nil {
+		return nil, err
+	}
+	result := &FanoutDeliveryResult{description: d}
+	if err != nil {
+		return result, err
+	}
+	result.delivered = &fanoutDeliveryConfirmation{
+		plan:        p,
+		request:     v,
+		description: *d,
+		previous:    previous,
+		marker:      marker,
+	}
+	return result, nil
+}
+
+type fanoutDeliveryReceiptBounds struct {
+	total        int32
+	timeout      int64
+	committed    int64
+	waitDeadline int64
+	priorWaiting int64
+	previousNow  int64
+	drift        int64
+	proofNow     int64
+	proofBudget  int64
+}
+
+// parseFanoutDeliveryReceipt 业务作用：以同一持久回执合同确认原计划或接续计划提交的一批首投。
+// 参数说明：
+// - raw：原桶实际发布脚本的单次回复。
+// - batch：当前计划的精确范围和原批次摘要。
+// - bounds：已复验的提交时刻、原等待和本次两槽预算。
+// 返回：完整的有界结果和原批次账，或确定拒绝。回复异常时不交付部分结果。
+func parseFanoutDeliveryReceipt(raw any, batch FanoutDeliveryBatchRequestDescription, bounds fanoutDeliveryReceiptBounds) (*FanoutDeliveryResultDescription, string, error) {
 	fields, ok := raw.([]any)
 	if !ok || len(fields) == 0 || len(fields) > 7 {
-		return nil, ErrFanoutDeliveryUnknown
+		return nil, "", ErrFanoutDeliveryUnknown
 	}
 	name, ok := fields[0].(string)
 	if !ok || len(name) > 32 {
-		return nil, ErrFanoutDeliveryUnknown
+		return nil, "", ErrFanoutDeliveryUnknown
 	}
 	code, err := ParseFanoutDeliveryCode(name)
 	if err != nil || code == FanoutDeliveryRootRejected {
-		return nil, ErrFanoutDeliveryUnknown
+		return nil, "", ErrFanoutDeliveryUnknown
 	}
 	if code != FanoutDeliveryOK && code != FanoutDeliveryAdopted {
 		if len(fields) != 1 {
-			return nil, ErrFanoutDeliveryUnknown
+			return nil, "", ErrFanoutDeliveryUnknown
 		}
-		return &FanoutDeliveryResult{description: &FanoutDeliveryResultDescription{Code: code}}, ErrFanoutDeliveryRejected
+		return &FanoutDeliveryResultDescription{Code: code}, "", ErrFanoutDeliveryRejected
 	}
 	if len(fields) != 7 {
-		return nil, ErrFanoutDeliveryUnknown
+		return nil, "", ErrFanoutDeliveryUnknown
 	}
 	var numbers [4]int64
 	for i := range numbers {
 		text, ok := fields[i+1].(string)
 		if !ok || len(text) > 16 {
-			return nil, ErrFanoutDeliveryUnknown
+			return nil, "", ErrFanoutDeliveryUnknown
 		}
 		value, err := runRecordInteger(text)
 		if err != nil {
-			return nil, ErrFanoutDeliveryUnknown
+			return nil, "", ErrFanoutDeliveryUnknown
 		}
 		numbers[i] = value
 	}
-	p, v := batch.state, batch.description
 	now, at, deadline, next := numbers[0], numbers[1], numbers[2], numbers[3]
-	timeout := p.description.Beginning.ReceiptTimeoutMillis
+	timeout := bounds.timeout
 	if at <= 0 ||
 		now < at ||
-		now >= p.waiting.description.WaitDeadlineAt ||
-		now < p.description.WaitingConfirmation.RedisNow-p.config.ClockDriftAllowanceMillis ||
+		now >= bounds.waitDeadline ||
+		now < bounds.priorWaiting-bounds.drift ||
 		at > MaxPersistentInteger-timeout ||
 		deadline != at+timeout ||
-		next != int64(v.Start+v.Count) ||
+		next != int64(batch.Start+batch.Count) ||
 		(code == FanoutDeliveryOK && now != at) {
-		return nil, ErrFanoutDeliveryUnknown
+		return nil, "", ErrFanoutDeliveryUnknown
 	}
-	if at < p.waiting.description.CommittedAt ||
-		at < p.description.WaitingConfirmation.RedisNow-p.config.ClockDriftAllowanceMillis ||
-		now < proofNow-p.config.ClockDriftAllowanceMillis ||
-		now-proofNow > proofBudgetMillis+p.config.ClockDriftAllowanceMillis ||
-		(previous != nil && now < previous.description.RedisNow) {
-		return nil, ErrFanoutDeliveryUnknown
+	if at < bounds.committed ||
+		at < bounds.priorWaiting-bounds.drift ||
+		now < bounds.proofNow-bounds.drift ||
+		now-bounds.proofNow > bounds.proofBudget+bounds.drift ||
+		now < bounds.previousNow {
+		return nil, "", ErrFanoutDeliveryUnknown
 	}
 	messages, ok := fields[5].([]any)
-	if !ok || len(messages) != int(v.Count) {
-		return nil, ErrFanoutDeliveryUnknown
+	if !ok || len(messages) != int(batch.Count) {
+		return nil, "", ErrFanoutDeliveryUnknown
 	}
 	ids := make([]string, len(messages))
 	for i, value := range messages {
 		id, ok := value.(string)
 		if !ok || !manualFireStreamID(id) {
-			return nil, ErrFanoutDeliveryUnknown
+			return nil, "", ErrFanoutDeliveryUnknown
 		}
 		ids[i] = id
 	}
 	marker, ok := fields[6].(string)
 	if !ok || len(marker) > 128*1024 {
-		return nil, ErrFanoutDeliveryUnknown
+		return nil, "", ErrFanoutDeliveryUnknown
 	}
-	expected, err := json.Marshal([]any{v.IntentDigest, strconv.FormatInt(at, 10), strconv.FormatInt(deadline, 10), strconv.FormatInt(next, 10), ids})
+	expected, err := json.Marshal([]any{batch.IntentDigest, strconv.FormatInt(at, 10), strconv.FormatInt(deadline, 10), strconv.FormatInt(next, 10), ids})
 	if err != nil || marker != string(expected) {
-		return nil, ErrFanoutDeliveryUnknown
+		return nil, "", ErrFanoutDeliveryUnknown
 	}
-	d := FanoutDeliveryResultDescription{
+	return &FanoutDeliveryResultDescription{
 		Code:              code,
 		RedisNow:          now,
 		DeliveredAt:       at,
 		ReceiptDeadlineAt: deadline,
 		NextCursor:        int32(next),
-		Completed:         next == int64(p.description.ShardTotal),
+		Completed:         next == int64(bounds.total),
 		MessageIDs:        ids,
-	}
-	return &FanoutDeliveryResult{
-		description: &d,
-		delivered: &fanoutDeliveryConfirmation{
-			plan:        p,
-			request:     v,
-			description: d,
-			previous:    previous,
-			marker:      marker,
-		},
-	}, nil
+	}, marker, nil
 }

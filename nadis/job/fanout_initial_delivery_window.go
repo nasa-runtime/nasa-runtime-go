@@ -74,9 +74,12 @@ func (p *RuntimeProfile) ReadFanoutInitialDeliveryWindow(ctx context.Context, ro
 			window, err = nil, ErrFanoutInitialDeliveryRead
 		}
 	}()
-	window, err = s.readFanoutInitialDeliveryWindow(ctx, *root.description)
+	bucket, err := s.readFanoutInitialDeliveryWindow(ctx, *root.description)
 	completed = true
-	return window, err
+	if err != nil || bucket == nil {
+		return nil, err
+	}
+	return &FanoutInitialDeliveryWindow{description: bucket.description}, nil
 }
 
 // readFanoutInitialDeliveryWindow 业务作用：在同一已占用来源预算内，先读取同桶原范围，再从普通槽复验其等待期限。
@@ -84,7 +87,7 @@ func (p *RuntimeProfile) ReadFanoutInitialDeliveryWindow(ctx context.Context, ro
 // - ctx：两个槽共享的剩余期限。
 // - root：已核对私有来源的开放根和已观察游标。
 // 返回：两个槽均确认的只读范围，或保留原失败。已投递完毕交付空结果。
-func (s *runtimeProfileState) readFanoutInitialDeliveryWindow(ctx context.Context, root FanoutRootRecordDescription) (*FanoutInitialDeliveryWindow, error) {
+func (s *runtimeProfileState) readFanoutInitialDeliveryWindow(ctx context.Context, root FanoutRootRecordDescription) (*initialDeliveryBucket, error) {
 	k := &Keyspace{state: s.layout.keyspace}
 	keys, args, err := s.fanoutInitialDeliveryWindowPacket(k, root)
 	if err != nil {
@@ -111,7 +114,7 @@ func (s *runtimeProfileState) readFanoutInitialDeliveryWindow(ctx context.Contex
 	if err := s.readInitialDeliveryWait(ctx, k, root, bucket, started); err != nil {
 		return nil, err
 	}
-	return &FanoutInitialDeliveryWindow{description: bucket.description}, nil
+	return bucket, nil
 }
 
 // fanoutInitialDeliveryWindowPacket 业务作用：从原游标派生有限范围的同桶读取身份，避免接收任意分片地址。

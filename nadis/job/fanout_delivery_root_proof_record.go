@@ -192,10 +192,39 @@ func (s *runtimeProfileState) parseFanoutDeliveryRootProof(request *fanoutAccept
 func (s *runtimeProfileState) validateFanoutDeliveryRootProof(request *fanoutAcceptRequestState, proof fanoutDeliveryRootProof, metadata [8]string) error {
 	d := request.description
 	n := d.Notification
+	return s.validateFanoutDeliveryProofCoordinates(proof, metadata, fanoutDeliveryProofCoordinates{
+		rootRunID:        d.RootRunID,
+		fanoutID:         n.FanoutID,
+		snapshotID:       d.SnapshotID,
+		originExecutorID: d.OriginExecutorID,
+		qualifier:        n.Receiver.Qualifier,
+		shardTotal:       d.ShardTotal,
+		seq:              n.Seq,
+	})
+}
+
+type fanoutDeliveryProofCoordinates struct {
+	rootRunID        string
+	fanoutID         string
+	snapshotID       string
+	originExecutorID string
+	qualifier        string
+	shardTotal       int32
+	seq              int64
+}
+
+// validateFanoutDeliveryProofCoordinates 业务作用：从持久与当前来源坐标共同复验普通根证明，供接收和发布恢复使用。
+// 参数说明：
+// - proof：已通过完整规范字节和摘要检查的原证明。
+// - metadata：同一根已核对的提交、路由与投递游标。
+// - coordinates：调用入口约束的原 Run、Fanout 和物理范围。
+// 返回：原证明恰好属于当前根及布局时成功，所有路由均重新派生；本次验证不授予当前普通根等待资格。
+func (s *runtimeProfileState) validateFanoutDeliveryProofCoordinates(proof fanoutDeliveryRootProof, metadata [8]string, coordinates fanoutDeliveryProofCoordinates) error {
 	a := proof.Arguments
 	if proof.Config != s.description.Config || proof.LayoutFingerprint != s.layout.description.Fingerprint || proof.RuntimeFingerprint != s.description.Fingerprint ||
-		a[0] != d.RootRunID || a[18] != a[0] || a[1] != n.FanoutID || a[21] != a[1] || a[22] != d.SnapshotID || a[19] != d.OriginExecutorID || a[26] != metadata[2] ||
-		a[23] != strconv.FormatInt(int64(d.ShardTotal), 10) || a[28] != n.Receiver.Qualifier || a[3] != "COMMITTED" || a[4] != "" || a[6] != "" {
+		a[0] != coordinates.rootRunID || a[18] != a[0] || a[1] != coordinates.fanoutID || a[21] != a[1] ||
+		a[22] != coordinates.snapshotID || a[19] != coordinates.originExecutorID || a[26] != metadata[2] ||
+		a[23] != strconv.FormatInt(int64(coordinates.shardTotal), 10) || a[28] != coordinates.qualifier || a[3] != "COMMITTED" || a[4] != "" || a[6] != "" {
 		return ErrFanoutDeliveryProofSource
 	}
 	var numbers [37]int64
@@ -239,7 +268,8 @@ func (s *runtimeProfileState) validateFanoutDeliveryRootProof(request *fanoutAcc
 	}
 	shard, err := runRecordInteger(metadata[3])
 	cursor, cursorErr := runRecordInteger(metadata[7])
-	if err != nil || cursorErr != nil || shard != int64(proof.RootScheduleShard) || cursor <= n.Seq || cursor > int64(d.ShardTotal) {
+	if err != nil || cursorErr != nil || shard != int64(proof.RootScheduleShard) ||
+		cursor <= coordinates.seq || cursor > int64(coordinates.shardTotal) {
 		return ErrFanoutDeliveryProofRecord
 	}
 	k := &Keyspace{state: s.layout.keyspace}
@@ -255,7 +285,7 @@ func (s *runtimeProfileState) validateFanoutDeliveryRootProof(request *fanoutAcc
 	if err != nil {
 		return ErrFanoutDeliveryProofSource
 	}
-	root, err := k.Run(routed, d.RootRunID)
+	root, err := k.Run(routed, coordinates.rootRunID)
 	if err != nil {
 		return ErrFanoutDeliveryProofSource
 	}

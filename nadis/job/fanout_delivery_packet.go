@@ -202,33 +202,9 @@ func (s *runtimeProfileState) fanoutDeliveryPacket(batch *FanoutDeliveryBatchReq
 			return nil, nil, ErrFanoutDeliveryRequest
 		}
 	}
-	// 大正文已是原计划冻结的标准Base64，JSON不会再转义它；先剥离正文核对准确编码预算，避免完整Marshal后才发现超量。
-	bounded := packet
-	bounded.Root = make(map[string]string, len(packet.Root))
-	for name, value := range packet.Root {
-		bounded.Root[name] = value
-	}
-	encodedBytes := len(bounded.Root["snapshotPayload"])
-	if encodedBytes > MaxFanoutDeliveryPlanBytes {
-		return nil, nil, ErrFanoutDeliveryRequest
-	}
-	bounded.Root["snapshotPayload"] = ""
-	bounded.Members = make([][]string, len(packet.Members))
-	for i, member := range packet.Members {
-		if len(member) != 15 || len(member[14]) > MaxFanoutDeliveryPlanBytes-encodedBytes {
-			return nil, nil, ErrFanoutDeliveryRequest
-		}
-		encodedBytes += len(member[14])
-		bounded.Members[i] = append([]string{}, member...)
-		bounded.Members[i][14] = ""
-	}
-	metadata, err := json.Marshal(bounded)
-	if err != nil || len(metadata) > MaxFanoutDeliveryPlanBytes-encodedBytes {
-		return nil, nil, ErrFanoutDeliveryRequest
-	}
-	body, err := json.Marshal(packet)
-	if err != nil || len(body) > MaxFanoutDeliveryPlanBytes || len(packet.Members) != int(packet.Total) {
-		return nil, nil, ErrFanoutDeliveryRequest
+	body, err := marshalFanoutDeliveryPacket(packet)
+	if err != nil {
+		return nil, nil, err
 	}
 	keys := append([]string{}, batch.description.Keys...)
 	keys = append(keys, w.committed.request.Keys[1], w.committed.request.Keys[2])
@@ -239,12 +215,48 @@ func (s *runtimeProfileState) fanoutDeliveryPacket(batch *FanoutDeliveryBatchReq
 	if err != nil {
 		return nil, nil, ErrFanoutDeliveryRequest
 	}
-	// 已接收前缀的ready必须与原receipt互斥且分数精确；显式传同桶键以保留Cluster键声明。
+	// 已接收前缀的 Ready 必须与原回执互斥且分数精确，显式传同桶键以保留 Cluster 键声明。
 	keys = append(keys, indices.Ready, indices.Leases)
 	args := make([]any, 0, len(batch.description.Arguments)+1)
 	for _, v := range batch.description.Arguments {
 		args = append(args, v)
 	}
-	args = append(args, string(body))
+	args = append(args, body)
 	return keys, args, nil
+}
+
+// marshalFanoutDeliveryPacket 业务作用：在形成共享首投命令之前核对全部原正文与控制字段的编码预算。
+// 参数说明：
+// - packet：已经按原范围冻结的发布材料。
+// 返回：有界完整 JSON 或输入拒绝，过量正文不会先被整体编码。
+func marshalFanoutDeliveryPacket(packet fanoutDeliveryPacket) (string, error) {
+	// 大正文已是原计划冻结的标准Base64，JSON不会再转义它；先剥离正文核对准确编码预算，避免完整Marshal后才发现超量。
+	bounded := packet
+	bounded.Root = make(map[string]string, len(packet.Root))
+	for name, value := range packet.Root {
+		bounded.Root[name] = value
+	}
+	encodedBytes := len(bounded.Root["snapshotPayload"])
+	if encodedBytes > MaxFanoutDeliveryPlanBytes {
+		return "", ErrFanoutDeliveryRequest
+	}
+	bounded.Root["snapshotPayload"] = ""
+	bounded.Members = make([][]string, len(packet.Members))
+	for i, member := range packet.Members {
+		if len(member) != 15 || len(member[14]) > MaxFanoutDeliveryPlanBytes-encodedBytes {
+			return "", ErrFanoutDeliveryRequest
+		}
+		encodedBytes += len(member[14])
+		bounded.Members[i] = append([]string{}, member...)
+		bounded.Members[i][14] = ""
+	}
+	metadata, err := json.Marshal(bounded)
+	if err != nil || len(metadata) > MaxFanoutDeliveryPlanBytes-encodedBytes {
+		return "", ErrFanoutDeliveryRequest
+	}
+	body, err := json.Marshal(packet)
+	if err != nil || len(body) > MaxFanoutDeliveryPlanBytes || len(packet.Members) != int(packet.Total) {
+		return "", ErrFanoutDeliveryRequest
+	}
+	return string(body), nil
 }

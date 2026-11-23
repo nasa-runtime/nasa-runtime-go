@@ -4,13 +4,20 @@ import (
 	"context"
 	_ "embed"
 	"strconv"
+	"strings"
 )
 
 //go:embed lua/advance_native_fanout_cancellation.lua
 var advanceNativeFanoutCancellationScript string
 
 //go:embed lua/advance_native_fanout_creation_cancel.lua
-var advanceNativeFanoutCreationCancelScript string
+var advanceNativeFanoutCreationCancelTemplate string
+
+//go:embed lua/read_uncommitted_fanout_cancel_shards.lua
+var readUncommittedFanoutCancelShardsScript string
+
+var advanceNativeFanoutCreationCancelScript = strings.Replace(advanceNativeFanoutCreationCancelTemplate,
+	"-- UNCOMMITTED_CANCEL_SHARDS", readUncommittedFanoutCancelShardsScript, 1)
 
 // sweepNativeFanoutCancellation 业务作用：按原生根关闭后的当前游标执行一个到期批次，保留其它取消合同。
 // 参数说明：

@@ -144,7 +144,7 @@ type fanoutOrdinaryOutcome struct {
 // fanoutRootFinishPacket 业务作用：把同一桶结果绑定到原普通槽的固定键与跨节点时钟预算。
 // 参数说明：
 // - k：来源与布局已经冻结的 Keyspace。
-// - terminal：同一次桶内核验取得的终态，原生创建失败须附原完成事件。
+// - terminal：同一次桶内核验取得的终态，原生提交前终态须附原完成事件。
 // - budget：复验开始前的剩余预算毫秒，不为后续普通槽重置。
 // 返回：同槽键、固定控制参数与预期普通根结果。派生失败不发送任何写入。
 func (s *runtimeProfileState) fanoutRootFinishPacket(k *Keyspace, terminal *FanoutTerminalRecord, budget int64) ([]string, []any, fanoutOrdinaryOutcome, error) {
@@ -192,7 +192,7 @@ func (s *runtimeProfileState) fanoutRootFinishPacket(k *Keyspace, terminal *Fano
 	count := strconv.FormatInt(int64(v.ShardTotal), 10)
 	identity := []string{v.Qualifier, v.Namespace, v.FanoutID, v.RootRunID, v.RootJobName, attempt, count,
 		stateName, finish.errorType, v.CancelReason, strconv.FormatInt(v.FinishedAt, 10), strconv.FormatInt(v.ExpireAt, 10)}
-	if v.CreationTimedOut {
+	if v.CreationTimedOut || v.CreationCancelled {
 		identity = append(identity, terminal.creation.snapshotID, terminal.creation.eventID, strconv.FormatInt(terminal.creation.built, 10))
 	}
 	intent := framedJobDigest(identity...)
@@ -203,6 +203,8 @@ func (s *runtimeProfileState) fanoutRootFinishPacket(k *Keyspace, terminal *Fano
 		strconv.FormatInt(config.CompletionMaxLen, 10), count}
 	if v.CreationTimedOut {
 		args = append(args, "NATIVE_CREATION", terminal.creation.snapshotID, terminal.creation.eventID)
+	} else if v.CreationCancelled {
+		args = append(args, "NATIVE_CREATION_CANCEL", terminal.creation.snapshotID, terminal.creation.eventID)
 	}
 	return keys, args, finish, nil
 }

@@ -108,66 +108,21 @@ if now < created or now < due or now < observed or now > maximum - retention the
     return {'RECORD'}
 end
 
-local realCount, actions = 0, {}
-for seq = 0, total - 1 do
-    local shard = KEYS[8 + seq]
-    local coordinate = tostring(seq)
-    local member = ARGV[1] .. ':' .. coordinate
-    if redis.call('ZSCORE', receipts, member) or redis.call('ZSCORE', ready, member) or redis.call('ZSCORE', leases, member) then
-        -- 尚未提交的范围不能出现实际执行索引，不能以空位置解释它们的来源。
-        return {'UNSETTLED'}
-    end
-    local shardKind = redis.call('TYPE', shard).ok
-    if shardKind == 'hash' then
-        local state = field(shard, 'state', 32)
-        local finished = integer(field(shard, 'finishedAt', 16))
-        local previous = seq < cursor
-        if previous and (state ~= 'CANCELLED' or not finished or finished <= 0 or finished > now
-                or field(shard, 'resultCode', 16) ~= 'CANCELLED' or field(shard, 'owner', 0) ~= '' or field(shard, 'leaseUntil', 0) ~= '') then
-            return {'RECORD'}
-        end
-        if not previous and (state ~= 'AWAITING_RECEIPT' or field(shard, 'finishedAt', 16)) then
-            return {'RECORD'}
-        end
-        local storedID = field(shard, 'fanoutId', 32)
-        if previous and not storedID then
-            -- 原生旧取消可能为未建位置写入最小终态。仅采用确切的旧形态，不让它代表已有实际分片。
-            if redis.call('HLEN', shard) ~= 6 or field(shard, 'errorType', 4096) ~= reason then
-                return {'RECORD'}
-            end
-        else
-            local expected = {ARGV[1], ARGV[2], snapshot, ARGV[6], ARGV[7], coordinate, coordinate, ARGV[17 + seq], '0', '1', '0'}
-            local names = {'fanoutId', 'rootRunId', 'snapshotId', 'schedulerQualifier', 'shardTotal', 'seq', 'shardIndex',
-                'executionKey', 'assignmentEpoch', 'assignmentCount', 'attempt'}
-            for i, name in ipairs(names) do
-                if field(shard, name, #expected[i]) ~= expected[i] then
-                    return {'RECORD'}
-                end
-            end
-            for _, name in ipairs({'owner', 'leaseUntil', 'inboxMessageId', 'attemptToken', 'startVisibleAt', 'receiptDeadlineAt'}) do
-                if redis.call('HSTRLEN', shard, name) > 0 then
-                    return {'RECORD'}
-                end
-            end
-            realCount = realCount + 1
-            if not previous and seq < cursor + count then
-                actions[#actions + 1] = shard
-            end
-        end
-    elseif shardKind ~= 'none' then
-        return {'RECORD'}
-    end
-end
-if oversized or realCount ~= built then
-    return {'RECORD'}
+-- UNCOMMITTED_CANCEL_SHARDS
+local rejection, actions = inspectUncommittedCancellation(snapshot, now, cursor, total, built, reason, 17)
+if rejection then
+    return {rejection}
 end
 local nowText = string.format('%.0f', now)
 -- 根此前已关闭执行，先持久未决标记，再核销本批真实分片与从未建立的逻辑位置。
 redis.call('HSET', root, 'nativeCancellationPendingCursor', ARGV[8])
 local actionReason = reason == '' and 'CANCEL_REQUESTED' or reason
-for _, shard in ipairs(actions) do
-    redis.call('HSET', shard, 'state', 'CANCELLED', 'finishedAt', nowText,
-        'resultCode', 'CANCELLED', 'errorType', actionReason, 'owner', '', 'leaseUntil', '')
+for position = cursor + 1, cursor + count do
+    local shard = actions[position]
+    if shard then
+        redis.call('HSET', shard, 'state', 'CANCELLED', 'finishedAt', nowText,
+            'resultCode', 'CANCELLED', 'errorType', actionReason, 'owner', '', 'leaseUntil', '')
+    end
 end
 local nextCursor = cursor + count
 redis.call('HSET', root, 'cancelledCount', tostring(nextCursor), 'cancelCursor', tostring(nextCursor))

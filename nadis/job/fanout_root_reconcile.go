@@ -134,15 +134,25 @@ func (s *runtimeProfileState) markFanoutRootReconciled(ctx context.Context, fini
 	script := markFanoutRootReconciledScript
 	var keys []string
 	var args []any
-	if v.CreationTimedOut {
+	if v.CreationTimedOut || v.CreationCancelled {
 		script = nativeFanoutCreationTerminalScript
 		keys, args, err = s.nativeFanoutCreationTerminalPacket(k, v, "RECONCILE")
 		if err != nil {
 			return empty, err
 		}
+		if v.CreationCancelled {
+			script = nativeFanoutCreationCancelTerminalScript
+			args = append(args, v.CancelReason)
+		}
 		proof := current.creation
 		args = append(args, strconv.FormatInt(v.FinishedAt, 10), proof.snapshotID, proof.eventID, strconv.FormatInt(proof.built, 10),
 			strconv.FormatInt(fact.RedisNow, 10), strconv.FormatInt(fact.FinishedAt, 10), strconv.FormatInt(budget, 10), strconv.FormatInt(v.RedisNow, 10))
+		if v.CreationCancelled {
+			keys, args, err = appendNativeCreationCancelRange(k, v, keys, args)
+			if err != nil {
+				return empty, err
+			}
+		}
 	} else {
 		keys, args, err = s.fanoutTerminalPacket(k, v)
 		if err != nil {

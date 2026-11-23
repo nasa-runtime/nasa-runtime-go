@@ -5,7 +5,9 @@
 local maximum = 9007199254740991
 local root, queue, completion, definition = KEYS[1], KEYS[5], KEYS[6], KEYS[7]
 local nativeAbsence = #ARGV == 26 and ARGV[21] == 'NATIVE_ABSENT'
-local nativeCreation = nativeAbsence or ((#ARGV == 23 or #ARGV == 24 and ARGV[24] == 'OBSERVE') and ARGV[21] == 'NATIVE_CREATION')
+local hasCreationProof = #ARGV == 23 or #ARGV == 24 and ARGV[24] == 'OBSERVE'
+local nativeCreationCancel = hasCreationProof and ARGV[21] == 'NATIVE_CREATION_CANCEL'
+local nativeCreation = nativeAbsence or nativeCreationCancel or hasCreationProof and ARGV[21] == 'NATIVE_CREATION'
 local observeOnly = #ARGV == 21 and ARGV[21] == 'OBSERVE' or nativeCreation and #ARGV == 24
 if #KEYS ~= 10 or (#ARGV ~= 20 and not observeOnly and not nativeCreation) then
     return {'LIMIT'}
@@ -97,7 +99,8 @@ if field(root, 'attempt', 16) ~= ARGV[3] or field(definition, 'jobName', #ARGV[8
     return {overLimit and 'LIMIT' or 'STALE'}
 end
 if nativeCreation then
-    if bucketState ~= 'FAILED' or errorType ~= 'FANOUT_CREATE_TIMEOUT' or #ARGV[22] ~= 32
+    if (nativeCreationCancel and bucketState ~= 'CANCELLED')
+            or (not nativeCreationCancel and (bucketState ~= 'FAILED' or errorType ~= 'FANOUT_CREATE_TIMEOUT')) or #ARGV[22] ~= 32
             or not string.match(ARGV[22], '^[0-9a-f]+$')
             or (nativeAbsence and (#ARGV[23] ~= 64 or not string.match(ARGV[23], '^[0-9a-f]+$')))
             or (not nativeAbsence and not string.match(ARGV[23], '^[0-9]+%-[0-9]+$'))
@@ -145,7 +148,7 @@ if state == 'SUCCEEDED' or state == 'FAILED' or state == 'CANCELLED' then
     local finishedText, expireText = string.format('%.0f', finished), string.format('%.0f', finished + retention)
     if not pending and not completed and not event then
         -- 另一运行时的同一终态沿原结果只读采用。Java 把 FanoutID 用作摘要，Rust 保留原取消原因。
-        local nativeExpired = nativeCreation and summary == 'fanout root was not committed before create deadline'
+        local nativeExpired = nativeCreation and not nativeCreationCancel and summary == 'fanout root was not committed before create deadline'
         local nativeCutoff = nativeExpired and integer(field(root, 'createDeadlineAt', 16))
         if summary ~= ARGV[7] and summary ~= ARGV[2] and (not nativeCutoff or nativeCutoff <= 0 or finished < nativeCutoff) then
             return {'INTENT_MISMATCH'}

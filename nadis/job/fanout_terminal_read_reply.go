@@ -16,6 +16,8 @@ func (s *runtimeProfileState) parseFanoutTerminal(raw any, root *FanoutRootRecor
 			return nil, ErrFanoutRootSource
 		case "COORDINATION":
 			return nil, ErrFanoutTerminalCoordination
+		case "UNCOMMITTED_CANCEL":
+			return nil, errNativeCreationCancellation
 		default:
 			return nil, ErrFanoutRootRecord
 		}

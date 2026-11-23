@@ -1479,7 +1479,7 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 原生已提交根处于 `CANCELLING` 时，根看门按当前取消游标接续一个批次。未运行分片的当前消息按原物理归属撤销，运行中的分片只接收首次协作信号并保留 owner 和租约。全部分片真实退出后，根看门确认终态、完成事件和回收期限。`NativeCancellationBatches` 和 `NativeCancellationsCompleted` 分别统计本轮确认批次和结束的根。
 
-原生根在提交前进入 `CANCELLING` 时，根看门核对无投递、无执行租约的原创建范围。已经建立的分片保存真实取消结果，旧运行时的最小终态占位保持原样，未建位置只计入逻辑取消进度。末批发布根取消结果及固定保留期限，普通根和回收继续由创建协调流程处理。
+原生根在提交前进入 `CANCELLING` 时，根看门核对无投递、无执行租约的原创建范围。已经建立的分片保存真实取消结果，旧运行时的最小终态占位保持原样，未建位置只计入逻辑取消进度。末批发布根取消结果及固定保留期限。`CreationCancelled` 标识这个终态，`CancelledCount` 包含原声明中的未建位置。普通根核对同一原生创建、快照及完成事件后，沿原取消原因结束，持久完成后才标记对账。物理回收通过创建取消的协调流程处理。
 
 普通 `WAITING_CHILDREN` 到达固定截止时，`SweepWaiting` 核对原等待 Run、索引和真实原生桶提交，在桶内开启 `CANCELLING` 并记录 `WAIT_TIMEOUT`。`CancellationsProtected` 统计本次关闭，`CancellationsAdopted` 统计此前已经关闭且沿用原取消原因的根。根看门在后续轮次推进分片，实际结束后才把普通根回填为失败。终态与缺桶继续由当前原协调流程处理。
 

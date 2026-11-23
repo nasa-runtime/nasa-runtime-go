@@ -10,6 +10,8 @@ import (
 
 var ErrFanoutTerminalCoordination = errors.New("nadis/job: fanout terminal requires its original coordination path")
 
+var errNativeCreationCancellation = errors.New("nadis/job: native fanout cancelled before commit")
+
 //go:embed lua/read_fanout_terminal.lua
 var readFanoutTerminalScript string
 
@@ -37,19 +39,21 @@ type FanoutTerminalDescription struct {
 	RedisNow          int64
 	// CreationTimedOut 表示桶从未提交；此时计数不包含桶内尚未运行的分片。
 	CreationTimedOut bool `json:"CreationTimedOut,omitempty"`
+	// CreationCancelled 表示在提交前取消；CancelledCount 包含原声明中从未建立的逻辑位置。
+	CreationCancelled bool `json:"CreationCancelled,omitempty"`
 }
 
 type FanoutTerminalRecord struct {
 	profile     *runtimeProfileState
 	description FanoutTerminalDescription
-	creation    nativeFanoutCreationTimeoutProof
+	creation    nativeFanoutCreationProof
 }
 
 // ReadFanoutTerminal 业务作用：在同一桶内验证已结束的分片及根结果，为普通根的后续结果回填提供持久事实。
 // 参数说明：
 // - ctx：存活且剩余最多30秒的预算，覆盖确认、根定位、单槽观察、解释和诊断。
 // - fanoutID：从原普通根和 attempt 派生的规范 Fanout 身份。
-// 返回：完整分片终态或确认的原生创建超时。根缺席或未终态时为空，独立创建和取消沿原控制路径处理；事实矛盾时拒绝。
+// 返回：完整分片终态或已确认的原生创建超时与提交前取消。根缺席或未终态时为空，独立创建和取消沿原控制路径处理。
 func (p *RuntimeProfile) ReadFanoutTerminal(ctx context.Context, fanoutID string) (record *FanoutTerminalRecord, err error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
@@ -128,7 +132,7 @@ func (s *runtimeProfileState) readFanoutTerminal(ctx context.Context, k *Keyspac
 		return nil, ErrFanoutRootRead
 	}
 	terminal, err := s.parseFanoutTerminal(raw, v)
-	if err == ErrFanoutTerminalCoordination && v.State == FanoutRootFailed {
+	if err == ErrFanoutTerminalCoordination && v.State == FanoutRootFailed || err == errNativeCreationCancellation {
 		return s.readNativeFanoutCreationTerminal(ctx, k, v)
 	}
 	return terminal, err

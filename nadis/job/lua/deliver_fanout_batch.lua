@@ -383,7 +383,7 @@ for seq = 0, total - 1 do
         local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or class) and startDelay or nil
         local leaseDuration = state == 'RUNNING' and lease or nil
         if (state ~= 'AWAITING_RECEIPT' and not receiveDelay) or not reassignedHandoff(key, epoch, fences[seq], now, tonumber(published[3]),
-                tonumber(p.ReceiptTimeout), score, readyScore, leaseScore, receiveDelay, leaseDuration, class and state) then
+                tonumber(p.ReceiptTimeout), score, readyScore, leaseScore, receiveDelay, leaseDuration, state) then
             return {failure or 'STORAGE_MISMATCH'}
         end
         if class then

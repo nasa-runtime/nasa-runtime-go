@@ -28,10 +28,10 @@ local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, CANCELL
 -- - leaseScore：本片当前租约索引分数或缺席。
 -- - receiveDelay：已接收的代次须提供原接收至 Ready 的确定间隔；无此参数时仅接受待接收形态。
 -- - leaseDuration：观察正在执行的代次时需提供原租约窗口；其它状态传 nil。
--- - terminalState：观察执行终态时提供当前状态，用于核对实际结果和三种活动索引的退出。
+-- - observedState：兄弟推进时提供持久状态，用于区分同代次业务重试、终态和首次交接。
 -- 返回：当前改派控制字段与其索引完整时为 true，仅读取有限控制字段，不确认消息或刷新租约。
 local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptScore, readyScore, leaseScore,
-        receiveDelay, leaseDuration, terminalState)
+        receiveDelay, leaseDuration, observedState)
     local assignments = reassignmentInteger(field(key, 'assignmentCount', 16))
     local attempt = reassignmentInteger(field(key, 'attempt', 16))
     local node = field(key, 'targetNodeIdentity', 257)
@@ -45,17 +45,30 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
         return false
     end
     local receiver = node .. ':' .. startup
+    local terminalState = reassignedTerminalCounters[observedState] and observedState or nil
+    local retryToken
+    if observedState == 'RECEIVED' then
+        local text = field(key, 'attemptToken', 16)
+        if text and text ~= '' then
+            retryToken = reassignmentInteger(text)
+            if not retryToken or retryToken <= 0 or fence ~= retryToken then
+                return false
+            end
+        end
+    end
     if not leaseDuration and not terminalState then
-        -- 当前代次未领取时，旧根 fence 仅作历史观察，旧 owner 和租约必须退出。
-        if leaseScore or field(key, 'owner', 0) ~= '' or field(key, 'attemptToken', 0) ~= '' or field(key, 'leaseUntil', 0) ~= '' then
+        -- 同代次重试保留已退出的 token；首次交接只保留根 fence。两种等待都没有可用 owner 和租约。
+        if leaseScore or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
+                or (not retryToken and field(key, 'attemptToken', 0) ~= '') then
             return false
         end
     end
     local id, deadlineText = field(key, 'inboxMessageId', 41), field(key, 'receiptDeadlineAt', 16)
     local deadline = reassignmentInteger(deadlineText)
-    local receivedAt, visible
+    local receivedAt, visible, initialVisible
     if receiveDelay == nil then
-        if leaseDuration or terminalState or readyScore or field(key, 'receivedByExecutorId', 0) ~= '' or field(key, 'receivedAt', 0) ~= ''
+        if leaseDuration or terminalState or retryToken or readyScore
+                or field(key, 'receivedByExecutorId', 0) ~= '' or field(key, 'receivedAt', 0) ~= ''
                 or field(key, 'startVisibleAt', 0) ~= '' then
             return false
         end
@@ -73,10 +86,14 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
         -- 本代次的可见点必须源于当前目标接收；运行或结束后不能再留有 Ready 唤醒。
         if receiptScore or not streamId(id) or not deadline or deadline - receiptTimeout < initialAt
                 or not receivedAt or receivedAt < deadline - receiptTimeout or receivedAt > now
-                or receivedAt > maximum - receiveDelay or not visible or visible ~= receivedAt + receiveDelay
+                or receivedAt > maximum - receiveDelay or not visible
                 or ((leaseDuration or terminalState) and readyScore)
                 or (not leaseDuration and not terminalState and tonumber(readyScore) ~= visible)
                 or field(key, 'receivedByExecutorId', #receiver) ~= receiver then
+            return false
+        end
+        initialVisible = receivedAt + receiveDelay
+        if not retryToken and visible ~= initialVisible then
             return false
         end
     end
@@ -119,6 +136,12 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
             return false
         end
         terminalFields = 2 + (summary and 1 or 0) + (cancellation and 1 or 0)
+    elseif retryToken then
+        -- Ready 退避必须在真实执行之后；兄弟只承认等待责任，领取者另按定义校验重试间隔。
+        if attempt == 0 or not startedAt or startedAt < initialVisible or startedAt > now or startedAt >= visible
+                or reason or result ~= 'RETRY' or not summary then
+            return false
+        end
     elseif (attempt == 0 and (history ~= nil or fence))
             or (attempt > 0 and (not fence or not startedAt or startedAt < initialAt or startedAt > (receivedAt or now))) then
         return false

@@ -628,6 +628,12 @@ Unregistered可以在终态日志输出前成立，此时OperationActive仍为tr
 INFO记录实际登记、注销、本地撤权及回执恢复，WARN记录容量、已撤权入口与确认拒绝，ERROR记录未知副作用、合同、身份、存储、时钟及修订保护。
 所有类别使用固定有界gate保留抑制数；日志不展开身份、Worker、Schema、权威时间或底层错误正文，默认格式化与结构日志也不展开注册表和存活回执。
 
+## Fanout 执行器不可用证据
+
+监视器确认当前分配无法接收或启动后，可用同一布局的开放根和已投递分片调用`profile.RecordFanoutEvidence(ctx, root, shard)`。登记槽内复验原目标启动身份、心跳修订和当前存活，按不同 Fanout 根累计不可用证据。同一根的重复报告保留原证据及保留期。严格快照继续依照原目标退避，仍在线的容量等待由容量控制处理。
+
+达到`NodeUnreadyEvidenceCount`后，原目标进入`FANOUT_UNREADY`并退出新 Fanout 快照。保护时长使用`ExecutorExpireMillis`，证据保留用`RegistryGCGraceMillis`。后续心跳在 Redis 时钟到达保护截止前继续维护存活；到期后的新心跳可清除不可用证据并恢复就绪。已换启动、不同心跳修订及已离开活跃登记的报告交付确定结果。已授权写入后无法确认时返回`ErrFanoutEvidenceUnknown`，由监视器核对实际持久状态。
+
 ## 单Worker能力撤销
 
 `registry.RemoveCapability(ctx, declaration)`先永久停止本注册表对一个Fanout Worker的登记及续期，

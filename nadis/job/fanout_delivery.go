@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -14,7 +15,12 @@ var verifyFanoutDeliveryRootPrefix string
 var verifyFanoutDeliveryRootScript = verifyFanoutDeliveryRootPrefix + "\n" + markFanoutRootWaitingScript
 
 //go:embed lua/deliver_fanout_batch.lua
-var deliverFanoutBatchScript string
+var deliverFanoutBatchTemplate string
+
+//go:embed lua/verify_pending_fanout_reassignment.lua
+var verifyPendingFanoutReassignmentScript string
+
+var deliverFanoutBatchScript = strings.Replace(deliverFanoutBatchTemplate, "-- PENDING_REASSIGNMENT", verifyPendingFanoutReassignmentScript, 1)
 
 // DeliverFanoutBatch 业务作用：沿当前普通根和完整原参数证明建立一批持久inbox与回执，再连续发布游标和通知。
 // 参数说明：

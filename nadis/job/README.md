@@ -1525,6 +1525,8 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 `profile.VerifyFanoutReassignmentTarget(ctx, request)` 在 registry 槽重新确认冻结目标仍是唯一的当前活跃兼容进程。核对原启动身份、心跳下限、Worker 登记、账面存活窗口和实际键保留期限。成功返回当前成员、`RedisNow`、心跳时刻及排他的 `ValidUntil`。目标进入排干、被新启动替换或有效期不足时，按当前登记拒绝。该读取没有 assignment 写入，其有效期仅用于本次观测。
 
+原分片已改派且等待接收时，首次投递账仍保留原消息定位。同批其它分片可以继续首次投递和完成。改派后的空收件坐标或成对的新消息与接收期限会独立核对；这些交接记录都继续计作未完成分片。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"strconv"
+	"strings"
 )
 
 var (
@@ -15,7 +16,9 @@ var (
 )
 
 //go:embed lua/finish_fanout_shard.lua
-var finishFanoutShardScript string
+var finishFanoutShardTemplate string
+
+var finishFanoutShardScript = strings.Replace(finishFanoutShardTemplate, "-- PENDING_REASSIGNMENT", verifyPendingFanoutReassignmentScript, 1)
 
 //go:embed lua/read_fanout_finish_identity.lua
 var readFanoutFinishIdentityScript string

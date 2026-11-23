@@ -104,6 +104,8 @@ local function streamId(id)
     return true
 end
 
+-- PENDING_REASSIGNMENT
+
 local total, seq = integer(ARGV[26], false), integer(ARGV[12], true)
 local batch, startDelay = integer(ARGV[30], false), integer(ARGV[32], false)
 local duration, maxWait = integer(ARGV[27], false), integer(ARGV[28], false)
@@ -381,6 +383,7 @@ for position = 0, total - 1 do
         end
     end
     local protocol = integer(field(key, 'protocolVersion', 16), false)
+    local epoch = integer(field(key, 'assignmentEpoch', 16), true)
     local node, startup = field(key, 'targetNodeIdentity', 257), field(key, 'targetStartupId', 128)
     local receiver = node and startup and (node .. ':' .. startup) or nil
     local capacityText = field(key, 'capacityDeferredAt', 16)
@@ -395,7 +398,7 @@ for position = 0, total - 1 do
             or not rowAttempt or rowAttempt > 2147483647 or not receiver or node == '' or startup == ''
             or field(key, 'seq', 16) ~= tostring(position) or field(key, 'shardIndex', 16) ~= tostring(position)
             or field(key, 'executionKey', 512) ~= ARGV[15] .. ':' .. ARGV[34] .. ':' .. member
-            or field(key, 'assignmentEpoch', 16) ~= '0' or field(key, 'assignmentCount', 16) ~= '1'
+            or not epoch
             or not receiptCount or receiptCount > 2147483647
             or (policy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptRetries)
             or not wakeups or wakeups > 2147483647
@@ -411,7 +414,15 @@ for position = 0, total - 1 do
     local receiptScore, readyScore, leaseScore = redis.call('ZSCORE', receipts, member), redis.call('ZSCORE', ready, member), redis.call('ZSCORE', leases, member)
     local publishedRow = position < cursor
     local currentReceiptDeadline = publishedRow and integer(field(key, 'receiptDeadlineAt', 16), false) or nil
-    if publishedRow then
+    if epoch > 0 then
+        -- 改派兄弟仍是同一物理分片。首次投递账不会移动到新代次，交接态不得参与终态计数。
+        if not publishedRow or state ~= 'AWAITING_RECEIPT' or policy ~= 'REASSIGN_ON_FAILURE'
+                or not pendingReassignment(key, epoch, fence, now, deliveredTimes[position], timeout, receiptScore, readyScore, leaseScore) then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+    elseif field(key, 'assignmentCount', 1) ~= '1' then
+        return {failure or 'STORAGE_MISMATCH'}
+    elseif publishedRow then
         local initialReceiptDeadline = integer(receiptDeadlines[position], false)
         -- 完成与兄弟分类必须保留同一消息的接收重发历史，不能把已确认重发的片误当作污染或把半写计数当作完整进展。
         if field(key, 'inboxMessageId', 41) ~= messages[position]
@@ -473,10 +484,10 @@ for position = 0, total - 1 do
         end
         actualCounters[5] = actualCounters[5] + 1
     elseif state == 'AWAITING_RECEIPT' then
-        if rowAttempt ~= 0 or fence or readyScore or leaseScore
+        if epoch == 0 and (rowAttempt ~= 0 or fence or readyScore or leaseScore
                 or redis.call('HLEN', key) ~= 26 + (publishedRow and 2 or 0)
                 or (publishedRow and tonumber(receiptScore) ~= currentReceiptDeadline)
-                or (not publishedRow and receiptScore) then
+                or (not publishedRow and receiptScore)) then
             return {'STORAGE_MISMATCH'}
         end
     else

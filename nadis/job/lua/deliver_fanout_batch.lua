@@ -92,6 +92,8 @@ local function streamId(id)
     return true
 end
 
+-- PENDING_REASSIGNMENT
+
 -- 全部读取和发布坐标先核类型，后片损坏不能留在前片XADD之后才被发现。
 if redis.call('TYPE', root).ok ~= 'hash' or redis.call('TYPE', watch).ok ~= 'zset'
         or redis.call('TYPE', completion).ok ~= 'stream' then
@@ -331,9 +333,15 @@ for seq = 0, total - 1 do
             or values[2] ~= ARGV[2] or string.len(values[15]) > math.floor((p.SingleLimit + 2) / 3) * 4 then
         return {'LIMIT'}
     end
+    local published = previousMessages[seq + 1]
+    local epoch = number(key, 'assignmentEpoch')
+    local reassigned = epoch > 0
+    if reassigned and (not published or p.Root.failurePolicy ~= 'REASSIGN_ON_FAILURE') then
+        return {failure or 'CONFLICT'}
+    end
     -- 原正文逐字节与原Add私有材料比较，保留摘要相同不能掩盖被替换的持久参数。
     for i, name in ipairs(memberFields) do
-        if field(key, name, string.len(values[i])) ~= values[i] then
+        if (not reassigned or i < 11 or i > 13) and field(key, name, string.len(values[i])) ~= values[i] then
             return {failure or 'CONFLICT'}
         end
     end
@@ -343,15 +351,12 @@ for seq = 0, total - 1 do
         protocolVersion = p.Protocol,
         shardPlanDigest = p.Root.shardPlanDigest,
         shardBatchDigest = p.AddMarkers[math.floor(seq / p.AddBatchSize) + 1],
-        assignmentEpoch = '0',
-        assignmentCount = '1'
     }
     for name, value in pairs(expected) do
         if field(key, name, string.len(value)) ~= value then
             return {failure or 'CONFLICT'}
         end
     end
-    local published = previousMessages[seq + 1]
     local receiptCount = number(key, 'receiptRetryCount')
     -- 已投递片保留真实接收重发历史，未投递片仍没有该历史；普通策略不能借投递采用绕过原根的重发上限。
     if failure or receiptCount > 2147483647 or receiptLimit > 2147483647
@@ -372,7 +377,15 @@ for seq = 0, total - 1 do
         return {failure or 'STORAGE_MISMATCH'}
     end
     local executed = false
-    if published then
+    if reassigned then
+        -- 首投账仍指向旧代次。当前代次只用于确认该物理分片仍在交接，始终沿原游标投递其它分片。
+        if state ~= 'AWAITING_RECEIPT' or not pendingReassignment(key, epoch, fences[seq], now, tonumber(published[3]),
+                tonumber(p.ReceiptTimeout), score, readyScore, leaseScore) then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+    elseif field(key, 'assignmentCount', 1) ~= '1' then
+        return {failure or 'CONFLICT'}
+    elseif published then
         local currentReceiptDeadline = number(key, 'receiptDeadlineAt')
         local initialReceiptDeadline = tonumber(published[2])
         -- 初投账固定消息和最初截止，当前截止只可随同一分配的合法重发前进；后继执行也不重写该历史。

@@ -11,6 +11,7 @@ import (
 var readFanoutExecutionGuard string
 
 var readFanoutExecutionScript = startFanoutShardPrefix + "\n" + readFanoutExecutionGuard + "\n" + acceptFanoutShardScript + "\nend\nreturn currentClaim()\n"
+var readReassignedFanoutExecutionScript = startFanoutShardPrefix + "\n" + readFanoutExecutionGuard + "\n" + claimReassignedFanoutScript + "\nend\nreturn currentClaim()\n"
 
 // LoadExecution 业务作用：在原Fanout持权窗口内只读复验当前根、目标与分片，再冻结与原owner绑定的业务上下文。
 // 参数说明：
@@ -169,7 +170,11 @@ func (s *fanoutAttemptState) readFanoutExecution(ctx context.Context) (*executio
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
 	}
-	raw, err := p.layout.source.client.Eval(ctx, readFanoutExecutionScript, keys, args...).Result()
+	script := readFanoutExecutionScript
+	if r.description.Notification.AssignmentEpoch > 0 {
+		script = readReassignedFanoutExecutionScript
+	}
+	raw, err := p.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if ctx.Err() != nil {
 		return nil, ErrLayoutContext
 	}
@@ -185,5 +190,5 @@ func (s *fanoutAttemptState) readFanoutExecution(ctx context.Context) (*executio
 		return nil, ErrExecutionRecord
 	}
 	// 最终脚本已经逐字节复验同次material；只冻结数据，不采用其新观察截止或重置原单调窗口。
-	return s.freezeFanoutExecution(material.record)
+	return s.freezeFanoutExecution(material.record, token)
 }

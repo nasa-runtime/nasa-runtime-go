@@ -8,8 +8,9 @@ import (
 // freezeFanoutExecution 业务作用：将同次最终原子校验的载荷与稳定分片身份冻结为真实Fanout执行，不伪造普通Run的定义状态。
 // 参数说明：
 // - record：同次完整原材料，最终只读脚本已逐字节复验其参数及控制字段。
+// - token：本地 owner 已取得且由同次原子加载确认的当前 fence。
 // 返回：载荷预算、Base64、编码和原声明合同全部成立时的冻结上下文；不调用业务解码、不授予新窗口。
-func (s *fanoutAttemptState) freezeFanoutExecution(record *FanoutShardRecord) (*executionState, error) {
+func (s *fanoutAttemptState) freezeFanoutExecution(record *FanoutShardRecord, token int64) (*executionState, error) {
 	d := record.description
 	limit := int(s.profile.description.Config.MaxParameterBytes)
 	if len(d.ParameterPayload) > base64.StdEncoding.EncodedLen(limit) {
@@ -60,7 +61,7 @@ func (s *fanoutAttemptState) freezeFanoutExecution(record *FanoutShardRecord) (*
 			JobName:          d.WorkerName,
 			WorkerName:       d.WorkerName,
 			Attempt:          d.Attempt,
-			AttemptToken:     1,
+			AttemptToken:     token,
 			ContractRevision: d.ContractRevision,
 			SchemaID:         d.SchemaID,
 			WireCodec:        d.WireCodec,

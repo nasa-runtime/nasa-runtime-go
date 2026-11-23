@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -19,7 +20,13 @@ var (
 //go:embed lua/start_fanout_shard.lua
 var startFanoutShardPrefix string
 
+//go:embed lua/start_reassigned_fanout_shard.lua
+var startReassignedFanoutFragment string
+
+var claimReassignedFanoutScript = strings.Replace(acceptFanoutShardScript, "-- REASSIGNED_RECEIPT",
+	verifyPendingFanoutReassignmentScript+"\n"+startReassignedFanoutFragment, 1)
 var startFanoutShardScript = startFanoutShardPrefix + "\n" + acceptFanoutShardScript + "\nend\nreturn currentClaim()\n"
+var startReassignedFanoutShardScript = startFanoutShardPrefix + "\n" + claimReassignedFanoutScript + "\nend\nreturn currentClaim()\n"
 
 // Start 业务作用：在本地精确函数绑定和同次当前根、目标、原材料与消息门禁后领取初次或重试分片或确认同owner原租约，不自动执行业务。
 // 参数说明：
@@ -38,8 +45,10 @@ func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRe
 	}
 	startRequest := request.state
 	r := startRequest.accept
-	// 原接收链保留当前回执历史和首次唤醒0；已接收定位可带当前唤醒计数，容量与执行历史仍由同次材料和最终桶裁决。
-	if r.description.Notification.AssignmentEpoch != 0 || r.description.AssignmentCount != 1 || r.description.ReceiptRetryCount < 0 ||
+	reassigned := r.description.Notification.AssignmentEpoch > 0
+	// 正代次首领须沿完整接收后的当前 Ready；原代次继续由其重试及容量历史决定能否领取。
+	if (!reassigned && r.description.AssignmentCount != 1) || r.description.ReceiptRetryCount < 0 ||
+		(reassigned && (r.description.ReceiptRetryCount != 0 || r.description.ReadyWakeupCount != 0)) ||
 		!startRequest.receivedOrigin && r.description.ReadyWakeupCount != 0 {
 		return nil, ErrFanoutStartRequestBinding
 	}
@@ -189,7 +198,11 @@ func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRe
 		return nil, ErrFanoutStartClosed
 	}
 	authorizeFanoutHandlerStart(ctx)
-	raw, writeErr := s.layout.source.client.Eval(rpc, startFanoutShardScript, keys, args...).Result()
+	script := startFanoutShardScript
+	if reassigned {
+		script = startReassignedFanoutShardScript
+	}
+	raw, writeErr := s.layout.source.client.Eval(rpc, script, keys, args...).Result()
 	if writeErr != nil {
 		err = ErrFanoutStartUnknown
 	} else {

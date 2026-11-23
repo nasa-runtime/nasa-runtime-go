@@ -151,6 +151,9 @@ func parseFanoutStartReply(raw any, request *fanoutStartRequestState, material *
 	if previous.AttemptToken != "" {
 		expectedToken, _ = runRecordInteger(previous.AttemptToken)
 	}
+	if request.accept.description.Notification.AssignmentEpoch > 0 {
+		expectedToken = material.fence
+	}
 	if code == "STARTED" {
 		expectedAttempt++
 		expectedToken++

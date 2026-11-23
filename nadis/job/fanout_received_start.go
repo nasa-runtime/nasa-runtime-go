@@ -21,13 +21,17 @@ func (c *FanoutHandlerCatalog) NewReceivedStartRequest(notification *FanoutNotif
 		return nil, err
 	}
 	n, o := notification.state, observed.description
-	// 接收重发次数属于同一原分配历史，不能在领取前清零；重分配、残留持权或耗尽执行次数仍不能从纯定位重新进入业务链。
-	if o.State != StateReceived || o.AssignmentEpoch != 0 || o.AssignmentCount != 1 || o.ReceiptRetryCount < 0 ||
+	reassigned := o.AssignmentEpoch > 0
+	// 接收重发次数属于当前分配；改派后首领保留旧尝试和根 fence，已退出的 token 不能从通知重新获得执行权。
+	if o.State != StateReceived || (!reassigned && o.AssignmentCount != 1) || o.ReceiptRetryCount < 0 ||
 		o.ReadyWakeupCount < 0 || o.Owner != "" || o.LeaseUntil != 0 || o.StartVisibleAt <= 0 ||
 		o.Attempt < 0 || o.Attempt >= n.receiver.definition.description.MaxAttempts {
 		return nil, ErrFanoutStartRequest
 	}
-	if o.Attempt == 0 {
+	if reassigned && (o.ReceiptRetryCount != 0 || o.ReadyWakeupCount != 0 || int64(o.AssignmentCount)-1 > o.AssignmentEpoch) {
+		return nil, ErrFanoutStartRequest
+	}
+	if o.Attempt == 0 || reassigned {
 		if o.AttemptToken != "" {
 			return nil, ErrFanoutStartRequest
 		}

@@ -416,8 +416,9 @@ for position = 0, total - 1 do
     local currentReceiptDeadline = publishedRow and integer(field(key, 'receiptDeadlineAt', 16), false) or nil
     if epoch > 0 then
         -- 改派兄弟仍是同一物理分片。首次投递账不会移动到新代次，交接态不得参与终态计数。
-        if not publishedRow or state ~= 'AWAITING_RECEIPT' or policy ~= 'REASSIGN_ON_FAILURE'
-                or not pendingReassignment(key, epoch, fence, now, deliveredTimes[position], timeout, receiptScore, readyScore, leaseScore) then
+        local receiveDelay = state == 'RECEIVED' and startDelay or nil
+        if not publishedRow or (state ~= 'AWAITING_RECEIPT' and state ~= 'RECEIVED') or policy ~= 'REASSIGN_ON_FAILURE'
+                or not reassignedHandoff(key, epoch, fence, now, deliveredTimes[position], timeout, receiptScore, readyScore, leaseScore, receiveDelay) then
             return {failure or 'STORAGE_MISMATCH'}
         end
     elseif field(key, 'assignmentCount', 1) ~= '1' then
@@ -483,7 +484,7 @@ for position = 0, total - 1 do
             return {failure or 'STORAGE_MISMATCH'}
         end
         actualCounters[5] = actualCounters[5] + 1
-    elseif state == 'AWAITING_RECEIPT' then
+    elseif state == 'AWAITING_RECEIPT' or (epoch > 0 and state == 'RECEIVED') then
         if epoch == 0 and (rowAttempt ~= 0 or fence or readyScore or leaseScore
                 or redis.call('HLEN', key) ~= 26 + (publishedRow and 2 or 0)
                 or (publishedRow and tonumber(receiptScore) ~= currentReceiptDeadline)

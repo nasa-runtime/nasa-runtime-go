@@ -379,8 +379,9 @@ for seq = 0, total - 1 do
     local executed = false
     if reassigned then
         -- 首投账仍指向旧代次。当前代次只用于确认该物理分片仍在交接，始终沿原游标投递其它分片。
-        if state ~= 'AWAITING_RECEIPT' or not pendingReassignment(key, epoch, fences[seq], now, tonumber(published[3]),
-                tonumber(p.ReceiptTimeout), score, readyScore, leaseScore) then
+        local receiveDelay = state == 'RECEIVED' and startDelay or nil
+        if (state ~= 'AWAITING_RECEIPT' and state ~= 'RECEIVED') or not reassignedHandoff(key, epoch, fences[seq], now, tonumber(published[3]),
+                tonumber(p.ReceiptTimeout), score, readyScore, leaseScore, receiveDelay) then
             return {failure or 'STORAGE_MISMATCH'}
         end
     elseif field(key, 'assignmentCount', 1) ~= '1' then

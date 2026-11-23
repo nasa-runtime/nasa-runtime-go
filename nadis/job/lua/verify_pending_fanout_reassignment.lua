@@ -13,7 +13,7 @@ local function reassignmentInteger(text)
     return value
 end
 
--- pendingReassignment 业务作用：将已改派但尚未接收的兄弟计为未完成，使新代次交接不阻塞同批其它分片。
+-- reassignedHandoff 业务作用：识别改派后已建立但还没有执行权的当前代次，使同批兄弟继续推进。
 -- 参数说明：
 -- - key：本桶已经核对原物理身份和负载预算的分片 HASH。
 -- - epoch：由分片当前字段读出的正代次。
@@ -24,8 +24,9 @@ end
 -- - receiptScore：本片当前接收索引分数或缺席。
 -- - readyScore：本片当前待领取索引分数或缺席。
 -- - leaseScore：本片当前租约索引分数或缺席。
+-- - receiveDelay：已接收的代次须提供原接收至 Ready 的确定间隔；无此参数时仅接受待接收形态。
 -- 返回：原改派交接字段完整且未持新执行权时为 true，仅读取有限控制字段，不确认任何消息。
-local function pendingReassignment(key, epoch, fence, now, initialAt, receiptTimeout, receiptScore, readyScore, leaseScore)
+local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptScore, readyScore, leaseScore, receiveDelay)
     local assignments = reassignmentInteger(field(key, 'assignmentCount', 16))
     local attempt = reassignmentInteger(field(key, 'attempt', 16))
     local node = field(key, 'targetNodeIdentity', 257)
@@ -35,31 +36,47 @@ local function pendingReassignment(key, epoch, fence, now, initialAt, receiptTim
             or assignments - 1 > epoch or not attempt or attempt > 2147483647 or not heartbeat or heartbeat < 1
             or not node or not string.match(node, '^[A-Za-z0-9][A-Za-z0-9._:-]*$') or not string.find(node, ':', 1, true)
             or not startup or not string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
-            or field(key, 'receiptRetryCount', 1) ~= '0' or field(key, 'readyWakeupCount', 1) ~= '0'
-            or readyScore or leaseScore then
+            or field(key, 'receiptRetryCount', 1) ~= '0' or field(key, 'readyWakeupCount', 1) ~= '0' or leaseScore then
         return false
     end
-    -- 新代次的接收人和旧执行权都必须已经退出；旧根 fence 仅作历史观察。
-    for _, name in ipairs({'owner', 'attemptToken', 'leaseUntil', 'receivedByExecutorId', 'receivedAt', 'startVisibleAt'}) do
+    -- 改派前的执行权已经退出；旧根 fence 仅作历史观察。
+    for _, name in ipairs({'owner', 'attemptToken', 'leaseUntil'}) do
         if field(key, name, 0) ~= '' then
             return false
         end
     end
     local id, deadlineText = field(key, 'inboxMessageId', 41), field(key, 'receiptDeadlineAt', 16)
-    if id == '' then
-        if deadlineText ~= '' or receiptScore then
+    local deadline = reassignmentInteger(deadlineText)
+    local receivedAt
+    if receiveDelay == nil then
+        if readyScore or field(key, 'receivedByExecutorId', 0) ~= '' or field(key, 'receivedAt', 0) ~= ''
+                or field(key, 'startVisibleAt', 0) ~= '' then
+            return false
+        end
+        if id == '' then
+            if deadlineText ~= '' or receiptScore then
+                return false
+            end
+        elseif not streamId(id) or not deadline or deadline <= initialAt or deadline - now > receiptTimeout
+                or tonumber(receiptScore) ~= deadline then
             return false
         end
     else
-        local deadline = reassignmentInteger(deadlineText)
-        if not streamId(id) or not deadline or deadline <= initialAt or deadline - now > receiptTimeout
-                or tonumber(receiptScore) ~= deadline then
+        local receiver = node .. ':' .. startup
+        receivedAt = reassignmentInteger(field(key, 'receivedAt', 16))
+        local visible = reassignmentInteger(field(key, 'startVisibleAt', 16))
+        -- 当前 Ready 必须来自本代次目标的持久接收，旧分配的 Ready 或收件期限不能替代它。
+        if receiptScore or not streamId(id) or not deadline or deadline - receiptTimeout < initialAt
+                or not receivedAt or receivedAt < deadline - receiptTimeout or receivedAt > now
+                or receivedAt > maximum - receiveDelay or not visible or visible ~= receivedAt + receiveDelay
+                or tonumber(readyScore) ~= visible or field(key, 'receivedByExecutorId', #receiver) ~= receiver then
             return false
         end
     end
     local history = field(key, 'startedAt', 16)
     local startedAt = reassignmentInteger(history)
-    if (attempt == 0 and (history ~= nil or fence)) or (attempt > 0 and (not fence or not startedAt or startedAt < initialAt or startedAt > now)) then
+    if (attempt == 0 and (history ~= nil or fence))
+            or (attempt > 0 and (not fence or not startedAt or startedAt < initialAt or startedAt > (receivedAt or now))) then
         return false
     end
     local reason = field(key, 'errorType', 19)

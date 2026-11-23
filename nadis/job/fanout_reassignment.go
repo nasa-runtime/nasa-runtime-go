@@ -9,13 +9,14 @@ import (
 )
 
 var (
-	ErrFanoutReassignmentClosed            = errors.New("nadis/job: fanout reassignment admission closed")
-	ErrFanoutReassignmentVerification      = errors.New("nadis/job: fanout reassignment verification unavailable")
-	ErrFanoutReassignmentStale             = errors.New("nadis/job: fanout reassignment is stale")
-	ErrFanoutReassignmentRecord            = errors.New("nadis/job: fanout reassignment record rejected")
-	ErrFanoutReassignmentExpired           = errors.New("nadis/job: fanout reassignment target window expired")
-	ErrFanoutReassignmentUnknown           = errors.New("nadis/job: fanout reassignment outcome unknown")
-	ErrFanoutReassignmentCapacityExhausted = errors.New("nadis/job: fanout capacity reassignment quota exhausted")
+	ErrFanoutReassignmentClosed             = errors.New("nadis/job: fanout reassignment admission closed")
+	ErrFanoutReassignmentVerification       = errors.New("nadis/job: fanout reassignment verification unavailable")
+	ErrFanoutReassignmentStale              = errors.New("nadis/job: fanout reassignment is stale")
+	ErrFanoutReassignmentRecord             = errors.New("nadis/job: fanout reassignment record rejected")
+	ErrFanoutReassignmentExpired            = errors.New("nadis/job: fanout reassignment target window expired")
+	ErrFanoutReassignmentUnknown            = errors.New("nadis/job: fanout reassignment outcome unknown")
+	ErrFanoutReassignmentCapacityExhausted  = errors.New("nadis/job: fanout capacity reassignment quota exhausted")
+	ErrFanoutReassignmentCapacityEscapeUsed = errors.New("nadis/job: fanout capacity target loss escape already used")
 )
 
 //go:embed lua/reassign_fanout_shard.lua
@@ -178,7 +179,7 @@ func (s *runtimeProfileState) fanoutCapacityRoutePacket(request *FanoutReassignm
 	}
 	cfg := s.description.Config
 	args = append(args,
-		"CAPACITY",
+		request.description.Arguments[9],
 		target.Member.NodeIdentity,
 		target.Member.StartupID,
 		strconv.FormatInt(target.Member.HeartbeatRevision, 10),
@@ -234,6 +235,8 @@ func parseFanoutReassignmentReply(raw any, request *FanoutReassignmentRequest, t
 				return empty, ErrFanoutReassignmentStale
 			case "CAPACITY_ROUTE_EXHAUSTED":
 				return empty, ErrFanoutReassignmentCapacityExhausted
+			case "CAPACITY_ESCAPE_USED":
+				return empty, ErrFanoutReassignmentCapacityEscapeUsed
 			case "DEADLINE_EXPIRED", "RETENTION_LIMIT":
 				return empty, ErrFanoutReassignmentExpired
 			case "LIMIT", "IDENTITY_MISMATCH", "STORAGE_MISMATCH", "FENCING_REGRESSION", "INTENT_MISMATCH", "INCOMPLETE":

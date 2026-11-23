@@ -78,6 +78,11 @@ func (s *runtimeProfileState) verifyFanoutReassignmentTarget(ctx context.Context
 	keys := append(append([]string(nil), plan.keys...), executor, request.declaration.keys[5])
 	args := append(append([]any(nil), plan.args...), target.NodeIdentity, target.ExecutorID, target.StartupID, target.ApplicationName,
 		strconv.FormatInt(target.HeartbeatRevision, 10), "", "", "REASSIGN_TARGET")
+	if request.description.Arguments[9] == "CAPACITY_TARGET_LOST" {
+		// 容量失联要求同一次完整快照确认旧稳定节点仍缺席，防止复活节点被过期裁决撤换。
+		args[13] = "REASSIGN_TARGET_LOST"
+		args = append(args, request.description.Observed.TargetNodeIdentity)
+	}
 	if err := layoutCallContext(ctx); err != nil {
 		return empty, err
 	}

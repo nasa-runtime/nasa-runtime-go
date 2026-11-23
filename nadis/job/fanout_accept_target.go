@@ -25,7 +25,10 @@ var verifyFanoutAcceptTargetTail string
 const fanoutAcceptTargetPrefix = `
 if #KEYS ~= 6 or (#ARGV ~= 13 and #ARGV ~= 14 and #ARGV ~= 15)
         or (#ARGV == 14 and (ARGV[14] ~= 'REASSIGN_TARGET' or ARGV[12] ~= '' or ARGV[13] ~= ''))
-        or (#ARGV == 15 and (ARGV[14] ~= 'EXISTING_LEASE' or ARGV[15] ~= ARGV[8])) then
+        or (#ARGV == 15 and not ((ARGV[14] == 'EXISTING_LEASE' and ARGV[15] == ARGV[8])
+            or (ARGV[14] == 'REASSIGN_TARGET_LOST' and ARGV[12] == '' and ARGV[13] == ''
+                and #ARGV[15] <= 257 and ARGV[15] ~= ARGV[7]
+                and string.match(ARGV[15], '^[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*$')))) then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991

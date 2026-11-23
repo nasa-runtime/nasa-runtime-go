@@ -93,10 +93,14 @@ if selected[2] ~= string.format('%.0f', registryNow) then
     return {'CLOCK_MISMATCH'}
 end
 local member
+local targetLost = #ARGV == 15 and ARGV[14] == 'REASSIGN_TARGET_LOST'
 for i = 3, #selected, 7 do
+    -- 原目标已恢复兼容时，旧容量失联裁决不能消耗失败配额或撤销其收件。
+    if targetLost and selected[i] == ARGV[15] then
+        return {'STALE_TARGET'}
+    end
     if selected[i] == ARGV[7] then
         member = i
-        break
     end
 end
 if not member then
@@ -110,7 +114,7 @@ end
 if selected[member + 6] ~= revisionText or selected[member + 4] ~= runtime then
     return {'STORAGE_MISMATCH'}
 end
-local reassignment = #ARGV == 14 and ARGV[14] == 'REASSIGN_TARGET'
+local reassignment = targetLost or (#ARGV == 14 and ARGV[14] == 'REASSIGN_TARGET')
 local memberCodecs = field(KEYS[3], ARGV[8] .. '|wireCodecs', 32)
 local contractCodecs = field(KEYS[4], 'wireCodecs', 32)
 local contractDigest = field(KEYS[4], 'canonicalDigest', 64)

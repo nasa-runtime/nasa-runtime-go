@@ -1,10 +1,11 @@
 -- 业务作用：复验未持权分片的Ready，重新唤醒当前目标，或处置容量耗尽后的等待与改派。
 -- KEYS[1..3]：原shard、ready、notify；后续为root、receipts、leases、watch、completion、gc和inbox。
 -- ARGV[1..8]：原唤醒参数；后续为当前根和分片合同、原消息定位、观察计数、时刻与保留门禁。
--- ARGV[40] 可选 REOPEN 或 CAPACITY，要求同一容量耗尽观察；容量改派追加新目标、配额与登记窗口。
+-- ARGV[40] 可选 REOPEN、CAPACITY 或 CAPACITY_TARGET_LOST，改派追加新目标、配额与登记窗口。
 -- 返回：原正常唤醒、等待或耗尽结果，或已知拒绝。陈旧索引清理属于持久写，不能重放未知结果。
 local reopenCapacity = #ARGV == 40 and ARGV[40] == 'REOPEN'
-local routeCapacity = #ARGV == 49 and ARGV[40] == 'CAPACITY'
+local targetLost = #ARGV == 49 and ARGV[40] == 'CAPACITY_TARGET_LOST'
+local routeCapacity = targetLost or (#ARGV == 49 and ARGV[40] == 'CAPACITY')
 if #KEYS ~= 10 or (#ARGV ~= 39 and not reopenCapacity and not routeCapacity) then
     return {'LIMIT'}
 end
@@ -557,20 +558,35 @@ if routeCapacity then
             or (blockedText and (not blockedAt or blockedAt > now or recent == 0)) or failure then
         return {failure or 'STORAGE_MISMATCH'}
     end
-    local routeLimit = assignmentsLimit - 1
-    if routeLimit == 0 then
-        return {'CAPACITY_ROUTE_EXHAUSTED'}
-    end
-    if recent >= routeLimit then
-        -- 到达突发上限后从封锁时刻计算完整静默窗口；保留现有目标及索引继续等待。
-        if not blockedAt then
-            redis.call('HSET', shard, 'capacityRouteBlockedAt', string.format('%.0f', now))
+    local nextCount, useEscape, routeLimit = assignments, false, assignmentsLimit - 1
+    if targetLost then
+        local escaped = field(shard, 'capacityTargetLostEscapeUsed', 1)
+        if (escaped and escaped ~= '1') or failure then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+        -- 失联沿独立故障计数处理。已到顶的分片只允许利用真实容量证据退出一次。
+        if assignments < assignmentsLimit then
+            nextCount = assignments + 1
+        elseif escaped then
+            return {'CAPACITY_ESCAPE_USED'}
+        else
+            useEscape = true
+        end
+    else
+        if routeLimit == 0 then
             return {'CAPACITY_ROUTE_EXHAUSTED'}
         end
-        if now - blockedAt < window * assignmentsLimit then
-            return {'CAPACITY_ROUTE_EXHAUSTED'}
+        if recent >= routeLimit then
+            -- 到达突发上限后从封锁时刻计算完整静默窗口；保留现有目标及索引继续等待。
+            if not blockedAt then
+                redis.call('HSET', shard, 'capacityRouteBlockedAt', string.format('%.0f', now))
+                return {'CAPACITY_ROUTE_EXHAUSTED'}
+            end
+            if now - blockedAt < window * assignmentsLimit then
+                return {'CAPACITY_ROUTE_EXHAUSTED'}
+            end
+            recent = 0
         end
-        recent = 0
     end
     local acknowledge, remove = false, #messages == 1
     if remove then
@@ -606,18 +622,27 @@ if routeCapacity then
     redis.call('ZREM', ready, member)
     redis.call('ZREM', leases, member)
     redis.call('HDEL', shard, 'capacityDeferredAt', 'capacityRouteBlockedAt')
-    recent = recent + 1
-    if recent == routeLimit then
-        redis.call('HSET', shard, 'capacityRouteBlockedAt', string.format('%.0f', now))
+    local nowText = string.format('%.0f', now)
+    if targetLost then
+        -- 故障改派开始新的路由窗口；累计迁移量和已经使用的一次出口随物理分片保留。
+        redis.call('HDEL', shard, 'capacityRouteCount')
+        if useEscape then
+            redis.call('HSET', shard, 'capacityTargetLostEscapeUsed', '1')
+        end
+    else
+        recent = recent + 1
+        redis.call('HSET', shard, 'capacityRouteCount', string.format('%.0f', recent), 'capacityRouteTotal', string.format('%.0f', routes + 1))
+        if recent == routeLimit then
+            redis.call('HSET', shard, 'capacityRouteBlockedAt', nowText)
+        end
     end
     local nextEpoch = string.format('%.0f', currentEpoch + 1)
-    local nowText = string.format('%.0f', now)
+    local countText = string.format('%.0f', nextCount)
     redis.call('HSET', shard, 'state', 'AWAITING_RECEIPT', 'targetNodeIdentity', target, 'targetStartupId', startup,
-        'targetHeartbeatRevision', ARGV[43], 'assignmentEpoch', nextEpoch, 'receiptRetryCount', '0', 'readyWakeupCount', '0',
-        'owner', '', 'attemptToken', '', 'leaseUntil', '', 'inboxMessageId', '', 'receivedByExecutorId', '',
-        'receivedAt', '', 'receiptDeadlineAt', '', 'startVisibleAt', '', 'capacityRouteCount', string.format('%.0f', recent),
-        'capacityRouteTotal', string.format('%.0f', routes + 1))
-    return {'OK', nextEpoch, ARGV[25], nowText}
+        'targetHeartbeatRevision', ARGV[43], 'assignmentEpoch', nextEpoch, 'assignmentCount', countText,
+        'receiptRetryCount', '0', 'readyWakeupCount', '0', 'owner', '', 'attemptToken', '', 'leaseUntil', '',
+        'inboxMessageId', '', 'receivedByExecutorId', '', 'receivedAt', '', 'receiptDeadlineAt', '', 'startVisibleAt', '')
+    return {'OK', nextEpoch, countText, nowText}
 end
 if reopenCapacity then
     -- 只有当前容量耗尽仍成立才重置起点，普通唤醒耗尽和不同代次都不能打开新窗口。

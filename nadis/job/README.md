@@ -1505,6 +1505,10 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 `FanoutRecoveryLease.Description()`交付原租约时刻、任务与 Worker 合同。业务载荷、旧 owner 和 token 不会进入公开结果。读取保持原执行状态与索引，任何后续恢复还需复验当前租约。
 
+`profile.RecoverFanoutShard(ctx, lease, definition)`在原桶复验同一次租约后撤销旧执行权。正常恢复使用匹配原合同的 `FANOUT_ONLY` 定义。取消中的根可省略定义，只将到期分片收敛为 `CANCELLED`。
+
+还有尝试次数时，`REASSIGN_ON_FAILURE` 转 `AWAITING_CAPABILITY` 并唤醒原根。其它策略转 `RECEIVED`，在原 Ready 索引安排退避后唤醒。耗尽次数的分片进入 `DEAD`。最后一片完成时，回执可交付桶终态和保留期限。已有独立保护意图的取消根继续由原取消流程发布桶终态，普通根回填由独立入口执行。`ErrFanoutRecoveryUnknown` 表示需要核对持久结果，`ErrFanoutRecoveryUnsettled` 表示同一分片还保留部分迁移的意图。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

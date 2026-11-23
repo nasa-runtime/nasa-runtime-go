@@ -101,7 +101,8 @@ local categories = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, SKIPPED = 4, CANCELLED 
 local counts = {0, 0, 0, 0, 0}
 for seq = 0, total - 1 do
     local shard = KEYS[6 + seq]
-    if redis.call('TYPE', shard).ok ~= 'hash' then
+    if redis.call('TYPE', shard).ok ~= 'hash' or redis.call('HEXISTS', shard, 'fanoutLeaseRecoveryIntent') == 1 then
+        -- 正在发布的租约撤权还可能缺少聚合结果或事件，不能据此回填普通根。
         return {'STORAGE_MISMATCH'}
     end
     local seqText = tostring(seq)

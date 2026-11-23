@@ -437,12 +437,31 @@ for seq = 0, total - 1 do
                     return {failure or 'STORAGE_MISMATCH'}
                 end
             end
+        elseif state == 'AWAITING_CAPABILITY' then
+            local attempt, token = number(key, 'attempt'), number(key, 'attemptToken')
+            local receivedAt, visibleAt = number(key, 'receivedAt'), number(key, 'startVisibleAt')
+            local startedAt = number(key, 'startedAt')
+            local receiver = values[11] .. ':' .. values[12]
+            local hasSummary = redis.call('HEXISTS', key, 'resultSummary') == 1
+            -- 到期撤权允许原投递批继续，其运行历史、原 fencing 与退出的索引共同证明这段等候。
+            if p.Root.failurePolicy ~= 'REASSIGN_ON_FAILURE' or field(key, 'errorType', 13) ~= 'LEASE_EXPIRED'
+                    or attempt <= 0 or attempt > 2147483647 or token <= 0 or fences[seq] ~= token
+                    or not receivedAt or receivedAt < tonumber(published[3]) or receivedAt > now or visibleAt < receivedAt
+                    or startedAt < visibleAt or startedAt > now or field(key, 'receivedByExecutorId', #receiver) ~= receiver
+                    or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= '' or score or readyScore or leaseScore
+                    or (hasSummary and (field(key, 'resultCode', 5) ~= 'RETRY' or redis.call('HSTRLEN', key, 'resultSummary') > 16777216))
+                    or redis.call('HLEN', key) ~= 36 + (hasSummary and 2 or 0) then
+                return {failure or 'STORAGE_MISMATCH'}
+            end
+            executed = true
         elseif state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'CANCELLED' then
             local receivedAt, visibleAt = number(key, 'receivedAt'), number(key, 'startVisibleAt')
             local startedAt, finishedAt = number(key, 'startedAt'), number(key, 'finishedAt')
             local attempt, token = number(key, 'attempt'), number(key, 'attemptToken')
             local receiver = values[11] .. ':' .. values[12]
             local result = field(key, 'resultCode', 14)
+            local hasSummary = redis.call('HEXISTS', key, 'resultSummary') == 1
+            local expired = state == 'DEAD' and result == 'LEASE_EXPIRED' and field(key, 'errorType', 13) == 'LEASE_EXPIRED'
             -- 执行终态须完整退出租约和唤醒索引，裸state、根计数或消息缺席都不能单独作为完成证明。
             if attempt <= 0 or attempt > 2147483647 or token <= 0 or fences[seq] ~= token
                     or receivedAt < tonumber(published[3]) or receivedAt <= 0 or receivedAt > now
@@ -450,12 +469,12 @@ for seq = 0, total - 1 do
                     or startedAt < visibleAt or finishedAt < startedAt or finishedAt > now
                     or field(key, 'receivedByExecutorId', #receiver) ~= receiver
                     or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
-                    or score or readyScore or leaseScore or redis.call('HLEN', key) ~= 38
-                    or redis.call('HEXISTS', key, 'resultSummary') ~= 1
+                    or score or readyScore or leaseScore or redis.call('HLEN', key) ~= 38 + (expired and hasSummary and 1 or 0)
+                    or not expired and not hasSummary
                     or redis.call('HSTRLEN', key, 'resultSummary') > 16777216
                     or (state == 'SUCCEEDED' and result ~= 'SUCCESS')
                     or (state == 'FAILED' and result ~= 'FAIL_PERMANENT' and result ~= 'TIMEOUT')
-                    or (state == 'DEAD' and result ~= 'RETRY')
+                    or (state == 'DEAD' and result ~= 'RETRY' and not expired)
                     or (state == 'CANCELLED' and result ~= 'CANCELLED') then
                 return {failure or 'STORAGE_MISMATCH'}
             end

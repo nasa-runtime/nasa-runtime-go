@@ -80,7 +80,6 @@ func (s *runtimeProfileState) parseFanoutRecoveryLease(k *Keyspace, raw any, due
 			Attempt:           int32(attempt),
 			StartedAt:         started,
 		},
-		token: text[17],
-		owner: text[18],
+		proof: [17]string(text[2:]),
 	}, nil
 }

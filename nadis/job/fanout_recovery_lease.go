@@ -47,8 +47,7 @@ type FanoutRecoveryLeaseDescription struct {
 type FanoutRecoveryLease struct {
 	profile     *runtimeProfileState
 	description FanoutRecoveryLeaseDescription
-	owner       string
-	token       string
+	proof       [17]string
 }
 
 // ReadFanoutRecoveryLease 业务作用：复验一个已到期的 Fanout 执行租约，并冻结后续撤权所需的同桶证据。
@@ -158,7 +157,7 @@ func (s *runtimeProfileState) fanoutRecoveryLeasePacket(k *Keyspace, bucket uint
 // 参数说明: 无。
 // 返回：独立原观察或固定输入错误；公开投影不能用于重新构造恢复权限。
 func (l *FanoutRecoveryLease) Description() (FanoutRecoveryLeaseDescription, error) {
-	if l == nil || l.profile == nil || l.owner == "" || l.token == "" {
+	if l == nil || l.profile == nil {
 		return FanoutRecoveryLeaseDescription{}, ErrFanoutRecoveryLeaseInput
 	}
 	return l.description, nil

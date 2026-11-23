@@ -388,7 +388,7 @@ for position = 0, total - 1 do
     local wakeups = integer(field(key, 'readyWakeupCount', 16), true)
     local receiptCount = integer(field(key, 'receiptRetryCount', 16), true)
     local cancelledBeforeExecution = state == 'CANCELLED' and redis.call('HEXISTS', key, 'cancelBatchIntentDigest') == 1
-    local executionHistory = rowAttempt and rowAttempt > 0 and (state == 'RECEIVED' or state == 'RUNNING'
+    local executionHistory = rowAttempt and rowAttempt > 0 and (state == 'RECEIVED' or state == 'RUNNING' or state == 'AWAITING_CAPABILITY'
         or state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'CANCELLED')
     -- 原生领取会清容量标记但保留唤醒计数，取消也可保留容量字段；历史只提供数据，后续仍须完整证明执行或取消责任。
     if not present(key, baseFields) or not protocol or protocol > tonumber(ARGV[16])
@@ -535,16 +535,29 @@ for position = 0, total - 1 do
                         return {failure or 'STORAGE_MISMATCH'}
                     end
                 end
+            elseif state == 'AWAITING_CAPABILITY' then
+                local summary = redis.call('HEXISTS', key, 'resultSummary') == 1
+                -- 兄弟片的合法到期撤权既不能被算为已完成，也不能阻断当前执行中分片正常完成。
+                if policy ~= 'REASSIGN_ON_FAILURE' or field(key, 'errorType', 13) ~= 'LEASE_EXPIRED' or started < visible
+                        or leaseScore or readyScore or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
+                        or (summary and (field(key, 'resultCode', 5) ~= 'RETRY' or redis.call('HSTRLEN', key, 'resultSummary') > 16777216))
+                        or redis.call('HLEN', key) ~= 36 + (summary and 2 or 0) + extra then
+                    return {failure or 'STORAGE_MISMATCH'}
+                end
             else
                 local finished = integer(field(key, 'finishedAt', 16), false)
                 local result = field(key, 'resultCode', 14)
                 local class = state == 'SUCCEEDED' and 1 or (state == 'FAILED' and 2 or (state == 'DEAD' and 3 or (state == 'CANCELLED' and 5 or nil)))
+                local summary = redis.call('HEXISTS', key, 'resultSummary') == 1
+                local expired = class == 3 and result == 'LEASE_EXPIRED' and field(key, 'errorType', 13) == 'LEASE_EXPIRED'
+                local recoveredCancel = class == 5 and result == 'CANCELLED' and field(key, 'errorType', 15) == 'ROOT_CANCELLING'
+                local recovered = expired or recoveredCancel
                 if not class or not finished or finished < started or started < visible or finished > now
                         or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
-                        or readyScore or leaseScore or redis.call('HLEN', key) ~= 38 + extra
-                        or redis.call('HEXISTS', key, 'resultSummary') ~= 1 or redis.call('HSTRLEN', key, 'resultSummary') > 16777216
+                        or readyScore or leaseScore or redis.call('HLEN', key) ~= 38 + extra + (recovered and summary and 1 or 0)
+                        or not recovered and not summary or redis.call('HSTRLEN', key, 'resultSummary') > 16777216
                         or (class == 1 and result ~= 'SUCCESS') or (class == 2 and result ~= 'FAIL_PERMANENT' and result ~= 'TIMEOUT')
-                        or (class == 3 and result ~= 'RETRY') or (class == 5 and result ~= 'CANCELLED') then
+                        or (class == 3 and result ~= 'RETRY' and not expired) or (class == 5 and result ~= 'CANCELLED') then
                     return {failure or 'STORAGE_MISMATCH'}
                 end
                 actualCounters[class] = actualCounters[class] + 1

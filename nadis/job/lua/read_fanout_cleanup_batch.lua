@@ -123,7 +123,8 @@ local rows = {}
 for i = 1, count do
     local seq = tostring(cursor + i - 1)
     local key, execution = KEYS[3 + i], ARGV[12 + i]
-    if redis.call('TYPE', key).ok ~= 'hash' then
+    if redis.call('TYPE', key).ok ~= 'hash' or redis.call('HEXISTS', key, 'fanoutLeaseRecoveryIntent') == 1 then
+        -- 撤权未完成的分片仍承载原执行证据，回收不能销毁其未决责任。
         return {'STORAGE_MISMATCH'}
     end
     local state = field(key, 'state', 16)

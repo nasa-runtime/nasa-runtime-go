@@ -1477,6 +1477,14 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 根缺席或未终态时返回空结果。`ErrFanoutTerminalCoordination`提示已有独立控制流程应先处理。`FanoutTerminalRecord.Description()`可显式取得普通根定位、已核对的终态、取消及错误归因、计数和保留期限。观察只读取控制字段，普通根回填与桶内对账仍需分别复验并执行。
 
+## Fanout 普通根终态回填
+
+`profile.FinishFanoutRoot(ctx, terminal)`先重新核验同一桶内终态，再在原普通调度槽回填根结果。桶成功映射普通成功，桶失败和部分失败映射普通失败。取消按原归因收口，`WAIT_TIMEOUT`形成普通失败，`JOB_DELETED`保留删除结果码。
+
+由当前 Run 持有且 fencing 一致的串行槽在普通根终态持久后才释放。入口最多检查100条原队首，按删除围栏结束已删除的任务，并把首个可交接任务放进可见索引。超出本批的余量交给已有 reaping 流程。
+
+重复调用可只读采用完整的原结果，保留原保留期限、完成事件和队首交接。`ErrFanoutRootFinishUnknown`表示需要核对原普通槽，部分写入保持原意图，受管上下文关闭新工作准入。普通根完成后的桶内对账由独立流程执行。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

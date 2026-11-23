@@ -65,6 +65,7 @@ type runtimeProfileState struct {
 	fanoutCommit                 [32]nalog.EventGate
 	fanoutRootWaiting            [64]nalog.EventGate
 	fanoutRootWatch              [4]nalog.EventGate
+	fanoutRootFinish             [4]nalog.EventGate
 	fanoutDelivery               [32]nalog.EventGate
 	fanoutDeliveryProofRead      [8]nalog.EventGate
 	fanoutAcceptRoot             [24]nalog.EventGate

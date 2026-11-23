@@ -1,0 +1,254 @@
+-- 业务作用：将已核验的 Fanout 桶终态回填原普通槽，在普通根持久完成后安全释放其串行槽并交接队首。
+-- KEYS 为原普通六键、任务定义、租约、fences 及 reaping。ARGV 前十一项沿普通根回填合同，随后绑定来源、意图、结果、时钟和分片数。
+-- 返回：首次完成、同一结果只读采用或单项拒绝。发送后异常保留原意图，桶内对账由后续独立动作完成。
+
+local maximum = 9007199254740991
+local root, queue, completion, definition = KEYS[1], KEYS[5], KEYS[6], KEYS[7]
+if #KEYS ~= 10 or #ARGV ~= 20 then
+    return {'LIMIT'}
+end
+
+-- integer 业务作用：只承认共同精确域内的规范持久数字，歧义内容不能覆盖普通根或后继。
+-- 参数说明：
+-- - text：固定控制字段或原参数的文本。
+-- 返回：规范非负整数，非法或缺席时为 nil。
+local function integer(text)
+    if type(text) ~= 'string' or #text > 16 or text ~= '0' and not string.match(text, '^[1-9][0-9]*$') then
+        return nil
+    end
+    local value = tonumber(text)
+    if not value or value > maximum then
+        return nil
+    end
+    return value
+end
+
+local overLimit = false
+
+-- field 业务作用：限制写入前读取的普通根及队首控制字段，避免加载正文或超大损坏字段。
+-- 参数说明：
+-- - key：已核对类型的原槽 HASH。
+-- - name：合同中的固定字段或原任务名。
+-- - limit：单字段字节上限。
+-- 返回：有界字段或 nil，超量使整个预检失败。
+local function field(key, name, limit)
+    if redis.call('HSTRLEN', key, name) > limit then
+        overLimit = true
+        return nil
+    end
+    return redis.call('HGET', key, name) or nil
+end
+
+local types = {'hash', 'zset', 'hash', 'zset', 'zset', 'stream', 'hash', 'zset', 'hash', 'set'}
+for i, expected in ipairs(types) do
+    local kind = redis.call('TYPE', KEYS[i]).ok
+    if kind ~= expected and kind ~= 'none' then
+        return {'STORAGE_MISMATCH'}
+    end
+    if i == 1 and kind == 'none' then
+        return {'STALE'}
+    end
+    if i == 7 and kind == 'none' then
+        return {'STORAGE_MISMATCH'}
+    end
+    if i ~= 1 and kind ~= 'none' and redis.call('PTTL', KEYS[i]) ~= -1 then
+        return {'RETENTION_LIMIT'}
+    end
+end
+local bucketState, errorType, finalState, result = ARGV[4], ARGV[5], ARGV[14], ARGV[15]
+if bucketState ~= 'SUCCEEDED' and bucketState ~= 'FAILED' and bucketState ~= 'PARTIAL_FAILED' and bucketState ~= 'CANCELLED' then
+    return {'STATE_MISMATCH'}
+end
+if finalState ~= (bucketState == 'SUCCEEDED' and 'SUCCEEDED'
+        or (bucketState == 'CANCELLED' and errorType ~= 'WAIT_TIMEOUT' and 'CANCELLED' or 'FAILED'))
+        or result ~= (errorType == 'JOB_DELETED' and 'JOB_DELETED' or bucketState) then
+    return {'INTENT_MISMATCH'}
+end
+local retention, bucketNow, budget, drift, streamLimit = integer(ARGV[9]), integer(ARGV[16]), integer(ARGV[17]), integer(ARGV[18]), integer(ARGV[19])
+if not retention or retention <= 0 or not bucketNow or bucketNow <= 0 or not budget or budget <= 0 or budget > 30000
+        or not drift or drift > maximum - budget or not streamLimit or streamLimit <= 0 then
+    return {'LIMIT'}
+end
+local stamp = redis.call('TIME')
+local seconds, micros = tonumber(stamp[1]), tonumber(stamp[2])
+if not seconds or not micros or seconds < 0 or seconds % 1 ~= 0 or seconds > math.floor(maximum / 1000)
+        or micros < 0 or micros >= 1000000 or micros % 1 ~= 0 then
+    return {'CLOCK_MISMATCH'}
+end
+local now = seconds * 1000 + math.floor(micros / 1000)
+-- 两个原生槽只通过原调用预算和明确容差交接，迟到或回退的普通槽不能采用陈旧终态。
+if now <= 0 or now > maximum - retention or bucketNow - now > drift or now - bucketNow > budget + drift then
+    return {'CLOCK_MISMATCH'}
+end
+local nowText = string.format('%.0f', now)
+local names = {'runId', 'fanoutId', 'rootAttempt', 'jobName', 'schedulerQualifier', 'shardTotal'}
+local arguments = {1, 2, 3, 8, 12, 20}
+for i, name in ipairs(names) do
+    local expected = ARGV[arguments[i]]
+    if field(root, name, #expected) ~= expected then
+        return {overLimit and 'LIMIT' or 'STALE'}
+    end
+end
+if field(root, 'attempt', 16) ~= ARGV[3] or field(definition, 'jobName', #ARGV[8]) ~= ARGV[8]
+        or field(definition, 'schedulerQualifier', #ARGV[12]) ~= ARGV[12] then
+    return {overLimit and 'LIMIT' or 'STALE'}
+end
+local runRevision = integer(field(root, 'definitionRevision', 16))
+local revision = integer(field(definition, 'definitionRevision', 16))
+local deletedText = field(definition, 'deletedRevision', 16)
+local deleted = (not deletedText or deletedText == '-1') and -1 or integer(deletedText)
+local jobState = field(definition, 'state', 16)
+if overLimit or not runRevision or runRevision <= 0 or not revision or revision < runRevision or not deleted or deleted > revision
+        or (jobState ~= 'ENABLED' and jobState ~= 'PAUSED' and jobState ~= 'DISABLED' and jobState ~= 'CONFLICT' and jobState ~= 'DELETED') then
+    return {overLimit and 'LIMIT' or 'STORAGE_MISMATCH'}
+end
+local state = field(root, 'state', 32)
+local occupied = field(KEYS[3], ARGV[8], 32)
+local waiting = redis.call('ZSCORE', KEYS[2], ARGV[1])
+local pending = field(root, 'fanoutOrdinaryFinishIntent', 64)
+local completed = field(root, 'fanoutOrdinaryFinishCompleted', 64)
+local event = field(root, 'fanoutOrdinaryFinishEvent', 41)
+if overLimit or (occupied and (#occupied ~= 32 or string.find(occupied, '[^0-9a-f]'))) then
+    return {overLimit and 'LIMIT' or 'STORAGE_MISMATCH'}
+end
+if redis.call('ZSCORE', KEYS[8], ARGV[1]) or redis.call('HEXISTS', root, 'fanoutRootCancelIntentDigest') == 1 then
+    return {'STATE_MISMATCH'}
+end
+
+if state == 'SUCCEEDED' or state == 'FAILED' or state == 'CANCELLED' then
+    local finished = integer(field(root, 'finishedAt', 16))
+    local summary = field(root, 'resultSummary', 4096) or ''
+    if overLimit or state ~= finalState or field(root, 'resultCode', 32) ~= result
+            or (field(root, 'errorType', 128) or '') ~= errorType or not finished or finished <= 0 or finished > now
+            or finished > maximum - retention or waiting or occupied == ARGV[1]
+            or redis.call('ZSCORE', KEYS[4], ARGV[1]) or redis.call('ZSCORE', queue, ARGV[1]) or redis.call('PTTL', root) <= 0 then
+        return {overLimit and 'LIMIT' or 'STATE_MISMATCH'}
+    end
+    local finishedText, expireText = string.format('%.0f', finished), string.format('%.0f', finished + retention)
+    if not pending and not completed and not event then
+        -- 另一运行时的同一终态沿原结果只读采用。Java 把 FanoutID 用作摘要，Rust 保留原取消原因。
+        if summary ~= ARGV[7] and summary ~= ARGV[2] then
+            return {'INTENT_MISMATCH'}
+        end
+        return {'ALREADY_COMPLETED', state, result, finishedText, expireText, nowText, '', '', '0', '0'}
+    end
+    -- 原意图只在事件、终态与交接完整后闭合，部分完成历史不能成为另一轮补写授权。
+    if pending ~= ARGV[13] or completed ~= pending or not event or not string.match(event, '^[0-9]+%-[0-9]+$') or summary ~= ARGV[7] then
+        return {'INTENT_MISMATCH'}
+    end
+    local events = redis.call('XRANGE', completion, event, event, 'COUNT', 1)
+    local expected = {'runId', ARGV[1], 'state', state, 'resultCode', result, 'fanoutOrdinaryFinishIntent', pending}
+    if #events ~= 1 or events[1][1] ~= event or #events[1][2] ~= #expected then
+        return {'STORAGE_MISMATCH'}
+    end
+    for i, value in ipairs(expected) do
+        if events[1][2][i] ~= value then
+            return {'STORAGE_MISMATCH'}
+        end
+    end
+    return {'ADOPTED', state, result, finishedText, expireText, nowText, event, '', '0', '0'}
+end
+
+if state ~= 'FANOUT_CREATING' and state ~= 'WAITING_CHILDREN' then
+    return {'STATE_MISMATCH'}
+end
+if pending or completed or event then
+    return {'INTENT_MISMATCH'}
+end
+local ordinaryDeadline = integer(field(root, state == 'FANOUT_CREATING' and 'createDeadlineAt' or 'waitDeadlineAt', 16))
+if overLimit or not ordinaryDeadline or ordinaryDeadline <= 0 or tonumber(waiting) ~= ordinaryDeadline then
+    return {overLimit and 'LIMIT' or 'STORAGE_MISMATCH'}
+end
+if state == 'WAITING_CHILDREN' and (field(root, 'owner', 0) or '') ~= '' or overLimit then
+    return {overLimit and 'LIMIT' or 'STATE_MISMATCH'}
+end
+local owned = occupied == ARGV[1]
+if owned then
+    -- 只有当前串行槽和原 Run 的持久 fencing 同时成立，回填才可触发新队首路由。
+    local token = integer(field(root, 'attemptToken', 16))
+    if overLimit or not token or token <= 0 or integer(field(KEYS[9], ARGV[8], 16)) ~= token then
+        return {overLimit and 'LIMIT' or 'FENCING_REGRESSION'}
+    end
+end
+
+local handoff, requiredEvents = {}, 1
+if owned then
+    local members = redis.call('ZRANGE', queue, 0, 99)
+    for _, id in ipairs(members) do
+        if #id ~= 32 or string.find(id, '[^0-9a-f]') or id == ARGV[1] then
+            return {'STORAGE_MISMATCH'}
+        end
+        local key, action = ARGV[11] .. 'run:' .. id, 'REMOVE'
+        local kind = redis.call('TYPE', key).ok
+        if kind ~= 'hash' and kind ~= 'none' then
+            return {'STORAGE_MISMATCH'}
+        end
+        if kind == 'hash' then
+            -- 原队首地址只能关联当前任务，损坏或外来记录不能因根结束而被开放。
+            if field(key, 'runId', 32) ~= id or field(key, 'jobName', #ARGV[8]) ~= ARGV[8]
+                    or field(key, 'schedulerQualifier', #ARGV[12]) ~= ARGV[12] then
+                return {overLimit and 'LIMIT' or 'STORAGE_MISMATCH'}
+            end
+            local nextState = field(key, 'state', 32)
+            if nextState == 'BLOCKED' then
+                local nextRevision = integer(field(key, 'definitionRevision', 16))
+                if not nextRevision or nextRevision <= 0 or nextRevision > revision or redis.call('ZSCORE', KEYS[8], id)
+                        or redis.call('ZSCORE', KEYS[4], id) or redis.call('ZSCORE', KEYS[2], id) then
+                    return {overLimit and 'LIMIT' or 'STORAGE_MISMATCH'}
+                end
+                action = (jobState == 'DELETED' or nextRevision <= deleted) and 'CANCEL' or 'OPEN'
+                if action == 'CANCEL' then
+                    requiredEvents = requiredEvents + 1
+                end
+            end
+        end
+        if overLimit then
+            return {'LIMIT'}
+        end
+        handoff[#handoff + 1] = {id, key, action}
+        if action == 'OPEN' then
+            break
+        end
+    end
+end
+if requiredEvents > streamLimit then
+    return {'LIMIT'}
+end
+
+-- 原意图先于共享副作用，普通根终态和事件先于串行槽释放，末尾完成标记才允许后续只读采用。
+redis.call('HSET', root, 'fanoutOrdinaryFinishIntent', ARGV[13])
+redis.call('HSET', root, 'state', finalState, 'finishedAt', nowText, 'resultCode', result,
+    'errorType', errorType, 'resultSummary', ARGV[7], 'owner', '', 'leaseUntil', '')
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[4], ARGV[1])
+redis.call('ZREM', queue, ARGV[1])
+event = redis.call('XADD', completion, 'MAXLEN', '~', ARGV[19], '*',
+    'runId', ARGV[1], 'state', finalState, 'resultCode', result, 'fanoutOrdinaryFinishIntent', ARGV[13])
+redis.call('PEXPIRE', root, ARGV[9])
+if owned then
+    redis.call('HDEL', KEYS[3], ARGV[8])
+end
+local opened, delegated = '', '0'
+for _, entry in ipairs(handoff) do
+    local id, key, action = entry[1], entry[2], entry[3]
+    redis.call('ZREM', queue, id)
+    if action == 'CANCEL' then
+        -- 当前删除 fence 覆盖的后继只发布取消终态，不能重新进入可见路由。
+        redis.call('HSET', key, 'state', 'CANCELLED', 'finishedAt', nowText, 'resultCode', 'JOB_DELETED')
+        redis.call('XADD', completion, 'MAXLEN', '~', ARGV[19], '*', 'runId', id, 'state', 'CANCELLED', 'resultCode', 'JOB_DELETED')
+        redis.call('PEXPIRE', key, ARGV[9])
+    elseif action == 'OPEN' then
+        -- 普通根已持久完成且旧槽已释放，才为第一个兼容队首发布可见坐标。
+        redis.call('HSET', key, 'state', 'QUEUED', 'nextVisibleAt', nowText)
+        redis.call('ZADD', KEYS[4], nowText, id)
+        opened = id
+    end
+end
+if #handoff == 100 and opened == '' and redis.call('ZCARD', queue) > 0 then
+    -- 超过原子处理上限的余量必须有持久 reaping 见证，不能只向当前调用者交付建议。
+    redis.call('SADD', KEYS[10], ARGV[8])
+    delegated = '1'
+end
+redis.call('HSET', root, 'fanoutOrdinaryFinishEvent', event, 'fanoutOrdinaryFinishCompleted', ARGV[13])
+return {'OK', finalState, result, nowText, string.format('%.0f', now + retention), nowText, event,
+    opened, tostring(#handoff), delegated}

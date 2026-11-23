@@ -40,6 +40,7 @@ type fanoutAcceptPacket struct {
 	StartSummaryLimit  string `json:",omitempty"`
 	CapacityDeferredAt string `json:",omitempty"`
 	PreviousFence      string `json:",omitempty"`
+	RetiredToken       string `json:",omitempty"`
 }
 
 // fanoutAcceptPacket 业务作用：将同次当前权威与原快照、参数字节固定为最终桶材料，读后替换不能绕过原子裁决。
@@ -176,6 +177,9 @@ func (s *runtimeProfileState) fanoutCurrentPacket(request *fanoutAcceptRequestSt
 		packet.StartSummaryLimit = strconv.FormatInt(min(int64(s.description.Config.MaxResultSummaryBytes), int64(MaxRunFinishInputBytes)), 10)
 		if n.AssignmentEpoch > 0 {
 			packet.PreviousFence = strconv.FormatInt(material.fence, 10)
+			if request.priorToken > 0 {
+				packet.RetiredToken = strconv.FormatInt(request.priorToken, 10)
+			}
 		}
 		if material.record.description.Attempt > 0 {
 			packet.StartedAt = strconv.FormatInt(material.startedAt, 10)

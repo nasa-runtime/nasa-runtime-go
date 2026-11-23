@@ -22,7 +22,7 @@ func (c *FanoutHandlerCatalog) NewReceivedStartRequest(notification *FanoutNotif
 	}
 	n, o := notification.state, observed.description
 	reassigned := o.AssignmentEpoch > 0
-	// 接收重发次数属于当前分配；改派后首领保留旧尝试和根 fence，已退出的 token 不能从通知重新获得执行权。
+	// 首次交接与同代次业务重试都必须先退出执行权，接收观察中的旧 token 只能绑定后续领取的递增基线。
 	if o.State != StateReceived || (!reassigned && o.AssignmentCount != 1) || o.ReceiptRetryCount < 0 ||
 		o.ReadyWakeupCount < 0 || o.Owner != "" || o.LeaseUntil != 0 || o.StartVisibleAt <= 0 ||
 		o.Attempt < 0 || o.Attempt >= n.receiver.definition.description.MaxAttempts {
@@ -31,13 +31,13 @@ func (c *FanoutHandlerCatalog) NewReceivedStartRequest(notification *FanoutNotif
 	if reassigned && (o.ReceiptRetryCount != 0 || o.ReadyWakeupCount != 0 || int64(o.AssignmentCount)-1 > o.AssignmentEpoch) {
 		return nil, ErrFanoutStartRequest
 	}
-	if o.Attempt == 0 || reassigned {
-		if o.AttemptToken != "" {
+	if o.AttemptToken == "" {
+		if o.Attempt > 0 && !reassigned {
 			return nil, ErrFanoutStartRequest
 		}
 	} else {
 		token, err := runRecordInteger(o.AttemptToken)
-		if err != nil || token <= 0 || strconv.FormatInt(token, 10) != o.AttemptToken {
+		if o.Attempt == 0 || err != nil || token <= 0 || strconv.FormatInt(token, 10) != o.AttemptToken {
 			return nil, ErrFanoutStartRequest
 		}
 	}

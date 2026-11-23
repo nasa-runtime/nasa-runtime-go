@@ -165,7 +165,7 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 		}
 		value, parseErr := runRecordInteger(at)
 		visible := record.description.StartVisibleAt
-		initial := record.description.Attempt == 0 || reassigned
+		initial := record.description.Attempt == 0 || reassigned && request.priorToken == 0
 		capacity := material.capacityAt != ""
 		running := starting && record.description.State == StateRunning
 		plainReady := starting && record.description.State == StateReceived && record.description.ReadyWakeupCount > 0
@@ -199,9 +199,10 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 		if record.description.Attempt > 0 {
 			value, parseErr := runRecordInteger(text)
 			lease := s.description.Config.LeaseMillis
-			// 重试保留上一attempt的开始时刻；运行态则保留当前开始时刻，后置桶门禁继续复验原子因果与索引。
+			// 改派首领保留接收前的旧开始时刻，同代次业务重试则保留接收后实际发生的执行。
 			if !present || text == "" || parseErr != nil || value <= 0 || value > MaxPersistentInteger-lease ||
-				(!reassigned && value < material.receivedAt) || (reassigned && record.description.State == StateReceived && value > material.receivedAt) ||
+				((!reassigned || request.priorToken > 0) && value < material.receivedAt) ||
+				(reassigned && request.priorToken == 0 && record.description.State == StateReceived && value > material.receivedAt) ||
 				record.description.State == StateRunning && (value < record.description.StartVisibleAt || record.description.LeaseUntil < value+lease) ||
 				record.description.State == StateReceived && value >= record.description.StartVisibleAt {
 				return nil, ErrFanoutAcceptMaterial
@@ -287,23 +288,29 @@ func (s *runtimeProfileState) matchFanoutCurrentRecord(request *fanoutAcceptRequ
 	// Ready唤醒或容量协调可改变计数；这里只复用不可变接收见证，最终桶仍须核对当前计数、容量字段及ready索引。
 	description.ReadyWakeupCount = request.description.ReadyWakeupCount
 	if request.description.Notification.AssignmentEpoch > 0 {
-		// 当前代次初次领取前的旧 token 已退出；真实运行态必须是同一接收后的下一次执行。
+		// 正代次必须沿这次定位的历史前进，重试请求与首次交接请求不能采用彼此的执行结果。
 		maximum := request.notification.receiver.definition.description.MaxAttempts
-		if description.State == StateReceived && (description.Attempt != request.priorAttempt || description.Attempt >= maximum) {
-			return false
-		}
-		if description.State == StateRunning {
+		if description.State == StateReceived {
+			priorToken := ""
+			if request.priorToken > 0 {
+				priorToken = strconv.FormatInt(request.priorToken, 10)
+			}
+			if description.Attempt != request.priorAttempt || description.Attempt >= maximum || description.AttemptToken != priorToken {
+				return false
+			}
+		} else {
 			token, err := runRecordInteger(description.AttemptToken)
 			if err != nil || token <= 0 || description.Owner != request.description.Notification.Receiver.Identity.ExecutorID ||
+				(request.priorToken > 0 && token-1 != request.priorToken) ||
 				description.LeaseUntil <= 0 || int64(description.Attempt) != int64(request.priorAttempt)+1 || description.Attempt > maximum {
 				return false
 			}
 			description.State = StateReceived
 			description.Attempt = request.priorAttempt
-			description.AttemptToken = ""
 			description.Owner = ""
 			description.LeaseUntil = 0
 		}
+		description.AttemptToken = ""
 	} else if description.Attempt > 0 {
 		token, err := runRecordInteger(description.AttemptToken)
 		maximum := request.notification.receiver.definition.description.MaxAttempts

@@ -1937,7 +1937,7 @@ Source覆盖marker、完整选择、解释及终态日志真实退出，取消�
 
 ## 已接收通知的领取定位
 
-`catalog.NewReceivedStartRequest(notification, observed)`用于宿主首次处理通知时，持久分片已经是RECEIVED的情况。通知须由本catalog精确原声明、同私有来源及完整RuntimeConfig解析，观察须来自同私有Keyspace，消息、目标NodeIdentity及StartupID、Worker合同、schema和编码均须一致。初始代次的重试保留规范正token。改派代次的初次接收保留旧attempt，当前token为空。两者都要求owner及lease为空、可见时刻为正、执行次数仍可推进。
+`catalog.NewReceivedStartRequest(notification, observed)`用于宿主处理通知时，持久分片已经是RECEIVED的情况。通知须由本catalog精确原声明、同私有来源及完整RuntimeConfig解析，观察须来自同私有Keyspace，消息、目标NodeIdentity及StartupID、Worker合同、schema和编码均须一致。同代次业务重试保留规范正token，作为下一次领取的递增基线。改派代次的初次接收保留旧attempt，当前token为空。两种等待都要求owner及lease为空、可见时刻为正、执行次数仍可推进。
 
 该入口交付现有FanoutStartRequest，供`catalog.Start`、`NewFanoutAttempt`或受管执行器继续使用，九键二十三参数和32KiB预算保持。嵌套AcceptRequest描述提供关联接收定位与参数见证，保留观察中的唤醒计数；它不代表宿主保存过AWAITING_RECEIPT请求，也不交付可用于Accept的请求。`NewFanoutAcceptRequest`和`NewAcceptRequest`要求当前代次处于AWAITING_RECEIPT。已接收定位和原接收链使用不同意图，公开描述或JSON不能恢复私有函数绑定。
 
@@ -1947,7 +1947,7 @@ Source覆盖marker、完整选择、解释及终态日志真实退出，取消�
 
 ## Fanout首次持久领取
 
-`catalog.Start(ctx, startRequest)`沿本catalog精确原FANOUT_ONLY声明及完整RuntimeConfig执行一次领取。ctx须存活且剩余期限最多30秒。初始代次按当前原接收及重试历史领取；改派后首领按当前消息和首次Ready领取，沿同一物理分片递增原attempt与根fence。已持久运行的新代次可按同一个owner、fence与租约采用和加载载荷。原消息已由当前领取退出时，采用须确认现存消费组与原租约。请求的公开描述或历史接收事实不能替代当前权威。
+`catalog.Start(ctx, startRequest)`沿本catalog精确原FANOUT_ONLY声明及完整RuntimeConfig执行一次领取。ctx须存活且剩余期限最多30秒。初始代次按当前原接收及重试历史领取，改派后首领按当前消息和首次Ready领取。改派后的同代次重试按原接收、完整RETRY、已退出的token及Worker退避领取，使用 `NewReceivedStartRequest` 重建当前定位。两者都沿同一物理分片递增原attempt与根fence，保留业务幂等键。原生执行已确认并删除消息时，同代次重试须复验现存消费组和完整Ready。已持久运行的执行可按同一个owner、fence与租约采用并加载载荷。请求的公开描述或历史接收事实不能替代当前权威。
 
 同次Source责任覆盖两个marker、最新桶proof、普通根WAITING_CHILDREN只读复验、唯一当前Startup及完整登记候选、规范原快照成员和参数见证，再执行最终同桶命令。原九键二十三参数保持前缀，追加receiptChannel、notify、watch及有界packet和原PubSub命令，共十二键二十五参数。整个链条使用原总预算、单调耗时、RTT和时钟余量，不重新计时；最终首写前复验原合同、完整投递账和十字段消息、字段数、类型、TTL及共同精确整数。根的全部规范创建与投递批次字段须存在，相同字段总数不能替代字段集合。
 

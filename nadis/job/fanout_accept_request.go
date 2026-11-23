@@ -43,6 +43,7 @@ type fanoutAcceptRequestState struct {
 	notification *fanoutNotificationState
 	description  FanoutAcceptRequestDescription
 	priorAttempt int32
+	priorToken   int64
 }
 
 // NewFanoutAcceptRequest 业务作用：将初投或改派后当前代次的通知与待接收观察绑定为有界请求，保留原物理分片历史。
@@ -193,9 +194,19 @@ func (s *runtimeProfileState) freezeFanoutAcceptReference(notification *FanoutNo
 		return nil, ErrFanoutAcceptRequest
 	}
 	identity := []string{intentDomain, s.layout.description.Fingerprint, string(material)}
+	var priorToken int64
 	if d.AssignmentEpoch > 0 {
 		// 新通知保持同一物理分片的旧尝试历史，后继动作不能因改派让之前的执行次数消失。
 		identity = append(identity, strconv.FormatInt(int64(o.Attempt), 10))
+		if o.AttemptToken != "" {
+			// 同代次重试冻结真实退出的 token，下一动作不能采用另一场执行的控制坐标。
+			token, err := runRecordInteger(o.AttemptToken)
+			if err != nil || token <= 0 || o.Attempt == 0 || strconv.FormatInt(token, 10) != o.AttemptToken {
+				return nil, ErrFanoutAcceptRequest
+			}
+			priorToken = token
+			identity = append(identity, o.AttemptToken)
+		}
 	}
 	digest := framedJobDigest(identity...)
 	description.IntentDigest = hex.EncodeToString(digest[:])
@@ -204,6 +215,7 @@ func (s *runtimeProfileState) freezeFanoutAcceptReference(notification *FanoutNo
 			notification: n,
 			description:  description,
 			priorAttempt: o.Attempt,
+			priorToken:   priorToken,
 		},
 	}, nil
 }

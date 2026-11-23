@@ -3,14 +3,20 @@
 do
     local epoch = reassignmentInteger(ARGV[5])
     local running = p.SeenState == 'RUNNING'
+    local retiredToken = integer(p.RetiredToken, false)
+    local restarting = not running and retiredToken ~= nil
     local lease = integer(p.StartLease, false)
     local attempt = integer(p.Shard.attempt, true)
     local limit = integer(p.StartMaxAttempts, false)
+    local retryDelay = integer(p.StartRetryDelay, false)
     local summaryLimit = integer(p.StartSummaryLimit, false)
     local previousFence = integer(p.PreviousFence, true)
     if not epoch or epoch < 1 or p.Starting ~= true or p.Root.failurePolicy ~= 'REASSIGN_ON_FAILURE'
-            or (not running and p.SeenState ~= 'RECEIVED') or not lease or not attempt or not limit or not summaryLimit
+            or (not running and p.SeenState ~= 'RECEIVED') or not lease or not attempt or not limit or not summaryLimit or not retryDelay
             or not previousFence or (fences[seq] or 0) ~= previousFence or not p.StartIntent or #p.StartIntent ~= 64
+            or (p.RetiredToken and not retiredToken)
+            or (retiredToken and (running and previousFence - 1 ~= retiredToken or not running and previousFence ~= retiredToken))
+            or (not running and (p.Shard.attemptToken or '') ~= (p.RetiredToken or ''))
             or string.find(p.StartIntent, '[^0-9a-f]') or redis.call('HSTRLEN', shard, 'resultSummary') > summaryLimit
             or redis.call('HEXISTS', shard, 'fanoutRedeliveryPending') == 1
             or redis.call('HEXISTS', shard, 'fanoutLeaseRecoveryIntent') == 1
@@ -19,13 +25,24 @@ do
         return {failure or 'STORAGE_MISMATCH'}
     end
     local duration = running and lease or nil
-    if not reassignedHandoff(shard, epoch, fences[seq], now, deliveredAt, timeout, receipt, readyScore, leaseScore, delay, duration) then
+    if not reassignedHandoff(shard, epoch, fences[seq], now, deliveredAt, timeout,
+            receipt, readyScore, leaseScore, delay, duration, p.SeenState) then
         return {failure or 'STORAGE_MISMATCH'}
     end
+    local at = integer(p.ReceivedAt, false)
     local visible = integer(p.StartVisibleAt, false)
-    if not visible or p.ReceivedBy ~= ARGV[4] or field(shard, 'receivedByExecutorId', #ARGV[4]) ~= ARGV[4]
-            or field(shard, 'receivedAt', 16) ~= p.ReceivedAt or field(shard, 'startVisibleAt', 16) ~= p.StartVisibleAt then
+    if not at or not visible or p.ReceivedBy ~= ARGV[4] or field(shard, 'receivedByExecutorId', #ARGV[4]) ~= ARGV[4]
+            or field(shard, 'receivedAt', 16) ~= p.ReceivedAt or field(shard, 'startVisibleAt', 16) ~= p.StartVisibleAt
+            or (running and (retiredToken and visible <= at + delay or not retiredToken and visible ~= at + delay)) then
         return {failure or 'IDENTITY_MISMATCH'}
+    end
+    if restarting then
+        local startedAt = integer(p.StartedAt, false)
+        local completedAt = visible - retryDelay
+        -- 只有按本 Worker 退避形成的实际完成才授权下一次领取，伪造 Ready 不能提前获得新 token。
+        if not startedAt or completedAt < startedAt or completedAt > now then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
     end
     if visible > now then
         return {'NOT_DUE'}
@@ -40,7 +57,7 @@ do
         return {'LEASE_EXPIRED'}
     end
     if not running then
-        if not messagePresent then
+        if not messagePresent and not restarting then
             return {'STORAGE_MISMATCH'}
         end
         if attempt >= limit or attempt >= 2147483647 then
@@ -62,7 +79,7 @@ do
     local pending = redis.pcall('XPENDING', KEYS[6], 'redis-job-fanout', '0-0', '0-0', 1)
     local missing = type(pending) == 'table' and type(pending.err) == 'string'
         and (string.sub(pending.err, 1, 8) == 'NOGROUP ' or string.sub(pending.err, 1, 9) == '-NOGROUP ')
-    if type(pending) ~= 'table' or (pending.err and not missing) or (running and missing) then
+    if type(pending) ~= 'table' or (pending.err and not missing) or ((running or restarting) and missing) then
         return {failure or 'STORAGE_MISMATCH'}
     end
     if failure then
@@ -85,6 +102,9 @@ do
         'owner', ARGV[4], 'startedAt', nowText, 'leaseUntil', leaseText)
     redis.call('ZADD', KEYS[10], leaseText, member)
     redis.call('ZREM', ready, member)
-    redis.call('XACK', KEYS[6], 'redis-job-fanout', p.Shard.inboxMessageId)
+    if messagePresent then
+        -- 原生领取可能已删正文，只有核实仍在的同一消息可以确认。
+        redis.call('XACK', KEYS[6], 'redis-job-fanout', p.Shard.inboxMessageId)
+    end
     return {'STARTED', attemptText, tokenText, nowText, leaseText, nowText}
 end

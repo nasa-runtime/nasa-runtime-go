@@ -93,7 +93,7 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
             return false
         end
         initialVisible = receivedAt + receiveDelay
-        if not retryToken and visible ~= initialVisible then
+        if not retryToken and (visible < initialVisible or (visible ~= initialVisible and not leaseDuration and not terminalState)) then
             return false
         end
     end
@@ -112,7 +112,8 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
         -- 当前 owner、根 fence 和租约索引共同证明这是另一片真实在途责任；兄弟完成不能代表它结算。
         if attempt == 0 or not token or token <= 0 or fence ~= token or not startedAt or startedAt < visible or startedAt > now
                 or startedAt > maximum - leaseDuration or not untilAt or untilAt < startedAt + leaseDuration
-                or untilAt - now > leaseDuration or tonumber(leaseScore) ~= untilAt or field(key, 'owner', #receiver) ~= receiver then
+                or untilAt - now > leaseDuration or tonumber(leaseScore) ~= untilAt or field(key, 'owner', #receiver) ~= receiver
+                or (visible > initialVisible and not summary) then
             return false
         end
     elseif terminalState then

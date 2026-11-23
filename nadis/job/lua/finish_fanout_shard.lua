@@ -424,7 +424,8 @@ for position = 0, total - 1 do
     if epoch > 0 or awaitingCapability then
         -- 改派兄弟仍是同一物理分片；先证实本代次的结果或当前责任，再与根计数逐类对账。
         reassignedClass = reassignedTerminalCounters[state]
-        local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or reassignedClass) and startDelay or nil
+        local expired = state == 'AWAITING_CAPABILITY' and field(key, 'errorType', 19) == 'LEASE_EXPIRED'
+        local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or reassignedClass or expired) and startDelay or nil
         local leaseDuration = state == 'RUNNING' and duration or nil
         if not publishedRow or (state ~= 'AWAITING_RECEIPT' and not receiveDelay and not awaitingCapability)
                 or not reassignedHandoff(key, policy, epoch, fence, now, deliveredTimes[position], timeout, receiptRetries, receiptScore,

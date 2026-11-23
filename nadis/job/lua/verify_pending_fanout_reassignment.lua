@@ -28,7 +28,7 @@ local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, SKIPPED
 -- - receiptScore：本片当前接收索引分数或缺席。
 -- - readyScore：本片当前待领取索引分数或缺席。
 -- - leaseScore：本片当前租约索引分数或缺席。
--- - receiveDelay：已接收的代次须提供原接收至 Ready 的确定间隔；待接收或能力等待时传 nil。
+-- - receiveDelay：曾接收的代次须提供原接收至 Ready 的间隔，已撤销原收件的等待形态使用 nil。
 -- - leaseDuration：观察正在执行的代次时需提供原租约窗口；其它状态传 nil。
 -- - observedState：观察或领取时提供的持久状态，用于区分能力等待、Ready、同代次业务重试与终态。
 -- 返回：当前改派控制字段与其索引完整时为 true，仅读取有限控制字段，不确认消息或刷新租约。
@@ -49,6 +49,11 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
             or not receiptLimit or receiptLimit > 2147483647 or not retries or retries > receiptLimit
             or not wakeups or wakeups > 2147483647
             or (wakeups > 0 and not awaitingCapability and (not observedState or receiveDelay == nil)) then
+        return false
+    end
+    local reason = field(key, 'errorType', 19)
+    local awaitingLease = awaitingCapability and reason == 'LEASE_EXPIRED'
+    if awaitingLease and (epoch == 0 or not receiveDelay) then
         return false
     end
     local skipped = observedState == 'SKIPPED'
@@ -72,7 +77,7 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
         return false
     end
     local retryToken
-    if observedState == 'RECEIVED' or startupSkipped then
+    if observedState == 'RECEIVED' or startupSkipped or awaitingLease then
         local text = field(key, 'attemptToken', 16)
         if text and text ~= '' then
             retryToken = reassignmentInteger(text)
@@ -91,7 +96,7 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
     local id, deadlineText = field(key, 'inboxMessageId', 41), field(key, 'receiptDeadlineAt', 16)
     local deadline = reassignmentInteger(deadlineText)
     -- 能力等待已退出旧通知，历史计数仅说明曾经调度，不能让旧收件、可见或租约责任重新出现。
-    if awaitingCapability and (receiveDelay or id ~= '' or deadlineText ~= '' or receiptScore) then
+    if awaitingCapability and not awaitingLease and (receiveDelay or id ~= '' or deadlineText ~= '' or receiptScore) then
         return false
     end
     -- 本代次首次通知不早于原首投，每次重发都要消耗完整接收窗口。当前截止不足以容纳计数时拒绝接续。
@@ -120,8 +125,8 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
         if receiptScore or id == '' or not deadline
                 or not receivedAt or receivedAt < deadline - receiptTimeout or receivedAt > now
                 or receivedAt > maximum - receiveDelay or not visible or visible < receivedAt
-                or ((leaseDuration or terminalState or startupSkipped) and readyScore)
-                or (not leaseDuration and not terminalState and not startupSkipped and tonumber(readyScore) ~= visible)
+                or ((leaseDuration or terminalState or startupSkipped or awaitingLease) and readyScore)
+                or (not leaseDuration and not terminalState and not startupSkipped and not awaitingLease and tonumber(readyScore) ~= visible)
                 or field(key, 'receivedByExecutorId', #receiver) ~= receiver then
             return false
         end
@@ -131,7 +136,7 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
             if capacityAt < receivedAt or visible < capacityAt then
                 return false
             end
-        elseif not leaseDuration and not terminalState then
+        elseif not leaseDuration and not terminalState and not awaitingLease then
             -- 普通唤醒只能推进原可见时刻，已取得过真实执行权的记录沿其执行时序接续。
             if visible < initialVisible or (wakeups > 0 and visible <= initialVisible)
                     or (not retryToken and (wakeups == 0 and visible ~= initialVisible or wakeups > 0 and visible - now > receiveDelay)) then
@@ -141,8 +146,7 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
     end
     local history = field(key, 'startedAt', 16)
     local startedAt = reassignmentInteger(history)
-    local reason = field(key, 'errorType', 19)
-    if awaitingCapability and reason ~= 'NO_CAPABLE_EXECUTOR' then
+    if awaitingCapability and not awaitingLease and reason ~= 'NO_CAPABLE_EXECUTOR' then
         return false
     end
     local summary = redis.call('HEXISTS', key, 'resultSummary') == 1
@@ -202,6 +206,11 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
             return false
         end
         terminalFields = 2 + (summary and 1 or 0) + (cancellation and 1 or 0)
+    elseif awaitingLease then
+        -- 租约到期的能力等待保留同代次旧接收和执行凭证；只有当前 Ready、收件与租约全部退出才供兄弟推进。
+        if attempt == 0 or not retryToken or not startedAt or startedAt < visible or startedAt > now then
+            return false
+        end
     elseif retryToken then
         local expired = reason == 'LEASE_EXPIRED'
         local bareExpiry = expired and not summary and not result

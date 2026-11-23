@@ -381,7 +381,8 @@ for seq = 0, total - 1 do
     if reassigned or awaitingCapability then
         -- 首投账仍指向旧代次，本片分类须与根计数一致后才能沿原游标投递其它分片。
         local class = reassignedTerminalCounters[state]
-        local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or class) and startDelay or nil
+        local expired = state == 'AWAITING_CAPABILITY' and field(key, 'errorType', 19) == 'LEASE_EXPIRED'
+        local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or class or expired) and startDelay or nil
         local leaseDuration = state == 'RUNNING' and lease or nil
         if not published
                 or (state ~= 'AWAITING_RECEIPT' and not receiveDelay and not awaitingCapability)

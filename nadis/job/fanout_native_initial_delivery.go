@@ -1,0 +1,310 @@
+package job
+
+import (
+	"context"
+	_ "embed"
+	"strconv"
+	"time"
+)
+
+//go:embed lua/read_native_fanout_initial_delivery.lua
+var readNativeFanoutInitialDeliveryScript string
+
+//go:embed lua/read_native_fanout_initial_wait.lua
+var readNativeFanoutInitialWaitScript string
+
+// ReadNativeFanoutInitialDeliveryWindow 业务作用：读取以共同原生合同建立的原冻结快照、已发范围与下一首投批次。
+// 参数说明：
+// - ctx：覆盖两槽只读证据核对的同一实际期限，剩余最多30秒。
+// - root：来自本布局的开放原根和当前首投游标。
+// 返回：两槽当前仍相符的有界窗口，完整已投递时返回空。原生账不提供 ShardPlanDigest，字段为空；半写、当前状态变化或证据不符时拒绝。
+func (p *RuntimeProfile) ReadNativeFanoutInitialDeliveryWindow(ctx context.Context, root *FanoutRootRecord) (window *FanoutInitialDeliveryWindow, err error) {
+	if p == nil || p.state == nil {
+		return nil, ErrRuntimeProfile
+	}
+	s := p.state
+	if root == nil || root.keyspace != s.layout.keyspace || root.description == nil {
+		return nil, ErrFanoutInitialDeliveryInput
+	}
+	v := *root.description
+	cfg := s.description.Config
+	if (v.State != FanoutRootCommitted && v.State != FanoutRootWaitingChildren) ||
+		v.ShardTotal < 1 || v.ShardTotal > cfg.FanoutMaxMembers || v.ShardTotal > MaxSnapshotMembers ||
+		v.DeliveryCursor < 0 || v.DeliveryCursor > v.ShardTotal {
+		return nil, ErrFanoutInitialDeliveryInput
+	}
+	if err := layoutCallContext(ctx); err != nil {
+		return nil, err
+	}
+	select {
+	case s.layout.source.slots <- struct{}{}:
+	default:
+		return nil, ErrSourceBusy
+	}
+	completed := false
+	defer func() {
+		<-s.layout.source.slots
+		if !completed {
+			_ = recover()
+			window, err = nil, ErrFanoutInitialDeliveryRead
+		}
+	}()
+	window, err = s.readNativeFanoutInitialDeliveryWindow(ctx, v)
+	completed = true
+	return window, err
+}
+
+// readNativeFanoutInitialDeliveryWindow 业务作用：在同一来源额度内读取冻结快照，再以声明键精确核对物理前缀与普通根等待。
+// 参数说明：
+// - ctx：已取得来源额度后的原期限。
+// - root：来源、根尝试和原游标已经受检的开放根。
+// 返回：有界只读观察或确切拒绝，任一槽失败时不交付部分窗口。
+func (s *runtimeProfileState) readNativeFanoutInitialDeliveryWindow(ctx context.Context, root FanoutRootRecordDescription) (*FanoutInitialDeliveryWindow, error) {
+	if err := s.readFanoutDeliveryMarkers(ctx); err != nil {
+		return nil, err
+	}
+	k := &Keyspace{state: s.layout.keyspace}
+	key, err := k.FanoutRoot(root.FanoutID)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := s.layout.source.client.Eval(ctx, readNativeFanoutInitialDeliveryScript, []string{key}, root.FanoutID).Result()
+	if ctx.Err() != nil {
+		return nil, ErrLayoutContext
+	}
+	if err != nil {
+		return nil, ErrFanoutInitialDeliveryRead
+	}
+	fields, ok := raw.([]any)
+	if !ok || len(fields) == 0 {
+		return nil, ErrFanoutInitialDeliveryRecord
+	}
+	if len(fields) == 1 {
+		return nil, initialDeliveryReadRejection(fields[0])
+	}
+	if len(fields) != 3 || fields[0] != "SNAPSHOT" {
+		return nil, ErrFanoutInitialDeliveryRecord
+	}
+	id, idOK := fields[1].(string)
+	wire, wireOK := fields[2].(string)
+	if !idOK || !wireOK || !canonicalRunID(id) {
+		return nil, ErrFanoutInitialDeliveryRecord
+	}
+	snapshot, err := parseInitialDeliverySnapshot(k, wire, root, id)
+	if err != nil {
+		return nil, err
+	}
+	keys, args, err := s.nativeFanoutInitialDeliveryPacket(k, root, key, snapshot, wire)
+	if err != nil {
+		return nil, err
+	}
+	if err := layoutCallContext(ctx); err != nil {
+		return nil, err
+	}
+	started := time.Now()
+	// 用快照派生全部 inbox 后，原槽须重新核对原字节、物理分片和消息，旧快照不能代替当前记录。
+	raw, err = s.layout.source.client.Eval(ctx, readNativeFanoutInitialDeliveryScript, keys, args...).Result()
+	if ctx.Err() != nil {
+		return nil, ErrLayoutContext
+	}
+	if err != nil {
+		return nil, ErrFanoutInitialDeliveryRead
+	}
+	window, err := s.parseNativeFanoutInitialDelivery(k, root, snapshot, raw)
+	if err != nil || window == nil {
+		return nil, err
+	}
+	if err := s.readNativeFanoutInitialWait(ctx, k, root, &window.description, started); err != nil {
+		return nil, err
+	}
+	return window, nil
+}
+
+// nativeFanoutInitialDeliveryPacket 业务作用：从原范围和冻结成员派生所有显式同桶键，供 Cluster 核对原收件。
+// 参数说明：
+// - k：原布局私有 Keyspace。
+// - root：原根身份、业务合同与已发游标。
+// - key：原 Fanout 根键。
+// - snapshot：经原摘要核验的成员集合。
+// - wire：持久快照原 Base64 文本，脚本用它核对观察没有过期。
+// 返回：同槽有界读取载荷。业务身份或键派生失败时拒绝。
+func (s *runtimeProfileState) nativeFanoutInitialDeliveryPacket(k *Keyspace, root FanoutRootRecordDescription, key string,
+	snapshot ClusterSnapshotDescription, wire string,
+) ([]string, []any, error) {
+	index, err := k.Fanout(root.Bucket)
+	if err != nil {
+		return nil, nil, err
+	}
+	codec, err := root.WireCodec.WireName()
+	if err != nil {
+		return nil, nil, err
+	}
+	policy, err := root.FailurePolicy.WireName()
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg := s.description.Config
+	encodedSingle := (int64(cfg.MaxParameterBytes) + 2) / 3 * 4
+	// 每个分片独立补齐 Base64，累计预算包括所有原分片各自的尾部补齐。
+	encodedTotal := (int64(cfg.FanoutMaxTotalParameterBytes) + 2*int64(root.ShardTotal) + 2) / 3 * 4
+	keys := make([]string, 0, 4+2*int(root.ShardTotal))
+	keys = append(keys, key, index.Roots, index.Completion, index.Receipts)
+	args := []any{
+		root.FanoutID, root.RootRunID, strconv.FormatInt(int64(root.RootAttempt), 10), root.RootJobName,
+		strconv.FormatUint(uint64(root.RootScheduleShard), 10), root.SchedulerQualifier,
+		root.WorkerName, strconv.FormatInt(root.ContractRevision, 10), root.SchemaID, codec,
+		strconv.FormatInt(int64(root.ShardTotal), 10), strconv.FormatInt(int64(root.DeliveryCursor), 10),
+		strconv.FormatInt(int64(cfg.FanoutDeliveryBatchSize), 10), strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10),
+		strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10), strconv.FormatInt(encodedSingle, 10),
+		strconv.FormatInt(encodedTotal, 10), snapshot.SnapshotID, wire,
+		strconv.FormatInt(root.ReceiptTimeoutMillis, 10), strconv.FormatInt(int64(root.ReceiptMaxRetries), 10), policy,
+		strconv.FormatInt(root.CreateDeadlineAt, 10),
+	}
+	for seq, member := range snapshot.Members {
+		shard, shardErr := k.FanoutShard(root.FanoutID, int64(seq))
+		inbox, inboxErr := k.FanoutInbox(root.FanoutID, member.NodeIdentity)
+		execution, executionErr := k.ExecutionKey(root.FanoutID, int64(seq))
+		if shardErr != nil || inboxErr != nil || executionErr != nil {
+			return nil, nil, ErrFanoutInitialDeliveryInput
+		}
+		keys = append(keys, shard, inbox)
+		args = append(args, execution)
+	}
+	return keys, args, nil
+}
+
+// parseNativeFanoutInitialDelivery 业务作用：核对每个原物理坐标与冻结目标，确保连续前缀和待发区间属于同一根。
+// 参数说明：
+// - k：共同物理 ID 与键的派生入口。
+// - root：原根与已经确认的当前读游标。
+// - snapshot：原快照和目标顺序。
+// - raw：原桶核对提交、消息后返回的有限结果。
+// 返回：只读待发窗口、完整已投递的空结果或明确拒绝。
+func (s *runtimeProfileState) parseNativeFanoutInitialDelivery(k *Keyspace, root FanoutRootRecordDescription, snapshot ClusterSnapshotDescription,
+	raw any,
+) (*FanoutInitialDeliveryWindow, error) {
+	fields, ok := raw.([]any)
+	if !ok || len(fields) == 0 {
+		return nil, ErrFanoutInitialDeliveryRecord
+	}
+	if len(fields) == 1 {
+		return nil, initialDeliveryReadRejection(fields[0])
+	}
+	if len(fields) != 7 || fields[0] != "OK" {
+		return nil, ErrFanoutInitialDeliveryRecord
+	}
+	observed, observedErr := fanoutDueNumber(fields[1])
+	committed, committedErr := fanoutDueNumber(fields[2])
+	creation, creationErr := fanoutDueNumber(fields[3])
+	next, nextErr := fanoutDueNumber(fields[5])
+	event, eventOK := fields[4].(string)
+	rows, rowsOK := fields[6].([]any)
+	want := min(root.ShardTotal, root.DeliveryCursor+s.description.Config.FanoutDeliveryBatchSize)
+	if observedErr != nil || committedErr != nil || creationErr != nil || nextErr != nil || !eventOK || !manualFireStreamID(event) ||
+		!rowsOK || len(rows) != int(root.ShardTotal) || next != int64(want) || creation != root.CreateDeadlineAt ||
+		committed <= 0 || committed > observed || snapshot.SelectedAt > committed+s.description.Config.ClockDriftAllowanceMillis {
+		return nil, ErrFanoutInitialDeliveryRecord
+	}
+	targetRows := make([]any, 0, len(rows))
+	for seq, raw := range rows {
+		row, ok := raw.([]any)
+		want := 6
+		if seq < int(root.DeliveryCursor) {
+			want = 7
+		}
+		if !ok || len(row) != want {
+			return nil, ErrFanoutInitialDeliveryRecord
+		}
+		if want == 7 {
+			run, err := ShardRunID(root.FanoutID, int64(seq))
+			if err != nil || row[6] != run {
+				return nil, ErrFanoutInitialDeliveryRecord
+			}
+		}
+		targetRows = append(targetRows, row[:6])
+	}
+	full := root
+	full.DeliveryCursor = 0
+	targets, err := parseInitialDeliveryTargets(k, full, targetRows, snapshot.Members, root.ShardTotal)
+	if err != nil {
+		return nil, err
+	}
+	for _, target := range targets {
+		if target.OriginExecutorID != targets[0].OriginExecutorID {
+			return nil, ErrFanoutInitialDeliveryRecord
+		}
+	}
+	if want == root.DeliveryCursor {
+		return nil, nil
+	}
+	return &FanoutInitialDeliveryWindow{description: FanoutInitialDeliveryWindowDescription{
+		FanoutID:         root.FanoutID,
+		Bucket:           root.Bucket,
+		RootRunID:        root.RootRunID,
+		Cursor:           root.DeliveryCursor,
+		NextCursor:       want,
+		ShardTotal:       root.ShardTotal,
+		CommittedAt:      committed,
+		CreateDeadlineAt: creation,
+		CommitEventID:    event,
+		SnapshotID:       snapshot.SnapshotID,
+		BucketObservedAt: observed,
+		Targets:          targets[root.DeliveryCursor:want],
+	}}, nil
+}
+
+// readNativeFanoutInitialWait 业务作用：用原普通槽实际等待截止界定首投观察，不重算等待起点。
+// 参数说明：
+// - ctx：两槽共同的实际期限。
+// - k：原普通槽的键派生入口。
+// - root：原调度任务和批次。
+// - window：已经核对原提交与前缀的桶窗口，成功后补齐普通槽时刻。
+// - started：前一次桶核对开始时刻，约束跨槽观察跨度。
+// 返回：普通根仍合法等待时成功；退出、存储异常或时钟不一致时拒绝。
+func (s *runtimeProfileState) readNativeFanoutInitialWait(ctx context.Context, k *Keyspace, root FanoutRootRecordDescription,
+	window *FanoutInitialDeliveryWindowDescription, started time.Time,
+) error {
+	run, runErr := k.Run(root.RootScheduleShard, root.RootRunID)
+	index, indexErr := k.Shard(root.RootScheduleShard)
+	definition, definitionErr := k.Job(root.RootScheduleShard, root.RootJobName)
+	if runErr != nil || indexErr != nil || definitionErr != nil {
+		return ErrFanoutInitialDeliveryInput
+	}
+	if err := layoutCallContext(ctx); err != nil {
+		return err
+	}
+	cfg := s.description.Config
+	keys := []string{run, index.Waiting, index.Running, definition.Definition, index.Fences, index.Leases}
+	raw, err := s.layout.source.client.Eval(ctx, readNativeFanoutInitialWaitScript, keys,
+		root.RootRunID, root.RootJobName, root.SchedulerQualifier, strconv.FormatInt(int64(root.RootAttempt), 10),
+		root.FanoutID, window.SnapshotID, strconv.FormatInt(int64(root.ShardTotal), 10),
+		strconv.FormatInt(cfg.FanoutMaxWaitMillis, 10), strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10),
+		strconv.FormatInt(window.BucketObservedAt, 10),
+	).Result()
+	if ctx.Err() != nil {
+		return ErrLayoutContext
+	}
+	if err != nil {
+		return ErrFanoutInitialDeliveryRead
+	}
+	fields, ok := raw.([]any)
+	if !ok || len(fields) == 0 {
+		return ErrFanoutInitialDeliveryRecord
+	}
+	if len(fields) == 1 {
+		return initialDeliveryReadRejection(fields[0])
+	}
+	if len(fields) != 3 || fields[0] != "OK" {
+		return ErrFanoutInitialDeliveryRecord
+	}
+	now, nowErr := fanoutDueNumber(fields[1])
+	waitUntil, waitErr := fanoutDueNumber(fields[2])
+	deadline, _ := ctx.Deadline()
+	drift := cfg.ClockDriftAllowanceMillis
+	if nowErr != nil || waitErr != nil || now <= 0 || waitUntil <= now ||
+		now-window.BucketObservedAt < -drift || now-window.BucketObservedAt > deadline.Sub(started).Milliseconds()+drift {
+		return ErrFanoutInitialDeliveryRecord
+	}
+	window.OrdinaryObservedAt, window.WaitDeadlineAt = now, waitUntil
+	return nil
+}

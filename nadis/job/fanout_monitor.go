@@ -20,6 +20,7 @@ type fanoutMonitorState struct {
 	profile  *RuntimeProfile
 	catalog  *FanoutHandlerCatalog
 	receipts *FanoutReceiptRetrier
+	ready    *FanoutReadyPromoter
 	mu       sync.Mutex
 	closed   bool
 }
@@ -33,7 +34,7 @@ type FanoutReceiptSweepResult struct {
 	AwaitingCapability int
 }
 
-// NewFanoutMonitor 业务作用：冻结同一运行实例的 Worker 目录与回执重发责任，供按桶看门处理到期分片。
+// NewFanoutMonitor 业务作用：冻结同一运行实例的 Worker 目录以及回执、Ready 看门责任。
 // 参数说明：
 // - catalog：同运行实例的不可变 Fanout Worker 目录，提供兼容快照的原合同。
 // 返回：独立监视实例或确定输入拒绝。构造只保留控制责任，实际扫描由调用者发起。
@@ -49,10 +50,15 @@ func (p *RuntimeProfile) NewFanoutMonitor(catalog *FanoutHandlerCatalog) (*Fanou
 	if err != nil {
 		return nil, err
 	}
+	ready, err := p.NewFanoutReadyPromoter()
+	if err != nil {
+		return nil, err
+	}
 	return &FanoutMonitor{state: &fanoutMonitorState{
 		profile:  p,
 		catalog:  &FanoutHandlerCatalog{state: catalog.state},
 		receipts: receipts,
+		ready:    ready,
 	}}, nil
 }
 
@@ -65,32 +71,15 @@ func (m *FanoutMonitor) SweepReceipts(ctx context.Context, bucket uint32) (resul
 	if m == nil || m.state == nil {
 		return result, ErrFanoutMonitorInput
 	}
-	if err := layoutCallContext(ctx); err != nil {
-		return result, err
-	}
 	s := m.state
-	if !s.mu.TryLock() {
-		return result, ErrFanoutMonitorBusy
-	}
-	defer s.mu.Unlock()
-	if s.closed || fanoutControlContextClosed(ctx) {
-		return result, ErrFanoutMonitorClosed
-	}
-	defer func() {
-		switch err {
-		case ErrFanoutReceiptRetryUnknown, ErrFanoutEvidenceUnknown, ErrFanoutSkipUnknown,
-			ErrFanoutReassignmentUnknown, ErrFanoutDeliveryUnknown:
-			// 下一个桶可能仍见到首写留下的旧截止，未决动作先封闭监视准入，再交给持久对账。
-			s.closed = true
-		}
-	}()
-	layout := &Layout{state: s.profile.state.layout}
-	limit := min(uint32(s.profile.state.description.Config.ScanBatchSize), uint32(MaxFanoutDueScanItems))
-	due, err := layout.ScanFanoutDue(ctx, bucket, limit)
+	release, err := s.reserveSweep(ctx)
 	if err != nil {
 		return result, err
 	}
-	snapshot, err := due.Description()
+	defer func() {
+		release(err)
+	}()
+	layout, snapshot, err := s.scanSweepBucket(ctx, bucket)
 	if err != nil {
 		return result, err
 	}
@@ -103,6 +92,66 @@ func (m *FanoutMonitor) SweepReceipts(ctx context.Context, bucket uint32) (resul
 	return result, nil
 }
 
+// reserveSweep 业务作用：串行准入同一监视实例的实际扫描，并在任何一种写入未知时封闭后续处理。
+// 参数说明：
+// - ctx：本次扫描的共享预算与外部准入。
+// 返回：处理结束时带最终错误调用的释放函数，忙碌、关闭或非法预算返回确定拒绝。
+func (s *fanoutMonitorState) reserveSweep(ctx context.Context) (func(error), error) {
+	if err := layoutCallContext(ctx); err != nil {
+		return nil, err
+	}
+	if !s.mu.TryLock() {
+		return nil, ErrFanoutMonitorBusy
+	}
+	if s.closed || fanoutControlContextClosed(ctx) {
+		s.mu.Unlock()
+		return nil, ErrFanoutMonitorClosed
+	}
+	return func(err error) {
+		switch err {
+		case ErrFanoutReceiptRetryUnknown, ErrFanoutReadyPromotionUnknown, ErrFanoutEvidenceUnknown,
+			ErrFanoutSkipUnknown, ErrFanoutReassignmentUnknown, ErrFanoutDeliveryUnknown:
+			// 下一个桶可能仍见到首写留下的旧截止，未决动作先封闭监视准入，再交给持久对账。
+			s.closed = true
+		}
+		s.mu.Unlock()
+	}, nil
+}
+
+// scanSweepBucket 业务作用：从本实例的实际布局和配置取得有界同桶到期观察。
+// 参数说明：
+// - ctx：覆盖原扫描与同轮动作的总预算。
+// - bucket：原布局的桶下标。
+// 返回：私有布局及同次只读快照，无法确认时保留原错误。
+func (s *fanoutMonitorState) scanSweepBucket(ctx context.Context, bucket uint32) (*Layout, FanoutDueDescription, error) {
+	layout := &Layout{state: s.profile.state.layout}
+	limit := min(uint32(s.profile.state.description.Config.ScanBatchSize), uint32(MaxFanoutDueScanItems))
+	due, err := layout.ScanFanoutDue(ctx, bucket, limit)
+	if err != nil {
+		return nil, FanoutDueDescription{}, err
+	}
+	snapshot, err := due.Description()
+	return layout, snapshot, err
+}
+
+// readSweepCandidate 业务作用：只在当前开放根下重读同一物理分片，封闭已消失或正在退出的候选。
+// 参数说明：
+// - ctx：本轮剩余的共同期限。
+// - layout：监视器的私有布局。
+// - candidate：原桶索引得到的物理坐标。
+// 返回：当前根与分片。根已退出或分片消失时分片为空，来源读取失败时交付错误。
+func readSweepCandidate(ctx context.Context, layout *Layout, candidate FanoutDueEntry) (*FanoutRootRecord, *FanoutShardRecord, error) {
+	root, err := layout.ReadFanoutRoot(ctx, candidate.FanoutID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if root == nil || (root.description.State != FanoutRootCommitted && root.description.State != FanoutRootWaitingChildren) {
+		return nil, nil, nil
+	}
+	shard, err := layout.ReadFanoutShard(ctx, candidate.FanoutID, candidate.Seq)
+	return root, shard, err
+}
+
 // sweepReceipt 业务作用：从实际到期坐标复验当前分配，旧扫描不能覆盖新的截止或已结束责任。
 // 参数说明：
 // - ctx：本轮剩余同一预算。
@@ -111,15 +160,7 @@ func (m *FanoutMonitor) SweepReceipts(ctx context.Context, bucket uint32) (resul
 // - result：本轮已经确认的动作计数。
 // 返回：当前候选已处理、合法陈旧或确定失败。真正耗尽后才提交原根失败策略。
 func (s *fanoutMonitorState) sweepReceipt(ctx context.Context, layout *Layout, candidate FanoutDueEntry, result *FanoutReceiptSweepResult) error {
-	root, err := layout.ReadFanoutRoot(ctx, candidate.FanoutID)
-	if err != nil {
-		return err
-	}
-	if root == nil || (root.description.State != FanoutRootCommitted && root.description.State != FanoutRootWaitingChildren) {
-		result.Stale++
-		return nil
-	}
-	shard, err := layout.ReadFanoutShard(ctx, candidate.FanoutID, candidate.Seq)
+	root, shard, err := readSweepCandidate(ctx, layout, candidate)
 	if err != nil {
 		return err
 	}
@@ -180,11 +221,7 @@ func (s *fanoutMonitorState) resolveExhaustedReceipt(ctx context.Context, layout
 		result.Skipped++
 		return nil
 	}
-	binding, err := s.catalog.Resolve(root.description.WorkerName)
-	if err != nil {
-		return err
-	}
-	snapshot, err := p.ReadFanoutSnapshot(ctx, binding.Declaration, root.description.WireCodec)
+	snapshot, err := s.compatibleSweepSnapshot(ctx, root)
 	if err != nil {
 		return err
 	}
@@ -192,29 +229,59 @@ func (s *fanoutMonitorState) resolveExhaustedReceipt(ctx context.Context, layout
 	if err != nil {
 		return err
 	}
+	moved, stale, err := s.publishSweepAssignment(ctx, layout, root, request)
+	if stale {
+		result.Stale++
+	}
+	if moved.AwaitingCapability {
+		result.AwaitingCapability++
+	} else if moved.RedisNow > 0 {
+		result.Reassigned++
+	}
+	return err
+}
+
+// compatibleSweepSnapshot 业务作用：沿当前根冻结 Worker 合同读取原登记的候选，避免使用其它 Worker 的能力。
+// 参数说明：
+// - ctx：本轮实际剩余期限。
+// - root：当前开放根和原业务协议。
+// 返回：本实例完整兼容快照；声明缺席或不符时保持确定错误。
+func (s *fanoutMonitorState) compatibleSweepSnapshot(ctx context.Context, root *FanoutRootRecord) (*ClusterSnapshot, error) {
+	binding, err := s.catalog.Resolve(root.description.WorkerName)
+	if err != nil {
+		return nil, err
+	}
+	return s.profile.ReadFanoutSnapshot(ctx, binding.Declaration, root.description.WireCodec)
+}
+
+// publishSweepAssignment 业务作用：提交当前可验证改派，并只为刚建立的持久代次补齐投递。
+// 参数说明：
+// - ctx：同轮改派、读取与投递的总预算。
+// - layout：同实例的冻结布局。
+// - root：原物理批次和当前开放根。
+// - request：具有原截止和兼容快照证明的私有改派请求。
+// 返回：已知改派结果、确定陈旧标记及错误。结果确定而后继投递失败时保留两者。
+func (s *fanoutMonitorState) publishSweepAssignment(ctx context.Context, layout *Layout, root *FanoutRootRecord, request *FanoutReassignmentRequest) (FanoutReassignmentResult, bool, error) {
+	p := s.profile
 	moved, err := p.ReassignFanoutShard(ctx, request)
 	if err != nil {
 		switch err {
 		case ErrFanoutReassignmentStale, ErrFanoutAcceptTargetStale, ErrFanoutAcceptTargetInactive, ErrFanoutReassignmentExpired:
-			result.Stale++
-			return nil
+			return moved, true, nil
 		}
-		return err
+		return moved, false, err
 	}
 	if moved.AwaitingCapability {
-		result.AwaitingCapability++
-		return nil
+		return moved, false, nil
 	}
-	result.Reassigned++
-	current, err := layout.ReadFanoutShard(ctx, shard.description.FanoutID, shard.description.Seq)
+	current, err := layout.ReadFanoutShard(ctx, request.description.FanoutID, request.description.Seq)
 	if err != nil {
-		return err
+		return moved, false, err
 	}
 	if current == nil || current.description.AssignmentEpoch != moved.AssignmentEpoch || current.description.State != StateAwaitingReceipt {
-		result.Stale++
-		return nil
+		return moved, true, nil
 	}
 	// 只投递该次已经建立的物理代次。结果不明时保留其收件责任，不凭旧观察再次创建消息。
 	_, err = p.DeliverReassignedFanoutShard(ctx, root, current)
-	return err
+	return moved, false, err
 }

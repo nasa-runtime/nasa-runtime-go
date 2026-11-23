@@ -599,35 +599,13 @@ if reassignReady then
             recent = 0
         end
     end
-    local acknowledge, remove = false, #messages == 1
-    if remove then
-        local groups = redis.call('XINFO', 'GROUPS', inbox)
-        if #groups > 1024 then
-            return {'LIMIT'}
+    -- RETIRE_FANOUT_INBOX
+    -- 旧代次和全部截止先撤销，随后公开等待投递的新分配。
+    if #messages == 1 then
+        local refusal = retireFanoutInbox(inbox, ARGV[26])
+        if refusal then
+            return {refusal}
         end
-        for _, group in ipairs(groups) do
-            local name
-            for index = 1, #group, 2 do
-                if group[index] == 'name' then
-                    name = group[index + 1]
-                end
-            end
-            if type(name) ~= 'string' then
-                return {'STORAGE_MISMATCH'}
-            end
-            if name == 'redis-job-fanout' then
-                acknowledge = true
-            else
-                remove = false
-            end
-        end
-    end
-    -- 仅确认自有消费者组，外组仍持有的正文保留；旧代次及全部截止先撤销，随后公开等待投递的新分配。
-    if acknowledge then
-        redis.call('XACK', inbox, 'redis-job-fanout', ARGV[26])
-    end
-    if remove then
-        redis.call('XDEL', inbox, ARGV[26])
     end
     redis.call('ZREM', receipts, member)
     redis.call('ZREM', ready, member)

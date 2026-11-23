@@ -26,12 +26,13 @@ type FanoutReassignmentRequestDescription struct {
 }
 
 type FanoutReassignmentRequest struct {
-	profile          *runtimeProfileState
-	root             FanoutRootRecordDescription
-	declaration      *executorDeclarationState
-	readyObservation *fanoutReadyPromotionRequestState
-	bucketObservedAt int64
-	description      FanoutReassignmentRequestDescription
+	profile            *runtimeProfileState
+	root               FanoutRootRecordDescription
+	declaration        *executorDeclarationState
+	readyObservation   *fanoutReadyPromotionRequestState
+	receiptObservation *fanoutReceiptRetryRequestState
+	bucketObservedAt   int64
+	description        FanoutReassignmentRequestDescription
 }
 
 // NewFanoutReassignmentRequest 业务作用：从原等待能力分片及相容执行器快照冻结一次失败改派，保持原执行身份和分配限制。
@@ -97,6 +98,68 @@ func (p *RuntimeProfile) NewFanoutCapacityTargetLostRequest(root *FanoutRootReco
 // 返回：冻结一次启动失败裁决；存在容量证据、观察已过期或状态已推进时由持久提交拒绝。
 func (p *RuntimeProfile) NewFanoutReadyFailureRequest(root *FanoutRootRecord, ready *FanoutReadyPromotionRequest, compatible *ClusterSnapshot) (*FanoutReassignmentRequest, error) {
 	return p.newFanoutReadyReassignmentRequest(root, ready, compatible, "FAILURE")
+}
+
+// NewFanoutReceiptFailureRequest 业务作用：在监视器确认原收件重发耗尽后，冻结旧收件撤销及原分片的故障改派或能力等待。
+// 参数说明：
+// - root：与回执观察同来源且采用故障改派策略的开放根。
+// - receipt：当前 RETRY_EXHAUSTED 对应的原回执观察。
+// - compatible：原 Worker 完整兼容快照，用于选择其它稳定节点。
+// 返回：冻结的故障裁决请求；观察、来源或策略不成立时拒绝，持久提交仍须复验消息、截止和计数。
+func (p *RuntimeProfile) NewFanoutReceiptFailureRequest(root *FanoutRootRecord, receipt *FanoutReceiptRetryRequest, compatible *ClusterSnapshot) (*FanoutReassignmentRequest, error) {
+	if p == nil || p.state == nil {
+		return nil, ErrRuntimeProfile
+	}
+	s := p.state
+	if root == nil || root.description == nil || root.keyspace != s.layout.keyspace || receipt == nil || receipt.state == nil ||
+		receipt.state.keyspace != s.layout.keyspace || receipt.state.config != s.description.Config {
+		return nil, ErrFanoutReassignmentInput
+	}
+	r, d := *root.description, receipt.state.description
+	if (r.State != FanoutRootCommitted && r.State != FanoutRootWaitingChildren) ||
+		r.FailurePolicy != FanoutReassignOnFailure || d.FailurePolicy != r.FailurePolicy ||
+		r.FanoutID != d.FanoutID || r.RootRunID != d.RootRunID || r.RootAttempt != d.RootAttempt ||
+		r.RootJobName != d.RootJobName || r.RootScheduleShard != d.RootScheduleShard ||
+		r.WorkerName != d.WorkerName || r.ContractRevision != d.ContractRevision || r.SchemaID != d.SchemaID ||
+		r.WireCodec != d.WireCodec || r.Bucket != d.Bucket || r.ShardTotal != d.ShardTotal ||
+		d.ReceiptMaxRetries != r.ReceiptMaxRetries || d.ReceiptTimeoutMillis != r.ReceiptTimeoutMillis ||
+		d.AssignmentEpoch < 0 || d.AssignmentEpoch >= MaxPersistentInteger || d.AssignmentCount < 1 ||
+		d.ReceiptRetryCount != d.ReceiptMaxRetries || d.ReceiptDeadlineAt <= 0 || receipt.state.targetHeartbeatRevision <= 0 {
+		return nil, ErrFanoutReassignmentInput
+	}
+	snapshot := s.compatibleReassignmentSnapshot(r, compatible)
+	if snapshot == nil {
+		return nil, ErrFanoutReassignmentInput
+	}
+	current := FanoutCapabilityMember{
+		Seq:                     d.Seq,
+		TargetNodeIdentity:      d.TargetNodeIdentity,
+		TargetStartupID:         d.TargetStartupID,
+		TargetHeartbeatRevision: receipt.state.targetHeartbeatRevision,
+		InboxMessageID:          d.InboxMessageID,
+		AssignmentEpoch:         d.AssignmentEpoch,
+		AssignmentCount:         d.AssignmentCount,
+	}
+	var target ExecutorMember
+	nextCount := current.AssignmentCount
+	if nextCount < s.description.Config.FanoutMaxAssignments {
+		for _, member := range snapshot.description.Members {
+			if member.NodeIdentity != current.TargetNodeIdentity {
+				target = member
+				nextCount++
+				break
+			}
+		}
+	}
+	request, err := s.freezeFanoutReassignment(r, d.ReceiptDeadlineAt, snapshot, current, target, nextCount)
+	if err != nil {
+		return nil, err
+	}
+	request.receiptObservation = receipt.state
+	if target.NodeIdentity == "" {
+		request.description.NextAssignmentEpoch = current.AssignmentEpoch
+	}
+	return request, nil
 }
 
 // newFanoutReadyReassignmentRequest 业务作用：冻结 Ready 耗尽动作共同的根和原分片，按普通失败与两个容量处置的各自条件选择候选。

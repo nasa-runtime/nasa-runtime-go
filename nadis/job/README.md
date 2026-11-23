@@ -1443,6 +1443,8 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 `FanoutReceiptRetryResult.Description()`显式交付Code、Count、NextDeadlineAt：OK表示完整重发，NOT_DUE交付当前截止，RETRY_EXHAUSTED交付当前计数；这些都是正常业务事实。合法当前assignment变化返回STALE_ASSIGNMENT且不改新索引；同原根、目标和消息已进入封闭后继状态时，STALE只移除该陈旧receipt成员。缺席根或分片、污染控制、关闭根和不完整投递整体拒绝，不借清理重建材料。同一初始分配的完整接收重发历史可沿下述接收与执行入口继续，不改变原目标或消息。
 
+对于 `REASSIGN_ON_FAILURE`，监视器收到 `RETRY_EXHAUSTED` 后可用 `NewFanoutReceiptFailureRequest` 和 `ReassignFanoutShard` 处理当前分配。持久提交要求原消息、心跳修订、精确重发计数及截止仍成立且已经到期。有故障配额且存在其它兼容节点时建立新代次。缺席候选或配额已用尽时，同一物理片进入能力等待。撤销只确认自有消费组的原消息，外部组仍可读取原正文。容量迁移历史和失联配额独立保留。
+
 输入或marker复验失败不形成写入Pending；确定服务端拒绝返回ErrFanoutReceiptRetryRejected和封闭Code。发送授权后EOF、异常或无法完整解释的回包返回ErrFanoutReceiptRetryUnknown：诊断前永久停止本域新准入、保存有界原定位及意图，并保护同原工作上下文的共同任务域。部分写不能通过自动重发探测；其它成功、重新观察、停止或元数据注销均不清旧账。完整迟到回包保留实际结局，不因ctx取消或停止改写为Unknown。
 
 `Status()`交付Accepting、Active和Unsettled，`Pending()`交付按原坐标排序的独立值副本，不保留正文或完整请求。`StopAdmission()`与发送授权串行化，停止后新授权返回ErrFanoutReceiptRetryClosed；已授权I/O继续保留实际结果。宿主先停止新准入，再以`Wait(ctx)`等待全部调用、拒绝和停止日志真实退出。等待取消不释放底层责任，Source许可覆盖实际I/O、解释、defer及诊断退出；借用Source和client由宿主关闭。正常结局使用INFO，故障及恢复原因固定有限，不输出任务身份、消息、截止或底层异常正文。

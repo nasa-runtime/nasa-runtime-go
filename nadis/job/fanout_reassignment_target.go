@@ -115,12 +115,13 @@ func (s *runtimeProfileState) verifyFanoutReassignmentTarget(ctx context.Context
 // verifyFanoutReassignmentWait 业务作用：在无替代或配额耗尽时，重新确认同一 Worker 仍缺少本次动作可用的候选。
 // 参数说明：
 // - ctx：已持有本次来源额度的原调用总期限。
-// - request：从开放根、Ready 耗尽观察和兼容快照冻结的私有等待意图。
+// - request：从开放根、Ready 或回执耗尽观察与兼容快照冻结的私有等待意图。
 // 返回：用于同槽重查的权威时刻；出现可替代节点或登记/时钟不一致时拒绝旧观察。
 func (s *runtimeProfileState) verifyFanoutReassignmentWait(ctx context.Context, request *FanoutReassignmentRequest) (FanoutReassignmentTargetDescription, error) {
 	var empty FanoutReassignmentTargetDescription
 	mode := request.description.Arguments[9]
-	if request.readyObservation == nil || (mode != "CAPACITY_TARGET_LOST" && mode != "FAILURE") {
+	if (request.readyObservation == nil && request.receiptObservation == nil) ||
+		(mode != "CAPACITY_TARGET_LOST" && mode != "FAILURE") {
 		return empty, ErrFanoutReassignmentInput
 	}
 	plan, err := s.fanoutSnapshotPlan(&ExecutorDeclaration{state: request.declaration}, request.root.WireCodec)

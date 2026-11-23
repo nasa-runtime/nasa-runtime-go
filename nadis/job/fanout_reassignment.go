@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -21,6 +22,14 @@ var (
 //go:embed lua/reassign_fanout_shard.lua
 var reassignFanoutShardScript string
 
+//go:embed lua/retire_fanout_inbox.lua
+var retireFanoutInboxScript string
+
+var reassignReadyFanoutShardScript = strings.Replace(promoteFanoutReadyScript, "-- RETIRE_FANOUT_INBOX", retireFanoutInboxScript, 1)
+var reassignCurrentReadyFanoutShardScript = strings.Replace(promoteReassignedFanoutReadyScript, "-- RETIRE_FANOUT_INBOX", retireFanoutInboxScript, 1)
+var reassignReceiptFanoutShardScript = strings.Replace(retryFanoutReceiptScript, "-- RETIRE_FANOUT_INBOX", retireFanoutInboxScript, 1)
+var reassignCurrentReceiptFanoutShardScript = strings.Replace(retryReassignedFanoutReceiptScript, "-- RETIRE_FANOUT_INBOX", retireFanoutInboxScript, 1)
+
 // FanoutReassignmentResult 记录当前桶确认的分配代次、时刻与能力等待状态；只有建立新代次后才进入投递。
 type FanoutReassignmentResult struct {
 	AssignmentEpoch    int64
@@ -29,7 +38,7 @@ type FanoutReassignmentResult struct {
 	AwaitingCapability bool
 }
 
-// ReassignFanoutShard 业务作用：退出能力等待、启动超时或容量耗尽分片的旧收件和截止，推进兼容新目标或独立等待。
+// ReassignFanoutShard 业务作用：处理能力等待、回执耗尽、启动超时或容量耗尽，撤销失效收件和截止并推进兼容新目标或独立等待。
 // 参数说明：
 // - ctx：存活且剩余最多30秒的总预算，覆盖布局、当前登记、同桶写入及解释。
 // - request：同一私有运行实例冻结的失败或容量改派意图，要求原目标、原代次及当前新目标仍成立。
@@ -116,9 +125,14 @@ func (p *RuntimeProfile) ReassignFanoutShard(ctx context.Context, request *Fanou
 	sent = true
 	script := reassignFanoutShardScript
 	if request.readyObservation != nil {
-		script = promoteFanoutReadyScript
+		script = reassignReadyFanoutShardScript
 		if request.description.Observed.AssignmentEpoch > 0 {
-			script = promoteReassignedFanoutReadyScript
+			script = reassignCurrentReadyFanoutShardScript
+		}
+	} else if request.receiptObservation != nil {
+		script = reassignReceiptFanoutShardScript
+		if request.description.Observed.AssignmentEpoch > 0 {
+			script = reassignCurrentReceiptFanoutShardScript
 		}
 	}
 	raw, commandErr := s.layout.source.client.Eval(rpc, script, keys, args...).Result()
@@ -145,6 +159,9 @@ func (s *runtimeProfileState) fanoutReassignmentPacket(request *FanoutReassignme
 	}
 	if request.readyObservation != nil {
 		return s.fanoutReadyReassignmentPacket(request, target, budget)
+	}
+	if request.receiptObservation != nil {
+		return s.fanoutReceiptFailurePacket(request, target, budget)
 	}
 	k := &Keyspace{state: s.layout.keyspace}
 	rootKey, rootErr := k.FanoutRoot(root.FanoutID)
@@ -196,6 +213,51 @@ func (s *runtimeProfileState) fanoutReadyReassignmentPacket(request *FanoutReass
 		strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10),
 		strconv.FormatInt(budget, 10),
 	)
+	return boundedReassignmentPacket(keys, args, MaxFanoutReadyPromotionRequestBytes)
+}
+
+// fanoutReceiptFailurePacket 业务作用：在原回执包上补齐待撤销的当前收件坐标与新登记证据。
+// 参数说明：
+// - request：本次冻结的回执耗尽意图。
+// - target：重新验证的新目标或候选缺席观察。
+// - budget：同次真实登记观察允许的最大毫秒跨度。
+// 返回：原桶的有界撤旧/分配命令；来源、坐标或请求体超限时拒绝。
+func (s *runtimeProfileState) fanoutReceiptFailurePacket(request *FanoutReassignmentRequest, target FanoutReassignmentTargetDescription, budget int64) ([]string, []any, error) {
+	keys, args, err := (&fanoutReceiptRetrierState{profile: s}).packet(request.receiptObservation)
+	if err != nil {
+		return nil, nil, err
+	}
+	if request.description.Observed.AssignmentEpoch == 0 {
+		runID, err := ShardRunID(request.description.FanoutID, request.description.Seq)
+		if err != nil {
+			return nil, nil, ErrFanoutReassignmentInput
+		}
+		keys = append(keys, request.description.Keys[4])
+		args = append(args, runID)
+	}
+	cfg := s.description.Config
+	args = append(args,
+		"FAILURE",
+		target.Member.NodeIdentity,
+		target.Member.StartupID,
+		strconv.FormatInt(target.Member.HeartbeatRevision, 10),
+		strconv.FormatInt(int64(cfg.FanoutMaxAssignments), 10),
+		strconv.FormatInt(target.RedisNow, 10),
+		strconv.FormatInt(target.ValidUntil, 10),
+		strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10),
+		strconv.FormatInt(budget, 10),
+		strconv.FormatInt(request.description.Observed.TargetHeartbeatRevision, 10),
+	)
+	return boundedReassignmentPacket(keys, args, MaxFanoutReceiptRetryRequestBytes)
+}
+
+// boundedReassignmentPacket 业务作用：在全部候选和截止材料加入后再次封闭桶内命令的字节预算。
+// 参数说明：
+// - keys：已派生的同槽控制键。
+// - args：冻结的有界文本控制。
+// - limit：当前动作使用的完整命令字节上限。
+// 返回：预算内的原键及参数，超量拒绝且不发命令。
+func boundedReassignmentPacket(keys []string, args []any, limit int) ([]string, []any, error) {
 	size := 0
 	for _, key := range keys {
 		size += len(key)
@@ -203,7 +265,7 @@ func (s *runtimeProfileState) fanoutReadyReassignmentPacket(request *FanoutReass
 	for _, arg := range args {
 		size += len(arg.(string))
 	}
-	if size > MaxFanoutReadyPromotionRequestBytes {
+	if size > limit {
 		return nil, nil, ErrFanoutReassignmentInput
 	}
 	return keys, args, nil
@@ -235,7 +297,7 @@ func parseFanoutReassignmentReply(raw any, request *FanoutReassignmentRequest, t
 		case "CLOCK_MISMATCH":
 			return empty, ErrFanoutSnapshotClock
 		}
-		if request.readyObservation != nil {
+		if request.readyObservation != nil || request.receiptObservation != nil {
 			switch code {
 			case "STALE_ASSIGNMENT", "STALE_OBSERVATION", "ROOT_CLOSED":
 				return empty, ErrFanoutReassignmentStale
@@ -256,7 +318,8 @@ func parseFanoutReassignmentReply(raw any, request *FanoutReassignmentRequest, t
 	expectedEpoch, expectedCount := d.NextAssignmentEpoch, d.NextAssignmentCount
 	if waiting {
 		mode := d.Arguments[9]
-		if request.readyObservation == nil || (mode != "CAPACITY_TARGET_LOST" && mode != "FAILURE") ||
+		if (request.readyObservation == nil && request.receiptObservation == nil) ||
+			(mode != "CAPACITY_TARGET_LOST" && mode != "FAILURE") ||
 			(d.Target.NodeIdentity != "" && d.Observed.AssignmentCount < request.profile.description.Config.FanoutMaxAssignments) {
 			return empty, ErrFanoutReassignmentUnknown
 		}

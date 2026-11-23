@@ -2,10 +2,12 @@
 -- KEYS[1..3]：原shard、receipts、notify；其后为root、ready、leases、watch、completion、gc。
 -- ARGV[1..8]：原回执前缀；其后为当前源、根、目标、消息及有界提交门禁。
 -- 正代次另外提供当前inbox和原物理分片RunID，保证重发信号能定位现存正文。
+-- FAILURE 在原回执耗尽后携带同槽收件及候选登记证据，撤销旧责任并推进故障改派或等待。
 -- 返回：原正常回执结局或封闭拒绝，不创建消息、授予执行权或完成普通根。
 local reassigned = ARGV[3] ~= '0'
 local extra = reassigned and 1 or 0
-if #KEYS ~= 9 + extra or #ARGV ~= 31 + extra then
+local receiptFailure = #KEYS == 10 and #ARGV == 42 and ARGV[33] == 'FAILURE'
+if not receiptFailure and (#KEYS ~= 9 + extra or #ARGV ~= 31 + extra) then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991
@@ -117,7 +119,7 @@ local rootAttempt, oldCount, oldDeadline = integer(ARGV[13], false), integer(ARG
 local requestedEpoch, assignments = integer(ARGV[3], true), integer(ARGV[25], false)
 if not total or total > 1024 or not seq or seq >= total or not requestedEpoch or not assignments
         or assignments > 2147483647 or assignments - 1 > requestedEpoch
-        or (reassigned and (ARGV[7] ~= 'REASSIGN_ON_FAILURE' or not hexadecimal(ARGV[32], 32)))
+        or ((reassigned or receiptFailure) and (ARGV[7] ~= 'REASSIGN_ON_FAILURE' or not hexadecimal(ARGV[32], 32)))
         or not maxRetries or maxRetries > 2147483647 or not baseDelay or not maxDelay
         or not maxWait or not batch or batch > 1024 or not maxPayload or maxPayload > 16777216
         or not rootAttempt or rootAttempt > 2147483647 or not oldCount or oldCount > 2147483647 or not oldDeadline
@@ -161,6 +163,11 @@ if not currentTarget or not string.match(currentTarget, '^[A-Za-z0-9][A-Za-z0-9.
 end
 if currentTarget ~= ARGV[23] or currentStartup ~= ARGV[24] or currentEpochText ~= ARGV[3] then
     return {failure or 'STALE_ASSIGNMENT'}
+end
+local state = field(shard, 'state', 32)
+-- 已接收分片或能力等待已退出原回执阶段，旧耗尽请求不能借陈旧索引改变后继责任。
+if receiptFailure and state ~= 'AWAITING_RECEIPT' then
+    return {failure or 'STALE_OBSERVATION'}
 end
 local shardPairs = {{'fanoutId', 1}, {'seq', 2}, {'rootRunId', 12}, {'snapshotId', 16},
     {'workerName', 17}, {'contractRevision', 18}, {'schemaId', 19}, {'wireCodec', 20},
@@ -331,7 +338,6 @@ if (not reassigned and ledger[5][seq - begin + 1] ~= ARGV[26])
     return {failure or 'INTENT_MISMATCH'}
 end
 local member = ARGV[1] .. ':' .. ARGV[2]
-local state = field(shard, 'state', 32)
 if state ~= 'AWAITING_RECEIPT' then
     local successors = {RECEIVED=true, RUNNING=true, SUCCEEDED=true, FAILED=true, DEAD=true, SKIPPED=true, CANCELLED=true}
     if not successors[state or ''] or failure then
@@ -368,6 +374,13 @@ if reassigned then
             receiptScore, readyScore, leaseScore) then
         return {failure or 'STORAGE_MISMATCH'}
     end
+elseif redis.call('HLEN', shard) ~= #fields or field(shard, 'attempt', 16) ~= '0'
+        or field(shard, 'readyWakeupCount', 16) ~= '0' or fence
+        or (count == 0 and deadline ~= originalDeadline)
+        or (count > 0 and deadline <= originalDeadline) then
+    return {failure or 'STORAGE_MISMATCH'}
+end
+if reassigned or receiptFailure then
     local original = {'fanoutId', ARGV[1], 'seq', ARGV[2], 'assignmentEpoch', ARGV[3],
         'shardRunId', ARGV[32], 'schedulerQualifier', ARGV[9]}
     local messages = redis.call('XRANGE', inbox, ARGV[26], ARGV[26], 'COUNT', 1)
@@ -382,19 +395,73 @@ if reassigned then
     if count ~= oldCount or deadline ~= oldDeadline then
         return {'STALE_OBSERVATION'}
     end
-elseif redis.call('HLEN', shard) ~= #fields or field(shard, 'attempt', 16) ~= '0'
-        or field(shard, 'readyWakeupCount', 16) ~= '0' or fence
-        or (count == 0 and deadline ~= originalDeadline)
-        or (count > 0 and deadline <= originalDeadline) then
-    return {failure or 'STORAGE_MISMATCH'}
 end
 if failure then
     return {failure}
 end
 if deadline > now then
+    if receiptFailure then
+        return {'STALE_OBSERVATION'}
+    end
     return {'NOT_DUE', string.format('%.0f', deadline)}
 end
 local strict = policy == 'STRICT_SNAPSHOT'
+if receiptFailure then
+    -- 普通失联只消费当前已经耗尽的原消息；心跳观察改变或重发仍可继续时保留原责任。
+    if count ~= maxRetries or heartbeat ~= integer(ARGV[42], false) then
+        return {'STALE_OBSERVATION'}
+    end
+    local target, startup = ARGV[34], ARGV[35]
+    local hasTarget = target ~= ''
+    local targetHeartbeat, limit = integer(ARGV[36], false), integer(ARGV[37], false)
+    local targetNow, targetUntil = integer(ARGV[38], false), integer(ARGV[39], false)
+    local drift, budget = integer(ARGV[40], true), integer(ARGV[41], false)
+    if (hasTarget and (#target > 257 or not string.match(target, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$')
+                or not string.find(target, ':', 1, true) or target == currentTarget
+                or #startup > 128 or not string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$') or not targetHeartbeat))
+            or (not hasTarget and (startup ~= '' or ARGV[36] ~= '0'))
+            or not limit or limit > 2147483647 or currentEpoch >= maximum then
+        return {'LIMIT'}
+    end
+    -- 候选登记或确认缺席的时刻必须仍落在当前撤旧预算，旧快照不能替代本次权威。
+    if not targetNow or not targetUntil or targetUntil <= targetNow or not drift or not budget or budget > 30000
+            or now - targetNow < -drift or now - targetNow > budget + drift then
+        return {'CLOCK_MISMATCH'}
+    end
+    if now >= targetUntil - drift then
+        return {'EXPIRED'}
+    end
+    for index, key in ipairs(KEYS) do
+        if index ~= 3 then
+            local ttl = redis.call('PTTL', key)
+            if ttl ~= -1 and ttl ~= -2 and ttl <= wait - now then
+                return {'RETENTION_LIMIT'}
+            end
+        end
+    end
+    -- RETIRE_FANOUT_INBOX
+    local refusal = retireFanoutInbox(inbox, ARGV[26])
+    if refusal then
+        return {refusal}
+    end
+    -- 原消息和截止先退出，再登记一个新的待收件代次，或将同一物理片留给能力轮询。
+    redis.call('ZREM', receipts, member)
+    redis.call('ZREM', ready, member)
+    redis.call('ZREM', leases, member)
+    redis.call('HDEL', shard, 'capacityDeferredAt', 'capacityRouteCount', 'capacityRouteBlockedAt')
+    redis.call('HSET', shard, 'owner', '', 'attemptToken', '', 'leaseUntil', '', 'inboxMessageId', '',
+        'receivedByExecutorId', '', 'receivedAt', '', 'receiptDeadlineAt', '', 'startVisibleAt', '')
+    local at = string.format('%.0f', now)
+    if not hasTarget or assignments >= limit then
+        redis.call('HSET', shard, 'state', 'AWAITING_CAPABILITY', 'errorType', 'NO_CAPABLE_EXECUTOR')
+        return {'WAITING', ARGV[3], ARGV[25], at}
+    end
+    local nextEpoch, nextCount = string.format('%.0f', currentEpoch + 1), string.format('%.0f', assignments + 1)
+    redis.call('HSET', shard, 'state', 'AWAITING_RECEIPT', 'targetNodeIdentity', target,
+        'targetStartupId', startup, 'targetHeartbeatRevision', ARGV[36], 'assignmentEpoch', nextEpoch,
+        'assignmentCount', nextCount, 'receiptRetryCount', '0', 'readyWakeupCount', '0')
+    return {'OK', nextEpoch, nextCount, at}
+end
 if count >= maxRetries and not strict then
     return {'RETRY_EXHAUSTED', string.format('%.0f', count)}
 end

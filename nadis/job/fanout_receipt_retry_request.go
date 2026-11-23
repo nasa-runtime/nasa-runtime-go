@@ -13,9 +13,10 @@ const MaxFanoutReceiptRetryRequestBytes = 32 * 1024
 var ErrFanoutReceiptRetryRequest = errors.New("nadis/job: fanout receipt retry request rejected")
 
 type fanoutReceiptRetryRequestState struct {
-	keyspace    *keyspaceState
-	config      RuntimeConfig
-	description FanoutReceiptRetryRequestDescription
+	keyspace                *keyspaceState
+	config                  RuntimeConfig
+	description             FanoutReceiptRetryRequestDescription
+	targetHeartbeatRevision int64
 }
 
 // NewFanoutReceiptRetryRequest 业务作用：沿原根冻结策略和当前分片定位观察形成回执重发意图，不把索引候选或历史读取当作发送权。
@@ -122,8 +123,9 @@ func (p *RuntimeProfile) NewFanoutReceiptRetryRequest(root *FanoutRootRecord, sh
 	digest := framedJobDigest("fanout_receipt_retry_request", s.layout.description.Fingerprint, string(material))
 	d.IntentDigest = hex.EncodeToString(digest[:])
 	return &FanoutReceiptRetryRequest{state: &fanoutReceiptRetryRequestState{
-		keyspace:    s.layout.keyspace,
-		config:      s.description.Config,
-		description: d,
+		keyspace:                s.layout.keyspace,
+		config:                  s.description.Config,
+		description:             d,
+		targetHeartbeatRevision: v.TargetHeartbeatRevision,
 	}}, nil
 }

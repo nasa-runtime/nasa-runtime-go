@@ -29,6 +29,7 @@ type FanoutReassignmentRequest struct {
 	profile          *runtimeProfileState
 	root             FanoutRootRecordDescription
 	declaration      *executorDeclarationState
+	capacityReady    *fanoutReadyPromotionRequestState
 	bucketObservedAt int64
 	description      FanoutReassignmentRequestDescription
 }
@@ -44,17 +45,11 @@ func (p *RuntimeProfile) NewFanoutReassignmentRequest(batch *FanoutCapabilityBat
 		return nil, ErrRuntimeProfile
 	}
 	s := p.state
-	if batch == nil || batch.profile != s || compatible == nil || compatible.state == nil ||
-		batch.root.FailurePolicy != FanoutReassignOnFailure || batch.description.RedisNow <= 0 {
+	if batch == nil || batch.profile != s || batch.root.FailurePolicy != FanoutReassignOnFailure || batch.description.RedisNow <= 0 {
 		return nil, ErrFanoutReassignmentInput
 	}
-	snapshot := compatible.state
-	if snapshot.keyspace != s.layout.keyspace || snapshot.config != s.description.Config || snapshot.declaration == nil ||
-		snapshot.description.SelectedAt <= 0 || snapshot.codec != batch.root.WireCodec {
-		return nil, ErrFanoutReassignmentInput
-	}
-	d := snapshot.declaration.description
-	if !d.FanoutCapable || d.WorkerName != batch.root.WorkerName || d.ContractRevision != batch.root.ContractRevision || d.SchemaID != batch.root.SchemaID {
+	snapshot := s.compatibleReassignmentSnapshot(batch.root, compatible)
+	if snapshot == nil {
 		return nil, ErrFanoutReassignmentInput
 	}
 	var current FanoutCapabilityMember
@@ -71,7 +66,92 @@ func (p *RuntimeProfile) NewFanoutReassignmentRequest(batch *FanoutCapabilityBat
 	if !ok {
 		return nil, ErrFanoutReassignmentNoTarget
 	}
-	return s.freezeFanoutReassignment(batch, snapshot, current, target, nextCount)
+	return s.freezeFanoutReassignment(batch.root, batch.description.RedisNow, snapshot, current, target, nextCount)
+}
+
+// NewFanoutCapacityReassignmentRequest 业务作用：为已达普通容量路由阈值的当前分片选择其它兼容活跃节点，并冻结独立容量改派。
+// 参数说明：
+// - root：与当前 Ready 观察同一私有来源的开放根，提供原合同和失败策略。
+// - ready：监视器用于判定 CAPACITY_EXHAUSTED 的原 Ready 观察。
+// - compatible：原 Worker 合同的兼容快照，须同时见到原目标的当前进程和其它可用节点。
+// 返回：容量改派请求或无候选等确定拒绝，原故障分配计数保持；实际提交再复验当前容量、分配与新目标登记。
+func (p *RuntimeProfile) NewFanoutCapacityReassignmentRequest(root *FanoutRootRecord, ready *FanoutReadyPromotionRequest, compatible *ClusterSnapshot) (*FanoutReassignmentRequest, error) {
+	if p == nil || p.state == nil {
+		return nil, ErrRuntimeProfile
+	}
+	s := p.state
+	if root == nil || root.description == nil || root.keyspace != s.layout.keyspace || ready == nil || ready.state == nil ||
+		ready.state.keyspace != s.layout.keyspace || ready.state.config != s.description.Config {
+		return nil, ErrFanoutReassignmentInput
+	}
+	r, d := *root.description, ready.state.description
+	if (r.State != FanoutRootCommitted && r.State != FanoutRootWaitingChildren) ||
+		r.FailurePolicy != FanoutReassignOnFailure || d.FailurePolicy != r.FailurePolicy ||
+		r.FanoutID != d.FanoutID || r.RootRunID != d.RootRunID || r.RootAttempt != d.RootAttempt ||
+		r.RootJobName != d.RootJobName || r.RootScheduleShard != d.RootScheduleShard ||
+		r.WorkerName != d.WorkerName || r.ContractRevision != d.ContractRevision ||
+		r.SchemaID != d.SchemaID || r.WireCodec != d.WireCodec || r.Bucket != d.Bucket || r.ShardTotal != d.ShardTotal ||
+		d.AssignmentEpoch < 0 || d.AssignmentEpoch >= MaxPersistentInteger || d.AssignmentCount < 1 ||
+		d.ReadyWakeupCount < d.ReadyMaxWakeups || d.StartVisibleAt <= 0 {
+		return nil, ErrFanoutReassignmentInput
+	}
+	snapshot := s.compatibleReassignmentSnapshot(r, compatible)
+	if snapshot == nil {
+		return nil, ErrFanoutReassignmentInput
+	}
+	if s.description.Config.FanoutMaxAssignments <= 1 {
+		return nil, ErrFanoutReassignmentCapacityExhausted
+	}
+	var target ExecutorMember
+	currentAvailable := false
+	for _, member := range snapshot.description.Members {
+		if member.NodeIdentity == d.TargetNodeIdentity {
+			currentAvailable = member.StartupID == d.TargetStartupID && member.HeartbeatRevision >= d.TargetHeartbeatRevision
+		} else if target.NodeIdentity == "" {
+			target = member
+		}
+	}
+	// 容量路由只处置仍在兼容集合中的拥塞目标；失去原启动身份须交给独立的目标失联裁决。
+	if !currentAvailable || target.NodeIdentity == "" {
+		return nil, ErrFanoutReassignmentNoTarget
+	}
+	current := FanoutCapabilityMember{
+		Seq:                     d.Seq,
+		TargetNodeIdentity:      d.TargetNodeIdentity,
+		TargetStartupID:         d.TargetStartupID,
+		TargetHeartbeatRevision: d.TargetHeartbeatRevision,
+		InboxMessageID:          d.InboxMessageID,
+		AssignmentEpoch:         d.AssignmentEpoch,
+		AssignmentCount:         d.AssignmentCount,
+	}
+	request, err := s.freezeFanoutReassignment(r, d.StartVisibleAt, snapshot, current, target, current.AssignmentCount)
+	if err != nil {
+		return nil, err
+	}
+	request.capacityReady = ready.state
+	request.description.Arguments[9] = "CAPACITY"
+	return request, nil
+}
+
+// compatibleReassignmentSnapshot 业务作用：确保改派候选来自原根的同一来源、配置与 Worker 合同。
+// 参数说明：
+// - root：持久根冻结的精确合同。
+// - compatible：用于选择本次目标的原登记快照。
+// 返回：合法私有快照，来源或合同不一致返回 nil，不改变登记或分片。
+func (s *runtimeProfileState) compatibleReassignmentSnapshot(root FanoutRootRecordDescription, compatible *ClusterSnapshot) *clusterSnapshotState {
+	if compatible == nil || compatible.state == nil {
+		return nil
+	}
+	snapshot := compatible.state
+	if snapshot.keyspace != s.layout.keyspace || snapshot.config != s.description.Config || snapshot.declaration == nil ||
+		snapshot.description.SelectedAt <= 0 || snapshot.codec != root.WireCodec {
+		return nil
+	}
+	d := snapshot.declaration.description
+	if !d.FanoutCapable || d.WorkerName != root.WorkerName || d.ContractRevision != root.ContractRevision || d.SchemaID != root.SchemaID {
+		return nil
+	}
+	return snapshot
 }
 
 // chooseFanoutReassignmentTarget 业务作用：优先选择不同的兼容节点；没有可换节点时，原节点只凭新存活事实接续。
@@ -97,14 +177,14 @@ func chooseFanoutReassignmentTarget(current FanoutCapabilityMember, members []Ex
 
 // freezeFanoutReassignment 业务作用：派生同桶旧收件坐标和稳定分片协议参数，避免宿主替换目标、模式或地址。
 // 参数说明：
-// - batch：确认原根、Worker 合同及等待分片的桶内观察。
+// - root：原根及冻结 Worker 合同。
+// - observedAt：原桶观察时刻或本次容量裁决的可见时刻下界。
 // - snapshot：真实选取该成员的兼容性观察。
-// - current：原未持权的能力等待分片。
+// - current：原未持权的能力等待或容量耗尽分片。
 // - target：从原兼容快照选出的确定目标。
 // - nextCount：按换节点限制计算的新计数。
 // 返回：完整冻结请求或定位错误，不改旧消息、索引、assignment 或兼容成员登记。
-func (s *runtimeProfileState) freezeFanoutReassignment(batch *FanoutCapabilityBatch, snapshot *clusterSnapshotState, current FanoutCapabilityMember, target ExecutorMember, nextCount int32) (*FanoutReassignmentRequest, error) {
-	root := batch.root
+func (s *runtimeProfileState) freezeFanoutReassignment(root FanoutRootRecordDescription, observedAt int64, snapshot *clusterSnapshotState, current FanoutCapabilityMember, target ExecutorMember, nextCount int32) (*FanoutReassignmentRequest, error) {
 	k := &Keyspace{state: s.layout.keyspace}
 	indexes, err := k.Fanout(root.Bucket)
 	if err != nil {
@@ -122,7 +202,7 @@ func (s *runtimeProfileState) freezeFanoutReassignment(batch *FanoutCapabilityBa
 		profile:          s,
 		root:             root,
 		declaration:      snapshot.declaration,
-		bucketObservedAt: batch.description.RedisNow,
+		bucketObservedAt: observedAt,
 		description: FanoutReassignmentRequestDescription{
 			FanoutID:            root.FanoutID,
 			Bucket:              root.Bucket,

@@ -1537,6 +1537,8 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 `profile.ReassignFanoutShard(ctx, request)` 再次读取当前登记，然后在分片所在桶内核对原根与旧代次。成功时先撤销旧收件与截止索引，再发布同一物理分片的新 `AWAITING_RECEIPT` 代次。只有通过正文核对的旧消息可确认，自有组与其它组共享的正文保留。登记与分片位于不同槽时，写入受本次登记有效期和时钟漂移预算约束。返回 `ErrFanoutReassignmentUnknown` 时，从原分片重新观察持久代次。新代次的收件投递由独立操作推进。
 
+容量耗尽后，`profile.NewFanoutCapacityReassignmentRequest(root, ready, compatible)`从同一 Worker 的兼容快照选择不同稳定节点作为新目标。原目标仍须在快照中具有当前启动身份。用`ReassignFanoutShard`提交时重查新节点有效窗口，并在同桶复验旧代次、当前容量和精确Ready。成功仅增加分配代次、当前容量路由次数与累计迁移量，故障分配次数保持。容量路由最多连续执行`FanoutMaxAssignments - 1`次，经过`FanoutCapacityWaitMillis × FanoutMaxAssignments`静默后可再次路由。额度耗尽返回`ErrFanoutReassignmentCapacityExhausted`，监视器可沿`ReopenCapacity`保留当前目标并重开等待。
+
 重读当前根和分片后，调用 `profile.DeliverReassignedFanoutShard(ctx, root, shard)`。同桶脚本为当前目标写入 inbox 消息和回执期限，完成后发送通知。已有消息可凭实际正文和回执索引只读采用。首次投递游标与原批次投递账保持原定位。发布结局不明时按当前持久记录核对，部分发布状态会阻止再次发送。
 
 ## 租约与创建等待的到期索引

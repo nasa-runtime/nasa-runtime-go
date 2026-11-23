@@ -1,10 +1,11 @@
--- 业务作用：在当前持久分片仍无执行权时推进Ready时间，按原目标和消息重新唤醒，或为容量耗尽开启下一段等待。
+-- 业务作用：复验未持权分片的Ready，重新唤醒当前目标，或处置容量耗尽后的等待与改派。
 -- KEYS[1..3]：原shard、ready、notify；后续为root、receipts、leases、watch、completion、gc和inbox。
 -- ARGV[1..8]：原唤醒参数；后续为当前根和分片合同、原消息定位、观察计数、时刻与保留门禁。
--- ARGV[40] 可选 REOPEN，要求同一容量耗尽观察，延后原目标且不发布通知。
+-- ARGV[40] 可选 REOPEN 或 CAPACITY，要求同一容量耗尽观察；容量改派追加新目标、配额与登记窗口。
 -- 返回：原正常唤醒、等待或耗尽结果，或已知拒绝。陈旧索引清理属于持久写，不能重放未知结果。
 local reopenCapacity = #ARGV == 40 and ARGV[40] == 'REOPEN'
-if #KEYS ~= 10 or (#ARGV ~= 39 and not reopenCapacity) then
+local routeCapacity = #ARGV == 49 and ARGV[40] == 'CAPACITY'
+if #KEYS ~= 10 or (#ARGV ~= 39 and not reopenCapacity and not routeCapacity) then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991
@@ -390,8 +391,8 @@ local function retained(horizon)
 end
 
 if state ~= 'RECEIVED' then
-    -- 容量重开只调整原等待中的分片，已推进的执行或终态不参与容量裁决。
-    if reopenCapacity then
+    -- 已经进入执行或终态的分片由现有所有者和索引负责；容量裁决不能撤销它。
+    if reopenCapacity or routeCapacity then
         return {'STALE'}
     end
     local terminalCodes = {
@@ -513,6 +514,9 @@ if not retained(math.max(wait, visible)) then
     return {'RETENTION_LIMIT'}
 end
 if visible > now then
+    if routeCapacity then
+        return {'STALE_OBSERVATION'}
+    end
     return {'NOT_DUE', string.format('%.0f', visible)}
 end
 -- 到期时只可提交同一观察，避免旧请求跨越容量重置或新一轮重试重新发布。
@@ -521,6 +525,100 @@ if attempt ~= oldAttempt or (token or '') ~= ARGV[33] or count ~= oldCount or vi
     return {'STALE_OBSERVATION'}
 end
 local strict = policy == 'STRICT_SNAPSHOT'
+if routeCapacity then
+    -- 容量换目标只继承仍成立的接收与耗尽证据，普通唤醒次数不能冒充容量压力。
+    if policy ~= 'REASSIGN_ON_FAILURE' or not capacity or count < maxWakeups then
+        return {'STALE_OBSERVATION'}
+    end
+    local target, startup = ARGV[41], ARGV[42]
+    local heartbeat, assignmentsLimit, window = integer(ARGV[43], false), integer(ARGV[44], false), integer(ARGV[45], false)
+    local targetNow, targetUntil = integer(ARGV[46], false), integer(ARGV[47], false)
+    local drift, budget = integer(ARGV[48], true), integer(ARGV[49], false)
+    if #target > 257 or not string.match(target, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
+            or not string.find(target, ':', 1, true) or target == currentTarget
+            or #startup > 128 or not string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
+            or not heartbeat or currentEpoch >= maximum or not assignmentsLimit or assignmentsLimit > 2147483647
+            or not window or window > math.floor(maximum / assignmentsLimit) then
+        return {'LIMIT'}
+    end
+    -- 新目标的有效期必须覆盖本次同桶撤旧；过去的活跃观察不能授权新代次。
+    if not targetNow or not targetUntil or targetUntil <= targetNow or not drift or not budget or budget > 30000
+            or now - targetNow < -drift or now - targetNow > budget + drift then
+        return {'CLOCK_MISMATCH'}
+    end
+    if now >= targetUntil - drift then
+        return {'EXPIRED'}
+    end
+    local routes = integer(field(shard, 'capacityRouteTotal', 16) or '0', true)
+    local recent = integer(field(shard, 'capacityRouteCount', 16) or '0', true)
+    local blockedText = field(shard, 'capacityRouteBlockedAt', 16)
+    local blockedAt = integer(blockedText, false)
+    if not routes or routes >= maximum or routes > currentEpoch or not recent or recent > routes
+            or (blockedText and (not blockedAt or blockedAt > now or recent == 0)) or failure then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
+    local routeLimit = assignmentsLimit - 1
+    if routeLimit == 0 then
+        return {'CAPACITY_ROUTE_EXHAUSTED'}
+    end
+    if recent >= routeLimit then
+        -- 到达突发上限后从封锁时刻计算完整静默窗口；保留现有目标及索引继续等待。
+        if not blockedAt then
+            redis.call('HSET', shard, 'capacityRouteBlockedAt', string.format('%.0f', now))
+            return {'CAPACITY_ROUTE_EXHAUSTED'}
+        end
+        if now - blockedAt < window * assignmentsLimit then
+            return {'CAPACITY_ROUTE_EXHAUSTED'}
+        end
+        recent = 0
+    end
+    local acknowledge, remove = false, #messages == 1
+    if remove then
+        local groups = redis.call('XINFO', 'GROUPS', inbox)
+        if #groups > 1024 then
+            return {'LIMIT'}
+        end
+        for _, group in ipairs(groups) do
+            local name
+            for index = 1, #group, 2 do
+                if group[index] == 'name' then
+                    name = group[index + 1]
+                end
+            end
+            if type(name) ~= 'string' then
+                return {'STORAGE_MISMATCH'}
+            end
+            if name == 'redis-job-fanout' then
+                acknowledge = true
+            else
+                remove = false
+            end
+        end
+    end
+    -- 仅确认自有消费者组，外组仍持有的正文保留；旧代次及全部截止先撤销，随后公开等待投递的新分配。
+    if acknowledge then
+        redis.call('XACK', inbox, 'redis-job-fanout', ARGV[26])
+    end
+    if remove then
+        redis.call('XDEL', inbox, ARGV[26])
+    end
+    redis.call('ZREM', receipts, member)
+    redis.call('ZREM', ready, member)
+    redis.call('ZREM', leases, member)
+    redis.call('HDEL', shard, 'capacityDeferredAt', 'capacityRouteBlockedAt')
+    recent = recent + 1
+    if recent == routeLimit then
+        redis.call('HSET', shard, 'capacityRouteBlockedAt', string.format('%.0f', now))
+    end
+    local nextEpoch = string.format('%.0f', currentEpoch + 1)
+    local nowText = string.format('%.0f', now)
+    redis.call('HSET', shard, 'state', 'AWAITING_RECEIPT', 'targetNodeIdentity', target, 'targetStartupId', startup,
+        'targetHeartbeatRevision', ARGV[43], 'assignmentEpoch', nextEpoch, 'receiptRetryCount', '0', 'readyWakeupCount', '0',
+        'owner', '', 'attemptToken', '', 'leaseUntil', '', 'inboxMessageId', '', 'receivedByExecutorId', '',
+        'receivedAt', '', 'receiptDeadlineAt', '', 'startVisibleAt', '', 'capacityRouteCount', string.format('%.0f', recent),
+        'capacityRouteTotal', string.format('%.0f', routes + 1))
+    return {'OK', nextEpoch, ARGV[25], nowText}
+end
 if reopenCapacity then
     -- 只有当前容量耗尽仍成立才重置起点，普通唤醒耗尽和不同代次都不能打开新窗口。
     if strict or count < maxWakeups or not capacity then

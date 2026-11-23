@@ -16,7 +16,7 @@ type FanoutReassignmentTargetDescription struct {
 // VerifyFanoutReassignmentTarget 业务作用：重新确认冻结改派目标仍是当前唯一活跃兼容节点，交付原登记的有限窗口。
 // 参数说明：
 // - ctx：存活且剩余最多30秒的总预算，覆盖布局确认、当前 registry 读取和回执解释。
-// - request：本运行实例从真实等待批次和兼容快照形成的私有改派请求。
+// - request：本运行实例从真实能力等待或容量耗尽观察和兼容快照形成的私有改派请求。
 // 返回：当前同一目标及最早有效截止，或固定只读拒绝。不续心跳、写入分配或授予新执行权。
 func (p *RuntimeProfile) VerifyFanoutReassignmentTarget(ctx context.Context, request *FanoutReassignmentRequest) (result FanoutReassignmentTargetDescription, err error) {
 	if p == nil || p.state == nil {

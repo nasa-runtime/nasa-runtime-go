@@ -2051,6 +2051,8 @@ FanoutRenewRequest.Description交付三键四参数及独立控制描述：键�
 
 分片须保持完整RUNNING字段、原Worker与来源合同、目标NodeIdentity与StartupID、assignmentEpoch/count、attempt、owner和token。根须保持原稳定身份且为COMMITTED或CANCELLING。HASH当前leaseUntil须严格晚于服务端TIME并等于leases分数，fence须精确等于原token，receipt及ready不得仍含本成员。固定类型、原watch、创建与投递进度、终态计数、字段完整性和物理保留期均在首写前复验；缺席或错位索引不能靠续租补造。等待截止按原committedAt与FanoutMaxWaitMillis精确派生，COMMITTED已经耗尽等待预算时拒绝。
 
+改派后的有效租约沿新代次独立续期。上一尝试在过期前没有产生结果时可以保留空的业务历史；已经记录的 `RETRY` 与摘要必须完整成对。续租保持历史内容和实际消息，由当前 owner、token 和根 fence 决定是否更新截止。
+
 单次TIME须在共同精确整数域内，now加LeaseMillis不得越界，新截止不得早于当前截止；过期租约返回LEASE_EXPIRED，不复活旧owner。成功只更新分片leaseUntil，再发布leases中FID:seq的同一截止，不改变token、attempt、assignment、最初startedAt、根watch、receipt、ready、参数、Stream或PEL，也不刷新物理TTL。已续期的完整RUNNING前缀可继续投递后批，采用仍须当前租约有效、未来跨度不超过LeaseMillis及原fence/索引/消息等完整门禁；历史过期前缀仅供连续投递观察，不授予执行权。
 
 完整OK返回Code、RedisNow、LeaseUntil与CancellationRequested。分片已有非空规范cancelRequestedAt时携带取消事实；CANCELLING根须有完整当前保护时刻、游标、意图、原因和watch证据，并以原保护时刻形成取消信号。OK与取消可同时成立，当前分片的真实退出不能由取消入口假定；宿主须立即关闭本地继续执行业务的门禁，再管理真实退出。

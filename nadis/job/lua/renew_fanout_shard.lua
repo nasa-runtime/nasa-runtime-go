@@ -106,7 +106,8 @@ local total, seq = integer(ARGV[21], false), integer(ARGV[8], true)
 local attempt, token = integer(ARGV[17], false), integer(ARGV[3], false)
 local epoch, count = integer(ARGV[15], true), integer(ARGV[16], false)
 if not total or total > 1024 or not seq or seq >= total or not attempt or attempt > 2147483647
-        or not token or not epoch or not count or count > 2147483647 or ARGV[1] ~= ARGV[7] .. ':' .. ARGV[8]
+        or not token or not epoch or not count or count > 2147483647 or (epoch > 0 and count - 1 > epoch)
+        or ARGV[1] ~= ARGV[7] .. ':' .. ARGV[8]
         or field(shard, 'shardIndex', #ARGV[8]) ~= ARGV[8] then
     return {failure or 'LIMIT'}
 end
@@ -123,14 +124,25 @@ for _, name in ipairs(fields) do
     end
 end
 local cancellation = field(shard, 'cancelRequestedAt', 16)
--- 后续attempt保留规范重试结果；续租只验证字段存在和长度，不读取业务摘要正文。
-local history = attempt > 1
-if history and (field(shard, 'resultCode', 5) ~= 'RETRY'
-        or redis.call('HEXISTS', shard, 'resultSummary') ~= 1
-        or redis.call('HSTRLEN', shard, 'resultSummary') > 16777216) then
+local hasResult = redis.call('HEXISTS', shard, 'resultCode') == 1
+local hasSummary = redis.call('HEXISTS', shard, 'resultSummary') == 1
+-- 改派可接续没有产生业务结果的过期尝试；任何已有历史须保持完整成对，续租不读取摘要正文。
+local history = attempt > 1 and (epoch == 0 or hasResult or hasSummary)
+if history and (field(shard, 'resultCode', 5) ~= 'RETRY' or not hasSummary
+        or redis.call('HSTRLEN', shard, 'resultSummary') > 16777216)
+        or (not history and (hasResult or hasSummary)) then
     return {failure or 'STORAGE_MISMATCH'}
 end
-if redis.call('HLEN', shard) ~= #fields + (history and 2 or 0) + (cancellation and 1 or 0)
+local routeTotal, escaped
+if epoch > 0 then
+    routeTotal = field(shard, 'capacityRouteTotal', 16)
+    escaped = field(shard, 'capacityTargetLostEscapeUsed', 1)
+    if (routeTotal and not integer(routeTotal, false)) or (escaped and escaped ~= '1') then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
+end
+local retainedFields = (history and 2 or 0) + (cancellation and 1 or 0) + (routeTotal and 1 or 0) + (escaped and 1 or 0)
+if redis.call('HLEN', shard) ~= #fields + retainedFields
         or (cancellation and cancellation ~= '' and not integer(cancellation, true)) then
     return {failure or 'STORAGE_MISMATCH'}
 end
@@ -142,6 +154,14 @@ local committed = integer(field(root, 'committedAt', 16), false)
 local maximumWait = integer(ARGV[22], false)
 if not committed or not maximumWait then
     return {failure or 'STORAGE_MISMATCH'}
+end
+if epoch > 0 then
+    local timeout = integer(field(root, 'fanoutReceiptTimeoutMs', 16), false)
+    local receiptUntil = integer(field(shard, 'receiptDeadlineAt', 16), false)
+    -- 当前执行者须沿本代次的真实接收窗口持权，旧目标的截止不能作为当前租约材料。
+    if not received or not timeout or not receiptUntil or receiptUntil - timeout < committed or receiptUntil - timeout > received then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
 end
 -- 普通根等待截止由原桶提交时刻与完整配置共同派生，桶内不保存另一份可被独立改写的等待字段。
 if maximumWait > maximum - committed then

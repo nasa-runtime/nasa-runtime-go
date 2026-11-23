@@ -1457,6 +1457,8 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 `layout.ScanFanoutWatchDue(ctx, bucket, limit)`按相同的预算、布局确认和候选上限独立扫描 roots/watch。`FanoutWatchDueSnapshot.Description()`交付原服务端时刻、根索引总数和 `Roots` 的独立副本。协调器可用 `Roots.NextDueAt` 安排下一次检查，并按 `Roots.Entries` 的顺序复验当前根。陈旧索引中的根身份仍可作为定位候选，实际处理需要确认根记录及当前索引分数。
 
+提交采用、普通根进入等待、分片投递和接收均支持其它节点推进看门点。根的 `nextWatchAt` 须不早于原 `committedAt` 且与 roots/watch 分数相同。普通根的等待截止与各分片的执行许可仍沿原提交、派发和租约证据确定。
+
 每组HasNext区分空索引与合法零分数，NextDueAt是该组当前最小score，可能仍已到期；Entries只包含不晚于RedisNow的有界候选，按score与同分成员的Redis字典序排序。重复调用可返回同一未推进候选，没有消费游标。身份必须规范且属于原桶，期限必须是0至MaxPersistentInteger的精确整数。数量超限、结构残缺、错桶、重复、污染或最小score矛盾时整体返回ErrFanoutDueScanRecord，不交部分快照；缺席索引是正常空组。
 
 读取不改变索引、TTL、消息或持久状态，不取得领导权、租约、清理权或执行权，也不自动调用Handler。后续推进必须重新读取并核对当前根、分片及相应动作权威。默认格式化、JSON和结构日志不展开候选。I/O或异常返回ErrFanoutDueScanRead，取消返回ErrLayoutContext；Source额度保留至真实读取、完整解释、defer和最终日志全部退出。只读失败不产生写入Unknown或关闭其它业务准入，故障与恢复使用固定有限日志，不披露索引坐标或原始错误。

@@ -162,11 +162,13 @@ for name, expected in pairs(p.Root) do
     end
 end
 local created = number(root, 'createdAt')
+local nextWatch = number(root, 'nextWatchAt')
+-- 多批投递可横跨合法看门检查；两处坐标须一致，推进后的看门点不能延长本批使用的原等待期限。
 if created <= 0 or created > committed or number(root, 'committedAt') ~= committed
         or number(root, 'commitPreparedAt') ~= committed or number(root, 'createdShardCount') ~= total
         or field(root, 'commitEventId', 41) ~= p.CompletionID
-        or number(root, 'nextWatchAt') ~= committed
-        or tonumber(redis.call('ZSCORE', watch, ARGV[2])) ~= committed or ARGV[2] ~= p.Root.fanoutId then
+        or nextWatch < committed
+        or tonumber(redis.call('ZSCORE', watch, ARGV[2])) ~= nextWatch or ARGV[2] ~= p.Root.fanoutId then
     return {failure or 'STORAGE_MISMATCH'}
 end
 local rootCounters, terminalCounters = {}, {}

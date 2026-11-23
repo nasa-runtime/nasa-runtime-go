@@ -94,10 +94,12 @@ if field(root, 'shardPlanDigest', 64) ~= ARGV[3] or field(root, 'shardPlanBatchS
     return {failure or 'PLAN_MISMATCH'}
 end
 local created = number(root, 'createdAt')
+local nextWatch = number(root, 'nextWatchAt')
+-- 看门点可由其它协调节点推进；成对坐标仅确认根索引完整，普通根的等待截止仍来自原提交时刻。
 if created <= 0 or created > committedAt or number(root, 'committedAt') ~= committedAt
         or number(root, 'commitPreparedAt') ~= committedAt or number(root, 'createDeadlineAt') ~= createDeadline
         or field(root, 'commitEventId', 41) ~= ARGV[7]
-        or number(root, 'nextWatchAt') ~= committedAt or tonumber(redis.call('ZSCORE', KEYS[2], ARGV[1])) ~= committedAt then
+        or nextWatch < committedAt or tonumber(redis.call('ZSCORE', KEYS[2], ARGV[1])) ~= nextWatch then
     return {failure or 'STORAGE_MISMATCH'}
 end
 if number(root, 'createdShardCount') ~= total then

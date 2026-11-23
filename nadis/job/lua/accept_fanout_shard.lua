@@ -176,12 +176,14 @@ if terminal >= total then
 end
 
 local created = integer(field(root, 'createdAt', 16), false)
+local nextWatch = integer(field(root, 'nextWatchAt', 16), false)
+-- 接收须兼容原根已推进的成对看门坐标，原提交事件、投递回执和分片权威仍由各自证据核对。
 if not created or created > committed or integer(field(root, 'createdShardCount', 16), false) ~= total
         or field(root, 'committedAt', 16) ~= p.CommittedAt
         or field(root, 'commitPreparedAt', 16) ~= p.CommittedAt
-        or field(root, 'nextWatchAt', 16) ~= p.CommittedAt
+        or not nextWatch or nextWatch < committed
         or field(root, 'commitEventId', 41) ~= p.CompletionID
-        or tonumber(redis.call('ZSCORE', KEYS[8], ARGV[1])) ~= committed then
+        or tonumber(redis.call('ZSCORE', KEYS[8], ARGV[1])) ~= nextWatch then
     return {failure or 'STORAGE_MISMATCH'}
 end
 local events = redis.call('XRANGE', KEYS[9], p.CompletionID, p.CompletionID, 'COUNT', 1)

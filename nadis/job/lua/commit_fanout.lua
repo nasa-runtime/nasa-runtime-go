@@ -154,8 +154,9 @@ else
         return {'INTENT_MISMATCH'}
     end
     committedAt = number(root, 'committedAt')
+    -- 同一根的合法看门点可晚于提交；采用仍须锁定原提交时刻及事件，不能用检查时刻替代提交证据。
     if number(root, 'commitPreparedAt') ~= committedAt or committedAt < createdAt or committedAt > now
-            or committedAt <= 0 or committedAt >= deadline or nextWatch ~= committedAt or watch ~= committedAt or not eventId then
+            or committedAt <= 0 or committedAt >= deadline or nextWatch < committedAt or watch ~= nextWatch or not eventId then
         return {failure or 'STORAGE_MISMATCH'}
     end
     if failure then

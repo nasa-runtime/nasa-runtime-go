@@ -1,5 +1,5 @@
 -- 业务作用：核对原生创建超时的同桶持久事实，普通根已完成后才发布固定回收所需的对账。
--- KEYS：原根、GC、完成流和根看门。ARGV：原根身份、保留与时间合同、动作及普通根完成证明的定位坐标。
+-- KEYS：原根、GC、完成流和根看门；回收时附执行索引和原分片键。ARGV：原根、时间合同及本次对账或回收坐标。
 -- 返回：真实创建超时快照、完整对账或明确拒绝。缺少唯一完成事实不能授权普通根交接或回收。
 local maximum = 9007199254740991
 local root, gc, completion, watch = unpack(KEYS)
@@ -34,11 +34,17 @@ local function integer(value)
 end
 
 local writing = ARGV[11] == 'RECONCILE'
-if #KEYS ~= 4 or (not writing and (#ARGV ~= 11 or ARGV[11] ~= 'OBSERVE')) or (writing and #ARGV ~= 19) then
+local cleaning = ARGV[11] == 'CLEANUP'
+if (not cleaning and (#KEYS ~= 4 or (writing and #ARGV ~= 19)
+        or (not writing and (#ARGV ~= 11 or ARGV[11] ~= 'OBSERVE')))) or (cleaning and (#KEYS < 7 or #ARGV < 19)) then
     return {'LIMIT'}
 end
 for i, expected in ipairs({'hash', 'zset', 'stream', 'zset'}) do
-    if redis.call('TYPE', KEYS[i]).ok ~= expected then
+    local kind = redis.call('TYPE', KEYS[i]).ok
+    if i == 1 and kind == 'none' then
+        return {'STALE'}
+    end
+    if kind ~= expected then
         return {'COORDINATION'}
     end
 end
@@ -49,7 +55,8 @@ for index, name in ipairs({'fanoutId', 'rootRunId', 'rootAttempt', 'rootJobName'
 end
 -- 未决标记可能在终态、对账或索引发布之间留下，禁止把单字段当作完整结果。
 if redis.call('HEXISTS', root, 'nativeCreationTimeoutPendingAt') == 1
-        or redis.call('HEXISTS', root, 'nativeCreationReconcilePendingAt') == 1 then
+        or redis.call('HEXISTS', root, 'nativeCreationReconcilePendingAt') == 1
+        or redis.call('HEXISTS', root, 'nativeCreationCleanupPendingAt') == 1 then
     return {'UNSETTLED'}
 end
 for _, name in ipairs({'rootPrepareIntentDigest', 'beginIntentDigest', 'commitIntentDigest', 'shardPlanDigest', 'cancelIntentDigest', 'committedAt'}) do
@@ -119,14 +126,95 @@ if #rows > 1024 or not event then
     return {'COORDINATION'}
 end
 local builtText = string.format('%.0f', built)
+if (writing or cleaning) and (ARGV[12] ~= finishedText or ARGV[13] ~= snapshot or ARGV[14] ~= event or ARGV[15] ~= builtText) then
+    return {'INTENT_MISMATCH'}
+end
+if cleaning then
+    local cursor = integer(field('cleanupCursor', 16) or '0')
+    local observed, count = integer(ARGV[16]), integer(ARGV[17])
+    local expectedReconciled, bucketAt = integer(ARGV[18]), integer(ARGV[19])
+    -- 仅清理当前真实到期且已对账的有界区间。旧游标和未提交物理坐标不能被借用。
+    if reconciled == 0 then
+        return {'NOT_RECONCILED'}
+    end
+    if now < expiry then
+        return {'NOT_DUE'}
+    end
+    if not cursor or cursor ~= observed or expectedReconciled ~= reconciled then
+        return {'STALE'}
+    end
+    if not count or cursor > total or count > total - cursor or (count == 0 and cursor < total)
+            or not bucketAt or now < bucketAt or #ARGV ~= 19 + count then
+        return {'LIMIT'}
+    end
+    local nextCursor = cursor + count
+    local previous = nextCursor == total and cursor or 0
+    if #KEYS ~= 7 + count + previous then
+        return {'LIMIT'}
+    end
+    for i = 5, 7 do
+        local kind = redis.call('TYPE', KEYS[i]).ok
+        if kind ~= 'none' and kind ~= 'zset' then
+            return {'STORAGE_MISMATCH'}
+        end
+    end
+    local removable = {}
+    for offset = 1, count do
+        local shard = KEYS[7 + offset]
+        local seq = tostring(cursor + offset - 1)
+        local member = ARGV[1] .. ':' .. seq
+        for i = 5, 7 do
+            if redis.call('ZSCORE', KEYS[i], member) then
+                return {'INDEX_MISMATCH'}
+            end
+        end
+        local kind = redis.call('TYPE', shard).ok
+        if kind == 'hash' then
+            -- 未提交分片只持有初始分配。原快照、物理身份或执行证据不符时保留记录供协调。
+            local names = {'fanoutId', 'rootRunId', 'snapshotId', 'schedulerQualifier', 'shardTotal', 'seq', 'shardIndex',
+                'executionKey', 'state', 'assignmentEpoch', 'assignmentCount', 'attempt'}
+            local values = {ARGV[1], ARGV[2], snapshot, ARGV[6], ARGV[7], seq, seq, ARGV[19 + offset], 'AWAITING_RECEIPT', '0', '1', '0'}
+            for i, name in ipairs(names) do
+                if redis.call('HSTRLEN', shard, name) ~= #values[i] or redis.call('HGET', shard, name) ~= values[i] then
+                    return {'STORAGE_MISMATCH'}
+                end
+            end
+            for _, name in ipairs({'inboxMessageId', 'attemptToken', 'leaseUntil', 'owner', 'finishedAt'}) do
+                if redis.call('HSTRLEN', shard, name) > 0 then
+                    return {'STORAGE_MISMATCH'}
+                end
+            end
+            removable[#removable + 1] = shard
+        elseif kind ~= 'none' then
+            return {'STORAGE_MISMATCH'}
+        end
+    end
+    for i = 1, previous do
+        if redis.call('EXISTS', KEYS[7 + count + i]) ~= 0 then
+            return {'UNSETTLED'}
+        end
+    end
+    -- 保留真实删除未决，避免写入只执行一部分时按旧游标将缺席误当作原来未建。
+    redis.call('HSET', root, 'nativeCreationCleanupPendingAt', nowText)
+    for _, shard in ipairs(removable) do
+        redis.call('DEL', shard)
+    end
+    if nextCursor < total then
+        redis.call('HSET', root, 'cleanupCursor', tostring(nextCursor))
+        redis.call('HDEL', root, 'nativeCreationCleanupPendingAt')
+        return {'OK', tostring(#removable), tostring(nextCursor), nowText}
+    end
+    -- 末批验证全部原分片已经退出后撤销索引，再删除根。共享完成流沿其独立保留规则。
+    redis.call('ZREM', watch, ARGV[1])
+    redis.call('ZREM', gc, ARGV[1])
+    redis.call('DEL', root)
+    return {'COMPLETED', tostring(#removable), tostring(nextCursor), nowText}
+end
 if not writing then
     return {'OK', nowText, finishedText, ARGV[8], string.format('%.0f', reconciled), snapshot, event, builtText}
 end
 local ordinaryAt, ordinaryFinished, budget, bucketAt = integer(ARGV[16]), integer(ARGV[17]), integer(ARGV[18]), integer(ARGV[19])
 -- 回到账前再次核验同一桶完成证据及普通根刚已持久完成的时序，不凭旧观察开放回收。
-if ARGV[12] ~= finishedText or ARGV[13] ~= snapshot or ARGV[14] ~= event or ARGV[15] ~= builtText then
-    return {'INTENT_MISMATCH'}
-end
 if not ordinaryAt or not ordinaryFinished or ordinaryAt < ordinaryFinished
         or not bucketAt or now < bucketAt or not budget or budget <= 0 or budget > 30000
         or ordinaryAt - now > drift or now - ordinaryAt > budget + drift

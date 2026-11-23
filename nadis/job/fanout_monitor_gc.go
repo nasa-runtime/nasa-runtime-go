@@ -79,6 +79,8 @@ func (s *fanoutMonitorState) sweepGC(ctx context.Context, layout *Layout, entry 
 	if err == nil {
 		// 同槽批次复验通过后才删除准确的消息与分片；最后一批才删除根和索引。
 		cleaned, err = s.profile.CleanupFanoutBatch(ctx, batch)
+	} else if err == ErrFanoutTerminalCoordination && v.State == FanoutRootFailed {
+		cleaned, err = s.profile.cleanupNativeFanoutCreation(ctx, *v)
 	}
 	switch err {
 	case nil:

@@ -44,7 +44,7 @@ type fanoutAcceptRequestState struct {
 	description  FanoutAcceptRequestDescription
 }
 
-// NewFanoutAcceptRequest 业务作用：将同私有来源的通知与完整待接收观察绑定为有界原请求，不把历史观察提升为当前接收权。
+// NewFanoutAcceptRequest 业务作用：将初投或改派后当前代次的通知与待接收观察绑定为有界请求，保留原物理分片历史。
 // 参数说明：
 // - notification：本运行配置和本地Fanout接收者形成的真实通知定位。
 // - observed：同私有Layout读取的完整AWAITING_RECEIPT分片，调用期间不得并发替换输入wrapper。
@@ -57,9 +57,12 @@ func (p *RuntimeProfile) NewFanoutAcceptRequest(notification *FanoutNotification
 		return nil, ErrFanoutAcceptRequest
 	}
 	o := observed.description
-	// 首次接收入口不能把已接收或已有执行控制的观察当作原AWAITING事实，后续通知定位有独立入口。
-	if o.State != StateAwaitingReceipt || o.Attempt != 0 || o.AttemptToken != "" || o.Owner != "" ||
+	// 旧尝试仅能随无权威的新代次接续，任何残留 token、租约或 Ready 都不得成为待接收定位。
+	if o.State != StateAwaitingReceipt || o.Attempt < 0 || (o.AssignmentEpoch == 0 && o.Attempt != 0) || o.AttemptToken != "" || o.Owner != "" ||
 		o.LeaseUntil != 0 || o.StartVisibleAt != 0 {
+		return nil, ErrFanoutAcceptRequest
+	}
+	if o.AssignmentEpoch > 0 && (o.AssignmentCount < 1 || int64(o.AssignmentCount)-1 > o.AssignmentEpoch || o.ReadyWakeupCount != 0) {
 		return nil, ErrFanoutAcceptRequest
 	}
 	return p.state.freezeFanoutAcceptReference(notification, observed, "fanout_accept_request")
@@ -188,7 +191,12 @@ func (s *runtimeProfileState) freezeFanoutAcceptReference(notification *FanoutNo
 	if err != nil || len(material) > MaxFanoutAcceptRequestBytes {
 		return nil, ErrFanoutAcceptRequest
 	}
-	digest := framedJobDigest(intentDomain, s.layout.description.Fingerprint, string(material))
+	identity := []string{intentDomain, s.layout.description.Fingerprint, string(material)}
+	if d.AssignmentEpoch > 0 {
+		// 新通知保持同一物理分片的旧尝试历史，后继动作不能因改派让之前的执行次数消失。
+		identity = append(identity, strconv.FormatInt(int64(o.Attempt), 10))
+	}
+	digest := framedJobDigest(identity...)
 	description.IntentDigest = hex.EncodeToString(digest[:])
 	return &FanoutAcceptRequest{
 		state: &fanoutAcceptRequestState{

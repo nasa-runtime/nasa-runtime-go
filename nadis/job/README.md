@@ -1889,6 +1889,8 @@ Source覆盖marker、完整选择、解释及终态日志真实退出，取消�
 
 `profile.NewFanoutAcceptRequest(notification, observed)`绑定原`FanoutNotification`与同私有`Layout.ReadFanoutShard`得到的完整观察，形成`FanoutAcceptRequest`。通知须沿同一完整RuntimeConfig；公开Description、JSON或另一私有来源的相同布局和字段不能恢复来源。此请求只冻结原材料，尚不执行持久接收。
 
+改派代次的待接收观察可以保留这个物理分片的旧尝试次数。此时调用方使用当前目标、代次和持久消息定位，当前 owner、token、租约及 Ready 必须为空。可以沿同一请求分别读取原根证明并复验当前普通根和目标登记。
+
 观察必须仍为AWAITING_RECEIPT，FID、seq、assignmentEpoch、原消息ID、ExecutionKey、目标NodeIdentity与StartupID匹配通知，本地Worker、contractRevision、schema和编码集合必须兼容。原RootRunID、SnapshotID和总数必须规范；attempt为零，token与owner为空，lease和startVisible为零，receiptDeadline和targetHeartbeatRevision为正。已接收观察不能重新构造首次请求，原请求可以保留历史截止，构造不读当前时钟或续期。
 
 `request.Description()`交付独立值与固定数组。Keys依次为root、shard、receipts、ready、原originExecutorID的receiptChannel；Arguments依次为FID、seq、targetNodeIdentity、本接收者ExecutorID、assignmentEpoch、minScanInterval、PUBLISH或SPUBLISH、source qualifier、protocolVersion、contractRevision、schemaID、wireCodecs。InboxKey和NotifyChannel另行保留。所有数值保持规范十进制及共同精确整数域，消息ID保留完整uint64两段。
@@ -1937,7 +1939,7 @@ Source覆盖marker、完整选择、解释及终态日志真实退出，取消�
 
 `catalog.NewReceivedStartRequest(notification, observed)`用于宿主首次处理通知时，持久分片已经是RECEIVED的情况。通知须由本catalog精确原声明、同私有来源及完整RuntimeConfig解析，观察须来自同私有Keyspace，消息、目标NodeIdentity及StartupID、Worker合同、schema和编码均须一致。当前范围为assignmentEpoch=0、assignmentCount=1及receiptRetryCount=0；首次接收须空token，重试历史须为规范正token且attempt未耗尽，owner及lease为空，可见时刻为正。
 
-该入口交付现有FanoutStartRequest，供`catalog.Start`、`NewFanoutAttempt`或受管执行器继续使用，九键二十三参数和32KiB预算保持。嵌套AcceptRequest描述提供关联接收定位与参数见证，保留观察中的唤醒计数；它不代表宿主保存过AWAITING_RECEIPT请求，也不交付可用于Accept的请求。原`NewFanoutAcceptRequest`和`NewAcceptRequest`仍只接受未执行的AWAITING_RECEIPT观察。已接收定位和原接收链使用不同意图，公开描述或JSON不能恢复私有函数绑定。
+该入口交付现有FanoutStartRequest，供`catalog.Start`、`NewFanoutAttempt`或受管执行器继续使用，九键二十三参数和32KiB预算保持。嵌套AcceptRequest描述提供关联接收定位与参数见证，保留观察中的唤醒计数；它不代表宿主保存过AWAITING_RECEIPT请求，也不交付可用于Accept的请求。`NewFanoutAcceptRequest`和`NewAcceptRequest`要求当前代次处于AWAITING_RECEIPT。已接收定位和原接收链使用不同意图，公开描述或JSON不能恢复私有函数绑定。
 
 构造只校验输入的attempt/token资格，不持有执行token或把旧可见时刻、唤醒计数当作当前许可。实际Start重新读取当前接收、容量及执行历史，复验原消息、完整快照、根证明、当前目标、fence、索引、保留期及固定预算，再决定当前attempt；合法容量或重试推进不会因旧观察中的计数不同而绕过或替代这些门禁。原生消息已退出时仍拒绝领取，不重建消息。
 

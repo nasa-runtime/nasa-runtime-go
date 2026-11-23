@@ -13,18 +13,10 @@ func (s *runtimeProfileState) parseFanoutCleanupBatch(k *Keyspace, raw any, root
 		return nil, ErrFanoutCleanupRecord
 	}
 	if len(fields) == 1 {
-		switch fields[0] {
-		case "STALE":
-			return nil, ErrFanoutCleanupStale
-		case "NOT_DUE":
-			return nil, ErrFanoutCleanupNotDue
-		case "NOT_RECONCILED":
-			return nil, ErrFanoutCleanupNotReconciled
-		case "COORDINATION":
-			return nil, ErrFanoutTerminalCoordination
-		default:
-			return nil, ErrFanoutCleanupRecord
+		if refusal := fanoutCleanupRefusal(fields[0]); refusal != nil {
+			return nil, refusal
 		}
+		return nil, ErrFanoutCleanupRecord
 	}
 	if len(fields) != 3 || fields[0] != "OK" {
 		return nil, ErrFanoutCleanupRecord
@@ -86,4 +78,27 @@ func (s *runtimeProfileState) parseFanoutCleanupBatch(k *Keyspace, raw any, root
 			Members:      members,
 		},
 	}, nil
+}
+
+// fanoutCleanupRefusal 业务作用：让读写阶段对同一组确定的无写拒绝保持一致语义。
+// 参数说明：
+// - code：脚本交付的单个状态字段。
+// 返回：已知拒绝的固定类别。无法识别时返回 nil，由调用入口决定读拒绝或写入未决。
+func fanoutCleanupRefusal(code any) error {
+	switch code {
+	case "STALE":
+		return ErrFanoutCleanupStale
+	case "NOT_DUE":
+		return ErrFanoutCleanupNotDue
+	case "NOT_RECONCILED":
+		return ErrFanoutCleanupNotReconciled
+	case "COORDINATION":
+		return ErrFanoutTerminalCoordination
+	case "CLEANUP_UNSETTLED":
+		return ErrFanoutCleanupUnsettled
+	case "LIMIT", "CLOCK_MISMATCH", "STORAGE_MISMATCH", "STATE_MISMATCH", "MESSAGE_MISMATCH":
+		return ErrFanoutCleanupRecord
+	default:
+		return nil
+	}
 }

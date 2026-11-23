@@ -47,18 +47,40 @@ if kind ~= 'hash' then
     return {kind == 'none' and 'STALE' or 'STORAGE_MISMATCH'}
 end
 local names = {'fanoutId', 'schedulerQualifier', 'rootRunId', 'rootAttempt', 'rootJobName',
-    'rootScheduleShard', 'state', 'shardTotal'}
+    'rootScheduleShard'}
 for i, name in ipairs(names) do
     if field(root, name, #ARGV[i]) ~= ARGV[i] then
         return {overLimit and 'LIMIT' or 'STALE'}
     end
 end
+local status = field(root, 'state', 16)
+local cleanupPending = field(root, 'fanoutCleanupIntent', 64)
+local cleanupCompleted = field(root, 'fanoutCleanupCompleted', 64)
+if overLimit or cleanupPending and (#cleanupPending ~= 64 or string.find(cleanupPending, '[^0-9a-f]'))
+        or cleanupCompleted and (#cleanupCompleted ~= 64 or string.find(cleanupCompleted, '[^0-9a-f]')) then
+    return {'STORAGE_MISMATCH'}
+end
+if cleanupPending ~= cleanupCompleted then
+    -- 已有未确认的删除意图时，余下分片和索引不能作为下一批已经取得授权的证据。
+    return {'CLEANUP_UNSETTLED'}
+end
+if status ~= ARGV[7] or field(root, 'shardTotal', #ARGV[8]) ~= ARGV[8] then
+    return {overLimit and 'LIMIT' or 'STALE'}
+end
 local terminal = {SUCCEEDED = true, FAILED = true, DEAD = true, SKIPPED = true, CANCELLED = true}
+if status == 'CLEANING' then
+    return {'COORDINATION'}
+end
 if ARGV[7] ~= 'SUCCEEDED' and ARGV[7] ~= 'PARTIAL_FAILED' and ARGV[7] ~= 'FAILED' and ARGV[7] ~= 'CANCELLED' then
     return {'STATE_MISMATCH'}
 end
 if redis.call('HEXISTS', root, 'cancelIntentDigest') == 1 then
     -- 独立取消和创建账只能沿原对账及清理合同结束，不能将普通回收用作旁路。
+    return {'COORDINATION'}
+end
+if status == 'FAILED' and field(root, 'errorType', 128) == 'FANOUT_CREATE_TIMEOUT'
+        and integer(field(root, 'committedAt', 16) or '0') == 0 then
+    -- 原创建超时根的分片可能尚未全部写入，只有创建流程掌握其部分写范围。
     return {'COORDINATION'}
 end
 local stamp = redis.call('TIME')

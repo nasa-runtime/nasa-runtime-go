@@ -15,6 +15,7 @@ var (
 	ErrFanoutCleanupRecord        = errors.New("nadis/job: fanout cleanup observation rejected")
 	ErrFanoutCleanupNotDue        = errors.New("nadis/job: fanout cleanup is not due")
 	ErrFanoutCleanupNotReconciled = errors.New("nadis/job: fanout cleanup requires reconciliation")
+	ErrFanoutCleanupUnsettled     = errors.New("nadis/job: fanout cleanup has an incomplete batch")
 )
 
 //go:embed lua/read_fanout_cleanup_batch.lua
@@ -56,7 +57,8 @@ func (p *RuntimeProfile) ReadFanoutCleanupBatch(ctx context.Context, root *Fanou
 		return nil, ErrRuntimeProfile
 	}
 	s := p.state
-	if root == nil || root.description == nil || root.keyspace != s.layout.keyspace || !fanoutRootTerminalResult(root.description.State) {
+	if root == nil || root.description == nil || root.keyspace != s.layout.keyspace ||
+		(!fanoutRootTerminalResult(root.description.State) && root.description.State != FanoutRootCleaning) {
 		return nil, ErrFanoutCleanupInput
 	}
 	if err = layoutCallContext(ctx); err != nil {

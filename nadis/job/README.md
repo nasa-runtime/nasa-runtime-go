@@ -1495,7 +1495,9 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 `profile.ReadFanoutCleanupBatch(ctx, root)`从同一布局的 `ReadFanoutRoot` 投影取得当前清理批次。根必须已对账、超过原保留期限，且根索引和 GC 分数一致。`FanoutCleanupBatchSize`约束本次读出的原序分片，其游标、执行身份、终态及 inbox 定位须可核实。若游标已推进，重新读取原根后选取下一批。
 
-`FanoutCleanupBatch.Description()`可显式取得独立的成员坐标副本。该观察不删除分片、Stream 或索引，实际清理须重新核对当前批次和消息归属。
+`FanoutCleanupBatch.Description()`可显式取得独立的成员坐标副本。用 `profile.CleanupFanoutBatch(ctx, batch)` 执行当前批，入口在同一个桶内复验原游标、分片终态及消息正文。清理只移除本批分片及其回执、Ready 和租约索引成员。Stream 的其它消息及其它消费组的原消息和待确认项保持可用。最后一批结束后移除本 Fanout 桶根与对应的 GC 和看门索引成员。
+
+成功时 `OK` 交付下一游标，`COMPLETED` 表示此根回收结束。`ErrFanoutCleanupStale` 后需要重新观察原根。`ErrFanoutCleanupUnknown` 表示本批需要核对持久结果。部分写入保留 `CLEANING` 和原批次意图并返回 `ErrFanoutCleanupUnsettled`，防止半成清理被重放为新批次。
 
 ## 租约与创建等待的到期索引
 

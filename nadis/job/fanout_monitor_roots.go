@@ -12,13 +12,17 @@ type FanoutRootSweepResult struct {
 	MissingRootDefinition int
 	OrdinaryFinished      int
 	Reconciled            int
+	CapabilityBatches     int
+	CapabilityWaiting     int
+	CapabilityReassigned  int
+	MissingWorker         int
 }
 
-// SweepRoots 业务作用：推进同桶到期根看门，将已经结束的普通 Fanout 根回填并确认桶对账。
+// SweepRoots 业务作用：推进同桶到期根看门，恢复等待能力的分片并对账已完成的普通根。
 // 参数说明：
 // - ctx：本轮观察、普通根回填和桶对账共用的实际期限，剩余最多30秒。
 // - bucket：监视实例所属布局内的 Fanout 桶。
-// - roots：同一运行实例下的普通任务目录，决定当前节点可以回填的根。nil 时仅观察并安排看门。
+// - roots：同一运行实例下的普通任务目录，决定当前节点可以回填的根。nil 时保留根回填责任。
 // 返回：本轮已确认的观察、回填及对账或首个错误。需要独立协调的根保留其原控制入口，未知写入关闭本监视实例。
 func (m *FanoutMonitor) SweepRoots(ctx context.Context, bucket uint32, roots *HandlerCatalog) (result FanoutRootSweepResult, err error) {
 	if m == nil || m.state == nil {
@@ -43,22 +47,23 @@ func (m *FanoutMonitor) SweepRoots(ctx context.Context, bucket uint32, roots *Ha
 	}
 	for _, entry := range due.description.Roots.Entries {
 		result.Observed++
-		if err := s.sweepRoot(ctx, due, entry, roots, &result); err != nil {
+		if err := s.sweepRoot(ctx, layout, due, entry, roots, &result); err != nil {
 			return result, err
 		}
 	}
 	return result, nil
 }
 
-// sweepRoot 业务作用：区分当前有效的看门、孤儿、需要专用协调或可以完成普通根回填的原根。
+// sweepRoot 业务作用：处置当前根看门，恢复仍开放的能力等待或推进原普通根回填。
 // 参数说明：
 // - ctx：本轮实际剩余预算。
+// - layout：监视使用的原私有布局。
 // - due：同一原桶的根看门扫描及时间证据。
 // - entry：根身份及原看门分数。
 // - roots：本地普通根任务目录，可缺席。
 // - result：本轮已确认动作累计。
 // 返回：精确看门推进、两阶段回填、陈旧或原错误。
-func (s *fanoutMonitorState) sweepRoot(ctx context.Context, due *FanoutWatchDueSnapshot, entry FanoutDueRootEntry, roots *HandlerCatalog, result *FanoutRootSweepResult) error {
+func (s *fanoutMonitorState) sweepRoot(ctx context.Context, layout *Layout, due *FanoutWatchDueSnapshot, entry FanoutDueRootEntry, roots *HandlerCatalog, result *FanoutRootSweepResult) error {
 	p := s.profile
 	watched, err := p.WatchFanoutRoot(ctx, due, entry)
 	if err != nil {
@@ -76,6 +81,9 @@ func (s *fanoutMonitorState) sweepRoot(ctx context.Context, due *FanoutWatchDueS
 		return nil
 	}
 	result.Watched++
+	if watched.State == FanoutRootCommitted || watched.State == FanoutRootWaitingChildren {
+		return s.resumeRootCapabilities(ctx, layout, watched, result)
+	}
 	if !fanoutRootTerminalResult(watched.State) || watched.ReconciledAt > 0 {
 		return nil
 	}

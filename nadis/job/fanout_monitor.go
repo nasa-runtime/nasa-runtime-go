@@ -113,7 +113,7 @@ func (s *fanoutMonitorState) reserveSweep(ctx context.Context) (func(error), err
 			ErrFanoutSkipUnknown, ErrFanoutReassignmentUnknown, ErrFanoutDeliveryUnknown,
 			ErrFanoutRecoveryUnknown, ErrFanoutRecoveryUnsettled,
 			ErrFanoutRootWatchUnknown, ErrFanoutRootFinishUnknown, ErrFanoutRootReconcileUnknown,
-			ErrFanoutCleanupUnknown, ErrFanoutCleanupUnsettled:
+			ErrFanoutCleanupUnknown, ErrFanoutCleanupUnsettled, ErrFanoutCapabilityUnknown:
 			// 下一个桶可能仍见到首写留下的旧截止，未决动作先封闭监视准入，再交给持久对账。
 			s.closed = true
 		}

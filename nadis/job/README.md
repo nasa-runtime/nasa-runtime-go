@@ -1515,6 +1515,12 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 原领取已删除 inbox 条目时，完整的 `LEASE_EXPIRED` 记录可沿原投递、接收历史和现存消费组继续唤醒与重新领取。此路径使用既有消息标识和原分片身份，缺席的条目不重建。首次接收和领取仍须核验消息正文。
 
+## Fanout 能力等待轮询
+
+`profile.ScanFanoutCapabilityBatch(ctx, root)`从原根的 `capabilityCursor` 开始环形扫描，最多检查冻结的 `FanoutDeliveryBatchSize` 个原序分片。只交付处于 `AWAITING_CAPABILITY` 且无执行租约的成员，以及本批覆盖范围和下一游标。`FanoutCapabilityBatch.Description()`可读取独立候选副本。
+
+处理候选后，调用 `profile.AdvanceFanoutCapabilityCursor(ctx, batch)`。只有原根仍活跃且当前游标等于本批观察，才推进同一个根的游标。候选的改派与投递由各自入口复验。收到 `ErrFanoutCapabilityStale` 或 `ErrFanoutCapabilityUnknown` 后，通过当前原根重新读取持久位置。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

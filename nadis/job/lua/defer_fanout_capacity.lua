@@ -252,7 +252,11 @@ for index = 0, batches - 1 do
         end
     end
 end
-if redis.call('HLEN', root) ~= #rootFields + batches + published + fences then
+local capabilityText = field(root, 'capabilityCursor', 16)
+local capability = integer(capabilityText or '0', true)
+-- 原能力轮询的位置可以独立推进，容量动作仍须拥有自己的真实尝试证据。
+if not capability or capability > total
+        or redis.call('HLEN', root) ~= #rootFields + batches + published + fences + (capabilityText and 1 or 0) then
     return {'INCOMPLETE'}
 end
 local terminal = 0

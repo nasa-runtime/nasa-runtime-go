@@ -128,7 +128,13 @@ if not cursor or not seq or not total or total < 1 or total > 1024 or total % 1 
 end
 local batches = math.floor((total - 1) / batch) + 1
 local published = math.floor((cursor - 1) / batch) + 1
-local baseFields = 38 + batches + 3 + published
+local capabilityText = field(root, 'capabilityCursor', 16)
+local capability = integer(capabilityText or '0', true)
+-- 能力轮询只移动原有界位置，不能替代任何回执、租约或接收字段。
+if not capability or capability > total then
+    return {failure or 'STORAGE_MISMATCH'}
+end
+local baseFields = 38 + batches + 3 + published + (capabilityText and 1 or 0)
 local rootFields = redis.call('HLEN', root)
 -- fence是独立分片的执行历史；先封总量再核规范坐标，其它控制字段仍不能借字段数混入根。
 if rootFields < baseFields or rootFields > baseFields + total then

@@ -574,7 +574,11 @@ for position = 0, total - 1 do
         end
     end
 end
-if redis.call('HLEN', root) ~= #rootFields + batches + published + fences + extraRoot then
+local capabilityText = field(root, 'capabilityCursor', 16)
+local capability = integer(capabilityText or '0', true)
+-- 扫描位置不参与结果归属，单独复验规范字段，再核对其它完成证据的精确总数。
+if not capability or capability > total
+        or redis.call('HLEN', root) ~= #rootFields + batches + published + fences + extraRoot + (capabilityText and 1 or 0) then
     return {'INCOMPLETE'}
 end
 -- 当前片仍运行，所有其它物理终态必须与根逐类相符；相同总数不能证明可以发布最后一个结果。

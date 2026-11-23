@@ -263,7 +263,12 @@ if adopted then
         previousMessages[start + offset] = {id, record[3], record[2]}
     end
 end
-local expectedFields = 38 + #p.AddMarkers
+local capabilityText = field(root, 'capabilityCursor', 16)
+-- 已确认的能力轮询与初投独立，只容许规范的原根游标，不把未知字段计入已完成证明。
+if capabilityText and number(root, 'capabilityCursor') > total then
+    return {failure or 'STORAGE_MISMATCH'}
+end
+local expectedFields = 38 + #p.AddMarkers + (capabilityText and 1 or 0)
 if start > 0 or adopted then
     expectedFields = expectedFields + 3 + index + (adopted and 1 or 0)
 end

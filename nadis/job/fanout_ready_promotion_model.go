@@ -47,7 +47,7 @@ func parseFanoutReadyPromotionReply(raw any, request *fanoutReadyPromotionReques
 		}
 		v.NextVisibleAt = visible
 	case "CAPACITY_EXHAUSTED", "WAKEUP_EXHAUSTED":
-		if len(fields) != 2 || strict {
+		if len(fields) != 2 || strict || request.reopenCapacity {
 			return nil, ErrFanoutReadyPromotionUnknown
 		}
 		count, valid := parseReadyPromotionNumber(fields[1])
@@ -56,7 +56,7 @@ func parseFanoutReadyPromotionReply(raw any, request *fanoutReadyPromotionReques
 		}
 		v.Count = int32(count)
 	case "OK":
-		if len(fields) != 3 {
+		if len(fields) != 3 || request.reopenCapacity {
 			return nil, ErrFanoutReadyPromotionUnknown
 		}
 		count, countOK := parseReadyPromotionNumber(fields[1])
@@ -79,6 +79,15 @@ func parseFanoutReadyPromotionReply(raw any, request *fanoutReadyPromotionReques
 			return nil, ErrFanoutReadyPromotionUnknown
 		}
 		v.Count = int32(count)
+		v.NextVisibleAt = visible
+	case "DEFERRED":
+		if len(fields) != 2 || strict || !request.reopenCapacity {
+			return nil, ErrFanoutReadyPromotionUnknown
+		}
+		visible, valid := parseReadyPromotionNumber(fields[1])
+		if !valid || visible-d.StartVisibleAt < d.MinScanIntervalMillis {
+			return nil, ErrFanoutReadyPromotionUnknown
+		}
 		v.NextVisibleAt = visible
 	case "LIMIT", "IDENTITY_MISMATCH", "STORAGE_MISMATCH", "CLOCK_MISMATCH", "RETENTION_LIMIT",
 		"DEADLINE_EXPIRED", "INCOMPLETE", "INTENT_MISMATCH", "FENCING_REGRESSION", "ROOT_CLOSED", "STALE_OBSERVATION":
@@ -107,7 +116,7 @@ func parseReadyPromotionNumber(raw any) (int64, bool) {
 
 // Description 业务作用：显式交付持久唤醒或已知拒绝，供宿主调度或分开裁决耗尽。
 // 参数说明: 无。
-// 返回：独立值描述，Count用于已唤醒或耗尽，NextVisibleAt用于已唤醒或未到期；空结果拒绝，不授予执行权。
+// 返回：独立值描述，Count用于已唤醒或耗尽，NextVisibleAt用于已唤醒、容量重开或未到期；空结果拒绝。
 func (r *FanoutReadyPromotionResult) Description() (FanoutReadyPromotionResultDescription, error) {
 	if r == nil || r.description.Code == "" {
 		return FanoutReadyPromotionResultDescription{}, ErrFanoutReadyPromotionRequest

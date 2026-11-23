@@ -13,9 +13,10 @@ const MaxFanoutReadyPromotionRequestBytes = 32 * 1024
 var ErrFanoutReadyPromotionRequest = errors.New("nadis/job: fanout ready promotion request rejected")
 
 type fanoutReadyPromotionRequestState struct {
-	keyspace    *keyspaceState
-	config      RuntimeConfig
-	description FanoutReadyPromotionRequestDescription
+	keyspace       *keyspaceState
+	config         RuntimeConfig
+	description    FanoutReadyPromotionRequestDescription
+	reopenCapacity bool
 }
 
 // NewFanoutReadyPromotionRequest 业务作用：冻结已接收分片的原目标唤醒意图，历史观察不能代替当前发送许可。

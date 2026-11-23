@@ -5,7 +5,7 @@ import "strconv"
 // packet 业务作用：将当前代次的唤醒坐标与同槽根、当前消息和恢复索引绑定，拒绝外来来源和不完整改派。
 // 参数说明：
 // - request：同原私有Keyspace和完整运行配置的冻结位置与历史见证。
-// 返回：保留原三键八参数前缀的十键三十九参数，控制数据最多32KiB；来源或坐标不相容时不访问Redis。
+// 返回：保留原三键八参数前缀的十键及至多四十参数，重开另附动作，来源、坐标或32KiB控制预算不成立时拒绝。
 func (s *fanoutReadyPromoterState) packet(request *fanoutReadyPromotionRequestState) ([]string, []any, error) {
 	profile := s.profile
 	if request == nil || request.keyspace != profile.layout.keyspace || request.config != profile.description.Config {
@@ -69,7 +69,7 @@ func (s *fanoutReadyPromoterState) packet(request *fanoutReadyPromotionRequestSt
 	}
 	keys := append([]string{}, d.Keys[:]...)
 	keys = append(keys, root, indexes.Receipts, indexes.Leases, indexes.Roots, indexes.Completion, indexes.GC, inbox)
-	args := make([]any, 0, 39)
+	args := make([]any, 0, 40)
 	for _, value := range d.Arguments {
 		args = append(args, value)
 	}
@@ -106,6 +106,9 @@ func (s *fanoutReadyPromoterState) packet(request *fanoutReadyPromotionRequestSt
 		shardRun,
 		strconv.FormatInt(int64(cfg.MaxResultSummaryBytes), 10),
 	)
+	if request.reopenCapacity {
+		args = append(args, "REOPEN")
+	}
 	size := 0
 	for _, key := range keys {
 		size += len(key)

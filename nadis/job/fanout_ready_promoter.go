@@ -47,6 +47,7 @@ type FanoutReadyPromotionPendingDescription struct {
 	InboxMessageID      string
 	ReadyWakeupCount    int32
 	StartVisibleAt      int64
+	CapacityReopen      bool
 	RequestIntentDigest string
 }
 
@@ -190,11 +191,12 @@ func (s *fanoutReadyPromoterState) endControl() {
 // protectUnknown 业务作用：在任何诊断之前保存可能已变更计数、索引或发布通知的意图，并保护同原工作上下文的共同任务域。
 // 参数说明：
 // - ctx：已经授权发送的原调用上下文，取消不会移除其中的节点责任标记。
-// - d：原冻结请求的有界控制描述，不保存业务正文或完整观察。
+// - intent：原冻结请求的有界控制和动作种类，不保存业务正文或完整观察。
 // 返回：无；本域永久停门且独立Pending增加，共同任务账先于日志保留，不采用、重发或清除其它域责任。
-func (s *fanoutReadyPromoterState) protectUnknown(ctx context.Context, d FanoutReadyPromotionRequestDescription) {
+func (s *fanoutReadyPromoterState) protectUnknown(ctx context.Context, intent *fanoutReadyPromotionRequestState) {
+	d := intent.description
 	s.mu.Lock()
-	// 发布可能只完成部分顺序，先停门留账再输出；任何其它ACK都不能把该意图重新解释为未发送。
+	// 唤醒或容量重开可能已经改变实际 Ready，先停门留账再输出，避免信号重发或重复重置容量起点。
 	s.stopped = true
 	if s.pending == nil {
 		s.pending = make(map[string]FanoutReadyPromotionPendingDescription)
@@ -209,6 +211,7 @@ func (s *fanoutReadyPromoterState) protectUnknown(ctx context.Context, d FanoutR
 		InboxMessageID:      d.InboxMessageID,
 		ReadyWakeupCount:    d.ReadyWakeupCount,
 		StartVisibleAt:      d.StartVisibleAt,
+		CapacityReopen:      intent.reopenCapacity,
 		RequestIntentDigest: d.IntentDigest,
 	}
 	s.mu.Unlock()

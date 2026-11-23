@@ -1,8 +1,10 @@
--- 业务作用：在当前持久分片仍无执行权时推进Ready时间，按原目标和消息发布再次唤醒。
+-- 业务作用：在当前持久分片仍无执行权时推进Ready时间，按原目标和消息重新唤醒，或为容量耗尽开启下一段等待。
 -- KEYS[1..3]：原shard、ready、notify；后续为root、receipts、leases、watch、completion、gc和inbox。
 -- ARGV[1..8]：原唤醒参数；后续为当前根和分片合同、原消息定位、观察计数、时刻与保留门禁。
+-- ARGV[40] 可选 REOPEN，要求同一容量耗尽观察，延后原目标且不发布通知。
 -- 返回：原正常唤醒、等待或耗尽结果，或已知拒绝。陈旧索引清理属于持久写，不能重放未知结果。
-if #KEYS ~= 10 or #ARGV ~= 39 then
+local reopenCapacity = #ARGV == 40 and ARGV[40] == 'REOPEN'
+if #KEYS ~= 10 or (#ARGV ~= 39 and not reopenCapacity) then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991
@@ -388,6 +390,10 @@ local function retained(horizon)
 end
 
 if state ~= 'RECEIVED' then
+    -- 容量重开只调整原等待中的分片，已推进的执行或终态不参与容量裁决。
+    if reopenCapacity then
+        return {'STALE'}
+    end
     local terminalCodes = {
         SUCCEEDED = 'SUCCESS',
         FAILED = 'FAIL_PERMANENT',
@@ -515,6 +521,24 @@ if attempt ~= oldAttempt or (token or '') ~= ARGV[33] or count ~= oldCount or vi
     return {'STALE_OBSERVATION'}
 end
 local strict = policy == 'STRICT_SNAPSHOT'
+if reopenCapacity then
+    -- 只有当前容量耗尽仍成立才重置起点，普通唤醒耗尽和不同代次都不能打开新窗口。
+    if strict or count < maxWakeups or not capacity then
+        return {'STALE_OBSERVATION'}
+    end
+    if now > maximum - baseDelay then
+        return {'CLOCK_MISMATCH'}
+    end
+    local nextVisible = now + baseDelay
+    if not retained(math.max(wait, nextVisible)) then
+        return {'RETENTION_LIMIT'}
+    end
+    -- 当前目标仍负责该分片，从 Redis 时刻开始下一段等待；Ready 到期前无需重新通知。
+    redis.call('HSET', shard, 'capacityDeferredAt', string.format('%.0f', now),
+        'startVisibleAt', string.format('%.0f', nextVisible), 'readyWakeupCount', '0')
+    redis.call('ZADD', ready, nextVisible, member)
+    return {'DEFERRED', string.format('%.0f', nextVisible)}
+end
 if count >= maxWakeups and not strict then
     return {capacity and 'CAPACITY_EXHAUSTED' or 'WAKEUP_EXHAUSTED', string.format('%.0f', count)}
 end

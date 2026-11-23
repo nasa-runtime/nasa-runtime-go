@@ -32,6 +32,8 @@ func (s *fanoutReadyPromoterState) observe(result *FanoutReadyPromotionResult, e
 				outcome = "assignment_changed"
 			case "NOT_DUE":
 				outcome = "not_due"
+			case "DEFERRED":
+				outcome = "capacity_reopened"
 			case "CAPACITY_EXHAUSTED":
 				outcome = "capacity_exhausted"
 			case "WAKEUP_EXHAUSTED":

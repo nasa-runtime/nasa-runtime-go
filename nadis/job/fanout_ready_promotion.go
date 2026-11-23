@@ -3,6 +3,7 @@ package job
 import (
 	"context"
 	_ "embed"
+	"encoding/hex"
 	"strings"
 )
 
@@ -10,6 +11,30 @@ import (
 var promoteFanoutReadyScript string
 
 var promoteReassignedFanoutReadyScript = strings.Replace(promoteFanoutReadyScript, "-- PENDING_REASSIGNMENT", verifyPendingFanoutReassignmentScript, 1)
+
+// ReopenCapacity 业务作用：在监视器判定没有可切换兼容目标或容量改派额度受限时，为当前已达容量裁决阈值的分片开启新等待窗口。
+// 参数说明：
+// - ctx：覆盖来源复验、提交、结果解释及诊断真实退出的总预算，剩余最多30秒。
+// - request：监视器容量裁决使用的同一原Ready观察，须绑定当前分配及达到阈值的计数。
+// 返回：DEFERRED及新可见时刻，或未到期、陈旧和确定拒绝；无法确认的提交保留独立重开意图并关闭处理域。
+func (r *FanoutReadyPromoter) ReopenCapacity(ctx context.Context, request *FanoutReadyPromotionRequest) (*FanoutReadyPromotionResult, error) {
+	if r == nil || r.state == nil {
+		return nil, ErrFanoutReadyPromoter
+	}
+	if request == nil || request.state == nil {
+		return nil, ErrFanoutReadyPromotionRequest
+	}
+	intent := *request.state
+	d := &intent.description
+	// 严格快照沿既有退避，未达阈值的接收继续原等待，只有监视器裁决才允许替换起点。
+	if d.FailurePolicy == FanoutStrictSnapshot || d.ReadyWakeupCount < d.ReadyMaxWakeups {
+		return nil, ErrFanoutReadyPromotionRequest
+	}
+	intent.reopenCapacity = true
+	digest := framedJobDigest("fanout_ready_capacity_reopen", d.IntentDigest)
+	d.IntentDigest = hex.EncodeToString(digest[:])
+	return r.Promote(ctx, &FanoutReadyPromotionRequest{state: &intent})
+}
 
 // Promote 业务作用：在当前完整桶与当前assignment门禁下唤醒到期分片或清理同一后继状态的陈旧Ready坐标。
 // 参数说明：
@@ -61,7 +86,7 @@ func (r *FanoutReadyPromoter) Promote(ctx context.Context, request *FanoutReadyP
 			}
 		}
 		if sent && err == ErrFanoutReadyPromotionUnknown {
-			s.protectUnknown(ctx, intent.description)
+			s.protectUnknown(ctx, intent)
 		}
 		s.observe(result, err)
 	}()

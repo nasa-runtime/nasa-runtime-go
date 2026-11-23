@@ -28,7 +28,7 @@ func parseFanoutRootWatchReply(raw any, root *FanoutRootRecord, entry FanoutDueR
 		switch code {
 		case "STALE":
 			return result, nil
-		case "CLOCK_MISMATCH", "STORAGE_MISMATCH", "LIMIT":
+		case "CLOCK_MISMATCH", "STORAGE_MISMATCH", "LIMIT", string(fanoutRootWatchUnpaired):
 			return result, ErrFanoutRootWatchRejected
 		}
 	}

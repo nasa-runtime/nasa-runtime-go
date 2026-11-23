@@ -1,8 +1,8 @@
 -- 业务作用：以已退权的原分片和实际到期索引复验 watch 时刻，并同步同一根的配对字段。
 -- KEYS：原根、分片、watch、receipts、ready、leases、GC。
--- ARGV：原根身份、Worker 合同、现存分配和原执行凭证，以及根和租约窗口。
+-- ARGV：原根身份、Worker 合同、现存分配和原执行凭证、根和租约窗口，以及可选的原扫描分数。
 -- 返回：同步后的 Redis 时刻，或固定零写拒绝；不修改任何索引、消息或执行权。
-if #KEYS ~= 7 or #ARGV ~= 24 then
+if #KEYS ~= 7 or (#ARGV ~= 24 and #ARGV ~= 25) then
     return {'COORDINATES'}
 end
 local root, shard, watch, receipts, ready, leases, gc = unpack(KEYS)
@@ -81,6 +81,10 @@ local committed = integer(field(root, 'committedAt', 16), false)
 local storedAt = integer(field(root, 'nextWatchAt', 16), false)
 -- ZSET 分数按精确整数裁决，后端的数字表示不改变根 HASH 的规范文本要求。
 local indexedAt = tonumber(redis.call('ZSCORE', watch, ARGV[1]))
+if ARGV[25] and indexedAt ~= integer(ARGV[25], false) then
+    -- 本轮扫描后索引已经移动时，保留更新的责任，交由新的到期观察处理。
+    return {'COORDINATES'}
+end
 local startedAt = integer(field(shard, 'startedAt', 16), false)
 local receivedAt = integer(field(shard, 'receivedAt', 16), false)
 local visibleAt = integer(ARGV[21], false)

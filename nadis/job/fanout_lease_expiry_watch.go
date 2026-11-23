@@ -16,6 +16,17 @@ var adoptFanoutLeaseExpiryWatchScript string
 // - shard：同根当前等待能力的分片观察，须保留原执行凭证、接收定位和已退出的 owner。
 // 返回：同步后的 Redis 毫秒时刻，已同步时交付同一时刻。身份、到期或当前权威变化时拒绝，提交后无法确认时保留未决。
 func (p *RuntimeProfile) AdoptFanoutLeaseExpiryWatch(ctx context.Context, root *FanoutRootRecord, shard *FanoutShardRecord) (at int64, err error) {
+	return p.adoptFanoutLeaseExpiryWatch(ctx, root, shard, 0)
+}
+
+// adoptFanoutLeaseExpiryWatch 业务作用：同步已经复验的原生退权时刻，可绑定到当前监视器实际扫描的分数。
+// 参数说明：
+// - ctx：来源复验、提交与确认的共同预算。
+// - root：原开放根及物理批次合同。
+// - shard：同根当前已退权的分片。
+// - expectedAt：监视器引用的精确扫描分数，零表示直接采用原槽当前时刻。
+// 返回：已经配对的实际时刻或原错误。带分数的旧观察不能改写其它轮次。
+func (p *RuntimeProfile) adoptFanoutLeaseExpiryWatch(ctx context.Context, root *FanoutRootRecord, shard *FanoutShardRecord, expectedAt int64) (at int64, err error) {
 	if p == nil || p.state == nil {
 		return 0, ErrRuntimeProfile
 	}
@@ -23,6 +34,9 @@ func (p *RuntimeProfile) AdoptFanoutLeaseExpiryWatch(ctx context.Context, root *
 	keys, args, err := s.fanoutLeaseExpiryWatchPacket(root, shard)
 	if err != nil {
 		return 0, err
+	}
+	if expectedAt > 0 {
+		args = append(args, strconv.FormatInt(expectedAt, 10))
 	}
 	if err := layoutCallContext(ctx); err != nil {
 		return 0, err

@@ -26,6 +26,7 @@ const (
 	FanoutRootWatchNotFound        FanoutRootWatchCode = "NOT_FOUND"
 	FanoutRootWatchStale           FanoutRootWatchCode = "STALE"
 	FanoutRootWatchAdvanceRequired FanoutRootWatchCode = "ADVANCE_REQUIRED"
+	fanoutRootWatchUnpaired        FanoutRootWatchCode = "UNPAIRED"
 )
 
 type FanoutRootWatchDescription struct {

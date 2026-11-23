@@ -117,7 +117,11 @@ if (terminal or cleanup) and expiry <= 0
         or not terminal and not cleanup and (expiry ~= 0 or reconciled ~= 0) then
     return {'STORAGE_MISMATCH'}
 end
-if (active or state == 'CREATING' or state == 'CANCELLING') and score ~= nextField
+if active and score ~= nextField then
+    -- 原生退权可能只更新索引，当前入口仍须等待原分片退权证据配对后才能移动时刻。
+    return {'UNPAIRED'}
+end
+if (state == 'CREATING' or state == 'CANCELLING') and score ~= nextField
         or terminal and score < nextField and score ~= expiry then
     return {'STORAGE_MISMATCH'}
 end

@@ -16,6 +16,7 @@ type FanoutRootSweepResult struct {
 	CapabilityWaiting     int
 	CapabilityReassigned  int
 	MissingWorker         int
+	NativeWatchesAdopted  int
 }
 
 // SweepRoots 业务作用：推进同桶到期根看门，恢复等待能力的分片并对账已完成的普通根。
@@ -66,6 +67,13 @@ func (m *FanoutMonitor) SweepRoots(ctx context.Context, bucket uint32, roots *Ha
 func (s *fanoutMonitorState) sweepRoot(ctx context.Context, layout *Layout, due *FanoutWatchDueSnapshot, entry FanoutDueRootEntry, roots *HandlerCatalog, result *FanoutRootSweepResult) error {
 	p := s.profile
 	watched, err := p.WatchFanoutRoot(ctx, due, entry)
+	if err == ErrFanoutRootWatchRejected && watched.Code == fanoutRootWatchUnpaired {
+		if err := s.adoptUnpairedRootWatch(ctx, layout, entry, result); err != nil {
+			return err
+		}
+		// 继续消费同一次快照，当前索引变化时由正常看门脚本保留其它轮次。
+		watched, err = p.WatchFanoutRoot(ctx, due, entry)
+	}
 	if err != nil {
 		return err
 	}

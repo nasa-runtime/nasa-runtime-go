@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"strconv"
+	"strings"
 )
 
 var (
@@ -78,34 +79,91 @@ func (p *RuntimeProfile) RequestCancel(ctx context.Context, definition *Definiti
 		completed = true
 		return nil, err
 	}
-	// 控制字段与可能触达的有限队首在第一次写入前核对；发送后的未知不能被取消或本地期限抹去。
-	raw, commandErr := s.layout.source.client.Eval(
-		ctx,
-		requestCancelScript,
-		[]string{
-			run,
-			indexes.Visible,
-			indexes.Leases,
-			indexes.Waiting,
-			indexes.Running,
-			jobKeys.WaitQueue,
-			indexes.Completion,
-			jobKeys.Definition,
-			indexes.Schedule,
-		},
+	keys := []string{
+		run, indexes.Visible, indexes.Leases, indexes.Waiting, indexes.Running,
+		jobKeys.WaitQueue, indexes.Completion, jobKeys.Definition, indexes.Schedule,
+	}
+	args := []any{
 		runID, name,
 		strconv.FormatInt(s.description.Config.RunRetentionMillis, 10),
 		indexes.Prefix,
 		s.layout.source.qualifier,
 		strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10),
-	).Result()
+	}
+	// 控制字段与可能触达的有限队首在第一次写入前核对；发送后的未知不能被取消或本地期限抹去。
+	raw, commandErr := s.layout.source.client.Eval(ctx, requestCancelScript, keys, args...).Result()
 	if commandErr != nil {
 		err = ErrRunCancelUnknown
+	} else if fields, ok := raw.([]any); ok && len(fields) > 0 && fields[0] == "NATIVE_FANOUT" {
+		result, err = s.confirmNativeRunCancel(ctx, runID, indexes.Fences, keys, args, fields)
 	} else {
 		result, err = parseRunCancelReply(raw)
 	}
 	completed = true
 	return result, err
+}
+
+// confirmNativeRunCancel 业务作用：核对原生普通根记录的派生身份，并仅向同一创建或等待尝试发布协作信号。
+// 参数说明：
+// - ctx：保留原调用来源额度的剩余期限。
+// - runID：请求取消的原普通根身份。
+// - fences：普通分片的 fence 键。
+// - keys：普通取消命令绑定的同槽键。
+// - args：原普通取消的身份、来源与保留参数。
+// - fields：首次脚本尚未写入信号时返回的原尝试坐标。
+// 返回：信号已写入或首次信号仍存在时交付完整确认；来源损坏、尝试更换或原写结果未知时拒绝。
+func (s *runtimeProfileState) confirmNativeRunCancel(ctx context.Context, runID, fences string, keys []string, args []any, fields []any) (*RunCancelResult, error) {
+	if len(fields) != 9 {
+		return nil, ErrRunCancelUnknown
+	}
+	var coords [8]string
+	for i, value := range fields[1:] {
+		text, ok := value.(string)
+		if !ok {
+			return nil, ErrRunCancelUnknown
+		}
+		coords[i] = text
+	}
+	attempt, attemptErr := fanoutDueNumber(coords[1])
+	token, tokenErr := fanoutDueNumber(coords[4])
+	creation, creationErr := fanoutDueNumber(coords[6])
+	fanoutID, identityErr := FanoutID(runID, attempt)
+	if attemptErr != nil || identityErr != nil || coords[0] != fanoutID || !canonicalRunID(coords[3]) {
+		return parseRunCancelReply([]any{"IDENTITY_MISMATCH"})
+	}
+	if tokenErr != nil || token <= 0 || creationErr != nil || creation <= 0 {
+		return parseRunCancelReply([]any{"STORAGE_MISMATCH"})
+	}
+	switch coords[2] {
+	case "FANOUT_CREATING":
+		parts := strings.SplitN(coords[5], ":", 4)
+		if len(parts) != 3 || coords[7] != "" {
+			return parseRunCancelReply([]any{"STORAGE_MISMATCH"})
+		}
+		owner, err := NewExecutorIdentity(parts[0], parts[1], parts[2])
+		if err != nil || owner.state.description.ExecutorID != coords[5] {
+			return parseRunCancelReply([]any{"STORAGE_MISMATCH"})
+		}
+	case "WAITING_CHILDREN":
+		wait, err := fanoutDueNumber(coords[7])
+		if coords[5] != "" || err != nil || wait <= 0 {
+			return parseRunCancelReply([]any{"STORAGE_MISMATCH"})
+		}
+	default:
+		return nil, ErrRunCancelUnknown
+	}
+	if err := layoutCallContext(ctx); err != nil {
+		return nil, err
+	}
+	for _, value := range coords {
+		args = append(args, value)
+	}
+	// 重新核对普通槽的原尝试、索引与权威后才写信号，独立桶的存在与状态由协调流程核对。
+	raw, err := s.layout.source.client.Eval(ctx, requestCancelScript, append(keys, fences), args...).Result()
+	if err != nil {
+		return nil, ErrRunCancelUnknown
+	}
+	return parseRunCancelReply(raw)
 }
 
 // parseRunCancelReply 业务作用：完整解释取消结局，协作信号不能被推断为业务已退出或终态已经完成。

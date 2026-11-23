@@ -1,6 +1,6 @@
 -- 业务作用：取消原普通Run；运行中及Fanout创建、等待根只发布协作信号，未开始的Run原子收口并按实际串行槽资格交接队首。
--- KEYS沿共同9键合同；ARGV前四项为runId、jobName、retention及prefix，随后为原来源与最大协议。
--- 返回NOT_FOUND、ALREADY_COMPLETED、{OK}、{OK,-1或0}或固定拒绝；全部可预见门禁在第一次写入前检查。
+-- KEYS沿共同9键合同，原生确认附同槽fence；ARGV为普通取消材料，原生确认附当前原尝试坐标。
+-- 返回普通取消回执、待验证派生身份的原生候选或固定拒绝；全部可预见门禁在第一次写入前检查。
 local maxInteger = 9007199254740991
 local failure
 
@@ -85,6 +85,7 @@ local snapshot = text(KEYS[1], 'snapshotId', 64)
 local rootAttempt = text(KEYS[1], 'rootAttempt', 16)
 local createDeadline = text(KEYS[1], 'createDeadlineAt', 16)
 local fanoutState = state == 'FANOUT_CREATING' or state == 'WAITING_CHILDREN'
+local confirmNative = #ARGV > 6
 if failure then
     return {failure}
 end
@@ -116,6 +117,10 @@ if (not ordinaryStates[state] and not fanoutState) or runRevision <= 0 then
 end
 if state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'SKIPPED' or state == 'CANCELLED' then
     return {'ALREADY_COMPLETED'}
+end
+-- 原生候选在复验前可能已退出或换代；确认只作用于当前原生 Fanout 普通尝试。
+if confirmNative and (not fanoutState or #KEYS ~= 10 or #ARGV ~= 14 or redis.call('TYPE', KEYS[10]).ok ~= 'hash') then
+    return {'STORAGE_MISMATCH'}
 end
 local definitionJob = text(KEYS[8], 'jobName', 128)
 local jobState = text(KEYS[8], 'state', 32)
@@ -173,12 +178,14 @@ if fanoutState then
     local commitTime = text(KEYS[1], 'fanoutCommittedAt', 16)
     local completion = text(KEYS[1], 'fanoutCompletionId', 41)
     local waitingAt = text(KEYS[1], 'waitDeadlineAt', 16)
+    local native = not (prepareIntent or waitingIntent or commitIntent or commitTime or completion)
     if failure then
         return {failure}
     end
     if not fanout or #fanout ~= 32 or string.find(fanout, '[^0-9a-f]')
             or not snapshot or #snapshot ~= 32 or string.find(snapshot, '[^0-9a-f]')
-            or not prepareIntent or #prepareIntent ~= 64 or string.find(prepareIntent, '[^0-9a-f]')
+            or (not native and (not prepareIntent or #prepareIntent ~= 64 or string.find(prepareIntent, '[^0-9a-f]')))
+            or (confirmNative and not native)
             or total <= 0 or total > 1024 or attempt <= 0 or originalAttempt ~= attempt
             or deadline <= 0 or lease <= 0 or token <= 0 then
         return {'STORAGE_MISMATCH'}
@@ -188,6 +195,11 @@ if fanoutState then
         -- 准备完成后普通lease已撤销；等待转换的任一先写字段出现都代表尚未完成的责任移交。
         if not owner or owner == '' or waitingIntent or commitIntent or commitTime or completion or waitingAt then
             return {'STORAGE_MISMATCH'}
+        end
+    elseif native then
+        expectedWaiting = number(KEYS[1], 'waitDeadlineAt', nil)
+        if failure or owner ~= '' or expectedWaiting <= 0 then
+            return {failure or 'STORAGE_MISMATCH'}
         end
     else
         local committed = number(KEYS[1], 'fanoutCommittedAt', nil)
@@ -220,6 +232,30 @@ if fanoutState then
             or redis.call('ZSCORE', KEYS[2], ARGV[1]) or redis.call('ZSCORE', KEYS[3], ARGV[1])
             or redis.call('ZSCORE', KEYS[6], ARGV[1]) then
         return {'STORAGE_MISMATCH'}
+    end
+    if native then
+        local tokenText = string.format('%.0f', token)
+        local coordinates = {fanout, rootAttempt, state, snapshot, tokenText, owner, createDeadline, waitingAt or ''}
+        if not confirmNative then
+            -- FanoutID 的共同摘要由调用方重新派生，通过前不发协作信号。
+            return {'NATIVE_FANOUT', unpack(coordinates)}
+        end
+        for i, value in ipairs(coordinates) do
+            if value ~= ARGV[6 + i] then
+                return {'STORAGE_MISMATCH'}
+            end
+        end
+        local concurrency = text(KEYS[1], 'concurrency', 23)
+        if not concurrency and revision == runRevision then
+            concurrency = text(KEYS[8], 'concurrency', 23) or ''
+        end
+        local fence = number(KEYS[10], ARGV[2], nil)
+        -- 原并发合同可证时复核串行占用。原生旧记录未保留角色且定义已换代时，信号保留单活索引，由收尾方核对并处理。
+        if failure or fence < token or (concurrency
+                and ((concurrency ~= 'PARALLEL' and concurrency ~= 'SERIAL_QUEUE' and concurrency ~= 'DISCARD_IF_RUNNING')
+                or (concurrency == 'PARALLEL') == (occupied == ARGV[1]))) then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
     end
 end
 if cooperative then

@@ -3124,13 +3124,13 @@ ctx须存活，可没有deadline；每次内部Redis调用另受30秒、捕获�
 
 ## Fanout显式通知处理
 
-`catalog.NewNotificationConsumer()`将本catalog解析的定向通知接到持久接收、可见性等待、容量背压和受管自动续租业务。`consumer.Process(ctx, notification)`同步完成本次处理，不启动后台工作；构造和观察不登记节点、续心跳或订阅频道。宿主通过`consumer.Registry()`管理同一私有登记域，开始处理前须完整确认精确Worker的ACTIVE能力。通知须来自同私有来源、完整配置及精确原声明；公开描述和JSON不能恢复处理资格。当前接收范围为初投assignmentEpoch=0、assignmentCount=1和receiptRetryCount=0。
+`catalog.NewNotificationConsumer()`将本catalog解析的定向通知接到持久接收、可见性等待、容量背压和受管自动续租业务。`consumer.Process(ctx, notification)`同步处理当前初投和改派代次的定向通知。构造和观察不登记节点、续心跳或订阅频道。宿主通过`consumer.Registry()`管理同一私有登记域，开始处理前须完整确认精确Worker的ACTIVE能力。通知须来自同私有来源、完整配置及精确原声明，处理时还须符合当前目标、启动身份、代次和收件消息。公开描述和JSON不能恢复处理资格。
 
 AWAITING_RECEIPT沿原持久Accept接收后重新读取；当前RECEIVED沿`NewReceivedStartRequest`形成领取定位，支持原消息仍存在的容量和重试历史。缺席或已经前进的通知正常跳过。实际Start继续完整复验普通根、唯一目标、Worker合同、原消息、参数见证、fence与当前租约。固定收件组由首次Start在全部门禁成立后按需准备，不创建空Stream；正attempt或运行采用丢组仍拒绝，只ACK自己的组并保留共享消息。
 
 可见性由同桶服务器TIME及有界shard、ready和root控制只读观察，不读取业务正文、更新TTL或授予执行权。正常等待交付`Description().Code == "waiting"`、NextVisibleAt和RetryAfterMillis，不调用Handler、不忙等。提示保留原持久ready，**宿主必须按等待结果或持久ready再次交付通知**；本入口不自动重驱。时间提示可能落后于并发状态，实际执行仍以最终领取校验为准。初次处理捕获的节点窗口只会收紧，后来心跳不能复活旧接收；业务启动后沿受管执行器已确认的当前节点和租约窗口续租。
 
-通知许可与业务许可分别计算。通知总量为`min(65536, max(16, 4*ExecutorCapacity))`，每Worker通知量为`min(通知总量, max(16, 4*HandlerCapacity))`；业务槽继续使用原ExecutorCapacity及HandlerCapacity。通知开始访问Redis前取得总量、Worker及FanoutID/seq唯一责任，同一物理片的epoch或token变化不能绕过尚未退出的调用。真实业务槽不足时，消费者在原接收窗口仍有效且准入开放的条件下提交`DeferForCapacity`，保留CONTINUE固定容量窗口，正常交付延后或超窗事实。停止、重复和失权不作为容量不足处理。
+通知许可与业务许可分别计算。通知总量为`min(65536, max(16, 4*ExecutorCapacity))`，每Worker通知量为`min(通知总量, max(16, 4*HandlerCapacity))`；业务槽继续使用原ExecutorCapacity及HandlerCapacity。通知开始访问Redis前取得总量、Worker及FanoutID/seq唯一责任，同一物理片的epoch或token变化不能绕过尚未退出的调用。初投分片真实业务槽不足时，在原接收窗口仍有效且准入开放的条件下提交`DeferForCapacity`，保留CONTINUE固定容量窗口，正常交付延后或超窗事实；改派分片的 Ready 仍由持久状态保留。停止、重复和失权不作为容量不足处理。
 
 Process的ctx须存活，可没有deadline；每次内部RPC另受30秒、原调用及捕获节点窗口限制。`FanoutNotificationResult`分别通过Description、Acceptance、Deferral和Execution交付独立副本，只记录本调用实际获得的完整事实。后续读取、取消或业务失败不会抹去已知接收回执；底层在取消后才完整返回时，仍保留已知事实并交付调用取消结果。Observed只表示本次形成了已接收定位，Accepted只表示本次获得完整Accept回执，均不等于已经调用Handler或持续持权。
 

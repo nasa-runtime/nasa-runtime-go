@@ -14,7 +14,7 @@ func (c *FanoutNotificationConsumer) Process(ctx context.Context, notification *
 	return c.processNotification(ctx, notification, nil)
 }
 
-// processNotification 业务作用：在同一受管通知流程处理显式定位与实际订阅输入，保持共同的容量及持久权威门禁。
+// processNotification 业务作用：在同一受管通知流程处理初投与改派定位及实际订阅输入，保持物理片容量和当前持久权威门禁。
 // 参数说明：
 // - ctx：原业务取消及可选总期限。
 // - notification：原catalog精确Worker声明解析的私有通知。
@@ -32,9 +32,6 @@ func (c *FanoutNotificationConsumer) processNotification(ctx context.Context, no
 	}
 	s := c.state
 	n := notification.state
-	if n.description.AssignmentEpoch != 0 {
-		return nil, ErrFanoutNotification
-	}
 	catalog := &FanoutHandlerCatalog{
 		state: s.catalog,
 	}

@@ -58,7 +58,7 @@ local function component(value, limit, padded)
     return value
 end
 
-if not integer(ARGV[2], true) or ARGV[5] ~= '0' or not integer(ARGV[13], false) then
+if not integer(ARGV[2], true) or not integer(ARGV[5], true) or not integer(ARGV[13], false) then
     return {'LIMIT'}
 end
 local shardType, rootType = redis.call('TYPE', KEYS[1]).ok, redis.call('TYPE', KEYS[3]).ok

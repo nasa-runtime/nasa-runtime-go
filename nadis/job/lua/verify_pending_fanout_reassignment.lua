@@ -77,7 +77,12 @@ local function pendingReassignment(key, epoch, fence, now, initialAt, receiptTim
     if (routeTotal and ((reassignmentInteger(routeTotal) or 0) < 1)) or (escaped and escaped ~= '1') then
         return false
     end
-    local fields = 34 + (history and 1 or 0) + (reason and 1 or 0) + (summary and 2 or 0)
+    local plan = field(key, 'shardPlanDigest', 64)
+    local batch = field(key, 'shardBatchDigest', 64)
+    if (plan ~= nil) ~= (batch ~= nil) or (plan and (#plan ~= 64 or #batch ~= 64 or string.find(plan .. batch, '[^0-9a-f]'))) then
+        return false
+    end
+    local fields = 32 + (plan and 2 or 0) + (history and 1 or 0) + (reason and 1 or 0) + (summary and 2 or 0)
         + (routeTotal and 1 or 0) + (escaped and 1 or 0)
     return not failure and redis.call('HLEN', key) == fields
 end

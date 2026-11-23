@@ -426,15 +426,15 @@ local fields = {'fanoutId', 'rootRunId', 'schedulerQualifier', 'protocolVersion'
     'parameterPayload', 'state', 'attempt', 'assignmentEpoch', 'assignmentCount', 'receiptRetryCount',
     'readyWakeupCount', 'shardPlanDigest', 'shardBatchDigest', 'inboxMessageId', 'receiptDeadlineAt',
     'receivedByExecutorId', 'receivedAt', 'startVisibleAt'}
-local historyFields, historyValid = 0, true
+local historyFields, historyValid, expiredRetry = 0, true, false
 if attempt > 0 then
     local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
     local retry = summary and field(shard, 'resultCode', 5) == 'RETRY'
         and redis.call('HSTRLEN', shard, 'resultSummary') <= maxSummary
-    local expired = field(shard, 'errorType', 13) == 'LEASE_EXPIRED'
-    local bareExpiry = expired and not summary and redis.call('HEXISTS', shard, 'resultCode') == 0
-    historyFields = 4 + (bareExpiry and 1 or (expired and 3 or 2))
-    historyValid = bareExpiry or retry and (not expired or attempt > 1)
+    expiredRetry = field(shard, 'errorType', 13) == 'LEASE_EXPIRED'
+    local bareExpiry = expiredRetry and not summary and redis.call('HEXISTS', shard, 'resultCode') == 0
+    historyFields = 4 + (bareExpiry and 1 or (expiredRetry and 3 or 2))
+    historyValid = bareExpiry or retry and (not expiredRetry or attempt > 1)
 end
 if not present(shard, fields)
         or redis.call('HLEN', shard) ~= #fields + historyFields + (capacityText and 1 or 0)
@@ -454,16 +454,24 @@ elseif started >= visible or (capacity and capacity < started)
     -- 已过期的接收者仍需真实旧尝试和空租约；唤醒不会借过期归因生成新的执行权。
     return {failure or 'STORAGE_MISMATCH'}
 end
--- 通知只携带实际原消息的定位；原生执行若已删除消息，禁止重建或发布无法执行的坐标。
+-- 通知携带原持久投递定位。原生领取已经删除原消息时，只能沿已复验的过期重试及原消费组重新唤醒。
 local messages = redis.call('XRANGE', inbox, ARGV[26], ARGV[26], 'COUNT', 1)
 local original = {'fanoutId', ARGV[1], 'seq', ARGV[2], 'assignmentEpoch', ARGV[3],
     'shardRunId', ARGV[38], 'schedulerQualifier', ARGV[9]}
-if #messages ~= 1 or messages[1][1] ~= ARGV[26] or #messages[1][2] ~= #original then
-    return {'STORAGE_MISMATCH'}
-end
-for index, value in ipairs(original) do
-    if messages[1][2][index] ~= value then
-        return {'IDENTITY_MISMATCH'}
+if #messages == 0 and expiredRetry then
+    -- 空ID范围只检查固定组仍存在，失去原组时保留当前索引，不创建组或重写共享消息。
+    local pending = redis.pcall('XPENDING', inbox, 'redis-job-fanout', '0-0', '0-0', 1)
+    if type(pending) ~= 'table' or pending.err then
+        return {'STORAGE_MISMATCH'}
+    end
+else
+    if #messages ~= 1 or messages[1][1] ~= ARGV[26] or #messages[1][2] ~= #original then
+        return {'STORAGE_MISMATCH'}
+    end
+    for index, value in ipairs(original) do
+        if messages[1][2][index] ~= value then
+            return {'IDENTITY_MISMATCH'}
+        end
     end
 end
 if failure then

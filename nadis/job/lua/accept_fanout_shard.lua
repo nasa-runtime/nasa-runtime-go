@@ -245,19 +245,22 @@ if not receiptCount or receiptCount > 2147483647 or not currentReceiptDeadline
     return {'STORAGE_MISMATCH'}
 end
 local messages = redis.call('XRANGE', KEYS[6], p.Shard.inboxMessageId, p.Shard.inboxMessageId, 'COUNT', 1)
-local message = {'fanoutId', ARGV[1], 'seq', ARGV[2], 'assignmentEpoch', ARGV[5],
-    'shardRunId', p.ShardRunID, 'schedulerQualifier', ARGV[8]}
-if #messages ~= 1 or messages[1][1] ~= p.Shard.inboxMessageId or #messages[1][2] ~= 10 then
-    return {'STORAGE_MISMATCH'}
-end
-for i, value in ipairs(message) do
-    if value and messages[1][2][i] ~= value then
+local messagePresent = #messages > 0
+if messagePresent then
+    local message = {'fanoutId', ARGV[1], 'seq', ARGV[2], 'assignmentEpoch', ARGV[5],
+        'shardRunId', p.ShardRunID, 'schedulerQualifier', ARGV[8]}
+    if #messages ~= 1 or messages[1][1] ~= p.Shard.inboxMessageId or #messages[1][2] ~= 10 then
         return {'STORAGE_MISMATCH'}
     end
-end
-local shardRun = messages[1][2][8]
-if type(shardRun) ~= 'string' or #shardRun ~= 32 or not string.match(shardRun, '^[0-9a-f]+$') then
-    return {'STORAGE_MISMATCH'}
+    for i, value in ipairs(message) do
+        if value and messages[1][2][i] ~= value then
+            return {'STORAGE_MISMATCH'}
+        end
+    end
+    local shardRun = messages[1][2][8]
+    if type(shardRun) ~= 'string' or #shardRun ~= 32 or not string.match(shardRun, '^[0-9a-f]+$') then
+        return {'STORAGE_MISMATCH'}
+    end
 end
 local member = ARGV[1] .. ':' .. ARGV[2]
 local receipt = redis.call('ZSCORE', receipts, member)
@@ -354,6 +357,10 @@ elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNI
 else
     return {'STATE_MISMATCH'}
 end
+-- 原生领取会删除原消息。只有已经核对原投递、接收和完整过期历史的重试可在此缺席时建立新执行权；运行中只观察同一已确认权威。
+if not messagePresent and not (p.Starting == true and (expiredRetry or p.SeenState == 'RUNNING' and retried)) then
+    return {'STORAGE_MISMATCH'}
+end
 
 local remaining = math.max(wait, visible) - now
 for _, key in ipairs({root, shard, receipts, ready, KEYS[6], KEYS[8], KEYS[9], KEYS[10]}) do
@@ -435,7 +442,7 @@ if p.Starting == true then
         return {code, attemptText, tokenText, nowText, string.format('%.0f', leaseUntil), string.format('%.0f', startedAt)}
     end
     if code == 'STARTED' then
-        -- 当前真实消息已存在，先建立自己的固定组再发布fence；后部错误保留未知，不自动补齐或重放。
+        -- 首次领取先建立自己的固定组再发布fence。已执行过的分片须沿用原组。
         if missing then
             redis.call('XGROUP', 'CREATE', KEYS[6], 'redis-job-fanout', '0-0')
         end
@@ -457,8 +464,10 @@ if p.Starting == true then
         redis.call('ZADD', KEYS[10], leaseUntil, member)
         redis.call('ZREM', ready, member)
     end
-    -- 原消息仍是后续投递和租约裁决的见证；只确认自己的PEL，不XDEL或影响其它组。
-    redis.call('XACK', KEYS[6], 'redis-job-fanout', p.Shard.inboxMessageId)
+    if messagePresent then
+        -- 只有正文已核实的原消息才确认自有PEL，避免借原生历史触及缺少正文的共享消息责任。
+        redis.call('XACK', KEYS[6], 'redis-job-fanout', p.Shard.inboxMessageId)
+    end
     return {code, attemptText, tokenText, nowText, string.format('%.0f', leaseUntil), string.format('%.0f', startedAt)}
 end
 if p.SeenState == 'RECEIVED' then

@@ -112,13 +112,16 @@ local duration, maxWait = integer(ARGV[27], false), integer(ARGV[28], false)
 local maxSummary, maxPayload = integer(ARGV[29], false), integer(ARGV[31], false)
 local retention, retryDelay = integer(ARGV[9], false), integer(ARGV[8], false)
 local maxAttempts, attempt = integer(ARGV[7], false), integer(ARGV[23], false)
+local requestEpoch, requestCount = integer(ARGV[13], true), integer(ARGV[22], false)
 local completionLimit = integer(ARGV[33], false)
+-- 改派代次可以前进而不消耗换节点配额，累计分配数只能由本代次和原首投解释。
 if not total or total > 1024 or not seq or seq >= total or #KEYS ~= 8 + total
         or not batch or batch > 1024 or not startDelay or not duration or not maxWait
         or not maxSummary or maxSummary > 16777216 or #ARGV[6] > maxSummary
         or not maxPayload or maxPayload > 16777216 or not retention or not retryDelay
         or not maxAttempts or maxAttempts > 2147483647 or not attempt or attempt > 2147483647
-        or not completionLimit or ARGV[10] ~= 'FANOUT' or ARGV[13] ~= '0' or ARGV[22] ~= '1'
+        or not completionLimit or ARGV[10] ~= 'FANOUT'
+        or not requestEpoch or not requestCount or requestCount > 2147483647 or requestCount - 1 > requestEpoch
         or KEYS[1] ~= KEYS[9 + seq] then
     return {'LIMIT'}
 end
@@ -414,12 +417,15 @@ for position = 0, total - 1 do
     local receiptScore, readyScore, leaseScore = redis.call('ZSCORE', receipts, member), redis.call('ZSCORE', ready, member), redis.call('ZSCORE', leases, member)
     local publishedRow = position < cursor
     local currentReceiptDeadline = publishedRow and integer(field(key, 'receiptDeadlineAt', 16), false) or nil
+    local reassignedClass
     if epoch > 0 then
-        -- 改派兄弟仍是同一物理分片。首次投递账不会移动到新代次，交接态不得参与终态计数。
-        local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING') and startDelay or nil
+        -- 改派兄弟仍是同一物理分片；先证实本代次的结果或当前责任，再与根计数逐类对账。
+        reassignedClass = reassignedTerminalCounters[state]
+        local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or reassignedClass) and startDelay or nil
         local leaseDuration = state == 'RUNNING' and duration or nil
         if not publishedRow or (state ~= 'AWAITING_RECEIPT' and not receiveDelay) or policy ~= 'REASSIGN_ON_FAILURE'
-                or not reassignedHandoff(key, epoch, fence, now, deliveredTimes[position], timeout, receiptScore, readyScore, leaseScore, receiveDelay, leaseDuration) then
+                or not reassignedHandoff(key, epoch, fence, now, deliveredTimes[position], timeout, receiptScore,
+                    readyScore, leaseScore, receiveDelay, leaseDuration, reassignedClass and state) then
             return {failure or 'STORAGE_MISMATCH'}
         end
     elseif field(key, 'assignmentCount', 1) ~= '1' then
@@ -485,11 +491,15 @@ for position = 0, total - 1 do
             return {failure or 'STORAGE_MISMATCH'}
         end
         actualCounters[5] = actualCounters[5] + 1
-    elseif state == 'AWAITING_RECEIPT' or epoch > 0 then
-        if epoch == 0 and (rowAttempt ~= 0 or fence or readyScore or leaseScore
+    elseif epoch > 0 then
+        if reassignedClass then
+            actualCounters[reassignedClass] = actualCounters[reassignedClass] + 1
+        end
+    elseif state == 'AWAITING_RECEIPT' then
+        if rowAttempt ~= 0 or fence or readyScore or leaseScore
                 or redis.call('HLEN', key) ~= 26 + (publishedRow and 2 or 0)
                 or (publishedRow and tonumber(receiptScore) ~= currentReceiptDeadline)
-                or (not publishedRow and receiptScore)) then
+                or (not publishedRow and receiptScore) then
             return {'STORAGE_MISMATCH'}
         end
     else

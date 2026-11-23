@@ -378,12 +378,17 @@ for seq = 0, total - 1 do
     end
     local executed = false
     if reassigned then
-        -- 首投账仍指向旧代次。当前代次只用于确认该物理分片仍在交接，始终沿原游标投递其它分片。
-        local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING') and startDelay or nil
+        -- 首投账仍指向旧代次，本片分类须与根计数一致后才能沿原游标投递其它分片。
+        local class = reassignedTerminalCounters[state]
+        local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or class) and startDelay or nil
         local leaseDuration = state == 'RUNNING' and lease or nil
         if (state ~= 'AWAITING_RECEIPT' and not receiveDelay) or not reassignedHandoff(key, epoch, fences[seq], now, tonumber(published[3]),
-                tonumber(p.ReceiptTimeout), score, readyScore, leaseScore, receiveDelay, leaseDuration) then
+                tonumber(p.ReceiptTimeout), score, readyScore, leaseScore, receiveDelay, leaseDuration, class and state) then
             return {failure or 'STORAGE_MISMATCH'}
+        end
+        if class then
+            local name = counterNames[class]
+            terminalCounters[name] = terminalCounters[name] + 1
         end
     elseif field(key, 'assignmentCount', 1) ~= '1' then
         return {failure or 'CONFLICT'}

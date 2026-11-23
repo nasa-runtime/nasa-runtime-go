@@ -13,7 +13,9 @@ local function reassignmentInteger(text)
     return value
 end
 
--- reassignedHandoff 业务作用：核对改派代次的未终结状态，使同批兄弟继续推进而且保持当前执行权独立。
+local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, CANCELLED = 5}
+
+-- reassignedHandoff 业务作用：核对改派代次的持久状态，使同批兄弟独立推进并按物理结果计数。
 -- 参数说明：
 -- - key：本桶已经核对原物理身份和负载预算的分片 HASH。
 -- - epoch：由分片当前字段读出的正代次。
@@ -26,8 +28,10 @@ end
 -- - leaseScore：本片当前租约索引分数或缺席。
 -- - receiveDelay：已接收的代次须提供原接收至 Ready 的确定间隔；无此参数时仅接受待接收形态。
 -- - leaseDuration：观察正在执行的代次时需提供原租约窗口；其它状态传 nil。
+-- - terminalState：观察执行终态时提供当前状态，用于核对实际结果和三种活动索引的退出。
 -- 返回：当前改派控制字段与其索引完整时为 true，仅读取有限控制字段，不确认消息或刷新租约。
-local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptScore, readyScore, leaseScore, receiveDelay, leaseDuration)
+local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptScore, readyScore, leaseScore,
+        receiveDelay, leaseDuration, terminalState)
     local assignments = reassignmentInteger(field(key, 'assignmentCount', 16))
     local attempt = reassignmentInteger(field(key, 'attempt', 16))
     local node = field(key, 'targetNodeIdentity', 257)
@@ -41,7 +45,7 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
         return false
     end
     local receiver = node .. ':' .. startup
-    if not leaseDuration then
+    if not leaseDuration and not terminalState then
         -- 当前代次未领取时，旧根 fence 仅作历史观察，旧 owner 和租约必须退出。
         if leaseScore or field(key, 'owner', 0) ~= '' or field(key, 'attemptToken', 0) ~= '' or field(key, 'leaseUntil', 0) ~= '' then
             return false
@@ -51,7 +55,7 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     local deadline = reassignmentInteger(deadlineText)
     local receivedAt, visible
     if receiveDelay == nil then
-        if leaseDuration or readyScore or field(key, 'receivedByExecutorId', 0) ~= '' or field(key, 'receivedAt', 0) ~= ''
+        if leaseDuration or terminalState or readyScore or field(key, 'receivedByExecutorId', 0) ~= '' or field(key, 'receivedAt', 0) ~= ''
                 or field(key, 'startVisibleAt', 0) ~= '' then
             return false
         end
@@ -66,17 +70,25 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     else
         receivedAt = reassignmentInteger(field(key, 'receivedAt', 16))
         visible = reassignmentInteger(field(key, 'startVisibleAt', 16))
-        -- 本代次的可见点必须源于当前目标接收，领取后仅由 lease 索引承载在途责任。
+        -- 本代次的可见点必须源于当前目标接收；运行或结束后不能再留有 Ready 唤醒。
         if receiptScore or not streamId(id) or not deadline or deadline - receiptTimeout < initialAt
                 or not receivedAt or receivedAt < deadline - receiptTimeout or receivedAt > now
                 or receivedAt > maximum - receiveDelay or not visible or visible ~= receivedAt + receiveDelay
-                or (leaseDuration and readyScore) or (not leaseDuration and tonumber(readyScore) ~= visible)
+                or ((leaseDuration or terminalState) and readyScore)
+                or (not leaseDuration and not terminalState and tonumber(readyScore) ~= visible)
                 or field(key, 'receivedByExecutorId', #receiver) ~= receiver then
             return false
         end
     end
     local history = field(key, 'startedAt', 16)
     local startedAt = reassignmentInteger(history)
+    local reason = field(key, 'errorType', 19)
+    local summary = redis.call('HEXISTS', key, 'resultSummary') == 1
+    if summary and redis.call('HSTRLEN', key, 'resultSummary') > 16777216 then
+        return false
+    end
+    local result = field(key, 'resultCode', terminalState and 14 or 5)
+    local terminalFields = 0
     if leaseDuration then
         local token = reassignmentInteger(field(key, 'attemptToken', 16))
         local untilAt = reassignmentInteger(field(key, 'leaseUntil', 16))
@@ -86,19 +98,38 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
                 or untilAt - now > leaseDuration or tonumber(leaseScore) ~= untilAt or field(key, 'owner', #receiver) ~= receiver then
             return false
         end
+    elseif terminalState then
+        local token = reassignmentInteger(field(key, 'attemptToken', 16))
+        local finishedAt = reassignmentInteger(field(key, 'finishedAt', 16))
+        local cancellation = field(key, 'cancelRequestedAt', 16)
+        local cancelledAt = reassignmentInteger(cancellation)
+        local expired = terminalState == 'DEAD' and result == 'LEASE_EXPIRED' and reason == 'LEASE_EXPIRED'
+        local recoveredCancel = terminalState == 'CANCELLED' and reason == 'ROOT_CANCELLING'
+        -- 只按真实退出执行权的记录计数；保留当前 fence 可区分本代次终态与旧执行或半发布。
+        if attempt == 0 or not token or token <= 0 or fence ~= token or not startedAt or startedAt < visible
+                or not finishedAt or finishedAt < startedAt or finishedAt > now
+                or leaseScore or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
+                or (cancellation and (not cancelledAt or cancelledAt < startedAt or cancelledAt > finishedAt))
+                or (not summary and not expired and not recoveredCancel)
+                or (reason and not expired and not recoveredCancel)
+                or (terminalState == 'SUCCEEDED' and result ~= 'SUCCESS')
+                or (terminalState == 'FAILED' and result ~= 'FAIL_PERMANENT' and result ~= 'TIMEOUT')
+                or (terminalState == 'DEAD' and result ~= 'RETRY' and not expired)
+                or (terminalState == 'CANCELLED' and result ~= 'CANCELLED') then
+            return false
+        end
+        terminalFields = 2 + (summary and 1 or 0) + (cancellation and 1 or 0)
     elseif (attempt == 0 and (history ~= nil or fence))
             or (attempt > 0 and (not fence or not startedAt or startedAt < initialAt or startedAt > (receivedAt or now))) then
         return false
     end
-    local reason = field(key, 'errorType', 19)
-    if reason and (leaseDuration or (reason ~= 'LEASE_EXPIRED' and reason ~= 'NO_CAPABLE_EXECUTOR')) then
-        return false
-    end
-    local result = field(key, 'resultCode', 5)
-    local summary = redis.call('HEXISTS', key, 'resultSummary') == 1
-    if (summary and (attempt == 0 or result ~= 'RETRY' or redis.call('HSTRLEN', key, 'resultSummary') > 16777216))
-            or (not summary and result ~= nil) then
-        return false
+    if not terminalState then
+        if reason and (leaseDuration or (reason ~= 'LEASE_EXPIRED' and reason ~= 'NO_CAPABLE_EXECUTOR')) then
+            return false
+        end
+        if (summary and (attempt == 0 or result ~= 'RETRY')) or (not summary and result ~= nil) then
+            return false
+        end
     end
     local routeTotal = field(key, 'capacityRouteTotal', 16)
     local escaped = field(key, 'capacityTargetLostEscapeUsed', 1)
@@ -110,7 +141,8 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     if (plan ~= nil) ~= (batch ~= nil) or (plan and (#plan ~= 64 or #batch ~= 64 or string.find(plan .. batch, '[^0-9a-f]'))) then
         return false
     end
-    local fields = 32 + (plan and 2 or 0) + (history and 1 or 0) + (reason and 1 or 0) + (summary and 2 or 0)
+    local fields = 32 + (plan and 2 or 0) + (history and 1 or 0) + (reason and 1 or 0)
+        + terminalFields + (not terminalState and summary and 2 or 0)
         + (routeTotal and 1 or 0) + (escaped and 1 or 0)
     return not failure and redis.call('HLEN', key) == fields
 end

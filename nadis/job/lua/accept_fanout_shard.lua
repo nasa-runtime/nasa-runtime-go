@@ -62,6 +62,24 @@ local function component(value, limit, padded)
     return value
 end
 
+-- streamId 业务作用：以完整 uint64 文本校验首投账及当前消息坐标，保留精确序号。
+-- 参数说明：
+-- - id：首投或当前代次的持久消息 ID。
+-- 返回：规范的非零消息 ID 时为 true；非法材料不能参与当前接收。
+local function streamId(id)
+    if type(id) ~= 'string' or id == '0-0' or #id > 41 then
+        return false
+    end
+    local left, right = string.match(id, '^([0-9]+)%-([0-9]+)$')
+    for _, part in ipairs({left or '', right or ''}) do
+        if part == '' or #part > 20 or (#part > 1 and string.sub(part, 1, 1) == '0')
+                or (#part == 20 and part > '18446744073709551615') then
+            return false
+        end
+    end
+    return true
+end
+
 local root, shard, receipts, ready = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 for _, pair in ipairs({{root, 'hash'}, {shard, 'hash'}, {KEYS[6], 'stream'}, {KEYS[8], 'zset'}, {KEYS[9], 'stream'}}) do
     if redis.call('TYPE', pair[1]).ok ~= pair[2] then
@@ -233,21 +251,24 @@ local deliveredAt, receiptDeadline = integer(ledger[2], false), integer(ledger[3
 local finish = integer(ledger[4], false)
 local timeout = integer(p.Root.fanoutReceiptTimeoutMs, false)
 local begin = batchIndex * batch
+local reassigned = ARGV[5] ~= '0'
+local initialMessage = ledger[5][seq - begin + 1]
 if not deliveredAt or not receiptDeadline or not finish or not timeout or deliveredAt < committed or deliveredAt > now
         or deliveredAt > maximum - timeout or receiptDeadline ~= deliveredAt + timeout
         or finish ~= math.min(begin + batch, total) or #ledger[5] ~= finish - begin or finish > cursor
-        or ledger[5][seq - begin + 1] ~= p.Shard.inboxMessageId then
+        or not streamId(initialMessage) or (not reassigned and initialMessage ~= p.Shard.inboxMessageId) then
     return {'INTENT_MISMATCH'}
 end
 local receiptCount = integer(p.Shard.receiptRetryCount, true)
 local currentReceiptDeadline = integer(p.Shard.receiptDeadlineAt, false)
 local maximumReceipts = integer(p.Root.fanoutReceiptMaxRetries, true)
--- 初投批次固定原消息与初次截止，真实重发只推进当前截止；缺失、倒退或单独增加计数不能取得接收或执行权。
+-- 首投账固定原物理位置，新代次使用其实际持久收件时刻；首次分配仍沿同一消息的重发历史校验截止。
 if not receiptCount or receiptCount > 2147483647 or not currentReceiptDeadline
         or not maximumReceipts or maximumReceipts > 2147483647
         or (p.Root.failurePolicy ~= 'STRICT_SNAPSHOT' and receiptCount > maximumReceipts)
-        or (receiptCount == 0 and currentReceiptDeadline ~= receiptDeadline)
-        or (receiptCount > 0 and currentReceiptDeadline <= receiptDeadline) then
+        or (reassigned and (receiptCount ~= 0 or currentReceiptDeadline - timeout < deliveredAt or currentReceiptDeadline - timeout > now))
+        or (not reassigned and receiptCount == 0 and currentReceiptDeadline ~= receiptDeadline)
+        or (not reassigned and receiptCount > 0 and currentReceiptDeadline <= receiptDeadline) then
     return {'STORAGE_MISMATCH'}
 end
 local messages = redis.call('XRANGE', KEYS[6], p.Shard.inboxMessageId, p.Shard.inboxMessageId, 'COUNT', 1)
@@ -273,6 +294,13 @@ local receipt = redis.call('ZSCORE', receipts, member)
 local readyScore = redis.call('ZSCORE', ready, member)
 local leaseScore = redis.call('ZSCORE', KEYS[10], member)
 if leaseScore and not (p.Starting == true and p.SeenState == 'RUNNING') then
+    return {'STATE_MISMATCH'}
+end
+
+-- REASSIGNED_RECEIPT
+
+if reassigned then
+    -- 当前改派接收入口须提供独立的同代次检查，领取及其它初始路径不得借用它授予执行权。
     return {'STATE_MISMATCH'}
 end
 local at, visible = now, nil

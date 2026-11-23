@@ -42,6 +42,7 @@ type FanoutAcceptRequest struct {
 type fanoutAcceptRequestState struct {
 	notification *fanoutNotificationState
 	description  FanoutAcceptRequestDescription
+	priorAttempt int32
 }
 
 // NewFanoutAcceptRequest 业务作用：将初投或改派后当前代次的通知与待接收观察绑定为有界请求，保留原物理分片历史。
@@ -202,6 +203,7 @@ func (s *runtimeProfileState) freezeFanoutAcceptReference(notification *FanoutNo
 		state: &fanoutAcceptRequestState{
 			notification: n,
 			description:  description,
+			priorAttempt: o.Attempt,
 		},
 	}, nil
 }

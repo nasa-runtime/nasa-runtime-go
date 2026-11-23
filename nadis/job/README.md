@@ -1901,7 +1901,7 @@ Source覆盖marker、完整选择、解释及终态日志真实退出，取消�
 
 ## Fanout持久接收
 
-`catalog.Accept(ctx, request)`在本地FanoutHandlerCatalog精确原声明和函数路由上确认接收。ctx须存活且剩余期限最多30秒；request须由本表原声明形成，同私有Keyspace和完整RuntimeConfig。公开描述、JSON、重新构造的不同声明及历史verification不能取得写入权。当前接受初投assignmentEpoch=0、assignmentCount=1、receiptRetryCount和readyWakeupCount均为零，以及尚未开始执行的完整RECEIVED；重分配、容量协调、RUNNING和终态不在此入口范围。
+`catalog.Accept(ctx, request)`在本地FanoutHandlerCatalog精确原声明和函数路由上确认接收。ctx须存活且剩余期限最多30秒；request须由本表原声明形成，同私有Keyspace和完整RuntimeConfig。公开描述、JSON、重新构造的不同声明及历史verification不能取得写入权。初始代次沿首次消息及其回执重发历史复验接收。改派代次使用当前目标和首次持久收件窗口，接收后保留旧尝试和fence，建立当前Ready。已有相同代次的完整接收可只读采用。该入口在当前代次持权前工作。
 
 同次Source责任内先只读核对现有布局和runtime marker，再重新读取桶原投递证明、执行当前普通根WAITING_CHILDREN完整只读门禁、检查完整当前target候选及同Node唯一Startup和不低于原快照的HeartbeatRevision。原根定义、删除取消、token/fence、串行责任、等待索引及固定截止均须保持。登记容量、runtime和implementation仍是观察，不代替本地业务permit。注册表与普通根、桶之间使用有界当前观察，不构成跨slot事务或可无限复用的权威。
 

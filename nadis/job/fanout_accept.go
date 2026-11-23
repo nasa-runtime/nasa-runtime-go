@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +25,12 @@ var (
 
 //go:embed lua/accept_fanout_shard.lua
 var acceptFanoutShardScript string
+
+//go:embed lua/accept_reassigned_fanout_shard.lua
+var acceptReassignedFanoutFragment string
+
+var acceptReassignedFanoutShardScript = strings.Replace(acceptFanoutShardScript, "-- REASSIGNED_RECEIPT",
+	verifyPendingFanoutReassignmentScript+"\n"+acceptReassignedFanoutFragment, 1)
 
 type fanoutAcceptControl struct {
 	mu        sync.Mutex
@@ -84,8 +91,10 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 		return nil, ErrFanoutAcceptRequestBinding
 	}
 	r := request.state
-	// 同一初始分配可保留真实回执重发历史；重分配和容量唤醒仍由独立责任处理，最终桶须复验当前计数与截止。
-	if r.description.Notification.AssignmentEpoch != 0 || r.description.AssignmentCount != 1 || r.description.ReceiptRetryCount < 0 || r.description.ReadyWakeupCount != 0 {
+	reassigned := r.description.Notification.AssignmentEpoch > 0
+	// 首次分配可保留真实回执重发历史；新代次沿当前持久收件窗口独立复验。
+	if r.description.ReceiptRetryCount < 0 || r.description.ReadyWakeupCount != 0 ||
+		(!reassigned && r.description.AssignmentCount != 1) || (reassigned && r.description.ReceiptRetryCount != 0) {
 		return nil, ErrFanoutAcceptRequestBinding
 	}
 	s := c.state.profile
@@ -226,7 +235,11 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 	}
 	sent = true
 	recordFanoutNotificationSend(notificationCall, "accept")
-	raw, writeErr := s.layout.source.client.Eval(rpc, acceptFanoutShardScript, keys, args...).Result()
+	script := acceptFanoutShardScript
+	if reassigned {
+		script = acceptReassignedFanoutShardScript
+	}
+	raw, writeErr := s.layout.source.client.Eval(rpc, script, keys, args...).Result()
 	if writeErr != nil {
 		err = ErrFanoutAcceptUnknown
 	} else {

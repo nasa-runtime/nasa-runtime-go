@@ -46,7 +46,7 @@ type fanoutAcceptMaterial struct {
 	capacityAt  string
 }
 
-// readFanoutAcceptMaterial 业务作用：在同次Source责任内绑定当前完整分片、原根快照成员和请求参数见证，不信任单独被改写的assignment。
+// readFanoutAcceptMaterial 业务作用：在同次Source责任内绑定当前分片、原批次快照与请求参数见证，保留原快照和当前代次各自的责任。
 // 参数说明：
 // - ctx：已持Source且确认两marker的原总预算。
 // - request：本地catalog已经固定的精确原声明请求。
@@ -119,11 +119,13 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 	if err != nil || snapshot.state.description.SnapshotID != d.SnapshotID || len(snapshot.state.description.Members) != int(d.ShardTotal) {
 		return nil, ErrFanoutAcceptMaterial
 	}
-	member := snapshot.state.description.Members[n.Seq]
-	// 分片字段可以被独立改写，原完整快照仍须将此稳定序号绑定到同一启动实例和原分配修订。
-	if member.NodeIdentity != n.Receiver.Identity.NodeIdentity || member.ExecutorID != n.Receiver.Identity.ExecutorID ||
-		member.StartupID != n.Receiver.Identity.StartupID || member.HeartbeatRevision != d.TargetHeartbeatRevision {
-		return nil, ErrFanoutAcceptMaterial
+	if n.AssignmentEpoch == 0 {
+		// 首次分配由原快照绑定，正代次通过同一物理身份上的当前目标与收件索引独立复验。
+		member := snapshot.state.description.Members[n.Seq]
+		if member.NodeIdentity != n.Receiver.Identity.NodeIdentity || member.ExecutorID != n.Receiver.Identity.ExecutorID ||
+			member.StartupID != n.Receiver.Identity.StartupID || member.HeartbeatRevision != d.TargetHeartbeatRevision {
+			return nil, ErrFanoutAcceptMaterial
+		}
 	}
 	material := &fanoutAcceptMaterial{
 		record:     record,
@@ -158,7 +160,7 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 		}
 		value, parseErr := runRecordInteger(at)
 		visible := record.description.StartVisibleAt
-		initial := record.description.Attempt == 0
+		initial := record.description.Attempt == 0 || (!starting && n.AssignmentEpoch > 0)
 		capacity := material.capacityAt != ""
 		running := starting && record.description.State == StateRunning
 		plainReady := starting && record.description.State == StateReceived && record.description.ReadyWakeupCount > 0
@@ -170,6 +172,10 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 			return nil, ErrFanoutAcceptMaterial
 		}
 		material.receivedBy, material.receivedAt = strings.Clone(by), value
+	} else if n.AssignmentEpoch > 0 {
+		if fields[2] != "" || fields[3] != "" {
+			return nil, ErrFanoutAcceptMaterial
+		}
 	} else if fields[2] != nil && fields[2] != false || fields[3] != nil && fields[3] != false {
 		return nil, ErrFanoutAcceptMaterial
 	}
@@ -288,13 +294,17 @@ func (s *runtimeProfileState) matchFanoutCurrentRecord(request *fanoutAcceptRequ
 // 参数说明：
 // - request：本次原私有请求及有界参数摘要。
 // - record：当前同私有Keyspace解析的完整投影。
-// 返回：原身份、合同、分配和参数见证保持时true；只允许未执行的AWAITING_RECEIPT或完整RECEIVED投影，不授予接收权。
+// 返回：原身份、合同和参数见证保持且当前代次尚未持权时true，正代次须保留冻结的旧尝试数。
 func (s *runtimeProfileState) matchFanoutAcceptRecord(request *fanoutAcceptRequestState, record *FanoutShardRecord) bool {
 	if record == nil || record.description == nil || record.keyspace != s.layout.keyspace {
 		return false
 	}
 	o, d := record.description, request.description
 	n := d.Notification
+	var attempt int32
+	if n.AssignmentEpoch > 0 {
+		attempt = request.priorAttempt
+	}
 	if o.Qualifier != n.Receiver.Qualifier || o.Namespace != n.Receiver.Namespace || o.Bucket != n.Bucket ||
 		o.ProtocolVersion != s.layout.description.ProtocolVersion || o.FanoutID != n.FanoutID || o.Seq != n.Seq || int64(o.ShardIndex) != n.Seq ||
 		o.RootRunID != d.RootRunID || o.SnapshotID != d.SnapshotID || o.ShardTotal != d.ShardTotal ||
@@ -302,7 +312,7 @@ func (s *runtimeProfileState) matchFanoutAcceptRecord(request *fanoutAcceptReque
 		o.ExecutionKey != n.ExecutionKey || o.TargetNodeIdentity != n.Receiver.Identity.NodeIdentity || o.TargetStartupID != n.Receiver.Identity.StartupID ||
 		o.TargetHeartbeatRevision != d.TargetHeartbeatRevision || o.AssignmentEpoch != n.AssignmentEpoch || o.AssignmentCount != d.AssignmentCount ||
 		o.ReceiptRetryCount != d.ReceiptRetryCount || o.ReadyWakeupCount != d.ReadyWakeupCount || o.OriginExecutorID != d.OriginExecutorID ||
-		o.InboxMessageID != n.MessageID || o.ReceiptDeadlineAt != d.ReceiptDeadlineAt || o.Attempt != 0 || o.AttemptToken != "" || o.Owner != "" || o.LeaseUntil != 0 {
+		o.InboxMessageID != n.MessageID || o.ReceiptDeadlineAt != d.ReceiptDeadlineAt || o.Attempt != attempt || o.AttemptToken != "" || o.Owner != "" || o.LeaseUntil != 0 {
 		return false
 	}
 	if o.State != StateAwaitingReceipt && o.State != StateReceived || o.State == StateAwaitingReceipt && o.StartVisibleAt != 0 {

@@ -134,6 +134,9 @@ func (s *runtimeProfileState) fanoutCurrentPacket(request *fanoutAcceptRequestSt
 		"receiptDeadlineAt":       strconv.FormatInt(d.ReceiptDeadlineAt, 10),
 		"attempt":                 "0",
 	}
+	if n.AssignmentEpoch > 0 {
+		shardFields["attempt"] = strconv.FormatInt(int64(request.priorAttempt), 10)
+	}
 	state, _ := material.record.description.State.WireName()
 	packet := fanoutAcceptPacket{
 		Root:             rootFields,

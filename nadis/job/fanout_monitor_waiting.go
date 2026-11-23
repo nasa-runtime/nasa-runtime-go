@@ -201,7 +201,14 @@ func (s *runtimeProfileState) progressDueNativeFanoutWaiting(ctx context.Context
 		return result, err
 	}
 	if run.State == StateWaitingChildren {
-		result.cancellationCode, err = s.protectExpiredNativeFanoutWait(ctx, k, run, proof, due, budget, pending)
+		result.cancellationCode, _, err = s.protectNativeFanoutCancellation(ctx, k, nativeFanoutCancellationScope{
+			run:      run,
+			total:    proof.shardTotal,
+			due:      due,
+			observed: proof.ordinaryAt,
+			budget:   budget,
+			reason:   "WAIT_TIMEOUT",
+		}, pending)
 		return result, err
 	}
 	if err := s.sealMissingNativeFanout(ctx, k, run, proof, budget, pending); err != nil {

@@ -116,12 +116,11 @@ end
 local nowText = string.format('%.0f', now)
 -- 根此前已关闭执行，先持久未决标记，再核销本批真实分片与从未建立的逻辑位置。
 redis.call('HSET', root, 'nativeCancellationPendingCursor', ARGV[8])
-local actionReason = reason == '' and 'CANCEL_REQUESTED' or reason
 for position = cursor + 1, cursor + count do
     local shard = actions[position]
     if shard then
         redis.call('HSET', shard, 'state', 'CANCELLED', 'finishedAt', nowText,
-            'resultCode', 'CANCELLED', 'errorType', actionReason, 'owner', '', 'leaseUntil', '')
+            'resultCode', 'CANCELLED', 'errorType', reason, 'owner', '', 'leaseUntil', '')
     end
 end
 local nextCursor = cursor + count

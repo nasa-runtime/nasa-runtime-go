@@ -7,7 +7,7 @@ import (
 
 // observeRunCancel 业务作用：记录取消受理、持久保护拒绝及未知责任，日志不把受理信号夸大为业务已停止。
 // 参数说明：
-// - result：完整已知回执，Unknown为nil。
+// - result：已确认的普通回执；原生桶未决时仍可能有普通受理回执。
 // - err：组件固定错误，不格式化任意底层正文。
 // 返回：锁外有限事件；原调用持续保留来源额度至日志退出，不记录任务、Run、token或摘要。
 func (s *runtimeProfileState) observeRunCancel(result *RunCancelResult, err error) {
@@ -28,11 +28,13 @@ func (s *runtimeProfileState) observeRunCancel(result *RunCancelResult, err erro
 	}
 	if err != nil {
 		index, reason, level := 0, "unknown", slog.LevelError
-		if result != nil && result.description != nil {
-			index = int(result.description.Code)
-			reason, _ = result.description.Code.WireName()
-		} else if err != ErrRunCancelUnknown {
-			index, reason, level = 8, "confirmation", slog.LevelWarn
+		if err != ErrRunCancelUnknown {
+			if result != nil && result.description != nil && result.description.Code != RunCancelOK {
+				index = int(result.description.Code)
+				reason, _ = result.description.Code.WireName()
+			} else {
+				index, reason, level = 8, "confirmation", slog.LevelWarn
+			}
 		}
 		if d := s.runCancel[index].Failure(); d.Emit {
 			jobLogger.Log(context.Background(), level, "RedisJob run cancellation unavailable",

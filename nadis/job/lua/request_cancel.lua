@@ -168,6 +168,7 @@ if occupied and (#occupied ~= 32 or string.find(occupied, '[^0-9a-f]')) then
     return {'IDENTITY_MISMATCH'}
 end
 local cooperative = state == 'RUNNING' or fanoutState
+local nativeTotal
 if fanoutState then
     local total = number(KEYS[1], 'shardTotal', nil)
     local originalAttempt = number(KEYS[1], 'rootAttempt', nil)
@@ -256,6 +257,7 @@ if fanoutState then
                 or (concurrency == 'PARALLEL') == (occupied == ARGV[1]))) then
             return {failure or 'STORAGE_MISMATCH'}
         end
+        nativeTotal = tostring(total)
     end
 end
 if cooperative then
@@ -269,6 +271,10 @@ if cooperative then
     -- 首次信号决定截止前取消的归因；重复受理不改时刻，不释放owner、历史租约、槽位或等待坐标。
     if cancelled == 0 then
         redis.call('HSET', KEYS[1], 'cancelRequestedAt', checkedNow)
+    end
+    if nativeTotal then
+        -- 普通信号先持久，再把同次原范围与 Redis 时刻交给桶保护。
+        return {'NATIVE_SIGNAL', string.format('%.0f', checkedNow), nativeTotal}
     end
     return {'OK'}
 end

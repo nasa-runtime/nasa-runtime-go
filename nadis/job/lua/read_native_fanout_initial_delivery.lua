@@ -38,7 +38,7 @@ end
 -- streamTime 业务作用：解析原消息 ID，保证持久查找和历史时序没有精度丢失。
 -- 参数说明：
 -- - id：原生 inbox 消息或 Stream 的高水位 ID。
--- 返回：精确毫秒，非规范或超界时为空。
+-- 返回：精确毫秒和规范序号文本，非规范或超界时为空。
 local function streamTime(id)
     if type(id) ~= 'string' or #id > 41 then
         return nil
@@ -49,19 +49,16 @@ local function streamTime(id)
             or (#sequence == 20 and sequence > '18446744073709551615') then
         return nil
     end
-    return millis
+    return millis, sequence
 end
 
--- retiredInitialMessage 业务作用：确认空的原 inbox 确实生成并卸载了当前分片的唯一首投 ID。
+-- initialInboxHistory 业务作用：读取原收件流的生成和删除历史，区分旧首投与同节点当前代次。
 -- 参数说明：
 -- - inbox：原冻结目标的收件 Stream。
--- 返回：一次生成且已卸载的消息 ID。仍有消息或生成历史不相符时为空。
-local function retiredInitialMessage(inbox)
-    if redis.call('XLEN', inbox) ~= 0 then
-        return nil
-    end
+-- 返回：最后生成 ID、已删除的最高 ID 和加入计数，旧存储缺字段时保留为空。
+local function initialInboxHistory(inbox)
     local info = redis.call('XINFO', 'STREAM', inbox)
-    -- 部分兼容后端在 Lua 中只从 FULL 返回数组字段。空 Stream 只需读取能够核对原生成 ID 的元数据。
+    -- 部分兼容后端在 Lua 中只从 FULL 返回数组字段。当前最多核对一个有效消息及生成、删除元数据。
     if #info == 0 then
         info = redis.call('XINFO', 'STREAM', inbox, 'FULL', 'COUNT', 1)
     end
@@ -75,8 +72,43 @@ local function retiredInitialMessage(inbox)
             added = info[i + 1]
         end
     end
+    return generated, deleted, added
+end
+
+-- retiredInitialMessage 业务作用：确认空的原 inbox 确实生成并卸载了当前分片的唯一首投 ID。
+-- 参数说明：
+-- - inbox：原冻结目标的收件 Stream。
+-- 返回：一次生成且已卸载的消息 ID。仍有消息或生成历史不相符时为空。
+local function retiredInitialMessage(inbox)
+    if redis.call('XLEN', inbox) ~= 0 then
+        return nil
+    end
+    local generated, deleted, added = initialInboxHistory(inbox)
     if generated and (not deleted or deleted == generated) and (not added or tonumber(added) == 1) then
         return generated
+    end
+    return nil
+end
+
+-- replacedInitialMessage 业务作用：以同一 inbox 的原删除事实和当前唯一消息，确认一次已持久的新代次投递。
+-- 参数说明：
+-- - inbox：同一稳定节点对应的原收件 Stream。
+-- - current：新代次在其分片记录登记的实际消息 ID。
+-- 返回：先于当前消息且实际已删除的原始首投 ID，历史超出范围或当前定位不符时为空。
+local function replacedInitialMessage(inbox, current)
+    if redis.call('XLEN', inbox) ~= 1 then
+        return nil
+    end
+    local generated, deleted, added = initialInboxHistory(inbox)
+    if generated ~= current or tonumber(added) ~= 2 then
+        return nil
+    end
+    local previousAt, previousIndex = streamTime(deleted)
+    local currentAt, currentIndex = streamTime(current)
+    -- 新旧两条必须来自同一 Stream 的真实递进，对应已经退出的首投和当前仍待收件的代次。
+    if previousAt and currentAt and (previousAt < currentAt or (previousAt == currentAt and
+            (#previousIndex < #currentIndex or (#previousIndex == #currentIndex and previousIndex < currentIndex)))) then
+        return deleted
     end
     return nil
 end
@@ -273,8 +305,7 @@ local function retiredInitialAssignment(shard, coordinate, member, attempt, mess
         return false
     end
     -- 撤原目标后既不能保留收件和执行权，也不能由旧容量记录推断当前分片可以重新开放。
-    for _, name in ipairs({'owner', 'attemptToken', 'leaseUntil', 'inboxMessageId', 'receivedByExecutorId', 'receivedAt',
-            'receiptDeadlineAt', 'startVisibleAt'}) do
+    for _, name in ipairs({'owner', 'attemptToken', 'leaseUntil', 'receivedByExecutorId', 'receivedAt', 'startVisibleAt'}) do
         if field(shard, name, 0) ~= '' then
             return false
         end
@@ -367,26 +398,36 @@ for seq = 0, total - 1 do
         local withdrawn = unavailable == 'NO_CAPABLE_EXECUTOR'
         local expired = unavailable == 'LEASE_EXPIRED'
         local retired = withdrawn or restarted
+        local replacement = restarted and message and message ~= ''
+        local hasPublication = not retired or replacement
         local observedMessage = message
-        if retired then
+        if replacement then
+            observedMessage = replacedInitialMessage(inbox, message)
+        elseif retired then
             -- 原生撤目标及同节点新代次都会清除旧消息定位，原 inbox 的唯一生成与删除事实仍能证明原首投已经发生。
             observedMessage = retiredInitialMessage(inbox)
         end
         local messageAt = streamTime(observedMessage)
+        local publishedAt = hasPublication and streamTime(message)
         if (shardState ~= 'AWAITING_RECEIPT' and shardState ~= 'RECEIVED' and shardState ~= 'RUNNING'
                 and shardState ~= 'AWAITING_CAPABILITY' and shardState ~= 'SUCCEEDED' and shardState ~= 'FAILED'
                 and shardState ~= 'SKIPPED' and shardState ~= 'DEAD' and shardState ~= 'CANCELLED')
                 or count ~= 1 or not messageAt or messageAt < committed or messageAt > now
-                or (not retired and (not deadline or deadline <= committed or deadline < messageAt))
-                or (shardState == 'AWAITING_RECEIPT' and not restarted and tonumber(receiptScore) ~= deadline)
-                or ((shardState ~= 'AWAITING_RECEIPT' or restarted) and receiptScore) or oversized then
+                or (hasPublication and (not publishedAt or publishedAt > now or not deadline or deadline <= committed or deadline < publishedAt))
+                or (not hasPublication and (message ~= '' or deadlineText ~= ''))
+                or (shardState == 'AWAITING_RECEIPT' and hasPublication and tonumber(receiptScore) ~= deadline)
+                or ((shardState ~= 'AWAITING_RECEIPT' or not hasPublication) and receiptScore) or oversized then
             return {'RECORD'}
         end
         if retired and not retiredInitialAssignment(shard, coordinate, member, attempt, messageAt) then
             return {'RECORD'}
         end
-        if restarted and (field(shard, 'receiptRetryCount', 1) ~= '0' or field(shard, 'readyWakeupCount', 1) ~= '0') then
-            return {'RECORD'}
+        if restarted then
+            local retries = integer(field(shard, 'receiptRetryCount', 16))
+            if not retries or retries > integer(ARGV[21]) or (not replacement and retries ~= 0)
+                    or field(shard, 'readyWakeupCount', 1) ~= '0' or oversized then
+                return {'RECORD'}
+            end
         end
         local receiver = target .. ':' .. startup
         local started = not retired and attempt > 0 and claimedPrefix(shard, coordinate, receiver, attempt, messageAt)
@@ -411,19 +452,21 @@ for seq = 0, total - 1 do
                 terminalCounts[name] = (terminalCounts[name] or 0) + 1
             end
         end
-        if not retired then
+        if hasPublication then
             local messages = redis.call('XRANGE', inbox, message, message, 'COUNT', 1)
             if #messages == 1 and messages[1][1] == message then
                 local envelope = messages[1][2]
+                local currentEpoch = string.format('%.0f', epoch)
                 if #envelope ~= 10 or envelope[1] ~= 'fanoutId' or envelope[2] ~= ARGV[1]
-                        or envelope[3] ~= 'seq' or envelope[4] ~= coordinate or envelope[5] ~= 'assignmentEpoch' or envelope[6] ~= '0'
+                        or envelope[3] ~= 'seq' or envelope[4] ~= coordinate
+                        or envelope[5] ~= 'assignmentEpoch' or envelope[6] ~= currentEpoch
                         or envelope[7] ~= 'shardRunId' or envelope[8] ~= runID or envelope[9] ~= 'schedulerQualifier' or envelope[10] ~= ARGV[6] then
                     return {'RECORD'}
                 end
             else
                 -- 卸载的旧正文由实际领取和当前状态共同作证，不能借历史重新开放该分片的执行权。
                 local executed = started and (shardState == 'RUNNING' or shardState == 'RECEIVED' or terminal or expired)
-                if not executed or #messages ~= 0 or retiredInitialMessage(inbox) ~= message then
+                if replacement or not executed or #messages ~= 0 or retiredInitialMessage(inbox) ~= message then
                     return {'RECORD'}
                 end
             end

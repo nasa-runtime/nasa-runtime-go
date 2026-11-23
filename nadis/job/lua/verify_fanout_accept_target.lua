@@ -1,5 +1,5 @@
--- 业务作用：沿完整候选的唯一当前节点选择，复验明确接收者的完整登记、合同与有限有效期，不发布接收或执行权。
--- KEYS为live、members、metadata、contract、executor、binding；ARGV前六项沿原快照，其后为node、executor、startup、app、原HB、完整codecs、canonicalDigest。
+-- 业务作用：沿完整候选的唯一当前节点选择，复验指定目标的登记、合同与有限有效期，不发布接收或执行权。
+-- KEYS为live、members、metadata、contract、executor、binding；ARGV前六项沿原快照，其后为node、executor、startup、app、原HB及合同或改派模式。
 -- 依赖同脚本前置的规范registryNow、冻结TIME和currentMembers函数；只返回固定拒绝或十四项有界当前观察。
 local failure
 
@@ -58,7 +58,7 @@ if not state or (state ~= 'ACTIVE' and state ~= 'DRAINING' and state ~= 'FANOUT_
         or (ready ~= 'true' and ready ~= 'false') then
     return {failure or 'STORAGE_MISMATCH'}
 end
--- 原RUNNING可在DRAINING期间排干；普通接收仍要求ACTIVE且就绪，任何读取都不能重新发布ACTIVE。
+-- 原RUNNING可在DRAINING期间排干；新接收和改派要求ACTIVE且就绪，任何读取都不能重新发布ACTIVE。
 local existingLease = #ARGV == 15 and ARGV[14] == 'EXISTING_LEASE' and ARGV[15] == ARGV[8]
 if not (state == 'ACTIVE' and ready == 'true') and not (existingLease and state == 'DRAINING') then
     return {'NOT_ACTIVE'}
@@ -110,10 +110,14 @@ end
 if selected[member + 6] ~= revisionText or selected[member + 4] ~= runtime then
     return {'STORAGE_MISMATCH'}
 end
-if field(KEYS[5], 'capability:' .. ARGV[1], 1) ~= '1'
-        or field(KEYS[3], ARGV[8] .. '|wireCodecs', 32) ~= ARGV[12]
-        or field(KEYS[4], 'wireCodecs', 32) ~= ARGV[12]
-        or field(KEYS[4], 'canonicalDigest', 64) ~= ARGV[13] then
+local reassignment = #ARGV == 14 and ARGV[14] == 'REASSIGN_TARGET'
+local memberCodecs = field(KEYS[3], ARGV[8] .. '|wireCodecs', 32)
+local contractCodecs = field(KEYS[4], 'wireCodecs', 32)
+local contractDigest = field(KEYS[4], 'canonicalDigest', 64)
+-- 改派只绑定原根选定的编码；全量候选已验证实际编码相容，目标声明仍须与持久共享合同一致。
+if field(KEYS[5], 'capability:' .. ARGV[1], 1) ~= '1' or memberCodecs ~= contractCodecs
+        or (reassignment and (type(contractDigest) ~= 'string' or #contractDigest ~= 64 or string.find(contractDigest, '[^0-9a-f]')))
+        or (not reassignment and (contractCodecs ~= ARGV[12] or contractDigest ~= ARGV[13])) then
     return {failure or 'CONTRACT_MISMATCH'}
 end
 local live = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[8]))

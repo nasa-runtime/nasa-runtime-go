@@ -23,7 +23,8 @@ var verifyFanoutAcceptTargetTail string
 
 // 同一原子registry观察只使用一份规范TIME，候选选择与明确目标不能依赖两份不同的时钟解释。
 const fanoutAcceptTargetPrefix = `
-if #KEYS ~= 6 or (#ARGV ~= 13 and #ARGV ~= 15)
+if #KEYS ~= 6 or (#ARGV ~= 13 and #ARGV ~= 14 and #ARGV ~= 15)
+        or (#ARGV == 14 and (ARGV[14] ~= 'REASSIGN_TARGET' or ARGV[12] ~= '' or ARGV[13] ~= ''))
         or (#ARGV == 15 and (ARGV[14] ~= 'EXISTING_LEASE' or ARGV[15] ~= ARGV[8])) then
     return {'LIMIT'}
 end
@@ -204,8 +205,37 @@ func (s *runtimeProfileState) verifyFanoutCurrentTarget(ctx context.Context, req
 // - keys：本次从本Keyspace重派生的六registry坐标。
 // 返回：完整不可变目标观察或固定拒绝，无部分成员；观察不是跨槽事务或可复用的执行许可。
 func parseFanoutAcceptTarget(raw any, request *fanoutAcceptRequestState, keys []string) (*FanoutAcceptTargetVerification, error) {
+	if len(keys) != 6 {
+		return nil, ErrFanoutAcceptTargetVerification
+	}
+	d := request.description.Notification.Receiver
+	member := ExecutorMember{
+		NodeIdentity:      d.Identity.NodeIdentity,
+		ExecutorID:        d.Identity.ExecutorID,
+		StartupID:         d.Identity.StartupID,
+		ApplicationName:   d.Identity.ApplicationName,
+		HeartbeatRevision: request.description.TargetHeartbeatRevision,
+	}
+	description, err := parseFanoutTargetEvidence(raw, member)
+	if err != nil {
+		return nil, err
+	}
+	description.RequestIntentDigest = request.description.IntentDigest
+	copy(description.Keys[:], keys)
+	return &FanoutAcceptTargetVerification{
+		request:     request,
+		description: *description,
+	}, nil
+}
+
+// parseFanoutTargetEvidence 业务作用：统一复验当前执行器身份、心跳下限和最早可用截止。
+// 参数说明：
+// - raw：当前 registry 只读复验的完整响应。
+// - expected：本次调用冻结的目标、启动身份和最低心跳修订。
+// 返回：当前有效目标与控制事实，或固定拒绝。接收与改派仍需各自的原桶复验。
+func parseFanoutTargetEvidence(raw any, expected ExecutorMember) (*FanoutAcceptTargetVerificationDescription, error) {
 	fields, ok := raw.([]any)
-	if !ok || len(fields) == 0 || len(fields) > 14 || len(keys) != 6 {
+	if !ok || len(fields) == 0 || len(fields) > 14 {
 		return nil, ErrFanoutAcceptTargetVerification
 	}
 	name, ok := fields[0].(string)
@@ -258,13 +288,12 @@ func parseFanoutAcceptTarget(raw any, request *fanoutAcceptRequestState, keys []
 		}
 		numbers[i] = value
 	}
-	d := request.description.Notification.Receiver
-	if text[6] != d.Identity.NodeIdentity || text[7] != d.Identity.ExecutorID || text[8] != d.Identity.StartupID || text[9] != d.Identity.ApplicationName ||
+	if text[6] != expected.NodeIdentity || text[7] != expected.ExecutorID || text[8] != expected.StartupID || text[9] != expected.ApplicationName ||
 		!canonicalName(text[10]) || !snapshotDigestText(text[11]) || !snapshotDigestText(text[13]) ||
-		numbers[2] <= numbers[1] || numbers[3] > numbers[1] || numbers[4] > 2147483647 || numbers[5] > numbers[4] || numbers[12] < request.description.TargetHeartbeatRevision {
+		numbers[2] <= numbers[1] || numbers[3] > numbers[1] || numbers[4] > 2147483647 || numbers[5] > numbers[4] || numbers[12] < expected.HeartbeatRevision {
 		return nil, ErrFanoutAcceptTargetVerification
 	}
-	description := FanoutAcceptTargetVerificationDescription{
+	return &FanoutAcceptTargetVerificationDescription{
 		Member: ExecutorMember{
 			NodeIdentity:         strings.Clone(text[6]),
 			ExecutorID:           strings.Clone(text[7]),
@@ -280,13 +309,7 @@ func parseFanoutAcceptTarget(raw any, request *fanoutAcceptRequestState, keys []
 		Capacity:                  int32(numbers[4]),
 		Inflight:                  int32(numbers[5]),
 		CapabilityDigest:          strings.Clone(text[13]),
-		RequestIntentDigest:       request.description.IntentDigest,
-		ExpectedHeartbeatRevision: request.description.TargetHeartbeatRevision,
-	}
-	copy(description.Keys[:], keys)
-	return &FanoutAcceptTargetVerification{
-		request:     request,
-		description: description,
+		ExpectedHeartbeatRevision: expected.HeartbeatRevision,
 	}, nil
 }
 

@@ -137,7 +137,9 @@ local routeTotal, escaped
 if epoch > 0 then
     routeTotal = field(shard, 'capacityRouteTotal', 16)
     escaped = field(shard, 'capacityTargetLostEscapeUsed', 1)
-    if (routeTotal and not integer(routeTotal, false)) or (escaped and escaped ~= '1') then
+    local routes = integer(routeTotal, false)
+    -- 续租只承认当前代次之前实际发生过的路由，累计量不能证明存在额外的分配或执行权。
+    if (routeTotal and (not routes or routes > epoch)) or (escaped and escaped ~= '1') then
         return {failure or 'STORAGE_MISMATCH'}
     end
 end

@@ -98,10 +98,8 @@ do
     end
     local attemptText, tokenText = string.format('%.0f', attempt + 1), string.format('%.0f', previousFence + 1)
     local leaseText = string.format('%.0f', leaseUntil)
-    if capacityText then
-        -- 新执行权成立后结束本片的容量等待，旧唤醒次数不能延续为当前压力。
-        redis.call('HDEL', shard, 'capacityDeferredAt')
-    end
+    -- 执行权成立后结束本轮容量等待和路由封锁，累计迁移量继续保留为原物理片历史。
+    redis.call('HDEL', shard, 'capacityDeferredAt', 'capacityRouteCount', 'capacityRouteBlockedAt')
     -- 先推进原物理 fence，再发布新 owner 与租约；旧超时归因随新执行权成立而解除。
     redis.call('HSET', root, 'fence:' .. ARGV[2], tokenText)
     redis.call('HDEL', shard, 'errorType')

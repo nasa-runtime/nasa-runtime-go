@@ -179,8 +179,19 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
         end
     end
     local routeTotal = field(key, 'capacityRouteTotal', 16)
+    local routeCount = field(key, 'capacityRouteCount', 16)
+    local routeBlocked = field(key, 'capacityRouteBlockedAt', 16)
+    local totalRoutes = reassignmentInteger(routeTotal)
+    local currentRoutes = reassignmentInteger(routeCount)
+    local blockedAt = reassignmentInteger(routeBlocked)
     local escaped = field(key, 'capacityTargetLostEscapeUsed', 1)
-    if (routeTotal and ((reassignmentInteger(routeTotal) or 0) < 1)) or (escaped and escaped ~= '1') then
+    -- 路由累计不得超出实际代次。短期计数和封锁时刻只随尚未执行的分配保留，不能充当当前租约或终态证据。
+    if (routeTotal and (not totalRoutes or totalRoutes < 1 or totalRoutes > epoch))
+            or (routeCount and (leaseDuration or terminalState or not currentRoutes or currentRoutes < 1
+                or not totalRoutes or currentRoutes > totalRoutes))
+            or (routeBlocked and (not currentRoutes or not blockedAt
+                or blockedAt < math.max(initialAt, startedAt or initialAt) or blockedAt > now))
+            or (escaped and escaped ~= '1') then
         return false
     end
     local plan = field(key, 'shardPlanDigest', 64)
@@ -191,5 +202,6 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     local fields = 32 + (plan and 2 or 0) + (history and 1 or 0) + (reason and 1 or 0)
         + terminalFields + (not terminalState and summary and 2 or 0)
         + (capacityAt and 1 or 0) + (routeTotal and 1 or 0) + (escaped and 1 or 0)
+        + (routeCount and 1 or 0) + (routeBlocked and 1 or 0)
     return not failure and redis.call('HLEN', key) == fields
 end

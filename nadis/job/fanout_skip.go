@@ -20,12 +20,19 @@ var (
 //go:embed lua/skip_fanout_shard.lua
 var skipFanoutShardScript string
 
-var skipFanoutReceiptScript = strings.Replace(
-	strings.Replace(retryFanoutReceiptScript, "-- RETIRE_FANOUT_INBOX", retireFanoutInboxScript, 1),
-	"-- SKIP_FANOUT_SHARD", skipFanoutShardScript, 1,
-)
+var skipFanoutReceiptScript = assembleFanoutSkipScript(retryFanoutReceiptScript)
+var skipFanoutReadyScript = assembleFanoutSkipScript(promoteFanoutReadyScript)
 
-// FanoutSkipResult 记录物理分片计入后的桶状态及同次时刻。其余分片尚未完成时 ExpireAt 为空。
+// assembleFanoutSkipScript 业务作用：让原收件和 Ready 的不同耗尽门禁共用安全撤旧及物理终态聚合。
+// 参数说明：
+// - template：已核对当前阶段的一种固定脚本。
+// 返回：可在同槽撤旧并计入结果的脚本，日常重发和唤醒仍沿各自的入口。
+func assembleFanoutSkipScript(template string) string {
+	script := strings.Replace(template, "-- RETIRE_FANOUT_INBOX", retireFanoutInboxScript, 1)
+	return strings.Replace(script, "-- SKIP_FANOUT_SHARD", skipFanoutShardScript, 1)
+}
+
+// FanoutSkipResult 记录物理分片计入后的桶状态及同次时刻。其余分片尚未完成时 ExpireAt 为零。
 type FanoutSkipResult struct {
 	RootState     FanoutRootState
 	TerminalCount int32
@@ -53,6 +60,36 @@ func (p *RuntimeProfile) SkipFanoutReceipt(ctx context.Context, request *FanoutR
 	return s.skipFanoutShard(ctx, skipFanoutReceiptScript, keys, args, request.state.description.ShardTotal, request.state.description.ReceiptDeadlineAt)
 }
 
+// SkipFanoutReady 业务作用：按 BEST_EFFORT 裁决监视器确认的普通启动超时，结束尚未取得新执行权的原分片。
+// 参数说明：
+// - ctx：覆盖来源复验、同槽裁决及回复解释的总预算，剩余最多30秒。
+// - request：对应普通唤醒耗尽的同来源 Ready 观察，须保留原尝试、消息、计数和可见时刻。
+// 返回：分片一次性计入后的根进展；存在容量证据、已取得新执行权或观察过期时拒绝。无法确认的提交保持未决。
+func (p *RuntimeProfile) SkipFanoutReady(ctx context.Context, request *FanoutReadyPromotionRequest) (FanoutSkipResult, error) {
+	if p == nil || p.state == nil {
+		return FanoutSkipResult{}, ErrRuntimeProfile
+	}
+	if request == nil || request.state == nil || request.state.reopenCapacity {
+		return FanoutSkipResult{}, ErrFanoutSkipInput
+	}
+	s := p.state
+	d := request.state.description
+	if d.FailurePolicy != FanoutBestEffort || d.AssignmentEpoch != 0 || d.ReadyWakeupCount < d.ReadyMaxWakeups {
+		return FanoutSkipResult{}, ErrFanoutSkipInput
+	}
+	keys, args, err := (&fanoutReadyPromoterState{profile: s}).packet(request.state)
+	if err != nil {
+		return FanoutSkipResult{}, ErrFanoutSkipInput
+	}
+	cfg := s.description.Config
+	args = append(args, "SKIP", strconv.FormatInt(cfg.FanoutRetentionMillis, 10), strconv.FormatInt(cfg.CompletionMaxLen, 10))
+	keys, args, err = s.fanoutSkipPacket(keys, args, d.FanoutID, d.ShardTotal)
+	if err != nil {
+		return FanoutSkipResult{}, err
+	}
+	return s.skipFanoutShard(ctx, skipFanoutReadyScript, keys, args, d.ShardTotal, d.StartVisibleAt)
+}
+
 // fanoutReceiptSkipPacket 业务作用：绑定同一桶的耗尽回执、原收件和逐物理片的聚合事实。
 // 参数说明：
 // - request：同私有来源与配置冻结的当前回执观察。
@@ -76,20 +113,31 @@ func (s *runtimeProfileState) fanoutReceiptSkipPacket(request *fanoutReceiptRetr
 	if err != nil {
 		return nil, nil, ErrFanoutSkipInput
 	}
-	keys = append(keys, inbox)
-	for seq := int64(0); seq < int64(d.ShardTotal); seq++ {
-		key, err := k.FanoutShard(d.FanoutID, seq)
-		if err != nil {
-			return nil, nil, ErrFanoutSkipInput
-		}
-		keys = append(keys, key)
-	}
 	args = append(args, runID, "SKIP",
 		strconv.FormatInt(request.targetHeartbeatRevision, 10),
 		strconv.FormatInt(cfg.FanoutRetentionMillis, 10),
 		strconv.FormatInt(cfg.CompletionMaxLen, 10),
 	)
-	keys, args, err = boundedReassignmentPacket(keys, args, maxFanoutFinishPacketControlBytes)
+	return s.fanoutSkipPacket(append(keys, inbox), args, d.FanoutID, d.ShardTotal)
+}
+
+// fanoutSkipPacket 业务作用：为跳过决策追加同一桶的完整原序物理片，使聚合按实际状态逐类核对。
+// 参数说明：
+// - keys：当前耗尽阶段的十个原控制键。
+// - args：已冻结当前阶段的写入参数。
+// - fanoutID：经过原阶段验证的根身份。
+// - total：原根冻结的物理片数。
+// 返回：完整有界的同槽控制命令；坐标派生或字节数不成立时拒绝。
+func (s *runtimeProfileState) fanoutSkipPacket(keys []string, args []any, fanoutID string, total int32) ([]string, []any, error) {
+	k := &Keyspace{state: s.layout.keyspace}
+	for seq := int64(0); seq < int64(total); seq++ {
+		key, err := k.FanoutShard(fanoutID, seq)
+		if err != nil {
+			return nil, nil, ErrFanoutSkipInput
+		}
+		keys = append(keys, key)
+	}
+	keys, args, err := boundedReassignmentPacket(keys, args, maxFanoutFinishPacketControlBytes)
 	if err != nil {
 		return nil, nil, ErrFanoutSkipInput
 	}

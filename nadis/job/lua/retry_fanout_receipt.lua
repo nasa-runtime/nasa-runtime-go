@@ -416,7 +416,7 @@ if receiptSkip then
     if count ~= maxRetries or heartbeat ~= integer(ARGV[34], false) then
         return {'STALE_OBSERVATION'}
     end
-    return skipFanoutShard(integer(ARGV[35], false), integer(ARGV[36], false))
+    return skipFanoutShard(integer(ARGV[35], false), integer(ARGV[36], false), 'RECEIPT_TIMEOUT', true)
 end
 if receiptFailure then
     -- 普通失联只消费当前已经耗尽的原消息；心跳观察改变或重发仍可继续时保留原责任。

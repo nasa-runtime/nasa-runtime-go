@@ -502,6 +502,32 @@ for seq = 0, total - 1 do
             end
             terminalCounters.skippedCount = terminalCounters.skippedCount + 1
             executed = true
+        elseif state == 'SKIPPED' and field(key, 'resultSummary', 15) == 'START_TIMEOUT' then
+            local finished = number(key, 'finishedAt')
+            local received, visible = number(key, 'receivedAt'), number(key, 'startVisibleAt')
+            local attempt = number(key, 'attempt')
+            local receiver = values[11] .. ':' .. values[12]
+            local expiry = field(key, 'errorType', 13)
+            local fields = 36
+            local historyValid = not fences[seq] and not expiry and received <= maximum - startDelay
+                and (wakeups == 0 and visible == received + startDelay or wakeups > 0 and visible > received + startDelay)
+            if attempt > 0 then
+                local started, token = number(key, 'startedAt'), number(key, 'attemptToken')
+                fields = 38 + (expiry and 1 or 0)
+                historyValid = token > 0 and fences[seq] == token and started >= received and started < visible
+                    and (not expiry or expiry == 'LEASE_EXPIRED')
+            end
+            -- 已跳过的旧 Ready 仍依赖同一消息和真实接收历史，不能借后批采用掩盖保留的执行权。
+            if p.Root.failurePolicy ~= 'BEST_EFFORT' or received < tonumber(published[3]) or received <= 0
+                    or visible < received or finished < visible or finished > now or not historyValid or attempt > 2147483647
+                    or field(key, 'receivedByExecutorId', #receiver) ~= receiver
+                    or field(key, 'resultCode', 7) ~= 'SKIPPED'
+                    or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
+                    or score or readyScore or leaseScore or redis.call('HLEN', key) ~= fields then
+                return {failure or 'STORAGE_MISMATCH'}
+            end
+            terminalCounters.skippedCount = terminalCounters.skippedCount + 1
+            executed = true
         elseif state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'CANCELLED' then
             local receivedAt, visibleAt = number(key, 'receivedAt'), number(key, 'startVisibleAt')
             local startedAt, finishedAt = number(key, 'startedAt'), number(key, 'finishedAt')

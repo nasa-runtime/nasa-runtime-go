@@ -2,8 +2,10 @@
 -- 参数说明：
 -- - retention：Fanout 终态的保留毫秒数。
 -- - completionMaxLen：完成流的近似长度界限。
+-- - reason：已由对应耗尽阶段确认的超时原因。
+-- - hasMessage：已验证需要撤销的原消息仍存在。
 -- 返回：仅在当前分片计入后交付根进展。物理事实、计数或保留期限冲突时在首写前拒绝。
-local function skipFanoutShard(retention, completionMaxLen)
+local function skipFanoutShard(retention, completionMaxLen, reason, hasMessage)
     if not retention or not completionMaxLen or KEYS[11 + seq] ~= shard then
         return {'LIMIT'}
     end
@@ -67,9 +69,11 @@ local function skipFanoutShard(retention, completionMaxLen)
             end
         end
     end
-    local refusal = retireFanoutInbox(inbox, ARGV[26])
-    if refusal then
-        return {refusal}
+    if hasMessage then
+        local refusal = retireFanoutInbox(inbox, ARGV[26])
+        if refusal then
+            return {refusal}
+        end
     end
     -- 先收回旧收件和索引再发布终态，随后只计入一次；最后一片才登记根保留期限及完成事件。
     redis.call('ZREM', receipts, member)
@@ -77,14 +81,14 @@ local function skipFanoutShard(retention, completionMaxLen)
     redis.call('ZREM', leases, member)
     local nowText = string.format('%.0f', now)
     redis.call('HSET', shard, 'state', 'SKIPPED', 'finishedAt', nowText, 'resultCode', 'SKIPPED',
-        'resultSummary', 'RECEIPT_TIMEOUT', 'owner', '', 'leaseUntil', '')
+        'resultSummary', reason, 'owner', '', 'leaseUntil', '')
     redis.call('HINCRBY', root, 'skippedCount', 1)
     local rootResult, expireText = 'WAITING_CHILDREN', string.format('%.0f', expireAt)
     if final then
         rootResult = counts[2] + counts[3] > 0 and 'FAILED' or 'PARTIAL_FAILED'
         redis.call('HSET', root, 'state', rootResult, 'finishedAt', nowText, 'expireAt', expireText)
         redis.call('ZADD', gc, expireAt, ARGV[1])
-        redis.call('XADD', completion, 'MAXLEN', '~', ARGV[36], '*', 'event', 'FANOUT_COMPLETED',
+        redis.call('XADD', completion, 'MAXLEN', '~', string.format('%.0f', completionMaxLen), '*', 'event', 'FANOUT_COMPLETED',
             'fanoutId', ARGV[1], 'rootRunId', ARGV[12], 'state', rootResult)
     end
     return {'OK', rootResult, tostring(terminal + 1), nowText, expireText}

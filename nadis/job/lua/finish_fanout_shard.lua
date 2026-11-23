@@ -395,6 +395,7 @@ for position = 0, total - 1 do
     local receiptCount = integer(field(key, 'receiptRetryCount', 16), true)
     local awaitingCapability = state == 'AWAITING_CAPABILITY' and field(key, 'errorType', 19) == 'NO_CAPABLE_EXECUTOR'
     local cancelledBeforeExecution = state == 'CANCELLED' and redis.call('HEXISTS', key, 'cancelBatchIntentDigest') == 1
+    local startupSkipped = state == 'SKIPPED' and field(key, 'resultSummary', 15) == 'START_TIMEOUT'
     local executionHistory = rowAttempt and rowAttempt > 0 and (state == 'RECEIVED' or state == 'RUNNING' or state == 'AWAITING_CAPABILITY'
         or state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'CANCELLED')
     -- 原生领取会清容量标记但保留唤醒计数，取消也可保留容量字段；历史只提供数据，后续仍须完整证明执行或取消责任。
@@ -408,7 +409,7 @@ for position = 0, total - 1 do
             or not wakeups or wakeups > 2147483647
             or (capacityText and (not capacityAt or capacityAt > now or (state ~= 'RECEIVED' and not cancelledBeforeExecution)))
             or (not capacityText and wakeups ~= 0 and state ~= 'RECEIVED' and not executionHistory
-                and not cancelledBeforeExecution and not awaitingCapability)
+                and not cancelledBeforeExecution and not awaitingCapability and not startupSkipped)
             or field(key, 'originExecutorId', #origin) ~= origin
             or not integer(field(key, 'targetHeartbeatRevision', 16), false)
             or field(key, 'shardPlanDigest', 64) ~= planDigest
@@ -506,6 +507,31 @@ for position = 0, total - 1 do
                 or field(key, 'resultCode', 7) ~= 'SKIPPED'
                 or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
                 or redis.call('HLEN', key) ~= 33 then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+        actualCounters[4] = actualCounters[4] + 1
+    elseif startupSkipped then
+        local finished = integer(field(key, 'finishedAt', 16), false)
+        local received = integer(field(key, 'receivedAt', 16), false)
+        local visible = integer(field(key, 'startVisibleAt', 16), false)
+        local started = integer(field(key, 'startedAt', 16), false)
+        local token = integer(field(key, 'attemptToken', 16), false)
+        local expiry = field(key, 'errorType', 13)
+        local fields = 36
+        -- 有旧尝试时，完整 fence 和已退权的接收时序仍须匹配。首次启动超时不能凭空带执行历史。
+        local historyValid = not fence and not started and not token and not expiry
+            and received and visible and received <= maximum - startDelay
+            and (wakeups == 0 and visible == received + startDelay or wakeups > 0 and visible > received + startDelay)
+        if rowAttempt > 0 then
+            fields = 38 + (expiry and 1 or 0)
+            historyValid = token and fence == token and received and started and visible
+                and started >= received and started < visible and (not expiry or expiry == 'LEASE_EXPIRED')
+        end
+        if policy ~= 'BEST_EFFORT' or not publishedRow or not received or received < deliveredTimes[position]
+                or not visible or not finished or finished < visible or finished > now or not historyValid
+                or field(key, 'receivedByExecutorId', #receiver) ~= receiver
+                or field(key, 'resultCode', 7) ~= 'SKIPPED' or field(key, 'owner', 0) ~= '' or field(key, 'leaseUntil', 0) ~= ''
+                or receiptScore or readyScore or leaseScore or redis.call('HLEN', key) ~= fields then
             return {failure or 'STORAGE_MISMATCH'}
         end
         actualCounters[4] = actualCounters[4] + 1

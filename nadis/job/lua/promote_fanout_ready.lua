@@ -2,12 +2,14 @@
 -- KEYS[1..3]：原shard、ready、notify；后续为root、receipts、leases、watch、completion、gc和inbox。
 -- ARGV[1..8]：原唤醒参数；后续为当前根和分片合同、原消息定位、观察计数、时刻与保留门禁。
 -- ARGV[40] 可选 REOPEN、FAILURE、CAPACITY 或 CAPACITY_TARGET_LOST，改派追加候选、配额与登记窗口。
+-- SKIP 按 BEST_EFFORT 结束普通启动超时，附带同桶物理分片及完成流配置。
 -- 返回：原正常唤醒、等待或耗尽结果，或已知拒绝。陈旧索引清理属于持久写，不能重放未知结果。
 local reopenCapacity = #ARGV == 40 and ARGV[40] == 'REOPEN'
 local targetLost = #ARGV == 49 and ARGV[40] == 'CAPACITY_TARGET_LOST'
 local readyFailure = #ARGV == 49 and ARGV[40] == 'FAILURE'
 local reassignReady = readyFailure or targetLost or (#ARGV == 49 and ARGV[40] == 'CAPACITY')
-if #KEYS ~= 10 or (#ARGV ~= 39 and not reopenCapacity and not reassignReady) then
+local readySkip = #ARGV == 42 and ARGV[40] == 'SKIP'
+if not readySkip and (#KEYS ~= 10 or (#ARGV ~= 39 and not reopenCapacity and not reassignReady)) then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991
@@ -124,6 +126,7 @@ local reassigned = requestedEpoch and requestedEpoch > 0
 if not total or total > 1024 or not seq or seq >= total or not requestedEpoch or not assignments
         or assignments > 2147483647 or assignments - 1 > requestedEpoch
         or (reassigned and ARGV[7] ~= 'REASSIGN_ON_FAILURE')
+        or (readySkip and (reassigned or ARGV[7] ~= 'BEST_EFFORT' or #KEYS ~= 10 + total))
         or not maxWakeups or maxWakeups > 2147483647 or not baseDelay or not maxDelay or baseDelay > maxDelay
         or not maxWait or not batch or batch > 1024 or not maxPayload or maxPayload > 16777216
         or not rootAttempt or rootAttempt > 2147483647 or not oldCount or oldCount > 2147483647 or not oldDeadline
@@ -173,8 +176,8 @@ if currentTarget ~= ARGV[23] or currentStartup ~= ARGV[24] or currentEpochText ~
     return {failure or 'STALE_ASSIGNMENT'}
 end
 local state = field(shard, 'state', 32)
--- 能力等待会清除本代次的收件定位，旧容量裁决须在比较消息前识别该已推进状态。
-if reassignReady and state ~= 'RECEIVED' then
+-- 能力等待、已领取及跳过都退出原 Ready 责任，旧耗尽裁决须在比较消息前识别后继状态。
+if (reassignReady or readySkip) and state ~= 'RECEIVED' then
     return {failure or 'STALE_OBSERVATION'}
 end
 local shardPairs = {{'fanoutId', 1}, {'seq', 2}, {'rootRunId', 12}, {'snapshotId', 16},
@@ -520,7 +523,7 @@ if not retained(math.max(wait, visible)) then
     return {'RETENTION_LIMIT'}
 end
 if visible > now then
-    if reassignReady then
+    if reassignReady or readySkip then
         return {'STALE_OBSERVATION'}
     end
     return {'NOT_DUE', string.format('%.0f', visible)}
@@ -531,6 +534,15 @@ if attempt ~= oldAttempt or (token or '') ~= ARGV[33] or count ~= oldCount or vi
     return {'STALE_OBSERVATION'}
 end
 local strict = policy == 'STRICT_SNAPSHOT'
+-- RETIRE_FANOUT_INBOX
+-- SKIP_FANOUT_SHARD
+if readySkip then
+    -- 普通启动超时只允许在当前 Ready 已耗尽且无容量证据时结束物理分片。
+    if count < maxWakeups or capacity then
+        return {'STALE_OBSERVATION'}
+    end
+    return skipFanoutShard(integer(ARGV[41], false), integer(ARGV[42], false), 'START_TIMEOUT', #messages == 1)
+end
 if reassignReady then
     -- 普通启动失败与容量处置各自要求对应的实际状态。仍有容量证据时不能消耗普通故障额度。
     if policy ~= 'REASSIGN_ON_FAILURE' or count < maxWakeups
@@ -599,7 +611,6 @@ if reassignReady then
             recent = 0
         end
     end
-    -- RETIRE_FANOUT_INBOX
     -- 旧代次和全部截止先撤销，随后公开等待投递的新分配。
     if #messages == 1 then
         local refusal = retireFanoutInbox(inbox, ARGV[26])

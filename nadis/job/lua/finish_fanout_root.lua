@@ -4,7 +4,8 @@
 
 local maximum = 9007199254740991
 local root, queue, completion, definition = KEYS[1], KEYS[5], KEYS[6], KEYS[7]
-local nativeCreation = (#ARGV == 23 or #ARGV == 24 and ARGV[24] == 'OBSERVE') and ARGV[21] == 'NATIVE_CREATION'
+local nativeAbsence = #ARGV == 26 and ARGV[21] == 'NATIVE_ABSENT'
+local nativeCreation = nativeAbsence or ((#ARGV == 23 or #ARGV == 24 and ARGV[24] == 'OBSERVE') and ARGV[21] == 'NATIVE_CREATION')
 local observeOnly = #ARGV == 21 and ARGV[21] == 'OBSERVE' or nativeCreation and #ARGV == 24
 if #KEYS ~= 10 or (#ARGV ~= 20 and not observeOnly and not nativeCreation) then
     return {'LIMIT'}
@@ -97,7 +98,9 @@ if field(root, 'attempt', 16) ~= ARGV[3] or field(definition, 'jobName', #ARGV[8
 end
 if nativeCreation then
     if bucketState ~= 'FAILED' or errorType ~= 'FANOUT_CREATE_TIMEOUT' or #ARGV[22] ~= 32
-            or not string.match(ARGV[22], '^[0-9a-f]+$') or not string.match(ARGV[23], '^[0-9]+%-[0-9]+$')
+            or not string.match(ARGV[22], '^[0-9a-f]+$')
+            or (nativeAbsence and (#ARGV[23] ~= 64 or not string.match(ARGV[23], '^[0-9a-f]+$')))
+            or (not nativeAbsence and not string.match(ARGV[23], '^[0-9]+%-[0-9]+$'))
             or field(root, 'snapshotId', 32) ~= ARGV[22] then
         return {'INTENT_MISMATCH'}
     end
@@ -195,6 +198,11 @@ if nativeCreation then
     if overLimit or not owner or not string.match(owner, '^[^:]+:[^:]+:[^:]+$') or not token or token <= 0
             or not fence or fence < token or redis.call('ZSCORE', KEYS[4], ARGV[1]) or redis.call('ZSCORE', queue, ARGV[1]) then
         return {overLimit and 'LIMIT' or 'STORAGE_MISMATCH'}
+    end
+    -- 缺桶时库内只有同一原尝试的保护，原时间或普通执行权变化后不能用它结束其它责任。
+    if nativeAbsence and (ordinaryDeadline ~= integer(ARGV[24]) or now < ordinaryDeadline
+            or token ~= integer(ARGV[25]) or owner ~= ARGV[26]) then
+        return {'STALE'}
     end
 end
 if owned then

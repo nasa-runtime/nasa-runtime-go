@@ -8,6 +8,19 @@ end
 if current ~= 'hash' then
     return {'STORAGE_MISMATCH'}
 end
+-- 缺席保护只占住旧创建的原键。无物理分桶可供投递、取消或读取；损坏的保护仍作为记录拒绝。
+if redis.call('HEXISTS', KEYS[1], 'nativeAbsentCreationTimeoutAt') == 1 then
+    local ending = string.sub(KEYS[1], -32)
+    local fields = 15 + redis.call('HEXISTS', KEYS[1], 'reconciledAt')
+    if redis.call('HLEN', KEYS[1]) ~= fields or redis.call('PTTL', KEYS[1]) ~= -1
+            or redis.call('HSTRLEN', KEYS[1], 'fanoutId') ~= 32 or redis.call('HGET', KEYS[1], 'fanoutId') ~= ending
+            or redis.call('HSTRLEN', KEYS[1], 'state') ~= 6 or redis.call('HGET', KEYS[1], 'state') ~= 'FAILED'
+            or redis.call('HSTRLEN', KEYS[1], 'expireAt') ~= 16 or redis.call('HGET', KEYS[1], 'expireAt') ~= '9007199254740991'
+            or redis.call('HEXISTS', KEYS[1], 'snapshotId') == 1 then
+        return {'STORAGE_MISMATCH'}
+    end
+    return {}
+end
 local fields = {
     'fanoutId', 'state', 'rootRunId', 'rootAttempt', 'rootJobName', 'rootScheduleShard',
     'workerName', 'contractRevision', 'schemaId', 'wireCodec', 'shardTotal',

@@ -73,6 +73,14 @@ if rootKind == 'none' then
     redis.call('ZREM', watch, ARGV[1])
     return {'NOT_FOUND', nowText}
 end
+if ARGV[6] == '' and redis.call('HEXISTS', root, 'nativeAbsentCreationTimeoutAt') == 1
+        and redis.call('HSTRLEN', root, 'fanoutId') == 32 and redis.call('HGET', root, 'fanoutId') == ARGV[1]
+        and redis.call('HSTRLEN', root, 'expireAt') == 16 and redis.call('HGET', root, 'expireAt') == '9007199254740991'
+        and redis.call('HEXISTS', root, 'snapshotId') == 0 and redis.call('PTTL', root) == -1 then
+    -- 共用原生看门可能为缺席保护写入索引；只撤销这个旧待办，持久保护仍封闭原创建尝试。
+    redis.call('ZREM', watch, ARGV[1])
+    return {'NOT_FOUND', nowText}
+end
 if ARGV[6] == '' then
     -- 预读缺席后新出现的根需要重新验证身份，不能沿缺席观察处置。
     return {'STALE'}

@@ -60,7 +60,7 @@ type FanoutRootRecord struct {
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的原调用，来源额度覆盖真实读取、完整解释及终态日志。
 // - fanoutID：原32字符小写hex批次身份，自动按冻结桶数派生原查询键，不搜索其它桶。
-// 返回：独立不可变观察，干净缺席时nil、nil；布局、身份、字段或预算不成立整体拒绝。不创建marker、不读取snapshotPayload、不更改根或授予监视、执行、取消和清理权限。
+// 返回：独立不可变观察，原桶缺席或仅保留原生缺席保护时为空；布局、身份、字段或预算不成立整体拒绝。读取不授予监视、执行、取消和清理权限。
 func (l *Layout) ReadFanoutRoot(ctx context.Context, fanoutID string) (record *FanoutRootRecord, err error) {
 	if l == nil || l.state == nil {
 		return nil, ErrLayout

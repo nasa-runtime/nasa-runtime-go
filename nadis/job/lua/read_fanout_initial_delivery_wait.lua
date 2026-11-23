@@ -1,7 +1,7 @@
--- 业务作用：确认同一普通根的原等待责任仍有效，为中断首投提供只读跨槽材料。
+-- 业务作用：确认同一普通根的创建交接或等待证据，为中断首投提供只读跨槽材料。
 -- KEYS：普通 Run、等待索引、单活记录、任务定义、fence、租约索引。
--- ARGV：原 Run、任务、来源、attempt、Fanout 批次、快照、总数、准备与提交佐证、原等待窗口及恢复证明所需材料。
--- 返回：固定等待截止、原fence和当前 Redis 时刻，首批恢复同时返回原普通定义坐标；证据不成立时明确拒绝。不转换状态、发任务或延长等待。
+-- ARGV：原 Run、任务、来源、attempt、Fanout 批次、快照、总数、准备与提交佐证、原等待窗口、读取用途、原创建者和创建截止。
+-- 返回：固定等待截止、原fence和当前 Redis 时刻，首批恢复或提交交接同时返回原普通定义坐标；证据不成立时明确拒绝。不转换状态、发任务或延长等待。
 local maximum = 9007199254740991
 local oversized = false
 
@@ -35,7 +35,8 @@ local function integer(text)
 end
 
 local purpose = ARGV[15]
-if #KEYS ~= 6 or #ARGV ~= 15 or (purpose ~= 'observe' and purpose ~= 'proof' and purpose ~= 'prepare') then
+if #KEYS ~= 6 or #ARGV ~= 17 or (purpose ~= 'observe' and purpose ~= 'proof'
+        and purpose ~= 'prepare' and purpose ~= 'handoff') then
     return {'RECORD'}
 end
 local run, waiting, running, definition, fences, leases = unpack(KEYS)
@@ -48,20 +49,52 @@ for index, expected in ipairs({'hash', 'zset', 'hash', 'hash', 'hash', 'zset'}) 
         return {'RECORD'}
     end
 end
-if field(run, 'state', 32) ~= 'WAITING_CHILDREN' then
+local runState = field(run, 'state', 32)
+local creating = runState == 'FANOUT_CREATING'
+if runState ~= 'WAITING_CHILDREN' and (not creating or (purpose ~= 'prepare' and purpose ~= 'handoff')) then
     return {oversized and 'RECORD' or 'STALE'}
 end
-local names = {'runId', 'jobName', 'schedulerQualifier', 'attempt', 'fanoutId', 'snapshotId', 'shardTotal',
-    'fanoutIntentDigest', 'fanoutCommitIntentDigest', 'fanoutCommittedAt', 'fanoutCompletionId'}
+local names = {'runId', 'jobName', 'schedulerQualifier', 'attempt', 'fanoutId', 'snapshotId', 'shardTotal', 'fanoutIntentDigest'}
 for index, name in ipairs(names) do
     if field(run, name, #ARGV[index]) ~= ARGV[index] then
         return {oversized and 'RECORD' or 'STALE'}
     end
 end
+if creating and purpose == 'prepare' then
+    -- 首投入口仅交付恢复交接的提示，普通槽尚未保存等待证据时不得发分片。
+    return {'HANDOFF'}
+end
 local committed, duration = integer(ARGV[10]), integer(ARGV[12])
-local drift, bucketAt = integer(ARGV[13]), integer(ARGV[14])
-local deadline = integer(field(run, 'waitDeadlineAt', 16))
+local drift, bucketAt, createAt = integer(ARGV[13]), integer(ARGV[14]), integer(ARGV[17])
+if not committed or committed <= 0 or not duration or duration <= 0 or committed > maximum - duration
+        or not drift or not bucketAt or not createAt or committed >= createAt
+        or field(run, 'createDeadlineAt', #ARGV[17]) ~= ARGV[17] then
+    return {'RECORD'}
+end
+local deadline = committed + duration
 local intent = field(run, 'fanoutWaitingIntentDigest', 64)
+local waitingScore = deadline
+local owner = ''
+if creating then
+    -- 原交接一旦出现部分等待字段，保留未决责任；重复转换不能填补未确认的旧写。
+    for _, name in ipairs({'fanoutWaitingIntentDigest', 'fanoutCommitIntentDigest', 'fanoutCommittedAt',
+            'fanoutCompletionId', 'waitDeadlineAt'}) do
+        if redis.call('HEXISTS', run, name) == 1 then
+            return {'UNSETTLED'}
+        end
+    end
+    intent, waitingScore, owner = '', createAt, ARGV[16]
+else
+    if field(run, 'fanoutCommitIntentDigest', #ARGV[9]) ~= ARGV[9]
+            or field(run, 'fanoutCommittedAt', #ARGV[10]) ~= ARGV[10]
+            or field(run, 'fanoutCompletionId', #ARGV[11]) ~= ARGV[11] then
+        return {oversized and 'RECORD' or 'STALE'}
+    end
+    if not intent or #intent ~= 64 or not string.match(intent, '^[0-9a-f]+$')
+            or integer(field(run, 'waitDeadlineAt', 16)) ~= deadline then
+        return {'RECORD'}
+    end
+end
 local token = integer(field(run, 'attemptToken', 16))
 local priorLease = integer(field(run, 'leaseUntil', 16))
 local fence = integer(field(fences, ARGV[2], 16))
@@ -72,16 +105,13 @@ local deleted = deletedText == '-1' and -1 or (deletedText and integer(deletedTe
 local state = field(definition, 'state', 16)
 local cancelText = field(run, 'cancelRequestedAt', 16)
 local cancel = cancelText and integer(cancelText) or 0
-if oversized or not committed or not duration or committed <= 0 or duration <= 0 or committed > maximum - duration
-        or not drift or not bucketAt or deadline ~= committed + duration
-        or not intent or #intent ~= 64 or not string.match(intent, '^[0-9a-f]+$')
-        or not token or token <= 0 or not priorLease or priorLease <= 0 or not fence or fence < token
+if oversized or not token or token <= 0 or not priorLease or priorLease <= 0 or not fence or fence < token
         or (deletedText and deletedText ~= '-1' and not integer(deletedText))
         or not runRevision or runRevision <= 0 or not jobRevision or jobRevision < runRevision
         or (cancelText and not integer(cancelText))
-        or field(run, 'rootAttempt', 16) ~= ARGV[4] or field(run, 'owner', 0) ~= ''
+        or field(run, 'rootAttempt', 16) ~= ARGV[4] or field(run, 'owner', #owner) ~= owner
         or field(definition, 'jobName', #ARGV[2]) ~= ARGV[2] or field(definition, 'schedulerQualifier', #ARGV[3]) ~= ARGV[3]
-        or tonumber(redis.call('ZSCORE', waiting, ARGV[1])) ~= deadline or redis.call('ZSCORE', leases, ARGV[1]) then
+        or tonumber(redis.call('ZSCORE', waiting, ARGV[1])) ~= waitingScore or redis.call('ZSCORE', leases, ARGV[1]) then
     return {'RECORD'}
 end
 if state == 'DELETED' or deleted >= runRevision or cancel > 0 then
@@ -95,7 +125,7 @@ if not concurrency and jobRevision == runRevision then
     concurrency = field(definition, 'concurrency', 23)
 end
 local occupied = field(running, ARGV[2], 32)
--- 已等待的串行根仍应拥有原槽；平行根不能据此借用其它运行者的单活字段。
+-- 已移交普通执行权的串行根仍应拥有原槽，避免在切换等待索引时覆盖其它运行者。
 if occupied and (#occupied ~= 32 or not string.match(occupied, '^[0-9a-f]+$')) then
     return {'RECORD'}
 end
@@ -127,7 +157,7 @@ for _, key in ipairs({run, waiting}) do
     end
 end
 local reply = {'OK', string.format('%.0f', now), string.format('%.0f', deadline), string.format('%.0f', token), intent}
-if purpose == 'prepare' then
+if purpose == 'prepare' or purpose == 'handoff' then
     local worker = field(run, 'workerName', 128)
     local contract = field(run, 'contractRevision', 16)
     local schema = field(run, 'schemaId', 1024)

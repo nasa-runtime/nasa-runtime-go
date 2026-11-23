@@ -232,9 +232,9 @@ func parseInitialDeliveryTargets(k *Keyspace, root FanoutRootRecordDescription, 
 // - root：原普通根、业务身份和已发范围。
 // - bucket：前一槽获得的提交事实和原桶时刻。
 // - started：第一次观察发起时的本地单调时刻，用于限制跨槽跨度。
-// - forDelivery：实际投递随后复验原普通根证明，缺少原证明的首批须额外取得原准备字段。
+// - purpose：固定的观察、投递证明、首批准备材料或提交交接用途。
 // 返回：最新只读等待时刻或明确拒绝，原期限一直固定。
-func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Keyspace, root FanoutRootRecordDescription, bucket *initialDeliveryBucket, started time.Time, forDelivery bool) error {
+func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Keyspace, root FanoutRootRecordDescription, bucket *initialDeliveryBucket, started time.Time, purpose string) error {
 	run, runErr := k.Run(root.RootScheduleShard, root.RootRunID)
 	shard, shardErr := k.Shard(root.RootScheduleShard)
 	definition, definitionErr := k.Job(root.RootScheduleShard, root.RootJobName)
@@ -247,18 +247,12 @@ func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Ke
 	d := &bucket.description
 	cfg := s.description.Config
 	keys := []string{run, shard.Waiting, shard.Running, definition.Definition, shard.Fences, shard.Leases}
-	witness := "observe"
-	if forDelivery {
-		witness = "proof"
-		if root.DeliveryCursor == 0 {
-			witness = "prepare"
-		}
-	}
 	args := []any{
 		root.RootRunID, root.RootJobName, root.SchedulerQualifier, strconv.FormatInt(int64(root.RootAttempt), 10),
 		root.FanoutID, d.SnapshotID, strconv.FormatInt(int64(root.ShardTotal), 10), bucket.prepare, bucket.commitDigest,
 		strconv.FormatInt(d.CommittedAt, 10), d.CommitEventID, strconv.FormatInt(cfg.FanoutMaxWaitMillis, 10),
-		strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10), strconv.FormatInt(d.BucketObservedAt, 10), witness,
+		strconv.FormatInt(cfg.ClockDriftAllowanceMillis, 10), strconv.FormatInt(d.BucketObservedAt, 10), purpose,
+		d.Targets[0].OriginExecutorID, strconv.FormatInt(d.CreateDeadlineAt, 10),
 	}
 	raw, err := s.layout.source.client.Eval(ctx, readFanoutInitialDeliveryWaitScript, keys, args...).Result()
 	if ctx.Err() != nil {
@@ -275,7 +269,7 @@ func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Ke
 		return initialDeliveryReadRejection(fields[0])
 	}
 	want := 5
-	if witness == "prepare" {
+	if purpose == "prepare" || purpose == "handoff" {
 		want += len(bucket.preparation)
 	}
 	if len(fields) != want || fields[0] != "OK" {
@@ -286,7 +280,8 @@ func (s *runtimeProfileState) readInitialDeliveryWait(ctx context.Context, k *Ke
 	token, tokenErr := fanoutDueNumber(fields[3])
 	intent, valid := fields[4].(string)
 	deadline, _ := ctx.Deadline()
-	if nowErr != nil || waitErr != nil || tokenErr != nil || token <= 0 || now <= 0 || !valid || !snapshotDigestText(intent) ||
+	if nowErr != nil || waitErr != nil || tokenErr != nil || token <= 0 || now <= 0 || !valid ||
+		(!snapshotDigestText(intent) && (purpose != "handoff" || intent != "")) ||
 		wait != d.CommittedAt+cfg.FanoutMaxWaitMillis || now >= wait || d.BucketObservedAt >= wait ||
 		now-d.BucketObservedAt < -cfg.ClockDriftAllowanceMillis ||
 		now-d.BucketObservedAt > deadline.Sub(started).Milliseconds()+cfg.ClockDriftAllowanceMillis {
@@ -312,6 +307,8 @@ func initialDeliveryReadRejection(raw any) error {
 	switch raw {
 	case "CONTRACT":
 		return ErrFanoutInitialDeliveryContract
+	case "HANDOFF":
+		return ErrFanoutInitialDeliveryHandoff
 	case "STALE":
 		return ErrFanoutInitialDeliveryStale
 	case "UNSETTLED":

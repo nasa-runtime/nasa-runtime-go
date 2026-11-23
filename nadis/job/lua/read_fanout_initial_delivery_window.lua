@@ -86,7 +86,10 @@ if mode == 'deliver' and field(root, 'fanoutId', #ARGV[1]) == ARGV[1]
         and redis.call('HEXISTS', root, 'shardPlanDigest') == 0
         and redis.call('HEXISTS', root, 'deliveryPendingIndex') == 0
         and redis.call('HEXISTS', root, 'deliveryPendingDigest') == 0
-        and redis.call('HEXISTS', root, 'deliveryRootProof') == 0 then
+        and redis.call('HEXISTS', root, 'deliveryRootProof') == 0
+        and redis.call('HEXISTS', root, 'deliveryRootProofDigest') == 0
+        and redis.call('HEXISTS', root, 'deliveryPlanIntentDigest') == 0
+        and redis.call('HEXISTS', root, 'cancelIntentDigest') == 0 then
     return {'CONTRACT'}
 end
 for index, expected in ipairs({'zset', 'stream', 'zset', 'zset', 'zset'}) do

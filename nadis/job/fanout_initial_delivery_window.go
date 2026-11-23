@@ -10,6 +10,7 @@ import (
 
 var (
 	ErrFanoutInitialDeliveryInput     = errors.New("nadis/job: initial fanout recovery observation rejected")
+	ErrFanoutInitialDeliveryHandoff   = errors.New("nadis/job: initial fanout ordinary root handoff required")
 	ErrFanoutInitialDeliveryContract  = errors.New("nadis/job: initial fanout recovery contract is unavailable")
 	ErrFanoutInitialDeliveryRead      = errors.New("nadis/job: initial fanout recovery observation unavailable")
 	ErrFanoutInitialDeliveryStale     = errors.New("nadis/job: initial fanout recovery observation is stale")
@@ -91,15 +92,40 @@ func (p *RuntimeProfile) ReadFanoutInitialDeliveryWindow(ctx context.Context, ro
 // 返回：两个槽均确认的只读范围，或保留原失败。已投递完毕交付空结果。
 func (s *runtimeProfileState) readFanoutInitialDeliveryWindow(ctx context.Context, root FanoutRootRecordDescription, forDelivery bool) (*initialDeliveryBucket, error) {
 	k := &Keyspace{state: s.layout.keyspace}
+	bucket, started, err := s.readFanoutInitialBucket(ctx, k, root, forDelivery)
+	if err != nil || bucket == nil {
+		return nil, err
+	}
+	purpose := "observe"
+	if forDelivery {
+		purpose = "proof"
+		if root.DeliveryCursor == 0 {
+			purpose = "prepare"
+		}
+	}
+	if err := s.readInitialDeliveryWait(ctx, k, root, bucket, started, purpose); err != nil {
+		return nil, err
+	}
+	return bucket, nil
+}
+
+// readFanoutInitialBucket 业务作用：在来源额度内确认已提交桶及原待发范围，随后普通槽可以用同一原观察复验。
+// 参数说明：
+// - ctx：已持有来源额度的共同期限。
+// - k：原布局的私有键派生入口。
+// - root：原根与投递游标观察。
+// - forDelivery：是否为原首投写入或普通根交接识别持久合同。
+// 返回：原桶证据与本次读取发出前的本地时刻，或确切拒绝，没有持久写入。
+func (s *runtimeProfileState) readFanoutInitialBucket(ctx context.Context, k *Keyspace, root FanoutRootRecordDescription, forDelivery bool) (*initialDeliveryBucket, time.Time, error) {
 	keys, args, err := s.fanoutInitialDeliveryWindowPacket(k, root)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	if err := s.readFanoutDeliveryMarkers(ctx); err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	if err := layoutCallContext(ctx); err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	mode := "observe"
 	if forDelivery {
@@ -109,19 +135,13 @@ func (s *runtimeProfileState) readFanoutInitialDeliveryWindow(ctx context.Contex
 	started := time.Now()
 	raw, err := s.layout.source.client.Eval(ctx, readFanoutInitialDeliveryWindowScript, keys, args...).Result()
 	if ctx.Err() != nil {
-		return nil, ErrLayoutContext
+		return nil, time.Time{}, ErrLayoutContext
 	}
 	if err != nil {
-		return nil, ErrFanoutInitialDeliveryRead
+		return nil, time.Time{}, ErrFanoutInitialDeliveryRead
 	}
 	bucket, err := s.parseInitialDeliveryBucket(k, root, raw)
-	if err != nil || bucket == nil {
-		return nil, err
-	}
-	if err := s.readInitialDeliveryWait(ctx, k, root, bucket, started, forDelivery); err != nil {
-		return nil, err
-	}
-	return bucket, nil
+	return bucket, started, err
 }
 
 // fanoutInitialDeliveryWindowPacket 业务作用：从原游标派生有限范围的同桶读取身份，避免接收任意分片地址。

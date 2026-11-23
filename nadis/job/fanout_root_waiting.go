@@ -145,25 +145,8 @@ func (s *runtimeProfileState) fanoutRootWaitingPlan(request *fanoutRootWaitingRe
 		}
 		proofKeys = append(proofKeys, key)
 	}
-	proofArgs := []any{
-		v.FanoutID,
-		v.CommitIntentDigest,
-		v.PlanDigest,
-		begin[17],
-		rootDigest,
-		strconv.FormatInt(v.CommittedAt, 10),
-		v.CompletionID,
-		strconv.FormatInt(v.PreparedDeadlineAt, 10),
-		strconv.FormatInt(v.WaitDeadlineAt, 10),
-		strconv.FormatInt(int64(c.request.BatchSize), 10),
-		strconv.FormatInt(int64(c.request.BatchCount), 10),
-		strconv.FormatInt(int64(c.request.ShardTotal), 10),
-		strconv.FormatInt(c.request.PayloadBytes, 10),
-	}
-	for _, value := range c.begun.description.Arguments {
-		proofArgs = append(proofArgs, value)
-	}
-	proofArgs = append(proofArgs, strconv.FormatInt(int64(c.config.MaxParameterBytes), 10), strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10))
+	proofArgs := s.fanoutRootWaitingBucketArguments(c.begun.description, v, begin[17].(string), rootDigest,
+		c.request.BatchSize, c.request.BatchCount, c.request.PayloadBytes)
 	for index, member := range c.begun.prepared.snapshot.description.Members {
 		execution, err := k.ExecutionKey(v.FanoutID, int64(index))
 		if err != nil {
@@ -187,6 +170,41 @@ func (s *runtimeProfileState) fanoutRootWaitingPlan(request *fanoutRootWaitingRe
 	args = append(args, preparedArgs...)
 	args = append(args, strconv.FormatInt(c.config.ClockDriftAllowanceMillis, 10))
 	return proofKeys, proofArgs, keys, args, nil
+}
+
+// fanoutRootWaitingBucketArguments 业务作用：使原转换和接续处理在同一个桶验证脚本中检查同一提交材料。
+// 参数说明：
+// - begin：原开始合同和冻结快照的有序参数。
+// - waiting：原提交时刻、事件和固定等待截止。
+// - beginDigest：原开始意图摘要。
+// - prepareDigest：原普通根准备摘要。
+// - batchSize：创建时冻结的单批分片上限。
+// - batchCount：原创建批次数。
+// - payloadBytes：原全计划的分片正文总字节数。
+// 返回：完整同槽证明的固定参数头，随后按物理顺序附带分片证据。
+func (s *runtimeProfileState) fanoutRootWaitingBucketArguments(begin FanoutBeginRequestDescription, waiting FanoutRootWaitingRequestDescription,
+	beginDigest, prepareDigest string, batchSize, batchCount int32, payloadBytes int64,
+) []any {
+	args := []any{
+		begin.FanoutID,
+		waiting.CommitIntentDigest,
+		waiting.PlanDigest,
+		beginDigest,
+		prepareDigest,
+		strconv.FormatInt(waiting.CommittedAt, 10),
+		waiting.CompletionID,
+		strconv.FormatInt(waiting.PreparedDeadlineAt, 10),
+		strconv.FormatInt(waiting.WaitDeadlineAt, 10),
+		strconv.FormatInt(int64(batchSize), 10),
+		strconv.FormatInt(int64(batchCount), 10),
+		strconv.FormatInt(int64(begin.ShardTotal), 10),
+		strconv.FormatInt(payloadBytes, 10),
+	}
+	for _, value := range begin.Arguments {
+		args = append(args, value)
+	}
+	return append(args, strconv.FormatInt(int64(s.description.Config.MaxParameterBytes), 10),
+		strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10))
 }
 
 // fanoutRootWaitingArguments 业务作用：冻结原普通根等待和提交关联参数，供初次转换及只读接续使用。

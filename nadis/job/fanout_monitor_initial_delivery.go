@@ -50,6 +50,19 @@ func (s *fanoutMonitorState) sweepInitialFanoutDelivery(ctx context.Context, lay
 		}
 	case ErrFanoutInitialDeliveryContract:
 		return root, nil
+	case ErrFanoutInitialDeliveryHandoff:
+		waiting, waitErr := s.profile.resumeFanoutRootWaiting(ctx, root)
+		if waitErr == ErrFanoutInitialDeliveryStale ||
+			(waitErr == ErrFanoutRootWaitingRejected && waiting != nil && waiting.description.Code == FanoutRootWaitingDeadlineExpired) {
+			result.AdvanceRequired++
+			return nil, nil
+		}
+		if waitErr != nil {
+			return nil, waitErr
+		}
+		// 等待账持久开放后保留本次看门边界，下一轮才使用新完成的等待证明发首批。
+		result.WaitingHandoffs++
+		return nil, nil
 	case ErrFanoutInitialDeliveryStale:
 		// 先读当前游标区分另一写者已发布和原根仍待普通槽交接，两个路径均不重放本次请求。
 	case ErrFanoutDeliveryRejected:

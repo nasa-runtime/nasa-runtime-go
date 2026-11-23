@@ -10,7 +10,7 @@ import (
 // 参数说明：
 // - k：原布局的普通槽键派生入口。
 // - root：同一布局已完整提交且尚未发布的原根。
-// - bucket：已配对的原冻结快照、桶提交和当前普通等待证据。
+// - bucket：已配对的原冻结快照、桶提交和重新核对的普通槽材料。
 // - begin：从持久提交复算原分片计划时恢复的原开始描述。
 // 返回：原规范证明和等待描述；原准备或等待摘要无法精确复算时拒绝，不授予当前状态写入资格。
 func (s *runtimeProfileState) restoreFirstFanoutDeliveryProof(k *Keyspace, root FanoutRootRecordDescription, bucket *initialDeliveryBucket,
@@ -30,7 +30,7 @@ func (s *runtimeProfileState) restoreFirstFanoutDeliveryProof(k *Keyspace, root 
 	}
 	// 只有原准备与原等待摘要同时配对才恢复写入材料，当前定义的并发模式或新 Worker 不能替换原尝试。
 	args := s.fanoutRootWaitingArguments(waiting, bucket.prepare)
-	if args[11] != bucket.waitIntent || s.fanoutBeginIntent(begin, bucket.prepare) != bucket.beginDigest {
+	if (bucket.waitIntent != "" && args[11] != bucket.waitIntent) || s.fanoutBeginIntent(begin, bucket.prepare) != bucket.beginDigest {
 		return proof, waiting, ErrFanoutInitialDeliveryRecord
 	}
 	prepared, err := s.restoreFanoutInitialPrepareArguments(begin, waiting, bucket)

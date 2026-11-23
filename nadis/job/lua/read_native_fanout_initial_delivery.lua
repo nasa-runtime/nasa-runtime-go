@@ -127,6 +127,30 @@ local function claimedReplacementHistory(inbox, current)
     return generated == current and deleted == current and tonumber(added) == 2
 end
 
+-- alternateInboxRejection 业务作用：区分跨节点新 inbox 尚未发布和已经建立唯一当前收件，避免猜测部分投递。
+-- 参数说明：
+-- - inbox：从受检新目标派生并在原桶声明的收件 Stream。
+-- - message：当前分片保存的消息定位，尚未发布时为假。
+-- 返回：物理事实与当前阶段相称时为空，否则返回首写前的固定拒绝。
+local function alternateInboxRejection(inbox, message)
+    local kind = redis.call('TYPE', inbox).ok
+    if not message then
+        -- 新目标有 Stream 却没有当前消息定位时可能已部分发送，保留本次改派的责任。
+        if kind == 'none' then
+            return nil
+        end
+        return kind == 'stream' and 'UNSETTLED' or 'RECORD'
+    end
+    if kind ~= 'stream' or redis.call('XLEN', inbox) ~= 1 then
+        return 'RECORD'
+    end
+    local generated, deleted, added = initialInboxHistory(inbox)
+    if generated ~= message or (deleted and deleted ~= '0-0') or (added and tonumber(added) ~= 1) then
+        return 'RECORD'
+    end
+    return nil
+end
+
 local kind = redis.call('TYPE', root).ok
 if kind == 'none' then
     return {'STALE'}
@@ -476,17 +500,13 @@ for seq = 0, total - 1 do
         and target == initialTarget and string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$') and integer(heartbeat) > 0
         and (startup ~= initialStartup or integer(heartbeat) > integer(initialHeartbeat))
     local alternate = seq < cursor and epoch == 1 and count == 2 and ARGV[22] == 'REASSIGN_ON_FAILURE'
-        and shardState == 'AWAITING_RECEIPT' and not frozenNodes[target] and integer(heartbeat) > 0
+        and (shardState == 'AWAITING_RECEIPT' or shardState == 'RECEIVED') and not frozenNodes[target] and integer(heartbeat) > 0
     local route = routes[seq]
     if route then
         local position = route[1]
         -- 改派候选由原桶提供，目标变化后旧候选的 inbox 不能作为当前待发证据。
         if not alternate or target ~= ARGV[position + 2] or startup ~= ARGV[position + 3] or heartbeat ~= ARGV[position + 4] then
             return {'STALE'}
-        end
-        local currentKind = redis.call('TYPE', route[2]).ok
-        if currentKind ~= 'none' then
-            return {currentKind == 'stream' and 'UNSETTLED' or 'RECORD'}
         end
         usedRoutes = usedRoutes + 1
     elseif alternate then
@@ -523,14 +543,24 @@ for seq = 0, total - 1 do
         local withdrawn = unavailable == 'NO_CAPABLE_EXECUTOR'
         local expired = unavailable == 'LEASE_EXPIRED'
         local retired = withdrawn or sameNodeReplacement or alternate
-        local replacement = sameNodeReplacement and message and message ~= ''
-        local receivedCurrent = sameNodeReplacement and shardState == 'RECEIVED' and field(shard, 'attemptToken', 16) == ''
+        local replacement = (sameNodeReplacement or alternate) and message and message ~= ''
+        local receivedCurrent = (sameNodeReplacement or alternate) and shardState == 'RECEIVED'
+            and field(shard, 'attemptToken', 16) == ''
         local executedCurrent = sameNodeReplacement and (shardState == 'RUNNING' or terminal
             or (shardState == 'RECEIVED' and not receivedCurrent))
         local hasPublication = not retired or replacement
+        local publicationInbox = inbox
         local observedMessage = message
         local historyClaimed = replacement and executedCurrent and epoch == 1 and claimedReplacementHistory(inbox, message)
-        if replacement then
+        if alternate then
+            publicationInbox = route[2]
+            local rejection = alternateInboxRejection(publicationInbox, replacement and message)
+            if rejection then
+                return {rejection}
+            end
+            -- 新目标和原节点的 Stream 独立，必须分别证实原撤销与当前收件。
+            observedMessage = retiredInitialMessage(inbox)
+        elseif replacement then
             if not historyClaimed then
                 observedMessage = replacedInitialMessage(inbox, message)
             end
@@ -545,7 +575,8 @@ for seq = 0, total - 1 do
                 and shardState ~= 'SKIPPED' and shardState ~= 'DEAD' and shardState ~= 'CANCELLED')
                 or (count ~= 1 and not alternate) or not messageAt or messageAt < committed or messageAt > now
                 or ((receivedCurrent or executedCurrent) and not replacement)
-                or (hasPublication and (not publishedAt or publishedAt > now or not deadline or deadline <= committed or deadline < publishedAt))
+                or (hasPublication and (not publishedAt or publishedAt < messageAt or publishedAt > now
+                    or not deadline or deadline <= committed or deadline < publishedAt))
                 or (not hasPublication and (message ~= '' or deadlineText ~= ''))
                 or (shardState == 'AWAITING_RECEIPT' and hasPublication and tonumber(receiptScore) ~= deadline)
                 or ((shardState ~= 'AWAITING_RECEIPT' or not hasPublication) and receiptScore) or oversized then
@@ -594,7 +625,7 @@ for seq = 0, total - 1 do
             end
         end
         if hasPublication then
-            local messages = redis.call('XRANGE', inbox, message, message, 'COUNT', 1)
+            local messages = redis.call('XRANGE', publicationInbox, message, message, 'COUNT', 1)
             if #messages == 1 and messages[1][1] == message then
                 local envelope = messages[1][2]
                 local currentEpoch = string.format('%.0f', epoch)

@@ -8,16 +8,18 @@ import (
 // packet 业务作用：保留原回执三键八参数前缀，冻结同槽当前根、原消息和持久发布安全门禁。
 // 参数说明：
 // - request：同原私有来源与完整运行配置的冻结定位材料，不接受公开描述恢复的写入包。
-// 返回：九键三十一参数且总控制不超过32KiB；当前初始assignment域、原身份或数量不成立纯拒绝，不读取Redis。
+// 返回：九键三十一参数，改派另带当前inbox和分片RunID；总控制不超过32KiB，当前分配或身份不成立时纯拒绝。
 func (s *fanoutReceiptRetrierState) packet(request *fanoutReceiptRetryRequestState) ([]string, []any, error) {
 	profile := s.profile
 	if request == nil || request.keyspace != profile.layout.keyspace || request.config != profile.description.Config {
 		return nil, nil, ErrFanoutReceiptRetryRequest
 	}
 	d, cfg := request.description, request.config
-	// 当前发布只沿初始完整投递，不借广义观察寻址域绕过尚未装配的重分配和恢复合同。
+	// 改派后的回执重发只沿当前分配目标；旧首投消息不能代替当前inbox定位。
 	if d.ShardTotal <= 0 || d.ShardTotal > MaxSnapshotMembers || d.ShardTotal > cfg.FanoutMaxMembers ||
-		d.Seq < 0 || d.Seq >= int64(d.ShardTotal) || d.AssignmentEpoch != 0 || d.AssignmentCount != 1 ||
+		d.Seq < 0 || d.Seq >= int64(d.ShardTotal) || d.AssignmentEpoch < 0 ||
+		d.AssignmentCount <= 0 || int64(d.AssignmentCount)-1 > d.AssignmentEpoch ||
+		d.AssignmentEpoch > 0 && d.FailurePolicy != FanoutReassignOnFailure ||
 		d.ReceiptRetryCount < 0 || d.ReceiptDeadlineAt <= 0 {
 		return nil, nil, ErrFanoutReceiptRetryRequest
 	}
@@ -89,6 +91,18 @@ func (s *fanoutReceiptRetrierState) packet(request *fanoutReceiptRetryRequestSta
 		strconv.FormatInt(int64(d.ReceiptRetryCount), 10),
 		strconv.FormatInt(d.ReceiptDeadlineAt, 10),
 	)
+	if d.AssignmentEpoch > 0 {
+		inbox, err := k.FanoutInbox(d.FanoutID, d.TargetNodeIdentity)
+		if err != nil {
+			return nil, nil, ErrFanoutReceiptRetryRequest
+		}
+		runID, err := ShardRunID(d.FanoutID, d.Seq)
+		if err != nil {
+			return nil, nil, ErrFanoutReceiptRetryRequest
+		}
+		keys = append(keys, inbox)
+		args = append(args, runID)
+	}
 	size := 0
 	for _, key := range keys {
 		size += len(key)

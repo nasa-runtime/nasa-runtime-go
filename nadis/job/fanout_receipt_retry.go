@@ -3,12 +3,15 @@ package job
 import (
 	"context"
 	_ "embed"
+	"strings"
 )
 
 //go:embed lua/retry_fanout_receipt.lua
 var retryFanoutReceiptScript string
 
-// Retry 业务作用：在当前完整桶与原初始assignment门禁下推进到期回执或清理同一后继状态的陈旧回执坐标。
+var retryReassignedFanoutReceiptScript = strings.Replace(retryFanoutReceiptScript, "-- PENDING_REASSIGNMENT", verifyPendingFanoutReassignmentScript, 1)
+
+// Retry 业务作用：在当前完整桶与当前assignment门禁下推进到期回执或清理同一后继状态的陈旧回执坐标。
 // 参数说明：
 // - ctx：存活且剩余最多30秒的总预算，覆盖Source、marker复验、提交、解释及诊断真实退出。
 // - request：同原私有来源与完整配置形成的回执请求，仅冻结定位，不单独授予当前发布权。
@@ -85,7 +88,11 @@ func (r *FanoutReceiptRetrier) Retry(ctx context.Context, request *FanoutReceipt
 		completed = true
 		return nil, ErrFanoutReceiptRetryClosed
 	}
-	raw, commandErr := s.profile.layout.source.client.Eval(ctx, retryFanoutReceiptScript, keys, args...).Result()
+	script := retryFanoutReceiptScript
+	if intent.description.AssignmentEpoch > 0 {
+		script = retryReassignedFanoutReceiptScript
+	}
+	raw, commandErr := s.profile.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if commandErr != nil {
 		err = ErrFanoutReceiptRetryUnknown
 	} else {

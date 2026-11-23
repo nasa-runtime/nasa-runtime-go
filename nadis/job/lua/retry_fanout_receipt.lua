@@ -1,8 +1,11 @@
--- 业务作用：复验原根和初始分片当前合同后推进回执截止并重新发布原目标通知，陈旧清理仍计入真实写责任。
+-- 业务作用：复验原根和当前分配后推进回执截止并重新发布当前目标通知，陈旧清理仍计入真实写责任。
 -- KEYS[1..3]：原shard、receipts、notify；其后为root、ready、leases、watch、completion、gc。
 -- ARGV[1..8]：原回执前缀；其后为当前源、根、目标、消息及有界提交门禁。
+-- 正代次另外提供当前inbox和原物理分片RunID，保证重发信号能定位现存正文。
 -- 返回：原正常回执结局或封闭拒绝，不创建消息、授予执行权或完成普通根。
-if #KEYS ~= 9 or #ARGV ~= 31 then
+local reassigned = ARGV[3] ~= '0'
+local extra = reassigned and 1 or 0
+if #KEYS ~= 9 + extra or #ARGV ~= 31 + extra then
     return {'LIMIT'}
 end
 local maximum = 9007199254740991
@@ -106,12 +109,15 @@ local function streamId(id)
 end
 
 
-local shard, receipts, channel, root, ready, leases, watch, completion, gc = unpack(KEYS)
+local shard, receipts, channel, root, ready, leases, watch, completion, gc, inbox = unpack(KEYS)
 local total, seq = integer(ARGV[21], false), integer(ARGV[2], true)
 local maxRetries, baseDelay, maxDelay = integer(ARGV[4], true), integer(ARGV[5], false), integer(ARGV[8], false)
 local maxWait, batch, maxPayload = integer(ARGV[27], false), integer(ARGV[28], false), integer(ARGV[29], false)
 local rootAttempt, oldCount, oldDeadline = integer(ARGV[13], false), integer(ARGV[30], true), integer(ARGV[31], false)
-if not total or total > 1024 or not seq or seq >= total or ARGV[3] ~= '0' or ARGV[25] ~= '1'
+local requestedEpoch, assignments = integer(ARGV[3], true), integer(ARGV[25], false)
+if not total or total > 1024 or not seq or seq >= total or not requestedEpoch or not assignments
+        or assignments > 2147483647 or assignments - 1 > requestedEpoch
+        or (reassigned and (ARGV[7] ~= 'REASSIGN_ON_FAILURE' or not hexadecimal(ARGV[32], 32)))
         or not maxRetries or maxRetries > 2147483647 or not baseDelay or not maxDelay
         or not maxWait or not batch or batch > 1024 or not maxPayload or maxPayload > 16777216
         or not rootAttempt or rootAttempt > 2147483647 or not oldCount or oldCount > 2147483647 or not oldDeadline
@@ -119,11 +125,11 @@ if not total or total > 1024 or not seq or seq >= total or ARGV[3] ~= '0' or ARG
         or (ARGV[7] ~= 'BEST_EFFORT' and ARGV[7] ~= 'REASSIGN_ON_FAILURE' and ARGV[7] ~= 'STRICT_SNAPSHOT') then
     return {'LIMIT'}
 end
-local types = {'hash', 'zset', false, 'hash', 'zset', 'zset', 'zset', 'stream', 'zset'}
+local types = {'hash', 'zset', false, 'hash', 'zset', 'zset', 'zset', 'stream', 'zset', 'stream'}
 for index = 1, #KEYS do
     if types[index] then
         local kind = redis.call('TYPE', KEYS[index]).ok
-        local optional = index == 2 or index == 5 or index == 6 or index == 9
+        local optional = index == 2 or index == 5 or index == 6 or index == 9 or index == 10
         if kind ~= types[index] and not (optional and kind == 'none') then
             return {'STORAGE_MISMATCH'}
         end
@@ -318,7 +324,8 @@ for _, id in ipairs(ledger[5]) do
         return {'INTENT_MISMATCH'}
     end
 end
-if ledger[5][seq - begin + 1] ~= ARGV[26]
+-- 首投账只固定原物理位置，改派后的正文须从当前目标的inbox重新证明。
+if (not reassigned and ledger[5][seq - begin + 1] ~= ARGV[26])
         or field(shard, 'shardPlanDigest', 64) ~= planDigest
         or field(shard, 'shardBatchDigest', 64) ~= field(root, 'shardBatch:' .. tostring(batchIndex), 64) then
     return {failure or 'INTENT_MISMATCH'}
@@ -343,16 +350,42 @@ local count = integer(field(shard, 'receiptRetryCount', 16), true)
 local deadline = integer(field(shard, 'receiptDeadlineAt', 16), false)
 local heartbeat = integer(field(shard, 'targetHeartbeatRevision', 16), false)
 local origin = field(shard, 'originExecutorId', 386)
-if not present(shard, fields) or redis.call('HLEN', shard) ~= #fields
-        or field(shard, 'attempt', 16) ~= '0' or field(shard, 'readyWakeupCount', 16) ~= '0'
+local receiptScore = redis.call('ZSCORE', receipts, member)
+local readyScore = redis.call('ZSCORE', ready, member)
+local leaseScore = redis.call('ZSCORE', leases, member)
+if not present(shard, fields)
         or not heartbeat or not origin or not string.match(origin, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$')
         or not count or count > 2147483647 or count < oldCount or not deadline or deadline < oldDeadline
-        or deadline < originalDeadline or (count == 0 and deadline ~= originalDeadline)
-        or (count > 0 and deadline <= originalDeadline)
-        or field(root, 'fence:' .. ARGV[2], 16)
         or redis.call('HSTRLEN', shard, 'parameterPayload') > math.floor((maxPayload + 2) / 3) * 4
-        or tonumber(redis.call('ZSCORE', receipts, member)) ~= deadline
-        or redis.call('ZSCORE', ready, member) or redis.call('ZSCORE', leases, member) then
+        or tonumber(receiptScore) ~= deadline or readyScore or leaseScore then
+    return {failure or 'STORAGE_MISMATCH'}
+end
+local fence = field(root, 'fence:' .. ARGV[2], 16)
+if reassigned then
+    -- PENDING_REASSIGNMENT
+    -- 重发只沿当前未接收形态，校验旧尝试已退出及当前消息完整后才能推进本次冻结的截止。
+    if not reassignedHandoff(shard, currentEpoch, integer(fence, false), now, delivered, timeout, receiptRetries,
+            receiptScore, readyScore, leaseScore) then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
+    local original = {'fanoutId', ARGV[1], 'seq', ARGV[2], 'assignmentEpoch', ARGV[3],
+        'shardRunId', ARGV[32], 'schedulerQualifier', ARGV[9]}
+    local messages = redis.call('XRANGE', inbox, ARGV[26], ARGV[26], 'COUNT', 1)
+    if #messages ~= 1 or messages[1][1] ~= ARGV[26] or #messages[1][2] ~= #original then
+        return {'STORAGE_MISMATCH'}
+    end
+    for index, value in ipairs(original) do
+        if messages[1][2][index] ~= value then
+            return {'IDENTITY_MISMATCH'}
+        end
+    end
+    if count ~= oldCount or deadline ~= oldDeadline then
+        return {'STALE_OBSERVATION'}
+    end
+elseif redis.call('HLEN', shard) ~= #fields or field(shard, 'attempt', 16) ~= '0'
+        or field(shard, 'readyWakeupCount', 16) ~= '0' or fence
+        or (count == 0 and deadline ~= originalDeadline)
+        or (count > 0 and deadline <= originalDeadline) then
     return {failure or 'STORAGE_MISMATCH'}
 end
 if failure then

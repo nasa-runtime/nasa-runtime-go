@@ -42,7 +42,7 @@ func parseFanoutReceiptRetryReply(raw any, request *fanoutReceiptRetryRequestSta
 			return nil, ErrFanoutReceiptRetryUnknown
 		}
 		switch code {
-		case "LIMIT", "IDENTITY_MISMATCH", "STORAGE_MISMATCH", "CLOCK_MISMATCH", "RETENTION_LIMIT", "DEADLINE_EXPIRED", "INCOMPLETE", "INTENT_MISMATCH", "INDEX_MISMATCH", "FENCING_REGRESSION", "ROOT_CLOSED":
+		case "LIMIT", "IDENTITY_MISMATCH", "STORAGE_MISMATCH", "CLOCK_MISMATCH", "RETENTION_LIMIT", "DEADLINE_EXPIRED", "INCOMPLETE", "INTENT_MISMATCH", "INDEX_MISMATCH", "FENCING_REGRESSION", "ROOT_CLOSED", "STALE_OBSERVATION":
 			return &FanoutReceiptRetryResult{description: v}, ErrFanoutReceiptRetryRejected
 		default:
 			return nil, ErrFanoutReceiptRetryUnknown
@@ -68,13 +68,24 @@ func parseFanoutReceiptRetryReply(raw any, request *fanoutReceiptRetryRequestSta
 		numbers[index] = value
 	}
 	if code == "NOT_DUE" {
-		if numbers[0] <= 0 || numbers[0] < d.ReceiptDeadlineAt {
+		if numbers[0] <= 0 || numbers[0] < d.ReceiptDeadlineAt ||
+			d.AssignmentEpoch > 0 && numbers[0] != d.ReceiptDeadlineAt {
 			return nil, ErrFanoutReceiptRetryUnknown
 		}
 		v.NextDeadlineAt = numbers[0]
 	} else {
 		if numbers[0] > 2147483647 || numbers[0] < int64(d.ReceiptRetryCount) {
 			return nil, ErrFanoutReceiptRetryUnknown
+		}
+		if d.AssignmentEpoch > 0 {
+			expected := int64(d.ReceiptRetryCount)
+			if code == "OK" {
+				expected++
+			}
+			// 改派重发以冻结次数作精确比较，响应须与同一观察的推进相符。
+			if numbers[0] != expected {
+				return nil, ErrFanoutReceiptRetryUnknown
+			}
 		}
 		v.Count = int32(numbers[0])
 		if code == "RETRY_EXHAUSTED" {

@@ -13,7 +13,7 @@ local function reassignmentInteger(text)
     return value
 end
 
--- reassignedHandoff 业务作用：识别改派后已建立但还没有执行权的当前代次，使同批兄弟继续推进。
+-- reassignedHandoff 业务作用：核对改派代次的未终结状态，使同批兄弟继续推进而且保持当前执行权独立。
 -- 参数说明：
 -- - key：本桶已经核对原物理身份和负载预算的分片 HASH。
 -- - epoch：由分片当前字段读出的正代次。
@@ -25,8 +25,9 @@ end
 -- - readyScore：本片当前待领取索引分数或缺席。
 -- - leaseScore：本片当前租约索引分数或缺席。
 -- - receiveDelay：已接收的代次须提供原接收至 Ready 的确定间隔；无此参数时仅接受待接收形态。
--- 返回：原改派交接字段完整且未持新执行权时为 true，仅读取有限控制字段，不确认任何消息。
-local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptScore, readyScore, leaseScore, receiveDelay)
+-- - leaseDuration：观察正在执行的代次时需提供原租约窗口；其它状态传 nil。
+-- 返回：当前改派控制字段与其索引完整时为 true，仅读取有限控制字段，不确认消息或刷新租约。
+local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptScore, readyScore, leaseScore, receiveDelay, leaseDuration)
     local assignments = reassignmentInteger(field(key, 'assignmentCount', 16))
     local attempt = reassignmentInteger(field(key, 'attempt', 16))
     local node = field(key, 'targetNodeIdentity', 257)
@@ -36,20 +37,21 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
             or assignments - 1 > epoch or not attempt or attempt > 2147483647 or not heartbeat or heartbeat < 1
             or not node or not string.match(node, '^[A-Za-z0-9][A-Za-z0-9._:-]*$') or not string.find(node, ':', 1, true)
             or not startup or not string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
-            or field(key, 'receiptRetryCount', 1) ~= '0' or field(key, 'readyWakeupCount', 1) ~= '0' or leaseScore then
+            or field(key, 'receiptRetryCount', 1) ~= '0' or field(key, 'readyWakeupCount', 1) ~= '0' then
         return false
     end
-    -- 改派前的执行权已经退出；旧根 fence 仅作历史观察。
-    for _, name in ipairs({'owner', 'attemptToken', 'leaseUntil'}) do
-        if field(key, name, 0) ~= '' then
+    local receiver = node .. ':' .. startup
+    if not leaseDuration then
+        -- 当前代次未领取时，旧根 fence 仅作历史观察，旧 owner 和租约必须退出。
+        if leaseScore or field(key, 'owner', 0) ~= '' or field(key, 'attemptToken', 0) ~= '' or field(key, 'leaseUntil', 0) ~= '' then
             return false
         end
     end
     local id, deadlineText = field(key, 'inboxMessageId', 41), field(key, 'receiptDeadlineAt', 16)
     local deadline = reassignmentInteger(deadlineText)
-    local receivedAt
+    local receivedAt, visible
     if receiveDelay == nil then
-        if readyScore or field(key, 'receivedByExecutorId', 0) ~= '' or field(key, 'receivedAt', 0) ~= ''
+        if leaseDuration or readyScore or field(key, 'receivedByExecutorId', 0) ~= '' or field(key, 'receivedAt', 0) ~= ''
                 or field(key, 'startVisibleAt', 0) ~= '' then
             return false
         end
@@ -62,25 +64,34 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
             return false
         end
     else
-        local receiver = node .. ':' .. startup
         receivedAt = reassignmentInteger(field(key, 'receivedAt', 16))
-        local visible = reassignmentInteger(field(key, 'startVisibleAt', 16))
-        -- 当前 Ready 必须来自本代次目标的持久接收，旧分配的 Ready 或收件期限不能替代它。
+        visible = reassignmentInteger(field(key, 'startVisibleAt', 16))
+        -- 本代次的可见点必须源于当前目标接收，领取后仅由 lease 索引承载在途责任。
         if receiptScore or not streamId(id) or not deadline or deadline - receiptTimeout < initialAt
                 or not receivedAt or receivedAt < deadline - receiptTimeout or receivedAt > now
                 or receivedAt > maximum - receiveDelay or not visible or visible ~= receivedAt + receiveDelay
-                or tonumber(readyScore) ~= visible or field(key, 'receivedByExecutorId', #receiver) ~= receiver then
+                or (leaseDuration and readyScore) or (not leaseDuration and tonumber(readyScore) ~= visible)
+                or field(key, 'receivedByExecutorId', #receiver) ~= receiver then
             return false
         end
     end
     local history = field(key, 'startedAt', 16)
     local startedAt = reassignmentInteger(history)
-    if (attempt == 0 and (history ~= nil or fence))
+    if leaseDuration then
+        local token = reassignmentInteger(field(key, 'attemptToken', 16))
+        local untilAt = reassignmentInteger(field(key, 'leaseUntil', 16))
+        -- 当前 owner、根 fence 和租约索引共同证明这是另一片真实在途责任；兄弟完成不能代表它结算。
+        if attempt == 0 or not token or token <= 0 or fence ~= token or not startedAt or startedAt < visible or startedAt > now
+                or startedAt > maximum - leaseDuration or not untilAt or untilAt < startedAt + leaseDuration
+                or untilAt - now > leaseDuration or tonumber(leaseScore) ~= untilAt or field(key, 'owner', #receiver) ~= receiver then
+            return false
+        end
+    elseif (attempt == 0 and (history ~= nil or fence))
             or (attempt > 0 and (not fence or not startedAt or startedAt < initialAt or startedAt > (receivedAt or now))) then
         return false
     end
     local reason = field(key, 'errorType', 19)
-    if reason and reason ~= 'LEASE_EXPIRED' and reason ~= 'NO_CAPABLE_EXECUTOR' then
+    if reason and (leaseDuration or (reason ~= 'LEASE_EXPIRED' and reason ~= 'NO_CAPABLE_EXECUTOR')) then
         return false
     end
     local result = field(key, 'resultCode', 5)

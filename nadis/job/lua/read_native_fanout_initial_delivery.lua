@@ -131,8 +131,9 @@ end
 -- 参数说明：
 -- - inbox：从受检新目标派生并在原桶声明的收件 Stream。
 -- - message：当前分片保存的消息定位，尚未发布时为假。
--- 返回：物理事实与当前阶段相称时为空，否则返回首写前的固定拒绝。
-local function alternateInboxRejection(inbox, message)
+-- - executed：当前代次进入执行或已退出，后续还须复验它的 fence 与索引。
+-- 返回：明确拒绝，或空值及当前消息已经卸载的标志。
+local function alternateInboxRejection(inbox, message, executed)
     local kind = redis.call('TYPE', inbox).ok
     if not message then
         -- 新目标有 Stream 却没有当前消息定位时可能已部分发送，保留本次改派的责任。
@@ -141,14 +142,20 @@ local function alternateInboxRejection(inbox, message)
         end
         return kind == 'stream' and 'UNSETTLED' or 'RECORD'
     end
-    if kind ~= 'stream' or redis.call('XLEN', inbox) ~= 1 then
+    if kind ~= 'stream' then
+        return 'RECORD'
+    end
+    local remaining = redis.call('XLEN', inbox)
+    if remaining > 1 or (remaining == 0 and not executed) then
         return 'RECORD'
     end
     local generated, deleted, added = initialInboxHistory(inbox)
-    if generated ~= message or (deleted and deleted ~= '0-0') or (added and tonumber(added) ~= 1) then
+    local expectedDeletion = remaining == 0 and message or '0-0'
+    -- 独立新 Stream 只能对应这次换代；已经发生的 XDEL 仍须保留其精确消息坐标。
+    if generated ~= message or (deleted and deleted ~= expectedDeletion) or (added and tonumber(added) ~= 1) then
         return 'RECORD'
     end
-    return nil
+    return nil, remaining == 0
 end
 
 local kind = redis.call('TYPE', root).ok
@@ -500,7 +507,8 @@ for seq = 0, total - 1 do
         and target == initialTarget and string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$') and integer(heartbeat) > 0
         and (startup ~= initialStartup or integer(heartbeat) > integer(initialHeartbeat))
     local alternate = seq < cursor and epoch == 1 and count == 2 and ARGV[22] == 'REASSIGN_ON_FAILURE'
-        and (shardState == 'AWAITING_RECEIPT' or shardState == 'RECEIVED') and not frozenNodes[target] and integer(heartbeat) > 0
+        and (shardState == 'AWAITING_RECEIPT' or shardState == 'RECEIVED' or shardState == 'RUNNING' or terminal)
+        and not frozenNodes[target] and integer(heartbeat) > 0
     local route = routes[seq]
     if route then
         local position = route[1]
@@ -546,18 +554,20 @@ for seq = 0, total - 1 do
         local replacement = (sameNodeReplacement or alternate) and message and message ~= ''
         local receivedCurrent = (sameNodeReplacement or alternate) and shardState == 'RECEIVED'
             and field(shard, 'attemptToken', 16) == ''
-        local executedCurrent = sameNodeReplacement and (shardState == 'RUNNING' or terminal
+        local executedCurrent = (sameNodeReplacement or alternate) and (shardState == 'RUNNING' or terminal
             or (shardState == 'RECEIVED' and not receivedCurrent))
         local hasPublication = not retired or replacement
         local publicationInbox = inbox
         local observedMessage = message
-        local historyClaimed = replacement and executedCurrent and epoch == 1 and claimedReplacementHistory(inbox, message)
+        local historyClaimed = replacement and sameNodeReplacement and executedCurrent and epoch == 1
+            and claimedReplacementHistory(inbox, message)
         if alternate then
             publicationInbox = route[2]
-            local rejection = alternateInboxRejection(publicationInbox, replacement and message)
+            local rejection, removed = alternateInboxRejection(publicationInbox, replacement and message, executedCurrent)
             if rejection then
                 return {rejection}
             end
+            historyClaimed = removed
             -- 新目标和原节点的 Stream 独立，必须分别证实原撤销与当前收件。
             observedMessage = retiredInitialMessage(inbox)
         elseif replacement then

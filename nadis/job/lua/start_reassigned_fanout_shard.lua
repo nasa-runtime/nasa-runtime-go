@@ -11,8 +11,10 @@ do
     local retryDelay = integer(p.StartRetryDelay, false)
     local summaryLimit = integer(p.StartSummaryLimit, false)
     local previousFence = integer(p.PreviousFence, true)
+    local wakeups = integer(p.Shard.readyWakeupCount, true)
     if not epoch or epoch < 1 or p.Starting ~= true or p.Root.failurePolicy ~= 'REASSIGN_ON_FAILURE'
             or (not running and p.SeenState ~= 'RECEIVED') or not lease or not attempt or not limit or not summaryLimit or not retryDelay
+            or not wakeups
             or not previousFence or (fences[seq] or 0) ~= previousFence or not p.StartIntent or #p.StartIntent ~= 64
             or (p.RetiredToken and not retiredToken)
             or (retiredToken and (running and previousFence - 1 ~= retiredToken or not running and previousFence ~= retiredToken))
@@ -33,14 +35,14 @@ do
     local visible = integer(p.StartVisibleAt, false)
     if not at or not visible or p.ReceivedBy ~= ARGV[4] or field(shard, 'receivedByExecutorId', #ARGV[4]) ~= ARGV[4]
             or field(shard, 'receivedAt', 16) ~= p.ReceivedAt or field(shard, 'startVisibleAt', 16) ~= p.StartVisibleAt
-            or (running and (retiredToken and visible <= at + delay or not retiredToken and visible ~= at + delay)) then
+            or (running and (retiredToken and visible <= at + delay or not retiredToken and wakeups == 0 and visible ~= at + delay)) then
         return {failure or 'IDENTITY_MISMATCH'}
     end
     if restarting then
         local startedAt = integer(p.StartedAt, false)
         local completedAt = visible - retryDelay
-        -- 只有按本 Worker 退避形成的实际完成才授权下一次领取，伪造 Ready 不能提前获得新 token。
-        if not startedAt or completedAt < startedAt or completedAt > now then
+        -- 唤醒可以延后退避可见点；仍要求足额的原退避，当前 Ready 未到期时不能取得新 token。
+        if not startedAt or completedAt < startedAt or (wakeups == 0 and completedAt > now) then
             return {failure or 'STORAGE_MISMATCH'}
         end
     end

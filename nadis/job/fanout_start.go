@@ -46,9 +46,9 @@ func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRe
 	startRequest := request.state
 	r := startRequest.accept
 	reassigned := r.description.Notification.AssignmentEpoch > 0
-	// 正代次首领须沿完整接收后的当前 Ready；原代次继续由其重试及容量历史决定能否领取。
+	// 改派后的 Ready 唤醒沿当前代次接收历史复验，只有已接收入口能携带已观察到的唤醒计数。
 	if (!reassigned && r.description.AssignmentCount != 1) || r.description.ReceiptRetryCount < 0 ||
-		(reassigned && (r.description.ReceiptRetryCount != 0 || r.description.ReadyWakeupCount != 0)) ||
+		(reassigned && r.description.ReceiptRetryCount != 0) ||
 		!startRequest.receivedOrigin && r.description.ReadyWakeupCount != 0 {
 		return nil, ErrFanoutStartRequestBinding
 	}

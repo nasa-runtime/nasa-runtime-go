@@ -28,7 +28,7 @@ local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, CANCELL
 -- - leaseScore：本片当前租约索引分数或缺席。
 -- - receiveDelay：已接收的代次须提供原接收至 Ready 的确定间隔；无此参数时仅接受待接收形态。
 -- - leaseDuration：观察正在执行的代次时需提供原租约窗口；其它状态传 nil。
--- - observedState：兄弟推进时提供持久状态，用于区分同代次业务重试、终态和首次交接。
+-- - observedState：观察或领取时提供的持久状态，用于区分 Ready 唤醒、同代次业务重试与终态。
 -- 返回：当前改派控制字段与其索引完整时为 true，仅读取有限控制字段，不确认消息或刷新租约。
 local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptScore, readyScore, leaseScore,
         receiveDelay, leaseDuration, observedState)
@@ -37,11 +37,13 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     local node = field(key, 'targetNodeIdentity', 257)
     local startup = field(key, 'targetStartupId', 128)
     local heartbeat = reassignmentInteger(field(key, 'targetHeartbeatRevision', 16))
+    local wakeups = reassignmentInteger(field(key, 'readyWakeupCount', 16))
     if not epoch or epoch < 1 or not assignments or assignments < 1 or assignments > 2147483647
             or assignments - 1 > epoch or not attempt or attempt > 2147483647 or not heartbeat or heartbeat < 1
             or not node or not string.match(node, '^[A-Za-z0-9][A-Za-z0-9._:-]*$') or not string.find(node, ':', 1, true)
             or not startup or not string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
-            or field(key, 'receiptRetryCount', 1) ~= '0' or field(key, 'readyWakeupCount', 1) ~= '0' then
+            or field(key, 'receiptRetryCount', 1) ~= '0' or not wakeups or wakeups > 2147483647
+            or (wakeups > 0 and (not observedState or receiveDelay == nil)) then
         return false
     end
     local receiver = node .. ':' .. startup
@@ -93,7 +95,10 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
             return false
         end
         initialVisible = receivedAt + receiveDelay
-        if not retryToken and (visible < initialVisible or (visible ~= initialVisible and not leaseDuration and not terminalState)) then
+        -- 唤醒只在 Ready 已到期后推进可见点。未执行过本代次时，推进后的等待至多覆盖一次唤醒间隔。
+        if visible < initialVisible or (wakeups > 0 and visible <= initialVisible)
+                or (not retryToken and not leaseDuration and not terminalState
+                    and (wakeups == 0 and visible ~= initialVisible or wakeups > 0 and visible - now > receiveDelay)) then
             return false
         end
     end
@@ -113,7 +118,7 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
         if attempt == 0 or not token or token <= 0 or fence ~= token or not startedAt or startedAt < visible or startedAt > now
                 or startedAt > maximum - leaseDuration or not untilAt or untilAt < startedAt + leaseDuration
                 or untilAt - now > leaseDuration or tonumber(leaseScore) ~= untilAt or field(key, 'owner', #receiver) ~= receiver
-                or (visible > initialVisible and not summary) then
+                or (wakeups == 0 and visible > initialVisible and not summary) then
             return false
         end
     elseif terminalState then

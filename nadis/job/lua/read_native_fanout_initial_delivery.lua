@@ -1,6 +1,6 @@
 -- 业务作用：只读取原生根的冻结成员、完整提交与待发窗口，核对已发前缀的真实收件。
 -- KEYS：根、看门、完成流、收件索引，按序的分片与原 inbox，最后是 Ready 和租约；读取快照仅需根。
--- ARGV：原根身份、范围、协议与正文预算，随后为原快照、分片执行键及 Run ID。
+-- ARGV：原根身份、范围、协议与正文预算、原快照及租约时长，随后为分片执行键及 Run ID。
 -- 返回：原快照或有界首投窗口；陈旧、部分投递和不相容的持久合同分别拒绝。
 local maximum, root = 9007199254740991, KEYS[1]
 local oversized = false
@@ -115,12 +115,15 @@ end
 
 local total, cursor, batch = integer(ARGV[11]), integer(ARGV[12]), integer(ARGV[13])
 local drift, protocol, bodyLimit, totalLimit = integer(ARGV[14]), integer(ARGV[15]), integer(ARGV[16]), integer(ARGV[17])
+local leaseMillis = integer(ARGV[24])
 if not total or total < 1 or total > 1024 or not cursor or cursor > total or not batch or batch < 1 or batch > 1024
-        or not drift or not protocol or protocol < 1 or not bodyLimit or bodyLimit < 1 or not totalLimit or totalLimit < bodyLimit then
+        or not drift or not protocol or protocol < 1 or not bodyLimit or bodyLimit < 1 or not totalLimit or totalLimit < bodyLimit
+        or not leaseMillis or leaseMillis <= 0 then
     return {'RECORD'}
 end
 local endCursor = math.min(total, cursor + batch)
-local baseKeys, baseArgs = 6 + 2 * total, 23 + 2 * total
+local coordinateStart = 25
+local baseKeys, baseArgs = 6 + 2 * total, coordinateStart - 1 + 2 * total
 if (writing and (cursor == endCursor or #KEYS ~= baseKeys + endCursor - cursor or #ARGV ~= baseArgs + 9 + 3 * total))
         or (not writing and (#KEYS ~= baseKeys or #ARGV ~= baseArgs)) then
     return {'RECORD'}
@@ -288,6 +291,24 @@ local function withdrawnInitialTarget(shard, coordinate, member, attempt, messag
         or (attempt > 0 and fence and fence >= attempt and started and started >= messageAt and started <= now))
 end
 
+-- expiredInitialTarget 业务作用：确认真实退权已经成对唤醒看门，允许其它分片继续原首投。
+-- 参数说明：
+-- - shard：保留原接收和执行坐标的等待能力分片。
+-- - member：原分片在桶内索引的成员。
+-- - started：经过原接收与 fence 复验的领取时刻。
+-- 返回：过期 watch 与完整退权均成立时为真，原片的后继目标仍由能力入口裁决。
+local function expiredInitialTarget(shard, member, started)
+    local received = integer(field(shard, 'receivedAt', 16))
+    local visible = integer(field(shard, 'startVisibleAt', 16))
+    -- 配对看门须能解释已退出的租约。残留权威或正在撤权的账不能证明分片可以留给后继协调。
+    return ARGV[22] == 'REASSIGN_ON_FAILURE' and started and received and visible and visible >= received
+        and started <= maximum - leaseMillis and now >= started + leaseMillis and nextWatch >= started + leaseMillis
+        and field(shard, 'owner', 0) == '' and field(shard, 'leaseUntil', 0) == ''
+        and not redis.call('ZSCORE', ready, member) and not redis.call('ZSCORE', leases, member)
+        and redis.call('HEXISTS', shard, 'fanoutLeaseRecoveryIntent') == 0
+        and redis.call('HEXISTS', shard, 'cancelRequestedAt') == 0 and not oversized
+end
+
 local rows, encodedBytes = {}, 0
 local terminalCounts = {}
 for seq = 0, total - 1 do
@@ -305,8 +326,8 @@ for seq = 0, total - 1 do
     local startup = field(shard, 'targetStartupId', 128)
     local heartbeat = field(shard, 'targetHeartbeatRevision', 16)
     local origin = field(shard, 'originExecutorId', 386)
-    local execution = ARGV[24 + seq]
-    local runID = ARGV[24 + total + seq]
+    local execution = ARGV[coordinateStart + seq]
+    local runID = ARGV[coordinateStart + total + seq]
     if not revision or revision < 1 or revision > protocol or not attempt or not epoch or not count or not target or not startup
             or not integer(heartbeat) or not origin or #runID ~= 32 or not string.match(runID, '^[0-9a-f]+$')
             or field(shard, 'fanoutId', 32) ~= ARGV[1]
@@ -333,7 +354,9 @@ for seq = 0, total - 1 do
         if redis.call('TYPE', inbox).ok ~= 'stream' then
             return {'RECORD'}
         end
-        local withdrawn = shardState == 'AWAITING_CAPABILITY' and field(shard, 'errorType', 128) == 'NO_CAPABLE_EXECUTOR'
+        local unavailable = shardState == 'AWAITING_CAPABILITY' and field(shard, 'errorType', 128)
+        local withdrawn = unavailable == 'NO_CAPABLE_EXECUTOR'
+        local expired = unavailable == 'LEASE_EXPIRED'
         local observedMessage = message
         if withdrawn then
             -- 原生撤目标会清除分片中的消息定位，原 inbox 的唯一生成与删除事实仍能证明原首投已经发生。
@@ -355,7 +378,11 @@ for seq = 0, total - 1 do
         local receiver = target .. ':' .. startup
         local started = attempt > 0 and claimedPrefix(shard, coordinate, receiver, attempt, messageAt)
         local terminal = outcomes[shardState]
-        if shardState == 'RUNNING' then
+        if expired then
+            if not expiredInitialTarget(shard, member, started) then
+                return {'RECORD'}
+            end
+        elseif shardState == 'RUNNING' then
             local lease = integer(field(shard, 'leaseUntil', 16))
             -- 原领取先发布执行权再卸载收件，当前租约与原分片 fence 都成立才能继续其兄弟分片。
             if not started or not lease or lease <= now or tonumber(redis.call('ZSCORE', leases, member)) ~= lease
@@ -382,7 +409,7 @@ for seq = 0, total - 1 do
                 end
             else
                 -- 卸载的旧正文由实际领取和当前状态共同作证，不能借历史重新开放该分片的执行权。
-                local executed = started and (shardState == 'RUNNING' or shardState == 'RECEIVED' or terminal)
+                local executed = started and (shardState == 'RUNNING' or shardState == 'RECEIVED' or terminal or expired)
                 if not executed or #messages ~= 0 or retiredInitialMessage(inbox) ~= message then
                     return {'RECORD'}
                 end

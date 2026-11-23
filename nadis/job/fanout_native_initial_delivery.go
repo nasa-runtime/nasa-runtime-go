@@ -180,7 +180,7 @@ func (s *runtimeProfileState) nativeFanoutInitialDeliveryPacket(k *Keyspace, roo
 		strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10), strconv.FormatInt(encodedSingle, 10),
 		strconv.FormatInt(encodedTotal, 10), snapshot.SnapshotID, wire,
 		strconv.FormatInt(root.ReceiptTimeoutMillis, 10), strconv.FormatInt(int64(root.ReceiptMaxRetries), 10), policy,
-		strconv.FormatInt(root.CreateDeadlineAt, 10),
+		strconv.FormatInt(root.CreateDeadlineAt, 10), strconv.FormatInt(cfg.LeaseMillis, 10),
 	}
 	for seq, member := range snapshot.Members {
 		shard, shardErr := k.FanoutShard(root.FanoutID, int64(seq))

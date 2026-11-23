@@ -49,7 +49,7 @@ do
         local coordinate = tostring(seq)
         local shard, inbox = KEYS[5 + 2 * seq], KEYS[6 + 2 * seq]
         local message = redis.call('XADD', inbox, '*', 'fanoutId', ARGV[1], 'seq', coordinate,
-            'assignmentEpoch', '0', 'shardRunId', ARGV[24 + total + seq], 'schedulerQualifier', ARGV[6])
+            'assignmentEpoch', '0', 'shardRunId', ARGV[coordinateStart + total + seq], 'schedulerQualifier', ARGV[6])
         ids[#ids + 1] = message
         redis.call('HSET', shard, 'inboxMessageId', message, 'receiptDeadlineAt', expiryText)
         redis.call('ZADD', receipts, expiryText, ARGV[1] .. ':' .. coordinate)

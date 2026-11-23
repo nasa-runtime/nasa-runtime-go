@@ -55,6 +55,7 @@ end
 if redis.call('HEXISTS', shard, 'fanoutLeaseRecoveryIntent') == 1
         or redis.call('HEXISTS', root, 'deliveryPendingDigest') == 1
         or redis.call('HEXISTS', root, 'deliveryPendingIndex') == 1
+        or redis.call('HEXISTS', root, 'nativeDeliveryPendingCursor') == 1
         or redis.call('HEXISTS', root, 'cancelIntentDigest') == 1
         or redis.call('HEXISTS', shard, 'cancelRequestedAt') == 1 then
     return {'UNSETTLED'}
@@ -91,12 +92,12 @@ local visibleAt = integer(ARGV[21], false)
 local leaseMillis, waitMillis = integer(ARGV[22], false), integer(ARGV[23], false)
 local receiver = ARGV[16] .. ':' .. ARGV[17]
 local member = ARGV[1] .. ':' .. ARGV[2]
--- 必须证实原分配已经接收、取得过实际 fence 且已退权；留下任一活动索引都不能接续根调度。
+-- 必须证实原分配已接收、取得实际 fence 且已退权。直接通知可以先于 Ready 重驱时刻取得执行权。
 if not seq or not total or total > 1024 or not cursor or cursor <= seq or cursor > total or not committed
         or not storedAt or storedAt < committed or not indexedAt or indexedAt < committed
         or indexedAt > maximum or indexedAt % 1 ~= 0
         or not startedAt or not receivedAt or receivedAt < committed or not visibleAt
-        or visibleAt < receivedAt or startedAt < visibleAt or not leaseMillis or not waitMillis
+        or visibleAt < receivedAt or startedAt < receivedAt or not leaseMillis or not waitMillis
         or not integer(ARGV[15], false) or field(root, 'fence:' .. ARGV[2], 16) ~= ARGV[15]
         or field(root, 'rootAttempt', 16) ~= ARGV[4] or field(shard, 'receivedByExecutorId', #receiver) ~= receiver
         or field(shard, 'owner', 0) ~= '' or field(shard, 'leaseUntil', 0) ~= ''

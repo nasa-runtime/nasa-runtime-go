@@ -26,6 +26,9 @@ func (p *RuntimeProfile) VerifyFanoutReassignmentTarget(ctx context.Context, req
 	if request == nil || request.profile != s || request.declaration == nil {
 		return result, ErrFanoutReassignmentInput
 	}
+	if request.description.Target.NodeIdentity == "" {
+		return result, ErrFanoutReassignmentNoTarget
+	}
 	if err := layoutCallContext(ctx); err != nil {
 		return result, err
 	}
@@ -106,5 +109,45 @@ func (s *runtimeProfileState) verifyFanoutReassignmentTarget(ctx context.Context
 		RedisNow:    evidence.RedisNow,
 		ValidUntil:  evidence.ValidUntil,
 		HeartbeatAt: evidence.HeartbeatAt,
+	}, nil
+}
+
+// verifyFanoutCapacityWait 业务作用：在当前不可用目标且无替代节点时，重新确认同一 Worker 的完整兼容集合仍空。
+// 参数说明：
+// - ctx：已持有本次来源额度的原调用总期限。
+// - request：从原开放根、容量耗尽观察和完整空快照冻结的私有等待意图。
+// 返回：用于同槽重查的权威时刻；出现任一兼容成员或登记/时钟不一致时拒绝旧等待意图。
+func (s *runtimeProfileState) verifyFanoutCapacityWait(ctx context.Context, request *FanoutReassignmentRequest) (FanoutReassignmentTargetDescription, error) {
+	var empty FanoutReassignmentTargetDescription
+	if request.capacityReady == nil || request.description.Arguments[9] != "CAPACITY_TARGET_LOST" {
+		return empty, ErrFanoutReassignmentInput
+	}
+	plan, err := s.fanoutSnapshotPlan(&ExecutorDeclaration{state: request.declaration}, request.root.WireCodec)
+	if err != nil {
+		return empty, err
+	}
+	if err := layoutCallContext(ctx); err != nil {
+		return empty, err
+	}
+	raw, commandErr := s.layout.source.client.Eval(ctx, fanoutSnapshotScript, plan.keys, plan.args...).Result()
+	if commandErr != nil {
+		return empty, ErrFanoutReassignmentVerification
+	}
+	snapshot, err := parseClusterSnapshot(raw, plan)
+	if err != nil {
+		return empty, err
+	}
+	d := snapshot.state.description
+	// 有候选表示原空快照已经不可用于关闭当前分配，宿主必须重新判定目标。
+	if len(d.Members) != 0 {
+		return empty, ErrFanoutAcceptTargetStale
+	}
+	if d.SelectedAt < request.description.SelectedAt {
+		return empty, ErrFanoutSnapshotClock
+	}
+	// 空集合没有成员租期，本次跨槽写入仍受原调用总期限和实际登记观察时刻共同约束。
+	return FanoutReassignmentTargetDescription{
+		RedisNow:   d.SelectedAt,
+		ValidUntil: MaxPersistentInteger,
 	}, nil
 }

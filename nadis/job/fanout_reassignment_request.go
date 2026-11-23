@@ -84,7 +84,7 @@ func (p *RuntimeProfile) NewFanoutCapacityReassignmentRequest(root *FanoutRootRe
 // - root：同一布局的开放根及冻结失败策略。
 // - ready：当前容量耗尽对应的原 Ready 观察。
 // - compatible：已核对原 Worker 合同且确认原稳定节点缺席的兼容快照。
-// 返回：冻结目标失联改派，或来源/策略不符、原节点仍兼容或无替代节点时的确定拒绝。
+// 返回：冻结目标失联裁决；存在替代时携带候选，空兼容集形成原地等待意图。来源不符或原节点仍兼容时拒绝。
 func (p *RuntimeProfile) NewFanoutCapacityTargetLostRequest(root *FanoutRootRecord, ready *FanoutReadyPromotionRequest, compatible *ClusterSnapshot) (*FanoutReassignmentRequest, error) {
 	return p.newFanoutCapacityRouteRequest(root, ready, compatible, true)
 }
@@ -134,7 +134,7 @@ func (p *RuntimeProfile) newFanoutCapacityRouteRequest(root *FanoutRootRecord, r
 		}
 	}
 	// 两种裁决分别要求原进程仍活跃或原稳定节点确实缺席，防止新启动又被判作已经离开。
-	if target.NodeIdentity == "" || (targetLost && currentFound) || (!targetLost && !currentAvailable) {
+	if (targetLost && currentFound) || (!targetLost && (!currentAvailable || target.NodeIdentity == "")) {
 		return nil, ErrFanoutReassignmentNoTarget
 	}
 	current := FanoutCapabilityMember{
@@ -147,7 +147,7 @@ func (p *RuntimeProfile) newFanoutCapacityRouteRequest(root *FanoutRootRecord, r
 		AssignmentCount:         d.AssignmentCount,
 	}
 	nextCount := current.AssignmentCount
-	if targetLost && nextCount < s.description.Config.FanoutMaxAssignments {
+	if targetLost && target.NodeIdentity != "" && nextCount < s.description.Config.FanoutMaxAssignments {
 		nextCount++
 	}
 	request, err := s.freezeFanoutReassignment(r, d.StartVisibleAt, snapshot, current, target, nextCount)
@@ -158,6 +158,9 @@ func (p *RuntimeProfile) newFanoutCapacityRouteRequest(root *FanoutRootRecord, r
 	request.description.Arguments[9] = "CAPACITY"
 	if targetLost {
 		request.description.Arguments[9] = "CAPACITY_TARGET_LOST"
+		if target.NodeIdentity == "" {
+			request.description.NextAssignmentEpoch = current.AssignmentEpoch
+		}
 	}
 	return request, nil
 }

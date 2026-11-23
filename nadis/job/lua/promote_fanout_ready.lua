@@ -171,6 +171,11 @@ end
 if currentTarget ~= ARGV[23] or currentStartup ~= ARGV[24] or currentEpochText ~= ARGV[3] then
     return {failure or 'STALE_ASSIGNMENT'}
 end
+local state = field(shard, 'state', 32)
+-- 能力等待会清除本代次的收件定位，旧容量裁决须在比较消息前识别该已推进状态。
+if routeCapacity and state ~= 'RECEIVED' then
+    return {failure or 'STALE_OBSERVATION'}
+end
 local shardPairs = {{'fanoutId', 1}, {'seq', 2}, {'rootRunId', 12}, {'snapshotId', 16},
     {'workerName', 17}, {'contractRevision', 18}, {'schemaId', 19}, {'wireCodec', 20},
     {'shardIndex', 2}, {'shardTotal', 21}, {'executionKey', 22}, {'schedulerQualifier', 9},
@@ -340,7 +345,6 @@ if (not reassigned and ledger[5][seq - begin + 1] ~= ARGV[26])
     return {failure or 'INTENT_MISMATCH'}
 end
 local member = ARGV[1] .. ':' .. ARGV[2]
-local state = field(shard, 'state', 32)
 local readyScore = redis.call('ZSCORE', ready, member)
 local leaseScore = redis.call('ZSCORE', leases, member)
 local receiptScore = redis.call('ZSCORE', receipts, member)
@@ -393,7 +397,7 @@ end
 
 if state ~= 'RECEIVED' then
     -- 已经进入执行或终态的分片由现有所有者和索引负责；容量裁决不能撤销它。
-    if reopenCapacity or routeCapacity then
+    if reopenCapacity then
         return {'STALE'}
     end
     local terminalCodes = {
@@ -532,13 +536,15 @@ if routeCapacity then
         return {'STALE_OBSERVATION'}
     end
     local target, startup = ARGV[41], ARGV[42]
+    local hasTarget = target ~= ''
     local heartbeat, assignmentsLimit, window = integer(ARGV[43], false), integer(ARGV[44], false), integer(ARGV[45], false)
     local targetNow, targetUntil = integer(ARGV[46], false), integer(ARGV[47], false)
     local drift, budget = integer(ARGV[48], true), integer(ARGV[49], false)
-    if #target > 257 or not string.match(target, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
-            or not string.find(target, ':', 1, true) or target == currentTarget
-            or #startup > 128 or not string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
-            or not heartbeat or currentEpoch >= maximum or not assignmentsLimit or assignmentsLimit > 2147483647
+    if (hasTarget and (#target > 257 or not string.match(target, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
+                or not string.find(target, ':', 1, true) or target == currentTarget
+                or #startup > 128 or not string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:-]*$') or not heartbeat))
+            or (not hasTarget and (not targetLost or startup ~= '' or ARGV[43] ~= '0'))
+            or currentEpoch >= maximum or not assignmentsLimit or assignmentsLimit > 2147483647
             or not window or window > math.floor(maximum / assignmentsLimit) then
         return {'LIMIT'}
     end
@@ -559,18 +565,21 @@ if routeCapacity then
         return {failure or 'STORAGE_MISMATCH'}
     end
     local nextCount, useEscape, routeLimit = assignments, false, assignmentsLimit - 1
+    local waitForCapability = targetLost and not hasTarget
     if targetLost then
         local escaped = field(shard, 'capacityTargetLostEscapeUsed', 1)
         if (escaped and escaped ~= '1') or failure then
             return {failure or 'STORAGE_MISMATCH'}
         end
         -- 失联沿独立故障计数处理。已到顶的分片只允许利用真实容量证据退出一次。
-        if assignments < assignmentsLimit then
-            nextCount = assignments + 1
-        elseif escaped then
-            return {'CAPACITY_ESCAPE_USED'}
-        else
-            useEscape = true
+        if hasTarget then
+            if assignments < assignmentsLimit then
+                nextCount = assignments + 1
+            elseif escaped then
+                waitForCapability = true
+            else
+                useEscape = true
+            end
         end
     else
         if routeLimit == 0 then
@@ -626,6 +635,13 @@ if routeCapacity then
     if targetLost then
         -- 故障改派开始新的路由窗口；累计迁移量和已经使用的一次出口随物理分片保留。
         redis.call('HDEL', shard, 'capacityRouteCount')
+        if waitForCapability then
+            -- 没有可用替代或退出额度时收紧为能力等待，旧队列已撤销且本片仍由原根看门负责。
+            redis.call('HSET', shard, 'state', 'AWAITING_CAPABILITY', 'errorType', 'NO_CAPABLE_EXECUTOR',
+                'owner', '', 'attemptToken', '', 'leaseUntil', '', 'inboxMessageId', '',
+                'receivedByExecutorId', '', 'receivedAt', '', 'receiptDeadlineAt', '', 'startVisibleAt', '')
+            return {'WAITING', ARGV[3], ARGV[25], nowText}
+        end
         if useEscape then
             redis.call('HSET', shard, 'capacityTargetLostEscapeUsed', '1')
         end

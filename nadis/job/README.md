@@ -1545,7 +1545,7 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 容量耗尽后，`profile.NewFanoutCapacityReassignmentRequest(root, ready, compatible)`从同一 Worker 的兼容快照选择不同稳定节点作为新目标。原目标仍须在快照中具有当前启动身份。用`ReassignFanoutShard`提交时重查新节点有效窗口，并在同桶复验旧代次、当前容量和精确Ready。成功仅增加分配代次、当前容量路由次数与累计迁移量，故障分配次数保持。容量路由最多连续执行`FanoutMaxAssignments - 1`次，经过`FanoutCapacityWaitMillis × FanoutMaxAssignments`静默后可再次路由。额度耗尽返回`ErrFanoutReassignmentCapacityExhausted`，监视器可沿`ReopenCapacity`保留当前目标并重开等待。
 
-原稳定节点退出兼容快照且存在替代目标时，监视器可用`NewFanoutCapacityTargetLostRequest`形成独立故障改派。提交前同一次登记观察确认原节点仍缺席，并复验新目标的有效期。达到故障分配上限后，已有容量证据的分片可使用一次持久出口，原故障计数保持。再次达到该边界返回`ErrFanoutReassignmentCapacityEscapeUsed`，保留当前分配供后续能力裁决。故障改派重置当前容量路由窗口，保留累计迁移量及已使用的出口。
+原稳定节点退出兼容快照时，监视器可用`NewFanoutCapacityTargetLostRequest`形成独立故障裁决。存在替代时，同一次登记观察确认原节点仍缺席，并复验新目标的有效期。达到故障分配上限后，已有容量证据的分片可使用一次持久出口，原故障计数保持。没有替代或出口已用完时，提交会撤销旧收件和截止责任并返回`AwaitingCapability`，当前物理代次和故障计数保持。没有替代的裁决在提交前重新核验完整空快照。故障裁决重置当前容量窗口，保留累计迁移量及已使用的出口。
 
 已撤销旧目标的`AWAITING_CAPABILITY`分片可保留原分配代次、历史接收重发和唤醒次数。旧消息、收件截止、Ready、租约和本轮容量路由均须退出。兄弟分片的投递和完成会将它保留为未结算的责任。后续能力扫描仍可为同一物理片选择新的兼容目标。
 

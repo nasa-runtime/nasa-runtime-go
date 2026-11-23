@@ -9,31 +9,31 @@ import (
 )
 
 var (
-	ErrFanoutReassignmentClosed             = errors.New("nadis/job: fanout reassignment admission closed")
-	ErrFanoutReassignmentVerification       = errors.New("nadis/job: fanout reassignment verification unavailable")
-	ErrFanoutReassignmentStale              = errors.New("nadis/job: fanout reassignment is stale")
-	ErrFanoutReassignmentRecord             = errors.New("nadis/job: fanout reassignment record rejected")
-	ErrFanoutReassignmentExpired            = errors.New("nadis/job: fanout reassignment target window expired")
-	ErrFanoutReassignmentUnknown            = errors.New("nadis/job: fanout reassignment outcome unknown")
-	ErrFanoutReassignmentCapacityExhausted  = errors.New("nadis/job: fanout capacity reassignment quota exhausted")
-	ErrFanoutReassignmentCapacityEscapeUsed = errors.New("nadis/job: fanout capacity target loss escape already used")
+	ErrFanoutReassignmentClosed            = errors.New("nadis/job: fanout reassignment admission closed")
+	ErrFanoutReassignmentVerification      = errors.New("nadis/job: fanout reassignment verification unavailable")
+	ErrFanoutReassignmentStale             = errors.New("nadis/job: fanout reassignment is stale")
+	ErrFanoutReassignmentRecord            = errors.New("nadis/job: fanout reassignment record rejected")
+	ErrFanoutReassignmentExpired           = errors.New("nadis/job: fanout reassignment target window expired")
+	ErrFanoutReassignmentUnknown           = errors.New("nadis/job: fanout reassignment outcome unknown")
+	ErrFanoutReassignmentCapacityExhausted = errors.New("nadis/job: fanout capacity reassignment quota exhausted")
 )
 
 //go:embed lua/reassign_fanout_shard.lua
 var reassignFanoutShardScript string
 
-// FanoutReassignmentResult 记录当前桶确认的新分配代次与时刻；投递仍须观察当前分片。
+// FanoutReassignmentResult 记录当前桶确认的分配代次、时刻与能力等待状态；只有建立新代次后才进入投递。
 type FanoutReassignmentResult struct {
-	AssignmentEpoch int64
-	AssignmentCount int32
-	RedisNow        int64
+	AssignmentEpoch    int64
+	AssignmentCount    int32
+	RedisNow           int64
+	AwaitingCapability bool
 }
 
 // ReassignFanoutShard 业务作用：撤销能力等待或容量耗尽分片的旧收件和截止责任，再为当前相容执行器建立同一物理分片的新代次。
 // 参数说明：
 // - ctx：存活且剩余最多30秒的总预算，覆盖布局、当前登记、同桶写入及解释。
 // - request：同一私有运行实例冻结的失败或容量改派意图，要求原目标、原代次及当前新目标仍成立。
-// 返回：确认的新代次及故障分配计数，或容量配额耗尽等确定结果。发送后结局不明时保留未决，须按原持久证据核对。
+// 返回：已建立新代次、已退出原目标进入能力等待或确定拒绝。发送后结局不明时保留未决，须按原持久证据核对。
 func (p *RuntimeProfile) ReassignFanoutShard(ctx context.Context, request *FanoutReassignmentRequest) (result FanoutReassignmentResult, err error) {
 	if p == nil || p.state == nil {
 		return result, ErrRuntimeProfile
@@ -79,7 +79,13 @@ func (p *RuntimeProfile) ReassignFanoutShard(ctx context.Context, request *Fanou
 		return result, err
 	}
 	started := time.Now()
-	target, targetErr := s.verifyFanoutReassignmentTarget(ctx, request)
+	var target FanoutReassignmentTargetDescription
+	var targetErr error
+	if request.description.Target.NodeIdentity == "" {
+		target, targetErr = s.verifyFanoutCapacityWait(ctx, request)
+	} else {
+		target, targetErr = s.verifyFanoutReassignmentTarget(ctx, request)
+	}
 	if targetErr != nil {
 		completed = true
 		return result, targetErr
@@ -235,8 +241,6 @@ func parseFanoutReassignmentReply(raw any, request *FanoutReassignmentRequest, t
 				return empty, ErrFanoutReassignmentStale
 			case "CAPACITY_ROUTE_EXHAUSTED":
 				return empty, ErrFanoutReassignmentCapacityExhausted
-			case "CAPACITY_ESCAPE_USED":
-				return empty, ErrFanoutReassignmentCapacityEscapeUsed
 			case "DEADLINE_EXPIRED", "RETENTION_LIMIT":
 				return empty, ErrFanoutReassignmentExpired
 			case "LIMIT", "IDENTITY_MISMATCH", "STORAGE_MISMATCH", "FENCING_REGRESSION", "INTENT_MISMATCH", "INCOMPLETE":
@@ -244,20 +248,33 @@ func parseFanoutReassignmentReply(raw any, request *FanoutReassignmentRequest, t
 			}
 		}
 	}
-	if len(fields) != 4 || code != "OK" {
+	waiting := code == "WAITING"
+	if len(fields) != 4 || (code != "OK" && !waiting) {
+		return empty, ErrFanoutReassignmentUnknown
+	}
+	d := request.description
+	expectedEpoch, expectedCount := d.NextAssignmentEpoch, d.NextAssignmentCount
+	if waiting {
+		if request.capacityReady == nil || d.Arguments[9] != "CAPACITY_TARGET_LOST" ||
+			(d.Target.NodeIdentity != "" && d.Observed.AssignmentCount < request.profile.description.Config.FanoutMaxAssignments) {
+			return empty, ErrFanoutReassignmentUnknown
+		}
+		expectedEpoch, expectedCount = d.Observed.AssignmentEpoch, d.Observed.AssignmentCount
+	} else if d.Target.NodeIdentity == "" {
 		return empty, ErrFanoutReassignmentUnknown
 	}
 	epoch, epochErr := fanoutDueNumber(fields[1])
 	count, countErr := fanoutDueNumber(fields[2])
 	now, nowErr := fanoutDueNumber(fields[3])
-	if epochErr != nil || countErr != nil || nowErr != nil || epoch != request.description.NextAssignmentEpoch ||
-		count != int64(request.description.NextAssignmentCount) || now < request.bucketObservedAt ||
+	if epochErr != nil || countErr != nil || nowErr != nil || epoch != expectedEpoch ||
+		count != int64(expectedCount) || now < request.bucketObservedAt ||
 		now-target.RedisNow < -drift || now-target.RedisNow > budget+drift || now >= target.ValidUntil-drift {
 		return empty, ErrFanoutReassignmentUnknown
 	}
 	return FanoutReassignmentResult{
-		AssignmentEpoch: epoch,
-		AssignmentCount: int32(count),
-		RedisNow:        now,
+		AssignmentEpoch:    epoch,
+		AssignmentCount:    int32(count),
+		RedisNow:           now,
+		AwaitingCapability: waiting,
 	}, nil
 }

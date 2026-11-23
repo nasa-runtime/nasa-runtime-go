@@ -402,8 +402,15 @@ for seq = 0, total - 1 do
             executed = history or state == 'RUNNING'
             if history then
                 -- 大摘要不进入投递材料，只核对封闭字段与共同输入上限，避免节点保留配置差异扩张或阻断历史观察。
-                if field(key, 'resultCode', 5) ~= 'RETRY' or redis.call('HEXISTS', key, 'resultSummary') ~= 1
-                        or redis.call('HSTRLEN', key, 'resultSummary') > 16777216 or redis.call('HLEN', key) ~= 37 + capacityFields then
+                local summary = redis.call('HEXISTS', key, 'resultSummary') == 1
+                local retry = summary and field(key, 'resultCode', 5) == 'RETRY'
+                    and redis.call('HSTRLEN', key, 'resultSummary') <= 16777216
+                local expired = state == 'RECEIVED' and field(key, 'errorType', 13) == 'LEASE_EXPIRED'
+                local bareExpiry = expired and not summary and redis.call('HEXISTS', key, 'resultCode') == 0
+                local fields = bareExpiry and 1 or (expired and 3 or 2)
+                -- 原生过期撤权可能没有业务结果；已有结果必须来自上一次完整重试，两种形态都依赖下方的原执行与 Ready 事实。
+                if (not bareExpiry and (not retry or expired and attempt <= 1))
+                        or redis.call('HLEN', key) ~= 35 + fields + capacityFields then
                     return {failure or 'STORAGE_MISMATCH'}
                 end
             end

@@ -1509,6 +1509,8 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 还有尝试次数时，`REASSIGN_ON_FAILURE` 转 `AWAITING_CAPABILITY` 并唤醒原根。其它策略转 `RECEIVED`，在原 Ready 索引安排退避后唤醒。耗尽次数的分片进入 `DEAD`。最后一片完成时，回执可交付桶终态和保留期限。已有独立保护意图的取消根继续由原取消流程发布桶终态，普通根回填由独立入口执行。`ErrFanoutRecoveryUnknown` 表示需要核对持久结果，`ErrFanoutRecoveryUnsettled` 表示同一分片还保留部分迁移的意图。
 
+其它分片的投递和完成可采用已撤权分片的 `LEASE_EXPIRED` 重试记录。该记录须有原执行尝试、原 fencing、接收历史和匹配的 Ready 分数，且原租约和回执索引已经退出。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

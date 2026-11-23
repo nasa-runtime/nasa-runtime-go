@@ -513,11 +513,20 @@ for position = 0, total - 1 do
             end
             if state == 'RECEIVED' or state == 'RUNNING' then
                 local history = state == 'RECEIVED' or rowAttempt > 1
-                if history and (field(key, 'resultCode', 5) ~= 'RETRY' or redis.call('HEXISTS', key, 'resultSummary') ~= 1
-                        or redis.call('HSTRLEN', key, 'resultSummary') > 16777216) then
-                    return {failure or 'STORAGE_MISMATCH'}
+                local fields = 0
+                if history then
+                    local summary = redis.call('HEXISTS', key, 'resultSummary') == 1
+                    local retry = summary and field(key, 'resultCode', 5) == 'RETRY'
+                        and redis.call('HSTRLEN', key, 'resultSummary') <= 16777216
+                    local expired = state == 'RECEIVED' and field(key, 'errorType', 13) == 'LEASE_EXPIRED'
+                    local bareExpiry = expired and not summary and redis.call('HEXISTS', key, 'resultCode') == 0
+                    -- 到期的兄弟片仍未结算；完整重试或真实撤权历史必须和当前空租约及 Ready 点联合成立。
+                    if not bareExpiry and (not retry or expired and rowAttempt <= 1) then
+                        return {failure or 'STORAGE_MISMATCH'}
+                    end
+                    fields = bareExpiry and 1 or (expired and 3 or 2)
                 end
-                if redis.call('HLEN', key) ~= 35 + (history and 2 or 0) + extra then
+                if redis.call('HLEN', key) ~= 35 + fields + extra then
                     return {'STORAGE_MISMATCH'}
                 end
                 if state == 'RECEIVED' then

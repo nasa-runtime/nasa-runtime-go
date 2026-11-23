@@ -53,14 +53,8 @@ func parseFanoutRootWatchReply(raw any, root *FanoutRootRecord, entry FanoutDueR
 	}
 	state, err := ParseFanoutRootState(name)
 	errorType, textOK := fields[7].(string)
-	if err != nil || !textOK || len(errorType) > 128 {
+	if err != nil || !textOK || !validFanoutRootErrorType(errorType) {
 		return FanoutRootWatchDescription{}, ErrFanoutRootWatchUnknown
-	}
-	for i := range len(errorType) {
-		b := errorType[i]
-		if (b < 'A' || b > 'Z') && (b < '0' || b > '9') && b != '_' {
-			return FanoutRootWatchDescription{}, ErrFanoutRootWatchUnknown
-		}
 	}
 	var numbers [4]int64
 	for i := range numbers {
@@ -73,9 +67,9 @@ func parseFanoutRootWatchReply(raw any, root *FanoutRootRecord, entry FanoutDueR
 	if now < observedAt || now < entry.DueAt || reconciled > now {
 		return FanoutRootWatchDescription{}, ErrFanoutRootWatchUnknown
 	}
-	terminal := state == FanoutRootSucceeded || state == FanoutRootPartialFailed || state == FanoutRootFailed || state == FanoutRootCancelled
+	terminal := fanoutRootTerminalResult(state)
 	cleanup := state == FanoutRootCleaning || state == FanoutRootCleaned
-	if (terminal || cleanup) && (expiry <= 0 || expiry < reconciled) || !terminal && !cleanup && (expiry != 0 || reconciled != 0) {
+	if (terminal || cleanup) && expiry <= 0 || !terminal && !cleanup && (expiry != 0 || reconciled != 0) {
 		return FanoutRootWatchDescription{}, ErrFanoutRootWatchUnknown
 	}
 	if code == "ADVANCE_REQUIRED" {
@@ -84,7 +78,7 @@ func parseFanoutRootWatchReply(raw any, root *FanoutRootRecord, entry FanoutDueR
 			return FanoutRootWatchDescription{}, ErrFanoutRootWatchUnknown
 		}
 	} else if reconciled != 0 {
-		if !terminal || next != expiry || expiry < reconciled {
+		if !terminal || next != expiry {
 			return FanoutRootWatchDescription{}, ErrFanoutRootWatchUnknown
 		}
 	} else if (!terminal && state != FanoutRootCommitted && state != FanoutRootWaitingChildren) || now > MaxPersistentInteger-interval || next != now+interval {

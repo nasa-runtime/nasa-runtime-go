@@ -113,7 +113,7 @@ end
 if active and (committed <= 0 or committed > now or nextField < committed) then
     return {'STORAGE_MISMATCH'}
 end
-if (terminal or cleanup) and (expiry <= 0 or reconciled > expiry)
+if (terminal or cleanup) and expiry <= 0
         or not terminal and not cleanup and (expiry ~= 0 or reconciled ~= 0) then
     return {'STORAGE_MISMATCH'}
 end
@@ -127,6 +127,7 @@ if coordinate or protectedCancel then
     -- 建立、取消及清理流程先使用自身持久凭据收敛，看门入口不能覆盖其中的动作分数。
     code = 'ADVANCE_REQUIRED'
 elseif terminal and reconciled > 0 then
+    -- 对账可能晚于保留期限，沿旧截止立即交由回收流程，不为迟到回填续期。
     next = expiry
 else
     if now > maximum - interval then

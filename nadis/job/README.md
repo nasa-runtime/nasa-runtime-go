@@ -1471,6 +1471,12 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 调用使用最多30秒的存活预算。`ErrFanoutRootWatchUnknown` 表示需要复验根字段和索引后决定如何继续。受管上下文在该状态下先关闭新工作准入，已进入真实调用的责任持续到回执和诊断退出。普通根结果回填和对账各使用独立持久证据。
 
+## Fanout 桶内终态观察
+
+`profile.ReadFanoutTerminal(ctx, fanoutID)`复验运行声明和原根定位，在同一个桶内读取全部原序分片的终态。根状态、五类结果计数、分片身份、实际完成时刻和 GC 期限须相互一致，每个分片的租约、回执和 Ready 索引均须退出。读取范围由原分片总数和冻结运行参数共同约束。
+
+根缺席或未终态时返回空结果。`ErrFanoutTerminalCoordination`提示已有独立控制流程应先处理。`FanoutTerminalRecord.Description()`可显式取得普通根定位、已核对的终态、取消及错误归因、计数和保留期限。观察只读取控制字段，普通根回填与桶内对账仍需分别复验并执行。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

@@ -424,7 +424,7 @@ for position = 0, total - 1 do
         local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or reassignedClass) and startDelay or nil
         local leaseDuration = state == 'RUNNING' and duration or nil
         if not publishedRow or (state ~= 'AWAITING_RECEIPT' and not receiveDelay) or policy ~= 'REASSIGN_ON_FAILURE'
-                or not reassignedHandoff(key, epoch, fence, now, deliveredTimes[position], timeout, receiptScore,
+                or not reassignedHandoff(key, epoch, fence, now, deliveredTimes[position], timeout, receiptRetries, receiptScore,
                     readyScore, leaseScore, receiveDelay, leaseDuration, state) then
             return {failure or 'STORAGE_MISMATCH'}
         end

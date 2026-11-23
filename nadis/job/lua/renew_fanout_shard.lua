@@ -157,9 +157,12 @@ if not committed or not maximumWait then
 end
 if epoch > 0 then
     local timeout = integer(field(root, 'fanoutReceiptTimeoutMs', 16), false)
+    local retryLimit = integer(field(root, 'fanoutReceiptMaxRetries', 16), true)
+    local retries = integer(field(shard, 'receiptRetryCount', 16), true)
     local receiptUntil = integer(field(shard, 'receiptDeadlineAt', 16), false)
     -- 当前执行者须沿本代次的真实接收窗口持权，旧目标的截止不能作为当前租约材料。
-    if not received or not timeout or not receiptUntil or receiptUntil - timeout < committed or receiptUntil - timeout > received then
+    if not received or not timeout or not receiptUntil or not retryLimit or retryLimit > 2147483647 or not retries or retries > retryLimit
+            or receiptUntil - committed < timeout * (retries + 1) or receiptUntil - timeout > received then
         return {failure or 'STORAGE_MISMATCH'}
     end
 end

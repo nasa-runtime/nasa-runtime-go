@@ -113,7 +113,8 @@ local nowText = string.format('%.0f', now)
 local member = ARGV[1] .. ':' .. ARGV[2]
 local fenceText = field(root, 'fence:' .. ARGV[2], 16)
 local fence = reassignmentInteger(fenceText)
-if (fenceText and (not fence or fence < 1)) or not reassignedHandoff(shard, epoch, fence, now, committed, timeout,
+local receiptLimit = reassignmentInteger(field(root, 'fanoutReceiptMaxRetries', 16))
+if (fenceText and (not fence or fence < 1)) or not reassignedHandoff(shard, epoch, fence, now, committed, timeout, receiptLimit,
         redis.call('ZSCORE', receipts, member), redis.call('ZSCORE', ready, member), redis.call('ZSCORE', leases, member)) then
     return {'RECORD'}
 end

@@ -1443,6 +1443,8 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 同一初始assignment（epoch为0、assignmentCount为1）的`receiptRetryCount`和`receiptDeadlineAt`随真实重发保留，后续`Accept`、`Start`、`NewReceivedStartRequest`、`DeferForCapacity`、`DeliverFanoutBatch`、`Renew`及`Finish`共同遵守原消息、目标与冻结根策略。计数为规范非负int32：零次时截止必须等于原投递批次的初次截止，正数时当前截止必须严格晚于初次截止；普通策略不得超过根ReceiptMaxRetries，STRICT_SNAPSHOT可沿有界计数继续。只增加计数、只推进截止、倒退截止或错配索引不能成为完整接续材料。
 
+改派代次保留当前消息与当前接收截止。接续核对本根的重发限额、当前接收索引和足够容纳各次接收窗口的时间，首次投递账仍用于绑定原物理片。当前目标接收后，Ready、领取、续租、同批投递和完成按本代次历史继续。重发只用于唤醒，重新接收仍需完整验证当前声明及持久消息。
+
 AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后移除receipt成员，接收、容量等待、业务RETRY、再次领取和终态均不清零原回执历史。原投递批次仍绑定最初消息及初次截止，已经重发的兄弟分片可与后续批次投递、只读采用及其它分片完成并存。未投递片必须保持零次且无inbox消息或回执截止；完成仍逐片核对实际状态、计数、fence、owner和token，不以合法兄弟代替当前片的证明。
 
 通知只提供原定位。`FanoutNotificationConsumer.Process`重新读取当前记录，从AWAITING_RECEIPT持久接收，或从当前RECEIVED形成领取请求；可见后由同一受管执行域取得容量、运行Handler、自动续租并提交完成。手工保留的旧请求若与当前计数或截止不符会拒绝，宿主须重新观察并构造新请求；原请求本身不被改写。纯RECEIVED定位保留历史，不授予执行权，最终桶仍复验同次当前材料及原等待和目标窗口。

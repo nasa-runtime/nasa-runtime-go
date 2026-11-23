@@ -23,6 +23,7 @@ local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, CANCELL
 -- - now：本次操作的 Redis 毫秒时刻。
 -- - initialAt：原首投持久账中的消息时刻。
 -- - receiptTimeout：本批原接收等待窗口。
+-- - receiptLimit：该根允许同一分配继续发送通知的次数。
 -- - receiptScore：本片当前接收索引分数或缺席。
 -- - readyScore：本片当前待领取索引分数或缺席。
 -- - leaseScore：本片当前租约索引分数或缺席。
@@ -30,7 +31,7 @@ local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, CANCELL
 -- - leaseDuration：观察正在执行的代次时需提供原租约窗口；其它状态传 nil。
 -- - observedState：观察或领取时提供的持久状态，用于区分 Ready 唤醒、同代次业务重试与终态。
 -- 返回：当前改派控制字段与其索引完整时为 true，仅读取有限控制字段，不确认消息或刷新租约。
-local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptScore, readyScore, leaseScore,
+local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptLimit, receiptScore, readyScore, leaseScore,
         receiveDelay, leaseDuration, observedState)
     local assignments = reassignmentInteger(field(key, 'assignmentCount', 16))
     local attempt = reassignmentInteger(field(key, 'attempt', 16))
@@ -38,11 +39,13 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     local startup = field(key, 'targetStartupId', 128)
     local heartbeat = reassignmentInteger(field(key, 'targetHeartbeatRevision', 16))
     local wakeups = reassignmentInteger(field(key, 'readyWakeupCount', 16))
+    local retries = reassignmentInteger(field(key, 'receiptRetryCount', 16))
     if not epoch or epoch < 1 or not assignments or assignments < 1 or assignments > 2147483647
             or assignments - 1 > epoch or not attempt or attempt > 2147483647 or not heartbeat or heartbeat < 1
             or not node or not string.match(node, '^[A-Za-z0-9][A-Za-z0-9._:-]*$') or not string.find(node, ':', 1, true)
             or not startup or not string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
-            or field(key, 'receiptRetryCount', 1) ~= '0' or not wakeups or wakeups > 2147483647
+            or not receiptLimit or receiptLimit > 2147483647 or not retries or retries > receiptLimit
+            or not wakeups or wakeups > 2147483647
             or (wakeups > 0 and (not observedState or receiveDelay == nil)) then
         return false
     end
@@ -67,6 +70,11 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     end
     local id, deadlineText = field(key, 'inboxMessageId', 41), field(key, 'receiptDeadlineAt', 16)
     local deadline = reassignmentInteger(deadlineText)
+    -- 本代次首次通知不早于原首投，每次重发都要消耗完整接收窗口。当前截止不足以容纳计数时拒绝接续。
+    if id ~= '' and (not streamId(id) or not deadline or deadline - initialAt < receiptTimeout * (retries + 1)
+            or deadline - now > receiptTimeout) then
+        return false
+    end
     local receivedAt, visible, initialVisible
     if receiveDelay == nil then
         if leaseDuration or terminalState or retryToken or readyScore
@@ -75,18 +83,17 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
             return false
         end
         if id == '' then
-            if deadlineText ~= '' or receiptScore then
+            if deadlineText ~= '' or receiptScore or retries ~= 0 then
                 return false
             end
-        elseif not streamId(id) or not deadline or deadline <= initialAt or deadline - now > receiptTimeout
-                or tonumber(receiptScore) ~= deadline then
+        elseif tonumber(receiptScore) ~= deadline then
             return false
         end
     else
         receivedAt = reassignmentInteger(field(key, 'receivedAt', 16))
         visible = reassignmentInteger(field(key, 'startVisibleAt', 16))
         -- 本代次的可见点必须源于当前目标接收；运行或结束后不能再留有 Ready 唤醒。
-        if receiptScore or not streamId(id) or not deadline or deadline - receiptTimeout < initialAt
+        if receiptScore or id == '' or not deadline
                 or not receivedAt or receivedAt < deadline - receiptTimeout or receivedAt > now
                 or receivedAt > maximum - receiveDelay or not visible
                 or ((leaseDuration or terminalState) and readyScore)

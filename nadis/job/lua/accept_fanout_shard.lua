@@ -266,7 +266,7 @@ local maximumReceipts = integer(p.Root.fanoutReceiptMaxRetries, true)
 if not receiptCount or receiptCount > 2147483647 or not currentReceiptDeadline
         or not maximumReceipts or maximumReceipts > 2147483647
         or (p.Root.failurePolicy ~= 'STRICT_SNAPSHOT' and receiptCount > maximumReceipts)
-        or (reassigned and (receiptCount ~= 0 or currentReceiptDeadline - timeout < deliveredAt or currentReceiptDeadline - timeout > now))
+        or (reassigned and (currentReceiptDeadline - timeout < deliveredAt or currentReceiptDeadline - timeout > now))
         or (not reassigned and receiptCount == 0 and currentReceiptDeadline ~= receiptDeadline)
         or (not reassigned and receiptCount > 0 and currentReceiptDeadline <= receiptDeadline) then
     return {'STORAGE_MISMATCH'}

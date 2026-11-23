@@ -104,7 +104,8 @@ func (s *runtimeProfileState) reassignedDeliveryPacket(root *FanoutRootRecord, s
 		r.FailurePolicy != FanoutReassignOnFailure || r.FanoutID != row.FanoutID || r.RootRunID != row.RootRunID || r.Bucket != row.Bucket ||
 		r.WorkerName != row.WorkerName || r.ContractRevision != row.ContractRevision || r.SchemaID != row.SchemaID || r.WireCodec != row.WireCodec ||
 		r.ShardTotal != row.ShardTotal || row.AssignmentEpoch <= 0 || row.AssignmentCount <= 0 || row.Seq < 0 || row.Seq >= int64(r.DeliveryCursor) ||
-		row.Owner != "" || row.AttemptToken != "" || row.LeaseUntil != 0 || row.ReceiptRetryCount != 0 || row.ReadyWakeupCount != 0 {
+		row.Owner != "" || row.AttemptToken != "" || row.LeaseUntil != 0 || row.ReadyWakeupCount != 0 ||
+		row.ReceiptRetryCount < 0 || row.ReceiptRetryCount > r.ReceiptMaxRetries || row.InboxMessageID == "" && row.ReceiptRetryCount != 0 {
 		return nil, nil, ErrFanoutDeliveryRequest
 	}
 	k := &Keyspace{state: s.layout.keyspace}

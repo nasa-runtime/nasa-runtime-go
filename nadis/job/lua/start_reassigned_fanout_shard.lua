@@ -27,7 +27,7 @@ do
         return {failure or 'STORAGE_MISMATCH'}
     end
     local duration = running and lease or nil
-    if not reassignedHandoff(shard, epoch, fences[seq], now, deliveredAt, timeout,
+    if not reassignedHandoff(shard, epoch, fences[seq], now, deliveredAt, timeout, maximumReceipts,
             receipt, readyScore, leaseScore, delay, duration, p.SeenState) then
         return {failure or 'STORAGE_MISMATCH'}
     end

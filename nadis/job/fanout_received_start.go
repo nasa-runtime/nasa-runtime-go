@@ -28,7 +28,7 @@ func (c *FanoutHandlerCatalog) NewReceivedStartRequest(notification *FanoutNotif
 		o.Attempt < 0 || o.Attempt >= n.receiver.definition.description.MaxAttempts {
 		return nil, ErrFanoutStartRequest
 	}
-	if reassigned && (o.ReceiptRetryCount != 0 || int64(o.AssignmentCount)-1 > o.AssignmentEpoch) {
+	if reassigned && int64(o.AssignmentCount)-1 > o.AssignmentEpoch {
 		return nil, ErrFanoutStartRequest
 	}
 	if o.AttemptToken == "" {

@@ -118,7 +118,7 @@ local requestedEpoch, assignments = integer(ARGV[3], true), integer(ARGV[25], fa
 local reassigned = requestedEpoch and requestedEpoch > 0
 if not total or total > 1024 or not seq or seq >= total or not requestedEpoch or not assignments
         or assignments > 2147483647 or assignments - 1 > requestedEpoch
-        or (reassigned and (ARGV[7] ~= 'REASSIGN_ON_FAILURE' or oldReceiptCount ~= 0))
+        or (reassigned and ARGV[7] ~= 'REASSIGN_ON_FAILURE')
         or not maxWakeups or maxWakeups > 2147483647 or not baseDelay or not maxDelay or baseDelay > maxDelay
         or not maxWait or not batch or batch > 1024 or not maxPayload or maxPayload > 16777216
         or not rootAttempt or rootAttempt > 2147483647 or not oldCount or oldCount > 2147483647 or not oldDeadline
@@ -358,7 +358,7 @@ if not at or at < delivered or at > now or not visible or visible < at
         or (policy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptRetries)
         or (not reassigned and (receiptCount == 0 and deadline ~= originalDeadline
             or receiptCount > 0 and deadline <= originalDeadline))
-        or (reassigned and (receiptCount ~= 0 or deadline - timeout < delivered or deadline - timeout > at))
+        or (reassigned and (deadline - timeout < delivered or deadline - timeout > at))
         or field(shard, 'receivedByExecutorId', #receiver) ~= receiver
         or field(shard, 'originExecutorId', #ARGV[36]) ~= ARGV[36]
         or field(shard, 'targetHeartbeatRevision', #ARGV[37]) ~= ARGV[37]
@@ -446,7 +446,7 @@ local historicalMessageExit
 if reassigned then
     -- PENDING_REASSIGNMENT
     -- 原根只固定初投物理位置；当前唤醒须沿本代次退避或首次交接的真实 Ready、接收者及已退出权威。
-    if not reassignedHandoff(shard, currentEpoch, integer(fence, false), now, delivered, timeout, receiptScore,
+    if not reassignedHandoff(shard, currentEpoch, integer(fence, false), now, delivered, timeout, receiptRetries, receiptScore,
             readyScore, leaseScore, baseDelay, nil, state) or redis.call('HSTRLEN', shard, 'resultSummary') > maxSummary then
         return {failure or 'STORAGE_MISMATCH'}
     end

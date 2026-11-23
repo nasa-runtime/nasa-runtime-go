@@ -8,7 +8,8 @@ do
             or redis.call('HEXISTS', shard, 'fanoutRedeliveryPending') == 1
             or redis.call('HEXISTS', shard, 'fanoutLeaseRecoveryIntent') == 1
             or redis.call('HEXISTS', shard, 'cancelRequestedAt') == 1
-            or not reassignedHandoff(shard, epoch, fences[seq], now, deliveredAt, timeout, receipt, readyScore, leaseScore, receiveDelay) then
+            or not reassignedHandoff(shard, epoch, fences[seq], now, deliveredAt, timeout, maximumReceipts,
+                receipt, readyScore, leaseScore, receiveDelay) then
         -- 当前消息、旧 fence 与待接收证据必须同时成立，不采用部分写入或其它代次的控制材料。
         return {failure or 'STORAGE_MISMATCH'}
     end

@@ -94,7 +94,7 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 	reassigned := r.description.Notification.AssignmentEpoch > 0
 	// 首次分配可保留真实回执重发历史；新代次沿当前持久收件窗口独立复验。
 	if r.description.ReceiptRetryCount < 0 || r.description.ReadyWakeupCount != 0 ||
-		(!reassigned && r.description.AssignmentCount != 1) || (reassigned && r.description.ReceiptRetryCount != 0) {
+		!reassigned && r.description.AssignmentCount != 1 {
 		return nil, ErrFanoutAcceptRequestBinding
 	}
 	s := c.state.profile

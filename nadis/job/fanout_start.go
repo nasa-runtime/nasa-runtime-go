@@ -48,7 +48,6 @@ func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRe
 	reassigned := r.description.Notification.AssignmentEpoch > 0
 	// 改派后的 Ready 唤醒沿当前代次接收历史复验，只有已接收入口能携带已观察到的唤醒计数。
 	if (!reassigned && r.description.AssignmentCount != 1) || r.description.ReceiptRetryCount < 0 ||
-		(reassigned && r.description.ReceiptRetryCount != 0) ||
 		!startRequest.receivedOrigin && r.description.ReadyWakeupCount != 0 {
 		return nil, ErrFanoutStartRequestBinding
 	}

@@ -21,6 +21,7 @@ type FanoutRootSweepResult struct {
 	WaitingHandoffs        int
 	MissingWorker          int
 	NativeWatchesAdopted   int
+	CreationsExpired       int
 }
 
 // SweepRoots 业务作用：推进同桶到期根看门，接续已提交的普通根交接与待发批次，恢复分片能力等待并对账普通根。
@@ -89,6 +90,16 @@ func (s *fanoutMonitorState) sweepRoot(ctx context.Context, layout *Layout, due 
 		result.Stale++
 		return nil
 	case FanoutRootWatchAdvanceRequired:
+		if watched.State == FanoutRootCreating {
+			expired, err := s.expireWatchedNativeFanoutCreation(ctx, due.description.Bucket, watched)
+			if err != nil {
+				return err
+			}
+			if expired {
+				result.CreationsExpired++
+				return nil
+			}
+		}
 		result.AdvanceRequired++
 		return nil
 	}

@@ -85,6 +85,10 @@ for i, name in ipairs(identity) do
         return {overLimit and 'LIMIT' or 'STALE'}
     end
 end
+-- 原生超时可能已经关闭创建入口而尚未发布全部终态。保留未决，禁止看门移动索引或开放下一动作。
+if redis.call('HEXISTS', root, 'nativeCreationTimeoutPendingAt') == 1 then
+    return {'UNSETTLED'}
+end
 local state = field('state', 16)
 local reason = field('cancelReason', 4096) or ''
 local errorType = field('errorType', 128) or ''

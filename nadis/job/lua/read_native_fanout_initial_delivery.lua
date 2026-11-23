@@ -189,30 +189,73 @@ if not event then
     return {'RECORD'}
 end
 
--- runningPrefix 业务作用：由原目标的实际运行权及历史消息时序证明已领取的前缀，保留当前执行权。
+-- claimedPrefix 业务作用：由原目标的接收、领取和持久 fence 识别已经执行的原代次。
 -- 参数说明：
 -- - shard：已经定位到原序号、来源和 epoch 的分片记录。
 -- - coordinate：原物理序号。
--- - member：原根及序号对应的桶索引成员。
 -- - receiver：由原冻结目标节点和启动代次组成的执行器。
 -- - attempt：该原分片的当前执行尝试。
 -- - messageAt：原消息 ID 的实际毫秒部分。
--- 返回：当前接收、owner、fence 和真实租约全部相符时为真。
-local function runningPrefix(shard, coordinate, member, receiver, attempt, messageAt)
+-- 返回：原执行开始时刻；接收、尝试或 fence 不相符时为空。
+local function claimedPrefix(shard, coordinate, receiver, attempt, messageAt)
     local received = integer(field(shard, 'receivedAt', 16))
     local started = integer(field(shard, 'startedAt', 16))
     local token = integer(field(shard, 'attemptToken', 16))
     local fence = integer(field(root, 'fence:' .. coordinate, 16))
-    local lease = integer(field(shard, 'leaseUntil', 16))
-    -- 原领取先发布封闭的执行权，再卸载收件；旧租约、错误 owner 或并存 Ready 都不能代替旧消息。
-    return attempt > 0 and attempt <= 2147483647 and received and received >= messageAt and received <= now
+    if attempt > 0 and attempt <= 2147483647 and received and received >= messageAt and received <= now
         and started and started >= received and started <= now and token and token >= attempt and fence == token
-        and lease and lease > now and tonumber(redis.call('ZSCORE', leases, member)) == lease
-        and not redis.call('ZSCORE', ready, member) and field(shard, 'receivedByExecutorId', #receiver) == receiver
-        and field(shard, 'owner', #receiver) == receiver and not oversized
+        and field(shard, 'receivedByExecutorId', #receiver) == receiver and not oversized then
+        return started
+    end
+    return nil
+end
+
+local outcomes = {
+    SUCCEEDED = {counter = 'successCount', codes = {SUCCESS = true}},
+    FAILED = {counter = 'failedCount', codes = {FAIL_PERMANENT = true, TIMEOUT = true}},
+    DEAD = {counter = 'deadCount', codes = {RETRY = true, LEASE_EXPIRED = true}},
+    SKIPPED = {counter = 'skippedCount', codes = {SKIPPED = true}},
+    CANCELLED = {counter = 'cancelledCount', codes = {CANCELLED = true}},
+}
+
+-- settledPrefix 业务作用：确认同代次已释放执行权且进入原生重试或终态，供剩余首投沿原游标推进。
+-- 参数说明：
+-- - shard：已经核对身份和原收件的物理分片。
+-- - state：当前分片状态。
+-- - member：用于核对 Ready 与租约的原索引成员。
+-- - attempt：已经持久发布的执行次数。
+-- - started：由真实接收和 fence 证明的开始时刻，未领取时为空。
+-- - messageAt：原首投消息毫秒。
+-- 返回：当前退权和结果类别一致时为真，存在旧 owner 或冲突索引时拒绝。
+local function settledPrefix(shard, state, member, attempt, started, messageAt)
+    -- 已完成或退权的分片不得保留旧执行权，Ready 只能承接仍未结束的重试。
+    if (attempt > 0 and not started) or field(shard, 'owner', 0) ~= '' or field(shard, 'leaseUntil', 0) ~= ''
+            or redis.call('ZSCORE', leases, member) then
+        return false
+    end
+    local code = field(shard, 'resultCode', 16)
+    local reason = field(shard, 'errorType', 128)
+    local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
+    local readyScore = redis.call('ZSCORE', ready, member)
+    if oversized or (summary and redis.call('HSTRLEN', shard, 'resultSummary') > 16777216) then
+        return false
+    end
+    if state == 'RECEIVED' then
+        local visible = integer(field(shard, 'startVisibleAt', 16))
+        local retry = code == 'RETRY' and summary and (not reason or reason == 'LEASE_EXPIRED' and attempt > 1)
+        local expired = reason == 'LEASE_EXPIRED' and not code and not summary
+        return started and visible and visible >= started and tonumber(readyScore) == visible and (retry or expired) and not oversized
+    end
+    local finished = integer(field(shard, 'finishedAt', 16))
+    local outcome = outcomes[state]
+    local expired = state == 'DEAD' and code == 'LEASE_EXPIRED' and reason == 'LEASE_EXPIRED'
+    return outcome and outcome.codes[code] and not readyScore and finished and finished <= now
+        and finished >= (started or messageAt) and (summary or expired)
+        and (started or state == 'SKIPPED' or state == 'CANCELLED') and not oversized
 end
 
 local rows, encodedBytes = {}, 0
+local terminalCounts = {}
 for seq = 0, total - 1 do
     local shard, inbox = KEYS[5 + 2 * seq], KEYS[6 + 2 * seq]
     local coordinate = tostring(seq)
@@ -263,9 +306,24 @@ for seq = 0, total - 1 do
                 or (shardState ~= 'AWAITING_RECEIPT' and score) or oversized then
             return {'RECORD'}
         end
-        local running = shardState == 'RUNNING' and runningPrefix(shard, coordinate, member, target .. ':' .. startup, attempt, messageAt)
-        if shardState == 'RUNNING' and not running then
-            return {'RECORD'}
+        local receiver = target .. ':' .. startup
+        local started = attempt > 0 and claimedPrefix(shard, coordinate, receiver, attempt, messageAt)
+        local terminal = outcomes[shardState]
+        if shardState == 'RUNNING' then
+            local lease = integer(field(shard, 'leaseUntil', 16))
+            -- 原领取先发布执行权再卸载收件，当前租约与原分片 fence 都成立才能继续其兄弟分片。
+            if not started or not lease or lease <= now or tonumber(redis.call('ZSCORE', leases, member)) ~= lease
+                    or redis.call('ZSCORE', ready, member) or field(shard, 'owner', #receiver) ~= receiver or oversized then
+                return {'RECORD'}
+            end
+        elseif terminal or (shardState == 'RECEIVED' and attempt > 0) then
+            if not settledPrefix(shard, shardState, member, attempt, started, messageAt) then
+                return {'RECORD'}
+            end
+            if terminal then
+                local name = terminal.counter
+                terminalCounts[name] = (terminalCounts[name] or 0) + 1
+            end
         end
         local messages = redis.call('XRANGE', inbox, message, message, 'COUNT', 1)
         if #messages == 1 and messages[1][1] == message then
@@ -276,8 +334,9 @@ for seq = 0, total - 1 do
                 return {'RECORD'}
             end
         else
-            -- 原生 XDEL 保留 Stream 历史。当前持权和精确的原生成 ID 同时成立才接受原收件已卸载。
-            if not running or #messages ~= 0 or not retiredInitialMessage(inbox, message) then
+            -- 卸载的旧正文由实际领取和当前状态共同作证，不能借历史重新开放该分片的执行权。
+            local executed = started and (shardState == 'RUNNING' or shardState == 'RECEIVED' or terminal)
+            if not executed or #messages ~= 0 or not retiredInitialMessage(inbox, message) then
                 return {'RECORD'}
             end
         end
@@ -295,6 +354,18 @@ for seq = 0, total - 1 do
         end
         rows[seq + 1] = {coordinate, target, startup, heartbeat, execution, origin}
     end
+end
+local terminalTotal = 0
+for _, outcome in pairs(outcomes) do
+    local count = terminalCounts[outcome.counter] or 0
+    -- 按终态类别复核原根计数，半聚合或总和相同但类别错位均不能解锁兄弟分片。
+    if integer(field(root, outcome.counter, 16)) ~= count then
+        return {'RECORD'}
+    end
+    terminalTotal = terminalTotal + count
+end
+if terminalTotal >= total or oversized then
+    return {'RECORD'}
 end
 -- NATIVE_INITIAL_DELIVERY_WRITE
 return {'OK', string.format('%.0f', now), committedText, string.format('%.0f', creation), event, tostring(endCursor), rows}

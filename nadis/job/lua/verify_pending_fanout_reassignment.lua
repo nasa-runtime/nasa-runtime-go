@@ -15,10 +15,10 @@ end
 
 local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, CANCELLED = 5}
 
--- reassignedHandoff 业务作用：核对改派代次的持久状态，使同批兄弟独立推进并按物理结果计数。
+-- reassignedHandoff 业务作用：核对改派代次或已撤销目标的持久状态，使同批兄弟独立推进并按物理结果计数。
 -- 参数说明：
 -- - key：本桶已经核对原物理身份和负载预算的分片 HASH。
--- - epoch：由分片当前字段读出的正代次。
+-- - epoch：当前持久代次；原分配已撤销进入能力等待时允许零。
 -- - fence：原根保留的最近一次物理执行权威。
 -- - now：本次操作的 Redis 毫秒时刻。
 -- - initialAt：原首投持久账中的消息时刻。
@@ -27,9 +27,9 @@ local reassignedTerminalCounters = {SUCCEEDED = 1, FAILED = 2, DEAD = 3, CANCELL
 -- - receiptScore：本片当前接收索引分数或缺席。
 -- - readyScore：本片当前待领取索引分数或缺席。
 -- - leaseScore：本片当前租约索引分数或缺席。
--- - receiveDelay：已接收的代次须提供原接收至 Ready 的确定间隔；无此参数时仅接受待接收形态。
+-- - receiveDelay：已接收的代次须提供原接收至 Ready 的确定间隔；待接收或能力等待时传 nil。
 -- - leaseDuration：观察正在执行的代次时需提供原租约窗口；其它状态传 nil。
--- - observedState：观察或领取时提供的持久状态，用于区分 Ready 唤醒、同代次业务重试与终态。
+-- - observedState：观察或领取时提供的持久状态，用于区分能力等待、Ready、同代次业务重试与终态。
 -- 返回：当前改派控制字段与其索引完整时为 true，仅读取有限控制字段，不确认消息或刷新租约。
 local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeout, receiptLimit, receiptScore, readyScore, leaseScore,
         receiveDelay, leaseDuration, observedState)
@@ -40,13 +40,14 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     local heartbeat = reassignmentInteger(field(key, 'targetHeartbeatRevision', 16))
     local wakeups = reassignmentInteger(field(key, 'readyWakeupCount', 16))
     local retries = reassignmentInteger(field(key, 'receiptRetryCount', 16))
-    if not epoch or epoch < 1 or not assignments or assignments < 1 or assignments > 2147483647
+    local awaitingCapability = observedState == 'AWAITING_CAPABILITY'
+    if not epoch or epoch < 0 or (epoch == 0 and not awaitingCapability) or not assignments or assignments < 1 or assignments > 2147483647
             or assignments - 1 > epoch or not attempt or attempt > 2147483647 or not heartbeat or heartbeat < 1
             or not node or not string.match(node, '^[A-Za-z0-9][A-Za-z0-9._:-]*$') or not string.find(node, ':', 1, true)
             or not startup or not string.match(startup, '^[A-Za-z0-9][A-Za-z0-9._:-]*$')
             or not receiptLimit or receiptLimit > 2147483647 or not retries or retries > receiptLimit
             or not wakeups or wakeups > 2147483647
-            or (wakeups > 0 and (not observedState or receiveDelay == nil)) then
+            or (wakeups > 0 and not awaitingCapability and (not observedState or receiveDelay == nil)) then
         return false
     end
     local receiver = node .. ':' .. startup
@@ -75,6 +76,10 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     end
     local id, deadlineText = field(key, 'inboxMessageId', 41), field(key, 'receiptDeadlineAt', 16)
     local deadline = reassignmentInteger(deadlineText)
+    -- 能力等待已退出旧通知，历史计数仅说明曾经调度，不能让旧收件、可见或租约责任重新出现。
+    if awaitingCapability and (receiveDelay or id ~= '' or deadlineText ~= '' or receiptScore) then
+        return false
+    end
     -- 本代次首次通知不早于原首投，每次重发都要消耗完整接收窗口。当前截止不足以容纳计数时拒绝接续。
     if id ~= '' and (not streamId(id) or not deadline or deadline - initialAt < receiptTimeout * (retries + 1)
             or deadline - now > receiptTimeout) then
@@ -88,7 +93,7 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
             return false
         end
         if id == '' then
-            if deadlineText ~= '' or receiptScore or retries ~= 0 then
+            if deadlineText ~= '' or receiptScore or (retries ~= 0 and not awaitingCapability) then
                 return false
             end
         elseif tonumber(receiptScore) ~= deadline then
@@ -123,6 +128,9 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     local history = field(key, 'startedAt', 16)
     local startedAt = reassignmentInteger(history)
     local reason = field(key, 'errorType', 19)
+    if awaitingCapability and reason ~= 'NO_CAPABLE_EXECUTOR' then
+        return false
+    end
     local summary = redis.call('HEXISTS', key, 'resultSummary') == 1
     if summary and redis.call('HSTRLEN', key, 'resultSummary') > 16777216 then
         return false
@@ -187,11 +195,11 @@ local function reassignedHandoff(key, epoch, fence, now, initialAt, receiptTimeo
     local escaped = field(key, 'capacityTargetLostEscapeUsed', 1)
     -- 路由累计不得超出实际代次。短期计数和封锁时刻只随尚未执行的分配保留，不能充当当前租约或终态证据。
     if (routeTotal and (not totalRoutes or totalRoutes < 1 or totalRoutes > epoch))
-            or (routeCount and (leaseDuration or terminalState or not currentRoutes or currentRoutes < 1
+            or (routeCount and (leaseDuration or terminalState or awaitingCapability or not currentRoutes or currentRoutes < 1
                 or not totalRoutes or currentRoutes > totalRoutes))
             or (routeBlocked and (not currentRoutes or not blockedAt
                 or blockedAt < math.max(initialAt, startedAt or initialAt) or blockedAt > now))
-            or (escaped and escaped ~= '1') then
+            or (escaped and (escaped ~= '1' or epoch == 0)) then
         return false
     end
     local plan = field(key, 'shardPlanDigest', 64)

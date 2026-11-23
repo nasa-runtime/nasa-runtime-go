@@ -377,12 +377,15 @@ for seq = 0, total - 1 do
         return {failure or 'STORAGE_MISMATCH'}
     end
     local executed = false
-    if reassigned then
+    local awaitingCapability = state == 'AWAITING_CAPABILITY' and field(key, 'errorType', 19) == 'NO_CAPABLE_EXECUTOR'
+    if reassigned or awaitingCapability then
         -- 首投账仍指向旧代次，本片分类须与根计数一致后才能沿原游标投递其它分片。
         local class = reassignedTerminalCounters[state]
         local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or class) and startDelay or nil
         local leaseDuration = state == 'RUNNING' and lease or nil
-        if (state ~= 'AWAITING_RECEIPT' and not receiveDelay) or not reassignedHandoff(key, epoch, fences[seq], now, tonumber(published[3]),
+        if not published or p.Root.failurePolicy ~= 'REASSIGN_ON_FAILURE'
+                or (state ~= 'AWAITING_RECEIPT' and not receiveDelay and not awaitingCapability)
+                or not reassignedHandoff(key, epoch, fences[seq], now, tonumber(published[3]),
                 tonumber(p.ReceiptTimeout), receiptLimit, score, readyScore, leaseScore, receiveDelay, leaseDuration, state) then
             return {failure or 'STORAGE_MISMATCH'}
         end

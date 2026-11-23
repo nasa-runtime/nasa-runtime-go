@@ -393,6 +393,7 @@ for position = 0, total - 1 do
     local capacityAt = capacityText and integer(capacityText, false) or nil
     local wakeups = integer(field(key, 'readyWakeupCount', 16), true)
     local receiptCount = integer(field(key, 'receiptRetryCount', 16), true)
+    local awaitingCapability = state == 'AWAITING_CAPABILITY' and field(key, 'errorType', 19) == 'NO_CAPABLE_EXECUTOR'
     local cancelledBeforeExecution = state == 'CANCELLED' and redis.call('HEXISTS', key, 'cancelBatchIntentDigest') == 1
     local executionHistory = rowAttempt and rowAttempt > 0 and (state == 'RECEIVED' or state == 'RUNNING' or state == 'AWAITING_CAPABILITY'
         or state == 'SUCCEEDED' or state == 'FAILED' or state == 'DEAD' or state == 'CANCELLED')
@@ -406,7 +407,8 @@ for position = 0, total - 1 do
             or (policy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptRetries)
             or not wakeups or wakeups > 2147483647
             or (capacityText and (not capacityAt or capacityAt > now or (state ~= 'RECEIVED' and not cancelledBeforeExecution)))
-            or (not capacityText and wakeups ~= 0 and state ~= 'RECEIVED' and not executionHistory and not cancelledBeforeExecution)
+            or (not capacityText and wakeups ~= 0 and state ~= 'RECEIVED' and not executionHistory
+                and not cancelledBeforeExecution and not awaitingCapability)
             or field(key, 'originExecutorId', #origin) ~= origin
             or not integer(field(key, 'targetHeartbeatRevision', 16), false)
             or field(key, 'shardPlanDigest', 64) ~= planDigest
@@ -418,12 +420,12 @@ for position = 0, total - 1 do
     local publishedRow = position < cursor
     local currentReceiptDeadline = publishedRow and integer(field(key, 'receiptDeadlineAt', 16), false) or nil
     local reassignedClass
-    if epoch > 0 then
+    if epoch > 0 or awaitingCapability then
         -- 改派兄弟仍是同一物理分片；先证实本代次的结果或当前责任，再与根计数逐类对账。
         reassignedClass = reassignedTerminalCounters[state]
         local receiveDelay = (state == 'RECEIVED' or state == 'RUNNING' or reassignedClass) and startDelay or nil
         local leaseDuration = state == 'RUNNING' and duration or nil
-        if not publishedRow or (state ~= 'AWAITING_RECEIPT' and not receiveDelay) or policy ~= 'REASSIGN_ON_FAILURE'
+        if not publishedRow or (state ~= 'AWAITING_RECEIPT' and not receiveDelay and not awaitingCapability) or policy ~= 'REASSIGN_ON_FAILURE'
                 or not reassignedHandoff(key, epoch, fence, now, deliveredTimes[position], timeout, receiptRetries, receiptScore,
                     readyScore, leaseScore, receiveDelay, leaseDuration, state) then
             return {failure or 'STORAGE_MISMATCH'}
@@ -491,7 +493,7 @@ for position = 0, total - 1 do
             return {failure or 'STORAGE_MISMATCH'}
         end
         actualCounters[5] = actualCounters[5] + 1
-    elseif epoch > 0 then
+    elseif epoch > 0 or awaitingCapability then
         if reassignedClass then
             actualCounters[reassignedClass] = actualCounters[reassignedClass] + 1
         end

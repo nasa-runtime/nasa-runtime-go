@@ -499,18 +499,19 @@ end
 -- 参数说明：
 -- - inbox：同一稳定节点的已声明共享 Stream。
 -- - targetPosition：该节点原本承接的分片序号。
--- - currentMessage：改派分片的新代次消息，当前必须仍可读取。
+-- - currentMessage：改派分片的新代次消息定位，可保留其已实际卸载历史。
 -- 返回：区分当前改派与原兄弟的物理证据，历史数量、坐标或内容缺席不相符时整体拒绝。
 local function sharedPublishedInbox(inbox, targetPosition, currentMessage)
     if not streamTime(currentMessage) then
         return nil
     end
     if targetPosition >= cursor then
-        -- 原兄弟尚未首投，只能看到已经核对的当前改派消息占用这一个物理 Stream。
-        if alternateInboxRejection(inbox, currentMessage, false) then
+        -- 原兄弟尚未首投，当前 Stream 只能属于已核对的改派，是否真实领取由本序进一步裁决。
+        local rejection, removed = alternateInboxRejection(inbox, currentMessage, true)
+        if rejection then
             return nil
         end
-        return {current = currentMessage}
+        return {current = currentMessage, currentRemoved = removed}
     end
     local own = KEYS[5 + 2 * targetPosition]
     if redis.call('TYPE', own).ok ~= 'hash' or field(own, 'assignmentEpoch', 16) ~= '0'
@@ -523,17 +524,31 @@ local function sharedPublishedInbox(inbox, targetPosition, currentMessage)
     end
     local originals = redis.call('XRANGE', inbox, original, original, 'COUNT', 1)
     local replacements = redis.call('XRANGE', inbox, currentMessage, currentMessage, 'COUNT', 1)
-    if #replacements ~= 1 or replacements[1][1] ~= currentMessage or redis.call('XLEN', inbox) ~= #originals + 1 then
+    if redis.call('XLEN', inbox) ~= #originals + #replacements then
         return nil
     end
     local generated, deleted, added = initialInboxHistory(inbox)
     local latest = earlierStreamID(original, currentMessage) and currentMessage or original
     local originalRemoved = #originals == 0
-    -- 两次加入且没有额外记录才能区分共享 Stream 中的两项责任。原分片的本序验证仍负责证明合法领取。
-    if generated ~= latest or deleted ~= (originalRemoved and original or '0-0') or tonumber(added) ~= 2 then
+    local currentRemoved = #replacements == 0
+    local expectedDeletion = '0-0'
+    if originalRemoved and currentRemoved then
+        expectedDeletion = latest
+    elseif originalRemoved then
+        expectedDeletion = original
+    elseif currentRemoved then
+        expectedDeletion = currentMessage
+    end
+    -- 两次加入且无额外记录才能区分共享 Stream 的两项责任。每个分片在本序另证实际持权或已退出。
+    if generated ~= latest or deleted ~= expectedDeletion or tonumber(added) ~= 2 then
         return nil
     end
-    return {current = currentMessage, original = original, originalRemoved = originalRemoved}
+    return {
+        current = currentMessage,
+        currentRemoved = currentRemoved,
+        original = original,
+        originalRemoved = originalRemoved,
+    }
 end
 
 -- expiredInitialTarget 业务作用：确认真实退权已经成对唤醒看门，允许其它分片继续原首投。
@@ -690,9 +705,10 @@ for seq = 0, total - 1 do
             if siblingPosition then
                 if replacement then
                     local proof = sharedPublications[siblingPosition]
-                    if not proof or proof.source ~= seq or proof.current ~= message or executedCurrent then
+                    if not proof or proof.source ~= seq or proof.current ~= message then
                         return {'RECORD'}
                     end
+                    removed = proof.currentRemoved
                 else
                     rejection = sharedPendingInboxRejection(publicationInbox, siblingPosition)
                 end

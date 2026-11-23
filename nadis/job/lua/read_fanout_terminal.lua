@@ -90,6 +90,10 @@ end
 if ARGV[7] == 'FAILED' and committed == 0 and errorType == 'FANOUT_CREATE_TIMEOUT' then
     return {'COORDINATION'}
 end
+if ARGV[7] == 'CANCELLED' and committed == 0 then
+    -- 提交前取消可以留下真实缺位和旧占位，由创建协调路径核对原范围。
+    return {'COORDINATION'}
+end
 if not committed or committed <= 0 or finished < committed then
     return {'STORAGE_MISMATCH'}
 end

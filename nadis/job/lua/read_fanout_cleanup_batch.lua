@@ -83,6 +83,10 @@ if status == 'FAILED' and field(root, 'errorType', 128) == 'FANOUT_CREATE_TIMEOU
     -- 原创建超时根的分片可能尚未全部写入，只有创建流程掌握其部分写范围。
     return {'COORDINATION'}
 end
+if status == 'CANCELLED' and integer(field(root, 'committedAt', 16) or '0') == 0 then
+    -- 未提交范围的缺位与旧终态占位不同于已发布分片，沿原创建协调入口回收。
+    return {'COORDINATION'}
+end
 local stamp = redis.call('TIME')
 local seconds, micros = tonumber(stamp[1]), tonumber(stamp[2])
 if not seconds or not micros or seconds < 0 or seconds % 1 ~= 0 or seconds > math.floor(maximum / 1000)

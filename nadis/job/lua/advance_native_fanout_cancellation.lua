@@ -67,7 +67,11 @@ if redis.call('HEXISTS', root, 'cancelIntentDigest') == 1
         or redis.call('HEXISTS', root, 'commitIntentDigest') == 1 then
     return {'CONTRACT'}
 end
-local committed = integer(field(root, 'committedAt', 16))
+local committedText = field(root, 'committedAt', 16)
+if not oversized and (not committedText or committedText == '0') and not writing then
+    return {'UNCOMMITTED'}
+end
+local committed = integer(committedText)
 if not committed or committed <= 0 or field(root, 'createdShardCount', 16) ~= ARGV[7] then
     return {oversized and 'RECORD' or 'CONTRACT'}
 end

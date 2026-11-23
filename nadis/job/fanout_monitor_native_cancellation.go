@@ -9,6 +9,9 @@ import (
 //go:embed lua/advance_native_fanout_cancellation.lua
 var advanceNativeFanoutCancellationScript string
 
+//go:embed lua/advance_native_fanout_creation_cancel.lua
+var advanceNativeFanoutCreationCancelScript string
+
 // sweepNativeFanoutCancellation 业务作用：按原生根关闭后的当前游标执行一个到期批次，保留其它取消合同。
 // 参数说明：
 // - ctx：当前根看门的剩余期限。
@@ -127,31 +130,40 @@ func (s *runtimeProfileState) runNativeFanoutCancellation(ctx context.Context, r
 		return false, ErrFanoutCancelBatchRead
 	}
 	fields, ok := raw.([]any)
-	if ok && len(fields) == 1 {
-		return false, nativeFanoutCancellationRefusal(fields[0], ErrFanoutCancelBatchRecord)
-	}
-	if !ok || len(fields) != 2 || fields[0] != "TARGETS" {
+	if !ok || len(fields) == 0 {
 		return false, ErrFanoutCancelBatchRecord
 	}
-	targets, ok := fields[1].([]any)
-	if !ok || len(targets) != int(count) {
-		return false, ErrFanoutCancelBatchRecord
-	}
-	args[15] = "APPLY"
-	for _, value := range targets {
-		target, ok := value.(string)
-		if !ok {
+	script := advanceNativeFanoutCancellationScript
+	if len(fields) == 1 {
+		if fields[0] != "UNCOMMITTED" {
+			return false, nativeFanoutCancellationRefusal(fields[0], ErrFanoutCancelBatchRecord)
+		}
+		// 未提交取消没有发布收件的资格，同桶只复验初始物理记录和未建位置。
+		script = advanceNativeFanoutCreationCancelScript
+	} else {
+		if len(fields) != 2 || fields[0] != "TARGETS" {
 			return false, ErrFanoutCancelBatchRecord
 		}
-		inbox := keys[0]
-		if target != "" {
-			inbox, err = k.FanoutInbox(root.FanoutID, target)
-			if err != nil {
+		targets, ok := fields[1].([]any)
+		if !ok || len(targets) != int(count) {
+			return false, ErrFanoutCancelBatchRecord
+		}
+		args[15] = "APPLY"
+		for _, value := range targets {
+			target, ok := value.(string)
+			if !ok {
 				return false, ErrFanoutCancelBatchRecord
 			}
+			inbox := keys[0]
+			if target != "" {
+				inbox, err = k.FanoutInbox(root.FanoutID, target)
+				if err != nil {
+					return false, ErrFanoutCancelBatchRecord
+				}
+			}
+			keys = append(keys, inbox)
+			args = append(args, target)
 		}
-		keys = append(keys, inbox)
-		args = append(args, target)
 	}
 	if err := layoutCallContext(ctx); err != nil {
 		return false, err
@@ -161,7 +173,7 @@ func (s *runtimeProfileState) runNativeFanoutCancellation(ctx context.Context, r
 	}
 	// 目标只用于派生明确的同桶 inbox；删除前再次核对持久归属、实际消息和当前 owner。
 	*sent = true
-	raw, err = s.layout.source.client.Eval(ctx, advanceNativeFanoutCancellationScript, keys, args...).Result()
+	raw, err = s.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if err != nil {
 		return false, ErrFanoutCancelApplyUnknown
 	}

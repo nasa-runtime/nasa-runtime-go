@@ -125,6 +125,7 @@ func (s *fanoutMonitorState) sweepWaitingEntry(ctx context.Context, layout *Layo
 type nativeFanoutWaitingProof struct {
 	shardTotal int64
 	ordinaryAt int64
+	due        int64
 	protected  int64
 	bucketAt   int64
 	intent     string
@@ -196,7 +197,7 @@ func (s *runtimeProfileState) progressDueNativeFanoutWaiting(ctx context.Context
 	if budget <= 0 {
 		return result, ErrLayoutContext
 	}
-	proof, err := s.readDueNativeFanoutRun(ctx, k, run, due, observed)
+	proof, err := s.readDueNativeFanoutRun(ctx, k, run, due, observed, false)
 	if err != nil {
 		return result, err
 	}
@@ -218,15 +219,18 @@ func (s *runtimeProfileState) progressDueNativeFanoutWaiting(ctx context.Context
 	return result, s.finishProtectedNativeAbsence(ctx, k, run, proof, budget, pending)
 }
 
-// readDueNativeFanoutRun 业务作用：确认原普通截止和控制权仍属于同一原生创建或等待尝试。
+// readDueNativeFanoutRun 业务作用：核对原生普通创建或等待的当前截止及控制权，删除收敛还须核对同一任务的删除责任。
 // 参数说明：
 // - ctx：当前普通读及后续保护的共同期限。
 // - k：原普通槽的键派生入口。
 // - run：从原普通分片读取的尝试和快照身份。
 // - due：原等待索引给出的真实截止。
 // - observed：原扫描已确认的到期时刻。
-// 返回：本次普通确认时刻、原物理范围及独立保护摘要；不发布信号或变更普通根。
-func (s *runtimeProfileState) readDueNativeFanoutRun(ctx context.Context, k *Keyspace, run RunRecordDescription, due, observed int64) (*nativeFanoutWaitingProof, error) {
+// - deleted：由原 reaping 持久候选发起时为真，直接读取已到期的当前原截止。
+// 返回：普通确认时刻、原截止、原物理范围和保护摘要，或当前固定拒绝。
+func (s *runtimeProfileState) readDueNativeFanoutRun(ctx context.Context, k *Keyspace, run RunRecordDescription, due, observed int64,
+	deleted bool,
+) (*nativeFanoutWaitingProof, error) {
 	index, indexErr := k.Shard(run.Shard)
 	key, keyErr := k.Run(run.Shard, run.RunID)
 	definition, definitionErr := k.Job(run.Shard, run.JobName)
@@ -244,6 +248,12 @@ func (s *runtimeProfileState) readDueNativeFanoutRun(ctx context.Context, k *Key
 	keys := []string{key, index.Waiting, index.Leases, index.Running, index.Fences, definition.Definition, index.Visible, definition.WaitQueue}
 	args := []any{run.RunID, run.JobName, run.Qualifier, run.FanoutID, run.SnapshotID, attempt, run.AttemptToken, run.Owner,
 		cutoff, strconv.FormatInt(observed, 10), state, strconv.FormatInt(run.CreateDeadlineAt, 10)}
+	fieldCount := 3
+	if deleted {
+		keys = append(keys, index.Reaping)
+		args = append(args, "JOB_DELETED")
+		fieldCount++
+	}
 	raw, err := s.layout.source.client.Eval(ctx, readDueNativeFanoutWaitScript, keys, args...).Result()
 	if ctx.Err() != nil {
 		return nil, ErrLayoutContext
@@ -255,7 +265,7 @@ func (s *runtimeProfileState) readDueNativeFanoutRun(ctx context.Context, k *Key
 	if ok && len(fields) == 1 {
 		return nil, initialDeliveryReadRejection(fields[0])
 	}
-	if !ok || len(fields) != 3 || fields[0] != "OK" {
+	if !ok || len(fields) != fieldCount || fields[0] != "OK" {
 		return nil, ErrFanoutInitialDeliveryRecord
 	}
 	total, totalErr := fanoutDueNumber(fields[1])
@@ -263,11 +273,19 @@ func (s *runtimeProfileState) readDueNativeFanoutRun(ctx context.Context, k *Key
 	if totalErr != nil || total <= 0 || total > int64(s.description.Config.FanoutMaxMembers) || nowErr != nil || now < observed {
 		return nil, ErrFanoutInitialDeliveryRecord
 	}
+	if deleted {
+		due, err = fanoutDueNumber(fields[3])
+		if err != nil || due <= 0 || due > now {
+			return nil, ErrFanoutInitialDeliveryRecord
+		}
+		cutoff = strconv.FormatInt(due, 10)
+	}
 	intent := framedJobDigest(run.Qualifier, run.Namespace, run.FanoutID, run.RunID, run.JobName, attempt,
 		run.SnapshotID, strconv.FormatInt(total, 10), cutoff, run.AttemptToken, run.Owner)
 	return &nativeFanoutWaitingProof{
 		shardTotal: total,
 		ordinaryAt: now,
+		due:        due,
 		intent:     hex.EncodeToString(intent[:]),
 	}, nil
 }

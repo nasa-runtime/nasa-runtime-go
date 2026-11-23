@@ -1,4 +1,4 @@
--- 业务作用：按普通槽已确认的显式信号或等待到期关闭同一原生桶的新执行权，并安排当前取消看门。
+-- 业务作用：按普通槽已确认的协作信号、等待到期或删除约束关闭同一原生桶的新执行权，并安排当前取消看门。
 -- KEYS：原根、看门索引、桶完成流。ARGV：同一普通尝试的身份、原截止、时钟预算与显式取消原因。
 -- 返回：本次保护、已有相容保护或确定拒绝。分片撤销由后续取消批次处理。
 local maximum = 9007199254740991
@@ -33,7 +33,7 @@ local function integer(value)
     return nil
 end
 
-local requested = #ARGV == 13 and ARGV[13] == 'CANCEL_REQUESTED'
+local requested = #ARGV == 13 and (ARGV[13] == 'CANCEL_REQUESTED' or ARGV[13] == 'JOB_DELETED')
 if #KEYS ~= 3 or (#ARGV ~= 12 and not requested) then
     return {'RECORD'}
 end

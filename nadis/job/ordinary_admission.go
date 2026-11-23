@@ -42,6 +42,7 @@ func protectOrdinaryUnknown(ctx context.Context, err error) {
 		err != ErrRunRenewUnknown &&
 		err != ErrRunFinishUnknown &&
 		err != ErrRunDeferUnknown &&
+		err != ErrMarkedReapUnknown &&
 		err != ErrFanoutRootPrepareUnknown &&
 		err != ErrFanoutBeginUnknown &&
 		err != ErrFanoutAddShardsUnknown &&

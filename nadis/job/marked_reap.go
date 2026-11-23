@@ -88,6 +88,10 @@ func (p *RuntimeProfile) ReapMarkedJob(ctx context.Context, shard uint32) (resul
 				err = ErrMarkedReapUnknown
 			}
 		}
+		if err == ErrMarkedReapUnknown {
+			// 已有部分普通收敛事实时保留原待办，节点先封闭新准入再报告。
+			protectOrdinaryUnknown(ctx, err)
+		}
 		s.observeMarkedReap(result, err)
 	}()
 	s.recoverMarkedReapCapacity()

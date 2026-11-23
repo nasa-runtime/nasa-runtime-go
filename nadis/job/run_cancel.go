@@ -200,7 +200,7 @@ func (s *runtimeProfileState) confirmNativeRunCancel(ctx context.Context, run Ru
 			Code: RunCancelOK,
 		},
 	}
-	return result, s.startNativeRunCancellation(ctx, nativeFanoutCancellationScope{
+	code, err := s.startNativeFanoutCancellation(ctx, nativeFanoutCancellationScope{
 		run:      run,
 		total:    total,
 		due:      due,
@@ -208,6 +208,10 @@ func (s *runtimeProfileState) confirmNativeRunCancel(ctx context.Context, run Ru
 		budget:   budget,
 		reason:   "CANCEL_REQUESTED",
 	})
+	if err == ErrFanoutTerminalCoordination && code == "" {
+		return result, nil
+	}
+	return result, err
 }
 
 // parseRunCancelReply 业务作用：完整解释取消结局，协作信号不能被推断为业务已退出或终态已经完成。

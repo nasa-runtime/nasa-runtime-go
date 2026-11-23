@@ -42,7 +42,7 @@ func (s *runtimeProfileState) protectNativeFanoutCancellation(ctx context.Contex
 		run.Qualifier, strconv.FormatInt(scope.total, 10), run.SnapshotID, strconv.FormatInt(scope.due, 10), strconv.FormatInt(scope.observed, 10),
 		strconv.FormatInt(drift, 10), strconv.FormatInt(scope.budget, 10),
 	}
-	if scope.reason == "CANCEL_REQUESTED" {
+	if scope.reason != "WAIT_TIMEOUT" {
 		args = append(args, scope.reason)
 	}
 	if err := layoutCallContext(ctx); err != nil {
@@ -83,14 +83,14 @@ func (s *runtimeProfileState) protectNativeFanoutCancellation(ctx context.Contex
 	return code, now, nil
 }
 
-// startNativeRunCancellation 业务作用：普通信号确定后关闭其原生桶，并提交首个有界取消范围。
+// startNativeFanoutCancellation 业务作用：普通协作信号或删除约束确定后关闭其原生桶，并提交首个有界取消范围。
 // 参数说明：
 // - ctx：普通和桶动作共用的原期限与来源额度。
 // - scope：刚在普通槽确认的同一尝试、范围、时刻和取消原因。
-// 返回：缺席、终态、已经关闭或本次首批已确认时为 nil，不能确认的桶写入保留责任并返回错误。
-func (s *runtimeProfileState) startNativeRunCancellation(ctx context.Context, scope nativeFanoutCancellationScope) error {
+// 返回：首次保护或沿用原保护的类别；缺席和终态交还原协调入口，写入未确认时保留持久责任。
+func (s *runtimeProfileState) startNativeFanoutCancellation(ctx context.Context, scope nativeFanoutCancellationScope) (string, error) {
 	if err := s.readFanoutDeliveryMarkers(ctx); err != nil {
-		return err
+		return "", err
 	}
 	var pending error
 	sent, batchReturned := false, false
@@ -107,18 +107,15 @@ func (s *runtimeProfileState) startNativeRunCancellation(ctx context.Context, sc
 	k := &Keyspace{state: s.layout.keyspace}
 	code, observed, err := s.protectNativeFanoutCancellation(ctx, k, scope, &pending)
 	if pending != nil {
-		return ErrRunCancelUnknown
-	}
-	if err == ErrFanoutTerminalCoordination {
-		return nil
+		return "", ErrRunCancelUnknown
 	}
 	if err != nil || code != "OK" {
-		return err
+		return code, err
 	}
 	run := scope.run
 	bucket, err := k.FanoutBucket(run.FanoutID)
 	if err != nil {
-		return ErrRunCancelInput
+		return "", ErrRunCancelInput
 	}
 	// 只对本次确定开启的游标发送首批，已有取消采用发起者的原因和当前游标。
 	_, err = s.runNativeFanoutCancellation(ctx, FanoutRootRecordDescription{
@@ -139,10 +136,10 @@ func (s *runtimeProfileState) startNativeRunCancellation(ctx context.Context, sc
 	batchReturned = true
 	if err == ErrFanoutCancelApplyUnknown {
 		pending = err
-		return ErrRunCancelUnknown
+		return "", ErrRunCancelUnknown
 	}
 	if err == ErrFanoutCancelBatchStale {
-		return nil
+		return code, nil
 	}
-	return err
+	return code, err
 }

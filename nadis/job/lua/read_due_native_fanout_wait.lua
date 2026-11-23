@@ -1,5 +1,5 @@
--- 业务作用：从当前普通槽确认原生创建或子任务等待确实到期，交付同一尝试的有界定位。
--- KEYS：Run、waiting、leases、running、fences、定义、visible 和 waitq。ARGV：本轮同一普通尝试与原扫描时刻。
+-- 业务作用：从普通槽确认原生创建或子任务等待到期，并在删除收敛时核对当前删除 fence。
+-- KEYS：Run、waiting、leases、running、fences、定义、visible、waitq，可附 reaping。ARGV：原尝试、观察时刻和收敛原因。
 -- 返回：原分片数及普通时刻，或确定退出、独立合同及原记录拒绝。全程保留普通创建责任。
 local maximum = 9007199254740991
 local run, waiting, leases, running, fences, definition, visible, queue = unpack(KEYS)
@@ -34,7 +34,8 @@ local function integer(value)
     return nil
 end
 
-if #KEYS ~= 8 or #ARGV ~= 12 then
+local deleting = #KEYS == 9 and #ARGV == 13 and ARGV[13] == 'JOB_DELETED'
+if not deleting and (#KEYS ~= 8 or #ARGV ~= 12) then
     return {'RECORD'}
 end
 local creating = ARGV[11] == 'FANOUT_CREATING'
@@ -58,14 +59,17 @@ for _, name in ipairs({'fanoutIntentDigest', 'fanoutWaitingIntentDigest', 'fanou
         return {'CONTRACT'}
     end
 end
-local names = {'runId', 'jobName', 'schedulerQualifier', 'fanoutId', 'snapshotId', 'rootAttempt', 'attemptToken', 'owner',
-    creating and 'createDeadlineAt' or 'waitDeadlineAt'}
+local names = {'runId', 'jobName', 'schedulerQualifier', 'fanoutId', 'snapshotId', 'rootAttempt', 'attemptToken', 'owner'}
 for i, name in ipairs(names) do
     if field(run, name, #ARGV[i]) ~= ARGV[i] then
         return {oversized and 'RECORD' or 'STALE'}
     end
 end
-local due, token = integer(ARGV[9]), integer(ARGV[7])
+local cutoff = field(run, creating and 'createDeadlineAt' or 'waitDeadlineAt', deleting and 16 or #ARGV[9])
+if not deleting and cutoff ~= ARGV[9] then
+    return {oversized and 'RECORD' or 'STALE'}
+end
+local due, token = integer(cutoff), integer(ARGV[7])
 local observed = integer(ARGV[10])
 local count = integer(field(run, 'shardTotal', 16))
 local fence = integer(field(fences, ARGV[2], 16))
@@ -73,7 +77,8 @@ local runRevision = integer(field(run, 'definitionRevision', 16))
 local revision = integer(field(definition, 'definitionRevision', 16))
 local occupied = field(running, ARGV[2], 32)
 local created = integer(ARGV[12])
-if not count or count < 1 or count > 1024 or not due or due <= 0 or not observed or observed < due or not token or token <= 0
+if not count or count < 1 or count > 1024 or not due or due <= 0 or not observed or (not deleting and observed < due)
+        or not token or token <= 0
         or not fence or fence < token or (occupied == ARGV[1] and fence ~= token)
         or not runRevision or runRevision <= 0 or not revision or revision < runRevision
         or field(run, 'attempt', 16) ~= ARGV[6] or field(definition, 'jobName', #ARGV[2]) ~= ARGV[2]
@@ -86,6 +91,22 @@ end
 if tonumber(redis.call('ZSCORE', waiting, ARGV[1])) ~= due then
     return {'STALE'}
 end
+if deleting then
+    -- 删除或重新登记可以与扫描竞争，所以破坏桶执行权之前重新确认原修订仍在删除 fence 内。
+    local reapingKind = redis.call('TYPE', KEYS[9]).ok
+    local definitionState = field(definition, 'state', 32)
+    local deletedText = field(definition, 'deletedRevision', 16) or '-1'
+    local deletedRevision = deletedText == '-1' and -1 or integer(deletedText)
+    if oversized or (reapingKind ~= 'set' and reapingKind ~= 'none') or not deletedRevision or deletedRevision > revision
+            or (definitionState ~= 'DELETED' and definitionState ~= 'ENABLED' and definitionState ~= 'DISABLED'
+                and definitionState ~= 'PAUSED' and definitionState ~= 'CONFLICT') then
+        return {'RECORD'}
+    end
+    if reapingKind == 'none' or redis.call('SISMEMBER', KEYS[9], ARGV[2]) == 0
+            or (definitionState ~= 'DELETED' and runRevision > deletedRevision) then
+        return {'STALE'}
+    end
+end
 local stamp = redis.call('TIME')
 local seconds, micros = tonumber(stamp[1]), tonumber(stamp[2])
 if not seconds or seconds < 0 or seconds % 1 ~= 0 or seconds > math.floor(maximum / 1000)
@@ -93,8 +114,14 @@ if not seconds or seconds < 0 or seconds % 1 ~= 0 or seconds > math.floor(maximu
     return {'RECORD'}
 end
 local now = seconds * 1000 + math.floor(micros / 1000)
--- 普通原截止已经由本槽真实时刻确认，否则不能发起桶保护。
+-- 原截止已到才可转移普通删除责任。早到或时钟回退不会关闭桶。
 if now < observed or now > maximum then
     return {'RECORD'}
+end
+if deleting then
+    if now < due then
+        return {'STALE'}
+    end
+    return {'OK', string.format('%.0f', count), string.format('%.0f', now), cutoff}
 end
 return {'OK', string.format('%.0f', count), string.format('%.0f', now)}

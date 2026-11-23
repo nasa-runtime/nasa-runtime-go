@@ -203,10 +203,13 @@ local function reassignedHandoff(key, policy, epoch, fence, now, initialAt, rece
         end
         terminalFields = 2 + (summary and 1 or 0) + (cancellation and 1 or 0)
     elseif retryToken then
-        -- Ready 退避必须在真实执行之后；兄弟只承认等待责任，领取者另按定义校验重试间隔。
+        local expired = reason == 'LEASE_EXPIRED'
+        local bareExpiry = expired and not summary and not result
+        -- 退避必须晚于本代次真实执行。原生撤权可以没有业务结果，保留的 RETRY 摘要只能来自更早的完整尝试。
         if attempt == 0 or not startedAt or startedAt < receivedAt or startedAt > now or startedAt >= visible
                 or (capacityAt and capacityAt < startedAt)
-                or reason or result ~= 'RETRY' or not summary then
+                or (reason and not expired)
+                or (not bareExpiry and (result ~= 'RETRY' or not summary or (expired and attempt <= 1))) then
             return false
         end
     elseif (attempt == 0 and (history ~= nil or fence))

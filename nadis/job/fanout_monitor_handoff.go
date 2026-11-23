@@ -9,13 +9,17 @@ import (
 // resumeFanoutRootWaiting 业务作用：对已按时完成桶提交的原根接续普通槽等待交接，防止发起者退出后遗留旧创建责任。
 // 参数说明：
 // - ctx：跨槽复验与一次普通槽转换共享的期限，剩余最多30秒。
-// - root：同布局看门已观察的零首投游标原提交根。
+// - root：同布局看门已观察的原提交根及已有首投范围。
 // - native：按原生普通账恢复，并以实际首次转换时刻计算等待截止。
 // 返回：已确认交接或只读采用。部分写入、交接结果未知或原根已退出时保留相应责任。
 func (p *RuntimeProfile) resumeFanoutRootWaiting(ctx context.Context, root *FanoutRootRecord, native bool) (result *FanoutRootWaitingResult, err error) {
 	s := p.state
-	if root == nil || root.keyspace != s.layout.keyspace || root.description == nil ||
-		root.description.State != FanoutRootCommitted || root.description.DeliveryCursor != 0 {
+	if root == nil || root.keyspace != s.layout.keyspace || root.description == nil {
+		return nil, ErrFanoutInitialDeliveryInput
+	}
+	v := *root.description
+	if (!native && (v.State != FanoutRootCommitted || v.DeliveryCursor != 0)) ||
+		(native && s.checkNativeFanoutInitialDeliveryRoot(root) != nil) {
 		return nil, ErrFanoutInitialDeliveryInput
 	}
 	if err := layoutCallContext(ctx); err != nil {
@@ -48,9 +52,9 @@ func (p *RuntimeProfile) resumeFanoutRootWaiting(ctx context.Context, root *Fano
 		}
 	}()
 	if native {
-		result, err = s.handoffNativeCommittedFanoutRoot(ctx, *root.description, &sent)
+		result, err = s.handoffNativeCommittedFanoutRoot(ctx, v, &sent)
 	} else {
-		result, err = s.handoffCommittedFanoutRoot(ctx, *root.description, &sent)
+		result, err = s.handoffCommittedFanoutRoot(ctx, v, &sent)
 	}
 	completed = true
 	return result, err
@@ -59,11 +63,18 @@ func (p *RuntimeProfile) resumeFanoutRootWaiting(ctx context.Context, root *Fano
 // handoffNativeCommittedFanoutRoot 业务作用：将仍持有原创建责任的普通根转入子任务等待，或采用当前已建立的原生等待。
 // 参数说明：
 // - ctx：已经占用原来源额度的剩余期限。
-// - root：原生已提交的零游标原根。
+// - root：原生已提交的原根及当前首投游标。
 // - sent：向普通槽提交写命令的边界，用于保留异常退出时可能已经转移的责任。
-// 返回：本次转换或只读采用的等待确认。原桶或普通权威退出时拒绝，未知结果不重放。
+// 返回：本次转换或只读采用的等待确认。已全投且无原生创建候选时返回空；原权威退出时拒绝，未知结果保留责任。
 func (s *runtimeProfileState) handoffNativeCommittedFanoutRoot(ctx context.Context, root FanoutRootRecordDescription, sent *bool) (*FanoutRootWaitingResult, error) {
-	// 同次转换前刷新原桶身份、真实提交和零游标原材料。两槽使用有界观察，普通槽仍须独立复验当前控制权。
+	k := &Keyspace{state: s.layout.keyspace}
+	if root.DeliveryCursor == root.ShardTotal {
+		needed, err := s.probeNativeFanoutWaitingHandoff(ctx, k, root)
+		if err != nil || !needed {
+			return nil, err
+		}
+	}
+	// 同次转换前刷新原桶身份、真实提交和已有前缀。两槽使用有界观察，普通槽仍须独立复验当前控制权。
 	observation, err := s.readNativeFanoutInitialBucket(ctx, root)
 	if err != nil {
 		return nil, err
@@ -71,7 +82,6 @@ func (s *runtimeProfileState) handoffNativeCommittedFanoutRoot(ctx context.Conte
 	if observation == nil {
 		return nil, ErrFanoutInitialDeliveryStale
 	}
-	k := &Keyspace{state: s.layout.keyspace}
 	window := observation.description
 	keys, args, budget, err := s.nativeFanoutInitialWaitPacket(ctx, k, root, window, observation.origin, observation.started, "handoff")
 	if err != nil {
@@ -114,6 +124,38 @@ func (s *runtimeProfileState) handoffNativeCommittedFanoutRoot(ctx context.Conte
 		WaitDeadlineAt: window.WaitDeadlineAt,
 		RedisNow:       window.OrdinaryObservedAt,
 	}}, nil
+}
+
+// probeNativeFanoutWaitingHandoff 业务作用：从原普通槽识别全部首投之后还遗留的原生普通创建责任。
+// 参数说明：
+// - ctx：已占用原来源额度的剩余期限。
+// - k：原普通槽的键派生入口。
+// - root：已观察到全部首投的开放根。
+// 返回：当前仍有同一原生创建候选时为真，完整等待或无候选时为假。此读只决定是否回读完整原桶。
+func (s *runtimeProfileState) probeNativeFanoutWaitingHandoff(ctx context.Context, k *Keyspace, root FanoutRootRecordDescription) (bool, error) {
+	keys, args, _, err := s.nativeFanoutInitialWaitPacket(ctx, k, root, FanoutInitialDeliveryWindowDescription{}, "", time.Now(), "probe")
+	if err != nil {
+		return false, err
+	}
+	raw, err := s.layout.source.client.Eval(ctx, nativeFanoutInitialWaitScript, keys, args...).Result()
+	if ctx.Err() != nil {
+		return false, ErrLayoutContext
+	}
+	if err != nil {
+		return false, ErrFanoutInitialDeliveryRead
+	}
+	fields, ok := raw.([]any)
+	if !ok || len(fields) != 1 {
+		return false, ErrFanoutInitialDeliveryRecord
+	}
+	switch fields[0] {
+	case "HANDOFF":
+		return true, nil
+	case "SKIP":
+		return false, nil
+	default:
+		return false, ErrFanoutInitialDeliveryRecord
+	}
 }
 
 // handoffCommittedFanoutRoot 业务作用：重新取得原提交及普通根准备证据，将原责任一次性转为子任务等待。

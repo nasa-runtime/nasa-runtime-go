@@ -38,10 +38,31 @@ if #KEYS ~= 6 or #ARGV ~= 13 then
     return {'RECORD'}
 end
 local mode = ARGV[12]
-if mode ~= 'read' and mode ~= 'inspect' and mode ~= 'handoff' then
+if mode ~= 'probe' and mode ~= 'inspect' and mode ~= 'handoff' then
     return {'RECORD'}
 end
 local run, waiting, running, definition, fences, leases = unpack(KEYS)
+-- 完整首投通常已经交接。只有当前普通根仍持有同一原生创建身份才需要回读原桶全部前缀。
+if mode == 'probe' then
+    local kind = redis.call('TYPE', run).ok
+    if kind == 'none' then
+        return {'SKIP'}
+    end
+    if kind ~= 'hash' then
+        return {'RECORD'}
+    end
+    local matches = field(run, 'state', 32) == 'FANOUT_CREATING'
+        and field(run, 'runId', #ARGV[1]) == ARGV[1] and field(run, 'jobName', #ARGV[2]) == ARGV[2]
+        and field(run, 'schedulerQualifier', #ARGV[3]) == ARGV[3] and field(run, 'rootAttempt', #ARGV[4]) == ARGV[4]
+        and field(run, 'fanoutId', #ARGV[5]) == ARGV[5] and field(run, 'shardTotal', #ARGV[7]) == ARGV[7]
+    if oversized then
+        return {'RECORD'}
+    end
+    if matches and redis.call('HEXISTS', run, 'fanoutIntentDigest') == 0 then
+        return {'HANDOFF'}
+    end
+    return {'SKIP'}
+end
 for i, expected in ipairs({'hash', 'zset', 'hash', 'hash', 'hash', 'zset'}) do
     local actual = redis.call('TYPE', KEYS[i]).ok
     if actual == 'none' and (i == 1 or i == 4) then
@@ -52,7 +73,7 @@ for i, expected in ipairs({'hash', 'zset', 'hash', 'hash', 'hash', 'zset'}) do
     end
 end
 local current = field(run, 'state', 32)
-local creating = current == 'FANOUT_CREATING' and mode ~= 'read'
+local creating = current == 'FANOUT_CREATING'
 if current ~= 'WAITING_CHILDREN' and not creating then
     return {oversized and 'RECORD' or 'STALE'}
 end

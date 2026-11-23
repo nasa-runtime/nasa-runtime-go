@@ -25,6 +25,11 @@ func (s *fanoutMonitorState) resumeWatchedFanoutRoot(ctx context.Context, layout
 		if err != nil || root == nil {
 			return err
 		}
+	} else {
+		stop, err := s.sweepFanoutWaitingHandoff(ctx, root, true, result)
+		if err != nil || stop {
+			return err
+		}
 	}
 	return s.resumeRootCapabilities(ctx, layout, root, result)
 }
@@ -63,18 +68,8 @@ func (s *fanoutMonitorState) sweepInitialFanoutDelivery(ctx context.Context, lay
 	case ErrFanoutInitialDeliveryContract:
 		return root, nil
 	case ErrFanoutInitialDeliveryHandoff:
-		waiting, waitErr := s.profile.resumeFanoutRootWaiting(ctx, root, native)
-		if waitErr == ErrFanoutInitialDeliveryStale ||
-			(waitErr == ErrFanoutRootWaitingRejected && waiting != nil && waiting.description.Code == FanoutRootWaitingDeadlineExpired) {
-			result.AdvanceRequired++
-			return nil, nil
-		}
-		if waitErr != nil {
-			return nil, waitErr
-		}
-		// 等待账持久开放后保留本次看门边界，下一轮才使用新完成的等待证明发首批。
-		result.WaitingHandoffs++
-		return nil, nil
+		_, waitErr := s.sweepFanoutWaitingHandoff(ctx, root, native, result)
+		return nil, waitErr
 	case ErrFanoutInitialDeliveryStale:
 		// 先读当前游标区分另一写者已发布和原根仍待普通槽交接，两个路径均不重放本次请求。
 	case ErrFanoutDeliveryRejected:
@@ -109,6 +104,28 @@ func (s *fanoutMonitorState) sweepInitialFanoutDelivery(ctx context.Context, lay
 		return nil, nil
 	}
 	return nil, err
+}
+
+// sweepFanoutWaitingHandoff 业务作用：记录当前看门完成的普通等待交接，或保留原退出责任。
+// 参数说明：
+// - ctx：本轮剩余调用期限。
+// - root：当前原桶记录及首投位置。
+// - native：是否使用原生普通槽交接合同。
+// - result：本轮看门累计。
+// 返回：确认交接或应由退出流程推进时本轮停止处理此根。无创建候选时允许继续，其余错误向上保留。
+func (s *fanoutMonitorState) sweepFanoutWaitingHandoff(ctx context.Context, root *FanoutRootRecord, native bool, result *FanoutRootSweepResult) (bool, error) {
+	waiting, err := s.profile.resumeFanoutRootWaiting(ctx, root, native)
+	if err == ErrFanoutInitialDeliveryStale ||
+		(err == ErrFanoutRootWaitingRejected && waiting != nil && waiting.description.Code == FanoutRootWaitingDeadlineExpired) {
+		result.AdvanceRequired++
+		return true, nil
+	}
+	if err != nil || waiting == nil {
+		return false, err
+	}
+	// 确认普通等待后保留本轮边界，下一轮才使用新等待证据继续分片。
+	result.WaitingHandoffs++
+	return true, nil
 }
 
 // matchesWatchedFanoutRoot 业务作用：确保后续动作仍属于本轮看门所观察的开放根和原调度尝试。

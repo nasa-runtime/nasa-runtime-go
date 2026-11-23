@@ -213,13 +213,14 @@ if (writing and (cursor == endCursor or #KEYS ~= baseKeys + endCursor - cursor o
 end
 local frozenNodes = {}
 for seq = 0, total - 1 do
-    frozenNodes[ARGV[coordinateStart + 2 * total + 3 * seq]] = true
+    frozenNodes[ARGV[coordinateStart + 2 * total + 3 * seq]] = seq
 end
 local routes, priorRoute = {}, -1
 for offset = 0, routeCount - 1 do
     local position = routeStart + 5 * offset
     local seq = integer(ARGV[position])
-    if not seq or seq <= priorRoute or seq >= cursor or ARGV[position + 1] ~= '1' or frozenNodes[ARGV[position + 2]] then
+    if not seq or seq <= priorRoute or seq >= cursor or ARGV[position + 1] ~= '1'
+            or ARGV[position + 2] == ARGV[coordinateStart + 2 * total + 3 * seq] then
         return {'RECORD'}
     end
     routes[seq] = {position, KEYS[originalKeys + 1 + offset]}
@@ -436,7 +437,7 @@ local function nativeAlternateRoutes()
         end
         local epoch = field(key, 'assignmentEpoch', 16)
         local target = field(key, 'targetNodeIdentity', 257)
-        if epoch == '1' and target and not frozenNodes[target] then
+        if epoch == '1' and target and target ~= ARGV[coordinateStart + 2 * total + 3 * seq] then
             local startup = field(key, 'targetStartupId', 128)
             local heartbeat = field(key, 'targetHeartbeatRevision', 16)
             if not startup or not heartbeat then
@@ -449,6 +450,36 @@ local function nativeAlternateRoutes()
         return nil
     end
     return candidates
+end
+
+-- sharedPendingInboxRejection 业务作用：复验已声明目标的 inbox 仅保存冻结兄弟分片自己的原生历史。
+-- 参数说明：
+-- - inbox：同一稳定节点共享的物理 Stream。
+-- - targetPosition：该节点在原快照中承接的兄弟分片序号。
+-- 返回：现有历史只属于冻结兄弟时为空，发现不完整收件或原记录不足时返回拒绝。
+local function sharedPendingInboxRejection(inbox, targetPosition)
+    if targetPosition >= cursor then
+        return alternateInboxRejection(inbox, false, false)
+    end
+    local own = KEYS[5 + 2 * targetPosition]
+    if redis.call('TYPE', own).ok ~= 'hash' or field(own, 'assignmentEpoch', 16) ~= '0'
+            or redis.call('TYPE', inbox).ok ~= 'stream' then
+        return 'RECORD'
+    end
+    local message = field(own, 'inboxMessageId', 41)
+    if not streamTime(message) or oversized then
+        return 'RECORD'
+    end
+    local generated, deleted, added = initialInboxHistory(inbox)
+    local remaining = redis.call('XLEN', inbox)
+    -- 目标原分片的信封和领取历史由其自己的原序复验。额外的生成记录可能属于尚未登记的新代次。
+    if remaining > 1 or generated ~= message or (added and tonumber(added) ~= 1) then
+        return 'UNSETTLED'
+    end
+    if deleted and deleted ~= (remaining == 0 and message or '0-0') then
+        return 'RECORD'
+    end
+    return nil
 end
 
 -- expiredInitialTarget 业务作用：确认真实退权已经成对唤醒看门，允许其它分片继续原首投。
@@ -508,7 +539,7 @@ for seq = 0, total - 1 do
         and (startup ~= initialStartup or integer(heartbeat) > integer(initialHeartbeat))
     local alternate = seq < cursor and epoch == 1 and count == 2 and ARGV[22] == 'REASSIGN_ON_FAILURE'
         and (shardState == 'AWAITING_RECEIPT' or shardState == 'RECEIVED' or shardState == 'RUNNING' or terminal)
-        and not frozenNodes[target] and integer(heartbeat) > 0
+        and target ~= initialTarget and integer(heartbeat) > 0
     local route = routes[seq]
     if route then
         local position = route[1]
@@ -563,7 +594,16 @@ for seq = 0, total - 1 do
             and claimedReplacementHistory(inbox, message)
         if alternate then
             publicationInbox = route[2]
-            local rejection, removed = alternateInboxRejection(publicationInbox, replacement and message, executedCurrent)
+            local siblingPosition = frozenNodes[target]
+            local rejection, removed
+            if siblingPosition then
+                if replacement then
+                    return {'RECORD'}
+                end
+                rejection = sharedPendingInboxRejection(publicationInbox, siblingPosition)
+            else
+                rejection, removed = alternateInboxRejection(publicationInbox, replacement and message, executedCurrent)
+            end
             if rejection then
                 return {rejection}
             end

@@ -172,15 +172,11 @@ func (s *runtimeProfileState) observeNativeFanoutBucket(ctx context.Context, key
 // - keys：原布局已派生的历史物理键。
 // - args：原读取载荷，末位为当前没有额外候选的声明。
 // - candidate：原桶返回的有界当前交接候选。
-// 返回：补齐待复验的键和候选身份，乱序、越界或冻结集合内路由拒绝。
+// 返回：补齐待复验的键和候选身份，乱序、越界或仍指向本片原节点时拒绝。
 func nativeFanoutInitialRoutes(k *Keyspace, root FanoutRootRecordDescription, snapshot ClusterSnapshotDescription, keys []string, args []any, candidate any) ([]string, []any, error) {
 	rows, ok := candidate.([]any)
 	if !ok || len(rows) == 0 || len(rows) > int(root.DeliveryCursor) {
 		return nil, nil, ErrFanoutInitialDeliveryRecord
-	}
-	frozen := make(map[string]struct{}, len(snapshot.Members))
-	for _, member := range snapshot.Members {
-		frozen[member.NodeIdentity] = struct{}{}
 	}
 	args[len(args)-1] = strconv.Itoa(len(rows))
 	last := int64(-1)
@@ -193,10 +189,9 @@ func nativeFanoutInitialRoutes(k *Keyspace, root FanoutRootRecordDescription, sn
 		node, nodeOK := row[2].(string)
 		startup, startupOK := row[3].(string)
 		heartbeat, heartbeatErr := fanoutDueNumber(row[4])
-		_, alreadyFrozen := frozen[node]
 		inbox, inboxErr := k.FanoutInbox(root.FanoutID, node)
 		if seqErr != nil || seq <= last || seq >= int64(root.DeliveryCursor) || row[1] != "1" ||
-			!nodeOK || alreadyFrozen || !startupOK || !canonicalName(startup) ||
+			!nodeOK || node == snapshot.Members[seq].NodeIdentity || !startupOK || !canonicalName(startup) ||
 			heartbeatErr != nil || heartbeat <= 0 || inboxErr != nil {
 			return nil, nil, ErrFanoutInitialDeliveryRecord
 		}

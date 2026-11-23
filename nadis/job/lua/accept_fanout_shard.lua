@@ -295,6 +295,7 @@ if capacityText and (p.Starting ~= true or p.SeenState ~= 'RECEIVED' or not capa
             and (p.SeenState == 'RECEIVED' or (currentAttempt and currentAttempt > 0 and p.SeenState == 'RUNNING')))) then
     return {failure or 'STORAGE_MISMATCH'}
 end
+local expiredRetry, bareExpiry = false, false
 if p.SeenState == 'AWAITING_RECEIPT' then
     visible = now + delay
     if fences[seq] or tonumber(receipt) ~= currentReceiptDeadline or readyScore or redis.call('HLEN', shard) ~= 28 then
@@ -313,19 +314,27 @@ elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNI
         return {'STORAGE_MISMATCH'}
     end
     if retried then
+        if p.Starting ~= true then
+            -- 已经执行过的接收只交给领取流程复验，重复通知不能改写旧接收历史。
+            return {failure or 'STORAGE_MISMATCH'}
+        end
         local previousStart = integer(p.StartedAt, false)
         local finished = visible - (retryDelay or 0)
+        local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
+        local retry = summary and field(shard, 'resultCode', 5) == 'RETRY'
+            and redis.call('HSTRLEN', shard, 'resultSummary') <= summaryLimit
+        expiredRetry = p.SeenState == 'RECEIVED' and field(shard, 'errorType', 13) == 'LEASE_EXPIRED'
+        bareExpiry = expiredRetry and not summary and redis.call('HEXISTS', shard, 'resultCode') == 0
+        local fields = bareExpiry and 1 or (expiredRetry and 3 or 2)
         -- 容量等待可提前实际开始且随后清标记；重试只沿真实开始和本定义退避复验，不要求旧执行等待过初始接收延迟。
-        if p.Starting ~= true or not currentToken or fences[seq] ~= currentToken
+        if not currentToken or fences[seq] ~= currentToken
                 or not previousStart or previousStart < at or previousStart > now
                 or (capacityAt and (capacityAt < previousStart or currentAttempt >= maximumAttempts))
                 or (not capacityAt and p.SeenState == 'RECEIVED'
                     and (finished < at or finished > now
                         or finished < previousStart or currentAttempt >= maximumAttempts))
-                or field(shard, 'resultCode', 5) ~= 'RETRY'
-                or redis.call('HEXISTS', shard, 'resultSummary') ~= 1
-                or redis.call('HSTRLEN', shard, 'resultSummary') > summaryLimit
-                or redis.call('HLEN', shard) ~= 37 + capacityFields then
+                or (not bareExpiry and (not retry or expiredRetry and currentAttempt <= 1))
+                or redis.call('HLEN', shard) ~= 35 + fields + capacityFields then
             return {failure or 'STORAGE_MISMATCH'}
         end
     elseif (p.SeenState == 'RECEIVED' and not capacityAt
@@ -433,6 +442,13 @@ if p.Starting == true then
         -- 当前执行槽和全部权威已经成立，清除容量归因后才发布新fence；普通Ready计数保留真实唤醒历史，只有容量归因的计数按原合同归零。
         if capacityText then
             redis.call('HDEL', shard, 'capacityDeferredAt')
+        end
+        if expiredRetry then
+            -- 新执行权成立后旧超时归因已经解除；空结果的重试历史不生成业务摘要，避免超出本节点的配置预算。
+            redis.call('HDEL', shard, 'errorType')
+            if bareExpiry then
+                redis.call('HSET', shard, 'resultCode', 'RETRY', 'resultSummary', '')
+            end
         end
         redis.call('HSET', root, 'fence:' .. ARGV[2], tokenText)
         redis.call('HSET', shard, 'state', 'RUNNING', 'attempt', attemptText, 'attemptToken', tokenText,

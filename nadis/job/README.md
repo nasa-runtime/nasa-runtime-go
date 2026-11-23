@@ -1511,6 +1511,8 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 其它分片的投递和完成可采用已撤权分片的 `LEASE_EXPIRED` 重试记录。该记录须有原执行尝试、原 fencing、接收历史和匹配的 Ready 分数，且原租约和回执索引已经退出。
 
+待重试分片可继续 Ready 唤醒、容量等待和重新领取。重新领取复验原 inbox 消息，并在新执行权成立时清除 `LEASE_EXPIRED`，保留原业务重试结果及已确认的执行历史。
+
 ## 租约与创建等待的到期索引
 
 `layout.ScanLeasesDue(ctx, shard, limit)`扫描原leases索引，`layout.ScanWaitingDue(ctx, shard, limit)`扫描原waiting索引。两种入口封闭选择原Keyspace的分片索引，不接受自由Redis key；limit须在1至MaxRunDueScanItems（4096）之间，不静默截断配置。ctx须存活且剩余期限最多30秒，来源额度持续覆盖布局核对、实际只读脚本、完整解释及最终日志。

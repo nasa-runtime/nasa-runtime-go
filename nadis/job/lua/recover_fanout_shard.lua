@@ -145,10 +145,10 @@ redis.call('HSET', shard, pending, intent, 'owner', '', 'leaseUntil', '1')
 redis.call('ZREM', leases, member)
 if nextState == 'RECEIVED' then
     visible = string.format('%.0f', now + delay)
-    -- 先持久建立后继唤醒坐标，旧执行权已失效后才开放同一分片的新尝试。
+    -- 先建立后继唤醒坐标再开放新尝试；撤权未产生业务摘要，空字段适用原 Worker 的结果预算。
     redis.call('ZADD', ready, visible, member)
     redis.call('HSET', shard, 'state', nextState, 'owner', '', 'leaseUntil', '',
-        'resultCode', 'RETRY', 'resultSummary', 'LEASE_EXPIRED', 'startVisibleAt', visible)
+        'resultCode', 'RETRY', 'resultSummary', '', 'startVisibleAt', visible)
 elseif nextState == 'AWAITING_CAPABILITY' then
     -- 重分配候选由根看门点接管，只发布等候及成对坐标，不在撤权时选择新节点。
     redis.call('HSET', root, 'nextWatchAt', nowText)

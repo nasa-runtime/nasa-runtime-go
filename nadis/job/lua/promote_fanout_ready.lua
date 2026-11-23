@@ -426,8 +426,18 @@ local fields = {'fanoutId', 'rootRunId', 'schedulerQualifier', 'protocolVersion'
     'parameterPayload', 'state', 'attempt', 'assignmentEpoch', 'assignmentCount', 'receiptRetryCount',
     'readyWakeupCount', 'shardPlanDigest', 'shardBatchDigest', 'inboxMessageId', 'receiptDeadlineAt',
     'receivedByExecutorId', 'receivedAt', 'startVisibleAt'}
+local historyFields, historyValid = 0, true
+if attempt > 0 then
+    local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
+    local retry = summary and field(shard, 'resultCode', 5) == 'RETRY'
+        and redis.call('HSTRLEN', shard, 'resultSummary') <= maxSummary
+    local expired = field(shard, 'errorType', 13) == 'LEASE_EXPIRED'
+    local bareExpiry = expired and not summary and redis.call('HEXISTS', shard, 'resultCode') == 0
+    historyFields = 4 + (bareExpiry and 1 or (expired and 3 or 2))
+    historyValid = bareExpiry or retry and (not expired or attempt > 1)
+end
 if not present(shard, fields)
-        or redis.call('HLEN', shard) ~= #fields + (attempt > 0 and 6 or 0) + (capacityText and 1 or 0)
+        or redis.call('HLEN', shard) ~= #fields + historyFields + (capacityText and 1 or 0)
         or tonumber(readyScore) ~= visible or leaseScore
         or redis.call('HSTRLEN', shard, 'parameterPayload') > math.floor((maxPayload + 2) / 3) * 4 then
     return {failure or 'STORAGE_MISMATCH'}
@@ -440,9 +450,8 @@ if attempt == 0 then
     end
 elseif started >= visible or (capacity and capacity < started)
         or field(shard, 'owner', 0) ~= '' or field(shard, 'leaseUntil', 0) ~= ''
-        or field(shard, 'resultCode', 5) ~= 'RETRY'
-        or redis.call('HEXISTS', shard, 'resultSummary') ~= 1
-        or redis.call('HSTRLEN', shard, 'resultSummary') > maxSummary then
+        or not historyValid then
+    -- 已过期的接收者仍需真实旧尝试和空租约；唤醒不会借过期归因生成新的执行权。
     return {failure or 'STORAGE_MISMATCH'}
 end
 -- 通知只携带实际原消息的定位；原生执行若已删除消息，禁止重建或发布无法执行的坐标。

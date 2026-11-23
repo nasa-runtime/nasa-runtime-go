@@ -318,8 +318,18 @@ local currentReceiptDeadline = integer(field(shard, 'receiptDeadlineAt', 16), fa
 local origin = field(shard, 'originExecutorId', 386)
 local member = ARGV[1] .. ':' .. ARGV[2]
 local fence = field(root, 'fence:' .. ARGV[2], 16)
+local historySize, historyValid = 0, true
+if attempt > 0 then
+    local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
+    local retry = summary and field(shard, 'resultCode', 5) == 'RETRY'
+        and redis.call('HSTRLEN', shard, 'resultSummary') <= 16777216
+    local expired = field(shard, 'errorType', 13) == 'LEASE_EXPIRED'
+    local bareExpiry = expired and not summary and redis.call('HEXISTS', shard, 'resultCode') == 0
+    historySize = 4 + (bareExpiry and 1 or (expired and 3 or 2))
+    historyValid = bareExpiry or retry and (not expired or attempt > 1)
+end
 -- 容量等待只能延后启动，原消息的回执重发历史必须完整保留且仍受根冻结策略约束。
-if not present(shard, fields) or redis.call('HLEN', shard) ~= #fields + (attempt > 0 and 6 or 0) + (capacityText and 1 or 0)
+if not present(shard, fields) or redis.call('HLEN', shard) ~= #fields + historySize + (capacityText and 1 or 0)
         or not received or received < delivered or received > now or not visible or visible < received
         or not wakeups or wakeups > 2147483647
         or (capacityText and (not capacity or capacity < received or capacity > now or visible < capacity))
@@ -346,10 +356,10 @@ if attempt == 0 then
         return {'FENCING_REGRESSION'}
     end
 else
-    local historyFields = {'attemptToken', 'owner', 'startedAt', 'leaseUntil', 'resultCode', 'resultSummary'}
+    local historyFields = {'attemptToken', 'owner', 'startedAt', 'leaseUntil'}
     local token = integer(ARGV[19], false)
     local started = integer(field(shard, 'startedAt', 16), false)
-    -- 已有RETRY只提供历史，不持有租约；原生消息可能已退出，容量操作既不确认也不重建它。
+    -- 旧业务重试或过期撤权只提供已发生的执行历史，容量等待仍须核对原 token 和空租约。
     if not present(shard, historyFields) or not token or fence ~= ARGV[19]
             or field(shard, 'attemptToken', 16) ~= ARGV[19] then
         return {failure or 'FENCING_REGRESSION'}
@@ -358,8 +368,7 @@ else
             or (capacity and capacity < started)
             or (not capacity and (started > maximum - retryDelay or visible < started + retryDelay))
             or field(shard, 'owner', 0) ~= '' or field(shard, 'leaseUntil', 0) ~= ''
-            or field(shard, 'resultCode', 5) ~= 'RETRY'
-            or redis.call('HSTRLEN', shard, 'resultSummary') > 16777216 then
+            or not historyValid then
         return {failure or 'STORAGE_MISMATCH'}
     end
 end

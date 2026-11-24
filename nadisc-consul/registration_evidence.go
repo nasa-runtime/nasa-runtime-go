@@ -60,7 +60,7 @@ func (r *Registration) Inspect(ctx context.Context, provider *Provider, service 
 	}
 	query, stop := context.WithTimeout(budget, provider.options.Timeout)
 	defer stop()
-	rows, err := provider.entries(query, s.service)
+	rows, _, err := provider.entries(query, s.service)
 	if err != nil {
 		return "", err
 	}

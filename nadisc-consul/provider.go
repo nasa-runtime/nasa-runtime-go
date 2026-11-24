@@ -28,8 +28,10 @@ type Options struct {
 	Token            func(context.Context) (string, error)
 	AllowAnonymous   bool          // 只用于明确关闭 ACL 的部署。
 	Timeout          time.Duration // 零值为三秒。
-	MaxResponseBytes int           // 零值为 4 MiB，HTTP 客户端可以进一步限制。
-	MaxInstances     int           // 零值为 4096。
+	BlockingWait     time.Duration // 零值为十秒。
+	WatchClient      *httpclient.Client
+	MaxResponseBytes int // 零值为 4 MiB，HTTP 客户端可以进一步限制。
+	MaxInstances     int // 零值为 4096。
 }
 
 // Provider 查询明确绑定的 Consul 健康目录。
@@ -64,11 +66,18 @@ func New(client *httpclient.Client, options Options) (*Provider, error) {
 	if options.MaxResponseBytes == 0 {
 		options.MaxResponseBytes = 4 << 20
 	}
+	if options.BlockingWait == 0 {
+		options.BlockingWait = 10 * time.Second
+	}
+	if options.WatchClient == nil {
+		options.WatchClient = client
+	}
 	if options.MaxInstances == 0 {
 		options.MaxInstances = 4096
 	}
 	if options.Timeout < 0 || options.Timeout > time.Hour || options.MaxResponseBytes < 0 || options.MaxResponseBytes > httpclient.MaxResponseBytes ||
-		options.MaxInstances < 0 || options.MaxInstances > 4096 {
+		options.MaxInstances < 0 || options.MaxInstances > 4096 || options.BlockingWait < time.Millisecond ||
+		options.BlockingWait > 5*time.Minute || options.BlockingWait%time.Millisecond != 0 {
 		return nil, nadisc.ErrConfig
 	}
 	options.Services = maps.Clone(options.Services)
@@ -85,71 +94,106 @@ func New(client *httpclient.Client, options Options) (*Provider, error) {
 // - service：本地授权别名。
 // 返回：带 Consul 后端健康的实例集合。权限拒绝、范围冲突、不完整和暂不可用分别返回错误，空集只由完整成功产生。
 func (p *Provider) Observe(ctx context.Context, service string) (nadisc.ProviderSnapshot, error) {
+	result, _, err := p.ObserveIndexed(ctx, service)
+	return result, err
+}
+
+// ObserveIndexed 业务作用：为授权别名取得来自同一次一致读的实例健康与后续等待起点。
+// 参数说明：
+// - ctx：覆盖凭据、读取和实例投影的原预算。
+// - service：原发现作用域内授权的本地别名。
+// 返回：完整健康快照及同一响应的 Consul 索引。错误时没有可用于等待或业务路由的索引。
+func (p *Provider) ObserveIndexed(ctx context.Context, service string) (nadisc.ProviderSnapshot, uint64, error) {
 	if p == nil || p.client == nil || ctx == nil {
-		return nadisc.ProviderSnapshot{}, nadisc.ErrConfig
+		return nadisc.ProviderSnapshot{}, 0, nadisc.ErrConfig
 	}
 	name, exists := p.options.Services[service]
 	if !exists {
 		// 查询必须来自冻结别名，未知名称没有读取其它数据中心或服务的权利。
-		return nadisc.ProviderSnapshot{}, nadisc.ErrAuthority
+		return nadisc.ProviderSnapshot{}, 0, nadisc.ErrAuthority
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.options.Timeout)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return nadisc.ProviderSnapshot{}, err
-	}
-	rows, err := p.entries(ctx, name)
+	rows, index, err := p.entries(ctx, name)
 	if err != nil {
-		return nadisc.ProviderSnapshot{}, err
+		return nadisc.ProviderSnapshot{}, 0, err
 	}
-	return p.project(ctx, name, rows)
+	result, err := p.project(ctx, name, rows)
+	if err != nil {
+		return nadisc.ProviderSnapshot{}, 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nadisc.ProviderSnapshot{}, 0, err
+	}
+	return result, index, nil
 }
 
 // entries 业务作用：向固定 API 请求一致健康目录，取得完整索引和完整响应后才准备实例证据。
 // 参数说明：
 // - ctx：包含凭据和完整读入的实际期限。
 // - service：在冻结映射中找到的唯一 Consul 服务名。
-// 返回：经权限、索引和体量校验的完整记录。错误或 ACL 过滤不会产生空集合。
-func (p *Provider) entries(ctx context.Context, service string) ([]healthEntry, error) {
+// 返回：经权限、索引和体量校验的完整记录和同一响应的索引。错误或 ACL 过滤不会产生空集合。
+func (p *Provider) entries(ctx context.Context, service string) ([]healthEntry, uint64, error) {
+	body, index, err := p.healthRequest(ctx, p.client, service, make(url.Values))
+	if err != nil {
+		return nil, 0, err
+	}
+	var rows []healthEntry
+	if json.Unmarshal(body, &rows) != nil || rows == nil || len(rows) > p.options.MaxInstances {
+		return nil, 0, nadisc.ErrEvidence
+	}
+	return rows, index, nil
+}
+
+// healthRequest 业务作用：使普通一致读和等待通知在同一来源、权限和边界内使用健康 API。
+// 参数说明：
+// - ctx：本次普通读取或等待的实际预算。
+// - client：宿主用于当前读取类别的 HTTP 客户端。
+// - service：冻结绑定的实际 Consul 服务名。
+// - query：当前调用自己持有的可写查询参数。
+// 返回：通过权限、索引和正文预算门禁的响应；完整记录验证由快照读取完成。
+func (p *Provider) healthRequest(ctx context.Context, client *httpclient.Client, service string, query url.Values) ([]byte, uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	target := p.base
 	target.Path += "/v1/health/service/" + service
 	headers, err := consulHeaders(ctx, p.options.Token)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	query.Set("dc", p.options.Datacenter)
+	query.Set("consistent", "")
 	request, err := httpclient.NewRequest(httpclient.RequestConfig{
 		URL:      target.String(),
 		External: true,
 		Headers:  headers,
-		Query: url.Values{
-			"dc":         {p.options.Datacenter},
-			"consistent": {""},
-		},
+		Query:    query,
 	})
 	if err != nil {
-		return nil, nadisc.ErrConfig
+		return nil, 0, nadisc.ErrConfig
 	}
-	response, err := p.client.Do(ctx, request)
+	response, err := client.Do(ctx, request)
 	if cause := ctx.Err(); cause != nil {
-		return nil, cause
+		return nil, 0, cause
 	}
 	if err != nil {
 		if response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
-			return nil, nadisc.ErrAuthority
+			return nil, 0, nadisc.ErrAuthority
 		}
 		if errors.Is(err, httpclient.ErrResponseLimit) || errors.Is(err, httpclient.ErrResponse) {
-			return nil, nadisc.ErrEvidence
+			return nil, 0, nadisc.ErrEvidence
 		}
-		return nil, nadisc.ErrUnavailable
+		return nil, 0, nadisc.ErrUnavailable
 	}
-	if err := verifyHealthHeaders(response.Headers, p.options.Token != nil); err != nil {
-		return nil, err
+	index, err := verifyHealthHeaders(response.Headers, p.options.Token != nil)
+	if err != nil {
+		return nil, 0, err
 	}
-	var rows []healthEntry
-	if len(response.Body) > p.options.MaxResponseBytes || json.Unmarshal(response.Body, &rows) != nil || rows == nil || len(rows) > p.options.MaxInstances {
-		return nil, nadisc.ErrEvidence
+	if len(response.Body) > p.options.MaxResponseBytes {
+		return nil, 0, nadisc.ErrEvidence
 	}
-	return rows, nil
+	return response.Body, index, nil
 }
 
 // consulEndpoint 业务作用：为查询 API 和独立 agent 固定可信 HTTP 路径，凭据不得编码在目标中。
@@ -201,19 +245,20 @@ func consulHeaders(ctx context.Context, source func(context.Context) (string, er
 // 参数说明：
 // - headers：当前实际 Consul 响应头。
 // - authenticated：请求明确提供了独立 ACL 凭据。
-// 返回：无过滤且存在唯一有效索引时成功。显式过滤视为权威丧失。
-func verifyHealthHeaders(headers http.Header, authenticated bool) error {
+// 返回：无过滤且存在唯一有效索引时返回原索引。显式过滤视为权威丧失。
+func verifyHealthHeaders(headers http.Header, authenticated bool) (uint64, error) {
 	if err := verifyACLHeaders(headers, authenticated); err != nil {
-		return err
+		return 0, err
 	}
 	indexes := headers.Values("X-Consul-Index")
 	if len(indexes) != 1 {
-		return nadisc.ErrEvidence
+		return 0, nadisc.ErrEvidence
 	}
-	if _, err := strconv.ParseUint(indexes[0], 10, 64); err != nil {
-		return nadisc.ErrEvidence
+	index, err := strconv.ParseUint(indexes[0], 10, 64)
+	if err != nil {
+		return 0, nadisc.ErrEvidence
 	}
-	return nil
+	return index, nil
 }
 
 // verifyACLHeaders 业务作用：保证读者有权看见完整记录，避免将过滤结果用于路由或写入授权。

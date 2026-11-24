@@ -460,6 +460,8 @@ Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或�
 
 应用停机截止时间与监听器自身的排干截止时间，先到者触发传输取消。处理器若仍在执行，依赖继续保留，宿主可用 `Wait(ctx)` 继续观察原收尾责任。
 
+生成服务需要在业务登记阶段装配时，传入 `ServiceOptions.GRPCConfig` 和 `UserHook`，在该回调内调用 `hook.RegisterGRPCService(nagrpc.Service{...})`。配置和固定计划二选一。业务登记关闭后，运行器在组件准备和初始化之前复核完整服务目录、方法策略及反射。登记窗口关闭、应用已请求停止或未配置分阶段 gRPC 时，调用会被拒绝。仅提供标准健康服务时，设置 `GRPCConfig.HealthOnly` 即可。
+
 ## Service业务登记窗口
 
 ServiceOptions的可选`UserHook`在所有显式资源Prepare之前运行一次，收到原启动context和`ServiceHook`。回调通过`RegisterInitializer(spec)`登记动态初始化声明；静态声明仍在NewServiceRunner构造时校验，动态项可以依赖静态项或随后登记的动态项。静态项需要在构造时自成完整声明集合，不能依赖尚未登记的动态名称。

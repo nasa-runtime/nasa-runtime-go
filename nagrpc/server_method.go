@@ -29,28 +29,20 @@ type methodAdmission struct {
 	rate   tokenBucket
 }
 
-// freezeMethodPolicies 业务作用：仅允许当前实际装配的方法持有独立准入规则，并隔离调用方后续修改。
+// validateMethodPolicies 业务作用：仅允许当前实际装配的方法持有独立准入规则。
 // 参数说明：
-// - config：本 listener 预算及宿主提交的方法策略。
+// - config：监听器预算及已经冻结的宿主策略。
 // - shapes：当前已经冻结的全部实际方法形状。
-// 返回：完整路径对应的策略快照；路径未装配、并发超出总额度或速率组合不合法时返回 ErrMethodPolicy。
-func freezeMethodPolicies(config ServerConfig, shapes map[string]bool) (map[string]MethodPolicy, error) {
-	if len(config.MethodPolicies) == 0 {
-		return nil, nil
-	}
-	if len(config.MethodPolicies) > MaxMethods {
-		return nil, ErrMethodPolicy
-	}
-	policies := make(map[string]MethodPolicy, len(config.MethodPolicies))
+// 返回：全部策略对应已冻结路径且边界合法时成功；任何无效条目拒绝发布整个计划。
+func validateMethodPolicies(config ServerConfig, shapes map[string]bool) error {
 	for path, policy := range config.MethodPolicies {
 		if _, known := shapes[path]; !known || policy.MaxConcurrentRPCs < 0 || policy.MaxConcurrentRPCs > config.MaxConcurrentRPCs ||
 			(policy.RequestsPerSecond == 0) != (policy.Burst == 0) ||
 			policy.RequestsPerSecond > 1_000_000 || policy.Burst > 2_000_000 || policy.Burst < policy.RequestsPerSecond {
-			return nil, ErrMethodPolicy
+			return ErrMethodPolicy
 		}
-		policies[path] = policy
 	}
-	return policies, nil
+	return nil
 }
 
 // freezeRPCShapes 业务作用：为实际业务、health 与可选反射冻结完整路径及调用形状。

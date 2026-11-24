@@ -12,8 +12,25 @@ const serviceGRPCName = "napp.grpc.listener"
 type serviceGRPC struct {
 	application *Application
 	plan        nagrpc.ServerPlan
+	registry    *nagrpc.ServerRegistry
 	readiness   ReadinessContributor
 	node        atomic.Pointer[nagrpc.Server]
+}
+
+// sealServices 业务作用：从已关闭的启动登记窗口接收唯一冻结目录，使完整路由检查先于资源初始化及绑定。
+// 参数说明: 无。
+// 返回：成功后保留不可变监听计划；登记目录无效时禁止启动，已配固定计划时不产生额外动作。
+func (h *serviceGRPC) sealServices() error {
+	if h.registry == nil {
+		return nil
+	}
+	plan, err := h.registry.Seal()
+	h.registry = nil
+	if err != nil {
+		return err
+	}
+	h.plan = *plan
+	return nil
 }
 
 // assemble 业务作用：把固定监听器及常驻监督任务纳入同一应用依赖图。

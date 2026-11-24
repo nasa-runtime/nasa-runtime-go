@@ -4,6 +4,8 @@
 
 使用 [`napp.ServiceRunner`](../napp/README.md#受管-grpc-监听器) 时，可通过 `ServiceOptions.GRPC` 把绑定、激活、就绪和停机交给应用生命周期。
 
+分阶段装配可用 `NewServerRegistry(config)` 建立登记窗口，依次 `Register(service)`，最终 `Seal()` 取得计划。与 `NewServerPlan` 一样，目录最多容纳 64 个业务服务和 256 个业务方法。登记时复制服务描述并校验接口与名称。封口复核配置涉及的方法及反射目录，无论是否成功都永久关闭登记窗口。
+
 ## 绑定与激活
 
 向 `NewServerPlan(cfg, services...)` 提供监听配置与生成代码导出的 `grpc.ServiceDesc`。每个 `Service` 携带该描述和实现其接口的实例。构造时核对服务名、方法路径、实现类型及重复注册，并冻结方法目录。显式设置 `HealthOnly` 可建立仅提供标准健康服务的监听器。

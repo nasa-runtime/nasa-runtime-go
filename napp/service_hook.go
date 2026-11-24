@@ -33,6 +33,7 @@ type ServiceHook struct {
 	resources     []*serviceResourceCleanup
 	shutdownTasks *shutdownTaskGroup
 	notifications *serviceNotifications
+	grpc          *serviceGRPC
 }
 
 // withServiceHook 业务作用：把可选业务登记窗口固定在所有显式资源Prepare之前，保留统一图审计和失败回收顺序。
@@ -128,7 +129,7 @@ func (h *ServiceHook) register(spec Initializer) (int, error) {
 	return len(h.pending), nil
 }
 
-// prepare 业务作用：在原启动预算内运行唯一业务登记回调，封口及图校验全部成功后才让资源准备继续。
+// prepare 业务作用：在原启动预算内运行唯一业务登记回调，服务目录和初始化图封口校验后才允许资源准备。
 // 参数说明：
 // - ctx：与资源、工厂、三轮屏障共享的原启动context。
 // - scope：有限业务资源登记使用的内部作用域，不向业务暴露可变目录。
@@ -142,6 +143,10 @@ func (h *ServiceHook) prepare(ctx context.Context, scope *Scope) error {
 	defer func() {
 		h.seal()
 		scope.freeze()
+		if h.grpc != nil {
+			// 失败路径也在所有登记栈归还后释放未移交的服务目录，晚到调用只能观察窗口已关闭。
+			h.grpc.registry = nil
+		}
 		h.mu.Lock()
 		h.pending = nil
 		h.callback = nil
@@ -155,6 +160,11 @@ func (h *ServiceHook) prepare(ctx context.Context, scope *Scope) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if h.grpc != nil {
+		if err := h.grpc.sealServices(); err != nil {
+			return err
+		}
 	}
 	specs := make([]Initializer, 0, len(h.plan.entries)+len(h.pending))
 	for _, entry := range h.plan.entries {

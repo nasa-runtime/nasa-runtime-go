@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"reflect"
@@ -19,8 +20,8 @@ import (
 )
 
 const (
-	MaxServices     = 256
-	MaxMethods      = 4096
+	MaxServices     = 64
+	MaxMethods      = 256
 	MaxMessageBytes = 64 << 20
 	MaxActiveRPCs   = 4096
 	MaxDrainTimeout = 2 * time.Minute
@@ -97,6 +98,26 @@ func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 // - services：标准生成服务描述及对应实现，构造期间由调用方保持稳定。
 // 返回：纯内存计划。无业务且未显式选择 HealthOnly、描述冲突或实现类型不满足接口时拒绝。
 func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error) {
+	registry, err := NewServerRegistry(config)
+	if err != nil {
+		return nil, err
+	}
+	if len(services) > MaxServices {
+		return nil, ErrService
+	}
+	for _, service := range services {
+		if err := registry.Register(service); err != nil {
+			return nil, err
+		}
+	}
+	return registry.Seal()
+}
+
+// freezeServerConfig 业务作用：固定监听器预算、TLS 模式和调用方配置，允许服务身份在同一启动窗口稍后登记。
+// 参数说明：
+// - config：原监听器配置；调用方在复制完成前保持方法策略稳定。
+// 返回：补齐默认值的私有配置和内存上界；不满足全局预算或模式边界时拒绝。
+func freezeServerConfig(config ServerConfig) (ServerConfig, uint64, error) {
 	config.Connections = config.Connections.withDefaults()
 	if config.HTTP2 == (HTTP2Limits{}) {
 		config.HTTP2 = defaultHTTP2Limits()
@@ -125,59 +146,26 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid(config.DrainTimeout) ||
 		!config.HTTP2.valid(min(config.Connections.MaxConcurrentRPCs, config.MaxConcurrentRPCs)) ||
 		!config.RPC.valid(config.MaxReceiveMessageBytes) {
-		return nil, ErrServerPlan
+		return ServerConfig{}, 0, ErrServerPlan
 	}
 	memoryBytes := managedMemoryBytes(config)
 	// 部署只承诺使用预算的四分之三，为分配器与当前配置未纳入会计的协议状态保留空间。
 	if config.ManagedMemoryBudgetBytes > MaxManagedMemoryBudgetBytes || memoryBytes > config.ManagedMemoryBudgetBytes*3/4 {
-		return nil, ErrServerMemoryBudget
+		return ServerConfig{}, 0, ErrServerMemoryBudget
 	}
 	if config.TLS.state != nil && config.TLSOwner.current != nil {
-		return nil, ErrTLSConfiguration
+		return ServerConfig{}, 0, ErrTLSConfiguration
 	}
 	if config.HealthOnly && config.Reflection {
-		return nil, ErrReflection
+		return ServerConfig{}, 0, ErrReflection
 	}
-	if len(services) > MaxServices || config.HealthOnly != (len(services) == 0) {
-		return nil, ErrService
+	// 健康和反射属于系统服务，配置其策略不占用业务方法的名额。
+	if len(config.MethodPolicies) > MaxMethods &&
+		len(config.MethodPolicies)-MaxMethods > len(freezeRPCShapes(nil, config.Reflection)) {
+		return ServerConfig{}, 0, ErrMethodPolicy
 	}
-	plan := &serverPlanState{
-		config:      config,
-		services:    make([]registeredService, 0, len(services)),
-		memoryBytes: memoryBytes,
-	}
-	seen := map[string]struct{}{
-		healthpb.Health_ServiceDesc.ServiceName:               {},
-		reflectionpb.ServerReflection_ServiceDesc.ServiceName: {},
-	}
-	methodsLeft := MaxMethods
-	for _, service := range services {
-		entry, err := freezeService(service, methodsLeft)
-		if err != nil {
-			return nil, err
-		}
-		name := entry.descriptor.ServiceName
-		if _, exists := seen[name]; exists {
-			return nil, ErrService
-		}
-		seen[name] = struct{}{}
-		methodsLeft -= len(entry.descriptor.Methods) + len(entry.descriptor.Streams)
-		plan.services = append(plan.services, entry)
-	}
-	if config.Reflection {
-		directory, err := prepareReflection(plan.services)
-		if err != nil {
-			return nil, err
-		}
-		plan.reflection = directory
-	}
-	plan.shapes = freezeRPCShapes(plan.services, config.Reflection)
-	policies, err := freezeMethodPolicies(config, plan.shapes)
-	if err != nil {
-		return nil, err
-	}
-	plan.config.MethodPolicies = policies
-	return &ServerPlan{state: plan}, nil
+	config.MethodPolicies = maps.Clone(config.MethodPolicies)
+	return config, memoryBytes, nil
 }
 
 // freezeService 业务作用：复验生成服务身份及所有方法指针，复制路由材料以隔离调用方后续修改。

@@ -124,7 +124,6 @@ func newProducer(config ProducerConfig, topics map[string]struct{}, lane string,
 		kgo.DialTimeout(networkTimeout),
 		kgo.RequestTimeoutOverhead(networkTimeout),
 		kgo.ProduceRequestTimeout(config.RequestTimeout),
-		kgo.RecordDeliveryTimeout(config.DeliveryTimeout),
 		kgo.RecordRetries(3),
 		kgo.UnknownTopicRetries(3),
 		kgo.RetryBackoffFn(kafkaRetryBackoff),
@@ -187,7 +186,7 @@ func (p *Producer) submit(ctx context.Context, record Record, protocolMode strin
 	})
 }
 
-// enqueuePrepared 业务作用：让已验证的正常记录和经框架授权的死信共同使用精确的物理投递额度。
+// enqueuePrepared 业务作用：让正常记录及经框架授权的原文共同使用精确的物理投递额度和实际接管期限。
 // 参数说明：
 // - ctx：本次准入范围。
 // - size：已验证的线路头和正文占用。
@@ -216,8 +215,11 @@ func (s *producerState) enqueuePrepared(ctx context.Context, size int, freeze fu
 		return nil, err
 	}
 
+	// 交付期限从实际接管开始；Kafka 记录中的历史事件时间必须原样发送，不能用来计算本次交付预算。
+	accepted, cancel := context.WithTimeout(context.Background(), s.config.DeliveryTimeout)
 	wire := freeze()
-	s.client.TryProduce(context.Background(), wire, func(delivered *kgo.Record, err error) {
+	s.client.TryProduce(accepted, wire, func(delivered *kgo.Record, err error) {
+		cancel()
 		s.finish(delivery, size, delivered, err)
 	})
 	return &Receipt{state: delivery}, nil

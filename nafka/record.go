@@ -34,9 +34,10 @@ type Record struct {
 // inspectRecord 业务作用：在占用投递额度及复制 payload 前检查真实主题、事件、分区与头部边界。
 // 参数说明：
 // - record：业务原始声明。
+// - protocolMode：已经验证的内部 ProtocolBytes 模式名。
 // - limit：当前来源的单条消息数据上限。
 // 返回：线路事件和实际需要的 key/value/头部字节数，声明不合法或数据无法准入时拒绝。
-func inspectRecord(record Record, limit int) (string, int, error) {
+func inspectRecord(record Record, protocolMode string, limit int) (string, int, error) {
 	if !kafkaIdentity(record.Topic, 249) || len(record.Headers) > 128 ||
 		record.Partition != nil && *record.Partition < 0 ||
 		!record.Timestamp.IsZero() && record.Timestamp.Before(time.Unix(0, 0)) {
@@ -46,13 +47,17 @@ func inspectRecord(record Record, limit int) (string, int, error) {
 	if event == "" {
 		event = DefaultEvent
 	}
-	if len(event) > limit-len(HeaderEvent) {
+	headerSize := len(HeaderEvent)
+	if protocolMode != "" {
+		headerSize += len(HeaderPayloadCodec) + len(CodecProtocolBytes) + len(HeaderPayloadMode) + len(protocolMode)
+	}
+	if len(event) > limit-headerSize {
 		return "", 0, ErrCapacity
 	}
 	if !validEvent(event) {
 		return "", 0, ErrRecord
 	}
-	total := len(HeaderEvent) + len(event)
+	total := headerSize + len(event)
 	for _, data := range [][]byte{record.Key, record.Value} {
 		if len(data) > limit-total {
 			return "", 0, ErrCapacity
@@ -84,9 +89,14 @@ func validEvent(event string) bool {
 // 参数说明：
 // - record：已验证的原始记录声明。
 // - event：经共同规则验证的实际线路事件。
+// - protocolMode：内部验证过的 ProtocolBytes 声明，空值保持无编码头。
 // 返回：SDK 专属的物理记录，调用方稍后的修改不会影响 Kafka 内容。
-func freezeRecord(record Record, event string) *kgo.Record {
-	headers := make([]kgo.RecordHeader, 0, len(record.Headers)+1)
+func freezeRecord(record Record, event, protocolMode string) *kgo.Record {
+	headerCount := len(record.Headers) + 1
+	if protocolMode != "" {
+		headerCount += 2
+	}
+	headers := make([]kgo.RecordHeader, 0, headerCount)
 	for _, header := range record.Headers {
 		headers = append(headers, kgo.RecordHeader{
 			Key:   header.Name,
@@ -97,6 +107,15 @@ func freezeRecord(record Record, event string) *kgo.Record {
 		Key:   HeaderEvent,
 		Value: []byte(event),
 	})
+	if protocolMode != "" {
+		headers = append(headers, kgo.RecordHeader{
+			Key:   HeaderPayloadCodec,
+			Value: []byte(CodecProtocolBytes),
+		}, kgo.RecordHeader{
+			Key:   HeaderPayloadMode,
+			Value: []byte(protocolMode),
+		})
+	}
 	partition := int32(-1)
 	if record.Partition != nil {
 		partition = *record.Partition

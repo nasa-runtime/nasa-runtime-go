@@ -158,6 +158,16 @@ func newProducer(config ProducerConfig, topics map[string]struct{}, lane string,
 // - record：业务原始记录；调用方在本方法返回前须保持声明和字节稳定。
 // 返回：接管时返回可重复等待的 Receipt；准入失败时没有记录进入 Kafka 客户端。
 func (p *Producer) Submit(ctx context.Context, record Record) (*Receipt, error) {
+	return p.submit(ctx, record, "")
+}
+
+// submit 业务作用：共用原始及类型化记录的接管门禁、安全线路头和物理投递责任。
+// 参数说明：
+// - ctx：本次记录准入范围。
+// - record：已经得到原始 Kafka 正文的记录。
+// - protocolMode：内部验证过的 ProtocolBytes 模式名；没有协议声明时为空。
+// 返回：真实接管后的收据或准入错误；拒绝不会进入 Kafka 队列。
+func (p *Producer) submit(ctx context.Context, record Record, protocolMode string) (*Receipt, error) {
 	if p == nil || p.state == nil {
 		return nil, ErrClosed
 	}
@@ -168,7 +178,7 @@ func (p *Producer) Submit(ctx context.Context, record Record) (*Receipt, error) 
 	if _, ok := s.topics[record.Topic]; !ok {
 		return nil, ErrRecord
 	}
-	event, size, err := inspectRecord(record, s.config.MaxRecordBytes)
+	event, size, err := inspectRecord(record, protocolMode, s.config.MaxRecordBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +204,7 @@ func (p *Producer) Submit(ctx context.Context, record Record) (*Receipt, error) 
 		return nil, err
 	}
 
-	wire := freezeRecord(record, event)
+	wire := freezeRecord(record, event, protocolMode)
 	s.client.TryProduce(context.Background(), wire, func(delivered *kgo.Record, err error) {
 		s.finish(delivery, size, delivered, err)
 	})

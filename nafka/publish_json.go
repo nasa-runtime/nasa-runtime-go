@@ -17,7 +17,7 @@ var ErrPayloadEncoding = errors.New("Kafka payload could not be encoded")
 // - value：按 Go JSON 规则编码的业务值；nil 编码为 JSON 文本 null。
 // 返回：已接管记录的收据；元数据、编码或准入失败时不进入原生队列。
 func (p *Producer) SubmitJSON(ctx context.Context, record Record, value any) (*Receipt, error) {
-	if err := p.validateEncodeDestination(ctx, record); err != nil {
+	if err := p.validateEncodeDestination(ctx, record, ""); err != nil {
 		return nil, err
 	}
 	var buf bytes.Buffer
@@ -71,8 +71,9 @@ func (l *ProducerLane) SubmitTombstone(ctx context.Context, record Record) (*Rec
 // 参数说明：
 // - ctx：本次发布请求的准入范围。
 // - record：编码前的发布元数据。
+// - protocolMode：已经确定的协议模式，供发布前计入框架头部字节。
 // 返回：本地目标和元数据符合要求时成功；正式队列准入仍由原发布入口复验。
-func (p *Producer) validateEncodeDestination(ctx context.Context, record Record) error {
+func (p *Producer) validateEncodeDestination(ctx context.Context, record Record, protocolMode string) error {
 	if p == nil || p.state == nil || p.Snapshot().Closing {
 		return ErrClosed
 	}
@@ -85,6 +86,6 @@ func (p *Producer) validateEncodeDestination(ctx context.Context, record Record)
 	if _, ok := p.state.topics[record.Topic]; !ok || record.Value != nil {
 		return ErrRecord
 	}
-	_, _, err := inspectRecord(record, p.state.config.MaxRecordBytes)
+	_, _, err := inspectRecord(record, protocolMode, p.state.config.MaxRecordBytes)
 	return err
 }

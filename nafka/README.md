@@ -62,6 +62,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 在 POSIX 本地文件系统上，`NewFileCheckpointStore(root)` 以稳定任务摘要命名进度文件和任务锁。领取时先持久化新的独占代次。`Advance` 核对当前 lease、条件序号和各分区原范围，文件和目录都同步后更新已确认进度。文件或锁证据变化、写入结果未知时，本 lease 停止推进。
 
+`NewMySQLCheckpointStore(db, database, namespace, timeout, capacity)` 在应用配置好认证、传输和默认库的 MySQL 连接池上读取共享 checkpoint。`Initialize(ctx)` 显式建立共同 InnoDB 表并核对持久设置。`Load(ctx, taskID)` 验证实际 MySQL 节点、表结构和 NSKCP001 正文后返回对应命名空间的确认进度。
+
 `StartReplay(ctx, plan, store, identity, processor)` 在固定范围内读取已提交原文，处理器声明的指纹必须等于冻结计划。省略 `identity` 时按实际 Kafka TopicID 核对资源代次。任务独立于线上组，按计划的限速、分区并行度和在途容量处理。只有回调成功或物理扫描确认空洞后才持久推进。目标副作用与 checkpoint 属于各自系统，回放重开时处理器应按来源物理坐标幂等处理。
 
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。

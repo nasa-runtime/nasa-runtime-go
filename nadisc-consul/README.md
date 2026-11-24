@@ -8,6 +8,8 @@
 
 读取默认期限是 3 秒，最多接收 4096 个健康记录及 4 MiB 正文。应用与 HTTP 客户端可配置更紧的实际预算。
 
-`NewAgent` 为服务注册验证一个独立 agent 的节点 ID 和数据中心。`NewRegistration` 生成稳定且归该注册独占的 Service ID，`Register` 创建初始 critical 的 TTL 检查。`Registered` 回查原身份，可以用于写入结果不确定后的确认。`Deregister` 在原 agent 和实例归属、实际端点均符合声明时注销，已经缺席视为完成。每次操作在同一预算内串行验证和执行。
+`NewAgent` 为服务注册验证一个独立 agent 的节点 ID 和数据中心。`NewRegistration` 生成稳定且归该注册独占的 Service ID，`Register` 创建初始 critical 的检查。`Registered` 回查原身份，可以用于写入结果不确定后的确认。`Deregister` 在原 agent 和实例归属、实际端点均符合声明时注销，已经缺席视为完成。每次操作在同一预算内串行验证和执行。
+
+默认使用三十秒 TTL。应用在有效期内用 `ReportTTL` 刷新本地资格，失去资格时报告 critical。也可以通过 `HTTPHealthCheck` 把探测交给 agent，指定它可达的独立健康 URL、间隔和超时。探测关闭重定向，保留 TLS 证书验证，默认使用 `nasa-runtime-go` 作为 User-Agent。调用者可显式覆盖该请求头。`CheckStatus` 回查原 agent 上自有检查的归属、模式和可读取的 HTTP 时限。目录健康及节点维护状态可通过 `Provider.Observe` 另行确认。
 
 把 Service ID 的写入权限交给同一所有者。身份检查和写入通过两个 Consul 请求完成，运维操作应避免并发改写同一记录。

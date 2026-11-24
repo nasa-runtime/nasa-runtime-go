@@ -85,7 +85,7 @@ func NewAgent(ctx context.Context, client *httpclient.Client, options AgentOptio
 // - ctx：当前验证和后续操作共用的原预算。
 // 返回：完整节点 ID 或相应读取错误，数据中心冲突拒绝授权。
 func (a *Agent) readIdentity(ctx context.Context) (string, error) {
-	data, err := a.request(ctx, http.MethodGet, "/v1/agent/self", nil)
+	data, err := a.request(ctx, http.MethodGet, "/v1/agent/self", nil, nil)
 	if err != nil {
 		return "", err
 	}
@@ -104,9 +104,10 @@ func (a *Agent) readIdentity(ctx context.Context) (string, error) {
 // - ctx：已经包含前置身份读取和后续操作的同一次预算。
 // - method：固定的 agent 读取或写入方法。
 // - path：由本组件构造的 agent 资源路径。
+// - query：组件构造的精确查询过滤条件，空值表示无需过滤。
 // - body：已经冻结的有界 JSON 请求体，空值表示无正文。
 // 返回：有界响应；写入后没有明确应答时保留结果不确定。无跨地址或隐式重放。
-func (a *Agent) request(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+func (a *Agent) request(ctx context.Context, method, path string, query url.Values, body []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -124,6 +125,7 @@ func (a *Agent) request(ctx context.Context, method, path string, body []byte) (
 		URL:      target.String(),
 		External: true,
 		Headers:  headers,
+		Query:    query,
 		Body:     body,
 	})
 	if err != nil {

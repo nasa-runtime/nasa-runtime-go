@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -19,13 +18,14 @@ import (
 
 const registrationOwnerKey = "nasa.discovery.owner"
 
-// RegistrationOptions 声明属于当前注册者的固定业务端点和初始 TTL 检查。
+// RegistrationOptions 声明属于当前注册者的固定业务端点和独立健康检查。
 type RegistrationOptions struct {
-	ID       string
-	Service  string
-	Address  netip.AddrPort
-	Metadata map[string]string
-	TTL      time.Duration // 零值为三十秒。
+	ID        string
+	Service   string
+	Address   netip.AddrPort
+	Metadata  map[string]string
+	TTL       time.Duration // 无 HTTPCheck 时零值为三十秒。
+	HTTPCheck *HTTPHealthCheck
 }
 
 // Registration 保留单一 Consul 实例及归属的读写端点。
@@ -41,6 +41,7 @@ type registrationState struct {
 	service string
 	address netip.AddrPort
 	checkID string
+	http    HTTPHealthCheck
 	body    []byte
 }
 
@@ -53,14 +54,7 @@ type agentRegistrationBody struct {
 	Check   agentRegistrationCheck
 }
 
-type agentRegistrationCheck struct {
-	CheckID string
-	Name    string
-	Status  string
-	TTL     string
-}
-
-// NewRegistration 业务作用：冻结仅属于本注册生命周期的 Service ID、端点、元数据和初始 critical 检查。
+// NewRegistration 业务作用：冻结仅属于本注册生命周期的 Service ID、端点、元数据和独立 critical 检查。
 // 参数说明：
 // - options：业务标识、Consul 服务名、具体端点及本注册数据，调用返回前不并发修改元数据。
 // 返回：尚未写入 agent 的注册凭据。非法地址、元数据、身份或 TTL 在网络前拒绝。
@@ -72,15 +66,13 @@ func (a *Agent) NewRegistration(options RegistrationOptions) (*Registration, err
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.Zone() != "" || options.Address.Port() == 0 {
 		return nil, nadisc.ErrConfig
 	}
-	if options.TTL == 0 {
-		options.TTL = 30 * time.Second
-	}
-	if options.TTL < time.Second || options.TTL > time.Hour || options.TTL%time.Millisecond != 0 {
-		return nil, nadisc.ErrConfig
-	}
 	owner := strings.ToLower(rand.Text())
 	id := "nasa-" + owner + "-" + options.ID
 	checkID := id + "-health"
+	check, httpCheck, err := registrationCheck(checkID, options.TTL, options.HTTPCheck)
+	if err != nil {
+		return nil, err
+	}
 	metadata, err := encodeRegistrationMetadata(options.Metadata, owner)
 	if err != nil {
 		return nil, err
@@ -91,12 +83,7 @@ func (a *Agent) NewRegistration(options RegistrationOptions) (*Registration, err
 		Address: ip.String(),
 		Port:    options.Address.Port(),
 		Meta:    metadata,
-		Check: agentRegistrationCheck{
-			CheckID: checkID,
-			Name:    "application eligibility",
-			Status:  "critical",
-			TTL:     strconv.FormatInt(options.TTL.Milliseconds(), 10) + "ms",
-		},
+		Check:   check,
 	})
 	if err != nil {
 		return nil, nadisc.ErrConfig
@@ -110,6 +97,7 @@ func (a *Agent) NewRegistration(options RegistrationOptions) (*Registration, err
 			service: options.Service,
 			address: netip.AddrPortFrom(ip, options.Address.Port()),
 			checkID: checkID,
+			http:    httpCheck,
 			body:    body,
 		},
 	}, nil
@@ -150,7 +138,7 @@ func (r *Registration) Register(ctx context.Context) error {
 		// 已有同一身份不能用新的 PUT 替换检查，避免无意清掉已存在的健康事实。
 		return ErrRegistrationExists
 	}
-	_, err = s.agent.request(budget, http.MethodPut, "/v1/agent/service/register", s.body)
+	_, err = s.agent.request(budget, http.MethodPut, "/v1/agent/service/register", nil, s.body)
 	return err
 }
 
@@ -196,7 +184,7 @@ func (r *Registration) Deregister(ctx context.Context) error {
 		return err
 	}
 	// 当前匹配才授权注销，避免同名实例已由运维或新的部署改变时删除其服务。
-	_, err = s.agent.request(budget, http.MethodPut, "/v1/agent/service/deregister/"+s.id, nil)
+	_, err = s.agent.request(budget, http.MethodPut, "/v1/agent/service/deregister/"+s.id, nil, nil)
 	if errors.Is(err, ErrRegistrationMissing) {
 		return nil
 	}
@@ -229,7 +217,7 @@ func (s *registrationState) verifyOwned(ctx context.Context) (bool, error) {
 		// 即使数据中心和相同 URL 仍可达，节点变化也撤销当前写入资格。
 		return false, ErrAgentIdentity
 	}
-	body, err := s.agent.request(ctx, http.MethodGet, "/v1/agent/service/"+s.id, nil)
+	body, err := s.agent.request(ctx, http.MethodGet, "/v1/agent/service/"+s.id, nil, nil)
 	if errors.Is(err, ErrRegistrationMissing) {
 		return false, nil
 	}

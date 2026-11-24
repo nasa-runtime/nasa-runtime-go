@@ -498,6 +498,7 @@ func (g *ConsumerGroup) next(ctx context.Context, dispatch bool) (ConsumerRecord
 					s.dispatching = make(map[ConsumerPartition]struct{})
 				}
 				s.dispatching[next.record.ConsumerPartition] = struct{}{}
+				next.record.receipt.dispatching = true
 			}
 			if index == 0 {
 				s.queue[0] = queuedConsumerRecord{}

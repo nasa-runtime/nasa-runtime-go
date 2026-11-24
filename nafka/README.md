@@ -46,7 +46,7 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 业务完成一条记录后用 `group.Acknowledge(record)` 本地确认。乱序确认保留在原分区，位点至多推进到首条未确认的可见记录。`group.Commit(ctx, partition)` 发起该分区的实际 Kafka 提交，用返回的收据等待协调器确认。失权后的记录不能推进新分配。提交结果未知时，该消费者停止继续提交并保留真实结果分类。
 
-在 `ConsumerConfig.Routes` 配置 `NewRawConsumerRoute`、`NewJSONConsumerRoute` 或 `NewProtocolConsumerRoute` 生成的路由。`group.DispatchNext(ctx)` 按精确主题和事件选择处理器，再按该路由的固定类型解码。同一分区同一时间只运行一个回调。多个调用可并行处理不同分区，受组的记录、字节和待确认容量约束。业务成功且分配仍有效时完成本地确认，随后可通过 `Commit` 提交。无路由、解码失败或处理失败的记录保持未确认。分配撤销会取消处理上下文，本组句柄再次取得该分区时仍等待原回调实际退出。关闭也等待已经开始的处理函数实际返回。
+在 `ConsumerConfig.Routes` 配置 `NewRawConsumerRoute`、`NewJSONConsumerRoute` 或 `NewProtocolConsumerRoute` 生成的路由。`group.DispatchNext(ctx)` 按精确主题和事件选择处理器，再按该路由的固定类型解码。同一分区同一时间只运行一个回调。多个调用可并行处理不同分区，受组的记录、字节和待确认容量约束。处理中的记录拒绝手动确认和死信请求。业务成功且分配仍有效时完成本地确认，随后可通过 `Commit` 提交。无路由、解码失败或处理失败的记录保持未确认，可由调用方处理返回的交付凭据。分配撤销会取消处理上下文，本组句柄再次取得该分区时仍等待原回调实际退出。关闭也等待已经开始的处理函数实际返回。
 
 `ConsumerConfig.DeadLetter` 为组固定死信生产 lane 和目标后缀，默认后缀是 `.DLT`。将源主题和对应目标加入同一来源的允许范围。组按 `MaxEvidenceBytes` 保留待处理的原始 Kafka 记录，业务得到独立副本。
 

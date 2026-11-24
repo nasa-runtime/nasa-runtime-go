@@ -104,7 +104,7 @@ func freezeDeadLetter(lanes map[string]*Producer, consumer ConsumerConfig, topic
 // - ctx：本次接管前的等待范围；实际发布之后的物理责任继续保留。
 // - record：该组交付但尚未确认的原记录凭据。
 // - reason：有限的失败类型，业务正文不进入原因字段。
-// 返回：一次独立死信收据；之前已确认、失权或配置不准许时拒绝。
+// 返回：一次独立死信收据；还在回调、已经确认、失权或配置不准许时拒绝。
 func (g *ConsumerGroup) SendDeadLetter(ctx context.Context, record ConsumerRecord, reason DeadLetterReason) (*DeadLetterReceipt, error) {
 	if g == nil || g.state == nil {
 		return nil, ErrClosed
@@ -127,6 +127,10 @@ func (g *ConsumerGroup) SendDeadLetter(ctx context.Context, record ConsumerRecor
 	origin := s.currentReceipt(record)
 	if origin == nil || origin.acknowledged || origin.raw == nil {
 		return nil, ErrConsumerAssignment
+	}
+	if origin.dispatching {
+		// 回调尚未给出结局，提前写死信会把在途业务误判为终态。
+		return nil, ErrConsumerHandling
 	}
 	if origin.topicID == [16]byte{} {
 		return nil, ErrReadIdentity

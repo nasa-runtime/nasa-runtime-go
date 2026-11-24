@@ -13,6 +13,7 @@ import (
 
 var (
 	ErrConsumerAssignment = errors.New("Kafka consumer assignment is no longer current")
+	ErrConsumerHandling   = errors.New("Kafka consumer record is owned by an active handler")
 	ErrNoCommitProgress   = errors.New("Kafka consumer has no new safe offset to commit")
 	ErrCommitBusy         = errors.New("Kafka consumer already owns an offset commit")
 	ErrCommitUnknown      = errors.New("Kafka offset commit outcome is unconfirmed")
@@ -34,6 +35,7 @@ type processingReceipt struct {
 	rawSize      int
 	topicID      [16]byte
 	deadLetter   bool
+	dispatching  bool
 }
 
 type partitionProgress struct {
@@ -67,18 +69,19 @@ type offsetCommit struct {
 
 // Acknowledge 业务作用：仅将当前分配亲自交付且已完成业务处理的原文加入可提交前缀。
 // 参数说明：
-// - record：当前 Kafka group 的 Next 实际交付，必须原样保留位置及分配身份。
-// 返回：接受本地确认或拒绝过期、伪造记录；此方法不写 Kafka 位点。
+// - record：当前组已经交付的凭据，必须原样保留位置及分配身份。
+// 返回：手动本地确认结果；还在类型化处理、失权或伪造的记录会被拒绝。
 func (g *ConsumerGroup) Acknowledge(record ConsumerRecord) error {
-	return g.acknowledge(context.Background(), record)
+	return g.acknowledge(context.Background(), record, false)
 }
 
 // acknowledge 业务作用：确认原代次真实交付且业务已成功的记录，同时遵守当前处理期限。
 // 参数说明：
 // - ctx：处理结束后仍需满足的期限与取消条件。
 // - record：已经实际交付的业务记录。
+// - dispatched：调用方是否为持有本条记录的类型化派发路径。
 // 返回：接受或拒绝本地确认，不写入 Kafka。
-func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord) error {
+func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord, dispatched bool) error {
 	if g == nil || g.state == nil {
 		return ErrClosed
 	}
@@ -94,6 +97,10 @@ func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord) 
 	receipt := s.currentReceipt(record)
 	if receipt == nil {
 		return ErrConsumerAssignment
+	}
+	if receipt.dispatching != dispatched {
+		// 类型化回调的确认只能由持有本条记录的派发路径根据最终结果完成。
+		return ErrConsumerHandling
 	}
 	return s.acknowledgeReceipt(receipt)
 }

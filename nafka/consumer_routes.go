@@ -159,7 +159,7 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	if err != nil {
 		return ConsumerRecord{}, err
 	}
-	defer s.finishDispatch(record.ConsumerPartition)
+	defer s.finishDispatch(record.receipt)
 	declaration, err := ParseWireRoute(record.Headers)
 	if err != nil {
 		return record, err
@@ -192,7 +192,7 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	if err != nil {
 		return record, err
 	}
-	return record, g.acknowledge(ctx, record)
+	return record, g.acknowledge(ctx, record, true)
 }
 
 // deliverableIndex 业务作用：在组锁内为原文读取或有序派发选择下一条可交付的原文。
@@ -224,12 +224,13 @@ func (s *consumerState) deliverableIndex(dispatch bool) int {
 
 // finishDispatch 业务作用：业务函数实际返回后归还派发责任，等待中的关闭才可继续。
 // 参数说明：
-// - partition：该回调实际占用的分区。
+// - receipt：该派发实际占用的凭据和所属分区。
 // 返回：无返回值。通知这一代或后续代的等待方可以观察释放。
-func (s *consumerState) finishDispatch(partition ConsumerPartition) {
+func (s *consumerState) finishDispatch(receipt *processingReceipt) {
 	s.mu.Lock()
 	// 撤销分配只取消上下文，必须等原回调真实退出才允许复得此分区的处理权。
-	delete(s.dispatching, partition)
+	receipt.dispatching = false
+	delete(s.dispatching, receipt.partition)
 	s.notify()
 	s.mu.Unlock()
 }

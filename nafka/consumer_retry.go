@@ -66,9 +66,9 @@ func freezeConsumerRetry(config *ConsumerRetryConfig, typed bool) (ConsumerRetry
 // - assignment：当前 Kafka 分配自己的取消范围。
 // - record：该组实际交付的原始记录。
 // - declaration：按原有头部核实的线路声明。
-// - handle：冻结的解码和业务回调入口。
+// - route：冻结的解码、确认方式和业务回调入口。
 // 返回：原记录、总投递与普通预算序号；失败、预算耗尽、取消和失权均不得生成确认。
-func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, record ConsumerRecord, declaration WireRoute, handle consumerRouteHandler) (ConsumerRecord, error) {
+func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, record ConsumerRecord, declaration WireRoute, route ConsumerRoute) (ConsumerRecord, error) {
 	deliveryAttempt, retryAttempt := uint32(1), uint32(1)
 	for {
 		// 退避之后需要重新证明旧分区仍可启动业务，不能让已经取消的等待开启下一次调用。
@@ -84,7 +84,7 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 		if s.retry.MaxAttempts != 0 {
 			input = copyDeliveryAttempt(record)
 		}
-		err := callConsumerRoute(ctx, input, declaration, handle)
+		err := invokeConsumerAttempt(ctx, input, declaration, route)
 		if assignment.Err() != nil {
 			return record, ErrConsumerAssignment
 		}
@@ -99,7 +99,7 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 			// 控制态延期重新交付同一条记录，保留普通失败次数，以免短暂停机触发死信。
 		case errors.Is(err, ErrConsumerHandler):
 			if retryAttempt >= s.retry.MaxAttempts {
-				return record, errors.Join(ErrConsumerRetryExhausted, ErrConsumerHandler)
+				return record, errors.Join(ErrConsumerRetryExhausted, err)
 			}
 			retryAttempt++
 		default:

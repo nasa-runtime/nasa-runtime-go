@@ -59,6 +59,7 @@ type ConsumerRecord struct {
 	DeliveryAttempt uint32
 	RetryAttempt    uint32
 	receipt         *processingReceipt
+	ack             *consumerAckSlot
 }
 
 // ConsumerSnapshot 记录实际分配、缓冲容量及关闭状态。

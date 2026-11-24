@@ -50,6 +50,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 为路由调用 `WithExecutionMode(ConsumerKeyOrdered)` 可启用按 key 派发。同分区的不同原始 key 可以并行，同 key 按 Kafka 实际顺序处理。空字节 key 是有效 key。null key、分区有序路由和无法分类的记录会等待分区中的前置记录确认，后续记录也等待该屏障确认。启用按 key 的组通过 `DispatchNext` 领取记录，并为各分区保留有界的等候容量。`Commit` 始终提交该分区已经确认的连续前缀。
 
+为路由调用 `WithAckMode(ConsumerAckManual)` 时，回调在当前记录上调用 `record.Acknowledge()`。该操作只标记本次尝试，回调成功且实际分配仍有效时才完成本地确认。调用退出后确认槽封存，每次重试获得新槽。回调成功但缺少确认会返回 `ErrConsumerAckMissing`，并计入已启用的普通失败预算。
+
 配置 `ConsumerConfig.Retry` 可让当前 `DispatchNext` 对业务失败进行有界重试。默认最多三次尝试，间隔 500ms。回调每次获得独立原文副本，`DeliveryAttempt` 与框架写入的 `X-Nasa-Delivery-Attempt` 从 1 递增。等待取消或分配失权时结束本次派发。预算用尽返回 `ErrConsumerRetryExhausted` 并保留未确认的原记录。调用方可以用取得的凭据显式提交死信，死信证据使用实际尝试次数。
 
 遇到需要稍后再处理的业务状态，回调可返回 `ErrConsumerDeferred`。启用重试后，延期经过同一退避，并增加 `DeliveryAttempt`，普通失败预算序号 `RetryAttempt` 保持原值。它们只描述当前派发过程。调用取消和失权时仍保留原位点。

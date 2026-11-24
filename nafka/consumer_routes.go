@@ -33,6 +33,7 @@ type ConsumerRoute struct {
 	key       consumerRouteKey
 	handle    consumerRouteHandler
 	execution ConsumerExecutionMode
+	ackMode   ConsumerAckMode
 }
 
 // WithExecutionMode 业务作用：为业务路由选择分区或原始 key 的顺序域。
@@ -178,8 +179,8 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	if err != nil {
 		return record, err
 	}
-	handle := s.routes[consumerRouteKey{topic: record.Topic, event: declaration.Event()}].handle
-	if handle == nil {
+	route := s.routes[consumerRouteKey{topic: record.Topic, event: declaration.Event()}]
+	if route.handle == nil {
 		return record, ErrConsumerRoute
 	}
 	assignment, err := s.dispatchAuthority(record)
@@ -190,7 +191,7 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	defer cancel()
 	stop := context.AfterFunc(assignment, cancel)
 	defer stop()
-	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, handle)
+	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, route)
 	if err != nil {
 		if s.retry.DeadLetterOnExhaustion && errors.Is(err, ErrConsumerRetryExhausted) {
 			result := s.dispatchDeadLetter(handlerContext, record)

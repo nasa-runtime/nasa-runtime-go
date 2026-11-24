@@ -74,7 +74,7 @@ func (t *assignedTransaction) readBatch(lease *transactionAssignmentLease, curso
 		}
 	}
 	slices.SortFunc(batch.ends, func(first, second FixedPartitionPosition) int {
-		return compareTransactionPartition(first.ConsumerPartition, second.ConsumerPartition)
+		return compareKafkaPartition(first.ConsumerPartition, second.ConsumerPartition)
 	})
 	return batch, nil
 }

@@ -374,7 +374,7 @@ func (t *assignedTransaction) publishBatch(lease *transactionAssignmentLease, po
 	}
 	for _, position := range positions {
 		index, ok := slices.BinarySearchFunc(t.snapshot.Positions, position.ConsumerPartition, func(current TransactionPosition, target ConsumerPartition) int {
-			return compareTransactionPartition(current.ConsumerPartition, target)
+			return compareKafkaPartition(current.ConsumerPartition, target)
 		})
 		if ok {
 			t.snapshot.Positions[index].NextOffset = position.Offset

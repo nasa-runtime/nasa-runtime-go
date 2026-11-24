@@ -498,7 +498,7 @@ func (t *assignedTransaction) assignmentPositions(partitions map[string][]int32)
 			})
 		}
 	}
-	slices.SortFunc(positions, compareTransactionPartition)
+	slices.SortFunc(positions, compareKafkaPartition)
 	for i := 1; i < len(positions); i++ {
 		if positions[i] == positions[i-1] {
 			return nil, ErrTransactionTopology
@@ -508,18 +508,6 @@ func (t *assignedTransaction) assignmentPositions(partitions map[string][]int32)
 		return nil, ErrTransactionTopology
 	}
 	return positions, nil
-}
-
-// compareTransactionPartition 业务作用：使事务分区及组位点使用一致的主题和分区顺序。
-// 参数说明：
-// - first：待定位的输入或输出分区。
-// - second：参与比较的分区。
-// 返回：先按主题名，再按实际分区号排序的比较结果。
-func compareTransactionPartition(first, second ConsumerPartition) int {
-	if diff := cmp.Compare(first.Topic, second.Topic); diff != 0 {
-		return diff
-	}
-	return cmp.Compare(first.Partition, second.Partition)
 }
 
 // topicEvidence 业务作用：从已经核验的计划读取主题的固定物理代次。

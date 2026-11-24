@@ -56,6 +56,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `ObserveReplay(ctx, topics, timestampMillis, timeout)` 对同一来源的全部所选主题执行只读查询。返回按主题和分区排序的保留起点、read_committed LSO、物理 TopicID 以及可选时间命中位置。所有分区共享同一次请求期限，整个范围通过物理复验后才交付。
 
+`FreezeReplayPlan(observation, config)` 将起点、已提交末尾、资源代次、处理合同和预算冻结成有限计划。起点可选当前保留起点、每分区显式位点或时间定位。`ReplayObservation.TopicGenerations()` 可从实际 TopicID 生成主题代次。`Encode()`、`Fingerprint()` 与 `DecodeReplayPlan` 使用带 SHA-256 校验的 NSKRPL01 共同格式。
+
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。
 
 ## 订阅 Kafka 消费组

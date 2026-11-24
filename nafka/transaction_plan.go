@@ -72,7 +72,7 @@ func (p TransactionPlan) freeze() (TransactionPlan, string, error) {
 		}
 	}
 	p.Outputs = slices.Clone(p.Outputs)
-	slices.SortFunc(p.Outputs, compareTransactionPartition)
+	slices.SortFunc(p.Outputs, compareKafkaPartition)
 	for i, output := range p.Outputs {
 		if !kafkaIdentity(output.Topic, 249) || output.Partition < 0 ||
 			i > 0 && output == p.Outputs[i-1] {

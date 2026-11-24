@@ -1,6 +1,22 @@
 package nafka
 
-import "github.com/twmb/franz-go/pkg/kgo"
+import (
+	"cmp"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+// compareKafkaPartition 业务作用：使冻结范围及组位点使用同一个 Kafka 分区顺序。
+// 参数说明：
+// - first：需要排序的输入或输出分区。
+// - second：参与比较的分区。
+// 返回：先按主题名、再按实际分区号排序的比较结果。
+func compareKafkaPartition(first, second ConsumerPartition) int {
+	if diff := cmp.Compare(first.Topic, second.Topic); diff != 0 {
+		return diff
+	}
+	return cmp.Compare(first.Partition, second.Partition)
+}
 
 type kafkaPartitioner struct {
 	fallback kgo.Partitioner

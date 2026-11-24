@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"errors"
 	"strconv"
-	"time"
 )
 
 const maxRuntimeTombstoneCandidates = 16
@@ -14,15 +13,6 @@ var errTombstoneSelectionRead = errors.New("nadis/job: tombstone selection unava
 
 //go:embed lua/sample_tombstones.lua
 var sampleTombstonesScript string
-
-// runRuntimeTombstoneControl 业务作用：节点就绪后独立监督普通墓碑索引退出，使停顿或积压不会占住 Fanout 控制循环。
-// 参数说明：
-// - ctx：携带原节点准入和排干责任的工作上下文。
-// 返回：正常停止或固定失败；只读故障按受管预算接续，未决写入保留原责任。
-func (s *runtimeNodeState) runRuntimeTombstoneControl(ctx context.Context) error {
-	period := time.Duration(s.profile.description.Config.MaxScanIntervalMillis) * time.Millisecond
-	return s.runRuntimeSourceControl(ctx, period, "tombstone_retirement", s.runRuntimeTombstoneRound)
-}
 
 // runRuntimeTombstoneRound 业务作用：对原布局每个调度分片最多推进一份退出批次，使单槽积压不会占据整轮。
 // 参数说明：

@@ -2858,8 +2858,14 @@ DISABLED、ENABLED、PAUSED可以恢复，CONFLICT、DELETED和未知状态返�
 STALE携带高于请求的当前Revision，其余拒绝没有时刻或删除成功证据。
 命令、异常或畸形回复返回零结果与ErrDefinitionDeletionUnknown；Lua运行时错误不回滚，
 可能已写入永久fence而尚未完成索引或reaping。应保留未知事实并读取核对，排除故障后明确继续，不能假称未删除。
-本包只登记reaping责任，不启动后台回收、缩短保留期或删除定义；不终止已取得执行权的Handler或释放其租约。
+`Delete` 登记 reaping 责任并保留删除定义。已取得执行权的 Handler 继续沿原租约及取消门禁退出。
 日志只记录本次成功删除修订及有界拒绝和回执恢复，不把删除回执包装成存量责任已经回收。
+
+## Completion Stream 保留
+
+`RuntimeNode` 在墓碑维护循环中清理普通调度分片和 Fanout 桶的完成流，空闲流也会推进。每个槽单轮最多观察和移除 `CompletionTrimBatchSize` 与 4096 中的较小值。同槽读取 Redis TIME，以 `CompletionRetentionMillis` 计算到期时刻，超过 `CompletionMaxLen` 时也从原观察位置选取可清理的事件。
+
+正在存续的 Fanout 根、尚有保护索引的根或仍持有 Fanout 身份的普通 Run 会保留对应完成事件。无法确认身份的事件继续保留。节点在完整回执后沿原槽继续观察。已发送而结果未知时返回 `ErrCompletionTrimUnknown` 并关闭新准入，已知的布局、存储与时间拒绝保留固定错误。
 
 ## 逐分片命名空间准入
 

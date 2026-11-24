@@ -69,7 +69,7 @@ func (s *runtimeNodeState) runRuntimeSourceControl(ctx context.Context, period t
 		}
 		complete, err := round(ctx)
 		if err != nil {
-			if fanoutMonitorUnsettled(err) || err == ErrRegistryGCUnknown || err == ErrTombstoneRetirementUnknown {
+			if fanoutMonitorUnsettled(err) || err == ErrRegistryGCUnknown || err == ErrTombstoneRetirementUnknown || err == ErrCompletionTrimUnknown {
 				// 可能已发送持久动作，先封闭全节点新准入并保留未决责任。
 				s.markRuntimeNodeUnknown()
 				return err
@@ -133,7 +133,7 @@ func runtimeSourceControlRetryableRead(err error) bool {
 	case ErrFanoutDueScanRead, ErrRunDueScanRead, ErrMarkedReapRead,
 		ErrFanoutRootRead, ErrFanoutShardRead, ErrFanoutInitialDeliveryRead,
 		ErrFanoutCancelBatchRead, ErrFanoutRecoveryLeaseRead, errRegistryGCRead,
-		ErrDefinitionRead, errTombstoneSelectionRead:
+		ErrDefinitionRead, errTombstoneSelectionRead, errCompletionTrimRead:
 		return true
 	default:
 		return false

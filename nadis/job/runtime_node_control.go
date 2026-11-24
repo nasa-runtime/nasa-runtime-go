@@ -78,7 +78,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 	signals := s.startRuntimeNodeChild(work, ready, signalRun)
 	maintenance := s.startRuntimeNodeChild(work, ready, maintenanceRun)
 	fanoutControl := s.startRuntimeNodeChild(work, ready, s.runFanoutControl)
-	tombstoneControl := s.startRuntimeNodeChild(work, ready, s.runRuntimeTombstoneControl)
+	completionControl := s.startRuntimeNodeChild(work, ready, s.runRuntimeCompletionControl)
 	startup := s.startRuntimeNodeCall(ctx, func(callctx context.Context) error {
 		return s.runtimeStartup(callctx, registered, ready)
 	})
@@ -104,7 +104,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 		<-signals.done
 		<-maintenance.done
 		<-fanoutControl.done
-		<-tombstoneControl.done
+		<-completionControl.done
 		<-draining.done
 		draining.cancel()
 		cancelWork()
@@ -116,7 +116,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 		if ctx.Err() == nil && err == nil && (startupErr == ErrRuntimeNodeStopped || startupErr == ErrExecutorWithdrawn || startupErr == ErrLayoutContext && startup.ctx.Err() == context.Canceled) {
 			startupErr = nil
 		}
-		err = errors.Join(err, startupErr, dispatch.err, signals.err, maintenance.err, fanoutControl.err, tombstoneControl.err, heartbeat.err, draining.err)
+		err = errors.Join(err, startupErr, dispatch.err, signals.err, maintenance.err, fanoutControl.err, completionControl.err, heartbeat.err, draining.err)
 		s.mu.Lock()
 		s.starting, s.calling, s.cleaning = false, false, true
 		touched := s.touched
@@ -136,7 +136,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 	defer ticker.Stop()
 	parentDone, budgetDone, gate := ctx.Done(), startup.ctx.Done(), s.admission.done
 	startupDone, dispatchDone, signalDone, maintenanceDone := startup.done, dispatch.done, signals.done, maintenance.done
-	fanoutControlDone, tombstoneControlDone := fanoutControl.done, tombstoneControl.done
+	fanoutControlDone, completionControlDone := fanoutControl.done, completionControl.done
 	hbDone := heartbeat.done
 	parentObserved, budgetObserved, windowObserved := false, false, false
 	for {
@@ -186,7 +186,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 			if startupDone == nil && draining == nil {
 				draining = s.startRuntimeNodeCall(ctx, s.observeRuntimeDraining)
 			}
-			if startupDone == nil && dispatchDone == nil && signalDone == nil && maintenanceDone == nil && fanoutControlDone == nil && tombstoneControlDone == nil {
+			if startupDone == nil && dispatchDone == nil && signalDone == nil && maintenanceDone == nil && fanoutControlDone == nil && completionControlDone == nil {
 				completed = true
 				return err
 			}
@@ -212,8 +212,8 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 			maintenanceDone = nil
 		case <-fanoutControlDone:
 			fanoutControlDone = nil
-		case <-tombstoneControlDone:
-			tombstoneControlDone = nil
+		case <-completionControlDone:
+			completionControlDone = nil
 		case <-hbDone:
 			hbDone = nil
 		case <-ticker.C:

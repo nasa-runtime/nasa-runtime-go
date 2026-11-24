@@ -42,6 +42,7 @@ type ServerConfig struct {
 	MaxSendMessageBytes    int
 	MaxConcurrentRPCs      int
 	DrainTimeout           time.Duration
+	Connections            ConnectionLimits
 	MethodPolicies         map[string]MethodPolicy
 	TLS                    TLSAcceptor
 	TLSOwner               TLSAcceptorOwner
@@ -70,14 +71,15 @@ type registeredService struct {
 // DefaultServerConfig 业务作用：为指定监听地址提供统一的消息、调用和停机预算。
 // 参数说明：
 // - listen：本机 TCP 地址，端口为 0 时由操作系统分配。
-// 返回：尚未绑定的配置。收发各 4 MiB，最多 128 个在途 RPC，排干期限为 20 秒。
+// 返回：尚未绑定的配置。收发各 4 MiB，最多 1024 个在途 RPC，排干期限为 20 秒。
 func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 	return ServerConfig{
 		Listen:                 listen,
 		MaxReceiveMessageBytes: 4 << 20,
 		MaxSendMessageBytes:    4 << 20,
-		MaxConcurrentRPCs:      128,
+		MaxConcurrentRPCs:      1024,
 		DrainTimeout:           20 * time.Second,
+		Connections:            defaultConnectionLimits(),
 	}
 }
 
@@ -87,10 +89,13 @@ func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 // - services：标准生成服务描述及对应实现，构造期间由调用方保持稳定。
 // 返回：纯内存计划。无业务且未显式选择 HealthOnly、描述冲突或实现类型不满足接口时拒绝。
 func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error) {
+	if config.Connections == (ConnectionLimits{}) {
+		config.Connections = defaultConnectionLimits()
+	}
 	if !config.Listen.IsValid() || config.MaxReceiveMessageBytes < 1 || config.MaxReceiveMessageBytes > MaxMessageBytes ||
 		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > MaxMessageBytes ||
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||
-		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout {
+		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid() {
 		return nil, ErrServerPlan
 	}
 	if config.TLS.state != nil && config.TLSOwner.current != nil {
@@ -263,7 +268,7 @@ func newBoundServer(config ServerConfig) *serverState {
 		stopping:      make(chan struct{}),
 		serveDone:     make(chan struct{}),
 		done:          make(chan struct{}),
-		connections:   make(map[*acceptedConnection]struct{}),
+		connections:   make(map[net.Addr]*acceptedConnection),
 		methods:       newMethodAdmission(config.MethodPolicies),
 		health:        health.NewServer(),
 		healthContext: healthContext,
@@ -274,16 +279,13 @@ func newBoundServer(config ServerConfig) *serverState {
 	options := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(config.MaxReceiveMessageBytes),
 		grpc.MaxSendMsgSize(config.MaxSendMessageBytes),
-		grpc.MaxConcurrentStreams(uint32(config.MaxConcurrentRPCs)),
 		grpc.WaitForHandlers(true),
 		grpc.UnaryInterceptor(s.unaryRPC),
 		grpc.StreamInterceptor(s.streamRPC),
 	}
+	options = append(options, s.connectionOptions()...)
 	if transport := serverCredentials(config); transport != nil {
 		options = append(options, grpc.Creds(transport))
-	}
-	if len(s.methods) != 0 {
-		options = append(options, grpc.InTapHandle(s.checkPeerAdmission))
 	}
 	s.rpc = grpc.NewServer(options...)
 	healthpb.RegisterHealthServer(s.rpc, s.health)

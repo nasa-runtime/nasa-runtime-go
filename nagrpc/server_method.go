@@ -97,16 +97,19 @@ func newMethodAdmission(policies map[string]MethodPolicy) map[string]*methodAdmi
 	return methods
 }
 
-// checkPeerAdmission 业务作用：在 gRPC 读取和解码业务消息之前校验需要 mTLS 的方法身份。
+// checkTransportAdmission 业务作用：在 gRPC 读取和解码业务消息之前确认原连接资格和需要 mTLS 的方法身份。
 // 参数说明：
 // - ctx：包含实际认证状态的原传输上下文。
 // - info：HTTP/2 交付的完整方法路径和请求头。
-// 返回：保留原传输上下文。非规范方法路径不路由，未验证的客户端对受保护方法返回 Unauthenticated。
-func (s *serverState) checkPeerAdmission(ctx context.Context, info *tap.Info) (context.Context, error) {
+// 返回：保留原传输上下文。失去连接资格或缺少原方法所需身份时立即拒绝。
+func (s *serverState) checkTransportAdmission(ctx context.Context, info *tap.Info) (context.Context, error) {
 	path := info.FullMethodName
 	// 准入和方法策略只使用规范路径，避免传输接受不同路径拼法后进入同一个受保护处理器。
 	if len(path) == 0 || path[0] != '/' {
 		return ctx, status.Error(codes.Unimplemented, "invalid gRPC method path")
+	}
+	if !s.admitConnectionRequest(ctx) {
+		return ctx, status.Error(codes.Unavailable, "server connection is not serving")
 	}
 	method := s.methods[path]
 	// 在消息进入解码之前拒绝缺少真实证书证据的调用，避免自报身份占用业务处理额度。

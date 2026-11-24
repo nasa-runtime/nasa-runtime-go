@@ -27,10 +27,11 @@ type Server struct {
 }
 
 type Snapshot struct {
-	Address    netip.AddrPort
-	Phase      Phase
-	ActiveRPCs int
-	Forced     bool
+	Address         netip.AddrPort
+	Phase           Phase
+	OpenConnections int
+	ActiveRPCs      int
+	Forced          bool
 }
 
 type serverState struct {
@@ -48,7 +49,7 @@ type serverState struct {
 	mu            sync.Mutex
 	phase         Phase
 	active        int
-	connections   map[*acceptedConnection]struct{}
+	connections   map[net.Addr]*acceptedConnection
 	methods       map[string]*methodAdmission
 	forced        bool
 	err           error
@@ -57,11 +58,6 @@ type serverState struct {
 type activatingListener struct {
 	net.Listener
 	once  sync.Once
-	owner *serverState
-}
-
-type acceptedConnection struct {
-	*net.TCPConn
 	owner *serverState
 }
 
@@ -136,7 +132,7 @@ func (n *Server) Wait(ctx context.Context) error {
 	}
 }
 
-// Snapshot 业务作用：从同一状态临界区观察实际监听地址、生命周期与正在承担的 RPC 责任。
+// Snapshot 业务作用：从同一状态临界区观察实际监听地址、生命周期、TCP 所有权及正在承担的 RPC 责任。
 // 参数说明: 无。
 // 返回：独立快照。Forced 表示排干期限已触发传输取消，在途计数持续保留到处理器退出。
 func (n *Server) Snapshot() (Snapshot, error) {
@@ -147,10 +143,11 @@ func (n *Server) Snapshot() (Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return Snapshot{
-		Address:    s.address,
-		Phase:      s.phase,
-		ActiveRPCs: s.active,
-		Forced:     s.forced,
+		Address:         s.address,
+		Phase:           s.phase,
+		OpenConnections: len(s.connections),
+		ActiveRPCs:      s.active,
+		Forced:          s.forced,
 	}, nil
 }
 
@@ -160,35 +157,21 @@ func (n *Server) Snapshot() (Snapshot, error) {
 func (l *activatingListener) Accept() (net.Conn, error) {
 	s := l.owner
 	l.once.Do(s.publishRunning)
-	connection, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	// Accept 可能晚于停机完成，失去准入后不能登记新的传输责任。
-	if s.phase != Running {
-		s.mu.Unlock()
+	for {
+		connection, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		accepted, err := s.registerConnection(connection.(*net.TCPConn))
+		if accepted != nil {
+			return accepted, nil
+		}
+		// 容量拒绝只关闭本次套接字，监听器继续保有服务资格。
 		_ = connection.Close()
-		return nil, net.ErrClosed
+		if err != nil {
+			return nil, err
+		}
 	}
-	accepted := &acceptedConnection{
-		TCPConn: connection.(*net.TCPConn),
-		owner:   s,
-	}
-	s.connections[accepted] = struct{}{}
-	s.mu.Unlock()
-	return accepted, nil
-}
-
-// Close 业务作用：释放 TCP 连接，并从原节点回收对应传输所有权。
-// 参数说明: 无。
-// 返回：底层关闭结果。已交给强退的登记可安全重复清理。
-func (c *acceptedConnection) Close() error {
-	err := c.TCPConn.Close()
-	c.owner.mu.Lock()
-	delete(c.owner.connections, c)
-	c.owner.mu.Unlock()
-	return err
 }
 
 // publishRunning 业务作用：在监听器进入接流入口后同时开启 RPC 准入与标准健康状态。
@@ -282,12 +265,14 @@ func (s *serverState) drain(started bool) {
 func (s *serverState) forceDrain() {
 	s.mu.Lock()
 	s.forced = true
-	connections := s.connections
-	s.connections = nil
+	connections := make([]*acceptedConnection, 0, len(s.connections))
+	for _, connection := range s.connections {
+		connections = append(connections, connection)
+	}
 	s.mu.Unlock()
 	// 先关闭原 TCP socket，避免未完成 HTTP/2 握手让 gRPC 无法取消其它在途调用。
-	for connection := range connections {
-		_ = connection.TCPConn.Close()
+	for _, connection := range connections {
+		_ = connection.Close()
 	}
 	// WaitForHandlers 保留仍在处理取消或运行 defer 的 Handler 责任。
 	s.rpc.Stop()

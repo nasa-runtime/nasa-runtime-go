@@ -50,6 +50,30 @@ type TLSAcceptorOwner struct {
 	current *atomic.Pointer[tlsAcceptorState]
 }
 
+// UsesTLS 业务作用：说明声明的监听器是否要求 TLS，供宿主在启动前保留证书就绪条目。
+// 参数说明: 无。
+// 返回：声明了固定接收资源或可轮换身份时为 true，不读取证书材料。
+func (c ServerConfig) UsesTLS() bool {
+	return c.TLS.state != nil || c.TLSOwner.current != nil
+}
+
+// UsesTLS 业务作用：从冻结的计划确定监听器身份模式，避免宿主从可变配置推断。
+// 参数说明: 无。
+// 返回：存在 TLS 身份时为 true，空计划为 false。
+func (p *ServerPlan) UsesTLS() bool {
+	return p != nil && p.state != nil && p.state.config.UsesTLS()
+}
+
+// tlsIdentity 业务作用：用新握手实际使用的来源取得完整证书状态。
+// 参数说明: 无。
+// 返回：当前原子发布的身份或固定身份，明文无证书时为 nil。
+func (c ServerConfig) tlsIdentity() *tlsAcceptorState {
+	if c.TLSOwner.current != nil {
+		return c.TLSOwner.current.Load()
+	}
+	return c.TLS.state
+}
+
 // DefaultTLSLifetimePolicy 业务作用：给服务证书保留发布替换窗口及合理的时钟偏差。
 // 参数说明: 无。
 // 返回：至少剩余 24 小时，允许证书生效时刻领先本地时间 5 分钟。
@@ -278,7 +302,7 @@ func supportsServerAuth(leaf *x509.Certificate) bool {
 // - config：已经绑定合法静态身份或启动轮换来源的服务端配置。
 // 返回：TLS 凭证；配置为明文时返回 nil。
 func serverCredentials(config ServerConfig) credentials.TransportCredentials {
-	if config.TLS.state == nil && config.TLSOwner.current == nil {
+	if !config.UsesTLS() {
 		return nil
 	}
 	return credentials.NewTLS(&tls.Config{
@@ -290,10 +314,7 @@ func serverCredentials(config ServerConfig) credentials.TransportCredentials {
 			if !slices.Contains(hello.SupportedProtos, "h2") {
 				return nil, errTLSALPN
 			}
-			if config.TLSOwner.current != nil {
-				return config.TLSOwner.current.Load().config, nil
-			}
-			return config.TLS.state.config, nil
+			return config.tlsIdentity().config, nil
 		},
 	})
 }

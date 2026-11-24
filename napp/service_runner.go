@@ -106,7 +106,10 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 		if _, err := options.GRPC.ManagedMemoryBytes(); err != nil {
 			return nil, errors.Join(ErrServicePlan, err)
 		}
-		grpc = &serviceGRPC{plan: *options.GRPC}
+		grpc = &serviceGRPC{
+			plan:    *options.GRPC,
+			usesTLS: options.GRPC.UsesTLS(),
+		}
 		options.GRPC = nil
 	}
 	if options.GRPCConfig != nil {
@@ -117,7 +120,10 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 		if err != nil {
 			return nil, errors.Join(ErrServicePlan, err)
 		}
-		grpc = &serviceGRPC{registry: registry}
+		grpc = &serviceGRPC{
+			registry: registry,
+			usesTLS:  options.GRPCConfig.UsesTLS(),
+		}
 		options.GRPCConfig = nil
 		if options.UserHook == nil {
 			// 没有业务登记窗口时只接受能直接封口的配置，空业务目录不得进入启动。

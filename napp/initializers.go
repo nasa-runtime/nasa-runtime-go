@@ -98,15 +98,23 @@ func newServiceWithInitializers(components []Component, initializers []Initializ
 	if hasReadiness {
 		var definitions []ReadinessDependency
 		if grpc != nil {
+			policy := ReadinessPolicy{
+				AffectsReady:      true,
+				FailureThreshold:  1,
+				RecoveryThreshold: 1,
+			}
 			definitions = []ReadinessDependency{{
 				Component: serviceGRPCName,
 				Name:      serviceGRPCName,
-				Policy: ReadinessPolicy{
-					AffectsReady:      true,
-					FailureThreshold:  1,
-					RecoveryThreshold: 1,
-				},
+				Policy:    policy,
 			}}
+			if grpc.usesTLS {
+				definitions = append(definitions, ReadinessDependency{
+					Component: serviceGRPCName,
+					Name:      serviceGRPCTLSName,
+					Policy:    policy,
+				})
+			}
 		}
 		readiness, err = NewReadinessRegistry(definitions)
 		if err != nil {

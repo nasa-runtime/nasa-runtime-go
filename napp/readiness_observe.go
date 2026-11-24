@@ -43,7 +43,7 @@ func (c ReadinessContributor) observeReadiness(state DependencyState, reason Rea
 		observeReadinessPlan(ErrReadinessObservation)
 		return ErrReadinessObservation
 	}
-	if state > DependencyNotReady || reason > ReadinessDegraded {
+	if state > DependencyNotReady || reason > ReadinessTLSCertificateExpired {
 		observeReadinessCall(r, r.observationFault, "readiness_observe", ErrReadinessObservation)
 		return ErrReadinessObservation
 	}

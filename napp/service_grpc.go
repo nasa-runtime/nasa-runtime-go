@@ -2,18 +2,28 @@ package napp
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
+	"time"
 
 	"nasa/nagrpc"
 )
 
-const serviceGRPCName = "napp.grpc.listener"
+const (
+	serviceGRPCName               = "napp.grpc.listener"
+	serviceGRPCTLSName            = "napp.grpc.tls-certificate"
+	grpcTLSCertificateCheckPeriod = time.Second
+)
+
+var ErrGRPCTLSCertificateExpired = errors.New("napp: gRPC TLS certificate expired")
 
 type serviceGRPC struct {
 	application *Application
 	plan        nagrpc.ServerPlan
 	registry    *nagrpc.ServerRegistry
+	usesTLS     bool
 	readiness   ReadinessContributor
+	certificate ReadinessContributor
 	node        atomic.Pointer[nagrpc.Server]
 }
 
@@ -51,6 +61,12 @@ func (h *serviceGRPC) assemble(components []Component, tasks []ManagedTask, read
 		registry: readiness,
 		index:    readiness.byName[serviceGRPCName],
 	}
+	if h.usesTLS {
+		h.certificate = ReadinessContributor{
+			registry: readiness,
+			index:    readiness.byName[serviceGRPCTLSName],
+		}
+	}
 	components = append(append([]Component(nil), components...), Component{
 		Name:          serviceGRPCName,
 		Dependencies:  dependencies,
@@ -80,11 +96,11 @@ func (h *serviceGRPC) bind(ctx context.Context) error {
 	return nil
 }
 
-// run 业务作用：在应用许可后激活监听器，运行期失去原监听权时报告关键失败。
+// run 业务作用：在应用许可后激活监听器，监督接流和 TLS 证书的运行资格。
 // 参数说明：
 // - ctx：受管任务组的生命期，取消时停止接收新调用。
-// 返回：正常停止返回取消，监听器提前丢失返回服务错误；实际传输由组件排干。
-func (h *serviceGRPC) run(ctx context.Context) error {
+// 返回：正常停止返回取消。监听器提前退出或证书到期时报告关键失败。实际传输由组件排干。
+func (h *serviceGRPC) run(ctx context.Context) (err error) {
 	node := h.node.Load()
 	if node == nil {
 		return nagrpc.ErrServerState
@@ -92,6 +108,9 @@ func (h *serviceGRPC) run(ctx context.Context) error {
 	defer func() {
 		// 监督退出时撤销应用依赖证据；原监听器继续持有已进入业务的调用直至真实排干。
 		_ = h.readiness.Observe(DependencyNotReady, ReadinessUnavailable)
+		if h.usesTLS && err != ErrGRPCTLSCertificateExpired {
+			_ = h.certificate.Observe(DependencyNotReady, ReadinessUnavailable)
+		}
 	}()
 	if err := node.Activate(ctx); err != nil {
 		if ctx.Err() != nil || !h.application.gate.Ready() {
@@ -99,14 +118,32 @@ func (h *serviceGRPC) run(ctx context.Context) error {
 		}
 		return err
 	}
+	var refresh <-chan time.Time
+	if h.usesTLS {
+		// 首份证书证据先于监听器就绪，避免连接准备完成后抢先使用未经复验的有效期。
+		if err := h.observeTLSCertificate(node); err != nil {
+			return err
+		}
+		ticker := time.NewTicker(grpcTLSCertificateCheckPeriod)
+		defer ticker.Stop()
+		refresh = ticker.C
+	}
 	// 只有监听器实际进入接流才交付证据，尚在 TCP 预绑定期间的连接不能触发业务受理。
 	if err := h.readiness.Observe(DependencyReady, ReadinessHealthy); err != nil {
 		return err
 	}
-	select {
-	case <-ctx.Done():
-	case <-h.application.Stopping():
-	case <-node.Stopping():
+	for {
+		select {
+		case <-ctx.Done():
+		case <-h.application.Stopping():
+		case <-node.Stopping():
+		case <-refresh:
+			if err := h.observeTLSCertificate(node); err != nil {
+				return err
+			}
+			continue
+		}
+		break
 	}
 	if ctx.Err() != nil || !h.application.gate.Ready() {
 		h.stopAdmission()
@@ -114,6 +151,31 @@ func (h *serviceGRPC) run(ctx context.Context) error {
 	}
 	// 应用仍持有运行资格时失去监听器是关键退出；监督器先保护应用，组件再等待真正退出。
 	return nagrpc.ErrServerServe
+}
+
+// observeTLSCertificate 业务作用：根据新握手正在使用的证书发布就绪证据和不可越过的到期时刻。
+// 参数说明：
+// - node：当前应用独占的实际监听器。
+// 返回：证书仍有效时发布就绪或降级。到期先关闭证书就绪门禁，再交付关键失败。
+func (h *serviceGRPC) observeTLSCertificate(node *nagrpc.Server) error {
+	view, err := node.Snapshot()
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	remaining := view.TLSCertificateExpiry.Sub(now)
+	if remaining <= 0 {
+		// 既有连接不会重新握手，先撤销应用业务资格，再由监督器停止原监听器。
+		_ = h.certificate.Observe(DependencyNotReady, ReadinessTLSCertificateExpired)
+		return ErrGRPCTLSCertificateExpired
+	}
+	state, reason := DependencyReady, ReadinessHealthy
+	if remaining <= view.TLSCertificateWarning {
+		state, reason = DependencyDegraded, ReadinessTLSCertificateExpiring
+	}
+	// 把墙钟期限转换成单调截止点。即使监督任务迟到，准入仍会独立拒绝已经到期的证据。
+	deadline := now.Add(min(remaining, 365*24*time.Hour))
+	return h.certificate.observeReadiness(state, reason, deadline)
 }
 
 // stopAdmission 业务作用：结束监听器的新连接和 RPC 受理，保留已取得处理责任的调用。

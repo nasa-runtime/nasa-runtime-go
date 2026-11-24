@@ -8,6 +8,8 @@
 
 明文监听默认限于回环地址。非回环和通配地址需要 TLS 或显式设置 `AllowInsecureRemote`。使用 TLS 或 mTLS 时须关闭这个明文选项。`ServerConfig.Ceilings` 可进一步限制单消息大小和一元调用时长。零值沿用 64 MiB 和 5 分钟硬上限，实际收发大小与一元超时须分别处于上限以内。
 
+启用 TLS 时，`Snapshot()` 提供当前新握手使用的服务身份到期时间及预警窗口。`ServerConfig.TLSCertificateWarning` 默认 30 天，最大 365 天。应用宿主可以据此发布到期前的降级状态。
+
 ## 绑定与激活
 
 向 `NewServerPlan(cfg, services...)` 提供监听配置与生成代码导出的 `grpc.ServiceDesc`。每个 `Service` 携带该描述和实现其接口的实例。构造时核对服务名、方法路径、实现类型及重复注册，并冻结方法目录。显式设置 `HealthOnly` 可建立仅提供标准健康服务的监听器。

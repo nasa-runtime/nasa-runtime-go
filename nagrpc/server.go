@@ -27,12 +27,14 @@ type Server struct {
 }
 
 type Snapshot struct {
-	Address              netip.AddrPort
-	Phase                Phase
-	OpenConnections      int
-	ActiveRPCs           int
-	InflightMessageBytes uint64
-	Forced               bool
+	Address               netip.AddrPort
+	Phase                 Phase
+	OpenConnections       int
+	ActiveRPCs            int
+	InflightMessageBytes  uint64
+	Forced                bool
+	TLSCertificateExpiry  time.Time
+	TLSCertificateWarning time.Duration
 }
 
 type serverState struct {
@@ -163,9 +165,9 @@ func (n *Server) Wait(ctx context.Context) error {
 	}
 }
 
-// Snapshot 业务作用：从同一状态临界区观察监听地址、生命周期、TCP、RPC 与在途消息字节。
+// Snapshot 业务作用：观察监听器活动状态及当前新握手使用的证书期限。
 // 参数说明: 无。
-// 返回：独立快照。Forced 表示排干期限已触发传输取消，在途计数持续保留到处理器退出。
+// 返回：独立快照。Forced 表示排干期限已触发传输取消，在途计数持续保留到处理器退出。明文的证书字段为零。
 func (n *Server) Snapshot() (Snapshot, error) {
 	if n == nil || n.state == nil {
 		return Snapshot{}, ErrServerState
@@ -173,13 +175,20 @@ func (n *Server) Snapshot() (Snapshot, error) {
 	s := n.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var expiry time.Time
+	var warning time.Duration
+	if identity := s.config.tlsIdentity(); identity != nil {
+		expiry, warning = identity.identityExpiry, s.config.TLSCertificateWarning
+	}
 	return Snapshot{
-		Address:              s.address,
-		Phase:                s.phase,
-		OpenConnections:      len(s.connections),
-		ActiveRPCs:           s.active,
-		InflightMessageBytes: s.inflightBytes,
-		Forced:               s.forced,
+		Address:               s.address,
+		Phase:                 s.phase,
+		OpenConnections:       len(s.connections),
+		ActiveRPCs:            s.active,
+		InflightMessageBytes:  s.inflightBytes,
+		Forced:                s.forced,
+		TLSCertificateExpiry:  expiry,
+		TLSCertificateWarning: warning,
 	}, nil
 }
 

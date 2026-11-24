@@ -464,6 +464,8 @@ Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或�
 
 使用配置绑定的秘密材料时，调用 `snapshot.GRPCTLS(ctx, options)`，将得到的接收资源赋给 `nagrpc.ServerConfig.TLS` 后再构造监听计划。服务端 TLS 需要证书和私钥的 `secret://ID` 引用，mTLS 还需要客户端信任根引用。材料必须来自该配置绑定的同一代快照。引用、证书配对、期限或材料读取失败时返回错误。
 
+启用 TLS 的监听器还发布 `napp.grpc.tls-certificate` 就绪条目。进入 `ServerConfig.TLSCertificateWarning` 窗口时，应用保持服务并报告降级。证书到期后，新业务立即失去准入资格，关键任务触发停机，已受理处理器按正常停机合同排干。轮换时，监督任务从新握手使用的原子身份读取到期时间。
+
 ## Service业务登记窗口
 
 ServiceOptions的可选`UserHook`在所有显式资源Prepare之前运行一次，收到原启动context和`ServiceHook`。回调通过`RegisterInitializer(spec)`登记动态初始化声明；静态声明仍在NewServiceRunner构造时校验，动态项可以依赖静态项或随后登记的动态项。静态项需要在构造时自成完整声明集合，不能依赖尚未登记的动态名称。

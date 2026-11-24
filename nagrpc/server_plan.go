@@ -60,6 +60,7 @@ type ServerConfig struct {
 	MethodPolicies           map[string]MethodPolicy
 	TLS                      TLSAcceptor
 	TLSOwner                 TLSAcceptorOwner
+	TLSCertificateWarning    time.Duration
 }
 
 type Service struct {
@@ -179,11 +180,17 @@ func freezeServerConfig(config ServerConfig) (ServerConfig, uint64, error) {
 	if config.TLS.state != nil && config.TLSOwner.current != nil {
 		return ServerConfig{}, 0, ErrTLSConfiguration
 	}
-	hasTLS := config.TLS.state != nil || config.TLSOwner.current != nil
+	hasTLS := config.UsesTLS()
 	// 明文默认限于本机回环，通配地址也必须明确授权。TLS 已定义安全模式时拒绝矛盾的明文授权。
 	if hasTLS && config.AllowInsecureRemote ||
 		!hasTLS && !config.AllowInsecureRemote && !config.Listen.Addr().Unmap().IsLoopback() {
 		return ServerConfig{}, 0, ErrServerTransportPolicy
+	}
+	if config.TLSCertificateWarning < 0 || config.TLSCertificateWarning > 365*24*time.Hour {
+		return ServerConfig{}, 0, ErrTLSConfiguration
+	}
+	if hasTLS && config.TLSCertificateWarning == 0 {
+		config.TLSCertificateWarning = 30 * 24 * time.Hour
 	}
 	if config.HealthOnly && config.Reflection {
 		return ServerConfig{}, 0, ErrReflection
@@ -294,10 +301,7 @@ func (p *ServerPlan) bind(ctx context.Context, admit func(func() error) error) (
 		return nil, err
 	}
 	plan := p.state
-	identity := plan.config.TLS.state
-	if plan.config.TLSOwner.current != nil {
-		identity = plan.config.TLSOwner.current.Load()
-	}
+	identity := plan.config.tlsIdentity()
 	// 冻结计划可延后绑定，开放端口前用当前时刻复验原快照仍有足够有效期。
 	if identity != nil && !identity.validAt(time.Now()) {
 		return nil, ErrTLSConfiguration

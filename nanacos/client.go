@@ -1,0 +1,248 @@
+package nanacos
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"nasa/nabase/httpclient"
+)
+
+const namingPath = "/v3/client/ns/instance"
+
+var (
+	ErrConfig          = errors.New("nanacos: invalid naming client configuration")
+	ErrInstance        = errors.New("nanacos: invalid naming instance")
+	ErrAuthentication  = errors.New("nanacos: naming authentication rejected")
+	ErrRequest         = errors.New("nanacos: naming request failed")
+	ErrResponse        = errors.New("nanacos: invalid naming response")
+	ErrInstanceMissing = errors.New("nanacos: instance is absent")
+	ErrServiceMissing  = errors.New("nanacos: service is absent")
+)
+
+// Options 固定命名服务器、分组与实例查询的集群边界。
+type Options struct {
+	Endpoint    string                                // HTTP(S) 地址，未声明路径时使用 /nacos。
+	Namespace   string                                // 零值为 public。
+	Group       string                                // 零值为 DEFAULT_GROUP。
+	Cluster     string                                // 零值为 DEFAULT，查询和写入使用同一集群。
+	UserAgent   *string                               // 空指针继承 HTTP 客户端默认值，显式空字符串不发送。
+	AccessToken func(context.Context) (string, error) // 可选的并发安全令牌来源，使用当前请求上下文。
+	Timeout     time.Duration                         // 令牌获取和命名请求共享的期限，零值为十秒。
+}
+
+// Client 借用已有 HTTP 客户端，保留固定的命名来源与作用域。
+type Client struct {
+	http        *httpclient.Client
+	instanceURL string
+	namespace   string
+	group       string
+	cluster     string
+	userAgent   *string
+	accessToken func(context.Context) (string, error)
+	timeout     time.Duration
+}
+
+// New 业务作用：冻结单一 Nacos 命名作用域，避免调用时把读写切换到其它命名空间或分组。
+// 参数说明：
+// - client：宿主拥有的 HTTP 客户端，负责共享传输寿命及请求预算。
+// - options：命名端点、作用域及可选凭据来源。
+// 返回：校验后可共享的命名客户端，构造时不联网。无效端点、名称或请求头拒绝。
+func New(client *httpclient.Client, options Options) (*Client, error) {
+	if client == nil || len(options.Endpoint) > 2048 {
+		return nil, ErrConfig
+	}
+	endpoint, err := url.Parse(options.Endpoint)
+	if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery ||
+		strings.Contains(options.Endpoint, "#") || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.RawPath != "" {
+		return nil, ErrConfig
+	}
+	endpoint.Path = strings.TrimSuffix(endpoint.Path, "/")
+	if endpoint.Path == "" {
+		endpoint.Path = "/nacos"
+	}
+	endpoint.Path += namingPath
+	options.Namespace = scopeDefault(options.Namespace, "public")
+	options.Group = scopeDefault(options.Group, "DEFAULT_GROUP")
+	options.Cluster = scopeDefault(options.Cluster, "DEFAULT")
+	if options.Timeout == 0 {
+		options.Timeout = 10 * time.Second
+	}
+	if !validName(options.Namespace, 128) || !validName(options.Group, 128) || !validName(options.Cluster, 128) ||
+		options.Timeout < 0 || options.Timeout > httpclient.MaxTimeout {
+		return nil, ErrConfig
+	}
+	c := &Client{
+		http:        client,
+		instanceURL: endpoint.String(),
+		namespace:   options.Namespace,
+		group:       options.Group,
+		cluster:     options.Cluster,
+		accessToken: options.AccessToken,
+		timeout:     options.Timeout,
+	}
+	if options.UserAgent != nil {
+		value := *options.UserAgent
+		c.userAgent = &value
+	}
+	if _, err := httpclient.NewRequest(httpclient.RequestConfig{
+		URL:      c.instanceURL,
+		External: true,
+		Headers:  c.headers(),
+	}); err != nil {
+		return nil, ErrConfig
+	}
+	return c, nil
+}
+
+// scopeDefault 业务作用：用 Nacos 的标准作用域填充空置选项，避免用非空配置回退到其它作用域。
+// 参数说明：
+// - value：宿主声明的作用域名称。
+// - fallback：该字段对应的协议默认值。
+// 返回：空置传入标准值，其余保留原配置继续校验。
+func scopeDefault(value, fallback string) string {
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+// validName 业务作用：限定分组和服务标识的字段边界，防止分隔符组成另一个被授权的命名目标。
+// 参数说明：
+// - value：单个未分组的命名标识。
+// - limit：对应字段的最大字节数。
+// 返回：长度和字符均合法时返回 true，不重写已声明的名字。
+func validName(value string, limit int) bool {
+	if len(value) == 0 || len(value) > limit {
+		return false
+	}
+	for index := 0; index < len(value); index++ {
+		ch := value[index]
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_' || ch == '.' || ch == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+// headers 业务作用：为单次发送建立独立请求头，保留宿主显式 User-Agent 选择。
+// 参数说明: 无。
+// 返回：可写的独立请求头。缺省由 HTTP 请求冻结层填充。
+func (c *Client) headers() http.Header {
+	result := make(http.Header)
+	if c.userAgent != nil {
+		result.Set("User-Agent", *c.userAgent)
+	}
+	return result
+}
+
+// scope 业务作用：给一次请求绑定固定 namespace、group 和 cluster，保留未分组的业务服务名。
+// 参数说明：
+// - service：通过本地校验的单个服务名。
+// 返回：本次独立的 URL 或表单参数。
+func (c *Client) scope(service string) url.Values {
+	return url.Values{
+		"namespaceId": {c.namespace},
+		"groupName":   {c.group},
+		"clusterName": {c.cluster},
+		"serviceName": {service},
+	}
+}
+
+type namingResponse struct {
+	Code *int            `json:"code"`
+	Data json.RawMessage `json:"data"`
+}
+
+// call 业务作用：用相同的权威 HTTP 入口完成一次受限命名操作，明确区分拒绝、缺席和无有效应答。
+// 参数说明：
+// - ctx：当前调用的共享取消及期限。
+// - method：Nacos 固定查询、发布或摘流方法。
+// - pathSuffix：固定资源子路径，查询实例集合时使用 /list。
+// - values：已冻结作用域和本次业务参数。
+// 返回：有效应答中的数据字段，或经过固定分类的错误。不自动切换地址、重发请求或输出凭据和正文。
+func (c *Client) call(ctx context.Context, method, pathSuffix string, values url.Values) (json.RawMessage, error) {
+	if ctx == nil {
+		return nil, ErrRequest
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(ErrRequest, err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	request := httpclient.RequestConfig{
+		Method:   method,
+		URL:      c.instanceURL + pathSuffix,
+		External: true,
+		Headers:  c.headers(),
+	}
+	if c.accessToken != nil {
+		token, err := c.accessToken(ctx)
+		if err != nil || len(token) == 0 || len(token) > 8192 || strings.ContainsAny(token, " \t\r\n") {
+			return nil, errors.Join(ErrAuthentication, ctx.Err())
+		}
+		// 只在选定源的请求头交付令牌，避免 URL、错误文字和重定向传播。
+		request.Headers.Set("Authorization", "Bearer "+token)
+	}
+	var response *httpclient.Response
+	var err error
+	if method == http.MethodPost {
+		response, err = httpclient.PostForm(ctx, c.http, request, values, httpclient.CallOptions{})
+	} else {
+		request.Query = values
+		prepared, e := httpclient.NewRequest(request)
+		if e != nil {
+			return nil, ErrRequest
+		}
+		response, err = c.http.Do(ctx, prepared)
+	}
+	return readNamingResponse(ctx, response, err)
+}
+
+// readNamingResponse 业务作用：只有完整传输和结构化协议结果能确定是否取得 Nacos 权威事实。
+// 参数说明：
+// - ctx：原请求上下文，用于保留取消和期限语义。
+// - response：HTTP 客户端交付的有界原应答。
+// - callErr：原传输结果，包含未完整读取或关闭失败。
+// 返回：确定成功的数据、授权失败、确定缺席或应答不可用。禁止用网关错误或非法应答生成空快照。
+func readNamingResponse(ctx context.Context, response *httpclient.Response, callErr error) (json.RawMessage, error) {
+	if cause := ctx.Err(); cause != nil {
+		return nil, errors.Join(ErrRequest, cause)
+	}
+	if callErr != nil {
+		if errors.Is(callErr, context.DeadlineExceeded) {
+			return nil, errors.Join(ErrRequest, context.DeadlineExceeded)
+		}
+		if response == nil || !errors.Is(callErr, httpclient.ErrStatus) || errors.Is(callErr, httpclient.ErrBodyClose) {
+			return nil, ErrRequest
+		}
+		switch response.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return nil, ErrAuthentication
+		case http.StatusNotFound:
+		default:
+			return nil, ErrRequest
+		}
+	}
+	var result namingResponse
+	if response == nil || json.Unmarshal(response.Body, &result) != nil || result.Code == nil {
+		return nil, ErrResponse
+	}
+	switch *result.Code {
+	case 0:
+		if callErr == nil && len(result.Data) != 0 {
+			return result.Data, nil
+		}
+	case 10001:
+		return nil, ErrAuthentication
+	case 21003:
+		return nil, ErrInstanceMissing
+	case 21008:
+		return nil, ErrServiceMissing
+	}
+	return nil, ErrResponse
+}

@@ -115,6 +115,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nauth-oauth](nauth-oauth/README.md) | `nasa/nauth-oauth` | 有界RSA公钥、固定来源串行刷新、metadata发现、同帧last-good与实际验签新鲜度门禁；通过naweb及napp显式接线 |
 | [naweb](naweb/README.md) | `nasa/naweb` | 显式HTTP路由、RS256及有界可信provider Bearer认证、媒体与静态授权、下载/缓存响应头及可信代理IP提取 |
 | [nagrpc](nagrpc/README.md) | `nasa/nagrpc` | gRPC 服务装配、预绑定、健康、TLS/mTLS、受限反射、共享 RPC 限制及实际排干 |
+| [nanacos](nanacos/README.md) | `nasa/nanacos` | 固定命名作用域的实例查询、临时注册、续约和摘流 |
 | [naopenapi](naopenapi/README.md) | `nasa/naopenapi` | 有界确定 OpenAPI 3.1，显式 schema、参数与响应；naweb 原目录及同代策略，napp 最小受管文档资源 |
 | [natx-sqlite](natx-sqlite/README.md) | `nasa/natx-sqlite` | Linux/macOS 文件权威、owner显式外部生命周期保活、有界池与原物理池中立指标、受检SQL及精确结果列数合同、环境事务、原事务连接整段独占与派生工作显式提交等待、有界提交后动作与独立结果、原生执行观察、存储压力、固定维护、同步及独立或原事务内的单槽拥有型只读流与独立行数据快照、SQLx迁移历史只读一致快照与同事务整批脚本/历史共同提交、独立备份与恢复到新文件；强类型Mapper由独立namapper-sqlite绑定 |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | 并发隔离、等待超时和指标流 |

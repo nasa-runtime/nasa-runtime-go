@@ -1,0 +1,228 @@
+package nanacos
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"unicode/utf8"
+)
+
+const (
+	maxInstances     = 1024
+	maxMetadataBytes = 64 << 10
+	maxMetadataKeys  = 128
+)
+
+// Registration 描述临时实例的具体地址及固定注册事实。
+type Registration struct {
+	Address   netip.AddrPort
+	Weight    float64 // 零值为 1。
+	Disabled  bool
+	Unhealthy bool
+	Metadata  map[string]string
+}
+
+// Instance 是 Nacos 返回的一个可承载流量的实例及独立元数据。
+type Instance struct {
+	Address   netip.AddrPort
+	Weight    float64
+	Ephemeral bool
+	Metadata  map[string]string
+}
+
+type instanceResponse struct {
+	IP        string            `json:"ip"`
+	Port      uint16            `json:"port"`
+	Weight    *float64          `json:"weight"`
+	Enabled   *bool             `json:"enabled"`
+	Healthy   *bool             `json:"healthy"`
+	Ephemeral *bool             `json:"ephemeral"`
+	Cluster   string            `json:"clusterName"`
+	Service   string            `json:"serviceName"`
+	Metadata  map[string]string `json:"metadata"`
+}
+
+// Register 业务作用：在固定作用域发布具体地址的完整临时实例信息。
+// 参数说明：
+// - ctx：本次外部写入的原取消及期限。
+// - service：未分组的逻辑服务名。
+// - instance：地址、健康权重与元数据。调用返回前不得并发修改元数据。
+// 返回：收到完整确认时成功。应答不确定时原实例可能已写入，调用方须按相同身份收尾；不会隐式续约。
+func (c *Client) Register(ctx context.Context, service string, instance Registration) error {
+	values, err := c.instanceScope(service, instance.Address)
+	if err != nil {
+		return err
+	}
+	if instance.Weight == 0 {
+		instance.Weight = 1
+	}
+	if instance.Weight < 0 || math.IsNaN(instance.Weight) || math.IsInf(instance.Weight, 0) || !validMetadata(instance.Metadata) {
+		return ErrInstance
+	}
+	if len(instance.Metadata) > 0 {
+		encoded, err := json.Marshal(instance.Metadata)
+		if err != nil || len(encoded) > maxMetadataBytes {
+			return ErrInstance
+		}
+		values.Set("metadata", string(encoded))
+	}
+	values.Set("heartBeat", "false")
+	values.Set("healthy", strconv.FormatBool(!instance.Unhealthy))
+	values.Set("enabled", strconv.FormatBool(!instance.Disabled))
+	values.Set("weight", strconv.FormatFloat(instance.Weight, 'f', -1, 64))
+	return c.mutate(ctx, http.MethodPost, values)
+}
+
+// Renew 业务作用：只续约已发布的同一临时实例，原健康、权重和元数据由命名服务保管。
+// 参数说明：
+// - ctx：本次续约的原取消及期限。
+// - service：原未分组的逻辑服务名。
+// - address：注册时声明的同一具体地址和端口。
+// 返回：收到续约确认时成功。确认实例或服务缺席时交付原缺席分类；不代替调用方发起新的注册。
+func (c *Client) Renew(ctx context.Context, service string, address netip.AddrPort) error {
+	values, err := c.instanceScope(service, address)
+	if err != nil {
+		return err
+	}
+	values.Set("heartBeat", "true")
+	return c.mutate(ctx, http.MethodPost, values)
+}
+
+// Deregister 业务作用：撤销同一作用域与地址的临时实例资格，允许不确定注册结果按原身份收尾。
+// 参数说明：
+// - ctx：原摘流预算及取消。
+// - service：注册时使用的未分组逻辑服务名。
+// - address：原实例地址和端口。
+// 返回：确认撤销或确认已缺席时成功。权限、网络或应答错误不证明已摘流。
+func (c *Client) Deregister(ctx context.Context, service string, address netip.AddrPort) error {
+	values, err := c.instanceScope(service, address)
+	if err != nil {
+		return err
+	}
+	err = c.mutate(ctx, http.MethodDelete, values)
+	if errors.Is(err, ErrInstanceMissing) || errors.Is(err, ErrServiceMissing) {
+		return nil
+	}
+	return err
+}
+
+// Discover 业务作用：读取固定作用域内指定服务的当前流量实例，防止残缺或越界应答清空现有路由。
+// 参数说明：
+// - ctx：本次查找的取消及期限。
+// - service：未分组的逻辑服务名。
+// 返回：只交付健康、启用及正权重的独立实例列表。确认服务缺席返回空集。授权、传输和响应错误不产生实例集合。
+func (c *Client) Discover(ctx context.Context, service string) ([]Instance, error) {
+	if c == nil || c.http == nil || !validName(service, 512) {
+		return nil, ErrConfig
+	}
+	data, err := c.call(ctx, http.MethodGet, "/list", c.scope(service))
+	if errors.Is(err, ErrServiceMissing) {
+		return []Instance{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var records []instanceResponse
+	if json.Unmarshal(data, &records) != nil || records == nil || len(records) > maxInstances {
+		return nil, ErrResponse
+	}
+	qualified := c.group + "@@" + service
+	seen := make(map[netip.AddrPort]struct{}, len(records))
+	instances := make([]Instance, 0, len(records))
+	for _, item := range records {
+		ip, err := netip.ParseAddr(item.IP)
+		if err != nil || !validAddress(ip, item.Port) || item.Cluster != c.cluster || item.Service != qualified ||
+			item.Weight == nil || item.Enabled == nil || item.Healthy == nil || item.Ephemeral == nil || !validMetadata(item.Metadata) {
+			// 任一异常成员都可能隐藏原注册或挟带其它作用域，整份应答不构成路由证据。
+			return nil, ErrResponse
+		}
+		address := netip.AddrPortFrom(ip.Unmap(), item.Port)
+		if _, duplicate := seen[address]; duplicate {
+			return nil, ErrResponse
+		}
+		seen[address] = struct{}{}
+		if *item.Enabled && *item.Healthy && *item.Weight > 0 {
+			instances = append(instances, Instance{
+				Address:   address,
+				Weight:    *item.Weight,
+				Ephemeral: *item.Ephemeral,
+				Metadata:  item.Metadata,
+			})
+		}
+	}
+	return instances, nil
+}
+
+// instanceScope 业务作用：把临时实例的规范地址绑定固定命名作用域，确保发布、续约和删除命中同一身份。
+// 参数说明：
+// - service：当前未分组的逻辑服务名。
+// - address：当前实例已确定的 IP 和端口。
+// 返回：独立命名参数。没有客户端、非法服务或不可登记的地址不授权发出远端操作。
+func (c *Client) instanceScope(service string, address netip.AddrPort) (url.Values, error) {
+	if c == nil || c.http == nil || !validName(service, 512) {
+		return nil, ErrConfig
+	}
+	if !validAddress(address.Addr(), address.Port()) {
+		return nil, ErrInstance
+	}
+	values := c.scope(service)
+	values.Set("ip", address.Addr().Unmap().String())
+	values.Set("port", strconv.Itoa(int(address.Port())))
+	values.Set("ephemeral", "true")
+	return values, nil
+}
+
+// validAddress 业务作用：限制 Nacos 实例身份为可明确发布的实际网络端点。
+// 参数说明：
+// - address：候选 IP，作用域标识不能随注册传播。
+// - port：候选业务端口。
+// 返回：具体单播和非零端口时为 true，通配、组播或带区域的地址拒绝。
+func validAddress(address netip.Addr, port uint16) bool {
+	ip := address.Unmap()
+	return port != 0 && ip.IsValid() && ip.Zone() == "" && !ip.IsUnspecified() && !ip.IsMulticast()
+}
+
+// validMetadata 业务作用：限制单实例可传播的元数据，避免非法字符和体量超界进入协议或候选集合。
+// 参数说明：
+// - values：当前实例的原始键值集合。
+// 返回：每个名称有效且总字节数不越界时为 true，空集合合法。
+func validMetadata(values map[string]string) bool {
+	if len(values) > maxMetadataKeys {
+		return false
+	}
+	remaining := maxMetadataBytes
+	for key, value := range values {
+		if key == "" || len(key) > remaining || !utf8.ValidString(key) {
+			return false
+		}
+		remaining -= len(key)
+		if len(value) > remaining || !utf8.ValidString(value) {
+			return false
+		}
+		remaining -= len(value)
+	}
+	return true
+}
+
+// mutate 业务作用：同时验证 Nacos 外层状态及实例写入确认，避免只凭 HTTP 状态就宣告远端完成。
+// 参数说明：
+// - ctx：本次写入的预算及取消。
+// - method：发布、续约或摘流使用的固定 HTTP 方法。
+// - values：固定原实例身份及允许的业务字段。
+// 返回：收到明确确认后成功，权限拒绝、缺席或无法确认分别保留。
+func (c *Client) mutate(ctx context.Context, method string, values url.Values) error {
+	data, err := c.call(ctx, method, "", values)
+	if err != nil {
+		return err
+	}
+	var acknowledgement string
+	if json.Unmarshal(data, &acknowledgement) != nil || acknowledgement != "ok" {
+		return ErrResponse
+	}
+	return nil
+}

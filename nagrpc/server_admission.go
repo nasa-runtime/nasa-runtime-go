@@ -12,6 +12,7 @@ import (
 type RPCLimits struct {
 	UnaryTimeout      time.Duration
 	MaxStreamDuration time.Duration
+	StreamMessages    StreamMessageLimits
 }
 
 type callStage uint8
@@ -27,6 +28,7 @@ type callReservation struct {
 	owner  *serverState
 	method *methodAdmission
 	cancel context.CancelFunc
+	stream *streamMessageBudget
 	stage  callStage
 }
 
@@ -34,20 +36,21 @@ type callReservationKey struct{}
 
 // defaultRPCLimits 业务作用：为不同形状的实际 gRPC 调用提供明确的服务端期限。
 // 参数说明: 无。
-// 返回：一元调用默认 30 秒，流式调用默认 1 小时。
+// 返回：一元调用默认 30 秒，流式调用默认 1 小时且双向消息与字节预算分别计量。
 func defaultRPCLimits() RPCLimits {
 	return RPCLimits{
 		UnaryTimeout:      30 * time.Second,
 		MaxStreamDuration: time.Hour,
+		StreamMessages:    defaultStreamMessageLimits(),
 	}
 }
 
 // valid 业务作用：保证一元与流式时长使用可表示的硬上限，阻止无限期占用生产额度。
 // 参数说明: 无。
-// 返回：一元期限不超过 5 分钟、流期限不超过 7 天且均为正时返回 true。
+// 返回：一元期限不超过 5 分钟、流期限不超过 7 天且双向累计预算有效时返回 true。
 func (limits RPCLimits) valid() bool {
 	return limits.UnaryTimeout > 0 && limits.UnaryTimeout <= 5*time.Minute &&
-		limits.MaxStreamDuration > 0 && limits.MaxStreamDuration <= 7*24*time.Hour
+		limits.MaxStreamDuration > 0 && limits.MaxStreamDuration <= 7*24*time.Hour && limits.StreamMessages.valid()
 }
 
 // reserveCall 业务作用：在读入消息前申请合计和方法容量，并让原传输使用同一个执行期限。
@@ -74,6 +77,14 @@ func (s *serverState) reserveCall(ctx context.Context, path string, streaming bo
 		method: method,
 		cancel: cancel,
 	}
+	if streaming {
+		var terminate context.CancelCauseFunc
+		timed, terminate = context.WithCancelCause(timed)
+		reservation.stream = &streamMessageBudget{
+			limits:    s.config.RPC.StreamMessages,
+			terminate: terminate,
+		}
+	}
 	// 传输可能在分派解码前结束，回调只回收尚未交给 gRPC 实际处理的预约。
 	context.AfterFunc(timed, reservation.abandon)
 	return context.WithValue(timed, callReservationKey{}, reservation), nil
@@ -95,19 +106,19 @@ func (r *callReservation) startDecoding() {
 // 参数说明：
 // - ctx：经过解码的单次调用或已建立的流上下文。
 // 返回：原预约只交付一次，已经终止或被释放的调用不能进入业务。
-func (s *serverState) claimCall(ctx context.Context) error {
+func (s *serverState) claimCall(ctx context.Context) (*callReservation, error) {
 	reservation, _ := ctx.Value(callReservationKey{}).(*callReservation)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := callContextError(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	if reservation == nil || reservation.owner != s || reservation.stage != callDispatched {
-		return status.Error(codes.Unavailable, "server call was not admitted")
+		return nil, status.Error(codes.Unavailable, "server call was not admitted")
 	}
 	// 实际 Handler 接手后，客户端取消只能撤销继续 I/O，容量保留到业务真正退出。
 	reservation.stage = callExecuting
-	return nil
+	return reservation, nil
 }
 
 // abandon 业务作用：归还因断开、期限或解码退出而未被 Handler 取得的原预约。
@@ -154,6 +165,11 @@ func (r *callReservation) releaseLocked() {
 // 返回：已失去继续执行资格时返回状态错误，否则保留业务执行资格。
 func callContextError(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
+		if cause := context.Cause(ctx); cause != nil && cause != err {
+			if original, ok := status.FromError(cause); ok {
+				return original.Err()
+			}
+		}
 		return status.FromContextError(err).Err()
 	}
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {

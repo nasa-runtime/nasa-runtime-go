@@ -29,7 +29,7 @@ func (s *healthStream) Context() context.Context {
 // - handler：生成服务绑定的实际调用入口。
 // 返回：期限内交付原业务回复或错误，迟到回复返回期限或取消结局。
 func (s *serverState) unaryRPC(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	if err := s.claimCall(ctx); err != nil {
+	if _, err := s.claimCall(ctx); err != nil {
 		return nil, err
 	}
 	reply, err := handler(ctx, request)
@@ -48,7 +48,8 @@ func (s *serverState) unaryRPC(ctx context.Context, request any, _ *grpc.UnarySe
 // 返回：流处理完成或固定拒绝。业务流随原传输排干，健康订阅随健康状态停止。
 func (s *serverState) streamRPC(service any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 	ctx := stream.Context()
-	if err := s.claimCall(ctx); err != nil {
+	reservation, err := s.claimCall(ctx)
+	if err != nil {
 		return err
 	}
 	if info.FullMethod == healthpb.Health_Watch_FullMethodName {
@@ -61,7 +62,10 @@ func (s *serverState) streamRPC(service any, stream grpc.ServerStream, info *grp
 			ctx:          ctx,
 		}
 	}
-	err := handler(service, stream)
+	err = handler(service, &messageLimitedStream{
+		ServerStream: stream,
+		budget:       reservation.stream,
+	})
 	if expired := callContextError(ctx); expired != nil {
 		return expired
 	}

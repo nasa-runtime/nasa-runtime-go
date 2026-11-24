@@ -55,6 +55,8 @@ if err := server.Activate(ctx); err != nil {
 
 `ServerConfig.RPC` 分别设置 `UnaryTimeout` 和 `MaxStreamDuration`，默认 30 秒和 1 小时。执行期限从解码前的准入开始，较短的客户端期限继续生效。过期会结束等待中的消息读写并通知 Handler。Handler 需要及时响应上下文取消以交付终态，原额度会保留到实际处理结束。超过期限的业务回复返回 `DeadlineExceeded`。
 
+`RPC.StreamMessages` 独立限制单条流的接收和发送。默认每个方向最多 100 万条消息与 16 GiB 应用字节。接收使用 grpc-go 记录的解压 payload 长度，发送按 protobuf 序列化大小在写出前核对。任何一端超限会终止原流并返回 `ResourceExhausted`。
+
 `ServerConfig.Connections` 约束 TCP 接入和连接活动。默认最多同时持有 256 条连接，包括正在握手的连接。握手应在 10 秒内完成。HTTP/2 建立后，30 秒内没有首个 gRPC 请求的连接关闭。已建立的连接持续空闲 5 分钟后由 grpc-go 发送 GOAWAY。已受理的 RPC 保持原执行期限。`Snapshot().OpenConnections` 包含尚未关闭的受管连接。
 
 `server.StopAdmission()` 关闭新 RPC、撤销健康资格并启动排干。已经进入的业务继续运行，健康订阅随健康资格撤销退出。默认排干期限为 20 秒，到期后取消传输并关闭仍在握手的 TCP 连接。`server.Wait(ctx)` 等待监听器、RPC 与处理器实际退出。等待取消后可用新的上下文继续等待同一服务。`Snapshot()` 的在途数包含正在退出的处理器，`Forced` 表示排干期限已触发传输取消。

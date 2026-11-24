@@ -149,15 +149,19 @@ func (s *serverState) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.C
 // 参数说明：
 // - ctx：已经带有原请求预约的传输上下文。
 // - event：gRPC 交付的实际处理事件。
-// 返回：只记录真实开始和结束。请求中途取消不会提前交还已经分派的预约。
+// 返回：记录真实开始、实际解压长度与结束。请求中途取消不会提前交还已经分派的预约。
 func (s *serverState) HandleRPC(ctx context.Context, event stats.RPCStats) {
 	reservation, _ := ctx.Value(callReservationKey{}).(*callReservation)
 	if reservation == nil {
 		return
 	}
-	switch event.(type) {
+	switch event := event.(type) {
 	case *stats.Begin:
 		reservation.startDecoding()
+	case *stats.InPayload:
+		if reservation.stream != nil {
+			reservation.stream.receivedSize = event.Length
+		}
 	case *stats.End:
 		reservation.finish()
 	}

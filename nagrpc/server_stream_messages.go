@@ -1,0 +1,145 @@
+package nagrpc
+
+import (
+	"context"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/protoadapt"
+)
+
+// StreamMessageLimits 控制一次流式 RPC 两个方向累计接收和发送的应用消息与字节。
+type StreamMessageLimits struct {
+	MaxReceivedMessages uint64
+	MaxSentMessages     uint64
+	MaxReceivedBytes    uint64
+	MaxSentBytes        uint64
+}
+
+type streamMessageBudget struct {
+	limits       StreamMessageLimits
+	terminate    context.CancelCauseFunc
+	receivedSize int
+	received     directionBudget
+	sent         directionBudget
+}
+
+type directionBudget struct {
+	messages uint64
+	bytes    uint64
+}
+
+type messageLimitedStream struct {
+	grpc.ServerStream
+	budget *streamMessageBudget
+}
+
+// defaultStreamMessageLimits 业务作用：为长时间流式调用提供有界的双向累计用量。
+// 参数说明: 无。
+// 返回：接收与发送方向分别最多 100 万条消息与 16 GiB 应用数据。
+func defaultStreamMessageLimits() StreamMessageLimits {
+	return StreamMessageLimits{
+		MaxReceivedMessages: 1_000_000,
+		MaxSentMessages:     1_000_000,
+		MaxReceivedBytes:    16 << 30,
+		MaxSentBytes:        16 << 30,
+	}
+}
+
+// valid 业务作用：限制流内的计数宽度和可持续应用用量。
+// 参数说明: 无。
+// 返回：双向上限均为正，且消息数不超过 1 亿、字节不超过 1 TiB 时返回 true。
+func (limits StreamMessageLimits) valid() bool {
+	return limits.MaxReceivedMessages > 0 && limits.MaxReceivedMessages <= 100_000_000 &&
+		limits.MaxSentMessages > 0 && limits.MaxSentMessages <= 100_000_000 &&
+		limits.MaxReceivedBytes > 0 && limits.MaxReceivedBytes <= 1<<40 &&
+		limits.MaxSentBytes > 0 && limits.MaxSentBytes <= 1<<40
+}
+
+// RecvMsg 业务作用：依据真实解压消息长度核对本流接收额度，再向生成业务入口交付。
+// 参数说明：
+// - message：由生成代码提供的本次解码目标。
+// 返回：EOF 和传输错误保留原语义，累计超限时终止原流并返回 ResourceExhausted。
+func (s *messageLimitedStream) RecvMsg(message any) error {
+	if err := callContextError(s.Context()); err != nil {
+		return err
+	}
+	budget := s.budget
+	budget.receivedSize = -1
+	if err := s.ServerStream.RecvMsg(message); err != nil {
+		return err
+	}
+	if budget.receivedSize < 0 {
+		return budget.reject(status.Error(codes.Internal, "gRPC stream receive size is unavailable"))
+	}
+	limit := budget.limits
+	amount := uint64(budget.receivedSize)
+	// 解码成功才有应用字节证据，超出范围的消息不能由生成的 Recv 交付给 Handler。
+	if err := budget.received.check(amount, limit.MaxReceivedMessages, limit.MaxReceivedBytes, "receive"); err != nil {
+		return budget.reject(err)
+	}
+	budget.received.messages++
+	budget.received.bytes += amount
+	return callContextError(s.Context())
+}
+
+// SendMsg 业务作用：在写出 protobuf 消息之前复验发送方向的累计应用额度。
+// 参数说明：
+// - message：业务准备投递到原流的 protobuf 消息。
+// 返回：成功写出后计入实际方向额度。超限时先终止原流，再返回 ResourceExhausted。
+func (s *messageLimitedStream) SendMsg(message any) error {
+	if err := callContextError(s.Context()); err != nil {
+		return err
+	}
+	var payload proto.Message
+	switch value := message.(type) {
+	case proto.Message:
+		payload = value
+	case protoadapt.MessageV1:
+		payload = protoadapt.MessageV2Of(value)
+	case nil:
+	default:
+		return s.budget.reject(status.Error(codes.Internal, "gRPC stream requires a protobuf payload"))
+	}
+	budget := s.budget
+	amount := uint64(proto.Size(payload))
+	limit := budget.limits
+	// 在交给传输之前拒绝超限，避免已经发给对端的消息无法撤回。
+	if err := budget.sent.check(amount, limit.MaxSentMessages, limit.MaxSentBytes, "send"); err != nil {
+		return budget.reject(err)
+	}
+	if err := s.ServerStream.SendMsg(message); err != nil {
+		return err
+	}
+	budget.sent.messages++
+	budget.sent.bytes += amount
+	return nil
+}
+
+// check 业务作用：判断下一条完整消息是否还在独立方向的累计边界内。
+// 参数说明：
+// - amount：该条消息的应用字节数。
+// - maxMessages：当前方向允许的累计完整消息上限。
+// - maxBytes：当前方向允许的累计字节上限。
+// - direction：固定的接收或发送状态分类。
+// 返回：边界内可继续，数量或字节超出时交付固定状态。
+func (b *directionBudget) check(amount, maxMessages, maxBytes uint64, direction string) error {
+	if b.messages == maxMessages {
+		return status.Error(codes.ResourceExhausted, "gRPC stream "+direction+" message limit exceeded")
+	}
+	if amount > maxBytes-b.bytes {
+		return status.Error(codes.ResourceExhausted, "gRPC stream "+direction+" payload budget exceeded")
+	}
+	return nil
+}
+
+// reject 业务作用：记录原流的终止原因并取消阻塞的另一方向，防止 Handler 将超限改成成功。
+// 参数说明：
+// - err：本次确定的流协议或额度错误。
+// 返回：固定错误，原上下文保留最先发生的取消原因。
+func (b *streamMessageBudget) reject(err error) error {
+	b.terminate(err)
+	return err
+}

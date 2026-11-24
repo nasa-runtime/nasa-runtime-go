@@ -8,3 +8,5 @@
 - `Deregister` 按同一地址和作用域摘流，明确已缺席时也返回成功。请求错误、权限拒绝或应答丢失时保留失败。
 
 令牌获取和命名请求共享 `Timeout`，默认 10 秒。调用方期限和 HTTP 客户端的实际传输预算可以进一步收紧。默认 `User-Agent` 为 `nasa-runtime-go`，显式配置优先。HTTP 客户端的生命周期仍由调用方管理。
+
+用 `NewProvider` 将显式服务别名绑定到同一个命名客户端，再交给 [`nadisc.NewConnection`](../nadisc/README.md) 共享查询。观察结果保留 Nacos Client OpenAPI 对该身份可见的健康、启用、权重及元数据。未绑定服务、鉴权拒绝或不完整应答会撤销旧路由资格。管理态可见性由 Nacos 权限和管理接口决定。

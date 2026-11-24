@@ -15,13 +15,14 @@ import (
 const namingPath = "/v3/client/ns/instance"
 
 var (
-	ErrConfig          = errors.New("nanacos: invalid naming client configuration")
-	ErrInstance        = errors.New("nanacos: invalid naming instance")
-	ErrAuthentication  = errors.New("nanacos: naming authentication rejected")
-	ErrRequest         = errors.New("nanacos: naming request failed")
-	ErrResponse        = errors.New("nanacos: invalid naming response")
-	ErrInstanceMissing = errors.New("nanacos: instance is absent")
-	ErrServiceMissing  = errors.New("nanacos: service is absent")
+	ErrConfig           = errors.New("nanacos: invalid naming client configuration")
+	ErrInstance         = errors.New("nanacos: invalid naming instance")
+	ErrAuthentication   = errors.New("nanacos: naming authentication rejected")
+	ErrTokenUnavailable = errors.New("nanacos: access token source unavailable")
+	ErrRequest          = errors.New("nanacos: naming request failed")
+	ErrResponse         = errors.New("nanacos: invalid naming response")
+	ErrInstanceMissing  = errors.New("nanacos: instance is absent")
+	ErrServiceMissing   = errors.New("nanacos: service is absent")
 )
 
 // Options 固定命名服务器、分组与实例查询的集群边界。
@@ -182,7 +183,10 @@ func (c *Client) call(ctx context.Context, method, pathSuffix string, values url
 	}
 	if c.accessToken != nil {
 		token, err := c.accessToken(ctx)
-		if err != nil || len(token) == 0 || len(token) > 8192 || strings.ContainsAny(token, " \t\r\n") {
+		if err != nil {
+			return nil, errors.Join(ErrAuthentication, ErrTokenUnavailable, ctx.Err())
+		}
+		if len(token) == 0 || len(token) > 8192 || strings.ContainsAny(token, " \t\r\n") {
 			return nil, errors.Join(ErrAuthentication, ctx.Err())
 		}
 		// 只在选定源的请求头交付令牌，避免 URL、错误文字和重定向传播。

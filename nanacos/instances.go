@@ -35,6 +35,12 @@ type Instance struct {
 	Metadata  map[string]string
 }
 
+type observedInstance struct {
+	Instance
+	healthy bool
+	enabled bool
+}
+
 type instanceResponse struct {
 	IP        string            `json:"ip"`
 	Port      uint16            `json:"port"`
@@ -117,12 +123,31 @@ func (c *Client) Deregister(ctx context.Context, service string, address netip.A
 // - service：未分组的逻辑服务名。
 // 返回：只交付健康、启用及正权重的独立实例列表。确认服务缺席返回空集。授权、传输和响应错误不产生实例集合。
 func (c *Client) Discover(ctx context.Context, service string) ([]Instance, error) {
+	observed, err := c.readInstances(ctx, service)
+	if err != nil {
+		return nil, err
+	}
+	instances := make([]Instance, 0, len(observed))
+	for _, entry := range observed {
+		if entry.enabled && entry.healthy && entry.Weight > 0 {
+			instances = append(instances, entry.Instance)
+		}
+	}
+	return instances, nil
+}
+
+// readInstances 业务作用：对同一 Nacos 可见范围完整读取和验证实例，保留健康、启用及权重证据。
+// 参数说明：
+// - ctx：当前读请求的期限和取消。
+// - service：原命名作用域内真实的未分组服务名。
+// 返回：协议成功时交付完整可见事实，权威无服务时为空。无权限、不完整或越界均不产生集合。
+func (c *Client) readInstances(ctx context.Context, service string) ([]observedInstance, error) {
 	if c == nil || c.http == nil || !validName(service, 512) {
 		return nil, ErrConfig
 	}
 	data, err := c.call(ctx, http.MethodGet, "/list", c.scope(service))
 	if errors.Is(err, ErrServiceMissing) {
-		return []Instance{}, nil
+		return []observedInstance{}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -133,7 +158,7 @@ func (c *Client) Discover(ctx context.Context, service string) ([]Instance, erro
 	}
 	qualified := c.group + "@@" + service
 	seen := make(map[netip.AddrPort]struct{}, len(records))
-	instances := make([]Instance, 0, len(records))
+	instances := make([]observedInstance, 0, len(records))
 	for _, item := range records {
 		ip, err := netip.ParseAddr(item.IP)
 		if err != nil || !validAddress(ip, item.Port) || item.Cluster != c.cluster || item.Service != qualified ||
@@ -146,14 +171,16 @@ func (c *Client) Discover(ctx context.Context, service string) ([]Instance, erro
 			return nil, ErrResponse
 		}
 		seen[address] = struct{}{}
-		if *item.Enabled && *item.Healthy && *item.Weight > 0 {
-			instances = append(instances, Instance{
+		instances = append(instances, observedInstance{
+			Instance: Instance{
 				Address:   address,
 				Weight:    *item.Weight,
 				Ephemeral: *item.Ephemeral,
 				Metadata:  item.Metadata,
-			})
-		}
+			},
+			healthy: *item.Healthy,
+			enabled: *item.Enabled,
+		})
 	}
 	return instances, nil
 }

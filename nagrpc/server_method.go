@@ -29,16 +29,24 @@ type methodAdmission struct {
 	rate   tokenBucket
 }
 
+// valid 业务作用：确保方法并发和令牌限制收紧监听器预算，且补回速率和突发容量一致。
+// 参数说明：
+// - maxRPCs：当前监听器的在途 RPC 总上限。
+// 返回：可安全安装的策略为 true。零并发沿全局上限，速率与突发同时为零时停用令牌限制。
+func (policy MethodPolicy) valid(maxRPCs int) bool {
+	return policy.MaxConcurrentRPCs >= 0 && policy.MaxConcurrentRPCs <= maxRPCs &&
+		(policy.RequestsPerSecond == 0) == (policy.Burst == 0) &&
+		policy.RequestsPerSecond <= 1_000_000 && policy.Burst <= 2_000_000 && policy.Burst >= policy.RequestsPerSecond
+}
+
 // validateMethodPolicies 业务作用：仅允许当前实际装配的方法持有独立准入规则。
 // 参数说明：
 // - config：监听器预算及已经冻结的宿主策略。
 // - shapes：当前已经冻结的全部实际方法形状。
-// 返回：全部策略对应已冻结路径且边界合法时成功；任何无效条目拒绝发布整个计划。
+// 返回：全部策略对应已冻结路径时成功，任何未知路径拒绝发布整个计划。
 func validateMethodPolicies(config ServerConfig, shapes map[string]bool) error {
-	for path, policy := range config.MethodPolicies {
-		if _, known := shapes[path]; !known || policy.MaxConcurrentRPCs < 0 || policy.MaxConcurrentRPCs > config.MaxConcurrentRPCs ||
-			(policy.RequestsPerSecond == 0) != (policy.Burst == 0) ||
-			policy.RequestsPerSecond > 1_000_000 || policy.Burst > 2_000_000 || policy.Burst < policy.RequestsPerSecond {
+	for path := range config.MethodPolicies {
+		if _, known := shapes[path]; !known {
 			return ErrMethodPolicy
 		}
 	}

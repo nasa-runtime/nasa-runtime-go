@@ -200,6 +200,11 @@ func freezeServerConfig(config ServerConfig) (ServerConfig, uint64, error) {
 		len(config.MethodPolicies)-MaxMethods > len(freezeRPCShapes(nil, config.Reflection)) {
 		return ServerConfig{}, 0, ErrMethodPolicy
 	}
+	for _, policy := range config.MethodPolicies {
+		if !policy.valid(config.MaxConcurrentRPCs) {
+			return ServerConfig{}, 0, ErrMethodPolicy
+		}
+	}
 	config.MethodPolicies = maps.Clone(config.MethodPolicies)
 	return config, memoryBytes, nil
 }

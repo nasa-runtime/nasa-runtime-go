@@ -1,6 +1,7 @@
 package nafka
 
 import (
+	"container/list"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -108,18 +109,26 @@ type ConfluentRegistryOptions struct {
 	RequestTimeout        time.Duration
 	MaxResponseBytes      int
 	MaxConcurrentRequests int
+	CacheCapacity         int
+	CacheTTL              time.Duration
+	NegativeCacheTTL      time.Duration
+	MaxPendingLookups     int
 }
 
 // DefaultConfluentRegistryOptions 业务作用：为独立 Registry 提供固定调用预算。
 // 参数说明：
 // - endpoint：包含可选部署路径的 Registry HTTP(S) 基址。
-// 返回：默认三秒、1 MiB 和 256 并发的查询配置，尚未连接。
+// 返回：默认三秒、1 MiB 和 256 并发，正负缓存分别五分钟和五秒，尚未连接。
 func DefaultConfluentRegistryOptions(endpoint string) ConfluentRegistryOptions {
 	return ConfluentRegistryOptions{
 		Endpoint:              endpoint,
 		RequestTimeout:        3 * time.Second,
 		MaxResponseBytes:      1 << 20,
 		MaxConcurrentRequests: 256,
+		CacheCapacity:         defaultSchemaCacheCapacity,
+		CacheTTL:              defaultSchemaCacheTTL,
+		NegativeCacheTTL:      defaultSchemaNegativeTTL,
+		MaxPendingLookups:     defaultSchemaPending,
 	}
 }
 
@@ -128,6 +137,7 @@ type ConfluentSchemaRegistry struct {
 	endpoint url.URL
 	headers  http.Header
 	client   *httpclient.Client
+	lookups  schemaRegistryLookups
 }
 
 // NewConfluentSchemaRegistry 业务作用：冻结一个 Registry 的认证、基址及 HTTP 资源边界。
@@ -135,6 +145,22 @@ type ConfluentSchemaRegistry struct {
 // - options：固定 HTTP(S) 基址、认证、TLS 材料、总期限及容量，UserAgent 省略时使用 nasa-runtime-go。
 // 返回：独立只读客户端。普通明文只允许本地回环，远程连接按 TLS 服务端身份认证。
 func NewConfluentSchemaRegistry(options ConfluentRegistryOptions) (*ConfluentSchemaRegistry, error) {
+	if options.CacheCapacity == 0 {
+		options.CacheCapacity = defaultSchemaCacheCapacity
+	}
+	if options.MaxPendingLookups == 0 {
+		options.MaxPendingLookups = defaultSchemaPending
+	}
+	if options.CacheTTL == 0 {
+		options.CacheTTL = defaultSchemaCacheTTL
+	}
+	if options.NegativeCacheTTL == 0 {
+		options.NegativeCacheTTL = defaultSchemaNegativeTTL
+	}
+	if options.CacheCapacity < 1 || options.CacheCapacity > 65536 || options.MaxPendingLookups < 1 || options.MaxPendingLookups > 65536 ||
+		options.CacheTTL <= 0 || options.CacheTTL > maxSchemaCacheTTL || options.NegativeCacheTTL <= 0 || options.NegativeCacheTTL > maxSchemaCacheTTL {
+		return nil, ErrSchemaRegistryConfig
+	}
 	endpoint, err := url.Parse(options.Endpoint)
 	if err != nil || endpoint.Hostname() == "" || endpoint.Opaque != "" || endpoint.User != nil ||
 		endpoint.RawQuery != "" || endpoint.ForceQuery || strings.Contains(options.Endpoint, "#") ||
@@ -189,6 +215,17 @@ func NewConfluentSchemaRegistry(options ConfluentRegistryOptions) (*ConfluentSch
 		endpoint: *endpoint,
 		headers:  headers,
 		client:   client,
+		lookups: schemaRegistryLookups{
+			entries:     make(map[int32]*list.Element),
+			flights:     make(map[int32]*schemaLookupFlight),
+			capacity:    options.CacheCapacity,
+			maxFlights:  min(options.CacheCapacity, options.MaxConcurrentRequests),
+			maxPending:  options.MaxPendingLookups,
+			positiveTTL: options.CacheTTL,
+			negativeTTL: options.NegativeCacheTTL,
+			stopping:    make(chan struct{}),
+			done:        make(chan struct{}),
+		},
 	}, nil
 }
 
@@ -225,21 +262,12 @@ func (e *SchemaRegistryStatusError) Unwrap() error {
 	return ErrSchemaRegistryStatus
 }
 
-// SchemaByID 业务作用：按正 ID 读取预先批准的完整 schema，拒绝不能独立解释的外部引用。
+// fetchSchema 业务作用：在唯一共享轮次内读取真实 Registry 定义，拒绝不能独立解释的外部引用。
 // 参数说明：
 // - ctx：本次实际 HTTP 查询的调用上下文。
 // - id：所属 Registry 的正有符号 32 位 ID。
 // 返回：完成类型及正文校验的定义，明确缺失、超限、远端拒绝及不完整应答分别报告。
-func (r *ConfluentSchemaRegistry) SchemaByID(ctx context.Context, id int32) (RegisteredSchema, error) {
-	if r == nil || r.client == nil {
-		return RegisteredSchema{}, ErrSchemaRegistryClosed
-	}
-	if ctx == nil {
-		return RegisteredSchema{}, ErrSchemaRegistryConfig
-	}
-	if id <= 0 {
-		return RegisteredSchema{}, ErrSchemaID
-	}
+func (r *ConfluentSchemaRegistry) fetchSchema(ctx context.Context, id int32) (RegisteredSchema, error) {
 	endpoint := r.endpoint.JoinPath("schemas", "ids", strconv.FormatInt(int64(id), 10))
 	request, err := httpclient.NewRequest(httpclient.RequestConfig{
 		Method:   http.MethodGet,
@@ -303,24 +331,4 @@ func decodeRegisteredSchema(id int32, body []byte) (RegisteredSchema, error) {
 	default:
 		return RegisteredSchema{}, ErrSchemaRegistryResponse
 	}
-}
-
-// Close 业务作用：停止新 Registry 请求，并等待实际 HTTP 连接和应答读取退出。
-// 参数说明：
-// - ctx：调用方允许等待关闭的期限。
-// 返回：实际客户端排干后成功，等待取消时保持关闭过程继续执行。
-func (r *ConfluentSchemaRegistry) Close(ctx context.Context) error {
-	if r == nil || r.client == nil {
-		return nil
-	}
-	if ctx == nil {
-		return ErrSchemaRegistryConfig
-	}
-	if err := r.client.Close(ctx); err != nil {
-		if wait := ctx.Err(); wait != nil {
-			return wait
-		}
-		return ErrSchemaRegistryTransport
-	}
-	return nil
 }

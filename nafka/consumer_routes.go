@@ -191,6 +191,10 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	if route.handle == nil {
 		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.Unmatched, DeadLetterUnmatched, ErrConsumerRoute)
 	}
+	if record.Value == nil && s.config.Tombstones != ConsumerTombstoneDeliver {
+		return record, g.applyDispatchPolicy(handlerContext, assignment, record,
+			ConsumerRecordPolicy(s.config.Tombstones), DeadLetterTombstone, ErrTombstone)
+	}
 	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, route)
 	if err != nil {
 		if errors.Is(err, ErrPayloadFormat) || errors.Is(err, ErrPayloadDecoding) || errors.Is(err, ErrTombstone) {

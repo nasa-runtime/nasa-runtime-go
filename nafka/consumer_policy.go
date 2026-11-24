@@ -20,6 +20,16 @@ const (
 	ConsumerRecordDeadLetter
 )
 
+// ConsumerTombstonePolicy 只决定 Kafka null value 在匹配路由后的处置。
+type ConsumerTombstonePolicy uint8
+
+const (
+	ConsumerTombstoneDeliver    ConsumerTombstonePolicy = 0
+	ConsumerTombstoneSkip       ConsumerTombstonePolicy = ConsumerTombstonePolicy(ConsumerRecordSkip)
+	ConsumerTombstoneHalt       ConsumerTombstonePolicy = ConsumerTombstonePolicy(ConsumerRecordHalt)
+	ConsumerTombstoneDeadLetter ConsumerTombstonePolicy = ConsumerTombstonePolicy(ConsumerRecordDeadLetter)
+)
+
 // applyDispatchPolicy 业务作用：对已分类的当前记录执行显式跳过、等待处置或持久死信。
 // 参数说明：
 // - ctx：同时受调用与分配约束的等待范围。

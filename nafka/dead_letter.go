@@ -35,6 +35,7 @@ const (
 	DeadLetterUnmatched        DeadLetterReason = "unmatched-event"
 	DeadLetterHandlerFailed    DeadLetterReason = "handler-failed"
 	DeadLetterHandlerRequested DeadLetterReason = "handler-requested"
+	DeadLetterTombstone        DeadLetterReason = "Tombstone"
 )
 
 // DeadLetterOutcome 保留实际目标回执及其对应的源本地确认。
@@ -113,7 +114,7 @@ func (g *ConsumerGroup) SendDeadLetter(ctx context.Context, record ConsumerRecor
 		return nil, ErrClosed
 	}
 	if ctx == nil || reason != DeadLetterInvalidRecord && reason != DeadLetterUnmatched &&
-		reason != DeadLetterHandlerFailed && reason != DeadLetterHandlerRequested {
+		reason != DeadLetterHandlerFailed && reason != DeadLetterHandlerRequested && reason != DeadLetterTombstone {
 		return nil, ErrConfig
 	}
 	s := g.state

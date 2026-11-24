@@ -56,6 +56,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `ConsumerConfig.InvalidRecord` 对无效线路头、编解码声明错配、确定性解码失败和类型拒绝的 Kafka null 使用相同四种处置。派发结果保留原线路或解码错误，确定性输入错误不进入业务重试。转入死信的记录保留原始字节和头，原因字段为 `invalid-record`。
 
+`ConsumerConfig.Tombstones` 处理匹配路由后的 Kafka null value。零值 `ConsumerTombstoneDeliver` 交给该处理器，类型拒绝时按 `InvalidRecord` 处置。`ConsumerTombstoneSkip` 明确确认，`ConsumerTombstoneHalt` 暂停分区，`ConsumerTombstoneDeadLetter` 按原因 `Tombstone` 原样发送，并等待实际目标回执。空字节和 JSON 文本 `null` 继续走普通编码路径。
+
 配置 `ConsumerConfig.Retry` 可让当前 `DispatchNext` 对业务失败进行有界重试。默认最多三次尝试，间隔 500ms。回调每次获得独立原文副本，`DeliveryAttempt` 与框架写入的 `X-Nasa-Delivery-Attempt` 从 1 递增。等待取消或分配失权时结束本次派发。预算用尽返回 `ErrConsumerRetryExhausted` 并保留未确认的原记录。调用方可以用取得的凭据显式提交死信，死信证据使用实际尝试次数。
 
 遇到需要稍后再处理的业务状态，回调可返回 `ErrConsumerDeferred`。启用重试后，延期经过同一退避，并增加 `DeliveryAttempt`，普通失败预算序号 `RetryAttempt` 保持原值。它们只描述当前派发过程。调用取消和失权时仍保留原位点。

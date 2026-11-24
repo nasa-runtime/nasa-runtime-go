@@ -25,18 +25,27 @@ const (
 	MaxMessageBytes = 64 << 20
 	MaxActiveRPCs   = 4096
 	MaxDrainTimeout = 2 * time.Minute
+	maxUnaryTimeout = 5 * time.Minute
 )
 
 var (
-	ErrServerPlan  = errors.New("nagrpc: invalid server plan")
-	ErrService     = errors.New("nagrpc: invalid or duplicate service")
-	ErrServerBind  = errors.New("nagrpc: server bind failed")
-	ErrServerState = errors.New("nagrpc: server lifecycle rejected")
-	ErrServerServe = errors.New("nagrpc: server transport exited")
+	ErrServerPlan            = errors.New("nagrpc: invalid server plan")
+	ErrService               = errors.New("nagrpc: invalid or duplicate service")
+	ErrServerBind            = errors.New("nagrpc: server bind failed")
+	ErrServerState           = errors.New("nagrpc: server lifecycle rejected")
+	ErrServerServe           = errors.New("nagrpc: server transport exited")
+	ErrServerTransportPolicy = errors.New("nagrpc: invalid listener transport policy")
 )
+
+// ServerCeilings 限定部署允许的单消息和一元调用上界，字段为零时沿用组件硬上限。
+type ServerCeilings struct {
+	MessageSizeBytes int
+	UnaryTimeout     time.Duration
+}
 
 type ServerConfig struct {
 	Listen                   netip.AddrPort
+	AllowInsecureRemote      bool
 	HealthOnly               bool
 	Reflection               bool
 	MaxReceiveMessageBytes   int
@@ -47,6 +56,7 @@ type ServerConfig struct {
 	Connections              ConnectionLimits
 	HTTP2                    HTTP2Limits
 	RPC                      RPCLimits
+	Ceilings                 ServerCeilings
 	MethodPolicies           map[string]MethodPolicy
 	TLS                      TLSAcceptor
 	TLSOwner                 TLSAcceptorOwner
@@ -89,6 +99,10 @@ func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 		Connections:              defaultConnectionLimits(),
 		HTTP2:                    defaultHTTP2Limits(),
 		RPC:                      defaultRPCLimits(),
+		Ceilings: ServerCeilings{
+			MessageSizeBytes: MaxMessageBytes,
+			UnaryTimeout:     maxUnaryTimeout,
+		},
 	}
 }
 
@@ -140,12 +154,21 @@ func freezeServerConfig(config ServerConfig) (ServerConfig, uint64, error) {
 	if config.ManagedMemoryBudgetBytes == 0 {
 		config.ManagedMemoryBudgetBytes = defaultManagedMemoryBudget
 	}
-	if !config.Listen.IsValid() || config.MaxReceiveMessageBytes < 1 || config.MaxReceiveMessageBytes > MaxMessageBytes ||
-		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > MaxMessageBytes ||
+	if config.Ceilings.MessageSizeBytes == 0 {
+		config.Ceilings.MessageSizeBytes = MaxMessageBytes
+	}
+	if config.Ceilings.UnaryTimeout == 0 {
+		config.Ceilings.UnaryTimeout = maxUnaryTimeout
+	}
+	// 部署可缩小容许面，不能用较大的配置上限绕过协议缓冲和调用时钟的硬保护。
+	if !config.Listen.IsValid() || config.Ceilings.MessageSizeBytes < 1 || config.Ceilings.MessageSizeBytes > MaxMessageBytes ||
+		config.Ceilings.UnaryTimeout <= 0 || config.Ceilings.UnaryTimeout > maxUnaryTimeout ||
+		config.MaxReceiveMessageBytes < 1 || config.MaxReceiveMessageBytes > config.Ceilings.MessageSizeBytes ||
+		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > config.Ceilings.MessageSizeBytes ||
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||
 		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid(config.DrainTimeout) ||
 		!config.HTTP2.valid(min(config.Connections.MaxConcurrentRPCs, config.MaxConcurrentRPCs)) ||
-		!config.RPC.valid(config.MaxReceiveMessageBytes) {
+		!config.RPC.valid(config.MaxReceiveMessageBytes, config.Ceilings.UnaryTimeout) {
 		return ServerConfig{}, 0, ErrServerPlan
 	}
 	memoryBytes := managedMemoryBytes(config)
@@ -155,6 +178,12 @@ func freezeServerConfig(config ServerConfig) (ServerConfig, uint64, error) {
 	}
 	if config.TLS.state != nil && config.TLSOwner.current != nil {
 		return ServerConfig{}, 0, ErrTLSConfiguration
+	}
+	hasTLS := config.TLS.state != nil || config.TLSOwner.current != nil
+	// 明文默认限于本机回环，通配地址也必须明确授权。TLS 已定义安全模式时拒绝矛盾的明文授权。
+	if hasTLS && config.AllowInsecureRemote ||
+		!hasTLS && !config.AllowInsecureRemote && !config.Listen.Addr().Unmap().IsLoopback() {
+		return ServerConfig{}, 0, ErrServerTransportPolicy
 	}
 	if config.HealthOnly && config.Reflection {
 		return ServerConfig{}, 0, ErrReflection

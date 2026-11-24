@@ -55,9 +55,10 @@ func defaultRPCLimits() RPCLimits {
 // valid 业务作用：保证一元与流式时长使用可表示的硬上限，阻止无限期占用生产额度。
 // 参数说明：
 // - maxReceive：需要在绑定前保证至少能解码一条的单消息上限。
+// - unaryCeiling：已经校验的部署一元调用时长上界。
 // 返回：执行期限、累计预算和至少一条消息的共享预留均有效时返回 true。
-func (limits RPCLimits) valid(maxReceive int) bool {
-	return limits.UnaryTimeout > 0 && limits.UnaryTimeout <= 5*time.Minute &&
+func (limits RPCLimits) valid(maxReceive int, unaryCeiling time.Duration) bool {
+	return limits.UnaryTimeout > 0 && limits.UnaryTimeout <= unaryCeiling &&
 		limits.MaxStreamDuration > 0 && limits.MaxStreamDuration <= 7*24*time.Hour &&
 		limits.StreamIdleTimeout > 0 && limits.StreamIdleTimeout <= time.Hour && limits.StreamMessages.valid() &&
 		limits.MaxInflightMessageBytes >= receiveEnvelope(maxReceive) && limits.MaxInflightMessageBytes <= maxInflightMessageBytes

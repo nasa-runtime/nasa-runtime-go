@@ -98,6 +98,9 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 	if config.HTTP2 == (HTTP2Limits{}) {
 		config.HTTP2 = defaultHTTP2Limits()
 	}
+	if config.HTTP2.Control == (ControlFrameLimits{}) {
+		config.HTTP2.Control = defaultControlFrameLimits()
+	}
 	if config.RPC == (RPCLimits{}) {
 		config.RPC = defaultRPCLimits()
 	}
@@ -308,9 +311,7 @@ func newBoundServer(config ServerConfig, shapes map[string]bool) *serverState {
 	}
 	options = append(options, s.connectionOptions()...)
 	options = append(options, config.HTTP2.serverOptions()...)
-	if transport := serverCredentials(config); transport != nil {
-		options = append(options, grpc.Creds(transport))
-	}
+	options = append(options, grpc.Creds(withControlFrameLimits(serverCredentials(config), config.HTTP2.Control)))
 	s.rpc = grpc.NewServer(options...)
 	healthpb.RegisterHealthServer(s.rpc, s.health)
 	return s

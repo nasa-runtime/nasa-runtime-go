@@ -24,10 +24,9 @@ type MethodPolicy struct {
 }
 
 type methodAdmission struct {
-	policy     MethodPolicy
-	active     int
-	tokens     float64
-	lastRefill time.Time
+	policy MethodPolicy
+	active int
+	rate   tokenBucket
 }
 
 // freezeMethodPolicies 业务作用：仅允许当前实际装配的方法持有独立准入规则，并隔离调用方后续修改。
@@ -98,9 +97,8 @@ func newMethodAdmission(policies map[string]MethodPolicy) map[string]*methodAdmi
 	methods := make(map[string]*methodAdmission, len(policies))
 	for path, policy := range policies {
 		methods[path] = &methodAdmission{
-			policy:     policy,
-			tokens:     float64(policy.Burst),
-			lastRefill: now,
+			policy: policy,
+			rate:   newTokenBucket(policy.RequestsPerSecond, policy.Burst, now),
 		}
 	}
 	return methods
@@ -130,21 +128,4 @@ func (s *serverState) checkTransportAdmission(ctx context.Context, info *tap.Inf
 		return ctx, status.Error(codes.Unauthenticated, "verified gRPC peer identity is required")
 	}
 	return s.reserveCall(ctx, path, streaming)
-}
-
-// takeRateToken 业务作用：在确认业务容量之后对方法消耗一次速率令牌。
-// 参数说明：
-// - now：当前节点准入锁内取得的单调时刻。
-// 返回：未启用速率或令牌充足时允许；令牌耗尽时立即拒绝且不排队。调用者持有准入锁。
-func (m *methodAdmission) takeRateToken(now time.Time) bool {
-	if m.policy.RequestsPerSecond == 0 {
-		return true
-	}
-	m.tokens = min(float64(m.policy.Burst), m.tokens+now.Sub(m.lastRefill).Seconds()*float64(m.policy.RequestsPerSecond))
-	m.lastRefill = now
-	if m.tokens < 1 {
-		return false
-	}
-	m.tokens--
-	return true
 }

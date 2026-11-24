@@ -111,7 +111,7 @@ func (s *serverState) admitRPC(path string, receiveBytes uint64) (*methodAdmissi
 			return nil, status.Error(codes.ResourceExhausted, "gRPC method concurrency exhausted")
 		}
 		// 先保证全局与方法还有容量再消费速率，容量拒绝不能用掉下一次业务受理的令牌。
-		if !method.takeRateToken(time.Now()) {
+		if !method.rate.take(time.Now()) {
 			return nil, status.Error(codes.ResourceExhausted, "gRPC method rate exhausted")
 		}
 		method.active++

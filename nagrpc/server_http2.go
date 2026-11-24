@@ -8,6 +8,7 @@ type HTTP2Limits struct {
 	InitialConnectionWindowBytes int32
 	MaxHeaderListBytes           uint32
 	HeaderTableBytes             uint32
+	Control                      ControlFrameLimits
 }
 
 // defaultHTTP2Limits 业务作用：建立可在连接容量内稳定计算的 HTTP/2 内存边界。
@@ -19,6 +20,7 @@ func defaultHTTP2Limits() HTTP2Limits {
 		InitialConnectionWindowBytes: 1 << 20,
 		MaxHeaderListBytes:           16 << 10,
 		HeaderTableBytes:             4 << 10,
+		Control:                      defaultControlFrameLimits(),
 	}
 }
 
@@ -32,7 +34,7 @@ func (h HTTP2Limits) valid(maxStreams int) bool {
 		h.InitialConnectionWindowBytes >= 64<<10 && h.InitialConnectionWindowBytes <= 16<<20 &&
 		int64(h.InitialConnectionWindowBytes) >= minimumConnection &&
 		h.MaxHeaderListBytes > 0 && h.MaxHeaderListBytes <= 64<<10 &&
-		h.HeaderTableBytes > 0 && h.HeaderTableBytes <= 16<<10
+		h.HeaderTableBytes > 0 && h.HeaderTableBytes <= 16<<10 && h.Control.valid()
 }
 
 // serverOptions 业务作用：将已校验的有限窗口和 HPACK 容量安装到实际 HTTP/2 驱动。

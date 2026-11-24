@@ -6,17 +6,19 @@ import (
 )
 
 type maintenanceCycle struct {
-	ctx       context.Context
-	index     int
-	first     bool
-	done      chan struct{}
-	cancel    context.CancelFunc
-	schedule  *ScheduleScanResult
-	visible   *VisiblePromotionResult
-	recovery  *RunRecoveryScanResult
-	err       error
-	abnormal  bool
-	allPhases bool
+	ctx                    context.Context
+	index                  int
+	first                  bool
+	done                   chan struct{}
+	cancel                 context.CancelFunc
+	schedule               *ScheduleScanResult
+	visible                *VisiblePromotionResult
+	recovery               *RunRecoveryScanResult
+	err                    error
+	abnormal               bool
+	allPhases              bool
+	visibleReadUnavailable bool
+	retryDelay             time.Duration
 }
 
 // maintenanceProtection 业务作用：在短锁内合并本loop与私有子owner已经发布的保护，使低层日志堵塞不能掩盖停止或未知。
@@ -85,15 +87,21 @@ func (s *maintenanceLoopState) executeMaintenanceCycle(ctx context.Context, call
 		}
 		closed, pending := s.maintenanceProtection()
 		observation := call.err
+		readFailure := len(s.readRetry) != 0 && call.retryableMaintenanceRead()
 		if call.err != nil && call.err != ErrSourceBusy {
-			if closed && (call.err == ErrMaintenanceLoopStopped || call.err == ErrScheduleScannerStopped || call.err == ErrRunRecoveryScannerStopped) && !pending {
+			if closed && !pending && (readFailure || call.err == ErrMaintenanceLoopStopped || call.err == ErrScheduleScannerStopped || call.err == ErrRunRecoveryScannerStopped) {
 				observation = nil
-			} else {
+			}
+			if readFailure && !closed && !pending {
+				call.retryDelay = s.recordMaintenanceReadFailure(call.index)
+			}
+			if observation != nil && call.retryDelay == 0 {
 				s.recordMaintenanceFailure(call.err)
 				s.stopMaintenanceLoop(false)
 			}
 		}
 		if call.err == nil {
+			s.recoverMaintenanceRead(call.index)
 			s.recoverMaintenanceLoop(3)
 		}
 		s.observeMaintenanceLoop(observation, false)
@@ -111,7 +119,11 @@ func (s *maintenanceLoopState) executeMaintenanceCycle(ctx context.Context, call
 		call.err = s.maintenanceAdmission(ctx)
 		if call.err == nil {
 			limit := min(s.profile.description.Config.ScanBatchSize, MaxVisiblePromotionCandidates)
-			call.visible, call.err = (&RuntimeProfile{state: s.profile}).promoteObservedVisible(ctx, s.shards[call.index], limit, s.acceptMaintenanceVisible)
+			call.visible, call.err = (&RuntimeProfile{state: s.profile}).promoteObservedVisible(ctx, s.shards[call.index], limit,
+				func(result *VisiblePromotionResult, err error, readUnavailable bool) {
+					call.visibleReadUnavailable = readUnavailable
+					s.acceptMaintenanceVisible(result, err)
+				})
 		}
 	}
 	if call.err == nil {
@@ -151,6 +163,9 @@ func (s *maintenanceLoopState) acceptMaintenanceVisible(result *VisiblePromotion
 func (s *maintenanceLoopState) acceptMaintenanceCycle(call *maintenanceCycle) {
 	closed, pending := s.maintenanceProtection()
 	delay := s.maintenanceDelay(call)
+	if call.retryDelay != 0 {
+		delay = call.retryDelay
+	}
 	s.mu.Lock()
 	s.calling, s.cancel = false, nil
 	s.unsettled = s.unsettled || pending

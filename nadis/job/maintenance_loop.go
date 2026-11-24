@@ -58,6 +58,7 @@ type maintenanceLoopState struct {
 	calling    bool
 	shards     []uint32
 	nextPoll   []time.Time
+	readRetry  []runtimeControlRetryBudget
 	cursor     int
 	busyUntil  time.Time
 	busyRounds int
@@ -85,7 +86,7 @@ func (p *RuntimeProfile) NewMaintenanceLoop(declarations []*ExecutorDeclaration)
 // newMaintenanceLoop 业务作用：装配原普通维护所有阶段，受管节点分别使用各 Redis 操作的有界预算。
 // 参数说明：
 // - declarations：原布局所绑定的普通执行器声明。
-// - managed：由节点监督后续轮次，允许把较大的配置批量交给各阶段分别截界。
+// - managed：由节点监督后续轮次，固定分片读失败预算并分别限制各阶段批量。
 // 返回：合法时交付未运行的维护循环，不修改运行配置或其持久指纹。
 func (p *RuntimeProfile) newMaintenanceLoop(declarations []*ExecutorDeclaration, managed bool) (*MaintenanceLoop, error) {
 	if p == nil || p.state == nil {
@@ -117,15 +118,20 @@ func (p *RuntimeProfile) newMaintenanceLoop(declarations []*ExecutorDeclaration,
 	}
 	idle := make(chan struct{})
 	close(idle)
+	var readRetry []runtimeControlRetryBudget
+	if managed {
+		readRetry = make([]runtimeControlRetryBudget, len(shards))
+	}
 	return &MaintenanceLoop{state: &maintenanceLoopState{
-		profile:  p.state,
-		schedule: schedule.state,
-		recovery: recovery.state,
-		id:       maintenanceLoopSequence.Add(1),
-		shards:   shards,
-		nextPoll: make([]time.Time, len(shards)),
-		idle:     idle,
-		stop:     make(chan struct{}),
+		profile:   p.state,
+		schedule:  schedule.state,
+		recovery:  recovery.state,
+		id:        maintenanceLoopSequence.Add(1),
+		shards:    shards,
+		nextPoll:  make([]time.Time, len(shards)),
+		readRetry: readRetry,
+		idle:      idle,
+		stop:      make(chan struct{}),
 	}}, nil
 }
 

@@ -59,9 +59,9 @@ func (p *RuntimeProfile) PromoteVisible(ctx context.Context, shard uint32) (resu
 // - ctx：原单次总预算，来源责任覆盖计划、提交、解释与日志。
 // - shard：原私有调度分片，不替换Worker路由或提交材料。
 // - limit：本次只读计划与同槽提交共同使用的原子批量上限。
-// - observe：可选内部同步观察，只发布短控制状态，不执行I/O或输出日志。
+// - observe：可选内部同步观察，交付短控制状态及只读计划传输是否不可用，不执行 I/O 或输出日志。
 // 返回：完整回执或固定失败；未知提交保留责任，观察不释放来源额度或授予执行权。
-func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint32, limit int32, observe func(*VisiblePromotionResult, error)) (result *VisiblePromotionResult, err error) {
+func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint32, limit int32, observe func(*VisiblePromotionResult, error, bool)) (result *VisiblePromotionResult, err error) {
 	s := p.state
 	config := s.description.Config
 	if limit <= 0 || limit > MaxVisiblePromotionCandidates {
@@ -88,7 +88,7 @@ func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint3
 	defer func() {
 		<-s.layout.source.slots
 	}()
-	publishing, completed := false, false
+	publishing, completed, readUnavailable := false, false, false
 	defer func() {
 		if !completed {
 			_ = recover()
@@ -99,7 +99,7 @@ func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint3
 			result = nil
 		}
 		if observe != nil {
-			observe(result, err)
+			observe(result, err, readUnavailable)
 		}
 		s.observeVisiblePromotion(result, err)
 	}()
@@ -117,6 +117,7 @@ func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint3
 		indexes.Prefix,
 	).Result()
 	if readErr != nil {
+		readUnavailable = true
 		completed = true
 		return nil, ErrVisiblePromotionRead
 	}

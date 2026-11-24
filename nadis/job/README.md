@@ -1677,7 +1677,9 @@ AWAITING_RECEIPT的receipt索引分数须等于当前截止；持久接收之后
 
 ## 普通节点受管装配
 
-`profile.NewOrdinaryNode(bindings, workers)`冻结1至256项原普通声明和非nil同步Handler，全部声明须使用同一私有Keyspace、完整RuntimeConfig和执行器身份，任务名及Worker名唯一。Fanout声明拒绝，维护的ScanBatchSize最多256、NeedRecomputeMaxRetries最多64；workers为1至min(MaxDispatchLoopWorkers, ExecutorCapacity)，不扩大HandlerCapacity。构造纯内存，内部拥有独立Catalog、Registry、HeartbeatLoop、DispatchLoop与MaintenanceLoop，不暴露可被外部替换的子owner。
+`profile.NewOrdinaryNode(bindings, workers)`冻结1至256项原普通声明和非nil同步Handler，全部声明须使用同一私有Keyspace、完整RuntimeConfig和执行器身份，任务名及Worker名唯一。Fanout声明拒绝，维护的NeedRecomputeMaxRetries最多64；workers为1至min(MaxDispatchLoopWorkers, ExecutorCapacity)，不扩大HandlerCapacity。构造纯内存，内部拥有独立Catalog、Registry、HeartbeatLoop、DispatchLoop与MaintenanceLoop，不暴露可被外部替换的子owner。
+
+`OrdinaryNode` 和 `RuntimeNode` 的受管普通维护对明确的调度索引、可见计划传输、租约索引及 Run 读取故障按分片退避。60 秒窗口允许五次重读，从 100 毫秒起指数等待，单次最多 5 秒。完整轮次重置连续退避，窗口内失败继续计数，其余分片仍按各自时刻推进。预算用尽返回原失败，发布结果未知时立即关闭准入并保留原责任。
 
 宿主先准备Layout、RuntimeProfile、显式执行器身份、共享任务定义和所需能力探测，再构造节点。节点不创建、升级或删除共享定义，不生成新StartupID、不隐式执行ProbeCapabilities。不同进程须由宿主提供独立启动身份；同一个profile句柄最多一个活动OrdinaryNode，独立MaintenanceLoop也不能与该节点重叠运行，节点自己的维护循环属于同一装配。
 

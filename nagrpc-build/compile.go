@@ -43,6 +43,20 @@ type descriptorBuild struct {
 // - options：已经确定的工具与输入集合，调用期间不得并发修改。
 // 返回：包含全部依赖和真实摘要的 descriptor。任一环节失败都不会交付部分构建结果。
 func CompileDescriptor(ctx context.Context, options CompileOptions) (*Descriptor, error) {
+	build, err := runBuild(ctx, options, nil)
+	if err != nil {
+		return nil, err
+	}
+	return build.descriptor, nil
+}
+
+// runBuild 业务作用：让 descriptor 和可选 Go 源共享实际工具、输入、期限和基准审核。
+// 参数说明：
+// - ctx：原构建的父期限。
+// - options：工具与编译输入。
+// - generator：可选的固定 Go 插件组。
+// 返回：同一次编译的完整产品。任一失败时回收私有工作目录，不交付部分输出。
+func runBuild(ctx context.Context, options CompileOptions, generator *goToolchain) (*GoArtifact, error) {
 	if ctx == nil {
 		return nil, ErrInput
 	}
@@ -62,8 +76,13 @@ func CompileDescriptor(ctx context.Context, options CompileOptions) (*Descriptor
 			return nil, err
 		}
 	}
-	if err := build.verifyTool(budget); err != nil {
+	if err := verifyTool(budget, build.executable, "libprotoc "+build.version); err != nil {
 		return nil, err
+	}
+	if generator != nil {
+		if err := generator.verify(budget); err != nil {
+			return nil, err
+		}
 	}
 	scratch, err := os.MkdirTemp("", "nagrpc-descriptor-")
 	if err != nil {
@@ -74,6 +93,13 @@ func CompileDescriptor(ctx context.Context, options CompileOptions) (*Descriptor
 	args := []string{
 		"--include_imports",
 		"--descriptor_set_out=" + target,
+	}
+	output := filepath.Join(scratch, "go")
+	if generator != nil {
+		if err := os.Mkdir(output, 0o700); err != nil {
+			return nil, ErrGeneratedOutput
+		}
+		args = append(args, generator.arguments(output)...)
 	}
 	for _, include := range build.includes {
 		args = append(args, "--proto_path="+include)
@@ -100,10 +126,20 @@ func CompileDescriptor(ctx context.Context, options CompileOptions) (*Descriptor
 			return nil, err
 		}
 	}
+	var sources []GoSource
+	if generator != nil {
+		sources, err = collectGoSources(budget, output)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := budget.Err(); err != nil {
 		return nil, err
 	}
-	return descriptor, nil
+	return &GoArtifact{
+		descriptor: descriptor,
+		sources:    sources,
+	}, nil
 }
 
 // freezeBuild 业务作用：确定物理工具、允许的导入根及原输入的稳定顺序。
@@ -205,16 +241,18 @@ func inInclude(path string, includes []string) bool {
 	return false
 }
 
-// verifyTool 业务作用：在任何生成开始前确认原 HOST protoc 报告的精确工具版本。
+// verifyTool 业务作用：在任何生成开始前确认固定宿主工具报告的完整版本。
 // 参数说明：
 // - ctx：同一构建的剩余期限。
+// - path：宿主明确固定的实际可执行文件。
+// - expected：允许的完整版本输出。
 // 返回：精确身份匹配时成功，无法执行、超限或版本变化时拒绝编译。
-func (build descriptorBuild) verifyTool(ctx context.Context) error {
+func verifyTool(ctx context.Context, path, expected string) error {
 	var version toolVersion
-	command := exec.CommandContext(ctx, build.executable, "--version")
+	command := exec.CommandContext(ctx, path, "--version")
 	command.Stdout = &version
 	command.WaitDelay = 300 * time.Millisecond
-	if command.Run() != nil || version.overflow || strings.TrimSpace(version.data.String()) != "libprotoc "+build.version {
+	if command.Run() != nil || version.overflow || strings.TrimSpace(version.data.String()) != expected {
 		return errors.Join(ErrToolchain, ctx.Err())
 	}
 	return nil

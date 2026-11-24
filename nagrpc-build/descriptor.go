@@ -123,10 +123,11 @@ func decodeDescriptor(data []byte) (*descriptorpb.FileDescriptorSet, error) {
 		}
 		paths[path] = struct{}{}
 		for _, service := range file.GetService() {
+			name := service.GetName()
 			services++
 			methods += len(service.GetMethod())
 			if services > MaxServices || methods > MaxMethods || len(service.GetMethod()) > MaxServiceMethods ||
-				len(service.GetName()) > 128 || !protoreflect.Name(service.GetName()).IsValid() {
+				len(name) > 128 || len(pkg)+1+len(name) > 256 || !protoreflect.Name(name).IsValid() {
 				return nil, ErrDescriptor
 			}
 			for _, method := range service.GetMethod() {

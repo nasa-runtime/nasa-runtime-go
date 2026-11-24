@@ -6,6 +6,12 @@
 
 单次审核最多接收 256 个文件、64 个服务、256 个方法和 16 MiB 描述符。工具身份不符、包或导入缺失、重复身份和超限都会拒绝整个制品。
 
+## Go 客户端与服务端
+
+`GenerateGo` 接受显式 `GoOptions.Module` 与两个插件的绝对路径、完整版本输出。标准 `protoc-gen-go` 和 `protoc-gen-go-grpc` 在同一次编译中生成 message、client/server 和完整描述符。业务 proto 的 `go_package` 应落在指定 Go module 中。将同 module 的跨包业务 proto 一起加入 `Protos`，以生成可直接引用的包结构。
+
+生成从 `GoArtifact.Sources` 交付 module 相对路径，从 `GoArtifact.Descriptor` 交付同次协议与摘要。服务端将官方生成的 `*_ServiceDesc` 和对应实现组成 `nagrpc.Service`，交给 [nagrpc 登记](../nagrpc/README.md)或应用的 `RegisterGRPCService`。客户端使用标准 grpc-go 生成接口。
+
 ## 协议兼容
 
 用 `CompileOptions.Baseline` 把已批准描述符加入同一次编译验收。已经取得两份描述符时可以独立调用 `CheckDescriptorCompatibility`。审核保留原全限定消息、枚举、服务和方法，以及既有字段的编号、类型、重复性、oneof 和 presence。删除字段或枚举值需保留原名称或编号。RPC 请求、响应类型与流方向必须保持。

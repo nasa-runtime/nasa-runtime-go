@@ -79,6 +79,9 @@ func (s *heartbeatLoopState) runHeartbeatLoop(ctx context.Context) (err error) {
 			return err
 		}
 		recovery := s.currentFanoutRecovery()
+		if call == nil && recovery == nil && s.finishedHeartbeatDraining() {
+			return nil
+		}
 		if call == nil && recovery == nil && !time.Now().Before(next) {
 			call, err = s.startHeartbeatCall(ctx, remaining)
 			if err == errHeartbeatRecoveryActive {
@@ -166,6 +169,19 @@ func (s *heartbeatLoopState) runHeartbeatLoop(ctx context.Context) (err error) {
 			}
 		}
 	}
+}
+
+// finishedHeartbeatDraining 业务作用：正常停机时仅在本轮持久排干完成并归还真实调用后退出心跳。
+// 参数说明: 无。
+// 返回：受管节点请求结束且原排干确认仍完整时为 true，防止取消已经发出的排干命令。
+func (s *heartbeatLoopState) finishedHeartbeatDraining() bool {
+	r := s.registry
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.finishDraining && s.explicitDrain && s.intent == ExecutorDraining && !s.calling && s.recovery == nil &&
+		!r.active && !r.registrationUncertain && r.pendingHeartbeat == nil && r.confirmedState == "DRAINING"
 }
 
 // startHeartbeatCall 业务作用：在主控线程保留唯一实际周期后冻结报告，把可能阻塞的请求准备和RPC放入可真实join的独立调用。

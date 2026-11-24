@@ -79,6 +79,12 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 	maintenance := s.startRuntimeNodeChild(work, ready, maintenanceRun)
 	fanoutControl := s.startRuntimeNodeChild(work, ready, s.runFanoutControl)
 	completionControl := s.startRuntimeNodeChild(work, ready, s.runRuntimeCompletionControl)
+	recoveryCtx, cancelSubscriptionRecovery := context.WithCancel(work)
+	var recoverSubscription func(context.Context) error
+	if s.subscriptionPlan != nil {
+		recoverSubscription = s.runRuntimeSubscriptionRecovery
+	}
+	subscriptionRecovery := s.startRuntimeNodeChild(recoveryCtx, ready, recoverSubscription)
 	startup := s.startRuntimeNodeCall(ctx, func(callctx context.Context) error {
 		return s.runtimeStartup(callctx, registered, ready)
 	})
@@ -92,6 +98,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 		}
 		s.drainRuntimeNode(!completed || ctx.Err() != nil || err != nil)
 		startup.cancel()
+		cancelSubscriptionRecovery()
 		if !completed || ctx.Err() != nil || err != nil {
 			cancelWork()
 		}
@@ -105,18 +112,25 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 		<-maintenance.done
 		<-fanoutControl.done
 		<-completionControl.done
+		<-subscriptionRecovery.done
 		<-draining.done
 		draining.cancel()
 		cancelWork()
-		// 只有全部业务发布者真退出才结束心跳，候选恢复及Raw诊断仍由原心跳owner负责join。
-		s.heartbeat.stopHeartbeatLoop()
-		<-heartbeat.done
-		cancelHeartbeat()
 		startupErr := startup.err
 		if ctx.Err() == nil && err == nil && (startupErr == ErrRuntimeNodeStopped || startupErr == ErrExecutorWithdrawn || startupErr == ErrLayoutContext && startup.ctx.Err() == context.Canceled) {
 			startupErr = nil
 		}
-		err = errors.Join(err, startupErr, dispatch.err, signals.err, maintenance.err, fanoutControl.err, completionControl.err, heartbeat.err, draining.err)
+		err = errors.Join(err, startupErr, dispatch.err, signals.err, maintenance.err, fanoutControl.err, completionControl.err,
+			subscriptionRecovery.err, draining.err)
+		// 只有全部业务发布者退出才结束心跳。正常停机让已发排干真实返回，失权时先关闭心跳资格。
+		if err == nil && ctx.Err() == nil {
+			err = s.finishRuntimeNodeHeartbeat(ctx, heartbeat.done)
+		} else {
+			s.heartbeat.stopHeartbeatLoop()
+			<-heartbeat.done
+		}
+		cancelHeartbeat()
+		err = errors.Join(err, heartbeat.err)
 		s.mu.Lock()
 		s.starting, s.calling, s.cleaning = false, false, true
 		cleanupRequired := s.touched || s.subscriptionCleanupPending
@@ -137,6 +151,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 	parentDone, budgetDone, gate := ctx.Done(), startup.ctx.Done(), s.admission.done
 	startupDone, dispatchDone, signalDone, maintenanceDone := startup.done, dispatch.done, signals.done, maintenance.done
 	fanoutControlDone, completionControlDone := fanoutControl.done, completionControl.done
+	subscriptionRecoveryDone := subscriptionRecovery.done
 	hbDone := heartbeat.done
 	parentObserved, budgetObserved, windowObserved := false, false, false
 	for {
@@ -183,10 +198,13 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 		if s.admission.closed() {
 			s.drainRuntimeNode(false)
 			startup.cancel()
+			// 正常排干继续保护既有 Handler，但候选订阅属于新准入，立即通知受管恢复停止。
+			cancelSubscriptionRecovery()
 			if startupDone == nil && draining == nil {
 				draining = s.startRuntimeNodeCall(ctx, s.observeRuntimeDraining)
 			}
-			if startupDone == nil && dispatchDone == nil && signalDone == nil && maintenanceDone == nil && fanoutControlDone == nil && completionControlDone == nil {
+			if startupDone == nil && dispatchDone == nil && signalDone == nil && maintenanceDone == nil &&
+				fanoutControlDone == nil && completionControlDone == nil && subscriptionRecoveryDone == nil {
 				completed = true
 				return err
 			}
@@ -214,9 +232,36 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 			fanoutControlDone = nil
 		case <-completionControlDone:
 			completionControlDone = nil
+		case <-subscriptionRecoveryDone:
+			subscriptionRecoveryDone = nil
 		case <-hbDone:
 			hbDone = nil
 		case <-ticker.C:
 		}
+	}
+}
+
+// finishRuntimeNodeHeartbeat 业务作用：在旧业务全部真实退出后让唯一心跳 owner 确认排干并结束。
+// 参数说明：
+// - ctx：原节点生命期，主动取消仍要求立即撤权并等待实际退出。
+// - done：包括心跳调用与最终诊断的原完成通知。
+// 返回：心跳 owner 实际退出时成功，期间收到宿主取消则撤权、等待实际退出并交付取消原因。
+func (s *runtimeNodeState) finishRuntimeNodeHeartbeat(ctx context.Context, done <-chan struct{}) error {
+	h := s.heartbeat
+	h.mu.Lock()
+	// 主控在没有在途命令时收取结束通知，避免在真实 EVAL 发送期间把正常停机变成未知。
+	h.finishDraining = true
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
+	h.mu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		h.stopHeartbeatLoop()
+		<-done
+		return ctx.Err()
 	}
 }

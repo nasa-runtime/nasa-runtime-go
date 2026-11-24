@@ -20,7 +20,7 @@ func (n *RuntimeNode) Run(ctx context.Context) (err error) {
 	if s.admission.closed() {
 		return ErrRuntimeNodeStopped
 	}
-	if s.managedSubscription == nil && !s.runtimeSubscriptionReady() {
+	if s.subscriptionPlan == nil && !s.runtimeSubscriptionReady() {
 		// 不能先发布ACTIVE能力再等待借用订阅就绪，否则远端快照可能选中无法接收的进程。
 		return ErrRuntimeNodeSubscription
 	}
@@ -167,7 +167,7 @@ func (n *RuntimeNode) RecoverSubscription(ctx context.Context, replacement *Fano
 	p := s.profile
 	p.maintenanceMu.Lock()
 	s.mu.Lock()
-	if !s.heartbeat.recoverable || s.managedSubscription != nil {
+	if !s.heartbeat.recoverable || s.subscriptionPlan != nil {
 		s.mu.Unlock()
 		p.maintenanceMu.Unlock()
 		return result, ErrFanoutHeartbeatRecovery

@@ -3334,7 +3334,9 @@ Snapshot的Started和Active表示生命期责任，Calling表示尚未真实返�
 
 节点存在Fanout角色时，两角色的新读取都跟随同一恢复监督。原订阅失效会暂停新读取，合法旧业务继续沿原节点与租约窗口续期。借用订阅的节点由宿主准备更高代次完整 ACK 会话，再通过 `node.RecoverSubscription(ctx, replacement)` 交接。服务端 ACTIVE 与正式本地采用都成立后才继续。启动中恢复拒绝 Busy，永久停止、失权和持久未决封闭后续资格。
 
-`StopAdmission()`先不可逆关闭全节点新准入，并立即冻结永久DRAINING意图，再记录停止。正常停止保留旧业务与续租；父ctx取消、真实失权或子阶段失败先保护全节点，再请求旧业务协作取消。取消请求不证明业务、Source或defer已经结束。保持排干心跳直到全部消费、维护、业务及在途日志真正退出，再结束心跳、等待恢复与Raw调用退出，最后尝试原Registry注销。同profile的其它RuntimeNode、OrdinaryNode、独立维护和旧清理在上述责任真实结束前不能取得发布权。
+自有订阅失联后，节点等待原登记的 DRAINING 心跳确认与旧会话真实退出，再按原计划建立更高代次。60 秒滑动窗口允许五次尝试，从 100 毫秒起指数退避，单次最多 5 秒。成功采用只重置连续退避。恢复心跳遇到来源暂忙时保留同一候选。只有全部频道 ACK、连续 ACTIVE 回执和本地正式采用都成立，两角色才恢复新读取。恢复心跳结果未知时，节点保留原心跳责任并停止，后续清理等待实际恢复和会话退出。
+
+`StopAdmission()` 先不可逆关闭全节点新准入，并立即冻结永久 DRAINING 意图，再记录停止。正常停止保留旧业务与续租，直到全部消费、维护、业务及在途日志真正退出。排干心跳取得真实确认后才退出。父 ctx 取消、真实失权或子阶段失败时，先保护全节点，再请求旧业务协作取消。节点等待业务、恢复、心跳及原调用实际退出，最后尝试原 Registry 注销。同 profile 的其它 RuntimeNode、OrdinaryNode、独立维护和旧清理在上述责任真实结束前不能取得发布权。
 
 `Snapshot()`提供独立有界标量。Ready表示当前完整登记、节点窗口、已采用订阅及运行资格同时成立；Paused只表示恢复等候。Inflight精确取共同域已受理业务数，不再加外层consumer重复计算。ControlActive覆盖Run、有效Stop、恢复和显式清理及其真实日志；Calling、Starting、Cleaning、Registered、CleanupPending、HeartbeatPending、Unregistered及Unsettled分别观察控制和持久责任，不授予执行权。
 

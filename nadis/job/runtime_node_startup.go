@@ -102,8 +102,11 @@ func (s *runtimeNodeState) startRuntimeNodeCall(parent context.Context, operatio
 func (s *runtimeNodeState) runtimeStartup(ctx context.Context, registered, ready chan struct{}) error {
 	s.recoverRuntimeNode(1)
 	jobLogger.Info("RedisJob runtime node started", "source_id", s.profile.layout.source.id, "layout_id", s.profile.layout.id, "node_id", s.id, "operation", "runtime_node", "capabilities", len(s.registry.declarations))
-	if s.managedSubscription != nil {
-		if err := s.openRuntimeNodeSubscription(ctx); err != nil {
+	if s.subscriptionPlan != nil {
+		if err := s.openRuntimeNodeSubscription(ctx, s.managedSubscription); err != nil {
+			return err
+		}
+		if err := s.runtimeStartupAdmission(ctx); err != nil {
 			return err
 		}
 	}
@@ -167,7 +170,11 @@ func (s *runtimeNodeState) runtimeStartupAdmission(ctx context.Context) error {
 	if err := layoutCallContext(ctx); err != nil {
 		return err
 	}
-	if !s.runtimeSubscriptionReady() {
+	s.mu.Lock()
+	recoveryStarted := s.ready && s.subscriptionPlan != nil
+	s.mu.Unlock()
+	// 启动屏障开放后，自有订阅的新断线由持续监督接管，旧启动检查不能把临时暂停变成永久退出。
+	if !recoveryStarted && !s.runtimeSubscriptionReady() {
 		return ErrRuntimeNodeSubscription
 	}
 	s.registry.mu.Lock()

@@ -65,6 +65,7 @@ type heartbeatLoopState struct {
 	lossReported         bool
 	recoverable          bool
 	explicitDrain        bool
+	finishDraining       bool
 	recovery             *fanoutHeartbeatRecovery
 	recoveryAttempts     uint64
 	recoveryAcknowledged uint64

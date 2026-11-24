@@ -56,6 +56,7 @@ type runtimeNodeState struct {
 	maintenance                *maintenanceLoopState
 	fanoutMonitor              *FanoutMonitor
 	fanoutRoots                *HandlerCatalog
+	subscriptionPlan           *fanoutSubscriptionPlanState
 	managedSubscription        *FanoutSubscription
 	admission                  *ordinaryAdmission
 	mu                         sync.Mutex
@@ -172,7 +173,7 @@ func (p *RuntimeProfile) NewRuntimeNode(bindings []HandlerBinding, subscription 
 	return &RuntimeNode{state: s}, nil
 }
 
-// NewRuntimeNodeWithSubscriptionPlan 业务作用：让运行节点拥有 Fanout 订阅的建立与退出，由完整确认保护登记资格。
+// NewRuntimeNodeWithSubscriptionPlan 业务作用：让运行节点拥有 Fanout 订阅的建立、断线换代和退出，由完整确认保护登记资格。
 // 参数说明：
 // - bindings：同私有 RuntimeProfile 和节点身份的 Handler 声明集合，至少包含一个 Fanout 声明。
 // - plan：冻结全部固定桶频道的同来源、同节点订阅计划。
@@ -189,6 +190,8 @@ func (p *RuntimeProfile) NewRuntimeNodeWithSubscriptionPlan(bindings []HandlerBi
 		return nil, err
 	}
 	node.state.managedSubscription = subscription
+	node.state.subscriptionPlan = plan.state
+	node.state.signals.startPaused = true
 	return node, nil
 }
 

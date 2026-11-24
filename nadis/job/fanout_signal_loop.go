@@ -52,6 +52,7 @@ type fanoutSignalLoopState struct {
 	id            uint64
 	workers       int
 	retryReady    bool
+	startPaused   bool
 	started       bool
 	active        bool
 	stopped       bool
@@ -154,7 +155,7 @@ func (l *FanoutSignalLoop) Run(ctx context.Context) (err error) {
 
 // reserveSignalLoop 业务作用：在真实心跳资格及空闲消费域成立时取得唯一占用，竞争者不得关闭已经健康运行的owner。
 // 参数说明: 无。
-// 返回：成功保留单生命期责任；未确认、停止或其它owner拒绝，不读取信号或操作Redis。
+// 返回：成功保留单生命期责任；未确认、停止或其它owner拒绝。自有订阅节点可在临时暂停中保留循环，不读取信号或操作Redis。
 func (s *fanoutSignalLoopState) reserveSignalLoop() error {
 	s.mu.Lock()
 	closed, active := s.stopped || s.started && !s.active, s.active
@@ -172,15 +173,18 @@ func (s *fanoutSignalLoopState) reserveSignalLoop() error {
 		return ErrFanoutSignalLoopBusy
 	}
 	phase, _, sub, err := s.signalLoopPhase()
-	if err != nil || phase == fanoutSignalDraining || sub == nil || !sub.ready() {
+	if err != nil || phase == fanoutSignalDraining || sub == nil {
 		return ErrFanoutSignalLoopAuthority
 	}
-	s.heartbeat.mu.Lock()
-	ready := !s.heartbeat.lost && s.heartbeat.recovery == nil && s.heartbeat.intent == ExecutorActive
-	s.heartbeat.mu.Unlock()
-	if !ready {
-		return ErrFanoutSignalLoopAuthority
+	if !s.startPaused {
+		s.heartbeat.mu.Lock()
+		ready := !s.heartbeat.lost && s.heartbeat.recovery == nil && s.heartbeat.intent == ExecutorActive
+		s.heartbeat.mu.Unlock()
+		if !ready || !sub.ready() {
+			return ErrFanoutSignalLoopAuthority
+		}
 	}
+	// 自有会话可能在启动屏障打开后立即断线。占用循环使它随心跳等候，仍由每次读取复验代次。
 	c := s.consumer
 	c.mu.Lock()
 	defer c.mu.Unlock()

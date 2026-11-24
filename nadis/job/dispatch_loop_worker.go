@@ -77,7 +77,8 @@ func (s *dispatchLoopState) dispatchLoopWorker(ctx context.Context, done chan<- 
 		status, _ = (&DispatchConsumer{state: s.consumer}).Status()
 		if !status.Accepting {
 			// 外层轮询判断与实际准入之间可以正常关门；只有确定未读消息的准入拒绝可视为排干，已接管消息或未知仍须保留错误。
-			if err != nil && ctx.Err() == nil && !(preRead && (err == ErrHandlerAdmission || err == errDispatchSupervisionPaused)) {
+			if err == ErrDispatchUnknown || err != nil && ctx.Err() == nil &&
+				!(preRead && (err == ErrHandlerAdmission || err == errDispatchSupervisionPaused || err == errDispatchReadBackoff || err == ErrDispatchRead)) {
 				s.recordDispatchLoopError(err)
 			}
 			s.stopDispatchLoop(false)
@@ -90,6 +91,10 @@ func (s *dispatchLoopState) dispatchLoopWorker(ctx context.Context, done chan<- 
 		if ctx.Err() != nil {
 			normal = true
 			return
+		}
+		if preRead && err == errDispatchReadBackoff {
+			// 此 Stream 的只读调用已退出，其余冻结 Stream 仍可继续轮询。
+			continue
 		}
 		if preRead && err == errDispatchSupervisionPaused {
 			// 这次授权明确尚未读取；后来ACTIVE不能把已知暂停变成失权，也不能据此重放任何已接管消息。
@@ -134,7 +139,7 @@ func (s *dispatchLoopState) dispatchLoopWorker(ctx context.Context, done chan<- 
 // 参数说明：
 // - ctx：原实际任务上下文。
 // - index：已保留轮询节奏的冻结binding位置，不接受外部任务名替换。
-// 返回：原消费者的完整结果或固定异常；未知不增加局部接收计数，不重发任何消息命令。
+// 返回：原消费者的完整结果、读前退避或固定异常；未知不增加局部接收计数，不重发任何消息命令。
 func (s *dispatchLoopState) consumeDispatchLoop(ctx context.Context, index int) (result *DispatchResult, err error) {
 	s.mu.Lock()
 	s.calling++
@@ -167,7 +172,7 @@ func (s *dispatchLoopState) consumeDispatchLoop(ctx context.Context, index int) 
 		s.mu.Unlock()
 	}()
 	name := s.consumer.catalog.ordered[index].declaration.definition.description.Name
-	result, err = (&DispatchConsumer{state: s.consumer}).consumeOnce(ctx, name, s.heartbeat)
+	result, err = (&DispatchConsumer{state: s.consumer}).consumeOnce(ctx, name, s)
 	returned = true
 	return result, err
 }

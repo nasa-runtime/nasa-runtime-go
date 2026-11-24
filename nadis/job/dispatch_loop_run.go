@@ -129,7 +129,7 @@ func (s *dispatchLoopState) runDispatchLoop(ctx context.Context) (err error) {
 	return err
 }
 
-// dispatchBinding 业务作用：按原序游标选择已到本地轮询时刻的冻结binding，限制空闲Stream被多个worker同时热轮询。
+// dispatchBinding 业务作用：按原序游标选择已到轮询和重读时刻的冻结 binding，使退避的 Stream 不阻塞其它 Worker。
 // 参数说明：
 // - now：当前本地单调时刻，仅控制轮询节奏，不提供任何持久调度权限。
 // 返回：已保留冷却窗口的原binding及可用标志，或最近等待；不创建新路由、不持控制锁执行I/O。
@@ -140,12 +140,16 @@ func (s *dispatchLoopState) dispatchBinding(now time.Time) (int, time.Duration, 
 	wait := period
 	for offset := 0; offset < len(s.nextPoll); offset++ {
 		index := (s.next + offset) % len(s.nextPoll)
-		if !now.Before(s.nextPoll[index]) {
+		next := s.nextPoll[index]
+		if len(s.readRetry) != 0 && s.readRetry[index].until.After(next) {
+			next = s.readRetry[index].until
+		}
+		if !now.Before(next) {
 			s.next = (index + 1) % len(s.nextPoll)
 			s.nextPoll[index] = now.Add(period)
 			return index, 0, true
 		}
-		wait = min(wait, s.nextPoll[index].Sub(now))
+		wait = min(wait, next.Sub(now))
 	}
 	return 0, max(wait, time.Nanosecond), false
 }

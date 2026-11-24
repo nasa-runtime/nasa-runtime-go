@@ -184,6 +184,30 @@ func (s *heartbeatLoopState) finishedHeartbeatDraining() bool {
 		!r.active && !r.registrationUncertain && r.pendingHeartbeat == nil && r.confirmedState == "DRAINING"
 }
 
+// finishAfterDraining 业务作用：在节点旧业务真实退出后让唯一心跳 owner 确认排干并结束。
+// 参数说明：
+// - ctx：原节点生命期，主动取消仍要求立即撤权并等待实际退出。
+// - done：包括心跳调用与最终诊断的原完成通知。
+// 返回：心跳 owner 实际退出时成功，期间收到宿主取消则撤权、等待实际退出并交付取消原因。
+func (s *heartbeatLoopState) finishAfterDraining(ctx context.Context, done <-chan struct{}) error {
+	s.mu.Lock()
+	// 主控在没有在途命令时收取结束通知，避免在 EVAL 实际发送期间把正常停机变成未知。
+	s.finishDraining = true
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+	s.mu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		s.stopHeartbeatLoop()
+		<-done
+		return ctx.Err()
+	}
+}
+
 // startHeartbeatCall 业务作用：在主控线程保留唯一实际周期后冻结报告，把可能阻塞的请求准备和RPC放入可真实join的独立调用。
 // 参数说明：
 // - parent：仅继承原调用值，生命期取消由主控先撤权再通知实际周期。

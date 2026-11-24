@@ -14,6 +14,7 @@ var (
 	ErrDispatchConsumer = errors.New("nadis/job: dispatch consumer rejected")
 	ErrDispatchRecord   = errors.New("nadis/job: dispatch message refused")
 	ErrDispatchStorage  = errors.New("nadis/job: dispatch stream storage refused")
+	ErrDispatchRead     = errors.New("nadis/job: dispatch layout read unavailable")
 	ErrDispatchUnknown  = errors.New("nadis/job: dispatch delivery outcome unknown")
 	ErrDispatchBusy     = errors.New("nadis/job: dispatch worker read still active")
 )
@@ -75,7 +76,7 @@ type dispatchConsumerState struct {
 
 type dispatchPoll struct {
 	consumer       *dispatchConsumerState
-	heartbeat      *heartbeatLoopState
+	loop           *dispatchLoopState
 	worker         int
 	nodeDeadline   time.Time
 	cursor         string
@@ -158,19 +159,19 @@ func (c *DispatchConsumer) ConsumeOnce(ctx context.Context, jobName string) (res
 	return c.consumeOnce(ctx, jobName, nil)
 }
 
-// consumeOnce 业务作用：为单条原消息保留完整消费责任，并把可选监督只绑定到本次读取授权。
+// consumeOnce 业务作用：为单条原消息保留完整消费责任，并将循环的可选读前保护绑定到本次实际读取。
 // 参数说明：
 // - ctx：原业务协作上下文，不安装可泄露给Handler的监督标记。
 // - jobName：冻结计划内的精确任务名。
-// - heartbeat：仅显式受管循环传入的同Registry恢复监督；为空保持独立消费合同。
+// - loop：驱动本次消费的原循环，包含可选心跳与只读退避；为空时使用独立消费合同。
 // 返回：原读取、业务或延后事实；暂停在授权读取前拒绝，不虚构PEL或任务未知。
-func (c *DispatchConsumer) consumeOnce(ctx context.Context, jobName string, heartbeat *heartbeatLoopState) (result *DispatchResult, err error) {
+func (c *DispatchConsumer) consumeOnce(ctx context.Context, jobName string, loop *dispatchLoopState) (result *DispatchResult, err error) {
 	if c == nil || c.state == nil {
 		return nil, ErrDispatchConsumer
 	}
 	c.state.executor.runtime.beginRuntimeControl()
 	defer c.state.executor.runtime.endRuntimeControl()
-	poll, err := c.state.reserve(ctx, jobName, heartbeat)
+	poll, err := c.state.reserve(ctx, jobName, loop)
 	if err != nil {
 		c.state.observeDispatch(err)
 		return nil, err
@@ -187,9 +188,9 @@ func (c *DispatchConsumer) consumeOnce(ctx context.Context, jobName string, hear
 // 参数说明：
 // - ctx：尚未取消的宿主上下文。
 // - jobName：原冻结绑定的精确任务名。
-// - heartbeat：本次读取的可选同Registry监督，暂停不能取得新消息责任。
+// - loop：本次轮询的可选控制，监督暂停和退避不得获取新消息责任。
 // 返回：唯一有界消费责任；未登记、非ACTIVE、失权、停止或满额在I/O前拒绝。已关闭的本地准入优先于并发排干心跳带来的权威拒绝。
-func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, heartbeat *heartbeatLoopState) (*dispatchPoll, error) {
+func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, loop *dispatchLoopState) (*dispatchPoll, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return nil, ErrLayoutContext
 	}
@@ -200,12 +201,12 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, hea
 	if !exists {
 		return nil, ErrHandlerNotFound
 	}
-	if heartbeat != nil {
+	if loop != nil && loop.heartbeat != nil {
 		if s.dispatchReadClosed() {
 			return nil, ErrHandlerAdmission
 		}
 		// 监督暂停不能通过原节点尚未完成的DRAINING发布窗口取得新的读取许可。
-		if err := supervisedDispatchReadAuthority(s.catalog.registry, heartbeat); err != nil {
+		if err := supervisedDispatchReadAuthority(s.catalog.registry, loop.heartbeat); err != nil {
 			if s.dispatchReadClosed() {
 				return nil, ErrHandlerAdmission
 			}
@@ -251,7 +252,7 @@ func (s *dispatchConsumerState) reserve(ctx context.Context, jobName string, hea
 	s.readers[index] = true
 	return &dispatchPoll{
 		consumer:     s,
-		heartbeat:    heartbeat,
+		loop:         loop,
 		worker:       index,
 		nodeDeadline: now.Add(remaining),
 		cursor:       s.cursors[index],

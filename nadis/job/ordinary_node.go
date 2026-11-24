@@ -81,6 +81,7 @@ func (p *RuntimeProfile) NewOrdinaryNode(bindings []HandlerBinding, workers int)
 	if err != nil {
 		return nil, errors.Join(ErrOrdinaryNode, err)
 	}
+	dispatch.state.readRetry = make([]dispatchReadRetry, len(dispatch.state.nextPoll))
 	registry := &ExecutorRegistry{state: catalog.state.registry}
 	heartbeat, err := registry.NewHeartbeatLoop()
 	if err != nil {

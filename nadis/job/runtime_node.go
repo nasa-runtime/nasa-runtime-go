@@ -157,6 +157,7 @@ func (p *RuntimeProfile) NewRuntimeNode(bindings []HandlerBinding, subscription 
 		if err != nil {
 			return nil, errors.Join(ErrRuntimeNode, err)
 		}
+		dispatch.state.readRetry = make([]dispatchReadRetry, len(dispatch.state.nextPoll))
 		declarations := make([]*ExecutorDeclaration, 0, len(catalog.state.ordinary.ordered))
 		for _, binding := range catalog.state.ordinary.ordered {
 			declarations = append(declarations, &ExecutorDeclaration{state: binding.declaration})

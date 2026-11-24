@@ -30,7 +30,7 @@ type dispatchReadReply struct {
 // readDispatch 业务作用：在来源、运行参数及可选恢复监督授权后读取原Worker消息，Source额度覆盖真实命令、解释及诊断。
 // 参数说明：
 // - parent：原业务上下文，读取还受原节点及30秒预算约束。
-// 返回：精确有界读取事实；未知可能已接管或拉取PEL，先关闭准入并保留待核对责任，不自动重发。
+// 返回：精确有界读取事实。受管循环可在修改 PEL 前退避，只读拒绝不授予派发资格。已发送未知先关闭准入并保留待核对责任。
 func (p *dispatchPoll) readDispatch(parent context.Context) (reply *dispatchReadReply, err error) {
 	defer p.releaseReader()
 	s := p.consumer
@@ -38,9 +38,17 @@ func (p *dispatchPoll) readDispatch(parent context.Context) (reply *dispatchRead
 	deadline := minDispatchDeadline(p.nodeDeadline, time.Now().Add(30*time.Second))
 	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
-	if err = profile.Confirm(ctx); err != nil {
-		s.observeDispatch(err)
-		return nil, err
+	managed := p.loop != nil && len(p.loop.readRetry) != 0
+	if managed {
+		// 并发轮询可能在上次读取交还前选中同一 Stream，持有固定 reader 后必须再查退避时刻。
+		if p.loop.dispatchReadBackingOff(p.worker, time.Now()) {
+			return nil, errDispatchReadBackoff
+		}
+	} else {
+		if err = profile.Confirm(ctx); err != nil {
+			s.observeDispatch(err)
+			return nil, err
+		}
 	}
 	if err = layoutCallContext(ctx); err != nil {
 		return nil, err
@@ -70,23 +78,29 @@ func (p *dispatchPoll) readDispatch(parent context.Context) (reply *dispatchRead
 			}
 			s.observeDispatch(err)
 		}
+		if managed && completed {
+			err = p.loop.finishManagedDispatchRead(p.worker, err)
+		}
 	}()
+	if managed {
+		// 节点已经建立布局。消费前只核对现存合同，读故障或静态拒绝均不能推进消费组或 PEL。
+		if err = profile.state.readFanoutDeliveryMarkers(ctx); err != nil {
+			completed = true
+			if err == ErrFanoutDeliveryVerification {
+				err = ErrDispatchRead
+			}
+			return nil, err
+		}
+	}
 	if err = layoutCallContext(ctx); err != nil {
 		completed = true
 		return nil, err
 	}
-	if p.heartbeat != nil {
-		if s.dispatchReadClosed() {
+	if p.loop != nil && (managed || p.loop.heartbeat != nil) {
+		// 布局复验可能与停机、待确认心跳或订阅失效并发，只有仍活跃的同一节点可发送消费命令。
+		if err := p.recheckDispatchLoopRead(); err != nil {
 			completed = true
-			return nil, ErrHandlerAdmission
-		}
-		// 来源确认可能经过网络或外部hook；最终读取授权必须重新核对原监督，暂停不产生PEL未知。
-		if authorityErr := supervisedDispatchReadAuthority(s.catalog.registry, p.heartbeat); authorityErr != nil {
-			completed = true
-			if s.dispatchReadClosed() {
-				return nil, ErrHandlerAdmission
-			}
-			return nil, authorityErr
+			return nil, err
 		}
 	}
 	binding := s.bindings[p.worker]
@@ -135,6 +149,27 @@ func (p *dispatchPoll) readDispatch(parent context.Context) (reply *dispatchRead
 	}
 	completed = true
 	return reply, err
+}
+
+// recheckDispatchLoopRead 业务作用：在发送可能接管消息的命令前复验本地停止、原节点权威及当前心跳阶段。
+// 参数说明: 无。
+// 返回：当前仍可读取则成功。已关闭、暂停或失权交付原固定类别，不创建 PEL 责任。
+func (p *dispatchPoll) recheckDispatchLoopRead() error {
+	s := p.consumer
+	if s.dispatchReadClosed() {
+		return ErrHandlerAdmission
+	}
+	phase, _, err := p.loop.dispatchNodeState()
+	if s.dispatchReadClosed() {
+		return ErrHandlerAdmission
+	}
+	if err != nil || phase == dispatchNodeDraining {
+		return ErrHandlerAuthority
+	}
+	if phase == dispatchNodeWaiting {
+		return errDispatchSupervisionPaused
+	}
+	return nil
 }
 
 // minDispatchDeadline 业务作用：只采用更早的原节点或单次命令截止，避免从接收时刻重置权威窗口。

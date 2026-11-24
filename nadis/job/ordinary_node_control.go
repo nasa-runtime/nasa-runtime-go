@@ -169,9 +169,9 @@ func (s *ordinaryNodeState) reportOrdinaryInflight() {
 	h.mu.Lock()
 	if !h.stopped {
 		changed := s.admission.closed() && h.intent != ExecutorDraining
-		if changed {
+		if s.admission.closed() {
 			// 先冻结排干意图再唤醒心跳，不能依赖可能阻塞的状态日志关闭业务准入。
-			h.intent = ExecutorDraining
+			h.intent, h.explicitDrain = ExecutorDraining, true
 		}
 		h.inflight = inflight
 		if changed {
@@ -236,14 +236,20 @@ func (s *ordinaryNodeState) runOrdinaryNode(ctx context.Context) (err error) {
 		<-draining.done
 		draining.cancel()
 		cancelWork()
-		s.heartbeat.stopHeartbeatLoop()
-		<-heartbeat.done
-		cancelHeartbeat()
 		startupErr := startup.err
 		if ctx.Err() == nil && err == nil && (startupErr == ErrOrdinaryNodeStopped || startupErr == ErrExecutorWithdrawn || startupErr == ErrLayoutContext && startup.ctx.Err() == context.Canceled) {
 			startupErr = nil
 		}
-		err = errors.Join(err, startupErr, dispatch.err, maintenance.err, heartbeat.err, draining.err)
+		err = errors.Join(err, startupErr, dispatch.err, maintenance.err, draining.err)
+		// 正常停止等待实际排干回执，避免最后一个已发心跳因主控退出变成未决。
+		if err == nil && ctx.Err() == nil {
+			err = s.heartbeat.finishAfterDraining(ctx, heartbeat.done)
+		} else {
+			s.heartbeat.stopHeartbeatLoop()
+			<-heartbeat.done
+		}
+		cancelHeartbeat()
+		err = errors.Join(err, heartbeat.err)
 		s.mu.Lock()
 		s.starting, s.calling, s.cleaning = false, false, true
 		touched := s.touched

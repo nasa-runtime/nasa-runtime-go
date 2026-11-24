@@ -55,6 +55,7 @@ type dispatchLoopState struct {
 	calling   int
 	next      int
 	nextPoll  []time.Time
+	readRetry []dispatchReadRetry
 	polls     uint64
 	received  uint64
 	invoked   uint64

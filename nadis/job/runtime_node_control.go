@@ -124,7 +124,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 			subscriptionRecovery.err, draining.err)
 		// 只有全部业务发布者退出才结束心跳。正常停机让已发排干真实返回，失权时先关闭心跳资格。
 		if err == nil && ctx.Err() == nil {
-			err = s.finishRuntimeNodeHeartbeat(ctx, heartbeat.done)
+			err = s.heartbeat.finishAfterDraining(ctx, heartbeat.done)
 		} else {
 			s.heartbeat.stopHeartbeatLoop()
 			<-heartbeat.done
@@ -238,30 +238,5 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 			hbDone = nil
 		case <-ticker.C:
 		}
-	}
-}
-
-// finishRuntimeNodeHeartbeat 业务作用：在旧业务全部真实退出后让唯一心跳 owner 确认排干并结束。
-// 参数说明：
-// - ctx：原节点生命期，主动取消仍要求立即撤权并等待实际退出。
-// - done：包括心跳调用与最终诊断的原完成通知。
-// 返回：心跳 owner 实际退出时成功，期间收到宿主取消则撤权、等待实际退出并交付取消原因。
-func (s *runtimeNodeState) finishRuntimeNodeHeartbeat(ctx context.Context, done <-chan struct{}) error {
-	h := s.heartbeat
-	h.mu.Lock()
-	// 主控在没有在途命令时收取结束通知，避免在真实 EVAL 发送期间把正常停机变成未知。
-	h.finishDraining = true
-	select {
-	case h.wake <- struct{}{}:
-	default:
-	}
-	h.mu.Unlock()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		h.stopHeartbeatLoop()
-		<-done
-		return ctx.Err()
 	}
 }

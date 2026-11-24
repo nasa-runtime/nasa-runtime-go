@@ -36,6 +36,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `StartFixedConsumer(ctx, config, starts)` 在同一来源和唯一消费组内固定读取这些分区。固定协议仅向完整计划的唯一成员交付分区。实际拉取前重新检查主题身份和起点的保留范围。与普通消费组一样，确认的连续前缀通过 `Commit` 取得真实 Kafka 回执。固定组失去分配时退场，需要继续时可用 `FixedStartCommitted` 从组的实际提交重新启动。
 
+`TransactionIdentity.TransactionalID()` 从稳定的应用、部署槽和工作单元派生 Kafka 事务 ID。字段按原始 UTF-8 字节编码，长度各自最多 256 字节。同一工作单元崩溃重开时使用相同身份，同时活动的部署槽使用不同身份。`DefaultTransactionLimits()` 提供有界的输入、暂存输出、回调和原生操作预算。调用方可用 `Validate()` 校验自定义预算。
+
 `ReadCommittedPage(ctx, plan)` 按所提供的集群 ID、主题 ID 和分区数读取同一物理主题。首请求可省略 `StartOffset` 和 `EndOffset`，使用本轮保留起点和 LSO。续页须将上一页的 `NextOffset` 和 `EndOffset` 分别传为起点和固定结束位置。只有 `NextOffset == EndOffset` 才表示读完该范围。事务中止记录及控制标记不进入原文列表，已扫描到的空洞可推进继续位置。
 
 每页同时受 `MaxRecords`、`MaxBytes` 和 `Timeout` 限制。记录保留真实 offset、时间戳、key、value 和原有顺序的 Kafka 头部。原保留位置失效返回 `ErrDataGap`，主题代次变化返回 `ErrReadIdentity`。

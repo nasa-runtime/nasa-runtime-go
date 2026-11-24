@@ -43,6 +43,7 @@ type ServerConfig struct {
 	MaxConcurrentRPCs      int
 	DrainTimeout           time.Duration
 	Connections            ConnectionLimits
+	HTTP2                  HTTP2Limits
 	RPC                    RPCLimits
 	MethodPolicies         map[string]MethodPolicy
 	TLS                    TLSAcceptor
@@ -82,6 +83,7 @@ func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 		MaxConcurrentRPCs:      1024,
 		DrainTimeout:           20 * time.Second,
 		Connections:            defaultConnectionLimits(),
+		HTTP2:                  defaultHTTP2Limits(),
 		RPC:                    defaultRPCLimits(),
 	}
 }
@@ -93,6 +95,9 @@ func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 // 返回：纯内存计划。无业务且未显式选择 HealthOnly、描述冲突或实现类型不满足接口时拒绝。
 func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error) {
 	config.Connections = config.Connections.withDefaults()
+	if config.HTTP2 == (HTTP2Limits{}) {
+		config.HTTP2 = defaultHTTP2Limits()
+	}
 	if config.RPC == (RPCLimits{}) {
 		config.RPC = defaultRPCLimits()
 	}
@@ -109,6 +114,7 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > MaxMessageBytes ||
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||
 		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid(config.DrainTimeout) ||
+		!config.HTTP2.valid(min(config.Connections.MaxConcurrentRPCs, config.MaxConcurrentRPCs)) ||
 		!config.RPC.valid(config.MaxReceiveMessageBytes) {
 		return nil, ErrServerPlan
 	}
@@ -301,6 +307,7 @@ func newBoundServer(config ServerConfig, shapes map[string]bool) *serverState {
 		grpc.StreamInterceptor(s.streamRPC),
 	}
 	options = append(options, s.connectionOptions()...)
+	options = append(options, config.HTTP2.serverOptions()...)
 	if transport := serverCredentials(config); transport != nil {
 		options = append(options, grpc.Creds(transport))
 	}

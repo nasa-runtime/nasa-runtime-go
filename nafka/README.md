@@ -30,6 +30,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 目录拥有统一关闭权。业务句柄可选择该来源的 lane 并查看状态。`sources.Close(ctx)` 同时撤销所有来源已借出句柄的准入，等待各物理来源实际关闭。
 
+`ObservePartition(ctx, topic, partition)` 查询显式允许的 Kafka 主题和分区，返回 broker 的集群 ID、主题 ID、分区总数、保留起点及已提交末尾 LSO。查询不加入消费组或提交位点；前后两次元数据须确认同一主题和分区代次。每个来源同一时间保留一个观测，调用已有观测时返回 `ErrObservationBusy`。
+
 ## 原始记录与真实回执
 
 `Submit(ctx, record)` 在调用时复制已准入数据。Kafka 的 null 和显式空字节保持区别，重复的业务头按输入顺序发送。默认事件是 `DEFAULT`，由 `X-Nasa-Event` 传递。业务头不得使用框架保留字段。显式 `Partition` 固定目的分区。普通非 null key 按 Kafka murmur2 路由，无 key 时由客户端为批次选择分区。

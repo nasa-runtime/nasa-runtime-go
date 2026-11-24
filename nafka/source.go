@@ -42,6 +42,8 @@ type sourceState struct {
 	admission *atomic.Bool
 	closeOnce sync.Once
 	done      chan struct{}
+
+	observation sourceObservation
 }
 
 type sourcePlan struct {
@@ -235,6 +237,7 @@ func (s *sourceState) closeLanes() {
 	for _, producer := range s.lanes {
 		producer.state.startClose()
 	}
+	s.observation.close()
 	for _, producer := range s.lanes {
 		<-producer.state.done
 	}

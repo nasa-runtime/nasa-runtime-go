@@ -118,21 +118,35 @@ func (s *fanoutMonitorState) sweepRoot(ctx context.Context, layout *Layout, due 
 	if !fanoutRootTerminalResult(watched.State) || watched.ReconciledAt > 0 {
 		return nil
 	}
-	// 普通根定义缺席的执行器保留看门责任，由拥有原普通任务定义的节点回填。
-	if roots == nil {
-		result.MissingRootDefinition++
-		return nil
+	missingDefinition := roots == nil
+	if roots != nil {
+		if _, err := roots.Resolve(watched.RootJobName); err != nil {
+			if err != ErrHandlerNotFound {
+				return err
+			}
+			missingDefinition = true
+		}
 	}
-	if _, err := roots.Resolve(watched.RootJobName); err != nil {
-		if err == ErrHandlerNotFound {
+	if missingDefinition {
+		ordinary, err := layout.ReadRun(ctx, watched.RootScheduleShard, watched.RootRunID)
+		if err != nil {
+			return err
+		}
+		// 缺少本地定义时只可确认已经持久完成的原删除结果，保留仍在等待或已换代的普通责任。
+		if ordinary == nil || ordinary.description.JobName != watched.RootJobName || ordinary.description.FanoutID != entry.FanoutID ||
+			ordinary.description.RootAttempt != watched.RootAttempt ||
+			(ordinary.description.State != StateSucceeded && ordinary.description.State != StateFailed && ordinary.description.State != StateCancelled) {
 			result.MissingRootDefinition++
 			return nil
 		}
-		return err
 	}
 	terminal, err := p.ReadFanoutTerminal(ctx, entry.FanoutID)
 	if err == ErrFanoutTerminalCoordination {
-		result.AdvanceRequired++
+		if missingDefinition {
+			result.MissingRootDefinition++
+		} else {
+			result.AdvanceRequired++
+		}
 		return nil
 	}
 	if err != nil {
@@ -147,6 +161,18 @@ func (s *fanoutMonitorState) sweepRoot(ctx context.Context, layout *Layout, due 
 	}
 	if terminal.description.ReconciledAt > 0 {
 		return nil
+	}
+	if missingDefinition {
+		// 只读采用当前删除 fence 内的普通完成后再标记桶；没有本地定义的节点不重发普通完成。
+		_, err := p.reconcileFanoutRoot(ctx, terminal, nil)
+		if err == errDeletedFanoutResultAbsent {
+			result.MissingRootDefinition++
+			return nil
+		}
+		if err == nil {
+			result.Reconciled++
+		}
+		return err
 	}
 	// 普通槽持久完成后才发布桶对账及原回收期限，避免清理先于唯一结果回填。
 	finished, err := p.FinishFanoutRoot(ctx, terminal)

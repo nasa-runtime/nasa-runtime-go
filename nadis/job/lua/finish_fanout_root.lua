@@ -6,10 +6,12 @@ local maximum = 9007199254740991
 local root, queue, completion, definition = KEYS[1], KEYS[5], KEYS[6], KEYS[7]
 local nativeDeletedAbsence = #ARGV == 27 and ARGV[21] == 'NATIVE_ABSENT_DELETE'
 local nativeAbsence = nativeDeletedAbsence or #ARGV == 26 and ARGV[21] == 'NATIVE_ABSENT'
-local hasCreationProof = #ARGV == 23 or #ARGV == 24 and ARGV[24] == 'OBSERVE'
+local observationMode = (#ARGV == 21 and ARGV[21]) or (#ARGV == 24 and ARGV[24])
+local observeDeleted = observationMode == 'OBSERVE_DELETED'
+local hasCreationProof = #ARGV == 23 or #ARGV == 24 and (observationMode == 'OBSERVE' or observeDeleted)
 local nativeCreationCancel = hasCreationProof and ARGV[21] == 'NATIVE_CREATION_CANCEL'
 local nativeCreation = nativeAbsence or nativeCreationCancel or hasCreationProof and ARGV[21] == 'NATIVE_CREATION'
-local observeOnly = #ARGV == 21 and ARGV[21] == 'OBSERVE' or nativeCreation and #ARGV == 24
+local observeOnly = (observationMode == 'OBSERVE' or observeDeleted) and (#ARGV == 21 or nativeCreation)
 if #KEYS ~= 10 or (#ARGV ~= 20 and not observeOnly and not nativeCreation) then
     return {'LIMIT'}
 end
@@ -99,6 +101,15 @@ if field(root, 'attempt', 16) ~= ARGV[3] or field(definition, 'jobName', #ARGV[8
         or field(definition, 'schedulerQualifier', #ARGV[12]) ~= ARGV[12] then
     return {overLimit and 'LIMIT' or 'STALE'}
 end
+if observeDeleted then
+    -- 独立签名的普通链仍由其协调者负责；删除观察不能据此打开原生对账。
+    for _, name in ipairs({'fanoutIntentDigest', 'fanoutWaitingIntentDigest', 'fanoutCommitIntentDigest', 'fanoutRootCancelIntentDigest',
+        'fanoutCommittedAt', 'fanoutCompletionId'}) do
+        if redis.call('HEXISTS', root, name) == 1 then
+            return {'NO_DELETED_RESULT'}
+        end
+    end
+end
 if nativeCreation then
     if ((nativeCreationCancel or nativeDeletedAbsence) and bucketState ~= 'CANCELLED')
             or (nativeDeletedAbsence and (errorType ~= 'JOB_DELETED' or (ARGV[27] ~= 'FANOUT_CREATING' and ARGV[27] ~= 'WAITING_CHILDREN')))
@@ -133,6 +144,12 @@ if overLimit or not runRevision or runRevision <= 0 or not revision or revision 
     return {overLimit and 'LIMIT' or 'STORAGE_MISMATCH'}
 end
 local state = field(root, 'state', 32)
+if observeDeleted then
+    -- 无本地定义时只采用原删除 fence 内已经完成的原生普通根，其它当前责任仍由原协调者持有。
+    if (jobState ~= 'DELETED' and runRevision > deleted) or (state ~= 'SUCCEEDED' and state ~= 'FAILED' and state ~= 'CANCELLED') then
+        return {overLimit and 'LIMIT' or 'NO_DELETED_RESULT'}
+    end
+end
 local occupied = field(KEYS[3], ARGV[8], 32)
 local waiting = redis.call('ZSCORE', KEYS[2], ARGV[1])
 local pending = field(root, 'fanoutOrdinaryFinishIntent', 64)
@@ -162,6 +179,26 @@ if state == 'SUCCEEDED' or state == 'FAILED' or state == 'CANCELLED' then
         local nativeCutoff = nativeExpired and integer(field(root, 'createDeadlineAt', 16))
         if summary ~= ARGV[7] and summary ~= ARGV[2] and (not nativeCutoff or nativeCutoff <= 0 or finished < nativeCutoff) then
             return {'INTENT_MISMATCH'}
+        end
+        if observeDeleted then
+            -- 缺少本地回填回执时，旧 HASH 还须与同一时窗的唯一实际完成事件配对，才能开放桶回收。
+            local rows = redis.call('XRANGE', completion, finishedText,
+                string.format('%.0f', finished + math.min(drift, now - finished)), 'COUNT', 1025)
+            local previousEvent
+            for _, row in ipairs(rows) do
+                local cells = row[2]
+                if #cells == 6 and cells[1] == 'runId' and cells[2] == ARGV[1] and cells[3] == 'state'
+                        and cells[4] == state and cells[5] == 'resultCode' and cells[6] == result then
+                    if previousEvent then
+                        return {'STORAGE_MISMATCH'}
+                    end
+                    previousEvent = row[1]
+                end
+            end
+            if #rows > 1024 or not previousEvent then
+                return {'STORAGE_MISMATCH'}
+            end
+            return {'ADOPTED', state, result, finishedText, expireText, nowText, previousEvent, '', '0', '0'}
         end
         return {'ALREADY_COMPLETED', state, result, finishedText, expireText, nowText, '', '', '0', '0'}
     end

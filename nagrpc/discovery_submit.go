@@ -16,9 +16,10 @@ var (
 // 参数说明：
 // - ctx：本次查询、建连和业务共享的原预算。
 // - candidate：本次查询选择的完整实例，提交时按原事实复验。
+// - observed：共享来源模式下保留的同一原候选凭据。
 // - run：唯一可被登记的实际调用任务。
 // 返回：真实任务退出后交付结果。没有登记时原业务未执行，已登记后提供者异常返回不允许隐式重放。
-func (s *discoveryClientState) submitCall(ctx context.Context, candidate DiscoveryCandidate, run func() error) (err error) {
+func (s *discoveryClientState) submitCall(ctx context.Context, candidate DiscoveryCandidate, observed *discoveryObservationSelection, run func() error) (err error) {
 	var mu sync.Mutex
 	open, submitted, duplicate := true, false, false
 	var blocked error
@@ -50,7 +51,7 @@ func (s *discoveryClientState) submitCall(ctx context.Context, candidate Discove
 			err = ErrDiscoveryAdmission
 		}
 	}()
-	err = s.provider.SubmitIfCurrent(ctx, s.service, candidate, func() error {
+	submit := func() error {
 		mu.Lock()
 		defer mu.Unlock()
 		// 迟到与重复回调不能办理第二次交接，已登记的原任务由调用方等待。
@@ -75,7 +76,12 @@ func (s *discoveryClientState) submitCall(ctx context.Context, candidate Discove
 		submitted = true
 		go runDiscoveryCall(run, done)
 		return nil
-	})
+	}
+	if observed != nil {
+		err = observed.watch.SubmitIfCurrent(ctx, observed.candidate, observed.strict, submit)
+	} else {
+		err = s.provider.SubmitIfCurrent(ctx, s.service, candidate, submit)
+	}
 	normal = true
 	return err
 }

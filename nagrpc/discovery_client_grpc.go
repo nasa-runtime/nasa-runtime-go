@@ -58,7 +58,7 @@ func (c *DiscoveryClient) NewStream(ctx context.Context, desc *grpc.StreamDesc, 
 		}
 	}()
 	var native grpc.ClientStream
-	err = request.owner.submitCall(request.ctx, request.candidate, func() error {
+	err = request.owner.submitCall(request.ctx, request.candidate, request.observed, func() error {
 		var err error
 		native, err = request.conn.NewStream(request.ctx, &description, method, opts...)
 		return err

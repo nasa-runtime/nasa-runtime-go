@@ -24,6 +24,10 @@
 
 `NewDiscoveryClient(provider, service, options)` 固定逻辑服务和发现来源。 `Use(ctx, call)` 选取一个健康、启用且权重为正的实例，借用真实通道，再通过提供者的 `SubmitIfCurrent` 复验同一候选。默认最多 128 份实际调用，排队、查询、通道等待和业务共用 5 秒总期限。回调收到原预算与可传给生成客户端的连接，返回前须结束创建的流。提交后如果来源无法确认结局，返回 `ErrDiscoverySubmissionUnknown`，调用方应根据业务幂等合同处理。
 
+`NewObservedDiscoveryClient` 直接使用一个 [`nadisc.Connection`](../nadisc/README.md)。同一发现连接可以同时服务 HTTP 与 gRPC，gRPC 保留原候选的协议元数据并在每次本地 RPC 提交前复验。原观察随调用、流及实际读写持有，关闭 gRPC 客户端只关闭自己的连接池和调用入口。
+
+通过注册元数据拨号时，服务端需配置 `Authority` 并发布 `nasa.grpc.authority`。该值用于 HTTP/2 目标身份，明文拨号也需要。TLS 拨号同时检查客户端配置的信任范围。
+
 `DiscoveryClient` 实现 `grpc.ClientConnInterface`，可以直接传给标准生成客户端。一元调用在返回后归还连接。流在收到最终响应或终态时归还，调用取消或期限耗尽时仍等待已经进入的读写退出。
 
 ## 绑定与激活

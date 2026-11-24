@@ -65,6 +65,7 @@ type DiscoveryClient struct {
 
 type discoveryClientState struct {
 	provider DiscoveryProvider
+	observed *discoveryObservationSource
 	service  string
 	timeout  time.Duration
 	pool     *DiscoveryPool
@@ -84,6 +85,7 @@ type managedDiscoveryCall struct {
 	candidate DiscoveryCandidate
 	entry     *discoveryPoolEntry
 	conn      *grpc.ClientConn
+	observed  *discoveryObservationSelection
 }
 
 // NewDiscoveryClient 业务作用：冻结逻辑服务、发现权威和通过它受理的总调用边界。
@@ -93,13 +95,27 @@ type managedDiscoveryCall struct {
 // - options：原调用和池配置。零值采用 128 个在途调用和 5 秒总期限。
 // 返回：未进行网络查询的受管客户端。缺失提供者、无效逻辑名或超限配置拒绝。
 func NewDiscoveryClient(provider DiscoveryProvider, service string, options DiscoveryClientOptions) (*DiscoveryClient, error) {
+	if provider == nil {
+		return nil, ErrDiscoveryClientOptions
+	}
+	return newDiscoveryClient(provider, nil, service, options)
+}
+
+// newDiscoveryClient 业务作用：在明确选择的单一来源内装配共享调用容量、真实连接池和关闭责任。
+// 参数说明：
+// - provider：原注入发现权威，使用共享观察时为空。
+// - observed：固定共享观察源，使用原提供者时为空。
+// - service：此客户端的固定逻辑服务。
+// - options：调用总期限、容量和安全拨号配置。
+// 返回：没有开始网络查询的客户端。非法配置或池准备失败时拒绝。
+func newDiscoveryClient(provider DiscoveryProvider, observed *discoveryObservationSource, service string, options DiscoveryClientOptions) (*DiscoveryClient, error) {
 	if options.MaxInflight == 0 {
 		options.MaxInflight = 128
 	}
 	if options.RequestTimeout == 0 {
 		options.RequestTimeout = 5 * time.Second
 	}
-	if provider == nil || len(service) == 0 || len(service) > 512 || strings.TrimSpace(service) != service ||
+	if (provider == nil) == (observed == nil) || len(service) == 0 || len(service) > 512 || strings.TrimSpace(service) != service ||
 		strings.ContainsFunc(service, unicode.IsControl) || options.MaxInflight < 1 || options.MaxInflight > 65_536 ||
 		options.RequestTimeout <= 0 || options.RequestTimeout > time.Hour {
 		return nil, ErrDiscoveryClientOptions
@@ -110,6 +126,7 @@ func NewDiscoveryClient(provider DiscoveryProvider, service string, options Disc
 	}
 	state := &discoveryClientState{
 		provider: provider,
+		observed: observed,
 		service:  strings.Clone(service),
 		timeout:  options.RequestTimeout,
 		pool:     pool,
@@ -135,7 +152,7 @@ func (c *DiscoveryClient) Use(ctx context.Context, call func(context.Context, gr
 		return err
 	}
 	defer request.release()
-	return request.owner.submitCall(request.ctx, request.candidate, func() error {
+	return request.owner.submitCall(request.ctx, request.candidate, request.observed, func() error {
 		return call(request.ctx, request.conn)
 	})
 }
@@ -165,10 +182,11 @@ func (c *DiscoveryClient) beginCall(ctx context.Context) (*managedDiscoveryCall,
 			request.release()
 		}
 	}()
-	candidate, err := s.selectCandidate(budget)
+	candidate, observed, err := s.selectCandidate(budget)
 	if err != nil {
 		return nil, err
 	}
+	request.observed = observed
 	id, err := identifyDiscoveryInstance(candidate.Instance)
 	if err != nil {
 		return nil, err
@@ -182,13 +200,17 @@ func (c *DiscoveryClient) beginCall(ctx context.Context) (*managedDiscoveryCall,
 	return request, nil
 }
 
-// release 业务作用：在原调用完成时关闭其预算、续持的连接和在途名额。
+// release 业务作用：在原调用完成时归还观察需求、真实通道和在途名额。
 // 参数说明: 无。
 // 返回：归还后原关闭观察者可以据此确认本次调用责任已结束。
 func (r *managedDiscoveryCall) release() {
 	r.cancel()
 	if r.entry != nil {
 		r.owner.pool.state.release(r.entry)
+	}
+	if r.observed != nil {
+		// 流与真实读写继续使用原资格和连接时，不能让该调用的观察需求提前退役。
+		r.observed.watch.Close()
 	}
 	<-r.owner.slots
 	r.owner.calls.Done()
@@ -223,14 +245,28 @@ func (s *discoveryClientState) acquireCall(ctx context.Context) error {
 // selectCandidate 业务作用：在唯一来源的当前快照内选择健康、启用且权重可用的完整实例。
 // 参数说明：
 // - ctx：同一次调用的总预算。
-// 返回：只选择一项当前候选，提交时仍须复验。空集、重复、来源失败、容量超限或取消均保留失败。
-func (s *discoveryClientState) selectCandidate(ctx context.Context) (DiscoveryCandidate, error) {
-	candidates, err := s.provider.Discover(ctx, s.service)
+// 返回：只选择一项候选，使用共享来源时同时转移同一观察需求。空集、重复、来源失败、容量超限或取消均保留失败。
+func (s *discoveryClientState) selectCandidate(ctx context.Context) (result DiscoveryCandidate, selected *discoveryObservationSelection, err error) {
+	var candidates []DiscoveryCandidate
+	var observed *discoveryObservationSet
+	if s.observed != nil {
+		observed, err = s.observed.resolve(ctx, s.service)
+		if err == nil {
+			candidates = observed.candidates
+			defer func() {
+				if selected == nil {
+					observed.watch.Close()
+				}
+			}()
+		}
+	} else {
+		candidates, err = s.provider.Discover(ctx, s.service)
+	}
 	if cause := ctx.Err(); cause != nil {
-		return DiscoveryCandidate{}, cause
+		return DiscoveryCandidate{}, nil, cause
 	}
 	if err != nil || len(candidates) > maxDiscoveryCandidates {
-		return DiscoveryCandidate{}, ErrDiscoveryLookup
+		return DiscoveryCandidate{}, nil, ErrDiscoveryLookup
 	}
 	eligible := make([]DiscoveryCandidate, 0, len(candidates))
 	seen := make(map[discoveryInstanceID]struct{}, len(candidates))
@@ -240,21 +276,27 @@ func (s *discoveryClientState) selectCandidate(ctx context.Context) (DiscoveryCa
 		}
 		id, err := identifyDiscoveryInstance(candidate.Instance)
 		if err != nil {
-			return DiscoveryCandidate{}, ErrDiscoveryLookup
+			return DiscoveryCandidate{}, nil, ErrDiscoveryLookup
 		}
 		if _, duplicate := seen[id]; duplicate {
-			return DiscoveryCandidate{}, ErrDiscoveryLookup
+			return DiscoveryCandidate{}, nil, ErrDiscoveryLookup
 		}
 		seen[id] = struct{}{}
 		eligible = append(eligible, candidate)
 	}
 	// 当前权威空集不能使用曾经连通过的其他候选或把逻辑名交给 DNS。
 	if len(eligible) == 0 {
-		return DiscoveryCandidate{}, ErrNoDiscoveryCandidates
+		return DiscoveryCandidate{}, nil, ErrNoDiscoveryCandidates
 	}
 	choice := eligible[(s.cursor.Add(1)-1)%uint64(len(eligible))]
 	choice.Instance.Metadata = maps.Clone(choice.Instance.Metadata)
-	return choice, nil
+	if observed != nil {
+		selected, err = observed.selectCandidate(choice.Instance)
+		if err != nil {
+			return DiscoveryCandidate{}, nil, err
+		}
+	}
+	return choice, selected, nil
 }
 
 // Close 业务作用：不可逆地结束新调用和新的连接借用，等待已有查询、提交栈和连接真实退出。

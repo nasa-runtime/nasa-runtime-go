@@ -66,6 +66,15 @@ type offsetCommit struct {
 // - record：当前 Kafka group 的 Next 实际交付，必须原样保留位置及分配身份。
 // 返回：接受本地确认或拒绝过期、伪造记录；此方法不写 Kafka 位点。
 func (g *ConsumerGroup) Acknowledge(record ConsumerRecord) error {
+	return g.acknowledge(context.Background(), record)
+}
+
+// acknowledge 业务作用：确认原代次真实交付且业务已成功的记录，同时遵守当前处理期限。
+// 参数说明：
+// - ctx：处理结束后仍需满足的期限与取消条件。
+// - record：已经实际交付的业务记录。
+// 返回：接受或拒绝本地确认，不写入 Kafka。
+func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord) error {
 	if g == nil || g.state == nil {
 		return ErrClosed
 	}
@@ -75,10 +84,11 @@ func (g *ConsumerGroup) Acknowledge(record ConsumerRecord) error {
 	if s.closing || s.source.admission.Load() {
 		return ErrClosed
 	}
-	receipt := record.receipt
-	if receipt == nil || receipt.owner != s || receipt.assignment != s.assignment ||
-		receipt.assignment != record.Assignment || receipt.partition != record.ConsumerPartition ||
-		receipt.offset != record.Offset {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	receipt := s.currentReceipt(record)
+	if receipt == nil {
 		return ErrConsumerAssignment
 	}
 	if receipt.acknowledged {
@@ -101,6 +111,20 @@ func (g *ConsumerGroup) Acknowledge(record ConsumerRecord) error {
 	}
 	s.notify()
 	return nil
+}
+
+// currentReceipt 业务作用：在组状态锁下复验交付凭据与当前分区代次的归属。
+// 参数说明：
+// - record：业务当前处理的记录。
+// 返回：原始处理凭据；失权、错误位置或外部伪造返回 nil。
+func (s *consumerState) currentReceipt(record ConsumerRecord) *processingReceipt {
+	receipt := record.receipt
+	if receipt == nil || receipt.owner != s || receipt.assignment != s.assignment ||
+		receipt.assignment != record.Assignment || receipt.partition != record.ConsumerPartition ||
+		receipt.offset != record.Offset {
+		return nil
+	}
+	return receipt
 }
 
 // Commit 业务作用：冻结分区的安全前缀，并为这一代 Kafka 组提交实际 next-offset。

@@ -44,6 +44,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 业务完成一条记录后用 `group.Acknowledge(record)` 本地确认。乱序确认保留在原分区，位点至多推进到首条未确认的可见记录。`group.Commit(ctx, partition)` 发起该分区的实际 Kafka 提交，用返回的收据等待协调器确认。失权后的记录不能推进新分配。提交结果未知时，该消费者停止继续提交并保留真实结果分类。
 
+在 `ConsumerConfig.Routes` 配置 `NewRawConsumerRoute`、`NewJSONConsumerRoute` 或 `NewProtocolConsumerRoute` 生成的路由。`group.DispatchNext(ctx)` 按精确主题和事件选择处理器，再按该路由的固定类型解码。业务成功且分配仍有效时完成本地确认，随后可通过 `Commit` 提交。无路由、解码失败或处理失败的记录保持未确认。分配撤销会取消处理上下文，关闭等待已经开始的处理函数实际返回。
+
 ## 原始记录与真实回执
 
 `Submit(ctx, record)` 在调用时复制已准入数据。Kafka 的 null 和显式空字节保持区别，重复的业务头按输入顺序发送。默认事件是 `DEFAULT`，由 `X-Nasa-Event` 传递。业务头不得使用框架保留字段。显式 `Partition` 固定目的分区。普通非 null key 按 Kafka murmur2 路由，无 key 时由客户端为批次选择分区。

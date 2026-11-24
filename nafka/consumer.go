@@ -35,6 +35,7 @@ type ConsumerConfig struct {
 	MaxRecords int
 	MaxBytes   int
 	MaxPending int
+	Routes     []ConsumerRoute
 }
 
 // ConsumerGroup 拥有绑定到单个 Kafka 来源的订阅组。
@@ -64,6 +65,7 @@ type ConsumerSnapshot struct {
 	Records    int
 	Bytes      int
 	Pending    int
+	Handling   int
 	Joined     bool
 	Closing    bool
 	Closed     bool
@@ -83,20 +85,24 @@ type consumerState struct {
 	cancel         context.CancelFunc
 	done           chan struct{}
 	requestTimeout time.Duration
+	routes         map[consumerRouteKey]consumerRouteHandler
 
-	mu         sync.Mutex
-	partitions map[ConsumerPartition]struct{}
-	assignment uint64
-	queue      []queuedConsumerRecord
-	bytes      int
-	closing    bool
-	closed     bool
-	failure    error
-	changed    chan struct{}
-	member     groupGeneration
-	progress   map[ConsumerPartition]*partitionProgress
-	pending    int
-	committing *offsetCommit
+	mu                sync.Mutex
+	partitions        map[ConsumerPartition]struct{}
+	assignment        uint64
+	queue             []queuedConsumerRecord
+	bytes             int
+	closing           bool
+	closed            bool
+	failure           error
+	changed           chan struct{}
+	assignmentContext context.Context
+	cancelAssignment  context.CancelFunc
+	member            groupGeneration
+	progress          map[ConsumerPartition]*partitionProgress
+	pending           int
+	handling          int
+	committing        *offsetCommit
 }
 
 // StartConsumer 业务作用：为固定来源的确切 group.id 建立唯一、独立的 Kafka 物理消费客户端。
@@ -113,6 +119,11 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 	if err != nil {
 		return nil, err
 	}
+	routes, err := freezeConsumerRoutes(config.Topics, config.Routes)
+	if err != nil {
+		return nil, err
+	}
+	config.Routes = nil
 	source.consumerMu.Lock()
 	defer source.consumerMu.Unlock()
 	if source.admission.Load() {
@@ -133,6 +144,7 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 		done:           make(chan struct{}),
 		changed:        make(chan struct{}),
 		requestTimeout: lane.config.RequestTimeout,
+		routes:         routes,
 	}
 	start := kgo.NewOffset().AtEnd()
 	switch config.Start {
@@ -271,6 +283,10 @@ func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struc
 		return
 	}
 	// 先清理旧分配下的缓冲，再发布新代次，避免已经撤销的分区继续进入业务入口。
+	s.revokeDispatch()
+	if partitions != nil && len(s.routes) != 0 {
+		s.assignmentContext, s.cancelAssignment = context.WithCancel(s.ctx)
+	}
 	s.assignment++
 	s.partitions = partitions
 	s.queue = nil
@@ -302,6 +318,13 @@ func (s *consumerState) run() {
 	}
 	s.client.CloseAllowingRebalance()
 	s.mu.Lock()
+	for s.handling != 0 {
+		// 用户处理函数可能晚于取消退出；离组以后仍保留原 owner，不能让新组重叠处理。
+		changed := s.changed
+		s.mu.Unlock()
+		<-changed
+		s.mu.Lock()
+	}
 	s.closed = true
 	s.notify()
 	s.mu.Unlock()
@@ -471,6 +494,7 @@ func (g *ConsumerGroup) Snapshot() ConsumerSnapshot {
 		Records:    len(s.queue),
 		Bytes:      s.bytes,
 		Pending:    s.pending,
+		Handling:   s.handling,
 		Joined:     !closing && s.partitions != nil,
 		Closing:    closing,
 		Closed:     s.closed,
@@ -519,6 +543,7 @@ func (s *consumerState) stopLocked(failure error) {
 	s.member = groupGeneration{}
 	s.progress = nil
 	s.pending = 0
+	s.revokeDispatch()
 	s.cancel()
 	s.notify()
 }

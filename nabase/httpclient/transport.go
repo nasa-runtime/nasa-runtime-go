@@ -1,8 +1,11 @@
 package httpclient
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"net"
 	"net/http"
+	"slices"
 	"time"
 )
 
@@ -35,7 +38,39 @@ func DefaultTransportConfig() TransportConfig {
 // - transport：独立连接与空闲预算；TLS使用系统信任，需自定义信任或代理时借用宿主传输。
 // 返回：无网络动作的自有客户端；完整校验失败不发布句柄，关闭只在真实调用排干后清理池连接。
 func NewOwnedClient(config Config, transport TransportConfig) (*Client, error) {
-	return newOwnedClient(config, transport, nil)
+	return newOwnedClient(config, transport, nil, nil)
+}
+
+// NewOwnedTLSClient 业务作用：为使用专属 CA 的外部服务建立受同一容量和关闭合同管理的 HTTPS 池。
+// 参数说明：
+// - config：原 HTTP 客户端调用总预算及容量。
+// - transport：独立连接池预算。
+// - roots：唯一 TLS 信任集合，构造期间不得并发修改。
+// - identity：可选客户端证书链及签名密钥，仍由原签名者保持有效。
+// 返回：尚未建立连接的独占客户端。使用指定 CA 与 TLS 主机名验证，关闭等待原调用退出。
+func NewOwnedTLSClient(config Config, transport TransportConfig, roots *x509.CertPool, identity *tls.Certificate) (*Client, error) {
+	if roots == nil {
+		return nil, ErrConfig
+	}
+	tlsConfig := &tls.Config{
+		RootCAs:    roots.Clone(),
+		MinVersion: tls.VersionTLS12,
+	}
+	if identity != nil {
+		if len(identity.Certificate) == 0 || identity.PrivateKey == nil {
+			return nil, ErrConfig
+		}
+		certificate := tls.Certificate{
+			Certificate:                  slices.Clone(identity.Certificate),
+			PrivateKey:                   identity.PrivateKey,
+			SupportedSignatureAlgorithms: slices.Clone(identity.SupportedSignatureAlgorithms),
+		}
+		for index, part := range certificate.Certificate {
+			certificate.Certificate[index] = slices.Clone(part)
+		}
+		tlsConfig.Certificates = []tls.Certificate{certificate}
+	}
+	return newOwnedClient(config, transport, nil, tlsConfig)
 }
 
 // NewOwnedDiscoveryClient 业务作用：组合自有HTTP连接池与宿主发现能力，同时提供内部和普通远程调用。
@@ -48,7 +83,7 @@ func NewOwnedDiscoveryClient(config Config, transport TransportConfig, discovery
 	if nilDependency(discovery) {
 		return nil, ErrConfig
 	}
-	return newOwnedClient(config, transport, discovery)
+	return newOwnedClient(config, transport, discovery, nil)
 }
 
 // newOwnedClient 业务作用：先验证池配置再构造私有传输，发布前明确其唯一关闭责任。
@@ -56,8 +91,9 @@ func NewOwnedDiscoveryClient(config Config, transport TransportConfig, discovery
 // - config：客户端运行预算。
 // - options：连接池完整正预算。
 // - discovery：可选的借用发现来源。
+// - tlsConfig：本次已冻结的专属 TLS 信任与可选身份，空值使用默认系统信任。
 // 返回：独占传输的客户端；任意装配失败关闭尚未使用的池，不泄漏或修改借用资源。
-func newOwnedClient(config Config, options TransportConfig, discovery Discovery) (*Client, error) {
+func newOwnedClient(config Config, options TransportConfig, discovery Discovery, tlsConfig *tls.Config) (*Client, error) {
 	if options.ConnectTimeout <= 0 || options.ConnectTimeout > MaxTimeout || options.TLSHandshakeTimeout <= 0 || options.TLSHandshakeTimeout > MaxTimeout || options.IdleTimeout <= 0 || options.IdleTimeout > MaxTimeout || options.MaxIdleConnections <= 0 || options.MaxIdleConnections > MaxInFlight || options.MaxIdlePerHost <= 0 || options.MaxIdlePerHost > options.MaxIdleConnections || options.MaxConnectionsHost <= 0 || options.MaxConnectionsHost > MaxInFlight || options.MaxIdlePerHost > options.MaxConnectionsHost {
 		return nil, ErrConfig
 	}
@@ -73,6 +109,7 @@ func newOwnedClient(config Config, options TransportConfig, discovery Discovery)
 		MaxConnsPerHost:        options.MaxConnectionsHost,
 		IdleConnTimeout:        options.IdleTimeout,
 		TLSHandshakeTimeout:    options.TLSHandshakeTimeout,
+		TLSClientConfig:        tlsConfig,
 		MaxResponseHeaderBytes: MaxHeaderBytes,
 		DisableCompression:     true,
 	}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"nasa/nabase/httpclient"
 	"nasa/nadisc"
 )
 
@@ -108,6 +109,10 @@ func (p *Provider) waitResource(ctx context.Context, path, version string, query
 	}
 	if cause := ctx.Err(); cause != nil {
 		result = cause
+		return
+	}
+	if errors.Is(err, httpclient.ErrClosed) {
+		result = nadisc.ErrClosed
 		return
 	}
 	if err == nil {

@@ -60,6 +60,7 @@ type Provider struct {
 	client  *httpclient.Client
 	base    url.URL
 	options Options
+	owned   bool
 }
 
 // New 业务作用：在网络和凭据读取之前验证显式集群、名称范围与读取限额。
@@ -265,6 +266,9 @@ func (p *Provider) get(ctx context.Context, path string, query url.Values) ([]by
 		return nil, cause
 	}
 	if err != nil {
+		if errors.Is(err, httpclient.ErrClosed) {
+			return nil, nadisc.ErrClosed
+		}
 		if response != nil && errors.Is(err, httpclient.ErrStatus) {
 			switch response.StatusCode {
 			case http.StatusUnauthorized, http.StatusForbidden:
@@ -297,9 +301,13 @@ func (p *Provider) prepareRequest(ctx context.Context, path string, query url.Va
 	if p.options.Token != nil {
 		token, err := p.options.Token(ctx)
 		if err != nil {
+			if errors.Is(err, nadisc.ErrAuthority) {
+				// 固定凭据文件失效时撤回原读取权限，不能借旧 token 的快照维持路由。
+				return nil, nadisc.ErrAuthority
+			}
 			return nil, errors.Join(nadisc.ErrUnavailable, ctx.Err())
 		}
-		if !opaque(token, 8192) || strings.ContainsFunc(token, unicode.IsSpace) {
+		if !validBearer(token) {
 			return nil, nadisc.ErrAuthority
 		}
 		// Bearer 只发送给本次冻结的 Kubernetes origin，读取失败不得切换目标或凭据来源。

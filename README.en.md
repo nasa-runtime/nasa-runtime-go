@@ -78,7 +78,7 @@ Detailed component references below are currently Chinese.
 | [naauthz](naauthz/README.md) | `nasa/naauthz` | Bounded route scopes and atomic policy updates, frozen coverage gates, same-request principal/policy snapshots and bounded fail-closed object authorization; explicit naweb integration, no token authentication |
 | [nauth-oauth](nauth-oauth/README.md) | `nasa/nauth-oauth` | Bounded RSA keys, owned serial refresh, metadata discovery, atomic last-good rotation and actual verification freshness gates; explicit naweb/napp integration |
 | [naweb](naweb/README.md) | `nasa/naweb` | Explicit HTTP routes, RS256 and bounded trusted-provider Bearer authentication, media and static authorization, download/cache headers and trusted proxy IP extraction |
-| [nagrpc](nagrpc/README.md) | `nasa/nagrpc` | Generated service registration, TCP binding and activation, standard health, shared RPC limits, and handler drain |
+| [nagrpc](nagrpc/README.md) | `nasa/nagrpc` | gRPC service registration, pre-binding, health, TLS and mTLS, scoped reflection, shared RPC limits, and handler drain |
 | [naopenapi](naopenapi/README.md) | `nasa/naopenapi` | Bounded deterministic OpenAPI 3.1 with explicit schemas, parameters and responses; naweb binds the original directory and policy generation, napp exposes a minimal managed document resource |
 | [natx-sqlite](natx-sqlite/README.md) | `nasa/natx-sqlite` | Linux/macOS file authority, bounded pool, SQL, transactions, storage pressure, fixed maintenance, independent backups and restore to a new file; Mapper not yet exposed |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | Concurrency isolation, wait timeouts and metrics stream |

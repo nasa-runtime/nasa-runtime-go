@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	reflectionpb "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -36,6 +37,7 @@ var (
 type ServerConfig struct {
 	Listen                 netip.AddrPort
 	HealthOnly             bool
+	Reflection             bool
 	MaxReceiveMessageBytes int
 	MaxSendMessageBytes    int
 	MaxConcurrentRPCs      int
@@ -54,8 +56,9 @@ type ServerPlan struct {
 }
 
 type serverPlanState struct {
-	config   ServerConfig
-	services []registeredService
+	config     ServerConfig
+	services   []registeredService
+	reflection *reflectionPlan
 }
 
 type registeredService struct {
@@ -77,7 +80,7 @@ func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 	}
 }
 
-// NewServerPlan 业务作用：在网络开放前校验并冻结服务路由、标准健康服务与运行限制。
+// NewServerPlan 业务作用：在网络开放前校验并冻结服务路由、标准健康服务、可选反射与运行限制。
 // 参数说明：
 // - config：监听地址、业务服务模式及共享预算。
 // - services：标准生成服务描述及对应实现，构造期间由调用方保持稳定。
@@ -92,6 +95,9 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 	if config.TLS.state != nil && config.TLSOwner.current != nil {
 		return nil, ErrTLSConfiguration
 	}
+	if config.HealthOnly && config.Reflection {
+		return nil, ErrReflection
+	}
 	if len(services) > MaxServices || config.HealthOnly != (len(services) == 0) {
 		return nil, ErrService
 	}
@@ -100,7 +106,8 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 		services: make([]registeredService, 0, len(services)),
 	}
 	seen := map[string]struct{}{
-		healthpb.Health_ServiceDesc.ServiceName: {},
+		healthpb.Health_ServiceDesc.ServiceName:               {},
+		reflectionpb.ServerReflection_ServiceDesc.ServiceName: {},
 	}
 	methodsLeft := MaxMethods
 	for _, service := range services {
@@ -115,6 +122,13 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 		seen[name] = struct{}{}
 		methodsLeft -= len(entry.descriptor.Methods) + len(entry.descriptor.Streams)
 		plan.services = append(plan.services, entry)
+	}
+	if config.Reflection {
+		directory, err := prepareReflection(plan.services)
+		if err != nil {
+			return nil, err
+		}
+		plan.reflection = directory
 	}
 	return &ServerPlan{state: plan}, nil
 }
@@ -208,6 +222,10 @@ func (p *ServerPlan) Bind(ctx context.Context) (*Server, error) {
 		service := &plan.services[i]
 		state.health.SetServingStatus(service.descriptor.ServiceName, healthpb.HealthCheckResponse_NOT_SERVING)
 		state.rpc.RegisterService(&service.descriptor, service.implementation)
+	}
+	if plan.reflection != nil {
+		state.health.SetServingStatus(reflectionpb.ServerReflection_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_NOT_SERVING)
+		plan.reflection.register(state.rpc)
 	}
 	var network net.ListenConfig
 	listener, err := network.Listen(ctx, "tcp", plan.config.Listen.String())

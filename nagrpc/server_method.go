@@ -127,5 +127,5 @@ func (s *serverState) checkTransportAdmission(ctx context.Context, info *tap.Inf
 	if method != nil && method.policy.RequirePeerIdentity && verifiedPeerLeaf(ctx) == nil {
 		return ctx, status.Error(codes.Unauthenticated, "verified gRPC peer identity is required")
 	}
-	return s.reserveCall(ctx, path, streaming)
+	return s.reserveHostCall(ctx, path, streaming)
 }

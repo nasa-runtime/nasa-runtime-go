@@ -8,6 +8,8 @@
 
 `plan.Bind(ctx)` 占有 TCP 端口，端口 `0` 由操作系统分配。绑定后的 `Snapshot()` 返回实际地址和 `Bound`。`server.Activate(ctx)` 等待监听循环进入接流后才返回成功，同时允许标准健康服务报告 `SERVING`。每个已绑定服务只允许激活一次。默认使用明文 HTTP/2，地址与传输模式由宿主显式选择。
 
+宿主可以使用 `plan.BindWithAdmission(ctx, gate.Admit)` 共享应用准入。实际 RPC 在读取业务消息前同时取得应用和监听器资格。宿主门禁需要同步执行短本地受理动作。应用关闭后，新调用返回 `Unavailable`，已经受理的调用继续使用原期限和排干规则。
+
 ```go
 cfg := nagrpc.DefaultServerConfig(netip.MustParseAddrPort("127.0.0.1:9090"))
 plan, err := nagrpc.NewServerPlan(cfg, nagrpc.Service{

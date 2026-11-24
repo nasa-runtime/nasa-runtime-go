@@ -249,6 +249,27 @@ func reserveMethodName(seen map[string]struct{}, name string) bool {
 // - ctx：本次 TCP 绑定的取消和期限。
 // 返回：完成绑定的服务及实际地址。失败时没有发布 RPC，端口冲突保留底层错误供宿主判断。
 func (p *ServerPlan) Bind(ctx context.Context) (*Server, error) {
+	return p.bind(ctx, nil)
+}
+
+// BindWithAdmission 业务作用：绑定监听器并让宿主应用的业务门禁共同拥有解码前准入。
+// 参数说明：
+// - ctx：本次 TCP 绑定使用的独立期限和取消。
+// - admit：宿主的同步本地门禁，允许时调用并返回受理动作。回调不得执行 I/O 或重入监听器。
+// 返回：已绑定且等待显式激活的服务。缺少门禁时拒绝，宿主关闭后既有预约保留原排干责任。
+func (p *ServerPlan) BindWithAdmission(ctx context.Context, admit func(func() error) error) (*Server, error) {
+	if admit == nil {
+		return nil, ErrServerPlan
+	}
+	return p.bind(ctx, admit)
+}
+
+// bind 业务作用：为同一冻结计划组装服务并预绑定端口，同时固定可选的宿主准入来源。
+// 参数说明：
+// - ctx：本次 TCP 绑定使用的独立期限和取消。
+// - admit：本次运行代使用的宿主同步门禁，独立模式为空。
+// 返回：拥有实际地址的 Bound 服务。失败时未发布传输和业务。
+func (p *ServerPlan) bind(ctx context.Context, admit func(func() error) error) (*Server, error) {
 	if p == nil || p.state == nil || ctx == nil {
 		return nil, ErrServerPlan
 	}
@@ -265,6 +286,7 @@ func (p *ServerPlan) Bind(ctx context.Context) (*Server, error) {
 		return nil, ErrTLSConfiguration
 	}
 	state := newBoundServer(plan.config, plan.shapes)
+	state.hostAdmission = admit
 	for i := range plan.services {
 		service := &plan.services[i]
 		state.health.SetServingStatus(service.descriptor.ServiceName, healthpb.HealthCheckResponse_NOT_SERVING)

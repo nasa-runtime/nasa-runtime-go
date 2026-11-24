@@ -43,6 +43,7 @@ type serverState struct {
 	health        *health.Server
 	healthContext context.Context
 	cancelHealth  context.CancelFunc
+	hostAdmission func(func() error) error
 	ready         chan struct{}
 	stopping      chan struct{}
 	serveDone     chan struct{}

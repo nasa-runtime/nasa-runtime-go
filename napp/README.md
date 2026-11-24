@@ -476,6 +476,8 @@ Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或�
 
 设置 `GRPCRegistrationOptions.Health` 后，注册提供者须同时实现 `GRPCRegistrationHealthProvider`。默认每轮结束后等待 5 秒再回查，单轮期限为 3 秒。确认实例缺席时默认标记降级，启用 `Critical` 时暂停新 RPC。查询失败标记探测降级，下一次成功可重新确认就绪。回查只观察注册事实。停机取消回查，等原调用退出后注销同一实例。
 
+用 `NewNacosGRPCRegistration` 把 [Nacos 命名客户端](../nanacos/README.md) 接入应用。应用使用实际 gRPC 端口和固定协议元数据发布临时实例，默认每 5 秒续约。续约与健康回查各用自己的短期限，在原任务内顺序执行。续约确认实例缺席时才按同一身份重新登记。每个实例需使用独占的发布地址和端口。停机取消尚未完成的维护操作，等待原调用退出后再执行限时注销。
+
 ## Service业务登记窗口
 
 ServiceOptions的可选`UserHook`在所有显式资源Prepare之前运行一次，收到原启动context和`ServiceHook`。回调通过`RegisterInitializer(spec)`登记动态初始化声明；静态声明仍在NewServiceRunner构造时校验，动态项可以依赖静态项或随后登记的动态项。静态项需要在构造时自成完整声明集合，不能依赖尚未登记的动态名称。

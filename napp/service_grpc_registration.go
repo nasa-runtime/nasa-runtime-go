@@ -58,6 +58,7 @@ type serviceGRPCRegistration struct {
 	grpc            *serviceGRPC
 	options         GRPCRegistrationOptions
 	health          *grpcRegistrationHealth
+	lease           *nacosGRPCRegistration
 	readiness       ReadinessContributor
 	listenerReady   chan struct{}
 	retired         chan struct{}
@@ -99,10 +100,12 @@ func newServiceGRPCRegistration(grpc *serviceGRPC, options GRPCRegistrationOptio
 		return nil, err
 	}
 	options.Health = nil
+	lease, _ := options.Provider.(*nacosGRPCRegistration)
 	return &serviceGRPCRegistration{
 		grpc:          grpc,
 		options:       options,
 		health:        health,
+		lease:         lease,
 		listenerReady: make(chan struct{}),
 		retired:       make(chan struct{}),
 	}, nil
@@ -179,8 +182,8 @@ func (r *serviceGRPCRegistration) run(ctx context.Context) (err error) {
 	if err := r.readiness.Observe(DependencyReady, ReadinessHealthy); err != nil {
 		return err
 	}
-	if r.health != nil {
-		return r.monitorHealth(lifetime, info)
+	if r.health != nil || r.lease != nil {
+		return r.monitorRegistration(lifetime, info)
 	}
 	select {
 	case <-ctx.Done():
@@ -209,7 +212,7 @@ func (r *serviceGRPCRegistration) failStartup(cause error) {
 // beginRegistration 业务作用：在共享生命周期与实例状态下登记可能产生外部副作用的唯一注册尝试。
 // 参数说明：
 // - ctx：绑定原启动截止时间的注册预算。
-// - cancel：撤销该注册及后续回查的实际取消权。
+// - cancel：撤销该注册、续约及回查的实际取消权。
 // 返回：仍有运行权并取得注册责任时返回 nil。失权或期限耗尽时不授权外部动作。
 func (r *serviceGRPCRegistration) beginRegistration(ctx context.Context, cancel context.CancelFunc) error {
 	gate := r.grpc.application.gate
@@ -229,7 +232,7 @@ func (r *serviceGRPCRegistration) beginRegistration(ctx context.Context, cancel 
 	return nil
 }
 
-// stopBeforeTransport 业务作用：先停止新注册和回查，给原实例一次受限的摘流机会。
+// stopBeforeTransport 业务作用：先停止注册、续约和回查，给原实例一次受限的摘流机会。
 // 参数说明: 无。
 // 返回：已有外部登记未真实结束时为 true，监督者将在完成或子预算耗尽后停止原监听器。
 func (r *serviceGRPCRegistration) stopBeforeTransport() bool {

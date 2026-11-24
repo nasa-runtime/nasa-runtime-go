@@ -56,48 +56,88 @@ func prepareGRPCRegistrationHealth(provider GRPCRegistrationProvider, options *G
 	}, nil
 }
 
-// monitorHealth 业务作用：按固定节拍回查原实例，区分确认缺席和查询失败并更新共享准入证据。
+// monitorRegistration 业务作用：按各自节拍串行推进原实例的健康回查和续约，避免远端操作跨越注销顺序。
 // 参数说明：
 // - ctx：实际注册任务的运行寿命，由宿主停机撤销。
 // - registration：注册时提交的同一实例身份。
-// 返回：停机后结束轮次，等待实际回查退出再交给原任务摘流。回查只发布状态，不重新注册。
-func (r *serviceGRPCRegistration) monitorHealth(ctx context.Context, registration GRPCRegistration) error {
+// 返回：停机停止后续轮次，等待实际提供者退出再交给原任务摘流。回查只观察，续约确认过期后才恢复登记。
+func (r *serviceGRPCRegistration) monitorRegistration(ctx context.Context, registration GRPCRegistration) error {
 	app := r.grpc.application
-	timer := time.NewTimer(r.health.options.Interval)
-	defer timer.Stop()
+	var healthTick, leaseTick <-chan time.Time
+	var healthTimer, leaseTimer *time.Timer
+	if r.health != nil {
+		healthTimer = time.NewTimer(r.health.options.Interval)
+		defer healthTimer.Stop()
+		healthTick = healthTimer.C
+	}
+	if r.lease != nil {
+		leaseTimer = time.NewTimer(r.lease.interval)
+		defer leaseTimer.Stop()
+		leaseTick = leaseTimer.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return context.Canceled
 		case <-app.Stopping():
 			return context.Canceled
-		case <-timer.C:
-		}
-		if ctx.Err() != nil || !app.gate.Ready() {
-			// 全局关门后不再发起下一次远端回查，已经授权的原轮次仍由本任务持有。
-			return context.Canceled
-		}
-		healthy, err := r.health.check(ctx, registration)
-		if ctx.Err() != nil || !app.gate.Ready() {
-			// 停机前的迟到结果不能重新发布接流证据，先退出回查再摘流。
-			return context.Canceled
-		}
-		state, reason := DependencyReady, ReadinessHealthy
-		if err != nil {
-			// 查询失败无法确立实例缺席，只发布探测降级。
-			state, reason = DependencyDegraded, ReadinessProbeTimeout
-		} else if !healthy {
-			state, reason = DependencyDegraded, ReadinessUnavailable
-			if r.health.options.Critical {
-				// 关键实例缺席时在共享门禁中撤销新 RPC，已持有的请求保持原责任。
-				state = DependencyNotReady
+		case <-healthTick:
+			if err := r.observeHealthRound(ctx, registration); err != nil {
+				return err
 			}
+			healthTimer.Reset(r.health.options.Interval)
+		case <-leaseTick:
+			if err := r.renewLease(ctx, registration); err != nil {
+				return err
+			}
+			leaseTimer.Reset(r.lease.interval)
 		}
-		if err := r.readiness.Observe(state, reason); err != nil {
-			return err
-		}
-		timer.Reset(r.health.options.Interval)
 	}
+}
+
+// registrationActive 业务作用：在远端轮次前后复验原实例运行权，防止停机中登记下一外部动作或重新发布就绪。
+// 参数说明：
+// - ctx：当前实际提供者工作所属的生命周期或轮次预算。
+// 返回：预算有效且全局仍接流时为 true。已授权的实际调用必须继续由原任务等待。
+func (r *serviceGRPCRegistration) registrationActive(ctx context.Context) bool {
+	return ctx.Err() == nil && r.grpc.application.gate.Ready()
+}
+
+// observeHealthRound 业务作用：把原成员健康查询转换为共享就绪证据，区分确认缺席和查询失败。
+// 参数说明：
+// - ctx：实际注册生命周期。
+// - registration：本实例已发布的固定身份。
+// 返回：正常观察后成功。停机后不再使用迟到结果推进就绪。
+func (r *serviceGRPCRegistration) observeHealthRound(ctx context.Context, registration GRPCRegistration) error {
+	if !r.registrationActive(ctx) {
+		// 全局关门后不能继续发起远端回查。
+		return context.Canceled
+	}
+	healthy, err := r.health.check(ctx, registration)
+	if !r.registrationActive(ctx) {
+		// 原回查已经实际退出，迟到事实不得再次授权接流。
+		return context.Canceled
+	}
+	if err != nil {
+		// 查询失败无法确立实例缺席，只发布探测降级。
+		return r.readiness.Observe(DependencyDegraded, ReadinessProbeTimeout)
+	}
+	if !healthy {
+		return r.observeRegistrationMissing()
+	}
+	return r.readiness.Observe(DependencyReady, ReadinessHealthy)
+}
+
+// observeRegistrationMissing 业务作用：按冻结策略记录权威确认的原实例缺席。
+// 参数说明: 无。
+// 返回：关键缺席撤销新受理，普通缺席只记录降级。已获得资格的业务继续持有实际责任。
+func (r *serviceGRPCRegistration) observeRegistrationMissing() error {
+	state := DependencyDegraded
+	if r.health == nil || r.health.options.Critical {
+		// 失去权威证据时立即阻止使用关键注册，新调用不能依据旧 Ready 接流。
+		state = DependencyNotReady
+	}
+	return r.readiness.Observe(state, ReadinessUnavailable)
 }
 
 // check 业务作用：给一次权威回查分配独立的短期限，同时保留对源调用实际退出的责任。

@@ -36,6 +36,12 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 每页同时受 `MaxRecords`、`MaxBytes` 和 `Timeout` 限制。记录保留真实 offset、时间戳、key、value 和原有顺序的 Kafka 头部。原保留位置失效返回 `ErrDataGap`，主题代次变化返回 `ErrReadIdentity`。
 
+## 订阅 Kafka 消费组
+
+`source.StartConsumer(ConsumerConfig{Group: group, Topics: topics})` 在来源允许的主题上启动一个具名消费组。每个来源对同一 group.id 保留一个实际 owner，离组后可重新启动。没有已提交位点时默认从末尾开始，可选择 `ConsumerEarliest` 或要求已有提交的 `ConsumerCommitted`。已保存的位置失效时停止该组。
+
+`group.Next(ctx)` 返回当前 assignment 的已提交原文。队列分别受 `MaxRecords` 和 `MaxBytes` 限制，分区失权时释放旧缓冲。`group.Snapshot()` 返回入组状态、当前分区和分配代次。取得原文不写消费位点，Kafka 自动提交关闭。`group.Close(ctx)` 由当前 owner 发起离组并等待原客户端真正退出。来源关闭时也会等待所拥有的消费组退出。
+
 ## 原始记录与真实回执
 
 `Submit(ctx, record)` 在调用时复制已准入数据。Kafka 的 null 和显式空字节保持区别，重复的业务头按输入顺序发送。默认事件是 `DEFAULT`，由 `X-Nasa-Event` 传递。业务头不得使用框架保留字段。显式 `Partition` 固定目的分区。普通非 null key 按 Kafka murmur2 路由，无 key 时由客户端为批次选择分区。

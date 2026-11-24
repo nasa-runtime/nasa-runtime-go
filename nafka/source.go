@@ -44,6 +44,8 @@ type sourceState struct {
 	done      chan struct{}
 
 	observation sourceObservation
+	consumerMu  sync.Mutex
+	consumers   map[string]*consumerState
 }
 
 type sourcePlan struct {
@@ -234,6 +236,7 @@ func (s *sourceState) startClose() {
 // 参数说明: 无。
 // 返回：无返回值。全部已构造的客户端真实退出后通知来源的关闭等待者。
 func (s *sourceState) closeLanes() {
+	s.closeConsumers()
 	for _, producer := range s.lanes {
 		producer.state.startClose()
 	}

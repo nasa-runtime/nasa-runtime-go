@@ -24,6 +24,12 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `source.Close(ctx)` 先停止全部已借出 lane 的准入，随后等待所有客户端真正退出。某条 lane 等待 broker 时，其余 lane 可独立继续排干。`source.Snapshot()` 按名称提供各 lane 的进度。
 
+## 显式选择 Kafka 来源
+
+`NewSources` 接受 `map[string]SourceConfig`，每个键固定一个来源的身份、broker、允许主题及 lane。`sources.Source("billing")` 返回绑定到该来源的业务句柄。`sources.Default()` 查找显式命名为 `default` 的来源，缺失时返回 `ErrSource`。来源故障只影响向该来源提交的记录，不会把同名主题发送到另一个来源。
+
+目录拥有统一关闭权。业务句柄可选择该来源的 lane 并查看状态。`sources.Close(ctx)` 同时撤销所有来源已借出句柄的准入，等待各物理来源实际关闭。
+
 ## 原始记录与真实回执
 
 `Submit(ctx, record)` 在调用时复制已准入数据。Kafka 的 null 和显式空字节保持区别，重复的业务头按输入顺序发送。默认事件是 `DEFAULT`，由 `X-Nasa-Event` 传递。业务头不得使用框架保留字段。显式 `Partition` 固定目的分区。普通非 null key 按 Kafka murmur2 路由，无 key 时由客户端为批次选择分区。

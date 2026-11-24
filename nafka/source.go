@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -35,11 +36,19 @@ type Source struct {
 }
 
 type sourceState struct {
-	name    string
-	lanes   map[string]*Producer
-	names   []string
-	closing atomic.Bool
-	done    chan struct{}
+	name      string
+	lanes     map[string]*Producer
+	names     []string
+	admission *atomic.Bool
+	closeOnce sync.Once
+	done      chan struct{}
+}
+
+type sourcePlan struct {
+	name   string
+	topics map[string]struct{}
+	lanes  map[string]ProducerConfig
+	names  []string
 }
 
 // SourceSnapshot 提供当前来源与独立 lane 的状态，Lanes 按名称排序。
@@ -60,12 +69,24 @@ type ProducerLane struct {
 // - config：默认生产配置与命名 lane 覆盖。
 // 返回：配置全部合法且每条客户端已构造时返回来源；任一失败时关闭已经构造的资源。
 func NewSource(config SourceConfig) (*Source, error) {
-	base, topics, err := producerConfig(config.Producer)
+	plan, err := planSource(config)
 	if err != nil {
 		return nil, err
 	}
+	return newSource(plan, new(atomic.Bool))
+}
+
+// planSource 业务作用：冻结 Kafka 来源与全部 lane 的配置，验证各个范围和覆盖之间的约束。
+// 参数说明：
+// - config：配置的物理来源、主题和 lane。
+// 返回：本地已校验的完整计划；配置无效时不会构造客户端。
+func planSource(config SourceConfig) (sourcePlan, error) {
+	base, topics, err := producerConfig(config.Producer)
+	if err != nil {
+		return sourcePlan{}, err
+	}
 	if len(config.Lanes) > 32 {
-		return nil, ErrConfig
+		return sourcePlan{}, ErrConfig
 	}
 	effective := make(map[string]ProducerConfig, len(config.Lanes)+1)
 	effective[DefaultLane] = base
@@ -73,30 +94,44 @@ func NewSource(config SourceConfig) (*Source, error) {
 	names = append(names, DefaultLane)
 	for name, override := range config.Lanes {
 		if name == DefaultLane || !kafkaIdentity(name, 64) {
-			return nil, fmt.Errorf("%w: lane name", ErrConfig)
+			return sourcePlan{}, fmt.Errorf("%w: lane name", ErrConfig)
 		}
 		lane, err := applyLaneOverride(base, override)
 		if err != nil {
-			return nil, err
+			return sourcePlan{}, err
 		}
 		effective[name] = lane
 		names = append(names, name)
 	}
 	slices.Sort(names)
+	return sourcePlan{
+		name:   base.Name,
+		topics: topics,
+		lanes:  effective,
+		names:  names,
+	}, nil
+}
 
+// newSource 业务作用：将已验证的来源计划装配成独立物理 lane，并接入所属运行域的准入门禁。
+// 参数说明：
+// - plan：完整冻结的来源配置。
+// - admission：单来源或多来源目录共同的停止准入信号。
+// 返回：物理来源；部分构造失败时归还此前创建的全部资源。
+func newSource(plan sourcePlan, admission *atomic.Bool) (*Source, error) {
 	state := &sourceState{
-		name:  base.Name,
-		lanes: make(map[string]*Producer, len(effective)),
-		names: names,
-		done:  make(chan struct{}),
+		name:      plan.name,
+		lanes:     make(map[string]*Producer, len(plan.lanes)),
+		names:     plan.names,
+		admission: admission,
+		done:      make(chan struct{}),
 	}
 	// 完整配置先通过核对，最后才交付来源句柄，避免业务取得只初始化了一部分的路由。
-	for _, name := range names {
-		producer, err := newProducer(effective[name], topics, name, &state.closing)
+	for _, name := range plan.names {
+		producer, err := newProducer(plan.lanes[name], plan.topics, name, admission)
 		if err != nil {
 			// 构造失败时来源尚未对外开放，先回收已启动的连接和线程，再返回错误。
-			state.closing.Store(true)
-			state.closeLanes()
+			state.startClose()
+			<-state.done
 			return nil, err
 		}
 		state.lanes[name] = producer
@@ -152,7 +187,7 @@ func (s *Source) Snapshot() SourceSnapshot {
 	snapshot := SourceSnapshot{
 		Name:    state.name,
 		Lanes:   make([]ProducerSnapshot, 0, len(state.names)),
-		Closing: state.closing.Load(),
+		Closing: state.admission.Load(),
 	}
 	select {
 	case <-state.done:
@@ -178,11 +213,19 @@ func (s *Source) Close(ctx context.Context) error {
 		return ErrConfig
 	}
 	state := s.state
-	if state.closing.CompareAndSwap(false, true) {
-		// 先同步锁住全部已借出句柄的共同准入，再并行排干各物理 lane。
-		go state.closeLanes()
-	}
+	state.startClose()
 	return waitDone(ctx, state.done)
+}
+
+// startClose 业务作用：关停原来源的准入，确保每个物理 lane 进入同一次排干。
+// 参数说明: 无。
+// 返回：无返回值；实际退出另由原完成信号通知。
+func (s *sourceState) startClose() {
+	// 先同步撤销共同准入，随后才允许异步排干，避免已经借出的句柄在它所属 lane 开始排干前越权提交。
+	s.admission.Store(true)
+	s.closeOnce.Do(func() {
+		go s.closeLanes()
+	})
 }
 
 // closeLanes 业务作用：启动所有物理排干，避免一条 lane 的在途投递耽误其余 lane 的关闭。

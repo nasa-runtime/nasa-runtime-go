@@ -77,6 +77,15 @@ type discoveryClientState struct {
 	closed   bool
 }
 
+type managedDiscoveryCall struct {
+	owner     *discoveryClientState
+	ctx       context.Context
+	cancel    context.CancelFunc
+	candidate DiscoveryCandidate
+	entry     *discoveryPoolEntry
+	conn      *grpc.ClientConn
+}
+
 // NewDiscoveryClient 业务作用：冻结逻辑服务、发现权威和通过它受理的总调用边界。
 // 参数说明：
 // - provider：支持同步复验的原发现提供者。
@@ -118,28 +127,71 @@ func NewDiscoveryClient(provider DiscoveryProvider, service string, options Disc
 // - call：接收同一总预算与固定连接的业务回调，返回前须结束创建的全部 RPC 和流。
 // 返回：原结果或发现、容量、提交及预算错误。已登记的回调真实退出后才归还所有责任。
 func (c *DiscoveryClient) Use(ctx context.Context, call func(context.Context, grpc.ClientConnInterface) error) error {
-	if c == nil || c.state == nil || ctx == nil || call == nil {
+	if call == nil {
 		return ErrDiscoveryClientOptions
 	}
-	s := c.state
-	budget, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	if err := s.acquireCall(budget); err != nil {
-		return err
-	}
-	defer func() {
-		<-s.slots
-		s.calls.Done()
-	}()
-	candidate, err := s.selectCandidate(budget)
+	request, err := c.beginCall(ctx)
 	if err != nil {
 		return err
 	}
-	return s.pool.Use(budget, candidate.Instance, func(conn grpc.ClientConnInterface) error {
-		return s.submitCall(budget, candidate, func() error {
-			return call(budget, conn)
-		})
+	defer request.release()
+	return request.owner.submitCall(request.ctx, request.candidate, func() error {
+		return call(request.ctx, request.conn)
 	})
+}
+
+// beginCall 业务作用：为原调用统一取得总期限、在途名额、当前发现候选及实际连接借用。
+// 参数说明：
+// - ctx：本次使用的原调用者取消和期限。
+// 返回：固定调用责任；任一步失败都会先归还此前取得的真实责任。
+func (c *DiscoveryClient) beginCall(ctx context.Context) (*managedDiscoveryCall, error) {
+	if c == nil || c.state == nil || ctx == nil {
+		return nil, ErrDiscoveryClientOptions
+	}
+	s := c.state
+	budget, cancel := context.WithTimeout(ctx, s.timeout)
+	if err := s.acquireCall(budget); err != nil {
+		cancel()
+		return nil, err
+	}
+	request := &managedDiscoveryCall{
+		owner:  s,
+		ctx:    budget,
+		cancel: cancel,
+	}
+	delivered := false
+	defer func() {
+		if !delivered {
+			request.release()
+		}
+	}()
+	candidate, err := s.selectCandidate(budget)
+	if err != nil {
+		return nil, err
+	}
+	id, err := identifyDiscoveryInstance(candidate.Instance)
+	if err != nil {
+		return nil, err
+	}
+	request.candidate = candidate
+	request.entry, request.conn, err = s.pool.state.acquire(budget, id, candidate.Instance)
+	if err != nil {
+		return nil, err
+	}
+	delivered = true
+	return request, nil
+}
+
+// release 业务作用：在原调用完成时关闭其预算、续持的连接和在途名额。
+// 参数说明: 无。
+// 返回：归还后原关闭观察者可以据此确认本次调用责任已结束。
+func (r *managedDiscoveryCall) release() {
+	r.cancel()
+	if r.entry != nil {
+		r.owner.pool.state.release(r.entry)
+	}
+	<-r.owner.slots
+	r.owner.calls.Done()
 }
 
 // acquireCall 业务作用：等待有限在途名额并在关闭边界内登记原查询和随后执行责任。

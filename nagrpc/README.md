@@ -24,6 +24,8 @@
 
 `NewDiscoveryClient(provider, service, options)` 固定逻辑服务和发现来源。 `Use(ctx, call)` 选取一个健康、启用且权重为正的实例，借用真实通道，再通过提供者的 `SubmitIfCurrent` 复验同一候选。默认最多 128 份实际调用，排队、查询、通道等待和业务共用 5 秒总期限。回调收到原预算与可传给生成客户端的连接，返回前须结束创建的流。提交后如果来源无法确认结局，返回 `ErrDiscoverySubmissionUnknown`，调用方应根据业务幂等合同处理。
 
+`DiscoveryClient` 实现 `grpc.ClientConnInterface`，可以直接传给标准生成客户端。一元调用在返回后归还连接。流在收到最终响应或终态时归还，调用取消或期限耗尽时仍等待已经进入的读写退出。
+
 ## 绑定与激活
 
 向 `NewServerPlan(cfg, services...)` 提供监听配置与生成代码导出的 `grpc.ServiceDesc`。每个 `Service` 携带该描述和实现其接口的实例。构造时核对服务名、方法路径、实现类型及重复注册，并冻结方法目录。显式设置 `HealthOnly` 可建立仅提供标准健康服务的监听器。

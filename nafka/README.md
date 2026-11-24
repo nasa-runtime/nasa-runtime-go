@@ -48,6 +48,10 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 在 `ConsumerConfig.Routes` 配置 `NewRawConsumerRoute`、`NewJSONConsumerRoute` 或 `NewProtocolConsumerRoute` 生成的路由。`group.DispatchNext(ctx)` 按精确主题和事件选择处理器，再按该路由的固定类型解码。业务成功且分配仍有效时完成本地确认，随后可通过 `Commit` 提交。无路由、解码失败或处理失败的记录保持未确认。分配撤销会取消处理上下文，关闭等待已经开始的处理函数实际返回。
 
+`ConsumerConfig.DeadLetter` 为组固定死信生产 lane 和目标后缀，默认后缀是 `.DLT`。将源主题和对应目标加入同一来源的允许范围。组按 `MaxEvidenceBytes` 保留待处理的原始 Kafka 记录，业务得到独立副本。
+
+`group.SendDeadLetter(ctx, record, reason)` 使用原记录构造来源头，核验目标保留策略及当前分配后发布。收据分别提供目标 broker 回执和源记录本地确认结果。源仍处于原分配时才确认，之后通过 `Commit` 推进实际 Kafka 位点。
+
 ## 原始记录与真实回执
 
 `Submit(ctx, record)` 在调用时复制已准入数据。Kafka 的 null 和显式空字节保持区别，重复的业务头按输入顺序发送。默认事件是 `DEFAULT`，由 `X-Nasa-Event` 传递。业务头不得使用框架保留字段。显式 `Partition` 固定目的分区。普通非 null key 按 Kafka murmur2 路由，无 key 时由客户端为批次选择分区。

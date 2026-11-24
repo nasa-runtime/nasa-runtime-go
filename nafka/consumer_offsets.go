@@ -30,6 +30,10 @@ type processingReceipt struct {
 	offset       int64
 	leaderEpoch  int32
 	acknowledged bool
+	raw          *CommittedRecord
+	rawSize      int
+	topicID      [16]byte
+	deadLetter   bool
 }
 
 type partitionProgress struct {
@@ -91,6 +95,17 @@ func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord) 
 	if receipt == nil {
 		return ErrConsumerAssignment
 	}
+	return s.acknowledgeReceipt(receipt)
+}
+
+// acknowledgeReceipt 业务作用：仅确认当前实际拥有的记录，并把归还原文额度和进度登记放在同一个锁内。
+// 参数说明：
+// - receipt：仍属于原组和分配的实际处理凭据。
+// 返回：本地确认结果；死信还在物理投递时必须等待它的真实终态。
+func (s *consumerState) acknowledgeReceipt(receipt *processingReceipt) error {
+	if receipt.deadLetter {
+		return ErrDeadLetterBusy
+	}
 	if receipt.acknowledged {
 		return nil
 	}
@@ -99,6 +114,7 @@ func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord) 
 		return ErrConsumerAssignment
 	}
 	receipt.acknowledged = true
+	s.releaseEvidence(receipt)
 	// 只收缩已确认的连续可见前缀；后到的确认在首个未确认记录之后保留。
 	for len(progress.pending) != 0 && progress.pending[0].acknowledged {
 		first := progress.pending[0]
@@ -194,10 +210,10 @@ func (r *OffsetCommitReceipt) Wait(ctx context.Context) (OffsetCommit, error) {
 
 // recordProgress 业务作用：在组锁内登记实际交付的原文，核对同一分区的可见顺序。
 // 参数说明：
-// - record：受限队列即将交付的原文。
-// - epoch：该原文在 Kafka 中的 leader epoch。
+// - item：受限队列即将交付的原文及原生分区身份。
 // 返回：原文得到不可替换的处理收据；非法次序或无法表示 next-offset 时拒绝。
-func (s *consumerState) recordProgress(record *ConsumerRecord, epoch int32) error {
+func (s *consumerState) recordProgress(item *queuedConsumerRecord) error {
+	record := &item.record
 	if record.Offset < 0 || record.Offset == math.MaxInt64 {
 		return ErrConsume
 	}
@@ -216,8 +232,10 @@ func (s *consumerState) recordProgress(record *ConsumerRecord, epoch int32) erro
 		partition:   record.ConsumerPartition,
 		assignment:  record.Assignment,
 		offset:      record.Offset,
-		leaderEpoch: epoch,
+		leaderEpoch: item.leaderEpoch,
+		topicID:     item.topicID,
 	}
+	s.retainEvidence(record, receipt, item.size)
 	record.receipt = receipt
 	progress.latest = record.Offset
 	progress.pending = append(progress.pending, receipt)

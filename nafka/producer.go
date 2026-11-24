@@ -182,9 +182,21 @@ func (p *Producer) submit(ctx context.Context, record Record, protocolMode strin
 	if err != nil {
 		return nil, err
 	}
+	return s.enqueuePrepared(ctx, size, func() *kgo.Record {
+		return freezeRecord(record, event, protocolMode)
+	})
+}
 
+// enqueuePrepared 业务作用：让已验证的正常记录和经框架授权的死信共同使用精确的物理投递额度。
+// 参数说明：
+// - ctx：本次准入范围。
+// - size：已验证的线路头和正文占用。
+// - freeze：只有实际接管后才复制成原生记录的操作。
+// 返回：已接管的收据或未写入客户端时的准入错误。
+func (s *producerState) enqueuePrepared(ctx context.Context, size int, freeze func() *kgo.Record) (*Receipt, error) {
 	// 先一次性保留记录和数据额度，再复制调用方持有的内容；与开始关闭共享同一个准入门禁。
 	var delivery *deliveryState
+	var err error
 	s.mu.Lock()
 	switch {
 	case s.status.Closing || s.sourceClosing != nil && s.sourceClosing.Load():
@@ -204,7 +216,7 @@ func (p *Producer) submit(ctx context.Context, record Record, protocolMode strin
 		return nil, err
 	}
 
-	wire := freezeRecord(record, event, protocolMode)
+	wire := freeze()
 	s.client.TryProduce(context.Background(), wire, func(delivered *kgo.Record, err error) {
 		s.finish(delivery, size, delivered, err)
 	})

@@ -112,7 +112,7 @@ func (r WireRoute) Validate(expected PayloadFormat) error {
 		}
 	case PayloadProtocolBytes:
 		mode := wireModeName(expected.Mode)
-		if mode != "" && r.proto && (!r.hasMode || equalWireMode(r.mode, mode)) {
+		if mode != "" && r.proto && (!r.hasMode || equalASCIIFold(r.mode, mode)) {
 			return nil
 		}
 	}
@@ -138,21 +138,24 @@ func wireModeName(mode proto.Mode) string {
 	}
 }
 
-// equalWireMode 业务作用：沿用 ProtocolBytes 模式的 ASCII 大小写兼容，避免接受 Unicode 同形名称。
+// equalASCIIFold 业务作用：按 Kafka 线路规则核对 ASCII 大小写，不将其它 Unicode 字符当成框架名称。
 // 参数说明：
-// - actual：Kafka mode 头中的原始文本。
-// - canonical：业务模式对应的固定 ASCII 大写名称。
+// - actual：Kafka 头部中的原始文本。
+// - canonical：协议规定的固定 ASCII 文本。
 // 返回：文本仅有 ASCII 大小写差异或完全相同时为 true。
-func equalWireMode(actual, canonical string) bool {
+func equalASCIIFold(actual, canonical string) bool {
 	if len(actual) != len(canonical) {
 		return false
 	}
 	for i := range len(actual) {
-		ch := actual[i]
-		if ch >= 'a' && ch <= 'z' {
-			ch -= 'a' - 'A'
+		first, second := actual[i], canonical[i]
+		if first >= 'a' && first <= 'z' {
+			first -= 'a' - 'A'
 		}
-		if ch != canonical[i] {
+		if second >= 'a' && second <= 'z' {
+			second -= 'a' - 'A'
+		}
+		if first != second {
 			return false
 		}
 	}

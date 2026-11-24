@@ -36,6 +36,7 @@ type ConsumerConfig struct {
 	MaxBytes   int
 	MaxPending int
 	Routes     []ConsumerRoute
+	DeadLetter *DeadLetterConfig
 }
 
 // ConsumerGroup 拥有绑定到单个 Kafka 来源的订阅组。
@@ -59,22 +60,24 @@ type ConsumerRecord struct {
 
 // ConsumerSnapshot 记录实际分配、缓冲容量及关闭状态。
 type ConsumerSnapshot struct {
-	Group      string
-	Partitions []ConsumerPartition
-	Assignment uint64
-	Records    int
-	Bytes      int
-	Pending    int
-	Handling   int
-	Joined     bool
-	Closing    bool
-	Closed     bool
+	Group         string
+	Partitions    []ConsumerPartition
+	Assignment    uint64
+	Records       int
+	Bytes         int
+	Pending       int
+	Handling      int
+	RetainedBytes int
+	Joined        bool
+	Closing       bool
+	Closed        bool
 }
 
 type queuedConsumerRecord struct {
 	record      ConsumerRecord
 	size        int
 	leaderEpoch int32
+	topicID     [16]byte
 }
 
 type consumerState struct {
@@ -86,6 +89,7 @@ type consumerState struct {
 	done           chan struct{}
 	requestTimeout time.Duration
 	routes         map[consumerRouteKey]consumerRouteHandler
+	deadLetter     *deadLetterPlan
 
 	mu                sync.Mutex
 	partitions        map[ConsumerPartition]struct{}
@@ -103,6 +107,8 @@ type consumerState struct {
 	pending           int
 	handling          int
 	committing        *offsetCommit
+	deadLetterJob     *deadLetterWork
+	retained          int
 }
 
 // StartConsumer 业务作用：为固定来源的确切 group.id 建立唯一、独立的 Kafka 物理消费客户端。
@@ -124,6 +130,11 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 		return nil, err
 	}
 	config.Routes = nil
+	deadLetter, err := freezeDeadLetter(source.lanes, config, lane.topics)
+	if err != nil {
+		return nil, err
+	}
+	config.DeadLetter = nil
 	source.consumerMu.Lock()
 	defer source.consumerMu.Unlock()
 	if source.admission.Load() {
@@ -145,6 +156,7 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 		changed:        make(chan struct{}),
 		requestTimeout: lane.config.RequestTimeout,
 		routes:         routes,
+		deadLetter:     deadLetter,
 	}
 	start := kgo.NewOffset().AtEnd()
 	switch config.Start {
@@ -292,6 +304,7 @@ func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struc
 	s.queue = nil
 	s.bytes = 0
 	s.member = member
+	s.releaseRetiredEvidence()
 	s.progress = nil
 	s.pending = 0
 	s.notify()
@@ -311,10 +324,15 @@ func (s *consumerState) run() {
 	s.stop(failure)
 	s.mu.Lock()
 	committing := s.committing
+	deadLetter := s.deadLetterJob
 	s.mu.Unlock()
 	if committing != nil {
 		// 已接管的实际提交必须先收到明确回执或未知结果，再关旧消费者连接。
 		<-committing.done
+	}
+	if deadLetter != nil {
+		// 死信的实网投递退出后才释放消费来源，保留原组的确认边界。
+		<-deadLetter.done
 	}
 	s.client.CloseAllowingRebalance()
 	s.mu.Lock()
@@ -344,6 +362,7 @@ func (s *consumerState) poll() error {
 	// 短时间冻结原分配，仅取得记录的真实归属；不允许队列或业务等待阻塞 rebalance。
 	var record *kgo.Record
 	var owner uint64
+	var topicID [16]byte
 	if records := batch.Records(); len(records) == 1 {
 		candidate := records[0]
 		key := ConsumerPartition{Topic: candidate.Topic, Partition: candidate.Partition}
@@ -352,6 +371,13 @@ func (s *consumerState) poll() error {
 			record, owner = candidate, s.assignment
 		}
 		s.mu.Unlock()
+		if s.deadLetter != nil && record != nil {
+			batch.EachTopic(func(topic kgo.FetchTopic) {
+				if topic.Topic == record.Topic {
+					topicID = topic.TopicID
+				}
+			})
+		}
 	}
 	s.client.AllowRebalance()
 	cancel()
@@ -363,15 +389,16 @@ func (s *consumerState) poll() error {
 	if record == nil {
 		return nil
 	}
-	return s.enqueue(record, owner)
+	return s.enqueue(record, owner, topicID)
 }
 
 // enqueue 业务作用：在组内按实际原文字节预留容量，回读者失权后不再占用新的应用额度。
 // 参数说明：
 // - raw：本次原生 Kafka 拉取返回的业务记录。
 // - assignment：拉取时实际持有的分配代次。
+// - topicID：实际 Kafka Fetch 返回的物理主题身份。
 // 返回：成功、失权或停机时返回；记录无法容纳时停止组以保留可重投位置。
-func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64) error {
+func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]byte) error {
 	size, err := committedRecordSize(raw, s.config.MaxBytes)
 	coordinate := ConsumerPartition{Topic: raw.Topic, Partition: raw.Partition}
 	for {
@@ -398,6 +425,7 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64) error {
 				},
 				size:        size,
 				leaderEpoch: raw.LeaderEpoch,
+				topicID:     topicID,
 			})
 			s.bytes += size
 			s.notify()
@@ -440,9 +468,9 @@ func (g *ConsumerGroup) Next(ctx context.Context) (ConsumerRecord, error) {
 			s.mu.Unlock()
 			return ConsumerRecord{}, err
 		}
-		if len(s.queue) != 0 && s.pending < s.config.MaxPending {
+		if len(s.queue) != 0 && s.pending < s.config.MaxPending && s.canRetain(s.queue[0].size) {
 			next := s.queue[0]
-			if err := s.recordProgress(&next.record, next.leaderEpoch); err != nil {
+			if err := s.recordProgress(&next); err != nil {
 				s.stopLocked(err)
 				s.mu.Unlock()
 				return ConsumerRecord{}, err
@@ -488,16 +516,17 @@ func (g *ConsumerGroup) Snapshot() ConsumerSnapshot {
 		})
 	}
 	return ConsumerSnapshot{
-		Group:      s.config.Group,
-		Partitions: partitions,
-		Assignment: s.assignment,
-		Records:    len(s.queue),
-		Bytes:      s.bytes,
-		Pending:    s.pending,
-		Handling:   s.handling,
-		Joined:     !closing && s.partitions != nil,
-		Closing:    closing,
-		Closed:     s.closed,
+		Group:         s.config.Group,
+		Partitions:    partitions,
+		Assignment:    s.assignment,
+		Records:       len(s.queue),
+		Bytes:         s.bytes,
+		Pending:       s.pending,
+		Handling:      s.handling,
+		RetainedBytes: s.retained,
+		Joined:        !closing && s.partitions != nil,
+		Closing:       closing,
+		Closed:        s.closed,
 	}
 }
 
@@ -541,6 +570,7 @@ func (s *consumerState) stopLocked(failure error) {
 	s.queue = nil
 	s.bytes = 0
 	s.member = groupGeneration{}
+	s.releaseRetiredEvidence()
 	s.progress = nil
 	s.pending = 0
 	s.revokeDispatch()

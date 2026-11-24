@@ -1,0 +1,241 @@
+package nafka
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+var (
+	ErrDeadLetterDisabled = errors.New("Kafka dead-letter routing is not configured")
+	ErrDeadLetterBusy     = errors.New("Kafka consumer already owns a dead-letter delivery")
+)
+
+// DeadLetterConfig 固定死信目标后缀、生产 lane 和原文证据的持有额度。
+type DeadLetterConfig struct {
+	Suffix           string
+	Lane             string
+	MaxEvidenceBytes int
+}
+
+type deadLetterPlan struct {
+	suffix string
+	lane   *producerState
+	limit  int
+}
+
+// DeadLetterReason 是写入死信的有限业务结果类别。
+type DeadLetterReason string
+
+const (
+	DeadLetterInvalidRecord DeadLetterReason = "invalid-record"
+	DeadLetterUnmatched     DeadLetterReason = "unmatched-event"
+	DeadLetterHandlerFailed DeadLetterReason = "handler-failed"
+)
+
+// DeadLetterOutcome 保留实际目标回执及其对应的源本地确认。
+type DeadLetterOutcome struct {
+	Delivery           Delivery
+	SourceAcknowledged bool
+}
+
+// DeadLetterReceipt 等待原 owner 接管的物理死信与源记录确认结果。
+type DeadLetterReceipt struct {
+	work *deadLetterWork
+}
+
+type deadLetterWork struct {
+	origin *processingReceipt
+	target string
+	reason DeadLetterReason
+	done   chan struct{}
+	result DeadLetterOutcome
+	err    error
+}
+
+// freezeDeadLetter 业务作用：在创建消费者前固定同一来源的死信范围、真实确认 lane 与证据额度。
+// 参数说明：
+// - lanes：来源自己的冻结生产 lane。
+// - consumer：组的已经校验的订阅和死信选项。
+// - topics：同一来源配置的允许主题。
+// 返回：不跨来源且非递归的死信计划；无配置时返回 nil。
+func freezeDeadLetter(lanes map[string]*Producer, consumer ConsumerConfig, topics map[string]struct{}) (*deadLetterPlan, error) {
+	if consumer.DeadLetter == nil {
+		return nil, nil
+	}
+	options := *consumer.DeadLetter
+	if options.Suffix == "" {
+		options.Suffix = ".DLT"
+	}
+	if options.Lane == "" {
+		options.Lane = DefaultLane
+	}
+	lane := lanes[options.Lane]
+	if lane == nil {
+		return nil, ErrLane
+	}
+	if options.MaxEvidenceBytes == 0 {
+		options.MaxEvidenceBytes = consumer.MaxBytes
+	}
+	if options.MaxEvidenceBytes < consumer.MaxBytes || options.MaxEvidenceBytes > maxCommittedPageBytes {
+		return nil, ErrConfig
+	}
+	for _, topic := range consumer.Topics {
+		if strings.HasSuffix(topic, options.Suffix) {
+			// 死信主题不能回到同一死信流程，避免失败环路无限追加记录。
+			return nil, ErrConfig
+		}
+		if _, ok := topics[topic+options.Suffix]; !ok {
+			return nil, ErrConfig
+		}
+	}
+	return &deadLetterPlan{
+		suffix: options.Suffix,
+		lane:   lane.state,
+		limit:  options.MaxEvidenceBytes,
+	}, nil
+}
+
+// SendDeadLetter 业务作用：从当前分配保有的原始 Kafka 记录发布持久死信。
+// 参数说明：
+// - ctx：本次接管前的等待范围；实际发布之后的物理责任继续保留。
+// - record：该组交付但尚未确认的原记录凭据。
+// - reason：有限的失败类型，业务正文不进入原因字段。
+// 返回：一次独立死信收据；之前已确认、失权或配置不准许时拒绝。
+func (g *ConsumerGroup) SendDeadLetter(ctx context.Context, record ConsumerRecord, reason DeadLetterReason) (*DeadLetterReceipt, error) {
+	if g == nil || g.state == nil {
+		return nil, ErrClosed
+	}
+	if ctx == nil || reason != DeadLetterInvalidRecord && reason != DeadLetterUnmatched && reason != DeadLetterHandlerFailed {
+		return nil, ErrConfig
+	}
+	s := g.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.source.admission.Load() {
+		return nil, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.deadLetter == nil {
+		return nil, ErrDeadLetterDisabled
+	}
+	origin := s.currentReceipt(record)
+	if origin == nil || origin.acknowledged || origin.raw == nil {
+		return nil, ErrConsumerAssignment
+	}
+	if origin.topicID == [16]byte{} {
+		return nil, ErrReadIdentity
+	}
+	if s.deadLetterJob != nil {
+		return nil, ErrDeadLetterBusy
+	}
+	work := &deadLetterWork{
+		origin: origin,
+		target: origin.partition.Topic + s.deadLetter.suffix,
+		reason: reason,
+		done:   make(chan struct{}),
+	}
+	// 死信和普通确认共享同一原始凭据。目标回执到达前不允许其它路径确认这条记录。
+	origin.deadLetter = true
+	s.deadLetterJob = work
+	go s.executeDeadLetter(work)
+	return &DeadLetterReceipt{work: work}, nil
+}
+
+// Wait 业务作用：等待死信物理结果并保留其与源确认之间的区别。
+// 参数说明：
+// - ctx：本次等待范围。
+// 返回：真实目标坐标和源是否仍有权确认；等待取消后仍可重复等待。
+func (r *DeadLetterReceipt) Wait(ctx context.Context) (DeadLetterOutcome, error) {
+	if r == nil || r.work == nil {
+		return DeadLetterOutcome{}, ErrDeadLetterDisabled
+	}
+	if err := waitDone(ctx, r.work.done); err != nil {
+		return DeadLetterOutcome{}, err
+	}
+	return r.work.result, r.work.err
+}
+
+// executeDeadLetter 业务作用：在原组独立维持目标投递，收到 Kafka 实际回执后才尝试确认输入。
+// 参数说明：
+// - work：本次冻结的原始证据、目标和结果槽。
+// 返回：无返回值。写入真实结果，释放原死信任务并按所属分配处理原记录。
+func (s *consumerState) executeDeadLetter(work *deadLetterWork) {
+	ctx, cancel := context.WithTimeout(context.Background(), min(s.requestTimeout, 5*time.Minute))
+	receipt, err := s.submitDeadLetter(ctx, work)
+	cancel()
+	var delivery Delivery
+	if err == nil {
+		// 原生接管后保留真实回执责任，业务等待的取消不能撤销已提交的死信。
+		delivery, err = receipt.Wait(context.Background())
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	origin := work.origin
+	origin.deadLetter = false
+	current := s.assignment == origin.assignment && !s.closing && !s.source.admission.Load()
+	if err == nil {
+		work.result.Delivery = delivery
+		if current {
+			err = s.acknowledgeReceipt(origin)
+			work.result.SourceAcknowledged = err == nil
+		} else {
+			err = ErrConsumerAssignment
+		}
+	}
+	if !current {
+		s.releaseEvidence(origin)
+	}
+	work.err = err
+	s.deadLetterJob = nil
+	close(work.done)
+	s.notify()
+}
+
+// submitDeadLetter 业务作用：使用当前物理来源及目标证据，在实际发送前复验旧分配没有失权。
+// 参数说明：
+// - ctx：元数据、策略和发送准入的共同等待范围。
+// - work：由当前组实际交付的原始记录及目标声明。
+// 返回：实际生产客户端接管的回执；物理身份、策略或分配失效时拒绝。
+func (s *consumerState) submitDeadLetter(ctx context.Context, work *deadLetterWork) (*Receipt, error) {
+	source := Source{state: s.source}
+	lease, err := source.acquireObservation(ctx, work.target, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.release()
+	origin := work.origin
+	identity, err := readTopicIdentity(ctx, lease.client, origin.partition.Topic)
+	if err != nil {
+		return nil, lease.checkOutcome(ctx, err)
+	}
+	if identity.topicID != origin.topicID {
+		return nil, ErrReadIdentity
+	}
+	target, err := inspectDeadLetterTarget(ctx, lease.client, work.target)
+	if err != nil {
+		return nil, lease.checkOutcome(ctx, err)
+	}
+	if target.ClusterID != identity.cluster || target.TopicID == origin.topicID {
+		return nil, ErrReadIdentity
+	}
+	lane := s.deadLetter.lane
+	headers, size, err := prepareDeadLetter(origin, s.source.name, identity.cluster, s.config.Group, work.reason, lane.config.MaxRecordBytes)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 持有原 assignment 门禁至 Kafka 同步接管完成，旧分区不能在撤权后新发布证据。
+	if s.assignment != origin.assignment || s.closing || s.source.admission.Load() {
+		return nil, ErrConsumerAssignment
+	}
+	return lane.enqueuePrepared(ctx, size, func() *kgo.Record {
+		return freezeDeadLetterRecord(work.target, origin.raw, headers)
+	})
+}

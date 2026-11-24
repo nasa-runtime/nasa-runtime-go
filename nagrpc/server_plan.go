@@ -1,0 +1,246 @@
+// Package nagrpc 装配标准 gRPC 服务，并管理 TCP 绑定、接流、健康与实际排干。
+package nagrpc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"reflect"
+	"slices"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+const (
+	MaxServices     = 256
+	MaxMethods      = 4096
+	MaxMessageBytes = 64 << 20
+	MaxActiveRPCs   = 4096
+	MaxDrainTimeout = 2 * time.Minute
+)
+
+var (
+	ErrServerPlan  = errors.New("nagrpc: invalid server plan")
+	ErrService     = errors.New("nagrpc: invalid or duplicate service")
+	ErrServerBind  = errors.New("nagrpc: server bind failed")
+	ErrServerState = errors.New("nagrpc: server lifecycle rejected")
+	ErrServerServe = errors.New("nagrpc: server transport exited")
+)
+
+type ServerConfig struct {
+	Listen                 netip.AddrPort
+	HealthOnly             bool
+	MaxReceiveMessageBytes int
+	MaxSendMessageBytes    int
+	MaxConcurrentRPCs      int
+	DrainTimeout           time.Duration
+}
+
+type Service struct {
+	Descriptor     *grpc.ServiceDesc
+	Implementation any
+}
+
+type ServerPlan struct {
+	state *serverPlanState
+}
+
+type serverPlanState struct {
+	config   ServerConfig
+	services []registeredService
+}
+
+type registeredService struct {
+	descriptor     grpc.ServiceDesc
+	implementation any
+}
+
+// DefaultServerConfig 业务作用：为指定监听地址提供统一的消息、调用和停机预算。
+// 参数说明：
+// - listen：本机 TCP 地址，端口为 0 时由操作系统分配。
+// 返回：尚未绑定的配置。收发各 4 MiB，最多 128 个在途 RPC，排干期限为 20 秒。
+func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
+	return ServerConfig{
+		Listen:                 listen,
+		MaxReceiveMessageBytes: 4 << 20,
+		MaxSendMessageBytes:    4 << 20,
+		MaxConcurrentRPCs:      128,
+		DrainTimeout:           20 * time.Second,
+	}
+}
+
+// NewServerPlan 业务作用：在网络开放前校验并冻结服务路由、标准健康服务与运行限制。
+// 参数说明：
+// - config：监听地址、业务服务模式及共享预算。
+// - services：标准生成服务描述及对应实现，构造期间由调用方保持稳定。
+// 返回：纯内存计划。无业务且未显式选择 HealthOnly、描述冲突或实现类型不满足接口时拒绝。
+func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error) {
+	if !config.Listen.IsValid() || config.MaxReceiveMessageBytes < 1 || config.MaxReceiveMessageBytes > MaxMessageBytes ||
+		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > MaxMessageBytes ||
+		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||
+		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout {
+		return nil, ErrServerPlan
+	}
+	if len(services) > MaxServices || config.HealthOnly != (len(services) == 0) {
+		return nil, ErrService
+	}
+	plan := &serverPlanState{
+		config:   config,
+		services: make([]registeredService, 0, len(services)),
+	}
+	seen := map[string]struct{}{
+		healthpb.Health_ServiceDesc.ServiceName: {},
+	}
+	methodsLeft := MaxMethods
+	for _, service := range services {
+		entry, err := freezeService(service, methodsLeft)
+		if err != nil {
+			return nil, err
+		}
+		name := entry.descriptor.ServiceName
+		if _, exists := seen[name]; exists {
+			return nil, ErrService
+		}
+		seen[name] = struct{}{}
+		methodsLeft -= len(entry.descriptor.Methods) + len(entry.descriptor.Streams)
+		plan.services = append(plan.services, entry)
+	}
+	return &ServerPlan{state: plan}, nil
+}
+
+// freezeService 业务作用：复验生成服务身份及所有方法指针，复制路由材料以隔离调用方后续修改。
+// 参数说明：
+// - service：待登记的单个生成服务描述与接口实现。
+// - methodsLeft：当前计划允许的剩余业务方法数量。
+// 返回：业务方法与流路由完整时返回私有副本。异常实现或方法冲突交付固定错误。
+func freezeService(service Service, methodsLeft int) (registeredService, error) {
+	d := service.Descriptor
+	if d == nil || len(d.ServiceName) > 256 || !protoreflect.FullName(d.ServiceName).IsValid() ||
+		len(d.Methods) > methodsLeft || len(d.Streams) > methodsLeft-len(d.Methods) || len(d.Methods)+len(d.Streams) == 0 {
+		return registeredService{}, ErrService
+	}
+	handler := reflect.TypeOf(d.HandlerType)
+	implementation := reflect.ValueOf(service.Implementation)
+	// grpc-go 注册错误会结束进程，组装前先验证生成接口与实际实现的完整身份。
+	if handler == nil || handler.Kind() != reflect.Pointer || handler.Elem().Kind() != reflect.Interface ||
+		!implementation.IsValid() || !implementation.Type().Implements(handler.Elem()) {
+		return registeredService{}, ErrService
+	}
+	switch implementation.Kind() {
+	case reflect.Pointer, reflect.Chan, reflect.Func, reflect.Map, reflect.Slice, reflect.Interface:
+		if implementation.IsNil() {
+			return registeredService{}, ErrService
+		}
+	}
+	seen := make(map[string]struct{}, len(d.Methods)+len(d.Streams))
+	for _, method := range d.Methods {
+		if method.Handler == nil || !reserveMethodName(seen, method.MethodName) {
+			return registeredService{}, ErrService
+		}
+	}
+	for _, stream := range d.Streams {
+		if stream.Handler == nil || !(stream.ClientStreams || stream.ServerStreams) || !reserveMethodName(seen, stream.StreamName) {
+			return registeredService{}, ErrService
+		}
+	}
+	metadata, _ := d.Metadata.(string)
+	return registeredService{
+		descriptor: grpc.ServiceDesc{
+			ServiceName: d.ServiceName,
+			HandlerType: d.HandlerType,
+			Methods:     slices.Clone(d.Methods),
+			Streams:     slices.Clone(d.Streams),
+			Metadata:    metadata,
+		},
+		implementation: service.Implementation,
+	}, nil
+}
+
+// reserveMethodName 业务作用：为同服务的单次 RPC 与流式 RPC 保留唯一协议路径。
+// 参数说明：
+// - seen：正在冻结的单服务方法集合。
+// - name：生成器提供的 protobuf 方法末段名称。
+// 返回：规范且首次出现的名称获准，冲突与非法名称不加入路由。
+func reserveMethodName(seen map[string]struct{}, name string) bool {
+	if len(name) > 256 || !protoreflect.Name(name).IsValid() {
+		return false
+	}
+	if _, exists := seen[name]; exists {
+		return false
+	}
+	seen[name] = struct{}{}
+	return true
+}
+
+// Bind 业务作用：为冻结计划组装唯一服务 owner 并绑定 TCP 端口，接流资格留待宿主显式激活。
+// 参数说明：
+// - ctx：本次 TCP 绑定的取消和期限。
+// 返回：完成绑定的服务及实际地址。失败时没有发布 RPC，端口冲突保留底层错误供宿主判断。
+func (p *ServerPlan) Bind(ctx context.Context) (*Server, error) {
+	if p == nil || p.state == nil || ctx == nil {
+		return nil, ErrServerPlan
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	plan := p.state
+	state := newBoundServer(plan.config)
+	for i := range plan.services {
+		service := &plan.services[i]
+		state.health.SetServingStatus(service.descriptor.ServiceName, healthpb.HealthCheckResponse_NOT_SERVING)
+		state.rpc.RegisterService(&service.descriptor, service.implementation)
+	}
+	var network net.ListenConfig
+	listener, err := network.Listen(ctx, "tcp", plan.config.Listen.String())
+	if err != nil {
+		state.cancelHealth()
+		return nil, fmt.Errorf("%w: %w", ErrServerBind, err)
+	}
+	// 绑定结束后仍复验宿主取消，失败时马上归还已经取得的端口。
+	if err := ctx.Err(); err != nil {
+		state.cancelHealth()
+		_ = listener.Close()
+		return nil, err
+	}
+	state.listener = listener
+	state.address = listener.Addr().(*net.TCPAddr).AddrPort()
+	return &Server{state: state}, nil
+}
+
+// newBoundServer 业务作用：创建统一的 gRPC 传输、待激活健康状态及 RPC 总额度。
+// 参数说明：
+// - config：已经校验的冻结服务与排干预算。
+// 返回：尚未持有监听器的私有 owner，全部生成方法共享消息和调用限制。
+func newBoundServer(config ServerConfig) *serverState {
+	healthContext, stopHealth := context.WithCancel(context.Background())
+	s := &serverState{
+		config:        config,
+		phase:         Bound,
+		ready:         make(chan struct{}),
+		stopping:      make(chan struct{}),
+		serveDone:     make(chan struct{}),
+		done:          make(chan struct{}),
+		connections:   make(map[*acceptedConnection]struct{}),
+		health:        health.NewServer(),
+		healthContext: healthContext,
+		cancelHealth:  stopHealth,
+	}
+	s.health.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+	s.health.SetServingStatus(healthpb.Health_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_NOT_SERVING)
+	s.rpc = grpc.NewServer(
+		grpc.MaxRecvMsgSize(config.MaxReceiveMessageBytes),
+		grpc.MaxSendMsgSize(config.MaxSendMessageBytes),
+		grpc.MaxConcurrentStreams(uint32(config.MaxConcurrentRPCs)),
+		grpc.WaitForHandlers(true),
+		grpc.UnaryInterceptor(s.unaryRPC),
+		grpc.StreamInterceptor(s.streamRPC),
+	)
+	healthpb.RegisterHealthServer(s.rpc, s.health)
+	return s
+}

@@ -68,6 +68,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `StartReplay(ctx, plan, store, identity, processor)` 在固定范围内读取已提交原文，处理器声明的指纹必须等于冻结计划。省略 `identity` 时按实际 Kafka TopicID 核对资源代次。任务独立于线上组，按计划的限速、分区并行度和在途容量处理。只有回调成功或物理扫描确认空洞后才持久推进。目标副作用与 checkpoint 属于各自系统，回放重开时处理器应按来源物理坐标幂等处理。
 
+使用 MySQL 共享回放进度时，先在预建数据库上执行一次 `Initialize`，再将存储传给 `StartReplay`。接手任务时使用同一数据库和命名空间，并重新提交原冻结计划。会话失去所有权时，回放停止派发，持久进度保留在 MySQL 最后确认的位置。如果目标已成功而进度写入尚未确认，接手方可能再次收到该记录。
+
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。
 
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。

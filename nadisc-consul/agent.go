@@ -86,6 +86,10 @@ func NewAgent(ctx context.Context, client *httpclient.Client, options AgentOptio
 // 返回：完整节点 ID 或相应读取错误，数据中心冲突拒绝授权。
 func (a *Agent) readIdentity(ctx context.Context) (string, error) {
 	data, err := a.request(ctx, http.MethodGet, "/v1/agent/self", nil, nil)
+	if errors.Is(err, ErrRegistrationMissing) {
+		// 身份接口不可用不证明该节点上的任意注册缺席。
+		return "", nadisc.ErrUnavailable
+	}
 	if err != nil {
 		return "", err
 	}

@@ -228,16 +228,27 @@ func (s *registrationState) verifyOwned(ctx context.Context) (bool, error) {
 	if json.Unmarshal(body, &actual) != nil {
 		return false, nadisc.ErrEvidence
 	}
-	metadata, err := projectMetadata(actual.Meta, node, actual.ID)
-	if err != nil {
+	if err := s.verifyRegistration(actual); err != nil {
 		return false, err
+	}
+	return true, nil
+}
+
+// verifyRegistration 业务作用：使用同一冻结声明校验 agent 或目录中的完整实例，避免把传播中的其它记录认作本注册。
+// 参数说明：
+// - actual：原 agent 或同节点目录中读到的实例记录。
+// 返回：标识、服务、实际端点和归属完全匹配时成功，冲突或错误元数据拒绝授权。
+func (s *registrationState) verifyRegistration(actual healthService) error {
+	metadata, err := projectMetadata(actual.Meta, s.agent.node, actual.ID)
+	if err != nil {
+		return err
 	}
 	if actual.ID != s.id || actual.Name != s.service || actual.Address != s.address.Addr().String() || actual.Port != s.address.Port() ||
 		metadata[registrationOwnerKey] != s.owner {
-		// 归属字段可能被保留，仍须确认实际路由端点完整匹配才允许写入。
-		return false, ErrRegistrationOwned
+		// 归属字段可能被保留，仍须确认实际路由端点完整匹配才授予当前操作资格。
+		return ErrRegistrationOwned
 	}
-	return true, nil
+	return nil
 }
 
 // encodeRegistrationMetadata 业务作用：按跨语言的可逆 Consul 键编码保留元数据并固定真正的注册归属。

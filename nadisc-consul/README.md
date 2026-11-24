@@ -10,6 +10,8 @@
 
 `NewAgent` 为服务注册验证一个独立 agent 的节点 ID 和数据中心。`NewRegistration` 生成稳定且归该注册独占的 Service ID，`Register` 创建初始 critical 的检查。`Registered` 回查原身份，可以用于写入结果不确定后的确认。`Deregister` 在原 agent 和实例归属、实际端点均符合声明时注销，已经缺席视为完成。每次操作在同一预算内串行验证和执行。
 
-默认使用三十秒 TTL。应用在有效期内用 `ReportTTL` 刷新本地资格，失去资格时报告 critical。也可以通过 `HTTPHealthCheck` 把探测交给 agent，指定它可达的独立健康 URL、间隔和超时。探测关闭重定向，保留 TLS 证书验证，默认使用 `nasa-runtime-go` 作为 User-Agent。调用者可显式覆盖该请求头。`CheckStatus` 回查原 agent 上自有检查的归属、模式和可读取的 HTTP 时限。目录健康及节点维护状态可通过 `Provider.Observe` 另行确认。
+默认使用三十秒 TTL。应用在有效期内用 `ReportTTL` 刷新本地资格，失去资格时报告 critical。也可以通过 `HTTPHealthCheck` 把探测交给 agent，指定它可达的独立健康 URL、间隔和超时。探测关闭重定向，保留 TLS 证书验证，默认使用 `nasa-runtime-go` 作为 User-Agent。调用者可显式覆盖该请求头。`CheckStatus` 回查原 agent 上自有检查的归属、模式和可读取的 HTTP 时限。
+
+`Inspect` 以原 agent 的自有检查为前提，从显式连接的一致目录确认同一节点、Service ID、发布端点与检查模式。它区分原服务缺席、运行但不健康、维护关闭及完整健康。agent 上的 warning 或 critical 可立即撤回健康证据。目录读取错误或冲突保留错误，不交付健康状态。
 
 把 Service ID 的写入权限交给同一所有者。身份检查和写入通过两个 Consul 请求完成，运维操作应避免并发改写同一记录。

@@ -168,6 +168,13 @@ func (r *Registration) CheckStatus(ctx context.Context) (CheckStatus, error) {
 	if err != nil {
 		return "", err
 	}
+	return check.health()
+}
+
+// health 业务作用：把真实 agent 检查值限制在明确的健康事实域，供就绪裁决使用。
+// 参数说明: 无。
+// 返回：明确 passing、warning 或 critical。缺少、格式错或未知的状态拒绝建立证据。
+func (check agentCheck) health() (CheckStatus, error) {
 	var status CheckStatus
 	if json.Unmarshal(check.Status, &status) != nil {
 		return "", nadisc.ErrEvidence
@@ -195,6 +202,10 @@ func (s *registrationState) verifyCheck(ctx context.Context) (agentCheck, error)
 	body, err := s.agent.request(ctx, http.MethodGet, "/v1/agent/checks", url.Values{
 		"filter": {"CheckID == " + strconv.Quote(s.checkID)},
 	}, nil)
+	if errors.Is(err, ErrRegistrationMissing) {
+		// 检查列表接口不可用时，不能从 HTTP 状态推断原服务或检查缺席。
+		return agentCheck{}, nadisc.ErrUnavailable
+	}
 	if err != nil {
 		return agentCheck{}, err
 	}
@@ -206,10 +217,7 @@ func (s *registrationState) verifyCheck(ctx context.Context) (agentCheck, error)
 		return agentCheck{}, ErrCheckMissing
 	}
 	check, exists := checks[s.checkID]
-	expected := "ttl"
-	if s.http.URL != "" {
-		expected = "http"
-	}
+	expected := s.checkType()
 	// 仍可见的 Service ID 不能证明原 Check ID 属于本服务或仍使用声明的检查模式。
 	if !exists || len(checks) != 1 || check.CheckID != s.checkID || check.ServiceID != s.id || check.ServiceName != s.service || check.Type != expected {
 		return agentCheck{}, ErrCheckConflict
@@ -223,4 +231,14 @@ func (s *registrationState) verifyCheck(ctx context.Context) (agentCheck, error)
 		}
 	}
 	return check, nil
+}
+
+// checkType 业务作用：让 agent 和目录验证采用同一冻结健康协议。
+// 参数说明: 无。
+// 返回：本注册声明的 Consul 检查类型。
+func (s *registrationState) checkType() string {
+	if s.http.URL != "" {
+		return "http"
+	}
+	return "ttl"
 }

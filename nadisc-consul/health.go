@@ -43,8 +43,10 @@ type healthWeight struct {
 }
 
 type healthCheck struct {
+	ID        string `json:"CheckID"`
 	ServiceID string `json:"ServiceID"`
 	Status    string `json:"Status"`
+	Type      string `json:"Type"`
 }
 
 // project 业务作用：把完整 node、service 和 checks 转化为可用的同作用域候选事实。

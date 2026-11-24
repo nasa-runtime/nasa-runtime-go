@@ -63,6 +63,12 @@ func (s *runtimeProfileState) protectNativeFanoutCancellation(ctx context.Contex
 	}
 	if len(fields) == 1 {
 		switch fields[0] {
+		case "MISSING":
+			if scope.reason == "JOB_DELETED" {
+				*pending = nil
+				return "MISSING", 0, nil
+			}
+			return "", 0, *pending
 		case "COORDINATION":
 			*pending = nil
 			return "", 0, ErrFanoutTerminalCoordination

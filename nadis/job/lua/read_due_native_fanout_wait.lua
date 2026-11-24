@@ -59,6 +59,10 @@ for _, name in ipairs({'fanoutIntentDigest', 'fanoutWaitingIntentDigest', 'fanou
         return {'CONTRACT'}
     end
 end
+if deleting and (redis.call('HEXISTS', run, 'fanoutCommittedAt') == 1 or redis.call('HEXISTS', run, 'fanoutCompletionId') == 1) then
+    -- 独立提交材料并未交给原生删除协调，避免覆盖当前仍可能存在的签名责任。
+    return {'CONTRACT'}
+end
 local names = {'runId', 'jobName', 'schedulerQualifier', 'fanoutId', 'snapshotId', 'rootAttempt', 'attemptToken', 'owner'}
 for i, name in ipairs(names) do
     if field(run, name, #ARGV[i]) ~= ARGV[i] then

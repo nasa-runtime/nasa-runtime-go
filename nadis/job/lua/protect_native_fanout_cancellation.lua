@@ -34,15 +34,23 @@ local function integer(value)
 end
 
 local requested = #ARGV == 13 and (ARGV[13] == 'CANCEL_REQUESTED' or ARGV[13] == 'JOB_DELETED')
+local deleting = requested and ARGV[13] == 'JOB_DELETED'
 if #KEYS ~= 3 or (#ARGV ~= 12 and not requested) then
     return {'RECORD'}
 end
 local kind = redis.call('TYPE', root).ok
 if kind == 'none' then
-    return {'COORDINATION'}
+    return {deleting and 'MISSING' or 'COORDINATION'}
 end
 if kind ~= 'hash' then
     return {'RECORD'}
+end
+if redis.call('HEXISTS', root, 'nativeAbsentCreationDeletedAt') == 1 then
+    -- 缺席屏障只是该原尝试的保护责任，沿原删除证明采用，不能将其当作可执行桶。
+    return {deleting and 'MISSING' or 'COORDINATION'}
+end
+if redis.call('HEXISTS', root, 'nativeAbsentCreationTimeoutAt') == 1 then
+    return {'COORDINATION'}
 end
 for i, name in ipairs({'fanoutId', 'rootRunId', 'rootAttempt', 'rootJobName', 'rootScheduleShard', 'schedulerQualifier', 'shardTotal', 'snapshotId'}) do
     if field(name, #ARGV[i]) ~= ARGV[i] then

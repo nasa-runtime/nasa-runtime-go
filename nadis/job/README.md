@@ -1483,7 +1483,9 @@ fresh `NewReceivedStartRequest`、`Start`、当前执行载荷加载、`Renew`�
 
 普通 `WAITING_CHILDREN` 到达固定截止时，`SweepWaiting` 核对原等待 Run、索引和真实原生桶提交，在桶内开启 `CANCELLING` 并记录 `WAIT_TIMEOUT`。`CancellationsProtected` 统计本次关闭，`CancellationsAdopted` 统计此前已经关闭且沿用原取消原因的根。根看门在后续轮次推进分片，实际结束后才把普通根回填为失败。终态与缺桶继续由当前原协调流程处理。
 
-`monitor.SweepDeleted(ctx, shard)` 接续普通删除收敛的一轮原生 Fanout 候选。它复验当前删除 fence、reaping 与原等待截止，再为已建立的同一桶发布 `JOB_DELETED` 并推进首个有界取消批次。根看门接续剩余范围。已持久的桶终态沿其原结果回填普通根，对账成功后开放原固定回收期限。删除收敛使用持久任务定义，本地 Handler 可以已经注销。缺席桶保留普通等待及其删除责任，结果计入 `AdvanceRequired`。
+`monitor.SweepDeleted(ctx, shard)` 接续普通删除收敛的一轮原生 Fanout 候选。它复验当前删除 fence、reaping 与原等待截止，再为已建立的同一桶发布 `JOB_DELETED` 并推进首个有界取消批次。根看门接续剩余范围。已持久的桶终态沿其原结果回填普通根，对账成功后开放原固定回收期限。删除收敛使用持久任务定义，本地 Handler 可以已经注销。
+
+桶缺席且原分片和执行索引均已退出时，`SweepDeleted` 先持久封闭该尝试的原桶键，阻止迟到的原生创建。普通槽再按当前删除 fence 完成 `JOB_DELETED`，然后按串行资格交接队首。`AbsencesProtected` 统计已确认的缺席保护。`ReadFanoutRoot` 将该保护视为没有物理根，保护键固定保留。
 
 `profile.ResumeFanoutInitialDelivery(ctx, root)` 在原桶已完整提交且普通根仍处于原等待期限内时，沿原计划投递一批。首批恢复核对原准备与等待证据，已有完整前缀时复用持久计划和证明。发布前复验原分片正文和普通根当前等待，使用同一批次摘要与持久账。并发已经完整发布的同一批次可只读采用。持久阶段未决时保留原批次责任。到期根看门会恢复一个待发批次，然后按当前游标处理能力等待。若桶已完整提交而普通根仍停在创建态，看门先按原提交和 fence 完成等待交接。原等待截止从首次提交时刻起算，后续看门再发布首批。
 

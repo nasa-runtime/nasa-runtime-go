@@ -4,7 +4,8 @@
 
 local maximum = 9007199254740991
 local root, queue, completion, definition = KEYS[1], KEYS[5], KEYS[6], KEYS[7]
-local nativeAbsence = #ARGV == 26 and ARGV[21] == 'NATIVE_ABSENT'
+local nativeDeletedAbsence = #ARGV == 27 and ARGV[21] == 'NATIVE_ABSENT_DELETE'
+local nativeAbsence = nativeDeletedAbsence or #ARGV == 26 and ARGV[21] == 'NATIVE_ABSENT'
 local hasCreationProof = #ARGV == 23 or #ARGV == 24 and ARGV[24] == 'OBSERVE'
 local nativeCreationCancel = hasCreationProof and ARGV[21] == 'NATIVE_CREATION_CANCEL'
 local nativeCreation = nativeAbsence or nativeCreationCancel or hasCreationProof and ARGV[21] == 'NATIVE_CREATION'
@@ -99,19 +100,27 @@ if field(root, 'attempt', 16) ~= ARGV[3] or field(definition, 'jobName', #ARGV[8
     return {overLimit and 'LIMIT' or 'STALE'}
 end
 if nativeCreation then
-    if (nativeCreationCancel and bucketState ~= 'CANCELLED')
-            or (not nativeCreationCancel and (bucketState ~= 'FAILED' or errorType ~= 'FANOUT_CREATE_TIMEOUT')) or #ARGV[22] ~= 32
+    if ((nativeCreationCancel or nativeDeletedAbsence) and bucketState ~= 'CANCELLED')
+            or (nativeDeletedAbsence and (errorType ~= 'JOB_DELETED' or (ARGV[27] ~= 'FANOUT_CREATING' and ARGV[27] ~= 'WAITING_CHILDREN')))
+            or (not nativeCreationCancel and not nativeDeletedAbsence and (bucketState ~= 'FAILED' or errorType ~= 'FANOUT_CREATE_TIMEOUT')) or #ARGV[22] ~= 32
             or not string.match(ARGV[22], '^[0-9a-f]+$')
             or (nativeAbsence and (#ARGV[23] ~= 64 or not string.match(ARGV[23], '^[0-9a-f]+$')))
             or (not nativeAbsence and not string.match(ARGV[23], '^[0-9]+%-[0-9]+$'))
             or field(root, 'snapshotId', 32) ~= ARGV[22] then
         return {'INTENT_MISMATCH'}
     end
-    -- 原生创建失败只回填共同普通账，不采用混有独立提交、等待材料的记录。
-    for _, name in ipairs({'fanoutIntentDigest', 'fanoutWaitingIntentDigest', 'fanoutCommitIntentDigest', 'waitDeadlineAt'}) do
+    -- 原生缺席或创建终态只回填共同普通账，混有独立签名的记录须沿原协调链处理。
+    for _, name in ipairs({'fanoutIntentDigest', 'fanoutWaitingIntentDigest', 'fanoutCommitIntentDigest'}) do
         if redis.call('HEXISTS', root, name) == 1 then
             return {'INTENT_MISMATCH'}
         end
+    end
+    if (not nativeDeletedAbsence or ARGV[27] == 'FANOUT_CREATING') and redis.call('HEXISTS', root, 'waitDeadlineAt') == 1 then
+        return {'INTENT_MISMATCH'}
+    end
+    if nativeDeletedAbsence and (redis.call('HEXISTS', root, 'fanoutCommittedAt') == 1
+            or redis.call('HEXISTS', root, 'fanoutCompletionId') == 1 or redis.call('HEXISTS', root, 'fanoutRootCancelIntentDigest') == 1) then
+        return {'INTENT_MISMATCH'}
     end
 end
 local runRevision = integer(field(root, 'definitionRevision', 16))
@@ -148,7 +157,8 @@ if state == 'SUCCEEDED' or state == 'FAILED' or state == 'CANCELLED' then
     local finishedText, expireText = string.format('%.0f', finished), string.format('%.0f', finished + retention)
     if not pending and not completed and not event then
         -- 另一运行时的同一终态沿原结果只读采用。Java 把 FanoutID 用作摘要，Rust 保留原取消原因。
-        local nativeExpired = nativeCreation and not nativeCreationCancel and summary == 'fanout root was not committed before create deadline'
+        local nativeExpired = nativeCreation and not nativeCreationCancel and not nativeDeletedAbsence
+            and summary == 'fanout root was not committed before create deadline'
         local nativeCutoff = nativeExpired and integer(field(root, 'createDeadlineAt', 16))
         if summary ~= ARGV[7] and summary ~= ARGV[2] and (not nativeCutoff or nativeCutoff <= 0 or finished < nativeCutoff) then
             return {'INTENT_MISMATCH'}
@@ -179,7 +189,7 @@ end
 if state ~= 'FANOUT_CREATING' and state ~= 'WAITING_CHILDREN' then
     return {'STATE_MISMATCH'}
 end
-if nativeCreation and state ~= 'FANOUT_CREATING' then
+if nativeDeletedAbsence and state ~= ARGV[27] or nativeCreation and not nativeDeletedAbsence and state ~= 'FANOUT_CREATING' then
     return {'STATE_MISMATCH'}
 end
 if pending or completed or event then
@@ -197,10 +207,17 @@ if nativeCreation then
     local owner = field(root, 'owner', 386)
     local token = integer(field(root, 'attemptToken', 16))
     local fence = integer(field(KEYS[9], ARGV[8], 16))
-    -- 普通创建仍须属于同一原尝试。普通可见或队列索引残留表示半完成，不能借超时开放队首。
-    if overLimit or not owner or not string.match(owner, '^[^:]+:[^:]+:[^:]+$') or not token or token <= 0
+    local ownerMatches = (state == 'WAITING_CHILDREN' and owner == '')
+            or (state == 'FANOUT_CREATING' and owner and string.match(owner, '^[^:]+:[^:]+:[^:]+$'))
+    -- 普通创建或等待仍须属于同一原尝试。半完成的可见及队列坐标不能开放新的串行队首。
+    if overLimit or not ownerMatches or not token or token <= 0
             or not fence or fence < token or redis.call('ZSCORE', KEYS[4], ARGV[1]) or redis.call('ZSCORE', queue, ARGV[1]) then
         return {overLimit and 'LIMIT' or 'STORAGE_MISMATCH'}
+    end
+    if nativeDeletedAbsence and ((jobState ~= 'DELETED' and runRevision > deleted)
+            or redis.call('SISMEMBER', KEYS[10], ARGV[8]) == 0) then
+        -- 缺席保护已经持久，仍须复验普通槽的删除权威才能结束当前尝试。
+        return {'STALE'}
     end
     -- 缺桶时库内只有同一原尝试的保护，原时间或普通执行权变化后不能用它结束其它责任。
     if nativeAbsence and (ordinaryDeadline ~= integer(ARGV[24]) or now < ordinaryDeadline

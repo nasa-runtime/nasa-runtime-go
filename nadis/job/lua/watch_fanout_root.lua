@@ -73,7 +73,8 @@ if rootKind == 'none' then
     redis.call('ZREM', watch, ARGV[1])
     return {'NOT_FOUND', nowText}
 end
-if ARGV[6] == '' and redis.call('HEXISTS', root, 'nativeAbsentCreationTimeoutAt') == 1
+if ARGV[6] == '' and (redis.call('HEXISTS', root, 'nativeAbsentCreationTimeoutAt') == 1
+        or redis.call('HEXISTS', root, 'nativeAbsentCreationDeletedAt') == 1)
         and redis.call('HSTRLEN', root, 'fanoutId') == 32 and redis.call('HGET', root, 'fanoutId') == ARGV[1]
         and redis.call('HSTRLEN', root, 'expireAt') == 16 and redis.call('HGET', root, 'expireAt') == '9007199254740991'
         and redis.call('HEXISTS', root, 'snapshotId') == 0 and redis.call('PTTL', root) == -1 then

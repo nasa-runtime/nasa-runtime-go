@@ -129,6 +129,7 @@ type nativeFanoutWaitingProof struct {
 	protected  int64
 	bucketAt   int64
 	intent     string
+	deleted    bool
 }
 
 type nativeFanoutWaitingProgress struct {
@@ -280,21 +281,26 @@ func (s *runtimeProfileState) readDueNativeFanoutRun(ctx context.Context, k *Key
 		}
 		cutoff = strconv.FormatInt(due, 10)
 	}
-	intent := framedJobDigest(run.Qualifier, run.Namespace, run.FanoutID, run.RunID, run.JobName, attempt,
-		run.SnapshotID, strconv.FormatInt(total, 10), cutoff, run.AttemptToken, run.Owner)
+	identity := []string{run.Qualifier, run.Namespace, run.FanoutID, run.RunID, run.JobName, attempt,
+		run.SnapshotID, strconv.FormatInt(total, 10), cutoff, run.AttemptToken, run.Owner}
+	if deleted {
+		identity = append(identity, "JOB_DELETED", state)
+	}
+	intent := framedJobDigest(identity...)
 	return &nativeFanoutWaitingProof{
 		shardTotal: total,
 		ordinaryAt: now,
 		due:        due,
 		intent:     hex.EncodeToString(intent[:]),
+		deleted:    deleted,
 	}, nil
 }
 
-// sealMissingNativeFanout 业务作用：在原桶确实为空时持久阻断迟到的原生创建，并确认该保护属于当前原尝试。
+// sealMissingNativeFanout 业务作用：以当前原超时或删除尝试在空桶持久封闭原生创建。
 // 参数说明：
 // - ctx：两槽共享的实际期限。
 // - k：原桶键派生入口。
-// - run：原普通创建身份及截止。
+// - run：原普通创建或子任务等待的身份。
 // - proof：原普通时刻、原分片范围与稳定保护摘要，确认后保存桶时刻。
 // - budget：取得普通快照前剩余的跨槽时限。
 // - pending：发送异常时用来保留可能的桶保护。
@@ -320,8 +326,11 @@ func (s *runtimeProfileState) sealMissingNativeFanout(ctx context.Context, k *Ke
 	drift := s.description.Config.ClockDriftAllowanceMillis
 	args := []any{
 		run.FanoutID, run.RunID, strconv.FormatInt(int64(run.RootAttempt), 10), run.JobName, strconv.FormatUint(uint64(run.Shard), 10),
-		run.Qualifier, strconv.FormatInt(proof.shardTotal, 10), strconv.FormatInt(run.CreateDeadlineAt, 10), run.SnapshotID, proof.intent,
+		run.Qualifier, strconv.FormatInt(proof.shardTotal, 10), strconv.FormatInt(proof.due, 10), run.SnapshotID, proof.intent,
 		strconv.FormatInt(proof.ordinaryAt, 10), strconv.FormatInt(drift, 10), strconv.FormatInt(budget, 10),
+	}
+	if proof.deleted {
+		args = append(args, "JOB_DELETED")
 	}
 	if err := layoutCallContext(ctx); err != nil {
 		return err
@@ -329,7 +338,7 @@ func (s *runtimeProfileState) sealMissingNativeFanout(ctx context.Context, k *Ke
 	if fanoutControlContextClosed(ctx) {
 		return ErrFanoutRootWatchClosed
 	}
-	// 保护只在原桶全范围无实际执行事实时生效。此处确认之前不能向普通槽发布失败或交接队首。
+	// 原范围无执行事实才可持久封闭缺席桶。普通槽在确认保护前保留原结果与串行权威。
 	*pending = ErrFanoutRootWatchUnknown
 	raw, err := s.layout.source.client.Eval(ctx, sealAbsentNativeFanoutCreationScript, keys, args...).Result()
 	if err != nil {
@@ -356,7 +365,7 @@ func (s *runtimeProfileState) sealMissingNativeFanout(ctx context.Context, k *Ke
 	}
 	protected, protectedErr := fanoutDueNumber(fields[1])
 	now, nowErr := fanoutDueNumber(fields[2])
-	if protectedErr != nil || nowErr != nil || protected <= 0 || protected > now || run.CreateDeadlineAt-protected > drift ||
+	if protectedErr != nil || nowErr != nil || protected <= 0 || protected > now || proof.due-protected > drift ||
 		proof.ordinaryAt-now > drift || now-proof.ordinaryAt > budget+drift || fields[0] == "OK" && protected != now {
 		return *pending
 	}
@@ -365,11 +374,11 @@ func (s *runtimeProfileState) sealMissingNativeFanout(ctx context.Context, k *Ke
 	return nil
 }
 
-// finishProtectedNativeAbsence 业务作用：采用已持久缺席保护，将同一原生普通创建收敛为失败并按原槽合同交接队首。
+// finishProtectedNativeAbsence 业务作用：按已持久的原超时或删除缺席保护完成同一普通尝试，并由原槽交接队首。
 // 参数说明：
 // - ctx：原扫描的剩余期限。
 // - k：原普通槽的键派生入口。
-// - run：仍由当前创建尝试持有的普通根。
+// - run：仍由当前创建或等待尝试持有的普通根。
 // - proof：已经确认的同一桶缺席保护。
 // - budget：两槽交接的上界。
 // - pending：普通终态曾经送出后的可能责任。
@@ -393,20 +402,33 @@ func (s *runtimeProfileState) finishProtectedNativeAbsence(ctx context.Context, 
 			RedisNow:          proof.bucketAt,
 		},
 	}
+	if proof.deleted {
+		terminal.description.State = FanoutRootCancelled
+		terminal.description.ErrorType = "JOB_DELETED"
+		terminal.description.CancelReason = "JOB_DELETED"
+	}
 	keys, args, outcome, err := s.fanoutRootFinishPacket(k, terminal, budget)
 	if err != nil {
 		return err
 	}
 	digest := framedJobDigest(args[12].(string), proof.intent)
 	args[12] = hex.EncodeToString(digest[:])
-	args = append(args, "NATIVE_ABSENT", run.SnapshotID, proof.intent, strconv.FormatInt(run.CreateDeadlineAt, 10), run.AttemptToken, run.Owner)
+	if proof.deleted {
+		state, err := run.State.WireName()
+		if err != nil {
+			return ErrFanoutRootFinishInput
+		}
+		args = append(args, "NATIVE_ABSENT_DELETE", run.SnapshotID, proof.intent, strconv.FormatInt(proof.due, 10), run.AttemptToken, run.Owner, state)
+	} else {
+		args = append(args, "NATIVE_ABSENT", run.SnapshotID, proof.intent, strconv.FormatInt(proof.due, 10), run.AttemptToken, run.Owner)
+	}
 	if err := layoutCallContext(ctx); err != nil {
 		return err
 	}
 	if fanoutControlContextClosed(ctx) {
 		return ErrFanoutRootFinishClosed
 	}
-	// 普通槽仍须原子复验原 owner、attemptToken 和创建截止，先完成本 Run 再释放任何串行队首。
+	// 先复验原 owner、token、截止及当前删除权威，完成本 Run 后才释放串行队首。
 	*pending = ErrFanoutRootFinishUnknown
 	raw, err := s.layout.source.client.Eval(ctx, finishFanoutRootScript, keys, args...).Result()
 	if err != nil {

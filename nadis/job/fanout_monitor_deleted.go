@@ -13,6 +13,7 @@ type FanoutDeletedSweepResult struct {
 	AdvanceRequired        int
 	CancellationsProtected int
 	CancellationsAdopted   int
+	AbsencesProtected      int
 	OrdinaryFinished       int
 	Reconciled             int
 }
@@ -74,11 +75,17 @@ func (s *fanoutMonitorState) sweepDeletedFanout(ctx context.Context, layout *Lay
 	}
 	run := *ordinary.description
 	code, err := s.profile.state.protectDeletedFanout(ctx, run)
+	if code == "ABSENT" {
+		result.AbsencesProtected++
+	}
 	switch err {
 	case nil:
-		if code == "OK" {
+		switch code {
+		case "ABSENT":
+			result.OrdinaryFinished++
+		case "OK":
 			result.CancellationsProtected++
-		} else {
+		case "ADOPTED":
 			result.CancellationsAdopted++
 		}
 		return nil
@@ -124,7 +131,7 @@ func (s *runtimeProfileState) protectDeletedFanout(ctx context.Context, run RunR
 		return "", err
 	}
 	// 删除 fence 当前成立后才向桶发送关闭意图，跨槽目标仍须复验同一原尝试和快照。
-	return s.startNativeFanoutCancellation(ctx, nativeFanoutCancellationScope{
+	code, err := s.startNativeFanoutCancellation(ctx, nativeFanoutCancellationScope{
 		run:      run,
 		total:    proof.shardTotal,
 		due:      proof.due,
@@ -132,6 +139,48 @@ func (s *runtimeProfileState) protectDeletedFanout(ctx context.Context, run RunR
 		budget:   budget,
 		reason:   "JOB_DELETED",
 	})
+	if err != nil || code != "MISSING" {
+		return code, err
+	}
+	return s.finishDeletedNativeAbsence(ctx, k, run, proof, budget)
+}
+
+// finishDeletedNativeAbsence 业务作用：原生桶实际缺席时先封闭同一尝试的原物理范围，再按删除 fence 完成普通根。
+// 参数说明：
+// - ctx：已经取得来源额度的原调用期限。
+// - k：原私有布局的键派生入口。
+// - run：经普通槽复验的当前删除尝试。
+// - proof：普通删除仍覆盖该尝试的证据及原截止。
+// - budget：当前两槽操作共用的时钟间隔预算。
+// 返回：已确认的缺席保护和普通结果；任一写入未知时保留已经建立的责任并停止新处理。
+func (s *runtimeProfileState) finishDeletedNativeAbsence(ctx context.Context, k *Keyspace, run RunRecordDescription,
+	proof *nativeFanoutWaitingProof, budget int64,
+) (code string, err error) {
+	var pending error
+	completed := false
+	defer func() {
+		if !completed {
+			_ = recover()
+			err = pending
+			if err == nil {
+				err = ErrFanoutRootWatchVerification
+			}
+		}
+		switch err {
+		case ErrFanoutRootWatchUnknown, ErrFanoutInitialDeliveryUnsettled, ErrFanoutRootFinishUnknown:
+			// 原桶保护或普通结束可能已经写入，先关闭新动作，再保留当前阶段责任。
+			protectFanoutHandlerUnsettled(ctx, true)
+			protectOrdinaryUnknown(ctx, err)
+		}
+	}()
+	err = s.sealMissingNativeFanout(ctx, k, run, proof, budget, &pending)
+	if err == nil {
+		// 普通写入即使未知也须保留先前的持久屏障，阻止迟到的创建。
+		code = "ABSENT"
+		err = s.finishProtectedNativeAbsence(ctx, k, run, proof, budget, &pending)
+	}
+	completed = true
+	return code, err
 }
 
 // finishDeletedFanout 业务作用：采用已建立原生桶的终态，在普通删除任务无需本地 Handler 时完成原结果与对账。

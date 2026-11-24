@@ -53,12 +53,35 @@ func discoveryCredentials(authority string, mode TLSMode, config *tls.Config, al
 			return nil, ErrDiscoveryTLS
 		}
 	}
-	tlsConfig := config.Clone()
+	tlsConfig := cloneDiscoveryTLSConfig(config)
 	tlsConfig.MinVersion = max(tlsConfig.MinVersion, tls.VersionTLS12)
 	if tlsConfig.MaxVersion != 0 && tlsConfig.MaxVersion < tlsConfig.MinVersion {
 		return nil, ErrDiscoveryTLS
 	}
 	tlsConfig.NextProtos = []string{"h2"}
+	verify := tlsConfig.VerifyConnection
+	tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		// 即使底层允许兼容模式，未协商 HTTP/2 的 TLS 连接也不能作为受管 gRPC 通道。
+		if state.NegotiatedProtocol != "h2" {
+			return errTLSALPN
+		}
+		if verify != nil {
+			return verify(state)
+		}
+		return nil
+	}
+	return discoveryTLSCredentials{
+		TransportCredentials: credentials.NewTLS(tlsConfig),
+		serverName:           serverName,
+	}, nil
+}
+
+// cloneDiscoveryTLSConfig 业务作用：为连接池或单次拨号固定完整信任材料，避免外部改写证书或信任根。
+// 参数说明：
+// - config：宿主的固定 TLS 参数和材料。
+// 返回：独立配置，私钥实现与受信回调仍由宿主维持稳定。
+func cloneDiscoveryTLSConfig(config *tls.Config) *tls.Config {
+	tlsConfig := config.Clone()
 	tlsConfig.CipherSuites = slices.Clone(tlsConfig.CipherSuites)
 	tlsConfig.CurvePreferences = slices.Clone(tlsConfig.CurvePreferences)
 	if tlsConfig.RootCAs != nil {
@@ -79,21 +102,7 @@ func discoveryCredentials(authority string, mode TLSMode, config *tls.Config, al
 		certificate.SupportedSignatureAlgorithms = slices.Clone(certificate.SupportedSignatureAlgorithms)
 		certificate.Leaf = nil
 	}
-	verify := tlsConfig.VerifyConnection
-	tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
-		// 即使底层允许兼容模式，未协商 HTTP/2 的 TLS 连接也不能作为受管 gRPC 通道。
-		if state.NegotiatedProtocol != "h2" {
-			return errTLSALPN
-		}
-		if verify != nil {
-			return verify(state)
-		}
-		return nil
-	}
-	return discoveryTLSCredentials{
-		TransportCredentials: credentials.NewTLS(tlsConfig),
-		serverName:           serverName,
-	}, nil
+	return tlsConfig
 }
 
 // ClientHandshake 业务作用：使用固定的证书验证名完成握手，保留业务协议 authority 供 HTTP/2 路由。

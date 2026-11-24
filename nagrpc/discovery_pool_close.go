@@ -65,6 +65,8 @@ func (p *DiscoveryPool) Retire(instance DiscoveryInstance) error {
 	var conn *grpc.ClientConn
 	if entry := s.entries[id]; entry != nil {
 		conn = s.retireLocked(entry)
+	} else {
+		delete(s.failures, id)
 	}
 	s.mu.Unlock()
 	s.closeConnection(conn)
@@ -113,6 +115,7 @@ func (s *discoveryPoolState) beginClose() {
 			connections = append(connections, conn)
 		}
 	}
+	clear(s.failures)
 	s.mu.Unlock()
 	if len(connections) != 0 {
 		go func() {
@@ -130,6 +133,7 @@ func (s *discoveryPoolState) beginClose() {
 func (s *discoveryPoolState) retireLocked(entry *discoveryPoolEntry) *grpc.ClientConn {
 	entry.retired = true
 	delete(s.entries, entry.id)
+	delete(s.failures, entry.id)
 	s.signalMonitor()
 	if entry.cancel != nil {
 		entry.cancel()

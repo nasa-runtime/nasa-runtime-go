@@ -19,11 +19,13 @@ var (
 
 // DiscoveryPoolOptions 固定池的拨号策略、总责任容量和单次实际握手预算。
 type DiscoveryPoolOptions struct {
-	Dial             DiscoveryDialOptions
-	MaxConnections   int
-	DialTimeout      time.Duration
-	IdleTimeout      time.Duration
-	MaxConnectionAge time.Duration
+	Dial                  DiscoveryDialOptions
+	MaxConnections        int
+	DialTimeout           time.Duration
+	IdleTimeout           time.Duration
+	MaxConnectionAge      time.Duration
+	InitialConnectBackoff time.Duration
+	MaxConnectBackoff     time.Duration
 }
 
 // DiscoveryPool 管理已有发现证据对应的实际连接，独立记录握手和借用责任。
@@ -35,6 +37,7 @@ type discoveryPoolState struct {
 	mu          sync.Mutex
 	options     DiscoveryPoolOptions
 	entries     map[discoveryInstanceID]*discoveryPoolEntry
+	failures    map[discoveryInstanceID]discoveryDialFailure
 	remaining   int
 	closed      bool
 	monitorDone bool
@@ -52,11 +55,12 @@ type discoveryPoolEntry struct {
 	err     error
 	born    time.Time
 	idle    time.Time
+	retry   time.Duration
 }
 
 // NewDiscoveryPool 业务作用：冻结共享连接的信任策略，并限制同时存在的握手、连接和退役责任。
 // 参数说明：
-// - options：拨号策略、池容量与时间边界。零值采用 16 连接、5 秒握手、30 秒空闲及 5 分钟总寿命。
+// - options：拨号策略、池容量和时间边界。零值采用 16 连接、5 秒握手、30 秒空闲、5 分钟总寿命和 100 毫秒至 5 秒退避。
 // 返回：独立连接池，容量超过 1024 或期限超过一小时等无效计划拒绝，不拨号。
 func NewDiscoveryPool(options DiscoveryPoolOptions) (*DiscoveryPool, error) {
 	if options.MaxConnections == 0 {
@@ -71,8 +75,15 @@ func NewDiscoveryPool(options DiscoveryPoolOptions) (*DiscoveryPool, error) {
 	if options.MaxConnectionAge == 0 {
 		options.MaxConnectionAge = 5 * time.Minute
 	}
+	if options.InitialConnectBackoff == 0 {
+		options.InitialConnectBackoff = 100 * time.Millisecond
+	}
+	if options.MaxConnectBackoff == 0 {
+		options.MaxConnectBackoff = 5 * time.Second
+	}
 	if options.MaxConnections < 1 || options.MaxConnections > 1024 || options.DialTimeout <= 0 || options.DialTimeout > time.Hour ||
-		options.IdleTimeout <= 0 || options.IdleTimeout > time.Hour || options.MaxConnectionAge <= 0 || options.MaxConnectionAge > time.Hour {
+		options.IdleTimeout <= 0 || options.IdleTimeout > time.Hour || options.MaxConnectionAge <= 0 || options.MaxConnectionAge > time.Hour ||
+		options.InitialConnectBackoff <= 0 || options.InitialConnectBackoff > options.MaxConnectBackoff || options.MaxConnectBackoff > time.Hour {
 		return nil, ErrDiscoveryPoolOptions
 	}
 	if options.Dial.TLS != nil {
@@ -87,10 +98,11 @@ func NewDiscoveryPool(options DiscoveryPoolOptions) (*DiscoveryPool, error) {
 	}
 	options.Dial.AllowedAuthorities = slices.Clone(options.Dial.AllowedAuthorities)
 	state := &discoveryPoolState{
-		options: options,
-		entries: make(map[discoveryInstanceID]*discoveryPoolEntry),
-		wake:    make(chan struct{}, 1),
-		done:    make(chan struct{}),
+		options:  options,
+		entries:  make(map[discoveryInstanceID]*discoveryPoolEntry),
+		failures: make(map[discoveryInstanceID]discoveryDialFailure),
+		wake:     make(chan struct{}, 1),
+		done:     make(chan struct{}),
 	}
 	go state.monitorConnections()
 	return &DiscoveryPool{state: state}, nil
@@ -210,11 +222,17 @@ func (s *discoveryPoolState) openEntry(ctx context.Context, id discoveryInstance
 			s.mu.Unlock()
 			return nil, err
 		}
+		retry, err := s.reserveBackoffLocked(id)
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
 		dialCtx, cancel := context.WithTimeout(context.Background(), s.options.DialTimeout)
 		entry := &discoveryPoolEntry{
 			id:     id,
 			ready:  make(chan struct{}),
 			cancel: cancel,
+			retry:  retry,
 		}
 		// 先计入原拨号责任再交付等待通道，某个等待者退出不能启动重复握手。
 		s.remaining++
@@ -242,10 +260,14 @@ func (s *discoveryPoolState) dial(ctx context.Context, cancel context.CancelFunc
 	if entry.retired {
 		entry.err = ErrDiscoveryRetired
 	} else if err != nil {
-		// 拨号失败保留给原有等待者，后续请求可以重新准备。
+		// 原拨号及部分通道已经退出，此刻才起算冷却，排队等待者不能立即重放原尝试。
 		entry.retired = true
 		delete(s.entries, entry.id)
+		failure := s.failures[entry.id]
+		failure.until = time.Now().Add(entry.retry)
+		s.failures[entry.id] = failure
 	} else {
+		delete(s.failures, entry.id)
 		entry.born = time.Now()
 		entry.idle = entry.born
 		s.signalMonitor()

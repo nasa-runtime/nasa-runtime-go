@@ -49,6 +49,7 @@ type serverState struct {
 	phase         Phase
 	active        int
 	connections   map[*acceptedConnection]struct{}
+	methods       map[string]*methodAdmission
 	forced        bool
 	err           error
 }

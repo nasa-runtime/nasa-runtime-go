@@ -177,21 +177,32 @@ func (o TLSAcceptorOwner) Publish(candidate TLSAcceptor) error {
 // - ctx：gRPC 传输交付的实际 RPC 上下文。
 // 返回：已验证客户端叶证书的 sha256:<hex> 指纹与 true；明文、单向 TLS 或无验证证据时返回空值与 false。
 func PeerPrincipal(ctx context.Context) (string, bool) {
-	if ctx == nil {
+	leaf := verifiedPeerLeaf(ctx)
+	if leaf == nil {
 		return "", false
+	}
+	digest := sha256.Sum256(leaf.Raw)
+	return "sha256:" + hex.EncodeToString(digest[:]), true
+}
+
+// verifiedPeerLeaf 业务作用：给传输准入和业务身份统一提供握手已验证的客户端叶证书。
+// 参数说明：
+// - ctx：原 gRPC 传输上下文。
+// 返回：存在由 TLS 验证的真实客户端链时返回叶证书，其余情况返回 nil。
+func verifiedPeerLeaf(ctx context.Context) *x509.Certificate {
+	if ctx == nil {
+		return nil
 	}
 	p, ok := peer.FromContext(ctx)
 	if !ok || p == nil {
-		return "", false
+		return nil
 	}
 	info, ok := p.AuthInfo.(credentials.TLSInfo)
 	// 只采用握手验证后的证书链，客户端自报 metadata 不具备身份效力。
 	if !ok || len(info.State.VerifiedChains) == 0 || len(info.State.VerifiedChains[0]) == 0 {
-		return "", false
+		return nil
 	}
-	leaf := info.State.VerifiedChains[0][0]
-	digest := sha256.Sum256(leaf.Raw)
-	return "sha256:" + hex.EncodeToString(digest[:]), true
+	return info.State.VerifiedChains[0][0]
 }
 
 // validAt 业务作用：在准备、绑定或发布时复验候选证书链仍满足相同时间门禁。

@@ -41,6 +41,14 @@ if err := server.Activate(ctx); err != nil {
 
 默认关闭反射。仅健康服务的监听器不可同时启用反射。描述目录最多 256 个文件，序列化后最多 8 MiB，导入路径最多累计访问 4096 次。同一监听器的反射流、普通调用和其它流使用统一的消息、并发和排干限制。
 
+## 方法准入
+
+`ServerConfig.MethodPolicies` 使用完整生成方法路径（例如 `/orders.v1.OrderService/Reserve`）。业务、health 和已启用反射的实际方法可以配置 `MethodPolicy`。计划冻结策略，尚未装配的路径在绑定前被拒绝。
+
+`RequirePeerIdentity` 在读取业务消息前要求当前连接已经通过 mTLS 客户端证书验证，拒绝返回 `Unauthenticated`。`MaxConcurrentRPCs` 为该方法分配独立的在途上限，零值使用监听器共享上限。流式调用持有额度到实际退出，包括处理取消和运行 `defer` 的时间。
+
+`RequestsPerSecond` 和 `Burst` 同时配置，初始令牌数等于 `Burst`。速率、突发和并发只限制本次绑定的节点。只有通过开放状态、身份和容量门禁的调用才消费令牌，容量或速率不足返回 `ResourceExhausted`。
+
 ## 限制与停机
 
 默认收发消息各为 4 MiB，单连接的并发流和所有连接合计的在途 RPC 均限制为 128。业务单次调用和三种流式调用共享总容量。处理器及其 `defer` 完成后才归还额度。容量用尽返回 `ResourceExhausted`，已关闭的新调用返回 `Unavailable`。

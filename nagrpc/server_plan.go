@@ -42,6 +42,7 @@ type ServerConfig struct {
 	MaxSendMessageBytes    int
 	MaxConcurrentRPCs      int
 	DrainTimeout           time.Duration
+	MethodPolicies         map[string]MethodPolicy
 	TLS                    TLSAcceptor
 	TLSOwner               TLSAcceptorOwner
 }
@@ -130,6 +131,11 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 		}
 		plan.reflection = directory
 	}
+	policies, err := freezeMethodPolicies(config, plan.services)
+	if err != nil {
+		return nil, err
+	}
+	plan.config.MethodPolicies = policies
 	return &ServerPlan{state: plan}, nil
 }
 
@@ -258,6 +264,7 @@ func newBoundServer(config ServerConfig) *serverState {
 		serveDone:     make(chan struct{}),
 		done:          make(chan struct{}),
 		connections:   make(map[*acceptedConnection]struct{}),
+		methods:       newMethodAdmission(config.MethodPolicies),
 		health:        health.NewServer(),
 		healthContext: healthContext,
 		cancelHealth:  stopHealth,
@@ -274,6 +281,9 @@ func newBoundServer(config ServerConfig) *serverState {
 	}
 	if transport := serverCredentials(config); transport != nil {
 		options = append(options, grpc.Creds(transport))
+	}
+	if len(s.methods) != 0 {
+		options = append(options, grpc.InTapHandle(s.checkPeerAdmission))
 	}
 	s.rpc = grpc.NewServer(options...)
 	healthpb.RegisterHealthServer(s.rpc, s.health)

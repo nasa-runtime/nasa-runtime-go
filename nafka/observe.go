@@ -289,8 +289,24 @@ func readTopicIdentity(ctx context.Context, client *kgo.Client, topic string) (t
 // - timestamp：Kafka ListOffsets 的最早或最新选择器。
 // 返回：该分区的单个非负位置；错位、错误或缺少 read_committed 支持时拒绝。
 func readCommittedOffset(ctx context.Context, client *kgo.Client, topic string, partition, epoch int32, timestamp int64) (int64, error) {
+	return readKafkaOffset(ctx, client, topic, partition, epoch, timestamp, 1, false)
+}
+
+// readKafkaOffset 业务作用：向实际 leader 请求固定分区代次的物理或已提交位置。
+// 参数说明：
+// - ctx：同源请求共用的实际预算。
+// - client：固定来源的原生 Kafka 客户端。
+// - topic：已核实的确切主题名。
+// - partition：目标分区。
+// - epoch：查询必须适用的实际 leader epoch。
+// - timestamp：最早、最新或非负时间戳选择器。
+// - isolation：请求物理高水位或已提交数据边界。
+// - allowMissing：时间戳没有命中时是否允许实际 offset -1。
+// 返回：单个经身份、协议和错误码核对的位置。没有得到确定响应时返回分类错误。
+func readKafkaOffset(ctx context.Context, client *kgo.Client, topic string, partition, epoch int32,
+	timestamp int64, isolation int8, allowMissing bool) (int64, error) {
 	request := kmsg.NewPtrListOffsetsRequest()
-	request.IsolationLevel = 1
+	request.IsolationLevel = isolation
 	coordinate := kmsg.NewListOffsetsRequestTopicPartition()
 	coordinate.Partition = partition
 	coordinate.CurrentLeaderEpoch = epoch
@@ -308,7 +324,8 @@ func readCommittedOffset(ctx context.Context, client *kgo.Client, topic string, 
 		return 0, ErrObservation
 	}
 	observed := item.Partitions[0]
-	if observed.Partition != partition || observed.ErrorCode != 0 || observed.Offset < 0 {
+	if observed.Partition != partition || observed.ErrorCode != 0 ||
+		observed.Offset < 0 && (!allowMissing || observed.Offset != -1) {
 		return 0, ErrObservation
 	}
 	return observed.Offset, nil

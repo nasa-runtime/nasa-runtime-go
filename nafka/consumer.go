@@ -245,9 +245,7 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 // - sourceTopics：来源已冻结的主题范围。
 // 返回：独立的已核对配置，否则返回 ErrConfig。
 func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}) (ConsumerConfig, error) {
-	group := config.Group
-	if group == "" || !utf8.ValidString(group) || blankEvent(group) || len(group) > 1024 ||
-		group[0] <= 0x20 || group[len(group)-1] <= 0x20 || strings.ContainsRune(group, 0) ||
+	if !validConsumerGroup(config.Group) ||
 		len(config.Topics) == 0 || len(config.Topics) > 256 || config.Start > ConsumerCommitted ||
 		config.Unmatched > ConsumerRecordDeadLetter || config.InvalidRecord > ConsumerRecordDeadLetter ||
 		config.Tombstones > ConsumerTombstoneDeadLetter {
@@ -274,6 +272,15 @@ func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}) (Co
 		}
 	}
 	return config, nil
+}
+
+// validConsumerGroup 业务作用：让订阅、固定分配及位点查询统一使用确切的 Kafka 组身份。
+// 参数说明：
+// - group：业务提供的原始组名。
+// 返回：可按原文字节使用的合法非空身份。
+func validConsumerGroup(group string) bool {
+	return group != "" && utf8.ValidString(group) && !blankEvent(group) && len(group) <= 1024 &&
+		group[0] > 0x20 && group[len(group)-1] > 0x20 && !strings.ContainsRune(group, 0)
 }
 
 // onAssigned 业务作用：在真实分配后发布新的消费代次，旧代次的原文不能从队列交付。

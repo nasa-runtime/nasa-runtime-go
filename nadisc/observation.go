@@ -85,6 +85,22 @@ func NewObservation(scope Scope, policy Policy) (*Observation, error) {
 	if !validIdentity(scope.Qualifier, 128) || !validIdentity(scope.Service, 512) {
 		return nil, ErrConfig
 	}
+	policy, err := normalizePolicy(policy)
+	if err != nil {
+		return nil, err
+	}
+	return &Observation{
+		scope:      scope,
+		policy:     policy,
+		generation: 1,
+	}, nil
+}
+
+// normalizePolicy 业务作用：为直接观察和具名来源统一冻结证据寿命及容量。
+// 参数说明：
+// - policy：宿主提供的观察策略。
+// 返回：经过缺省填充的有效策略；越界输入拒绝，不修改任何现有观察。
+func normalizePolicy(policy Policy) (Policy, error) {
 	if policy.MaxAge == 0 {
 		policy.MaxAge = 15 * time.Second
 	}
@@ -96,13 +112,9 @@ func NewObservation(scope Scope, policy Policy) (*Observation, error) {
 	}
 	if policy.MaxAge < 0 || policy.MaxAge > time.Hour || policy.StaleIfError < 0 || policy.StaleIfError > time.Hour ||
 		policy.MaxInstances < 0 || policy.MaxInstances > 4096 || policy.MaxBytes < 0 || policy.MaxBytes > 16<<20 {
-		return nil, ErrConfig
+		return Policy{}, ErrConfig
 	}
-	return &Observation{
-		scope:      scope,
-		policy:     policy,
-		generation: 1,
-	}, nil
+	return policy, nil
 }
 
 // Begin 业务作用：给一次新外部读取登记有序资格，较早的迟到应答不能覆盖已经采用的后续证据。

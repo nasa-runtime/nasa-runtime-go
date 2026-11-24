@@ -51,24 +51,26 @@ type GRPCRegistrationOptions struct {
 	Provider      GRPCRegistrationProvider
 	Service       string
 	AdvertiseHost string
+	Health        *GRPCRegistrationHealthOptions
 }
 
 type serviceGRPCRegistration struct {
 	grpc            *serviceGRPC
 	options         GRPCRegistrationOptions
+	health          *grpcRegistrationHealth
 	readiness       ReadinessContributor
 	listenerReady   chan struct{}
 	retired         chan struct{}
 	startupDeadline time.Time
 
-	mu             sync.Mutex
-	stopping       bool
-	attempted      bool
-	finished       bool
-	watching       bool
-	cancelRegister context.CancelFunc
-	stopCtx        context.Context
-	cancelStop     context.CancelFunc
+	mu           sync.Mutex
+	stopping     bool
+	attempted    bool
+	finished     bool
+	watching     bool
+	cancelActive context.CancelFunc
+	stopCtx      context.Context
+	cancelStop   context.CancelFunc
 }
 
 // newServiceGRPCRegistration 业务作用：在启动前冻结监听器外部注册的来源、逻辑名和地址策略。
@@ -92,15 +94,21 @@ func newServiceGRPCRegistration(grpc *serviceGRPC, options GRPCRegistrationOptio
 		}
 		options.AdvertiseHost = host
 	}
+	health, err := prepareGRPCRegistrationHealth(options.Provider, options.Health)
+	if err != nil {
+		return nil, err
+	}
+	options.Health = nil
 	return &serviceGRPCRegistration{
 		grpc:          grpc,
 		options:       options,
+		health:        health,
 		listenerReady: make(chan struct{}),
 		retired:       make(chan struct{}),
 	}, nil
 }
 
-// run 业务作用：在真实接流后注册固定端点，实际确认后才使应用取得注册就绪。
+// run 业务作用：在真实接流后注册固定端点，实际确认后才使应用取得注册就绪并开始可选回查。
 // 参数说明：
 // - ctx：受管任务组的生命周期取消。
 // 返回：进入停机时摘流原实例。启动期限、注册失败和摘流不确定性由原应用记录。
@@ -134,9 +142,11 @@ func (r *serviceGRPCRegistration) run(ctx context.Context) (err error) {
 		Host:     host,
 		Endpoint: endpoint,
 	}
-	startup, cancel := context.WithDeadline(ctx, r.startupDeadline)
+	lifetime, stopActive := context.WithCancel(ctx)
+	defer stopActive()
+	startup, cancel := context.WithDeadline(lifetime, r.startupDeadline)
 	defer cancel()
-	if err := r.beginRegistration(startup, cancel); err != nil {
+	if err := r.beginRegistration(startup, stopActive); err != nil {
 		return err
 	}
 	defer func() {
@@ -169,6 +179,9 @@ func (r *serviceGRPCRegistration) run(ctx context.Context) (err error) {
 	if err := r.readiness.Observe(DependencyReady, ReadinessHealthy); err != nil {
 		return err
 	}
+	if r.health != nil {
+		return r.monitorHealth(lifetime, info)
+	}
 	select {
 	case <-ctx.Done():
 	case <-app.Stopping():
@@ -196,7 +209,7 @@ func (r *serviceGRPCRegistration) failStartup(cause error) {
 // beginRegistration 业务作用：在共享生命周期与实例状态下登记可能产生外部副作用的唯一注册尝试。
 // 参数说明：
 // - ctx：绑定原启动截止时间的注册预算。
-// - cancel：撤销该注册阶段的实际取消权。
+// - cancel：撤销该注册及后续回查的实际取消权。
 // 返回：仍有运行权并取得注册责任时返回 nil。失权或期限耗尽时不授权外部动作。
 func (r *serviceGRPCRegistration) beginRegistration(ctx context.Context, cancel context.CancelFunc) error {
 	gate := r.grpc.application.gate
@@ -212,11 +225,11 @@ func (r *serviceGRPCRegistration) beginRegistration(ctx context.Context, cancel 
 		return errors.Join(ErrGRPCRegistration, err)
 	}
 	r.attempted = true
-	r.cancelRegister = cancel
+	r.cancelActive = cancel
 	return nil
 }
 
-// stopBeforeTransport 业务作用：先停止新注册，给原实例一次受限的摘流机会。
+// stopBeforeTransport 业务作用：先停止新注册和回查，给原实例一次受限的摘流机会。
 // 参数说明: 无。
 // 返回：已有外部登记未真实结束时为 true，监督者将在完成或子预算耗尽后停止原监听器。
 func (r *serviceGRPCRegistration) stopBeforeTransport() bool {
@@ -227,8 +240,8 @@ func (r *serviceGRPCRegistration) stopBeforeTransport() bool {
 	if !r.attempted || r.finished {
 		return false
 	}
-	if r.cancelRegister != nil {
-		r.cancelRegister()
+	if r.cancelActive != nil {
+		r.cancelActive()
 	}
 	ctx := r.stopScopeLocked(parent)
 	if !r.watching {
@@ -303,7 +316,7 @@ func (r *serviceGRPCRegistration) finishDeregistration() {
 	r.mu.Lock()
 	cancel := r.cancelStop
 	r.finished = true
-	r.cancelRegister = nil
+	r.cancelActive = nil
 	close(r.retired)
 	r.mu.Unlock()
 	cancel()

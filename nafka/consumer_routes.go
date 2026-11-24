@@ -140,7 +140,7 @@ func freezeConsumerRoutes(topics []string, routes []ConsumerRoute) (map[consumer
 	return frozen, nil
 }
 
-// DispatchNext 业务作用：从实际分配读取一条记录，按冻结路由解码并处理，只有成功且仍有分区权限时确认。
+// DispatchNext 业务作用：同分区依交付顺序串行处理，跨分区可并行，只有成功且仍有分区权限时确认。
 // 参数说明：
 // - ctx：当前拉取和处理共用的取消范围。
 // 返回：已处理并本地确认的原记录；失败时返回原记录和脱敏分类，交付位置保留未确认。
@@ -155,14 +155,11 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	if len(s.routes) == 0 {
 		return ConsumerRecord{}, ErrConsumerRoute
 	}
-	if err := s.admitDispatch(ctx); err != nil {
-		return ConsumerRecord{}, err
-	}
-	defer s.finishDispatch()
-	record, err := g.Next(ctx)
+	record, err := g.next(ctx, true)
 	if err != nil {
 		return ConsumerRecord{}, err
 	}
+	defer s.finishDispatch(record.ConsumerPartition)
 	declaration, err := ParseWireRoute(record.Headers)
 	if err != nil {
 		return record, err
@@ -198,34 +195,81 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	return record, g.acknowledge(ctx, record)
 }
 
-// admitDispatch 业务作用：在取出记录前预留处理责任，跨分配代次限制仍在运行的业务代码。
+// deliverableIndex 业务作用：在组锁内为原文读取或有序派发选择下一条可交付的原文。
 // 参数说明：
-// - ctx：业务调用的当前等待范围。
-// 返回：可以开始派发时成功；关闭或处理量达到上限时拒绝，队列记录仍可继续领取。
-func (s *consumerState) admitDispatch(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closing || s.source.admission.Load() {
-		return ErrClosed
+// - dispatch：是否选取可开始新回调的分区。
+// 返回：选中的队列下标；待确认容量已满或当前没有可交付记录时返回 -1。
+func (s *consumerState) deliverableIndex(dispatch bool) int {
+	if len(s.queue) == 0 || s.pending >= s.config.MaxPending {
+		return -1
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if !dispatch {
+		if s.canRetain(s.queue[0].size) {
+			return 0
+		}
+		return -1
 	}
-	if s.handling >= s.config.MaxPending {
-		return ErrCapacity
+	for index, item := range s.queue {
+		if _, busy := s.dispatching[item.record.ConsumerPartition]; busy {
+			continue
+		}
+		if s.canRetain(item.size) {
+			return index
+		}
+		// 证据空间不足时保留队首，避免同分区跳过前置记录。
+		return -1
 	}
-	s.handling++
-	return nil
+	return -1
 }
 
 // finishDispatch 业务作用：业务函数实际返回后归还派发责任，等待中的关闭才可继续。
-// 参数说明: 无。
+// 参数说明：
+// - partition：该回调实际占用的分区。
 // 返回：无返回值。通知这一代或后续代的等待方可以观察释放。
-func (s *consumerState) finishDispatch() {
+func (s *consumerState) finishDispatch(partition ConsumerPartition) {
 	s.mu.Lock()
-	s.handling--
+	// 撤销分配只取消上下文，必须等原回调真实退出才允许复得此分区的处理权。
+	delete(s.dispatching, partition)
 	s.notify()
 	s.mu.Unlock()
+}
+
+// syncDispatchFetch 业务作用：唯一拉取者让含待交付记录或实际处理中记录的分区暂停原生拉取。
+// 参数说明：
+// - paused：上轮已应用到当前 Kafka 客户端的分区集合。
+// 返回：本轮应用后的暂停集合。没有排队记录且没有实际回调的分区可以继续拉取。
+func (s *consumerState) syncDispatchFetch(paused map[ConsumerPartition]struct{}) map[ConsumerPartition]struct{} {
+	s.mu.Lock()
+	wanted := make(map[ConsumerPartition]struct{}, len(s.queue)+len(s.dispatching))
+	for _, queued := range s.queue {
+		wanted[queued.record.ConsumerPartition] = struct{}{}
+	}
+	for partition := range s.dispatching {
+		// 原回调仍在运行时保留暂停，避免组重新取得同一分区后积压堵住其它分区。
+		wanted[partition] = struct{}{}
+	}
+	s.mu.Unlock()
+
+	pause := make(map[string][]int32)
+	resume := make(map[string][]int32)
+	for partition := range wanted {
+		if _, alreadyPaused := paused[partition]; !alreadyPaused {
+			pause[partition.Topic] = append(pause[partition.Topic], partition.Partition)
+		}
+	}
+	for partition := range paused {
+		if _, stillNeeded := wanted[partition]; !stillNeeded {
+			resume[partition.Topic] = append(resume[partition.Topic], partition.Partition)
+		}
+	}
+	// 先限制有积压的分区，再恢复可用分区，避免慢回调反复填满共享字节和记录额度。
+	if len(pause) != 0 {
+		s.client.PauseFetchPartitions(pause)
+	}
+	if len(resume) != 0 {
+		s.client.ResumeFetchPartitions(resume)
+	}
+	return wanted
 }
 
 // dispatchAuthority 业务作用：在执行业务处理前复验原始记录仍属于当前物理分配。

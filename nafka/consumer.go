@@ -105,7 +105,7 @@ type consumerState struct {
 	member            groupGeneration
 	progress          map[ConsumerPartition]*partitionProgress
 	pending           int
-	handling          int
+	dispatching       map[ConsumerPartition]struct{}
 	committing        *offsetCommit
 	deadLetterJob     *deadLetterWork
 	retained          int
@@ -314,8 +314,12 @@ func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struc
 // 参数说明: 无。
 // 返回：无返回值。先回收真实消费者，再释放相同组名的本地占用。
 func (s *consumerState) run() {
+	var paused map[ConsumerPartition]struct{}
 	var failure error
 	for s.ctx.Err() == nil {
+		if len(s.routes) != 0 {
+			paused = s.syncDispatchFetch(paused)
+		}
 		failure = s.poll()
 		if failure != nil {
 			break
@@ -336,7 +340,7 @@ func (s *consumerState) run() {
 	}
 	s.client.CloseAllowingRebalance()
 	s.mu.Lock()
-	for s.handling != 0 {
+	for len(s.dispatching) != 0 {
 		// 用户处理函数可能晚于取消退出；离组以后仍保留原 owner，不能让新组重叠处理。
 		changed := s.changed
 		s.mu.Unlock()
@@ -447,6 +451,15 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 // - ctx：等待一次记录的范围。
 // 返回：原文与交付代次；无可用记录时等待，关闭、调用取消或组失败时返回分类错误。
 func (g *ConsumerGroup) Next(ctx context.Context) (ConsumerRecord, error) {
+	return g.next(ctx, false)
+}
+
+// next 业务作用：在组锁内交付当前记录，类型化派发同时取得该分区的独占处理责任。
+// 参数说明：
+// - ctx：本次等待原文和处理责任的范围。
+// - dispatch：是否必须为回调保留分区直到实际退出。
+// 返回：属于当前分配的原文；等待取消、容量已用完或原组退场时返回对应状态。
+func (g *ConsumerGroup) next(ctx context.Context, dispatch bool) (ConsumerRecord, error) {
 	if g == nil || g.state == nil {
 		return ConsumerRecord{}, ErrClosed
 	}
@@ -468,15 +481,30 @@ func (g *ConsumerGroup) Next(ctx context.Context) (ConsumerRecord, error) {
 			s.mu.Unlock()
 			return ConsumerRecord{}, err
 		}
-		if len(s.queue) != 0 && s.pending < s.config.MaxPending && s.canRetain(s.queue[0].size) {
-			next := s.queue[0]
+		if dispatch && len(s.dispatching) >= s.config.MaxPending {
+			s.mu.Unlock()
+			return ConsumerRecord{}, ErrCapacity
+		}
+		if index := s.deliverableIndex(dispatch); index >= 0 {
+			next := s.queue[index]
 			if err := s.recordProgress(&next); err != nil {
 				s.stopLocked(err)
 				s.mu.Unlock()
 				return ConsumerRecord{}, err
 			}
-			s.queue[0] = queuedConsumerRecord{}
-			s.queue = s.queue[1:]
+			if dispatch {
+				// 先登记分区责任再交付，以免同分区的下一个回调与当前处理重叠。
+				if s.dispatching == nil {
+					s.dispatching = make(map[ConsumerPartition]struct{})
+				}
+				s.dispatching[next.record.ConsumerPartition] = struct{}{}
+			}
+			if index == 0 {
+				s.queue[0] = queuedConsumerRecord{}
+				s.queue = s.queue[1:]
+			} else {
+				s.queue = slices.Delete(s.queue, index, index+1)
+			}
 			s.bytes -= next.size
 			s.notify()
 			s.mu.Unlock()
@@ -522,7 +550,7 @@ func (g *ConsumerGroup) Snapshot() ConsumerSnapshot {
 		Records:       len(s.queue),
 		Bytes:         s.bytes,
 		Pending:       s.pending,
-		Handling:      s.handling,
+		Handling:      len(s.dispatching),
 		RetainedBytes: s.retained,
 		Joined:        !closing && s.partitions != nil,
 		Closing:       closing,

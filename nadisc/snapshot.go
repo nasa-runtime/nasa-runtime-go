@@ -114,7 +114,7 @@ func freezeMembers(instances []Instance, policy Policy) (*snapshotData, error) {
 	addresses := make(map[string]struct{}, len(instances))
 	remaining := policy.MaxBytes
 	for _, instance := range instances {
-		host, ok := canonicalMemberHost(instance.Host)
+		host, ok := CanonicalHost(instance.Host)
 		if !ok || !validIdentity(instance.ID, 512) || instance.Port == 0 || instance.Weight < 0 || math.IsNaN(instance.Weight) || math.IsInf(instance.Weight, 0) {
 			return nil, ErrEvidence
 		}
@@ -143,11 +143,11 @@ func freezeMembers(instances []Instance, policy Policy) (*snapshotData, error) {
 	return data, nil
 }
 
-// canonicalMemberHost 业务作用：生成服务内唯一物理主机身份，避免大小写及地址别名绕过重复检查。
+// CanonicalHost 业务作用：生成服务内唯一物理主机身份，避免大小写及地址别名绕过重复检查。
 // 参数说明：
 // - value：后端提供的单个 DNS 主机名或 IP。
 // 返回：规范 DNS 或 IP 以及是否有效。通配、组播、区域标识或无效标签拒绝，不解析 DNS。
-func canonicalMemberHost(value string) (string, bool) {
+func CanonicalHost(value string) (string, bool) {
 	if value == "" || len(value) > 254 {
 		return "", false
 	}

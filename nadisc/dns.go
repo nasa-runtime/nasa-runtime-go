@@ -53,7 +53,7 @@ func NewDNSProvider(resolver DNSResolver, bindings map[string]DNSTarget) (*DNSPr
 	}
 	frozen := make(map[string]DNSTarget, len(bindings))
 	for service, target := range bindings {
-		host, ok := canonicalMemberHost(target.Host)
+		host, ok := CanonicalHost(target.Host)
 		if !ok || target.Port == 0 || !validLocalService(service) {
 			return nil, ErrConfig
 		}

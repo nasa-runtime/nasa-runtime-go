@@ -81,6 +81,7 @@ Detailed component references below are currently Chinese.
 | [nagrpc](nagrpc/README.md) | `nasa/nagrpc` | gRPC service registration, pre-binding, health, TLS and mTLS, scoped reflection, shared RPC limits, and handler drain |
 | [nanacos](nanacos/README.md) | `nasa/nanacos` | Scoped Nacos naming queries, ephemeral registration, renewal, and deregistration |
 | [nadisc](nadisc/README.md) | `nasa/nadisc` | Scoped discovery evidence, freshness, revocation, and submission admission |
+| [nadisc-consul](nadisc-consul/README.md) | `nasa/nadisc-consul` | Consul consistent health discovery, datacenter scoping, and ACL completeness |
 | [naopenapi](naopenapi/README.md) | `nasa/naopenapi` | Bounded deterministic OpenAPI 3.1 with explicit schemas, parameters and responses; naweb binds the original directory and policy generation, napp exposes a minimal managed document resource |
 | [natx-sqlite](natx-sqlite/README.md) | `nasa/natx-sqlite` | Linux/macOS file authority, bounded pool, SQL, transactions, storage pressure, fixed maintenance, independent backups and restore to a new file; Mapper not yet exposed |
 | [hystrix](hystrix/README.md) | `nasa/hystrix` | Concurrency isolation, wait timeouts and metrics stream |

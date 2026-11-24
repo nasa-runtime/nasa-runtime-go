@@ -61,7 +61,7 @@ func (s *fanoutMonitorState) sweepLease(ctx context.Context, due *FanoutDueSnaps
 		return err
 	}
 	var definition *Definition
-	binding, err := s.catalog.Resolve(lease.description.WorkerName)
+	binding, err := s.resolveSweepWorker(lease.description.WorkerName)
 	switch err {
 	case nil:
 		definition = &Definition{state: binding.Declaration.state.definition}

@@ -3304,7 +3304,7 @@ Snapshot的Started和Active表示生命期责任，Calling表示尚未真实返�
 
 `profile.NewRuntimeNode(bindings, subscription, ordinaryWorkers, fanoutWorkers)`把冻结的本地Handler计划装配成单生命期`RuntimeNode`，适用于普通任务、Fanout接收端以及两角色共存的进程。两角色复用一份完整Registry、唯一节点心跳及共同业务总容量；Worker容量、物理任务唯一责任、任务未决和心跳未决继续各自保留。
 
-含 Fanout Worker 的节点在就绪后按 `MinScanIntervalMillis` 推进原布局的普通删除、具有本地普通定义的等待、Fanout 根、回执、Ready、租约和回收。每个调度分片和桶使用有界调用，来源暂忙时由下一轮接续。未知持久动作关闭节点准入，并在真实控制调用退出后结束排干。
+节点在就绪后按 `MinScanIntervalMillis` 推进原布局的普通删除、具有本地普通定义的等待、Fanout 根、回执、Ready、租约和回收。仅注册普通 Handler 的节点也参与跨槽协调。开放 Fanout 根的过期租约恢复需要对应 Worker 的执行配置，取消专用租约回收可以依据已有的取消根进行。需要兼容候选的分派等待具有原 Worker 声明的节点推进。每个调度分片和桶使用有界调用，来源暂忙时由下一轮接续。未知持久动作关闭节点准入，并在真实控制调用退出后结束排干。
 
 节点的固定信号 Worker 可以在原节点窗口内等待同一通知的当前 Ready 时刻，并有限次重新观察。等待期间不占用 Source 额度或业务许可，停止和订阅换代会阻止后续受理。领取时若同一分片的唤醒次数和持久可见点已经推进，分片身份与同槽 Ready 索引仍须完整一致，旧观察才会返回 `STALE_READY` 并保留当前分派。
 

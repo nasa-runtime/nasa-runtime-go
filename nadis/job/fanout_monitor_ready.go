@@ -118,6 +118,10 @@ func (s *fanoutMonitorState) resolveExhaustedReady(ctx context.Context, layout *
 		return nil
 	}
 	snapshot, err := s.compatibleSweepSnapshot(ctx, root)
+	if err == ErrHandlerNotFound {
+		// 缺少原 Worker 声明时保留当前分派，继续协调同桶的其它分片。
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -141,6 +145,11 @@ func (s *fanoutMonitorState) resolveExhaustedReady(ctx context.Context, layout *
 // 返回：已知改派、重开、能力等待或待处置，未知写入保持未决。
 func (s *fanoutMonitorState) resolveExhaustedCapacity(ctx context.Context, layout *Layout, root *FanoutRootRecord, shard *FanoutShardRecord, ready *FanoutReadyPromotionRequest, result *FanoutReadySweepResult) error {
 	snapshot, err := s.compatibleSweepSnapshot(ctx, root)
+	if err == ErrHandlerNotFound {
+		// 缺少原 Worker 声明不能把当前容量等待认定为目标失联或确认重开。
+		result.CapacityPending++
+		return nil
+	}
 	if err != nil {
 		return err
 	}

@@ -64,7 +64,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 	work = context.WithValue(work, ordinaryWorkAdmissionKey{}, s.admission)
 	hbctx, cancelHeartbeat := context.WithCancel(context.WithoutCancel(ctx))
 	heartbeat := s.startRuntimeNodeChild(hbctx, registered, (&HeartbeatLoop{state: s.heartbeat}).Run)
-	var dispatchRun, signalRun, maintenanceRun, fanoutControlRun func(context.Context) error
+	var dispatchRun, signalRun, maintenanceRun func(context.Context) error
 	if s.dispatch != nil {
 		dispatchRun = (&DispatchLoop{state: s.dispatch}).Run
 	}
@@ -74,13 +74,10 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 	if s.maintenance != nil {
 		maintenanceRun = (&MaintenanceLoop{state: s.maintenance}).Run
 	}
-	if s.fanoutMonitor != nil {
-		fanoutControlRun = s.runFanoutControl
-	}
 	dispatch := s.startRuntimeNodeChild(work, ready, dispatchRun)
 	signals := s.startRuntimeNodeChild(work, ready, signalRun)
 	maintenance := s.startRuntimeNodeChild(work, ready, maintenanceRun)
-	fanoutControl := s.startRuntimeNodeChild(work, ready, fanoutControlRun)
+	fanoutControl := s.startRuntimeNodeChild(work, ready, s.runFanoutControl)
 	startup := s.startRuntimeNodeCall(ctx, func(callctx context.Context) error {
 		return s.runtimeStartup(callctx, registered, ready)
 	})

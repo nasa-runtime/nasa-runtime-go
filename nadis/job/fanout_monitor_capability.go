@@ -98,7 +98,7 @@ func (s *fanoutMonitorState) deliverPendingSweepAssignment(ctx context.Context, 
 // 返回：是否已经逐个处置本批的候选及原错误。缺少相容 Worker 时保留当前游标。
 func (s *fanoutMonitorState) routeWaitingFanoutBatch(ctx context.Context, layout *Layout, root *FanoutRootRecord, batch *FanoutCapabilityBatch, result *FanoutRootSweepResult) (bool, error) {
 	v := root.description
-	binding, err := s.catalog.Resolve(v.WorkerName)
+	binding, err := s.resolveSweepWorker(v.WorkerName)
 	if err == ErrHandlerNotFound {
 		result.MissingWorker++
 		return false, nil

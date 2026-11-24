@@ -3,6 +3,7 @@ package job
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 )
 
@@ -45,6 +46,14 @@ func (p *RuntimeProfile) NewFanoutMonitor(catalog *FanoutHandlerCatalog) (*Fanou
 	if catalog == nil || catalog.state == nil || catalog.state.profile != p.state {
 		return nil, ErrFanoutMonitorInput
 	}
+	return p.newFanoutMonitor(catalog.state)
+}
+
+// newFanoutMonitor 业务作用：为当前节点保留同一布局的跨槽协调责任，可由仅注册普通任务的节点使用。
+// 参数说明：
+// - catalog：已校验同源的 Fanout Worker 目录，可缺席。
+// 返回：具备公共协调能力的未启动监视器。需要 Worker 合同的动作仍须校验具体本地声明。
+func (p *RuntimeProfile) newFanoutMonitor(catalog *fanoutHandlerCatalogState) (*FanoutMonitor, error) {
 	p = &RuntimeProfile{state: p.state}
 	receipts, err := p.NewFanoutReceiptRetrier()
 	if err != nil {
@@ -54,12 +63,15 @@ func (p *RuntimeProfile) NewFanoutMonitor(catalog *FanoutHandlerCatalog) (*Fanou
 	if err != nil {
 		return nil, err
 	}
-	return &FanoutMonitor{state: &fanoutMonitorState{
+	state := &fanoutMonitorState{
 		profile:  p,
-		catalog:  &FanoutHandlerCatalog{state: catalog.state},
 		receipts: receipts,
 		ready:    ready,
-	}}, nil
+	}
+	if catalog != nil {
+		state.catalog = &FanoutHandlerCatalog{state: catalog}
+	}
+	return &FanoutMonitor{state: state}, nil
 }
 
 // SweepReceipts 业务作用：推进原桶到期回执，按根策略重发、终止或改派，保留当前物理分片坐标。
@@ -237,6 +249,10 @@ func (s *fanoutMonitorState) resolveExhaustedReceipt(ctx context.Context, layout
 		return nil
 	}
 	snapshot, err := s.compatibleSweepSnapshot(ctx, root)
+	if err == ErrHandlerNotFound {
+		// 没有原 Worker 合同的节点仍可处理同桶其它回执，当前分派留给有相应合同的协调者。
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -256,17 +272,35 @@ func (s *fanoutMonitorState) resolveExhaustedReceipt(ctx context.Context, layout
 	return err
 }
 
+// resolveSweepWorker 业务作用：确定当前节点是否持有该物理分片的 Worker 声明，区分缺席与目录异常。
+// 参数说明：
+// - worker：当前持久根或分片提供的 Worker 名称。
+// 返回：已有声明或确定缺席。普通角色节点可在没有 Worker 目录时驱动不依赖声明的动作。
+func (s *fanoutMonitorState) resolveSweepWorker(worker string) (HandlerBinding, error) {
+	if s.catalog == nil {
+		return HandlerBinding{}, ErrHandlerNotFound
+	}
+	return s.catalog.Resolve(worker)
+}
+
 // compatibleSweepSnapshot 业务作用：沿当前根冻结 Worker 合同读取原登记的候选，避免使用其它 Worker 的能力。
 // 参数说明：
 // - ctx：本轮实际剩余期限。
 // - root：当前开放根和原业务协议。
-// 返回：本实例完整兼容快照；声明缺席或不符时保持确定错误。
+// 返回：本实例完整兼容快照；本地缺席与错误的登记或存储事实返回各自固定错误。
 func (s *fanoutMonitorState) compatibleSweepSnapshot(ctx context.Context, root *FanoutRootRecord) (*ClusterSnapshot, error) {
-	binding, err := s.catalog.Resolve(root.description.WorkerName)
+	binding, err := s.resolveSweepWorker(root.description.WorkerName)
 	if err != nil {
 		return nil, err
 	}
-	return s.profile.ReadFanoutSnapshot(ctx, binding.Declaration, root.description.WireCodec)
+	d := binding.Declaration.state
+	current := root.description
+	// 同名 Worker 可能已经换代；不同合同的登记结果不能用来决定本根的分派。
+	if d.description.ContractRevision != current.ContractRevision || d.description.SchemaID != current.SchemaID ||
+		!slices.Contains(d.definition.description.Codecs, current.WireCodec) {
+		return nil, ErrHandlerNotFound
+	}
+	return s.profile.ReadFanoutSnapshot(ctx, binding.Declaration, current.WireCodec)
 }
 
 // publishSweepAssignment 业务作用：提交当前可验证改派，并只为刚建立的持久代次补齐投递。

@@ -74,7 +74,7 @@ type runtimeNodeState struct {
 	events           [8]nalog.EventGate
 }
 
-// NewRuntimeNode 业务作用：将同一进程的普通与Fanout声明装配为唯一登记、共同业务容量及一致保护的节点计划。
+// NewRuntimeNode 业务作用：装配当前节点的唯一登记、共同业务容量、跨槽任务协调及同一准入保护。
 // 参数说明：
 // - bindings：本profile的非空冻结Handler集合，完整身份相同且任务与Worker跨角色唯一。
 // - subscription：存在Fanout角色时借用的同profile及身份订阅，无Fanout时必须为空。
@@ -86,7 +86,7 @@ func (p *RuntimeProfile) NewRuntimeNode(bindings []HandlerBinding, subscription 
 	if err != nil {
 		return nil, errors.Join(ErrRuntimeNode, err)
 	}
-	// 缺席角色不能暗中产生后台worker，普通节点也不能把多余订阅当作由自己管理的资源。
+	// 缺席角色不能引入业务消费者，仅普通角色的节点也不能接管额外订阅。
 	if catalog.state.ordinary == nil && ordinaryWorkers != 0 || catalog.state.fanout == nil && (fanoutWorkers != 0 || subscription != nil) {
 		return nil, ErrRuntimeNode
 	}
@@ -109,6 +109,14 @@ func (p *RuntimeProfile) NewRuntimeNode(bindings []HandlerBinding, subscription 
 		id:        runtimeNodeSequence.Add(1),
 		idle:      make(chan struct{}),
 	}
+	// 普通角色也可以承担跨槽看门；任务执行仍由各自登记和真实本地绑定授权。
+	s.fanoutMonitor, err = p.newFanoutMonitor(catalog.state.fanout)
+	if err != nil {
+		return nil, errors.Join(ErrRuntimeNode, err)
+	}
+	if catalog.state.ordinary != nil {
+		s.fanoutRoots = &HandlerCatalog{state: catalog.state.ordinary}
+	}
 	if catalog.state.fanout != nil {
 		consumer, err := domain.NewNotificationConsumer()
 		if err != nil {
@@ -124,13 +132,6 @@ func (p *RuntimeProfile) NewRuntimeNode(bindings []HandlerBinding, subscription 
 		}
 		signals.state.retryReady = true
 		s.notifications, s.heartbeat, s.signals = consumer.state, heartbeat.state, signals.state
-		s.fanoutMonitor, err = p.NewFanoutMonitor(&FanoutHandlerCatalog{state: catalog.state.fanout})
-		if err != nil {
-			return nil, errors.Join(ErrRuntimeNode, err)
-		}
-		if catalog.state.ordinary != nil {
-			s.fanoutRoots = &HandlerCatalog{state: catalog.state.ordinary}
-		}
 	} else {
 		heartbeat, err := registry.NewHeartbeatLoop()
 		if err != nil {

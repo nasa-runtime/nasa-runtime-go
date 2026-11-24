@@ -22,6 +22,8 @@
 
 连接尝试失败后，池从实际拨号结束起对该实例退避。默认起始 100 毫秒、上限 5 秒，连续失败倍增，并施加 50% 至 100% 的抖动。冷却期内返回 `ErrDiscoveryBackoff`。成功连接或显式摘除时清除该实例的失败记录。
 
+`NewDiscoveryClient(provider, service, options)` 固定逻辑服务和发现来源。 `Use(ctx, call)` 选取一个健康、启用且权重为正的实例，借用真实通道，再通过提供者的 `SubmitIfCurrent` 复验同一候选。默认最多 128 份实际调用，排队、查询、通道等待和业务共用 5 秒总期限。回调收到原预算与可传给生成客户端的连接，返回前须结束创建的流。提交后如果来源无法确认结局，返回 `ErrDiscoverySubmissionUnknown`，调用方应根据业务幂等合同处理。
+
 ## 绑定与激活
 
 向 `NewServerPlan(cfg, services...)` 提供监听配置与生成代码导出的 `grpc.ServiceDesc`。每个 `Service` 携带该描述和实现其接口的实例。构造时核对服务名、方法路径、实现类型及重复注册，并冻结方法目录。显式设置 `HealthOnly` 可建立仅提供标准健康服务的监听器。

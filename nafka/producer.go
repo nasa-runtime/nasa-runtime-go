@@ -80,6 +80,7 @@ type producerState struct {
 
 	mu      sync.Mutex
 	status  ProducerSnapshot
+	pending map[*deliveryState]struct{}
 	drained chan struct{}
 	done    chan struct{}
 }
@@ -144,6 +145,7 @@ func newProducer(config ProducerConfig, topics map[string]struct{}, lane string,
 				Lane:        lane,
 				Compression: config.Compression,
 			},
+			pending: make(map[*deliveryState]struct{}),
 			drained: make(chan struct{}),
 			done:    make(chan struct{}),
 		},
@@ -172,16 +174,19 @@ func (p *Producer) Submit(ctx context.Context, record Record) (*Receipt, error) 
 	}
 
 	// 先一次性保留记录和数据额度，再复制调用方持有的内容；与开始关闭共享同一个准入门禁。
+	var delivery *deliveryState
 	s.mu.Lock()
 	switch {
 	case s.status.Closing || s.sourceClosing != nil && s.sourceClosing.Load():
 		err = ErrClosed
 	case ctx.Err() != nil:
 		err = ctx.Err()
-	case s.status.PendingRecords >= s.config.MaxRecords || size > s.config.MaxBytes-s.status.PendingBytes:
+	case len(s.pending) >= s.config.MaxRecords || size > s.config.MaxBytes-s.status.PendingBytes:
 		err = ErrCapacity
 	default:
-		s.status.PendingRecords++
+		// 收据在接管时即进入账本，屏障可捕获仍在复制数据的记录。
+		delivery = &deliveryState{done: make(chan struct{})}
+		s.pending[delivery] = struct{}{}
 		s.status.PendingBytes += size
 	}
 	s.mu.Unlock()
@@ -189,7 +194,6 @@ func (p *Producer) Submit(ctx context.Context, record Record) (*Receipt, error) 
 		return nil, err
 	}
 
-	delivery := &deliveryState{done: make(chan struct{})}
 	wire := freezeRecord(record, event)
 	s.client.TryProduce(context.Background(), wire, func(delivered *kgo.Record, err error) {
 		s.finish(delivery, size, delivered, err)
@@ -223,10 +227,10 @@ func (s *producerState) finish(delivery *deliveryState, size int, record *kgo.Re
 		delivery.err = ErrDeliveryUnknown
 		s.status.Unconfirmed++
 	}
-	s.status.PendingRecords--
+	delete(s.pending, delivery)
 	s.status.PendingBytes -= size
 	close(delivery.done)
-	if s.status.Closing && s.status.PendingRecords == 0 {
+	if s.status.Closing && len(s.pending) == 0 {
 		close(s.drained)
 	}
 }
@@ -256,6 +260,7 @@ func (p *Producer) Snapshot() ProducerSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	status := s.status
+	status.PendingRecords = len(s.pending)
 	status.Closing = status.Closing || s.sourceClosing != nil && s.sourceClosing.Load()
 	return status
 }
@@ -285,7 +290,7 @@ func (s *producerState) startClose() {
 	if !s.status.Closing {
 		// 先关闭准入，再等待真实回调归还额度；释放连接前不会撤销已经接管的记录。
 		s.status.Closing = true
-		if s.status.PendingRecords == 0 {
+		if len(s.pending) == 0 {
 			close(s.drained)
 		}
 		go s.closeClient()

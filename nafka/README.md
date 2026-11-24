@@ -40,6 +40,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `VerifyTransactionPlan(ctx, plan)` 检查明确输入主题、组、输出分区和预期 Kafka 集群，返回读到的物理 TopicID 与分区数量。`VerifyAssignedTransactionPlan` 要求唯一输入主题并且该主题实际只有 0 分区。两种检查都在返回前复验全部主题身份。
 
+`Transact(ctx, plan, missing, processor)` 处理一个组中来自多个主题和分区的输入。它在订阅前初始化稳定事务身份，再从实际分配的各分区稳定位置开始。批次共享输入数量和字节预算，每个参与分区的下一位点与该批输出一起提交。`Snapshot().Positions` 返回当前分配的各分区位置。
+
 `StartAssignedTransaction(ctx, plan, missing)` 加入单分区事务组。同源普通组与事务组互斥，同进程同一 Kafka 集群的稳定事务 ID 只有一个持有者。候补实例保持组成员资格。收到唯一分区后，实例先重新核验物理范围和协调器分配，再初始化稳定生产者并重新读取稳定组提交。`missing` 选择缺少提交时使用保留起点或已提交末尾。`Snapshot()` 提供成员、分配、生产者资格和稳定起点。撤销分配后清空生产资格，`Close(ctx)` 等待组和生产者实际退出。
 
 `TransactOnAssignment(ctx, plan, missing, processor)` 为同一事务组接入同步批次处理器。处理器通过 `Records()` 读取已提交输入，使用 `Send` 暂存合同允许的明确分区输出。单条输出最多含 256 个头，头名及头值合计最多 64 KiB。手动模式要求用 `Acknowledge` 确认批次中的每条输入。Kafka 同一事务提交这些输出及源组位点。调用方可以在 `Snapshot()` 读取实际提交计数及停止原因。

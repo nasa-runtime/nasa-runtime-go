@@ -54,7 +54,7 @@ func addTransactionGroup(ctx context.Context, client *kgo.Client, transactionalI
 	return nativeTransactionError(kerr.ErrorForCode(response.ErrorCode))
 }
 
-// stageTransactionOffset 业务作用：向协调器暂存唯一输入组的确切消费前缀，由 Kafka 验证成员及组代次。
+// stageTransactionOffsets 业务作用：向协调器暂存本批各输入分区的确切前缀，由 Kafka 验证成员及组代次。
 // 参数说明：
 // - ctx：本次提交准备的期限。
 // - client：属于当前物理来源的事务生产者。
@@ -63,10 +63,10 @@ func addTransactionGroup(ctx context.Context, client *kgo.Client, transactionalI
 // - group：已验证的当前组。
 // - member：实际组成员标识。
 // - generation：该组分配的原生代次。
-// - position：输入分区最后一条成功处理记录的下一位置。
-// 返回：精确坐标已暂存后成功。未携带组代次的 broker 协议或不完整确认均拒绝整批。
-func stageTransactionOffset(ctx context.Context, client *kgo.Client, transactionalID string, producer transactionProducerIdentity,
-	group, member string, generation int32, position FixedPartitionPosition) error {
+// - positions：各个输入最后一条成功处理记录的下一位置，按主题与分区排序。
+// 返回：所有精确坐标已暂存后成功。未携带组代次的 broker 协议或不完整确认均拒绝整批。
+func stageTransactionOffsets(ctx context.Context, client *kgo.Client, transactionalID string, producer transactionProducerIdentity,
+	group, member string, generation int32, positions []FixedPartitionPosition) error {
 	request := kmsg.NewPtrTxnOffsetCommitRequest()
 	request.TransactionalID = transactionalID
 	request.Group = group
@@ -74,29 +74,49 @@ func stageTransactionOffset(ctx context.Context, client *kgo.Client, transaction
 	request.ProducerEpoch = producer.epoch
 	request.MemberID = member
 	request.Generation = generation
-	request.Topics = []kmsg.TxnOffsetCommitRequestTopic{
-		{
-			Topic:   position.Topic,
-			TopicID: position.TopicID,
-			Partitions: []kmsg.TxnOffsetCommitRequestTopicPartition{
-				{
-					Partition:   position.Partition,
-					Offset:      position.Offset,
-					LeaderEpoch: position.LeaderEpoch,
-				},
-			},
-		},
+	expected := make(map[ConsumerPartition]struct{}, len(positions))
+	for _, position := range positions {
+		expected[position.ConsumerPartition] = struct{}{}
+		if len(request.Topics) == 0 || request.Topics[len(request.Topics)-1].Topic != position.Topic {
+			request.Topics = append(request.Topics, kmsg.TxnOffsetCommitRequestTopic{
+				Topic:   position.Topic,
+				TopicID: position.TopicID,
+			})
+		}
+		entry := &request.Topics[len(request.Topics)-1]
+		entry.Partitions = append(entry.Partitions, kmsg.TxnOffsetCommitRequestTopicPartition{
+			Partition:   position.Partition,
+			Offset:      position.Offset,
+			LeaderEpoch: position.LeaderEpoch,
+		})
 	}
 	response, err := request.RequestWith(ctx, client)
 	if err != nil {
 		return nativeTransactionError(err)
 	}
-	if response.Version < 3 || len(response.Topics) != 1 || response.Topics[0].Topic != position.Topic ||
-		len(response.Topics[0].Partitions) != 1 || response.Topics[0].Partitions[0].Partition != position.Partition {
+	if response.Version < 3 || len(response.Topics) != len(request.Topics) {
 		// 旧协议不能验证组代次。协调器响应不完整也不能作为实际暂存证据。
 		return ErrTransactionNative
 	}
-	return nativeTransactionError(kerr.ErrorForCode(response.Topics[0].Partitions[0].ErrorCode))
+	for _, topic := range response.Topics {
+		for _, partition := range topic.Partitions {
+			coordinate := ConsumerPartition{
+				Topic:     topic.Topic,
+				Partition: partition.Partition,
+			}
+			if _, ok := expected[coordinate]; !ok {
+				return ErrTransactionNative
+			}
+			if err := nativeTransactionError(kerr.ErrorForCode(partition.ErrorCode)); err != nil {
+				return err
+			}
+			delete(expected, coordinate)
+		}
+	}
+	if len(expected) != 0 {
+		return ErrTransactionNative
+	}
+	return nil
 }
 
 // endOffsetTransaction 业务作用：裁决只登记组位点且没有普通 Produce 调用的 Kafka 事务。

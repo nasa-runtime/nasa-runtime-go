@@ -17,11 +17,12 @@ var errTransactionAborted = errors.New("Kafka transaction batch was aborted")
 func (t *assignedTransaction) runBatches() {
 	limits := t.evidence.Plan.Limits
 	var active *transactionAssignmentLease
-	var cursor int64
+	var cursors []FixedPartitionPosition
+	var turn int
 	var attempt uint32
 	for t.ctx.Err() == nil {
 		t.mu.Lock()
-		lease, start := t.lease, t.snapshot.NextOffset
+		lease := t.lease
 		t.mu.Unlock()
 		if lease == nil {
 			select {
@@ -31,33 +32,32 @@ func (t *assignedTransaction) runBatches() {
 			continue
 		}
 		if active != lease {
-			active, cursor, attempt = lease, start, 1
+			active, cursors, turn, attempt = lease, lease.starts, 0, 1
 		}
-		page, err := t.readBatch(lease, cursor, limits)
+		batch, err := t.readBatch(lease, cursors, turn)
 		switch {
 		case lease.ctx.Err() != nil:
 			continue
 		case err != nil:
 			t.stop(err)
 			return
-		case len(page.Records) == 0:
-			cursor = page.NextOffset
+		case len(batch.records) == 0:
+			cursors, turn = batch.cursors, batch.turn
 			waitKafkaDelay(lease.ctx, 200*time.Millisecond)
 			continue
 		}
-		next := page.Records[len(page.Records)-1].Offset + 1
 		deadline := time.Now().Add(time.Duration(limits.TransactionTimeoutMillis) * time.Millisecond)
-		output, err := t.prepareBatch(lease, page.Records, attempt)
+		output, err := t.prepareBatch(lease, batch.records, attempt)
 		if err == nil {
-			err = t.commitBatch(lease, page.TopicID, next, output, deadline)
+			err = t.commitBatch(lease, batch.ends, output, deadline)
 		} else if lease.ctx.Err() == nil {
 			// 回调退出前没有原生事务副作用，暂存失效后可以从原位置重新处理整批。
 			err = errors.Join(errTransactionAborted, err)
 		}
 		switch {
 		case err == nil:
-			t.publishBatch(lease, next, len(page.Records), len(output))
-			cursor, attempt = next, 1
+			t.publishBatch(lease, batch.ends, len(batch.records), len(output))
+			cursors, turn, attempt = batch.cursors, batch.turn, 1
 		case errors.Is(err, ErrTransactionCommitUnknown), errors.Is(err, ErrTransactionAbortUnknown), errors.Is(err, ErrTransactionFenced):
 			// 未知裁决和明确 fencing 不能继续发布或自动重放，必须保留失败事实。
 			t.stop(err)
@@ -91,59 +91,23 @@ func waitKafkaDelay(ctx context.Context, delay time.Duration) {
 	}
 }
 
-// readBatch 业务作用：从 fencing 后的确切输入位置读取有界的 read_committed 原文。
-// 参数说明：
-// - lease：当前原生分配及稳定生产者资格。
-// - cursor：上次成功裁决或只读取证后的继续位置。
-// - limits：本批最大输入数量和字节。
-// 返回：完整物理页面或错误，不能用其他代次同名主题替换输入。
-func (t *assignedTransaction) readBatch(lease *transactionAssignmentLease, cursor int64, limits TransactionLimits) (CommittedPage, error) {
-	ctx, cancel := context.WithTimeout(lease.ctx, t.operation)
-	defer cancel()
-	var topicID [16]byte
-	for _, topic := range t.evidence.Topics {
-		if topic.Topic == lease.partition.Topic {
-			topicID = topic.TopicID
-			break
-		}
-	}
-	return readCommittedPage(ctx, lease.producer, CommittedRead{
-		ClusterID:      t.identity.cluster,
-		Topic:          lease.partition.Topic,
-		TopicID:        topicID,
-		PartitionCount: 1,
-		Partition:      lease.partition.Partition,
-		StartOffset:    &cursor,
-		MaxRecords:     int(limits.MaxBatchRecords),
-		MaxBytes:       int(limits.MaxBatchBytes),
-		Timeout:        t.operation,
-	})
-}
-
 // prepareBatch 业务作用：向同步处理器交付当前代次的输入，并在实际退出后封存确认和输出。
 // 参数说明：
 // - lease：当前原生组分配，撤销会使所有暂存入口失效。
 // - records：已按物理位置排序的完整输入。
 // - attempt：当前批次在本地的处理次数。
 // 返回：回调成功且确认约束完整时交付输出，否则整批拒绝。
-func (t *assignedTransaction) prepareBatch(lease *transactionAssignmentLease, records []CommittedRecord, attempt uint32) ([]transactionStagedOutput, error) {
+func (t *assignedTransaction) prepareBatch(lease *transactionAssignmentLease, records []TransactionInput, attempt uint32) ([]transactionStagedOutput, error) {
 	ctx, cancel := context.WithTimeout(lease.ctx, time.Duration(t.evidence.Plan.Limits.HandlerTimeoutMillis)*time.Millisecond)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	input := make([]TransactionInput, len(records))
-	for i, record := range records {
-		input[i] = TransactionInput{
-			ConsumerPartition: lease.partition,
-			CommittedRecord:   record,
-		}
-	}
 	batch := &TransactionContext{
 		ctx:        ctx,
 		plan:       t.evidence.Plan,
-		input:      input,
-		acked:      make([]bool, len(input)),
+		input:      records,
+		acked:      make([]bool, len(records)),
 		assignment: lease.epoch,
 		attempt:    attempt,
 	}
@@ -167,19 +131,18 @@ func (t *assignedTransaction) prepareBatch(lease *transactionAssignmentLease, re
 // commitBatch 业务作用：把同一分配的输出和确切源位点放入一个 Kafka 事务。
 // 参数说明：
 // - lease：实际组成员代次与同一稳定 producer。
-// - inputID：原生 Fetch 已确认的物理输入主题代次。
-// - next：当前批实际处理前缀的下一位置。
+// - ends：当前批各物理输入处理前缀的下一位置。
 // - output：已按预算冻结的全部输出。
 // - deadline：该批从交付业务到协调器裁决的总期限。
 // 返回：协调器确认提交后成功。确认中止、失权和未知裁决各保留独立结果。
-func (t *assignedTransaction) commitBatch(lease *transactionAssignmentLease, inputID [16]byte, next int64,
+func (t *assignedTransaction) commitBatch(lease *transactionAssignmentLease, ends []FixedPartitionPosition,
 	output []transactionStagedOutput, deadline time.Time) error {
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
 	ctx, cancel := context.WithDeadline(lease.ctx, minTime(deadline, time.Now().Add(t.operation)))
 	defer cancel()
-	position, err := t.checkBatchPosition(ctx, lease, inputID, next)
-	if err != nil {
+	positions := slices.Clone(ends)
+	if err := t.checkBatchPositions(ctx, lease, positions, false); err != nil {
 		return err
 	}
 	// 所有死信历史必须可保留，任一目标不合法时不能先发送批中的普通输出。
@@ -197,18 +160,18 @@ func (t *assignedTransaction) commitBatch(lease *transactionAssignmentLease, inp
 		}
 	}
 	nativeSent := false
-	err = addTransactionGroup(ctx, lease.producer, t.identity.id, lease.identity, t.evidence.Plan.Group)
+	err := addTransactionGroup(ctx, lease.producer, t.identity.id, lease.identity, t.evidence.Plan.Group)
 	opened := err == nil
 	if err == nil && withOutput {
 		nativeSent, err = sendTransactionOutput(ctx, lease.producer, output)
 	}
 	if err == nil {
 		// 实际生产回执仍属事务内部。必须拿到带源组代次的物理位点暂存回执才能提交。
-		err = stageTransactionOffset(ctx, lease.producer, t.identity.id, lease.identity,
-			t.evidence.Plan.Group, lease.member, lease.generation, position)
+		err = stageTransactionOffsets(ctx, lease.producer, t.identity.id, lease.identity,
+			t.evidence.Plan.Group, lease.member, lease.generation, positions)
 	}
 	if err == nil {
-		_, err = t.checkBatchPosition(ctx, lease, inputID, next)
+		err = t.checkBatchPositions(ctx, lease, positions, true)
 	}
 	if err == nil {
 		// 保留配置与写入可以并发变化，裁决前再确认目标仍属于冻结代次且保持历史。
@@ -286,40 +249,34 @@ func minTime(first, second time.Time) time.Time {
 	return second
 }
 
-// checkBatchPosition 业务作用：用实际 Metadata 验证批次输入及全部输出仍属于原事务计划。
+// checkBatchPositions 业务作用：通过原生 Metadata 验证批次各输入及全部输出仍属于原事务计划。
 // 参数说明：
 // - ctx：准备当前位点的原生操作期限。
-// - lease：提供原生生产者和唯一输入分区。
-// - inputID：原生 Fetch 验证的输入主题 ID。
-// - next：确切的已处理前缀。
-// 返回：可交给协调器的物理位点，集群、主题、分区或保留位置变化时拒绝。
-func (t *assignedTransaction) checkBatchPosition(ctx context.Context, lease *transactionAssignmentLease, inputID [16]byte,
-	next int64) (FixedPartitionPosition, error) {
-	plan := t.evidence.Plan
-	topics, err := inspectTransactionTopics(ctx, lease.producer, plan, transactionPlanTopics(plan), true)
-	if err != nil {
-		return FixedPartitionPosition{}, err
+// - lease：提供原生生产者与当前输入分配的资格。
+// - positions：各个输入的确切前缀和原始物理身份。
+// - frozen：已向协调器登记位置时要求 leader epoch 保持不变。
+// 返回：全部分区可提交时成功。首轮补齐实际 leader epoch，裁决前复验这些代次。
+func (t *assignedTransaction) checkBatchPositions(ctx context.Context, lease *transactionAssignmentLease,
+	positions []FixedPartitionPosition, frozen bool) error {
+	if err := t.verifyTransactionTopology(ctx, lease.producer); err != nil {
+		return err
 	}
-	if !slices.Equal(topics, t.evidence.Topics) {
-		return FixedPartitionPosition{}, ErrTransactionTopology
+	for i := range positions {
+		position := &positions[i]
+		input, err := inspectPartition(ctx, lease.producer, position.Topic, position.Partition)
+		if err != nil {
+			return err
+		}
+		if input.bounds.ClusterID != t.identity.cluster || input.bounds.TopicID != position.TopicID ||
+			input.bounds.PartitionCount != position.PartitionCount || frozen && input.leader.epoch != position.LeaderEpoch {
+			return ErrTransactionTopology
+		}
+		if position.Offset < input.bounds.BeginningOffset || position.Offset > input.bounds.StableEndOffset {
+			return ErrFixedOffset
+		}
+		position.LeaderEpoch = input.leader.epoch
 	}
-	input, err := inspectPartition(ctx, lease.producer, lease.partition.Topic, lease.partition.Partition)
-	if err != nil {
-		return FixedPartitionPosition{}, err
-	}
-	if input.bounds.ClusterID != plan.ClusterID || input.bounds.TopicID != inputID || input.bounds.PartitionCount != 1 {
-		return FixedPartitionPosition{}, ErrTransactionTopology
-	}
-	if next < input.bounds.BeginningOffset || next > input.bounds.StableEndOffset {
-		return FixedPartitionPosition{}, ErrFixedOffset
-	}
-	return FixedPartitionPosition{
-		ConsumerPartition: lease.partition,
-		ClusterID:         plan.ClusterID,
-		TopicID:           inputID,
-		LeaderEpoch:       input.leader.epoch,
-		Offset:            next,
-	}, nil
+	return nil
 }
 
 // sendTransactionOutput 业务作用：在已经登记的 Kafka 事务内按批准分区发送冻结原文。
@@ -401,18 +358,29 @@ func (t *assignedTransaction) abortBatch(lease *transactionAssignmentLease, with
 // publishBatch 业务作用：只在 Kafka 确认原子提交后更新本地确认计数和分配游标。
 // 参数说明：
 // - lease：提交时使用的原分配资格。
-// - next：Kafka 已确认的下次读取位置。
+// - positions：Kafka 已确认的各分区下一读取位置。
 // - inputs：本批确认的输入数量。
 // - outputs：同批原子发布的输出数量。
 // 返回：无返回值。失权后保留已裁决计数，但不改新分配起点。
-func (t *assignedTransaction) publishBatch(lease *transactionAssignmentLease, next int64, inputs, outputs int) {
+func (t *assignedTransaction) publishBatch(lease *transactionAssignmentLease, positions []FixedPartitionPosition, inputs, outputs int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	// 原生成功是最终事实，旧代次结果不能替新代次发布读取位置。
 	t.snapshot.CommittedBatches++
 	t.snapshot.CommittedInputs += uint64(inputs)
 	t.snapshot.CommittedOutputs += uint64(outputs)
-	if t.lease == lease && !t.snapshot.Closing && lease.ctx.Err() == nil {
-		t.snapshot.NextOffset = next
+	if t.lease != lease || t.snapshot.Closing || lease.ctx.Err() != nil {
+		return
+	}
+	for _, position := range positions {
+		index, ok := slices.BinarySearchFunc(t.snapshot.Positions, position.ConsumerPartition, func(current TransactionPosition, target ConsumerPartition) int {
+			return compareTransactionPartition(current.ConsumerPartition, target)
+		})
+		if ok {
+			t.snapshot.Positions[index].NextOffset = position.Offset
+		}
+	}
+	if t.assignmentBound {
+		t.snapshot.NextOffset = positions[0].Offset
 	}
 }

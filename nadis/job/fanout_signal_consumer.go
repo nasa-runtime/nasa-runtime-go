@@ -22,7 +22,17 @@ type fanoutSignalAdmission struct {
 // - ctx：存活的业务取消与可选总期限，寻址另受30秒及捕获旧节点窗口约束。
 // - signal：同原profile、节点和启动的真实notify信号；调用期间不得并发替换wrapper，receipt不能进入此入口。
 // 返回：原消费者的部分或完整事实；陈旧记录或未绑定Worker正常跳过，寻址只读失败不产生任务Unknown。代次在通知实际准入时复验，已受理业务仍由原登记与任务租约监督。
-func (c *FanoutNotificationConsumer) ProcessSignal(ctx context.Context, signal *FanoutSignal) (result *FanoutNotificationResult, err error) {
+func (c *FanoutNotificationConsumer) ProcessSignal(ctx context.Context, signal *FanoutSignal) (*FanoutNotificationResult, error) {
+	return c.processSignalUntil(ctx, signal, time.Time{})
+}
+
+// processSignalUntil 业务作用：对真实通知进行当前寻址，可用旧处理窗口约束同一提示的后续观察。
+// 参数说明：
+// - ctx：原节点工作上下文和协作取消。
+// - signal：当前待处理的真实通知。
+// - until：同一提示的旧节点窗口截止；零值表示首次处理。
+// 返回：确定接收、等待或业务结果，由当前节点与订阅共同复验可继续受理的时限。
+func (c *FanoutNotificationConsumer) processSignalUntil(ctx context.Context, signal *FanoutSignal, until time.Time) (result *FanoutNotificationResult, err error) {
 	if c == nil || c.state == nil {
 		return nil, ErrFanoutNotificationConsumer
 	}
@@ -34,6 +44,7 @@ func (c *FanoutNotificationConsumer) ProcessSignal(ctx context.Context, signal *
 	if err != nil {
 		return nil, err
 	}
+	admission.deadline = until
 	s.beginControl()
 	defer s.endControl()
 	resolving, sourceHeld := false, false
@@ -174,10 +185,14 @@ func (s *fanoutNotificationConsumerState) reserveSignalResolution(signal *fanout
 	signal.session.mu.Lock()
 	defer signal.session.mu.Unlock()
 	// 未完整确认或旧窗口已过不能占寻址责任，后来心跳不会重新计时本次输入。
-	if !time.Now().Before(now.Add(remaining)) || !signal.currentLocked() {
+	deadline := now.Add(remaining)
+	if !signal.deadline.IsZero() && signal.deadline.Before(deadline) {
+		deadline = signal.deadline
+	}
+	if !time.Now().Before(deadline) || !signal.currentLocked() {
 		return ErrFanoutSubscriptionUnavailable
 	}
-	signal.deadline = now.Add(remaining)
+	signal.deadline = deadline
 	s.resolving++
 	return nil
 }

@@ -45,6 +45,8 @@ type FanoutStartResultDescription struct {
 type FanoutStartResult struct {
 	request        *fanoutStartRequestState
 	authorityUntil int64
+	staleNow       int64
+	staleVisibleAt int64
 	description    FanoutStartResultDescription
 }
 
@@ -105,7 +107,7 @@ func (c *FanoutHandlerCatalog) StartPending() ([]FanoutStartPendingDescription, 
 // - root：同次当前普通根等待证据。
 // - target：同次唯一目标与登记截止。
 // - budget：原总预算毫秒，不能为回复重新计时。
-// 返回：完整六字段事实并私有保留同次根与目标共同截止，或固定只读拒绝；不符原状态、窗口、token或租约关系时返回Unknown，不授予本地业务许可。
+// 返回：完整六字段事实并私有保留同次根与目标共同截止，或固定只读拒绝。Ready 陈旧须返回实际可见点；畸形事实返回 Unknown，不授予本地业务许可。
 func parseFanoutStartReply(raw any, request *fanoutStartRequestState, material *fanoutAcceptMaterial, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, budget int64) (*FanoutStartResult, error) {
 	fields, ok := raw.([]any)
 	if !ok || len(fields) == 0 {
@@ -113,6 +115,30 @@ func parseFanoutStartReply(raw any, request *fanoutStartRequestState, material *
 	}
 	code, ok := fields[0].(string)
 	if !ok {
+		return nil, ErrFanoutStartUnknown
+	}
+	config := request.accept.notification.config
+	if code == "STALE_READY" && len(fields) == 3 {
+		nowText, nowOK := fields[1].(string)
+		visibleText, visibleOK := fields[2].(string)
+		now, nowErr := runRecordInteger(nowText)
+		visible, visibleErr := runRecordInteger(visibleText)
+		row := material.record.description
+		if nowOK && visibleOK && nowErr == nil && visibleErr == nil && now > 0 &&
+			strconv.FormatInt(now, 10) == nowText && strconv.FormatInt(visible, 10) == visibleText &&
+			row.State == StateReceived && visible > row.StartVisibleAt && now < root.description.Root.WaitDeadlineAt &&
+			now < target.description.ValidUntil &&
+			now >= root.description.Root.RedisNow-config.ClockDriftAllowanceMillis &&
+			now-root.description.Root.RedisNow <= budget+config.ClockDriftAllowanceMillis &&
+			now >= target.description.RedisNow-config.ClockDriftAllowanceMillis &&
+			now-target.description.RedisNow <= budget+config.ClockDriftAllowanceMillis &&
+			visible-now <= config.MaxScanIntervalMillis {
+			return &FanoutStartResult{
+				staleNow:       now,
+				staleVisibleAt: visible,
+				description:    FanoutStartResultDescription{Code: code},
+			}, ErrFanoutStartRejected
+		}
 		return nil, ErrFanoutStartUnknown
 	}
 	if code != "STARTED" && code != "ADOPTED" {
@@ -145,7 +171,6 @@ func parseFanoutStartReply(raw any, request *fanoutStartRequestState, material *
 		values[i] = value
 	}
 	attempt, token, now, leaseUntil, startedAt := values[0], values[1], values[2], values[3], values[4]
-	config := request.accept.notification.config
 	previous := material.record.description
 	expectedAttempt, expectedToken := int64(previous.Attempt), int64(0)
 	if previous.AttemptToken != "" {

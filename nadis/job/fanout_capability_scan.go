@@ -140,6 +140,11 @@ func (s *runtimeProfileState) callFanoutCapability(ctx context.Context, root Fan
 				err = ErrFanoutCapabilityUnknown
 			}
 		}
+		if err == ErrFanoutCapabilityUnknown {
+			// 推进游标可能已经持久，先关闭受管新操作，再交付未决状态与诊断。
+			protectFanoutHandlerUnsettled(ctx, true)
+			protectOrdinaryUnknown(ctx, err)
+		}
 		if err != ErrFanoutCapabilityStale && err != ErrFanoutCapabilityClosed {
 			s.layout.observeFanoutRootRead(err)
 		}

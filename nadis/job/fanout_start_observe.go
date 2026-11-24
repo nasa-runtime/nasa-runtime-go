@@ -103,6 +103,8 @@ func (s *fanoutHandlerCatalogState) observeFanoutStart(result *FanoutStartResult
 				index, reason, level = 31, "lease_expired", slog.LevelWarn
 			case "FENCING_REGRESSION":
 				index, reason = 32, "fencing_regression"
+			case "STALE_READY":
+				index, reason, level = 33, "stale_ready", slog.LevelWarn
 			}
 		}
 	}

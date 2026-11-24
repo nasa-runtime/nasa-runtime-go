@@ -51,6 +51,7 @@ type fanoutSignalLoopState struct {
 	heartbeat     *heartbeatLoopState
 	id            uint64
 	workers       int
+	retryReady    bool
 	started       bool
 	active        bool
 	stopped       bool

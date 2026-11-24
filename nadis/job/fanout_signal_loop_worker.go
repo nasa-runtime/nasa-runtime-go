@@ -3,6 +3,7 @@ package job
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // signalLoopWorker 业务作用：复用单个固定执行goroutine同步承担原信号处理及全部业务控制，真实退出后才通知主控。
@@ -50,7 +51,7 @@ func (s *fanoutSignalLoopState) signalLoopWorker(ctx context.Context, available 
 // 参数说明：
 // - ctx：不因正常Stop而取消的原处理上下文。
 // - signal：读取主控交付的原真实notify。
-// 返回：真实ProcessSignal及其所有defer结束后退Calling；已知背压、重复或无未决的资格拒绝可舍弃提示，未知不重发且保原账。
+// 返回：真实处理、受管可见等待及其所有 defer 结束后退 Calling。已知背压或无未决的资格拒绝可舍弃提示，未知保留原账。
 func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, signal *FanoutSignal) {
 	s.mu.Lock()
 	if s.stopped {
@@ -70,7 +71,18 @@ func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, signal *F
 		s.calling--
 		s.mu.Unlock()
 	}()
-	result, err := (&FanoutNotificationConsumer{state: s.consumer}).ProcessSignal(ctx, signal)
+	consumerHandle := &FanoutNotificationConsumer{state: s.consumer}
+	result, err := consumerHandle.ProcessSignal(ctx, signal)
+	if s.retryReady {
+		for attempt := 0; attempt < 2 && err == nil && result != nil; attempt++ {
+			hint := result.description
+			if hint.Code != "waiting" && hint.Code != "not_due" ||
+				!s.waitSignalReady(ctx, hint.RetryAfterMillis, result.deadline) || !signal.Current() {
+				break
+			}
+			result, err = consumerHandle.processSignalUntil(ctx, signal, result.deadline)
+		}
+	}
 	consumer, _ := (&FanoutNotificationConsumer{state: s.consumer}).Status()
 	s.mu.Lock()
 	signalLoopIncrement(&s.processed)
@@ -95,6 +107,36 @@ func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, signal *F
 		s.failSignalLoop(err)
 	}
 	completed = true
+}
+
+// waitSignalReady 业务作用：让受管节点的原固定 Worker 在可见点重新观察同一提示，避免消费者只在尚不可执行时被唤醒。
+// 参数说明：
+// - ctx：节点工作上下文，强制退出可中断等待。
+// - delay：当前 Redis 可见点相对观察时刻的毫秒差。
+// - until：原通知处理捕获的节点窗口截止，后续心跳不延长它。
+// 返回：等待到期且节点仍有准入时为 true，期间不持有 Source 或业务许可。
+func (s *fanoutSignalLoopState) waitSignalReady(ctx context.Context, delay int64, until time.Time) bool {
+	admission := s.consumer.catalog.registry.admission
+	maxDelay := s.consumer.catalog.profile.description.Config.MaxScanIntervalMillis
+	if delay < 0 || delay > maxDelay || admission.closed() || ctx.Err() != nil {
+		return false
+	}
+	wait := time.Duration(delay) * time.Millisecond
+	if !time.Now().Add(wait).Before(until) {
+		return false
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-s.stop:
+		return false
+	case <-admission.done:
+		return false
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return !admission.closed() && ctx.Err() == nil && time.Now().Before(until)
+	}
 }
 
 // signalLoopIncrement 业务作用：以饱和计数保留有界运行观测，避免长期运行回绕后把历史责任误解为没有发生。

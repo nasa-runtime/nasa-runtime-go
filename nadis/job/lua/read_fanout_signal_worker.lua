@@ -46,10 +46,11 @@ local assignmentCount = tonumber(values[10])
 local epoch = tonumber(ARGV[8])
 local receiptRetries = tonumber(values[11])
 -- 当前累计分配数须能由原首投和本代次解释，伪造计数不能把读到的 Worker 交给业务流程。
+-- 回执重发可以继续服务零代次的同一消息；原截止、历史和接收权由后续同槽确认。
 if not epoch or not assignmentCount or assignmentCount < 1 or assignmentCount > 2147483647
         or string.format('%.0f', assignmentCount) ~= values[10] or assignmentCount - 1 > epoch
         or not receiptRetries or receiptRetries < 0 or receiptRetries > 2147483647
-        or string.format('%.0f', receiptRetries) ~= values[11] or (epoch == 0 and receiptRetries ~= 0)
+        or string.format('%.0f', receiptRetries) ~= values[11]
         or (values[12] ~= 'AWAITING_RECEIPT' and values[12] ~= 'RECEIVED') then
     return {'STALE'}
 end

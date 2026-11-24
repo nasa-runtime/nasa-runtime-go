@@ -64,7 +64,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 	work = context.WithValue(work, ordinaryWorkAdmissionKey{}, s.admission)
 	hbctx, cancelHeartbeat := context.WithCancel(context.WithoutCancel(ctx))
 	heartbeat := s.startRuntimeNodeChild(hbctx, registered, (&HeartbeatLoop{state: s.heartbeat}).Run)
-	var dispatchRun, signalRun, maintenanceRun func(context.Context) error
+	var dispatchRun, signalRun, maintenanceRun, fanoutControlRun func(context.Context) error
 	if s.dispatch != nil {
 		dispatchRun = (&DispatchLoop{state: s.dispatch}).Run
 	}
@@ -74,9 +74,13 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 	if s.maintenance != nil {
 		maintenanceRun = (&MaintenanceLoop{state: s.maintenance}).Run
 	}
+	if s.fanoutMonitor != nil {
+		fanoutControlRun = s.runFanoutControl
+	}
 	dispatch := s.startRuntimeNodeChild(work, ready, dispatchRun)
 	signals := s.startRuntimeNodeChild(work, ready, signalRun)
 	maintenance := s.startRuntimeNodeChild(work, ready, maintenanceRun)
+	fanoutControl := s.startRuntimeNodeChild(work, ready, fanoutControlRun)
 	startup := s.startRuntimeNodeCall(ctx, func(callctx context.Context) error {
 		return s.runtimeStartup(callctx, registered, ready)
 	})
@@ -93,7 +97,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 		if !completed || ctx.Err() != nil || err != nil {
 			cancelWork()
 		}
-		// 尚未结束的启动可能仍在发布能力，先真join它，再等待两角色及维护；此期间继续Draining心跳。
+		// 先等待可能仍在登记的启动，再等待消费及两种维护的真实退出；此期间保持 Draining 心跳。
 		<-startup.done
 		if draining == nil {
 			draining = s.startRuntimeNodeCall(ctx, s.observeRuntimeDraining)
@@ -101,6 +105,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 		<-dispatch.done
 		<-signals.done
 		<-maintenance.done
+		<-fanoutControl.done
 		<-draining.done
 		draining.cancel()
 		cancelWork()
@@ -112,7 +117,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 		if ctx.Err() == nil && err == nil && (startupErr == ErrRuntimeNodeStopped || startupErr == ErrExecutorWithdrawn || startupErr == ErrLayoutContext && startup.ctx.Err() == context.Canceled) {
 			startupErr = nil
 		}
-		err = errors.Join(err, startupErr, dispatch.err, signals.err, maintenance.err, heartbeat.err, draining.err)
+		err = errors.Join(err, startupErr, dispatch.err, signals.err, maintenance.err, fanoutControl.err, heartbeat.err, draining.err)
 		s.mu.Lock()
 		s.starting, s.calling, s.cleaning = false, false, true
 		touched := s.touched
@@ -132,6 +137,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 	defer ticker.Stop()
 	parentDone, budgetDone, gate := ctx.Done(), startup.ctx.Done(), s.admission.done
 	startupDone, dispatchDone, signalDone, maintenanceDone := startup.done, dispatch.done, signals.done, maintenance.done
+	fanoutControlDone := fanoutControl.done
 	hbDone := heartbeat.done
 	parentObserved, budgetObserved, windowObserved := false, false, false
 	for {
@@ -181,7 +187,7 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 			if startupDone == nil && draining == nil {
 				draining = s.startRuntimeNodeCall(ctx, s.observeRuntimeDraining)
 			}
-			if startupDone == nil && dispatchDone == nil && signalDone == nil && maintenanceDone == nil {
+			if startupDone == nil && dispatchDone == nil && signalDone == nil && maintenanceDone == nil && fanoutControlDone == nil {
 				completed = true
 				return err
 			}
@@ -205,6 +211,8 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 			signalDone = nil
 		case <-maintenanceDone:
 			maintenanceDone = nil
+		case <-fanoutControlDone:
+			fanoutControlDone = nil
 		case <-hbDone:
 			hbDone = nil
 		case <-ticker.C:

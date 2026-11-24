@@ -54,6 +54,8 @@ type runtimeNodeState struct {
 	dispatch         *dispatchLoopState
 	signals          *fanoutSignalLoopState
 	maintenance      *maintenanceLoopState
+	fanoutMonitor    *FanoutMonitor
+	fanoutRoots      *HandlerCatalog
 	admission        *ordinaryAdmission
 	mu               sync.Mutex
 	id               uint64
@@ -120,7 +122,15 @@ func (p *RuntimeProfile) NewRuntimeNode(bindings []HandlerBinding, subscription 
 		if err != nil {
 			return nil, errors.Join(ErrRuntimeNode, err)
 		}
+		signals.state.retryReady = true
 		s.notifications, s.heartbeat, s.signals = consumer.state, heartbeat.state, signals.state
+		s.fanoutMonitor, err = p.NewFanoutMonitor(&FanoutHandlerCatalog{state: catalog.state.fanout})
+		if err != nil {
+			return nil, errors.Join(ErrRuntimeNode, err)
+		}
+		if catalog.state.ordinary != nil {
+			s.fanoutRoots = &HandlerCatalog{state: catalog.state.ordinary}
+		}
 	} else {
 		heartbeat, err := registry.NewHeartbeatLoop()
 		if err != nil {

@@ -41,11 +41,15 @@ do
     end
     if restarting and not capacityText then
         local startedAt = integer(p.StartedAt, false)
-        local completedAt = visible - retryDelay
+        local completedAt = (priorVisible or visible) - retryDelay
         -- 唤醒可以延后退避可见点；仍要求足额的原退避，当前 Ready 未到期时不能取得新 token。
         if not startedAt or completedAt < startedAt or (wakeups == 0 and completedAt > now) then
             return {failure or 'STORAGE_MISMATCH'}
         end
+    end
+    if readyAdvanced then
+        -- 当前代次仍有效但可见点已变动，保留新索引并让调用方重新观察。
+        return {'STALE_READY', string.format('%.0f', now), p.StartVisibleAt}
     end
     if visible > now then
         return {'NOT_DUE'}

@@ -35,7 +35,8 @@ func (m *FanoutMonitor) SweepDeleted(ctx context.Context, shard uint32) (result 
 	defer func() {
 		release(err)
 	}()
-	reaped, err := s.profile.ReapMarkedJob(ctx, shard)
+	batch := min(s.profile.state.description.Config.ScanBatchSize, MaxMarkedReapBatch)
+	reaped, err := s.profile.reapMarkedJob(ctx, shard, batch)
 	if err != nil {
 		return result, err
 	}

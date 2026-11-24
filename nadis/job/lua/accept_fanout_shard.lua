@@ -226,6 +226,21 @@ local batchDigest = field(root, 'shardBatch:' .. tostring(batchIndex), 64)
 if not batchDigest or #batchDigest ~= 64 or not string.match(batchDigest, '^[0-9a-f]+$') then
     return {failure or 'INTENT_MISMATCH'}
 end
+local readyAdvanced, priorVisible = false, nil
+if p.Starting == true and not p.Loading and p.SeenState == 'RECEIVED' then
+    local wakeups = integer(p.Shard.readyWakeupCount, true)
+    local currentWakeups = field(shard, 'readyWakeupCount', 16)
+    local currentCount = integer(currentWakeups, true)
+    local visible = integer(p.StartVisibleAt, false)
+    local currentVisible = field(shard, 'startVisibleAt', 16)
+    local currentAt = integer(currentVisible, false)
+    if wakeups and currentCount and currentCount > wakeups and currentCount <= 2147483647
+            and visible and currentAt and currentAt > visible then
+        -- 只重读唤醒可变的两项。其余身份、容量、接收、fence 和实际 Ready 索引仍须通过原门禁；对旧观察不发送领取。
+        readyAdvanced, priorVisible = true, visible
+        p.Shard.readyWakeupCount, p.StartVisibleAt = currentWakeups, currentVisible
+    end
+end
 for name, expected in pairs(p.Shard) do
     if field(shard, name, string.len(expected)) ~= expected then
         return {failure or 'IDENTITY_MISMATCH'}
@@ -356,7 +371,7 @@ elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNI
             return {failure or 'STORAGE_MISMATCH'}
         end
         local previousStart = integer(p.StartedAt, false)
-        local finished = visible - (retryDelay or 0)
+        local finished = (priorVisible or visible) - (retryDelay or 0)
         local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
         local retry = summary and field(shard, 'resultCode', 5) == 'RETRY'
             and redis.call('HSTRLEN', shard, 'resultSummary') <= summaryLimit
@@ -412,6 +427,9 @@ if p.Starting == true then
     if not lease or type(p.StartIntent) ~= 'string'
             or #p.StartIntent ~= 64 or not string.match(p.StartIntent, '^[0-9a-f]+$') then
         return {'CLOCK_MISMATCH'}
+    end
+    if readyAdvanced then
+        return {'STALE_READY', nowText, visibleText}
     end
     if visible > now then
         return {'NOT_DUE'}

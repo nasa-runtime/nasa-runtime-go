@@ -53,11 +53,22 @@ func (p *RuntimeProfile) ReapMarkedJob(ctx context.Context, shard uint32) (resul
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
 	}
-	s := p.state
-	config := s.description.Config
-	if config.ScanBatchSize > MaxMarkedReapBatch {
+	batch := p.state.description.Config.ScanBatchSize
+	if batch > MaxMarkedReapBatch {
 		return nil, ErrMarkedReapInput
 	}
+	return p.reapMarkedJob(ctx, shard, batch)
+}
+
+// reapMarkedJob 业务作用：按原普通分片和受限批量收敛删除与队首余量。
+// 参数说明：
+// - ctx：选择、确认和写入共用的期限。
+// - shard：当前原布局的调度分片。
+// - batch：本轮允许的已确认收敛与跨槽坐标合计上限。
+// 返回：原生回执、拒绝或部分写入的未决责任。
+func (p *RuntimeProfile) reapMarkedJob(ctx context.Context, shard uint32, batch int32) (result *MarkedReapResult, err error) {
+	s := p.state
+	config := s.description.Config
 	k := &Keyspace{state: s.layout.keyspace}
 	indexes, err := k.Shard(shard)
 	if err != nil {
@@ -132,6 +143,10 @@ func (p *RuntimeProfile) ReapMarkedJob(ctx context.Context, shard uint32) (resul
 		completed = true
 		return nil, err
 	}
+	if fanoutControlContextClosed(ctx) {
+		completed = true
+		return nil, ErrFanoutMonitorClosed
+	}
 	// 推进脚本在同一原子段冻结有限扫描页并完成全部动态门禁后才发布；发送后的未知保留部分推进责任。
 	publishing = true
 	raw, commandErr := s.layout.source.client.Eval(
@@ -143,7 +158,7 @@ func (p *RuntimeProfile) ReapMarkedJob(ctx context.Context, shard uint32) (resul
 			indexes.Leases,
 			indexes.Completion,
 		},
-		strconv.FormatInt(int64(config.ScanBatchSize), 10),
+		strconv.FormatInt(int64(batch), 10),
 		strconv.FormatInt(config.RunRetentionMillis, 10),
 		indexes.Prefix,
 		name,
@@ -153,7 +168,7 @@ func (p *RuntimeProfile) ReapMarkedJob(ctx context.Context, shard uint32) (resul
 	if commandErr != nil {
 		err = ErrMarkedReapUnknown
 	} else {
-		result, err = parseMarkedReapReply(raw, name, int(config.ScanBatchSize))
+		result, err = parseMarkedReapReply(raw, name, int(batch))
 	}
 	completed = true
 	return result, err

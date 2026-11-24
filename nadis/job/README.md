@@ -3304,6 +3304,10 @@ Snapshot的Started和Active表示生命期责任，Calling表示尚未真实返�
 
 `profile.NewRuntimeNode(bindings, subscription, ordinaryWorkers, fanoutWorkers)`把冻结的本地Handler计划装配成单生命期`RuntimeNode`，适用于普通任务、Fanout接收端以及两角色共存的进程。两角色复用一份完整Registry、唯一节点心跳及共同业务总容量；Worker容量、物理任务唯一责任、任务未决和心跳未决继续各自保留。
 
+含 Fanout Worker 的节点在就绪后按 `MinScanIntervalMillis` 推进原布局的普通删除、具有本地普通定义的等待、Fanout 根、回执、Ready、租约和回收。每个调度分片和桶使用有界调用，来源暂忙时由下一轮接续。未知持久动作关闭节点准入，并在真实控制调用退出后结束排干。
+
+节点的固定信号 Worker 可以在原节点窗口内等待同一通知的当前 Ready 时刻，并有限次重新观察。等待期间不占用 Source 额度或业务许可，停止和订阅换代会阻止后续受理。领取时若同一分片的唤醒次数和持久可见点已经推进，分片身份与同槽 Ready 索引仍须完整一致，旧观察才会返回 `STALE_READY` 并保留当前分派。
+
 构造只准备内存，不登记能力、调用Handler、启动goroutine或打开订阅。至少需要一条绑定，任务、Worker、完整身份、来源及RuntimeConfig须满足原catalog合同。缺席角色的worker数必须为零；存在角色沿各自DispatchLoop或SignalLoop的冻结容量及256上限。普通角色建立原MaintenanceLoop，持续连接调度、可见提升和到期普通租约恢复；只有Fanout角色时不创建普通维护。
 
 存在Fanout绑定时，subscription必须来自同私有profile及完整身份，并在`Run(ctx)`前由宿主完成全部频道ACK；没有Fanout绑定时必须传nil。宿主先准备共享布局、定义及借用订阅，再构造节点并同步驱动Run。Run完整登记所有绑定，等待首次真实心跳确认后才开放消费与维护；任一部分启动失败都先关门、等待已发调用真正退出，再尝试撤销已触达的完整成员集合。启动及最后清理各有独立最多30秒预算，超时仍等待不配合取消的调用及日志实际退出。

@@ -61,6 +61,7 @@ type FanoutNotificationResult struct {
 	accept      *FanoutAcceptResult
 	capacity    *FanoutCapacityDeferResult
 	execution   FanoutHandlerExecutionResult
+	deadline    time.Time
 }
 
 type fanoutNotificationConsumerState struct {

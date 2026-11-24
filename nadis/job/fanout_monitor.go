@@ -108,18 +108,30 @@ func (s *fanoutMonitorState) reserveSweep(ctx context.Context) (func(error), err
 		return nil, ErrFanoutMonitorClosed
 	}
 	return func(err error) {
-		switch err {
-		case ErrFanoutReceiptRetryUnknown, ErrFanoutReadyPromotionUnknown, ErrFanoutEvidenceUnknown,
-			ErrFanoutSkipUnknown, ErrFanoutReassignmentUnknown, ErrFanoutDeliveryUnknown, ErrFanoutInitialDeliveryUnsettled,
-			ErrFanoutRecoveryUnknown, ErrFanoutRecoveryUnsettled,
-			ErrFanoutCancelApplyUnknown, ErrRunCancelUnknown, ErrMarkedReapUnknown,
-			ErrFanoutRootWatchUnknown, ErrFanoutRootWaitingUnknown, ErrFanoutRootFinishUnknown, ErrFanoutRootReconcileUnknown,
-			ErrFanoutCleanupUnknown, ErrFanoutCleanupUnsettled, ErrFanoutCapabilityUnknown:
+		if fanoutMonitorUnsettled(err) {
 			// 下一个桶可能仍见到首写留下的旧截止，未决动作先封闭监视准入，再交给持久对账。
 			s.closed = true
 		}
 		s.mu.Unlock()
 	}, nil
+}
+
+// fanoutMonitorUnsettled 业务作用：识别须由当前监视器和受管节点共同保留的持久未决责任。
+// 参数说明：
+// - err：一次受限看门动作的固定结果。
+// 返回：可能已部分写入或曾存在未决控制时为 true，需要阻止后续新动作。
+func fanoutMonitorUnsettled(err error) bool {
+	switch err {
+	case ErrFanoutReceiptRetryUnknown, ErrFanoutReadyPromotionUnknown, ErrFanoutEvidenceUnknown,
+		ErrFanoutSkipUnknown, ErrFanoutReassignmentUnknown, ErrFanoutDeliveryUnknown, ErrFanoutInitialDeliveryUnsettled,
+		ErrFanoutRecoveryUnknown, ErrFanoutRecoveryUnsettled,
+		ErrFanoutCancelApplyUnknown, ErrRunCancelUnknown, ErrMarkedReapUnknown,
+		ErrFanoutRootWatchUnknown, ErrFanoutRootWaitingUnknown, ErrFanoutRootFinishUnknown, ErrFanoutRootReconcileUnknown,
+		ErrFanoutCleanupUnknown, ErrFanoutCleanupUnsettled, ErrFanoutCapabilityUnknown:
+		return true
+	default:
+		return false
+	}
 }
 
 // scanSweepBucket 业务作用：从本实例的实际布局和配置取得有界同桶到期观察。

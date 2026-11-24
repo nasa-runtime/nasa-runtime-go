@@ -49,6 +49,7 @@ func (c *FanoutNotificationConsumer) processNotification(ctx context.Context, no
 		description: FanoutNotificationResultDescription{
 			Code: "skipped",
 		},
+		deadline: call.nodeDeadline,
 	}
 	defer call.end(result, &err)
 	err = call.process(ctx, result)
@@ -243,9 +244,18 @@ func (p *fanoutNotificationCall) process(ctx context.Context, result *FanoutNoti
 	if err == ErrFanoutHandlerCapacity && !result.execution.Invoked {
 		return p.deferCapacity(ctx, result)
 	}
-	if err == ErrFanoutStartRejected && result.execution.Start != nil && result.execution.Start.description.Code == "NOT_DUE" {
-		result.description.Code = "not_due"
-		return nil
+	if err == ErrFanoutStartRejected && result.execution.Start != nil {
+		switch start := result.execution.Start; start.description.Code {
+		case "NOT_DUE":
+			result.description.Code = "not_due"
+			return nil
+		case "STALE_READY":
+			// 当前同一分片已被看门推进，只根据新观察预约后续提示；本次未取得执行权。
+			result.description.Code = "waiting"
+			result.description.NextVisibleAt = start.staleVisibleAt
+			result.description.RetryAfterMillis = max(0, start.staleVisibleAt-start.staleNow)
+			return nil
+		}
 	}
 	if err == nil || result.execution.Finish != nil {
 		result.description.Code = "handled"

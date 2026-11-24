@@ -46,7 +46,10 @@ func inspectRecord(record Record, limit int) (string, int, error) {
 	if event == "" {
 		event = DefaultEvent
 	}
-	if len(event) > 512 || !utf8.ValidString(event) || strings.ContainsRune(event, 0) || blankEvent(event) {
+	if len(event) > limit-len(HeaderEvent) {
+		return "", 0, ErrCapacity
+	}
+	if !validEvent(event) {
 		return "", 0, ErrRecord
 	}
 	total := len(HeaderEvent) + len(event)
@@ -67,6 +70,14 @@ func inspectRecord(record Record, limit int) (string, int, error) {
 		total += len(header.Name) + len(header.Value)
 	}
 	return event, total, nil
+}
+
+// validEvent 业务作用：统一发布与路由声明的事件边界，避免无效文本形成另一条事件身份。
+// 参数说明：
+// - event：事件原文，默认值由调用方处理。
+// 返回：事件是非空白的有效 UTF-8 时为 true；其字节占用由记录额度约束。
+func validEvent(event string) bool {
+	return utf8.ValidString(event) && !blankEvent(event)
 }
 
 // freezeRecord 业务作用：将已经取得真实队列额度的记录转换到 SDK，保留 null 与空字节的线路区别。

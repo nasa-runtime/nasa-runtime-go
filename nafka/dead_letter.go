@@ -287,7 +287,8 @@ func (s *consumerState) submitDeadLetter(ctx context.Context, work *deadLetterWo
 		return nil, ErrReadIdentity
 	}
 	lane := s.deadLetter.lane
-	headers, size, err := prepareDeadLetter(origin, s.source.name, identity.cluster, s.config.Group, work.reason, work.attempt, lane.config.MaxRecordBytes)
+	headers, size, err := prepareDeadLetter(origin.raw, origin.partition, s.source.name, identity.cluster,
+		s.config.Group, string(work.reason), work.attempt, lane.config.MaxRecordBytes)
 	if err != nil {
 		return nil, err
 	}

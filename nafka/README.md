@@ -44,6 +44,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `TransactOnAssignment(ctx, plan, missing, processor)` 为同一事务组接入同步批次处理器。处理器通过 `Records()` 读取已提交输入，使用 `Send` 暂存合同允许的明确分区输出。单条输出最多含 256 个头，头名及头值合计最多 64 KiB。手动模式要求用 `Acknowledge` 确认批次中的每条输入。Kafka 同一事务提交这些输出及源组位点。调用方可以在 `Snapshot()` 读取实际提交计数及停止原因。
 
+`DeadLetter(index, destination, reason)` 将当前输入的原始 Kafka 记录和可信来源头暂存在同一事务，并确认该条输入。目标必须属于事务允许的分区，采用 `cleanup.policy=delete`，且时间和字节保留值各自为正数或 `-1`。若任何死信目标未通过检查，整批常规输出、死信及源组位点都不能提交。
+
 事务处理器失败、超时、确认缺失或输出超限时，整批失去提交资格。只有确认中止后才可按预算重试。Kafka 返回 fencing 或无法确认事务裁决时停止处理。关闭期间完成的原生裁决也会保留在快照中。回调须遵守给定的取消期限，关闭等待其实际退出。
 
 `ReadCommittedPage(ctx, plan)` 按所提供的集群 ID、主题 ID 和分区数读取同一物理主题。首请求可省略 `StartOffset` 和 `EndOffset`，使用本轮保留起点和 LSO。续页须将上一页的 `NextOffset` 和 `EndOffset` 分别传为起点和固定结束位置。只有 `NextOffset == EndOffset` 才表示读完该范围。事务中止记录及控制标记不进入原文列表，已扫描到的空洞可推进继续位置。

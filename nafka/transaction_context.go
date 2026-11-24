@@ -34,13 +34,18 @@ type TransactionOutput struct {
 // TransactionProcessor 同步处理一批输入。回调中的外部系统操作由各系统承担一致性。
 type TransactionProcessor func(context.Context, *TransactionContext) error
 
+type transactionStagedOutput struct {
+	record     TransactionOutput
+	deadLetter bool
+}
+
 // TransactionContext 在同一回调内暂存整批确认和输出，所有权由当前分配随时撤销。
 type TransactionContext struct {
 	mu         sync.Mutex
 	ctx        context.Context
 	plan       TransactionPlan
 	input      []TransactionInput
-	output     []TransactionOutput
+	output     []transactionStagedOutput
 	acked      []bool
 	assignment uint64
 	attempt    uint32
@@ -121,6 +126,61 @@ func (c *TransactionContext) Send(output TransactionOutput) error {
 	if err := c.check(); err != nil {
 		return err
 	}
+	return c.stage(output, false)
+}
+
+// DeadLetter 业务作用：在同一 Kafka 事务暂存失败输入原文，并暂存对应确认。
+// 参数说明：
+// - index：Records() 返回的本批输入下标。
+// - destination：事务计划允许的实际死信分区。
+// - reason：最多 1024 个 UTF-8 字节的脱敏原因。
+// 返回：原文、可信来源头和确认共同暂存，Kafka 提交前对 read_committed 不可见。
+func (c *TransactionContext) DeadLetter(index int, destination ConsumerPartition, reason string) error {
+	if c == nil {
+		return ErrTransactionContextClosed
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.check(); err != nil {
+		return err
+	}
+	if index < 0 || index >= len(c.input) || len(reason) > 1024 || !utf8.ValidString(reason) {
+		// 不能把批外坐标或无法表示的原因包装成可信死信证据。
+		c.rejected = ErrTransactionConfig
+		return c.rejected
+	}
+	input := c.input[index]
+	headers, _, err := prepareDeadLetter(&input.CommittedRecord, input.ConsumerPartition, c.plan.SourceID,
+		c.plan.ClusterID, c.plan.Group, reason, c.attempt, int(c.plan.Limits.MaxOutputBytes))
+	if err != nil {
+		c.rejected = err
+		return err
+	}
+	timestamp := input.Timestamp
+	if timestamp.Before(time.Unix(0, 0)) {
+		timestamp = time.Time{}
+	}
+	err = c.stage(TransactionOutput{
+		Destination: destination,
+		Key:         input.Key,
+		Value:       input.Value,
+		Headers:     headers,
+		Timestamp:   timestamp,
+	}, true)
+	if err != nil {
+		return err
+	}
+	// 只有完整原文与可信来源均成功暂存后才确认，避免源位点没有对应死信。
+	c.acked[index] = true
+	return nil
+}
+
+// stage 业务作用：在持锁的活动上下文保存受批准、明确计费的输出。
+// 参数说明：
+// - output：业务或可信原文生成的输出。
+// - deadLetter：由本次真实死信动作提供的分类。
+// 返回：完整输出进入本批；非法坐标或超额时锁存失败。
+func (c *TransactionContext) stage(output TransactionOutput, deadLetter bool) error {
 	if !slices.Contains(c.plan.Outputs, output.Destination) ||
 		!output.Timestamp.IsZero() && output.Timestamp.Before(time.Unix(0, 0)) {
 		c.rejected = ErrTransactionConfig
@@ -147,7 +207,10 @@ func (c *TransactionContext) Send(output TransactionOutput) error {
 		Headers: output.Headers,
 	})
 	output.Key, output.Value, output.Headers = owned.Key, owned.Value, owned.Headers
-	c.output = append(c.output, output)
+	c.output = append(c.output, transactionStagedOutput{
+		record:     output,
+		deadLetter: deadLetter,
+	})
 	c.bytes += size
 	return nil
 }
@@ -169,7 +232,7 @@ func (c *TransactionContext) check() error {
 // 参数说明：
 // - handlerErr：业务回调的终态结果。
 // 返回：完整输出或独立批次失败。回调失败和手动确认不完整均不发布输出。
-func (c *TransactionContext) finish(handlerErr error) ([]TransactionOutput, error) {
+func (c *TransactionContext) finish(handlerErr error) ([]transactionStagedOutput, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	err := c.check()

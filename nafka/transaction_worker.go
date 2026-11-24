@@ -126,7 +126,7 @@ func (t *assignedTransaction) readBatch(lease *transactionAssignmentLease, curso
 // - records：已按物理位置排序的完整输入。
 // - attempt：当前批次在本地的处理次数。
 // 返回：回调成功且确认约束完整时交付输出，否则整批拒绝。
-func (t *assignedTransaction) prepareBatch(lease *transactionAssignmentLease, records []CommittedRecord, attempt uint32) ([]TransactionOutput, error) {
+func (t *assignedTransaction) prepareBatch(lease *transactionAssignmentLease, records []CommittedRecord, attempt uint32) ([]transactionStagedOutput, error) {
 	ctx, cancel := context.WithTimeout(lease.ctx, time.Duration(t.evidence.Plan.Limits.HandlerTimeoutMillis)*time.Millisecond)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -173,7 +173,7 @@ func (t *assignedTransaction) prepareBatch(lease *transactionAssignmentLease, re
 // - deadline：该批从交付业务到协调器裁决的总期限。
 // 返回：协调器确认提交后成功。确认中止、失权和未知裁决各保留独立结果。
 func (t *assignedTransaction) commitBatch(lease *transactionAssignmentLease, inputID [16]byte, next int64,
-	output []TransactionOutput, deadline time.Time) error {
+	output []transactionStagedOutput, deadline time.Time) error {
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
 	ctx, cancel := context.WithDeadline(lease.ctx, minTime(deadline, time.Now().Add(t.operation)))
@@ -181,6 +181,10 @@ func (t *assignedTransaction) commitBatch(lease *transactionAssignmentLease, inp
 	position, err := t.checkBatchPosition(ctx, lease, inputID, next)
 	if err != nil {
 		return err
+	}
+	// 所有死信历史必须可保留，任一目标不合法时不能先发送批中的普通输出。
+	if err := t.verifyDeadLetterTargets(ctx, lease.producer, output); err != nil {
+		return errors.Join(errTransactionAborted, err)
 	}
 	// 只有当前真实组成员可以让事务进入协调器，回调失败没有机会发出业务写入。
 	if err := t.checkMember(ctx, lease.producer, lease.member, lease.generation); err != nil {
@@ -207,6 +211,10 @@ func (t *assignedTransaction) commitBatch(lease *transactionAssignmentLease, inp
 		_, err = t.checkBatchPosition(ctx, lease, inputID, next)
 	}
 	if err == nil {
+		// 保留配置与写入可以并发变化，裁决前再确认目标仍属于冻结代次且保持历史。
+		err = t.verifyDeadLetterTargets(ctx, lease.producer, output)
+	}
+	if err == nil {
 		err = t.checkMember(ctx, lease.producer, lease.member, lease.generation)
 	}
 	if err == nil {
@@ -231,6 +239,39 @@ func (t *assignedTransaction) commitBatch(lease *transactionAssignmentLease, inp
 		return ErrTransactionCommitUnknown
 	}
 	return err
+}
+
+// verifyDeadLetterTargets 业务作用：确认通过 DeadLetter 动作登记的实际目标允许完整保留历史。
+// 参数说明：
+// - ctx：当前准备或裁决前的原生操作期限。
+// - client：当前分配的实际 Kafka 客户端。
+// - output：已封存的全部事务输出及其真实死信分类。
+// 返回：所有真实死信目标的集群、主题代次和保留策略有效后成功。
+func (t *assignedTransaction) verifyDeadLetterTargets(ctx context.Context, client *kgo.Client, output []transactionStagedOutput) error {
+	var inspected map[string]struct{}
+	for _, item := range output {
+		topic := item.record.Destination.Topic
+		if _, done := inspected[topic]; done || !item.deadLetter {
+			continue
+		}
+		target, err := inspectDeadLetterTarget(ctx, client, topic)
+		if err != nil {
+			return err
+		}
+		if target.ClusterID != t.identity.cluster {
+			return ErrTransactionIsolation
+		}
+		if !slices.ContainsFunc(t.evidence.Topics, func(evidence TransactionTopicEvidence) bool {
+			return evidence.Topic == topic && evidence.TopicID == target.TopicID
+		}) {
+			return ErrTransactionTopology
+		}
+		if inspected == nil {
+			inspected = make(map[string]struct{})
+		}
+		inspected[topic] = struct{}{}
+	}
+	return nil
 }
 
 // minTime 业务作用：将原生操作截止时间限制在整批期限内。
@@ -287,9 +328,10 @@ func (t *assignedTransaction) checkBatchPosition(ctx context.Context, lease *tra
 // - producer：当前分配独占的物理事务生产者。
 // - outputs：回调封存的批准输出。
 // 返回：至少一条实际原生回执时第一项为真。此时输出仍需事务裁决才能生效。
-func sendTransactionOutput(ctx context.Context, producer *kgo.Client, outputs []TransactionOutput) (bool, error) {
+func sendTransactionOutput(ctx context.Context, producer *kgo.Client, outputs []transactionStagedOutput) (bool, error) {
 	records := make([]*kgo.Record, len(outputs))
-	for i, output := range outputs {
+	for i, staged := range outputs {
+		output := staged.record
 		headers := make([]kgo.RecordHeader, len(output.Headers))
 		for j, header := range output.Headers {
 			headers[j] = kgo.RecordHeader{

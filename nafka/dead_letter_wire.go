@@ -71,29 +71,31 @@ func (s *consumerState) releaseRetiredEvidence() {
 
 // prepareDeadLetter 业务作用：从框架原文重建共同死信来源证据，清除消息中可能冒充真实来源的字段。
 // 参数说明：
-// - original：组独占的原 Kafka 原文和位置。
+// - original：组或事务回调独占的原 Kafka 原文。
+// - partition：原文实际来自的主题分区。
 // - source：当前真实来源名称。
 // - cluster：经 Kafka Metadata 复验的物理集群 ID。
 // - group：当前实际消费组名称。
-// - reason：原处理结果的安全分类。
+// - reason：写入死信前已验证的安全原因。
 // - attempt：接管死信时冻结的可信原记录投递次数。
 // - limit：实际生产 lane 的单记录容量。
 // 返回：完整有序头及生产字节数；证据超额或头名无有效表示时拒绝。
-func prepareDeadLetter(original *processingReceipt, source, cluster, group string, reason DeadLetterReason, attempt uint32, limit int) ([]Header, int, error) {
-	count := strconv.AppendUint(nil, uint64(attempt), 10)
+func prepareDeadLetter(original *CommittedRecord, partition ConsumerPartition, source, cluster, group,
+	reason string, attempt uint32, limit int) ([]Header, int, error) {
+	count := strconv.AppendUint(nil, uint64(max(attempt, 1)), 10)
 	evidence := []Header{
 		{Name: HeaderDeliveryAttempt, Value: count},
-		{Name: HeaderDeadLetterTopic, Value: []byte(original.partition.Topic)},
-		{Name: HeaderDeadLetterPartition, Value: strconv.AppendInt(nil, int64(original.partition.Partition), 10)},
-		{Name: HeaderDeadLetterOffset, Value: strconv.AppendInt(nil, original.offset, 10)},
+		{Name: HeaderDeadLetterTopic, Value: []byte(partition.Topic)},
+		{Name: HeaderDeadLetterPartition, Value: strconv.AppendInt(nil, int64(partition.Partition), 10)},
+		{Name: HeaderDeadLetterOffset, Value: strconv.AppendInt(nil, original.Offset, 10)},
 		{Name: HeaderDeadLetterReason, Value: []byte(reason)},
 		{Name: HeaderDeadLetterAttempts, Value: count},
 		{Name: HeaderDeadLetterGroup, Value: []byte(group)},
 		{Name: HeaderDeadLetterSource, Value: []byte(source)},
 		{Name: HeaderDeadLetterCluster, Value: []byte(cluster)},
 	}
-	headers := make([]Header, 0, min(256, len(original.raw.Headers)+len(evidence)))
-	for _, header := range original.raw.Headers {
+	headers := make([]Header, 0, min(256, len(original.Headers)+len(evidence)))
+	for _, header := range original.Headers {
 		if slices.ContainsFunc(evidence, func(entry Header) bool {
 			return equalASCIIFold(header.Name, entry.Name)
 		}) {
@@ -115,7 +117,7 @@ func prepareDeadLetter(original *processingReceipt, source, cluster, group strin
 		}
 		headerBytes += len(header.Name) + len(header.Value)
 	}
-	size := headerBytes + len(original.raw.Key) + len(original.raw.Value)
+	size := headerBytes + len(original.Key) + len(original.Value)
 	if size > limit {
 		return nil, 0, ErrCapacity
 	}

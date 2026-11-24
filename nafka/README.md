@@ -36,6 +36,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 每页同时受 `MaxRecords`、`MaxBytes` 和 `Timeout` 限制。记录保留真实 offset、时间戳、key、value 和原有顺序的 Kafka 头部。原保留位置失效返回 `ErrDataGap`，主题代次变化返回 `ErrReadIdentity`。
 
+`InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。
+
 ## 订阅 Kafka 消费组
 
 `source.StartConsumer(ConsumerConfig{Group: group, Topics: topics})` 在来源允许的主题上启动一个具名消费组。每个来源对同一 group.id 保留一个实际 owner，离组后可重新启动。没有已提交位点时默认从末尾开始，可选择 `ConsumerEarliest` 或要求已有提交的 `ConsumerCommitted`。已保存的位置失效时停止该组。

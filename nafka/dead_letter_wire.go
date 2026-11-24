@@ -43,12 +43,7 @@ func (s *consumerState) retainEvidence(delivered *ConsumerRecord, receipt *proce
 	receipt.raw = &original
 	receipt.rawSize = size
 	s.retained += size
-	delivered.Key = slices.Clone(original.Key)
-	delivered.Value = slices.Clone(original.Value)
-	delivered.Headers = slices.Clone(original.Headers)
-	for i := range delivered.Headers {
-		delivered.Headers[i].Value = slices.Clone(original.Headers[i].Value)
-	}
+	delivered.CommittedRecord = cloneCommittedRecord(original)
 }
 
 // releaseEvidence 业务作用：只在不再负有死信责任时释放该条原文和对应容量。
@@ -81,16 +76,18 @@ func (s *consumerState) releaseRetiredEvidence() {
 // - cluster：经 Kafka Metadata 复验的物理集群 ID。
 // - group：当前实际消费组名称。
 // - reason：原处理结果的安全分类。
+// - attempt：接管死信时冻结的可信原记录投递次数。
 // - limit：实际生产 lane 的单记录容量。
 // 返回：完整有序头及生产字节数；证据超额或头名无有效表示时拒绝。
-func prepareDeadLetter(original *processingReceipt, source, cluster, group string, reason DeadLetterReason, limit int) ([]Header, int, error) {
+func prepareDeadLetter(original *processingReceipt, source, cluster, group string, reason DeadLetterReason, attempt uint32, limit int) ([]Header, int, error) {
+	count := strconv.AppendUint(nil, uint64(attempt), 10)
 	evidence := []Header{
-		{Name: HeaderDeliveryAttempt, Value: []byte("1")},
+		{Name: HeaderDeliveryAttempt, Value: count},
 		{Name: HeaderDeadLetterTopic, Value: []byte(original.partition.Topic)},
 		{Name: HeaderDeadLetterPartition, Value: strconv.AppendInt(nil, int64(original.partition.Partition), 10)},
 		{Name: HeaderDeadLetterOffset, Value: strconv.AppendInt(nil, original.offset, 10)},
 		{Name: HeaderDeadLetterReason, Value: []byte(reason)},
-		{Name: HeaderDeadLetterAttempts, Value: []byte("1")},
+		{Name: HeaderDeadLetterAttempts, Value: count},
 		{Name: HeaderDeadLetterGroup, Value: []byte(group)},
 		{Name: HeaderDeadLetterSource, Value: []byte(source)},
 		{Name: HeaderDeadLetterCluster, Value: []byte(cluster)},

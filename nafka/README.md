@@ -48,6 +48,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 在 `ConsumerConfig.Routes` 配置 `NewRawConsumerRoute`、`NewJSONConsumerRoute` 或 `NewProtocolConsumerRoute` 生成的路由。`group.DispatchNext(ctx)` 按精确主题和事件选择处理器，再按该路由的固定类型解码。同一分区同一时间只运行一个回调。多个调用可并行处理不同分区，受组的记录、字节和待确认容量约束。处理中的记录拒绝手动确认和死信请求。业务成功且分配仍有效时完成本地确认，随后可通过 `Commit` 提交。无路由、解码失败或处理失败的记录保持未确认，可由调用方处理返回的交付凭据。分配撤销会取消处理上下文，本组句柄再次取得该分区时仍等待原回调实际退出。关闭也等待已经开始的处理函数实际返回。
 
+配置 `ConsumerConfig.Retry` 可让当前 `DispatchNext` 对业务失败进行有界重试。默认最多三次尝试，间隔 500ms。回调每次获得独立原文副本，`DeliveryAttempt` 与框架写入的 `X-Nasa-Delivery-Attempt` 从 1 递增。等待取消或分配失权时结束本次派发。预算用尽返回 `ErrConsumerRetryExhausted` 并保留未确认的原记录。调用方可以用取得的凭据显式提交死信，死信证据使用实际尝试次数。
+
 `ConsumerConfig.DeadLetter` 为组固定死信生产 lane 和目标后缀，默认后缀是 `.DLT`。将源主题和对应目标加入同一来源的允许范围。组按 `MaxEvidenceBytes` 保留待处理的原始 Kafka 记录，业务得到独立副本。
 
 `group.SendDeadLetter(ctx, record, reason)` 使用原记录构造来源头，核验目标保留策略及当前分配后发布。收据分别提供目标 broker 回执和源记录本地确认结果。源仍处于原分配时才确认，之后通过 `Commit` 推进实际 Kafka 位点。

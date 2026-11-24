@@ -36,6 +36,7 @@ type processingReceipt struct {
 	topicID      [16]byte
 	deadLetter   bool
 	dispatching  bool
+	attempt      uint32
 }
 
 type partitionProgress struct {

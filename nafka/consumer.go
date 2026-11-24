@@ -37,6 +37,7 @@ type ConsumerConfig struct {
 	MaxPending int
 	Routes     []ConsumerRoute
 	DeadLetter *DeadLetterConfig
+	Retry      *ConsumerRetryConfig
 }
 
 // ConsumerGroup 拥有绑定到单个 Kafka 来源的订阅组。
@@ -54,8 +55,9 @@ type ConsumerPartition struct {
 type ConsumerRecord struct {
 	CommittedRecord
 	ConsumerPartition
-	Assignment uint64
-	receipt    *processingReceipt
+	Assignment      uint64
+	DeliveryAttempt uint32
+	receipt         *processingReceipt
 }
 
 // ConsumerSnapshot 记录实际分配、缓冲容量及关闭状态。
@@ -90,6 +92,7 @@ type consumerState struct {
 	requestTimeout time.Duration
 	routes         map[consumerRouteKey]consumerRouteHandler
 	deadLetter     *deadLetterPlan
+	retry          ConsumerRetryConfig
 
 	mu                sync.Mutex
 	partitions        map[ConsumerPartition]struct{}
@@ -105,7 +108,8 @@ type consumerState struct {
 	member            groupGeneration
 	progress          map[ConsumerPartition]*partitionProgress
 	pending           int
-	dispatching       map[ConsumerPartition]struct{}
+	dispatching       map[ConsumerPartition]int
+	dispatchBytes     int
 	committing        *offsetCommit
 	deadLetterJob     *deadLetterWork
 	retained          int
@@ -130,6 +134,11 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 		return nil, err
 	}
 	config.Routes = nil
+	retry, err := freezeConsumerRetry(config.Retry, len(routes) != 0)
+	if err != nil {
+		return nil, err
+	}
+	config.Retry = nil
 	deadLetter, err := freezeDeadLetter(source.lanes, config, lane.topics)
 	if err != nil {
 		return nil, err
@@ -157,6 +166,7 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 		requestTimeout: lane.config.RequestTimeout,
 		routes:         routes,
 		deadLetter:     deadLetter,
+		retry:          retry,
 	}
 	start := kgo.NewOffset().AtEnd()
 	switch config.Start {
@@ -495,9 +505,10 @@ func (g *ConsumerGroup) next(ctx context.Context, dispatch bool) (ConsumerRecord
 			if dispatch {
 				// 先登记分区责任再交付，以免同分区的下一个回调与当前处理重叠。
 				if s.dispatching == nil {
-					s.dispatching = make(map[ConsumerPartition]struct{})
+					s.dispatching = make(map[ConsumerPartition]int)
 				}
-				s.dispatching[next.record.ConsumerPartition] = struct{}{}
+				s.dispatching[next.record.ConsumerPartition] = next.size
+				s.dispatchBytes += next.size
 				next.record.receipt.dispatching = true
 			}
 			if index == 0 {

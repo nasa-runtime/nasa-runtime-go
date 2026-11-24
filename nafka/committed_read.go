@@ -327,3 +327,17 @@ func ownCommittedRecord(record *kgo.Record) CommittedRecord {
 		Headers:   headers,
 	}
 }
+
+// cloneCommittedRecord 业务作用：把私有原文复制给可修改输入的业务处理路径。
+// 参数说明：
+// - original：仍由当前读者独占的原始记录。
+// 返回：字段、顺序和空值语义一致，且可独立修改的记录。
+func cloneCommittedRecord(original CommittedRecord) CommittedRecord {
+	original.Key = slices.Clone(original.Key)
+	original.Value = slices.Clone(original.Value)
+	original.Headers = slices.Clone(original.Headers)
+	for i := range original.Headers {
+		original.Headers[i].Value = slices.Clone(original.Headers[i].Value)
+	}
+	return original
+}

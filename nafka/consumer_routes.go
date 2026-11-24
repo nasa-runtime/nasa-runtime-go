@@ -176,19 +176,7 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	defer cancel()
 	stop := context.AfterFunc(assignment, cancel)
 	defer stop()
-	if assignment.Err() != nil {
-		return record, ErrConsumerAssignment
-	}
-	if err := ctx.Err(); err != nil {
-		return record, err
-	}
-	err = callConsumerRoute(handlerContext, record, declaration, handle)
-	if assignment.Err() != nil {
-		return record, ErrConsumerAssignment
-	}
-	if waiting := ctx.Err(); waiting != nil {
-		return record, waiting
-	}
+	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, handle)
 	if err != nil {
 		return record, err
 	}
@@ -213,11 +201,10 @@ func (s *consumerState) deliverableIndex(dispatch bool) int {
 		if _, busy := s.dispatching[item.record.ConsumerPartition]; busy {
 			continue
 		}
-		if s.canRetain(item.size) {
+		// 每个分区只预取一条，当前记录的字节额度不足时仍可检查其它分区。
+		if s.canRetain(item.size) && item.size <= s.config.MaxBytes-s.dispatchBytes {
 			return index
 		}
-		// 证据空间不足时保留队首，避免同分区跳过前置记录。
-		return -1
 	}
 	return -1
 }
@@ -230,6 +217,7 @@ func (s *consumerState) finishDispatch(receipt *processingReceipt) {
 	s.mu.Lock()
 	// 撤销分配只取消上下文，必须等原回调真实退出才允许复得此分区的处理权。
 	receipt.dispatching = false
+	s.dispatchBytes -= s.dispatching[receipt.partition]
 	delete(s.dispatching, receipt.partition)
 	s.notify()
 	s.mu.Unlock()

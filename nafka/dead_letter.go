@@ -48,12 +48,13 @@ type DeadLetterReceipt struct {
 }
 
 type deadLetterWork struct {
-	origin *processingReceipt
-	target string
-	reason DeadLetterReason
-	done   chan struct{}
-	result DeadLetterOutcome
-	err    error
+	origin  *processingReceipt
+	target  string
+	reason  DeadLetterReason
+	attempt uint32
+	done    chan struct{}
+	result  DeadLetterOutcome
+	err     error
 }
 
 // freezeDeadLetter 业务作用：在创建消费者前固定同一来源的死信范围、真实确认 lane 与证据额度。
@@ -139,10 +140,11 @@ func (g *ConsumerGroup) SendDeadLetter(ctx context.Context, record ConsumerRecor
 		return nil, ErrDeadLetterBusy
 	}
 	work := &deadLetterWork{
-		origin: origin,
-		target: origin.partition.Topic + s.deadLetter.suffix,
-		reason: reason,
-		done:   make(chan struct{}),
+		origin:  origin,
+		target:  origin.partition.Topic + s.deadLetter.suffix,
+		reason:  reason,
+		attempt: max(1, origin.attempt),
+		done:    make(chan struct{}),
 	}
 	// 死信和普通确认共享同一原始凭据。目标回执到达前不允许其它路径确认这条记录。
 	origin.deadLetter = true
@@ -229,7 +231,7 @@ func (s *consumerState) submitDeadLetter(ctx context.Context, work *deadLetterWo
 		return nil, ErrReadIdentity
 	}
 	lane := s.deadLetter.lane
-	headers, size, err := prepareDeadLetter(origin, s.source.name, identity.cluster, s.config.Group, work.reason, lane.config.MaxRecordBytes)
+	headers, size, err := prepareDeadLetter(origin, s.source.name, identity.cluster, s.config.Group, work.reason, work.attempt, lane.config.MaxRecordBytes)
 	if err != nil {
 		return nil, err
 	}

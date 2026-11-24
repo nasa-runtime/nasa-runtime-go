@@ -86,6 +86,15 @@ func (a *Application) Admit(accept func() error) (err error) {
 // - accept：已校验的短本地受理动作，不得执行 I/O 或重入应用及关联目录。
 // 返回：门禁拒绝或动作的原结果；锁内不执行日志。
 func (a *Application) admitReady(accept func() error) error {
+	return a.admitReadyExcept(ReadinessContributor{}, accept)
+}
+
+// admitReadyExcept 业务作用：允许产生某一项就绪证据的宿主操作复验其它依赖，避免等待它自己尚未发布的证据。
+// 参数说明：
+// - excluded：本代应用内建的唯一证据贡献者，空值表示复验全部依赖。
+// - accept：短本地受理动作，不执行 I/O 或重入应用及目录。
+// 返回：应用开放且其它全部关键证据成立时执行动作，否则拒绝。
+func (a *Application) admitReadyExcept(excluded ReadinessContributor, accept func() error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// 目录绑定与受理共用应用锁，不能在等待Gate期间继续使用绑定前取得的空目录快照。
@@ -101,7 +110,11 @@ func (a *Application) admitReady(accept func() error) error {
 		}
 		// 两份目录同时持读锁后再复验，任何一份观测都不能穿过本次受理；期限使用同一单调时刻。
 		now := time.Now()
-		if registry != nil && !registry.readinessReadyLocked(now) || hosted != nil && !hosted.readinessReadyLocked(now) {
+		skip := -1
+		if hosted != nil && excluded.registry == hosted {
+			skip = excluded.index
+		}
+		if registry != nil && !registry.readinessReadyLocked(now, -1) || hosted != nil && !hosted.readinessReadyLocked(now, skip) {
 			return ErrDependenciesNotReady
 		}
 		return accept()
@@ -114,15 +127,19 @@ func (a *Application) admitReady(accept func() error) error {
 func (r *ReadinessRegistry) readinessReady() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.readinessReadyLocked(time.Now())
+	return r.readinessReadyLocked(time.Now(), -1)
 }
 
 // readinessReadyLocked 业务作用：让就绪观察与业务受理共享同一证据计算，不用发布者最后一次布尔值替代期限复验。
 // 参数说明：
 // - now：持有目录锁时取得的单调时刻。
+// - skip：唯一允许为自身生成证据的内建项，负数表示不跳过。
 // 返回：不存在关键Unknown或NotReady时true；调用者负责持有目录读锁或写锁。
-func (r *ReadinessRegistry) readinessReadyLocked(now time.Time) bool {
+func (r *ReadinessRegistry) readinessReadyLocked(now time.Time, skip int) bool {
 	for index := range r.entries {
+		if index == skip {
+			continue
+		}
 		entry := r.entries[index]
 		state, _ := entry.effectiveReadiness(now)
 		if entry.definition.Policy.AffectsReady && (state == DependencyUnknown || state == DependencyNotReady) {

@@ -57,6 +57,25 @@ type agentRegistrationBody struct {
 	Check   agentRegistrationCheck
 }
 
+// NewRegistrationFor 业务作用：让宿主通过同一显式查询别名冻结注册，避免发布到回查无法覆盖的服务或数据中心。
+// 参数说明：
+// - provider：该注册的授权一致目录来源。
+// - service：来源配置中的本地别名。
+// - options：实际已绑定的端点和准备写入的设置，Service 由别名映射。
+// 返回：同一数据中心绑定的注册句柄；范围不匹配或缺失时拒绝，无网络写入。
+func (a *Agent) NewRegistrationFor(provider *Provider, service string, options RegistrationOptions) (*Registration, error) {
+	if a == nil || provider == nil || provider.client == nil || options.Service != "" {
+		return nil, nadisc.ErrConfig
+	}
+	name, exists := provider.options.Services[service]
+	if !exists || provider.options.Datacenter != a.options.Datacenter {
+		// 回查和写入不能共享同一服务证据时，禁止为该端点准备发布。
+		return nil, nadisc.ErrAuthority
+	}
+	options.Service = name
+	return a.NewRegistration(options)
+}
+
 // NewRegistration 业务作用：冻结仅属于本注册生命周期的 Service ID、端点、元数据和独立 critical 检查。
 // 参数说明：
 // - options：业务标识、Consul 服务名、具体端点及本注册数据，调用返回前不并发修改元数据。

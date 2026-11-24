@@ -59,6 +59,7 @@ type serviceGRPCRegistration struct {
 	options         GRPCRegistrationOptions
 	health          *grpcRegistrationHealth
 	lease           *nacosGRPCRegistration
+	consul          *consulGRPCRegistration
 	readiness       ReadinessContributor
 	listenerReady   chan struct{}
 	retired         chan struct{}
@@ -101,14 +102,23 @@ func newServiceGRPCRegistration(grpc *serviceGRPC, options GRPCRegistrationOptio
 	}
 	options.Health = nil
 	lease, _ := options.Provider.(*nacosGRPCRegistration)
-	return &serviceGRPCRegistration{
+	owner := &serviceGRPCRegistration{
 		grpc:          grpc,
 		options:       options,
 		health:        health,
 		lease:         lease,
 		listenerReady: make(chan struct{}),
 		retired:       make(chan struct{}),
-	}, nil
+	}
+	if plan, ok := options.Provider.(*consulGRPCRegistration); ok && plan != nil {
+		// 每个运行器维护自己的固定 Service ID 和停机状态，即使宿主复用同一配置也不共享实参。
+		owner.consul = &consulGRPCRegistration{
+			plan:  plan.plan,
+			admit: owner.admitConsulWrite,
+		}
+		owner.options.Provider = owner.consul
+	}
+	return owner, nil
 }
 
 // run 业务作用：在真实接流后注册固定端点，实际确认后才使应用取得注册就绪并开始可选回查。
@@ -167,7 +177,13 @@ func (r *serviceGRPCRegistration) run(ctx context.Context) (err error) {
 		}
 	})
 	defer stopWatch()
-	result := r.options.Provider.Register(startup, info)
+	var result error
+	var confirmedUntil time.Time
+	if r.consul != nil {
+		confirmedUntil, result = r.startConsul(startup, info)
+	} else {
+		result = r.options.Provider.Register(startup, info)
+	}
 	registrationDeadline := startup.Err()
 	cancel()
 	if result != nil || registrationDeadline != nil {
@@ -178,6 +194,13 @@ func (r *serviceGRPCRegistration) run(ctx context.Context) (err error) {
 	}
 	if !app.gate.Ready() {
 		return context.Canceled
+	}
+	if r.consul != nil {
+		// 后端注册写入并不足以开放受理，首次 passing 与目录事实成立才交付有限期就绪。
+		if err := r.readiness.ObserveReadyUntil(confirmedUntil); err != nil {
+			return err
+		}
+		return r.monitorConsul(lifetime, info)
 	}
 	if err := r.readiness.Observe(DependencyReady, ReadinessHealthy); err != nil {
 		return err

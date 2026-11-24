@@ -7,7 +7,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"net"
+	"net/netip"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -18,6 +22,8 @@ import (
 )
 
 const maxCredentialBytes = 1 << 20
+
+const serviceAccountMount = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 type credentialMaterial struct {
 	server      string
@@ -34,8 +40,7 @@ type credentialMaterial struct {
 // - options：集群内的服务范围与预算，端点、凭据及 WatchClient 由选定配置提供。
 // 返回：未发起远端访问的独占 provider。配置歧义、危险认证字段或资料失效时拒绝并隐去材料。
 func NewFromKubeconfig(ctx context.Context, path, selectedContext string, options Options) (*Provider, error) {
-	if ctx == nil || !opaque(path, 4096) || !opaque(selectedContext, 512) || options.Endpoint != "" ||
-		options.Token != nil || options.ClientCertificate || options.WatchClient != nil {
+	if ctx == nil || !opaque(path, 4096) || !opaque(selectedContext, 512) || hasCredentialOverride(options) {
 		return nil, nadisc.ErrConfig
 	}
 	name, err := filepath.Abs(path)
@@ -65,6 +70,65 @@ func NewFromKubeconfig(ctx context.Context, path, selectedContext string, option
 		return nil, err
 	}
 	return newCredentialProvider(ctx, material, options)
+}
+
+// NewInCluster 业务作用：以 Kubernetes 注入的当前 API 地址与 ServiceAccount CA 和令牌准备受限发现客户端。
+// 参数说明：
+// - ctx：构造和读取 CA 的实际期限。
+// - mountPath：明确使用的投影卷，空值使用标准 ServiceAccount 挂载路径。
+// - options：namespace、服务绑定与预算，地址及认证只取当前集群来源。
+// 返回：绑定固定 HTTPS origin 的独占 provider；令牌在每次调用前读取，环境变化不会改写已构造的目标。
+func NewInCluster(ctx context.Context, mountPath string, options Options) (*Provider, error) {
+	if ctx == nil || hasCredentialOverride(options) {
+		return nil, nadisc.ErrConfig
+	}
+	host := os.Getenv("KUBERNETES_SERVICE_HOST")
+	port := os.Getenv("KUBERNETES_SERVICE_PORT_HTTPS")
+	if port == "" {
+		port = "443"
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || number == 0 || !opaque(host, 253) || strings.ContainsAny(host, "[]%/\\?#@") ||
+		strings.ContainsFunc(host, unicode.IsSpace) {
+		return nil, nadisc.ErrConfig
+	}
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return nil, nadisc.ErrConfig
+		}
+	}
+	origin, err := apiOrigin("https://" + net.JoinHostPort(host, strconv.FormatUint(number, 10)))
+	if err != nil {
+		return nil, err
+	}
+	if mountPath == "" {
+		mountPath = serviceAccountMount
+	}
+	if !opaque(mountPath, 4096) {
+		return nil, nadisc.ErrConfig
+	}
+	root, err := filepath.Abs(mountPath)
+	if err != nil {
+		return nil, nadisc.ErrConfig
+	}
+	// 首次装配固定唯一 CA，标准投影令牌可在同一路径原子轮换，不读取其它 kubeconfig 或系统信任。
+	ca, err := readCredential(ctx, filepath.Join(root, "ca.crt"))
+	if err != nil {
+		return nil, err
+	}
+	return newCredentialProvider(ctx, credentialMaterial{
+		server: origin.String(),
+		ca:     ca,
+		token:  credentialToken(filepath.Join(root, "token")),
+	}, options)
+}
+
+// hasCredentialOverride 业务作用：保持授权工厂只有一个凭据及传输来源，避免混合不同集群身份。
+// 参数说明：
+// - options：调用者声明的发现范围和可选借用入口。
+// 返回：存在与工厂认证来源竞争的显式配置时为 true。
+func hasCredentialOverride(options Options) bool {
+	return options.Endpoint != "" || options.Token != nil || options.ClientCertificate || options.WatchClient != nil
 }
 
 // Close 业务作用：停止本组件从显式认证工厂持有的短查询与长等待，等待它们实际退出再释放连接池。

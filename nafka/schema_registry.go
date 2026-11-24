@@ -104,6 +104,7 @@ type ConfluentRegistryOptions struct {
 	Endpoint              string
 	Authorization         SchemaRegistryAuthorization
 	UserAgent             *string
+	TLS                   *SchemaRegistryTLS
 	RequestTimeout        time.Duration
 	MaxResponseBytes      int
 	MaxConcurrentRequests int
@@ -131,7 +132,7 @@ type ConfluentSchemaRegistry struct {
 
 // NewConfluentSchemaRegistry 业务作用：冻结一个 Registry 的认证、基址及 HTTP 资源边界。
 // 参数说明：
-// - options：固定 HTTP(S) 基址、可选身份、总期限及容量，UserAgent 省略时使用 nasa-runtime-go。
+// - options：固定 HTTP(S) 基址、认证、TLS 材料、总期限及容量，UserAgent 省略时使用 nasa-runtime-go。
 // 返回：独立只读客户端。普通明文只允许本地回环，远程连接按 TLS 服务端身份认证。
 func NewConfluentSchemaRegistry(options ConfluentRegistryOptions) (*ConfluentSchemaRegistry, error) {
 	endpoint, err := url.Parse(options.Endpoint)
@@ -141,6 +142,9 @@ func NewConfluentSchemaRegistry(options ConfluentRegistryOptions) (*ConfluentSch
 		return nil, ErrSchemaRegistryConfig
 	}
 	if endpoint.Scheme == "http" {
+		if options.TLS != nil {
+			return nil, ErrSchemaRegistryConfig
+		}
 		// 认证和 schema 定义可能明文可见，只有显式本地回环 Registry 可以使用 HTTP。
 		switch endpoint.Hostname() {
 		case "localhost", "127.0.0.1", "::1":
@@ -177,7 +181,7 @@ func NewConfluentSchemaRegistry(options ConfluentRegistryOptions) (*ConfluentSch
 	config.Timeout = options.RequestTimeout
 	config.MaxResponseBytes = options.MaxResponseBytes
 	config.MaxInFlight = options.MaxConcurrentRequests
-	client, err := httpclient.NewOwnedClient(config, httpclient.DefaultTransportConfig())
+	client, err := newSchemaRegistryTransport(config, options.TLS)
 	if err != nil {
 		return nil, ErrSchemaRegistryConfig
 	}

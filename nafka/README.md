@@ -72,6 +72,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `NewTransferTarget` 从实际 Kafka 观测固定一个目标集群、通道、主题代次及完整分区。`FreezeTransferPlan` 为冻结来源的每个分区指定目标分区，并把目标、路由、跳数和原文策略绑定到新的处理指纹。计划可通过 `Encode` 和 `DecodeTransferPlan` 归档及恢复，目标日志增长无需换计划，同名主题重建或扩分区须重新获批。
 
+`ForwardHeaders` 沿固定路由保留原业务头并追加转发路径。`ReadTransferTrace` 从 `x-nasa-transfer` 读取原始物理坐标、稳定事件 ID 和有序路径。目标业务可用事件 ID 做幂等处理。路径检查依赖实际资源代次和 Kafka 写入权限，头部摘要用于检测内容变化。
+
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。
 
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。

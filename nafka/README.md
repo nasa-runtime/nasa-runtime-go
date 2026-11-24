@@ -40,6 +40,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `ParseWireRoute` 用于解析已读取的原始 Kafka 头。事件缺失时使用 `DEFAULT`，显式事件保留有效 UTF-8 原文，发布时计入记录字节额度。重复、null 或无效 UTF-8 的保留头会被拒绝。`WireRoute.Validate` 将头部和业务已选定的编码核对。raw 可以省略声明或使用 `X-Nasa-Payload-Mode: raw`。JSON 省略 codec 和 mode。ProtocolBytes 要求 `X-Nasa-Payload-Codec: protocol-bytes`，有 mode 时须与业务模式匹配。旧消息省略 mode 时仍按业务模式核对。
 
+`DecodeProtocolBytes` 核对线路声明后把正文副本交给业务解码器。Kafka null 返回 `ErrTombstone`，空正文由业务类型判断。解码错误返回 `ErrPayloadDecoding`，原始正文保留，失败时返回业务类型的零值。
+
 `Receipt.Wait(ctx)` 在 Kafka 幂等生产成功并取得全部同步副本的确认后返回实际坐标。等待的上下文取消后可继续用同一收据等待。若客户端终止投递且没有可验证的回执，收据返回 `ErrDeliveryUnknown`，记录仍有可能已存入 Kafka。来源满额会拒绝准入，`Snapshot` 可以观察当前待确认的记录数、字节数及终态计数。
 
 `Flush(ctx)` 只等待本次捕获的在途记录，可用于单条 lane 或一个来源。来源在开始等待前先捕获全部 lane。随后接管的记录独立推进，已结束的记录仍通过各自的收据查询。等待超时不会撤回记录。冻结的记录全部结束后，任一记录交付未知时返回 `ErrDeliveryUnknown`。

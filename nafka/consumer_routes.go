@@ -179,10 +179,6 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	if err != nil {
 		return record, err
 	}
-	route := s.routes[consumerRouteKey{topic: record.Topic, event: declaration.Event()}]
-	if route.handle == nil {
-		return record, ErrConsumerRoute
-	}
 	assignment, err := s.dispatchAuthority(record)
 	if err != nil {
 		return record, err
@@ -191,6 +187,10 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	defer cancel()
 	stop := context.AfterFunc(assignment, cancel)
 	defer stop()
+	route := s.routes[consumerRouteKey{topic: record.Topic, event: declaration.Event()}]
+	if route.handle == nil {
+		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.Unmatched, DeadLetterUnmatched, ErrConsumerRoute)
+	}
 	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, route)
 	if err != nil {
 		var reason DeadLetterReason
@@ -201,11 +201,7 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 			reason = DeadLetterHandlerFailed
 		}
 		if reason != "" {
-			result := s.dispatchDeadLetter(handlerContext, record, reason)
-			if assignment.Err() != nil && errors.Is(result, context.Canceled) {
-				result = ErrConsumerAssignment
-			}
-			return record, errors.Join(err, result)
+			return record, s.resolveDispatchDeadLetter(handlerContext, assignment, record, reason, err)
 		}
 		return record, err
 	}
@@ -232,7 +228,7 @@ func (s *consumerState) deliverableIndex(dispatch bool) int {
 		if active[item.order] != nil || active[consumerDispatchOrder{}] != nil || !item.order.keyed && len(active) != 0 {
 			continue
 		}
-		if s.deadLetterBlocked[partition] != nil ||
+		if s.dispatchBlocked[partition] != nil ||
 			s.deadLetterJob != nil && s.deadLetterJob.automatic && s.deadLetterJob.origin.partition == partition {
 			// 自动死信未解决的分区必须保留毒消息位置，直到实际确认或当代责任被撤销。
 			continue
@@ -258,7 +254,7 @@ func (s *consumerState) deliverableIndex(dispatch bool) int {
 // 返回：本轮应用后的暂停集合。仍有容量并且没有屏障的分区可以继续拉取。
 func (s *consumerState) syncDispatchFetch(paused map[ConsumerPartition]struct{}) map[ConsumerPartition]struct{} {
 	s.mu.Lock()
-	wanted := make(map[ConsumerPartition]struct{}, len(s.queue)+len(s.dispatching)+len(s.deadLetterBlocked))
+	wanted := make(map[ConsumerPartition]struct{}, len(s.queue)+len(s.dispatching)+len(s.dispatchBlocked))
 	queuedKeys := make(map[ConsumerPartition]int)
 	for _, queued := range s.queue {
 		partition := queued.record.ConsumerPartition
@@ -277,7 +273,7 @@ func (s *consumerState) syncDispatchFetch(paused map[ConsumerPartition]struct{})
 			wanted[partition] = struct{}{}
 		}
 	}
-	for partition := range s.deadLetterBlocked {
+	for partition := range s.dispatchBlocked {
 		wanted[partition] = struct{}{}
 	}
 	if s.deadLetterJob != nil && s.deadLetterJob.automatic {

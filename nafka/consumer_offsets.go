@@ -106,7 +106,7 @@ func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord, 
 		// 类型化回调的确认只能由持有本条记录的派发路径根据最终结果完成。
 		return ErrConsumerHandling
 	}
-	if _, blocked := s.deadLetterBlocked[receipt.partition][receipt]; blocked {
+	if s.dispatchBlocked[receipt.partition][receipt] {
 		// 当前记录已被裁决为必需死信，手动确认不能替代实际目标回执。
 		return ErrConsumerDeadLetterRequired
 	}
@@ -130,12 +130,12 @@ func (s *consumerState) acknowledgeReceipt(receipt *processingReceipt) error {
 	}
 	receipt.acknowledged = true
 	s.releaseEvidence(receipt)
-	blocked := s.deadLetterBlocked[receipt.partition]
+	blocked := s.dispatchBlocked[receipt.partition]
 	if _, exists := blocked[receipt]; exists {
 		// 仅该失败记录的真实确认可以解除保护，后到成功不能绕过原毒消息。
 		delete(blocked, receipt)
 		if len(blocked) == 0 {
-			delete(s.deadLetterBlocked, receipt.partition)
+			delete(s.dispatchBlocked, receipt.partition)
 		}
 	}
 	// 只收缩已确认的连续可见前缀；后到的确认在首个未确认记录之后保留。

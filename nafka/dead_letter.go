@@ -176,26 +176,10 @@ func (s *consumerState) admitDeadLetter(ctx context.Context, record ConsumerReco
 // 返回：死信和本地源确认均成功时返回 ErrConsumerDeadLettered，其余结果保持原失败位置。
 func (s *consumerState) dispatchDeadLetter(ctx context.Context, record ConsumerRecord, reason DeadLetterReason) error {
 	s.mu.Lock()
-	if s.closing || s.source.admission.Load() {
+	if err := s.holdDispatch(record, true); err != nil {
 		s.mu.Unlock()
-		return ErrClosed
+		return err
 	}
-	origin := s.currentReceipt(record)
-	if origin == nil || !origin.dispatching {
-		s.mu.Unlock()
-		return ErrConsumerAssignment
-	}
-	// 先保护失败位置。目标拒绝、调用取消或别的分区占有投递槽时，不能开放该分区的后续业务。
-	if s.deadLetterBlocked == nil {
-		s.deadLetterBlocked = make(map[ConsumerPartition]map[*processingReceipt]struct{})
-	}
-	blocked := s.deadLetterBlocked[origin.partition]
-	if blocked == nil {
-		blocked = make(map[*processingReceipt]struct{})
-		s.deadLetterBlocked[origin.partition] = blocked
-	}
-	// 同分区可以同时耗尽多个 key，每份证据都必须独立等到目标回执。
-	blocked[origin] = struct{}{}
 	for {
 		receipt, err := s.admitDeadLetter(ctx, record, reason, true)
 		if !errors.Is(err, ErrDeadLetterBusy) {

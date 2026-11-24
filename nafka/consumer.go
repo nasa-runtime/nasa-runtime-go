@@ -38,6 +38,7 @@ type ConsumerConfig struct {
 	Routes     []ConsumerRoute
 	DeadLetter *DeadLetterConfig
 	Retry      *ConsumerRetryConfig
+	Unmatched  ConsumerRecordPolicy
 }
 
 // ConsumerGroup 拥有绑定到单个 Kafka 来源的订阅组。
@@ -117,7 +118,7 @@ type consumerState struct {
 	dispatchBytes     int
 	committing        *offsetCommit
 	deadLetterJob     *deadLetterWork
-	deadLetterBlocked map[ConsumerPartition]map[*processingReceipt]struct{}
+	dispatchBlocked   map[ConsumerPartition]map[*processingReceipt]bool
 	retained          int
 }
 
@@ -139,6 +140,9 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 	if err != nil {
 		return nil, err
 	}
+	if config.Unmatched != ConsumerRecordReport && len(routes) == 0 {
+		return nil, ErrConfig
+	}
 	keyPrefetch := 0
 	if keyOrdered {
 		// 给其它分区留出等待量，避免单热点 key 占满已观察队列。
@@ -154,7 +158,7 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 	if err != nil {
 		return nil, err
 	}
-	if retry.DeadLetterOnExhaustion && deadLetter == nil {
+	if (retry.DeadLetterOnExhaustion || config.Unmatched == ConsumerRecordDeadLetter) && deadLetter == nil {
 		return nil, ErrConfig
 	}
 	config.DeadLetter = nil
@@ -239,7 +243,8 @@ func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}) (Co
 	group := config.Group
 	if group == "" || !utf8.ValidString(group) || blankEvent(group) || len(group) > 1024 ||
 		group[0] <= 0x20 || group[len(group)-1] <= 0x20 || strings.ContainsRune(group, 0) ||
-		len(config.Topics) == 0 || len(config.Topics) > 256 || config.Start > ConsumerCommitted {
+		len(config.Topics) == 0 || len(config.Topics) > 256 || config.Start > ConsumerCommitted ||
+		config.Unmatched > ConsumerRecordDeadLetter {
 		return ConsumerConfig{}, ErrConfig
 	}
 	if config.MaxRecords == 0 {
@@ -330,7 +335,7 @@ func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struc
 	s.bytes = 0
 	s.member = member
 	s.releaseRetiredEvidence()
-	s.deadLetterBlocked = nil
+	s.dispatchBlocked = nil
 	s.progress = nil
 	s.pending = 0
 	s.notify()
@@ -639,7 +644,7 @@ func (s *consumerState) stopLocked(failure error) {
 	s.bytes = 0
 	s.member = groupGeneration{}
 	s.releaseRetiredEvidence()
-	s.deadLetterBlocked = nil
+	s.dispatchBlocked = nil
 	s.progress = nil
 	s.pending = 0
 	s.revokeDispatch()

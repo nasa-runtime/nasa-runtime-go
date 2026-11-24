@@ -92,9 +92,7 @@ func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 // - services：标准生成服务描述及对应实现，构造期间由调用方保持稳定。
 // 返回：纯内存计划。无业务且未显式选择 HealthOnly、描述冲突或实现类型不满足接口时拒绝。
 func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error) {
-	if config.Connections == (ConnectionLimits{}) {
-		config.Connections = defaultConnectionLimits()
-	}
+	config.Connections = config.Connections.withDefaults()
 	if config.RPC == (RPCLimits{}) {
 		config.RPC = defaultRPCLimits()
 	}
@@ -110,7 +108,7 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 	if !config.Listen.IsValid() || config.MaxReceiveMessageBytes < 1 || config.MaxReceiveMessageBytes > MaxMessageBytes ||
 		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > MaxMessageBytes ||
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||
-		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid() ||
+		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid(config.DrainTimeout) ||
 		!config.RPC.valid(config.MaxReceiveMessageBytes) {
 		return nil, ErrServerPlan
 	}

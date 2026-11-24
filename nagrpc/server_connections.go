@@ -19,6 +19,10 @@ type ConnectionLimits struct {
 	HandshakeTimeout    time.Duration
 	FirstRequestTimeout time.Duration
 	IdleTimeout         time.Duration
+	KeepaliveInterval   time.Duration
+	KeepaliveTimeout    time.Duration
+	MaxAge              time.Duration
+	EvictionGrace       time.Duration
 }
 
 type acceptedConnection struct {
@@ -34,7 +38,7 @@ type acceptedConnectionKey struct{}
 
 // defaultConnectionLimits 业务作用：为监听器提供保守的 TCP 容量与协议活动边界。
 // 参数说明: 无。
-// 返回：默认 256 条连接，每连接最多 128 个 RPC，握手、首请求与空闲期限分别为 10 秒、30 秒和 5 分钟。
+// 返回：默认 256 条连接，每条最多 128 个 RPC，握手 10 秒、首请求 30 秒、空闲 5 分钟。保活 30 秒、等待 10 秒，年龄轮转关闭。
 func defaultConnectionLimits() ConnectionLimits {
 	return ConnectionLimits{
 		MaxOpen:             256,
@@ -42,18 +46,48 @@ func defaultConnectionLimits() ConnectionLimits {
 		HandshakeTimeout:    10 * time.Second,
 		FirstRequestTimeout: 30 * time.Second,
 		IdleTimeout:         5 * time.Minute,
+		KeepaliveInterval:   30 * time.Second,
+		KeepaliveTimeout:    10 * time.Second,
+		EvictionGrace:       15 * time.Second,
 	}
 }
 
-// valid 业务作用：确保实际连接预算和协议期限都可配置为有界运行值。
+// withDefaults 业务作用：保持旧的连接设置入口并填入本次未显式配置的保活和轮转参数。
 // 参数说明: 无。
-// 返回：每项均为正且在硬上限内时通过。
-func (c ConnectionLimits) valid() bool {
-	return c.MaxOpen > 0 && c.MaxOpen <= MaxOpenConnections &&
+// 返回：拥有实际运行默认值的独立配置。MaxAge 零值保持关闭。
+func (c ConnectionLimits) withDefaults() ConnectionLimits {
+	defaults := defaultConnectionLimits()
+	if c == (ConnectionLimits{}) {
+		return defaults
+	}
+	if c.KeepaliveInterval == 0 {
+		c.KeepaliveInterval = defaults.KeepaliveInterval
+	}
+	if c.KeepaliveTimeout == 0 {
+		c.KeepaliveTimeout = defaults.KeepaliveTimeout
+	}
+	if c.EvictionGrace == 0 {
+		c.EvictionGrace = defaults.EvictionGrace
+	}
+	return c
+}
+
+// valid 业务作用：保证实际连接窗口可用，逐连接轮转不能占用监听器的完整排干时间。
+// 参数说明：
+// - drain：当前监听器整体排干期限。
+// 返回：容量、期限与已启用的轮转边界都合法时通过。
+func (c ConnectionLimits) valid(drain time.Duration) bool {
+	const maxKeepalive = 365 * 24 * time.Hour
+	connection := c.MaxOpen > 0 && c.MaxOpen <= MaxOpenConnections &&
 		c.MaxConcurrentRPCs > 0 && c.MaxConcurrentRPCs <= MaxActiveRPCs &&
 		c.HandshakeTimeout > 0 && c.HandshakeTimeout <= time.Minute &&
 		c.FirstRequestTimeout > 0 && c.FirstRequestTimeout <= 5*time.Minute &&
-		c.IdleTimeout > 0 && c.IdleTimeout <= time.Hour
+		c.IdleTimeout > 0 && c.IdleTimeout <= time.Hour &&
+		c.KeepaliveInterval >= time.Second && c.KeepaliveInterval <= maxKeepalive &&
+		c.KeepaliveTimeout > 0 && c.KeepaliveTimeout <= maxKeepalive &&
+		c.EvictionGrace > 0 && c.EvictionGrace <= MaxDrainTimeout
+	rotation := c.MaxAge == 0 || (c.MaxAge >= time.Minute && c.MaxAge <= 24*time.Hour && c.EvictionGrace < drain)
+	return connection && rotation
 }
 
 // connectionOptions 业务作用：把冻结的连接配置交给 grpc-go 的握手、流量和空闲驱逐机制。
@@ -65,9 +99,11 @@ func (s *serverState) connectionOptions() []grpc.ServerOption {
 		grpc.ConnectionTimeout(limits.HandshakeTimeout),
 		grpc.MaxConcurrentStreams(uint32(min(limits.MaxConcurrentRPCs, s.config.MaxConcurrentRPCs))),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
-			MaxConnectionIdle: limits.IdleTimeout,
-			Time:              30 * time.Second,
-			Timeout:           10 * time.Second,
+			MaxConnectionIdle:     limits.IdleTimeout,
+			MaxConnectionAge:      limits.MaxAge,
+			MaxConnectionAgeGrace: limits.EvictionGrace,
+			Time:                  limits.KeepaliveInterval,
+			Timeout:               limits.KeepaliveTimeout,
 		}),
 		grpc.StatsHandler(s),
 		grpc.InTapHandle(s.checkTransportAdmission),

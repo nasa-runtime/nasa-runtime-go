@@ -65,4 +65,6 @@ if err := server.Activate(ctx); err != nil {
 
 `ServerConfig.Connections` 约束 TCP 接入和连接活动。默认最多同时持有 256 条连接，包括正在握手的连接。握手应在 10 秒内完成。HTTP/2 建立后，30 秒内没有首个 gRPC 请求的连接关闭。已建立的连接持续空闲 5 分钟后由 grpc-go 发送 GOAWAY。已受理的 RPC 保持原执行期限。`Snapshot().OpenConnections` 包含尚未关闭的受管连接。
 
+`KeepaliveInterval` 和 `KeepaliveTimeout` 默认 30 秒与 10 秒，用于 HTTP/2 PING 和失联判定。`MaxAge` 默认关闭。设置为 1 分钟至 24 小时后，grpc-go 在达到带抖动的年龄时发送 GOAWAY，旧调用最多继续执行 `EvictionGrace`。该宽限默认 15 秒，启用轮转时必须短于监听器整体排干期限。替代连接可在旧连接退出前接续新调用。
+
 `server.StopAdmission()` 关闭新 RPC、撤销健康资格并启动排干。已经进入的业务继续运行，健康订阅随健康资格撤销退出。默认排干期限为 20 秒，到期后取消传输并关闭仍在握手的 TCP 连接。`server.Wait(ctx)` 等待监听器、RPC 与处理器实际退出。等待取消后可用新的上下文继续等待同一服务。`Snapshot()` 的在途数包含正在退出的处理器，`Forced` 表示排干期限已触发传输取消。

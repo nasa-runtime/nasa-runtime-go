@@ -318,6 +318,11 @@ func (t *assignedTransaction) stop(failure error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.snapshot.Closing {
+		// 关闭只能撤销新准入，已经发出的原生裁决仍须保留最终的未知或 fencing 状态。
+		if t.snapshot.Err == nil && (errors.Is(failure, ErrTransactionCommitUnknown) ||
+			errors.Is(failure, ErrTransactionAbortUnknown) || errors.Is(failure, ErrTransactionFenced)) {
+			t.snapshot.Err = failure
+		}
 		return
 	}
 	t.snapshot.Closing = true

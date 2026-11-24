@@ -80,3 +80,5 @@ if err := server.Activate(ctx); err != nil {
 `ManagedMemoryBudgetBytes` 默认 768 MiB，最高 2 GiB。计划按连接、HTTP/2 窗口、固定读写缓冲、流、在途 RPC 和共享消息额度计算配置权重。权重超过预算的 75% 时在绑定前拒绝，余量留给分配器及其它协议状态。`plan.ManagedMemoryBytes()` 返回冻结的配置权重，运行时内存观测由宿主负责。
 
 `server.StopAdmission()` 关闭新 RPC、撤销健康资格并启动排干。已经进入的业务继续运行，健康订阅随健康资格撤销退出。默认排干期限为 20 秒，到期后取消传输并关闭仍在握手的 TCP 连接。`server.Wait(ctx)` 等待监听器、RPC 与处理器实际退出。等待取消后可用新的上下文继续等待同一服务。`Snapshot()` 的在途数包含正在退出的处理器，`Forced` 表示排干期限已触发传输取消。
+
+宿主可调用 `server.StopAdmissionBy(deadline)` 提交绝对停机截止时间。优雅排干采用监听器自身期限与宿主期限中的较早值。后续调用只能缩短同一次排干的期限。

@@ -46,6 +46,7 @@ type serverState struct {
 	hostAdmission func(func() error) error
 	ready         chan struct{}
 	stopping      chan struct{}
+	drainChanged  chan struct{}
 	serveDone     chan struct{}
 	done          chan struct{}
 	mu            sync.Mutex
@@ -56,6 +57,7 @@ type serverState struct {
 	connections   map[net.Addr]*acceptedConnection
 	methods       map[string]*methodAdmission
 	shapes        map[string]bool
+	drainDeadline time.Time
 	forced        bool
 	err           error
 }
@@ -89,13 +91,13 @@ func (n *Server) Activate(ctx context.Context) error {
 	s.mu.Unlock()
 	select {
 	case <-ctx.Done():
-		s.beginDraining()
+		s.beginDraining(time.Time{})
 		return ctx.Err()
 	case <-s.stopping:
 	case <-s.ready:
 	}
 	if err := ctx.Err(); err != nil {
-		s.beginDraining()
+		s.beginDraining(time.Time{})
 		return err
 	}
 	s.mu.Lock()
@@ -113,10 +115,18 @@ func (n *Server) Activate(ctx context.Context) error {
 // 参数说明: 无。
 // 返回：成功提交停止意图时返回 nil。实际传输及业务是否退出由 Wait 确认。
 func (n *Server) StopAdmission() error {
+	return n.StopAdmissionBy(time.Time{})
+}
+
+// StopAdmissionBy 业务作用：退出新 RPC 准入，按原监听器与上层停机截止时间中的较早值保留优雅排干。
+// 参数说明：
+// - deadline：上层绝对截止时间，零值使用监听器配置；优先传入携带单调时钟的时间。
+// 返回：停止已登记时返回 nil；重复提交只可收紧期限，到期取消传输，Handler 是否退出由 Wait 确认。
+func (n *Server) StopAdmissionBy(deadline time.Time) error {
 	if n == nil || n.state == nil {
 		return ErrServerState
 	}
-	n.state.beginDraining()
+	n.state.beginDraining(deadline)
 	return nil
 }
 
@@ -143,7 +153,13 @@ func (n *Server) Wait(ctx context.Context) error {
 	case <-s.done:
 		return s.err
 	case <-ctx.Done():
-		return ctx.Err()
+		// 同时可见真实退出和观察取消时，优先交付原监听器终态。
+		select {
+		case <-s.done:
+			return s.err
+		default:
+			return ctx.Err()
+		}
 	}
 }
 
@@ -231,19 +247,36 @@ func (s *serverState) serve() {
 	}
 	s.mu.Unlock()
 	// 传输意外退出后关闭所有新入口，仍保留已经受理的 Handler 直到真实排干。
-	s.beginDraining()
+	s.beginDraining(time.Time{})
 }
 
 // beginDraining 业务作用：串行化激活与停机，撤销新调用并移交唯一实际排干责任。
-// 参数说明: 无。
-// 返回：第一次请求关闭健康状态及新准入并启动排干，重复调用共享原结局。
-func (s *serverState) beginDraining() {
+// 参数说明：
+// - deadline：上层本次允许的最晚排干时刻，零值表示无额外约束。
+// 返回：首次请求关闭健康与准入并启动排干；后续只允许收紧同一次排干的期限。
+func (s *serverState) beginDraining(deadline time.Time) {
 	s.mu.Lock()
-	if s.phase == Draining || s.phase == Stopped {
+	if s.phase == Draining {
+		// 其他停止来源可以传入同一应用更早的期限；晚到观察者不能延长原传输的资格。
+		if !deadline.IsZero() && deadline.Before(s.drainDeadline) {
+			s.drainDeadline = deadline
+			select {
+			case s.drainChanged <- struct{}{}:
+			default:
+			}
+		}
+		s.mu.Unlock()
+		return
+	}
+	if s.phase == Stopped {
 		s.mu.Unlock()
 		return
 	}
 	started := s.phase != Bound
+	s.drainDeadline = time.Now().Add(s.config.DrainTimeout)
+	if !deadline.IsZero() && deadline.Before(s.drainDeadline) {
+		s.drainDeadline = deadline
+	}
 	// 先永久撤销业务和健康准入，再通知传输排干，防止迟到 Accept 恢复资格。
 	s.phase = Draining
 	s.health.Shutdown()
@@ -259,15 +292,11 @@ func (s *serverState) beginDraining() {
 // 返回：全部监听与 gRPC Handler 已退出后发布 Stopped。传输的强退计入原快照。
 func (s *serverState) drain(started bool) {
 	if started {
-		forcedDone := make(chan struct{})
-		timer := time.AfterFunc(s.config.DrainTimeout, func() {
-			s.forceDrain()
-			close(forcedDone)
-		})
+		graceful, watched := make(chan struct{}), make(chan struct{})
+		go s.watchDrainDeadline(graceful, watched)
 		s.rpc.GracefulStop()
-		if !timer.Stop() {
-			<-forcedDone
-		}
+		close(graceful)
+		<-watched
 		<-s.serveDone
 	} else {
 		// 已绑定的 socket 尚未交给 grpc-go，直接归还原监听器。
@@ -280,6 +309,38 @@ func (s *serverState) drain(started bool) {
 	s.phase = Stopped
 	close(s.done)
 	s.mu.Unlock()
+}
+
+// watchDrainDeadline 业务作用：监督唯一传输排干，可按宿主剩余预算提前取消连接。
+// 参数说明：
+// - graceful：原 gRPC 优雅收尾完成通知。
+// - done：期限监督和可能触发的强退真实结束后关闭。
+// 返回：优雅完成或强退收尾后退出，原排干同步等待该监督责任。
+func (s *serverState) watchDrainDeadline(graceful <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	s.mu.Lock()
+	timer := time.NewTimer(time.Until(s.drainDeadline))
+	s.mu.Unlock()
+	defer timer.Stop()
+	for {
+		select {
+		case <-graceful:
+			return
+		case <-s.drainChanged:
+			s.mu.Lock()
+			timer.Reset(time.Until(s.drainDeadline))
+			s.mu.Unlock()
+		case <-timer.C:
+			// 若原传输已经归还，则无需发送迟到的取消或记录发生过强退。
+			select {
+			case <-graceful:
+				return
+			default:
+				s.forceDrain()
+				return
+			}
+		}
+	}
 }
 
 // forceDrain 业务作用：排干期限到时取消 TCP 和 gRPC 传输，等待已经受理的业务真正退出。

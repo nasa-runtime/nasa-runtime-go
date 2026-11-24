@@ -325,6 +325,7 @@ func newBoundServer(config ServerConfig, shapes map[string]bool) *serverState {
 		phase:         Bound,
 		ready:         make(chan struct{}),
 		stopping:      make(chan struct{}),
+		drainChanged:  make(chan struct{}, 1),
 		serveDone:     make(chan struct{}),
 		done:          make(chan struct{}),
 		connections:   make(map[net.Addr]*acceptedConnection),

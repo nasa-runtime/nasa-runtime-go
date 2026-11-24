@@ -101,10 +101,12 @@ func (h *serviceGRPC) run(ctx context.Context) error {
 
 // stopAdmission 业务作用：结束监听器的新连接和 RPC 受理，保留已取得处理责任的调用。
 // 参数说明: 无。
-// 返回：首次请求触发实际排干；尚未绑定或已经停止时不产生额外动作。
+// 返回：触发实际排干并应用已经登记的全局期限；尚未绑定或已经停止时不产生额外动作。
 func (h *serviceGRPC) stopAdmission() {
 	if node := h.node.Load(); node != nil {
-		_ = node.StopAdmission()
+		// 首次应用停止已经固定共享截止时间，监听器只消费这段剩余预算。
+		deadline, _ := h.application.shutdownContext().Deadline()
+		_ = node.StopAdmissionBy(deadline)
 	}
 }
 

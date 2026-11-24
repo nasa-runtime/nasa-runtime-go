@@ -1103,6 +1103,8 @@ Start及Renew的ctx须存活且剩余期限最多30秒。并发调用返回ErrRu
 
 载荷在HMGET同一原子段先经过字段长度、总预算及本profile的MaxParameterBytes限制，解码后再次核对精确字节数，最多MaxPayloadBytes。Base64使用标准字母表、填充及规范尾位，不接受CR/LF；编码长度相同也不能绕过解码后的上限。JSON继续使用Payload的重复键、动态类型元数据、Unicode、数值、深度和节点预算；RAW与Protobuf保留原始字节。SchemaID按冻结字符串匹配，不执行业务schema验证或业务反序列化回调，不读取结果摘要及未声明的载荷字段。
 
+定时 Run 缺少 `parameterPayload` 时，Handler 取得原 Schema、原编码和长度为零的原始字节。手工 Run 需要持久参数字段，已提供的参数继续经过对应编码的完整校验。
+
 全部解析、终态日志和本地窗口复验完成后，首次成功才发布冻结Execution。重复LoadExecution只复验原本地门禁并交付该对象，不重新读取可变化的载荷；原owner仍有真实调用或日志在途时返回ErrRunAttemptBusy。缓存不轮询远端取消或owner变化，宿主显式续租、撤权和安全点继续承担持权观察。
 
 `Execution.Description()`显式交付来源、命名空间、分片、Run/任务/Worker、逻辑与实际触发时刻、attempt/token、定义及合同修订、schema、codec、协议及载荷大小的独立值。`Execution.Payload()`返回不可变Payload句柄，Bytes仍交付独立副本；`Execution.Checkpoint()`共享原owner的单调门禁，`CancellationRequested()`读取已经观察到的粘性取消。关闭后的既有对象仍可读取冻结数据，数据访问不授予副作用权限。默认格式化、结构日志和JSON不展开执行材料。
@@ -3313,6 +3315,8 @@ Snapshot的Started和Active表示生命期责任，Calling表示尚未真实返�
 节点的固定信号 Worker 可以在原节点窗口内等待同一通知的当前 Ready 时刻，并有限次重新观察。等待期间不占用 Source 额度或业务许可，停止和订阅换代会阻止后续受理。领取时若同一分片的唤醒次数和持久可见点已经推进，分片身份与同槽 Ready 索引仍须完整一致，旧观察才会返回 `STALE_READY` 并保留当前分派。
 
 构造只准备内存，不登记能力、调用Handler、启动goroutine或打开订阅。至少需要一条绑定，任务、Worker、完整身份、来源及RuntimeConfig须满足原catalog合同。缺席角色的worker数必须为零；存在角色沿各自DispatchLoop或SignalLoop的冻结容量及256上限。普通角色建立原MaintenanceLoop，持续连接调度、可见提升和到期普通租约恢复；只有Fanout角色时不创建普通维护。
+
+`RuntimeNode` 与 `OrdinaryNode` 的受管普通维护使用冻结的 `ScanBatchSize`。每次调度和租约读取最多 4096 项。调度发布按最多 256 项的同槽批次提交，可见提升每轮最多处理 256 项。后续轮次继续处理到期待办。运行合同和指纹保持调用方的原配置。
 
 存在Fanout绑定时，subscription必须来自同私有profile及完整身份，并在`Run(ctx)`前由宿主完成全部频道ACK；没有Fanout绑定时必须传nil。宿主先准备共享布局、定义及借用订阅，再构造节点并同步驱动Run。Run完整登记所有绑定，等待首次真实心跳确认后才开放消费与维护；任一部分启动失败都先关门、等待已发调用真正退出，再尝试撤销已触达的完整成员集合。启动及最后清理各有独立最多30秒预算，超时仍等待不配合取消的调用及日志实际退出。
 

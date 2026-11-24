@@ -90,7 +90,7 @@ func (p *RuntimeProfile) NewOrdinaryNode(bindings []HandlerBinding, workers int)
 	for _, binding := range catalog.state.ordered {
 		declarations = append(declarations, &ExecutorDeclaration{state: binding.declaration})
 	}
-	maintenance, err := p.NewMaintenanceLoop(declarations)
+	maintenance, err := p.newMaintenanceLoop(declarations, true)
 	if err != nil {
 		return nil, errors.Join(ErrOrdinaryNode, err)
 	}

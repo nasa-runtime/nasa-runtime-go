@@ -228,7 +228,7 @@ func (s *runAttemptState) readExecution(ctx context.Context, token int64, attemp
 // - raw：固定原子脚本的完整回复。
 // - token：本owner已确认的原持久token。
 // - attempt：原领取attempt序号。
-// 返回：身份、数值、codec、Base64、JSON及载荷预算全部成立时的冻结材料；任一失败整体拒绝，不执行业务反序列化回调。
+// 返回：已复验的冻结材料。合法定时 Run 缺参时保留原 Schema 与编码，显式参数须通过原 Base64、JSON 及字节预算。
 func (s *runAttemptState) parseExecution(raw any, token int64, attempt int32) (*executionState, error) {
 	values, ok := raw.([]any)
 	if !ok || len(values) == 0 {
@@ -238,7 +238,8 @@ func (s *runAttemptState) parseExecution(raw any, token int64, attempt int32) (*
 	if !ok || len(code) > 32 {
 		return nil, ErrExecutionRecord
 	}
-	if code != "OK" {
+	noParameter := code == "OK_NO_PARAMETER"
+	if code != "OK" && !noParameter {
 		if len(values) != 1 {
 			return nil, ErrExecutionRecord
 		}
@@ -267,7 +268,11 @@ func (s *runAttemptState) parseExecution(raw any, token int64, attempt int32) (*
 			return nil, ErrExecutionRecord
 		}
 	}
-	if len(values) != 18 {
+	expectedFields := 18
+	if noParameter {
+		expectedFields++
+	}
+	if len(values) != expectedFields {
 		return nil, ErrExecutionRecord
 	}
 	limit := int(s.profile.description.Config.MaxParameterBytes)
@@ -275,7 +280,7 @@ func (s *runAttemptState) parseExecution(raw any, token int64, attempt int32) (*
 	var texts [17]string
 	total := 0
 	// 长度预算先于UTF-8扫描，畸形回复不能用超量控制文本放大解释成本。
-	for index, value := range values[1:] {
+	for index, value := range values[1:18] {
 		text, ok := value.(string)
 		if !ok {
 			return nil, ErrExecutionRecord
@@ -313,21 +318,42 @@ func (s *runAttemptState) parseExecution(raw any, token int64, attempt int32) (*
 	if err != nil {
 		return nil, ErrExecutionRecord
 	}
-	if strings.ContainsAny(texts[13], "\r\n") {
-		return nil, ErrExecutionRecord
-	}
-	body, err := base64.StdEncoding.Strict().DecodeString(texts[13])
-	if err != nil {
-		return nil, ErrExecutionRecord
-	}
-	payload, err := NewPayload(PayloadConfig{
-		SchemaID: texts[11],
-		Codec:    codec,
-		Bytes:    body,
-		MaxBytes: limit,
-	})
-	if err != nil {
-		return nil, ErrExecutionRecord
+	var payload *Payload
+	if noParameter {
+		if texts[13] != "" {
+			return nil, ErrExecutionRecord
+		}
+		// 原触发类型和逻辑时刻必须复算到当前 Run，避免损坏触发字段放开手工参数门禁。
+		trigger, ok := values[18].(string)
+		if !ok || len(trigger) > 16 {
+			return nil, ErrExecutionRecord
+		}
+		id, err := (&Keyspace{state: s.profile.layout.keyspace}).ScheduledRunID(view.JobName, numbers[3], trigger)
+		if err != nil || id != view.RunID {
+			return nil, ErrExecutionRecord
+		}
+		// 定时触发的缺参是原始空字节，仍交付冻结合同；存在的正文必须走完整载荷校验。
+		payload = &Payload{state: &payloadState{description: PayloadDescription{
+			SchemaID: texts[11],
+			Codec:    codec,
+		}}}
+	} else {
+		if strings.ContainsAny(texts[13], "\r\n") {
+			return nil, ErrExecutionRecord
+		}
+		body, err := base64.StdEncoding.Strict().DecodeString(texts[13])
+		if err != nil {
+			return nil, ErrExecutionRecord
+		}
+		payload, err = NewPayload(PayloadConfig{
+			SchemaID: texts[11],
+			Codec:    codec,
+			Bytes:    body,
+			MaxBytes: limit,
+		})
+		if err != nil {
+			return nil, ErrExecutionRecord
+		}
 	}
 	if err := (&Definition{state: s.request.declaration.definition}).ValidatePayload(payload); err != nil {
 		return nil, ErrExecutionContract
@@ -350,7 +376,7 @@ func (s *runAttemptState) parseExecution(raw any, token int64, attempt int32) (*
 			SchemaID:           texts[11],
 			WireCodec:          codec,
 			ProtocolVersion:    int32(numbers[14]),
-			PayloadSize:        len(body),
+			PayloadSize:        payload.state.description.Size,
 		},
 		payload: payload.state,
 	}, nil

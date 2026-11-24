@@ -79,6 +79,15 @@ type maintenanceLoopState struct {
 // - declarations：1至MaxRunRecoveryScannerDeclarations个本profile原普通声明，同名及Fanout拒绝；构造期间不得并发改写wrapper。
 // 返回：未启动、未登记且不持有执行权的单生命期循环；来源、配置或原子批量预算不成立拒绝，不接管心跳、消费、分片领导权或客户端关闭。
 func (p *RuntimeProfile) NewMaintenanceLoop(declarations []*ExecutorDeclaration) (*MaintenanceLoop, error) {
+	return p.newMaintenanceLoop(declarations, false)
+}
+
+// newMaintenanceLoop 业务作用：装配原普通维护所有阶段，受管节点分别使用各 Redis 操作的有界预算。
+// 参数说明：
+// - declarations：原布局所绑定的普通执行器声明。
+// - managed：由节点监督后续轮次，允许把较大的配置批量交给各阶段分别截界。
+// 返回：合法时交付未运行的维护循环，不修改运行配置或其持久指纹。
+func (p *RuntimeProfile) newMaintenanceLoop(declarations []*ExecutorDeclaration, managed bool) (*MaintenanceLoop, error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
 	}
@@ -102,7 +111,7 @@ func (p *RuntimeProfile) NewMaintenanceLoop(declarations []*ExecutorDeclaration)
 			shards = append(shards, shard)
 		}
 	}
-	schedule, err := p.NewScheduleScanner(definitions)
+	schedule, err := p.newScheduleScanner(definitions, managed)
 	if err != nil {
 		return nil, ErrMaintenanceLoop
 	}

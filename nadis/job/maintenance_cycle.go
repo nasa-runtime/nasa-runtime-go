@@ -110,13 +110,15 @@ func (s *maintenanceLoopState) executeMaintenanceCycle(ctx context.Context, call
 	if call.err == nil {
 		call.err = s.maintenanceAdmission(ctx)
 		if call.err == nil {
-			call.visible, call.err = (&RuntimeProfile{state: s.profile}).promoteObservedVisible(ctx, s.shards[call.index], s.acceptMaintenanceVisible)
+			limit := min(s.profile.description.Config.ScanBatchSize, MaxVisiblePromotionCandidates)
+			call.visible, call.err = (&RuntimeProfile{state: s.profile}).promoteObservedVisible(ctx, s.shards[call.index], limit, s.acceptMaintenanceVisible)
 		}
 	}
 	if call.err == nil {
 		call.err = s.maintenanceAdmission(ctx)
 		if call.err == nil {
-			call.recovery, call.err = (&RunRecoveryScanner{state: s.recovery}).ScanOnce(ctx, s.shards[call.index], uint32(s.profile.description.Config.ScanBatchSize))
+			limit := min(uint32(s.profile.description.Config.ScanBatchSize), uint32(MaxRunDueScanItems))
+			call.recovery, call.err = (&RunRecoveryScanner{state: s.recovery}).ScanOnce(ctx, s.shards[call.index], limit)
 		}
 	}
 	call.allPhases = call.err == nil

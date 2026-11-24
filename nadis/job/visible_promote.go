@@ -48,22 +48,23 @@ type visiblePromotionCandidate struct {
 // - shard：原私有Keyspace内的分片，不跨来源或临时重分片。
 // 返回：完整提升数量、跳过数量、下一可见时刻及同次提交Redis时间；计划失败不发布，提交失败可能已部分写入且返回Unknown，不重发、不执行Handler或启动扫描循环。
 func (p *RuntimeProfile) PromoteVisible(ctx context.Context, shard uint32) (result *VisiblePromotionResult, err error) {
-	return p.promoteObservedVisible(ctx, shard, nil)
+	if p == nil || p.state == nil {
+		return nil, ErrRuntimeProfile
+	}
+	return p.promoteObservedVisible(ctx, shard, p.state.description.Config.ScanBatchSize, nil)
 }
 
 // promoteObservedVisible 业务作用：同步执行原可见提升，在最终日志之前通知受管owner已知或未知结局，使发布保护不依赖输出进度。
 // 参数说明：
 // - ctx：原单次总预算，来源责任覆盖计划、提交、解释与日志。
 // - shard：原私有调度分片，不替换Worker路由或提交材料。
+// - limit：本次只读计划与同槽提交共同使用的原子批量上限。
 // - observe：可选内部同步观察，只发布短控制状态，不执行I/O或输出日志。
-// 返回：与公开提升入口相同的完整回执或固定失败；Unknown不重发，观察不释放来源额度或授予执行权。
-func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint32, observe func(*VisiblePromotionResult, error)) (result *VisiblePromotionResult, err error) {
-	if p == nil || p.state == nil {
-		return nil, ErrRuntimeProfile
-	}
+// 返回：完整回执或固定失败；未知提交保留责任，观察不释放来源额度或授予执行权。
+func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint32, limit int32, observe func(*VisiblePromotionResult, error)) (result *VisiblePromotionResult, err error) {
 	s := p.state
 	config := s.description.Config
-	if config.ScanBatchSize > MaxVisiblePromotionCandidates {
+	if limit <= 0 || limit > MaxVisiblePromotionCandidates {
 		return nil, ErrVisiblePromotionInput
 	}
 	k := &Keyspace{state: s.layout.keyspace}
@@ -112,14 +113,14 @@ func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint3
 		ctx,
 		planVisibleScript,
 		[]string{indexes.Visible},
-		strconv.FormatInt(int64(config.ScanBatchSize), 10),
+		strconv.FormatInt(int64(limit), 10),
 		indexes.Prefix,
 	).Result()
 	if readErr != nil {
 		completed = true
 		return nil, ErrVisiblePromotionRead
 	}
-	candidates, err := s.parseVisiblePlan(raw, shard)
+	candidates, err := s.parseVisiblePlan(raw, shard, limit)
 	if err != nil {
 		completed = true
 		return nil, err
@@ -129,7 +130,7 @@ func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint3
 		return nil, err
 	}
 	args := []any{
-		strconv.FormatInt(int64(config.ScanBatchSize), 10),
+		strconv.FormatInt(int64(limit), 10),
 		strconv.FormatInt(config.VisibilityTimeoutMillis, 10),
 		strconv.FormatInt(int64(config.MaxDispatchAttempts), 10),
 		strconv.FormatInt(config.MaxScanIntervalMillis, 10),
@@ -170,8 +171,9 @@ func (p *RuntimeProfile) promoteObservedVisible(ctx context.Context, shard uint3
 // 参数说明：
 // - raw：一次有界只读脚本的完整回复。
 // - shard：调用方原私有分片。
+// - limit：同一次计划请求的候选上限，越界响应不能进入发布。
 // 返回：不可由业务拼装的局部候选；任一记录、类型、来源、摘要或分片不成立整体拒绝，不发布部分候选。
-func (s *runtimeProfileState) parseVisiblePlan(raw any, shard uint32) ([]visiblePromotionCandidate, error) {
+func (s *runtimeProfileState) parseVisiblePlan(raw any, shard uint32, limit int32) ([]visiblePromotionCandidate, error) {
 	outer, ok := raw.([]any)
 	if !ok || len(outer) != 3 || outer[0] != "OK" {
 		return nil, ErrVisiblePromotionRead
@@ -185,7 +187,7 @@ func (s *runtimeProfileState) parseVisiblePlan(raw any, shard uint32) ([]visible
 		return nil, ErrVisiblePromotionRead
 	}
 	rows, ok := outer[2].([]any)
-	if !ok || len(rows) > int(s.description.Config.ScanBatchSize) {
+	if !ok || len(rows) > int(limit) {
 		return nil, ErrVisiblePromotionRead
 	}
 	k := &Keyspace{state: s.layout.keyspace}

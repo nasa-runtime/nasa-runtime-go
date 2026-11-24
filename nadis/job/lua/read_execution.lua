@@ -1,6 +1,6 @@
 -- 业务作用：在同一原子读取内复验普通attempt权威与冻结合同，再交付同份有界执行控制字段及参数载荷。
 -- KEYS为Run、leases、running、fences、当前定义；ARGV为Run/任务/Worker/owner/token/attempt、来源/协议、定义/合同修订、schema/codecs、并发类别、Base64及总预算。
--- 返回单项固定拒绝，或OK后原十六字段及服务端时刻；只读取，不续租、不派发、不执行Handler。
+-- 返回单项固定拒绝，或十六字段及服务端时刻；定时缺参额外交付原触发类型，用于复算 Run 身份。
 local maxInteger = 9007199254740991
 local failure
 
@@ -191,6 +191,21 @@ if cancelled and cancelled ~= '' or jobState == 'DELETED' or revision <= deleted
     return {'CANCELLED'}
 end
 local result = redis.call('HMGET', KEYS[1], unpack(fields))
-table.insert(result, 1, 'OK')
+local parameterlessTrigger
+if not result[14] then
+    -- 定时投递没有该字段，缺参只适用于已核对的定时 Run；不能把手工请求丢失的正文解释为空参数。
+    local trigger = text(KEYS[1], 'triggerType', 16)
+    if failure then
+        return {failure}
+    end
+    if trigger == 'CRON' or trigger == 'FIXED_RATE' or trigger == 'FIXED_DELAY' or trigger == 'MISFIRE' then
+        result[14] = ''
+        parameterlessTrigger = trigger
+    end
+end
+table.insert(result, 1, parameterlessTrigger and 'OK_NO_PARAMETER' or 'OK')
 table.insert(result, string.format('%.0f', now))
+if parameterlessTrigger then
+    table.insert(result, parameterlessTrigger)
+end
 return result

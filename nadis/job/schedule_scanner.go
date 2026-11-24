@@ -96,11 +96,23 @@ type scheduleScanProgress struct {
 // - definitions：1至MaxScheduleScannerDefinitions个原私有Keyspace定义，同名拒绝；构造期间不得并发改写，手工或Fanout能力定义只保留本地存在性。
 // 返回：尚未访问Redis或启动循环的扫描owner；来源、定义、ScanBatchSize超过256或重算次数超过64整体拒绝。不需要Handler或节点身份，不取得分片领导权。
 func (p *RuntimeProfile) NewScheduleScanner(definitions []*Definition) (*ScheduleScanner, error) {
+	return p.newScheduleScanner(definitions, false)
+}
+
+// newScheduleScanner 业务作用：冻结调度轮次的来源和声明，受管节点可将较大读取量拆成多个同槽发布批次。
+// 参数说明：
+// - definitions：当前私有布局冻结的任务定义。
+// - managed：当前扫描器由节点维护循环驱动，使用独立的读取和原子发布上限。
+// 返回：合法时交付未运行的扫描器，定义或重算预算不符时拒绝且不访问 Redis。
+func (p *RuntimeProfile) newScheduleScanner(definitions []*Definition, managed bool) (*ScheduleScanner, error) {
 	if p == nil || p.state == nil {
 		return nil, ErrRuntimeProfile
 	}
 	config := p.state.description.Config
-	if len(definitions) == 0 || len(definitions) > MaxScheduleScannerDefinitions || config.ScanBatchSize > MaxDueBatchItems || config.NeedRecomputeMaxRetries > MaxScheduleScannerRounds {
+	if len(definitions) == 0 || len(definitions) > MaxScheduleScannerDefinitions || config.NeedRecomputeMaxRetries > MaxScheduleScannerRounds {
+		return nil, ErrScheduleScanner
+	}
+	if !managed && config.ScanBatchSize > MaxDueBatchItems {
 		return nil, ErrScheduleScanner
 	}
 	s := &scheduleScannerState{

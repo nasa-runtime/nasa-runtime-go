@@ -158,7 +158,7 @@ func (p *RuntimeProfile) NewRuntimeNode(bindings []HandlerBinding, subscription 
 		for _, binding := range catalog.state.ordinary.ordered {
 			declarations = append(declarations, &ExecutorDeclaration{state: binding.declaration})
 		}
-		maintenance, err := p.NewMaintenanceLoop(declarations)
+		maintenance, err := p.newMaintenanceLoop(declarations, true)
 		if err != nil {
 			return nil, errors.Join(ErrRuntimeNode, err)
 		}

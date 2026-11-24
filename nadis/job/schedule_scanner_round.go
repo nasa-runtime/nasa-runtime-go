@@ -12,11 +12,13 @@ func (s *scheduleScannerState) scanScheduleRounds(ctx context.Context, shard uin
 	p := &RuntimeProfile{state: s.profile}
 	l := &Layout{state: s.profile.layout}
 	config := s.profile.description.Config
+	scanLimit := min(uint32(config.ScanBatchSize), uint32(MaxScheduleScanItems))
+	batchLimit := min(uint32(config.ScanBatchSize), uint32(MaxDueBatchItems))
 	for round := int32(0); round < config.NeedRecomputeMaxRetries; round++ {
 		if err := s.scheduleAdmission(); err != nil {
 			return err
 		}
-		snapshot, err := l.ScanScheduleDue(ctx, shard, uint32(config.ScanBatchSize))
+		snapshot, err := l.ScanScheduleDue(ctx, shard, scanLimit)
 		if err != nil {
 			return err
 		}
@@ -43,7 +45,8 @@ func (s *scheduleScannerState) scanScheduleRounds(ctx context.Context, shard uin
 			if err := s.scheduleAdmission(); err != nil {
 				return err
 			}
-			batch, remaining := schedulePlanChunk(plans, uint32(config.ScanBatchSize))
+			// 候选读取可以大于单次原子发布预算，分批保留各次已确认结果和原重算门禁。
+			batch, remaining := schedulePlanChunk(plans, batchLimit)
 			frozen, err := s.profile.duePlansBatchPlan(batch)
 			if err != nil {
 				return err

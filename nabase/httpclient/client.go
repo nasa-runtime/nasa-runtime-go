@@ -43,6 +43,7 @@ type callPlan struct {
 	status   StatusHandler
 	consume  func(context.Context, *Response) error
 	external ExternalAdmission
+	stream   StreamConsumer
 }
 
 // execute 业务作用：把编码、发现、发送、状态裁决及解码纳入同一次真实调用，防止业务回调逃离总期限和并发额度。
@@ -194,6 +195,12 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 	if plan.method != http.MethodHead && raw.StatusCode != http.StatusNotModified && raw.StatusCode != http.StatusNoContent && raw.ContentLength > int64(s.config.MaxResponseBytes) {
 		mainDone = true
 		return nil, ErrResponseLimit
+	}
+	if operation.stream != nil && raw.StatusCode >= 200 && raw.StatusCode < 300 {
+		// 流读取提前结束时保留原调用对正文的真正关闭责任，不能把 reader 或额度交给外部。
+		response, err = readStreamResponse(callContext, raw, s.config.MaxResponseBytes, operation.stream)
+		mainDone = true
+		return response, err
 	}
 	data, readErr := io.ReadAll(io.LimitReader(&responseReader{
 		ctx:    callContext,

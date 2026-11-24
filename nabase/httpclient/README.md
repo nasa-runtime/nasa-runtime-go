@@ -63,6 +63,8 @@ response, err := caller.Do(ctx, request)
 
 `DoExternalAdmitted` 为显式 `External` 请求使用独立的宿主提交门禁。请求准备完成后，回调可在短同步保护区里授权一次传输。释放保护区后，原调用继续等待实际网络和正文退出。拒绝、迟到提交及已提交后的错误按同一规则报告。
 
+`DoExternalStream` 将显式外部请求的成功正文交给同步回调。回调可以在所需数据到齐时返回，调用等待正文实际关闭再释放容量。累计读取受 `MaxResponseBytes` 约束，非成功状态沿用 `Do` 的有界响应。成功响应保留状态和头部，读至 EOF 时也保留已接收的尾部。
+
 `NewClientSet(map[string]*Client{"primary": caller}, "")`冻结最多256个场景。空默认名称只选择`primary`，也可通过第二个参数明确选择其他名称；未知名称直接返回`ErrUnknownClient`，不自动创建或回退。名称最长64个ASCII字符，首字符为字母或数字，其后可包含下划线和连字符。
 
 ## 预算与失败

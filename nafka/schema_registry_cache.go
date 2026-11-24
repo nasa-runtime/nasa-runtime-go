@@ -24,7 +24,9 @@ type schemaRegistryLookups struct {
 	pending     int
 	capacity    int
 	maxFlights  int
+	maxRequests int
 	maxPending  int
+	controls    int
 	positiveTTL time.Duration
 	negativeTTL time.Duration
 	active      sync.WaitGroup
@@ -100,7 +102,7 @@ func (r *ConfluentSchemaRegistry) SchemaByID(ctx context.Context, id int32) (Reg
 		}
 		flight, joined := lookups.flights[id]
 		if !joined {
-			if len(lookups.flights) >= lookups.maxFlights {
+			if len(lookups.flights) >= lookups.maxFlights || len(lookups.flights)+lookups.controls >= lookups.maxRequests {
 				lookups.mu.Unlock()
 				return RegisteredSchema{}, ErrSchemaRegistryCapacity
 			}
@@ -193,16 +195,16 @@ func (r *ConfluentSchemaRegistry) PendingLookups() int {
 	return r.lookups.pending
 }
 
-// InFlight 业务作用：观察仍承担真实 HTTP 查询责任的独立 schema ID 轮次。
+// InFlight 业务作用：观察仍承担实际 HTTP 责任的独立查询轮次及控制操作。
 // 参数说明: 无。
-// 返回：尚未确认退出的轮次数，与等待这些轮次的业务调用数独立。
+// 返回：尚未确认退出的查询轮次和控制请求总数，与业务调用等待数独立。
 func (r *ConfluentSchemaRegistry) InFlight() int {
 	if r == nil || r.client == nil {
 		return 0
 	}
 	r.lookups.mu.Lock()
 	defer r.lookups.mu.Unlock()
-	return len(r.lookups.flights)
+	return len(r.lookups.flights) + r.lookups.controls
 }
 
 // Close 业务作用：同步停止 Registry 新准入并封闭缓存发布，等待已登记的实际 HTTP 请求退出。

@@ -56,6 +56,28 @@ type SchemaRegistryReader interface {
 	SchemaByID(ctx context.Context, id int32) (RegisteredSchema, error)
 }
 
+// SchemaRegistryClient 组合数据面读取与独立授权的控制面操作。
+type SchemaRegistryClient interface {
+	SchemaRegistryReader
+	// IsCompatible 业务作用：向 Registry 查询候选定义是否符合已经发布的兼容合同。
+	// 参数说明：
+	// - ctx：本次调用的等待范围。
+	// - subject：Registry 中的目标逻辑主题。
+	// - version：目标已发布版本的正整数文本或 latest。
+	// - kind：候选 schema 的协议类型。
+	// - schema：候选定义的 UTF-8 文本。
+	// 返回：Registry 确认的兼容布尔值或查询错误。
+	IsCompatible(ctx context.Context, subject, version string, kind RegistrySchemaType, schema string) (bool, error)
+	// Register 业务作用：执行由业务显式开启的候选定义注册。
+	// 参数说明：
+	// - ctx：本次调用的等待范围。
+	// - subject：目标定义的 Registry 主题。
+	// - kind：候选 schema 的协议类型。
+	// - schema：候选定义的 UTF-8 文本。
+	// 返回：Registry 实际分配的正 ID，未能确认时保留结果未知。
+	Register(ctx context.Context, subject string, kind RegistrySchemaType, schema string) (int32, error)
+}
+
 // SchemaRegistryAuthorization 持有一个 Registry 认证域的固定凭据。
 type SchemaRegistryAuthorization struct {
 	header string
@@ -113,6 +135,7 @@ type ConfluentRegistryOptions struct {
 	CacheTTL              time.Duration
 	NegativeCacheTTL      time.Duration
 	MaxPendingLookups     int
+	AutoRegister          bool
 }
 
 // DefaultConfluentRegistryOptions 业务作用：为独立 Registry 提供固定调用预算。
@@ -134,10 +157,12 @@ func DefaultConfluentRegistryOptions(endpoint string) ConfluentRegistryOptions {
 
 // ConfluentSchemaRegistry 使用独立 HTTP 池查询冻结的 Confluent Registry。
 type ConfluentSchemaRegistry struct {
-	endpoint url.URL
-	headers  http.Header
-	client   *httpclient.Client
-	lookups  schemaRegistryLookups
+	endpoint     url.URL
+	headers      http.Header
+	client       *httpclient.Client
+	lookups      schemaRegistryLookups
+	autoRegister bool
+	maxSchema    int
 }
 
 // NewConfluentSchemaRegistry 业务作用：冻结一个 Registry 的认证、基址及 HTTP 资源边界。
@@ -220,12 +245,15 @@ func NewConfluentSchemaRegistry(options ConfluentRegistryOptions) (*ConfluentSch
 			flights:     make(map[int32]*schemaLookupFlight),
 			capacity:    options.CacheCapacity,
 			maxFlights:  min(options.CacheCapacity, options.MaxConcurrentRequests),
+			maxRequests: options.MaxConcurrentRequests,
 			maxPending:  options.MaxPendingLookups,
 			positiveTTL: options.CacheTTL,
 			negativeTTL: options.NegativeCacheTTL,
 			stopping:    make(chan struct{}),
 			done:        make(chan struct{}),
 		},
+		autoRegister: options.AutoRegister,
+		maxSchema:    options.MaxResponseBytes,
 	}, nil
 }
 
@@ -278,27 +306,40 @@ func (r *ConfluentSchemaRegistry) fetchSchema(ctx context.Context, id int32) (Re
 	if err != nil {
 		return RegisteredSchema{}, ErrSchemaRegistryConfig
 	}
-	response, err := r.client.Do(ctx, request)
+	response, err := r.sendRegistryHTTP(ctx, request)
 	if err != nil {
-		switch {
-		case errors.Is(err, httpclient.ErrStatus) && response != nil:
-			if response.StatusCode == http.StatusNotFound {
-				return RegisteredSchema{}, ErrSchemaNotFound
-			}
-			return RegisteredSchema{}, &SchemaRegistryStatusError{StatusCode: response.StatusCode}
-		case errors.Is(err, httpclient.ErrResponseLimit):
-			return RegisteredSchema{}, ErrSchemaRegistrySize
-		case errors.Is(err, httpclient.ErrClosed):
-			return RegisteredSchema{}, ErrSchemaRegistryClosed
-		case errors.Is(err, httpclient.ErrBusy):
-			return RegisteredSchema{}, ErrSchemaRegistryCapacity
-		case ctx.Err() != nil:
-			return RegisteredSchema{}, ctx.Err()
-		default:
-			return RegisteredSchema{}, ErrSchemaRegistryTransport
+		var status *SchemaRegistryStatusError
+		if errors.As(err, &status) && status.StatusCode == http.StatusNotFound {
+			return RegisteredSchema{}, ErrSchemaNotFound
 		}
+		return RegisteredSchema{}, err
 	}
 	return decodeRegisteredSchema(id, response.Body)
+}
+
+// sendRegistryHTTP 业务作用：使用独立 HTTP 池执行一次 Registry 请求，归一化传输、状态和应答失败。
+// 参数说明：
+// - ctx：实际 HTTP 任务的运行范围。
+// - request：已经绑定到预先声明 Registry 的完整请求。
+// 返回：实际读取的成功应答或有界固定错误。默认诊断不展开凭据和远端正文。
+func (r *ConfluentSchemaRegistry) sendRegistryHTTP(ctx context.Context, request *httpclient.Request) (*httpclient.Response, error) {
+	response, err := r.client.Do(ctx, request)
+	switch {
+	case err == nil:
+		return response, nil
+	case errors.Is(err, httpclient.ErrStatus) && response != nil:
+		return nil, &SchemaRegistryStatusError{StatusCode: response.StatusCode}
+	case errors.Is(err, httpclient.ErrResponseLimit):
+		return nil, ErrSchemaRegistrySize
+	case errors.Is(err, httpclient.ErrClosed):
+		return nil, ErrSchemaRegistryClosed
+	case errors.Is(err, httpclient.ErrBusy):
+		return nil, ErrSchemaRegistryCapacity
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	default:
+		return nil, ErrSchemaRegistryTransport
+	}
 }
 
 // decodeRegisteredSchema 业务作用：只接受能独立核验的完整 schema 定义和确定类型。

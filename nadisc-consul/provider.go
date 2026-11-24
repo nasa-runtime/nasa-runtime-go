@@ -45,16 +45,14 @@ type Provider struct {
 // - options：端点、数据中心、服务别名及读取上限。构造返回前不得并发修改服务映射。
 // 返回：可交给 nadisc.Connection 的 provider，构造时不访问 Consul。非法配置整体拒绝。
 func New(client *httpclient.Client, options Options) (*Provider, error) {
-	if client == nil || options.Token == nil && !options.AllowAnonymous || len(options.Endpoint) > 2048 || !validConsulName(options.Datacenter, 128) ||
+	if client == nil || options.Token == nil && !options.AllowAnonymous || !validConsulName(options.Datacenter, 128) ||
 		len(options.Services) == 0 || len(options.Services) > 4096 {
 		return nil, nadisc.ErrConfig
 	}
-	endpoint, err := url.Parse(options.Endpoint)
-	if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery ||
-		strings.Contains(options.Endpoint, "#") || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.RawPath != "" {
-		return nil, nadisc.ErrConfig
+	endpoint, err := consulEndpoint(options.Endpoint)
+	if err != nil {
+		return nil, err
 	}
-	endpoint.Path = strings.TrimRight(endpoint.Path, "/")
 	for alias, name := range options.Services {
 		if !validConsulName(alias, 128) || !validConsulName(name, 512) {
 			return nil, nadisc.ErrConfig
@@ -74,15 +72,9 @@ func New(client *httpclient.Client, options Options) (*Provider, error) {
 		return nil, nadisc.ErrConfig
 	}
 	options.Services = maps.Clone(options.Services)
-	if _, err := httpclient.NewRequest(httpclient.RequestConfig{
-		URL:      endpoint.String(),
-		External: true,
-	}); err != nil {
-		return nil, nadisc.ErrConfig
-	}
 	return &Provider{
 		client:  client,
-		base:    *endpoint,
+		base:    endpoint,
 		options: options,
 	}, nil
 }
@@ -121,17 +113,9 @@ func (p *Provider) Observe(ctx context.Context, service string) (nadisc.Provider
 func (p *Provider) entries(ctx context.Context, service string) ([]healthEntry, error) {
 	target := p.base
 	target.Path += "/v1/health/service/" + service
-	headers := make(http.Header)
-	if p.options.Token != nil {
-		token, err := p.options.Token(ctx)
-		if err != nil {
-			return nil, errors.Join(nadisc.ErrUnavailable, ctx.Err())
-		}
-		if token == "" || len(token) > 8192 || strings.ContainsFunc(token, unicode.IsSpace) || strings.ContainsFunc(token, unicode.IsControl) {
-			return nil, nadisc.ErrAuthority
-		}
-		// 凭据只属于此固定 API 目标，避免 URL 或响应错误传播原值。
-		headers.Set("X-Consul-Token", token)
+	headers, err := consulHeaders(ctx, p.options.Token)
+	if err != nil {
+		return nil, err
 	}
 	request, err := httpclient.NewRequest(httpclient.RequestConfig{
 		URL:      target.String(),
@@ -168,12 +152,76 @@ func (p *Provider) entries(ctx context.Context, service string) ([]healthEntry, 
 	return rows, nil
 }
 
+// consulEndpoint 业务作用：为查询 API 和独立 agent 固定可信 HTTP 路径，凭据不得编码在目标中。
+// 参数说明：
+// - address：宿主明确选择的端点。
+// 返回：经过 HTTP 请求校验的固定基础 URL，不发起网络操作。
+func consulEndpoint(address string) (url.URL, error) {
+	if len(address) > 2048 {
+		return url.URL{}, nadisc.ErrConfig
+	}
+	endpoint, err := url.Parse(address)
+	if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery ||
+		strings.Contains(address, "#") || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.RawPath != "" {
+		return url.URL{}, nadisc.ErrConfig
+	}
+	endpoint.Path = strings.TrimRight(endpoint.Path, "/")
+	if _, err := httpclient.NewRequest(httpclient.RequestConfig{
+		URL:      endpoint.String(),
+		External: true,
+	}); err != nil {
+		return url.URL{}, nadisc.ErrConfig
+	}
+	return *endpoint, nil
+}
+
+// consulHeaders 业务作用：为同一已授权目标构建独立凭据头，避免凭据进入 URL 和失败诊断。
+// 参数说明：
+// - ctx：包含令牌获取的原操作期限。
+// - source：独立授权的当前令牌来源，空值只用于显式匿名模式。
+// 返回：独立请求头。令牌暂不可得或非法时拒绝发送。
+func consulHeaders(ctx context.Context, source func(context.Context) (string, error)) (http.Header, error) {
+	headers := make(http.Header)
+	if source == nil {
+		return headers, nil
+	}
+	token, err := source(ctx)
+	if err != nil {
+		return nil, errors.Join(nadisc.ErrUnavailable, ctx.Err())
+	}
+	if token == "" || len(token) > 8192 || strings.ContainsFunc(token, unicode.IsSpace) || strings.ContainsFunc(token, unicode.IsControl) {
+		return nil, nadisc.ErrAuthority
+	}
+	// 凭据只交付本次固定目标的请求头。
+	headers.Set("X-Consul-Token", token)
+	return headers, nil
+}
+
 // verifyHealthHeaders 业务作用：拒绝权限过滤和缺少一致性索引的健康应答，防止误撤全部可用成员。
 // 参数说明：
 // - headers：当前实际 Consul 响应头。
 // - authenticated：请求明确提供了独立 ACL 凭据。
 // 返回：无过滤且存在唯一有效索引时成功。显式过滤视为权威丧失。
 func verifyHealthHeaders(headers http.Header, authenticated bool) error {
+	if err := verifyACLHeaders(headers, authenticated); err != nil {
+		return err
+	}
+	indexes := headers.Values("X-Consul-Index")
+	if len(indexes) != 1 {
+		return nadisc.ErrEvidence
+	}
+	if _, err := strconv.ParseUint(indexes[0], 10, 64); err != nil {
+		return nadisc.ErrEvidence
+	}
+	return nil
+}
+
+// verifyACLHeaders 业务作用：保证读者有权看见完整记录，避免将过滤结果用于路由或写入授权。
+// 参数说明：
+// - headers：当前实际 Consul 响应头。
+// - authenticated：请求明确提供了独立 ACL 凭据。
+// 返回：允许使用当前响应时成功，权限不足和过滤标记不明确时拒绝。
+func verifyACLHeaders(headers http.Header, authenticated bool) error {
 	if !authenticated && strings.EqualFold(headers.Get("X-Consul-Default-ACL-Policy"), "deny") {
 		// Consul 可以隐藏匿名结果的过滤标志，拒绝策略下的匿名空集不能证明真的没有成员。
 		return nadisc.ErrAuthority
@@ -186,13 +234,6 @@ func verifyHealthHeaders(headers http.Header, authenticated bool) error {
 		}
 	}
 	if len(filtered) > 1 || len(filtered) == 1 && !strings.EqualFold(filtered[0], "false") {
-		return nadisc.ErrEvidence
-	}
-	indexes := headers.Values("X-Consul-Index")
-	if len(indexes) != 1 {
-		return nadisc.ErrEvidence
-	}
-	if _, err := strconv.ParseUint(indexes[0], 10, 64); err != nil {
 		return nadisc.ErrEvidence
 	}
 	return nil

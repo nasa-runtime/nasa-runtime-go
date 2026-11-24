@@ -1,0 +1,278 @@
+package nadisc_consul
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"nasa/nadisc"
+)
+
+const registrationOwnerKey = "nasa.discovery.owner"
+
+// RegistrationOptions 声明属于当前注册者的固定业务端点和初始 TTL 检查。
+type RegistrationOptions struct {
+	ID       string
+	Service  string
+	Address  netip.AddrPort
+	Metadata map[string]string
+	TTL      time.Duration // 零值为三十秒。
+}
+
+// Registration 保留单一 Consul 实例及归属的读写端点。
+type Registration struct {
+	state *registrationState
+}
+
+type registrationState struct {
+	gate    chan struct{}
+	agent   *Agent
+	id      string
+	owner   string
+	service string
+	address netip.AddrPort
+	checkID string
+	body    []byte
+}
+
+type agentRegistrationBody struct {
+	ID      string
+	Name    string
+	Address string
+	Port    uint16
+	Meta    map[string]string
+	Check   agentRegistrationCheck
+}
+
+type agentRegistrationCheck struct {
+	CheckID string
+	Name    string
+	Status  string
+	TTL     string
+}
+
+// NewRegistration 业务作用：冻结仅属于本注册生命周期的 Service ID、端点、元数据和初始 critical 检查。
+// 参数说明：
+// - options：业务标识、Consul 服务名、具体端点及本注册数据，调用返回前不并发修改元数据。
+// 返回：尚未写入 agent 的注册凭据。非法地址、元数据、身份或 TTL 在网络前拒绝。
+func (a *Agent) NewRegistration(options RegistrationOptions) (*Registration, error) {
+	if a == nil || a.node == "" || !validConsulName(options.ID, 96) || !validConsulName(options.Service, 512) {
+		return nil, nadisc.ErrConfig
+	}
+	ip := options.Address.Addr().Unmap()
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.Zone() != "" || options.Address.Port() == 0 {
+		return nil, nadisc.ErrConfig
+	}
+	if options.TTL == 0 {
+		options.TTL = 30 * time.Second
+	}
+	if options.TTL < time.Second || options.TTL > time.Hour || options.TTL%time.Millisecond != 0 {
+		return nil, nadisc.ErrConfig
+	}
+	owner := strings.ToLower(rand.Text())
+	id := "nasa-" + owner + "-" + options.ID
+	checkID := id + "-health"
+	metadata, err := encodeRegistrationMetadata(options.Metadata, owner)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(agentRegistrationBody{
+		ID:      id,
+		Name:    options.Service,
+		Address: ip.String(),
+		Port:    options.Address.Port(),
+		Meta:    metadata,
+		Check: agentRegistrationCheck{
+			CheckID: checkID,
+			Name:    "application eligibility",
+			Status:  "critical",
+			TTL:     strconv.FormatInt(options.TTL.Milliseconds(), 10) + "ms",
+		},
+	})
+	if err != nil {
+		return nil, nadisc.ErrConfig
+	}
+	return &Registration{
+		state: &registrationState{
+			gate:    make(chan struct{}, 1),
+			agent:   a,
+			id:      id,
+			owner:   owner,
+			service: options.Service,
+			address: netip.AddrPortFrom(ip, options.Address.Port()),
+			checkID: checkID,
+			body:    body,
+		},
+	}, nil
+}
+
+// ServiceID 业务作用：交付本注册在原 agent 中的精确实例身份，用于授权的观察和运维。
+// 参数说明: 无。
+// 返回：本地冻结标识。尚未准备时返回空字符串，持有该值不授予操作资格。
+func (r *Registration) ServiceID() string {
+	if r == nil || r.state == nil {
+		return ""
+	}
+	return r.state.id
+}
+
+// Register 业务作用：仅在原 agent 与 Service ID 仍拥有发布资格时创建本实例。
+// 参数说明：
+// - ctx：调用者期限，覆盖实际前置读取和唯一写入。
+// 返回：agent 明确受理后成功，已有身份不覆盖，响应未知时可用 Registered 查询或按原声明摘流。
+func (r *Registration) Register(ctx context.Context) error {
+	if r == nil || r.state == nil || ctx == nil {
+		return nadisc.ErrConfig
+	}
+	s := r.state
+	budget, cancel := context.WithTimeout(ctx, s.agent.options.Timeout)
+	defer cancel()
+	if err := s.acquire(budget); err != nil {
+		return err
+	}
+	defer func() {
+		<-s.gate
+	}()
+	registered, err := s.verifyOwned(budget)
+	if err != nil {
+		return err
+	}
+	if registered {
+		// 已有同一身份不能用新的 PUT 替换检查，避免无意清掉已存在的健康事实。
+		return ErrRegistrationExists
+	}
+	_, err = s.agent.request(budget, http.MethodPut, "/v1/agent/service/register", s.body)
+	return err
+}
+
+// Registered 业务作用：回查原 agent 中是否存在完整匹配的注册，区分应答未知、身份被改写和明确缺席。
+// 参数说明：
+// - ctx：回查原注册事实的本次期限。
+// 返回：完全匹配时为 true，确定缺席为 false。冲突或不可读时返回错误。
+func (r *Registration) Registered(ctx context.Context) (bool, error) {
+	if r == nil || r.state == nil || ctx == nil {
+		return false, nadisc.ErrConfig
+	}
+	s := r.state
+	budget, cancel := context.WithTimeout(ctx, s.agent.options.Timeout)
+	defer cancel()
+	if err := s.acquire(budget); err != nil {
+		return false, err
+	}
+	defer func() {
+		<-s.gate
+	}()
+	return s.verifyOwned(budget)
+}
+
+// Deregister 业务作用：从原 agent 摘除本注册者的完全匹配实例及附属检查。
+// 参数说明：
+// - ctx：本次摘流的总期限。
+// 返回：明确删除或该身份已经缺席时成功。租属、端点或 agent 变化时拒绝，不删除其它记录。
+func (r *Registration) Deregister(ctx context.Context) error {
+	if r == nil || r.state == nil || ctx == nil {
+		return nadisc.ErrConfig
+	}
+	s := r.state
+	budget, cancel := context.WithTimeout(ctx, s.agent.options.Timeout)
+	defer cancel()
+	if err := s.acquire(budget); err != nil {
+		return err
+	}
+	defer func() {
+		<-s.gate
+	}()
+	registered, err := s.verifyOwned(budget)
+	if err != nil || !registered {
+		return err
+	}
+	// 当前匹配才授权注销，避免同名实例已由运维或新的部署改变时删除其服务。
+	_, err = s.agent.request(budget, http.MethodPut, "/v1/agent/service/deregister/"+s.id, nil)
+	if errors.Is(err, ErrRegistrationMissing) {
+		return nil
+	}
+	return err
+}
+
+// acquire 业务作用：串行执行同一注册的读写，已在进行的网络操作仍由原调用持有。
+// 参数说明：
+// - ctx：等待和后续请求共用的本次预算。
+// 返回：成功后由调用者在实际操作退出时归还许可，等待超期时不访问 agent。
+func (s *registrationState) acquire(ctx context.Context) error {
+	select {
+	case s.gate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// verifyOwned 业务作用：在任何实例读写前确认 agent 未变化，并核对不可替换的注册归属和端点。
+// 参数说明：
+// - ctx：本次全部读写剩余的原预算，调用者持有本注册许可。
+// 返回：明确缺席、完全匹配或拒绝；部分记录永远不能授予原注册者写入资格。
+func (s *registrationState) verifyOwned(ctx context.Context) (bool, error) {
+	node, err := s.agent.readIdentity(ctx)
+	if err != nil {
+		return false, err
+	}
+	if node != s.agent.node {
+		// 即使数据中心和相同 URL 仍可达，节点变化也撤销当前写入资格。
+		return false, ErrAgentIdentity
+	}
+	body, err := s.agent.request(ctx, http.MethodGet, "/v1/agent/service/"+s.id, nil)
+	if errors.Is(err, ErrRegistrationMissing) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var actual healthService
+	if json.Unmarshal(body, &actual) != nil {
+		return false, nadisc.ErrEvidence
+	}
+	metadata, err := projectMetadata(actual.Meta, node, actual.ID)
+	if err != nil {
+		return false, err
+	}
+	if actual.ID != s.id || actual.Name != s.service || actual.Address != s.address.Addr().String() || actual.Port != s.address.Port() ||
+		metadata[registrationOwnerKey] != s.owner {
+		// 归属字段可能被保留，仍须确认实际路由端点完整匹配才允许写入。
+		return false, ErrRegistrationOwned
+	}
+	return true, nil
+}
+
+// encodeRegistrationMetadata 业务作用：按跨语言的可逆 Consul 键编码保留元数据并固定真正的注册归属。
+// 参数说明：
+// - metadata：业务声明的原始键和值。
+// - owner：由此注册创建的独立归属名。
+// 返回：有界编码字典。归属键、非法文本或容量无法安全表达时拒绝。
+func encodeRegistrationMetadata(metadata map[string]string, owner string) (map[string]string, error) {
+	if len(metadata) >= 64 {
+		return nil, nadisc.ErrConfig
+	}
+	result := make(map[string]string, len(metadata)+1)
+	for key, value := range metadata {
+		if key == "" || key == registrationOwnerKey || key == nodeIDKey || key == instanceIDKey || len(key) > 128 ||
+			len(value) > 512 || !utf8.ValidString(key) || !utf8.ValidString(value) || strings.ContainsFunc(key, unicode.IsControl) {
+			return nil, nadisc.ErrConfig
+		}
+		encoded := metadataPrefix + base64.RawURLEncoding.EncodeToString([]byte(key))
+		if len(encoded) > 128 {
+			return nil, nadisc.ErrConfig
+		}
+		result[encoded] = value
+	}
+	result[metadataPrefix+base64.RawURLEncoding.EncodeToString([]byte(registrationOwnerKey))] = owner
+	return result, nil
+}

@@ -34,6 +34,7 @@ type ConsumerConfig struct {
 	Start      ConsumerStart
 	MaxRecords int
 	MaxBytes   int
+	MaxPending int
 }
 
 // ConsumerGroup 拥有绑定到单个 Kafka 来源的订阅组。
@@ -52,6 +53,7 @@ type ConsumerRecord struct {
 	CommittedRecord
 	ConsumerPartition
 	Assignment uint64
+	receipt    *processingReceipt
 }
 
 // ConsumerSnapshot 记录实际分配、缓冲容量及关闭状态。
@@ -61,23 +63,26 @@ type ConsumerSnapshot struct {
 	Assignment uint64
 	Records    int
 	Bytes      int
+	Pending    int
 	Joined     bool
 	Closing    bool
 	Closed     bool
 }
 
 type queuedConsumerRecord struct {
-	record ConsumerRecord
-	size   int
+	record      ConsumerRecord
+	size        int
+	leaderEpoch int32
 }
 
 type consumerState struct {
-	source *sourceState
-	config ConsumerConfig
-	client *kgo.Client
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	source         *sourceState
+	config         ConsumerConfig
+	client         *kgo.Client
+	ctx            context.Context
+	cancel         context.CancelFunc
+	done           chan struct{}
+	requestTimeout time.Duration
 
 	mu         sync.Mutex
 	partitions map[ConsumerPartition]struct{}
@@ -88,6 +93,10 @@ type consumerState struct {
 	closed     bool
 	failure    error
 	changed    chan struct{}
+	member     groupGeneration
+	progress   map[ConsumerPartition]*partitionProgress
+	pending    int
+	committing *offsetCommit
 }
 
 // StartConsumer 业务作用：为固定来源的确切 group.id 建立唯一、独立的 Kafka 物理消费客户端。
@@ -117,12 +126,13 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	state := &consumerState{
-		source:  source,
-		config:  config,
-		ctx:     ctx,
-		cancel:  cancel,
-		done:    make(chan struct{}),
-		changed: make(chan struct{}),
+		source:         source,
+		config:         config,
+		ctx:            ctx,
+		cancel:         cancel,
+		done:           make(chan struct{}),
+		changed:        make(chan struct{}),
+		requestTimeout: lane.config.RequestTimeout,
 	}
 	start := kgo.NewOffset().AtEnd()
 	switch config.Start {
@@ -189,7 +199,11 @@ func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}) (Co
 	if config.MaxBytes == 0 {
 		config.MaxBytes = 8 << 20
 	}
-	if config.MaxRecords < 1 || config.MaxRecords > 4096 || config.MaxBytes < 64 || config.MaxBytes > maxCommittedPageBytes {
+	if config.MaxPending == 0 {
+		config.MaxPending = 256
+	}
+	if config.MaxRecords < 1 || config.MaxRecords > 4096 || config.MaxBytes < 64 ||
+		config.MaxBytes > maxCommittedPageBytes || config.MaxPending < 1 || config.MaxPending > 4096 {
 		return ConsumerConfig{}, ErrConfig
 	}
 	config.Topics = slices.Clone(config.Topics)
@@ -206,7 +220,12 @@ func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}) (Co
 // 参数说明：
 // - assignments：Kafka assignor 完整分配的 topic 与分区。
 // 返回：无返回值。清理旧分配并通知当前等待方。
-func (s *consumerState) onAssigned(_ context.Context, _ *kgo.Client, assignments map[string][]int32) {
+func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assignments map[string][]int32) {
+	member, generation := client.GroupMetadata()
+	if member == "" || generation < 0 {
+		s.stop(ErrConsume)
+		return
+	}
 	partitions := make(map[ConsumerPartition]struct{})
 	for topic, partitionIDs := range assignments {
 		if _, allowed := slices.BinarySearch(s.config.Topics, topic); !allowed {
@@ -227,21 +246,25 @@ func (s *consumerState) onAssigned(_ context.Context, _ *kgo.Client, assignments
 			partitions[coordinate] = struct{}{}
 		}
 	}
-	s.replaceAssignment(partitions)
+	s.replaceAssignment(partitions, groupGeneration{
+		member:     member,
+		generation: generation,
+	})
 }
 
 // onRevoked 业务作用：失去 Kafka 分配后立即撤销当前队列的交付权。
 // 参数说明：无。
 // 返回：无返回值。原代次原文留给仍有权的消费者读取。
 func (s *consumerState) onRevoked(_ context.Context, _ *kgo.Client, _ map[string][]int32) {
-	s.replaceAssignment(nil)
+	s.replaceAssignment(nil, groupGeneration{})
 }
 
 // replaceAssignment 业务作用：同步切换当前分区身份，丢弃对应旧分配尚未交付的原文。
 // 参数说明：
 // - partitions：新取得的完整分配；nil 表示当前失去全部分区。
+// - member：真实 Kafka 组成员与 generation。
 // 返回：无返回值。未打开或已经退出的 owner 不重新取得业务路由。
-func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struct{}) {
+func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struct{}, member groupGeneration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing || s.source.admission.Load() {
@@ -252,6 +275,9 @@ func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struc
 	s.partitions = partitions
 	s.queue = nil
 	s.bytes = 0
+	s.member = member
+	s.progress = nil
+	s.pending = 0
 	s.notify()
 }
 
@@ -267,6 +293,13 @@ func (s *consumerState) run() {
 		}
 	}
 	s.stop(failure)
+	s.mu.Lock()
+	committing := s.committing
+	s.mu.Unlock()
+	if committing != nil {
+		// 已接管的实际提交必须先收到明确回执或未知结果，再关旧消费者连接。
+		<-committing.done
+	}
 	s.client.CloseAllowingRebalance()
 	s.mu.Lock()
 	s.closed = true
@@ -340,7 +373,8 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64) error {
 					ConsumerPartition: coordinate,
 					Assignment:        assignment,
 				},
-				size: size,
+				size:        size,
+				leaderEpoch: raw.LeaderEpoch,
 			})
 			s.bytes += size
 			s.notify()
@@ -383,8 +417,13 @@ func (g *ConsumerGroup) Next(ctx context.Context) (ConsumerRecord, error) {
 			s.mu.Unlock()
 			return ConsumerRecord{}, err
 		}
-		if len(s.queue) != 0 {
+		if len(s.queue) != 0 && s.pending < s.config.MaxPending {
 			next := s.queue[0]
+			if err := s.recordProgress(&next.record, next.leaderEpoch); err != nil {
+				s.stopLocked(err)
+				s.mu.Unlock()
+				return ConsumerRecord{}, err
+			}
 			s.queue[0] = queuedConsumerRecord{}
 			s.queue = s.queue[1:]
 			s.bytes -= next.size
@@ -431,6 +470,7 @@ func (g *ConsumerGroup) Snapshot() ConsumerSnapshot {
 		Assignment: s.assignment,
 		Records:    len(s.queue),
 		Bytes:      s.bytes,
+		Pending:    s.pending,
 		Joined:     !closing && s.partitions != nil,
 		Closing:    closing,
 		Closed:     s.closed,
@@ -459,6 +499,14 @@ func (g *ConsumerGroup) Close(ctx context.Context) error {
 func (s *consumerState) stop(failure error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stopLocked(failure)
+}
+
+// stopLocked 业务作用：在已经持有组状态锁时撤销交付及未发送的提交资格。
+// 参数说明：
+// - failure：组的脱敏失败原因，可为空。
+// 返回：无返回值。已提交给 Kafka 的实际责任仍由原 owner 等待。
+func (s *consumerState) stopLocked(failure error) {
 	if s.closing {
 		return
 	}
@@ -468,6 +516,9 @@ func (s *consumerState) stop(failure error) {
 	s.partitions = nil
 	s.queue = nil
 	s.bytes = 0
+	s.member = groupGeneration{}
+	s.progress = nil
+	s.pending = 0
 	s.cancel()
 	s.notify()
 }

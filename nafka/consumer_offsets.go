@@ -1,0 +1,310 @@
+package nafka
+
+import (
+	"context"
+	"errors"
+	"math"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+)
+
+var (
+	ErrConsumerAssignment = errors.New("Kafka consumer assignment is no longer current")
+	ErrNoCommitProgress   = errors.New("Kafka consumer has no new safe offset to commit")
+	ErrCommitBusy         = errors.New("Kafka consumer already owns an offset commit")
+	ErrCommitUnknown      = errors.New("Kafka offset commit outcome is unconfirmed")
+)
+
+type groupGeneration struct {
+	member     string
+	generation int32
+}
+
+type processingReceipt struct {
+	owner        *consumerState
+	partition    ConsumerPartition
+	assignment   uint64
+	offset       int64
+	leaderEpoch  int32
+	acknowledged bool
+}
+
+type partitionProgress struct {
+	latest    int64
+	safeNext  int64
+	safeEpoch int32
+	hasSafe   bool
+	confirmed int64
+	pending   []*processingReceipt
+}
+
+// OffsetCommit 是 Kafka 已确认的下次读取位置。
+type OffsetCommit struct {
+	ConsumerPartition
+	NextOffset int64
+	Assignment uint64
+}
+
+// OffsetCommitReceipt 观察同一次已接管的实际位点提交。
+type OffsetCommitReceipt struct {
+	state *offsetCommit
+}
+
+type offsetCommit struct {
+	result OffsetCommit
+	member groupGeneration
+	epoch  int32
+	err    error
+	done   chan struct{}
+}
+
+// Acknowledge 业务作用：仅将当前分配亲自交付且已完成业务处理的原文加入可提交前缀。
+// 参数说明：
+// - record：当前 Kafka group 的 Next 实际交付，必须原样保留位置及分配身份。
+// 返回：接受本地确认或拒绝过期、伪造记录；此方法不写 Kafka 位点。
+func (g *ConsumerGroup) Acknowledge(record ConsumerRecord) error {
+	if g == nil || g.state == nil {
+		return ErrClosed
+	}
+	s := g.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.source.admission.Load() {
+		return ErrClosed
+	}
+	receipt := record.receipt
+	if receipt == nil || receipt.owner != s || receipt.assignment != s.assignment ||
+		receipt.assignment != record.Assignment || receipt.partition != record.ConsumerPartition ||
+		receipt.offset != record.Offset {
+		return ErrConsumerAssignment
+	}
+	if receipt.acknowledged {
+		return nil
+	}
+	progress := s.progress[receipt.partition]
+	if progress == nil {
+		return ErrConsumerAssignment
+	}
+	receipt.acknowledged = true
+	// 只收缩已确认的连续可见前缀；后到的确认在首个未确认记录之后保留。
+	for len(progress.pending) != 0 && progress.pending[0].acknowledged {
+		first := progress.pending[0]
+		progress.safeNext = first.offset + 1
+		progress.safeEpoch = first.leaderEpoch
+		progress.hasSafe = true
+		progress.pending[0] = nil
+		progress.pending = progress.pending[1:]
+		s.pending--
+	}
+	s.notify()
+	return nil
+}
+
+// Commit 业务作用：冻结分区的安全前缀，并为这一代 Kafka 组提交实际 next-offset。
+// 参数说明：
+// - ctx：本次提交的准入范围，接管后可用独立收据继续等待。
+// - partition：本组当前分配的物理分区。
+// 返回：已接管的提交收据；没有安全推进、已失权或已有提交在途时拒绝。
+func (g *ConsumerGroup) Commit(ctx context.Context, partition ConsumerPartition) (*OffsetCommitReceipt, error) {
+	if g == nil || g.state == nil {
+		return nil, ErrClosed
+	}
+	if ctx == nil {
+		return nil, ErrConfig
+	}
+	s := g.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.source.admission.Load() {
+		return nil, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, ok := s.partitions[partition]; !ok || s.member.member == "" {
+		return nil, ErrConsumerAssignment
+	}
+	if s.committing != nil {
+		return nil, ErrCommitBusy
+	}
+	progress := s.progress[partition]
+	next, epoch, ok := progress.frontier()
+	if !ok {
+		return nil, ErrNoCommitProgress
+	}
+	commit := &offsetCommit{
+		result: OffsetCommit{
+			ConsumerPartition: partition,
+			NextOffset:        next,
+			Assignment:        s.assignment,
+		},
+		member: s.member,
+		epoch:  epoch,
+		done:   make(chan struct{}),
+	}
+	// 保存本次确切进度及 Kafka 组代次，防止后到的处理结果改写已经接管的远端请求。
+	s.committing = commit
+	go s.executeCommit(commit)
+	return &OffsetCommitReceipt{state: commit}, nil
+}
+
+// Wait 业务作用：等待本次实际位点提交终态，保留独立的 Kafka 确认或未知结果。
+// 参数说明：
+// - ctx：本次等待范围，超时后可继续等待同一收据。
+// 返回：真实 broker 确认的 next-offset 或分类错误。
+func (r *OffsetCommitReceipt) Wait(ctx context.Context) (OffsetCommit, error) {
+	if r == nil || r.state == nil {
+		return OffsetCommit{}, ErrNoCommitProgress
+	}
+	if err := waitDone(ctx, r.state.done); err != nil {
+		return OffsetCommit{}, err
+	}
+	if r.state.err != nil {
+		return OffsetCommit{}, r.state.err
+	}
+	return r.state.result, nil
+}
+
+// recordProgress 业务作用：在组锁内登记实际交付的原文，核对同一分区的可见顺序。
+// 参数说明：
+// - record：受限队列即将交付的原文。
+// - epoch：该原文在 Kafka 中的 leader epoch。
+// 返回：原文得到不可替换的处理收据；非法次序或无法表示 next-offset 时拒绝。
+func (s *consumerState) recordProgress(record *ConsumerRecord, epoch int32) error {
+	if record.Offset < 0 || record.Offset == math.MaxInt64 {
+		return ErrConsume
+	}
+	progress := s.progress[record.ConsumerPartition]
+	if progress == nil {
+		if s.progress == nil {
+			s.progress = make(map[ConsumerPartition]*partitionProgress)
+		}
+		progress = &partitionProgress{confirmed: -1}
+		s.progress[record.ConsumerPartition] = progress
+	} else if record.Offset <= progress.latest {
+		return ErrConsume
+	}
+	receipt := &processingReceipt{
+		owner:       s,
+		partition:   record.ConsumerPartition,
+		assignment:  record.Assignment,
+		offset:      record.Offset,
+		leaderEpoch: epoch,
+	}
+	record.receipt = receipt
+	progress.latest = record.Offset
+	progress.pending = append(progress.pending, receipt)
+	s.pending++
+	return nil
+}
+
+// frontier 业务作用：计算当前已确认业务前缀可安全提交的实际 next-offset。
+// 参数说明: 无。
+// 返回：仍待提交的 next-offset、最后一个已确认记录的 leader epoch 及可提交状态。
+func (p *partitionProgress) frontier() (int64, int32, bool) {
+	if p == nil || !p.hasSafe {
+		return 0, 0, false
+	}
+	next := p.safeNext
+	if len(p.pending) > 0 {
+		// 已观察到的下一条业务记录证明其前面的 offset 空洞无须等待业务确认。
+		next = p.pending[0].offset
+	}
+	return next, p.safeEpoch, next > p.confirmed
+}
+
+// executeCommit 业务作用：独立等待实际 Kafka 位点确认。在真正提交前复验原始赋权和固定位置。
+// 参数说明：
+// - commit：已经接管并冻结的单分区提交。
+// 返回：无返回值。发布真实回执，并仅在对应的当前分配记录已确认位置。
+func (s *consumerState) executeCommit(commit *offsetCommit) {
+	ctx, cancel := context.WithTimeout(context.Background(), min(s.requestTimeout, 5*time.Minute))
+	defer cancel()
+	ctx = kgo.PreCommitFnContext(ctx, func(request *kmsg.OffsetCommitRequest) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closing || s.source.admission.Load() {
+			return ErrClosed
+		}
+		// SDK 可能在排队期间重新入组，核对原成员和代次，禁止把旧处理结果交给新成员身份写入。
+		if request == nil || s.assignment != commit.result.Assignment || s.member != commit.member ||
+			request.Group != s.config.Group || request.MemberID != commit.member.member ||
+			request.Generation != commit.member.generation || !matchesCommitRequest(request, commit) {
+			return ErrConsumerAssignment
+		}
+		return nil
+	})
+	offsets := map[string]map[int32]kgo.EpochOffset{
+		commit.result.Topic: {
+			commit.result.Partition: {Epoch: commit.epoch, Offset: commit.result.NextOffset},
+		},
+	}
+	result := ErrCommitUnknown
+	s.client.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, request *kmsg.OffsetCommitRequest, response *kmsg.OffsetCommitResponse, err error) {
+		result = commitOutcome(request, response, commit, err)
+	})
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if result == nil && s.assignment == commit.result.Assignment && s.member == commit.member {
+		if progress := s.progress[commit.result.ConsumerPartition]; progress != nil {
+			progress.confirmed = commit.result.NextOffset
+		}
+	}
+	if result == ErrCommitUnknown {
+		// 旧请求可能迟到，禁止同一代次续写更高位点后被原请求反向覆盖。
+		s.stopLocked(ErrCommitUnknown)
+	}
+	commit.err = result
+	s.committing = nil
+	close(commit.done)
+}
+
+// matchesCommitRequest 业务作用：核对 SDK 真正提交的分区和位置与框架冻结的安全前缀相同。
+// 参数说明：
+// - request：SDK 即将发给实际协调器的请求。
+// - commit：本次唯一的已接管提交。
+// 返回：仅含合法固定目标时为 true。
+func matchesCommitRequest(request *kmsg.OffsetCommitRequest, commit *offsetCommit) bool {
+	if request == nil || len(request.Topics) != 1 {
+		return false
+	}
+	topic := request.Topics[0]
+	return topic.Topic == commit.result.Topic && len(topic.Partitions) == 1 &&
+		topic.Partitions[0].Partition == commit.result.Partition &&
+		topic.Partitions[0].Offset == commit.result.NextOffset &&
+		topic.Partitions[0].LeaderEpoch == commit.epoch
+}
+
+// commitOutcome 业务作用：识别唯一真实 Kafka 确认，避免把客户端终止或不完整结果写入本地进度。
+// 参数说明：
+// - request：关联的原生请求。
+// - response：Kafka 协调器的实际返回。
+// - commit：原接管分区和前缀。
+// - err：本次原生提交结束原因。
+// 返回：实际确认返回 nil；失权、关闭或无法核对的结果返回各自分类。
+func commitOutcome(request *kmsg.OffsetCommitRequest, response *kmsg.OffsetCommitResponse, commit *offsetCommit, err error) error {
+	if errors.Is(err, ErrConsumerAssignment) || errors.Is(err, ErrClosed) {
+		return err
+	}
+	if err != nil || response == nil || len(response.Topics) != 1 || !matchesCommitRequest(request, commit) {
+		return ErrCommitUnknown
+	}
+	topic := response.Topics[0]
+	if len(topic.Partitions) != 1 || topic.Partitions[0].Partition != commit.result.Partition ||
+		response.Version < 10 && topic.Topic != commit.result.Topic ||
+		response.Version >= 10 && (topic.TopicID == [16]byte{} || topic.TopicID != request.Topics[0].TopicID) {
+		return ErrCommitUnknown
+	}
+	switch kerr.ErrorForCode(topic.Partitions[0].ErrorCode) {
+	case nil:
+		return nil
+	case kerr.IllegalGeneration, kerr.UnknownMemberID, kerr.RebalanceInProgress:
+		return ErrConsumerAssignment
+	default:
+		return ErrCommitUnknown
+	}
+}

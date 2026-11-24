@@ -38,6 +38,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `TransactionIdentity.TransactionalID()` 从稳定的应用、部署槽和工作单元派生 Kafka 事务 ID。字段按原始 UTF-8 字节编码，长度各自最多 256 字节。同一工作单元崩溃重开时使用相同身份，同时活动的部署槽使用不同身份。`DefaultTransactionLimits()` 提供有界的输入、暂存输出、回调和原生操作预算。调用方可用 `Validate()` 校验自定义预算。
 
+`VerifyTransactionPlan(ctx, plan)` 检查明确输入主题、组、输出分区和预期 Kafka 集群，返回读到的物理 TopicID 与分区数量。`VerifyAssignedTransactionPlan` 要求唯一输入主题并且该主题实际只有 0 分区。两种检查都在返回前复验全部主题身份。
+
 `ReadCommittedPage(ctx, plan)` 按所提供的集群 ID、主题 ID 和分区数读取同一物理主题。首请求可省略 `StartOffset` 和 `EndOffset`，使用本轮保留起点和 LSO。续页须将上一页的 `NextOffset` 和 `EndOffset` 分别传为起点和固定结束位置。只有 `NextOffset == EndOffset` 才表示读完该范围。事务中止记录及控制标记不进入原文列表，已扫描到的空洞可推进继续位置。
 
 每页同时受 `MaxRecords`、`MaxBytes` 和 `Timeout` 限制。记录保留真实 offset、时间戳、key、value 和原有顺序的 Kafka 头部。原保留位置失效返回 `ErrDataGap`，主题代次变化返回 `ErrReadIdentity`。

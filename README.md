@@ -116,7 +116,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [naweb](naweb/README.md) | `nasa/naweb` | 显式HTTP路由、RS256及有界可信provider Bearer认证、媒体与静态授权、下载/缓存响应头及可信代理IP提取 |
 | [nagrpc](nagrpc/README.md) | `nasa/nagrpc` | gRPC 服务装配、预绑定、健康、TLS/mTLS、受限反射、共享 RPC 限制及实际排干 |
 | [nagrpc-build](nagrpc-build/README.md) | `nasa/nagrpc-build` | 固定 protoc 编译、完整 protobuf 描述符审核及 gRPC 协议摘要 |
-| [nafka](nafka/README.md) | `nasa/nafka` | 显式 Kafka 来源、有界原始记录发布、真实 broker 回执与排干 |
+| [nafka](nafka/README.md) | `nasa/nafka` | 显式 Kafka 来源、独立生产 lane、有界原始记录发布、真实 broker 回执与排干 |
 | [nanacos](nanacos/README.md) | `nasa/nanacos` | 固定命名作用域的实例查询、临时注册、续约和摘流 |
 | [nadisc](nadisc/README.md) | `nasa/nadisc` | 固定来源的发现证据、有效期、撤权及发送前资格复验 |
 | [nadisc-consul](nadisc-consul/README.md) | `nasa/nadisc-consul` | Consul 一致健康查询、显式数据中心和 ACL 完整性 |

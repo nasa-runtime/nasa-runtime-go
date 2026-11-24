@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -32,6 +33,7 @@ type ProducerConfig struct {
 	MaxRecordBytes  int
 	RequestTimeout  time.Duration
 	DeliveryTimeout time.Duration
+	Compression     string
 }
 
 // Delivery 记录 Kafka broker 已确认的主题、分区和实际 offset。
@@ -55,6 +57,8 @@ type deliveryState struct {
 // ProducerSnapshot 反映同一来源的实际持有额度、交付与关闭状态。
 type ProducerSnapshot struct {
 	Name           string
+	Lane           string
+	Compression    string
 	PendingRecords int
 	PendingBytes   int
 	Confirmed      uint64
@@ -69,9 +73,10 @@ type Producer struct {
 }
 
 type producerState struct {
-	client *kgo.Client
-	config ProducerConfig
-	topics map[string]struct{}
+	client        *kgo.Client
+	config        ProducerConfig
+	topics        map[string]struct{}
+	sourceClosing *atomic.Bool
 
 	mu      sync.Mutex
 	status  ProducerSnapshot
@@ -88,13 +93,28 @@ func NewProducer(config ProducerConfig) (*Producer, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newProducer(config, topics, DefaultLane, nil)
+}
+
+// newProducer 业务作用：为已固定的来源及 lane 建立独立 Kafka 客户端和投递队列。
+// 参数说明：
+// - config：已校验的有效生产配置。
+// - topics：全来源共享的只读主题索引。
+// - lane：物理生产通道名称。
+// - sourceClosing：所属来源的共同停止准入信号；独立生产方为空。
+// 返回：该 lane 的物理客户端，SDK 无法构造时返回 ErrConfig。
+func newProducer(config ProducerConfig, topics map[string]struct{}, lane string, sourceClosing *atomic.Bool) (*Producer, error) {
+	compression, err := producerCompression(config.Compression)
+	if err != nil {
+		return nil, err
+	}
 	networkTimeout := min(10*time.Second, config.RequestTimeout)
 	client, err := kgo.NewClient(
-		kgo.ClientID("nasa-"+config.Name+"-default"),
+		kgo.ClientID("nasa-"+config.Name+"-"+lane),
 		kgo.SeedBrokers(config.Brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.RecordPartitioner(kafkaPartitioner{fallback: kgo.StickyKeyPartitioner(nil)}),
-		kgo.ProducerBatchCompression(kgo.NoCompression()),
+		kgo.ProducerBatchCompression(compression),
 		kgo.ProducerBatchMaxBytes(int32(config.MaxRecordBytes+4096)),
 		kgo.ProducerLinger(5*time.Millisecond),
 		// 回调归还框架额度后，SDK 才释放同一条记录的内部计数。给这个单回调交接留一份内部额度。
@@ -115,10 +135,15 @@ func NewProducer(config ProducerConfig) (*Producer, error) {
 	}
 	return &Producer{
 		state: &producerState{
-			client:  client,
-			config:  config,
-			topics:  topics,
-			status:  ProducerSnapshot{Name: config.Name},
+			client:        client,
+			config:        config,
+			topics:        topics,
+			sourceClosing: sourceClosing,
+			status: ProducerSnapshot{
+				Name:        config.Name,
+				Lane:        lane,
+				Compression: config.Compression,
+			},
 			drained: make(chan struct{}),
 			done:    make(chan struct{}),
 		},
@@ -149,7 +174,7 @@ func (p *Producer) Submit(ctx context.Context, record Record) (*Receipt, error) 
 	// 先一次性保留记录和数据额度，再复制调用方持有的内容；与开始关闭共享同一个准入门禁。
 	s.mu.Lock()
 	switch {
-	case s.status.Closing:
+	case s.status.Closing || s.sourceClosing != nil && s.sourceClosing.Load():
 		err = ErrClosed
 	case ctx.Err() != nil:
 		err = ctx.Err()
@@ -230,7 +255,9 @@ func (p *Producer) Snapshot() ProducerSnapshot {
 	s := p.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.status
+	status := s.status
+	status.Closing = status.Closing || s.sourceClosing != nil && s.sourceClosing.Load()
+	return status
 }
 
 // Close 业务作用：关闭准入，等待所有已接管记录回调和客户端的实际连接关闭。
@@ -245,7 +272,16 @@ func (p *Producer) Close(ctx context.Context) error {
 		return ErrConfig
 	}
 	s := p.state
+	s.startClose()
+	return waitDone(ctx, s.done)
+}
+
+// startClose 业务作用：关闭此物理客户端的准入，启动一次保留原投递责任的排干。
+// 参数说明: 无。
+// 返回：无返回值。所有关闭入口共同等待此客户端的同一次关闭。
+func (s *producerState) startClose() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.status.Closing {
 		// 先关闭准入，再等待真实回调归还额度；释放连接前不会撤销已经接管的记录。
 		s.status.Closing = true
@@ -254,8 +290,6 @@ func (p *Producer) Close(ctx context.Context) error {
 		}
 		go s.closeClient()
 	}
-	s.mu.Unlock()
-	return waitDone(ctx, s.done)
 }
 
 // closeClient 业务作用：在投递回调全部结束后释放物理 Kafka 客户端并发布关闭状态。
@@ -315,13 +349,15 @@ func producerConfig(config ProducerConfig) (ProducerConfig, map[string]struct{},
 	if config.DeliveryTimeout == 0 {
 		config.DeliveryTimeout = 120 * time.Second
 	}
+	if config.Compression == "" {
+		config.Compression = "none"
+	}
 	if !kafkaIdentity(config.Name, 64) || len(config.Brokers) == 0 || len(config.Brokers) > 128 ||
-		len(config.Topics) == 0 || len(config.Topics) > 1024 || config.MaxRecords < 1 || config.MaxRecords > 65536 ||
-		config.MaxBytes < 1 || config.MaxBytes > 1<<30 || config.MaxRecordBytes < len(HeaderEvent)+len(DefaultEvent) ||
-		config.MaxRecordBytes > min(config.MaxBytes, 64<<20) || config.RequestTimeout < 100*time.Millisecond ||
-		config.DeliveryTimeout < time.Second || config.DeliveryTimeout > 24*time.Hour ||
-		config.DeliveryTimeout-config.RequestTimeout < 5*time.Millisecond {
+		len(config.Topics) == 0 || len(config.Topics) > 1024 {
 		return ProducerConfig{}, nil, ErrConfig
+	}
+	if err := producerLimits(config); err != nil {
+		return ProducerConfig{}, nil, err
 	}
 	brokers := make([]string, 0, len(config.Brokers))
 	seen := make(map[string]struct{}, len(config.Brokers))
@@ -351,6 +387,45 @@ func producerConfig(config ProducerConfig) (ProducerConfig, map[string]struct{},
 	config.Brokers = brokers
 	config.Topics = nil
 	return config, topics, nil
+}
+
+// producerLimits 业务作用：核对独立 lane 的队列、压缩和 Kafka 原生投递时限能同时生效。
+// 参数说明：
+// - config：合并默认值或命名覆盖后的有效生产配置。
+// 返回：业务和 SDK 上下界有效时返回 nil，否则拒绝此来源配置。
+func producerLimits(config ProducerConfig) error {
+	if config.MaxRecords < 1 || config.MaxRecords > 65536 ||
+		config.MaxBytes < 1 || config.MaxBytes > 1<<30 ||
+		config.MaxRecordBytes < len(HeaderEvent)+len(DefaultEvent) ||
+		config.MaxRecordBytes > min(config.MaxBytes, 64<<20) ||
+		config.RequestTimeout < 100*time.Millisecond ||
+		config.DeliveryTimeout < time.Second || config.DeliveryTimeout > 24*time.Hour ||
+		config.DeliveryTimeout-config.RequestTimeout < 5*time.Millisecond {
+		return ErrConfig
+	}
+	_, err := producerCompression(config.Compression)
+	return err
+}
+
+// producerCompression 业务作用：将明确配置的 Kafka 压缩算法映射到生产客户端。
+// 参数说明：
+// - name：当前 lane 的规范压缩算法名称。
+// 返回：Kafka 线路编码；未知名称拒绝，避免静默切换压缩行为。
+func producerCompression(name string) (kgo.CompressionCodec, error) {
+	switch name {
+	case "none":
+		return kgo.NoCompression(), nil
+	case "gzip":
+		return kgo.GzipCompression(), nil
+	case "snappy":
+		return kgo.SnappyCompression(), nil
+	case "lz4":
+		return kgo.Lz4Compression(), nil
+	case "zstd":
+		return kgo.ZstdCompression(), nil
+	default:
+		return kgo.CompressionCodec{}, fmt.Errorf("%w: compression", ErrConfig)
+	}
 }
 
 // kafkaBrokerHost 业务作用：限制 bootstrap 地址的 host 语法，避免把 URL、用户信息或通配地址当成 broker。

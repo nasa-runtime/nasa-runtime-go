@@ -16,6 +16,14 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 每个来源默认允许 10,000 条待确认记录及 64 MiB 记录数据。单条数据默认上限为 995,000 字节，可用 `MaxRecordBytes` 调整。字节额度包含 key、value、Kafka 头名和头值。按 broker 配置调整消息上限。`RequestTimeout` 默认 30 秒，`DeliveryTimeout` 默认 120 秒。
 
+## 同一来源的独立生产 lane
+
+使用 `NewSource(SourceConfig{Producer: config, Lanes: overrides})` 管理一个 Kafka 来源的多条生产 lane。`source.Lane(nafka.DefaultLane)` 取得默认 lane，`source.Lane("bulk")` 取得已声明的具名 lane。未知名称返回 `ErrLane`。各 lane 共用原来源的 broker、主题范围和 key 分区规则，分别持有客户端和队列。需要同分区的业务顺序时，通过同一条 lane 顺序提交。
+
+`ProducerLaneOverride` 可覆盖记录数、字节上限、请求和投递时限以及 `Compression`。零值继承默认 lane。压缩支持 `none`、`gzip`、`snappy`、`lz4` 和 `zstd`，默认 `none`。来源全部配置有效后才返回句柄。
+
+`source.Close(ctx)` 先停止全部已借出 lane 的准入，随后等待所有客户端真正退出。某条 lane 等待 broker 时，其余 lane 可独立继续排干。`source.Snapshot()` 按名称提供各 lane 的进度。
+
 ## 原始记录与真实回执
 
 `Submit(ctx, record)` 在调用时复制已准入数据。Kafka 的 null 和显式空字节保持区别，重复的业务头按输入顺序发送。默认事件是 `DEFAULT`，由 `X-Nasa-Event` 传递。业务头不得使用框架保留字段。显式 `Partition` 固定目的分区。普通非 null key 按 Kafka murmur2 路由，无 key 时由客户端为批次选择分区。

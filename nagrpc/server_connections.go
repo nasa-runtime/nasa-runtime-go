@@ -11,6 +11,7 @@ import (
 )
 
 const MaxOpenConnections = 4096
+const maxKeepaliveDuration = 365 * 24 * time.Hour
 
 // ConnectionLimits 控制单个绑定节点的真实连接、协议握手与连接活动窗口。
 type ConnectionLimits struct {
@@ -23,6 +24,7 @@ type ConnectionLimits struct {
 	KeepaliveTimeout    time.Duration
 	MaxAge              time.Duration
 	EvictionGrace       time.Duration
+	TCP                 TCPSocketOptions
 }
 
 type acceptedConnection struct {
@@ -49,6 +51,7 @@ func defaultConnectionLimits() ConnectionLimits {
 		KeepaliveInterval:   30 * time.Second,
 		KeepaliveTimeout:    10 * time.Second,
 		EvictionGrace:       15 * time.Second,
+		TCP:                 defaultTCPSocketOptions(),
 	}
 }
 
@@ -69,6 +72,7 @@ func (c ConnectionLimits) withDefaults() ConnectionLimits {
 	if c.EvictionGrace == 0 {
 		c.EvictionGrace = defaults.EvictionGrace
 	}
+	c.TCP = c.TCP.withDefaults()
 	return c
 }
 
@@ -77,15 +81,14 @@ func (c ConnectionLimits) withDefaults() ConnectionLimits {
 // - drain：当前监听器整体排干期限。
 // 返回：容量、期限与已启用的轮转边界都合法时通过。
 func (c ConnectionLimits) valid(drain time.Duration) bool {
-	const maxKeepalive = 365 * 24 * time.Hour
 	connection := c.MaxOpen > 0 && c.MaxOpen <= MaxOpenConnections &&
 		c.MaxConcurrentRPCs > 0 && c.MaxConcurrentRPCs <= MaxActiveRPCs &&
 		c.HandshakeTimeout > 0 && c.HandshakeTimeout <= time.Minute &&
 		c.FirstRequestTimeout > 0 && c.FirstRequestTimeout <= 5*time.Minute &&
 		c.IdleTimeout > 0 && c.IdleTimeout <= time.Hour &&
-		c.KeepaliveInterval >= time.Second && c.KeepaliveInterval <= maxKeepalive &&
-		c.KeepaliveTimeout > 0 && c.KeepaliveTimeout <= maxKeepalive &&
-		c.EvictionGrace > 0 && c.EvictionGrace <= MaxDrainTimeout
+		c.KeepaliveInterval >= time.Second && c.KeepaliveInterval <= maxKeepaliveDuration &&
+		c.KeepaliveTimeout > 0 && c.KeepaliveTimeout <= maxKeepaliveDuration &&
+		c.EvictionGrace > 0 && c.EvictionGrace <= MaxDrainTimeout && c.TCP.valid()
 	rotation := c.MaxAge == 0 || (c.MaxAge >= time.Minute && c.MaxAge <= 24*time.Hour && c.EvictionGrace < drain)
 	return connection && rotation
 }

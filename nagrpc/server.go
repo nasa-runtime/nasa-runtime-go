@@ -169,6 +169,11 @@ func (l *activatingListener) Accept() (net.Conn, error) {
 		}
 		accepted, err := s.registerConnection(connection.(*net.TCPConn))
 		if accepted != nil {
+			// 保活或低延迟设置失败的 socket 不进入协议握手，并立即归还原连接额度。
+			if err := s.config.Connections.TCP.apply(accepted.TCPConn); err != nil {
+				_ = accepted.Close()
+				continue
+			}
 			return accepted, nil
 		}
 		// 容量拒绝只关闭本次套接字，监听器继续保有服务资格。

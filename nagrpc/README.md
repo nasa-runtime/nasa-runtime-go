@@ -67,6 +67,8 @@ if err := server.Activate(ctx); err != nil {
 
 `KeepaliveInterval` 和 `KeepaliveTimeout` 默认 30 秒与 10 秒，用于 HTTP/2 PING 和失联判定。`MaxAge` 默认关闭。设置为 1 分钟至 24 小时后，grpc-go 在达到带抖动的年龄时发送 GOAWAY，旧调用最多继续执行 `EvictionGrace`。该宽限默认 15 秒，启用轮转时必须短于监听器整体排干期限。替代连接可在旧连接退出前接续新调用。
 
+`Connections.TCP` 在协议握手前设置实际 TCP socket。默认启用 TCP_NODELAY，TCP 保活空闲 60 秒、探测间隔 10 秒，最多 3 次未应答探测。`EnableNagle` 可恢复 Nagle 算法。操作系统拒绝所需选项时关闭该连接并归还接入额度。
+
 `ServerConfig.HTTP2` 使用静态流控窗口，默认每流 64 KiB、每连接 1 MiB。连接窗口至少覆盖最多 16 个有效并发流的窗口总和。未压缩请求头列表默认最多 16 KiB，HPACK 动态表默认 4 KiB。grpc-go 使用 16 KiB 的固定帧上限。
 
 `HTTP2.Control` 限制入站 SETTINGS、PING 和 RST_STREAM。默认单连接每秒 100 帧、突发 200 帧，全部连接合计每秒 10000 帧、突发 20000 帧。明文和 TLS 使用同一规则。超出任一级额度时关闭当前连接，监听器继续接入。

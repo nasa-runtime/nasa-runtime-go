@@ -60,6 +60,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `InitialCheckpoint()` 从计划创建包括全部分区的初始进度，独占代次和条件更新序号均为零。`ReplayCheckpoint.Encode()` 与 `DecodeReplayCheckpoint` 使用 NSKCP001 共同格式。`ValidateResume` 要求重新查询的实际集群、主题代次、分区和历史边界与原合同相容，恢复后的下一位置和排他末尾保留原值。
 
+在 POSIX 本地文件系统上，`NewFileCheckpointStore(root)` 以稳定任务摘要命名进度文件和任务锁。领取时先持久化新的独占代次。`Advance` 核对当前 lease、条件序号和各分区原范围，文件和目录都同步后更新已确认进度。文件或锁证据变化、写入结果未知时，本 lease 停止推进。
+
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。
 
 ## 订阅 Kafka 消费组

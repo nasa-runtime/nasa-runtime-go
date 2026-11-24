@@ -192,7 +192,7 @@ func (c *DiscoveryClient) beginCall(ctx context.Context) (*managedDiscoveryCall,
 		return nil, err
 	}
 	request.candidate = candidate
-	request.entry, request.conn, err = s.pool.state.acquire(budget, id, candidate.Instance)
+	request.entry, request.conn, err = s.pool.state.acquire(budget, id, candidate.Instance, observed)
 	if err != nil {
 		return nil, err
 	}

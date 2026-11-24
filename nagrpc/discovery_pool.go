@@ -126,7 +126,7 @@ func (p *DiscoveryPool) Use(ctx context.Context, instance DiscoveryInstance, cal
 	if err != nil {
 		return err
 	}
-	entry, conn, err := s.acquire(ctx, id, instance)
+	entry, conn, err := s.acquire(ctx, id, instance, nil)
 	if err != nil {
 		return err
 	}
@@ -142,9 +142,10 @@ func (p *DiscoveryPool) Use(ctx context.Context, instance DiscoveryInstance, cal
 // - ctx：本次借用等待的取消和期限。
 // - id：完整实例事实的稳定身份。
 // - instance：用于首次拨号的实际发现实例。
+// - publication：共享观察模式下，握手后仍须复验的原候选。
 // 返回：已登记实际借用的条目与连接。原握手失败、关闭、摘除或等待取消时拒绝。
-func (s *discoveryPoolState) acquire(ctx context.Context, id discoveryInstanceID, instance DiscoveryInstance) (*discoveryPoolEntry, *grpc.ClientConn, error) {
-	entry, err := s.openEntry(ctx, id, instance)
+func (s *discoveryPoolState) acquire(ctx context.Context, id discoveryInstanceID, instance DiscoveryInstance, publication *discoveryObservationSelection) (*discoveryPoolEntry, *grpc.ClientConn, error) {
+	entry, err := s.openEntry(ctx, id, instance, publication)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -191,8 +192,9 @@ func (s *discoveryPoolState) acquire(ctx context.Context, id discoveryInstanceID
 // - ctx：本次申请的取消和期限。
 // - id：完整实例的稳定身份。
 // - instance：用于首次拨号的实例事实。
+// - publication：需要通过原发现源复验的候选，独立池传空值。
 // 返回：可等待的实际条目。容量仍被旧借用占用时拒绝新增连接。
-func (s *discoveryPoolState) openEntry(ctx context.Context, id discoveryInstanceID, instance DiscoveryInstance) (*discoveryPoolEntry, error) {
+func (s *discoveryPoolState) openEntry(ctx context.Context, id discoveryInstanceID, instance DiscoveryInstance, publication *discoveryObservationSelection) (*discoveryPoolEntry, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -238,7 +240,21 @@ func (s *discoveryPoolState) openEntry(ctx context.Context, id discoveryInstance
 		s.remaining++
 		s.entries[id] = entry
 		s.mu.Unlock()
-		go s.dial(dialCtx, cancel, entry, plan)
+		var retained *discoveryObservationSelection
+		if publication != nil {
+			// 观察锁先于发布时的池锁。这里只在释放池锁后把需求实际移交给独立拨号。
+			retained, err = publication.retainForDial(dialCtx)
+			if err != nil {
+				failure := ErrDiscoveryAdmission
+				if cause := dialCtx.Err(); cause != nil {
+					failure = cause
+				}
+				cancel()
+				s.finishDial(entry, nil, failure, false)
+				return entry, nil
+			}
+		}
+		go s.dial(dialCtx, cancel, entry, plan, retained)
 		return entry, nil
 	}
 }
@@ -249,23 +265,62 @@ func (s *discoveryPoolState) openEntry(ctx context.Context, id discoveryInstance
 // - cancel：释放该拨号的计时责任。
 // - entry：拨号开始前已计入容量的原条目。
 // - plan：已经冻结的单实例拨号参数。
+// - publication：原发现候选的独立观察需求。
 // 返回：发布实际连接或共享失败，迟到连接仍由本池关闭后才归还容量。
-func (s *discoveryPoolState) dial(ctx context.Context, cancel context.CancelFunc, entry *discoveryPoolEntry, plan *DiscoveryDialPlan) {
+func (s *discoveryPoolState) dial(ctx context.Context, cancel context.CancelFunc, entry *discoveryPoolEntry, plan *DiscoveryDialPlan, publication *discoveryObservationSelection) {
 	defer cancel()
 	conn, err := plan.Dial(ctx)
+	if err != nil || publication == nil {
+		if publication != nil {
+			publication.watch.Close()
+		}
+		s.closeConnection(s.finishDial(entry, conn, err, err != nil))
+		return
+	}
+	var closing *grpc.ClientConn
+	admission := publication.watch.SubmitIfCurrent(ctx, publication.candidate, publication.strict, func() error {
+		// 握手只证明物理通道可用。先复验原发现事实，再向原池发布连接并通知等待者。
+		closing = s.finishDial(entry, conn, nil, false)
+		return nil
+	})
+	publication.watch.Close()
+	if admission != nil {
+		// 权威撤销属于候选失效，原通道必须关闭，不能增加该地址的网络故障退避。
+		failure := ErrDiscoveryAdmission
+		if cause := ctx.Err(); cause != nil {
+			failure = cause
+		}
+		closing = s.finishDial(entry, conn, failure, false)
+	}
+	s.closeConnection(closing)
+}
+
+// finishDial 业务作用：裁决原条目的发布或退役，并交付仍需物理关闭的连接。
+// 参数说明：
+// - entry：原拨号持有的唯一池条目。
+// - conn：握手成功后仍由原任务持有的通道，网络失败时为空。
+// - result：经拨号和共享发现裁决的结局。
+// - networkFailure：是否为实际握手失败，用于决定冷却资格。
+// 返回：需要在保护锁外关闭的通道。持锁期间只发布状态和通知。
+func (s *discoveryPoolState) finishDial(entry *discoveryPoolEntry, conn *grpc.ClientConn, result error, networkFailure bool) *grpc.ClientConn {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	entry.cancel = nil
 	entry.conn = conn
-	entry.err = err
+	entry.err = result
 	if entry.retired {
 		entry.err = ErrDiscoveryRetired
-	} else if err != nil {
-		// 原拨号及部分通道已经退出，此刻才起算冷却，排队等待者不能立即重放原尝试。
+	} else if result != nil {
+		// 原失败条目失去复用资格，真实网络失败从退出时刻起算冷却。
 		entry.retired = true
 		delete(s.entries, entry.id)
-		failure := s.failures[entry.id]
-		failure.until = time.Now().Add(entry.retry)
-		s.failures[entry.id] = failure
+		if networkFailure {
+			failure := s.failures[entry.id]
+			failure.until = time.Now().Add(entry.retry)
+			s.failures[entry.id] = failure
+		} else {
+			delete(s.failures, entry.id)
+		}
 	} else {
 		delete(s.failures, entry.id)
 		entry.born = time.Now()
@@ -275,12 +330,9 @@ func (s *discoveryPoolState) dial(ctx context.Context, cancel context.CancelFunc
 	close(entry.ready)
 	if conn == nil {
 		s.finishLocked()
-		s.mu.Unlock()
-		return
+		return nil
 	}
-	closing := entry.takeClosingLocked()
-	s.mu.Unlock()
-	s.closeConnection(closing)
+	return entry.takeClosingLocked()
 }
 
 // release 业务作用：归还实际回调借用，在末次回调退出后关闭已摘除连接。

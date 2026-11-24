@@ -26,6 +26,8 @@
 
 `NewObservedDiscoveryClient` 直接使用一个 [`nadisc.Connection`](../nadisc/README.md)。同一发现连接可以同时服务 HTTP 与 gRPC，gRPC 保留原候选的协议元数据并在每次本地 RPC 提交前复验。原观察随调用、流及实际读写持有，关闭 gRPC 客户端只关闭自己的连接池和调用入口。
 
+共享拨号独立持有原观察。实际握手成功后仍须复验原候选，才向池发布通道。观察失效时关闭刚建立的通道。单个等待者取消时，其它等待者可以继续借用仍具资格的同一次拨号。
+
 通过注册元数据拨号时，服务端需配置 `Authority` 并发布 `nasa.grpc.authority`。该值用于 HTTP/2 目标身份，明文拨号也需要。TLS 拨号同时检查客户端配置的信任范围。
 
 `DiscoveryClient` 实现 `grpc.ClientConnInterface`，可以直接传给标准生成客户端。一元调用在返回后归还连接。流在收到最终响应或终态时归还，调用取消或期限耗尽时仍等待已经进入的读写退出。

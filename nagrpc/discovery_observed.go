@@ -117,3 +117,19 @@ func (s *discoveryObservationSet) selectCandidate(instance DiscoveryInstance) (*
 		strict:    s.strict,
 	}, nil
 }
+
+// retainForDial 业务作用：把当前候选的查询需求续持给独立共享拨号，使等待者取消与真实握手解耦。
+// 参数说明：
+// - ctx：独立拨号任务的原共享期限。
+// 返回：只引用同一原槽、候选和策略的拨号观察。失去原观察资格时拒绝接手。
+func (s *discoveryObservationSelection) retainForDial(ctx context.Context) (*discoveryObservationSelection, error) {
+	watch, err := s.watch.Retain(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &discoveryObservationSelection{
+		watch:     watch,
+		candidate: s.candidate,
+		strict:    s.strict,
+	}, nil
+}

@@ -282,6 +282,36 @@ func (w *Watch) SubmitIfCurrent(ctx context.Context, candidate Candidate, strict
 	return w.service.observation.SubmitIfCurrent(ctx, candidate, strict, submit)
 }
 
+// Retain 业务作用：为独立的实际工作保留原服务观察，原消费者取消不能提前归还新需求。
+// 参数说明：
+// - ctx：接手工作前仍须有效的原任务预算。
+// 返回：同一服务槽的独立句柄。关闭、超时或没有有效句柄时拒绝，不查询其它来源或建立新观察。
+func (w *Watch) Retain(ctx context.Context) (*Watch, error) {
+	if w == nil || ctx == nil {
+		return nil, ErrConfig
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.closed || w.service == nil {
+		return nil, ErrClosed
+	}
+	c := w.connection
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// 原句柄仍打开时只能续持同一观察，避免独立任务持有已退役的目录。
+	w.service.borrowers++
+	return &Watch{
+		connection: c,
+		service:    w.service,
+	}, nil
+}
+
 // Close 业务作用：归还此消费者的服务需求，不停止其他消费者共享的观察。
 // 参数说明: 无。
 // 返回：此句柄停止读取和提交；最后一个需求退出后启动空闲回收时钟。重复关闭无副作用。

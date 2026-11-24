@@ -32,6 +32,7 @@ const (
 type ConsumerRoute struct {
 	key       consumerRouteKey
 	handle    consumerRouteHandler
+	tombstone consumerRouteHandler
 	execution ConsumerExecutionMode
 	ackMode   ConsumerAckMode
 }
@@ -48,6 +49,20 @@ func (r ConsumerRoute) WithExecutionMode(mode ConsumerExecutionMode) (ConsumerRo
 	return r, nil
 }
 
+// WithTombstoneHandler 业务作用：为接收真实 Kafka null 的路由声明独立删除标记处理。
+// 参数说明：
+// - handle：处理原始 key、头和删除语义的业务回调。
+// 返回：独立路由，沿用原确认及顺序域。无常规路由或未提供回调时拒绝。
+func (r ConsumerRoute) WithTombstoneHandler(handle func(context.Context, ConsumerRecord) error) (ConsumerRoute, error) {
+	if r.handle == nil || handle == nil {
+		return ConsumerRoute{}, ErrConfig
+	}
+	r.tombstone = func(ctx context.Context, record ConsumerRecord, _ WireRoute) error {
+		return consumerHandlerResult(handle(ctx, record))
+	}
+	return r, nil
+}
+
 // NewRawConsumerRoute 业务作用：登记原始字节路由，保留 null 与空正文。
 // 参数说明：
 // - topic：此处理器负责的 Kafka 主题。
@@ -58,12 +73,18 @@ func NewRawConsumerRoute(topic, event string, handle func(context.Context, Consu
 	if handle == nil {
 		return ConsumerRoute{}, ErrConfig
 	}
-	return newConsumerRoute(topic, event, func(ctx context.Context, record ConsumerRecord, route WireRoute) error {
+	route, err := newConsumerRoute(topic, event, func(ctx context.Context, record ConsumerRecord, route WireRoute) error {
 		payload, err := DecodeRaw(route, record.Value)
 		if err != nil {
 			return err
 		}
 		return consumerHandlerResult(handle(ctx, record, payload))
+	})
+	if err != nil {
+		return ConsumerRoute{}, err
+	}
+	return route.WithTombstoneHandler(func(ctx context.Context, record ConsumerRecord) error {
+		return handle(ctx, record, nil)
 	})
 }
 
@@ -191,13 +212,20 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	if route.handle == nil {
 		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.Unmatched, DeadLetterUnmatched, ErrConsumerRoute)
 	}
-	if record.Value == nil && s.config.Tombstones != ConsumerTombstoneDeliver {
-		return record, g.applyDispatchPolicy(handlerContext, assignment, record,
-			ConsumerRecordPolicy(s.config.Tombstones), DeadLetterTombstone, ErrTombstone)
+	if record.Value == nil {
+		if s.config.Tombstones != ConsumerTombstoneDeliver {
+			return record, g.applyDispatchPolicy(handlerContext, assignment, record,
+				ConsumerRecordPolicy(s.config.Tombstones), DeadLetterTombstone, ErrTombstone)
+		}
+		if route.tombstone == nil {
+			return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, ErrTombstone)
+		}
+		// Kafka null 没有编码正文。冻结路由的删除标记处理仍受同一确认和分配约束。
+		route.handle = route.tombstone
 	}
 	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, route)
 	if err != nil {
-		if errors.Is(err, ErrPayloadFormat) || errors.Is(err, ErrPayloadDecoding) || errors.Is(err, ErrTombstone) {
+		if errors.Is(err, ErrPayloadFormat) || errors.Is(err, ErrPayloadDecoding) {
 			return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, err)
 		}
 		var reason DeadLetterReason

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+
+	"nasa/nadisc"
 )
 
 var (
@@ -46,16 +48,17 @@ type discoveryPoolState struct {
 }
 
 type discoveryPoolEntry struct {
-	id      discoveryInstanceID
-	ready   chan struct{}
-	cancel  context.CancelFunc
-	conn    *grpc.ClientConn
-	users   int
-	retired bool
-	err     error
-	born    time.Time
-	idle    time.Time
-	retry   time.Duration
+	id       discoveryInstanceID
+	ready    chan struct{}
+	cancel   context.CancelFunc
+	conn     *grpc.ClientConn
+	users    int
+	retired  bool
+	err      error
+	born     time.Time
+	idle     time.Time
+	retry    time.Duration
+	observed nadisc.Candidate
 }
 
 // NewDiscoveryPool 业务作用：冻结共享连接的信任策略，并限制同时存在的握手、连接和退役责任。
@@ -235,6 +238,12 @@ func (s *discoveryPoolState) openEntry(ctx context.Context, id discoveryInstance
 			ready:  make(chan struct{}),
 			cancel: cancel,
 			retry:  retry,
+		}
+		if publication != nil {
+			entry.observed = publication.candidate
+			failure := s.failures[id]
+			failure.observed = publication.candidate
+			s.failures[id] = failure
 		}
 		// 先计入原拨号责任再交付等待通道，某个等待者退出不能启动重复握手。
 		s.remaining++

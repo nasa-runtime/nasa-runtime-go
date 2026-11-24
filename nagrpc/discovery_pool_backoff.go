@@ -4,6 +4,8 @@ import (
 	"errors"
 	"math/rand/v2"
 	"time"
+
+	"nasa/nadisc"
 )
 
 var (
@@ -12,8 +14,9 @@ var (
 )
 
 type discoveryDialFailure struct {
-	delay time.Duration
-	until time.Time
+	delay    time.Duration
+	until    time.Time
+	observed nadisc.Candidate
 }
 
 // reserveBackoffLocked 业务作用：在开始真实握手前预约本实例失败记录，保持退避总量和累计间隔有界。

@@ -13,6 +13,8 @@ import (
 	"unicode"
 
 	"google.golang.org/grpc"
+
+	"nasa/nadisc"
 )
 
 const maxDiscoveryCandidates = 1024
@@ -270,6 +272,10 @@ func (s *discoveryClientState) selectCandidate(ctx context.Context) (result Disc
 	}
 	eligible := make([]DiscoveryCandidate, 0, len(candidates))
 	seen := make(map[discoveryInstanceID]struct{}, len(candidates))
+	var allowed map[discoveryInstanceID]nadisc.Candidate
+	if observed != nil {
+		allowed = make(map[discoveryInstanceID]nadisc.Candidate, len(candidates))
+	}
 	for _, candidate := range candidates {
 		if !candidate.Healthy || !candidate.Enabled || !(candidate.Weight > 0) || math.IsInf(candidate.Weight, 0) {
 			continue
@@ -282,7 +288,17 @@ func (s *discoveryClientState) selectCandidate(ctx context.Context) (result Disc
 			return DiscoveryCandidate{}, nil, ErrDiscoveryLookup
 		}
 		seen[id] = struct{}{}
+		if observed != nil {
+			original, exists := observed.member(candidate.Instance)
+			if !exists {
+				return DiscoveryCandidate{}, nil, ErrDiscoveryLookup
+			}
+			allowed[id] = original
+		}
 		eligible = append(eligible, candidate)
+	}
+	if observed != nil {
+		observed.retireMissing(ctx, s.pool.state, allowed)
 	}
 	// 当前权威空集不能使用曾经连通过的其他候选或把逻辑名交给 DNS。
 	if len(eligible) == 0 {

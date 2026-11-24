@@ -3,6 +3,8 @@ package nagrpc
 import (
 	"context"
 
+	"google.golang.org/grpc"
+
 	"nasa/nadisc"
 )
 
@@ -103,11 +105,7 @@ func (s *discoveryObservationSource) resolve(ctx context.Context, service string
 // - instance：本次原选择结果，按规范端点索引回原实例。
 // 返回：保留原观察与资格的调用材料。资格缺失时拒绝，建连后还须再次提交复验。
 func (s *discoveryObservationSet) selectCandidate(instance DiscoveryInstance) (*discoveryObservationSelection, error) {
-	id := s.identities[discoveryObservationEndpoint{
-		host: instance.Host,
-		port: instance.Port,
-	}]
-	candidate, exists := s.snapshot.Candidate(id)
+	candidate, exists := s.member(instance)
 	if !exists {
 		return nil, ErrDiscoveryLookup
 	}
@@ -116,6 +114,36 @@ func (s *discoveryObservationSet) selectCandidate(instance DiscoveryInstance) (*
 		candidate: candidate,
 		strict:    s.strict,
 	}, nil
+}
+
+// member 业务作用：为 gRPC 投影取回同一快照中完整的可发送成员。
+// 参数说明：
+// - instance：已投影的原注册主机和主端口。
+// 返回：同一观察中的原成员资格。未知或当前不可承载流量的成员不产生凭据。
+func (s *discoveryObservationSet) member(instance DiscoveryInstance) (nadisc.Candidate, bool) {
+	id := s.identities[discoveryObservationEndpoint{
+		host: instance.Host,
+		port: instance.Port,
+	}]
+	return s.snapshot.Candidate(id)
+}
+
+// retireMissing 业务作用：根据仍是当前的完整结果撤销池中失去资格的通道和退避记录。
+// 参数说明：
+// - ctx：原调用的观察和维护预算。
+// - pool：只服务这个逻辑发现来源的实际连接池。
+// - allowed：该次完整观察中的所有可接流身份。
+// 返回：过期或遇到查询失败时不改池。被撤销的空闲通道实际关闭，在途借用继续完成。
+func (s *discoveryObservationSet) retireMissing(ctx context.Context, pool *discoveryPoolState, allowed map[discoveryInstanceID]nadisc.Candidate) {
+	var closing []*grpc.ClientConn
+	_ = s.watch.SubmitSnapshotIfCurrent(ctx, s.snapshot, func() error {
+		// 先在原观察资格内撤销复用，退出保护范围后才进行物理关闭。
+		closing = pool.retireUnobserved(allowed)
+		return nil
+	})
+	for _, conn := range closing {
+		pool.closeConnection(conn)
+	}
 }
 
 // retainForDial 业务作用：把当前候选的查询需求续持给独立共享拨号，使等待者取消与真实握手解耦。

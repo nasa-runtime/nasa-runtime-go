@@ -282,6 +282,43 @@ func (w *Watch) SubmitIfCurrent(ctx context.Context, candidate Candidate, strict
 	return w.service.observation.SubmitIfCurrent(ctx, candidate, strict, submit)
 }
 
+// SubmitSnapshotIfCurrent 业务作用：用仍有效的完整集合授权批量本地维护，旧集合不能影响新成员。
+// 参数说明：
+// - ctx：原维护操作的期限。
+// - snapshot：从当前观察取得的完整证据。
+// - submit：同步交付本地维护动作，不得等待 I/O 或重入观察。
+// 返回：原集合仍是最新完整成功结果时执行回调。新的成功、失败、过期或观察关闭时拒绝。
+func (w *Watch) SubmitSnapshotIfCurrent(ctx context.Context, snapshot Snapshot, submit func() error) error {
+	if w == nil || ctx == nil || submit == nil {
+		return ErrConfig
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.closed || w.service == nil {
+		return ErrClosed
+	}
+	c := w.connection
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
+	o := w.service.observation
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := o.checkLocked(time.Now(), true); err != nil {
+		return err
+	}
+	// 维护作用于整个集合，即使选定成员未变，更早的结果也不能收回后来出现的实例。
+	if snapshot.owner != o || snapshot.data != o.current {
+		return ErrSuperseded
+	}
+	return submit()
+}
+
 // Retain 业务作用：为独立的实际工作保留原服务观察，原消费者取消不能提前归还新需求。
 // 参数说明：
 // - ctx：接手工作前仍须有效的原任务预算。

@@ -184,9 +184,15 @@ func (s *consumerState) dispatchDeadLetter(ctx context.Context, record ConsumerR
 	}
 	// 先保护失败位置。目标拒绝、调用取消或别的分区占有投递槽时，不能开放该分区的后续业务。
 	if s.deadLetterBlocked == nil {
-		s.deadLetterBlocked = make(map[ConsumerPartition]*processingReceipt)
+		s.deadLetterBlocked = make(map[ConsumerPartition]map[*processingReceipt]struct{})
 	}
-	s.deadLetterBlocked[origin.partition] = origin
+	blocked := s.deadLetterBlocked[origin.partition]
+	if blocked == nil {
+		blocked = make(map[*processingReceipt]struct{})
+		s.deadLetterBlocked[origin.partition] = blocked
+	}
+	// 同分区可以同时耗尽多个 key，每份证据都必须独立等到目标回执。
+	blocked[origin] = struct{}{}
 	for {
 		receipt, err := s.admitDeadLetter(ctx, record, DeadLetterHandlerFailed, true)
 		if !errors.Is(err, ErrDeadLetterBusy) {

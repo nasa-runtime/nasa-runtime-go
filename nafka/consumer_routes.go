@@ -20,10 +20,31 @@ type consumerRouteKey struct {
 
 type consumerRouteHandler func(context.Context, ConsumerRecord, WireRoute) error
 
+// ConsumerExecutionMode 固定类型化回调的顺序域。零值按分区保持交付顺序。
+type ConsumerExecutionMode uint8
+
+const (
+	ConsumerPartitionOrdered ConsumerExecutionMode = iota
+	ConsumerKeyOrdered
+)
+
 // ConsumerRoute 固定一个业务主题和事件的编码与单条处理函数。
 type ConsumerRoute struct {
-	key    consumerRouteKey
-	handle consumerRouteHandler
+	key       consumerRouteKey
+	handle    consumerRouteHandler
+	execution ConsumerExecutionMode
+}
+
+// WithExecutionMode 业务作用：为业务路由选择分区或原始 key 的顺序域。
+// 参数说明：
+// - mode：同分区串行，或同 key 串行且 null key 作为分区屏障。
+// 返回：保留原主题、事件及解码的独立路由；非法模式或空路由被拒绝。
+func (r ConsumerRoute) WithExecutionMode(mode ConsumerExecutionMode) (ConsumerRoute, error) {
+	if r.handle == nil || mode > ConsumerKeyOrdered {
+		return ConsumerRoute{}, ErrConfig
+	}
+	r.execution = mode
+	return r, nil
 }
 
 // NewRawConsumerRoute 业务作用：登记原始字节路由，保留 null 与空正文。
@@ -112,26 +133,28 @@ func newConsumerRoute(topic, event string, handle consumerRouteHandler) (Consume
 // 参数说明：
 // - topics：该组冻结的排序主题范围。
 // - routes：当前组声明的全部处理器。
-// 返回：按确切 topic/event 的私有索引，重复或越界声明以 ErrConfig 拒绝。
-func freezeConsumerRoutes(topics []string, routes []ConsumerRoute) (map[consumerRouteKey]consumerRouteHandler, error) {
+// 返回：按确切 topic/event 的私有索引和是否需要按 key 预取，拒绝重复或越界声明。
+func freezeConsumerRoutes(topics []string, routes []ConsumerRoute) (map[consumerRouteKey]ConsumerRoute, bool, error) {
 	if len(routes) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	if len(routes) > 4096 {
-		return nil, ErrCapacity
+		return nil, false, ErrCapacity
 	}
-	frozen := make(map[consumerRouteKey]consumerRouteHandler, len(routes))
+	frozen := make(map[consumerRouteKey]ConsumerRoute, len(routes))
+	keyOrdered := false
 	for _, route := range routes {
 		_, allowed := slices.BinarySearch(topics, route.key.topic)
-		if !allowed || route.handle == nil || frozen[route.key] != nil {
-			return nil, ErrConfig
+		if !allowed || route.handle == nil || frozen[route.key].handle != nil {
+			return nil, false, ErrConfig
 		}
-		frozen[route.key] = route.handle
+		frozen[route.key] = route
+		keyOrdered = keyOrdered || route.execution == ConsumerKeyOrdered
 	}
-	return frozen, nil
+	return frozen, keyOrdered, nil
 }
 
-// DispatchNext 业务作用：同分区依交付顺序串行处理，跨分区可并行，只有成功且仍有分区权限时确认。
+// DispatchNext 业务作用：依路由声明保持分区或 key 顺序，只有实际处理成功且仍有分区权限时确认。
 // 参数说明：
 // - ctx：当前拉取和处理共用的取消范围。
 // 返回：已处理并本地确认的原记录；失败时返回原记录和脱敏分类，交付位置保留未确认。
@@ -155,7 +178,7 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	if err != nil {
 		return record, err
 	}
-	handle := s.routes[consumerRouteKey{topic: record.Topic, event: declaration.Event()}]
+	handle := s.routes[consumerRouteKey{topic: record.Topic, event: declaration.Event()}].handle
 	if handle == nil {
 		return record, ErrConsumerRoute
 	}
@@ -186,7 +209,7 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 // - dispatch：是否选取可开始新回调的分区。
 // 返回：选中的队列下标；待确认容量已满或当前没有可交付记录时返回 -1。
 func (s *consumerState) deliverableIndex(dispatch bool) int {
-	if len(s.queue) == 0 || s.pending >= s.config.MaxPending {
+	if len(s.queue) == 0 || s.keyPrefetch == 0 && s.pending >= s.config.MaxPending {
 		return -1
 	}
 	if !dispatch {
@@ -197,7 +220,8 @@ func (s *consumerState) deliverableIndex(dispatch bool) int {
 	}
 	for index, item := range s.queue {
 		partition := item.record.ConsumerPartition
-		if _, busy := s.dispatching[partition]; busy {
+		active := s.dispatching[partition]
+		if active[item.order] != nil || active[consumerDispatchOrder{}] != nil || !item.order.keyed && len(active) != 0 {
 			continue
 		}
 		if s.deadLetterBlocked[partition] != nil ||
@@ -205,41 +229,45 @@ func (s *consumerState) deliverableIndex(dispatch bool) int {
 			// 自动死信未解决的分区必须保留毒消息位置，直到实际确认或当代责任被撤销。
 			continue
 		}
-		// 每个分区只预取一条，当前记录的字节额度不足时仍可检查其它分区。
-		if s.canRetain(item.size) && item.size <= s.config.MaxBytes-s.dispatchBytes {
+		var reserve int
+		if s.keyPrefetch != 0 {
+			var eligible bool
+			reserve, eligible = s.precedingDispatch(item)
+			if !eligible {
+				continue
+			}
+		}
+		if s.canRetain(item.size+reserve) && item.size+reserve <= s.config.MaxBytes-s.dispatchBytes {
 			return index
 		}
 	}
 	return -1
 }
 
-// finishDispatch 业务作用：业务函数实际返回后归还派发责任，等待中的关闭才可继续。
-// 参数说明：
-// - receipt：该派发实际占用的凭据和所属分区。
-// 返回：无返回值。通知这一代或后续代的等待方可以观察释放。
-func (s *consumerState) finishDispatch(receipt *processingReceipt) {
-	s.mu.Lock()
-	// 撤销分配只取消上下文，必须等原回调真实退出才允许复得此分区的处理权。
-	receipt.dispatching = false
-	s.dispatchBytes -= s.dispatching[receipt.partition]
-	delete(s.dispatching, receipt.partition)
-	s.notify()
-	s.mu.Unlock()
-}
-
-// syncDispatchFetch 业务作用：唯一拉取者让含待交付记录或实际处理中记录的分区暂停原生拉取。
+// syncDispatchFetch 业务作用：唯一拉取者按队列额度、分区屏障和终态保护暂停实际拉取。
 // 参数说明：
 // - paused：上轮已应用到当前 Kafka 客户端的分区集合。
-// 返回：本轮应用后的暂停集合。没有排队记录且没有实际回调的分区可以继续拉取。
+// 返回：本轮应用后的暂停集合。仍有容量并且没有屏障的分区可以继续拉取。
 func (s *consumerState) syncDispatchFetch(paused map[ConsumerPartition]struct{}) map[ConsumerPartition]struct{} {
 	s.mu.Lock()
 	wanted := make(map[ConsumerPartition]struct{}, len(s.queue)+len(s.dispatching)+len(s.deadLetterBlocked))
+	queuedKeys := make(map[ConsumerPartition]int)
 	for _, queued := range s.queue {
-		wanted[queued.record.ConsumerPartition] = struct{}{}
+		partition := queued.record.ConsumerPartition
+		if !queued.order.keyed {
+			wanted[partition] = struct{}{}
+			continue
+		}
+		queuedKeys[partition]++
+		if queuedKeys[partition] >= s.keyPrefetch {
+			wanted[partition] = struct{}{}
+		}
 	}
-	for partition := range s.dispatching {
-		// 原回调仍在运行时保留暂停，避免组重新取得同一分区后积压堵住其它分区。
-		wanted[partition] = struct{}{}
+	for partition, active := range s.dispatching {
+		// 分区屏障仍在运行时保留暂停。同分区其它独立 key 可占用有界等待额度。
+		if active[consumerDispatchOrder{}] != nil {
+			wanted[partition] = struct{}{}
+		}
 	}
 	for partition := range s.deadLetterBlocked {
 		wanted[partition] = struct{}{}

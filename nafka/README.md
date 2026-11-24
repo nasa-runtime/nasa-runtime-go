@@ -46,7 +46,9 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 业务完成一条记录后用 `group.Acknowledge(record)` 本地确认。乱序确认保留在原分区，位点至多推进到首条未确认的可见记录。`group.Commit(ctx, partition)` 发起该分区的实际 Kafka 提交，用返回的收据等待协调器确认。失权后的记录不能推进新分配。提交结果未知时，该消费者停止继续提交并保留真实结果分类。
 
-在 `ConsumerConfig.Routes` 配置 `NewRawConsumerRoute`、`NewJSONConsumerRoute` 或 `NewProtocolConsumerRoute` 生成的路由。`group.DispatchNext(ctx)` 按精确主题和事件选择处理器，再按该路由的固定类型解码。同一分区同一时间只运行一个回调。多个调用可并行处理不同分区，受组的记录、字节和待确认容量约束。处理中的记录拒绝手动确认和死信请求。业务成功且分配仍有效时完成本地确认，随后可通过 `Commit` 提交。无路由、解码失败或处理失败的记录保持未确认，可由调用方处理返回的交付凭据。分配撤销会取消处理上下文，本组句柄再次取得该分区时仍等待原回调实际退出。关闭也等待已经开始的处理函数实际返回。
+在 `ConsumerConfig.Routes` 配置 `NewRawConsumerRoute`、`NewJSONConsumerRoute` 或 `NewProtocolConsumerRoute` 生成的路由。`group.DispatchNext(ctx)` 按精确主题和事件选择处理器，再按该路由的固定类型解码。默认同一分区同一时间只运行一个回调。多个调用可并行处理不同分区，受组的记录、字节和待确认容量约束。处理中的记录拒绝手动确认和死信请求。业务成功且分配仍有效时完成本地确认，随后可通过 `Commit` 提交。无路由、解码失败或处理失败的记录保持未确认，可由调用方处理返回的交付凭据。分配撤销会取消处理上下文，同一顺序域仍由原回调占有至实际退出。关闭也等待已经开始的处理函数实际返回。
+
+为路由调用 `WithExecutionMode(ConsumerKeyOrdered)` 可启用按 key 派发。同分区的不同原始 key 可以并行，同 key 按 Kafka 实际顺序处理。空字节 key 是有效 key。null key、分区有序路由和无法分类的记录会等待分区中的前置记录确认，后续记录也等待该屏障确认。启用按 key 的组通过 `DispatchNext` 领取记录，并为各分区保留有界的等候容量。`Commit` 始终提交该分区已经确认的连续前缀。
 
 配置 `ConsumerConfig.Retry` 可让当前 `DispatchNext` 对业务失败进行有界重试。默认最多三次尝试，间隔 500ms。回调每次获得独立原文副本，`DeliveryAttempt` 与框架写入的 `X-Nasa-Delivery-Attempt` 从 1 递增。等待取消或分配失权时结束本次派发。预算用尽返回 `ErrConsumerRetryExhausted` 并保留未确认的原记录。调用方可以用取得的凭据显式提交死信，死信证据使用实际尝试次数。
 

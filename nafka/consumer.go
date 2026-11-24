@@ -81,6 +81,7 @@ type queuedConsumerRecord struct {
 	size        int
 	leaderEpoch int32
 	topicID     [16]byte
+	order       consumerDispatchOrder
 }
 
 type consumerState struct {
@@ -91,7 +92,8 @@ type consumerState struct {
 	cancel         context.CancelFunc
 	done           chan struct{}
 	requestTimeout time.Duration
-	routes         map[consumerRouteKey]consumerRouteHandler
+	routes         map[consumerRouteKey]ConsumerRoute
+	keyPrefetch    int
 	deadLetter     *deadLetterPlan
 	retry          ConsumerRetryConfig
 
@@ -109,11 +111,12 @@ type consumerState struct {
 	member            groupGeneration
 	progress          map[ConsumerPartition]*partitionProgress
 	pending           int
-	dispatching       map[ConsumerPartition]int
+	dispatching       map[ConsumerPartition]map[consumerDispatchOrder]*processingReceipt
+	handling          int
 	dispatchBytes     int
 	committing        *offsetCommit
 	deadLetterJob     *deadLetterWork
-	deadLetterBlocked map[ConsumerPartition]*processingReceipt
+	deadLetterBlocked map[ConsumerPartition]map[*processingReceipt]struct{}
 	retained          int
 }
 
@@ -131,9 +134,14 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 	if err != nil {
 		return nil, err
 	}
-	routes, err := freezeConsumerRoutes(config.Topics, config.Routes)
+	routes, keyOrdered, err := freezeConsumerRoutes(config.Topics, config.Routes)
 	if err != nil {
 		return nil, err
+	}
+	keyPrefetch := 0
+	if keyOrdered {
+		// 给其它分区留出等待量，避免单热点 key 占满已观察队列。
+		keyPrefetch = max(1, min(config.MaxRecords, config.MaxPending)/2)
 	}
 	config.Routes = nil
 	retry, err := freezeConsumerRetry(config.Retry, len(routes) != 0)
@@ -170,6 +178,7 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 		changed:        make(chan struct{}),
 		requestTimeout: lane.config.RequestTimeout,
 		routes:         routes,
+		keyPrefetch:    keyPrefetch,
 		deadLetter:     deadLetter,
 		retry:          retry,
 	}
@@ -356,7 +365,7 @@ func (s *consumerState) run() {
 	}
 	s.client.CloseAllowingRebalance()
 	s.mu.Lock()
-	for len(s.dispatching) != 0 {
+	for s.handling != 0 {
 		// 用户处理函数可能晚于取消退出；离组以后仍保留原 owner，不能让新组重叠处理。
 		changed := s.changed
 		s.mu.Unlock()
@@ -435,9 +444,10 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 			}
 			return ErrConsume
 		}
-		if len(s.queue) < s.config.MaxRecords && size <= s.config.MaxBytes-s.bytes {
+		if len(s.queue) < s.config.MaxRecords && size <= s.config.MaxBytes-s.bytes &&
+			(s.keyPrefetch == 0 || s.pending < s.config.MaxPending) {
 			// 保有实际分配且额度可用时才复制原文，以防关闭后继续排入业务数据。
-			s.queue = append(s.queue, queuedConsumerRecord{
+			item := queuedConsumerRecord{
 				record: ConsumerRecord{
 					CommittedRecord:   ownCommittedRecord(raw),
 					ConsumerPartition: coordinate,
@@ -446,7 +456,16 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 				size:        size,
 				leaderEpoch: raw.LeaderEpoch,
 				topicID:     topicID,
-			})
+			}
+			if s.keyPrefetch != 0 {
+				item.order = s.dispatchOrder(item.record)
+				// 先登记 Kafka 实际观察顺序。后到的独立 key 即使先完成，也不能跨过原前缀。
+				if err := s.recordProgress(&item); err != nil {
+					s.mu.Unlock()
+					return err
+				}
+			}
+			s.queue = append(s.queue, item)
 			s.bytes += size
 			s.notify()
 			s.mu.Unlock()
@@ -465,7 +484,7 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 // Next 业务作用：从当前分配获取一个有权交付的原始记录，归还被移出的队列额度。
 // 参数说明：
 // - ctx：等待一次记录的范围。
-// 返回：原文与交付代次；无可用记录时等待，关闭、调用取消或组失败时返回分类错误。
+// 返回：原文与交付代次；按 key 路由的组只允许通过 DispatchNext 交付。
 func (g *ConsumerGroup) Next(ctx context.Context) (ConsumerRecord, error) {
 	return g.next(ctx, false)
 }
@@ -483,6 +502,9 @@ func (g *ConsumerGroup) next(ctx context.Context, dispatch bool) (ConsumerRecord
 		return ConsumerRecord{}, ErrConfig
 	}
 	s := g.state
+	if !dispatch && s.keyPrefetch != 0 {
+		return ConsumerRecord{}, ErrConsumerRoute
+	}
 	for {
 		s.mu.Lock()
 		if s.closing || s.source.admission.Load() {
@@ -497,25 +519,24 @@ func (g *ConsumerGroup) next(ctx context.Context, dispatch bool) (ConsumerRecord
 			s.mu.Unlock()
 			return ConsumerRecord{}, err
 		}
-		if dispatch && len(s.dispatching) >= s.config.MaxPending {
+		if dispatch && s.handling >= s.config.MaxPending {
 			s.mu.Unlock()
 			return ConsumerRecord{}, ErrCapacity
 		}
 		if index := s.deliverableIndex(dispatch); index >= 0 {
 			next := s.queue[index]
-			if err := s.recordProgress(&next); err != nil {
-				s.stopLocked(err)
-				s.mu.Unlock()
-				return ConsumerRecord{}, err
-			}
-			if dispatch {
-				// 先登记分区责任再交付，以免同分区的下一个回调与当前处理重叠。
-				if s.dispatching == nil {
-					s.dispatching = make(map[ConsumerPartition]int)
+			if next.record.receipt == nil {
+				if err := s.recordProgress(&next); err != nil {
+					s.stopLocked(err)
+					s.mu.Unlock()
+					return ConsumerRecord{}, err
 				}
-				s.dispatching[next.record.ConsumerPartition] = next.size
-				s.dispatchBytes += next.size
-				next.record.receipt.dispatching = true
+			}
+			receipt := next.record.receipt
+			receipt.delivered = true
+			s.retainEvidence(&next.record, receipt, next.size)
+			if dispatch {
+				s.startDispatch(receipt)
 			}
 			if index == 0 {
 				s.queue[0] = queuedConsumerRecord{}
@@ -568,7 +589,7 @@ func (g *ConsumerGroup) Snapshot() ConsumerSnapshot {
 		Records:       len(s.queue),
 		Bytes:         s.bytes,
 		Pending:       s.pending,
-		Handling:      len(s.dispatching),
+		Handling:      s.handling,
 		RetainedBytes: s.retained,
 		Joined:        !closing && s.partitions != nil,
 		Closing:       closing,

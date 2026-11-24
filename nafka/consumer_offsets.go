@@ -37,6 +37,9 @@ type processingReceipt struct {
 	deadLetter   bool
 	dispatching  bool
 	attempt      uint32
+	order        consumerDispatchOrder
+	size         int
+	delivered    bool
 }
 
 type partitionProgress struct {
@@ -103,7 +106,7 @@ func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord, 
 		// 类型化回调的确认只能由持有本条记录的派发路径根据最终结果完成。
 		return ErrConsumerHandling
 	}
-	if s.deadLetterBlocked[receipt.partition] == receipt {
+	if _, blocked := s.deadLetterBlocked[receipt.partition][receipt]; blocked {
 		// 耗尽策略已要求持久死信，手动确认不能替代实际目标回执。
 		return ErrConsumerDeadLetterRequired
 	}
@@ -127,9 +130,13 @@ func (s *consumerState) acknowledgeReceipt(receipt *processingReceipt) error {
 	}
 	receipt.acknowledged = true
 	s.releaseEvidence(receipt)
-	if s.deadLetterBlocked[receipt.partition] == receipt {
+	blocked := s.deadLetterBlocked[receipt.partition]
+	if _, exists := blocked[receipt]; exists {
 		// 仅该失败记录的真实确认可以解除保护，后到成功不能绕过原毒消息。
-		delete(s.deadLetterBlocked, receipt.partition)
+		delete(blocked, receipt)
+		if len(blocked) == 0 {
+			delete(s.deadLetterBlocked, receipt.partition)
+		}
 	}
 	// 只收缩已确认的连续可见前缀；后到的确认在首个未确认记录之后保留。
 	for len(progress.pending) != 0 && progress.pending[0].acknowledged {
@@ -153,7 +160,7 @@ func (s *consumerState) currentReceipt(record ConsumerRecord) *processingReceipt
 	receipt := record.receipt
 	if receipt == nil || receipt.owner != s || receipt.assignment != s.assignment ||
 		receipt.assignment != record.Assignment || receipt.partition != record.ConsumerPartition ||
-		receipt.offset != record.Offset {
+		receipt.offset != record.Offset || !receipt.delivered {
 		return nil
 	}
 	return receipt
@@ -224,10 +231,10 @@ func (r *OffsetCommitReceipt) Wait(ctx context.Context) (OffsetCommit, error) {
 	return r.state.result, nil
 }
 
-// recordProgress 业务作用：在组锁内登记实际交付的原文，核对同一分区的可见顺序。
+// recordProgress 业务作用：在组锁内登记实际观察到的原文，核对同一分区的可见顺序。
 // 参数说明：
-// - item：受限队列即将交付的原文及原生分区身份。
-// 返回：原文得到不可替换的处理收据；非法次序或无法表示 next-offset 时拒绝。
+// - item：实际 Kafka 原文、原生分区身份及已选的处理顺序域。
+// 返回：原文得到不可替换的处理收据，实际交付前不具备确认权；非法次序时拒绝。
 func (s *consumerState) recordProgress(item *queuedConsumerRecord) error {
 	record := &item.record
 	if record.Offset < 0 || record.Offset == math.MaxInt64 {
@@ -250,8 +257,9 @@ func (s *consumerState) recordProgress(item *queuedConsumerRecord) error {
 		offset:      record.Offset,
 		leaderEpoch: item.leaderEpoch,
 		topicID:     item.topicID,
+		order:       item.order,
+		size:        item.size,
 	}
-	s.retainEvidence(record, receipt, item.size)
 	record.receipt = receipt
 	progress.latest = record.Offset
 	progress.pending = append(progress.pending, receipt)

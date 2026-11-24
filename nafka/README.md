@@ -54,6 +54,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 每页同时受 `MaxRecords`、`MaxBytes` 和 `Timeout` 限制。记录保留真实 offset、时间戳、key、value 和原有顺序的 Kafka 头部。原保留位置失效返回 `ErrDataGap`，主题代次变化返回 `ErrReadIdentity`。
 
+`ObserveReplay(ctx, topics, timestampMillis, timeout)` 对同一来源的全部所选主题执行只读查询。返回按主题和分区排序的保留起点、read_committed LSO、物理 TopicID 以及可选时间命中位置。所有分区共享同一次请求期限，整个范围通过物理复验后才交付。
+
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。
 
 ## 订阅 Kafka 消费组

@@ -1,12 +1,12 @@
 # nagrpc
 
-`nagrpc` 装配标准生成的 gRPC 服务，统一管理 TCP 端口、激活、健康、消息和并发限制。宿主可以在依赖准备期间先占有端口，完成启动条件后再开放 HTTP/2 和业务调用。
+`nagrpc` 装配标准生成的 gRPC 服务，统一管理 TCP 端口、激活、健康、TLS、消息和并发限制。宿主可以在依赖准备期间先占有端口，完成启动条件后再开放 HTTP/2 和业务调用。
 
 ## 绑定与激活
 
 向 `NewServerPlan(cfg, services...)` 提供监听配置与生成代码导出的 `grpc.ServiceDesc`。每个 `Service` 携带该描述和实现其接口的实例。构造时核对服务名、方法路径、实现类型及重复注册，并冻结方法目录。显式设置 `HealthOnly` 可建立仅提供标准健康服务的监听器。
 
-`plan.Bind(ctx)` 占有 TCP 端口，端口 `0` 由操作系统分配。绑定后的 `Snapshot()` 返回实际地址和 `Bound`。`server.Activate(ctx)` 等待监听循环进入接流后才返回成功，同时允许标准健康服务报告 `SERVING`。每个已绑定服务只允许激活一次。当前传输使用明文 HTTP/2，地址由宿主显式选择。
+`plan.Bind(ctx)` 占有 TCP 端口，端口 `0` 由操作系统分配。绑定后的 `Snapshot()` 返回实际地址和 `Bound`。`server.Activate(ctx)` 等待监听循环进入接流后才返回成功，同时允许标准健康服务报告 `SERVING`。每个已绑定服务只允许激活一次。默认使用明文 HTTP/2，地址与传输模式由宿主显式选择。
 
 ```go
 cfg := nagrpc.DefaultServerConfig(netip.MustParseAddrPort("127.0.0.1:9090"))
@@ -26,6 +26,14 @@ if err := server.Activate(ctx); err != nil {
     return err
 }
 ```
+
+## TLS 与客户端身份
+
+使用 `PrepareServerTLS(chainPEM, keyPEM, clientCAPEM, policy)` 准备同代服务端证书链和私钥。传入 `nil` 客户端 CA 启用单向 TLS，传入批准的客户端 CA 启用 mTLS。准备阶段核对 PEM、密钥匹配、服务端证书用途和有效期。每份证书集合最多 1 MiB 和 64 张证书，私钥 PEM 最多 64 KiB。`DefaultTLSLifetimePolicy()` 要求全部链证书至少还剩 24 小时，并允许生效时刻领先 5 分钟。绑定前再次检查时间。`CertificateExpiry()` 返回叶及链上中间证书的最早期限。
+
+静态身份设置到 `ServerConfig.TLS`。需要轮换时，用 `NewTLSAcceptorOwner(initial)` 创建发布句柄并设置到 `ServerConfig.TLSOwner`。发布前先准备候选，再调用 `owner.Publish(candidate)`。新 ClientHello 读取一代证书、私钥和客户端信任根，已建立的连接继续使用原握手的身份。发布保持原认证模式，候选未达生效或剩余期门禁时保留当前快照。宿主根据证书期限准备候选并决定何时退出仍使用旧信任的连接。
+
+加密连接最低 TLS 1.2，强制协商 ALPN `h2`，每次新连接完整验证握手。mTLS 连接由服务端使用批准的客户端 CA 验证。业务 Handler 可调用 `PeerPrincipal(ctx)` 读取真实已验证客户端叶证书的 `sha256:<hex>` 指纹，再据此决定业务权限。单向 TLS 和明文联接没有客户端证书身份。
 
 ## 限制与停机
 

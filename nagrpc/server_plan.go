@@ -40,6 +40,8 @@ type ServerConfig struct {
 	MaxSendMessageBytes    int
 	MaxConcurrentRPCs      int
 	DrainTimeout           time.Duration
+	TLS                    TLSAcceptor
+	TLSOwner               TLSAcceptorOwner
 }
 
 type Service struct {
@@ -86,6 +88,9 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||
 		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout {
 		return nil, ErrServerPlan
+	}
+	if config.TLS.state != nil && config.TLSOwner.current != nil {
+		return nil, ErrTLSConfiguration
 	}
 	if len(services) > MaxServices || config.HealthOnly != (len(services) == 0) {
 		return nil, ErrService
@@ -190,6 +195,14 @@ func (p *ServerPlan) Bind(ctx context.Context) (*Server, error) {
 		return nil, err
 	}
 	plan := p.state
+	identity := plan.config.TLS.state
+	if plan.config.TLSOwner.current != nil {
+		identity = plan.config.TLSOwner.current.Load()
+	}
+	// 冻结计划可延后绑定，开放端口前用当前时刻复验原快照仍有足够有效期。
+	if identity != nil && !identity.validAt(time.Now()) {
+		return nil, ErrTLSConfiguration
+	}
 	state := newBoundServer(plan.config)
 	for i := range plan.services {
 		service := &plan.services[i]
@@ -233,14 +246,18 @@ func newBoundServer(config ServerConfig) *serverState {
 	}
 	s.health.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
 	s.health.SetServingStatus(healthpb.Health_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_NOT_SERVING)
-	s.rpc = grpc.NewServer(
+	options := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(config.MaxReceiveMessageBytes),
 		grpc.MaxSendMsgSize(config.MaxSendMessageBytes),
 		grpc.MaxConcurrentStreams(uint32(config.MaxConcurrentRPCs)),
 		grpc.WaitForHandlers(true),
 		grpc.UnaryInterceptor(s.unaryRPC),
 		grpc.StreamInterceptor(s.streamRPC),
-	)
+	}
+	if transport := serverCredentials(config); transport != nil {
+		options = append(options, grpc.Creds(transport))
+	}
+	s.rpc = grpc.NewServer(options...)
 	healthpb.RegisterHealthServer(s.rpc, s.health)
 	return s
 }

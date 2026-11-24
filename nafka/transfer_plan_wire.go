@@ -124,20 +124,37 @@ func DecodeTransferPlan(archive []byte) (TransferPlan, error) {
 		return TransferPlan{}, ErrTransferPlanCorrupt
 	}
 	replay, err := DecodeReplayPlan(reader.take(int(length)))
-	if err != nil || !bytes.Equal(reader.take(len(transferSpecMagic)), []byte(transferSpecMagic)) {
+	if err != nil {
 		return TransferPlan{}, ErrTransferPlanCorrupt
 	}
-	plan := TransferPlan{Replay: replay}
-	readTransferSpec(&reader, &plan)
-	if reader.failed || len(reader.remaining) != 0 {
+	plan, err := decodeTransferSpecification(reader.remaining)
+	if err != nil {
 		return TransferPlan{}, ErrTransferPlanCorrupt
 	}
+	plan.Replay = replay
 	// 除了完整性，复编码还拒绝重复、重排和任何等价字段的非规范表示。
 	canonical, err := plan.Encode()
 	if err != nil || !bytes.Equal(canonical, archive) {
 		return TransferPlan{}, ErrTransferPlanCorrupt
 	}
 	return plan, nil
+}
+
+// decodeTransferSpecification 业务作用：恢复转发和死信回投共用的目标及路由声明。
+// 参数说明：
+// - encoded：受外层归档约束的完整 NSKTSP01 正文。
+// 返回：尚未绑定来源的共同字段。类型、截断或尾随数据不满足唯一表示时拒绝。
+func decodeTransferSpecification(encoded []byte) (TransferPlan, error) {
+	reader := replayArchiveReader{remaining: encoded}
+	if !bytes.Equal(reader.take(len(transferSpecMagic)), []byte(transferSpecMagic)) {
+		return TransferPlan{}, ErrTransferPlanCorrupt
+	}
+	var fields TransferPlan
+	readTransferSpec(&reader, &fields)
+	if reader.failed || len(reader.remaining) != 0 {
+		return TransferPlan{}, ErrTransferPlanCorrupt
+	}
+	return fields, nil
 }
 
 // readTransferSpec 业务作用：在分配目标、路由和映射前按共同归档约束每个集合的容量。

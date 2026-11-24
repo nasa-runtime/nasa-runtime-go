@@ -17,3 +17,5 @@
 用 `CompileOptions.Baseline` 把已批准描述符加入同一次编译验收。已经取得两份描述符时可以独立调用 `CheckDescriptorCompatibility`。审核保留原全限定消息、枚举、服务和方法，以及既有字段的编号、类型、重复性、oneof 和 presence。删除字段或枚举值需保留原名称或编号。RPC 请求、响应类型与流方向必须保持。
 
 兼容错误可通过 `CompatibilityError.Rule` 读取固定的 `GRPC_COMPAT_*` 分类。字段的业务含义、授权范围和迁移由协议所有者独立验证。
+
+使用 [nagrpc-build 命令行](cmd/nagrpc-build/README.md) 或 `GoArtifact.WriteArchive` 发布完整 ZIP。归档将生成源码、完整二进制描述符和对应 SHA-256 放在一起。目标必须为新文件，父目录需支持本地硬链接。

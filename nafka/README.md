@@ -74,6 +74,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `ForwardHeaders` 沿固定路由保留原业务头并追加转发路径。`ReadTransferTrace` 从 `x-nasa-transfer` 读取原始物理坐标、稳定事件 ID 和有序路径。目标业务可用事件 ID 做幂等处理。路径检查依赖实际资源代次和 Kafka 写入权限，头部摘要用于检测内容变化。
 
+`ReadDltEvidence` 读取死信消息报告的原主题、分区、位点、消费组、原因和失败次数。可选来源名称与集群必须同时存在。历史记录可省略这对扩展字段。部分证据、重复或非规范字段会被拒绝，原坐标的可信性依赖死信主题写权限和实际读取计划。
+
 `StartTransfer` 使用冻结计划指定的目标 lane 转发原文，可连接同一集群或另一集群。每次投递前重新核对目标身份和完整分区，目标 broker 确认后才推进来源 checkpoint。源和目标任一端关闭时都会停止新投递，并等待已接管的 Kafka 交付及源进度确认；回执未知时，恢复仍从最后确认的来源位置开始。
 
 跨 Registry 转发通过 `StartTransferWithRegistries` 绑定已批准的双端名称和读取能力。两端的 schema ID、协议类别和原文 SHA-256 全部匹配后，只替换 Confluent 头中的四字节 ID。墓碑原样转发。缺少实际证据时停止当前任务并保留源进度。

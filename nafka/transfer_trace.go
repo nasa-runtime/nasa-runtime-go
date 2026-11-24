@@ -7,15 +7,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"slices"
-	"strings"
 )
 
 const (
 	// TransferHeader 是原文路径及来源坐标的保留 Kafka 头。
 	TransferHeader = "x-nasa-transfer"
 	// MaxTransferHeaderBytes 是单个路径证据及全部消息头使用的共同字节上限。
-	MaxTransferHeaderBytes = 64 << 10
+	MaxTransferHeaderBytes = maxEvidenceHeaderBytes
 	transferTraceMagic     = "NSKTRH01"
+	maxEvidenceHeaderBytes = 64 << 10
+	maxEvidenceHeaders     = 256
 )
 
 var (
@@ -94,7 +95,7 @@ func (p TransferPlan) ForwardHeaders(record ReplayRecord, destination ConsumerPa
 // - destination：由计划选出的固定目标分区。
 // 返回：保留业务头完整语义的新集合。任何证据或开销违规拒绝副作用。
 func (p TransferPlan) forwardHeaders(record ReplayRecord, destination ConsumerPartition) ([]Header, error) {
-	if !validTransferHeaders(record.Headers) {
+	if !validEvidenceHeaders(record.Headers) {
 		return nil, ErrTransferHeader
 	}
 	current := TransferResource{
@@ -153,7 +154,7 @@ func (p TransferPlan) forwardHeaders(record ReplayRecord, destination ConsumerPa
 		Name:  TransferHeader,
 		Value: encoded,
 	})
-	if !validTransferHeaders(outgoing) {
+	if !validEvidenceHeaders(outgoing) {
 		return nil, ErrTransferHeader
 	}
 	return outgoing, nil
@@ -239,18 +240,18 @@ func (r TransferResource) valid() bool {
 // - name：Kafka 消息头名称。
 // 返回：与共同保留名忽略 ASCII 大小写匹配时为 true。
 func isTransferHeader(name string) bool {
-	return len(name) == len(TransferHeader) && strings.EqualFold(name, TransferHeader)
+	return equalASCIIFold(name, TransferHeader)
 }
 
-// validTransferHeaders 业务作用：限制加入路径前后完整 Kafka 头集合的大小，防止路径使记录无界膨胀。
+// validEvidenceHeaders 业务作用：统一限制带框架证据的完整 Kafka 头集合，防止证据膨胀影响正常处理。
 // 参数说明：
 // - headers：包含重复项和空值的原顺序头集合。
 // 返回：至多 256 项且名称和值不超过共同字节预算时为 true。
-func validTransferHeaders(headers []Header) bool {
-	if len(headers) > 256 {
+func validEvidenceHeaders(headers []Header) bool {
+	if len(headers) > maxEvidenceHeaders {
 		return false
 	}
-	remaining := MaxTransferHeaderBytes
+	remaining := maxEvidenceHeaderBytes
 	for _, header := range headers {
 		if len(header.Name) > remaining || len(header.Value) > remaining-len(header.Name) {
 			return false

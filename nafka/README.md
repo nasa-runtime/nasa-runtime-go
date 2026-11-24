@@ -78,6 +78,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `EncodeConfluent` 为业务已编码正文添加 Confluent 的五字节线路头。`DecodeConfluent` 在使用正文前核对 schema ID 白名单和正文上限，返回借用的原始 codec 字节。白名单由业务按对应 Registry 配置。Kafka 墓碑直接使用 nil，非 nil 空切片可以编码为带 schema ID 的零长度正文。
 
+`NewConfluentSchemaRegistry` 在独立连接池上按 ID 查读 schema。远程 Registry 使用 HTTPS，回环地址可使用 HTTP。可独立设置 Basic 或 Bearer 认证、调用期限、并发和响应字节额度。查询保留部署基址路径，拒绝重定向和带外部引用的定义。用完后调用 `Close(ctx)` 等待实际请求退出。
+
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。
 
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。

@@ -40,7 +40,17 @@ func (s *serverState) unaryRPC(ctx context.Context, request any, _ *grpc.UnarySe
 	if expired := callContextError(ctx); expired != nil {
 		return nil, expired
 	}
-	return reply, err
+	if err != nil {
+		return reply, err
+	}
+	size, err := protobufPayloadSize(reply)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := reservation.beginSendBytes(size); err != nil {
+		return nil, err
+	}
+	return reply, nil
 }
 
 // streamRPC 业务作用：为真实流生命期保留共享总容量，并把健康订阅绑定到节点的健康撤销。

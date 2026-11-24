@@ -3,6 +3,8 @@ package nagrpc
 import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/protoadapt"
 )
 
 const (
@@ -59,4 +61,66 @@ func (r *callReservation) replaceReceiveBytes(bytes uint64) error {
 	s.inflightBytes = used + bytes
 	r.receiveBytes = bytes
 	return nil
+}
+
+// protobufPayloadSize 业务作用：在进入 gRPC 编码器之前确定生成消息的应用字节上限。
+// 参数说明：
+// - message：本次发送的生成 protobuf 消息。
+// 返回：成功时交付编码大小。不能按标准 protobuf 序列化规则会计时拒绝发送。
+func protobufPayloadSize(message any) (uint64, error) {
+	switch value := message.(type) {
+	case proto.Message:
+		return uint64(proto.Size(value)), nil
+	case protoadapt.MessageV1:
+		return uint64(proto.Size(protoadapt.MessageV2Of(value))), nil
+	case nil:
+		return 0, nil
+	default:
+		return 0, status.Error(codes.Internal, "gRPC requires a protobuf payload")
+	}
+}
+
+// beginSendBytes 业务作用：在编码和压缩前复验单条上限，并在共享预算内保留新旧发送权重。
+// 参数说明：
+// - payloadBytes：待发送 protobuf 消息的未压缩编码大小。
+// 返回：接受时返回本次新增权重，失败时原发送和接收权重保持有效。
+func (r *callReservation) beginSendBytes(payloadBytes uint64) (uint64, error) {
+	s := r.owner
+	if payloadBytes > uint64(s.config.MaxSendMessageBytes) {
+		return 0, status.Error(codes.ResourceExhausted, "gRPC send message exceeds server limit")
+	}
+	charge := 2 * payloadBytes
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.stage == callReleased {
+		return 0, status.Error(codes.Canceled, "gRPC call ended")
+	}
+	// 新消息进入编码前先承担可能同时存在的编码与压缩权重，不能占用别的调用已经持有的额度。
+	if charge > s.config.RPC.MaxInflightMessageBytes-s.inflightBytes {
+		return 0, status.Error(codes.ResourceExhausted, "gRPC message budget exhausted")
+	}
+	s.inflightBytes += charge
+	r.sendBytes += charge
+	return charge, nil
+}
+
+// completeSendBytes 业务作用：根据底层实际接手结果推进流发送权重，保留当前投递责任。
+// 参数说明：
+// - charge：本次 SendMsg 在编码前取得的新增权重。
+// - accepted：gRPC 是否成功接手本次写入。
+// 返回：成功后保留最新权重，失败后归还本次权重并继续保留前一条直到原流终止。
+func (r *callReservation) completeSendBytes(charge uint64, accepted bool) {
+	s := r.owner
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.stage == callReleased {
+		return
+	}
+	remove := charge
+	if accepted {
+		// 只有底层收下下一条消息，上一条的预算才移交给原 gRPC 发送队列的流控。
+		remove = r.sendBytes - charge
+	}
+	r.sendBytes -= remove
+	s.inflightBytes -= remove
 }

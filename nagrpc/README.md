@@ -57,7 +57,9 @@ if err := server.Activate(ctx); err != nil {
 
 `RPC.StreamMessages` 独立限制单条流的接收和发送。默认每个方向最多 100 万条消息与 16 GiB 应用字节。接收使用 grpc-go 记录的解压 payload 长度，发送按 protobuf 序列化大小在写出前核对。任何一端超限会终止原流并返回 `ResourceExhausted`。
 
-`RPC.MaxInflightMessageBytes` 设置本监听器共享的接收在途额度，默认 128 MiB，上限 1 GiB。单次请求在解码前预留，流式调用在开始读取时预留。预留同时覆盖单条编码与解压上限，解码返回后按实际解压字节计量。后续接收或最终退出归还上一条消息的额度。容量用尽立即返回 `ResourceExhausted`。`Snapshot().InflightMessageBytes` 显示当前预留与实际接收权重。
+`RPC.MaxInflightMessageBytes` 设置本监听器共享的收发在途额度，默认 128 MiB，上限 1 GiB。单次请求在解码前预留，流式调用在开始读取时预留。接收预留同时覆盖编码与解压上限，解码结束后按实际解压字节计量。下一次读取或终态归还上一条接收权重。
+
+单次与流式响应先核对未压缩 protobuf 大小，再按编码和压缩权重取得发送额度。流控阻塞期间保留正在发送和上一条消息的权重。新消息被底层接手后归还旧权重，终态再归还剩余额度。容量用尽立即返回 `ResourceExhausted`。`Snapshot().InflightMessageBytes` 显示当前由框架计量的收发权重。
 
 `RPC.StreamIdleTimeout` 默认 5 分钟。完整接收或写出的消息刷新整体空闲时钟，阻塞的读和写各有独立期限。仅客户端流读到 EOF 后，业务可以在绝对期限内继续聚合。之后阻塞的响应写入仍受空闲期限约束。空闲期限到达后解除等待，客户端收到 `DeadlineExceeded`，Handler 可以通过上下文取得空闲原因。
 

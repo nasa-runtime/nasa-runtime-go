@@ -33,6 +33,7 @@ type callReservation struct {
 	stream       *streamMessageBudget
 	stage        callStage
 	receiveBytes uint64
+	sendBytes    uint64
 	decodedBytes int
 }
 
@@ -181,7 +182,7 @@ func (r *callReservation) releaseLocked() {
 	r.stage = callReleased
 	s := r.owner
 	s.active--
-	s.inflightBytes -= r.receiveBytes
+	s.inflightBytes -= r.receiveBytes + r.sendBytes
 	if r.method != nil {
 		r.method.active--
 	}

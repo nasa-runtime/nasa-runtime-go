@@ -8,8 +8,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/protoadapt"
 )
 
 // StreamMessageLimits 控制一次流式 RPC 两个方向累计接收和发送的应用消息与字节。
@@ -106,30 +104,30 @@ func (s *messageLimitedStream) SendMsg(message any) (err error) {
 	if err := callContextError(s.Context()); err != nil {
 		return err
 	}
-	budget := s.reservation.stream
+	reservation := s.reservation
+	budget := reservation.stream
 	if err := budget.idle.begin(false); err != nil {
 		return err
 	}
 	defer func() {
 		err = s.endIO(false, err)
 	}()
-	var payload proto.Message
-	switch value := message.(type) {
-	case proto.Message:
-		payload = value
-	case protoadapt.MessageV1:
-		payload = protoadapt.MessageV2Of(value)
-	case nil:
-	default:
-		return budget.reject(status.Error(codes.Internal, "gRPC stream requires a protobuf payload"))
+	amount, err := protobufPayloadSize(message)
+	if err != nil {
+		return budget.reject(err)
 	}
-	amount := uint64(proto.Size(payload))
 	limit := budget.limits
 	// 在交给传输之前拒绝超限，避免已经发给对端的消息无法撤回。
 	if err := budget.sent.check(amount, limit.MaxSentMessages, limit.MaxSentBytes, "send"); err != nil {
 		return budget.reject(err)
 	}
-	if err := s.ServerStream.SendMsg(message); err != nil {
+	charge, err := reservation.beginSendBytes(amount)
+	if err != nil {
+		return budget.reject(err)
+	}
+	err = s.ServerStream.SendMsg(message)
+	reservation.completeSendBytes(charge, err == nil)
+	if err != nil {
 		return err
 	}
 	budget.sent.messages++

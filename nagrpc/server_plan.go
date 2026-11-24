@@ -104,10 +104,14 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 	if config.RPC.StreamIdleTimeout == 0 {
 		config.RPC.StreamIdleTimeout = defaultStreamIdleTimeout
 	}
+	if config.RPC.MaxInflightMessageBytes == 0 {
+		config.RPC.MaxInflightMessageBytes = defaultInflightMessageBytes
+	}
 	if !config.Listen.IsValid() || config.MaxReceiveMessageBytes < 1 || config.MaxReceiveMessageBytes > MaxMessageBytes ||
 		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > MaxMessageBytes ||
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||
-		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid() || !config.RPC.valid() {
+		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid() ||
+		!config.RPC.valid(config.MaxReceiveMessageBytes) {
 		return nil, ErrServerPlan
 	}
 	if config.TLS.state != nil && config.TLSOwner.current != nil {

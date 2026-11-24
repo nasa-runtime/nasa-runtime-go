@@ -27,11 +27,12 @@ type Server struct {
 }
 
 type Snapshot struct {
-	Address         netip.AddrPort
-	Phase           Phase
-	OpenConnections int
-	ActiveRPCs      int
-	Forced          bool
+	Address              netip.AddrPort
+	Phase                Phase
+	OpenConnections      int
+	ActiveRPCs           int
+	InflightMessageBytes uint64
+	Forced               bool
 }
 
 type serverState struct {
@@ -50,6 +51,7 @@ type serverState struct {
 	calls         sync.WaitGroup
 	phase         Phase
 	active        int
+	inflightBytes uint64
 	connections   map[net.Addr]*acceptedConnection
 	methods       map[string]*methodAdmission
 	shapes        map[string]bool
@@ -134,7 +136,7 @@ func (n *Server) Wait(ctx context.Context) error {
 	}
 }
 
-// Snapshot 业务作用：从同一状态临界区观察实际监听地址、生命周期、TCP 所有权及正在承担的 RPC 责任。
+// Snapshot 业务作用：从同一状态临界区观察监听地址、生命周期、TCP、RPC 与在途消息字节。
 // 参数说明: 无。
 // 返回：独立快照。Forced 表示排干期限已触发传输取消，在途计数持续保留到处理器退出。
 func (n *Server) Snapshot() (Snapshot, error) {
@@ -145,11 +147,12 @@ func (n *Server) Snapshot() (Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return Snapshot{
-		Address:         s.address,
-		Phase:           s.phase,
-		OpenConnections: len(s.connections),
-		ActiveRPCs:      s.active,
-		Forced:          s.forced,
+		Address:              s.address,
+		Phase:                s.phase,
+		OpenConnections:      len(s.connections),
+		ActiveRPCs:           s.active,
+		InflightMessageBytes: s.inflightBytes,
+		Forced:               s.forced,
 	}, nil
 }
 

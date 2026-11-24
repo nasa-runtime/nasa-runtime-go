@@ -21,12 +21,11 @@ type StreamMessageLimits struct {
 }
 
 type streamMessageBudget struct {
-	limits       StreamMessageLimits
-	terminate    context.CancelCauseFunc
-	idle         *streamIdleWindow
-	receivedSize int
-	received     directionBudget
-	sent         directionBudget
+	limits    StreamMessageLimits
+	terminate context.CancelCauseFunc
+	idle      *streamIdleWindow
+	received  directionBudget
+	sent      directionBudget
 }
 
 type directionBudget struct {
@@ -36,7 +35,7 @@ type directionBudget struct {
 
 type messageLimitedStream struct {
 	grpc.ServerStream
-	budget        *streamMessageBudget
+	reservation   *callReservation
 	pauseAfterEOF bool
 }
 
@@ -70,22 +69,26 @@ func (s *messageLimitedStream) RecvMsg(message any) (err error) {
 	if err := callContextError(s.Context()); err != nil {
 		return err
 	}
-	budget := s.budget
+	reservation := s.reservation
+	budget := reservation.stream
 	if err := budget.idle.begin(true); err != nil {
 		return err
 	}
 	defer func() {
 		err = s.endIO(true, err)
 	}()
-	budget.receivedSize = -1
+	if err := reservation.reserveReceiveBytes(); err != nil {
+		return budget.reject(err)
+	}
 	if err := s.ServerStream.RecvMsg(message); err != nil {
+		_ = reservation.replaceReceiveBytes(0)
 		return err
 	}
-	if budget.receivedSize < 0 {
-		return budget.reject(status.Error(codes.Internal, "gRPC stream receive size is unavailable"))
+	if err := reservation.acceptDecodedBytes(); err != nil {
+		return budget.reject(err)
 	}
 	limit := budget.limits
-	amount := uint64(budget.receivedSize)
+	amount := uint64(reservation.decodedBytes)
 	// 解码成功才有应用字节证据，超出范围的消息不能由生成的 Recv 交付给 Handler。
 	if err := budget.received.check(amount, limit.MaxReceivedMessages, limit.MaxReceivedBytes, "receive"); err != nil {
 		return budget.reject(err)
@@ -103,7 +106,7 @@ func (s *messageLimitedStream) SendMsg(message any) (err error) {
 	if err := callContextError(s.Context()); err != nil {
 		return err
 	}
-	budget := s.budget
+	budget := s.reservation.stream
 	if err := budget.idle.begin(false); err != nil {
 		return err
 	}
@@ -118,7 +121,7 @@ func (s *messageLimitedStream) SendMsg(message any) (err error) {
 		payload = protoadapt.MessageV2Of(value)
 	case nil:
 	default:
-		return s.budget.reject(status.Error(codes.Internal, "gRPC stream requires a protobuf payload"))
+		return budget.reject(status.Error(codes.Internal, "gRPC stream requires a protobuf payload"))
 	}
 	amount := uint64(proto.Size(payload))
 	limit := budget.limits
@@ -141,7 +144,7 @@ func (s *messageLimitedStream) SendMsg(message any) (err error) {
 // 返回：先发生的期限或取消保持有效，其余情况下保留原 I/O 结果。
 func (s *messageLimitedStream) endIO(receive bool, err error) error {
 	aggregating := receive && s.pauseAfterEOF && errors.Is(err, io.EOF)
-	if idleErr := s.budget.idle.end(receive, err == nil, aggregating); idleErr != nil {
+	if idleErr := s.reservation.stream.idle.end(receive, err == nil, aggregating); idleErr != nil {
 		return idleErr
 	}
 	return err

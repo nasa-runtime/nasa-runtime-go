@@ -159,9 +159,7 @@ func (s *serverState) HandleRPC(ctx context.Context, event stats.RPCStats) {
 	case *stats.Begin:
 		reservation.startDecoding()
 	case *stats.InPayload:
-		if reservation.stream != nil {
-			reservation.stream.receivedSize = event.Length
-		}
+		reservation.decodedBytes = event.Length
 	case *stats.End:
 		reservation.finish()
 	}

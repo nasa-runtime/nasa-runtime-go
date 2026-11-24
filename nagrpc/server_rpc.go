@@ -29,7 +29,11 @@ func (s *healthStream) Context() context.Context {
 // - handler：生成服务绑定的实际调用入口。
 // 返回：期限内交付原业务回复或错误，迟到回复返回期限或取消结局。
 func (s *serverState) unaryRPC(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	if _, err := s.claimCall(ctx); err != nil {
+	reservation, err := s.claimCall(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := reservation.acceptDecodedBytes(); err != nil {
 		return nil, err
 	}
 	reply, err := handler(ctx, request)
@@ -64,7 +68,7 @@ func (s *serverState) streamRPC(service any, stream grpc.ServerStream, info *grp
 	}
 	err = handler(service, &messageLimitedStream{
 		ServerStream:  stream,
-		budget:        reservation.stream,
+		reservation:   reservation,
 		pauseAfterEOF: info.IsClientStream && !info.IsServerStream,
 	})
 	if expired := callContextError(ctx); expired != nil {
@@ -76,8 +80,9 @@ func (s *serverState) streamRPC(service any, stream grpc.ServerStream, info *grp
 // admitRPC 业务作用：在同一节点锁内复验激活资格、全局容量、方法容量和方法速率。
 // 参数说明：
 // - path：实际生成方法的规范路径。
+// - receiveBytes：进入一元解码前需要立即获得的接收预留，流到实际读取时再获得。
 // 返回：受理时交付需要保留到 Handler 结束的可选方法额度。停止或容量耗尽返回固定拒绝。
-func (s *serverState) admitRPC(path string) (*methodAdmission, error) {
+func (s *serverState) admitRPC(path string, receiveBytes uint64) (*methodAdmission, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// 停机先于所有后续受理，无论请求来自新连接或已经建立的 HTTP/2 连接。
@@ -86,6 +91,9 @@ func (s *serverState) admitRPC(path string) (*methodAdmission, error) {
 	}
 	if s.active == s.config.MaxConcurrentRPCs {
 		return nil, status.Error(codes.ResourceExhausted, "server RPC capacity exhausted")
+	}
+	if receiveBytes > s.config.RPC.MaxInflightMessageBytes-s.inflightBytes {
+		return nil, status.Error(codes.ResourceExhausted, "gRPC message budget exhausted")
 	}
 	method := s.methods[path]
 	if method != nil {
@@ -99,6 +107,7 @@ func (s *serverState) admitRPC(path string) (*methodAdmission, error) {
 		method.active++
 	}
 	s.active++
+	s.inflightBytes += receiveBytes
 	s.calls.Add(1)
 	return method, nil
 }

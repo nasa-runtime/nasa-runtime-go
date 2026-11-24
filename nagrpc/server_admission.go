@@ -10,10 +10,11 @@ import (
 
 // RPCLimits 为受理的调用设置总时长、流空闲和累计消息预算。
 type RPCLimits struct {
-	UnaryTimeout      time.Duration
-	MaxStreamDuration time.Duration
-	StreamIdleTimeout time.Duration
-	StreamMessages    StreamMessageLimits
+	UnaryTimeout            time.Duration
+	MaxStreamDuration       time.Duration
+	StreamIdleTimeout       time.Duration
+	StreamMessages          StreamMessageLimits
+	MaxInflightMessageBytes uint64
 }
 
 type callStage uint8
@@ -26,11 +27,13 @@ const (
 )
 
 type callReservation struct {
-	owner  *serverState
-	method *methodAdmission
-	cancel context.CancelFunc
-	stream *streamMessageBudget
-	stage  callStage
+	owner        *serverState
+	method       *methodAdmission
+	cancel       context.CancelFunc
+	stream       *streamMessageBudget
+	stage        callStage
+	receiveBytes uint64
+	decodedBytes int
 }
 
 type callReservationKey struct{}
@@ -40,20 +43,23 @@ type callReservationKey struct{}
 // 返回：一元调用默认 30 秒，流式调用默认 1 小时且双向消息与字节预算分别计量。
 func defaultRPCLimits() RPCLimits {
 	return RPCLimits{
-		UnaryTimeout:      30 * time.Second,
-		MaxStreamDuration: time.Hour,
-		StreamIdleTimeout: defaultStreamIdleTimeout,
-		StreamMessages:    defaultStreamMessageLimits(),
+		UnaryTimeout:            30 * time.Second,
+		MaxStreamDuration:       time.Hour,
+		StreamIdleTimeout:       defaultStreamIdleTimeout,
+		StreamMessages:          defaultStreamMessageLimits(),
+		MaxInflightMessageBytes: defaultInflightMessageBytes,
 	}
 }
 
 // valid 业务作用：保证一元与流式时长使用可表示的硬上限，阻止无限期占用生产额度。
-// 参数说明: 无。
-// 返回：一元不超过 5 分钟、流不超过 7 天、流空闲不超过 1 小时且累计预算有效时返回 true。
-func (limits RPCLimits) valid() bool {
+// 参数说明：
+// - maxReceive：需要在绑定前保证至少能解码一条的单消息上限。
+// 返回：执行期限、累计预算和至少一条消息的共享预留均有效时返回 true。
+func (limits RPCLimits) valid(maxReceive int) bool {
 	return limits.UnaryTimeout > 0 && limits.UnaryTimeout <= 5*time.Minute &&
 		limits.MaxStreamDuration > 0 && limits.MaxStreamDuration <= 7*24*time.Hour &&
-		limits.StreamIdleTimeout > 0 && limits.StreamIdleTimeout <= time.Hour && limits.StreamMessages.valid()
+		limits.StreamIdleTimeout > 0 && limits.StreamIdleTimeout <= time.Hour && limits.StreamMessages.valid() &&
+		limits.MaxInflightMessageBytes >= receiveEnvelope(maxReceive) && limits.MaxInflightMessageBytes <= maxInflightMessageBytes
 }
 
 // reserveCall 业务作用：在读入消息前申请合计和方法容量，并让原传输使用同一个执行期限。
@@ -66,7 +72,11 @@ func (s *serverState) reserveCall(ctx context.Context, path string, streaming bo
 	if err := callContextError(ctx); err != nil {
 		return ctx, err
 	}
-	method, err := s.admitRPC(path)
+	var receiveBytes uint64
+	if !streaming {
+		receiveBytes = receiveEnvelope(s.config.MaxReceiveMessageBytes)
+	}
+	method, err := s.admitRPC(path, receiveBytes)
 	if err != nil {
 		return ctx, err
 	}
@@ -76,9 +86,11 @@ func (s *serverState) reserveCall(ctx context.Context, path string, streaming bo
 	}
 	timed, cancel := context.WithTimeout(ctx, budget)
 	reservation := &callReservation{
-		owner:  s,
-		method: method,
-		cancel: cancel,
+		owner:        s,
+		method:       method,
+		cancel:       cancel,
+		receiveBytes: receiveBytes,
+		decodedBytes: -1,
 	}
 	if streaming {
 		var terminate context.CancelCauseFunc
@@ -169,6 +181,7 @@ func (r *callReservation) releaseLocked() {
 	r.stage = callReleased
 	s := r.owner
 	s.active--
+	s.inflightBytes -= r.receiveBytes
 	if r.method != nil {
 		r.method.active--
 	}

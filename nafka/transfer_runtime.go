@@ -34,6 +34,7 @@ type transferProcessor struct {
 	identity    ReplayIdentityProvider
 	topics      []string
 	routes      map[ConsumerPartition]ConsumerPartition
+	schemas     *transferSchemaResolver
 
 	mu        sync.Mutex
 	delivered uint64
@@ -51,6 +52,36 @@ type transferProcessor struct {
 // 返回：由两端管理的异步转发句柄。无效的路由、正文策略、关闭或容量不足在登记时拒绝。
 func (s *Source) StartTransfer(ctx context.Context, plan TransferPlan, destination *Source, store CheckpointStore,
 	sourceIdentity, destinationIdentity ReplayIdentityProvider) (*TransferHandle, error) {
+	return s.startTransfer(ctx, plan, destination, store, sourceIdentity, destinationIdentity, nil)
+}
+
+// StartTransferWithRegistries 业务作用：按批准的 Confluent 映射启动拥有两端实际 Registry 能力的转发。
+// 参数说明：
+// - ctx：本次登记的调用期限。
+// - plan：冻结的来源、目标、明确路由及 schema ID 策略。
+// - destination：负责实际目标发布和关停的来源。
+// - store：本次稳定任务的独占持久存储。
+// - sourceIdentity：可选来源资源代次目录。
+// - destinationIdentity：可选目标资源代次目录。
+// - registries：匹配计划名称的来源及目标 Registry 读取能力。
+// 返回：两端共同管理的转发句柄。实际 ID、类型及定义未能证明时不向目标投递。
+func (s *Source) StartTransferWithRegistries(ctx context.Context, plan TransferPlan, destination *Source, store CheckpointStore,
+	sourceIdentity, destinationIdentity ReplayIdentityProvider, registries TransferRegistries) (*TransferHandle, error) {
+	return s.startTransfer(ctx, plan, destination, store, sourceIdentity, destinationIdentity, &registries)
+}
+
+// startTransfer 业务作用：绑定两端管理责任与冻结处理语义，统一原文和映射策略的准入。
+// 参数说明：
+// - ctx：本次登记期限。
+// - plan：完整范围、目的地及处理合同。
+// - destination：实际目标发布来源。
+// - store：任务共享 checkpoint。
+// - sourceIdentity：可选来源资源目录。
+// - destinationIdentity：可选目标资源目录。
+// - registries：映射策略必须提供的双端 Registry 绑定。
+// 返回：已登记的唯一转发任务；任何冻结授权或两端责任不完整时拒绝。
+func (s *Source) startTransfer(ctx context.Context, plan TransferPlan, destination *Source, store CheckpointStore,
+	sourceIdentity, destinationIdentity ReplayIdentityProvider, registries *TransferRegistries) (*TransferHandle, error) {
 	if s == nil || s.state == nil || destination == nil || destination.state == nil {
 		return nil, ErrClosed
 	}
@@ -61,8 +92,12 @@ func (s *Source) StartTransfer(ctx context.Context, plan TransferPlan, destinati
 		return nil, err
 	}
 	target := destination.state
-	if plan.Replay.SourceID != s.state.name || plan.Target.SourceID != target.name || plan.PayloadPolicy.Kind != TransferPayloadOpaque {
+	if plan.Replay.SourceID != s.state.name || plan.Target.SourceID != target.name {
 		return nil, ErrTransferContract
+	}
+	schemas, err := newTransferSchemaResolver(plan.PayloadPolicy, registries)
+	if err != nil {
+		return nil, err
 	}
 	lane := target.lanes[plan.Target.Lane]
 	if lane == nil {
@@ -88,6 +123,7 @@ func (s *Source) StartTransfer(ctx context.Context, plan TransferPlan, destinati
 		identity:    destinationIdentity,
 		topics:      topics,
 		routes:      routes,
+		schemas:     schemas,
 	}
 	// 先锁定目标的登记额度，直到来源和目标均可观测到同一任务，关停不能漏掉未绑定的责任。
 	target.transferMu.Lock()
@@ -127,6 +163,24 @@ func (h *SourceHandle) StartTransfer(ctx context.Context, plan TransferPlan, des
 		return nil, ErrClosed
 	}
 	return h.source.StartTransfer(ctx, plan, destination.source, store, sourceIdentity, destinationIdentity)
+}
+
+// StartTransferWithRegistries 业务作用：通过命名来源执行具有独立双端 Registry 证据的转发。
+// 参数说明：
+// - ctx：本次登记期限。
+// - plan：固定来源、目的地与映射合同。
+// - destination：实际承担转发结果的目标句柄。
+// - store：任务的独占持久存储。
+// - sourceIdentity：可选实时来源资源目录。
+// - destinationIdentity：可选实时目标资源目录。
+// - registries：经批准的双端 Registry 读能力。
+// 返回：目标和来源共管的实际任务句柄，缺失任一角色时拒绝。
+func (h *SourceHandle) StartTransferWithRegistries(ctx context.Context, plan TransferPlan, destination *SourceHandle, store CheckpointStore,
+	sourceIdentity, destinationIdentity ReplayIdentityProvider, registries TransferRegistries) (*TransferHandle, error) {
+	if h == nil || destination == nil {
+		return nil, ErrClosed
+	}
+	return h.source.StartTransferWithRegistries(ctx, plan, destination.source, store, sourceIdentity, destinationIdentity, registries)
 }
 
 // Fingerprint 业务作用：将目标成功合同绑定到来源 checkpoint 领取和恢复。
@@ -177,6 +231,12 @@ func (p *transferProcessor) send(ctx context.Context, record ReplayRecord) error
 	timeout := min(10*time.Second, p.lane.config.RequestTimeout)
 	wait, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// 同一预算覆盖 schema 证据、目标物理复验和接管。未经双端证明的正文不能到达生产 lane。
+	value, err := p.schemas.rewrite(wait, record.Value, p.lane.config.MaxRecordBytes)
+	if err != nil {
+		return err
+	}
+	record.Value = value
 	// 每次物理发送重新核对完整目标，之前取得的路径或已成功回执不能继续授权新记录。
 	if err := p.verifyTarget(wait, timeout); err != nil {
 		return err

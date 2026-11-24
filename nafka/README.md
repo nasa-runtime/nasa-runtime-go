@@ -32,6 +32,10 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `ObservePartition(ctx, topic, partition)` 查询显式允许的 Kafka 主题和分区，返回 broker 的集群 ID、主题 ID、分区总数、保留起点及已提交末尾 LSO。查询不加入消费组或提交位点；前后两次元数据须确认同一主题和分区代次。每个来源同一时间保留一个观测，调用已有观测时返回 `ErrObservationBusy`。
 
+`ReadCommittedPage(ctx, plan)` 按所提供的集群 ID、主题 ID 和分区数读取同一物理主题。首请求可省略 `StartOffset` 和 `EndOffset`，使用本轮保留起点和 LSO。续页须将上一页的 `NextOffset` 和 `EndOffset` 分别传为起点和固定结束位置。只有 `NextOffset == EndOffset` 才表示读完该范围。事务中止记录及控制标记不进入原文列表，已扫描到的空洞可推进继续位置。
+
+每页同时受 `MaxRecords`、`MaxBytes` 和 `Timeout` 限制。记录保留真实 offset、时间戳、key、value 和原有顺序的 Kafka 头部。原保留位置失效返回 `ErrDataGap`，主题代次变化返回 `ErrReadIdentity`。
+
 ## 原始记录与真实回执
 
 `Submit(ctx, record)` 在调用时复制已准入数据。Kafka 的 null 和显式空字节保持区别，重复的业务头按输入顺序发送。默认事件是 `DEFAULT`，由 `X-Nasa-Event` 传递。业务头不得使用框架保留字段。显式 `Partition` 固定目的分区。普通非 null key 按 Kafka murmur2 路由，无 key 时由客户端为批次选择分区。

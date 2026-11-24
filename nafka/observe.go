@@ -46,6 +46,18 @@ type sourceObservation struct {
 	client *kgo.Client
 }
 
+type observationLease struct {
+	source         *sourceState
+	client         *kgo.Client
+	done           chan struct{}
+	requestTimeout time.Duration
+}
+
+type partitionEvidence struct {
+	bounds PartitionObservation
+	leader partitionIdentity
+}
+
 // ObservePartition 业务作用：从当前固定来源读已提交范围，并复验原物理主题和分区代次。
 // 参数说明：
 // - ctx：包括所有网络往返的同一等待范围。
@@ -53,29 +65,49 @@ type sourceObservation struct {
 // - partition：主题内的确切非负分区。
 // 返回：实际 ClusterID、TopicID、保留起点和已提交 LSO。证据不完整、代次变化或关闭时不返回局部范围。
 func (s *Source) ObservePartition(ctx context.Context, topic string, partition int32) (PartitionObservation, error) {
+	lease, err := s.acquireObservation(ctx, topic, partition)
+	if err != nil {
+		return PartitionObservation{}, err
+	}
+	defer lease.release()
+	ctx, cancel := context.WithTimeout(ctx, min(lease.requestTimeout, 5*time.Minute))
+	defer cancel()
+	result, err := inspectPartition(ctx, lease.client, topic, partition)
+	if err := lease.checkOutcome(ctx, err); err != nil {
+		return PartitionObservation{}, err
+	}
+	return result.bounds, nil
+}
+
+// acquireObservation 业务作用：在同一来源范围内预留一次只读 Kafka 查询或分页责任。
+// 参数说明：
+// - ctx：取得查询资格前的取消范围。
+// - topic：来源配置明确允许的主题。
+// - partition：候选分区编号，持有资格后查询实际拓扑。
+// 返回：原来源的独立观测客户端及必须归还的资格，关闭、超额或源范围错配时拒绝。
+func (s *Source) acquireObservation(ctx context.Context, topic string, partition int32) (observationLease, error) {
 	if s == nil || s.state == nil {
-		return PartitionObservation{}, ErrClosed
+		return observationLease{}, ErrClosed
 	}
 	if ctx == nil {
-		return PartitionObservation{}, ErrConfig
+		return observationLease{}, ErrConfig
 	}
 	if err := ctx.Err(); err != nil {
-		return PartitionObservation{}, err
+		return observationLease{}, err
 	}
 	state := s.state
 	lane := state.lanes[DefaultLane].state
 	if _, ok := lane.topics[topic]; !ok || partition < 0 || partition >= 4096 {
-		return PartitionObservation{}, ErrRecord
+		return observationLease{}, ErrRecord
 	}
 	observer := &state.observation
 	observer.mu.Lock()
+	defer observer.mu.Unlock()
 	if state.admission.Load() {
-		observer.mu.Unlock()
-		return PartitionObservation{}, ErrClosed
+		return observationLease{}, ErrClosed
 	}
 	if observer.done != nil {
-		observer.mu.Unlock()
-		return PartitionObservation{}, ErrObservationBusy
+		return observationLease{}, ErrObservationBusy
 	}
 	// 同一来源只允许一个实时观测占用其 Kafka 客户端；关闭时等待查询实际归还。
 	client := observer.client
@@ -87,33 +119,47 @@ func (s *Source) ObservePartition(ctx context.Context, topic string, partition i
 			kgo.SeedBrokers(lane.config.Brokers...),
 			kgo.DialTimeout(networkTimeout),
 			kgo.RequestTimeoutOverhead(networkTimeout),
+			kgo.BrokerMaxReadBytes(72<<20),
 		)
 		if err != nil {
-			observer.mu.Unlock()
-			return PartitionObservation{}, ErrObservation
+			return observationLease{}, ErrObservation
 		}
 		observer.client = client
 	}
 	done := make(chan struct{})
 	observer.done = done
-	observer.mu.Unlock()
-	defer func() {
-		observer.mu.Lock()
-		close(done)
-		observer.done = nil
-		observer.mu.Unlock()
-	}()
+	return observationLease{
+		source:         state,
+		client:         client,
+		done:           done,
+		requestTimeout: lane.config.RequestTimeout,
+	}, nil
+}
 
-	ctx, cancel := context.WithTimeout(ctx, min(lane.config.RequestTimeout, 5*time.Minute))
-	defer cancel()
-	result, err := inspectPartition(ctx, client, topic, partition)
-	if state.admission.Load() {
-		return PartitionObservation{}, ErrClosed
+// release 业务作用：在原生查询和结果处理均已结束后归还本次只读责任。
+// 参数说明: 无。
+// 返回：无返回值。允许下一次观测取得额度，或者让正在关闭的来源完成。
+func (l observationLease) release() {
+	o := &l.source.observation
+	o.mu.Lock()
+	close(l.done)
+	o.done = nil
+	o.mu.Unlock()
+}
+
+// checkOutcome 业务作用：在对外发布只读结果前复验来源是否仍开放并且本次预算有效。
+// 参数说明：
+// - ctx：当前只读操作的共同截止范围。
+// - result：查询得到的分类错误。
+// 返回：优先报告来源关闭和等待结束，其余情况返回原结果。
+func (l observationLease) checkOutcome(ctx context.Context, result error) error {
+	if l.source.admission.Load() {
+		return ErrClosed
 	}
-	if ctx.Err() != nil {
-		return PartitionObservation{}, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return result, err
+	return result
 }
 
 // close 业务作用：在来源关闭准入后释放独立观测连接，并等待正在执行的查询交还实际责任。
@@ -153,40 +199,43 @@ func (h *SourceHandle) ObservePartition(ctx context.Context, topic string, parti
 // - topic：唯一观察的主题。
 // - partition：唯一观察的分区。
 // 返回：完整且在查询前后相容的分区证据，其余情况返回错误。
-func inspectPartition(ctx context.Context, client *kgo.Client, topic string, partition int32) (PartitionObservation, error) {
+func inspectPartition(ctx context.Context, client *kgo.Client, topic string, partition int32) (partitionEvidence, error) {
 	before, err := readTopicIdentity(ctx, client, topic)
 	if err != nil {
-		return PartitionObservation{}, err
+		return partitionEvidence{}, err
 	}
 	if partition >= int32(len(before.partitions)) {
-		return PartitionObservation{}, ErrRecord
+		return partitionEvidence{}, ErrRecord
 	}
 	epoch := before.partitions[partition].epoch
 	begin, err := readCommittedOffset(ctx, client, topic, partition, epoch, -2)
 	if err != nil {
-		return PartitionObservation{}, err
+		return partitionEvidence{}, err
 	}
 	end, err := readCommittedOffset(ctx, client, topic, partition, epoch, -1)
 	if err != nil {
-		return PartitionObservation{}, err
+		return partitionEvidence{}, err
 	}
 	after, err := readTopicIdentity(ctx, client, topic)
 	if err != nil {
-		return PartitionObservation{}, err
+		return partitionEvidence{}, err
 	}
 	// 名称相同无法证明主题未删除重建，分区位置也不能跨 leader 代次拼接。
 	if before.cluster != after.cluster || before.topicID != after.topicID ||
 		!slices.Equal(before.partitions, after.partitions) || begin > end {
-		return PartitionObservation{}, ErrTopologyChanged
+		return partitionEvidence{}, ErrTopologyChanged
 	}
-	return PartitionObservation{
-		ClusterID:       before.cluster,
-		TopicID:         before.topicID,
-		Topic:           topic,
-		Partition:       partition,
-		PartitionCount:  int32(len(before.partitions)),
-		BeginningOffset: begin,
-		StableEndOffset: end,
+	return partitionEvidence{
+		bounds: PartitionObservation{
+			ClusterID:       before.cluster,
+			TopicID:         before.topicID,
+			Topic:           topic,
+			Partition:       partition,
+			PartitionCount:  int32(len(before.partitions)),
+			BeginningOffset: begin,
+			StableEndOffset: end,
+		},
+		leader: before.partitions[partition],
 	}, nil
 }
 

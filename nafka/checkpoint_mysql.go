@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +22,8 @@ type MySQLCheckpointStore struct {
 	namespace string
 	timeout   time.Duration
 	slots     chan struct{}
+	ownsDB    bool
+	closed    atomic.Bool
 }
 
 // NewMySQLCheckpointStore 业务作用：固定共享 checkpoint 的 MySQL 数据库、命名空间和物理会话额度。
@@ -123,6 +126,9 @@ func (s *MySQLCheckpointStore) ready(ctx context.Context) error {
 	if s == nil || s.db == nil || s.slots == nil {
 		return ErrCheckpointConfig
 	}
+	if s.closed.Load() {
+		return ErrCheckpointClosed
+	}
 	return checkpointContext(ctx)
 }
 
@@ -141,6 +147,9 @@ func (s *MySQLCheckpointStore) open(ctx context.Context) (*sql.Conn, error) {
 		<-s.slots
 		if wait := ctx.Err(); wait != nil {
 			return nil, wait
+		}
+		if s.closed.Load() {
+			return nil, ErrCheckpointClosed
 		}
 		return nil, ErrCheckpointIO
 	}

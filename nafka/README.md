@@ -64,6 +64,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `NewMySQLCheckpointStore(db, database, namespace, timeout, capacity)` 在应用配置好认证、传输和默认库的 MySQL 连接池上管理共享 checkpoint。`Initialize(ctx)` 显式建立共同 InnoDB 表并核对持久设置。`Load(ctx, taskID)` 验证实际 MySQL 节点、表结构和 NSKCP001 正文后返回对应命名空间的确认进度。`Claim` 使用专用会话取得命名锁，`Advance` 在同一 SQL 中核对实际连接编号、锁归属和完整旧正文。存储适用于单一可写节点，主节点切换时由部署环境撤销旧节点写入权限。
 
+`OpenMySQLCheckpointStore(endpoint, namespace, timeout, capacity)` 接受单个 `mysql://` TCP 端点与预建数据库。TLS 默认 `VERIFY_IDENTITY`。可通过 `ssl-ca` 指定私有 CA，并成对配置 `ssl-cert` 和 `ssl-key` 提供客户端身份。仅显式 `ssl-mode=DISABLED` 允许明文连接。完成任务并归还 lease 后调用 `Close()`，释放存储管理的连接池。
+
 `StartReplay(ctx, plan, store, identity, processor)` 在固定范围内读取已提交原文，处理器声明的指纹必须等于冻结计划。省略 `identity` 时按实际 Kafka TopicID 核对资源代次。任务独立于线上组，按计划的限速、分区并行度和在途容量处理。只有回调成功或物理扫描确认空洞后才持久推进。目标副作用与 checkpoint 属于各自系统，回放重开时处理器应按来源物理坐标幂等处理。
 
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。

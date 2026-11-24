@@ -11,8 +11,25 @@ var ErrCapacity = errors.New("nadisc: service observation capacity exhausted")
 
 // ProviderSnapshot 提供一次完整的后端观察和实际证据等级。
 type ProviderSnapshot struct {
-	Instances []Instance
-	Evidence  EvidenceKind
+	Instances    []Instance
+	Evidence     EvidenceKind
+	ChangeCursor string // 可选的原响应等待游标，不参与成员身份和路由授权。
+}
+
+// ChangeWaiter 是发现源可选的变更提醒能力，由连接从最后一次完整成功的同服务游标开始等待。
+type ChangeWaiter interface {
+	// ChangeWaitTimeout 业务作用：声明实际长等待的一次预算，区别于普通完整查询。
+	// 参数说明: 无。
+	// 返回：正的固定期限。零值表示当前来源仅轮询。
+	ChangeWaitTimeout() time.Duration
+
+	// AwaitChanges 业务作用：等待同一来源和同一服务可能发生的变化，促使 owner 重新完整读取。
+	// 参数说明：
+	// - ctx：该次等待的总预算，失去需求或下一轮完整查询时可能取消。
+	// - service：提交完整快照时的原服务名。
+	// - cursor：该次快照返回的不透明游标。
+	// 返回：有变更提示或服务端等待结束时成功。权限、证据或其它失败按发现错误表达。返回前等待实际工作退出。
+	AwaitChanges(ctx context.Context, service, cursor string) error
 }
 
 // Provider 是具名连接使用的固定发现源。
@@ -35,30 +52,38 @@ type ConnectionOptions struct {
 	MaxBackoff           time.Duration // 零值为三十秒。
 	MaxServices          int           // 零值为 128。
 	MaxConcurrentQueries int           // 零值最多同时查询八个服务。
+	MaxConcurrentWatches int           // 零值最多同时等待八个服务的通知。
 }
 
 // Connection 持有一个 qualifier 内的共享查询、实际 provider 调用和关闭责任。
 type Connection struct {
-	mu       sync.Mutex
-	provider Provider
-	name     string
-	options  ConnectionOptions
-	ctx      context.Context
-	cancel   context.CancelFunc
-	queries  chan struct{}
-	done     chan struct{}
-	services map[string]*serviceWatch
-	workers  int
-	closed   bool
+	mu          sync.Mutex
+	provider    Provider
+	change      ChangeWaiter
+	changeLimit time.Duration
+	name        string
+	options     ConnectionOptions
+	ctx         context.Context
+	cancel      context.CancelFunc
+	queries     chan struct{}
+	watches     chan struct{}
+	done        chan struct{}
+	services    map[string]*serviceWatch
+	workers     int
+	closed      bool
 }
 
 type serviceWatch struct {
-	name        string
-	observation *Observation
-	updated     chan struct{}
-	wake        chan struct{}
-	borrowers   int
-	idleSince   time.Time
+	name           string
+	observation    *Observation
+	updated        chan struct{}
+	wake           chan struct{}
+	borrowers      int
+	idleSince      time.Time
+	idleCleared    bool
+	demandRevision uint64
+	cancelWatch    context.CancelFunc
+	pending        *changeWait // 仅由该服务的实际查询任务访问。
 }
 
 // Watch 保留一个服务的观察需求，可以等待、读取并以原观察提交。
@@ -105,22 +130,37 @@ func NewConnection(name string, provider Provider, options ConnectionOptions) (*
 	if options.MaxConcurrentQueries == 0 {
 		options.MaxConcurrentQueries = min(options.MaxServices, 8)
 	}
+	if options.MaxConcurrentWatches == 0 {
+		options.MaxConcurrentWatches = min(options.MaxServices, 8)
+	}
 	if options.MaxServices < 1 || options.MaxServices > 4096 || options.MaxConcurrentQueries < 1 || options.MaxConcurrentQueries > options.MaxServices ||
+		options.MaxConcurrentWatches < 1 || options.MaxConcurrentWatches > options.MaxServices ||
 		options.PollInterval < 10*time.Millisecond || options.PollInterval > time.Hour || options.RequestTimeout < 10*time.Millisecond ||
 		options.RequestTimeout > time.Hour || options.IdleTimeout < 10*time.Millisecond || options.IdleTimeout > time.Hour ||
 		options.InitialBackoff < 10*time.Millisecond || options.MaxBackoff < options.InitialBackoff || options.MaxBackoff > time.Hour {
 		return nil, ErrConfig
 	}
+	change, _ := provider.(ChangeWaiter)
+	var changeLimit time.Duration
+	if change != nil {
+		changeLimit = change.ChangeWaitTimeout()
+		if changeLimit < 0 || changeLimit > 2*time.Hour {
+			return nil, ErrConfig
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Connection{
-		provider: provider,
-		name:     name,
-		options:  options,
-		ctx:      ctx,
-		cancel:   cancel,
-		queries:  make(chan struct{}, options.MaxConcurrentQueries),
-		done:     make(chan struct{}),
-		services: make(map[string]*serviceWatch),
+		provider:    provider,
+		change:      change,
+		changeLimit: changeLimit,
+		name:        name,
+		options:     options,
+		ctx:         ctx,
+		cancel:      cancel,
+		queries:     make(chan struct{}, options.MaxConcurrentQueries),
+		watches:     make(chan struct{}, options.MaxConcurrentWatches),
+		done:        make(chan struct{}),
+		services:    make(map[string]*serviceWatch),
 	}, nil
 }
 
@@ -191,6 +231,9 @@ func (c *Connection) borrow(ctx context.Context, service string) (*Watch, <-chan
 		c.services[service] = slot
 		c.workers++
 		go c.run(slot)
+	}
+	if slot.borrowers == 0 && !slot.idleSince.IsZero() && time.Since(slot.idleSince) >= c.options.IdleTimeout {
+		c.clearIdleEvidence(slot)
 	}
 	slot.borrowers++
 	if slot.borrowers == 1 {
@@ -368,6 +411,12 @@ func (w *Watch) Close() {
 	slot.borrowers--
 	if slot.borrowers == 0 {
 		slot.idleSince = time.Now()
+		slot.idleCleared = false
+		slot.demandRevision++
+		if slot.cancelWatch != nil {
+			// 最后一位消费者离开时立即取消阻塞读取，实际任务仍由观察 owner 等待。
+			slot.cancelWatch()
+		}
 		slot.notify()
 	}
 	c.mu.Unlock()

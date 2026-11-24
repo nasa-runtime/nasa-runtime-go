@@ -13,9 +13,11 @@ import (
 // 返回：连接关闭或空闲回收后退出；实际 provider 栈退出前保持任务和并发责任。
 func (c *Connection) run(slot *serviceWatch) {
 	defer c.finishWatch(slot)
+	defer c.finishChangeWait(slot)
 	backoff, delay := c.options.InitialBackoff, time.Duration(0)
 	for c.awaitDemand(slot, time.Now().Add(delay)) {
-		if c.query(slot) {
+		if cursor, ok := c.query(slot); ok {
+			c.startChangeWait(slot, cursor)
 			delay, backoff = c.options.PollInterval, c.options.InitialBackoff
 			continue
 		}
@@ -25,7 +27,7 @@ func (c *Connection) run(slot *serviceWatch) {
 	}
 }
 
-// awaitDemand 业务作用：等待有消费者且查询节拍到达，或者在无人观察到期后回收原槽。
+// awaitDemand 业务作用：同时等待周期回读和当次通知，失去消费者后等待原任务退出及空闲回收。
 // 参数说明：
 // - slot：本任务独占的服务槽。
 // - due：最近一轮完成时冻结的下一次允许查询时刻。
@@ -43,23 +45,49 @@ func (c *Connection) awaitDemand(slot *serviceWatch, due time.Time) bool {
 		if slot.borrowers == 0 {
 			next = slot.idleSince.Add(c.options.IdleTimeout)
 			if !now.Before(next) {
-				// 清空资格后才释放服务索引。相同名称的新需求不能沿用旧观察。
-				slot.observation.Close()
-				delete(c.services, slot.name)
-				c.mu.Unlock()
-				return false
+				// 先撤销过期的空闲证据。旧等待未实际返回时保持原槽，防止同一服务重复开流。
+				if slot.pending == nil {
+					slot.observation.Close()
+					delete(c.services, slot.name)
+					c.mu.Unlock()
+					return false
+				}
+				c.clearIdleEvidence(slot)
+				next = now.Add(time.Hour)
 			}
-		} else if !now.Before(due) {
+		} else if slot.idleCleared || !now.Before(due) {
+			slot.idleCleared = false
 			c.mu.Unlock()
+			if pending := slot.pending; pending != nil {
+				// 周期回读可越过已取消的旧等待。旧任务保留原额度，迟到通知不参与新的证据。
+				pending.superseded = true
+				pending.cancel()
+			}
 			return true
 		}
 		c.mu.Unlock()
+		var changed <-chan Failure
+		if slot.pending != nil {
+			changed = slot.pending.done
+		}
 		timer.Reset(next.Sub(now))
 		select {
 		case <-c.ctx.Done():
 			return false
 		case <-slot.wake:
 		case <-timer.C:
+		case failure := <-changed:
+			if c.consumeChangeWait(slot, failure) {
+				if failure != 0 {
+					due = time.Now().Add(c.options.InitialBackoff)
+				} else {
+					// 快速连续通知需有限节拍，空等待自然结束也交由完整回读确认。
+					woken := time.Now().Add(min(c.options.PollInterval, 100*time.Millisecond))
+					if woken.Before(due) {
+						due = woken
+					}
+				}
+			}
 		}
 	}
 }
@@ -67,13 +95,13 @@ func (c *Connection) awaitDemand(slot *serviceWatch, due time.Time) bool {
 // query 业务作用：用同一轮次预算排队及读取，超时撤销成功资格但不提前归还实际查询槽。
 // 参数说明：
 // - slot：当前服务和其唯一发布域。
-// 返回：完整结果被采用时为 true；超时、撤权或不完整结局更新相应证据后为 false。
-func (c *Connection) query(slot *serviceWatch) bool {
+// 返回：被采用的完整结果的可选等待游标及成功标志；失败更新证据后返回 false。
+func (c *Connection) query(slot *serviceWatch) (string, bool) {
 	ctx, cancel := context.WithTimeout(c.ctx, c.options.RequestTimeout)
 	defer cancel()
 	round, err := slot.observation.Begin(ctx)
 	if err != nil {
-		return false
+		return "", false
 	}
 	notify := sync.OnceFunc(func() {
 		c.signalUpdate(slot)
@@ -94,7 +122,7 @@ func (c *Connection) query(slot *serviceWatch) bool {
 		}()
 	case <-ctx.Done():
 		_ = round.Fail(FailureTemporary)
-		return false
+		return "", false
 	}
 	c.mu.Lock()
 	cause := ctx.Err()
@@ -105,25 +133,25 @@ func (c *Connection) query(slot *serviceWatch) bool {
 		if cause != nil {
 			_ = round.Fail(FailureTemporary)
 		}
-		return false
+		return "", false
 	}
 	snapshot, failure := c.observeProvider(ctx, slot.name)
 	if ctx.Err() != nil {
 		// 迟到的完整集合不能续期，原 worker 在调用真实返回后才能推进下一轮。
 		_ = round.Fail(FailureTemporary)
-		return false
+		return "", false
 	}
 	if failure != 0 {
 		_ = round.Fail(failure)
-		return false
+		return "", false
 	}
 	if err := round.Publish(snapshot.Instances, snapshot.Evidence); err != nil {
 		if ctx.Err() != nil {
 			_ = round.Fail(FailureTemporary)
 		}
-		return false
+		return "", false
 	}
-	return true
+	return snapshot.ChangeCursor, true
 }
 
 // observeProvider 业务作用：将查询异常限制到既定失败类别，避免任意提供者错误被当作完整证据。

@@ -125,6 +125,7 @@ func (p *Provider) ObserveIndexed(ctx context.Context, service string) (nadisc.P
 	if err := ctx.Err(); err != nil {
 		return nadisc.ProviderSnapshot{}, 0, err
 	}
+	result.ChangeCursor = strconv.FormatUint(index, 10)
 	return result, index, nil
 }
 

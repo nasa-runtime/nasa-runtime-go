@@ -28,6 +28,21 @@ func (p *Provider) ChangeWaitTimeout() time.Duration {
 	return p.options.Timeout + 2*p.options.BlockingWait
 }
 
+// AwaitChanges 业务作用：让共享发现连接使用本来源完整快照的索引等待通知，下一轮仍进行一致读。
+// 参数说明：
+// - ctx：共享观察器的本次等待期限。
+// - service：返回该游标的同一授权别名。
+// - cursor：由本来源交付的无符号 Consul 索引文本。
+// 返回：取得有效索引通知时成功。非法游标、权限和实际传输错误保留原分类。
+func (p *Provider) AwaitChanges(ctx context.Context, service, cursor string) error {
+	index, err := strconv.ParseUint(cursor, 10, 64)
+	if err != nil {
+		return nadisc.ErrEvidence
+	}
+	_, err = p.WaitForChange(ctx, service, index)
+	return err
+}
+
 // WaitForChange 业务作用：以同一服务的完整一致读索引等待 Consul 通知，避免从阻塞应答刷新业务健康。
 // 参数说明：
 // - ctx：调用方的等待和取消预算。

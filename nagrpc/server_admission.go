@@ -8,10 +8,11 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// RPCLimits 为开始受理的单次和流式调用分别设置服务端总时长。
+// RPCLimits 为受理的调用设置总时长、流空闲和累计消息预算。
 type RPCLimits struct {
 	UnaryTimeout      time.Duration
 	MaxStreamDuration time.Duration
+	StreamIdleTimeout time.Duration
 	StreamMessages    StreamMessageLimits
 }
 
@@ -41,16 +42,18 @@ func defaultRPCLimits() RPCLimits {
 	return RPCLimits{
 		UnaryTimeout:      30 * time.Second,
 		MaxStreamDuration: time.Hour,
+		StreamIdleTimeout: defaultStreamIdleTimeout,
 		StreamMessages:    defaultStreamMessageLimits(),
 	}
 }
 
 // valid 业务作用：保证一元与流式时长使用可表示的硬上限，阻止无限期占用生产额度。
 // 参数说明: 无。
-// 返回：一元期限不超过 5 分钟、流期限不超过 7 天且双向累计预算有效时返回 true。
+// 返回：一元不超过 5 分钟、流不超过 7 天、流空闲不超过 1 小时且累计预算有效时返回 true。
 func (limits RPCLimits) valid() bool {
 	return limits.UnaryTimeout > 0 && limits.UnaryTimeout <= 5*time.Minute &&
-		limits.MaxStreamDuration > 0 && limits.MaxStreamDuration <= 7*24*time.Hour && limits.StreamMessages.valid()
+		limits.MaxStreamDuration > 0 && limits.MaxStreamDuration <= 7*24*time.Hour &&
+		limits.StreamIdleTimeout > 0 && limits.StreamIdleTimeout <= time.Hour && limits.StreamMessages.valid()
 }
 
 // reserveCall 业务作用：在读入消息前申请合计和方法容量，并让原传输使用同一个执行期限。
@@ -83,7 +86,9 @@ func (s *serverState) reserveCall(ctx context.Context, path string, streaming bo
 		reservation.stream = &streamMessageBudget{
 			limits:    s.config.RPC.StreamMessages,
 			terminate: terminate,
+			idle:      newStreamIdleWindow(timed, terminate, s.config.RPC.StreamIdleTimeout),
 		}
+		timed = streamDeadlineContext{Context: timed}
 	}
 	// 传输可能在分派解码前结束，回调只回收尚未交给 gRPC 实际处理的预约。
 	context.AfterFunc(timed, reservation.abandon)
@@ -129,6 +134,7 @@ func (r *callReservation) abandon() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r.stage == callReserved {
+		r.stopTimers()
 		r.releaseLocked()
 	}
 }
@@ -143,6 +149,16 @@ func (r *callReservation) finish() {
 		r.releaseLocked()
 	}
 	s.mu.Unlock()
+	r.stopTimers()
+}
+
+// stopTimers 业务作用：原预约终止时关闭绝对期限和流空闲时钟。
+// 参数说明: 无。
+// 返回：计时不再推进，已发生的首个退出原因仍保留。
+func (r *callReservation) stopTimers() {
+	if r.stream != nil {
+		r.stream.idle.stop()
+	}
 	r.cancel()
 }
 

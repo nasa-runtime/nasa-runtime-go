@@ -101,6 +101,9 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 	if config.RPC.StreamMessages == (StreamMessageLimits{}) {
 		config.RPC.StreamMessages = defaultStreamMessageLimits()
 	}
+	if config.RPC.StreamIdleTimeout == 0 {
+		config.RPC.StreamIdleTimeout = defaultStreamIdleTimeout
+	}
 	if !config.Listen.IsValid() || config.MaxReceiveMessageBytes < 1 || config.MaxReceiveMessageBytes > MaxMessageBytes ||
 		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > MaxMessageBytes ||
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||

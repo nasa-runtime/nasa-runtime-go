@@ -2,6 +2,8 @@ package nagrpc
 
 import (
 	"context"
+	"errors"
+	"io"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -21,6 +23,7 @@ type StreamMessageLimits struct {
 type streamMessageBudget struct {
 	limits       StreamMessageLimits
 	terminate    context.CancelCauseFunc
+	idle         *streamIdleWindow
 	receivedSize int
 	received     directionBudget
 	sent         directionBudget
@@ -33,7 +36,8 @@ type directionBudget struct {
 
 type messageLimitedStream struct {
 	grpc.ServerStream
-	budget *streamMessageBudget
+	budget        *streamMessageBudget
+	pauseAfterEOF bool
 }
 
 // defaultStreamMessageLimits 业务作用：为长时间流式调用提供有界的双向累计用量。
@@ -62,11 +66,17 @@ func (limits StreamMessageLimits) valid() bool {
 // 参数说明：
 // - message：由生成代码提供的本次解码目标。
 // 返回：EOF 和传输错误保留原语义，累计超限时终止原流并返回 ResourceExhausted。
-func (s *messageLimitedStream) RecvMsg(message any) error {
+func (s *messageLimitedStream) RecvMsg(message any) (err error) {
 	if err := callContextError(s.Context()); err != nil {
 		return err
 	}
 	budget := s.budget
+	if err := budget.idle.begin(true); err != nil {
+		return err
+	}
+	defer func() {
+		err = s.endIO(true, err)
+	}()
 	budget.receivedSize = -1
 	if err := s.ServerStream.RecvMsg(message); err != nil {
 		return err
@@ -89,10 +99,17 @@ func (s *messageLimitedStream) RecvMsg(message any) error {
 // 参数说明：
 // - message：业务准备投递到原流的 protobuf 消息。
 // 返回：成功写出后计入实际方向额度。超限时先终止原流，再返回 ResourceExhausted。
-func (s *messageLimitedStream) SendMsg(message any) error {
+func (s *messageLimitedStream) SendMsg(message any) (err error) {
 	if err := callContextError(s.Context()); err != nil {
 		return err
 	}
+	budget := s.budget
+	if err := budget.idle.begin(false); err != nil {
+		return err
+	}
+	defer func() {
+		err = s.endIO(false, err)
+	}()
 	var payload proto.Message
 	switch value := message.(type) {
 	case proto.Message:
@@ -103,7 +120,6 @@ func (s *messageLimitedStream) SendMsg(message any) error {
 	default:
 		return s.budget.reject(status.Error(codes.Internal, "gRPC stream requires a protobuf payload"))
 	}
-	budget := s.budget
 	amount := uint64(proto.Size(payload))
 	limit := budget.limits
 	// 在交给传输之前拒绝超限，避免已经发给对端的消息无法撤回。
@@ -116,6 +132,19 @@ func (s *messageLimitedStream) SendMsg(message any) error {
 	budget.sent.messages++
 	budget.sent.bytes += amount
 	return nil
+}
+
+// endIO 业务作用：结束原方向的等待，将有效消息或客户端流读取 EOF 投影到空闲时钟。
+// 参数说明：
+// - receive：刚结束的 I/O 是否是接收。
+// - err：原传输及消息预算合并后的 I/O 结果。
+// 返回：先发生的期限或取消保持有效，其余情况下保留原 I/O 结果。
+func (s *messageLimitedStream) endIO(receive bool, err error) error {
+	aggregating := receive && s.pauseAfterEOF && errors.Is(err, io.EOF)
+	if idleErr := s.budget.idle.end(receive, err == nil, aggregating); idleErr != nil {
+		return idleErr
+	}
+	return err
 }
 
 // check 业务作用：判断下一条完整消息是否还在独立方向的累计边界内。

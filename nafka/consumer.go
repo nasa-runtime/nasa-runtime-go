@@ -29,16 +29,17 @@ const (
 
 // ConsumerConfig 确定当前来源的唯一消费组、订阅范围、起点和原文队列容量。
 type ConsumerConfig struct {
-	Group      string
-	Topics     []string
-	Start      ConsumerStart
-	MaxRecords int
-	MaxBytes   int
-	MaxPending int
-	Routes     []ConsumerRoute
-	DeadLetter *DeadLetterConfig
-	Retry      *ConsumerRetryConfig
-	Unmatched  ConsumerRecordPolicy
+	Group         string
+	Topics        []string
+	Start         ConsumerStart
+	MaxRecords    int
+	MaxBytes      int
+	MaxPending    int
+	Routes        []ConsumerRoute
+	DeadLetter    *DeadLetterConfig
+	Retry         *ConsumerRetryConfig
+	Unmatched     ConsumerRecordPolicy
+	InvalidRecord ConsumerRecordPolicy
 }
 
 // ConsumerGroup 拥有绑定到单个 Kafka 来源的订阅组。
@@ -140,7 +141,7 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 	if err != nil {
 		return nil, err
 	}
-	if config.Unmatched != ConsumerRecordReport && len(routes) == 0 {
+	if (config.Unmatched != ConsumerRecordReport || config.InvalidRecord != ConsumerRecordReport) && len(routes) == 0 {
 		return nil, ErrConfig
 	}
 	keyPrefetch := 0
@@ -158,7 +159,8 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 	if err != nil {
 		return nil, err
 	}
-	if (retry.DeadLetterOnExhaustion || config.Unmatched == ConsumerRecordDeadLetter) && deadLetter == nil {
+	if deadLetter == nil && (retry.DeadLetterOnExhaustion ||
+		config.Unmatched == ConsumerRecordDeadLetter || config.InvalidRecord == ConsumerRecordDeadLetter) {
 		return nil, ErrConfig
 	}
 	config.DeadLetter = nil
@@ -244,7 +246,7 @@ func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}) (Co
 	if group == "" || !utf8.ValidString(group) || blankEvent(group) || len(group) > 1024 ||
 		group[0] <= 0x20 || group[len(group)-1] <= 0x20 || strings.ContainsRune(group, 0) ||
 		len(config.Topics) == 0 || len(config.Topics) > 256 || config.Start > ConsumerCommitted ||
-		config.Unmatched > ConsumerRecordDeadLetter {
+		config.Unmatched > ConsumerRecordDeadLetter || config.InvalidRecord > ConsumerRecordDeadLetter {
 		return ConsumerConfig{}, ErrConfig
 	}
 	if config.MaxRecords == 0 {

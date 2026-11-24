@@ -52,7 +52,9 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 为路由调用 `WithAckMode(ConsumerAckManual)` 时，回调在当前记录上调用 `record.Acknowledge()`。该操作只标记本次尝试，回调成功且实际分配仍有效时才完成本地确认。调用退出后确认槽封存，每次重试获得新槽。回调成功但缺少确认会返回 `ErrConsumerAckMissing`，并计入已启用的普通失败预算。
 
-`ConsumerConfig.Unmatched` 决定如何处理没有注册路由的事件。零值 `ConsumerRecordReport` 返回 `ErrConsumerRoute` 并保留原凭据。选择 `ConsumerRecordSkip` 时本地确认并返回 `ErrConsumerSkipped`；选择 `ConsumerRecordHalt` 时暂停该分区，由调用方明确处置原凭据；选择 `ConsumerRecordDeadLetter` 时须配置死信，取得实际目标回执才确认来源。
+`ConsumerConfig.Unmatched` 决定如何处理没有注册路由的事件。零值 `ConsumerRecordReport` 返回 `ErrConsumerRoute` 并保留原凭据。`ConsumerRecordSkip` 本地确认并返回 `ErrConsumerSkipped`。`ConsumerRecordHalt` 暂停该分区，由调用方明确处置原凭据。`ConsumerRecordDeadLetter` 要求配置死信，取得实际目标回执才确认来源。
+
+`ConsumerConfig.InvalidRecord` 对无效线路头、编解码声明错配、确定性解码失败和类型拒绝的 Kafka null 使用相同四种处置。派发结果保留原线路或解码错误，确定性输入错误不进入业务重试。转入死信的记录保留原始字节和头，原因字段为 `invalid-record`。
 
 配置 `ConsumerConfig.Retry` 可让当前 `DispatchNext` 对业务失败进行有界重试。默认最多三次尝试，间隔 500ms。回调每次获得独立原文副本，`DeliveryAttempt` 与框架写入的 `X-Nasa-Delivery-Attempt` 从 1 递增。等待取消或分配失权时结束本次派发。预算用尽返回 `ErrConsumerRetryExhausted` 并保留未确认的原记录。调用方可以用取得的凭据显式提交死信，死信证据使用实际尝试次数。
 

@@ -175,10 +175,6 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 		return ConsumerRecord{}, err
 	}
 	defer s.finishDispatch(record.receipt)
-	declaration, err := ParseWireRoute(record.Headers)
-	if err != nil {
-		return record, err
-	}
 	assignment, err := s.dispatchAuthority(record)
 	if err != nil {
 		return record, err
@@ -187,12 +183,19 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	defer cancel()
 	stop := context.AfterFunc(assignment, cancel)
 	defer stop()
+	declaration, err := ParseWireRoute(record.Headers)
+	if err != nil {
+		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, err)
+	}
 	route := s.routes[consumerRouteKey{topic: record.Topic, event: declaration.Event()}]
 	if route.handle == nil {
 		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.Unmatched, DeadLetterUnmatched, ErrConsumerRoute)
 	}
 	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, route)
 	if err != nil {
+		if errors.Is(err, ErrPayloadFormat) || errors.Is(err, ErrPayloadDecoding) || errors.Is(err, ErrTombstone) {
+			return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, err)
+		}
 		var reason DeadLetterReason
 		switch {
 		case errors.Is(err, ErrConsumerRequestDeadLetter):

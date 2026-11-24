@@ -39,7 +39,7 @@ func (a *ordinaryAdmission) closed() bool {
 // 返回：未知先保留待核对再关闭所有新准入，不重放命令、不撤销真实责任或清除已确认回执；元数据注销不能清除此账本。
 func protectOrdinaryUnknown(ctx context.Context, err error) {
 	if !fanoutMonitorUnsettled(err) && err != ErrRunStartUnknown &&
-		err != ErrRegistryGCUnknown &&
+		err != ErrRegistryGCUnknown && err != ErrTombstoneRetirementUnknown &&
 		err != ErrRunRenewUnknown &&
 		err != ErrRunFinishUnknown &&
 		err != ErrRunDeferUnknown &&

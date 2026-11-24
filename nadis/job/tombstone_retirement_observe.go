@@ -30,6 +30,10 @@ func (s *layoutState) observeTombstoneRetirement(result TombstoneRetirementResul
 	if err == ErrLayoutContext || err == context.Canceled || err == context.DeadlineExceeded {
 		return
 	}
+	switch err {
+	case ErrRuntimeNodeStopped, errTombstoneSelectionRead, ErrLayoutMismatch, ErrRuntimeProfileMismatch, ErrLayoutUnconfirmed:
+		return
+	}
 	if err == ErrSourceBusy {
 		if d := s.tombstoneRetirementBusy.Failure(); d.Emit {
 			jobLogger.Warn("RedisJob tombstone retirement capacity refused",

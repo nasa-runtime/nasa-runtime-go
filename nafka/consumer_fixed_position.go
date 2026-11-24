@@ -251,6 +251,30 @@ func readFixedCommit(ctx context.Context, client *kgo.Client, group string, part
 		Partitions: []int32{partition.Partition},
 	}}
 	request.Groups = []kmsg.OffsetFetchRequestGroup{item}
+	for {
+		offset, err := requestFixedCommit(ctx, client, request, group, partition, topicID)
+		if !errors.Is(err, kerr.UnstableOffsetCommit) {
+			return offset, err
+		}
+		// Kafka 已经开始裁决前任事务时，等标记写入位点分区，不能把未稳定响应解释为缺少提交。
+		waitKafkaDelay(ctx, 50*time.Millisecond)
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// requestFixedCommit 业务作用：核对稳定 OffsetFetch 的响应范围和精确物理位置。
+// 参数说明：
+// - ctx：共享的只读操作期限。
+// - client：已绑定来源的 Kafka 客户端。
+// - request：冻结的 Kafka 稳定组位点请求。
+// - group：请求的精确组身份。
+// - partition：请求的来源坐标。
+// - topicID：前序原生元数据确认的物理主题 ID。
+// 返回：稳定位置或 -1。Kafka 明确报告位点正在裁决时返回可重查的原生错误。
+func requestFixedCommit(ctx context.Context, client *kgo.Client, request *kmsg.OffsetFetchRequest, group string,
+	partition ConsumerPartition, topicID [16]byte) (int64, error) {
 	response, err := request.RequestWith(ctx, client)
 	if err != nil || response.Version < 7 || len(response.Groups) != 1 || response.Groups[0].Group != group {
 		return 0, ErrObservation
@@ -268,7 +292,13 @@ func readFixedCommit(ctx context.Context, client *kgo.Client, group string, part
 		return 0, ErrReadIdentity
 	}
 	offset := actual.Partitions[0]
-	if offset.Partition != partition.Partition || offset.ErrorCode != 0 || offset.Offset < -1 {
+	if offset.Partition != partition.Partition || offset.Offset < -1 {
+		return 0, ErrObservation
+	}
+	if offset.ErrorCode == kerr.UnstableOffsetCommit.Code {
+		return 0, kerr.UnstableOffsetCommit
+	}
+	if offset.ErrorCode != 0 {
 		return 0, ErrObservation
 	}
 	return offset.Offset, nil

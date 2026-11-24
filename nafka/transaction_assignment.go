@@ -38,17 +38,20 @@ type AssignedTransaction struct {
 
 // AssignedTransactionSnapshot 记录组分配和完成 fencing 后可使用的稳定起点。
 type AssignedTransactionSnapshot struct {
-	TransactionalID string
-	Group           string
-	Partition       ConsumerPartition
-	Assignment      uint64
-	Joined          bool
-	Assigned        bool
-	Ready           bool
-	NextOffset      int64
-	Closing         bool
-	Closed          bool
-	Err             error
+	TransactionalID  string
+	Group            string
+	Partition        ConsumerPartition
+	Assignment       uint64
+	Joined           bool
+	Assigned         bool
+	Ready            bool
+	NextOffset       int64
+	CommittedBatches uint64
+	CommittedInputs  uint64
+	CommittedOutputs uint64
+	Closing          bool
+	Closed           bool
+	Err              error
 }
 
 type assignedTransaction struct {
@@ -61,9 +64,23 @@ type assignedTransaction struct {
 	cancel    context.CancelFunc
 	done      chan struct{}
 	group     *kgo.Client
+	processor TransactionProcessor
+	changed   chan struct{}
 	mu        sync.Mutex
-	producer  *kgo.Client
+	lease     *transactionAssignmentLease
 	snapshot  AssignedTransactionSnapshot
+}
+
+type transactionAssignmentLease struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
+	producer   *kgo.Client
+	identity   transactionProducerIdentity
+	member     string
+	generation int32
+	epoch      uint64
+	partition  ConsumerPartition
+	mu         sync.Mutex
 }
 
 // StartAssignedTransaction 业务作用：启动等待唯一 Kafka 分区的事务组，候补实例保持真实成员资格。
@@ -73,6 +90,33 @@ type assignedTransaction struct {
 // - missing：没有稳定组提交时从 ConsumerEarliest 或 ConsumerLatest 开始。
 // 返回：受来源管理的句柄。物理配置、组或稳定身份冲突时拒绝启动。
 func (s *Source) StartAssignedTransaction(ctx context.Context, plan TransactionPlan, missing ConsumerStart) (*AssignedTransaction, error) {
+	return s.startAssignedTransaction(ctx, plan, missing, nil)
+}
+
+// TransactOnAssignment 业务作用：只在实际拥有唯一 Kafka 分区时处理批次及原子提交输出与源组位点。
+// 参数说明：
+// - ctx：准备物理来源和计划的上下文，成功后生命周期由句柄和来源共同管理。
+// - plan：固定输入、组、稳定生产者身份、输出范围及处理预算。
+// - missing：缺少稳定组位点时的首次读取规则。
+// - processor：同步回调，通过其事务上下文暂存确认和输出。
+// 返回：受来源管理的事务组句柄。空回调、拓扑和组冲突会拒绝启动。
+func (s *Source) TransactOnAssignment(ctx context.Context, plan TransactionPlan, missing ConsumerStart,
+	processor TransactionProcessor) (*AssignedTransaction, error) {
+	if processor == nil {
+		return nil, ErrTransactionConfig
+	}
+	return s.startAssignedTransaction(ctx, plan, missing, processor)
+}
+
+// startAssignedTransaction 业务作用：让受管事务处理与仅等待分配的句柄共用独占组和稳定身份。
+// 参数说明：
+// - ctx：完成物理准入的等待范围。
+// - plan：同集群的单输入事务合同。
+// - missing：没有稳定提交时采用的读取规则。
+// - processor：可选同步业务处理器。
+// 返回：成功登记的事务组，关闭或组、身份及容量不符时拒绝。
+func (s *Source) startAssignedTransaction(ctx context.Context, plan TransactionPlan, missing ConsumerStart,
+	processor TransactionProcessor) (*AssignedTransaction, error) {
 	if missing != ConsumerEarliest && missing != ConsumerLatest {
 		return nil, ErrTransactionConfig
 	}
@@ -118,6 +162,8 @@ func (s *Source) StartAssignedTransaction(ctx context.Context, plan TransactionP
 		ctx:       lifetime,
 		cancel:    cancel,
 		done:      make(chan struct{}),
+		processor: processor,
+		changed:   make(chan struct{}, 1),
 		snapshot: AssignedTransactionSnapshot{
 			TransactionalID: identity.id,
 			Group:           group,
@@ -144,7 +190,7 @@ func (s *Source) StartAssignedTransaction(ctx context.Context, plan TransactionP
 		return nil, ErrTransactionConfig
 	}
 	t.group = client
-	// 仅开放原生组协商，待事务处理层接管前不从组中交付正文。
+	// 组客户端只维护实际分配。读取必须由事务工作者从 fencing 后确认的稳定位置开始。
 	client.PauseFetchTopics(t.snapshot.Partition.Topic)
 	if state.transactions == nil {
 		state.transactions = make(map[string]*assignedTransaction)
@@ -168,6 +214,21 @@ func (h *SourceHandle) StartAssignedTransaction(ctx context.Context, plan Transa
 	return h.source.StartAssignedTransaction(ctx, plan, missing)
 }
 
+// TransactOnAssignment 业务作用：使用已绑定来源和 Kafka 实际分配处理单输入原子事务。
+// 参数说明：
+// - ctx：准备实际来源及计划的等待范围。
+// - plan：在当前同一集群处理的单分区事务范围。
+// - missing：组首次读取位置。
+// - processor：拥有本批原文、确认和暂存输出的同步回调。
+// 返回：受原来源关闭控制的原生事务组句柄，来源或参数不符时拒绝。
+func (h *SourceHandle) TransactOnAssignment(ctx context.Context, plan TransactionPlan, missing ConsumerStart,
+	processor TransactionProcessor) (*AssignedTransaction, error) {
+	if h == nil {
+		return nil, ErrClosed
+	}
+	return h.source.TransactOnAssignment(ctx, plan, missing, processor)
+}
+
 // Snapshot 业务作用：观察成员分配、fencing 完成状态和稳定组起点。
 // 参数说明: 无。
 // 返回：当前独立快照。没有可用分配时 NextOffset 为 -1。
@@ -184,7 +245,7 @@ func (t *AssignedTransaction) Snapshot() AssignedTransactionSnapshot {
 // Close 业务作用：撤销事务资格并等待原生组与生产者实际退出。
 // 参数说明：
 // - ctx：本次关闭等待范围，可以在超时后继续等待同一关闭过程。
-// 返回：两个原生客户端均已退出后成功，等待提前结束时返回上下文错误。
+// 返回：两个原生客户端与在途业务回调均已退出后成功，等待提前结束时返回上下文错误。
 func (t *AssignedTransaction) Close(ctx context.Context) error {
 	if t == nil || t.state == nil {
 		return ErrClosed
@@ -216,6 +277,14 @@ func (t *assignedTransaction) clientOptions(role string) []kgo.Opt {
 // 参数说明: 无。
 // 返回：无返回值。所有客户端和资源均已归还后关闭等待通道。
 func (t *assignedTransaction) run() {
+	var workerDone chan struct{}
+	if t.processor != nil {
+		workerDone = make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			t.runBatches()
+		}()
+	}
 	for t.ctx.Err() == nil {
 		fetches := t.group.PollFetches(t.ctx)
 		if t.ctx.Err() == nil && len(fetches.Errors()) != 0 {
@@ -225,6 +294,10 @@ func (t *assignedTransaction) run() {
 	// 先确保原生组不再发出分配回调，再回收生产者及身份登记。
 	t.group.Close()
 	t.retireProducer()
+	if workerDone != nil {
+		// 业务回调退出前继续占用组和稳定身份，避免新旧执行者在进程内重叠。
+		<-workerDone
+	}
 	t.source.consumerMu.Lock()
 	transactionIdentities.Lock()
 	delete(transactionIdentities.active, t.identity)
@@ -281,10 +354,11 @@ func (t *assignedTransaction) onAssigned(_ context.Context, client *kgo.Client, 
 		return
 	}
 	t.snapshot.Assignment++
+	epoch := t.snapshot.Assignment
 	t.snapshot.Assigned = true
 	t.mu.Unlock()
 	member, generation := client.GroupMetadata()
-	producer, offset, err := t.initialize(member, generation, expected)
+	producer, identity, offset, err := t.initialize(member, generation, expected)
 	switch {
 	case errors.Is(err, errTransactionRebalanced):
 		// 当前分配不再有权打开工作通道，等待原生组报告下一次真实分配。
@@ -299,10 +373,24 @@ func (t *assignedTransaction) onAssigned(_ context.Context, client *kgo.Client, 
 			return
 		}
 		// 只在稳定组位点确认后公开这次分配的资格。
-		t.producer = producer
+		ctx, cancel := context.WithCancel(t.ctx)
+		t.lease = &transactionAssignmentLease{
+			ctx:        ctx,
+			cancel:     cancel,
+			producer:   producer,
+			identity:   identity,
+			member:     member,
+			generation: generation,
+			epoch:      epoch,
+			partition:  expected,
+		}
 		t.snapshot.Ready = true
 		t.snapshot.NextOffset = offset
 		t.mu.Unlock()
+		select {
+		case t.changed <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -323,11 +411,16 @@ func (t *assignedTransaction) retireProducer() {
 	t.snapshot.Assigned = false
 	t.snapshot.Ready = false
 	t.snapshot.NextOffset = -1
-	producer := t.producer
-	t.producer = nil
+	lease := t.lease
+	t.lease = nil
+	if lease != nil {
+		lease.cancel()
+	}
 	t.mu.Unlock()
-	if producer != nil {
-		producer.Close()
+	if lease != nil {
+		lease.mu.Lock()
+		lease.producer.Close()
+		lease.mu.Unlock()
 	}
 }
 
@@ -337,7 +430,8 @@ func (t *assignedTransaction) retireProducer() {
 // - generation：这次真实集群分配的组代次。
 // - partition：计划中的唯一输入分区。
 // 返回：当前代次的生产者与稳定起点。身份、组权威或前任裁决不能确认时不返回生产者。
-func (t *assignedTransaction) initialize(member string, generation int32, partition ConsumerPartition) (_ *kgo.Client, _ int64, result error) {
+func (t *assignedTransaction) initialize(member string, generation int32, partition ConsumerPartition) (_ *kgo.Client,
+	_ transactionProducerIdentity, _ int64, result error) {
 	ctx, cancel := context.WithTimeout(t.ctx, t.operation)
 	defer cancel()
 	plan := t.evidence.Plan
@@ -345,12 +439,16 @@ func (t *assignedTransaction) initialize(member string, generation int32, partit
 	options = append(options,
 		kgo.TransactionalID(t.identity.id),
 		kgo.TransactionTimeout(time.Duration(plan.Limits.TransactionTimeoutMillis)*time.Millisecond),
+		kgo.MaxVersions(transactionAPIVersions()),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.RecordPartitioner(kgo.ManualPartitioner()),
+		// Kafka 批次及每个头的变长编码也占原生空间，避免它们计入业务正文预算。
+		kgo.ProducerBatchMaxBytes(int32(max(1<<20, plan.Limits.MaxOutputBytes+(4<<10)))),
 	)
+	invalid := transactionProducerIdentity{}
 	client, err := kgo.NewClient(options...)
 	if err != nil {
-		return nil, -1, ErrTransactionConfig
+		return nil, invalid, -1, ErrTransactionConfig
 	}
 	defer func() {
 		if result != nil {
@@ -360,28 +458,29 @@ func (t *assignedTransaction) initialize(member string, generation int32, partit
 	names := transactionPlanTopics(plan)
 	actual, err := inspectTransactionTopics(ctx, client, plan, names, true)
 	if err != nil {
-		return nil, -1, err
+		return nil, invalid, -1, err
 	}
 	if !slices.Equal(actual, t.evidence.Topics) {
-		return nil, -1, ErrTransactionTopology
+		return nil, invalid, -1, ErrTransactionTopology
 	}
 	// 用真实协调器确认分配代次后才发送 InitProducerId，空分配不会触及现任身份。
 	if err := t.checkMember(ctx, client, member, generation); err != nil {
-		return nil, -1, err
+		return nil, invalid, -1, err
 	}
-	if _, _, err := client.ProducerID(ctx); err != nil {
-		return nil, -1, ErrTransactionInit
+	id, epoch, err := client.ProducerID(ctx)
+	if err != nil {
+		return nil, invalid, -1, ErrTransactionInit
 	}
 	// fencing 可能裁决前任晚到的组提交，必须此时重新读取稳定位置。
 	offset, err := t.resolveStart(ctx, client, partition)
 	if err != nil {
-		return nil, -1, err
+		return nil, invalid, -1, err
 	}
 	// 原生操作等待期间协调器可能已开始再平衡，失权时丢弃刚创建的生产者。
 	if err := t.checkMember(ctx, client, member, generation); err != nil {
-		return nil, -1, err
+		return nil, invalid, -1, err
 	}
-	return client, offset, nil
+	return client, transactionProducerIdentity{id: id, epoch: epoch}, offset, nil
 }
 
 // resolveStart 业务作用：读取当前物理输入分区的稳定组提交及 read_committed 边界。

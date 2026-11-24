@@ -299,6 +299,6 @@ func (s *consumerState) submitDeadLetter(ctx context.Context, work *deadLetterWo
 		return nil, ErrConsumerAssignment
 	}
 	return lane.enqueuePrepared(ctx, size, func() *kgo.Record {
-		return freezeDeadLetterRecord(work.target, origin.raw, headers)
+		return freezeRawKafkaRecord(work.target, -1, origin.raw, headers)
 	})
 }

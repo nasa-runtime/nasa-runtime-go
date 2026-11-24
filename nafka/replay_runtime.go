@@ -77,19 +77,20 @@ type ReplayHandle struct {
 }
 
 type replayTask struct {
-	source    *sourceState
-	plan      ReplayPlan
-	topics    []string
-	store     CheckpointStore
-	identity  ReplayIdentityProvider
-	processor ReplayProcessor
-	workers   int
-	maxBytes  int
-	operation time.Duration
-	ctx       context.Context
-	cancel    context.CancelFunc
-	done      chan struct{}
-	nextIndex atomic.Uint32
+	source      *sourceState
+	destination *sourceState
+	plan        ReplayPlan
+	topics      []string
+	store       CheckpointStore
+	identity    ReplayIdentityProvider
+	processor   ReplayProcessor
+	workers     int
+	maxBytes    int
+	operation   time.Duration
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+	nextIndex   atomic.Uint32
 
 	mu          sync.Mutex
 	changed     chan struct{}
@@ -117,6 +118,20 @@ type replayTask struct {
 // 返回：受来源管理的异步控制句柄，合同冲突、重复任务、关闭或容量耗尽时拒绝。
 func (s *Source) StartReplay(ctx context.Context, plan ReplayPlan, store CheckpointStore,
 	identity ReplayIdentityProvider, processor ReplayProcessor) (*ReplayHandle, error) {
+	return s.startReplay(ctx, plan, store, identity, processor, nil)
+}
+
+// startReplay 业务作用：在来源登记回放所有权，并接入可能存在的目标关停登记。
+// 参数说明：
+// - ctx：本次同步登记范围。
+// - plan：原冻结范围与业务成功合同。
+// - store：提供实际独占权的 checkpoint 存储。
+// - identity：可选的实时来源资源目录。
+// - processor：负责实际确认的处理器。
+// - destination：转发的目标来源；有目标时调用方持有目标登记锁直到两端全部登记。
+// 返回：已登记的唯一任务；关闭、合同冲突或容量不足时拒绝。
+func (s *Source) startReplay(ctx context.Context, plan ReplayPlan, store CheckpointStore,
+	identity ReplayIdentityProvider, processor ReplayProcessor, destination *sourceState) (*ReplayHandle, error) {
 	if s == nil || s.state == nil {
 		return nil, ErrClosed
 	}
@@ -170,19 +185,20 @@ func (s *Source) StartReplay(ctx context.Context, plan ReplayPlan, store Checkpo
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
 	task := &replayTask{
-		source:    source,
-		plan:      plan,
-		topics:    topics,
-		store:     store,
-		identity:  identity,
-		processor: processor,
-		workers:   workers,
-		maxBytes:  int(maxBytes),
-		operation: min(lane.config.RequestTimeout, 10*time.Second),
-		ctx:       lifetime,
-		cancel:    cancel,
-		done:      make(chan struct{}),
-		changed:   make(chan struct{}),
+		source:      source,
+		destination: destination,
+		plan:        plan,
+		topics:      topics,
+		store:       store,
+		identity:    identity,
+		processor:   processor,
+		workers:     workers,
+		maxBytes:    int(maxBytes),
+		operation:   min(lane.config.RequestTimeout, 10*time.Second),
+		ctx:         lifetime,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		changed:     make(chan struct{}),
 		status: ReplayStatus{
 			TaskID: plan.TaskID,
 		},
@@ -224,6 +240,16 @@ func (t *replayTask) run() {
 		t.releaseLease()
 		t.finish()
 	}()
+	if target := t.destination; target != nil {
+		// 目标登记与停止共用门禁。两端登记完成以前不得读取来源或取得持久推进权。
+		target.transferMu.Lock()
+		closed := target.admission.Load()
+		target.transferMu.Unlock()
+		if closed {
+			t.stop()
+			return
+		}
+	}
 	lane := t.source.lanes[DefaultLane].state
 	var err error
 	client, err = kgo.NewClient(

@@ -151,6 +151,12 @@ func (t *replayTask) signalLocked() {
 // 参数说明: 无。
 // 返回：无返回值。同一任务能重新登记时原任务已经可以观察到完整终态。
 func (t *replayTask) finish() {
+	if target := t.destination; target != nil {
+		// 真实 Kafka 回执、来源客户端与 lease 均已退出。先归还目标登记且不持有来源锁，避免两端互锁。
+		target.transferMu.Lock()
+		delete(target.incoming, t)
+		target.transferMu.Unlock()
+	}
 	t.source.consumerMu.Lock()
 	defer t.source.consumerMu.Unlock()
 	t.mu.Lock()

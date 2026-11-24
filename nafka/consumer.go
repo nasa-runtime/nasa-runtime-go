@@ -718,9 +718,9 @@ func (s *consumerState) notify() {
 	s.changed = make(chan struct{})
 }
 
-// closeConsumers 业务作用：在来源停止准入后排干普通组、事务组与历史回放，再继续关闭生产通道。
+// closeConsumers 业务作用：在来源停止准入后排干普通组、事务组、回放及转发的两端责任，再关闭生产通道。
 // 参数说明: 无。
-// 返回：无返回值。全部消费者和回放任务的客户端、独占权及在途回调均已退出。
+// 返回：无返回值。消费、回放及转发的实际客户端、独占权和在途工作均已退出。
 func (s *sourceState) closeConsumers() {
 	s.consumerMu.Lock()
 	groups := make([]*consumerState, 0, len(s.consumers))
@@ -736,7 +736,13 @@ func (s *sourceState) closeConsumers() {
 		replays = append(replays, replay)
 	}
 	s.consumerMu.Unlock()
-	// 先撤销全部组的提交准入，再等待各个原生客户端，避免一个组拖延其余组停止。
+	s.transferMu.Lock()
+	incoming := make([]*replayTask, 0, len(s.incoming))
+	for task := range s.incoming {
+		incoming = append(incoming, task)
+	}
+	s.transferMu.Unlock()
+	// 先撤销全部任务的准入再逐一排干，避免相互转发的两个来源在关闭时等待对方尚未收到的停止请求。
 	for _, transaction := range transactions {
 		transaction.stop(nil)
 	}
@@ -746,6 +752,9 @@ func (s *sourceState) closeConsumers() {
 	for _, replay := range replays {
 		replay.stop()
 	}
+	for _, task := range incoming {
+		task.stop()
+	}
 	for _, group := range groups {
 		<-group.done
 	}
@@ -754,5 +763,8 @@ func (s *sourceState) closeConsumers() {
 	}
 	for _, replay := range replays {
 		<-replay.done
+	}
+	for _, task := range incoming {
+		<-task.done
 	}
 }

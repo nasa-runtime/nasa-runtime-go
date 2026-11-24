@@ -130,6 +130,31 @@ func freezeRecord(record Record, event, protocolMode string) *kgo.Record {
 	}
 }
 
+// freezeRawKafkaRecord 业务作用：在持有生产额度后将原文和已验证的框架证据交给 Kafka。
+// 参数说明：
+// - target：已核验实际身份的目标主题。
+// - partition：固定物理分区；-1 交由 Kafka key 分区规则处理。
+// - original：仍由本次处理持有的来源原文。
+// - headers：包含新框架证据的完整有序头部。
+// 返回：原生生产记录，独立保留空字节、null、重复业务头及原时间戳。
+func freezeRawKafkaRecord(target string, partition int32, original *CommittedRecord, headers []Header) *kgo.Record {
+	wire := make([]kgo.RecordHeader, 0, len(headers))
+	for _, header := range headers {
+		wire = append(wire, kgo.RecordHeader{
+			Key:   header.Name,
+			Value: slices.Clone(header.Value),
+		})
+	}
+	return &kgo.Record{
+		Topic:     target,
+		Key:       slices.Clone(original.Key),
+		Value:     slices.Clone(original.Value),
+		Headers:   wire,
+		Timestamp: original.Timestamp,
+		Partition: partition,
+	}
+}
+
 // kafkaIdentity 业务作用：限制需要透传到 Kafka 的稳定 topic 及本地客户端名称。
 // 参数说明：
 // - value：原始名称。

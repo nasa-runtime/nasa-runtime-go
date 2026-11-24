@@ -5,8 +5,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 const (
@@ -122,28 +120,4 @@ func prepareDeadLetter(original *CommittedRecord, partition ConsumerPartition, s
 		return nil, 0, ErrCapacity
 	}
 	return headers, size, nil
-}
-
-// freezeDeadLetterRecord 业务作用：在持有生产额度后向 Kafka 提供完整原文和框架证据的新副本。
-// 参数说明：
-// - target：经保留策略及物理身份复验的唯一死信主题。
-// - original：仍由当前消费组持有的冻结原文。
-// - headers：已经剔除旧证明并加入可信来源的头部。
-// 返回：原生生产记录，保留空字节、null、重复业务头及原时间戳。
-func freezeDeadLetterRecord(target string, original *CommittedRecord, headers []Header) *kgo.Record {
-	wire := make([]kgo.RecordHeader, 0, len(headers))
-	for _, header := range headers {
-		wire = append(wire, kgo.RecordHeader{
-			Key:   header.Name,
-			Value: slices.Clone(header.Value),
-		})
-	}
-	return &kgo.Record{
-		Topic:     target,
-		Key:       slices.Clone(original.Key),
-		Value:     slices.Clone(original.Value),
-		Headers:   wire,
-		Timestamp: original.Timestamp,
-		Partition: -1,
-	}
 }

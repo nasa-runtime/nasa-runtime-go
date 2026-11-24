@@ -27,7 +27,7 @@ type transportSubmission struct {
 // 返回：原始响应和传输错误；拒绝且未提交返回ErrAdmission，提交后来源报错同时保留ErrTransport，不宣称未发送。
 func (s *clientState) roundTrip(request *http.Request, target *resolvedTarget, received func(*http.Response)) (response *http.Response, err error) {
 	source, guarded := s.discovery.(AdmissionDiscovery)
-	if !target.internal || !guarded {
+	if target.observed == nil && (!target.internal || !guarded) {
 		response, err = s.transport.RoundTrip(request)
 		received(response)
 		return response, err
@@ -65,7 +65,7 @@ func (s *clientState) roundTrip(request *http.Request, target *resolvedTarget, r
 			}
 		}
 	}()
-	err = source.SubmitIfCurrent(request.Context(), target.service, target.instance, func() error {
+	submit := func() error {
 		submission.mu.Lock()
 		defer submission.mu.Unlock()
 		if !submission.open {
@@ -82,7 +82,12 @@ func (s *clientState) roundTrip(request *http.Request, target *resolvedTarget, r
 		submission.submitted = true
 		go s.runSubmitted(request, submission.done)
 		return nil
-	})
+	}
+	if scope := target.observed; scope != nil {
+		err = scope.watch.SubmitIfCurrent(request.Context(), scope.candidate, scope.strict, submit)
+	} else {
+		err = source.SubmitIfCurrent(request.Context(), target.service, target.instance, submit)
+	}
 	finished = true
 	return response, err
 }

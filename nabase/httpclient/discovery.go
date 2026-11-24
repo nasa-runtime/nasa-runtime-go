@@ -49,6 +49,7 @@ type resolvedTarget struct {
 	service  string
 	instance Instance
 	internal bool
+	observed *observedSelection
 }
 
 // resolveTarget 业务作用：在唯一选定的发现来源内校验当前实例并轮询选址，强制外部URL不被同名服务接管，普通URL仅按显式场景策略解释。
@@ -56,7 +57,7 @@ type resolvedTarget struct {
 // - ctx：同一次调用总期限。
 // - request：已经冻结且未被外部修改的路由意图。
 // 返回：完整物理HTTP(S)目标；内部发现缺席、出错、空集、畸形或目录满时拒绝，不尝试普通DNS或其他场景。
-func (s *clientState) resolveTarget(ctx context.Context, request *requestState) (*resolvedTarget, error) {
+func (s *clientState) resolveTarget(ctx context.Context, request *requestState) (target *resolvedTarget, err error) {
 	if request.kind == TargetExternal || request.kind == TargetURL && !s.config.HTTPHostAsService {
 		parsed, err := url.Parse(request.target)
 		if err != nil {
@@ -76,10 +77,24 @@ func (s *clientState) resolveTarget(ctx context.Context, request *requestState) 
 		scheme = parsed.Scheme
 	}
 	// 显式内部路由失去来源时必须拒绝，不能把服务名当作外部域名继续发送。
-	if s.discovery == nil {
+	if s.discovery == nil && s.observed == nil {
 		return nil, ErrDiscoveryDisabled
 	}
-	instances, err := s.discovery.Discover(ctx, service)
+	var observed *observedSet
+	var instances []Instance
+	if s.observed != nil {
+		observed, err = s.observed.resolve(ctx, service, s.config.MaxInstances)
+		if err == nil {
+			instances = observed.instances
+			defer func() {
+				if target == nil {
+					observed.watch.Close()
+				}
+			}()
+		}
+	} else {
+		instances, err = s.discovery.Discover(ctx, service)
+	}
 	if err != nil {
 		return nil, newCallError(ErrDiscovery, errors.Join(err, ctx.Err()))
 	}
@@ -131,11 +146,19 @@ func (s *clientState) resolveTarget(ctx context.Context, request *requestState) 
 	}
 	parsed.Host = net.JoinHostPort(selected.Host, strconv.Itoa(int(selected.Port)))
 	parsed.RawQuery = request.query
+	var selection *observedSelection
+	if observed != nil {
+		selection, err = observed.selectCandidate(selected)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &resolvedTarget{
 		url:      parsed,
 		service:  service,
 		instance: selected,
 		internal: true,
+		observed: selection,
 	}, nil
 }
 

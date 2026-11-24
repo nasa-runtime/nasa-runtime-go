@@ -76,7 +76,7 @@ func newOwnedClient(config Config, options TransportConfig, discovery Discovery)
 		MaxResponseHeaderBytes: MaxHeaderBytes,
 		DisableCompression:     true,
 	}
-	client, err := newClient(config, transport, discovery)
+	client, err := newClient(config, transport, discovery, nil)
 	if err != nil {
 		transport.CloseIdleConnections()
 		return nil, err

@@ -55,6 +55,13 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 	}
 	// 真实额度覆盖后续所有defer、正文关闭与终态日志，等待取消不能提前归还。
 	defer s.release()
+	var observation *observedSelection
+	defer func() {
+		if observation != nil {
+			// 原观察需求随实际响应、正文关闭及终态输出一同退出。
+			observation.watch.Close()
+		}
+	}()
 	mainDone := false
 	abnormalKind := ErrEncode
 	closeStarted, closeDone := false, false
@@ -115,6 +122,7 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		mainDone = true
 		return nil, resolveErr
 	}
+	observation = target.observed
 	var body io.Reader
 	if len(plan.body) > 0 {
 		outgoing = newRequestBody(plan.body)

@@ -61,6 +61,7 @@ type clientState struct {
 	config    Config
 	transport http.RoundTripper
 	discovery Discovery
+	observed  *observedSource
 	mu        sync.Mutex
 	active    int
 	stopped   bool
@@ -99,7 +100,7 @@ func DefaultConfig() Config {
 // - transport：由宿主持有并负责关闭的共享RoundTripper，本组件不修改或接管其配置。
 // 返回：只装配本地额度的客户端；非法预算或空传输拒绝，无网络操作。不隐式使用全局默认客户端或创建连接池。
 func NewClient(config Config, transport http.RoundTripper) (*Client, error) {
-	return newClient(config, transport, nil)
+	return newClient(config, transport, nil, nil)
 }
 
 // NewDiscoveryClient 业务作用：把注册发现消费能力与共享HTTP传输绑定到同一显式客户端，支持服务调用及普通远程调用。
@@ -112,7 +113,7 @@ func NewDiscoveryClient(config Config, transport http.RoundTripper, discovery Di
 	if nilDependency(discovery) {
 		return nil, ErrConfig
 	}
-	return newClient(config, transport, discovery)
+	return newClient(config, transport, discovery, nil)
 }
 
 // newClient 业务作用：在借用资源前完整验证固定预算，创建不可变客户端及有界服务选址状态。
@@ -120,9 +121,10 @@ func NewDiscoveryClient(config Config, transport http.RoundTripper, discovery Di
 // - config：将按值冻结的运行预算。
 // - transport：明确借用的HTTP传输。
 // - discovery：可选的借用发现能力，空值表示只能普通直连。
+// - observed：可选共享观察源，与 discovery 入口互斥。
 // 返回：有效客户端；预算、依赖或进程内关联身份耗尽时拒绝，不发布半份客户端或触碰外部资源。
-func newClient(config Config, transport http.RoundTripper, discovery Discovery) (*Client, error) {
-	if config.Timeout <= 0 || config.Timeout > MaxTimeout || config.MaxInFlight <= 0 || config.MaxInFlight > MaxInFlight || config.MaxRequestBytes <= 0 || config.MaxRequestBytes > MaxRequestBodyBytes || config.MaxResponseBytes <= 0 || config.MaxResponseBytes > MaxResponseBytes || config.MaxServices <= 0 || config.MaxServices > MaxServices || config.MaxInstances <= 0 || config.MaxInstances > MaxInstances || nilDependency(transport) || config.HTTPHostAsService && discovery == nil {
+func newClient(config Config, transport http.RoundTripper, discovery Discovery, observed *observedSource) (*Client, error) {
+	if config.Timeout <= 0 || config.Timeout > MaxTimeout || config.MaxInFlight <= 0 || config.MaxInFlight > MaxInFlight || config.MaxRequestBytes <= 0 || config.MaxRequestBytes > MaxRequestBodyBytes || config.MaxResponseBytes <= 0 || config.MaxResponseBytes > MaxResponseBytes || config.MaxServices <= 0 || config.MaxServices > MaxServices || config.MaxInstances <= 0 || config.MaxInstances > MaxInstances || nilDependency(transport) || discovery != nil && observed != nil || config.HTTPHostAsService && discovery == nil && observed == nil {
 		return nil, ErrConfig
 	}
 	var id uint64
@@ -141,12 +143,13 @@ func newClient(config Config, transport http.RoundTripper, discovery Discovery) 
 		config:    config,
 		transport: transport,
 		discovery: discovery,
+		observed:  observed,
 		drained:   make(chan struct{}),
 		done:      make(chan struct{}),
 		services:  make(map[string]uint64),
 		seed:      maphash.MakeSeed(),
 	}}
-	httpLogger.Info("HTTP client prepared", "client_id", id, "discovery", discovery != nil)
+	httpLogger.Info("HTTP client prepared", "client_id", id, "discovery", discovery != nil || observed != nil)
 	return result, nil
 }
 

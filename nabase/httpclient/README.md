@@ -2,6 +2,8 @@
 
 `nasa/nabase/httpclient` 提供共享HTTP传输、具名场景、服务发现调用和真实排干。普通远程URL与内部服务使用同一套User-Agent、总期限、容量和响应预算。没有全局客户端缓存或隐式发现运行时。
 
+`NewObservedClient` 把已有 [`nadisc.Connection`](../../nadisc/README.md) 明确接入 HTTP。服务和 `lb://` 请求借用同一具名源，在提交前复验原成员的资格。用 `ObservationOptions.HTTPS` 指定内部实例默认协议，用 `Strict` 禁止失败后的旧证据。强制外部请求沿原 URL 直连。观察需求随原请求的正文及响应清理一同释放。
+
 ## 普通远程请求
 
 `NewClient`借用宿主创建并关闭的Transport。业务为每次调用提供context：

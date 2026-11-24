@@ -12,6 +12,8 @@
 
 启用 TLS 时，`Snapshot()` 提供当前新握手使用的服务身份到期时间及预警窗口。`ServerConfig.TLSCertificateWarning` 默认 30 天，最大 365 天。应用宿主可以据此发布到期前的降级状态。
 
+`ServerConfig.Authority` 可声明注册客户端用于验证的 DNS 名或 IP。DNS 名以小写发布。正在接流的监听器通过 `DiscoveryEndpoint()` 提供实际端口、TLS 模式和验证身份。端点的 `Metadata()` 使用 `nasa.grpc.protocol`、`nasa.grpc.port`、`nasa.grpc.tls_mode` 和 `nasa.grpc.authority`。
+
 ## 绑定与激活
 
 向 `NewServerPlan(cfg, services...)` 提供监听配置与生成代码导出的 `grpc.ServiceDesc`。每个 `Service` 携带该描述和实现其接口的实例。构造时核对服务名、方法路径、实现类型及重复注册，并冻结方法目录。显式设置 `HealthOnly` 可建立仅提供标准健康服务的监听器。

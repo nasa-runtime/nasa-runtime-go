@@ -220,3 +220,24 @@ func (r *ServiceRunner) GRPCSnapshot() (nagrpc.Snapshot, bool) {
 	state, err := node.Snapshot()
 	return state, err == nil
 }
+
+// GRPCDiscoveryEndpoint 业务作用：在读取当前发现端点时共同复验应用生命周期、就绪依赖和监听器所有权。
+// 参数说明: 无。
+// 返回：仍满足受理条件时返回端点快照和 true。真实网络登记由提供者按自身生命周期执行。
+func (r *ServiceRunner) GRPCDiscoveryEndpoint() (nagrpc.DiscoveryEndpoint, bool) {
+	if r == nil || r.grpc == nil {
+		return nagrpc.DiscoveryEndpoint{}, false
+	}
+	node := r.grpc.node.Load()
+	if node == nil {
+		return nagrpc.DiscoveryEndpoint{}, false
+	}
+	var endpoint nagrpc.DiscoveryEndpoint
+	var available bool
+	// 读取与应用受理共用门禁，证据失效的实例不会为新一次登记提供端点。
+	err := r.application.admitReady(func() error {
+		endpoint, available = node.DiscoveryEndpoint()
+		return nil
+	})
+	return endpoint, err == nil && available
+}

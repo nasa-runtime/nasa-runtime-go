@@ -470,6 +470,8 @@ Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或�
 
 `max_concurrent_streams` 设置 HTTP/2 每连接公布的流数，`concurrency_limit_per_connection` 设置每连接实际业务 RPC 并发。显式流数需覆盖业务并发上限。
 
+`grpc.authority` 可声明发现客户端验证的 DNS 名或 IP。应用和监听器都具备当前服务资格时，`GRPCDiscoveryEndpoint()` 交付用于注册的端点快照。注册提供者使用监听器实际端口，通配绑定时应按自身网络范围选择对外可达地址。
+
 ## Service业务登记窗口
 
 ServiceOptions的可选`UserHook`在所有显式资源Prepare之前运行一次，收到原启动context和`ServiceHook`。回调通过`RegisterInitializer(spec)`登记动态初始化声明；静态声明仍在NewServiceRunner构造时校验，动态项可以依赖静态项或随后登记的动态项。静态项需要在构造时自成完整声明集合，不能依赖尚未登记的动态名称。

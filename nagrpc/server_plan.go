@@ -45,6 +45,7 @@ type ServerCeilings struct {
 
 type ServerConfig struct {
 	Listen                   netip.AddrPort
+	Authority                string
 	AllowInsecureRemote      bool
 	HealthOnly               bool
 	Reflection               bool
@@ -197,6 +198,13 @@ func freezeServerConfig(config ServerConfig) (ServerConfig, uint64, error) {
 	}
 	if hasTLS && config.TLSCertificateWarning == 0 {
 		config.TLSCertificateWarning = 30 * 24 * time.Hour
+	}
+	if config.Authority != "" {
+		authority, err := NormalizeAuthority(config.Authority)
+		if err != nil {
+			return ServerConfig{}, 0, err
+		}
+		config.Authority = authority
 	}
 	if config.HealthOnly && config.Reflection {
 		return ServerConfig{}, 0, ErrReflection

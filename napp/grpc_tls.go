@@ -9,12 +9,12 @@ import (
 )
 
 // GRPCTLSMode 是受管监听器的传输身份模式。
-type GRPCTLSMode string
+type GRPCTLSMode = nagrpc.TLSMode
 
 const (
-	GRPCTLSDisabled GRPCTLSMode = "disabled"
-	GRPCTLSServer   GRPCTLSMode = "server"
-	GRPCTLSMutual   GRPCTLSMode = "mutual"
+	GRPCTLSDisabled = nagrpc.TLSModeDisabled
+	GRPCTLSServer   = nagrpc.TLSModeServer
+	GRPCTLSMutual   = nagrpc.TLSModeMutual
 )
 
 var (

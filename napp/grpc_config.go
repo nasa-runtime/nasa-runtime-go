@@ -91,6 +91,19 @@ func decodeGRPCSettings(section map[string]any, config *nagrpc.ServerConfig) (GR
 				return GRPCTLSOptions{}, ErrGRPCConfigInvalid
 			}
 			config.Listen = bind
+		case "authority":
+			if value == nil {
+				continue
+			}
+			authority, ok := value.(string)
+			if !ok {
+				return GRPCTLSOptions{}, ErrGRPCConfigInvalid
+			}
+			normalized, err := nagrpc.NormalizeAuthority(authority)
+			if err != nil {
+				return GRPCTLSOptions{}, err
+			}
+			config.Authority = normalized
 		case "max_connection_age_ms":
 			if value != nil && !grpcPositiveMilliseconds(&config.Connections.MaxAge)(value) {
 				return GRPCTLSOptions{}, ErrGRPCConfigInvalid

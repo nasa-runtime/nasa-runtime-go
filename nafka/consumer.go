@@ -182,7 +182,8 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 	if source.admission.Load() {
 		return nil, ErrClosed
 	}
-	if _, exists := source.consumers[config.Group]; exists {
+	if source.consumers[config.Group] != nil || source.transactions[config.Group] != nil {
+		// 同一组只能由一种提交机制拥有，否则消费位点可能绕过 Kafka 事务。
 		return nil, ErrConsumerOwned
 	}
 	if len(source.consumers) >= 64 {
@@ -717,20 +718,31 @@ func (s *consumerState) notify() {
 	s.changed = make(chan struct{})
 }
 
-// closeConsumers 业务作用：在来源停止准入后停掉全部实际消费组，再继续关闭生产通道。
+// closeConsumers 业务作用：在来源停止准入后停掉普通组与事务组，再继续关闭生产通道。
 // 参数说明: 无。
-// 返回：无返回值。所有原物理消费者均已退出。
+// 返回：无返回值。普通消费者与事务组实际持有的原生客户端均已退出。
 func (s *sourceState) closeConsumers() {
 	s.consumerMu.Lock()
 	groups := make([]*consumerState, 0, len(s.consumers))
 	for _, group := range s.consumers {
 		groups = append(groups, group)
 	}
+	transactions := make([]*assignedTransaction, 0, len(s.transactions))
+	for _, transaction := range s.transactions {
+		transactions = append(transactions, transaction)
+	}
 	s.consumerMu.Unlock()
+	// 先撤销全部组的提交准入，再等待各个原生客户端，避免一个组拖延其余组停止。
+	for _, transaction := range transactions {
+		transaction.stop(nil)
+	}
 	for _, group := range groups {
 		group.stop(nil)
 	}
 	for _, group := range groups {
 		<-group.done
+	}
+	for _, transaction := range transactions {
+		<-transaction.done
 	}
 }

@@ -43,9 +43,10 @@ type sourceState struct {
 	closeOnce sync.Once
 	done      chan struct{}
 
-	observation sourceObservation
-	consumerMu  sync.Mutex
-	consumers   map[string]*consumerState
+	observation  sourceObservation
+	consumerMu   sync.Mutex
+	consumers    map[string]*consumerState
+	transactions map[string]*assignedTransaction
 }
 
 type sourcePlan struct {
@@ -205,7 +206,7 @@ func (s *Source) Snapshot() SourceSnapshot {
 	return snapshot
 }
 
-// Close 业务作用：关闭来源全部 lane 的共同准入，并等待各自的投递回调和物理连接实际退出。
+// Close 业务作用：关闭来源消费组、事务组和生产 lane 的共同准入，并等待其物理连接实际退出。
 // 参数说明：
 // - ctx：本次关闭等待范围，超时后可以重复等待原关闭过程。
 // 返回：全部物理客户端关闭后返回 nil，否则返回本次等待的上下文错误。

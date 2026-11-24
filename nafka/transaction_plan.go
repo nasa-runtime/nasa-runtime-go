@@ -6,6 +6,8 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 var (
@@ -145,12 +147,7 @@ func (s *Source) verifyTransactionPlan(ctx context.Context, plan TransactionPlan
 	if plan.SourceID != s.state.name || assigned && len(plan.InputTopics) != 1 {
 		return TransactionPlanEvidence{}, ErrTransactionConfig
 	}
-	names := slices.Clone(plan.InputTopics)
-	for _, output := range plan.Outputs {
-		names = append(names, output.Topic)
-	}
-	slices.Sort(names)
-	names = slices.Compact(names)
+	names := transactionPlanTopics(plan)
 	allowed := s.state.lanes[DefaultLane].state.topics
 	for _, name := range names {
 		if _, ok := allowed[name]; !ok {
@@ -165,7 +162,7 @@ func (s *Source) verifyTransactionPlan(ctx context.Context, plan TransactionPlan
 	defer lease.release()
 	ctx, cancel := context.WithTimeout(ctx, min(lease.requestTimeout, 5*time.Minute))
 	defer cancel()
-	topics, err := inspectTransactionTopics(ctx, lease, plan, names, assigned)
+	topics, err := inspectTransactionTopics(ctx, lease.client, plan, names, assigned)
 	if err := lease.checkOutcome(ctx, err); err != nil {
 		return TransactionPlanEvidence{}, err
 	}
@@ -176,19 +173,32 @@ func (s *Source) verifyTransactionPlan(ctx context.Context, plan TransactionPlan
 	}, nil
 }
 
+// transactionPlanTopics 业务作用：得到需要一起核验物理身份的全部输入和输出主题。
+// 参数说明：
+// - plan：已冻结的事务计划。
+// 返回：独立的去重主题表，按主题名排序。
+func transactionPlanTopics(plan TransactionPlan) []string {
+	names := slices.Clone(plan.InputTopics)
+	for _, output := range plan.Outputs {
+		names = append(names, output.Topic)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 // inspectTransactionTopics 业务作用：核对全部输入输出在查询前后属于同一物理 Kafka 范围。
 // 参数说明：
 // - ctx：实际原生请求的共同期限。
-// - lease：来源所持有的物理观测资格。
+// - client：绑定到固定来源的原生 Kafka 客户端。
 // - plan：已经冻结的事务计划。
 // - names：排序后的唯一输入和输出主题。
 // - assigned：是否必须满足候补模式的单输入分区拓扑。
 // 返回：按名称排序的完整主题代次，失权或观测到重建时无局部证据。
-func inspectTransactionTopics(ctx context.Context, lease observationLease, plan TransactionPlan,
+func inspectTransactionTopics(ctx context.Context, client *kgo.Client, plan TransactionPlan,
 	names []string, assigned bool) ([]TransactionTopicEvidence, error) {
 	observed := make(map[string]topicIdentity, len(names))
 	for _, name := range names {
-		actual, err := readTopicIdentity(ctx, lease.client, name)
+		actual, err := readTopicIdentity(ctx, client, name)
 		if err != nil {
 			return nil, err
 		}
@@ -209,7 +219,7 @@ func inspectTransactionTopics(ctx context.Context, lease observationLease, plan 
 	topics := make([]TransactionTopicEvidence, 0, len(names))
 	for _, name := range names {
 		before := observed[name]
-		actual, err := readTopicIdentity(ctx, lease.client, name)
+		actual, err := readTopicIdentity(ctx, client, name)
 		if err != nil {
 			return nil, err
 		}

@@ -40,6 +40,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `VerifyTransactionPlan(ctx, plan)` 检查明确输入主题、组、输出分区和预期 Kafka 集群，返回读到的物理 TopicID 与分区数量。`VerifyAssignedTransactionPlan` 要求唯一输入主题并且该主题实际只有 0 分区。两种检查都在返回前复验全部主题身份。
 
+`StartAssignedTransaction(ctx, plan, missing)` 加入单分区事务组。同源普通组与事务组互斥，同进程同一 Kafka 集群的稳定事务 ID 只有一个持有者。候补实例保持组成员资格。收到唯一分区后，实例先重新核验物理范围和协调器分配，再初始化稳定生产者并重新读取稳定组提交。`missing` 选择缺少提交时使用保留起点或已提交末尾。`Snapshot()` 提供成员、分配、生产者资格和稳定起点。撤销分配后清空生产资格，`Close(ctx)` 等待组和生产者实际退出。
+
 `ReadCommittedPage(ctx, plan)` 按所提供的集群 ID、主题 ID 和分区数读取同一物理主题。首请求可省略 `StartOffset` 和 `EndOffset`，使用本轮保留起点和 LSO。续页须将上一页的 `NextOffset` 和 `EndOffset` 分别传为起点和固定结束位置。只有 `NextOffset == EndOffset` 才表示读完该范围。事务中止记录及控制标记不进入原文列表，已扫描到的空洞可推进继续位置。
 
 每页同时受 `MaxRecords`、`MaxBytes` 和 `Timeout` 限制。记录保留真实 offset、时间戳、key、value 和原有顺序的 Kafka 头部。原保留位置失效返回 `ErrDataGap`，主题代次变化返回 `ErrReadIdentity`。

@@ -18,13 +18,14 @@ const (
 var ErrGRPCTLSCertificateExpired = errors.New("napp: gRPC TLS certificate expired")
 
 type serviceGRPC struct {
-	application *Application
-	plan        nagrpc.ServerPlan
-	registry    *nagrpc.ServerRegistry
-	usesTLS     bool
-	readiness   ReadinessContributor
-	certificate ReadinessContributor
-	node        atomic.Pointer[nagrpc.Server]
+	application  *Application
+	plan         nagrpc.ServerPlan
+	registry     *nagrpc.ServerRegistry
+	registration *serviceGRPCRegistration
+	usesTLS      bool
+	readiness    ReadinessContributor
+	certificate  ReadinessContributor
+	node         atomic.Pointer[nagrpc.Server]
 }
 
 // sealServices 业务作用：从已关闭的启动登记窗口接收唯一冻结目录，使完整路由检查先于资源初始化及绑定。
@@ -50,7 +51,11 @@ func (h *serviceGRPC) sealServices() error {
 // - readiness：尚未交付应用的私有目录，已包含监听器固定条目。
 // 返回：带有监听器和关键任务的独立声明；超出容量时拒绝，不绑定端口。
 func (h *serviceGRPC) assemble(components []Component, tasks []ManagedTask, readiness *ReadinessRegistry) ([]Component, []ManagedTask, error) {
-	if len(components) >= 1024 || len(tasks) >= MaxManagedTasks {
+	taskCount := 1
+	if h.registration != nil {
+		taskCount++
+	}
+	if len(components) >= 1024 || len(tasks) > MaxManagedTasks-taskCount {
 		return nil, nil, ErrServicePlan
 	}
 	dependencies := make([]string, len(components))
@@ -79,6 +84,17 @@ func (h *serviceGRPC) assemble(components []Component, tasks []ManagedTask, read
 		Role: CriticalTask,
 		Run:  h.run,
 	})
+	if registry := h.registration; registry != nil {
+		registry.readiness = ReadinessContributor{
+			registry: readiness,
+			index:    readiness.byName[serviceGRPCRegistrationName],
+		}
+		tasks = append(tasks, ManagedTask{
+			Name: serviceGRPCRegistrationName,
+			Role: CriticalTask,
+			Run:  registry.run,
+		})
+	}
 	return components, tasks, nil
 }
 
@@ -90,6 +106,9 @@ func (h *serviceGRPC) bind(ctx context.Context) error {
 	node, err := h.plan.BindWithAdmission(ctx, h.application.admitReady)
 	if err != nil {
 		return err
+	}
+	if h.registration != nil {
+		h.registration.startupDeadline, _ = ctx.Deadline()
 	}
 	// 先保有成功绑定的原监听器再交付观察；迟到启动仍可由收尾组件回收这个端口。
 	h.node.Store(node)
@@ -131,6 +150,10 @@ func (h *serviceGRPC) run(ctx context.Context) (err error) {
 	// 只有监听器实际进入接流才交付证据，尚在 TCP 预绑定期间的连接不能触发业务受理。
 	if err := h.readiness.Observe(DependencyReady, ReadinessHealthy); err != nil {
 		return err
+	}
+	if h.registration != nil {
+		// 实际监听就绪后才允许向外部提供者提交，不用端口预绑定代替接流事实。
+		close(h.registration.listenerReady)
 	}
 	for {
 		select {
@@ -182,6 +205,16 @@ func (h *serviceGRPC) observeTLSCertificate(node *nagrpc.Server) error {
 // 参数说明: 无。
 // 返回：触发实际排干并应用已经登记的全局期限；尚未绑定或已经停止时不产生额外动作。
 func (h *serviceGRPC) stopAdmission() {
+	if h.registration != nil && h.registration.stopBeforeTransport() {
+		return
+	}
+	h.stopTransport()
+}
+
+// stopTransport 业务作用：在摘流控制完成或其子预算耗尽后停止原 gRPC 传输。
+// 参数说明: 无。
+// 返回：撤销实际接流并应用已经固定的全局排干期限。
+func (h *serviceGRPC) stopTransport() {
 	if node := h.node.Load(); node != nil {
 		// 首次应用停止已经固定共享截止时间，监听器只消费这段剩余预算。
 		deadline, _ := h.application.shutdownContext().Deadline()

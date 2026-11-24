@@ -115,6 +115,13 @@ func newServiceWithInitializers(components []Component, initializers []Initializ
 					Policy:    policy,
 				})
 			}
+			if grpc.registration != nil {
+				definitions = append(definitions, ReadinessDependency{
+					Component: serviceGRPCName,
+					Name:      serviceGRPCRegistrationName,
+					Policy:    policy,
+				})
+			}
 		}
 		readiness, err = NewReadinessRegistry(definitions)
 		if err != nil {

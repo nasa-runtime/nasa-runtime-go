@@ -34,6 +34,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `Submit(ctx, record)` 在调用时复制已准入数据。Kafka 的 null 和显式空字节保持区别，重复的业务头按输入顺序发送。默认事件是 `DEFAULT`，由 `X-Nasa-Event` 传递。业务头不得使用框架保留字段。显式 `Partition` 固定目的分区。普通非 null key 按 Kafka murmur2 路由，无 key 时由客户端为批次选择分区。
 
+`SubmitJSON(ctx, record, value)` 编码 JSON 并发布，`record.Value` 须留空。nil 业务值写成 JSON 文本 `null`。`SubmitTombstone(ctx, record)` 将 Kafka null 写到明确提供的 key，可用显式零长度 key。删除标记取得回执后即可确认已写入 Kafka，日志压缩由 broker 处理。
+
 `ParseWireRoute` 用于解析已读取的原始 Kafka 头。事件缺失时使用 `DEFAULT`，显式事件保留有效 UTF-8 原文，发布时计入记录字节额度。重复、null 或无效 UTF-8 的保留头会被拒绝。`WireRoute.Validate` 将头部和业务已选定的编码核对。raw 可以省略声明或使用 `X-Nasa-Payload-Mode: raw`。JSON 省略 codec 和 mode。ProtocolBytes 要求 `X-Nasa-Payload-Codec: protocol-bytes`，有 mode 时须与业务模式匹配。旧消息省略 mode 时仍按业务模式核对。
 
 `Receipt.Wait(ctx)` 在 Kafka 幂等生产成功并取得全部同步副本的确认后返回实际坐标。等待的上下文取消后可继续用同一收据等待。若客户端终止投递且没有可验证的回执，收据返回 `ErrDeliveryUnknown`，记录仍有可能已存入 Kafka。来源满额会拒绝准入，`Snapshot` 可以观察当前待确认的记录数、字节数及终态计数。

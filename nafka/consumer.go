@@ -112,6 +112,7 @@ type consumerState struct {
 	dispatchBytes     int
 	committing        *offsetCommit
 	deadLetterJob     *deadLetterWork
+	deadLetterBlocked map[ConsumerPartition]*processingReceipt
 	retained          int
 }
 
@@ -142,6 +143,9 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 	deadLetter, err := freezeDeadLetter(source.lanes, config, lane.topics)
 	if err != nil {
 		return nil, err
+	}
+	if retry.DeadLetterOnExhaustion && deadLetter == nil {
+		return nil, ErrConfig
 	}
 	config.DeadLetter = nil
 	source.consumerMu.Lock()
@@ -315,6 +319,7 @@ func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struc
 	s.bytes = 0
 	s.member = member
 	s.releaseRetiredEvidence()
+	s.deadLetterBlocked = nil
 	s.progress = nil
 	s.pending = 0
 	s.notify()
@@ -611,6 +616,7 @@ func (s *consumerState) stopLocked(failure error) {
 	s.bytes = 0
 	s.member = groupGeneration{}
 	s.releaseRetiredEvidence()
+	s.deadLetterBlocked = nil
 	s.progress = nil
 	s.pending = 0
 	s.revokeDispatch()

@@ -178,6 +178,13 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	defer stop()
 	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, handle)
 	if err != nil {
+		if s.retry.DeadLetterOnExhaustion && errors.Is(err, ErrConsumerRetryExhausted) {
+			result := s.dispatchDeadLetter(handlerContext, record)
+			if assignment.Err() != nil && errors.Is(result, context.Canceled) {
+				result = ErrConsumerAssignment
+			}
+			return record, errors.Join(err, result)
+		}
 		return record, err
 	}
 	return record, g.acknowledge(ctx, record, true)
@@ -198,7 +205,13 @@ func (s *consumerState) deliverableIndex(dispatch bool) int {
 		return -1
 	}
 	for index, item := range s.queue {
-		if _, busy := s.dispatching[item.record.ConsumerPartition]; busy {
+		partition := item.record.ConsumerPartition
+		if _, busy := s.dispatching[partition]; busy {
+			continue
+		}
+		if s.deadLetterBlocked[partition] != nil ||
+			s.deadLetterJob != nil && s.deadLetterJob.automatic && s.deadLetterJob.origin.partition == partition {
+			// 自动死信未解决的分区必须保留毒消息位置，直到实际确认或当代责任被撤销。
 			continue
 		}
 		// 每个分区只预取一条，当前记录的字节额度不足时仍可检查其它分区。
@@ -229,13 +242,20 @@ func (s *consumerState) finishDispatch(receipt *processingReceipt) {
 // 返回：本轮应用后的暂停集合。没有排队记录且没有实际回调的分区可以继续拉取。
 func (s *consumerState) syncDispatchFetch(paused map[ConsumerPartition]struct{}) map[ConsumerPartition]struct{} {
 	s.mu.Lock()
-	wanted := make(map[ConsumerPartition]struct{}, len(s.queue)+len(s.dispatching))
+	wanted := make(map[ConsumerPartition]struct{}, len(s.queue)+len(s.dispatching)+len(s.deadLetterBlocked))
 	for _, queued := range s.queue {
 		wanted[queued.record.ConsumerPartition] = struct{}{}
 	}
 	for partition := range s.dispatching {
 		// 原回调仍在运行时保留暂停，避免组重新取得同一分区后积压堵住其它分区。
 		wanted[partition] = struct{}{}
+	}
+	for partition := range s.deadLetterBlocked {
+		wanted[partition] = struct{}{}
+	}
+	if s.deadLetterJob != nil && s.deadLetterJob.automatic {
+		// 本地重新取得分区时仍须等待旧代已经接管的死信真实退出。
+		wanted[s.deadLetterJob.origin.partition] = struct{}{}
 	}
 	s.mu.Unlock()
 

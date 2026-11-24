@@ -48,13 +48,14 @@ type DeadLetterReceipt struct {
 }
 
 type deadLetterWork struct {
-	origin  *processingReceipt
-	target  string
-	reason  DeadLetterReason
-	attempt uint32
-	done    chan struct{}
-	result  DeadLetterOutcome
-	err     error
+	origin    *processingReceipt
+	target    string
+	reason    DeadLetterReason
+	attempt   uint32
+	automatic bool
+	done      chan struct{}
+	result    DeadLetterOutcome
+	err       error
 }
 
 // freezeDeadLetter 业务作用：在创建消费者前固定同一来源的死信范围、真实确认 lane 与证据额度。
@@ -116,6 +117,17 @@ func (g *ConsumerGroup) SendDeadLetter(ctx context.Context, record ConsumerRecor
 	s := g.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.admitDeadLetter(ctx, record, reason, false)
+}
+
+// admitDeadLetter 业务作用：在组锁内为原记录接管唯一死信工作，并冻结调用方可以使用的处理权。
+// 参数说明：
+// - ctx：进入实际死信投递前的期限。
+// - record：当前分配保有的原记录凭据。
+// - reason：本次死信的脱敏原因。
+// - automatic：是否由仍持有原凭据的类型化派发处理重试终态。
+// 返回：接管成功后的独立收据，或确切的拒绝原因。
+func (s *consumerState) admitDeadLetter(ctx context.Context, record ConsumerRecord, reason DeadLetterReason, automatic bool) (*DeadLetterReceipt, error) {
 	if s.closing || s.source.admission.Load() {
 		return nil, ErrClosed
 	}
@@ -129,8 +141,8 @@ func (g *ConsumerGroup) SendDeadLetter(ctx context.Context, record ConsumerRecor
 	if origin == nil || origin.acknowledged || origin.raw == nil {
 		return nil, ErrConsumerAssignment
 	}
-	if origin.dispatching {
-		// 回调尚未给出结局，提前写死信会把在途业务误判为终态。
+	if origin.dispatching != automatic {
+		// 外部调用不能把进行中的回调误判为终态。自动路径必须仍持有原凭据。
 		return nil, ErrConsumerHandling
 	}
 	if origin.topicID == [16]byte{} {
@@ -140,17 +152,67 @@ func (g *ConsumerGroup) SendDeadLetter(ctx context.Context, record ConsumerRecor
 		return nil, ErrDeadLetterBusy
 	}
 	work := &deadLetterWork{
-		origin:  origin,
-		target:  origin.partition.Topic + s.deadLetter.suffix,
-		reason:  reason,
-		attempt: max(1, origin.attempt),
-		done:    make(chan struct{}),
+		origin:    origin,
+		target:    origin.partition.Topic + s.deadLetter.suffix,
+		reason:    reason,
+		attempt:   max(1, origin.attempt),
+		automatic: automatic,
+		done:      make(chan struct{}),
 	}
 	// 死信和普通确认共享同一原始凭据。目标回执到达前不允许其它路径确认这条记录。
 	origin.deadLetter = true
 	s.deadLetterJob = work
 	go s.executeDeadLetter(work)
 	return &DeadLetterReceipt{work: work}, nil
+}
+
+// dispatchDeadLetter 业务作用：保护重试耗尽的分区，由原派发权限申请真实死信。
+// 参数说明：
+// - ctx：当前派发等待及其实际分配的取消范围。
+// - record：普通失败重试耗尽后仍持有处理权的原记录。
+// 返回：死信和本地源确认均成功时返回 ErrConsumerDeadLettered，其余结果保持原失败位置。
+func (s *consumerState) dispatchDeadLetter(ctx context.Context, record ConsumerRecord) error {
+	s.mu.Lock()
+	if s.closing || s.source.admission.Load() {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	origin := s.currentReceipt(record)
+	if origin == nil || !origin.dispatching {
+		s.mu.Unlock()
+		return ErrConsumerAssignment
+	}
+	// 先保护失败位置。目标拒绝、调用取消或别的分区占有投递槽时，不能开放该分区的后续业务。
+	if s.deadLetterBlocked == nil {
+		s.deadLetterBlocked = make(map[ConsumerPartition]*processingReceipt)
+	}
+	s.deadLetterBlocked[origin.partition] = origin
+	for {
+		receipt, err := s.admitDeadLetter(ctx, record, DeadLetterHandlerFailed, true)
+		if !errors.Is(err, ErrDeadLetterBusy) {
+			s.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			// 调用方可停止等待。原组仍保有物理投递及解除该分区保护的责任。
+			outcome, err := receipt.Wait(ctx)
+			if err != nil {
+				return err
+			}
+			if !outcome.SourceAcknowledged {
+				return ErrConsumerAssignment
+			}
+			return ErrConsumerDeadLettered
+		}
+		previous := s.deadLetterJob.done
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-previous:
+		}
+		s.mu.Lock()
+	}
 }
 
 // Wait 业务作用：等待死信物理结果并保留其与源确认之间的区别。

@@ -71,7 +71,7 @@ type offsetCommit struct {
 // Acknowledge 业务作用：仅将当前分配亲自交付且已完成业务处理的原文加入可提交前缀。
 // 参数说明：
 // - record：当前组已经交付的凭据，必须原样保留位置及分配身份。
-// 返回：手动本地确认结果；还在类型化处理、失权或伪造的记录会被拒绝。
+// 返回：手动本地确认结果；类型化处理中、等待必需死信、失权或伪造的记录会被拒绝。
 func (g *ConsumerGroup) Acknowledge(record ConsumerRecord) error {
 	return g.acknowledge(context.Background(), record, false)
 }
@@ -103,6 +103,10 @@ func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord, 
 		// 类型化回调的确认只能由持有本条记录的派发路径根据最终结果完成。
 		return ErrConsumerHandling
 	}
+	if s.deadLetterBlocked[receipt.partition] == receipt {
+		// 耗尽策略已要求持久死信，手动确认不能替代实际目标回执。
+		return ErrConsumerDeadLetterRequired
+	}
 	return s.acknowledgeReceipt(receipt)
 }
 
@@ -123,6 +127,10 @@ func (s *consumerState) acknowledgeReceipt(receipt *processingReceipt) error {
 	}
 	receipt.acknowledged = true
 	s.releaseEvidence(receipt)
+	if s.deadLetterBlocked[receipt.partition] == receipt {
+		// 仅该失败记录的真实确认可以解除保护，后到成功不能绕过原毒消息。
+		delete(s.deadLetterBlocked, receipt.partition)
+	}
 	// 只收缩已确认的连续可见前缀；后到的确认在首个未确认记录之后保留。
 	for len(progress.pending) != 0 && progress.pending[0].acknowledged {
 		first := progress.pending[0]

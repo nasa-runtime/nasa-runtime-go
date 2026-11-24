@@ -8,12 +8,17 @@ import (
 	"time"
 )
 
-var ErrConsumerRetryExhausted = errors.New("Kafka consumer handler attempt limit reached")
+var (
+	ErrConsumerRetryExhausted     = errors.New("Kafka consumer handler attempt limit reached")
+	ErrConsumerDeadLettered       = errors.New("Kafka consumer handler failure was confirmed on the dead-letter topic")
+	ErrConsumerDeadLetterRequired = errors.New("Kafka consumer record requires a confirmed dead-letter delivery")
+)
 
 // ConsumerRetryConfig 控制类型化处理的普通失败预算。MaxAttempts 包含第一次尝试。
 type ConsumerRetryConfig struct {
-	MaxAttempts uint32
-	Backoff     time.Duration
+	MaxAttempts            uint32
+	Backoff                time.Duration
+	DeadLetterOnExhaustion bool
 }
 
 // freezeConsumerRetry 业务作用：在消费组建立前固定适用于类型化处理的失败预算。

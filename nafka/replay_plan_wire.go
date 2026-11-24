@@ -202,8 +202,20 @@ func (r *replayArchiveReader) number(size int) uint64 {
 // - limit：该标识的共同字节上限。
 // 返回：合法可见 ASCII 字符串，非法字段会锁存归档失败。
 func (r *replayArchiveReader) text(limit int) string {
+	return r.textField(limit, false)
+}
+
+// textField 业务作用：按归档字段合同读取受限的可见 ASCII，部分字节表示可明确声明为空。
+// 参数说明：
+// - limit：该字段的最大字节数。
+// - allowEmpty：共同格式是否为此字段保留空值。
+// 返回：完整字符串。非法长度、编码或截断会锁存归档失败。
+func (r *replayArchiveReader) textField(limit int, allowEmpty bool) string {
 	length := int(r.number(2))
-	if length < 1 || length > limit {
+	if length == 0 && allowEmpty {
+		return ""
+	}
+	if length == 0 || length > limit {
 		r.failed = true
 		return ""
 	}

@@ -70,6 +70,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 使用 MySQL 共享回放进度时，先在预建数据库上执行一次 `Initialize`，再将存储传给 `StartReplay`。接手任务时使用同一数据库和命名空间，并重新提交原冻结计划。会话失去所有权时，回放停止派发，持久进度保留在 MySQL 最后确认的位置。如果目标已成功而进度写入尚未确认，接手方可能再次收到该记录。
 
+`NewTransferTarget` 从实际 Kafka 观测固定一个目标集群、通道、主题代次及完整分区。`FreezeTransferPlan` 为冻结来源的每个分区指定目标分区，并把目标、路由、跳数和原文策略绑定到新的处理指纹。计划可通过 `Encode` 和 `DecodeTransferPlan` 归档及恢复，目标日志增长无需换计划，同名主题重建或扩分区须重新获批。
+
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。
 
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。

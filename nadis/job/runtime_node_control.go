@@ -56,7 +56,7 @@ func (s *runtimeNodeState) drainRuntimeNode(force bool) {
 // runRuntimeNode 业务作用：以固定启动屏障和子owner监督全部角色，保持心跳直到真实排干，再提交一次独立元数据清理。
 // 参数说明：
 // - ctx：原节点生命期；工作与心跳分别采用独立协作取消，控制调用继承值但不继承已经发生的取消。
-// 返回：各固定阶段的有限错误集合；任一出口都真正join启动、消费、维护、恢复、心跳及清理，不关闭借用订阅或客户端。
+// 返回：各固定阶段的有限错误集合。全部实际启动、业务、心跳及自有订阅退出后才清理原登记，借用资源由宿主控制。
 func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 	registered, ready := make(chan struct{}), make(chan struct{})
 	work, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
@@ -119,17 +119,17 @@ func (s *runtimeNodeState) runRuntimeNode(ctx context.Context) (err error) {
 		err = errors.Join(err, startupErr, dispatch.err, signals.err, maintenance.err, fanoutControl.err, completionControl.err, heartbeat.err, draining.err)
 		s.mu.Lock()
 		s.starting, s.calling, s.cleaning = false, false, true
-		touched := s.touched
+		cleanupRequired := s.touched || s.subscriptionCleanupPending
 		s.mu.Unlock()
-		if touched {
+		if cleanupRequired {
 			// 最后撤销原完整成员集合，任务和心跳未知仍保留各自账本，不通过注销洗掉执行责任。
-			cleanup := s.startRuntimeNodeCall(ctx, s.unregisterRuntimeMetadata)
+			cleanup := s.startRuntimeNodeCall(ctx, s.cleanupRuntimeResources)
 			<-cleanup.done
 			cleanup.cancel()
 			err = errors.Join(err, cleanup.err)
 		}
 		s.mu.Lock()
-		s.cleaning, s.calling, s.cleanupAttempted = false, false, touched
+		s.cleaning, s.calling, s.cleanupAttempted = false, false, cleanupRequired
 		s.mu.Unlock()
 	}()
 	ticker := time.NewTicker(10 * time.Millisecond)

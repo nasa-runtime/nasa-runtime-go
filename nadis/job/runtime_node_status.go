@@ -26,13 +26,14 @@ func (n *RuntimeNode) Snapshot() (RuntimeNodeStatus, error) {
 		Unsettled:     s.unsettled,
 	}
 	touched, cleanupAttempted := s.touched, s.cleanupAttempted
+	subscriptionCleanupPending := s.subscriptionCleanupPending
 	s.mu.Unlock()
 	r := s.registry
 	r.mu.Lock()
 	windowOK := r.checkLivenessLocked(time.Now()) == nil && !r.authorityStarted.IsZero()
 	value.Registered = len(r.confirmedWorkers)
 	value.Unregistered = r.unregistered
-	value.CleanupPending = touched && !r.unregistered
+	value.CleanupPending = subscriptionCleanupPending || touched && !r.unregistered
 	value.HeartbeatPending = r.pendingHeartbeat != nil
 	confirmed := !r.registrationUncertain && r.pendingHeartbeat == nil && r.confirmedState == "ACTIVE" && len(r.confirmedWorkers) == len(r.declarations)
 	registrationPending := r.registrationUncertain && !r.unregistered
@@ -77,7 +78,7 @@ func (s *runtimeNodeState) unregisterRuntimeMetadata(ctx context.Context) error 
 	return err
 }
 
-// CleanupMetadata 业务作用：在旧节点全部真实idle且同profile无人发布时显式处理原元数据，不重放业务或恢复节点。
+// CleanupMetadata 业务作用：在旧节点全部真实 idle 后接续自有订阅和原登记清理，不重放业务或恢复节点。
 // 参数说明：
 // - ctx：存活且剩余最多30秒的清理调用预算。
 // 返回：原注销确认及本节点未决状态；并发节点或维护拒绝。控制及最终日志退出前保留profile占用，任务未知不因清理消失。
@@ -91,12 +92,12 @@ func (n *RuntimeNode) CleanupMetadata(ctx context.Context) (err error) {
 	s, p := n.state, n.state.profile
 	p.maintenanceMu.Lock()
 	s.mu.Lock()
-	if s.active || s.control != 0 || s.cleanup || p.runtimeNode != nil || p.ordinaryNode != nil || p.maintenanceLoop != nil {
+	if s.active || s.control != 0 || s.cleanup || p.runtimeNode != nil && p.runtimeNode != s || p.ordinaryNode != nil || p.maintenanceLoop != nil {
 		s.mu.Unlock()
 		p.maintenanceMu.Unlock()
 		return ErrRuntimeNodeBusy
 	}
-	if !s.started || !s.touched {
+	if !s.started || !s.touched && !s.subscriptionCleanupPending {
 		s.mu.Unlock()
 		p.maintenanceMu.Unlock()
 		return ErrRuntimeNodeStopped
@@ -125,7 +126,7 @@ func (n *RuntimeNode) CleanupMetadata(ctx context.Context) (err error) {
 		}
 		s.observeRuntimeNode(err, false)
 	}()
-	err = s.unregisterRuntimeMetadata(ctx)
+	err = s.cleanupRuntimeResources(ctx)
 	completed = true
 	return err
 }

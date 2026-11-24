@@ -3330,7 +3330,9 @@ Snapshot的Started和Active表示生命期责任，Calling表示尚未真实返�
 
 存在Fanout绑定时，subscription必须来自同私有profile及完整身份，并在`Run(ctx)`前由宿主完成全部频道ACK；没有Fanout绑定时必须传nil。宿主先准备共享布局、定义及借用订阅，再构造节点并同步驱动Run。Run完整登记所有绑定，等待首次真实心跳确认后才开放消费与维护；任一部分启动失败都先关门、等待已发调用真正退出，再尝试撤销已触达的完整成员集合。启动及最后清理各有独立最多30秒预算，超时仍等待不配合取消的调用及日志实际退出。
 
-节点存在Fanout角色时，两角色的新读取都跟随同一恢复监督。原订阅失效会暂停新读取，合法旧业务继续沿原节点与租约窗口续期。宿主自行准备更高代次完整ACK会话，再显式调用`node.RecoverSubscription(ctx, replacement)`；服务端ACTIVE与正式本地采用都成立后才继续。启动中恢复拒绝Busy；普通节点、永久停止、失权或未知都不能借恢复重新开放。节点不自动重连或关闭借用订阅。
+`profile.NewRuntimeNodeWithSubscriptionPlan(bindings, plan, ordinaryWorkers, fanoutWorkers)` 使 Fanout 节点拥有订阅会话。构造只准备内存，`Run` 获得节点占用后才按原启动预算建立全部固定桶频道，完整 ACK 后进入登记与首心跳。业务、维护与心跳退出后，节点等待自己的订阅真实关闭，再注销原登记。关闭失败保留原会话及节点占用，宿主可以通过同一个节点的 `CleanupMetadata` 接续清理。客户端和 Source 的最终关闭由宿主管理。
+
+节点存在Fanout角色时，两角色的新读取都跟随同一恢复监督。原订阅失效会暂停新读取，合法旧业务继续沿原节点与租约窗口续期。借用订阅的节点由宿主准备更高代次完整 ACK 会话，再通过 `node.RecoverSubscription(ctx, replacement)` 交接。服务端 ACTIVE 与正式本地采用都成立后才继续。启动中恢复拒绝 Busy，永久停止、失权和持久未决封闭后续资格。
 
 `StopAdmission()`先不可逆关闭全节点新准入，并立即冻结永久DRAINING意图，再记录停止。正常停止保留旧业务与续租；父ctx取消、真实失权或子阶段失败先保护全节点，再请求旧业务协作取消。取消请求不证明业务、Source或defer已经结束。保持排干心跳直到全部消费、维护、业务及在途日志真正退出，再结束心跳、等待恢复与Raw调用退出，最后尝试原Registry注销。同profile的其它RuntimeNode、OrdinaryNode、独立维护和旧清理在上述责任真实结束前不能取得发布权。
 

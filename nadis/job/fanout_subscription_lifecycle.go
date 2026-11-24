@@ -63,8 +63,8 @@ func (s *fanoutSubscriptionState) live() bool {
 // invalidate 业务作用：先永久关闭本代次，再安排拥有资源的清理，避免慢关闭留下可用旧消息。
 // 参数说明：
 // - reason：有限内部失败类别，不包含频道、连接地址、凭证或底层错误正文。
-// 返回：幂等撤销Ready并唤醒等待者；清理不确定时可再次安排精确原资源关闭。
-func (s *fanoutSubscriptionState) invalidate(reason string) {
+// 返回：当前清理尝试真实退出的通知。已确认关闭返回已完成通知，失败时可再次关闭精确原资源。
+func (s *fanoutSubscriptionState) invalidate(reason string) <-chan struct{} {
 	s.mu.Lock()
 	if !s.invalid {
 		s.invalid = true
@@ -72,9 +72,14 @@ func (s *fanoutSubscriptionState) invalidate(reason string) {
 		s.status.Failure = reason
 		close(s.bad)
 	}
-	if s.finished || s.cleanupRunning {
+	if s.cleanupRunning {
+		done := s.cleanupDone
 		s.mu.Unlock()
-		return
+		return done
+	}
+	if s.finished {
+		s.mu.Unlock()
+		return s.done
 	}
 	if !s.status.Started {
 		s.status.Started = true
@@ -82,8 +87,11 @@ func (s *fanoutSubscriptionState) invalidate(reason string) {
 	}
 	s.cleanupRunning = true
 	s.status.Active = true
+	done := make(chan struct{})
+	s.cleanupDone = done
 	s.mu.Unlock()
 	go s.cleanup()
+	return done
 }
 
 // cleanup 业务作用：在所有实际连接与后台调用结束后解除profile独占，未定关闭不释放原责任。
@@ -94,6 +102,7 @@ func (s *fanoutSubscriptionState) cleanup() {
 		_ = recover()
 		s.mu.Lock()
 		s.cleanupRunning = false
+		close(s.cleanupDone)
 		s.mu.Unlock()
 	}()
 	// 初始化回调可能忽略取消；先关闭已取得的连接，再等实际初始化返回，不能用等待超时推定退出。

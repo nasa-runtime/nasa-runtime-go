@@ -102,6 +102,11 @@ func (s *runtimeNodeState) startRuntimeNodeCall(parent context.Context, operatio
 func (s *runtimeNodeState) runtimeStartup(ctx context.Context, registered, ready chan struct{}) error {
 	s.recoverRuntimeNode(1)
 	jobLogger.Info("RedisJob runtime node started", "source_id", s.profile.layout.source.id, "layout_id", s.profile.layout.id, "node_id", s.id, "operation", "runtime_node", "capabilities", len(s.registry.declarations))
+	if s.managedSubscription != nil {
+		if err := s.openRuntimeNodeSubscription(ctx); err != nil {
+			return err
+		}
+	}
 	r := &ExecutorRegistry{state: s.registry}
 	for _, declaration := range s.registry.declarations {
 		if err := s.runtimeStartupAdmission(ctx); err != nil {

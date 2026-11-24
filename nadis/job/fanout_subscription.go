@@ -57,6 +57,7 @@ type fanoutSubscriptionState struct {
 	lanes          []*fanoutSubscriptionLane
 	readers        sync.WaitGroup
 	cleanupRunning bool
+	cleanupDone    chan struct{}
 	finished       bool
 	owned          bool
 }

@@ -45,33 +45,35 @@ type RuntimeNodeStatus struct {
 }
 
 type runtimeNodeState struct {
-	profile          *runtimeProfileState
-	registry         *executorRegistryState
-	domain           *runtimeHandlerExecutorState
-	consumer         *dispatchConsumerState
-	notifications    *fanoutNotificationConsumerState
-	heartbeat        *heartbeatLoopState
-	dispatch         *dispatchLoopState
-	signals          *fanoutSignalLoopState
-	maintenance      *maintenanceLoopState
-	fanoutMonitor    *FanoutMonitor
-	fanoutRoots      *HandlerCatalog
-	admission        *ordinaryAdmission
-	mu               sync.Mutex
-	id               uint64
-	started          bool
-	active           bool
-	starting         bool
-	ready            bool
-	cleaning         bool
-	calling          bool
-	control          int
-	touched          bool
-	cleanup          bool
-	cleanupAttempted bool
-	unsettled        bool
-	idle             chan struct{}
-	events           [8]nalog.EventGate
+	profile                    *runtimeProfileState
+	registry                   *executorRegistryState
+	domain                     *runtimeHandlerExecutorState
+	consumer                   *dispatchConsumerState
+	notifications              *fanoutNotificationConsumerState
+	heartbeat                  *heartbeatLoopState
+	dispatch                   *dispatchLoopState
+	signals                    *fanoutSignalLoopState
+	maintenance                *maintenanceLoopState
+	fanoutMonitor              *FanoutMonitor
+	fanoutRoots                *HandlerCatalog
+	managedSubscription        *FanoutSubscription
+	admission                  *ordinaryAdmission
+	mu                         sync.Mutex
+	id                         uint64
+	started                    bool
+	active                     bool
+	starting                   bool
+	ready                      bool
+	cleaning                   bool
+	calling                    bool
+	control                    int
+	touched                    bool
+	cleanup                    bool
+	cleanupAttempted           bool
+	subscriptionCleanupPending bool
+	unsettled                  bool
+	idle                       chan struct{}
+	events                     [8]nalog.EventGate
 }
 
 // NewRuntimeNode 业务作用：装配当前节点的唯一登记、共同业务容量、跨槽任务协调及同一准入保护。
@@ -168,6 +170,26 @@ func (p *RuntimeProfile) NewRuntimeNode(bindings []HandlerBinding, subscription 
 	}
 	close(s.idle)
 	return &RuntimeNode{state: s}, nil
+}
+
+// NewRuntimeNodeWithSubscriptionPlan 业务作用：让运行节点拥有 Fanout 订阅的建立与退出，由完整确认保护登记资格。
+// 参数说明：
+// - bindings：同私有 RuntimeProfile 和节点身份的 Handler 声明集合，至少包含一个 Fanout 声明。
+// - plan：冻结全部固定桶频道的同来源、同节点订阅计划。
+// - ordinaryWorkers：普通角色的固定消费 worker 数，角色缺席时为零。
+// - fanoutWorkers：Fanout 角色的固定消费 worker 数。
+// 返回：纯内存的单生命期节点，来源、身份或角色不符时拒绝。运行节点关闭自己建立的订阅，客户端仍由调用方管理。
+func (p *RuntimeProfile) NewRuntimeNodeWithSubscriptionPlan(bindings []HandlerBinding, plan *FanoutSubscriptionPlan, ordinaryWorkers, fanoutWorkers int) (*RuntimeNode, error) {
+	subscription, err := plan.NewSubscription()
+	if err != nil {
+		return nil, errors.Join(ErrRuntimeNode, err)
+	}
+	node, err := p.NewRuntimeNode(bindings, subscription, ordinaryWorkers, fanoutWorkers)
+	if err != nil {
+		return nil, err
+	}
+	node.state.managedSubscription = subscription
+	return node, nil
 }
 
 // String 业务作用：默认格式化不展开节点身份、声明、订阅及处理中的业务材料。

@@ -41,10 +41,7 @@ func NewRawConsumerRoute(topic, event string, handle func(context.Context, Consu
 		if err != nil {
 			return err
 		}
-		if err := handle(ctx, record, payload); err != nil {
-			return ErrConsumerHandler
-		}
-		return nil
+		return consumerHandlerResult(handle(ctx, record, payload))
 	})
 }
 
@@ -63,10 +60,7 @@ func NewJSONConsumerRoute[T any](topic, event string, handle func(context.Contex
 		if err != nil {
 			return err
 		}
-		if err := handle(ctx, record, payload); err != nil {
-			return ErrConsumerHandler
-		}
-		return nil
+		return consumerHandlerResult(handle(ctx, record, payload))
 	})
 }
 
@@ -88,10 +82,7 @@ func NewProtocolConsumerRoute[T any](topic, event string, mode proto.Mode, decod
 		if err != nil {
 			return err
 		}
-		if err := handle(ctx, record, payload); err != nil {
-			return ErrConsumerHandler
-		}
-		return nil
+		return consumerHandlerResult(handle(ctx, record, payload))
 	})
 }
 

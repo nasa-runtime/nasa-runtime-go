@@ -3,16 +3,33 @@ package nafka
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strconv"
 	"time"
 )
 
 var (
+	ErrConsumerDeferred           = errors.New("Kafka consumer handler deferred processing")
 	ErrConsumerRetryExhausted     = errors.New("Kafka consumer handler attempt limit reached")
 	ErrConsumerDeadLettered       = errors.New("Kafka consumer handler failure was confirmed on the dead-letter topic")
 	ErrConsumerDeadLetterRequired = errors.New("Kafka consumer record requires a confirmed dead-letter delivery")
 )
+
+// consumerHandlerResult 业务作用：只将业务回调的有限状态交给重试裁决。
+// 参数说明：
+// - err：业务回调返回的结果，可以包装控制态延期。
+// 返回：成功、控制态延期或普通失败，不传播业务错误正文。
+func consumerHandlerResult(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrConsumerDeferred):
+		return ErrConsumerDeferred
+	default:
+		return ErrConsumerHandler
+	}
+}
 
 // ConsumerRetryConfig 控制类型化处理的普通失败预算。MaxAttempts 包含第一次尝试。
 type ConsumerRetryConfig struct {
@@ -43,24 +60,26 @@ func freezeConsumerRetry(config *ConsumerRetryConfig, typed bool) (ConsumerRetry
 	return result, nil
 }
 
-// invokeConsumerRoute 业务作用：在同一个分区责任内处理普通失败和退避，等待期间保留该条记录的顺序。
+// invokeConsumerRoute 业务作用：在同一个分区责任内处理普通失败及业务延期，退避期间保留该条记录的顺序。
 // 参数说明：
 // - ctx：同时观察调用取消和分配失权的处理范围。
 // - assignment：当前 Kafka 分配自己的取消范围。
 // - record：该组实际交付的原始记录。
 // - declaration：按原有头部核实的线路声明。
 // - handle：冻结的解码和业务回调入口。
-// 返回：原记录和真实投递次数；失败、预算耗尽和失权均不得生成确认。
+// 返回：原记录、总投递与普通预算序号；失败、预算耗尽、取消和失权均不得生成确认。
 func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, record ConsumerRecord, declaration WireRoute, handle consumerRouteHandler) (ConsumerRecord, error) {
-	for attempt := uint32(1); ; attempt++ {
+	deliveryAttempt, retryAttempt := uint32(1), uint32(1)
+	for {
 		// 退避之后需要重新证明旧分区仍可启动业务，不能让已经取消的等待开启下一次调用。
 		if assignment.Err() != nil {
 			return record, ErrConsumerAssignment
 		}
-		if err := s.beginDeliveryAttempt(ctx, record, attempt); err != nil {
+		if err := s.beginDeliveryAttempt(ctx, record, deliveryAttempt); err != nil {
 			return record, err
 		}
-		record.DeliveryAttempt = attempt
+		record.DeliveryAttempt = deliveryAttempt
+		record.RetryAttempt = retryAttempt
 		input := record
 		if s.retry.MaxAttempts != 0 {
 			input = copyDeliveryAttempt(record)
@@ -72,11 +91,22 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 		if waiting := ctx.Err(); waiting != nil {
 			return record, waiting
 		}
-		if s.retry.MaxAttempts == 0 || !errors.Is(err, ErrConsumerHandler) {
+		if s.retry.MaxAttempts == 0 {
 			return record, err
 		}
-		if attempt >= s.retry.MaxAttempts {
-			return record, errors.Join(ErrConsumerRetryExhausted, ErrConsumerHandler)
+		switch {
+		case errors.Is(err, ErrConsumerDeferred):
+			// 控制态延期重新交付同一条记录，保留普通失败次数，以免短暂停机触发死信。
+		case errors.Is(err, ErrConsumerHandler):
+			if retryAttempt >= s.retry.MaxAttempts {
+				return record, errors.Join(ErrConsumerRetryExhausted, ErrConsumerHandler)
+			}
+			retryAttempt++
+		default:
+			return record, err
+		}
+		if deliveryAttempt < math.MaxUint32 {
+			deliveryAttempt++
 		}
 
 		// 保留该分区的顺序责任直到处理结束，其它分区可以继续派发。

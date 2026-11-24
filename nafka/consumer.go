@@ -57,6 +57,7 @@ type ConsumerRecord struct {
 	ConsumerPartition
 	Assignment      uint64
 	DeliveryAttempt uint32
+	RetryAttempt    uint32
 	receipt         *processingReceipt
 }
 

@@ -50,6 +50,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 配置 `ConsumerConfig.Retry` 可让当前 `DispatchNext` 对业务失败进行有界重试。默认最多三次尝试，间隔 500ms。回调每次获得独立原文副本，`DeliveryAttempt` 与框架写入的 `X-Nasa-Delivery-Attempt` 从 1 递增。等待取消或分配失权时结束本次派发。预算用尽返回 `ErrConsumerRetryExhausted` 并保留未确认的原记录。调用方可以用取得的凭据显式提交死信，死信证据使用实际尝试次数。
 
+遇到需要稍后再处理的业务状态，回调可返回 `ErrConsumerDeferred`。启用重试后，延期经过同一退避，并增加 `DeliveryAttempt`，普通失败预算序号 `RetryAttempt` 保持原值。它们只描述当前派发过程。调用取消和失权时仍保留原位点。
+
 同时启用 `Retry.DeadLetterOnExhaustion` 和组的死信配置时，重试耗尽由原派发接管死信。本地源确认和实际目标回执都成功时，`DispatchNext` 的错误同时匹配 `ErrConsumerRetryExhausted` 和 `ErrConsumerDeadLettered`，该源位点随后可提交。目标拒绝或停止等待期间，后续记录继续留在原分区。死信失败后可使用返回的原记录凭据执行显式死信，实际确认后恢复该分区。等待必需死信的记录拒绝手动确认。其它分区受相同组的独立额度约束，可继续处理。
 
 `ConsumerConfig.DeadLetter` 为组固定死信生产 lane 和目标后缀，默认后缀是 `.DLT`。将源主题和对应目标加入同一来源的允许范围。组按 `MaxEvidenceBytes` 保留待处理的原始 Kafka 记录，业务得到独立副本。

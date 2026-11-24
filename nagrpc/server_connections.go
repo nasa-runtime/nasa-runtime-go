@@ -145,10 +145,22 @@ func (s *serverState) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.C
 	return ctx
 }
 
-// HandleRPC 业务作用：保留 grpc-go 的 RPC 观测入口，容量归还以业务处理器的真实退出为准。
-// 参数说明: 无。
-// 返回：观测事件不会改变已受理 RPC 的在途责任。
-func (s *serverState) HandleRPC(context.Context, stats.RPCStats) {
+// HandleRPC 业务作用：用 gRPC 的实际解码与终态交付观察推进原预约。
+// 参数说明：
+// - ctx：已经带有原请求预约的传输上下文。
+// - event：gRPC 交付的实际处理事件。
+// 返回：只记录真实开始和结束。请求中途取消不会提前交还已经分派的预约。
+func (s *serverState) HandleRPC(ctx context.Context, event stats.RPCStats) {
+	reservation, _ := ctx.Value(callReservationKey{}).(*callReservation)
+	if reservation == nil {
+		return
+	}
+	switch event.(type) {
+	case *stats.Begin:
+		reservation.startDecoding()
+	case *stats.End:
+		reservation.finish()
+	}
 }
 
 // admitConnectionRequest 业务作用：在线性化的连接期限内确认首请求，并保留正常后续调用。

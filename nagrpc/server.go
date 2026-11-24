@@ -47,10 +47,12 @@ type serverState struct {
 	serveDone     chan struct{}
 	done          chan struct{}
 	mu            sync.Mutex
+	calls         sync.WaitGroup
 	phase         Phase
 	active        int
 	connections   map[net.Addr]*acceptedConnection
 	methods       map[string]*methodAdmission
+	shapes        map[string]bool
 	forced        bool
 	err           error
 }
@@ -253,6 +255,8 @@ func (s *serverState) drain(started bool) {
 		_ = s.listener.Close()
 		s.rpc.Stop()
 	}
+	// gRPC 已停止接流，等待解码前的最后一份传输预约也真实归还后才发布停止。
+	s.calls.Wait()
 	s.mu.Lock()
 	s.phase = Stopped
 	close(s.done)

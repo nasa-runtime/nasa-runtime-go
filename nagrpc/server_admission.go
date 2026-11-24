@@ -1,0 +1,163 @@
+package nagrpc
+
+import (
+	"context"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// RPCLimits 为开始受理的单次和流式调用分别设置服务端总时长。
+type RPCLimits struct {
+	UnaryTimeout      time.Duration
+	MaxStreamDuration time.Duration
+}
+
+type callStage uint8
+
+const (
+	callReserved callStage = iota
+	callDispatched
+	callExecuting
+	callReleased
+)
+
+type callReservation struct {
+	owner  *serverState
+	method *methodAdmission
+	cancel context.CancelFunc
+	stage  callStage
+}
+
+type callReservationKey struct{}
+
+// defaultRPCLimits 业务作用：为不同形状的实际 gRPC 调用提供明确的服务端期限。
+// 参数说明: 无。
+// 返回：一元调用默认 30 秒，流式调用默认 1 小时。
+func defaultRPCLimits() RPCLimits {
+	return RPCLimits{
+		UnaryTimeout:      30 * time.Second,
+		MaxStreamDuration: time.Hour,
+	}
+}
+
+// valid 业务作用：保证一元与流式时长使用可表示的硬上限，阻止无限期占用生产额度。
+// 参数说明: 无。
+// 返回：一元期限不超过 5 分钟、流期限不超过 7 天且均为正时返回 true。
+func (limits RPCLimits) valid() bool {
+	return limits.UnaryTimeout > 0 && limits.UnaryTimeout <= 5*time.Minute &&
+		limits.MaxStreamDuration > 0 && limits.MaxStreamDuration <= 7*24*time.Hour
+}
+
+// reserveCall 业务作用：在读入消息前申请合计和方法容量，并让原传输使用同一个执行期限。
+// 参数说明：
+// - ctx：已核对实际连接和认证身份的请求上下文。
+// - path：已登记方法的规范路径。
+// - streaming：该生成方法是否接受或返回消息流。
+// 返回：持有预约的上下文，保留较早的客户端期限。没有开始执行的预约随传输终止归还。
+func (s *serverState) reserveCall(ctx context.Context, path string, streaming bool) (context.Context, error) {
+	if err := callContextError(ctx); err != nil {
+		return ctx, err
+	}
+	method, err := s.admitRPC(path)
+	if err != nil {
+		return ctx, err
+	}
+	budget := s.config.RPC.UnaryTimeout
+	if streaming {
+		budget = s.config.RPC.MaxStreamDuration
+	}
+	timed, cancel := context.WithTimeout(ctx, budget)
+	reservation := &callReservation{
+		owner:  s,
+		method: method,
+		cancel: cancel,
+	}
+	// 传输可能在分派解码前结束，回调只回收尚未交给 gRPC 实际处理的预约。
+	context.AfterFunc(timed, reservation.abandon)
+	return context.WithValue(timed, callReservationKey{}, reservation), nil
+}
+
+// startDecoding 业务作用：确认 gRPC 已接手解码责任，取消后也要等实际解码和传输结束。
+// 参数说明: 无。
+// 返回：首次分派时更新预约，已取消且提前归还的预约保持退役。
+func (r *callReservation) startDecoding() {
+	s := r.owner
+	s.mu.Lock()
+	if r.stage == callReserved {
+		r.stage = callDispatched
+	}
+	s.mu.Unlock()
+}
+
+// claimCall 业务作用：将正在解码的原预约移交给即将实际执行的生成 Handler。
+// 参数说明：
+// - ctx：经过解码的单次调用或已建立的流上下文。
+// 返回：原预约只交付一次，已经终止或被释放的调用不能进入业务。
+func (s *serverState) claimCall(ctx context.Context) error {
+	reservation, _ := ctx.Value(callReservationKey{}).(*callReservation)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := callContextError(ctx); err != nil {
+		return err
+	}
+	if reservation == nil || reservation.owner != s || reservation.stage != callDispatched {
+		return status.Error(codes.Unavailable, "server call was not admitted")
+	}
+	// 实际 Handler 接手后，客户端取消只能撤销继续 I/O，容量保留到业务真正退出。
+	reservation.stage = callExecuting
+	return nil
+}
+
+// abandon 业务作用：归还因断开、期限或解码退出而未被 Handler 取得的原预约。
+// 参数说明: 无。
+// 返回：只释放尚未转入执行的预约，已经执行的请求仍由真实 Handler 持有。
+func (r *callReservation) abandon() {
+	s := r.owner
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.stage == callReserved {
+		r.releaseLocked()
+	}
+}
+
+// finish 业务作用：实际解码、生成 Handler 及终态交付结束后归还预约并结束执行时钟。
+// 参数说明: 无。
+// 返回：真实在途数及方法额度已归还，尚存计时器可清理。
+func (r *callReservation) finish() {
+	s := r.owner
+	s.mu.Lock()
+	if r.stage != callReleased {
+		r.releaseLocked()
+	}
+	s.mu.Unlock()
+	r.cancel()
+}
+
+// releaseLocked 业务作用：一次性确认原预约退出，归还所有计数及等待责任。
+// 参数说明: 无。
+// 返回：预约标记释放。调用者持有节点锁并已经确认唯一释放路径。
+func (r *callReservation) releaseLocked() {
+	r.stage = callReleased
+	s := r.owner
+	s.active--
+	if r.method != nil {
+		r.method.active--
+	}
+	s.calls.Done()
+}
+
+// callContextError 业务作用：把原调用的取消或最早期限投影为固定 gRPC 结局。
+// 参数说明：
+// - ctx：携带客户端期限与服务端上限的调用上下文。
+// 返回：已失去继续执行资格时返回状态错误，否则保留业务执行资格。
+func callContextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return status.Error(codes.DeadlineExceeded, "gRPC method duration exceeded")
+	}
+	return nil
+}

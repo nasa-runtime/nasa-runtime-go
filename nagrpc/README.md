@@ -45,13 +45,15 @@ if err := server.Activate(ctx); err != nil {
 
 `ServerConfig.MethodPolicies` 使用完整生成方法路径（例如 `/orders.v1.OrderService/Reserve`）。业务、health 和已启用反射的实际方法可以配置 `MethodPolicy`。计划冻结策略，尚未装配的路径在绑定前被拒绝。
 
-`RequirePeerIdentity` 在读取业务消息前要求当前连接已经通过 mTLS 客户端证书验证，拒绝返回 `Unauthenticated`。`MaxConcurrentRPCs` 为该方法分配独立的在途上限，零值使用监听器共享上限。流式调用持有额度到实际退出，包括处理取消和运行 `defer` 的时间。
+`RequirePeerIdentity` 在读取业务消息前要求当前连接已经通过 mTLS 客户端证书验证，拒绝返回 `Unauthenticated`。`MaxConcurrentRPCs` 为该方法分配独立的在途上限，零值使用监听器共享上限。单次和流式调用在消息解码前获得额度，在实际解码、Handler 及终态处理结束后归还。
 
 `RequestsPerSecond` 和 `Burst` 同时配置，初始令牌数等于 `Burst`。速率、突发和并发只限制本次绑定的节点。只有通过开放状态、身份和容量门禁的调用才消费令牌，容量或速率不足返回 `ResourceExhausted`。
 
 ## 限制与停机
 
-默认收发消息各为 4 MiB。每条连接最多 128 个并发流，所有连接合计最多 1024 个在途 RPC。业务单次调用和三种流式调用共享总容量。处理器及其 `defer` 完成后才归还额度。容量用尽返回 `ResourceExhausted`，已关闭的新调用返回 `Unavailable`。
+默认收发消息各为 4 MiB。每条连接最多 128 个并发流，所有连接合计最多 1024 个在途 RPC。业务单次调用和三种流式调用共享总容量。容量用尽返回 `ResourceExhausted`，已关闭的新调用返回 `Unavailable`。
+
+`ServerConfig.RPC` 分别设置 `UnaryTimeout` 和 `MaxStreamDuration`，默认 30 秒和 1 小时。执行期限从解码前的准入开始，较短的客户端期限继续生效。过期会结束等待中的消息读写并通知 Handler。Handler 需要及时响应上下文取消以交付终态，原额度会保留到实际处理结束。超过期限的业务回复返回 `DeadlineExceeded`。
 
 `ServerConfig.Connections` 约束 TCP 接入和连接活动。默认最多同时持有 256 条连接，包括正在握手的连接。握手应在 10 秒内完成。HTTP/2 建立后，30 秒内没有首个 gRPC 请求的连接关闭。已建立的连接持续空闲 5 分钟后由 grpc-go 发送 GOAWAY。已受理的 RPC 保持原执行期限。`Snapshot().OpenConnections` 包含尚未关闭的受管连接。
 

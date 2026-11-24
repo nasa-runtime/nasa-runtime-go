@@ -22,20 +22,21 @@ func (s *healthStream) Context() context.Context {
 	return s.ctx
 }
 
-// unaryRPC 业务作用：在当前节点开放且总容量可用时执行单次 RPC，直到实际处理器退出才归还许可。
+// unaryRPC 业务作用：执行已经通过传输准入的单次 RPC，并在交付响应前复验原执行期限。
 // 参数说明：
 // - ctx：由 gRPC 传输交付的原请求上下文。
 // - request：本次由生成代码解码的消息。
-// - info：当前实际路由的完整方法路径。
 // - handler：生成服务绑定的实际调用入口。
-// 返回：原业务回复或错误。关闭和容量耗尽在进入业务前拒绝。
-func (s *serverState) unaryRPC(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	method, err := s.admitRPC(info.FullMethod)
-	if err != nil {
+// 返回：期限内交付原业务回复或错误，迟到回复返回期限或取消结局。
+func (s *serverState) unaryRPC(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	if err := s.claimCall(ctx); err != nil {
 		return nil, err
 	}
-	defer s.releaseRPC(method)
-	return handler(ctx, request)
+	reply, err := handler(ctx, request)
+	if expired := callContextError(ctx); expired != nil {
+		return nil, expired
+	}
+	return reply, err
 }
 
 // streamRPC 业务作用：为真实流生命期保留共享总容量，并把健康订阅绑定到节点的健康撤销。
@@ -46,11 +47,10 @@ func (s *serverState) unaryRPC(ctx context.Context, request any, info *grpc.Unar
 // - handler：生成服务的实际流处理入口。
 // 返回：流处理完成或固定拒绝。业务流随原传输排干，健康订阅随健康状态停止。
 func (s *serverState) streamRPC(service any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	method, err := s.admitRPC(info.FullMethod)
-	if err != nil {
+	ctx := stream.Context()
+	if err := s.claimCall(ctx); err != nil {
 		return err
 	}
-	defer s.releaseRPC(method)
 	if info.FullMethod == healthpb.Health_Watch_FullMethodName {
 		ctx, cancel := context.WithCancel(stream.Context())
 		defer cancel()
@@ -61,7 +61,11 @@ func (s *serverState) streamRPC(service any, stream grpc.ServerStream, info *grp
 			ctx:          ctx,
 		}
 	}
-	return handler(service, stream)
+	err := handler(service, stream)
+	if expired := callContextError(ctx); expired != nil {
+		return expired
+	}
+	return err
 }
 
 // admitRPC 业务作用：在同一节点锁内复验激活资格、全局容量、方法容量和方法速率。
@@ -90,18 +94,6 @@ func (s *serverState) admitRPC(path string) (*methodAdmission, error) {
 		method.active++
 	}
 	s.active++
+	s.calls.Add(1)
 	return method, nil
-}
-
-// releaseRPC 业务作用：已受理处理器及其 defer 实际结束后归还当前节点和方法容量。
-// 参数说明：
-// - method：本次实际取得的方法状态，未配置独立规则时为 nil。
-// 返回：实际在途数减少，无论宿主已请求排干或传输已取消。
-func (s *serverState) releaseRPC(method *methodAdmission) {
-	s.mu.Lock()
-	s.active--
-	if method != nil {
-		method.active--
-	}
-	s.mu.Unlock()
 }

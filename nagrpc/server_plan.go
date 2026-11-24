@@ -43,6 +43,7 @@ type ServerConfig struct {
 	MaxConcurrentRPCs      int
 	DrainTimeout           time.Duration
 	Connections            ConnectionLimits
+	RPC                    RPCLimits
 	MethodPolicies         map[string]MethodPolicy
 	TLS                    TLSAcceptor
 	TLSOwner               TLSAcceptorOwner
@@ -61,6 +62,7 @@ type serverPlanState struct {
 	config     ServerConfig
 	services   []registeredService
 	reflection *reflectionPlan
+	shapes     map[string]bool
 }
 
 type registeredService struct {
@@ -80,6 +82,7 @@ func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 		MaxConcurrentRPCs:      1024,
 		DrainTimeout:           20 * time.Second,
 		Connections:            defaultConnectionLimits(),
+		RPC:                    defaultRPCLimits(),
 	}
 }
 
@@ -92,10 +95,13 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 	if config.Connections == (ConnectionLimits{}) {
 		config.Connections = defaultConnectionLimits()
 	}
+	if config.RPC == (RPCLimits{}) {
+		config.RPC = defaultRPCLimits()
+	}
 	if !config.Listen.IsValid() || config.MaxReceiveMessageBytes < 1 || config.MaxReceiveMessageBytes > MaxMessageBytes ||
 		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > MaxMessageBytes ||
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||
-		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid() {
+		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid() || !config.RPC.valid() {
 		return nil, ErrServerPlan
 	}
 	if config.TLS.state != nil && config.TLSOwner.current != nil {
@@ -136,7 +142,8 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 		}
 		plan.reflection = directory
 	}
-	policies, err := freezeMethodPolicies(config, plan.services)
+	plan.shapes = freezeRPCShapes(plan.services, config.Reflection)
+	policies, err := freezeMethodPolicies(config, plan.shapes)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +235,7 @@ func (p *ServerPlan) Bind(ctx context.Context) (*Server, error) {
 	if identity != nil && !identity.validAt(time.Now()) {
 		return nil, ErrTLSConfiguration
 	}
-	state := newBoundServer(plan.config)
+	state := newBoundServer(plan.config, plan.shapes)
 	for i := range plan.services {
 		service := &plan.services[i]
 		state.health.SetServingStatus(service.descriptor.ServiceName, healthpb.HealthCheckResponse_NOT_SERVING)
@@ -258,8 +265,9 @@ func (p *ServerPlan) Bind(ctx context.Context) (*Server, error) {
 // newBoundServer 业务作用：创建统一的 gRPC 传输、待激活健康状态及 RPC 总额度。
 // 参数说明：
 // - config：已经校验的冻结服务与排干预算。
+// - shapes：实际生成方法的规范路径和调用形状。
 // 返回：尚未持有监听器的私有 owner，全部生成方法共享消息和调用限制。
-func newBoundServer(config ServerConfig) *serverState {
+func newBoundServer(config ServerConfig, shapes map[string]bool) *serverState {
 	healthContext, stopHealth := context.WithCancel(context.Background())
 	s := &serverState{
 		config:        config,
@@ -270,6 +278,7 @@ func newBoundServer(config ServerConfig) *serverState {
 		done:          make(chan struct{}),
 		connections:   make(map[net.Addr]*acceptedConnection),
 		methods:       newMethodAdmission(config.MethodPolicies),
+		shapes:        shapes,
 		health:        health.NewServer(),
 		healthContext: healthContext,
 		cancelHealth:  stopHealth,

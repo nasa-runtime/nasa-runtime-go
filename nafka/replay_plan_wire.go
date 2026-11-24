@@ -63,10 +63,7 @@ func (p ReplayPlan) payload() ([]byte, error) {
 	payload = binary.BigEndian.AppendUint32(payload, p.Limits.Concurrency)
 	payload = binary.BigEndian.AppendUint32(payload, uint32(len(p.Ranges)))
 	for _, position := range p.Ranges {
-		payload = appendReplayText(payload, position.Topic)
-		payload = binary.BigEndian.AppendUint32(payload, uint32(position.Partition))
-		payload = binary.BigEndian.AppendUint64(payload, uint64(position.StartOffset))
-		payload = binary.BigEndian.AppendUint64(payload, uint64(position.EndOffset))
+		payload = appendReplayRange(payload, position)
 	}
 	if len(payload)+sha256.Size > MaxReplayPlanBytes {
 		return nil, ErrReplayConfig
@@ -84,20 +81,28 @@ func appendReplayText(payload []byte, value string) []byte {
 	return append(payload, value...)
 }
 
+// appendReplayRange 业务作用：按共同顺序编码计划及 checkpoint 中唯一分区的固定范围。
+// 参数说明：
+// - payload：正在构造的规范正文。
+// - position：已通过业务校验的冻结位置。
+// 返回：增加主题、分区和起止偏移后的缓冲。
+func appendReplayRange(payload []byte, position ReplayPosition) []byte {
+	payload = appendReplayText(payload, position.Topic)
+	payload = binary.BigEndian.AppendUint32(payload, uint32(position.Partition))
+	payload = binary.BigEndian.AppendUint64(payload, uint64(position.StartOffset))
+	return binary.BigEndian.AppendUint64(payload, uint64(position.EndOffset))
+}
+
 // DecodeReplayPlan 业务作用：从不可信归档恢复同一冻结计划，禁止改变合同后继续使用原进度。
 // 参数说明：
 // - archive：一次完整读取的有界回放计划归档。
 // 返回：独立的规范计划。校验和、字段或排序无法证实时不返回局部计划。
 func DecodeReplayPlan(archive []byte) (ReplayPlan, error) {
-	if len(archive) < 8+sha256.Size || len(archive) > MaxReplayPlanBytes {
+	payload := replayArchivePayload(archive, "NSKRPL01", MaxReplayPlanBytes)
+	if payload == nil {
 		return ReplayPlan{}, ErrReplayPlanCorrupt
 	}
-	payload := archive[:len(archive)-sha256.Size]
-	checksum := sha256.Sum256(payload)
-	if !bytes.Equal(archive[len(payload):], checksum[:]) || string(payload[:8]) != "NSKRPL01" {
-		return ReplayPlan{}, ErrReplayPlanCorrupt
-	}
-	reader := replayPlanReader{remaining: payload[8:]}
+	reader := replayArchiveReader{remaining: payload}
 	plan := ReplayPlan{
 		TaskID:              reader.text(128),
 		SourceID:            reader.text(128),
@@ -129,20 +134,11 @@ func DecodeReplayPlan(archive []byte) (ReplayPlan, error) {
 	}
 	plan.Ranges = make([]ReplayPosition, 0, rangeCount)
 	for range rangeCount {
-		coordinate := ConsumerPartition{
-			Topic:     reader.text(249),
-			Partition: int32(reader.number(4)),
-		}
-		start, end := int64(reader.number(8)), int64(reader.number(8))
+		position := reader.position()
 		if reader.failed {
 			return ReplayPlan{}, ErrReplayPlanCorrupt
 		}
-		plan.Ranges = append(plan.Ranges, ReplayPosition{
-			ConsumerPartition: coordinate,
-			StartOffset:       start,
-			EndOffset:         end,
-			NextOffset:        start,
-		})
+		plan.Ranges = append(plan.Ranges, position)
 	}
 	// 校验和正确仍可能包含另一种排列，复编码确保归档只有一个共同表示。
 	canonical, err := plan.Encode()
@@ -152,7 +148,25 @@ func DecodeReplayPlan(archive []byte) (ReplayPlan, error) {
 	return plan, nil
 }
 
-type replayPlanReader struct {
+// replayArchivePayload 业务作用：在展开不可信字段前核对已知回放归档的类型、边界和完整性。
+// 参数说明：
+// - archive：带格式签名与 SHA-256 的完整归档。
+// - magic：调用者要求的固定格式签名。
+// - maximum：所选格式可接受的最多字节数。
+// 返回：校验通过且去除签名和校验和的字段区，失败时返回 nil。
+func replayArchivePayload(archive []byte, magic string, maximum int) []byte {
+	if len(archive) < len(magic)+sha256.Size || len(archive) > maximum {
+		return nil
+	}
+	payload := archive[:len(archive)-sha256.Size]
+	checksum := sha256.Sum256(payload)
+	if !bytes.Equal(archive[len(payload):], checksum[:]) || string(payload[:len(magic)]) != magic {
+		return nil
+	}
+	return payload[len(magic):]
+}
+
+type replayArchiveReader struct {
 	remaining []byte
 	failed    bool
 }
@@ -161,7 +175,7 @@ type replayPlanReader struct {
 // 参数说明：
 // - size：字段长度的已验证上限内的实际字节数。
 // 返回：当前位置的字段切片；截断后保持失败状态。
-func (r *replayPlanReader) take(size int) []byte {
+func (r *replayArchiveReader) take(size int) []byte {
 	if r.failed || size > len(r.remaining) {
 		r.failed = true
 		return nil
@@ -175,7 +189,7 @@ func (r *replayPlanReader) take(size int) []byte {
 // 参数说明：
 // - size：字段约定的固定字节宽度。
 // 返回：完整数值，字段不完整时由读取失败状态阻止恢复。
-func (r *replayPlanReader) number(size int) uint64 {
+func (r *replayArchiveReader) number(size int) uint64 {
 	var value uint64
 	for _, b := range r.take(size) {
 		value = value<<8 | uint64(b)
@@ -187,7 +201,7 @@ func (r *replayPlanReader) number(size int) uint64 {
 // 参数说明：
 // - limit：该标识的共同字节上限。
 // 返回：合法可见 ASCII 字符串，非法字段会锁存归档失败。
-func (r *replayPlanReader) text(limit int) string {
+func (r *replayArchiveReader) text(limit int) string {
 	length := int(r.number(2))
 	if length < 1 || length > limit {
 		r.failed = true
@@ -203,11 +217,28 @@ func (r *replayPlanReader) text(limit int) string {
 // count 业务作用：在分配归档集合前核对业务范围个数。
 // 参数说明: 无。
 // 返回：不超过回放分区容量的正个数，异常声明会锁存归档失败。
-func (r *replayPlanReader) count() int {
+func (r *replayArchiveReader) count() int {
 	value := r.number(4)
 	if value < 1 || value > maxReplayPartitions {
 		r.failed = true
 		return 0
 	}
 	return int(value)
+}
+
+// position 业务作用：解读回放计划和 checkpoint 共用的固定分区范围。
+// 参数说明: 无。
+// 返回：原始分区及起止位置，下一位置暂取起点。截断由归档读取状态记录。
+func (r *replayArchiveReader) position() ReplayPosition {
+	coordinate := ConsumerPartition{
+		Topic:     r.text(249),
+		Partition: int32(r.number(4)),
+	}
+	start, end := int64(r.number(8)), int64(r.number(8))
+	return ReplayPosition{
+		ConsumerPartition: coordinate,
+		StartOffset:       start,
+		EndOffset:         end,
+		NextOffset:        start,
+	}
 }

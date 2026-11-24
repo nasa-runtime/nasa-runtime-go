@@ -58,6 +58,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `FreezeReplayPlan(observation, config)` 将起点、已提交末尾、资源代次、处理合同和预算冻结成有限计划。起点可选当前保留起点、每分区显式位点或时间定位。`ReplayObservation.TopicGenerations()` 可从实际 TopicID 生成主题代次。`Encode()`、`Fingerprint()` 与 `DecodeReplayPlan` 使用带 SHA-256 校验的 NSKRPL01 共同格式。
 
+`InitialCheckpoint()` 从计划创建包括全部分区的初始进度，独占代次和条件更新序号均为零。`ReplayCheckpoint.Encode()` 与 `DecodeReplayCheckpoint` 使用 NSKCP001 共同格式。`ValidateResume` 要求重新查询的实际集群、主题代次、分区和历史边界与原合同相容，恢复后的下一位置和排他末尾保留原值。
+
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。
 
 ## 订阅 Kafka 消费组

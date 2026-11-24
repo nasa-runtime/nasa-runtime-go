@@ -11,7 +11,7 @@ import (
 // - err：固定业务结局，不展开成员身份、时刻、键或底层错误。
 // 返回：固定gate限频事件及真实恢复；取消和正常零回收不升级ERROR。
 func (s *runtimeProfileState) observeRegistryGC(result RegistryGCResult, err error) {
-	if err == ErrLayoutContext || err == ErrRegistryGCInput {
+	if err == ErrLayoutContext || err == ErrRegistryGCInput || err == ErrRuntimeNodeStopped {
 		return
 	}
 	if err == ErrSourceBusy {

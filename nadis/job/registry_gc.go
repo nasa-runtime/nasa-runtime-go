@@ -17,6 +17,7 @@ var (
 	ErrRegistryGCIdentity = errors.New("nadis/job: registry GC identity rejected")
 	ErrRegistryGCClock    = errors.New("nadis/job: registry GC clock rejected")
 	ErrRegistryGCLimit    = errors.New("nadis/job: registry GC capability limit exceeded")
+	errRegistryGCRead     = errors.New("nadis/job: registry GC marker observation unavailable")
 )
 
 //go:embed lua/registry_gc.lua
@@ -49,6 +50,16 @@ func (p *RuntimeProfile) RegistryGC(ctx context.Context, limit uint32) (result R
 		s.observeRegistryGC(RegistryGCResult{}, err)
 		return RegistryGCResult{}, err
 	}
+	return s.collectRegistryGC(ctx, limit, false)
+}
+
+// collectRegistryGC 业务作用：在原登记槽推进有界回收，让受管节点沿现有合同继续收敛过期执行器。
+// 参数说明：
+// - ctx：覆盖容量、读写、解释和日志的原预算。受管调用携带共同准入。
+// - limit：原阶段批量上限，调用方先行校验。
+// - managed：按就绪节点的合同只读复验 marker，并在未决时保护该节点。
+// 返回：已确认回收事实或固定拒绝。受管持久结果未知时先关闭共同准入，持有来源容量至真实退出。
+func (s *runtimeProfileState) collectRegistryGC(ctx context.Context, limit uint32, managed bool) (result RegistryGCResult, err error) {
 	keys, err := (&Keyspace{
 		state: s.layout.keyspace,
 	}).Registry()
@@ -65,11 +76,18 @@ func (p *RuntimeProfile) RegistryGC(ctx context.Context, limit uint32) (result R
 	defer func() {
 		<-s.layout.source.slots
 	}()
-	completed := false
+	completed, sent := false, false
 	defer func() {
 		if !completed {
 			_ = recover()
 			result, err = RegistryGCResult{}, ErrRegistryGCUnknown
+			if managed && !sent {
+				err = errRegistryGCRead
+			}
+		}
+		if managed && err == ErrRegistryGCUnknown {
+			// 已发送回收可能留下部分登记变更，日志阻塞期间也必须禁止节点开启新动作。
+			protectOrdinaryUnknown(ctx, err)
 		}
 		s.observeRegistryGC(result, err)
 	}()
@@ -83,11 +101,31 @@ func (p *RuntimeProfile) RegistryGC(ctx context.Context, limit uint32) (result R
 			"event_sequence", decision.Sequence,
 		)
 	}
+	if managed {
+		if fanoutControlContextClosed(ctx) {
+			completed = true
+			return RegistryGCResult{}, ErrRuntimeNodeStopped
+		}
+		// 已就绪节点只采纳存在且相同的原合同，避免回收为了继续工作而补建共享标记。
+		if err := s.readFanoutDeliveryMarkers(ctx); err != nil {
+			completed = true
+			if err == ErrFanoutDeliveryVerification {
+				return RegistryGCResult{}, errRegistryGCRead
+			}
+			return RegistryGCResult{}, err
+		}
+	}
 	// 恢复日志可能耗尽总期限，最后复验后才允许候选发布或删除。
 	if err := layoutCallContext(ctx); err != nil {
 		completed = true
 		return RegistryGCResult{}, err
 	}
+	if managed && fanoutControlContextClosed(ctx) {
+		// 最后一次只读复验可能与停止重叠；关闭后不得发布新候选或删除成员。
+		completed = true
+		return RegistryGCResult{}, ErrRuntimeNodeStopped
+	}
+	sent = true
 	raw, commandErr := s.layout.source.client.Eval(ctx, registryGCScript, []string{keys.Executors, keys.GC},
 		strconv.FormatInt(s.description.Config.RegistryGCGraceMillis, 10),
 		strconv.FormatUint(uint64(limit), 10),

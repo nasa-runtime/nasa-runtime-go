@@ -35,10 +35,11 @@ func (a *ordinaryAdmission) closed() bool {
 // protectOrdinaryUnknown 业务作用：将普通与Fanout业务链实际Unknown或已领取未收口责任，在底层日志之前分别发布到装配节点及共同执行域的保护账。
 // 参数说明：
 // - ctx：节点或共同执行域私有工作链原上下文，取消隔离仍保留同一责任标记；独立公开调用没有此标记。
-// - err：原严格解释的固定结局，可能改变任务持久状态的Unknown及已领取未收口责任触发保护，不伪造Raw Unknown。
+// - err：原严格解释的固定结局。可能改变任务或登记的持久结果未知时，以及已领取未收口时触发保护。
 // 返回：未知先保留待核对再关闭所有新准入，不重放命令、不撤销真实责任或清除已确认回执；元数据注销不能清除此账本。
 func protectOrdinaryUnknown(ctx context.Context, err error) {
 	if !fanoutMonitorUnsettled(err) && err != ErrRunStartUnknown &&
+		err != ErrRegistryGCUnknown &&
 		err != ErrRunRenewUnknown &&
 		err != ErrRunFinishUnknown &&
 		err != ErrRunDeferUnknown &&

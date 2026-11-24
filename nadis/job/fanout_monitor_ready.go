@@ -117,9 +117,9 @@ func (s *fanoutMonitorState) resolveExhaustedReady(ctx context.Context, layout *
 		result.Skipped++
 		return nil
 	}
-	snapshot, err := s.compatibleSweepSnapshot(ctx, root)
-	if err == ErrHandlerNotFound {
-		// 缺少原 Worker 声明时保留当前分派，继续协调同桶的其它分片。
+	snapshot, err := p.state.readFanoutRootSnapshot(ctx, root)
+	if err == ErrFanoutSnapshotContract {
+		// 登记合同冲突无法证明新的运行去向，保留当前分派供后续观察。
 		return nil
 	}
 	if err != nil {
@@ -144,9 +144,9 @@ func (s *fanoutMonitorState) resolveExhaustedReady(ctx context.Context, layout *
 // - result：本轮已确认的动作计数。
 // 返回：已知改派、重开、能力等待或待处置，未知写入保持未决。
 func (s *fanoutMonitorState) resolveExhaustedCapacity(ctx context.Context, layout *Layout, root *FanoutRootRecord, shard *FanoutShardRecord, ready *FanoutReadyPromotionRequest, result *FanoutReadySweepResult) error {
-	snapshot, err := s.compatibleSweepSnapshot(ctx, root)
-	if err == ErrHandlerNotFound {
-		// 缺少原 Worker 声明不能把当前容量等待认定为目标失联或确认重开。
+	snapshot, err := s.profile.state.readFanoutRootSnapshot(ctx, root)
+	if err == ErrFanoutSnapshotContract {
+		// 登记合同不符时保留当前容量等待，避免把不兼容的观察当作失联证据。
 		result.CapacityPending++
 		return nil
 	}
@@ -223,7 +223,12 @@ func (s *fanoutMonitorState) resolveLostCapacityTarget(ctx context.Context, layo
 // 返回：一次跳过、确定陈旧或原错误。恢复兼容的原节点保留旧分配。
 func (s *fanoutMonitorState) skipLostCapacityTarget(ctx context.Context, root *FanoutRootRecord, ready *FanoutReadyPromotionRequest, observedAt int64, result *FanoutReadySweepResult) error {
 	started := time.Now()
-	fresh, err := s.compatibleSweepSnapshot(ctx, root)
+	fresh, err := s.profile.state.readFanoutRootSnapshot(ctx, root)
+	if err == ErrFanoutSnapshotContract {
+		// 最终登记复查失去冻结合同后仍须保留已有分派。
+		result.CapacityPending++
+		return nil
+	}
 	if err != nil {
 		return err
 	}

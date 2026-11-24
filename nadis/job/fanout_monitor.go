@@ -3,7 +3,6 @@ package job
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 )
 
@@ -248,9 +247,9 @@ func (s *fanoutMonitorState) resolveExhaustedReceipt(ctx context.Context, layout
 		result.Skipped++
 		return nil
 	}
-	snapshot, err := s.compatibleSweepSnapshot(ctx, root)
-	if err == ErrHandlerNotFound {
-		// 没有原 Worker 合同的节点仍可处理同桶其它回执，当前分派留给有相应合同的协调者。
+	snapshot, err := p.state.readFanoutRootSnapshot(ctx, root)
+	if err == ErrFanoutSnapshotContract {
+		// 登记合同不成立时没有足够证据撤销原分派，后续轮次仍可观察同一回执。
 		return nil
 	}
 	if err != nil {
@@ -283,26 +282,6 @@ func (s *fanoutMonitorState) resolveSweepWorker(worker string) (HandlerBinding, 
 	return s.catalog.Resolve(worker)
 }
 
-// compatibleSweepSnapshot 业务作用：沿当前根冻结 Worker 合同读取原登记的候选，避免使用其它 Worker 的能力。
-// 参数说明：
-// - ctx：本轮实际剩余期限。
-// - root：当前开放根和原业务协议。
-// 返回：本实例完整兼容快照；本地缺席与错误的登记或存储事实返回各自固定错误。
-func (s *fanoutMonitorState) compatibleSweepSnapshot(ctx context.Context, root *FanoutRootRecord) (*ClusterSnapshot, error) {
-	binding, err := s.resolveSweepWorker(root.description.WorkerName)
-	if err != nil {
-		return nil, err
-	}
-	d := binding.Declaration.state
-	current := root.description
-	// 同名 Worker 可能已经换代；不同合同的登记结果不能用来决定本根的分派。
-	if d.description.ContractRevision != current.ContractRevision || d.description.SchemaID != current.SchemaID ||
-		!slices.Contains(d.definition.description.Codecs, current.WireCodec) {
-		return nil, ErrHandlerNotFound
-	}
-	return s.profile.ReadFanoutSnapshot(ctx, binding.Declaration, current.WireCodec)
-}
-
 // publishSweepAssignment 业务作用：提交当前可验证改派，并只为刚建立的持久代次补齐投递。
 // 参数说明：
 // - ctx：同轮改派、读取与投递的总预算。
@@ -315,7 +294,9 @@ func (s *fanoutMonitorState) publishSweepAssignment(ctx context.Context, layout 
 	moved, err := p.ReassignFanoutShard(ctx, request)
 	if err != nil {
 		switch err {
-		case ErrFanoutReassignmentStale, ErrFanoutAcceptTargetStale, ErrFanoutAcceptTargetInactive, ErrFanoutReassignmentExpired:
+		case ErrFanoutReassignmentStale, ErrFanoutAcceptTargetStale, ErrFanoutAcceptTargetInactive,
+			ErrFanoutReassignmentExpired, ErrFanoutSnapshotContract:
+			// 最后登记复验失去原合同或目标时仍未撤销旧分派，可以继续观察同桶其它责任。
 			return moved, true, nil
 		}
 		return moved, false, err

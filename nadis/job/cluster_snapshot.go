@@ -32,7 +32,7 @@ type clusterSnapshotState struct {
 	keyspace    *keyspaceState
 	config      RuntimeConfig
 	declaration *executorDeclarationState
-	codec       WireCodec
+	contract    fanoutSnapshotContract
 	description ClusterSnapshotDescription
 	wireJSON    []byte
 }
@@ -99,7 +99,7 @@ func parseClusterSnapshot(raw any, plan fanoutSnapshotPlan) (*ClusterSnapshot, e
 		return nil, ErrFanoutSnapshotUnknown
 	}
 	description := ClusterSnapshotDescription{
-		WorkerName: plan.declaration.description.WorkerName,
+		WorkerName: plan.contract.worker,
 		SelectedAt: now,
 		Members:    make([]ExecutorMember, 0, (len(fields)-2)/7),
 	}
@@ -155,7 +155,7 @@ func parseClusterSnapshot(raw any, plan fanoutSnapshotPlan) (*ClusterSnapshot, e
 			keyspace:    plan.profile.layout.keyspace,
 			config:      plan.profile.description.Config,
 			declaration: plan.declaration,
-			codec:       plan.codec,
+			contract:    plan.contract,
 			description: description,
 			wireJSON:    wire,
 		},

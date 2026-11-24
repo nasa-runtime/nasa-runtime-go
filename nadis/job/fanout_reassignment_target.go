@@ -23,7 +23,7 @@ func (p *RuntimeProfile) VerifyFanoutReassignmentTarget(ctx context.Context, req
 		return result, ErrRuntimeProfile
 	}
 	s := p.state
-	if request == nil || request.profile != s || request.declaration == nil {
+	if request == nil || request.profile != s || request.contract != rootSnapshotContract(request.root) {
 		return result, ErrFanoutReassignmentInput
 	}
 	if request.description.Target.NodeIdentity == "" {
@@ -68,7 +68,7 @@ func (p *RuntimeProfile) VerifyFanoutReassignmentTarget(ctx context.Context, req
 // 返回：本次同一活跃目标和最早截止。容量迁移的期限同时受原节点约束；任一所需登记被替换或失效时拒绝，无任何写入。
 func (s *runtimeProfileState) verifyFanoutReassignmentTarget(ctx context.Context, request *FanoutReassignmentRequest) (FanoutReassignmentTargetDescription, error) {
 	var empty FanoutReassignmentTargetDescription
-	plan, err := s.fanoutSnapshotPlan(&ExecutorDeclaration{state: request.declaration}, request.root.WireCodec)
+	plan, err := s.fanoutRegistrySnapshotPlan(request.contract)
 	if err != nil {
 		return empty, ErrFanoutReassignmentInput
 	}
@@ -78,7 +78,7 @@ func (s *runtimeProfileState) verifyFanoutReassignmentTarget(ctx context.Context
 	if err != nil {
 		return empty, ErrFanoutReassignmentInput
 	}
-	keys := append(append([]string(nil), plan.keys...), executor, request.declaration.keys[5])
+	keys := append(append([]string(nil), plan.keys...), executor, plan.workerKeyBinding)
 	args := append(append([]any(nil), plan.args...), target.NodeIdentity, target.ExecutorID, target.StartupID, target.ApplicationName,
 		strconv.FormatInt(target.HeartbeatRevision, 10), "", "", "REASSIGN_TARGET")
 	previous := request.description.Observed
@@ -131,7 +131,7 @@ func (s *runtimeProfileState) verifyFanoutReassignmentWait(ctx context.Context, 
 		(mode != "CAPACITY_TARGET_LOST" && mode != "FAILURE") {
 		return empty, ErrFanoutReassignmentInput
 	}
-	plan, err := s.fanoutSnapshotPlan(&ExecutorDeclaration{state: request.declaration}, request.root.WireCodec)
+	plan, err := s.fanoutRegistrySnapshotPlan(request.contract)
 	if err != nil {
 		return empty, err
 	}

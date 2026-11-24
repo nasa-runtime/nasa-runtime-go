@@ -395,7 +395,7 @@ func decodeFanoutAcceptSnapshot(encoded string, plan fanoutSnapshotPlan) (*Clust
 		Members        json.RawMessage `json:"members"`
 		SnapshotDigest string          `json:"snapshotDigest"`
 	}
-	if err = json.Unmarshal(decoded, &document); err != nil || document.WorkerName != plan.declaration.description.WorkerName {
+	if err = json.Unmarshal(decoded, &document); err != nil || document.WorkerName != plan.contract.worker {
 		return nil, ErrFanoutAcceptMaterial
 	}
 	decoder := json.NewDecoder(bytes.NewReader(document.Members))

@@ -105,7 +105,7 @@ func (p *RuntimeProfile) NewFanoutRootPrepareRequest(declaration *ExecutorDeclar
 		TargetWorkerName:       target.declaration.description.WorkerName,
 		TargetContractRevision: target.declaration.description.ContractRevision,
 		TargetSchemaID:         target.declaration.description.SchemaID,
-		WireCodec:              target.codec,
+		WireCodec:              target.contract.codec,
 		ShardTotal:             int32(count),
 		CreateTimeoutMillis:    s.description.Config.FanoutCreateTimeoutMillis,
 		Keys: [4]string{

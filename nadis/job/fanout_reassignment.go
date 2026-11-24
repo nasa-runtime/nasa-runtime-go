@@ -48,7 +48,7 @@ func (p *RuntimeProfile) ReassignFanoutShard(ctx context.Context, request *Fanou
 		return result, ErrRuntimeProfile
 	}
 	s := p.state
-	if request == nil || request.profile != s || request.declaration == nil {
+	if request == nil || request.profile != s || request.contract != rootSnapshotContract(request.root) {
 		return result, ErrFanoutReassignmentInput
 	}
 	if err := layoutCallContext(ctx); err != nil {

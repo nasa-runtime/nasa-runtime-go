@@ -28,7 +28,7 @@ type FanoutReassignmentRequestDescription struct {
 type FanoutReassignmentRequest struct {
 	profile            *runtimeProfileState
 	root               FanoutRootRecordDescription
-	declaration        *executorDeclarationState
+	contract           fanoutSnapshotContract
 	readyObservation   *fanoutReadyPromotionRequestState
 	receiptObservation *fanoutReceiptRetryRequestState
 	bucketObservedAt   int64
@@ -251,12 +251,8 @@ func (s *runtimeProfileState) compatibleReassignmentSnapshot(root FanoutRootReco
 		return nil
 	}
 	snapshot := compatible.state
-	if snapshot.keyspace != s.layout.keyspace || snapshot.config != s.description.Config || snapshot.declaration == nil ||
-		snapshot.description.SelectedAt <= 0 || snapshot.codec != root.WireCodec {
-		return nil
-	}
-	d := snapshot.declaration.description
-	if !d.FanoutCapable || d.WorkerName != root.WorkerName || d.ContractRevision != root.ContractRevision || d.SchemaID != root.SchemaID {
+	if snapshot.keyspace != s.layout.keyspace || snapshot.config != s.description.Config ||
+		snapshot.description.SelectedAt <= 0 || snapshot.contract != rootSnapshotContract(root) {
 		return nil
 	}
 	return snapshot
@@ -309,7 +305,7 @@ func (s *runtimeProfileState) freezeFanoutReassignment(root FanoutRootRecordDesc
 	return &FanoutReassignmentRequest{
 		profile:          s,
 		root:             root,
-		declaration:      snapshot.declaration,
+		contract:         snapshot.contract,
 		bucketObservedAt: observedAt,
 		description: FanoutReassignmentRequestDescription{
 			FanoutID:            root.FanoutID,
@@ -349,7 +345,7 @@ func (s *runtimeProfileState) freezeFanoutReassignment(root FanoutRootRecordDesc
 // 参数说明: 无。
 // 返回：已冻结的完整结构，非法句柄拒绝。描述不证明候选仍可用或分片已改派。
 func (r *FanoutReassignmentRequest) Description() (FanoutReassignmentRequestDescription, error) {
-	if r == nil || r.profile == nil || r.declaration == nil || r.root.FanoutID != r.description.FanoutID {
+	if r == nil || r.profile == nil || r.contract != rootSnapshotContract(r.root) || r.root.FanoutID != r.description.FanoutID {
 		return FanoutReassignmentRequestDescription{}, ErrFanoutReassignmentInput
 	}
 	return r.description, nil

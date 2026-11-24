@@ -2,7 +2,6 @@ package job
 
 import (
 	"context"
-	"slices"
 )
 
 // resumeRootCapabilities 业务作用：按当前原根游标补齐尚未建立的收件，并恢复可改派的能力等待。
@@ -95,26 +94,15 @@ func (s *fanoutMonitorState) deliverPendingSweepAssignment(ctx context.Context, 
 // - root：包含失败策略与冻结合同的当前开放根。
 // - batch：原环形游标读取的当前能力等待候选。
 // - result：本轮已确认的等待和改派计数。
-// 返回：是否已经逐个处置本批的候选及原错误。缺少相容 Worker 时保留当前游标。
+// 返回：是否已经逐个处置本批的候选及原错误。没有兼容登记时保留分片的能力等待。
 func (s *fanoutMonitorState) routeWaitingFanoutBatch(ctx context.Context, layout *Layout, root *FanoutRootRecord, batch *FanoutCapabilityBatch, result *FanoutRootSweepResult) (bool, error) {
-	v := root.description
-	binding, err := s.resolveSweepWorker(v.WorkerName)
-	if err == ErrHandlerNotFound {
+	if _, err := s.resolveSweepWorker(root.description.WorkerName); err == ErrHandlerNotFound {
 		result.MissingWorker++
-		return false, nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return false, err
 	}
-	state := binding.Declaration.state
-	// 同名但修订、Schema 或编码不同的声明没有本根的改派权威。
-	if state.description.ContractRevision != v.ContractRevision || state.description.SchemaID != v.SchemaID ||
-		!slices.Contains(state.definition.description.Codecs, v.WireCodec) {
-		result.MissingWorker++
-		return false, nil
-	}
 	p := s.profile
-	snapshot, err := p.ReadFanoutSnapshot(ctx, binding.Declaration, v.WireCodec)
+	snapshot, err := p.state.readFanoutRootSnapshot(ctx, root)
 	if err == ErrFanoutSnapshotContract {
 		result.CapabilityWaiting += len(batch.description.Members)
 		return true, nil

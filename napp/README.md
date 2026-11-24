@@ -468,6 +468,8 @@ Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或�
 
 从配置文件装配时，调用 `snapshot.GRPCServerConfig(ctx)` 读取求值后的 `grpc` 对象，提交给 `ServiceOptions.GRPCConfig`。缺失对象时返回 `nil`，空对象默认绑定 `127.0.0.1:50051`。监听地址、容量、消息、连接计时、证书和方法约束采用明确类型，时间字段以毫秒配置。反射由 `reflection.enabled` 控制。方法策略使用生成 RPC 的完整路径，配置宿主须启用 [AllowLiteralKeys](../naml/README.md#显式字面对象键) 以原样保留路径中的点。TLS 引用从本代已绑定的秘密材料准备。未知字段或当前传输无法应用的选项会导致准备失败。
 
+`max_concurrent_streams` 设置 HTTP/2 每连接公布的流数，`concurrency_limit_per_connection` 设置每连接实际业务 RPC 并发。显式流数需覆盖业务并发上限。
+
 ## Service业务登记窗口
 
 ServiceOptions的可选`UserHook`在所有显式资源Prepare之前运行一次，收到原启动context和`ServiceHook`。回调通过`RegisterInitializer(spec)`登记动态初始化声明；静态声明仍在NewServiceRunner构造时校验，动态项可以依赖静态项或随后登记的动态项。静态项需要在构造时自成完整声明集合，不能依赖尚未登记的动态名称。

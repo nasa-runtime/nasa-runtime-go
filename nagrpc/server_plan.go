@@ -140,6 +140,12 @@ func freezeServerConfig(config ServerConfig) (ServerConfig, uint64, error) {
 	if config.HTTP2.Control == (ControlFrameLimits{}) {
 		config.HTTP2.Control = defaultControlFrameLimits()
 	}
+	if config.HTTP2.MaxConcurrentStreams == 0 {
+		config.HTTP2.MaxConcurrentStreams = uint32(min(config.Connections.MaxConcurrentRPCs, config.MaxConcurrentRPCs))
+	} else if uint64(config.Connections.MaxConcurrentRPCs) > uint64(config.HTTP2.MaxConcurrentStreams) {
+		// 显式传输上限必须覆盖每连接业务承诺，否则底层会先拒绝合法业务额度。
+		return ServerConfig{}, 0, ErrServerPlan
+	}
 	if config.RPC == (RPCLimits{}) {
 		config.RPC = defaultRPCLimits()
 	}
@@ -168,7 +174,7 @@ func freezeServerConfig(config ServerConfig) (ServerConfig, uint64, error) {
 		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > config.Ceilings.MessageSizeBytes ||
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||
 		config.DrainTimeout <= 0 || config.DrainTimeout > MaxDrainTimeout || !config.Connections.valid(config.DrainTimeout) ||
-		!config.HTTP2.valid(min(config.Connections.MaxConcurrentRPCs, config.MaxConcurrentRPCs)) ||
+		!config.HTTP2.valid() ||
 		!config.RPC.valid(config.MaxReceiveMessageBytes, config.Ceilings.UnaryTimeout) {
 		return ServerConfig{}, 0, ErrServerPlan
 	}

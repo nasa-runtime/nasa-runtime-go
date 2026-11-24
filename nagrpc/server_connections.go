@@ -31,6 +31,7 @@ type acceptedConnection struct {
 	*net.TCPConn
 	owner               *serverState
 	address             net.Addr
+	activeRPCs          int
 	firstRequestTimer   *time.Timer
 	firstRequestDue     time.Time
 	firstRequestExpired bool
@@ -95,12 +96,11 @@ func (c ConnectionLimits) valid(drain time.Duration) bool {
 
 // connectionOptions 业务作用：把冻结的连接配置交给 grpc-go 的握手、流量和空闲驱逐机制。
 // 参数说明: 无。
-// 返回：握手持续、每连接并发、空闲 GOAWAY 与真实连接和首请求证据的服务端选项。
+// 返回：握手时长、空闲 GOAWAY 与真实连接和首请求证据的服务端选项。
 func (s *serverState) connectionOptions() []grpc.ServerOption {
 	limits := s.config.Connections
 	return []grpc.ServerOption{
 		grpc.ConnectionTimeout(limits.HandshakeTimeout),
-		grpc.MaxConcurrentStreams(uint32(min(limits.MaxConcurrentRPCs, s.config.MaxConcurrentRPCs))),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			MaxConnectionIdle:     limits.IdleTimeout,
 			MaxConnectionAge:      limits.MaxAge,
@@ -207,24 +207,24 @@ func (s *serverState) HandleRPC(ctx context.Context, event stats.RPCStats) {
 // admitConnectionRequest 业务作用：在线性化的连接期限内确认首请求，并保留正常后续调用。
 // 参数说明：
 // - ctx：携带原 TCP 所有者的 gRPC 传输上下文。
-// 返回：当前仍开放且首请求未过期时允许；已过期、已退役或所有权缺失时拒绝。
-func (s *serverState) admitConnectionRequest(ctx context.Context) bool {
+// 返回：仍开放且首请求未过期时交付原连接。已过期、已退役或所有权缺失时返回 nil。
+func (s *serverState) admitConnectionRequest(ctx context.Context) *acceptedConnection {
 	connection, _ := ctx.Value(acceptedConnectionKey{}).(*acceptedConnection)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// 过期回调可能排队，实际期限和原连接所有权仍须在同一个状态锁内复验。
 	if s.phase != Running || connection == nil || connection.firstRequestExpired ||
 		s.connections[connection.address] != connection {
-		return false
+		return nil
 	}
 	if connection.firstRequestTimer != nil {
 		if !time.Now().Before(connection.firstRequestDue) {
-			return false
+			return nil
 		}
 		connection.firstRequestTimer.Stop()
 		connection.firstRequestTimer = nil
 	}
-	return true
+	return connection
 }
 
 // expireFirstRequest 业务作用：回收握手完成但在期限内从未请求业务的 TCP 连接。

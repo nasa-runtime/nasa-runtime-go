@@ -115,7 +115,8 @@ func (s *serverState) checkTransportAdmission(ctx context.Context, info *tap.Inf
 	if len(path) == 0 || path[0] != '/' {
 		return ctx, status.Error(codes.Unimplemented, "invalid gRPC method path")
 	}
-	if !s.admitConnectionRequest(ctx) {
+	connection := s.admitConnectionRequest(ctx)
+	if connection == nil {
 		return ctx, status.Error(codes.Unavailable, "server connection is not serving")
 	}
 	streaming, known := s.shapes[path]
@@ -127,5 +128,5 @@ func (s *serverState) checkTransportAdmission(ctx context.Context, info *tap.Inf
 	if method != nil && method.policy.RequirePeerIdentity && verifiedPeerLeaf(ctx) == nil {
 		return ctx, status.Error(codes.Unauthenticated, "verified gRPC peer identity is required")
 	}
-	return s.reserveHostCall(ctx, path, streaming)
+	return s.reserveHostCall(ctx, connection, path, streaming)
 }

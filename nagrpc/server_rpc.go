@@ -87,17 +87,21 @@ func (s *serverState) streamRPC(service any, stream grpc.ServerStream, info *grp
 	return err
 }
 
-// admitRPC 业务作用：在同一节点锁内复验激活资格、全局容量、方法容量和方法速率。
+// admitRPC 业务作用：在同一节点锁内复验激活资格、原连接、全局和方法容量及速率。
 // 参数说明：
+// - connection：原传输交付的 TCP 连接，调用前已初步验证。
 // - path：实际生成方法的规范路径。
 // - receiveBytes：进入一元解码前需要立即获得的接收预留，流到实际读取时再获得。
 // 返回：受理时交付需要保留到 Handler 结束的可选方法额度。停止或容量耗尽返回固定拒绝。
-func (s *serverState) admitRPC(path string, receiveBytes uint64) (*methodAdmission, error) {
+func (s *serverState) admitRPC(connection *acceptedConnection, path string, receiveBytes uint64) (*methodAdmission, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// 停机先于所有后续受理，无论请求来自新连接或已经建立的 HTTP/2 连接。
-	if s.phase != Running {
+	// 停机或连接退役可能发生在初次验证与宿主受理之间，失权连接不能取得新的业务预约。
+	if s.phase != Running || s.connections[connection.address] != connection {
 		return nil, status.Error(codes.Unavailable, "server is not serving")
+	}
+	if connection.activeRPCs == s.config.Connections.MaxConcurrentRPCs {
+		return nil, status.Error(codes.ResourceExhausted, "gRPC connection RPC capacity exhausted")
 	}
 	if s.active == s.config.MaxConcurrentRPCs {
 		return nil, status.Error(codes.ResourceExhausted, "server RPC capacity exhausted")
@@ -110,12 +114,13 @@ func (s *serverState) admitRPC(path string, receiveBytes uint64) (*methodAdmissi
 		if method.policy.MaxConcurrentRPCs > 0 && method.active == method.policy.MaxConcurrentRPCs {
 			return nil, status.Error(codes.ResourceExhausted, "gRPC method concurrency exhausted")
 		}
-		// 先保证全局与方法还有容量再消费速率，容量拒绝不能用掉下一次业务受理的令牌。
+		// 先保证连接、监听器和方法容量再消费速率，容量拒绝不能用掉下一次受理的令牌。
 		if !method.rate.take(time.Now()) {
 			return nil, status.Error(codes.ResourceExhausted, "gRPC method rate exhausted")
 		}
 		method.active++
 	}
+	connection.activeRPCs++
 	s.active++
 	s.inflightBytes += receiveBytes
 	s.calls.Add(1)

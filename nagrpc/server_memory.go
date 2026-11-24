@@ -19,7 +19,8 @@ var ErrServerMemoryBudget = errors.New("nagrpc: configured server exceeds manage
 // - config：各项容量均已单独通过硬上限检查的部署配置。
 // 返回：独立的 uint64 配置权重，包括连接协议状态、固定缓冲和共享消息额度。
 func managedMemoryBytes(config ServerConfig) uint64 {
-	streams := uint64(min(config.Connections.MaxConcurrentRPCs, config.MaxConcurrentRPCs))
+	// HTTP/2 流可先分配传输状态，再接受业务准入，按公布数量独立计费。
+	streams := uint64(config.HTTP2.MaxConcurrentStreams)
 	perConnection := connectionFixedBytes + connectionResetBytes + 2*transportIOBufferBytes +
 		uint64(config.HTTP2.InitialConnectionWindowBytes) + uint64(config.HTTP2.HeaderTableBytes) +
 		streams*transportStreamStateBytes

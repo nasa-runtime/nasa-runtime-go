@@ -28,6 +28,7 @@ const (
 
 type callReservation struct {
 	owner        *serverState
+	connection   *acceptedConnection
 	method       *methodAdmission
 	cancel       context.CancelFunc
 	stream       *streamMessageBudget
@@ -64,13 +65,14 @@ func (limits RPCLimits) valid(maxReceive int, unaryCeiling time.Duration) bool {
 		limits.MaxInflightMessageBytes >= receiveEnvelope(maxReceive) && limits.MaxInflightMessageBytes <= maxInflightMessageBytes
 }
 
-// reserveCall 业务作用：在读入消息前申请合计和方法容量，并让原传输使用同一个执行期限。
+// reserveCall 业务作用：在读入消息前申请连接、监听器和方法容量，并让原传输使用同一个执行期限。
 // 参数说明：
 // - ctx：已核对实际连接和认证身份的请求上下文。
+// - connection：原传输交付的 TCP 连接所有者。
 // - path：已登记方法的规范路径。
 // - streaming：该生成方法是否接受或返回消息流。
 // 返回：持有预约的上下文，保留较早的客户端期限。没有开始执行的预约随传输终止归还。
-func (s *serverState) reserveCall(ctx context.Context, path string, streaming bool) (context.Context, error) {
+func (s *serverState) reserveCall(ctx context.Context, connection *acceptedConnection, path string, streaming bool) (context.Context, error) {
 	if err := callContextError(ctx); err != nil {
 		return ctx, err
 	}
@@ -78,7 +80,7 @@ func (s *serverState) reserveCall(ctx context.Context, path string, streaming bo
 	if !streaming {
 		receiveBytes = receiveEnvelope(s.config.MaxReceiveMessageBytes)
 	}
-	method, err := s.admitRPC(path, receiveBytes)
+	method, err := s.admitRPC(connection, path, receiveBytes)
 	if err != nil {
 		return ctx, err
 	}
@@ -89,6 +91,7 @@ func (s *serverState) reserveCall(ctx context.Context, path string, streaming bo
 	timed, cancel := context.WithTimeout(ctx, budget)
 	reservation := &callReservation{
 		owner:        s,
+		connection:   connection,
 		method:       method,
 		cancel:       cancel,
 		receiveBytes: receiveBytes,
@@ -182,6 +185,7 @@ func (r *callReservation) stopTimers() {
 func (r *callReservation) releaseLocked() {
 	r.stage = callReleased
 	s := r.owner
+	r.connection.activeRPCs--
 	s.active--
 	s.inflightBytes -= r.receiveBytes + r.sendBytes
 	if r.method != nil {

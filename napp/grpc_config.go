@@ -184,6 +184,7 @@ func grpcNumericSettings(config *nagrpc.ServerConfig) map[string]grpcSettingDeco
 		"managed_memory_budget_bytes":             grpcPositiveInteger(&config.ManagedMemoryBudgetBytes),
 		"max_decoding_bytes":                      grpcPositiveInteger(&config.MaxReceiveMessageBytes),
 		"max_encoding_bytes":                      grpcPositiveInteger(&config.MaxSendMessageBytes),
+		"max_concurrent_streams":                  grpcPositiveInteger(&config.HTTP2.MaxConcurrentStreams),
 		"initial_stream_window_size":              grpcPositiveInteger(&config.HTTP2.InitialStreamWindowBytes),
 		"initial_connection_window_size":          grpcPositiveInteger(&config.HTTP2.InitialConnectionWindowBytes),
 		"http2_max_header_list_size":              grpcPositiveInteger(&config.HTTP2.MaxHeaderListBytes),

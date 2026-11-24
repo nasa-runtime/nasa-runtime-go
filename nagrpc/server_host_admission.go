@@ -11,12 +11,13 @@ import (
 // reserveHostCall 业务作用：在宿主原准入锁内取得同一请求的解码前预约。
 // 参数说明：
 // - ctx：已核对真实连接和方法身份的请求上下文。
+// - connection：从传输取得的原 TCP 连接所有者，需在真正预约时复验。
 // - path：实际登记的完整方法路径。
 // - streaming：当前生成方法是否为流式调用。
 // 返回：宿主与监听器均允许时交付原预约。宿主拒绝不会泄漏原错误或留下预留容量。
-func (s *serverState) reserveHostCall(ctx context.Context, path string, streaming bool) (context.Context, error) {
+func (s *serverState) reserveHostCall(ctx context.Context, connection *acceptedConnection, path string, streaming bool) (context.Context, error) {
 	if s.hostAdmission == nil {
-		return s.reserveCall(ctx, path, streaming)
+		return s.reserveCall(ctx, connection, path, streaming)
 	}
 	unavailable := status.Error(codes.Unavailable, "application admission is not open")
 	var mu sync.Mutex
@@ -32,7 +33,7 @@ func (s *serverState) reserveHostCall(ctx context.Context, path string, streamin
 		}
 		if !called {
 			called = true
-			reserved, reserveErr = s.reserveCall(ctx, path, streaming)
+			reserved, reserveErr = s.reserveCall(ctx, connection, path, streaming)
 		}
 		return reserveErr
 	})

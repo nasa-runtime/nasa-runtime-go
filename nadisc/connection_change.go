@@ -18,7 +18,7 @@ type changeWait struct {
 // - cursor：刚发布的服务快照返还的原等待游标。
 // 返回：有需求、无旧等待且取得独立额度时启动一次等待，其它情况保留正常周期回读。
 func (c *Connection) startChangeWait(slot *serviceWatch, cursor string) {
-	if c.changeLimit == 0 || cursor == "" || len(cursor) > 1024 || slot.pending != nil {
+	if c.changeLimit == 0 || cursor == "" || len(cursor) > 4096 || slot.pending != nil {
 		return
 	}
 	c.mu.Lock()
@@ -26,11 +26,12 @@ func (c *Connection) startChangeWait(slot *serviceWatch, cursor string) {
 	if c.closed || slot.borrowers == 0 {
 		return
 	}
-	select {
-	case c.watches <- struct{}{}:
-	default:
-		// 长等待额度不足时沿正常轮询推进，不能占用短读取或阻塞该服务。
+	if cap(c.watches)-len(c.watches) < c.changeWidth {
+		// 必须同时取得全部流额度，避免预占部分额度却阻塞短读取或同一服务的进展。
 		return
+	}
+	for range c.changeWidth {
+		c.watches <- struct{}{}
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, c.changeLimit)
 	pending := &changeWait{
@@ -53,7 +54,9 @@ func (c *Connection) waitChanges(ctx context.Context, service, cursor string, do
 	failure := FailureTemporary
 	defer func() {
 		_ = recover()
-		<-c.watches
+		for range c.changeWidth {
+			<-c.watches
+		}
 		done <- failure
 	}()
 	if ctx.Err() != nil {

@@ -47,10 +47,12 @@ type Options struct {
 	Token             func(context.Context) (string, error)
 	ClientCertificate bool          // 由宿主持有的 HTTPS 客户端提供客户端证书。
 	Timeout           time.Duration // 零值三秒，覆盖一次完整观察。
-	MaxResponseBytes  int           // 零值 4 MiB，累计限制一次分页正文。
-	MaxInstances      int           // 零值 4096，同时限制切片与展开的地址数。
-	PageSize          int           // 零值 200。
-	MaxPages          int           // 零值 64。
+	WatchTimeout      time.Duration // 零值三十秒。
+	WatchClient       *httpclient.Client
+	MaxResponseBytes  int // 零值 4 MiB，累计限制一次分页正文。
+	MaxInstances      int // 零值 4096，同时限制切片与展开的地址数。
+	PageSize          int // 零值 200。
+	MaxPages          int // 零值 64。
 }
 
 // Provider 只读取固定集群中已配置的 Service 及该 Service 的 EndpointSlice。
@@ -90,6 +92,12 @@ func New(client *httpclient.Client, options Options) (*Provider, error) {
 	if options.Timeout == 0 {
 		options.Timeout = 3 * time.Second
 	}
+	if options.WatchTimeout == 0 {
+		options.WatchTimeout = 30 * time.Second
+	}
+	if options.WatchClient == nil {
+		options.WatchClient = client
+	}
 	if options.MaxResponseBytes == 0 {
 		options.MaxResponseBytes = 4 << 20
 	}
@@ -102,7 +110,8 @@ func New(client *httpclient.Client, options Options) (*Provider, error) {
 	if options.MaxPages == 0 {
 		options.MaxPages = 64
 	}
-	if options.Timeout < time.Millisecond || options.Timeout > time.Hour || options.MaxResponseBytes < 1 ||
+	if options.Timeout < time.Millisecond || options.Timeout > time.Hour || options.WatchTimeout < time.Second ||
+		options.WatchTimeout > 5*time.Minute || options.MaxResponseBytes < 1 ||
 		options.MaxResponseBytes > httpclient.MaxResponseBytes || options.MaxInstances < 1 || options.MaxInstances > 65536 ||
 		options.PageSize < 1 || options.PageSize > 1000 || options.MaxPages < 1 || options.MaxPages > 512 {
 		return nil, nadisc.ErrConfig
@@ -142,7 +151,7 @@ func (p *Provider) Observe(ctx context.Context, service string) (nadisc.Provider
 	if err != nil {
 		return nadisc.ProviderSnapshot{}, err
 	}
-	items, _, err := p.readSlices(budget, binding)
+	items, sliceVersion, err := p.readSlices(budget, binding)
 	if err != nil {
 		return nadisc.ProviderSnapshot{}, err
 	}
@@ -166,8 +175,9 @@ func (p *Provider) Observe(ctx context.Context, service string) (nadisc.Provider
 		return nadisc.ProviderSnapshot{}, err
 	}
 	return nadisc.ProviderSnapshot{
-		Instances: instances,
-		Evidence:  nadisc.EvidenceBackendHealth,
+		Instances:    instances,
+		Evidence:     nadisc.EvidenceBackendHealth,
+		ChangeCursor: after.Metadata.Version + "\n" + sliceVersion,
 	}, nil
 }
 
@@ -246,6 +256,38 @@ func (p *Provider) readSlices(ctx context.Context, binding ServiceBinding) ([]en
 // - query：本次实现生成的查询参数。
 // 返回：有界完整读取。凭据、响应正文及外部详细异常不会进入本组件错误。
 func (p *Provider) get(ctx context.Context, path string, query url.Values) ([]byte, error) {
+	request, err := p.prepareRequest(ctx, path, query)
+	if err != nil {
+		return nil, err
+	}
+	response, err := p.client.Do(ctx, request)
+	if cause := ctx.Err(); cause != nil {
+		return nil, cause
+	}
+	if err != nil {
+		if response != nil && errors.Is(err, httpclient.ErrStatus) {
+			switch response.StatusCode {
+			case http.StatusUnauthorized, http.StatusForbidden:
+				return nil, nadisc.ErrAuthority
+			case http.StatusNotFound:
+				return nil, errNotFound
+			}
+		}
+		return nil, nadisc.ErrUnavailable
+	}
+	if len(response.Body) > p.options.MaxResponseBytes {
+		return nil, nadisc.ErrUnavailable
+	}
+	return response.Body, nil
+}
+
+// prepareRequest 业务作用：为完整查询与长等待复用固定 TLS origin、绑定路径和显式认证来源。
+// 参数说明：
+// - ctx：当前调用包含认证准备的原期限。
+// - path：本组件选定的资源路径。
+// - query：当前操作自己的查询范围和游标。
+// 返回：送往原 TLS 集群的冻结请求；认证或请求准备失败时不访问网络。
+func (p *Provider) prepareRequest(ctx context.Context, path string, query url.Values) (*httpclient.Request, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -274,25 +316,7 @@ func (p *Provider) get(ctx context.Context, path string, query url.Values) ([]by
 	if err != nil {
 		return nil, nadisc.ErrUnavailable
 	}
-	response, err := p.client.Do(ctx, request)
-	if cause := ctx.Err(); cause != nil {
-		return nil, cause
-	}
-	if err != nil {
-		if response != nil && errors.Is(err, httpclient.ErrStatus) {
-			switch response.StatusCode {
-			case http.StatusUnauthorized, http.StatusForbidden:
-				return nil, nadisc.ErrAuthority
-			case http.StatusNotFound:
-				return nil, errNotFound
-			}
-		}
-		return nil, nadisc.ErrUnavailable
-	}
-	if len(response.Body) > p.options.MaxResponseBytes {
-		return nil, nadisc.ErrUnavailable
-	}
-	return response.Body, nil
+	return request, nil
 }
 
 // Services 业务作用：列出明确授权的 Kubernetes 服务别名，供宿主接线。

@@ -17,6 +17,7 @@ type ProviderSnapshot struct {
 }
 
 // ChangeWaiter 是发现源可选的变更提醒能力，由连接从最后一次完整成功的同服务游标开始等待。
+// 实现可提供 ChangeWaitStreams() int 声明每轮并行的实际流数量，缺省按一条流计费。
 type ChangeWaiter interface {
 	// ChangeWaitTimeout 业务作用：声明实际长等待的一次预算，区别于普通完整查询。
 	// 参数说明: 无。
@@ -61,6 +62,7 @@ type Connection struct {
 	provider    Provider
 	change      ChangeWaiter
 	changeLimit time.Duration
+	changeWidth int
 	name        string
 	options     ConnectionOptions
 	ctx         context.Context
@@ -130,29 +132,37 @@ func NewConnection(name string, provider Provider, options ConnectionOptions) (*
 	if options.MaxConcurrentQueries == 0 {
 		options.MaxConcurrentQueries = min(options.MaxServices, 8)
 	}
-	if options.MaxConcurrentWatches == 0 {
-		options.MaxConcurrentWatches = min(options.MaxServices, 8)
-	}
-	if options.MaxServices < 1 || options.MaxServices > 4096 || options.MaxConcurrentQueries < 1 || options.MaxConcurrentQueries > options.MaxServices ||
-		options.MaxConcurrentWatches < 1 || options.MaxConcurrentWatches > options.MaxServices ||
-		options.PollInterval < 10*time.Millisecond || options.PollInterval > time.Hour || options.RequestTimeout < 10*time.Millisecond ||
-		options.RequestTimeout > time.Hour || options.IdleTimeout < 10*time.Millisecond || options.IdleTimeout > time.Hour ||
-		options.InitialBackoff < 10*time.Millisecond || options.MaxBackoff < options.InitialBackoff || options.MaxBackoff > time.Hour {
-		return nil, ErrConfig
-	}
 	change, _ := provider.(ChangeWaiter)
 	var changeLimit time.Duration
+	changeWidth := 1
 	if change != nil {
 		changeLimit = change.ChangeWaitTimeout()
 		if changeLimit < 0 || changeLimit > 2*time.Hour {
 			return nil, ErrConfig
 		}
+		if multi, ok := change.(interface{ ChangeWaitStreams() int }); ok {
+			changeWidth = multi.ChangeWaitStreams()
+			if changeWidth < 1 || changeWidth > 16 {
+				return nil, ErrConfig
+			}
+		}
+	}
+	if options.MaxConcurrentWatches == 0 {
+		options.MaxConcurrentWatches = min(options.MaxServices*changeWidth, 8)
+	}
+	if options.MaxServices < 1 || options.MaxServices > 4096 || options.MaxConcurrentQueries < 1 || options.MaxConcurrentQueries > options.MaxServices ||
+		options.MaxConcurrentWatches < 1 || options.MaxConcurrentWatches > options.MaxServices*changeWidth ||
+		options.PollInterval < 10*time.Millisecond || options.PollInterval > time.Hour || options.RequestTimeout < 10*time.Millisecond ||
+		options.RequestTimeout > time.Hour || options.IdleTimeout < 10*time.Millisecond || options.IdleTimeout > time.Hour ||
+		options.InitialBackoff < 10*time.Millisecond || options.MaxBackoff < options.InitialBackoff || options.MaxBackoff > time.Hour {
+		return nil, ErrConfig
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Connection{
 		provider:    provider,
 		change:      change,
 		changeLimit: changeLimit,
+		changeWidth: changeWidth,
 		name:        name,
 		options:     options,
 		ctx:         ctx,

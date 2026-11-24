@@ -31,6 +31,7 @@ type snapshotData struct {
 	ordered    []*memberRecord
 	observedAt time.Time
 	evidence   EvidenceKind
+	bytes      int
 }
 
 // Snapshot 交付原观察事实。调用方保留旧快照只能观察，其发送资格由原观察实时裁决。
@@ -138,6 +139,7 @@ func freezeMembers(instances []Instance, policy Policy) (*snapshotData, error) {
 		data.members[instance.ID] = record
 		data.ordered = append(data.ordered, record)
 	}
+	data.bytes = policy.MaxBytes - remaining
 	return data, nil
 }
 

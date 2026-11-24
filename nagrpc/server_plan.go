@@ -35,19 +35,20 @@ var (
 )
 
 type ServerConfig struct {
-	Listen                 netip.AddrPort
-	HealthOnly             bool
-	Reflection             bool
-	MaxReceiveMessageBytes int
-	MaxSendMessageBytes    int
-	MaxConcurrentRPCs      int
-	DrainTimeout           time.Duration
-	Connections            ConnectionLimits
-	HTTP2                  HTTP2Limits
-	RPC                    RPCLimits
-	MethodPolicies         map[string]MethodPolicy
-	TLS                    TLSAcceptor
-	TLSOwner               TLSAcceptorOwner
+	Listen                   netip.AddrPort
+	HealthOnly               bool
+	Reflection               bool
+	MaxReceiveMessageBytes   int
+	MaxSendMessageBytes      int
+	MaxConcurrentRPCs        int
+	DrainTimeout             time.Duration
+	ManagedMemoryBudgetBytes uint64
+	Connections              ConnectionLimits
+	HTTP2                    HTTP2Limits
+	RPC                      RPCLimits
+	MethodPolicies           map[string]MethodPolicy
+	TLS                      TLSAcceptor
+	TLSOwner                 TLSAcceptorOwner
 }
 
 type Service struct {
@@ -60,10 +61,11 @@ type ServerPlan struct {
 }
 
 type serverPlanState struct {
-	config     ServerConfig
-	services   []registeredService
-	reflection *reflectionPlan
-	shapes     map[string]bool
+	config      ServerConfig
+	services    []registeredService
+	reflection  *reflectionPlan
+	shapes      map[string]bool
+	memoryBytes uint64
 }
 
 type registeredService struct {
@@ -77,14 +79,15 @@ type registeredService struct {
 // 返回：尚未绑定的配置。收发各 4 MiB，最多 1024 个在途 RPC，排干期限为 20 秒。
 func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 	return ServerConfig{
-		Listen:                 listen,
-		MaxReceiveMessageBytes: 4 << 20,
-		MaxSendMessageBytes:    4 << 20,
-		MaxConcurrentRPCs:      1024,
-		DrainTimeout:           20 * time.Second,
-		Connections:            defaultConnectionLimits(),
-		HTTP2:                  defaultHTTP2Limits(),
-		RPC:                    defaultRPCLimits(),
+		Listen:                   listen,
+		MaxReceiveMessageBytes:   4 << 20,
+		MaxSendMessageBytes:      4 << 20,
+		MaxConcurrentRPCs:        1024,
+		DrainTimeout:             20 * time.Second,
+		ManagedMemoryBudgetBytes: defaultManagedMemoryBudget,
+		Connections:              defaultConnectionLimits(),
+		HTTP2:                    defaultHTTP2Limits(),
+		RPC:                      defaultRPCLimits(),
 	}
 }
 
@@ -113,6 +116,9 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 	if config.RPC.MaxInflightMessageBytes == 0 {
 		config.RPC.MaxInflightMessageBytes = defaultInflightMessageBytes
 	}
+	if config.ManagedMemoryBudgetBytes == 0 {
+		config.ManagedMemoryBudgetBytes = defaultManagedMemoryBudget
+	}
 	if !config.Listen.IsValid() || config.MaxReceiveMessageBytes < 1 || config.MaxReceiveMessageBytes > MaxMessageBytes ||
 		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > MaxMessageBytes ||
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||
@@ -120,6 +126,11 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 		!config.HTTP2.valid(min(config.Connections.MaxConcurrentRPCs, config.MaxConcurrentRPCs)) ||
 		!config.RPC.valid(config.MaxReceiveMessageBytes) {
 		return nil, ErrServerPlan
+	}
+	memoryBytes := managedMemoryBytes(config)
+	// 部署只承诺使用预算的四分之三，为分配器与当前配置未纳入会计的协议状态保留空间。
+	if config.ManagedMemoryBudgetBytes > MaxManagedMemoryBudgetBytes || memoryBytes > config.ManagedMemoryBudgetBytes*3/4 {
+		return nil, ErrServerMemoryBudget
 	}
 	if config.TLS.state != nil && config.TLSOwner.current != nil {
 		return nil, ErrTLSConfiguration
@@ -131,8 +142,9 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 		return nil, ErrService
 	}
 	plan := &serverPlanState{
-		config:   config,
-		services: make([]registeredService, 0, len(services)),
+		config:      config,
+		services:    make([]registeredService, 0, len(services)),
+		memoryBytes: memoryBytes,
 	}
 	seen := map[string]struct{}{
 		healthpb.Health_ServiceDesc.ServiceName:               {},
@@ -305,6 +317,8 @@ func newBoundServer(config ServerConfig, shapes map[string]bool) *serverState {
 	options := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(config.MaxReceiveMessageBytes),
 		grpc.MaxSendMsgSize(config.MaxSendMessageBytes),
+		grpc.ReadBufferSize(transportIOBufferBytes),
+		grpc.WriteBufferSize(transportIOBufferBytes),
 		grpc.WaitForHandlers(true),
 		grpc.UnaryInterceptor(s.unaryRPC),
 		grpc.StreamInterceptor(s.streamRPC),

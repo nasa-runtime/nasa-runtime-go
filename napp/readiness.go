@@ -86,7 +86,7 @@ type readinessEntry struct {
 	fault      nalog.EventGate
 }
 
-// ReadinessRegistry 对外冻结有界目录并聚合当前证据，私有Hosted目录只允许启动阶段登记，不创建探测、监听器或定时任务；使用后不可复制。
+// ReadinessRegistry 聚合有界目录的就绪证据。私有目录可包含构造期固定条目，并在 Hosted 启动阶段接受登记。使用后不可复制。
 type ReadinessRegistry struct {
 	mu               *sync.RWMutex
 	id               uint64

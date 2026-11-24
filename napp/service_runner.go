@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"nasa/nagrpc"
 )
 
 var (
@@ -21,6 +23,7 @@ var (
 type ServiceOptions struct {
 	UserHook        func(context.Context, *ServiceHook) error // 在显式资源Prepare前登记有限计划及业务资源，使用原启动预算。
 	Notifications   *NotificationPlan                         // 可选同代通知计划；生产能力早于UserHook，投递等待全应用就绪。
+	GRPC            *nagrpc.ServerPlan                        // 可选冻结的 gRPC 计划，初始化后绑定并参与应用就绪与停机。
 	ShutdownTasks   []GracefulShutdownTask
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration
@@ -49,6 +52,7 @@ type ServiceRunner struct {
 	application       *Application
 	supervisor        *TaskSupervisor
 	notifications     *serviceNotifications
+	grpc              *serviceGRPC
 	options           ServiceOptions
 	claimed           bool
 	started           bool
@@ -65,7 +69,7 @@ type ServiceRunner struct {
 // - components：显式组件，沿NewService的1024个输入及16384条依赖边边界。
 // - initializers：最多256个静态初始化项，非空时占用一个组件名额。
 // - tasks：最多256个明确角色的受管任务，正文必须等待自身派生工作。
-// - options：可选业务登记窗口与同代通知计划、独立启动预算和首次停止起算的共享停机预算，零值采用默认预算。
+// - options：可选业务登记窗口、通知和 gRPC 计划，以及独立启动和共享停机预算；零值采用默认预算。
 // 返回：尚未执行回调的运行器；非法计划拒绝，不监听系统信号或初始化全局日志。
 func NewServiceRunner(components []Component, initializers []Initializer, tasks []ManagedTask, options ServiceOptions) (runner *ServiceRunner, err error) {
 	var owned *TaskSupervisor
@@ -96,6 +100,14 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 		plan := *options.Notifications
 		options.Notifications = &plan
 	}
+	var grpc *serviceGRPC
+	if options.GRPC != nil {
+		if _, err := options.GRPC.ManagedMemoryBytes(); err != nil {
+			return nil, errors.Join(ErrServicePlan, err)
+		}
+		grpc = &serviceGRPC{plan: *options.GRPC}
+		options.GRPC = nil
+	}
 	components, shutdownTasks, err := withShutdownTaskRegistration(components, options.ShutdownTasks, options.UserHook != nil)
 	if err != nil {
 		return nil, err
@@ -114,11 +126,14 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 	}
 	options.Notifications = nil
 	options.UserHook = nil
-	a, supervisor, err := newServiceWithInitializers(components, initializers, tasks, hook)
+	a, supervisor, err := newServiceWithInitializers(components, initializers, tasks, hook, grpc)
 	if err != nil {
 		return nil, err
 	}
 	owned = supervisor
+	if grpc != nil {
+		grpc.application = a
+	}
 	a.shutdownTasks = shutdownTasks
 	if shutdownTasks != nil {
 		shutdownTasks.application = a
@@ -133,6 +148,7 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 		application:   a,
 		supervisor:    supervisor,
 		notifications: notifications,
+		grpc:          grpc,
 		options:       options,
 		startupDone:   make(chan struct{}),
 		controlDone:   make(chan struct{}),

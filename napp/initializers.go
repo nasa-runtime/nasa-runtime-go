@@ -62,17 +62,18 @@ type initializerPlan struct {
 // - tasks：沿NewService合同冻结的静态Critical或Background任务，与Hosted暂存任务共享256项总量。
 // 返回：尚未启动的Application和任务观察器；任一初始化失败均保持业务关闭并回收已交付工厂实例、已进入的直接初始化及资源。
 func NewServiceWithInitializers(components []Component, initializers []Initializer, tasks []ManagedTask) (application *Application, supervisor *TaskSupervisor, err error) {
-	return newServiceWithInitializers(components, initializers, tasks, nil)
+	return newServiceWithInitializers(components, initializers, tasks, nil, nil)
 }
 
-// newServiceWithInitializers 业务作用：在固定组件图内为可选Service登记窗口预留初始化owner，封口后仍使用原三轮屏障。
+// newServiceWithInitializers 业务作用：冻结Service资源与初始化器的依赖顺序，使受管监听器在初始化后绑定并先于依赖排干。
 // 参数说明：
 // - components：已包含可选登记窗口组件的固定资源图。
 // - initializers：在构造时已经完整可校验的静态声明。
 // - tasks：固定受管任务，与后续Hosted任务共用容量。
 // - hook：仅ServiceRunner可提供的有限登记窗口，nil保留静态入口行为。
-// 返回：尚未启动的原Application和监督器；有窗口时即使静态初始化为空也保留初始化及就绪目录。
-func newServiceWithInitializers(components []Component, initializers []Initializer, tasks []ManagedTask, hook *ServiceHook) (application *Application, supervisor *TaskSupervisor, err error) {
+// - grpc：可选的固定 gRPC 计划与监听器所有权。
+// 返回：尚未启动的Application和监督器；有登记窗口时保留初始化屏障，监听器启用时预留关键就绪项。
+func newServiceWithInitializers(components []Component, initializers []Initializer, tasks []ManagedTask, hook *ServiceHook, grpc *serviceGRPC) (application *Application, supervisor *TaskSupervisor, err error) {
 	defer func() {
 		observeInitializerPlan(err)
 	}()
@@ -80,40 +81,60 @@ func newServiceWithInitializers(components []Component, initializers []Initializ
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(plan.entries) == 0 && hook == nil {
+	if len(plan.entries) == 0 && hook == nil && grpc == nil {
 		return NewService(components, tasks)
 	}
-	var readiness *ReadinessRegistry
+	hasReadiness := hook != nil || grpc != nil
 	if hook != nil {
 		hook.plan = plan
-		readiness, err = NewReadinessRegistry(nil)
+	}
+	for _, entry := range plan.entries {
+		if entry.spec.Kind == HostedInitializer {
+			hasReadiness = true
+			break
+		}
+	}
+	var readiness *ReadinessRegistry
+	if hasReadiness {
+		var definitions []ReadinessDependency
+		if grpc != nil {
+			definitions = []ReadinessDependency{{
+				Component: serviceGRPCName,
+				Name:      serviceGRPCName,
+				Policy: ReadinessPolicy{
+					AffectsReady:      true,
+					FailureThreshold:  1,
+					RecoveryThreshold: 1,
+				},
+			}}
+		}
+		readiness, err = NewReadinessRegistry(definitions)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	for _, entry := range plan.entries {
-		if entry.spec.Kind == HostedInitializer && readiness == nil {
-			readiness, err = NewReadinessRegistry(nil)
-			if err != nil {
-				return nil, nil, err
-			}
-			break
+	if len(plan.entries) != 0 || hook != nil {
+		dependencies, err := initializerDependencies(components)
+		if err != nil {
+			return nil, nil, err
+		}
+		components = append(append([]Component(nil), components...), Component{
+			Name:          initializerComponent,
+			Dependencies:  dependencies,
+			Prepare:       plan.prepareInitializers,
+			StopAdmission: plan.stopInitializerTasks,
+			Drain:         plan.drainInitializerTasks,
+			Close:         plan.closeInitializers,
+		})
+	}
+	if grpc != nil {
+		// 监听器依赖完整初始化器 owner，逆序收尾时先结束 RPC，再释放 Handler 可用的初始化资源。
+		components, tasks, err = grpc.assemble(components, tasks, readiness)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
-	dependencies, err := initializerDependencies(components)
-	if err != nil {
-		return nil, nil, err
-	}
-	owned := append([]Component(nil), components...)
-	owned = append(owned, Component{
-		Name:          initializerComponent,
-		Dependencies:  dependencies,
-		Prepare:       plan.prepareInitializers,
-		StopAdmission: plan.stopInitializerTasks,
-		Drain:         plan.drainInitializerTasks,
-		Close:         plan.closeInitializers,
-	})
-	application, supervisor, err = NewService(owned, tasks)
+	application, supervisor, err = NewService(components, tasks)
 	if err == nil {
 		plan.application = application
 		plan.supervisor = supervisor
@@ -121,7 +142,7 @@ func newServiceWithInitializers(components []Component, initializers []Initializ
 			hook.application = application
 		}
 		if readiness != nil {
-			// 私有目录在交付应用前绑定本代；仅当前Hosted阶段可增项，后续观察者没有扩展权限。
+			// 私有目录在交付应用前绑定本代；固定监听器占据首批条目，后续只有当前 Hosted 阶段能增项。
 			readiness.applicationID = application.id
 			application.initializerReadiness = readiness
 		}

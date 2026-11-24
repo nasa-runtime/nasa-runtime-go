@@ -30,6 +30,19 @@ func (a *Application) AttachReadiness(registry *ReadinessRegistry) (err error) {
 	if registry.applicationID != 0 && registry.applicationID != a.id {
 		return ErrReadinessBound
 	}
+	if hosted := a.initializerReadiness; hosted != nil {
+		hosted.mu.RLock()
+		defer hosted.mu.RUnlock()
+		// 固定监听器和显式依赖共享目录上限及名称，不能让两个贡献者为同一身份发布证据。
+		if len(registry.entries)+len(hosted.entries) > MaxReadinessDependencies {
+			return ErrReadinessPlan
+		}
+		for name := range hosted.byName {
+			if _, exists := registry.byName[name]; exists {
+				return ErrReadinessPlan
+			}
+		}
+	}
 	// 目录归属与应用引用在同一受保护步骤固定，停止后也不复用旧贡献者的证据。
 	registry.applicationID = a.id
 	changed = a.readiness == nil
@@ -62,6 +75,17 @@ func (a *Application) Admit(accept func() error) (err error) {
 	defer func() {
 		observeReadinessAdmission(a, accepted, err)
 	}()
+	return a.admitReady(func() error {
+		accepted = true
+		return accept()
+	})
+}
+
+// admitReady 业务作用：为本地业务与传输预约共用一次生命周期和依赖证据复验，供持有传输责任的调用者无日志受理。
+// 参数说明：
+// - accept：已校验的短本地受理动作，不得执行 I/O 或重入应用及关联目录。
+// 返回：门禁拒绝或动作的原结果；锁内不执行日志。
+func (a *Application) admitReady(accept func() error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// 目录绑定与受理共用应用锁，不能在等待Gate期间继续使用绑定前取得的空目录快照。
@@ -80,7 +104,6 @@ func (a *Application) Admit(accept func() error) (err error) {
 		if registry != nil && !registry.readinessReadyLocked(now) || hosted != nil && !hosted.readinessReadyLocked(now) {
 			return ErrDependenciesNotReady
 		}
-		accepted = true
 		return accept()
 	})
 }

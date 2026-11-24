@@ -120,6 +120,16 @@ func (n *Server) StopAdmission() error {
 	return nil
 }
 
+// Stopping 业务作用：让宿主在监听器撤销准入时立即观测失权，无需等待已受理业务结束。
+// 参数说明: 无。
+// 返回：首次进入排干后关闭的固定通道；无效监听器返回 nil，实际退出由 Wait 确认。
+func (n *Server) Stopping() <-chan struct{} {
+	if n == nil || n.state == nil {
+		return nil
+	}
+	return n.state.stopping
+}
+
 // Wait 业务作用：等待原监听器、传输与全部已受理 Handler 彻底退出。
 // 参数说明：
 // - ctx：本次等待的取消和期限，结束等待时节点仍拥有实际排干责任。

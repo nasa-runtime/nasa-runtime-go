@@ -2,6 +2,8 @@
 
 `nagrpc` 装配标准生成的 gRPC 服务，统一管理 TCP 端口、激活、健康、TLS、消息和并发限制。宿主可以在依赖准备期间先占有端口，完成启动条件后再开放 HTTP/2 和业务调用。
 
+使用 [`napp.ServiceRunner`](../napp/README.md#受管-grpc-监听器) 时，可通过 `ServiceOptions.GRPC` 把绑定、激活、就绪和停机交给应用生命周期。
+
 ## 绑定与激活
 
 向 `NewServerPlan(cfg, services...)` 提供监听配置与生成代码导出的 `grpc.ServiceDesc`。每个 `Service` 携带该描述和实现其接口的实例。构造时核对服务名、方法路径、实现类型及重复注册，并冻结方法目录。显式设置 `HealthOnly` 可建立仅提供标准健康服务的监听器。

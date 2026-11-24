@@ -452,6 +452,12 @@ ShutdownTimeout从首次停止意图登记开始计时，原Run收尾使用同�
 
 Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或实现重启策略。进程宿主可显式调用runner.StartProcessSignals启用上述停止与强退策略，或使用包级StartProcessSignals自行转发RequestStop；两者都必须保留控制面至实际收尾结束。日志系统由宿主初始化，并在所有运行器和控制面输出实际结束后关闭。
 
+## 受管 gRPC 监听器
+
+把已经冻结的 [`nagrpc.ServerPlan`](../nagrpc/README.md) 传给 `ServiceOptions.GRPC`。运行器在初始化回调和显式组件启动成功后绑定端口，由关键任务等到应用门禁开放才开始接流。`GRPCSnapshot()` 可读取绑定地址、监听阶段和正在处理的 RPC 数量。尚未绑定或未配置时返回 `false`。
+
+`InitializerReadiness()` 包含固定的 `napp.grpc.listener` 条目。监听器开始接流后该条目就绪，新入站 RPC 和 `ServiceRunner.Admit` 同时复验应用门禁与关键依赖。监听器意外退出时，关键任务触发应用停机。停机撤销新调用资格，在已受理的调用和传输真正退出后才释放依赖。
+
 ## Service业务登记窗口
 
 ServiceOptions的可选`UserHook`在所有显式资源Prepare之前运行一次，收到原启动context和`ServiceHook`。回调通过`RegisterInitializer(spec)`登记动态初始化声明；静态声明仍在NewServiceRunner构造时校验，动态项可以依赖静态项或随后登记的动态项。静态项需要在构造时自成完整声明集合，不能依赖尚未登记的动态名称。

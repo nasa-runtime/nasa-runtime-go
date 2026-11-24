@@ -122,9 +122,9 @@ func validReadinessPolicy(policy ReadinessPolicy) bool {
 	return policy.FailureThreshold > 0 && policy.RecoveryThreshold > 0 && policy.StaleAfter >= 0 && policy.StaleAfter <= 365*24*time.Hour
 }
 
-// InitializerReadiness 业务作用：观察本应用Hosted阶段登记的同代目录，不交付新增或替换目录的权限。
+// InitializerReadiness 业务作用：观察本应用声明的固定依赖和 Hosted 阶段登记的同代就绪目录，不交付变更权限。
 // 参数说明: 无。
-// 返回：按名称排列的独立快照；无Hosted目录的有效应用返回空且Ready的集合，应用业务资格仍由IsReady或Admit判断。
+// 返回：按名称排列的独立快照；无私有目录的有效应用返回空且 Ready 的集合，业务资格仍由 IsReady 或 Admit 判断。
 func (a *Application) InitializerReadiness() ReadinessSnapshot {
 	if a == nil || a.gate == nil {
 		return ReadinessSnapshot{}
@@ -141,9 +141,9 @@ func (a *Application) InitializerReadiness() ReadinessSnapshot {
 	return r.Snapshot()
 }
 
-// InitializerReadiness 业务作用：让Service宿主观察初始化器的就绪证据，同时保留运行器的唯一启动权。
+// InitializerReadiness 业务作用：让 Service 宿主观察初始化器与固定受管监听器的就绪证据。
 // 参数说明: 无。
-// 返回：原应用Hosted目录的独立快照，零值运行器返回空报告，不执行探测或日志。
+// 返回：原应用私有目录的独立快照，零值运行器返回空报告，不执行探测或日志。
 func (r *ServiceRunner) InitializerReadiness() ReadinessSnapshot {
 	if r == nil || r.application == nil {
 		return ReadinessSnapshot{}

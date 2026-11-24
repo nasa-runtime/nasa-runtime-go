@@ -5,3 +5,9 @@
 `CompileDescriptor` 接受宿主平台的 protoc 绝对路径、精确版本、proto 文件和导入目录。它在独占目录完成编译，载入完整导入后验证符号和引用。需要标准 protobuf 类型时，将其定义所在目录加入 `IncludeDirs`。直接审核已经生成的描述符时使用 `ParseDescriptor`。两种入口都交付独立的原始字节、SHA-256、完整 gRPC 方法路径和输入输出流形状。
 
 单次审核最多接收 256 个文件、64 个服务、256 个方法和 16 MiB 描述符。工具身份不符、包或导入缺失、重复身份和超限都会拒绝整个制品。
+
+## 协议兼容
+
+用 `CompileOptions.Baseline` 把已批准描述符加入同一次编译验收。已经取得两份描述符时可以独立调用 `CheckDescriptorCompatibility`。审核保留原全限定消息、枚举、服务和方法，以及既有字段的编号、类型、重复性、oneof 和 presence。删除字段或枚举值需保留原名称或编号。RPC 请求、响应类型与流方向必须保持。
+
+兼容错误可通过 `CompatibilityError.Rule` 读取固定的 `GRPC_COMPAT_*` 分类。字段的业务含义、授权范围和迁移由协议所有者独立验证。

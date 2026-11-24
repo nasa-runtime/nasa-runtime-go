@@ -26,6 +26,7 @@ type CompileOptions struct {
 	Protos      []string
 	IncludeDirs []string
 	Timeout     time.Duration // 零值一分钟。
+	Baseline    []byte        // 空指针表示首次建立，已提供的基准必须有效。
 }
 
 type descriptorBuild struct {
@@ -54,6 +55,13 @@ func CompileDescriptor(ctx context.Context, options CompileOptions) (*Descriptor
 	}
 	budget, cancel := context.WithTimeout(ctx, build.timeout)
 	defer cancel()
+	var baseline *Descriptor
+	if options.Baseline != nil {
+		baseline, err = ParseDescriptor(options.Baseline)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := build.verifyTool(budget); err != nil {
 		return nil, err
 	}
@@ -85,6 +93,12 @@ func CompileDescriptor(ctx context.Context, options CompileOptions) (*Descriptor
 	descriptor, err := ParseDescriptor(data)
 	if err != nil {
 		return nil, err
+	}
+	if baseline != nil {
+		// 已批准的旧协议仍拥有兼容约束，只有兼容的候选才会交付给生成或目录发布。
+		if err := compareDescriptors(baseline, descriptor); err != nil {
+			return nil, err
+		}
 	}
 	if err := budget.Err(); err != nil {
 		return nil, err

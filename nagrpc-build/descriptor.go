@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
@@ -44,6 +45,7 @@ type Descriptor struct {
 	data     []byte
 	digest   [sha256.Size]byte
 	services []Service
+	files    *protoregistry.Files
 }
 
 // ParseDescriptor 业务作用：验证完整 protobuf 文件集合及真实 RPC 身份后冻结原始协议字节。
@@ -93,6 +95,7 @@ func ParseDescriptor(data []byte) (*Descriptor, error) {
 		data:     slices.Clone(data),
 		digest:   sha256.Sum256(data),
 		services: services,
+		files:    files,
 	}, nil
 }
 

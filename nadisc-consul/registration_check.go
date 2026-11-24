@@ -115,7 +115,7 @@ func registrationCheck(id string, ttl time.Duration, configured *HTTPHealthCheck
 // 参数说明：
 // - ctx：获取本地许可、验证原身份和提交的单次总期限。
 // - ready：传入已由宿主确认的本地资格，true 报告 passing，false 报告 critical。
-// 返回：原检查明确接受状态后成功。原服务或检查缺席时不重建，HTTP 模式由 agent 独立调度。
+// 返回：原检查明确接受状态后成功。首次发布的宿主门禁也保护 passing；原服务或检查缺席时不重建。
 func (r *Registration) ReportTTL(ctx context.Context, ready bool) error {
 	if r == nil || r.state == nil || ctx == nil {
 		return nadisc.ErrConfig
@@ -137,10 +137,13 @@ func (r *Registration) ReportTTL(ctx context.Context, ready bool) error {
 		return err
 	}
 	action := "fail"
+	var admit httpclient.ExternalAdmission
 	if ready {
 		action = "pass"
+		admit = s.admit
 	}
-	_, err := s.agent.request(budget, http.MethodPut, "/v1/agent/check/"+action+"/"+s.checkID, nil, nil)
+	// 上报 critical 解除原健康资格，即使宿主停止授权新的 passing 也必须能提交。
+	_, err := s.agent.request(budget, http.MethodPut, "/v1/agent/check/"+action+"/"+s.checkID, nil, nil, admit)
 	if errors.Is(err, ErrRegistrationMissing) {
 		return ErrCheckMissing
 	}
@@ -201,7 +204,7 @@ func (s *registrationState) verifyCheck(ctx context.Context) (agentCheck, error)
 	}
 	body, err := s.agent.request(ctx, http.MethodGet, "/v1/agent/checks", url.Values{
 		"filter": {"CheckID == " + strconv.Quote(s.checkID)},
-	}, nil)
+	}, nil, nil)
 	if errors.Is(err, ErrRegistrationMissing) {
 		// 检查列表接口不可用时，不能从 HTTP 状态推断原服务或检查缺席。
 		return agentCheck{}, nadisc.ErrUnavailable

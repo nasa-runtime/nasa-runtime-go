@@ -85,7 +85,7 @@ func NewAgent(ctx context.Context, client *httpclient.Client, options AgentOptio
 // - ctx：当前验证和后续操作共用的原预算。
 // 返回：完整节点 ID 或相应读取错误，数据中心冲突拒绝授权。
 func (a *Agent) readIdentity(ctx context.Context) (string, error) {
-	data, err := a.request(ctx, http.MethodGet, "/v1/agent/self", nil, nil)
+	data, err := a.request(ctx, http.MethodGet, "/v1/agent/self", nil, nil, nil)
 	if errors.Is(err, ErrRegistrationMissing) {
 		// 身份接口不可用不证明该节点上的任意注册缺席。
 		return "", nadisc.ErrUnavailable
@@ -110,8 +110,9 @@ func (a *Agent) readIdentity(ctx context.Context) (string, error) {
 // - path：由本组件构造的 agent 资源路径。
 // - query：组件构造的精确查询过滤条件，空值表示无需过滤。
 // - body：已经冻结的有界 JSON 请求体，空值表示无正文。
+// - admit：宿主可选的同步写入门禁，在凭据及目标准备完成后授予实际提交资格。
 // 返回：有界响应；写入后没有明确应答时保留结果不确定。无跨地址或隐式重放。
-func (a *Agent) request(ctx context.Context, method, path string, query url.Values, body []byte) ([]byte, error) {
+func (a *Agent) request(ctx context.Context, method, path string, query url.Values, body []byte, admit httpclient.ExternalAdmission) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -135,7 +136,16 @@ func (a *Agent) request(ctx context.Context, method, path string, query url.Valu
 	if err != nil {
 		return nil, nadisc.ErrConfig
 	}
-	response, err := a.client.Do(ctx, request)
+	var response *httpclient.Response
+	if admit == nil {
+		response, err = a.client.Do(ctx, request)
+	} else {
+		// 完成所有读取及凭据准备后交给宿主复验；这里拒绝提交时，远端未收到本次写入。
+		response, err = a.client.DoExternalAdmitted(ctx, request, admit)
+		if errors.Is(err, httpclient.ErrAdmission) && !errors.Is(err, httpclient.ErrTransport) {
+			return nil, err
+		}
+	}
 	if method == http.MethodGet && response != nil {
 		// 过滤后的读取不能证明归属或缺席，不能授予后续写入资格。
 		if aclErr := verifyACLHeaders(response.Headers, a.options.Token != nil); aclErr != nil {

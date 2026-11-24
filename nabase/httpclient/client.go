@@ -18,11 +18,31 @@ func (c *Client) Do(ctx context.Context, request *Request) (*Response, error) {
 	return c.execute(ctx, callPlan{request: request})
 }
 
+// ExternalAdmission 让宿主在固定外部请求移交传输前，同步复验本地发布资格。
+type ExternalAdmission func(ctx context.Context, submit func() error) error
+
+// DoExternalAdmitted 业务作用：在完成外部请求准备后，按宿主的短同步门禁向有限传输任务移交一次实际请求。
+// 参数说明：
+// - ctx：本次请求的原总预算。
+// - request：明确声明 External 的冻结请求。
+// - admit：只在实际资格保护区内调用一次 submit，不等待网络且不保留回调。
+// 返回：全部传输、正文及日志实际退出后的结果。拒绝且未提交时返回 ErrAdmission，已移交后的异常保留可能发送的语义。
+func (c *Client) DoExternalAdmitted(ctx context.Context, request *Request, admit ExternalAdmission) (*Response, error) {
+	if request == nil || request.state == nil || request.state.kind != TargetExternal || admit == nil {
+		return nil, ErrRequest
+	}
+	return c.execute(ctx, callPlan{
+		request:  request,
+		external: admit,
+	})
+}
+
 type callPlan struct {
-	request *Request
-	prepare func(context.Context, int) (*Request, error)
-	status  StatusHandler
-	consume func(context.Context, *Response) error
+	request  *Request
+	prepare  func(context.Context, int) (*Request, error)
+	status   StatusHandler
+	consume  func(context.Context, *Response) error
+	external ExternalAdmission
 }
 
 // execute 业务作用：把编码、发现、发送、状态裁决及解码纳入同一次真实调用，防止业务回调逃离总期限和并发额度。
@@ -149,7 +169,7 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		return nil, newCallError(ErrContext, cause)
 	}
 	abnormalKind = ErrTransport
-	raw, transportErr := s.roundTrip(rawRequest, target, func(received *http.Response) {
+	raw, transportErr := s.roundTrip(rawRequest, target, operation.external, func(received *http.Response) {
 		if received != nil {
 			incoming = received.Body
 		}

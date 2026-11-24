@@ -61,6 +61,8 @@ response, err := caller.Do(ctx, request)
 
 未提交时的来源拒绝或空回调返回`ErrAdmission`，不进入传输；取消在提交处再次检查。重复回调不会重发，来源返回后的迟到回调失效。已提交后来源报错或重复提交，同时返回`ErrTransport`与`ErrAdmission`，不能视为未发送或安全重试。已提交工作即使来源panic、Goexit或忽略取消，仍保留到真实RoundTrip返回、两向Body关闭和日志退出；源异常不会遗失迟到响应Body。来源的注册、缓存与撤权策略须由其owner实现，此接口不创建Nacos或其他注册中心连接。
 
+`DoExternalAdmitted` 为显式 `External` 请求使用独立的宿主提交门禁。请求准备完成后，回调可在短同步保护区里授权一次传输。释放保护区后，原调用继续等待实际网络和正文退出。拒绝、迟到提交及已提交后的错误按同一规则报告。
+
 `NewClientSet(map[string]*Client{"primary": caller}, "")`冻结最多256个场景。空默认名称只选择`primary`，也可通过第二个参数明确选择其他名称；未知名称直接返回`ErrUnknownClient`，不自动创建或回退。名称最长64个ASCII字符，首字符为字母或数字，其后可包含下划线和连字符。
 
 ## 预算与失败

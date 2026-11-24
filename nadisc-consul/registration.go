@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"nasa/nabase/httpclient"
 	"nasa/nadisc"
 )
 
@@ -20,12 +21,13 @@ const registrationOwnerKey = "nasa.discovery.owner"
 
 // RegistrationOptions 声明属于当前注册者的固定业务端点和独立健康检查。
 type RegistrationOptions struct {
-	ID        string
-	Service   string
-	Address   netip.AddrPort
-	Metadata  map[string]string
-	TTL       time.Duration // 无 HTTPCheck 时零值为三十秒。
-	HTTPCheck *HTTPHealthCheck
+	ID         string
+	Service    string
+	Address    netip.AddrPort
+	Metadata   map[string]string
+	TTL        time.Duration // 无 HTTPCheck 时零值为三十秒。
+	HTTPCheck  *HTTPHealthCheck
+	AdmitWrite httpclient.ExternalAdmission // 可选，保护首次发布及 passing 写入。
 }
 
 // Registration 保留单一 Consul 实例及归属的读写端点。
@@ -43,6 +45,7 @@ type registrationState struct {
 	checkID string
 	http    HTTPHealthCheck
 	body    []byte
+	admit   httpclient.ExternalAdmission
 }
 
 type agentRegistrationBody struct {
@@ -99,6 +102,7 @@ func (a *Agent) NewRegistration(options RegistrationOptions) (*Registration, err
 			checkID: checkID,
 			http:    httpCheck,
 			body:    body,
+			admit:   options.AdmitWrite,
 		},
 	}, nil
 }
@@ -116,7 +120,7 @@ func (r *Registration) ServiceID() string {
 // Register 业务作用：仅在原 agent 与 Service ID 仍拥有发布资格时创建本实例。
 // 参数说明：
 // - ctx：调用者期限，覆盖实际前置读取和唯一写入。
-// 返回：agent 明确受理后成功，已有身份不覆盖，响应未知时可用 Registered 查询或按原声明摘流。
+// 返回：agent 明确受理后成功。已有身份、宿主提交拒绝与未知应答分别报告，未知时可按原身份回查或摘流。
 func (r *Registration) Register(ctx context.Context) error {
 	if r == nil || r.state == nil || ctx == nil {
 		return nadisc.ErrConfig
@@ -138,7 +142,7 @@ func (r *Registration) Register(ctx context.Context) error {
 		// 已有同一身份不能用新的 PUT 替换检查，避免无意清掉已存在的健康事实。
 		return ErrRegistrationExists
 	}
-	_, err = s.agent.request(budget, http.MethodPut, "/v1/agent/service/register", nil, s.body)
+	_, err = s.agent.request(budget, http.MethodPut, "/v1/agent/service/register", nil, s.body, s.admit)
 	return err
 }
 
@@ -184,7 +188,7 @@ func (r *Registration) Deregister(ctx context.Context) error {
 		return err
 	}
 	// 当前匹配才授权注销，避免同名实例已由运维或新的部署改变时删除其服务。
-	_, err = s.agent.request(budget, http.MethodPut, "/v1/agent/service/deregister/"+s.id, nil, nil)
+	_, err = s.agent.request(budget, http.MethodPut, "/v1/agent/service/deregister/"+s.id, nil, nil, nil)
 	if errors.Is(err, ErrRegistrationMissing) {
 		return nil
 	}
@@ -217,7 +221,7 @@ func (s *registrationState) verifyOwned(ctx context.Context) (bool, error) {
 		// 即使数据中心和相同 URL 仍可达，节点变化也撤销当前写入资格。
 		return false, ErrAgentIdentity
 	}
-	body, err := s.agent.request(ctx, http.MethodGet, "/v1/agent/service/"+s.id, nil, nil)
+	body, err := s.agent.request(ctx, http.MethodGet, "/v1/agent/service/"+s.id, nil, nil, nil)
 	if errors.Is(err, ErrRegistrationMissing) {
 		return false, nil
 	}

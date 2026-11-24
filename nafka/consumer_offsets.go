@@ -289,6 +289,45 @@ func (p *partitionProgress) frontier() (int64, int32, bool) {
 func (s *consumerState) executeCommit(commit *offsetCommit) {
 	ctx, cancel := context.WithTimeout(context.Background(), min(s.requestTimeout, 5*time.Minute))
 	defer cancel()
+	result := s.sendOffsetCommit(ctx, commit)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if result == nil && s.assignment == commit.result.Assignment && s.member == commit.member {
+		if progress := s.progress[commit.result.ConsumerPartition]; progress != nil {
+			progress.confirmed = commit.result.NextOffset
+		}
+	}
+	switch result {
+	case ErrCommitUnknown:
+		// 旧请求可能迟到，禁止同一代次续写更高位点后被原请求反向覆盖。
+		s.stopLocked(ErrCommitUnknown)
+	case ErrReadIdentity:
+		// 同名主题发生替换时原固定组不能继续开放交付或推进位点。
+		s.stopLocked(ErrReadIdentity)
+	}
+	commit.err = result
+	s.committing = nil
+	close(commit.done)
+}
+
+// sendOffsetCommit 业务作用：在发给协调器前核对当前组权威以及固定计划的物理主题。
+// 参数说明：
+// - ctx：真实主题验证及实际提交共同使用的期限。
+// - commit：已经接管并冻结的组成员及安全位点。
+// 返回：实际 Kafka 提交结局，身份过期、未发送或结果不明时保留各自分类。
+func (s *consumerState) sendOffsetCommit(ctx context.Context, commit *offsetCommit) error {
+	var fixedTopicID [16]byte
+	if s.fixed != nil {
+		expected := s.fixed.positions[commit.result.ConsumerPartition]
+		actual, err := readTopicIdentity(ctx, s.client, commit.result.Topic)
+		if err != nil {
+			return err
+		}
+		if !expected.matchesIdentity(actual) {
+			return ErrReadIdentity
+		}
+		fixedTopicID = expected.TopicID
+	}
 	ctx = kgo.PreCommitFnContext(ctx, func(request *kmsg.OffsetCommitRequest) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -300,6 +339,9 @@ func (s *consumerState) executeCommit(commit *offsetCommit) {
 			request.Group != s.config.Group || request.MemberID != commit.member.member ||
 			request.Generation != commit.member.generation || !matchesCommitRequest(request, commit) {
 			return ErrConsumerAssignment
+		}
+		if actualID := request.Topics[0].TopicID; fixedTopicID != [16]byte{} && actualID != [16]byte{} && actualID != fixedTopicID {
+			return ErrReadIdentity
 		}
 		return nil
 	})
@@ -313,20 +355,7 @@ func (s *consumerState) executeCommit(commit *offsetCommit) {
 		result = commitOutcome(request, response, commit, err)
 	})
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if result == nil && s.assignment == commit.result.Assignment && s.member == commit.member {
-		if progress := s.progress[commit.result.ConsumerPartition]; progress != nil {
-			progress.confirmed = commit.result.NextOffset
-		}
-	}
-	if result == ErrCommitUnknown {
-		// 旧请求可能迟到，禁止同一代次续写更高位点后被原请求反向覆盖。
-		s.stopLocked(ErrCommitUnknown)
-	}
-	commit.err = result
-	s.committing = nil
-	close(commit.done)
+	return result
 }
 
 // matchesCommitRequest 业务作用：核对 SDK 真正提交的分区和位置与框架冻结的安全前缀相同。
@@ -353,7 +382,7 @@ func matchesCommitRequest(request *kmsg.OffsetCommitRequest, commit *offsetCommi
 // - err：本次原生提交结束原因。
 // 返回：实际确认返回 nil；失权、关闭或无法核对的结果返回各自分类。
 func commitOutcome(request *kmsg.OffsetCommitRequest, response *kmsg.OffsetCommitResponse, commit *offsetCommit, err error) error {
-	if errors.Is(err, ErrConsumerAssignment) || errors.Is(err, ErrClosed) {
+	if errors.Is(err, ErrConsumerAssignment) || errors.Is(err, ErrClosed) || errors.Is(err, ErrReadIdentity) {
 		return err
 	}
 	if err != nil || response == nil || len(response.Topics) != 1 || !matchesCommitRequest(request, commit) {

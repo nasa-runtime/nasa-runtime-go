@@ -98,6 +98,7 @@ type consumerState struct {
 	requestTimeout time.Duration
 	routes         map[consumerRouteKey]ConsumerRoute
 	keyPrefetch    int
+	fixed          *fixedConsumerPlan
 	deadLetter     *deadLetterPlan
 	retry          ConsumerRetryConfig
 
@@ -129,6 +130,15 @@ type consumerState struct {
 // - config：所属来源允许的 topic、group.id、首次位点和原文容量。
 // 返回：源内唯一组句柄；重复、关闭、配置错配或资源超额时拒绝，分配由实际 broker 协调。
 func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
+	return s.startConsumer(config, nil)
+}
+
+// startConsumer 业务作用：让订阅组和固定组共用实际来源准入、回调和停机责任。
+// 参数说明：
+// - config：所属来源允许的主题、组和业务配置。
+// - fixed：若启用固定消费，为已核对的完整分区及起点。
+// 返回：唯一组句柄，固定计划不完整、组冲突或底层构造失败时拒绝。
+func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) (*ConsumerGroup, error) {
 	if s == nil || s.state == nil {
 		return nil, ErrClosed
 	}
@@ -189,6 +199,7 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 		requestTimeout: lane.config.RequestTimeout,
 		routes:         routes,
 		keyPrefetch:    keyPrefetch,
+		fixed:          fixed,
 		deadLetter:     deadLetter,
 		retry:          retry,
 	}
@@ -201,13 +212,12 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 	}
 	networkTimeout := min(10*time.Second, lane.config.RequestTimeout)
 	fetchBytes := int32(max(64<<10, min(4<<20, config.MaxBytes)))
-	client, err := kgo.NewClient(
-		kgo.ClientID("nasa-"+source.name+"-consumer"),
+	options := []kgo.Opt{
+		kgo.ClientID("nasa-" + source.name + "-consumer"),
 		kgo.SeedBrokers(lane.config.Brokers...),
 		kgo.ConsumerGroup(config.Group),
 		kgo.ConsumeTopics(config.Topics...),
 		kgo.DisableAutoCommit(),
-		kgo.Balancers(kgo.RangeBalancer()),
 		kgo.BlockRebalanceOnPoll(),
 		kgo.OnPartitionsAssigned(state.onAssigned),
 		kgo.OnPartitionsRevoked(state.onRevoked),
@@ -218,13 +228,23 @@ func (s *Source) StartConsumer(config ConsumerConfig) (*ConsumerGroup, error) {
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 		kgo.FetchMaxBytes(fetchBytes),
 		kgo.FetchMaxPartitionBytes(fetchBytes),
-		kgo.FetchMaxWait(200*time.Millisecond),
+		kgo.FetchMaxWait(200 * time.Millisecond),
 		kgo.MaxConcurrentFetches(1),
-		kgo.BrokerMaxReadBytes(72<<20),
+		kgo.BrokerMaxReadBytes(72 << 20),
 		kgo.MaxDecompressBatchBytes(maxCommittedPageBytes),
 		kgo.DialTimeout(networkTimeout),
 		kgo.RequestTimeoutOverhead(networkTimeout),
-	)
+	}
+	balancer := kgo.RangeBalancer()
+	if fixed != nil {
+		balancer = fixedGroupBalancer{
+			GroupBalancer: balancer,
+			plan:          fixed,
+		}
+		options = append(options, kgo.AdjustFetchOffsetsFn(state.adjustFixedOffsets))
+	}
+	options = append(options, kgo.Balancers(balancer))
+	client, err := kgo.NewClient(options...)
 	if err != nil {
 		cancel()
 		return nil, ErrConfig
@@ -294,6 +314,10 @@ func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assign
 		return
 	}
 	partitions := make(map[ConsumerPartition]struct{})
+	limit := 4096
+	if s.fixed != nil {
+		limit = len(s.fixed.positions)
+	}
 	for topic, partitionIDs := range assignments {
 		if _, allowed := slices.BinarySearch(s.config.Topics, topic); !allowed {
 			// 分配信息越过冻结的主题范围时停止新交付，避免其他来源的记录进入本组。
@@ -306,12 +330,20 @@ func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assign
 				s.stop(ErrConsume)
 				return
 			}
-			if len(partitions) == 4096 {
+			if len(partitions) == limit {
 				s.stop(ErrCapacity)
 				return
 			}
 			partitions[coordinate] = struct{}{}
 		}
+	}
+	if s.fixed != nil {
+		if !s.fixed.matches(partitions) {
+			// 固定组有竞争成员或实际分配缺少分区时，不能发布一个局部 owner。
+			s.stop(ErrConsumerOwned)
+		}
+		// 固定组直到起点再次通过物理身份与保留检查才发布分配。
+		return
 	}
 	s.replaceAssignment(partitions, groupGeneration{
 		member:     member,
@@ -323,6 +355,11 @@ func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assign
 // 参数说明：无。
 // 返回：无返回值。原代次原文留给仍有权的消费者读取。
 func (s *consumerState) onRevoked(_ context.Context, _ *kgo.Client, _ map[string][]int32) {
+	if s.fixed != nil {
+		// 固定组失去原成员后退场。重开从稳定组提交或明确重新声明的起点恢复。
+		s.stop(ErrConsumerAssignment)
+		return
+	}
 	s.replaceAssignment(nil, groupGeneration{})
 }
 
@@ -419,7 +456,7 @@ func (s *consumerState) poll() error {
 			record, owner = candidate, s.assignment
 		}
 		s.mu.Unlock()
-		if s.deadLetter != nil && record != nil {
+		if record != nil && (s.deadLetter != nil || s.fixed != nil) {
 			batch.EachTopic(func(topic kgo.FetchTopic) {
 				if topic.Topic == record.Topic {
 					topicID = topic.TopicID
@@ -436,6 +473,13 @@ func (s *consumerState) poll() error {
 	}
 	if record == nil {
 		return nil
+	}
+	if s.fixed != nil {
+		coordinate := ConsumerPartition{Topic: record.Topic, Partition: record.Partition}
+		if expected, ok := s.fixed.positions[coordinate]; !ok || expected.TopicID != topicID {
+			// Kafka 正文可能来自同名重建主题，拒绝把它交给原固定计划。
+			return ErrReadIdentity
+		}
 	}
 	return s.enqueue(record, owner, topicID)
 }

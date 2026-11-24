@@ -58,6 +58,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 同时启用 `Retry.DeadLetterOnExhaustion` 和组的死信配置时，重试耗尽由原派发接管死信。本地源确认和实际目标回执都成功时，`DispatchNext` 的错误同时匹配 `ErrConsumerRetryExhausted` 和 `ErrConsumerDeadLettered`，该源位点随后可提交。目标拒绝或停止等待期间，后续记录继续留在原分区。死信失败后可使用返回的原记录凭据执行显式死信，实际确认后恢复该分区。等待必需死信的记录拒绝手动确认。其它分区受相同组的独立额度约束，可继续处理。
 
+业务回调可返回 `ErrConsumerRequestDeadLetter`，让当前记录直接进入持久死信流程。成功取得回执时，派发结果同时匹配该错误与 `ErrConsumerDeadLettered`。请求立即结束普通重试，死信原因字段为 `handler-requested`。组未启用死信时返回 `ErrDeadLetterDisabled`，该记录所在分区仍受保护。
+
 `ConsumerConfig.DeadLetter` 为组固定死信生产 lane 和目标后缀，默认后缀是 `.DLT`。将源主题和对应目标加入同一来源的允许范围。组按 `MaxEvidenceBytes` 保留待处理的原始 Kafka 记录，业务得到独立副本。
 
 `group.SendDeadLetter(ctx, record, reason)` 使用原记录构造来源头，核验目标保留策略及当前分配后发布。收据分别提供目标 broker 回执和源记录本地确认结果。源仍处于原分配时才确认，之后通过 `Commit` 推进实际 Kafka 位点。

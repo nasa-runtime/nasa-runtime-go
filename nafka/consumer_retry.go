@@ -12,18 +12,21 @@ import (
 var (
 	ErrConsumerDeferred           = errors.New("Kafka consumer handler deferred processing")
 	ErrConsumerRetryExhausted     = errors.New("Kafka consumer handler attempt limit reached")
-	ErrConsumerDeadLettered       = errors.New("Kafka consumer handler failure was confirmed on the dead-letter topic")
+	ErrConsumerDeadLettered       = errors.New("Kafka consumer record was confirmed on the dead-letter topic")
 	ErrConsumerDeadLetterRequired = errors.New("Kafka consumer record requires a confirmed dead-letter delivery")
+	ErrConsumerRequestDeadLetter  = errors.New("Kafka consumer handler requested a dead-letter delivery")
 )
 
 // consumerHandlerResult 业务作用：只将业务回调的有限状态交给重试裁决。
 // 参数说明：
 // - err：业务回调返回的结果，可以包装控制态延期。
-// 返回：成功、控制态延期或普通失败，不传播业务错误正文。
+// 返回：成功、显式死信、控制态延期或普通失败，不传播业务错误正文。
 func consumerHandlerResult(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, ErrConsumerRequestDeadLetter):
+		return ErrConsumerRequestDeadLetter
 	case errors.Is(err, ErrConsumerDeferred):
 		return ErrConsumerDeferred
 	default:

@@ -193,8 +193,15 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	defer stop()
 	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, route)
 	if err != nil {
-		if s.retry.DeadLetterOnExhaustion && errors.Is(err, ErrConsumerRetryExhausted) {
-			result := s.dispatchDeadLetter(handlerContext, record)
+		var reason DeadLetterReason
+		switch {
+		case errors.Is(err, ErrConsumerRequestDeadLetter):
+			reason = DeadLetterHandlerRequested
+		case s.retry.DeadLetterOnExhaustion && errors.Is(err, ErrConsumerRetryExhausted):
+			reason = DeadLetterHandlerFailed
+		}
+		if reason != "" {
+			result := s.dispatchDeadLetter(handlerContext, record, reason)
 			if assignment.Err() != nil && errors.Is(result, context.Canceled) {
 				result = ErrConsumerAssignment
 			}

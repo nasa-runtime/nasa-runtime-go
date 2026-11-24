@@ -31,9 +31,10 @@ type deadLetterPlan struct {
 type DeadLetterReason string
 
 const (
-	DeadLetterInvalidRecord DeadLetterReason = "invalid-record"
-	DeadLetterUnmatched     DeadLetterReason = "unmatched-event"
-	DeadLetterHandlerFailed DeadLetterReason = "handler-failed"
+	DeadLetterInvalidRecord    DeadLetterReason = "invalid-record"
+	DeadLetterUnmatched        DeadLetterReason = "unmatched-event"
+	DeadLetterHandlerFailed    DeadLetterReason = "handler-failed"
+	DeadLetterHandlerRequested DeadLetterReason = "handler-requested"
 )
 
 // DeadLetterOutcome 保留实际目标回执及其对应的源本地确认。
@@ -111,7 +112,8 @@ func (g *ConsumerGroup) SendDeadLetter(ctx context.Context, record ConsumerRecor
 	if g == nil || g.state == nil {
 		return nil, ErrClosed
 	}
-	if ctx == nil || reason != DeadLetterInvalidRecord && reason != DeadLetterUnmatched && reason != DeadLetterHandlerFailed {
+	if ctx == nil || reason != DeadLetterInvalidRecord && reason != DeadLetterUnmatched &&
+		reason != DeadLetterHandlerFailed && reason != DeadLetterHandlerRequested {
 		return nil, ErrConfig
 	}
 	s := g.state
@@ -166,12 +168,13 @@ func (s *consumerState) admitDeadLetter(ctx context.Context, record ConsumerReco
 	return &DeadLetterReceipt{work: work}, nil
 }
 
-// dispatchDeadLetter 业务作用：保护重试耗尽的分区，由原派发权限申请真实死信。
+// dispatchDeadLetter 业务作用：保护必须发送死信的分区，由原派发权限申请真实死信。
 // 参数说明：
 // - ctx：当前派发等待及其实际分配的取消范围。
-// - record：普通失败重试耗尽后仍持有处理权的原记录。
+// - record：得到终态裁决后仍持有处理权的原记录。
+// - reason：由当前派发路径核对的有限死信原因。
 // 返回：死信和本地源确认均成功时返回 ErrConsumerDeadLettered，其余结果保持原失败位置。
-func (s *consumerState) dispatchDeadLetter(ctx context.Context, record ConsumerRecord) error {
+func (s *consumerState) dispatchDeadLetter(ctx context.Context, record ConsumerRecord, reason DeadLetterReason) error {
 	s.mu.Lock()
 	if s.closing || s.source.admission.Load() {
 		s.mu.Unlock()
@@ -194,7 +197,7 @@ func (s *consumerState) dispatchDeadLetter(ctx context.Context, record ConsumerR
 	// 同分区可以同时耗尽多个 key，每份证据都必须独立等到目标回执。
 	blocked[origin] = struct{}{}
 	for {
-		receipt, err := s.admitDeadLetter(ctx, record, DeadLetterHandlerFailed, true)
+		receipt, err := s.admitDeadLetter(ctx, record, reason, true)
 		if !errors.Is(err, ErrDeadLetterBusy) {
 			s.mu.Unlock()
 			if err != nil {

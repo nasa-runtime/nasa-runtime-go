@@ -107,7 +107,7 @@ func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord, 
 		return ErrConsumerHandling
 	}
 	if _, blocked := s.deadLetterBlocked[receipt.partition][receipt]; blocked {
-		// 耗尽策略已要求持久死信，手动确认不能替代实际目标回执。
+		// 当前记录已被裁决为必需死信，手动确认不能替代实际目标回执。
 		return ErrConsumerDeadLetterRequired
 	}
 	return s.acknowledgeReceipt(receipt)

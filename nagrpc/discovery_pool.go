@@ -19,9 +19,11 @@ var (
 
 // DiscoveryPoolOptions 固定池的拨号策略、总责任容量和单次实际握手预算。
 type DiscoveryPoolOptions struct {
-	Dial           DiscoveryDialOptions
-	MaxConnections int
-	DialTimeout    time.Duration
+	Dial             DiscoveryDialOptions
+	MaxConnections   int
+	DialTimeout      time.Duration
+	IdleTimeout      time.Duration
+	MaxConnectionAge time.Duration
 }
 
 // DiscoveryPool 管理已有发现证据对应的实际连接，独立记录握手和借用责任。
@@ -30,12 +32,14 @@ type DiscoveryPool struct {
 }
 
 type discoveryPoolState struct {
-	mu        sync.Mutex
-	options   DiscoveryPoolOptions
-	entries   map[discoveryInstanceID]*discoveryPoolEntry
-	remaining int
-	closed    bool
-	done      chan struct{}
+	mu          sync.Mutex
+	options     DiscoveryPoolOptions
+	entries     map[discoveryInstanceID]*discoveryPoolEntry
+	remaining   int
+	closed      bool
+	monitorDone bool
+	wake        chan struct{}
+	done        chan struct{}
 }
 
 type discoveryPoolEntry struct {
@@ -46,11 +50,13 @@ type discoveryPoolEntry struct {
 	users   int
 	retired bool
 	err     error
+	born    time.Time
+	idle    time.Time
 }
 
 // NewDiscoveryPool 业务作用：冻结共享连接的信任策略，并限制同时存在的握手、连接和退役责任。
 // 参数说明：
-// - options：拨号策略、池容量和握手期限。容量零值采用 16，期限零值采用 5 秒。
+// - options：拨号策略、池容量与时间边界。零值采用 16 连接、5 秒握手、30 秒空闲及 5 分钟总寿命。
 // 返回：独立连接池，容量超过 1024 或期限超过一小时等无效计划拒绝，不拨号。
 func NewDiscoveryPool(options DiscoveryPoolOptions) (*DiscoveryPool, error) {
 	if options.MaxConnections == 0 {
@@ -59,7 +65,14 @@ func NewDiscoveryPool(options DiscoveryPoolOptions) (*DiscoveryPool, error) {
 	if options.DialTimeout == 0 {
 		options.DialTimeout = 5 * time.Second
 	}
-	if options.MaxConnections < 1 || options.MaxConnections > 1024 || options.DialTimeout <= 0 || options.DialTimeout > time.Hour {
+	if options.IdleTimeout == 0 {
+		options.IdleTimeout = 30 * time.Second
+	}
+	if options.MaxConnectionAge == 0 {
+		options.MaxConnectionAge = 5 * time.Minute
+	}
+	if options.MaxConnections < 1 || options.MaxConnections > 1024 || options.DialTimeout <= 0 || options.DialTimeout > time.Hour ||
+		options.IdleTimeout <= 0 || options.IdleTimeout > time.Hour || options.MaxConnectionAge <= 0 || options.MaxConnectionAge > time.Hour {
 		return nil, ErrDiscoveryPoolOptions
 	}
 	if options.Dial.TLS != nil {
@@ -73,13 +86,14 @@ func NewDiscoveryPool(options DiscoveryPoolOptions) (*DiscoveryPool, error) {
 		options.Dial.Protocol = &protocol
 	}
 	options.Dial.AllowedAuthorities = slices.Clone(options.Dial.AllowedAuthorities)
-	return &DiscoveryPool{
-		state: &discoveryPoolState{
-			options: options,
-			entries: make(map[discoveryInstanceID]*discoveryPoolEntry),
-			done:    make(chan struct{}),
-		},
-	}, nil
+	state := &discoveryPoolState{
+		options: options,
+		entries: make(map[discoveryInstanceID]*discoveryPoolEntry),
+		wake:    make(chan struct{}, 1),
+		done:    make(chan struct{}),
+	}
+	go state.monitorConnections()
+	return &DiscoveryPool{state: state}, nil
 }
 
 // Use 业务作用：按完整实例事实借用实际通道，同实例并发等待唯一握手。
@@ -118,34 +132,10 @@ func (p *DiscoveryPool) Use(ctx context.Context, instance DiscoveryInstance, cal
 // - instance：用于首次拨号的实际发现实例。
 // 返回：已登记实际借用的条目与连接。原握手失败、关闭、摘除或等待取消时拒绝。
 func (s *discoveryPoolState) acquire(ctx context.Context, id discoveryInstanceID, instance DiscoveryInstance) (*discoveryPoolEntry, *grpc.ClientConn, error) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil, nil, ErrDiscoveryPoolClosed
+	entry, err := s.openEntry(ctx, id, instance)
+	if err != nil {
+		return nil, nil, err
 	}
-	entry := s.entries[id]
-	if entry == nil {
-		if s.remaining == s.options.MaxConnections {
-			s.mu.Unlock()
-			return nil, nil, ErrDiscoveryPoolCapacity
-		}
-		plan, err := NewDiscoveryDialPlan(instance, s.options.Dial)
-		if err != nil {
-			s.mu.Unlock()
-			return nil, nil, err
-		}
-		dialCtx, cancel := context.WithTimeout(context.Background(), s.options.DialTimeout)
-		entry = &discoveryPoolEntry{
-			id:     id,
-			ready:  make(chan struct{}),
-			cancel: cancel,
-		}
-		// 先计入原拨号责任再交付等待通道，某个等待者退出不能启动重复握手。
-		s.remaining++
-		s.entries[id] = entry
-		go s.dial(dialCtx, cancel, entry, plan)
-	}
-	s.mu.Unlock()
 	select {
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
@@ -155,19 +145,84 @@ func (s *discoveryPoolState) acquire(ctx context.Context, id discoveryInstanceID
 		return nil, nil, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	// 握手成功只是连接事实，真正借用时仍须复验原池和当前条目的开放资格。
 	if s.closed {
+		s.mu.Unlock()
 		return nil, nil, ErrDiscoveryPoolClosed
 	}
-	if entry.err != nil {
-		return nil, nil, entry.err
+	if failure := entry.err; failure != nil {
+		s.mu.Unlock()
+		return nil, nil, failure
 	}
 	if entry.retired {
+		s.mu.Unlock()
 		return nil, nil, ErrDiscoveryRetired
 	}
+	if !time.Now().Before(s.connectionDeadlineLocked(entry)) {
+		// 监督调度可能迟到，借用在同一锁下复验绝对期限并收回已失效条目。
+		closing := s.retireLocked(entry)
+		s.mu.Unlock()
+		s.closeConnection(closing)
+		return nil, nil, ErrDiscoveryRetired
+	}
+	if entry.users == 0 {
+		s.signalMonitor()
+	}
 	entry.users++
-	return entry, entry.conn, nil
+	conn := entry.conn
+	s.mu.Unlock()
+	return entry, conn, nil
+}
+
+// openEntry 业务作用：取得当前有效条目或登记唯一共享拨号，过期连接不能阻挡有效替换。
+// 参数说明：
+// - ctx：本次申请的取消和期限。
+// - id：完整实例的稳定身份。
+// - instance：用于首次拨号的实例事实。
+// 返回：可等待的实际条目。容量仍被旧借用占用时拒绝新增连接。
+func (s *discoveryPoolState) openEntry(ctx context.Context, id discoveryInstanceID, instance DiscoveryInstance) (*discoveryPoolEntry, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, ErrDiscoveryPoolClosed
+		}
+		if entry := s.entries[id]; entry != nil {
+			if entry.conn == nil || time.Now().Before(s.connectionDeadlineLocked(entry)) {
+				s.mu.Unlock()
+				return entry, nil
+			}
+			// 年龄或空闲到期后先撤销旧条目，再尝试用仍可用的总容量建立替换。
+			closing := s.retireLocked(entry)
+			s.mu.Unlock()
+			s.closeConnection(closing)
+			continue
+		}
+		if s.remaining == s.options.MaxConnections {
+			s.mu.Unlock()
+			return nil, ErrDiscoveryPoolCapacity
+		}
+		plan, err := NewDiscoveryDialPlan(instance, s.options.Dial)
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		dialCtx, cancel := context.WithTimeout(context.Background(), s.options.DialTimeout)
+		entry := &discoveryPoolEntry{
+			id:     id,
+			ready:  make(chan struct{}),
+			cancel: cancel,
+		}
+		// 先计入原拨号责任再交付等待通道，某个等待者退出不能启动重复握手。
+		s.remaining++
+		s.entries[id] = entry
+		s.mu.Unlock()
+		go s.dial(dialCtx, cancel, entry, plan)
+		return entry, nil
+	}
 }
 
 // dial 业务作用：承担唯一连接尝试，在握手真实就绪且原条目仍受理时提交连接。
@@ -190,6 +245,10 @@ func (s *discoveryPoolState) dial(ctx context.Context, cancel context.CancelFunc
 		// 拨号失败保留给原有等待者，后续请求可以重新准备。
 		entry.retired = true
 		delete(s.entries, entry.id)
+	} else {
+		entry.born = time.Now()
+		entry.idle = entry.born
+		s.signalMonitor()
 	}
 	close(entry.ready)
 	if conn == nil {
@@ -209,6 +268,11 @@ func (s *discoveryPoolState) dial(ctx context.Context, cancel context.CancelFunc
 func (s *discoveryPoolState) release(entry *discoveryPoolEntry) {
 	s.mu.Lock()
 	entry.users--
+	if entry.users == 0 && !entry.retired {
+		// 只有末次实际借用归还后才重新起算空闲，业务流持续期间仍保留原通道。
+		entry.idle = time.Now()
+		s.signalMonitor()
+	}
 	closing := entry.takeClosingLocked()
 	s.mu.Unlock()
 	s.closeConnection(closing)

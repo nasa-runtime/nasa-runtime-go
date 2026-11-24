@@ -18,6 +18,8 @@
 
 `NewDiscoveryPool(options)` 收集同一拨号信任策略下的连接。默认最多 16 份连接责任，实际握手上限 5 秒。 `Use(ctx, instance, call)` 将同一实例事实的并发拨号合并，成功后借用实际通道。实例身份包含原主机、端口及最多 128 项共 64 KiB 的元数据。回调返回前应结束创建的全部 RPC 和流。 `Retire(instance)` 摘除现有连接，在途借用继续使用原通道。 `Close(ctx)` 关闭新借用和未完成握手，等待原责任真实退出。
 
+池从实际握手就绪起算 `MaxConnectionAge`，从最后借用结束起算 `IdleTimeout`。默认分别为 5 分钟和 30 秒。到期后自动撤销新借用资格，并在实际借用归还后关闭原连接。
+
 ## 绑定与激活
 
 向 `NewServerPlan(cfg, services...)` 提供监听配置与生成代码导出的 `grpc.ServiceDesc`。每个 `Service` 携带该描述和实现其接口的实例。构造时核对服务名、方法路径、实现类型及重复注册，并冻结方法目录。显式设置 `HealthOnly` 可建立仅提供标准健康服务的监听器。

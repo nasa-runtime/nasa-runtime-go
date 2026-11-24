@@ -71,7 +71,7 @@ func (p *DiscoveryPool) Retire(instance DiscoveryInstance) error {
 	return nil
 }
 
-// Close 业务作用：撤销本池的新借用并等待原握手和全部已借用连接真实关闭。
+// Close 业务作用：撤销本池的新借用并等待期限监督、握手和全部已借用连接真实结束。
 // 参数说明：
 // - ctx：本次关闭观察的期限，可在超时后继续观察。
 // 返回：全部责任结束后返回 nil。取消仅结束此次等待。借用回调不得等待自身所属池关闭。
@@ -106,14 +106,12 @@ func (s *discoveryPoolState) beginClose() {
 	}
 	// 先关池再逐个摘除，收尾期间不能并发补建已被撤销的连接。
 	s.closed = true
+	s.signalMonitor()
 	var connections []*grpc.ClientConn
 	for _, entry := range s.entries {
 		if conn := s.retireLocked(entry); conn != nil {
 			connections = append(connections, conn)
 		}
-	}
-	if s.remaining == 0 {
-		close(s.done)
 	}
 	s.mu.Unlock()
 	if len(connections) != 0 {
@@ -132,6 +130,7 @@ func (s *discoveryPoolState) beginClose() {
 func (s *discoveryPoolState) retireLocked(entry *discoveryPoolEntry) *grpc.ClientConn {
 	entry.retired = true
 	delete(s.entries, entry.id)
+	s.signalMonitor()
 	if entry.cancel != nil {
 		entry.cancel()
 	}
@@ -169,7 +168,19 @@ func (s *discoveryPoolState) closeConnection(conn *grpc.ClientConn) {
 // 返回：原池锁内减少一份责任，只有已关闭且责任全部归还时通知等待者。
 func (s *discoveryPoolState) finishLocked() {
 	s.remaining--
-	if s.closed && s.remaining == 0 {
+	if s.monitorDone && s.remaining == 0 {
+		close(s.done)
+	}
+}
+
+// finishMonitor 业务作用：登记期限监督真实退出，避免将连接清零当成池控制责任也已退役。
+// 参数说明: 无。
+// 返回：原池已开始关闭且连接责任同时为零时，通知所有关闭观察者。
+func (s *discoveryPoolState) finishMonitor() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.monitorDone = true
+	if s.remaining == 0 {
 		close(s.done)
 	}
 }

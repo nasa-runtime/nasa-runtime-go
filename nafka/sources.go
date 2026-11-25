@@ -26,7 +26,8 @@ type sourcesState struct {
 
 // SourceHandle 提供绑定到唯一来源的业务发布能力，关闭由目录持有。
 type SourceHandle struct {
-	source *Source
+	source        *Source
+	readOnlyAdmin bool
 }
 
 // SourcesSnapshot 列出按名称排序的各独立 Kafka 来源及共同关闭进度。
@@ -161,12 +162,22 @@ func (r *Sources) Close(ctx context.Context) error {
 	if ctx == nil {
 		return ErrConfig
 	}
+	r.StopAdmission()
+	return waitDone(ctx, r.state.done)
+}
+
+// StopAdmission 业务作用：不可逆地撤销目录及已借出 Kafka 句柄的新准入，启动实际排干。
+// 参数说明: 无。
+// 返回：不等待原生资源退出，重复调用共享同一关闭过程。
+func (r *Sources) StopAdmission() {
+	if r == nil || r.state == nil {
+		return
+	}
 	state := r.state
 	if state.closing.CompareAndSwap(false, true) {
 		// 用同一原子门禁同时撤销所有既有句柄的准入，随后才分派各来源的实际关闭。
 		go state.closeSources()
 	}
-	return waitDone(ctx, state.done)
 }
 
 // closeSources 业务作用：并行启动已装配来源的真实关闭，并汇聚每个来源的完成信号。

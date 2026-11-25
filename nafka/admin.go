@@ -60,7 +60,27 @@ func (h *SourceHandle) Admin() (*KafkaAdmin, error) {
 	if h == nil {
 		return nil, ErrClosed
 	}
-	return h.source.Admin()
+	admin, err := h.source.Admin()
+	if err != nil {
+		return nil, err
+	}
+	if h.readOnlyAdmin {
+		admin = admin.ReadOnly()
+	}
+	return admin, nil
+}
+
+// ReadOnlyAdmin 业务作用：将来源句柄允许创建的 Admin 永久收窄为只读，不改变其它业务能力。
+// 参数说明: 无。
+// 返回：共享原物理来源的独立句柄，不能经该句柄重新取得管理写权限。
+func (h *SourceHandle) ReadOnlyAdmin() *SourceHandle {
+	if h == nil {
+		return nil
+	}
+	return &SourceHandle{
+		source:        h.source,
+		readOnlyAdmin: true,
+	}
 }
 
 // ClusterID 业务作用：读取 broker 声明的物理集群身份，避免用节点地址推断集群。

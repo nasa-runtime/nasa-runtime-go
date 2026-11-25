@@ -4,11 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"slices"
 	"sync"
-	"time"
-
-	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 // ErrTransferTimeout 表示未能在本次目标观测或接管的共同预算内建立证据。
@@ -28,13 +24,9 @@ type TransferHandle struct {
 }
 
 type transferProcessor struct {
-	plan        TransferPlan
-	destination *Source
-	lane        *producerState
-	identity    ReplayIdentityProvider
-	topics      []string
-	routes      map[ConsumerPartition]ConsumerPartition
-	schemas     *transferSchemaResolver
+	plan     TransferPlan
+	delivery *transferDelivery
+	routes   map[ConsumerPartition]ConsumerPartition
 
 	mu        sync.Mutex
 	delivered uint64
@@ -91,57 +83,24 @@ func (s *Source) startTransfer(ctx context.Context, plan TransferPlan, destinati
 	if err := plan.Validate(); err != nil {
 		return nil, err
 	}
-	target := destination.state
-	if plan.Replay.SourceID != s.state.name || plan.Target.SourceID != target.name {
+	if plan.Replay.SourceID != s.state.name {
 		return nil, ErrTransferContract
 	}
-	schemas, err := newTransferSchemaResolver(plan.PayloadPolicy, registries)
+	delivery, err := newTransferDelivery(plan.Target, plan.PayloadPolicy, destination, destinationIdentity, registries)
 	if err != nil {
 		return nil, err
-	}
-	lane := target.lanes[plan.Target.Lane]
-	if lane == nil {
-		return nil, ErrLane
-	}
-	topics := slices.Sorted(maps.Keys(plan.Target.TopicGenerations))
-	for _, topic := range topics {
-		if _, allowed := lane.state.topics[topic]; !allowed {
-			return nil, ErrTransferContract
-		}
 	}
 	plan.Replay.TopicGenerations = maps.Clone(plan.Replay.TopicGenerations)
-	plan.Target.TopicGenerations = maps.Clone(plan.Target.TopicGenerations)
-	plan.Target.Partitions = slices.Clone(plan.Target.Partitions)
-	routes := make(map[ConsumerPartition]ConsumerPartition, len(plan.Routes))
-	for _, route := range plan.Routes {
-		routes[route.Source] = route.Destination
-	}
+	plan.Target = delivery.target
 	processor := &transferProcessor{
-		plan:        plan,
-		destination: destination,
-		lane:        lane.state,
-		identity:    destinationIdentity,
-		topics:      topics,
-		routes:      routes,
-		schemas:     schemas,
+		plan:     plan,
+		delivery: delivery,
+		routes:   makeTransferRoutes(plan.Routes),
 	}
-	// 先锁定目标的登记额度，直到来源和目标均可观测到同一任务，关停不能漏掉未绑定的责任。
-	target.transferMu.Lock()
-	defer target.transferMu.Unlock()
-	if target.admission.Load() {
-		return nil, ErrClosed
-	}
-	if len(target.incoming) >= 16 {
-		return nil, ErrCapacity
-	}
-	replay, err := s.startReplay(ctx, plan.Replay, store, sourceIdentity, processor, target)
+	replay, err := s.startDestinationReplay(ctx, plan.Replay, store, sourceIdentity, processor, destination.state)
 	if err != nil {
 		return nil, err
 	}
-	if target.incoming == nil {
-		target.incoming = make(map[*replayTask]struct{})
-	}
-	target.incoming[replay.task] = struct{}{}
 	return &TransferHandle{
 		replay:    replay,
 		processor: processor,
@@ -221,71 +180,7 @@ func (p *transferProcessor) send(ctx context.Context, record ReplayRecord) error
 	if err != nil {
 		return err
 	}
-	size := len(record.Key) + len(record.Value)
-	for _, header := range headers {
-		size += len(header.Name) + len(header.Value)
-	}
-	if size > p.lane.config.MaxRecordBytes {
-		return ErrCapacity
-	}
-	timeout := min(10*time.Second, p.lane.config.RequestTimeout)
-	wait, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	// 同一预算覆盖 schema 证据、目标物理复验和接管。未经双端证明的正文不能到达生产 lane。
-	value, err := p.schemas.rewrite(wait, record.Value, p.lane.config.MaxRecordBytes)
-	if err != nil {
-		return err
-	}
-	record.Value = value
-	// 每次物理发送重新核对完整目标，之前取得的路径或已成功回执不能继续授权新记录。
-	if err := p.verifyTarget(wait, timeout); err != nil {
-		return err
-	}
-	receipt, err := p.lane.enqueuePrepared(wait, size, func() *kgo.Record {
-		return freezeRawKafkaRecord(destination.Topic, destination.Partition, &record.CommittedRecord, headers)
-	})
-	if err != nil {
-		return err
-	}
-	// 接管后任务取消也必须等真实回执，让目标关停与来源 lease 共同覆盖在途交付。
-	ack, err := receipt.Wait(context.Background())
-	if err != nil {
-		return err
-	}
-	if ack.Topic != destination.Topic || ack.Partition != destination.Partition {
-		return ErrDeliveryUnknown
-	}
-	return nil
-}
-
-// verifyTarget 业务作用：向真实目标取得完整身份和分区证据，确认冻结路由此刻仍可使用。
-// 参数说明：
-// - ctx：观测、目录及发送接管的共同期限。
-// - timeout：原生目标观测允许使用的最长时间。
-// 返回：全部目标资源仍满足原合同才成功。停止、预算耗尽或证据不足均拒绝发送。
-func (p *transferProcessor) verifyTarget(ctx context.Context, timeout time.Duration) error {
-	current, err := p.destination.ObserveReplay(ctx, p.topics, nil, timeout)
-	var generations map[string]string
-	if err == nil {
-		if p.identity == nil {
-			generations, err = current.TopicGenerations()
-		} else {
-			generations, err = p.identity(ctx, current.ClusterID, slices.Clone(p.topics))
-		}
-	}
-	if wait := ctx.Err(); wait != nil {
-		if errors.Is(wait, context.DeadlineExceeded) {
-			return ErrTransferTimeout
-		}
-		return wait
-	}
-	if err != nil {
-		if errors.Is(err, ErrClosed) {
-			return ErrClosed
-		}
-		return ErrTransferObservation
-	}
-	return p.plan.Target.ValidateCurrent(current, generations)
+	return p.delivery.send(ctx, record, destination, headers, true)
 }
 
 // Status 业务作用：查看当前源 checkpoint 和实际目标交付的独立事实。

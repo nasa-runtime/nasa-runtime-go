@@ -80,6 +80,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `ReadDltReplayTrace` 读取首次物理死信、原失败来源、稳定事件和回投次数。原有 Transfer 路径会保留为历史证据。`ReadDltQuarantineTrace` 读取实际被隔离的死信坐标与确定原因。隔离保留原文头部，已有隔离标记的记录需要显式处置。
 
+`StartDltReplay` 使用原批准筛选、路由和独立隔离分区执行有限回投。只有来源证据完整的记录才能按组或原坐标筛选。证据缺失、证据无效或达到回投上限可以按计划隔离。正常回投允许双 Registry 映射，隔离保留原文。目标确认后才推进来源 checkpoint，并独立报告回投、筛选和隔离数量。
+
 `StartTransfer` 使用冻结计划指定的目标 lane 转发原文，可连接同一集群或另一集群。每次投递前重新核对目标身份和完整分区，目标 broker 确认后才推进来源 checkpoint。源和目标任一端关闭时都会停止新投递，并等待已接管的 Kafka 交付及源进度确认；回执未知时，恢复仍从最后确认的来源位置开始。
 
 跨 Registry 转发通过 `StartTransferWithRegistries` 绑定已批准的双端名称和读取能力。两端的 schema ID、协议类别和原文 SHA-256 全部匹配后，只替换 Confluent 头中的四字节 ID。墓碑原样转发。缺少实际证据时停止当前任务并保留源进度。

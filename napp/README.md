@@ -14,7 +14,7 @@
 
 `KafkaSourcesOptions.Groups` 将普通消费组及各自的分配要求交给同一个 Kafka 组件。应用启动时要在同一轮检查中看到全部组满足实际要求。依赖组件通过 `KafkaConsumersResource` 获取 `Handle[KafkaConsumers]`，在业务准入开放后借用原组。消费组与来源由原组件统一停机。
 
-每个启用的 Kafka 来源持续更新 `kafka.<来源名>` 就绪项。`Application.IsReady`、`Application.Snapshot().Ready` 和 `Application.Admit` 都核对此证据。受管消费组重新分配时，原要求全部恢复后才重新接流。消费组意外退出会触发原应用停机。只生产的来源按期查验集群元数据，也可在 `container.readiness.producer_probe_topic` 指定一个已声明主题。`container.monitor_interval_ms` 默认 500，范围 100 至 10000 毫秒，超过三个周期没有新证据时应用撤销就绪。停机取消在途探测并等待任务退出。
+每个启用的 Kafka 来源持续更新 `kafka.<来源名>` 就绪项。`Application.IsReady`、`Application.Snapshot().Ready` 和 `Application.Admit` 都核对此证据。受管消费组重新分配时，原要求全部恢复后才重新接流。消费组意外退出会触发原应用停机。只生产的来源通过独立只读连接按期查验集群元数据，也可在 `container.readiness.producer_probe_topic` 指定一个已声明主题。`container.monitor_interval_ms` 默认 500，范围 100 至 10000 毫秒，超过三个周期没有新证据时应用撤销就绪。停机取消在途探测并等待任务退出。
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 

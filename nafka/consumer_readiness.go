@@ -199,6 +199,8 @@ func (s *consumerState) readinessReason(health ConsumerSnapshot, requirement Con
 		return ConsumerReadyStopped
 	case health.Closing:
 		return ConsumerReadyStopping
+	case s.recovering:
+		return ConsumerReadyRecovering
 	case !health.Joined || s.member.member == "":
 		return ConsumerReadyJoining
 	}

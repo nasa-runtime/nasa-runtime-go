@@ -23,7 +23,7 @@ type kafkaHealthMonitor struct {
 }
 
 type kafkaHealthSource struct {
-	admin       *nafka.KafkaAdmin
+	handle      *nafka.SourceHandle
 	interval    time.Duration
 	probeTopic  string
 	contributor ReadinessContributor
@@ -68,7 +68,7 @@ func parseKafkaMonitor(value any) (time.Duration, string, error) {
 	return interval, topic, nil
 }
 
-// prepareKafkaHealth 业务作用：取得原来源只读管理视图，并一次登记应用自己的全部 Kafka 健康证据。
+// prepareKafkaHealth 业务作用：绑定原来源的只读探测，并一次登记应用自己的全部 Kafka 健康证据。
 // 参数说明：
 // - app：独占这些来源的原应用。
 // - scope：本次组件准备作用域，用于归属健康证据。
@@ -83,12 +83,8 @@ func prepareKafkaHealth(app *Application, scope *Scope, directory *nafka.Sources
 		if err != nil {
 			return nil, err
 		}
-		admin, err := handle.ReadOnlyAdmin().Admin()
-		if err != nil {
-			return nil, err
-		}
 		source := &kafkaHealthSource{
-			admin:      admin,
+			handle:     handle,
 			interval:   declaration.MonitorInterval,
 			probeTopic: declaration.ProducerProbeTopic,
 		}
@@ -284,7 +280,7 @@ func (s *kafkaHealthSource) observe(ctx context.Context) (DependencyState, Readi
 	if len(s.groups) == 0 {
 		probe, cancel := context.WithTimeout(ctx, s.interval)
 		defer cancel()
-		if err := s.probe(probe); err != nil {
+		if err := s.handle.ProbeMetadata(probe, s.probeTopic); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				return DependencyNotReady, ReadinessProbeTimeout, nil
 			}
@@ -310,25 +306,6 @@ func (s *kafkaHealthSource) observe(ctx context.Context) (DependencyState, Readi
 		return DependencyNotReady, ReadinessUnavailable, nil
 	}
 	return DependencyReady, ReadinessHealthy, nil
-}
-
-// probe 业务作用：以真实只读元数据验证指定主题或物理集群可达，永远不借探测创建目标。
-// 参数说明：
-// - ctx：本次探测可用的独立期限。
-// 返回：集群身份可读或主题存在实际分区时通过，缺少证据时返回错误。
-func (s *kafkaHealthSource) probe(ctx context.Context) error {
-	if s.probeTopic == "" {
-		_, err := s.admin.ClusterID(ctx)
-		return err
-	}
-	partitions, err := s.admin.PartitionsFor(ctx, s.probeTopic)
-	if err != nil {
-		return err
-	}
-	if len(partitions) == 0 {
-		return nafka.ErrObservation
-	}
-	return nil
 }
 
 // drain 业务作用：等已启动探测以及终态证据发布实际退出，期间保留原来源的关闭责任。

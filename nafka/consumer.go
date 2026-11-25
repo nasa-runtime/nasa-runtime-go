@@ -37,6 +37,7 @@ type ConsumerConfig struct {
 	Routes        []ConsumerRoute
 	DeadLetter    *DeadLetterConfig
 	Retry         *ConsumerRetryConfig
+	Recovery      *ConsumerRecoveryConfig
 	Unmatched     ConsumerRecordPolicy
 	InvalidRecord ConsumerRecordPolicy
 	Tombstones    ConsumerTombstonePolicy
@@ -100,6 +101,7 @@ type consumerState struct {
 	fixed          *fixedConsumerPlan
 	deadLetter     *deadLetterPlan
 	retry          ConsumerRetryConfig
+	recovery       ConsumerRecoveryConfig
 
 	mu                sync.Mutex
 	partitions        map[ConsumerPartition]struct{}
@@ -108,6 +110,10 @@ type consumerState struct {
 	bytes             int
 	closing           bool
 	closed            bool
+	recovering        bool
+	retiring          bool
+	latestCandidate   *consumerLatestAssignment
+	latestFloors      map[ConsumerPartition]consumerLatestFloor
 	failure           error
 	changed           chan struct{}
 	assignmentContext context.Context
@@ -179,6 +185,14 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 		return nil, err
 	}
 	config.Retry = nil
+	if fixed != nil && config.Recovery != nil {
+		return nil, ErrConfig
+	}
+	recovery, err := freezeConsumerRecovery(config.Recovery)
+	if err != nil {
+		return nil, err
+	}
+	config.Recovery = nil
 	deadLetter, err := freezeDeadLetter(source.lanes, config, lane.topics)
 	if err != nil {
 		return nil, err
@@ -215,7 +229,29 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 		fixed:          fixed,
 		deadLetter:     deadLetter,
 		retry:          retry,
+		recovery:       recovery,
 	}
+	client, err := state.newConsumerClient()
+	if err != nil {
+		cancel()
+		return nil, ErrConfig
+	}
+	state.client = client
+	if source.consumers == nil {
+		source.consumers = make(map[string]*consumerState)
+	}
+	// 先锁定来源中的组身份，再启动原生 poll。业务不能取得尚未登记的 group owner。
+	source.consumers[config.Group] = state
+	go state.run()
+	return &ConsumerGroup{state: state}, nil
+}
+
+// newConsumerClient 业务作用：使用同一来源身份建立单代 Kafka 会话，恢复期间复用原订阅、分配和读取策略。
+// 参数说明: 无。
+// 返回：新建的物理客户端，原组的启动和准入责任仍由外层 owner 管理。
+func (s *consumerState) newConsumerClient() (*kgo.Client, error) {
+	config := s.config
+	lane := s.source.lanes[DefaultLane].state
 	start := kgo.NewOffset().AtEnd()
 	switch config.Start {
 	case ConsumerEarliest:
@@ -226,14 +262,14 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 	networkTimeout := min(10*time.Second, lane.config.RequestTimeout)
 	fetchBytes := int32(max(64<<10, min(4<<20, config.MaxBytes)))
 	options := []kgo.Opt{
-		kgo.ClientID("nasa-" + source.name + "-consumer"),
+		kgo.ClientID("nasa-" + s.source.name + "-consumer"),
 		kgo.ConsumerGroup(config.Group),
 		kgo.ConsumeTopics(config.Topics...),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
-		kgo.OnPartitionsAssigned(state.onAssigned),
-		kgo.OnPartitionsRevoked(state.onRevoked),
-		kgo.OnPartitionsLost(state.onRevoked),
+		kgo.OnPartitionsAssigned(s.onAssigned),
+		kgo.OnPartitionsRevoked(s.onRevoked),
+		kgo.OnPartitionsLost(s.onRevoked),
 		kgo.ConsumeStartOffset(start),
 		// 一个历史提交位置失效后不得自动跳到其他位置，留给业务决定如何恢复。
 		kgo.ConsumeResetOffset(kgo.NoResetOffset()),
@@ -248,27 +284,17 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 		kgo.RequestTimeoutOverhead(networkTimeout),
 	}
 	balancer := kgo.RangeBalancer()
-	if fixed != nil {
+	if s.fixed != nil {
 		balancer = fixedGroupBalancer{
 			GroupBalancer: balancer,
-			plan:          fixed,
+			plan:          s.fixed,
 		}
-		options = append(options, kgo.AdjustFetchOffsetsFn(state.adjustFixedOffsets))
+		options = append(options, kgo.AdjustFetchOffsetsFn(s.adjustFixedOffsets))
+	} else if config.Start == ConsumerLatest {
+		options = append(options, kgo.AdjustFetchOffsetsFn(s.adjustLatestOffsets))
 	}
 	options = append(options, kgo.Balancers(balancer))
-	client, err := newKafkaClient(lane.config, options...)
-	if err != nil {
-		cancel()
-		return nil, ErrConfig
-	}
-	state.client = client
-	if source.consumers == nil {
-		source.consumers = make(map[string]*consumerState)
-	}
-	// 先锁定来源中的组身份，再启动原生 poll。业务不能取得尚未登记的 group owner。
-	source.consumers[config.Group] = state
-	go state.run()
-	return &ConsumerGroup{state: state}, nil
+	return newKafkaClient(lane.config, options...)
 }
 
 // consumerConfig 业务作用：冻结来源允许的订阅表和真实 group.id，拒绝可能被原生客户端改写的身份。
@@ -328,6 +354,7 @@ func ValidateConsumerGroup(group string) error {
 
 // onAssigned 业务作用：在真实分配后发布新的消费代次，旧代次的原文不能从队列交付。
 // 参数说明：
+// - client：收到分配的原生会话，用于读取同代初始位置。
 // - assignments：Kafka assignor 完整分配的 topic 与分区。
 // 返回：无返回值。清理旧分配并通知当前等待方。
 func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assignments map[string][]int32) {
@@ -368,10 +395,15 @@ func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assign
 		// 固定组直到起点再次通过物理身份与保留检查才发布分配。
 		return
 	}
-	s.replaceAssignment(partitions, groupGeneration{
+	authority := groupGeneration{
 		member:     member,
 		generation: generation,
-	})
+	}
+	if s.config.Start == ConsumerLatest && len(partitions) != 0 {
+		s.stageLatestAssignment(client, partitions, authority)
+		return
+	}
+	s.replaceAssignment(partitions, authority)
 }
 
 // onRevoked 业务作用：失去 Kafka 分配后立即撤销当前队列的交付权。
@@ -394,11 +426,21 @@ func (s *consumerState) onRevoked(_ context.Context, _ *kgo.Client, _ map[string
 func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struct{}, member groupGeneration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || s.source.admission.Load() {
+	if s.closing || s.retiring || s.source.admission.Load() {
 		return
 	}
+	s.replaceAssignmentLocked(partitions, member)
+}
+
+// replaceAssignmentLocked 业务作用：在原组锁内撤销旧分配，再原子安装新会话可用的真实分配。
+// 参数说明：
+// - partitions：本次有效的分配；nil 表示撤销全部分区。
+// - member：本次的原生权威，撤销时为零值。
+// 返回：无返回值。旧分配的任何凭据不能继续授权业务或推进位点。
+func (s *consumerState) replaceAssignmentLocked(partitions map[ConsumerPartition]struct{}, member groupGeneration) {
 	// 先清理旧分配下的缓冲，再发布新代次，避免已经撤销的分区继续进入业务入口。
 	s.revokeDispatch()
+	s.latestCandidate = nil
 	if partitions != nil && len(s.routes) != 0 {
 		s.assignmentContext, s.cancelAssignment = context.WithCancel(s.ctx)
 	}
@@ -407,6 +449,9 @@ func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struc
 	s.queue = nil
 	s.bytes = 0
 	s.member = member
+	if member.member != "" {
+		s.recovering = false
+	}
 	s.releaseRetiredEvidence()
 	s.dispatchBlocked = nil
 	s.progress = nil
@@ -414,22 +459,44 @@ func (s *consumerState) replaceAssignment(partitions map[ConsumerPartition]struc
 	s.notify()
 }
 
-// run 业务作用：由唯一 worker 跟随 Kafka 会话拉取，直到关闭或发生无法保留进度的失败。
+// run 业务作用：由唯一组 owner 串行持有物理会话并跟随实际拉取，关闭或危险失败时回收组身份。
 // 参数说明: 无。
 // 返回：无返回值。先回收真实消费者，再释放相同组名的本地占用。
 func (s *consumerState) run() {
+	failure := s.runConsumerSessions()
+	s.stop(failure)
+	s.drainConsumerSession()
+	s.mu.Lock()
+	s.closed = true
+	s.notify()
+	s.mu.Unlock()
+	s.source.consumerMu.Lock()
+	// 连接与组会话实际退出后才归还组名，避免新的 owner 与旧 worker 重叠。
+	delete(s.source.consumers, s.config.Group)
+	close(s.done)
+	s.source.consumerMu.Unlock()
+}
+
+// pollConsumerSession 业务作用：在当前物理会话内维护消费及原分配的暂停状态。
+// 参数说明: 无。
+// 返回：当次会话实际退出的原因或应用已请求停止。
+func (s *consumerState) pollConsumerSession() error {
 	var paused map[ConsumerPartition]struct{}
-	var failure error
 	for s.ctx.Err() == nil {
 		if len(s.routes) != 0 {
 			paused = s.syncDispatchFetch(paused)
 		}
-		failure = s.poll()
-		if failure != nil {
-			break
+		if err := s.poll(); err != nil {
+			return err
 		}
 	}
-	s.stop(failure)
+	return nil
+}
+
+// drainConsumerSession 业务作用：在物理会话退出前等接管的远端责任，在新分配发布前等旧业务回调真正结束。
+// 参数说明: 无。
+// 返回：无返回值。仅原组 worker 调用，同一会话接管的确认和回调没有遗留时才返回。
+func (s *consumerState) drainConsumerSession() {
 	s.mu.Lock()
 	committing := s.committing
 	deadLetter := s.deadLetterJob
@@ -442,7 +509,9 @@ func (s *consumerState) run() {
 		// 死信的实网投递退出后才释放消费来源，保留原组的确认边界。
 		<-deadLetter.done
 	}
-	s.client.CloseAllowingRebalance()
+	if s.client != nil {
+		s.client.CloseAllowingRebalance()
+	}
 	s.mu.Lock()
 	for s.handling != 0 {
 		// 用户处理函数可能晚于取消退出；离组以后仍保留原 owner，不能让新组重叠处理。
@@ -451,14 +520,8 @@ func (s *consumerState) run() {
 		<-changed
 		s.mu.Lock()
 	}
-	s.closed = true
-	s.notify()
+	s.client = nil
 	s.mu.Unlock()
-	s.source.consumerMu.Lock()
-	// 连接与组会话退出后才归还组名，避免新的 owner 与旧 worker 重叠。
-	delete(s.source.consumers, s.config.Group)
-	close(s.done)
-	s.source.consumerMu.Unlock()
 }
 
 // poll 业务作用：只把一次真实拉取中仍处于当前分配的记录转交给受限原文队列。
@@ -479,7 +542,7 @@ func (s *consumerState) poll() error {
 			record, owner = candidate, s.assignment
 		}
 		s.mu.Unlock()
-		if record != nil && (s.deadLetter != nil || s.fixed != nil) {
+		if record != nil && (s.deadLetter != nil || s.fixed != nil || s.config.Start == ConsumerLatest) {
 			batch.EachTopic(func(topic kgo.FetchTopic) {
 				if topic.Topic == record.Topic {
 					topicID = topic.TopicID
@@ -489,10 +552,21 @@ func (s *consumerState) poll() error {
 	}
 	s.client.AllowRebalance()
 	cancel()
+	transient := false
 	for _, fetchErr := range batch.Errors() {
-		if !errors.Is(fetchErr.Err, context.Canceled) && !errors.Is(fetchErr.Err, context.DeadlineExceeded) {
+		if fetchErr.Err != context.Canceled && fetchErr.Err != context.DeadlineExceeded {
+			if errors.Is(fetchErr.Err, ErrReadIdentity) {
+				return ErrReadIdentity
+			}
+			if s.fixed == nil && transientConsumerSessionError(fetchErr.Err) {
+				transient = true
+				continue
+			}
 			return ErrConsume
 		}
+	}
+	if transient {
+		return errConsumerSessionTransient
 	}
 	if record == nil {
 		return nil
@@ -522,6 +596,12 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 		if s.closing || s.source.admission.Load() || s.assignment != assignment || !owns {
 			s.mu.Unlock()
 			return nil
+		}
+		floor, hasFloor := s.latestFloors[coordinate]
+		if s.fixed == nil && s.config.Start == ConsumerLatest && (!hasFloor || floor.topicID != topicID) {
+			// 原冻结位置只适用于同一物理主题，Fetch 中的同名替换不能进入业务队列。
+			s.mu.Unlock()
+			return ErrReadIdentity
 		}
 		if err != nil || raw.Offset < 0 {
 			s.mu.Unlock()
@@ -725,6 +805,7 @@ func (s *consumerState) stopLocked(failure error) {
 	s.queue = nil
 	s.bytes = 0
 	s.member = groupGeneration{}
+	s.latestCandidate = nil
 	s.releaseRetiredEvidence()
 	s.dispatchBlocked = nil
 	s.progress = nil

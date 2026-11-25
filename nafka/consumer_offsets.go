@@ -66,6 +66,7 @@ type OffsetCommitReceipt struct {
 
 type offsetCommit struct {
 	result OffsetCommit
+	client *kgo.Client
 	member groupGeneration
 	epoch  int32
 	err    error
@@ -205,6 +206,7 @@ func (g *ConsumerGroup) Commit(ctx context.Context, partition ConsumerPartition)
 			NextOffset:        next,
 			Assignment:        s.assignment,
 		},
+		client: s.client,
 		member: s.member,
 		epoch:  epoch,
 		done:   make(chan struct{}),
@@ -321,7 +323,7 @@ func (s *consumerState) sendOffsetCommit(ctx context.Context, commit *offsetComm
 	var fixedTopicID [16]byte
 	if s.fixed != nil {
 		expected := s.fixed.positions[commit.result.ConsumerPartition]
-		actual, err := readTopicIdentity(ctx, s.client, commit.result.Topic)
+		actual, err := readTopicIdentity(ctx, commit.client, commit.result.Topic)
 		if err != nil {
 			return err
 		}
@@ -353,7 +355,7 @@ func (s *consumerState) sendOffsetCommit(ctx context.Context, commit *offsetComm
 		},
 	}
 	result := ErrCommitUnknown
-	s.client.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, request *kmsg.OffsetCommitRequest, response *kmsg.OffsetCommitResponse, err error) {
+	commit.client.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, request *kmsg.OffsetCommitRequest, response *kmsg.OffsetCommitResponse, err error) {
 		result = commitOutcome(request, response, commit, err)
 	})
 

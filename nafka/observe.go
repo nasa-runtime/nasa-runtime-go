@@ -181,6 +181,40 @@ func (l observationLease) checkOutcome(ctx context.Context, result error) error 
 	return result
 }
 
+// ProbeMetadata 业务作用：用来源独立的只读健康连接验证真实 broker 或指定业务主题，不占业务查询及管理额度。
+// 参数说明：
+// - ctx：本次探测的共同取消和截止范围。
+// - topic：冻结声明允许的确切主题；空值仅探测集群元数据。
+// 返回：实际集群可达或明确主题至少有一个分区时成功。探测不创建主题，源关闭时不能交付成功证据。
+func (h *SourceHandle) ProbeMetadata(ctx context.Context, topic string) error {
+	if h == nil || h.source == nil || h.source.state == nil {
+		return ErrClosed
+	}
+	if ctx == nil {
+		return ErrConfig
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	state := h.source.state
+	if _, allowed := state.lanes[DefaultLane].state.topics[topic]; topic != "" && !allowed {
+		return ErrConfig
+	}
+	lease, err := state.health.acquire(state, "health", false)
+	if err != nil {
+		return err
+	}
+	defer lease.release()
+	ctx, cancel := context.WithTimeout(ctx, min(lease.requestTimeout, 5*time.Minute))
+	defer cancel()
+	if topic == "" {
+		_, err = requestAdminMetadata(ctx, lease.client, []kmsg.MetadataRequestTopic{})
+		return lease.checkOutcome(ctx, err)
+	}
+	_, err = describeAdminTopic(ctx, lease.client, topic, false)
+	return lease.checkOutcome(ctx, err)
+}
+
 // close 业务作用：在来源关闭准入后释放连接并等待活动退出，已接管的管理写入保留确认机会。
 // 参数说明: 无。
 // 返回：无返回值。调用结束后来源不会保留客户端或活动管理、观测请求。

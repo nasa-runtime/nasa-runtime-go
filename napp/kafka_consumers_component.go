@@ -155,6 +155,10 @@ func freezeKafkaConsumerBindings(plan *KafkaSourcePlan, bindings []KafkaConsumer
 			frozen := *retry
 			binding.Config.Retry = &frozen
 		}
+		if recovery := binding.Config.Recovery; recovery != nil {
+			frozen := *recovery
+			binding.Config.Recovery = &frozen
+		}
 		if deadLetter := binding.Config.DeadLetter; deadLetter != nil {
 			frozen := *deadLetter
 			binding.Config.DeadLetter = &frozen

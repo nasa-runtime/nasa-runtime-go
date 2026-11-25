@@ -113,16 +113,12 @@ func (p TransferPlan) forwardHeaders(record ReplayRecord, destination ConsumerPa
 		return nil, err
 	}
 	if trace == nil {
-		timestamp := int64(-1)
-		if !record.Timestamp.IsZero() {
-			timestamp = record.Timestamp.UnixMilli()
-		}
 		digest := transferEventDigest(current, record.Partition, record.Offset)
 		trace = &TransferTrace{
 			Origin:    current,
 			Partition: record.Partition,
 			Offset:    record.Offset,
-			Timestamp: timestamp,
+			Timestamp: replayTimestampMillis(record.CommittedRecord),
 			EventID:   hex.EncodeToString(digest[:]),
 			Path:      []TransferResource{current},
 		}
@@ -158,6 +154,17 @@ func (p TransferPlan) forwardHeaders(record ReplayRecord, destination ConsumerPa
 		return nil, ErrTransferHeader
 	}
 	return outgoing, nil
+}
+
+// replayTimestampMillis 业务作用：使用共同证据表示保留 Kafka 的原时间与缺失语义。
+// 参数说明：
+// - record：实际持有的来源原文。
+// 返回：原始 Kafka 毫秒时间，缺失时为 -1。
+func replayTimestampMillis(record CommittedRecord) int64 {
+	if record.Timestamp.IsZero() {
+		return -1
+	}
+	return record.Timestamp.UnixMilli()
 }
 
 // Encode 业务作用：持久化原始物理身份、事件坐标和完整路径的共同证据。

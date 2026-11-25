@@ -197,7 +197,7 @@ func reservedHeader(name string) bool {
 		"traceparent", "x-nasa-delivery-attempt", "x-nasa-dlt-origin-topic", "x-nasa-dlt-origin-partition",
 		"x-nasa-dlt-origin-offset", "x-nasa-dlt-origin-source", "x-nasa-dlt-origin-cluster",
 		"x-nasa-dlt-reason", "x-nasa-dlt-delivery-attempts", "x-nasa-dlt-origin-group",
-		TransferHeader, "x-nasa-dlt-replay", "x-nasa-dlt-replay-failure":
+		TransferHeader, DltReplayHeader, DltQuarantineHeader:
 		return true
 	default:
 		return false

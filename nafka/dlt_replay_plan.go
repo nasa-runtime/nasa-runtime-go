@@ -247,12 +247,8 @@ func DecodeDltReplayPlan(archive []byte) (DltReplayPlan, error) {
 		return DltReplayPlan{}, ErrDltReplayPlanCorrupt
 	}
 	for range count {
-		size := int(reader.number(2))
-		if size < 1 || size > 1024 {
-			return DltReplayPlan{}, ErrDltReplayPlanCorrupt
-		}
-		group := string(reader.take(size))
-		if reader.failed || !validDltReplayGroup(group) {
+		group := readDltText(&reader, 1024, false)
+		if reader.failed {
 			return DltReplayPlan{}, ErrDltReplayPlanCorrupt
 		}
 		plan.OriginGroups = append(plan.OriginGroups, group)

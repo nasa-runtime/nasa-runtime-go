@@ -44,6 +44,8 @@ type kafkaSourcesOwner struct {
 	allowAdminWrite bool
 	bindings        []KafkaConsumerBinding
 	consumers       *managedKafkaConsumers
+	application     atomic.Pointer[Application]
+	health          atomic.Pointer[kafkaHealthMonitor]
 	prepared        atomic.Bool
 	stopping        atomic.Bool
 	directory       atomic.Pointer[nafka.Sources]
@@ -81,7 +83,7 @@ func NewKafkaSourcesComponent(options KafkaSourcesOptions) (Component, error) {
 	return Component{
 		Name:          options.Name,
 		Prepare:       owner.prepare,
-		Start:         owner.startConsumers,
+		Start:         owner.start,
 		StopAdmission: owner.stop,
 		Drain:         owner.drain,
 	}, nil
@@ -96,9 +98,14 @@ func (o *kafkaSourcesOwner) prepare(ctx context.Context, scope *Scope) error {
 	if !validResourceScope(scope) || ctx == nil {
 		return ErrResourceInvalid
 	}
+	app := scope.directory.application
+	if app == nil || app.gate != scope.gate || scope.owner.prepareScope != scope {
+		return ErrResourceInvalid
+	}
 	if !o.prepared.CompareAndSwap(false, true) {
 		return ErrResourceRegistrationClosed
 	}
+	o.application.Store(app)
 	directory, err := o.plan.Open(ctx)
 	if err != nil || directory == nil {
 		return err
@@ -129,6 +136,11 @@ func (o *kafkaSourcesOwner) prepare(ctx context.Context, scope *Scope) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	health, err := prepareKafkaHealth(app, scope, directory, o.plan.fields.Sources)
+	if err != nil {
+		return err
+	}
+	o.health.Store(health)
 	if err := Provide[KafkaSources](scope, KafkaSourcesResource, &managedKafkaSources{
 		directory:     directory,
 		gate:          scope.gate,
@@ -173,7 +185,20 @@ func probeKafkaSource(ctx context.Context, directory *nafka.Sources, declaration
 // 参数说明: 无。
 // 返回：无返回值；停止请求与原准备交接互相复验，已接管投递继续由原目录承担。
 func (o *kafkaSourcesOwner) stop() {
+	app := o.application.Load()
+	if app == nil {
+		return
+	}
+	// 只有原应用撤销业务资格时才停止该来源，失败的跨应用复用不能关闭现有连接。
+	select {
+	case <-app.Stopping():
+	default:
+		return
+	}
 	o.stopping.Store(true)
+	if health := o.health.Load(); health != nil {
+		health.cancel()
+	}
 	if directory := o.directory.Load(); directory != nil {
 		directory.StopAdmission()
 	}
@@ -184,6 +209,14 @@ func (o *kafkaSourcesOwner) stop() {
 // - ctx：应用此轮关闭剩余等待范围。
 // 返回：已完成真实退出或本次等待错误，超时不会移交真实责任。
 func (o *kafkaSourcesOwner) drain(ctx context.Context) error {
+	if !o.stopping.Load() {
+		return nil
+	}
+	if health := o.health.Load(); health != nil {
+		if err := health.drain(ctx); err != nil {
+			return err
+		}
+	}
 	directory := o.directory.Load()
 	if directory == nil {
 		return nil

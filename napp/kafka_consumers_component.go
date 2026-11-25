@@ -110,16 +110,17 @@ func freezeKafkaConsumerBindings(plan *KafkaSourcePlan, bindings []KafkaConsumer
 	if !plan.fields.Enabled || len(bindings) > len(plan.fields.Sources)*64 {
 		return nil, ErrKafkaConsumerBinding
 	}
-	sources := make(map[string][]string, len(plan.fields.Sources))
+	sources := make(map[string]KafkaSourceDeclaration, len(plan.fields.Sources))
 	for _, declaration := range plan.fields.Sources {
-		sources[declaration.Name] = declaration.Config.Producer.Topics
+		sources[declaration.Name] = declaration
 	}
 	seen := make(map[kafkaConsumerKey]struct{}, len(bindings))
 	counts := make(map[string]int, len(sources))
 	result := make([]KafkaConsumerBinding, 0, len(bindings))
 	for _, binding := range bindings {
-		configured, exists := sources[binding.Source]
-		if !exists || counts[binding.Source] >= 64 || nafka.ValidateConsumerGroup(binding.Config.Group) != nil ||
+		declaration, exists := sources[binding.Source]
+		configured := declaration.Config.Producer.Topics
+		if !exists || declaration.ProducerProbeTopic != "" || counts[binding.Source] >= 64 || nafka.ValidateConsumerGroup(binding.Config.Group) != nil ||
 			binding.Readiness.Validate() != nil || len(binding.Config.Topics) == 0 || len(binding.Config.Topics) > len(configured) {
 			return nil, ErrKafkaConsumerBinding
 		}
@@ -174,8 +175,9 @@ func freezeKafkaConsumerBindings(plan *KafkaSourcePlan, bindings []KafkaConsumer
 // startConsumers 业务作用：从原应用来源启动全部声明的真实消费实例，业务准入前同轮核对全部就绪规则。
 // 参数说明：
 // - ctx：从原应用启动继承的共同期限。
+// - health：本代来源持有的运行期健康凭据。
 // 返回：全部实际组就绪才发布原组视图。部分成功的组由同一目录关闭回收，不保留半张业务表。
-func (o *kafkaSourcesOwner) startConsumers(ctx context.Context) error {
+func (o *kafkaSourcesOwner) startConsumers(ctx context.Context, health *kafkaHealthMonitor) error {
 	if len(o.bindings) == 0 {
 		return nil
 	}
@@ -201,10 +203,13 @@ func (o *kafkaSourcesOwner) startConsumers(ctx context.Context) error {
 			source: binding.Source,
 			group:  binding.Config.Group,
 		}] = consumer
-		ready = append(ready, managedKafkaGroup{
+		managed := managedKafkaGroup{
 			consumer:    consumer,
 			requirement: binding.Readiness,
-		})
+		}
+		ready = append(ready, managed)
+		healthSource := health.bySource[binding.Source]
+		healthSource.groups = append(healthSource.groups, managed)
 	}
 	if err := waitKafkaConsumerReadiness(ctx, ready); err != nil {
 		return fmt.Errorf("%w: %w", ErrKafkaConsumersReadiness, err)

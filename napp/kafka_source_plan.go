@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"nasa/nafka"
 	"nasa/naml"
@@ -15,8 +16,10 @@ var ErrKafkaSourcePlanInvalid = errors.New("napp: invalid Kafka source declarati
 
 // KafkaSourceDeclaration 绑定 Kafka 来源名称、业务主题以及独立的生产 lane。
 type KafkaSourceDeclaration struct {
-	Name   string
-	Config nafka.SourceConfig
+	Name               string
+	Config             nafka.SourceConfig
+	MonitorInterval    time.Duration
+	ProducerProbeTopic string
 }
 
 // KafkaSourcePlanFields 描述原配置快照内的启用状态和按名称排序的完整来源。
@@ -153,6 +156,8 @@ func parseKafkaSourcePlan(ctx context.Context, source *naml.Resolution, version 
 func parseKafkaSource(name string, declaration map[string]any) (parsedKafkaSource, error) {
 	var config nafka.SourceConfig
 	var security kafkaSourceSecurity
+	interval := 500 * time.Millisecond
+	var probeTopic string
 	for field, value := range declaration {
 		switch field {
 		case "client_name":
@@ -192,6 +197,12 @@ func parseKafkaSource(name string, declaration map[string]any) (parsedKafkaSourc
 				return parsedKafkaSource{}, err
 			}
 			security = declared
+		case "container":
+			var err error
+			interval, probeTopic, err = parseKafkaMonitor(value)
+			if err != nil {
+				return parsedKafkaSource{}, err
+			}
 		default:
 			return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
 		}
@@ -205,10 +216,15 @@ func parseKafkaSource(name string, declaration map[string]any) (parsedKafkaSourc
 	if err := config.Validate(); err != nil {
 		return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
 	}
+	if probeTopic != "" && !slices.Contains(config.Producer.Topics, probeTopic) {
+		return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
+	}
 	return parsedKafkaSource{
 		KafkaSourceDeclaration: KafkaSourceDeclaration{
-			Name:   config.Producer.Name,
-			Config: config,
+			Name:               config.Producer.Name,
+			Config:             config,
+			MonitorInterval:    interval,
+			ProducerProbeTopic: probeTopic,
 		},
 		security: security,
 	}, nil

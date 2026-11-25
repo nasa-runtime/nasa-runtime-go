@@ -127,14 +127,7 @@ func NewReadinessRegistry(dependencies []ReadinessDependency) (registry *Readine
 	sort.Slice(definitions, func(i, j int) bool {
 		return definitions[i].Name < definitions[j].Name
 	})
-	r := &ReadinessRegistry{
-		mu:               new(sync.RWMutex),
-		id:               applicationSequence.Add(1),
-		entries:          make([]*readinessEntry, len(definitions)),
-		byName:           make(map[string]int, len(definitions)),
-		observationFault: new(nalog.EventGate),
-		lookupFault:      new(nalog.EventGate),
-	}
+	r := newReadinessRegistry(len(definitions))
 	for index, item := range definitions {
 		if _, exists := r.byName[item.Name]; exists {
 			return nil, ErrReadinessPlan
@@ -144,6 +137,21 @@ func NewReadinessRegistry(dependencies []ReadinessDependency) (registry *Readine
 	}
 	applicationLogger.Info("readiness plan prepared", "operation", "readiness_plan_complete", "registry_id", r.id, "dependencies", len(r.entries))
 	return r, nil
+}
+
+// newReadinessRegistry 业务作用：分配独立目录，供预声明或同应用启动时登记内建依赖。
+// 参数说明：
+// - length：入口已校验的初始槽位数；非零时由调用者填充后才发布目录。
+// 返回：具有独立身份的目录，不执行诊断或外部操作。
+func newReadinessRegistry(length int) *ReadinessRegistry {
+	return &ReadinessRegistry{
+		mu:               new(sync.RWMutex),
+		id:               applicationSequence.Add(1),
+		entries:          make([]*readinessEntry, length),
+		byName:           make(map[string]int, length),
+		observationFault: new(nalog.EventGate),
+		lookupFault:      new(nalog.EventGate),
+	}
 }
 
 // Contributor 业务作用：交付仅绑定现有贡献项的更新能力，不允许调用方更换策略或新增依赖。

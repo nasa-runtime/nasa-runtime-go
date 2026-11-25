@@ -219,7 +219,7 @@ func (s *Source) startTransaction(ctx context.Context, plan TransactionPlan, mis
 	if assignmentBound {
 		options = append(options, kgo.ConsumeTopics(evidence.Plan.InputTopics...))
 	}
-	client, err := kgo.NewClient(options...)
+	client, err := newKafkaClient(t.source.lanes[DefaultLane].state.config, options...)
 	if err != nil {
 		cancel()
 		return nil, ErrTransactionConfig
@@ -318,7 +318,6 @@ func (t *assignedTransaction) clientOptions(role string) []kgo.Opt {
 	network := min(10*time.Second, lane.config.RequestTimeout)
 	return []kgo.Opt{
 		kgo.ClientID("nasa-" + t.source.name + "-transaction-" + role),
-		kgo.SeedBrokers(lane.config.Brokers...),
 		kgo.DialTimeout(network),
 		kgo.RequestTimeoutOverhead(network),
 		kgo.BrokerMaxReadBytes(72 << 20),
@@ -646,7 +645,7 @@ func (t *assignedTransaction) newTransactionProducer(ctx context.Context) (*kgo.
 		// Kafka 批次及每个头的变长编码也占原生空间，避免它们计入业务正文预算。
 		kgo.ProducerBatchMaxBytes(int32(max(1<<20, plan.Limits.MaxOutputBytes+(4<<10)))),
 	)
-	client, err := kgo.NewClient(options...)
+	client, err := newKafkaClient(t.source.lanes[DefaultLane].state.config, options...)
 	if err != nil {
 		return nil, ErrTransactionConfig
 	}

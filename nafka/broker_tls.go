@@ -1,0 +1,144 @@
+package nafka
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+const maxKafkaTLSMaterial = 1 << 20
+
+// KafkaTLSMaterial 提供 broker 信任根以及可选的 PEM 客户端证书链和未加密 PKCS#8 私钥。
+type KafkaTLSMaterial struct {
+	CAPEM       []byte
+	IdentityPEM []byte
+}
+
+// KafkaTLS 是来源内全部原生连接复用的不可变 TLS 配置。
+type KafkaTLS struct {
+	config *tls.Config
+}
+
+// NewKafkaTLS 业务作用：在连接前冻结 Kafka broker 的认证根和可选的 mTLS 身份。
+// 参数说明：
+// - material：可选私有 CA 和客户端 PEM 身份，CAPEM 为 nil 时采用系统根。
+// 返回：TLS 配置。私有根替换系统根，握手验证实际拨号主机；无效、歧义、超限或不匹配的材料返回 ErrConfig。
+func NewKafkaTLS(material KafkaTLSMaterial) (*KafkaTLS, error) {
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if material.CAPEM != nil {
+		certificates, err := kafkaTLSCertificates(material.CAPEM, false)
+		if err != nil {
+			return nil, err
+		}
+		// 私有根构成此来源的确定信任域，不能因系统根认证了同名证书而放宽 broker 身份。
+		config.RootCAs = x509.NewCertPool()
+		for _, certificate := range certificates {
+			config.RootCAs.AddCert(certificate)
+		}
+	}
+	if material.IdentityPEM != nil {
+		if _, err := kafkaTLSCertificates(material.IdentityPEM, true); err != nil {
+			return nil, err
+		}
+		identity, err := tls.X509KeyPair(material.IdentityPEM, material.IdentityPEM)
+		if err != nil {
+			return nil, ErrConfig
+		}
+		config.Certificates = []tls.Certificate{identity}
+	}
+	return &KafkaTLS{config: config}, nil
+}
+
+// String 业务作用：避免默认 Kafka TLS 材料诊断暴露 PEM 或私钥。
+// 参数说明: 无。
+// 返回：固定写法，不读取材料。
+func (m KafkaTLSMaterial) String() string {
+	return "KafkaTLSMaterial(<redacted>)"
+}
+
+// GoString 业务作用：使详细配置诊断遵守同一材料脱敏边界。
+// 参数说明: 无。
+// 返回：固定摘要，不展开证书或私钥。
+func (m KafkaTLSMaterial) GoString() string {
+	return m.String()
+}
+
+// String 业务作用：避免来源诊断遍历原生安全配置和证书身份。
+// 参数说明: 无。
+// 返回：固定摘要。
+func (t KafkaTLS) String() string {
+	return "KafkaTLS(<redacted>)"
+}
+
+// GoString 业务作用：令详细诊断维持原生安全配置的私密性。
+// 参数说明: 无。
+// 返回：固定摘要。
+func (t KafkaTLS) GoString() string {
+	return t.String()
+}
+
+// newKafkaClient 业务作用：将全部原生 Kafka 角色固定到同一来源网络与安全边界。
+// 参数说明：
+// - config：冻结的来源地址和可选 TLS 配置。
+// - options：角色特定的操作参数。
+// 返回：原生客户端，TLS 来源对每个实际 broker 地址验证主机，不以 bootstrap 名称替代后续连接或回退到明文。
+func newKafkaClient(config ProducerConfig, options ...kgo.Opt) (*kgo.Client, error) {
+	options = append(options, kgo.SeedBrokers(config.Brokers...))
+	if config.TLS != nil {
+		// 统一设置传输在角色选项之后，生产 lane、消费、观测及回放均不能跳过来源认证。
+		options = append(options, kgo.DialTLSConfig(config.TLS.config))
+	}
+	return kgo.NewClient(options...)
+}
+
+// kafkaTLSCertificates 业务作用：在建立 Kafka 或 Registry 信任与客户端身份前逐块核验证书材料。
+// 参数说明：
+// - material：最多一 MiB 的 PEM 证书集合或身份材料。
+// - identity：客户端身份要求正好一个未加密 PKCS#8 私钥，信任集合仅接受证书。
+// 返回：一到十六个可解析证书，额外块、错误私钥类型和截断输入均拒绝。
+func kafkaTLSCertificates(material []byte, identity bool) ([]*x509.Certificate, error) {
+	if len(material) == 0 || len(material) > maxKafkaTLSMaterial {
+		return nil, ErrConfig
+	}
+	var certificates []*x509.Certificate
+	hasKey := false
+	for pending := bytes.TrimSpace(material); len(pending) != 0; {
+		block, remainder := pem.Decode(pending)
+		if block == nil || len(block.Headers) != 0 || !bytes.HasPrefix(pending, []byte("-----BEGIN "+block.Type+"-----")) {
+			return nil, ErrConfig
+		}
+		consumed := pending[:len(pending)-len(remainder)]
+		if bytes.Count(consumed, []byte("-----BEGIN ")) != 1 || bytes.Count(consumed, []byte("-----END ")) != 1 {
+			return nil, ErrConfig
+		}
+		switch block.Type {
+		case "CERTIFICATE":
+			if len(certificates) >= 16 {
+				return nil, ErrConfig
+			}
+			certificate, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				return nil, ErrConfig
+			}
+			certificates = append(certificates, certificate)
+		case "PRIVATE KEY":
+			if !identity || hasKey {
+				return nil, ErrConfig
+			}
+			if _, err := x509.ParsePKCS8PrivateKey(block.Bytes); err != nil {
+				return nil, ErrConfig
+			}
+			hasKey = true
+		default:
+			return nil, ErrConfig
+		}
+		pending = bytes.TrimSpace(remainder)
+	}
+	if len(certificates) == 0 || hasKey != identity {
+		return nil, ErrConfig
+	}
+	return certificates, nil
+}

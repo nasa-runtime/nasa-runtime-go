@@ -20,6 +20,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 使用 `NewSource(SourceConfig{Producer: config, Lanes: overrides})` 管理一个 Kafka 来源的多条生产 lane。`source.Lane(nafka.DefaultLane)` 取得默认 lane，`source.Lane("bulk")` 取得已声明的具名 lane。未知名称返回 `ErrLane`。各 lane 共用原来源的 broker、主题范围和 key 分区规则，分别持有客户端和队列。需要同分区的业务顺序时，通过同一条 lane 顺序提交。
 
+通过 `NewKafkaTLS` 构造安全配置，并设置到 `ProducerConfig.TLS`。`KafkaTLSMaterial.CAPEM` 为 nil 时使用系统信任根，显式私有 CA 会替换系统根。需要 mTLS 时，`IdentityPEM` 提供证书链和一个未加密 PKCS#8 私钥。生产 lane、消费、事务、管理、观测和回放共用来源的安全配置，并验证实际拨号 broker 地址的证书主机名。TLS 来源的握手失败会终止该连接。
+
 `ProducerLaneOverride` 可覆盖记录数、字节上限、请求和投递时限以及 `Compression`。零值继承默认 lane。压缩支持 `none`、`gzip`、`snappy`、`lz4` 和 `zstd`，默认 `none`。来源全部配置有效后才返回句柄。
 
 `source.Close(ctx)` 先停止全部已借出 lane 的准入，随后等待所有客户端真正退出。某条 lane 等待 broker 时，其余 lane 可独立继续排干。`source.Snapshot()` 按名称提供各 lane 的进度。

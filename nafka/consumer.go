@@ -215,7 +215,6 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 	fetchBytes := int32(max(64<<10, min(4<<20, config.MaxBytes)))
 	options := []kgo.Opt{
 		kgo.ClientID("nasa-" + source.name + "-consumer"),
-		kgo.SeedBrokers(lane.config.Brokers...),
 		kgo.ConsumerGroup(config.Group),
 		kgo.ConsumeTopics(config.Topics...),
 		kgo.DisableAutoCommit(),
@@ -245,7 +244,7 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 		options = append(options, kgo.AdjustFetchOffsetsFn(state.adjustFixedOffsets))
 	}
 	options = append(options, kgo.Balancers(balancer))
-	client, err := kgo.NewClient(options...)
+	client, err := newKafkaClient(lane.config, options...)
 	if err != nil {
 		cancel()
 		return nil, ErrConfig

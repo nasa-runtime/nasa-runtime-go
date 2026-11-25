@@ -34,6 +34,7 @@ type ProducerConfig struct {
 	RequestTimeout  time.Duration
 	DeliveryTimeout time.Duration
 	Compression     string
+	TLS             *KafkaTLS
 }
 
 // Delivery 记录 Kafka broker 已确认的主题、分区和实际 offset。
@@ -110,9 +111,8 @@ func newProducer(config ProducerConfig, topics map[string]struct{}, lane string,
 		return nil, err
 	}
 	networkTimeout := min(10*time.Second, config.RequestTimeout)
-	client, err := kgo.NewClient(
+	client, err := newKafkaClient(config,
 		kgo.ClientID("nasa-"+config.Name+"-"+lane),
-		kgo.SeedBrokers(config.Brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.RecordPartitioner(kafkaPartitioner{fallback: kgo.StickyKeyPartitioner(nil)}),
 		kgo.ProducerBatchCompression(compression),
@@ -387,6 +387,14 @@ func producerConfig(config ProducerConfig) (ProducerConfig, map[string]struct{},
 	}
 	if err := producerLimits(config); err != nil {
 		return ProducerConfig{}, nil, err
+	}
+	if config.TLS != nil {
+		if config.TLS.config == nil {
+			return ProducerConfig{}, nil, ErrConfig
+		}
+		// 冻结调用方的句柄值，后续重赋句柄不能让已装配来源的延迟连接改变安全模式。
+		frozen := *config.TLS
+		config.TLS = &frozen
 	}
 	brokers := make([]string, 0, len(config.Brokers))
 	seen := make(map[string]struct{}, len(config.Brokers))

@@ -127,7 +127,6 @@ func (o *sourceObservation) acquire(state *sourceState, purpose string, write bo
 		networkTimeout := min(10*time.Second, lane.config.RequestTimeout)
 		options := []kgo.Opt{
 			kgo.ClientID("nasa-" + state.name + "-" + purpose),
-			kgo.SeedBrokers(lane.config.Brokers...),
 			kgo.DialTimeout(networkTimeout),
 			kgo.RequestTimeoutOverhead(networkTimeout),
 			kgo.BrokerMaxReadBytes(72 << 20),
@@ -137,7 +136,7 @@ func (o *sourceObservation) acquire(state *sourceState, purpose string, write bo
 			options = append(options, kgo.RequestRetries(0))
 		}
 		var err error
-		client, err = kgo.NewClient(options...)
+		client, err = newKafkaClient(lane.config, options...)
 		if err != nil {
 			return observationLease{}, ErrObservation
 		}

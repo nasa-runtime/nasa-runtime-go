@@ -252,9 +252,8 @@ func (t *replayTask) run() {
 	}
 	lane := t.source.lanes[DefaultLane].state
 	var err error
-	client, err = kgo.NewClient(
+	client, err = newKafkaClient(lane.config,
 		kgo.ClientID("nasa-"+t.source.name+"-replay"),
-		kgo.SeedBrokers(lane.config.Brokers...),
 		kgo.DialTimeout(t.operation),
 		kgo.RequestTimeoutOverhead(t.operation),
 		kgo.BrokerMaxReadBytes(72<<20),

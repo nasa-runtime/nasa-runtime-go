@@ -1,7 +1,6 @@
 package nafka
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -632,18 +631,20 @@ func (g *ConsumerGroup) Snapshot() ConsumerSnapshot {
 	s := g.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.snapshotLocked()
+}
+
+// snapshotLocked 业务作用：为普通观察和就绪裁决读取同一当前分配及实际责任。
+// 参数说明: 无。
+// 返回：独立的分区和队列状态，调用者已经持有组状态锁。
+func (s *consumerState) snapshotLocked() ConsumerSnapshot {
 	partitions := make([]ConsumerPartition, 0, len(s.partitions))
 	closing := s.closing || s.source.admission.Load()
 	if !closing {
 		for coordinate := range s.partitions {
 			partitions = append(partitions, coordinate)
 		}
-		slices.SortFunc(partitions, func(first, second ConsumerPartition) int {
-			if diff := cmp.Compare(first.Topic, second.Topic); diff != 0 {
-				return diff
-			}
-			return cmp.Compare(first.Partition, second.Partition)
-		})
+		slices.SortFunc(partitions, compareKafkaPartition)
 	}
 	return ConsumerSnapshot{
 		Group:         s.config.Group,

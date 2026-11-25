@@ -110,6 +110,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `Watermarks` 查询分区的保留起点和普通日志末尾。`CommittedOffsets` 不加入消费组，读取其稳定提交位置，`CommittedLag` 计算组位置到普通日志末尾的 offset 距离。未决事务可能让普通末尾领先于回放使用的稳定末尾。没有提交历史时，提交位置和 lag 均为空。
 
+消费组的 `Readiness` 和 `WaitReady` 使用实际成员及本地分配状态判断就绪。默认要求已入组，可进一步要求最少分区数、主题覆盖或指定分区。旧分配仍在收尾、重试、死信待确认、进度已满或保护态期间暂停就绪。返回的是当次观察，业务仍须使用原消费组句柄确认每次交付的权威。
+
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。
 
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。

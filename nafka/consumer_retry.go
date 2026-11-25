@@ -111,6 +111,7 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 		if deliveryAttempt < math.MaxUint32 {
 			deliveryAttempt++
 		}
+		s.markConsumerRetry(record)
 
 		// 保留该分区的顺序责任直到处理结束，其它分区可以继续派发。
 		timer := time.NewTimer(s.retry.Backoff)
@@ -119,6 +120,19 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 		case <-timer.C:
 		}
 		timer.Stop()
+	}
+}
+
+// markConsumerRetry 业务作用：让实际仍在退避的当前派发阻止通过组就绪要求。
+// 参数说明：
+// - record：本次真实回调需要继续重试的组凭据。
+// 返回：无返回值。只有原分配仍掌握派发时登记，真实派发退出后由原责任归还。
+func (s *consumerState) markConsumerRetry(record ConsumerRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if receipt := s.currentReceipt(record); receipt != nil && receipt.dispatching && !receipt.retrying {
+		receipt.retrying = true
+		s.notify()
 	}
 }
 

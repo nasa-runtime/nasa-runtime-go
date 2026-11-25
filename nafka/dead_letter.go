@@ -165,6 +165,7 @@ func (s *consumerState) admitDeadLetter(ctx context.Context, record ConsumerReco
 	// 死信和普通确认共享同一原始凭据。目标回执到达前不允许其它路径确认这条记录。
 	origin.deadLetter = true
 	s.deadLetterJob = work
+	s.notify()
 	go s.executeDeadLetter(work)
 	return &DeadLetterReceipt{work: work}, nil
 }

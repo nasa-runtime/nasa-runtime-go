@@ -90,6 +90,7 @@ func (s *consumerState) holdDispatch(record ConsumerRecord, requiresDeadLetter b
 	}
 	// 在结束当前派发前暂停分区。同分区同时有多份责任时，各自必须独立解除保护。
 	blocked[origin] = blocked[origin] || requiresDeadLetter
+	s.notify()
 	return nil
 }
 

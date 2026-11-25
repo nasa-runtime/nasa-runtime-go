@@ -40,6 +40,7 @@ type processingReceipt struct {
 	order        consumerDispatchOrder
 	size         int
 	delivered    bool
+	retrying     bool
 }
 
 type partitionProgress struct {
@@ -308,6 +309,7 @@ func (s *consumerState) executeCommit(commit *offsetCommit) {
 	commit.err = result
 	s.committing = nil
 	close(commit.done)
+	s.notify()
 }
 
 // sendOffsetCommit 业务作用：在发给协调器前核对当前组权威以及固定计划的物理主题。

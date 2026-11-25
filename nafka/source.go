@@ -44,6 +44,7 @@ type sourceState struct {
 	done      chan struct{}
 
 	observation   sourceObservation
+	admin         sourceObservation
 	consumerMu    sync.Mutex
 	consumers     map[string]*consumerState
 	transactions  map[string]*assignedTransaction
@@ -246,6 +247,7 @@ func (s *sourceState) closeLanes() {
 		producer.state.startClose()
 	}
 	s.observation.close()
+	s.admin.close()
 	for _, producer := range s.lanes {
 		<-producer.state.done
 	}

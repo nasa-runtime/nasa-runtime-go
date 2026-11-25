@@ -98,6 +98,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `MetricsSnapshot` 读取单个 Registry 客户端累计的查询、控制操作和正负缓存占用。用 `NewSchemaRegistryMetricsReader` 把同一进程的多个客户端接入一个 `nametrics-core` 采集源。查询计数按固定 `outcome` 标签分类，控制计数还区分 `operation`，缓存占用及容量按客户端求和。取消等待会计入调用结局；合并等待者从缓存取得的结果按缓存命中计数。
 
+通过 `Source.Admin` 或 `SourceHandle.Admin` 获取受来源管理的 Kafka 只读入口。`ClusterID` 查询实际 broker 集群身份，`ListTopics` 查询当前可见主题，`TopicExists` 用确切资源结果判定存在性。`DescribeTopic` 可以读取分区、副本和可见配置，`VerifyTopic` 在同一等待预算内核对分区、副本与所需的配置子集。只读请求禁止自动创建主题，并在来源关闭后失效。
+
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。
 
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。

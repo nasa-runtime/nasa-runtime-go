@@ -48,6 +48,7 @@ type sourceObservation struct {
 
 type observationLease struct {
 	source         *sourceState
+	observer       *sourceObservation
 	client         *kgo.Client
 	done           chan struct{}
 	requestTimeout time.Duration
@@ -100,22 +101,31 @@ func (s *Source) acquireObservation(ctx context.Context, topic string, partition
 	if _, ok := lane.topics[topic]; !ok || partition < 0 || partition >= 4096 {
 		return observationLease{}, ErrRecord
 	}
-	observer := &state.observation
-	observer.mu.Lock()
-	defer observer.mu.Unlock()
+	return state.observation.acquire(state, "observation")
+}
+
+// acquire 业务作用：为来源中的一个只读用途保留独立原生连接和一次实际执行责任。
+// 参数说明：
+// - state：已经装配的来源和共同准入。
+// - purpose：只读连接使用的固定客户端用途名称。
+// 返回：排干前可归还的实际资格；关闭、已有同用途工作或无法构造时拒绝。
+func (o *sourceObservation) acquire(state *sourceState, purpose string) (observationLease, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if state.admission.Load() {
 		return observationLease{}, ErrClosed
 	}
-	if observer.done != nil {
+	if o.done != nil {
 		return observationLease{}, ErrObservationBusy
 	}
-	// 同一来源只允许一个实时观测占用其 Kafka 客户端；关闭时等待查询实际归还。
-	client := observer.client
+	// 各只读用途保留自己的连接和资格，关闭前复验共同准入，避免终态重新打开客户端。
+	lane := state.lanes[DefaultLane].state
+	client := o.client
 	if client == nil {
 		networkTimeout := min(10*time.Second, lane.config.RequestTimeout)
 		var err error
 		client, err = kgo.NewClient(
-			kgo.ClientID("nasa-"+state.name+"-observation"),
+			kgo.ClientID("nasa-"+state.name+"-"+purpose),
 			kgo.SeedBrokers(lane.config.Brokers...),
 			kgo.DialTimeout(networkTimeout),
 			kgo.RequestTimeoutOverhead(networkTimeout),
@@ -124,12 +134,13 @@ func (s *Source) acquireObservation(ctx context.Context, topic string, partition
 		if err != nil {
 			return observationLease{}, ErrObservation
 		}
-		observer.client = client
+		o.client = client
 	}
 	done := make(chan struct{})
-	observer.done = done
+	o.done = done
 	return observationLease{
 		source:         state,
+		observer:       o,
 		client:         client,
 		done:           done,
 		requestTimeout: lane.config.RequestTimeout,
@@ -140,7 +151,7 @@ func (s *Source) acquireObservation(ctx context.Context, topic string, partition
 // 参数说明: 无。
 // 返回：无返回值。允许下一次观测取得额度，或者让正在关闭的来源完成。
 func (l observationLease) release() {
-	o := &l.source.observation
+	o := l.observer
 	o.mu.Lock()
 	close(l.done)
 	o.done = nil

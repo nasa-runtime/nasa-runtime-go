@@ -82,7 +82,7 @@ func (t KafkaTLS) GoString() string {
 
 // newKafkaClient 业务作用：将全部原生 Kafka 角色固定到同一来源网络与安全边界。
 // 参数说明：
-// - config：冻结的来源地址和可选 TLS 配置。
+// - config：冻结的来源地址、TLS 与 SASL 配置。
 // - options：角色特定的操作参数。
 // 返回：原生客户端，TLS 来源对每个实际 broker 地址验证主机，不以 bootstrap 名称替代后续连接或回退到明文。
 func newKafkaClient(config ProducerConfig, options ...kgo.Opt) (*kgo.Client, error) {
@@ -90,6 +90,10 @@ func newKafkaClient(config ProducerConfig, options ...kgo.Opt) (*kgo.Client, err
 	if config.TLS != nil {
 		// 统一设置传输在角色选项之后，生产 lane、消费、观测及回放均不能跳过来源认证。
 		options = append(options, kgo.DialTLSConfig(config.TLS.config))
+	}
+	if config.SASL != nil {
+		// 每个原生角色使用相同的固定机制，独立创建的管理或事务连接不能跳过认证。
+		options = append(options, kgo.SASL(config.SASL.mechanism))
 	}
 	return kgo.NewClient(options...)
 }

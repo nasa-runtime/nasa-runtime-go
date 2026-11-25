@@ -35,6 +35,7 @@ type ProducerConfig struct {
 	DeliveryTimeout time.Duration
 	Compression     string
 	TLS             *KafkaTLS
+	SASL            *KafkaSASL
 }
 
 // Delivery 记录 Kafka broker 已确认的主题、分区和实际 offset。
@@ -395,6 +396,14 @@ func producerConfig(config ProducerConfig) (ProducerConfig, map[string]struct{},
 		// 冻结调用方的句柄值，后续重赋句柄不能让已装配来源的延迟连接改变安全模式。
 		frozen := *config.TLS
 		config.TLS = &frozen
+	}
+	if config.SASL != nil {
+		if config.SASL.mechanism == nil || config.TLS == nil && !config.SASL.allowPlaintext {
+			// 默认要求发送凭据前建立已验证的 TLS，只有显式选择才允许明文认证。
+			return ProducerConfig{}, nil, ErrConfig
+		}
+		frozen := *config.SASL
+		config.SASL = &frozen
 	}
 	brokers := make([]string, 0, len(config.Brokers))
 	seen := make(map[string]struct{}, len(config.Brokers))

@@ -124,6 +124,19 @@ type consumerState struct {
 	retained          int
 }
 
+// StartConsumer 业务作用：让目录按精确来源登记并拥有一个真实普通消费组。
+// 参数说明：
+// - name：目录中声明的 Kafka 来源名称。
+// - config：该来源允许的组名、订阅范围及消费规则。
+// 返回：该来源接管的原消费组；停止、无此来源或已有同名 owner 时拒绝。
+func (r *Sources) StartConsumer(name string, config ConsumerConfig) (*ConsumerGroup, error) {
+	handle, err := r.Source(name)
+	if err != nil {
+		return nil, err
+	}
+	return handle.source.StartConsumer(config)
+}
+
 // StartConsumer 业务作用：为固定来源的确切 group.id 建立唯一、独立的 Kafka 物理消费客户端。
 // 参数说明：
 // - config：所属来源允许的 topic、group.id、首次位点和原文容量。
@@ -300,6 +313,17 @@ func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}) (Co
 func validConsumerGroup(group string) bool {
 	return group != "" && utf8.ValidString(group) && !blankEvent(group) && len(group) <= 1024 &&
 		group[0] > 0x20 && group[len(group)-1] > 0x20 && !strings.ContainsRune(group, 0)
+}
+
+// ValidateConsumerGroup 业务作用：为上层管理和启动计划使用消费与位点查询相同的原组身份约束。
+// 参数说明：
+// - group：业务实际使用的完整组名。
+// 返回：可原样交给 Kafka 的组名通过，不改写原文，不构造客户端。
+func ValidateConsumerGroup(group string) error {
+	if !validConsumerGroup(group) {
+		return ErrConfig
+	}
+	return nil
 }
 
 // onAssigned 业务作用：在真实分配后发布新的消费代次，旧代次的原文不能从队列交付。

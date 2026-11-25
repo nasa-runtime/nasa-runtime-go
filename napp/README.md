@@ -12,6 +12,8 @@
 
 `NewKafkaSourcesComponent` 让应用拥有 Kafka 来源的完整生命周期。准备阶段只读核对 broker 和所需主题，再登记 `KafkaSourcesResource`。依赖组件通过 `Handle[KafkaSources]` 借用资源，在共享准入开放后取得业务来源。管理视图默认只读，可通过 `AllowAdminWrite` 明确开启。关闭时目录先停止新操作，等待已经接管的 Kafka 确认和连接退出。
 
+`KafkaSourcesOptions.Groups` 将普通消费组及各自的分配要求交给同一个 Kafka 组件。应用启动时要在同一轮检查中看到全部组满足实际要求。依赖组件通过 `KafkaConsumersResource` 获取 `Handle[KafkaConsumers]`，在业务准入开放后借用原组。消费组与来源由原组件统一停机。
+
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
 [HTTP客户端](../nabase/httpclient/README.md)可在Prepare创建并以精确类型命名资源提供给消费者。StopAdmission永久拒绝新增HTTP，Drain调用原Client.Close等待请求、正文、业务回调与日志真实结束；自有连接池在排干后清理，借用的传输和发现后端仍由原owner负责。HTTP消费者必须声明直接依赖并在Handle.Use内同步使用，资源借用不能代替业务门禁。

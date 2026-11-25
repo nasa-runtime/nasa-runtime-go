@@ -19,6 +19,7 @@ type KafkaSourcesOptions struct {
 	Name            string
 	Plan            *KafkaSourcePlan
 	AllowAdminWrite bool
+	Groups          []KafkaConsumerBinding
 }
 
 // KafkaSources 是应用内可借用的来源目录，关闭由组件独占。
@@ -41,6 +42,8 @@ type KafkaSources interface {
 type kafkaSourcesOwner struct {
 	plan            KafkaSourcePlan
 	allowAdminWrite bool
+	bindings        []KafkaConsumerBinding
+	consumers       *managedKafkaConsumers
 	prepared        atomic.Bool
 	stopping        atomic.Bool
 	directory       atomic.Pointer[nafka.Sources]
@@ -66,13 +69,19 @@ func NewKafkaSourcesComponent(options KafkaSourcesOptions) (Component, error) {
 	if !validResourceName(options.Name) {
 		return Component{}, ErrKafkaSourcePlanInvalid
 	}
+	bindings, err := freezeKafkaConsumerBindings(options.Plan, options.Groups)
+	if err != nil {
+		return Component{}, err
+	}
 	owner := &kafkaSourcesOwner{
 		plan:            *options.Plan,
 		allowAdminWrite: options.AllowAdminWrite,
+		bindings:        bindings,
 	}
 	return Component{
 		Name:          options.Name,
 		Prepare:       owner.prepare,
+		Start:         owner.startConsumers,
 		StopAdmission: owner.stop,
 		Drain:         owner.drain,
 	}, nil
@@ -120,11 +129,18 @@ func (o *kafkaSourcesOwner) prepare(ctx context.Context, scope *Scope) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return Provide[KafkaSources](scope, KafkaSourcesResource, &managedKafkaSources{
+	if err := Provide[KafkaSources](scope, KafkaSourcesResource, &managedKafkaSources{
 		directory:     directory,
 		gate:          scope.gate,
 		readOnlyAdmin: !o.allowAdminWrite,
-	})
+	}); err != nil {
+		return err
+	}
+	if len(o.bindings) == 0 {
+		return nil
+	}
+	o.consumers = &managedKafkaConsumers{gate: scope.gate}
+	return Provide[KafkaConsumers](scope, KafkaConsumersResource, o.consumers)
 }
 
 // probeKafkaSource 业务作用：用只读 Admin 确认 broker 身份和业务需要的实际主题；无明确事实时应用保持关闭。

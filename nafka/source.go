@@ -74,6 +74,14 @@ type ProducerLane struct {
 	producer *Producer
 }
 
+// Validate 业务作用：在装配任何 Kafka 资源前核对完整来源及每个命名通道的有效约束。
+// 参数说明: 无。
+// 返回：所有通道可按同一冻结来源装配时成功；不创建客户端或访问 broker。
+func (c SourceConfig) Validate() error {
+	_, err := planSource(c)
+	return err
+}
+
 // NewSource 业务作用：冻结同一来源的主题范围和生产 lane，每条 lane 拥有独立 Kafka 客户端及队列。
 // 参数说明：
 // - config：默认生产配置与命名 lane 覆盖。

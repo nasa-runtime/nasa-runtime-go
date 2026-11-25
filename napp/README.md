@@ -6,6 +6,8 @@
 
 `ServiceOptions.Notifications` 把同代通知队列接入服务启动与停机：业务登记前提供有界生产能力，全部应用屏障通过后才由后台任务投递，真实投递及清理结束后才允许依赖关闭。通知渠道由业务提供，渠道失败独立于数据库就绪状态。
 
+`ConfigSnapshot.KafkaSourcePlan` 从同一份配置读取单来源 `kafka` 或命名来源表 `kafkas`。每个来源声明 `bootstrap_servers`、允许的 `topics` 和可选 `producer`，可通过 `producer.lanes` 覆盖独立通道的容量、超时或压缩。`kafka.enabled: false` 可单独关闭；多来源以映射键作为权威名称。计划在装配前核对全部声明，`Open(ctx)` 创建可统一关闭的 Kafka 来源目录。
+
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
 [HTTP客户端](../nabase/httpclient/README.md)可在Prepare创建并以精确类型命名资源提供给消费者。StopAdmission永久拒绝新增HTTP，Drain调用原Client.Close等待请求、正文、业务回调与日志真实结束；自有连接池在排干后清理，借用的传输和发现后端仍由原owner负责。HTTP消费者必须声明直接依赖并在Handle.Use内同步使用，资源借用不能代替业务门禁。

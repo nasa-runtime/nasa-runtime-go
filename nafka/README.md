@@ -102,6 +102,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 业务可用 `ReadOnly` 将借出的 Admin 视图限制为查询。`CreateTopic` 一次提交主题及初始配置，`CreateTopicIfAbsent` 区分 broker 确认的创建与同名已存在。已存在的资源可用 `VerifyTopic` 单独核验。管理写入交付后由来源继续保留原请求直至确认或实际期限结束，调用取消可能返回 `ErrAdminOutcomeUnknown`。需要先回读实际状态，再决定是否重新提交。
 
+`DeleteTopic` 删除明确指定的主题，删除后的数据不可恢复。`IncreasePartitions` 请求增加到指定分区总数，增加分区可能影响同一 key 的分区映射。`AlterTopicConfigs` 以原生增量协议设置指定键或以 nil 恢复该键的 broker 默认值，保留全部未声明配置。broker 不支持增量协议时拒绝修改。
+
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。
 
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。

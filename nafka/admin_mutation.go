@@ -103,14 +103,14 @@ func (a *KafkaAdmin) CreateTopicIfAbsent(ctx context.Context, spec TopicSpec) (T
 			// 请求成功不证明目标已创建，缺少单一资源结果时只能独立回读。
 			return 0, ErrAdminOutcomeUnknown
 		}
-		code := kerr.ErrorForCode(response.Topics[0].ErrorCode)
-		if code == nil {
+		code := response.Topics[0].ErrorCode
+		if code == 0 {
 			return TopicCreated, nil
 		}
-		if errors.Is(code, kerr.TopicAlreadyExists) {
+		if code == kerr.TopicAlreadyExists.Code {
 			return TopicAlreadyExists, nil
 		}
-		return 0, adminMutationError(code)
+		return 0, adminMutationCode(code)
 	})
 }
 

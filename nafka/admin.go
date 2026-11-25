@@ -190,12 +190,21 @@ func validateTopicSpec(spec TopicSpec) error {
 		return ErrConfig
 	}
 	for key, value := range spec.Configs {
-		if strings.TrimSpace(key) == "" || strings.ContainsRune(key, '\x00') || strings.ContainsRune(value, '\x00') ||
-			!utf8.ValidString(key) || !utf8.ValidString(value) {
+		if !validAdminTopicConfig(key, value) {
 			return ErrConfig
 		}
 	}
 	return nil
+}
+
+// validAdminTopicConfig 业务作用：统一约束创建及增量更新接受的 Kafka 主题配置文本。
+// 参数说明：
+// - key：确切配置名。
+// - value：将交给 broker 的文本，恢复默认值时允许为空。
+// 返回：非空键和可用 UTF-8 文本为真，具体键值语义由 broker 裁决。
+func validAdminTopicConfig(key, value string) bool {
+	return strings.TrimSpace(key) != "" && !strings.ContainsRune(key, '\x00') && !strings.ContainsRune(value, '\x00') &&
+		utf8.ValidString(key) && utf8.ValidString(value)
 }
 
 // readKafkaAdmin 业务作用：将管理只读操作完整绑定到原连接、来源停止门禁及同一网络预算。

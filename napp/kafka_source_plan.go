@@ -31,6 +31,11 @@ type KafkaSourcePlan struct {
 	fields *KafkaSourcePlanFields
 }
 
+type parsedKafkaSource struct {
+	KafkaSourceDeclaration
+	security kafkaSourceSecurity
+}
+
 // ParseKafkaSourcePlan 业务作用：从原配置解析 `kafka` 或 `kafkas`，核对整批来源后才交付计划。
 // 参数说明：
 // - ctx：全部配置投影和本地校验的共同期限。
@@ -85,6 +90,7 @@ func parseKafkaSourcePlan(ctx context.Context, source *naml.Resolution, version 
 		SnapshotVersion: version,
 		Enabled:         true,
 	}
+	var pending []parsedKafkaSource
 	if single {
 		declaration, ok := kafka.(map[string]any)
 		if !ok {
@@ -103,14 +109,14 @@ func parseKafkaSourcePlan(ctx context.Context, source *naml.Resolution, version 
 			if err != nil {
 				return nil, err
 			}
-			fields.Sources = []KafkaSourceDeclaration{client}
+			pending = []parsedKafkaSource{client}
 		}
 	} else {
 		clients, ok := kafkas.(map[string]any)
 		if !ok || len(clients) == 0 || len(clients) > 64 {
 			return nil, ErrKafkaSourcePlanInvalid
 		}
-		fields.Sources = make([]KafkaSourceDeclaration, 0, len(clients))
+		pending = make([]parsedKafkaSource, 0, len(clients))
 		for _, name := range slices.Sorted(maps.Keys(clients)) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -123,8 +129,15 @@ func parseKafkaSourcePlan(ctx context.Context, source *naml.Resolution, version 
 			if err != nil {
 				return nil, err
 			}
-			fields.Sources = append(fields.Sources, client)
+			pending = append(pending, client)
 		}
+	}
+	// 全部来源声明兼容后才能读取证书或私钥，避免局部合法的候选提前取得材料。
+	for _, client := range pending {
+		if err := client.security.apply(ctx, &client.Config.Producer); err != nil {
+			return nil, err
+		}
+		fields.Sources = append(fields.Sources, client.KafkaSourceDeclaration)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -136,21 +149,22 @@ func parseKafkaSourcePlan(ctx context.Context, source *naml.Resolution, version 
 // 参数说明：
 // - name：多来源映射提供的权威名称，单来源由自身声明。
 // - declaration：独立原配置节点。
-// 返回：已经通过相同装配校验的配置。未知字段、身份冲突或无法装配的声明整体拒绝。
-func parseKafkaSource(name string, declaration map[string]any) (KafkaSourceDeclaration, error) {
+// 返回：已经通过本地结构校验的来源和待加载的安全材料声明。不访问文件或 broker。
+func parseKafkaSource(name string, declaration map[string]any) (parsedKafkaSource, error) {
 	var config nafka.SourceConfig
+	var security kafkaSourceSecurity
 	for field, value := range declaration {
 		switch field {
 		case "client_name":
 			actual, ok := value.(string)
 			if !ok || actual == "" || name != "" && name != actual {
-				return KafkaSourceDeclaration{}, ErrKafkaSourcePlanInvalid
+				return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
 			}
 			config.Producer.Name = actual
 		case "bootstrap_servers":
 			text, ok := value.(string)
 			if !ok || strings.Count(text, ",") >= 128 {
-				return KafkaSourceDeclaration{}, ErrKafkaSourcePlanInvalid
+				return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
 			}
 			config.Producer.Brokers = strings.Split(text, ",")
 			for i, endpoint := range config.Producer.Brokers {
@@ -159,21 +173,27 @@ func parseKafkaSource(name string, declaration map[string]any) (KafkaSourceDecla
 		case "topics":
 			values, ok := value.([]any)
 			if !ok || len(values) == 0 || len(values) > 1024 {
-				return KafkaSourceDeclaration{}, ErrKafkaSourcePlanInvalid
+				return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
 			}
 			for _, item := range values {
 				topic, ok := item.(string)
 				if !ok {
-					return KafkaSourceDeclaration{}, ErrKafkaSourcePlanInvalid
+					return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
 				}
 				config.Producer.Topics = append(config.Producer.Topics, topic)
 			}
 		case "producer":
 			if err := decodeKafkaProducer(value, &config); err != nil {
-				return KafkaSourceDeclaration{}, err
+				return parsedKafkaSource{}, err
 			}
+		case "security":
+			declared, err := decodeKafkaSourceSecurity(value)
+			if err != nil {
+				return parsedKafkaSource{}, err
+			}
+			security = declared
 		default:
-			return KafkaSourceDeclaration{}, ErrKafkaSourcePlanInvalid
+			return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
 		}
 	}
 	if config.Producer.Name == "" {
@@ -183,11 +203,14 @@ func parseKafkaSource(name string, declaration map[string]any) (KafkaSourceDecla
 		config.Producer.Name = name
 	}
 	if err := config.Validate(); err != nil {
-		return KafkaSourceDeclaration{}, ErrKafkaSourcePlanInvalid
+		return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
 	}
-	return KafkaSourceDeclaration{
-		Name:   config.Producer.Name,
-		Config: config,
+	return parsedKafkaSource{
+		KafkaSourceDeclaration: KafkaSourceDeclaration{
+			Name:   config.Producer.Name,
+			Config: config,
+		},
+		security: security,
 	}, nil
 }
 
@@ -205,6 +228,14 @@ func (p *KafkaSourcePlan) Fields() (KafkaSourcePlanFields, error) {
 		config.Producer.Brokers = slices.Clone(config.Producer.Brokers)
 		config.Producer.Topics = slices.Clone(config.Producer.Topics)
 		config.Lanes = maps.Clone(config.Lanes)
+		if material := config.Producer.TLS; material != nil {
+			copy := *material
+			config.Producer.TLS = &copy
+		}
+		if identity := config.Producer.SASL; identity != nil {
+			copy := *identity
+			config.Producer.SASL = &copy
+		}
 	}
 	return fields, nil
 }

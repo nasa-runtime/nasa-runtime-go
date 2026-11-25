@@ -104,6 +104,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `DeleteTopic` 删除明确指定的主题，删除后的数据不可恢复。`IncreasePartitions` 请求增加到指定分区总数，增加分区可能影响同一 key 的分区映射。`AlterTopicConfigs` 以原生增量协议设置指定键或以 nil 恢复该键的 broker 默认值，保留全部未声明配置。broker 不支持增量协议时拒绝修改。
 
+`Watermarks` 查询分区的保留起点和普通日志末尾。`CommittedOffsets` 不加入消费组，读取其稳定提交位置，`CommittedLag` 计算组位置到普通日志末尾的 offset 距离。未决事务可能让普通末尾领先于回放使用的稳定末尾。没有提交历史时，提交位置和 lag 均为空。
+
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。
 
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。

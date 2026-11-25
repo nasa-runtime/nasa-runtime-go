@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
@@ -196,15 +197,41 @@ func readReplayOffsets(ctx context.Context, client *kgo.Client, topics []string,
 		}
 		request.Topics = append(request.Topics, topic)
 	}
-	result := make(map[ConsumerPartition]int64, count)
+	result, err := readKafkaOffsetVector(ctx, client, request, selector)
+	if err != nil || len(result) != count {
+		return nil, ErrObservation
+	}
+	return result, nil
+}
+
+// readKafkaOffsetVector 业务作用：用唯一请求坐标验证所有实际 Kafka 分片结果，拒绝部分、重复或错误位点。
+// 参数说明：
+// - ctx：全部真实 broker 分片共用的等待范围。
+// - client：所属物理来源的原生客户端。
+// - request：已经固定分区、隔离级别和 leader 代次的原生请求。
+// - selector：只有非负时间查找允许 broker 明示无匹配的 -1。
+// 返回：完整位点向量；保留明确原生错误供调用方区分。
+func readKafkaOffsetVector(ctx context.Context, client *kgo.Client, request *kmsg.ListOffsetsRequest, selector int64) (map[ConsumerPartition]int64, error) {
+	expected := make(map[ConsumerPartition]struct{})
+	for _, topic := range request.Topics {
+		for _, partition := range topic.Partitions {
+			expected[ConsumerPartition{
+				Topic:     topic.Topic,
+				Partition: partition.Partition,
+			}] = struct{}{}
+		}
+	}
+	result := make(map[ConsumerPartition]int64, len(expected))
 	for _, shard := range client.RequestSharded(ctx, request) {
+		if shard.Err != nil {
+			return nil, shard.Err
+		}
 		response, ok := shard.Resp.(*kmsg.ListOffsetsResponse)
-		if shard.Err != nil || !ok || response.Version < 4 {
+		if !ok || response == nil || response.Version < 4 {
 			return nil, ErrObservation
 		}
 		for _, topic := range response.Topics {
-			identity, ok := identities[topic.Topic]
-			if !ok || len(topic.Partitions) == 0 {
+			if len(topic.Partitions) == 0 {
 				return nil, ErrObservation
 			}
 			for _, partition := range topic.Partitions {
@@ -212,16 +239,20 @@ func readReplayOffsets(ctx context.Context, client *kgo.Client, topics []string,
 					Topic:     topic.Topic,
 					Partition: partition.Partition,
 				}
-				if _, duplicate := result[coordinate]; duplicate || partition.Partition < 0 ||
-					partition.Partition >= int32(len(identity.partitions)) || partition.ErrorCode != 0 ||
-					partition.Offset < 0 && (selector < 0 || partition.Offset != -1) {
+				if _, allowed := expected[coordinate]; !allowed {
+					return nil, ErrObservation
+				}
+				if err := kerr.ErrorForCode(partition.ErrorCode); err != nil {
+					return nil, err
+				}
+				if _, duplicate := result[coordinate]; duplicate || partition.Offset < 0 && (selector < 0 || partition.Offset != -1) {
 					return nil, ErrObservation
 				}
 				result[coordinate] = partition.Offset
 			}
 		}
 	}
-	if len(result) != count {
+	if len(result) != len(expected) {
 		return nil, ErrObservation
 	}
 	return result, nil

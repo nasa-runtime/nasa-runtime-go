@@ -280,8 +280,19 @@ func readTopicIdentity(ctx context.Context, client *kgo.Client, topic string) (t
 		return topicIdentity{}, ErrObservation
 	}
 	item := response.Topics[0]
-	if item.Topic == nil || *item.Topic != topic || item.ErrorCode != 0 || item.TopicID == [16]byte{} ||
-		len(item.Partitions) == 0 || len(item.Partitions) > 4096 {
+	if item.Topic == nil || *item.Topic != topic || item.ErrorCode != 0 {
+		return topicIdentity{}, ErrObservation
+	}
+	return buildTopicIdentity(*response.ClusterID, item)
+}
+
+// buildTopicIdentity 业务作用：将 broker 的同一主题响应固定为完整拓扑和可复验的物理身份。
+// 参数说明：
+// - cluster：已经核实的原 broker 集群标识。
+// - item：已经核对名称和资源级返回码的单主题元数据。
+// 返回：按分区号索引的实际身份与 leader 代次。缺项或越界均拒绝。
+func buildTopicIdentity(cluster string, item kmsg.MetadataResponseTopic) (topicIdentity, error) {
+	if item.TopicID == [16]byte{} || len(item.Partitions) == 0 || len(item.Partitions) > 4096 {
 		return topicIdentity{}, ErrObservation
 	}
 	partitions := make([]partitionIdentity, len(item.Partitions))
@@ -298,7 +309,7 @@ func readTopicIdentity(ctx context.Context, client *kgo.Client, topic string) (t
 		}
 	}
 	return topicIdentity{
-		cluster:    *response.ClusterID,
+		cluster:    cluster,
 		topicID:    item.TopicID,
 		partitions: partitions,
 	}, nil

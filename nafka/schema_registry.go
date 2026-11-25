@@ -368,7 +368,11 @@ func decodeRegisteredSchema(id int32, body []byte) (RegisteredSchema, error) {
 	}
 	switch kind {
 	case RegistrySchemaAvro, RegistrySchemaProtobuf, RegistrySchemaJSON:
-		return RegisteredSchema{ID: id, Type: kind, Schema: fields.Schema}, nil
+		return RegisteredSchema{
+			ID:     id,
+			Type:   kind,
+			Schema: fields.Schema,
+		}, nil
 	default:
 		return RegisteredSchema{}, ErrSchemaRegistryResponse
 	}

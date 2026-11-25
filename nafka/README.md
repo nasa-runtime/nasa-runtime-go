@@ -96,6 +96,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `IsCompatible` 查询候选 schema 对指定正版本或 `latest` 的兼容性。只有明确开启 `AutoRegister` 才能通过 `Register` 写入候选定义。等待结束或未取得确认时，写操作可能已被 Registry 接受，结果不能用于直接重发。
 
+`MetricsSnapshot` 读取单个 Registry 客户端累计的查询、控制操作和正负缓存占用。用 `NewSchemaRegistryMetricsReader` 把同一进程的多个客户端接入一个 `nametrics-core` 采集源。查询计数按固定 `outcome` 标签分类，控制计数还区分 `operation`，缓存占用及容量按客户端求和。取消等待会计入调用结局；合并等待者从缓存取得的结果按缓存命中计数。
+
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。
 
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。

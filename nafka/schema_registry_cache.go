@@ -34,6 +34,7 @@ type schemaRegistryLookups struct {
 	stopping    chan struct{}
 	done        chan struct{}
 	closeErr    error
+	metrics     schemaRegistryCounts
 }
 
 type schemaCacheEntry struct {
@@ -52,11 +53,27 @@ type schemaLookupFlight struct {
 // 参数说明：
 // - ctx：本次调用等待的上下文。取消等待不会结束其他调用共享的 HTTP 请求。
 // - id：应用已经批准的同一 Registry 内的正 ID。
-// 返回：未过期且可用的定义或固定失败。只有有效定义和实际 404 可被缓存。
-func (r *ConfluentSchemaRegistry) SchemaByID(ctx context.Context, id int32) (RegisteredSchema, error) {
+// 返回：未过期且可用的定义或固定失败。每次调用记录一个查询结局，只有有效定义和实际 404 可被缓存。
+func (r *ConfluentSchemaRegistry) SchemaByID(ctx context.Context, id int32) (_ RegisteredSchema, err error) {
 	if r == nil || r.client == nil {
 		return RegisteredSchema{}, ErrSchemaRegistryClosed
 	}
+	lookups := &r.lookups
+	outcome := schemaLookupFetchFailed
+	admitted := false
+	defer func() {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			outcome = schemaLookupCancelled
+		}
+		lookups.mu.Lock()
+		if admitted {
+			lookups.pending--
+		}
+		// 记录调用方实际收到的唯一结果，后台轮次完成时只发布缓存。
+		count := &lookups.metrics.lookups[outcome]
+		*count = addSchemaCount(*count, 1)
+		lookups.mu.Unlock()
+	}()
 	if ctx == nil {
 		return RegisteredSchema{}, ErrSchemaRegistryConfig
 	}
@@ -66,7 +83,6 @@ func (r *ConfluentSchemaRegistry) SchemaByID(ctx context.Context, id int32) (Reg
 	if err := ctx.Err(); err != nil {
 		return RegisteredSchema{}, err
 	}
-	lookups := &r.lookups
 	lookups.mu.Lock()
 	if lookups.closed {
 		lookups.mu.Unlock()
@@ -77,12 +93,8 @@ func (r *ConfluentSchemaRegistry) SchemaByID(ctx context.Context, id int32) (Reg
 		return RegisteredSchema{}, ErrSchemaRegistryCapacity
 	}
 	lookups.pending++
+	admitted = true
 	lookups.mu.Unlock()
-	defer func() {
-		lookups.mu.Lock()
-		lookups.pending--
-		lookups.mu.Unlock()
-	}()
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -96,8 +108,10 @@ func (r *ConfluentSchemaRegistry) SchemaByID(ctx context.Context, id int32) (Reg
 		if entry, found := lookups.cached(id, time.Now()); found {
 			lookups.mu.Unlock()
 			if entry.ID == 0 {
+				outcome = schemaLookupNegativeCacheHit
 				return RegisteredSchema{}, ErrSchemaNotFound
 			}
+			outcome = schemaLookupCacheHit
 			return entry, nil
 		}
 		flight, joined := lookups.flights[id]
@@ -121,6 +135,11 @@ func (r *ConfluentSchemaRegistry) SchemaByID(ctx context.Context, id int32) (Reg
 		case <-flight.done:
 			// 共享等待者重新核查缓存，失败轮次结束后只有下一位实际拥有者能重新发请求。
 			if !joined {
+				if flight.err == nil {
+					outcome = schemaLookupFetched
+				} else if errors.Is(flight.err, ErrSchemaNotFound) {
+					outcome = schemaLookupFetchedMissing
+				}
 				return flight.schema, flight.err
 			}
 		}

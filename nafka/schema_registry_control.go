@@ -33,8 +33,11 @@ type schemaControlReply struct {
 // - version：正整数规范文本或 latest。
 // - kind：候选定义的协议类型。
 // - schema：候选定义的有效 UTF-8 文本。
-// 返回：对端确认的兼容布尔值。此入口不创建版本。
-func (r *ConfluentSchemaRegistry) IsCompatible(ctx context.Context, subject, version string, kind RegistrySchemaType, schema string) (bool, error) {
+// 返回：对端确认的兼容布尔值或分类错误，并记录一个独立的控制结局。
+func (r *ConfluentSchemaRegistry) IsCompatible(ctx context.Context, subject, version string, kind RegistrySchemaType, schema string) (_ bool, err error) {
+	defer func() {
+		r.recordSchemaControl(schemaControlCompatibility, err)
+	}()
 	if version != "latest" {
 		number, err := strconv.ParseUint(version, 10, 32)
 		if err != nil || number == 0 || strconv.FormatUint(number, 10) != version {
@@ -60,8 +63,11 @@ func (r *ConfluentSchemaRegistry) IsCompatible(ctx context.Context, subject, ver
 // - subject：目标定义的 Registry 主题。
 // - kind：候选定义的协议类型。
 // - schema：候选定义的有效 UTF-8 文本。
-// 返回：仅以对端确认的正 ID 宣告成功。已移交而未确认时报告结果未知，调用不自动重试。
-func (r *ConfluentSchemaRegistry) Register(ctx context.Context, subject string, kind RegistrySchemaType, schema string) (int32, error) {
+// 返回：仅以对端确认的正 ID 宣告成功，并记录一个控制结局。已移交而未确认时报告结果未知，调用不自动重试。
+func (r *ConfluentSchemaRegistry) Register(ctx context.Context, subject string, kind RegistrySchemaType, schema string) (_ int32, err error) {
+	defer func() {
+		r.recordSchemaControl(schemaControlRegister, err)
+	}()
 	if r == nil || r.client == nil {
 		return 0, ErrSchemaRegistryClosed
 	}
@@ -139,7 +145,10 @@ func (r *ConfluentSchemaRegistry) controlRequest(ctx context.Context, subject st
 	body, err := json.Marshal(struct {
 		Schema string             `json:"schema"`
 		Kind   RegistrySchemaType `json:"schemaType"`
-	}{Schema: schema, Kind: kind})
+	}{
+		Schema: schema,
+		Kind:   kind,
+	})
 	if err != nil {
 		return nil, ErrSchemaRegistryCandidate
 	}
@@ -201,7 +210,10 @@ func (r *ConfluentSchemaRegistry) completeSchemaControl(request *httpclient.Requ
 		body = response.Body
 	}
 	r.lookups.releaseControl()
-	result <- schemaControlReply{body: body, err: err}
+	result <- schemaControlReply{
+		body: body,
+		err:  err,
+	}
 }
 
 // releaseControl 业务作用：在实际控制操作结束后统一归还 HTTP 与排干额度。

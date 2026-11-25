@@ -41,9 +41,10 @@ type topicIdentity struct {
 }
 
 type sourceObservation struct {
-	mu     sync.Mutex
-	done   chan struct{}
-	client *kgo.Client
+	mu          sync.Mutex
+	done        chan struct{}
+	client      *kgo.Client
+	writeActive bool
 }
 
 type observationLease struct {
@@ -101,15 +102,16 @@ func (s *Source) acquireObservation(ctx context.Context, topic string, partition
 	if _, ok := lane.topics[topic]; !ok || partition < 0 || partition >= 4096 {
 		return observationLease{}, ErrRecord
 	}
-	return state.observation.acquire(state, "observation")
+	return state.observation.acquire(state, "observation", false)
 }
 
-// acquire 业务作用：为来源中的一个只读用途保留独立原生连接和一次实际执行责任。
+// acquire 业务作用：为来源中的一个管理或观测用途保留独立连接和一次实际执行责任。
 // 参数说明：
 // - state：已经装配的来源和共同准入。
-// - purpose：只读连接使用的固定客户端用途名称。
+// - purpose：连接的固定用途名称。
+// - write：接管后需真实排干的管理写入，不能在关闭时中止响应等待。
 // 返回：排干前可归还的实际资格；关闭、已有同用途工作或无法构造时拒绝。
-func (o *sourceObservation) acquire(state *sourceState, purpose string) (observationLease, error) {
+func (o *sourceObservation) acquire(state *sourceState, purpose string, write bool) (observationLease, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if state.admission.Load() {
@@ -118,19 +120,24 @@ func (o *sourceObservation) acquire(state *sourceState, purpose string) (observa
 	if o.done != nil {
 		return observationLease{}, ErrObservationBusy
 	}
-	// 各只读用途保留自己的连接和资格，关闭前复验共同准入，避免终态重新打开客户端。
+	// 各用途保留自己的连接和资格，关闭前复验共同准入，避免终态重新打开客户端。
 	lane := state.lanes[DefaultLane].state
 	client := o.client
 	if client == nil {
 		networkTimeout := min(10*time.Second, lane.config.RequestTimeout)
-		var err error
-		client, err = kgo.NewClient(
-			kgo.ClientID("nasa-"+state.name+"-"+purpose),
+		options := []kgo.Opt{
+			kgo.ClientID("nasa-" + state.name + "-" + purpose),
 			kgo.SeedBrokers(lane.config.Brokers...),
 			kgo.DialTimeout(networkTimeout),
 			kgo.RequestTimeoutOverhead(networkTimeout),
-			kgo.BrokerMaxReadBytes(72<<20),
-		)
+			kgo.BrokerMaxReadBytes(72 << 20),
+		}
+		if purpose == "admin" {
+			// 旧 controller 或网络断开都不能授权库内重发一次可能已生效的管理请求。
+			options = append(options, kgo.RequestRetries(0))
+		}
+		var err error
+		client, err = kgo.NewClient(options...)
 		if err != nil {
 			return observationLease{}, ErrObservation
 		}
@@ -138,6 +145,7 @@ func (o *sourceObservation) acquire(state *sourceState, purpose string) (observa
 	}
 	done := make(chan struct{})
 	o.done = done
+	o.writeActive = write
 	return observationLease{
 		source:         state,
 		observer:       o,
@@ -147,7 +155,7 @@ func (o *sourceObservation) acquire(state *sourceState, purpose string) (observa
 	}, nil
 }
 
-// release 业务作用：在原生查询和结果处理均已结束后归还本次只读责任。
+// release 业务作用：在原生请求和结果处理均已结束后归还本次连接责任。
 // 参数说明: 无。
 // 返回：无返回值。允许下一次观测取得额度，或者让正在关闭的来源完成。
 func (l observationLease) release() {
@@ -155,6 +163,7 @@ func (l observationLease) release() {
 	o.mu.Lock()
 	close(l.done)
 	o.done = nil
+	o.writeActive = false
 	o.mu.Unlock()
 }
 
@@ -173,15 +182,20 @@ func (l observationLease) checkOutcome(ctx context.Context, result error) error 
 	return result
 }
 
-// close 业务作用：在来源关闭准入后释放独立观测连接，并等待正在执行的查询交还实际责任。
+// close 业务作用：在来源关闭准入后释放连接并等待活动退出，已接管的管理写入保留确认机会。
 // 参数说明: 无。
-// 返回：无返回值。调用结束后来源不会保留观测客户端或正在执行的观测请求。
+// 返回：无返回值。调用结束后来源不会保留客户端或活动管理、观测请求。
 func (o *sourceObservation) close() {
 	o.mu.Lock()
-	client, done := o.client, o.done
+	client, done, write := o.client, o.done, o.writeActive
 	o.client = nil
 	o.mu.Unlock()
-	// 先关闭原连接以终止已经发出的只读请求，再等待其结果路径结束。
+	if write {
+		// 可能已经改变 broker 状态，保留原连接直至收到确认或原生预算耗尽。
+		<-done
+		done = nil
+	}
+	// 只读查询没有外部写入，关闭连接终止原生等待后再加入其结果路径。
 	if client != nil {
 		client.Close()
 	}

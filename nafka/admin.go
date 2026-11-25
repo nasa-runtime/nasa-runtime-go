@@ -39,7 +39,8 @@ type TopicDescription struct {
 
 // KafkaAdmin 持有所属 Kafka 来源的独立管理视图，共享来源的停机边界。
 type KafkaAdmin struct {
-	source *sourceState
+	source   *sourceState
+	readOnly bool
 }
 
 // Admin 业务作用：取得当前物理来源的受管 Kafka 管理入口。
@@ -215,7 +216,7 @@ func readKafkaAdmin[T any](ctx context.Context, admin *KafkaAdmin, query func(co
 		return zero, err
 	}
 	source := admin.source
-	lease, err := source.admin.acquire(source, "admin")
+	lease, err := source.admin.acquire(source, "admin", false)
 	if err != nil {
 		return zero, err
 	}

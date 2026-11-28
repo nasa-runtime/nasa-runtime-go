@@ -17,12 +17,15 @@ type admittedSocket struct {
 	net.Conn
 	server       *shared
 	authDeadline time.Time
+	firstByte    byte
+	hasFirstByte bool
 
-	mu            sync.Mutex
-	closed        bool
-	handshakeDone bool
-	authRunning   bool
-	unauthSlot    bool
+	mu             sync.Mutex
+	closed         bool
+	handshakeDone  bool
+	authRunning    bool
+	unauthSlot     bool
+	upgradePending bool
 }
 
 // MaxConnections 业务作用：限制两个长连接入口同时持有的物理连接。

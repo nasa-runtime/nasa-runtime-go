@@ -116,7 +116,11 @@ func (s *Server) bindListeners(ctx context.Context, tcpLn, wsLn net.Listener) (*
 		cluster.StartPresence(DefaultNodeTTL / 3)
 	}
 	s.shared.tasks.Add(1)
-	go running.serveAdmitted(tcpLn, s.shared.acceptLoop)
+	serve := s.shared.acceptLoop
+	if s.shared.config.Multiplex {
+		serve = s.shared.serveMultiplex
+	}
+	go running.serveAdmitted(tcpLn, serve)
 	if wsLn != nil {
 		s.shared.tasks.Add(1)
 		go running.serveAdmitted(wsLn, s.shared.serveWS)

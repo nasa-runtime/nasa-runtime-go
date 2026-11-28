@@ -68,6 +68,7 @@ func utf8StartBoundary(s string, i int) bool {
 type ServerConfig struct {
 	Addr                string        // TCP 监听地址
 	WSAddr              string        // WS 监听地址("" = 不启 WS)
+	Multiplex           bool          // 主地址接受原生 TCP 与 WebSocket。
 	AuthTimeout         time.Duration // 连接级鉴权 deadline(接入即起算)
 	HeartbeatTimeout    time.Duration // 心跳超时
 	MaxFrame            int           // 单条 NASA frame 内层 declared 上限(type+mode+payload)
@@ -123,6 +124,7 @@ var (
 	errWSMessageLimitTooSmall  = &BuildError{"max_ws_message_bytes must be >= max_frame + 4"}
 	errClusterReadyTimeout     = &BuildError{"cluster readiness timeout must be positive"}
 	errConnectionCapacity      = &BuildError{"connection limits cannot be negative"}
+	errMultiplexConfiguration  = &BuildError{"multiplex requires no separate WebSocket address and a frame limit of at most 64 MiB"}
 )
 
 // ── Shared:框架内部共享状态 ───────────────────────────────────────────────
@@ -266,6 +268,10 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	}
 	if b.config.MaxConnections < 0 || b.config.MaxUnauthenticated < 0 {
 		return nil, errConnectionCapacity
+	}
+	if b.config.Multiplex && (b.config.WSAddr != "" || b.config.MaxFrame > 64<<20) {
+		// 固定帧长度的最高字节必须与 HTTP GET 首字节区分，主入口才有唯一解释。
+		return nil, errMultiplexConfiguration
 	}
 	if b.dataPublisher != nil && (b.notifier == nil || b.clusterNode == "" ||
 		!b.dataPublisher.MatchesControl(b.notifier, b.clusterNode)) {
@@ -442,6 +448,15 @@ func (rs *RunningServer) ShutdownGraceful(deadline time.Duration) bool {
 // - ln：当前运行句柄拥有的已放行监听器。
 // 返回：无返回值。服务取消后关闭阻塞的监听请求，连接处理继续纳入同一排干责任。
 func (sh *shared) acceptLoop(ln net.Listener) {
+	sh.acceptConnections(ln, sh.handleTCP)
+}
+
+// acceptConnections 业务作用：为当前监听原子取得额度并跟踪所选连接处理过程。
+// 参数说明：
+// - ln：已经由宿主放行的物理监听器。
+// - handle：接管已经取得额度的物理连接的处理入口。
+// 返回：无返回值。监听取消或关闭时停止接管。
+func (sh *shared) acceptConnections(ln net.Listener, handle func(*admittedSocket)) {
 	stopClose := context.AfterFunc(sh.ctx, func() {
 		_ = ln.Close()
 	})
@@ -457,7 +472,7 @@ func (sh *shared) acceptLoop(ln net.Listener) {
 		admitted := sh.admitConnection(conn)
 		if admitted != nil {
 			sh.tasks.Go(func() {
-				sh.handleTCP(admitted)
+				handle(admitted)
 			})
 		}
 	}
@@ -468,6 +483,17 @@ func (sh *shared) acceptLoop(ln net.Listener) {
 // - ln：当前运行句柄已经放行的 WebSocket 监听器。
 // 返回：无返回值。底层监听结束时返回，已升级的连接按本服务的取消信号收尾。
 func (sh *shared) serveWS(ln net.Listener) {
+	sh.serveHTTP(&socketAdmissionListener{
+		Listener: ln,
+		server:   sh,
+	})
+}
+
+// serveHTTP 业务作用：在已经受接入额度保护的连接上提供 WebSocket HTTP 升级。
+// 参数说明：
+// - ln：直接接管物理连接或由主监听分类后的 HTTP 监听视图。
+// 返回：无返回值。关闭时回收尚未升级的 HTTP 连接。
+func (sh *shared) serveHTTP(ln net.Listener) {
 	// 在协议升级前限制 HTTP 报头的等待，避免不完整请求一直占用连接。
 	handshakeTO := sh.config.AuthTimeout
 	if handshakeTO <= 0 {
@@ -491,10 +517,7 @@ func (sh *shared) serveWS(ln net.Listener) {
 	defer stopClose()
 	// 关闭监听后在已跟踪的任务中回收尚未升级的 HTTP 连接。
 	defer srv.Close()
-	_ = srv.Serve(&socketAdmissionListener{
-		Listener: ln,
-		server:   sh,
-	})
+	_ = srv.Serve(ln)
 }
 
 // wsHTTPHandler 业务作用：对已取得物理额度的 WebSocket 请求分类并升级。
@@ -528,6 +551,7 @@ func (sh *shared) wsHTTPHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	conn.finishUpgrade()
 	c.SetReadLimit(int64(sh.config.wsMessageLimit())) // 外层 message 上限(粗粒度 DoS 保护)
 
 	if isSio {

@@ -6,6 +6,8 @@
 
 使用 `NewEndpointBuilder(path)` 注册 Inline/Async 事件及连接回调，Build 得到端点；`NewServerBuilder()` 设置地址、Authorize、Policy 和 Endpoint，Build 后调用 `Server.Bind()` 获得 `RunningServer`。
 
+`Multiplex(true)` 将原生 TCP、原生 WebSocket 和 Socket.IO 开放在同一个 `LocalAddr`，按原始首字节选择协议。该配置要求 `WSAddr` 为空且 `MaxFrame` 不超过 64 MiB。分流和握手沿用接收连接时确定的鉴权期限，同一个连接只占用一套接入额度。
+
 宿主要在端口预留后继续准备业务依赖时，可用 `Server.BindSuspended(ctx)` 取得运行句柄，全部依赖就绪后调用 `RunningServer.Activate()` 同时开放 TCP 与 WebSocket 的协议接入。暂停时操作系统仍可完成 TCP 握手。`Server.BindSuspendedOn(ctx, listener)` 接管宿主预绑定的 TCP 端口，适用于只配置一个 TCP 入口的服务。取消准备会释放移交的端口。准备完成后由运行句柄管理关闭，关闭后无法重新激活。
 
 Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身份，Policy 决定消息目标与路由，二者不能相互替代。事件回调处理 payload 前仍需业务参数和对象权限校验。端点 Replace/Unregister 会影响绑定旧代际的会话。

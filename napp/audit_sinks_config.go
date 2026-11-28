@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strings"
 )
 
 const auditSinksConfigPath = "audit_sinks"
@@ -73,52 +72,22 @@ func (s *ConfigSnapshot) AuditSinksPlan(ctx context.Context) (*AuditSinksPlan, e
 // - value：该名称的配置节点。
 // 返回：启用项交付确切 SQL 来源，禁用项只检查配置结构。非法、未知后端或 Web 默认声明拒绝整批。
 func parseAuditSinkSpec(name string, value any) (auditSinkSpec, bool, error) {
-	spec := auditSinkSpec{
-		name:   name,
-		source: "default",
-	}
-	fields, ok := value.(map[string]any)
+	fields, ok := parseNamedStoreFields(value)
 	if !ok {
 		return auditSinkSpec{}, false, ErrAuditSinkPlan
 	}
-	var enabled, webDefault bool
-	for key, value := range fields {
-		switch key {
-		case "enabled":
-			enabled, ok = value.(bool)
-		case "driver":
-			if value != nil {
-				spec.driver, ok = value.(string)
-			}
-		case "source":
-			if value != nil {
-				spec.source, ok = value.(string)
-			}
-		case "web_default":
-			webDefault, ok = value.(bool)
-		default:
-			ok = false
-		}
-		if !ok {
-			return auditSinkSpec{}, false, ErrAuditSinkPlan
-		}
-	}
-	if !enabled {
+	if !fields.enabled {
 		return auditSinkSpec{}, false, nil
 	}
-	if !validAuditSinkName(name) || !validResourceName(spec.source) || strings.TrimSpace(spec.source) != spec.source ||
-		webDefault || spec.driver != "mysql" && spec.driver != "pgsql" {
+	if !validNamedStoreName(name) || !validNamedStoreSource(fields.source) ||
+		fields.webDefault || fields.driver != "mysql" && fields.driver != "pgsql" {
 		return auditSinkSpec{}, false, ErrAuditSinkPlan
 	}
-	return spec, true, nil
-}
-
-// validAuditSinkName 业务作用：统一配置和运行时对原审计资源名的精确匹配。
-// 参数说明：
-// - name：未经归一化的审计资源名称。
-// 返回：最多 128 字节的合法非空名称时为真，首尾空白拒绝。
-func validAuditSinkName(name string) bool {
-	return len(name) <= 128 && strings.TrimSpace(name) == name && validResourceName(name)
+	return auditSinkSpec{
+		name:   name,
+		driver: fields.driver,
+		source: fields.source,
+	}, true, nil
 }
 
 // Names 业务作用：交付实际启用的事务审计身份以便宿主选择。

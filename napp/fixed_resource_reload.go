@@ -66,6 +66,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.IdempotencyStores; plan != nil {
+		if plan.specs == nil {
+			return nil, ErrIdempotencyStorePlan
+		}
+		// 保持与实际占位及响应记录共用的来源，避免同名资源在文件热更时改变幂等命名空间。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        idempotencyStoresConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

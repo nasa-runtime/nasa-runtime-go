@@ -102,7 +102,7 @@ func (p auditSinkSpec) prepare(ctx context.Context, source *SQLTransactionBindin
 // - name：启动时启用的确切名称。
 // 返回：固定原应用与原资源的业务句柄，关闭或名称不匹配时拒绝。
 func (a *Application) AuditSink(name string) (*ManagedAuditSink, error) {
-	if !validAuditSinkName(name) {
+	if !validNamedStoreName(name) {
 		return nil, ErrResourceInvalid
 	}
 	handle, err := lookupReadyInitializerHandle[namedAuditSink](a, AuditSinksInitializer, name)
@@ -121,7 +121,7 @@ func (a *Application) AuditSink(name string) (*ManagedAuditSink, error) {
 // - name：启动时启用的确切名称。
 // 返回：可在应用接流后使用的句柄，未声明依赖或名称未登记时拒绝。
 func LookupAuditSink(scope *Scope, name string) (*ManagedAuditSink, error) {
-	if !validAuditSinkName(name) {
+	if !validNamedStoreName(name) {
 		return nil, ErrResourceInvalid
 	}
 	handle, err := LookupInitializerResource[namedAuditSink](scope, AuditSinksInitializer, name)

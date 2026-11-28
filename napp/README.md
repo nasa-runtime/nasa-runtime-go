@@ -32,6 +32,8 @@
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
+`NewRedisSourcesComponent` 管理宿主提供的命名 Redis 客户端。各来源先完成实际 `PING`，依赖组件通过 `RedisSourcesResource` 借用 `RedisSources` 并使用 `Use` 按确切名称执行同步命令。应用开放后分别更新来源健康，单来源失败可以观察到降级。停机撤销新操作，等原回调退出后才关闭设置 `CloseClient` 的客户端。
+
 [HTTP客户端](../nabase/httpclient/README.md)可在Prepare创建并以精确类型命名资源提供给消费者。StopAdmission永久拒绝新增HTTP，Drain调用原Client.Close等待请求、正文、业务回调与日志真实结束；自有连接池在排干后清理，借用的传输和发现后端仍由原owner负责。HTTP消费者必须声明直接依赖并在Handle.Use内同步使用，资源借用不能代替业务门禁。
 
 `Application.Start` 在原启动正文、context回调、日志及defer实际退出后才交接逆序清理。

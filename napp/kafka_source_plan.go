@@ -197,6 +197,18 @@ func parseKafkaSource(name string, declaration map[string]any) (parsedKafkaSourc
 				return parsedKafkaSource{}, err
 			}
 			security = declared
+		case "behavior":
+			fields, ok := value.(map[string]any)
+			if !ok {
+				return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
+			}
+			for field, value := range fields {
+				instance, ok := value.(string)
+				if field != "broadcast_instance_id" || !ok || instance == "" {
+					return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
+				}
+				config.BroadcastInstanceID = instance
+			}
 		case "container":
 			var err error
 			interval, probeTopic, err = parseKafkaMonitor(value)

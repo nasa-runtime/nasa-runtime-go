@@ -18,8 +18,7 @@
 
 同一借用视图也提供 `KafkaControlledConsumer`。每次 `ControlPartitions` 都经过应用准入，再由原组执行并返回逐分区报告。即使业务仍持有此前借用的视图，应用关闭准入后也拒绝新控制。
 
-在 `KafkaConsumerBinding.Config.Broadcast` 中声明稳定广播身份时，组件在准备前冻结实际组名。就绪、重复检查和 `KafkaConsumers.Consumer` 都使用 `Config.ResolvedGroup()` 得到的实际组名。
-省略实例身份时，环境变量或进程身份在构造组件时读取一次。
+在 `KafkaConsumerBinding.Config.Broadcast` 中声明稳定广播身份时，组件在准备前冻结实际组名。省略实例身份时，优先使用该 Kafka 来源的 `behavior.broadcast_instance_id`，然后读取环境或进程身份。就绪、重复检查和 `KafkaConsumers.Consumer` 都使用来源配置与组声明解析出的实际组名。
 
 每个启用的 Kafka 来源持续更新 `kafka.<来源名>` 就绪项。`Application.IsReady`、`Application.Snapshot().Ready` 和 `Application.Admit` 都核对此证据。受管消费组重新分配时，原要求全部恢复后才重新接流。消费组意外退出会触发原应用停机。只生产的来源通过独立只读连接按期查验集群元数据，也可在 `container.readiness.producer_probe_topic` 指定一个已声明主题。`container.monitor_interval_ms` 默认 500，范围 100 至 10000 毫秒，超过三个周期没有新证据时应用撤销就绪。停机取消在途探测并等待任务退出。
 

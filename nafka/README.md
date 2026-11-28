@@ -146,7 +146,7 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 普通组和固定分区组都可以在 `ConsumerConfig.Broadcast` 中声明 `ConsumerBroadcastConfig{Scope, InstanceID}`。此时 `Group` 留空。`ResolvedGroup()` 可在启动前查询实际位点归属，固定组使用该身份读取初始提交并建立原生会话。
 
-省略 `InstanceID` 时会读取 `NASA_KAFKA_BROADCAST_INSTANCE_ID`。环境变量不存在时，使用同一进程内固定的临时身份。需要跨进程接续时请配置稳定实例身份。实际组名在建立组之前冻结，已经建立的组继续使用自己的 Kafka 提交历史。
+省略 `InstanceID` 时，先使用来源的 `SourceConfig.BroadcastInstanceID`，然后读取 `NASA_KAFKA_BROADCAST_INSTANCE_ID`。两者均未配置时，使用同一进程内固定的临时身份。需要跨进程接续时请配置稳定实例身份。可用 `SourceConfig.ResolvedConsumerGroup(config)` 查询含来源默认配置的实际组名。实际组名在建立组之前冻结，已经建立的组继续使用自己的 Kafka 提交历史。
 
 `ConsumerGroup.Position(partitions...)` 观察同一次分配的本地消费位置。已知的绝对起点和已经进入应用队列的原文会反映到 `NextOffset`，尚不确定的位置为空。消费位置可能领先于业务处理和提交。用 `KafkaAdmin.CommittedOffsets` 读取 broker 已确认的组位点。
 

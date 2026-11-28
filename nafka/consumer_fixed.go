@@ -40,7 +40,10 @@ func (s *Source) StartFixedConsumer(ctx context.Context, config ConsumerConfig, 
 	if config.Start != ConsumerLatest {
 		return nil, ErrConfig
 	}
-	group, err := config.ResolvedGroup()
+	if s == nil || s.state == nil {
+		return nil, ErrClosed
+	}
+	group, err := config.resolveGroup(s.state.broadcastInstanceID)
 	if err != nil {
 		return nil, err
 	}

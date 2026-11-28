@@ -184,7 +184,7 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 	}
 	source := s.state
 	lane := source.lanes[DefaultLane].state
-	config, err := consumerConfig(config, lane.topics)
+	config, err := consumerConfig(config, lane.topics, source.broadcastInstanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -331,9 +331,10 @@ func (s *consumerState) newConsumerClient(topics []string) (*kgo.Client, error) 
 // 参数说明：
 // - config：业务消费参数。
 // - sourceTopics：来源已冻结的主题范围。
+// - broadcastInstance：来源已冻结的默认广播实例。
 // 返回：独立的已核对配置，否则返回 ErrConfig。
-func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}) (ConsumerConfig, error) {
-	group, err := config.ResolvedGroup()
+func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}, broadcastInstance string) (ConsumerConfig, error) {
+	group, err := config.resolveGroup(broadcastInstance)
 	if err != nil ||
 		len(config.Topics) == 0 || len(config.Topics) > 256 || config.Start > ConsumerCommitted ||
 		config.Unmatched > ConsumerRecordDeadLetter || config.InvalidRecord > ConsumerRecordDeadLetter ||

@@ -172,7 +172,7 @@ func freezeKafkaConsumerBindings(plan *KafkaSourcePlan, bindings []KafkaConsumer
 	for _, binding := range bindings {
 		declaration, exists := sources[binding.Source]
 		configured := declaration.Config.Producer.Topics
-		group, groupErr := binding.Config.ResolvedGroup()
+		group, groupErr := declaration.Config.ResolvedConsumerGroup(binding.Config)
 		if !exists || declaration.ProducerProbeTopic != "" || counts[binding.Source] >= 64 || groupErr != nil ||
 			binding.Readiness.Validate() != nil || len(binding.Config.Topics) == 0 || len(binding.Config.Topics) > len(configured) {
 			return nil, ErrKafkaConsumerBinding

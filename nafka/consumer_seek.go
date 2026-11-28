@@ -17,6 +17,7 @@ var (
 
 type consumerSeek struct {
 	ctx        context.Context
+	mode       consumerSeekMode
 	targets    []consumerSeekTarget
 	assignment uint64
 	member     groupGeneration
@@ -26,7 +27,12 @@ type consumerSeek struct {
 
 type consumerSeekTarget struct {
 	coordinate ConsumerPartition
-	offset     int64
+	value      int64
+}
+
+type consumerSeekEvidence struct {
+	scope   adminOffsetScope
+	offsets map[ConsumerPartition]int64
 }
 
 // Seek 业务作用：在同一消费组 owner 内移动一个当前分区的绝对读取位置。
@@ -36,10 +42,10 @@ type consumerSeekTarget struct {
 // - offset：保留起点到事务可见末尾间的绝对位置，包含两端。
 // 返回：本地游标和该分区证据已更新。已有未结业务、组失权、保护或越界时拒绝，定位本身不提交组位点。
 func (g *ConsumerGroup) Seek(ctx context.Context, partition ConsumerPartition, offset int64) error {
-	return g.seekConsumerOffsets(ctx, []consumerSeekTarget{
+	return g.seekConsumerTargets(ctx, consumerSeekAbsolute, []consumerSeekTarget{
 		{
 			coordinate: partition,
-			offset:     offset,
+			value:      offset,
 		},
 	})
 }
@@ -50,36 +56,28 @@ func (g *ConsumerGroup) Seek(ctx context.Context, partition ConsumerPartition, o
 // - offsets：一到四千零九十六个当前分区及对应绝对位置。
 // 返回：预检全部满足且已交付原生定位时成功。任一目标预检拒绝时保持所有原游标，无 broker 组提交副作用。
 func (g *ConsumerGroup) SeekOffsets(ctx context.Context, offsets map[ConsumerPartition]int64) error {
-	if len(offsets) == 0 || len(offsets) > maxReplayPartitions {
-		return ErrConfig
+	return g.seekConsumerMap(ctx, consumerSeekAbsolute, offsets)
+}
+
+// seekConsumerTargets 业务作用：冻结操作方选择，并向单个消费 owner 交付至多一个在途定位责任。
+// 参数说明：
+// - ctx：本次全部核验与等待共用的调用方范围。
+// - mode：全部分区使用的同一原生位置选择。
+// - targets：独立的分区及绝对值或时间。
+// 返回：原 owner 的定位终态。取消先于发布时撤销整个向量。
+func (g *ConsumerGroup) seekConsumerTargets(ctx context.Context, mode consumerSeekMode, targets []consumerSeekTarget) error {
+	if g == nil || g.state == nil {
+		return ErrClosed
 	}
-	targets := make([]consumerSeekTarget, 0, len(offsets))
-	for partition, offset := range offsets {
-		targets = append(targets, consumerSeekTarget{
-			coordinate: partition,
-			offset:     offset,
-		})
+	if ctx == nil || len(targets) == 0 {
+		return ErrConfig
 	}
 	slices.SortFunc(targets, func(first, second consumerSeekTarget) int {
 		return compareKafkaPartition(first.coordinate, second.coordinate)
 	})
-	return g.seekConsumerOffsets(ctx, targets)
-}
-
-// seekConsumerOffsets 业务作用：冻结操作方位置，并向单个消费 owner 交付至多一个在途定位责任。
-// 参数说明：
-// - ctx：本次全部核验与等待共用的调用方范围。
-// - targets：按主题及分区升序的独立目标。
-// 返回：原 owner 的定位终态。取消先于发布时撤销整个向量。
-func (g *ConsumerGroup) seekConsumerOffsets(ctx context.Context, targets []consumerSeekTarget) error {
-	if g == nil || g.state == nil {
-		return ErrClosed
-	}
-	if ctx == nil {
-		return ErrConfig
-	}
-	for _, target := range targets {
-		if target.offset < 0 || !kafkaIdentity(target.coordinate.Topic, 249) || target.coordinate.Partition < 0 {
+	for index, target := range targets {
+		if target.value < 0 || !kafkaIdentity(target.coordinate.Topic, 249) || target.coordinate.Partition < 0 ||
+			index > 0 && target.coordinate == targets[index-1].coordinate {
 			return ErrConfig
 		}
 	}
@@ -92,6 +90,7 @@ func (g *ConsumerGroup) seekConsumerOffsets(ctx context.Context, targets []consu
 	s.mu.Lock()
 	job := &consumerSeek{
 		ctx:        budget,
+		mode:       mode,
 		targets:    targets,
 		assignment: s.assignment,
 		member:     s.member,
@@ -213,7 +212,7 @@ func (s *consumerState) applyPendingConsumerSeek(held *ConsumerPartition) bool {
 	}
 	s.mu.Unlock()
 
-	scope, err := s.resolveConsumerSeeks(client, job, known)
+	evidence, err := s.resolveConsumerSeeks(client, job, known)
 	if err == nil {
 		// broker 可以先于本地 rebalance 通知撤销成员，只有原协调器确认当代才允许移动游标。
 		err = verifyKafkaGroupHeartbeat(job.ctx, client, s.config.Group, job.member)
@@ -241,16 +240,25 @@ func (s *consumerState) applyPendingConsumerSeek(held *ConsumerPartition) bool {
 			err = ErrConsumerAssignment
 		}
 	}
+	if err == nil && s.fixed != nil && job.mode == consumerSeekCommitted {
+		for coordinate, offset := range evidence.offsets {
+			if s.fixedResume[coordinate].committed != offset {
+				// 固定 owner 仅能采用与本身确认历史一致的 broker 位点，外部改写不能成为新读取权威。
+				err = ErrFixedCommitChanged
+				break
+			}
+		}
+	}
 	if err != nil {
 		s.finishConsumerSeek(job, err)
 		return false
 	}
-	s.publishConsumerSeeks(client, job, scope)
+	s.publishConsumerSeeks(client, job, evidence)
 	s.finishConsumerSeek(job, nil)
 	if held == nil {
 		return false
 	}
-	_, displaced := scope.expected[*held]
+	_, displaced := evidence.scope.expected[*held]
 	return displaced
 }
 
@@ -259,8 +267,8 @@ func (s *consumerState) applyPendingConsumerSeek(held *ConsumerPartition) bool {
 // - client：同一实际消费组的 Kafka 客户端。
 // - job：所有原位置意图与共享期限。
 // - known：分区已确认的物理集群与主题身份。
-// 返回：全量可比较的原始主题和 leader 证据。任何缺项、失权或超出可见区间均拒绝全组。
-func (s *consumerState) resolveConsumerSeeks(client *kgo.Client, job *consumerSeek, known map[ConsumerPartition]consumerPositionProof) (adminOffsetScope, error) {
+// 返回：全量物理身份和已解析绝对位置。任何缺项、失权或超出可见区间均拒绝全组。
+func (s *consumerState) resolveConsumerSeeks(client *kgo.Client, job *consumerSeek, known map[ConsumerPartition]consumerPositionProof) (consumerSeekEvidence, error) {
 	scope := adminOffsetScope{
 		partitions: make(map[string][]int32),
 		expected:   make(map[ConsumerPartition]struct{}, len(job.targets)),
@@ -274,10 +282,10 @@ func (s *consumerState) resolveConsumerSeeks(client *kgo.Client, job *consumerSe
 			var err error
 			actual, err = offsetTopicIdentity(job.ctx, client, coordinate.Topic)
 			if err != nil {
-				return adminOffsetScope{}, err
+				return consumerSeekEvidence{}, err
 			}
 			if cluster != "" && cluster != actual.cluster {
-				return adminOffsetScope{}, ErrReadIdentity
+				return consumerSeekEvidence{}, ErrReadIdentity
 			}
 			cluster = actual.cluster
 			scope.topics = append(scope.topics, coordinate.Topic)
@@ -289,39 +297,49 @@ func (s *consumerState) resolveConsumerSeeks(client *kgo.Client, job *consumerSe
 			coordinate.Partition >= int32(len(actual.partitions)) ||
 			s.fixed != nil && !s.fixed.positions[coordinate].matchesIdentity(actual) {
 			// 一条分区证据不再属于原范围时，后续批量请求不能使用前面已经取得的部分物理信息。
-			return adminOffsetScope{}, ErrReadIdentity
+			return consumerSeekEvidence{}, ErrReadIdentity
 		}
 		scope.partitions[coordinate.Topic] = append(scope.partitions[coordinate.Topic], coordinate.Partition)
 		scope.expected[coordinate] = struct{}{}
 	}
 	beginnings, err := scope.readAdminOffsetVector(job.ctx, client, -2, OffsetReadCommitted)
 	if err != nil {
-		return adminOffsetScope{}, err
+		return consumerSeekEvidence{}, err
 	}
 	ends, err := scope.readAdminOffsetVector(job.ctx, client, -1, OffsetReadCommitted)
 	if err != nil {
-		return adminOffsetScope{}, err
+		return consumerSeekEvidence{}, err
+	}
+	offsets, err := s.selectSeekOffsets(client, job, scope, beginnings, ends)
+	if err != nil {
+		return consumerSeekEvidence{}, err
 	}
 	for _, target := range job.targets {
-		if target.offset < beginnings[target.coordinate] || target.offset > ends[target.coordinate] {
-			return adminOffsetScope{}, ErrConsumerSeekOffset
+		coordinate := target.coordinate
+		offset, found := offsets[coordinate]
+		if !found || offset < beginnings[coordinate] || offset > ends[coordinate] {
+			return consumerSeekEvidence{}, ErrConsumerSeekOffset
 		}
 	}
 	for _, topic := range scope.topics {
 		if err := verifyOffsetTopic(job.ctx, client, topic, scope.identity[topic]); err != nil {
-			return adminOffsetScope{}, err
+			return consumerSeekEvidence{}, err
 		}
 	}
-	return scope, nil
+	return consumerSeekEvidence{
+		scope:   scope,
+		offsets: offsets,
+	}, nil
 }
 
 // publishConsumerSeeks 业务作用：在原组锁和 rebalance 门禁内一次应用已验证向量，并更新各目标读取代次。
 // 参数说明：
 // - client：仍持有原生协调权威的当前客户端。
 // - job：已核实的绝对定位请求。
-// - scope：本轮已经复验的全部物理主题和目标分区。
+// - evidence：本轮已经复验的全部物理主题、目标分区和绝对位置。
 // 返回：本地游标更新，目标旧交付失效。原 broker 组提交及其它分区进度不变。
-func (s *consumerState) publishConsumerSeeks(client *kgo.Client, job *consumerSeek, scope adminOffsetScope) {
+func (s *consumerState) publishConsumerSeeks(client *kgo.Client, job *consumerSeek, evidence consumerSeekEvidence) {
+	scope := evidence.scope
 	native := make(map[string]map[int32]kgo.EpochOffset, len(scope.topics))
 	for _, topic := range scope.topics {
 		native[topic] = make(map[int32]kgo.EpochOffset, len(scope.partitions[topic]))
@@ -330,7 +348,7 @@ func (s *consumerState) publishConsumerSeeks(client *kgo.Client, job *consumerSe
 		coordinate := target.coordinate
 		native[coordinate.Topic][coordinate.Partition] = kgo.EpochOffset{
 			Epoch:  scope.identity[coordinate.Topic].partitions[coordinate.Partition].epoch,
-			Offset: target.offset,
+			Offset: evidence.offsets[coordinate],
 		}
 	}
 	// 全部 native 坐标已经证实属于当前成员，一次移动后还须清理目标旧证据再释放交付门禁。
@@ -350,7 +368,7 @@ func (s *consumerState) publishConsumerSeeks(client *kgo.Client, job *consumerSe
 			delete(s.progress, coordinate)
 		}
 		position := consumerPositionProof{
-			offset:    target.offset,
+			offset:    evidence.offsets[coordinate],
 			clusterID: identity.cluster,
 			topicID:   identity.topicID,
 			seekEpoch: s.nextPositions[coordinate].seekEpoch + 1,
@@ -359,7 +377,7 @@ func (s *consumerState) publishConsumerSeeks(client *kgo.Client, job *consumerSe
 		if s.fixed != nil {
 			// 固定恢复使用已执行的新游标，仍须用旧 broker 提交证实间隔内没有其它 owner 改写。
 			fixed := s.fixedResume[coordinate]
-			fixed.offset = target.offset
+			fixed.offset = evidence.offsets[coordinate]
 			fixed.leaderEpoch = native[coordinate.Topic][coordinate.Partition].Epoch
 			s.fixedResume[coordinate] = fixed
 		}

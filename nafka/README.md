@@ -134,6 +134,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `ConsumerGroup.SeekOffsets(ctx, offsets)` 在同一 owner 和截止时间内验证一批绝对目标，然后交给原生客户端一次定位。任一目标未分配、位置越界或还有未结责任时，全批在移动前拒绝。其它分区的缓冲、回调及确认继续使用原进度。
 
+`SeekToBeginning` 和 `SeekToEnd` 分别使用当前保留起点和事务可见末尾。`SeekToTimestamp` 使用各分区的 Unix 毫秒时间，broker 明确无匹配时定位到该分区的稳定末尾。`SeekToCommitted` 查询组已稳定提交的位点，任一目标无历史时返回 `ErrConsumerSeekCommitMissing` 并维持原位置。
+
 普通订阅组遇到确定的临时会话故障时，先撤销旧分配，等待旧会话的提交、死信和业务回调实际结束，再重建连接。原组句柄保持有效，等待期间就绪为 `ConsumerReadyRecovering`。重建优先使用 Kafka 的实际提交。使用 `ConsumerLatest` 时，首次以实际主题代次和已提交数据末尾冻结无提交分区的起点，之后没有提交仍从原位置接续，未确认记录可能再次交付。恢复预算和退避可用 `ConsumerConfig.Recovery` 配置，默认五分钟内至多十次，基准退避从三秒递增至一分钟。预算耗尽返回 `ErrConsumerRecoveryExhausted`。认证、权限、无效位点或提交结果未知会停止原组。
 
 `group.Next(ctx)` 返回当前 assignment 的已提交原文。队列分别受 `MaxRecords` 和 `MaxBytes` 限制，交给业务后仍受 `MaxPending` 处理记录额度约束。分区失权时释放旧缓冲。`group.Snapshot()` 返回入组状态、当前分区和分配代次。Kafka 自动提交关闭。`group.Close(ctx)` 由当前 owner 发起离组并等待原客户端真正退出。来源关闭时也会等待所拥有的消费组退出。

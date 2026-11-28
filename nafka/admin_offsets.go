@@ -254,6 +254,20 @@ func (s adminOffsetScope) readAdminWatermark(ctx context.Context, client *kgo.Cl
 // - isolation：普通日志位置或已提交记录的可见边界。
 // 返回：全部经原分片与坐标复验的位置，任何缺项或原生错误拒绝整批。
 func (s adminOffsetScope) readAdminOffsetVector(ctx context.Context, client *kgo.Client, selector int64, isolation OffsetIsolation) (map[ConsumerPartition]int64, error) {
+	request := s.adminOffsetRequest(selector, isolation)
+	result, err := readKafkaOffsetVector(ctx, client, request, selector)
+	if err != nil {
+		return nil, kafkaAdminError(err)
+	}
+	return result, nil
+}
+
+// adminOffsetRequest 业务作用：为所有实际目标生成绑定 leader 代次的原生位置查询。
+// 参数说明：
+// - selector：所用的公共边界或时间选择值。
+// - isolation：Kafka 查询的读取隔离级别。
+// 返回：可用于完整物理范围核验的原生请求。
+func (s adminOffsetScope) adminOffsetRequest(selector int64, isolation OffsetIsolation) *kmsg.ListOffsetsRequest {
 	request := kmsg.NewPtrListOffsetsRequest()
 	request.IsolationLevel = int8(isolation)
 	for _, name := range s.topics {
@@ -268,11 +282,7 @@ func (s adminOffsetScope) readAdminOffsetVector(ctx context.Context, client *kgo
 		}
 		request.Topics = append(request.Topics, topic)
 	}
-	result, err := readKafkaOffsetVector(ctx, client, request, selector)
-	if err != nil {
-		return nil, kafkaAdminError(err)
-	}
-	return result, nil
+	return request
 }
 
 // readAdminCommitted 业务作用：只向组协调器读取稳定提交证据，在原期限内等待交易位点完成裁决。

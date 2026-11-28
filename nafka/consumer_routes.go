@@ -292,6 +292,8 @@ func (g *ConsumerGroup) dispatchRecord(ctx context.Context, record ConsumerRecor
 			return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, err)
 		case ErrPassthroughHalt:
 			return record, g.applyDispatchPolicy(handlerContext, assignment, record, ConsumerRecordHalt, DeadLetterInvalidRecord, err)
+		case ErrPassthroughFatal:
+			return record, s.stopPassthroughGroup(handlerContext, assignment, record)
 		}
 		if errors.Is(err, ErrPayloadFormat) || errors.Is(err, ErrPayloadDecoding) {
 			return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, err)

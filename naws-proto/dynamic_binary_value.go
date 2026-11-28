@@ -53,7 +53,7 @@ func (f compiledSchemaField) readWireContent(typ SchemaType, bytes []byte, budge
 	case SchemaBytes:
 		return SchemaBytesValue(slices.Clone(bytes)), nil
 	case SchemaMessage:
-		return f.nested.readTaggedObject(bytes, budget)
+		return f.nested.readBinaryObject(bytes, budget)
 	case SchemaList:
 		return f.readWireList(typ, bytes, budget)
 	default:
@@ -151,7 +151,7 @@ func (f compiledSchemaField) writeWireContent(typ SchemaType, value SchemaValue,
 		}
 	case SchemaMessage:
 		if child, ok := value.(SchemaObject); ok {
-			return f.nested.writeTaggedObject(child, out, budget)
+			return f.nested.writeBinaryObject(child, out, budget)
 		}
 	case SchemaList:
 		if values, ok := value.(SchemaListValue); ok {

@@ -182,6 +182,29 @@ grouped_caches:
 
 `GetOrLoadGroupedCacheJSON` 提供类型化读取与回填。与业务 JSON 类型不匹配的缓存值触发同一套单飞和回源，合法的空列表或可空值照常命中。同一 Redis 字段的使用者须约定兼容的业务类型和 JSON 表达。
 
+## 应用受管 Hystrix
+
+```yaml
+hystrix:
+  enabled: true
+  max_commands: 64
+  context_path: /api
+  isolation:
+    "/reports/":
+      max_concurrent: 8
+      timeout_ms: 1500
+  commands:
+    export:
+      group: reports
+      max_concurrent: 2
+      timeout_ms: 800
+      tps_weight: 1
+```
+
+`ConfigSnapshot.HystrixPlan(ctx)` 冻结命令、路由与进程级目录容量。使用 `Initializer()` 装配 Service，用 `BatchInitializer()` 装配有限 Batch。Service 在接流前复验原命令代次，运行期持续观察其关键就绪。停机先关闭应用准入，再等待命令正文及周期观察都真实退出。将计划填入 `FileConfigRequestStartupResources.Hystrix` 后，配置变化需要重启。
+
+通过 `Application.HystrixCommand(name)` 得到可执行命令，用 `Run` 或 `Handler` 包装原业务。用 `Application.HystrixDispatch(next)` 按路由模板应用隔离。声明 `HystrixInitializer` 依赖的初始化器可以预先调用 `LookupHystrixCommand` 或 `LookupHystrixDispatch` 绑定同代能力，业务须等应用接流。命令和路由规则的额度共享同一个进程级目录。[Hystrix 执行边界](../hystrix/README.md)
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

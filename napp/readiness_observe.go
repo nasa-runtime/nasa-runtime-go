@@ -15,6 +15,18 @@ func (c ReadinessContributor) Observe(state DependencyState, reason ReadinessRea
 	return c.observeReadiness(state, reason, time.Time{})
 }
 
+// refreshStartupHealth 业务作用：在关键资源权威仍被保护时刷新最终接流证据，不延长外部租约。
+// 参数说明：
+// - state：当前保护范围内复验的依赖状态。
+// - reason：对应的固定原因分类。
+// 返回：无。只更新原登记内存，在接流锁内不执行 I/O 或同步日志。
+func (c ReadinessContributor) refreshStartupHealth(state DependencyState, reason ReadinessReason) {
+	registry := c.registry
+	registry.mu.Lock()
+	registry.entries[c.index].advanceReadiness(state, reason, time.Now())
+	registry.mu.Unlock()
+}
+
 // ObserveReadyUntil 业务作用：发布附带绝对单调期限的就绪证据，读取端独立拒绝已经过期的权威。
 // 参数说明：
 // - deadline：携带Go单调部分的time.Now派生时刻，最远365天；应传入原权威的最早失效时刻。

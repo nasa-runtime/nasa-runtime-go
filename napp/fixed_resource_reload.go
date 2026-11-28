@@ -99,6 +99,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.Hystrix; plan != nil {
+		if plan.commands == nil {
+			return nil, ErrHystrixPlan
+		}
+		// 保留本代全局命令和路由配置，换代必须经过当前业务与观察退出。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        hystrixConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

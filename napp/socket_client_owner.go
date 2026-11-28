@@ -187,31 +187,19 @@ func (o *socketClientsOwner) connect(ctx context.Context, client *naws.Client) e
 func (e *socketClientEntry) guardActivation(publish func() error) error {
 	if !e.critical {
 		state, reason := socketClientHealth(e.client.Observation(), false)
-		e.refreshStartupHealth(state, reason)
+		e.health.refreshStartupHealth(state, reason)
 		return publish()
 	}
 	err := e.client.WithAuthenticatedConnection(func() error {
-		e.refreshStartupHealth(DependencyReady, ReadinessHealthy)
+		e.health.refreshStartupHealth(DependencyReady, ReadinessHealthy)
 		return publish()
 	})
 	if err == naws.ErrClientDisconnected {
 		// 旧认证材料不能让已经失去收发资格的关键连接为本代应用开放业务。
-		e.refreshStartupHealth(DependencyNotReady, ReadinessUnavailable)
+		e.health.refreshStartupHealth(DependencyNotReady, ReadinessUnavailable)
 		return ErrSocketClientReadiness
 	}
 	return err
-}
-
-// refreshStartupHealth 业务作用：把准备阶段的证据刷新到当前接流裁决时刻，避免把久未采样的状态当作当前认证。
-// 参数说明：
-// - state：由本次连接保护或可选连接观察得出的当前状态。
-// - reason：对应的有限原因。
-// 返回：无返回值。仅更新本项内存，不在关键连接锁内执行日志。
-func (e *socketClientEntry) refreshStartupHealth(state DependencyState, reason ReadinessReason) {
-	registry := e.health.registry
-	registry.mu.Lock()
-	registry.entries[e.health.index].advanceReadiness(state, reason, time.Now())
-	registry.mu.Unlock()
 }
 
 // monitor 业务作用：在应用开放后连续观察实际连接，区分可重连的失联与关键所有者永久退出。

@@ -525,11 +525,17 @@ func (c *Command) recordHTTP(status int, latency time.Duration) {
 // 返回：中间件；限时模式缓冲响应，不支持流式端点。
 func Middleware(opts Options) func(http.Handler) http.Handler {
 	cmd := NewCommand(opts)
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			cmd.runHTTP(w, r, next)
-		})
-	}
+	return cmd.Handler
+}
+
+// Handler 业务作用：将 HTTP 处理器接到当前已配置命令的原执行与统计边界。
+// 参数说明：
+// - next：原业务 HTTP 处理器。限时模式需要完整缓冲其响应。
+// 返回：绑定此命令的 HTTP 入口，容量、等待和关闭拒绝沿同一命令生效。
+func (c *Command) Handler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c.runHTTP(w, r, next)
+	})
 }
 
 // ── 拒绝/超时响应 ──

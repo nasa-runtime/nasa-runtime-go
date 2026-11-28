@@ -28,7 +28,7 @@
 
 ## 生命周期与观测
 
-`StartManagedRuntime` 独占进程级命令目录和集中周期观察。目录默认 256 项，可配置为 1 至 4096。`runtime.Command(options)` 按原名称注册命令，重复或超量返回错误。现有 `NewCommand` 和 `Middleware` 在受管期间同样归入当前目录。受管入口拒绝的命令在执行时返回错误或 HTTP 503。
+`StartManagedRuntime` 独占进程级命令目录和集中周期观察。目录默认 256 项，可配置为 1 至 4096。`runtime.Command(options)` 按名称和分组注册命令，每项最多 128 字节，重复或超量返回错误。`NewCommand` 和 `Middleware` 在受管期间同样归入当前目录。受管入口拒绝的命令在执行时返回错误或 HTTP 503。
 
 `ManagedRuntimeOptions.Isolation` 与 `ContextPath` 固定本代路由规则。命中规则后，已匹配的 chi 业务模板拥有独立的并发与统计，缺少宿主模板时使用规则模式。同一模板内的动态 ID 共用一个命令。`runtime.Dispatch(next)` 固定当前代，`Dispatch(next)` 每次请求取得当时的全局表。运行时关闭时，已保存的原代入口返回 503。受管规则路径最多 512 字节，每条规则最多 65536 个并发及 3600000 毫秒等待。
 

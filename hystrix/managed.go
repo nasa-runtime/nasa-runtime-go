@@ -41,7 +41,7 @@ type ManagedRuntime struct {
 type managedRuntimeState struct {
 	mu           sync.Mutex
 	limit        int
-	commands     map[string]*Command
+	commands     map[managedCommandIdentity]*Command
 	routes       *isolationTable
 	active       int
 	stopped      bool
@@ -55,6 +55,11 @@ type managedRuntimeState struct {
 type managedActivity struct {
 	owner *managedRuntimeState
 	refs  atomic.Int32
+}
+
+type managedCommandIdentity struct {
+	name  string
+	group string
 }
 
 // managedCommandOwner 与全局命令目录共用 registryMu，独立构造和换代不能交错交付。
@@ -90,7 +95,7 @@ func StartManagedRuntime(options ManagedRuntimeOptions) (*ManagedRuntime, error)
 	}
 	state := &managedRuntimeState{
 		limit:        limit,
-		commands:     make(map[string]*Command),
+		commands:     make(map[managedCommandIdentity]*Command),
 		routes:       table,
 		stop:         make(chan struct{}),
 		idle:         make(chan struct{}),
@@ -134,12 +139,20 @@ func (s *managedRuntimeState) register(options Options) (*Command, *managedActiv
 	if managedCommandOwner != s {
 		return nil, nil, ErrManagedClosed
 	}
-	if options.Name == "" || len(options.Name) > 512 || strings.TrimSpace(options.Name) != options.Name ||
-		len(options.Group) > 512 || options.MaxConcurrent < 0 || options.MaxConcurrent > 65_536 ||
+	if options.Group == "" {
+		options.Group = "default"
+	}
+	if options.Name == "" || len(options.Name) > 128 || strings.TrimSpace(options.Name) != options.Name ||
+		len(options.Group) > 128 || strings.TrimSpace(options.Group) != options.Group ||
+		options.MaxConcurrent < 0 || options.MaxConcurrent > 65_536 ||
 		options.Timeout < 0 || options.Timeout > time.Hour {
 		return nil, nil, ErrManagedConfiguration
 	}
-	if _, duplicate := s.commands[options.Name]; duplicate || len(s.commands) >= s.limit {
+	identity := managedCommandIdentity{
+		name:  options.Name,
+		group: options.Group,
+	}
+	if _, duplicate := s.commands[identity]; duplicate || len(s.commands) >= s.limit {
 		return nil, nil, ErrManagedDirectory
 	}
 	activity, err := s.admit()
@@ -149,7 +162,7 @@ func (s *managedRuntimeState) register(options Options) (*Command, *managedActiv
 	target := allocateCommand(options)
 	target.managed = s
 	// 发布后持有构造及观察责任，真实结束前旧代不能释放全局目录。
-	s.commands[options.Name] = target
+	s.commands[identity] = target
 	registry = append(registry, target)
 	return target, activity, nil
 }
@@ -164,6 +177,26 @@ func (r *ManagedRuntime) IsRunning() bool {
 	r.state.mu.Lock()
 	defer r.state.mu.Unlock()
 	return !r.state.stopped
+}
+
+// WithRunning 业务作用：在本代准入仍有效时，持有相同权威完成宿主的短时发布。
+// 参数说明：
+// - publish：同步内存发布动作，不阻塞、不执行 I/O，也不重新进入本运行时。
+// 返回：原发布结果。观察已退出、关闭或参数非法时拒绝执行发布。
+func (r *ManagedRuntime) WithRunning(publish func() error) error {
+	if publish == nil {
+		return ErrManagedConfiguration
+	}
+	if r == nil || r.state == nil {
+		return ErrManagedClosed
+	}
+	r.state.mu.Lock()
+	defer r.state.mu.Unlock()
+	if r.state.stopped {
+		// 同一代已撤权后不允许本次发布给宿主新的接流证据。
+		return ErrManagedClosed
+	}
+	return publish()
 }
 
 // StopAdmission 业务作用：永久撤销原代准入并通知周期任务退出。

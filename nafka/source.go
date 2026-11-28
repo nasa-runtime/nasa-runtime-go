@@ -74,6 +74,13 @@ type SourceSnapshot struct {
 	Closed  bool
 }
 
+// ProducerLaneLimits 描述物理生产通道生效的队列和记录准入上限。
+type ProducerLaneLimits struct {
+	MaxRecords     int
+	MaxBytes       int
+	MaxRecordBytes int
+}
+
 // ProducerLane 是来源固定的发布句柄，生命周期由 Source 管理。
 type ProducerLane struct {
 	producer *Producer
@@ -85,6 +92,25 @@ type ProducerLane struct {
 func (c SourceConfig) Validate() error {
 	_, err := planSource(c)
 	return err
+}
+
+// ProducerLimits 业务作用：为上层装配提供每个物理通道实际生效的容量，不重复解释继承和命名覆盖。
+// 参数说明: 无。
+// 返回：包括默认通道在内的独立容量表。来源配置非法时拒绝，不构造客户端或访问 broker。
+func (c SourceConfig) ProducerLimits() (map[string]ProducerLaneLimits, error) {
+	plan, err := planSource(c)
+	if err != nil {
+		return nil, err
+	}
+	limits := make(map[string]ProducerLaneLimits, len(plan.lanes))
+	for name, lane := range plan.lanes {
+		limits[name] = ProducerLaneLimits{
+			MaxRecords:     lane.MaxRecords,
+			MaxBytes:       lane.MaxBytes,
+			MaxRecordBytes: lane.MaxRecordBytes,
+		}
+	}
+	return limits, nil
 }
 
 // NewSource 业务作用：冻结同一来源的主题范围和生产 lane，每条 lane 拥有独立 Kafka 客户端及队列。

@@ -21,6 +21,21 @@ type DeadLetterConfig struct {
 	MaxEvidenceBytes int
 }
 
+// EvidenceLimit 业务作用：确认单个组接管的死信证据至少覆盖原消费缓冲的准入容量。
+// 参数说明：
+// - consumerBytes：当前组实际生效的消费缓冲字节上限。
+// 返回：生效的单组证据容量。未明确设置时沿用消费缓冲，证据不足或超过可接管上限时拒绝。
+func (c DeadLetterConfig) EvidenceLimit(consumerBytes int) (int, error) {
+	limit := c.MaxEvidenceBytes
+	if limit == 0 {
+		limit = consumerBytes
+	}
+	if consumerBytes < 1 || limit < consumerBytes || limit > maxCommittedPageBytes {
+		return 0, ErrConfig
+	}
+	return limit, nil
+}
+
 type deadLetterPlan struct {
 	suffix string
 	lane   *producerState
@@ -81,11 +96,9 @@ func freezeDeadLetter(lanes map[string]*Producer, consumer ConsumerConfig, topic
 	if lane == nil {
 		return nil, ErrLane
 	}
-	if options.MaxEvidenceBytes == 0 {
-		options.MaxEvidenceBytes = consumer.MaxBytes
-	}
-	if options.MaxEvidenceBytes < consumer.MaxBytes || options.MaxEvidenceBytes > maxCommittedPageBytes {
-		return nil, ErrConfig
+	limit, err := options.EvidenceLimit(consumer.MaxBytes)
+	if err != nil {
+		return nil, err
 	}
 	if err := validateDeadLetterTopics(consumer.Topics, topics, options.Suffix); err != nil {
 		return nil, err
@@ -93,7 +106,7 @@ func freezeDeadLetter(lanes map[string]*Producer, consumer ConsumerConfig, topic
 	return &deadLetterPlan{
 		suffix: options.Suffix,
 		lane:   lane.state,
-		limit:  options.MaxEvidenceBytes,
+		limit:  limit,
 	}, nil
 }
 

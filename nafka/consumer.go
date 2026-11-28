@@ -27,6 +27,8 @@ const (
 	ConsumerCommitted
 )
 
+const defaultConsumerMaxBytes = 8 << 20
+
 // ConsumerConfig 确定当前来源的唯一消费组、订阅范围、起点和原文队列容量。
 type ConsumerConfig struct {
 	Group         string
@@ -297,7 +299,10 @@ func (s *consumerState) newConsumerClient() (*kgo.Client, error) {
 		start = kgo.NewOffset().AtCommitted()
 	}
 	networkTimeout := min(10*time.Second, lane.config.RequestTimeout)
-	fetchBytes := int32(max(64<<10, min(4<<20, config.MaxBytes)))
+	fetchBytes, err := config.PartitionFetchLimit()
+	if err != nil {
+		return nil, err
+	}
 	options := []kgo.Opt{
 		kgo.ClientID("nasa-" + s.source.name + "-consumer"),
 		kgo.ConsumerGroup(config.Group),
@@ -310,8 +315,8 @@ func (s *consumerState) newConsumerClient() (*kgo.Client, error) {
 		// 一个历史提交位置失效后不得自动跳到其他位置，留给业务决定如何恢复。
 		kgo.ConsumeResetOffset(kgo.NoResetOffset()),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
-		kgo.FetchMaxBytes(fetchBytes),
-		kgo.FetchMaxPartitionBytes(fetchBytes),
+		kgo.FetchMaxBytes(int32(fetchBytes)),
+		kgo.FetchMaxPartitionBytes(int32(fetchBytes)),
 		kgo.FetchMaxWait(200 * time.Millisecond),
 		kgo.MaxConcurrentFetches(1),
 		kgo.BrokerMaxReadBytes(72 << 20),
@@ -335,6 +340,20 @@ func (s *consumerState) newConsumerClient() (*kgo.Client, error) {
 	return newKafkaClient(lane.config, options...)
 }
 
+// PartitionFetchLimit 业务作用：为消费客户端及上层主题装配提供相同的单次分区拉取字节设置。
+// 参数说明: 无。
+// 返回：按实际消费缓冲配置计算的原生拉取额度。缓冲容量非法时拒绝；额度不构成消费缓冲或 broker 单批硬上限。
+func (c ConsumerConfig) PartitionFetchLimit() (int, error) {
+	capacity := c.MaxBytes
+	if capacity == 0 {
+		capacity = defaultConsumerMaxBytes
+	}
+	if capacity < 64 || capacity > maxCommittedPageBytes {
+		return 0, ErrConfig
+	}
+	return max(64<<10, min(4<<20, capacity)), nil
+}
+
 // consumerConfig 业务作用：冻结来源允许的订阅表和真实 group.id，拒绝可能被原生客户端改写的身份。
 // 参数说明：
 // - config：业务消费参数。
@@ -355,7 +374,7 @@ func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}, def
 		config.MaxRecords = 256
 	}
 	if config.MaxBytes == 0 {
-		config.MaxBytes = 8 << 20
+		config.MaxBytes = defaultConsumerMaxBytes
 	}
 	if config.MaxPending == 0 {
 		config.MaxPending = 256

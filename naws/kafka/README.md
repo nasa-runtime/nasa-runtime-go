@@ -30,6 +30,8 @@
 
 用 `NewKafkaDataPublisher(control, topic, lane, policy)` 从同一 Kafka 来源绑定独立业务主题和生产通道，再将通知器和数据发布器交给 `ServerBuilder.Cluster` 与 `ServerBuilder.ClusterDataPublisher`。装配时核对两者的控制实例和节点名称。数据发布保留原始正文，将路由和来源写入固定头，以本节点作为 Kafka key。控制流继续使用控制主题。宿主应先让数据消费组获得所需分配，再开放跨节点业务。集群快照区分数据面满载、关闭和路由拒绝的累计次数。
 
+`DefaultRuntimeConfig(node)` 提供独立控制组和必需的来源身份策略。`RuntimeConfig.Validate(source, contract)` 在创建 Kafka 客户端前核对控制组与数据组、各实际生产通道、主题与消息容量。空 `DataGroup` 使用数据主题、节点和来源的广播实例身份派生；稳定组应为每个节点显式分配独立名称。`DeadLetterSuffix` 启用时为控制与数据分别声明死信主题，死信可与数据共用通道。只读生产契约要求各使用的通道显式声明队列条数、字节数和单条记录上限。`KafkaQueueBudgetBytes` 核算全部来源生产队列以及每组可保留的死信证据；进程内存另受消费缓冲、协议和 SDK 开销影响。
+
 ## 主题契约
 
 `TopicContract` 声明不同的控制、数据及死信主题。调用 `Enforce` 核对实际分区、副本和主题配置后，宿主才能启动相关消费组。控制主题的保留时间至少覆盖三个完整 presence 周期。所有主题必须支持记录、路由头及固定协议预算。

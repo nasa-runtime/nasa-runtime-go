@@ -142,6 +142,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `ConsumerGroup.Pause(partitions...)` 暂停当前分配中的新交付，无参数时作用于调用当时的全部分区。已经开始的业务及提交继续，暂停期间留在队列的记录可在恢复后处理。原拉取循环保留操作方和内部保护各自的暂停原因。`Resume(partitions...)` 只解除操作方暂停，容量、重试、死信和失权保护继续生效。`Snapshot().PausedPartitions` 列出当前分配上的操作方暂停。原 owner 重新取得相同分区时保留对应暂停，新取得的其他分区按自身状态运行。
 
+广播消费可通过 `BroadcastGroup(scope, instanceID)` 派生 `ConsumerConfig.Group`。使用相同作用域和稳定实例身份重建组时，继续读取该组已提交的位置。同一作用域下，不同实例身份使用独立组。两个输入须为 1 到 4096 字节的有效 UTF-8，无控制字符和首尾 ASCII 空格。编码保留精确字节，生成的组名至多 255 个 ASCII 字节。
+
 `ConsumerGroup.Position(partitions...)` 观察同一次分配的本地消费位置。已知的绝对起点和已经进入应用队列的原文会反映到 `NextOffset`，尚不确定的位置为空。消费位置可能领先于业务处理和提交。用 `KafkaAdmin.CommittedOffsets` 读取 broker 已确认的组位点。
 
 `NextBatch(ctx, ConsumerBatchLimits)` 从当前队列取得同一分区已可交付的有界原文批。第一条可用时即可返回，记录数、原文字节及既有确认额度共同限制批次。首条超过本次字节额度时保留原队列。业务成功后用 `AcknowledgeBatch` 一次确认整批仍有效的原凭据，再通过 `Commit` 提交安全前缀。

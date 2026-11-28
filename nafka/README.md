@@ -28,6 +28,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `source.Close(ctx)` 先停止全部已借出 lane 的准入，随后等待所有客户端真正退出。某条 lane 等待 broker 时，其余 lane 可独立继续排干。`source.Snapshot()` 按名称提供各 lane 的进度。
 
+`NewProducerMetricsReader(lanes...)` 把选定的生产通道接入 `nametrics-core` 或 `nametrics-http`。独立生产者可调用 `Producer.MetricsReader()`。指标带固定 `source` 和 `lane` 标签，确认与未确认计数再带已声明的 `topic`。`producer_lane_in_flight` 是尚由通道持有的投递数，`producer_lane_queue_utilization` 是记录额度占用百分比。`publish_admission_rejected_total` 区分记录、字节和原生缓冲额度，`published_total` 使用 broker 的真实确认。`publish_failed_total` 记录结束时未取得的确认，实际远端结果仍未知时同时增加 `publish_delivery_unknown_total`。等待者取消只结束本次等待。采集只读本地账本，通道关闭后仍可读取累计结果。
+
 ## 显式选择 Kafka 来源
 
 `NewSources` 接受 `map[string]SourceConfig`，每个键固定一个来源的身份、broker、允许主题及 lane。`sources.Source("billing")` 返回绑定到该来源的业务句柄。`sources.Default()` 查找显式命名为 `default` 的来源，缺失时返回 `ErrSource`。来源故障只影响向该来源提交的记录，不会把同名主题发送到另一个来源。

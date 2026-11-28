@@ -83,6 +83,7 @@ type producerState struct {
 	mu      sync.Mutex
 	status  ProducerSnapshot
 	pending map[*deliveryState]struct{}
+	metrics producerMetricCounts
 	drained chan struct{}
 	done    chan struct{}
 }
@@ -203,7 +204,11 @@ func (s *producerState) enqueuePrepared(ctx context.Context, size int, freeze fu
 		err = ErrClosed
 	case ctx.Err() != nil:
 		err = ctx.Err()
-	case len(s.pending) >= s.config.MaxRecords || size > s.config.MaxBytes-s.status.PendingBytes:
+	case size > s.config.MaxBytes-s.status.PendingBytes:
+		incrementProducerMetric(&s.metrics.rejected[producerRejectBytes])
+		err = ErrCapacity
+	case len(s.pending) >= s.config.MaxRecords:
+		incrementProducerMetric(&s.metrics.rejected[producerRejectRecords])
 		err = ErrCapacity
 	default:
 		// 收据在接管时即进入账本，屏障可捕获仍在复制数据的记录。
@@ -219,9 +224,10 @@ func (s *producerState) enqueuePrepared(ctx context.Context, size int, freeze fu
 	// 交付期限从实际接管开始；Kafka 记录中的历史事件时间必须原样发送，不能用来计算本次交付预算。
 	accepted, cancel := context.WithTimeout(context.Background(), s.config.DeliveryTimeout)
 	wire := freeze()
+	topic := wire.Topic
 	s.client.TryProduce(accepted, wire, func(delivered *kgo.Record, err error) {
 		cancel()
-		s.finish(delivery, size, delivered, err)
+		s.finish(delivery, size, topic, delivered, err)
 	})
 	return &Receipt{state: delivery}, nil
 }
@@ -230,27 +236,39 @@ func (s *producerState) enqueuePrepared(ctx context.Context, size int, freeze fu
 // 参数说明：
 // - delivery：本条记录的独立收据状态。
 // - size：本次真实占用的数据字节数。
+// - topic：原准入的固定主题，用于复验确认坐标并归属指标。
 // - record：Kafka 客户端填回的记录与分区坐标。
 // - err：客户端报告的投递结果。
 // 返回：无返回值。发布不可变收据，必要时通知关闭流程全部在途记录已经结束。
-func (s *producerState) finish(delivery *deliveryState, size int, record *kgo.Record, err error) {
+func (s *producerState) finish(delivery *deliveryState, size int, topic string, record *kgo.Record, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	counts := s.metrics.byTopic[topic]
 	switch {
-	case err == nil && record.Partition >= 0 && record.Offset >= 0:
+	case err == nil && record != nil && record.Topic == topic && record.Partition >= 0 && record.Offset >= 0:
 		delivery.result = Delivery{
 			Topic:     record.Topic,
 			Partition: record.Partition,
 			Offset:    record.Offset,
 		}
 		s.status.Confirmed++
+		incrementProducerMetric(&counts.confirmed)
 	case errors.Is(err, kgo.ErrMaxBuffered):
 		delivery.err = ErrCapacity
 		s.status.Unconfirmed++
+		incrementProducerMetric(&s.metrics.rejected[producerRejectNative])
 	default:
 		// SDK 错误不证明所有先前请求都未写入，不能据此生成成功坐标或安全重试信号。
 		delivery.err = ErrDeliveryUnknown
 		s.status.Unconfirmed++
+		incrementProducerMetric(&counts.unconfirmed)
+		incrementProducerMetric(&s.metrics.unknown)
+	}
+	if counts != (producerTopicCounts{}) {
+		if s.metrics.byTopic == nil {
+			s.metrics.byTopic = make(map[string]producerTopicCounts)
+		}
+		s.metrics.byTopic[topic] = counts
 	}
 	delete(s.pending, delivery)
 	s.status.PendingBytes -= size

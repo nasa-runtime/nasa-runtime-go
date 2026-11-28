@@ -205,10 +205,10 @@ func (c *Client) SendToEndpoint(event string, payload []byte, endpoints ...strin
 	return c.SendMessage(m)
 }
 
-// dispatch 业务作用：按照线协议事件顺序交付已解析的消息，保持回调各自的异常边界。
+// dispatch 业务作用：按线协议事件顺序交付独立消息，使回调可变更自己的输入而不影响其他接收者。
 // 参数说明：
 // - msg：已经从当前认证连接接管的业务消息。
-// 返回：无返回值。按事件找到的同步回调逐个运行，单个回调异常由客户端记录。
+// 返回：无返回值。按事件找到的同步回调分别持有完整副本，单个回调异常由客户端记录。
 func (c *Client) dispatch(msg *naws_proto.Message) {
 	if len(msg.Events) == 0 {
 		return
@@ -226,7 +226,7 @@ func (c *Client) dispatch(msg *naws_proto.Message) {
 	c.mu.Unlock()
 	for _, cb := range cbs {
 		c.runClientCallback(func() {
-			cb(msg)
+			cb(cloneClientCallbackMessage(msg))
 		})
 	}
 }

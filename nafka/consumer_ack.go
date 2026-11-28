@@ -31,8 +31,7 @@ type consumerAckSlot struct {
 // - mode：使用成功自动确认，或要求在每次回调内明确确认。
 // 返回：独立路由；模式非法或路由缺少回调时拒绝。
 func (r ConsumerRoute) WithAckMode(mode ConsumerAckMode) (ConsumerRoute, error) {
-	if r.handle == nil && r.batch == nil || mode > ConsumerAckManual ||
-		r.batch != nil && mode != ConsumerAckAuto {
+	if r.handle == nil && r.batch == nil || mode > ConsumerAckManual {
 		return ConsumerRoute{}, ErrConfig
 	}
 	r.ackMode = mode
@@ -88,10 +87,18 @@ func invokeConsumerAttempt(ctx context.Context, input ConsumerRecord, declaratio
 // 参数说明: 无。
 // 返回：仍处于原分配且已确认时为真；外部迟到调用不会改变已经封存的结果。
 func (s *consumerAckSlot) seal() bool {
-	receipt := s.receipt
-	owner := receipt.owner
+	owner := s.receipt.owner
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
+	return s.sealLocked()
+}
+
+// sealLocked 业务作用：在原组锁内结束一个临时确认槽，整批可在同一时刻封存。
+// 参数说明: 无。
+// 返回：原回调在权限仍有效时标记该槽即为真，后续业务不可再确认。
+func (s *consumerAckSlot) sealLocked() bool {
+	receipt := s.receipt
+	owner := receipt.owner
 	// 先封存再读取结果，使并发确认无法跨越回调终点进入实际源位点。
 	s.closed = true
 	return s.marked && s.ctx.Err() == nil && owner.assignment == receipt.assignment &&

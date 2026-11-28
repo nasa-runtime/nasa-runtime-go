@@ -77,6 +77,28 @@ type KafkaConsumer interface {
 	Readiness(requirement nafka.ConsumerReadyRequirement) (nafka.ConsumerReadyStatus, error)
 }
 
+// KafkaBatchConsumer 提供同一受管组的批操作，原组件保有关闭和物理排干责任。
+type KafkaBatchConsumer interface {
+	KafkaConsumer
+	// NextBatch 业务作用：从原组当前实际分配领取同分区的有界原文批。
+	// 参数说明：
+	// - ctx：本次调用的等待范围。
+	// - limits：本次可领取的记录和原文字节额度。
+	// 返回：当前分配交付的原批凭据，容量不足或原组停止时返回对应错误。
+	NextBatch(ctx context.Context, limits nafka.ConsumerBatchLimits) ([]nafka.ConsumerRecord, error)
+	// DispatchBatch 业务作用：按原组已冻结的批路由执行当前分区的连续输入。
+	// 参数说明：
+	// - ctx：本次派发及业务处理的期限。
+	// - limits：本次可派发的记录和原文字节额度。
+	// 返回：原分配实际交付的记录及业务结果，原组核对最终确认权威。
+	DispatchBatch(ctx context.Context, limits nafka.ConsumerBatchLimits) ([]nafka.ConsumerRecord, error)
+	// AcknowledgeBatch 业务作用：将已实际处理的整批原凭据交给原组核验并确认。
+	// 参数说明：
+	// - records：同分区按实际交付顺序排列的原凭据。
+	// 返回：整批拥有确认权时登记安全前缀，任何凭据失效或缺失时拒绝。
+	AcknowledgeBatch(records []nafka.ConsumerRecord) error
+}
+
 type kafkaConsumerKey struct {
 	source string
 	group  string
@@ -92,7 +114,7 @@ type managedKafkaConsumers struct {
 	groups atomic.Pointer[map[kafkaConsumerKey]*nafka.ConsumerGroup]
 }
 
-type kafkaConsumerOperations = KafkaConsumer
+type kafkaConsumerOperations = KafkaBatchConsumer
 
 type borrowedKafkaConsumer struct {
 	kafkaConsumerOperations

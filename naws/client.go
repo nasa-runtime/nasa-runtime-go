@@ -1,7 +1,6 @@
 package naws
 
 import (
-	"context"
 	"errors"
 	"net"
 	"sync"
@@ -56,8 +55,14 @@ type Client struct {
 	sessionID    string
 	conn         net.Conn // Under mutex protection
 
-	connected atomic.Bool
-	run       *clientRun
+	connected           atomic.Bool
+	run                 *clientRun
+	activeTasks         atomic.Int64
+	lastAuthenticatedAt time.Time
+	lastPongAt          time.Time
+	lastFailure         ClientFailure
+	lastFailureAt       time.Time
+	callbackFailures    uint64
 }
 
 // ClientBuilder 客户端构造器。对照 Rust ClientBuilder。
@@ -200,8 +205,10 @@ func (c *Client) SendToEndpoint(event string, payload []byte, endpoints ...strin
 	return c.SendMessage(m)
 }
 
-// dispatch 把命中的回调先取出再释放锁,避免回调内再注册 handler 自锁死;每个回调 panic 隔离。
-// 对照 Rust dispatch。
+// dispatch 业务作用：按照线协议事件顺序交付已解析的消息，保持回调各自的异常边界。
+// 参数说明：
+// - msg：已经从当前认证连接接管的业务消息。
+// 返回：无返回值。按事件找到的同步回调逐个运行，单个回调异常由客户端记录。
 func (c *Client) dispatch(msg *naws_proto.Message) {
 	if len(msg.Events) == 0 {
 		return
@@ -218,34 +225,9 @@ func (c *Client) dispatch(msg *naws_proto.Message) {
 	}
 	c.mu.Unlock()
 	for _, cb := range cbs {
-		func() {
-			defer func() { _ = recover() }() // 回调 panic 隔离:不让用户回调掀掉 supervisor、跳过断线清理
+		c.runClientCallback(func() {
 			cb(msg)
-		}()
-	}
-}
-
-// heartbeatLoop 自动心跳:每 period 发一帧 PING;连接断开(done)/取消(ctx)即退出。
-// 对照 Rust heartbeat_task。
-func (c *Client) heartbeatLoop(ctx context.Context, done <-chan struct{}, tx chan<- []byte, period time.Duration) {
-	ticker := time.NewTicker(period)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-done:
-			return // 本连接结束:停心跳(tx 不会被 close,故 send 不会 panic)
-		case <-ticker.C:
-			if !c.connected.Load() {
-				return
-			}
-			// 非阻塞 send:tx 永不被 close(用 done 收尾),满则跳过这拍。
-			select {
-			case tx <- pingFrame():
-			default:
-			}
-		}
+		})
 	}
 }
 
@@ -279,16 +261,4 @@ func strSlicePtrs(v []string) []*string {
 		out = append(out, &s)
 	}
 	return out
-}
-
-// heartbeatPeriod 心跳周期 = 服务端 timeout 的一半(至少 1s,缺省 30s)。对照 Rust heartbeat_period。
-func heartbeatPeriod(timeoutMs int64) time.Duration {
-	if timeoutMs <= 0 {
-		return 30 * time.Second
-	}
-	half := time.Duration(timeoutMs/2) * time.Millisecond
-	if half < time.Second {
-		half = time.Second
-	}
-	return half
 }

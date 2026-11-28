@@ -1,6 +1,12 @@
 package naws
 
-import proto "nasa/naws-proto"
+import (
+	"errors"
+	"io"
+	"net"
+
+	proto "nasa/naws-proto"
+)
 
 const maxPendingClientEvents = 64
 
@@ -15,6 +21,11 @@ func (c *Client) readClientFrames(connection *clientConnection, frames chan<- Fr
 	for {
 		frame, err := codec.ReadFrame(connection.reader)
 		if err != nil {
+			failure := ClientFailureRead
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+				failure = ClientFailureDisconnected
+			}
+			c.failClientConnection(connection, failure)
 			return
 		}
 		select {
@@ -28,9 +39,10 @@ func (c *Client) readClientFrames(connection *clientConnection, frames chan<- Fr
 // dispatchClientFrames 业务作用：使认证后的控制帧继续有效，并在宿主开放前限制、保序持有业务帧。
 // 参数说明：
 // - run：拥有共享激活屏障和退出责任的客户端代次。
+// - connection：提供当前协议响应和退出证据的原物理会话。
 // - frames：原认证会话的实际帧流。
 // 返回：停止、断线、控制协议错误或早到消息超过预算时结束当前会话。
-func (c *Client) dispatchClientFrames(run *clientRun, frames <-chan Frame) {
+func (c *Client) dispatchClientFrames(run *clientRun, connection *clientConnection, frames <-chan Frame) {
 	activation := (<-chan struct{})(run.activation)
 	var pending []*proto.Message
 	remaining := c.maxFrame
@@ -40,7 +52,8 @@ func (c *Client) dispatchClientFrames(run *clientRun, frames <-chan Frame) {
 			// 宿主开放后先交付早到事件，再开始当前新帧，避免激活交界改变顺序。
 			activation = nil
 			for _, message := range pending {
-				if run.ctx.Err() != nil {
+				if run.ctx.Err() != nil || !c.connected.Load() {
+					// 会话在挂起期间失权后，不能借后续宿主激活交付该会话的暂存业务。
 					return false
 				}
 				c.dispatch(message)
@@ -79,15 +92,19 @@ func (c *Client) dispatchClientFrames(run *clientRun, frames <-chan Frame) {
 				}
 				if len(pending) == maxPendingClientEvents || len(frame.Payload) > remaining {
 					// 保留本次有限接收额度，满额后关闭连接，不能靠无限缓冲或抢先业务回调消解压力。
+					c.failClientConnection(connection, ClientFailureCapacity)
 					return
 				}
 				remaining -= len(frame.Payload)
 				pending = append(pending, message)
 			case FramePong:
 				if frame.Mode != wireModeVarint || len(frame.Payload) != 0 {
+					c.failClientConnection(connection, ClientFailureProtocol)
 					return
 				}
+				c.observeClientPong(connection)
 			case FrameClose:
+				c.failClientConnection(connection, ClientFailureDisconnected)
 				return
 			}
 		}

@@ -71,6 +71,7 @@ func (c *Client) connect(ctx context.Context, suspended bool) (*proto.AuthRespon
 		close(run.activation)
 	}
 	c.run = run
+	c.activeTasks.Add(1)
 	c.mu.Unlock()
 	var connection *clientConnection
 	transferred := false
@@ -102,6 +103,7 @@ func (c *Client) connect(ctx context.Context, suspended bool) (*proto.AuthRespon
 	if err == nil {
 		err = ErrClientDisconnected
 	}
+	c.recordConnectFailure(run, err)
 	return nil, err
 }
 
@@ -224,6 +226,7 @@ func (c *Client) releaseRun(run *clientRun) {
 	c.outbox = nil
 	c.sessionID = ""
 	c.connected.Store(false)
+	c.activeTasks.Add(-1)
 	close(run.done)
 	c.run = nil
 }

@@ -197,6 +197,8 @@ func (c *Client) publishConnection(ctx context.Context, run *clientRun, connecti
 		c.sessionID = *response.SessionID
 	}
 	c.connected.Store(true)
+	c.lastAuthenticatedAt = time.Now()
+	c.lastPongAt = time.Time{}
 	return true
 }
 
@@ -222,6 +224,7 @@ func (c *Client) supervisor(run *clientRun, initial *clientConnection) {
 		}
 		response, connection, err := c.establishOnce(run.ctx, run)
 		if err != nil {
+			c.recordConnectFailure(run, err)
 			// 失败退避不跨过原上限，也不能把已经关闭的一代推进到下一次重连。
 			if backoff > 0 && backoff < c.reconnectMax {
 				backoff += min(backoff, c.reconnectMax-backoff)
@@ -259,41 +262,36 @@ func (c *Client) serveClientConnection(run *clientRun, connection *clientConnect
 		_ = connection.conn.Close()
 		children.Wait()
 		if onDisconnect != nil {
-			defer func() {
-				_ = recover()
-			}()
-			onDisconnect()
+			c.runClientCallback(onDisconnect)
 		}
 	}()
-	children.Go(func() {
-		clientWriterLoop(connection.conn, connection.outbox, connection.done)
+	c.startClientTask(&children, func() {
+		c.clientWriterLoop(connection)
 	})
 	if c.autoHeartbeat {
-		children.Go(func() {
-			c.heartbeatLoop(run.ctx, connection.done, connection.outbox, connection.heartbeat)
+		c.startClientTask(&children, func() {
+			c.heartbeatLoop(run.ctx, connection)
 		})
 	}
 	frames := make(chan Frame)
-	children.Go(func() {
+	c.startClientTask(&children, func() {
 		c.readClientFrames(connection, frames)
 	})
-	c.dispatchClientFrames(run, frames)
+	c.dispatchClientFrames(run, connection, frames)
 }
 
 // clientWriterLoop 业务作用：独占本会话的实际网络写入，写失败后结束连接以唤醒读侧。
 // 参数说明：
-// - conn：当前会话唯一网络套接字。
-// - tx：原会话接管的出站帧，生产者不会关闭该队列。
-// - done：读侧结束后发布的停止通知。
+// - connection：当前会话唯一网络套接字及固定写出队列。
 // 返回：通知停止或物理写入失败时退出。
-func clientWriterLoop(conn net.Conn, tx <-chan []byte, done <-chan struct{}) {
+func (c *Client) clientWriterLoop(connection *clientConnection) {
 	for {
 		select {
-		case <-done:
+		case <-connection.done:
 			return
-		case frame := <-tx:
-			if size, err := conn.Write(frame); err != nil || size != len(frame) {
-				_ = conn.Close()
+		case frame := <-connection.outbox:
+			if size, err := connection.conn.Write(frame); err != nil || size != len(frame) {
+				c.failClientConnection(connection, ClientFailureWrite)
 				return
 			}
 		}

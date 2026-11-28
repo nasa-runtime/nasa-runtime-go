@@ -39,6 +39,8 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 
 `NewClientBuilder(addr)` 配置 Endpoint、Token、ConnectTimeout、MaxFrame 与重连，再 Build/Connect。`Send`、`SendMessage` 等返回本地发送准入事实，不表示对端业务已处理；自动重连不等于可靠消息重放。
 
+`ConnectSuspended` 完成实际认证并维持控制帧处理。宿主调用 `Activate` 后，才允许发送和交付有限暂存的业务事件。`Observation` 提供本地认证时间、当前会话最近的有效 PONG、任务数和失败分类。启用心跳时，超过两个心跳周期没有有效响应，或心跳无法进入发送队列，客户端将撤销会话并关闭套接字。`WithAuthenticatedConnection` 可在仍持有本地认证和发送权时同步发布宿主内存状态；回调须短暂，且不能重入客户端或执行网络操作。
+
 服务端 `Sender.Send`/`SendLocal` 返回 SendReport；按会话、用户、组或端点路由仍受本地会话及队列状态约束。跨节点投递不自动提供持久业务 ACK 或全局顺序。
 
 `Sender.SendLocalBounded` 为单条消息设置本地有效目标数上限。发送前按会话去重并应用端点、就绪与排除条件，超限时整个目标集合不入队。计数约束最终匹配的会话，候选索引查询仍随相应目标集合展开。

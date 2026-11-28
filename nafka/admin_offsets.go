@@ -243,8 +243,19 @@ func (s adminOffsetScope) readAdminIdentity(ctx context.Context, client *kgo.Cli
 // - selector：Kafka 最早或最新位点选择值。
 // 返回：每个实际分区的完整日志位置；任一错误拒绝整批。
 func (s adminOffsetScope) readAdminWatermark(ctx context.Context, client *kgo.Client, selector int64) (map[ConsumerPartition]int64, error) {
+	return s.readAdminOffsetVector(ctx, client, selector, OffsetReadUncommitted)
+}
+
+// readAdminOffsetVector 业务作用：以明确隔离级别批量取得已经固定物理身份的分区位置。
+// 参数说明：
+// - ctx：实际 Kafka 请求的剩余期限。
+// - client：该物理来源的原生客户端。
+// - selector：Kafka 最早、最新位点或非负时间选择值。
+// - isolation：普通日志位置或已提交记录的可见边界。
+// 返回：全部经原分片与坐标复验的位置，任何缺项或原生错误拒绝整批。
+func (s adminOffsetScope) readAdminOffsetVector(ctx context.Context, client *kgo.Client, selector int64, isolation OffsetIsolation) (map[ConsumerPartition]int64, error) {
 	request := kmsg.NewPtrListOffsetsRequest()
-	request.IsolationLevel = 0
+	request.IsolationLevel = int8(isolation)
 	for _, name := range s.topics {
 		topic := kmsg.NewListOffsetsRequestTopic()
 		topic.Topic = name

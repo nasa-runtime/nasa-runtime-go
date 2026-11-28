@@ -781,18 +781,11 @@ func (g *ConsumerGroup) next(ctx context.Context, dispatch bool) (ConsumerRecord
 		}
 		if index := s.deliverableIndex(dispatch); index >= 0 {
 			next := s.queue[index]
-			if next.record.receipt == nil {
-				if err := s.recordProgress(&next); err != nil {
-					s.stopLocked(err)
-					s.mu.Unlock()
-					return ConsumerRecord{}, err
-				}
-			}
-			receipt := next.record.receipt
-			receipt.delivered = true
-			s.retainEvidence(&next.record, receipt, next.size)
-			if dispatch {
-				s.startDispatch(receipt)
+			record, err := s.acceptConsumerDelivery(next, dispatch)
+			if err != nil {
+				s.stopLocked(err)
+				s.mu.Unlock()
+				return ConsumerRecord{}, err
 			}
 			if index == 0 {
 				s.queue[0] = queuedConsumerRecord{}
@@ -803,7 +796,7 @@ func (g *ConsumerGroup) next(ctx context.Context, dispatch bool) (ConsumerRecord
 			s.bytes -= next.size
 			s.notify()
 			s.mu.Unlock()
-			return next.record, nil
+			return record, nil
 		}
 		changed := s.changed
 		s.mu.Unlock()
@@ -813,6 +806,26 @@ func (g *ConsumerGroup) next(ctx context.Context, dispatch bool) (ConsumerRecord
 		case <-changed:
 		}
 	}
+}
+
+// acceptConsumerDelivery 业务作用：在组锁内为原文交付登记实际位置及来源证据，保持单条和批量所有权一致。
+// 参数说明：
+// - item：仍在当前物理分配队列中的原始 Kafka 记录。
+// - dispatch：是否同时取得业务处理的原生分区责任。
+// 返回：具有原组凭据和必要原文副本的记录，位置无法排列时返回错误。
+func (s *consumerState) acceptConsumerDelivery(item queuedConsumerRecord, dispatch bool) (ConsumerRecord, error) {
+	if item.record.receipt == nil {
+		if err := s.recordProgress(&item); err != nil {
+			return ConsumerRecord{}, err
+		}
+	}
+	receipt := item.record.receipt
+	receipt.delivered = true
+	s.retainEvidence(&item.record, receipt, item.size)
+	if dispatch {
+		s.startDispatch(receipt)
+	}
+	return item.record, nil
 }
 
 // Snapshot 业务作用：展示当前 broker 分配、原文队列和组资源的退出状态。

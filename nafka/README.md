@@ -140,6 +140,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `ConsumerGroup.Position(partitions...)` 观察同一次分配的本地消费位置。已知的绝对起点和已经进入应用队列的原文会反映到 `NextOffset`，尚不确定的位置为空。消费位置可能领先于业务处理和提交。用 `KafkaAdmin.CommittedOffsets` 读取 broker 已确认的组位点。
 
+`NextBatch(ctx, ConsumerBatchLimits)` 从当前队列取得同一分区已可交付的有界原文批。第一条可用时即可返回，记录数、原文字节及既有确认额度共同限制批次。首条超过本次字节额度时保留原队列。业务成功后用 `AcknowledgeBatch` 一次确认整批仍有效的原凭据，再通过 `Commit` 提交安全前缀。
+
 `ConsumerGroup.Seek(ctx, partition, offset)` 将当前分配中的一个分区定位到已核实的绝对位置，允许保留起点和事务可见末尾。定位清除该分区旧缓冲及确认凭据，保留操作方暂停。仍有未结业务、提交、死信或内部保护时拒绝操作。定位只改变读取游标，broker 组位点仍由业务处理后明确提交。固定分区会话重新打开时会复验并采用已完成的操作方定位。
 
 `ConsumerGroup.SeekOffsets(ctx, offsets)` 在同一 owner 和截止时间内验证一批绝对目标，然后交给原生客户端一次定位。任一目标未分配、位置越界或还有未结责任时，全批在移动前拒绝。其它分区的缓冲、回调及确认继续使用原进度。

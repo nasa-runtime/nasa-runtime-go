@@ -124,19 +124,32 @@ func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	receipt, err := s.checkAcknowledgement(record, dispatched)
+	if err != nil {
+		return err
+	}
+	return s.acknowledgeReceipt(receipt)
+}
+
+// checkAcknowledgement 业务作用：在原组锁内核对单条或批量确认所需的交付权威与保护事实。
+// 参数说明：
+// - record：调用方持有的原记录。
+// - dispatched：是否属于框架当前类型化派发路径。
+// 返回：允许确认时返回原凭据。失权、其它处理者或必需死信阻断确认。
+func (s *consumerState) checkAcknowledgement(record ConsumerRecord, dispatched bool) (*processingReceipt, error) {
 	receipt := s.currentReceipt(record)
 	if receipt == nil {
-		return ErrConsumerAssignment
+		return nil, ErrConsumerAssignment
 	}
 	if receipt.dispatching != dispatched {
 		// 类型化回调的确认只能由持有本条记录的派发路径根据最终结果完成。
-		return ErrConsumerHandling
+		return nil, ErrConsumerHandling
 	}
 	if s.dispatchBlocked[receipt.partition][receipt] {
 		// 当前记录已被裁决为必需死信，手动确认不能替代实际目标回执。
-		return ErrConsumerDeadLetterRequired
+		return nil, ErrConsumerDeadLetterRequired
 	}
-	return s.acknowledgeReceipt(receipt)
+	return receipt, nil
 }
 
 // acknowledgeReceipt 业务作用：仅确认当前实际拥有的记录，并把归还原文额度和进度登记放在同一个锁内。

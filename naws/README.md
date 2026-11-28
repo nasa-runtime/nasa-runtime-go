@@ -47,6 +47,8 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 
 `NewRedisNotifier` 接收宿主 Redis client；Cluster 需要稳定 nodeID 与本次实例的 Incarnation。实例身份不能在重启后复用以掩盖旧消息；presence 不是永远有效的成员事实。ClusterDegraded 决定集群未就绪是否允许继续绑定。
 
+Redis 通知器从真实 Stream 末尾确定首次游标，断开后沿最后读取的记录续读。`Healthy()` 同时核对近期读侧响应及写侧 Redis 观察。写侧空闲时以 `PING` 观察连接，成功的 `XADD` 也提供证据。`Publish` 的排队结果只表示本地接管。关停同步拒绝新发布，并在原读写任务结束前保留等待责任；宿主仍管理借用的 Redis client。
+
 集群通知信封使用最多 20 位的非零 ASCII 十进制代际。接收端按数值比较，迟到的旧实例不能刷新活跃时间或恢复该节点的订阅。
 
 观察 `ClusterStats`、Redis Notifier 的 `Dropped()`/`XaddFailed()` 和发送结果。宿主负责将集群通知器装配到应用的生命周期。

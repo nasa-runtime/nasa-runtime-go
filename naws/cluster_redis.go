@@ -1,27 +1,10 @@
-// ============================================================================
-// ws/cluster_redis.go —— Redis Stream transport(Notifier 的 go-redis 实现)。
-// 对照 Rust ws/src/cluster/redis_notifier.rs。
-//
-// 全广播 fanout 语义:所有节点共享同一 stream key,各自独立游标(不重放历史、不用
-// consumer group——那是负载均衡,不适合 fanout)。
-//   - 发布:独立 goroutine + 有界 chan → XADD MAXLEN~(不在连接读 goroutine 里同步等 Redis)。
-//   - 接收:独立 goroutine,XREAD BLOCK 循环,解出 "d" 字段交给 onMessage。
-//
-// 投递语义:**at-most-once**——XADD 失败 / 发布队列满 / 重连窗口内的消息可能丢失。
-//
-// 【Rust→Go 映射】
-//   - tokio::spawn 两个 task → 两个 goroutine,WaitGroup 跟踪供 graceful join。
-//   - CancellationToken → context.Context;XREAD BLOCK 的取消用 go-redis 的 ctx 传递
-//     (ctx.Done() 时 XRead 返回 context.Canceled,立即退出,不必等满 read_block_ms)。
-//   - oneshot ready → chan error(reader 定好起始游标后发 nil;就绪前退出发非 nil)。
-//   - **游标只解析一次**(首连);重连时保留 lastID 续读,不跳过断连期间消息、不退化 0-0 重放。
-// ============================================================================
-
 package naws
 
 import (
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,7 +12,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// RedisNotifierConfig RedisNotifier 配置。对照 Rust RedisNotifierConfig。
+// RedisNotifierConfig 声明共享 Stream、分批读取和独立发布队列的边界。
 type RedisNotifierConfig struct {
 	StreamKey  string        // 共享 stream key(全节点同一个)
 	ReadBlock  time.Duration // XREAD BLOCK 时长(>0;0 在 Redis 表示永久阻塞,禁用)
@@ -38,7 +21,9 @@ type RedisNotifierConfig struct {
 	PubBufSize int           // 发布有界 chan 容量
 }
 
-// DefaultRedisNotifierConfig 默认配置(对照 Rust Default)。
+// DefaultRedisNotifierConfig 业务作用：提供共享 Stream 的有界发布和分批读取设置。
+// 参数说明: 无。
+// 返回：可用作宿主配置起点的独立值。
 func DefaultRedisNotifierConfig() RedisNotifierConfig {
 	return RedisNotifierConfig{
 		StreamKey:  "nasa:cluster:events",
@@ -49,33 +34,36 @@ func DefaultRedisNotifierConfig() RedisNotifierConfig {
 	}
 }
 
-// RedisNotifier Redis Stream transport。对照 Rust struct RedisNotifier。
-// 直接复用传入的 go-redis 客户端(单机 *redis.Client 或集群,均满足 UniversalClient)。
+// RedisNotifier 以独立游标接收共享 Stream，通过有限队列向其它节点广播控制事件。
+// 收发任务借用宿主 Redis 客户端，游标确定后断线保留原进度，实际交付仍受 Redis 裁剪及网络影响。
 type RedisNotifier struct {
 	client redis.UniversalClient
 	config RedisNotifierConfig
 
-	// 【send-on-closed-channel panic 修复·对照本仓库 client.go:402-417 的成熟做法】
-	// pubTx **从不 close**(close 后并发 Publish 的 send 会 panic,select 的 default 救不了已 ready 的
-	// send-on-closed);改用 done channel 通知 publisher 排空退出。closed(mu 保护)供 Publish 早退。
-	mu     sync.Mutex
-	pubTx  chan []byte   // 发布有界 chan;**永不 close**(用 done 收尾)
-	done   chan struct{} // Shutdown 时 close,通知 publisher 排空剩余 pubTx 后退出
-	closed bool          // Shutdown 置位(mu 保护);Publish 据此早退,不再向队列发送
+	mu      sync.Mutex
+	pubTx   chan []byte
+	closed  bool
+	started bool
+	cancel  context.CancelFunc
+	ctx     context.Context
+	wg      sync.WaitGroup
 
-	started atomic.Bool // 单次启动门禁:重复 Start 不再生成第二套 reader/publisher
-
-	dropped    atomic.Uint64 // 入队前丢弃(队列满/已关闭)
-	xaddFailed atomic.Uint64 // 入队后 XADD 写失败丢弃
-
-	cancel context.CancelFunc
-	ctx    context.Context
-	wg     sync.WaitGroup // reader + publisher 后台 goroutine,graceful join
+	readerConnected    atomic.Bool
+	publisherConnected atomic.Bool
+	dropped            atomic.Uint64
+	xaddFailed         atomic.Uint64
 }
 
-// NewRedisNotifier 构造。启动期配置校验:ReadBlock<=0(0 在 Redis = 永久阻塞)、ReadCount<=0、
-// MaxLen<0 → 拒绝。对照 Rust RedisNotifier::new。
+// NewRedisNotifier 业务作用：冻结同一 Redis Stream 的游标、读取方式和有限发布入口。
+// 参数说明：
+// - client：宿主持有的 Redis 客户端，通知器停止后仍由宿主负责关闭。
+// - config：Stream 和收发参数，未提供 StreamKey 或 PubBufSize 时采用默认值。
+// 返回：未建立任何网络任务的通知器；空客户端、无限阻塞读取或无效上限时拒绝。
 func NewRedisNotifier(client redis.UniversalClient, config RedisNotifierConfig) (*RedisNotifier, error) {
+	value := reflect.ValueOf(client)
+	if client == nil || value.Kind() == reflect.Pointer && value.IsNil() {
+		return nil, errors.New("ws: Redis notifier client is required")
+	}
 	if config.ReadBlock <= 0 {
 		return nil, errors.New("ws: RedisNotifierConfig.ReadBlock must be > 0 (0 = block forever)")
 	}
@@ -91,71 +79,129 @@ func NewRedisNotifier(client redis.UniversalClient, config RedisNotifierConfig) 
 	if config.StreamKey == "" {
 		config.StreamKey = "nasa:cluster:events"
 	}
-	return &RedisNotifier{client: client, config: config}, nil
+	return &RedisNotifier{
+		client: client,
+		config: config,
+	}, nil
 }
 
-// Dropped 累计发布丢弃数(入队前:队列满/已关闭)。
-func (n *RedisNotifier) Dropped() uint64 { return n.dropped.Load() }
+// Dropped 业务作用：观察未取得发布队列资格的次数。
+// 参数说明: 无。
+// 返回：队列满或未开放导致的同步拒绝数。
+func (n *RedisNotifier) Dropped() uint64 {
+	return n.dropped.Load()
+}
 
-// XaddFailed 累计 XADD 写失败丢弃数(入队后写 Redis 失败)。
-func (n *RedisNotifier) XaddFailed() uint64 { return n.xaddFailed.Load() }
+// XaddFailed 业务作用：区分排队后实际发送未确认与同步队列拒绝。
+// 参数说明: 无。
+// 返回：非关停取消的 Redis 写失败累计次数。
+func (n *RedisNotifier) XaddFailed() uint64 {
+	return n.xaddFailed.Load()
+}
 
-// Start 启动收发;reader 定好起始游标后返回 nil(就绪),否则返回 *StartError。对照 Rust start。
-// parent 为 Cluster 的 ctx:Cluster.Shutdown → cancel → 本实现的 ctx 也随之取消(双保险:
-// 本实现自己也建子 ctx,Shutdown() 会 cancel 它)。
+// Healthy 业务作用：从双方任务最近的实际 Redis 操作观察广播通道健康。
+// 参数说明: 无。
+// 返回：同一通知器仍在运行且读写两侧最近都取得成功证据时为 true。
+func (n *RedisNotifier) Healthy() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.started && !n.closed && n.ctx.Err() == nil && n.readerConnected.Load() && n.publisherConnected.Load()
+}
+
+// Start 业务作用：登记唯一的读写任务，读侧取得实际起始游标后再发布准备证据。
+// 参数说明：
+// - parent：宿主集群的取消范围。
+// - onMessage：逐条接收 Stream 已读取原文的同步回调。
+// 返回：已经取得首轮游标且仍有启动资格时成功；取消、关闭及重复启动时拒绝。
 func (n *RedisNotifier) Start(parent context.Context, onMessage OnMessageFunc) error {
-	// 单次启动门禁:重复 Start 返回 AlreadyStarted。
-	if !n.started.CompareAndSwap(false, true) {
+	if parent == nil || onMessage == nil {
+		return &StartError{
+			Kind: StartNotReady,
+			Msg:  "redis notifier requires a parent and receiver",
+		}
+	}
+	ctx, cancel := context.WithCancel(parent)
+	n.mu.Lock()
+	if n.closed || ctx.Err() != nil {
+		// 已关停的通知器是终态，迟到的启动不能重新取得收发资格。
+		n.mu.Unlock()
+		cancel()
+		return &StartError{
+			Kind: StartNotReady,
+			Msg:  "redis notifier is stopped",
+		}
+	}
+	if n.started {
+		n.mu.Unlock()
+		cancel()
 		return &StartError{Kind: StartAlreadyStarted}
 	}
-	n.ctx, n.cancel = context.WithCancel(parent)
-
-	// 发布有界 chan + done 收尾信号(pubTx 永不 close,见结构体字段说明)。
-	n.mu.Lock()
+	// 启动先登记读写责任，再公布可用队列；同步停机不会越过尚未启动的实际任务。
+	n.ctx, n.cancel = ctx, cancel
+	n.started = true
 	n.pubTx = make(chan []byte, n.config.PubBufSize)
-	n.done = make(chan struct{})
 	tx := n.pubTx
+	n.wg.Add(2)
 	n.mu.Unlock()
-
-	// reader 就绪信号:定好起始游标后发 nil;就绪前退出发非 nil(不"假就绪")。
-	ready := make(chan error, 1)
-
-	// ── 发布 goroutine:有界 chan → XADD;XADD 失败计数(at-most-once,不重试该条)──
-	n.wg.Add(1)
+	ready := make(chan struct{})
 	go n.publishLoop(tx)
-
-	// ── 接收 goroutine:解析一次起始游标,XREAD BLOCK 循环;断开重连;ctx 取消退出 ──
-	n.wg.Add(1)
 	go n.readLoop(onMessage, ready)
-
-	// 等就绪(或失败/取消)。
 	select {
-	case err := <-ready:
-		return err
-	case <-n.ctx.Done():
-		return &StartError{Kind: StartNotReady, Msg: "redis reader stopped before ready"}
+	case <-ready:
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if !n.closed && ctx.Err() == nil {
+			return nil
+		}
+	case <-ctx.Done():
+	}
+	return &StartError{
+		Kind: StartNotReady,
+		Msg:  "redis reader stopped before ready",
 	}
 }
 
-// publishLoop 发布循环:从有界 chan 取 payload → XADD MAXLEN~。对照 Rust 发布任务。
-// 【panic 修复·对照 client.go:404 clientWriterLoop】select 在 n.done 与 n.pubTx 之间二选一
-// (pubTx 永不 close,故不再有 recv ok=false 分支);done 触发后排空缓冲里剩余的已入队事件再退。
+// publishLoop 业务作用：从有限队列向同一 Stream 投递，并维持写侧观察与实际退出责任。
+// 参数说明：
+// - tx：当前生命周期唯一的发布队列。
+// 返回：无返回值，关停后尽力排空先前接管的入队事件再结束。
 func (n *RedisNotifier) publishLoop(tx <-chan []byte) {
 	defer n.wg.Done()
+	defer n.publisherConnected.Store(false)
+	probe := time.NewTimer(0)
+	defer probe.Stop()
 	for {
-		select {
-		case <-n.done:
-			// Shutdown:best-effort 排空缓冲里剩余的已入队事件再退(对齐任务要求的"排空")。
+		if n.ctx.Err() != nil {
+			// 即使仅父范围取消，也先封闭入队门禁再排空，以免回执发给已经退出的发布任务。
+			n.Shutdown()
 			n.drainRemaining(tx)
 			return
+		}
+		select {
+		case <-n.ctx.Done():
 		case payload := <-tx:
-			// 正常路径:XADD 用 n.ctx,shutdown 取消时该写立即失败、计入 xaddFailed(at-most-once)。
 			n.xadd(n.ctx, payload)
+		case <-probe.C:
+			n.probePublisher()
+			probe.Reset(time.Second)
 		}
 	}
 }
 
-// xadd 写一条 XADD MAXLEN~;失败(非取消)计入 xaddFailed(at-most-once,不重试该条)。
+// probePublisher 业务作用：在队列空闲时也观察写任务使用的实际 Redis 连接。
+// 参数说明: 无。
+// 返回：无返回值。成功更新写侧健康，失败清除原观察；不向广播流写入探针事件。
+func (n *RedisNotifier) probePublisher() {
+	ctx, cancel := context.WithTimeout(n.ctx, time.Second)
+	defer cancel()
+	n.publisherConnected.Store(n.client.Ping(ctx).Err() == nil)
+}
+
+// xadd 业务作用：发布一个已接管事件，并更新当前写侧真实结果。
+// 参数说明：
+// - ctx：正常发布或关停前有界排空的范围。
+// - payload：已经由当前队列持有的原文字节。
+// 返回：无返回值。实际写命令失败且非取消时计数；未确认不证明 Redis 没有执行命令。
 func (n *RedisNotifier) xadd(ctx context.Context, payload []byte) {
 	args := &redis.XAddArgs{
 		Stream: n.config.StreamKey,
@@ -165,7 +211,9 @@ func (n *RedisNotifier) xadd(ctx context.Context, payload []byte) {
 		args.MaxLen = n.config.MaxLen
 		args.Approx = true // MAXLEN ~(近似裁剪,效率更高)
 	}
-	if err := n.client.XAdd(ctx, args).Err(); err != nil {
+	err := n.client.XAdd(ctx, args).Err()
+	n.publisherConnected.Store(err == nil)
+	if err != nil {
 		if ctx.Err() != nil {
 			return // 被取消(shutdown):不计失败
 		}
@@ -173,10 +221,12 @@ func (n *RedisNotifier) xadd(ctx context.Context, payload []byte) {
 	}
 }
 
-// drainRemaining Shutdown 后排空缓冲里剩余的已入队事件:非阻塞逐条取出再 XADD,取完即返回。
-// 排空用一个独立的有界 context(不用已被 Shutdown cancel 的 n.ctx,否则 XADD 会立即失败发不出),
-// 给一个保守上限避免 Redis 卡死时拖住 graceful;总耗时再受 Wait 的调用方 deadline 约束。
+// drainRemaining 业务作用：在同步退出入队后尽力发送已经接管的缓冲事件。
+// 参数说明：
+// - tx：已经不再允许新增的唯一发布队列。
+// 返回：无返回值。发送使用同一独立的有限范围，等待结束不能保证 Redis 最终交付。
 func (n *RedisNotifier) drainRemaining(tx <-chan []byte) {
+	// 正常上下文已经撤销，关停缓冲共用短期限使旧责任有机会完成。
 	drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	for {
@@ -189,101 +239,87 @@ func (n *RedisNotifier) drainRemaining(tx <-chan []byte) {
 	}
 }
 
-// readLoop 接收循环。游标只解析一次(首连);重连保留 lastID 续读,不跳过断连期间消息。
-// 对照 Rust 接收任务。
-func (n *RedisNotifier) readLoop(onMessage OnMessageFunc, ready chan<- error) {
+// readLoop 业务作用：用独立 Stream 游标持续读取本节点接收的新增事件，异常后沿同一位置续读。
+// 参数说明：
+// - onMessage：同步交付已读取的原文字节。
+// - ready：第一次获得真实游标后关闭的准备通知。
+// 返回：无返回值。停止后不再接管读取，已进入的回调必须实际结束。
+func (n *RedisNotifier) readLoop(onMessage OnMessageFunc, ready chan<- struct{}) {
 	defer n.wg.Done()
-	var (
-		lastID    string // 游标:只解析一次,跨重连保留(防 $ 漏窗 / 防 0-0 重放)
-		haveID    bool
-		readyOnce sync.Once
-	)
-	signalReady := func() { readyOnce.Do(func() { ready <- nil }) }
-
-	for {
-		if n.ctx.Err() != nil {
-			return
-		}
-		// 游标只解析一次(首连):取流末尾 id(XREVRANGE COUNT 1),之后只读更新的消息。
-		if !haveID {
+	defer n.readerConnected.Store(false)
+	var cursor string
+	for n.ctx.Err() == nil {
+		if cursor == "" {
 			id, err := n.resolveStartID()
 			if err != nil {
-				if n.ctx.Err() != nil {
-					return
-				}
-				// 游标查询失败:重连重试,**不**退化成 0-0 重放整条流。
+				// 尚无实际历史边界，查询失败后只能重试，不能从流的开头重放旧消息。
 				if !n.sleepCancelable(time.Second) {
 					return
 				}
 				continue
 			}
-			lastID = id
-			haveID = true
+			cursor = id
+			n.readerConnected.Store(true)
+			close(ready)
 		}
-		// 起始游标已定(= 当前流末尾)→ 触发 ready;此后 id>cursor 的新消息必被读到,不丢。
-		signalReady()
-
-		cursor := lastID
-		for {
-			if n.ctx.Err() != nil {
+		streams, err := n.client.XRead(n.ctx, &redis.XReadArgs{
+			Streams: []string{n.config.StreamKey, cursor},
+			Count:   n.config.ReadCount,
+			Block:   n.config.ReadBlock,
+		}).Result()
+		if n.ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, redis.Nil) {
+			// 空结果仍是读侧正常响应。短暂退避让没有实际阻塞的后端也不会空转。
+			n.readerConnected.Store(true)
+			if !n.sleepCancelable(20 * time.Millisecond) {
 				return
 			}
-			// XREAD BLOCK:go-redis 用 Block 时长 + ctx;ctx 取消时立即返回(不必等满 ReadBlock)。
-			res, err := n.client.XRead(n.ctx, &redis.XReadArgs{
-				Streams: []string{n.config.StreamKey, cursor},
-				Count:   n.config.ReadCount,
-				Block:   n.config.ReadBlock,
-			}).Result()
-			if err != nil {
+			continue
+		}
+		if err != nil {
+			// 连接异常立即撤销读侧证据，恢复后沿最后实际读取的记录继续。
+			n.readerConnected.Store(false)
+			if !n.sleepCancelable(time.Second) {
+				return
+			}
+			continue
+		}
+		n.readerConnected.Store(true)
+		for _, stream := range streams {
+			for _, msg := range stream.Messages {
 				if n.ctx.Err() != nil {
+					// 停机后的余下记录不再交给应用，已经进入的同步回调仍占用排干责任。
 					return
 				}
-				if errors.Is(err, redis.Nil) {
-					// BLOCK 超时无新消息:正常,继续读(游标不变)。
-					// 兜底:某些后端(如 miniredis)不真正阻塞、立即返回 Nil——加一小段可取消退避,
-					// 避免热自旋(真实 Redis 会阻塞满 ReadBlock,这里几乎不触发)。
-					if !n.sleepCancelable(20 * time.Millisecond) {
-						return
-					}
-					continue
-				}
-				// 连接异常 → 跳出内层重连(保留 lastID 续读)。
-				break
-			}
-			for _, stream := range res {
-				for _, msg := range stream.Messages {
-					cursor = msg.ID // 始终推进为具体 id,无 $ 漏窗
-					lastID = cursor // 跨重连保留
-					if d, ok := msg.Values["d"]; ok {
-						b := redisFieldBytes(d)
-						if len(b) > 0 {
-							onMessage(b)
-						}
-					}
+				cursor = msg.ID
+				if payload := redisFieldBytes(msg.Values["d"]); len(payload) > 0 {
+					onMessage(payload)
 				}
 			}
-		}
-		// 重连前退避:ctx 取消时立即退出。
-		if !n.sleepCancelable(time.Second) {
-			return
 		}
 	}
 }
 
-// resolveStartID 解析起始游标:取流末尾 id(XREVRANGE + COUNT 1);流为空 → "0-0"。
-// 查询出错 → 返回 err(调用方重连重试,绝不退化成 0-0 重放)。对照 Rust resolve_start_id。
+// resolveStartID 业务作用：从 Redis 读取广播起点，从而只接收当前实例加入后的新事件。
+// 参数说明: 无。
+// 返回：末条记录 ID，已确认流为空时为零游标；读取失败时没有可用起点。
 func (n *RedisNotifier) resolveStartID() (string, error) {
 	msgs, err := n.client.XRevRangeN(n.ctx, n.config.StreamKey, "+", "-", 1).Result()
 	if err != nil {
 		return "", err
 	}
 	if len(msgs) == 0 {
-		return "0-0", nil // 流为空(无历史,等价于只读新)
+		return "0-0", nil
 	}
 	return msgs[0].ID, nil
 }
 
-// sleepCancelable 睡 d,期间 ctx 取消则立即返回 false(已取消),否则返回 true。
+// sleepCancelable 业务作用：限制连接失败的重试频率，停机可提前结束退避。
+// 参数说明：
+// - d：本轮退避时间。
+// 返回：到达下一次尝试时为 true；原范围撤销时为 false。
 func (n *RedisNotifier) sleepCancelable(d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -295,53 +331,60 @@ func (n *RedisNotifier) sleepCancelable(d time.Duration) bool {
 	}
 }
 
-// Publish 入有界发布 chan,返回结果。对照 Rust publish。
-// 【panic 修复】先在 mu 内查 closed 早退;随后向 pubTx 做非阻塞 send——因 pubTx **永不 close**,
-// 此 send 永远安全(不会撞 send-on-closed-channel panic)。注意:非阻塞 select-default,
-// 不在持 mu 时阻塞发送,避免与 publisher/Shutdown 形成死锁。
+// Publish 业务作用：在有限通道中接管自己的原文副本，与停机在线性顺序中裁决。
+// 参数说明：
+// - payload：待广播的原始字节，在本调用返回前保持稳定。
+// 返回：排队成功、容量已满或入口已关闭，不等待远端确认。
 func (n *RedisNotifier) Publish(payload []byte) PublishOutcome {
 	n.mu.Lock()
-	if n.closed || n.pubTx == nil {
-		n.mu.Unlock()
+	defer n.mu.Unlock()
+	if n.closed || n.pubTx == nil || n.ctx.Err() != nil {
 		n.dropped.Add(1)
-		return PublishClosed // 未 start / 已 shutdown
+		return PublishClosed
 	}
-	tx := n.pubTx
-	n.mu.Unlock()
-	// 非阻塞入队(try_send 语义):满则丢(at-most-once),不阻塞 fan-out 热路径。pubTx 永不 close → send 永远安全。
-	select {
-	case tx <- payload:
-		return PublishQueued
-	default:
+	if len(n.pubTx) == cap(n.pubTx) {
 		n.dropped.Add(1)
 		return PublishFull
 	}
+	// 所有发送者持有同一锁，读取只能释放空间，因此复制完成后立即入队并与关闭保持原顺序。
+	n.pubTx <- slices.Clone(payload)
+	return PublishQueued
 }
 
-// Shutdown 停收发:cancel(打断 XREAD BLOCK / sleep / 正常路径的 XADD)+ close(done) 通知
-// publisher 排空退出。对照 Rust shutdown。
-// 【panic 修复】**不再 close(pubTx)**(避免并发 Publish 的 send-on-closed panic),改 close(done);
-// closed 标志位 + done 的 close 均幂等(closed 守卫防重复 close(done) 自身 panic)。
+// Shutdown 业务作用：先永久撤销同步发布资格，再通知原任务退出读取和发布。
+// 参数说明: 无。
+// 返回：无返回值。重复调用不会启动任务，实际退出由 Wait 观察。
 func (n *RedisNotifier) Shutdown() {
 	n.mu.Lock()
 	if n.closed {
 		n.mu.Unlock()
-		return // 幂等:已关闭
+		return
 	}
-	n.closed = true // Publish 据此早退;pubTx 不置 nil(publisher 仍要排空它),不 close
-	if n.done != nil {
-		close(n.done) // 通知 publisher 排空剩余 pubTx 后退出(等价 Rust drop 发送端 → recv None)
-	}
+	// 同一门禁撤销启动和发布；写任务之后只能处理此前已经接管的消息。
+	n.closed = true
+	cancel := n.cancel
 	n.mu.Unlock()
-	if n.cancel != nil {
-		n.cancel() // 立即打断 reader 的 XREAD BLOCK / sleep(publisher 的排空用独立 ctx,不受此影响)
+	if cancel != nil {
+		cancel()
 	}
 }
 
-// Wait 等 reader + publisher goroutine 退出(graceful join)。对照 Rust task_tracker().wait()。
-func (n *RedisNotifier) Wait() { n.wg.Wait() }
+// Wait 业务作用：观察当前已登记的广播读写任务及实际同步回调退出。
+// 参数说明: 无。
+// 返回：没有已启动任务或原任务全部退出后返回，不改变宿主 Redis 客户端。
+func (n *RedisNotifier) Wait() {
+	n.mu.Lock()
+	started := n.started
+	n.mu.Unlock()
+	if started {
+		n.wg.Wait()
+	}
+}
 
-// redisFieldBytes 把 XMessage 的字段值(go-redis 返回 string)转成字节。
+// redisFieldBytes 业务作用：按 Redis 消息中的实际可用表示交付原始协议字节。
+// 参数说明：
+// - v：Stream 的单个字段值。
+// 返回：字符串或字节形式的原文，其它类型无可用正文。
 func redisFieldBytes(v any) []byte {
 	switch x := v.(type) {
 	case string:

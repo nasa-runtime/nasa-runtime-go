@@ -36,6 +36,8 @@ var (
 	ErrHeaderLimit  = errors.New("Kafka socket route header budget is exceeded")
 )
 
+var messageModeNames = [...]string{"JSON_BYTES", "VARINT_TLV", "BITPACK_TLV"}
+
 // SourceIdentityPolicy 决定特定数据面入口是否接受来源节点与代际。
 type SourceIdentityPolicy uint8
 
@@ -76,6 +78,25 @@ type HeaderPolicy struct {
 	sourceIdentity SourceIdentityPolicy
 }
 
+type headerBudget struct {
+	fields int
+	bytes  int
+}
+
+// reserve 业务作用：从单条路由的剩余容量中接纳一个完整头，供收发两端执行同一预算。
+// 参数说明：
+// - name：计入预算的固定头名。
+// - valueBytes：头值的实际 UTF-8 字节数。
+// 返回：名称及值均可容纳时扣除额度。超额不改变预算，不计算可能溢出的和。
+func (b *headerBudget) reserve(name string, valueBytes int) bool {
+	if b.fields == 0 || len(name) > b.bytes || valueBytes > b.bytes-len(name) {
+		return false
+	}
+	b.fields--
+	b.bytes -= len(name) + valueBytes
+	return true
+}
+
 // NewHeaderPolicy 业务作用：在接收原文前固定路由预算、模式白名单和来源身份规则。
 // 参数说明：
 // - config：业务声明的路由预算、默认和允许模式及来源身份策略。
@@ -102,8 +123,8 @@ func NewHeaderPolicy(config HeaderConfig) (*HeaderPolicy, error) {
 	return policy, nil
 }
 
-// PushRoute 保存已经校验的路由字段，多值保留原始顺序和重复项。
-// 可选文本的空串表示缺失，SourceIncarnation 以无前导零的十进制原值表示整个 u128 范围。
+// PushRoute 描述 socket 投递路由，多值保留原始顺序和重复项。
+// 可选文本的空串表示缺失，解析后的 SourceIncarnation 是整个 u128 范围内的标准十进制数。
 type PushRoute struct {
 	Events            []string
 	Routers           []string
@@ -119,6 +140,13 @@ type PushRoute struct {
 	MessageMode       proto.Mode
 }
 
+// hasTarget 业务作用：确认路线明确指定了至少一类本地投递目标，防止扩大为隐式广播。
+// 参数说明: 无。
+// 返回：用户、群组或端点至少指定一类时为 true。逻辑节点过滤不单独构成投递目标。
+func (r PushRoute) hasTarget() bool {
+	return r.Group != "" || len(r.UIDs) != 0 || len(r.Routers) != 0
+}
+
 // Parse 业务作用：按数据面协议解释 socket 路由元数据，阻止无目标或含歧义的记录进入投递。
 // 参数说明：
 // - headers：Kafka 记录保留顺序和重复项的头列表。
@@ -129,22 +157,20 @@ func (p *HeaderPolicy) Parse(headers []nafka.Header) (PushRoute, error) {
 	}
 	route := PushRoute{MessageMode: p.defaultMode}
 	var incarnation, layout, mode string
-	count, remaining := 0, p.maxHeaderBytes
+	budget := headerBudget{
+		fields: p.maxHeaders,
+		bytes:  p.maxHeaderBytes,
+	}
 	for _, header := range headers {
 		if !strings.HasPrefix(header.Name, "X-Nasa-WS-") {
 			continue
 		}
 		// 在解析和扩展列表前核对名称与值的合计，避免单条记录突破路由元数据预算。
-		if count == p.maxHeaders || len(header.Name) > remaining || len(header.Value) > remaining-len(header.Name) {
+		if !budget.reserve(header.Name, len(header.Value)) {
 			return PushRoute{}, ErrHeaderLimit
 		}
-		count++
-		remaining -= len(header.Name) + len(header.Value)
-		if len(header.Value) == 0 || !utf8.Valid(header.Value) {
-			return PushRoute{}, ErrHeader
-		}
 		value := string(header.Value)
-		if strings.ContainsFunc(value, unicode.IsControl) {
+		if !validHeaderValue(value) {
 			return PushRoute{}, ErrHeader
 		}
 		var single *string
@@ -187,31 +213,60 @@ func (p *HeaderPolicy) Parse(headers []nafka.Header) (PushRoute, error) {
 		}
 	}
 	// 只有显式客户端事件和本地目标才允许投递，缺失条件不能扩大为全量广播。
-	if len(route.Events) == 0 || route.Group == "" && len(route.UIDs) == 0 && len(route.Routers) == 0 ||
-		layout != "" && layout != PayloadLayoutRaw {
+	if len(route.Events) == 0 || !route.hasTarget() || layout != "" && layout != PayloadLayoutRaw {
 		return PushRoute{}, ErrHeader
 	}
 	if mode != "" {
 		var ok bool
 		route.MessageMode, ok = parseMessageMode(mode)
-		if !ok || !p.allowedModes[route.MessageMode] {
+		if !ok || !p.allowsMode(route.MessageMode) {
 			return PushRoute{}, ErrHeader
 		}
 	}
-	hasSource := route.SourceNode != ""
+	var err error
+	route.SourceIncarnation, err = p.normalizeIdentity(route.SourceNode, incarnation)
+	if err != nil {
+		return PushRoute{}, err
+	}
+	return route, nil
+}
+
+// normalizeIdentity 业务作用：保证出站和入站规则按同一来源身份限制核对成对字段和完整代际范围。
+// 参数说明：
+// - node：声明的来源逻辑节点。
+// - incarnation：声明的来源代际文本。
+// 返回：可用代际的标准十进制数，允许缺省时为空，超出入口身份边界时返回 ErrHeader。
+func (p *HeaderPolicy) normalizeIdentity(node, incarnation string) (string, error) {
+	hasSource := node != ""
 	// 只有成对的来源身份才可用于后续代际判断，业务入口禁止借用集群转发身份。
 	if hasSource != (incarnation != "") || hasSource && p.sourceIdentity == SourceIdentityForbidden ||
 		!hasSource && p.sourceIdentity == SourceIdentityRequired {
-		return PushRoute{}, ErrHeader
+		return "", ErrHeader
 	}
-	if hasSource {
-		var ok bool
-		route.SourceIncarnation, ok = parseSourceIncarnation(incarnation)
-		if !ok {
-			return PushRoute{}, ErrHeader
-		}
+	if !hasSource {
+		return "", nil
 	}
-	return route, nil
+	normalized, ok := parseSourceIncarnation(incarnation)
+	if !ok {
+		return "", ErrHeader
+	}
+	return normalized, nil
+}
+
+// allowsMode 业务作用：保护数据面只使用支持且由宿主显式允许的信封模式。
+// 参数说明：
+// - mode：待检查的最终消息模式。
+// 返回：模式存在且处于白名单中时为 true。
+func (p *HeaderPolicy) allowsMode(mode proto.Mode) bool {
+	return int(mode) < len(p.allowedModes) && p.allowedModes[mode]
+}
+
+// validHeaderValue 业务作用：确保收发使用可无歧义解释的 UTF-8 路由值。
+// 参数说明：
+// - value：待校验的名称或目标文本。
+// 返回：非空且无控制字符的有效 UTF-8 为 true，保留业务文本原样。
+func validHeaderValue(value string) bool {
+	return value != "" && utf8.ValidString(value) && !strings.ContainsFunc(value, unicode.IsControl)
 }
 
 // parseMessageMode 业务作用：解释记录中的固定模式名称，保留现有发送端大小写兼容。
@@ -219,7 +274,7 @@ func (p *HeaderPolicy) Parse(headers []nafka.Header) (PushRoute, error) {
 // - value：从原路由头取得的模式名。
 // 返回：可以用于变长消息的模式及 true，未知名称或其它模式返回 false。
 func parseMessageMode(value string) (proto.Mode, bool) {
-	for mode, name := range [...]string{"JSON_BYTES", "VARINT_TLV", "BITPACK_TLV"} {
+	for mode, name := range messageModeNames {
 		if len(value) == len(name) && strings.EqualFold(value, name) {
 			return proto.Mode(mode), true
 		}

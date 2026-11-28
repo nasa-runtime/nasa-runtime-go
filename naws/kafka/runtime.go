@@ -169,15 +169,7 @@ func (r *Runtime) Bind(ctx context.Context, builder *naws.ServerBuilder, incarna
 		r.stop(err)
 		return nil, err
 	}
-	route, err := NewLocalConsumerRoute(r.contract.Data.Name, r.policy, LocalDeliveryConfig{
-		LocalNode:     r.config.LocalNode,
-		DefaultSender: server.Sender(),
-		Sinks:         sinks,
-		Fence:         server.KafkaSourceFence(),
-		MaxTargets:    r.config.MaxTargets,
-		Overflow:      r.config.Overflow,
-		Delivery:      r.config.Delivery,
-	})
+	route, err := r.localRoute(server.Sender(), sinks, server.KafkaSourceFence())
 	if err != nil {
 		r.stop(err)
 		return nil, err
@@ -186,10 +178,8 @@ func (r *Runtime) Bind(ctx context.Context, builder *naws.ServerBuilder, incarna
 	// 在启动接收任务前冻结 Sender 白名单及同一节点目录的来源围栏。
 	r.dataRoute = route
 	r.mu.Unlock()
-	operation, cancel := context.WithCancel(ctx)
+	operation, cancel := r.startupContext(ctx)
 	defer cancel()
-	stop := context.AfterFunc(r.ctx, cancel)
-	defer stop()
 	running, err := server.BindSuspended(operation)
 	if err != nil {
 		r.stop(err)
@@ -220,12 +210,13 @@ func (r *Runtime) Bind(ctx context.Context, builder *naws.ServerBuilder, incarna
 	return running, nil
 }
 
-// start 业务作用：在两组接管之前落实主题契约，并按共享期限确认各自的实际主题分配。
+// start 业务作用：在原组接管之前落实主题契约，并按共享期限确认所需的实际主题分配。
 // 参数说明：
+// - preparation：主题和组分配准备共同受其取消约束，运行后的消费独立于这次等待。
 // - parent：宿主集群持有控制回调的生命周期。
-// - onMessage：送入原节点目录的控制信封回调。
-// 返回：两个独立组都就绪后开放 Kafka 发布。失败时保留原原因，调用方进入共同排干。
-func (r *Runtime) start(parent context.Context, onMessage naws.OnMessageFunc) error {
+// - onMessage：送入节点目录的控制信封回调；独立数据模式为空。
+// 返回：所有请求的独立组都就绪后开放 Kafka 发布。失败时保留原原因，调用方进入共同排干。
+func (r *Runtime) start(preparation, parent context.Context, onMessage naws.OnMessageFunc) error {
 	r.mu.Lock()
 	if r.state != RuntimeStarting {
 		r.mu.Unlock()
@@ -235,7 +226,7 @@ func (r *Runtime) start(parent context.Context, onMessage naws.OnMessageFunc) er
 	r.work.Add(1)
 	r.mu.Unlock()
 	defer r.work.Done()
-	topics, cancelTopics := context.WithTimeout(r.ctx, r.config.ContractTimeout)
+	topics, cancelTopics := context.WithTimeout(preparation, r.config.ContractTimeout)
 	// 启动管理操作必须先于消费注册，防止从未证明拓扑或容量的主题取得业务记录。
 	err := r.contract.Enforce(topics, r.admin, r.limits)
 	cancelTopics()
@@ -246,8 +237,11 @@ func (r *Runtime) start(parent context.Context, onMessage naws.OnMessageFunc) er
 	if r.deadLetter != nil {
 		invalid = nafka.ConsumerRecordDeadLetter
 	}
-	startup, cancelStartup := context.WithTimeout(r.ctx, r.config.ReadyTimeout)
+	startup, cancelStartup := context.WithTimeout(preparation, r.config.ReadyTimeout)
 	defer cancelStartup()
+	if err := startup.Err(); err != nil {
+		return err
+	}
 	data, err := r.source.StartConsumer(nafka.ConsumerConfig{
 		Group:         r.dataGroup,
 		Topics:        []string{r.contract.Data.Name},
@@ -269,24 +263,31 @@ func (r *Runtime) start(parent context.Context, onMessage naws.OnMessageFunc) er
 	r.mu.Lock()
 	r.dataOwner = data
 	r.mu.Unlock()
-	if err := r.control.start(parent, onMessage, &controlStartup{
-		ctx:           startup,
-		maxBytes:      r.config.ConsumerMaxBytes,
-		minPartitions: int(r.contract.Control.Partitions),
-		deadLetter:    r.deadLetter,
-		onExit:        r.stop,
-	}); err != nil {
-		return err
-	}
-	if err := r.waitAssigned(startup, data); err != nil {
+	if onMessage != nil {
+		if err := r.control.start(parent, onMessage, &controlStartup{
+			ctx:           startup,
+			maxBytes:      r.config.ConsumerMaxBytes,
+			minPartitions: int(r.contract.Control.Partitions),
+			deadLetter:    r.deadLetter,
+			onExit:        r.stop,
+		}); err != nil {
+			return err
+		}
+		if err := r.waitAssigned(startup, data); err != nil {
+			return err
+		}
+	} else if _, err := data.WaitReady(startup, nafka.ConsumerReadyRequirement{MinPartitions: int(r.contract.Data.Partitions)}); err != nil {
 		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.state != RuntimeStarting || startup.Err() != nil || parent.Err() != nil {
+	if err := startup.Err(); err != nil {
+		return err
+	}
+	if r.state != RuntimeStarting || parent.Err() != nil {
 		return nafka.ErrClosed
 	}
-	// 只有契约和两个原生分配同时满足时才发布完整运行状态。
+	// 只有契约和当前装配要求的原生分配全部满足时才发布运行状态。
 	r.state = RuntimeRunning
 	r.work.Add(1)
 	go func() {
@@ -466,7 +467,7 @@ type runtimeNotifier struct {
 // - onMessage：交给当前节点目录的已验证信封入口。
 // 返回：完整就绪时成功；原契约或接管失败触发同一来源排干。
 func (n *runtimeNotifier) Start(parent context.Context, onMessage naws.OnMessageFunc) error {
-	err := n.runtime.start(parent, onMessage)
+	err := n.runtime.start(n.runtime.ctx, parent, onMessage)
 	if err != nil {
 		n.runtime.stop(err)
 	}

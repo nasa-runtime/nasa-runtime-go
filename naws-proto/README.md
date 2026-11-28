@@ -1,6 +1,6 @@
 # naws-proto
 
-长连接的消息与控制结构编解码，以及有界的动态 schema 编译和 FAST_FIXED primitive 布局。导入 `nasa/naws-proto`，Go package 标识符为 `naws_proto`。网络连接与鉴权由宿主负责。
+长连接的消息与控制结构编解码、业务结构体的静态协议生成，以及有界的动态 schema 编译和 FAST_FIXED primitive 布局。导入 `nasa/naws-proto`，Go package 标识符为 `naws_proto`。网络连接与鉴权由宿主负责。
 
 ## 模式与结构
 
@@ -9,7 +9,7 @@
 | `JsonBytes` | 0 | JSON 表示 |
 | `VarintTlv` | 1 | 标签与变长编码 |
 | `BitpackTlv` | 2 | presence bitmap 与按 tag 排列的字段 |
-| `FastFixed` | 3 | 独立FixedPlan支持非空primitive；内置五种结构拒绝 |
+| `FastFixed` | 3 | 静态生成、动态计划和独立 FixedPlan 的定宽标量布局 |
 
 内置 `Message`、`AuthRequest`、`AuthResponse`、`CloseReason`、`ClusterEvent`。每种结构通过 `Encode(mode)` 与 `Decode(mode, data)` 使用共同模式；字段 tag、整数宽度、空值和模式 ordinal 是线协议，不能根据字段声明次序随意变更。
 
@@ -63,7 +63,7 @@ Decode要求准确固定长度并验证整个对象，非法布尔、截断、�
 返回值不借用输入切片；输入在调用期间不得并发修改，返回后可安全复用。不同请求可并发复用同一不可变计划。
 Size只交付布局长度，不证明任意同长度字节已通过校验。ErrFixedSchema、ErrFixedValue、ErrFixedLength和ErrLengthExceeds保持固定失败分类，不包含原schema或业务值。
 计划和值的默认fmt、JSON及slog不展开原描述或标量；显式读取通过Descriptor和类型化getter完成。
-此入口只提供定宽primitive业务区，无JSON导入导出、嵌套对象、远程schema目录或任意用户结构生成器，不改变宿主网络帧、协商或认证责任。
+该计划读写定宽 primitive 业务区，网络帧、模式协商和认证由宿主负责。
 
 ## 动态目录编译
 
@@ -77,7 +77,25 @@ Size只交付布局长度，不证明任意同长度字节已通过校验。ErrF
 
 `Encode` 和 `Decode` 依据动态计划的模式处理 JSON_BYTES、VARINT_TLV、BITPACK_TLV 和 FAST_FIXED。VARINT_TLV 按 tag 发送，接收允许顺序改变并拒绝重复的已知 tag。已知标量的线类型须匹配；兼容读取可跳过未知的变长整数与长度分隔字段。BITPACK_TLV 以 1、2、4 或 8 字节的小端位图表示按 tag 排序的字段，目录外的保留位必须为零。FAST_FIXED 按 tag 排列非空定宽标量并精确核对整条正文长度，保留浮点原始位和单独的 UTF-16 码元。嵌入对象继续使用父级的原模式，列表由元素数和逐成员长度组成，零长度成员按空值解释。解码的字节数据由返回对象独立持有。
 
-## 静态类型字段
+## 生成业务结构体协议
+
+在包含具名 Go 结构体的文件中声明生成命令和每个字段的 `proto` tag，再在该包运行 `go generate`。
+
+```go
+package telemetry
+
+//go:generate go run nasa/naws-proto/cmd/naws-proto-gen -type Reading -out reading_protocol.go
+
+type Reading struct {
+    Sequence int64   `proto:"20" json:"sequence"`
+    Active   bool    `proto:"10" json:"active"`
+    Voltage  float32 `proto:"30" json:"voltage"`
+}
+```
+
+生成文件与业务源码位于同一包并继承显式构建条件。使用 GOOS 或 GOARCH 文件名后缀时，输出使用相同后缀。手动执行命令时用 `-source` 指定输入文件，`-runtime` 可指定协议运行时的导入路径。已有的生成文件可重新生成，目标中包含其它内容时拒绝覆盖。[生成命令](cmd/naws-proto-gen/README.md)
+
+`*Reading` 使用 `Encode(mode)` 和 `Decode(mode, body)`。VARINT_TLV 和 BITPACK_TLV 按 tag 升序处理，已知重复 VARINT_TLV tag 以最后一次出现为准。FAST_FIXED 只接受全部由定宽标量组成的结构。JSON_BYTES 采用 Go `encoding/json` 和该类型的字段标记或自定义 JSON 方法。跨语言使用 JSON 时，双方须约定同样的字段名、字节数组表示和缺省值。失败时 `Decode` 保留接收者原业务值。
 
 `BindProtocolField` 为确定类型的 Go 字段提供二进制绑定，`EncodeProtocolFields` 和 `DecodeProtocolFields` 以 tag 升序消费最多 64 项绑定。支持 `bool`、`int8` 至 `int64`、`uint16`、`float32`、`float64`、`*string`、`[]byte` 和 `[]*string`。tag 范围为 1 至 2^61−1。固定布局只用定宽标量。解码应绑定独立候选，全部成功后再替换目标对象。
 
@@ -89,6 +107,6 @@ Size只交付布局长度，不证明任意同长度字节已通过校验。ErrF
 
 ## 配置与能力边界
 
-无 YAML 或全局初始化。模式必须由双方显式协商，不支持的模式不能静默降级。FixedPlan之外没有任意用户结构生成器；内置结构可互通不代表所有业务payload自动兼容。
+无 YAML 或全局初始化。模式必须由双方显式协商，调用方须为每种业务结构固定字段合同。
 
 [长连接](../naws/README.md) · [接收容量](../naws/docs/receive-budget.md)

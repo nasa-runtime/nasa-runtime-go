@@ -3,6 +3,7 @@ package nafka
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -109,6 +110,7 @@ type consumerState struct {
 	mu                sync.Mutex
 	partitions        map[ConsumerPartition]struct{}
 	operatorPaused    map[ConsumerPartition]struct{}
+	nextPositions     map[ConsumerPartition]int64
 	assignment        uint64
 	queue             []queuedConsumerRecord
 	bytes             int
@@ -294,6 +296,8 @@ func (s *consumerState) newConsumerClient() (*kgo.Client, error) {
 		options = append(options, kgo.AdjustFetchOffsetsFn(s.adjustFixedOffsets))
 	} else if config.Start == ConsumerLatest {
 		options = append(options, kgo.AdjustFetchOffsetsFn(s.adjustLatestOffsets))
+	} else {
+		options = append(options, kgo.AdjustFetchOffsetsFn(s.observeConsumerStarts))
 	}
 	options = append(options, kgo.Balancers(balancer))
 	return newKafkaClient(lane.config, options...)
@@ -485,6 +489,7 @@ func (s *consumerState) replaceAssignmentLocked(partitions map[ConsumerPartition
 	}
 	s.assignment++
 	s.partitions = partitions
+	s.nextPositions = nil
 	if partitions != nil {
 		// 临时撤权先保留操作方意图，真实新分配确定后才删去不再归本组的坐标。
 		for coordinate := range s.operatorPaused {
@@ -678,6 +683,9 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 			}
 			s.queue = append(s.queue, item)
 			s.bytes += size
+			if raw.Offset < math.MaxInt64 {
+				s.rememberConsumerPosition(coordinate, raw.Offset+1)
+			}
 			s.notify()
 			s.mu.Unlock()
 			return nil
@@ -855,6 +863,7 @@ func (s *consumerState) stopLocked(failure error) {
 	s.failure = failure
 	s.partitions = nil
 	s.operatorPaused = nil
+	s.nextPositions = nil
 	s.queue = nil
 	s.bytes = 0
 	s.member = groupGeneration{}

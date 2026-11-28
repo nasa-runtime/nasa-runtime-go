@@ -81,6 +81,7 @@ func (s *consumerState) adjustLatestOffsets(ctx context.Context, offsets map[str
 	}
 	// 原组位点和所有物理坐标均已核实，才允许新代次进入业务流程。
 	s.replaceAssignmentLocked(candidate.partitions, candidate.member)
+	s.rememberConsumerStarts(offsets)
 	return offsets, nil
 }
 

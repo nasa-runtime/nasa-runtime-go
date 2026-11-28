@@ -188,6 +188,7 @@ func (s *consumerState) adjustFixedOffsets(ctx context.Context, offsets map[stri
 		member:     member,
 		generation: generation,
 	})
+	s.rememberConsumerStarts(verified.offsets)
 	return verified.offsets, nil
 }
 

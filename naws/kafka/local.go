@@ -114,7 +114,7 @@ func (c LocalDeliveryConfig) deliver(ctx context.Context, route PushRoute, recor
 		return nafka.ErrPassthroughHalt
 	case errors.Is(err, naws.ErrFanoutConfig):
 		return nafka.ErrPassthroughFatal
-	case errors.Is(err, proto.ErrLengthExceeds):
+	case errors.Is(err, naws.ErrFanoutFrameLimit), errors.Is(err, proto.ErrLengthExceeds):
 		return nafka.ErrPassthroughHalt
 	case err != nil:
 		return nafka.ErrPassthroughInvalid

@@ -9,8 +9,9 @@ import (
 )
 
 var (
-	ErrFanoutLimit  = errors.New("socket fan-out exceeds its local target limit")
-	ErrFanoutConfig = errors.New("socket fan-out configuration is invalid")
+	ErrFanoutLimit      = errors.New("socket fan-out exceeds its local target limit")
+	ErrFanoutConfig     = errors.New("socket fan-out configuration is invalid")
+	ErrFanoutFrameLimit = errors.New("socket fan-out native frame exceeds its length limit")
 )
 
 // ClusterPublishFunc 接收本地发送后的消息，以便按集群规则转发。
@@ -119,7 +120,7 @@ func (s *Sender) SendLocal(msg *naws_proto.Message, mode naws_proto.Mode) SendRe
 // - msg：包含目标、排除条件和原始业务正文的消息。
 // - mode：原生会话使用的信封编码模式。
 // - maxTargets：允许的本地有效目标数上限，零仅允许无目标。
-// 返回：本地队列的实际入队计数。超限时无投递，编码失败时保留此前已发生的入队结果。
+// 返回：本地队列的实际入队计数。目标超限时全量拒绝，原生帧超限或编码失败时保留此前已发生的入队结果。
 func (s *Sender) SendLocalBounded(msg *naws_proto.Message, mode naws_proto.Mode, maxTargets int) (SendReport, error) {
 	if s == nil || s.registry == nil || msg == nil || maxTargets < 0 {
 		return SendReport{}, ErrFanoutConfig
@@ -128,7 +129,7 @@ func (s *Sender) SendLocalBounded(msg *naws_proto.Message, mode naws_proto.Mode,
 	if err != nil {
 		return SendReport{}, err
 	}
-	return s.sendLocalTargets(msg, mode, targets)
+	return s.sendLocalTargets(msg, mode, targets, true)
 }
 
 // publishCluster 业务作用：向宿主安装的集群通道传递原始路由。
@@ -153,7 +154,7 @@ func (s *Sender) publishCluster(msg *naws_proto.Message, mode naws_proto.Mode) {
 // 返回：实际尝试的本地入队计数，编码失败中止本次剩余投递。
 func (s *Sender) fanOut(msg *naws_proto.Message, mode naws_proto.Mode) SendReport {
 	targets, _ := s.resolveTargets(msg, math.MaxInt)
-	report, _ := s.sendLocalTargets(msg, mode, targets)
+	report, _ := s.sendLocalTargets(msg, mode, targets, false)
 	return report
 }
 
@@ -162,8 +163,9 @@ func (s *Sender) fanOut(msg *naws_proto.Message, mode naws_proto.Mode) SendRepor
 // - msg：含客户端事件和正文的完整业务消息。
 // - mode：原生会话使用的信封编码模式。
 // - targets：已经去重并完成路由筛选的会话。
+// - enforceFrameLimit：由受限调用方接收原生帧大小错误，普通入口仍采用会话队列报告。
 // 返回：真实入队计数及编码错误。未尝试的目标不计入报告，已入队的帧继续交付。
-func (s *Sender) sendLocalTargets(msg *naws_proto.Message, mode naws_proto.Mode, targets []*Session) (SendReport, error) {
+func (s *Sender) sendLocalTargets(msg *naws_proto.Message, mode naws_proto.Mode, targets []*Session, enforceFrameLimit bool) (SendReport, error) {
 	var report SendReport
 	// 原生会话共享一次编码得到的只读帧，保持各队列的发送字节一致。
 	var nasaFrame []byte
@@ -176,12 +178,23 @@ func (s *Sender) sendLocalTargets(msg *naws_proto.Message, mode naws_proto.Mode,
 		switch sess.Protocol() {
 		case ProtocolNasa:
 			if !nasaEncoded {
+				// 原始正文已经超过帧上限时无需编码信封，避免分配必然被拒绝的输出。
+				if enforceFrameLimit && mode <= naws_proto.BitpackTlv && !nativePayloadFits(sess.maxFrame, len(msg.Payload)) {
+					return report, ErrFanoutFrameLimit
+				}
 				payload, err := msg.Encode(mode)
 				if err != nil {
 					return report, err
 				}
+				// 精确核对最终信封及两字节类型和模式，防止超限或长度字段回绕后进入原生队列。
+				if enforceFrameLimit && !nativePayloadFits(sess.maxFrame, len(payload)) {
+					return report, ErrFanoutFrameLimit
+				}
 				nasaFrame = EncodeFrame(FrameEvent, mode.Ordinal(), payload)
 				nasaEncoded = true
+			} else if enforceFrameLimit && !nativePayloadFits(sess.maxFrame, len(nasaFrame)-frameHeaderLen) {
+				// 复用帧仍需满足当前目标自己的长度上限。
+				return report, ErrFanoutFrameLimit
 			}
 			report.record(sess.sendBusiness(nasaFrame))
 		default: // ProtocolSocketIo
@@ -194,6 +207,15 @@ func (s *Sender) sendLocalTargets(msg *naws_proto.Message, mode naws_proto.Mode,
 		}
 	}
 	return report, nil
+}
+
+// nativePayloadFits 业务作用：在提供原生帧之前核对承载类型和模式后的实际声明长度。
+// 参数说明：
+// - frameLimit：当前会话允许的内层声明长度。
+// - payloadBytes：待写入原生帧的业务信封字节数。
+// 返回：可同时满足会话上限和 u32 长度格式时为 true。
+func nativePayloadFits(frameLimit, payloadBytes int) bool {
+	return frameLimit >= 2 && payloadBytes <= frameLimit-2 && uint64(payloadBytes) <= math.MaxUint32-2
 }
 
 // sioArg 业务作用：把业务正文转换为 Socket.IO 事件使用的 JSON 参数。

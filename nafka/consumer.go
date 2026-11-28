@@ -110,7 +110,8 @@ type consumerState struct {
 	mu                sync.Mutex
 	partitions        map[ConsumerPartition]struct{}
 	operatorPaused    map[ConsumerPartition]struct{}
-	nextPositions     map[ConsumerPartition]int64
+	nextPositions     map[ConsumerPartition]consumerPositionProof
+	seeking           *consumerSeek
 	assignment        uint64
 	queue             []queuedConsumerRecord
 	bytes             int
@@ -490,6 +491,9 @@ func (s *consumerState) replaceAssignmentLocked(partitions map[ConsumerPartition
 	s.assignment++
 	s.partitions = partitions
 	s.nextPositions = nil
+	if s.seeking != nil {
+		s.finishConsumerSeek(s.seeking, ErrConsumerAssignment)
+	}
 	if partitions != nil {
 		// 临时撤权先保留操作方意图，真实新分配确定后才删去不再归本组的坐标。
 		for coordinate := range s.operatorPaused {
@@ -535,6 +539,7 @@ func (s *consumerState) run() {
 func (s *consumerState) pollConsumerSession() error {
 	var paused map[ConsumerPartition]struct{}
 	for s.ctx.Err() == nil {
+		s.applyPendingConsumerSeek(nil)
 		paused = s.syncConsumerFetch(paused)
 		if err := s.poll(); err != nil {
 			return err
@@ -592,7 +597,7 @@ func (s *consumerState) poll() error {
 			record, owner = candidate, s.assignment
 		}
 		s.mu.Unlock()
-		if record != nil && (s.deadLetter != nil || s.fixed != nil || s.config.Start == ConsumerLatest) {
+		if record != nil {
 			batch.EachTopic(func(topic kgo.FetchTopic) {
 				if topic.Topic == record.Topic {
 					topicID = topic.TopicID
@@ -653,6 +658,12 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 			s.mu.Unlock()
 			return ErrReadIdentity
 		}
+		position := s.nextPositions[coordinate]
+		if position.seekEpoch != 0 && position.topicID != topicID {
+			// 定位证据属于已核实的 TopicID，不能在同名物理分区替换后沿用该坐标。
+			s.mu.Unlock()
+			return ErrReadIdentity
+		}
 		if err != nil || raw.Offset < 0 {
 			s.mu.Unlock()
 			if err != nil {
@@ -684,7 +695,9 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 			s.queue = append(s.queue, item)
 			s.bytes += size
 			if raw.Offset < math.MaxInt64 {
-				s.rememberConsumerPosition(coordinate, raw.Offset+1)
+				position.offset = raw.Offset + 1
+				position.topicID = topicID
+				s.rememberConsumerPosition(coordinate, position)
 			}
 			s.notify()
 			s.mu.Unlock()
@@ -696,6 +709,10 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 		case <-s.ctx.Done():
 			return nil
 		case <-changed:
+		}
+		if s.applyPendingConsumerSeek(&coordinate) {
+			// 绝对定位已接管这个分区，旧 cursor 已拉出但尚未入队的记录不能重新插入。
+			return nil
 		}
 	}
 }
@@ -864,6 +881,9 @@ func (s *consumerState) stopLocked(failure error) {
 	s.partitions = nil
 	s.operatorPaused = nil
 	s.nextPositions = nil
+	if s.seeking != nil {
+		s.finishConsumerSeek(s.seeking, ErrClosed)
+	}
 	s.queue = nil
 	s.bytes = 0
 	s.member = groupGeneration{}

@@ -130,6 +130,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `ConsumerGroup.Position(partitions...)` 观察同一次分配的本地消费位置。已知的绝对起点和已经进入应用队列的原文会反映到 `NextOffset`，尚不确定的位置为空。消费位置可能领先于业务处理和提交。用 `KafkaAdmin.CommittedOffsets` 读取 broker 已确认的组位点。
 
+`ConsumerGroup.Seek(ctx, partition, offset)` 将当前分配中的一个分区定位到已核实的绝对位置，允许保留起点和事务可见末尾。定位清除该分区旧缓冲及确认凭据，保留操作方暂停。仍有未结业务、提交、死信或内部保护时拒绝操作。定位只改变读取游标，broker 组位点仍由业务处理后明确提交。固定分区会话重新打开时会复验并采用已完成的操作方定位。
+
 普通订阅组遇到确定的临时会话故障时，先撤销旧分配，等待旧会话的提交、死信和业务回调实际结束，再重建连接。原组句柄保持有效，等待期间就绪为 `ConsumerReadyRecovering`。重建优先使用 Kafka 的实际提交。使用 `ConsumerLatest` 时，首次以实际主题代次和已提交数据末尾冻结无提交分区的起点，之后没有提交仍从原位置接续，未确认记录可能再次交付。恢复预算和退避可用 `ConsumerConfig.Recovery` 配置，默认五分钟内至多十次，基准退避从三秒递增至一分钟。预算耗尽返回 `ErrConsumerRecoveryExhausted`。认证、权限、无效位点或提交结果未知会停止原组。
 
 `group.Next(ctx)` 返回当前 assignment 的已提交原文。队列分别受 `MaxRecords` 和 `MaxBytes` 限制，交给业务后仍受 `MaxPending` 处理记录额度约束。分区失权时释放旧缓冲。`group.Snapshot()` 返回入组状态、当前分区和分配代次。Kafka 自动提交关闭。`group.Close(ctx)` 由当前 owner 发起离组并等待原客户端真正退出。来源关闭时也会等待所拥有的消费组退出。

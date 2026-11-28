@@ -14,6 +14,13 @@ type ConsumerPosition struct {
 	NextOffset *int64
 }
 
+type consumerPositionProof struct {
+	offset    int64
+	clusterID string
+	topicID   [16]byte
+	seekEpoch uint64
+}
+
 // Position 业务作用：观察当前 owner 已获得的绝对起点或最后接管原文后的消费位置，供运行诊断使用。
 // 参数说明：
 // - partitions：要观察的坐标。空列表使用当前完整分配。
@@ -55,7 +62,8 @@ func (g *ConsumerGroup) Position(partitions ...ConsumerPartition) ([]ConsumerPos
 			ConsumerPartition: coordinate,
 			Assignment:        s.assignment,
 		}
-		if offset, known := s.nextPositions[coordinate]; known {
+		if proof, known := s.nextPositions[coordinate]; known {
+			offset := proof.offset
 			item.NextOffset = &offset
 		}
 		positions = append(positions, item)
@@ -90,7 +98,10 @@ func (s *consumerState) rememberConsumerStarts(offsets map[string]map[int32]kgo.
 			}
 			offset := start.EpochOffset().Offset
 			if _, assigned := s.partitions[coordinate]; assigned && offset >= 0 {
-				s.rememberConsumerPosition(coordinate, offset)
+				// 原生起点回调可能与定位相遇，不能用旧启动快照覆盖已应用的操作方位置。
+				if _, known := s.nextPositions[coordinate]; !known {
+					s.rememberConsumerPosition(coordinate, consumerPositionProof{offset: offset})
+				}
 			}
 		}
 	}
@@ -99,11 +110,11 @@ func (s *consumerState) rememberConsumerStarts(offsets map[string]map[int32]kgo.
 // rememberConsumerPosition 业务作用：在持有分配锁时保存下一可读取的实际绝对位置。
 // 参数说明：
 // - coordinate：当前分配中已核实的坐标。
-// - offset：原生读取起点或实际接管记录后的下一位置。
+// - proof：绝对位置和所关联的物理主题及定位代次。
 // 返回：位置快照更新，提交进度及分区权威不受影响。
-func (s *consumerState) rememberConsumerPosition(coordinate ConsumerPartition, offset int64) {
+func (s *consumerState) rememberConsumerPosition(coordinate ConsumerPartition, proof consumerPositionProof) {
 	if s.nextPositions == nil {
-		s.nextPositions = make(map[ConsumerPartition]int64)
+		s.nextPositions = make(map[ConsumerPartition]consumerPositionProof)
 	}
-	s.nextPositions[coordinate] = offset
+	s.nextPositions[coordinate] = proof
 }

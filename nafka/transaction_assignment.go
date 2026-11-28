@@ -10,7 +10,6 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 var (
@@ -762,15 +761,10 @@ func (t *assignedTransaction) checkMember(ctx context.Context, client *kgo.Clien
 	if member == "" || generation < 0 {
 		return errTransactionRebalanced
 	}
-	request := kmsg.NewPtrHeartbeatRequest()
-	request.Group = t.evidence.Plan.Group
-	request.MemberID = member
-	request.Generation = generation
-	response, err := request.RequestWith(ctx, client)
-	if err != nil {
-		return ErrTransactionInit
-	}
-	switch kerr.ErrorForCode(response.ErrorCode) {
+	switch verifyKafkaGroupHeartbeat(ctx, client, t.evidence.Plan.Group, groupGeneration{
+		member:     member,
+		generation: generation,
+	}) {
 	case nil:
 		return nil
 	case kerr.RebalanceInProgress, kerr.IllegalGeneration, kerr.UnknownMemberID:

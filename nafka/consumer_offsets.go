@@ -28,6 +28,7 @@ type processingReceipt struct {
 	owner        *consumerState
 	partition    ConsumerPartition
 	assignment   uint64
+	seekEpoch    uint64
 	offset       int64
 	leaderEpoch  int32
 	acknowledged bool
@@ -62,6 +63,28 @@ type OffsetCommit struct {
 // OffsetCommitReceipt 观察同一次已接管的实际位点提交。
 type OffsetCommitReceipt struct {
 	state *offsetCommit
+}
+
+// verifyKafkaGroupHeartbeat 业务作用：让实际协调器复验将要使用的成员身份和组代次。
+// 参数说明：
+// - ctx：本次权威复验的剩余期限。
+// - client：固定来源及认证身份的原生客户端。
+// - group：正在使用的原消费组。
+// - member：预期当前有效的成员和代次。
+// 返回：协调器确认当前权威时成功，明确拒绝保留原生错误。
+func verifyKafkaGroupHeartbeat(ctx context.Context, client *kgo.Client, group string, member groupGeneration) error {
+	request := kmsg.NewPtrHeartbeatRequest()
+	request.Group = group
+	request.MemberID = member.member
+	request.Generation = member.generation
+	response, err := request.RequestWith(ctx, client)
+	if err != nil {
+		return err
+	}
+	if response == nil {
+		return ErrObservation
+	}
+	return kerr.ErrorForCode(response.ErrorCode)
 }
 
 type offsetCommit struct {
@@ -162,6 +185,7 @@ func (s *consumerState) currentReceipt(record ConsumerRecord) *processingReceipt
 	receipt := record.receipt
 	if receipt == nil || receipt.owner != s || receipt.assignment != s.assignment ||
 		receipt.assignment != record.Assignment || receipt.partition != record.ConsumerPartition ||
+		receipt.seekEpoch != s.nextPositions[record.ConsumerPartition].seekEpoch ||
 		receipt.offset != record.Offset || !receipt.delivered {
 		return nil
 	}
@@ -257,6 +281,7 @@ func (s *consumerState) recordProgress(item *queuedConsumerRecord) error {
 		owner:       s,
 		partition:   record.ConsumerPartition,
 		assignment:  record.Assignment,
+		seekEpoch:   s.nextPositions[record.ConsumerPartition].seekEpoch,
 		offset:      record.Offset,
 		leaderEpoch: item.leaderEpoch,
 		topicID:     item.topicID,

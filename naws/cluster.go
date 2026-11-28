@@ -114,6 +114,9 @@ type ClusterStats struct {
 	TombstoneCount  int    // 过期但为 fencing 保留 incarnation 的 tombstone 数;部署须监控其增长
 	PublishDropped  uint64 // 数据事件 publish 被 transport 拒(Full/Closed)的累计数
 	PresenceDropped uint64 // presence publish 被拒的累计数(周期 FULL 自愈,但应可观测)
+	DataFull        uint64 // 专用数据通道拒绝超额发布的累计数。
+	DataClosed      uint64 // 专用数据通道未就绪或关闭时拒绝的累计数。
+	DataRejected    uint64 // 专用数据通道因路由或载荷不合规拒绝的累计数。
 }
 
 // Cluster 集群编排器。transport 无关:包/解 ClusterEvent + 防回环 + 目标过滤 + 本地分发 + 节点存活。
@@ -144,6 +147,10 @@ type Cluster struct {
 
 	publishDropped  atomic.Uint64
 	presenceDropped atomic.Uint64
+	dataPublisher   atomic.Pointer[clusterDataBinding]
+	dataFull        atomic.Uint64
+	dataClosed      atomic.Uint64
+	dataRejected    atomic.Uint64
 }
 
 // NewCluster 用**已校验的** Incarnation 构造。对照 Rust Cluster::with_incarnation。
@@ -180,7 +187,9 @@ func (c *Cluster) LocalNode() string { return c.localNode }
 // Nodes 对端节点存活表(可观测 / 精确路由前置)。
 func (c *Cluster) Nodes() *NodeRegistry { return c.nodes }
 
-// Stats 集群规模快照(三值单锁内一次算出,口径一致)。对照 Rust stats。
+// Stats 业务作用：读取节点目录及各集群通道的准入结论。
+// 参数说明: 无。
+// 返回：同一目录观测的节点规模及各通道当前累计拒绝数。
 func (c *Cluster) Stats() ClusterStats {
 	nc, ac, tc := c.nodes.stats(nowMillis())
 	return ClusterStats{
@@ -189,6 +198,9 @@ func (c *Cluster) Stats() ClusterStats {
 		TombstoneCount:  tc,
 		PublishDropped:  c.publishDropped.Load(),
 		PresenceDropped: c.presenceDropped.Load(),
+		DataFull:        c.dataFull.Load(),
+		DataClosed:      c.dataClosed.Load(),
+		DataRejected:    c.dataRejected.Load(),
 	}
 }
 
@@ -256,20 +268,50 @@ func (c *Cluster) Publish(msg *naws_proto.Message, mode naws_proto.Mode) {
 	c.publishInner(msg, mode, nil)
 }
 
-// PublishTo 精确路由:只投给指定节点(接收端按 target_nodes 过滤)。对照 Rust publish_to。
+// PublishTo 业务作用：将跨节点投递限定为调用方明确给出的逻辑节点。
+// 参数说明：
+// - nodes：明确指定的逻辑节点列表。
+// - msg：宿主授权的跨节点业务消息。
+// - mode：对端使用的编码模式。
+// 返回：无返回值。没有目标节点、含空节点或已停止时不会退化成广播。
 func (c *Cluster) PublishTo(nodes []string, msg *naws_proto.Message, mode naws_proto.Mode) {
-	targets := make([]*string, 0, len(nodes))
-	for i := range nodes {
-		n := nodes[i]
-		targets = append(targets, &n)
+	if len(nodes) == 0 {
+		return
 	}
-	c.publishInner(msg, mode, targets)
+	for _, node := range nodes {
+		if node == "" {
+			// 空身份不能让接收端把显式目标集合解释为广播。
+			return
+		}
+	}
+	c.publishInner(msg, mode, nodes)
 }
 
-func (c *Cluster) publishInner(msg *naws_proto.Message, mode naws_proto.Mode, targetNodes []*string) {
+// publishInner 业务作用：在集群关闭门禁内为业务消息选择唯一跨节点通道。
+// 参数说明：
+// - msg：上层已经授权的业务消息。
+// - mode：对端写入长连接使用的编码模式。
+// - targetNodes：可选的明确逻辑节点。
+// 返回：无返回值。专用数据通道存在时由其独立执行业务发布。
+func (c *Cluster) publishInner(msg *naws_proto.Message, mode naws_proto.Mode, targetNodes []string) {
+	if c.shutdown.Load() || msg == nil {
+		return
+	}
+	// 专用通道接管全部业务发布，任何拒绝都不能经控制通知器产生另一条记录。
+	if binding := c.dataPublisher.Load(); binding != nil {
+		c.publishData(binding.publisher, msg, mode, targetNodes)
+		return
+	}
 	messageBytes, err := msg.Encode(mode)
 	if err != nil {
-		return // 编码失败:放弃这条(对齐 Rust warn+return)
+		return
+	}
+	var envelopeTargets []*string
+	if targetNodes != nil {
+		envelopeTargets = make([]*string, 0, len(targetNodes))
+		for _, node := range targetNodes {
+			envelopeTargets = append(envelopeTargets, &node)
+		}
 	}
 	src := c.localNode
 	inc := c.incarnationString
@@ -278,15 +320,15 @@ func (c *Cluster) publishInner(msg *naws_proto.Message, mode naws_proto.Mode, ta
 		Timestamp:         nowMillis(),
 		MessageMode:       int8(mode.Ordinal()),
 		MessageBytes:      messageBytes,
-		TargetNodes:       targetNodes, // nil = 全广播;非 nil = 仅这些节点处理
-		SourceIncarnation: &inc,        // 数据事件也带,接收端统一围栏
+		TargetNodes:       envelopeTargets,
+		SourceIncarnation: &inc,
 	}
 	bytes, err := ev.Encode(naws_proto.BitpackTlv)
 	if err != nil {
 		return
 	}
 	if c.notifier.Publish(bytes) != PublishQueued {
-		c.publishDropped.Add(1) // 限频 warn 留给接入层;此处只计数
+		c.publishDropped.Add(1)
 	}
 }
 

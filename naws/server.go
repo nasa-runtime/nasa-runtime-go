@@ -142,14 +142,15 @@ type shared struct {
 
 // ServerBuilder 服务端构造器。对照 Rust ServerBuilder。
 type ServerBuilder struct {
-	config      ServerConfig
-	endpoints   *EndpointRegistry
-	authorize   AuthorizeFunc
-	policy      InboundPolicyFunc
-	clusterNode string
-	notifier    Notifier
-	incarnation *Incarnation
-	bridge      PayloadBridge
+	config        ServerConfig
+	endpoints     *EndpointRegistry
+	authorize     AuthorizeFunc
+	policy        InboundPolicyFunc
+	clusterNode   string
+	notifier      Notifier
+	dataPublisher ClusterDataPublisher
+	incarnation   *Incarnation
+	bridge        PayloadBridge
 }
 
 // NewServerBuilder 起一个 builder(默认 DenyAll 策略 + JSON 透传桥接)。对照 Rust Server::builder。
@@ -225,8 +226,9 @@ func (b *ServerBuilder) ClusterIncarnation(inc Incarnation) *ServerBuilder {
 	return b
 }
 
-// Build 装配服务端。配置校验:缺鉴权 / 空 node_id / incarnation 与 cluster 不匹配 / 集群缺
-// incarnation / max_frame 越界 → 返回 *BuildError。对照 Rust build。
+// Build 业务作用：核对鉴权、帧边界及集群资源，然后构造无监听的服务端。
+// 参数说明: 无。
+// 返回：所有本地配置和控制、数据绑定有效时交付服务端。不合规时不会开放网络接入。
 func (b *ServerBuilder) Build() (*Server, error) {
 	if b.authorize == nil {
 		return nil, errNoAuthorize
@@ -236,6 +238,11 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	}
 	if b.config.MaxWSMessageBytes > 0 && b.config.MaxWSMessageBytes < b.config.MaxFrame+4 {
 		return nil, errWSMessageLimitTooSmall
+	}
+	if b.dataPublisher != nil && (b.notifier == nil || b.clusterNode == "" ||
+		!b.dataPublisher.MatchesControl(b.notifier, b.clusterNode)) {
+		// 先验证配对控制实例和身份，避免开放一个无法安全确认来源及回环的数据通道。
+		return nil, ErrClusterDataPublisher
 	}
 	// 集群配置一致性校验。
 	switch {
@@ -267,10 +274,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		cancel:     cancel,
 	}
 
-	// ① endpoint mutation hook:replace/unregister 后主动关闭该 path 的旧代际会话——
-	//    发协议化 CLOSE → cleanup(注销索引)→ 绑定快照 on_disconnect(exactly once)→ closeOutbox。
-	//    hook 执行时读**当前**代际:并发多次变更乱序到达也只按最新代际清旧。
-	//    Go 用裸指针(GC 免破环),不需要 Rust 的 Weak 防 Arc 环。
+	// 端点替换或注销会关闭旧代际会话。按当前代际处理，避免乱序回调关闭新会话。
 	b.endpoints.setMutationHook(func(path string) {
 		survive, hasSurvive := b.endpoints.currentGeneration(path)
 		for _, id := range registry.IDsByEndpoint(path) {
@@ -279,33 +283,39 @@ func (b *ServerBuilder) Build() (*Server, error) {
 				continue
 			}
 			if bg, has := s.boundGeneration(); has && hasSurvive && bg == survive {
-				continue // 当前代际的会话保留
+				continue
 			}
 			s.sendEndpointRemovedClose()
-			if s.cleanup() { // 首位关闭者才 true(exactly-once);closedChan 也随之 close → reader 退出
+			// 仅取得关闭权的调用者执行离线回调，避免重复通知业务。
+			if s.cleanup() {
 				sh.fireDisconnect(s)
 			}
 			s.closeOutbox()
 		}
 	})
-	// ② 出站投递兜底:fan-out 跳过旧代际会话。
+	// 端点关闭期间，出站投递仍须以当前代际过滤旧会话。
 	sender.setEndpointGenResolver(func(path string) (uint64, bool) {
 		return b.endpoints.currentGeneration(path)
 	})
 
-	// ③ 集群装配:cluster 收到对端事件 → sender.SendLocal(本地分发);sender.Send/Relay →
-	//    cluster.Publish(跨节点)。Go 裸指针,GC 免环。
 	if b.clusterNode != "" && b.notifier != nil {
 		c := NewCluster(b.clusterNode, b.notifier, func(m *naws_proto.Message, mode naws_proto.Mode) {
 			sender.SendLocal(m, mode)
 		}, *b.incarnation)
-		// 全量 presence 取本节点 (版本, 本地群) 一致快照。
-		c.SetPresenceProvider(func() (int64, []string) { return registry.PresenceSnapshot() })
-		// 群 0↔1 跃迁 → 即时单群增量 presence。
+		if b.dataPublisher != nil {
+			// 在暴露发送入口前固定独立数据通道，避免业务正文进入控制通道。
+			c.dataPublisher.Store(&clusterDataBinding{publisher: b.dataPublisher})
+		}
+		// 全量 presence 从同一快照读取版本和本地群组，避免广播不一致的视图。
+		c.SetPresenceProvider(func() (int64, []string) {
+			return registry.PresenceSnapshot()
+		})
 		registry.setGroupChangeHook(func(group string, delta GroupDelta, version int64) {
 			c.PublishPresenceDelta(group, delta == GroupGained, version)
 		})
-		sender.setClusterPublish(func(m *naws_proto.Message, mode naws_proto.Mode) { c.Publish(m, mode) })
+		sender.setClusterPublish(func(m *naws_proto.Message, mode naws_proto.Mode) {
+			c.Publish(m, mode)
+		})
 		sh.cluster = c
 	}
 

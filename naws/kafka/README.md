@@ -28,6 +28,8 @@
 
 `Shutdown` 关闭新的控制发布，`Wait` 等待原消费组、同步回调以及既有 Kafka 控制通道的投递责任退出。宿主继续持有来源及其它数据通道，负责其关闭顺序。
 
+用 `NewKafkaDataPublisher(control, topic, lane, policy)` 从同一 Kafka 来源绑定独立业务主题和生产通道，再将通知器和数据发布器交给 `ServerBuilder.Cluster` 与 `ServerBuilder.ClusterDataPublisher`。装配时核对两者的控制实例和节点名称。数据发布保留原始正文，将路由和来源写入固定头，以本节点作为 Kafka key。控制流继续使用控制主题。宿主应先让数据消费组获得所需分配，再开放跨节点业务。集群快照区分数据面满载、关闭和路由拒绝的累计次数。
+
 ## 主题契约
 
 `TopicContract` 声明不同的控制、数据及死信主题。调用 `Enforce` 核对实际分区、副本和主题配置后，宿主才能启动相关消费组。控制主题的保留时间至少覆盖三个完整 presence 周期。所有主题必须支持记录、路由头及固定协议预算。

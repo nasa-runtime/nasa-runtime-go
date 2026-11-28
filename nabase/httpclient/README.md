@@ -130,6 +130,8 @@ httpComponent := napp.Component{
 
 `NewOwnedObservedClient` 为共享发现连接构造独立标准连接池。每次向发现实例发送前复验原观察候选。应用先等待 HTTP 调用真实退出，再关闭自己拥有的发现连接。
 
+`NewOwnedHTTPSClient` 固定专属 HTTPS 池，拒绝明文和服务名目标，可使用系统根或一份明确的私有信任集合及可选客户端身份。
+
 自定义拦截逻辑通过宿主并发安全RoundTripper装配，遵守请求正文关闭和单次调用合同。跨目标传播Header须按业务显式白名单构造RequestConfig，先决定目标的信任域，再决定可传字段；不把所有入站头或凭据直接交给任意URL。拦截器及发现实现不得修改已交付请求材料或绕过调用方context启动未跟踪的业务。
 
 服务端下载、缓存、可信代理IP及浏览器声明位于[naweb](../../naweb/README.md)，不与出站客户端共享请求状态。

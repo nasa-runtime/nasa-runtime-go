@@ -64,6 +64,7 @@ type clientState struct {
 	transport http.RoundTripper
 	discovery Discovery
 	observed  *observedSource
+	httpsOnly bool
 	mu        sync.Mutex
 	active    int
 	stopped   bool

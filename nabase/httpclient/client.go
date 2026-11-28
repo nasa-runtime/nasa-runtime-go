@@ -151,6 +151,11 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		return nil, newCallError(ErrContext, cause)
 	}
 	plan := request.state
+	if s.httpsOnly && !strings.HasPrefix(plan.target, "https://") {
+		// 专属 TLS 信任或客户端身份只能用于明确 HTTPS，服务名或普通明文不能进入传输。
+		mainDone = true
+		return nil, ErrRequest
+	}
 	abnormalKind = ErrDiscovery
 	target, resolveErr := s.resolveTarget(callContext, plan)
 	if resolveErr != nil {

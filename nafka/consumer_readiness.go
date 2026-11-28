@@ -124,16 +124,29 @@ func (g *ConsumerGroup) prepareConsumerReadiness(requirement ConsumerReadyRequir
 	}
 	s := g.state
 	for _, topic := range frozen.Topics {
-		if _, allowed := slices.BinarySearch(s.config.Topics, topic); !allowed {
+		if !s.allowsReadinessTopic(topic) {
 			return nil, ConsumerReadyRequirement{}, ErrConfig
 		}
 	}
 	for _, partition := range frozen.Partitions {
-		if _, allowed := slices.BinarySearch(s.config.Topics, partition.Topic); !allowed {
+		if !s.allowsReadinessTopic(partition.Topic) {
 			return nil, ConsumerReadyRequirement{}, ErrConfig
 		}
 	}
 	return s, frozen, nil
+}
+
+// allowsReadinessTopic 业务作用：让普通组可观察同一来源内新订阅或已经退订的主题，仍以真实分配裁决就绪。
+// 参数说明：
+// - topic：就绪要求中的实际主题。
+// 返回：允许在原来源观察时为真，固定组始终限制在原固定计划的主题。
+func (s *consumerState) allowsReadinessTopic(topic string) bool {
+	if s.fixed != nil {
+		_, allowed := slices.BinarySearch(s.config.Topics, topic)
+		return allowed
+	}
+	_, allowed := s.source.lanes[DefaultLane].state.topics[topic]
+	return allowed
 }
 
 // freeze 业务作用：让每轮就绪检查绑定唯一要求，拒绝重复或互相冲突的范围。

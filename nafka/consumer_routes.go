@@ -304,7 +304,8 @@ func (s *consumerState) syncConsumerFetch(paused map[ConsumerPartition]struct{})
 	}
 	wanted := make(map[ConsumerPartition]struct{}, len(s.operatorPaused)+len(s.dispatching)+len(s.dispatchBlocked))
 	for partition := range s.operatorPaused {
-		if _, assigned := s.partitions[partition]; assigned {
+		// 原生暂停可在分配前登记，先带入保留的操作方意图，防止新会话第一次拉取提前接管原文。
+		if _, assigned := s.partitions[partition]; assigned || s.partitions == nil {
 			wanted[partition] = struct{}{}
 		}
 	}

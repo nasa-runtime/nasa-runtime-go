@@ -24,14 +24,14 @@ type ConsumerRecoveryConfig struct {
 	MaxRestarts  uint32
 }
 
-// runConsumerSessions 业务作用：在原消费 owner 内按有限预算重建已经退出的瞬时 Kafka 会话。
+// runConsumerSessions 业务作用：在原消费 owner 内应用已接受的订阅或按预算接续瞬时会话故障。
 // 参数说明: 无。
 // 返回：永久失败或恢复耗尽时返回原分类；正常停止不创建后继会话。
 func (s *consumerState) runConsumerSessions() error {
 	var history []time.Time
 	for {
 		failure := s.pollConsumerSession()
-		if !errors.Is(failure, errConsumerSessionTransient) {
+		if !errors.Is(failure, errConsumerSessionTransient) && !errors.Is(failure, errConsumerSubscriptionsChanged) {
 			return failure
 		}
 		if !s.retireConsumerSession() {
@@ -41,18 +41,23 @@ func (s *consumerState) runConsumerSessions() error {
 		if s.ctx.Err() != nil || s.source.admission.Load() {
 			return nil
 		}
-		var allowed bool
-		history, allowed = nextConsumerRecovery(history, time.Now(), s.recovery)
-		if !allowed {
-			return fmt.Errorf("%w: %w", ErrConsume, ErrConsumerRecoveryExhausted)
-		}
-		if !waitConsumerRecovery(s.ctx, consumerRecoveryDelay(s.recovery, len(history), s.config.Group)) {
-			return nil
+		if !s.hasPendingSubscription() {
+			var allowed bool
+			history, allowed = nextConsumerRecovery(history, time.Now(), s.recovery)
+			if !allowed {
+				return fmt.Errorf("%w: %w", ErrConsume, ErrConsumerRecoveryExhausted)
+			}
+			if !waitConsumerRecovery(s.ctx, consumerRecoveryDelay(s.recovery, len(history), s.config.Group)) {
+				return nil
+			}
 		}
 		if s.source.admission.Load() {
 			return nil
 		}
-		client, err := s.newConsumerClient()
+		s.mu.Lock()
+		topics := s.subscriptions
+		s.mu.Unlock()
+		client, err := s.newConsumerClient(topics)
 		if err != nil {
 			return ErrConsume
 		}
@@ -60,6 +65,7 @@ func (s *consumerState) runConsumerSessions() error {
 		// 已等待原物理会话及业务回调退出。只有仍持有原组时才允许下一轮实际 poll。
 		s.client = client
 		s.retiring = false
+		s.subscriptionPending = false
 		admitted := !s.closing && !s.source.admission.Load()
 		s.mu.Unlock()
 		if !admitted {

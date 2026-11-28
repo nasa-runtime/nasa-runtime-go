@@ -87,20 +87,33 @@ func freezeDeadLetter(lanes map[string]*Producer, consumer ConsumerConfig, topic
 	if options.MaxEvidenceBytes < consumer.MaxBytes || options.MaxEvidenceBytes > maxCommittedPageBytes {
 		return nil, ErrConfig
 	}
-	for _, topic := range consumer.Topics {
-		if strings.HasSuffix(topic, options.Suffix) {
-			// 死信主题不能回到同一死信流程，避免失败环路无限追加记录。
-			return nil, ErrConfig
-		}
-		if _, ok := topics[topic+options.Suffix]; !ok {
-			return nil, ErrConfig
-		}
+	if err := validateDeadLetterTopics(consumer.Topics, topics, options.Suffix); err != nil {
+		return nil, err
 	}
 	return &deadLetterPlan{
 		suffix: options.Suffix,
 		lane:   lane.state,
 		limit:  options.MaxEvidenceBytes,
 	}, nil
+}
+
+// validateDeadLetterTopics 业务作用：避免启动或替换订阅时把死信目标接回同一组，保证各来源都能按原策略处置。
+// 参数说明：
+// - requested：本轮提出的源主题。
+// - allowed：原 Kafka 来源已经允许的主题。
+// - suffix：此组冻结的死信后缀。
+// 返回：每个来源都有允许且非递归的目标时成功，否则拒绝整组主题。
+func validateDeadLetterTopics(requested []string, allowed map[string]struct{}, suffix string) error {
+	for _, topic := range requested {
+		if strings.HasSuffix(topic, suffix) {
+			// 死信主题不能回到同一死信流程，避免失败环路无限追加记录。
+			return ErrConfig
+		}
+		if _, ok := allowed[topic+suffix]; !ok {
+			return ErrConfig
+		}
+	}
+	return nil
 }
 
 // SendDeadLetter 业务作用：从当前分配保有的原始 Kafka 记录发布持久死信。

@@ -82,6 +82,8 @@ type ConsumerSnapshot struct {
 
 	// PausedPartitions 是当前分配上由调用方暂停的分区。
 	PausedPartitions []ConsumerPartition
+	// Subscriptions 是普通组已经接受的订阅，实际生效范围由 Partitions 表示。
+	Subscriptions []string
 }
 
 type queuedConsumerRecord struct {
@@ -107,35 +109,37 @@ type consumerState struct {
 	retry          ConsumerRetryConfig
 	recovery       ConsumerRecoveryConfig
 
-	mu                sync.Mutex
-	partitions        map[ConsumerPartition]struct{}
-	operatorPaused    map[ConsumerPartition]struct{}
-	nextPositions     map[ConsumerPartition]consumerPositionProof
-	seeking           *consumerSeek
-	assignment        uint64
-	queue             []queuedConsumerRecord
-	bytes             int
-	closing           bool
-	closed            bool
-	recovering        bool
-	retiring          bool
-	fixedResume       map[ConsumerPartition]fixedRecoveryPosition
-	latestCandidate   *consumerLatestAssignment
-	latestFloors      map[ConsumerPartition]consumerLatestFloor
-	failure           error
-	changed           chan struct{}
-	assignmentContext context.Context
-	cancelAssignment  context.CancelFunc
-	member            groupGeneration
-	progress          map[ConsumerPartition]*partitionProgress
-	pending           int
-	dispatching       map[ConsumerPartition]map[consumerDispatchOrder]*processingReceipt
-	handling          int
-	dispatchBytes     int
-	committing        *offsetCommit
-	deadLetterJob     *deadLetterWork
-	dispatchBlocked   map[ConsumerPartition]map[*processingReceipt]bool
-	retained          int
+	mu                  sync.Mutex
+	partitions          map[ConsumerPartition]struct{}
+	subscriptions       []string
+	subscriptionPending bool
+	operatorPaused      map[ConsumerPartition]struct{}
+	nextPositions       map[ConsumerPartition]consumerPositionProof
+	seeking             *consumerSeek
+	assignment          uint64
+	queue               []queuedConsumerRecord
+	bytes               int
+	closing             bool
+	closed              bool
+	recovering          bool
+	retiring            bool
+	fixedResume         map[ConsumerPartition]fixedRecoveryPosition
+	latestCandidate     *consumerLatestAssignment
+	latestFloors        map[ConsumerPartition]consumerLatestFloor
+	failure             error
+	changed             chan struct{}
+	assignmentContext   context.Context
+	cancelAssignment    context.CancelFunc
+	member              groupGeneration
+	progress            map[ConsumerPartition]*partitionProgress
+	pending             int
+	dispatching         map[ConsumerPartition]map[consumerDispatchOrder]*processingReceipt
+	handling            int
+	dispatchBytes       int
+	committing          *offsetCommit
+	deadLetterJob       *deadLetterWork
+	dispatchBlocked     map[ConsumerPartition]map[*processingReceipt]bool
+	retained            int
 }
 
 // StartConsumer 业务作用：让目录按精确来源登记并拥有一个真实普通消费组。
@@ -235,8 +239,9 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 		deadLetter:     deadLetter,
 		retry:          retry,
 		recovery:       recovery,
+		subscriptions:  config.Topics,
 	}
-	client, err := state.newConsumerClient()
+	client, err := state.newConsumerClient(config.Topics)
 	if err != nil {
 		cancel()
 		return nil, ErrConfig
@@ -252,9 +257,10 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 }
 
 // newConsumerClient 业务作用：使用同一来源身份建立单代 Kafka 会话，恢复期间复用原订阅、分配和读取策略。
-// 参数说明: 无。
+// 参数说明：
+// - topics：下一代物理客户端要使用的完整订阅。
 // 返回：新建的物理客户端，原组的启动和准入责任仍由外层 owner 管理。
-func (s *consumerState) newConsumerClient() (*kgo.Client, error) {
+func (s *consumerState) newConsumerClient(topics []string) (*kgo.Client, error) {
 	config := s.config
 	lane := s.source.lanes[DefaultLane].state
 	start := kgo.NewOffset().AtEnd()
@@ -269,7 +275,7 @@ func (s *consumerState) newConsumerClient() (*kgo.Client, error) {
 	options := []kgo.Opt{
 		kgo.ClientID("nasa-" + s.source.name + "-consumer"),
 		kgo.ConsumerGroup(config.Group),
-		kgo.ConsumeTopics(config.Topics...),
+		kgo.ConsumeTopics(topics...),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
 		kgo.OnPartitionsAssigned(s.onAssigned),
@@ -365,6 +371,14 @@ func ValidateConsumerGroup(group string) error {
 // - assignments：Kafka assignor 完整分配的 topic 与分区。
 // 返回：无返回值。清理旧分配并通知当前等待方。
 func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assignments map[string][]int32) {
+	s.mu.Lock()
+	// 旧物理会话退役时仍可能报告分配，不能用它重新打开已经撤销的订阅。
+	if s.closing || s.retiring || s.client != client || s.source.admission.Load() {
+		s.mu.Unlock()
+		return
+	}
+	topics := s.subscriptions
+	s.mu.Unlock()
 	member, generation := client.GroupMetadata()
 	if member == "" || generation < 0 {
 		s.rejectAssignment(client, ErrConsume)
@@ -376,7 +390,7 @@ func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assign
 		limit = len(s.fixed.positions)
 	}
 	for topic, partitionIDs := range assignments {
-		if _, allowed := slices.BinarySearch(s.config.Topics, topic); !allowed {
+		if _, allowed := slices.BinarySearch(topics, topic); !allowed {
 			// 分配信息越过冻结的主题范围时停止新交付，避免其他来源的记录进入本组。
 			s.rejectAssignment(client, ErrConsume)
 			return
@@ -539,6 +553,9 @@ func (s *consumerState) run() {
 func (s *consumerState) pollConsumerSession() error {
 	var paused map[ConsumerPartition]struct{}
 	for s.ctx.Err() == nil {
+		if s.hasPendingSubscription() {
+			return errConsumerSubscriptionsChanged
+		}
 		s.applyPendingConsumerSeek(nil)
 		paused = s.syncConsumerFetch(paused)
 		if err := s.poll(); err != nil {
@@ -814,6 +831,10 @@ func (g *ConsumerGroup) Snapshot() ConsumerSnapshot {
 func (s *consumerState) snapshotLocked() ConsumerSnapshot {
 	partitions := make([]ConsumerPartition, 0, len(s.partitions))
 	var paused []ConsumerPartition
+	var subscriptions []string
+	if s.fixed == nil {
+		subscriptions = slices.Clone(s.subscriptions)
+	}
 	closing := s.closing || s.source.admission.Load()
 	if !closing {
 		for coordinate := range s.partitions {
@@ -839,6 +860,7 @@ func (s *consumerState) snapshotLocked() ConsumerSnapshot {
 		Closed:        s.closed,
 
 		PausedPartitions: paused,
+		Subscriptions:    subscriptions,
 	}
 }
 

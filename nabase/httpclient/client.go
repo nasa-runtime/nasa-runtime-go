@@ -121,6 +121,20 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		mainDone = true
 		return nil, newCallError(ErrContext, cause)
 	}
+	if c.admission != nil {
+		// 在编码、服务发现与网络副作用之前复验借用资格，实际准入回调退出前继续占用原客户端责任。
+		abnormalKind = ErrAdmission
+		if admissionErr := c.admission(callContext); admissionErr != nil {
+			mainDone = true
+			return nil, newCallError(ErrAdmission, admissionErr)
+		}
+		if cause := callContext.Err(); cause != nil {
+			// 准入回调可能消耗总预算，期限已尽时不再进入业务编码或发现。
+			mainDone = true
+			return nil, newCallError(ErrContext, cause)
+		}
+	}
+	abnormalKind = ErrEncode
 	if operation.prepare != nil {
 		request, err = operation.prepare(callContext, s.config.MaxRequestBytes)
 		if err != nil {

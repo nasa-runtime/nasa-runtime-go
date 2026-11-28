@@ -40,9 +40,9 @@ func (s *clientState) release() {
 
 // StopAdmission 业务作用：永久撤销新HTTP调用资格，再由唯一后台关闭过程等待全部实际责任退出。
 // 参数说明: 无。
-// 返回：是否首次停止；不等待日志、在途请求或资源关闭，不取消已经受理的业务。借用资源不被关闭。
+// 返回：具有所有权且首次停止时为真，不等待日志、在途请求或资源关闭。借用句柄不取得停止权。
 func (c *Client) StopAdmission() bool {
-	if c == nil || c.state == nil {
+	if c == nil || c.state == nil || c.admission != nil {
 		return false
 	}
 	s := c.state
@@ -99,10 +99,14 @@ func (s *clientState) finishClose() {
 // Close 业务作用：先永久停止准入，再按调用方预算观察唯一关闭过程，不用等待超时冒充资源已经排干。
 // 参数说明：
 // - ctx：仅限制本次等待；为空拒绝，不取消进行中的关闭或业务请求。
-// 返回：真实关闭完成时返回关闭结果；等待取消或期限返回对应错误，关闭过程继续且可再次等待，已完成事实优先。
+// 返回：真实关闭完成时返回关闭结果；借用句柄返回 ErrClientOwnership，等待取消或期限不撤销原关闭过程。
 func (c *Client) Close(ctx context.Context) error {
 	if c == nil || c.state == nil {
 		return ErrClient
+	}
+	if c.admission != nil {
+		// 业务借用只授予一次次发送资格，共享连接池的退役由唯一原 owner 决定。
+		return ErrClientOwnership
 	}
 	if ctx == nil {
 		return ErrContext

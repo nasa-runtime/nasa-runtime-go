@@ -126,6 +126,8 @@ httpComponent := napp.Component{
 
 需要发现时在Prepare借用已声明的发现owner资源，使用NewOwnedDiscoveryClient并把该owner列为直接依赖；HTTP组件始终不关闭共享发现。具名场景可在同一owner中明确装配ClientSet，各客户端均须纳入其停止与真实排干。HTTP不会自动寻找容器中同类型的资源或从名称猜测发现环境。
 
+`BorrowWithAdmission` 从原客户端派生共享连接池的业务句柄，每次调用先在真实调用额度内复验宿主准入。普通、发现、类型化 JSON 和流式调用共用该准入，`ClientSet` 选择后也保留它。业务借用拒绝关闭或替换准入；真正的连接池停止和排干由原客户端承担。
+
 自定义拦截逻辑通过宿主并发安全RoundTripper装配，遵守请求正文关闭和单次调用合同。跨目标传播Header须按业务显式白名单构造RequestConfig，先决定目标的信任域，再决定可传字段；不把所有入站头或凭据直接交给任意URL。拦截器及发现实现不得修改已交付请求材料或绕过调用方context启动未跟踪的业务。
 
 服务端下载、缓存、可信代理IP及浏览器声明位于[naweb](../../naweb/README.md)，不与出站客户端共享请求状态。

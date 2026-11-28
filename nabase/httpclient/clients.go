@@ -18,25 +18,27 @@ type ClientSet struct {
 }
 
 type clientSetState struct {
-	clients       map[string]*clientState
-	defaultClient *clientState
+	clients       map[string]*Client
+	defaultClient *Client
 }
 
 // NewClientSet 业务作用：冻结场景或qualifier到共享客户端的绑定，防止未知名称或缺省选择把请求发到另一业务环境。
 // 参数说明：
 // - clients：最多256个显式命名的既有客户端，名称为1..64字节ASCII字母数字、下划线或连字符且首字符为字母数字。
 // - defaultName：宿主显式默认引用；空值仅选择名为primary的客户端，不猜选唯一条目。
-// 返回：只共享既有客户端的不可变集合；非法、空句柄或未知显式默认引用拒绝。不创建客户端、连接池、注册或关闭资源。
+// 返回：保留每个客户端原状态和借用门禁的不可变集合；非法、空句柄或未知显式默认引用拒绝。
 func NewClientSet(clients map[string]*Client, defaultName string) (*ClientSet, error) {
 	if len(clients) > MaxClients {
 		return nil, ErrClientSet
 	}
-	result := &clientSetState{clients: make(map[string]*clientState, len(clients))}
+	result := &clientSetState{clients: make(map[string]*Client, len(clients))}
 	for name, client := range clients {
 		if !validClientName(name) || client == nil || client.state == nil {
 			return nil, ErrClientSet
 		}
-		result.clients[strings.Clone(name)] = client.state
+		// 确切复制原句柄，后续场景选择不能把受限借用恢复为具有关闭权的客户端。
+		frozen := *client
+		result.clients[strings.Clone(name)] = &frozen
 	}
 	if defaultName != "" {
 		if !validClientName(defaultName) || result.clients[defaultName] == nil {
@@ -52,24 +54,25 @@ func NewClientSet(clients map[string]*Client, defaultName string) (*ClientSet, e
 // Client 业务作用：按明确场景选择调用能力，未知名称不回退到primary、全局客户端或其它发现环境。
 // 参数说明：
 // - name：空值选择构造时的默认引用，其它值必须精确命中原集合。
-// 返回：共享原私有状态的独立句柄；空集合、缺默认或未知场景拒绝，无网络操作或按名称动态创建。
+// 返回：共享原私有状态和准入的独立句柄；空集合、缺默认或未知场景拒绝。
 func (s *ClientSet) Client(name string) (*Client, error) {
 	if s == nil || s.state == nil {
 		return nil, ErrClientSet
 	}
-	state := s.state.defaultClient
+	client := s.state.defaultClient
 	if name != "" {
 		if !validClientName(name) {
 			return nil, ErrUnknownClient
 		}
-		state = s.state.clients[name]
-		if state == nil {
+		client = s.state.clients[name]
+		if client == nil {
 			return nil, ErrUnknownClient
 		}
-	} else if state == nil {
+	} else if client == nil {
 		return nil, ErrDefaultClient
 	}
-	return &Client{state: state}, nil
+	frozen := *client
+	return &frozen, nil
 }
 
 // validClientName 业务作用：为场景目录限定有限且无歧义的连接身份，避免任意目标URL变成资源缓存键。

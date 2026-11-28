@@ -23,6 +23,7 @@ const (
 var (
 	ErrConfig            = errors.New("nabase/httpclient: configuration rejected")
 	ErrClient            = errors.New("nabase/httpclient: client unavailable")
+	ErrClientOwnership   = errors.New("nabase/httpclient: client ownership required")
 	ErrContext           = errors.New("nabase/httpclient: context unavailable")
 	ErrBusy              = errors.New("nabase/httpclient: capacity exhausted")
 	ErrDiscoveryDisabled = errors.New("nabase/httpclient: discovery unavailable")
@@ -53,7 +54,8 @@ type Config struct {
 }
 
 type Client struct {
-	state *clientState
+	state     *clientState
+	admission CallAdmission
 }
 
 type clientState struct {

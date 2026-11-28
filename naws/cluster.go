@@ -94,6 +94,8 @@ type Notifier interface {
 // DefaultNodeTTL 默认节点存活 TTL:超过这段时间没"听到"某节点即判为下线。对照 Rust DEFAULT_NODE_TTL。
 const DefaultNodeTTL = 30 * time.Second
 
+const defaultClusterReadyTimeout = 5 * time.Second
+
 // presence 类型(message_bytes=nil 时复用 ClusterEvent.MessageMode 字段表达):
 //
 //	FULL=全量快照(周期对账整体替换该节点群集合);ADD/DEL=增量(群 0↔1 跃迁即时广播)。
@@ -208,14 +210,15 @@ func (c *Cluster) Stats() ClusterStats {
 // 参数说明: 无。
 // 返回：通知器报告就绪时成功。超时、通知器拒绝或已关闭时由调用方处理失败。
 func (c *Cluster) Start() error {
-	return c.start(context.Background())
+	return c.start(context.Background(), defaultClusterReadyTimeout)
 }
 
 // start 业务作用：将控制接收入口的准备纳入宿主绑定操作的取消范围。
 // 参数说明：
 // - ctx：仅约束本轮集群准备的时间范围，成功后通知器继续遵守集群自身生命周期。
+// - timeout：通知器准备的单次最长等待时间。
 // 返回：宿主仍拥有准备权且真实就绪时成功。宿主撤销时，由绑定流程关闭本次集群资源。
-func (c *Cluster) start(ctx context.Context) error {
+func (c *Cluster) start(ctx context.Context, timeout time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -225,7 +228,7 @@ func (c *Cluster) start(ctx context.Context) error {
 			Msg:  "notifier is stopped",
 		}
 	}
-	startCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	startCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
@@ -245,7 +248,7 @@ func (c *Cluster) start(ctx context.Context) error {
 		}
 		return &StartError{
 			Kind: StartNotReady,
-			Msg:  "notifier not ready within 5s",
+			Msg:  "notifier not ready within " + timeout.String(),
 		}
 	}
 }

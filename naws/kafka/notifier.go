@@ -39,6 +39,15 @@ type KafkaNotifier struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	onMessage naws.OnMessageFunc
+	owner     *nafka.ConsumerGroup
+}
+
+type controlStartup struct {
+	ctx           context.Context
+	maxBytes      int
+	minPartitions int
+	deadLetter    *nafka.DeadLetterConfig
+	onExit        func(error)
 }
 
 var _ naws.Notifier = (*KafkaNotifier)(nil)
@@ -86,6 +95,16 @@ func NewKafkaNotifier(source *nafka.Source, config KafkaControlConfig) (*KafkaNo
 // - onMessage：同步接收已核对信封的控制回调。
 // 返回：实际控制主题已分配时成功。无效配置、重复启动或无法分配时返回明确启动错误。
 func (n *KafkaNotifier) Start(parent context.Context, onMessage naws.OnMessageFunc) error {
+	return n.start(parent, onMessage, nil)
+}
+
+// start 业务作用：登记控制回调和唯一消费责任，支持作为独立通知器或受管运行体的控制面启动。
+// 参数说明：
+// - parent：控制面任务的生命周期。
+// - onMessage：验证通过的控制字节的同步回调。
+// - managed：受管运行体的共享启动期限、分配范围与消费额度；独立模式为空。
+// 返回：原控制组满足准备条件时成功，无法取得或原生命周期停止时失败。
+func (n *KafkaNotifier) start(parent context.Context, onMessage naws.OnMessageFunc, managed *controlStartup) error {
 	if n == nil || n.source == nil || parent == nil || onMessage == nil {
 		return &naws.StartError{
 			Kind: naws.StartNotReady,
@@ -110,15 +129,16 @@ func (n *KafkaNotifier) Start(parent context.Context, onMessage naws.OnMessageFu
 	n.onMessage = onMessage
 	n.mu.Unlock()
 	ready := make(chan error, 1)
-	go n.runControl(ready)
+	go n.runControl(ready, managed)
 	return <-ready
 }
 
 // runControl 业务作用：持有真实控制消费组及其关闭责任，以启动结果交付已核实的分配。
 // 参数说明：
 // - ready：报告一次明确启动结果的独立通道。
+// - managed：共享期限和控制组的受管要求，独立通知器使用自身默认范围。
 // 返回：无返回值。停止准入后等待原消费组与已经接管的控制发送退出。
-func (n *KafkaNotifier) runControl(ready chan<- error) {
+func (n *KafkaNotifier) runControl(ready chan<- error, managed *controlStartup) {
 	var owner *nafka.ConsumerGroup
 	defer func() {
 		n.Shutdown()
@@ -129,28 +149,49 @@ func (n *KafkaNotifier) runControl(ready chan<- error) {
 		_ = n.lane.Flush(context.Background())
 		close(n.done)
 	}()
+	config := nafka.ConsumerConfig{
+		Group:         n.config.Group,
+		Topics:        []string{n.config.Topic},
+		Start:         nafka.ConsumerLatest,
+		Routes:        []nafka.ConsumerRoute{n.route},
+		InvalidRecord: nafka.ConsumerRecordSkip,
+		Unmatched:     nafka.ConsumerRecordSkip,
+		Tombstones:    nafka.ConsumerTombstoneSkip,
+	}
+	requirement := nafka.ConsumerReadyRequirement{Topics: []string{n.config.Topic}}
+	parent, timeout := n.ctx, n.config.ReadyTimeout
+	if managed != nil {
+		config.MaxBytes = managed.maxBytes
+		config.DeadLetter = managed.deadLetter
+		if managed.deadLetter != nil {
+			config.InvalidRecord = nafka.ConsumerRecordDeadLetter
+		}
+		requirement = nafka.ConsumerReadyRequirement{MinPartitions: managed.minPartitions}
+		parent = managed.ctx
+	}
 	var err error
 	if n.ctx.Err() == nil {
-		owner, err = n.source.StartConsumer(nafka.ConsumerConfig{
-			Group:         n.config.Group,
-			Topics:        []string{n.config.Topic},
-			Start:         nafka.ConsumerLatest,
-			Routes:        []nafka.ConsumerRoute{n.route},
-			InvalidRecord: nafka.ConsumerRecordSkip,
-			Unmatched:     nafka.ConsumerRecordSkip,
-		})
+		owner, err = n.source.StartConsumer(config)
 		if err == nil {
-			startup, cancel := context.WithTimeout(n.ctx, n.config.ReadyTimeout)
-			_, err = owner.WaitReady(startup, nafka.ConsumerReadyRequirement{Topics: []string{n.config.Topic}})
+			startup, cancel := context.WithTimeout(parent, timeout)
+			_, err = owner.WaitReady(startup, requirement)
+			if err == nil {
+				err = startup.Err()
+			}
 			cancel()
 		}
 	}
 	n.mu.Lock()
+	n.owner = owner
 	// 发布准入要同时满足实际分配和当前生命周期，关闭中的通知器不能靠迟到分配重新开放。
 	n.open = owner != nil && err == nil && !n.stopping && n.ctx.Err() == nil
 	open := n.open
 	n.mu.Unlock()
 	if !open {
+		if managed != nil && err != nil {
+			ready <- err
+			return
+		}
 		ready <- &naws.StartError{
 			Kind: naws.StartNotReady,
 			Msg:  "Kafka control group did not become ready",
@@ -158,31 +199,37 @@ func (n *KafkaNotifier) runControl(ready chan<- error) {
 		return
 	}
 	ready <- nil
-	n.consumeControl(owner)
+	err = consumeSocketGroup(n.ctx, owner)
+	if managed != nil {
+		managed.onExit(err)
+	}
 }
 
-// consumeControl 业务作用：串行交付控制信封并确认 Kafka 原组的实际安全位点。
+// consumeSocketGroup 业务作用：在受管消费循环中串行交付原记录并确认实际安全位点。
 // 参数说明：
-// - owner：已经取得实际控制主题分配的唯一消费组。
-// 返回：无返回值。临时失权交由原组重新分配，无法确认的终态结束控制接入。
-func (n *KafkaNotifier) consumeControl(owner *nafka.ConsumerGroup) {
-	for n.ctx.Err() == nil {
-		record, err := owner.DispatchNext(n.ctx)
-		if errors.Is(err, nafka.ErrConsumerAssignment) {
+// - ctx：组运行任务的生命周期。
+// - owner：取得实际主题分配的唯一消费组。
+// 返回：正常取消或原组无法继续安全持有交付责任的原因。分区保护保留原位点并允许其他分区推进。
+func consumeSocketGroup(ctx context.Context, owner *nafka.ConsumerGroup) error {
+	for ctx.Err() == nil {
+		record, err := owner.DispatchNext(ctx)
+		if errors.Is(err, nafka.ErrConsumerAssignment) || errors.Is(err, nafka.ErrConsumerHalted) ||
+			errors.Is(err, nafka.ErrConsumerDeadLetterRequired) {
 			continue
 		}
-		if err != nil && !errors.Is(err, nafka.ErrConsumerSkipped) {
-			return
+		if err != nil && !errors.Is(err, nafka.ErrConsumerSkipped) && !errors.Is(err, nafka.ErrConsumerDeadLettered) {
+			return err
 		}
-		// 控制回调已返回，或框架已确认明确跳过，才允许推进真实原组位点。
-		receipt, err := owner.Commit(n.ctx, record.ConsumerPartition)
+		// 只有业务返回、明确跳过或实际死信回执给出可确认事实，才提交原组位点。
+		receipt, err := owner.Commit(ctx, record.ConsumerPartition)
 		if err == nil {
-			_, err = receipt.Wait(n.ctx)
+			_, err = receipt.Wait(ctx)
 		}
 		if err != nil && !errors.Is(err, nafka.ErrConsumerAssignment) && !errors.Is(err, nafka.ErrNoCommitProgress) {
-			return
+			return err
 		}
 	}
+	return ctx.Err()
 }
 
 // deliverControl 业务作用：校验控制信封的原始字节并同步交给本节点目录入口。

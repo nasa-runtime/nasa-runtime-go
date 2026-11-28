@@ -1,0 +1,514 @@
+package kafka
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+
+	"nasa/nafka"
+	"nasa/naws"
+	proto "nasa/naws-proto"
+)
+
+// RuntimeState 表示受管 Kafka 双平面的生命周期。
+type RuntimeState string
+
+const (
+	RuntimeCreated  RuntimeState = "created"
+	RuntimeStarting RuntimeState = "starting"
+	RuntimeRunning  RuntimeState = "running"
+	RuntimeStopping RuntimeState = "stopping"
+	RuntimeStopped  RuntimeState = "stopped"
+	RuntimeFailed   RuntimeState = "failed"
+)
+
+// RuntimeSnapshot 保存双平面的生命周期、实际组分配及来源排干证据。
+type RuntimeSnapshot struct {
+	State     RuntimeState
+	LastError error
+	Control   nafka.ConsumerSnapshot
+	Data      nafka.ConsumerSnapshot
+	Kafka     nafka.SourceSnapshot
+}
+
+// Runtime 拥有单个长连接节点的 Kafka 来源、双平面和独立的业务准入状态。
+type Runtime struct {
+	config     RuntimeConfig
+	contract   TopicContract
+	limits     TopicContractLimits
+	policy     *HeaderPolicy
+	source     *nafka.Source
+	admin      *nafka.KafkaAdmin
+	control    *KafkaNotifier
+	dataGroup  string
+	deadLetter *nafka.DeadLetterConfig
+	notifier   runtimeNotifier
+	relay      runtimeRelay
+	ctx        context.Context
+	cancel     context.CancelFunc
+	mu         sync.Mutex
+	state      RuntimeState
+	lastError  error
+	dataRoute  nafka.ConsumerRoute
+	dataOwner  *nafka.ConsumerGroup
+	work       sync.WaitGroup
+	done       chan struct{}
+}
+
+// NewRuntime 业务作用：在静态契约通过后，建立独占的 Kafka 来源和两个封闭的业务平面。
+// 参数说明：
+// - sourceConfig：独占 Kafka 来源的端点、身份及物理通道配置。
+// - config：节点的独立消费组以及同一运行体的容量和等待条件。
+// - contract：所用主题的启动条件，开发环境可明确授予创建权限。
+// 返回：未启动的运行体，未修改主题或注册消费者。局部装配失败时归还已经建立的来源。
+func NewRuntime(sourceConfig nafka.SourceConfig, config RuntimeConfig, contract TopicContract) (*Runtime, error) {
+	plan, err := config.plan(sourceConfig, contract)
+	if err != nil {
+		return nil, err
+	}
+	contract.DeadLetters = slices.Clone(contract.DeadLetters)
+	source, err := nafka.NewSource(sourceConfig)
+	if err != nil {
+		return nil, err
+	}
+	prepared := false
+	defer func() {
+		if !prepared {
+			// 未交付的来源不保留后台客户端，也不改变已存在的 broker 配置。
+			_ = source.Close(context.Background())
+		}
+	}()
+	control, err := NewKafkaNotifier(source, KafkaControlConfig{
+		Topic:        contract.Control.Name,
+		Lane:         config.ControlLane,
+		LocalNode:    config.LocalNode,
+		Group:        config.ControlGroup,
+		ReadyTimeout: config.ReadyTimeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	publisher, err := NewKafkaDataPublisher(control, contract.Data.Name, config.DataLane, plan.policy)
+	if err != nil {
+		return nil, err
+	}
+	admin, err := source.Admin()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runtime := &Runtime{
+		config:    config,
+		contract:  contract,
+		limits:    plan.limits,
+		policy:    plan.policy,
+		source:    source,
+		admin:     admin,
+		control:   control,
+		dataGroup: plan.dataGroup,
+		ctx:       ctx,
+		cancel:    cancel,
+		state:     RuntimeCreated,
+		done:      make(chan struct{}),
+	}
+	if config.DeadLetterSuffix != "" {
+		runtime.deadLetter = &nafka.DeadLetterConfig{
+			Suffix:           config.DeadLetterSuffix,
+			Lane:             config.DeadLetterLane,
+			MaxEvidenceBytes: config.DeadLetterEvidenceBytes,
+		}
+	}
+	runtime.notifier.runtime = runtime
+	runtime.relay = runtimeRelay{
+		runtime:   runtime,
+		publisher: publisher,
+	}
+	prepared = true
+	return runtime, nil
+}
+
+// Bind 业务作用：装配节点目录和本地发送器，持有两个实际消费组就绪后再开放服务端监听。
+// 参数说明：
+// - ctx：本次监听、主题准备与消费分配的取消范围，成功后运行体持有自身生命周期。
+// - builder：尚未构建的宿主服务配置；当前运行体提供其集群控制、数据通道和就绪条件。
+// - incarnation：宿主为本节点取得的真实代际，用于跨节点发布和旧来源判断。
+// - sinks：允许 Kafka 路由显式选择的本地发送器集合，在装配期间保持稳定。
+// 返回：已经开放接流的运行句柄。失败启动释放监听并进入来源排干；成功后的连接由运行句柄关闭。
+func (r *Runtime) Bind(ctx context.Context, builder *naws.ServerBuilder, incarnation naws.Incarnation,
+	sinks map[string]*naws.Sender) (*naws.RunningServer, error) {
+	if r == nil || ctx == nil || builder == nil {
+		return nil, nafka.ErrConfig
+	}
+	if _, err := naws.ParseIncarnation(incarnation.String()); err != nil {
+		// 未取得真实代际的节点无权开启 Kafka 控制和业务发送。
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.state != RuntimeCreated {
+		r.mu.Unlock()
+		return nil, nafka.ErrClosed
+	}
+	// 先取得唯一启动责任，不能让同一控制组和数据组被另一个宿主监听重复接管。
+	r.state = RuntimeStarting
+	r.work.Add(1)
+	r.mu.Unlock()
+	defer r.work.Done()
+	server, err := builder.Cluster(r.config.LocalNode, &r.notifier).
+		ClusterIncarnation(incarnation).
+		ClusterDataPublisher(&r.relay).
+		ClusterReadyTimeout(r.config.ContractTimeout + r.config.ReadyTimeout).
+		ClusterDegraded(false).
+		Build()
+	if err != nil {
+		r.stop(err)
+		return nil, err
+	}
+	route, err := NewLocalConsumerRoute(r.contract.Data.Name, r.policy, LocalDeliveryConfig{
+		LocalNode:     r.config.LocalNode,
+		DefaultSender: server.Sender(),
+		Sinks:         sinks,
+		Fence:         server.KafkaSourceFence(),
+		MaxTargets:    r.config.MaxTargets,
+		Overflow:      r.config.Overflow,
+		Delivery:      r.config.Delivery,
+	})
+	if err != nil {
+		r.stop(err)
+		return nil, err
+	}
+	r.mu.Lock()
+	// 在启动接收任务前冻结 Sender 白名单及同一节点目录的来源围栏。
+	r.dataRoute = route
+	r.mu.Unlock()
+	operation, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer stop()
+	running, err := server.BindSuspended(operation)
+	if err != nil {
+		r.stop(err)
+		if canceled := ctx.Err(); canceled != nil {
+			return nil, canceled
+		}
+		// 内部失败先登记真实原因再撤销监听准备，不能用随后产生的取消覆盖实际失败。
+		r.mu.Lock()
+		cause := r.lastError
+		r.mu.Unlock()
+		if cause != nil {
+			return nil, cause
+		}
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.state != RuntimeRunning || operation.Err() != nil {
+		r.mu.Unlock()
+		// 关闭先取得生命周期权时，已经准备的端口仍归本调用收尾，不能交给宿主开放。
+		running.Shutdown()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, nafka.ErrClosed
+	}
+	running.Activate()
+	r.mu.Unlock()
+	return running, nil
+}
+
+// start 业务作用：在两组接管之前落实主题契约，并按共享期限确认各自的实际主题分配。
+// 参数说明：
+// - parent：宿主集群持有控制回调的生命周期。
+// - onMessage：送入原节点目录的控制信封回调。
+// 返回：两个独立组都就绪后开放 Kafka 发布。失败时保留原原因，调用方进入共同排干。
+func (r *Runtime) start(parent context.Context, onMessage naws.OnMessageFunc) error {
+	r.mu.Lock()
+	if r.state != RuntimeStarting {
+		r.mu.Unlock()
+		return nafka.ErrClosed
+	}
+	route := r.dataRoute
+	r.work.Add(1)
+	r.mu.Unlock()
+	defer r.work.Done()
+	topics, cancelTopics := context.WithTimeout(r.ctx, r.config.ContractTimeout)
+	// 启动管理操作必须先于消费注册，防止从未证明拓扑或容量的主题取得业务记录。
+	err := r.contract.Enforce(topics, r.admin, r.limits)
+	cancelTopics()
+	if err != nil {
+		return err
+	}
+	invalid := nafka.ConsumerRecordHalt
+	if r.deadLetter != nil {
+		invalid = nafka.ConsumerRecordDeadLetter
+	}
+	startup, cancelStartup := context.WithTimeout(r.ctx, r.config.ReadyTimeout)
+	defer cancelStartup()
+	data, err := r.source.StartConsumer(nafka.ConsumerConfig{
+		Group:         r.dataGroup,
+		Topics:        []string{r.contract.Data.Name},
+		Start:         nafka.ConsumerLatest,
+		MaxBytes:      r.config.ConsumerMaxBytes,
+		Routes:        []nafka.ConsumerRoute{route},
+		DeadLetter:    r.deadLetter,
+		InvalidRecord: invalid,
+		Unmatched:     nafka.ConsumerRecordSkip,
+		Tombstones:    nafka.ConsumerTombstoneSkip,
+		Retry: &nafka.ConsumerRetryConfig{
+			MaxAttempts:            3,
+			DeadLetterOnExhaustion: r.deadLetter != nil,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.dataOwner = data
+	r.mu.Unlock()
+	if err := r.control.start(parent, onMessage, &controlStartup{
+		ctx:           startup,
+		maxBytes:      r.config.ConsumerMaxBytes,
+		minPartitions: int(r.contract.Control.Partitions),
+		deadLetter:    r.deadLetter,
+		onExit:        r.stop,
+	}); err != nil {
+		return err
+	}
+	if err := r.waitAssigned(startup, data); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != RuntimeStarting || startup.Err() != nil || parent.Err() != nil {
+		return nafka.ErrClosed
+	}
+	// 只有契约和两个原生分配同时满足时才发布完整运行状态。
+	r.state = RuntimeRunning
+	r.work.Add(1)
+	go func() {
+		defer r.work.Done()
+		r.stop(consumeSocketGroup(r.ctx, data))
+	}()
+	return nil
+}
+
+// waitAssigned 业务作用：核对两组的实际分区范围，避免沿用另一组仍在等待期间已经撤销的就绪结论。
+// 参数说明：
+// - ctx：两个原生分配共享的准备期限。
+// - data：已登记的唯一数据消费者。
+// 返回：依次复验证明两组满足所用范围时成功。任何保护、失败或取消都保留原错误。
+func (r *Runtime) waitAssigned(ctx context.Context, data *nafka.ConsumerGroup) error {
+	r.control.mu.Lock()
+	control := r.control.owner
+	r.control.mu.Unlock()
+	dataRange := nafka.ConsumerReadyRequirement{MinPartitions: int(r.contract.Data.Partitions)}
+	controlRange := nafka.ConsumerReadyRequirement{MinPartitions: int(r.contract.Control.Partitions)}
+	for {
+		if _, err := data.WaitReady(ctx, dataRange); err != nil {
+			return err
+		}
+		status, err := control.Readiness(controlRange)
+		if err != nil {
+			return err
+		}
+		if status.Ready() {
+			return ctx.Err()
+		}
+		if _, err := control.WaitReady(ctx, controlRange); err != nil {
+			return err
+		}
+	}
+}
+
+// Submit 业务作用：在双平面就绪期间经固定业务主题和数据通道提交原文。
+// 参数说明：
+// - ctx：本次原文接管范围。
+// - record：待投递路由与正文；空主题采用本运行体数据主题，来源身份按固定规则核对。
+// 返回：实际生产收据。非业务主题、未就绪、关停或路由超额时拒绝。
+func (r *Runtime) Submit(ctx context.Context, record PushRecord) (*nafka.Receipt, error) {
+	if r == nil {
+		return nil, nafka.ErrClosed
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != RuntimeRunning {
+		return nil, nafka.ErrClosed
+	}
+	if record.Topic != "" && record.Topic != r.contract.Data.Name {
+		// 对业务开放的入口只允许固定数据主题，避免绕过控制与死信的物理边界。
+		return nil, nafka.ErrRecord
+	}
+	record.Topic = r.contract.Data.Name
+	return r.relay.publisher.publisher.Submit(ctx, record)
+}
+
+// Snapshot 业务作用：观察受管生命周期、两组实际分配和来源排干进度。
+// 参数说明: 无。
+// 返回：独立的各级采样；部分启动时尚未注册的组只提供冻结名称。
+func (r *Runtime) Snapshot() RuntimeSnapshot {
+	if r == nil || r.source == nil {
+		return RuntimeSnapshot{}
+	}
+	r.mu.Lock()
+	state, cause, data := r.state, r.lastError, r.dataOwner
+	r.mu.Unlock()
+	r.control.mu.Lock()
+	control := r.control.owner
+	r.control.mu.Unlock()
+	snapshot := RuntimeSnapshot{
+		State:     state,
+		LastError: cause,
+		Control:   nafka.ConsumerSnapshot{Group: r.config.ControlGroup},
+		Data:      nafka.ConsumerSnapshot{Group: r.dataGroup},
+		Kafka:     r.source.Snapshot(),
+	}
+	if control != nil {
+		snapshot.Control = control.Snapshot()
+	}
+	if data != nil {
+		snapshot.Data = data.Snapshot()
+	}
+	return snapshot
+}
+
+// Shutdown 业务作用：撤销整个 Kafka 双平面的接管并等待各组回调和生产收据实际排干。
+// 参数说明：
+// - ctx：本次等待范围，与配置的关闭预算取更早截止点；结束等待后可再次查询或等待。
+// 返回：来源及原任务全部退出时成功。宿主网络监听由 Bind 返回的运行句柄关闭。
+func (r *Runtime) Shutdown(ctx context.Context) error {
+	if r == nil || r.source == nil || ctx == nil {
+		return nafka.ErrConfig
+	}
+	r.stop(nil)
+	select {
+	case <-r.done:
+		return nil
+	default:
+	}
+	wait, cancel := context.WithTimeout(ctx, r.config.ShutdownTimeout)
+	defer cancel()
+	select {
+	case <-r.done:
+		return nil
+	case <-wait.Done():
+		return wait.Err()
+	}
+}
+
+// stop 业务作用：同步撤销双平面接管权，再交由唯一排干任务完成真实资源收尾。
+// 参数说明：
+// - cause：发起关停时确认的实际终止原因，正常关闭为空。
+// 返回：无返回值。重复查询由同一次排干完成信号满足。
+func (r *Runtime) stop(cause error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch r.state {
+	case RuntimeStopping, RuntimeStopped, RuntimeFailed:
+		return
+	}
+	// 先冻结发布准入，再取消控制及数据任务。旧调用无法在停机信号后重新接管记录。
+	r.state = RuntimeStopping
+	if cause != nil {
+		r.state = RuntimeFailed
+		r.lastError = cause
+	}
+	r.control.Shutdown()
+	r.cancel()
+	go r.drain()
+}
+
+// drain 业务作用：汇合原生 Kafka 和上层启动与消费任务的实际退出证据。
+// 参数说明: 无。
+// 返回：无返回值。释放所有资源后广播唯一完成信号，原启动或运行失败原因仍可读取。
+func (r *Runtime) drain() {
+	err := r.source.Close(context.Background())
+	r.control.Wait()
+	r.work.Wait()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state == RuntimeStopping {
+		if err != nil {
+			r.state = RuntimeFailed
+			r.lastError = fmt.Errorf("Kafka socket runtime drain: %w", err)
+		} else {
+			r.state = RuntimeStopped
+		}
+	}
+	close(r.done)
+}
+
+type runtimeNotifier struct {
+	runtime *Runtime
+}
+
+// Start 业务作用：从原宿主集群取得控制回调并统一准备双平面。
+// 参数说明：
+// - parent：宿主集群控制生命周期。
+// - onMessage：交给当前节点目录的已验证信封入口。
+// 返回：完整就绪时成功；原契约或接管失败触发同一来源排干。
+func (n *runtimeNotifier) Start(parent context.Context, onMessage naws.OnMessageFunc) error {
+	err := n.runtime.start(parent, onMessage)
+	if err != nil {
+		n.runtime.stop(err)
+	}
+	return err
+}
+
+// Publish 业务作用：只在双平面运行期把控制信封交给独立控制通道。
+// 参数说明：
+// - payload：原始控制信封在调用完成前保持稳定。
+// 返回：控制通道的实际接管结果；双平面未就绪或退出时关闭。
+func (n *runtimeNotifier) Publish(payload []byte) naws.PublishOutcome {
+	r := n.runtime
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != RuntimeRunning {
+		return naws.PublishClosed
+	}
+	return r.control.Publish(payload)
+}
+
+// Shutdown 业务作用：宿主关闭时同步撤销共同 Kafka 的新接入权。
+// 参数说明: 无。
+// 返回：无返回值。实际退出由 Wait 等待。
+func (n *runtimeNotifier) Shutdown() {
+	n.runtime.stop(nil)
+}
+
+// Wait 业务作用：让宿主的优雅关闭等待同一个 Kafka 排干结果。
+// 参数说明: 无。
+// 返回：无返回值。原来源、消费者及管理任务全部退出后返回。
+func (n *runtimeNotifier) Wait() {
+	<-n.runtime.done
+}
+
+type runtimeRelay struct {
+	runtime   *Runtime
+	publisher *KafkaDataPublisher
+}
+
+// MatchesControl 业务作用：将受管中继限制在同一个双平面和逻辑节点。
+// 参数说明：
+// - notifier：宿主正在绑定的控制通知入口。
+// - node：准备提供来源声明的逻辑节点。
+// 返回：同一运行体的控制通知器和节点配对才允许装配。
+func (p *runtimeRelay) MatchesControl(notifier naws.Notifier, node string) bool {
+	return notifier == &p.runtime.notifier && node == p.runtime.config.LocalNode
+}
+
+// PublishClusterData 业务作用：在整个双平面就绪时从固定 data lane 转发跨节点原文。
+// 参数说明：
+// - source：节点目录绑定的来源与代际。
+// - message：本次调用持有的业务信封，正文按原字节接管。
+// - mode：接收端的长连接编码模式。
+// - targets：显式逻辑节点，nil 表示广播。
+// 返回：实际接管或有限拒绝状态，决不改从控制通道投递。
+func (p *runtimeRelay) PublishClusterData(source naws.ClusterSource, message *proto.Message, mode proto.Mode,
+	targets []string) naws.DataPublishOutcome {
+	r := p.runtime
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != RuntimeRunning {
+		return naws.DataPublishClosed
+	}
+	return p.publisher.PublishClusterData(source, message, mode, targets)
+}

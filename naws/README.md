@@ -16,6 +16,7 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 | --- | --- |
 | `Addr` / `WSAddr` | TCP 默认 127.0.0.1:9090；空 WSAddr 不开 WebSocket |
 | `AuthTimeout` / `HeartbeatTimeout` | 默认 5 秒 / 60 秒 |
+| `ClusterReadyTimeout` | 默认 5 秒；决定监听准备阶段等待集群接收入口的总时限 |
 | `MaxFrame` | 默认 16 MiB，构建下限为 512 字节 |
 | `MaxWSMessageBytes` | 零时自动取 4×(MaxFrame+4)，显式值至少容纳一帧 |
 | `OutboxCap` / `OutboxMaxBytes` | 单队列默认 256 条 / 64 MiB |

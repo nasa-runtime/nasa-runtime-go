@@ -77,9 +77,12 @@ type ServerConfig struct {
 	Backpressure        BackpressurePolicy
 	MaxInflightHandlers int  // Async handler 在飞并发上限
 	ClusterDegraded     bool // true=集群未就绪也继续 bind(打 warning);false=FailFast(bind 失败)
+	ClusterReadyTimeout time.Duration
 }
 
-// DefaultServerConfig 默认配置。对照 Rust ServerConfig::default。
+// DefaultServerConfig 业务作用：给新建长连接服务提供统一监听、容量和启动默认值。
+// 参数说明: 无。
+// 返回：独立的服务配置。连接和集群设施在实际绑定时才启动。
 func DefaultServerConfig() ServerConfig {
 	return ServerConfig{
 		Addr:                "127.0.0.1:9090",
@@ -90,6 +93,7 @@ func DefaultServerConfig() ServerConfig {
 		OutboxMaxBytes:      64 * 1024 * 1024,
 		Backpressure:        DropNew,
 		MaxInflightHandlers: 4096,
+		ClusterReadyTimeout: defaultClusterReadyTimeout,
 	}
 }
 
@@ -113,6 +117,7 @@ var (
 	errClusterRequiresIncarn   = &BuildError{"cluster requires an injected Incarnation"}
 	errMaxFrameTooSmall        = &BuildError{"max_frame too small (< MinMaxFrame)"}
 	errWSMessageLimitTooSmall  = &BuildError{"max_ws_message_bytes must be >= max_frame + 4"}
+	errClusterReadyTimeout     = &BuildError{"cluster readiness timeout must be positive"}
 )
 
 // ── Shared:框架内部共享状态 ───────────────────────────────────────────────
@@ -202,6 +207,15 @@ func (b *ServerBuilder) ClusterDegraded(on bool) *ServerBuilder {
 	b.config.ClusterDegraded = on
 	return b
 }
+
+// ClusterReadyTimeout 业务作用：为集群控制通知器设置宿主监听准备阶段的总时限。
+// 参数说明：
+// - timeout：等待真实集群接收入口就绪的正时长。
+// 返回：同一 builder，Build 在开放端口前拒绝无效时限。
+func (b *ServerBuilder) ClusterReadyTimeout(timeout time.Duration) *ServerBuilder {
+	b.config.ClusterReadyTimeout = timeout
+	return b
+}
 func (b *ServerBuilder) Authorize(f AuthorizeFunc) *ServerBuilder      { b.authorize = f; return b }
 func (b *ServerBuilder) Policy(p InboundPolicyFunc) *ServerBuilder     { b.policy = p; return b }
 func (b *ServerBuilder) PayloadBridge(br PayloadBridge) *ServerBuilder { b.bridge = br; return b }
@@ -239,6 +253,9 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	}
 	if b.config.MaxWSMessageBytes > 0 && b.config.MaxWSMessageBytes < b.config.MaxFrame+4 {
 		return nil, errWSMessageLimitTooSmall
+	}
+	if b.config.ClusterReadyTimeout <= 0 {
+		return nil, errClusterReadyTimeout
 	}
 	if b.dataPublisher != nil && (b.notifier == nil || b.clusterNode == "" ||
 		!b.dataPublisher.MatchesControl(b.notifier, b.clusterNode)) {

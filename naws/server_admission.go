@@ -100,7 +100,7 @@ func (s *Server) bindListeners(ctx context.Context, tcpLn, wsLn net.Listener) (*
 	}
 	cluster := s.shared.cluster
 	if cluster != nil {
-		err := cluster.start(ctx)
+		err := cluster.start(ctx, s.shared.config.ClusterReadyTimeout)
 		if err != nil && (!s.shared.config.ClusterDegraded || ctx.Err() != nil) {
 			// 持有者没有就绪或准备已被撤销，先关闭本次集群的收发权再返回失败。
 			running.Shutdown()

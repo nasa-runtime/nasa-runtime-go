@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -57,57 +58,64 @@ func DefaultRuntimeConfig(node string) RuntimeConfig {
 	}
 }
 
+type runtimePlan struct {
+	limits    TopicContractLimits
+	policy    *HeaderPolicy
+	dataGroup string
+}
+
 // Validate 业务作用：在连接 broker 前核对双平面的实际身份、物理区隔、容量及死信归属。
 // 参数说明：
 // - source：声明全部物理 Kafka 通道和允许主题的来源配置。
 // - contract：控制、数据和死信主题的完整契约。
 // 返回：装配约束满足时成功。配置、主题或容量不合规时拒绝，不构造客户端或改变 broker。
 func (c RuntimeConfig) Validate(source nafka.SourceConfig, contract TopicContract) error {
-	_, err := c.contractLimits(source, contract)
+	_, err := c.plan(source, contract)
 	return err
 }
 
-// contractLimits 业务作用：用真实生效的 Kafka 容量和当前节点策略计算唯一主题约束。
+// plan 业务作用：冻结本次装配实际使用的路由策略、组名及主题容量约束。
 // 参数说明：
 // - source：原运行体使用的 Kafka 来源配置。
 // - contract：各主题角色、大小和管理模式。
-// 返回：可供实际管理核对的容量声明。任一配置不成立时没有可启动的部分结果。
-func (c RuntimeConfig) contractLimits(source nafka.SourceConfig, contract TopicContract) (TopicContractLimits, error) {
+// 返回：保留实际身份和管理核对限制的配置。任一约束不成立时没有可启动的部分结果。
+func (c RuntimeConfig) plan(source nafka.SourceConfig, contract TopicContract) (runtimePlan, error) {
 	if !validHeaderValue(c.LocalNode) || strings.TrimSpace(c.LocalNode) == "" ||
 		!validHeaderValue(c.ControlGroup) || nafka.ValidateConsumerGroup(c.ControlGroup) != nil ||
 		c.ControlLane == c.DataLane || c.ControlLane == c.DeadLetterLane ||
 		c.ReadyTimeout <= 0 || c.ContractTimeout <= 0 || c.ShutdownTimeout <= 0 ||
+		c.ReadyTimeout > time.Duration(math.MaxInt64)-c.ContractTimeout ||
 		c.ConsumerMaxBytes <= 0 || c.KafkaQueueBudgetBytes <= 0 ||
 		c.MaxTargets < 0 || c.Overflow > OverflowDeadLetter || c.Delivery > BestEffort {
-		return TopicContractLimits{}, nafka.ErrConfig
+		return runtimePlan{}, nafka.ErrConfig
 	}
 	if c.Header.SourceIdentity != SourceIdentityRequired {
 		// 集群中继必须同时声明节点与代际，否则接收侧无法撤销旧实例的投递权。
-		return TopicContractLimits{}, fmt.Errorf("%w: cluster data requires source identity", nafka.ErrConfig)
+		return runtimePlan{}, fmt.Errorf("%w: cluster data requires source identity", nafka.ErrConfig)
 	}
 	policy, err := NewHeaderPolicy(c.Header)
 	if err != nil {
-		return TopicContractLimits{}, err
+		return runtimePlan{}, err
 	}
 	dataGroup, err := c.dataGroup(source, contract.Data.Name)
 	if err != nil || dataGroup == c.ControlGroup || dataGroup == source.DefaultConsumerGroup {
 		// 共用原始 group.id 会在处理规则不同的消费者之间分走分区，并混用实际提交位置。
-		return TopicContractLimits{}, fmt.Errorf("%w: data group must be independent", nafka.ErrConfig)
+		return runtimePlan{}, fmt.Errorf("%w: data group must be independent", nafka.ErrConfig)
 	}
 	laneLimits, err := source.ProducerLimits()
 	if err != nil {
-		return TopicContractLimits{}, err
+		return runtimePlan{}, err
 	}
 	maxRecordBytes := 0
 	for _, name := range []string{c.ControlLane, c.DataLane, c.DeadLetterLane} {
 		lane, ok := laneLimits[name]
 		if !ok {
-			return TopicContractLimits{}, fmt.Errorf("%w: %q", nafka.ErrLane, name)
+			return runtimePlan{}, fmt.Errorf("%w: %q", nafka.ErrLane, name)
 		}
 		if contract.Management == ValidateOnly {
 			explicit := source.Lanes[name]
 			if explicit.MaxRecords <= 0 || explicit.MaxBytes <= 0 || explicit.MaxRecordBytes <= 0 {
-				return TopicContractLimits{}, fmt.Errorf("%w: production lane %q requires explicit capacities", nafka.ErrConfig, name)
+				return runtimePlan{}, fmt.Errorf("%w: production lane %q requires explicit capacities", nafka.ErrConfig, name)
 			}
 		}
 		maxRecordBytes = max(maxRecordBytes, lane.MaxRecordBytes)
@@ -118,18 +126,18 @@ func (c RuntimeConfig) contractLimits(source nafka.SourceConfig, contract TopicC
 	}
 	evidence, err := c.deadLetterEvidence(contract)
 	if err != nil {
-		return TopicContractLimits{}, err
+		return runtimePlan{}, err
 	}
 	if budget+2*int64(evidence) > c.KafkaQueueBudgetBytes {
 		// 数据与控制组各可持有一份未确认的死信证据。共用生产通道的队列只计一次。
-		return TopicContractLimits{}, fmt.Errorf("%w: producer queues and dead-letter evidence exceed the budget", nafka.ErrConfig)
+		return runtimePlan{}, fmt.Errorf("%w: producer queues and dead-letter evidence exceed the budget", nafka.ErrConfig)
 	}
 	if err := (nafka.ConsumerReadyRequirement{MinPartitions: c.MaxAssignmentPartitions}).Validate(); err != nil {
-		return TopicContractLimits{}, err
+		return runtimePlan{}, err
 	}
 	fetchLimit, err := (nafka.ConsumerConfig{MaxBytes: c.ConsumerMaxBytes}).PartitionFetchLimit()
 	if err != nil {
-		return TopicContractLimits{}, err
+		return runtimePlan{}, err
 	}
 	limits := TopicContractLimits{
 		FullPresenceInterval:      naws.DefaultNodeTTL / 3,
@@ -140,17 +148,21 @@ func (c RuntimeConfig) contractLimits(source nafka.SourceConfig, contract TopicC
 	}
 	topics, err := contract.checkedTopics(limits)
 	if err != nil {
-		return TopicContractLimits{}, err
+		return runtimePlan{}, err
 	}
 	for _, topic := range topics {
 		if !slices.Contains(source.Producer.Topics, topic.Name) {
-			return TopicContractLimits{}, fmt.Errorf("%w: topic %q is absent from the Kafka source", nafka.ErrTopicContract, topic.Name)
+			return runtimePlan{}, fmt.Errorf("%w: topic %q is absent from the Kafka source", nafka.ErrTopicContract, topic.Name)
 		}
 		if topic.MaxMessageBytes > min(fetchLimit, c.ConsumerMaxBytes) {
-			return TopicContractLimits{}, fmt.Errorf("%w: topic %q exceeds the consumer receive capacity", nafka.ErrConfig, topic.Name)
+			return runtimePlan{}, fmt.Errorf("%w: topic %q exceeds the consumer receive capacity", nafka.ErrConfig, topic.Name)
 		}
 	}
-	return limits, nil
+	return runtimePlan{
+		limits:    limits,
+		policy:    policy,
+		dataGroup: dataGroup,
+	}, nil
 }
 
 // dataGroup 业务作用：固定数据面实际 group.id，确保同一节点上的默认组独立于控制组。

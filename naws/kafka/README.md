@@ -32,6 +32,8 @@
 
 `DefaultRuntimeConfig(node)` 提供独立控制组和必需的来源身份策略。`RuntimeConfig.Validate(source, contract)` 在创建 Kafka 客户端前核对控制组与数据组、各实际生产通道、主题与消息容量。空 `DataGroup` 使用数据主题、节点和来源的广播实例身份派生；稳定组应为每个节点显式分配独立名称。`DeadLetterSuffix` 启用时为控制与数据分别声明死信主题，死信可与数据共用通道。只读生产契约要求各使用的通道显式声明队列条数、字节数和单条记录上限。`KafkaQueueBudgetBytes` 核算全部来源生产队列以及每组可保留的死信证据；进程内存另受消费缓冲、协议和 SDK 开销影响。
 
+`NewRuntime(source, config, contract)` 建立节点独占的 Kafka 来源。用 `runtime.Bind(ctx, builder, incarnation, sinks)` 装配本地发送器和来源围栏。运行体先验证实际主题，再等待控制组与数据组分别取得所配主题的全部分区，随后激活 TCP 和 WebSocket。两个节点各自使用独立组，已有稳定组继续使用其 Kafka 已提交位点。路由只有目标会话存在时才投递，无匹配会话时确认安全跳过。业务可以经 `runtime.Submit(ctx, record)` 向唯一数据主题提交原文，并等待 Kafka 回执。`runtime.Snapshot()` 可观察状态、原组分配和生产通道计数。用 `RunningServer.ShutdownGraceful` 关闭网络和受管 Kafka 责任；`runtime.Shutdown(ctx)` 也可独立等待 Kafka 来源排干。准备失败会释放监听和已取得的 Kafka 资源，已创建的主题保留在 broker。
+
 ## 主题契约
 
 `TopicContract` 声明不同的控制、数据及死信主题。调用 `Enforce` 核对实际分区、副本和主题配置后，宿主才能启动相关消费组。控制主题的保留时间至少覆盖三个完整 presence 周期。所有主题必须支持记录、路由头及固定协议预算。

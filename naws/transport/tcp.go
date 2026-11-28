@@ -22,6 +22,14 @@ type Limits struct {
 	WriteTimeout    time.Duration
 }
 
+// valid 业务作用：在接管传输前验证帧和单次操作容量。
+// 参数说明: 无。
+// 返回：单条消息在有效范围内且组装、写出均有正时限时为 true。
+func (l Limits) valid() bool {
+	return l.MaximumMessage >= 4 && l.MaximumMessage <= 64<<20 &&
+		l.AssemblyTimeout > 0 && l.WriteTimeout > 0
+}
+
 // TCP 持有一个四字节长度前缀的传输，一个读取者和一个写入者可同时工作。
 type TCP struct {
 	conn   net.Conn
@@ -41,8 +49,7 @@ func NewTCP(conn net.Conn, limits Limits, budget *Budget) (*TCP, error) {
 	if conn == nil {
 		return nil, ErrConfig
 	}
-	if limits.MaximumMessage < 4 || limits.MaximumMessage > 64<<20 ||
-		limits.AssemblyTimeout <= 0 || limits.WriteTimeout <= 0 {
+	if !limits.valid() {
 		_ = conn.Close()
 		return nil, ErrConfig
 	}

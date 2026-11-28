@@ -69,6 +69,16 @@ func (b *Budget) reserve(size int) error {
 	}
 }
 
+// release 业务作用：归还已经结束且不再被共享视图持有的字节责任。
+// 参数说明：
+// - size：原来预留的实际字节数。
+// 返回：无返回值。空预算不需要归还。
+func (b *Budget) release(size int) {
+	if b != nil {
+		b.used.Add(-int64(size))
+	}
+}
+
 // Copy 业务作用：先取得预算，再把借用字节复制给独立的传输所有者。
 // 参数说明：
 // - data：调用期间有效的只读输入。
@@ -192,8 +202,8 @@ func (b *Buffer) Close() error {
 	view.data = nil
 	owner.refs--
 	// 子视图仍可持有整块底层分配，不能在关闭原视图时提前归还容量。
-	if owner.refs == 0 && owner.budget != nil {
-		owner.budget.used.Add(-int64(owner.size))
+	if owner.refs == 0 {
+		owner.budget.release(owner.size)
 	}
 	return nil
 }

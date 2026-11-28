@@ -116,6 +116,28 @@ rest_clients:
 
 使用 `NewFileConfigRequestReloaderWithStartupResources` 时，将原计划传入 `FileConfigRequestStartupResources.RESTClients`。后续候选改变整个 `rest_clients` 段、provider 引用、客户端额度或默认归属时要求重启，整帧保留原请求版本和来源观察。
 
+## 命名 HTTPS 客户端
+
+`http_clients` 让每次请求在一个配置视图内选定目的地址、客户端证书、信任根和正文预算。可在同一名称下重载地址和材料，已经接纳的请求继续使用原代直到响应读取和连接责任实际退出。
+
+```yaml
+http_clients:
+  inventory:
+    enabled: true
+    base_url: https://inventory.example.org/api/
+    certificate: secret://inventory-cert
+    private_key: secret://inventory-key
+    trust: secret://inventory-ca
+    request_timeout_ms: 3000
+    max_body_bytes: 1048576
+```
+
+每份配置最多 64 个名称，省略 `enabled` 时保持禁用。证书与私钥必须成对声明，省略 `trust` 使用系统根。默认总期限为 10 秒，上限 300 秒。请求和响应各默认 16 MiB，可以显式配置为 1 字节至 64 MiB。用 `ConfigSnapshot.HTTPClientSecretIDs(ctx)` 得到启用配置引用的材料身份，由宿主通过 `ConfigSecretOptions` 授予确切来源。可预先授权计划内轮换所需的材料身份，文件候选不能扩大授权。
+
+从 `FileConfigRequestReloader` 或 `ConfigRequestStore` 取得 `HTTPClientsInitializer()`，交给 Service 或 Batch 初始化计划。宿主持有发布槽并负责在应用请求排干后关闭它。可通过 `Application.HTTPClient("inventory")` 取得命名句柄，或者在声明 `HTTPClientsInitializer` 依赖的初始化阶段调用 `LookupHTTPClient(scope, "inventory")`，在应用接流后使用。调用 `Request(ctx, ManagedHTTPRequest{Method: http.MethodGet, Path: "items"})` 发起请求。相对路径按基址解析，绝对路径也必须使用同一 HTTPS 主机和端口。返回完整状态、头部、正文和本次固定的配置视图，非 2xx 状态由业务判断。客户端不跟随重定向，传输取消不能作为上游未执行的证据。
+
+启用的名称在应用启动时固定。文件候选变更名称集合时拒绝整帧；同一名称下新地址、限额和 TLS 材料都准备成功后才一起发布。停止应用撤销其名称的业务准入并等待已接纳的请求。连接池的两代容量随受管发布槽管理，旧代没有真实退出时拒绝继续换代。[出站 TLS 材料](../nasecret-http/README.md)
+
 ## 应用资源与业务准入
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
@@ -2034,11 +2056,11 @@ initialView、nextView和`recordPublishedVersion`由宿主提供。宿主先完�
 
 普通准备失败保持当前代可用；发布或退役异常会停止后续请求与发布，保留已发布代号，并通过Close完成整体收尾。`ErrConfigRequestsFailed`表示该实例保留了异常事实，重复Close不会把历史失败改写为成功。业务请求自身返回error、panic或Goexit只归还本次真实责任，不自动停止整个只读发布槽。全部事件使用固定有界门禁，不输出配置、目标名、材料ID、正文或原始错误。
 
-这个发布槽不自动同步原ConfigStore，不实现订阅或目标安装，也不自动接入FileConfigReloader。宿主应为同一业务读取路径明确选择发布入口，不能把两个独立发布槽的依次更新视为一次原子提交。
+宿主为同一业务读取路径明确选择发布入口。配置、材料以及 `http_clients` 使用此发布槽的同一个提交点，其它目标的实际应用事实仍由宿主写入视图。
 
 ### 文件配置与材料的请求重载
 
-`NewFileConfigRequestReloader(ctx, source, initial, resolver, options)`把已有FileConfigSource、它交付的初始候选和固定ConfigSecretResolver连接到独立请求入口。构造准备版本1，`Use`读取同代脱敏配置和材料，`Reload`执行一轮完整重载，`Close`停止并排干。目标状态始终为空：这个入口服务于请求读取，不声明数据库、HTTP客户端等资源已完成安装，也不更新原ConfigStore或FileConfigReloader。
+`NewFileConfigRequestReloader(ctx, source, initial, resolver, options)` 把已有 FileConfigSource、初始候选和固定 ConfigSecretResolver 连接到独立请求入口。构造准备版本 1，`Use` 读取同代脱敏配置和材料，`Reload` 执行一轮完整重载，`Close` 停止并排干。声明的 `http_clients` 使用所选视图的同代连接池。此入口的通用目标状态表为空。
 
 ```go
 requests, err := napp.NewFileConfigRequestReloader(ctx, source, initial, resolver, napp.FileConfigRequestOptions{

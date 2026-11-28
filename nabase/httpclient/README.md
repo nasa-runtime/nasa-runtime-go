@@ -73,7 +73,7 @@ response, err := caller.Do(ctx, request)
 
 目标最长8192字节，Header总计32KiB、128字段及256值；默认User-Agent也计入预算。查询集合最多128键、256值，原有query保留后再追加编码后的集合。正文有限且完整保留，不提供流式大文件接口。
 
-`NewOwnedHTTPSClient` 的独占连接池只允许 HTTPS，请求和响应可分别配置至 64 MiB。用该客户端的 `NewRequest` 根据指定请求预算冻结正文。普通客户端和包级 `NewRequest` 仍使用各自的既有上限。
+`NewOwnedHTTPSClient` 的独占连接池只允许 HTTPS，请求和响应可分别配置至 64 MiB。用该客户端的 `NewRequest` 根据指定请求预算冻结正文，并使用合法的有界扩展 HTTP 方法。含扩展方法的意图只能交给专用 HTTPS 池。普通客户端和包级 `NewRequest` 使用原有方法集合和正文上限。
 
 `Response`交付完整正文、状态、有限响应头和读取结束后的trailer。默认仅2xx成功；完整非2xx响应与`StatusError`同时返回。超限或未完整读取时不交付部分响应；完整响应的Close失败仍保留响应并返回`ErrBodyClose`。使用`errors.Is`区分输入、容量、发现、状态、传输、读取和关闭失败；原始原因只通过显式错误链访问，可能包含业务材料。
 

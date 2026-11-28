@@ -26,7 +26,7 @@ type FileConfigRequestStartupResources struct {
 
 // FileConfigRequestReloader 将固定文件来源和材料解析连接到唯一受管请求发布槽。
 // 使用后不可复制；借入的文件根、source和provider必须覆盖实际Reload、Use及Close责任。
-// 只发布请求读取视图，不安装组件资源、不驱动原ConfigStore、不创建后台轮询。
+// 连接池和材料随请求读取视图发布，应用资源通过显式初始化器登记。该入口不驱动原 ConfigStore 或创建后台轮询。
 type FileConfigRequestReloader struct {
 	mu             *sync.Mutex
 	source         *FileConfigSource
@@ -59,7 +59,7 @@ type FileConfigRequestState struct {
 	Reloading    bool
 	Stopped      bool
 	Failed       bool
-	// Closed 只表示准备调用退出且私有材料全部退役，Close还等待本次同步观测结束。
+	// Closed 只表示准备调用退出且私有材料与 HTTPS 池退役，Close 还等待同步观测结束。
 	Closed bool
 }
 
@@ -78,7 +78,7 @@ type FileConfigRequestReport struct {
 // - initial：同一来源交付的完整候选，全部确定JSON最多1MiB；仍由宿主管理原候选字符串。
 // - resolver：宿主已固定活动ID及确切权限的准备器，复制其不可变句柄，不自动选择声明或建立provider。
 // - options：请求额度和可选的脱敏结构校验；普通配置及材料变化均可产生新代。
-// 返回：版本1的独立入口，初始目标状态为空；失败关闭未交付副本，不接管借入的来源或provider生命周期。
+// 返回：绑定首代材料与 HTTPS 池的独立入口，初始目标状态为空；失败关闭未交付资源，不接管来源或 provider。
 func NewFileConfigRequestReloader(ctx context.Context, source *FileConfigSource, initial *FileConfigCandidate, resolver *ConfigSecretResolver, options FileConfigRequestOptions) (*FileConfigRequestReloader, error) {
 	return newFileConfigRequestReloader(ctx, source, initial, resolver, options, FileConfigRequestStartupResources{})
 }

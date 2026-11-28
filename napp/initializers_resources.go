@@ -188,7 +188,18 @@ func LookupInitializerResource[T any](scope *Scope, initializer, name string) (h
 // - name：已经按该入口业务合同验证的原名称。
 // 返回：应用已开放且资源精确匹配时交付。失权或缺名时不回退到其它运行态。
 func lookupReadyInitializerResource[T any](app *Application, initializer, name string) (T, error) {
-	var result T
+	handle, err := lookupReadyInitializerHandle[T](app, initializer, name)
+	return handle.value, err
+}
+
+// lookupReadyInitializerHandle 业务作用：以原应用准入和确切目录登记为长期业务保留可排干的资源句柄。
+// 参数说明：
+// - app：拥有本次应用目录及准入的原应用。
+// - initializer：确切的初始化器所有者。
+// - name：已经按业务合同验证的原资源名称。
+// 返回：已开放应用中原资源的借用句柄；关闭、缺失或类型不匹配时不交付。
+func lookupReadyInitializerHandle[T any](app *Application, initializer, name string) (Handle[T], error) {
+	var result Handle[T]
 	if app == nil || app.gate == nil || app.directory == nil {
 		return result, ErrResourceInvalid
 	}
@@ -207,7 +218,11 @@ func lookupReadyInitializerResource[T any](app *Application, initializer, name s
 		if !ok {
 			return ErrResourceType
 		}
-		result = value.value
+		result = Handle[T]{
+			value: value.value,
+			owner: entry.owner,
+			id:    entry.id,
+		}
 		return nil
 	})
 	return result, err

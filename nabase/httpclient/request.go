@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -61,14 +63,15 @@ type Request struct {
 }
 
 type requestState struct {
-	kind    TargetKind
-	method  string
-	target  string
-	service string
-	path    string
-	query   string
-	headers http.Header
-	body    []byte
+	kind         TargetKind
+	method       string
+	customMethod bool
+	target       string
+	service      string
+	path         string
+	query        string
+	headers      http.Header
+	body         []byte
 }
 
 // NewRequest 业务作用：冻结一次外部或服务调用的业务意图，在网络前完成目标、查询、请求头和正文的有限校验。
@@ -76,37 +79,42 @@ type requestState struct {
 // - config：URL或Service+Path二选一；External明确禁止服务发现改写，调用期间不得并发修改Header、Query或Body。
 // 返回：只保存独立数据的请求；非法、冲突或超限输入整体拒绝。未显式提供User-Agent时写入nasa-runtime-go，业务显式值包括空值优先；不发现实例、不创建连接或发送请求。
 func NewRequest(config RequestConfig) (*Request, error) {
-	return newRequest(config, MaxRequestBodyBytes)
+	return newRequest(config, MaxRequestBodyBytes, false)
 }
 
 // NewRequest 业务作用：用选定客户端的请求预算冻结业务意图，让专用 HTTPS 调用使用已声明的正文容量。
 // 参数说明：
 // - config：原目标、请求头、参数和正文，冻结期间不得并发修改。
-// 返回：可复用的冻结请求；正文超限或目标不合法时拒绝。发送时仍由实际客户端复验其预算和协议。
+// 返回：可复用的冻结请求。专用 HTTPS 客户端也接受合法扩展方法，发送仍由实际客户端复验其预算和协议。
 func (c *Client) NewRequest(config RequestConfig) (*Request, error) {
 	if c == nil || c.state == nil {
 		return nil, ErrClient
 	}
-	return newRequest(config, c.state.config.MaxRequestBytes)
+	return newRequest(config, c.state.config.MaxRequestBytes, c.state.httpsOnly)
 }
 
 // newRequest 业务作用：在复制调用数据前检查来源已经声明的正文预算，并保留统一目标和请求头规则。
 // 参数说明：
 // - config：需冻结的单次业务意图。
 // - bodyLimit：此构造入口允许保留的最大正文。
+// - httpsOnly：允许专用 HTTPS 入口使用有界的合法扩展方法。
 // 返回：独立请求，输入不合规时拒绝，未执行网络操作。
-func newRequest(config RequestConfig, bodyLimit int) (*Request, error) {
-	if len(config.Body) > bodyLimit || len(config.Method) > 32 {
+func newRequest(config RequestConfig, bodyLimit int, httpsOnly bool) (*Request, error) {
+	if len(config.Body) > bodyLimit || len(config.Method) > MaxURLBytes {
 		return nil, ErrRequest
 	}
 	method := config.Method
 	if method == "" {
 		method = http.MethodGet
 	}
+	var customMethod bool
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
 	default:
-		return nil, ErrRequest
+		if !httpsOnly || !httpguts.ValidHeaderFieldName(method) {
+			return nil, ErrRequest
+		}
+		customMethod = true
 	}
 	target, err := freezeTarget(config)
 	if err != nil {
@@ -139,7 +147,8 @@ func newRequest(config RequestConfig, bodyLimit int) (*Request, error) {
 	if err != nil {
 		return nil, err
 	}
-	target.method = method
+	target.method = strings.Clone(method)
+	target.customMethod = customMethod
 	target.headers = headers
 	target.body = bytes.Clone(config.Body)
 	return &Request{state: target}, nil

@@ -30,6 +30,12 @@ func (r *FileConfigRequestReloader) prepareFileRequests(ctx context.Context, can
 		return nil, nil, identity, err
 	}
 	resolution := candidate.config.Resolution()
+	if r.requests != nil {
+		// 启动已公开的名称不能在新配置中消失或替换，先确认目录再授予候选实际材料读取。
+		if err := r.requests.checkFileHTTPClientNames(ctx, resolution); err != nil {
+			return nil, nil, identity, err
+		}
+	}
 	for _, guard := range r.fixedResources {
 		if err := guard.checkDeclaration(ctx, resolution); err != nil {
 			return nil, nil, identity, err

@@ -84,7 +84,7 @@ func (s *configRequestState) advanceRetirement() {
 	}
 }
 
-// retireGeneration 业务作用：在全部选代调用退出后清除该代材料，并以真实关闭和观测结果结束唯一退役。
+// retireGeneration 业务作用：在全部选代调用退出后清除材料及连接池，以真实关闭和观测结果结束唯一退役。
 // 参数说明：
 // - generation：已取得关闭责任的当前或旧代，新的请求不能再登记到它。
 // 返回：清理及日志结束后才解除两代容量；异常先保护发布槽，后续Close仍会处理其余当前代。
@@ -106,7 +106,7 @@ func (s *configRequestState) retireGeneration(generation *configRequestGeneratio
 		s.mu.Unlock()
 		s.advanceRetirement()
 	}()
-	err = generation.owner.Close(context.Background())
+	err = generation.close()
 	if err != nil {
 		// 不能在旧材料退役失败后继续积累新代；已发布的新代仍保留其事实并由Close负责收尾。
 		s.protectRequests()

@@ -17,8 +17,8 @@ var (
 	ErrConfigRequestsFailed   = errors.New("napp: managed configuration publication or retirement failed")
 )
 
-// ConfigRequestStore 为请求原子选择完整同代视图，并拥有当前代及至多一份候选或退役代材料。
-// 它是独立的受管发布入口，不安装目标资源、不与ConfigStore隐式同步，也不接管输入视图的材料。
+// ConfigRequestStore 为请求原子选择完整同代视图，拥有当前代及至多一份候选或退役代材料和命名 HTTPS 池。
+// 它是独立的受管发布入口，不与 ConfigStore 隐式同步，也不接管输入视图的材料。
 type ConfigRequestStore struct {
 	state *configRequestState
 }
@@ -40,6 +40,7 @@ type configRequestState struct {
 
 type configRequestGeneration struct {
 	owner    *ConfigViewOwner
+	http     map[string]preparedNamedHTTPS
 	version  uint64
 	uses     int
 	retired  bool
@@ -59,7 +60,7 @@ type ConfigRequestState struct {
 	Preparing       bool
 	Stopped         bool
 	Closing         bool
-	// Closed 表示全部拥有代际已退役；Close还等待发布槽最终关闭日志。
+	// Closed 表示全部拥有代际的材料和连接池均已退役；Close 仍等待发布槽最终关闭日志。
 	Closed bool
 	Failed bool
 }
@@ -77,35 +78,32 @@ type ConfigRequestPublication struct {
 // - ctx：初值复制和交付前的取消与期限，不抢占同步清理或日志。
 // - initial：宿主已准备并绑定有效同代材料的视图，输入材料仍由宿主负责。
 // - options：每代正文、请求和复制额度，采用nasecret有限默认；当前与候选或退役代最多共两代。
-// 返回：独立实例；失败或异常清理未交付材料，不创建后台任务、不安装资源、不修改原发布槽。
+// 返回：独立实例；准备声明的命名 HTTPS 池，不拨号。失败或异常清理未交付材料和连接池，不修改其它发布槽。
 func NewConfigRequestStore(ctx context.Context, initial *ConfigView, options nasecret.SnapshotOwnerOptions) (result *ConfigRequestStore, err error) {
-	var owned *ConfigViewOwner
+	var generation *configRequestGeneration
 	normal, delivered := false, false
 	defer func() {
 		defer func() {
-			if !delivered && owned != nil {
-				owned.Close(context.Background())
+			if !delivered && generation != nil {
+				// 构造日志也属于交付条件，异常时必须归还未开放的真实连接池和材料。
+				generation.close()
 			}
 		}()
 		observeConfigRequests(0, normal, err)
 		delivered = normal && err == nil
 	}()
-	owned, err = NewConfigViewOwner(ctx, initial, options)
+	generation, err = prepareConfigRequestGeneration(ctx, initial, options, nil)
 	if err != nil {
 		normal = true
 		return nil, err
 	}
-	state := owned.Snapshot()
+	state := generation.owner.Snapshot()
 	if options.Bytes == 0 {
 		options.Bytes = nasecret.MaxBytes
 	}
 	options.Uses, options.Copies = state.UseLimit, state.CopyLimit
 	result = &ConfigRequestStore{state: &configRequestState{
-		current: &configRequestGeneration{
-			owner:   owned,
-			version: state.Generation,
-			done:    make(chan struct{}),
-		},
+		current: generation,
 		options: options,
 		done:    make(chan struct{}),
 	}}
@@ -118,7 +116,21 @@ func NewConfigRequestStore(ctx context.Context, initial *ConfigView, options nas
 // - ctx：底层请求准入与业务回调使用的原预算，不抢占已进入的context方法、回调或日志。
 // - action：同步请求，只从该ConfigReadView读取同代配置、状态和材料，应等待自己启动的子操作。
 // 返回：保留业务错误、panic或Goexit；每代实际调用含底层准入及所有日志，全部结束才归还名额并接续旧代退役。
-func (s *ConfigRequestStore) Use(ctx context.Context, action func(*ConfigReadView) error) (err error) {
+func (s *ConfigRequestStore) Use(ctx context.Context, action func(*ConfigReadView) error) error {
+	if action == nil {
+		return s.useConfigRequest(ctx, nil)
+	}
+	return s.useConfigRequest(ctx, func(view *ConfigReadView, _ *configRequestGeneration) error {
+		return action(view)
+	})
+}
+
+// useConfigRequest 业务作用：同时固定配置、材料和命名 HTTP 池的代次，并保持实际调用到真实退出。
+// 参数说明：
+// - ctx：底层请求的准入和业务预算。
+// - action：同步业务正文，可在当前代使用资源但不能保存其关闭权。
+// 返回：保留业务结果。相同门禁裁决用量、停机与选代，老代直到同步正文结束才可退役。
+func (s *ConfigRequestStore) useConfigRequest(ctx context.Context, action func(*ConfigReadView, *configRequestGeneration) error) (err error) {
 	var state *configRequestState
 	var generation *configRequestGeneration
 	normal := false
@@ -153,7 +165,9 @@ func (s *ConfigRequestStore) Use(ctx context.Context, action func(*ConfigReadVie
 	generation = state.current
 	generation.uses++
 	state.mu.Unlock()
-	err = generation.owner.Use(ctx, action)
+	err = generation.owner.Use(ctx, func(view *ConfigReadView) error {
+		return action(view, generation)
+	})
 	normal = true
 	return err
 }

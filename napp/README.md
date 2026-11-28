@@ -87,6 +87,12 @@ schema_registries:
 
 `Application.SchemaRegistryMetrics()` 提供该应用的聚合指标读者，可传给 `nametrics-http`。全部启用名称共用一个指标源，导出累计查读、控制结局和缓存占用及容量。标签使用固定结局域。抓取只读客户端的本地计数，应用停止后已取得的读者也会拒绝新采集。
 
+## 命名 REST 客户端
+
+`NewRESTClientsInitializer` 为 Service 或有限 Batch 创建一组独立的 HTTP 客户端。用 `DefaultRESTClientOptions` 初始化默认 10 秒调用预算和 2 秒连接预算，传入可选的 `Discovery` 使用服务发现。选定发现的客户端同样支持普通 HTTP(S) URL。应用只关闭自己创建的连接池。
+
+Service 用 `Application.RESTClient(name)` 精确选择原客户端。依赖初始化器声明 `RESTClientsInitializer`，再用 `LookupInitializerResource[RESTClientBinding]` 取得绑定并在应用开放后调用。业务句柄可直接交给 `httpclient` 的类型化方法，每次调用都会复验原应用的准入。停机等待已经接纳的网络、正文和业务回调真实退出，然后才允许关闭应用依赖。[HTTP 客户端](../nabase/httpclient/README.md)
+
 ## 应用资源与业务准入
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

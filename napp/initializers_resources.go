@@ -181,6 +181,38 @@ func LookupInitializerResource[T any](scope *Scope, initializer, name string) (h
 	}, nil
 }
 
+// lookupReadyInitializerResource 业务作用：供具有固定所有者名称的应用业务端点读取本代已登记能力。
+// 参数说明：
+// - app：实际拥有此目录及准入的应用。
+// - initializer：调用入口固定的资源所有者。
+// - name：已经按该入口业务合同验证的原名称。
+// 返回：应用已开放且资源精确匹配时交付。失权或缺名时不回退到其它运行态。
+func lookupReadyInitializerResource[T any](app *Application, initializer, name string) (T, error) {
+	var result T
+	if app == nil || app.gate == nil || app.directory == nil {
+		return result, ErrResourceInvalid
+	}
+	err := app.gate.Admit(func() error {
+		key := resourceKey{
+			owner: initializer,
+			name:  name,
+		}
+		app.directory.mu.Lock()
+		entry, found := app.directory.initializers[key]
+		app.directory.mu.Unlock()
+		if !found {
+			return ErrResourceMissing
+		}
+		value, ok := entry.value.(resourceValue[T])
+		if !ok {
+			return ErrResourceType
+		}
+		result = value.value
+		return nil
+	})
+	return result, err
+}
+
 // lookupResource 业务作用：同时复验原阶段与依赖声明，再读取本应用的独立初始化资源目录。
 // 参数说明：
 // - scope：原目录访问对象。

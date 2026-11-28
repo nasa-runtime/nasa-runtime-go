@@ -220,29 +220,10 @@ func (o *schemaRegistryOwner) close(ctx context.Context) error {
 // - name：已登记的 Registry 身份，最多 128 个 UTF-8 字节。
 // 返回：固定在原应用的业务接口。准备、停止、缺失或身份非法时拒绝，不临时连接或回退到其它名称。
 func (a *Application) SchemaRegistry(name string) (nafka.SchemaRegistryClient, error) {
-	if a == nil || a.gate == nil || a.directory == nil || !validSchemaRegistryName(name) {
+	if !validSchemaRegistryName(name) {
 		return nil, ErrResourceInvalid
 	}
-	var registry nafka.SchemaRegistryClient
-	err := a.gate.Admit(func() error {
-		key := resourceKey{
-			owner: SchemaRegistriesInitializer,
-			name:  name,
-		}
-		a.directory.mu.Lock()
-		entry, found := a.directory.initializers[key]
-		a.directory.mu.Unlock()
-		if !found {
-			return ErrResourceMissing
-		}
-		value, ok := entry.value.(resourceValue[nafka.SchemaRegistryClient])
-		if !ok {
-			return ErrResourceType
-		}
-		registry = value.value
-		return nil
-	})
-	return registry, err
+	return lookupReadyInitializerResource[nafka.SchemaRegistryClient](a, SchemaRegistriesInitializer, name)
 }
 
 // validSchemaRegistryName 业务作用：保持配置声明、依赖查找和应用接口使用同一命名合同。

@@ -29,6 +29,8 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 
 ## 客户端与发送
 
+需要直接接管底层长度帧的宿主可以使用 [naws/transport](transport/README.md) 管理 TCP 帧、操作期限和共享接收预算。
+
 `NewClientBuilder(addr)` 配置 Endpoint、Token、ConnectTimeout、MaxFrame 与重连，再 Build/Connect。`Send`、`SendMessage` 等返回本地发送准入事实，不表示对端业务已处理；自动重连不等于可靠消息重放。
 
 服务端 `Sender.Send`/`SendLocal` 返回 SendReport；按会话、用户、组或端点路由仍受本地会话及队列状态约束。跨节点投递不自动提供持久业务 ACK 或全局顺序。

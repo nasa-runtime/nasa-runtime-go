@@ -1,5 +1,15 @@
 # naobject
 
+## 有界 S3 对象存储
+
+`NewS3ObjectStore(ctx, options)` 为一个显式 S3 bucket 创建独占签名客户端。用 `DefaultS3ObjectOptions` 提供端点、bucket、签名区域及 `nasecret.SecretBytes` 凭据。默认单次期限为 10 秒、单对象容量为 16 MiB，最大容量为 256 MiB。端点支持 path-style 和部署路径前缀，远程地址使用 HTTPS。通过 `HealthCheck` 实际验证 bucket 可访问。
+
+`NewObjectKey` 接受不含空段和点路径段的相对 key。`Put` 写入完整对象及 SHA-256 元数据，`CreateOnly` 由服务端原子判定原键是否存在。`Get` 限界读取正文并校验摘要，`Head` 只查询长度与元数据，`Delete` 保留幂等结果。缺失摘要默认拒绝，存在摘要时始终验证正文。ETag 只作为服务端元数据返回。
+
+连接关闭前先停止新调用并等待已接纳请求释放实际响应，然后清理池和私有凭据副本。失败或取消可能发生在远端写入之后，调用方应按稳定 key 核对实际状态。
+
+## 文件上传与分片
+
 提供 S3 上传、本地文件上传、分片暂存/合并、图片处理与视频取帧。导入 `nasa/naobject`，通过 `UploadFile` 统一上传入口。
 
 ## 架构与初始化
@@ -24,6 +34,6 @@ SDK 超时可能发生在服务端已经写入之后；错误不证明对象不�
 
 ## 生命周期与观测
 
-现有 adapter 没有统一 Close/Shutdown 或来源级字节 owner。宿主等待上传与清理任务后再关闭 Redis/S3 依赖，不能套用 Rust 受管 object_stores 的完整关闭合同。观察返回的 OssError、分片进度、SDK 延迟、磁盘/对象存储使用量；错误中路径和外部信息需脱敏。
+文件上传宿主等待上传和清理任务结束，再关闭 Redis 与 S3 依赖。观察返回的 OssError、分片进度、SDK 延迟和磁盘、对象存储使用量。日志中避免暴露路径和外部身份。
 
 [部署](../docs/deployment.md)

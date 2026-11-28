@@ -83,6 +83,8 @@ schema_registries:
 
 先根据计划的 `SecretIDs` 为启用项授权并绑定同代材料，再从绑定后的配置取得计划，以计划的 `Initializer` 接入应用。实际准备使用原代次凭据创建连接池。禁用项不读取材料。缓存容量可设置到 65536，实际 HTTP 并发同时受缓存容量和 Go HTTP 客户端的 4096 上限约束。
 
+用 `NewFileConfigRequestReloaderWithStartupResources` 将启动 Registry 计划绑定到受管请求换代，可同时传入启动出站连接计划。候选更改 `schema_registries` 整段、移除正在使用的材料声明或解析出不同材料时要求重启。请求发布和来源观察在整组证据通过后才更新。
+
 ## 应用资源与业务准入
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

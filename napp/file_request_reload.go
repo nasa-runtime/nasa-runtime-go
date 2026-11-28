@@ -17,24 +17,30 @@ type FileConfigRequestOptions struct {
 	Validate func(context.Context, *naml.Resolution) error
 }
 
+// FileConfigRequestStartupResources 声明必须随应用重启才能改变的命名资源及其同代材料。
+type FileConfigRequestStartupResources struct {
+	SocketClients    *SocketClientsPlan
+	SchemaRegistries *SchemaRegistriesPlan
+}
+
 // FileConfigRequestReloader 将固定文件来源和材料解析连接到唯一受管请求发布槽。
 // 使用后不可复制；借入的文件根、source和provider必须覆盖实际Reload、Use及Close责任。
 // 只发布请求读取视图，不安装组件资源、不驱动原ConfigStore、不创建后台轮询。
 type FileConfigRequestReloader struct {
-	mu            *sync.Mutex
-	source        *FileConfigSource
-	resolver      ConfigSecretResolver
-	options       FileConfigRequestOptions
-	socketClients *socketClientsReloadGuard
-	requests      *ConfigRequestStore
-	identity      fileRequestIdentity
-	active        bool
-	stopped       bool
-	failed        bool
-	done          chan struct{}
-	cancel        context.CancelFunc
-	driver        *FileConfigRequestDriver
-	driverFailed  bool
+	mu             *sync.Mutex
+	source         *FileConfigSource
+	resolver       ConfigSecretResolver
+	options        FileConfigRequestOptions
+	fixedResources []*fixedResourceReloadGuard
+	requests       *ConfigRequestStore
+	identity       fileRequestIdentity
+	active         bool
+	stopped        bool
+	failed         bool
+	done           chan struct{}
+	cancel         context.CancelFunc
+	driver         *FileConfigRequestDriver
+	driverFailed   bool
 }
 
 type fileRequestIdentity struct {
@@ -73,7 +79,7 @@ type FileConfigRequestReport struct {
 // - options：请求额度和可选的脱敏结构校验；普通配置及材料变化均可产生新代。
 // 返回：版本1的独立入口，初始目标状态为空；失败关闭未交付副本，不接管借入的来源或provider生命周期。
 func NewFileConfigRequestReloader(ctx context.Context, source *FileConfigSource, initial *FileConfigCandidate, resolver *ConfigSecretResolver, options FileConfigRequestOptions) (*FileConfigRequestReloader, error) {
-	return newFileConfigRequestReloader(ctx, source, initial, resolver, options, nil)
+	return newFileConfigRequestReloader(ctx, source, initial, resolver, options, FileConfigRequestStartupResources{})
 }
 
 // NewFileConfigRequestReloaderWithSocketClients 业务作用：在受管请求换代前保留启动出站客户端的定义及实际凭据合同。
@@ -89,7 +95,21 @@ func NewFileConfigRequestReloaderWithSocketClients(ctx context.Context, source *
 	if clients == nil {
 		return nil, ErrSocketClientPlan
 	}
-	return newFileConfigRequestReloader(ctx, source, initial, resolver, options, clients)
+	return newFileConfigRequestReloader(ctx, source, initial, resolver, options, FileConfigRequestStartupResources{SocketClients: clients})
+}
+
+// NewFileConfigRequestReloaderWithStartupResources 业务作用：同时保护应用实际使用的出站连接与 Registry 固定定义和材料。
+// 参数说明：
+// - ctx：来源、材料授权及初始证据的共同期限。
+// - source：与 initial 对应的固定文件来源。
+// - initial：这个请求目录接收的原启动文件候选。
+// - resolver：已经授权活动身份及其固定来源的解析器。
+// - options：请求额度及脱敏校验。
+// - resources：实际应用使用的配置计划；每项都使用其已经绑定的原同代材料。
+// 返回：受管请求换代入口。固定声明、材料身份或真实内容不一致均要求重启，保留原请求视图和来源观察。
+func NewFileConfigRequestReloaderWithStartupResources(ctx context.Context, source *FileConfigSource, initial *FileConfigCandidate, resolver *ConfigSecretResolver,
+	options FileConfigRequestOptions, resources FileConfigRequestStartupResources) (*FileConfigRequestReloader, error) {
+	return newFileConfigRequestReloader(ctx, source, initial, resolver, options, resources)
 }
 
 // newFileConfigRequestReloader 业务作用：初始化私有候选与发布槽，并在来源可观察前取得全部固定资源证据。
@@ -99,9 +119,9 @@ func NewFileConfigRequestReloaderWithSocketClients(ctx context.Context, source *
 // - initial：该来源交付的启动候选。
 // - resolver：冻结材料权限的解析器。
 // - options：原请求槽额度与脱敏校验。
-// - clients：可选的启动出站计划。
+// - resources：可选的启动资源和原同代材料权限。
 // 返回：已成功发布初代的请求重载器；未交付的材料和发布槽仍由本构造清理。
-func newFileConfigRequestReloader(ctx context.Context, source *FileConfigSource, initial *FileConfigCandidate, resolver *ConfigSecretResolver, options FileConfigRequestOptions, clients *SocketClientsPlan) (result *FileConfigRequestReloader, err error) {
+func newFileConfigRequestReloader(ctx context.Context, source *FileConfigSource, initial *FileConfigCandidate, resolver *ConfigSecretResolver, options FileConfigRequestOptions, resources FileConfigRequestStartupResources) (result *FileConfigRequestReloader, err error) {
 	var owned *FileConfigRequestReloader
 	normal, delivered := false, false
 	defer func() {
@@ -129,12 +149,10 @@ func newFileConfigRequestReloader(ctx context.Context, source *FileConfigSource,
 		resolver: *resolver,
 		options:  options,
 	}
-	if clients != nil {
-		owned.socketClients, err = freezeSocketClientsReload(ctx, clients)
-		if err != nil {
-			normal = true
-			return nil, err
-		}
+	owned.fixedResources, err = freezeFileRequestStartupResources(ctx, resources)
+	if err != nil {
+		normal = true
+		return nil, err
 	}
 	observation := source.Observation()
 	view, material, identity, err := owned.prepareFileRequests(ctx, initial, 1)

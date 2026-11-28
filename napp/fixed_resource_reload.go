@@ -1,0 +1,216 @@
+package napp
+
+import (
+	"context"
+	"crypto/sha256"
+	"sort"
+	"unicode/utf8"
+
+	"nasa/naml"
+)
+
+type fixedResourceReloadGuard struct {
+	path        string
+	declaration any
+	exists      bool
+	materials   []fixedResourceCredential
+	digest      func(context.Context, *ConfigSnapshot, string) ([sha256.Size]byte, bool, error)
+	unavailable error
+}
+
+type fixedResourceCredential struct {
+	id     string
+	digest [sha256.Size]byte
+}
+
+// freezeFileRequestStartupResources 业务作用：在首轮请求准备前提取已有资源的固定比较门禁，避免将原快照所有权交给重载器。
+// 参数说明：
+// - ctx：原配置与材料证据的共同准备期限。
+// - resources：实际使用的每种启动资源计划。
+// 返回：全部计划同时通过的独立门禁；任一计划失败时不接纳请求候选。
+func freezeFileRequestStartupResources(ctx context.Context, resources FileConfigRequestStartupResources) ([]*fixedResourceReloadGuard, error) {
+	var guards []*fixedResourceReloadGuard
+	if resources.SocketClients != nil {
+		guard, err := freezeSocketClientsReload(ctx, resources.SocketClients)
+		if err != nil {
+			return nil, err
+		}
+		guards = append(guards, guard)
+	}
+	if resources.SchemaRegistries != nil {
+		guard, err := freezeSchemaRegistriesReload(ctx, resources.SchemaRegistries)
+		if err != nil {
+			return nil, err
+		}
+		guards = append(guards, guard)
+	}
+	return guards, nil
+}
+
+// freezeSocketClientsReload 业务作用：固定启动时的整段出站定义和实际使用凭据的本地比较证据，不延长原材料的所有权。
+// 参数说明：
+// - ctx：复制启动段、计算凭据摘要与最终交付的共同期限。
+// - plan：原启动快照已经校验的出站定义与同代材料权限。
+// 返回：独立的比较门禁；本代材料不可读、缺失或非法时拒绝，完成后不保留原凭据副本。
+func freezeSocketClientsReload(ctx context.Context, plan *SocketClientsPlan) (*fixedResourceReloadGuard, error) {
+	if plan.snapshot == nil {
+		return nil, ErrSocketClientPlan
+	}
+	return freezeFixedResourceReload(ctx, plan.snapshot, socketClientsConfigPath, plan.SecretIDs(), socketClientCredentialDigest, ErrSocketClientSecret)
+}
+
+// freezeSchemaRegistriesReload 业务作用：为已经固定的 Registry 目录保护实际认证和 TLS 材料，并清除临时材料副本。
+// 参数说明：
+// - ctx：完整启动材料证明的期限。
+// - plan：原应用实际装配的命名 Registry 计划。
+// 返回：只持有结构及相等性证据的冻结门禁，材料不可用时拒绝创建。
+func freezeSchemaRegistriesReload(ctx context.Context, plan *SchemaRegistriesPlan) (*fixedResourceReloadGuard, error) {
+	if plan.snapshot == nil {
+		return nil, ErrSchemaRegistryPlan
+	}
+	return freezeFixedResourceReload(ctx, plan.snapshot, schemaRegistriesConfigPath, plan.SecretIDs(), schemaRegistryCredentialDigest, ErrSchemaRegistrySecret)
+}
+
+// freezeFixedResourceReload 业务作用：冻结需要重启才会更换的资源声明及已授权材料证据，保留独立的比较策略。
+// 参数说明：
+// - ctx：节点复制和全部材料证据的共同时限。
+// - snapshot：实际使用的启动代次。
+// - path：必须与原配置完整匹配的固定资源根。
+// - ids：此根真正使用的认证或 TLS 材料。
+// - digest：只为内部判断是否相同而读取原材料。
+// - unavailable：用于拒绝丢失或不可读取材料的稳定错误。
+// 返回：不借用原快照的独立门禁；初始材料缺失时不授予后续发布权。
+func freezeFixedResourceReload(ctx context.Context, snapshot *ConfigSnapshot, path string, ids []string,
+	digest func(context.Context, *ConfigSnapshot, string) ([sha256.Size]byte, bool, error), unavailable error) (*fixedResourceReloadGuard, error) {
+	node, exists, err := snapshot.Lookup(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	guard := &fixedResourceReloadGuard{
+		path:        path,
+		declaration: node,
+		exists:      exists,
+		digest:      digest,
+		unavailable: unavailable,
+	}
+	for _, id := range ids {
+		evidence, found, err := digest(ctx, snapshot, id)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			// 缺失凭据不能成为允许后续与匿名连接比较的启动基线。
+			return nil, unavailable
+		}
+		guard.materials = append(guard.materials, fixedResourceCredential{
+			id:     id,
+			digest: evidence,
+		})
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return guard, nil
+}
+
+// checkSecretDeclarations 业务作用：拒绝候选移除固定资源仍在使用的材料声明，避免将失去实际材料的用途发布到应用。
+// 参数说明：
+// - ctx：逐项比较声明的共同期限。
+// - declarations：当前候选完整验证、按身份排序的材料声明。
+// 返回：任一活动身份缺失时要求重启；拒绝发生在尝试读取候选材料前。
+func (g *fixedResourceReloadGuard) checkSecretDeclarations(ctx context.Context, declarations *SecretDeclarations) error {
+	for _, original := range g.materials {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		index := sort.Search(len(declarations.specs), func(i int) bool {
+			return declarations.specs[i].options.ID >= original.id
+		})
+		if index == len(declarations.specs) || declarations.specs[index].options.ID != original.id {
+			return ErrConfigReloadRestartRequired
+		}
+	}
+	return nil
+}
+
+// checkDeclaration 业务作用：在候选可以读取外部材料前复验整段固定配置，禁止晚到定义扩大同一个运行 owner。
+// 参数说明：
+// - ctx：节点复制与结构比较共用的取消。
+// - candidate：当前来源已经验证结构的完整配置树。
+// 返回：定义、存在性或类型改变时整帧要求重启；无变化时仍须复验实际凭据。
+func (g *fixedResourceReloadGuard) checkDeclaration(ctx context.Context, candidate *naml.Resolution) error {
+	node, exists, err := candidate.Lookup(ctx, g.path)
+	if err != nil {
+		return err
+	}
+	if exists != g.exists {
+		return ErrConfigReloadRestartRequired
+	}
+	same, err := sameConfigAuthority(ctx, g.declaration, node)
+	if err != nil {
+		return err
+	}
+	if !same {
+		// 固定资源继续持有启动定义，不能对请求视图发布它从未取得的期望配置。
+		return ErrConfigReloadRestartRequired
+	}
+	return nil
+}
+
+// checkMaterials 业务作用：证明候选实际解析的材料仍与运行资源持有的启动事实一致。
+// 参数说明：
+// - ctx：逐项核查的共同期限。
+// - candidate：已经解析并绑定当前待发布代次的候选。
+// 返回：任一活动材料消失或变化都要求重启；其它用途的材料不参与此判断。
+func (g *fixedResourceReloadGuard) checkMaterials(ctx context.Context, candidate *ConfigSnapshot) error {
+	for _, original := range g.materials {
+		digest, found, err := g.digest(ctx, candidate, original.id)
+		if err != nil {
+			if err == g.unavailable {
+				return ErrConfigReloadRestartRequired
+			}
+			return err
+		}
+		if !found || digest != original.digest {
+			// 后续连接继续持有启动材料，新请求不能被发布成不同材料的混合代次。
+			return ErrConfigReloadRestartRequired
+		}
+	}
+	return ctx.Err()
+}
+
+// schemaRegistryCredentialDigest 业务作用：暂借启动 Registry 材料建立本地比较证据，结束时清除实际字节。
+// 参数说明：
+// - ctx：复制和比较的共同期限。
+// - snapshot：绑定 Registry 材料的指定代次。
+// - id：本名称已经明确授权的材料。
+// 返回：独立摘要及存在性；无法读取原材料时拒绝，不输出正文或路径。
+func schemaRegistryCredentialDigest(ctx context.Context, snapshot *ConfigSnapshot, id string) ([sha256.Size]byte, bool, error) {
+	material, err := copyRegistrySecret(ctx, snapshot, id, maxSchemaRegistryMaterial)
+	if err != nil {
+		return [sha256.Size]byte{}, false, err
+	}
+	defer clear(material)
+	return sha256.Sum256(material), true, nil
+}
+
+// socketClientCredentialDigest 业务作用：在私有校验中短暂读取同代凭据，并在计算比较证据后清除原字节。
+// 参数说明：
+// - ctx：读取及交付前的取消和期限。
+// - snapshot：当前确切的材料快照。
+// - id：启用连接已经授权使用的确切身份。
+// 返回：只供本实例判断相等的摘要、存在性与固定错误；临时正文不会进入日志或错误。
+func socketClientCredentialDigest(ctx context.Context, snapshot *ConfigSnapshot, id string) ([sha256.Size]byte, bool, error) {
+	material, found, err := snapshot.CopySecret(ctx, id)
+	defer clear(material)
+	if canceled := ctx.Err(); canceled != nil {
+		return [sha256.Size]byte{}, false, canceled
+	}
+	if err != nil || len(material) > maxSocketClientToken || !utf8.Valid(material) {
+		return [sha256.Size]byte{}, false, ErrSocketClientSecret
+	}
+	if !found {
+		return [sha256.Size]byte{}, false, nil
+	}
+	return sha256.Sum256(material), true, nil
+}

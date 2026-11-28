@@ -30,8 +30,8 @@ func (r *FileConfigRequestReloader) prepareFileRequests(ctx context.Context, can
 		return nil, nil, identity, err
 	}
 	resolution := candidate.config.Resolution()
-	if r.socketClients != nil {
-		if err := r.socketClients.checkDeclaration(ctx, resolution); err != nil {
+	for _, guard := range r.fixedResources {
+		if err := guard.checkDeclaration(ctx, resolution); err != nil {
 			return nil, nil, identity, err
 		}
 	}
@@ -39,8 +39,8 @@ func (r *FileConfigRequestReloader) prepareFileRequests(ctx context.Context, can
 	if err != nil {
 		return nil, nil, identity, err
 	}
-	if r.socketClients != nil {
-		if err := r.socketClients.checkSecretDeclarations(ctx, declarations); err != nil {
+	for _, guard := range r.fixedResources {
+		if err := guard.checkSecretDeclarations(ctx, declarations); err != nil {
 			return nil, nil, identity, err
 		}
 	}
@@ -49,9 +49,9 @@ func (r *FileConfigRequestReloader) prepareFileRequests(ctx context.Context, can
 		return nil, nil, identity, err
 	}
 	material = owned
-	if r.socketClients != nil {
-		// 配置字段不变也可能解析到不同的真实材料，两份证据都通过才可交付请求视图。
-		if err := r.socketClients.checkMaterials(ctx, snapshot); err != nil {
+	// 配置字段不变也可能解析到不同的真实材料，所有固定资源的证据都通过才可交付请求视图。
+	for _, guard := range r.fixedResources {
+		if err := guard.checkMaterials(ctx, snapshot); err != nil {
 			return nil, material, identity, err
 		}
 	}

@@ -88,12 +88,13 @@ func verifyKafkaGroupHeartbeat(ctx context.Context, client *kgo.Client, group st
 }
 
 type offsetCommit struct {
-	result OffsetCommit
-	client *kgo.Client
-	member groupGeneration
-	epoch  int32
-	err    error
-	done   chan struct{}
+	result    OffsetCommit
+	client    *kgo.Client
+	member    groupGeneration
+	epoch     int32
+	attempted bool
+	err       error
+	done      chan struct{}
 }
 
 // Acknowledge 业务作用：仅将当前分配亲自交付且已完成业务处理的原文加入可提交前缀。
@@ -320,6 +321,13 @@ func (s *consumerState) executeCommit(commit *offsetCommit) {
 	result := s.sendOffsetCommit(ctx, commit)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if commit.attempted {
+		if result == nil {
+			incrementKafkaMetric(&s.commitMetrics.succeeded)
+		} else {
+			incrementKafkaMetric(&s.commitMetrics.failed)
+		}
+	}
 	if result == nil && s.fixed != nil {
 		// 旧会话已接管的提交仍可能获得确切确认。排干前保留该物理位点，恢复不得回退到提交之前。
 		s.fixedResume[commit.result.ConsumerPartition] = fixedRecoveryPosition{
@@ -379,6 +387,11 @@ func (s *consumerState) sendOffsetCommit(ctx context.Context, commit *offsetComm
 		}
 		if actualID := request.Topics[0].TopicID; fixedTopicID != [16]byte{} && actualID != [16]byte{} && actualID != fixedTopicID {
 			return ErrReadIdentity
+		}
+		// 只有经过原成员和固定分区门禁的 SDK 请求才计入一次真实原生提交尝试。
+		if !commit.attempted {
+			commit.attempted = true
+			incrementKafkaMetric(&s.commitMetrics.attempted)
 		}
 		return nil
 	})

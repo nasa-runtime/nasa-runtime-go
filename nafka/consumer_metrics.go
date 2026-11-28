@@ -12,8 +12,17 @@ const (
 	consumerPausedMetric          = "paused_partitions"
 	consumerActiveHandlersMetric  = "active_handlers"
 	consumerActiveDeadTasksMetric = "dlt_active_tasks"
-	consumerGroupMetricCount      = 4
+	consumerCommitAttemptedMetric = "commit_attempted_total"
+	consumerCommitSucceededMetric = "commit_succeeded_total"
+	consumerCommitFailedMetric    = "commit_failed_total"
+	consumerGroupMetricCount      = 7
 )
+
+type consumerCommitMetrics struct {
+	attempted uint64
+	succeeded uint64
+	failed    uint64
+}
 
 // ConsumerMetricsReader 为已指定的 Kafka 消费组及其来源提供固定指标目录。
 type ConsumerMetricsReader struct {
@@ -24,7 +33,7 @@ type ConsumerMetricsReader struct {
 
 // NewConsumerMetricsReader 业务作用：将明确选择的组及它们的物理来源绑定到统一的只读指标源。
 // 参数说明：
-// - groups：需要导出就绪、分配、暂停和回调责任的原 Kafka 组。
+// - groups：需要导出就绪、分配、暂停、回调责任和组提交结局的原 Kafka 组。
 // 返回：绑定唯一来源与组身份的读者；空输入、重名的不同来源或目录超额均拒绝。
 func NewConsumerMetricsReader(groups ...*ConsumerGroup) (*ConsumerMetricsReader, error) {
 	if len(groups) == 0 {
@@ -86,7 +95,7 @@ func (r *ConsumerMetricsReader) Catalog() (*metrics.Catalog, error) {
 	return &catalog, nil
 }
 
-// Snapshot 业务作用：采集消费组原分配、暂停和未退出的实际责任，并按来源计算死信任务。
+// Snapshot 业务作用：采集消费组原分配、暂停和实际责任及提交结局，并按来源计算死信任务。
 // 参数说明：
 // - ctx：本次采集的共同取消范围。
 // - limits：输出快照的样本与标签额度。
@@ -171,6 +180,24 @@ func newConsumerMetricsCatalog(groups, sources [][]string) (*metrics.Catalog, er
 			Help:       "消费组尚未真实退出的业务回调数，包含旧分配。",
 			LabelNames: groupLabels,
 		},
+		{
+			Name:       consumerCommitAttemptedMetric,
+			Kind:       metrics.Counter,
+			Help:       "通过成员及分区权威门禁的原生组位点提交尝试数。",
+			LabelNames: groupLabels,
+		},
+		{
+			Name:       consumerCommitSucceededMetric,
+			Kind:       metrics.Counter,
+			Help:       "已取得 Kafka 对应确认的实际组位点提交数。",
+			LabelNames: groupLabels,
+		},
+		{
+			Name:       consumerCommitFailedMetric,
+			Kind:       metrics.Counter,
+			Help:       "已尝试提交但结束时没有取得实际确认的次数，包含未知结果。",
+			LabelNames: groupLabels,
+		},
 	}
 	families := make([]metrics.FamilyConfig, 0, len(descriptors)+1)
 	for _, descriptor := range descriptors {
@@ -193,13 +220,14 @@ func newConsumerMetricsCatalog(groups, sources [][]string) (*metrics.Catalog, er
 	return metrics.NewCatalog(families, metrics.DefaultLimits())
 }
 
-// appendConsumerMetrics 业务作用：在同一次组锁观察下采集当前分配、暂停和实际回调责任。
+// appendConsumerMetrics 业务作用：在同一次组锁观察下采集当前分配、暂停、回调与提交责任。
 // 参数说明：
 // - samples：目标指标聚合切片。
 // 返回：同一 Kafka 组的有界序列。已退役的分区不计入分配及暂停，实际未退出回调仍计量。
 func (s *consumerState) appendConsumerMetrics(samples []metrics.Sample) []metrics.Sample {
 	s.mu.Lock()
 	health := s.snapshotLocked()
+	commits := s.commitMetrics
 	var ready, paused int
 	if s.readinessReason(health, ConsumerReadyRequirement{}) == ConsumerReadySatisfied {
 		ready = 1
@@ -222,7 +250,7 @@ func (s *consumerState) appendConsumerMetrics(samples []metrics.Sample) []metric
 			Value: s.config.Group,
 		},
 	}
-	return append(samples,
+	samples = append(samples,
 		metrics.Sample{
 			Name:   consumerReadyMetric,
 			Kind:   metrics.Gauge,
@@ -248,6 +276,9 @@ func (s *consumerState) appendConsumerMetrics(samples []metrics.Sample) []metric
 			Gauge:  float64(health.Handling),
 		},
 	)
+	samples = appendKafkaCounter(samples, consumerCommitAttemptedMetric, labels, commits.attempted)
+	samples = appendKafkaCounter(samples, consumerCommitSucceededMetric, labels, commits.succeeded)
+	return appendKafkaCounter(samples, consumerCommitFailedMetric, labels, commits.failed)
 }
 
 // countActiveConsumerDeadLetters 业务作用：按整个物理来源清点仍存在的独立消费死信任务。

@@ -205,10 +205,10 @@ func (s *producerState) enqueuePrepared(ctx context.Context, size int, freeze fu
 	case ctx.Err() != nil:
 		err = ctx.Err()
 	case size > s.config.MaxBytes-s.status.PendingBytes:
-		incrementProducerMetric(&s.metrics.rejected[producerRejectBytes])
+		incrementKafkaMetric(&s.metrics.rejected[producerRejectBytes])
 		err = ErrCapacity
 	case len(s.pending) >= s.config.MaxRecords:
-		incrementProducerMetric(&s.metrics.rejected[producerRejectRecords])
+		incrementKafkaMetric(&s.metrics.rejected[producerRejectRecords])
 		err = ErrCapacity
 	default:
 		// 收据在接管时即进入账本，屏障可捕获仍在复制数据的记录。
@@ -252,17 +252,17 @@ func (s *producerState) finish(delivery *deliveryState, size int, topic string, 
 			Offset:    record.Offset,
 		}
 		s.status.Confirmed++
-		incrementProducerMetric(&counts.confirmed)
+		incrementKafkaMetric(&counts.confirmed)
 	case errors.Is(err, kgo.ErrMaxBuffered):
 		delivery.err = ErrCapacity
 		s.status.Unconfirmed++
-		incrementProducerMetric(&s.metrics.rejected[producerRejectNative])
+		incrementKafkaMetric(&s.metrics.rejected[producerRejectNative])
 	default:
 		// SDK 错误不证明所有先前请求都未写入，不能据此生成成功坐标或安全重试信号。
 		delivery.err = ErrDeliveryUnknown
 		s.status.Unconfirmed++
-		incrementProducerMetric(&counts.unconfirmed)
-		incrementProducerMetric(&s.metrics.unknown)
+		incrementKafkaMetric(&counts.unconfirmed)
+		incrementKafkaMetric(&s.metrics.unknown)
 	}
 	if counts != (producerTopicCounts{}) {
 		if s.metrics.byTopic == nil {

@@ -251,33 +251,33 @@ func (s *producerState) appendProducerMetrics(samples []metrics.Sample) []metric
 			Gauge:  float64(100 * pending / s.config.MaxRecords),
 		},
 	)
-	samples = appendProducerCounter(samples, producerUnknownMetric, base, counts.unknown)
+	samples = appendKafkaCounter(samples, producerUnknownMetric, base, counts.unknown)
 	for index, count := range counts.rejected {
 		labels := append(base, metrics.Label{
 			Name:  "reason",
 			Value: producerRejectLabels[index],
 		})
-		samples = appendProducerCounter(samples, producerRejectedMetric, labels, count)
+		samples = appendKafkaCounter(samples, producerRejectedMetric, labels, count)
 	}
 	for topic, count := range counts.byTopic {
 		labels := append(base, metrics.Label{
 			Name:  "topic",
 			Value: topic,
 		})
-		samples = appendProducerCounter(samples, producerConfirmedMetric, labels, count.confirmed)
-		samples = appendProducerCounter(samples, producerFailedMetric, labels, count.unconfirmed)
+		samples = appendKafkaCounter(samples, producerConfirmedMetric, labels, count.confirmed)
+		samples = appendKafkaCounter(samples, producerFailedMetric, labels, count.unconfirmed)
 	}
 	return samples
 }
 
-// appendProducerCounter 业务作用：只为已发生的有界业务事实发布累计值，保持完整的整数精度。
+// appendKafkaCounter 业务作用：只为已发生的有界业务事实发布累计值，保持完整的整数精度。
 // 参数说明：
 // - samples：接收样本的聚合切片。
 // - name：冻结目录中的计数器名称。
 // - labels：对应族的实际有限标签组合。
 // - count：此标签的实际累计次数。
 // 返回：零值保持原切片，非零值追加一个独立采样记录。
-func appendProducerCounter(samples []metrics.Sample, name string, labels []metrics.Label, count uint64) []metrics.Sample {
+func appendKafkaCounter(samples []metrics.Sample, name string, labels []metrics.Label, count uint64) []metrics.Sample {
 	if count == 0 {
 		return samples
 	}
@@ -289,10 +289,10 @@ func appendProducerCounter(samples []metrics.Sample, name string, labels []metri
 	})
 }
 
-// incrementProducerMetric 业务作用：累计单次生产结果，在长时间运行中保留指标的单调性。
+// incrementKafkaMetric 业务作用：累计单次 Kafka 业务事实，在长时间运行中保留指标的单调性。
 // 参数说明：
-// - count：原通道锁保护的累加槽。
+// - count：原业务状态锁保护的累加槽。
 // 返回：无返回值，达到计数上限后保持原值。
-func incrementProducerMetric(count *uint64) {
+func incrementKafkaMetric(count *uint64) {
 	*count += min(1, math.MaxUint64-*count)
 }

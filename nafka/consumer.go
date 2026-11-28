@@ -137,6 +137,7 @@ type consumerState struct {
 	handling            int
 	dispatchBytes       int
 	committing          *offsetCommit
+	commitMetrics       consumerCommitMetrics
 	deadLetterJob       *deadLetterWork
 	dispatchBlocked     map[ConsumerPartition]map[*processingReceipt]bool
 	retained            int

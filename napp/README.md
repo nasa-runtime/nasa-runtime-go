@@ -138,9 +138,9 @@ http_clients:
 
 启用的名称在应用启动时固定。文件候选变更名称集合时拒绝整帧；同一名称下新地址、限额和 TLS 材料都准备成功后才一起发布。停止应用撤销其名称的业务准入并等待已接纳的请求。连接池的两代容量随受管发布槽管理，旧代没有真实退出时拒绝继续换代。[出站 TLS 材料](../nasecret-http/README.md)
 
-## 命名 SQL 幂等存储
+## 命名持久幂等存储
 
-`idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL 或 PostgreSQL SQL 来源，启动时验证存储表。
+`idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。
 
 ```yaml
 idempotency_stores:
@@ -150,7 +150,9 @@ idempotency_stores:
     source: payments-db
 ```
 
-使用 `ConfigSnapshot.IdempotencyStoresPlan(ctx)` 验证整组声明，再把计划的 `Initializer()` 交给应用。最多 64 个名称，省略 `enabled` 时禁用，省略 `source` 使用名为 `default` 的原 SQL 组件。应用通过 `Application.IdempotencyStore(name)` 取得同一资源，也可在显式声明依赖的初始化器中调用 `LookupIdempotencyStore(scope, name)`。
+使用 `ConfigSnapshot.IdempotencyStoresPlan(ctx)` 验证整组声明，再把计划的 `Initializer()` 交给应用。最多 64 个名称，省略 `enabled` 时禁用。SQL 配置省略 `source` 时使用名为 `default` 的原组件。应用通过 `Application.IdempotencyStore(name)` 取得同一资源，也可在显式声明依赖的初始化器中调用 `LookupIdempotencyStore(scope, name)`。
+
+使用 `driver: redis` 时，`source` 从原 Redis 来源组件选择确切名称。默认组件名为 `redis`，也可通过 `InitializerWithRedisSource` 选择宿主登记的组件。无显式来源时优先查 `default`，该名称缺失时查 `primary`。原客户端使用单节点连接，必须关闭命令自动重试并启用有限的上下文 I/O 期限。在途记录保留 5 分钟，完成记录保留 24 小时。
 
 `Begin` 只有返回首次执行时才授权业务写。只有匹配原指纹及执行令牌的请求能调用 `Complete` 保存重放响应，或者通过 `Abort` 放弃确认不会再执行的占位。重放正文最多 1 MiB，接受 Content-Type、Location、ETag、Retry-After、Cache-Control 和 Vary。停机后拒绝新操作并等待已经接纳的存储责任。把实际计划传入 `FileConfigRequestStartupResources.IdempotencyStores`，受管文件换代将保留整段连接身份。[幂等裁决](../naidempotency/README.md)
 

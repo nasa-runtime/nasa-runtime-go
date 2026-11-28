@@ -23,22 +23,34 @@ var managedIdempotencyHeaders = [...]string{
 // ManagedIdempotencyStore 将原命名存储的调用限定在当前应用的实际生命周期内。
 type ManagedIdempotencyStore struct {
 	gate   *Gate
-	handle Handle[idempotency.IdempotencyStore]
+	handle Handle[idempotencyStoreBinding]
+}
+
+type idempotencyStoreBinding struct {
+	store idempotency.IdempotencyStore
+	redis *idempotencyRedisScope
 }
 
 // installIdempotencyStores 业务作用：在应用开放前为每个持久幂等名称完成原来源和模式验证。
 // 参数说明：
 // - ctx：原应用启动的取消和期限。
 // - scope：当前资源登记与依赖读取权限。
+// - redisOwner：登记固定 Redis 来源能力的组件。
 // - plans：同一启动快照中的启用计划。
-// 返回：所有名称准备成功才完成启动阶段；单项失败中止整组，原 SQL 池仍由原组件负责。
-func installIdempotencyStores(ctx context.Context, scope *Scope, plans []idempotencyStoreSpec) error {
+// 返回：所有名称准备成功才完成启动阶段，单项失败中止整组，实际连接仍由原组件负责。
+func installIdempotencyStores(ctx context.Context, scope *Scope, redisOwner string, plans []idempotencyStoreSpec) error {
 	for _, plan := range plans {
-		store, err := plan.prepareSQL(ctx, scope)
+		var binding idempotencyStoreBinding
+		var err error
+		if plan.driver == "redis" {
+			binding, err = plan.prepareRedis(ctx, scope, redisOwner)
+		} else {
+			binding.store, err = plan.prepareSQL(ctx, scope)
+		}
 		if err != nil {
 			return err
 		}
-		if err := RegisterInitializerResource(scope, plan.name, store); err != nil {
+		if err := RegisterInitializerResource(scope, plan.name, binding); err != nil {
 			return err
 		}
 	}
@@ -91,7 +103,7 @@ func (a *Application) IdempotencyStore(name string) (*ManagedIdempotencyStore, e
 	if !validNamedStoreName(name) {
 		return nil, ErrResourceInvalid
 	}
-	handle, err := lookupReadyInitializerHandle[idempotency.IdempotencyStore](a, IdempotencyStoresInitializer, name)
+	handle, err := lookupReadyInitializerHandle[idempotencyStoreBinding](a, IdempotencyStoresInitializer, name)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +122,7 @@ func LookupIdempotencyStore(scope *Scope, name string) (*ManagedIdempotencyStore
 	if !validNamedStoreName(name) {
 		return nil, ErrResourceInvalid
 	}
-	handle, err := LookupInitializerResource[idempotency.IdempotencyStore](scope, IdempotencyStoresInitializer, name)
+	handle, err := LookupInitializerResource[idempotencyStoreBinding](scope, IdempotencyStoresInitializer, name)
 	if err != nil {
 		return nil, err
 	}
@@ -184,14 +196,19 @@ func (s *ManagedIdempotencyStore) useStore(ctx context.Context, action func(idem
 	if s == nil || s.gate == nil {
 		return ErrClosed
 	}
-	return s.handle.Use(ctx, func(store idempotency.IdempotencyStore) error {
+	return s.handle.Use(ctx, func(binding idempotencyStoreBinding) error {
 		// 先登记真实资源使用，再在原应用门禁内允许新操作，已接纳请求仍持有清理责任。
 		if err := s.gate.Admit(func() error {
 			return nil
 		}); err != nil {
 			return err
 		}
-		return action(store)
+		if binding.redis != nil {
+			return binding.redis.use(ctx, func() error {
+				return action(binding.store)
+			})
+		}
+		return action(binding.store)
 	})
 }
 

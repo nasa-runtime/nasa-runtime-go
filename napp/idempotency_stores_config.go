@@ -55,7 +55,7 @@ func (s *ConfigSnapshot) IdempotencyStoresPlan(ctx context.Context) (*Idempotenc
 				continue
 			}
 			if !validNamedStoreName(name) || !validNamedStoreSource(declaration.source) || declaration.webDefault ||
-				declaration.driver != "mysql" && declaration.driver != "pgsql" {
+				declaration.driver != "mysql" && declaration.driver != "pgsql" && declaration.driver != "redis" {
 				return nil, ErrIdempotencyStorePlan
 			}
 			specs = append(specs, idempotencyStoreSpec{
@@ -93,7 +93,15 @@ func (p *IdempotencyStoresPlan) Names() []string {
 // 参数说明: 无。
 // 返回：可用于 Service 或有限 Batch 的固定初始化器；未准备或无效计划拒绝。
 func (p *IdempotencyStoresPlan) Initializer() (Initializer, error) {
-	if p == nil || p.specs == nil {
+	return p.InitializerWithRedisSource("redis")
+}
+
+// InitializerWithRedisSource 业务作用：显式选择装配 Redis 幂等存储时借用的原组件。
+// 参数说明：
+// - owner：登记 RedisSources 的确切应用组件名称。
+// 返回：固定初始化器。组件名称或计划非法时拒绝；SQL 存储继续按各自计划绑定。
+func (p *IdempotencyStoresPlan) InitializerWithRedisSource(owner string) (Initializer, error) {
+	if p == nil || p.specs == nil || !validNamedStoreSource(owner) {
 		return Initializer{}, ErrIdempotencyStorePlan
 	}
 	specs := slices.Clone(p.specs)
@@ -101,7 +109,7 @@ func (p *IdempotencyStoresPlan) Initializer() (Initializer, error) {
 		Name: IdempotencyStoresInitializer,
 		Kind: OneShotInitializer,
 		Initialize: func(ctx context.Context, scope *Scope) error {
-			return installIdempotencyStores(ctx, scope, specs)
+			return installIdempotencyStores(ctx, scope, owner, specs)
 		},
 	}, nil
 }

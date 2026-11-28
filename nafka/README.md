@@ -148,6 +148,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 普通订阅组遇到确定的临时会话故障时，先撤销旧分配，等待旧会话的提交、死信和业务回调实际结束，再重建连接。原组句柄保持有效，等待期间就绪为 `ConsumerReadyRecovering`。重建优先使用 Kafka 的实际提交。使用 `ConsumerLatest` 时，首次以实际主题代次和已提交数据末尾冻结无提交分区的起点，之后没有提交仍从原位置接续，未确认记录可能再次交付。恢复预算和退避可用 `ConsumerConfig.Recovery` 配置，默认五分钟内至多十次，基准退避从三秒递增至一分钟。预算耗尽返回 `ErrConsumerRecoveryExhausted`。认证、权限、无效位点或提交结果未知会停止原组。
 
+启用 `ConsumerRecoveryConfig.AllowOperatorRestart` 后，临时故障耗尽恢复额度会在排干后保留原组句柄。此时可调用 `Restart()` 接受一轮新的恢复预算，用 `WaitReady` 等待实际重新入组。永久错误或提交结果未知会终止原组。
+
 `group.Next(ctx)` 返回当前 assignment 的已提交原文。队列分别受 `MaxRecords` 和 `MaxBytes` 限制，交给业务后仍受 `MaxPending` 处理记录额度约束。分区失权时释放旧缓冲。`group.Snapshot()` 返回入组状态、当前分区和分配代次。Kafka 自动提交关闭。`group.Close(ctx)` 由当前 owner 发起离组并等待原客户端真正退出。来源关闭时也会等待所拥有的消费组退出。
 
 业务完成一条记录后用 `group.Acknowledge(record)` 本地确认。乱序确认保留在原分区，位点至多推进到首条未确认的可见记录。`group.Commit(ctx, partition)` 发起该分区的实际 Kafka 提交，用返回的收据等待协调器确认。失权后的记录不能推进新分配。提交结果未知时，该消费者停止继续提交并保留真实结果分类。

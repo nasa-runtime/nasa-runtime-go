@@ -763,7 +763,7 @@ func (g *ConsumerGroup) next(ctx context.Context, dispatch bool) (ConsumerRecord
 	}
 	for {
 		s.mu.Lock()
-		if s.closing || s.source.admission.Load() {
+		if s.closing || s.source.admission.Load() || s.failure != nil {
 			err := s.failure
 			s.mu.Unlock()
 			if err == nil {

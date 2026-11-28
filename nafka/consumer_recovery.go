@@ -13,6 +13,7 @@ import (
 )
 
 var ErrConsumerRecoveryExhausted = errors.New("Kafka consumer session recovery budget exhausted")
+var ErrConsumerRestartNotAllowed = errors.New("Kafka consumer operator restart is not allowed")
 
 var errConsumerSessionTransient = errors.New("Kafka consumer session temporarily lost")
 
@@ -22,6 +23,32 @@ type ConsumerRecoveryConfig struct {
 	MaxDelay     time.Duration
 	Window       time.Duration
 	MaxRestarts  uint32
+	// AllowOperatorRestart 在自动恢复耗尽后保留已排干的组，供显式重启。
+	AllowOperatorRestart bool
+}
+
+// Restart 业务作用：在确定临时会话故障已耗尽自动恢复预算后，由操作者重新启动原 Kafka 组。
+// 参数说明: 无。
+// 返回：原 owner 已接受重启。只有显式启用并且旧会话排干时允许，用 WaitReady 等待新赋权。
+func (g *ConsumerGroup) Restart() error {
+	if g == nil || g.state == nil {
+		return ErrClosed
+	}
+	s := g.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.source.admission.Load() {
+		return ErrClosed
+	}
+	if !s.recovery.AllowOperatorRestart || s.client != nil || !s.retiring || !errors.Is(s.failure, ErrConsumerRecoveryExhausted) {
+		// 只有已证明排干的临时故障进入此入口，未知提交、身份歧义和永久错误都不能恢复原权威。
+		return ErrConsumerRestartNotAllowed
+	}
+	// 接受显式恢复后仍保持分配为空，直到实际协调器完成新的赋权。
+	s.failure = nil
+	s.recovering = true
+	s.notify()
+	return nil
 }
 
 // runConsumerSessions 业务作用：在原消费 owner 内应用已接受的订阅或按预算接续瞬时会话故障。
@@ -45,9 +72,15 @@ func (s *consumerState) runConsumerSessions() error {
 			var allowed bool
 			history, allowed = nextConsumerRecovery(history, time.Now(), s.recovery)
 			if !allowed {
-				return fmt.Errorf("%w: %w", ErrConsume, ErrConsumerRecoveryExhausted)
-			}
-			if !waitConsumerRecovery(s.ctx, consumerRecoveryDelay(s.recovery, len(history), s.config.Group)) {
+				exhausted := fmt.Errorf("%w: %w", ErrConsume, ErrConsumerRecoveryExhausted)
+				if !s.recovery.AllowOperatorRestart {
+					return exhausted
+				}
+				if !s.waitOperatorRestart(exhausted) {
+					return nil
+				}
+				history = nil
+			} else if !waitConsumerRecovery(s.ctx, consumerRecoveryDelay(s.recovery, len(history), s.config.Group)) {
 				return nil
 			}
 		}
@@ -55,6 +88,40 @@ func (s *consumerState) runConsumerSessions() error {
 		if err != nil || !opened {
 			return err
 		}
+	}
+}
+
+// waitOperatorRestart 业务作用：在已排干的原 owner 内发布恢复额度失败，等待操作者接受新的恢复周期。
+// 参数说明：
+// - failure：确切的临时故障恢复预算耗尽。
+// 返回：仍能使用原 owner 且已明确接受重启时为真，停止或来源关闭时退场。
+func (s *consumerState) waitOperatorRestart(failure error) bool {
+	s.mu.Lock()
+	if s.closing || s.source.admission.Load() {
+		s.mu.Unlock()
+		return false
+	}
+	// 物理会话和业务已经实际退出。保留原组名以及失败结论，直到显式操作或停止。
+	s.failure = failure
+	s.recovering = false
+	s.notify()
+	for {
+		if s.closing || s.source.admission.Load() {
+			s.mu.Unlock()
+			return false
+		}
+		if s.failure == nil {
+			s.mu.Unlock()
+			return true
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-s.ctx.Done():
+			return false
+		case <-changed:
+		}
+		s.mu.Lock()
 	}
 }
 

@@ -142,9 +142,23 @@ func (o *schemaRegistryOwner) prepare(ctx context.Context, scope *Scope) error {
 			return err
 		}
 	}
+	if err := o.publishMetrics(ctx, scope.directory); err != nil {
+		return err
+	}
 	// 客户端组已经冻结，应用一旦撤销业务资格即可同时归还全部 HTTP 接纳权限。
 	go o.observeStopping(app.Stopping())
 	return nil
+}
+
+// admit 业务作用：按原应用门禁接管一次 Registry 方法或读者采集的最小业务资格。
+// 参数说明: 无。
+// 返回：受理后调用者须归还计数；准备、停止或不具备准入时拒绝。
+func (o *schemaRegistryOwner) admit() error {
+	return o.gate.Admit(func() error {
+		// 和应用关门共用门禁，先登记已经接纳的调用，关闭时才有完整的等待范围。
+		o.calls.Add(1)
+		return nil
+	})
 }
 
 // observeStopping 业务作用：在应用门禁关闭时终止原 Registry 的新请求与等待。

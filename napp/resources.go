@@ -74,6 +74,7 @@ type directory struct {
 	initializers  map[resourceKey]resourceEntry
 	owners        map[string]*resourceOwner
 	applicationID uint64
+	schemaMetrics *schemaRegistryMetricsReader
 }
 
 // Scope 限制组件只能注册自己的资源并借用显式声明的直接依赖。

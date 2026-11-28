@@ -52,11 +52,7 @@ func (r *managedSchemaRegistry) Register(ctx context.Context, subject string, ki
 func callSchemaRegistry[T any](registry *managedSchemaRegistry, action func(*nafka.ConfluentSchemaRegistry) (T, error)) (T, error) {
 	var zero T
 	owner := registry.owner
-	if err := owner.gate.Admit(func() error {
-		// 和应用关门共用门禁，先登记已经接纳的调用，关闭时才有完整的等待范围。
-		owner.calls.Add(1)
-		return nil
-	}); err != nil {
+	if err := owner.admit(); err != nil {
 		if err == ErrClosed {
 			return zero, nafka.ErrSchemaRegistryClosed
 		}

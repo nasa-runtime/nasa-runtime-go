@@ -6,26 +6,7 @@ import (
 )
 
 type schemaJSONWriter struct {
-	body    []byte
-	maximum int
-}
-
-// reserve 业务作用：在任何实际 JSON 写入前验证剩余字节并限制新缓冲的分配。
-// 参数说明：
-// - size：下一段要写入的完整字节数。
-// 返回：空间可用时成功；超限不为该段扩大缓冲。
-func (w *schemaJSONWriter) reserve(size int) error {
-	if size > w.maximum-len(w.body) {
-		return ErrLengthExceeds
-	}
-	required := len(w.body) + size
-	if required > cap(w.body) {
-		// 扩容始终保留逻辑上限，避免为一次接近限制的追加预留更多编码正文。
-		next := make([]byte, len(w.body), min(w.maximum, max(required, 2*cap(w.body))))
-		copy(next, w.body)
-		w.body = next
-	}
-	return nil
+	schemaOutput
 }
 
 // writeToken 业务作用：逐段写入 JSON 的原生词法和分隔符。

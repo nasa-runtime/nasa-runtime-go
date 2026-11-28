@@ -38,7 +38,7 @@ func (p *SchemaPlan) ExportJSON(value SchemaObject) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	writer := schemaJSONWriter{maximum: limits.MaxMessageBytes}
+	writer := schemaJSONWriter{schemaOutput: schemaOutput{maximum: limits.MaxMessageBytes}}
 	if err := writer.writeValue(object); err != nil {
 		return nil, err
 	}

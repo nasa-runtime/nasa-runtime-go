@@ -36,8 +36,9 @@ type RESTClientBinding struct {
 }
 
 type applicationRESTDefinition struct {
-	name string
-	open func(context.Context, *Scope) (applicationRESTConnection, error)
+	name          string
+	globalDefault bool
+	open          func(context.Context, *Scope) (applicationRESTConnection, error)
 }
 
 type applicationRESTConnection struct {
@@ -46,8 +47,9 @@ type applicationRESTConnection struct {
 }
 
 type applicationRESTOwner struct {
-	plans       []applicationRESTDefinition
-	connections []applicationRESTConnection
+	plans          []applicationRESTDefinition
+	connections    []applicationRESTConnection
+	defaultRuntime *restDefaultRuntime
 }
 
 // DefaultRESTClientOptions 业务作用：提供与独立 REST 运行态对应的有界连接与调用初值。
@@ -132,7 +134,7 @@ func (o *applicationRESTOwner) prepare(ctx context.Context, scope *Scope) error 
 	if err := RegisterInitializerCleanup(scope, "rest-http", o.close); err != nil {
 		return err
 	}
-	gate := scope.gate
+	app, gate := scope.directory.application, scope.gate
 	for _, plan := range o.plans {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -150,12 +152,25 @@ func (o *applicationRESTOwner) prepare(ctx context.Context, scope *Scope) error 
 		if err != nil {
 			return err
 		}
-		if err := RegisterInitializerResource(scope, plan.name, RESTClientBinding{client: *business}); err != nil {
+		binding := RESTClientBinding{client: *business}
+		if err := RegisterInitializerResource(scope, plan.name, binding); err != nil {
+			return err
+		}
+		if plan.globalDefault {
+			o.defaultRuntime = &restDefaultRuntime{
+				application: app,
+				binding:     binding,
+			}
+		}
+	}
+	if o.defaultRuntime != nil {
+		// 全部池的关闭责任已登记，随后才能取得共享默认位置，失败时由同代回滚释放。
+		if err := o.defaultRuntime.install(ctx); err != nil {
 			return err
 		}
 	}
 	// 只有冻结池列表后才观察原应用停止，未开放的句柄无法越过应用 Gate。
-	go o.stopOnApplication(scope.directory.application.Stopping())
+	go o.stopOnApplication(app.Stopping())
 	return nil
 }
 
@@ -172,6 +187,10 @@ func (o *applicationRESTOwner) stopOnApplication(stopping <-chan struct{}) {
 // 参数说明: 无。
 // 返回：无返回值；各客户端继续独立持有已经接纳的真实请求。
 func (o *applicationRESTOwner) stopAdmission() {
+	if o.defaultRuntime != nil {
+		// 先交还共享位置，为后继启动留出空间，原已接纳的调用继续由旧池排干。
+		o.defaultRuntime.release()
+	}
 	for _, connection := range o.connections {
 		connection.client.StopAdmission()
 	}

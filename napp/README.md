@@ -112,6 +112,8 @@ rest_clients:
 
 `provider: custom` 用 `provider_ref` 选择应用已经登记的发现源。宿主在 `RESTClientsRegistration.CustomProviders` 明确给出对应组件和资源名称，来源使用 `Provide[nadisc.Provider]` 登记。REST 借用这份发现能力，沿用原完整查询和变更等待，并在所有借用归还后让原组件释放来源。
 
+某个启用名称可声明 `global_default: true`，进程通过 `DefaultRESTClient()` 使用这个明确选择。唯一属主在应用准备阶段取得位置，业务开放后才处理请求。停机归还该进程入口并独立排干旧请求，后继应用可以取得入口，仍持有的旧句柄继续服从旧应用门禁。
+
 ## 应用资源与业务准入
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

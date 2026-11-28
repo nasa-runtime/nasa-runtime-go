@@ -30,11 +30,12 @@ type RESTDiscoveryResource struct {
 }
 
 type restClientSpec struct {
-	name        string
-	provider    string
-	providerRef string
-	services    map[string][]restServiceEndpoint
-	options     RESTClientOptions
+	name          string
+	provider      string
+	providerRef   string
+	globalDefault bool
+	services      map[string][]restServiceEndpoint
+	options       RESTClientOptions
 }
 
 type restServiceEndpoint struct {
@@ -106,7 +107,8 @@ func (p *RESTClientsPlan) Initializer(registration RESTClientsRegistration) (Ini
 			}
 		}
 		plans = append(plans, applicationRESTDefinition{
-			name: spec.name,
+			name:          spec.name,
+			globalDefault: spec.globalDefault,
 			open: func(ctx context.Context, scope *Scope) (applicationRESTConnection, error) {
 				return spec.open(ctx, scope, resolver, custom)
 			},
@@ -126,6 +128,7 @@ func parseRESTClientsConfig(ctx context.Context, value any) ([]restClientSpec, e
 		return nil, ErrRESTClientPlan
 	}
 	result := make([]restClientSpec, 0, len(fields))
+	var hasDefault bool
 	for _, name := range slices.Sorted(maps.Keys(fields)) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -138,6 +141,11 @@ func parseRESTClientsConfig(ctx context.Context, value any) ([]restClientSpec, e
 			if !validRESTClientName(name) {
 				return nil, ErrRESTClientPlan
 			}
+			if hasDefault && spec.globalDefault {
+				// 在任何资源接管前拒绝歧义，不能按配置名称的排序静默改选进程默认出口。
+				return nil, ErrRESTClientPlan
+			}
+			hasDefault = hasDefault || spec.globalDefault
 			spec.name = name
 			result = append(result, spec)
 		}
@@ -157,10 +165,10 @@ func parseRESTClientConfig(ctx context.Context, value any) (restClientSpec, bool
 	}
 	options := DefaultRESTClientOptions()
 	spec := restClientSpec{provider: "external"}
-	var enabled, globalDefault, hasReference bool
+	var enabled, hasReference bool
 	flags := map[string]*bool{
 		"enabled":        &enabled,
-		"global_default": &globalDefault,
+		"global_default": &spec.globalDefault,
 	}
 	timeout := uint64(options.HTTP.Timeout / time.Millisecond)
 	connect := uint64(options.Transport.ConnectTimeout / time.Millisecond)
@@ -217,7 +225,7 @@ func parseRESTClientConfig(ctx context.Context, value any) (restClientSpec, bool
 		// 禁用项只参与类型校验，不分配命名池、发现来源或默认资格。
 		return restClientSpec{}, false, nil
 	}
-	if globalDefault || timeout < 1 || timeout > 300000 || connect < 1 || connect > 300000 ||
+	if timeout < 1 || timeout > 300000 || connect < 1 || connect > 300000 ||
 		capacity < 1 || capacity > httpclient.MaxServices || uint64(len(spec.services)) > capacity {
 		return restClientSpec{}, false, ErrRESTClientPlan
 	}

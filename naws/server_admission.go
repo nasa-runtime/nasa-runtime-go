@@ -117,13 +117,19 @@ func (s *Server) bindListeners(ctx context.Context, tcpLn, wsLn net.Listener) (*
 	}
 	s.shared.tasks.Add(1)
 	serve := s.shared.acceptLoop
-	if s.shared.config.Multiplex {
+	if s.shared.protocol != nil {
+		serve = s.shared.serveProtocolTCP
+	} else if s.shared.config.Multiplex {
 		serve = s.shared.serveMultiplex
 	}
 	go running.serveAdmitted(tcpLn, serve)
 	if wsLn != nil {
 		s.shared.tasks.Add(1)
-		go running.serveAdmitted(wsLn, s.shared.serveWS)
+		serveWS := s.shared.serveWS
+		if s.shared.protocol != nil {
+			serveWS = s.shared.serveProtocolWS
+		}
+		go running.serveAdmitted(wsLn, serveWS)
 	}
 	prepared = true
 	return running, nil

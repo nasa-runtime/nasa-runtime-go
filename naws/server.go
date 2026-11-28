@@ -125,6 +125,7 @@ var (
 	errClusterReadyTimeout     = &BuildError{"cluster readiness timeout must be positive"}
 	errConnectionCapacity      = &BuildError{"connection limits cannot be negative"}
 	errMultiplexConfiguration  = &BuildError{"multiplex requires no separate WebSocket address and a frame limit of at most 64 MiB"}
+	errProtocolCluster         = &BuildError{"custom protocol cannot use built-in cluster relay"}
 )
 
 // ── Shared:框架内部共享状态 ───────────────────────────────────────────────
@@ -138,6 +139,7 @@ type shared struct {
 	policy    InboundPolicyFunc
 	cluster   *Cluster
 	bridge    PayloadBridge
+	protocol  ProtocolHandler
 
 	handlerSem chan struct{} // Async handler 在飞并发上限(有界信号量;占位 = 抢 permit)
 
@@ -166,6 +168,7 @@ type ServerBuilder struct {
 	dataPublisher ClusterDataPublisher
 	incarnation   *Incarnation
 	bridge        PayloadBridge
+	protocol      ProtocolHandler
 }
 
 // NewServerBuilder 起一个 builder(默认 DenyAll 策略 + JSON 透传桥接)。对照 Rust Server::builder。
@@ -254,8 +257,12 @@ func (b *ServerBuilder) ClusterIncarnation(inc Incarnation) *ServerBuilder {
 // 参数说明: 无。
 // 返回：所有本地配置和控制、数据绑定有效时交付服务端。不合规时不会开放网络接入。
 func (b *ServerBuilder) Build() (*Server, error) {
-	if b.authorize == nil {
+	if b.authorize == nil && b.protocol == nil {
 		return nil, errNoAuthorize
+	}
+	if b.protocol != nil && (b.clusterNode != "" || b.notifier != nil || b.incarnation != nil || b.dataPublisher != nil) {
+		// 应用协议独占认证和路由解释，不能同时依赖内置协议的集群转发。
+		return nil, errProtocolCluster
 	}
 	if b.config.MaxFrame < MinMaxFrame {
 		return nil, errMaxFrameTooSmall
@@ -303,6 +310,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		authorize:  b.authorize,
 		policy:     b.policy,
 		bridge:     b.bridge,
+		protocol:   b.protocol,
 		handlerSem: make(chan struct{}, b.config.MaxInflightHandlers),
 		ctx:        ctx,
 		cancel:     cancel,

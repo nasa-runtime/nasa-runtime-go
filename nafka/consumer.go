@@ -145,6 +145,7 @@ type consumerState struct {
 	lifecycleMetrics    consumerLifecycleMetrics
 	routeMetrics        map[consumerRouteKey]consumerRouteMetrics
 	retryMetrics        map[string]uint64
+	controlMetrics      map[ConsumerControlOutcome]uint64
 	deadLetterJob       *deadLetterWork
 	dispatchBlocked     map[ConsumerPartition]map[*processingReceipt]bool
 	retained            int

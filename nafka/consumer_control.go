@@ -168,6 +168,7 @@ func (g *ConsumerGroup) ControlPartitions(ctx context.Context, actions map[Consu
 		}
 		report.Outcomes[target.coordinate] = outcome
 	}
+	s.recordConsumerControlReport(report)
 	return report, nil
 }
 

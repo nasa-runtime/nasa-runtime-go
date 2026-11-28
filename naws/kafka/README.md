@@ -19,3 +19,11 @@
 没有 sink 声明时使用默认发送器，显式 sink 只能选择启动时配置的发送器。超出本地唯一会话上限时默认保护分区，也可选择实际死信。默认 `RequireAllEnqueued` 要求本地目标全部入队，失败可按消费组重试策略重投，已入队会话可能再次收到。选择 `BestEffort` 时允许部分本地队列拒绝后继续推进。Kafka 源确认以本地队列接纳为依据，业务客户端的处理结果由应用负责。
 
 原生协议帧超过会话的明确长度上限时，原分区保持保护，等待显式处置。`BestEffort` 只影响本地队列的入队结果。
+
+## 控制通知
+
+`NewKafkaNotifier(source, config)` 使用显式控制主题及通道。默认组名为 `naws-control-` 加本节点 ID，部署需保证各节点组名独立。可将通知器传给 `ServerBuilder.Cluster`。只有原生 Kafka 组实际分配控制主题后才开放发布。
+
+控制信封使用 BITPACK_TLV ClusterEvent，按 `NAWS_CONTROL` 分派，以本节点 ID 作为 Kafka key。含业务消息的信封、无效正文及其它事件在控制组安全跳过。集群回调完成后才提交原组位点。普通 `Publish` 只表示进入生产通道，`PublishConfirmed` 等待 broker 回执。业务载荷由独立数据通道发布。
+
+`Shutdown` 关闭新的控制发布，`Wait` 等待原消费组、同步回调以及既有 Kafka 控制通道的投递责任退出。宿主继续持有来源及其它数据通道，负责其关闭顺序。

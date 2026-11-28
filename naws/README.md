@@ -36,11 +36,11 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 
 集群通知信封使用最多 20 位的非零 ASCII 十进制代际。接收端按数值比较，迟到的旧实例不能刷新活跃时间或恢复该节点的订阅。
 
-观察 `ClusterStats`、Notifier 的 `Dropped()`/`XaddFailed()` 和发送结果。当前没有 Kafka notifier 或 Rust 的受管出站目录，不自动纳入 napp。
+观察 `ClusterStats`、Redis Notifier 的 `Dropped()`/`XaddFailed()` 和发送结果。宿主负责将集群通知器装配到应用的生命周期。
 
 ## Kafka 原文接入
 
-[naws/kafka](kafka/README.md) 提供 `NAWS_PUSH` 的原文数据路由。宿主可按 Kafka 消费组指定主题、路由预算和来源身份策略，再从回调取得已验证的路由与原始正文。
+[naws/kafka](kafka/README.md) 提供 `NAWS_PUSH` 的原文数据路由及 `NAWS_CONTROL` 集群控制通知器。宿主显式选择不同主题、生产通道和消费组，并协调关闭。
 
 ## 关闭
 

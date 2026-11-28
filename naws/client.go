@@ -155,7 +155,7 @@ func (c *Client) OnDisconnect(f ClientDisconnectCallback) {
 func (c *Client) SendMessage(msg *naws_proto.Message) bool {
 	c.mu.Lock()
 	tx := c.outbox
-	activated := c.run != nil && c.run.activated
+	activated := c.run != nil && c.run.eventsReady()
 	c.mu.Unlock()
 	if !activated || msg == nil || tx == nil || !clientMessageMaterialFits(msg, c.maxFrame) {
 		return false

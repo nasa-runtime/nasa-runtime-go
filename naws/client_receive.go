@@ -43,12 +43,16 @@ func (c *Client) readClientFrames(connection *clientConnection, frames chan<- Fr
 // - frames：原认证会话的实际帧流。
 // 返回：停止、断线、控制协议错误或早到消息超过预算时结束当前会话。
 func (c *Client) dispatchClientFrames(run *clientRun, connection *clientConnection, frames <-chan Frame) {
-	activation := (<-chan struct{})(run.activation)
+	activation := run.activation
 	var pending []*proto.Message
 	remaining := c.maxFrame
 	refreshActivation := func() bool {
 		select {
-		case <-activation:
+		case _, open := <-activation:
+			if open {
+				// 通知只接受关闭事实，单条通道消息不能授权会话提前交付。
+				break
+			}
 			// 宿主开放后先交付早到事件，再开始当前新帧，避免激活交界改变顺序。
 			activation = nil
 			for _, message := range pending {

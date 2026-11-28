@@ -144,6 +144,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 广播消费可通过 `BroadcastGroup(scope, instanceID)` 派生 `ConsumerConfig.Group`。使用相同作用域和稳定实例身份重建组时，继续读取该组已提交的位置。同一作用域下，不同实例身份使用独立组。两个输入须为 1 到 4096 字节的有效 UTF-8，无控制字符和首尾 ASCII 空格。编码保留精确字节，生成的组名至多 255 个 ASCII 字节。
 
+普通组和固定分区组都可以在 `ConsumerConfig.Broadcast` 中声明 `ConsumerBroadcastConfig{Scope, InstanceID}`。此时 `Group` 留空。`ResolvedGroup()` 可在启动前查询实际位点归属，固定组使用该身份读取初始提交并建立原生会话。
+
 `ConsumerGroup.Position(partitions...)` 观察同一次分配的本地消费位置。已知的绝对起点和已经进入应用队列的原文会反映到 `NextOffset`，尚不确定的位置为空。消费位置可能领先于业务处理和提交。用 `KafkaAdmin.CommittedOffsets` 读取 broker 已确认的组位点。
 
 `NextBatch(ctx, ConsumerBatchLimits)` 从当前队列取得同一分区已可交付的有界原文批。第一条可用时即可返回，记录数、原文字节及既有确认额度共同限制批次。首条超过本次字节额度时保留原队列。业务成功后用 `AcknowledgeBatch` 一次确认整批仍有效的原凭据，再通过 `Commit` 提交安全前缀。

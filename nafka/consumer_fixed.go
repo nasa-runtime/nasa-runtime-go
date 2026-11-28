@@ -40,7 +40,14 @@ func (s *Source) StartFixedConsumer(ctx context.Context, config ConsumerConfig, 
 	if config.Start != ConsumerLatest {
 		return nil, ErrConfig
 	}
-	positions, err := s.ResolveFixedPartitions(ctx, config.Group, starts)
+	group, err := config.ResolvedGroup()
+	if err != nil {
+		return nil, err
+	}
+	// 先冻结实际组，再查询固定起点。原生建立组时必须继续使用同一份持久提交身份。
+	config.Group = group
+	config.Broadcast = nil
+	positions, err := s.ResolveFixedPartitions(ctx, group, starts)
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +211,10 @@ func (p *fixedConsumerPlan) verifyStarts(ctx context.Context, client *kgo.Client
 	partitions := make(map[ConsumerPartition]struct{})
 	for topic, perPartition := range offsets {
 		for partition := range perPartition {
-			partitions[ConsumerPartition{Topic: topic, Partition: partition}] = struct{}{}
+			partitions[ConsumerPartition{
+				Topic:     topic,
+				Partition: partition,
+			}] = struct{}{}
 		}
 	}
 	if !p.matches(partitions) {
@@ -219,7 +229,10 @@ func (p *fixedConsumerPlan) verifyStarts(ctx context.Context, client *kgo.Client
 		}
 		perPartition := make(map[int32]kgo.Offset, len(indexes))
 		for _, index := range indexes {
-			coordinate := ConsumerPartition{Topic: topic, Partition: index}
+			coordinate := ConsumerPartition{
+				Topic:     topic,
+				Partition: index,
+			}
 			expected := p.positions[coordinate]
 			if !expected.matchesIdentity(identity) {
 				return fixedAssignment{}, ErrReadIdentity

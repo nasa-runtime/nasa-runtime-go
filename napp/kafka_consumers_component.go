@@ -172,10 +172,14 @@ func freezeKafkaConsumerBindings(plan *KafkaSourcePlan, bindings []KafkaConsumer
 	for _, binding := range bindings {
 		declaration, exists := sources[binding.Source]
 		configured := declaration.Config.Producer.Topics
-		if !exists || declaration.ProducerProbeTopic != "" || counts[binding.Source] >= 64 || nafka.ValidateConsumerGroup(binding.Config.Group) != nil ||
+		group, groupErr := binding.Config.ResolvedGroup()
+		if !exists || declaration.ProducerProbeTopic != "" || counts[binding.Source] >= 64 || groupErr != nil ||
 			binding.Readiness.Validate() != nil || len(binding.Config.Topics) == 0 || len(binding.Config.Topics) > len(configured) {
 			return nil, ErrKafkaConsumerBinding
 		}
+		// 应用去重、就绪与业务借用使用同一实际组名，后续不再读取外部广播配置。
+		binding.Config.Group = group
+		binding.Config.Broadcast = nil
 		key := kafkaConsumerKey{
 			source: binding.Source,
 			group:  binding.Config.Group,

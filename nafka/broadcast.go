@@ -10,6 +10,29 @@ import (
 
 const kafkaBroadcastGroupPrefix = "nasa-kafka-broadcast-"
 
+// ConsumerBroadcastConfig 声明独立广播消费组的业务作用域与稳定实例身份。
+type ConsumerBroadcastConfig struct {
+	Scope      string
+	InstanceID string
+}
+
+// ResolvedGroup 业务作用：将命名或广播配置解析为唯一可交付给 Kafka 的确切组名。
+// 参数说明: 无。
+// 返回：独立的原始命名或派生组名，缺失组、两种方式同时声明或身份无效时返回 ErrConfig。
+func (c ConsumerConfig) ResolvedGroup() (string, error) {
+	if c.Broadcast == nil {
+		if err := ValidateConsumerGroup(c.Group); err != nil {
+			return "", err
+		}
+		return c.Group, nil
+	}
+	if c.Group != "" {
+		// 拒绝同时指定两个实际组，避免重开时读取另一组的持久提交位置。
+		return "", ErrConfig
+	}
+	return BroadcastGroup(c.Broadcast.Scope, c.Broadcast.InstanceID)
+}
+
 // BroadcastGroup 业务作用：以明确业务作用域和实例身份派生稳定的 Kafka 广播消费组。
 // 参数说明：
 // - scope：实际业务广播作用域，保留有效 UTF-8 原文。

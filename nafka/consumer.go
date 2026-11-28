@@ -30,6 +30,7 @@ const (
 // ConsumerConfig 确定当前来源的唯一消费组、订阅范围、起点和原文队列容量。
 type ConsumerConfig struct {
 	Group         string
+	Broadcast     *ConsumerBroadcastConfig
 	Topics        []string
 	Start         ConsumerStart
 	MaxRecords    int
@@ -332,12 +333,15 @@ func (s *consumerState) newConsumerClient(topics []string) (*kgo.Client, error) 
 // - sourceTopics：来源已冻结的主题范围。
 // 返回：独立的已核对配置，否则返回 ErrConfig。
 func consumerConfig(config ConsumerConfig, sourceTopics map[string]struct{}) (ConsumerConfig, error) {
-	if !validConsumerGroup(config.Group) ||
+	group, err := config.ResolvedGroup()
+	if err != nil ||
 		len(config.Topics) == 0 || len(config.Topics) > 256 || config.Start > ConsumerCommitted ||
 		config.Unmatched > ConsumerRecordDeadLetter || config.InvalidRecord > ConsumerRecordDeadLetter ||
 		config.Tombstones > ConsumerTombstoneDeadLetter {
 		return ConsumerConfig{}, ErrConfig
 	}
+	config.Group = group
+	config.Broadcast = nil
 	if config.MaxRecords == 0 {
 		config.MaxRecords = 256
 	}

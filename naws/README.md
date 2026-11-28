@@ -61,6 +61,8 @@ Redis 通知器从真实 Stream 末尾确定首次游标，断开后沿最后读
 
 客户端 `Close()` 请求停止，`WaitClosed()` 等待真实退出，或用 `CloseAndWait()`。服务端 `Shutdown()` 发起停止，`ShutdownGraceful(duration)` 返回是否在期限内结束；false 不能作为依赖可关闭的证明。不得在回调中同步等待包含自身的关闭流程。
 
+`Client.ConnectContext(ctx)` 让调用方为首次拨号与鉴权设置共同期限。首次认证成功后，收发与自动重连由客户端继续持有。`WaitClosedContext(ctx)` 只观察调用时持有的连接代次，等待其读写、心跳与回调实际退出，超时后仍可继续等待。
+
 宿主协调 listener、回调、Notifier 和客户端的关闭顺序，所有 Redis 使用者退出后才关闭共享连接。连接计数为空也不能替代正在执行的业务责任判断。
 
 [部署](../docs/deployment.md) · [安全策略](../SECURITY.md)

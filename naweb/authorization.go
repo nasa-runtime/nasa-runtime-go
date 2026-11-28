@@ -21,6 +21,7 @@ var authorizationConfigFault nalog.EventGate
 type AuthorizedRoute struct {
 	Route     Route
 	Protected bool
+	Encrypted bool
 }
 
 type AuthorizationConfig struct {
@@ -30,6 +31,7 @@ type AuthorizationConfig struct {
 	ObjectAuthorizer *naauthz.ObjectAuthorizationOwner
 	Bearer           *BearerAuthenticator
 	OpenAPI          *OpenAPIPlan
+	Idempotency      *IdempotencyBinding
 }
 
 // AuthorizedHandler 持有独立、不可变chi路由树；不会安装到外部router或启动监听器。
@@ -147,8 +149,10 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	}
 	routes := make([]Route, len(config.Routes))
 	protectedFlags := make([]bool, len(config.Routes))
+	encryptedFlags := make([]bool, len(config.Routes))
 	for index, route := range config.Routes {
 		routes[index], protectedFlags[index] = route.Route, route.Protected
+		encryptedFlags[index] = route.Encrypted
 	}
 	routes, err = validateRoutes(routes)
 	if err != nil {
@@ -183,8 +187,18 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	}
 	tree := chi.NewRouter()
 	for index, route := range routes {
+		id := strings.Clone(coverage.Routes[index])
+		handler := handlers[index]
+		if config.Idempotency != nil {
+			handler = config.Idempotency.wrap(IdempotencyRoute{
+				Method:    route.Method,
+				Pattern:   route.Path,
+				Encrypted: encryptedFlags[index],
+			}, id, handler)
+		}
+		// 外层认证和授权先裁决，未放行请求不能占用同一身份的持久幂等记录。
 		// 每个包装只持有受检的固定模板，扫描器路径及用户参数不能扩展策略身份或Observe状态。
-		tree.Method(route.Method, route.Path, state.wrap(strings.Clone(coverage.Routes[index]), handlers[index]))
+		tree.Method(route.Method, route.Path, state.wrap(id, handler))
 	}
 	// 独立路由树已经准备完成后复验并安装原登记域合同；未取得覆盖证据不得交付业务入口。
 	if _, err := state.policies.InstallCoverage(coverage); err != nil {

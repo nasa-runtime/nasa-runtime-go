@@ -154,6 +154,8 @@ idempotency_stores:
 
 使用 `driver: redis` 时，`source` 从原 Redis 来源组件选择确切名称。默认组件名为 `redis`，也可通过 `InitializerWithRedisSource` 选择宿主登记的组件。无显式来源时优先查 `default`，该名称缺失时查 `primary`。支持单节点和 Cluster，实际节点必须关闭命令自动重试并启用有限的上下文 I/O 期限。在途记录保留 5 分钟，完成记录保留 24 小时。
 
+设置 `web_default: true` 为受管 Web 授权组件选择一个默认存储。应用须装配 `NewAuthorizationComponent`。同一应用只接受一个默认存储，也可以通过 `AuthorizationOptions.IdempotencyStore` 显式提供。重复选择或缺少 Web 组件时启动失败。经过认证和路由授权的请求才可使用幂等键。声明 `AuthorizedRoute.Encrypted` 的路由拒绝带幂等键的请求，以保护端点密文。没有安装默认存储时，业务路由按原流程处理。
+
 `Begin` 只有返回首次执行时才授权业务写。只有匹配原指纹及执行令牌的请求能调用 `Complete` 保存重放响应，或者通过 `Abort` 放弃确认不会再执行的占位。重放正文最多 1 MiB，接受 Content-Type、Location、ETag、Retry-After、Cache-Control 和 Vary。停机后拒绝新操作并等待已经接纳的存储责任。把实际计划传入 `FileConfigRequestStartupResources.IdempotencyStores`，受管文件换代将保留整段连接身份。[幂等裁决](../naidempotency/README.md)
 
 ## 命名事务审计

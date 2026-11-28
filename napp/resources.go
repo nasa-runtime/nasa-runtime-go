@@ -12,6 +12,7 @@ import (
 
 	"nasa/nalog"
 	"nasa/natx"
+	"nasa/naweb"
 )
 
 const (
@@ -68,13 +69,14 @@ type resourceOwner struct {
 }
 
 type directory struct {
-	mu            sync.Mutex
-	application   *Application
-	entries       map[resourceKey]resourceEntry
-	initializers  map[resourceKey]resourceEntry
-	owners        map[string]*resourceOwner
-	applicationID uint64
-	schemaMetrics *schemaRegistryMetricsReader
+	mu             sync.Mutex
+	application    *Application
+	entries        map[resourceKey]resourceEntry
+	initializers   map[resourceKey]resourceEntry
+	owners         map[string]*resourceOwner
+	applicationID  uint64
+	schemaMetrics  *schemaRegistryMetricsReader
+	webIdempotency *naweb.IdempotencyBinding
 }
 
 // Scope 限制组件只能注册自己的资源并借用显式声明的直接依赖。

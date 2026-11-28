@@ -148,6 +148,8 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 `NewIdempotencyLayer(store)` 用明确注入的 `naidempotency.IdempotencyStore` 协调请求占位和响应重放。对需要该能力的路由使用 `Wrap(IdempotencyRoute{Method: http.MethodPost, Pattern: "/orders/{id}"}, handler)`，并在认证与路由授权之后执行包装后的业务。未携带 `Idempotency-Key` 时照常进入业务。
 
+通过 `AuthorizationConfig.Idempotency` 可把同一 `IdempotencyBinding` 应用到一组受检路由，由宿主在首次接流前安装唯一存储。按路由声明 `AuthorizedRoute.Encrypted`。经过认证和授权后才进入幂等层，再执行媒体校验和业务处理。
+
 幂等键须恰好出现一次，长度为 1 至 190 个 ASCII 可见字节。带键请求使用已验证的租户和原主体，用户与客户端身份分属不同命名空间。指纹覆盖方法、匹配模板、原转义路径、原始查询、Content-Type 与最多 1 MiB 的正文。同一模板的不同实际资源不会互相重放。启用了端点加密的路由拒绝带幂等键的请求。
 
 只在存储确认首次占位后进入业务。请求执行中返回 409，复用相同键但指纹不同时返回 422，存储结果未知时返回 503。可重放的业务响应先按原租约确认，再写给真实客户端。响应正文最多 1 MiB，重放保留受限的安全头部。暂态或不支持重放的状态照常返回，原占位由存储合同保留。取消、业务异常或完成结果未知时也继续保留占位。[幂等存储](../naidempotency/README.md)

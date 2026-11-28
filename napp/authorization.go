@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"nasa/naauthz"
+	"nasa/naidempotency"
 	"nasa/nalog"
 	"nasa/naweb"
 )
@@ -35,6 +36,7 @@ type AuthorizationOptions struct {
 	ObjectProviderResource string
 	ObjectTimeout          time.Duration
 	ObjectMaxInFlight      int
+	IdempotencyStore       naidempotency.IdempotencyStore
 }
 
 type authorizationComponent struct {
@@ -59,7 +61,7 @@ type applicationObjectAuthorizer struct {
 
 // NewAuthorizationComponent 业务作用：冻结授权声明并接入应用准备、共享准入、真实请求及对象调用排干。
 // 参数说明：
-// - options：组件名、原静态路由和策略及可选固定OpenAPI计划；OAuth与对象授权分别指定原provider资源和有界预算。
+// - options：原路由、策略与 OpenAPI，或固定 OAuth、对象授权及幂等依赖。显式幂等存储和命名默认只能选择一种。
 // 返回：Prepare发布最小http.Handler资源的单应用组件；构造不执行provider或安装覆盖合同，不拥有provider关闭权。
 func NewAuthorizationComponent(options AuthorizationOptions) (component Component, err error) {
 	defer func() {
@@ -204,6 +206,13 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		// 先接管实际执行责任，再准备路由及发布；覆盖、目录或日志失败不能遗失已取得owner。
 		o.objects.Store(objects)
 	}
+	idempotency := scope.directory.authorizationIdempotency()
+	if o.options.IdempotencyStore != nil {
+		// 在接流和命名初始化器之前安装显式存储，后续 default 请求若冲突则整组准备失败。
+		if err := idempotency.Install(o.options.IdempotencyStore); err != nil {
+			return err
+		}
+	}
 	handler, err := naweb.NewAuthorizedHandler(naweb.AuthorizationConfig{
 		Routes:           o.options.Routes,
 		Policies:         o.options.Policies,
@@ -211,6 +220,7 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		ObjectAuthorizer: o.objects.Load(),
 		Bearer:           bearer,
 		OpenAPI:          o.options.OpenAPI,
+		Idempotency:      idempotency,
 	})
 	if err != nil {
 		return ErrAuthorizationComponent

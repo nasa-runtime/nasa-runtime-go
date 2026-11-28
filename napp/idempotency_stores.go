@@ -37,8 +37,14 @@ type idempotencyStoreBinding struct {
 // - scope：当前资源登记与依赖读取权限。
 // - redisOwner：登记固定 Redis 来源能力的组件。
 // - plans：同一启动快照中的启用计划。
+// - webDefault：可选的唯一 Web 默认存储名称，须在原应用具备受管授权路由时使用。
 // 返回：所有名称准备成功才完成启动阶段，单项失败中止整组，实际连接仍由原组件负责。
-func installIdempotencyStores(ctx context.Context, scope *Scope, redisOwner string, plans []idempotencyStoreSpec) error {
+func installIdempotencyStores(ctx context.Context, scope *Scope, redisOwner string, plans []idempotencyStoreSpec, webDefault string) error {
+	web := scope.directory.preparedWebIdempotency()
+	if webDefault != "" && web == nil {
+		// 明确启用的 Web 保护不能降级为未设置默认，接流及后端写入前拒绝配置。
+		return ErrIdempotencyWebUnavailable
+	}
 	for _, plan := range plans {
 		var binding idempotencyStoreBinding
 		var err error
@@ -53,6 +59,14 @@ func installIdempotencyStores(ctx context.Context, scope *Scope, redisOwner stri
 		if err := RegisterInitializerResource(scope, plan.name, binding); err != nil {
 			return err
 		}
+	}
+	if webDefault != "" {
+		// 先让原存储进入可排干资源目录，再安装默认路由。两者都在应用准备阶段，失败不能开始接单。
+		store, err := LookupIdempotencyStore(scope, webDefault)
+		if err != nil {
+			return err
+		}
+		return web.Install(store)
 	}
 	return nil
 }

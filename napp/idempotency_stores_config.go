@@ -17,6 +17,7 @@ type IdempotencyStoresPlan struct {
 	specs       []idempotencyStoreSpec
 	declaration any
 	exists      bool
+	webDefault  string
 }
 
 type idempotencyStoreSpec struct {
@@ -38,6 +39,7 @@ func (s *ConfigSnapshot) IdempotencyStoresPlan(ctx context.Context) (*Idempotenc
 		return nil, err
 	}
 	specs := make([]idempotencyStoreSpec, 0)
+	var webDefault string
 	if exists {
 		fields, ok := declaration.(map[string]any)
 		if !ok || len(fields) > 64 {
@@ -54,9 +56,16 @@ func (s *ConfigSnapshot) IdempotencyStoresPlan(ctx context.Context) (*Idempotenc
 			if !declaration.enabled {
 				continue
 			}
-			if !validNamedStoreName(name) || !validNamedStoreSource(declaration.source) || declaration.webDefault ||
+			if !validNamedStoreName(name) || !validNamedStoreSource(declaration.source) ||
 				declaration.driver != "mysql" && declaration.driver != "pgsql" && declaration.driver != "redis" {
 				return nil, ErrIdempotencyStorePlan
+			}
+			if declaration.webDefault {
+				if webDefault != "" {
+					// 两个源不能共享同一默认入口，避免依赖名称顺序静默选择持久身份。
+					return nil, ErrIdempotencyStorePlan
+				}
+				webDefault = name
 			}
 			specs = append(specs, idempotencyStoreSpec{
 				name:   name,
@@ -72,6 +81,7 @@ func (s *ConfigSnapshot) IdempotencyStoresPlan(ctx context.Context) (*Idempotenc
 		specs:       specs,
 		declaration: declaration,
 		exists:      exists,
+		webDefault:  webDefault,
 	}, nil
 }
 
@@ -105,11 +115,12 @@ func (p *IdempotencyStoresPlan) InitializerWithRedisSource(owner string) (Initia
 		return Initializer{}, ErrIdempotencyStorePlan
 	}
 	specs := slices.Clone(p.specs)
+	webDefault := p.webDefault
 	return Initializer{
 		Name: IdempotencyStoresInitializer,
 		Kind: OneShotInitializer,
 		Initialize: func(ctx context.Context, scope *Scope) error {
-			return installIdempotencyStores(ctx, scope, owner, specs)
+			return installIdempotencyStores(ctx, scope, owner, specs, webDefault)
 		},
 	}, nil
 }

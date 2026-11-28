@@ -99,6 +99,17 @@ type KafkaBatchConsumer interface {
 	AcknowledgeBatch(records []nafka.ConsumerRecord) error
 }
 
+// KafkaControlledConsumer 提供受应用准入保护的逐分区控制。
+type KafkaControlledConsumer interface {
+	KafkaConsumer
+	// ControlPartitions 业务作用：让应用开放期间借用的原组执行逐分区控制。
+	// 参数说明：
+	// - ctx：整次混合控制共用的期限。
+	// - actions：目标分区及其各自的操作。
+	// 返回：原组对各目标的结论，应用关闭准入或声明无效时拒绝。
+	ControlPartitions(ctx context.Context, actions map[nafka.ConsumerPartition]nafka.ConsumerPartitionControl) (nafka.ConsumerControlReport, error)
+}
+
 type kafkaConsumerKey struct {
 	source string
 	group  string
@@ -114,10 +125,29 @@ type managedKafkaConsumers struct {
 	groups atomic.Pointer[map[kafkaConsumerKey]*nafka.ConsumerGroup]
 }
 
-type kafkaConsumerOperations = KafkaBatchConsumer
+type kafkaConsumerOperations interface {
+	KafkaBatchConsumer
+	KafkaControlledConsumer
+}
 
 type borrowedKafkaConsumer struct {
 	kafkaConsumerOperations
+	gate *Gate
+}
+
+// ControlPartitions 业务作用：在每次控制前复验应用准入，避免长时间保留的业务句柄在停机后发起新控制。
+// 参数说明：
+// - ctx：原消费组核验及应用操作的期限。
+// - actions：确切的分区和对应控制方式。
+// 返回：获准后由原组报告真实结局，应用已关闭准入时返回生命周期错误。
+func (c borrowedKafkaConsumer) ControlPartitions(ctx context.Context, actions map[nafka.ConsumerPartition]nafka.ConsumerPartitionControl) (nafka.ConsumerControlReport, error) {
+	if err := c.gate.Admit(func() error {
+		return nil
+	}); err != nil {
+		return nafka.ConsumerControlReport{}, err
+	}
+	// 只在线性化门禁内受理。实际 broker 查询留给原组，应用可以独立关闭后续准入。
+	return c.kafkaConsumerOperations.ControlPartitions(ctx, actions)
 }
 
 // freezeKafkaConsumerBindings 业务作用：固定来源、订阅、单组就绪条件及独立回调列表，避免启动中途采用可变配置。
@@ -306,7 +336,10 @@ func (r *managedKafkaConsumers) Consumer(source, group string) (KafkaConsumer, e
 		if actual == nil {
 			return ErrResourceMissing
 		}
-		result = borrowedKafkaConsumer{kafkaConsumerOperations: actual}
+		result = borrowedKafkaConsumer{
+			kafkaConsumerOperations: actual,
+			gate:                    r.gate,
+		}
 		return nil
 	})
 	return result, err

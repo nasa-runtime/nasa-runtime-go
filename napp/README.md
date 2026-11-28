@@ -16,6 +16,8 @@
 
 由 Kafka 组件返回的 `KafkaConsumer` 可通过类型断言取得 `KafkaBatchConsumer`。原文批通过 `NextBatch` 和 `AcknowledgeBatch` 交付和确认，配置批路由的组通过 `DispatchBatch` 回调。继续使用 `Commit` 提交同一原组的安全前缀。
 
+同一借用视图也提供 `KafkaControlledConsumer`。每次 `ControlPartitions` 都经过应用准入，再由原组执行并返回逐分区报告。即使业务仍持有此前借用的视图，应用关闭准入后也拒绝新控制。
+
 每个启用的 Kafka 来源持续更新 `kafka.<来源名>` 就绪项。`Application.IsReady`、`Application.Snapshot().Ready` 和 `Application.Admit` 都核对此证据。受管消费组重新分配时，原要求全部恢复后才重新接流。消费组意外退出会触发原应用停机。只生产的来源通过独立只读连接按期查验集群元数据，也可在 `container.readiness.producer_probe_topic` 指定一个已声明主题。`container.monitor_interval_ms` 默认 500，范围 100 至 10000 毫秒，超过三个周期没有新证据时应用撤销就绪。停机取消在途探测并等待任务退出。
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

@@ -34,6 +34,8 @@
 
 `NewRuntime(source, config, contract)` 建立节点独占的 Kafka 来源。用 `runtime.Bind(ctx, builder, incarnation, sinks)` 装配本地发送器和来源围栏。运行体先验证实际主题，再等待控制组与数据组分别取得所配主题的全部分区，随后激活 TCP 和 WebSocket。两个节点各自使用独立组，已有稳定组继续使用其 Kafka 已提交位点。路由只有目标会话存在时才投递，无匹配会话时确认安全跳过。业务可以经 `runtime.Submit(ctx, record)` 向唯一数据主题提交原文，并等待 Kafka 回执。`runtime.Snapshot()` 可观察状态、原组分配和生产通道计数。用 `RunningServer.ShutdownGraceful` 关闭网络和受管 Kafka 责任；`runtime.Shutdown(ctx)` 也可独立等待 Kafka 来源排干。准备失败会释放监听和已取得的 Kafka 资源，已创建的主题保留在 broker。
 
+宿主仍需准备其它依赖时，可改用 `runtime.PrepareSuspended(ctx, builder, incarnation, sinks)`。两个 Kafka 平面准备完成后，TCP 和 WebSocket 端口已经保留，宿主通过 `runtime.Activate()` 开放物理接流。若运行体已停机，激活会被拒绝。准备出错时，若同时返回运行句柄，宿主应用 `RunningServer.ShutdownContext` 确认实际退出。服务构建器须把控制及数据通道委托给同一个运行体，已有其它集群声明时装配拒绝。
+
 运行期间按 `ContractCheckInterval` 只读核对真实主题，默认每 30 秒复核，零关闭周期复核。确定配置漂移时立即停止 Kafka 收发；无法观测连续达到三次时也停止，成功复核会清零连续失败次数。`Snapshot` 保留最近完成时间、实际分类及连续观测失败次数。运维可以据此区分短时观测中断和已有的契约漂移。复核不会改写 broker 中的配置。
 
 宿主已有本地长连接入口时，可调用 `StartDataOnly(ctx, sender, sinks, fence)` 独立接入 Kafka 数据。它执行同一套主题契约和周期复核，只注册和等待数据消费组。默认 Sender、可显式选择的 sink 和来源代际判断随启动冻结。已有稳定数据组从实际提交位点接续。该运行体随后保持原有装配，不能以 `Bind` 追加控制面。调用 `Shutdown` 排干 Kafka，宿主继续管理本地监听的生命周期。

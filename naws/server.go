@@ -253,6 +253,13 @@ func (b *ServerBuilder) ClusterIncarnation(inc Incarnation) *ServerBuilder {
 	return b
 }
 
+// HasCluster 业务作用：识别已经声明的集群策略，防止受管装配覆盖原控制或数据通道。
+// 参数说明: 无。
+// 返回：已配置节点、通知器、来源代际或数据发布任一项时为 true。
+func (b *ServerBuilder) HasCluster() bool {
+	return b.clusterNode != "" || b.notifier != nil || b.incarnation != nil || b.dataPublisher != nil
+}
+
 // Build 业务作用：核对鉴权、帧边界及集群资源，然后构造无监听的服务端。
 // 参数说明: 无。
 // 返回：所有本地配置和控制、数据绑定有效时交付服务端。不合规时不会开放网络接入。
@@ -260,7 +267,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	if b.authorize == nil && b.protocol == nil {
 		return nil, errNoAuthorize
 	}
-	if b.protocol != nil && (b.clusterNode != "" || b.notifier != nil || b.incarnation != nil || b.dataPublisher != nil) {
+	if b.protocol != nil && b.HasCluster() {
 		// 应用协议独占认证和路由解释，不能同时依赖内置协议的集群转发。
 		return nil, errProtocolCluster
 	}

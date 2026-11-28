@@ -57,6 +57,7 @@ type Runtime struct {
 	audit      runtimeContractAudit
 	dataRoute  nafka.ConsumerRoute
 	dataOwner  *nafka.ConsumerGroup
+	listener   *naws.RunningServer
 	work       sync.WaitGroup
 	done       chan struct{}
 }
@@ -142,8 +143,38 @@ func NewRuntime(sourceConfig nafka.SourceConfig, config RuntimeConfig, contract 
 // 返回：已经开放接流的运行句柄。失败启动释放监听并进入来源排干；成功后的连接由运行句柄关闭。
 func (r *Runtime) Bind(ctx context.Context, builder *naws.ServerBuilder, incarnation naws.Incarnation,
 	sinks map[string]*naws.Sender) (*naws.RunningServer, error) {
-	if r == nil || ctx == nil || builder == nil {
+	running, err := r.PrepareSuspended(ctx, builder, incarnation, sinks)
+	if err == nil {
+		err = ctx.Err()
+		if err == nil {
+			err = r.Activate()
+		}
+	}
+	if err != nil {
+		if running != nil {
+			// 本入口只交付完整可用的监听，取消或失败后的监听仍由原运行体发出关停信号。
+			running.Shutdown()
+		}
+		return nil, err
+	}
+	return running, nil
+}
+
+// PrepareSuspended 业务作用：准备同一节点的物理监听、来源围栏及两个 Kafka 平面，保留宿主接流屏障。
+// 参数说明：
+// - ctx：监听、主题契约和两个原生消费组共享的准备范围。
+// - builder：尚未装配集群的服务配置；本运行体提供唯一控制和数据通道。
+// - incarnation：已取得的节点代际。
+// - sinks：可显式选择的本地发送器，准备成功后按当前配置冻结。
+// 返回：实际 Kafka 分配就绪且监听保持挂起时成功。失败时非空句柄仍有排干责任；宿主通过本运行体激活。
+func (r *Runtime) PrepareSuspended(ctx context.Context, builder *naws.ServerBuilder, incarnation naws.Incarnation,
+	sinks map[string]*naws.Sender) (*naws.RunningServer, error) {
+	if r == nil || r.source == nil || ctx == nil || builder == nil {
 		return nil, nafka.ErrConfig
+	}
+	if builder.HasCluster() {
+		// 同一监听只允许一个集群所有者；拒绝覆盖业务已经声明的收发及关闭责任。
+		return nil, fmt.Errorf("%w: socket builder already declares cluster transport", nafka.ErrConfig)
 	}
 	if _, err := naws.ParseIncarnation(incarnation.String()); err != nil {
 		// 未取得真实代际的节点无权开启 Kafka 控制和业务发送。
@@ -159,7 +190,8 @@ func (r *Runtime) Bind(ctx context.Context, builder *naws.ServerBuilder, incarna
 	r.work.Add(1)
 	r.mu.Unlock()
 	defer r.work.Done()
-	server, err := builder.Cluster(r.config.LocalNode, &r.notifier).
+	configured := *builder
+	server, err := configured.Cluster(r.config.LocalNode, &r.notifier).
 		ClusterIncarnation(incarnation).
 		ClusterDataPublisher(&r.relay).
 		ClusterReadyTimeout(r.config.ContractTimeout + r.config.ReadyTimeout).
@@ -180,20 +212,20 @@ func (r *Runtime) Bind(ctx context.Context, builder *naws.ServerBuilder, incarna
 	r.mu.Unlock()
 	operation, cancel := r.startupContext(ctx)
 	defer cancel()
-	running, err := server.BindSuspended(operation)
+	running, err := server.PrepareSuspended(operation)
 	if err != nil {
 		r.stop(err)
 		if canceled := ctx.Err(); canceled != nil {
-			return nil, canceled
+			return running, canceled
 		}
 		// 内部失败先登记真实原因再撤销监听准备，不能用随后产生的取消覆盖实际失败。
 		r.mu.Lock()
 		cause := r.lastError
 		r.mu.Unlock()
 		if cause != nil {
-			return nil, cause
+			return running, cause
 		}
-		return nil, err
+		return running, err
 	}
 	r.mu.Lock()
 	if r.state != RuntimeRunning || operation.Err() != nil {
@@ -201,13 +233,31 @@ func (r *Runtime) Bind(ctx context.Context, builder *naws.ServerBuilder, incarna
 		// 关闭先取得生命周期权时，已经准备的端口仍归本调用收尾，不能交给宿主开放。
 		running.Shutdown()
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return running, err
 		}
-		return nil, nafka.ErrClosed
+		return running, nafka.ErrClosed
 	}
-	running.Activate()
+	// 提交准备事实后保留挂起监听，最终接流由宿主通过原运行体重新取得资格。
+	r.listener = running
 	r.mu.Unlock()
 	return running, nil
+}
+
+// Activate 业务作用：宿主达到业务屏障后，通过拥有两个 Kafka 平面的同一运行体开放物理监听。
+// 参数说明: 无。
+// 返回：当前准备成功且 Kafka 运行资格未被撤销时成功；未准备、独立数据模式或已停机时拒绝。
+func (r *Runtime) Activate() error {
+	if r == nil {
+		return nafka.ErrClosed
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != RuntimeRunning || r.listener == nil {
+		// 运行期契约失败或停机先取得权威时，旧宿主不能借用已准备端口恢复接流。
+		return nafka.ErrClosed
+	}
+	r.listener.Activate()
+	return nil
 }
 
 // start 业务作用：在原组接管之前落实主题契约，并按共享期限确认所需的实际主题分配。

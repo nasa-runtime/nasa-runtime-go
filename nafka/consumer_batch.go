@@ -306,6 +306,9 @@ func (g *ConsumerGroup) runRawConsumerBatch(ctx, assignment context.Context, rec
 		if err == nil {
 			err = errors.Join(ErrConsumerHandler, ErrConsumerAckMissing)
 		}
+		if errors.Is(err, ErrConsumerRequestDeadLetter) {
+			return s.resolveBatchDeadLetters(ctx, assignment, records[confirmed:], DeadLetterHandlerRequested, err)
+		}
 		if s.retry.MaxAttempts == 0 {
 			return err
 		}
@@ -314,7 +317,11 @@ func (g *ConsumerGroup) runRawConsumerBatch(ctx, assignment context.Context, rec
 			// 控制态延期保留普通失败额度，下一次仍交付同一未确认批。
 		case errors.Is(err, ErrConsumerHandler):
 			if retryAttempt >= s.retry.MaxAttempts {
-				return errors.Join(ErrConsumerRetryExhausted, err)
+				err = errors.Join(ErrConsumerRetryExhausted, err)
+				if s.retry.DeadLetterOnExhaustion {
+					return s.resolveBatchDeadLetters(ctx, assignment, records[confirmed:], DeadLetterHandlerFailed, err)
+				}
+				return err
 			}
 			retryAttempt++
 		default:
@@ -327,6 +334,37 @@ func (g *ConsumerGroup) runRawConsumerBatch(ctx, assignment context.Context, rec
 		s.markConsumerRetry(records[0])
 		waitConsumerRetry(ctx, s.retry.Backoff)
 	}
+}
+
+// resolveBatchDeadLetters 业务作用：保护整个失败后缀，再按原分区顺序逐条取得实际死信确认。
+// 参数说明：
+// - ctx：本次等待目标回执及继续接管后续原文的期限。
+// - assignment：本次 Kafka 分配的取消范围。
+// - records：仍由同一次回调独占的未确认原文，已按实际位置排序。
+// - reason：用于目标证据的有限业务原因。
+// - cause：触发本次批死信的原业务分类。
+// 返回：所有实际回执均可用于源确认时追加 ErrConsumerDeadLettered；途中异常时剩余原文保留死信门禁。
+func (s *consumerState) resolveBatchDeadLetters(ctx, assignment context.Context, records []ConsumerRecord, reason DeadLetterReason, cause error) error {
+	s.mu.Lock()
+	// 先保护全部原凭据。等待首条实际发送取消时，同批尾部仍只能凭自己的死信回执解除保护。
+	for _, record := range records {
+		if err := s.holdDispatch(record, true); err != nil {
+			s.mu.Unlock()
+			return errors.Join(cause, err)
+		}
+	}
+	s.mu.Unlock()
+	for _, record := range records {
+		// 每条原文单独确认，已收到的成功回执不会替代更高位点的物理证据。
+		err := s.dispatchDeadLetter(ctx, record, reason)
+		if !errors.Is(err, ErrConsumerDeadLettered) {
+			if assignment.Err() != nil && errors.Is(err, context.Canceled) {
+				err = ErrConsumerAssignment
+			}
+			return errors.Join(cause, err)
+		}
+	}
+	return errors.Join(cause, ErrConsumerDeadLettered)
 }
 
 // rawBatchRoute 业务作用：按确切主题、事件和正文编码判定一条记录能否进入已声明的批处理。

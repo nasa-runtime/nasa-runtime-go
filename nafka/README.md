@@ -160,9 +160,11 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `NewRawBatchConsumerRoute` 登记同一分区、同一主题事件的原文批回调。配置批路由的组使用 `group.DispatchBatch(ctx, ConsumerBatchLimits)` 领取当前已可交付的连续批，也可以在同一组内按原配置处理单条分区顺序路由。批回调可区分 Kafka null 与空正文，输入采用独立原文副本。批路由保持分区顺序，含按 key 路由的配置会被拒绝。默认在整批回调成功且仍持有分区时全批确认。
 
-为批路由选择 `WithAckMode(ConsumerAckManual)` 后，回调对业务处理完成的记录调用 `record.Acknowledge()`。这些标记只在本次回调成功并保持分区时生效，从首条记录推进到第一个未标记的位置。缺口后的标记作废，`DispatchBatch` 返回 `ErrConsumerAckMissing`，已确认前缀可通过 `Commit` 提交。失败、取消或失权作废该回调的全部标记。当前分配中仍未确认的原凭据保护该分区，直至逐条处置、整批确认或分配撤销。
+为批路由选择 `WithAckMode(ConsumerAckManual)` 后，回调对业务处理完成的记录调用 `record.Acknowledge()`。这些标记只在本次回调成功并保持分区时生效，从首条记录推进到第一个未标记的位置。缺口后的标记作废，已确认前缀可通过 `Commit` 提交。因缺少确认结束派发时，`DispatchBatch` 返回的错误匹配 `ErrConsumerAckMissing`。失败、取消或失权作废该回调的全部标记。当前分配中仍未确认的原凭据保护该分区，直至逐条处置、整批确认或分配撤销。
 
-批路由可通过 `ConsumerConfig.Retry` 重试。失败按原顺序重试，已经确认的手动前缀可提交，后续回调只接收尚未确认的原文。每次尝试使用新的原文副本和临时确认槽，控制态延期增加可信投递次数，普通失败消耗重试预算。普通预算用完返回 `ErrConsumerRetryExhausted`。配置批路由的组可显式处置返回的原凭据，开启 `Retry.DeadLetterOnExhaustion` 的配置会在启动时被拒绝。
+批路由可通过 `ConsumerConfig.Retry` 重试。失败按原顺序重试，已经确认的手动前缀可提交，后续回调只接收尚未确认的原文。每次尝试使用新的原文副本和临时确认槽，控制态延期增加可信投递次数，普通失败消耗重试预算。普通预算用完返回 `ErrConsumerRetryExhausted`。
+
+回调请求 `ErrConsumerRequestDeadLetter`，或启用 `Retry.DeadLetterOnExhaustion` 且耗尽普通预算时，组先保护剩余原文，再按分区顺序逐条投递。每条源记录只由自己的实际死信回执确认。整批死信均完成时返回的错误也匹配 `ErrConsumerDeadLettered`。等待取消或投递失败后，可以从首条尚无死信回执的原凭据开始调用 `SendDeadLetter`。在必需死信完成前，普通确认和后续同分区派发保持受限。
 
 为路由调用 `WithExecutionMode(ConsumerKeyOrdered)` 可启用按 key 派发。同分区的不同原始 key 可以并行，同 key 按 Kafka 实际顺序处理。空字节 key 是有效 key。null key、分区有序路由和无法分类的记录会等待分区中的前置记录确认，后续记录也等待该屏障确认。启用按 key 的组通过 `DispatchNext` 领取记录，并为各分区保留有界的等候容量。`Commit` 始终提交该分区已经确认的连续前缀。
 

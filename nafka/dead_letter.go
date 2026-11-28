@@ -121,7 +121,7 @@ func validateDeadLetterTopics(requested []string, allowed map[string]struct{}, s
 // - ctx：本次接管前的等待范围；实际发布之后的物理责任继续保留。
 // - record：该组交付但尚未确认的原记录凭据。
 // - reason：有限的失败类型，业务正文不进入原因字段。
-// 返回：一次独立死信收据；还在回调、已经确认、失权或配置不准许时拒绝。
+// 返回：一次独立死信收据；仍在回调、已经确认、失权、存在更早的必需批死信或配置不准许时拒绝。
 func (g *ConsumerGroup) SendDeadLetter(ctx context.Context, record ConsumerRecord, reason DeadLetterReason) (*DeadLetterReceipt, error) {
 	if g == nil || g.state == nil {
 		return nil, ErrClosed
@@ -166,6 +166,14 @@ func (s *consumerState) admitDeadLetter(ctx context.Context, record ConsumerReco
 	}
 	if s.deadLetterJob != nil {
 		return nil, ErrDeadLetterBusy
+	}
+	if s.batchPrefetch != 0 && !automatic {
+		for pending, required := range s.dispatchBlocked[origin.partition] {
+			if required && pending.offset < origin.offset {
+				// 先解开批处理中较早的必需位置，避免人工接续打乱同分区实际死信顺序。
+				return nil, ErrConsumerDeadLetterRequired
+			}
+		}
 	}
 	work := &deadLetterWork{
 		origin:    origin,

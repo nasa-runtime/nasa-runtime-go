@@ -196,10 +196,6 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 	}
 	batchPrefetch := 0
 	if batched {
-		if config.Retry != nil && config.Retry.DeadLetterOnExhaustion {
-			// 批重试不能用单条死信回执替代仍未确认的整批处置。
-			return nil, ErrConfig
-		}
 		// 按分区保留有界等待量，为其它分区留下接受交付的空间。
 		batchPrefetch = max(1, min(config.MaxRecords, config.MaxPending)/2)
 	}

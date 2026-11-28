@@ -45,7 +45,7 @@ func newSchemaRegistryTransport(config httpclient.Config, material *SchemaRegist
 		}
 		roots = pool
 	} else {
-		certificates, err := kafkaTLSCertificates(material.CAPEM, false)
+		certificates, err := kafkaTLSCertificates(material.CAPEM, kafkaTLSRoots)
 		if err != nil {
 			return nil, ErrSchemaRegistryConfig
 		}
@@ -57,7 +57,7 @@ func newSchemaRegistryTransport(config httpclient.Config, material *SchemaRegist
 	}
 	var identity *tls.Certificate
 	if material.IdentityPEM != nil {
-		if _, err := kafkaTLSCertificates(material.IdentityPEM, true); err != nil {
+		if _, err := kafkaTLSCertificates(material.IdentityPEM, kafkaTLSRegistryIdentity); err != nil {
 			return nil, ErrSchemaRegistryConfig
 		}
 		certificate, err := tls.X509KeyPair(material.IdentityPEM, material.IdentityPEM)

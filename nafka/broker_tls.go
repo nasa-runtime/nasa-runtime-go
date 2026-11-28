@@ -11,7 +11,7 @@ import (
 
 const maxKafkaTLSMaterial = 1 << 20
 
-// KafkaTLSMaterial 提供 broker 信任根以及可选的 PEM 客户端证书链和未加密 PKCS#8 私钥。
+// KafkaTLSMaterial 提供 broker 信任根和可选的 PEM 客户端证书链及未加密私钥。
 type KafkaTLSMaterial struct {
 	CAPEM       []byte
 	IdentityPEM []byte
@@ -22,6 +22,14 @@ type KafkaTLS struct {
 	config *tls.Config
 }
 
+type kafkaTLSMaterialUse uint8
+
+const (
+	kafkaTLSRoots kafkaTLSMaterialUse = iota
+	kafkaTLSBrokerIdentity
+	kafkaTLSRegistryIdentity
+)
+
 // NewKafkaTLS 业务作用：在连接前冻结 Kafka broker 的认证根和可选的 mTLS 身份。
 // 参数说明：
 // - material：可选私有 CA 和客户端 PEM 身份，CAPEM 为 nil 时采用系统根。
@@ -29,7 +37,7 @@ type KafkaTLS struct {
 func NewKafkaTLS(material KafkaTLSMaterial) (*KafkaTLS, error) {
 	config := &tls.Config{MinVersion: tls.VersionTLS12}
 	if material.CAPEM != nil {
-		certificates, err := kafkaTLSCertificates(material.CAPEM, false)
+		certificates, err := kafkaTLSCertificates(material.CAPEM, kafkaTLSRoots)
 		if err != nil {
 			return nil, err
 		}
@@ -40,7 +48,7 @@ func NewKafkaTLS(material KafkaTLSMaterial) (*KafkaTLS, error) {
 		}
 	}
 	if material.IdentityPEM != nil {
-		if _, err := kafkaTLSCertificates(material.IdentityPEM, true); err != nil {
+		if _, err := kafkaTLSCertificates(material.IdentityPEM, kafkaTLSBrokerIdentity); err != nil {
 			return nil, err
 		}
 		identity, err := tls.X509KeyPair(material.IdentityPEM, material.IdentityPEM)
@@ -101,9 +109,9 @@ func newKafkaClient(config ProducerConfig, options ...kgo.Opt) (*kgo.Client, err
 // kafkaTLSCertificates 业务作用：在建立 Kafka 或 Registry 信任与客户端身份前逐块核验证书材料。
 // 参数说明：
 // - material：最多一 MiB 的 PEM 证书集合或身份材料。
-// - identity：客户端身份要求正好一个未加密 PKCS#8 私钥，信任集合仅接受证书。
+// - use：信任根只接收证书，Registry 身份要求一个未加密 PKCS#8 私钥，broker 身份还接受 RSA PKCS#1 和 EC SEC1。
 // 返回：一到十六个可解析证书，额外块、错误私钥类型和截断输入均拒绝。
-func kafkaTLSCertificates(material []byte, identity bool) ([]*x509.Certificate, error) {
+func kafkaTLSCertificates(material []byte, use kafkaTLSMaterialUse) ([]*x509.Certificate, error) {
 	if len(material) == 0 || len(material) > maxKafkaTLSMaterial {
 		return nil, ErrConfig
 	}
@@ -128,11 +136,21 @@ func kafkaTLSCertificates(material []byte, identity bool) ([]*x509.Certificate, 
 				return nil, ErrConfig
 			}
 			certificates = append(certificates, certificate)
-		case "PRIVATE KEY":
-			if !identity || hasKey {
+		case "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY":
+			if hasKey || use == kafkaTLSRoots || use == kafkaTLSRegistryIdentity && block.Type != "PRIVATE KEY" {
 				return nil, ErrConfig
 			}
-			if _, err := x509.ParsePKCS8PrivateKey(block.Bytes); err != nil {
+			// 按明确的 PEM 标签校验 DER，避免通用配对解析器将标错的块解释为另一种身份。
+			var err error
+			switch block.Type {
+			case "PRIVATE KEY":
+				_, err = x509.ParsePKCS8PrivateKey(block.Bytes)
+			case "RSA PRIVATE KEY":
+				_, err = x509.ParsePKCS1PrivateKey(block.Bytes)
+			case "EC PRIVATE KEY":
+				_, err = x509.ParseECPrivateKey(block.Bytes)
+			}
+			if err != nil {
 				return nil, ErrConfig
 			}
 			hasKey = true
@@ -141,7 +159,7 @@ func kafkaTLSCertificates(material []byte, identity bool) ([]*x509.Certificate, 
 		}
 		pending = bytes.TrimSpace(remainder)
 	}
-	if len(certificates) == 0 || hasKey != identity {
+	if len(certificates) == 0 || hasKey != (use != kafkaTLSRoots) {
 		return nil, ErrConfig
 	}
 	return certificates, nil

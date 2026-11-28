@@ -302,6 +302,35 @@ func (s *consumerState) syncConsumerFetch(paused map[ConsumerPartition]struct{})
 		s.mu.Unlock()
 		return nil
 	}
+	wanted := s.consumerFetchPausesLocked()
+	s.mu.Unlock()
+
+	pause := make(map[string][]int32)
+	resume := make(map[string][]int32)
+	for partition := range wanted {
+		if _, alreadyPaused := paused[partition]; !alreadyPaused {
+			pause[partition.Topic] = append(pause[partition.Topic], partition.Partition)
+		}
+	}
+	for partition := range paused {
+		if _, stillNeeded := wanted[partition]; !stillNeeded {
+			resume[partition.Topic] = append(resume[partition.Topic], partition.Partition)
+		}
+	}
+	// 先应用当前暂停，再恢复已解除所有原因的分区，避免暂停窗口内继续累积原文。
+	if len(pause) != 0 {
+		s.client.PauseFetchPartitions(pause)
+	}
+	if len(resume) != 0 {
+		s.client.ResumeFetchPartitions(resume)
+	}
+	return wanted
+}
+
+// consumerFetchPausesLocked 业务作用：按分区合并全部当前拉取暂停原因，供原拉取者及观察端复用。
+// 参数说明: 无。
+// 返回：去重的暂停目标。调用者持有组锁，旧代次尚未收尾的外部责任仍可限制后继拉取。
+func (s *consumerState) consumerFetchPausesLocked() map[ConsumerPartition]struct{} {
 	wanted := make(map[ConsumerPartition]struct{}, len(s.operatorPaused)+len(s.dispatching)+len(s.dispatchBlocked))
 	for partition := range s.operatorPaused {
 		// 原生暂停可在分配前登记，先带入保留的操作方意图，防止新会话第一次拉取提前接管原文。
@@ -335,27 +364,6 @@ func (s *consumerState) syncConsumerFetch(paused map[ConsumerPartition]struct{})
 	if s.deadLetterJob != nil && s.deadLetterJob.automatic {
 		// 本地重新取得分区时仍须等待旧代已经接管的死信真实退出。
 		wanted[s.deadLetterJob.origin.partition] = struct{}{}
-	}
-	s.mu.Unlock()
-
-	pause := make(map[string][]int32)
-	resume := make(map[string][]int32)
-	for partition := range wanted {
-		if _, alreadyPaused := paused[partition]; !alreadyPaused {
-			pause[partition.Topic] = append(pause[partition.Topic], partition.Partition)
-		}
-	}
-	for partition := range paused {
-		if _, stillNeeded := wanted[partition]; !stillNeeded {
-			resume[partition.Topic] = append(resume[partition.Topic], partition.Partition)
-		}
-	}
-	// 先应用当前暂停，再恢复已解除所有原因的分区，避免暂停窗口内继续累积原文。
-	if len(pause) != 0 {
-		s.client.PauseFetchPartitions(pause)
-	}
-	if len(resume) != 0 {
-		s.client.ResumeFetchPartitions(resume)
 	}
 	return wanted
 }

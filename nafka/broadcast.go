@@ -1,18 +1,27 @@
 package nafka
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"os"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
 
-const kafkaBroadcastGroupPrefix = "nasa-kafka-broadcast-"
+const (
+	kafkaBroadcastGroupPrefix = "nasa-kafka-broadcast-"
+	kafkaBroadcastInstanceEnv = "NASA_KAFKA_BROADCAST_INSTANCE_ID"
+)
+
+var kafkaProcessBroadcastInstance = sync.OnceValue(rand.Text)
 
 // ConsumerBroadcastConfig 声明独立广播消费组的业务作用域与稳定实例身份。
 type ConsumerBroadcastConfig struct {
-	Scope      string
+	Scope string
+	// InstanceID 省略时先读取实例环境声明，未配置该环境变量时使用进程级身份。
 	InstanceID string
 }
 
@@ -30,7 +39,17 @@ func (c ConsumerConfig) ResolvedGroup() (string, error) {
 		// 拒绝同时指定两个实际组，避免重开时读取另一组的持久提交位置。
 		return "", ErrConfig
 	}
-	return BroadcastGroup(c.Broadcast.Scope, c.Broadcast.InstanceID)
+	instance := c.Broadcast.InstanceID
+	if instance == "" {
+		explicit, configured := os.LookupEnv(kafkaBroadcastInstanceEnv)
+		if configured {
+			// 已声明但无效的环境身份由共同编码拒绝，避免悄悄切换到另一份 offset 历史。
+			instance = explicit
+		} else {
+			instance = kafkaProcessBroadcastInstance()
+		}
+	}
+	return BroadcastGroup(c.Broadcast.Scope, instance)
 }
 
 // BroadcastGroup 业务作用：以明确业务作用域和实例身份派生稳定的 Kafka 广播消费组。

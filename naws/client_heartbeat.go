@@ -2,19 +2,18 @@ package naws
 
 import (
 	"context"
-	"math"
 	"time"
 )
 
 // heartbeatPeriod 业务作用：从对端认证参数计算本会话的独立心跳时钟。
 // 参数说明：
 // - timeoutMillis：对端 AUTH_RESP 声明的毫秒数。
-// 返回：已声明期限的一半且至少一秒，缺失时三十秒；极值仍可安全计算两个周期。
+// 返回：正期限取一半并限制在一秒至三百六十五天；未声明时三十秒。
 func heartbeatPeriod(timeoutMillis int64) time.Duration {
 	if timeoutMillis <= 0 {
 		return 30 * time.Second
 	}
-	maxMillis := int64(math.MaxInt64 / (2 * time.Millisecond))
+	maxMillis := int64(maxClientRuntimeDuration / time.Millisecond)
 	half := time.Duration(min(timeoutMillis/2, maxMillis)) * time.Millisecond
 	return max(half, time.Second)
 }

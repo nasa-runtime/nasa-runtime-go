@@ -37,7 +37,7 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 
 需要直接接管底层长度帧的宿主可以使用 [naws/transport](transport/README.md) 管理 TCP 帧、操作期限和共享接收预算。
 
-`NewClientBuilder(addr)` 配置 Endpoint、Token、ConnectTimeout、MaxFrame 与重连，再 Build/Connect。`Send`、`SendMessage` 等返回本地发送准入事实，不表示对端业务已处理；自动重连不等于可靠消息重放。
+`NewClientBuilder(addr)` 配置 Endpoint、Token、ConnectTimeout、MaxFrame 与重连，再 Build/Connect。每次 Build 冻结独立的连接设置，拨号与认证共用 1 毫秒至 365 天的单次时限；重连等待也限制在该范围内，最大值至少等于最小值。`Send`、`SendMessage` 等返回本地发送准入事实，不表示对端业务已处理；自动重连不等于可靠消息重放。
 
 `ConnectSuspended` 完成实际认证并维持控制帧处理。宿主调用 `Activate` 后，才允许发送和交付有限暂存的业务事件。`Observation` 提供本地认证时间、当前会话最近的有效 PONG、任务数和失败分类。启用心跳时，超过两个心跳周期没有有效响应，或心跳无法进入发送队列，客户端将撤销会话并关闭套接字。`WithAuthenticatedConnection` 可在仍持有本地认证和发送权时同步发布宿主内存状态；回调须短暂，且不能重入客户端或执行网络操作。
 

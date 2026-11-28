@@ -32,21 +32,9 @@ type ClientEventCallback func(msg *naws_proto.Message)
 // ClientDisconnectCallback 断连回调。对照 Rust DisconnectCallback。
 type ClientDisconnectCallback func()
 
-// Client 客户端。对照 Rust struct Client(Arc<Inner>;Go 直接用 *Client,GC 管理)。
+// Client 持有固定连接设置及每次连接独立的网络和回调责任。
 type Client struct {
-	addr          string
-	endpoint      string
-	token         string
-	deviceID      string
-	version       string
-	autoHeartbeat bool
-	connectTO     time.Duration
-	maxFrame      int
-	queueCapacity int
-
-	autoReconnect bool
-	reconnectMin  time.Duration
-	reconnectMax  time.Duration
+	clientSettings
 
 	mu           sync.Mutex
 	handlers     map[string]ClientEventCallback
@@ -64,63 +52,6 @@ type Client struct {
 	lastFailureAt       time.Time
 	callbackFailures    uint64
 }
-
-// ClientBuilder 客户端构造器。对照 Rust ClientBuilder。
-type ClientBuilder struct {
-	c *Client
-}
-
-// NewClientBuilder 业务作用：为固定远端地址准备一个使用有界发送和原生协议的出站客户端。
-// 参数说明：
-// - addr：服务端的 TCP 拨号地址。
-// 返回：未访问网络的构造器，宿主可继续指定认证、超时及容量。
-func NewClientBuilder(addr string) *ClientBuilder {
-	return &ClientBuilder{c: &Client{
-		addr:          addr,
-		endpoint:      "/ws",
-		version:       "1.0",
-		autoHeartbeat: true,
-		connectTO:     5 * time.Second,
-		maxFrame:      16 * 1024 * 1024,
-		queueCapacity: 256,
-		reconnectMin:  200 * time.Millisecond,
-		reconnectMax:  5 * time.Second,
-		handlers:      make(map[string]ClientEventCallback),
-	}}
-}
-
-func (b *ClientBuilder) Endpoint(ep string) *ClientBuilder    { b.c.endpoint = ep; return b }
-func (b *ClientBuilder) Token(t string) *ClientBuilder        { b.c.token = t; return b }
-func (b *ClientBuilder) DeviceID(d string) *ClientBuilder     { b.c.deviceID = d; return b }
-func (b *ClientBuilder) Version(v string) *ClientBuilder      { b.c.version = v; return b }
-func (b *ClientBuilder) AutoHeartbeat(on bool) *ClientBuilder { b.c.autoHeartbeat = on; return b }
-func (b *ClientBuilder) ConnectTimeout(d time.Duration) *ClientBuilder {
-	b.c.connectTO = d
-	return b
-}
-func (b *ClientBuilder) MaxFrame(n int) *ClientBuilder { b.c.maxFrame = max(n, 1); return b }
-
-// Capacity 业务作用：为已认证的出站连接限制物理待发送条数和每帧协议字节。
-// 参数说明：
-// - queueCapacity：每个活动连接允许等待写出的帧数。
-// - maxFrameBytes：类型、模式和正文的单帧字节范围。
-// 返回：同一构造器；队列限制收敛到 1 至 4096，帧限制收敛到 1 字节至 16 MiB。
-func (b *ClientBuilder) Capacity(queueCapacity, maxFrameBytes int) *ClientBuilder {
-	b.c.queueCapacity = min(max(queueCapacity, 1), 4096)
-	b.c.maxFrame = min(max(maxFrameBytes, 1), 16<<20)
-	return b
-}
-
-// AutoReconnect 开启断线自动重连(指数退避 min..max)。对照 Rust auto_reconnect。
-func (b *ClientBuilder) AutoReconnect(on bool) *ClientBuilder { b.c.autoReconnect = on; return b }
-func (b *ClientBuilder) ReconnectBackoff(minD, maxD time.Duration) *ClientBuilder {
-	b.c.reconnectMin = minD
-	b.c.reconnectMax = maxD
-	return b
-}
-
-// Build 产出客户端。
-func (b *ClientBuilder) Build() *Client { return b.c }
 
 // IsConnected 当前是否已连接(注意:不是 join 屏障,见 close() 注释)。
 func (c *Client) IsConnected() bool { return c.connected.Load() }

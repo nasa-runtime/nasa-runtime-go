@@ -29,12 +29,14 @@ type TLSIdentityRef struct {
 	PrivateKey       string
 }
 
-// TLSHTTPClientConfig 固定参与方身份、可选客户端证书、信任包和调用期限。
+// TLSHTTPClientConfig 固定参与方身份、可选客户端证书、信任包及调用预算。
 type TLSHTTPClientConfig struct {
 	ParticipantID  string
 	Identity       *TLSIdentityRef
 	Trust          string
 	RequestTimeout time.Duration
+	// MaxBodyBytes 同时限定请求和响应正文，零值保留缺省预算。
+	MaxBodyBytes int
 }
 
 // TLSHTTPClientSnapshot 拥有某一代的私有 HTTPS 池和独立的业务调用句柄。
@@ -59,7 +61,7 @@ func DefaultTLSHTTPClientConfig(participantID string) TLSHTTPClientConfig {
 // 参数说明：
 // - ctx：实际材料复制、解析及交付的共同期限。
 // - snapshot：本次使用的确切秘密代次；函数只取得临时材料副本。
-// - config：固定参与方、身份、信任包及有界请求期限。
+// - config：固定参与方、身份、信任包及有界请求期限和正文预算。
 // 返回：独立客户端及明确代次。构造时不拨号，失败不交付部分候选。
 func PrepareTLSHTTPClient(ctx context.Context, snapshot *nasecret.SecretSnapshot, config TLSHTTPClientConfig) (*TLSHTTPClientSnapshot, error) {
 	if ctx == nil || snapshot == nil || !validTLSHTTPConfig(config) {
@@ -90,6 +92,10 @@ func PrepareTLSHTTPClient(ctx context.Context, snapshot *nasecret.SecretSnapshot
 	}
 	options := httpclient.DefaultConfig()
 	options.Timeout = config.RequestTimeout
+	if config.MaxBodyBytes != 0 {
+		options.MaxRequestBytes = config.MaxBodyBytes
+		options.MaxResponseBytes = config.MaxBodyBytes
+	}
 	client, err := httpclient.NewOwnedHTTPSClient(options, httpclient.DefaultTransportConfig(), roots, identity)
 	if err != nil {
 		return nil, ErrTLSHTTPConfig
@@ -114,12 +120,13 @@ func PrepareTLSHTTPClient(ctx context.Context, snapshot *nasecret.SecretSnapshot
 	}, nil
 }
 
-// validTLSHTTPConfig 业务作用：在复制正文前验证材料用途和 HTTP 时间预算。
+// validTLSHTTPConfig 业务作用：在拷贝材料前验证其用途及 HTTP 调用预算。
 // 参数说明：
 // - config：宿主给出的原客户端声明。
-// 返回：参与方及全部引用均为允许的身份，期限落在原 HTTP 客户端的边界内时为真。
+// 返回：参与方及全部引用均为允许的身份，期限和正文容量符合 HTTPS 客户端边界时为真。
 func validTLSHTTPConfig(config TLSHTTPClientConfig) bool {
-	if !validTLSHTTPID(config.ParticipantID) || config.RequestTimeout <= 0 || config.RequestTimeout > httpclient.MaxTimeout {
+	if !validTLSHTTPID(config.ParticipantID) || config.RequestTimeout <= 0 || config.RequestTimeout > httpclient.MaxTimeout ||
+		config.MaxBodyBytes < 0 || config.MaxBodyBytes > httpclient.MaxHTTPSBodyBytes {
 		return false
 	}
 	if config.Identity != nil && (!validTLSHTTPID(config.Identity.CertificateChain) || !validTLSHTTPID(config.Identity.PrivateKey)) {

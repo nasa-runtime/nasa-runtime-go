@@ -46,7 +46,7 @@ func NewObservedClient(config Config, transport http.RoundTripper, source *nadis
 	return newClient(config, transport, nil, &observedSource{
 		connection: source,
 		options:    options,
-	})
+	}, false)
 }
 
 // NewOwnedObservedClient 业务作用：为共享发现的真实候选复验装配独立标准 HTTP 池。
@@ -63,7 +63,7 @@ func NewOwnedObservedClient(config Config, transport TransportConfig, source *na
 	return newOwnedClient(config, transport, nil, &observedSource{
 		connection: source,
 		options:    options,
-	}, nil)
+	}, nil, false)
 }
 
 // resolve 业务作用：在最初业务期限内读取所选来源，保留每个 HTTP 投影对应的原实例身份。

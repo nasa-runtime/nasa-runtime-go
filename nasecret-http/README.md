@@ -19,6 +19,8 @@ response, err := client.Client().Get(ctx, "https://inventory.example.org/items")
 
 证书链与私钥须同时声明，私钥接受未加密 PKCS#8 或 RSA PKCS#1 PEM。配置 `Trust` 时该集合替代系统根，省略时使用系统根。参与方和材料标识为最多 64 字节的平面 ASCII 名称。请求的缺省总期限是 10 秒，范围服从 [HTTP 客户端](../nabase/httpclient/README.md) 的 24 小时上限。
 
+显式设置 `MaxBodyBytes` 可为请求和响应分别设置同一正文上限，最大 64 MiB。使用客户端的 `NewRequest` 按自己的预算冻结请求。省略此项采用 HTTP 客户端的缺省预算，即请求正文 16 MiB、响应正文 2 MiB。
+
 `Generation` 标明当前独立池使用的材料代次。业务通过 `Client()` 获得同一池的调用句柄，可使用类型化辅助方法。该客户端仅发送明确的 HTTPS 请求，由调用方处理重定向状态。关闭由 `TLSHTTPClientSnapshot` 负责，实际请求完成后回收物理连接。材料准备、传输失败和远端响应使用各自的错误语义。
 
 ## 同代轮换

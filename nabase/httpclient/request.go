@@ -76,7 +76,27 @@ type requestState struct {
 // - config：URL或Service+Path二选一；External明确禁止服务发现改写，调用期间不得并发修改Header、Query或Body。
 // 返回：只保存独立数据的请求；非法、冲突或超限输入整体拒绝。未显式提供User-Agent时写入nasa-runtime-go，业务显式值包括空值优先；不发现实例、不创建连接或发送请求。
 func NewRequest(config RequestConfig) (*Request, error) {
-	if len(config.Body) > MaxRequestBodyBytes || len(config.Method) > 32 {
+	return newRequest(config, MaxRequestBodyBytes)
+}
+
+// NewRequest 业务作用：用选定客户端的请求预算冻结业务意图，让专用 HTTPS 调用使用已声明的正文容量。
+// 参数说明：
+// - config：原目标、请求头、参数和正文，冻结期间不得并发修改。
+// 返回：可复用的冻结请求；正文超限或目标不合法时拒绝。发送时仍由实际客户端复验其预算和协议。
+func (c *Client) NewRequest(config RequestConfig) (*Request, error) {
+	if c == nil || c.state == nil {
+		return nil, ErrClient
+	}
+	return newRequest(config, c.state.config.MaxRequestBytes)
+}
+
+// newRequest 业务作用：在复制调用数据前检查来源已经声明的正文预算，并保留统一目标和请求头规则。
+// 参数说明：
+// - config：需冻结的单次业务意图。
+// - bodyLimit：此构造入口允许保留的最大正文。
+// 返回：独立请求，输入不合规时拒绝，未执行网络操作。
+func newRequest(config RequestConfig, bodyLimit int) (*Request, error) {
+	if len(config.Body) > bodyLimit || len(config.Method) > 32 {
 		return nil, ErrRequest
 	}
 	method := config.Method

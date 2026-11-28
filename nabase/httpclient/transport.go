@@ -38,7 +38,7 @@ func DefaultTransportConfig() TransportConfig {
 // - transport：独立连接与空闲预算；TLS使用系统信任，需自定义信任或代理时借用宿主传输。
 // 返回：无网络动作的自有客户端；完整校验失败不发布句柄，关闭只在真实调用排干后清理池连接。
 func NewOwnedClient(config Config, transport TransportConfig) (*Client, error) {
-	return newOwnedClient(config, transport, nil, nil, nil)
+	return newOwnedClient(config, transport, nil, nil, nil, false)
 }
 
 // NewOwnedTLSClient 业务作用：为使用专属 CA 的外部服务建立受同一容量和关闭合同管理的 HTTPS 池。
@@ -56,12 +56,12 @@ func NewOwnedTLSClient(config Config, transport TransportConfig, roots *x509.Cer
 	if err != nil {
 		return nil, err
 	}
-	return newOwnedClient(config, transport, nil, nil, tlsConfig)
+	return newOwnedClient(config, transport, nil, nil, tlsConfig, false)
 }
 
 // NewOwnedHTTPSClient 业务作用：以独立标准池交付只允许 HTTPS 的客户端，固定其信任根和可选身份。
 // 参数说明：
-// - config：原 HTTP 调用预算，目标是明确的 HTTPS URL。
+// - config：目标为明确 HTTPS URL 的调用预算，请求和响应各可明确配置至 64 MiB。
 // - transport：独占池的连接及空闲额度。
 // - roots：显式私有信任集合，nil 使用系统根。
 // - identity：可选的客户端证书链与签名者，底层签名者须保持可用。
@@ -71,12 +71,7 @@ func NewOwnedHTTPSClient(config Config, transport TransportConfig, roots *x509.C
 	if err != nil {
 		return nil, err
 	}
-	client, err := newOwnedClient(config, transport, nil, nil, tlsConfig)
-	if err != nil {
-		return nil, err
-	}
-	client.state.httpsOnly = true
-	return client, nil
+	return newOwnedClient(config, transport, nil, nil, tlsConfig, true)
 }
 
 // clientTLSConfig 业务作用：复制已解析的客户端信任和证书链，防止宿主修改配置后换用其它根或身份。
@@ -118,7 +113,7 @@ func NewOwnedDiscoveryClient(config Config, transport TransportConfig, discovery
 	if nilDependency(discovery) {
 		return nil, ErrConfig
 	}
-	return newOwnedClient(config, transport, discovery, nil, nil)
+	return newOwnedClient(config, transport, discovery, nil, nil, false)
 }
 
 // newOwnedClient 业务作用：先验证池配置再构造私有传输，发布前明确其唯一关闭责任。
@@ -128,8 +123,9 @@ func NewOwnedDiscoveryClient(config Config, transport TransportConfig, discovery
 // - discovery：可选的借用发现来源。
 // - observed：使用共享观察与提交复验时绑定的原来源，与 discovery 互斥。
 // - tlsConfig：本次已冻结的专属 TLS 信任与可选身份，空值使用默认系统信任。
+// - httpsOnly：是否限制传输为 HTTPS 并允许对应的独立正文预算。
 // 返回：独占传输的客户端；任意装配失败关闭尚未使用的池，不泄漏或修改借用资源。
-func newOwnedClient(config Config, options TransportConfig, discovery Discovery, observed *observedSource, tlsConfig *tls.Config) (*Client, error) {
+func newOwnedClient(config Config, options TransportConfig, discovery Discovery, observed *observedSource, tlsConfig *tls.Config, httpsOnly bool) (*Client, error) {
 	if options.ConnectTimeout <= 0 || options.ConnectTimeout > MaxTimeout || options.TLSHandshakeTimeout <= 0 || options.TLSHandshakeTimeout > MaxTimeout || options.IdleTimeout <= 0 || options.IdleTimeout > MaxTimeout || options.MaxIdleConnections <= 0 || options.MaxIdleConnections > MaxInFlight || options.MaxIdlePerHost <= 0 || options.MaxIdlePerHost > options.MaxIdleConnections || options.MaxConnectionsHost <= 0 || options.MaxConnectionsHost > MaxInFlight || options.MaxIdlePerHost > options.MaxConnectionsHost {
 		return nil, ErrConfig
 	}
@@ -149,7 +145,7 @@ func newOwnedClient(config Config, options TransportConfig, discovery Discovery,
 		MaxResponseHeaderBytes: MaxHeaderBytes,
 		DisableCompression:     true,
 	}
-	client, err := newClient(config, transport, discovery, observed)
+	client, err := newClient(config, transport, discovery, observed, httpsOnly)
 	if err != nil {
 		transport.CloseIdleConnections()
 		return nil, err

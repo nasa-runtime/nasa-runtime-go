@@ -213,7 +213,7 @@ func parseSocketClientConfig(value any) (SocketClientSpec, bool, error) {
 		if raw == nil {
 			continue
 		}
-		number, ok := socketConfigUnsigned(raw)
+		number, ok := configUnsigned(raw)
 		if !ok {
 			return SocketClientSpec{}, false, ErrSocketClientPlan
 		}
@@ -236,11 +236,11 @@ func parseSocketClientConfig(value any) (SocketClientSpec, bool, error) {
 	return spec, enabled, nil
 }
 
-// socketConfigUnsigned 业务作用：容量和时钟只接受配置中的非负整数，避免字符串或浮点转换改变原声明。
+// configUnsigned 业务作用：容量和时钟只接受配置中的非负整数，避免字符串或浮点转换改变原声明。
 // 参数说明：
 // - value：原配置节点中的数字值。
 // 返回：可无损表示的原非负整数；其它类型或负数拒绝。
-func socketConfigUnsigned(value any) (uint64, bool) {
+func configUnsigned(value any) (uint64, bool) {
 	switch number := value.(type) {
 	case uint64:
 		return number, true

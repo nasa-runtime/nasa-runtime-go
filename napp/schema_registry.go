@@ -23,8 +23,8 @@ const (
 var ErrSchemaRegistryPlan = errors.New("napp: invalid schema registry plan")
 
 type schemaRegistryDefinition struct {
-	name    string
-	options nafka.ConfluentRegistryOptions
+	name string
+	open func(context.Context) (*nafka.ConfluentSchemaRegistry, error)
 }
 
 type schemaRegistryOwner struct {
@@ -71,10 +71,20 @@ func NewSchemaRegistriesInitializer(registries map[string]nafka.ConfluentRegistr
 			options.UserAgent = &agent
 		}
 		plans = append(plans, schemaRegistryDefinition{
-			name:    name,
-			options: options,
+			name: name,
+			open: func(context.Context) (*nafka.ConfluentSchemaRegistry, error) {
+				return openSchemaRegistry(options)
+			},
 		})
 	}
+	return schemaRegistriesInitializer(plans), nil
+}
+
+// schemaRegistriesInitializer 业务作用：让直接声明和配置声明共用同一组生命周期登记与关闭责任。
+// 参数说明：
+// - plans：按名称排好顺序的固定计划，每一项可为独立应用准备自己的客户端。
+// 返回：可供 Service 或有限 Batch 使用的初始化器。
+func schemaRegistriesInitializer(plans []schemaRegistryDefinition) Initializer {
 	return Initializer{
 		Name: SchemaRegistriesInitializer,
 		Kind: OneShotInitializer,
@@ -85,7 +95,19 @@ func NewSchemaRegistriesInitializer(registries map[string]nafka.ConfluentRegistr
 			}
 			return &InitializerInstance{Initialize: owner.prepare}, nil
 		},
-	}, nil
+	}
+}
+
+// openSchemaRegistry 业务作用：把已固定配置交给 Registry 校验，避免连接诊断展开地址或认证材料。
+// 参数说明：
+// - options：当前名称使用的实际 HTTP 和认证合同。
+// 返回：独立客户端或固定的应用计划错误。
+func openSchemaRegistry(options nafka.ConfluentRegistryOptions) (*nafka.ConfluentSchemaRegistry, error) {
+	client, err := nafka.NewConfluentSchemaRegistry(options)
+	if err != nil {
+		return nil, ErrSchemaRegistryPlan
+	}
+	return client, nil
 }
 
 // prepare 业务作用：在开放应用前创建独立 Registry 并发布精确名称，每个 HTTP 池都有确定的回收责任。
@@ -108,9 +130,9 @@ func (o *schemaRegistryOwner) prepare(ctx context.Context, scope *Scope) error {
 			// 启动资格结束后停止扩展客户端，已取得的池由准备时登记的同一责任回收。
 			return err
 		}
-		client, err := nafka.NewConfluentSchemaRegistry(plan.options)
+		client, err := plan.open(ctx)
 		if err != nil {
-			return ErrSchemaRegistryPlan
+			return err
 		}
 		o.clients = append(o.clients, client)
 		if err := RegisterInitializerResource[nafka.SchemaRegistryClient](scope, plan.name, &managedSchemaRegistry{

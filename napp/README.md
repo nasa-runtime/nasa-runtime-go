@@ -66,6 +66,23 @@ ws_clients:
 
 Service 通过 `Application.SchemaRegistry(name)` 按确切名称取得查询与控制接口。依赖初始化器可声明 `SchemaRegistriesInitializer` 并通过 `LookupInitializerResource[nafka.SchemaRegistryClient]` 取得同代句柄，由运行期在业务准入开放后使用。停机时所有名称停止接单，应用继续等待已接受的 HTTP 请求和方法退出，包括调用人已取消等待的请求。注册未得到远端确认时，结果可能未知。[Schema Registry 客户端](../nafka/README.md)
 
+`ConfigSnapshot.SchemaRegistriesPlan(ctx)` 从 `schema_registries` 读取同代声明。缺少 `enabled` 时保持禁用。启用项通过 `bearer` 或 `username` 加 `password` 选择认证，两个方案互斥，凭据使用 `secret://ID`。HTTPS 可通过 `tls.ca` 和 `tls.identity` 分别引用私有根证书以及 PEM 客户端证书链与 PKCS#8 私钥。
+
+```yaml
+schema_registries:
+  events:
+    enabled: true
+    endpoint: https://registry.example.org/api
+    bearer: secret://events/registry_token
+    request_timeout_ms: 3000
+    max_response_bytes: 1048576
+    cache_capacity: 256
+    max_pending_lookups: 4096
+    auto_register: false
+```
+
+先根据计划的 `SecretIDs` 为启用项授权并绑定同代材料，再从绑定后的配置取得计划，以计划的 `Initializer` 接入应用。实际准备使用原代次凭据创建连接池。禁用项不读取材料。缓存容量可设置到 65536，实际 HTTP 并发同时受缓存容量和 Go HTTP 客户端的 4096 上限约束。
+
 ## 应用资源与业务准入
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

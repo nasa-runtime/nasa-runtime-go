@@ -29,15 +29,32 @@ func (r *FileConfigRequestReloader) prepareFileRequests(ctx context.Context, can
 	if err := r.source.Revalidate(ctx, candidate); err != nil {
 		return nil, nil, identity, err
 	}
-	declarations, err := ParseSecretDeclarations(ctx, candidate.config.Resolution())
+	resolution := candidate.config.Resolution()
+	if r.socketClients != nil {
+		if err := r.socketClients.checkDeclaration(ctx, resolution); err != nil {
+			return nil, nil, identity, err
+		}
+	}
+	declarations, err := ParseSecretDeclarations(ctx, resolution)
 	if err != nil {
 		return nil, nil, identity, err
+	}
+	if r.socketClients != nil {
+		if err := r.socketClients.checkSecretDeclarations(ctx, declarations); err != nil {
+			return nil, nil, identity, err
+		}
 	}
 	snapshot, owned, err := r.resolver.Resolve(ctx, version, declarations)
 	if err != nil {
 		return nil, nil, identity, err
 	}
 	material = owned
+	if r.socketClients != nil {
+		// 配置字段不变也可能解析到不同的真实材料，两份证据都通过才可交付请求视图。
+		if err := r.socketClients.checkMaterials(ctx, snapshot); err != nil {
+			return nil, material, identity, err
+		}
+	}
 	if r.options.Validate != nil {
 		// 传入独立句柄变量，校验器替换其参数不能改写随后发布的不可变配置。
 		projection := *snapshot.resolution

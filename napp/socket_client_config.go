@@ -2,6 +2,8 @@ package napp
 
 import (
 	"context"
+	"log/slog"
+	"slices"
 	"time"
 
 	"nasa/naws"
@@ -67,6 +69,44 @@ func (p *SocketClientsPlan) Names() []string {
 		names[i] = plan.name
 	}
 	return names
+}
+
+// SecretIDs 业务作用：为启动材料授权提供启用出站连接实际引用的身份集合。
+// 参数说明: 无。
+// 返回：去重且排序的独立身份副本，不包含禁用计划的引用或材料正文。
+func (p *SocketClientsPlan) SecretIDs() []string {
+	if p == nil {
+		return nil
+	}
+	ids := make([]string, 0, len(p.clients))
+	for _, client := range p.clients {
+		if client.secretID != "" {
+			ids = append(ids, client.secretID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+// String 业务作用：避免普通格式化展开出站配置或材料身份。
+// 参数说明: 无。
+// 返回：固定安全摘要。
+func (p SocketClientsPlan) String() string {
+	return "napp.SocketClientsPlan"
+}
+
+// GoString 业务作用：避免详细格式化递归展开私有计划。
+// 参数说明: 无。
+// 返回：固定安全摘要。
+func (p SocketClientsPlan) GoString() string {
+	return p.String()
+}
+
+// LogValue 业务作用：使结构化日志保留计划类型而不读取原对端配置或材料。
+// 参数说明: 无。
+// 返回：固定安全字符串。
+func (p SocketClientsPlan) LogValue() slog.Value {
+	return slog.StringValue(p.String())
 }
 
 // Initializer 业务作用：让 Service 确切使用原配置计划与同代材料，并为该应用冻结事件处理器。

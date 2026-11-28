@@ -35,7 +35,7 @@ func observeFileRequests(phase int, report FileConfigRequestReport, normal bool,
 				index, reason, level = 2, "unavailable", slog.LevelWarn
 			case errors.Is(err, ErrConfigReloadCapacity), errors.Is(err, ErrConfigSecretCapacity), errors.Is(err, nasecret.ErrSnapshotOwnerCapacity):
 				index, reason, level = 3, "capacity", slog.LevelWarn
-			case errors.Is(err, ErrConfigSourceRestartRequired), errors.Is(err, ErrConfigObservationStale), errors.Is(err, ErrConfigVersionExhausted):
+			case errors.Is(err, ErrConfigReloadRestartRequired), errors.Is(err, ErrConfigSourceRestartRequired), errors.Is(err, ErrConfigObservationStale), errors.Is(err, ErrConfigVersionExhausted):
 				index, reason, level = 4, "source_or_generation", slog.LevelWarn
 			default:
 				index, reason = 5, "invalid_or_failed"

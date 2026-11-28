@@ -38,6 +38,8 @@ ws_clients:
 
 `enabled`、`auto_reconnect` 和 `critical` 缺省均为 `false`。禁用连接不会拨号或读取凭据。计划最多 64 项，发送队列最多 4096 条，单帧最多 16 MiB，启用连接的队列条数乘以最大帧字节之和不超过 256 MiB。连接在重连时继续使用启动快照材料。使用通用文件热加载时，可在 `ConfigReloadOptions.Frozen` 以 `ConfigFreezeValue` 冻结 `ws_clients`。
 
+`SocketClientsPlan.SecretIDs` 给出启用连接引用的凭据身份，宿主仍须在 `ConfigSecretOptions` 中显式授予身份和读取来源。用 `NewFileConfigRequestReloaderWithSocketClients` 将启动计划交给受管文件请求时，候选修改整个 `ws_clients` 段、移除活动出站凭据或改变实际凭据内容均返回 `ErrConfigReloadRestartRequired`。拒绝发生在接受来源观察和发布新请求之前。其他配置和材料仍可在原有权限内换代。
+
 有限 Batch 可将同一个配置计划通过 `BatchResource` 装入 `NewBatch`，也可用 `NewSocketClientsBatchResource` 直接声明。业务正文用 `Lookup[ManagedSocketClient]` 按资源 owner 和客户端名称取得发送与观察能力。所有启用连接在正文前完成认证，Batch 不登记常驻事件回调或 Service 就绪项。关闭时先中断物理连接和重连，再确认原任务及已经受理的发送完成。
 
 `ConfigSnapshot.KafkaSourcePlan` 从同一份配置读取单来源 `kafka` 或命名来源表 `kafkas`。每个来源声明 `bootstrap_servers`、允许的 `topics` 和可选 `producer`，可通过 `producer.lanes` 覆盖独立通道的容量、超时或压缩。`kafka.enabled: false` 可单独关闭；多来源以映射键作为权威名称。计划在装配前核对全部声明，`Open(ctx)` 创建可统一关闭的 Kafka 来源目录。

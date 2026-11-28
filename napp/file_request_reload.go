@@ -25,6 +25,7 @@ type FileConfigRequestStartupResources struct {
 	AuditSinks        *AuditSinksPlan
 	IdempotencyStores *IdempotencyStoresPlan
 	ObjectStores      *ObjectStoresPlan
+	GroupedCaches     *GroupedCachesPlan
 }
 
 // FileConfigRequestReloader 将固定文件来源和材料解析连接到唯一受管请求发布槽。

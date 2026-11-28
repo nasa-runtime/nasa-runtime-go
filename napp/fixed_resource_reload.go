@@ -88,6 +88,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 		}
 		guards = append(guards, guard)
 	}
+	if plan := resources.GroupedCaches; plan != nil {
+		if plan.specs == nil {
+			return nil, ErrGroupedCachePlan
+		}
+		// 原缓存及其借用来源在启动时已固定，候选不能把既有名称换成另一 Redis 域或失效集。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        groupedCachesConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

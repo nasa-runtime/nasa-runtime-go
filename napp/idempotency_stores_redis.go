@@ -36,12 +36,7 @@ func (p idempotencyStoreSpec) prepareRedis(ctx context.Context, scope *Scope, ow
 			// 只有实际由该应用管理的原客户端，才同时具备物理来源和停机排干证据。
 			return ErrIdempotencyStorePlan
 		}
-		name := p.source
-		binding, found := owner.options.Sources[name]
-		if !found && name == "default" {
-			name = "primary"
-			binding, found = owner.options.Sources[name]
-		}
+		name, binding, found := owner.resolveSource(p.source)
 		if !found {
 			return ErrRedisSource
 		}

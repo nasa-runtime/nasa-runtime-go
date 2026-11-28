@@ -65,6 +65,19 @@ type redisSourcesOwner struct {
 	closed       map[string]bool
 }
 
+// resolveSource 业务作用：从启动冻结的物理来源中解析确切来源和兼容的默认别名。
+// 参数说明：
+// - name：业务声明的 Redis 来源，default 只在没有显式同名来源时才尝试 primary。
+// 返回：实际来源名、原客户端的固定绑定和是否存在。缺名时不改变已登记内容。
+func (o *redisSourcesOwner) resolveSource(name string) (string, RedisSourceBinding, bool) {
+	binding, found := o.options.Sources[name]
+	if !found && name == "default" {
+		name = "primary"
+		binding, found = o.options.Sources[name]
+	}
+	return name, binding, found
+}
+
 // NewRedisSourcesComponent 业务作用：在同一应用组件中拥有命名 Redis 来源的初始探测、业务准入和实际退出。
 // 参数说明：
 // - options：冻结来源表、实际客户端及明确移交的物理关闭权。

@@ -164,6 +164,22 @@ object_stores:
 
 `Application.ObjectStoreMetrics()` 返回当前应用全部启用对象池的一个指标源，可显式连接 [指标 HTTP 入口](../nametrics-http/README.md)。指标标签使用对象动作、固定结局和传输方向。采集不发送存储请求，应用停止后旧读者会拒绝新抓取。
 
+## 命名 Redis 分组缓存
+
+```yaml
+grouped_caches:
+  reports:
+    enabled: true
+    redis_ref: reporting
+    backstop_ttl_secs: 86400
+    clear_refs:
+      "{reports}:summary": ["{reports}:details"]
+```
+
+`ConfigSnapshot.GroupedCachesPlan(ctx)` 解析启动配置，再将 `Initializer()` 交给 Service 或 Batch。默认借用 `redis` 组件的 `default` 来源。可用 `InitializerWithRedisSource` 选择其它 Redis 来源组件。正 TTL 在发布缓存前通过原 Redis 执行实际字段过期探测，零 TTL 不执行此探测。每组及字段的业务编码由调用者约定。
+
+`Application.GroupedCache(name)` 和 `LookupGroupedCache(scope, name)` 返回绑定原应用的缓存句柄。`GetOrLoad` 优先查 Redis Hash，未命中时执行同步回源。字段失效仅删除单个字段，组失效同时删除当前组与直接关联组。Cluster 配置的同次失效目标必须位于同一 hash slot。应用停止后拒绝新缓存请求，已接纳的加载和 Redis 命令实际完成后才释放原来源。原配置段可用 `FileConfigRequestStartupResources.GroupedCaches` 固定，变更需要重启。[字段期限与并发语义](../cacheable/GROUPED_CACHE.md)
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

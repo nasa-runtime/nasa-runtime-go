@@ -45,22 +45,26 @@ func (p idempotencyStoreSpec) prepareRedis(ctx context.Context, scope *Scope, ow
 		if !found {
 			return ErrRedisSource
 		}
-		client, ok := binding.Client.(*redis.Client)
-		if !ok {
-			return ErrIdempotencyStorePlan
-		}
-		store, err := idempotency.NewRedisIdempotencyStore(idempotency.RedisConfig{
-			Client:           client,
+		config := idempotency.RedisConfig{
 			InFlightTTL:      managedIdempotencyInFlightTTL,
 			CompletedTTL:     managedIdempotencyCompletedTTL,
 			MaxOperations:    defaultIdempotencyOperations,
 			MaxResponseBytes: idempotency.MaxBodyBytes,
 			AllowedHeaders:   managedIdempotencyHeaders[:],
-		})
+		}
+		switch client := binding.Client.(type) {
+		case *redis.Client:
+			config.Client = client
+		case *redis.ClusterClient:
+			config.ClusterClient = client
+		default:
+			return ErrIdempotencyStorePlan
+		}
+		store, err := idempotency.NewRedisIdempotencyStore(config)
 		if err != nil {
 			return err
 		}
-		if err := owner.probe(ctx, client); err != nil {
+		if err := owner.probe(ctx, binding.Client); err != nil {
 			return ErrRedisSourceReadiness
 		}
 		result = idempotencyStoreBinding{

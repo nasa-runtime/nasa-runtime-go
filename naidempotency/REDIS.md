@@ -28,7 +28,9 @@ if err != nil {
 
 宿主配置地址、认证、TLS及连接池，并保持客户端存活；store不接管Close、不启动后台任务、不安装全局实例。构造只校验及冻结策略，不PING、不探测ACL或写入记录。凭据和日志manager由宿主管理。
 
-入口面向单节点`*redis.Client`，不声明Cluster、Ring或Sentinel切换期间的额外保证。客户端构造时必须设置MaxRetries=-1；go-redis会把它规范化为Options中的0，默认重试配置会被拒绝。ContextTimeoutEnabled必须为true，拨号、读、写期限均为正，操作也须传递原总context。不得在构造后修改客户端Options或安装隐藏命令重放的hook；每次操作仍复验上述关键选项。
+使用 `Client` 借用单节点 `*redis.Client`，或使用 `ClusterClient` 借用原 `*redis.ClusterClient`，两者选一。实际节点须关闭命令重试并启用 `ContextTimeoutEnabled`，拨号及读写期限为正。单节点构造时设置 `MaxRetries: -1`，go-redis 将其规范化为 0。操作使用原上下文和期限，宿主保持客户端选项不变。
+
+Cluster 从原拓扑按完整键选择当前主节点，然后直接在该连接池发送单键命令。每次选址复验实际节点的传输选项。遇到 `MOVED`、`ASK` 或 `READONLY` 时，原 Cluster 刷新后续拓扑，当前命令按原错误结束。迁移及故障转移期间，调用端仍需按未确认结果处理，原命令没有跨节点自动重发。
 
 两档TTL必须至少1ms，按毫秒向下取整，最大受Go time.Duration正值范围约束。没有隐式默认TTL。MaxOperations为1至1024，覆盖已受理的真实命令、解析和最终日志；满时立即ErrCapacity。MaxResponseBytes为0至1MiB，0只允许空正文，header沿[核心策略](README.md)。这些是本store的预算，不限制客户端其它使用者、Redis服务器内存、磁盘或调用者已经保留的输入/响应副本。
 
@@ -68,4 +70,4 @@ InFlightTTL必须覆盖最长实际处理时间。到期删除只是允许新请
 
 context在发送前已经结束时不发命令。已经确认的状态不会因后续取消或日志异常撤销；日志尚未退出时仍占用操作名额。panic或Goexit可能让调用者拿不到已经确认的结果，宿主按未确认结果处理，不能直接重复业务。诊断仅使用固定有界分类，不记录键、租约、正文、连接材料或任意错误原文。
 
-ACL须允许原始SET、EVAL以及脚本内GET、STRLEN、SET和DEL，并匹配完整键空间。构造成功不证明ACL齐全，权限或拓扑变化在实际操作中失败关闭。没有YAML自动装配、Redis持久记录配额、后台清理或连接池热替换。
+ACL 须允许原始 SET、EVAL 以及脚本内 GET、STRLEN、SET 和 DEL，并匹配完整键空间。Cluster 还需要原拓扑来源所用的查询权限。权限或拓扑变化会在实际操作中失败关闭。应用级命名配置见 [应用生命周期](../napp/README.md)。

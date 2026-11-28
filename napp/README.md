@@ -152,7 +152,7 @@ idempotency_stores:
 
 使用 `ConfigSnapshot.IdempotencyStoresPlan(ctx)` 验证整组声明，再把计划的 `Initializer()` 交给应用。最多 64 个名称，省略 `enabled` 时禁用。SQL 配置省略 `source` 时使用名为 `default` 的原组件。应用通过 `Application.IdempotencyStore(name)` 取得同一资源，也可在显式声明依赖的初始化器中调用 `LookupIdempotencyStore(scope, name)`。
 
-使用 `driver: redis` 时，`source` 从原 Redis 来源组件选择确切名称。默认组件名为 `redis`，也可通过 `InitializerWithRedisSource` 选择宿主登记的组件。无显式来源时优先查 `default`，该名称缺失时查 `primary`。原客户端使用单节点连接，必须关闭命令自动重试并启用有限的上下文 I/O 期限。在途记录保留 5 分钟，完成记录保留 24 小时。
+使用 `driver: redis` 时，`source` 从原 Redis 来源组件选择确切名称。默认组件名为 `redis`，也可通过 `InitializerWithRedisSource` 选择宿主登记的组件。无显式来源时优先查 `default`，该名称缺失时查 `primary`。支持单节点和 Cluster，实际节点必须关闭命令自动重试并启用有限的上下文 I/O 期限。在途记录保留 5 分钟，完成记录保留 24 小时。
 
 `Begin` 只有返回首次执行时才授权业务写。只有匹配原指纹及执行令牌的请求能调用 `Complete` 保存重放响应，或者通过 `Abort` 放弃确认不会再执行的占位。重放正文最多 1 MiB，接受 Content-Type、Location、ETag、Retry-After、Cache-Control 和 Vary。停机后拒绝新操作并等待已经接纳的存储责任。把实际计划传入 `FileConfigRequestStartupResources.IdempotencyStores`，受管文件换代将保留整段连接身份。[幂等裁决](../naidempotency/README.md)
 

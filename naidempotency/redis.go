@@ -17,6 +17,7 @@ var (
 
 type RedisConfig struct {
 	Client           *redis.Client
+	ClusterClient    *redis.ClusterClient
 	InFlightTTL      time.Duration
 	CompletedTTL     time.Duration
 	MaxOperations    int
@@ -24,13 +25,14 @@ type RedisConfig struct {
 	AllowedHeaders   []string
 }
 
-// RedisIdempotencyStore借用禁止命令重试的单节点客户端，仅提供有TTL的跨副本响应重放。
+// RedisIdempotencyStore 借用原 Redis 客户端。单节点及 Cluster 都在明确的物理主节点执行有 TTL 的占位与重放。
 type RedisIdempotencyStore struct {
 	state *redisState
 }
 
 type redisState struct {
 	client      *redis.Client
+	cluster     *redis.ClusterClient
 	inflightMS  int64
 	completedMS int64
 	limit       int
@@ -42,10 +44,10 @@ type redisState struct {
 
 // NewRedisIdempotencyStore 业务作用：冻结重放策略、正TTL和实际操作容量，不探测连接或接管宿主客户端。
 // 参数说明：
-// - config：单节点客户端、至少1ms的两档TTL、并行1至1024、正文0至1MiB及header白名单；客户端构造时须MaxRetries=-1并启用context I/O期限。
+// - config：单节点或 Cluster 客户端二选一，至少 1ms 的两档 TTL、并行 1 至 1024、正文 0 至 1MiB 及 header 白名单，实际节点关闭命令重试并启用上下文 I/O 期限。
 // 返回：共享有界状态的轻量store；无效输入拒绝，不安装全局实例或启动后台任务，不与SQL原子提交。
 func NewRedisIdempotencyStore(config RedisConfig) (*RedisIdempotencyStore, error) {
-	if !validRedisClient(config.Client) || config.InFlightTTL < time.Millisecond || config.CompletedTTL < time.Millisecond || config.MaxOperations < 1 || config.MaxOperations > 1024 || config.MaxResponseBytes < 0 || config.MaxResponseBytes > MaxBodyBytes {
+	if !validRedisTransport(config.Client, config.ClusterClient) || config.InFlightTTL < time.Millisecond || config.CompletedTTL < time.Millisecond || config.MaxOperations < 1 || config.MaxOperations > 1024 || config.MaxResponseBytes < 0 || config.MaxResponseBytes > MaxBodyBytes {
 		observeInvalidConfiguration()
 		return nil, ErrInvalid
 	}
@@ -56,6 +58,7 @@ func NewRedisIdempotencyStore(config RedisConfig) (*RedisIdempotencyStore, error
 	}
 	store := &RedisIdempotencyStore{state: &redisState{
 		client:      config.Client,
+		cluster:     config.ClusterClient,
 		inflightMS:  config.InFlightTTL.Milliseconds(),
 		completedMS: config.CompletedTTL.Milliseconds(),
 		limit:       config.MaxOperations,
@@ -103,7 +106,7 @@ func (s *redisState) run(ctx context.Context, action func() error, completed fun
 			completed()
 		}
 	}()
-	if ctx == nil || !validRedisClient(s.client) {
+	if ctx == nil || !validRedisTransport(s.client, s.cluster) {
 		return ErrInvalid
 	}
 	if err := ctx.Err(); err != nil {
@@ -145,7 +148,7 @@ func (s *RedisIdempotencyStore) Begin(ctx context.Context, key IdempotencyKey, f
 		if err != nil {
 			return err
 		}
-		claimed, err := s.state.client.Do(ctx, "SET", name, encodeRedisInFlight(fingerprint, lease), "NX", "PX", s.state.inflightMS).Result()
+		claimed, err := s.state.command(ctx, name, "SET", name, encodeRedisInFlight(fingerprint, lease), "NX", "PX", s.state.inflightMS)
 		if err != nil && err != redis.Nil {
 			return err
 		}
@@ -158,7 +161,7 @@ func (s *RedisIdempotencyStore) Begin(ctx context.Context, key IdempotencyKey, f
 		}
 		// STRLEN与GET在同一脚本内裁决，不能让两个命令之间的换值绕过读取字节上限。
 		limit := 39 + maxStoredHeadersJSON + s.state.bodyLimit
-		reply, err := s.state.client.Do(ctx, "EVAL", redisRead, 1, name, limit).Result()
+		reply, err := s.state.command(ctx, name, "EVAL", redisRead, 1, name, limit)
 		if err != nil {
 			return err
 		}
@@ -265,7 +268,7 @@ func (s *redisState) ownership(ctx context.Context, script string, name string, 
 		name,
 	}
 	command = append(command, args...)
-	reply, err := s.client.Do(ctx, command...).Result()
+	reply, err := s.command(ctx, name, command...)
 	if err != nil {
 		return false, err
 	}

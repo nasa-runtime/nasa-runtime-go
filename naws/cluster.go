@@ -144,8 +144,9 @@ type Cluster struct {
 	cancel   context.CancelFunc
 	ctx      context.Context
 
-	// wg 集群自有后台任务(presence)的 WaitGroup;graceful 时 Wait 真正 join。
-	wg sync.WaitGroup
+	// 任务登记与关停共用同一门禁，外部回调和周期任务真实退出后才确认排干。
+	lifecycleMu sync.Mutex
+	wg          sync.WaitGroup
 
 	publishDropped  atomic.Uint64
 	presenceDropped atomic.Uint64
@@ -222,18 +223,23 @@ func (c *Cluster) start(ctx context.Context, timeout time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.ctx.Err() != nil {
+	startCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	done := make(chan error, 1)
+	c.lifecycleMu.Lock()
+	if c.shutdown.Load() {
+		// 停机已封闭任务登记，不能让迟到的启动回调跨过排干边界。
+		c.lifecycleMu.Unlock()
 		return &StartError{
 			Kind: StartNotReady,
 			Msg:  "notifier is stopped",
 		}
 	}
-	startCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
+	// 观察超时只撤销本轮启动资格，通知器的启动正文退出前仍占用原集群责任。
+	c.wg.Go(func() {
 		done <- c.notifier.Start(c.ctx, c.onReceived)
-	}()
+	})
+	c.lifecycleMu.Unlock()
 	select {
 	case err := <-done:
 		return err
@@ -253,40 +259,44 @@ func (c *Cluster) start(ctx context.Context, timeout time.Duration) error {
 	}
 }
 
-// Shutdown 停周期 presence + 转发给 notifier 停其收发。对照 Rust shutdown。
+// Shutdown 业务作用：撤销新任务登记，通知控制收发和周期对账退出。
+// 参数说明: 无。
+// 返回：无返回值；实际退出由排干入口确认。
 func (c *Cluster) Shutdown() {
-	c.shutdown.Store(true) // 停周期 presence(标志兜底)
-	c.cancel()             // presence 任务立即退出(不必等满一个 tick)
-	c.notifier.Shutdown()  // 停 notifier 收发(RedisNotifier 等)
+	c.lifecycleMu.Lock()
+	// 先封锁登记再取消内部上下文，避免关停等待后仍有新任务取得集群责任。
+	c.shutdown.Store(true)
+	c.cancel()
+	c.lifecycleMu.Unlock()
+	c.notifier.Shutdown()
 }
 
-// ShutdownJoin graceful:cancel 后在**绝对截止点 deadline** 前 join 集群自有任务(presence)
-// + notifier 后台任务。共用同一截止点(不各给一份完整 deadline)。返回是否全部退出。
-// 对照 Rust shutdown_join。
+// ShutdownJoin 业务作用：在同一截止点内确认集群及通知器的真实退出。
+// 参数说明：
+// - deadline：整个集群排干共用的绝对截止时间。
+// 返回：全部实际任务已退出时为 true，超时后原集群仍承担收尾。
 func (c *Cluster) ShutdownJoin(deadline time.Time) bool {
 	c.Shutdown()
-	ok := waitGroupDeadline(&c.wg, deadline)
-	// notifier 后台任务(Redis reader/publisher)共用同一截止点 join。
-	notifierDone := make(chan struct{})
-	go func() { c.notifier.Wait(); close(notifierDone) }()
-	select {
-	case <-notifierDone:
-	case <-time.After(time.Until(deadline)):
-		ok = false
-	}
-	return ok
-}
-
-// waitGroupDeadline 等 wg 在 deadline 前归零;到点未归零返回 false。
-func waitGroupDeadline(wg *sync.WaitGroup, deadline time.Time) bool {
 	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
+	go func() {
+		c.wait()
+		close(done)
+	}()
 	select {
 	case <-done:
 		return true
 	case <-time.After(time.Until(deadline)):
 		return false
 	}
+}
+
+// wait 业务作用：关停已封闭登记后，验证启动、对账及通知器任务已经结束。
+// 参数说明: 无。
+// 返回：通知器启动回调归还控制权且全部后台任务退出后返回。
+func (c *Cluster) wait() {
+	// 通知器启动仍可能登记内部任务，先等待其回调退出，再观察通知器内部排干。
+	c.wg.Wait()
+	c.notifier.Wait()
 }
 
 // Publish 本地 Sender.Send/Relay 调:把一条 Message 跨节点投递——**一律广播**,由接收端按
@@ -416,22 +426,27 @@ func (c *Cluster) publishPresenceEvent(kind int8, groups []string, version int64
 	}
 }
 
-// StartPresence 启动周期全量 presence 对账 + 过期节点清理(用 goroutine + Ticker + ctx)。
-// 对照 Rust start_presence。
+// StartPresence 业务作用：保持本节点群目录对账，并定期移除已失去存活证据的对端。
+// 参数说明：
+// - interval：全量对账周期，非正值使用默认节点存活期限的三分之一。
+// 返回：无返回值；集群停止后不再登记周期任务。
 func (c *Cluster) StartPresence(interval time.Duration) {
 	if interval <= 0 {
 		interval = DefaultNodeTTL / 3
 	}
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.shutdown.Load() {
+		// 停机后的调度登记会使原排干结果失效，因此直接拒绝新周期任务。
+		return
+	}
+	c.wg.Go(func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			if c.shutdown.Load() {
 				return
 			}
-			// graceful:cancel 优先,立即退出不等满一拍(对齐 Rust biased select)。
 			select {
 			case <-c.ctx.Done():
 				return
@@ -440,7 +455,7 @@ func (c *Cluster) StartPresence(interval time.Duration) {
 				c.nodes.prune(nowMillis())
 			}
 		}
-	}()
+	})
 }
 
 // onReceived 业务作用：在解码集群控制或数据记录后核对来源代际并限制本地影响范围。

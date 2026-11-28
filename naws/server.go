@@ -384,6 +384,9 @@ type RunningServer struct {
 	shared      *shared
 	admission   chan struct{}
 	activate    sync.Once
+	stop        sync.Once
+	join        sync.Once
+	drained     chan struct{}
 }
 
 // Bind 业务作用：准备服务及集群并立即开放 TCP 和 WebSocket 业务接入。
@@ -428,11 +431,13 @@ func (rs *RunningServer) ClusterStats() (ClusterStats, bool) {
 // 参数说明: 无。
 // 返回：无返回值。Graceful 关闭可等待实际退出，关停后 Activate 不会恢复业务。
 func (rs *RunningServer) Shutdown() {
-	// 先关闭集群业务入口，避免本地连接收尾期间继续从对端注入新消息。
-	if rs.shared.cluster != nil {
-		rs.shared.cluster.Shutdown()
-	}
-	rs.shared.cancel()
+	rs.stop.Do(func() {
+		// 先关闭集群业务入口，避免本地连接收尾期间继续从对端注入新消息。
+		if rs.shared.cluster != nil {
+			rs.shared.cluster.Shutdown()
+		}
+		rs.shared.cancel()
+	})
 }
 
 // ShutdownGraceful 业务作用：撤销接入，并用一次时间预算等待网络和集群退出。
@@ -440,13 +445,9 @@ func (rs *RunningServer) Shutdown() {
 // - deadline：从调用开始计算的总关闭时间。
 // 返回：全部任务实际退出时返回 true，超时返回 false 并保留已发出的关闭信号。
 func (rs *RunningServer) ShutdownGraceful(deadline time.Duration) bool {
-	end := time.Now().Add(deadline)
-	rs.Shutdown()
-	ok := waitGroupDeadline(&rs.shared.tasks, end)
-	if rs.shared.cluster != nil {
-		ok = rs.shared.cluster.ShutdownJoin(end) && ok
-	}
-	return ok
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+	return rs.ShutdownContext(ctx) == nil
 }
 
 // ── accept ──────────────────────────────────────────────────────────────────

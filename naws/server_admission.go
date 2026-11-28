@@ -18,8 +18,23 @@ var errBindContext = errors.New("socket bind context is required")
 // - ctx：本次地址绑定及集群准备的取消范围。成功后由运行句柄控制关闭。
 // 返回：准备完成后交付尚未接流的运行句柄。准备失败时释放本次端口和已启动的集群设施。
 func (s *Server) BindSuspended(ctx context.Context) (*RunningServer, error) {
+	running, err := s.PrepareSuspended(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return running, nil
+}
+
+// PrepareSuspended 业务作用：为拥有完整生命周期的宿主准备监听和集群，并交付已取得的排干责任。
+// 参数说明：
+// - ctx：地址绑定及集群准备的取消范围。成功后由运行句柄控制关闭。
+// 返回：成功时交付尚未接流的服务。启动失败后若已经启动内部任务，同时返回已停止准入且必须排干的句柄。
+func (s *Server) PrepareSuspended(ctx context.Context) (*RunningServer, error) {
 	if ctx == nil {
 		return nil, errBindContext
+	}
+	if s == nil || s.shared == nil {
+		return nil, errors.New("socket server must be built before binding")
 	}
 	if s.shared.bound.Load() {
 		return nil, ErrServerBound
@@ -64,7 +79,11 @@ func (s *Server) BindSuspendedOn(ctx context.Context, listener *net.TCPListener)
 		_ = listener.Close()
 		return nil, err
 	}
-	return s.bindListeners(ctx, listener, nil)
+	running, err := s.bindListeners(ctx, listener, nil)
+	if err != nil {
+		return nil, err
+	}
+	return running, nil
 }
 
 // bindListeners 业务作用：在完整拥有监听端口后取得唯一运行责任并准备集群接入。
@@ -72,7 +91,7 @@ func (s *Server) BindSuspendedOn(ctx context.Context, listener *net.TCPListener)
 // - ctx：集群准备及资源交付的取消范围。
 // - tcpLn：已经移交的主监听器。
 // - wsLn：可选的独立 WebSocket 监听器。
-// 返回：成功时运行句柄管理两个监听任务；未交付时关闭本次端口，并回滚本次启动的集群。
+// 返回：成功时运行句柄管理监听任务；失败时释放端口，已取得运行权的句柄保留本次集群排干责任。
 func (s *Server) bindListeners(ctx context.Context, tcpLn, wsLn net.Listener) (*RunningServer, error) {
 	prepared := false
 	defer func() {
@@ -94,6 +113,7 @@ func (s *Server) bindListeners(ctx context.Context, tcpLn, wsLn net.Listener) (*
 		LocalAddr: tcpLn.Addr(),
 		shared:    s.shared,
 		admission: make(chan struct{}),
+		drained:   make(chan struct{}),
 	}
 	if wsLn != nil {
 		running.WSLocalAddr = wsLn.Addr()
@@ -104,13 +124,13 @@ func (s *Server) bindListeners(ctx context.Context, tcpLn, wsLn net.Listener) (*
 		if err != nil && (!s.shared.config.ClusterDegraded || ctx.Err() != nil) {
 			// 持有者没有就绪或准备已被撤销，先关闭本次集群的收发权再返回失败。
 			running.Shutdown()
-			return nil, fmt.Errorf("ws: cluster start failed: %w", err)
+			return running, fmt.Errorf("ws: cluster start failed: %w", err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		// 即使就绪和取消同时到达，也不能把已取消的端口交给业务激活。
 		running.Shutdown()
-		return nil, err
+		return running, err
 	}
 	if cluster != nil {
 		cluster.StartPresence(DefaultNodeTTL / 3)

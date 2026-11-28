@@ -75,7 +75,7 @@ func (a *KafkaAdmin) CreateTopicIfAbsent(ctx context.Context, spec TopicSpec) (T
 	if err := a.ensureAdminWrite(); err != nil {
 		return 0, err
 	}
-	if err := validateTopicSpec(spec); err != nil {
+	if err := spec.Validate(); err != nil {
 		return 0, err
 	}
 	target := kmsg.CreateTopicsRequestTopic{

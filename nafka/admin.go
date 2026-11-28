@@ -174,7 +174,7 @@ func (a *KafkaAdmin) DescribeTopic(ctx context.Context, topic string, includeCon
 // - spec：期望的主题规格及配置子集。
 // 返回：确定匹配时交付实际描述，明确漂移返回 ErrTopicContract，观测失败或缺少权限保留实际分类。
 func (a *KafkaAdmin) VerifyTopic(ctx context.Context, spec TopicSpec) (TopicDescription, error) {
-	if err := validateTopicSpec(spec); err != nil {
+	if err := spec.Validate(); err != nil {
 		return TopicDescription{}, err
 	}
 	expected := maps.Clone(spec.Configs)
@@ -201,11 +201,10 @@ func (a *KafkaAdmin) VerifyTopic(ctx context.Context, spec TopicSpec) (TopicDesc
 	})
 }
 
-// validateTopicSpec 业务作用：在取得管理连接前核对业务主题的结构及原生配置文本。
-// 参数说明：
-// - spec：候选主题合同。
+// Validate 业务作用：在取得管理连接前核对业务主题的结构及原生配置文本。
+// 参数说明: 无。
 // 返回：名称、正分区及副本数均有效且配置文本可以交付时成功。
-func validateTopicSpec(spec TopicSpec) error {
+func (spec TopicSpec) Validate() error {
 	if !kafkaIdentity(spec.Name, 249) || spec.Partitions <= 0 || spec.ReplicationFactor <= 0 || spec.ReplicationFactor > math.MaxInt16 {
 		return ErrConfig
 	}

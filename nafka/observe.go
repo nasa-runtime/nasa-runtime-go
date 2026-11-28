@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
@@ -374,6 +375,26 @@ func readCommittedOffset(ctx context.Context, client *kgo.Client, topic string, 
 // 返回：单个经身份、协议和错误码核对的位置。没有得到确定响应时返回分类错误。
 func readKafkaOffset(ctx context.Context, client *kgo.Client, topic string, partition, epoch int32,
 	timestamp int64, isolation int8, allowMissing bool) (int64, error) {
+	offset, err := queryKafkaOffset(ctx, client, topic, partition, epoch, timestamp, isolation, allowMissing)
+	if err != nil {
+		return 0, ErrObservation
+	}
+	return offset, nil
+}
+
+// queryKafkaOffset 业务作用：读取同一物理分区的位置并保留原生失败原因，供只读报告区分缺失和网络故障。
+// 参数说明：
+// - ctx：Kafka 请求的共同预算。
+// - client：所属来源的真实 Kafka 客户端。
+// - topic：已核对的实际主题。
+// - partition：待查询分区。
+// - epoch：请求必须匹配的 leader 代次。
+// - timestamp：最早、最新或实际时间戳选择器。
+// - isolation：普通末尾或事务可见性。
+// - allowMissing：是否允许 broker 以 -1 明示没有匹配位置。
+// 返回：经协议和请求身份核对的位点，或保留原生原因的失败。
+func queryKafkaOffset(ctx context.Context, client *kgo.Client, topic string, partition, epoch int32,
+	timestamp int64, isolation int8, allowMissing bool) (int64, error) {
 	request := kmsg.NewPtrListOffsetsRequest()
 	request.IsolationLevel = isolation
 	coordinate := kmsg.NewListOffsetsRequestTopicPartition()
@@ -385,7 +406,10 @@ func readKafkaOffset(ctx context.Context, client *kgo.Client, topic string, part
 		Partitions: []kmsg.ListOffsetsRequestTopicPartition{coordinate},
 	}}
 	response, err := request.RequestWith(ctx, client)
-	if err != nil || response.Version < 4 || len(response.Topics) != 1 {
+	if err != nil {
+		return 0, err
+	}
+	if response == nil || response.Version < 4 || len(response.Topics) != 1 {
 		return 0, ErrObservation
 	}
 	item := response.Topics[0]
@@ -393,8 +417,13 @@ func readKafkaOffset(ctx context.Context, client *kgo.Client, topic string, part
 		return 0, ErrObservation
 	}
 	observed := item.Partitions[0]
-	if observed.Partition != partition || observed.ErrorCode != 0 ||
-		observed.Offset < 0 && (!allowMissing || observed.Offset != -1) {
+	if observed.Partition != partition {
+		return 0, ErrObservation
+	}
+	if err := kerr.ErrorForCode(observed.ErrorCode); err != nil {
+		return 0, err
+	}
+	if observed.Offset < 0 && (!allowMissing || observed.Offset != -1) {
 		return 0, ErrObservation
 	}
 	return observed.Offset, nil

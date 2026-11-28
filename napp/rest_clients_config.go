@@ -17,16 +17,24 @@ type RESTClientsPlan struct {
 	specs []restClientSpec
 }
 
-// RESTClientsRegistration 为 DNS 发现提供可选的固定解析器，省略时使用系统解析来源。
+// RESTClientsRegistration 固定本地 DNS 解析器和自定义发现的确切资源身份。
 type RESTClientsRegistration struct {
-	DNSResolver nadisc.DNSResolver
+	DNSResolver     nadisc.DNSResolver
+	CustomProviders map[string]RESTDiscoveryResource
+}
+
+// RESTDiscoveryResource 指向原应用组件登记的 nadisc.Provider，不移交发现源关闭权。
+type RESTDiscoveryResource struct {
+	Owner string
+	Name  string
 }
 
 type restClientSpec struct {
-	name     string
-	provider string
-	services map[string][]restServiceEndpoint
-	options  RESTClientOptions
+	name        string
+	provider    string
+	providerRef string
+	services    map[string][]restServiceEndpoint
+	options     RESTClientOptions
 }
 
 type restServiceEndpoint struct {
@@ -79,18 +87,28 @@ func (p *RESTClientsPlan) Names() []string {
 
 // Initializer 业务作用：用同一个冻结计划和明确 DNS 来源装配应用出站运行态。
 // 参数说明：
-// - registration：可选 DNS 解析器，需在所有实际调用退出前保持可用。
+// - registration：可选 DNS 解析器及 custom 引用对应的确切资源归属。
 // 返回：可用于独立 Service 和有限 Batch 的初始化器，不在声明阶段拨号。
 func (p *RESTClientsPlan) Initializer(registration RESTClientsRegistration) (Initializer, error) {
-	if p == nil || p.specs == nil || registration.DNSResolver != nil && nilResourceValue(registration.DNSResolver) {
+	if p == nil || p.specs == nil || len(registration.CustomProviders) > maxApplicationRESTClients ||
+		registration.DNSResolver != nil && nilResourceValue(registration.DNSResolver) {
 		return Initializer{}, ErrRESTClientPlan
 	}
+	resolver := registration.DNSResolver
 	plans := make([]applicationRESTDefinition, 0, len(p.specs))
 	for _, spec := range p.specs {
+		var custom RESTDiscoveryResource
+		if spec.provider == "custom" {
+			custom = registration.CustomProviders[spec.providerRef]
+			if !validResourceName(custom.Owner) || !validResourceName(custom.Name) {
+				// 自定义引用必须绑定一个已授权的组件和资源，不能按相似名称猜测来源。
+				return Initializer{}, ErrRESTClientPlan
+			}
+		}
 		plans = append(plans, applicationRESTDefinition{
 			name: spec.name,
-			open: func(ctx context.Context, _ *Scope) (applicationRESTConnection, error) {
-				return spec.open(ctx, registration.DNSResolver)
+			open: func(ctx context.Context, scope *Scope) (applicationRESTConnection, error) {
+				return spec.open(ctx, scope, resolver, custom)
 			},
 		})
 	}
@@ -178,7 +196,9 @@ func parseRESTClientConfig(ctx context.Context, value any) (restClientSpec, bool
 			}
 		case name == "provider_ref":
 			if raw != nil {
-				if _, ok := raw.(string); !ok {
+				var ok bool
+				spec.providerRef, ok = raw.(string)
+				if !ok {
 					return restClientSpec{}, false, ErrRESTClientPlan
 				}
 				hasReference = true
@@ -197,8 +217,11 @@ func parseRESTClientConfig(ctx context.Context, value any) (restClientSpec, bool
 		// 禁用项只参与类型校验，不分配命名池、发现来源或默认资格。
 		return restClientSpec{}, false, nil
 	}
-	if globalDefault || hasReference || timeout < 1 || timeout > 300000 || connect < 1 || connect > 300000 ||
+	if globalDefault || timeout < 1 || timeout > 300000 || connect < 1 || connect > 300000 ||
 		capacity < 1 || capacity > httpclient.MaxServices || uint64(len(spec.services)) > capacity {
+		return restClientSpec{}, false, ErrRESTClientPlan
+	}
+	if hasReference != (spec.provider == "custom") {
 		return restClientSpec{}, false, ErrRESTClientPlan
 	}
 	switch spec.provider {
@@ -209,6 +232,10 @@ func parseRESTClientConfig(ctx context.Context, value any) (restClientSpec, bool
 	case "static", "dns":
 		if err := spec.validateServices(); err != nil {
 			return restClientSpec{}, false, err
+		}
+	case "custom":
+		if len(spec.services) != 0 || !validRESTClientName(spec.providerRef) {
+			return restClientSpec{}, false, ErrRESTClientPlan
 		}
 	default:
 		return restClientSpec{}, false, ErrRESTClientPlan

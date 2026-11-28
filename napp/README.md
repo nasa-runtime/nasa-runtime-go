@@ -110,6 +110,8 @@ rest_clients:
 
 通过计划的 `Initializer` 接入应用。DNS 模式可在 `RESTClientsRegistration` 提供明确的解析器，缺省使用系统解析来源。每个配置最多 64 个名称，每个本地提供者最多 256 个服务，静态每个服务最多 128 个端点。总期限和连接期限的范围为 1 至 300000 毫秒。停止后保留已受理的 HTTP，确认这些调用退出后才关闭其自有发现。[发现来源](../nadisc/README.md)
 
+`provider: custom` 用 `provider_ref` 选择应用已经登记的发现源。宿主在 `RESTClientsRegistration.CustomProviders` 明确给出对应组件和资源名称，来源使用 `Provide[nadisc.Provider]` 登记。REST 借用这份发现能力，沿用原完整查询和变更等待，并在所有借用归还后让原组件释放来源。
+
 ## 应用资源与业务准入
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

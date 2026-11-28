@@ -40,14 +40,22 @@ func (s restClientSpec) validateServices() error {
 // open 业务作用：按冻结提供者构造标准 HTTP 池，并为自有发现保留可独立排干的真实责任。
 // 参数说明：
 // - ctx：原应用启动期限。
+// - scope：本次组件的原依赖目录。
 // - resolver：仅 DNS 模式使用的显式解析器。
+// - custom：自定义来源选定的确切资源身份。
 // 返回：准备完成的客户端及确切的发现关闭责任；任何部分失败均不发布客户端。
-func (s restClientSpec) open(ctx context.Context, resolver nadisc.DNSResolver) (applicationRESTConnection, error) {
+func (s restClientSpec) open(ctx context.Context, scope *Scope, resolver nadisc.DNSResolver, custom RESTDiscoveryResource) (applicationRESTConnection, error) {
 	if s.provider == "external" {
 		client, err := openRESTClient(s.options)
 		return applicationRESTConnection{client: client}, err
 	}
-	provider, err := s.localDiscovery(resolver)
+	var provider nadisc.Provider
+	var err error
+	if s.provider == "custom" {
+		provider, err = borrowRESTDiscovery(ctx, scope, custom)
+	} else {
+		provider, err = s.localDiscovery(resolver)
+	}
 	if err != nil {
 		return applicationRESTConnection{}, err
 	}

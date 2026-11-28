@@ -28,6 +28,10 @@ const (
 	kI32                  // int32            → VARINT zigzag，恒编码
 	kI8                   // int8             → VARINT zigzag，恒编码
 	kBool                 // bool             → VARINT 裸，恒编码
+	kI16
+	kU16
+	kF32
+	kF64
 )
 
 // nullable 可空（引用）字段：BITPACK 按 present 置位，VARINT 缺则省略。
@@ -35,12 +39,20 @@ func (k kind) nullable() bool {
 	return k == kStr || k == kBytes || k == kStrArray
 }
 
-// wireType 该 kind 的 wire type：可空字段都是 LD，primitive 都是 VARINT。
+// wireType 业务作用：根据固定字段种类裁决标签中的线类型。
+// 参数说明: 无。
+// 返回：引用为长度分隔，F32 和 F64 分别使用定宽类别，其它标量使用变长整数。
 func (k kind) wireType() uint64 {
-	if k.nullable() {
+	switch k {
+	case kStr, kBytes, kStrArray:
 		return wtLen
+	case kF32:
+		return schemaWireF32
+	case kF64:
+		return schemaWireF64
+	default:
+		return wtVarint
 	}
-	return wtVarint
 }
 
 // fieldSpec 描述一个字段的编解码挂钩。get/set 闭包绑定到具体结构实例上。

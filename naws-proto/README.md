@@ -77,6 +77,10 @@ Size只交付布局长度，不证明任意同长度字节已通过校验。ErrF
 
 `Encode` 和 `Decode` 依据动态计划的模式处理 JSON_BYTES、VARINT_TLV、BITPACK_TLV 和 FAST_FIXED。VARINT_TLV 按 tag 发送，接收允许顺序改变并拒绝重复的已知 tag。已知标量的线类型须匹配；兼容读取可跳过未知的变长整数与长度分隔字段。BITPACK_TLV 以 1、2、4 或 8 字节的小端位图表示按 tag 排序的字段，目录外的保留位必须为零。FAST_FIXED 按 tag 排列非空定宽标量并精确核对整条正文长度，保留浮点原始位和单独的 UTF-16 码元。嵌入对象继续使用父级的原模式，列表由元素数和逐成员长度组成，零长度成员按空值解释。解码的字节数据由返回对象独立持有。
 
+## 静态类型字段
+
+`BindProtocolField` 为确定类型的 Go 字段提供二进制绑定，`EncodeProtocolFields` 和 `DecodeProtocolFields` 以 tag 升序消费最多 64 项绑定。支持 `bool`、`int8` 至 `int64`、`uint16`、`float32`、`float64`、`*string`、`[]byte` 和 `[]*string`。tag 范围为 1 至 2^61−1。固定布局只用定宽标量。解码应绑定独立候选，全部成功后再替换目标对象。
+
 ## 空值与所有权
 
 可选字符串使用 `*string`；可选字节和数组区分 nil 与非 nil 空切片。字符串数组还可含 nil 元素。整数和布尔字段按结构合同编码，零不自动等于缺失。JSON 的字段与数组语义见 [schema.go](schema.go) 和 [json.go](json.go)。

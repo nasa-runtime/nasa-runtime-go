@@ -126,7 +126,9 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `source.StartConsumer(ConsumerConfig{Group: group, Topics: topics})` 在来源允许的主题上启动一个具名消费组。每个来源对同一 group.id 保留一个实际 owner，离组后可重新启动。没有已提交位点时默认从末尾开始，可选择 `ConsumerEarliest` 或要求已有提交的 `ConsumerCommitted`。已保存的位置失效时停止该组。
 
-普通组可用 `ReplaceSubscriptions(topics...)` 接受同一来源内的非空新订阅。调用成功表示旧交付已撤销，原 owner 等待在途 Kafka 操作和回调实际退出后按新集合重新入组。用 `WaitReady` 等待指定新主题的实际分配，用 `Snapshot().Subscriptions` 查看已接受的主题。原路由与未匹配策略继续使用。固定分区组拒绝替换订阅。
+普通组可用 `ReplaceSubscriptions(topics...)` 替换同一来源内的订阅，或用 `AddSubscriptions` 和 `RemoveSubscriptions` 原子更新集合。调用成功表示变更已接受，旧交付先撤销，原 owner 等待在途 Kafka 操作和回调实际退出再按最新集合入组。用 `Snapshot().Subscriptions` 查看已接受的主题，用 `WaitReady` 等待指定主题的实际分配。原路由与未匹配策略继续使用。固定分区组拒绝订阅变更。
+
+`ClearSubscriptions()` 或提交空替换将普通组带入 `ConsumerReadyUnsubscribed`。到达该状态时旧 Kafka 成员已实际退出，业务仍可使用原句柄添加或替换订阅。原 broker 已提交位点留给重新入组时读取。
 
 `ConsumerGroup.Pause(partitions...)` 暂停当前分配中的新交付，无参数时作用于调用当时的全部分区。已经开始的业务及提交继续，暂停期间留在队列的记录可在恢复后处理。原拉取循环保留操作方和内部保护各自的暂停原因。`Resume(partitions...)` 只解除操作方暂停，容量、重试、死信和失权保护继续生效。`Snapshot().PausedPartitions` 列出当前分配上的操作方暂停。原 owner 重新取得相同分区时保留对应暂停，新取得的其他分区按自身状态运行。
 

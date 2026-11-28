@@ -32,6 +32,7 @@ const (
 	ConsumerReadyMissingTopics
 	ConsumerReadyMissingPartitions
 	ConsumerReadySatisfied
+	ConsumerReadyUnsubscribed
 )
 
 // ConsumerReadyStatus 保存同一次分配与保护事实，只用于观测。
@@ -214,6 +215,8 @@ func (s *consumerState) readinessReason(health ConsumerSnapshot, requirement Con
 		return ConsumerReadyStopping
 	case s.recovering:
 		return ConsumerReadyRecovering
+	case s.client == nil && len(s.subscriptions) == 0:
+		return ConsumerReadyUnsubscribed
 	case !health.Joined || s.member.member == "":
 		return ConsumerReadyJoining
 	}

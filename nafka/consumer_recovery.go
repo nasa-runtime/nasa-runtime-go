@@ -51,25 +51,9 @@ func (s *consumerState) runConsumerSessions() error {
 				return nil
 			}
 		}
-		if s.source.admission.Load() {
-			return nil
-		}
-		s.mu.Lock()
-		topics := s.subscriptions
-		s.mu.Unlock()
-		client, err := s.newConsumerClient(topics)
-		if err != nil {
-			return ErrConsume
-		}
-		s.mu.Lock()
-		// 已等待原物理会话及业务回调退出。只有仍持有原组时才允许下一轮实际 poll。
-		s.client = client
-		s.retiring = false
-		s.subscriptionPending = false
-		admitted := !s.closing && !s.source.admission.Load()
-		s.mu.Unlock()
-		if !admitted {
-			return nil
+		opened, err := s.openNextConsumerSession()
+		if err != nil || !opened {
+			return err
 		}
 	}
 }

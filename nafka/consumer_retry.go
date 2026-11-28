@@ -86,6 +86,9 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 		input := record
 		if s.retry.MaxAttempts != 0 {
 			input = copyDeliveryAttempt(record)
+		} else if route.passthrough {
+			// 回调可保留或修改自己的字节，原组仍需要原始证据交付和处置。
+			input.CommittedRecord = cloneCommittedRecord(record.CommittedRecord)
 		}
 		err := invokeConsumerAttempt(ctx, input, declaration, route)
 		if assignment.Err() != nil {

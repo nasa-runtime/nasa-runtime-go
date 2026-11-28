@@ -30,12 +30,13 @@ const (
 
 // ConsumerRoute 固定一个业务主题和事件的编码及处理函数。
 type ConsumerRoute struct {
-	key       consumerRouteKey
-	handle    consumerRouteHandler
-	batch     *consumerBatchRoute
-	tombstone consumerRouteHandler
-	execution ConsumerExecutionMode
-	ackMode   ConsumerAckMode
+	key         consumerRouteKey
+	handle      consumerRouteHandler
+	batch       *consumerBatchRoute
+	tombstone   consumerRouteHandler
+	execution   ConsumerExecutionMode
+	ackMode     ConsumerAckMode
+	passthrough bool
 }
 
 // WithExecutionMode 业务作用：为业务路由选择分区或原始 key 的顺序域。
@@ -44,11 +45,33 @@ type ConsumerRoute struct {
 // 返回：保留原主题、事件及解码的独立路由；非法模式或空路由被拒绝。
 func (r ConsumerRoute) WithExecutionMode(mode ConsumerExecutionMode) (ConsumerRoute, error) {
 	if r.handle == nil && r.batch == nil || mode > ConsumerKeyOrdered ||
-		r.batch != nil && mode != ConsumerPartitionOrdered {
+		(r.batch != nil || r.passthrough) && mode != ConsumerPartitionOrdered {
 		return ConsumerRoute{}, ErrConfig
 	}
 	r.execution = mode
 	return r, nil
+}
+
+// NewPassthroughConsumerRoute 业务作用：按确切主题和事件登记单条原文回调，保持线路正文不变。
+// 参数说明：
+// - topic：该回调负责的确切 Kafka 主题。
+// - event：该回调匹配的精确事件；空值选择 DEFAULT。
+// - handle：接收独立原文、key、顺序头及当前组确认槽的业务回调。
+// 返回：分区有序路由；无效声明或空回调返回 ErrConfig。
+func NewPassthroughConsumerRoute(topic, event string, handle func(context.Context, ConsumerRecord) error) (ConsumerRoute, error) {
+	if handle == nil {
+		return ConsumerRoute{}, ErrConfig
+	}
+	invoke := func(ctx context.Context, record ConsumerRecord, _ WireRoute) error {
+		return consumerHandlerResult(handle(ctx, record))
+	}
+	route, err := newConsumerRoute(topic, event, invoke)
+	if err != nil {
+		return ConsumerRoute{}, err
+	}
+	route.tombstone = invoke
+	route.passthrough = true
+	return route, nil
 }
 
 // WithTombstoneHandler 业务作用：为接收真实 Kafka null 的路由声明独立删除标记处理。
@@ -170,16 +193,21 @@ func freezeConsumerRoutes(topics []string, routes []ConsumerRoute) (map[consumer
 		return nil, false, false, ErrCapacity
 	}
 	frozen := make(map[consumerRouteKey]ConsumerRoute, len(routes))
-	var keyOrdered, batched bool
+	var keyOrdered, batched, passthrough bool
 	for _, route := range routes {
 		_, allowed := slices.BinarySearch(topics, route.key.topic)
 		_, duplicate := frozen[route.key]
 		if !allowed || duplicate || route.handle == nil && route.batch == nil {
 			return nil, false, false, ErrConfig
 		}
+		if len(frozen) != 0 && passthrough != route.passthrough {
+			// 同一组使用一种输入合同，防止无解码路径与类型化处置竞争同组位点。
+			return nil, false, false, ErrConfig
+		}
 		frozen[route.key] = route
 		keyOrdered = keyOrdered || route.execution == ConsumerKeyOrdered
 		batched = batched || route.batch != nil
+		passthrough = route.passthrough
 	}
 	if keyOrdered && batched {
 		return nil, false, false, ErrConfig

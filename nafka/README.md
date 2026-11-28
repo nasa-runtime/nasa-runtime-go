@@ -174,6 +174,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 在 `ConsumerConfig.Routes` 配置 `NewRawConsumerRoute`、`NewJSONConsumerRoute` 或 `NewProtocolConsumerRoute` 生成的路由。`group.DispatchNext(ctx)` 按精确主题和事件选择处理器，再按该路由的固定类型解码。默认同一分区同一时间只运行一个回调。多个调用可并行处理不同分区，受组的记录、字节和待确认容量约束。处理中的记录拒绝手动确认和死信请求。业务成功且分配仍有效时完成本地确认，随后可通过 `Commit` 提交。无路由、解码失败或处理失败的记录保持未确认，可由调用方处理返回的交付凭据。分配撤销会取消处理上下文，同一顺序域仍由原回调占有至实际退出。关闭也等待已经开始的处理函数实际返回。
 
+`NewPassthroughConsumerRoute` 供需要处理原有线路字节的业务使用。`DispatchNext` 校验路由头和精确主题事件，然后将独立的原始正文、key 和有序头交给回调。回调可以区分 Kafka null 与空正文，也可直接处理头部声明的 ProtocolBytes。组内所有路由须使用同一种输入方式，passthrough 路由按分区顺序运行。
+
 `NewRawBatchConsumerRoute` 登记同一分区、同一主题事件的原文批回调。配置批路由的组使用 `group.DispatchBatch(ctx, ConsumerBatchLimits)` 领取当前已可交付的连续批，也可以在同一组内按原配置处理单条分区顺序路由。批回调可区分 Kafka null 与空正文，输入采用独立原文副本。批路由保持分区顺序，含按 key 路由的配置会被拒绝。默认在整批回调成功且仍持有分区时全批确认。
 
 `NewJSONBatchConsumerRoute` 和 `NewProtocolBatchConsumerRoute` 使用固定编码生成 `ConsumerBatchRecord[T]`，其中包含独立业务值及原文元数据。ProtocolBytes 路由按注册时指定的模式解码。单条解码失败时，先交付其之前的正常前缀，再按 `InvalidRecord` 处理该条原文，后续记录按原分区顺序留在队列。Kafka null 仍使用组的 `Tombstones` 策略，可为类型化批路由用 `WithTombstoneHandler` 声明独立处理。

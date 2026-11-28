@@ -94,10 +94,8 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 		if waiting := ctx.Err(); waiting != nil {
 			return record, waiting
 		}
-		if errors.Is(err, ErrConsumerAckMissing) {
-			if err := s.recordMissingConsumerAck(ctx, record, route); err != nil {
-				return record, err
-			}
+		if metricErr := s.recordConsumerHandlerOutcome(ctx, record, route, err); metricErr != nil {
+			return record, metricErr
 		}
 		if s.retry.MaxAttempts == 0 {
 			return record, err
@@ -116,7 +114,9 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 		if deliveryAttempt < math.MaxUint32 {
 			deliveryAttempt++
 		}
-		s.markConsumerRetry(record)
+		if err := s.markConsumerRetry(ctx, record, 1); err != nil {
+			return record, err
+		}
 
 		// 保留该分区的顺序责任直到处理结束，其它分区可以继续派发。
 		waitConsumerRetry(ctx, s.retry.Backoff)
@@ -137,17 +137,37 @@ func waitConsumerRetry(ctx context.Context, delay time.Duration) {
 	timer.Stop()
 }
 
-// markConsumerRetry 业务作用：让实际仍在退避的当前派发阻止通过组就绪要求。
+// markConsumerRetry 业务作用：在同一组锁中登记真正安排的重试与分区仍由派发持有的事实。
 // 参数说明：
+// - ctx：本次仍能安排重试的取消范围。
 // - record：本次真实回调需要继续重试的组凭据。
-// 返回：无返回值。只有原分配仍掌握派发时登记，真实派发退出后由原责任归还。
-func (s *consumerState) markConsumerRetry(record ConsumerRecord) {
+// - count：本次实际保留并安排重试的输入记录数。
+// 返回：原分配继续掌握派发时登记并成功，否则不推进主题计数。
+func (s *consumerState) markConsumerRetry(ctx context.Context, record ConsumerRecord, count int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if receipt := s.currentReceipt(record); receipt != nil && receipt.dispatching && !receipt.retrying {
+	if s.closing || s.source.admission.Load() {
+		return ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	receipt := s.currentReceipt(record)
+	if receipt == nil || !receipt.dispatching {
+		return ErrConsumerAssignment
+	}
+	// 原责任尚在，才允许把重试写进主题计数并保护等待中的处理顺序。
+	if s.retryMetrics == nil {
+		s.retryMetrics = make(map[string]uint64)
+	}
+	topic := receipt.partition.Topic
+	previous := s.retryMetrics[topic]
+	s.retryMetrics[topic] = previous + min(uint64(count), math.MaxUint64-previous)
+	if !receipt.retrying {
 		receipt.retrying = true
 		s.notify()
 	}
+	return nil
 }
 
 // beginDeliveryAttempt 业务作用：在调用前将可信尝试次数写入仍有效的原凭据。

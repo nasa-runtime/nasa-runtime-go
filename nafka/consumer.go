@@ -144,6 +144,7 @@ type consumerState struct {
 	commitMetrics       consumerCommitMetrics
 	lifecycleMetrics    consumerLifecycleMetrics
 	routeMetrics        map[consumerRouteKey]consumerRouteMetrics
+	retryMetrics        map[string]uint64
 	deadLetterJob       *deadLetterWork
 	dispatchBlocked     map[ConsumerPartition]map[*processingReceipt]bool
 	retained            int

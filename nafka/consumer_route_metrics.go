@@ -2,16 +2,21 @@ package nafka
 
 import (
 	"context"
+	"errors"
 	"math"
 
 	metrics "nasa/nametrics-core"
 )
 
 const (
-	consumerConsumedMetric  = "consumed_total"
-	consumerManualAckMetric = "manual_acked_total"
-	consumerManualGapMetric = "manual_ack_missing_total"
-	consumerAfterGapMetric  = "manual_ack_after_gap_total"
+	consumerConsumedMetric          = "consumed_total"
+	consumerManualAckMetric         = "manual_acked_total"
+	consumerManualGapMetric         = "manual_ack_missing_total"
+	consumerAfterGapMetric          = "manual_ack_after_gap_total"
+	consumerHandlerDeferredMetric   = "handler_deferred_total"
+	consumerHandlerDeadLetterMetric = "handler_dead_letter_total"
+	consumerHandlerFailedMetric     = "handler_failed_total"
+	consumerRetriedMetric           = "retried_total"
 )
 
 type consumerRouteMetrics struct {
@@ -19,6 +24,9 @@ type consumerRouteMetrics struct {
 	manualPrefix uint64
 	manualGap    uint64
 	manualAfter  uint64
+	deferred     uint64
+	deadLetter   uint64
+	failed       uint64
 }
 
 // ConsumerRouteMetricsReader 按冻结的消费路由导出实际回调后形成的安全前缀与手动确认事实。
@@ -44,7 +52,7 @@ func NewConsumerRouteMetricsReader(groups ...*ConsumerGroup) (*ConsumerRouteMetr
 	}
 	seen := make(map[[2]string]struct{}, len(groups))
 	sources := make(map[string]*sourceState)
-	var routes, manual [][]string
+	var routes, manual, retryTopics [][]string
 	for _, group := range groups {
 		if group == nil || group.state == nil {
 			return nil, metrics.ErrInvalid
@@ -59,23 +67,28 @@ func NewConsumerRouteMetricsReader(groups ...*ConsumerGroup) (*ConsumerRouteMetr
 		seen[identity] = struct{}{}
 		sources[source] = state.source
 		reader.groups = append(reader.groups, state)
+		topics := make(map[string]struct{})
 		for key, route := range state.routes {
 			values := []string{source, id, key.topic + "/" + key.event}
 			routes = append(routes, values)
 			if route.ackMode == ConsumerAckManual {
 				manual = append(manual, values)
 			}
-			if len(routes)+3*len(manual) > metrics.MaxMetricSeries {
+			if _, exists := topics[key.topic]; !exists && state.retry.MaxAttempts != 0 {
+				topics[key.topic] = struct{}{}
+				retryTopics = append(retryTopics, []string{source, id, key.topic})
+			}
+			if 4*len(routes)+3*len(manual)+len(retryTopics) > metrics.MaxMetricSeries {
 				return nil, metrics.ErrCapacity
 			}
 		}
 	}
-	catalog, err := newConsumerRouteMetricsCatalog(routes, manual)
+	catalog, err := newConsumerRouteMetricsCatalog(routes, manual, retryTopics)
 	if err != nil {
 		return nil, err
 	}
 	reader.catalog = catalog
-	reader.series = len(routes) + 3*len(manual)
+	reader.series = 4*len(routes) + 3*len(manual) + len(retryTopics)
 	return reader, nil
 }
 
@@ -113,8 +126,9 @@ func (r *ConsumerRouteMetricsReader) Snapshot(ctx context.Context, limits metric
 // 参数说明：
 // - routes：全部原业务路由的来源、组及固定消费身份。
 // - manual：实际允许手动确认的路由组合。
+// - retryTopics：启用了重试且存在实际路由的主题组合。
 // 返回：独立有界目录，空的全部路由或预算错误时拒绝。
-func newConsumerRouteMetricsCatalog(routes, manual [][]string) (*metrics.Catalog, error) {
+func newConsumerRouteMetricsCatalog(routes, manual, retryTopics [][]string) (*metrics.Catalog, error) {
 	names := []string{"source", "group", "consumer_id"}
 	domain, err := metrics.NewLabelDomain(metrics.LabelDomainConfig{
 		LabelNames: names,
@@ -124,17 +138,38 @@ func newConsumerRouteMetricsCatalog(routes, manual [][]string) (*metrics.Catalog
 	if err != nil {
 		return nil, err
 	}
-	families := []metrics.FamilyConfig{
+	families := make([]metrics.FamilyConfig, 0, 8)
+	for _, descriptor := range []metrics.Descriptor{
 		{
-			Descriptor: metrics.Descriptor{
-				Name:       consumerConsumedMetric,
-				Kind:       metrics.Counter,
-				Help:       "成功回调内实际取得本地确认的连续前缀记录数。",
-				LabelNames: names,
-			},
+			Name:       consumerConsumedMetric,
+			Kind:       metrics.Counter,
+			Help:       "成功回调内实际取得本地确认的连续前缀记录数。",
+			LabelNames: names,
+		},
+		{
+			Name:       consumerHandlerDeferredMetric,
+			Kind:       metrics.Counter,
+			Help:       "在有效分配下结束且请求控制态延期的业务回调次数。",
+			LabelNames: names,
+		},
+		{
+			Name:       consumerHandlerDeadLetterMetric,
+			Kind:       metrics.Counter,
+			Help:       "在有效分配下结束且主动请求死信处置的业务回调次数。",
+			LabelNames: names,
+		},
+		{
+			Name:       consumerHandlerFailedMetric,
+			Kind:       metrics.Counter,
+			Help:       "在有效分配下结束并返回普通业务失败的回调次数。",
+			LabelNames: names,
+		},
+	} {
+		families = append(families, metrics.FamilyConfig{
+			Descriptor:   descriptor,
 			MaxLabelSets: uint64(len(routes)),
 			Domain:       domain,
-		},
+		})
 	}
 	if len(manual) != 0 {
 		manualDomain, err := metrics.NewLabelDomain(metrics.LabelDomainConfig{
@@ -172,6 +207,27 @@ func newConsumerRouteMetricsCatalog(routes, manual [][]string) (*metrics.Catalog
 			})
 		}
 	}
+	if len(retryTopics) != 0 {
+		names := []string{"source", "group", "topic"}
+		retryDomain, err := metrics.NewLabelDomain(metrics.LabelDomainConfig{
+			LabelNames: names,
+			Values:     retryTopics,
+			Limits:     metrics.DefaultLabelDomainLimits(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		families = append(families, metrics.FamilyConfig{
+			Descriptor: metrics.Descriptor{
+				Name:       consumerRetriedMetric,
+				Kind:       metrics.Counter,
+				Help:       "保持原分配时已安排重试的原输入记录数。",
+				LabelNames: names,
+			},
+			MaxLabelSets: uint64(len(retryTopics)),
+			Domain:       retryDomain,
+		})
+	}
 	return metrics.NewCatalog(families, metrics.DefaultLimits())
 }
 
@@ -196,13 +252,17 @@ func (s *consumerState) recordConsumerRouteMetrics(route ConsumerRoute, prefix, 
 	s.routeMetrics[route.key] = counts
 }
 
-// recordMissingConsumerAck 业务作用：让已成功退出但未确认的单条手动回调登记缺口。
+// recordConsumerHandlerOutcome 业务作用：按原分配核实业务回调的失败、延期、主动死信请求或单条手动缺口。
 // 参数说明：
 // - ctx：本次回调允许确认的执行范围。
 // - record：当前路由仍持有的原记录。
-// - route：该单条回调的冻结路由。
-// 返回：手动确认缺口已按当前代次记录，或原权限已经失效。
-func (s *consumerState) recordMissingConsumerAck(ctx context.Context, record ConsumerRecord, route ConsumerRoute) error {
+// - route：本次实际回调的冻结路由。
+// - outcome：执行路径已脱敏的回调或输入结果。
+// 返回：有效回调事实已观察或无需额外计数。原权限或期限结束时返回相应分类。
+func (s *consumerState) recordConsumerHandlerOutcome(ctx context.Context, record ConsumerRecord, route ConsumerRoute, outcome error) error {
+	if outcome == nil || errors.Is(outcome, ErrPayloadFormat) || errors.Is(outcome, ErrPayloadDecoding) {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing || s.source.admission.Load() {
@@ -214,7 +274,23 @@ func (s *consumerState) recordMissingConsumerAck(ctx context.Context, record Con
 	if _, err := s.checkAcknowledgement(record, true); err != nil {
 		return err
 	}
-	s.recordConsumerRouteMetrics(route, 0, 1, 0)
+	counts := s.routeMetrics[route.key]
+	switch {
+	case errors.Is(outcome, ErrConsumerAckMissing):
+		incrementKafkaMetric(&counts.manualGap)
+	case errors.Is(outcome, ErrConsumerDeferred):
+		incrementKafkaMetric(&counts.deferred)
+	case errors.Is(outcome, ErrConsumerRequestDeadLetter):
+		incrementKafkaMetric(&counts.deadLetter)
+	case errors.Is(outcome, ErrConsumerHandler):
+		incrementKafkaMetric(&counts.failed)
+	default:
+		return nil
+	}
+	if s.routeMetrics == nil {
+		s.routeMetrics = make(map[consumerRouteKey]consumerRouteMetrics)
+	}
+	s.routeMetrics[route.key] = counts
 	return nil
 }
 
@@ -273,6 +349,26 @@ func (s *consumerState) appendConsumerRouteMetrics(samples []metrics.Sample) []m
 		samples = appendKafkaCounter(samples, consumerManualAckMetric, labels, counts.manualPrefix)
 		samples = appendKafkaCounter(samples, consumerManualGapMetric, labels, counts.manualGap)
 		samples = appendKafkaCounter(samples, consumerAfterGapMetric, labels, counts.manualAfter)
+		samples = appendKafkaCounter(samples, consumerHandlerDeferredMetric, labels, counts.deferred)
+		samples = appendKafkaCounter(samples, consumerHandlerDeadLetterMetric, labels, counts.deadLetter)
+		samples = appendKafkaCounter(samples, consumerHandlerFailedMetric, labels, counts.failed)
+	}
+	for topic, count := range s.retryMetrics {
+		labels := []metrics.Label{
+			{
+				Name:  "source",
+				Value: s.source.name,
+			},
+			{
+				Name:  "group",
+				Value: s.config.Group,
+			},
+			{
+				Name:  "topic",
+				Value: topic,
+			},
+		}
+		samples = appendKafkaCounter(samples, consumerRetriedMetric, labels, count)
 	}
 	return samples
 }

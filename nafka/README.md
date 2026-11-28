@@ -122,6 +122,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `NewConsumerRouteMetricsReader(groups...)` 导出路由回调确认计数，使用 `source`、`group` 和 `consumer_id` 标签，`consumer_id` 由冻结的 `topic/event` 组成。`consumed_total` 记录每次成功回调内取得本地确认的连续前缀。`manual_acked_total`、`manual_ack_missing_total` 和 `manual_ack_after_gap_total` 分别记录手动确认前缀、缺口后仍需处理的原文数量和其中已暂时标记的数量。Kafka 实际提交仍取决于整个分区的安全前缀，由消费组提交指标独立记录。
 
+`handler_failed_total`、`handler_deferred_total` 和 `handler_dead_letter_total` 按实际回调累计普通失败、控制态延期和主动死信请求。主动请求的计数在目标投递前登记，目标回执继续决定源确认。`retried_total` 使用 `source`、`group` 和 `topic` 标签，累计通过分配门禁后安排重试的原文记录数。已经确认的批前缀、耗尽后未获再次重试的原文以及解码失败均不进入重试计数。
+
 `commit_attempted_total` 在原生组位点提交通过成员门禁时计数。`commit_succeeded_total` 记录 broker 对应确认，`commit_failed_total` 记录结束后仍未获得确认的提交，包含结果未知。取消等待本身不改变提交的最终计数。
 
 `owner_session_started_total` 和 `owner_session_restarted_total` 记录实际交给原组的原生会话。`group_ready_total`、`group_ready_timeout_total` 和 `group_ready_wait_millis` 记录明确调用 `WaitReady` 的成功、超时和最后一次成功等待耗时。

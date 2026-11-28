@@ -121,19 +121,29 @@ func prepareConsumerBatch(ctx context.Context, records []ConsumerRecord, decode 
 // - record：保持原有正文和头的单条候选。
 // - decode：冻结的拥有型解码器。
 // 返回：独立业务值或路由、解码错误；解码 panic 使用固定分类。
-func decodeBatchPayload(record ConsumerRecord, decode consumerBatchDecoder) (value any, err error) {
+func decodeBatchPayload(record ConsumerRecord, decode consumerBatchDecoder) (any, error) {
 	declaration, err := ParseWireRoute(record.Headers)
 	if err != nil {
 		return nil, err
 	}
+	return callConsumerDecoder(func() (any, error) {
+		return decode(record, declaration)
+	})
+}
+
+// callConsumerDecoder 业务作用：隔离单条或批路由的拥有型解码器，让解码异常继续走输入处置。
+// 参数说明：
+// - decode：对固定线路编码及独立正文的单条解码调用。
+// 返回：业务类型或脱敏解码错误，解码 panic 不占用实际业务回调失败计数。
+func callConsumerDecoder[T any](decode func() (T, error)) (value T, err error) {
 	finished := false
 	defer func() {
 		if !finished {
 			recover()
-			value, err = nil, ErrPayloadDecoding
+			err = ErrPayloadDecoding
 		}
 	}()
-	value, err = decode(record, declaration)
+	value, err = decode()
 	finished = true
 	return value, err
 }

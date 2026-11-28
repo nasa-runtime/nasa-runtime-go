@@ -365,6 +365,9 @@ func (g *ConsumerGroup) runConsumerBatch(ctx, assignment context.Context, record
 		if cancelled := ctx.Err(); cancelled != nil {
 			return cancelled
 		}
+		if metricErr := s.recordConsumerHandlerOutcome(ctx, current[0], route, err); metricErr != nil {
+			return metricErr
+		}
 		if err == nil {
 			// 回调的临时标记已封存，原组复验权威后在同一锁内登记确认前缀与指标。
 			if err := s.completeConsumerBatchHandler(ctx, current, route, prefix, afterGap); err != nil {
@@ -403,7 +406,9 @@ func (g *ConsumerGroup) runConsumerBatch(ctx, assignment context.Context, record
 			deliveryAttempt++
 		}
 		// 保留本次分区顺序域直到真正退出，等待期间其它分区可继续交付。
-		s.markConsumerRetry(records[0])
+		if err := s.markConsumerRetry(ctx, records[0], len(records)-confirmed); err != nil {
+			return err
+		}
 		waitConsumerRetry(ctx, s.retry.Backoff)
 	}
 }

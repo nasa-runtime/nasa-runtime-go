@@ -101,7 +101,9 @@ func NewJSONConsumerRoute[T any](topic, event string, handle func(context.Contex
 		return ConsumerRoute{}, ErrConfig
 	}
 	return newConsumerRoute(topic, event, func(ctx context.Context, record ConsumerRecord, route WireRoute) error {
-		payload, err := DecodeJSON[T](route, record.Value)
+		payload, err := callConsumerDecoder(func() (T, error) {
+			return DecodeJSON[T](route, record.Value)
+		})
 		if err != nil {
 			return err
 		}
@@ -123,7 +125,9 @@ func NewProtocolConsumerRoute[T any](topic, event string, mode proto.Mode, decod
 		return ConsumerRoute{}, ErrConfig
 	}
 	return newConsumerRoute(topic, event, func(ctx context.Context, record ConsumerRecord, route WireRoute) error {
-		payload, err := DecodeProtocolBytes(route, record.Value, mode, decode)
+		payload, err := callConsumerDecoder(func() (T, error) {
+			return DecodeProtocolBytes(route, record.Value, mode, decode)
+		})
 		if err != nil {
 			return err
 		}

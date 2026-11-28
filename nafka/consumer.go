@@ -138,6 +138,7 @@ type consumerState struct {
 	dispatchBytes       int
 	committing          *offsetCommit
 	commitMetrics       consumerCommitMetrics
+	lifecycleMetrics    consumerLifecycleMetrics
 	deadLetterJob       *deadLetterWork
 	dispatchBlocked     map[ConsumerPartition]map[*processingReceipt]bool
 	retained            int
@@ -248,6 +249,7 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 		return nil, ErrConfig
 	}
 	state.client = client
+	incrementKafkaMetric(&state.lifecycleMetrics.sessions)
 	if source.consumers == nil {
 		source.consumers = make(map[string]*consumerState)
 	}

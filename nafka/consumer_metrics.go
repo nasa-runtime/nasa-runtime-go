@@ -15,13 +15,26 @@ const (
 	consumerCommitAttemptedMetric = "commit_attempted_total"
 	consumerCommitSucceededMetric = "commit_succeeded_total"
 	consumerCommitFailedMetric    = "commit_failed_total"
-	consumerGroupMetricCount      = 7
+	consumerSessionsMetric        = "owner_session_started_total"
+	consumerRestartsMetric        = "owner_session_restarted_total"
+	consumerReadyWaitsMetric      = "group_ready_total"
+	consumerReadyTimeoutMetric    = "group_ready_timeout_total"
+	consumerReadyWaitMillisMetric = "group_ready_wait_millis"
+	consumerGroupMetricCount      = 12
 )
 
 type consumerCommitMetrics struct {
 	attempted uint64
 	succeeded uint64
 	failed    uint64
+}
+
+type consumerLifecycleMetrics struct {
+	sessions        uint64
+	restarts        uint64
+	readyWaits      uint64
+	readyTimeouts   uint64
+	lastReadyMillis int64
 }
 
 // ConsumerMetricsReader 为已指定的 Kafka 消费组及其来源提供固定指标目录。
@@ -198,6 +211,37 @@ func newConsumerMetricsCatalog(groups, sources [][]string) (*metrics.Catalog, er
 			Help:       "已尝试提交但结束时没有取得实际确认的次数，包含未知结果。",
 			LabelNames: groupLabels,
 		},
+		{
+			Name:       consumerSessionsMetric,
+			Kind:       metrics.Counter,
+			Help:       "交给消费组实际轮询的原生会话总数。",
+			LabelNames: groupLabels,
+		},
+		{
+			Name:       consumerRestartsMetric,
+			Kind:       metrics.Counter,
+			Help:       "初次启动后交给原消费组的原生会话数。",
+			LabelNames: groupLabels,
+		},
+		{
+			Name:       consumerReadyWaitsMetric,
+			Kind:       metrics.Counter,
+			Help:       "明确等待消费组就绪并成功的次数。",
+			LabelNames: groupLabels,
+		},
+		{
+			Name:       consumerReadyTimeoutMetric,
+			Kind:       metrics.Counter,
+			Help:       "明确等待消费组就绪且调用期限耗尽的次数。",
+			LabelNames: groupLabels,
+		},
+		{
+			Name:       consumerReadyWaitMillisMetric,
+			Kind:       metrics.Gauge,
+			Help:       "最近一次成功等待实际消费组就绪的毫秒数。",
+			Unit:       "milliseconds",
+			LabelNames: groupLabels,
+		},
 	}
 	families := make([]metrics.FamilyConfig, 0, len(descriptors)+1)
 	for _, descriptor := range descriptors {
@@ -220,7 +264,7 @@ func newConsumerMetricsCatalog(groups, sources [][]string) (*metrics.Catalog, er
 	return metrics.NewCatalog(families, metrics.DefaultLimits())
 }
 
-// appendConsumerMetrics 业务作用：在同一次组锁观察下采集当前分配、暂停、回调与提交责任。
+// appendConsumerMetrics 业务作用：在同一次组锁观察下采集消费责任、组提交及会话生命周期。
 // 参数说明：
 // - samples：目标指标聚合切片。
 // 返回：同一 Kafka 组的有界序列。已退役的分区不计入分配及暂停，实际未退出回调仍计量。
@@ -228,6 +272,7 @@ func (s *consumerState) appendConsumerMetrics(samples []metrics.Sample) []metric
 	s.mu.Lock()
 	health := s.snapshotLocked()
 	commits := s.commitMetrics
+	lifecycle := s.lifecycleMetrics
 	var ready, paused int
 	if s.readinessReason(health, ConsumerReadyRequirement{}) == ConsumerReadySatisfied {
 		ready = 1
@@ -278,7 +323,20 @@ func (s *consumerState) appendConsumerMetrics(samples []metrics.Sample) []metric
 	)
 	samples = appendKafkaCounter(samples, consumerCommitAttemptedMetric, labels, commits.attempted)
 	samples = appendKafkaCounter(samples, consumerCommitSucceededMetric, labels, commits.succeeded)
-	return appendKafkaCounter(samples, consumerCommitFailedMetric, labels, commits.failed)
+	samples = appendKafkaCounter(samples, consumerCommitFailedMetric, labels, commits.failed)
+	samples = appendKafkaCounter(samples, consumerSessionsMetric, labels, lifecycle.sessions)
+	samples = appendKafkaCounter(samples, consumerRestartsMetric, labels, lifecycle.restarts)
+	samples = appendKafkaCounter(samples, consumerReadyWaitsMetric, labels, lifecycle.readyWaits)
+	samples = appendKafkaCounter(samples, consumerReadyTimeoutMetric, labels, lifecycle.readyTimeouts)
+	if lifecycle.readyWaits != 0 {
+		samples = append(samples, metrics.Sample{
+			Name:   consumerReadyWaitMillisMetric,
+			Kind:   metrics.Gauge,
+			Labels: labels,
+			Gauge:  float64(lifecycle.lastReadyMillis),
+		})
+	}
+	return samples
 }
 
 // countActiveConsumerDeadLetters 业务作用：按整个物理来源清点仍存在的独立消费死信任务。

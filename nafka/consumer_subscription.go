@@ -184,6 +184,8 @@ func (s *consumerState) openNextConsumerSession() (bool, error) {
 		if !closed && current {
 			// 同一原 owner 已完成退出，只有仍为当前订阅的候选可以成为下一代实际组客户端。
 			s.client = client
+			incrementKafkaMetric(&s.lifecycleMetrics.sessions)
+			incrementKafkaMetric(&s.lifecycleMetrics.restarts)
 			s.retiring = false
 			s.subscriptionPending = false
 			s.mu.Unlock()

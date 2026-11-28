@@ -122,6 +122,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `commit_attempted_total` 在原生组位点提交通过成员门禁时计数。`commit_succeeded_total` 记录 broker 对应确认，`commit_failed_total` 记录结束后仍未获得确认的提交，包含结果未知。取消等待本身不改变提交的最终计数。
 
+`owner_session_started_total` 和 `owner_session_restarted_total` 记录实际交给原组的原生会话。`group_ready_total`、`group_ready_timeout_total` 和 `group_ready_wait_millis` 记录明确调用 `WaitReady` 的成功、超时和最后一次成功等待耗时。
+
 `Pause()` 暂停新的处理，等待已接纳调用结束。`Cancel()` 永久停止该次任务的准入，已经成功的调用仍完成持久确认。`Wait(ctx)` 等待实际回调、存储独占权和 Kafka 客户端全部退出。`Status()` 提供最后确认进度、错误及在途记录。
 
 `InspectDeadLetterTarget(ctx, topic)` 查询当前死信目标的实际保留策略。目标须采用 `cleanup.policy=delete`，且 `retention.ms` 和 `retention.bytes` 均为正值或 `-1`。返回证据绑定 broker 的集群 ID 与主题 ID。

@@ -2,6 +2,7 @@ package nafka
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -86,13 +87,21 @@ func (g *ConsumerGroup) WaitReady(ctx context.Context, requirement ConsumerReady
 	if err != nil {
 		return ConsumerReadyStatus{}, err
 	}
+	started := time.Now()
 	for {
 		s.mu.Lock()
 		status := s.readinessLocked(requirement)
 		failure, changed := s.failure, s.changed
+		waitErr := ctx.Err()
+		if errors.Is(waitErr, context.DeadlineExceeded) {
+			incrementKafkaMetric(&s.lifecycleMetrics.readyTimeouts)
+		} else if waitErr == nil && status.Ready() {
+			incrementKafkaMetric(&s.lifecycleMetrics.readyWaits)
+			s.lifecycleMetrics.lastReadyMillis = time.Since(started).Milliseconds()
+		}
 		s.mu.Unlock()
-		if err := ctx.Err(); err != nil {
-			return status, err
+		if waitErr != nil {
+			return status, waitErr
 		}
 		switch status.Reason {
 		case ConsumerReadySatisfied:

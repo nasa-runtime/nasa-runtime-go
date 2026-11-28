@@ -72,6 +72,8 @@ type ServerConfig struct {
 	HeartbeatTimeout    time.Duration // 心跳超时
 	MaxFrame            int           // 单条 NASA frame 内层 declared 上限(type+mode+payload)
 	MaxWSMessageBytes   int           // WS 单条 message 外层聚合上限(0 = 自动 4×(MaxFrame+4))
+	MaxConnections      int           // 两个入口共用的物理连接上限，零表示不限制。
+	MaxUnauthenticated  int           // 入站握手及实际业务鉴权的并发上限，零表示不限制。
 	OutboxCap           int           // 业务出站队列条数上限
 	OutboxMaxBytes      int           // 业务出站队列字节上限
 	Backpressure        BackpressurePolicy
@@ -89,6 +91,8 @@ func DefaultServerConfig() ServerConfig {
 		AuthTimeout:         5 * time.Second,
 		HeartbeatTimeout:    60 * time.Second,
 		MaxFrame:            16 * 1024 * 1024,
+		MaxConnections:      100_000,
+		MaxUnauthenticated:  4096,
 		OutboxCap:           256,
 		OutboxMaxBytes:      64 * 1024 * 1024,
 		Backpressure:        DropNew,
@@ -118,6 +122,7 @@ var (
 	errMaxFrameTooSmall        = &BuildError{"max_frame too small (< MinMaxFrame)"}
 	errWSMessageLimitTooSmall  = &BuildError{"max_ws_message_bytes must be >= max_frame + 4"}
 	errClusterReadyTimeout     = &BuildError{"cluster readiness timeout must be positive"}
+	errConnectionCapacity      = &BuildError{"connection limits cannot be negative"}
 )
 
 // ── Shared:框架内部共享状态 ───────────────────────────────────────────────
@@ -134,8 +139,10 @@ type shared struct {
 
 	handlerSem chan struct{} // Async handler 在飞并发上限(有界信号量;占位 = 抢 permit)
 
-	activeConns atomic.Int64 // 活跃连接计数(graceful shutdown 排空用)
-	bound       atomic.Bool  // 已由唯一运行句柄接管网络入口。
+	connectionMu         sync.Mutex
+	activeConns          int64
+	unauthenticatedConns int64
+	bound                atomic.Bool // 已由唯一运行句柄接管网络入口。
 
 	// ctx/cancel 全局取消:所有 accept/连接/writer/handler 循环 select 它,cancel 即退。
 	ctx    context.Context
@@ -257,6 +264,9 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	if b.config.ClusterReadyTimeout <= 0 {
 		return nil, errClusterReadyTimeout
 	}
+	if b.config.MaxConnections < 0 || b.config.MaxUnauthenticated < 0 {
+		return nil, errConnectionCapacity
+	}
 	if b.dataPublisher != nil && (b.notifier == nil || b.clusterNode == "" ||
 		!b.dataPublisher.MatchesControl(b.notifier, b.clusterNode)) {
 		// 先验证配对控制实例和身份，避免开放一个无法安全确认来源及回环的数据通道。
@@ -374,8 +384,14 @@ func (s *Server) Bind() (*RunningServer, error) {
 	return running, nil
 }
 
-// ActiveConns 当前活跃连接数。
-func (rs *RunningServer) ActiveConns() int64 { return rs.shared.activeConns.Load() }
+// ActiveConns 业务作用：观察已经接管、尚未关闭的实际 TCP 与 WebSocket 连接。
+// 参数说明: 无。
+// 返回：包括尚未完成协议握手的物理连接数。未接管或已关闭的连接不计入其中。
+func (rs *RunningServer) ActiveConns() int64 {
+	rs.shared.connectionMu.Lock()
+	defer rs.shared.connectionMu.Unlock()
+	return rs.shared.activeConns
+}
 
 // Registry 会话反查表。
 func (rs *RunningServer) Registry() *SessionRegistry { return rs.shared.registry }
@@ -438,13 +454,12 @@ func (sh *shared) acceptLoop(ln net.Listener) {
 			}
 			continue // 瞬时 accept 错误:继续
 		}
-		if sh.ctx.Err() != nil {
-			// 监听完成与取消可能同时到达，关闭优先，避免启动新鉴权会话。
-			_ = conn.Close()
-			return
+		admitted := sh.admitConnection(conn)
+		if admitted != nil {
+			sh.tasks.Go(func() {
+				sh.handleTCP(admitted)
+			})
 		}
-		sh.tasks.Add(1)
-		go sh.handleTCP(conn)
 	}
 }
 
@@ -463,7 +478,10 @@ func (sh *shared) serveWS(ln net.Listener) {
 		readTO = 30 * time.Second
 	}
 	srv := &http.Server{
-		Handler:           http.HandlerFunc(sh.wsHTTPHandler),
+		Handler: http.HandlerFunc(sh.wsHTTPHandler),
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, socketConnectionKey{}, conn)
+		},
 		ReadHeaderTimeout: handshakeTO, // 限定读完 Upgrade 请求头(=握手)的时间
 		ReadTimeout:       readTO,      // HTTP 阶段读总上界(WS 升级后不生效)
 	}
@@ -473,18 +491,30 @@ func (sh *shared) serveWS(ln net.Listener) {
 	defer stopClose()
 	// 关闭监听后在已跟踪的任务中回收尚未升级的 HTTP 连接。
 	defer srv.Close()
-	_ = srv.Serve(ln)
+	_ = srv.Serve(&socketAdmissionListener{
+		Listener: ln,
+		server:   sh,
+	})
 }
 
-// wsHTTPHandler 每个 WS HTTP 请求:按 path + ?EIO=4&transport=websocket 分流后升级。
-// 在 WaitGroup 内跟踪(graceful join)。对照 Rust handle_ws 的 upgrade 回调 + 分流。
+// wsHTTPHandler 业务作用：对已取得物理额度的 WebSocket 请求分类并升级。
+// 参数说明：
+// - w：本次 HTTP 升级响应入口。
+// - r：包含接受阶段物理连接凭据的请求。
+// 返回：无返回值。升级与认证共用原连接的期限，处理过程纳入关闭等待。
 func (sh *shared) wsHTTPHandler(w http.ResponseWriter, r *http.Request) {
-	sh.tasks.Add(1)
+	conn, ok := r.Context().Value(socketConnectionKey{}).(*admittedSocket)
+	if !ok || !conn.trackHandler() {
+		return
+	}
 	defer sh.tasks.Done()
-	sh.activeConns.Add(1)
-	defer sh.activeConns.Add(-1)
 
-	authDeadline := time.Now().Add(sh.config.AuthTimeout)
+	// 拒绝升级时关闭 HTTP 连接，避免失败请求持续占着未认证额度。
+	w.Header().Set("Connection", "close")
+	if !time.Now().Before(conn.authDeadline) {
+		http.Error(w, "upgrade timeout", http.StatusRequestTimeout)
+		return
+	}
 	path := r.URL.Path
 	// 探测 socket.io / engine.io v4:?EIO=4 且 transport=websocket(精确判定,不用子串 contains)。
 	isSio := isSocketIOQuery(r.URL.RawQuery)
@@ -501,7 +531,7 @@ func (sh *shared) wsHTTPHandler(w http.ResponseWriter, r *http.Request) {
 	c.SetReadLimit(int64(sh.config.wsMessageLimit())) // 外层 message 上限(粗粒度 DoS 保护)
 
 	if isSio {
-		sh.handleSocketIO(c, path, authDeadline)
+		sh.handleSocketIO(c, path, conn)
 		return
 	}
 	// NASA 原生 WS。
@@ -512,7 +542,7 @@ func (sh *shared) wsHTTPHandler(w http.ResponseWriter, r *http.Request) {
 	session := sh.newSession(TransportWS, ProtocolNasa, outbox)
 	session.setEndpoint(path) // WS:endpoint 来自 URL path
 	in := newWSInbound(sh.ctx, c, sh.config.MaxFrame, sh.config.HeartbeatTimeout)
-	sh.serve(in, session, authDeadline)
+	sh.serve(in, session, conn)
 	_ = c.CloseNow()
 }
 
@@ -642,24 +672,24 @@ func tryDecodeFromBuf(maxFrame int, buf []byte) (Frame, int, bool, error) {
 
 // ── TCP 接入 ───────────────────────────────────────────────────────────────
 
-// handleTCP TCP 连接生命周期。对照 Rust handle_tcp。
-func (sh *shared) handleTCP(conn net.Conn) {
-	defer sh.tasks.Done()
-	sh.activeConns.Add(1)
-	defer sh.activeConns.Add(-1)
-
-	// 连接级唯一鉴权 deadline:接入即起算。
-	authDeadline := time.Now().Add(sh.config.AuthTimeout)
-
+// handleTCP 业务作用：处理已获得接入额度的原生 TCP 会话。
+// 参数说明：
+// - conn：具备实际连接和未认证额度的 TCP 接入。
+// 返回：无返回值。会话结束时关闭原连接，实际在途鉴权独立归还其责任。
+func (sh *shared) handleTCP(conn *admittedSocket) {
+	defer conn.Close()
 	outbox := newOutbox(sh.config.OutboxCap, sh.config.OutboxMaxBytes, sh.config.Backpressure)
 	// writer goroutine:从 outbox 排空写到 conn(进 WaitGroup → graceful 等其 flush)。
 	sh.tasks.Add(1)
 	go sh.tcpWriterLoop(conn, outbox)
 
 	session := sh.newSession(TransportTCP, ProtocolNasa, outbox)
-	in := &tcpInbound{conn: conn, r: bufio.NewReader(conn), codec: NewFrameCodec(sh.config.MaxFrame)}
-	sh.serve(in, session, authDeadline)
-	_ = conn.Close()
+	in := &tcpInbound{
+		conn:  conn,
+		r:     bufio.NewReader(conn),
+		codec: NewFrameCodec(sh.config.MaxFrame),
+	}
+	sh.serve(in, session, conn)
 }
 
 // tcpWriterLoop writer goroutine:Outbox.Recv 排空写整帧字节到 conn。对照 Rust tcp_writer_task。
@@ -729,10 +759,14 @@ func isSocketIOQuery(query string) bool {
 
 // ── socket.io 接入 ────────────────────────────────────────────────────────
 
-// handleSocketIO socket.io / engine.io v4 连接生命周期。与 NASA serve 平行:
-// engine.io OPEN → sio CONNECT(auth)→ EVENT/PING/PONG 循环。出站经 outbox 走 WS Text。
-// 对照 Rust handle_socketio。
-func (sh *shared) handleSocketIO(c *websocket.Conn, path string, authDeadline time.Time) {
+// handleSocketIO 业务作用：在已升级连接上维护 Engine.IO 心跳、鉴权和事件路由。
+// 参数说明：
+// - c：已升级的 WebSocket 连接。
+// - path：升级使用的 HTTP 路径。
+// - conn：原物理连接的接入责任和鉴权期限。
+// 返回：无返回值。连接停止、握手超时或协议失败时结束本会话。
+func (sh *shared) handleSocketIO(c *websocket.Conn, path string, conn *admittedSocket) {
+	authDeadline := conn.authDeadline
 	outbox := newOutbox(sh.config.OutboxCap, sh.config.OutboxMaxBytes, sh.config.Backpressure)
 	sh.tasks.Add(1)
 	go sh.wsTextWriterLoop(c, outbox)
@@ -815,14 +849,22 @@ func (sh *shared) handleSocketIO(c *websocket.Conn, path string, authDeadline ti
 			return
 		}
 
-		if !sh.handleSioText(string(data), path, session, &authed, &lastSeen, authDeadline) {
+		if !sh.handleSioText(string(data), path, session, &authed, &lastSeen, conn) {
 			return
 		}
 	}
 }
 
-// handleSioText 处理一条 socket.io 入站文本帧。返回 false 表示连接应关闭。对照 Rust handle_sio_text。
-func (sh *shared) handleSioText(text, urlPath string, session *Session, authed *atomic.Bool, lastSeen *atomic.Int64, authDeadline time.Time) bool {
+// handleSioText 业务作用：按会话状态处理 Socket.IO 的认证、心跳和业务事件。
+// 参数说明：
+// - text：实际收到的 Socket.IO 文本帧。
+// - urlPath：默认命名空间使用的升级路径。
+// - session：当前的本地会话。
+// - authed：Socket.IO CONNECT 是否已经完成。
+// - lastSeen：该会话最近一次心跳观察。
+// - conn：原物理连接的鉴权责任。
+// 返回：可继续接收数据时为 true。协议失败、关闭或失去准入时为 false。
+func (sh *shared) handleSioText(text, urlPath string, session *Session, authed *atomic.Bool, lastSeen *atomic.Int64, conn *admittedSocket) bool {
 	// select 竞态兜底:closed 会话的任何入站包都不得继续刷新心跳/执行逻辑。
 	if session.IsClosed() {
 		return false
@@ -850,9 +892,11 @@ func (sh *shared) handleSioText(text, urlPath string, session *Session, authed *
 		}
 		session.setEndpoint(ep)
 		session.setSioNamespace(namespace) // 出站事件按此 namespace 成帧
-		req := &naws_proto.AuthRequest{Token: optStr(in.Token), Endpoint: optStr(ep)}
-		// authorize(同步调用 + deadline + shutdown 取消)。
-		result, ok := sh.runAuthorize(req, session, authDeadline)
+		req := &naws_proto.AuthRequest{
+			Token:    optStr(in.Token),
+			Endpoint: optStr(ep),
+		}
+		result, ok := sh.runAuthorize(req, session, conn)
 		if !ok {
 			session.sendControl([]byte(sioConnectError("auth timeout", namespace)))
 			return false
@@ -891,6 +935,8 @@ func (sh *shared) handleSioText(text, urlPath string, session *Session, authed *
 				return false
 			}
 			session.setAuthenticated(true)
+			// 身份和成功响应已经按顺序发布，释放未认证额度以便接管下一连接。
+			conn.authenticated()
 			sh.fireConnect(session)
 			if session.finishConnect() {
 				sh.fireDisconnect(session) // on_connect 期间被下线:补配对 disconnect
@@ -960,7 +1006,13 @@ func (sh *shared) newSession(transport Transport, protocol Protocol, outbox *Out
 	return newSession(newSessionID(), transport, protocol, outbox, sh.registry, sh.bridge, sh.config.MaxFrame)
 }
 
-func (sh *shared) serve(in inbound, session *Session, authDeadline time.Time) {
+// serve 业务作用：维护原生长连接的鉴权、事件分派和会话关闭责任。
+// 参数说明：
+// - in：当前物理连接上的原生帧输入。
+// - session：本连接独立管理的会话。
+// - conn：该连接接受时取得的鉴权额度和期限。
+// 返回：无返回值。关闭或协议退出时清理会话，鉴权成功才开放业务分派。
+func (sh *shared) serve(in inbound, session *Session, conn *admittedSocket) {
 	connDone := make(chan struct{})
 	defer close(connDone)
 
@@ -975,7 +1027,7 @@ func (sh *shared) serve(in inbound, session *Session, authDeadline time.Time) {
 	}()
 
 	defer sh.connCleanup(session)
-	if sh.runAuth(in, session, authDeadline) {
+	if sh.runAuth(in, session, conn) {
 		sh.dispatchLoop(in, session)
 	}
 }
@@ -990,12 +1042,20 @@ func (sh *shared) connCleanup(session *Session) {
 	session.closeOutbox()
 }
 
-// runAuthorize 调业务 authorize:同步执行,带连接级 deadline + shutdown 取消 + panic 隔离。
-// 返回 (结果, ok);ok=false 表示超时/取消。用 reader goroutine + select 替 tokio timeout_at。
-func (sh *shared) runAuthorize(req *naws_proto.AuthRequest, session *Session, authDeadline time.Time) (AuthResult, bool) {
+// runAuthorize 业务作用：在原连接期限内等待业务鉴权，并保留真实回调的退出责任。
+// 参数说明：
+// - req：已通过协议解码与端点校验的鉴权请求。
+// - session：提供只读鉴权上下文的会话。
+// - conn：持有实际未认证额度的物理连接。
+// 返回：期限内的业务结果及 true。超时、关闭或失去接入权时返回 false。
+func (sh *shared) runAuthorize(req *naws_proto.AuthRequest, session *Session, conn *admittedSocket) (AuthResult, bool) {
+	if !conn.beginAuthorize() {
+		return AuthResult{}, false
+	}
 	ctx := authContextFromSession(session)
 	resCh := make(chan AuthResult, 1)
 	go func() {
+		defer conn.finishAuthorize()
 		defer func() {
 			if r := recover(); r != nil {
 				resCh <- AuthFailResult("authorize panicked") // 回调 panic 隔离 → 当失败
@@ -1003,12 +1063,14 @@ func (sh *shared) runAuthorize(req *naws_proto.AuthRequest, session *Session, au
 		}()
 		resCh <- sh.authorize(req, ctx)
 	}()
-	// 【定时器泄漏修复】用 NewTimer + defer Stop 替 time.After:快速命中其它 case 时立即回收 Timer,
-	// 否则其 Timer 要到 authDeadline 才被 GC,高连接速率下堆积。
-	timer := time.NewTimer(time.Until(authDeadline))
+	timer := time.NewTimer(time.Until(conn.authDeadline))
 	defer timer.Stop()
 	select {
 	case res := <-resCh:
+		// 回执和截止信号可以同时到达，期限已失效时不能发布会话身份。
+		if sh.ctx.Err() != nil || !time.Now().Before(conn.authDeadline) {
+			return AuthResult{}, false
+		}
 		return res, true
 	case <-timer.C:
 		return AuthResult{}, false
@@ -1017,9 +1079,14 @@ func (sh *shared) runAuthorize(req *naws_proto.AuthRequest, session *Session, au
 	}
 }
 
-// runAuth 鉴权状态机。等 AUTH 帧 + authorize,受连接级 deadline 约束、可被 shutdown 取消。
-// 对照 Rust run_auth。返回 true=鉴权通过、可进分派循环。
-func (sh *shared) runAuth(in inbound, session *Session, authDeadline time.Time) bool {
+// runAuth 业务作用：在同一个连接期限内验证原生鉴权帧、端点代际和业务身份。
+// 参数说明：
+// - in：当前连接的原始鉴权帧输入。
+// - session：待注册并核对代际的会话。
+// - conn：在接收阶段已取得的鉴权额度与期限。
+// 返回：身份及响应成功发布后允许业务分派，超时、拒绝或失权时结束会话。
+func (sh *shared) runAuth(in inbound, session *Session, conn *admittedSocket) bool {
+	authDeadline := conn.authDeadline
 	if err := in.setReadDeadline(authDeadline); err != nil {
 		return false
 	}
@@ -1058,7 +1125,7 @@ func (sh *shared) runAuth(in inbound, session *Session, authDeadline time.Time) 
 	session.setEndpoint(ep)
 
 	// authorize(剩余 deadline 内,可被 shutdown 取消)。
-	result, ok := sh.runAuthorize(req, session, authDeadline)
+	result, ok := sh.runAuthorize(req, session, conn)
 	if !ok {
 		// 超时还是 shutdown?ctx.Done 优先判 shutdown。
 		if sh.ctx.Err() != nil {
@@ -1089,7 +1156,11 @@ func (sh *shared) runAuth(in inbound, session *Session, authDeadline time.Time) 
 	}
 	hbMs := sh.config.HeartbeatTimeout.Milliseconds()
 	sid := session.ID()
-	resp := &naws_proto.AuthResponse{OK: true, SessionID: &sid, HeartbeatTimeoutMs: hbMs}
+	resp := &naws_proto.AuthResponse{
+		OK:                 true,
+		SessionID:          &sid,
+		HeartbeatTimeoutMs: hbMs,
+	}
 	body, err := resp.Encode(naws_proto.VarintTlv)
 	if err != nil {
 		return false
@@ -1102,6 +1173,8 @@ func (sh *shared) runAuth(in inbound, session *Session, authDeadline time.Time) 
 		return false
 	}
 	session.setAuthenticated(true)
+	// 成功响应已排队，现可释放未认证额度，物理连接额度仍归当前会话。
+	conn.authenticated()
 	sh.fireConnect(session)
 	if session.finishConnect() {
 		sh.fireDisconnect(session) // on_connect 期间被下线:此刻补配对 disconnect

@@ -16,6 +16,8 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 | --- | --- |
 | `Addr` / `WSAddr` | TCP 默认 127.0.0.1:9090；空 WSAddr 不开 WebSocket |
 | `AuthTimeout` / `HeartbeatTimeout` | 默认 5 秒 / 60 秒 |
+| `MaxConnections` | 默认 100000。TCP 与 WebSocket 共享物理连接额度，零表示不限 |
+| `MaxUnauthenticated` | 默认 4096。覆盖未认证握手及连接关闭后仍在执行的鉴权，零表示不限 |
 | `ClusterReadyTimeout` | 默认 5 秒；决定监听准备阶段等待集群接收入口的总时限 |
 | `MaxFrame` | 默认 16 MiB，构建下限为 512 字节 |
 | `MaxWSMessageBytes` | 零时自动取 4×(MaxFrame+4)，显式值至少容纳一帧 |
@@ -23,7 +25,7 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 | `Backpressure` | 默认 DropNew，宿主按业务选择策略并观察结果 |
 | `MaxInflightHandlers` | Async handler 默认上限 4096 |
 
-这些字段通过 builder 显式设置，没有 `ws.*` YAML 自动接线。单帧和单队列上限不构成总连接或进程内存预算，见 [接收容量边界](docs/receive-budget.md)。
+这些字段通过 builder 显式设置，没有 `ws.*` YAML 自动接线。连接与鉴权额度在协议处理前检查。单帧、单队列和连接额度分别生效，进程内存还受其它缓冲与业务对象影响。见 [接收容量边界](docs/receive-budget.md)。
 
 ## 客户端与发送
 

@@ -2,13 +2,13 @@
 
 [中文](receive-budget.md) | [English](receive-budget.en.md)
 
-当前 Go 服务端分别限制单帧、WebSocket 外层 message、出站队列条数/字节和 Async handler 并发。上限字段与默认值见 [naws](../README.md)。
+服务端分别限制物理连接、未认证接入、单帧、WebSocket 外层 message、出站队列条数与字节，以及 Async handler 并发。上限字段与默认值见 [naws](../README.md)。
 
 ## 计量边界
 
 一个外层 WebSocket message 可以携带多个内部 frame，因此外层聚合字节与内部声明长度都需要约束。handler 并发上限不限制尚未进入 handler 的连接缓冲、认证等待者或业务保留的 payload 副本。
 
-当前没有 Rust 受管接收层的共享 retained-byte owner，也没有配置化的总连接/未认证连接准入上限。部署方应在代理、连接准入和业务层分别约束这些资源；不能用单帧 MaxFrame 估算整个进程最多占用同样的内存。
+TCP 和 WebSocket 都在读取协议前占用同一组连接额度。已认证会话保留物理连接额度，同时归还未认证额度。鉴权等待超时后，尚未退出的业务回调继续占用未认证额度，优雅关闭会等待回调退出。帧、连接和队列额度分别生效，业务保留的正文与其它资源需要独立预算。
 
 ## 结果与关闭
 

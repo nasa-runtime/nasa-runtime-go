@@ -373,12 +373,14 @@ func (c *Cluster) StartPresence(interval time.Duration) {
 	}()
 }
 
-// onReceived Notifier 收到对端 payload(也会收到自己发的)→ 防回环 + 目标过滤 + 本地分发。
-// 对照 Rust on_received。回调 panic 隔离:防 transport reader goroutine 被掀掉。
+// onReceived 业务作用：在解码集群控制或数据记录后核对来源代际并限制本地影响范围。
+// 参数说明：
+// - bytes：集群传输返回的有序事件正文。
+// 返回：无返回值。有效的控制事件可更新目录，有效的数据事件经目标筛选后交给本地发送器。
 func (c *Cluster) onReceived(bytes []byte) {
 	defer func() {
 		if r := recover(); r != nil {
-			_ = r // 回调/解码 panic 隔离(对齐 Rust catch_unwind 的精神)
+			_ = r // 隔离单条记录的处理失败，保持接收循环继续运行。
 		}
 	}()
 
@@ -395,12 +397,10 @@ func (c *Cluster) onReceived(bytes []byte) {
 	}
 	src := *ev.SourceNode
 
-	// 校验 source_incarnation(非空 + 纯 ASCII 十进制 + 正整数);非法/缺失一律拒绝(不 fail-open)。
-	// 【u128 越界修复】只做**字符串**校验,不再 ParseUint→uint64(避免对超 uint64 的合法对端 incarnation
-	// 误判非法而拒收其全部事件);后续按 compareIncarnation 做数值大小比较。
+	// 集群信封的代际使用最多 20 位 ASCII 十进制。任意宽度的值可能抬高共享围栏并阻断正常实例。
 	inc := strPtr(ev.SourceIncarnation)
-	if !validIncarnation(inc) {
-		return // 缺失/非法 incarnation:拒绝,不续命、不更新目录、不投递
+	if len(inc) > 20 || !validIncarnation(inc) {
+		return
 	}
 
 	nowLocal := nowMillis()

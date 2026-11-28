@@ -34,6 +34,8 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 
 `NewRedisNotifier` 接收宿主 Redis client；Cluster 需要稳定 nodeID 与本次实例的 Incarnation。实例身份不能在重启后复用以掩盖旧消息；presence 不是永远有效的成员事实。ClusterDegraded 决定集群未就绪是否允许继续绑定。
 
+集群通知信封使用最多 20 位的非零 ASCII 十进制代际。接收端按数值比较，迟到的旧实例不能刷新活跃时间或恢复该节点的订阅。
+
 观察 `ClusterStats`、Notifier 的 `Dropped()`/`XaddFailed()` 和发送结果。当前没有 Kafka notifier 或 Rust 的受管出站目录，不自动纳入 napp。
 
 ## Kafka 原文接入

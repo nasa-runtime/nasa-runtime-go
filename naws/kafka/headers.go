@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"nasa/nafka"
+	"nasa/naws"
 	proto "nasa/naws-proto"
 )
 
@@ -246,7 +247,7 @@ func (p *HeaderPolicy) normalizeIdentity(node, incarnation string) (string, erro
 	if !hasSource {
 		return "", nil
 	}
-	normalized, ok := parseSourceIncarnation(incarnation)
+	normalized, ok := naws.NormalizeSourceIncarnation(incarnation)
 	if !ok {
 		return "", ErrHeader
 	}
@@ -280,25 +281,6 @@ func parseMessageMode(value string) (proto.Mode, bool) {
 		}
 	}
 	return 0, false
-}
-
-// parseSourceIncarnation 业务作用：核对跨节点来源的非零十进制代际，保持完整范围以供后续 fencing。
-// 参数说明：
-// - value：已核对为文本的来源代际。
-// 返回：u128 范围内的标准十进制数字及 true，非法时无可用代际。
-func parseSourceIncarnation(value string) (string, bool) {
-	const max = "340282366920938463463374607431768211455"
-	value = strings.TrimPrefix(value, "+")
-	for index := 0; index < len(value); index++ {
-		if value[index] < '0' || value[index] > '9' {
-			return "", false
-		}
-	}
-	value = strings.TrimLeft(value, "0")
-	if value == "" || len(value) > len(max) || len(value) == len(max) && value > max {
-		return "", false
-	}
-	return value, true
 }
 
 // ConsumerRoute 业务作用：在指定 Kafka 数据主题上把有效原文路由与正文交给宿主。

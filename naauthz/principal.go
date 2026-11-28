@@ -79,17 +79,33 @@ func NewPrincipal(config PrincipalConfig) (*Principal, error) {
 // 参数说明: 无。
 // 返回：第一个非空白身份及true；匿名或仅空白身份返回空串及false，不据此重新认证或授予业务权限。
 func (p *Principal) AuthenticatedIdentity() (string, bool) {
+	value, prefix := p.authenticatedIdentity()
+	return value, prefix != ""
+}
+
+// NamespacedIdentity 业务作用：为持久化的请求身份区分已认证用户与客户端，避免相同文本取得同一请求名称空间。
+// 参数说明: 无。
+// 返回：sub 或 client 前缀及原身份。没有非空白身份时返回空值，不解析或重新验证凭据。
+func (p *Principal) NamespacedIdentity() (string, bool) {
+	value, prefix := p.authenticatedIdentity()
+	return prefix + value, prefix != ""
+}
+
+// authenticatedIdentity 业务作用：在保留身份来源的同时用同一判定优先选择原 subject。
+// 参数说明: 无。
+// 返回：原身份和固定来源前缀，匿名或仅空白身份返回两个空串。
+func (p *Principal) authenticatedIdentity() (string, string) {
 	if p == nil || p.state == nil {
-		return "", false
+		return "", ""
 	}
 	state := p.state
 	if state.hasSubject && strings.TrimSpace(state.subject) != "" {
-		return state.subject, true
+		return state.subject, "sub:"
 	}
 	if state.hasClient && strings.TrimSpace(state.clientID) != "" {
-		return state.clientID, true
+		return state.clientID, "client:"
 	}
-	return "", false
+	return "", ""
 }
 
 // Tenant 业务作用：保留原认证层交付的租户存在事实，避免空租户与未声明租户被合并。

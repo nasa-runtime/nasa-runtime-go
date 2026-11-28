@@ -144,6 +144,14 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 拒绝响应先于诊断，业务调用责任包含同步日志实际返回；Observe日志阻塞后请求已取消时不再进入业务。
 日志不记录路由模板、原URL、主体、scope或错误正文；真实响应I/O退出仍依赖宿主连接期限。
 
+## HTTP 幂等
+
+`NewIdempotencyLayer(store)` 用明确注入的 `naidempotency.IdempotencyStore` 协调请求占位和响应重放。对需要该能力的路由使用 `Wrap(IdempotencyRoute{Method: http.MethodPost, Pattern: "/orders/{id}"}, handler)`，并在认证与路由授权之后执行包装后的业务。未携带 `Idempotency-Key` 时照常进入业务。
+
+幂等键须恰好出现一次，长度为 1 至 190 个 ASCII 可见字节。带键请求使用已验证的租户和原主体，用户与客户端身份分属不同命名空间。指纹覆盖方法、匹配模板、原转义路径、原始查询、Content-Type 与最多 1 MiB 的正文。同一模板的不同实际资源不会互相重放。启用了端点加密的路由拒绝带幂等键的请求。
+
+只在存储确认首次占位后进入业务。请求执行中返回 409，复用相同键但指纹不同时返回 422，存储结果未知时返回 503。可重放的业务响应先按原租约确认，再写给真实客户端。响应正文最多 1 MiB，重放保留受限的安全头部。暂态或不支持重放的状态照常返回，原占位由存储合同保留。取消、业务异常或完成结果未知时也继续保留占位。[幂等存储](../naidempotency/README.md)
+
 ## 同目录 OpenAPI
 
 `NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。

@@ -14,6 +14,8 @@
 
 `NewSocketRedisServerComponent` 将长连接绑定到 `RedisSources` 中选定的原客户端。参与广播的节点使用同一 `Notifier.StreamKey`，各自声明稳定节点及当前代际。先确定 Redis Stream 游标，再等整个应用启动完成后开放监听。`<组件名>.listener` 观察该 Stream 的实际读写健康。应用先关闭长连接和订阅读写，等任务退出后再释放 Redis 来源。
 
+`NewSocketClientsInitializer` 为 Service 准备一组有名称的出站 TCP 客户端，可以独立于入站监听使用。每条连接必须实际完成认证；显式 `TokenSecret` 只能引用传入配置快照绑定的同代 `secret://ID` 材料。依赖初始化器通过 `LookupInitializerResource[ManagedSocketClient]` 按名称借用发送和观察能力。接流前客户端继续处理协议控制帧，业务事件受限暂存。应用开放时复验所有关键连接，成功后同时开启出站发送和事件交付。运行期 `ws-client:<名称>` 反映连接的实际认证状态；可选连接失联时服务降级，关键连接失联时暂停就绪，关键网络任务永久退出时应用停止。关闭进入保护后停止物理连接与重连，并等待已受理的回调和发送返回。
+
 `ConfigSnapshot.KafkaSourcePlan` 从同一份配置读取单来源 `kafka` 或命名来源表 `kafkas`。每个来源声明 `bootstrap_servers`、允许的 `topics` 和可选 `producer`，可通过 `producer.lanes` 覆盖独立通道的容量、超时或压缩。`kafka.enabled: false` 可单独关闭；多来源以映射键作为权威名称。计划在装配前核对全部声明，`Open(ctx)` 创建可统一关闭的 Kafka 来源目录。
 
 `security.protocol` 支持 `PLAINTEXT`、`SSL`、`SASL_SSL` 和 `SASL_PLAINTEXT`。SASL 来源配置 `sasl_mechanism`、`sasl_username` 和 `sasl_password`，TLS 来源可用 `ssl_ca_location` 指定私有 CA。mTLS 成对声明 `ssl_certificate_location` 和 `ssl_key_location`。客户端 PEM 私钥支持未加密 PKCS#8、RSA PKCS#1 和 EC SEC1。使用支持的加密 PKCS#8 私钥时还须配置 `ssl_key_password`。材料在计划准备时从本地路径读取并冻结，`Open(ctx)` 使用原计划的安全身份。

@@ -11,7 +11,18 @@ import (
 // - name：全应用唯一的128字节canonical名称，与宿主AttachReadiness目录共用名称和256项容量。
 // - policy：固定阈值、关键性及新鲜度，规则沿NewReadinessRegistry。
 // 返回：同代贡献者；登记事实先于日志，非法或晚到请求不发布部分项，日志仍属于当前阶段责任。
-func RegisterInitializerReadiness(scope *Scope, name string, policy ReadinessPolicy) (contributor ReadinessContributor, err error) {
+func RegisterInitializerReadiness(scope *Scope, name string, policy ReadinessPolicy) (ReadinessContributor, error) {
+	return registerInitializerReadiness(scope, name, validInitializerName(name), policy)
+}
+
+// registerInitializerReadiness 业务作用：让公开 Hosted 接口与内建资源共享当前阶段的就绪登记权限。
+// 参数说明：
+// - scope：当前 Hosted 阶段的实际作用域。
+// - name：业务或内建组件使用的确切证据名称。
+// - nameValid：相应来源的有界身份语法是否已验证。
+// - policy：阈值、关键性和新鲜度。
+// 返回：本代贡献者或阶段、身份、策略错误；实际登记与同步日志均计入阶段责任。
+func registerInitializerReadiness(scope *Scope, name string, nameValid bool, policy ReadinessPolicy) (contributor ReadinessContributor, err error) {
 	var admitted *initializerStageAccess
 	defer func() {
 		if admitted != nil {
@@ -32,7 +43,7 @@ func RegisterInitializerReadiness(scope *Scope, name string, policy ReadinessPol
 	if !access.hosted || access.supervisor == nil {
 		return ReadinessContributor{}, ErrInitializerMode
 	}
-	if !validInitializerName(name) || !validReadinessPolicy(policy) {
+	if !nameValid || !validReadinessPolicy(policy) {
 		return ReadinessContributor{}, ErrReadinessPlan
 	}
 	if err := access.ctx.Err(); err != nil {

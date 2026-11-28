@@ -64,24 +64,31 @@ func (g *Gate) Activation() <-chan struct{} {
 	return g.activated
 }
 
-// activate 业务作用：全部可失败启动完成后一次性开放共享准入。
+// publishActivation 业务作用：在宿主与关键连接共同确认启动资格时原子发布共享准入。
 // 参数说明: 无。
-// 返回：owner 已关闭时拒绝，成功时唤醒等待开放的循环。
-func (g *Gate) activate() error {
+// 返回：成功时返回观察序号并唤醒等待开放的循环；owner 已关闭时拒绝。本方法仅更新内存。
+func (g *Gate) publishActivation() (uint64, error) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	if g.closed {
-		g.mu.Unlock()
-		return ErrClosed
+		// 停止先取得保护后，迟到的依赖无法再次开放原应用。
+		return 0, ErrClosed
 	}
+	// 开放状态和通知使用同一把锁发布，收到通知的消费者才能取得同代业务资格。
 	g.open = true
 	close(g.activated)
 	g.revision++
-	revision := g.revision
-	g.mu.Unlock()
+	return g.revision, nil
+}
+
+// observeActivation 业务作用：观察已完成的准入发布，使日志延迟不持有依赖连接的状态锁。
+// 参数说明：
+// - revision：本次开放所保存的诊断序号。
+// 返回：无返回值。日志在全部启动保护范围释放后同步输出。
+func (g *Gate) observeActivation(revision uint64) {
 	if g.logger != nil {
 		g.logger.Info("application admission opened", "operation", "admission_open", "state_sequence", revision)
 	}
-	return nil
 }
 
 // stop 业务作用：先撤销共享业务资格，再允许各组件停止和排干。
@@ -137,6 +144,7 @@ type Application struct {
 	startupFacade    bool
 	stopAttempt      chan struct{}
 	startCancel      context.CancelFunc
+	startupGuards    []func(func() error) error
 	stopControl      sync.Mutex
 	stopRequested    chan struct{}
 	stopReason       StopReason
@@ -330,6 +338,12 @@ func (a *Application) Start(ctx context.Context) error {
 // - ctx：可被关闭请求取消的总启动 context。
 // 返回：准备、启动或最终准入错误，不隐藏部分初始化责任。
 func (a *Application) startPlan(ctx context.Context) error {
+	defer func() {
+		// 任一阶段提前失败时，也不再保留只用于最后发布的连接保护入口。
+		a.mu.Lock()
+		a.startupGuards = nil
+		a.mu.Unlock()
+	}()
 	for i, component := range a.plan {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -367,11 +381,8 @@ func (a *Application) startPlan(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	// 所有可失败步骤完成后再发布业务资格；关闭若先到达，旧应用不能再次开放。
-	return a.gate.activate()
+	return a.publishStartupAdmission(ctx)
 }
 
 // Shutdown 业务作用：先撤销全局准入，再持续排干和关闭；多次调用可观察同一关闭责任。

@@ -77,6 +77,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.ObjectStores; plan != nil {
+		if plan.snapshot == nil || plan.specs == nil {
+			return nil, ErrObjectStorePlan
+		}
+		guard, err := freezeFixedResourceReload(ctx, plan.snapshot, objectStoresConfigPath,
+			plan.SecretIDs(), objectStoreCredentialDigest, ErrObjectStoreSecret)
+		if err != nil {
+			return nil, err
+		}
+		guards = append(guards, guard)
+	}
 	return guards, nil
 }
 
@@ -220,6 +231,21 @@ func (g *fixedResourceReloadGuard) checkMaterials(ctx context.Context, candidate
 // 返回：独立摘要及存在性；无法读取原材料时拒绝，不输出正文或路径。
 func schemaRegistryCredentialDigest(ctx context.Context, snapshot *ConfigSnapshot, id string) ([sha256.Size]byte, bool, error) {
 	material, err := copyRegistrySecret(ctx, snapshot, id, maxSchemaRegistryMaterial)
+	if err != nil {
+		return [sha256.Size]byte{}, false, err
+	}
+	defer clear(material)
+	return sha256.Sum256(material), true, nil
+}
+
+// objectStoreCredentialDigest 业务作用：冻结命名对象已实际使用的启动材料比较证据，及时清除原副本。
+// 参数说明：
+// - ctx：同一次材料读取与比较的原预算。
+// - snapshot：有权读取原材料的固定代次。
+// - id：已经声明启用的对象认证材料身份。
+// 返回：独立摘要、存在性或固定材料错误，不保留永久正文。
+func objectStoreCredentialDigest(ctx context.Context, snapshot *ConfigSnapshot, id string) ([sha256.Size]byte, bool, error) {
+	material, err := copyObjectCredential(ctx, snapshot, id, 8192)
 	if err != nil {
 		return [sha256.Size]byte{}, false, err
 	}

@@ -138,6 +138,30 @@ http_clients:
 
 启用的名称在应用启动时固定。文件候选变更名称集合时拒绝整帧；同一名称下新地址、限额和 TLS 材料都准备成功后才一起发布。停止应用撤销其名称的业务准入并等待已接纳的请求。连接池的两代容量随受管发布槽管理，旧代没有真实退出时拒绝继续换代。[出站 TLS 材料](../nasecret-http/README.md)
 
+## 命名对象存储
+
+`object_stores` 把原 S3 连接、bucket、访问凭据、对象容量与就绪证据绑定到应用启动时启用的名称。
+
+```yaml
+object_stores:
+  reports:
+    enabled: true
+    provider: s3
+    endpoint: https://storage.example.org/api
+    bucket: reports-private
+    region: us-east-1
+    access_key: secret://reports/access
+    secret_key: secret://reports/key
+    health_probe: head_bucket
+    critical: true
+```
+
+用 `ConfigSnapshot.ObjectStoresPlan(ctx)` 获得声明。宿主用计划的 `SecretIDs` 授权确切材料来源，再从绑定同代材料的快照创建实际计划。可用 `session_token` 引用一份可选会话凭据。每份配置最多 64 个名称，省略 `enabled` 时禁用。校验摘要默认开启，请求期限默认 10 秒且最多 300 秒，单对象容量默认 16 MiB 且最多 256 MiB。
+
+`head_bucket` 在接流前验证真实 bucket，Service 每 15 秒独立刷新一次，单次探测最多 5 秒。关键来源故障撤销应用就绪。`on_request` 供非关键来源使用，首次实际对象操作前健康状态为降级。通过计划的 `Initializer()` 配置 Service，有限 Batch 用 `BatchInitializer()` 做声明要求的首次检查。
+
+`Application.ObjectStore(name)` 或依赖初始化器的 `LookupObjectStore(scope, name)` 只开放对象业务方法。应用停机后旧句柄拒绝新请求，已经接纳的对象操作继续使用原池。将实际计划填入 `FileConfigRequestStartupResources.ObjectStores` 时，配置段或已用材料变化需要重启，受管重载保留原发布代次。[S3 对象接口](../naobject/README.md)
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

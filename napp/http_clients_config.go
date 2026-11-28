@@ -112,13 +112,13 @@ func parseNamedHTTPSPlan(name string, value any) (namedHTTPSPlan, bool, error) {
 		case "enabled":
 			enabled, ok = raw.(bool)
 		case "base_url":
-			base, ok = optionalHTTPSString(raw)
+			base, ok = optionalConfigString(raw)
 		case "certificate":
-			certificate, ok = optionalHTTPSString(raw)
+			certificate, ok = optionalConfigString(raw)
 		case "private_key":
-			privateKey, ok = optionalHTTPSString(raw)
+			privateKey, ok = optionalConfigString(raw)
 		case "trust":
-			trust, ok = optionalHTTPSString(raw)
+			trust, ok = optionalConfigString(raw)
 		case "request_timeout_ms":
 			if raw != nil {
 				timeout, ok = configUnsigned(raw)
@@ -182,11 +182,11 @@ func parseNamedHTTPSPlan(name string, value any) (namedHTTPSPlan, bool, error) {
 	return plan, true, nil
 }
 
-// optionalHTTPSString 业务作用：按可选配置合同读取地址或引用，区分空字符串和未声明的值。
+// optionalConfigString 业务作用：按可选配置合同读取地址或引用，区分空字符串和未声明的值。
 // 参数说明：
 // - value：YAML 求值后的原节点。
 // 返回：节点为 null 时不提供值，文本按原样提供，其他类型拒绝。
-func optionalHTTPSString(value any) (*string, bool) {
+func optionalConfigString(value any) (*string, bool) {
 	if value == nil {
 		return nil, true
 	}

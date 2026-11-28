@@ -47,7 +47,7 @@ func (g *ConsumerGroup) Seek(ctx context.Context, partition ConsumerPartition, o
 			coordinate: partition,
 			value:      offset,
 		},
-	})
+	}, nil)
 }
 
 // SeekOffsets 业务作用：在同一当前 owner 内定位多条分区，并以同一预算验证全部绝对位置。
@@ -64,8 +64,9 @@ func (g *ConsumerGroup) SeekOffsets(ctx context.Context, offsets map[ConsumerPar
 // - ctx：本次全部核验与等待共用的调用方范围。
 // - mode：全部分区使用的同一原生位置选择。
 // - targets：独立的分区及绝对值或时间。
+// - owner：逐分区计划冻结的原成员，普通定位为空。
 // 返回：原 owner 的定位终态。取消先于发布时撤销整个向量。
-func (g *ConsumerGroup) seekConsumerTargets(ctx context.Context, mode consumerSeekMode, targets []consumerSeekTarget) error {
+func (g *ConsumerGroup) seekConsumerTargets(ctx context.Context, mode consumerSeekMode, targets []consumerSeekTarget, owner *consumerControlOwner) error {
 	if g == nil || g.state == nil {
 		return ErrClosed
 	}
@@ -88,6 +89,11 @@ func (g *ConsumerGroup) seekConsumerTargets(ctx context.Context, mode consumerSe
 	defer stop()
 
 	s.mu.Lock()
+	if !s.matchesControlOwner(owner) {
+		// 混合控制报告的坐标只能由冻结成员执行，排队前不得改绑到后继会话。
+		s.mu.Unlock()
+		return ErrConsumerAssignment
+	}
 	job := &consumerSeek{
 		ctx:        budget,
 		mode:       mode,

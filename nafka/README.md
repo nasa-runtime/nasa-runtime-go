@@ -152,6 +152,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `SeekToBeginning` 和 `SeekToEnd` 分别使用当前保留起点和事务可见末尾。`SeekToTimestamp` 使用各分区的 Unix 毫秒时间，broker 明确无匹配时定位到该分区的稳定末尾。`SeekToCommitted` 查询组已稳定提交的位点，任一目标无历史时返回 `ErrConsumerSeekCommitMissing` 并维持原位置。
 
+`ControlPartitions(ctx, actions)` 在组句柄上接受各分区独立的暂停、恢复和定位操作。也可通过 `Source.ControlPartitions(ctx, group, actions)` 控制已由该来源持有的确切组。先验证全部声明，再在同一成员和总时限内按主题与分区顺序执行。报告分别保留已知成功、明确未应用及失权目标。先前已应用的分区保留其结论，冻结成员失权后拒绝其余目标。查询取消与本地游标发布使用同一锁，报告生成后，迟到的查询结果不能再应用。
+
 普通订阅组遇到确定的临时会话故障时，先撤销旧分配，等待旧会话的提交、死信和业务回调实际结束，再重建连接。原组句柄保持有效，等待期间就绪为 `ConsumerReadyRecovering`。重建优先使用 Kafka 的实际提交。使用 `ConsumerLatest` 时，首次以实际主题代次和已提交数据末尾冻结无提交分区的起点，之后没有提交仍从原位置接续，未确认记录可能再次交付。恢复预算和退避可用 `ConsumerConfig.Recovery` 配置，默认五分钟内至多十次，基准退避从三秒递增至一分钟。预算耗尽返回 `ErrConsumerRecoveryExhausted`。认证、权限、无效位点或提交结果未知会停止原组。
 
 启用 `ConsumerRecoveryConfig.AllowOperatorRestart` 后，临时故障耗尽恢复额度会在排干后保留原组句柄。此时可调用 `Restart()` 接受一轮新的恢复预算，用 `WaitReady` 等待实际重新入组。永久错误或提交结果未知会终止原组。

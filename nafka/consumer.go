@@ -715,6 +715,15 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 			}
 			return ErrConsume
 		}
+		if s.seeking != nil {
+			// 定位可能在本次入队前已登记。等待下一次通知前接管该命令，避免满队列等不到已发出的唤醒。
+			s.mu.Unlock()
+			if s.applyPendingConsumerSeek(&coordinate) {
+				// 原生游标已经替换，旧游标持有但未入队的原文不能重新进入该分区。
+				return nil
+			}
+			continue
+		}
 		if len(s.queue)+s.batchDecodeRecords < s.config.MaxRecords &&
 			size <= s.config.MaxBytes-s.bytes-s.batchDecodeBytes &&
 			(s.keyPrefetch == 0 || s.pending < s.config.MaxPending) {
@@ -754,10 +763,6 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 		case <-s.ctx.Done():
 			return nil
 		case <-changed:
-		}
-		if s.applyPendingConsumerSeek(&coordinate) {
-			// 绝对定位已接管这个分区，旧 cursor 已拉出但尚未入队的记录不能重新插入。
-			return nil
 		}
 	}
 }

@@ -69,7 +69,7 @@ func (g *ConsumerGroup) seekConsumerPartitions(ctx context.Context, mode consume
 	for _, coordinate := range partitions {
 		targets = append(targets, consumerSeekTarget{coordinate: coordinate})
 	}
-	return g.seekConsumerTargets(ctx, mode, targets)
+	return g.seekConsumerTargets(ctx, mode, targets, nil)
 }
 
 // seekConsumerMap 业务作用：为绝对位置或时间定位冻结各目标的独立值，由原 owner 统一执行。
@@ -89,7 +89,7 @@ func (g *ConsumerGroup) seekConsumerMap(ctx context.Context, mode consumerSeekMo
 			value:      value,
 		})
 	}
-	return g.seekConsumerTargets(ctx, mode, targets)
+	return g.seekConsumerTargets(ctx, mode, targets, nil)
 }
 
 // selectSeekOffsets 业务作用：将业务选择解析为同一物理范围上的绝对位置，明确区分未提交与时间无匹配。

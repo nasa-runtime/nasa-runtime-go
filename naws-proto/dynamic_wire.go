@@ -3,7 +3,7 @@ package naws_proto
 // Encode 业务作用：按计划选定的固定模式编码完整动态业务对象。
 // 参数说明：
 // - object：包含精确字段且在本次调用期间保持稳定的动态对象。
-// 返回：独立 JSON_BYTES、VARINT_TLV 或 BITPACK_TLV 业务区；值不合法或超限时不返回部分正文。
+// 返回：当前模式的独立业务区；值不合法或超限时不返回部分正文。
 func (p *SchemaPlan) Encode(object SchemaObject) ([]byte, error) {
 	if p == nil || p.state == nil {
 		return nil, ErrSchemaPlan
@@ -11,10 +11,10 @@ func (p *SchemaPlan) Encode(object SchemaObject) ([]byte, error) {
 	switch p.state.mode {
 	case JsonBytes:
 		return p.ExportJSON(object)
-	case VarintTlv, BitpackTlv:
+	case VarintTlv, BitpackTlv, FastFixed:
 		return p.encodeBinary(object)
 	default:
-		return nil, &ErrUnsupported{Mode: "dynamic binary mode"}
+		return nil, ErrSchemaPlan
 	}
 }
 
@@ -32,11 +32,11 @@ func (p *SchemaPlan) Decode(body []byte) (SchemaObject, error) {
 	switch p.state.mode {
 	case JsonBytes:
 		return p.ImportJSON(body)
-	case VarintTlv, BitpackTlv:
+	case VarintTlv, BitpackTlv, FastFixed:
 		budget := p.state.limits.MaxValues
 		return p.state.readBinaryObject(body, &budget)
 	default:
-		return nil, &ErrUnsupported{Mode: "dynamic binary mode"}
+		return nil, ErrSchemaPlan
 	}
 }
 
@@ -73,10 +73,14 @@ func (p *SchemaPlan) encodeBinary(object SchemaObject) ([]byte, error) {
 // - budget：跨整个读取的实际值数额度。
 // 返回：当前布局解码的独立对象；非法位图、标签或字段类型拒绝。
 func (p *compiledSchema) readBinaryObject(body []byte, budget *int) (SchemaObject, error) {
-	if p.mode == BitpackTlv {
+	switch p.mode {
+	case BitpackTlv:
 		return p.readPackedObject(body, budget)
+	case FastFixed:
+		return p.readFixedObject(body, budget)
+	default:
+		return p.readTaggedObject(body, budget)
 	}
-	return p.readTaggedObject(body, budget)
 }
 
 // completeWireObject 业务作用：在字节读取成功后补齐原 schema 的缺省字段并核对非空承诺。
@@ -131,13 +135,19 @@ func (p *compiledSchema) writeBinaryObject(object SchemaObject, writer *schemaBi
 			}
 			continue
 		}
-		if p.mode == VarintTlv {
+		switch p.mode {
+		case VarintTlv:
 			key := uint64(definition.Tag)<<3 | definition.Type.wireType()
 			if err := writer.writeVarint(key); err != nil {
 				return err
 			}
-		} else {
+		case BitpackTlv:
 			bitmap |= uint64(1) << index
+		case FastFixed:
+			if err := writeSchemaFixed(definition.Type.Kind, value, writer, budget); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := field.writeWireValue(definition.Type, value, writer, budget); err != nil {
 			return err

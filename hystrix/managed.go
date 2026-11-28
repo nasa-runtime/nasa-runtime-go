@@ -17,9 +17,11 @@ var (
 	ErrManagedObserver      = errors.New("hystrix: managed observer exited abnormally")
 )
 
-// ManagedRuntimeOptions 给一个命令代次配置固定目录容量。
+// ManagedRuntimeOptions 给一个命令代次配置固定目录容量、隔离规则和应用路径前缀。
 type ManagedRuntimeOptions struct {
 	MaxCommands int
+	Isolation   []IsolationRule
+	ContextPath string
 }
 
 // ManagedRuntimeSnapshot 记录命令目录、真实在途活动以及两层退出证据。
@@ -40,6 +42,7 @@ type managedRuntimeState struct {
 	mu           sync.Mutex
 	limit        int
 	commands     map[string]*Command
+	routes       *isolationTable
 	active       int
 	stopped      bool
 	observerErr  error
@@ -59,14 +62,24 @@ var managedCommandOwner *managedRuntimeState
 
 // StartManagedRuntime 业务作用：独占当前进程的命令目录并建立一个集中周期观测循环。
 // 参数说明：
-// - options：目录容量，零使用 256，显式容量为 1 至 4096。
+// - options：目录容量、固定隔离规则与上下文路径。容量为零使用 256，显式容量为 1 至 4096。
 // 返回：当前代唯一 owner。已有独立命令、隔离配置或另一代尚未实际退出时拒绝。
 func StartManagedRuntime(options ManagedRuntimeOptions) (*ManagedRuntime, error) {
 	limit := options.MaxCommands
 	if limit == 0 {
 		limit = 256
 	}
-	if limit < 1 || limit > 4096 {
+	if limit < 1 || limit > 4096 || len(options.Isolation) > limit || len(options.ContextPath) > 512 ||
+		options.ContextPath != "" && !strings.HasPrefix(options.ContextPath, "/") {
+		return nil, ErrManagedConfiguration
+	}
+	for _, rule := range options.Isolation {
+		if len(rule.Pattern) > 512 || rule.MaxConcurrent > 65_536 || rule.TimeoutMs > 3_600_000 {
+			return nil, ErrManagedConfiguration
+		}
+	}
+	table, _, err := prepareIsolation(options.Isolation, options.ContextPath)
+	if err != nil {
 		return nil, ErrManagedConfiguration
 	}
 	registryMu.Lock()
@@ -78,13 +91,16 @@ func StartManagedRuntime(options ManagedRuntimeOptions) (*ManagedRuntime, error)
 	state := &managedRuntimeState{
 		limit:        limit,
 		commands:     make(map[string]*Command),
+		routes:       table,
 		stop:         make(chan struct{}),
 		idle:         make(chan struct{}),
 		observerDone: make(chan struct{}),
 		done:         make(chan struct{}),
 	}
-	// 没有旧归属时才一次性发布本代，后续新命令同时检查同一代准入。
+	// 规则完整后与命令目录一起安装，在线请求只能取得已经固定完整的本代隔离表。
+	table.owner = state
 	managedCommandOwner = state
+	isolation.Store(&isolationState{table: table})
 	registryMu.Unlock()
 	go state.observe()
 	go state.retire()
@@ -320,6 +336,8 @@ func (s *managedRuntimeState) retire() {
 		// 全部正文、构造与观察完成后，先注销命令再允许其它代次安装。
 		registry = nil
 		clear(s.commands)
+		s.routes.commands.Clear()
+		isolation.Store(nil)
 		managedCommandOwner = nil
 	}
 	close(s.done)

@@ -30,6 +30,8 @@
 
 `StartManagedRuntime` 独占进程级命令目录和集中周期观察。目录默认 256 项，可配置为 1 至 4096。`runtime.Command(options)` 按原名称注册命令，重复或超量返回错误。现有 `NewCommand` 和 `Middleware` 在受管期间同样归入当前目录。受管入口拒绝的命令在执行时返回错误或 HTTP 503。
 
+`ManagedRuntimeOptions.Isolation` 与 `ContextPath` 固定本代路由规则。命中规则后，已匹配的 chi 业务模板拥有独立的并发与统计，缺少宿主模板时使用规则模式。同一模板内的动态 ID 共用一个命令。`runtime.Dispatch(next)` 固定当前代，`Dispatch(next)` 每次请求取得当时的全局表。运行时关闭时，已保存的原代入口返回 503。受管规则路径最多 512 字节，每条规则最多 65536 个并发及 3600000 毫秒等待。
+
 `runtime.StopAdmission()` 永久撤销本代新命令和业务准入。`runtime.Close(ctx)` 等待已接纳的正文、终态日志、构造和周期任务真实结束，再注销指标目录。关闭等待超时后可继续等待，下一代在原代排干前拒绝安装。旧句柄始终绑定原代。
 
 独立命令的 `Command.Stop()` 通知自己的周期日志任务停止，`WaitLogs(ctx)` 可重复等待该任务和停止、完成事件实际退出。受管命令的 `WaitLogs(ctx)` 观察原代集中任务，整体排干由运行时负责。滚动响应结果统计反映等待者观察，真实执行并发单独计量。指标流的接入见 [stream.go](stream.go)，管理端点应由宿主限制访问。

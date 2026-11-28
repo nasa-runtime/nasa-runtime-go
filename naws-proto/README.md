@@ -1,6 +1,6 @@
 # naws-proto
 
-长连接的消息与控制结构编解码，以及独立有界的FAST_FIXED primitive布局计划。导入 `nasa/naws-proto`，Go package 标识符为 `naws_proto`。本组件不建立网络连接，也不执行鉴权。
+长连接的消息与控制结构编解码，以及有界的动态 schema 编译和 FAST_FIXED primitive 布局。导入 `nasa/naws-proto`，Go package 标识符为 `naws_proto`。网络连接与鉴权由宿主负责。
 
 ## 模式与结构
 
@@ -64,6 +64,12 @@ Decode要求准确固定长度并验证整个对象，非法布尔、截断、�
 Size只交付布局长度，不证明任意同长度字节已通过校验。ErrFixedSchema、ErrFixedValue、ErrFixedLength和ErrLengthExceeds保持固定失败分类，不包含原schema或业务值。
 计划和值的默认fmt、JSON及slog不展开原描述或标量；显式读取通过Descriptor和类型化getter完成。
 此入口只提供定宽primitive业务区，无JSON导入导出、嵌套对象、远程schema目录或任意用户结构生成器，不改变宿主网络帧、协商或认证责任。
+
+## 动态目录编译
+
+`CompileSchemaPlan` 从宿主提供的封闭 `SchemaDescriptor` 目录选定一个根对象和一种模式。对象字段及对象列表只能引用同一目录的定义。编译检查引用环、重复名称与 tag、枚举成员、字段额度、引用深度和累计展开字段数。复用同一个对象定义的多条引用各自计入展开额度。
+
+`Descriptor` 交付按 tag 排序的根定义副本，包括独立的枚举与集合元素定义。`FixedSize` 为符合 FAST_FIXED 合同的计划给出精确布局字节数。目录最多 1024 项，单对象最多 256 个字段，BITPACK_TLV 单对象最多 64 个字段。深度、总字段数、消息字节和动态值数量由 `SchemaLimits` 指定。
 
 ## 空值与所有权
 

@@ -97,7 +97,7 @@ func DefaultFixedField(tag uint32, name string, kind FixedKind) FixedFieldDescri
 // - limits：完整正预算，字段最多65536、消息最多64MiB、动态值最多1000000。
 // 返回：按tag升序的独立计划；重复/非法字段、可空或变量类型、预算或完整长度不成立均无部分计划，无IO或后台任务。
 func NewFixedPlan(schema FixedSchemaDescriptor, limits FixedLimits) (*FixedPlan, error) {
-	if limits.MaxFields <= 0 || limits.MaxFields > 65536 || limits.MaxMessageBytes <= 0 || limits.MaxMessageBytes > 64<<20 || limits.MaxValues <= 0 || limits.MaxValues > 1000000 || !fixedName(schema.SchemaID) || len(schema.Fields) > 256 || len(schema.Fields) > limits.MaxFields {
+	if limits.MaxFields <= 0 || limits.MaxFields > 65536 || limits.MaxMessageBytes <= 0 || limits.MaxMessageBytes > 64<<20 || limits.MaxValues <= 0 || limits.MaxValues > 1000000 || !schemaNameValid(schema.SchemaID) || len(schema.Fields) > 256 || len(schema.Fields) > limits.MaxFields {
 		return nil, ErrFixedSchema
 	}
 	fields := make([]FixedFieldDescriptor, len(schema.Fields))
@@ -106,7 +106,7 @@ func NewFixedPlan(schema FixedSchemaDescriptor, limits FixedLimits) (*FixedPlan,
 	size := 0
 	for index, field := range schema.Fields {
 		width := field.Type.Kind.width()
-		if width == 0 || field.Nullable || field.Tag == 0 || field.Tag > math.MaxInt32 || !fixedName(field.Name) || field.MaxBytes <= 0 || field.MaxBytes > limits.MaxMessageBytes || field.MaxElements <= 0 || field.MaxElements > limits.MaxValues {
+		if width == 0 || field.Nullable || field.Tag == 0 || field.Tag > math.MaxInt32 || !schemaNameValid(field.Name) || field.MaxBytes <= 0 || field.MaxBytes > limits.MaxMessageBytes || field.MaxElements <= 0 || field.MaxElements > limits.MaxValues {
 			return nil, ErrFixedSchema
 		}
 		_, nameExists := indices[field.Name]
@@ -141,11 +141,11 @@ func NewFixedPlan(schema FixedSchemaDescriptor, limits FixedLimits) (*FixedPlan,
 	}}, nil
 }
 
-// fixedName 业务作用：限制声明身份的完整字节及字符范围，保留跨语言协议原文而不引入隐式别名。
+// schemaNameValid 业务作用：限制声明身份的完整字节及字符范围，保留跨语言协议原文而不引入隐式别名。
 // 参数说明：
 // - value：原schema或字段名字。
 // 返回：非空、最多128字节、合法UTF8且无Unicode控制字符时true；空白本身不被自动改写。
-func fixedName(value string) bool {
+func schemaNameValid(value string) bool {
 	return value != "" && len(value) <= 128 && utf8.ValidString(value) && !strings.ContainsFunc(value, unicode.IsControl)
 }
 

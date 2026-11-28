@@ -102,7 +102,7 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 HTTPS 可通过 `SchemaRegistryTLS` 配置私有 CA，以及包含证书链和一个未加密 PKCS#8 私钥的客户端身份。显式 CA 替换系统信任集合，每次连接仍验证服务端主机名。
 
-Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享同一个 LRU 条目上限。同一个 ID 的并发查询共享一次实际 HTTP 请求，取消单个调用只归还它的等待额度。`PendingLookups` 统计查询等待者，`InFlight` 统计仍在执行的独立查询和控制请求。关闭后拒绝新查询和迟到的缓存发布，并保留已经取得的 HTTP 责任直到退出。
+Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享同一个 LRU 条目上限。同一个 ID 的并发查询共享一次实际 HTTP 请求，取消单个调用只归还它的等待额度。`PendingLookups` 统计查询等待者，`InFlight` 统计仍在执行的独立查询和控制请求。`StopAdmission` 同步拒绝新操作与迟到的缓存发布，`Close` 等待已经取得的 HTTP 责任全部退出。
 
 `IsCompatible` 查询候选 schema 对指定正版本或 `latest` 的兼容性。只有明确开启 `AutoRegister` 才能通过 `Register` 写入候选定义。等待结束或未取得确认时，写操作可能已被 Registry 接受，结果不能用于直接重发。
 

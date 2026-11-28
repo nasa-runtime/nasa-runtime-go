@@ -60,6 +60,14 @@ ws_clients:
 
 每个启用的 Kafka 来源持续更新 `kafka.<来源名>` 就绪项。`Application.IsReady`、`Application.Snapshot().Ready` 和 `Application.Admit` 都核对此证据。受管消费组重新分配时，原要求全部恢复后才重新接流。消费组意外退出会触发原应用停机。只生产的来源通过独立只读连接按期查验集群元数据，也可在 `container.readiness.producer_probe_topic` 指定一个已声明主题。`container.monitor_interval_ms` 默认 500，范围 100 至 10000 毫秒，超过三个周期没有新证据时应用撤销就绪。停机取消在途探测并等待任务退出。
 
+## 命名 Schema Registry
+
+`NewSchemaRegistriesInitializer` 为 Service 或有限 Batch 准备最多 64 个独立的 Confluent Registry。每个名称关联自己的基址、认证、预算和缓存。准备阶段核对配置与 TLS 材料，HTTP 请求由业务操作发起。使用 `nafka.DefaultConfluentRegistryOptions` 得到默认预算，并对确实需要注册的名称显式启用 `AutoRegister`。
+
+Service 通过 `Application.SchemaRegistry(name)` 按确切名称取得查询与控制接口。依赖初始化器可声明 `SchemaRegistriesInitializer` 并通过 `LookupInitializerResource[nafka.SchemaRegistryClient]` 取得同代句柄，由运行期在业务准入开放后使用。停机时所有名称停止接单，应用继续等待已接受的 HTTP 请求和方法退出，包括调用人已取消等待的请求。注册未得到远端确认时，结果可能未知。[Schema Registry 客户端](../nafka/README.md)
+
+## 应用资源与业务准入
+
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。
 
 `NewRedisSourcesComponent` 管理宿主提供的命名 Redis 客户端。各来源先完成实际 `PING`，依赖组件通过 `RedisSourcesResource` 借用 `RedisSources` 并使用 `Use` 按确切名称执行同步命令。应用开放后分别更新来源健康，单来源失败可以观察到降级。停机撤销新操作，等原回调退出后才关闭设置 `CloseClient` 的客户端。

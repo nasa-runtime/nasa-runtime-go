@@ -237,8 +237,23 @@ func (r *ConfluentSchemaRegistry) Close(ctx context.Context) error {
 	if ctx == nil {
 		return ErrSchemaRegistryConfig
 	}
+	r.StopAdmission()
+	if err := waitDone(ctx, r.lookups.done); err != nil {
+		return err
+	}
+	return r.lookups.closeErr
+}
+
+// StopAdmission 业务作用：立即撤销 Registry 的请求和缓存发布权限，并接管原 HTTP 调用的收尾。
+// 参数说明: 无。
+// 返回：无返回值；重复调用不创建新的关闭过程，实际退出由 Close 等待。
+func (r *ConfluentSchemaRegistry) StopAdmission() {
+	if r == nil || r.client == nil {
+		return
+	}
 	lookups := &r.lookups
 	lookups.mu.Lock()
+	defer lookups.mu.Unlock()
 	if !lookups.closed {
 		// 先同锁关闭后续登记及缓存，再等待已经登记的原轮次，避免迟到的成功恢复旧定义。
 		lookups.closed = true
@@ -247,11 +262,6 @@ func (r *ConfluentSchemaRegistry) Close(ctx context.Context) error {
 		close(lookups.stopping)
 		go r.drainSchemaRegistry()
 	}
-	lookups.mu.Unlock()
-	if err := waitDone(ctx, lookups.done); err != nil {
-		return err
-	}
-	return lookups.closeErr
 }
 
 // drainSchemaRegistry 业务作用：让单一关闭过程持有实际查询和连接池直到退出。

@@ -63,7 +63,7 @@ func NewPassthroughConsumerRoute(topic, event string, handle func(context.Contex
 		return ConsumerRoute{}, ErrConfig
 	}
 	invoke := func(ctx context.Context, record ConsumerRecord, _ WireRoute) error {
-		return consumerHandlerResult(handle(ctx, record))
+		return passthroughConsumerResult(handle(ctx, record))
 	}
 	route, err := newConsumerRoute(topic, event, invoke)
 	if err != nil {
@@ -284,6 +284,15 @@ func (g *ConsumerGroup) dispatchRecord(ctx context.Context, record ConsumerRecor
 	}
 	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, route)
 	if err != nil {
+		switch err {
+		case ErrPassthroughSkip:
+			// 明确安全跳过由框架在原组权威内处置，回调的临时手动标记已经封存。
+			return record, g.applyDispatchPolicy(handlerContext, assignment, record, ConsumerRecordSkip, DeadLetterInvalidRecord, err)
+		case ErrPassthroughInvalid:
+			return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, err)
+		case ErrPassthroughHalt:
+			return record, g.applyDispatchPolicy(handlerContext, assignment, record, ConsumerRecordHalt, DeadLetterInvalidRecord, err)
+		}
 		if errors.Is(err, ErrPayloadFormat) || errors.Is(err, ErrPayloadDecoding) {
 			return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, err)
 		}

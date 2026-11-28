@@ -176,6 +176,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `NewPassthroughConsumerRoute` 供需要处理原有线路字节的业务使用。`DispatchNext` 校验路由头和精确主题事件，然后将独立的原始正文、key 和有序头交给回调。回调可以区分 Kafka null 与空正文，也可直接处理头部声明的 ProtocolBytes。组内所有路由须使用同一种输入方式，passthrough 路由按分区顺序运行。
 
+passthrough 回调可返回 `ErrPassthroughSkip`，由原组在有效分配下确认明确安全的跳过，即使当前路由采用手动确认。`ErrPassthroughInvalid` 使用组的 `InvalidRecord` 策略，配置死信时须等待实际目标回执。`ErrPassthroughHalt` 保留当前记录并暂停后续同分区交付。互斥的处置同时出现时保护该分区，等待对原凭据的明确处置。
+
 `NewRawBatchConsumerRoute` 登记同一分区、同一主题事件的原文批回调。配置批路由的组使用 `group.DispatchBatch(ctx, ConsumerBatchLimits)` 领取当前已可交付的连续批，也可以在同一组内按原配置处理单条分区顺序路由。批回调可区分 Kafka null 与空正文，输入采用独立原文副本。批路由保持分区顺序，含按 key 路由的配置会被拒绝。默认在整批回调成功且仍持有分区时全批确认。
 
 `NewJSONBatchConsumerRoute` 和 `NewProtocolBatchConsumerRoute` 使用固定编码生成 `ConsumerBatchRecord[T]`，其中包含独立业务值及原文元数据。ProtocolBytes 路由按注册时指定的模式解码。单条解码失败时，先交付其之前的正常前缀，再按 `InvalidRecord` 处理该条原文，后续记录按原分区顺序留在队列。Kafka null 仍使用组的 `Tombstones` 策略，可为类型化批路由用 `WithTombstoneHandler` 声明独立处理。

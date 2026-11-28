@@ -257,27 +257,36 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 		recovery:       recovery,
 		subscriptions:  config.Topics,
 	}
-	client, err := state.newConsumerClient(config.Topics)
+	client, err := state.newConsumerClient()
 	if err != nil {
 		cancel()
 		return nil, ErrConfig
 	}
-	state.client = client
-	incrementKafkaMetric(&state.lifecycleMetrics.sessions)
+	if source.admission.Load() {
+		// 构造期间来源可能已经关闭准入，无订阅的候选无需入组即可安全退出。
+		cancel()
+		client.CloseAllowingRebalance()
+		return nil, ErrClosed
+	}
 	if source.consumers == nil {
 		source.consumers = make(map[string]*consumerState)
 	}
-	// 先锁定来源中的组身份，再启动原生 poll。业务不能取得尚未登记的 group owner。
+	// 先锁定来源中的组身份，再开放订阅，避免 Kafka 在组 owner 登记之前报告实际分配。
 	source.consumers[config.Group] = state
+	state.mu.Lock()
+	state.client = client
+	incrementKafkaMetric(&state.lifecycleMetrics.sessions)
+	// 先安装原生句柄。分配回调使用同一组锁复验该句柄，不能读到尚未发布的会话。
+	client.AddConsumeTopics(config.Topics...)
+	state.mu.Unlock()
 	go state.run()
 	return &ConsumerGroup{state: state}, nil
 }
 
-// newConsumerClient 业务作用：使用同一来源身份建立单代 Kafka 会话，恢复期间复用原订阅、分配和读取策略。
-// 参数说明：
-// - topics：下一代物理客户端要使用的完整订阅。
-// 返回：新建的物理客户端，原组的启动和准入责任仍由外层 owner 管理。
-func (s *consumerState) newConsumerClient(topics []string) (*kgo.Client, error) {
+// newConsumerClient 业务作用：使用同一来源身份建立尚未订阅主题的 Kafka 客户端。
+// 参数说明: 无。
+// 返回：配置了组身份和分配策略的原生客户端。安装到原 owner 之后才允许启用订阅。
+func (s *consumerState) newConsumerClient() (*kgo.Client, error) {
 	config := s.config
 	lane := s.source.lanes[DefaultLane].state
 	start := kgo.NewOffset().AtEnd()
@@ -292,7 +301,6 @@ func (s *consumerState) newConsumerClient(topics []string) (*kgo.Client, error) 
 	options := []kgo.Opt{
 		kgo.ClientID("nasa-" + s.source.name + "-consumer"),
 		kgo.ConsumerGroup(config.Group),
-		kgo.ConsumeTopics(topics...),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
 		kgo.OnPartitionsAssigned(s.onAssigned),

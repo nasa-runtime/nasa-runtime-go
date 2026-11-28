@@ -174,7 +174,7 @@ func (s *consumerState) openNextConsumerSession() (bool, error) {
 		if !ready {
 			return false, nil
 		}
-		client, err := s.newConsumerClient(topics)
+		client, err := s.newConsumerClient()
 		if err != nil {
 			return false, ErrConsume
 		}
@@ -188,6 +188,8 @@ func (s *consumerState) openNextConsumerSession() (bool, error) {
 			incrementKafkaMetric(&s.lifecycleMetrics.restarts)
 			s.retiring = false
 			s.subscriptionPending = false
+			// 发布新的原生句柄和订阅状态之后再允许实际入组，过期候选始终不订阅主题。
+			client.AddConsumeTopics(topics...)
 			s.mu.Unlock()
 			return true, nil
 		}

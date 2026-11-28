@@ -102,7 +102,7 @@ type offsetCommit struct {
 // - record：当前组已经交付的凭据，必须原样保留位置及分配身份。
 // 返回：手动本地确认结果；类型化处理中、等待必需死信、失权或伪造的记录会被拒绝。
 func (g *ConsumerGroup) Acknowledge(record ConsumerRecord) error {
-	return g.acknowledge(context.Background(), record, false)
+	return g.acknowledge(context.Background(), record, false, nil)
 }
 
 // acknowledge 业务作用：确认原代次真实交付且业务已成功的记录，同时遵守当前处理期限。
@@ -110,8 +110,9 @@ func (g *ConsumerGroup) Acknowledge(record ConsumerRecord) error {
 // - ctx：处理结束后仍需满足的期限与取消条件。
 // - record：已经实际交付的业务记录。
 // - dispatched：调用方是否为持有本条记录的类型化派发路径。
+// - route：已经成功完成实际回调的路由，普通确认或输入策略为空。
 // 返回：接受或拒绝本地确认，不写入 Kafka。
-func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord, dispatched bool) error {
+func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord, dispatched bool, route *ConsumerRoute) error {
 	if g == nil || g.state == nil {
 		return ErrClosed
 	}
@@ -128,7 +129,13 @@ func (g *ConsumerGroup) acknowledge(ctx context.Context, record ConsumerRecord, 
 	if err != nil {
 		return err
 	}
-	return s.acknowledgeReceipt(receipt)
+	if err := s.acknowledgeReceipt(receipt); err != nil {
+		return err
+	}
+	if route != nil {
+		s.recordConsumerRouteMetrics(*route, 1, 0, 0)
+	}
+	return nil
 }
 
 // checkAcknowledgement 业务作用：在原组锁内核对单条或批量确认所需的交付权威与保护事实。
@@ -410,7 +417,10 @@ func (s *consumerState) sendOffsetCommit(ctx context.Context, commit *offsetComm
 	})
 	offsets := map[string]map[int32]kgo.EpochOffset{
 		commit.result.Topic: {
-			commit.result.Partition: {Epoch: commit.epoch, Offset: commit.result.NextOffset},
+			commit.result.Partition: {
+				Epoch:  commit.epoch,
+				Offset: commit.result.NextOffset,
+			},
 		},
 	}
 	result := ErrCommitUnknown

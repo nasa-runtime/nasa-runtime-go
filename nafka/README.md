@@ -120,6 +120,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `NewConsumerMetricsReader(groups...)` 可注册消费组的默认就绪、实际分配、暂停分区和活动回调指标。标签使用来源及组名，同一分区多个暂停原因只计一次。死信任务按完整来源计量，退役分配中仍未退出的业务和死信继续计量。指标抓取读取同一本地状态。
 
+`NewConsumerRouteMetricsReader(groups...)` 导出路由回调确认计数，使用 `source`、`group` 和 `consumer_id` 标签，`consumer_id` 由冻结的 `topic/event` 组成。`consumed_total` 记录每次成功回调内取得本地确认的连续前缀。`manual_acked_total`、`manual_ack_missing_total` 和 `manual_ack_after_gap_total` 分别记录手动确认前缀、缺口后仍需处理的原文数量和其中已暂时标记的数量。Kafka 实际提交仍取决于整个分区的安全前缀，由消费组提交指标独立记录。
+
 `commit_attempted_total` 在原生组位点提交通过成员门禁时计数。`commit_succeeded_total` 记录 broker 对应确认，`commit_failed_total` 记录结束后仍未获得确认的提交，包含结果未知。取消等待本身不改变提交的最终计数。
 
 `owner_session_started_total` 和 `owner_session_restarted_total` 记录实际交给原组的原生会话。`group_ready_total`、`group_ready_timeout_total` 和 `group_ready_wait_millis` 记录明确调用 `WaitReady` 的成功、超时和最后一次成功等待耗时。

@@ -94,6 +94,11 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 		if waiting := ctx.Err(); waiting != nil {
 			return record, waiting
 		}
+		if errors.Is(err, ErrConsumerAckMissing) {
+			if err := s.recordMissingConsumerAck(ctx, record, route); err != nil {
+				return record, err
+			}
+		}
 		if s.retry.MaxAttempts == 0 {
 			return record, err
 		}

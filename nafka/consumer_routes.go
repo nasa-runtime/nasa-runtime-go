@@ -267,7 +267,7 @@ func (g *ConsumerGroup) dispatchRecord(ctx context.Context, record ConsumerRecor
 		}
 		return record, err
 	}
-	return record, g.acknowledge(ctx, record, true)
+	return record, g.acknowledge(ctx, record, true, &route)
 }
 
 // deliverableIndex 业务作用：在组锁内为原文读取或有序派发选择下一条可交付的原文。

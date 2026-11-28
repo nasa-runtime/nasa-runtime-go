@@ -180,6 +180,15 @@ func (g *ConsumerGroup) acknowledgeBatch(ctx context.Context, records []Consumer
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return s.acknowledgeBatchLocked(records, dispatch)
+}
+
+// acknowledgeBatchLocked 业务作用：在已持有的组锁中核对整批并登记连续前缀，允许回调计数与确认同时记录。
+// 参数说明：
+// - records：同分区按实际位置排列的非空原凭据。
+// - dispatch：是否由框架持有这批回调责任。
+// 返回：只有全部凭据仍可用于确认才推进位点。
+func (s *consumerState) acknowledgeBatchLocked(records []ConsumerRecord, dispatch bool) error {
 	coordinate := records[0].ConsumerPartition
 	if s.progress[coordinate] == nil {
 		return ErrConsumerAssignment
@@ -349,16 +358,16 @@ func (g *ConsumerGroup) runConsumerBatch(ctx, assignment context.Context, record
 			current[index].DeliveryAttempt = deliveryAttempt
 			current[index].RetryAttempt = retryAttempt
 		}
-		prefix, err := callConsumerBatchHandler(ctx, current, route, decoded, s.retry.MaxAttempts != 0)
+		prefix, afterGap, err := callConsumerBatchHandler(ctx, current, route, decoded, s.retry.MaxAttempts != 0)
 		if assignment.Err() != nil {
 			return ErrConsumerAssignment
 		}
 		if cancelled := ctx.Err(); cancelled != nil {
 			return cancelled
 		}
-		if prefix != 0 {
-			// 回调的临时标记已封存，原组一次复验所有待确认位置和当前处置权威。
-			if err := g.acknowledgeBatch(ctx, current[:prefix], true); err != nil {
+		if err == nil {
+			// 回调的临时标记已封存，原组复验权威后在同一锁内登记确认前缀与指标。
+			if err := s.completeConsumerBatchHandler(ctx, current, route, prefix, afterGap); err != nil {
 				return err
 			}
 			confirmed += prefix
@@ -468,8 +477,8 @@ func (s *consumerState) batchConsumerRoute(record ConsumerRecord) ConsumerRoute 
 // - route：此主题事件的冻结处理函数和确认方式。
 // - decoded：本次调用独立拥有的业务值，原文路由为空。
 // - annotate：组启用重试时，是否以可信序号替换传入的投递次数头。
-// 返回：成功时可确认的连续前缀长度。失败和 panic 作废该次所有标记，返回脱敏分类。
-func callConsumerBatchHandler(ctx context.Context, records []ConsumerRecord, route ConsumerRoute, decoded []any, annotate bool) (prefix int, err error) {
+// 返回：成功时报告连续前缀和缺口后的标记数。失败和 panic 作废该次所有标记，返回脱敏分类。
+func callConsumerBatchHandler(ctx context.Context, records []ConsumerRecord, route ConsumerRoute, decoded []any, annotate bool) (prefix, afterGap int, err error) {
 	input := slices.Clone(records)
 	var slots []consumerAckSlot
 	if route.ackMode == ConsumerAckManual {
@@ -507,12 +516,16 @@ func callConsumerBatchHandler(ctx context.Context, records []ConsumerRecord, rou
 		// 一次封存整组槽，缺口之后的标记及失败回调的全部标记不进入后续位点。
 		for index := range slots {
 			marked := slots[index].sealLocked()
-			if err == nil && marked && index == prefix {
-				prefix++
+			if err == nil && marked {
+				if index == prefix {
+					prefix++
+				} else {
+					afterGap++
+				}
 			}
 		}
 	}()
 	err = consumerHandlerResult(route.batch.handle(ctx, input, decoded))
 	finished = true
-	return 0, err
+	return 0, 0, err
 }

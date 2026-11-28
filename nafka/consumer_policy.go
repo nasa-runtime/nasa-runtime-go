@@ -43,7 +43,7 @@ func (g *ConsumerGroup) applyDispatchPolicy(ctx, assignment context.Context, rec
 	policy ConsumerRecordPolicy, reason DeadLetterReason, cause error) error {
 	switch policy {
 	case ConsumerRecordSkip:
-		err := g.acknowledge(ctx, record, true)
+		err := g.acknowledge(ctx, record, true, nil)
 		if err == nil {
 			return errors.Join(cause, ErrConsumerSkipped)
 		}

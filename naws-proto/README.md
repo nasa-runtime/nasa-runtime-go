@@ -71,6 +71,8 @@ Size只交付布局长度，不证明任意同长度字节已通过校验。ErrF
 
 `Descriptor` 交付按 tag 排序的根定义副本，包括独立的枚举与集合元素定义。`FixedSize` 为符合 FAST_FIXED 合同的计划给出精确布局字节数。目录最多 1024 项，单对象最多 256 个字段，BITPACK_TLV 单对象最多 64 个字段。深度、总字段数、消息字节和动态值数量由 `SchemaLimits` 指定。
 
+`ImportJSON` 和 `ExportJSON` 按编译的同一 schema 转换 JSON，保留计划原来的线协议模式。动态对象使用 `SchemaObject`，定宽标量沿 `FixedValue`，文本、字节、列表和枚举分别使用其明确类型。整数保留完整精度，浮点支持 Java 的 NaN、Infinity 文本和负零，char 绑定单个 UTF-16 码元。直接字节字段用有符号数字数组，列表中的字节成员用 Base64。导入会校验整个文档的重复键、字符、深度和节点数，再跳过未声明字段；输出要求已声明字段，并按 Java JSON 约定省略可空的空引用。字段额度、调用方对象和最终编码使用各自明确的容量检查。
+
 ## 空值与所有权
 
 可选字符串使用 `*string`；可选字节和数组区分 nil 与非 nil 空切片。字符串数组还可含 nil 元素。整数和布尔字段按结构合同编码，零不自动等于缺失。JSON 的字段与数组语义见 [schema.go](schema.go) 和 [json.go](json.go)。

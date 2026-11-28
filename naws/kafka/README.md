@@ -34,6 +34,8 @@
 
 `NewRuntime(source, config, contract)` 建立节点独占的 Kafka 来源。用 `runtime.Bind(ctx, builder, incarnation, sinks)` 装配本地发送器和来源围栏。运行体先验证实际主题，再等待控制组与数据组分别取得所配主题的全部分区，随后激活 TCP 和 WebSocket。两个节点各自使用独立组，已有稳定组继续使用其 Kafka 已提交位点。路由只有目标会话存在时才投递，无匹配会话时确认安全跳过。业务可以经 `runtime.Submit(ctx, record)` 向唯一数据主题提交原文，并等待 Kafka 回执。`runtime.Snapshot()` 可观察状态、原组分配和生产通道计数。用 `RunningServer.ShutdownGraceful` 关闭网络和受管 Kafka 责任；`runtime.Shutdown(ctx)` 也可独立等待 Kafka 来源排干。准备失败会释放监听和已取得的 Kafka 资源，已创建的主题保留在 broker。
 
+运行期间按 `ContractCheckInterval` 只读核对真实主题，默认每 30 秒复核，零关闭周期复核。确定配置漂移时立即停止 Kafka 收发；无法观测连续达到三次时也停止，成功复核会清零连续失败次数。`Snapshot` 保留最近完成时间、实际分类及连续观测失败次数。运维可以据此区分短时观测中断和已有的契约漂移。复核不会改写 broker 中的配置。
+
 ## 主题契约
 
 `TopicContract` 声明不同的控制、数据及死信主题。调用 `Enforce` 核对实际分区、副本和主题配置后，宿主才能启动相关消费组。控制主题的保留时间至少覆盖三个完整 presence 周期。所有主题必须支持记录、路由头及固定协议预算。

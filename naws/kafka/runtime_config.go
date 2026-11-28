@@ -31,6 +31,7 @@ type RuntimeConfig struct {
 	KafkaQueueBudgetBytes     int64
 	ReadyTimeout              time.Duration
 	ContractTimeout           time.Duration
+	ContractCheckInterval     time.Duration
 	ShutdownTimeout           time.Duration
 }
 
@@ -54,6 +55,7 @@ func DefaultRuntimeConfig(node string) RuntimeConfig {
 		KafkaQueueBudgetBytes:     256 << 20,
 		ReadyTimeout:              30 * time.Second,
 		ContractTimeout:           30 * time.Second,
+		ContractCheckInterval:     30 * time.Second,
 		ShutdownTimeout:           30 * time.Second,
 	}
 }
@@ -83,7 +85,7 @@ func (c RuntimeConfig) plan(source nafka.SourceConfig, contract TopicContract) (
 	if !validHeaderValue(c.LocalNode) || strings.TrimSpace(c.LocalNode) == "" ||
 		!validHeaderValue(c.ControlGroup) || nafka.ValidateConsumerGroup(c.ControlGroup) != nil ||
 		c.ControlLane == c.DataLane || c.ControlLane == c.DeadLetterLane ||
-		c.ReadyTimeout <= 0 || c.ContractTimeout <= 0 || c.ShutdownTimeout <= 0 ||
+		c.ReadyTimeout <= 0 || c.ContractTimeout <= 0 || c.ContractCheckInterval < 0 || c.ShutdownTimeout <= 0 ||
 		c.ReadyTimeout > time.Duration(math.MaxInt64)-c.ContractTimeout ||
 		c.ConsumerMaxBytes <= 0 || c.KafkaQueueBudgetBytes <= 0 ||
 		c.MaxTargets < 0 || c.Overflow > OverflowDeadLetter || c.Delivery > BestEffort {

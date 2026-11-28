@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"nasa/nafka"
 	"nasa/naws"
@@ -23,13 +24,16 @@ const (
 	RuntimeFailed   RuntimeState = "failed"
 )
 
-// RuntimeSnapshot 保存双平面的生命周期、实际组分配及来源排干证据。
+// RuntimeSnapshot 保存双平面的生命周期、主题复核、实际组分配及来源排干证据。
 type RuntimeSnapshot struct {
-	State     RuntimeState
-	LastError error
-	Control   nafka.ConsumerSnapshot
-	Data      nafka.ConsumerSnapshot
-	Kafka     nafka.SourceSnapshot
+	State                       RuntimeState
+	LastError                   error
+	LastContractCheck           time.Time
+	LastContractError           error
+	ContractObservationFailures int
+	Control                     nafka.ConsumerSnapshot
+	Data                        nafka.ConsumerSnapshot
+	Kafka                       nafka.SourceSnapshot
 }
 
 // Runtime 拥有单个长连接节点的 Kafka 来源、双平面和独立的业务准入状态。
@@ -50,6 +54,7 @@ type Runtime struct {
 	mu         sync.Mutex
 	state      RuntimeState
 	lastError  error
+	audit      runtimeContractAudit
 	dataRoute  nafka.ConsumerRoute
 	dataOwner  *nafka.ConsumerGroup
 	work       sync.WaitGroup
@@ -288,6 +293,10 @@ func (r *Runtime) start(parent context.Context, onMessage naws.OnMessageFunc) er
 		defer r.work.Done()
 		r.stop(consumeSocketGroup(r.ctx, data))
 	}()
+	if r.config.ContractCheckInterval != 0 {
+		r.work.Add(1)
+		go r.monitorContract()
+	}
 	return nil
 }
 
@@ -341,7 +350,7 @@ func (r *Runtime) Submit(ctx context.Context, record PushRecord) (*nafka.Receipt
 	return r.relay.publisher.publisher.Submit(ctx, record)
 }
 
-// Snapshot 业务作用：观察受管生命周期、两组实际分配和来源排干进度。
+// Snapshot 业务作用：观察受管生命周期、主题复核、两组实际分配和来源排干进度。
 // 参数说明: 无。
 // 返回：独立的各级采样；部分启动时尚未注册的组只提供冻结名称。
 func (r *Runtime) Snapshot() RuntimeSnapshot {
@@ -349,17 +358,20 @@ func (r *Runtime) Snapshot() RuntimeSnapshot {
 		return RuntimeSnapshot{}
 	}
 	r.mu.Lock()
-	state, cause, data := r.state, r.lastError, r.dataOwner
+	state, cause, audit, data := r.state, r.lastError, r.audit, r.dataOwner
 	r.mu.Unlock()
 	r.control.mu.Lock()
 	control := r.control.owner
 	r.control.mu.Unlock()
 	snapshot := RuntimeSnapshot{
-		State:     state,
-		LastError: cause,
-		Control:   nafka.ConsumerSnapshot{Group: r.config.ControlGroup},
-		Data:      nafka.ConsumerSnapshot{Group: r.dataGroup},
-		Kafka:     r.source.Snapshot(),
+		State:                       state,
+		LastError:                   cause,
+		LastContractCheck:           audit.checkedAt,
+		LastContractError:           audit.lastError,
+		ContractObservationFailures: audit.observationFailures,
+		Control:                     nafka.ConsumerSnapshot{Group: r.config.ControlGroup},
+		Data:                        nafka.ConsumerSnapshot{Group: r.dataGroup},
+		Kafka:                       r.source.Snapshot(),
 	}
 	if control != nil {
 		snapshot.Control = control.Snapshot()
@@ -401,6 +413,14 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 func (r *Runtime) stop(cause error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.stopLocked(cause)
+}
+
+// stopLocked 业务作用：已持有生命周期锁时撤销双平面业务，并登记唯一排干任务。
+// 参数说明：
+// - cause：当前刚确认的终止原因，正常关闭为空。
+// 返回：无返回值。生命周期状态和撤销决定在同一个锁范围内发布。
+func (r *Runtime) stopLocked(cause error) {
 	switch r.state {
 	case RuntimeStopping, RuntimeStopped, RuntimeFailed:
 		return

@@ -205,6 +205,8 @@ hystrix:
 
 通过 `Application.HystrixCommand(name)` 得到可执行命令，用 `Run` 或 `Handler` 包装原业务。用 `Application.HystrixDispatch(next)` 按路由模板应用隔离。声明 `HystrixInitializer` 依赖的初始化器可以预先调用 `LookupHystrixCommand` 或 `LookupHystrixDispatch` 绑定同代能力，业务须等应用接流。命令和路由规则的额度共享同一个进程级目录。[Hystrix 执行边界](../hystrix/README.md)
 
+宿主可用 `HystrixPlan.WithFallback(handler)` 从当前计划创建带终态响应回调的新计划。它只为 HTTP 并发拒绝或等待超时生成响应，并随实际运行代次一起退役。
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

@@ -1,7 +1,7 @@
 package hystrix
 
-// Dashboard 快照保留协议要求的断路器和降级字段，值只表达未启用状态。
-// 指标快照与周期延迟日志共用滚动窗口，不代表具备断路器或业务降级逻辑。
+// Dashboard 快照发布同一窗口的执行、终态响应与真实并发事实。
+// 断路器字段保留协议要求的固定关闭状态。
 
 import (
 	"encoding/json"
@@ -106,9 +106,9 @@ func (c *Command) snapshotJSON() ([]byte, error) {
 		"rollingCountThreadPoolRejected": 0,          // 线程池拒绝数（信号量模式无，恒 0）
 		"rollingCountBadRequests":        0,
 		"rollingCountExceptionsThrown":   0,
-		"rollingCountFallbackFailure":    0, // fallback 失败数（无 fallback，恒 0）
+		"rollingCountFallbackFailure":    w.fallbackFailure,
 		"rollingCountFallbackRejection":  0,
-		"rollingCountFallbackSuccess":    0,
+		"rollingCountFallbackSuccess":    w.fallbackSuccess,
 		"rollingCountResponsesFromCache": 0,
 		"rollingCountCollapsedRequests":  0,
 		"rollingCountEmit":               0,

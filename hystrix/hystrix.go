@@ -48,11 +48,14 @@ type Options struct {
 	// TPS 为指标计数权重；0 不计入总 TPS，正值按该权重累计。
 	TPS uint64
 
-	// RejectBody —— 自定义限流返回：bulkhead 满时返回这段 body（以 HTTP 200 发出）。
-	//   空 = 用默认 429 壳。注意这是"返回自定义 body"，不是 fallback 调备用逻辑。
+	// RejectBody 是并发拒绝时可选的 HTTP 200 静态响应正文。
 	RejectBody string
-	// TimeoutBody —— 自定义超时返回：超时时返回这段 body（以 HTTP 200 发出）。空 = 用默认 504 壳。
+	// TimeoutBody 是等待超时时可选的 HTTP 200 静态响应正文。
 	TimeoutBody string
+
+	// RejectFallback 和 TimeoutFallback 各自优先于本命令对应的静态及全局终态。
+	RejectFallback  FallbackHandler
+	TimeoutFallback FallbackHandler
 }
 
 // Command 是多个调用者共享的执行隔离域和指标来源。
@@ -82,8 +85,10 @@ type Command struct {
 	path string
 
 	// rejectBody/timeoutBody —— 自定义限流/超时返回 body（空 = 用默认壳）。
-	rejectBody  string
-	timeoutBody string
+	rejectBody      string
+	timeoutBody     string
+	rejectFallback  FallbackHandler
+	timeoutFallback FallbackHandler
 
 	stopTicker    chan struct{} // 停止该命令的周期延迟日志。
 	stopOnce      sync.Once     // 多个关闭调用者共享一次通知。
@@ -94,6 +99,7 @@ type Command struct {
 	rejected      nalog.EventGate
 	invalid       nalog.EventGate
 	waitFault     [2]nalog.EventGate
+	fallbackFault nalog.EventGate
 	failures      [5]nalog.EventGate
 	costDone      chan struct{}
 	costStopDone  chan struct{}
@@ -148,20 +154,22 @@ func allocateCommand(opts Options) *Command {
 	}
 	ownerID := commandSequence.Add(1)
 	c := &Command{
-		name:          opts.Name,
-		group:         group,
-		maxConcurrent: opts.MaxConcurrent,
-		timeout:       opts.Timeout,
-		stats:         newRolling(),
-		tpsWeight:     opts.TPS,
-		path:          opts.Name, // 默认用 name；可由调用方后续覆盖
-		rejectBody:    opts.RejectBody,
-		timeoutBody:   opts.TimeoutBody,
-		stopTicker:    make(chan struct{}),
-		ownerID:       ownerID,
-		logger:        commandLogger.With("owner_id", ownerID),
-		costDone:      make(chan struct{}),
-		costStopDone:  make(chan struct{}),
+		name:            opts.Name,
+		group:           group,
+		maxConcurrent:   opts.MaxConcurrent,
+		timeout:         opts.Timeout,
+		stats:           newRolling(),
+		tpsWeight:       opts.TPS,
+		path:            opts.Name, // 默认用 name；可由调用方后续覆盖
+		rejectBody:      opts.RejectBody,
+		timeoutBody:     opts.TimeoutBody,
+		rejectFallback:  opts.RejectFallback,
+		timeoutFallback: opts.TimeoutFallback,
+		stopTicker:      make(chan struct{}),
+		ownerID:         ownerID,
+		logger:          commandLogger.With("owner_id", ownerID),
+		costDone:        make(chan struct{}),
+		costStopDone:    make(chan struct{}),
 	}
 	// 有上限才建信号量(容量=上限)；不限并发(0)则不建，Run 里直接放行。
 	if opts.MaxConcurrent > 0 {
@@ -417,11 +425,18 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 	defer activity.release()
 	if err := r.Context().Err(); err != nil {
 		c.observeWait(err, "before_admission", 0)
-		c.writeTimeout(w)
+		c.resolveFallback(r.Context(), w, FallbackCause{
+			Kind:    ExecutionTimeout,
+			Timeout: c.timeout,
+		})
 		return
 	}
 	if err := c.acquire(); err != nil {
-		c.writeRejected(w)
+		c.resolveFallback(r.Context(), w, FallbackCause{
+			Kind:            BulkheadRejected,
+			MaxConcurrent:   c.maxConcurrent,
+			CurrentInFlight: c.concurrent.Load(),
+		})
 		return
 	}
 	callID := c.calls.Add(1)
@@ -499,8 +514,14 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 	case <-tctx.Done():
 		// 关闭缓冲输出资格，只有本路径发送超时响应；正文仍由执行 goroutine 收尾。
 		tw.markTimedOut()
-		c.stats.record(outTimeout, uint64(time.Since(start).Milliseconds()))
-		c.writeTimeout(w)
+		elapsed := time.Since(start)
+		c.stats.record(outTimeout, uint64(elapsed.Milliseconds()))
+		c.resolveFallback(r.Context(), w, FallbackCause{
+			Kind:              ExecutionTimeout,
+			Timeout:           c.timeout,
+			Elapsed:           elapsed,
+			ExecutionAdmitted: true,
+		})
 		c.observeWait(tctx.Err(), "response_wait", callID)
 	}
 }
@@ -540,42 +561,23 @@ func (c *Command) Handler(next http.Handler) http.Handler {
 
 // ── 拒绝/超时响应 ──
 
-// writeRejected 业务作用：向未取得执行额度的请求发送拒绝结果。
+// writeBuiltinFallback 业务作用：向终态回复内置的容量拒绝或等待超时结果。
 // 参数说明：
 // - w：当前唯一响应写入目标。
-// 返回：默认写入 429；配置自定义正文时使用 200，业务正文未执行。
-func (c *Command) writeRejected(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if c.rejectBody != "" {
-		// 自定义返回：HTTP 200 + 用户 body（对齐统一响应风格，业务码放 body 里，前端不因 4xx/5xx 抛错）。
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(c.rejectBody))
-		return
+// - cause：已经明确记录的主业务结局。
+// 返回：无。容量拒绝为 429，等待超时为 504，正文实际执行责任仍由原调用持有。
+func (c *Command) writeBuiltinFallback(w http.ResponseWriter, cause FallbackKind) {
+	status := http.StatusTooManyRequests
+	message := "[" + c.name + "] bulkhead full, rejected, try again later"
+	if cause == ExecutionTimeout {
+		status = http.StatusGatewayTimeout
+		message = "[" + c.name + "] execution timed out"
 	}
-	// 默认 429 壳：{code, message, data}
-	w.WriteHeader(http.StatusTooManyRequests)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"code":    429,
-		"message": "[" + c.name + "] bulkhead full, rejected, try again later",
-		"data":    nil,
-	})
-}
-
-// writeTimeout 业务作用：结束当前请求的响应等待，不宣称后台正文已停止。
-// 参数说明：
-// - w：当前唯一响应写入目标。
-// 返回：默认写入 504；自定义正文使用 200，实际执行仍独立收尾。
-func (c *Command) writeTimeout(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if c.timeoutBody != "" {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(c.timeoutBody))
-		return
-	}
-	w.WriteHeader(http.StatusGatewayTimeout)
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"code":    504,
-		"message": "[" + c.name + "] execution timed out",
+		"code":    status,
+		"message": message,
 		"data":    nil,
 	})
 }

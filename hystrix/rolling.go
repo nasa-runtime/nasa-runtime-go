@@ -34,11 +34,13 @@ const (
 // bucket —— 滚动窗口的一个 1 秒桶（对照 Rust struct Bucket）。
 // 把一秒内的各类结局计数聚在一个桶里；窗口内最多 windowSecs 个桶。
 type bucket struct {
-	sec      uint64 // 这个桶代表的"第几秒"（相对窗口起点，作 key）
-	success  uint64 // 这一秒内的成功次数
-	failure  uint64 // 这一秒内的失败次数(5xx)
-	timeout  uint64 // 这一秒内的超时次数
-	rejected uint64 // 这一秒内被 bulkhead 拒绝的次数
+	sec             uint64 // 这个桶代表的"第几秒"（相对窗口起点，作 key）
+	success         uint64 // 这一秒内的成功次数
+	failure         uint64 // 这一秒内的失败次数(5xx)
+	timeout         uint64 // 这一秒内的超时次数
+	rejected        uint64 // 这一秒内被 bulkhead 拒绝的次数
+	fallbackSuccess uint64
+	fallbackFailure uint64
 }
 
 // latSample —— 一条延迟样本：(发生在第几秒, 延迟毫秒)。
@@ -63,18 +65,24 @@ type rolling struct {
 	latCount  int                          // 环形缓冲区的当前有效长度
 }
 
+// newRolling 业务作用：建立命令独立的滚动统计时间基准。
+// 参数说明: 无。
+// 返回：全部初值为零的固定时间窗口。
 func newRolling() *rolling {
 	return &rolling{start: time.Now()}
 }
 
-// nowSec —— 当前时间相对窗口起点的"第几秒"。
+// nowSec 业务作用：由进程单调时钟定位当前统计桶，隔离墙钟调整。
+// 参数说明: 无。
+// 返回：相对原窗口起点的已过整秒。
 func (r *rolling) nowSec() uint64 {
 	return uint64(time.Since(r.start).Seconds())
 }
 
-// evict —— 丢弃滑出窗口的旧样本。
-// 参数 floor = 窗口内允许保留的最早一秒。
-// 调用方必须已持有 r.mu。
+// evict 业务作用：释放过期样本位置以维持当前有效时延窗口。
+// 参数说明：
+// - floor：持锁调用者计算的允许最早相对秒。
+// 返回：无。只移除已滑出窗口的样本。
 func (r *rolling) evict(floor uint64) {
 	for r.latCount > 0 && r.latencies[r.latHead].sec < floor {
 		r.latHead = (r.latHead + 1) % maxLatencySamples
@@ -82,8 +90,11 @@ func (r *rolling) evict(floor uint64) {
 	}
 }
 
-// record —— 记录一次执行结果（对照 Rust Rolling::record）。
-// 参数 out = 本次结局；latencyMs = 本次耗时(毫秒)。
+// record 业务作用：记入一次主请求结局，该结局与随后可能产生的降级响应独立。
+// 参数说明：
+// - out：主业务、超时或并发拒绝的确切结局。
+// - latencyMs：从执行到主结局判定的毫秒耗时。
+// 返回：无。并发拒绝只增加次数，实际执行或超时有相应时延样本。
 func (r *rolling) record(out outcome, latencyMs uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -95,12 +106,7 @@ func (r *rolling) record(out outcome, latencyMs uint64) {
 	}
 	r.evict(floor)
 
-	// 取/建当前秒的桶（利用环形取模）
-	idx := now % windowSecs
-	if r.buckets[idx].sec != now {
-		r.buckets[idx] = bucket{sec: now}
-	}
-	b := &r.buckets[idx]
+	b := r.currentBucket(now)
 
 	// 按结局把对应计数器 +1
 	switch out {
@@ -116,7 +122,10 @@ func (r *rolling) record(out outcome, latencyMs uint64) {
 	// 只有真正执行过的(非 rejected)才有延迟意义
 	if out != outRejected {
 		wIdx := (r.latHead + r.latCount) % maxLatencySamples
-		r.latencies[wIdx] = latSample{sec: now, ms: latencyMs}
+		r.latencies[wIdx] = latSample{
+			sec: now,
+			ms:  latencyMs,
+		}
 		if r.latCount < maxLatencySamples {
 			r.latCount++
 		} else {
@@ -125,16 +134,47 @@ func (r *rolling) record(out outcome, latencyMs uint64) {
 	}
 }
 
-// windowSum —— 一次窗口汇总的结果（对照 Rust struct WindowSum）。
-type windowSum struct {
-	success  uint64      // 窗口内成功总数
-	failure  uint64      // 窗口内失败(5xx)总数
-	timeout  uint64      // 窗口内超时总数
-	rejected uint64      // 窗口内被 bulkhead 拒绝总数
-	latency  percentiles // 窗口内延迟百分位
+// currentBucket 业务作用：将本次观测归入持锁的活动秒桶，淘汰复用位置上的旧统计。
+// 参数说明：
+// - second：同一单调时钟得到的本次相对秒。
+// 返回：仅可在原统计锁内更新的活动桶。
+func (r *rolling) currentBucket(second uint64) *bucket {
+	slot := &r.buckets[second%windowSecs]
+	if slot.sec != second {
+		*slot = bucket{sec: second}
+	}
+	return slot
 }
 
-// snapshot —— 汇总当前窗口：累加所有未过期桶的计数，并算延迟百分位（对照 Rust Rolling::snapshot）。
+// recordFallback 业务作用：记入已选择的响应终态，保留与主请求完全独立的成功或失败计数。
+// 参数说明：
+// - success：业务响应有效或正常选择内置响应时为真，处理器异常为假。
+// 返回：无。不会增加主请求数、时延样本或 TPS。
+func (r *rolling) recordFallback(success bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	slot := r.currentBucket(r.nowSec())
+	if success {
+		slot.fallbackSuccess++
+	} else {
+		slot.fallbackFailure++
+	}
+}
+
+// windowSum —— 一次窗口汇总的结果（对照 Rust struct WindowSum）。
+type windowSum struct {
+	success         uint64 // 窗口内成功总数
+	failure         uint64 // 窗口内失败(5xx)总数
+	timeout         uint64 // 窗口内超时总数
+	rejected        uint64 // 窗口内被 bulkhead 拒绝总数
+	fallbackSuccess uint64
+	fallbackFailure uint64
+	latency         percentiles // 窗口内延迟百分位
+}
+
+// snapshot 业务作用：读取滚动窗口内主请求及终态统计的同一时刻事实。
+// 参数说明: 无。
+// 返回：未过期的主结局、终态计数和时延分位，不改变业务资格。
 func (r *rolling) snapshot() windowSum {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -154,6 +194,8 @@ func (r *rolling) snapshot() windowSum {
 			sum.failure += b.failure
 			sum.timeout += b.timeout
 			sum.rejected += b.rejected
+			sum.fallbackSuccess += b.fallbackSuccess
+			sum.fallbackFailure += b.fallbackFailure
 		}
 	}
 	// 延迟百分位：取出窗口内全部延迟样本，排序后算分位
@@ -162,7 +204,9 @@ func (r *rolling) snapshot() windowSum {
 		idx := (r.latHead + i) % maxLatencySamples
 		lat[i] = r.latencies[idx].ms
 	}
-	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+	sort.Slice(lat, func(i, j int) bool {
+		return lat[i] < lat[j]
+	})
 	sum.latency = percentilesFromSorted(lat)
 	return sum
 }
@@ -182,8 +226,10 @@ type percentiles struct {
 	p100 uint64 // 最大值（100 分位）
 }
 
-// percentilesFromSorted —— 从【已升序排序】的延迟样本算各分位（对照 Rust Percentiles::from_sorted）。
-// 空数组直接返回全 0。采用"最近秩法"：idx = round(p% * (n-1))，再夹到合法下标。
+// percentilesFromSorted 业务作用：为固定指标协议计算最近秩时延分位。
+// 参数说明：
+// - sorted：已经升序排序的本窗口全部延迟毫秒样本。
+// 返回：无样本时各项为零，有样本时返回实际均值及固定分位。
 func percentilesFromSorted(sorted []uint64) percentiles {
 	if len(sorted) == 0 {
 		return percentiles{}

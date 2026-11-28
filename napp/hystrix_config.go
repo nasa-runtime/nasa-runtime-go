@@ -24,6 +24,19 @@ type HystrixPlan struct {
 	enabled     bool
 }
 
+// WithFallback 业务作用：为启用计划冻结本应用可信的全局终态响应回调。
+// 参数说明：
+// - handler：同步终态处理程序，只生成响应；运行时关闭后不会向下一代泄漏。
+// 返回：可独立使用的原计划副本；停用、重复或空回调时拒绝。
+func (p *HystrixPlan) WithFallback(handler hystrix.FallbackHandler) (*HystrixPlan, error) {
+	if p == nil || p.commands == nil || !p.enabled || p.options.Fallback != nil || handler == nil {
+		return nil, ErrHystrixPlan
+	}
+	candidate := *p
+	candidate.options.Fallback = handler
+	return &candidate, nil
+}
+
 // HystrixPlan 业务作用：从启动配置选择是否安装独占 Hystrix 代次，按明确的字段类型冻结其配置。
 // 参数说明：
 // - ctx：原配置读取及规则准备的期限。

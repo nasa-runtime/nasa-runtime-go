@@ -22,6 +22,7 @@ type ManagedRuntimeOptions struct {
 	MaxCommands int
 	Isolation   []IsolationRule
 	ContextPath string
+	Fallback    FallbackHandler
 }
 
 // ManagedRuntimeSnapshot 记录命令目录、真实在途活动以及两层退出证据。
@@ -43,6 +44,7 @@ type managedRuntimeState struct {
 	limit        int
 	commands     map[managedCommandIdentity]*Command
 	routes       *isolationTable
+	fallback     FallbackHandler
 	active       int
 	stopped      bool
 	observerErr  error
@@ -67,7 +69,7 @@ var managedCommandOwner *managedRuntimeState
 
 // StartManagedRuntime 业务作用：独占当前进程的命令目录并建立一个集中周期观测循环。
 // 参数说明：
-// - options：目录容量、固定隔离规则与上下文路径。容量为零使用 256，显式容量为 1 至 4096。
+// - options：目录容量、固定隔离规则、上下文路径及本代全局终态处理器。容量为零使用 256。
 // 返回：当前代唯一 owner。已有独立命令、隔离配置或另一代尚未实际退出时拒绝。
 func StartManagedRuntime(options ManagedRuntimeOptions) (*ManagedRuntime, error) {
 	limit := options.MaxCommands
@@ -88,7 +90,7 @@ func StartManagedRuntime(options ManagedRuntimeOptions) (*ManagedRuntime, error)
 		return nil, ErrManagedConfiguration
 	}
 	registryMu.Lock()
-	if managedCommandOwner != nil || len(registry) != 0 || isolation.Load() != nil {
+	if managedCommandOwner != nil || len(registry) != 0 || isolation.Load() != nil || globalFallback.Load() != nil {
 		// 旧目录、独立规则或未完成退役仍有权使用现有入口，不能隐式收编或换代。
 		registryMu.Unlock()
 		return nil, ErrManagedConflict
@@ -97,6 +99,7 @@ func StartManagedRuntime(options ManagedRuntimeOptions) (*ManagedRuntime, error)
 		limit:        limit,
 		commands:     make(map[managedCommandIdentity]*Command),
 		routes:       table,
+		fallback:     options.Fallback,
 		stop:         make(chan struct{}),
 		idle:         make(chan struct{}),
 		observerDone: make(chan struct{}),
@@ -370,6 +373,7 @@ func (s *managedRuntimeState) retire() {
 		registry = nil
 		clear(s.commands)
 		s.routes.commands.Clear()
+		s.fallback = nil
 		isolation.Store(nil)
 		managedCommandOwner = nil
 	}

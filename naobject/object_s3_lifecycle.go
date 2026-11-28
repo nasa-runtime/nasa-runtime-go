@@ -1,34 +1,57 @@
 package naobject
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // runS3Object 业务作用：在原 store 的实际生命周期内运行一次有界对象调用。
 // 参数说明：
 // - store：当前原目标与认证资源所有者。
 // - ctx：原调用预算，更短的父期限保持有效。
+// - kind：固定业务动作，bucket 健康探测不计入对象请求。
+// - transferred：从成功响应取得确切传输字节的方法，元数据与探测调用不设置。
 // - operation：同步完成签名、网络、正文及关闭的原操作。
 // 返回：只交付实际完成的结果。关闭拒绝新动作，已接纳调用继续持有原池和材料。
-func runS3Object[T any](store *S3ObjectStore, ctx context.Context, operation func(context.Context, *s3ObjectState) (T, error)) (T, error) {
-	var zero T
+func runS3Object[T any](store *S3ObjectStore, ctx context.Context, kind objectOperation, transferred func(T) uint64,
+	operation func(context.Context, *s3ObjectState) (T, error)) (value T, err error) {
 	if store == nil || store.state == nil {
-		return zero, ErrObjectClosed
-	}
-	if ctx == nil {
-		return zero, ErrObjectConfig
-	}
-	if err := ctx.Err(); err != nil {
-		return zero, err
+		return value, ErrObjectClosed
 	}
 	state := store.state
+	admitted := false
+	defer func() {
+		if admitted {
+			state.release()
+		}
+	}()
+	if kind < objectOperationCount {
+		started := time.Now()
+		defer func() {
+			// 在归还实际借用前发布结果，等待原调用排干的观察者随后能读到完整事实。
+			outcome := classifyObjectOutcome(ctx, err)
+			var size uint64
+			if outcome == objectSuccess && transferred != nil {
+				size = transferred(value)
+			}
+			state.measurements.record(kind, outcome, time.Since(started), size)
+		}()
+	}
+	if ctx == nil {
+		return value, ErrObjectConfig
+	}
+	if err := ctx.Err(); err != nil {
+		return value, err
+	}
 	state.mu.Lock()
 	if state.stopped {
 		state.mu.Unlock()
-		return zero, ErrObjectClosed
+		return value, ErrObjectClosed
 	}
 	// 先在关闭门禁内登记实际责任，之后的取消不能让其它调用提前释放所用凭据和传输。
 	state.active++
+	admitted = true
 	state.mu.Unlock()
-	defer state.release()
 	call, end := context.WithTimeout(ctx, state.timeout)
 	defer end()
 	return operation(call, state)

@@ -162,6 +162,8 @@ object_stores:
 
 `Application.ObjectStore(name)` 或依赖初始化器的 `LookupObjectStore(scope, name)` 只开放对象业务方法。应用停机后旧句柄拒绝新请求，已经接纳的对象操作继续使用原池。将实际计划填入 `FileConfigRequestStartupResources.ObjectStores` 时，配置段或已用材料变化需要重启，受管重载保留原发布代次。[S3 对象接口](../naobject/README.md)
 
+`Application.ObjectStoreMetrics()` 返回当前应用全部启用对象池的一个指标源，可显式连接 [指标 HTTP 入口](../nametrics-http/README.md)。指标标签使用对象动作、固定结局和传输方向。采集不发送存储请求，应用停止后旧读者会拒绝新抓取。
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

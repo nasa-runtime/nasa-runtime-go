@@ -57,12 +57,18 @@ func (p *ObjectStoresPlan) initializer(monitor bool) (Initializer, error) {
 		Name: ObjectStoresInitializer,
 		Kind: kind,
 		Initialize: func(ctx context.Context, scope *Scope) error {
+			if len(specs) == 0 {
+				return nil
+			}
+			stores := make([]*naobject.S3ObjectStore, 0, len(specs))
 			for index, spec := range specs {
-				if err := spec.install(ctx, scope, &snapshot, index, monitor); err != nil {
+				store, err := spec.install(ctx, scope, &snapshot, index, monitor)
+				if err != nil {
 					return err
 				}
+				stores = append(stores, store)
 			}
-			return nil
+			return publishObjectStoreMetrics(ctx, scope, stores)
 		},
 	}, nil
 }
@@ -74,21 +80,21 @@ func (p *ObjectStoresPlan) initializer(monitor bool) (Initializer, error) {
 // - snapshot：带有原认证材料的固定快照。
 // - index：固定计划中的序号，用于分配合法且唯一的清理动作名称。
 // - monitor：是否登记持续就绪责任。
-// 返回：完整资源已登记时成功；任一准备故障中止应用启动并沿原退役链清理。
-func (s objectStoreSpec) install(ctx context.Context, scope *Scope, snapshot *ConfigSnapshot, index int, monitor bool) error {
+// 返回：已经登记且保有所有权的确切对象池，供应用汇总指标。准备故障中止应用启动并沿原退役链清理。
+func (s objectStoreSpec) install(ctx context.Context, scope *Scope, snapshot *ConfigSnapshot, index int, monitor bool) (*naobject.S3ObjectStore, error) {
 	store, err := s.open(ctx, snapshot)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	name := "object-store:" + s.name
 	// 在任何 HEAD 请求或登记失败之前转移实际清理责任，部分启动也必须擦除私有材料。
 	if err := RegisterInitializerCleanup(scope, "object-pool-"+strconv.Itoa(index), store.Close); err != nil {
 		_ = store.Close(context.Background())
-		return err
+		return nil, err
 	}
 	if s.headBucket {
 		if err := store.HealthCheck(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	runtime := applicationObjectStore{
@@ -98,10 +104,13 @@ func (s objectStoreSpec) install(ctx context.Context, scope *Scope, snapshot *Co
 	if monitor {
 		runtime.health, err = s.registerHealth(scope, name, runtime)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return RegisterInitializerResource(scope, s.name, runtime)
+	if err := RegisterInitializerResource(scope, s.name, runtime); err != nil {
+		return nil, err
+	}
+	return store, nil
 }
 
 // registerHealth 业务作用：为本代实际对象来源建立独立健康证据，并在 Service 开放后运行所需探测。

@@ -48,18 +48,19 @@ type S3ObjectStore struct {
 }
 
 type s3ObjectState struct {
-	endpoint url.URL
-	region   string
-	material s3ObjectMaterials
-	timeout  time.Duration
-	maxBytes int
-	checksum bool
-	signer   *v4.Signer
-	pool     *http.Transport
-	mu       sync.Mutex
-	stopped  bool
-	active   int
-	done     chan struct{}
+	measurements objectMeasurements
+	endpoint     url.URL
+	region       string
+	material     s3ObjectMaterials
+	timeout      time.Duration
+	maxBytes     int
+	checksum     bool
+	signer       *v4.Signer
+	pool         *http.Transport
+	mu           sync.Mutex
+	stopped      bool
+	active       int
+	done         chan struct{}
 }
 
 // DefaultS3ObjectOptions 业务作用：用显式目的和原凭据建立有界对象存储初值。

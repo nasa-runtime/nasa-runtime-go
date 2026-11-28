@@ -40,7 +40,9 @@ type s3ObjectRequest struct {
 // - input：原对象身份、内容与覆盖约束，完成前不得并发修改数据。
 // 返回：已收到成功状态及合规元数据时交付。条件创建冲突、超限或未知状态均失败。
 func (s *S3ObjectStore) Put(ctx context.Context, input PutObject) (ObjectMetadata, error) {
-	return runS3Object(s, ctx, func(call context.Context, state *s3ObjectState) (ObjectMetadata, error) {
+	return runS3Object(s, ctx, objectPut, func(result ObjectMetadata) uint64 {
+		return result.Size
+	}, func(call context.Context, state *s3ObjectState) (ObjectMetadata, error) {
 		if len(input.Body) > state.maxBytes {
 			return ObjectMetadata{}, ObjectSizeError{
 				Actual: uint64(len(input.Body)),
@@ -79,7 +81,9 @@ func (s *S3ObjectStore) Put(ctx context.Context, input PutObject) (ObjectMetadat
 // - key：已经验证的原对象身份。
 // 返回：完整且符合校验要求的对象与元数据。远端不存在、损坏、超限或读取失败时不交付部分正文。
 func (s *S3ObjectStore) Get(ctx context.Context, key ObjectKey) (GetObject, error) {
-	return runS3Object(s, ctx, func(call context.Context, state *s3ObjectState) (GetObject, error) {
+	return runS3Object(s, ctx, objectGet, func(result GetObject) uint64 {
+		return uint64(len(result.Body))
+	}, func(call context.Context, state *s3ObjectState) (GetObject, error) {
 		return readS3Response(call, state, s3ObjectRequest{
 			method: http.MethodGet,
 			key:    key,
@@ -95,7 +99,7 @@ func (s *S3ObjectStore) Get(ctx context.Context, key ObjectKey) (GetObject, erro
 // - key：确切对象身份。
 // 返回：远端存在且元数据完整时返回；摘要可缺省，本操作不核对正文与摘要。
 func (s *S3ObjectStore) Head(ctx context.Context, key ObjectKey) (ObjectMetadata, error) {
-	return runS3Object(s, ctx, func(call context.Context, state *s3ObjectState) (ObjectMetadata, error) {
+	return runS3Object(s, ctx, objectHead, nil, func(call context.Context, state *s3ObjectState) (ObjectMetadata, error) {
 		return readS3Response(call, state, s3ObjectRequest{
 			method: http.MethodHead,
 			key:    key,
@@ -124,7 +128,7 @@ func (s *S3ObjectStore) Head(ctx context.Context, key ObjectKey) (ObjectMetadata
 // - key：已经校验的对象身份。
 // 返回：远端返回成功或 404 时成功，其它状态与传输异常保持原分类。
 func (s *S3ObjectStore) Delete(ctx context.Context, key ObjectKey) error {
-	_, err := runS3Object(s, ctx, func(call context.Context, state *s3ObjectState) (struct{}, error) {
+	_, err := runS3Object(s, ctx, objectDelete, nil, func(call context.Context, state *s3ObjectState) (struct{}, error) {
 		return readS3Response(call, state, s3ObjectRequest{
 			method: http.MethodDelete,
 			key:    key,
@@ -143,7 +147,7 @@ func (s *S3ObjectStore) Delete(ctx context.Context, key ObjectKey) error {
 // - ctx：原就绪检查期限。
 // 返回：远端 HEAD bucket 确认成功时为 nil。权限、网络或目标不存在保留拒绝。
 func (s *S3ObjectStore) HealthCheck(ctx context.Context) error {
-	_, err := runS3Object(s, ctx, func(call context.Context, state *s3ObjectState) (struct{}, error) {
+	_, err := runS3Object(s, ctx, objectBucketProbe, nil, func(call context.Context, state *s3ObjectState) (struct{}, error) {
 		return readS3Response(call, state, s3ObjectRequest{
 			method:     http.MethodHead,
 			bucketOnly: true,

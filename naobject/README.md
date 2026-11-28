@@ -8,6 +8,8 @@
 
 连接关闭前先停止新调用并等待已接纳请求释放实际响应，然后清理池和私有凭据副本。失败或取消可能发生在远端写入之后，调用方应按稳定 key 核对实际状态。
 
+`MetricsSnapshot()` 读取单池累计事实。`NewObjectStoreMetricsReader(stores...)` 将多个池汇总为一份 [指标读者](../nametrics-core/README.md)，可交给 [Prometheus HTTP 入口](../nametrics-http/README.md)。`naobject_requests_total` 按对象动作和固定结局计数，`naobject_request_duration_seconds` 记录完整返回的调用，`naobject_transferred_bytes_total` 只计确认成功的上传和下载正文。bucket 探测独立于对象动作。调用方取消只计入请求结局，连接池自身超时计为传输失败。
+
 ## 文件上传与分片
 
 提供 S3 上传、本地文件上传、分片暂存/合并、图片处理与视频取帧。导入 `nasa/naobject`，通过 `UploadFile` 统一上传入口。

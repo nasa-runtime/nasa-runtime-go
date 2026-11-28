@@ -76,6 +76,7 @@ type directory struct {
 	owners         map[string]*resourceOwner
 	applicationID  uint64
 	schemaMetrics  *schemaRegistryMetricsReader
+	objectMetrics  *applicationObjectMetricsReader
 	webIdempotency *naweb.IdempotencyBinding
 }
 

@@ -41,7 +41,8 @@ type sourceState struct {
 	name           string
 	lanes          map[string]*Producer
 	names          []string
-	admission      *atomic.Bool
+	admission      sourceAdmission
+	ownerClaimed   atomic.Bool
 	consumerGroups consumerGroupDefaults
 	closeOnce      sync.Once
 	done           chan struct{}
@@ -56,6 +57,18 @@ type sourceState struct {
 	replayWorkers int
 	transferMu    sync.Mutex
 	incoming      map[*replayTask]struct{}
+}
+
+type sourceAdmission struct {
+	closed    atomic.Bool
+	directory *atomic.Bool
+}
+
+// Load 业务作用：用同一检查核对物理来源与目录的停止准入边界。
+// 参数说明: 无。
+// 返回：来源已单独退役或所属目录已停止时为 true。
+func (a *sourceAdmission) Load() bool {
+	return a.closed.Load() || a.directory != nil && a.directory.Load()
 }
 
 type sourcePlan struct {
@@ -122,7 +135,7 @@ func NewSource(config SourceConfig) (*Source, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newSource(plan, new(atomic.Bool))
+	return newSource(plan, nil)
 }
 
 // planSource 业务作用：冻结 Kafka 来源与全部 lane 的配置，验证各个范围和覆盖之间的约束。
@@ -170,20 +183,20 @@ func planSource(config SourceConfig) (sourcePlan, error) {
 // newSource 业务作用：将已验证的来源计划装配成独立物理 lane，并接入所属运行域的准入门禁。
 // 参数说明：
 // - plan：完整冻结的来源配置。
-// - admission：单来源或多来源目录共同的停止准入信号。
+// - directory：多来源目录的共同停止准入信号；独立来源为空。
 // 返回：物理来源；部分构造失败时归还此前创建的全部资源。
-func newSource(plan sourcePlan, admission *atomic.Bool) (*Source, error) {
+func newSource(plan sourcePlan, directory *atomic.Bool) (*Source, error) {
 	state := &sourceState{
 		name:           plan.name,
 		lanes:          make(map[string]*Producer, len(plan.lanes)),
 		names:          plan.names,
-		admission:      admission,
+		admission:      sourceAdmission{directory: directory},
 		consumerGroups: plan.consumerGroups,
 		done:           make(chan struct{}),
 	}
 	// 完整配置先通过核对，最后才交付来源句柄，避免业务取得只初始化了一部分的路由。
 	for _, name := range plan.names {
-		producer, err := newProducer(plan.lanes[name], plan.topics, name, admission)
+		producer, err := newProducer(plan.lanes[name], plan.topics, name, &state.admission)
 		if err != nil {
 			// 构造失败时来源尚未对外开放，先回收已启动的连接和线程，再返回错误。
 			state.startClose()
@@ -277,8 +290,8 @@ func (s *Source) Close(ctx context.Context) error {
 // 参数说明: 无。
 // 返回：无返回值；实际退出另由原完成信号通知。
 func (s *sourceState) startClose() {
-	// 先同步撤销共同准入，随后才允许异步排干，避免已经借出的句柄在它所属 lane 开始排干前越权提交。
-	s.admission.Store(true)
+	// 先同步撤销本来源的所有入口，再启动物理排干。单来源退役不影响其它名称的业务资格。
+	s.admission.closed.Store(true)
 	s.closeOnce.Do(func() {
 		go s.closeLanes()
 	})

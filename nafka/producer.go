@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -78,7 +77,7 @@ type producerState struct {
 	client        *kgo.Client
 	config        ProducerConfig
 	topics        map[string]struct{}
-	sourceClosing *atomic.Bool
+	sourceClosing *sourceAdmission
 
 	mu      sync.Mutex
 	status  ProducerSnapshot
@@ -107,7 +106,7 @@ func NewProducer(config ProducerConfig) (*Producer, error) {
 // - lane：物理生产通道名称。
 // - sourceClosing：所属来源的共同停止准入信号；独立生产方为空。
 // 返回：该 lane 的物理客户端，SDK 无法构造时返回 ErrConfig。
-func newProducer(config ProducerConfig, topics map[string]struct{}, lane string, sourceClosing *atomic.Bool) (*Producer, error) {
+func newProducer(config ProducerConfig, topics map[string]struct{}, lane string, sourceClosing *sourceAdmission) (*Producer, error) {
 	compression, err := producerCompression(config.Compression)
 	if err != nil {
 		return nil, err

@@ -36,6 +36,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `NewSources` 接受 `map[string]SourceConfig`，每个键固定一个来源的身份、broker、允许主题及 lane。`sources.Source("billing")` 返回绑定到该来源的业务句柄。`sources.Default()` 查找显式命名为 `default` 的来源，缺失时返回 `ErrSource`。来源故障只影响向该来源提交的记录，不会把同名主题发送到另一个来源。
 
+目录所有者可以用 `sources.ClaimSource("billing")` 把原命名来源的运行和关闭责任交给一个组件。每个来源只移交一次，沿用原有客户端、主题及 lane。关闭该来源会立即撤销同名句柄的准入，并等待其实际 Kafka 责任退出。其它来源继续工作，目录整体停止仍会同时撤销所有来源的资格并等待它们关闭。
+
 目录拥有统一关闭权。业务句柄可选择该来源的 lane 并查看状态。`sources.Close(ctx)` 同时撤销所有来源已借出句柄的准入，等待各物理来源实际关闭。
 
 `ObservePartition(ctx, topic, partition)` 查询显式允许的 Kafka 主题和分区，返回 broker 的集群 ID、主题 ID、分区总数、保留起点及已提交末尾 LSO。查询不加入消费组或提交位点；前后两次元数据须确认同一主题和分区代次。每个来源同一时间保留一个观测，调用已有观测时返回 `ErrObservationBusy`。

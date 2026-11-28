@@ -10,7 +10,10 @@ import (
 
 const DefaultSource = "default"
 
-var ErrSource = errors.New("Kafka source is not configured")
+var (
+	ErrSource        = errors.New("Kafka source is not configured")
+	ErrSourceClaimed = errors.New("Kafka source lifecycle has already been claimed")
+)
 
 // Sources 管理一个固定 Kafka 来源目录和所有底层来源的统一关闭。
 type Sources struct {
@@ -87,8 +90,40 @@ func NewSources(configs map[string]SourceConfig) (*Sources, error) {
 // Source 业务作用：绑定业务句柄到精确配置的来源，防止同名主题在不同集群之间误用。
 // 参数说明：
 // - name：目录中声明的来源名称。
-// 返回：该来源的发布句柄；来源不存在时返回 ErrSource，目录停止准入时返回 ErrClosed。
+// 返回：该来源的业务句柄；来源不存在时返回 ErrSource，来源或目录停止准入时返回 ErrClosed。
 func (r *Sources) Source(name string) (*SourceHandle, error) {
+	source, err := r.lookupSource(name)
+	if err != nil {
+		return nil, err
+	}
+	return &SourceHandle{source: source}, nil
+}
+
+// ClaimSource 业务作用：将指定命名来源的运行及单独关闭权交给一个子组件，复用原客户端及主题范围。
+// 参数说明：
+// - name：目录中已经声明且仍开放的精确来源名称。
+// 返回：唯一可关闭的来源所有权。重复移交、已停机或缺失时拒绝，目录关停仍等待该来源实际退出。
+func (r *Sources) ClaimSource(name string) (*Source, error) {
+	source, err := r.lookupSource(name)
+	if err != nil {
+		return nil, err
+	}
+	// 对同一原客户端只授予一次下游关闭权，避免两个独立子组件相互撤销业务。
+	if !source.state.ownerClaimed.CompareAndSwap(false, true) {
+		return nil, ErrSourceClaimed
+	}
+	if source.state.admission.Load() {
+		// 如果目录已停止，迟到的移交不能取得连接和消费启动资格。
+		return nil, ErrClosed
+	}
+	return source, nil
+}
+
+// lookupSource 业务作用：在精确目录内识别尚有准入权的物理来源。
+// 参数说明：
+// - name：要核对的原名称，不做自动替换。
+// 返回：原来源，或目录、来源退役和名称不存在的对应错误。
+func (r *Sources) lookupSource(name string) (*Source, error) {
 	if r == nil || r.state == nil || r.state.closing.Load() {
 		return nil, ErrClosed
 	}
@@ -96,7 +131,11 @@ func (r *Sources) Source(name string) (*SourceHandle, error) {
 	if !ok {
 		return nil, ErrSource
 	}
-	return &SourceHandle{source: source}, nil
+	if source.state.admission.Load() {
+		// 已由子组件单独关闭的名称仍保留状态记录，但不能再签发业务句柄。
+		return nil, ErrClosed
+	}
+	return source, nil
 }
 
 // Default 业务作用：取得显式声明为 default 的 Kafka 来源。

@@ -22,16 +22,6 @@ var (
 	registry   []*Command
 )
 
-// registerCommand 业务作用：将命令加入有限业务路由对应的指标目录。
-// 参数说明：
-// - c：需要被指标流观察的命令。
-// 返回：目录开始包含该命令，不执行请求正文。
-func registerCommand(c *Command) {
-	registryMu.Lock()
-	registry = append(registry, c)
-	registryMu.Unlock()
-}
-
 // snapshotRegistry 业务作用：复制命令引用后释放目录锁，避免观测 I/O 占用注册门禁。
 // 参数说明: 无。
 // 返回：当前命令引用的独立切片。
@@ -67,8 +57,10 @@ type Options struct {
 
 // Command 是多个调用者共享的执行隔离域和指标来源。
 type Command struct {
-	name  string // Dashboard 圈标题
-	group string // 归类名（圈按 group 分组）
+	managed          *managedRuntimeState
+	admissionFailure error
+	name             string // Dashboard 圈标题
+	group            string // 归类名（圈按 group 分组）
 
 	// bulkhead 信号量本体：用带缓冲 channel 模拟（容量 = maxConcurrent）。
 	//   nil = 不限并发（不建信号量）；非 nil = 容量 n 的信号量。
@@ -113,16 +105,43 @@ type Command struct {
 // - opts：命令名、并发容量、超时和响应配置；非正容量表示不限制并发。
 // 返回：可复用命令；构造后应由应用管理 Stop，零值 Command 不可用。
 func NewCommand(opts Options) *Command {
-	c := newCommand(opts)
-	c.observeCreated()
+	c, activity := newCommand(opts)
+	defer activity.release()
+	if c.admissionFailure == nil {
+		c.observeCreated()
+	}
 	return c
 }
 
 // newCommand 业务作用：准备命令并登记指标与周期任务，供共享目录在锁内唯一创建。
 // 参数说明：
-// - opts：已由宿主冻结的命令配置。
-// 返回：可用命令；本函数不执行日志 I/O，创建事件由调用方在目录锁外输出。
-func newCommand(opts Options) *Command {
+// - opts：宿主提供的原命令配置。
+// 返回：原代命令和调用方须于创建日志之后归还的责任。受管期间不满足目录条件时返回只会拒绝的命令。
+func newCommand(opts Options) (*Command, *managedActivity) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	if owner := managedCommandOwner; owner != nil {
+		command, activity, err := owner.register(opts)
+		if err == nil {
+			return command, activity
+		}
+		// 无错误返回的独立入口也必须遵守原代目录，禁止失败后另起无需受管的执行域。
+		command = allocateCommand(Options{})
+		command.managed = owner
+		command.admissionFailure = err
+		return command, nil
+	}
+	command := allocateCommand(opts)
+	registry = append(registry, command)
+	command.startCostTimeLogger()
+	return command, nil
+}
+
+// allocateCommand 业务作用：建立独立执行容量和指标内存，不提前发布名称或运行周期任务。
+// 参数说明：
+// - opts：命令原配置。
+// 返回：待原归属登记的完整命令。
+func allocateCommand(opts Options) *Command {
 	group := opts.Group
 	if group == "" {
 		group = "default"
@@ -148,10 +167,6 @@ func newCommand(opts Options) *Command {
 	if opts.MaxConcurrent > 0 {
 		c.sem = make(chan struct{}, opts.MaxConcurrent)
 	}
-	// 自动注册到全局表：SSE 端点据此遍历上报。
-	registerCommand(c)
-	// 每个命令从创建时刻计时，避免集中启动的日志观察共用一把执行锁。
-	c.startCostTimeLogger()
 	return c
 }
 
@@ -167,8 +182,11 @@ func (c *Command) SetPath(path string) {
 
 // Stop 业务作用：通知本命令的周期延迟日志停止。
 // 参数说明: 无。
-// 返回：可并发重复调用；不关闭业务准入，也不代替业务执行的排干。
+// 返回：可并发重复调用；受管命令的周期观测由其运行时统一停止。
 func (c *Command) Stop() {
+	if c.managed != nil {
+		return
+	}
 	stopped := false
 	c.stopOnce.Do(func() {
 		// 先停止后续周期观察，日志不持 Once 的控制锁。
@@ -191,8 +209,16 @@ func (c *Command) ID() uint64 {
 // WaitLogs 业务作用：等待已请求停止的周期日志任务及其终态输出真实结束。
 // 参数说明：
 // - ctx：本次观察期限，不撤销业务准入或取消业务正文。
-// 返回：周期任务实际退出时为 nil，否则返回等待错误；可重复等待，不代表命令请求已经排干。
+// 返回：周期任务实际退出时为 nil，否则返回原观察结局。受管命令等待原代集中观测，业务排干由运行时负责。
 func (c *Command) WaitLogs(ctx context.Context) error {
+	if c.managed != nil {
+		if ctx == nil {
+			return ErrManagedConfiguration
+		}
+		return waitManagedCompletion(ctx, c.managed.observerDone, func() error {
+			return c.managed.observerErr
+		})
+	}
 	select {
 	case <-c.costDone:
 		return nil
@@ -294,6 +320,11 @@ func invoke(ctx context.Context, fn func(context.Context) error) (err error) {
 // - fn：实际业务函数，不得把未受管后台工作当作正文完成。
 // 返回：业务错误、PanicError、ErrRejected 或等待超时；超时不证明正文已经退出或效果未发生。
 func (c *Command) Run(ctx context.Context, fn func(context.Context) error) error {
+	activity, err := c.admitManaged()
+	if err != nil {
+		return err
+	}
+	defer activity.release()
 	if ctx == nil || fn == nil {
 		if decision := c.invalid.Failure(); decision.Emit {
 			c.logger.Warn("command input rejected", "operation", "run", "reason", "invalid_input", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
@@ -328,7 +359,9 @@ func (c *Command) Run(ctx context.Context, fn func(context.Context) error) error
 	tctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	done := make(chan error, 1)
+	activity.retain()
 	go func() {
+		defer activity.release()
 		err := ErrExecutionExited
 		defer func() {
 			// 正文与终态日志都持有真实名额，外层取消不能提前放行下一笔副作用。
@@ -375,6 +408,13 @@ func (c *Command) recordResult(err error, latency time.Duration) {
 // - next：实际业务 handler；限时模式不支持流式输出。
 // 返回：完成或发出拒绝/超时响应；后台正文仍运行时继续持有并发额度。
 func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	activity, err := c.admitManaged()
+	if err != nil {
+		// 原代已关闭或目录拒绝，旧路由不能转交给新的隔离域或直接执行。
+		http.Error(w, "isolation unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer activity.release()
 	if err := r.Context().Err(); err != nil {
 		c.observeWait(err, "before_admission", 0)
 		c.writeTimeout(w)
@@ -422,7 +462,9 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 	tw := &timeoutWriter{h: make(http.Header)}
 	done := make(chan struct{})
 	panicCh := make(chan any, 1)
+	activity.retain()
 	go func() {
+		defer activity.release()
 		returned := false
 		defer func() {
 			value := recover()

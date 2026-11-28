@@ -88,7 +88,15 @@ func TryInitIsolation(rules []IsolationRule, contextPath string) error {
 		}
 		return ErrIsolationBusy
 	}
+	registryMu.Lock()
+	if managedCommandOwner != nil {
+		// 独立表不能占用受管目录，否则原代结束时无法确定规则的撤销归属。
+		registryMu.Unlock()
+		isolationMu.Unlock()
+		return ErrManagedConflict
+	}
 	if state := isolation.Load(); state != nil && state.table != nil {
+		registryMu.Unlock()
 		isolationMu.Unlock()
 		if decision := isolationInstalled.Failure(); decision.Emit {
 			commandLogger.Warn("isolation replacement rejected", "operation", "isolation_prepare", "reason", "already_initialized", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
@@ -97,6 +105,7 @@ func TryInitIsolation(rules []IsolationRule, contextPath string) error {
 	}
 	// 先发布准备保护，再解析候选；并发请求不能在显式配置尚未成立时绕过隔离。
 	isolation.Store(&isolationState{})
+	registryMu.Unlock()
 	table, reason, err := prepareIsolation(rules, contextPath)
 	if err != nil {
 		isolationMu.Unlock()
@@ -261,7 +270,8 @@ func (t *isolationTable) getOrCreateCommand(route string, cfg isolationCfg) *Com
 		Timeout:       msToDuration(cfg.timeout),
 		TPS:           cfg.tpsWeight,
 	}
-	cmd := newCommand(opts)
+	cmd, activity := newCommand(opts)
+	defer activity.release()
 	cmd.SetPath(route) // 显示真实路由
 	t.commands.Store(route, cmd)
 	commandCreationMu.Unlock()

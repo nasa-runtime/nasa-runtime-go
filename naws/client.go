@@ -1,7 +1,6 @@
 package naws
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"net"
@@ -44,6 +43,7 @@ type Client struct {
 	autoHeartbeat bool
 	connectTO     time.Duration
 	maxFrame      int
+	queueCapacity int
 
 	autoReconnect bool
 	reconnectMin  time.Duration
@@ -65,7 +65,10 @@ type ClientBuilder struct {
 	c *Client
 }
 
-// NewClientBuilder 起一个 builder。对照 Rust Client::builder。
+// NewClientBuilder 业务作用：为固定远端地址准备一个使用有界发送和原生协议的出站客户端。
+// 参数说明：
+// - addr：服务端的 TCP 拨号地址。
+// 返回：未访问网络的构造器，宿主可继续指定认证、超时及容量。
 func NewClientBuilder(addr string) *ClientBuilder {
 	return &ClientBuilder{c: &Client{
 		addr:          addr,
@@ -74,6 +77,7 @@ func NewClientBuilder(addr string) *ClientBuilder {
 		autoHeartbeat: true,
 		connectTO:     5 * time.Second,
 		maxFrame:      16 * 1024 * 1024,
+		queueCapacity: 256,
 		reconnectMin:  200 * time.Millisecond,
 		reconnectMax:  5 * time.Second,
 		handlers:      make(map[string]ClientEventCallback),
@@ -90,6 +94,17 @@ func (b *ClientBuilder) ConnectTimeout(d time.Duration) *ClientBuilder {
 	return b
 }
 func (b *ClientBuilder) MaxFrame(n int) *ClientBuilder { b.c.maxFrame = max(n, 1); return b }
+
+// Capacity 业务作用：为已认证的出站连接限制物理待发送条数和每帧协议字节。
+// 参数说明：
+// - queueCapacity：每个活动连接允许等待写出的帧数。
+// - maxFrameBytes：类型、模式和正文的单帧字节范围。
+// 返回：同一构造器；队列限制收敛到 1 至 4096，帧限制收敛到 1 字节至 16 MiB。
+func (b *ClientBuilder) Capacity(queueCapacity, maxFrameBytes int) *ClientBuilder {
+	b.c.queueCapacity = min(max(queueCapacity, 1), 4096)
+	b.c.maxFrame = min(max(maxFrameBytes, 1), 16<<20)
+	return b
+}
 
 // AutoReconnect 开启断线自动重连(指数退避 min..max)。对照 Rust auto_reconnect。
 func (b *ClientBuilder) AutoReconnect(on bool) *ClientBuilder { b.c.autoReconnect = on; return b }
@@ -131,16 +146,17 @@ func (c *Client) OnDisconnect(f ClientDisconnectCallback) {
 // SendMessage 业务作用：将完整业务消息交给本次仍有效的连接队列。
 // 参数说明：
 // - msg：待编码的原消息信封，在调用期间保持稳定。
-// 返回：原会话成功接管时为 true。关闭、切换连接、编码失败或容量耗尽时为 false。
+// 返回：原会话成功接管时为 true。挂起、关闭、切换连接、超出帧界或队列满时为 false。
 func (c *Client) SendMessage(msg *naws_proto.Message) bool {
 	c.mu.Lock()
 	tx := c.outbox
+	activated := c.run != nil && c.run.activated
 	c.mu.Unlock()
-	if msg == nil || tx == nil {
+	if !activated || msg == nil || tx == nil || !clientMessageMaterialFits(msg, c.maxFrame) {
 		return false
 	}
 	payload, err := msg.Encode(naws_proto.BitpackTlv)
-	if err != nil {
+	if err != nil || !nativePayloadFits(c.maxFrame, len(payload)) {
 		return false
 	}
 	frame := EncodeFrame(FrameEvent, wireModeBitpck, payload)
@@ -182,40 +198,6 @@ func (c *Client) SendToEndpoint(event string, payload []byte, endpoints ...strin
 	m := clientBaseMsg(event, payload)
 	m.Routers = strSlicePtrs(endpoints)
 	return c.SendMessage(m)
-}
-
-// ── 后台:握手 / writer / reader / supervisor / heartbeat ───────────────────
-
-// readLoop 读循环:解帧分派;连接结束(EOF/CLOSE/错误)或 close() 取消即返回。对照 Rust read_loop。
-func (c *Client) readLoop(reader *bufio.Reader) {
-	codec := NewFrameCodec(c.maxFrame)
-	for {
-		frame, err := codec.ReadFrame(reader)
-		if err != nil {
-			return
-		}
-		switch frame.Typ {
-		case FrameEvent, FrameBroadcast:
-			mode, ok := naws_proto.ModeFromOrdinal(frame.Mode)
-			if !ok {
-				continue
-			}
-			msg := &naws_proto.Message{}
-			if msg.Decode(mode, frame.Payload) != nil {
-				continue
-			}
-			c.dispatch(msg)
-		case FramePong:
-			// 控制帧校验:PONG 必须 VARINT + 空 payload;非法即视为协议错误断开。
-			if frame.Mode != wireModeVarint || len(frame.Payload) != 0 {
-				return
-			}
-		case FrameClose:
-			// CLOSE:无论如何都断开(畸形也断,只是不再深究)。
-			return
-		default:
-		}
-	}
 }
 
 // dispatch 把命中的回调先取出再释放锁,避免回调内再注册 handler 自锁死;每个回调 panic 隔离。

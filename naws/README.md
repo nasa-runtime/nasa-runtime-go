@@ -63,6 +63,8 @@ Redis 通知器从真实 Stream 末尾确定首次游标，断开后沿最后读
 
 `Client.ConnectContext(ctx)` 让调用方为首次拨号与鉴权设置共同期限。首次认证成功后，收发与自动重连由客户端继续持有。`WaitClosedContext(ctx)` 只观察调用时持有的连接代次，等待其读写、心跳与回调实际退出，超时后仍可继续等待。
 
+`Client.ConnectSuspended(ctx)` 在认证后保持心跳和控制帧处理，调用 `Activate()` 才允许业务发送和回调。激活前最多保留 64 条早到事件，累积正文上限为该客户端的单帧预算，超过任一额度时结束当前物理会话。激活后按原顺序交付已保留事件。`ClientBuilder.Capacity` 同时约束单帧字节及物理等待队列，`SendMessage` 的成功只表示当前连接在本地接管。
+
 宿主协调 listener、回调、Notifier 和客户端的关闭顺序，所有 Redis 使用者退出后才关闭共享连接。连接计数为空也不能替代正在执行的业务责任判断。
 
 [部署](../docs/deployment.md) · [安全策略](../SECURITY.md)

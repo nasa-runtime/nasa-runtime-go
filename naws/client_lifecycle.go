@@ -10,9 +10,11 @@ import (
 var errClientContext = errors.New("ws client: context is required")
 
 type clientRun struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+	activation chan struct{}
+	activated  bool
 }
 
 // Connect 业务作用：建立一个独立出站连接所有者，等待首次实际认证。
@@ -27,6 +29,23 @@ func (c *Client) Connect() (*proto.AuthResponse, error) {
 // - ctx：首次实际建连和认证范围；成功交付后，连接继续由客户端管理。
 // 返回：原认证响应或失败。取消期间不能发布晚到的认证或留下已经放开代次的连接任务。
 func (c *Client) ConnectContext(ctx context.Context) (*proto.AuthResponse, error) {
+	return c.connect(ctx, false)
+}
+
+// ConnectSuspended 业务作用：完成出站认证并保持协议处理，等待宿主单独开放业务收发。
+// 参数说明：
+// - ctx：首次拨号和认证的共同范围。
+// 返回：原确认响应或失败。未激活时拒绝业务发送，早到接收由固定条数及字节额度保护。
+func (c *Client) ConnectSuspended(ctx context.Context) (*proto.AuthResponse, error) {
+	return c.connect(ctx, true)
+}
+
+// connect 业务作用：为宿主准备或直接使用保留相互独立的一代网络和接流责任。
+// 参数说明：
+// - ctx：首连拨号和认证范围。
+// - suspended：是否在认证就绪后仍等待宿主开放业务。
+// 返回：原认证响应或实际失败。已经失去资格的代次不能发布业务状态。
+func (c *Client) connect(ctx context.Context, suspended bool) (*proto.AuthResponse, error) {
 	if ctx == nil {
 		return nil, errClientContext
 	}
@@ -41,9 +60,15 @@ func (c *Client) ConnectContext(ctx context.Context) (*proto.AuthResponse, error
 	// 原取消范围和完成通知必须在同一临界区发布，关闭或再次连接都只能作用于确切代次。
 	lifetime, cancel := context.WithCancel(context.Background())
 	run := &clientRun{
-		ctx:    lifetime,
-		cancel: cancel,
-		done:   make(chan struct{}),
+		ctx:        lifetime,
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		activation: make(chan struct{}),
+		activated:  !suspended,
+	}
+	if run.activated {
+		// 直接连接入口继续默认开放；只有显式挂起的代次等待宿主后续放行。
+		close(run.activation)
 	}
 	c.run = run
 	c.mu.Unlock()
@@ -78,6 +103,24 @@ func (c *Client) ConnectContext(ctx context.Context) (*proto.AuthResponse, error
 		err = ErrClientDisconnected
 	}
 	return nil, err
+}
+
+// Activate 业务作用：开放当前仍有效的代次，释放受限的早到事件并允许新业务发送。
+// 参数说明: 无。
+// 返回：同一代次仍有效时为 true。关闭中或没有当前代次时不发布资格。
+func (c *Client) Activate() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	run := c.run
+	if run == nil || run.ctx.Err() != nil {
+		// 已取消的代次不能借到宿主放行信号恢复业务，后续显式连接会取得自己的屏障。
+		return false
+	}
+	if !run.activated {
+		run.activated = true
+		close(run.activation)
+	}
+	return true
 }
 
 // IsRunning 业务作用：观察当前客户端是否仍由一代连接任务持有。

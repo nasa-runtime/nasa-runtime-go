@@ -86,7 +86,7 @@ func (c *Client) establishOnce(parent context.Context, run *clientRun) (*proto.A
 	return response, &clientConnection{
 		conn:      conn,
 		reader:    reader,
-		outbox:    make(chan []byte, 256),
+		outbox:    make(chan []byte, c.queueCapacity),
 		done:      make(chan struct{}),
 		heartbeat: heartbeatPeriod(response.HeartbeatTimeoutMs),
 	}, nil
@@ -273,7 +273,11 @@ func (c *Client) serveClientConnection(run *clientRun, connection *clientConnect
 			c.heartbeatLoop(run.ctx, connection.done, connection.outbox, connection.heartbeat)
 		})
 	}
-	c.readLoop(connection.reader)
+	frames := make(chan Frame)
+	children.Go(func() {
+		c.readClientFrames(connection, frames)
+	})
+	c.dispatchClientFrames(run, frames)
 }
 
 // clientWriterLoop 业务作用：独占本会话的实际网络写入，写失败后结束连接以唤醒读侧。

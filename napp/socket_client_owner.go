@@ -35,23 +35,14 @@ func (o *socketClientsOwner) prepare(ctx context.Context, scope *Scope) error {
 		return nil
 	}
 	o.app = scope.directory.application
-	o.entries = make([]socketClientEntry, len(o.plans))
-	for index, plan := range o.plans {
-		client, err := o.buildClient(ctx, plan)
-		if err != nil {
-			return err
-		}
-		o.entries[index] = socketClientEntry{
-			client:   client,
-			critical: plan.spec.Critical,
-		}
+	if err := o.prepareClients(ctx); err != nil {
+		return err
 	}
 	// 首次拨号以前交付整组关闭责任，任何后续鉴权、阶段或日志失败都可回收已经活动的会话。
 	if err := RegisterInitializerCleanup(scope, "outbound-sockets", o.drain); err != nil {
 		return err
 	}
-	o.stopped = make(chan struct{})
-	go o.stopOnApplicationRequest()
+	o.watchStop()
 	for index := range o.entries {
 		if err := o.authenticate(ctx, scope, index); err != nil {
 			return err
@@ -64,6 +55,34 @@ func (o *socketClientsOwner) prepare(ctx context.Context, scope *Scope) error {
 			return o.monitor, nil
 		},
 	})
+}
+
+// prepareClients 业务作用：先确定整组会话和凭据材料，再允许任何真实拨号。
+// 参数说明：
+// - ctx：所有固定凭据准备共用的取消与期限。
+// 返回：完整的未启动连接一起交给当前 owner；任何材料失败时不保留部分连接责任。
+func (o *socketClientsOwner) prepareClients(ctx context.Context) error {
+	entries := make([]socketClientEntry, len(o.plans))
+	for index, plan := range o.plans {
+		client, err := o.buildClient(ctx, plan)
+		if err != nil {
+			return err
+		}
+		entries[index] = socketClientEntry{
+			client:   client,
+			critical: plan.spec.Critical,
+		}
+	}
+	o.entries = entries
+	return nil
+}
+
+// watchStop 业务作用：在首连开始前建立独立的物理撤权责任，避免活动借用或慢日志挡住关停控制。
+// 参数说明: 无。
+// 返回：原应用停止通知已交付后台 owner；退出由同一初始化器或有限资源继续等待。
+func (o *socketClientsOwner) watchStop() {
+	o.stopped = make(chan struct{})
+	go o.stopOnApplicationRequest()
 }
 
 // buildClient 业务作用：固定本代真实连接配置和事件权限，避免在重连中读取变化的配置或回调目录。
@@ -115,11 +134,8 @@ func (o *socketClientsOwner) buildClient(ctx context.Context, plan socketClientP
 // 返回：完成首连与登记时成功，网络失败折叠为固定类别，未开放业务收发。
 func (o *socketClientsOwner) authenticate(ctx context.Context, scope *Scope, index int) error {
 	plan, entry := o.plans[index], &o.entries[index]
-	if _, err := entry.client.ConnectOnActivation(ctx, o.app.gate.Activation()); err != nil {
-		if canceled := ctx.Err(); canceled != nil {
-			return canceled
-		}
-		return ErrSocketClientAuthentication
+	if err := o.connect(ctx, entry.client); err != nil {
+		return err
 	}
 	health, err := registerInitializerReadiness(scope, "ws-client:"+plan.name, true, ReadinessPolicy{
 		AffectsReady:      entry.critical,
@@ -141,6 +157,27 @@ func (o *socketClientsOwner) authenticate(ctx context.Context, scope *Scope, ind
 		client: entry.client,
 		owner:  o,
 	})
+}
+
+// connect 业务作用：以原应用的接流通知完成实际拨号及认证，并保留统一的私密错误边界。
+// 参数说明：
+// - ctx：首次握手的宿主预算和取消。
+// - client：本组在拨号前持有独占关闭权的确切客户端。
+// 返回：完整认证、原取消或固定握手错误；对端明细不进入宿主错误。
+func (o *socketClientsOwner) connect(ctx context.Context, client *naws.Client) error {
+	if _, err := client.ConnectOnActivation(ctx, o.app.gate.Activation()); err != nil {
+		if canceled := ctx.Err(); canceled != nil {
+			return canceled
+		}
+		select {
+		case <-o.app.Stopping():
+			// 停止通知可先于启动 context 的取消到达，原套接字被主动打断仍属于取消。
+			return context.Canceled
+		default:
+			return ErrSocketClientAuthentication
+		}
+	}
+	return nil
 }
 
 // guardActivation 业务作用：在最终接流时复验当前会话，确保关键连接在共享门禁提交前仍持有认证权。

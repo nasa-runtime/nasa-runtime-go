@@ -92,8 +92,21 @@ func (g *GroupedCache) RegisterClearRef(sourceGroup string, alsoClear ...string)
 // - loader：返回已序列化字节的同步回源函数；跨语言共享值时由业务遵守共同编码。
 // 返回：缓存或回源数据；loader 错误直接返回，回填写入失败只累加 Stats，不覆盖业务成功结果。
 func (g *GroupedCache) GetOrLoad(ctx context.Context, group, field string, loader func(context.Context) ([]byte, error)) ([]byte, error) {
+	return g.getOrLoad(ctx, group, field, nil, loader)
+}
+
+// getOrLoad 业务作用：在同一组内单飞和 Redis 短租约下复用数据，保证需要检查的读路径在回源竞争前使用同一合同。
+// 参数说明：
+// - ctx：本次读取及取得回源责任后的共同期限。
+// - group：原 Redis Hash 键。
+// - field：Hash 内的确切字段。
+// - accept：可选的已存正文校验。不接受的原值按未命中处理。
+// - loader：返回同一业务编码的同步回源函数。
+// 返回：已接受的缓存或回源结果。回源错误传播，缓存错误继续按既有降级策略处理。
+func (g *GroupedCache) getOrLoad(ctx context.Context, group, field string, accept func([]byte) bool,
+	loader func(context.Context) ([]byte, error)) ([]byte, error) {
 	// ---- 1. 先查缓存(HGET group field)。命中(含空哨兵→防穿透)直接返回 ----
-	if b, ok := g.tryRead(ctx, group, field); ok {
+	if b, ok := g.tryRead(ctx, group, field, accept); ok {
 		return b, nil
 	}
 
@@ -102,7 +115,7 @@ func (g *GroupedCache) GetOrLoad(ctx context.Context, group, field string, loade
 	sfKey := groupedIdentity(group, field)
 	v, err, _ := g.sf.Do(sfKey, func() (any, error) {
 		// ---- 3. double-check:进飞行后再查一次缓存 ----
-		if b, ok := g.tryRead(ctx, group, field); ok {
+		if b, ok := g.tryRead(ctx, group, field, accept); ok {
 			return b, nil
 		}
 
@@ -127,7 +140,7 @@ func (g *GroupedCache) GetOrLoad(ctx context.Context, group, field string, loade
 		deadline := time.Now().Add(time.Duration(g.waitMs) * time.Millisecond)
 		for time.Now().Before(deadline) {
 			time.Sleep(time.Duration(g.pollMs) * time.Millisecond)
-			if b, ok := g.tryRead(ctx, group, field); ok {
+			if b, ok := g.tryRead(ctx, group, field, accept); ok {
 				return b, nil // 别节点填好了:本请求没打 DB(跨节点去重的收益)
 			}
 		}
@@ -177,8 +190,9 @@ func (g *GroupedCache) InvalidateGroup(ctx context.Context, group string) error 
 // - ctx：读取操作的取消和期限。
 // - group：目标 Hash 完整键。
 // - field：目标字段。
-// 返回：命中时返回字节和 true，任何读取错误返回 false；不负责验证业务编码。
-func (g *GroupedCache) tryRead(ctx context.Context, group, field string) ([]byte, bool) {
+// - accept：可选的当前业务解码验证，确认为本类型才交付。
+// 返回：读取成功且验证通过时返回字节和 true。后端失败或不接受的缓存都允许原业务回源。
+func (g *GroupedCache) tryRead(ctx context.Context, group, field string, accept func([]byte) bool) ([]byte, bool) {
 	val, err := g.redis.HGet(ctx, group, field).Result()
 	if err == redis.Nil {
 		return nil, false // field 不存在 → 未命中
@@ -186,7 +200,12 @@ func (g *GroupedCache) tryRead(ctx context.Context, group, field string) ([]byte
 	if err != nil {
 		return nil, false // Redis 报错 → 降级回源
 	}
-	return []byte(val), true // 命中(含空哨兵)
+	data := []byte(val)
+	if accept != nil && !accept(data) {
+		// 旧数据无法由确切类型消费时沿原回源与锁合同更新，避免提前删除其它节点刚发布的值。
+		return nil, false
+	}
+	return data, true
 }
 
 // loadAndFill 业务作用：保留回源结果，并按配置安装缓存及其过期边界。

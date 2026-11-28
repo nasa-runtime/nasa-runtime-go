@@ -36,6 +36,8 @@ loader panic 和 Goexit 分别返回 `ErrGroupedExecutionPanic`、`ErrGroupedExe
 
 直接使用基础入口时，在开放业务流量前使用 `PrepareGroupedCache(ctx, client, ttlSeconds)`，传入由宿主拥有的 Redis 客户端和有期限的启动 context。返回错误时不继续安装该缓存，也不关闭借用客户端。
 
+`GetOrLoadGroupedJSON` 对同一 Redis Hash 字段使用类型化 JSON。旧正文无法解码时按未命中处理，复用组内单飞和跨节点短锁，再用回源结果回填。合法空值与空列表同样缓存。调用同一字段的所有业务须使用兼容 JSON 类型。
+
 `TryNewGroupedCache` 只做本地配置校验，随后可显式调用 `VerifyFieldTTL`。保留的 `NewGroupedCache` 同样只校验配置，但非法配置会 panic。构造结果必须共享指针，不得复制使用后的值。
 
 TTL 秒数允许 `0..31536000`，即最多 365 天。负值和超界值在发送命令前拒绝。零 TTL 明确允许永久字段，探测不访问 Redis；业务自行管理字段数量和清理。

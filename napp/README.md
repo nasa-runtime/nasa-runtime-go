@@ -180,6 +180,8 @@ grouped_caches:
 
 `Application.GroupedCache(name)` 和 `LookupGroupedCache(scope, name)` 返回绑定原应用的缓存句柄。`GetOrLoad` 优先查 Redis Hash，未命中时执行同步回源。字段失效仅删除单个字段，组失效同时删除当前组与直接关联组。Cluster 配置的同次失效目标必须位于同一 hash slot。应用停止后拒绝新缓存请求，已接纳的加载和 Redis 命令实际完成后才释放原来源。原配置段可用 `FileConfigRequestStartupResources.GroupedCaches` 固定，变更需要重启。[字段期限与并发语义](../cacheable/GROUPED_CACHE.md)
 
+`GetOrLoadGroupedCacheJSON` 提供类型化读取与回填。与业务 JSON 类型不匹配的缓存值触发同一套单飞和回源，合法的空列表或可空值照常命中。同一 Redis 字段的使用者须约定兼容的业务类型和 JSON 表达。
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

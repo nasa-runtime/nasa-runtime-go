@@ -38,7 +38,7 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 `ResolveFixedPartitions(ctx, group, starts)` 只读解析一组固定分区的实际起点。可使用保留起点、物理高水位、Unix 毫秒时间戳、明确的 offset 或稳定的组提交。时间戳没有匹配时使用观测到的高水位。缺少组提交时按 `MissingCommit` 选择最早、末尾或返回错误。全部坐标及主题代次核对后才返回完整结果。
 
-`StartFixedConsumer(ctx, config, starts)` 在同一来源和唯一消费组内固定读取这些分区。固定协议仅向完整计划的唯一成员交付分区。实际拉取前重新检查主题身份和起点的保留范围。与普通消费组一样，确认的连续前缀通过 `Commit` 取得真实 Kafka 回执。固定组失去分配时退场，需要继续时可用 `FixedStartCommitted` 从组的实际提交重新启动。
+`StartFixedConsumer(ctx, config, starts)` 在同一来源和唯一消费组内固定读取这些分区。固定协议仅向完整计划的唯一成员交付分区。确定的临时会话故障可按 `ConsumerConfig.Recovery` 接续。新成员必须重新取得完整分配，并核对原物理主题、分区范围、保留边界及稳定组提交。从第一次解析的绝对位置或原组最后一次确认提交的位置接续，等待期间的未确认记录可以再次交付。竞争性再平衡、外部位点变化、保留缺口、主题变化或未知提交会停止原组。可在核对实际状态后用 `FixedStartCommitted` 显式重开。
 
 `TransactionIdentity.TransactionalID()` 从稳定的应用、部署槽和工作单元派生 Kafka 事务 ID。字段按原始 UTF-8 字节编码，长度各自最多 256 字节。同一工作单元崩溃重开时使用相同身份，同时活动的部署槽使用不同身份。`DefaultTransactionLimits()` 提供有界的输入、暂存输出、回调和原生操作预算。调用方可用 `Validate()` 校验自定义预算。
 
@@ -120,7 +120,7 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `source.StartConsumer(ConsumerConfig{Group: group, Topics: topics})` 在来源允许的主题上启动一个具名消费组。每个来源对同一 group.id 保留一个实际 owner，离组后可重新启动。没有已提交位点时默认从末尾开始，可选择 `ConsumerEarliest` 或要求已有提交的 `ConsumerCommitted`。已保存的位置失效时停止该组。
 
-普通订阅组遇到确定的临时会话故障时，先撤销旧分配，等待旧会话的提交、死信和业务回调实际结束，再重建连接。原组句柄保持有效，等待期间就绪为 `ConsumerReadyRecovering`。重建优先使用 Kafka 的实际提交。使用 `ConsumerLatest` 时，首次以实际主题代次和已提交数据末尾冻结无提交分区的起点，之后没有提交仍从原位置接续，未确认记录可能再次交付。恢复预算和退避可用 `ConsumerConfig.Recovery` 配置，默认五分钟内至多十次，基准退避从三秒递增至一分钟。预算耗尽返回 `ErrConsumerRecoveryExhausted`。认证、权限、无效位点或提交结果未知会停止原组。固定分区组在失权后需要显式重开。
+普通订阅组遇到确定的临时会话故障时，先撤销旧分配，等待旧会话的提交、死信和业务回调实际结束，再重建连接。原组句柄保持有效，等待期间就绪为 `ConsumerReadyRecovering`。重建优先使用 Kafka 的实际提交。使用 `ConsumerLatest` 时，首次以实际主题代次和已提交数据末尾冻结无提交分区的起点，之后没有提交仍从原位置接续，未确认记录可能再次交付。恢复预算和退避可用 `ConsumerConfig.Recovery` 配置，默认五分钟内至多十次，基准退避从三秒递增至一分钟。预算耗尽返回 `ErrConsumerRecoveryExhausted`。认证、权限、无效位点或提交结果未知会停止原组。
 
 `group.Next(ctx)` 返回当前 assignment 的已提交原文。队列分别受 `MaxRecords` 和 `MaxBytes` 限制，交给业务后仍受 `MaxPending` 处理记录额度约束。分区失权时释放旧缓冲。`group.Snapshot()` 返回入组状态、当前分区和分配代次。Kafka 自动提交关闭。`group.Close(ctx)` 由当前 owner 发起离组并等待原客户端真正退出。来源关闭时也会等待所拥有的消费组退出。
 

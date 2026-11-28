@@ -16,7 +16,7 @@ var ErrConsumerRecoveryExhausted = errors.New("Kafka consumer session recovery b
 
 var errConsumerSessionTransient = errors.New("Kafka consumer session temporarily lost")
 
-// ConsumerRecoveryConfig 约束普通订阅组在滑动窗口内重建物理 Kafka 会话的次数和退避。
+// ConsumerRecoveryConfig 约束消费组在滑动窗口内重建物理 Kafka 会话的次数和退避。
 type ConsumerRecoveryConfig struct {
 	InitialDelay time.Duration
 	MaxDelay     time.Duration
@@ -79,14 +79,18 @@ func (s *consumerState) retireConsumerSession() bool {
 	}
 	// 在持锁区撤销原文、待处理进度和旧分区权限，先于等待在途提交、死信或回调。
 	s.recovering = true
-	s.retiring = true
-	s.replaceAssignmentLocked(nil, groupGeneration{})
+	if s.retiring {
+		s.notify()
+	} else {
+		s.retiring = true
+		s.replaceAssignmentLocked(nil, groupGeneration{})
+	}
 	return true
 }
 
 // freezeConsumerRecovery 业务作用：冻结滑动预算和带退避的会话接续参数，限制长期故障占用的资源。
 // 参数说明：
-// - config：可以缺省的普通组会话策略。
+// - config：可以缺省的会话恢复策略。
 // 返回：独立的有限策略；负值、倒置的退避和超限窗口或次数拒绝。
 func freezeConsumerRecovery(config *ConsumerRecoveryConfig) (ConsumerRecoveryConfig, error) {
 	if config == nil {

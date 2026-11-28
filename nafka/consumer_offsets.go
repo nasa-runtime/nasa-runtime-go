@@ -288,13 +288,21 @@ func (p *partitionProgress) frontier() (int64, int32, bool) {
 // executeCommit 业务作用：独立等待实际 Kafka 位点确认。在真正提交前复验原始赋权和固定位置。
 // 参数说明：
 // - commit：已经接管并冻结的单分区提交。
-// 返回：无返回值。发布真实回执，并仅在对应的当前分配记录已确认位置。
+// 返回：无返回值。发布真实回执，在当前分配登记确认，并保留固定组已经确认的恢复位置。
 func (s *consumerState) executeCommit(commit *offsetCommit) {
 	ctx, cancel := context.WithTimeout(context.Background(), min(s.requestTimeout, 5*time.Minute))
 	defer cancel()
 	result := s.sendOffsetCommit(ctx, commit)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if result == nil && s.fixed != nil {
+		// 旧会话已接管的提交仍可能获得确切确认。排干前保留该物理位点，恢复不得回退到提交之前。
+		s.fixedResume[commit.result.ConsumerPartition] = fixedRecoveryPosition{
+			offset:      commit.result.NextOffset,
+			committed:   commit.result.NextOffset,
+			leaderEpoch: commit.epoch,
+		}
+	}
 	if result == nil && s.assignment == commit.result.Assignment && s.member == commit.member {
 		if progress := s.progress[commit.result.ConsumerPartition]; progress != nil {
 			progress.confirmed = commit.result.NextOffset

@@ -2,6 +2,8 @@ package nafka
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -9,9 +11,23 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
+var ErrFixedCommitChanged = errors.New("Kafka fixed group offset changed outside the owner")
+
 type fixedConsumerPlan struct {
 	positions map[ConsumerPartition]FixedPartitionPosition
 	topics    map[string][]int32
+}
+
+type fixedRecoveryPosition struct {
+	offset      int64
+	committed   int64
+	leaderEpoch int32
+}
+
+type fixedAssignment struct {
+	offsets    map[string]map[int32]kgo.Offset
+	partitions map[ConsumerPartition]struct{}
+	resume     map[ConsumerPartition]fixedRecoveryPosition
 }
 
 // StartFixedConsumer 业务作用：在真实 Kafka 组成员权威之下只处理指定固定分区。
@@ -130,40 +146,60 @@ func (p *fixedConsumerPlan) matches(actual map[ConsumerPartition]struct{}) bool 
 	return true
 }
 
-// adjustFixedOffsets 业务作用：在 SDK 真正开放 Fetch 前保持固定分区的原始绝对起点。
+// adjustFixedOffsets 业务作用：在 SDK 真正开放 Fetch 前验证唯一成员、物理范围和已确认的恢复坐标。
 // 参数说明：
 // - ctx：当前原生分配被撤销或结束时取消的范围。
-// - offsets：由实际消费组获取的待分配分区。
-// 返回：经重新核对的原始读取位置和已发布的完整本地分配，失效时终止该固定 owner。
+// - offsets：由实际消费组获取的待分配分区及其稳定组提交。
+// 返回：经重新核对的读取位置和完整分配，身份、保留或外部位点变化时停止该固定 owner。
 func (s *consumerState) adjustFixedOffsets(ctx context.Context, offsets map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
+	s.mu.Lock()
+	if s.closing || s.retiring || s.source.admission.Load() {
+		s.mu.Unlock()
+		return nil, context.Canceled
+	}
+	client := s.client
+	resume := maps.Clone(s.fixedResume)
+	s.mu.Unlock()
+	member, generation := client.GroupMetadata()
 	ctx, cancel := context.WithTimeout(ctx, min(s.requestTimeout, 5*time.Minute))
 	defer cancel()
-	adjusted, partitions, err := s.fixed.verifyStarts(ctx, s.client, offsets)
+	verified, err := s.fixed.verifyStarts(ctx, client, offsets, resume)
+	currentMember, currentGeneration := client.GroupMetadata()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 晚到的探测结果不能打开已失权或关停的会话，也不能取消正在进行的合法接续。
+	if s.closing || s.retiring || s.client != client || s.source.admission.Load() {
+		return nil, context.Canceled
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
-		s.stop(err)
+		s.stopLocked(err)
 		return nil, err
 	}
-	member, generation := s.client.GroupMetadata()
-	if err := ctx.Err(); err != nil || member == "" || generation < 0 {
-		s.stop(ErrConsumerAssignment)
+	if member == "" || generation < 0 || currentMember != member || currentGeneration != generation {
+		s.stopLocked(ErrConsumerAssignment)
 		return nil, ErrConsumerAssignment
 	}
-	// 真实成员及其完整物理起点都已核验，至此才能打开本地交付。
-	s.replaceAssignment(partitions, groupGeneration{
+	// 原成员及完整物理坐标均已复验，先保存整组恢复证据，再开放对应代次的交付。
+	s.fixedResume = verified.resume
+	s.replaceAssignmentLocked(verified.partitions, groupGeneration{
 		member:     member,
 		generation: generation,
 	})
-	return adjusted, nil
+	return verified.offsets, nil
 }
 
 // verifyStarts 业务作用：复验 Kafka 刚授予的固定范围及每条恢复绝对位置。
 // 参数说明：
 // - ctx：共同的原生查询期限。
 // - client：已绑定到同一来源的实际 Kafka 客户端。
-// - offsets：协调器为本轮成员响应的分区。
+// - offsets：协调器为本轮成员响应的分区及稳定组提交。
+// - resume：原 owner 保留的跨会话位置，首次分配时为空。
 // 返回：完整固定绝对位置和分区集合，身份、范围和保留冲突时没有局部结果。
 func (p *fixedConsumerPlan) verifyStarts(ctx context.Context, client *kgo.Client,
-	offsets map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, map[ConsumerPartition]struct{}, error) {
+	offsets map[string]map[int32]kgo.Offset, resume map[ConsumerPartition]fixedRecoveryPosition) (fixedAssignment, error) {
 	partitions := make(map[ConsumerPartition]struct{})
 	for topic, perPartition := range offsets {
 		for partition := range perPartition {
@@ -171,45 +207,69 @@ func (p *fixedConsumerPlan) verifyStarts(ctx context.Context, client *kgo.Client
 		}
 	}
 	if !p.matches(partitions) {
-		return nil, nil, ErrConsumerAssignment
+		return fixedAssignment{}, ErrConsumerAssignment
 	}
 	adjusted := make(map[string]map[int32]kgo.Offset, len(p.topics))
+	verified := make(map[ConsumerPartition]fixedRecoveryPosition, len(partitions))
 	for topic, indexes := range p.topics {
 		identity, err := readTopicIdentity(ctx, client, topic)
 		if err != nil {
-			return nil, nil, err
+			return fixedAssignment{}, err
 		}
 		perPartition := make(map[int32]kgo.Offset, len(indexes))
 		for _, index := range indexes {
-			expected := p.positions[ConsumerPartition{Topic: topic, Partition: index}]
+			coordinate := ConsumerPartition{Topic: topic, Partition: index}
+			expected := p.positions[coordinate]
 			if !expected.matchesIdentity(identity) {
-				return nil, nil, ErrReadIdentity
+				return fixedAssignment{}, ErrReadIdentity
 			}
 			epoch := identity.partitions[index].epoch
+			position := fixedRecoveryPosition{
+				offset:      expected.Offset,
+				committed:   max(-1, offsets[topic][index].EpochOffset().Offset),
+				leaderEpoch: expected.LeaderEpoch,
+			}
+			if resume != nil {
+				previous, known := resume[coordinate]
+				if !known {
+					return fixedAssignment{}, ErrConsumerAssignment
+				}
+				// 外部位点变化可能意味着另一个 owner 在间隔期间提交，不能用本地旧权威覆盖它或借它跳过原文。
+				if previous.committed != position.committed {
+					return fixedAssignment{}, ErrFixedCommitChanged
+				}
+				position = previous
+			}
 			begin, err := readKafkaOffset(ctx, client, topic, index, epoch, -2, 0, false)
 			if err != nil {
-				return nil, nil, err
+				return fixedAssignment{}, err
 			}
 			high, err := readKafkaOffset(ctx, client, topic, index, epoch, -1, 0, false)
 			if err != nil {
-				return nil, nil, err
+				return fixedAssignment{}, err
 			}
-			if expected.Offset < begin || expected.Offset > high {
+			if position.offset < begin || position.offset > high {
 				// 已选的绝对位置失效时拒绝开放，避免自动跳到别处丢失记录。
-				return nil, nil, ErrFixedOffset
+				return fixedAssignment{}, ErrFixedOffset
 			}
-			perPartition[index] = kgo.NoResetOffset().At(expected.Offset).WithEpoch(epoch)
+			// 以记录此位置时的 leader epoch 交给 SDK 复验，当前高水位不能证明旧日志未曾截断。
+			perPartition[index] = kgo.NoResetOffset().At(position.offset).WithEpoch(position.leaderEpoch)
+			verified[coordinate] = position
 		}
 		after, err := readTopicIdentity(ctx, client, topic)
 		if err != nil {
-			return nil, nil, err
+			return fixedAssignment{}, err
 		}
 		if identity.cluster != after.cluster || identity.topicID != after.topicID || !slices.Equal(identity.partitions, after.partitions) {
-			return nil, nil, ErrTopologyChanged
+			return fixedAssignment{}, ErrTopologyChanged
 		}
 		adjusted[topic] = perPartition
 	}
-	return adjusted, partitions, nil
+	return fixedAssignment{
+		offsets:    adjusted,
+		partitions: partitions,
+		resume:     verified,
+	}, nil
 }
 
 // matchesIdentity 业务作用：仅允许当前物理主题仍属于原固定计划。

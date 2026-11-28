@@ -112,6 +112,7 @@ type consumerState struct {
 	closed            bool
 	recovering        bool
 	retiring          bool
+	fixedResume       map[ConsumerPartition]fixedRecoveryPosition
 	latestCandidate   *consumerLatestAssignment
 	latestFloors      map[ConsumerPartition]consumerLatestFloor
 	failure           error
@@ -185,9 +186,6 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 		return nil, err
 	}
 	config.Retry = nil
-	if fixed != nil && config.Recovery != nil {
-		return nil, ErrConfig
-	}
 	recovery, err := freezeConsumerRecovery(config.Recovery)
 	if err != nil {
 		return nil, err
@@ -269,7 +267,7 @@ func (s *consumerState) newConsumerClient() (*kgo.Client, error) {
 		kgo.BlockRebalanceOnPoll(),
 		kgo.OnPartitionsAssigned(s.onAssigned),
 		kgo.OnPartitionsRevoked(s.onRevoked),
-		kgo.OnPartitionsLost(s.onRevoked),
+		kgo.OnPartitionsLost(s.onLost),
 		kgo.ConsumeStartOffset(start),
 		// 一个历史提交位置失效后不得自动跳到其他位置，留给业务决定如何恢复。
 		kgo.ConsumeResetOffset(kgo.NoResetOffset()),
@@ -360,7 +358,7 @@ func ValidateConsumerGroup(group string) error {
 func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assignments map[string][]int32) {
 	member, generation := client.GroupMetadata()
 	if member == "" || generation < 0 {
-		s.stop(ErrConsume)
+		s.rejectAssignment(client, ErrConsume)
 		return
 	}
 	partitions := make(map[ConsumerPartition]struct{})
@@ -371,17 +369,17 @@ func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assign
 	for topic, partitionIDs := range assignments {
 		if _, allowed := slices.BinarySearch(s.config.Topics, topic); !allowed {
 			// 分配信息越过冻结的主题范围时停止新交付，避免其他来源的记录进入本组。
-			s.stop(ErrConsume)
+			s.rejectAssignment(client, ErrConsume)
 			return
 		}
 		for _, partition := range partitionIDs {
 			coordinate := ConsumerPartition{Topic: topic, Partition: partition}
 			if _, duplicate := partitions[coordinate]; duplicate || partition < 0 {
-				s.stop(ErrConsume)
+				s.rejectAssignment(client, ErrConsume)
 				return
 			}
 			if len(partitions) == limit {
-				s.stop(ErrCapacity)
+				s.rejectAssignment(client, ErrCapacity)
 				return
 			}
 			partitions[coordinate] = struct{}{}
@@ -390,7 +388,7 @@ func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assign
 	if s.fixed != nil {
 		if !s.fixed.matches(partitions) {
 			// 固定组有竞争成员或实际分配缺少分区时，不能发布一个局部 owner。
-			s.stop(ErrConsumerOwned)
+			s.rejectAssignment(client, ErrConsumerOwned)
 		}
 		// 固定组直到起点再次通过物理身份与保留检查才发布分配。
 		return
@@ -406,16 +404,53 @@ func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assign
 	s.replaceAssignment(partitions, authority)
 }
 
-// onRevoked 业务作用：失去 Kafka 分配后立即撤销当前队列的交付权。
-// 参数说明：无。
+// rejectAssignment 业务作用：当原生分配越过消费合同，只允许当前会话触发保护停机。
+// 参数说明：
+// - client：报告无效分配的原生会话。
+// - failure：无法授权该分配的确切原因。
+// 返回：无返回值。已退役会话的晚到事件不影响现行的恢复责任。
+func (s *consumerState) rejectAssignment(client *kgo.Client, failure error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client == client && !s.retiring {
+		s.stopLocked(failure)
+	}
+}
+
+// onRevoked 业务作用：撤销当前交付权，固定组在协调器正常再平衡时交还独占资格。
+// 参数说明：
+// - client：收到撤销的原生会话，用于忽略已退役会话的收尾回调。
 // 返回：无返回值。原代次原文留给仍有权的消费者读取。
-func (s *consumerState) onRevoked(_ context.Context, _ *kgo.Client, _ map[string][]int32) {
+func (s *consumerState) onRevoked(_ context.Context, client *kgo.Client, _ map[string][]int32) {
 	if s.fixed != nil {
-		// 固定组失去原成员后退场。重开从稳定组提交或明确重新声明的起点恢复。
-		s.stop(ErrConsumerAssignment)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !s.retiring && s.client == client {
+			// 主动再平衡可能已有竞争成员，原固定组不可借自动重建与其争夺分配。
+			s.stopLocked(ErrConsumerAssignment)
+		}
 		return
 	}
 	s.replaceAssignment(nil, groupGeneration{})
+}
+
+// onLost 业务作用：原生会话意外失效时立即撤销分区权威，并阻止旧客户端自行重新发布固定分配。
+// 参数说明：
+// - client：报告会话失效的原生客户端。
+// 返回：无返回值。原会话错误仍交给 poll 区分瞬时与永久失败，固定组不得继续使用旧位点提交。
+func (s *consumerState) onLost(_ context.Context, client *kgo.Client, _ map[string][]int32) {
+	if s.fixed == nil {
+		s.replaceAssignment(nil, groupGeneration{})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.retiring || s.client != client {
+		return
+	}
+	// 只有 owner 完成旧会话排干并构造新会话，才可以解除这里的分配发布门禁。
+	s.retiring = true
+	s.replaceAssignmentLocked(nil, groupGeneration{})
 }
 
 // replaceAssignment 业务作用：同步切换当前分区身份，丢弃对应旧分配尚未交付的原文。
@@ -558,7 +593,7 @@ func (s *consumerState) poll() error {
 			if errors.Is(fetchErr.Err, ErrReadIdentity) {
 				return ErrReadIdentity
 			}
-			if s.fixed == nil && transientConsumerSessionError(fetchErr.Err) {
+			if transientConsumerSessionError(fetchErr.Err) {
 				transient = true
 				continue
 			}

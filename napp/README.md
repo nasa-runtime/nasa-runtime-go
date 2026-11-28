@@ -138,6 +138,24 @@ http_clients:
 
 启用的名称在应用启动时固定。文件候选变更名称集合时拒绝整帧；同一名称下新地址、限额和 TLS 材料都准备成功后才一起发布。停止应用撤销其名称的业务准入并等待已接纳的请求。连接池的两代容量随受管发布槽管理，旧代没有真实退出时拒绝继续换代。[出站 TLS 材料](../nasecret-http/README.md)
 
+## 命名事务审计
+
+`audit_sinks` 将业务选定的审计事件写入原 SQL 事务的 Outbox。每个启用名称固定一个同源事务组件，准备阶段验证实际 Outbox 表结构和写入约束。
+
+```yaml
+audit_sinks:
+  accounts:
+    enabled: true
+    driver: pgsql
+    source: accounts-db
+```
+
+使用 `ConfigSnapshot.AuditSinksPlan(ctx)` 读取计划并把 `Initializer()` 加入应用。每份配置最多 64 个名称，省略 `enabled` 表示禁用。驱动可为 `mysql` 或 `pgsql`，省略 `source` 使用名为 `default` 的 SQL 事务组件。业务通过 `Application.AuditSink(name)` 明确选择审计能力，也可在声明 `AuditSinksInitializer` 依赖的初始化阶段调用 `LookupAuditSink(scope, name)`。
+
+在原来源的业务事务内调用 `RecordTransactional`，或用 `RecordTransactionalWithContext` 传入已认证的租户。成功表示审计已加入原事务，业务和审计由原事务共同提交或回滚。缺少或不匹配的事务、停止准入以及写入失败都会拒绝此次记录；已有事务的提交资格随失败撤销。该能力沿用既有表结构，无需启动独立投递器。[审计事件](../naaudit/README.md)
+
+使用 `NewFileConfigRequestReloaderWithStartupResources` 时，将已使用的审计计划填入 `FileConfigRequestStartupResources.AuditSinks`。整段 `audit_sinks` 绑定启动应用，后续修改驱动、来源或名称时要求重启。
+
 ## 应用资源与业务准入
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

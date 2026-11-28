@@ -55,6 +55,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.AuditSinks; plan != nil {
+		if plan.specs == nil {
+			return nil, ErrAuditSinkPlan
+		}
+		// 已登记的审计写入始终加入原 SQL 来源，后续文件不能把同名能力悄悄改绑到其它事务域。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        auditSinksConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

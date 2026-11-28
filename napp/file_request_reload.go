@@ -22,6 +22,7 @@ type FileConfigRequestStartupResources struct {
 	SocketClients    *SocketClientsPlan
 	SchemaRegistries *SchemaRegistriesPlan
 	RESTClients      *RESTClientsPlan
+	AuditSinks       *AuditSinksPlan
 }
 
 // FileConfigRequestReloader 将固定文件来源和材料解析连接到唯一受管请求发布槽。
@@ -99,7 +100,7 @@ func NewFileConfigRequestReloaderWithSocketClients(ctx context.Context, source *
 	return newFileConfigRequestReloader(ctx, source, initial, resolver, options, FileConfigRequestStartupResources{SocketClients: clients})
 }
 
-// NewFileConfigRequestReloaderWithStartupResources 业务作用：同时保护应用实际使用的出站连接、Registry 和 REST 固定定义及材料。
+// NewFileConfigRequestReloaderWithStartupResources 业务作用：同时保护应用实际使用的出站连接、Registry、REST 及审计固定定义。
 // 参数说明：
 // - ctx：来源、材料授权及初始证据的共同期限。
 // - source：与 initial 对应的固定文件来源。

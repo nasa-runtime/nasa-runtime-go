@@ -49,6 +49,23 @@ func NewObservedClient(config Config, transport http.RoundTripper, source *nadis
 	})
 }
 
+// NewOwnedObservedClient 业务作用：为共享发现的真实候选复验装配独立标准 HTTP 池。
+// 参数说明：
+// - config：原 HTTP 请求总预算、容量和目标解释策略。
+// - transport：自有连接池预算。
+// - source：唯一借用的原发现连接，仍由来源所在的宿主关闭。
+// - options：观察失败和实例连接协议策略。
+// 返回：未拨号的自有客户端；关闭只归还其 HTTP 责任和自有池，原来源可由其它客户端继续使用。
+func NewOwnedObservedClient(config Config, transport TransportConfig, source *nadisc.Connection, options ObservationOptions) (*Client, error) {
+	if source == nil {
+		return nil, ErrConfig
+	}
+	return newOwnedClient(config, transport, nil, &observedSource{
+		connection: source,
+		options:    options,
+	}, nil)
+}
+
 // resolve 业务作用：在最初业务期限内读取所选来源，保留每个 HTTP 投影对应的原实例身份。
 // 参数说明：
 // - ctx：原 HTTP 总期限。

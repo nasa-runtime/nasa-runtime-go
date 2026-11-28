@@ -38,7 +38,7 @@ func DefaultTransportConfig() TransportConfig {
 // - transport：独立连接与空闲预算；TLS使用系统信任，需自定义信任或代理时借用宿主传输。
 // 返回：无网络动作的自有客户端；完整校验失败不发布句柄，关闭只在真实调用排干后清理池连接。
 func NewOwnedClient(config Config, transport TransportConfig) (*Client, error) {
-	return newOwnedClient(config, transport, nil, nil)
+	return newOwnedClient(config, transport, nil, nil, nil)
 }
 
 // NewOwnedTLSClient 业务作用：为使用专属 CA 的外部服务建立受同一容量和关闭合同管理的 HTTPS 池。
@@ -70,7 +70,7 @@ func NewOwnedTLSClient(config Config, transport TransportConfig, roots *x509.Cer
 		}
 		tlsConfig.Certificates = []tls.Certificate{certificate}
 	}
-	return newOwnedClient(config, transport, nil, tlsConfig)
+	return newOwnedClient(config, transport, nil, nil, tlsConfig)
 }
 
 // NewOwnedDiscoveryClient 业务作用：组合自有HTTP连接池与宿主发现能力，同时提供内部和普通远程调用。
@@ -83,7 +83,7 @@ func NewOwnedDiscoveryClient(config Config, transport TransportConfig, discovery
 	if nilDependency(discovery) {
 		return nil, ErrConfig
 	}
-	return newOwnedClient(config, transport, discovery, nil)
+	return newOwnedClient(config, transport, discovery, nil, nil)
 }
 
 // newOwnedClient 业务作用：先验证池配置再构造私有传输，发布前明确其唯一关闭责任。
@@ -91,9 +91,10 @@ func NewOwnedDiscoveryClient(config Config, transport TransportConfig, discovery
 // - config：客户端运行预算。
 // - options：连接池完整正预算。
 // - discovery：可选的借用发现来源。
+// - observed：使用共享观察与提交复验时绑定的原来源，与 discovery 互斥。
 // - tlsConfig：本次已冻结的专属 TLS 信任与可选身份，空值使用默认系统信任。
 // 返回：独占传输的客户端；任意装配失败关闭尚未使用的池，不泄漏或修改借用资源。
-func newOwnedClient(config Config, options TransportConfig, discovery Discovery, tlsConfig *tls.Config) (*Client, error) {
+func newOwnedClient(config Config, options TransportConfig, discovery Discovery, observed *observedSource, tlsConfig *tls.Config) (*Client, error) {
 	if options.ConnectTimeout <= 0 || options.ConnectTimeout > MaxTimeout || options.TLSHandshakeTimeout <= 0 || options.TLSHandshakeTimeout > MaxTimeout || options.IdleTimeout <= 0 || options.IdleTimeout > MaxTimeout || options.MaxIdleConnections <= 0 || options.MaxIdleConnections > MaxInFlight || options.MaxIdlePerHost <= 0 || options.MaxIdlePerHost > options.MaxIdleConnections || options.MaxConnectionsHost <= 0 || options.MaxConnectionsHost > MaxInFlight || options.MaxIdlePerHost > options.MaxConnectionsHost {
 		return nil, ErrConfig
 	}
@@ -113,7 +114,7 @@ func newOwnedClient(config Config, options TransportConfig, discovery Discovery,
 		MaxResponseHeaderBytes: MaxHeaderBytes,
 		DisableCompression:     true,
 	}
-	client, err := newClient(config, transport, discovery, nil)
+	client, err := newClient(config, transport, discovery, observed)
 	if err != nil {
 		transport.CloseIdleConnections()
 		return nil, err

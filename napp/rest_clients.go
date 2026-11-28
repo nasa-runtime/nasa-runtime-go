@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"nasa/nabase/httpclient"
+	"nasa/nadisc"
 )
 
 const (
@@ -36,12 +37,17 @@ type RESTClientBinding struct {
 
 type applicationRESTDefinition struct {
 	name string
-	open func(context.Context, *Scope) (*httpclient.Client, error)
+	open func(context.Context, *Scope) (applicationRESTConnection, error)
+}
+
+type applicationRESTConnection struct {
+	client    *httpclient.Client
+	discovery *nadisc.Connection
 }
 
 type applicationRESTOwner struct {
-	plans   []applicationRESTDefinition
-	clients []*httpclient.Client
+	plans       []applicationRESTDefinition
+	connections []applicationRESTConnection
 }
 
 // DefaultRESTClientOptions 业务作用：提供与独立 REST 运行态对应的有界连接与调用初值。
@@ -71,8 +77,9 @@ func NewRESTClientsInitializer(clients map[string]RESTClientOptions) (Initialize
 		}
 		plans = append(plans, applicationRESTDefinition{
 			name: name,
-			open: func(context.Context, *Scope) (*httpclient.Client, error) {
-				return openRESTClient(options)
+			open: func(context.Context, *Scope) (applicationRESTConnection, error) {
+				client, err := openRESTClient(options)
+				return applicationRESTConnection{client: client}, err
 			},
 		})
 	}
@@ -130,12 +137,12 @@ func (o *applicationRESTOwner) prepare(ctx context.Context, scope *Scope) error 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		client, err := plan.open(ctx, scope)
+		connection, err := plan.open(ctx, scope)
 		if err != nil {
 			return err
 		}
-		o.clients = append(o.clients, client)
-		business, err := client.BorrowWithAdmission(func(context.Context) error {
+		o.connections = append(o.connections, connection)
+		business, err := connection.client.BorrowWithAdmission(func(context.Context) error {
 			return gate.Admit(func() error {
 				return nil
 			})
@@ -165,21 +172,34 @@ func (o *applicationRESTOwner) stopOnApplication(stopping <-chan struct{}) {
 // 参数说明: 无。
 // 返回：无返回值；各客户端继续独立持有已经接纳的真实请求。
 func (o *applicationRESTOwner) stopAdmission() {
-	for _, client := range o.clients {
-		client.StopAdmission()
+	for _, connection := range o.connections {
+		connection.client.StopAdmission()
 	}
 }
 
-// close 业务作用：清理原应用的物理 HTTP 池并等待完整业务责任，供正常停机和启动回滚共用。
+// close 业务作用：归还原 HTTP 责任后再关闭本组独占的发现来源，供停机与部分准备回滚共用。
 // 参数说明：
 // - ctx：原应用的固定停机预算。
-// 返回：全部池真实退出后成功；等待失败保留原清理责任并且各原客户端继续保护。
+// 返回：HTTP 和原发现实际退出后成功；仍有活动 HTTP 时保留发现来源。
 func (o *applicationRESTOwner) close(ctx context.Context) error {
 	// 先撤销整组底层准入，排干慢客户端时也不延迟其它池的退出。
 	o.stopAdmission()
 	var err error
-	for _, client := range o.clients {
-		err = errors.Join(err, client.Close(ctx))
+	allClosed := true
+	for _, connection := range o.connections {
+		if failure := connection.client.Close(ctx); failure != nil {
+			err = errors.Join(err, failure)
+			allClosed = allClosed && connection.client.Snapshot().Closed
+		}
+	}
+	if !allClosed {
+		// 超时只是结束等待，已受理请求仍可能持有原候选和观察需求，不能提前释放其来源。
+		return err
+	}
+	for _, connection := range o.connections {
+		if connection.discovery != nil {
+			err = errors.Join(err, connection.discovery.Close(ctx))
+		}
 	}
 	return err
 }

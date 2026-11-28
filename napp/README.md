@@ -93,6 +93,23 @@ schema_registries:
 
 Service 用 `Application.RESTClient(name)` 精确选择原客户端。依赖初始化器声明 `RESTClientsInitializer`，再用 `LookupInitializerResource[RESTClientBinding]` 取得绑定并在应用开放后调用。业务句柄可直接交给 `httpclient` 的类型化方法，每次调用都会复验原应用的准入。停机等待已经接纳的网络、正文和业务回调真实退出，然后才允许关闭应用依赖。[HTTP 客户端](../nabase/httpclient/README.md)
 
+`ConfigSnapshot.RESTClientsPlan(ctx)` 从固定快照读取以下命名配置。省略 `enabled` 表示禁用，省略 `provider` 表示 `external`。用 `static` 选择显式实例集合，`dns` 每个服务配置一个查询主机和连接端口。TLS 协议及普通 URL 规则继承 HTTP 调用合同。配置创建计划时不查询地址，`lb://` 调用取得当前原证据后才实际发送。
+
+```yaml
+rest_clients:
+  catalog:
+    enabled: true
+    provider: dns
+    timeout_ms: 10000
+    connect_timeout_ms: 2000
+    max_services: 1024
+    services:
+      products:
+        - {host: products.example.org, port: 8080}
+```
+
+通过计划的 `Initializer` 接入应用。DNS 模式可在 `RESTClientsRegistration` 提供明确的解析器，缺省使用系统解析来源。每个配置最多 64 个名称，每个本地提供者最多 256 个服务，静态每个服务最多 128 个端点。总期限和连接期限的范围为 1 至 300000 毫秒。停止后保留已受理的 HTTP，确认这些调用退出后才关闭其自有发现。[发现来源](../nadisc/README.md)
+
 ## 应用资源与业务准入
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

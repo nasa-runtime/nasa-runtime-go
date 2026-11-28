@@ -3,6 +3,7 @@ package nafka
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 )
 
@@ -239,16 +240,15 @@ func (g *ConsumerGroup) DispatchBatch(ctx context.Context, limits ConsumerBatchL
 		records[0], err = g.dispatchRecord(ctx, first)
 		return records, err
 	}
-	var confirmed int
 	defer func() {
-		if confirmed < len(records) {
-			s.mu.Lock()
-			// 失败批或缺少确认的后缀保留各自责任，后到记录不能越过尚未处置的前缀缺口。
-			for _, record := range records[confirmed:] {
+		s.mu.Lock()
+		// 读取真实确认凭据，后续尝试即使非正常退出也不能重新阻断已经确认的前缀。
+		for _, record := range records {
+			if !record.receipt.acknowledged {
 				_ = s.holdDispatch(record, false)
 			}
-			s.mu.Unlock()
 		}
+		s.mu.Unlock()
 		s.finishDispatch(first.receipt, records[1:]...)
 	}()
 	assignment, err := s.dispatchAuthority(first)
@@ -259,34 +259,74 @@ func (g *ConsumerGroup) DispatchBatch(ctx context.Context, limits ConsumerBatchL
 	defer cancel()
 	stop := context.AfterFunc(assignment, cancel)
 	defer stop()
-	for index := range records {
-		if err := s.beginDeliveryAttempt(handlerContext, records[index], 1); err != nil {
-			return records, err
+	return records, g.runRawConsumerBatch(handlerContext, assignment, records, route)
+}
+
+// runRawConsumerBatch 业务作用：在持有分区顺序域时重试仍未确认的原文，保留已经完成的安全前缀。
+// 参数说明：
+// - ctx：同时随调用和原分配结束的处理期限。
+// - assignment：本次真实分配的独立取消范围。
+// - records：本次批回调持有的全部原凭据。
+// - route：此主题事件的冻结批回调及确认模式。
+// 返回：最后处理结果；失败、失权或取消保留尚未确认的原文。
+func (g *ConsumerGroup) runRawConsumerBatch(ctx, assignment context.Context, records []ConsumerRecord, route ConsumerRoute) error {
+	s := g.state
+	deliveryAttempt, retryAttempt := uint32(1), uint32(1)
+	var confirmed int
+	for {
+		// 每次退避后先复验原分配，再重新开放批回调。
+		if assignment.Err() != nil {
+			return ErrConsumerAssignment
 		}
-		records[index].DeliveryAttempt = 1
-		records[index].RetryAttempt = 1
-	}
-	prefix, err := callRawBatchHandler(handlerContext, records, route)
-	if assignment.Err() != nil {
-		return records, ErrConsumerAssignment
-	}
-	if cancelled := ctx.Err(); cancelled != nil {
-		return records, cancelled
-	}
-	if err != nil {
-		return records, err
-	}
-	if prefix != 0 {
-		// 临时确认槽已封存，原组仍须在同锁内复验前缀的分配、位置与处置权威。
-		if err := g.acknowledgeBatch(ctx, records[:prefix], true); err != nil {
-			return records, err
+		current := records[confirmed:]
+		for index := range current {
+			if err := s.beginDeliveryAttempt(ctx, current[index], deliveryAttempt); err != nil {
+				return err
+			}
+			current[index].DeliveryAttempt = deliveryAttempt
+			current[index].RetryAttempt = retryAttempt
 		}
-		confirmed = prefix
+		prefix, err := callRawBatchHandler(ctx, current, route, s.retry.MaxAttempts != 0)
+		if assignment.Err() != nil {
+			return ErrConsumerAssignment
+		}
+		if cancelled := ctx.Err(); cancelled != nil {
+			return cancelled
+		}
+		if prefix != 0 {
+			// 回调的临时标记已封存，原组一次复验所有待确认位置和当前处置权威。
+			if err := g.acknowledgeBatch(ctx, current[:prefix], true); err != nil {
+				return err
+			}
+			confirmed += prefix
+		}
+		if confirmed == len(records) {
+			return nil
+		}
+		if err == nil {
+			err = errors.Join(ErrConsumerHandler, ErrConsumerAckMissing)
+		}
+		if s.retry.MaxAttempts == 0 {
+			return err
+		}
+		switch {
+		case errors.Is(err, ErrConsumerDeferred):
+			// 控制态延期保留普通失败额度，下一次仍交付同一未确认批。
+		case errors.Is(err, ErrConsumerHandler):
+			if retryAttempt >= s.retry.MaxAttempts {
+				return errors.Join(ErrConsumerRetryExhausted, err)
+			}
+			retryAttempt++
+		default:
+			return err
+		}
+		if deliveryAttempt < math.MaxUint32 {
+			deliveryAttempt++
+		}
+		// 保留本次分区顺序域直到真正退出，等待期间其它分区可继续交付。
+		s.markConsumerRetry(records[0])
+		waitConsumerRetry(ctx, s.retry.Backoff)
 	}
-	if confirmed != len(records) {
-		return records, errors.Join(ErrConsumerHandler, ErrConsumerAckMissing)
-	}
-	return records, nil
 }
 
 // rawBatchRoute 业务作用：按确切主题、事件和正文编码判定一条记录能否进入已声明的批处理。
@@ -322,15 +362,20 @@ func (s *consumerState) rawBatchRoute(record ConsumerRecord) ConsumerRoute {
 // - ctx：该回调可使用的执行范围。
 // - records：仍由框架持有证据的完整批。
 // - route：此主题事件的冻结处理函数和确认方式。
+// - annotate：组启用重试时，是否以可信序号替换传入的投递次数头。
 // 返回：成功时可确认的连续前缀长度。失败和 panic 作废该次所有标记，返回脱敏分类。
-func callRawBatchHandler(ctx context.Context, records []ConsumerRecord, route ConsumerRoute) (prefix int, err error) {
+func callRawBatchHandler(ctx context.Context, records []ConsumerRecord, route ConsumerRoute, annotate bool) (prefix int, err error) {
 	input := slices.Clone(records)
 	var slots []consumerAckSlot
 	if route.ackMode == ConsumerAckManual {
 		slots = make([]consumerAckSlot, len(records))
 	}
 	for index := range input {
-		input[index].CommittedRecord = cloneCommittedRecord(input[index].CommittedRecord)
+		if annotate {
+			input[index] = copyDeliveryAttempt(records[index])
+		} else {
+			input[index].CommittedRecord = cloneCommittedRecord(input[index].CommittedRecord)
+		}
 		if slots != nil {
 			slots[index] = consumerAckSlot{
 				receipt: records[index].receipt,
@@ -362,10 +407,7 @@ func callRawBatchHandler(ctx context.Context, records []ConsumerRecord, route Co
 			}
 		}
 	}()
-	err = route.batch(ctx, input)
+	err = consumerHandlerResult(route.batch(ctx, input))
 	finished = true
-	if err != nil {
-		return 0, ErrConsumerHandler
-	}
-	return 0, nil
+	return 0, err
 }

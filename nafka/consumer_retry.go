@@ -114,13 +114,22 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 		s.markConsumerRetry(record)
 
 		// 保留该分区的顺序责任直到处理结束，其它分区可以继续派发。
-		timer := time.NewTimer(s.retry.Backoff)
-		select {
-		case <-ctx.Done():
-		case <-timer.C:
-		}
-		timer.Stop()
+		waitConsumerRetry(ctx, s.retry.Backoff)
 	}
+}
+
+// waitConsumerRetry 业务作用：让取得顺序责任的派发等待重试退避或原执行范围撤销。
+// 参数说明：
+// - ctx：本次仍有权派发的取消范围。
+// - delay：已经冻结的尝试间隔。
+// 返回：无返回值。调用者醒来后重新复验权威及取消状态再开始业务处理。
+func waitConsumerRetry(ctx context.Context, delay time.Duration) {
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	timer.Stop()
 }
 
 // markConsumerRetry 业务作用：让实际仍在退避的当前派发阻止通过组就绪要求。

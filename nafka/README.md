@@ -158,9 +158,11 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 在 `ConsumerConfig.Routes` 配置 `NewRawConsumerRoute`、`NewJSONConsumerRoute` 或 `NewProtocolConsumerRoute` 生成的路由。`group.DispatchNext(ctx)` 按精确主题和事件选择处理器，再按该路由的固定类型解码。默认同一分区同一时间只运行一个回调。多个调用可并行处理不同分区，受组的记录、字节和待确认容量约束。处理中的记录拒绝手动确认和死信请求。业务成功且分配仍有效时完成本地确认，随后可通过 `Commit` 提交。无路由、解码失败或处理失败的记录保持未确认，可由调用方处理返回的交付凭据。分配撤销会取消处理上下文，同一顺序域仍由原回调占有至实际退出。关闭也等待已经开始的处理函数实际返回。
 
-`NewRawBatchConsumerRoute` 登记同一分区、同一主题事件的原文批回调。配置批路由的组使用 `group.DispatchBatch(ctx, ConsumerBatchLimits)` 领取当前已可交付的连续批，也可以在同一组内按原配置处理单条分区顺序路由。批回调可区分 Kafka null 与空正文，输入采用独立原文副本。该组使用单次执行，按 key 顺序或配置整组回调重试时拒绝启动。默认在整批回调成功且仍持有分区时全批确认。
+`NewRawBatchConsumerRoute` 登记同一分区、同一主题事件的原文批回调。配置批路由的组使用 `group.DispatchBatch(ctx, ConsumerBatchLimits)` 领取当前已可交付的连续批，也可以在同一组内按原配置处理单条分区顺序路由。批回调可区分 Kafka null 与空正文，输入采用独立原文副本。批路由保持分区顺序，含按 key 路由的配置会被拒绝。默认在整批回调成功且仍持有分区时全批确认。
 
 为批路由选择 `WithAckMode(ConsumerAckManual)` 后，回调对业务处理完成的记录调用 `record.Acknowledge()`。这些标记只在本次回调成功并保持分区时生效，从首条记录推进到第一个未标记的位置。缺口后的标记作废，`DispatchBatch` 返回 `ErrConsumerAckMissing`，已确认前缀可通过 `Commit` 提交。失败、取消或失权作废该回调的全部标记。当前分配中仍未确认的原凭据保护该分区，直至逐条处置、整批确认或分配撤销。
+
+批路由可通过 `ConsumerConfig.Retry` 重试。失败按原顺序重试，已经确认的手动前缀可提交，后续回调只接收尚未确认的原文。每次尝试使用新的原文副本和临时确认槽，控制态延期增加可信投递次数，普通失败消耗重试预算。普通预算用完返回 `ErrConsumerRetryExhausted`。配置批路由的组可显式处置返回的原凭据，开启 `Retry.DeadLetterOnExhaustion` 的配置会在启动时被拒绝。
 
 为路由调用 `WithExecutionMode(ConsumerKeyOrdered)` 可启用按 key 派发。同分区的不同原始 key 可以并行，同 key 按 Kafka 实际顺序处理。空字节 key 是有效 key。null key、分区有序路由和无法分类的记录会等待分区中的前置记录确认，后续记录也等待该屏障确认。启用按 key 的组通过 `DispatchNext` 领取记录，并为各分区保留有界的等候容量。`Commit` 始终提交该分区已经确认的连续前缀。
 

@@ -120,6 +120,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 消费组的 `Readiness` 和 `WaitReady` 使用实际成员及本地分配状态判断就绪。默认要求已入组，可进一步要求最少分区数、主题覆盖或指定分区。旧分配仍在收尾、重试、死信待确认、进度已满或保护态期间暂停就绪。返回的是当次观察，业务仍须使用原消费组句柄确认每次交付的权威。
 
+`ConsumerSnapshot.LastPollAt` 表示当前分配下最近一次正常轮询的完成时刻，即使轮询未交付记录也可能更新。重新分配后从零开始采集新证据。该时刻用于判断消费循环是否持续推进，broker 的可达性仍由来源探测验证。
+
 `NewConsumerMetricsReader(groups...)` 可注册消费组的默认就绪、实际分配、暂停分区和活动回调指标。标签使用来源及组名，同一分区多个暂停原因只计一次。死信任务按完整来源计量，退役分配中仍未退出的业务和死信继续计量。指标抓取读取同一本地状态。
 
 `NewConsumerRouteMetricsReader(groups...)` 导出路由回调确认计数，使用 `source`、`group` 和 `consumer_id` 标签，`consumer_id` 由冻结的 `topic/event` 组成。`consumed_total` 记录每次成功回调内取得本地确认的连续前缀。`manual_acked_total`、`manual_ack_missing_total` 和 `manual_ack_after_gap_total` 分别记录手动确认前缀、缺口后仍需处理的原文数量和其中已暂时标记的数量。Kafka 实际提交仍取决于整个分区的安全前缀，由消费组提交指标独立记录。

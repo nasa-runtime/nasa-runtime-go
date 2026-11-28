@@ -30,6 +30,7 @@ type managedSocketKafka struct {
 	options SocketKafkaServerOptions
 	sources Handle[KafkaSources]
 	runtime *wskafka.Runtime
+	health  ReadinessContributor
 }
 
 // NewSocketKafkaServerComponent 业务作用：将实际 Kafka 双平面和长连接接流纳入同一应用生命周期。

@@ -84,6 +84,8 @@ type ConsumerSnapshot struct {
 	Closing       bool
 	Closed        bool
 
+	// LastPollAt 是本次实际分配下最近一次正常轮询完成的时刻，尚无证据时为零。
+	LastPollAt time.Time
 	// PausedPartitions 是当前分配上由调用方暂停的分区。
 	PausedPartitions []ConsumerPartition
 	// Subscriptions 是普通组已经接受的订阅，实际生效范围由 Partitions 表示。
@@ -122,6 +124,7 @@ type consumerState struct {
 	nextPositions       map[ConsumerPartition]consumerPositionProof
 	seeking             *consumerSeek
 	assignment          uint64
+	lastPollAt          time.Time
 	queue               []queuedConsumerRecord
 	bytes               int
 	closing             bool
@@ -554,6 +557,8 @@ func (s *consumerState) replaceAssignmentLocked(partitions map[ConsumerPartition
 		s.assignmentContext, s.cancelAssignment = context.WithCancel(s.ctx)
 	}
 	s.assignment++
+	// 新分配必须取得自己的轮询证据，旧代次的时间不能延长本次运行资格。
+	s.lastPollAt = time.Time{}
 	s.partitions = partitions
 	s.nextPositions = nil
 	if s.seeking != nil {
@@ -655,27 +660,29 @@ func (s *consumerState) poll() error {
 	batch := s.client.PollRecords(wait, 1)
 	// 短时间冻结原分配，仅取得记录的真实归属；不允许队列或业务等待阻塞 rebalance。
 	var record *kgo.Record
-	var owner uint64
 	var topicID [16]byte
-	if records := batch.Records(); len(records) == 1 {
+	records := batch.Records()
+	s.mu.Lock()
+	owner := s.assignment
+	if len(records) == 1 {
 		candidate := records[0]
 		key := ConsumerPartition{
 			Topic:     candidate.Topic,
 			Partition: candidate.Partition,
 		}
-		s.mu.Lock()
 		if _, ok := s.partitions[key]; ok && !s.closing && !s.source.admission.Load() {
-			record, owner = candidate, s.assignment
-		}
-		s.mu.Unlock()
-		if record != nil {
-			batch.EachTopic(func(topic kgo.FetchTopic) {
-				if topic.Topic == record.Topic {
-					topicID = topic.TopicID
-				}
-			})
+			record = candidate
 		}
 	}
+	s.mu.Unlock()
+	if record != nil {
+		batch.EachTopic(func(topic kgo.FetchTopic) {
+			if topic.Topic == record.Topic {
+				topicID = topic.TopicID
+			}
+		})
+	}
+	observed := time.Now()
 	s.client.AllowRebalance()
 	cancel()
 	transient := false
@@ -694,10 +701,7 @@ func (s *consumerState) poll() error {
 	if transient {
 		return errConsumerSessionTransient
 	}
-	if record == nil {
-		return nil
-	}
-	if s.fixed != nil {
+	if record != nil && s.fixed != nil {
 		coordinate := ConsumerPartition{
 			Topic:     record.Topic,
 			Partition: record.Partition,
@@ -707,7 +711,25 @@ func (s *consumerState) poll() error {
 			return ErrReadIdentity
 		}
 	}
+	s.observePoll(owner, observed)
+	if record == nil {
+		return nil
+	}
 	return s.enqueue(record, owner, topicID)
+}
+
+// observePoll 业务作用：将正常轮询的进展归于仍持有该轮分配的原组，不把失权后的返回当成恢复。
+// 参数说明：
+// - assignment：轮询在放行 rebalance 前观察到的实际分配代次。
+// - observed：该轮结束时取得的单调时刻。
+// 返回：无返回值。代次变化、回收或空分配时保留无证据状态。
+func (s *consumerState) observePoll(assignment uint64, observed time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// AllowRebalance 之后可能已被撤权，必须复验同一代次才可以更新其新鲜度。
+	if s.assignment == assignment && len(s.partitions) != 0 && s.member.member != "" && !s.closing && !s.source.admission.Load() {
+		s.lastPollAt = observed
+	}
 }
 
 // enqueue 业务作用：在组内按实际原文字节预留容量，回读者失权后不再占用新的应用额度。
@@ -911,11 +933,13 @@ func (s *consumerState) snapshotLocked() ConsumerSnapshot {
 	partitions := make([]ConsumerPartition, 0, len(s.partitions))
 	var paused []ConsumerPartition
 	var subscriptions []string
+	var lastPollAt time.Time
 	if s.fixed == nil {
 		subscriptions = slices.Clone(s.subscriptions)
 	}
 	closing := s.closing || s.source.admission.Load()
 	if !closing {
+		lastPollAt = s.lastPollAt
 		for coordinate := range s.partitions {
 			partitions = append(partitions, coordinate)
 			if _, stopped := s.operatorPaused[coordinate]; stopped {
@@ -937,6 +961,7 @@ func (s *consumerState) snapshotLocked() ConsumerSnapshot {
 		Joined:        !closing && s.partitions != nil,
 		Closing:       closing,
 		Closed:        s.closed,
+		LastPollAt:    lastPollAt,
 
 		PausedPartitions: paused,
 		Subscriptions:    subscriptions,

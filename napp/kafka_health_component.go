@@ -123,67 +123,25 @@ func prepareKafkaHealth(app *Application, scope *Scope, directory *nafka.Sources
 // - sources：等待绑定不可移交贡献项的来源监控对象。
 // 返回：应用停止、重名或超额时拒绝整批。锁内不执行网络或日志操作。
 func registerKafkaReadiness(app *Application, scope *Scope, declarations []KafkaSourceDeclaration, sources []*kafkaHealthSource) error {
-	app.mu.Lock()
-	defer app.mu.Unlock()
-	app.gate.mu.RLock()
-	defer app.gate.mu.RUnlock()
-	if app.stopping || app.gate.closed || scope.owner.prepareClosed.Load() {
-		return ErrClosed
-	}
-	external := app.readiness
-	if external != nil {
-		external.mu.RLock()
-		defer external.mu.RUnlock()
-	}
-	registry := app.initializerReadiness
-	if registry == nil {
-		registry = newReadinessRegistry(0)
-		registry.applicationID = app.id
-	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	count := len(registry.entries) + len(sources)
-	if external != nil {
-		count += len(external.entries)
-	}
-	if count > MaxReadinessDependencies {
-		return ErrReadinessPlan
-	}
-	names := make([]string, len(sources))
+	definitions := make([]ReadinessDependency, len(sources))
 	for index, declaration := range declarations {
-		name := "kafka." + declaration.Name
-		if _, exists := registry.byName[name]; exists {
-			return ErrReadinessPlan
-		}
-		if external != nil {
-			if _, exists := external.byName[name]; exists {
-				return ErrReadinessPlan
-			}
-		}
-		names[index] = name
-	}
-	// 先通过所有身份和容量门禁，再统一登记 Unknown。应用恢复准入前必须收到真实证据。
-	for index, source := range sources {
-		slot := len(registry.entries)
-		registry.byName[names[index]] = slot
-		registry.entries = append(registry.entries, &readinessEntry{
-			definition: ReadinessDependency{
-				Component: scope.name,
-				Name:      names[index],
-				Policy: ReadinessPolicy{
-					AffectsReady:      true,
-					FailureThreshold:  1,
-					RecoveryThreshold: 1,
-					StaleAfter:        3 * source.interval,
-				},
+		definitions[index] = ReadinessDependency{
+			Name: "kafka." + declaration.Name,
+			Policy: ReadinessPolicy{
+				AffectsReady:      true,
+				FailureThreshold:  1,
+				RecoveryThreshold: 1,
+				StaleAfter:        3 * sources[index].interval,
 			},
-		})
-		source.contributor = ReadinessContributor{
-			registry: registry,
-			index:    slot,
 		}
 	}
-	app.initializerReadiness = registry
+	contributors, err := registerComponentReadiness(app, scope, definitions)
+	if err != nil {
+		return err
+	}
+	for index, source := range sources {
+		source.contributor = contributors[index]
+	}
 	return nil
 }
 

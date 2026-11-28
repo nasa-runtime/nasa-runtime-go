@@ -111,6 +111,9 @@ func (o *socketServerOwner) prepare(ctx context.Context, scope *Scope) error {
 			return err
 		}
 		o.kafka.sources = sources
+		if err := o.kafka.registerHealth(app, scope); err != nil {
+			return err
+		}
 	}
 	return Provide[SocketServer](scope, SocketServerResource, o)
 }
@@ -158,6 +161,7 @@ func (o *socketServerOwner) start(ctx context.Context) error {
 // 返回：无返回值；原网络任务、集群和已受理推送都结束后通知排干。
 func (o *socketServerOwner) run(app *Application, running *naws.RunningServer) {
 	defer close(o.done)
+	var monitors sync.WaitGroup
 	select {
 	case <-app.gate.Activation():
 		// 开放信号可能与停止同时到达，只有共享门禁仍有效才允许套接字开始接流。
@@ -172,6 +176,11 @@ func (o *socketServerOwner) run(app *Application, running *naws.RunningServer) {
 			// Kafka 在应用屏障打开前已失去绑定资格，撤销其它业务避免发布失效监听。
 			app.Fail(err)
 		}
+		if err == nil && o.kafka != nil {
+			monitors.Go(func() {
+				o.kafka.monitorHealth(app)
+			})
+		}
 		<-app.Stopping()
 	case <-app.Stopping():
 	}
@@ -181,6 +190,8 @@ func (o *socketServerOwner) run(app *Application, running *naws.RunningServer) {
 	} else if o.kafka != nil {
 		o.kafka.drain()
 	}
+	// 先撤销物理接流，再等健康探测和诊断退出，观测阻塞不能延迟网络保护。
+	monitors.Wait()
 	o.sends.Wait()
 }
 

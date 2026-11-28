@@ -28,6 +28,8 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 
 服务端 `Sender.Send`/`SendLocal` 返回 SendReport；按会话、用户、组或端点路由仍受本地会话及队列状态约束。跨节点投递不自动提供持久业务 ACK 或全局顺序。
 
+`Sender.SendLocalBounded` 为单条消息设置本地有效目标数上限。发送前按会话去重并应用端点、就绪与排除条件，超限时整个目标集合不入队。计数约束最终匹配的会话，候选索引查询仍随相应目标集合展开。
+
 ## Redis 集群
 
 `NewRedisNotifier` 接收宿主 Redis client；Cluster 需要稳定 nodeID 与本次实例的 Incarnation。实例身份不能在重启后复用以掩盖旧消息；presence 不是永远有效的成员事实。ClusterDegraded 决定集群未就绪是否允许继续绑定。

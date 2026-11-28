@@ -87,7 +87,7 @@ func (s *consumerState) takeConsumerBatch(limits ConsumerBatchLimits, dispatch b
 	limit := min(limits.MaxRecords, s.config.MaxPending-s.pending, len(s.queue)-first)
 	var route ConsumerRoute
 	if dispatch {
-		route = s.rawBatchRoute(origin.record)
+		route = s.batchConsumerRoute(origin.record)
 		if route.batch == nil {
 			limit = 1
 		}
@@ -100,7 +100,7 @@ func (s *consumerState) takeConsumerBatch(limits ConsumerBatchLimits, dispatch b
 		if item.record.ConsumerPartition != origin.record.ConsumerPartition {
 			continue
 		}
-		if dispatch && index != first && s.rawBatchRoute(item.record).key != route.key {
+		if dispatch && index != first && s.batchConsumerRoute(item.record).key != route.key {
 			// 不跨越同分区的下一条异类路由或待处置输入，保持源顺序。
 			break
 		}
@@ -127,6 +127,11 @@ func (s *consumerState) takeConsumerBatch(limits ConsumerBatchLimits, dispatch b
 		for _, record := range records[1:] {
 			record.receipt.dispatching = true
 			s.dispatchBytes += record.receipt.size
+		}
+		if route.batch != nil && route.batch.decode != nil {
+			// 解码裁决前为原队列保留整批容量，保证未接管的输入可原位继续交付。
+			s.batchDecodeRecords += len(records)
+			s.batchDecodeBytes += size
 		}
 	}
 	written, selected := 0, 0
@@ -218,7 +223,12 @@ func NewRawBatchConsumerRoute(topic, event string, handle func(context.Context, 
 	if err != nil {
 		return ConsumerRoute{}, err
 	}
-	route.batch = handle
+	route.batch = &consumerBatchRoute{
+		format: PayloadFormat{Kind: PayloadRaw},
+		handle: func(ctx context.Context, records []ConsumerRecord, _ []any) error {
+			return handle(ctx, records)
+		},
+	}
 	return route, nil
 }
 
@@ -234,23 +244,34 @@ func (g *ConsumerGroup) DispatchBatch(ctx context.Context, limits ConsumerBatchL
 	}
 	s := g.state
 	first := records[0]
-	route := s.rawBatchRoute(first)
+	route := s.batchConsumerRoute(first)
 	if route.batch == nil {
 		defer s.finishDispatch(first.receipt)
 		records[0], err = g.dispatchRecord(ctx, first)
 		return records, err
 	}
+	batchHandled := true
 	defer func() {
-		s.mu.Lock()
-		// 读取真实确认凭据，后续尝试即使非正常退出也不能重新阻断已经确认的前缀。
-		for _, record := range records {
-			if !record.receipt.acknowledged {
-				_ = s.holdDispatch(record, false)
+		if batchHandled {
+			s.mu.Lock()
+			// 读取真实确认凭据，后续尝试即使非正常退出也不能重新阻断已经确认的前缀。
+			for _, record := range records {
+				if !record.receipt.acknowledged {
+					_ = s.holdDispatch(record, false)
+				}
 			}
+			s.mu.Unlock()
 		}
-		s.mu.Unlock()
 		s.finishDispatch(first.receipt, records[1:]...)
 	}()
+	needsDecode := route.batch.decode != nil
+	if needsDecode {
+		defer func() {
+			if needsDecode {
+				_ = s.settleBatchDecode(records, len(records))
+			}
+		}()
+	}
 	assignment, err := s.dispatchAuthority(first)
 	if err != nil {
 		return records, err
@@ -259,17 +280,48 @@ func (g *ConsumerGroup) DispatchBatch(ctx context.Context, limits ConsumerBatchL
 	defer cancel()
 	stop := context.AfterFunc(assignment, cancel)
 	defer stop()
-	return records, g.runRawConsumerBatch(handlerContext, assignment, records, route)
+	var decoded []any
+	if needsDecode {
+		var invalid int
+		var decodeErr error
+		decoded, invalid, decodeErr = prepareConsumerBatch(handlerContext, records, route.batch.decode)
+		if assignment.Err() != nil {
+			return records, ErrConsumerAssignment
+		}
+		if err := handlerContext.Err(); err != nil {
+			return records, err
+		}
+		keep := len(records)
+		if invalid >= 0 {
+			keep = max(1, invalid)
+		}
+		if invalid > 0 {
+			// 解码已经裁决该条原文。归还队列时保留分类，后续执行输入策略无需再次调用业务解码器。
+			records[invalid].batchDecodeErr = decodeErr
+		}
+		needsDecode = false
+		if err := s.settleBatchDecode(records, keep); err != nil {
+			return records, err
+		}
+		records = records[:keep]
+		if invalid == 0 {
+			batchHandled = false
+			// 无效输入只占自己的位点。其后原文仍归原队列，由实际位点顺序控制后续派发。
+			return records, g.applyDispatchPolicy(handlerContext, assignment, first, s.config.InvalidRecord, DeadLetterInvalidRecord, decodeErr)
+		}
+	}
+	return records, g.runConsumerBatch(handlerContext, assignment, records, route, decoded)
 }
 
-// runRawConsumerBatch 业务作用：在持有分区顺序域时重试仍未确认的原文，保留已经完成的安全前缀。
+// runConsumerBatch 业务作用：在持有分区顺序域时重试仍未确认的原文，保留已经完成的安全前缀。
 // 参数说明：
 // - ctx：同时随调用和原分配结束的处理期限。
 // - assignment：本次真实分配的独立取消范围。
 // - records：本次批回调持有的全部原凭据。
 // - route：此主题事件的冻结批回调及确认模式。
+// - decoded：初次实际调用需要的独立解码值，原文回调为空。
 // 返回：最后处理结果；失败、失权或取消保留尚未确认的原文。
-func (g *ConsumerGroup) runRawConsumerBatch(ctx, assignment context.Context, records []ConsumerRecord, route ConsumerRoute) error {
+func (g *ConsumerGroup) runConsumerBatch(ctx, assignment context.Context, records []ConsumerRecord, route ConsumerRoute, decoded []any) error {
 	s := g.state
 	deliveryAttempt, retryAttempt := uint32(1), uint32(1)
 	var confirmed int
@@ -279,6 +331,17 @@ func (g *ConsumerGroup) runRawConsumerBatch(ctx, assignment context.Context, rec
 			return ErrConsumerAssignment
 		}
 		current := records[confirmed:]
+		if deliveryAttempt != 1 && route.batch.decode != nil {
+			var decodeErr error
+			// 重试从保留原文重新解码，前次回调修改的对象不能进入下一次业务处理。
+			decoded, _, decodeErr = prepareConsumerBatch(ctx, current, route.batch.decode)
+			if decodeErr != nil {
+				if assignment.Err() != nil {
+					return ErrConsumerAssignment
+				}
+				return decodeErr
+			}
+		}
 		for index := range current {
 			if err := s.beginDeliveryAttempt(ctx, current[index], deliveryAttempt); err != nil {
 				return err
@@ -286,7 +349,7 @@ func (g *ConsumerGroup) runRawConsumerBatch(ctx, assignment context.Context, rec
 			current[index].DeliveryAttempt = deliveryAttempt
 			current[index].RetryAttempt = retryAttempt
 		}
-		prefix, err := callRawBatchHandler(ctx, current, route, s.retry.MaxAttempts != 0)
+		prefix, err := callConsumerBatchHandler(ctx, current, route, decoded, s.retry.MaxAttempts != 0)
 		if assignment.Err() != nil {
 			return ErrConsumerAssignment
 		}
@@ -367,11 +430,14 @@ func (s *consumerState) resolveBatchDeadLetters(ctx, assignment context.Context,
 	return errors.Join(cause, ErrConsumerDeadLettered)
 }
 
-// rawBatchRoute 业务作用：按确切主题、事件和正文编码判定一条记录能否进入已声明的批处理。
+// batchConsumerRoute 业务作用：按确切主题、事件和正文编码判定一条记录能否进入已声明的批处理。
 // 参数说明：
 // - record：仍保持原头和 Kafka null 状态的候选记录。
 // 返回：匹配的已冻结路由，或零值以保留单条分派和输入处置。
-func (s *consumerState) rawBatchRoute(record ConsumerRecord) ConsumerRoute {
+func (s *consumerState) batchConsumerRoute(record ConsumerRecord) ConsumerRoute {
+	if record.batchDecodeErr != nil {
+		return ConsumerRoute{}
+	}
 	declaration, err := ParseWireRoute(record.Headers)
 	if err != nil {
 		return ConsumerRoute{}
@@ -384,25 +450,26 @@ func (s *consumerState) rawBatchRoute(record ConsumerRecord) ConsumerRoute {
 		return ConsumerRoute{}
 	}
 	if record.Value == nil {
-		if s.config.Tombstones == ConsumerTombstoneDeliver {
+		if s.config.Tombstones == ConsumerTombstoneDeliver && route.batch.format.Kind == PayloadRaw {
 			return route
 		}
 		return ConsumerRoute{}
 	}
-	if declaration.Validate(PayloadFormat{Kind: PayloadRaw}) != nil {
+	if declaration.Validate(route.batch.format) != nil {
 		return ConsumerRoute{}
 	}
 	return route
 }
 
-// callRawBatchHandler 业务作用：以独立原文和本次临时确认槽执行一个批回调。
+// callConsumerBatchHandler 业务作用：以独立原文和本次临时确认槽执行一个批回调。
 // 参数说明：
 // - ctx：该回调可使用的执行范围。
 // - records：仍由框架持有证据的完整批。
 // - route：此主题事件的冻结处理函数和确认方式。
+// - decoded：本次调用独立拥有的业务值，原文路由为空。
 // - annotate：组启用重试时，是否以可信序号替换传入的投递次数头。
 // 返回：成功时可确认的连续前缀长度。失败和 panic 作废该次所有标记，返回脱敏分类。
-func callRawBatchHandler(ctx context.Context, records []ConsumerRecord, route ConsumerRoute, annotate bool) (prefix int, err error) {
+func callConsumerBatchHandler(ctx context.Context, records []ConsumerRecord, route ConsumerRoute, decoded []any, annotate bool) (prefix int, err error) {
 	input := slices.Clone(records)
 	var slots []consumerAckSlot
 	if route.ackMode == ConsumerAckManual {
@@ -445,7 +512,7 @@ func callRawBatchHandler(ctx context.Context, records []ConsumerRecord, route Co
 			}
 		}
 	}()
-	err = consumerHandlerResult(route.batch(ctx, input))
+	err = consumerHandlerResult(route.batch.handle(ctx, input, decoded))
 	finished = true
 	return 0, err
 }

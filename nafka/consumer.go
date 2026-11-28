@@ -64,6 +64,7 @@ type ConsumerRecord struct {
 	RetryAttempt    uint32
 	receipt         *processingReceipt
 	ack             *consumerAckSlot
+	batchDecodeErr  error
 }
 
 // ConsumerSnapshot 记录实际分配、缓冲容量及关闭状态。
@@ -137,6 +138,8 @@ type consumerState struct {
 	dispatching         map[ConsumerPartition]map[consumerDispatchOrder]*processingReceipt
 	handling            int
 	dispatchBytes       int
+	batchDecodeRecords  int
+	batchDecodeBytes    int
 	committing          *offsetCommit
 	commitMetrics       consumerCommitMetrics
 	lifecycleMetrics    consumerLifecycleMetrics
@@ -710,7 +713,8 @@ func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]
 			}
 			return ErrConsume
 		}
-		if len(s.queue) < s.config.MaxRecords && size <= s.config.MaxBytes-s.bytes &&
+		if len(s.queue)+s.batchDecodeRecords < s.config.MaxRecords &&
+			size <= s.config.MaxBytes-s.bytes-s.batchDecodeBytes &&
 			(s.keyPrefetch == 0 || s.pending < s.config.MaxPending) {
 			// 保有实际分配且额度可用时才复制原文，以防关闭后继续排入业务数据。
 			item := queuedConsumerRecord{

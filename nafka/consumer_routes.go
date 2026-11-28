@@ -32,7 +32,7 @@ const (
 type ConsumerRoute struct {
 	key       consumerRouteKey
 	handle    consumerRouteHandler
-	batch     func(context.Context, []ConsumerRecord) error
+	batch     *consumerBatchRoute
 	tombstone consumerRouteHandler
 	execution ConsumerExecutionMode
 	ackMode   ConsumerAckMode
@@ -56,7 +56,7 @@ func (r ConsumerRoute) WithExecutionMode(mode ConsumerExecutionMode) (ConsumerRo
 // - handle：处理原始 key、头和删除语义的业务回调。
 // 返回：独立路由，沿用原确认及顺序域。无常规路由或未提供回调时拒绝。
 func (r ConsumerRoute) WithTombstoneHandler(handle func(context.Context, ConsumerRecord) error) (ConsumerRoute, error) {
-	if r.handle == nil || handle == nil {
+	if r.handle == nil && (r.batch == nil || r.batch.decode == nil) || handle == nil {
 		return ConsumerRoute{}, ErrConfig
 	}
 	r.tombstone = func(ctx context.Context, record ConsumerRecord, _ WireRoute) error {
@@ -221,6 +221,9 @@ func (g *ConsumerGroup) dispatchRecord(ctx context.Context, record ConsumerRecor
 	defer cancel()
 	stop := context.AfterFunc(assignment, cancel)
 	defer stop()
+	if record.batchDecodeErr != nil {
+		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, record.batchDecodeErr)
+	}
 	declaration, err := ParseWireRoute(record.Headers)
 	if err != nil {
 		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, err)
@@ -243,7 +246,7 @@ func (g *ConsumerGroup) dispatchRecord(ctx context.Context, record ConsumerRecor
 		// Kafka null 没有编码正文。冻结路由的删除标记处理仍受同一确认和分配约束。
 		route.handle = route.tombstone
 	}
-	if route.batch != nil {
+	if route.batch != nil && route.handle == nil {
 		// 可分批的有效原文已经由批入口处理。此处保留无效正文的原输入处置。
 		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, ErrPayloadFormat)
 	}

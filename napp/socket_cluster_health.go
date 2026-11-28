@@ -1,19 +1,13 @@
 package napp
 
-import (
-	"errors"
-	"time"
-)
+import "time"
 
-// ErrSocketKafkaHealth 表示应用运行期间已失去长连接 Kafka 健康监督任务。
-var ErrSocketKafkaHealth = errors.New("napp: socket Kafka health monitor exited")
-
-// registerHealth 业务作用：在组件启动前为独占监听绑定同代的 Kafka 健康贡献者。
+// registerSocketHealth 业务作用：在启动前为独占集群监听登记同代的应用健康贡献者。
 // 参数说明：
 // - app：原应用的就绪目录所有者。
 // - scope：当前长连接组件的准备阶段。
 // 返回：就绪贡献者登记成功或原目录冲突，初始状态保持 Unknown。
-func (k *managedSocketKafka) registerHealth(app *Application, scope *Scope) error {
+func registerSocketHealth(app *Application, scope *Scope) (ReadinessContributor, error) {
 	contributors, err := registerComponentReadiness(app, scope, []ReadinessDependency{{
 		Name: scope.name + ".listener",
 		Policy: ReadinessPolicy{
@@ -24,17 +18,19 @@ func (k *managedSocketKafka) registerHealth(app *Application, scope *Scope) erro
 		},
 	}})
 	if err != nil {
-		return err
+		return ReadinessContributor{}, err
 	}
-	k.health = contributors[0]
-	return nil
+	return contributors[0], nil
 }
 
-// monitorHealth 业务作用：将运行中的 Kafka 双平面证据发布给应用，并保持全部探测及日志的退出责任。
+// monitorSocketHealth 业务作用：将运行中原集群监听的实际证据发布给应用，并保持探测和日志的真实责任。
 // 参数说明：
 // - app：唯一拥有监听和原来源的应用。
+// - contribution：该监听在原应用内登记的健康权威。
+// - healthy：采样原集群运行证据的入口。
+// - failure：监督任务意外退出时由原应用记录的固定原因。
 // 返回：原应用停止时结束；监督意外中止时撤销原应用准入。
-func (k *managedSocketKafka) monitorHealth(app *Application) {
+func monitorSocketHealth(app *Application, contribution ReadinessContributor, healthy func() bool, failure error) {
 	defer func() {
 		_ = recover()
 	}()
@@ -42,11 +38,11 @@ func (k *managedSocketKafka) monitorHealth(app *Application) {
 		_ = recover()
 		if app.gate.Ready() {
 			// 没有监督后不能维持旧成功证据，由原应用撤销准入并继续负责收尾。
-			app.Fail(ErrSocketKafkaHealth)
+			app.Fail(failure)
 		}
 	}()
 	defer func() {
-		_ = k.health.Observe(DependencyNotReady, ReadinessUnavailable)
+		_ = contribution.Observe(DependencyNotReady, ReadinessUnavailable)
 	}()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -57,14 +53,14 @@ func (k *managedSocketKafka) monitorHealth(app *Application) {
 		case <-timer.C:
 		}
 		state, reason := DependencyDegraded, ReadinessDegraded
-		if k.runtime.Healthy() {
+		if healthy() {
 			state, reason = DependencyReady, ReadinessHealthy
 		}
 		if !app.gate.Ready() {
 			// 停机与实际探测可能同时完成，不再交付迟到的成功观测。
 			return
 		}
-		if err := k.health.Observe(state, reason); err != nil {
+		if err := contribution.Observe(state, reason); err != nil {
 			return
 		}
 		timer.Reset(time.Second)

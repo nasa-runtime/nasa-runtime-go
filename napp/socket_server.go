@@ -42,13 +42,38 @@ type SocketServer interface {
 
 type socketServerOwner struct {
 	server      *naws.Server
-	kafka       *managedSocketKafka
+	cluster     socketServerCluster
+	health      ReadinessContributor
+	healthError error
 	application atomic.Pointer[Application]
 	running     atomic.Pointer[naws.RunningServer]
 	addresses   atomic.Pointer[SocketServerAddresses]
 	started     atomic.Bool
 	sends       sync.WaitGroup
 	done        chan struct{}
+}
+
+type socketServerCluster interface {
+	// prepare 业务作用：只在组件原作用域取得命名来源。
+	// 参数说明：
+	// - scope：当前组件的准备作用域。
+	// 返回：源句柄准备结果，不开放业务。
+	prepare(*Scope) error
+	// start 业务作用：准备集群与监听，保留失败时已取得的实际责任。
+	// 参数说明：
+	// - ctx：原应用的共同启动范围。
+	// 返回：本次绑定及可能的原失败。
+	start(context.Context) (socketServerBinding, error)
+	// healthy 业务作用：观察本次实际集群准备和近期进展。
+	// 参数说明: 无。
+	// 返回：当前可用证据均有效时为 true。
+	healthy() bool
+}
+
+type socketServerBinding struct {
+	running  *naws.RunningServer
+	activate func() error
+	drain    func()
 }
 
 // NewSocketServerComponent 业务作用：将长连接监听、共享接流门禁及实际关闭责任交给应用管理。
@@ -105,15 +130,15 @@ func (o *socketServerOwner) prepare(ctx context.Context, scope *Scope) error {
 	if !o.application.CompareAndSwap(nil, app) {
 		return ErrResourceRegistrationClosed
 	}
-	if o.kafka != nil {
-		sources, err := Lookup[KafkaSources](scope, o.kafka.options.KafkaComponent, KafkaSourcesResource)
+	if o.cluster != nil {
+		if err := o.cluster.prepare(scope); err != nil {
+			return err
+		}
+		health, err := registerSocketHealth(app, scope)
 		if err != nil {
 			return err
 		}
-		o.kafka.sources = sources
-		if err := o.kafka.registerHealth(app, scope); err != nil {
-			return err
-		}
+		o.health = health
 	}
 	return Provide[SocketServer](scope, SocketServerResource, o)
 }
@@ -127,13 +152,14 @@ func (o *socketServerOwner) start(ctx context.Context) error {
 	if app == nil {
 		return ErrNotReady
 	}
-	var running *naws.RunningServer
+	var binding socketServerBinding
 	var err error
-	if o.kafka == nil {
-		running, err = o.server.PrepareSuspended(ctx)
+	if o.cluster == nil {
+		binding.running, err = o.server.PrepareSuspended(ctx)
 	} else {
-		running, err = o.kafka.start(ctx)
+		binding, err = o.cluster.start(ctx)
 	}
+	running := binding.running
 	if running != nil {
 		// 在返回启动结果前接管已经取得的任务，失败路径与正常关停使用同一排干确认。
 		o.running.Store(running)
@@ -146,10 +172,10 @@ func (o *socketServerOwner) start(ctx context.Context) error {
 			o.addresses.Store(addresses)
 		}
 	}
-	if running != nil || o.kafka != nil && o.kafka.runtime != nil {
-		// 即使本轮没有成功发布监听，已经取得的 Kafka 来源仍需要等到实际退出。
+	if running != nil || binding.drain != nil {
+		// 即使没有成功发布监听，已经取得的集群责任仍需实际退出。
 		o.started.Store(true)
-		go o.run(app, running)
+		go o.run(app, binding)
 	}
 	return err
 }
@@ -157,38 +183,38 @@ func (o *socketServerOwner) start(ctx context.Context) error {
 // run 业务作用：跟随原应用的开放和关停信号，持有网络及发送责任直到实际退出。
 // 参数说明：
 // - app：唯一拥有本服务的应用。
-// - running：已绑定或因准备失败已关闭准入的运行句柄；仅取得 Kafka 来源时为空。
+// - binding：本次监听、集群激活及部分准备时的实际排干责任。
 // 返回：无返回值；原网络任务、集群和已受理推送都结束后通知排干。
-func (o *socketServerOwner) run(app *Application, running *naws.RunningServer) {
+func (o *socketServerOwner) run(app *Application, binding socketServerBinding) {
 	defer close(o.done)
 	var monitors sync.WaitGroup
 	select {
 	case <-app.gate.Activation():
 		// 开放信号可能与停止同时到达，只有共享门禁仍有效才允许套接字开始接流。
 		err := app.gate.Admit(func() error {
-			if o.kafka != nil {
-				return o.kafka.runtime.Activate()
+			if binding.activate != nil {
+				return binding.activate()
 			}
-			running.Activate()
+			binding.running.Activate()
 			return nil
 		})
 		if err != nil && !errors.Is(err, ErrClosed) {
-			// Kafka 在应用屏障打开前已失去绑定资格，撤销其它业务避免发布失效监听。
+			// 集群在应用屏障打开前已失去绑定资格，撤销其它业务避免发布失效监听。
 			app.Fail(err)
 		}
-		if err == nil && o.kafka != nil {
+		if err == nil && o.cluster != nil {
 			monitors.Go(func() {
-				o.kafka.monitorHealth(app)
+				monitorSocketHealth(app, o.health, o.cluster.healthy, o.healthError)
 			})
 		}
 		<-app.Stopping()
 	case <-app.Stopping():
 	}
 	// 此时全局门禁已经关闭，推送不再登记新责任，可以和网络一起完成实际排干。
-	if running != nil {
-		_ = running.ShutdownContext(context.Background())
-	} else if o.kafka != nil {
-		o.kafka.drain()
+	if binding.running != nil {
+		_ = binding.running.ShutdownContext(context.Background())
+	} else if binding.drain != nil {
+		binding.drain()
 	}
 	// 先撤销物理接流，再等健康探测和诊断退出，观测阻塞不能延迟网络保护。
 	monitors.Wait()

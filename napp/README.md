@@ -12,6 +12,8 @@
 
 应用以 `<组件名>.listener` 观察 Kafka 长连接健康，默认是 `ws.listener`。只有主题复核正常、控制与数据组仍持有完整分配，并在当前分配下有近期轮询时该项才显示 Ready。失去分配或契约证据会显示 Degraded；监督停止更新后，原证据失效。
 
+`NewSocketRedisServerComponent` 将长连接绑定到 `RedisSources` 中选定的原客户端。参与广播的节点使用同一 `Notifier.StreamKey`，各自声明稳定节点及当前代际。先确定 Redis Stream 游标，再等整个应用启动完成后开放监听。`<组件名>.listener` 观察该 Stream 的实际读写健康。应用先关闭长连接和订阅读写，等任务退出后再释放 Redis 来源。
+
 `ConfigSnapshot.KafkaSourcePlan` 从同一份配置读取单来源 `kafka` 或命名来源表 `kafkas`。每个来源声明 `bootstrap_servers`、允许的 `topics` 和可选 `producer`，可通过 `producer.lanes` 覆盖独立通道的容量、超时或压缩。`kafka.enabled: false` 可单独关闭；多来源以映射键作为权威名称。计划在装配前核对全部声明，`Open(ctx)` 创建可统一关闭的 Kafka 来源目录。
 
 `security.protocol` 支持 `PLAINTEXT`、`SSL`、`SASL_SSL` 和 `SASL_PLAINTEXT`。SASL 来源配置 `sasl_mechanism`、`sasl_username` 和 `sasl_password`，TLS 来源可用 `ssl_ca_location` 指定私有 CA。mTLS 成对声明 `ssl_certificate_location` 和 `ssl_key_location`。客户端 PEM 私钥支持未加密 PKCS#8、RSA PKCS#1 和 EC SEC1。使用支持的加密 PKCS#8 私钥时还须配置 `ssl_key_password`。材料在计划准备时从本地路径读取并冻结，`Open(ctx)` 使用原计划的安全身份。

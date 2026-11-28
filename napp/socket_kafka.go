@@ -13,6 +13,9 @@ import (
 // ErrSocketKafkaSource 表示指定的应用 Kafka 来源未委托长连接消费权。
 var ErrSocketKafkaSource = errors.New("napp: socket Kafka source does not grant exclusive consumer ownership")
 
+// ErrSocketKafkaHealth 表示应用运行期间已失去长连接 Kafka 健康监督任务。
+var ErrSocketKafkaHealth = errors.New("napp: socket Kafka health monitor exited")
+
 // SocketKafkaServerOptions 声明一个通过命名应用来源运行的长连接节点。
 type SocketKafkaServerOptions struct {
 	Name           string                  // 长连接组件名称，省略时使用 ws。
@@ -30,7 +33,6 @@ type managedSocketKafka struct {
 	options SocketKafkaServerOptions
 	sources Handle[KafkaSources]
 	runtime *wskafka.Runtime
-	health  ReadinessContributor
 }
 
 // NewSocketKafkaServerComponent 业务作用：将实际 Kafka 双平面和长连接接流纳入同一应用生命周期。
@@ -57,16 +59,29 @@ func NewSocketKafkaServerComponent(options SocketKafkaServerOptions) (Component,
 		dependencies = append(dependencies, options.KafkaComponent)
 	}
 	owner := &socketServerOwner{
-		kafka: &managedSocketKafka{options: options},
+		cluster:     &managedSocketKafka{options: options},
+		healthError: ErrSocketKafkaHealth,
 	}
 	return owner.component(options.Name, dependencies)
+}
+
+// prepare 业务作用：在原作用域查找确切的 Kafka 来源所有者，仅保留受管句柄。
+// 参数说明：
+// - scope：长连接组件的准备作用域，用来核对直接依赖。
+// 返回：绑定确切资源类型时成功；没有登记、依赖不匹配或原来源退役时拒绝。
+func (k *managedSocketKafka) prepare(scope *Scope) error {
+	sources, err := Lookup[KafkaSources](scope, k.options.KafkaComponent, KafkaSourcesResource)
+	if err == nil {
+		k.sources = sources
+	}
+	return err
 }
 
 // start 业务作用：将命名来源的控制权交给长连接双平面，完整准备后返回尚未开放的监听。
 // 参数说明：
 // - ctx：应用本轮共享的准备和启动取消范围。
 // 返回：实际组分配及端口准备结果；已拿到的运行责任保留给同一组件排干。
-func (k *managedSocketKafka) start(ctx context.Context) (*naws.RunningServer, error) {
+func (k *managedSocketKafka) start(ctx context.Context) (socketServerBinding, error) {
 	err := k.sources.Use(ctx, func(resources KafkaSources) error {
 		managed, ok := resources.(*managedKafkaSources)
 		if !ok {
@@ -86,9 +101,21 @@ func (k *managedSocketKafka) start(ctx context.Context) (*naws.RunningServer, er
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return socketServerBinding{}, err
 	}
-	return k.runtime.PrepareSuspended(ctx, k.options.Builder, k.options.Incarnation, k.options.Sinks)
+	running, err := k.runtime.PrepareSuspended(ctx, k.options.Builder, k.options.Incarnation, k.options.Sinks)
+	return socketServerBinding{
+		running:  running,
+		activate: k.runtime.Activate,
+		drain:    k.drain,
+	}, err
+}
+
+// healthy 业务作用：读取该监听绑定的 Kafka 双平面健康结论。
+// 参数说明: 无。
+// 返回：当前运行体及两个原消费组证据都有效时为 true。
+func (k *managedSocketKafka) healthy() bool {
+	return k.runtime.Healthy()
 }
 
 // drain 业务作用：处理在物理监听交付前已经取得 Kafka 来源的启动失败。

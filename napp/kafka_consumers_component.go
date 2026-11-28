@@ -173,7 +173,8 @@ func freezeKafkaConsumerBindings(plan *KafkaSourcePlan, bindings []KafkaConsumer
 		declaration, exists := sources[binding.Source]
 		configured := declaration.Config.Producer.Topics
 		group, groupErr := declaration.Config.ResolvedConsumerGroup(binding.Config)
-		if !exists || declaration.ProducerProbeTopic != "" || counts[binding.Source] >= 64 || groupErr != nil ||
+		// 明确委托给其它协议的来源不登记普通消费组，防止出现两个所有者争用同一客户端。
+		if !exists || declaration.ConsumersDisabled || declaration.ProducerProbeTopic != "" || counts[binding.Source] >= 64 || groupErr != nil ||
 			binding.Readiness.Validate() != nil || len(binding.Config.Topics) == 0 || len(binding.Config.Topics) > len(configured) {
 			return nil, ErrKafkaConsumerBinding
 		}

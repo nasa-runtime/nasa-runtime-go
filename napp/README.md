@@ -8,6 +8,8 @@
 
 `NewSocketServerComponent` 把已装配的 `naws.Server` 移交给应用独占管理。组件默认名为 `ws`，依赖组件声明该名称后，可通过 `SocketServerResource` 借用 `Handle[SocketServer]`。组件预绑定实际端口，后续依赖在 `Start` 中可查询 `Addresses`，例如登记动态分配的端口。所有应用组件启动成功后才接管 TCP、WebSocket 连接和受理 `Send`。停机先撤销推送和接流资格，等待已接管的连接、鉴权、处理和推送结束后才释放依赖。业务回调需要在取消后归还已有工作。
 
+`NewSocketKafkaServerComponent` 通过 `SocketKafkaServerOptions.Source` 选定原应用 Kafka 来源。该来源须设置 `container.consumers: disabled`，将消费所有权委托给长连接；普通 Kafka 组不能同时使用该来源。来源组件先验证实际 broker，协议运行体再核对控制、数据和死信主题，并等待独立消费组就绪。允许开发建主题时，创建权由 `Contract.Management` 明确授予。完整应用开放前，已经准备的长连接端口保持挂起。关闭时同一应用等待连接和原 Kafka 来源真实退出。
+
 `ConfigSnapshot.KafkaSourcePlan` 从同一份配置读取单来源 `kafka` 或命名来源表 `kafkas`。每个来源声明 `bootstrap_servers`、允许的 `topics` 和可选 `producer`，可通过 `producer.lanes` 覆盖独立通道的容量、超时或压缩。`kafka.enabled: false` 可单独关闭；多来源以映射键作为权威名称。计划在装配前核对全部声明，`Open(ctx)` 创建可统一关闭的 Kafka 来源目录。
 
 `security.protocol` 支持 `PLAINTEXT`、`SSL`、`SASL_SSL` 和 `SASL_PLAINTEXT`。SASL 来源配置 `sasl_mechanism`、`sasl_username` 和 `sasl_password`，TLS 来源可用 `ssl_ca_location` 指定私有 CA。mTLS 成对声明 `ssl_certificate_location` 和 `ssl_key_location`。客户端 PEM 私钥支持未加密 PKCS#8、RSA PKCS#1 和 EC SEC1。使用支持的加密 PKCS#8 私钥时还须配置 `ssl_key_password`。材料在计划准备时从本地路径读取并冻结，`Open(ctx)` 使用原计划的安全身份。

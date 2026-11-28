@@ -30,42 +30,53 @@ type kafkaHealthSource struct {
 	groups      []managedKafkaGroup
 }
 
-// parseKafkaMonitor 业务作用：把运行期探测周期和生产探针从原来源配置中冻结，不透传未知编排字段。
+type kafkaContainerSettings struct {
+	monitorInterval   time.Duration
+	producerProbe     string
+	consumersDisabled bool
+}
+
+// parseKafkaContainer 业务作用：冻结来源的健康监控和普通消费所有权，防止外部协议与普通组争用。
 // 参数说明：
 // - value：单个来源的原 container 配置。
-// 返回：100 至 10000 毫秒的周期和可选主题。缺省周期为 500 毫秒，非法配置不产生探针。
-func parseKafkaMonitor(value any) (time.Duration, string, error) {
+// 返回：核对后的监控和消费配置。缺省周期为 500 毫秒，默认保留普通受管组资格。
+func parseKafkaContainer(value any) (kafkaContainerSettings, error) {
 	fields, ok := value.(map[string]any)
 	if !ok {
-		return 0, "", ErrKafkaSourcePlanInvalid
+		return kafkaContainerSettings{}, ErrKafkaSourcePlanInvalid
 	}
-	interval := 500 * time.Millisecond
-	var topic string
+	settings := kafkaContainerSettings{monitorInterval: 500 * time.Millisecond}
 	for key, value := range fields {
 		switch key {
 		case "monitor_interval_ms":
 			milliseconds, ok := readKafkaProducerInteger(value, 10_000)
 			if !ok || milliseconds < 100 {
-				return 0, "", ErrKafkaSourcePlanInvalid
+				return kafkaContainerSettings{}, ErrKafkaSourcePlanInvalid
 			}
-			interval = time.Duration(milliseconds) * time.Millisecond
+			settings.monitorInterval = time.Duration(milliseconds) * time.Millisecond
+		case "consumers":
+			mode, ok := value.(string)
+			if !ok || (mode != "collected" && mode != "disabled") {
+				return kafkaContainerSettings{}, ErrKafkaSourcePlanInvalid
+			}
+			settings.consumersDisabled = mode == "disabled"
 		case "readiness":
 			readiness, ok := value.(map[string]any)
 			if !ok || len(readiness) > 1 {
-				return 0, "", ErrKafkaSourcePlanInvalid
+				return kafkaContainerSettings{}, ErrKafkaSourcePlanInvalid
 			}
 			for key, value := range readiness {
 				var ok bool
-				topic, ok = value.(string)
-				if key != "producer_probe_topic" || !ok || topic == "" {
-					return 0, "", ErrKafkaSourcePlanInvalid
+				settings.producerProbe, ok = value.(string)
+				if key != "producer_probe_topic" || !ok || settings.producerProbe == "" {
+					return kafkaContainerSettings{}, ErrKafkaSourcePlanInvalid
 				}
 			}
 		default:
-			return 0, "", ErrKafkaSourcePlanInvalid
+			return kafkaContainerSettings{}, ErrKafkaSourcePlanInvalid
 		}
 	}
-	return interval, topic, nil
+	return settings, nil
 }
 
 // prepareKafkaHealth 业务作用：绑定原来源的只读探测，并一次登记应用自己的全部 Kafka 健康证据。
@@ -197,7 +208,7 @@ func (o *kafkaSourcesOwner) start(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// 首次就绪来自已完成的全量元数据和本轮实际入组检查。周期任务只在应用开放后继续探测。
+		// 首次就绪来自本来源负责的初始元数据和本轮实际入组证据，周期任务在应用开放后继续复验。
 		if err := source.contributor.Observe(DependencyReady, ReadinessHealthy); err != nil {
 			return err
 		}

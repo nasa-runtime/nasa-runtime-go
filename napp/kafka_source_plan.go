@@ -20,6 +20,7 @@ type KafkaSourceDeclaration struct {
 	Config             nafka.SourceConfig
 	MonitorInterval    time.Duration
 	ProducerProbeTopic string
+	ConsumersDisabled  bool
 }
 
 // KafkaSourcePlanFields 描述原配置快照内的启用状态和按名称排序的完整来源。
@@ -156,8 +157,7 @@ func parseKafkaSourcePlan(ctx context.Context, source *naml.Resolution, version 
 func parseKafkaSource(name string, declaration map[string]any) (parsedKafkaSource, error) {
 	var config nafka.SourceConfig
 	var security kafkaSourceSecurity
-	interval := 500 * time.Millisecond
-	var probeTopic string
+	container := kafkaContainerSettings{monitorInterval: 500 * time.Millisecond}
 	for field, value := range declaration {
 		switch field {
 		case "client_name":
@@ -217,7 +217,7 @@ func parseKafkaSource(name string, declaration map[string]any) (parsedKafkaSourc
 			}
 		case "container":
 			var err error
-			interval, probeTopic, err = parseKafkaMonitor(value)
+			container, err = parseKafkaContainer(value)
 			if err != nil {
 				return parsedKafkaSource{}, err
 			}
@@ -234,15 +234,16 @@ func parseKafkaSource(name string, declaration map[string]any) (parsedKafkaSourc
 	if err := config.Validate(); err != nil {
 		return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
 	}
-	if probeTopic != "" && !slices.Contains(config.Producer.Topics, probeTopic) {
+	if container.producerProbe != "" && !slices.Contains(config.Producer.Topics, container.producerProbe) {
 		return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
 	}
 	return parsedKafkaSource{
 		KafkaSourceDeclaration: KafkaSourceDeclaration{
 			Name:               config.Producer.Name,
 			Config:             config,
-			MonitorInterval:    interval,
-			ProducerProbeTopic: probeTopic,
+			MonitorInterval:    container.monitorInterval,
+			ProducerProbeTopic: container.producerProbe,
+			ConsumersDisabled:  container.consumersDisabled,
 		},
 		security: security,
 	}, nil

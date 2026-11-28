@@ -55,12 +55,13 @@ type managedKafkaSources struct {
 	directory     *nafka.Sources
 	gate          *Gate
 	readOnlyAdmin bool
+	dedicated     map[string]struct{}
 }
 
 // NewKafkaSourcesComponent 业务作用：让应用使用相同生命周期管理 Kafka 来源准备、业务准入和实际排干。
 // 参数说明：
 // - options：固定的来源计划、组件名称及是否明确授予管理写入权；空名称采用 kafka。
-// 返回：未启动的组件。源元数据与所需主题未全部验证时应用不能开放业务，禁用计划不登记资源。
+// 返回：未启动的组件。目录先验证实际 broker 和由它负责的主题，禁用计划不登记资源。
 func NewKafkaSourcesComponent(options KafkaSourcesOptions) (Component, error) {
 	if options.Plan == nil || options.Plan.fields == nil {
 		return Component{}, ErrKafkaSourcePlanInvalid
@@ -93,7 +94,7 @@ func NewKafkaSourcesComponent(options KafkaSourcesOptions) (Component, error) {
 // 参数说明：
 // - ctx：应用本轮的总启动期限，参与所有来源和主题观测。
 // - scope：本组件的实际资源准备作用域。
-// 返回：登记成功或显式关闭时通过，未通过时原目录仍保留给应用排干。
+// 返回：登记成功或显式关闭时通过，未通过时原目录仍保留给应用排干。专用来源的协议主题由取得权威的组件核对。
 func (o *kafkaSourcesOwner) prepare(ctx context.Context, scope *Scope) error {
 	if !validResourceScope(scope) || ctx == nil {
 		return ErrResourceInvalid
@@ -118,7 +119,11 @@ func (o *kafkaSourcesOwner) prepare(ctx context.Context, scope *Scope) error {
 	}
 	var probes sync.WaitGroup
 	results := make([]error, len(o.plan.fields.Sources))
+	dedicated := make(map[string]struct{})
 	for index, declaration := range o.plan.fields.Sources {
+		if declaration.ConsumersDisabled {
+			dedicated[declaration.Name] = struct{}{}
+		}
 		probes.Go(func() {
 			results[index] = probeKafkaSource(ctx, directory, declaration)
 		})
@@ -145,6 +150,7 @@ func (o *kafkaSourcesOwner) prepare(ctx context.Context, scope *Scope) error {
 		directory:     directory,
 		gate:          scope.gate,
 		readOnlyAdmin: !o.allowAdminWrite,
+		dedicated:     dedicated,
 	}); err != nil {
 		return err
 	}
@@ -155,12 +161,12 @@ func (o *kafkaSourcesOwner) prepare(ctx context.Context, scope *Scope) error {
 	return Provide[KafkaConsumers](scope, KafkaConsumersResource, o.consumers)
 }
 
-// probeKafkaSource 业务作用：用只读 Admin 确认 broker 身份和业务需要的实际主题；无明确事实时应用保持关闭。
+// probeKafkaSource 业务作用：用只读 Admin 确认 broker 身份与本组件拥有启动责任的实际主题。
 // 参数说明：
 // - ctx：多个来源与主题共用的原启动预算。
 // - directory：已经由应用拥有的原 Kafka 目录。
 // - declaration：对应原来源和批准主题集合。
-// 返回：整个来源实际可用时成功，任一查询缺失或拒绝返回就绪错误且不创建主题。
+// 返回：已有明确归属的事实符合条件时成功；查询缺失或拒绝返回就绪错误，始终不改变 broker。
 func probeKafkaSource(ctx context.Context, directory *nafka.Sources, declaration KafkaSourceDeclaration) error {
 	handle, err := directory.Source(declaration.Name)
 	if err != nil {
@@ -173,7 +179,15 @@ func probeKafkaSource(ctx context.Context, directory *nafka.Sources, declaration
 	if _, err := admin.ClusterID(ctx); err != nil {
 		return fmt.Errorf("%w: %w", ErrKafkaSourcesReadiness, err)
 	}
-	for _, topic := range declaration.Config.Producer.Topics {
+	topics := declaration.Config.Producer.Topics
+	if declaration.ConsumersDisabled {
+		// 专用协议负责其主题契约和显式管理动作，以免普通来源探测抢在该协议之前拒绝待创建主题。
+		topics = nil
+		if declaration.ProducerProbeTopic != "" {
+			topics = []string{declaration.ProducerProbeTopic}
+		}
+	}
+	for _, topic := range topics {
 		if _, err := admin.PartitionsFor(ctx, topic); err != nil {
 			return fmt.Errorf("%w: %w", ErrKafkaSourcesReadiness, err)
 		}

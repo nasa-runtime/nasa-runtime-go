@@ -472,18 +472,30 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 		return nafka.ErrConfig
 	}
 	r.stop(nil)
-	select {
-	case <-r.done:
-		return nil
-	default:
-	}
 	wait, cancel := context.WithTimeout(ctx, r.config.ShutdownTimeout)
 	defer cancel()
+	return r.Wait(wait)
+}
+
+// Wait 业务作用：让已发出停机信号的宿主持续观察同一次真实 Kafka 排干。
+// 参数说明：
+// - ctx：本次观察范围，不影响原运行体的收尾责任。
+// 返回：来源与实际消费、控制及管理任务退出后为 nil，否则保留本次等待错误。
+func (r *Runtime) Wait(ctx context.Context) error {
+	if r == nil || r.source == nil || ctx == nil {
+		return nafka.ErrConfig
+	}
 	select {
 	case <-r.done:
 		return nil
-	case <-wait.Done():
-		return wait.Err()
+	case <-ctx.Done():
+		// 实际退出与等待取消同时可见时，优先确认已完成的资源责任。
+		select {
+		case <-r.done:
+			return nil
+		default:
+			return ctx.Err()
+		}
 	}
 }
 

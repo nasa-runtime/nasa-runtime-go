@@ -2,6 +2,7 @@ package napp
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 
@@ -41,9 +42,11 @@ type SocketServer interface {
 
 type socketServerOwner struct {
 	server      *naws.Server
+	kafka       *managedSocketKafka
 	application atomic.Pointer[Application]
 	running     atomic.Pointer[naws.RunningServer]
 	addresses   atomic.Pointer[SocketServerAddresses]
+	started     atomic.Bool
 	sends       sync.WaitGroup
 	done        chan struct{}
 }
@@ -53,22 +56,32 @@ type socketServerOwner struct {
 // - options：组件名称、直接依赖和已经装配的唯一服务。
 // 返回：未启动的组件；服务为空或名称无效时拒绝，构造不占用端口。
 func NewSocketServerComponent(options SocketServerOptions) (Component, error) {
-	if options.Name == "" {
-		options.Name = "ws"
-	}
-	if options.Server == nil || !validResourceName(options.Name) {
+	if options.Server == nil {
 		return Component{}, ErrResourceInvalid
 	}
-	owner := &socketServerOwner{
-		server: options.Server,
-		done:   make(chan struct{}),
+	owner := &socketServerOwner{server: options.Server}
+	return owner.component(options.Name, options.Dependencies)
+}
+
+// component 业务作用：把本长连接所有者接入应用的固定启动和排干计划。
+// 参数说明：
+// - name：组件登记名称，空名称采用 ws。
+// - dependencies：保证先准备且延后释放的组件名称。
+// 返回：独立生命周期回调及依赖快照，名称不合法时拒绝。
+func (o *socketServerOwner) component(name string, dependencies []string) (Component, error) {
+	if name == "" {
+		name = "ws"
 	}
+	if !validResourceName(name) {
+		return Component{}, ErrResourceInvalid
+	}
+	o.done = make(chan struct{})
 	return Component{
-		Name:         options.Name,
-		Dependencies: append([]string(nil), options.Dependencies...),
-		Prepare:      owner.prepare,
-		Start:        owner.start,
-		Drain:        owner.drain,
+		Name:         name,
+		Dependencies: append([]string(nil), dependencies...),
+		Prepare:      o.prepare,
+		Start:        o.start,
+		Drain:        o.drain,
 	}, nil
 }
 
@@ -92,6 +105,13 @@ func (o *socketServerOwner) prepare(ctx context.Context, scope *Scope) error {
 	if !o.application.CompareAndSwap(nil, app) {
 		return ErrResourceRegistrationClosed
 	}
+	if o.kafka != nil {
+		sources, err := Lookup[KafkaSources](scope, o.kafka.options.KafkaComponent, KafkaSourcesResource)
+		if err != nil {
+			return err
+		}
+		o.kafka.sources = sources
+	}
 	return Provide[SocketServer](scope, SocketServerResource, o)
 }
 
@@ -104,7 +124,13 @@ func (o *socketServerOwner) start(ctx context.Context) error {
 	if app == nil {
 		return ErrNotReady
 	}
-	running, err := o.server.PrepareSuspended(ctx)
+	var running *naws.RunningServer
+	var err error
+	if o.kafka == nil {
+		running, err = o.server.PrepareSuspended(ctx)
+	} else {
+		running, err = o.kafka.start(ctx)
+	}
 	if running != nil {
 		// 在返回启动结果前接管已经取得的任务，失败路径与正常关停使用同一排干确认。
 		o.running.Store(running)
@@ -116,6 +142,10 @@ func (o *socketServerOwner) start(ctx context.Context) error {
 			}
 			o.addresses.Store(addresses)
 		}
+	}
+	if running != nil || o.kafka != nil && o.kafka.runtime != nil {
+		// 即使本轮没有成功发布监听，已经取得的 Kafka 来源仍需要等到实际退出。
+		o.started.Store(true)
 		go o.run(app, running)
 	}
 	return err
@@ -124,22 +154,33 @@ func (o *socketServerOwner) start(ctx context.Context) error {
 // run 业务作用：跟随原应用的开放和关停信号，持有网络及发送责任直到实际退出。
 // 参数说明：
 // - app：唯一拥有本服务的应用。
-// - running：已绑定或因准备失败已关闭准入的运行句柄。
+// - running：已绑定或因准备失败已关闭准入的运行句柄；仅取得 Kafka 来源时为空。
 // 返回：无返回值；原网络任务、集群和已受理推送都结束后通知排干。
 func (o *socketServerOwner) run(app *Application, running *naws.RunningServer) {
 	defer close(o.done)
 	select {
 	case <-app.gate.Activation():
 		// 开放信号可能与停止同时到达，只有共享门禁仍有效才允许套接字开始接流。
-		_ = app.gate.Admit(func() error {
+		err := app.gate.Admit(func() error {
+			if o.kafka != nil {
+				return o.kafka.runtime.Activate()
+			}
 			running.Activate()
 			return nil
 		})
+		if err != nil && !errors.Is(err, ErrClosed) {
+			// Kafka 在应用屏障打开前已失去绑定资格，撤销其它业务避免发布失效监听。
+			app.Fail(err)
+		}
 		<-app.Stopping()
 	case <-app.Stopping():
 	}
 	// 此时全局门禁已经关闭，推送不再登记新责任，可以和网络一起完成实际排干。
-	_ = running.ShutdownContext(context.Background())
+	if running != nil {
+		_ = running.ShutdownContext(context.Background())
+	} else if o.kafka != nil {
+		o.kafka.drain()
+	}
 	o.sends.Wait()
 }
 
@@ -149,7 +190,7 @@ func (o *socketServerOwner) run(app *Application, running *naws.RunningServer) {
 // 返回：已经退出或未取得网络责任时成功，观察超时保留未释放的依赖。
 func (o *socketServerOwner) drain(ctx context.Context) error {
 	app := o.application.Load()
-	if app == nil || o.running.Load() == nil {
+	if app == nil || !o.started.Load() {
 		return nil
 	}
 	select {

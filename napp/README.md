@@ -20,6 +20,8 @@
 
 在 `KafkaConsumerBinding.Config.Broadcast` 中声明稳定广播身份时，组件在准备前冻结实际组名。省略实例身份时，优先使用该 Kafka 来源的 `behavior.broadcast_instance_id`，然后读取环境或进程身份。就绪、重复检查和 `KafkaConsumers.Consumer` 都使用来源配置与组声明解析出的实际组名。
 
+在 Kafka 来源配置中设置 `group_id` 可为未声明 `Group` 或 `Broadcast` 的受管组提供默认组名。组件在准备前使用该实际组名检查重复并绑定就绪条件。
+
 每个启用的 Kafka 来源持续更新 `kafka.<来源名>` 就绪项。`Application.IsReady`、`Application.Snapshot().Ready` 和 `Application.Admit` 都核对此证据。受管消费组重新分配时，原要求全部恢复后才重新接流。消费组意外退出会触发原应用停机。只生产的来源通过独立只读连接按期查验集群元数据，也可在 `container.readiness.producer_probe_topic` 指定一个已声明主题。`container.monitor_interval_ms` 默认 500，范围 100 至 10000 毫秒，超过三个周期没有新证据时应用撤销就绪。停机取消在途探测并等待任务退出。
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

@@ -24,11 +24,12 @@ type ProducerLaneOverride struct {
 	Compression     string
 }
 
-// SourceConfig 固定同一 Kafka 来源的生产 lane 与可选广播实例。
+// SourceConfig 固定同一 Kafka 来源的生产 lane 与消费默认身份。
 type SourceConfig struct {
-	Producer            ProducerConfig
-	Lanes               map[string]ProducerLaneOverride
-	BroadcastInstanceID string
+	Producer             ProducerConfig
+	Lanes                map[string]ProducerLaneOverride
+	BroadcastInstanceID  string
+	DefaultConsumerGroup string
 }
 
 // Source 持有同一 Kafka 来源中全部生产客户端的统一准入和关闭责任。
@@ -37,13 +38,13 @@ type Source struct {
 }
 
 type sourceState struct {
-	name                string
-	lanes               map[string]*Producer
-	names               []string
-	admission           *atomic.Bool
-	broadcastInstanceID string
-	closeOnce           sync.Once
-	done                chan struct{}
+	name           string
+	lanes          map[string]*Producer
+	names          []string
+	admission      *atomic.Bool
+	consumerGroups consumerGroupDefaults
+	closeOnce      sync.Once
+	done           chan struct{}
 
 	observation   sourceObservation
 	admin         sourceObservation
@@ -58,11 +59,11 @@ type sourceState struct {
 }
 
 type sourcePlan struct {
-	name                string
-	topics              map[string]struct{}
-	lanes               map[string]ProducerConfig
-	names               []string
-	broadcastInstanceID string
+	name           string
+	topics         map[string]struct{}
+	lanes          map[string]ProducerConfig
+	names          []string
+	consumerGroups consumerGroupDefaults
 }
 
 // SourceSnapshot 提供当前来源与独立 lane 的状态，Lanes 按名称排序。
@@ -107,8 +108,9 @@ func planSource(config SourceConfig) (sourcePlan, error) {
 	if err != nil {
 		return sourcePlan{}, err
 	}
-	if len(config.Lanes) > 32 || config.BroadcastInstanceID != "" &&
-		!validBroadcastGroupComponent(config.BroadcastInstanceID) {
+	if len(config.Lanes) > 32 ||
+		config.BroadcastInstanceID != "" && !validBroadcastGroupComponent(config.BroadcastInstanceID) ||
+		config.DefaultConsumerGroup != "" && !validConsumerGroup(config.DefaultConsumerGroup) {
 		return sourcePlan{}, ErrConfig
 	}
 	effective := make(map[string]ProducerConfig, len(config.Lanes)+1)
@@ -128,11 +130,14 @@ func planSource(config SourceConfig) (sourcePlan, error) {
 	}
 	slices.Sort(names)
 	return sourcePlan{
-		name:                base.Name,
-		topics:              topics,
-		lanes:               effective,
-		names:               names,
-		broadcastInstanceID: config.BroadcastInstanceID,
+		name:   base.Name,
+		topics: topics,
+		lanes:  effective,
+		names:  names,
+		consumerGroups: consumerGroupDefaults{
+			group:               config.DefaultConsumerGroup,
+			broadcastInstanceID: config.BroadcastInstanceID,
+		},
 	}, nil
 }
 
@@ -143,12 +148,12 @@ func planSource(config SourceConfig) (sourcePlan, error) {
 // 返回：物理来源；部分构造失败时归还此前创建的全部资源。
 func newSource(plan sourcePlan, admission *atomic.Bool) (*Source, error) {
 	state := &sourceState{
-		name:                plan.name,
-		lanes:               make(map[string]*Producer, len(plan.lanes)),
-		names:               plan.names,
-		admission:           admission,
-		broadcastInstanceID: plan.broadcastInstanceID,
-		done:                make(chan struct{}),
+		name:           plan.name,
+		lanes:          make(map[string]*Producer, len(plan.lanes)),
+		names:          plan.names,
+		admission:      admission,
+		consumerGroups: plan.consumerGroups,
+		done:           make(chan struct{}),
 	}
 	// 完整配置先通过核对，最后才交付来源句柄，避免业务取得只初始化了一部分的路由。
 	for _, name := range plan.names {

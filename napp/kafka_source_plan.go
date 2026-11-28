@@ -175,6 +175,12 @@ func parseKafkaSource(name string, declaration map[string]any) (parsedKafkaSourc
 			for i, endpoint := range config.Producer.Brokers {
 				config.Producer.Brokers[i] = strings.TrimSpace(endpoint)
 			}
+		case "group_id":
+			group, ok := value.(string)
+			if !ok || group == "" {
+				return parsedKafkaSource{}, ErrKafkaSourcePlanInvalid
+			}
+			config.DefaultConsumerGroup = group
 		case "topics":
 			values, ok := value.([]any)
 			if !ok || len(values) == 0 || len(values) > 1024 {

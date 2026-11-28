@@ -43,7 +43,7 @@ func (s *Source) StartFixedConsumer(ctx context.Context, config ConsumerConfig, 
 	if s == nil || s.state == nil {
 		return nil, ErrClosed
 	}
-	group, err := config.resolveGroup(s.state.broadcastInstanceID)
+	group, err := config.resolveGroup(s.state.consumerGroups)
 	if err != nil {
 		return nil, err
 	}

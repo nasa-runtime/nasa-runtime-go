@@ -18,6 +18,11 @@ const (
 
 var kafkaProcessBroadcastInstance = sync.OnceValue(rand.Text)
 
+type consumerGroupDefaults struct {
+	group               string
+	broadcastInstanceID string
+}
+
 // ConsumerBroadcastConfig 声明独立广播消费组的业务作用域与稳定实例身份。
 type ConsumerBroadcastConfig struct {
 	Scope string
@@ -29,7 +34,7 @@ type ConsumerBroadcastConfig struct {
 // 参数说明: 无。
 // 返回：独立的原始命名或派生组名，缺失组、两种方式同时声明或身份无效时返回 ErrConfig。
 func (c ConsumerConfig) ResolvedGroup() (string, error) {
-	return c.resolveGroup("")
+	return c.resolveGroup(consumerGroupDefaults{})
 }
 
 // ResolvedConsumerGroup 业务作用：在装配消费者前按该来源的实际默认配置解析组名。
@@ -37,19 +42,26 @@ func (c ConsumerConfig) ResolvedGroup() (string, error) {
 // - consumer：来自此来源的命名或广播组配置。
 // 返回：使用来源默认身份的实际组名。无效配置、身份或互斥声明会被拒绝。
 func (s SourceConfig) ResolvedConsumerGroup(consumer ConsumerConfig) (string, error) {
-	return consumer.resolveGroup(s.BroadcastInstanceID)
+	return consumer.resolveGroup(consumerGroupDefaults{
+		group:               s.DefaultConsumerGroup,
+		broadcastInstanceID: s.BroadcastInstanceID,
+	})
 }
 
 // resolveGroup 业务作用：按明确身份、来源默认、环境及进程身份的优先级冻结该组的实际位点归属。
 // 参数说明：
-// - sourceInstance：当前来源冻结的默认广播实例，未配置时为空。
-// 返回：确切组名或 ErrConfig，命名组不会借用广播配置。
-func (c ConsumerConfig) resolveGroup(sourceInstance string) (string, error) {
+// - defaults：当前来源可能提供的默认组及广播实例。
+// 返回：确切显式组、来源默认组或实际广播组。无效或互斥的组声明返回 ErrConfig。
+func (c ConsumerConfig) resolveGroup(defaults consumerGroupDefaults) (string, error) {
 	if c.Broadcast == nil {
-		if err := ValidateConsumerGroup(c.Group); err != nil {
+		group := c.Group
+		if group == "" {
+			group = defaults.group
+		}
+		if err := ValidateConsumerGroup(group); err != nil {
 			return "", err
 		}
-		return c.Group, nil
+		return group, nil
 	}
 	if c.Group != "" {
 		// 拒绝同时指定两个实际组，避免重开时读取另一组的持久提交位置。
@@ -57,7 +69,7 @@ func (c ConsumerConfig) resolveGroup(sourceInstance string) (string, error) {
 	}
 	instance := c.Broadcast.InstanceID
 	if instance == "" {
-		instance = sourceInstance
+		instance = defaults.broadcastInstanceID
 	}
 	if instance == "" {
 		explicit, configured := os.LookupEnv(kafkaBroadcastInstanceEnv)

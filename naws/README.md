@@ -34,6 +34,10 @@ Authorize 是必需项；默认入站 Policy 为 DenyAll。认证回答连接身
 
 观察 `ClusterStats`、Notifier 的 `Dropped()`/`XaddFailed()` 和发送结果。当前没有 Kafka notifier 或 Rust 的受管出站目录，不自动纳入 napp。
 
+## Kafka 原文接入
+
+[naws/kafka](kafka/README.md) 提供 `NAWS_PUSH` 的原文数据路由。宿主可按 Kafka 消费组指定主题、路由预算和来源身份策略，再从回调取得已验证的路由与原始正文。
+
 ## 关闭
 
 客户端 `Close()` 请求停止，`WaitClosed()` 等待真实退出，或用 `CloseAndWait()`。服务端 `Shutdown()` 发起停止，`ShutdownGraceful(duration)` 返回是否在期限内结束；false 不能作为依赖可关闭的证明。不得在回调中同步等待包含自身的关闭流程。

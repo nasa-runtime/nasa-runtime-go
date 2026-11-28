@@ -1,0 +1,9 @@
+# naws/kafka
+
+导入 `nasa/naws/kafka`。这个包用于把 Kafka 原文及其 socket 路由传给宿主回调。数据主题用 `X-Nasa-Event=NAWS_PUSH` 选择消费路由，命名空间 `X-Nasa-WS-*` 描述客户端事件、端点、用户、群组和逻辑节点等选择条件。Kafka value 保持原始字节，key 由 Kafka 的分区和顺序策略使用。
+
+用 `NewHeaderPolicy(config)` 固定路由上限、允许的消息模式及来源身份策略，再用 `policy.ConsumerRoute(topic, handle)` 声明原文路由并注册到 [nafka](../../nafka/README.md) 消费组。默认 `DefaultHeaderConfig()` 接受最多 256 个路由头，其名称和值合计不超过 16 KiB。缺省使用 `BITPACK_TLV`，也可声明 `VARINT_TLV`。接入方可明确允许 `JSON_BYTES`。
+
+每条记录需要客户端事件，并至少指定用户、群组或端点中的一种目标。允许重复的字段保留原顺序，单值字段重复时拒绝。路由值须为非空、无控制字符的 UTF-8；如声明 payload layout，必须使用 `raw`。来源节点和非零十进制代际须成对出现，普通业务接入默认禁止来源身份。
+
+路由无效或 Kafka value 为 null 时，原组执行自身的 `InvalidRecord` 策略。零长度正文仍可交付。宿主回调负责核实来源及实际投递权限，并按配置处理本地连接、队列背压与确认。路由解析只核对协议字段，可信 producer 应通过独立 Kafka 权限进行约束。

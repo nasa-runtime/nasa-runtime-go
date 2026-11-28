@@ -204,24 +204,49 @@ func (c *Cluster) Stats() ClusterStats {
 	}
 }
 
-// Start 启动接收循环;**等就绪后返回**(reader 连上并定好起始游标),消除节点启动丢消息窗口。
-// 返回 nil=就绪;非 nil=失败/超时(调用方按 FailFast/Degraded 处置)。对照 Rust start。
-//
-// 【Rust→Go】Rust 是 await ready future(带 5s timeout);Go 直接调 notifier.Start
-// (同步阻塞到就绪/失败),用 ctx + 5s deadline 包一层防永挂。
+// Start 业务作用：在默认期限内确认控制通知器的真实接收入口已经就绪。
+// 参数说明: 无。
+// 返回：通知器报告就绪时成功。超时、通知器拒绝或已关闭时由调用方处理失败。
 func (c *Cluster) Start() error {
-	startCtx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	return c.start(context.Background())
+}
+
+// start 业务作用：将控制接收入口的准备纳入宿主绑定操作的取消范围。
+// 参数说明：
+// - ctx：仅约束本轮集群准备的时间范围，成功后通知器继续遵守集群自身生命周期。
+// 返回：宿主仍拥有准备权且真实就绪时成功。宿主撤销时，由绑定流程关闭本次集群资源。
+func (c *Cluster) start(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.ctx.Err() != nil {
+		return &StartError{
+			Kind: StartNotReady,
+			Msg:  "notifier is stopped",
+		}
+	}
+	startCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		// notifier.Start 内部 select c.ctx.Done() 做 shutdown;reader 就绪后返回。
-		done <- c.notifier.Start(c.ctx, func(payload []byte) { c.onReceived(payload) })
+		done <- c.notifier.Start(c.ctx, c.onReceived)
 	}()
 	select {
 	case err := <-done:
 		return err
+	case <-c.ctx.Done():
+		return &StartError{
+			Kind: StartNotReady,
+			Msg:  "notifier is stopped",
+		}
 	case <-startCtx.Done():
-		return &StartError{Kind: StartNotReady, Msg: "notifier not ready within 5s"}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return &StartError{
+			Kind: StartNotReady,
+			Msg:  "notifier not ready within 5s",
+		}
 	}
 }
 

@@ -130,6 +130,7 @@ type shared struct {
 	handlerSem chan struct{} // Async handler 在飞并发上限(有界信号量;占位 = 抢 permit)
 
 	activeConns atomic.Int64 // 活跃连接计数(graceful shutdown 排空用)
+	bound       atomic.Bool  // 已由唯一运行句柄接管网络入口。
 
 	// ctx/cancel 全局取消:所有 accept/连接/writer/handler 循环 select 它,cancel 即退。
 	ctx    context.Context
@@ -335,62 +336,25 @@ func (s *Server) Sender() *Sender { return s.shared.sender }
 // Endpoints 取端点注册表(运行期热替换用)。
 func (s *Server) Endpoints() *EndpointRegistry { return s.shared.endpoints }
 
-// RunningServer 已 bind 运行中的服务端。对照 Rust struct RunningServer。
+// RunningServer 持有已绑定的端口、统一接流屏障及关闭责任。
 type RunningServer struct {
 	LocalAddr   net.Addr
 	WSLocalAddr net.Addr
 	shared      *shared
+	admission   chan struct{}
+	activate    sync.Once
 }
 
-// Bind 先 bind 所有 listener(可失败步骤前置),再启动 cluster,再 spawn accept。
-// 对照 Rust bind。
+// Bind 业务作用：准备服务及集群并立即开放 TCP 和 WebSocket 业务接入。
+// 参数说明: 无。
+// 返回：已经开放接流的唯一运行句柄。监听冲突或集群启动失败时返回错误。
 func (s *Server) Bind() (*RunningServer, error) {
-	// 先 bind listener(失败时不会留下已启动的 cluster / 已 spawn 的 accept)。
-	tcpLn, err := net.Listen("tcp", s.shared.config.Addr)
+	running, err := s.BindSuspended(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	var wsLn net.Listener
-	if s.shared.config.WSAddr != "" {
-		wsLn, err = net.Listen("tcp", s.shared.config.WSAddr)
-		if err != nil {
-			_ = tcpLn.Close()
-			return nil, err
-		}
-	}
-
-	// listener 就位后才启动 cluster(reader 定好游标)+ 周期 presence。
-	// FailFast(默认):集群未就绪 → 回滚并 bind 失败。
-	if s.shared.cluster != nil {
-		if err := s.shared.cluster.Start(); err != nil {
-			if s.shared.config.ClusterDegraded {
-				// 降级:继续(打 warning 留给接入层)。
-			} else {
-				s.shared.cluster.Shutdown()
-				_ = tcpLn.Close()
-				if wsLn != nil {
-					_ = wsLn.Close()
-				}
-				return nil, fmt.Errorf("ws: cluster start failed: %w", err)
-			}
-		}
-		s.shared.cluster.StartPresence(DefaultNodeTTL / 3)
-	}
-
-	rs := &RunningServer{LocalAddr: tcpLn.Addr(), shared: s.shared}
-	if wsLn != nil {
-		rs.WSLocalAddr = wsLn.Addr()
-	}
-
-	// spawn accept goroutine(进 WaitGroup → graceful join)。
-	s.shared.tasks.Add(1)
-	go s.shared.acceptLoop(tcpLn)
-	if wsLn != nil {
-		// WS:在整条 listener 上跑一个 http.Server,handler 内 websocket.Accept 升级。
-		s.shared.tasks.Add(1)
-		go s.shared.serveWS(wsLn)
-	}
-	return rs, nil
+	running.Activate()
+	return running, nil
 }
 
 // ActiveConns 当前活跃连接数。
@@ -413,20 +377,24 @@ func (rs *RunningServer) ClusterStats() (ClusterStats, bool) {
 	return rs.shared.cluster.Stats(), true
 }
 
-// Shutdown 立即触发关闭(各连接收到 CLOSE;停 accept + 集群后台任务);不等待 join。对照 Rust shutdown。
+// Shutdown 业务作用：撤销本地和集群接入，通知已接管的连接开始排干。
+// 参数说明: 无。
+// 返回：无返回值。Graceful 关闭可等待实际退出，关停后 Activate 不会恢复业务。
 func (rs *RunningServer) Shutdown() {
-	rs.shared.cancel()
+	// 先关闭集群业务入口，避免本地连接收尾期间继续从对端注入新消息。
 	if rs.shared.cluster != nil {
 		rs.shared.cluster.Shutdown()
 	}
+	rs.shared.cancel()
 }
 
-// ShutdownGraceful 优雅关闭:cancel 所有任务 → 在 deadline 内真正 join(WaitGroup.Wait)。
-// 返回 true=已全部退出;false=到 deadline 仍有未退(剩余任务已被 cancel,会尽快退出)。
-// server 任务与集群任务共用同一绝对截止点(总耗时受 deadline 约束)。对照 Rust shutdown_graceful。
+// ShutdownGraceful 业务作用：撤销接入，并用一次时间预算等待网络和集群退出。
+// 参数说明：
+// - deadline：从调用开始计算的总关闭时间。
+// 返回：全部任务实际退出时返回 true，超时返回 false 并保留已发出的关闭信号。
 func (rs *RunningServer) ShutdownGraceful(deadline time.Duration) bool {
 	end := time.Now().Add(deadline)
-	rs.shared.cancel() // 连接循环发 CLOSE+break → cleanup 关 outbox → writer 排空退出;accept 退出
+	rs.Shutdown()
 	ok := waitGroupDeadline(&rs.shared.tasks, end)
 	if rs.shared.cluster != nil {
 		ok = rs.shared.cluster.ShutdownJoin(end) && ok
@@ -436,38 +404,39 @@ func (rs *RunningServer) ShutdownGraceful(deadline time.Duration) bool {
 
 // ── accept ──────────────────────────────────────────────────────────────────
 
-// acceptLoop TCP accept 循环:取消即停 accept、释放 listener。对照 Rust accept_loop。
-// listener 在 ctx 取消时由本 goroutine 关闭(关闭使 Accept 立即返回错误而退出——Go 无
-// select-on-accept,关 listener 是惯用法)。
+// acceptLoop 业务作用：在宿主放行后接管 TCP 连接，关闭时停止接收新会话。
+// 参数说明：
+// - ln：当前运行句柄拥有的已放行监听器。
+// 返回：无返回值。服务取消后关闭阻塞的监听请求，连接处理继续纳入同一排干责任。
 func (sh *shared) acceptLoop(ln net.Listener) {
-	defer sh.tasks.Done()
-	go func() {
-		<-sh.ctx.Done()
+	stopClose := context.AfterFunc(sh.ctx, func() {
 		_ = ln.Close()
-	}()
+	})
+	defer stopClose()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if sh.ctx.Err() != nil {
-				return // 取消导致的 Accept 失败 → 正常退出
+			if sh.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
 			}
 			continue // 瞬时 accept 错误:继续
+		}
+		if sh.ctx.Err() != nil {
+			// 监听完成与取消可能同时到达，关闭优先，避免启动新鉴权会话。
+			_ = conn.Close()
+			return
 		}
 		sh.tasks.Add(1)
 		go sh.handleTCP(conn)
 	}
 }
 
-// serveWS 在整条 WS listener 上跑一个 http.Server;每个请求 handler 内 websocket.Accept 升级。
-// 取消时 Close listener + 关 server,Serve 返回退出。对照 Rust accept_loop(is_ws=true)。
+// serveWS 业务作用：在宿主放行后启动 WebSocket 升级入口，并在取消时关闭 HTTP 监听。
+// 参数说明：
+// - ln：当前运行句柄已经放行的 WebSocket 监听器。
+// 返回：无返回值。底层监听结束时返回，已升级的连接按本服务的取消信号收尾。
 func (sh *shared) serveWS(ln net.Listener) {
-	defer sh.tasks.Done()
-	// 【握手超时修复·对照 Rust server.rs:873 timeout_at(auth_deadline, accept...)】
-	// Go http.Server 默认无任何超时(0=无限),原 authDeadline 只在 Accept 成功后才生效——
-	// 连上却不发完 Upgrade 请求头的连接会卡在 Accept 阶段,占连接槽 + 拖累 graceful(DoS)。
-	// ReadHeaderTimeout 正好限定"读完 Upgrade 请求头(=握手)"的时间,取连接级鉴权超时 AuthTimeout
-	// (与 Rust 用 auth_deadline 约束握手同义)。ReadTimeout 取更宽松上界 max(ReadHeaderTimeout,30s)
-	// 兜 HTTP 阶段(WS 升级后读由 conn 自己管,不受其约束)。**不设 WriteTimeout**(会切断 WS 长连推送)。
+	// 在协议升级前限制 HTTP 报头的等待，避免不完整请求一直占用连接。
 	handshakeTO := sh.config.AuthTimeout
 	if handshakeTO <= 0 {
 		handshakeTO = 10 * time.Second // 兜底:未配置鉴权超时时给一个保守默认
@@ -481,11 +450,12 @@ func (sh *shared) serveWS(ln net.Listener) {
 		ReadHeaderTimeout: handshakeTO, // 限定读完 Upgrade 请求头(=握手)的时间
 		ReadTimeout:       readTO,      // HTTP 阶段读总上界(WS 升级后不生效)
 	}
-	go func() {
-		<-sh.ctx.Done()
-		_ = ln.Close()  // 停 accept 新连接
-		_ = srv.Close() // 关空闲连接(已升级的 WS 由各连接自身的 ctx select 收尾)
-	}()
+	stopClose := context.AfterFunc(sh.ctx, func() {
+		_ = ln.Close()
+	})
+	defer stopClose()
+	// 关闭监听后在已跟踪的任务中回收尚未升级的 HTTP 连接。
+	defer srv.Close()
 	_ = srv.Serve(ln)
 }
 

@@ -11,10 +11,11 @@ import (
 
 const maxKafkaTLSMaterial = 1 << 20
 
-// KafkaTLSMaterial 提供 broker 信任根和可选的 PEM 客户端证书链及未加密私钥。
+// KafkaTLSMaterial 提供 broker 信任根和可选的 PEM 客户端身份。加密 PKCS#8 私钥需要 KeyPassword。
 type KafkaTLSMaterial struct {
 	CAPEM       []byte
 	IdentityPEM []byte
+	KeyPassword []byte
 }
 
 // KafkaTLS 是来源内全部原生连接复用的不可变 TLS 配置。
@@ -32,7 +33,7 @@ const (
 
 // NewKafkaTLS 业务作用：在连接前冻结 Kafka broker 的认证根和可选的 mTLS 身份。
 // 参数说明：
-// - material：可选私有 CA 和客户端 PEM 身份，CAPEM 为 nil 时采用系统根。
+// - material：可选私有 CA 和客户端 PEM 身份。CAPEM 为 nil 时采用系统根，KeyPassword 仅用于加密私钥。
 // 返回：TLS 配置。私有根替换系统根，握手验证实际拨号主机；无效、歧义、超限或不匹配的材料返回 ErrConfig。
 func NewKafkaTLS(material KafkaTLSMaterial) (*KafkaTLS, error) {
 	config := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -47,11 +48,20 @@ func NewKafkaTLS(material KafkaTLSMaterial) (*KafkaTLS, error) {
 			config.RootCAs.AddCert(certificate)
 		}
 	}
-	if material.IdentityPEM != nil {
-		if _, err := kafkaTLSCertificates(material.IdentityPEM, kafkaTLSBrokerIdentity); err != nil {
+	identityPEM := material.IdentityPEM
+	if material.KeyPassword != nil {
+		unlocked, err := unlockKafkaTLSIdentity(identityPEM, material.KeyPassword)
+		if err != nil {
 			return nil, err
 		}
-		identity, err := tls.X509KeyPair(material.IdentityPEM, material.IdentityPEM)
+		defer clear(unlocked)
+		identityPEM = unlocked
+	}
+	if identityPEM != nil {
+		if _, err := kafkaTLSCertificates(identityPEM, kafkaTLSBrokerIdentity); err != nil {
+			return nil, err
+		}
+		identity, err := tls.X509KeyPair(identityPEM, identityPEM)
 		if err != nil {
 			return nil, ErrConfig
 		}
@@ -60,7 +70,7 @@ func NewKafkaTLS(material KafkaTLSMaterial) (*KafkaTLS, error) {
 	return &KafkaTLS{config: config}, nil
 }
 
-// String 业务作用：避免默认 Kafka TLS 材料诊断暴露 PEM 或私钥。
+// String 业务作用：避免默认 Kafka TLS 材料诊断暴露 PEM、私钥或密码。
 // 参数说明: 无。
 // 返回：固定写法，不读取材料。
 func (m KafkaTLSMaterial) String() string {
@@ -69,7 +79,7 @@ func (m KafkaTLSMaterial) String() string {
 
 // GoString 业务作用：使详细配置诊断遵守同一材料脱敏边界。
 // 参数说明: 无。
-// 返回：固定摘要，不展开证书或私钥。
+// 返回：固定摘要，不展开证书、私钥或密码。
 func (m KafkaTLSMaterial) GoString() string {
 	return m.String()
 }
@@ -118,12 +128,8 @@ func kafkaTLSCertificates(material []byte, use kafkaTLSMaterialUse) ([]*x509.Cer
 	var certificates []*x509.Certificate
 	hasKey := false
 	for pending := bytes.TrimSpace(material); len(pending) != 0; {
-		block, remainder := pem.Decode(pending)
-		if block == nil || len(block.Headers) != 0 || !bytes.HasPrefix(pending, []byte("-----BEGIN "+block.Type+"-----")) {
-			return nil, ErrConfig
-		}
-		consumed := pending[:len(pending)-len(remainder)]
-		if bytes.Count(consumed, []byte("-----BEGIN ")) != 1 || bytes.Count(consumed, []byte("-----END ")) != 1 {
+		block, remainder := decodeKafkaTLSBlock(pending)
+		if block == nil {
 			return nil, ErrConfig
 		}
 		switch block.Type {
@@ -163,4 +169,20 @@ func kafkaTLSCertificates(material []byte, use kafkaTLSMaterialUse) ([]*x509.Cer
 		return nil, ErrConfig
 	}
 	return certificates, nil
+}
+
+// decodeKafkaTLSBlock 业务作用：要求从当前位置严格读取一个 PEM 块，防止解析器跳过不透明或错位的凭据。
+// 参数说明：
+// - pending：从第一个非空白字节开始的剩余材料。
+// 返回：格式完整的首块和剩余字节。块边界歧义、嵌套或带额外头时返回空块。
+func decodeKafkaTLSBlock(pending []byte) (*pem.Block, []byte) {
+	block, remainder := pem.Decode(pending)
+	if block == nil || len(block.Headers) != 0 || !bytes.HasPrefix(pending, []byte("-----BEGIN "+block.Type+"-----")) {
+		return nil, nil
+	}
+	consumed := pending[:len(pending)-len(remainder)]
+	if bytes.Count(consumed, []byte("-----BEGIN ")) != 1 || bytes.Count(consumed, []byte("-----END ")) != 1 {
+		return nil, nil
+	}
+	return block, remainder
 }

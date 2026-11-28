@@ -15,11 +15,12 @@ var ErrKafkaSourceSecurityMaterial = errors.New("napp: Kafka security material i
 const maxKafkaSourcePEM = 1 << 20
 
 type kafkaSourceSecurity struct {
-	tls  bool
-	sasl *nafka.KafkaSASL
-	ca   string
-	cert string
-	key  string
+	tls         bool
+	sasl        *nafka.KafkaSASL
+	ca          string
+	cert        string
+	key         string
+	keyPassword string
 }
 
 // decodeKafkaSourceSecurity 业务作用：核对实际 Kafka 传输模式、SASL 凭据和证书材料是否能够共同装配。
@@ -54,6 +55,8 @@ func decodeKafkaSourceSecurity(value any) (kafkaSourceSecurity, error) {
 			declaration.cert = text
 		case "ssl_key_location":
 			declaration.key = text
+		case "ssl_key_password":
+			declaration.keyPassword = text
 		default:
 			return kafkaSourceSecurity{}, ErrKafkaSourcePlanInvalid
 		}
@@ -73,7 +76,7 @@ func decodeKafkaSourceSecurity(value any) (kafkaSourceSecurity, error) {
 		return kafkaSourceSecurity{}, ErrKafkaSourcePlanInvalid
 	}
 	if !declaration.tls && (declaration.ca != "" || declaration.cert != "" || declaration.key != "") ||
-		(declaration.cert == "") != (declaration.key == "") {
+		(declaration.cert == "") != (declaration.key == "") || declaration.keyPassword != "" && declaration.key == "" {
 		// 证书和私钥形成完整身份，TLS 材料与明文声明冲突时不能忽略材料继续装配。
 		return kafkaSourceSecurity{}, ErrKafkaSourcePlanInvalid
 	}
@@ -123,9 +126,15 @@ func (s kafkaSourceSecurity) apply(ctx context.Context, producer *nafka.Producer
 			identity = append(identity, key...)
 			defer clear(identity)
 		}
+		var password []byte
+		if s.keyPassword != "" {
+			password = []byte(s.keyPassword)
+			defer clear(password)
+		}
 		frozen, err := nafka.NewKafkaTLS(nafka.KafkaTLSMaterial{
 			CAPEM:       ca,
 			IdentityPEM: identity,
+			KeyPassword: password,
 		})
 		if err != nil {
 			return ErrKafkaSourceSecurityMaterial

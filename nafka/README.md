@@ -20,7 +20,9 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 使用 `NewSource(SourceConfig{Producer: config, Lanes: overrides})` 管理一个 Kafka 来源的多条生产 lane。`source.Lane(nafka.DefaultLane)` 取得默认 lane，`source.Lane("bulk")` 取得已声明的具名 lane。未知名称返回 `ErrLane`。各 lane 共用原来源的 broker、主题范围和 key 分区规则，分别持有客户端和队列。需要同分区的业务顺序时，通过同一条 lane 顺序提交。
 
-通过 `NewKafkaTLS` 构造安全配置，并设置到 `ProducerConfig.TLS`。`KafkaTLSMaterial.CAPEM` 为 nil 时使用系统信任根，显式私有 CA 会替换系统根。需要 mTLS 时，`IdentityPEM` 提供证书链和一个与叶证书匹配的未加密私钥，可使用 PKCS#8、RSA PKCS#1 或 EC SEC1。生产 lane、消费、事务、管理、观测和回放共用来源的安全配置，并验证实际拨号 broker 地址的证书主机名。TLS 来源的握手失败会终止该连接。
+通过 `NewKafkaTLS` 构造安全配置，并设置到 `ProducerConfig.TLS`。`KafkaTLSMaterial.CAPEM` 为 nil 时使用系统信任根，显式私有 CA 会替换系统根。需要 mTLS 时，`IdentityPEM` 提供证书链和一个与叶证书匹配的私钥。未加密私钥可使用 PKCS#8、RSA PKCS#1 或 EC SEC1。生产 lane、消费、事务、管理、观测和回放共用来源的安全配置，并验证实际拨号 broker 地址的证书主机名。TLS 来源的握手失败会终止该连接。
+
+使用加密 PKCS#8 PEM 时，在 `KafkaTLSMaterial.KeyPassword` 提供密码。支持 PBES2、PBKDF2 和 AES-128/192/256-CBC，PBKDF2 迭代上限为 2,000,000。密码只在构造期间用于解密。密码错误、明文私钥随附密码或不匹配的证书都会使配置失败。
 
 通过 `NewKafkaSASL` 配置 `PLAIN`、`SCRAM-SHA-256` 或 `SCRAM-SHA-512`，再设置 `ProducerConfig.SASL`。带 SASL 的来源默认要求 TLS。仅设置 `KafkaSASLOptions.AllowPlaintext` 才能使用明文 SASL 连接。所有角色共享同一认证身份，主题、消费组和管理操作各自受 broker ACL 约束。
 

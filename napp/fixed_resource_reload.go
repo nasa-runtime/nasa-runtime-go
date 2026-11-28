@@ -44,6 +44,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 		}
 		guards = append(guards, guard)
 	}
+	if plan := resources.RESTClients; plan != nil {
+		if plan.specs == nil {
+			return nil, ErrRESTClientPlan
+		}
+		// REST 客户端、provider 引用及默认归属共用启动代次，整段保持才可能继续发布请求配置。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        restClientsConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

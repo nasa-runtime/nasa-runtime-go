@@ -114,6 +114,8 @@ rest_clients:
 
 某个启用名称可声明 `global_default: true`，进程通过 `DefaultRESTClient()` 使用这个明确选择。唯一属主在应用准备阶段取得位置，业务开放后才处理请求。停机归还该进程入口并独立排干旧请求，后继应用可以取得入口，仍持有的旧句柄继续服从旧应用门禁。
 
+使用 `NewFileConfigRequestReloaderWithStartupResources` 时，将原计划传入 `FileConfigRequestStartupResources.RESTClients`。后续候选改变整个 `rest_clients` 段、provider 引用、客户端额度或默认归属时要求重启，整帧保留原请求版本和来源观察。
+
 ## 应用资源与业务准入
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

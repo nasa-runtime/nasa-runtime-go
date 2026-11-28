@@ -14,7 +14,9 @@ const restClientsConfigPath = "rest_clients"
 
 // RESTClientsPlan 持有从同一配置快照验证的启用 REST 客户端定义。
 type RESTClientsPlan struct {
-	specs []restClientSpec
+	specs       []restClientSpec
+	declaration any
+	exists      bool
 }
 
 // RESTClientsRegistration 固定本地 DNS 解析器和自定义发现的确切资源身份。
@@ -69,7 +71,11 @@ func (s *ConfigSnapshot) RESTClientsPlan(ctx context.Context) (*RESTClientsPlan,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &RESTClientsPlan{specs: specs}, nil
+	return &RESTClientsPlan{
+		specs:       specs,
+		declaration: value,
+		exists:      exists,
+	}, nil
 }
 
 // Names 业务作用：交付计划中实际启用的业务身份，便于宿主选择指定客户端。

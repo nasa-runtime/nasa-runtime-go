@@ -43,6 +43,7 @@ type sourceState struct {
 	names          []string
 	admission      sourceAdmission
 	ownerClaimed   atomic.Bool
+	layout         SourceLayout
 	consumerGroups consumerGroupDefaults
 	closeOnce      sync.Once
 	done           chan struct{}
@@ -75,6 +76,7 @@ type sourcePlan struct {
 	name           string
 	topics         map[string]struct{}
 	lanes          map[string]ProducerConfig
+	laneExplicit   map[string]bool
 	names          []string
 	consumerGroups consumerGroupDefaults
 }
@@ -115,15 +117,7 @@ func (c SourceConfig) ProducerLimits() (map[string]ProducerLaneLimits, error) {
 	if err != nil {
 		return nil, err
 	}
-	limits := make(map[string]ProducerLaneLimits, len(plan.lanes))
-	for name, lane := range plan.lanes {
-		limits[name] = ProducerLaneLimits{
-			MaxRecords:     lane.MaxRecords,
-			MaxBytes:       lane.MaxBytes,
-			MaxRecordBytes: lane.MaxRecordBytes,
-		}
-	}
-	return limits, nil
+	return plan.producerLimits(), nil
 }
 
 // NewSource 业务作用：冻结同一来源的主题范围和生产 lane，每条 lane 拥有独立 Kafka 客户端及队列。
@@ -156,6 +150,7 @@ func planSource(config SourceConfig) (sourcePlan, error) {
 	effective[DefaultLane] = base
 	names := make([]string, 0, len(config.Lanes)+1)
 	names = append(names, DefaultLane)
+	explicit := make(map[string]bool, len(config.Lanes))
 	for name, override := range config.Lanes {
 		if name == DefaultLane || !kafkaIdentity(name, 64) {
 			return sourcePlan{}, fmt.Errorf("%w: lane name", ErrConfig)
@@ -165,14 +160,16 @@ func planSource(config SourceConfig) (sourcePlan, error) {
 			return sourcePlan{}, err
 		}
 		effective[name] = lane
+		explicit[name] = override.MaxRecords > 0 && override.MaxBytes > 0 && override.MaxRecordBytes > 0
 		names = append(names, name)
 	}
 	slices.Sort(names)
 	return sourcePlan{
-		name:   base.Name,
-		topics: topics,
-		lanes:  effective,
-		names:  names,
+		name:         base.Name,
+		topics:       topics,
+		lanes:        effective,
+		laneExplicit: explicit,
+		names:        names,
 		consumerGroups: consumerGroupDefaults{
 			group:               config.DefaultConsumerGroup,
 			broadcastInstanceID: config.BroadcastInstanceID,
@@ -191,6 +188,7 @@ func newSource(plan sourcePlan, directory *atomic.Bool) (*Source, error) {
 		lanes:          make(map[string]*Producer, len(plan.lanes)),
 		names:          plan.names,
 		admission:      sourceAdmission{directory: directory},
+		layout:         plan.layout(),
 		consumerGroups: plan.consumerGroups,
 		done:           make(chan struct{}),
 	}

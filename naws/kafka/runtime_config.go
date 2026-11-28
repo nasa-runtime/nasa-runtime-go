@@ -72,16 +72,20 @@ type runtimePlan struct {
 // - contract：控制、数据和死信主题的完整契约。
 // 返回：装配约束满足时成功。配置、主题或容量不合规时拒绝，不构造客户端或改变 broker。
 func (c RuntimeConfig) Validate(source nafka.SourceConfig, contract TopicContract) error {
-	_, err := c.plan(source, contract)
+	layout, err := source.Layout()
+	if err != nil {
+		return err
+	}
+	_, err = c.plan(layout, contract)
 	return err
 }
 
 // plan 业务作用：冻结本次装配实际使用的路由策略、组名及主题容量约束。
 // 参数说明：
-// - source：原运行体使用的 Kafka 来源配置。
+// - source：与原物理 Kafka 来源对应的主题、有效容量及消费身份。
 // - contract：各主题角色、大小和管理模式。
 // 返回：保留实际身份和管理核对限制的配置。任一约束不成立时没有可启动的部分结果。
-func (c RuntimeConfig) plan(source nafka.SourceConfig, contract TopicContract) (runtimePlan, error) {
+func (c RuntimeConfig) plan(source nafka.SourceLayout, contract TopicContract) (runtimePlan, error) {
 	if !validHeaderValue(c.LocalNode) || strings.TrimSpace(c.LocalNode) == "" ||
 		!validHeaderValue(c.ControlGroup) || nafka.ValidateConsumerGroup(c.ControlGroup) != nil ||
 		c.ControlLane == c.DataLane || c.ControlLane == c.DeadLetterLane ||
@@ -100,25 +104,20 @@ func (c RuntimeConfig) plan(source nafka.SourceConfig, contract TopicContract) (
 		return runtimePlan{}, err
 	}
 	dataGroup, err := c.dataGroup(source, contract.Data.Name)
-	if err != nil || dataGroup == c.ControlGroup || dataGroup == source.DefaultConsumerGroup {
+	if err != nil || dataGroup == c.ControlGroup || dataGroup == source.DefaultConsumerGroup() {
 		// 共用原始 group.id 会在处理规则不同的消费者之间分走分区，并混用实际提交位置。
 		return runtimePlan{}, fmt.Errorf("%w: data group must be independent", nafka.ErrConfig)
 	}
-	laneLimits, err := source.ProducerLimits()
-	if err != nil {
-		return runtimePlan{}, err
-	}
+	laneLimits := source.ProducerLimits
 	maxRecordBytes := 0
 	for _, name := range []string{c.ControlLane, c.DataLane, c.DeadLetterLane} {
 		lane, ok := laneLimits[name]
 		if !ok {
 			return runtimePlan{}, fmt.Errorf("%w: %q", nafka.ErrLane, name)
 		}
-		if contract.Management == ValidateOnly {
-			explicit := source.Lanes[name]
-			if explicit.MaxRecords <= 0 || explicit.MaxBytes <= 0 || explicit.MaxRecordBytes <= 0 {
-				return runtimePlan{}, fmt.Errorf("%w: production lane %q requires explicit capacities", nafka.ErrConfig, name)
-			}
+		if contract.Management == ValidateOnly && !source.ExplicitLaneCapacities[name] {
+			// 生产契约要求调用方明确容量，不能用继承值把物理队列扩大到未声明的范围。
+			return runtimePlan{}, fmt.Errorf("%w: production lane %q requires explicit capacities", nafka.ErrConfig, name)
 		}
 		maxRecordBytes = max(maxRecordBytes, lane.MaxRecordBytes)
 	}
@@ -153,7 +152,7 @@ func (c RuntimeConfig) plan(source nafka.SourceConfig, contract TopicContract) (
 		return runtimePlan{}, err
 	}
 	for _, topic := range topics {
-		if !slices.Contains(source.Producer.Topics, topic.Name) {
+		if !slices.Contains(source.Topics, topic.Name) {
 			return runtimePlan{}, fmt.Errorf("%w: topic %q is absent from the Kafka source", nafka.ErrTopicContract, topic.Name)
 		}
 		if topic.MaxMessageBytes > min(fetchLimit, c.ConsumerMaxBytes) {
@@ -172,7 +171,7 @@ func (c RuntimeConfig) plan(source nafka.SourceConfig, contract TopicContract) (
 // - source：提供广播实例身份的真实 Kafka 来源配置。
 // - topic：实际数据主题，用于隔离不同的业务数据流。
 // 返回：已显式声明的完整组名或按主题、节点与实例派生的组名。身份非法时返回错误。
-func (c RuntimeConfig) dataGroup(source nafka.SourceConfig, topic string) (string, error) {
+func (c RuntimeConfig) dataGroup(source nafka.SourceLayout, topic string) (string, error) {
 	if c.DataGroup != "" {
 		if !validHeaderValue(c.DataGroup) {
 			return "", nafka.ErrConfig

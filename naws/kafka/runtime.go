@@ -69,22 +69,53 @@ type Runtime struct {
 // - contract：所用主题的启动条件，开发环境可明确授予创建权限。
 // 返回：未启动的运行体，未修改主题或注册消费者。局部装配失败时归还已经建立的来源。
 func NewRuntime(sourceConfig nafka.SourceConfig, config RuntimeConfig, contract TopicContract) (*Runtime, error) {
-	plan, err := config.plan(sourceConfig, contract)
+	layout, err := sourceConfig.Layout()
 	if err != nil {
 		return nil, err
 	}
-	contract.DeadLetters = slices.Clone(contract.DeadLetters)
+	plan, err := config.plan(layout, contract)
+	if err != nil {
+		return nil, err
+	}
 	source, err := nafka.NewSource(sourceConfig)
 	if err != nil {
 		return nil, err
 	}
-	prepared := false
-	defer func() {
-		if !prepared {
-			// 未交付的来源不保留后台客户端，也不改变已存在的 broker 配置。
-			_ = source.Close(context.Background())
-		}
-	}()
+	runtime, err := newRuntime(source, config, contract, plan)
+	if err != nil {
+		// 刚创建且未交付的来源不能保留后台客户端，关闭不改变已有 broker 配置。
+		_ = source.Close(context.Background())
+	}
+	return runtime, err
+}
+
+// NewRuntimeFromSource 业务作用：将已经独占取得的物理来源及其关闭责任交给长连接双平面。
+// 参数说明：
+// - source：由宿主独占移交的原 Kafka 来源，例如命名目录先前交付的所有权。
+// - config：节点的控制、数据配置及全运行体容量和时限。
+// - contract：运行体所需的主题与管理模式。
+// 返回：验证原来源约束后交付未启动的运行体，沿用原连接。失败时关闭责任仍由来源所有者持有。
+func NewRuntimeFromSource(source *nafka.Source, config RuntimeConfig, contract TopicContract) (*Runtime, error) {
+	layout, err := source.Layout()
+	if err != nil {
+		return nil, err
+	}
+	plan, err := config.plan(layout, contract)
+	if err != nil {
+		return nil, err
+	}
+	return newRuntime(source, config, contract, plan)
+}
+
+// newRuntime 业务作用：使用原来源装配同一控制、数据、Admin 责任，保持所有入口关闭直到实际就绪。
+// 参数说明：
+// - source：持有原物理客户端和独立生产通道的来源。
+// - config：节点的冻结运行条件。
+// - contract：已核对的主题范围和创建或只读契约。
+// - plan：从该来源实际约束得到的双平面计划。
+// 返回：装配完整时接管来源，失败时原调用者保留真实关闭责任。
+func newRuntime(source *nafka.Source, config RuntimeConfig, contract TopicContract, plan runtimePlan) (*Runtime, error) {
+	contract.DeadLetters = slices.Clone(contract.DeadLetters)
 	control, err := NewKafkaNotifier(source, KafkaControlConfig{
 		Topic:        contract.Control.Name,
 		Lane:         config.ControlLane,
@@ -130,7 +161,6 @@ func NewRuntime(sourceConfig nafka.SourceConfig, config RuntimeConfig, contract 
 		runtime:   runtime,
 		publisher: publisher,
 	}
-	prepared = true
 	return runtime, nil
 }
 

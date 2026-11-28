@@ -252,13 +252,22 @@ func (s *consumerState) deliverableIndex(dispatch bool) int {
 		return -1
 	}
 	if !dispatch {
-		if s.canRetain(s.queue[0].size) {
-			return 0
+		for index, item := range s.queue {
+			if _, paused := s.operatorPaused[item.record.ConsumerPartition]; paused {
+				continue
+			}
+			if s.canRetain(item.size) {
+				return index
+			}
+			break
 		}
 		return -1
 	}
 	for index, item := range s.queue {
 		partition := item.record.ConsumerPartition
+		if _, paused := s.operatorPaused[partition]; paused {
+			continue
+		}
 		active := s.dispatching[partition]
 		if active[item.order] != nil || active[consumerDispatchOrder{}] != nil || !item.order.keyed && len(active) != 0 {
 			continue
@@ -283,23 +292,34 @@ func (s *consumerState) deliverableIndex(dispatch bool) int {
 	return -1
 }
 
-// syncDispatchFetch 业务作用：唯一拉取者按队列额度、分区屏障和终态保护暂停实际拉取。
+// syncConsumerFetch 业务作用：唯一拉取者合并操作方暂停、容量和派发保护，避免任一原因被提前解除。
 // 参数说明：
 // - paused：上轮已应用到当前 Kafka 客户端的分区集合。
-// 返回：本轮应用后的暂停集合。仍有容量并且没有屏障的分区可以继续拉取。
-func (s *consumerState) syncDispatchFetch(paused map[ConsumerPartition]struct{}) map[ConsumerPartition]struct{} {
+// 返回：本轮应用后的暂停集合，所有暂停原因解除且有容量的分区可继续拉取。
+func (s *consumerState) syncConsumerFetch(paused map[ConsumerPartition]struct{}) map[ConsumerPartition]struct{} {
 	s.mu.Lock()
-	wanted := make(map[ConsumerPartition]struct{}, len(s.queue)+len(s.dispatching)+len(s.dispatchBlocked))
-	queuedKeys := make(map[ConsumerPartition]int)
-	for _, queued := range s.queue {
-		partition := queued.record.ConsumerPartition
-		if !queued.order.keyed {
+	if len(s.routes) == 0 && len(s.operatorPaused) == 0 && len(paused) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	wanted := make(map[ConsumerPartition]struct{}, len(s.operatorPaused)+len(s.dispatching)+len(s.dispatchBlocked))
+	for partition := range s.operatorPaused {
+		if _, assigned := s.partitions[partition]; assigned {
 			wanted[partition] = struct{}{}
-			continue
 		}
-		queuedKeys[partition]++
-		if queuedKeys[partition] >= s.keyPrefetch {
-			wanted[partition] = struct{}{}
+	}
+	if len(s.routes) != 0 {
+		queuedKeys := make(map[ConsumerPartition]int)
+		for _, queued := range s.queue {
+			partition := queued.record.ConsumerPartition
+			if !queued.order.keyed {
+				wanted[partition] = struct{}{}
+				continue
+			}
+			queuedKeys[partition]++
+			if queuedKeys[partition] >= s.keyPrefetch {
+				wanted[partition] = struct{}{}
+			}
 		}
 	}
 	for partition, active := range s.dispatching {
@@ -329,7 +349,7 @@ func (s *consumerState) syncDispatchFetch(paused map[ConsumerPartition]struct{})
 			resume[partition.Topic] = append(resume[partition.Topic], partition.Partition)
 		}
 	}
-	// 先限制有积压的分区，再恢复可用分区，避免慢回调反复填满共享字节和记录额度。
+	// 先应用当前暂停，再恢复已解除所有原因的分区，避免暂停窗口内继续累积原文。
 	if len(pause) != 0 {
 		s.client.PauseFetchPartitions(pause)
 	}

@@ -126,6 +126,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 `source.StartConsumer(ConsumerConfig{Group: group, Topics: topics})` 在来源允许的主题上启动一个具名消费组。每个来源对同一 group.id 保留一个实际 owner，离组后可重新启动。没有已提交位点时默认从末尾开始，可选择 `ConsumerEarliest` 或要求已有提交的 `ConsumerCommitted`。已保存的位置失效时停止该组。
 
+`ConsumerGroup.Pause(partitions...)` 暂停当前分配中的新交付，无参数时作用于调用当时的全部分区。已经开始的业务及提交继续，暂停期间留在队列的记录可在恢复后处理。原拉取循环保留操作方和内部保护各自的暂停原因。`Resume(partitions...)` 只解除操作方暂停，容量、重试、死信和失权保护继续生效。`Snapshot().PausedPartitions` 列出当前分配上的操作方暂停。原 owner 重新取得相同分区时保留对应暂停，新取得的其他分区按自身状态运行。
+
 普通订阅组遇到确定的临时会话故障时，先撤销旧分配，等待旧会话的提交、死信和业务回调实际结束，再重建连接。原组句柄保持有效，等待期间就绪为 `ConsumerReadyRecovering`。重建优先使用 Kafka 的实际提交。使用 `ConsumerLatest` 时，首次以实际主题代次和已提交数据末尾冻结无提交分区的起点，之后没有提交仍从原位置接续，未确认记录可能再次交付。恢复预算和退避可用 `ConsumerConfig.Recovery` 配置，默认五分钟内至多十次，基准退避从三秒递增至一分钟。预算耗尽返回 `ErrConsumerRecoveryExhausted`。认证、权限、无效位点或提交结果未知会停止原组。
 
 `group.Next(ctx)` 返回当前 assignment 的已提交原文。队列分别受 `MaxRecords` 和 `MaxBytes` 限制，交给业务后仍受 `MaxPending` 处理记录额度约束。分区失权时释放旧缓冲。`group.Snapshot()` 返回入组状态、当前分区和分配代次。Kafka 自动提交关闭。`group.Close(ctx)` 由当前 owner 发起离组并等待原客户端真正退出。来源关闭时也会等待所拥有的消费组退出。

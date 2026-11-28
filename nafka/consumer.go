@@ -78,6 +78,9 @@ type ConsumerSnapshot struct {
 	Joined        bool
 	Closing       bool
 	Closed        bool
+
+	// PausedPartitions 是当前分配上由调用方暂停的分区。
+	PausedPartitions []ConsumerPartition
 }
 
 type queuedConsumerRecord struct {
@@ -105,6 +108,7 @@ type consumerState struct {
 
 	mu                sync.Mutex
 	partitions        map[ConsumerPartition]struct{}
+	operatorPaused    map[ConsumerPartition]struct{}
 	assignment        uint64
 	queue             []queuedConsumerRecord
 	bytes             int
@@ -481,6 +485,14 @@ func (s *consumerState) replaceAssignmentLocked(partitions map[ConsumerPartition
 	}
 	s.assignment++
 	s.partitions = partitions
+	if partitions != nil {
+		// 临时撤权先保留操作方意图，真实新分配确定后才删去不再归本组的坐标。
+		for coordinate := range s.operatorPaused {
+			if _, assigned := partitions[coordinate]; !assigned {
+				delete(s.operatorPaused, coordinate)
+			}
+		}
+	}
 	s.queue = nil
 	s.bytes = 0
 	s.member = member
@@ -518,9 +530,7 @@ func (s *consumerState) run() {
 func (s *consumerState) pollConsumerSession() error {
 	var paused map[ConsumerPartition]struct{}
 	for s.ctx.Err() == nil {
-		if len(s.routes) != 0 {
-			paused = s.syncDispatchFetch(paused)
-		}
+		paused = s.syncConsumerFetch(paused)
 		if err := s.poll(); err != nil {
 			return err
 		}
@@ -778,12 +788,17 @@ func (g *ConsumerGroup) Snapshot() ConsumerSnapshot {
 // 返回：独立的分区和队列状态，调用者已经持有组状态锁。
 func (s *consumerState) snapshotLocked() ConsumerSnapshot {
 	partitions := make([]ConsumerPartition, 0, len(s.partitions))
+	var paused []ConsumerPartition
 	closing := s.closing || s.source.admission.Load()
 	if !closing {
 		for coordinate := range s.partitions {
 			partitions = append(partitions, coordinate)
+			if _, stopped := s.operatorPaused[coordinate]; stopped {
+				paused = append(paused, coordinate)
+			}
 		}
 		slices.SortFunc(partitions, compareKafkaPartition)
+		slices.SortFunc(paused, compareKafkaPartition)
 	}
 	return ConsumerSnapshot{
 		Group:         s.config.Group,
@@ -797,6 +812,8 @@ func (s *consumerState) snapshotLocked() ConsumerSnapshot {
 		Joined:        !closing && s.partitions != nil,
 		Closing:       closing,
 		Closed:        s.closed,
+
+		PausedPartitions: paused,
 	}
 }
 
@@ -837,6 +854,7 @@ func (s *consumerState) stopLocked(failure error) {
 	s.closing = true
 	s.failure = failure
 	s.partitions = nil
+	s.operatorPaused = nil
 	s.queue = nil
 	s.bytes = 0
 	s.member = groupGeneration{}

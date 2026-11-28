@@ -104,6 +104,7 @@ type consumerState struct {
 	requestTimeout time.Duration
 	routes         map[consumerRouteKey]ConsumerRoute
 	keyPrefetch    int
+	batchPrefetch  int
 	fixed          *fixedConsumerPlan
 	deadLetter     *deadLetterPlan
 	retry          ConsumerRetryConfig
@@ -180,7 +181,7 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 	if err != nil {
 		return nil, err
 	}
-	routes, keyOrdered, err := freezeConsumerRoutes(config.Topics, config.Routes)
+	routes, keyOrdered, batched, err := freezeConsumerRoutes(config.Topics, config.Routes)
 	if err != nil {
 		return nil, err
 	}
@@ -192,6 +193,14 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 	if keyOrdered {
 		// 给其它分区留出等待量，避免单热点 key 占满已观察队列。
 		keyPrefetch = max(1, min(config.MaxRecords, config.MaxPending)/2)
+	}
+	batchPrefetch := 0
+	if batched {
+		if config.Retry != nil {
+			return nil, ErrConfig
+		}
+		// 按分区保留有界等待量，为其它分区留下接受交付的空间。
+		batchPrefetch = max(1, min(config.MaxRecords, config.MaxPending)/2)
 	}
 	config.Routes = nil
 	retry, err := freezeConsumerRetry(config.Retry, len(routes) != 0)
@@ -237,6 +246,7 @@ func (s *Source) startConsumer(config ConsumerConfig, fixed *fixedConsumerPlan) 
 		requestTimeout: lane.config.RequestTimeout,
 		routes:         routes,
 		keyPrefetch:    keyPrefetch,
+		batchPrefetch:  batchPrefetch,
 		fixed:          fixed,
 		deadLetter:     deadLetter,
 		retry:          retry,
@@ -399,7 +409,10 @@ func (s *consumerState) onAssigned(_ context.Context, client *kgo.Client, assign
 			return
 		}
 		for _, partition := range partitionIDs {
-			coordinate := ConsumerPartition{Topic: topic, Partition: partition}
+			coordinate := ConsumerPartition{
+				Topic:     topic,
+				Partition: partition,
+			}
 			if _, duplicate := partitions[coordinate]; duplicate || partition < 0 {
 				s.rejectAssignment(client, ErrConsume)
 				return
@@ -611,7 +624,10 @@ func (s *consumerState) poll() error {
 	var topicID [16]byte
 	if records := batch.Records(); len(records) == 1 {
 		candidate := records[0]
-		key := ConsumerPartition{Topic: candidate.Topic, Partition: candidate.Partition}
+		key := ConsumerPartition{
+			Topic:     candidate.Topic,
+			Partition: candidate.Partition,
+		}
 		s.mu.Lock()
 		if _, ok := s.partitions[key]; ok && !s.closing && !s.source.admission.Load() {
 			record, owner = candidate, s.assignment
@@ -647,7 +663,10 @@ func (s *consumerState) poll() error {
 		return nil
 	}
 	if s.fixed != nil {
-		coordinate := ConsumerPartition{Topic: record.Topic, Partition: record.Partition}
+		coordinate := ConsumerPartition{
+			Topic:     record.Topic,
+			Partition: record.Partition,
+		}
 		if expected, ok := s.fixed.positions[coordinate]; !ok || expected.TopicID != topicID {
 			// Kafka 正文可能来自同名重建主题，拒绝把它交给原固定计划。
 			return ErrReadIdentity
@@ -664,7 +683,10 @@ func (s *consumerState) poll() error {
 // 返回：成功、失权或停机时返回；记录无法容纳时停止组以保留可重投位置。
 func (s *consumerState) enqueue(raw *kgo.Record, assignment uint64, topicID [16]byte) error {
 	size, err := committedRecordSize(raw, s.config.MaxBytes)
-	coordinate := ConsumerPartition{Topic: raw.Topic, Partition: raw.Partition}
+	coordinate := ConsumerPartition{
+		Topic:     raw.Topic,
+		Partition: raw.Partition,
+	}
 	for {
 		s.mu.Lock()
 		_, owns := s.partitions[coordinate]
@@ -758,7 +780,7 @@ func (g *ConsumerGroup) next(ctx context.Context, dispatch bool) (ConsumerRecord
 		return ConsumerRecord{}, ErrConfig
 	}
 	s := g.state
-	if !dispatch && s.keyPrefetch != 0 {
+	if !dispatch && (s.keyPrefetch != 0 || s.batchPrefetch != 0) {
 		return ConsumerRecord{}, ErrConsumerRoute
 	}
 	for {

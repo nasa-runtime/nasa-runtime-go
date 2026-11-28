@@ -31,7 +31,8 @@ type consumerAckSlot struct {
 // - mode：使用成功自动确认，或要求在每次回调内明确确认。
 // 返回：独立路由；模式非法或路由缺少回调时拒绝。
 func (r ConsumerRoute) WithAckMode(mode ConsumerAckMode) (ConsumerRoute, error) {
-	if r.handle == nil || mode > ConsumerAckManual {
+	if r.handle == nil && r.batch == nil || mode > ConsumerAckManual ||
+		r.batch != nil && mode != ConsumerAckAuto {
 		return ConsumerRoute{}, ErrConfig
 	}
 	r.ackMode = mode

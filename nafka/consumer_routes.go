@@ -28,10 +28,11 @@ const (
 	ConsumerKeyOrdered
 )
 
-// ConsumerRoute 固定一个业务主题和事件的编码与单条处理函数。
+// ConsumerRoute 固定一个业务主题和事件的编码及处理函数。
 type ConsumerRoute struct {
 	key       consumerRouteKey
 	handle    consumerRouteHandler
+	batch     func(context.Context, []ConsumerRecord) error
 	tombstone consumerRouteHandler
 	execution ConsumerExecutionMode
 	ackMode   ConsumerAckMode
@@ -42,7 +43,8 @@ type ConsumerRoute struct {
 // - mode：同分区串行，或同 key 串行且 null key 作为分区屏障。
 // 返回：保留原主题、事件及解码的独立路由；非法模式或空路由被拒绝。
 func (r ConsumerRoute) WithExecutionMode(mode ConsumerExecutionMode) (ConsumerRoute, error) {
-	if r.handle == nil || mode > ConsumerKeyOrdered {
+	if r.handle == nil && r.batch == nil || mode > ConsumerKeyOrdered ||
+		r.batch != nil && mode != ConsumerPartitionOrdered {
 		return ConsumerRoute{}, ErrConfig
 	}
 	r.execution = mode
@@ -155,25 +157,30 @@ func newConsumerRoute(topic, event string, handle consumerRouteHandler) (Consume
 // 参数说明：
 // - topics：该组冻结的排序主题范围。
 // - routes：当前组声明的全部处理器。
-// 返回：按确切 topic/event 的私有索引和是否需要按 key 预取，拒绝重复或越界声明。
-func freezeConsumerRoutes(topics []string, routes []ConsumerRoute) (map[consumerRouteKey]ConsumerRoute, bool, error) {
+// 返回：按确切 topic/event 的私有索引及预取方式，拒绝重复、越界及冲突的顺序声明。
+func freezeConsumerRoutes(topics []string, routes []ConsumerRoute) (map[consumerRouteKey]ConsumerRoute, bool, bool, error) {
 	if len(routes) == 0 {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	if len(routes) > 4096 {
-		return nil, false, ErrCapacity
+		return nil, false, false, ErrCapacity
 	}
 	frozen := make(map[consumerRouteKey]ConsumerRoute, len(routes))
-	keyOrdered := false
+	var keyOrdered, batched bool
 	for _, route := range routes {
 		_, allowed := slices.BinarySearch(topics, route.key.topic)
-		if !allowed || route.handle == nil || frozen[route.key].handle != nil {
-			return nil, false, ErrConfig
+		_, duplicate := frozen[route.key]
+		if !allowed || duplicate || route.handle == nil && route.batch == nil {
+			return nil, false, false, ErrConfig
 		}
 		frozen[route.key] = route
 		keyOrdered = keyOrdered || route.execution == ConsumerKeyOrdered
+		batched = batched || route.batch != nil
 	}
-	return frozen, keyOrdered, nil
+	if keyOrdered && batched {
+		return nil, false, false, ErrConfig
+	}
+	return frozen, keyOrdered, batched, nil
 }
 
 // DispatchNext 业务作用：依路由声明保持分区或 key 顺序，只有实际处理成功且仍有分区权限时确认。
@@ -188,7 +195,7 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 		return ConsumerRecord{}, ErrConfig
 	}
 	s := g.state
-	if len(s.routes) == 0 {
+	if len(s.routes) == 0 || s.batchPrefetch != 0 {
 		return ConsumerRecord{}, ErrConsumerRoute
 	}
 	record, err := g.next(ctx, true)
@@ -196,6 +203,16 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 		return ConsumerRecord{}, err
 	}
 	defer s.finishDispatch(record.receipt)
+	return g.dispatchRecord(ctx, record)
+}
+
+// dispatchRecord 业务作用：执行已取得顺序域的单条路由或输入处置。
+// 参数说明：
+// - ctx：本次分派的业务取消范围。
+// - record：仍由当前分配持有处理权的原文。
+// 返回：保留原凭据及实际分派结果，失权时不确认。
+func (g *ConsumerGroup) dispatchRecord(ctx context.Context, record ConsumerRecord) (ConsumerRecord, error) {
+	s := g.state
 	assignment, err := s.dispatchAuthority(record)
 	if err != nil {
 		return record, err
@@ -208,8 +225,11 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 	if err != nil {
 		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, err)
 	}
-	route := s.routes[consumerRouteKey{topic: record.Topic, event: declaration.Event()}]
-	if route.handle == nil {
+	route := s.routes[consumerRouteKey{
+		topic: record.Topic,
+		event: declaration.Event(),
+	}]
+	if route.handle == nil && route.batch == nil {
 		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.Unmatched, DeadLetterUnmatched, ErrConsumerRoute)
 	}
 	if record.Value == nil {
@@ -222,6 +242,10 @@ func (g *ConsumerGroup) DispatchNext(ctx context.Context) (ConsumerRecord, error
 		}
 		// Kafka null 没有编码正文。冻结路由的删除标记处理仍受同一确认和分配约束。
 		route.handle = route.tombstone
+	}
+	if route.batch != nil {
+		// 可分批的有效原文已经由批入口处理。此处保留无效正文的原输入处置。
+		return record, g.applyDispatchPolicy(handlerContext, assignment, record, s.config.InvalidRecord, DeadLetterInvalidRecord, ErrPayloadFormat)
 	}
 	record, err = s.invokeConsumerRoute(handlerContext, assignment, record, declaration, route)
 	if err != nil {
@@ -343,11 +367,13 @@ func (s *consumerState) consumerFetchPausesLocked() map[ConsumerPartition]struct
 		for _, queued := range s.queue {
 			partition := queued.record.ConsumerPartition
 			if !queued.order.keyed {
-				wanted[partition] = struct{}{}
-				continue
+				if s.batchPrefetch == 0 {
+					wanted[partition] = struct{}{}
+					continue
+				}
 			}
 			queuedKeys[partition]++
-			if queuedKeys[partition] >= s.keyPrefetch {
+			if queuedKeys[partition] >= max(s.keyPrefetch, s.batchPrefetch) {
 				wanted[partition] = struct{}{}
 			}
 		}

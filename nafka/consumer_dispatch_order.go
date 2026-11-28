@@ -17,7 +17,10 @@ func (s *consumerState) dispatchOrder(record ConsumerRecord) consumerDispatchOrd
 	if err != nil {
 		return consumerDispatchOrder{}
 	}
-	route := s.routes[consumerRouteKey{topic: record.Topic, event: declaration.Event()}]
+	route := s.routes[consumerRouteKey{
+		topic: record.Topic,
+		event: declaration.Event(),
+	}]
 	if route.execution != ConsumerKeyOrdered {
 		return consumerDispatchOrder{}
 	}
@@ -78,9 +81,10 @@ func (s *consumerState) startDispatch(receipt *processingReceipt) {
 
 // finishDispatch 业务作用：在业务函数实际结束后归还对应的顺序域及处理容量。
 // 参数说明：
-// - receipt：本次回调实际占用的原凭据。
+// - receipt：本次回调持有分区或 key 顺序域的原凭据。
+// - additional：同一次批回调持有的其余记录。
 // 返回：无返回值。唤醒等待该顺序域或等待所有回调退出的调用方。
-func (s *consumerState) finishDispatch(receipt *processingReceipt) {
+func (s *consumerState) finishDispatch(receipt *processingReceipt, additional ...ConsumerRecord) {
 	s.mu.Lock()
 	active := s.dispatching[receipt.partition]
 	// 撤销只通知回调停止。结束之前保持旧顺序域的本地占有权。
@@ -91,6 +95,10 @@ func (s *consumerState) finishDispatch(receipt *processingReceipt) {
 	receipt.dispatching = false
 	s.handling--
 	s.dispatchBytes -= receipt.size
+	for _, record := range additional {
+		record.receipt.dispatching = false
+		s.dispatchBytes -= record.receipt.size
+	}
 	s.notify()
 	s.mu.Unlock()
 }

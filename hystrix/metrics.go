@@ -97,6 +97,23 @@ func (r *ManagedRuntime) MetricsSource() (*MetricsSource, error) {
 	return newMetricsSource(r.state.limit, r.state)
 }
 
+// ForRuntime 业务作用：把已预留目录绑定到完成启动登记的原受管命令代次，不更换目录身份。
+// 参数说明：
+// - runtime：提供实际命令登记权的原受管代次。
+// 返回：持有原固定目录的只读视图。原来源已绑定另一代、命令上限超额或输入非法时拒绝。
+func (s *MetricsSource) ForRuntime(runtime *ManagedRuntime) (*MetricsSource, error) {
+	if s == nil || s.limit == 0 || runtime == nil || runtime.state == nil ||
+		s.owner != nil && s.owner != runtime.state {
+		return nil, ErrManagedConfiguration
+	}
+	if runtime.state.limit > s.limit {
+		return nil, metrics.ErrCapacity
+	}
+	frozen := *s
+	frozen.owner = runtime.state
+	return &frozen, nil
+}
+
 // newMetricsSource 业务作用：以纳入实际命令容量的最坏展开规模发布固定接口指标目录。
 // 参数说明：
 // - limit：命令的最大固定数量。

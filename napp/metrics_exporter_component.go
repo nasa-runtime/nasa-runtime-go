@@ -18,6 +18,7 @@ const (
 	MetricsRemoteWriteResource   = "metrics_remote_write"
 	MetricsScrapeAddressResource = "metrics_scrape_address"
 	MetricsSystemResource        = "metrics_system"
+	MetricsInterfacesResource    = "metrics_interfaces"
 )
 
 // MetricsExporterOptions 指定同一配置代的管理出口及其唯一的原来源。
@@ -39,18 +40,19 @@ type MetricsRemoteWriteStatus interface {
 }
 
 type metricsExporterOwner struct {
-	options  MetricsExporterOptions
-	prepared atomic.Bool
-	gate     atomic.Pointer[Gate]
-	run      atomic.Pointer[metricsExporterRun]
-	handler  *metricHTTP.Handler
-	reader   *metrics.Collector
-	system   *metrics.ResourceCollector
-	remote   *metricsRemoteWriteState
-	writer   *metricHTTP.RemoteWriter
-	client   *httpclient.Client
-	listener net.Listener
-	server   *http.Server
+	options    MetricsExporterOptions
+	prepared   atomic.Bool
+	gate       atomic.Pointer[Gate]
+	run        atomic.Pointer[metricsExporterRun]
+	handler    *metricHTTP.Handler
+	reader     *metrics.Collector
+	system     *metrics.ResourceCollector
+	interfaces *applicationInterfaceMetrics
+	remote     *metricsRemoteWriteState
+	writer     *metricHTTP.RemoteWriter
+	client     *httpclient.Client
+	listener   net.Listener
+	server     *http.Server
 }
 
 type metricsExporterRun struct {
@@ -122,6 +124,9 @@ func (o *metricsExporterOwner) prepare(ctx context.Context, scope *Scope) error 
 		return err
 	}
 	if err := o.prepareSystemMetrics(ctx, scope); err != nil {
+		return err
+	}
+	if err := o.prepareInterfaceMetrics(ctx, scope); err != nil {
 		return err
 	}
 	if !scrape.enabled && !remote.enabled {
@@ -227,6 +232,19 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 		}
 		readers = append(readers, projected)
 	}
+	if o.interfaces != nil {
+		projected, err := metrics.NewIdentityReader(metrics.IdentityReaderConfig{
+			Reader:        o.interfaces,
+			Identity:      identity,
+			ProcessID:     process,
+			CatalogLimits: limits.CatalogLimits,
+			DomainLimits:  limits.DomainLimits,
+		})
+		if err != nil {
+			return nil, err
+		}
+		readers = append(readers, projected)
+	}
 	// 采集槽覆盖全部来源、统一身份投影及合并终态，避免两类出口绕开实际并发上限。
 	return metrics.NewCollector(metrics.CollectorConfig{
 		Readers:       readers,
@@ -313,6 +331,12 @@ func (o *metricsExporterOwner) prepareScrape(ctx context.Context, scope *Scope, 
 func (o *metricsExporterOwner) start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if o.interfaces != nil {
+		// 所有初始化器已通过准备屏障，先绑定本应用实际命令代次，再开放任何抓取或推送。
+		if err := o.interfaces.bindRuntime(); err != nil {
+			return err
+		}
 	}
 	if o.writer != nil {
 		catalog, err := o.reader.Catalog()

@@ -34,14 +34,15 @@ type ConfigRPCOptions struct {
 
 // ConfigRPC 持有一个经过服务端确认的配置中心会话和它的双向控制流，使用后不可复制。
 type ConfigRPC struct {
-	conn    *grpc.ClientConn
-	stream  grpc.ClientStream
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
-	ready   chan struct{}
-	options ConfigRPCOptions
-	next    atomic.Uint64
+	conn       *grpc.ClientConn
+	stream     grpc.ClientStream
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+	ready      chan struct{}
+	options    ConfigRPCOptions
+	next       atomic.Uint64
+	subscriber atomic.Pointer[ConfigChangeSubscription]
 }
 
 type configRPCServerCheck struct {
@@ -231,6 +232,11 @@ func (c *ConfigRPC) confirmLegacySetup(ctx context.Context) error {
 // 返回：真实流退出后关闭物理连接并通知等待者。
 func (c *ConfigRPC) receiveControl() {
 	defer close(c.done)
+	defer func() {
+		if subscriber := c.subscriber.Swap(nil); subscriber != nil {
+			subscriber.finish(ErrConfigRPCClosed)
+		}
+	}()
 	defer c.conn.Close()
 	defer c.cancel()
 	ready := c.ready
@@ -250,6 +256,10 @@ func (c *ConfigRPC) receiveControl() {
 			}
 		case "ClientDetectionRequest":
 			if err := c.ackControl(&message, "ClientDetectionResponse"); err != nil {
+				return
+			}
+		case "ConfigChangeNotifyRequest":
+			if err := c.receiveConfigChange(&message); err != nil {
 				return
 			}
 		case "ConnectResetRequest":

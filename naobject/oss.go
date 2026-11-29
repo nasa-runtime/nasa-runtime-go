@@ -78,7 +78,7 @@ type UploadParam struct {
 	Data []byte
 	// VideoFrames 视频取帧配置（空=不取帧）。
 	VideoFrames []VideoFrame
-	// PrefixPath 路径前缀（NFS 落盘根；S3 忽略）。
+	// PrefixPath 由宿主指定的 NFS 落盘根或 S3 视频拼装与派生暂存根。
 	PrefixPath string
 	// PostfixPath 路径后缀（对象 key 的目录部分）。
 	PostfixPath string

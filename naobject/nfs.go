@@ -50,7 +50,7 @@ func nfsMetaFields(filename string) [3]string {
 // 参数说明：
 // - ctx：本次上传和派生工作的调用范围。
 // - p：源正文、目标信息及可选视频帧配置。
-// 返回：主文件及所需派生工作完成时返回相对路径。声明无效时拒绝创建主文件，执行失败保留已发布文件。
+// 返回：主文件已发布时返回相对路径；派生失败时提供已确认、未知及待处理的逐对象证据。
 func (n *NasaNfs) UploadParam(ctx context.Context, p UploadParam) (string, error) {
 	var frames []VideoFrame
 	if len(p.VideoFrames) != 0 && containsFold(n.config.VideoFrameTypes, nfsExt(p.Filename)) {
@@ -64,15 +64,20 @@ func (n *NasaNfs) UploadParam(ctx context.Context, p UploadParam) (string, error
 		frames = plan
 	}
 	relative, err := n.Upload(ctx, p.Data, p.Filename, p.PrefixPath, p.PostfixPath, p.PrefixName)
-	if err != nil {
+	if len(frames) == 0 || relative == "" {
 		return relative, err
 	}
-	// 派生帧读取已经成功写入的主文件，派生失败不会撤销主文件。
-	videoPath := p.PrefixPath + relative
-	for i := range frames {
-		if _, err := frameToPic(ctx, videoPath, &frames[i]); err != nil {
-			return "", err
-		}
+	report := newNFSVideoCompletion(relative, frames)
+	if err != nil {
+		report.Main.State = VideoObjectUnknown
+		report.Cause = err
+		return relative, report
+	}
+	report.Main.State = VideoObjectConfirmed
+	// 主文件的独占发布已确认，派生失败须带回原文件与先前各帧的事实。
+	if err := publishNFSVideoFrames(ctx, p.PrefixPath, frames, report); err != nil {
+		report.Cause = err
+		return relative, report
 	}
 	return relative, nil
 }
@@ -246,19 +251,24 @@ func (n *NasaNfs) ChunkMerge(ctx context.Context, p UploadParam) (string, error)
 	if err := os.Link(staged, mergePath); err != nil {
 		return "", ioErr("publish merged file: %v", err)
 	}
-	// 只有完整对象可见后才清理源片。此处失败仍保留已发布对象。
+	if len(frames) > 0 {
+		report := newNFSVideoCompletion(relative, frames)
+		report.Main.State = VideoObjectConfirmed
+		report.CleanupPending = true
+		// 派生与主文件的确认分开，全部帧交付之前保留原缓存分片。
+		if err := publishNFSVideoFrames(ctx, prefixPath, frames, report); err != nil {
+			report.Cause = err
+			return relative, report
+		}
+		if err := n.store.Del(ctx, filename); err != nil {
+			report.Cause = err
+			return relative, report
+		}
+		return relative, nil
+	}
+	// 完整非视频对象可见后清理缓存，失败时原文件继续保留。
 	if err := n.store.Del(ctx, filename); err != nil {
 		return "", err
-	}
-
-	// 派生工作使用已完成的主文件。
-	if len(frames) > 0 {
-		videoPath := prefixPath + relative
-		for i := range frames {
-			if _, err := frameToPic(ctx, videoPath, &frames[i]); err != nil {
-				return "", err
-			}
-		}
 	}
 	return relative, nil
 }

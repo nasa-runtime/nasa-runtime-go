@@ -16,7 +16,7 @@
 
 ## 架构与初始化
 
-`NewNasaNfs(config, store)` 写宿主文件系统；`NewNasaAwsS3(config, s3config, client, store, nfs)` 使用注入的 AWS SDK S3 client，nfs 可供视频取帧流程使用。分片状态由 `ChunkStore` 管理，`NewRedisChunkStore` 适配宿主 Redis client。
+`NewNasaNfs(config, store)` 写宿主文件系统；`NewNasaAwsS3(config, s3config, client, store, nil)` 使用注入的 AWS SDK S3 client。最后一个参数保留给原构造签名。分片状态由 `ChunkStore` 管理，`NewRedisChunkStore` 适配宿主 Redis client。
 
 S3 adapter 的 `Init()` 检查已有的磁盘分片登记并启动恢复清理。首次磁盘上传也会启动清理。构造成功本身不证明 bucket 权限、网络或分片状态可用。不要因业务重试而无条件重新创建 multipart upload。
 
@@ -60,11 +60,13 @@ NFS 在目标所在文件系统的私有目录写入并同步全部分片，关�
 
 整对象上传和新建 multipart 默认沿用 bucket 权限策略并省略 ACL。启用 `S3Config.PublicRead` 会向后端申请 `public-read`，仅用于允许该 ACL 的 bucket，实际访问仍由后端权限策略决定。已建立的 multipart 会话沿用其创建时的访问策略。
 
-明确设置受控 ChunkPath、目标目录和生命周期。发布主文件或完成分片前先检查整个取帧声明。每次最多 16 帧，格式为 `png`、`jpg`、`jpeg` 或 `webp`，空格式采用 `png`。显式尺寸每边至多 8192 像素，两边同时指定时总像素至多 33,554,432。帧后缀最多 64 字节，同次请求的输出名须各自独立。取帧位置最多 24 小时，压缩质量在 0 到 1 之间。S3 单文件视频派生使用本地暂存服务。图片边界见 [naimg](../naimg/README.md)。
+明确设置受控 ChunkPath、目标目录和生命周期。发布主文件或完成分片前先检查整个取帧声明。每次最多 16 帧，格式为 `png`、`jpg`、`jpeg` 或 `webp`，空格式采用 `png`。显式尺寸每边至多 8192 像素，两边同时指定时总像素至多 33,554,432。帧后缀最多 64 字节，同次请求的输出名须各自独立。取帧位置最多 24 小时，压缩质量在 0 到 1 之间。图片边界见 [naimg](../naimg/README.md)。
 
 准备派生的视频正文共用 128 MiB 上限。在 NFS 发布分片视频前，先用剩余字节预算读取源片。在 S3 完成 multipart 前，先将各源片顺序写入 `UploadParam.PrefixPath` 所指受控目录中的一个临时描述符。源片缺失、超限或磁盘身份冲突时保留原分片责任。拼装文件没有对外目录项，关闭描述符释放空间，每个进程同时最多保留四个拼装文件。
 
 取帧使用提供 `fd` 协议的宿主 `ffmpeg`。源文件的后缀映射到固定容器解析器，支持 `mp4`、`mov`、`m4v`、`3gp`、`3g2`、`mkv`、`webm`、`avi`、`mpeg`、`mpg`、`ts`、`mts`、`m2ts`、`flv`、`wmv`、`asf` 和 `ogv`。单次解码最多读取 128 MiB 的普通文件，并从管道接收最多 16 MiB 的一个编码帧，发布前核对编码及实际尺寸。每个进程的期限最多 30 秒，宿主进程内最多 4 个取帧进程。Linux 和 macOS 上取消时向进程组发送终止信号，并等待启动的进程退出。帧文件以独占方式发布，已有同名文件继续保留。
+
+S3 单文件视频通过无目录项的受控文件准备原视频及已编码帧，准备全部成功后再发送原视频和各帧。NFS 或 S3 视频部分完成时，`UploadParam` 或 `ChunkMerge` 返回已发布主文件的相对路径以及可用 `errors.As` 读取的 `VideoCompletionError`。其中每个 `Path` 附带 `confirmed`、`unknown` 或 `pending`。主对象未知时在错误中携带原目标。分片视频的待查结果保留原分片直到清理决策或原保留期；`CleanupPending` 表示仍需核对源片或登记。
 
 ## 安全和失败边界
 

@@ -63,7 +63,6 @@ type NasaAwsS3 struct {
 	s3     S3Config
 	client *s3.Client
 	store  ChunkStore
-	nfs    *NasaNfs // 仅视频取帧兜底用到
 	domain map[string]string
 	disk   s3DiskOwner
 }
@@ -71,15 +70,14 @@ type NasaAwsS3 struct {
 // 编译期断言：NasaAwsS3 实现 UploadFile。
 var _ UploadFile = (*NasaAwsS3)(nil)
 
-// NewNasaAwsS3 业务作用：绑定固定的 S3 目标、分片存储和派生处理依赖。
+// NewNasaAwsS3 业务作用：绑定固定的 S3 目标和分片存储，保留原构造签名供既有调用使用。
 // 参数说明：
 // - config：暂存方式、分片留存期限和媒体处理策略。
 // - s3cfg：目标 bucket、访问域名和暂存目录。
 // - client：由宿主配置认证和重试的 S3 客户端。
 // - store：记录分片计划和远端回执的缓存。
-// - nfs：视频处理所需的可选本地服务。
 // 返回：可供宿主初始化暂存清理并提交上传的后端。
-func NewNasaAwsS3(config OssConfig, s3cfg S3Config, client *s3.Client, store ChunkStore, nfs *NasaNfs) *NasaAwsS3 {
+func NewNasaAwsS3(config OssConfig, s3cfg S3Config, client *s3.Client, store ChunkStore, _ *NasaNfs) *NasaAwsS3 {
 	domain := s3cfg.Domain
 	if len(domain) == 0 {
 		domain = map[string]string{
@@ -91,7 +89,6 @@ func NewNasaAwsS3(config OssConfig, s3cfg S3Config, client *s3.Client, store Chu
 		s3:     s3cfg,
 		client: client,
 		store:  store,
-		nfs:    nfs,
 		domain: domain,
 	}
 }
@@ -188,27 +185,30 @@ func (a *NasaAwsS3) putObject(ctx context.Context, key string, body []byte) erro
 // - root：本次已接纳合并一直持有的原暂存目录。
 // - name：无需继续保留的受管分片名称。
 // - expected：取得清理责任时观察的原代次。
-// 返回：删除已登记的分片并提交登记变更；任何冲突或错误保留尚可核对的记录。
-func removeS3DiskChunk(ctx context.Context, root *os.Root, name string, expected chunkConfEntry) {
+// 返回：原代次已清理或早已退役时成功，读写及物理冲突时保留记录并报告错误。
+func removeS3DiskChunk(ctx context.Context, root *os.Root, name string, expected chunkConfEntry) error {
 	if expected.Generation == "" || !validS3DiskChunkName(name) {
-		return
+		return nil
 	}
 	lock, err := lockChunkConf(ctx, root)
 	if err != nil {
-		return
+		return err
 	}
 	defer lock.Close()
 	entries, err := chunkConfRead(root)
+	if err != nil {
+		return err
+	}
 	// 清理只兑现已取得的原代次责任，后来发布的同名材料不会被旧任务删除。
-	if err != nil || entries[name] != expected {
-		return
+	if entries[name] != expected {
+		return nil
 	}
 	if err := retireS3DiskChunk(root, name, expected); err != nil {
-		return
+		return err
 	}
 	// 删除在登记提交前完成，写入中断时可按同名缺席安全重试。
 	delete(entries, name)
-	_ = chunkConfWrite(root, entries)
+	return chunkConfWrite(root, entries)
 }
 
 // Upload 业务作用：按对象路径上传完整文件，应用命中的图片处理策略。
@@ -223,36 +223,40 @@ func removeS3DiskChunk(ctx context.Context, root *os.Root, name string, expected
 func (a *NasaAwsS3) Upload(ctx context.Context, data []byte, filename, _prefixPath, postfixPath, prefixName string) (string, error) {
 	ext := s3Ext(filename)
 	key := s3Key(postfixPath, prefixName, ext)
-	relativePath := s3RelativePath(key)
+	data, err := a.prepareObjectBody(ext, data)
+	if err != nil {
+		return "", err
+	}
+	if err := a.putObject(ctx, key, data); err != nil {
+		return "", err
+	}
+	return s3RelativePath(key), nil
+}
 
+// prepareObjectBody 业务作用：在实际出站前完成命中的图片处理，使本地失败不会误报远端未知。
+// 参数说明：
+// - ext：实际对象目标采用的带点后缀。
+// - data：调用方提供的完整待发布正文。
+// 返回：可以直接交给 S3 的正文，图片转换失败时拒绝发送。
+func (a *NasaAwsS3) prepareObjectBody(ext string, data []byte) ([]byte, error) {
 	// 图片配置按 S3 对象实际后缀匹配，命中的后缀须包含点。
 	compress := &a.config.ImageCompress
 	if imageCompressApplies(compress, ext) {
 		if t := selectThreshold(compress.Thresholds, int64(len(data))); t != nil {
 			if shouldCompress(t) {
-				out, err := compressWithThreshold(data, t)
-				if err != nil {
-					return "", err
-				}
-				if err := a.putObject(ctx, key, out); err != nil {
-					return "", err
-				}
-				return relativePath, nil
+				return compressWithThreshold(data, t)
 			}
 		}
 	}
 
-	if err := a.putObject(ctx, key, data); err != nil {
-		return "", err
-	}
-	return relativePath, nil
+	return data, nil
 }
 
 // UploadParam 业务作用：上传完整文件并按需生成约定的视频帧对象。
 // 参数说明：
 // - ctx：上传及媒体处理的调用期限。
 // - p：源字节、对象位置和派生配置。
-// 返回：本次上传路径；派生声明无效或缺少处理依赖时拒绝上传，执行失败时返回错误。
+// 返回：本次上传路径；已确认主对象的派生失败同时返回路径和逐对象证据。
 func (a *NasaAwsS3) UploadParam(ctx context.Context, p UploadParam) (string, error) {
 	ext := nfsExt(p.Filename)
 	isVideo := len(p.VideoFrames) > 0 && containsFold(a.config.VideoFrameTypes, ext)
@@ -264,8 +268,8 @@ func (a *NasaAwsS3) UploadParam(ctx context.Context, p UploadParam) (string, err
 		if err := validateVideoInputSize(int64(len(p.Data))); err != nil {
 			return "", err
 		}
-		if a.nfs == nil {
-			return "", chunkErr("S3 视频派生需要本地暂存服务")
+		if !validNFSFileComponent(p.PrefixName) {
+			return "", chunkErr("S3 视频主对象名称需要独立文件名")
 		}
 		p.VideoFrames = frames
 		return s3UploadWithFrames(ctx, a, p)
@@ -397,7 +401,7 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 // 参数说明：
 // - ctx：本次合并和派生处理范围。
 // - p：原上传定位与可选视频派生配置。
-// 返回：完整对象确认后的相对路径。上传计划或派生声明冲突、缺片或远端结果不明时保留原上传事实。
+// 返回：完整对象确认后的相对路径。视频部分完成时附逐对象证据，远端结局未知时保留原上传事实。
 func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, error) {
 	isVideo := len(p.VideoFrames) > 0 && containsFold(a.config.VideoFrameTypes, nfsExt(p.Filename))
 	if isVideo {
@@ -471,6 +475,7 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 		}
 	}
 	var videoFile *os.File
+	var videoReport *VideoCompletionError
 	if isVideo {
 		// 只有完整原片已组装到同一个有界文件时才消耗原远端上传会话。
 		file, release, err := assembleS3Video(ctx, a, diskRoot, p, key, uploadID, parts)
@@ -479,6 +484,16 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 		}
 		defer release()
 		videoFile = file
+		month, err := dateFormatYMPath()
+		if err != nil {
+			return "", err
+		}
+		videoReport = newS3VideoCompletion(key, fileName(key), month, p.VideoFrames)
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		videoReport.Main.State = VideoObjectUnknown
+		videoReport.CleanupPending = true
 	}
 	_, err = a.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket:          aws.String(a.s3.BucketName),
@@ -487,25 +502,37 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 		MultipartUpload: &s3types.CompletedMultipartUpload{Parts: completed},
 	})
 	if err != nil {
+		if videoReport != nil {
+			videoReport.Cause = backendErr("complete_multipart_upload: %v", err)
+			return "", videoReport
+		}
 		return "", backendErr("complete_multipart_upload: %v", err)
 	}
 
 	relative := s3RelativePath(key)
+	if videoReport != nil {
+		videoReport.Main.State = VideoObjectConfirmed
+		// 已完成主体时，帧结局和主对象分别确认；有帧待查时保留全部原分片及定位责任。
+		if err := s3MergeFrames(ctx, a, videoFile, p, videoReport); err != nil {
+			videoReport.Cause = err
+			return relative, videoReport
+		}
+		if err := a.cleanupMergedData(ctx, diskRoot, filename, key, uploadID, parts); err != nil {
+			videoReport.Cause = err
+			return relative, videoReport
+		}
+		if err := a.store.Del(ctx, filename); err != nil {
+			videoReport.Cause = err
+			return relative, videoReport
+		}
+		return relative, nil
+	}
 	// 明确完成后退役原计划与 ETag，后续同名上传不能采用已完成会话的回执。
 	if err := a.store.Del(ctx, filename); err != nil {
 		return "", err
 	}
 
-	if isVideo {
-		// 已完成远端主体后释放临时分片，媒体处理失败仍向调用方报告。
-		mergeErr := s3MergeFrames(ctx, a, videoFile, p, key)
-		a.cleanupMergedData(ctx, diskRoot, filename, key, uploadID, parts)
-		if mergeErr != nil {
-			return "", mergeErr
-		}
-		return relative, nil
-	}
-	a.cleanupMergedData(ctx, diskRoot, filename, key, uploadID, parts)
+	_ = a.cleanupMergedData(ctx, diskRoot, filename, key, uploadID, parts)
 	return relative, nil
 }
 
@@ -549,15 +576,16 @@ func (a *NasaAwsS3) ChunkUploadedNumbers(ctx context.Context, filename string) (
 // - key：S3 上的实际完成对象。
 // - uploadID：已经用于合并的原远端会话。
 // - parts：实际参与合并的分片记录。
-// 返回：尝试移除该次上传的暂存正文。
-func (a *NasaAwsS3) cleanupMergedData(ctx context.Context, root *os.Root, filename, key, uploadID string, parts []partETag) {
+// 返回：已释放原片时成功，仍有磁盘或缓存清理责任时返回错误。
+func (a *NasaAwsS3) cleanupMergedData(ctx context.Context, root *os.Root, filename, key, uploadID string, parts []partETag) error {
 	if a.config.ChunkDataCache {
-		_ = a.store.Del(ctx, filename+"_data")
-	} else {
-		for _, pe := range parts {
-			removeS3DiskChunk(ctx, root, a.diskChunkName(key, uploadID, pe.number), pe.disk)
-		}
+		return a.store.Del(ctx, filename+"_data")
 	}
+	var result error
+	for _, pe := range parts {
+		result = errors.Join(result, removeS3DiskChunk(ctx, root, a.diskChunkName(key, uploadID, pe.number), pe.disk))
+	}
+	return result
 }
 
 // dateFormatYMPath 业务作用：为按月份归档的上传对象生成时间目录。

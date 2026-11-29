@@ -31,6 +31,7 @@ type AuthorizationOptions struct {
 	Bearer                 *naweb.BearerAuthenticator
 	OpenAPI                *naweb.OpenAPIPlan
 	ModernCrypto           *naweb.ModernCryptoRuntime
+	CryptoMetrics          *AuthorizationCryptoMetricsOptions
 	OAuthProviderOwner     string
 	OAuthProviderResource  string
 	OAuthMaxInFlight       int
@@ -64,7 +65,7 @@ type applicationObjectAuthorizer struct {
 
 // NewAuthorizationComponent 业务作用：冻结授权声明并接入应用准备、共享准入、真实请求及对象调用排干。
 // 参数说明：
-// - options：原路由、策略与 OpenAPI，以及按需声明的端点密码、OAuth、对象授权及幂等依赖。
+// - options：原路由、策略与 OpenAPI，以及按需声明的端点密码、指标范围、OAuth、对象授权及幂等依赖。
 // 返回：Prepare发布最小http.Handler资源的单应用组件；构造不执行provider或安装覆盖合同，不拥有provider关闭权。
 func NewAuthorizationComponent(options AuthorizationOptions) (component Component, err error) {
 	defer func() {
@@ -109,6 +110,14 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		options.ModernCrypto = &runtime
 	} else {
 		options.ModernCrypto = nil
+	}
+	if options.CryptoMetrics != nil {
+		if !usesModernCrypto || len(options.CryptoMetrics.RouteIDs) > len(options.Routes) {
+			return Component{}, ErrAuthorizationComponent
+		}
+		options.CryptoMetrics = &AuthorizationCryptoMetricsOptions{
+			RouteIDs: append([]string(nil), options.CryptoMetrics.RouteIDs...),
+		}
 	}
 	if options.OpenAPI != nil {
 		plan := *options.OpenAPI
@@ -257,6 +266,11 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 	})
 	if err != nil {
 		return ErrAuthorizationComponent
+	}
+	if observation := o.options.CryptoMetrics; observation != nil {
+		if err := publishAuthorizationCryptoMetrics(ctx, scope, handler, observation.RouteIDs); err != nil {
+			return err
+		}
 	}
 	o.handler.Store(handler)
 	if err := ctx.Err(); err != nil {

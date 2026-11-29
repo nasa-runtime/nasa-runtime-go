@@ -301,6 +301,7 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 	scope.directory.mu.Lock()
 	schema := scope.directory.schemaMetrics
 	objects := scope.directory.objectMetrics
+	crypto := slices.Clone(scope.directory.cryptoMetrics)
 	scope.directory.mu.Unlock()
 	if schema != nil {
 		// 只有本应用已经完成初始化的 Registry 才能随统一出口发布原 HTTP 和缓存事实。
@@ -316,6 +317,14 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 			readers = append(readers, objects.reader)
 		} else {
 			readers = append(readers, objects)
+		}
+	}
+	for _, source := range crypto {
+		// 同代密码读者只采集已沉淀的本地阶段事实，尾批无需重新启用授权路由或借用存储。
+		if o.otlp {
+			readers = append(readers, source.reader)
+		} else {
+			readers = append(readers, source)
 		}
 	}
 	// 采集槽覆盖全部原来源与合并终态，避免任何出口绕开实际并发上限。

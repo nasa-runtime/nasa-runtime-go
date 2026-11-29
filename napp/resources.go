@@ -77,6 +77,7 @@ type directory struct {
 	applicationID  uint64
 	schemaMetrics  *schemaRegistryMetricsReader
 	objectMetrics  *applicationObjectMetricsReader
+	cryptoMetrics  []*applicationCryptoMetricsReader
 	metricExports  []*metricsExporterOwner
 	webIdempotency *naweb.IdempotencyBinding
 }

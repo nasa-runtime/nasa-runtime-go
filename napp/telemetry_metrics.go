@@ -29,6 +29,7 @@ type telemetryMetricWorker struct {
 	cancel    context.CancelFunc
 	sink      natelemetry.MetricSink
 	reader    *MetricsBinding
+	gate      *Gate
 	interval  time.Duration
 	started   uint64
 	evidence  ReadinessContributor
@@ -77,6 +78,7 @@ func (p *TelemetryPlan) prepareMetricWorker(ctx context.Context, scope *Scope, o
 		cancel:   cancel,
 		sink:     sink,
 		reader:   reader,
+		gate:     scope.gate,
 		interval: time.Duration(p.metricInterval) * time.Millisecond,
 		started:  uint64(max(0, started.UnixNano())),
 		evidence: evidence,
@@ -146,7 +148,7 @@ func (m *telemetryMetricWorker) snapshot() TelemetryMetricsSnapshot {
 	return m.stats
 }
 
-// run 业务作用：以固定周期序列化原指标采集和发送，退出时只尝试一个最终快照。
+// run 业务作用：经原应用成功开放后以固定周期序列化采集和发送，退出时只尝试一个最终快照。
 // 参数说明: 无。
 // 返回：原回调和派生工作真实退出后发布终态。超期取消结束后不再尝试尾批。
 func (m *telemetryMetricWorker) run() {
@@ -155,6 +157,21 @@ func (m *telemetryMetricWorker) run() {
 		_ = recover()
 		m.finish(normal)
 	}()
+	activation := m.gate.Activation()
+	select {
+	case <-activation:
+	case <-m.ctx.Done():
+		normal = true
+		return
+	case <-m.stopping:
+		// 已开放的短任务可能先发出正常收尾请求。仅当原开放确实发生，才保留其合法尾批。
+		select {
+		case <-activation:
+		default:
+			normal = true
+			return
+		}
+	}
 	ticker := time.NewTicker(m.interval)
 	defer ticker.Stop()
 	for m.ctx.Err() == nil {

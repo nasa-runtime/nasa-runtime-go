@@ -177,6 +177,10 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 普通锁与分区 `LockGuard` 是不同实现。后者共享持续释放责任，普通锁释放响应未知时远端占用可能直到 TTL 才消失。租期和续租不能保证进程暂停期间没有第二个持有者。
 
+## Redis 单次脚本调用
+
+`EvalOnce` 通过给定 Redis 客户端及实际键执行脚本。它保留 Cluster 的原键路由，遇到未知的传输回执时禁止 SDK 自动重发同一脚本。返回错误时，业务仍需考虑原操作可能已经生效。
+
 ## 普通 Redis Stream 事件
 
 `PublishStream(ctx, client, stream, event, message)` 追加事件信封，`PublishStreamDefault` 使用 `msg` 事件。 `PublishStreamMany` 先验证和编码全部字段，再追加同一条目。返回经过校验的完整 Redis Stream ID。可选 `Session.PublishStreamEvent` 将同一信封加入显式批次，经 `Execute` 后用票据读取 ID。业务负载须能编码成非 null JSON，发送后失去回执时保留结果未知。

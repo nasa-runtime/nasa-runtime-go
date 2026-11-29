@@ -356,6 +356,12 @@ redis_pipelines:
 
 通过 `Application.RedisPipeline(name)` 获取开放后的业务句柄。声明初始化器依赖后可用 `LookupRedisPipeline(scope, name)` 提前绑定句柄。 `Execute` 等待单条回执，`Enqueue` 成功表示原队列已接纳，`Barrier` 等待前序批次完成处理并返回本次 PING 回执。命令可能已执行时以结果未知报告。队列已满时调用方可取消等待。Service 的关键任务失效会撤销接流，非关键任务贡献降级。停机关闭新准入，保留 Redis 来源直到真实批次退出。将计划填入 `FileConfigRequestStartupResources.RedisPipelines` 后，配置变化需要重启。
 
+## Redis 共享固定窗口配额
+
+`NewRedisRateLimitProvider` 从调用方明确选择的 Redis 客户端和 `RedisRateLimitOptions.Namespace` 建立共享配额。多个副本使用同一物理 Redis、命名空间和主体时共用同一个窗口。`Check` 从首次命中开启窗口，拒绝请求同样计数。超额时携带剩余等待建议。主体应由宿主验证，API 密钥等敏感凭据在调用前应摘要。
+
+默认 `RateLimitFailOpen` 在计量失败时放行，`RateLimitFailClosed` 在相同情形下拒绝并提供保守等待建议。脚本回包失去后可能已计数，SDK 不自动重发这类脚本。每次调用独立计量，不提供请求去重或退款。`Snapshot` 提供当前实例的后端故障和无效配置计数，不访问 Redis。到期后下一次命中创建新窗口。
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

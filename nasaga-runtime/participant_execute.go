@@ -1,0 +1,309 @@
+package nasaga_runtime
+
+import (
+	"context"
+	"errors"
+
+	inbox "nasa/nainbox-core"
+	mysqlinbox "nasa/nainbox-mysql"
+	pginbox "nasa/nainbox-pgsql"
+	outbox "nasa/naoutbox-core"
+	"nasa/natelemetry"
+	"nasa/natx"
+)
+
+var (
+	ErrParticipantExecutionConfig      = errors.New("nasaga: invalid participant execution configuration")
+	ErrParticipantExecutionContract    = errors.New("nasaga: participant execution contract rejected")
+	ErrParticipantExecutionUnavailable = errors.New("nasaga: participant execution unconfirmed")
+)
+
+// ParticipantExecutionAdmission 复验当前应用或独立副本持有对应步骤的有效租约。
+type ParticipantExecutionAdmission interface {
+	// Allows 业务作用：将执行资格绑定到定义版本、摘要和步骤的当前租约。
+	// 参数说明：
+	// - key：已复验的租户、流程与定义版本。
+	// - digest：实例冻结的定义摘要。
+	// - step：命令所属步骤。
+	// 返回：当前仍可执行时为真，读取不开始业务。
+	Allows(key DefinitionKey, digest, step string) bool
+}
+
+// ParticipantTransactionalOutbox 是能在原固定 SQL 来源追加结果的持久 Outbox。
+type ParticipantTransactionalOutbox interface {
+	TransactionalStartOutbox
+	// SourceIdentity 业务作用：使参与方在启用前核对原 Outbox 与业务事务的实际来源代次。
+	// 参数说明: 无。
+	// 返回：原持久写入来源的独立身份。
+	SourceIdentity() natx.SourceIdentity
+}
+
+// ParticipantExecuteFunc 在步骤门禁与 Inbox 所在的本地事务中同步执行正向业务。
+// 返回错误表示此次没有可提交裁决，执行器回滚全部本地写入并保留同一命令的重试责任。
+type ParticipantExecuteFunc func(context.Context, ParticipantCommand) (ParticipantResultOutcome, error)
+
+// ParticipantExecuteBinding 指定一个冻结定义步骤及其正向业务正文。
+type ParticipantExecuteBinding struct {
+	Definition DefinitionArtifact
+	Step       string
+	Execute    ParticipantExecuteFunc
+}
+
+// ParticipantExecuteOptions 固定同一参与方的受信协调端、事务来源和完整业务步骤。
+type ParticipantExecuteOptions struct {
+	Source             *natx.Source
+	Outbox             ParticipantTransactionalOutbox
+	Consumer           string
+	Producer           string
+	Owner              string
+	Admission          ParticipantExecutionAdmission
+	Bindings           []ParticipantExecuteBinding
+	MaxInboxOperations int
+}
+
+// ParticipantDelivery 表示已经确认提交的参与方命令处理责任。
+type ParticipantDelivery uint8
+
+const (
+	ParticipantDeliveryCommitted ParticipantDelivery = iota + 1
+	ParticipantDeliveryDuplicate
+)
+
+// ParticipantExecutor 负责在同一命名 SQL 事务确认 Inbox、正向业务、门禁和结果 Outbox。
+type ParticipantExecutor struct {
+	source    natx.Source
+	inbox     participantCommandInbox
+	outbox    ParticipantTransactionalOutbox
+	admission ParticipantExecutionAdmission
+	consumer  string
+	producer  string
+	steps     map[capabilityStepKey]participantExecuteStep
+	gate      participantExecuteSQL
+}
+
+type participantCommandInbox interface {
+	// Claim 业务作用：在正向业务原事务内占用命令的稳定去重身份。
+	// 参数说明：
+	// - ctx：持有固定参与方 SQL 事务的上下文。
+	// - consumer：所有同一参与方实例共享的消费命名空间。
+	// - message：原协调端命令 ID。
+	// 返回：原事务中新接管或重复的裁决；后端失败时不执行正向业务。
+	Claim(ctx context.Context, consumer, message string) (inbox.InboxClaim, error)
+}
+
+type participantExecuteStep struct {
+	digest       string
+	contract     DefinitionPayloadContract
+	allowUnknown bool
+	execute      ParticipantExecuteFunc
+}
+
+// NewParticipantExecutor 业务作用：在运行前把每个本地步骤绑定到实际业务来源和同源结果写入权。
+// 参数说明：
+// - ctx：应用启动的独立预算。
+// - options：固定业务来源、同源 Outbox、稳定 Inbox 命名空间、参与方和协调端身份、租约及步骤配置。
+// 返回：已核对必要 schema 与原定义合同的执行器，缺失或不符时拒绝。
+func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptions) (*ParticipantExecutor, error) {
+	if natx.RequireIndependentContext(ctx) != nil || options.Source == nil || options.Outbox == nil || options.Admission == nil ||
+		!validStructured(options.Consumer) || !validStructured(options.Producer) || !validStructured(options.Owner) ||
+		len(options.Bindings) == 0 || len(options.Bindings) > MaxCapabilitySetMembers ||
+		options.MaxInboxOperations < 1 || options.MaxInboxOperations > 1024 {
+		return nil, ErrParticipantExecutionConfig
+	}
+	source := *options.Source
+	identity := source.Identity()
+	if options.Outbox.SourceIdentity() != identity || identity.Generation == 0 {
+		// 同名来源的其它代次也不能与此步骤的业务事务拼接成结果提交。
+		return nil, ErrParticipantExecutionConfig
+	}
+	gate, err := participantExecuteQueries(identity.Driver)
+	if err != nil {
+		return nil, err
+	}
+	steps := make(map[capabilityStepKey]participantExecuteStep, len(options.Bindings))
+	definitions := make(map[DefinitionKey]string, len(options.Bindings))
+	for _, binding := range options.Bindings {
+		detail, err := capabilityDefinitionStep(binding.Definition, binding.Step)
+		key := capabilityStepKey{
+			definition: binding.Definition.key,
+			step:       binding.Step,
+		}
+		_, duplicate := steps[key]
+		if err != nil || duplicate || detail.Owner != options.Owner || binding.Execute == nil {
+			return nil, ErrParticipantExecutionConfig
+		}
+		if prior, exists := definitions[key.definition]; exists && prior != binding.Definition.seal {
+			// 本地同一版本必须由一份定义签发，不能拼接多个版本正文中的步骤。
+			return nil, ErrParticipantExecutionConfig
+		}
+		definitions[key.definition] = binding.Definition.seal
+		contract := DefinitionPayloadContract{ContentType: "application/json"}
+		if detail.PayloadContract != nil {
+			contract = *detail.PayloadContract
+		}
+		steps[key] = participantExecuteStep{
+			digest:       binding.Definition.seal,
+			contract:     contract,
+			allowUnknown: detail.Resolution.Mode != "",
+			execute:      binding.Execute,
+		}
+	}
+	if err := source.Run(ctx, func(txCtx context.Context) error {
+		conn, err := source.Conn(txCtx)
+		if err != nil {
+			return err
+		}
+		return gate.verify(txCtx, conn)
+	}); err != nil {
+		return nil, ErrParticipantExecutionConfig
+	}
+	var inboxStore participantCommandInbox
+	if identity.Driver == "github.com/go-sql-driver/mysql.MySQLDriver" {
+		inboxStore, err = mysqlinbox.NewMySQLInbox(ctx, mysqlinbox.Config{
+			Source:        &source,
+			MaxOperations: options.MaxInboxOperations,
+		})
+	} else {
+		inboxStore, err = pginbox.NewPostgreSQLInbox(ctx, pginbox.Config{
+			Source:        &source,
+			MaxOperations: options.MaxInboxOperations,
+		})
+	}
+	if err != nil {
+		return nil, ErrParticipantExecutionConfig
+	}
+	return &ParticipantExecutor{
+		source:    source,
+		inbox:     inboxStore,
+		outbox:    options.Outbox,
+		admission: options.Admission,
+		consumer:  options.Consumer,
+		producer:  options.Producer,
+		steps:     steps,
+		gate:      gate,
+	}, nil
+}
+
+// Execute 业务作用：处理已由入口认证的正向命令，仅在同源事务确认后确认原命令。
+// 参数说明：
+// - ctx：本次真实处理的独立预算，不能携带外层事务。
+// - producer：原输入传输已认证的协调端身份。
+// - command：通过公共命令合同复验的正向命令。
+// - traceparent：原入口可选的合法链路。
+// 返回：本地确认提交或确认重复。错误保留原协调端责任，并且不确认本次命令。
+func (p *ParticipantExecutor) Execute(ctx context.Context, producer string, command ParticipantCommand, traceparent string) (ParticipantDelivery, error) {
+	if p == nil || p.inbox == nil || natx.RequireIndependentContext(ctx) != nil {
+		return 0, ErrParticipantExecutionUnavailable
+	}
+	identity := command.Identity()
+	step, exists := p.steps[capabilityStepKey{
+		definition: identity.Definition,
+		step:       identity.Step,
+	}]
+	if producer != p.producer || identity.Phase != ParticipantExecute || !exists || step.digest != identity.DefinitionDigest ||
+		traceparent != "" && !validTraceparent(traceparent) || command.VerifyPayloadContract(step.contract.ContentType, step.contract.SchemaID) != nil {
+		// 入站签名只证明发送者，只有确切本地实现与原步骤合同才能使用 Inbox 和业务连接。
+		return 0, ErrParticipantExecutionContract
+	}
+	if !p.admission.Allows(identity.Definition, identity.DefinitionDigest, identity.Step) {
+		return 0, ErrParticipantExecutionUnavailable
+	}
+	var delivery ParticipantDelivery
+	err := p.source.Run(ctx, func(txCtx context.Context) error {
+		var err error
+		delivery, err = p.executeInTransaction(txCtx, command, step, traceparent)
+		return err
+	})
+	if errors.Is(err, ErrParticipantExecutionContract) {
+		return 0, ErrParticipantExecutionContract
+	}
+	if err != nil {
+		// 包括事务提交回执未知在内的全部不确定结局都留待同一 command_id 重投。
+		return 0, ErrParticipantExecutionUnavailable
+	}
+	return delivery, nil
+}
+
+// executeInTransaction 业务作用：在同一原事务内串联 Inbox、正向业务门禁和稳定结果。
+// 参数说明：
+// - ctx：参与方固定来源的活跃事务。
+// - command：首阶段已复验的完整正向命令。
+// - step：本地冻结的唯一业务实现与正文合同。
+// - traceparent：合法的可选命令链路。
+// 返回：已准备的命令结果，外层负责最终提交；任一失败返回错误让全部事务副作用回滚。
+func (p *ParticipantExecutor) executeInTransaction(ctx context.Context, command ParticipantCommand, step participantExecuteStep, traceparent string) (ParticipantDelivery, error) {
+	identity := command.Identity()
+	if !p.admission.Allows(identity.Definition, identity.DefinitionDigest, identity.Step) {
+		// 取得连接可能等待，入口的租约证据不能跨过这段等待。
+		return 0, ErrParticipantExecutionUnavailable
+	}
+	claim, err := p.inbox.Claim(ctx, p.consumer, identity.CommandID)
+	if err != nil || !claim.Valid() {
+		return 0, ErrParticipantExecutionUnavailable
+	}
+	if !claim.ShouldProcess() {
+		return ParticipantDeliveryDuplicate, nil
+	}
+	conn, err := p.source.Conn(ctx)
+	if err != nil {
+		return 0, ErrParticipantExecutionUnavailable
+	}
+	state, err := p.gate.admit(ctx, conn, identity)
+	if err != nil {
+		return 0, err
+	}
+	if state == participantGateCancelled {
+		// 已持久化的取消屏障封闭正向效果。本次只提交去重事实，不能产生正向结果。
+		return ParticipantDeliveryCommitted, nil
+	}
+	outcome := ParticipantResultOutcome{Status: ParticipantResultStatus(state)}
+	if state == participantGatePending {
+		if !p.admission.Allows(identity.Definition, identity.DefinitionDigest, identity.Step) {
+			// 等待步骤锁期间失权时回滚原门禁和 Inbox，不能再开始业务正文。
+			return 0, ErrParticipantExecutionUnavailable
+		}
+		outcome, err = step.execute(ctx, command)
+		if err != nil {
+			return 0, ErrParticipantExecutionUnavailable
+		}
+		if outcome.Status == ParticipantUnknown && !step.allowUnknown {
+			outcome = ParticipantResultOutcome{
+				Status:     ParticipantHalted,
+				ReasonCode: "unknown_not_allowed",
+			}
+		} else if outcome.Status != ParticipantSucceeded && (len(outcome.ReasonCode) > 64 || !validStructured(outcome.ReasonCode)) {
+			// 保留业务裁决，使用固定原因码避免业务正文泄入跨服务结果。
+			outcome.ReasonCode = "participant_reason_code_invalid"
+		}
+		if outcome.Status == ParticipantSucceeded {
+			outcome.ReasonCode = ""
+		}
+		if !validParticipantResultOutcome(ParticipantExecute, outcome) {
+			return 0, ErrParticipantExecutionContract
+		}
+		if err := p.gate.settle(ctx, conn, identity, outcome.Status); err != nil {
+			return 0, err
+		}
+	}
+	result, err := NewParticipantResult(command, outcome)
+	if err != nil {
+		return 0, ErrParticipantExecutionContract
+	}
+	trace, _ := natelemetry.ParseTraceparent(traceparent)
+	if traceparent != "" {
+		trace, _ = trace.Child(natelemetry.RandomSpanID())
+	}
+	event, err := result.OutboxEvent(trace.Traceparent())
+	if err != nil {
+		return 0, ErrParticipantExecutionContract
+	}
+	tenant, err := outbox.NewOutboxWriteContext(identity.Definition.TenantID)
+	if err != nil {
+		return 0, ErrParticipantExecutionContract
+	}
+	// 业务事实、持久门禁与结果事件共享同一事务。结果追加失败时不能独立提交任何前置写入。
+	if err := p.outbox.AppendTransactionalWithContext(ctx, tenant, event); err != nil {
+		return 0, ErrParticipantExecutionUnavailable
+	}
+	return ParticipantDeliveryCommitted, nil
+}

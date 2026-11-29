@@ -157,6 +157,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 `NewParticipantResultPublisher` 将结果 Outbox 绑定到固定协调服务与本参与方结果凭据。它在 `/results` 原样签名并发送持久正文，复用同一个事件 ID，每次尝试使用新的 nonce。`Committed` 和 `Duplicate` 都确认原结果。协议明确拒绝时交给 Outbox 的终止处理，网络中断、临时拒绝和收据不明时保留原事件继续投递。
 
+`NewParticipantExecutor` 为正向步骤绑定已冻结的定义、本地处理函数、协调端身份和当前租约。业务来源需要迁移同源 Inbox、Outbox 以及 [MySQL](schema/mysql/participant_step.sql) 或 [PostgreSQL](schema/postgresql/participant_step.sql) 步骤门禁。`Execute` 接收入口已认证的发送者和已复验的命令，使用同一 `natx.Source` 事务去重、锁定步骤、运行同步业务并追加结果。业务函数从传入的事务上下文取得原连接。原命令重复时返回 `ParticipantDeliveryDuplicate`，新的尝试复用持久的正向裁决，同一效果只执行业务一次。事务失败时由原命令重投，已持久化的取消门禁会阻止正向效果。
+
 ## 签名流程定义
 
 `NewDefinitionArtifact(spec, maximum)` 使用租户、发布主体、流程名称、定义版本和有序步骤构造不可变制品。`maximum` 为规范 JSON 原文的字节上限。所有步骤都声明独立的执行主体、补偿能力、取消方式、执行期限和迟到成功策略。不可补偿的步骤位于末尾。可能产生未知结果的外部步骤同时声明解决方式和总期限。

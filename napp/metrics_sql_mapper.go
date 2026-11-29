@@ -11,6 +11,7 @@ import (
 )
 
 const sqlMapperMetricsResource = "sql_mapper_metrics"
+const sqliteMapperMetricsResource = "sqlite_mapper_metrics"
 
 // SQLMapperMetricClient 是 MySQL 和 PostgreSQL Mapper 的固定只读观测接口。
 type SQLMapperMetricClient interface {
@@ -29,8 +30,10 @@ type SQLMapperMetricClient interface {
 type applicationSQLMapperMetrics struct {
 	gate    *Gate
 	owner   *resourceOwner
-	clients []SQLMapperMetricClient
+	readers []mapperMetricReaderFactory
 }
+
+type mapperMetricReaderFactory func(core.MapperMetricsBridgeConfig, bool) (*core.MapperMetricsBridge, error)
 
 // ProvideSQLMapperMetrics 业务作用：在 Mapper 组件准备期登记实际原客户端，供同应用 SQL 指标出口借用。
 // 参数说明：
@@ -62,16 +65,11 @@ func ProvideSQLMapperMetrics(ctx context.Context, scope *Scope, clients ...SQLMa
 			return ErrSQLMetricsBinding
 		}
 	}
-	prepared := sqlNotificationPrepareScope{
-		scope:     scope,
-		gate:      scope.gate,
-		owner:     scope.owner,
-		directory: scope.directory,
-		name:      scope.name,
-	}
+	prepared := mapperMetricsPrepareScope(scope)
 	if err := prepared.validate(); err != nil {
 		return err
 	}
+	readers := make([]mapperMetricReaderFactory, 0, len(frozen))
 	for _, client := range frozen {
 		identity := client.SourceIdentity()
 		if identity.Generation == 0 {
@@ -89,17 +87,45 @@ func ProvideSQLMapperMetrics(ctx context.Context, scope *Scope, clients ...SQLMa
 		if source.Identity() != identity {
 			return ErrSQLMetricsBinding
 		}
+		readers = append(readers, client.DatasourceMetrics)
 	}
+	return provideMapperMetricReaders(ctx, prepared, sqlMapperMetricsResource, readers)
+}
+
+// mapperMetricsPrepareScope 业务作用：冻结观测登记的原应用、作用域和组件身份供各驱动复用。
+// 参数说明：
+// - scope：调用方已经检查存在性的原组件准备作用域。
+// 返回：只读的作用域凭据，实际授权和停止门禁由使用方复验。
+func mapperMetricsPrepareScope(scope *Scope) sqlNotificationPrepareScope {
+	scope.mu.Lock()
+	defer scope.mu.Unlock()
+	return sqlNotificationPrepareScope{
+		scope:     scope,
+		gate:      scope.gate,
+		owner:     scope.owner,
+		directory: scope.directory,
+		name:      scope.name,
+	}
+}
+
+// provideMapperMetricReaders 业务作用：在实际原来源借用完成后，以本应用原组件的权威发布固定指标工厂。
+// 参数说明：
+// - ctx：本次原登记期限。
+// - prepared：来源借用前已冻结的组件准备权威。
+// - resource：为不同数据库来源预定的私有资源名。
+// - readers：由原客户端副本构造的固定只读工厂列表。
+// 返回：登记成功时保留原读者；已经取消或原准备窗口关闭时拒绝，不执行采集。
+func provideMapperMetricReaders(ctx context.Context, prepared sqlNotificationPrepareScope, resource string, readers []mapperMetricReaderFactory) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := prepared.validate(); err != nil {
 		return err
 	}
-	return Provide(scope, sqlMapperMetricsResource, applicationSQLMapperMetrics{
-		gate:    scope.gate,
-		owner:   scope.owner,
-		clients: frozen,
+	return Provide(prepared.scope, resource, applicationSQLMapperMetrics{
+		gate:    prepared.gate,
+		owner:   prepared.owner,
+		readers: readers,
 	})
 }
 
@@ -163,30 +189,68 @@ func (o *metricsExporterOwner) sqlMapperReaders(ctx context.Context, scope *Scop
 	}
 	var readers []metrics.Reader
 	for _, name := range o.options.SQLMapperOwners {
-		handle, err := Lookup[applicationSQLMapperMetrics](scope, name, sqlMapperMetricsResource)
+		handles, err := lookupMapperMetricReaders(scope, name)
 		if err != nil {
 			return nil, err
 		}
-		err = handle.Use(ctx, func(value applicationSQLMapperMetrics) error {
-			if value.gate != scope.gate || value.owner != handle.owner {
-				return ErrSQLMetricsBinding
-			}
-			if len(value.clients) > maxSQLMetricSources-len(readers) {
-				return metrics.ErrCapacity
-			}
-			// 只用原受检客户端构造只读观察，退出借用后沿原依赖图保留资源生命周期。
-			for _, client := range value.clients {
-				reader, err := client.DatasourceMetrics(config, recordRows)
-				if err != nil {
-					return err
+		for _, handle := range handles {
+			err = handle.Use(ctx, func(value applicationSQLMapperMetrics) error {
+				if value.gate != scope.gate || value.owner != handle.owner {
+					return ErrSQLMetricsBinding
 				}
-				readers = append(readers, reader)
+				if len(value.readers) > maxSQLMetricSources-len(readers) {
+					return metrics.ErrCapacity
+				}
+				// 只用原受检客户端构造只读观察，退出借用后沿原依赖图保留资源生命周期。
+				for _, build := range value.readers {
+					reader, err := build(config, recordRows)
+					if err != nil {
+						return err
+					}
+					readers = append(readers, reader)
+				}
+				return ctx.Err()
+			})
+			if err != nil {
+				return nil, err
 			}
-			return ctx.Err()
-		})
-		if err != nil {
-			return nil, err
 		}
 	}
 	return readers, nil
+}
+
+// lookupMapperMetricReaders 业务作用：查找同一个已声明组件实际发布的 SQL 与 SQLite 指标资源。
+// 参数说明：
+// - scope：出口在当前应用准备期获得的原依赖作用域。
+// - name：配置前置校验的 Mapper 组件名称。
+// 返回：原受管读者句柄。缺少任一类型允许混合驱动配置，两种均缺席或未直接授权时拒绝。
+func lookupMapperMetricReaders(scope *Scope, name string) ([]Handle[applicationSQLMapperMetrics], error) {
+	if !scope.dependencies[name] {
+		// 先拒绝不在原依赖图内的组件，再查看目录，避免由资源存在性泄露其它 owner。
+		return nil, ErrResourceDependency
+	}
+	var resources []string
+	scope.directory.mu.Lock()
+	for _, candidate := range []string{sqlMapperMetricsResource, sqliteMapperMetricsResource} {
+		key := resourceKey{
+			owner: name,
+			name:  candidate,
+		}
+		if _, found := scope.directory.entries[key]; found {
+			resources = append(resources, candidate)
+		}
+	}
+	scope.directory.mu.Unlock()
+	if len(resources) == 0 {
+		return nil, ErrResourceMissing
+	}
+	handles := make([]Handle[applicationSQLMapperMetrics], 0, len(resources))
+	for _, resource := range resources {
+		handle, err := Lookup[applicationSQLMapperMetrics](scope, name, resource)
+		if err != nil {
+			return nil, err
+		}
+		handles = append(handles, handle)
+	}
+	return handles, nil
 }

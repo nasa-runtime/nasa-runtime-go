@@ -40,6 +40,8 @@ const (
 	SkipAdmission
 	SkipCanceled
 	SkipExecutorUnavailable
+	SkipClaimLost
+	SkipClaimError
 )
 
 // RunEvent 是一次名义触发在当前节点上的阶段事实，不携带错误正文或任务参数。

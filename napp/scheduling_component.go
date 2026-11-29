@@ -25,6 +25,7 @@ type ScheduledTask struct {
 	Leader   bool
 	Group    string
 	Timeout  time.Duration
+	Misfire  nasched.MisfirePolicy
 }
 
 // SchedulingOptions 声明本应用拥有的调度任务、有限执行资源及选主计划。
@@ -37,6 +38,7 @@ type SchedulingOptions struct {
 	Plan         *SchedulingPlan
 	RedisOwner   string
 	Recorder     nasched.ExecutionRecorder
+	FireLog      nasched.FireLog
 }
 
 // SchedulingRuntime 提供同代调度的只读观察，调度、Runner 及租约关闭由应用持有。
@@ -170,7 +172,10 @@ func (o *applicationSchedulingOwner) start(ctx context.Context) error {
 	execution := &schedulingExecution{}
 	// 在任何后台副作用前登记实际责任，使部分启动也能有序退出调度和选主。
 	o.execution = execution
-	options := nasched.SchedulerOptions{Recorder: o.options.Recorder}
+	options := nasched.SchedulerOptions{
+		Recorder: o.options.Recorder,
+		FireLog:  o.options.FireLog,
+	}
 	if plan := o.options.Plan; plan != nil {
 		execution.nodeID = plan.nodeID
 		options.NodeID = plan.nodeID
@@ -210,6 +215,7 @@ func (o *applicationSchedulingOwner) start(ctx context.Context) error {
 			Leader:  task.Leader,
 			Group:   task.Group,
 			Timeout: task.Timeout,
+			Misfire: task.Misfire,
 		}); err != nil {
 			return errors.Join(ErrSchedulingPlan, err)
 		}

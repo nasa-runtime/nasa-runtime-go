@@ -36,6 +36,7 @@ type managedTask struct {
 	run        func(context.Context) error
 	leader     LeaderGate
 	timeout    time.Duration
+	misfire    MisfirePolicy
 	mode       string
 	initial    time.Duration
 	period     time.Duration
@@ -43,6 +44,7 @@ type managedTask struct {
 	maximum    int
 	stats      TaskSnapshot
 	rejections [3]nalog.EventGate
+	claimFault nalog.EventGate
 }
 
 // Scheduler 是可独立关闭的本地调度 owner；所有任务通过指定 Runner 受理。
@@ -140,13 +142,13 @@ func (s *Scheduler) Register(name, key string, schedule Schedule, task func(cont
 	return s.RegisterWithOptions(name, key, schedule, task, TaskOptions{})
 }
 
-// RegisterWithOptions 业务作用：冻结计划、顺序域、领导来源和实际正文的独立执行期限。
+// RegisterWithOptions 业务作用：冻结计划、顺序域、领导来源、实际执行期限和持久认领策略。
 // 参数说明：
 // - name：本实例唯一的任务名。
 // - key：交给 Runner 的分区路由键。
 // - schedule：四种受支持的值计划。
 // - task：只有取得真实执行资格才能开始的正文。
-// - options：是否要求领导资格、选择的组及真实正文开始后的超时。
+// - options：是否要求领导资格、选择的组、正文超时与持久认领策略。
 // 返回：完整登记成功。无效输入、重名、容量耗尽或已启动时拒绝。
 func (s *Scheduler) RegisterWithOptions(name, key string, schedule Schedule, task func(context.Context) error, options TaskOptions) error {
 	if name == "" || schedule == nil || task == nil || options.Timeout < 0 {
@@ -157,6 +159,12 @@ func (s *Scheduler) RegisterWithOptions(name, key string, schedule Schedule, tas
 	if err != nil {
 		s.observeRegistration("invalid_schedule")
 		return err
+	}
+	_, isCron := schedule.(Cron)
+	if options.Misfire > MisfireClaimOnly || options.Misfire == MisfireClaimOnly &&
+		(!isCron || !options.Leader || compiled.mode != "disabled" && s.options.FireLog == nil) {
+		s.observeRegistration("invalid_claim_plan")
+		return ErrClaimPlan
 	}
 	if options.Leader {
 		compiled.leader = s.options.GroupLeaders[options.Group]
@@ -175,6 +183,7 @@ func (s *Scheduler) RegisterWithOptions(name, key string, schedule Schedule, tas
 	}
 	compiled.run = task
 	compiled.timeout = options.Timeout
+	compiled.misfire = options.Misfire
 	compiled.stats.Name = name
 	s.mu.Lock()
 	if s.started || s.stopped {
@@ -419,6 +428,9 @@ func (s *Scheduler) fireManaged(task *managedTask, scheduledAt time.Time) *napar
 		if !task.leader.allows() {
 			s.recordLeaderSkip(task)
 			s.skipped(event, SkipNotLeader)
+			return nil
+		}
+		if !s.claimTask(ctx, task, event) {
 			return nil
 		}
 		entered = true

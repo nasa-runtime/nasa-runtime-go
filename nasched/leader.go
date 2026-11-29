@@ -19,6 +19,7 @@ type SchedulerOptions struct {
 	GroupLeaders  map[string]LeaderGate
 	Recorder      ExecutionRecorder
 	NodeID        string
+	FireLog       FireLog
 }
 
 // RegisterLeader 业务作用：为必须有领导资格的计划冻结确切分组或默认资格来源。

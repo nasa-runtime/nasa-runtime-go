@@ -64,4 +64,6 @@ err := scheduler.Register("refresh", "catalog", nasched.FixedDelay{
 
 `FireLog` 定义共享的任务触发认领接口。[Redis 适配器](redis/README.md) 可以读取已有的认领时刻，并以一次原子操作登记原名义触发。
 
+将共享账本传给 `SchedulerOptions.FireLog`，给 leader cron 设置 `TaskOptions.Misfire: MisfireClaimOnly`，使各节点认领同一名义时刻。任务取得执行容量、本地领导资格和持久成功回执后才进入正文。回执未知或已经被认领时跳过。等待认领期间停止或失去本地资格时，已写入的记录保留。该策略仅处理正常触发。
+
 [完整运行示例](../docs/quickstart.md) · [应用阶段](../napp/README.md)

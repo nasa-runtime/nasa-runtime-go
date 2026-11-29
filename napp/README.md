@@ -1594,6 +1594,8 @@ context.Canceled记为INFO，context.DeadlineExceeded记为WARN；未知包装�
 
 把 `ScheduledTask.Leader` 设为 true 可要求当前本地租约才执行。普通任务仍按本地计划运行。选主复用指定来源及共享锁前缀，新实例可以在等待租约时启动。停止时先撤销调度受理，已开始的任务真实退出后再退位并归还原 Redis 来源。跨节点同拍去重和排他写需要独立的持久权威。
 
+为需要跨节点同拍去重的 leader cron 设置 `ScheduledTask.Misfire` 为 `nasched.MisfireClaimOnly`，并在 `SchedulingOptions.FireLog` 提供共享账本。定义、锁来源和账本在该调度启动时固定。
+
 ## 应用遥测
 
 应用可从同一启动 `ConfigSnapshot` 取得 `TelemetryPlan(ctx)`。在 Service 使用 `Initializer`，在 Batch 使用 `BatchInitializer`。应用实际装配初始化器时才建立遥测任务。

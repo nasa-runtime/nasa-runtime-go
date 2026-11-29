@@ -192,18 +192,16 @@ func (p *RunningProxy) processDeliveries(node redis.UniversalClient, cluster *re
 		return p.work.Err()
 	}
 	ready := make([]proxyDelivery, 0, len(rows))
-	var malformed []string
+	var malformed []proxyDelivery
 	for _, row := range rows {
 		delivery := decodeProxyDelivery(row)
 		if delivery.failure != "" {
-			malformed = append(malformed, delivery.entry.ID)
+			malformed = append(malformed, delivery)
 		} else {
 			ready = append(ready, delivery)
 		}
 	}
-	if p.config.Poison != ProxyPoisonDLQ {
-		p.ackProxyIDs(node, cluster, malformed)
-	}
+	p.disposeProxyMalformed(node, cluster, malformed)
 	var counts map[string]uint64
 	if reclaimed {
 		var err error
@@ -236,9 +234,7 @@ func (p *RunningProxy) processDeliveries(node redis.UniversalClient, cluster *re
 		p.mu.Lock()
 		p.progress.Poisoned += uint64(len(poison))
 		p.mu.Unlock()
-		if p.config.Poison != ProxyPoisonDLQ {
-			p.ackProxyIDs(node, cluster, poison)
-		}
+		p.disposeProxyExceeded(node, cluster, poison)
 	}
 	var ack []string
 	for route, messages := range buckets {

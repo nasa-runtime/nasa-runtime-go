@@ -57,6 +57,8 @@ type ProxyObservation struct {
 	ReclaimErrors uint64
 	Deleted       uint64
 	Poisoned      uint64
+	DLQWrites     uint64
+	DLQFailures   uint64
 	ReclaimCursor string
 	Stop          ProxyStopReport
 }

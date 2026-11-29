@@ -153,7 +153,7 @@ type proxyEnvelope struct {
 	Topic       string                    `json:"topic"`
 	Event       string                    `json:"event"`
 	Data        jsontext.Value            `json:"data"`
-	Passthrough map[string]jsontext.Value `json:"passthrough,omitempty"`
+	Passthrough map[string]jsontext.Value `json:"passthrough,omitzero"`
 }
 
 // publishProxy 业务作用：向固定物理共享 Stream 单次写入 data 字段信封并核对原 XADD 回执。

@@ -365,6 +365,17 @@ func (c *ConfigRPC) FetchOptional(ctx context.Context, dataID, group string) (Co
 // - body：固定作用域下的操作参数。
 // 返回：已关联的原生回执；取消、会话失效或权限异常时返回稳定错误。
 func (c *ConfigRPC) invoke(ctx context.Context, kind string, body any) (*configRPCPayload, error) {
+	return c.invokeOnce(ctx, kind, body, false)
+}
+
+// invokeOnce 业务作用：在同一物理会话上单次提交操作，明确区分写入提交之前的错误和回执不确定。
+// 参数说明：
+// - ctx：令牌获取和本次请求的取消与期限。
+// - kind：对应操作的固定 Nacos 消息类型。
+// - body：已校验作用域的请求正文。
+// - writing：是否涉及远端写入，若已开始传输则丢失回执必须保留结果不确定性。
+// 返回：与本次请求关联的真实回执或稳定错误，不重发操作。
+func (c *ConfigRPC) invokeOnce(ctx context.Context, kind string, body any, writing bool) (*configRPCPayload, error) {
 	if ctx == nil {
 		return nil, ErrConfigRequest
 	}
@@ -391,14 +402,20 @@ func (c *ConfigRPC) invoke(ctx context.Context, kind string, body any) (*configR
 	}
 	response, err := callConfigRPC(ctx, c.conn, request)
 	if c.ctx.Err() != nil {
-		return nil, ErrConfigRPCClosed
+		err = errors.Join(ErrConfigRPCClosed, err)
 	}
 	if err != nil {
+		if writing {
+			err = errors.Join(ErrConfigWriteUnconfirmed, err)
+		}
 		return nil, err
 	}
 	if response.Metadata.Type == "ErrorResponse" {
 		var status configRPCStatus
 		if response.decode("ErrorResponse", &status) != nil || status.ErrorCode == nil {
+			if writing {
+				return nil, errors.Join(ErrConfigWriteUnconfirmed, ErrConfigResponse)
+			}
 			return nil, ErrConfigResponse
 		}
 		switch *status.ErrorCode {

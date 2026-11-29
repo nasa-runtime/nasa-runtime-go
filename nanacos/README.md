@@ -29,4 +29,6 @@
 
 `RequestRefresh` 可将主动检查提交给同一个观察者。它同样通过 `Updates` 报告实际读取结果。
 
+`PublishCAS` 和 `PublishCASTyped` 使用先前读取的同一配置文档 MD5，把比较和新正文一起交由 Nacos 裁决。明确摘要失配返回 `false, nil`，鉴权失败和无有效回执分别返回错误。收到 `ErrConfigWriteUnconfirmed` 时，应以原命名空间、组和文档标识核对服务器当前内容后再决定下一步。客户端对条件写入只提交一次。
+
 `FetchMany` 按 `ConfigRef` 的原声明顺序读取多份文档，并交付最终分组、原内容、服务端摘要及条目声明的 `FileExtension`。可选缺席会从结果跳过，必需缺席或任何读取失败拒绝整个集合。集合适合按顺序合并，服务端各份文档的读取时刻可以不同。

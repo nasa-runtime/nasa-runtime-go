@@ -190,8 +190,14 @@ func NewJsonArrayOps[T any](ctx context.Context, client redis.UniversalClient) (
 	}, nil
 }
 
-// Meta 返回文档元数据。
-func (o *JsonArrayOps[T]) Meta() *DocMeta { return o.meta }
+// Meta 返回数组执行器使用的文档元数据快照。
+//
+// 业务作用：供调用者核对原数组分组与分桶规则，保护当前持久键布局。
+// 参数说明: 无。
+// 返回：返回独立快照，修改该快照不会改变任何执行器的数组键或身份选择。
+func (o *JsonArrayOps[T]) Meta() *DocMeta {
+	return o.meta.detached()
+}
 
 // ───────── save 族 ─────────
 

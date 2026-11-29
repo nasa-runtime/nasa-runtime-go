@@ -4,7 +4,7 @@
 
 ## 初始化与用法
 
-通过结构体与 字段 `redis` 标签及占位字段 `_` 上的 `rs` 标签声明文档；实际支持的标记以 [reflect.go](reflect.go) 和 [DocMeta](doc.go) 为准。`IndexSchemaOf[T]`/`RegisterDocument[T]` 解析元数据，`Bind[T](ctx, client)` 构造 `SearchActuator[T]`，`EnsureIndex(ctx, policy)` 显式处理索引。
+通过字段 `redis` 标签及占位字段 `_` 上的 `rs` 标签声明文档。`IndexSchemaOf[T]`、`RegisterDocument[T]` 和执行器的 `Meta()` 返回独立元数据快照。实际读写沿用按类型冻结的声明。`Bind[T](ctx, client)` 构造 `SearchActuator[T]`，`EnsureIndex(ctx, policy)` 显式处理索引。支持的标记见 [reflect.go](reflect.go) 和 [DocMeta](doc.go)。
 
 `Save`、`FindByID`、`RemoveByID` 提供文档操作；`NewQuery` 的 TagEq、Between、TextMatch、GeoWithin、Limit 等表达查询，`NewAggregate` 描述聚合。`NewJsonArrayOps[T]` 处理数组布局，不等于普通 HASH 索引。
 

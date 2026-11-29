@@ -67,18 +67,24 @@ var (
 	docOnceMux sync.Mutex
 )
 
-// IndexSchemaOf 反射推导类型 T 的 DocMeta（对照 Rust T::meta()）。
-// 首次调用解析 struct tag 并校验，结果按 reflect.Type 缓存；后续调用零解析直接返回。
+// IndexSchemaOf 返回类型 T 的文档元数据快照。
+//
+// 业务作用：共享一次校验后的类型定义，供调用者检查索引与持久化布局。
+// 参数说明: 无。
+// 返回：结构体标签有效时返回独立元数据，非法定义返回配置错误。修改快照不影响执行器。
 func IndexSchemaOf[T any]() (*DocMeta, error) {
 	info, err := docInfoOf[T]()
 	if err != nil {
 		return nil, err
 	}
-	return info.meta, nil
+	return info.meta.detached(), nil
 }
 
-// RegisterDocument 预热：提前触发 T 的元数据解析与校验（启动期 fail-fast，对照 Rust bind 期 validate）。
-// 返回推导出的 DocMeta；典型用法是在进程启动时对所有文档类型调用一次，把 tag 错误提前到启动。
+// RegisterDocument 提前解析并校验 T 的文档元数据。
+//
+// 业务作用：在应用启动时检查持久化结构声明，提前发现错误的索引与键布局。
+// 参数说明: 无。
+// 返回：成功返回独立的元数据快照，非法声明返回配置错误，不访问 Redis。
 func RegisterDocument[T any]() (*DocMeta, error) {
 	return IndexSchemaOf[T]()
 }

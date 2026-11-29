@@ -1,36 +1,13 @@
-// Package search 是 RediSearch / RedisJSON 封装 + RedisDocument 元数据层。
+// Package search 提供 RediSearch 索引、RedisJSON 文档与数组操作。
 //
-// 对照 Rust nedis::search（mod.rs / actuator.rs / query.rs / array.rs）与其派生宏
-// nedis-derive（#[derive(RedisDocument)]）。Go 无宏，改用**反射读 struct tag**在运行期
-// 推导索引 schema 与字段序列化（IndexSchemaOf[T] / RegisterDocument[T]），用 sync.Once + map
-// 缓存元数据（对照 Rust 的 OnceLock<DocMeta>）。
-//
-// 【三大件】
-//   - DocMeta / FieldMeta / DataType / FieldType —— 文档元数据（本文件）；由反射从 struct
-//     tag 推导（reflect.go），等价 Rust derive 宏编译期生成的 DocMeta。
-//   - Query / Aggregate —— 类型化查询 AST + renderer（query.go）：纯字符串构建，充分单测。
-//   - SearchActuator / JsonArrayOps —— 封装 FT.* / JSON.* 原始命令，over redis.UniversalClient
-//     的 client.Do(ctx, args...)（actuator.go / array.go）。go-redis 无 FT 高层 API，用 Do。
-//
-// 【底层命令通道】go-redis 没有 FT.* / JSON.* 的高层方法，统一用
-//
-//	client.Do(ctx, "FT.SEARCH", index, query, ...).Result()  // 返回 interface{}
-//
-// 发原始命令并解析返回的 interface{}（见 actuator.go 的 resp 解析）。
-//
-// 【Dragonfly × RediSearch 兼容（本仓既有结论 reference_dragonfly_redisearch_compat）】
-// HASH / JSON 模式的 JSONPath 谓词全通，可直接上；ARRAY / BUCKET 模式的 `$[?()]` 谓词
-// Dragonfly 不支持——故 ARRAY 系若跑在 Dragonfly 上会失效，**优先用 HASH / JSON 模式**。
-// JsonArrayOps（array.go）仅在 RedisJSON 支持 `$[?()]` 的服务端（Redis Stack）可用。
-//
-// 【derive 宏 → 反射 如何替代】Rust 编译期由宏读字段属性 #[rs(...)] 生成 DocMeta；Go 在
-// 运行期由 reflect.go 读 struct tag `redis:"name,tag,sortable"` 推导同样的 DocMeta，
-// 结果按反射类型缓存（sync.Once + map）。语义与 Rust 对齐，仅“编译期 vs 运行期”之差。
-// 如需零反射可改 go generate 代码生成（注释提示，本期不做）。
+// 文档元数据从结构体标签推导并按类型冻结。SearchActuator 使用 HASH 或 RedisJSON
+// 文档及独立索引，JsonArrayOps 使用支持 JSONPath 过滤的 RedisJSON 数组。
+// Query 和 Aggregate 在发送命令前根据文档字段声明构造条件。
 package search
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -184,9 +161,18 @@ type DocMeta struct {
 	ArrayKeys []string
 	// BucketCount 仅 JsonArrayBucket：桶数（>1；**不可热修改**——改桶数=改散列）。其他模式 0。
 	BucketCount uint32
+}
 
-	// fieldByName 按 Go 字段名索引 FieldMeta（反射回填/序列化用，非导出）。
-	// 由反射构建，仅供本包内部读写。
+// detached 返回不会影响缓存布局的元数据快照。
+//
+// 业务作用：隔离调用方对元数据字段和数组切片的修改，保护已发布的索引与键派生规则。
+// 参数说明: 无。
+// 返回：返回独立的元数据，与原实例不共享可修改的字段表或分组列表。
+func (m *DocMeta) detached() *DocMeta {
+	snapshot := *m
+	snapshot.Fields = slices.Clone(m.Fields)
+	snapshot.ArrayKeys = slices.Clone(m.ArrayKeys)
+	return &snapshot
 }
 
 // fieldByAlias 按别名查字段（查询 renderer 用，对照 Rust DocMeta::field）。

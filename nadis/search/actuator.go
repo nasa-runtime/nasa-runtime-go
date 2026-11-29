@@ -89,8 +89,14 @@ func Bind[T any](ctx context.Context, client redis.UniversalClient) (*SearchActu
 	return &SearchActuator[T]{client: client, meta: meta, info: info}, nil
 }
 
-// Meta 返回该执行器的文档元数据。
-func (a *SearchActuator[T]) Meta() *DocMeta { return a.meta }
+// Meta 返回执行器使用的文档元数据快照。
+//
+// 业务作用：供调用者核对当前索引与键布局，保护执行器持有的原定义。
+// 参数说明: 无。
+// 返回：返回由调用方持有的独立快照，修改字段不会影响执行器或其它绑定。
+func (a *SearchActuator[T]) Meta() *DocMeta {
+	return a.meta.detached()
+}
 
 // ─────────────────────────── 索引管理 ───────────────────────────
 

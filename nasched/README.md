@@ -52,6 +52,10 @@ err := scheduler.Register("refresh", "catalog", nasched.FixedDelay{
 
 时间轮 `Snapshot()` 提供 OwnerID、Started、Stopped、Queued、Active、Registered、Replaced、Canceled、Completed、Failed。Started 表示是否曾启动；Active 包含正文后的日志责任。所有事件经 `nalog.For("nasched")`，使用 `runtime=timewheel`、`owner_id`、有限 `operation`，回调终态另有本地 `task_id`；不输出 key 或原始 panic。生命周期 INFO，配置/输入/关闭拒绝和等待耗尽 WARN，panic、Goexit 和循环异常 ERROR；固定来源限频并在终态汇总抑制计数。成功回调后的 `healthy_callback` 只表示观察到后续正常执行，不证明先前失败的业务已恢复或重试。循环异常会先停止整个实例；单个回调异常被隔离并计为失败，不自动重放。
 
-没有 RedisJob、分布式同拍去重、领导者调度或崩溃恢复账本。多副本会分别触发；业务需要唯一效果时应在持久数据面裁决。
+## Leader 任务
+
+`NewSchedulerWithOptions` 接受 `DefaultLeader` 和按组登记的 `GroupLeaders`。可直接借用 `nadis.Leader.IsLeader` 作为本地资格检查。用 `RegisterLeader` 注册需要资格的任务，优先使用声明组的门禁，组缺席时使用默认门禁，两者均缺席则拒绝注册。普通 `Register` 的任务在各实例本地运行。
+
+调度器在触发时和 Runner 即将执行正文时分别检查本地资格。跳过的拍点计入 `LeaderSkipped`。排队期间失权时，Runner 归还该次已受理的容量并交付终态，业务正文和跨度不开始。领导观察只证明检查时刻的本地资格，跨副本同拍去重、崩溃恢复和排他写由持久数据面负责。
 
 [完整运行示例](../docs/quickstart.md) · [应用阶段](../napp/README.md)

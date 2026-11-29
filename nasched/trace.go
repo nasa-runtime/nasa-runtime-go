@@ -16,11 +16,12 @@ import (
 // - scheduledAt：本次计划触发时刻，保留排队前的原时间。
 // 返回：原业务结局。跨度只在正文真实结束或异常退出时完成，观测配置失效时仍运行任务。
 func (s *Scheduler) runTracedTask(ctx context.Context, task *managedTask, scheduledAt time.Time) error {
-	if s.recorder != (natelemetry.SpanRecorder{}) {
-		span, err := s.recorder.StartRoot(scheduledSpanOptions(task.stats.Name, scheduledAt))
+	recorder := s.options.SpanRecorder
+	if recorder != (natelemetry.SpanRecorder{}) {
+		span, err := recorder.StartRoot(scheduledSpanOptions(task.stats.Name, scheduledAt))
 		if err == nil {
 			defer span.Finish(0)
-			ctx = natelemetry.WithSpanRecorder(ctx, s.recorder)
+			ctx = natelemetry.WithSpanRecorder(ctx, recorder)
 			return task.run(natelemetry.WithTraceContext(ctx, span.Context()))
 		}
 	}

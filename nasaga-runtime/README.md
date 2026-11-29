@@ -1,6 +1,6 @@
 # Saga 接入协议
 
-`nasaga_runtime` 提供 Saga HTTP 发起、实例查询、审计分页和实例管理客户端，以及有界传输、HMAC 认证、原始 Payload 编解码和不可变启动意图。协调、持久状态和流程推进由 Saga 服务负责。创建结果以通过身份和摘要校验的业务收据确认。
+`nasaga_runtime` 提供 Saga HTTP 发起、实例查询、审计分页、实例管理和定义目录客户端。可靠发起可以随业务事务保存到同源 MySQL 或 PostgreSQL Outbox，经原身份重投，用匹配的业务收据确认创建。Saga 服务负责协调、实例状态和流程推进。
 
 ## HTTP 签名
 
@@ -134,6 +134,10 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 `EnqueueStart(ctx, writer, tenant, intent)` 将冻结的 `StartIntent` 追加到业务使用的同源 MySQL 或 PostgreSQL Outbox。`ctx` 携带该数据源的活动事务，`writer` 是其持久 Outbox，`tenant` 使用业务入口认证的租户。意图的租户必须与事务归因一致。稳定事件身份由实际保存的原始 JSON 计算，业务正文和可选链路上下文随同事件保留。
 
 事务正文应把追加错误返回给外层事务。成功追加交付事件 UUID，外层业务事务提交后该事件才成为持久事实。
+
+用 `NewStartIntentPublisher(client)` 把已提交事件接入同一数据源的 Outbox Dispatcher。为 Saga 配置独立通道，或在共享通道中按事件类型转发 `SagaStartIntent` 的 `saga.start.requested`。应用负责运行 Dispatcher 并管理 HTTPClient 的生命周期。每轮只在匹配的 `Committed` 或 `Duplicate` 收据后确认该行。
+
+网络中断、服务端拒绝和未核对的收据均保留有效意图供原身份重投。进程重启后仍使用已存正文和新的传输签名。损坏的持久事件报告确定性合同错误，由 Outbox 的运维处置和死信策略处理。
 
 ## 签名流程定义
 

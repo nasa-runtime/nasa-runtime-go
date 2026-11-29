@@ -64,12 +64,9 @@ type StartIntent struct {
 // - maximum：最终 HTTP 正文的正字节上限，不包含 HTTP header。
 // 返回：可并发读取的意图；非法身份、链路、正文或容量返回错误，零值意图不能确认收据。
 func NewStartIntent(request StartRequest, maximum int) (StartIntent, error) {
-	if maximum <= 0 || !validOpaque(request.TenantID, 256) || !validOpaque(request.SagaID, 256) ||
-		!validStructured(request.Workflow) || request.DefinitionVersion == 0 ||
-		!validOpaque(request.BusinessKey, 256) || !validOpaque(request.TriggerID, 190) ||
-		(request.ExpectedDefinitionDigest != "" && !lowerHex(request.ExpectedDefinitionDigest, 64)) ||
-		(request.Traceparent != "" && !validTraceparent(request.Traceparent)) ||
-		(request.Input != nil && request.Payload != nil) {
+	identity := request.startIdentity()
+	if maximum <= 0 || !validStartIdentity(identity, request.TriggerID, request.Traceparent) ||
+		request.Input != nil && request.Payload != nil {
 		return StartIntent{}, ErrStartRequest
 	}
 	if len(request.Input) > maximum || request.Payload != nil && len(request.Payload.body) > maximum {
@@ -77,14 +74,6 @@ func NewStartIntent(request StartRequest, maximum int) (StartIntent, error) {
 	}
 	if request.Input != nil && !validJSONDocument(request.Input) {
 		return StartIntent{}, ErrStartRequest
-	}
-	identity := StartIdentity{
-		TenantID:                 request.TenantID,
-		SagaID:                   request.SagaID,
-		Workflow:                 request.Workflow,
-		DefinitionVersion:        request.DefinitionVersion,
-		ExpectedDefinitionDigest: request.ExpectedDefinitionDigest,
-		BusinessKey:              request.BusinessKey,
 	}
 	// 业务 JSON 直接拼入已校验的协议位置，避免重新序列化改变大整数、重复键或空白。
 	body := []byte{'{'}
@@ -120,14 +109,53 @@ func NewStartIntent(request StartRequest, maximum int) (StartIntent, error) {
 	if !validJSONDocument(body) {
 		return StartIntent{}, ErrStartRequest
 	}
+	return freezeStartIntent(body, identity, request.DeadlineAtMillis, request.Traceparent), nil
+}
+
+// startIdentity 业务作用：从业务发起请求提取必须由协调服务收据确认的身份。
+// 参数说明: 无。
+// 返回：独立身份值，字段合法性由发起入口裁决。
+func (r StartRequest) startIdentity() StartIdentity {
+	return StartIdentity{
+		TenantID:                 r.TenantID,
+		SagaID:                   r.SagaID,
+		Workflow:                 r.Workflow,
+		DefinitionVersion:        r.DefinitionVersion,
+		ExpectedDefinitionDigest: r.ExpectedDefinitionDigest,
+		BusinessKey:              r.BusinessKey,
+	}
+}
+
+// validStartIdentity 业务作用：让直接发起和持久投递复用相同的业务身份与链路约束。
+// 参数说明：
+// - identity：协调服务应确认的租户、实例、流程、定义和业务键。
+// - trigger：全部传输尝试保持一致的触发身份。
+// - trace：可选原始传输链路上下文。
+// 返回：身份和链路符合固定合同为 true。
+func validStartIdentity(identity StartIdentity, trigger, trace string) bool {
+	return validOpaque(identity.TenantID, 256) && validOpaque(identity.SagaID, 256) &&
+		validStructured(identity.Workflow) && identity.DefinitionVersion != 0 &&
+		validOpaque(identity.BusinessKey, 256) && validOpaque(trigger, 190) &&
+		(identity.ExpectedDefinitionDigest == "" || lowerHex(identity.ExpectedDefinitionDigest, 64)) &&
+		(trace == "" || validTraceparent(trace))
+}
+
+// freezeStartIntent 业务作用：把已核对的精确正文、收据身份和业务期限绑定到同一次发起。
+// 参数说明：
+// - body：已经验证且由意图独占的原始 JSON。
+// - identity：从同一正文取得的业务身份。
+// - deadline：从同一正文取得的可选业务期限。
+// - trace：经过验证的原链路上下文。
+// 返回：可重复签名和确认收据的原始发起意图。
+func freezeStartIntent(body []byte, identity StartIdentity, deadline Optional[int64], trace string) StartIntent {
 	digest := sha256.Sum256(body)
 	return StartIntent{
 		body:       body,
 		bodySHA256: hex.EncodeToString(digest[:]),
 		identity:   identity,
-		deadline:   request.DeadlineAtMillis,
-		trace:      request.Traceparent,
-	}, nil
+		deadline:   deadline,
+		trace:      trace,
+	}
 }
 
 // appendStartField 业务作用：编码由内部固定名称和已校验标量组成的启动协议字段。

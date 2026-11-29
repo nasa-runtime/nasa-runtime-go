@@ -1,6 +1,6 @@
 # Saga 接入与运行边界
 
-Go 的 `nasaga-runtime` 通过签名 HTTP 请求连接 Saga 协调服务，支持原始 Payload、发起、查询、审计和实例管理。协调、定时推进和持久事务由部署的 Saga 服务承担。
+Go 的 `nasaga-runtime` 通过签名 HTTP 请求连接 Saga 协调服务，支持原始 Payload、发起、查询、审计、实例管理和同源 Outbox 可靠发起。协调、定时推进和实例持久事务由部署的 Saga 服务承担。
 
 ## 架构与身份
 
@@ -16,7 +16,7 @@ Client 的 `StartOperation` 保留累计状态。NotSent 只描述本次未发�
 
 ## 持久恢复
 
-需要保存可靠发起意图时，在同源 MySQL 或 PostgreSQL 业务事务内调用 `EnqueueStart`，让已冻结的正文和业务数据同时提交。直接调用 `StartOperation` 时，应用负责保存跨进程的原意图及未知责任。重新确认未知结果时沿用原意图身份，确认创建使用已匹配的权威收据。
+需要保存可靠发起意图时，在同源 MySQL 或 PostgreSQL 业务事务内调用 `EnqueueStart`，让已冻结的正文和业务数据同时提交。配置该源的 Dispatcher 和 `NewStartIntentPublisher`，以原事件身份重投，收到匹配的 Committed 或 Duplicate 后再确认 Outbox。后续拒绝不抹去先前可能已受理的责任。直接调用 `StartOperation` 时，应用负责保存跨进程的原意图及未知责任。
 
 审计 audit_id 是关联身份，不是唯一事件键；保留页面顺序和服务端 token，不按该字段去重。审计记录不构成管理动作或补偿授权。
 

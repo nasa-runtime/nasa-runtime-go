@@ -32,13 +32,15 @@ type catalogState struct {
 	families []frozenFamily
 	lookup   map[string]int
 	series   int
+	reserved *catalogLabelReservations
 }
 
 type frozenFamily struct {
-	descriptor Descriptor
-	labelSets  uint64
-	series     int
-	domain     *labelDomainState
+	descriptor    Descriptor
+	labelSets     uint64
+	series        int
+	domain        *labelDomainState
+	reservedBytes int
 }
 
 // DefaultLimits 业务作用：为启动期固定指标目录提供有限的族数量和展开时间序列预算。
@@ -53,7 +55,7 @@ func DefaultLimits() Limits {
 
 // NewCatalog 业务作用：整批审计中立指标语义、文本名称和最坏序列预算，再发布不可变目录。
 // 参数说明：
-// - families：固定族及其完整标签组合上限；重复项须定义、上限和原固定域身份完全相同才幂等。
+// - families：固定族及其完整标签组合上限；运行期组合须明确预留字节，重复项须定义、容量和标签权限完全相同。
 // - limits：正数且不超过默认硬上限，输入声明数量也受MaxFamilies约束。
 // 返回：按名称有序的原目录；无效声明、语义或展开名称冲突、容量不足时返回nil，不交付部分目录。
 func NewCatalog(families []FamilyConfig, limits Limits) (*Catalog, error) {
@@ -67,7 +69,8 @@ func NewCatalog(families []FamilyConfig, limits Limits) (*Catalog, error) {
 	names := make(map[string]struct{}, len(families))
 	for _, family := range families {
 		descriptor := family.Descriptor
-		if !validDescriptor(descriptor) || family.MaxLabelSets == 0 {
+		if !validDescriptor(descriptor) || family.MaxLabelSets == 0 || family.ReservedLabelBytes < 0 ||
+			family.ReservedLabelBytes > MaxSnapshotLabelBytes || family.ReservedLabelBytes != 0 && family.Domain != nil {
 			return nil, ErrInvalid
 		}
 		var domain *labelDomainState
@@ -84,7 +87,8 @@ func NewCatalog(families []FamilyConfig, limits Limits) (*Catalog, error) {
 		}
 		if index, found := state.lookup[descriptor.Name]; found {
 			existing := state.families[index]
-			if existing.labelSets != family.MaxLabelSets || existing.domain != domain || !sameDescriptor(existing.descriptor, descriptor) {
+			if existing.labelSets != family.MaxLabelSets || existing.domain != domain || existing.reservedBytes != family.ReservedLabelBytes ||
+				!sameDescriptor(existing.descriptor, descriptor) {
 				return nil, ErrConflict
 			}
 			continue
@@ -113,10 +117,11 @@ func NewCatalog(families []FamilyConfig, limits Limits) (*Catalog, error) {
 		series := int(family.MaxLabelSets) * cost
 		state.lookup[strings.Clone(descriptor.Name)] = len(state.families)
 		state.families = append(state.families, frozenFamily{
-			descriptor: copyDescriptor(descriptor),
-			labelSets:  family.MaxLabelSets,
-			series:     series,
-			domain:     domain,
+			descriptor:    copyDescriptor(descriptor),
+			labelSets:     family.MaxLabelSets,
+			series:        series,
+			domain:        domain,
+			reservedBytes: family.ReservedLabelBytes,
 		})
 		state.series += series
 	}
@@ -125,6 +130,11 @@ func NewCatalog(families []FamilyConfig, limits Limits) (*Catalog, error) {
 	})
 	for i, family := range state.families {
 		state.lookup[family.descriptor.Name] = i
+		if family.reservedBytes != 0 && state.reserved == nil {
+			state.reserved = &catalogLabelReservations{
+				families: make(map[int]*labelReservationState),
+			}
+		}
 	}
 	return &Catalog{state: state}, nil
 }

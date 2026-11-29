@@ -108,7 +108,7 @@ Family.LabelDomain交付同一原域的独立句柄；未绑定时返回nil且�
 
 FreezeSnapshot在每次采集都检查原固定域成员资格，域外值返回ErrSampleInvalid，
 即使单批样本数低于MaxLabelSets也不能逐次替换成请求、用户或任意key。
-Domain为nil时保留声明预算模式，不自动推断许可值，也不声称跨采集域已经封闭。
+运行期才登记的稳定业务维度可用 `FamilyConfig.ReservedLabelBytes` 与 `MaxLabelSets` 预留生命周期容量。每次完整快照通过后原子接纳新组合。暂时缺席的组合继续占用预算，超额时拒绝整次登记。该方式独占族名，可由采集器和固定部署身份投影使用。`Domain` 和 `ReservedLabelBytes` 均未声明时，目录只审计单批容量。
 
 ## 受检样本快照
 

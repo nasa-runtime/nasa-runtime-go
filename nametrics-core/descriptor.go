@@ -37,6 +37,8 @@ type FamilyConfig struct {
 	Descriptor   Descriptor
 	MaxLabelSets uint64
 	Domain       *LabelDomain
+	// ReservedLabelBytes 为运行期逐步出现且有限的标签组合预留生命周期字节数，与显式 Domain 互斥。
+	ReservedLabelBytes int
 }
 
 // validDescriptor 业务作用：把固定指标语义限制在可安全合并的名称、标签与有限有序分桶内。

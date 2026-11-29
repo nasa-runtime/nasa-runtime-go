@@ -36,7 +36,7 @@ func DefaultGroupLimits() GroupLimits {
 
 // NewGroup 业务作用：冻结原目录集合并审计完整公共命名空间，使多组件快照可在无歧义的合同内合并。
 // 参数说明：
-// - catalogs：每个原目录至多出现一次；同名族仅在定义相同且固定域互不相交时合并。
+// - catalogs：每个原目录至多出现一次；同名族仅在定义相同且固定域互不相交时合并，预留族须独占名称。
 // - limits：正数目录数量上限，最多256；目录与每族域预算分别完整生效。
 // 返回：独立合并组；目录无效、来源或标签重叠、语义冲突、容量不足均整体拒绝，不借用SQL或调用采集方。
 func NewGroup(catalogs []*Catalog, limits GroupLimits) (*Group, error) {
@@ -80,8 +80,13 @@ func NewGroup(catalogs []*Catalog, limits GroupLimits) (*Group, error) {
 					return nil, ErrCapacity
 				}
 				config := FamilyConfig{
-					Descriptor:   family.descriptor,
-					MaxLabelSets: family.labelSets,
+					Descriptor:         family.descriptor,
+					MaxLabelSets:       family.labelSets,
+					ReservedLabelBytes: family.reservedBytes,
+				}
+				if family.reservedBytes != 0 && (family.labelSets > uint64(limits.DomainLimits.MaxCombinations) ||
+					family.reservedBytes > limits.DomainLimits.MaxLabelBytes) {
+					return nil, ErrCapacity
 				}
 				if family.domain != nil {
 					if len(family.domain.values) > limits.DomainLimits.MaxCombinations || family.domain.labelBytes > limits.DomainLimits.MaxLabelBytes {
@@ -134,7 +139,7 @@ func NewGroup(catalogs []*Catalog, limits GroupLimits) (*Group, error) {
 
 // Catalog 业务作用：交付已合并目录的独立公开句柄，保留组内部的原合同绑定。
 // 参数说明: 无。
-// 返回：含合并固定域及完整最坏预算的目录；零值组返回ErrInvalid，重赋返回句柄不改变合并资格。
+// 返回：含合并标签域及完整最坏预算的目录；零值组返回ErrInvalid，重赋返回句柄不改变合并资格。
 func (g *Group) Catalog() (*Catalog, error) {
 	if g == nil || g.state == nil {
 		return nil, ErrInvalid

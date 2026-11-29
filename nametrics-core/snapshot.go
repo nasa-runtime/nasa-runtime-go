@@ -89,6 +89,7 @@ func (c *Catalog) FreezeSnapshot(ctx context.Context, samples []Sample, limits S
 	}
 	counts := make([]uint64, len(catalog.families))
 	seen := make(map[sampleKey]struct{}, len(samples))
+	var reservations []labelReservation
 	for _, sample := range samples {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -105,6 +106,7 @@ func (c *Catalog) FreezeSnapshot(ctx context.Context, samples []Sample, limits S
 		if !validSampleValue(sample, descriptor) || len(sample.Labels) != len(descriptor.LabelNames) {
 			return nil, ErrSampleInvalid
 		}
+		labelBytes := 0
 		for i, label := range sample.Labels {
 			if label.Name != descriptor.LabelNames[i] || len(label.Value) > MaxLabelValueBytes || !utf8.ValidString(label.Value) {
 				return nil, ErrSampleInvalid
@@ -113,6 +115,7 @@ func (c *Catalog) FreezeSnapshot(ctx context.Context, samples []Sample, limits S
 				return nil, ErrCapacity
 			}
 			state.labelBytes += len(label.Value)
+			labelBytes += len(label.Value)
 		}
 		key := sampleKey{
 			family: index,
@@ -133,11 +136,23 @@ func (c *Catalog) FreezeSnapshot(ctx context.Context, samples []Sample, limits S
 		}
 		counts[index]++
 		seen[key] = struct{}{}
+		if family.reservedBytes != 0 {
+			reservations = append(reservations, labelReservation{
+				key:   key,
+				bytes: labelBytes,
+			})
+		}
 		state.series += family.series / int(family.labelSets)
 		state.samples = append(state.samples, copySample(sample, descriptor))
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// 整个样本合同通过后才接纳新标签，以免损坏或超额快照消耗原目录的生命周期预算。
+	if len(reservations) != 0 {
+		if err := catalog.reserveLabels(ctx, reservations); err != nil {
+			return nil, err
+		}
 	}
 	return &Snapshot{state: state}, nil
 }

@@ -83,8 +83,8 @@ func NewCollector(config CollectorConfig) (*Collector, error) {
 			return nil, ErrInvalid
 		}
 		for _, family := range catalog.state.families {
-			if family.domain == nil {
-				// 周期采集必须在跨次读取中保持有限标签域，单批组合预算不能代替封闭值域。
+			if family.domain == nil && family.reservedBytes == 0 {
+				// 周期采集必须限制跨次组合，只有固定枚举或独占的生命周期预留能约束总值域。
 				return nil, ErrInvalid
 			}
 		}

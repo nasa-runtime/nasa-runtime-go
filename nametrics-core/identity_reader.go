@@ -35,9 +35,9 @@ func DefaultIdentityReaderConfig() IdentityReaderConfig {
 	}
 }
 
-// NewIdentityReader 业务作用：在采集前审计部署标签冲突，并为全部固定域建立只追加原身份的目标目录。
+// NewIdentityReader 业务作用：在采集前审计部署标签冲突，并为固定或预留域建立只追加原身份的目标目录。
 // 参数说明：
-// - config：原固定域读者、已冻结身份、可选进程身份及变换后的目录和每族域预算。
+// - config：原有界域读者、已冻结身份、可选进程身份及变换后的目录和每族域预算。
 // 返回：实现Reader的独立投影；冲突或超限整体拒绝，不覆盖来源标签、不调用数据采集或关闭读者。
 func NewIdentityReader(config IdentityReaderConfig) (*IdentityReader, error) {
 	if config.Reader == nil || config.Identity == nil || config.Identity.state == nil || config.DomainLimits.MaxCombinations < 1 || config.DomainLimits.MaxCombinations > MaxMetricSeries || config.DomainLimits.MaxLabelBytes < 1 || config.DomainLimits.MaxLabelBytes > MaxSnapshotLabelBytes {
@@ -77,7 +77,7 @@ func NewIdentityReader(config IdentityReaderConfig) (*IdentityReader, error) {
 	}
 	families := make([]FamilyConfig, 0, len(source.families))
 	for _, family := range source.families {
-		if family.domain == nil {
+		if family.domain == nil && family.reservedBytes == 0 {
 			return nil, ErrInvalid
 		}
 		descriptor := copyDescriptor(family.descriptor)
@@ -90,6 +90,19 @@ func NewIdentityReader(config IdentityReaderConfig) (*IdentityReader, error) {
 				return nil, ErrConflict
 			}
 			descriptor.LabelNames = append(descriptor.LabelNames, label.Name)
+		}
+		if family.reservedBytes != 0 {
+			if family.labelSets > uint64(config.DomainLimits.MaxCombinations) || family.reservedBytes > config.DomainLimits.MaxLabelBytes ||
+				family.labelSets > uint64((config.DomainLimits.MaxLabelBytes-family.reservedBytes)/identity.bytes) {
+				return nil, ErrCapacity
+			}
+			// 每个可能出现的组合都要携带固定身份，启动时预留完整变换成本，不能等真实标签出现后再扩大容量。
+			families = append(families, FamilyConfig{
+				Descriptor:         descriptor,
+				MaxLabelSets:       family.labelSets,
+				ReservedLabelBytes: family.reservedBytes + int(family.labelSets)*identity.bytes,
+			})
+			continue
 		}
 		if len(family.domain.values) > config.DomainLimits.MaxCombinations || family.domain.labelBytes > config.DomainLimits.MaxLabelBytes || family.labelSets > uint64((config.DomainLimits.MaxLabelBytes-family.domain.labelBytes)/identity.bytes) {
 			// 固定身份会在每个组合中实际占用字节，必须在展开前满足完整变换后的域预算。

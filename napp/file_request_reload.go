@@ -30,6 +30,7 @@ type FileConfigRequestStartupResources struct {
 	RedisLeaders       *RedisLeadersPlan
 	RedisSubscriptions *RedisSubscriptionsPlan
 	RedisPipelines     *RedisPipelinesPlan
+	RedisStreams       *RedisStreamsPlan
 }
 
 // FileConfigRequestReloader 将固定文件来源和材料解析连接到唯一受管请求发布槽。

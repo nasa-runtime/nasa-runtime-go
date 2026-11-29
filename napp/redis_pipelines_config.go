@@ -56,7 +56,7 @@ func (s *ConfigSnapshot) RedisPipelinesPlan(ctx context.Context) (*RedisPipeline
 			return nil, ErrRedisPipelinesPlan
 		}
 	}
-	count, err := redisDerivedDeclarationCount(ctx, s, len(fields))
+	count, err := redisDerivedDeclarationCount(ctx, s, redisPipelinesConfigPath, len(fields))
 	if err != nil {
 		return nil, err
 	}
@@ -88,11 +88,15 @@ func (s *ConfigSnapshot) RedisPipelinesPlan(ctx context.Context) (*RedisPipeline
 // 参数说明：
 // - ctx：当前启动配置读取范围。
 // - snapshot：启用计划应来自的同一配置快照。
-// - pipelines：微批原始声明数，包含停用项。
+// - selected：已经读出的固定声明段名称。
+// - count：该段原始声明数，包含停用项。
 // 返回：三类声明的总数，格式不正确或快照不可用时拒绝。
-func redisDerivedDeclarationCount(ctx context.Context, snapshot *ConfigSnapshot, pipelines int) (int, error) {
-	total := pipelines
-	for _, path := range []string{"redis_streams", "redis_proxies"} {
+func redisDerivedDeclarationCount(ctx context.Context, snapshot *ConfigSnapshot, selected string, count int) (int, error) {
+	total := count
+	for _, path := range []string{redisStreamsConfigPath, redisProxiesConfigPath, redisPipelinesConfigPath} {
+		if path == selected {
+			continue
+		}
 		config, exists, err := snapshot.Lookup(ctx, path)
 		if err != nil {
 			return 0, err

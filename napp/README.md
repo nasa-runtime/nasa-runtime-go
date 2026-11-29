@@ -240,6 +240,31 @@ redis_subscriptions:
 
 订阅临时断线时依赖状态为降级，Service 保持接流，完整重订阅后恢复原状态。处理器失败或收到超限正文时结束该订阅，关键任务随后关闭应用准入。应用停机等待实际消息工作和物理连接退出，再释放来源。将启动计划填入 `FileConfigRequestStartupResources.RedisSubscriptions` 后，配置变化需要重启。
 
+## 命名普通 Redis Stream
+
+```yaml
+redis_streams:
+  reports:
+    enabled: true
+    redis_ref: primary
+    stream: reports-events
+    config:
+      mode:
+        group:
+          group: reports-workers
+          consumer: reports-01
+          start: history
+      batch_size: 100
+      block_ms: 500
+      handler_timeout_ms: 30000
+      ack_policy: on_success
+    critical: true
+```
+
+`ConfigSnapshot.RedisStreamsPlan(ctx)` 读取固定计划。将业务处理器按计划名和物理事件字段名传入 `Initializer(handlers)`，每个启用计划需要一至 256 个处理器。省略来源时使用 `default`，缺少该名称时使用 `primary`。普通消费只运行在 Service。失去一个关键任务会撤销应用准入，可选任务只贡献降级。 `Application.RedisStream(name)` 提供原任务的只读活动观察。
+
+`config.mode` 可设为 `broadcast`，起点选择 `now`、`beginning` 或 `after` 加具体条目 ID。 `group` 模式使用组名称及消费者身份，`start` 只控制首次建组。组中失败的 `on_success` 条目保留在 PEL，原任务只继续领取新消息。原消费者在 Service 共同开放后才能读；停机取消实际回调并等待它真实结束。普通 Stream 与 Proxy 必须使用不同的消费组域。将启动计划填入 `FileConfigRequestStartupResources.RedisStreams` 后，配置变化需要重启。[普通 Stream 事件与确认](../nadis/README.md#普通-redis-stream-事件)
+
 ## 命名 Redis 自动微批
 
 ```yaml

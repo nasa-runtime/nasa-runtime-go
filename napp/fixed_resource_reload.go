@@ -143,6 +143,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.RedisStreams; plan != nil {
+		if plan.specs == nil {
+			return nil, ErrRedisStreamsPlan
+		}
+		// 原消费者身份、事件目录和 PEL 归属固定到启用阶段，不能让候选配置改写同代读取责任。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        redisStreamsConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

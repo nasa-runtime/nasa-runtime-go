@@ -94,6 +94,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	}
 	options.Routes = append([]naweb.AuthorizedRoute{}, options.Routes...)
 	usesModernCrypto := false
+	usesLegacyCrypto := false
 	for index := range options.Routes {
 		if declared := options.Routes[index].Bearer; declared != nil {
 			// 先固定路由专用认证器和条件，实际业务不能沿用宿主随后替换的身份来源。
@@ -109,6 +110,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 			options.Routes[index].Bearer = &bearer
 		}
 		if declared := options.Routes[index].LegacyAES; declared != nil {
+			usesLegacyCrypto = true
 			if declared.Runtime == nil {
 				return Component{}, naweb.ErrLegacyCryptoConfig
 			}
@@ -123,6 +125,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 			options.Routes[index].LegacyAES = &legacy
 		}
 		if declared := options.Routes[index].LegacyRSA; declared != nil {
+			usesLegacyCrypto = true
 			if declared.Runtime == nil {
 				return Component{}, naweb.ErrLegacyCryptoConfig
 			}
@@ -153,7 +156,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		options.ModernCrypto = nil
 	}
 	if options.CryptoMetrics != nil {
-		if !usesModernCrypto || len(options.CryptoMetrics.RouteIDs) > len(options.Routes) {
+		if (!usesModernCrypto && !usesLegacyCrypto) || len(options.CryptoMetrics.RouteIDs) > len(options.Routes) {
 			return Component{}, ErrAuthorizationComponent
 		}
 		options.CryptoMetrics = &AuthorizationCryptoMetricsOptions{

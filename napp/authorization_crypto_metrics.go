@@ -15,7 +15,7 @@ type AuthorizationCryptoMetricsOptions struct {
 
 type applicationCryptoMetricsReader struct {
 	gate   *Gate
-	reader *naweb.ModernCryptoMetricsReader
+	reader *naweb.CryptoMetricsReader
 }
 
 // publishAuthorizationCryptoMetrics 业务作用：把已准备的真实密码路由加入原应用的固定指标来源集合。
@@ -26,7 +26,7 @@ type applicationCryptoMetricsReader struct {
 // - routes：选中的规范路由模板或空列表。
 // 返回：指标源合规时登记成功；取消、停止或预算拒绝时不新增来源，不连接重放后端。
 func publishAuthorizationCryptoMetrics(ctx context.Context, scope *Scope, handler *naweb.AuthorizedHandler, routes []string) error {
-	reader, err := handler.ModernCryptoMetrics(routes...)
+	reader, err := handler.CryptoMetrics(routes...)
 	if err != nil {
 		return err
 	}

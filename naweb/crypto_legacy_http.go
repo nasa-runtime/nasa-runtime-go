@@ -204,10 +204,11 @@ func (route *legacyCryptoRoute) withDisableHeader(condition *LegacyDisableHeader
 // 业务作用：在确立路由前核对实际密钥资格、媒体合同和响应方法。
 // 参数说明:
 //   - route：已冻结的方法、请求媒体和业务模板。
+//   - stats：只属于该路由的固定指标槽。
 //   - next：取得解码后请求的原业务链。
 //
 // 返回：有效时返回等待授权调用的私有 handler，非法时不交付任何路由。
-func (policy legacyCryptoRoute) prepare(route Route, next http.Handler) (http.Handler, error) {
+func (policy legacyCryptoRoute) prepare(route Route, stats *cryptoRouteMetrics, next http.Handler) (http.Handler, error) {
 	if next == nil || (policy.encryptResponse && route.Method == http.MethodHead) {
 		return nil, ErrLegacyCryptoConfig
 	}
@@ -232,11 +233,11 @@ func (policy legacyCryptoRoute) prepare(route Route, next http.Handler) (http.Ha
 				return
 			}
 			if plain != nil {
-				next.ServeHTTP(writer, plain)
+				stats.serveLegacyHandler(writer, plain, next)
 				return
 			}
 		}
-		state.serve(writer, request, policy.encryptResponse, next)
+		state.serve(writer, request, policy.encryptResponse, stats, next)
 	}), nil
 }
 
@@ -247,16 +248,28 @@ func (policy legacyCryptoRoute) prepare(route Route, next http.Handler) (http.Ha
 //   - writer：当前网络响应出口。
 //   - request：原已授权 HTTP 请求。
 //   - encryptResponse：是否将业务响应 data 置入旧协议密文。
+//   - stats：本路由的实际处理结果及耗时槽。
 //   - next：原媒体检查及业务链。
 //
 // 返回：成功时执行一次业务，拒绝或响应封装失败时只发送固定公开错误。
-func (state *legacyCryptoRuntimeState) serve(writer http.ResponseWriter, request *http.Request, encryptResponse bool, next http.Handler) {
+func (state *legacyCryptoRuntimeState) serve(writer http.ResponseWriter, request *http.Request, encryptResponse bool, stats *cryptoRouteMetrics, next http.Handler) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(request.Context(), state.duration)
+	defer cancel()
+	outcome := cryptoMetricFailure
+	defer func() {
+		if outcome != cryptoMetricSuccess {
+			if outcome == cryptoMetricFailure && legacyCryptoDeadlineExceeded(ctx) {
+				outcome = cryptoMetricTimeout
+			}
+			stats.recordDirection(ctx, cryptoMetricDecrypt, outcome, start)
+		}
+	}()
 	if status := legacyCryptoHeaderStatus(request.Header); status != 0 {
+		outcome = cryptoMetricRejected
 		writeLegacyCryptoProblem(writer, status)
 		return
 	}
-	ctx, cancel := context.WithTimeout(request.Context(), state.duration)
-	defer cancel()
 	select {
 	case state.requests <- struct{}{}:
 		defer func() {
@@ -278,6 +291,9 @@ func (state *legacyCryptoRuntimeState) serve(writer http.ResponseWriter, request
 	defer state.memory.Release(weight)
 	raw, status := readCryptoEnvelope(ctx, writer, request, state.protocol.limits.MaxRequestEnvelopeBytes)
 	if status != 0 {
+		if status < http.StatusInternalServerError {
+			outcome = cryptoMetricRejected
+		}
 		writeLegacyCryptoProblem(writer, status)
 		return
 	}
@@ -287,10 +303,12 @@ func (state *legacyCryptoRuntimeState) serve(writer http.ResponseWriter, request
 		switch {
 		case errors.Is(err, ErrLegacyCryptoLimit):
 			status = http.StatusRequestEntityTooLarge
+			outcome = cryptoMetricRejected
 		case errors.Is(err, ErrLegacyCryptoKey):
 			status = http.StatusServiceUnavailable
 		default:
 			status = http.StatusBadRequest
+			outcome = cryptoMetricRejected
 		}
 		writeLegacyCryptoProblem(writer, status)
 		return
@@ -301,11 +319,45 @@ func (state *legacyCryptoRuntimeState) serve(writer http.ResponseWriter, request
 		return
 	}
 	business := cryptoJSONRequest(request, ctx, plaintext)
+	outcome = cryptoMetricSuccess
+	stats.recordDirection(ctx, cryptoMetricDecrypt, outcome, start)
 	if encryptResponse {
-		writeLegacyCryptoResponse(writer, business, exchange, next)
+		writeLegacyCryptoResponse(writer, business, exchange, stats, next)
 		return
 	}
-	next.ServeHTTP(writer, business)
+	stats.serveLegacyHandler(writer, business, next)
+}
+
+// serveLegacyHandler 记录只解密或经可信入口授权的明文业务。
+//
+// 业务作用：只在实际调用业务时统计业务耗时，明文路径不产生密码阶段计数。
+// 参数说明:
+//   - writer：原 HTTP 响应出口。
+//   - request：业务有权访问的原受限请求。
+//   - next：实际业务链。
+//
+// 返回：按原状态发送业务响应，并记录本次调用耗时。
+func (stats *cryptoRouteMetrics) serveLegacyHandler(writer http.ResponseWriter, request *http.Request, next http.Handler) {
+	start := time.Now()
+	defer func() {
+		stats.durations[cryptoMetricHandler].observe(time.Since(start))
+	}()
+	next.ServeHTTP(writer, request)
+}
+
+// legacyCryptoDeadlineExceeded 核对密码阶段是否实际越过原期限。
+//
+// 业务作用：真实连接可以先于上下文定时器报告期限届满，两个信号代表同一次超时。
+// 参数说明:
+//   - ctx：从本次网络请求派生的原截止上下文。
+//
+// 返回：明确到期时为真，提前取消或仍在期限内时为假。
+func legacyCryptoDeadlineExceeded(ctx context.Context) bool {
+	if err := ctx.Err(); err != nil {
+		return errors.Is(err, context.DeadlineExceeded)
+	}
+	deadline, exists := ctx.Deadline()
+	return exists && !time.Now().Before(deadline)
 }
 
 // legacyCryptoHeaderStatus 验证旧 AES 信封所需的唯一媒体及传输声明。
@@ -334,17 +386,18 @@ func legacyCryptoHeaderStatus(headers http.Header) int {
 	return 0
 }
 
-// writeLegacyCryptoResponse 隔离并封装需要旧 AES 响应的业务结果。
+// writeLegacyCryptoResponse 隔离并封装需要历史密码响应的业务结果。
 //
 // 业务作用：真实业务完成且 data 封装成功后才发布业务头和状态。
 // 参数说明:
 //   - writer：当前网络响应出口。
 //   - request：已解码且仍受原期限约束的业务请求。
 //   - exchange：持有实际打开原请求的同一密钥。
+//   - stats：只属于当前路由的业务与加密指标槽。
 //   - next：生成 BaseResponse 的原业务链。
 //
 // 返回：成功发布完整信封；业务异常、超时或封装失败时只发布固定故障。
-func writeLegacyCryptoResponse(writer http.ResponseWriter, request *http.Request, exchange *LegacyAESExchange, next http.Handler) {
+func writeLegacyCryptoResponse(writer http.ResponseWriter, request *http.Request, exchange *LegacyAESExchange, stats *cryptoRouteMetrics, next http.Handler) {
 	capture := &cryptoResponseCapture{
 		header: make(http.Header),
 		limit:  exchange.limits.MaxResponsePlaintextBytes,
@@ -353,17 +406,32 @@ func writeLegacyCryptoResponse(writer http.ResponseWriter, request *http.Request
 		clear(capture.body)
 	}()
 	// 业务写入私有缓冲，原 key 失效或业务失败时不会发布已写入的部分明文。
-	if !runCryptoHandler(capture, request, next) || capture.failed || request.Context().Err() != nil {
+	handlerStart := time.Now()
+	completed := runCryptoHandler(capture, request, next)
+	stats.durations[cryptoMetricHandler].observe(time.Since(handlerStart))
+	start := time.Now()
+	ctx := request.Context()
+	outcome := cryptoMetricFailure
+	defer func() {
+		if outcome == cryptoMetricFailure && legacyCryptoDeadlineExceeded(ctx) {
+			outcome = cryptoMetricTimeout
+		}
+		stats.recordDirection(ctx, cryptoMetricEncrypt, outcome, start)
+	}()
+	if !completed || capture.failed || ctx.Err() != nil {
 		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
 		return
 	}
 	body, err := exchange.SealResponse(capture.body, time.Now())
-	if err != nil || request.Context().Err() != nil {
+	if err != nil || ctx.Err() != nil {
 		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
 		return
 	}
+	// 先完成受限信封，再发布允许的业务头与状态，只有网络出口完整接收才计成功。
 	copyCryptoResponseHeaders(writer.Header(), capture.frozen)
-	writeCryptoWire(writer, capture.status, LegacyCryptoMediaType, body)
+	if writeCryptoWire(writer, capture.status, LegacyCryptoMediaType, body) {
+		outcome = cryptoMetricSuccess
+	}
 }
 
 // writeLegacyCryptoProblem 发送历史 AES 路由的公开失败结果。

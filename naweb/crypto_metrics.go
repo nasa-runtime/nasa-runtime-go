@@ -19,6 +19,7 @@ const (
 	cryptoMetricReplay   = "mapping_crypto_replay_total"
 	cryptoMetricDuration = "mapping_crypto_duration_seconds"
 	modernCryptoProtocol = "modern-v2"
+	legacyCryptoProtocol = "legacy-v1"
 )
 
 type cryptoMetricOutcome uint8
@@ -57,6 +58,7 @@ var cryptoMetricDirections = [...]string{"request", "response"}
 var cryptoMetricBounds = [...]float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
 
 type cryptoRouteMetrics struct {
+	protocol  string
 	response  bool
 	results   [cryptoMetricOutcomeCount]atomic.Uint64
 	crypto    [2][cryptoMetricOutcomeCount]atomic.Uint64

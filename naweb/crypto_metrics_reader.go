@@ -58,11 +58,37 @@ type ModernCryptoMetricsReader struct {
 	cells   []cryptoMetricCell
 }
 
-// ModernCryptoMetrics 业务作用：只从已安装的密码路由选择指标，并固定可导出系列的完整范围。
+// CryptoMetricsReader 为已安装的现代及历史密码端点提供统一指标。
+type CryptoMetricsReader = ModernCryptoMetricsReader
+
+// ModernCryptoMetrics 业务作用：只从已安装的现代密码路由选择指标，并固定可导出系列的完整范围。
 // 参数说明：
-// - routeIDs：可选的原规范 METHOD 和路由模板组合，省略时纳入本 handler 全部密码路由。
+// - routeIDs：可选的原规范 METHOD 和路由模板组合，省略时纳入本 handler 全部现代密码路由。
 // 返回：独立只读采集源。未知、重复或导出预算不足时拒绝，不影响路由或业务计数。
 func (handler *AuthorizedHandler) ModernCryptoMetrics(routeIDs ...string) (*ModernCryptoMetricsReader, error) {
+	return handler.cryptoMetricsReader(false, routeIDs)
+}
+
+// CryptoMetrics 从实际安装的密码路由选取统一指标。
+//
+// 业务作用：按相同的固定目录导出现代和历史协议的授权、执行与时延统计。
+// 参数说明:
+//   - routeIDs：选择的规范方法和模板，省略时包含全部已安装的密码路由。
+//
+// 返回：成功返回只读采集源；无效范围、重复标识或目录预算不足时返回错误。
+func (handler *AuthorizedHandler) CryptoMetrics(routeIDs ...string) (*CryptoMetricsReader, error) {
+	return handler.cryptoMetricsReader(true, routeIDs)
+}
+
+// cryptoMetricsReader 固定一次同路由目录的全部采样字段。
+//
+// 业务作用：让读者在安装时确认有限系列，并保持现代专用入口的协议边界。
+// 参数说明:
+//   - includeLegacy：是否将历史路由加入可选择的范围。
+//   - routeIDs：调用方给出的规范方法与模板列表。
+//
+// 返回：成功返回完整采样目录及只读采集源，非法路由选择或预算失败时返回错误。
+func (handler *AuthorizedHandler) cryptoMetricsReader(includeLegacy bool, routeIDs []string) (*CryptoMetricsReader, error) {
 	if handler == nil || handler.state == nil {
 		return nil, metrics.ErrInvalid
 	}
@@ -72,6 +98,11 @@ func (handler *AuthorizedHandler) ModernCryptoMetrics(routeIDs ...string) (*Mode
 	}
 	if len(routeIDs) == 0 {
 		routeIDs = slices.Sorted(maps.Keys(routes))
+		if !includeLegacy {
+			routeIDs = slices.DeleteFunc(routeIDs, func(id string) bool {
+				return routes[id].protocol != modernCryptoProtocol
+			})
+		}
 	}
 	seen := make(map[string]struct{}, len(routeIDs))
 	cells := make([]cryptoMetricCell, 0, len(routeIDs)*20)
@@ -81,7 +112,7 @@ func (handler *AuthorizedHandler) ModernCryptoMetrics(routeIDs ...string) (*Mode
 		}
 		seen[id] = struct{}{}
 		route := routes[id]
-		if route == nil {
+		if route == nil || (!includeLegacy && route.protocol != modernCryptoProtocol) {
 			return nil, metrics.ErrNotFound
 		}
 		cells = appendCryptoMetricCells(cells, id, route)
@@ -117,7 +148,7 @@ func (handler *AuthorizedHandler) ModernCryptoMetrics(routeIDs ...string) (*Mode
 	if err != nil {
 		return nil, err
 	}
-	return &ModernCryptoMetricsReader{
+	return &CryptoMetricsReader{
 		catalog: catalog,
 		cells:   cells,
 	}, nil
@@ -192,17 +223,20 @@ func appendCryptoMetricCells(cells []cryptoMetricCell, id string, route *cryptoR
 			}
 			cells = append(cells, cryptoMetricCell{
 				family:  cryptoMetricDirectionFamily,
-				values:  []string{id, modernCryptoProtocol, name, label},
+				values:  []string{id, route.protocol, name, label},
 				counter: &route.crypto[direction][outcome],
 			})
 		}
 	}
-	for outcome, label := range cryptoMetricReplayOutcomes {
-		cells = append(cells, cryptoMetricCell{
-			family:  cryptoMetricReplayFamily,
-			values:  []string{id, label},
-			counter: &route.replay[outcome],
-		})
+	if route.protocol == modernCryptoProtocol {
+		// 只有具有重放存储的实际路由能报告其结局，历史信封不分配该系列。
+		for outcome, label := range cryptoMetricReplayOutcomes {
+			cells = append(cells, cryptoMetricCell{
+				family:  cryptoMetricReplayFamily,
+				values:  []string{id, label},
+				counter: &route.replay[outcome],
+			})
+		}
 	}
 	for phase, label := range cryptoMetricPhases {
 		if cryptoMetricPhase(phase) == cryptoMetricEncrypt && !route.response {
@@ -210,7 +244,7 @@ func appendCryptoMetricCells(cells []cryptoMetricCell, id string, route *cryptoR
 		}
 		cells = append(cells, cryptoMetricCell{
 			family:    cryptoMetricDurationFamily,
-			values:    []string{id, modernCryptoProtocol, label},
+			values:    []string{id, route.protocol, label},
 			histogram: &route.durations[phase],
 		})
 	}

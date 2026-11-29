@@ -182,7 +182,7 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 密码运行时通过 `nalog` 记录拒绝、容量、重放来源、响应和就绪状态，按固定事件域限频。日志不包含租户、`kid`、`rid`、目标路径、密文、业务明文或存储错误正文。重放后端的恢复以实际操作确认，日志等待超出原期限时保留已提交的占位，并阻止该请求进入业务。
 
-`AuthorizedHandler.ModernCryptoMetrics()` 可以把密码路由交给 `nametrics-core` 的统一出口。它提供最终 HTTP 结果、请求解密与响应加密结果、重放占位和各实际阶段耗时。标签只使用安装时确定的方法、路由模板和固定协议类别。只解密的路由仅公布请求方向。若全体路由超出出口容量，可用规范的 `METHOD 路由模板` 显式选择要导出的路由。
+`AuthorizedHandler.CryptoMetrics()` 将现代与历史密码路由交给 `nametrics-core` 的统一出口。指标包含最终 HTTP 结果、已启用方向的密码结果和各实际阶段耗时。重放占位由启用重放的现代路由报告；`ModernCryptoMetrics()` 也可单独采集现代路由。标签使用安装时固定的方法、路由模板和协议类别。可用规范的 `METHOD 路由模板` 选择出口预算内的路由。
 
 ### 历史 AES 信封
 

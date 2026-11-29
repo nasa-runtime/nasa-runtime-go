@@ -229,23 +229,32 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		}
 		var cryptoMetric *cryptoRouteMetrics
 		if declaration := cryptoRoutes[index]; declaration != nil {
-			cryptoMetric = &cryptoRouteMetrics{response: declaration.EncryptResponse}
+			cryptoMetric = &cryptoRouteMetrics{
+				protocol: modernCryptoProtocol,
+				response: declaration.EncryptResponse,
+			}
 			// 只在已授权链内打开密文，并将认证明文交给原媒体检查和业务。
 			handler, err = cryptoRuntime.prepare(*declaration, route, cryptoMetric, handler)
 			if err != nil {
 				return nil, err
 			}
+		}
+		if declaration := legacyRoutes[index]; declaration != nil {
+			cryptoMetric = &cryptoRouteMetrics{
+				protocol: legacyCryptoProtocol,
+				response: declaration.encryptResponse,
+			}
+			// 历史信封只在外层授权通过后读取并解码，正常请求不能进入该业务入口。
+			handler, err = declaration.prepare(route, cryptoMetric, handler)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if cryptoMetric != nil {
 			if state.cryptoMetrics == nil {
 				state.cryptoMetrics = make(map[string]*cryptoRouteMetrics)
 			}
 			state.cryptoMetrics[id] = cryptoMetric
-		}
-		if declaration := legacyRoutes[index]; declaration != nil {
-			// 历史信封只在外层授权通过后读取并解码，正常请求不能进入该业务入口。
-			handler, err = declaration.prepare(route, handler)
-			if err != nil {
-				return nil, err
-			}
 		}
 		if config.Idempotency != nil {
 			handler = config.Idempotency.wrap(IdempotencyRoute{

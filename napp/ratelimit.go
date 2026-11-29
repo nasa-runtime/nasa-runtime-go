@@ -251,12 +251,25 @@ func redisRateLimitKey(namespace, subject string) string {
 		len(subject) > 0 && len(subject) <= maxRateLimitSubjectBytes && !strings.Contains(subject, ":") {
 		return namespace + ":" + subject
 	}
+	return rateLimitDigestPrefix + rateLimitDigest("", namespace, subject)
+}
+
+// rateLimitDigest 对配额来源的若干文本应用固定长度分界。
+//
+// 业务作用：使空值、分隔符与 UTF-8 字节组合保持跨端一致且不能改变字段边界。
+// 参数说明:
+//   - domain：固定散列用途；原 Redis 键合同使用空用途。
+//   - segments：按原协议顺序参与散列的文本。
+//
+// 返回：固定长度的小写 SHA-256 十六进制文本，不回传输入字节。
+func rateLimitDigest(domain string, segments ...string) string {
 	var length [16]byte
 	digest := sha256.New()
-	for _, segment := range [...]string{namespace, subject} {
+	_, _ = io.WriteString(digest, domain)
+	for _, segment := range segments {
 		binary.BigEndian.PutUint64(length[8:], uint64(len(segment)))
 		_, _ = digest.Write(length[:])
 		_, _ = io.WriteString(digest, segment)
 	}
-	return rateLimitDigestPrefix + hex.EncodeToString(digest.Sum(nil))
+	return hex.EncodeToString(digest.Sum(nil))
 }

@@ -362,6 +362,10 @@ redis_pipelines:
 
 默认 `RateLimitFailOpen` 在计量失败时放行，`RateLimitFailClosed` 在相同情形下拒绝并提供保守等待建议。脚本回包失去后可能已计数，SDK 不自动重发这类脚本。每次调用独立计量，不提供请求去重或退款。`Snapshot` 提供当前实例的后端故障和无效配置计数，不访问 Redis。到期后下一次命中创建新窗口。
 
+`NewDistributedRateLimit` 将提供方与窗口、上限和固定 HTTP 主体绑定。默认以实际连接 IP 计量。只有 `TrustedProxies` 授权的连接可以提交转发链，其余连接直接使用对端地址。`QuotaPrincipal` 和 `QuotaTenant` 应挂在认证之后，使用已经验证的主体与租户。`QuotaHeader` 需要唯一、至多 8 KiB 的可见 ASCII 凭据值，进入提供方前按头名和原值摘要。每个来源独立选择缺席时放行或拒绝，缺席拒绝返回 403，超额返回 429 且 `Retry-After` 按整秒向上取整。
+
+通过 `Middleware` 将边界放在原业务正文之前。配额已计量而原请求到期时保留计数，并停止进入业务。HTTP `Snapshot` 独立提供放行、拒绝与主体缺席计数。
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

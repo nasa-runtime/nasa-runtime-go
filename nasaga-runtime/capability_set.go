@@ -9,7 +9,8 @@ import (
 	"nasa/nabudget"
 )
 
-const maxStepCapabilities = 1024
+// MaxCapabilitySetMembers 是单副本租约批次的步骤数量上限。
+const MaxCapabilitySetMembers = 1024
 
 var (
 	ErrCapabilitySet        = errors.New("nasaga: invalid participant capability set")
@@ -46,7 +47,7 @@ type capabilitySetState struct {
 // - members：同一副本、origin、基础路径及结果通道的一至 1024 个能力，步骤键必须唯一，同一定义键共享一个 seal。
 // 返回：等待首次完整续租的执行门禁；配置或身份冲突时拒绝，不发送网络请求。
 func NewCapabilitySet(client *HTTPClient, members []HTTPCapability) (*CapabilitySet, error) {
-	if client == nil || client.transport == nil || len(members) == 0 || len(members) > maxStepCapabilities {
+	if client == nil || client.transport == nil || len(members) == 0 || len(members) > MaxCapabilitySetMembers {
 		return nil, ErrCapabilitySet
 	}
 	first := members[0].document

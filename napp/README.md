@@ -394,6 +394,12 @@ audit_sinks:
 
 使用 `NewFileConfigRequestReloaderWithStartupResources` 时，将已使用的审计计划填入 `FileConfigRequestStartupResources.AuditSinks`。整段 `audit_sinks` 绑定启动应用，后续修改驱动、来源或名称时要求重启。
 
+## Saga 参与方续租
+
+Service 可用 `NewSagaParticipantInitializer` 管理一个 HTTP 参与方副本。传入同一副本的 `HTTPCapability` 清单、拥有步骤的 Registry 签名身份和整轮请求期限。能力声明中的对外地址与路径应对应 Service 配置的命令入口。命令入口所在初始化器通过 `Requires` 声明 `SagaParticipantInitializer`，在准备时调用 `LookupSagaParticipant`，并在每次执行前使用 `Allows` 核对租户、流程版本、定义摘要和步骤。
+
+所有 Service 准备阶段完成后，应用才向 Registry 登记能力。应用以全部步骤收据的最早期限作为关键就绪证据，按剩余租期三分之一续租。登记失败撤销本地执行资格，退避一秒后重试；新的完整租约可恢复就绪。停止 Service 时撤销业务准入，取消并排干实际续租，再释放本应用拥有的 Registry 连接。`InitializerReadiness` 显示 `saga-participant` 的当前状态。
+
 ## 应用资源与业务准入
 
 通过 `Component` 显式装配资源、Runner 和 Scheduler。Redis、SQL 等资源在 Prepare 中创建并探测，在 Close 中关闭；一次性延迟、固定频率、固定延迟和 cron 任务共用 Runner 的有限执行容量。

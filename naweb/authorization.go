@@ -25,6 +25,7 @@ type AuthorizedRoute struct {
 	Crypto    *ModernCryptoRoute
 	LegacyAES *LegacyAESRoute
 	LegacyRSA *LegacyRSARoute
+	Bearer    *RouteBearerPolicy
 }
 
 type AuthorizationConfig struct {
@@ -157,6 +158,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	encryptedFlags := make([]bool, len(config.Routes))
 	cryptoRoutes := make([]*ModernCryptoRoute, len(config.Routes))
 	legacyRoutes := make([]*legacyCryptoRoute, len(config.Routes))
+	bearerRoutes := make([]routeBearerBinding, len(config.Routes))
 	var cryptoRuntime ModernCryptoRuntime
 	if config.ModernCrypto != nil {
 		cryptoRuntime = *config.ModernCrypto
@@ -164,6 +166,11 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	for index, route := range config.Routes {
 		routes[index], protectedFlags[index] = route.Route, route.Protected
 		encryptedFlags[index] = route.Encrypted
+		bearer, err := freezeRouteBearer(route.Bearer)
+		if err != nil {
+			return nil, err
+		}
+		bearerRoutes[index] = bearer
 		legacy, err := freezeLegacyCryptoRoute(route)
 		if err != nil {
 			return nil, err
@@ -188,7 +195,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	if config.OpenAPI != nil {
 		plan := *config.OpenAPI
 		// 文档只能绑定同一受检目录，不能用另一份方法、媒体或保护声明描述即将发布的业务树。
-		if !plan.matches(routes, protectedFlags, cryptoRoutes, legacyRoutes) {
+		if !plan.matches(routes, protectedFlags, cryptoRoutes, legacyRoutes, bearerRoutes) {
 			return nil, ErrOpenAPIInvalid
 		}
 		state.documentation = plan.state
@@ -216,6 +223,10 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	for index, route := range routes {
 		id := strings.Clone(coverage.Routes[index])
 		handler := handlers[index]
+		bearer, err := bearerRoutes[index].resolve(state.bearer)
+		if err != nil {
+			return nil, err
+		}
 		var cryptoMetric *cryptoRouteMetrics
 		if declaration := cryptoRoutes[index]; declaration != nil {
 			cryptoMetric = &cryptoRouteMetrics{response: declaration.EncryptResponse}
@@ -245,7 +256,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		}
 		// 外层认证和授权先裁决，未放行请求不能占用同一身份的持久幂等记录。
 		// 每个包装只持有受检的固定模板，扫描器路径及用户参数不能扩展策略身份或Observe状态。
-		handler = state.wrap(id, handler)
+		handler = state.wrap(id, bearer, handler)
 		if cryptoMetric != nil {
 			handler = cryptoMetric.wrap(handler)
 		}
@@ -310,18 +321,17 @@ func (h *AuthorizedHandler) ServeHTTP(writer http.ResponseWriter, request *http.
 // wrap 业务作用：为一个已审计路由固定身份并在同一请求帧上完成scope与未命中裁决。
 // 参数说明：
 // - routeID：本目录产生的固定METHOD模板。
+// - bearer：与实际路由同代冻结的认证要求、条件及固定校验器。
 // - next：已经准备的媒体及业务处理链。
 // 返回：可选Bearer认证先完成，再固定策略、主体与对象owner并裁决；拒绝不调用媒体或业务。
-func (s *authorizationState) wrap(routeID string, next http.Handler) http.Handler {
+func (s *authorizationState) wrap(routeID string, bearer routeBearerBinding, next http.Handler) http.Handler {
 	var observed atomic.Bool
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if s.bearer != nil {
-			authenticated, ok := s.bearer.state.authenticate(writer, request)
-			if !ok {
-				return
-			}
-			request = authenticated
+		authenticated, ok := bearer.authenticate(writer, request, routeID)
+		if !ok {
+			return
 		}
+		request = authenticated
 		view, err := s.policies.Snapshot()
 		if err != nil {
 			// 没有完整原帧时不能以空策略或Permit继续；先拒绝响应，再执行锁外诊断。

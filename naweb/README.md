@@ -95,6 +95,12 @@ Absent是认证头缺席，不证明请求没有来自其它受信认证层的�
 provider容量、普通失败与异常退出分别使用三个固定事件状态：前两类WARN、异常ERROR，后续候选INFO汇总抑制数；
 候选返回不表示最终交付或授权成功。
 
+### 路由专用认证与条件
+
+`AuthorizedRoute.Bearer` 可明确声明 `BearerPublic`、`BearerOptional` 或 `BearerRequired`，并选择路由专用认证器。需要认证而省略专用认证器时使用应用的默认认证器。缺少必需凭据返回 401，提供的可选凭据也必须通过同一验证。原作用域和对象授权继续根据同一请求的已验证主体裁决。
+
+`NewBearerRequirementCondition` 可为路由配置受信判定函数、显式可见头名、并发与等待上限。条件只读取有限请求元数据，只能收窄预先审计的身份要求。拒绝、超时和异常关闭请求，尚未退出的回调持续占用容量。OpenAPI 采用冻结的静态身份要求。
+
 ## 静态路由授权边界
 
 NewAuthorizedHandler接收AuthorizationConfig的完整Routes、原naauthz.PolicyRegistry、显式Unmatched与可选ObjectAuthorizer，

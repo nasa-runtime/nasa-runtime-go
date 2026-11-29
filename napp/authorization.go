@@ -95,6 +95,19 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	options.Routes = append([]naweb.AuthorizedRoute{}, options.Routes...)
 	usesModernCrypto := false
 	for index := range options.Routes {
+		if declared := options.Routes[index].Bearer; declared != nil {
+			// 先固定路由专用认证器和条件，实际业务不能沿用宿主随后替换的身份来源。
+			bearer := *declared
+			if bearer.Authenticator != nil {
+				provider := *bearer.Authenticator
+				bearer.Authenticator = &provider
+			}
+			if bearer.Condition != nil {
+				condition := *bearer.Condition
+				bearer.Condition = &condition
+			}
+			options.Routes[index].Bearer = &bearer
+		}
 		if declared := options.Routes[index].LegacyAES; declared != nil {
 			if declared.Runtime == nil {
 				return Component{}, naweb.ErrLegacyCryptoConfig

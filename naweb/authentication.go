@@ -30,7 +30,7 @@ type bearerState struct {
 	verified atomic.Uint64
 	absent   atomic.Uint64
 	rejected atomic.Uint64
-	faults   [2]nalog.EventGate
+	faults   [3]nalog.EventGate
 }
 
 type AuthenticationSnapshot struct {
@@ -85,7 +85,7 @@ func (a *BearerAuthenticator) Middleware(next http.Handler) (http.Handler, error
 	}
 	state := a.state
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		request, ok := state.authenticate(writer, request)
+		request, ok := state.authenticate(writer, request, false)
 		if !ok {
 			return
 		}
@@ -101,8 +101,9 @@ func (a *BearerAuthenticator) Middleware(next http.Handler) (http.Handler, error
 // 参数说明：
 // - writer：认证拒绝的固定响应出口。
 // - request：原HTTP请求，不读取正文或信任其它身份头。
-// 返回：缺席或成功时交付原或含已验证主体的请求；无效凭据401后false，不进入授权或业务。
-func (s *bearerState) authenticate(writer http.ResponseWriter, request *http.Request) (*http.Request, bool) {
+// - required：已审计路由是否要求本次请求必须提供 Bearer 凭据。
+// 返回：允许缺席或成功验证时交付原或含已验证主体的请求；必要凭据缺席或无效时发布401。
+func (s *bearerState) authenticate(writer http.ResponseWriter, request *http.Request, required bool) (*http.Request, bool) {
 	token, present, err := bearerToken(request.Header)
 	if err != nil {
 		s.reject(writer, request.Context(), 0)
@@ -110,6 +111,11 @@ func (s *bearerState) authenticate(writer http.ResponseWriter, request *http.Req
 	}
 	if !present {
 		incrementAuthorization(&s.absent)
+		if required {
+			// 必须来自本次 Bearer 验证的路由不能以缺席请求进入原授权链。
+			s.reject(writer, request.Context(), 2)
+			return nil, false
+		}
 		return request, true
 	}
 	if authenticationContextEnded(request.Context()) {
@@ -216,14 +222,19 @@ func bearerToken(headers http.Header) (string, bool, error) {
 // 参数说明：
 // - writer：当前响应出口。
 // - ctx：原请求的显式任务关联，不输出context或身份材料。
-// - category：零为头声明拒绝，一为token拒绝。
+// - category：零为头声明拒绝，一为凭据拒绝，二为必需凭据缺席。
 // 返回：累计拒绝并限频WARN，响应或日志实际返回之前仍属于原HTTP调用责任。
 func (s *bearerState) reject(writer http.ResponseWriter, ctx context.Context, category int) {
 	incrementAuthorization(&s.rejected)
-	writer.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+	challenge := `Bearer error="invalid_token"`
+	body := []byte(`{"type":"about:blank","title":"Unauthorized","status":401,"code":"invalid_token"}`)
+	if category == 2 {
+		challenge = "Bearer"
+		body = []byte(`{"type":"about:blank","title":"Unauthorized","status":401,"code":"auth_required"}`)
+	}
+	writer.Header().Set("WWW-Authenticate", challenge)
 	writer.Header().Set("Content-Type", "application/problem+json")
 	writer.WriteHeader(http.StatusUnauthorized)
-	body := []byte(`{"type":"about:blank","title":"Unauthorized","status":401,"code":"invalid_token"}`)
 	n, err := writer.Write(body)
 	if err != nil || n != len(body) {
 		if event := authenticationWriteFault.Failure(); event.Emit {

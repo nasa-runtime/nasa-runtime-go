@@ -54,6 +54,7 @@ type openAPIRouteFact struct {
 	protected bool
 	crypto    *ModernCryptoRoute
 	legacy    legacyCryptoOpenAPIFact
+	bearer    routeBearerBinding
 }
 
 // NewOpenAPIPlan 业务作用：从同一原静态目录派生完整文档声明，并在任何日志前校验和冻结全部业务材料。
@@ -108,6 +109,11 @@ func NewOpenAPIPlan(routes []AuthorizedRoute, config OpenAPIConfig) (plan *OpenA
 			produces:  route.Produces,
 			protected: routes[index].Protected,
 		}
+		bearer, err := freezeRouteBearer(routes[index].Bearer)
+		if err != nil {
+			return nil, ErrOpenAPIInvalid
+		}
+		state.facts[index].bearer = bearer
 		contract := naopenapi.RouteContract{
 			Method:              route.Method,
 			Path:                route.Path,
@@ -118,7 +124,7 @@ func NewOpenAPIPlan(routes []AuthorizedRoute, config OpenAPIConfig) (plan *OpenA
 			SuccessStatus:       operation.SuccessStatus,
 			AdditionalResponses: operation.AdditionalResponses,
 			Streaming:           operation.Streaming,
-			AuthRequired:        routes[index].Protected,
+			AuthRequired:        routes[index].Protected || bearer.declared == BearerRequired,
 		}
 		if route.Consumes != "" {
 			media := route.Consumes
@@ -217,6 +223,7 @@ func (p OpenAPIPlan) CheckRoutes(routes []AuthorizedRoute) error {
 	protected := make([]bool, len(routes))
 	crypto := make([]*ModernCryptoRoute, len(routes))
 	legacy := make([]*legacyCryptoRoute, len(routes))
+	bearer := make([]routeBearerBinding, len(routes))
 	for index, route := range routes {
 		descriptions[index], protected[index] = route.Route, route.Protected
 		crypto[index] = route.Crypto
@@ -225,12 +232,17 @@ func (p OpenAPIPlan) CheckRoutes(routes []AuthorizedRoute) error {
 			return ErrOpenAPIInvalid
 		}
 		legacy[index] = configured
+		frozen, err := freezeRouteBearer(route.Bearer)
+		if err != nil {
+			return ErrOpenAPIInvalid
+		}
+		bearer[index] = frozen
 	}
 	descriptions, err := validateRoutes(descriptions)
 	if err != nil {
 		return err
 	}
-	if !p.matches(descriptions, protected, crypto, legacy) {
+	if !p.matches(descriptions, protected, crypto, legacy, bearer) {
 		return ErrOpenAPIInvalid
 	}
 	return nil
@@ -242,9 +254,11 @@ func (p OpenAPIPlan) CheckRoutes(routes []AuthorizedRoute) error {
 // - protected：与原目录同序的静态保护声明。
 // - crypto：与原目录同序的端点密码声明。
 // - legacy：与原目录同序的历史协议、算法和响应方向。
+// - bearer：各路由静态认证要求和条件。
 // 返回：所有固定事实逐项相同才true，不比较handler实现或推断DTO执行语义。
-func (p OpenAPIPlan) matches(routes []Route, protected []bool, crypto []*ModernCryptoRoute, legacy []*legacyCryptoRoute) bool {
-	if p.state == nil || len(routes) != len(p.state.facts) || len(protected) != len(routes) || len(crypto) != len(routes) || len(legacy) != len(routes) {
+func (p OpenAPIPlan) matches(routes []Route, protected []bool, crypto []*ModernCryptoRoute, legacy []*legacyCryptoRoute, bearer []routeBearerBinding) bool {
+	if p.state == nil || len(routes) != len(p.state.facts) || len(protected) != len(routes) ||
+		len(crypto) != len(routes) || len(legacy) != len(routes) || len(bearer) != len(routes) {
 		return false
 	}
 	for index, route := range routes {
@@ -256,6 +270,9 @@ func (p OpenAPIPlan) matches(routes []Route, protected []bool, crypto []*ModernC
 			return false
 		}
 		if legacyCryptoFact(legacy[index]) != fact.legacy {
+			return false
+		}
+		if bearer[index] != fact.bearer {
 			return false
 		}
 	}
@@ -271,7 +288,7 @@ func (s *openAPIState) generate(snapshot *naauthz.DecisionSnapshot) (*naopenapi.
 	for index := range contracts {
 		fact := s.facts[index]
 		decision := snapshot.Decide(fact.method+" "+fact.path, nil)
-		contracts[index].AuthRequired = fact.protected || decision.Matched
+		contracts[index].AuthRequired = fact.protected || fact.bearer.declared == BearerRequired || decision.Matched
 	}
 	return naopenapi.GenerateWithLimits(s.title, s.version, contracts, s.limits)
 }

@@ -156,7 +156,6 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	encryptedFlags := make([]bool, len(config.Routes))
 	cryptoRoutes := make([]*ModernCryptoRoute, len(config.Routes))
 	legacyRoutes := make([]*LegacyAESRoute, len(config.Routes))
-	hasLegacyAES := false
 	var cryptoRuntime ModernCryptoRuntime
 	if config.ModernCrypto != nil {
 		cryptoRuntime = *config.ModernCrypto
@@ -174,7 +173,6 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 			declaration.Runtime = &runtime
 			legacyRoutes[index] = &declaration
 			encryptedFlags[index] = true
-			hasLegacyAES = true
 		}
 		if route.Crypto != nil {
 			if cryptoRuntime.state == nil {
@@ -190,13 +188,9 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		return nil, err
 	}
 	if config.OpenAPI != nil {
-		// 普通 JSON 文档不能描述仍包在旧信封中的业务正文，目录缺少对应媒体合同前拒绝发布。
-		if hasLegacyAES {
-			return nil, ErrOpenAPIInvalid
-		}
 		plan := *config.OpenAPI
 		// 文档只能绑定同一受检目录，不能用另一份方法、媒体或保护声明描述即将发布的业务树。
-		if !plan.matches(routes, protectedFlags, cryptoRoutes) {
+		if !plan.matches(routes, protectedFlags, cryptoRoutes, legacyRoutes) {
 			return nil, ErrOpenAPIInvalid
 		}
 		state.documentation = plan.state

@@ -186,6 +186,8 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 使用 `NewLegacyAESRuntime` 为实际 HTTP 处理配置共享内存、并发和截止时间。在 `AuthorizedRoute.LegacyAES` 显式引用该运行时，按路由选择 `EncryptResponse`。授权通过后才读取信封，已接纳的业务即使超时也会持有资源到实际退出。端点支持 `application/json` 的 charset 参数。
 
+同一目录的 OpenAPI 公布旧 AES 的请求信封、按需加密的 `BaseResponse.data` 及公开失败结构。业务 DTO 仍通过明文 schema 引用保留。双向路由要求能发送完整的 JSON 响应。
+
 历史 AES ECB 信封没有协议级认证或重放保护。端点认证和授权由应用负责。Web 认证加密路由继续使用 modern-v2。
 
 ## 同目录 OpenAPI

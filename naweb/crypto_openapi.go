@@ -107,7 +107,7 @@ func applyModernCryptoOpenAPI(policy ModernCryptoRoute, contract *naopenapi.Rout
 			responses = append(responses, response)
 			continue
 		}
-		addModernCryptoFailureMedia(&responses[index], plain, failure)
+		addCryptoFailureMedia(&responses[index], plain, failure, "NasaWebModernCryptoFailureWith_")
 	}
 	if _, exists := indexByStatus[http.StatusInternalServerError]; !exists && policy.EncryptResponse {
 		responses = append(responses, naopenapi.ResponseContract{
@@ -121,20 +121,21 @@ func applyModernCryptoOpenAPI(policy ModernCryptoRoute, contract *naopenapi.Rout
 	return nil
 }
 
-// addModernCryptoFailureMedia 业务作用：在同一状态保留原业务报文并加入密码边界的普通错误表示。
+// addCryptoFailureMedia 业务作用：在同一状态保留原业务报文并加入密码边界的普通错误表示。
 // 参数说明：
 // - response：已冻结到本次文档候选的原业务状态。
 // - media：密码边界发送固定错误的媒体类型。
 // - failure：固定错误的公开 schema。
+// - namespace：只用于本协议生成的联合 schema 名称前缀。
 // 返回：候选包含同媒体的 schema 联合或独立媒体项，原宿主声明不被改写。
-func addModernCryptoFailureMedia(response *naopenapi.ResponseContract, media string, failure *naopenapi.SchemaContract) {
+func addCryptoFailureMedia(response *naopenapi.ResponseContract, media string, failure *naopenapi.SchemaContract, namespace string) {
 	if response.MediaType != nil && *response.MediaType == media {
-		response.Schema = mergeModernCryptoFailureSchema(response.Schema, failure)
+		response.Schema = mergeCryptoFailureSchema(response.Schema, failure, namespace)
 		return
 	}
 	for i, entry := range response.AdditionalMedia {
 		if entry.MediaType == media {
-			response.AdditionalMedia[i].Schema = mergeModernCryptoFailureSchema(entry.Schema, failure)
+			response.AdditionalMedia[i].Schema = mergeCryptoFailureSchema(entry.Schema, failure, namespace)
 			return
 		}
 	}
@@ -144,18 +145,19 @@ func addModernCryptoFailureMedia(response *naopenapi.ResponseContract, media str
 	})
 }
 
-// mergeModernCryptoFailureSchema 业务作用：在同一媒体键上表达两种同时可出现的业务和协议错误结构。
+// mergeCryptoFailureSchema 业务作用：在同一媒体键上表达两种同时可出现的业务和协议错误结构。
 // 参数说明：
 // - original：业务原 schema，缺席表示未约束同一媒体中的正文。
 // - failure：固定密码边界错误 schema。
+// - namespace：联合名称使用的协议前缀，避免不同协议覆盖同一文档定义。
 // 返回：已有任意正文声明保持原语义；两个显式结构通过 anyOf 合并并参与相同预算。
-func mergeModernCryptoFailureSchema(original, failure *naopenapi.SchemaContract) *naopenapi.SchemaContract {
+func mergeCryptoFailureSchema(original, failure *naopenapi.SchemaContract, namespace string) *naopenapi.SchemaContract {
 	if original == nil {
 		return nil
 	}
 	digest := sha256.Sum256([]byte(original.JSONSchema))
 	return &naopenapi.SchemaContract{
-		Name:       "NasaWebModernCryptoFailureWith_" + hex.EncodeToString(digest[:]),
+		Name:       namespace + hex.EncodeToString(digest[:]),
 		JSONSchema: `{"anyOf":[` + original.JSONSchema + `,` + failure.JSONSchema + `]}`,
 	}
 }

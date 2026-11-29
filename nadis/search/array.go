@@ -18,8 +18,7 @@ import (
 //     ——持久化协议，见 DocMeta）；所有桶 key 共享 {body} hash tag 必落同 slot，跨桶操作用 Lua
 //     一次 RTT 扫全桶且不触发 CROSSSLOT。
 //
-// 5 个 Lua 脚本逐字节照搬 Rust array.rs（与 Java/Rust 进程共享 server 端脚本缓存，SHA1 一致）。
-// go-redis 的 redis.Script 内建 EVALSHA→NOSCRIPT fallback（对照 Rust redis::Script）。
+// Lua 把数组检查和写入放在 Redis 的同一次执行中。脚本执行错误不会撤销已完成的命令。
 //
 // ⚠ Dragonfly 不支持 `$[?()]` JSONPath 谓词——本模块仅在 Redis Stack（RedisJSON 支持 filter）可用，
 // 否则 find/remove/count_in_array 失效。优先用 HASH/JSON 模式（见 doc.go 兼容说明）。
@@ -28,10 +27,13 @@ import (
 // 业务改了 array key 字段值再保存，旧 key 里旧子文档不会被清（跨 key/slot，CROSSSLOT 阻拦），
 // 必须先显式 RemoveSubDoc(旧 parts) 再 Save。
 
-// ───────────────────────── 5 个 Lua（逐字节照搬 Rust array.rs）─────────────────────────
-
 // initOrAppend：key 不存在则 JSON.SET 初始化 array，否则 JSON.ARRAPPEND 追加。单 key，多 value。
-const initOrAppend = `if redis.call('EXISTS', KEYS[1]) == 0 then
+const initOrAppend = `-- 非数组根可能让追加返回空结果，先核对类型才能确认实际写入。
+local root_type = redis.call('JSON.TYPE', KEYS[1])
+if root_type and root_type ~= 'array' then
+  return redis.error_reply('ARRAY root must be an array')
+end
+if redis.call('EXISTS', KEYS[1]) == 0 then
   redis.call('JSON.SET', KEYS[1], '$', '[' .. table.concat(ARGV, ',') .. ']')
 else
   for i = 1, #ARGV do
@@ -43,7 +45,12 @@ return #ARGV
 
 // replaceOrAppend：先 JSON.DEL 旧子文档（若 key 存在），再判 key 是否还在，不在则 SET 初始化，在则 ARRAPPEND。
 // ARGV[1]=idFilter，ARGV[2]=新子文档 JSON。
-const replaceOrAppend = `if redis.call('EXISTS', KEYS[1]) == 1 then
+const replaceOrAppend = `-- 必须在删除前拒绝非数组根，避免过滤器删除普通对象的成员。
+local root_type = redis.call('JSON.TYPE', KEYS[1])
+if root_type and root_type ~= 'array' then
+  return redis.error_reply('ARRAY root must be an array')
+end
+if redis.call('EXISTS', KEYS[1]) == 1 then
   redis.call('JSON.DEL', KEYS[1], ARGV[1])
 end
 if redis.call('EXISTS', KEYS[1]) == 0 then
@@ -146,7 +153,7 @@ func (o *JsonArrayOps[T]) Meta() *DocMeta { return o.meta }
 //   - ctx：本次 Redis 操作的取消和期限。
 //   - doc：提供分组、子文档 ID 与持久正文的业务对象。
 //
-// 返回：Redis 确认追加时成功；正文身份不一致时拒绝写入，其余错误可能需要回读确认。
+// 返回：Redis 确认追加时成功；正文身份或物理根类型不符合约定时拒绝写入，其余错误可能需要回读确认。
 func (o *JsonArrayOps[T]) Save(ctx context.Context, doc *T) error {
 	key, body, _, err := o.keyAndBody(doc)
 	if err != nil {
@@ -165,7 +172,7 @@ func (o *JsonArrayOps[T]) Save(ctx context.Context, doc *T) error {
 //   - ctx：本次 Redis 操作的取消和期限。
 //   - doc：提供分组、子文档 ID 与持久正文的业务对象。
 //
-// 返回：Redis 确认替换或追加时成功；正文身份不一致时保留旧文档，其余错误可能需要回读确认。
+// 返回：Redis 确认替换或追加时成功；正文身份或物理根类型不符合约定时保留旧值，其余错误可能需要回读确认。
 func (o *JsonArrayOps[T]) SaveOrReplace(ctx context.Context, doc *T) error {
 	key, body, id, err := o.keyAndBody(doc)
 	if err != nil {
@@ -210,7 +217,8 @@ func (o *JsonArrayOps[T]) SaveAll(ctx context.Context, docs []T) (int, error) {
 		for i, b := range bodies {
 			argv[i] = b
 		}
-		cmds = append(cmds, o.scInitOrAppend.Run(ctx, pipe, []string{key}, argv...))
+		// 流水线提交后才能看到 NOSCRIPT，直接发送脚本以支持冷节点，避免重放已有副作用的分组。
+		cmds = append(cmds, o.scInitOrAppend.Eval(ctx, pipe, []string{key}, argv...))
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		for _, c := range cmds {

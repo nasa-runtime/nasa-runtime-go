@@ -79,17 +79,6 @@ func (r *streamRESP) value(header streamRESPHeader) ([]byte, bool) {
 	return body, true
 }
 
-// nextValue 业务作用：从顺序协议取出一个必须为字符串的字段，不把整数等其它类型强制转换为文字。
-// 参数说明：无。
-// 返回：原始字节和是否满足完整字符串格式。
-func (r *streamRESP) nextValue() ([]byte, bool) {
-	header, ok := r.header()
-	if !ok {
-		return nil, false
-	}
-	return r.value(header)
-}
-
 // parseStreamRead 业务作用：确认单来源的 Redis Stream 回执，保留字段顺序和重复项。
 // 参数说明：
 // - raw：未经 map 转换的完整 RESP2 或 RESP3 回复。
@@ -99,6 +88,19 @@ func (r *streamRESP) nextValue() ([]byte, bool) {
 // - history：允许历史 PEL 读取中的条目正文已经删除。
 // 返回：全部来源、顺序、数量和字段完成检验后的记录。任一异常拒绝整批，不产生确认权。
 func parseStreamRead(raw []byte, expected, cursor string, count int, history bool) ([]StreamEntry, error) {
+	return parseStreamReadFields(raw, expected, cursor, count, history, false)
+}
+
+// parseStreamReadFields 业务作用：以普通事件字段或 Proxy 原始字段规则校验整批单来源读取。
+// 参数说明：
+// - raw：Redis 完整的原始响应。
+// - expected：命令绑定的唯一流。
+// - cursor：排他下界或协议游标。
+// - count：当前条数上限。
+// - history：是否允许历史 PEL 的空正文。
+// - proxy：是否使用 Proxy 的原始二进制字段与 Bulk String 线路。
+// 返回：整批已复验的有序记录，原形状不符时拒绝交付。
+func parseStreamReadFields(raw []byte, expected, cursor string, count int, history, proxy bool) ([]StreamEntry, error) {
 	protocol := streamRESP{data: raw}
 	top, ok := protocol.header()
 	if !ok {
@@ -127,7 +129,7 @@ func parseStreamRead(raw []byte, expected, cursor string, count int, history boo
 			return nil, newErr(KindCodec, "Stream 回复的来源结构无效")
 		}
 	}
-	source, ok := protocol.nextValue()
+	source, ok := protocol.nextField(proxy)
 	if !ok || string(source) != expected {
 		return nil, newErr(KindCodec, "Stream 回复与读取来源不一致")
 	}
@@ -148,13 +150,13 @@ func parseStreamRead(raw []byte, expected, cursor string, count int, history boo
 		if !ok || !array || pair != 2 {
 			return nil, newErr(KindCodec, "Stream 条目结构无效")
 		}
-		rawID, ok := protocol.nextValue()
+		rawID, ok := protocol.nextField(proxy)
 		id := string(rawID)
 		millis, seq, idOK := streamIDParts(id)
 		if !ok || !idOK || millis < prevMillis || millis == prevMillis && seq <= prevSeq {
 			return nil, newErr(KindCodec, "Stream 条目身份未严格递增")
 		}
-		fields, err := protocol.fields(history)
+		fields, err := protocol.fields(history, proxy)
 		if err != nil {
 			return nil, err
 		}
@@ -174,8 +176,9 @@ func parseStreamRead(raw []byte, expected, cursor string, count int, history boo
 // fields 业务作用：按协议读取事件名与字节正文，只让历史 PEL 的已删除记录保留空字段。
 // 参数说明：
 // - history：当前命令是否显式重读消费者的历史待确认记录。
+// - proxy：是否使用 Proxy 的原始二进制字段名及 Bulk String 规则。
 // 返回：有序事件字段。正常条目必须含非空且成对的字段数组。
-func (r *streamRESP) fields(history bool) ([]StreamField, error) {
+func (r *streamRESP) fields(history, proxy bool) ([]StreamField, error) {
 	head, ok := r.header()
 	if ok && history && head.absent() {
 		return nil, nil
@@ -186,9 +189,9 @@ func (r *streamRESP) fields(history bool) ([]StreamField, error) {
 	}
 	fields := make([]StreamField, 0, size/2)
 	for index := 0; index < size; index += 2 {
-		event, eventOK := r.nextValue()
-		body, bodyOK := r.nextValue()
-		if !eventOK || !utf8.Valid(event) || !bodyOK {
+		event, eventOK := r.nextField(proxy)
+		body, bodyOK := r.nextField(proxy)
+		if !eventOK || !proxy && !utf8.Valid(event) || !bodyOK {
 			return nil, newErr(KindCodec, "Stream 事件字段或原始正文无效")
 		}
 		fields = append(fields, StreamField{
@@ -197,4 +200,16 @@ func (r *streamRESP) fields(history bool) ([]StreamField, error) {
 		})
 	}
 	return fields, nil
+}
+
+// nextField 业务作用：保留字段的 Redis 原类型，Proxy 只认可实际的二进制字符串回复。
+// 参数说明：
+// - bulkOnly：为真时只接收 Bulk String。
+// 返回：字段的原始字节和是否满足要求的物理类型。
+func (r *streamRESP) nextField(bulkOnly bool) ([]byte, bool) {
+	header, ok := r.header()
+	if !ok || bulkOnly && header.kind != '$' {
+		return nil, false
+	}
+	return r.value(header)
 }

@@ -2,6 +2,7 @@ package nadis
 
 import (
 	"context"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -88,10 +89,12 @@ func (c ProxyConfig) Validate(stream, group string, offset ProxyStartOffset) err
 
 // PreparedProxy 持有已确认的固定共享组。准备只建立组，消费与回收另行开放。
 type PreparedProxy struct {
-	source redis.UniversalClient
-	stream string
-	group  string
-	config ProxyConfig
+	source  redis.UniversalClient
+	stream  string
+	group   string
+	config  ProxyConfig
+	mu      sync.Mutex
+	started bool
 }
 
 // PrepareProxy 业务作用：在确切来源上准备共享 Stream 和消费组，尚不启动任何领取任务。

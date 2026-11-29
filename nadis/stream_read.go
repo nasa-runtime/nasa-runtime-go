@@ -188,6 +188,24 @@ func stopStreamReaderOnCancel(ctx context.Context, reader *redis.Client) (func()
 // 返回：原有序记录和事件字段，异常整个批次都不交付给调用者。
 func readStreamRecords(ctx context.Context, node redis.UniversalClient, cluster *redis.ClusterClient, stream, cursor string,
 	count int, block time.Duration, group, consumer string) ([]StreamEntry, error) {
+	return readStreamRecordsWith(ctx, node, cluster, stream, cursor, count, block, group, consumer, false)
+}
+
+// readStreamRecordsWith 业务作用：复用原生 Redis 单流读取，并根据领域协议验明整个批次的字段。
+// 参数说明：
+// - ctx：原阅读与网络预算。
+// - node：负责本次物理读取的客户端。
+// - cluster：可选独立后续拓扑刷新来源。
+// - stream：唯一物理来源。
+// - cursor：当前协议游标。
+// - count：实际请求的最大记录数。
+// - block：允许的 Redis 阻塞时间。
+// - group：消费组读取的确切分组。
+// - consumer：对应消费者。
+// - proxy：启用 Proxy 对二进制字段的线协议。
+// 返回：只有完整来源、数量与身份均核对成功才交付记录。
+func readStreamRecordsWith(ctx context.Context, node redis.UniversalClient, cluster *redis.ClusterClient, stream, cursor string,
+	count int, block time.Duration, group, consumer string, proxy bool) ([]StreamEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, &NedisError{
 			Kind:    KindNotExecuted,
@@ -215,7 +233,14 @@ func readStreamRecords(ctx context.Context, node redis.UniversalClient, cluster 
 		}
 		return nil, err
 	}
-	rows, err := parseStreamRead(raw.Bytes(), stream, cursor, count, group != "" && cursor != ">")
+	history := group != "" && cursor != ">"
+	var rows []StreamEntry
+	var err error
+	if proxy {
+		rows, err = parseStreamReadFields(raw.Bytes(), stream, cursor, count, history, true)
+	} else {
+		rows, err = parseStreamRead(raw.Bytes(), stream, cursor, count, history)
+	}
 	refreshStreamRoute(ctx, cluster, err)
 	return rows, err
 }

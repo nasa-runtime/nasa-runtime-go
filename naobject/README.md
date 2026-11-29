@@ -24,6 +24,8 @@ S3 adapter 的 `Init()` 处理已有分片配置和恢复清理，构造成功�
 
 `Upload(ctx, data, filename, prefixPath, postfixPath, prefixName)` 和 `UploadParam` 上传完整内容；`ChunkUpload` 登记分片，`ChunkUploadedNumbers` 查询进度，`ChunkMerge` 合并。
 
+NFS 分片使用从 1 到总片数的规范十进制序号。同一上传计划中的各片使用一致的总数。合并前读取缓存序号，只有序号列表完整覆盖原计划时才开始写目标文件。
+
 `OssConfig` 控制分片缓存位置、保留时间、图片压缩和视频类型。`S3Config` 控制 Schema、Endpoint、BucketName、Domain 与 ChunkPath；认证和 SDK 重试由注入客户端负责。JSON 解码会应用对应配置默认值，直接构造 Go 零值不等于同样的默认配置。
 
 明确设置受控 ChunkPath、目标目录和生命周期。视频取帧依赖宿主可执行的 `ffmpeg`，其 CPU、进程和磁盘使用由宿主限制。图片边界见 [naimg](../naimg/README.md)。

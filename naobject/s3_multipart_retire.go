@@ -12,7 +12,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// S3MultipartRetirement 标识已核对物理缺席且永久退役的原远端上传。
+// S3MultipartRetirement 标识已核对物理缺席且永久退役的原计划。
+// UploadID 为空表示原预约未取得任何远端创建权。
 type S3MultipartRetirement struct {
 	Key      ObjectKey
 	UploadID string
@@ -26,6 +27,18 @@ end
 local state = redis.call("HGET", KEYS[1], "state")
 local upload = redis.call("HGET", KEYS[1], "upload")
 if not upload then
+    if redis.call("HLEN", KEYS[1]) == 3 then
+        if state == "RETIRED" then
+            return {"RETIRED_UNSTARTED"}
+        end
+        if state == "RESERVED" then
+            redis.call("HSET", KEYS[1], "state", "RETIRING_UNSTARTED")
+            return {"VERIFY_UNSTARTED"}
+        end
+        if state == "RETIRING_UNSTARTED" then
+            return {"VERIFY_UNSTARTED"}
+        end
+    end
     return {"CONFLICT"}
 end
 if state == "RETIRED" then
@@ -82,11 +95,28 @@ end
 return 1
 `)
 
+// 无远端创建权的预约先封闭之后才接受缺席证据，保留原计划作为稳定的退役回执。
+var confirmS3MultipartUnstarted = redis.NewScript(`
+if redis.call("HLEN", KEYS[1]) ~= 3 or
+    redis.call("HGET", KEYS[1], "seal") ~= ARGV[1] or redis.call("HGET", KEYS[1], "object") ~= ARGV[2] then
+    return 0
+end
+local state = redis.call("HGET", KEYS[1], "state")
+if state == "RETIRED" then
+    return 1
+end
+if state ~= "RETIRING_UNSTARTED" then
+    return 0
+end
+redis.call("HSET", KEYS[1], "state", "RETIRED")
+return 1
+`)
+
 // Retire 业务作用：停止接收新片，按原 uploadId 中止可退役会话并持久确认远端缺席。
 // 参数说明：
 // - ctx：状态冻结、中止与远端复验的共同期限。
 // - plan：持有原计划的业务方指定的上传。
-// 返回：远端上传和已发布对象均缺席时交付持久回执；在途或已进入发布时拒绝，结局不明时保持待查。
+// 返回：远端上传和对象均缺席时交付持久回执。未许可创建的预约可直接查证，已取得未知创建权时保持原责任。
 func (s *S3MultipartSessions) Retire(ctx context.Context, plan S3MultipartPlan) (S3MultipartRetirement, error) {
 	if !s.acceptsMultipartPlan(plan) {
 		return S3MultipartRetirement{}, ErrS3MultipartPlan
@@ -104,8 +134,15 @@ func (s *S3MultipartSessions) Retire(ctx context.Context, plan S3MultipartPlan) 
 	if err != nil {
 		return S3MultipartRetirement{}, fmt.Errorf("%w: 确认退役权: %w", ErrS3MultipartUnknown, err)
 	}
-	if len(reply) == 1 && reply[0] == "CONFLICT" {
-		return S3MultipartRetirement{}, ErrS3MultipartConflict
+	if len(reply) == 1 {
+		switch reply[0] {
+		case "RETIRED_UNSTARTED":
+			return S3MultipartRetirement{Key: plan.object}, nil
+		case "VERIFY_UNSTARTED":
+			return s.confirmUnstartedRetirement(ctx, plan)
+		case "CONFLICT":
+			return S3MultipartRetirement{}, ErrS3MultipartConflict
+		}
 	}
 	if len(reply) != 2 || !validS3MultipartUploadID(reply[1]) {
 		return S3MultipartRetirement{}, ErrS3MultipartUnknown
@@ -162,6 +199,39 @@ func (s *S3MultipartSessions) Retire(ctx context.Context, plan S3MultipartPlan) 
 		return S3MultipartRetirement{}, ErrS3MultipartConflict
 	}
 	return receipt, nil
+}
+
+// confirmUnstartedRetirement 业务作用：在原预约停止发放创建权后，永久确认该目标没有远端责任。
+// 参数说明：
+// - ctx：远端缺席查证和持久确认的共同期限。
+// - plan：已封闭但未取得创建权的原计划。
+// 返回：没有任何相同远端会话和对象时保存退役结果，查询冲突时保留原封闭责任。
+func (s *S3MultipartSessions) confirmUnstartedRetirement(ctx context.Context, plan S3MultipartPlan) (S3MultipartRetirement, error) {
+	object := plan.object.String()
+	candidates, truncated, err := s.listMultipartCandidates(ctx, object)
+	if err != nil {
+		return S3MultipartRetirement{}, err
+	}
+	if truncated {
+		return S3MultipartRetirement{}, ErrS3MultipartUnknown
+	}
+	for _, item := range candidates {
+		if aws.ToString(item.Key) == object {
+			// 原预约从未拥有 uploadId，任何同名候选都没有本代中止或认领授权。
+			return S3MultipartRetirement{}, ErrS3MultipartUnknown
+		}
+	}
+	if err := s.requireMultipartObjectAbsent(ctx, object); err != nil {
+		return S3MultipartRetirement{}, err
+	}
+	saved, err := confirmS3MultipartUnstarted.Run(ctx, s.store.client, []string{plan.key}, plan.seal, object).Int()
+	if err != nil {
+		return S3MultipartRetirement{}, fmt.Errorf("%w: 保存未创建会话的退役回执: %w", ErrS3MultipartUnknown, err)
+	}
+	if saved != 1 {
+		return S3MultipartRetirement{}, ErrS3MultipartConflict
+	}
+	return S3MultipartRetirement{Key: plan.object}, nil
 }
 
 // requireMultipartObjectAbsent 业务作用：确认原目标无对象，避免将发布或碰撞解释为清理成功。

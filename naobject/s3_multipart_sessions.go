@@ -186,13 +186,43 @@ if not seal then
     if redis.call("HLEN", KEYS[1]) ~= 0 then
         return {"CONFLICT"}
     end
-    redis.call("HSET", KEYS[1], "seal", ARGV[1], "object", ARGV[2], "state", "CREATING", "creator", ARGV[3])
-    return {"CREATE"}
+    redis.call("HSET", KEYS[1], "seal", ARGV[1], "object", ARGV[2], "state", "RESERVED")
+    return {"RESERVED"}
 end
 if seal ~= ARGV[1] or redis.call("HGET", KEYS[1], "object") ~= ARGV[2] then
     return {"CONFLICT"}
 end
 local state = redis.call("HGET", KEYS[1], "state")
+if state == "RESERVED" and redis.call("HLEN", KEYS[1]) == 3 then
+    return {"RESERVED"}
+end
+if state == "CREATING" then
+    local creator = redis.call("HGET", KEYS[1], "creator")
+    if not creator or string.len(creator) ~= 32 then
+        return {"CONFLICT"}
+    end
+    return {"LOOKUP"}
+end
+local upload = redis.call("HGET", KEYS[1], "upload")
+if state == "ACTIVE" and upload then
+    return {"ACTIVE", upload}
+end
+if state == "REVIEW" then
+    return {"REVIEW"}
+end
+return {"CONFLICT"}
+`)
+
+// 原预约可以由任一副本领取，进入 CREATING 后仅实际原领取调用允许出站。
+var claimS3MultipartCreate = redis.NewScript(`
+if redis.call("HGET", KEYS[1], "seal") ~= ARGV[1] or redis.call("HGET", KEYS[1], "object") ~= ARGV[2] then
+    return {"CONFLICT"}
+end
+local state = redis.call("HGET", KEYS[1], "state")
+if state == "RESERVED" and redis.call("HLEN", KEYS[1]) == 3 then
+    redis.call("HSET", KEYS[1], "state", "CREATING", "creator", ARGV[3])
+    return {"CREATE"}
+end
 if state == "CREATING" then
     local creator = redis.call("HGET", KEYS[1], "creator")
     if not creator or string.len(creator) ~= 32 then
@@ -243,7 +273,7 @@ end
 return 0
 `)
 
-// Begin 业务作用：一次性创建原 multipart 会话，回执丢失后按独占目标查回同一 uploadId。
+// Begin 业务作用：先持久预约目标，再领取一次创建权；远端回包丢失时查回原 uploadId。
 // 参数说明：
 // - ctx：本次 Redis 和 S3 调用的共同期限。
 // - plan：从受信租户的原声明重建的冻结计划。
@@ -257,14 +287,25 @@ func (s *S3MultipartSessions) Begin(ctx context.Context, plan S3MultipartPlan) (
 		return S3MultipartUpload{}, fmt.Errorf("%w: 创建权随机源: %w", ErrS3MultipartUnknown, err)
 	}
 
-	// 原创建权和目标先持久确认。另一个调用只可查证，调用中断或时间流逝均不授予新创建权。
-	reply, err := reserveS3MultipartCreate.Run(ctx, s.store.client, []string{plan.key},
-		plan.seal, plan.object.String(), hex.EncodeToString(creator[:])).StringSlice()
+	// 先冻结计划和目标，预约回包丢失仍不能向 S3 发送；领取和退役随后在同一键上互斥。
+	object := plan.object.String()
+	reply, err := reserveS3MultipartCreate.Run(ctx, s.store.client, []string{plan.key}, plan.seal, object).StringSlice()
 	if err != nil {
-		return S3MultipartUpload{}, fmt.Errorf("%w: 读取创建权: %w", ErrS3MultipartUnknown, err)
+		return S3MultipartUpload{}, fmt.Errorf("%w: 预约原目标: %w", ErrS3MultipartUnknown, err)
 	}
 	if len(reply) == 0 {
 		return S3MultipartUpload{}, ErrS3MultipartUnknown
+	}
+	if reply[0] == "RESERVED" {
+		// 只有明确取得一次创建权才出站，领取结果未知时后来副本只能查证。
+		reply, err = claimS3MultipartCreate.Run(ctx, s.store.client, []string{plan.key},
+			plan.seal, object, hex.EncodeToString(creator[:])).StringSlice()
+		if err != nil {
+			return S3MultipartUpload{}, fmt.Errorf("%w: 读取创建权: %w", ErrS3MultipartUnknown, err)
+		}
+		if len(reply) == 0 {
+			return S3MultipartUpload{}, ErrS3MultipartUnknown
+		}
 	}
 
 	var uploadID string
@@ -353,19 +394,12 @@ func (s *S3MultipartSessions) createMultipart(ctx context.Context, plan S3Multip
 // 返回：唯一精确匹配的 uploadId。记录缺失、候选冲突或列表不完整时保持未知。
 func (s *S3MultipartSessions) findMultipart(ctx context.Context, plan S3MultipartPlan) (string, error) {
 	object := plan.object.String()
-	result, err := s.client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
-		Bucket:     aws.String(s.options.Bucket),
-		Prefix:     aws.String(object),
-		MaxUploads: aws.Int32(2),
-	})
+	candidates, truncated, err := s.listMultipartCandidates(ctx, object)
 	if err != nil {
-		return "", fmt.Errorf("%w: S3 上传会话查询: %w", ErrS3MultipartUnknown, err)
-	}
-	if aws.ToString(result.Bucket) != s.options.Bucket || result.IsTruncated == nil || len(result.Uploads) > 2 {
-		return "", ErrS3MultipartUnknown
+		return "", err
 	}
 	var selected string
-	for _, upload := range result.Uploads {
+	for _, upload := range candidates {
 		if aws.ToString(upload.Key) != object {
 			continue
 		}
@@ -383,10 +417,30 @@ func (s *S3MultipartSessions) findMultipart(ctx context.Context, plan S3Multipar
 		}
 		selected = uploadID
 	}
-	if selected == "" || *result.IsTruncated {
+	if selected == "" || truncated {
 		return "", ErrS3MultipartUnknown
 	}
 	return selected, nil
+}
+
+// listMultipartCandidates 业务作用：获得同一 bucket 和原对象前缀下的有界候选列表。
+// 参数说明：
+// - ctx：该次真实查询的期限。
+// - object：原计划固定的目标 key。
+// 返回：候选及服务端截断标记；响应身份错误或证据不完整时报告未知。
+func (s *S3MultipartSessions) listMultipartCandidates(ctx context.Context, object string) ([]s3types.MultipartUpload, bool, error) {
+	result, err := s.client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
+		Bucket:     aws.String(s.options.Bucket),
+		Prefix:     aws.String(object),
+		MaxUploads: aws.Int32(2),
+	})
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: S3 上传会话查询: %w", ErrS3MultipartUnknown, err)
+	}
+	if aws.ToString(result.Bucket) != s.options.Bucket || result.IsTruncated == nil || len(result.Uploads) > 2 {
+		return nil, false, ErrS3MultipartUnknown
+	}
+	return result.Uploads, *result.IsTruncated, nil
 }
 
 // validS3MultipartUploadID 业务作用：限制存入会话记录的远端不透明定位值。

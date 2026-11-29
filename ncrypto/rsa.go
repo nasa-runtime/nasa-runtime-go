@@ -114,8 +114,16 @@ func EncryptRSAPublic(content, publicKeyB64 string) (string, error) {
 	return b64Encode(out), nil
 }
 
-// DecryptRSAPrivate RSA 私钥解密(Base64 密文输入,UTF-8 输出,自动分段)。对照 Java decryptRSAPrivate。
+// DecryptRSAPrivate 业务作用：仅在显式兼容构建中读取 PKCS#1 v1.5 的历史分段密文。
+// 参数说明：
+// - cipherB64：原 Base64 分段密文。
+// - privateKeyB64：经过授权的 PKCS8 私钥。
+// 返回：启用时返回完整 UTF-8 明文。默认构建在读取密钥和密文前返回配置错误。
 func DecryptRSAPrivate(cipherB64, privateKeyB64 string) (string, error) {
+	// 默认构建禁止这一类私钥运算进入解析和填充裁决，保留受控迁移的显式边界。
+	if !legacyRSAPrivateEnabled {
+		return "", errLegacyRSAPrivateDisabled()
+	}
 	key, err := parsePrivate(privateKeyB64)
 	if err != nil {
 		return "", err
@@ -183,9 +191,16 @@ func publicDecryptBlock(key *rsa.PublicKey, block []byte, k int) ([]byte, error)
 	return out, nil
 }
 
-// EncryptRSAPrivate RSA 私钥加密(字符串输入,Base64 输出,自动分段;PKCS1 type-1)。对照 Java encryptRSAPrivate。
-// 私钥加密是签名语义、非机密(公钥人人可解),仅为互通保真。
+// EncryptRSAPrivate 业务作用：仅在显式兼容构建中产生历史 PKCS#1 type-1 分段数据。
+// 参数说明：
+// - content：沿既有公开互通合同封装的正文。
+// - privateKeyB64：宿主交付的 PKCS8 私钥。
+// 返回：启用时返回公钥可读的 Base64 封装；默认构建返回配置错误。
 func EncryptRSAPrivate(content, privateKeyB64 string) (string, error) {
+	// 私钥兼容权限来自编译配置，业务正文或运行时参数无法提升该权限。
+	if !legacyRSAPrivateEnabled {
+		return "", errLegacyRSAPrivateDisabled()
+	}
 	key, err := parsePrivate(privateKeyB64)
 	if err != nil {
 		return "", err
@@ -204,6 +219,13 @@ func EncryptRSAPrivate(content, privateKeyB64 string) (string, error) {
 		out = append(out, b...)
 	}
 	return b64Encode(out), nil
+}
+
+// errLegacyRSAPrivateDisabled 业务作用：为未授予历史 RSA 私钥权限的构建返回统一配置结果。
+// 参数说明: 无。
+// 返回：新的 KindConfig 错误，告知宿主显式构建开关。
+func errLegacyRSAPrivateDisabled() *CryptoError {
+	return errConfig("legacy RSA private operation requires build tag legacy_rsa_private")
 }
 
 // DecryptRSAPublic RSA 公钥解密(Base64 密文输入,UTF-8 输出,自动分段;type-1 unpad)。对照 Java decryptRSAPublic。

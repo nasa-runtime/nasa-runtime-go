@@ -46,9 +46,9 @@ NC2 接受 Argon2id 内存 65536–131072 KiB、轮数 3–6、并行度 1–8�
 
 ## 兼容密码边界
 
-`EncryptAES` 使用兼容 ECB；CBC 便捷入口保留其兼容 IV 约定；RSA PKCS#1 v1.5 和私钥 type-1 运算仍可直接调用。它们不是现代认证加密协议，私钥运算也不是对外保密。`RSAAESSeal/Open` 属于既有互通格式。
+`EncryptAES` 使用兼容 ECB，CBC 便捷入口保留其兼容 IV 约定。`DecryptRSAPrivate`、`EncryptRSAPrivate` 和 `RSAAESSeal` 默认返回 `KindConfig`。受控迁移进程可用 `go build -tags legacy_rsa_private` 启用，继续采用各自的历史编码。私钥 type-1 包装由持有公钥的一方读取。
 
-既有 AES、RSA 和 `RSAAESSeal/Open` 的编码保持各自合同，不是 NC1/NC2。Go 没有 Rust 相同的 feature/运行期开关隔离；兼容入口仍由宿主约束使用范围。结构预检、同名算法和认证解密是不同能力，不得据此推导来源身份或业务授权。
+默认构建可用 `DecryptRSAPublic` 和 `RSAAESOpen` 读取原有响应，也支持 RSA-OAEP 及签名验签。公钥读取沿用历史编码并验证原填充及 UTF-8；业务授权和响应来源校验由宿主负责。新应用载荷使用 NC2 或明确的认证加密协议。
 
 ## 资源与观测
 

@@ -273,12 +273,21 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 		}
 	}
 	for _, handle := range handles {
-		readers = append(readers, &metricsComponentReader{
+		if native, ok := handle.value.(serviceNotificationMetrics); o.otlp && ok && native.gate == scope.gate {
+			// 原通知组件只交付同代队列统计，排干后仍可读取最后处理结果而不调用渠道。
+			readers = append(readers, native.Reader)
+			continue
+		}
+		source := &metricsComponentReader{
 			ctx:    ctx,
 			handle: handle,
 			limits: limits,
 			gate:   scope.gate,
-		})
+		}
+		if o.otlp {
+			source.cache = new(metricsComponentCache)
+		}
+		readers = append(readers, source)
 	}
 	if o.system != nil {
 		readers = append(readers, o.system)
@@ -295,11 +304,19 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 	scope.directory.mu.Unlock()
 	if schema != nil {
 		// 只有本应用已经完成初始化的 Registry 才能随统一出口发布原 HTTP 和缓存事实。
-		readers = append(readers, schema)
+		if o.otlp {
+			readers = append(readers, schema.reader)
+		} else {
+			readers = append(readers, schema)
+		}
 	}
 	if objects != nil {
 		// 对象指标使用同一应用已经接管的原池；出口不会重新连接、探测或持有存储凭据。
-		readers = append(readers, objects)
+		if o.otlp {
+			readers = append(readers, objects.reader)
+		} else {
+			readers = append(readers, objects)
+		}
 	}
 	// 采集槽覆盖全部原来源与合并终态，避免任何出口绕开实际并发上限。
 	return metrics.NewCollector(metrics.CollectorConfig{

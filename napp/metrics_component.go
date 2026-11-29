@@ -39,6 +39,17 @@ type metricsComponentReader struct {
 	identity *metrics.Identity
 	gate     *Gate
 	reader   metrics.Reader
+	cache    *metricsComponentCache
+}
+
+type metricsComponentCache struct {
+	attempts atomic.Uint64
+	last     atomic.Pointer[metricsComponentSnapshot]
+}
+
+type metricsComponentSnapshot struct {
+	attempt uint64
+	data    *metrics.Snapshot
 }
 
 type managedMetricsHTTPRoute struct {
@@ -170,20 +181,58 @@ func (r *metricsComponentReader) Catalog() (*metrics.Catalog, error) {
 	return prepared.Catalog()
 }
 
-// Snapshot 业务作用：把实际采集委托给已经准备的原应用读者，不重新执行元数据或扩大来源关闭权。
+// Snapshot 业务作用：开放时采用原应用读者；带缓存的统一出口在关闭后只读取最后受检事实。
 // 参数说明：
 // - ctx：原采集预算。
 // - limits：全体样本的累计标签值预算。
-// 返回：原固定读者快照或错误；尚未准备的读者拒绝，不学习新标签或执行SQL。
+// 返回：同一目录的当前或缓存快照。无缓存资格时拒绝关门后的读请求；未取得过样本时交付空快照。
 func (r *metricsComponentReader) Snapshot(ctx context.Context, limits metrics.SnapshotLimits) (*metrics.Snapshot, error) {
 	if r.reader == nil {
 		return nil, metrics.ErrInvalid
 	}
 	if r.gate != nil && !r.gate.Ready() {
-		// 资源借用允许停机中的已有责任收尾，新的观测读取仍须持有原应用准入。
-		return nil, ErrNotReady
+		// 停机后的业务读者可能访问已经排干的依赖，只允许用已冻结的事实组成尾批。
+		if r.cache == nil {
+			return nil, ErrNotReady
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if last := r.cache.last.Load(); last != nil {
+			size, err := last.data.LabelBytes()
+			if err != nil {
+				return nil, err
+			}
+			if size > limits.MaxLabelBytes {
+				return nil, metrics.ErrCapacity
+			}
+			return last.data, nil
+		}
+		catalog, err := r.reader.Catalog()
+		if err != nil {
+			return nil, err
+		}
+		return catalog.FreezeSnapshot(ctx, nil, limits)
 	}
-	return r.reader.Snapshot(ctx, limits)
+	if r.cache == nil {
+		return r.reader.Snapshot(ctx, limits)
+	}
+	attempt := r.cache.attempts.Add(1)
+	data, err := r.reader.Snapshot(ctx, limits)
+	if err == nil {
+		update := &metricsComponentSnapshot{
+			attempt: attempt,
+			data:    data,
+		}
+		for {
+			last := r.cache.last.Load()
+			// 已有更新的成功采集后，迟到的旧采集不能覆盖最终业务事实。
+			if last != nil && last.attempt >= attempt || r.cache.last.CompareAndSwap(last, update) {
+				break
+			}
+		}
+	}
+	return data, err
 }
 
 // stopping 业务作用：确认原应用已经撤销资格，避免误复用描述后的清理跨代停止仍开放的原处理器。

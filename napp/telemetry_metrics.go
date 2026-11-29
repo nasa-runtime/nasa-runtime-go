@@ -256,15 +256,11 @@ func (m *telemetryMetricWorker) exportOnce() {
 	defer cancel()
 	var snapshot *metrics.Snapshot
 	var readErr error
-	switch {
-	case m.shared == nil:
-		snapshot, readErr = m.reader.Snapshot(collection, metrics.DefaultSnapshotLimits())
-	case m.gate.Ready():
-		// 开放屏障建立固定目录的发布顺序，三种出口在同一槽内读取实际来源。
+	if m.shared != nil {
+		// 原生计数在停机时仍是本地事实，业务读者由同一采集目录切换到已确认的缓存。
 		snapshot, readErr = m.shared.rawReader.Snapshot(collection, metrics.DefaultSnapshotLimits())
-	default:
-		// 停止后业务来源已可能退役，尾批保留本代最近确认的整份事实。
-		snapshot = m.last
+	} else {
+		snapshot, readErr = m.reader.Snapshot(collection, metrics.DefaultSnapshotLimits())
 	}
 	if readErr == nil {
 		m.last = snapshot

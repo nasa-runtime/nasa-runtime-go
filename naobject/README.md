@@ -18,7 +18,7 @@
 
 `NewNasaNfs(config, store)` 写宿主文件系统；`NewNasaAwsS3(config, s3config, client, store, nfs)` 使用注入的 AWS SDK S3 client，nfs 可供视频取帧流程使用。分片状态由 `ChunkStore` 管理，`NewRedisChunkStore` 适配宿主 Redis client。
 
-S3 adapter 的 `Init()` 处理已有分片配置和恢复清理，构造成功本身不证明 bucket 权限、网络或分片状态可用。不要因业务重试而无条件重新创建 multipart upload。
+S3 adapter 的 `Init()` 检查已有的磁盘分片登记并启动恢复清理。首次磁盘上传也会启动清理。构造成功本身不证明 bucket 权限、网络或分片状态可用。不要因业务重试而无条件重新创建 multipart upload。
 
 ## 配置与使用
 
@@ -70,6 +70,8 @@ SDK 超时可能发生在服务端已经写入之后；错误不证明对象不�
 
 ## 生命周期与观测
 
-文件上传宿主等待上传和清理任务结束，再关闭 Redis 与 S3 依赖。观察返回的 OssError、分片进度、SDK 延迟和磁盘、对象存储使用量。日志中避免暴露路径和外部身份。
+S3 磁盘暂存实例持有首次打开的物理目录，目录路径重新绑定时用新实例接管。每个实例用一个协程处理过期分片，`DiskStagingCleanupError()` 返回最近一次回收需要处理的错误。退出时调用 `CloseDiskStaging(ctx)`，先停止新磁盘上传与合并，再等待已接纳的操作和清理退出。等待超时后可重复调用，持久分片交给下一实例接续。使用宿主注入的 Redis 和 S3 客户端时，由宿主在使用者退出后关闭连接。
+
+观察返回的 OssError、分片进度、SDK 延迟和磁盘、对象存储使用量。日志中避免暴露路径和外部身份。
 
 [部署](../docs/deployment.md)

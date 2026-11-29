@@ -125,12 +125,13 @@ func s3UploadWithFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam) (stri
 // 参数说明：
 // - ctx：原分片读取、本地处理和派生上传的期限。
 // - s3：管理分片和帧对象的后端。
+// - root：本次合并一直持有的磁盘暂存根，缓存模式为空。
 // - p：主视频的原身份和派生配置。
 // - key：主视频实际使用的远端对象 key。
 // - uploadID：参与主对象合并的原上传身份。
 // - parts：已验证次序的原分片回执。
 // 返回：全部指定派生帧确认后成功；原材料或任一派生失败时返回错误。
-func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam, key, uploadID string, parts []partETag) error {
+func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, root *os.Root, p UploadParam, key, uploadID string, parts []partETag) error {
 	cfg := &s3.config
 	store := s3.store
 	nfs := s3.nfs
@@ -150,7 +151,7 @@ func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam, key, uploa
 			}
 			data = b
 		} else {
-			b, err := s3.readDiskChunk(ctx, key, uploadID, pe)
+			b, err := s3.readDiskChunk(ctx, root, key, uploadID, pe)
 			if err != nil {
 				return err
 			}

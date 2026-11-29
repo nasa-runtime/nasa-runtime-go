@@ -46,24 +46,6 @@ func validS3DiskChunkName(name string) bool {
 	return canonical && number <= s3MaxUploadParts
 }
 
-// stageDiskChunk 业务作用：独占保留指定远端会话的原片正文，供后来派生流程复验读取。
-// 参数说明：
-// - ctx：本地暂存和摘要查验的期限。
-// - name：按原远端会话和序号派生的磁盘名称。
-// - body：实际待上传的分片内容。
-// 返回：原正文持久保留或重复内容匹配时成功；冲突内容不能取得同一序号。
-func (a *NasaAwsS3) stageDiskChunk(ctx context.Context, name string, body []byte) error {
-	if err := os.MkdirAll(a.s3.ChunkPath, 0o700); err != nil {
-		return ioErr("准备 S3 暂存根失败: %v", err)
-	}
-	root, err := os.OpenRoot(a.s3.ChunkPath)
-	if err != nil {
-		return ioErr("打开 S3 暂存根失败: %v", err)
-	}
-	defer root.Close()
-	return a.publishDiskChunk(ctx, root, name, body)
-}
-
 // publishDiskChunk 业务作用：先持久登记原分片的回收责任，再独占发布完整原正文。
 // 参数说明：
 // - ctx：登记锁、正文复验及发布的期限。
@@ -120,8 +102,8 @@ func (a *NasaAwsS3) publishDiskChunk(ctx context.Context, root *os.Root, name st
 		if err := chunkConfWrite(root, entries); err != nil {
 			return err
 		}
-		a.spawnCleanup(name, entry)
 	}
+	a.scheduleDiskCleanup(root)
 	if err := publishS3DiskChunkBody(ctx, root, name, part, entry, body); err != nil {
 		return err
 	}
@@ -295,19 +277,12 @@ func verifyS3DiskChunk(ctx context.Context, root *os.Root, name string, body []b
 // diskMergeEntries 业务作用：在远端合并前记录本次能使用的各片磁盘代次。
 // 参数说明：
 // - ctx：读取持久登记的期限。
+// - root：本次合并原先借用的实际暂存根。
 // - object：原物理目标。
 // - upload：本次真实远端 uploadId。
 // - parts：合并时冻结的远端分片清单，磁盘身份就地补充。
-// 返回：成功固定已知分片身份；暂存根不存在时各片没有可用的磁盘证明。
-func (a *NasaAwsS3) diskMergeEntries(ctx context.Context, object, upload string, parts []partETag) error {
-	root, err := os.OpenRoot(a.s3.ChunkPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return ioErr("打开 S3 暂存根失败: %v", err)
-	}
-	defer root.Close()
+// 返回：成功固定已知分片身份；读取失败时不授予该次合并用磁盘材料的资格。
+func (a *NasaAwsS3) diskMergeEntries(ctx context.Context, root *os.Root, object, upload string, parts []partETag) error {
 	lock, err := lockChunkConf(ctx, root)
 	if err != nil {
 		return err
@@ -326,19 +301,15 @@ func (a *NasaAwsS3) diskMergeEntries(ctx context.Context, object, upload string,
 // readDiskChunk 业务作用：在实际根中按同一远端上传及原代次取得分片正文。
 // 参数说明：
 // - ctx：本地读取原片的期限。
+// - root：本次合并从远端完成前一直持有的原暂存根。
 // - object：完成的主对象 key。
 // - upload：该主对象合并使用的原 uploadId。
 // - part：参与合并的实际分片及预先冻结的磁盘代次。
 // 返回：原暂存对象字节，缺失或文件身份不一致时失败。
-func (a *NasaAwsS3) readDiskChunk(ctx context.Context, object, upload string, part partETag) ([]byte, error) {
+func (a *NasaAwsS3) readDiskChunk(ctx context.Context, root *os.Root, object, upload string, part partETag) ([]byte, error) {
 	if part.disk.Generation == "" {
 		return nil, chunkErr("S3 暂存分片缺少原代次证据")
 	}
-	root, err := os.OpenRoot(a.s3.ChunkPath)
-	if err != nil {
-		return nil, ioErr("打开 S3 暂存根失败: %v", err)
-	}
-	defer root.Close()
 	proof, err := root.Lstat(part.disk.diskChunkGuard())
 	if err != nil || !proof.Mode().IsRegular() {
 		return nil, ioErr("S3 暂存代次文件不可确认")

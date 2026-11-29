@@ -65,6 +65,7 @@ type NasaAwsS3 struct {
 	store  ChunkStore
 	nfs    *NasaNfs // 仅视频取帧兜底用到
 	domain map[string]string
+	disk   s3DiskOwner
 }
 
 // 编译期断言：NasaAwsS3 实现 UploadFile。
@@ -113,25 +114,26 @@ func (a *NasaAwsS3) Init() error {
 	if a.config.ChunkDataCache {
 		return nil
 	}
-	root, err := os.OpenRoot(a.s3.ChunkPath)
+	root, release, err := a.borrowDiskRoot(false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return ioErr("打开 S3 暂存根失败: %v", err)
+		return err
 	}
-	defer root.Close()
-	entries, err := chunkConfRead(root)
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), s3DiskCleanupPoll)
+	defer cancel()
+	lock, err := lockChunkConf(ctx, root)
 	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if _, err := chunkConfRead(root); err != nil {
 		// 读取失败时保留原目录，启动期间不能从部分登记推导回收资格。
 		return err
 	}
-	for name, entry := range entries {
-		if entry.Generation != "" {
-			// 只有持久登记的代次可以恢复清理，旧期限留由宿主对账。
-			a.spawnCleanup(name, entry)
-		}
-	}
+	a.scheduleDiskCleanup(root)
 	return nil
 }
 
@@ -180,33 +182,17 @@ func (a *NasaAwsS3) putObject(ctx context.Context, key string, body []byte) erro
 	return nil
 }
 
-// spawnCleanup 业务作用：在分片保留期结束时回收本地磁盘空间及其过期登记。
-// 参数说明：
-// - name：等待回收的受管分片名称。
-// - entry：含原到期时刻和代次的持久登记。
-// 返回：异步任务到期时尝试删除文件和登记。
-func (a *NasaAwsS3) spawnCleanup(name string, entry chunkConfEntry) {
-	time.AfterFunc(time.Until(time.UnixMilli(entry.ExpiresAt)), func() {
-		a.removeChunkNow(context.Background(), name, entry, true)
-	})
-}
-
-// removeChunkNow 业务作用：在分片消费后清理本地文件和过期登记。
+// removeS3DiskChunk 业务作用：在分片消费后清理本地文件和过期登记。
 // 参数说明：
 // - ctx：进入实际登记独占区的期限。
+// - root：本次已接纳合并一直持有的原暂存目录。
 // - name：无需继续保留的受管分片名称。
 // - expected：取得清理责任时观察的原代次。
-// - expired：为 true 时还须复验原到期时刻。
 // 返回：删除已登记的分片并提交登记变更；任何冲突或错误保留尚可核对的记录。
-func (a *NasaAwsS3) removeChunkNow(ctx context.Context, name string, expected chunkConfEntry, expired bool) {
+func removeS3DiskChunk(ctx context.Context, root *os.Root, name string, expected chunkConfEntry) {
 	if expected.Generation == "" || !validS3DiskChunkName(name) {
 		return
 	}
-	root, err := os.OpenRoot(a.s3.ChunkPath)
-	if err != nil {
-		return
-	}
-	defer root.Close()
 	lock, err := lockChunkConf(ctx, root)
 	if err != nil {
 		return
@@ -214,7 +200,7 @@ func (a *NasaAwsS3) removeChunkNow(ctx context.Context, name string, expected ch
 	defer lock.Close()
 	entries, err := chunkConfRead(root)
 	// 清理只兑现已取得的原代次责任，后来发布的同名材料不会被旧任务删除。
-	if err != nil || entries[name] != expected || (expired && time.Now().UnixMilli() < expected.ExpiresAt) {
+	if err != nil || entries[name] != expected {
 		return
 	}
 	if err := retireS3DiskChunk(root, name, expected); err != nil {
@@ -291,6 +277,18 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 		// 所有非末尾分片都须在出站前符合 S3 的大小要求，拒绝路径不留下远端会话。
 		return chunkErr("S3 非末尾分片必须至少为 5 MiB")
 	}
+	var diskRoot *os.Root
+	if !a.config.ChunkDataCache {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		root, release, err := a.borrowDiskRoot(true)
+		if err != nil {
+			return err
+		}
+		defer release()
+		diskRoot = root
+	}
 	filename := chunk.Param.Filename
 	if err := a.reserveChunkPlan(ctx, filename, chunk.Chunks); err != nil {
 		return err
@@ -341,9 +339,9 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 		}
 	}
 
-	if !a.config.ChunkDataCache {
+	if diskRoot != nil {
 		// 先固定本地派生所需的原字节，失败不能改变同序号的远端内容。
-		if err := a.stageDiskChunk(ctx, a.diskChunkName(key, uploadID, number), data); err != nil {
+		if err := a.publishDiskChunk(ctx, diskRoot, a.diskChunkName(key, uploadID, number), data); err != nil {
 			return err
 		}
 	}
@@ -390,6 +388,18 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 // - p：原上传定位与可选视频派生配置。
 // 返回：完整对象确认后的相对路径。计划损坏、缺片或远端结果不明时保留原上传事实。
 func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, error) {
+	var diskRoot *os.Root
+	if !a.config.ChunkDataCache {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		root, release, err := a.borrowDiskRoot(true)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+		diskRoot = root
+	}
 	filename := p.Filename
 	fnk := s3MetaKey(filename)
 	fnu := s3MetaUploadID(filename)
@@ -434,9 +444,9 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 		})
 	}
 
-	if !a.config.ChunkDataCache {
+	if diskRoot != nil {
 		// 在发出不可逆的远端完成前冻结本次派生及清理所用的磁盘代次。
-		if err := a.diskMergeEntries(ctx, key, uploadID, parts); err != nil {
+		if err := a.diskMergeEntries(ctx, diskRoot, key, uploadID, parts); err != nil {
 			return "", err
 		}
 	}
@@ -460,14 +470,14 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 	isVideo := len(p.VideoFrames) > 0 && containsFold(a.config.VideoFrameTypes, ext)
 	if isVideo {
 		// 已完成远端主体后释放临时分片，媒体处理失败仍向调用方报告。
-		mergeErr := s3MergeFrames(ctx, a, p, key, uploadID, parts)
-		a.cleanupMergedData(ctx, filename, key, uploadID, parts)
+		mergeErr := s3MergeFrames(ctx, a, diskRoot, p, key, uploadID, parts)
+		a.cleanupMergedData(ctx, diskRoot, filename, key, uploadID, parts)
 		if mergeErr != nil {
 			return "", mergeErr
 		}
 		return relative, nil
 	}
-	a.cleanupMergedData(ctx, filename, key, uploadID, parts)
+	a.cleanupMergedData(ctx, diskRoot, filename, key, uploadID, parts)
 	return relative, nil
 }
 
@@ -506,17 +516,18 @@ func (a *NasaAwsS3) ChunkUploadedNumbers(ctx context.Context, filename string) (
 // cleanupMergedData 业务作用：在上传完成后释放按配置保留的原片正文。
 // 参数说明：
 // - ctx：清理缓存的调用期限。
+// - root：原合并借用的磁盘暂存目录，缓存模式为空。
 // - filename：已完成上传的缓存身份。
 // - key：S3 上的实际完成对象。
 // - uploadID：已经用于合并的原远端会话。
 // - parts：实际参与合并的分片记录。
 // 返回：尝试移除该次上传的暂存正文。
-func (a *NasaAwsS3) cleanupMergedData(ctx context.Context, filename, key, uploadID string, parts []partETag) {
+func (a *NasaAwsS3) cleanupMergedData(ctx context.Context, root *os.Root, filename, key, uploadID string, parts []partETag) {
 	if a.config.ChunkDataCache {
 		_ = a.store.Del(ctx, filename+"_data")
 	} else {
 		for _, pe := range parts {
-			a.removeChunkNow(ctx, a.diskChunkName(key, uploadID, pe.number), pe.disk, false)
+			removeS3DiskChunk(ctx, root, a.diskChunkName(key, uploadID, pe.number), pe.disk)
 		}
 	}
 }

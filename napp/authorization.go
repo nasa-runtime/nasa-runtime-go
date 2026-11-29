@@ -95,6 +95,16 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	options.Routes = append([]naweb.AuthorizedRoute{}, options.Routes...)
 	usesModernCrypto := false
 	for index := range options.Routes {
+		if declared := options.Routes[index].LegacyAES; declared != nil {
+			if declared.Runtime == nil {
+				return Component{}, naweb.ErrLegacyCryptoConfig
+			}
+			// 固定构造时的历史协议和容量所有者，启动后的路由不会使用重新赋值的调用方句柄。
+			legacy := *declared
+			runtime := *legacy.Runtime
+			legacy.Runtime = &runtime
+			options.Routes[index].LegacyAES = &legacy
+		}
 		if declared := options.Routes[index].Crypto; declared != nil {
 			usesModernCrypto = true
 			crypto := *declared

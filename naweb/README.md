@@ -184,6 +184,8 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 `OpenRequest` 返回完整 JSON 和用于封装本次响应的凭据。`SealResponse` 校验 `BaseResponse` 的业务码及消息字段，只加密存在且非 null 的 `data`，保持 code 与 msg 的明文合同。密钥句柄限制有效期与调用次数，协议单独限制信封、正文与密文的字节数。
 
+使用 `NewLegacyAESRuntime` 为实际 HTTP 处理配置共享内存、并发和截止时间。在 `AuthorizedRoute.LegacyAES` 显式引用该运行时，按路由选择 `EncryptResponse`。授权通过后才读取信封，已接纳的业务即使超时也会持有资源到实际退出。端点支持 `application/json` 的 charset 参数。
+
 历史 AES ECB 信封没有协议级认证或重放保护。端点认证和授权由应用负责。Web 认证加密路由继续使用 modern-v2。
 
 ## 同目录 OpenAPI

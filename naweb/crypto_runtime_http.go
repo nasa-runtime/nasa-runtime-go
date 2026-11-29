@@ -145,15 +145,7 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
 		return
 	}
-	business := request.Clone(ctx)
-	business.Body = io.NopCloser(bytes.NewReader(plaintext))
-	business.ContentLength = int64(len(plaintext))
-	business.GetBody = nil
-	business.TransferEncoding = nil
-	business.Trailer = nil
-	business.Header.Del("Content-Length")
-	business.Header.Del("Content-Encoding")
-	business.Header.Set("Content-Type", "application/json")
+	business := cryptoJSONRequest(request, ctx, plaintext)
 	stats.recordDirection(ctx, cryptoMetricDecrypt, cryptoMetricSuccess, now)
 	exitedDecrypt = true
 	if policy.EncryptResponse {
@@ -165,6 +157,28 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 		stats.durations[cryptoMetricHandler].observe(time.Since(start))
 	}()
 	next.ServeHTTP(writer, business)
+}
+
+// cryptoJSONRequest 为业务层构造已经解码的完整请求。
+//
+// 业务作用：把外层信封的传输元数据和原密文与业务正文隔离。
+// 参数说明:
+//   - request：原 HTTP 请求及其身份上下文。
+//   - ctx：约束本次业务处理的上下文。
+//   - plaintext：已满足当前协议的完整业务 JSON。
+//
+// 返回：返回业务专用请求，原请求及其报头保持原值。
+func cryptoJSONRequest(request *http.Request, ctx context.Context, plaintext []byte) *http.Request {
+	business := request.Clone(ctx)
+	business.Body = io.NopCloser(bytes.NewReader(plaintext))
+	business.ContentLength = int64(len(plaintext))
+	business.GetBody = nil
+	business.TransferEncoding = nil
+	business.Trailer = nil
+	business.Header.Del("Content-Length")
+	business.Header.Del("Content-Encoding")
+	business.Header.Set("Content-Type", "application/json")
+	return business
 }
 
 // modernCryptoHeaderStatus 业务作用：识别唯一密码信封媒体并禁止编码叠加或与 HTTP 幂等同时使用。
@@ -195,27 +209,11 @@ func modernCryptoHeaderStatus(headers http.Header) int {
 // 返回：完整信封或公开错误状态；不会向业务交付部分请求。
 func readModernCryptoRequest(ctx context.Context, writer http.ResponseWriter, request *http.Request, limits ModernCryptoWireLimits) (ModernCryptoEnvelope, int) {
 	var empty ModernCryptoEnvelope
-	if request.ContentLength > int64(limits.MaxEnvelopeBytes) {
-		return empty, http.StatusRequestEntityTooLarge
+	body, status := readCryptoEnvelope(ctx, writer, request, limits.MaxEnvelopeBytes)
+	if status != 0 {
+		return empty, status
 	}
-	if request.Body == nil {
-		return empty, http.StatusBadRequest
-	}
-	controller := http.NewResponseController(writer)
-	deadline, hasDeadline := ctx.Deadline()
-	if hasDeadline {
-		if err := controller.SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			return empty, http.StatusServiceUnavailable
-		}
-	}
-	defer request.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(request.Body, int64(limits.MaxEnvelopeBytes)+1))
-	if ctx.Err() != nil || (hasDeadline && !time.Now().Before(deadline)) {
-		return empty, http.StatusServiceUnavailable
-	}
-	if err != nil {
-		return empty, http.StatusBadRequest
-	}
+	defer clear(body)
 	envelope, err := ParseModernCryptoEnvelope(body, limits)
 	if errors.Is(err, ErrModernCryptoWireLimit) {
 		return empty, http.StatusRequestEntityTooLarge
@@ -224,6 +222,47 @@ func readModernCryptoRequest(ctx context.Context, writer http.ResponseWriter, re
 		return empty, http.StatusBadRequest
 	}
 	return envelope, 0
+}
+
+// readCryptoEnvelope 读取原 HTTP 请求中有限的完整信封。
+//
+// 业务作用：在最早可见的传输层限制正文大小和真实读取期限。
+// 参数说明:
+//   - ctx：本次处理的原截止上下文。
+//   - writer：可用于设置物理连接读取期限的原响应出口。
+//   - request：拥有未读正文的 HTTP 请求。
+//   - maximum：当前协议的信封字节上限。
+//
+// 返回：成功返回完整有界正文；超时、读取失败或超限时只返回公开状态，不传递部分正文。
+func readCryptoEnvelope(ctx context.Context, writer http.ResponseWriter, request *http.Request, maximum int) ([]byte, int) {
+	if request.ContentLength > int64(maximum) {
+		return nil, http.StatusRequestEntityTooLarge
+	}
+	if request.Body == nil {
+		return nil, http.StatusBadRequest
+	}
+	controller := http.NewResponseController(writer)
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline {
+		if err := controller.SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return nil, http.StatusServiceUnavailable
+		}
+	}
+	defer request.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(request.Body, int64(maximum)+1))
+	if ctx.Err() != nil || (hasDeadline && !time.Now().Before(deadline)) {
+		clear(body)
+		return nil, http.StatusServiceUnavailable
+	}
+	if err != nil {
+		clear(body)
+		return nil, http.StatusBadRequest
+	}
+	if len(body) > maximum {
+		clear(body)
+		return nil, http.StatusRequestEntityTooLarge
+	}
+	return body, 0
 }
 
 // claimModernCryptoRequest 业务作用：仅将已经认证并通过时间窗的请求标识提交给原重放来源。
@@ -339,5 +378,5 @@ func writeModernCryptoRequestProblem(writer http.ResponseWriter, status int) {
 // 返回：固定错误响应，不包含业务明文、密钥、后端异常或信封内容。
 func writeModernCryptoProblem(writer http.ResponseWriter, status int, code string) {
 	body := []byte(`{"code":` + strconv.Quote(code) + `,"msg":"安全请求处理失败"}`)
-	writeModernCryptoWire(writer, status, "application/json", body)
+	writeCryptoWire(writer, status, "application/json", body)
 }

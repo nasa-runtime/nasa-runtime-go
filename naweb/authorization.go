@@ -23,6 +23,7 @@ type AuthorizedRoute struct {
 	Protected bool
 	Encrypted bool
 	Crypto    *ModernCryptoRoute
+	LegacyAES *LegacyAESRoute
 }
 
 type AuthorizationConfig struct {
@@ -154,6 +155,8 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	protectedFlags := make([]bool, len(config.Routes))
 	encryptedFlags := make([]bool, len(config.Routes))
 	cryptoRoutes := make([]*ModernCryptoRoute, len(config.Routes))
+	legacyRoutes := make([]*LegacyAESRoute, len(config.Routes))
+	hasLegacyAES := false
 	var cryptoRuntime ModernCryptoRuntime
 	if config.ModernCrypto != nil {
 		cryptoRuntime = *config.ModernCrypto
@@ -161,6 +164,18 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	for index, route := range config.Routes {
 		routes[index], protectedFlags[index] = route.Route, route.Protected
 		encryptedFlags[index] = route.Encrypted
+		if route.LegacyAES != nil {
+			// 历史信封的媒体与正文都不能用于新协议，同一路由只允许一种固定声明。
+			if route.Crypto != nil || route.LegacyAES.Runtime == nil {
+				return nil, ErrLegacyCryptoConfig
+			}
+			declaration := *route.LegacyAES
+			runtime := *declaration.Runtime
+			declaration.Runtime = &runtime
+			legacyRoutes[index] = &declaration
+			encryptedFlags[index] = true
+			hasLegacyAES = true
+		}
 		if route.Crypto != nil {
 			if cryptoRuntime.state == nil {
 				return nil, ErrModernCryptoConfig
@@ -175,6 +190,10 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		return nil, err
 	}
 	if config.OpenAPI != nil {
+		// 普通 JSON 文档不能描述仍包在旧信封中的业务正文，目录缺少对应媒体合同前拒绝发布。
+		if hasLegacyAES {
+			return nil, ErrOpenAPIInvalid
+		}
 		plan := *config.OpenAPI
 		// 文档只能绑定同一受检目录，不能用另一份方法、媒体或保护声明描述即将发布的业务树。
 		if !plan.matches(routes, protectedFlags, cryptoRoutes) {
@@ -217,6 +236,13 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 				state.cryptoMetrics = make(map[string]*cryptoRouteMetrics)
 			}
 			state.cryptoMetrics[id] = cryptoMetric
+		}
+		if declaration := legacyRoutes[index]; declaration != nil {
+			// 历史信封只在外层授权通过后读取并解码，正常请求不能进入该业务入口。
+			handler, err = declaration.prepare(route, handler)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if config.Idempotency != nil {
 			handler = config.Idempotency.wrap(IdempotencyRoute{

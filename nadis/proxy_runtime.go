@@ -44,15 +44,21 @@ type ProxyStopReport struct {
 
 // ProxyObservation 记录当前本地派发与确认。计数不会代替 Redis 的待确认状态。
 type ProxyObservation struct {
-	Consumers    int
-	Activated    bool
-	Closing      bool
-	Fetched      uint64
-	Completed    uint64
-	ReadFailures uint64
-	AckFailures  uint64
-	Acknowledged uint64
-	Stop         ProxyStopReport
+	Consumers     int
+	Reclaimers    int
+	Activated     bool
+	Closing       bool
+	Fetched       uint64
+	Completed     uint64
+	ReadFailures  uint64
+	AckFailures   uint64
+	Acknowledged  uint64
+	Reclaimed     uint64
+	ReclaimErrors uint64
+	Deleted       uint64
+	Poisoned      uint64
+	ReclaimCursor string
+	Stop          ProxyStopReport
 }
 
 // RunningProxy 拥有已启动的确切共享组、实际业务和后台退出。
@@ -107,22 +113,24 @@ func (p *PreparedProxy) Start(options ProxyStartOptions) (*RunningProxy, error) 
 		group:    p.group,
 		config:   p.config,
 		handlers: handlers,
-		names:    make([]string, p.config.Consumers),
+		names:    make([]string, p.config.Consumers+1),
 		ready:    options.Activation,
 		closing:  make(chan struct{}),
 		done:     make(chan struct{}),
 		work:     work,
 		cancel:   cancel,
 		progress: ProxyObservation{
-			Consumers: p.config.Consumers,
+			Consumers:     p.config.Consumers,
+			Reclaimers:    1,
+			ReclaimCursor: "0-0",
 		},
 	}
 	for index := range proxy.names {
 		proxy.names[index] = "c-" + rand.Text()
 	}
-	for _, name := range proxy.names {
+	for index, name := range proxy.names {
 		proxy.workers.Go(func() {
-			proxy.runConsumer(name)
+			proxy.runWorker(name, index == p.config.Consumers)
 		})
 	}
 	go proxy.finish()
@@ -174,7 +182,7 @@ func (p *RunningProxy) WithRunning(publish func() error) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// 失去后台责任与应用放行共用短锁，避免部分消费者已退出仍开放。
-	if p.progress.Closing || p.progress.Consumers != p.config.Consumers || p.progress.Stop.Failed {
+	if p.progress.Closing || p.progress.Consumers != p.config.Consumers || p.progress.Reclaimers != 1 || p.progress.Stop.Failed {
 		return newErr(KindNotExecuted, "Proxy 消费任务已失去权限")
 	}
 	return publish()
@@ -265,17 +273,22 @@ func (p *RunningProxy) Close(ctx context.Context) (ProxyStopReport, error) {
 	return p.Wait(ctx)
 }
 
-// runConsumer 业务作用：从一次性许可中取得实际领取职责，并在原任务异常后立即收口。
+// runWorker 业务作用：从一次性许可中取得实际领取或回收职责，并在原任务异常后立即收口。
 // 参数说明：
 // - name：该后台消费者的独立真实 Redis 身份。
+// - reclaim：为真时仅扫描远端闲置待确认记录。
 // 返回：关闭时正常归还任务。未取得停止信号时退出会标记失败并关闭其它准入。
-func (p *RunningProxy) runConsumer(name string) {
+func (p *RunningProxy) runWorker(name string, reclaim bool) {
 	normal := false
 	defer func() {
 		_ = recover()
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		p.progress.Consumers--
+		if reclaim {
+			p.progress.Reclaimers--
+		} else {
+			p.progress.Consumers--
+		}
 		if !normal || !p.progress.Closing {
 			// 任一原后台异常退出都会使本组权威不完整，防止继续对外承诺处理。
 			p.progress.Stop.Failed = true
@@ -283,7 +296,11 @@ func (p *RunningProxy) runConsumer(name string) {
 		}
 	}()
 	if p.activate() {
-		p.consumeNew(name)
+		if reclaim {
+			p.reclaimPending(name)
+		} else {
+			p.consumeNew(name)
+		}
 	}
 	normal = true
 }

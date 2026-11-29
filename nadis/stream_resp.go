@@ -15,6 +15,20 @@ type streamRESPHeader struct {
 	value []byte
 }
 
+type streamPosition struct {
+	millis   uint64
+	sequence uint64
+}
+
+type streamEntryList struct {
+	stream         string
+	count          int
+	lower          streamPosition
+	history        bool
+	proxy          bool
+	anonymousEmpty bool
+}
+
 type streamServerError string
 
 // Error 业务作用：向普通 Stream 调用者交付 Redis 的原确定拒绝。
@@ -133,44 +147,86 @@ func parseStreamReadFields(raw []byte, expected, cursor string, count int, histo
 	if !ok || string(source) != expected {
 		return nil, newErr(KindCodec, "Stream 回复与读取来源不一致")
 	}
-	head, ok := protocol.header()
-	entries, array := head.length('*')
-	if !ok || !array || entries > count {
-		return nil, newErr(KindCodec, "Stream 回复超出请求条数或结构无效")
-	}
-	prevMillis, prevSeq, cursorOK := streamIDParts(cursor)
+	lower, cursorOK := parseStreamPosition(cursor)
 	if !cursorOK {
-		prevMillis, _ = strconv.ParseUint(cursor, 10, 64)
-		prevSeq = 0
+		millis, _ := strconv.ParseUint(cursor, 10, 64)
+		lower = streamPosition{millis: millis}
 	}
-	result := make([]StreamEntry, 0, entries)
-	for range entries {
-		row, ok := protocol.header()
-		pair, array := row.length('*')
-		if !ok || !array || pair != 2 {
-			return nil, newErr(KindCodec, "Stream 条目结构无效")
-		}
-		rawID, ok := protocol.nextField(proxy)
-		id := string(rawID)
-		millis, seq, idOK := streamIDParts(id)
-		if !ok || !idOK || millis < prevMillis || millis == prevMillis && seq <= prevSeq {
-			return nil, newErr(KindCodec, "Stream 条目身份未严格递增")
-		}
-		fields, err := protocol.fields(history, proxy)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, StreamEntry{
-			Stream: expected,
-			ID:     id,
-			Fields: fields,
-		})
-		prevMillis, prevSeq = millis, seq
+	result, err := protocol.entries(streamEntryList{
+		stream:  expected,
+		count:   count,
+		lower:   lower,
+		history: history,
+		proxy:   proxy,
+	})
+	if err != nil {
+		return nil, err
 	}
 	if len(protocol.data) != 0 {
 		return nil, newErr(KindCodec, "Stream 读取回复包含未解释的内容")
 	}
 	return result, nil
+}
+
+// entries 业务作用：复用普通读取、Proxy 读取和回收的完整条目结构与身份复验。
+// 参数说明：
+// - contract：实际来源、容量、排他下界及允许的协议例外。
+// 返回：有序原始条目，历史正文缺失及匿名回收占位仅由对应调用启用。
+func (r *streamRESP) entries(contract streamEntryList) ([]StreamEntry, error) {
+	head, ok := r.header()
+	entries, array := head.length('*')
+	if !ok || !array || entries > contract.count {
+		return nil, newErr(KindCodec, "Stream 回复超出请求条数或结构无效")
+	}
+	previous := contract.lower
+	result := make([]StreamEntry, 0, entries)
+	for range entries {
+		row, ok := r.header()
+		if ok && contract.anonymousEmpty && row.absent() {
+			continue
+		}
+		pair, array := row.length('*')
+		if !ok || !array || pair != 2 {
+			return nil, newErr(KindCodec, "Stream 条目结构无效")
+		}
+		rawID, ok := r.nextField(contract.proxy)
+		id := string(rawID)
+		position, idOK := parseStreamPosition(id)
+		if !ok || !idOK || !previous.before(position) {
+			return nil, newErr(KindCodec, "Stream 条目身份未严格递增")
+		}
+		fields, err := r.fields(contract.history, contract.proxy)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, StreamEntry{
+			Stream: contract.stream,
+			ID:     id,
+			Fields: fields,
+		})
+		previous = position
+	}
+	return result, nil
+}
+
+// parseStreamPosition 业务作用：提取用于校验物理读取区间的完整 Redis 坐标。
+// 参数说明：
+// - id：实际条目或扫描游标。
+// 返回：毫秒、序号和完整格式是否成立。
+func parseStreamPosition(id string) (streamPosition, bool) {
+	millis, sequence, ok := streamIDParts(id)
+	return streamPosition{
+		millis:   millis,
+		sequence: sequence,
+	}, ok
+}
+
+// before 业务作用：按 Redis 条目的数值顺序比较两个完整位置。
+// 参数说明：
+// - other：需要比较的另一个完整条目位置。
+// 返回：当前是严格较早的位置时为真。
+func (p streamPosition) before(other streamPosition) bool {
+	return p.millis < other.millis || p.millis == other.millis && p.sequence < other.sequence
 }
 
 // fields 业务作用：按协议读取事件名与字节正文，只让历史 PEL 的已删除记录保留空字段。

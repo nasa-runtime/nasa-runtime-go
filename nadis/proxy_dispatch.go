@@ -108,13 +108,7 @@ func decodeProxyDelivery(entry StreamEntry) proxyDelivery {
 // - consumer：本消费任务的独立 Redis 名称。
 // 返回：原关闭信号到达并且已受理读取、处理与确认退出以后结束。
 func (p *RunningProxy) consumeNew(consumer string) {
-	for {
-		p.mu.Lock()
-		open := !p.progress.Closing
-		p.mu.Unlock()
-		if !open {
-			return
-		}
+	for p.admitProxyRound() {
 		// 当前轮次的 PEL 领取可能已经发生。保留该轮实际回执，停机只阻止下一次接纳。
 		node, cluster, err := streamNode(p.work, p.source, p.stream)
 		if err != nil {
@@ -131,11 +125,20 @@ func (p *RunningProxy) consumeNew(consumer string) {
 			continue
 		}
 		if len(rows) != 0 {
-			p.processDeliveries(node, cluster, rows)
+			_ = p.processDeliveries(node, cluster, rows, false)
 		} else if !p.waitProxyPoll(p.config.PollIdle) {
 			return
 		}
 	}
+}
+
+// admitProxyRound 业务作用：将原消费或回收轮次的接纳与停机收口串行化。
+// 参数说明：无。
+// 返回：原任务可以取得下一次实际 Redis 领取责任时为真。
+func (p *RunningProxy) admitProxyRound() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.progress.Closing
 }
 
 // waitPollError 业务作用：记录无法证明领取结果的原调用并退避，避免空转或当成真实空轮。
@@ -168,37 +171,79 @@ func (p *RunningProxy) waitProxyPoll(interval time.Duration) bool {
 // - node：负责本轮物理操作的原 Redis 客户端。
 // - cluster：可选原路由来源。
 // - rows：已经完整复验的条目。
-// 返回：完成本轮本地责任，未确认的条目留待原 PEL 处理。
-func (p *RunningProxy) processDeliveries(node redis.UniversalClient, cluster *redis.ClusterClient, rows []StreamEntry) {
+// - reclaimed：为真时根据精确的 Redis 投递次数识别超限条目。
+// 返回：完成本轮本地责任。计数无法确认时返回错误并保留相应原 PEL。
+func (p *RunningProxy) processDeliveries(node redis.UniversalClient, cluster *redis.ClusterClient, rows []StreamEntry, reclaimed bool) error {
 	p.mu.Lock()
 	p.progress.Fetched += uint64(len(rows))
-	p.mu.Unlock()
-	if p.work.Err() != nil {
-		return
+	if reclaimed {
+		p.progress.Reclaimed += uint64(len(rows))
 	}
-	buckets := make(map[ProxyRoute][]ProxyMessage)
-	ack := make([]any, 0, 3+len(rows))
-	ack = append(ack, "XACK", p.stream, p.group)
+	p.mu.Unlock()
+	completed := false
+	defer func() {
+		if completed && p.work.Err() == nil {
+			p.mu.Lock()
+			p.progress.Completed += uint64(len(rows))
+			p.mu.Unlock()
+		}
+	}()
+	if p.work.Err() != nil {
+		return p.work.Err()
+	}
+	ready := make([]proxyDelivery, 0, len(rows))
+	var malformed []string
 	for _, row := range rows {
 		delivery := decodeProxyDelivery(row)
 		if delivery.failure != "" {
-			if p.config.Poison != ProxyPoisonDLQ {
-				ack = append(ack, delivery.entry.ID)
-			}
+			malformed = append(malformed, delivery.entry.ID)
+		} else {
+			ready = append(ready, delivery)
+		}
+	}
+	if p.config.Poison != ProxyPoisonDLQ {
+		p.ackProxyIDs(node, cluster, malformed)
+	}
+	var counts map[string]uint64
+	if reclaimed {
+		var err error
+		counts, err = p.pendingCounts(node, cluster, ready)
+		if err != nil {
+			// 原计数槽位异常时不能将对应条目确认为毒消息或成功处理。
+			completed = true
+			return err
+		}
+	}
+	buckets := make(map[ProxyRoute][]ProxyMessage)
+	var poison []string
+	for _, delivery := range ready {
+		id := delivery.entry.ID
+		if counts[id] > uint64(p.config.MaxRedeliver) {
+			poison = append(poison, id)
 			continue
 		}
+		// 计数缺席时保守允许尝试处理，缺席证据本身永远不会授权丢弃消息。
 		route := ProxyRoute{
 			Topic: delivery.envelope.Topic,
 			Event: delivery.envelope.Event,
 		}
 		buckets[route] = append(buckets[route], ProxyMessage{
-			ID:   delivery.entry.ID,
+			ID:   id,
 			Data: json.RawMessage(delivery.envelope.Data),
 		})
 	}
+	if len(poison) != 0 {
+		p.mu.Lock()
+		p.progress.Poisoned += uint64(len(poison))
+		p.mu.Unlock()
+		if p.config.Poison != ProxyPoisonDLQ {
+			p.ackProxyIDs(node, cluster, poison)
+		}
+	}
+	var ack []string
 	for route, messages := range buckets {
 		if p.work.Err() != nil {
-			return
+			return p.work.Err()
 		}
 		failed := p.dispatchProxyBucket(route, messages)
 		for _, item := range messages {
@@ -207,21 +252,34 @@ func (p *RunningProxy) processDeliveries(node redis.UniversalClient, cluster *re
 			}
 		}
 	}
-	if len(ack) > 3 && p.work.Err() == nil {
-		// 仅确认成功或按明确策略丢弃的身份。回执未知不推断这些记录已经移出 PEL。
-		count, err := ackStreamOnNode(p.work, node, cluster, ack)
-		p.mu.Lock()
-		if err != nil {
-			p.progress.AckFailures++
-		}
-		p.progress.Acknowledged += count
-		p.mu.Unlock()
+	p.ackProxyIDs(node, cluster, ack)
+	completed = true
+	return nil
+}
+
+// ackProxyIDs 业务作用：在原组只确认已取得处理或处置资格的身份，记录可证实的实际回执。
+// 参数说明：
+// - node：本轮使用的物理节点。
+// - cluster：可选原拓扑来源。
+// - ids：已授权移出 PEL 的条目集合。
+// 返回：本地记录原确切确认量或回执异常，空集合不发送。
+func (p *RunningProxy) ackProxyIDs(node redis.UniversalClient, cluster *redis.ClusterClient, ids []string) {
+	if len(ids) == 0 || p.work.Err() != nil {
+		return
 	}
-	if p.work.Err() == nil {
-		p.mu.Lock()
-		p.progress.Completed += uint64(len(rows))
-		p.mu.Unlock()
+	args := make([]any, 0, 3+len(ids))
+	args = append(args, "XACK", p.stream, p.group)
+	for _, id := range ids {
+		args = append(args, id)
 	}
+	// 已发确认无法因回执未知而撤回，计数只记录收到的实际证据。
+	count, err := ackStreamOnNode(p.work, node, cluster, args)
+	p.mu.Lock()
+	if err != nil {
+		p.progress.AckFailures++
+	}
+	p.progress.Acknowledged += count
+	p.mu.Unlock()
 }
 
 // dispatchProxyBucket 业务作用：调用同一主题和事件的实际处理器，保留未经完成的 ID。

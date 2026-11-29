@@ -224,25 +224,39 @@ func readStreamRecordsWith(ctx context.Context, node redis.UniversalClient, clus
 	args = append(args, "STREAMS", stream, cursor)
 
 	// 直接读取 RESP 层的来源及字段对，避免通用 map 解码覆盖重复字段或重复来源。
-	var raw bytes.Buffer
-	cmd := redis.NewRawWriteToCmd(ctx, &raw, args...)
-	if err := node.Process(ctx, cmd); err != nil {
-		refreshStreamRoute(ctx, cluster, err)
+	raw, wireErr := streamRawReply(ctx, node, args)
+	if wireErr != nil {
+		refreshStreamRoute(ctx, cluster, wireErr)
 		if group != "" {
-			return nil, streamReplyFailure(err, "Stream 领取缺少原回执")
+			return nil, streamReplyFailure(wireErr, "Stream 领取缺少原回执")
 		}
-		return nil, err
+		return nil, wireErr
 	}
 	history := group != "" && cursor != ">"
 	var rows []StreamEntry
 	var err error
 	if proxy {
-		rows, err = parseStreamReadFields(raw.Bytes(), stream, cursor, count, history, true)
+		rows, err = parseStreamReadFields(raw, stream, cursor, count, history, true)
 	} else {
-		rows, err = parseStreamRead(raw.Bytes(), stream, cursor, count, history)
+		rows, err = parseStreamRead(raw, stream, cursor, count, history)
 	}
 	refreshStreamRoute(ctx, cluster, err)
 	return rows, err
+}
+
+// streamRawReply 业务作用：只派发一次领域读取并保留完整、未折叠的原 RESP 字节。
+// 参数说明：
+// - ctx：一次读取的原期限。
+// - node：真实选定的 Redis 节点或独占连接池。
+// - args：完整原命令和所有参数。
+// 返回：原始协议回执；发送结果未知时不重试，不把部分字节作为有效响应。
+func streamRawReply(ctx context.Context, node redis.UniversalClient, args []any) ([]byte, error) {
+	var raw bytes.Buffer
+	cmd := redis.NewRawWriteToCmd(ctx, &raw, args...)
+	if err := node.Process(ctx, cmd); err != nil {
+		return nil, err
+	}
+	return raw.Bytes(), nil
 }
 
 // streamNode 业务作用：用原 Stream key 选到确切物理节点，保留后续独立拓扑刷新权。

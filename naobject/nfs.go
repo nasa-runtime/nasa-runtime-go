@@ -1,6 +1,7 @@
 package naobject
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -137,54 +138,83 @@ func (n *NasaNfs) UploadParam(ctx context.Context, p UploadParam) (string, error
 	return relative, nil
 }
 
-// ChunkUpload 业务作用：保存固定分片计划中的一个规范位置，保持已有合法分片的重复接收语义。
+// ChunkUpload 业务作用：为固定上传计划保存一个规范分片，重复请求复验原目标和正文。
 // 参数说明：
 // - ctx：调用方的请求期限。
 // - chunk：文件身份、总片数、从一开始的分片序号及正文。
-// 返回：合法分片保存或已存在时成功；序号、总数或原分片计划冲突时拒绝写入。
+// 返回：新分片保存或相同正文重复时成功；序号、目标、总数或正文冲突时拒绝写入。
 func (n *NasaNfs) ChunkUpload(ctx context.Context, chunk Chunk) error {
 	if chunk.Number < 1 || chunk.Number > chunk.Chunks {
 		// 超出原计划的片不能进入缓存，否则可能被当作缺席位置的替代证据。
 		return chunkErr("分片序号超出总片数范围")
 	}
+	if redis, ok := n.store.(*RedisChunkStore); ok {
+		return redis.writeNFSChunk(ctx, chunk)
+	}
+	return n.writeNFSChunkWithStore(ctx, chunk)
+}
+
+// writeNFSChunkWithStore 业务作用：用宿主串行调用的自定义缓存核对原计划并保存单一分片。
+// 参数说明：
+// - ctx：当前分片上传的期限。
+// - chunk：已复验序号和总片数的上传数据。
+// 返回：首次分片保存或相同原文重放时成功；已有数据或目标冲突时不写。
+func (n *NasaNfs) writeNFSChunkWithStore(ctx context.Context, chunk Chunk) error {
 	filename := chunk.Param.Filename
 	number := strconv.Itoa(int(chunk.Number))
 	meta := nfsMetaFields(filename)
-	fnc, fnPre, fnPost := meta[0], meta[1], meta[2]
-	count, err := n.store.HGet(ctx, filename, fnc)
+	expected := [3]string{
+		strconv.Itoa(int(chunk.Chunks)),
+		chunk.Param.PrefixPath,
+		chunk.Param.PostfixPath,
+	}
+	count, err := n.store.HGet(ctx, filename, meta[0])
 	if err != nil {
 		return err
 	}
-	if count != nil && string(count) != strconv.Itoa(int(chunk.Chunks)) {
-		// 已有计划的总片数也是重复上传的合同，旧分片不能授权另一个计划。
-		return chunkErr("分片总数与已有上传计划不一致")
-	}
-	if v, err := n.store.HGet(ctx, filename, number); err != nil {
-		return err
-	} else if v != nil {
-		if count == nil {
-			// 缺少计划的孤立分片不能证明此请求已完成上传。
-			return chunkErr("已有分片缺少上传计划")
+	if count != nil {
+		if string(count) != expected[0] {
+			return chunkErr("分片总数与已有上传计划不一致")
 		}
-		return nil
-	}
-	if count == nil {
-		// 借助原位置记录把后续分片限制在首次声明的总片数内。
-		if err := n.store.HSet(ctx, filename, fnPre, []byte(chunk.Param.PrefixPath)); err != nil {
+		for i := 1; i < len(meta); i++ {
+			actual, err := n.store.HGet(ctx, filename, meta[i])
+			if err != nil {
+				return err
+			}
+			if actual == nil || string(actual) != expected[i] {
+				return chunkErr("分片目标位置与已有上传计划不一致")
+			}
+		}
+		data, err := n.store.HGet(ctx, filename, number)
+		if err != nil {
 			return err
 		}
-		if err := n.store.HSet(ctx, filename, fnPost, []byte(chunk.Param.PostfixPath)); err != nil {
+		if data != nil {
+			// 重复序号仍须证明正文一致，不能覆盖原片或延长原窗口。
+			if !bytes.Equal(data, chunk.Param.Data) {
+				return chunkErr("分片正文与已有序号不一致")
+			}
+			return nil
+		}
+	} else {
+		keys, err := n.store.HKeys(ctx, filename)
+		if err != nil {
 			return err
 		}
-		if err := n.store.HSet(ctx, filename, fnc, []byte(strconv.Itoa(int(chunk.Chunks)))); err != nil {
-			return err
+		if len(keys) != 0 {
+			// 缺少计划的孤立分片不能由新目标采用。
+			return chunkErr("已有分片缺少完整上传计划")
+		}
+		// 先写目标位置，再发布分片总数。缺少目标元数据的写入不能继续接收分片。
+		for _, i := range []int{1, 2, 0} {
+			if err := n.store.HSet(ctx, filename, meta[i], []byte(expected[i])); err != nil {
+				return err
+			}
 		}
 	}
-	// 分片 bytes。
 	if err := n.store.HSet(ctx, filename, number, chunk.Param.Data); err != nil {
 		return err
 	}
-	// 未 merge 则保 24h。
 	return n.store.Expire(ctx, filename, expire24hMs)
 }
 

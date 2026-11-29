@@ -22,6 +22,7 @@ type AuthorizedRoute struct {
 	Route     Route
 	Protected bool
 	Encrypted bool
+	Crypto    *ModernCryptoRoute
 }
 
 type AuthorizationConfig struct {
@@ -32,6 +33,7 @@ type AuthorizationConfig struct {
 	Bearer           *BearerAuthenticator
 	OpenAPI          *OpenAPIPlan
 	Idempotency      *IdempotencyBinding
+	ModernCrypto     *ModernCryptoRuntime
 }
 
 // AuthorizedHandler 持有独立、不可变chi路由树；不会安装到外部router或启动监听器。
@@ -106,7 +108,7 @@ func SecurityFromContext(ctx context.Context) (*naauthz.RequestSecurityContext, 
 
 // NewAuthorizedHandler 业务作用：完整冻结静态路由、准备独立树并安装覆盖合同，通过后才交付可服务入口。
 // 参数说明：
-// - config：完整路由、原策略域、显式未命中政策及可选对象owner、Bearer和固定OpenAPIPlan；不接收任意URL作为策略身份。
+// - config：完整路由、原策略域、显式未命中政策及按需装配的认证、密码和文档资源；策略身份来自固定目录。
 // 返回：独立handler；原目录、初始文档、覆盖或配置失败不交付半批入口，不修改外部router，不关闭借用资源。
 func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandler, err error) {
 	defer func() {
@@ -150,9 +152,26 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	routes := make([]Route, len(config.Routes))
 	protectedFlags := make([]bool, len(config.Routes))
 	encryptedFlags := make([]bool, len(config.Routes))
+	cryptoRoutes := make([]*ModernCryptoRoute, len(config.Routes))
+	var cryptoRuntime ModernCryptoRuntime
+	if config.ModernCrypto != nil {
+		cryptoRuntime = *config.ModernCrypto
+	}
 	for index, route := range config.Routes {
 		routes[index], protectedFlags[index] = route.Route, route.Protected
 		encryptedFlags[index] = route.Encrypted
+		if route.Crypto != nil {
+			if cryptoRuntime.state == nil {
+				return nil, ErrModernCryptoConfig
+			}
+			if config.OpenAPI != nil {
+				// 端点文档必须描述真实的线上报文，普通 JSON 合同不能随密码入口一起发布。
+				return nil, ErrOpenAPIInvalid
+			}
+			declaration := *route.Crypto
+			cryptoRoutes[index] = &declaration
+			encryptedFlags[index] = true
+		}
 	}
 	routes, err = validateRoutes(routes)
 	if err != nil {
@@ -189,6 +208,13 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	for index, route := range routes {
 		id := strings.Clone(coverage.Routes[index])
 		handler := handlers[index]
+		if declaration := cryptoRoutes[index]; declaration != nil {
+			// 只在已授权链内打开密文，并将认证明文交给原媒体检查和业务。
+			handler, err = cryptoRuntime.prepare(*declaration, route, handler)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if config.Idempotency != nil {
 			handler = config.Idempotency.wrap(IdempotencyRoute{
 				Method:    route.Method,

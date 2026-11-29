@@ -51,7 +51,7 @@ Registry 每次 Add 都对已有和本批描述整体预检，失败保留原集
 
 Registry 的零值可用，使用后不可复制；Add、Routes 和 Snapshot 可并发观察，Routes 返回独立描述切片，handler 闭包的状态仍由应用管理。首次开始 Mount 后永久冻结；重复 Mount 或随后 Add 返回 `ErrRegistrySealed`，空 router 返回 `ErrRouterMissing` 且仍可继续收集。所有媒体包装准备完毕才调用目标 router.Method。配置预检失败时目标没有被修改；目标调用 panic 转为 `ErrRouteInstall`，Goexit 保持原退出语义并记录失败。两者均留下 failed 状态，目标可能已有部分路由，宿主须丢弃或自行处置，不能直接开放请求或使用同一 Registry 重试。
 
-预检只覆盖本集合，不能发现目标 router 之前或其它批次安装的冲突，也不证明不同正则的匹配集合互不重叠。宿主必须串行修改 router，在成功返回后才开放请求；Registry 不提供热更新或目标回滚。OpenAPI 需使用下述显式静态计划；没有路由宏、端点加密策略链或自动认证provider发现，也不自动发现散落的 controller。
+预检只覆盖本集合，不能发现目标 router 之前或其它批次安装的冲突，也不证明不同正则的匹配集合互不重叠。宿主必须串行修改 router，在成功返回后才开放请求；Registry 不提供热更新或目标回滚。OpenAPI 和受管端点密码处理使用 `NewAuthorizedHandler` 的显式声明。认证 provider 和 controller 由宿主提供。
 
 ## 显式Bearer认证
 
@@ -167,6 +167,12 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 `ModernCryptoReplayGuard` 在认证通过后按租户、路由密钥域、`kid` 和 `rid` 原子登记请求。`NewMemoryModernCryptoReplayGuard` 适用于单进程，容量达到上限时继续保留所有未过期占位。多个实例可使用 `NewRedisModernCryptoReplayGuard`，共同配置同一 Redis 主来源及 namespace。Redis 客户端需关闭命令自动重试，并开启 context 和正的拨号、读写期限。Redis 的保留、复制、故障转移和避免淘汰有效占位由部署负责。
 
 保留时间须覆盖允许的过去、未来时钟窗口与最长请求处理时间。重复请求沿用原到期时间。占位异常或结果未知时禁止调用业务，原占位等到期后释放。Redis `Readiness` 以独立短期键探测写权限和 TTL 命令，业务 `rid` 保持原作用域。
+
+在 `AuthorizationConfig.ModernCrypto` 安装由 `NewModernCryptoRuntime` 创建的共享运行时。使用 `AuthorizedRoute.Crypto` 声明路由的 `KeyScope` 和 `Audience`。租户来自认证已固定的主体，单租户服务可显式设置 `FixedTenant`。密码路由总是接收加密请求，只有声明 `EncryptResponse` 的路由封装响应。重放存储须显式提供。应用需在开放流量前检查运行时的 `Readiness`。
+
+请求在认证授权之后才读取信封。只有精确的 `Content-Type: application/vnd.nasa.crypto+json;v=2` 及缺席或 `identity` 的 `Content-Encoding` 受到支持，也不能携带 `Idempotency-Key`。在读取之前按最坏大小保留进程内限额。先认证密文，再核对时钟并等待原子占位确认，最后才将 `application/json` 明文交给业务。密文错误、未知密钥和无效标签共用固定公开错误。
+
+双向路由适用于完整有界的 JSON 响应，禁用接管和流式输出。业务退出并取得完整密文之后才发布实际绑定的 HTTP 状态，原明文的实体校验头被清除，密文禁止缓存及压缩。双向路由的取消、超时和业务异常在原密钥仍可用时返回加密 503。已进入的 Go handler 须遵守 context 并实际退出才释放配额。使用自定义 HTTP writer 的宿主需保留物理读取限时。当前 OpenAPI 计划检查会拒绝同组含密码路由的普通 JSON 文档。
 
 ## 同目录 OpenAPI
 

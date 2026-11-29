@@ -141,7 +141,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 
 ## 配置、安全与运行边界
 
-宿主投影构造参数并管理凭据、外部连接和唯一关闭者。napp 支持本地候选准备、安装发布、真实回收，以及显式接线的文件来源自动驱动；健康路由由宿主安装，指标可通过 nametrics-core 与 nametrics-http 显式接线。当前不提供自动指标轮询或 OTLP exporter。支持的 Snapshot/Stats 与所需权限在组件文档中列明。
+宿主投影构造参数并管理凭据、外部连接和唯一关闭者。napp 支持本地候选准备、安装发布、真实回收，以及显式接线的文件来源自动驱动；健康路由由宿主安装，指标可通过 nametrics-core 与 nametrics-http 显式接线。跨度可通过 natelemetry 的有界队列和 OTLP/HTTP Collector 入口导出。支持的 Snapshot/Stats 与所需权限在组件文档中列明。
 
 - hystrix 提供并发隔离和超时，没有 circuit breaker 状态机。
 - naws-proto的FixedPlan支持非空primitive的FastFixed布局，含引用字段的内置消息仍拒绝该模式；长连接单帧限制不是进程总内存预算。

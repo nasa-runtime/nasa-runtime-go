@@ -15,3 +15,9 @@
 同一导出任务最多按 128 条及独立的 200 毫秒周期提交一批，尾批随停机排干。队列单独限制排队条数，排队加在途批次的文字合计最多 64 MiB。单条内容最多 8192 字节。调用方为属性和跨度名提供低基数、脱敏的数据。队列满或已停止时立即返回丢弃结局，未采样跨度只传播身份。`Snapshot()` 交付未决、确认与丢弃的独立计数。提交失败计为本批丢弃，每批只提交一次。
 
 `Close(ctx)` 撤销新增后等待真实尾批和提交任务退出。`Abort()` 向同步提交范围发出取消并停止接纳。即使调用方不再等待，尚未实际退出的 Sink 仍由原任务持有，随后可用 `Wait(ctx)` 继续观察。宿主在真实退出后才释放 Sink 的连接等依赖。Sink 出现 panic 或 Goexit 时，导出任务在其实际栈退回后关闭入口、结算未决工作并返回固定错误。
+
+## OTLP/HTTP Collector
+
+`NewOTLPHTTPSpanSink` 接收完整的 http(s) Collector URL，例如 `https://collector.example/v1/traces`，以及宿主拥有的 `http.RoundTripper`。`OTLPHTTPConfig.Encoding` 缺省使用 `OTLPJSON`，也可指定 `OTLPProtobuf`。两种格式都传输固定的 `service.name`、`service.instance.id`、可选部署属性与 `nasa` instrumentation scope。Collector 与 TLS 信任由宿主配置。
+
+把返回的 Sink 交给 `StartSpanExporter`。单批执行一次定向 POST，最多使用五秒及原任务期限中较短的预算。Collector 的 2xx 计为 HTTP 确认，其它状态、重定向或传输失败计为本批丢弃。计数反映 HTTP 交付结果。宿主等待导出任务真正结束后再退役传输。

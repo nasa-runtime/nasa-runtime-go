@@ -255,7 +255,7 @@ func removeS3DiskRegular(root *os.Root, name string) error {
 // - body：调用方重新提交的分片正文。
 // 返回：原文件的长度与 SHA-256 都相符时成功。
 func verifyS3DiskChunk(ctx context.Context, root *os.Root, name string, body []byte) error {
-	file, err := openS3DiskChunk(root, name)
+	file, err := openStagedRegularFile(root, name)
 	if err != nil {
 		return err
 	}
@@ -314,7 +314,7 @@ func (a *NasaAwsS3) readDiskChunk(ctx context.Context, root *os.Root, object, up
 	if err != nil || !proof.Mode().IsRegular() {
 		return nil, ioErr("S3 暂存代次文件不可确认")
 	}
-	file, err := openS3DiskChunk(root, a.diskChunkName(object, upload, part.number))
+	file, err := openStagedRegularFile(root, a.diskChunkName(object, upload, part.number))
 	if err != nil {
 		return nil, err
 	}
@@ -341,24 +341,24 @@ func (a *NasaAwsS3) readDiskChunk(ctx context.Context, root *os.Root, object, up
 	return body, nil
 }
 
-// openS3DiskChunk 业务作用：只从受限根采用已校验名称的普通文件，避免读入其它材料。
+// openStagedRegularFile 业务作用：只从受限根采用已校验名称的普通文件，避免读入其它材料。
 // 参数说明：
 // - root：已取得的物理暂存根。
-// - name：已验证的原分片或代次文件名。
+// - name：已验证的分片、代次或媒体文件名。
 // 返回：打开并复验身份的一致文件，调用方负责关闭。
-func openS3DiskChunk(root *os.Root, name string) (*os.File, error) {
+func openStagedRegularFile(root *os.Root, name string) (*os.File, error) {
 	before, err := root.Lstat(name)
 	if err != nil || !before.Mode().IsRegular() {
-		return nil, ioErr("S3 暂存分片不可确认")
+		return nil, ioErr("本地文件身份不可确认")
 	}
 	file, err := root.Open(name)
 	if err != nil {
-		return nil, ioErr("打开 S3 暂存分片失败: %v", err)
+		return nil, ioErr("打开本地文件失败: %v", err)
 	}
 	after, err := file.Stat()
 	if err != nil || !os.SameFile(before, after) {
 		_ = file.Close()
-		return nil, ioErr("S3 暂存分片身份已改变")
+		return nil, ioErr("本地文件身份已改变")
 	}
 	return file, nil
 }

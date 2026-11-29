@@ -3,9 +3,8 @@ package naobject
 import (
 	"context"
 	"fmt"
-	"math"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -15,62 +14,36 @@ import (
 // - vf：帧的名称后缀和格式。
 // 返回：派生帧的相对或绝对本地路径，路径基准沿用原视频。
 func frameOutputPath(videoPath string, vf *VideoFrame) string {
-	stem := videoPath
-	if i := strings.LastIndexByte(videoPath, '.'); i >= 0 {
-		stem = videoPath[:i]
-	}
+	stem := strings.TrimSuffix(videoPath, filepath.Ext(videoPath))
 	return fmt.Sprintf("%s%s.%s", stem, vf.Extension, vf.Format)
 }
 
-// frameToPic 业务作用：通过宿主 ffmpeg 从原视频提取一帧并按配置输出。
+// frameToPic 业务作用：从已打开的本地原视频取得受限的单帧并独占发布。
 // 参数说明：
 // - ctx：进程执行及退出的期限。
 // - videoPath：宿主已准备妥当的本地媒体。
 // - vf：待提取时刻、缩放、编码和本地命名约定。
-// 返回：进程成功且本地帧存在时交付路径，进程或输出异常时返回错误。
+// 返回：关闭子进程且确认完整帧已发布时返回路径；已有输出文件及运行失败时保留原对象。
 func frameToPic(ctx context.Context, videoPath string, vf *VideoFrame) (string, error) {
 	out := frameOutputPath(videoPath, vf)
-
-	args := []string{"-y"}
-	if vf.Time > 0 {
-		args = append(args, "-ss", fmt.Sprintf("%.3f", float64(vf.Time)/1000.0))
+	root, err := os.OpenRoot(filepath.Dir(videoPath))
+	if err != nil {
+		return "", ioErr("打开取帧目录失败: %v", err)
 	}
-	args = append(args, "-i", videoPath)
-	args = append(args, "-frames:v", "1")
-
-	// 单边约束沿用源比例。双边尺寸由调用方选择放入边界或拉伸到指定大小。
-	if vf.Width > 0 || vf.Height > 0 {
-		var scale string
-		keep := vf.KeepAspectRatio == nil || *vf.KeepAspectRatio
-		switch {
-		case vf.Width > 0 && vf.Height > 0 && !keep:
-			scale = fmt.Sprintf("scale=%d:%d", vf.Width, vf.Height)
-		case vf.Width > 0 && vf.Height > 0:
-			scale = fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease", vf.Width, vf.Height)
-		case vf.Width > 0:
-			scale = fmt.Sprintf("scale=%d:-1", vf.Width)
-		default: // vf.Height > 0
-			scale = fmt.Sprintf("scale=-1:%d", vf.Height)
-		}
-		args = append(args, "-vf", scale)
+	defer root.Close()
+	file, err := openStagedRegularFile(root, filepath.Base(videoPath))
+	if err != nil {
+		return "", err
 	}
-
-	// 把宿主的大小比例映射至有损编码的质量区间。
-	if vf.CompSize > 0.0 && vf.CompSize < 1.0 {
-		q := int(math.Round(2.0 + (1.0-float64(vf.CompSize))*29.0))
-		args = append(args, "-q:v", fmt.Sprintf("%d", q))
+	defer file.Close()
+	body, err := runVideoFrame(ctx, file, nfsExt(videoPath), vf)
+	if err != nil {
+		return "", err
 	}
-	args = append(args, out)
-
-	// 等待实际取帧进程退出，再向上传流程交付本地输出。
-	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
-	if err := cmd.Run(); err != nil {
-		return "", ioErr("ffmpeg run: %v", err)
+	if err := publishVideoFrame(ctx, root, filepath.Base(out), body); err != nil {
+		return "", err
 	}
-	if _, err := os.Stat(out); err != nil {
-		return "", backendErr("ffmpeg 取帧未产出: %s", out)
-	}
-	return out, nil
+	return out, syncNFSChunkDirectory(root, ".")
 }
 
 // s3UploadWithFrames 业务作用：发布主视频及已在本地生成的派生帧。

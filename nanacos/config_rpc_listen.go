@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -89,6 +88,10 @@ func (c *ConfigRPC) configSubscription(refs []ConfigRef) (*ConfigChangeSubscript
 	if len(refs) == 0 || len(refs) > configRPCBytes/32 {
 		return nil, ErrConfigReference
 	}
+	plan, err := freezeConfigRefs(refs, c.options.Group)
+	if err != nil {
+		return nil, err
+	}
 	subscription := &ConfigChangeSubscription{
 		client:  c,
 		records: make([]configRPCListenContext, 0, len(refs)),
@@ -96,17 +99,10 @@ func (c *ConfigRPC) configSubscription(refs []ConfigRef) (*ConfigChangeSubscript
 		changes: make(chan struct{}, 1),
 		done:    make(chan struct{}),
 	}
-	for _, ref := range refs {
-		group := ref.Group
-		if strings.TrimSpace(group) == "" {
-			group = c.options.Group
-		}
-		if !validConfigCoordinate(ref.DataID, 256) || !validConfigCoordinate(group, 128) {
-			return nil, ErrConfigReference
-		}
+	for _, ref := range plan {
 		key := configRPCConfigKey{
 			dataID: ref.DataID,
-			group:  group,
+			group:  ref.Group,
 		}
 		if _, exists := subscription.keys[key]; exists {
 			continue
@@ -114,7 +110,7 @@ func (c *ConfigRPC) configSubscription(refs []ConfigRef) (*ConfigChangeSubscript
 		subscription.keys[key] = struct{}{}
 		subscription.records = append(subscription.records, configRPCListenContext{
 			DataID: ref.DataID,
-			Group:  group,
+			Group:  ref.Group,
 			Tenant: c.options.Namespace,
 		})
 	}

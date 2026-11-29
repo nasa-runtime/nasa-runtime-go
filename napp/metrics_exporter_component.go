@@ -29,7 +29,9 @@ type MetricsExporterOptions struct {
 	ReaderOwner    string
 	ReaderResource string
 	// SQLSourceOwners 是借入观测的受管 SQL 或 SQLite 来源组件名，最多 64 个。
-	SQLSourceOwners  []string
+	SQLSourceOwners []string
+	// SQLMapperOwners 是在准备期登记原 Mapper 指标的组件名，最多 64 个。
+	SQLMapperOwners  []string
 	Config           *ConfigSnapshot
 	IdentityDefaults metrics.IdentityDefaults
 	HTTP             metricHTTP.Config
@@ -93,27 +95,30 @@ func DefaultMetricsExporterOptions() MetricsExporterOptions {
 func NewMetricsExporterComponent(options MetricsExporterOptions) (Component, error) {
 	if !validResourceName(options.Name) || options.ReaderOwner != "" && (!validResourceName(options.ReaderOwner) || !validResourceName(options.ReaderResource)) ||
 		options.Name == options.ReaderOwner || options.Config == nil || options.Config.version == 0 ||
-		options.HTTP.Reader != nil || options.HTTP.AccessToken != nil || len(options.SQLSourceOwners) > maxSQLMetricSources {
+		options.HTTP.Reader != nil || options.HTTP.AccessToken != nil || len(options.SQLSourceOwners) > maxSQLMetricSources || len(options.SQLMapperOwners) > maxSQLMetricSources {
 		return Component{}, ErrMetricsScrapeConfigInvalid
 	}
 	frozen := *options.Config
 	options.Config = &frozen
 	options.SQLSourceOwners = slices.Clone(options.SQLSourceOwners)
+	options.SQLMapperOwners = slices.Clone(options.SQLMapperOwners)
 	var dependencies []string
 	if options.ReaderOwner != "" {
 		dependencies = []string{options.ReaderOwner}
 	}
-	seen := make(map[string]struct{}, len(options.SQLSourceOwners))
-	for _, name := range options.SQLSourceOwners {
-		if !validResourceName(name) || name == options.Name {
-			return Component{}, ErrSQLMetricsBinding
-		}
-		if _, duplicate := seen[name]; duplicate {
-			return Component{}, ErrSQLMetricsBinding
-		}
-		seen[name] = struct{}{}
-		if name != options.ReaderOwner {
-			dependencies = append(dependencies, name)
+	for _, names := range [][]string{options.SQLSourceOwners, options.SQLMapperOwners} {
+		seen := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			if !validResourceName(name) || name == options.Name {
+				return Component{}, ErrSQLMetricsBinding
+			}
+			if _, duplicate := seen[name]; duplicate {
+				return Component{}, ErrSQLMetricsBinding
+			}
+			seen[name] = struct{}{}
+			if !slices.Contains(dependencies, name) {
+				dependencies = append(dependencies, name)
+			}
 		}
 	}
 	owner := &metricsExporterOwner{options: options}

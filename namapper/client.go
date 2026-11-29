@@ -337,6 +337,16 @@ func (c *Client) DatasourceMetrics(config core.MapperMetricsBridgeConfig, record
 	return actual.Neutral(config)
 }
 
+// SourceIdentity 业务作用：向应用观测登记提供本客户端固定绑定的数据源事实，以复验物理来源。
+// 参数说明: 无。
+// 返回：原来源的名称、驱动和进程内代次，无效客户端返回零值。
+func (c *Client) SourceIdentity() natx.SourceIdentity {
+	if c == nil || c.state == nil {
+		return natx.SourceIdentity{}
+	}
+	return c.state.identity
+}
+
 // String 业务作用：client默认诊断不展开来源、方法目录或连接材料。
 // 参数说明: 无。
 // 返回：固定类型摘要。

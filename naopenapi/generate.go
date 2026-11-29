@@ -118,7 +118,7 @@ func GenerateWithLimits(title, version string, routes []RouteContract, limits Li
 			return nil, ErrContract
 		}
 		if route.Consumes != nil {
-			media, err := mediaType(*route.Consumes)
+			media, err := mediaType(*route.Consumes, route.PreserveMediaParameters)
 			if err != nil {
 				return nil, err
 			}
@@ -129,6 +129,27 @@ func GenerateWithLimits(title, version string, routes []RouteContract, limits Li
 			operation["requestBody"] = map[string]any{
 				"required": true,
 				"content":  content(media, schema),
+			}
+		}
+		for _, detail := range []struct {
+			name   string
+			schema *SchemaContract
+		}{
+			{
+				name:   "x-nasa-plaintext-request-schema",
+				schema: route.PlaintextRequestSchema,
+			},
+			{
+				name:   "x-nasa-plaintext-response-schema",
+				schema: route.PlaintextResponseSchema,
+			},
+		} {
+			if detail.schema != nil {
+				ref, err := g.register(*detail.schema)
+				if err != nil {
+					return nil, err
+				}
+				operation[detail.name] = ref
 			}
 		}
 		if route.AuthRequired {
@@ -245,7 +266,7 @@ func (g *generator) responses(route RouteContract) (map[string]any, error) {
 	if route.Produces != nil {
 		media = *route.Produces
 	}
-	media, err := mediaType(media)
+	media, err := mediaType(media, route.PreserveMediaParameters)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +284,7 @@ func (g *generator) responses(route RouteContract) (map[string]any, error) {
 	}
 	responses := map[string]any{strconv.Itoa(int(route.SuccessStatus)): success}
 	for _, response := range route.AdditionalResponses {
-		if response.Status < 100 || response.Status > 599 || strings.TrimSpace(response.Description) == "" || noBody(response.Status) && (response.MediaType != nil || response.Schema != nil) || response.Schema != nil && response.MediaType == nil {
+		if response.Status < 100 || response.Status > 599 || strings.TrimSpace(response.Description) == "" || noBody(response.Status) && (response.MediaType != nil || response.Schema != nil || len(response.AdditionalMedia) != 0) || response.Schema != nil && response.MediaType == nil {
 			return nil, ErrContract
 		}
 		key := strconv.Itoa(int(response.Status))
@@ -271,8 +292,9 @@ func (g *generator) responses(route RouteContract) (map[string]any, error) {
 			return nil, ErrConflict
 		}
 		value := map[string]any{"description": response.Description}
+		mediaEntries := make(map[string]any)
 		if response.MediaType != nil {
-			media, err := mediaType(*response.MediaType)
+			media, err := mediaType(*response.MediaType, route.PreserveMediaParameters)
 			if err != nil {
 				return nil, err
 			}
@@ -280,7 +302,24 @@ func (g *generator) responses(route RouteContract) (map[string]any, error) {
 			if err != nil {
 				return nil, err
 			}
-			value["content"] = content(media, schema)
+			mediaEntries[media] = map[string]any{"schema": schema}
+		}
+		for _, alternate := range response.AdditionalMedia {
+			media, err := mediaType(alternate.MediaType, route.PreserveMediaParameters)
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := mediaEntries[media]; exists {
+				return nil, ErrConflict
+			}
+			schema, err := g.optionalSchema(alternate.Schema)
+			if err != nil {
+				return nil, err
+			}
+			mediaEntries[media] = map[string]any{"schema": schema}
+		}
+		if len(mediaEntries) != 0 {
+			value["content"] = mediaEntries
 		}
 		responses[key] = value
 	}

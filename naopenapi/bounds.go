@@ -2,6 +2,7 @@ package naopenapi
 
 import (
 	"encoding/json"
+	"mime"
 	"strings"
 	"unicode/utf8"
 )
@@ -45,7 +46,7 @@ func preflight(title, version string, routes []RouteContract, limits Limits) err
 				return ErrCapacity
 			}
 		}
-		for _, schema := range []*SchemaContract{route.RequestSchema, route.ResponseSchema} {
+		for _, schema := range []*SchemaContract{route.RequestSchema, route.ResponseSchema, route.PlaintextRequestSchema, route.PlaintextResponseSchema} {
 			if schema != nil && !chargeSchema(*schema, &remaining) {
 				return ErrCapacity
 			}
@@ -58,6 +59,14 @@ func preflight(title, version string, routes []RouteContract, limits Limits) err
 		for _, response := range route.AdditionalResponses {
 			if !chargeText(response.Description, 4096, &remaining) || response.MediaType != nil && !chargeText(*response.MediaType, 255, &remaining) || response.Schema != nil && !chargeSchema(*response.Schema, &remaining) {
 				return ErrCapacity
+			}
+			if len(response.AdditionalMedia) > 16 {
+				return ErrCapacity
+			}
+			for _, alternate := range response.AdditionalMedia {
+				if !chargeText(alternate.MediaType, 255, &remaining) || (alternate.Schema != nil && !chargeSchema(*alternate.Schema, &remaining)) {
+					return ErrCapacity
+				}
 			}
 		}
 	}
@@ -125,11 +134,12 @@ func validParameter(parameter ParameterContract) bool {
 	return true
 }
 
-// mediaType 业务作用：保留原合同的媒体类型主体，参数不进入OpenAPI content键，不猜测正文编码。
+// mediaType 业务作用：按合同生成线上媒体表示，旧媒体沿用主体，精确媒体保留参数。
 // 参数说明：
-// - text：最多255字节原声明，首个分号后的参数不在本生成器验证范围。
-// 返回：trim后的原大小写type/subtype；空主体、通配符或本层字符集外名称拒绝。
-func mediaType(text string) (string, error) {
+// - text：最多 255 字节原声明。
+// - preserveParameters：线上精确匹配参数时保留完整媒体值。
+// 返回：受检媒体键；非法主体或无效的精确媒体声明拒绝。
+func mediaType(text string, preserveParameters bool) (string, error) {
 	if len(text) > 255 {
 		return "", ErrContract
 	}
@@ -145,6 +155,15 @@ func mediaType(text string) (string, error) {
 				return "", ErrContract
 			}
 		}
+	}
+	if preserveParameters {
+		if strings.TrimSpace(text) != text || strings.ContainsAny(text, "\r\n\x00") {
+			return "", ErrContract
+		}
+		if _, _, err := mime.ParseMediaType(text); err != nil {
+			return "", ErrContract
+		}
+		return text, nil
 	}
 	return media, nil
 }

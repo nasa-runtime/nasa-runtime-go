@@ -52,6 +52,7 @@ type openAPIRouteFact struct {
 	consumes  string
 	produces  string
 	protected bool
+	crypto    *ModernCryptoRoute
 }
 
 // NewOpenAPIPlan 业务作用：从同一原静态目录派生完整文档声明，并在任何日志前校验和冻结全部业务材料。
@@ -126,6 +127,13 @@ func NewOpenAPIPlan(routes []AuthorizedRoute, config OpenAPIConfig) (plan *OpenA
 			media := route.Produces
 			contract.Produces = &media
 		}
+		if configured := routes[index].Crypto; configured != nil {
+			crypto := *configured
+			state.facts[index].crypto = &crypto
+			if err := applyModernCryptoOpenAPI(crypto, &contract); err != nil {
+				return nil, err
+			}
+		}
 		state.contracts[index] = contract
 	}
 	// 先以完整原文和所有总预算裁决，再复制可变切片及指针，避免为被拒绝的巨型声明先做深拷贝。
@@ -135,6 +143,8 @@ func NewOpenAPIPlan(routes []AuthorizedRoute, config OpenAPIConfig) (plan *OpenA
 	for index, contract := range state.contracts {
 		contract.RequestSchema = copyOpenAPISchema(contract.RequestSchema)
 		contract.ResponseSchema = copyOpenAPISchema(contract.ResponseSchema)
+		contract.PlaintextRequestSchema = copyOpenAPISchema(contract.PlaintextRequestSchema)
+		contract.PlaintextResponseSchema = copyOpenAPISchema(contract.PlaintextResponseSchema)
 		contract.Parameters = append([]naopenapi.ParameterContract{}, contract.Parameters...)
 		contract.AdditionalResponses = append([]naopenapi.ResponseContract{}, contract.AdditionalResponses...)
 		for responseIndex := range contract.AdditionalResponses {
@@ -143,6 +153,11 @@ func NewOpenAPIPlan(routes []AuthorizedRoute, config OpenAPIConfig) (plan *OpenA
 			if response.MediaType != nil {
 				media := *response.MediaType
 				response.MediaType = &media
+			}
+			response.AdditionalMedia = append([]naopenapi.MediaContract(nil), response.AdditionalMedia...)
+			for index := range response.AdditionalMedia {
+				alternate := &response.AdditionalMedia[index]
+				alternate.Schema = copyOpenAPISchema(alternate.Schema)
 			}
 		}
 		state.contracts[index] = contract
@@ -188,31 +203,37 @@ func (p OpenAPIPlan) CheckRoutes(routes []AuthorizedRoute) error {
 	}
 	descriptions := make([]Route, len(routes))
 	protected := make([]bool, len(routes))
+	crypto := make([]*ModernCryptoRoute, len(routes))
 	for index, route := range routes {
 		descriptions[index], protected[index] = route.Route, route.Protected
+		crypto[index] = route.Crypto
 	}
 	descriptions, err := validateRoutes(descriptions)
 	if err != nil {
 		return err
 	}
-	if !p.matches(descriptions, protected) {
+	if !p.matches(descriptions, protected, crypto) {
 		return ErrOpenAPIInvalid
 	}
 	return nil
 }
 
-// matches 业务作用：在授权发布前复验计划确实描述同一静态目录，阻止方法、媒体或保护声明漂移。
+// matches 业务作用：在授权发布前复验同一静态目录，阻止方法、媒体、保护或密码方向漂移。
 // 参数说明：
 // - routes：本次完整受检且规范化的原路由。
 // - protected：与原目录同序的静态保护声明。
+// - crypto：与原目录同序的端点密码声明。
 // 返回：所有固定事实逐项相同才true，不比较handler实现或推断DTO执行语义。
-func (p OpenAPIPlan) matches(routes []Route, protected []bool) bool {
-	if p.state == nil || len(routes) != len(p.state.facts) || len(protected) != len(routes) {
+func (p OpenAPIPlan) matches(routes []Route, protected []bool, crypto []*ModernCryptoRoute) bool {
+	if p.state == nil || len(routes) != len(p.state.facts) || len(protected) != len(routes) || len(crypto) != len(routes) {
 		return false
 	}
 	for index, route := range routes {
 		fact := p.state.facts[index]
 		if route.Method != fact.method || route.Path != fact.path || route.Consumes != fact.consumes || route.Produces != fact.produces || protected[index] != fact.protected {
+			return false
+		}
+		if (fact.crypto == nil) != (crypto[index] == nil) || (fact.crypto != nil && *fact.crypto != *crypto[index]) {
 			return false
 		}
 	}

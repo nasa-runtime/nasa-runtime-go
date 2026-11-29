@@ -172,11 +172,13 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 请求在认证授权之后才读取信封。只有精确的 `Content-Type: application/vnd.nasa.crypto+json;v=2` 及缺席或 `identity` 的 `Content-Encoding` 受到支持，也不能携带 `Idempotency-Key`。在读取之前按最坏大小保留进程内限额。先认证密文，再核对时钟并等待原子占位确认，最后才将 `application/json` 明文交给业务。密文错误、未知密钥和无效标签共用固定公开错误。
 
-双向路由适用于完整有界的 JSON 响应，禁用接管和流式输出。业务退出并取得完整密文之后才发布实际绑定的 HTTP 状态，原明文的实体校验头被清除，密文禁止缓存及压缩。双向路由的取消、超时和业务异常在原密钥仍可用时返回加密 503。已进入的 Go handler 须遵守 context 并实际退出才释放配额。使用自定义 HTTP writer 的宿主需保留物理读取限时。当前 OpenAPI 计划检查会拒绝同组含密码路由的普通 JSON 文档。
+双向路由适用于完整有界的 JSON 响应，禁用接管和流式输出。业务退出并取得完整密文之后才发布实际绑定的 HTTP 状态，原明文的实体校验头被清除，密文禁止缓存及压缩。双向路由的取消、超时和业务异常在原密钥仍可用时返回加密 503。已进入的 Go handler 须遵守 context 并实际退出才释放配额。使用自定义 HTTP writer 的宿主需保留物理读取限时。
 
 ## 同目录 OpenAPI
 
 `NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。
+
+密码路由的 OpenAPI `content` 使用完整 `application/vnd.nasa.crypto+json;v=2` 和七字段信封。业务提供的明文 DTO 由 `x-nasa-plaintext-request-schema` 和 `x-nasa-plaintext-response-schema` 指明。可在认证前和认证后返回的同一个 HTTP 状态可同时声明普通失败 JSON 和密码信封。路由密码声明须与计划一致，双向路由拒绝流式或无正文成功状态。
 
 ```go
 plan, err := naweb.NewOpenAPIPlan(routes, naweb.OpenAPIConfig{

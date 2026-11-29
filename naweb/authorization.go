@@ -164,10 +164,6 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 			if cryptoRuntime.state == nil {
 				return nil, ErrModernCryptoConfig
 			}
-			if config.OpenAPI != nil {
-				// 端点文档必须描述真实的线上报文，普通 JSON 合同不能随密码入口一起发布。
-				return nil, ErrOpenAPIInvalid
-			}
 			declaration := *route.Crypto
 			cryptoRoutes[index] = &declaration
 			encryptedFlags[index] = true
@@ -180,7 +176,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	if config.OpenAPI != nil {
 		plan := *config.OpenAPI
 		// 文档只能绑定同一受检目录，不能用另一份方法、媒体或保护声明描述即将发布的业务树。
-		if !plan.matches(routes, protectedFlags) {
+		if !plan.matches(routes, protectedFlags, cryptoRoutes) {
 			return nil, ErrOpenAPIInvalid
 		}
 		state.documentation = plan.state

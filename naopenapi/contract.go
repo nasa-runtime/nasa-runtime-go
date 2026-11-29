@@ -34,26 +34,36 @@ type ParameterContract struct {
 	Schema   SchemaContract
 }
 
+// MediaContract 描述同一 HTTP 状态下的一种额外报文表示。
+type MediaContract struct {
+	MediaType string
+	Schema    *SchemaContract
+}
+
 type ResponseContract struct {
-	Status      uint16
-	Description string
-	MediaType   *string
-	Schema      *SchemaContract
+	Status          uint16
+	Description     string
+	MediaType       *string
+	Schema          *SchemaContract
+	AdditionalMedia []MediaContract
 }
 
 type RouteContract struct {
-	Method              string
-	Path                string
-	OperationID         string
-	Consumes            *string
-	Produces            *string
-	RequestSchema       *SchemaContract
-	ResponseSchema      *SchemaContract
-	Parameters          []ParameterContract
-	SuccessStatus       uint16
-	AdditionalResponses []ResponseContract
-	Streaming           bool
-	AuthRequired        bool
+	Method                  string
+	Path                    string
+	OperationID             string
+	Consumes                *string
+	Produces                *string
+	RequestSchema           *SchemaContract
+	ResponseSchema          *SchemaContract
+	Parameters              []ParameterContract
+	SuccessStatus           uint16
+	AdditionalResponses     []ResponseContract
+	Streaming               bool
+	AuthRequired            bool
+	PreserveMediaParameters bool
+	PlaintextRequestSchema  *SchemaContract
+	PlaintextResponseSchema *SchemaContract
 }
 
 // Limits 限定完整输入、生成工作与最终文档，所有字段必须显式为正；不是进程总并发额度。

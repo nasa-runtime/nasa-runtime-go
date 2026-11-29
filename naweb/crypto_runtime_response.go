@@ -99,7 +99,7 @@ func (capture *modernCryptoResponse) WriteHeader(status int) {
 	if capture.status != 0 || capture.failed {
 		return
 	}
-	if status < 200 || status > 599 || status == http.StatusNoContent || status == http.StatusResetContent || status == http.StatusNotModified {
+	if !modernCryptoResponseStatusAllowed(status) {
 		capture.failed = true
 		return
 	}
@@ -124,6 +124,14 @@ func (capture *modernCryptoResponse) WriteHeader(status int) {
 	}
 	capture.status = status
 	capture.frozen = capture.header.Clone()
+}
+
+// modernCryptoResponseStatusAllowed 业务作用：由实际密码响应和同目录文档共享可承载完整 JSON 的状态范围。
+// 参数说明：
+// - status：待使用的 HTTP 状态。
+// 返回：最终响应且协议允许正文时为 true。
+func modernCryptoResponseStatusAllowed(status int) bool {
+	return status >= 200 && status <= 599 && status != http.StatusNoContent && status != http.StatusResetContent && status != http.StatusNotModified
 }
 
 // Write 业务作用：在上限内保留全部业务响应供一次 AEAD 操作。

@@ -15,3 +15,5 @@
 `NewDashboardPlan` 为 Mapper、连接池和事务槽、通知及接口生成 Grafana 看板。环境和集群初始选中原部署，面板支持按业务指标维度和实例下钻。全部看板引用同一受管或既有 Prometheus 数据源 UID，通过 `Dashboards` 取得独立 JSON。原查询缺失样本时显示无数据。
 
 Linux 和 macOS 上的控制面副本可用 `OpenFileAuthority` 竞争同一个真实锁文件。每次写入前复验原文件身份，关停时等待实际动作完成后归还锁。开启逐容器发现时，`NewPrometheusPublisher` 只向原部署归属的配置文件原子发布，之后复验所有权并调用固定的 Prometheus reload 端点。`PrometheusPublication` 分别报告已发布文件和接收端确认，便于在 reload 失败时由原 owner 重试。
+
+`NewGrafanaReconciler` 独立接受固定 Grafana 端点、组织、凭据来源和同部署资源计划。`Reconcile` 按数据源、目录、看板和告警组顺序调和。已有数据源只按 UID 验证；受管资源以明确 owner 更新，看板使用刚回读的原版本提交。规则组保存每条规则的归属和固定数据源，实际查询缺席时保持 NoData。凭据按请求取得，用后的源缓冲会清理。

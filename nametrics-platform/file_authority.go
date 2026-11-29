@@ -24,6 +24,24 @@ type FileAuthority struct {
 	state *fileAuthorityState
 }
 
+// Authority 由组件提供同一部署的独占写入护栏，防止调用方绕过物理或集群所有权。
+type Authority interface {
+	// guard 业务作用：确认本部署权威后在原操作退出前保留责任。
+	// 参数说明：
+	// - ctx：副作用预算。
+	// - action：已固定的实际写入主体。
+	// 返回：原动作终态或确定失权。
+	guard(ctx context.Context, action func() error) error
+	// scope 业务作用：交付当前权威绑定的不可变部署范围。
+	// 参数说明: 无。
+	// 返回：原范围，非法权威返回空。
+	scope() *scopeState
+	// freeze 业务作用：固定权威原句柄，调用者重新赋值不会改绑资源。
+	// 参数说明: 无。
+	// 返回：保留同一物理占有的独立句柄。
+	freeze() Authority
+}
+
 type fileAuthorityState struct {
 	scope    *scopeState
 	path     string
@@ -65,6 +83,24 @@ func OpenFileAuthority(scope *Scope, filename string) (*FileAuthority, error) {
 		file:     file,
 		slot:     make(chan struct{}, 1),
 	}}, nil
+}
+
+// scope 业务作用：用真正取锁的原范围限制后续发布者。
+// 参数说明: 无。
+// 返回：被冻结的部署身份，空权威不提供范围。
+func (a *FileAuthority) scope() *scopeState {
+	if a == nil || a.state == nil {
+		return nil
+	}
+	return a.state.scope
+}
+
+// freeze 业务作用：保留已取得的原文件锁句柄供托管动作复验。
+// 参数说明: 无。
+// 返回：同一物理占有的独立句柄。
+func (a *FileAuthority) freeze() Authority {
+	frozen := *a
+	return &frozen
 }
 
 // guard 业务作用：每次外部副作用前复验原锁，然后持续持有直到本次操作实际退出。

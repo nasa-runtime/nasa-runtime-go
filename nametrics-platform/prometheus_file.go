@@ -25,7 +25,7 @@ var (
 // PrometheusPublisherOptions 绑定同一部署文件权威、显式发布位置和固定 reload 端点。
 type PrometheusPublisherOptions struct {
 	Discovery  *DiscoveryPlan
-	Authority  *FileAuthority
+	Authority  Authority
 	Client     *httpclient.Client
 	ConfigFile string
 	ReloadURL  string
@@ -33,7 +33,7 @@ type PrometheusPublisherOptions struct {
 
 // PrometheusPublisher 持有独立冻结的采集配置和远端 reload 请求。
 type PrometheusPublisher struct {
-	authority FileAuthority
+	authority Authority
 	client    *httpclient.Client
 	reload    *httpclient.Request
 	filename  string
@@ -54,10 +54,15 @@ type PrometheusPublication struct {
 // 返回：准备好的发布者。发现模式、文件位置、权威部署或远端地址不匹配时拒绝，不写文件或联网。
 func NewPrometheusPublisher(options PrometheusPublisherOptions) (*PrometheusPublisher, error) {
 	if options.Discovery == nil || options.Discovery.state == nil || options.Discovery.state.options.Mode != DiscoveryDockerDNS ||
-		options.Authority == nil || options.Authority.state == nil || options.Client == nil || !validPlatformFile(options.ConfigFile) ||
-		filepath.Clean(options.ConfigFile) == filepath.Clean(options.Authority.state.path) ||
-		*options.Discovery.state.scope != *options.Authority.state.scope {
+		options.Authority == nil || options.Authority.scope() == nil || options.Client == nil || !validPlatformFile(options.ConfigFile) ||
+		*options.Discovery.state.scope != *options.Authority.scope() {
 		return nil, ErrInvalid
+	}
+	authority := options.Authority.freeze()
+	if file, ok := authority.(*FileAuthority); ok {
+		if filepath.Clean(options.ConfigFile) == filepath.Clean(file.state.path) {
+			return nil, ErrInvalid
+		}
 	}
 	parsed, err := url.Parse(options.ReloadURL)
 	if err != nil || parsed.User != nil || strings.Contains(options.ReloadURL, "#") || parsed.Hostname() == "" ||
@@ -78,7 +83,7 @@ func NewPrometheusPublisher(options PrometheusPublisherOptions) (*PrometheusPubl
 	}
 	marker := []byte("# nasa-owner:" + options.Discovery.state.scope.ownerID("owner") + "\n")
 	return &PrometheusPublisher{
-		authority: *options.Authority,
+		authority: authority,
 		client:    options.Client,
 		reload:    reload,
 		filename:  options.ConfigFile,

@@ -162,6 +162,8 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 解析得到的字段用于重建 AAD，调用方须使用真实 HTTP target、受信租户及固定路由配置，并在密文认证后执行时间窗与重放检查。只使用报文编解码的路由仍由宿主装配密码处理和流量限制。
 
+`ModernCryptoKeyRegistry` 按受信租户与路由密钥域选择一个最多 16 条记录的密钥环，每环恰有一个 active。`OpenRequest` 只读取信封明确指定且当前可用的 active 或 decrypt-only 密钥，`SealResponse` 使用经认证请求固定的原 `kid` 和 `rid`。主密钥须从宿主秘密来源交给 `NewModernCryptoKeyMaterial`。轮换整批发布，保留最多 4096 个历史身份的调用次数和退役状态，已有身份不能偷偷更换材料。每个 `kid` 的进程内调用上限可配置至 2³²。宿主管理跨进程及重启后的总使用额度和长期轮换。
+
 `ModernCryptoReplayGuard` 在认证通过后按租户、路由密钥域、`kid` 和 `rid` 原子登记请求。`NewMemoryModernCryptoReplayGuard` 适用于单进程，容量达到上限时继续保留所有未过期占位。多个实例可使用 `NewRedisModernCryptoReplayGuard`，共同配置同一 Redis 主来源及 namespace。Redis 客户端需关闭命令自动重试，并开启 context 和正的拨号、读写期限。Redis 的保留、复制、故障转移和避免淘汰有效占位由部署负责。
 
 保留时间须覆盖允许的过去、未来时钟窗口与最长请求处理时间。重复请求沿用原到期时间。占位异常或结果未知时禁止调用业务，原占位等到期后释放。Redis `Readiness` 以独立短期键探测写权限和 TTL 命令，业务 `rid` 保持原作用域。

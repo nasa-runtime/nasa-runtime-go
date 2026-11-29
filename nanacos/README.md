@@ -15,7 +15,7 @@
 
 `NewConfigClient` 借用原 HTTP 客户端，并冻结 Nacos 端点、命名空间、默认分组和访问预算。默认命名空间、分组为 `public`、`DEFAULT_GROUP`。用 `FetchDefaultGroup` 读取默认分组，用 `Fetch` 指定分组。结果提供服务端原文、MD5、内容格式和同次元数据。读取期限覆盖宿主令牌提供者和 HTTP 请求。
 
-可选配置用 `FetchOptional`，只有完整应答确认文档缺席时返回空值和成功。鉴权、传输或协议失败应传给配置发布方。需要解密的配置返回 `ErrConfigEncrypted`。客户端遵循原 HTTP 池的响应容量，默认发送 `nasa-runtime-go`，显式 `UserAgent` 优先。
+可选配置用 `FetchOptional`，只有完整应答确认文档缺席时返回空值和成功。鉴权、传输或协议失败应传给配置发布方。缺少可用解密插件时返回 `ErrConfigEncrypted`。客户端遵循原 HTTP 池的响应容量，默认发送 `nasa-runtime-go`，显式 `UserAgent` 优先。
 
 ## 原生配置会话
 
@@ -32,5 +32,9 @@
 `PublishCAS` 和 `PublishCASTyped` 使用先前读取的同一配置文档 MD5，把比较和新正文一起交由 Nacos 裁决。明确摘要失配返回 `false, nil`，鉴权失败和无有效回执分别返回错误。收到 `ErrConfigWriteUnconfirmed` 时，应以原命名空间、组和文档标识核对服务器当前内容后再决定下一步。客户端对条件写入只提交一次。
 
 `PublishInitial` 在权威查询确认文档缺席后才发送普通发布。预读与写入之间存在并发窗口，调用方应分配唯一首发身份并回读确认。已经存在的文档直接返回 `false, nil`。用 `Remove` 请求删除确切配置文档，确认回执与订阅观察分开，已有业务视图随后按来源发布规则更新。
+
+### 配置加解密插件
+
+`ConfigOptions.EncryptionPlugins` 与 `ConfigRPCOptions.EncryptionPlugins` 按 `cipher-算法-文档` 的算法段选择第一项匹配插件。宿主实现密钥管理以及加密和解密，两个操作都收到原命名空间、分组和文档。原生发布用插件确认的成对密文和封装密钥提交，转换失败会停止写入。查询同时取得封装密钥时需要匹配的解密插件，失败会拒绝交付配置。成功解密仍保留服务端原 MD5，可用于同一文档的 CAS。
 
 `FetchMany` 按 `ConfigRef` 的原声明顺序读取多份文档，并交付最终分组、原内容、服务端摘要及条目声明的 `FileExtension`。可选缺席会从结果跳过，必需缺席或任何读取失败拒绝整个集合。集合适合按顺序合并，服务端各份文档的读取时刻可以不同。

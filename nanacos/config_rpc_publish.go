@@ -135,6 +135,26 @@ func validConfigPublication(dataID, group, content, contentType string) bool {
 // - expectedMD5：条件写入的原摘要，为空表示调用方明确选择普通发布。
 // 返回：成功及明确摘要冲突可分别裁决，权限失败或不确定回执保留错误身份。
 func (c *ConfigRPC) publishDocument(ctx context.Context, dataID, group, content, contentType, expectedMD5 string) (bool, error) {
+	if len(c.encryption) != 0 {
+		budget, release, err := c.configCallContext(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer release()
+		ctx = budget
+	}
+	sealed, err := c.encryption.encode(ctx, ConfigScope{
+		Namespace: c.options.Namespace,
+		Group:     group,
+		DataID:    dataID,
+	}, content)
+	if err != nil {
+		return false, err
+	}
+	addition := map[string]string{"type": contentType}
+	if sealed.EncryptedDataKey != "" {
+		addition["encryptedDataKey"] = sealed.EncryptedDataKey
+	}
 	response, err := c.invokeOnce(ctx, "ConfigPublishRequest", configRPCPublish{
 		configRPCQuery: configRPCQuery{
 			DataID:    dataID,
@@ -142,9 +162,9 @@ func (c *ConfigRPC) publishDocument(ctx context.Context, dataID, group, content,
 			Tenant:    c.options.Namespace,
 			RequestID: strconv.FormatUint(c.next.Add(1), 10),
 		},
-		Content:     content,
+		Content:     sealed.Content,
 		CASMD5:      expectedMD5,
-		AdditionMap: map[string]string{"type": contentType},
+		AdditionMap: addition,
 	}, true)
 	if err != nil {
 		return false, err

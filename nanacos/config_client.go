@@ -36,12 +36,13 @@ var (
 
 // ConfigOptions 声明配置读取的固定来源、默认分组与令牌作用域。
 type ConfigOptions struct {
-	Endpoint    string
-	Namespace   string
-	Group       string
-	UserAgent   *string
-	AccessToken func(context.Context) (string, error)
-	Timeout     time.Duration
+	Endpoint          string
+	Namespace         string
+	Group             string
+	UserAgent         *string
+	AccessToken       func(context.Context) (string, error)
+	Timeout           time.Duration
+	EncryptionPlugins []ConfigEncryptionPlugin
 }
 
 // ConfigClient 从冻结的 Nacos 命名空间读取一份确切配置文档。
@@ -53,9 +54,10 @@ type ConfigClient struct {
 	userAgent   *string
 	accessToken func(context.Context) (string, error)
 	timeout     time.Duration
+	encryption  configEncryptionPlugins
 }
 
-// ConfigDocument 交付同一远端应答中的裸文本、版本摘要与文档元数据。
+// ConfigDocument 交付文档文本、服务端原版本与文档元数据；配置插件时正文可以是经验证的解密文本。
 type ConfigDocument struct {
 	Content      string
 	MD5          string
@@ -96,6 +98,10 @@ func NewConfigClient(client *httpclient.Client, options ConfigOptions) (*ConfigC
 		options.Timeout < 0 || options.Timeout > httpclient.MaxTimeout {
 		return nil, ErrConfigClient
 	}
+	encryption, err := freezeConfigEncryption(options.EncryptionPlugins)
+	if err != nil {
+		return nil, err
+	}
 	config := &ConfigClient{
 		http:        client,
 		queryURL:    endpoint.String(),
@@ -103,6 +109,7 @@ func NewConfigClient(client *httpclient.Client, options ConfigOptions) (*ConfigC
 		group:       group,
 		accessToken: options.AccessToken,
 		timeout:     options.Timeout,
+		encryption:  encryption,
 	}
 	if options.UserAgent != nil {
 		value := *options.UserAgent
@@ -186,7 +193,11 @@ func (c *ConfigClient) FetchOptional(ctx context.Context, dataID, group string) 
 		return ConfigDocument{}, false, ErrConfigRequest
 	}
 	response, sendErr := c.http.Do(ctx, prepared)
-	return readConfigDocument(ctx, response, sendErr)
+	return readConfigDocument(ctx, response, sendErr, c.encryption, ConfigScope{
+		Namespace: c.namespace,
+		Group:     group,
+		DataID:    dataID,
+	})
 }
 
 // validConfigCoordinate 业务作用：在访问令牌或网络之前筛掉非法配置文档和分组声明。
@@ -204,8 +215,10 @@ func validConfigCoordinate(value string, maxBytes int) bool {
 // - ctx：读取开始时冻结的总预算。
 // - response：HTTP 客户端确认的原响应。
 // - callErr：同一发送、读取和关闭的结果。
+// - plugins：宿主冻结的解密插件目录。
+// - scope：原请求的完整配置身份。
 // 返回：已赋料的原文、明确缺席或固定的鉴权、传输、协议与解密失败。
-func readConfigDocument(ctx context.Context, response *httpclient.Response, callErr error) (ConfigDocument, bool, error) {
+func readConfigDocument(ctx context.Context, response *httpclient.Response, callErr error, plugins configEncryptionPlugins, scope ConfigScope) (ConfigDocument, bool, error) {
 	if cause := ctx.Err(); cause != nil {
 		return ConfigDocument{}, false, errors.Join(ErrConfigRequest, cause)
 	}
@@ -244,14 +257,17 @@ func readConfigDocument(ctx context.Context, response *httpclient.Response, call
 	if envelope.Data == nil || json.Unmarshal(*envelope.Data, &data) != nil {
 		return ConfigDocument{}, false, ErrConfigResponse
 	}
-	return confirmedConfigDocument(data)
+	return confirmedConfigDocument(ctx, data, plugins, scope)
 }
 
 // confirmedConfigDocument 业务作用：在各传输取得有效回执后统一验证成功正文、摘要和解密资格。
 // 参数说明：
+// - ctx：当前读取及解密共享的取消和期限。
 // - data：已经与本次配置操作对应的服务器响应字段。
+// - plugins：宿主冻结的解密插件目录。
+// - scope：当前同源文档身份。
 // 返回：确认完整的原文及版本，摘要缺失、协议不完整或密文均拒绝交付。
-func confirmedConfigDocument(data configDocumentResponse) (ConfigDocument, bool, error) {
+func confirmedConfigDocument(ctx context.Context, data configDocumentResponse, plugins configEncryptionPlugins, scope ConfigScope) (ConfigDocument, bool, error) {
 	if data.ResultCode == nil || *data.ResultCode != http.StatusOK || data.ErrorCode == nil || *data.ErrorCode != 0 ||
 		data.Success == nil || !*data.Success || data.Content == nil || len(data.MD5) != 32 {
 		return ConfigDocument{}, false, ErrConfigResponse
@@ -259,12 +275,15 @@ func confirmedConfigDocument(data configDocumentResponse) (ConfigDocument, bool,
 	if _, err := hex.DecodeString(data.MD5); err != nil {
 		return ConfigDocument{}, false, ErrConfigResponse
 	}
-	if data.EncryptedDataKey != "" {
-		// 配置消费者只能采用已能解读的正文，密文不能被误解析为新配置。
-		return ConfigDocument{}, false, ErrConfigEncrypted
+	content, err := plugins.decode(ctx, scope, EncryptedConfig{
+		Content:          *data.Content,
+		EncryptedDataKey: data.EncryptedDataKey,
+	})
+	if err != nil {
+		return ConfigDocument{}, false, err
 	}
 	return ConfigDocument{
-		Content:      *data.Content,
+		Content:      content,
 		MD5:          data.MD5,
 		ContentType:  data.ContentType,
 		LastModified: data.LastModified,

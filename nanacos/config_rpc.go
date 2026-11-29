@@ -21,15 +21,16 @@ var ErrConfigRPCClosed = errors.New("nanacos: config RPC session is closed")
 
 // ConfigRPCOptions 固定独占的 Nacos gRPC 地址、命名空间及客户端传输权限。
 type ConfigRPCOptions struct {
-	Address     string
-	Namespace   string
-	Group       string
-	AppName     string
-	ClientIP    string
-	UserAgent   string
-	Credentials credentials.TransportCredentials
-	AccessToken func(context.Context) (string, error)
-	Timeout     time.Duration
+	Address           string
+	Namespace         string
+	Group             string
+	AppName           string
+	ClientIP          string
+	UserAgent         string
+	Credentials       credentials.TransportCredentials
+	AccessToken       func(context.Context) (string, error)
+	Timeout           time.Duration
+	EncryptionPlugins []ConfigEncryptionPlugin
 }
 
 // ConfigRPC 持有一个经过服务端确认的配置中心会话和它的双向控制流，使用后不可复制。
@@ -41,6 +42,7 @@ type ConfigRPC struct {
 	done       chan struct{}
 	ready      chan struct{}
 	options    ConfigRPCOptions
+	encryption configEncryptionPlugins
 	next       atomic.Uint64
 	subscriber atomic.Pointer[ConfigChangeSubscription]
 }
@@ -77,6 +79,11 @@ func OpenConfigRPC(ctx context.Context, options ConfigRPCOptions) (*ConfigRPC, e
 	if cause := ctx.Err(); cause != nil {
 		return nil, errors.Join(ErrConfigRequest, cause)
 	}
+	encryption, err := freezeConfigEncryption(options.EncryptionPlugins)
+	if err != nil {
+		return nil, err
+	}
+	options.EncryptionPlugins = nil
 	conn, err := grpc.NewClient("passthrough:///"+options.Address,
 		grpc.WithTransportCredentials(options.Credentials.Clone()),
 		grpc.WithUserAgent(options.UserAgent),
@@ -88,12 +95,13 @@ func OpenConfigRPC(ctx context.Context, options ConfigRPCOptions) (*ConfigRPC, e
 	}
 	lifetime, cancel := context.WithCancel(ctx)
 	client := &ConfigRPC{
-		conn:    conn,
-		ctx:     lifetime,
-		cancel:  cancel,
-		done:    make(chan struct{}),
-		ready:   make(chan struct{}),
-		options: options,
+		conn:       conn,
+		ctx:        lifetime,
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		ready:      make(chan struct{}),
+		options:    options,
+		encryption: encryption,
 	}
 	startup, end := context.WithTimeout(lifetime, options.Timeout)
 	defer end()
@@ -333,6 +341,14 @@ func (c *ConfigRPC) FetchOptional(ctx context.Context, dataID, group string) (Co
 	if !validConfigCoordinate(dataID, 256) || !validConfigCoordinate(group, 128) {
 		return ConfigDocument{}, false, ErrConfigReference
 	}
+	if len(c.encryption) != 0 {
+		budget, release, err := c.configCallContext(ctx)
+		if err != nil {
+			return ConfigDocument{}, false, err
+		}
+		defer release()
+		ctx = budget
+	}
 	result, err := c.invoke(ctx, "ConfigQueryRequest", configRPCQuery{
 		DataID:    dataID,
 		Group:     group,
@@ -355,7 +371,11 @@ func (c *ConfigRPC) FetchOptional(ctx context.Context, dataID, group string) (Co
 			return ConfigDocument{}, false, ErrAuthentication
 		}
 	}
-	return confirmedConfigDocument(data)
+	return confirmedConfigDocument(ctx, data, c.encryption, ConfigScope{
+		Namespace: c.options.Namespace,
+		Group:     group,
+		DataID:    dataID,
+	})
 }
 
 // invoke 业务作用：在会话仍持有控制权时执行一次受当前令牌约束的原生配置请求。
@@ -376,19 +396,11 @@ func (c *ConfigRPC) invoke(ctx context.Context, kind string, body any) (*configR
 // - writing：是否涉及远端写入，若已开始传输则丢失回执必须保留结果不确定性。
 // 返回：与本次请求关联的真实回执或稳定错误，不重发操作。
 func (c *ConfigRPC) invokeOnce(ctx context.Context, kind string, body any, writing bool) (*configRPCPayload, error) {
-	if ctx == nil {
-		return nil, ErrConfigRequest
+	ctx, release, err := c.configCallContext(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if cause := ctx.Err(); cause != nil {
-		return nil, errors.Join(ErrConfigRequest, cause)
-	}
-	if c.ctx.Err() != nil {
-		return nil, ErrConfigRPCClosed
-	}
-	ctx, cancel := context.WithTimeout(ctx, c.options.Timeout)
-	defer cancel()
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer stop()
+	defer release()
 	token, err := nacosAccessToken(ctx, c.options.AccessToken)
 	if err != nil {
 		return nil, err
@@ -430,6 +442,28 @@ func (c *ConfigRPC) invokeOnce(ctx context.Context, kind string, body any, writi
 		}
 	}
 	return response, nil
+}
+
+// configCallContext 业务作用：使获取令牌、插件动作及网络请求受相同的业务期限和原会话寿命约束。
+// 参数说明：
+// - ctx：当前宿主操作的真实取消和期限。
+// 返回：可传递给同步子阶段的预算和释放动作；已取消或原会话失效时拒绝开始。
+func (c *ConfigRPC) configCallContext(ctx context.Context) (context.Context, func(), error) {
+	if ctx == nil {
+		return nil, nil, ErrConfigRequest
+	}
+	if cause := ctx.Err(); cause != nil {
+		return nil, nil, errors.Join(ErrConfigRequest, cause)
+	}
+	if c.ctx.Err() != nil {
+		return nil, nil, ErrConfigRPCClosed
+	}
+	budget, cancel := context.WithTimeout(ctx, c.options.Timeout)
+	stop := context.AfterFunc(c.ctx, cancel)
+	return budget, func() {
+		stop()
+		cancel()
+	}, nil
 }
 
 // validSuccess 业务作用：只根据完整的 Nacos 回执承认请求成功。

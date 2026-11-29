@@ -92,7 +92,7 @@ func legacyCryptoFact(route *legacyCryptoRoute) legacyCryptoOpenAPIFact {
 	}
 	return legacyCryptoOpenAPIFact{
 		enabled:   true,
-		algorithm: route.state.protocol.active.algorithm,
+		algorithm: route.state.snapshot.Load().protocol.active.algorithm,
 		request:   route.decryptRequest,
 		response:  route.encryptResponse,
 		trusted:   route.disable,

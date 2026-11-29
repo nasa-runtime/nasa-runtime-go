@@ -196,6 +196,8 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 同一目录的 OpenAPI 按声明方向公布旧 AES 的请求信封、加密的 `BaseResponse.data` 及公开失败结构。响应加密路由需要发送完整的 JSON 响应。独立响应加密路由继续使用现有请求 DTO 合同，也允许无请求正文的 GET。
 
+`LegacyAESRuntime.ReplaceProtocol` 和 `LegacyRSARuntime.ReplaceProtocol` 接收更高配置代次及同算法、同资源限制的完整候选。运行时按规范密钥材料继承累计额度，正在处理的请求持有原快照并继续消费同一份额度。候选暂时缺席期间仍保留额度；显式退役材料永久失去新配置资格。首次代次可由 `LegacyCryptoRuntimeConfig.Generation` 设置，默认从 1 开始。
+
 历史 AES ECB 信封没有协议级认证或重放保护。端点认证和授权由应用负责。Web 认证加密路由继续使用 modern-v2。
 
 ### 历史 RSA 信封

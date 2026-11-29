@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/semaphore"
@@ -17,6 +19,8 @@ type LegacyCryptoRuntimeConfig struct {
 	MaxConcurrentRequests int
 	MaxMemoryBytes        int64
 	MaxRequestDuration    time.Duration
+	// Generation 是首个协议快照代次，零值使用 1。
+	Generation uint64
 }
 
 // LegacyAESRuntimeConfig 是旧 AES 路由共享的运行时配置。
@@ -51,7 +55,9 @@ type LegacyRSARuntime struct {
 }
 
 type legacyCryptoRuntimeState struct {
-	protocol       LegacyCryptoProtocol
+	snapshot       atomic.Pointer[legacyCryptoSnapshot]
+	keyMu          sync.Mutex
+	keyHistory     map[legacyCryptoKeyIdentity]legacyCryptoKeyRecord
 	duration       time.Duration
 	requests       chan struct{}
 	memory         *semaphore.Weighted
@@ -142,14 +148,31 @@ func newLegacyCryptoRuntime(config LegacyCryptoRuntimeConfig, rsa bool) (*legacy
 	if config.MaxMemoryBytes < request+response {
 		return nil, ErrLegacyCryptoConfig
 	}
-	return &legacyCryptoRuntimeState{
-		protocol:       protocol,
+	state := &legacyCryptoRuntimeState{
+		keyHistory:     make(map[legacyCryptoKeyIdentity]legacyCryptoKeyRecord, 2),
 		duration:       config.MaxRequestDuration,
 		requests:       make(chan struct{}, config.MaxConcurrentRequests),
 		memory:         semaphore.NewWeighted(config.MaxMemoryBytes),
 		requestWeight:  request,
 		responseWeight: response,
-	}, nil
+	}
+	for _, key := range [...]*legacyCryptoKeyState{protocol.active, protocol.previous} {
+		if key != nil {
+			state.keyHistory[key.identity()] = legacyCryptoKeyRecord{
+				used:    key.used,
+				maximum: key.maxInvocations,
+			}
+		}
+	}
+	initial := config.Generation
+	if initial == 0 {
+		initial = 1
+	}
+	state.snapshot.Store(&legacyCryptoSnapshot{
+		generation: initial,
+		protocol:   protocol,
+	})
+	return state, nil
 }
 
 // freezeLegacyCryptoRoute 取得一个路由明确声明的兼容协议。
@@ -227,9 +250,9 @@ func (policy legacyCryptoRoute) prepare(route Route, stats *cryptoRouteMetrics, 
 		}
 	}
 	state := policy.state
-	active := state.protocol.active
+	active := state.snapshot.Load().protocol.active
 	// 活动密钥在启动时必须有实际使用资格，历史只读密钥不能代替当前路由合同。
-	if !active.usableAt(time.Now()) || active.used.Load() >= active.maxInvocations {
+	if !active.availableAt(time.Now()) {
 		return nil, ErrLegacyCryptoConfig
 	}
 	var handler http.Handler = http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -271,6 +294,8 @@ func (policy legacyCryptoRoute) prepare(route Route, stats *cryptoRouteMetrics, 
 // 返回：成功时执行一次业务，拒绝或响应封装失败时只发送固定公开错误。
 func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.Request, stats *cryptoRouteMetrics, next http.Handler) {
 	state := policy.state
+	// 同一请求只读取一次当前协议，轮换后的候选不能替换已经开始处理的响应密钥。
+	protocol := &state.snapshot.Load().protocol
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(request.Context(), state.duration)
 	defer cancel()
@@ -331,21 +356,21 @@ func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.
 		return
 	}
 	if !policy.decryptRequest {
-		active := state.protocol.active
+		active := protocol.active
 		// 没有解密结果时只固定当前密钥；历史密钥不能为独立响应签发新密文。
-		if !active.usableAt(time.Now()) || active.used.Load() >= active.maxInvocations {
+		if !active.availableAt(time.Now()) {
 			writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
 			state.observe(ctx, cryptoKeyEvent, false)
 			return
 		}
 		exchange := &LegacyCryptoExchange{
 			key:    active,
-			limits: state.protocol.limits,
+			limits: protocol.limits,
 		}
 		state.writeLegacyCryptoResponse(writer, request.WithContext(ctx), exchange, stats, next)
 		return
 	}
-	raw, status := readCryptoEnvelope(ctx, writer, request, state.protocol.limits.MaxRequestEnvelopeBytes)
+	raw, status := readCryptoEnvelope(ctx, writer, request, protocol.limits.MaxRequestEnvelopeBytes)
 	if status != 0 {
 		if status < http.StatusInternalServerError {
 			outcome = cryptoMetricRejected
@@ -357,7 +382,7 @@ func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.
 		return
 	}
 	defer clear(raw)
-	plaintext, exchange, err := state.protocol.OpenRequest(raw, time.Now())
+	plaintext, exchange, err := protocol.OpenRequest(raw, time.Now())
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrLegacyCryptoLimit):

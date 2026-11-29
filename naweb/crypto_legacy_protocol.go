@@ -57,7 +57,7 @@ type legacyCryptoKeyState struct {
 	notBefore      time.Time
 	expires        time.Time
 	maxInvocations uint64
-	used           atomic.Uint64
+	used           *atomic.Uint64
 }
 
 // LegacyCryptoProtocol 使用一个当前密钥和至多一个只读历史密钥处理 legacy-v1 信封。
@@ -71,7 +71,7 @@ type LegacyCryptoProtocol struct {
 // LegacyAESProtocol 是 NewLegacyAESProtocol 返回的 AES 兼容协议。
 type LegacyAESProtocol = LegacyCryptoProtocol
 
-// LegacyCryptoExchange 持有已经打开本次请求的原密钥，用于封装同一次业务响应。
+// LegacyCryptoExchange 持有本次处理固定的原密钥，用于封装同一次业务响应。
 type LegacyCryptoExchange struct {
 	key    *legacyCryptoKeyState
 	limits LegacyCryptoLimits
@@ -124,6 +124,7 @@ func NewLegacyAESKey(material []byte, notBefore, expires time.Time, maxInvocatio
 			notBefore:      notBefore,
 			expires:        expires,
 			maxInvocations: maxInvocations,
+			used:           new(atomic.Uint64),
 		},
 	}, nil
 }
@@ -350,6 +351,17 @@ func (exchange *LegacyCryptoExchange) SealResponse(body []byte, now time.Time) (
 // 返回：在有效时间内返回 true。
 func (key *legacyCryptoKeyState) usableAt(now time.Time) bool {
 	return (key.notBefore.IsZero() || !now.Before(key.notBefore)) && (key.expires.IsZero() || now.Before(key.expires))
+}
+
+// availableAt 审计原密钥当前能否开始新的密码操作。
+//
+// 业务作用：路由安装、响应密钥选择及轮换使用同一有效期和累计额度。
+// 参数说明:
+//   - now：本次审计读取的系统时刻。
+//
+// 返回：处于有效期且原调用额度尚有余额时为真，不消费额度。
+func (key *legacyCryptoKeyState) availableAt(now time.Time) bool {
+	return key.usableAt(now) && key.used.Load() < key.maxInvocations
 }
 
 // begin 为一次实际密码操作取得不可退回的密钥额度。

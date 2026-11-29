@@ -1,6 +1,7 @@
 package naweb
 
 import (
+	"sync/atomic"
 	"time"
 
 	"nasa/ncrypto"
@@ -71,6 +72,7 @@ func NewLegacyRSAKey(material []byte, config LegacyRSAKeyConfig) (*LegacyRSAKey,
 			notBefore:      config.NotBefore,
 			expires:        config.Expires,
 			maxInvocations: config.MaxInvocations,
+			used:           new(atomic.Uint64),
 		},
 	}, nil
 }

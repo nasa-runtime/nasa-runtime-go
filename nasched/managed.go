@@ -32,12 +32,13 @@ type TaskSnapshot struct {
 
 type managedTask struct {
 	key        string
+	identity   string
 	run        func(context.Context) error
 	leader     LeaderGate
 	mode       string
 	initial    time.Duration
 	period     time.Duration
-	cron       cron.Schedule
+	cron       *cron.SpecSchedule
 	maximum    int
 	stats      TaskSnapshot
 	rejections [3]nalog.EventGate
@@ -157,6 +158,10 @@ func (s *Scheduler) registerTask(name, key string, schedule Schedule, task func(
 		return err
 	}
 	compiled.key = key
+	compiled.identity = name
+	if value, ok := schedule.(Cron); ok && compiled.cron != nil {
+		compiled.identity = name + "|cron|" + value.Expr + "|" + compiled.cron.Location.String()
+	}
 	compiled.run = task
 	compiled.leader = leader
 	compiled.stats.Name = name
@@ -368,23 +373,28 @@ func (s *Scheduler) waitUntil(deadline time.Time) bool {
 // - scheduledAt：本次计划触发的原时刻，可能早于实际获准执行的时刻。
 // 返回：成功受理凭据；拒绝计数并按固定类别记录，不重试或创建额外执行 goroutine。
 func (s *Scheduler) fireManaged(task *managedTask, scheduledAt time.Time) *napart.Submission {
+	event := s.runEvent(task, scheduledAt)
 	// 先复验本次拍点的领导资格，跟随节点不占用本地提交容量。
 	if !task.leader.allows() {
 		s.recordLeaderSkip(task)
+		s.skipped(event, SkipNotLeader)
 		return nil
 	}
 	s.mu.Lock()
 	// 结果观察也占用容量，防止正文快速结束而尚未收尾的观察任务持续累积。
 	if s.stopped || s.active >= s.capacity || task.stats.Active+task.stats.Submitting >= task.maximum {
 		index, reason := 0, "scheduler_capacity"
+		skip := SkipInFlightLimit
 		if s.stopped {
 			index, reason = 2, "admission_closed"
+			skip = SkipAdmission
 		} else if task.stats.Active+task.stats.Submitting >= task.maximum {
 			index, reason = 1, "task_capacity"
 		}
 		task.stats.Rejected++
 		s.mu.Unlock()
 		s.observeTrigger(task, index, reason)
+		s.skipped(event, skip)
 		return nil
 	}
 	// 先登记有限提交责任再释放门禁锁；Runner 的日志 I/O 不得阻止调度撤权。
@@ -392,12 +402,18 @@ func (s *Scheduler) fireManaged(task *managedTask, scheduledAt time.Time) *napar
 	s.active++
 	s.executions.Add(1)
 	s.mu.Unlock()
+	entered := false
 	receipt, err := s.runner.TrySubmit(s.ctx, task.key, func(ctx context.Context) error {
 		// 排队期间可能交接任期，旧触发须在首次进入正文前复验本地门禁。
 		if !task.leader.allows() {
 			s.recordLeaderSkip(task)
+			s.skipped(event, SkipNotLeader)
 			return nil
 		}
+		entered = true
+		begin := event
+		begin.Phase = RunStarted
+		s.options.Recorder.record(begin)
 		// 只有 Runner 真正进入正文才建立跨度，容量拒绝或在队列中撤销的触发没有实际执行。
 		return s.runTracedTask(ctx, task, scheduledAt)
 	})
@@ -409,6 +425,7 @@ func (s *Scheduler) fireManaged(task *managedTask, scheduledAt time.Time) *napar
 		s.mu.Unlock()
 		// Runner 负责其准入失败的主事件；此处仅保留调度关联，不重复输出 WARN。
 		s.logger.Debug("scheduler runner submission rejected", "operation", "submit", "task_id", task.stats.TaskID, "reason", "runner_rejected")
+		s.skipped(event, rejectedRunReason(err))
 		s.executions.Done()
 		return nil
 	}
@@ -420,6 +437,8 @@ func (s *Scheduler) fireManaged(task *managedTask, scheduledAt time.Time) *napar
 	go func() {
 		defer s.executions.Done()
 		outcome, _ := receipt.Wait(context.Background())
+		// 等待原凭据后才读取 entered，回调尚未结束时不发布完成。
+		s.observeRunOutcome(event, entered, outcome)
 		// 观察日志仍属于有限执行责任，输出结束前保留容量，防止慢日志堆积观察 goroutine。
 		// 正文失败由 Runner 记录，调度只提供凭据映射，不再逐层重复 ERROR。
 		s.logger.Debug("scheduler execution observed", "operation", "execution_complete", "task_id", task.stats.TaskID, "runner_task_id", receipt.ID(), "failed", outcome.Err != nil)

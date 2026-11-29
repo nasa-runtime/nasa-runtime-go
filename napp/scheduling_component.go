@@ -34,6 +34,7 @@ type SchedulingOptions struct {
 	Tasks        []ScheduledTask
 	Plan         *SchedulingPlan
 	RedisOwner   string
+	Recorder     nasched.ExecutionRecorder
 }
 
 // SchedulingRuntime 提供同代调度的只读观察，调度、Runner 及租约关闭由应用持有。
@@ -167,9 +168,10 @@ func (o *applicationSchedulingOwner) start(ctx context.Context) error {
 	execution := &schedulingExecution{}
 	// 在任何后台副作用前登记实际责任，使部分启动也能有序退出调度和选主。
 	o.execution = execution
-	var options nasched.SchedulerOptions
+	options := nasched.SchedulerOptions{Recorder: o.options.Recorder}
 	if plan := o.options.Plan; plan != nil {
 		execution.nodeID = plan.nodeID
+		options.NodeID = plan.nodeID
 		if plan.leader {
 			// 复用已复验的原来源创建独立租约，未赢得选举并不阻断本应用启动。
 			execution.leader = nadis.Elect(o.locker, plan.key, plan.period)

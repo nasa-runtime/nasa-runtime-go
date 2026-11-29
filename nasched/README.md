@@ -10,6 +10,8 @@
 
 `NewSchedulerWithRecorder(runner, maximum, recorder)` 为实际运行的任务记录独立内部跨度，并在回调 `context` 传播。跨度包含计划触发的毫秒时间，长度符合导出预算时还包含任务名称。容量拒绝、执行前取消的任务没有跨度。没有记录器时仍传播未采样的根。宿主在调度器真实排干后关闭借用的导出器。
 
+`SchedulerOptions.Recorder` 接收 `RunEvent`，按同一任务 ID、节点和 `FireAtMS` 关联实际开始与结束。跳过的拍点只报告 `RunSkipped` 及有限原因。cron 的 ID 包含表达式和固定时区。事件不传递正文或错误文本，记录器须并发安全并及时返回。可用 `NewCompositeRecorder` 按固定顺序分发，每个观察者的 panic 独立隔离。
+
 ## 调度语义
 
 | 类型 | 配置 | 执行与过载 |

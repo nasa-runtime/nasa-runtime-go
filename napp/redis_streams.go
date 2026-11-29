@@ -170,17 +170,7 @@ func redisConsumerSource(owner *redisSourcesOwner, name string) (redis.Universal
 // - proxies：同一快照启用的 Proxy 组。
 // 返回：顺序对应的实际来源。相同消费身份或普通 Stream 与 Proxy 域重叠时拒绝接管。
 func resolveRedisStreamSources(owner *redisSourcesOwner, specs []redisStreamSpec, proxies []redisGroupDeclaration) ([]redis.UniversalClient, error) {
-	domains := make(map[redisGroupDomain]struct{}, len(proxies))
-	for _, proxy := range proxies {
-		client, err := redisConsumerSource(owner, proxy.source)
-		if err == nil {
-			domains[redisGroupDomain{
-				client: client,
-				stream: proxy.stream,
-				group:  proxy.group,
-			}] = struct{}{}
-		}
-	}
+	domains := redisGroupDomains(owner, proxies)
 	sources := make([]redis.UniversalClient, len(specs))
 	consumers := make(map[redisConsumerIdentity]struct{}, len(specs))
 	for index, spec := range specs {

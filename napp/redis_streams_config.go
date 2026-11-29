@@ -270,37 +270,14 @@ func declaredRedisProxyGroups(ctx context.Context, snapshot *ConfigSnapshot) ([]
 		return nil, ErrRedisStreamsPlan
 	}
 	var groups []redisGroupDeclaration
-	for _, value := range fields {
-		item, ok := value.(map[string]any)
-		if !ok {
+	for name, value := range fields {
+		spec, enabled, err := parseRedisProxySpec(name, value)
+		if err != nil {
 			return nil, ErrRedisStreamsPlan
 		}
-		raw, ok := item["enabled"]
-		if !ok {
-			continue
+		if enabled {
+			groups = append(groups, spec.group)
 		}
-		enabled, ok := raw.(bool)
-		if !ok {
-			return nil, ErrRedisStreamsPlan
-		}
-		if !enabled {
-			continue
-		}
-		stream, streamOK := item["stream"].(string)
-		group, groupOK := item["group"].(string)
-		ref, refOK := optionalConfigString(item["redis_ref"])
-		if !streamOK || stream == "" || !groupOK || group == "" || !refOK {
-			return nil, ErrRedisStreamsPlan
-		}
-		source := "default"
-		if ref != nil {
-			source = *ref
-		}
-		groups = append(groups, redisGroupDeclaration{
-			source: source,
-			stream: stream,
-			group:  group,
-		})
 	}
 	return groups, nil
 }

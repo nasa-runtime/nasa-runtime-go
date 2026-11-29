@@ -265,6 +265,29 @@ redis_streams:
 
 `config.mode` 可设为 `broadcast`，起点选择 `now`、`beginning` 或 `after` 加具体条目 ID。 `group` 模式使用组名称及消费者身份，`start` 只控制首次建组。组中失败的 `on_success` 条目保留在 PEL，原任务只继续领取新消息。原消费者在 Service 共同开放后才能读；停机取消实际回调并等待它真实结束。普通 Stream 与 Proxy 必须使用不同的消费组域。将启动计划填入 `FileConfigRequestStartupResources.RedisStreams` 后，配置变化需要重启。[普通 Stream 事件与确认](../nadis/README.md#普通-redis-stream-事件)
 
+## 命名 Redis Proxy
+
+```yaml
+redis_proxies:
+  jobs:
+    enabled: true
+    redis_ref: primary
+    stream: service-jobs
+    group: service-workers
+    start_offset: history
+    config:
+      consumers: 2
+      max_redeliver: 5
+      poison: dlq
+      handler_timeout_ms: 10000
+      reclaim_min_idle_ms: 30000
+    critical: true
+```
+
+`ConfigSnapshot.RedisProxiesPlan(ctx)` 冻结启动声明。 `Initializer(handlers)` 为每个启用计划绑定一至 256 个 `nadis.ProxyRoute` 处理器，只用于 Service。组在准备期创建，消费者和回收任务等待应用共同开闸。 `start_offset` 允许 `new` 和 `history`，仅决定首次建组时的位置。普通 Stream 与 Proxy 必须使用独立的消费组域。
+
+`Application.RedisProxy(name)` 返回本代发布及只读观察句柄。已声明依赖的初始化器可通过 `LookupRedisProxy` 预先绑定。应用开放后 `Publish` 发送到原共享流。关键任务失效会撤销应用准入，可选任务失效贡献降级。停机停止接纳新发布和领取，实际处理、写入与清理完成后才释放原 Redis 来源。将计划填入 `FileConfigRequestStartupResources.RedisProxies` 后，配置变化需要重启。[Proxy 信封、回收与退出](../nadis/README.md#redis-proxy-发布)
+
 ## 命名 Redis 自动微批
 
 ```yaml

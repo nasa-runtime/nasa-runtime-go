@@ -154,6 +154,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.RedisProxies; plan != nil {
+		if plan.specs == nil {
+			return nil, ErrRedisProxiesPlan
+		}
+		// 原发布、回收和死信依赖当前固定组，文件候选不能交给不同来源或策略。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        redisProxiesConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

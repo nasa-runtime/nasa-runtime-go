@@ -125,7 +125,7 @@ func (key *legacyCryptoKeyState) decrypt(ciphertext, auxiliary string) (string, 
 
 // encrypt 使用本次已经获得一次操作资格的原密钥封装业务 data。
 //
-// 业务作用：保持打开原请求时已确定的算法，混合模式使用新生成的会话密钥。
+// 业务作用：沿用本次交换已固定的算法，混合模式使用新生成的会话密钥。
 // 参数说明:
 //   - plaintext：业务响应 data 的完整序列化文本。
 //

@@ -218,7 +218,7 @@ func appendCryptoMetricCells(cells []cryptoMetricCell, id string, route *cryptoR
 			counter: &route.results[outcome],
 		})
 		for direction, name := range cryptoMetricDirections {
-			if direction == 1 && !route.response {
+			if (direction == 0 && !route.request) || (direction == 1 && !route.response) {
 				continue
 			}
 			cells = append(cells, cryptoMetricCell{
@@ -239,7 +239,8 @@ func appendCryptoMetricCells(cells []cryptoMetricCell, id string, route *cryptoR
 		}
 	}
 	for phase, label := range cryptoMetricPhases {
-		if cryptoMetricPhase(phase) == cryptoMetricEncrypt && !route.response {
+		stage := cryptoMetricPhase(phase)
+		if (stage == cryptoMetricDecrypt && !route.request) || (stage == cryptoMetricEncrypt && !route.response) {
 			continue
 		}
 		cells = append(cells, cryptoMetricCell{

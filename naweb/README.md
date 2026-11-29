@@ -190,9 +190,9 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 `OpenRequest` 返回完整 JSON 和用于封装本次响应的凭据。`SealResponse` 校验 `BaseResponse` 的业务码及消息字段，只加密存在且非 null 的 `data`，保持 code 与 msg 的明文合同。密钥句柄限制有效期与调用次数，协议单独限制信封、正文与密文的字节数。
 
-使用 `NewLegacyAESRuntime` 为实际 HTTP 处理配置共享内存、并发和截止时间。在 `AuthorizedRoute.LegacyAES` 显式引用该运行时，按路由选择 `EncryptResponse`。授权通过后才读取信封，已接纳的业务即使超时也会持有资源到实际退出。端点支持 `application/json` 的 charset 参数。
+使用 `NewLegacyAESRuntime` 为实际 HTTP 处理配置共享内存、并发和截止时间。在 `AuthorizedRoute.LegacyAES` 显式引用该运行时，默认解密请求，设置 `EncryptResponse` 时同时加密响应。设置 `ResponseOnly` 时保留原请求媒体和正文，授权通过后固定当前密钥，只加密响应。已接纳的业务即使超时也会持有资源到实际退出。旧加密请求支持 `application/json` 的 charset 参数。
 
-同一目录的 OpenAPI 公布旧 AES 的请求信封、按需加密的 `BaseResponse.data` 及公开失败结构。业务 DTO 仍通过明文 schema 引用保留。双向路由要求能发送完整的 JSON 响应。
+同一目录的 OpenAPI 按声明方向公布旧 AES 的请求信封、加密的 `BaseResponse.data` 及公开失败结构。响应加密路由需要发送完整的 JSON 响应。独立响应加密路由继续使用现有请求 DTO 合同，也允许无请求正文的 GET。
 
 历史 AES ECB 信封没有协议级认证或重放保护。端点认证和授权由应用负责。Web 认证加密路由继续使用 modern-v2。
 
@@ -200,7 +200,7 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 受控迁移可用 `NewLegacyRSAKey` 和 `NewLegacyRSAProtocol` 启用历史 RSA 或 RSA_AES 编解码。构建必须包含 `legacy_rsa_private`，密钥配置还须明确启用 `AllowPrivateOperations`。密钥采用标准 Base64 的 PKCS8 RSA 格式，模数至少 1024 位。RSA 请求只接受 `data`，RSA_AES 请求还要求有效的 `aes` 会话密钥包装。响应沿用打开请求的原私钥；RSA_AES 每次封装响应生成新的会话密钥。
 
-HTTP 端点在 `AuthorizedRoute.LegacyRSA` 引用 `NewLegacyRSARuntime` 构造的运行时。运行时持有固定算法和共享资源预算，授权后才解码。同一方法和路径只能声明一种密码协议。配套 OpenAPI 按实际算法描述 `data` 和 `aes`，并保留业务 DTO 引用。
+HTTP 端点在 `AuthorizedRoute.LegacyRSA` 引用 `NewLegacyRSARuntime` 构造的运行时。运行时持有固定算法和共享资源预算，授权后才解码或封装。`ResponseOnly` 使用当前私钥独立封装响应，同样受构建和配置门禁约束。同一方法和路径只能声明一种密码协议。配套 OpenAPI 按实际算法描述 `data` 和 `aes`，并保留业务 DTO 引用。
 
 ### 可信历史入口
 

@@ -276,7 +276,7 @@ func (protocol *LegacyCryptoProtocol) OpenRequest(body []byte, now time.Time) ([
 
 // SealResponse 将 BaseResponse 中的非空 data 写成历史协议密文。
 //
-// 业务作用：保持旧客户端的业务码及消息合同，响应沿用打开原请求的同一密钥。
+// 业务作用：保持旧客户端的业务码及消息合同，使用本次交换已经固定的密钥。
 // 参数说明:
 //   - body：业务处理器生成的完整 JSON 响应。
 //   - now：封装响应时的系统时间，用于复验密钥有效性。

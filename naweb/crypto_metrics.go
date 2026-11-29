@@ -59,6 +59,7 @@ var cryptoMetricBounds = [...]float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025,
 
 type cryptoRouteMetrics struct {
 	protocol  string
+	request   bool
 	response  bool
 	results   [cryptoMetricOutcomeCount]atomic.Uint64
 	crypto    [2][cryptoMetricOutcomeCount]atomic.Uint64

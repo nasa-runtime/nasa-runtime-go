@@ -215,14 +215,19 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 			coverage.ProtectedRoutes = append(coverage.ProtectedRoutes, id)
 		}
 	}
-	handlers, err := prepareRouteHandlers(routes)
-	if err != nil {
-		return nil, err
-	}
 	tree := chi.NewRouter()
 	for index, route := range routes {
 		id := strings.Clone(coverage.Routes[index])
-		handler := handlers[index]
+		businessRoute := route
+		legacy := legacyRoutes[index]
+		if legacy != nil && !legacy.decryptRequest {
+			// 明文媒体门禁由独立响应的外层承担，媒体拒绝不进入加密缓冲。
+			businessRoute.Consumes = ""
+		}
+		handler, err := prepareRouteHandler(businessRoute)
+		if err != nil {
+			return nil, err
+		}
 		bearer, err := bearerRoutes[index].resolve(state.bearer)
 		if err != nil {
 			return nil, err
@@ -231,6 +236,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		if declaration := cryptoRoutes[index]; declaration != nil {
 			cryptoMetric = &cryptoRouteMetrics{
 				protocol: modernCryptoProtocol,
+				request:  true,
 				response: declaration.EncryptResponse,
 			}
 			// 只在已授权链内打开密文，并将认证明文交给原媒体检查和业务。
@@ -239,13 +245,14 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 				return nil, err
 			}
 		}
-		if declaration := legacyRoutes[index]; declaration != nil {
+		if legacy != nil {
 			cryptoMetric = &cryptoRouteMetrics{
 				protocol: legacyCryptoProtocol,
-				response: declaration.encryptResponse,
+				request:  legacy.decryptRequest,
+				response: legacy.encryptResponse,
 			}
-			// 历史信封只在外层授权通过后读取并解码，正常请求不能进入该业务入口。
-			handler, err = declaration.prepare(route, cryptoMetric, handler)
+			// 原授权通过后只执行静态声明的密码方向，业务不能探测或切换协议。
+			handler, err = legacy.prepare(route, cryptoMetric, handler)
 			if err != nil {
 				return nil, err
 			}

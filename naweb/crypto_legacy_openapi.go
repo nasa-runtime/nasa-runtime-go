@@ -74,7 +74,8 @@ const legacyCryptoFailureSchemaJSON = `{
 type legacyCryptoOpenAPIFact struct {
 	enabled   bool
 	algorithm legacyCryptoAlgorithm
-	duplex    bool
+	request   bool
+	response  bool
 	trusted   *legacyDisableHeaderState
 }
 
@@ -92,7 +93,8 @@ func legacyCryptoFact(route *legacyCryptoRoute) legacyCryptoOpenAPIFact {
 	return legacyCryptoOpenAPIFact{
 		enabled:   true,
 		algorithm: route.state.protocol.active.algorithm,
-		duplex:    route.encryptResponse,
+		request:   route.decryptRequest,
+		response:  route.encryptResponse,
 		trusted:   route.disable,
 	}
 }
@@ -109,17 +111,12 @@ func applyLegacyCryptoOpenAPI(fact legacyCryptoOpenAPIFact, contract *naopenapi.
 	if len(contract.AdditionalResponses) > 500 {
 		return ErrOpenAPIInvalid
 	}
-	duplex := fact.duplex
-	// 双向路由只在完整 BaseResponse 存在时发布，不允许文档声明流式或无正文结果。
-	if duplex && (contract.Streaming || contract.Method == http.MethodHead || !modernCryptoResponseStatusAllowed(int(contract.SuccessStatus))) {
+	// 响应加密依赖完整 BaseResponse，不允许文档声明流式或无正文结果。
+	if fact.response && (contract.Streaming || contract.Method == http.MethodHead || !modernCryptoResponseStatusAllowed(int(contract.SuccessStatus))) {
 		return ErrOpenAPIInvalid
 	}
 	media := LegacyCryptoMediaType
 	prefix, requestSchema, responseSchema := legacyCryptoEnvelopeSchema(fact.algorithm)
-	request := &naopenapi.SchemaContract{
-		Name:       prefix + "Request",
-		JSONSchema: requestSchema,
-	}
 	responseEnvelope := &naopenapi.SchemaContract{
 		Name:       prefix + "Response",
 		JSONSchema: responseSchema,
@@ -128,9 +125,15 @@ func applyLegacyCryptoOpenAPI(fact legacyCryptoOpenAPIFact, contract *naopenapi.
 		Name:       prefix + "Failure",
 		JSONSchema: legacyCryptoFailureSchemaJSON,
 	}
-	contract.PlaintextRequestSchema = contract.RequestSchema
-	contract.Consumes, contract.RequestSchema = &media, request
-	if duplex {
+	if fact.request {
+		contract.PlaintextRequestSchema = contract.RequestSchema
+		contract.Consumes = &media
+		contract.RequestSchema = &naopenapi.SchemaContract{
+			Name:       prefix + "Request",
+			JSONSchema: requestSchema,
+		}
+	}
+	if fact.response {
 		contract.PlaintextResponseSchema = contract.ResponseSchema
 		contract.Produces, contract.ResponseSchema = &media, responseEnvelope
 	}
@@ -140,7 +143,7 @@ func applyLegacyCryptoOpenAPI(fact legacyCryptoOpenAPIFact, contract *naopenapi.
 		if _, exists := byStatus[response.Status]; exists {
 			return ErrOpenAPIInvalid
 		}
-		if duplex {
+		if fact.response {
 			if !modernCryptoResponseStatusAllowed(int(response.Status)) || len(response.AdditionalMedia) != 0 {
 				return ErrOpenAPIInvalid
 			}
@@ -151,37 +154,57 @@ func applyLegacyCryptoOpenAPI(fact legacyCryptoOpenAPIFact, contract *naopenapi.
 		byStatus[response.Status] = len(responses)
 		responses = append(responses, response)
 	}
-	for _, rejected := range [...]struct {
-		status      uint16
-		description string
-	}{
+	rejections := [...]naopenapi.ResponseContract{
 		{
-			status:      http.StatusBadRequest,
-			description: "Invalid legacy encrypted request",
-		},
-		{
-			status:      http.StatusRequestEntityTooLarge,
-			description: "Legacy encrypted request too large",
-		},
-		{
-			status:      http.StatusUnsupportedMediaType,
-			description: "Unsupported legacy encrypted request media",
-		},
-		{
-			status:      http.StatusServiceUnavailable,
-			description: "Legacy encrypted service unavailable",
-		},
-	} {
-		if index, exists := byStatus[rejected.status]; exists {
-			addCryptoFailureMedia(&responses[index], media, failure, prefix+"FailureWith_")
-			continue
-		}
-		responses = append(responses, naopenapi.ResponseContract{
-			Status:      rejected.status,
-			Description: rejected.description,
+			Status:      http.StatusBadRequest,
+			Description: "Invalid legacy encrypted request",
 			MediaType:   &media,
 			Schema:      failure,
-		})
+		},
+		{
+			Status:      http.StatusRequestEntityTooLarge,
+			Description: "Legacy encrypted request too large",
+			MediaType:   &media,
+			Schema:      failure,
+		},
+		{
+			Status:      http.StatusUnsupportedMediaType,
+			Description: "Unsupported legacy encrypted request media",
+			MediaType:   &media,
+			Schema:      failure,
+		},
+		{
+			Status:      http.StatusServiceUnavailable,
+			Description: "Legacy encrypted service unavailable",
+			MediaType:   &media,
+			Schema:      failure,
+		},
+	}
+	for _, rejected := range rejections {
+		if !fact.request {
+			switch rejected.Status {
+			case http.StatusBadRequest:
+				rejected.Description = "Idempotency key on encrypted response route"
+			case http.StatusRequestEntityTooLarge:
+				continue
+			case http.StatusUnsupportedMediaType:
+				if contract.Consumes == nil {
+					continue
+				}
+				plain := "text/plain"
+				rejected.Description = "Unsupported request media"
+				rejected.MediaType = &plain
+				rejected.Schema = &naopenapi.SchemaContract{
+					Name:       "NasaWebRequestMediaFailure",
+					JSONSchema: `{"type":"string"}`,
+				}
+			}
+		}
+		if index, exists := byStatus[rejected.Status]; exists {
+			addCryptoFailureMedia(&responses[index], *rejected.MediaType, rejected.Schema, prefix+"FailureWith_")
+			continue
+		}
+		responses = append(responses, rejected)
 	}
 	contract.AdditionalResponses = responses
 	return nil

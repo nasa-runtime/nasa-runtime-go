@@ -22,18 +22,22 @@ type LegacyCryptoRuntimeConfig struct {
 // LegacyAESRuntimeConfig 是旧 AES 路由共享的运行时配置。
 type LegacyAESRuntimeConfig = LegacyCryptoRuntimeConfig
 
-// LegacyAESRoute 显式为一个 HTTP 路由启用旧 AES 请求及可选响应覆盖。
+// LegacyAESRoute 显式为一个 HTTP 路由选择旧 AES 密码方向。
 type LegacyAESRoute struct {
 	Runtime         *LegacyAESRuntime
 	EncryptResponse bool
-	DisableHeader   *LegacyDisableHeaderCondition
+	// ResponseOnly 保留业务的原明文请求，只用当前密钥封装响应。
+	ResponseOnly  bool
+	DisableHeader *LegacyDisableHeaderCondition
 }
 
 // LegacyRSARoute 显式为一个 HTTP 路由声明旧 RSA 或 RSA_AES 请求和响应方向。
 type LegacyRSARoute struct {
 	Runtime         *LegacyRSARuntime
 	EncryptResponse bool
-	DisableHeader   *LegacyDisableHeaderCondition
+	// ResponseOnly 保留业务的原明文请求，只用当前私钥封装响应。
+	ResponseOnly  bool
+	DisableHeader *LegacyDisableHeaderCondition
 }
 
 // LegacyAESRuntime 持有共享容量和显式配置的旧 AES 密钥候选。
@@ -47,16 +51,17 @@ type LegacyRSARuntime struct {
 }
 
 type legacyCryptoRuntimeState struct {
-	protocol      LegacyCryptoProtocol
-	duration      time.Duration
-	requests      chan struct{}
-	memory        *semaphore.Weighted
-	requestWeight int64
-	duplexWeight  int64
+	protocol       LegacyCryptoProtocol
+	duration       time.Duration
+	requests       chan struct{}
+	memory         *semaphore.Weighted
+	requestWeight  int64
+	responseWeight int64
 }
 
 type legacyCryptoRoute struct {
 	state           *legacyCryptoRuntimeState
+	decryptRequest  bool
 	encryptResponse bool
 	disable         *legacyDisableHeaderState
 }
@@ -137,12 +142,12 @@ func newLegacyCryptoRuntime(config LegacyCryptoRuntimeConfig, rsa bool) (*legacy
 		return nil, ErrLegacyCryptoConfig
 	}
 	return &legacyCryptoRuntimeState{
-		protocol:      protocol,
-		duration:      config.MaxRequestDuration,
-		requests:      make(chan struct{}, config.MaxConcurrentRequests),
-		memory:        semaphore.NewWeighted(config.MaxMemoryBytes),
-		requestWeight: request,
-		duplexWeight:  request + response,
+		protocol:       protocol,
+		duration:       config.MaxRequestDuration,
+		requests:       make(chan struct{}, config.MaxConcurrentRequests),
+		memory:         semaphore.NewWeighted(config.MaxMemoryBytes),
+		requestWeight:  request,
+		responseWeight: response,
 	}, nil
 }
 
@@ -167,7 +172,8 @@ func freezeLegacyCryptoRoute(route AuthorizedRoute) (*legacyCryptoRoute, error) 
 		}
 		declaration := &legacyCryptoRoute{
 			state:           aes.Runtime.state,
-			encryptResponse: aes.EncryptResponse,
+			decryptRequest:  !aes.ResponseOnly,
+			encryptResponse: aes.EncryptResponse || aes.ResponseOnly,
 		}
 		return declaration.withDisableHeader(aes.DisableHeader)
 	}
@@ -177,7 +183,8 @@ func freezeLegacyCryptoRoute(route AuthorizedRoute) (*legacyCryptoRoute, error) 
 	}
 	declaration := &legacyCryptoRoute{
 		state:           rsa.Runtime.state,
-		encryptResponse: rsa.EncryptResponse,
+		decryptRequest:  !rsa.ResponseOnly,
+		encryptResponse: rsa.EncryptResponse || rsa.ResponseOnly,
 	}
 	return declaration.withDisableHeader(rsa.DisableHeader)
 }
@@ -205,14 +212,14 @@ func (route *legacyCryptoRoute) withDisableHeader(condition *LegacyDisableHeader
 // 参数说明:
 //   - route：已冻结的方法、请求媒体和业务模板。
 //   - stats：只属于该路由的固定指标槽。
-//   - next：取得解码后请求的原业务链。
+//   - next：按声明方向取得解码 JSON 或原明文请求的业务链。
 //
 // 返回：有效时返回等待授权调用的私有 handler，非法时不交付任何路由。
 func (policy legacyCryptoRoute) prepare(route Route, stats *cryptoRouteMetrics, next http.Handler) (http.Handler, error) {
 	if next == nil || (policy.encryptResponse && route.Method == http.MethodHead) {
 		return nil, ErrLegacyCryptoConfig
 	}
-	if route.Consumes != "" {
+	if policy.decryptRequest && route.Consumes != "" {
 		media, parameters, err := parseMediaDeclaration(route.Consumes)
 		if err != nil || media != "application/json" || len(parameters) != 0 {
 			return nil, ErrLegacyCryptoConfig
@@ -224,7 +231,7 @@ func (policy legacyCryptoRoute) prepare(route Route, stats *cryptoRouteMetrics, 
 	if !active.usableAt(time.Now()) || active.used.Load() >= active.maxInvocations {
 		return nil, ErrLegacyCryptoConfig
 	}
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	var handler http.Handler = http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if policy.disable != nil {
 			// 只有进入原授权链之后才核对可信入口，条件不改变其它请求的加密方向。
 			plain, err := policy.disable.evaluate(request)
@@ -237,37 +244,52 @@ func (policy legacyCryptoRoute) prepare(route Route, stats *cryptoRouteMetrics, 
 				return
 			}
 		}
-		state.serve(writer, request, policy.encryptResponse, stats, next)
-	}), nil
+		policy.serve(writer, request, stats, next)
+	})
+	if !policy.decryptRequest && route.Consumes != "" {
+		// 明文请求媒体失败应保持原 HTTP 合同，在开始隔离业务响应前拒绝。
+		consumes, err := TryConsumesMiddleware(route.Consumes)
+		if err != nil {
+			return nil, err
+		}
+		handler = consumes(handler)
+	}
+	return handler, nil
 }
 
-// serve 在已经授权的 HTTP 路径上执行严格的历史密码信封。
+// serve 在已经授权的 HTTP 路径上执行声明的历史密码方向。
 //
-// 业务作用：在原处理真实退出前持有请求容量，且业务只能取得完整业务 JSON。
+// 业务作用：按声明方向持有实际资源到处理退出，解密路由只交付完整 JSON，独立加密响应保留原明文请求。
 // 参数说明:
 //   - writer：当前网络响应出口。
 //   - request：原已授权 HTTP 请求。
-//   - encryptResponse：是否将业务响应 data 置入旧协议密文。
 //   - stats：本路由的实际处理结果及耗时槽。
 //   - next：原媒体检查及业务链。
 //
 // 返回：成功时执行一次业务，拒绝或响应封装失败时只发送固定公开错误。
-func (state *legacyCryptoRuntimeState) serve(writer http.ResponseWriter, request *http.Request, encryptResponse bool, stats *cryptoRouteMetrics, next http.Handler) {
+func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.Request, stats *cryptoRouteMetrics, next http.Handler) {
+	state := policy.state
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(request.Context(), state.duration)
 	defer cancel()
 	outcome := cryptoMetricFailure
-	defer func() {
-		if outcome != cryptoMetricSuccess {
-			if outcome == cryptoMetricFailure && legacyCryptoDeadlineExceeded(ctx) {
-				outcome = cryptoMetricTimeout
+	if policy.decryptRequest {
+		defer func() {
+			if outcome != cryptoMetricSuccess {
+				if outcome == cryptoMetricFailure && legacyCryptoDeadlineExceeded(ctx) {
+					outcome = cryptoMetricTimeout
+				}
+				stats.recordDirection(ctx, cryptoMetricDecrypt, outcome, start)
 			}
-			stats.recordDirection(ctx, cryptoMetricDecrypt, outcome, start)
+		}()
+		if status := legacyCryptoHeaderStatus(request.Header); status != 0 {
+			outcome = cryptoMetricRejected
+			writeLegacyCryptoProblem(writer, status)
+			return
 		}
-	}()
-	if status := legacyCryptoHeaderStatus(request.Header); status != 0 {
-		outcome = cryptoMetricRejected
-		writeLegacyCryptoProblem(writer, status)
+	} else if _, present, err := metadataHeader(request.Header, "Idempotency-Key", 1, 190); present || err != nil {
+		// 独立加密响应同样不能由另一请求重放原密文。
+		writeLegacyCryptoProblem(writer, http.StatusBadRequest)
 		return
 	}
 	select {
@@ -279,9 +301,12 @@ func (state *legacyCryptoRuntimeState) serve(writer http.ResponseWriter, request
 		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
 		return
 	}
-	weight := state.requestWeight
-	if encryptResponse {
-		weight = state.duplexWeight
+	var weight int64
+	if policy.decryptRequest {
+		weight += state.requestWeight
+	}
+	if policy.encryptResponse {
+		weight += state.responseWeight
 	}
 	// 读取前保留实际所需空间，调用取消后仍由原调用清理并释放资源。
 	if ctx.Err() != nil || !state.memory.TryAcquire(weight) {
@@ -289,6 +314,20 @@ func (state *legacyCryptoRuntimeState) serve(writer http.ResponseWriter, request
 		return
 	}
 	defer state.memory.Release(weight)
+	if !policy.decryptRequest {
+		active := state.protocol.active
+		// 没有解密结果时只固定当前密钥；历史密钥不能为独立响应签发新密文。
+		if !active.usableAt(time.Now()) || active.used.Load() >= active.maxInvocations {
+			writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
+			return
+		}
+		exchange := &LegacyCryptoExchange{
+			key:    active,
+			limits: state.protocol.limits,
+		}
+		writeLegacyCryptoResponse(writer, request.WithContext(ctx), exchange, stats, next)
+		return
+	}
 	raw, status := readCryptoEnvelope(ctx, writer, request, state.protocol.limits.MaxRequestEnvelopeBytes)
 	if status != 0 {
 		if status < http.StatusInternalServerError {
@@ -321,7 +360,7 @@ func (state *legacyCryptoRuntimeState) serve(writer http.ResponseWriter, request
 	business := cryptoJSONRequest(request, ctx, plaintext)
 	outcome = cryptoMetricSuccess
 	stats.recordDirection(ctx, cryptoMetricDecrypt, outcome, start)
-	if encryptResponse {
+	if policy.encryptResponse {
 		writeLegacyCryptoResponse(writer, business, exchange, stats, next)
 		return
 	}
@@ -391,8 +430,8 @@ func legacyCryptoHeaderStatus(headers http.Header) int {
 // 业务作用：真实业务完成且 data 封装成功后才发布业务头和状态。
 // 参数说明:
 //   - writer：当前网络响应出口。
-//   - request：已解码且仍受原期限约束的业务请求。
-//   - exchange：持有实际打开原请求的同一密钥。
+//   - request：已获准且仍受原期限约束的业务请求。
+//   - exchange：持有打开原请求的同一密钥，或独立响应所固定的当前密钥。
 //   - stats：只属于当前路由的业务与加密指标槽。
 //   - next：生成 BaseResponse 的原业务链。
 //

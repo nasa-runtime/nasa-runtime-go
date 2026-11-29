@@ -97,26 +97,41 @@ func parseMediaDeclaration(value string) (string, map[string]string, error) {
 func prepareRouteHandlers(routes []Route) ([]http.Handler, error) {
 	handlers := make([]http.Handler, len(routes))
 	for index, route := range routes {
-		var handler http.Handler = route.Handler
-		if route.Produces != "" {
-			middleware, err := TryProducesMiddleware(route.Produces)
-			if err != nil {
-				return nil, err
-			}
-			handler = middleware(handler)
+		handler, err := prepareRouteHandler(route)
+		if err != nil {
+			return nil, err
 		}
-		if route.Consumes != "" {
-			middleware, err := TryConsumesMiddleware(route.Consumes)
-			if err != nil {
-				return nil, err
-			}
-			handler = middleware(handler)
-		}
-		handlers[index] = traceContextMiddleware(handler, func(*http.Request) string {
-			return route.Path
-		})
+		handlers[index] = handler
 	}
 	return handlers, nil
+}
+
+// prepareRouteHandler 为单个路由冻结业务前后的媒体门禁。
+//
+// 业务作用：共享普通路由和授权路由的媒体及入站追踪装配。
+// 参数说明:
+//   - route：已验证的业务路由，外层已承担的媒体检查可省略。
+//
+// 返回：成功交付完整业务链，准备失败时不安装任何入口。
+func prepareRouteHandler(route Route) (http.Handler, error) {
+	var handler http.Handler = route.Handler
+	if route.Produces != "" {
+		middleware, err := TryProducesMiddleware(route.Produces)
+		if err != nil {
+			return nil, err
+		}
+		handler = middleware(handler)
+	}
+	if route.Consumes != "" {
+		middleware, err := TryConsumesMiddleware(route.Consumes)
+		if err != nil {
+			return nil, err
+		}
+		handler = middleware(handler)
+	}
+	return traceContextMiddleware(handler, func(*http.Request) string {
+		return route.Path
+	}), nil
 }
 
 // Register 业务作用：完整预检本批路由后安装到宿主 router，保持直接注册入口。

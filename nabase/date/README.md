@@ -6,6 +6,8 @@
 
 `AddMillis` 至 `AddWeeks` 按固定毫秒单位移动；`AddMonths` 和 `AddYears` 依据日历规则处理月末。`AllDays`、`AllMonths` 生成结果集合，宿主限制区间长度，避免一次构造过多字符串。解析、范围与溢出失败必须传播。
 
-`NowMs` 读取墙钟，可能回拨；请求预算、租期和耗时使用 Go context 与单调时间。无配置加载器、连接、后台任务或关闭流程。
+`SystemClock` 的零值可直接作为 `MonotonicClock` 和 `UTCClock`。`MonotonicNow` 返回共用进程基准的相对时刻，适用于期限、TTL、退避与耗时。`UTCNow` 和 `NowMs` 读取可能回拨的墙钟，适用于协议时间窗和审计时间戳。分布式租约及 fencing 依赖原服务端的权威时间。
+
+需要回放或自定义时钟时，实现对应接口并用 `NewMonotonicInstant` 交付同一基准的偏移。只在同一基准内比较和求差。用 `CheckedAdd` 取得准确期限，或用 `SaturatingAdd` 在可表达上限饱和，避免整数回绕。最大偏移由 Go `time.Duration` 表达范围决定。
 
 [基础组件](../README.md) · [源码格式合同](date.go)

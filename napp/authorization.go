@@ -12,6 +12,7 @@ import (
 	"nasa/naauthz"
 	"nasa/naidempotency"
 	"nasa/nalog"
+	"nasa/natelemetry"
 	"nasa/naweb"
 )
 
@@ -42,6 +43,7 @@ type AuthorizationOptions struct {
 type authorizationComponent struct {
 	options  AuthorizationOptions
 	prepared atomic.Bool
+	app      atomic.Pointer[Application]
 	gate     atomic.Pointer[Gate]
 	handler  atomic.Pointer[naweb.AuthorizedHandler]
 	objects  atomic.Pointer[naauthz.ObjectAuthorizationOwner]
@@ -172,6 +174,7 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		return ErrResourceRegistrationClosed
 	}
 	o.gate.Store(scope.gate)
+	o.app.Store(scope.directory.application)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -312,6 +315,12 @@ func (r managedAuthorizationRoute) ServeHTTP(writer http.ResponseWriter, request
 	if handler == nil {
 		http.Error(writer, "service unavailable", http.StatusServiceUnavailable)
 		return
+	}
+	if app := o.app.Load(); app != nil {
+		if telemetry, err := lookupRegisteredInitializerHandle[*Telemetry](app.directory, TelemetryInitializer, telemetryRuntimeResource); err == nil {
+			// HTTP 已接纳的责任覆盖处理与跨度完成，应用先排干这些请求再关闭遥测初始化器。
+			request = request.WithContext(natelemetry.WithSpanRecorder(request.Context(), telemetry.value.Recorder()))
+		}
 	}
 	handler.ServeHTTP(writer, request)
 }

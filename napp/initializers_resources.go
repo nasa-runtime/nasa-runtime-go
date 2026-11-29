@@ -204,28 +204,39 @@ func lookupReadyInitializerHandle[T any](app *Application, initializer, name str
 		return result, ErrResourceInvalid
 	}
 	err := app.gate.Admit(func() error {
-		key := resourceKey{
-			owner: initializer,
-			name:  name,
-		}
-		app.directory.mu.Lock()
-		entry, found := app.directory.initializers[key]
-		app.directory.mu.Unlock()
-		if !found {
-			return ErrResourceMissing
-		}
-		value, ok := entry.value.(resourceValue[T])
-		if !ok {
-			return ErrResourceType
-		}
-		result = Handle[T]{
-			value: value.value,
-			owner: entry.owner,
-			id:    entry.id,
-		}
-		return nil
+		var err error
+		result, err = lookupRegisteredInitializerHandle[T](app.directory, initializer, name)
+		return err
 	})
 	return result, err
+}
+
+// lookupRegisteredInitializerHandle 业务作用：固定已获应用准入的调用所需的原启动资源，避免在排干期间重新裁决该调用的准入。
+// 参数说明：
+// - directory：由已接纳责任保护的原应用资源目录。
+// - initializer：固定的资源初始化器身份。
+// - name：该初始化器已登记的确切资源名称。
+// 返回：固定资源副本或目录错误。调用者须已持有覆盖全部使用的准入责任。
+func lookupRegisteredInitializerHandle[T any](directory *directory, initializer, name string) (Handle[T], error) {
+	key := resourceKey{
+		owner: initializer,
+		name:  name,
+	}
+	directory.mu.Lock()
+	entry, found := directory.initializers[key]
+	directory.mu.Unlock()
+	if !found {
+		return Handle[T]{}, ErrResourceMissing
+	}
+	value, ok := entry.value.(resourceValue[T])
+	if !ok {
+		return Handle[T]{}, ErrResourceType
+	}
+	return Handle[T]{
+		value: value.value,
+		owner: entry.owner,
+		id:    entry.id,
+	}, nil
 }
 
 // lookupResource 业务作用：同时复验原阶段与依赖声明，再读取本应用的独立初始化资源目录。

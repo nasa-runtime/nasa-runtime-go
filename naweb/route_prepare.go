@@ -112,7 +112,9 @@ func prepareRouteHandlers(routes []Route) ([]http.Handler, error) {
 			}
 			handler = middleware(handler)
 		}
-		handlers[index] = TraceContextMiddleware(handler)
+		handlers[index] = traceContextMiddleware(handler, func(*http.Request) string {
+			return route.Path
+		})
 	}
 	return handlers, nil
 }

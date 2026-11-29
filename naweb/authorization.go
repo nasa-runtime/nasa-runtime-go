@@ -205,7 +205,9 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		return nil, err
 	}
 	// 追踪先于认证、授权和幂等重放建立，拒绝或重放响应也使用本次请求自己的关联身份。
-	state.router = TraceContextMiddleware(tree)
+	state.router = traceContextMiddleware(tree, func(request *http.Request) string {
+		return traceRouteTemplate(tree, request)
+	})
 	return &AuthorizedHandler{state: state}, nil
 }
 

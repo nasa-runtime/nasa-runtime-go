@@ -24,7 +24,7 @@
 
 ## 接入与配置
 
-通过路由注册器安装的 handler 自动建立 [W3C 追踪上下文](../natelemetry/README.md)。唯一且有效的 `traceparent` 继承原 `trace-id` 和追踪标志，派生新的服务端跨度。缺失、重复或非法时建立未采样的新链路。业务从请求的 `context` 取得当前身份，对应关联头 `Trace-Id` 写入待发送的响应。`NewAuthorizedHandler` 在认证、授权和幂等处理前建立追踪上下文。纯 `net/http` 或宿主级路由器也可挂载 `TraceContextMiddleware`，同一次请求中的内层注册路由沿用已经建立的服务端身份。
+通过路由注册器安装的 handler 自动建立 [W3C 追踪上下文](../natelemetry/README.md)。唯一且有效的 `traceparent` 继承原 `trace-id` 和追踪标志，派生新的服务端跨度。请求 `context` 有记录器时，由当前记录器采样新根并记录实际处理时刻与 HTTP 状态。跨度名使用固定方法及路由模板，未取得模板时使用 `?`。没有记录器时，新根仅建立未采样传播身份。业务从 `context` 取得当前身份，对应关联头 `Trace-Id` 写入待发送的响应。`NewAuthorizedHandler` 在认证、授权和幂等处理前建立追踪上下文。纯 `net/http` 或宿主级路由器也可挂载 `TraceContextMiddleware`，同一次请求中的内层注册路由沿用已经建立的服务端身份。
 
 `Get(path, handler, options...)` 和 `Post` 构造 Route；`Register(router, routes...)` 安装。需要分阶段收集时用 `NewRegistry().Add(...)`，最后 `Mount(router)`。`TryRegister`、`TryAdd` 和 `TryMount` 返回错误，兼容入口对相同错误 panic。其它 HTTP 方法可直接构造 `Route`；方法名称规范为大写，必须已被 chi 支持，应用自定义方法应在所有装配之前完成 chi 的全局登记。
 

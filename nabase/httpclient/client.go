@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/textproto"
 	"strings"
+
+	"nasa/natelemetry"
 )
 
 // Do 业务作用：在同一次总预算与真实并发额度内选址并执行一次HTTP传输，保留完整响应和全部读取、关闭及日志责任。
@@ -76,6 +78,14 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 	}
 	// 真实额度覆盖后续所有defer、正文关闭与终态日志，等待取消不能提前归还。
 	defer s.release()
+	var clientSpan *natelemetry.Span
+	var spanStatus uint16
+	defer func() {
+		if clientSpan != nil {
+			// 延续原调用的真实责任，响应及正文退出后才提交本次客户端跨度。
+			clientSpan.Finish(spanStatus)
+		}
+	}()
 	var observation *observedSelection
 	defer func() {
 		if observation != nil {
@@ -161,7 +171,8 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		mainDone = true
 		return nil, ErrRequest
 	}
-	sendHeaders, sendHeaderErr := outboundTraceHeaders(callContext, plan.headers)
+	sendHeaders, span, sendHeaderErr := outboundTraceHeaders(callContext, plan.method, plan.headers)
+	clientSpan = span
 	if sendHeaderErr != nil {
 		mainDone = true
 		return nil, sendHeaderErr
@@ -202,6 +213,9 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 	raw, transportErr := s.roundTrip(rawRequest, target, operation.external, func(received *http.Response) {
 		if received != nil {
 			incoming = received.Body
+			if received.StatusCode >= 100 && received.StatusCode <= 999 {
+				spanStatus = uint16(received.StatusCode)
+			}
 		}
 	})
 	if transportErr != nil {

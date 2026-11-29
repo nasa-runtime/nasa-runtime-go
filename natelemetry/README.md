@@ -6,6 +6,8 @@
 
 `WithTraceContext` 把追踪身份放入显式 `context.Context`。把该 `context` 传给业务操作和下游调用，`FromContext` 读取当前分支的实际身份。用零值覆盖可停止该分支的传播，父范围的值仍可正常使用。
 
+`WithSpanRecorder` 将应用记录器绑定在同一 `context`。Web 和 HTTP 客户端使用该记录器生成实际跨度，同一个跨度身份同时用于传播与导出。宿主通过 `SpanRecorderFromContext` 读取当前分支的记录权，并可用零值覆盖来清除该分支的记录入口。
+
 [Web 路由](../naweb/README.md) 会在业务处理前建立服务端上下文，并在响应头写 `Trace-Id`。有效入站 `traceparent` 产生子跨度，缺失或非法输入产生未采样新根。[HTTP 客户端](../nabase/httpclient/README.md) 从调用 `context` 取得当前跨度，为实际外部 URL 或注册发现请求派生新的客户端跨度。上下文操作仅提供身份与采样标志，不启动后台任务。
 
 ## 有界跨度导出

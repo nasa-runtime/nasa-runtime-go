@@ -6,33 +6,49 @@ import (
 )
 
 const (
-	resourceCPU         = "napp_process_cpu_microseconds_total"
-	resourceMemory      = "napp_process_memory_bytes"
-	resourceThreads     = "napp_process_threads"
-	resourceFDs         = "napp_process_fds"
-	resourceFaults      = "napp_process_page_faults_total"
-	resourceSwitches    = "napp_process_context_switches_total"
-	resourceIOBytes     = "napp_process_io_bytes_total"
-	resourceIOCalls     = "napp_process_io_operations_total"
-	resourceFSBytes     = "napp_filesystem_bytes"
-	resourceFSInodes    = "napp_filesystem_inodes"
-	resourceFSReadonly  = "napp_filesystem_read_only"
-	resourceNetBytes    = "napp_network_bytes_total"
-	resourceNetPackets  = "napp_network_packets_total"
-	resourceNetErrors   = "napp_network_errors_total"
-	resourceNetDropped  = "napp_network_dropped_total"
-	resourceAvailable   = "napp_resource_collection_available"
-	resourceState       = "napp_resource_collection_state"
-	resourceErrors      = "napp_resource_collection_errors_total"
-	resourceLastSuccess = "napp_resource_collection_last_success_timestamp_seconds"
-	resourceDuration    = "napp_resource_collection_duration_seconds"
+	resourceCPU                    = "napp_process_cpu_microseconds_total"
+	resourceMemory                 = "napp_process_memory_bytes"
+	resourceThreads                = "napp_process_threads"
+	resourceFDs                    = "napp_process_fds"
+	resourceFaults                 = "napp_process_page_faults_total"
+	resourceSwitches               = "napp_process_context_switches_total"
+	resourceIOBytes                = "napp_process_io_bytes_total"
+	resourceIOCalls                = "napp_process_io_operations_total"
+	resourceCgroupCPUTime          = "napp_cgroup_cpu_microseconds_total"
+	resourceCgroupThrottled        = "napp_cgroup_cpu_throttled_microseconds_total"
+	resourceCgroupPeriods          = "napp_cgroup_cpu_periods_total"
+	resourceCgroupCores            = "napp_cgroup_cpu_limit_cores"
+	resourceCgroupMemBytes         = "napp_cgroup_memory_bytes"
+	resourceCgroupMemEvents        = "napp_cgroup_memory_events_total"
+	resourceCgroupProcesses        = "napp_cgroup_pids"
+	resourceCgroupIOBytes          = "napp_cgroup_io_bytes_total"
+	resourceCgroupIOOps            = "napp_cgroup_io_operations_total"
+	resourceCgroupPressureDuration = "napp_cgroup_pressure_microseconds_total"
+	resourceFSBytes                = "napp_filesystem_bytes"
+	resourceFSInodes               = "napp_filesystem_inodes"
+	resourceFSReadonly             = "napp_filesystem_read_only"
+	resourceNetBytes               = "napp_network_bytes_total"
+	resourceNetPackets             = "napp_network_packets_total"
+	resourceNetErrors              = "napp_network_errors_total"
+	resourceNetDropped             = "napp_network_dropped_total"
+	resourceAvailable              = "napp_resource_collection_available"
+	resourceState                  = "napp_resource_collection_state"
+	resourceErrors                 = "napp_resource_collection_errors_total"
+	resourceLastSuccess            = "napp_resource_collection_last_success_timestamp_seconds"
+	resourceDuration               = "napp_resource_collection_duration_seconds"
 )
 
 var (
-	resourceStates        = []string{"uninitialized", "unsupported", "unavailable", "stale", "ready", "duplicate"}
-	resourceDurations     = []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30}
-	resourceDirections    = []string{"read", "write"}
-	resourceNetDirections = []string{"receive", "transmit"}
+	resourceStates             = []string{"uninitialized", "unsupported", "unavailable", "stale", "ready", "duplicate"}
+	resourceDurations          = []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30}
+	resourceDirections         = []string{"read", "write"}
+	resourceNetDirections      = []string{"receive", "transmit"}
+	resourceCgroupSources      = []string{"cgroup_cpu", "cgroup_memory", "cgroup_pids", "cgroup_io", "cgroup_pressure"}
+	resourceCgroupMemoryKinds  = []string{"anon", "file", "kernel", "sock", "slab", "shmem"}
+	resourceCgroupMemoryEvents = []string{"low", "high", "max", "oom", "oom_kill", "oom_group_kill"}
+	resourceCgroupIOTypes      = []string{"read", "write", "discard"}
+	resourcePressureResources  = []string{"cpu", "memory", "io"}
+	resourcePressureKinds      = []string{"some", "full"}
 )
 
 type resourceFamily struct {
@@ -58,6 +74,9 @@ func resourceCatalog(config ResourceCollectorConfig, probes []resourceProbe) (*C
 			resourceMetric(resourceIOBytes, "区分系统调用字节与实际存储字节。", Counter, []string{"direction", "kind"}, resourceDirections, []string{"syscall", "storage"}),
 			resourceMetric(resourceIOCalls, "当前进程累计读写系统调用次数。", Counter, []string{"direction"}, resourceDirections),
 		)
+	}
+	if config.Cgroup {
+		families = append(families, resourceCgroupFamilies(config.IODevices)...)
 	}
 	if len(config.Filesystems) != 0 {
 		aliases := slices.Sorted(maps.Keys(config.Filesystems))
@@ -111,6 +130,34 @@ func resourceCatalog(config ResourceCollectorConfig, probes []resourceProbe) (*C
 		})
 	}
 	return NewCatalog(configs, DefaultLimits())
+}
+
+// resourceCgroupFamilies 业务作用：按控制器和固定白名单预留有限时间序列，不从当前内核结果反推容量。
+// 参数说明：
+// - devices：已审核的固定设备别名到内核设备号映射。
+// 返回：cgroup 基础固定族及白名单实际需要的设备标签域。
+func resourceCgroupFamilies(devices map[string]string) []resourceFamily {
+	kind := []string{"kind"}
+	memory := append([]string{"current", "limit", "swap", "swap_limit"}, resourceCgroupMemoryKinds...)
+	families := []resourceFamily{
+		resourceMetric(resourceCgroupCPUTime, "当前进程所属可见 cgroup 累计 CPU 时间，微秒。", Counter, []string{"mode"}, []string{"total", "user", "system"}),
+		resourceMetric(resourceCgroupThrottled, "可见 cgroup 累计 CPU 节流时间，微秒。", Counter, nil),
+		resourceMetric(resourceCgroupPeriods, "可见 cgroup CPU 调度周期与节流周期。", Counter, kind, []string{"total", "throttled"}),
+		resourceMetric(resourceCgroupCores, "可见 cgroup 本级有限 CPU 配额核数。", Gauge, nil),
+		resourceMetric(resourceCgroupMemBytes, "可见 cgroup 内存分项与有限上限。", Gauge, kind, memory),
+		resourceMetric(resourceCgroupMemEvents, "可见 cgroup 内存压力和 OOM 事件累计次数。", Counter, kind, resourceCgroupMemoryEvents),
+		resourceMetric(resourceCgroupProcesses, "可见 cgroup 进程线程数量与有限上限。", Gauge, kind, []string{"current", "limit"}),
+		resourceMetric(resourceCgroupPressureDuration, "可见 cgroup 压力累计等待时间，微秒。", Counter, []string{"resource", "kind"}, resourcePressureResources, resourcePressureKinds),
+	}
+	if len(devices) > 0 {
+		aliases := slices.Sorted(maps.Keys(devices))
+		labels := []string{"device", "direction"}
+		families = append(families,
+			resourceMetric(resourceCgroupIOBytes, "可见 cgroup 白名单设备累计读写及丢弃字节。", Counter, labels, aliases, resourceCgroupIOTypes),
+			resourceMetric(resourceCgroupIOOps, "可见 cgroup 白名单设备累计读写及丢弃次数。", Counter, labels, aliases, resourceCgroupIOTypes),
+		)
+	}
+	return families
 }
 
 // resourceMetric 业务作用：由固定标签的有限集合建立全部许可元组，不接受内核文本动态增加标签。

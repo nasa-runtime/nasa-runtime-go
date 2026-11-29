@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -34,7 +35,13 @@ type resourceCollectorState struct {
 type resourceProbe struct {
 	id         string
 	filesystem bool
-	read       func(*resourceMounts) ([]Sample, string)
+	read       func(*resourceRound) ([]Sample, string)
+}
+
+type resourceRound struct {
+	mounts       resourceMounts
+	cgroup       *os.Root
+	cgroupStatus string
 }
 
 type resourceCache struct {
@@ -300,11 +307,14 @@ func (s *resourceCollectorState) runRound(ctx context.Context, filesystemDue boo
 // - result：唯一受管工作归还的批次。
 // 返回：逐来源真实开始和耗时；取消不制造未读取数据。
 func (s *resourceCollectorState) readRound(ctx context.Context, filesystemDue bool, result chan<- []resourceObservation) {
-	mounts := make(resourceMounts)
+	round := resourceRound{mounts: make(resourceMounts)}
 	observations := make([]resourceObservation, 0, len(s.probes))
 	completed := false
 	defer func() {
 		_ = recover()
+		if round.cgroup != nil {
+			_ = round.cgroup.Close()
+		}
 		if !completed {
 			observations = nil
 		}
@@ -318,7 +328,7 @@ func (s *resourceCollectorState) readRound(ctx context.Context, filesystemDue bo
 			continue
 		}
 		started := time.Now()
-		samples, status := probe.read(&mounts)
+		samples, status := probe.read(&round)
 		observations = append(observations, resourceObservation{
 			index:   i,
 			started: started,

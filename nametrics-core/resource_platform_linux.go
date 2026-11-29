@@ -126,7 +126,16 @@ func readResourceKernelFile(path string, budget int) (string, error) {
 		return "", err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, int64(budget)+1))
+	return readResourceText(file, budget)
+}
+
+// readResourceText 业务作用：对已打开的内核文件执行统一的完整文本容量约束。
+// 参数说明：
+// - input：本次已在原命名空间取得的读取权。
+// - budget：允许的最大字节数。
+// 返回：完整 UTF-8 内容。超长或失败时不返回前缀，文件由调用方关闭。
+func readResourceText(input io.Reader, budget int) (string, error) {
+	data, err := io.ReadAll(io.LimitReader(input, int64(budget)+1))
 	if err != nil || len(data) > budget || !utf8.Valid(data) {
 		return "", errResourceRead
 	}

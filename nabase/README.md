@@ -4,7 +4,9 @@
 
 ## 响应壳
 
-`BaseResponse[T]` 通过 `Ok(data)`、`Err[T](code, message)` 构造，`WithAes` 填写协议字段。业务码不是 HTTP 状态码；宿主负责 HTTP status、错误脱敏和内容协商。返回成功壳不证明数据库已经提交。
+`BaseResponse[T]` 通过 `Ok(data)`、`Err[T](code, message)` 构造，`WithAes` 填写协议字段。业务码使用有符号 32 位整数范围，HTTP 状态由宿主选定。显式空字符串和零值业务数据会随响应交付。
+
+JSON 解码要求有效业务码，支持命名对象和按 `code`、`msg`、`aes`、`data` 排列的数组。可选字段接受缺失或 `null`。命名对象识别精确字段名，未知字段允许扩展，同一已知字段重复时拒绝。响应字段校验失败返回 `ErrBaseResponseJSON` 并保留原接收值。
 
 ## 日期与配置
 

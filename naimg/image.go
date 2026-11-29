@@ -14,6 +14,8 @@ import (
 	"github.com/disintegration/imaging"
 )
 
+const maxOutputPixels = 100_000_000
+
 // Filter 缩放重采样过滤器（默认 Lanczos，接近 thumbnailator 默认的高质量重采样）。
 // 5 种与 Rust Filter 枚举一一对应。
 type Filter int
@@ -59,7 +61,7 @@ func (f Filter) toImaging() imaging.ResampleFilter {
 type CompressOpts struct {
 	// Quality outputQuality，0.0–1.0，【仅 JPEG】；nil = 编码器默认（85）。
 	Quality *float64
-	// Scale 等比缩放比例（0–1 缩小，>1 放大）。与 Width/Height 互斥，后者优先。nil = 不按比例缩放。
+	// Scale 等比缩放比例（小于 1 缩小，大于 1 放大）。任一目标尺寸优先。
 	Scale *float64
 	// Width 目标宽（像素）。nil = 未指定。
 	Width *int
@@ -122,14 +124,13 @@ func invalidArgErr(format string, a ...any) error {
 	return &ImageError{Kind: KindInvalidArgument, Msg: fmt.Sprintf(format, a...)}
 }
 
-// Compress 主入口：字节入 → 字节出。
-//
-// format="" 保留输入格式（对照 oss 主路径），否则按 format 显式覆盖。
-// 支持的 format（小写）："jpeg"/"jpg"、"png"、"gif"。
-//
-// 缩放规则（对齐 Rust）：Width&&Height 优先，否则 Scale，都无则不缩放。
+// Compress 业务作用：按原图片比例或显式尺寸缩放，并在输出预算内重新编码。
+// 参数说明：
+// - data：输入图片的实际编码字节。
+// - opts：质量、目标尺寸、比例及重采样方式。
+// - format：目标格式，空值沿用输入格式；支持 jpeg/jpg、png、gif。
+// 返回：完整编码图片；参数、像素容量、解码或编码失败时返回错误。
 func Compress(data []byte, opts CompressOpts, format string) ([]byte, error) {
-	// 第一步：参数 fail-fast 校验（非法即报错，不静默修正）。
 	if err := validateOpts(&opts); err != nil {
 		return nil, err
 	}
@@ -146,11 +147,21 @@ func Compress(data []byte, opts CompressOpts, format string) ([]byte, error) {
 		outFormat = format
 	}
 
-	// 第四步：按 opts 缩放（可能 no-op）。
-	resized := resize(img, &opts)
+	// 申请像素缓冲之前核对实际输出范围，避免算术溢出后把超限值传给重采样器。
+	bounds := img.Bounds()
+	width, height, err := resizeDimensions(bounds.Dx(), bounds.Dy(), &opts)
+	if err != nil {
+		return nil, err
+	}
+	if width != bounds.Dx() || height != bounds.Dy() {
+		if fast := fastResize(img, width, height, opts.Filter); fast != nil {
+			img = fast
+		} else {
+			img = imaging.Resize(img, width, height, opts.Filter.toImaging())
+		}
+	}
 
-	// 第五步：按目标格式编码（JPEG 时应用 quality）。
-	return encode(resized, outFormat, opts.Quality)
+	return encode(img, outFormat, opts.Quality)
 }
 
 // CompressScale 便捷封装：质量 + 等比缩放（对照 Rust compress_scale / Java compress(is, compSize, scale, os)）。
@@ -182,10 +193,10 @@ func CompressSize(data []byte, quality *float64, width, height int, keepAspect *
 
 // ==================== 内部 ====================
 
-// validateOpts 参数校验，对齐 thumbnailator 的 fail-fast（非法参数不静默修正）。
-//   - Quality：非 nil 时须有限且 ∈ [0.0, 1.0]（0.0 合法，JPEG 编码器侧会落到最低质量 1）。
-//   - Scale  ：非 nil 时须有限且 > 0（1.0 合法 = no-op）。
-//   - Width/Height：显式给出时须 > 0（对 0 报错，对齐 Java size(w,h) 的 <=0 抛异常）。
+// validateOpts 业务作用：解码前拒绝无法产生合法图片的输出参数。
+// 参数说明：
+// - opts：本次图片处理的质量、尺寸与比例选项。
+// 返回：有限的合法质量和比例、以及受像素预算约束的显式目标通过。
 func validateOpts(opts *CompressOpts) error {
 	if opts.Quality != nil {
 		q := *opts.Quality
@@ -199,69 +210,58 @@ func validateOpts(opts *CompressOpts) error {
 			return invalidArgErr("scale must be > 0, got %v", s)
 		}
 	}
-	if opts.Width != nil && *opts.Width <= 0 {
-		return invalidArgErr("width must be > 0")
+	if opts.Width != nil && (*opts.Width <= 0 || *opts.Width > maxOutputPixels) {
+		return invalidArgErr("width outside the output pixel budget")
 	}
-	if opts.Height != nil && *opts.Height <= 0 {
-		return invalidArgErr("height must be > 0")
+	if opts.Height != nil && (*opts.Height <= 0 || *opts.Height > maxOutputPixels) {
+		return invalidArgErr("height outside the output pixel budget")
+	}
+	if opts.Width != nil && opts.Height != nil && *opts.Width > maxOutputPixels / *opts.Height {
+		return invalidArgErr("requested size exceeds %d output pixels", maxOutputPixels)
 	}
 	return nil
 }
 
-// resize 按 opts 缩放图片：Width&&Height 优先，否则 Scale，都无则原样返回。
-func resize(img stdimage.Image, opts *CompressOpts) stdimage.Image {
-	filter := opts.Filter.toImaging()
-
-	// size 分支：Width/Height 同时给出（已由 validateOpts 保证 > 0）。
-	if opts.Width != nil && opts.Height != nil {
-		tw, th := *opts.Width, *opts.Height
-		// keepAspectRatio=指向 false → 强制拉伸；否则（true / nil）保持比例贴框。
+// resizeDimensions 业务作用：从原尺寸及目标声明计算可实际分配的输出范围。
+// 参数说明：
+// - sourceWidth：已识别图片的原宽度。
+// - sourceHeight：已识别图片的原高度。
+// - opts：已确认的目标尺寸、比例和贴框规则。
+// 返回：四舍五入后至少为一的有界输出尺寸。超过 1 亿像素时返回参数错误。
+func resizeDimensions(sourceWidth, sourceHeight int, opts *CompressOpts) (int, int, error) {
+	if sourceWidth <= 0 || sourceHeight <= 0 {
+		return 0, 0, decodeErr("invalid source dimensions")
+	}
+	width, height := float64(sourceWidth), float64(sourceHeight)
+	switch {
+	case opts.Width != nil && opts.Height != nil:
 		if opts.KeepAspectRatio != nil && !*opts.KeepAspectRatio {
-			if fast := fastResize(img, tw, th, opts.Filter); fast != nil {
-				return fast
-			}
-			return imaging.Resize(img, tw, th, filter) // 拉伸到精确 w×h
+			return *opts.Width, *opts.Height, nil
 		}
-		// 保持比例贴框 (Fit)
-		b := img.Bounds()
-		srcW, srcH := b.Dx(), b.Dy()
-		if srcW > 0 && srcH > 0 {
-			scale := math.Min(float64(tw)/float64(srcW), float64(th)/float64(srcH))
-			if scale < 1.0 {
-				nw := int(math.Round(float64(srcW) * scale))
-				nh := int(math.Round(float64(srcH) * scale))
-				if fast := fastResize(img, nw, nh, opts.Filter); fast != nil {
-					return fast
-				}
-			} else {
-				return img // Fit 不需要放大，原样返回即可
-			}
-		}
-		return imaging.Fit(img, tw, th, filter) // 保持比例，缩到贴入 w×h 框内
-	}
-
-	// scale 分支：等比缩放（已由 validateOpts 保证 > 0）。
-	if opts.Scale != nil {
+		scale := min(float64(*opts.Width)/width, float64(*opts.Height)/height)
+		width, height = width*scale, height*scale
+	case opts.Width != nil:
+		height, width = height*float64(*opts.Width)/width, float64(*opts.Width)
+	case opts.Height != nil:
+		width, height = width*float64(*opts.Height)/height, float64(*opts.Height)
+	case opts.Scale != nil:
 		scale := *opts.Scale
-		if scale == 1.0 {
-			return img // 1.0 为 no-op，避免无谓重采样
-		}
-		b := img.Bounds()
-		// (w*s, h*s) round，最小 1 像素，两维同比例 → 等比无变形。
-		nw := int(math.Max(math.Round(float64(b.Dx())*scale), 1))
-		nh := int(math.Max(math.Round(float64(b.Dy())*scale), 1))
-		if fast := fastResize(img, nw, nh, opts.Filter); fast != nil {
-			return fast
-		}
-		return imaging.Resize(img, nw, nh, filter)
+		width, height = width*scale, height*scale
 	}
-
-	// 都无：不缩放。
-	return img
+	width, height = max(math.Round(width), 1), max(math.Round(height), 1)
+	if width > maxOutputPixels || height > maxOutputPixels || int(width) > maxOutputPixels/int(height) {
+		return 0, 0, invalidArgErr("resize target exceeds %d output pixels", maxOutputPixels)
+	}
+	return int(width), int(height), nil
 }
 
-// fastResize 针对常见内存图片类型（*stdimage.RGBA、*stdimage.NRGBA）提供快速的 NearestNeighbor 零分配缩放快路径，
-// 避开了 disintegration/imaging 内部复杂的并行协程调度分配开销。
+// fastResize 业务作用：在已核对尺寸后用最近邻处理常见像素布局，保留原颜色模型。
+// 参数说明：
+// - img：已解码的实际图像。
+// - w：经过预算约束的输出宽度。
+// - h：经过预算约束的输出高度。
+// - filter：业务请求的重采样方式。
+// 返回：直接重采样得到的图片；其它过滤器或格式返回 nil 交给通用路径。
 func fastResize(img stdimage.Image, w, h int, filter Filter) stdimage.Image {
 	if filter != FilterNearest {
 		return nil
@@ -279,11 +279,11 @@ func fastResize(img stdimage.Image, w, h int, filter Filter) stdimage.Image {
 		}
 		dst := stdimage.NewRGBA(stdimage.Rect(0, 0, w, h))
 		for y := 0; y < h; y++ {
-			srcY := (y * srcH) / h
+			srcY := int(int64(y) * int64(srcH) / int64(h))
 			srcRowOffset := srcY * src.Stride
 			dstRowOffset := y * dst.Stride
 			for x := 0; x < w; x++ {
-				srcX := (x * srcW) / w
+				srcX := int(int64(x) * int64(srcW) / int64(w))
 				srcIdx := srcRowOffset + srcX*4
 				dstIdx := dstRowOffset + x*4
 				copy(dst.Pix[dstIdx:dstIdx+4], src.Pix[srcIdx:srcIdx+4])
@@ -299,11 +299,11 @@ func fastResize(img stdimage.Image, w, h int, filter Filter) stdimage.Image {
 		}
 		dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, w, h))
 		for y := 0; y < h; y++ {
-			srcY := (y * srcH) / h
+			srcY := int(int64(y) * int64(srcH) / int64(h))
 			srcRowOffset := srcY * src.Stride
 			dstRowOffset := y * dst.Stride
 			for x := 0; x < w; x++ {
-				srcX := (x * srcW) / w
+				srcX := int(int64(x) * int64(srcW) / int64(w))
 				srcIdx := srcRowOffset + srcX*4
 				dstIdx := dstRowOffset + x*4
 				copy(dst.Pix[dstIdx:dstIdx+4], src.Pix[srcIdx:srcIdx+4])
@@ -319,9 +319,9 @@ func fastResize(img stdimage.Image, w, h int, filter Filter) stdimage.Image {
 		}
 		dst := stdimage.NewYCbCr(stdimage.Rect(0, 0, w, h), src.SubsampleRatio)
 		for y := 0; y < h; y++ {
-			srcY := (y * srcH) / h
+			srcY := int(int64(y) * int64(srcH) / int64(h))
 			for x := 0; x < w; x++ {
-				srcX := (x * srcW) / w
+				srcX := int(int64(x) * int64(srcW) / int64(w))
 
 				srcYIdx := src.YOffset(srcX+b.Min.X, srcY+b.Min.Y)
 				srcCIdx := src.COffset(srcX+b.Min.X, srcY+b.Min.Y)

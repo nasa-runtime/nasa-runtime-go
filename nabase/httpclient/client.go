@@ -48,7 +48,7 @@ type callPlan struct {
 
 // execute 业务作用：把编码、发现、发送、状态裁决及解码纳入同一次真实调用，防止业务回调逃离总期限和并发额度。
 // 参数说明：
-// - ctx：业务调用的父上下文。
+// - ctx：业务调用的父上下文，可携带出站 traceparent 的父链路。
 // - operation：私有调用计划，准备器与冻结请求二选一；回调只在本次额度内同步执行。
 // 返回：完整原始响应与精确失败类别；取消不代替回调和资源真实退出，回调异常不隐式重放请求。
 func (c *Client) execute(ctx context.Context, operation callPlan) (response *Response, err error) {
@@ -161,6 +161,11 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		mainDone = true
 		return nil, ErrRequest
 	}
+	sendHeaders, sendHeaderErr := outboundTraceHeaders(callContext, plan.headers)
+	if sendHeaderErr != nil {
+		mainDone = true
+		return nil, sendHeaderErr
+	}
 	abnormalKind = ErrDiscovery
 	target, resolveErr := s.resolveTarget(callContext, plan)
 	if resolveErr != nil {
@@ -182,7 +187,7 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		mainDone = true
 		return nil, newCallError(ErrRequest, buildErr)
 	}
-	rawRequest.Header = plan.headers.Clone()
+	rawRequest.Header = sendHeaders
 	rawRequest.ContentLength = int64(len(plan.body))
 	// 不提供正文重放工厂，组件只调用一次RoundTrip；不把底层错误当成确定未发送。
 	rawRequest.GetBody = nil

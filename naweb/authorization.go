@@ -204,7 +204,8 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	if _, err := state.policies.InstallCoverage(coverage); err != nil {
 		return nil, err
 	}
-	state.router = tree
+	// 追踪先于认证、授权和幂等重放建立，拒绝或重放响应也使用本次请求自己的关联身份。
+	state.router = TraceContextMiddleware(tree)
 	return &AuthorizedHandler{state: state}, nil
 }
 

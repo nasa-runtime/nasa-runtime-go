@@ -34,6 +34,8 @@ response, err := caller.Do(ctx, request)
 
 缺省`User-Agent`精确为`nasa-runtime-go`。Header名大小写不敏感，业务显式值优先；显式空值或nil值表示不发送，多个不同大小写的同名键作为歧义拒绝。不自动复制入站凭据、Cookie或其他请求头。Host和连接层字段由传输控制，不接受业务覆盖。
 
+当调用 `context` 携带有效的 [W3C 追踪上下文](../../natelemetry/README.md) 时，普通远程请求和注册发现请求使用同一链路为本次出站调用派生新跨度，生成的 `traceparent` 替换业务声明并计入原请求头预算。没有有效上下文时沿用业务显式提供的头。可复用的原 Request 不随本次传播改变。
+
 ## JSON、表单与状态处理
 
 `GetJSON[T](ctx, caller, target, options)`及`DoJSON[T](ctx, caller, request, options)`交付`JSONResponse[T]`：`Response`保留完整原始响应，`Decoded`只在唯一JSON值完整解码且总期限复验通过后为真，`Value`才可作为解码结果使用。JSON的`null`也是成功值，不能仅根据Value是否为零值判断成功。默认使用标准库JSON语义，不按Content-Type猜测、忽略正文或代替业务校验；未知字段按标准库规则处理。

@@ -91,6 +91,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [namigrate-core](namigrate-core/README.md) | `nasa/namigrate-core` | 有界迁移元数据、不可变历史差异、dirty与checksum门禁、冻结运行模式与锁预算；不执行数据库迁移 |
 | [namapper-core](namapper-core/README.md) | `nasa/namapper-core` | 受检分页、同步借用批次、结构化PostgreSQL/MySQL/SQLite占位符、按方言隔离的trim/where/set、白名单排序、稳定枚举序号映射与显式Ordinal JSON codec、有界缓存身份与同源规范SQL参数快照、固定一层缓存失效目录与有界整批清理、显式强类型/有界JSON codec、具名协议头、有界顺序历史读取与单次迁移裁决、有界同步二级缓存合并加载、回源缺失事实与真实排干、显式字段TTL政策的Redis Hash后端、静态目录、逻辑调用、数据库尝试、独立流观测、冻结慢阈值计数、每方法独立冷却的慢日志许可与每方法分类隔离的错误日志许可、显式慢SQL与执行错误有界通知策略、有界结构化指标源、Prometheus文本与显式中立指标桥；不拥有数据库或事务 |
 | [nametrics-core](nametrics-core/README.md) | `nasa/nametrics-core` | 冻结指标定义、固定标签域与部署身份投影、完整预算及命名审计、预分配counter/gauge/histogram记录器、受检快照及其分组合并、有界Prometheus文本和显式有界同步采集；不自动轮询或监听端口 |
+| [natelemetry](natelemetry/README.md) | `nasa/natelemetry` | W3C Trace Context、链路采样标志及 Web 和 HTTP 出站传播 |
 | [nametrics-http](nametrics-http/README.md) | `nasa/nametrics-http` | 宿主显式挂载的GET/HEAD指标端点，可选固定Bearer验证、完整正文预算、真实采集/写入/日志并发责任、显式停止与排干及有限事件；不接管监听器或借用读者关闭 |
 | [nanotify-core](nanotify-core/README.md) | `nasa/nanotify-core` | 渠道中立的有界只读通知、冻结部署身份、稳定失败与显式安全重试证据、有限宿主预算、一次安装的可选进程直接入口与固定目录的有界通知队列、唯一终态观察与完整中立指标Reader；业务自行提供通知服务适配 |
 | [namapper](namapper/README.md) | `nasa/namapper` | 固定MySQL来源的强类型集合/单行/标量查询、显式参数化集合、首行与标量缓存及同源UTC微秒时间、日历日期、钟面时间与受检JSON参数、原事务绕过、同步逐行结果流、auto/mandatory/never查询连接选择、mandatory写命令、显式有界提交后缓存清理与独立结果、受控Scan、无符号结果、数据库尝试、流首行/消费占用、慢执行计数与每方法冷却日志、按方法分类隔离的错误日志及结构化代码、原来源完整取池与实际事务独占槽统计和可选日志、实际资格拒绝计数与独立指标读者、真实终态的慢SQL与执行错误有界通知、结构化指标源与有界Prometheus文本、实际缓存事件只读快照及独立缓存指标和中立桥；不创建池或隐式事务 |

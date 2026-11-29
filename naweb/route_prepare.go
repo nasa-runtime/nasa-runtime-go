@@ -90,7 +90,7 @@ func parseMediaDeclaration(value string) (string, map[string]string, error) {
 	return media, parameters, nil
 }
 
-// prepareRouteHandlers 业务作用：在宿主安装开始前准备全部媒体包装，保证请求校验先于响应与正文。
+// prepareRouteHandlers 业务作用：在宿主安装开始前准备入站追踪与全部媒体包装，保证请求校验先于响应与正文。
 // 参数说明：
 // - routes：已经冻结且完整验证的路由。
 // 返回：按原顺序的 handler；任何策略准备失败不修改宿主 router。
@@ -112,7 +112,7 @@ func prepareRouteHandlers(routes []Route) ([]http.Handler, error) {
 			}
 			handler = middleware(handler)
 		}
-		handlers[index] = handler
+		handlers[index] = TraceContextMiddleware(handler)
 	}
 	return handlers, nil
 }

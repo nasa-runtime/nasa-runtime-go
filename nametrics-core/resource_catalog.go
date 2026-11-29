@@ -17,6 +17,10 @@ const (
 	resourceFSBytes     = "napp_filesystem_bytes"
 	resourceFSInodes    = "napp_filesystem_inodes"
 	resourceFSReadonly  = "napp_filesystem_read_only"
+	resourceNetBytes    = "napp_network_bytes_total"
+	resourceNetPackets  = "napp_network_packets_total"
+	resourceNetErrors   = "napp_network_errors_total"
+	resourceNetDropped  = "napp_network_dropped_total"
 	resourceAvailable   = "napp_resource_collection_available"
 	resourceState       = "napp_resource_collection_state"
 	resourceErrors      = "napp_resource_collection_errors_total"
@@ -25,9 +29,10 @@ const (
 )
 
 var (
-	resourceStates     = []string{"uninitialized", "unsupported", "unavailable", "stale", "ready", "duplicate"}
-	resourceDurations  = []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30}
-	resourceDirections = []string{"read", "write"}
+	resourceStates        = []string{"uninitialized", "unsupported", "unavailable", "stale", "ready", "duplicate"}
+	resourceDurations     = []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30}
+	resourceDirections    = []string{"read", "write"}
+	resourceNetDirections = []string{"receive", "transmit"}
 )
 
 type resourceFamily struct {
@@ -61,6 +66,16 @@ func resourceCatalog(config ResourceCollectorConfig, probes []resourceProbe) (*C
 			resourceMetric(resourceFSBytes, "白名单文件系统的总量、空闲与当前调用者可用空间。", Gauge, []string{"mount", "kind"}, aliases, amounts),
 			resourceMetric(resourceFSInodes, "白名单文件系统的 inode 总量与可用数量。", Gauge, []string{"mount", "kind"}, aliases, amounts),
 			resourceMetric(resourceFSReadonly, "白名单文件系统实际只读挂载状态。", Gauge, []string{"mount"}, aliases),
+		)
+	}
+	if len(config.NetworkInterfaces) != 0 {
+		aliases := slices.Sorted(maps.Keys(config.NetworkInterfaces))
+		labels := []string{"interface", "direction"}
+		families = append(families,
+			resourceMetric(resourceNetBytes, "当前网络命名空间白名单接口累计字节。", Counter, labels, aliases, resourceNetDirections),
+			resourceMetric(resourceNetPackets, "当前网络命名空间白名单接口累计报文数。", Counter, labels, aliases, resourceNetDirections),
+			resourceMetric(resourceNetErrors, "当前网络命名空间白名单接口累计错误数。", Counter, labels, aliases, resourceNetDirections),
+			resourceMetric(resourceNetDropped, "当前网络命名空间白名单接口累计丢弃数。", Counter, labels, aliases, resourceNetDirections),
 		)
 	}
 	if len(probes) != 0 {

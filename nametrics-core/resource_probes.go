@@ -51,9 +51,12 @@ func resourceProbes(config ResourceCollectorConfig) []resourceProbe {
 		}
 	}
 	for _, alias := range slices.Sorted(maps.Keys(config.NetworkInterfaces)) {
+		device := config.NetworkInterfaces[alias]
 		probes = append(probes, resourceProbe{
-			id:   "network:" + alias,
-			read: unsupportedResourceProbe,
+			id: "network:" + alias,
+			read: func(_ *resourceMounts) ([]Sample, string) {
+				return resourceNetwork(maxBytes, alias, device)
+			},
 		})
 	}
 	for _, alias := range slices.Sorted(maps.Keys(config.Filesystems)) {

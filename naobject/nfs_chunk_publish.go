@@ -245,38 +245,61 @@ func (p *NFSChunkPublisher) writeSessionFile(ctx context.Context, file *os.File,
 // - plan：用于比对长度和摘要的原业务计划。
 // 返回：完整匹配时为真，确实缺席时为空，损坏或路径异常时禁止采用。
 func verifyNFSChunkObject(ctx context.Context, root *os.Root, target string, plan NFSChunkPlan) (bool, error) {
+	file, err := openVerifiedNFSFile(ctx, root, target, plan.total, plan.spec.TotalSHA256)
+	if err != nil || file == nil {
+		return false, err
+	}
+	_ = file.Close()
+	return true, nil
+}
+
+// openVerifiedNFSFile 业务作用：持有并复验该文件的原 inode 和完整正文，派生可继续读取同一个描述符。
+// 参数说明：
+// - ctx：读取和完整性验证的期限。
+// - root：持有原卷的受限根。
+// - target：原计划固定的相对路径。
+// - size：已确认的原正文长度。
+// - expected：原正文的 SHA-256。
+// 返回：已完整验证的原文件或确切缺席。证据冲突时拒绝；调用方负责关闭取得的描述符。
+func openVerifiedNFSFile(ctx context.Context, root *os.Root, target string, size int64, expected [32]byte) (*os.File, error) {
 	before, err := root.Lstat(target)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return nil, nil
 	}
-	if err != nil || !before.Mode().IsRegular() || before.Size() != plan.total {
-		return false, chunkErr("NFS 目标文件类型或长度无法证明")
+	if err != nil || !before.Mode().IsRegular() || before.Size() != size {
+		return nil, chunkErr("NFS 目标文件类型或长度无法证明")
 	}
 	f, err := root.Open(target)
 	if err != nil {
-		return false, ioErr("无法读取 NFS 固定目标: %v", err)
+		return nil, ioErr("无法读取 NFS 固定目标: %v", err)
 	}
-	defer f.Close()
+	verified := false
+	defer func() {
+		if !verified {
+			_ = f.Close()
+		}
+	}()
 	actual, err := f.Stat()
-	if err != nil || !os.SameFile(before, actual) || actual.Size() != plan.total {
-		return false, chunkErr("NFS 固定目标的实际身份发生变化")
+	if err != nil || !os.SameFile(before, actual) || actual.Size() != size {
+		return nil, chunkErr("NFS 固定目标的实际身份发生变化")
 	}
 	digest := sha256.New()
 	reader := nfsChunkContextReader{
 		ctx:    ctx,
 		reader: f,
 	}
-	if _, err := io.CopyN(digest, reader, plan.total); err != nil {
-		return false, ioErr("无法完整复验 NFS 对象: %v", err)
+	if _, err := io.CopyN(digest, reader, size); err != nil {
+		return nil, ioErr("无法完整复验 NFS 对象: %v", err)
 	}
 	var trailing [1]byte
 	if read, err := reader.Read(trailing[:]); read != 0 || !errors.Is(err, io.EOF) {
-		return false, chunkErr("NFS 对象长度发生变化")
+		return nil, chunkErr("NFS 对象长度发生变化")
 	}
-	if !bytes.Equal(digest.Sum(nil), plan.spec.TotalSHA256[:]) {
-		return false, chunkErr("NFS 固定对象摘要与原计划不符")
+	if !bytes.Equal(digest.Sum(nil), expected[:]) {
+		return nil, chunkErr("NFS 固定对象摘要与原计划不符")
 	}
-	return true, nil
+	verified = true
+	return f, nil
 }
 
 type nfsChunkContextReader struct {

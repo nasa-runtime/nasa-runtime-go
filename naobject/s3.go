@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,6 +20,8 @@ import (
 
 // minimum 是 S3 对每个非末尾分片要求的最小字节数。
 const minimum int64 = 1024 * 1024 * 5
+
+const s3MaxChunkRetentionMs = int64(math.MaxInt64) / int64(time.Millisecond)
 
 // S3Config 配置对象目标与本地暂存目录，访问凭证由注入的客户端持有。
 type S3Config struct {
@@ -107,13 +110,17 @@ func (a *NasaAwsS3) GetDomain(scenes string) string {
 func (a *NasaAwsS3) Init() error {
 	m := chunkConfRead(a.s3.ChunkPath)
 	now := nasadate.NowMs()
-	for pfnu, expireAt := range m {
+	for name, expireAt := range m {
+		if !validS3DiskChunkName(name) {
+			// 无法证明物理会话身份的旧路径由宿主对账，不能取得自动删除资格。
+			continue
+		}
 		delay := expireAt - now
 		if delay < 0 {
 			delay = 0
 		}
 		// 沿用文件原到期时刻，启动后的分片不得因重启延长占用目录。
-		a.spawnCleanup(pfnu, delay)
+		a.spawnCleanup(name, delay)
 	}
 	return nil
 }
@@ -165,24 +172,31 @@ func (a *NasaAwsS3) putObject(ctx context.Context, key string, body []byte) erro
 
 // spawnCleanup 业务作用：在分片保留期结束时回收本地磁盘空间及其过期登记。
 // 参数说明：
-// - pfnu：等待回收的磁盘分片路径。
+// - name：等待回收的受管分片名称。
 // - delayMs：距当前时刻的回收等待毫秒数。
 // 返回：异步任务到期时尝试删除文件和登记。
-func (a *NasaAwsS3) spawnCleanup(pfnu string, delayMs int64) {
-	chunkPath := a.s3.ChunkPath
+func (a *NasaAwsS3) spawnCleanup(name string, delayMs int64) {
 	time.AfterFunc(time.Duration(delayMs)*time.Millisecond, func() {
-		_ = os.Remove(pfnu)
-		_ = chunkConfRemove(chunkPath, pfnu)
+		a.removeChunkNow(name)
 	})
 }
 
 // removeChunkNow 业务作用：在分片消费后清理本地文件和过期登记。
 // 参数说明：
-// - pfnu：无需继续保留的磁盘分片路径。
+// - name：无需继续保留的受管分片名称。
 // 返回：尝试删除分片及其登记。
-func (a *NasaAwsS3) removeChunkNow(pfnu string) {
-	_ = os.Remove(pfnu)
-	_ = chunkConfRemove(a.s3.ChunkPath, pfnu)
+func (a *NasaAwsS3) removeChunkNow(name string) {
+	if !validS3DiskChunkName(name) {
+		return
+	}
+	root, err := os.OpenRoot(a.s3.ChunkPath)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	if err := root.Remove(name); err == nil || os.IsNotExist(err) {
+		_ = chunkConfRemove(a.s3.ChunkPath, name)
+	}
 }
 
 // Upload 业务作用：按对象路径上传完整文件，应用命中的图片处理策略。
@@ -243,7 +257,8 @@ func (a *NasaAwsS3) UploadParam(ctx context.Context, p UploadParam) (string, err
 // 返回：远端分片回执和所需暂存记录确认后成功；出站未知时保留原计划与 uploadId。
 func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 	if chunk.Chunks <= 0 || chunk.Chunks > s3MaxUploadParts || chunk.Number < 1 || chunk.Number > chunk.Chunks ||
-		a.config.ChunkCacheTimeoutMs <= 0 {
+		int64(len(chunk.Param.Data)) > s3MultipartMaxPartBytes ||
+		a.config.ChunkCacheTimeoutMs <= 0 || a.config.ChunkCacheTimeoutMs > s3MaxChunkRetentionMs {
 		return chunkErr("S3 分片序号、总数或保留期限无效")
 	}
 	if chunk.Number < chunk.Chunks && int64(len(chunk.Param.Data)) < minimum {
@@ -300,8 +315,12 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 		}
 	}
 
-	fnuFile := fmt.Sprintf("%s%d", filename, number)
-	pfnu := filepath.Join(a.s3.ChunkPath, fnuFile)
+	if !a.config.ChunkDataCache {
+		// 先固定本地派生所需的原字节，失败不能改变同序号的远端内容。
+		if err := a.stageDiskChunk(ctx, a.diskChunkName(key, uploadID, number), data); err != nil {
+			return err
+		}
+	}
 
 	resp, err := a.client.UploadPart(ctx, &s3.UploadPartInput{
 		Bucket:     aws.String(a.s3.BucketName),
@@ -326,7 +345,7 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 		return err
 	}
 
-	// 视频派生需要原片正文，按配置在缓存或磁盘保留其读取材料。
+	// 使用缓存模式时按原分片身份保留派生读取材料。
 	if a.config.ChunkDataCache {
 		fnd := filename + "_data"
 		if err := a.store.HSet(ctx, fnd, numberS, data); err != nil {
@@ -335,18 +354,6 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 		if err := a.store.Expire(ctx, fnd, a.config.ChunkCacheTimeoutMs); err != nil {
 			return err
 		}
-	} else {
-		if err := os.MkdirAll(a.s3.ChunkPath, 0o755); err != nil {
-			return ioErr("mkdir chunk_path: %v", err)
-		}
-		if err := os.WriteFile(pfnu, data, 0o644); err != nil {
-			return ioErr("write chunk: %v", err)
-		}
-		expireAt := nasadate.NowMs() + a.config.ChunkCacheTimeoutMs
-		if err := chunkConfAdd(a.s3.ChunkPath, pfnu, expireAt); err != nil {
-			return err
-		}
-		a.spawnCleanup(pfnu, a.config.ChunkCacheTimeoutMs)
 	}
 	return nil
 }
@@ -421,14 +428,14 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 	isVideo := len(p.VideoFrames) > 0 && containsFold(a.config.VideoFrameTypes, ext)
 	if isVideo {
 		// 已完成远端主体后释放临时分片，媒体处理失败仍向调用方报告。
-		mergeErr := s3MergeFrames(ctx, a, p, key, parts)
-		a.cleanupMergedData(ctx, filename, parts)
+		mergeErr := s3MergeFrames(ctx, a, p, key, uploadID, parts)
+		a.cleanupMergedData(ctx, filename, key, uploadID, parts)
 		if mergeErr != nil {
 			return "", mergeErr
 		}
 		return relative, nil
 	}
-	a.cleanupMergedData(ctx, filename, parts)
+	a.cleanupMergedData(ctx, filename, key, uploadID, parts)
 	return relative, nil
 }
 
@@ -468,15 +475,16 @@ func (a *NasaAwsS3) ChunkUploadedNumbers(ctx context.Context, filename string) (
 // 参数说明：
 // - ctx：清理缓存的调用期限。
 // - filename：已完成上传的缓存身份。
+// - key：S3 上的实际完成对象。
+// - uploadID：已经用于合并的原远端会话。
 // - parts：实际参与合并的分片记录。
 // 返回：尝试移除该次上传的暂存正文。
-func (a *NasaAwsS3) cleanupMergedData(ctx context.Context, filename string, parts []partETag) {
+func (a *NasaAwsS3) cleanupMergedData(ctx context.Context, filename, key, uploadID string, parts []partETag) {
 	if a.config.ChunkDataCache {
 		_ = a.store.Del(ctx, filename+"_data")
 	} else {
 		for _, pe := range parts {
-			pfnu := filepath.Join(a.s3.ChunkPath, fmt.Sprintf("%s%d", filename, pe.number))
-			a.removeChunkNow(pfnu)
+			a.removeChunkNow(a.diskChunkName(key, uploadID, pe.number))
 		}
 	}
 }

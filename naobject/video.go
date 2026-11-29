@@ -1,7 +1,3 @@
-// video.go —— 视频取帧（外挂 ffmpeg CLI，对照 Rust oss/video.rs 用 ffmpeg-sidecar）。
-//
-// 用 ffmpeg CLI：-ss 定位 + -frames:v 1 取一帧，-vf scale 缩放，-q:v 质量。**需宿主装 ffmpeg 二进制**。
-// Rust 的 spawn_blocking 在 Go 直接同步 exec（goroutine 内无所谓）。
 package naobject
 
 import (
@@ -10,13 +6,14 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 )
 
-// frameOutputPath 帧输出路径（对照 Rust frame_output_path / Java frameName 拼接）：
-// video去后缀 + vf.Extension + "." + vf.Format。
-// 与 ffmpeg 实际写出的路径一致，故 S3 视频分支可据此**复用 NFS 已取好的帧**（不重取）。
+// frameOutputPath 业务作用：固定视频派生帧的本地定位，供提取和上传两端采用。
+// 参数说明：
+// - videoPath：已落盘的原视频路径。
+// - vf：帧的名称后缀和格式。
+// 返回：派生帧的相对或绝对本地路径，路径基准沿用原视频。
 func frameOutputPath(videoPath string, vf *VideoFrame) string {
 	stem := videoPath
 	if i := strings.LastIndexByte(videoPath, '.'); i >= 0 {
@@ -25,31 +22,32 @@ func frameOutputPath(videoPath string, vf *VideoFrame) string {
 	return fmt.Sprintf("%s%s.%s", stem, vf.Extension, vf.Format)
 }
 
-// frameToPic 从 videoPath 取一帧写出，返回输出图片路径。对照 Rust frame_to_pic / Java frameToPic。
+// frameToPic 业务作用：通过宿主 ffmpeg 从原视频提取一帧并按配置输出。
+// 参数说明：
+// - ctx：进程执行及退出的期限。
+// - videoPath：宿主已准备妥当的本地媒体。
+// - vf：待提取时刻、缩放、编码和本地命名约定。
+// 返回：进程成功且本地帧存在时交付路径，进程或输出异常时返回错误。
 func frameToPic(ctx context.Context, videoPath string, vf *VideoFrame) (string, error) {
 	out := frameOutputPath(videoPath, vf)
 
 	args := []string{"-y"}
-	// time<=0 取首帧（不 seek）；否则按 ms→s 定位（seek 放 -i 前更快）。
 	if vf.Time > 0 {
 		args = append(args, "-ss", fmt.Sprintf("%.3f", float64(vf.Time)/1000.0))
 	}
 	args = append(args, "-i", videoPath)
 	args = append(args, "-frames:v", "1")
 
-	// 缩放（对照 Java ImageUtils.compress 的 keepAspectRatio 语义）：
+	// 单边约束沿用源比例。双边尺寸由调用方选择放入边界或拉伸到指定大小。
 	if vf.Width > 0 || vf.Height > 0 {
 		var scale string
-		keep := vf.KeepAspectRatio == nil || *vf.KeepAspectRatio // 默认 nil/true → 保持比例
+		keep := vf.KeepAspectRatio == nil || *vf.KeepAspectRatio
 		switch {
 		case vf.Width > 0 && vf.Height > 0 && !keep:
-			// 两维都给 + 不保持比例 → 拉伸到精确 w×h（对照 resize_exact）。
 			scale = fmt.Sprintf("scale=%d:%d", vf.Width, vf.Height)
 		case vf.Width > 0 && vf.Height > 0:
-			// 两维都给 + 保持比例 → 贴框内缩放、保比例（对照 resize / Fit）。
 			scale = fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease", vf.Width, vf.Height)
 		case vf.Width > 0:
-			// 只给一维 → 另一维 -1 自适应（天然保比例）。
 			scale = fmt.Sprintf("scale=%d:-1", vf.Width)
 		default: // vf.Height > 0
 			scale = fmt.Sprintf("scale=-1:%d", vf.Height)
@@ -57,14 +55,14 @@ func frameToPic(ctx context.Context, videoPath string, vf *VideoFrame) (string, 
 		args = append(args, "-vf", scale)
 	}
 
-	// 质量（有损格式）：comp_size 1.0→最优 q=2，趋 0→q=31（线性，对照 Rust / outputQuality 单调）。
+	// 把宿主的大小比例映射至有损编码的质量区间。
 	if vf.CompSize > 0.0 && vf.CompSize < 1.0 {
 		q := int(math.Round(2.0 + (1.0-float64(vf.CompSize))*29.0))
 		args = append(args, "-q:v", fmt.Sprintf("%d", q))
 	}
 	args = append(args, out)
 
-	// 同步 exec（Rust 的 spawn_blocking 在 Go 不需要：调用方若想异步可自行 goroutine 包裹）。
+	// 等待实际取帧进程退出，再向上传流程交付本地输出。
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	if err := cmd.Run(); err != nil {
 		return "", ioErr("ffmpeg run: %v", err)
@@ -75,15 +73,16 @@ func frameToPic(ctx context.Context, videoPath string, vf *VideoFrame) (string, 
 	return out, nil
 }
 
-// ==================== S3 视频路径（对照 Rust video.rs 的 s3_* / Java NasaAwsS3 upload/merge 视频分支）====================
-
-// s3UploadWithFrames S3 upload_param 的视频分支：NFS 落本地 → 传视频 → 逐帧取+传 → 删本地。
-// 对照 Rust s3_upload_with_frames。
+// s3UploadWithFrames 业务作用：发布主视频及已在本地生成的派生帧。
+// 参数说明：
+// - ctx：本地处理及远端上传的共同期限。
+// - s3：当前主视频和派生帧所属的后端。
+// - p：原视频、目标目录和派生帧列表。
+// 返回：上传完成后的主视频路径，主对象或派生失败时返回错误。
 func s3UploadWithFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam) (string, error) {
 	nfs := s3.nfs
 	var delFiles []string
 
-	// 1. 视频写本地 NFS（NFS 内部 video 分支会顺便取帧落盘）。
 	relative, err := nfs.UploadParam(ctx, p)
 	if err != nil {
 		return "", err
@@ -91,9 +90,7 @@ func s3UploadWithFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam) (stri
 	nfsVideo := p.PrefixPath + relative
 	delFiles = append(delFiles, nfsVideo)
 
-	// 2~4. 传视频 + 逐帧传。**视频中转 defer 删本地**：无论成败先删本地临时文件再返回结果。
-	// 返回值用 **S3 视频对象路径**（对照 Java relativePath 被 S3 路径覆盖），不是 NFS 本地相对路径；
-	// 帧图片上传失败**必须传播**（对照 Java 抛异常），不静默吞。
+	// 本次中转的本地文件由该上传调用负责回收，已写入的远端对象各自保留。
 	defer func() {
 		for _, f := range delFiles {
 			_ = os.Remove(f)
@@ -108,10 +105,9 @@ func s3UploadWithFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam) (stri
 	if err != nil {
 		return "", err
 	}
-	// 复用 NFS 已取好的帧（不重跑 ffmpeg）。
 	for i := range p.VideoFrames {
 		framePath := frameOutputPath(nfsVideo, &p.VideoFrames[i])
-		delFiles = append(delFiles, framePath) // 无论上传成败都清理本地帧文件
+		delFiles = append(delFiles, framePath)
 		frameName := fileName(framePath)
 		prefixName := stripExt(frameName)
 		bytes, err := os.ReadFile(framePath)
@@ -125,15 +121,22 @@ func s3UploadWithFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam) (stri
 	return s3Relative, nil
 }
 
-// s3MergeFrames S3 chunk_merge 的视频分支：拼流→NFS→取帧→回传→删本地。对照 Rust s3_merge_frames。
-func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam, key string, parts []partETag) error {
+// s3MergeFrames 业务作用：从原上传分片恢复视频并发布配置的派生帧。
+// 参数说明：
+// - ctx：原分片读取、本地处理和派生上传的期限。
+// - s3：管理分片和帧对象的后端。
+// - p：主视频的原身份和派生配置。
+// - key：主视频实际使用的远端对象 key。
+// - uploadID：参与主对象合并的原上传身份。
+// - parts：已验证次序的原分片回执。
+// 返回：全部指定派生帧确认后成功；原材料或任一派生失败时返回错误。
+func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam, key, uploadID string, parts []partETag) error {
 	cfg := &s3.config
-	s3cfg := &s3.s3
 	store := s3.store
 	nfs := s3.nfs
 	filename := p.Filename
 
-	// 拼接各分片数据（redis _data 或 盘）。分片缺失/读失败**必须报错**，不拼空字节（会拼出损坏视频）。
+	// 采用合并时确认的会话和片序。任一原片缺失都不能交付派生输出。
 	var buf []byte
 	for _, pe := range parts {
 		var data []byte
@@ -147,16 +150,15 @@ func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam, key string
 			}
 			data = b
 		} else {
-			b, err := os.ReadFile(filepath.Join(s3cfg.ChunkPath, fmt.Sprintf("%s%d", filename, pe.number)))
+			b, err := s3.readDiskChunk(ctx, key, uploadID, pe.number)
 			if err != nil {
-				return ioErr("读取盘暂存分片: %v", err)
+				return err
 			}
 			data = b
 		}
 		buf = append(buf, data...)
 	}
 
-	// 合并视频时刻路径（对照 Java：postfixPath = "/" + date yyyy/MM）。
 	ym, err := dateFormatYMPath()
 	if err != nil {
 		return ioErr("date format: %v", err)
@@ -168,16 +170,16 @@ func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam, key string
 	}
 	prefixName := stripExt(fnOnly)
 
-	// 1. 视频存本地 NFS。
 	relative, err := nfs.Upload(ctx, buf, fnOnly, p.PrefixPath, postfixPath, prefixName)
 	if err != nil {
 		return err
 	}
 	videoFile := p.PrefixPath + relative
 
-	// 2. 取帧 + 3. 回传 + 4. 删图。帧读取/上传失败**必须传播**（对照 Java 抛异常）。
-	// 5. 删本地视频（无论成败，defer 保障）。
-	defer func() { _ = os.Remove(videoFile) }()
+	// 本地中转视频只供本次派生，退出时归还其空间。
+	defer func() {
+		_ = os.Remove(videoFile)
+	}()
 
 	for i := range p.VideoFrames {
 		framePath, err := frameToPic(ctx, videoFile, &p.VideoFrames[i])
@@ -198,6 +200,10 @@ func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam, key string
 	return nil
 }
 
+// fileName 业务作用：从媒体定位提取用于派生上传的文件名。
+// 参数说明：
+// - path：由媒体流程使用的斜杠分段路径。
+// 返回：最后一段文件名。
 func fileName(path string) string {
 	if i := strings.LastIndexByte(path, '/'); i >= 0 {
 		return path[i+1:]
@@ -205,6 +211,10 @@ func fileName(path string) string {
 	return path
 }
 
+// stripExt 业务作用：取得将被复用为新对象前缀的媒体名称。
+// 参数说明：
+// - name：包含可选扩展名的原文件名。
+// 返回：去除最后一段扩展名后的业务名称。
 func stripExt(name string) string {
 	if i := strings.LastIndexByte(name, '.'); i >= 0 {
 		return name[:i]

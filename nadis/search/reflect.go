@@ -407,8 +407,14 @@ func (di *docInfo) toFields(v reflect.Value) [][2]string {
 	return out
 }
 
-// fromFields HASH 解码：从 field→value 表回填到 dst（指向 T 的可写 reflect.Value；对照 Rust from_fields）。
-// 缺字段保持零值（对照 Rust 宏 None → Default）。
+// fromFields 用 Redis HASH 返回的字段回填文档。
+//
+// 业务作用：按声明类型恢复已存数据，向调用者暴露无法解释的字段。
+// 参数说明:
+//   - dst：需要写入的文档值。
+//   - fields：Redis 返回的字段文本。
+//
+// 返回：字段均可解码时成功，缺失字段保留零值；失败仅报告字段名与声明类型。
 func (di *docInfo) fromFields(dst reflect.Value, fields map[string]string) error {
 	for _, sf := range di.allFields {
 		raw, ok := fields[sf.storeName]
@@ -420,7 +426,8 @@ func (di *docInfo) fromFields(dst reflect.Value, fields map[string]string) error
 			continue
 		}
 		if err := setScalarFromString(fv, raw); err != nil {
-			return codecErr("字段 %s 解析失败: %v", sf.storeName, err)
+			// 底层数值解析错误会附带原字段文本，错误只公开固定文档声明。
+			return codecErr("字段 %s 无法解码为 %s", sf.storeName, fv.Type())
 		}
 	}
 	return nil
@@ -479,7 +486,7 @@ func scalarToString(v reflect.Value) string {
 //   - fv：需要回填的可写字段。
 //   - raw：Redis HASH 返回的字段值。
 //
-// 返回：值能转换时回填对应字段；不兼容时返回错误，可空字段只在转换成功后发布。
+// 返回：值能转换时回填对应字段；整数超出声明位宽时返回错误，可空字段只在转换成功后发布。
 func setScalarFromString(fv reflect.Value, raw string) error {
 	switch fv.Kind() {
 	case reflect.Pointer:
@@ -497,13 +504,14 @@ func setScalarFromString(fv reflect.Value, raw string) error {
 		}
 		fv.SetBool(b)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n, err := strconv.ParseInt(raw, 10, 64)
+		// 解析阶段核对实际位宽，避免反射赋值把有效的 Redis 文本截断成另一个业务值。
+		n, err := strconv.ParseInt(raw, 10, fv.Type().Bits())
 		if err != nil {
 			return err
 		}
 		fv.SetInt(n)
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		n, err := strconv.ParseUint(raw, 10, 64)
+		n, err := strconv.ParseUint(raw, 10, fv.Type().Bits())
 		if err != nil {
 			return err
 		}

@@ -1945,6 +1945,8 @@ grafana:
 
 同代配置启用 `hystrix` 时，`metrics_interfaces` 提供原应用的只读接口指标。出口先按 `hystrix.max_commands` 预留完整序列，经过初始化屏障后挂接本应用已登记的 Hystrix 命令代次。抓取和推送共享请求结局、真实并发和延迟快照，通过 `command`、`group` 和已绑定的路由模板定位调用。应用使用实际命令代次执行，未登记受管命令时只读目录为空。
 
+通过 `MetricsExporterOptions.SQLSourceOwners` 声明实际参与观测的命名 SQL 或 SQLite 来源。`metrics_sql` 交付这些来源的只读池指标。受管 MySQL 和 PostgreSQL 同时提供真实连接获取、事务槽等待及执行前拒绝指标。相同的来源指标可在本地读取，并随已启用的出口发布到统一部署身份。采集读取现有池状态与累计值，无需执行额外数据库查询。
+
 观测出口随每个快照生成 `napp_instance_info` 和 `napp_observability_heartbeat_unixtime_seconds`，与业务指标使用同一部署及进程标签。`napp_observability_scrapes_total` 按请求结果累计，`napp_observability_remote_write_total` 记录已确认批次、失败、队列挤出和停机丢弃。平台可用这些实际发出的样本核对外部提供的期望实例清单。
 
 `listener: web` 发布 `metrics_http` 资源，由宿主挂载到实际 Web 路径。`listener: dedicated` 在准备阶段占有专用监听，并通过 `metrics_scrape_address` 交付实际地址。地址未声明时默认 `127.0.0.1:9464`，平台模式默认 `0.0.0.0:9464`。应用停机后先停止抓取和新采样，并等待已有请求和推送真正退出，再关闭原连接和来源。

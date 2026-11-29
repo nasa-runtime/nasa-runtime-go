@@ -191,6 +191,8 @@ func NewSQLSourceComponent(options SQLSourceOptions) (component Component, err e
 func (o *sqlSourceOwner) prepare(ctx context.Context, scope *Scope) error {
 	o.prepared = true
 	config := o.options.Source
+	// 受管的事务、连接、会话和 Mapper 同属原来源，必须保留一个共享统计域供同应用出口借用。
+	config.ObserveConnectionWaits = true
 	if o.options.AcquireAlertPlan != nil {
 		policy, err := o.options.AcquireAlertPlan.bindSourcePolicy(ctx, scope, config)
 		if err != nil {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -19,13 +20,16 @@ const (
 	MetricsScrapeAddressResource = "metrics_scrape_address"
 	MetricsSystemResource        = "metrics_system"
 	MetricsInterfacesResource    = "metrics_interfaces"
+	MetricsSQLResource           = "metrics_sql"
 )
 
-// MetricsExporterOptions 指定同一配置代的管理出口及其唯一的原来源。
+// MetricsExporterOptions 指定同一配置代的管理出口及其原来源。
 type MetricsExporterOptions struct {
-	Name             string
-	ReaderOwner      string
-	ReaderResource   string
+	Name           string
+	ReaderOwner    string
+	ReaderResource string
+	// SQLSourceOwners 是借入观测的受管 SQL 或 SQLite 来源组件名，最多 64 个。
+	SQLSourceOwners  []string
 	Config           *ConfigSnapshot
 	IdentityDefaults metrics.IdentityDefaults
 	HTTP             metricHTTP.Config
@@ -48,6 +52,7 @@ type metricsExporterOwner struct {
 	reader     *metrics.Collector
 	system     *metrics.ResourceCollector
 	interfaces *applicationInterfaceMetrics
+	sqlMetrics *metrics.Collector
 	remote     *metricsRemoteWriteState
 	writer     *metricHTTP.RemoteWriter
 	client     *httpclient.Client
@@ -83,21 +88,35 @@ func DefaultMetricsExporterOptions() MetricsExporterOptions {
 
 // NewMetricsExporterComponent 业务作用：让应用统一持有抓取、推送、固定部署身份与同一采集来源的生命周期。
 // 参数说明：
-// - options：固定配置代、可选业务来源依赖、身份缺省值与不含 Reader 或手工认证的 HTTP 预算。
+// - options：固定配置代、可选业务与命名 SQL 观测来源、身份缺省值及不含 Reader 或手工认证的 HTTP 预算。
 // 返回：待 Prepare 的组件。无效声明立即拒绝，此时不借用来源、绑定监听或读取凭据。
 func NewMetricsExporterComponent(options MetricsExporterOptions) (Component, error) {
 	if !validResourceName(options.Name) || options.ReaderOwner != "" && (!validResourceName(options.ReaderOwner) || !validResourceName(options.ReaderResource)) ||
 		options.Name == options.ReaderOwner || options.Config == nil || options.Config.version == 0 ||
-		options.HTTP.Reader != nil || options.HTTP.AccessToken != nil {
+		options.HTTP.Reader != nil || options.HTTP.AccessToken != nil || len(options.SQLSourceOwners) > maxSQLMetricSources {
 		return Component{}, ErrMetricsScrapeConfigInvalid
 	}
 	frozen := *options.Config
 	options.Config = &frozen
-	owner := &metricsExporterOwner{options: options}
+	options.SQLSourceOwners = slices.Clone(options.SQLSourceOwners)
 	var dependencies []string
 	if options.ReaderOwner != "" {
 		dependencies = []string{options.ReaderOwner}
 	}
+	seen := make(map[string]struct{}, len(options.SQLSourceOwners))
+	for _, name := range options.SQLSourceOwners {
+		if !validResourceName(name) || name == options.Name {
+			return Component{}, ErrSQLMetricsBinding
+		}
+		if _, duplicate := seen[name]; duplicate {
+			return Component{}, ErrSQLMetricsBinding
+		}
+		seen[name] = struct{}{}
+		if name != options.ReaderOwner {
+			dependencies = append(dependencies, name)
+		}
+	}
+	owner := &metricsExporterOwner{options: options}
 	return Component{
 		Name:          options.Name,
 		Dependencies:  dependencies,
@@ -127,6 +146,9 @@ func (o *metricsExporterOwner) prepare(ctx context.Context, scope *Scope) error 
 		return err
 	}
 	if err := o.prepareInterfaceMetrics(ctx, scope); err != nil {
+		return err
+	}
+	if err := o.prepareSQLMetrics(ctx, scope, scrape.endpoint.MaxConcurrentRequests); err != nil {
 		return err
 	}
 	if !scrape.enabled && !remote.enabled {
@@ -219,22 +241,19 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 			gate:     scope.gate,
 		})
 	}
+	var applicationReaders []metrics.Reader
 	if o.system != nil {
-		projected, err := metrics.NewIdentityReader(metrics.IdentityReaderConfig{
-			Reader:        o.system,
-			Identity:      identity,
-			ProcessID:     process,
-			CatalogLimits: limits.CatalogLimits,
-			DomainLimits:  limits.DomainLimits,
-		})
-		if err != nil {
-			return nil, err
-		}
-		readers = append(readers, projected)
+		applicationReaders = append(applicationReaders, o.system)
 	}
 	if o.interfaces != nil {
+		applicationReaders = append(applicationReaders, o.interfaces)
+	}
+	if o.sqlMetrics != nil {
+		applicationReaders = append(applicationReaders, o.sqlMetrics)
+	}
+	for _, source := range applicationReaders {
 		projected, err := metrics.NewIdentityReader(metrics.IdentityReaderConfig{
-			Reader:        o.interfaces,
+			Reader:        source,
 			Identity:      identity,
 			ProcessID:     process,
 			CatalogLimits: limits.CatalogLimits,

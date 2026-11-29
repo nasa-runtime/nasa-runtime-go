@@ -128,15 +128,30 @@ func NewDistributedRateLimit(options DistributedRateLimitOptions) (*DistributedR
 //
 // 返回：只有原配额允许且请求有效时进入业务；缺席、超额或原处理不可确认时按合同响应。
 func (limit *DistributedRateLimit) Middleware(next http.Handler) (http.Handler, error) {
-	if limit == nil || limit.state == nil || nilResourceValue(next) {
+	if nilResourceValue(next) {
 		return nil, ErrRateLimitConfig
 	}
-	state := limit.state
+	admit, err := limit.RouteAdmission()
+	if err != nil {
+		return nil, err
+	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if state.admit(writer, request) {
+		if admit(writer, request) {
 			next.ServeHTTP(writer, request)
 		}
 	}), nil
+}
+
+// RouteAdmission 固定当前共享配额供受管授权路由使用。
+//
+// 业务作用：将主体选择和配额裁决放在原授权之后且先于幂等、密码及业务正文。
+// 参数说明: 无。
+// 返回：用于 AuthorizedRoute.Admission 的同一固定能力；未初始化的边界返回配置错误。
+func (limit *DistributedRateLimit) RouteAdmission() (naweb.RouteAdmission, error) {
+	if limit == nil || limit.state == nil {
+		return nil, ErrRateLimitConfig
+	}
+	return limit.state.admit, nil
 }
 
 // Snapshot 读取当前边界的固定计数。

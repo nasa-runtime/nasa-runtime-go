@@ -101,6 +101,8 @@ provider容量、普通失败与异常退出分别使用三个固定事件状态
 
 `NewBearerRequirementCondition` 可为路由配置受信判定函数、显式可见头名、并发与等待上限。条件只读取有限请求元数据，只能收窄预先审计的身份要求。拒绝、超时和异常关闭请求。尚未退出的回调持续占用容量，`napp` 托管的原应用在回调实际退出后才关闭依赖。OpenAPI 采用冻结的静态身份要求。
 
+`AuthorizedRoute.Admission` 可固定附加准入，例如共享配额。它在原身份及路由授权通过后运行，并先于幂等、密码与业务正文。拒绝方负责发送固定响应，允许时由原处理链继续；等待期间原请求到期则关闭当前业务资格。
+
 ## 静态路由授权边界
 
 NewAuthorizedHandler接收AuthorizationConfig的完整Routes、原naauthz.PolicyRegistry、显式Unmatched与可选ObjectAuthorizer，

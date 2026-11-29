@@ -364,7 +364,7 @@ redis_pipelines:
 
 `NewDistributedRateLimit` 将提供方与窗口、上限和固定 HTTP 主体绑定。默认以实际连接 IP 计量。只有 `TrustedProxies` 授权的连接可以提交转发链，其余连接直接使用对端地址。`QuotaPrincipal` 和 `QuotaTenant` 应挂在认证之后，使用已经验证的主体与租户。`QuotaHeader` 需要唯一、至多 8 KiB 的可见 ASCII 凭据值，进入提供方前按头名和原值摘要。每个来源独立选择缺席时放行或拒绝，缺席拒绝返回 403，超额返回 429 且 `Retry-After` 按整秒向上取整。
 
-通过 `Middleware` 将边界放在原业务正文之前。配额已计量而原请求到期时保留计数，并停止进入业务。HTTP `Snapshot` 独立提供放行、拒绝与主体缺席计数。
+通过 `Middleware` 将边界放在原业务正文之前。受管授权路由使用 `RouteAdmission()` 绑定 `AuthorizedRoute.Admission`，在身份和路由权限确认后计量，超额请求不会读取密码正文或写入幂等状态。配额已计量而原请求到期时保留计数，并停止进入业务。HTTP `Snapshot` 独立提供放行、拒绝与主体缺席计数。
 
 ## 命名持久幂等存储
 

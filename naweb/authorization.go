@@ -17,6 +17,10 @@ var ErrAuthorizationInvalid = errors.New("naweb: invalid authorization boundary"
 var authorizationWriteFault nalog.EventGate
 var authorizationConfigFault nalog.EventGate
 
+// RouteAdmission 在认证和路由授权通过后、读取业务正文前裁决额外准入。
+// 返回 false 的提供方须完成本次拒绝响应；返回 true 表示继续原处理，且不得写响应或读取正文。
+type RouteAdmission func(http.ResponseWriter, *http.Request) bool
+
 // AuthorizedRoute 将固定HTTP描述与启动期受保护声明共同纳入覆盖目录。
 type AuthorizedRoute struct {
 	Route     Route
@@ -26,6 +30,7 @@ type AuthorizedRoute struct {
 	LegacyAES *LegacyAESRoute
 	LegacyRSA *LegacyRSARoute
 	Bearer    *RouteBearerPolicy
+	Admission RouteAdmission
 }
 
 type AuthorizationConfig struct {
@@ -159,6 +164,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	cryptoRoutes := make([]*ModernCryptoRoute, len(config.Routes))
 	legacyRoutes := make([]*legacyCryptoRoute, len(config.Routes))
 	bearerRoutes := make([]routeBearerBinding, len(config.Routes))
+	admissions := make([]RouteAdmission, len(config.Routes))
 	var cryptoRuntime ModernCryptoRuntime
 	if config.ModernCrypto != nil {
 		cryptoRuntime = *config.ModernCrypto
@@ -166,6 +172,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	for index, route := range config.Routes {
 		routes[index], protectedFlags[index] = route.Route, route.Protected
 		encryptedFlags[index] = route.Encrypted
+		admissions[index] = route.Admission
 		bearer, err := freezeRouteBearer(route.Bearer)
 		if err != nil {
 			return nil, err
@@ -270,6 +277,10 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 				Encrypted: encryptedFlags[index],
 			}, id, handler)
 		}
+		if admission := admissions[index]; admission != nil {
+			// 已认证的额外拒绝先于正文和幂等写入，避免被拒绝请求占用其它协议的状态。
+			handler = admission.wrap(handler)
+		}
 		// 外层认证和授权先裁决，未放行请求不能占用同一身份的持久幂等记录。
 		// 每个包装只持有受检的固定模板，扫描器路径及用户参数不能扩展策略身份或Observe状态。
 		handler = state.wrap(id, bearer, handler)
@@ -287,6 +298,27 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		return traceRouteTemplate(tree, request)
 	})
 	return &AuthorizedHandler{state: state}, nil
+}
+
+// wrap 以原授权请求执行已冻结的附加准入。
+//
+// 业务作用：保持已有认证、幂等和密码执行的前后顺序，撤销迟到结果的业务资格。
+// 参数说明:
+//   - next：已经装配的幂等、密码和业务处理链。
+//
+// 返回：只在附加准入允许且原请求仍有效时调用后续链。
+func (admission RouteAdmission) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if !admission(writer, request) {
+			return
+		}
+		// 附加准入可能等待实际存储或日志，原请求到期后的允许不能开启后续操作。
+		if authenticationContextEnded(request.Context()) {
+			writeAuthorizationProblem(writer, http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(writer, request)
+	})
 }
 
 // OpenAPIDocument 业务作用：从本handler冻结的静态目录及一次原策略快照生成同代文档，不重新读取宿主路由输入。

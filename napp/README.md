@@ -378,6 +378,10 @@ redis_pipelines:
 
 带预检方法头的 `OPTIONS` 返回空 204。只有来源、方法及全部请求头都获准时才附加允许头，预检缓存按照 `MaxAgeSeconds` 设置，并按来源、方法和头名单区分。实际请求仍由业务链认证及授权，带来源的响应按 `Origin` 区分缓存，只有策略获准的来源和方法会获得本层浏览器许可头。
 
+## API 响应安全缺省头
+
+`APISecurityHeaders` 为普通 API 补齐 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 及 `Referrer-Policy: no-referrer`。处理链显式提供的同名字段优先，HTTP 状态、正文与已声明的 trailer 保持原语义。业务需要不同的页面安全策略时，应按对应路由声明。将其挂载在请求总期限外侧可以覆盖该层返回的 504。
+
 ## Redis 共享固定窗口配额
 
 `NewRedisRateLimitProvider` 从调用方明确选择的 Redis 客户端和 `RedisRateLimitOptions.Namespace` 建立共享配额。多个副本使用同一物理 Redis、命名空间和主体时共用同一个窗口。`Check` 从首次命中开启窗口，拒绝请求同样计数。超额时携带剩余等待建议。主体应由宿主验证，API 密钥等敏感凭据在调用前应摘要。

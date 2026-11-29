@@ -22,6 +22,25 @@ type httpHeaderPolicyPusher struct {
 	http.Pusher
 }
 
+// serveWithHTTPHeaderPolicy 执行原链并按实际响应发布方式应用响应头策略。
+//
+// 业务作用：显式状态、隐式正文、刷新及空成功共用同一发布边界。
+// 参数说明:
+//   - output：原请求的实际 HTTP 出口。
+//   - request：原 HTTP 请求。
+//   - next：需要应用响应头策略的原处理链。
+//   - apply：最终响应头提交前的原地策略。
+//
+// 返回：在原业务返回后结束。原异常继续交由外层宿主处理。
+func serveWithHTTPHeaderPolicy(output http.ResponseWriter, request *http.Request, next http.Handler, apply func(http.Header)) {
+	writer := &httpHeaderPolicyWriter{
+		ResponseWriter: output,
+		apply:          apply,
+	}
+	next.ServeHTTP(writer.responseWriter(), request)
+	writer.prepare()
+}
+
 // Unwrap 让标准 HTTP 控制器访问实际传输能力。
 //
 // 业务作用：保留更内层的读取、写入截止点及全双工控制权。

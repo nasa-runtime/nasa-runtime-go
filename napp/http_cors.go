@@ -129,17 +129,12 @@ func (policy *HTTPCORS) Middleware(next http.Handler) (http.Handler, error) {
 			return
 		}
 		_, allowedMethod := policy.methods[request.Method]
-		writer := &httpHeaderPolicyWriter{
-			ResponseWriter: output,
-			apply: func(header http.Header) {
-				header.Add("Vary", "Origin")
-				if allowedOrigin && allowedMethod {
-					policy.setOrigin(header, origin)
-				}
-			},
-		}
-		next.ServeHTTP(writer.responseWriter(), request)
-		writer.prepare()
+		serveWithHTTPHeaderPolicy(output, request, next, func(header http.Header) {
+			header.Add("Vary", "Origin")
+			if allowedOrigin && allowedMethod {
+				policy.setOrigin(header, origin)
+			}
+		})
 	}), nil
 }
 

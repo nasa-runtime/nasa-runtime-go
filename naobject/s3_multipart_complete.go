@@ -280,6 +280,18 @@ func (s *S3MultipartSessions) sendMultipartComplete(ctx context.Context, plan S3
 // - version：已知完成响应的对象版本，可为空。
 // 返回：来自同一实际对象的持久回执。其它对象、缺失对象或内容不一致时保留未知。
 func (s *S3MultipartSessions) verifyMultipartObject(ctx context.Context, plan S3MultipartPlan, tag, version string) (S3MultipartReceipt, error) {
+	return s.readVerifiedMultipartObject(ctx, plan, tag, version, nil)
+}
+
+// readVerifiedMultipartObject 业务作用：从原物理 S3 对象读取并复验完整正文，可同时写入私有派生材料。
+// 参数说明：
+// - ctx：实际读回与完整性查证的共同期限。
+// - plan：原对象位置和固定完整摘要。
+// - tag：已知时限制到原对象 ETag。
+// - version：已知时限制到原可用对象版本。
+// - destination：可选的私有暂存，只在完整复验成功后才可采用其内容。
+// 返回：匹配原对象的完整回执；正文不符或写入失败时不能使用暂存结果。
+func (s *S3MultipartSessions) readVerifiedMultipartObject(ctx context.Context, plan S3MultipartPlan, tag, version string, destination io.Writer) (S3MultipartReceipt, error) {
 	request := &s3.GetObjectInput{
 		Bucket: aws.String(s.options.Bucket),
 		Key:    aws.String(plan.object.String()),
@@ -306,11 +318,17 @@ func (s *S3MultipartSessions) verifyMultipartObject(ctx context.Context, plan S3
 		return S3MultipartReceipt{}, ErrS3MultipartUnknown
 	}
 	actual := sha256.New()
-	n, err := io.Copy(actual, io.LimitReader(result.Body, plan.bytes+1))
+	var writer io.Writer = actual
+	if destination != nil {
+		writer = io.MultiWriter(actual, destination)
+	}
+	n, err := io.Copy(writer, io.LimitReader(result.Body, plan.bytes))
 	if err != nil {
 		return S3MultipartReceipt{}, fmt.Errorf("%w: 读取 S3 对象内容: %w", ErrS3MultipartUnknown, err)
 	}
-	if n != plan.bytes || [32]byte(actual.Sum(nil)) != plan.spec.TotalSHA256 {
+	var trailing [1]byte
+	if _, err := io.ReadFull(result.Body, trailing[:]); err != io.EOF ||
+		n != plan.bytes || [32]byte(actual.Sum(nil)) != plan.spec.TotalSHA256 {
 		return S3MultipartReceipt{}, ErrS3MultipartUnknown
 	}
 	return S3MultipartReceipt{

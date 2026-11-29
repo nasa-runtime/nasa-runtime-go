@@ -113,15 +113,26 @@ func (s *HTTPSigner) Sign(path string, timestampMillis int64, nonce string, body
 		nonce:     nonce,
 		body:      bytes.Clone(body),
 	}
+	message.signature = hex.EncodeToString(s.messageMAC(path, timestampMillis, nonce, message.body))
+	return message, nil
+}
+
+// messageMAC 业务作用：使出站签名与入站验证使用同一 Saga HTTP 原文和凭据合同。
+// 参数说明：
+// - path：经过边界检查的实际 URI 路径。
+// - timestampMillis：认证头表示的原 Unix 毫秒。
+// - nonce：本次签名的规范一次性身份。
+// - body：完整原始请求体。
+// 返回：按共同协议计算的二进制 HMAC-SHA-256，供编码或常数时间比较。
+func (s *HTTPSigner) messageMAC(path string, timestampMillis int64, nonce string, body []byte) []byte {
 	mac := hmac.New(sha256.New, s.key[:])
-	// 域标识和字段顺序属于既定 wire 合同，不能加入 method、query 或正文尾部换行。
-	for _, value := range []string{"nasaga-http-v2", message.producer, path, strconv.FormatInt(timestampMillis, 10), nonce} {
+	// 域、路径及字段顺序是 wire 合同，正文最后一个原始字节之后不再添加分隔符。
+	for _, value := range []string{"nasaga-http-v2", s.producer, path, strconv.FormatInt(timestampMillis, 10), nonce} {
 		_, _ = mac.Write([]byte(value))
 		_, _ = mac.Write([]byte{'\n'})
 	}
-	_, _ = mac.Write(message.body)
-	message.signature = hex.EncodeToString(mac.Sum(nil))
-	return message, nil
+	_, _ = mac.Write(body)
+	return mac.Sum(nil)
 }
 
 // Headers 业务作用：提供与冻结正文配套的认证头，防止调用方改写内部认证快照。

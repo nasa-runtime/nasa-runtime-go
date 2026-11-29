@@ -281,10 +281,15 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 	}
 	scope.directory.mu.Lock()
 	schema := scope.directory.schemaMetrics
+	objects := scope.directory.objectMetrics
 	scope.directory.mu.Unlock()
 	if schema != nil {
 		// 只有本应用已经完成初始化的 Registry 才能随统一出口发布原 HTTP 和缓存事实。
 		applicationReaders = append(applicationReaders, schema)
+	}
+	if objects != nil {
+		// 对象指标使用同一应用已经接管的原池；出口不会重新连接、探测或持有存储凭据。
+		applicationReaders = append(applicationReaders, objects)
 	}
 	for _, source := range applicationReaders {
 		projected, err := metrics.NewIdentityReader(metrics.IdentityReaderConfig{

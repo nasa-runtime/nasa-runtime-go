@@ -84,6 +84,24 @@ func AckStream(ctx context.Context, source redis.UniversalClient, stream, group 
 	if err != nil {
 		return 0, err
 	}
+	return ackStreamOnNode(ctx, node, cluster, args)
+}
+
+// ackStreamOnNode 业务作用：按指定来源确认原消费组条目，保留阻塞读取任务的同一物理责任。
+// 参数说明：
+// - ctx：原确认发送及回执的预算。
+// - node：实际节点客户端或原任务独占客户端。
+// - cluster：可选原拓扑，只用于刷新后续请求。
+// - args：至少包含一个 ID 的完整 XACK 参数。
+// 返回：不超过发送数量的实际确认计数或原失败。
+func ackStreamOnNode(ctx context.Context, node redis.UniversalClient, cluster *redis.ClusterClient, args []any) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, &NedisError{
+			Kind:    KindNotExecuted,
+			Msg:     "Stream 确认未发送",
+			Wrapped: err,
+		}
+	}
 	// 在真正发送前关闭重发。返回零可以是业务状态，丢失响应不能改写成零。
 	cmd := redis.NewCmd(ctx, args...)
 	if err := node.Process(ctx, redisCommandOnce{Cmd: cmd}); err != nil {
@@ -128,11 +146,7 @@ func readStreamOnce(ctx context.Context, source redis.UniversalClient, stream, c
 		if err != nil {
 			return nil, err
 		}
-		closeDone := make(chan struct{})
-		stop := context.AfterFunc(ctx, func() {
-			defer close(closeDone)
-			_ = owned.Close()
-		})
+		stop, closeDone := stopStreamReaderOnCancel(ctx, owned)
 		defer func() {
 			// 当前读取与取消观察共享实际退出责任，原来源的命令连接保持可用。
 			if stop() {
@@ -144,6 +158,20 @@ func readStreamOnce(ctx context.Context, source redis.UniversalClient, stream, c
 		node = owned
 	}
 	return readStreamRecords(ctx, node, cluster, stream, cursor, count, block, group, consumer)
+}
+
+// stopStreamReaderOnCancel 业务作用：使等待已在阻塞的 Redis 读取可以通过关闭原独占连接被中断。
+// 参数说明：
+// - ctx：当前独占读取的所有者范围。
+// - reader：只属于该次读取责任的客户端。
+// 返回：取消观察的入口和物理关闭完成证据。仍需等待当前读写及回调实际结束。
+func stopStreamReaderOnCancel(ctx context.Context, reader *redis.Client) (func() bool, <-chan struct{}) {
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(closed)
+		_ = reader.Close()
+	})
+	return stop, closed
 }
 
 // readStreamRecords 业务作用：在已选实际连接上取得并完整校验一次单来源的普通 Stream 读取。

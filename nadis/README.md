@@ -185,6 +185,10 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `ReadStream` 从指定游标读取一次广播记录，`ReadStreamGroup` 从已存在的消费组领取新记录或读取本消费者的历史 PEL。两者保留字段原始字节、次序与重复事件名，并核对来源、数量和严格递增的条目 ID。正阻塞期限使用独占连接，可独立取消。历史 PEL 中正文已删除的记录仍返回 ID。调用 `AckStream` 可确认这些 ID，接收 Redis 确切返回的整数计数。领取或确认的回执丢失可能已改变 PEL，调用方需独立核对原消费组。
 
+`StartStreamSubscription` 准备独占连接和起点，按事件物理字段名调用处理器。广播可从准备时的具体尾部、流头或显式 ID 起读，真实重连沿原游标继续。消费组按 `GroupStart` 创建缺失组，已有组保留原位点。Auto 在一次完整分发尝试后确认，OnSuccess 仅在该条全部已注册字段成功后确认。失败的 OnSuccess 条目留在 PEL，业务可通过历史读取或外部接管恢复。 `TypedStreamHandler` 仅解包 `topic` 与实际来源相同的信封，其它合法 JSON 直接交给类型解码。
+
+传入 `StreamSubscriptionOptions.Activation` 时，准备完成后等待宿主关闭该频道再读取。停机先取消新读取、业务和后续确认的资格，已进入的回调应响应 context。超时同样通过 context 通知，任务仍等实际回调退出。 `Close(ctx)` 等待原连接及回调退役，观察预算耗尽后可以继续等待。 `Observation` 显示本地活动、确认及失败计数。
+
 ## 生命周期与观测
 
 `Elect(locker, key, period)` 在原 Redis 来源的共享锁上竞选。锁的看门狗确认失权或退出时，领导权撤销并取消原任期。`RunTerm(ctx, work)` 交付同时受调用预算和当前任期约束的 context，业务结束后复验原任期。取消只能通知本地工作；远端动作仍须按原业务幂等或 fencing 合同处理。

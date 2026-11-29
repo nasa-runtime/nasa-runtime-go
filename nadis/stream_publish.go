@@ -2,7 +2,6 @@ package nadis
 
 import (
 	"context"
-	"errors"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -179,7 +178,7 @@ func newStreamAppendCommand(ctx context.Context, args []any) streamAppendCommand
 func (c streamAppendCommand) Result() (string, error) {
 	reply, err := c.Cmd.Result()
 	if err != nil {
-		return "", streamAppendFailure(err)
+		return "", streamReplyFailure(err, "Stream 追加缺少原回执")
 	}
 	id, ok := reply.(string)
 	if !ok {
@@ -200,33 +199,9 @@ func (c streamAppendCommand) Result() (string, error) {
 // - args：完整 XADD 命令，全部字段已经检查与编码。
 // 返回：合法原回执；发送前取消或选址失败确定未执行，连接异常保留可能已追加的责任。
 func sendStreamAppend(ctx context.Context, client redis.UniversalClient, stream string, args []any) (string, error) {
-	if ctx == nil || client == nil {
-		return "", newErr(KindConfig, "Redis Stream 来源或调用范围无效")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", &NedisError{
-			Kind:    KindNotExecuted,
-			Msg:     "Stream 追加未发送",
-			Wrapped: err,
-		}
-	}
-	var cluster *redis.ClusterClient
-	if source, ok := client.(*redis.ClusterClient); ok {
-		if source == nil {
-			return "", newErr(KindConfig, "Redis Stream Cluster 来源无效")
-		}
-		cluster = source
-		node, err := cluster.MasterForKey(ctx, stream)
-		if err != nil {
-			return "", &NedisError{
-				Kind:    KindNotExecuted,
-				Msg:     "Stream 追加未取得原主节点",
-				Wrapped: err,
-			}
-		}
-		client = node
-	} else if source, ok := client.(*redis.Client); ok && source == nil {
-		return "", newErr(KindConfig, "Redis Stream 来源无效")
+	node, cluster, err := streamNode(ctx, client, stream)
+	if err != nil {
+		return "", err
 	}
 	if err := ctx.Err(); err != nil {
 		return "", &NedisError{
@@ -238,30 +213,11 @@ func sendStreamAppend(ctx context.Context, client redis.UniversalClient, stream 
 
 	// 直接发送到已选定的原节点。网络失去回执时不能用新的自动 ID 重新追加。
 	cmd := newStreamAppendCommand(ctx, args)
-	if err := client.Process(ctx, cmd); err != nil {
-		if cluster != nil && (redis.HasErrorPrefix(err, "MOVED ") || redis.HasErrorPrefix(err, "ASK ")) {
-			// 原拒绝保持独立，只为后续的新命令更新拓扑。
-			cluster.ReloadState(ctx)
-		}
-		return "", streamAppendFailure(err)
+	if err := node.Process(ctx, cmd); err != nil {
+		refreshStreamRoute(ctx, cluster, err)
+		return "", streamReplyFailure(err, "Stream 追加缺少原回执")
 	}
 	return cmd.Result()
-}
-
-// streamAppendFailure 业务作用：保留完整的 Redis 命令拒绝与发送后未知之间的责任边界。
-// 参数说明：
-// - err：可能已经发送的 XADD 调用或回执错误。
-// 返回：原确定拒绝或结果未知，不将连接故障当成可以安全重发的证据。
-func streamAppendFailure(err error) error {
-	var server redis.Error
-	if errors.As(err, &server) {
-		return err
-	}
-	return &NedisError{
-		Kind:    KindExecutionUnknown,
-		Msg:     "Stream 追加缺少原回执",
-		Wrapped: err,
-	}
 }
 
 // streamIDParts 业务作用：把完整 Redis Stream ID 解析为无精度损失的时间和序号。

@@ -190,6 +190,8 @@ passthrough 回调可返回 `ErrPassthroughSkip`，由原组在有效分配下�
 
 `NewJSONBatchConsumerRoute` 和 `NewProtocolBatchConsumerRoute` 使用固定编码生成 `ConsumerBatchRecord[T]`，其中包含独立业务值及原文元数据。ProtocolBytes 路由按注册时指定的模式解码。单条解码失败时，先交付其之前的正常前缀，再按 `InvalidRecord` 处理该条原文，后续记录按原分区顺序留在队列。Kafka null 仍使用组的 `Tombstones` 策略，可为类型化批路由用 `WithTombstoneHandler` 声明独立处理。
 
+单元素批用该条原文的有效父节点接续链路。多元素批建立独立消费跨度，`KafkaTraceLinksFromContext(ctx)` 提供该回调的上游链接。有效上下文按当前输入顺序保留最多 128 个，已保留的完整上下文去重，超额输入增加 `Omitted`。重试只按当次实际交付的未确认后缀建立父关系。
+
 为批路由选择 `WithAckMode(ConsumerAckManual)` 后，回调对业务处理完成的记录调用 `record.Acknowledge()`。这些标记只在本次回调成功并保持分区时生效，从首条记录推进到第一个未标记的位置。缺口后的标记作废，已确认前缀可通过 `Commit` 提交。因缺少确认结束派发时，`DispatchBatch` 返回的错误匹配 `ErrConsumerAckMissing`。失败、取消或失权作废该回调的全部标记。当前分配中仍未确认的原凭据保护该分区，直至逐条处置、整批确认或分配撤销。
 
 批路由可通过 `ConsumerConfig.Retry` 重试。失败按原顺序重试，已经确认的手动前缀可提交，后续回调只接收尚未确认的原文。每次尝试使用新的原文副本和临时确认槽，控制态延期增加可信投递次数，普通失败消耗重试预算。普通预算用完返回 `ErrConsumerRetryExhausted`。

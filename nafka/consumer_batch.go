@@ -358,7 +358,7 @@ func (g *ConsumerGroup) runConsumerBatch(ctx, assignment context.Context, record
 			current[index].DeliveryAttempt = deliveryAttempt
 			current[index].RetryAttempt = retryAttempt
 		}
-		prefix, afterGap, err := callConsumerBatchHandler(ctx, current, route, decoded, s.retry.MaxAttempts != 0)
+		prefix, afterGap, err := s.callConsumerBatchHandler(ctx, current, route, decoded)
 		if assignment.Err() != nil {
 			return ErrConsumerAssignment
 		}
@@ -475,22 +475,26 @@ func (s *consumerState) batchConsumerRoute(record ConsumerRecord) ConsumerRoute 
 	return route
 }
 
-// callConsumerBatchHandler 业务作用：以独立原文和本次临时确认槽执行一个批回调。
+// callConsumerBatchHandler 业务作用：以独立原文、实际批链路和本次临时确认槽执行一个批回调。
 // 参数说明：
 // - ctx：该回调可使用的执行范围。
 // - records：仍由框架持有证据的完整批。
 // - route：此主题事件的冻结处理函数和确认方式。
 // - decoded：本次调用独立拥有的业务值，原文路由为空。
-// - annotate：组启用重试时，是否以可信序号替换传入的投递次数头。
 // 返回：成功时报告连续前缀和缺口后的标记数。失败和 panic 作废该次所有标记，返回脱敏分类。
-func callConsumerBatchHandler(ctx context.Context, records []ConsumerRecord, route ConsumerRoute, decoded []any, annotate bool) (prefix, afterGap int, err error) {
+func (s *consumerState) callConsumerBatchHandler(ctx context.Context, records []ConsumerRecord, route ConsumerRoute, decoded []any) (prefix, afterGap int, err error) {
+	parent, links := s.observeBatchConsumerTrace(records)
+	ctx, span := s.startConsumerTrace(ctx, parent, links)
+	if span != nil {
+		defer span.Finish(0)
+	}
 	input := slices.Clone(records)
 	var slots []consumerAckSlot
 	if route.ackMode == ConsumerAckManual {
 		slots = make([]consumerAckSlot, len(records))
 	}
 	for index := range input {
-		if annotate {
+		if s.retry.MaxAttempts != 0 {
 			input[index] = copyDeliveryAttempt(records[index])
 		} else {
 			input[index].CommittedRecord = cloneCommittedRecord(input[index].CommittedRecord)

@@ -68,7 +68,7 @@ func (r ConsumerRecord) Acknowledge() error {
 // 返回：自动模式保留原结果；手动模式缺失确认时计入普通失败，已有失败不会被临时确认覆盖。
 func (s *consumerState) invokeConsumerAttempt(ctx context.Context, input ConsumerRecord, declaration WireRoute, route ConsumerRoute) (err error) {
 	parent := s.observeConsumerTrace(input)
-	ctx, span := s.startConsumerTrace(ctx, parent)
+	ctx, span := s.startConsumerTrace(ctx, parent, KafkaTraceLinks{})
 	if span != nil {
 		defer span.Finish(0)
 	}

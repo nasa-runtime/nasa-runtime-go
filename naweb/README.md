@@ -156,6 +156,12 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 只在存储确认首次占位后进入业务。请求执行中返回 409，复用相同键但指纹不同时返回 422，存储结果未知时返回 503。可重放的业务响应先按原租约确认，再写给真实客户端。响应正文最多 1 MiB，重放保留受限的安全头部。暂态或不支持重放的状态照常返回，原占位由存储合同保留。取消、业务异常或完成结果未知时也继续保留占位。[幂等存储](../naidempotency/README.md)
 
+## Web 认证加密报文
+
+`ParseModernCryptoEnvelope` 和 `EncodeModernCryptoEnvelope` 处理 `application/vnd.nasa.crypto+json;v=2` 的七字段报文。信封使用固定 `A256GCM`、有符号毫秒时间戳、无填充的规范 Base64URL 和显式字节上限。`BuildModernCryptoAAD` 保留请求 URI 的转义和查询顺序，并绑定租户、路由密钥域、audience、方法、方向、请求标识、nonce 和时间戳。响应额外绑定实际 HTTP 状态。
+
+解析得到的字段用于重建 AAD，调用方须使用真实 HTTP target、受信租户及固定路由配置，并在密文认证后执行时间窗与重放检查。只使用报文编解码的路由仍由宿主装配密码处理和流量限制。
+
 ## 同目录 OpenAPI
 
 `NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。

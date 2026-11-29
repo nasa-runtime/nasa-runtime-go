@@ -23,6 +23,62 @@ type configRPCPublishStatus struct {
 	Message string `json:"message"`
 }
 
+// PublishInitial 业务作用：仅在权威查询明确缺席后提交普通首次发布，避免覆盖已经可见的配置。
+// 参数说明：
+// - ctx：预读与发布共用的取消和期限。
+// - dataID：当前命名空间中的确切配置文档标识。
+// - group：确切分组，必须非空。
+// - content：非空配置正文。
+// - contentType：交给 Nacos 的正文类型。
+// 返回：已可见时返回 false，发布确认时返回 true。预读和发布是两次操作，并发首发应由宿主用唯一身份协调。
+func (c *ConfigRPC) PublishInitial(ctx context.Context, dataID, group, content, contentType string) (bool, error) {
+	if c == nil || c.conn == nil {
+		return false, ErrConfigClient
+	}
+	if !validConfigPublication(dataID, group, content, contentType) {
+		return false, ErrConfigReference
+	}
+	_, present, err := c.FetchOptional(ctx, dataID, group)
+	if err != nil || present {
+		return false, err
+	}
+	// 只有明确缺席允许首次发布，已有内容、拒绝和不完整查询都不能进入无条件写入。
+	return c.publishDocument(ctx, dataID, group, content, contentType, "")
+}
+
+// Remove 业务作用：请求服务端删除原命名空间及确切分组下的一份配置。
+// 参数说明：
+// - ctx：本次鉴权、删除及回执的取消和期限。
+// - dataID：确切目标文档标识。
+// - group：确切分组，必须非空。
+// 返回：服务端明确接受删除为 true。权限或回执不确定时返回错误，已读业务视图由宿主观察更新。
+func (c *ConfigRPC) Remove(ctx context.Context, dataID, group string) (bool, error) {
+	if c == nil || c.conn == nil {
+		return false, ErrConfigClient
+	}
+	if !validConfigCoordinate(dataID, 256) || !validConfigCoordinate(group, 128) {
+		return false, ErrConfigReference
+	}
+	// 删除只提交当前来源和完整文档身份，结果不确定时不能自动重放或撤销已读视图。
+	response, err := c.invokeOnce(ctx, "ConfigRemoveRequest", configRPCQuery{
+		DataID:    dataID,
+		Group:     group,
+		Tenant:    c.options.Namespace,
+		RequestID: strconv.FormatUint(c.next.Add(1), 10),
+	}, true)
+	if err != nil {
+		return false, err
+	}
+	result, err := readConfigWriteStatus(response, "ConfigRemoveResponse")
+	if err != nil {
+		return false, err
+	}
+	if result.validSuccess() {
+		return true, nil
+	}
+	return false, ErrConfigRequest
+}
+
 // PublishCAS 业务作用：按服务端已观察到的 MD5 并发更新 YAML 文档。
 // 参数说明：
 // - ctx：本次写入的取消和期限。
@@ -93,20 +149,14 @@ func (c *ConfigRPC) publishDocument(ctx context.Context, dataID, group, content,
 	if err != nil {
 		return false, err
 	}
-	var result configRPCPublishStatus
-	if response.decode("ConfigPublishResponse", &result) != nil {
-		return false, errors.Join(ErrConfigWriteUnconfirmed, ErrConfigResponse)
+	result, err := readConfigWriteStatus(response, "ConfigPublishResponse")
+	if err != nil {
+		return false, err
 	}
 	if result.validSuccess() {
 		return true, nil
 	}
-	if result.ResultCode == nil || *result.ResultCode == 200 || result.ErrorCode == nil ||
-		result.Success == nil || *result.Success {
-		return false, errors.Join(ErrConfigWriteUnconfirmed, ErrConfigResponse)
-	}
 	switch *result.ErrorCode {
-	case 401, 403:
-		return false, ErrAuthentication
 	case 409:
 		if expectedMD5 != "" {
 			return false, nil
@@ -119,4 +169,27 @@ func (c *ConfigRPC) publishDocument(ctx context.Context, dataID, group, content,
 		}
 	}
 	return false, ErrConfigRequest
+}
+
+// readConfigWriteStatus 业务作用：统一确认匹配的完整写入回执，保留成功、业务拒绝与无有效回执的区别。
+// 参数说明：
+// - response：同次写入取得的原生回执。
+// - kind：当前操作允许解释的回执类型。
+// 返回：完整成功或失败状态；权限错误或协议不一致直接返回错误。
+func readConfigWriteStatus(response *configRPCPayload, kind string) (configRPCPublishStatus, error) {
+	var result configRPCPublishStatus
+	if response.decode(kind, &result) != nil {
+		return configRPCPublishStatus{}, errors.Join(ErrConfigWriteUnconfirmed, ErrConfigResponse)
+	}
+	if result.validSuccess() {
+		return result, nil
+	}
+	if result.ResultCode == nil || *result.ResultCode == 200 || result.ErrorCode == nil ||
+		result.Success == nil || *result.Success {
+		return configRPCPublishStatus{}, errors.Join(ErrConfigWriteUnconfirmed, ErrConfigResponse)
+	}
+	if *result.ErrorCode == 401 || *result.ErrorCode == 403 {
+		return configRPCPublishStatus{}, ErrAuthentication
+	}
+	return result, nil
 }

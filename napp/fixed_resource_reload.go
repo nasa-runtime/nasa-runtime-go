@@ -205,6 +205,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			},
 		)
 	}
+	if plan := resources.Scheduling; plan != nil {
+		if plan.period <= 0 {
+			return nil, ErrSchedulingPlan
+		}
+		// 原调度代继续持有真实租约，来源观察不得同时发布另一个选主配置。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        schedulingConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

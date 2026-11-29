@@ -1580,11 +1580,15 @@ context.Canceled记为INFO，context.DeadlineExceeded记为WARN；未知包装�
 
 `Handle.Identity()` 返回进程内 ApplicationID、ComponentID、ResourceID，可分别关联日志的 owner_id、resource_owner_id、resource_id；它不授予业务权限。登记、退役和真实借用排干 INFO；容量、登记关闭、退役拒绝及期限 WARN；非法声明、依赖/类型/缺失和执行失败 ERROR；正常取消 INFO。每个固定组件 owner 只有 15 类故障状态，不按失败输入建立历史表；后续健康操作 INFO 只表示该 owner 内一次操作成功，不表示历史业务已补偿。事件不输出资源名称、值、原始错误或 panic。状态撤权先于日志，日志不持作用域、目录或资源锁；同步日志阻塞时调用仍有真实责任。
 
-## 本地调度
+## 调度
 
 `NewSchedulingComponent` 将显式声明的 `ScheduledTask` 及独立分区 Runner 交给应用管理。每项任务声明 `Name`、`Key`、`nasched.Schedule` 和接收上下文的 `Run`。用 `Partitions` 和 `Capacity` 限制并行分区、排队与执行总量；同一分区按 Runner 的受理顺序执行。无任务时不启动执行器。
 
 调度器完成注册后等待应用的共享开放通知。每次任务交给 Runner 时复验应用当前就绪，拒绝或预先取消的任务不进入正文。应用启用遥测时，实际任务使用同代记录器。依赖组件可通过 `SchedulingResource` 借用 `*SchedulingRuntime`，读取任务和 Runner 的快照。停机先停止触发和新受理，再等已开始的正文与结果观察真正退出，随后释放应用依赖及遥测出口。
+
+通过 `ConfigSnapshot.SchedulingPlan(ctx)` 读取 `scheduling`，将计划传给 `SchedulingOptions.Plan`。默认模式为 `local`。使用 `cluster: leader` 时必须提供 `leader_key`，`leader_period_ms` 默认 1000，`redis_ref` 默认 `default`。可指定 `SchedulingOptions.RedisOwner` 选择已经装配的 Redis 组件。可选 `node_id` 用于识别当前运行快照。把计划放入 `FileConfigRequestStartupResources.Scheduling` 后，修改该段配置需要重启应用。
+
+把 `ScheduledTask.Leader` 设为 true 可要求当前本地租约才执行。普通任务仍按本地计划运行。选主复用指定来源及共享锁前缀，新实例可以在等待租约时启动。停止时先撤销调度受理，已开始的任务真实退出后再退位并归还原 Redis 来源。跨节点同拍去重和排他写需要独立的持久权威。
 
 ## 应用遥测
 

@@ -153,6 +153,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 命令入口可使用 `NewParticipantHTTPAuthenticator` 固定 `<basePath>/commands`、协调端身份和允许的时钟偏差。把有界的原始正文、实际路径和请求头传给 `Authenticate`，在解析命令前取得已认证发送者。应用先在所有参与副本共用的命名 SQL 来源执行对应 [MySQL](schema/mysql/http_replay.sql) 或 [PostgreSQL](schema/postgresql/http_replay.sql) 迁移，再以 `NewParticipantHTTPReplayStore` 验证账本。来自同一发布者的 nonce 保留到签名时间窗的最后一个有效毫秒，只有独立事务确认首次占用才交付发送者。入口可将凭据不符、重复签名和账本不可用分别映射为 HTTP 401、409 和 503。
 
+`NewParticipantHTTPCommandHandler` 将原字节认证与执行器组合成可挂载的 `http.Handler`。将 `Path()` 按原样挂载并用同一基础路径登记能力，传入应用当前就绪函数及命令正文、业务载荷、并发与请求时限。入口只接收 POST，校验 `x-saga-event-id` 与原命令 ID；只有业务事务确认后才返回 `Committed` 或 `Duplicate`。收到重复签名或临时拒绝时，协调端用同一命令 ID 和新签名重投。停机调用 `Close(ctx)` 关闭准入并等待已受理请求真实退出。使用可传播 HTTP 读期限的监听器及中间件，或在宿主设置有界请求读取期限。
+
 `NewParticipantResult` 用原命令 ID 派生与协调器一致的结果事件 ID，并检查各阶段允许的终态。`ALREADY_TERMINAL` 需要携带实际的正向终态，其余结果不携带该字段。`OutboxEvent` 生成 `saga.result` 事件，沿用原租户和 Saga 聚合身份。`DecodeParticipantResult` 在重投前复验同一事件身份并保留存储原文。业务效果和结果事件应在参与方的同源事务中提交。
 
 `NewParticipantResultPublisher` 将结果 Outbox 绑定到固定协调服务与本参与方结果凭据。它在 `/results` 原样签名并发送持久正文，复用同一个事件 ID，每次尝试使用新的 nonce。`Committed` 和 `Duplicate` 都确认原结果。协议明确拒绝时交给 Outbox 的终止处理，网络中断、临时拒绝和收据不明时保留原事件继续投递。

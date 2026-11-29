@@ -22,6 +22,8 @@ const (
 // ErrParticipantCommand 表示命令形状、身份或正文合同无效。
 var ErrParticipantCommand = errors.New("nasaga: invalid participant command")
 
+var errParticipantCommandEffect = errors.New("nasaga: participant effect or command identity mismatch")
+
 // ParticipantCommandIdentity 交付由协调端字段共同派生并复验的命令身份。
 type ParticipantCommandIdentity struct {
 	Definition          DefinitionKey
@@ -134,7 +136,7 @@ func decodeParticipantIdentity(fields map[string]json.RawMessage) (ParticipantCo
 	expectedCommand := deriveParticipantUUID("nasasaga-v1-idns", expectedEffect[:], attemptBytes[:])
 	if effect != expectedEffect.String() || command != expectedCommand.String() {
 		// 尚未取得本地 Inbox 或效果权威，不能让损坏的自报 ID 占用有效身份。
-		return ParticipantCommandIdentity{}, ErrParticipantCommand
+		return ParticipantCommandIdentity{}, errors.Join(ErrParticipantCommand, errParticipantCommandEffect)
 	}
 	return ParticipantCommandIdentity{
 		Definition:       definition,

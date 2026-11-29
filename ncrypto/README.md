@@ -22,6 +22,12 @@ _ = plaintext
 
 口令必须为 1–1024 字节 UTF-8，不做 trim 或 Unicode 归一化。正文上限 16 MiB、外部 AAD 上限 64 KiB、完整 token 上限 24 MiB。解密先校验完整结构、编码、成本和上下文能力，再执行 KDF；错误口令、篡改认证字段或错误 AAD 不交付任何部分明文。文本入口还验证 UTF-8，字节入口没有文本限制。现代入口的错误为固定类别，不包含原 token、口令、AAD、明文或外部错误正文。
 
+## Web 协议认证加密
+
+`DeriveWebAEADKey` 从 32 字节高熵主密钥以 HKDF-SHA256 派生独立的 `request` 和 `response` 密钥。租户或服务域、路由密钥域、`kid` 和固定算法 `A256GCM` 都随方向按 UTF-8 字节长度分隔后绑定。租户和密钥域取自已认证身份和路由配置。
+
+`EncryptWebAEAD` 返回原始密文及尾部 16 字节标签。`DecryptWebAEAD` 使用原 12 字节 nonce 和逐字节一致的 AAD，仅在认证成功后返回明文。调用方管理密钥选择、同一方向密钥下的 nonce 唯一性、重放占位、报文和并发配额，并在使用完毕后释放或清理密钥材料。
+
 ## AES 与编码合同
 
 `EncryptAESGCM`/`DecryptAESGCM` 使用随机 12 字节 nonce，密文为 Base64(nonce ‖ ciphertext ‖ 16 字节 tag)。当前接口没有 AAD 参数。AES key 字符串直接作为原始字节，必须为 16、24 或 32 字节，不自动 Base64/hex 解码。

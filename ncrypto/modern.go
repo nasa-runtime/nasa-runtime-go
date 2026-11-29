@@ -258,10 +258,10 @@ func deriveModernKey(password string, state *modernEnvelopeState) ([]byte, error
 	return argon2.IDKey(secret, state.salt[:], state.parameters.Iterations, state.parameters.MemoryKiB, uint8(state.parameters.Parallelism), 32), nil
 }
 
-// modernAEAD 业务作用：仅为32字节现代派生密钥建立固定12字节nonce的AES-256-GCM，不选择兼容模式。
+// modernAEAD 业务作用：为口令密文和 Web 协议建立固定 12 字节 nonce 的 AES-256-GCM。
 // 参数说明：
-// - key：本轮真实KDF产生的32字节密钥。
-// 返回：同步AEAD或固定算法不可用错误，不展开外部错误或保留公开密钥引用。
+// - key：本次协议使用的 32 字节密钥材料。
+// 返回：同步 AEAD 或固定算法不可用错误，不展开底层错误内容。
 func modernAEAD(key []byte) (cipher.AEAD, error) {
 	if len(key) != 32 {
 		return nil, ErrModernCrypto

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"nasa/nafka"
+	"nasa/natelemetry"
 )
 
 const KafkaConsumersResource = "consumers"
@@ -233,7 +234,7 @@ func freezeKafkaConsumerBindings(plan *KafkaSourcePlan, bindings []KafkaConsumer
 	return result, nil
 }
 
-// startConsumers 业务作用：从原应用来源启动全部声明的真实消费实例，业务准入前同轮核对全部就绪规则。
+// startConsumers 业务作用：绑定同应用记录器并启动全部实际组，业务准入前同轮核对全部就绪规则。
 // 参数说明：
 // - ctx：从原应用启动继承的共同期限。
 // - health：本代来源持有的运行期健康凭据。
@@ -249,14 +250,25 @@ func (o *kafkaSourcesOwner) startConsumers(ctx context.Context, health *kafkaHea
 	if directory == nil || o.consumers == nil {
 		return ErrClosed
 	}
+	var recorder natelemetry.SpanRecorder
+	if app := o.application.Load(); app != nil {
+		// Prepare 屏障完成后，同代遥测资源已登记。组启动只借写入资格，导出器由应用在排干后关闭。
+		if telemetry, err := lookupRegisteredInitializerHandle[*Telemetry](app.directory, TelemetryInitializer, telemetryRuntimeResource); err == nil {
+			recorder = (*telemetry.value).Recorder()
+		}
+	}
 	groups := make(map[kafkaConsumerKey]*nafka.ConsumerGroup, len(o.bindings))
 	ready := make([]managedKafkaGroup, 0, len(o.bindings))
 	for _, binding := range o.bindings {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("%w: %w", ErrKafkaConsumersReadiness, err)
 		}
+		config := binding.Config
+		if config.SpanRecorder == (natelemetry.SpanRecorder{}) {
+			config.SpanRecorder = recorder
+		}
 		// 原目录接管每个已启动实例。若后继组失败，应用关停原目录仍可排干前缀。
-		consumer, err := directory.StartConsumer(binding.Source, binding.Config)
+		consumer, err := directory.StartConsumer(binding.Source, config)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrKafkaConsumersReadiness, err)
 		}

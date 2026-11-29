@@ -50,6 +50,8 @@ ws_clients:
 
 `KafkaSourcesOptions.Groups` 将普通消费组及各自的分配要求交给同一个 Kafka 组件。应用启动时要在同一轮检查中看到全部组满足实际要求。依赖组件通过 `KafkaConsumersResource` 获取 `Handle[KafkaConsumers]`，在业务准入开放后借用原组。消费组与来源由原组件统一停机。
 
+已装配应用遥测时，受管 Kafka 消费组默认使用同一应用的记录器。组级 `ConsumerConfig.SpanRecorder` 优先。正在执行的单条和批回调完成后，应用再关闭导出器并发送已接纳的尾批。
+
 由 Kafka 组件返回的 `KafkaConsumer` 可通过类型断言取得 `KafkaBatchConsumer`。原文批通过 `NextBatch` 和 `AcknowledgeBatch` 交付和确认，配置批路由的组通过 `DispatchBatch` 回调。继续使用 `Commit` 提交同一原组的安全前缀。
 
 同一借用视图也提供 `KafkaControlledConsumer`。每次 `ControlPartitions` 都经过应用准入，再由原组执行并返回逐分区报告。即使业务仍持有此前借用的视图，应用关闭准入后也拒绝新控制。

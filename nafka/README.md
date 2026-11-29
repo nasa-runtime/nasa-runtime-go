@@ -222,6 +222,8 @@ passthrough 回调可返回 `ErrPassthroughSkip`，由原组在有效分配下�
 
 `group.SendDeadLetter(ctx, record, reason)` 使用原记录构造来源头，核验目标保留策略及当前分配后发布。收据分别提供目标 broker 回执和源记录本地确认结果。源仍处于原分配时才确认，之后通过 `Commit` 推进实际 Kafka 位点。
 
+死信保留原记录的 `traceparent` 字节和出现顺序，包括可空或重复值，以便按原始证据排查或重新消费。
+
 ## 原始记录与真实回执
 
 `Submit(ctx, record)` 在调用时复制已准入数据。Kafka 的 null 和显式空字节保持区别，重复的业务头按输入顺序发送。默认事件是 `DEFAULT`，由 `X-Nasa-Event` 传递。业务头不得使用框架保留字段。显式 `Partition` 固定目的分区。普通非 null key 按 Kafka murmur2 路由，无 key 时由客户端为批次选择分区。

@@ -1089,6 +1089,8 @@ MapperCallMetricsSource.Prometheus 使用下述相同字节预算、类型、秒
 流或未登记调用的替代计数，不取得SQL权限、不安装HTTP路由或后台采集。需要中立采集时可用其 Neutral(config)。
 需要完整三域指标时使用下述 MapperMetricsSource。
 
+多个客户端共用一个静态方法目录时，可用 `MapperMetricsSource.ForDatasource` 按精确协议和数据源取得同一观察域的只读投影。投影独立核对展开配额，可隐藏 `namapper_rows_total`，其余累计值仍来自原方法。MySQL 和 PostgreSQL 客户端的 `DatasourceMetrics` 直接交付实际绑定来源的中立读者，供应用合并不同数据源的指标。
+
 仅需独立流观察时，NewMapperStreamMetricsSource 接收 MapperStreamMetricsConfig 中原 Catalog、
 Streams 和 Limits，不要求逻辑调用或数据库观察。它只选择 Operation=stream 的原方法，输出
 namapper_streams_total、namapper_stream_time_to_first_row_seconds、namapper_stream_lifetime_seconds、

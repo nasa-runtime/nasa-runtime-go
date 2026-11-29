@@ -3,6 +3,7 @@ package namapper_core
 import (
 	"context"
 	"errors"
+	"slices"
 )
 
 const MaxMapperMetricSeries = 1000000
@@ -27,12 +28,14 @@ type MapperMetricsSource struct {
 }
 
 type mapperMetricsSourceState struct {
-	catalog  *mapperMethodCatalogState
-	calls    *mapperCallObserverState
-	database *mapperDatabaseObserverState
-	streams  *mapperStreamObserverState
-	series   int
-	samples  int
+	catalog    *mapperMethodCatalogState
+	calls      *mapperCallObserverState
+	database   *mapperDatabaseObserverState
+	streams    *mapperStreamObserverState
+	methods    []int
+	recordRows bool
+	series     int
+	samples    int
 }
 
 // DefaultMapperMetricsLimits 业务作用：为一次完整静态目录快照预设有限时间序列预算。
@@ -55,27 +58,70 @@ func NewMapperMetricsSource(config MapperMetricsConfig) (*MapperMetricsSource, e
 		// 同名目录没有共享的原观察身份，不能把互不相关的计数拼成一个方法的事实。
 		return nil, ErrMapperMetricsInvalid
 	}
-	series, samples := 0, 0
-	for _, method := range catalog.methods {
-		series += 15 + 6*(len(mapperCallLatencyBounds)+3) + 16 + 4
-		samples += 41
-		if method.Operation == "stream" {
-			series += MapperStreamOutcomeCount + 3*(len(mapperStreamLifetimeBounds)+3) + 7*(len(mapperCallLatencyBounds)+3) + 1
-			samples += 16
-		}
+	state := &mapperMetricsSourceState{
+		catalog:    catalog,
+		calls:      calls,
+		database:   database,
+		streams:    streams,
+		methods:    make([]int, len(catalog.methods)),
+		recordRows: true,
 	}
-	if series > config.Limits.MaxSeries {
+	for index := range state.methods {
+		state.methods[index] = index
+	}
+	state.reserve()
+	if state.series > config.Limits.MaxSeries {
 		// 必须先满足整份目录的预算，不能静默丢掉一部分方法或终态后声称快照完整。
 		return nil, ErrMapperMetricsCapacity
 	}
-	return &MapperMetricsSource{state: &mapperMetricsSourceState{
-		catalog:  catalog,
-		calls:    calls,
-		database: database,
-		streams:  streams,
-		series:   series,
-		samples:  samples,
-	}}, nil
+	return &MapperMetricsSource{state: state}, nil
+}
+
+// ForDatasource 业务作用：从同一静态方法观察域交付一个实际数据源负责的指标，避免多个客户端共用方法目录时重复声明其它来源。
+// 参数说明：
+// - driver：实际数据源的固定协议名，取 mysql、postgresql 或 sqlite。
+// - datasource：已经受信的实际来源名，使用方法目录的精确名称。
+// - recordRows：是否允许在已有权限内输出已交付或协议确认的行数。
+// 返回：共享原只读观察单元与独立固定预算的指标源，无匹配时为空。再次投影只可收窄原范围。
+func (s *MapperMetricsSource) ForDatasource(driver, datasource string, recordRows bool) (*MapperMetricsSource, error) {
+	if s == nil || s.state == nil || len(datasource) > 128 || !mapperCatalogName(datasource, true) {
+		return nil, ErrMapperMetricsInvalid
+	}
+	switch driver {
+	case "mysql", "postgresql", "sqlite":
+	default:
+		return nil, ErrMapperMetricsInvalid
+	}
+	state := *s.state
+	state.methods = nil
+	state.recordRows = recordRows && state.recordRows
+	for _, index := range s.state.methods {
+		method := state.catalog.methods[index]
+		if method.Driver == driver && method.Datasource == datasource {
+			state.methods = append(state.methods, index)
+		}
+	}
+	state.reserve()
+	return &MapperMetricsSource{state: &state}, nil
+}
+
+// reserve 业务作用：按已冻结的归属及行数政策重新计算完整序列，避免跨来源预留或漏计真实直方图展开。
+// 参数说明: 无。
+// 返回：在构造期写入对应形状的序列和样本数，已有观察单元保持原样。
+func (s *mapperMetricsSourceState) reserve() {
+	s.series, s.samples = 0, 0
+	for _, index := range s.methods {
+		s.series += 15 + 6*(len(mapperCallLatencyBounds)+3) + 16 + 4
+		s.samples += 41
+		if !s.recordRows {
+			s.series--
+			s.samples--
+		}
+		if s.catalog.methods[index].Operation == "stream" {
+			s.series += MapperStreamOutcomeCount + 3*(len(mapperStreamLifetimeBounds)+3) + 7*(len(mapperCallLatencyBounds)+3) + 1
+			s.samples += 16
+		}
+	}
 }
 
 // WorstCaseSeries 业务作用：交付预检时已经计算的完整展开序列上界，供宿主规划指标出口容量。
@@ -95,7 +141,13 @@ func (s *MapperMetricsSource) Descriptors() ([]MapperMetricDescriptor, error) {
 	if s == nil || s.state == nil {
 		return nil, ErrMapperMetricsInvalid
 	}
-	return mapperMetricDescriptors(), nil
+	descriptors := mapperMetricDescriptors()
+	if !s.state.recordRows {
+		descriptors = slices.DeleteFunc(descriptors, func(descriptor MapperMetricDescriptor) bool {
+			return descriptor.Name == "namapper_rows_total"
+		})
+	}
+	return descriptors, nil
 }
 
 // Snapshot 业务作用：把原固定观察域转换成同源结构化指标，在出口之外保留数据库与流的各自事实边界。
@@ -123,11 +175,12 @@ func (s *MapperMetricsSource) Snapshot(ctx context.Context) ([]MapperMetricSampl
 		return nil, err
 	}
 	result := make([]MapperMetricSample, 0, state.samples)
-	for i, method := range state.catalog.methods {
+	for _, index := range state.methods {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		result = appendMapperMethodMetrics(result, method, calls[i], database[i], streams[i])
+		method := state.catalog.methods[index]
+		result = appendMapperMethodMetrics(result, method, calls[index], database[index], streams[index], state.recordRows)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

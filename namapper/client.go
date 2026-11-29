@@ -320,6 +320,23 @@ func (c *Client) Metrics(limits core.MapperMetricsLimits) (*core.MapperMetricsSo
 	})
 }
 
+// DatasourceMetrics 业务作用：向共享指标出口交付此客户端实际绑定的数据源指标，使多个客户端共用全局目录时只发布各自的原方法。
+// 参数说明：
+// - config：固定中立目录的完整展开序列和每族标签域预算。
+// - recordRows：允许发布原观察单元中交付行或协议实际确认的行数。
+// 返回：逻辑调用、数据库尝试与结果流的只读中立源；本来源无方法时为空，预算不足整体拒绝，不执行 SQL。
+func (c *Client) DatasourceMetrics(config core.MapperMetricsBridgeConfig, recordRows bool) (*core.MapperMetricsBridge, error) {
+	source, err := c.Metrics(core.MapperMetricsLimits{MaxSeries: core.MaxMapperMetricSeries})
+	if err != nil {
+		return nil, err
+	}
+	actual, err := source.ForDatasource("mysql", c.state.identity.Name, recordRows)
+	if err != nil {
+		return nil, err
+	}
+	return actual.Neutral(config)
+}
+
 // String 业务作用：client默认诊断不展开来源、方法目录或连接材料。
 // 参数说明: 无。
 // 返回：固定类型摘要。

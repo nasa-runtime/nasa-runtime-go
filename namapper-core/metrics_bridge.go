@@ -57,8 +57,9 @@ func (s *MapperMetricsSource) Neutral(config MapperMetricsBridgeConfig) (*Mapper
 		return nil, metrics.ErrCapacity
 	}
 	domains := make(map[string][][]string)
-	for _, method := range state.catalog.methods {
-		static := appendMapperMethodMetrics(nil, method, MapperCallSnapshot{}, MapperDatabaseSnapshot{}, MapperStreamSnapshot{})
+	for _, index := range state.methods {
+		method := state.catalog.methods[index]
+		static := appendMapperMethodMetrics(nil, method, MapperCallSnapshot{}, MapperDatabaseSnapshot{}, MapperStreamSnapshot{}, state.recordRows)
 		for _, sample := range static {
 			values := make([]string, len(sample.Labels))
 			for i, label := range sample.Labels {

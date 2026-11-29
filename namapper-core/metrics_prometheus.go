@@ -32,18 +32,22 @@ func DefaultMapperPrometheusLimits() MapperPrometheusLimits {
 // 参数说明：
 // - ctx：覆盖读取、转换和编码的取消预算，取消不交付部分文本。
 // - limits：完整文本的字节上限，必须为1至16MiB。
-// 返回：独立拥有且以换行结束的HELP、TYPE和样本文本；无效输入、超限或取消返回nil及错误，不执行I/O或安装HTTP路由。
+// 返回：独立拥有的 HELP、TYPE 和样本文本，遵守原来源的行数发布政策；无效输入、超限或取消整体拒绝。
 func (s *MapperMetricsSource) Prometheus(ctx context.Context, limits MapperPrometheusLimits) ([]byte, error) {
 	if ctx == nil || s == nil || s.state == nil || limits.MaxBytes < 1 || limits.MaxBytes > MaxMapperPrometheusBytes {
 		return nil, ErrMapperMetricsInvalid
 	}
 	// ctx可执行宿主代码，先固定原身份，防止检查取消时公共句柄被替换而改读其它观察域。
-	state := s.state
-	samples, err := (&MapperMetricsSource{state: state}).Snapshot(ctx)
+	frozen := MapperMetricsSource{state: s.state}
+	samples, err := frozen.Snapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return encodeMapperPrometheus(ctx, mapperMetricDescriptors(), samples, limits)
+	descriptors, err := frozen.Descriptors()
+	if err != nil {
+		return nil, err
+	}
+	return encodeMapperPrometheus(ctx, descriptors, samples, limits)
 }
 
 // Prometheus 业务作用：只编码原逻辑调用族的完整有界文本，不把未提供的物理执行观察补成零值族。

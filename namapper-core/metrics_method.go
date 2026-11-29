@@ -7,8 +7,9 @@ package namapper_core
 // - calls：原方法逻辑调用事实。
 // - database：原方法真实数据库尝试事实。
 // - streams：原方法独立流事实，非stream方法不会导出流指标。
+// - recordRows：本固定出口是否发布原已确认行数。
 // 返回：追加后的列表；保留各域真实发布顺序差异，不把它们拼成全局原子快照。
-func appendMapperMethodMetrics(samples []MapperMetricSample, method MapperMethodConfig, calls MapperCallSnapshot, database MapperDatabaseSnapshot, streams MapperStreamSnapshot) []MapperMetricSample {
+func appendMapperMethodMetrics(samples []MapperMetricSample, method MapperMethodConfig, calls MapperCallSnapshot, database MapperDatabaseSnapshot, streams MapperStreamSnapshot, recordRows bool) []MapperMetricSample {
 	base := []MapperMetricLabel{
 		{
 			Name:  "method",
@@ -77,10 +78,12 @@ func appendMapperMethodMetrics(samples []MapperMetricSample, method MapperMethod
 		// 流已交付的部分行不能因后续失败消失，慢量也必须沿排除消费者的同一Active范围。
 		rows, slow, saturated = streams.Rows, streams.Slow, streams.Saturated
 	}
-	samples = appendMapperMetric(samples, "namapper_rows_total", MapperMetricCounter, base, rows, saturated, MapperMetricLabel{
-		Name:  "kind",
-		Value: rowKind,
-	})
+	if recordRows {
+		samples = appendMapperMetric(samples, "namapper_rows_total", MapperMetricCounter, base, rows, saturated, MapperMetricLabel{
+			Name:  "kind",
+			Value: rowKind,
+		})
+	}
 	samples = appendMapperMetric(samples, "namapper_slow_operations_total", MapperMetricCounter, base, slow, saturated)
 	if method.Operation != "stream" {
 		return samples

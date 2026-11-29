@@ -3,6 +3,7 @@ package naobject
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -106,21 +107,29 @@ func (a *NasaAwsS3) GetDomain(scenes string) string {
 
 // Init 业务作用：启动时为已登记的磁盘分片恢复过期回收。
 // 参数说明: 无。
-// 返回：本地登记中的清理任务已安排时成功。
+// 返回：登记缺失或已确认的清理任务安排成功时返回 nil；无法读取完整登记时拒绝恢复。
 func (a *NasaAwsS3) Init() error {
-	m := chunkConfRead(a.s3.ChunkPath)
-	now := nasadate.NowMs()
-	for name, expireAt := range m {
-		if !validS3DiskChunkName(name) {
-			// 无法证明物理会话身份的旧路径由宿主对账，不能取得自动删除资格。
-			continue
+	if a.config.ChunkDataCache {
+		return nil
+	}
+	root, err := os.OpenRoot(a.s3.ChunkPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return ioErr("打开 S3 暂存根失败: %v", err)
+	}
+	defer root.Close()
+	if entries, err := chunkConfRead(root); err != nil {
+		// 读取失败时保留原目录，启动期间不能从部分登记推导回收资格。
+		return err
+	} else {
+		for name, expireAt := range entries {
+			if validS3DiskChunkName(name) {
+				// 只恢复受管文件名及原期限，旧路径留由宿主对账。
+				a.spawnCleanup(name, expireAt)
+			}
 		}
-		delay := expireAt - now
-		if delay < 0 {
-			delay = 0
-		}
-		// 沿用文件原到期时刻，启动后的分片不得因重启延长占用目录。
-		a.spawnCleanup(name, delay)
 	}
 	return nil
 }
@@ -173,19 +182,21 @@ func (a *NasaAwsS3) putObject(ctx context.Context, key string, body []byte) erro
 // spawnCleanup 业务作用：在分片保留期结束时回收本地磁盘空间及其过期登记。
 // 参数说明：
 // - name：等待回收的受管分片名称。
-// - delayMs：距当前时刻的回收等待毫秒数。
+// - expireAt：已持久登记的 Unix 毫秒到期时刻。
 // 返回：异步任务到期时尝试删除文件和登记。
-func (a *NasaAwsS3) spawnCleanup(name string, delayMs int64) {
-	time.AfterFunc(time.Duration(delayMs)*time.Millisecond, func() {
-		a.removeChunkNow(name)
+func (a *NasaAwsS3) spawnCleanup(name string, expireAt int64) {
+	time.AfterFunc(time.Until(time.UnixMilli(expireAt)), func() {
+		a.removeChunkNow(context.Background(), name, expireAt)
 	})
 }
 
 // removeChunkNow 业务作用：在分片消费后清理本地文件和过期登记。
 // 参数说明：
+// - ctx：进入实际登记独占区的期限。
 // - name：无需继续保留的受管分片名称。
-// 返回：尝试删除分片及其登记。
-func (a *NasaAwsS3) removeChunkNow(name string) {
+// - expireAt：异步任务取得的原期限，显式合并清理传 0。
+// 返回：删除已登记的分片并提交登记变更；任何冲突或错误保留尚可核对的记录。
+func (a *NasaAwsS3) removeChunkNow(ctx context.Context, name string, expireAt int64) {
 	if !validS3DiskChunkName(name) {
 		return
 	}
@@ -194,9 +205,23 @@ func (a *NasaAwsS3) removeChunkNow(name string) {
 		return
 	}
 	defer root.Close()
-	if err := root.Remove(name); err == nil || os.IsNotExist(err) {
-		_ = chunkConfRemove(a.s3.ChunkPath, name)
+	lock, err := lockChunkConf(ctx, root)
+	if err != nil {
+		return
 	}
+	defer lock.Close()
+	entries, err := chunkConfRead(root)
+	deadline := entries[name]
+	// 旧计时器必须重新验证实际登记，避免在新期限已经生效后回收其材料。
+	if err != nil || deadline == 0 || (expireAt != 0 && (deadline != expireAt || time.Now().UnixMilli() < deadline)) {
+		return
+	}
+	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	// 删除在登记提交前完成，写入中断时可按同名缺席安全重试。
+	delete(entries, name)
+	_ = chunkConfWrite(root, entries)
 }
 
 // Upload 业务作用：按对象路径上传完整文件，应用命中的图片处理策略。
@@ -484,7 +509,7 @@ func (a *NasaAwsS3) cleanupMergedData(ctx context.Context, filename, key, upload
 		_ = a.store.Del(ctx, filename+"_data")
 	} else {
 		for _, pe := range parts {
-			a.removeChunkNow(a.diskChunkName(key, uploadID, pe.number))
+			a.removeChunkNow(ctx, a.diskChunkName(key, uploadID, pe.number), 0)
 		}
 	}
 }

@@ -86,21 +86,67 @@ func (a *NasaAwsS3) stageDiskChunk(ctx context.Context, name string, body []byte
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return a.publishDiskChunk(ctx, root, stage, name, body)
+}
 
-	// 先持有原本地字节再上传，避免同序号不同正文覆盖远端已暂存的原片。
-	if err := root.Link(stage, name); errors.Is(err, os.ErrExist) {
-		return verifyS3DiskChunk(ctx, root, name, body)
-	} else if err != nil {
-		return ioErr("发布 S3 私有分片失败: %v", err)
+// publishDiskChunk 业务作用：先持久登记原分片的回收责任，再独占发布完整原正文。
+// 参数说明：
+// - ctx：登记锁、正文复验及发布的期限。
+// - root：原正文和登记所在的同一物理目录。
+// - stage：已写入并同步的私有暂存文件名。
+// - name：固定远端上传和分片序号派生的名称。
+// - body：本次申请上传的完整分片，重复时用于复验。
+// 返回：原片和清理责任均有持久证据才成功；中断后保留登记供同一原片接续。
+func (a *NasaAwsS3) publishDiskChunk(ctx context.Context, root *os.Root, stage, name string, body []byte) error {
+	lock, err := lockChunkConf(ctx, root)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	entries, err := chunkConfRead(root)
+	if err != nil {
+		return err
+	}
+	_, err = root.Lstat(name)
+	present := err == nil
+	if present {
+		// 同序号已有正文时先验证，失败不能改变原片、到期时间或远端内容。
+		if err := verifyS3DiskChunk(ctx, root, name, body); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ioErr("查验 S3 私有分片失败: %v", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := entries[name]
+	if deadline == 0 {
+		deadline = time.Now().UnixMilli() + a.config.ChunkCacheTimeoutMs
+		entries[name] = deadline
+		// 先确认回收责任，进程在发布前退出时仅留下可按原截止时间回收的登记。
+		if err := chunkConfWrite(root, entries); err != nil {
+			return err
+		}
+		a.spawnCleanup(name, deadline)
+	} else if deadline <= time.Now().UnixMilli() {
+		return chunkErr("S3 暂存分片的原期限已到")
+	}
+	if !present {
+		// 持有同一根的独占权后才发布原字节，回收不会跨过登记与文件之间的边界。
+		if err := root.Link(stage, name); err != nil {
+			return ioErr("发布 S3 私有分片失败: %v", err)
+		}
 	}
 	if err := syncNFSChunkDirectory(root, "."); err != nil {
 		return err
 	}
-	expireAt := time.Now().UnixMilli() + a.config.ChunkCacheTimeoutMs
-	if err := chunkConfAdd(a.s3.ChunkPath, name, expireAt); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	a.spawnCleanup(name, a.config.ChunkCacheTimeoutMs)
+	if deadline <= time.Now().UnixMilli() {
+		return chunkErr("S3 暂存分片在发布时已到期")
+	}
 	return nil
 }
 

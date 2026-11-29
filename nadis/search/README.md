@@ -8,6 +8,8 @@
 
 `Save`、`FindByID`、`RemoveByID` 提供文档操作；`NewQuery` 的 TagEq、Between、TextMatch、GeoWithin、Limit 等表达查询，`NewAggregate` 描述聚合。`NewJsonArrayOps[T]` 处理数组布局，不等于普通 HASH 索引。
 
+可从同一个 `Query` 或 `Aggregate` 值派生多个不同条件的请求。追加条件、分组、计算列或排序只影响返回的分支。
+
 HASH 文档支持指针形式的可空标量。非空指针保存所指向的值，包括零、空字符串与 `false`。nil 指针在完整写入时移除对应 Redis 字段，读取缺失字段得到 nil。
 
 读取 HASH 时，整数按字段声明的位宽解析。文档字段无法解码时报告字段名和类型，错误正文省略 Redis 中的原值。

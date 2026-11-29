@@ -89,7 +89,7 @@ type cond struct {
 }
 
 // Query 是查询（AND 组合 + 单字段排序 + 分页；对照 Rust Query）。
-// 链式 API 返回 Query 值（非指针）——与 Rust move 语义对齐：Render 可重复渲染。
+// 链式方法返回独立的查询值，同一个查询可以派生多个分支。
 type Query struct {
 	conds         []cond
 	sortField     string
@@ -105,27 +105,76 @@ func NewQuery() Query {
 	return Query{limit: 10}
 }
 
-// TagEq 追加 Tag 精确匹配：`@f:{v}`（值自动转义）。
+// TagEq 追加 TAG 精确匹配。
+//
+// 业务作用：限定文档的标签值。
+// 参数说明:
+//   - field：查询字段别名。
+//   - value：需要匹配的标签原值。
+//
+// 返回：返回含精确匹配的查询分支，渲染时校验字段和字面量。
 func (q Query) TagEq(field, value string) Query {
-	q.conds = append(q.conds, cond{kind: condTagEq, field: field, value: value})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condTagEq,
+		field: field,
+		value: value,
+	})
 	return q
 }
 
-// TagIn 追加 Tag 多选一：`@f:{v1|v2}`。
+// TagIn 追加 TAG 候选匹配。
+//
+// 业务作用：将选择范围限定为一组冻结的标签值。
+// 参数说明:
+//   - field：查询字段别名。
+//   - values：允许匹配的标签原值。
+//
+// 返回：返回含候选条件的查询分支，空候选在渲染时表示无匹配。
 func (q Query) TagIn(field string, values []string) Query {
 	cp := append([]string(nil), values...)
-	q.conds = append(q.conds, cond{kind: condTagIn, field: field, values: cp})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:   condTagIn,
+		field:  field,
+		values: cp,
+	})
 	return q
 }
 
-// Between 追加数值闭区间：`@f:[min max]`。
+// Between 追加数值闭区间。
+//
+// 业务作用：将数值字段限制在两个含端点的边界之间。
+// 参数说明:
+//   - field：数值字段别名。
+//   - min：匹配下限。
+//   - max：匹配上限。
+//
+// 返回：返回含区间条件的查询分支，非法边界在渲染时返回错误。
 func (q Query) Between(field string, min, max float64) Query {
-	q.conds = append(q.conds, cond{kind: condNumBetween, field: field, min: min, max: max})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condNumBetween,
+		field: field,
+		min:   min,
+		max:   max,
+	})
 	return q
 }
 
+// numCmp 把单点数值条件加入独立的查询分支。
+//
+// 业务作用：统一各比较入口的条件存储规则。
+// 参数说明:
+//   - field：数值字段别名。
+//   - op：选定的比较运算。
+//   - value：比较阈值。
+//
+// 返回：返回含所选比较条件的查询分支。
 func (q Query) numCmp(field string, op numOp, value float64) Query {
-	q.conds = append(q.conds, cond{kind: condNumCmp, field: field, op: op, num: value})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condNumCmp,
+		field: field,
+		op:    op,
+		num:   value,
+	})
 	return q
 }
 
@@ -138,52 +187,159 @@ func (q Query) NumEq(field string, value float64) Query {
 	return q.numCmp(field, opEq, value)
 }
 
-// TextMatch 追加全文匹配：`@f:(text)`。
+// TextMatch 追加全文匹配。
+//
+// 业务作用：按 Search 字段的文本语义限定文档范围。
+// 参数说明:
+//   - field：全文字段别名。
+//   - text：需匹配的文本。
+//
+// 返回：返回含全文条件的查询分支。
 func (q Query) TextMatch(field, text string) Query {
-	q.conds = append(q.conds, cond{kind: condTextMatch, field: field, value: text})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condTextMatch,
+		field: field,
+		value: text,
+	})
 	return q
 }
 
-// TextPrefix 全文前缀匹配：`@f:(prefix*)`。
+// TextPrefix 追加全文前缀匹配。
+//
+// 业务作用：选择包含指定词项前缀的文档。
+// 参数说明:
+//   - field：全文字段别名。
+//   - prefix：词项前缀。
+//
+// 返回：返回含前缀条件的查询分支。
 func (q Query) TextPrefix(field, prefix string) Query {
-	q.conds = append(q.conds, cond{kind: condTextPrefix, field: field, value: prefix})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condTextPrefix,
+		field: field,
+		value: prefix,
+	})
 	return q
 }
 
-// TextSuffix 全文后缀匹配（需字段建索引时 WITHSUFFIXTRIE）：`@f:(*suffix)`。
+// TextSuffix 追加全文后缀匹配。
+//
+// 业务作用：选择包含指定词项后缀的文档，要求字段具有 WITHSUFFIXTRIE。
+// 参数说明:
+//   - field：全文字段别名。
+//   - suffix：词项后缀。
+//
+// 返回：返回含后缀条件的查询分支，渲染时核对索引能力。
 func (q Query) TextSuffix(field, suffix string) Query {
-	q.conds = append(q.conds, cond{kind: condTextSuffix, field: field, value: suffix})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condTextSuffix,
+		field: field,
+		value: suffix,
+	})
 	return q
 }
 
-// TextContains 全文包含/中缀匹配（需 WITHSUFFIXTRIE）：`@f:(*infix*)`。
+// TextContains 追加全文中缀匹配。
+//
+// 业务作用：选择词项包含指定片段的文档，要求字段具有 WITHSUFFIXTRIE。
+// 参数说明:
+//   - field：全文字段别名。
+//   - infix：需要匹配的词项片段。
+//
+// 返回：返回含中缀条件的查询分支，渲染时核对索引能力。
 func (q Query) TextContains(field, infix string) Query {
-	q.conds = append(q.conds, cond{kind: condTextContains, field: field, value: infix})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condTextContains,
+		field: field,
+		value: infix,
+	})
 	return q
 }
 
-// TextFuzzy 全文模糊匹配（Levenshtein 距离 1..=3，越界 clamp）。
+// TextFuzzy 追加全文模糊匹配。
+//
+// 业务作用：按允许的编辑距离匹配一个词项。
+// 参数说明:
+//   - field：全文字段别名。
+//   - term：用于比较的词项。
+//   - distance：请求的 Levenshtein 距离。
+//
+// 返回：返回含模糊条件的查询分支，渲染时将距离限制在 1 至 3。
 func (q Query) TextFuzzy(field, term string, distance uint8) Query {
-	q.conds = append(q.conds, cond{kind: condTextFuzzy, field: field, value: term, dist: distance})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condTextFuzzy,
+		field: field,
+		value: term,
+		dist:  distance,
+	})
 	return q
 }
 
-// TextPhrase 全文短语匹配（词序精确）：`@f:("a b c")`。
+// TextPhrase 追加有序短语匹配。
+//
+// 业务作用：根据词序约束全文查询。
+// 参数说明:
+//   - field：全文字段别名。
+//   - phrase：需要匹配的短语。
+//
+// 返回：返回含短语条件的查询分支。
 func (q Query) TextPhrase(field, phrase string) Query {
-	q.conds = append(q.conds, cond{kind: condTextPhrase, field: field, value: phrase})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condTextPhrase,
+		field: field,
+		value: phrase,
+	})
 	return q
 }
 
-// GeoWithin 地理半径圆内：查 field（GEO）在 (lon,lat) 半径 radius unit 内的文档。
+// GeoWithin 追加圆形地理范围。
+//
+// 业务作用：将文档限制在给定坐标和半径内。
+// 参数说明:
+//   - field：地理字段别名。
+//   - lon：圆心经度。
+//   - lat：圆心纬度。
+//   - radius：搜索半径。
+//   - unit：半径单位。
+//
+// 返回：返回含地理条件的查询分支，渲染时校验坐标和范围。
 func (q Query) GeoWithin(field string, lon, lat, radius float64, unit GeoUnit) Query {
-	q.conds = append(q.conds, cond{kind: condGeoWithin, field: field, min: lon, max: lat, num: radius, unit: unit})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condGeoWithin,
+		field: field,
+		min:   lon,
+		max:   lat,
+		num:   radius,
+		unit:  unit,
+	})
 	return q
 }
 
-// Raw 原始表达式逃生舱（★仅可信调用方：绕过校验与转义，注入风险自负）。
+// Raw 追加由调用者构造的 Search 表达式。
+//
+// 业务作用：在类型化条件无法描述时允许可信调用者使用原始语法。
+// 参数说明:
+//   - expr：由可信调用者验证的完整表达式。
+//
+// 返回：返回含原始表达式的查询分支，Search 渲染保留原表达式内容。
 func (q Query) Raw(expr string) Query {
-	q.conds = append(q.conds, cond{kind: condRaw, value: expr})
+	q.conds = appendSearchOptions(q.conds, cond{
+		kind:  condRaw,
+		value: expr,
+	})
 	return q
+}
+
+// appendSearchOptions 为查询或聚合的派生分支追加条件。
+//
+// 业务作用：保护共享模板中已有条件的次序与范围。
+// 参数说明:
+//   - existing：原模板中的条件。
+//   - additions：仅当前分支新增的条件。
+//
+// 返回：返回追加后的条件序列。追加内容时分配独立存储，原模板和已派生分支保持原条件。
+func appendSearchOptions[T any](existing []T, additions ...T) []T {
+	// 限制容量，防止分支借用共享切片的余量并覆盖其它分支的选择条件。
+	return append(existing[:len(existing):len(existing)], additions...)
 }
 
 // SortDesc / SortAsc 单字段排序（FT.SEARCH 原生只支持单字段；多字段 = FT.AGGREGATE）。

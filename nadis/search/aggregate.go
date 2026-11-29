@@ -56,7 +56,7 @@ type reducerSpec struct {
 	alias string
 }
 
-// Aggregate 是 FT.AGGREGATE 构建器（对照 Rust Aggregate）。链式 API 返回值（非指针）。
+// Aggregate 是 FT.AGGREGATE 构建器，同一个聚合可派生多个独立分支。
 type Aggregate struct {
 	load     []string
 	groupBy  []string
@@ -77,46 +77,95 @@ type sortSpec struct {
 // NewAggregate 构造空聚合管道。
 func NewAggregate() Aggregate { return Aggregate{} }
 
-// Load LOAD 字段：从文档加载字段进聚合管道（REDUCE 不引用、但 APPLY/FILTER/SORTBY 要用的原始字段）。
+// Load 从文档加载字段供后续聚合步骤引用。
+//
+// 业务作用：将原始字段提供给 APPLY、FILTER 或排序步骤。
+// 参数说明:
+//   - fields：需要加载的字段别名。
+//
+// 返回：返回含额外字段的聚合分支，字段在渲染时校验。
 func (a Aggregate) Load(fields ...string) Aggregate {
-	a.load = append(a.load, fields...)
+	a.load = appendSearchOptions(a.load, fields...)
 	return a
 }
 
-// Apply APPLY：计算表达式并命名为输出列（如 Apply("@sum / @n", "avg")）。
-// **表达式由可信调用方提供**（RediSearch 表达式语法，绕过转义；同 Raw 的信任边界）。
+// Apply 为聚合结果计算新列。
+//
+// 业务作用：将可信计算表达式产生的结果供后续聚合步骤或读取者使用。
+// 参数说明:
+//   - expr：由可信调用者验证的 RediSearch 表达式。
+//   - asAlias：计算结果的列名。
+//
+// 返回：返回含计算步骤的聚合分支。
 func (a Aggregate) Apply(expr, asAlias string) Aggregate {
-	a.applies = append(a.applies, [2]string{expr, asAlias})
+	a.applies = appendSearchOptions(a.applies, [2]string{expr, asAlias})
 	return a
 }
 
-// Filter FILTER：按表达式过滤聚合行（如 Filter("@count > 10")）。**表达式由可信调用方提供**。
+// Filter 按表达式保留符合条件的聚合行。
+//
+// 业务作用：执行可信调用者声明的聚合后筛选。
+// 参数说明:
+//   - expr：由可信调用者验证的 RediSearch 布尔表达式。
+//
+// 返回：返回含筛选步骤的聚合分支。
 func (a Aggregate) Filter(expr string) Aggregate {
-	a.filters = append(a.filters, expr)
+	a.filters = appendSearchOptions(a.filters, expr)
 	return a
 }
 
-// GroupBy GROUPBY 字段（meta 别名；render 时校验存在）。可多次调用。
+// GroupBy 追加一个聚合分组字段。
+//
+// 业务作用：让聚合按指定业务字段分组，多次调用按声明顺序组合。
+// 参数说明:
+//   - field：分组字段别名。
+//
+// 返回：返回含分组字段的聚合分支，字段在渲染时校验。
 func (a Aggregate) GroupBy(field string) Aggregate {
-	a.groupBy = append(a.groupBy, field)
+	a.groupBy = appendSearchOptions(a.groupBy, field)
 	return a
 }
 
-// Reduce REDUCE + 输出别名（结果行里的列名）。
+// Reduce 追加一个分组统计列。
+//
+// 业务作用：在聚合分组中按指定规则计算输出值。
+// 参数说明:
+//   - r：统计方式及所需输入字段。
+//   - asAlias：统计结果的列名。
+//
+// 返回：返回含统计列的聚合分支，所需输入字段在渲染时校验。
 func (a Aggregate) Reduce(r Reducer, asAlias string) Aggregate {
-	a.reducers = append(a.reducers, reducerSpec{r: r, alias: asAlias})
+	a.reducers = appendSearchOptions(a.reducers, reducerSpec{
+		r:     r,
+		alias: asAlias,
+	})
 	return a
 }
 
-// SortDesc / SortAsc 聚合结果排序（别名 = GROUPBY 字段 / reducer 输出 / APPLY 输出）。
-// 可多次调用 = 多字段 SORTBY（按调用顺序 `@f1 DIR1 @f2 DIR2 ...`）。
+// SortDesc 追加降序排序列。
+//
+// 业务作用：给聚合结果增加一个按声明顺序生效的降序条件。
+// 参数说明:
+//   - alias：输出列或分组字段名称。
+//
+// 返回：返回含此降序条件的聚合分支。
 func (a Aggregate) SortDesc(alias string) Aggregate {
-	a.sortBy = append(a.sortBy, sortSpec{alias: alias, desc: true})
+	a.sortBy = appendSearchOptions(a.sortBy, sortSpec{
+		alias: alias,
+		desc:  true,
+	})
 	return a
 }
 
+// SortAsc 追加升序排序列。
+//
+// 业务作用：给聚合结果增加一个按声明顺序生效的升序条件。
+// 参数说明:
+//   - alias：输出列或分组字段名称。
+//
+// 返回：返回含此升序条件的聚合分支。
 func (a Aggregate) SortAsc(alias string) Aggregate {
-	a.sortBy = append(a.sortBy, sortSpec{alias: alias, desc: false})
+	a.sortBy = appendSearchOptions(a.sortBy, sortSpec{alias: alias})
 	return a
 }
 

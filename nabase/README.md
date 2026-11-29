@@ -24,6 +24,12 @@ JSON 配置接受原生无符号整数或带单位字符串。YAML 配置接受�
 
 `LookupEnvRelaxed` 先按原键读取，再按 `RelaxedEnvKey` 的结果读取。比如 `app.redis-url` 的宽松键为 `APP_REDIS_URL`。命中的有效 UTF-8 非空白值保留原格式。`EnvRelaxedOr` 在两个键均无有效配置时返回宿主提供的默认值。
 
+## 翻译语言与引擎
+
+`NormalizeTranslateLanguage` 识别常见语言标签和别名。输入含语言列表或权重时使用第一个语言标识，未知和空白返回 `en`。`TranslationCacheKey` 用归一后的语言与完整原文生成 `from->to:word`。
+
+宿主实现 `TranslateEngine` 或提供 `TranslateEngineFunc`，再用 `NewFallbackTranslateEngine` 按优先级组合。回退链返回首个明确命中的非空白译文，并沿调用上下文停止后续尝试。
+
 ## 边界与观测
 
 `date.SystemClock` 为本地期限和耗时提供单调时钟，为协议与审计提供 UTC 墙钟。墙钟可能回拨，分布式租约使用服务端权威时间。解析失败及算术溢出由相应入口报告。[日期与双时钟](date/README.md)

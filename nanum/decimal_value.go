@@ -163,6 +163,18 @@ func (d Decimal) String() string {
 		}
 		return text + "e-" + strconv.FormatInt(scale, 10)
 	}
+	return decimalPlainText(text, scale)
+}
+
+// decimalPlainText 业务作用：把已通过输出补零预算的十进制系数放到实际小数位置。
+// 参数说明：
+// - text：带可选负号的完整整数系数文本。
+// - scale：业务表示的十进制 scale，调用方已确认缺失数字所需的补零数量有界。
+// 返回：同值的普通十进制文本，保留小数尾零。
+func decimalPlainText(text string, scale int64) string {
+	if scale == 0 {
+		return text
+	}
 	if scale < 0 {
 		return text + strings.Repeat("0", int(-scale))
 	}
@@ -171,8 +183,8 @@ func (d Decimal) String() string {
 	if negative {
 		sign = "-"
 	}
-	if len(unsigned) <= int(scale) {
-		return sign + "0." + strings.Repeat("0", int(scale)-len(unsigned)) + unsigned
+	if int64(len(unsigned)) <= scale {
+		return sign + "0." + strings.Repeat("0", int(scale-int64(len(unsigned)))) + unsigned
 	}
 	cut := len(unsigned) - int(scale)
 	return sign + unsigned[:cut] + "." + unsigned[cut:]

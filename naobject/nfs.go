@@ -46,71 +46,6 @@ func nfsMetaFields(filename string) [3]string {
 	}
 }
 
-// Upload 业务作用：为完整文件分配不覆盖已有对象的名称，按需要压缩后落盘。
-// 参数说明：
-// - ctx：本次上传的调用范围，文件写入由宿主文件系统承担。
-// - data：完整文件正文。
-// - filename：用于确定内容后缀的原文件名。
-// - prefixPath：宿主提供的落盘根。
-// - postfixPath：对象的目标子目录。
-// - prefixName：新文件的业务名称前缀。
-// 返回：正文写入成功后的相对路径；占用名称后发生写入失败时由宿主清理原占位。
-func (n *NasaNfs) Upload(ctx context.Context, data []byte, filename, prefixPath, postfixPath, prefixName string) (string, error) {
-	ext := nfsExt(filename) // **不含点**且小写（无点取整名）
-	folder := prefixPath + postfixPath
-	if err := os.MkdirAll(folder, 0o755); err != nil {
-		return "", ioErr("mkdir %s: %v", folder, err)
-	}
-
-	// 用文件系统的独占创建保护已有对象，并发同名上传分别取得不同文件名。
-	var newFilename, fullPath string
-	var f *os.File
-	for i := 0; i < int(^uint32(0)>>1); i++ {
-		suffix := ""
-		if i != 0 {
-			suffix = fmt.Sprintf("(%d)", i)
-		}
-		newFilename = fmt.Sprintf("%s%s.%s", prefixName, suffix, ext)
-		fullPath = filepath.Join(folder, newFilename)
-		var err error
-		f, err = os.OpenFile(fullPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err == nil {
-			break // 原子占名成功
-		}
-		if os.IsExist(err) {
-			continue // 该名已被占，换下一个 (i) 后缀
-		}
-		return "", ioErr("create %s: %v", fullPath, err)
-	}
-	if f == nil {
-		// 原目录已耗尽候选名称时停止上传，不能覆盖其中任何对象。
-		return "", ioErr("无法为 %s 分配唯一文件名（去重后缀耗尽）", prefixName)
-	}
-	_ = f.Close() // 仅占名，下面统一用 WriteFile 写内容（覆盖空占位文件）
-	relativePath := postfixPath + "/" + newFilename
-
-	compress := &n.config.ImageCompress
-	if imageCompressApplies(compress, ext) { // 用**不含点** ext（NFS 正常压缩）
-		if t := selectThreshold(compress.Thresholds, int64(len(data))); t != nil {
-			if shouldCompress(t) {
-				out, err := compressWithThreshold(data, t)
-				if err != nil {
-					return "", err
-				}
-				if err := os.WriteFile(fullPath, out, 0o644); err != nil {
-					return "", ioErr("write %s: %v", fullPath, err)
-				}
-				return relativePath, nil
-			}
-		}
-	}
-
-	if err := os.WriteFile(fullPath, data, 0o644); err != nil {
-		return "", ioErr("write %s: %v", fullPath, err)
-	}
-	return relativePath, nil
-}
-
 // UploadParam 业务作用：保存完整文件，并对宿主允许的媒体类型生成请求的派生帧。
 // 参数说明：
 // - ctx：本次上传和派生工作的调用范围。
@@ -119,7 +54,7 @@ func (n *NasaNfs) Upload(ctx context.Context, data []byte, filename, prefixPath,
 func (n *NasaNfs) UploadParam(ctx context.Context, p UploadParam) (string, error) {
 	relative, err := n.Upload(ctx, p.Data, p.Filename, p.PrefixPath, p.PostfixPath, p.PrefixName)
 	if err != nil {
-		return "", err
+		return relative, err
 	}
 	if len(p.VideoFrames) == 0 {
 		return relative, nil

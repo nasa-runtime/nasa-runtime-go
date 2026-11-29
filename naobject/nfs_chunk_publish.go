@@ -66,11 +66,12 @@ func (p *NFSChunkPublisher) Publish(ctx context.Context, plan NFSChunkPlan) (NFS
 	if err := ctx.Err(); err != nil {
 		return NFSChunkReceipt{}, err
 	}
-	volume, err := readNFSChunkVolume(p.root)
-	if err != nil || volume != p.volumeID {
-		// 卷证据改变时，旧发布者不能再为原计划产生或确认文件。
-		return NFSChunkReceipt{}, chunkErr("NFS 发布卷身份已失效")
+	// 持有原卷的共享发布权直到文件和回执动作实际退出，退役不能越过正在进行的发布。
+	authority, err := p.lockVolume(ctx, false)
+	if err != nil {
+		return NFSChunkReceipt{}, err
 	}
+	defer authority.Close()
 	name := strings.TrimPrefix(plan.key, nfsChunkUploadKeyPrefix)
 	target := path.Join(plan.spec.TargetDir, name)
 	dir, err := filepath.Localize(plan.spec.TargetDir)
@@ -128,6 +129,39 @@ func (p *NFSChunkPublisher) Publish(ctx context.Context, plan NFSChunkPlan) (NFS
 		Bytes:  plan.total,
 		SHA256: plan.spec.TotalSHA256,
 	}, nil
+}
+
+// lockVolume 业务作用：取得与物理卷标识同 inode 的发布或退役权。
+// 参数说明：
+// - ctx：原状态迁移等待的期限。
+// - exclusive：退役须排除在途发布和其他退役时为真。
+// 返回：持有原卷权威的描述符；已换卷、原标记被替换或无法协调时拒绝。
+func (p *NFSChunkPublisher) lockVolume(ctx context.Context, exclusive bool) (*os.File, error) {
+	before, err := p.root.Lstat(nfsChunkVolumeMarker)
+	if err != nil || !before.Mode().IsRegular() {
+		return nil, chunkErr("NFS 发布卷身份已失效")
+	}
+	file, err := p.root.OpenFile(nfsChunkVolumeMarker, os.O_RDWR, 0)
+	if err != nil {
+		return nil, ioErr("无法打开 NFS 发布卷权威: %v", err)
+	}
+	if err := lockObjectFile(ctx, file, exclusive); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	actual, statErr := file.Stat()
+	current, pathErr := p.root.Lstat(nfsChunkVolumeMarker)
+	if statErr != nil || pathErr != nil || !os.SameFile(before, actual) || !os.SameFile(actual, current) {
+		_ = file.Close()
+		return nil, chunkErr("NFS 发布卷锁身份已改变")
+	}
+	// 在真实文件锁取得后从同一 inode 复验卷标识，避免旧 owner 借替换路径取得控制权。
+	volume, err := readNFSChunkVolumeValue(file)
+	if err != nil || volume != p.volumeID {
+		_ = file.Close()
+		return nil, chunkErr("NFS 发布卷身份已失效")
+	}
+	return file, nil
 }
 
 // publishFile 业务作用：仅在私有目录写入分片，从已同步的文件独占发布完整对象。
@@ -293,7 +327,15 @@ func readNFSChunkVolume(root *os.Root) (string, error) {
 	if err != nil || !os.SameFile(info, actual) {
 		return "", chunkErr("NFS 卷标识实际身份发生变化")
 	}
-	value, err := io.ReadAll(io.LimitReader(f, 65))
+	return readNFSChunkVolumeValue(f)
+}
+
+// readNFSChunkVolumeValue 业务作用：只从已复验的物理标记读取规范卷号。
+// 参数说明：
+// - file：从起始位置读取的原卷标记描述符。
+// 返回：受限读取后的规范标识；内容损坏时不能取得卷身份。
+func readNFSChunkVolumeValue(file *os.File) (string, error) {
+	value, err := io.ReadAll(io.LimitReader(file, 65))
 	if err != nil {
 		return "", err
 	}

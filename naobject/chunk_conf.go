@@ -1,6 +1,7 @@
 package naobject
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -64,6 +65,23 @@ const (
 	maxChunkConfBytes = 8 << 20
 	maxChunkConfParts = 32_768
 )
+
+// lockChunkConf 业务作用：串行化同一物理暂存根的登记、分片发布和回收。
+// 参数说明：
+// - ctx：等待前一个持有者释放的期限。
+// - root：实际暂存根，目录自身是锁身份。
+// 返回：保有排他权的目录描述符，关闭时释放；无法取得真实锁时拒绝写入。
+func lockChunkConf(ctx context.Context, root *os.Root) (*os.File, error) {
+	directory, err := root.Open(".")
+	if err != nil {
+		return nil, ioErr("打开 S3 暂存锁失败: %v", err)
+	}
+	if err := lockObjectFile(ctx, directory, true); err != nil {
+		_ = directory.Close()
+		return nil, err
+	}
+	return directory, nil
+}
 
 // chunkConfRead 业务作用：从固定暂存根读取完整过期登记，损坏记录不能被下一次登记覆盖。
 // 参数说明：

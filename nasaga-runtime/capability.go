@@ -22,7 +22,8 @@ type HTTPCapabilitySpec struct {
 
 // HTTPCapability 是已冻结的一个逐副本 HTTP 步骤声明，可用于重复登记。
 type HTTPCapability struct {
-	document capabilityDocument
+	document       capabilityDocument
+	definitionSeal string
 }
 
 type capabilityDocument struct {
@@ -88,7 +89,10 @@ func NewHTTPCapability(spec HTTPCapabilitySpec, resultSigner *HTTPSigner) (HTTPC
 		document.AllowUnknown = true
 		document.ResolutionMode = &mode
 	}
-	return HTTPCapability{document: document}, nil
+	return HTTPCapability{
+		document:       document,
+		definitionSeal: spec.Definition.seal,
+	}, nil
 }
 
 // capabilityDefinitionStep 业务作用：从原规范文档选出对应步骤，避免用单独传入的可变声明替换服务合同。

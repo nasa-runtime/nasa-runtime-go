@@ -145,6 +145,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 `client.RegisterCapability(budget, capability, traceparent)` 使用相同步骤拥有者的 Registry 身份登记并续租。成功后使用 `lease.Descriptor()` 携带已确认的路由代次再次登记。应用将 `lease.ReadyUntil()` 作为该能力的执行截止点，收据有效期还受本地已用租期限制。能力租约说明该副本的路由已登记，流程状态仍通过定义目录获取。
 
+同一副本配置多个步骤时，`NewCapabilitySet` 绑定全部能力。同一租户、流程和定义版本必须使用相同定义摘要。应用调用 `Renew` 以同一请求预算完成一轮登记，完整确认后按最早到期时间开放 `Allows`。执行前复验原流程键、定义摘要与步骤。续租失败会撤销准入，成功续租可以恢复。退役时先调用 `StopAdmission`，由 `Wait` 等待已开始的续租结束，再关闭借入的 Registry 客户端。
+
 ## 签名流程定义
 
 `NewDefinitionArtifact(spec, maximum)` 使用租户、发布主体、流程名称、定义版本和有序步骤构造不可变制品。`maximum` 为规范 JSON 原文的字节上限。所有步骤都声明独立的执行主体、补偿能力、取消方式、执行期限和迟到成功策略。不可补偿的步骤位于末尾。可能产生未知结果的外部步骤同时声明解决方式和总期限。

@@ -170,7 +170,21 @@ func (ap *AutoPipeline) collect(ctx context.Context, batch []apJob, size uint64)
 // - batch：本次有序发送的非空命令。
 // 返回：没有可信传输结果时为整批报告未知，其它结果由各命令独立给出。
 func (ap *AutoPipeline) flushBatch(ctx context.Context, batch []apJob) {
-	pipe := ap.client.Pipeline()
+	if cluster, ok := ap.client.(*redis.ClusterClient); ok {
+		ap.flushClusterBatch(ctx, cluster, batch)
+		return
+	}
+	ap.flushNodeBatch(ctx, ap.client, batch)
+}
+
+// flushNodeBatch 业务作用：在一个已经选定的原节点池内只派发一次有序批次。
+// 参数说明：
+// - ctx：后台传输的上下文。
+// - node：固定的实际发送客户端。
+// - batch：此节点本次需要处理的有序物理批次。
+// 返回：释放原批次责任，并报告是否收到需要刷新拓扑的确定响应。
+func (ap *AutoPipeline) flushNodeBatch(ctx context.Context, node redis.UniversalClient, batch []apJob) bool {
+	pipe := node.Pipeline()
 	cmds := make([]*redis.Cmd, len(batch))
 	for index, job := range batch {
 		cmd := redis.NewCmd(ctx, job.args...)
@@ -181,21 +195,31 @@ func (ap *AutoPipeline) flushBatch(ctx context.Context, batch []apJob) {
 				Msg:     "微批未完成本地派发准备",
 				Wrapped: err,
 			}, nil)
-			return
+			return false
 		}
 		cmds[index] = cmd
 	}
 	_, err := pipe.Exec(ctx)
 	var server redis.Error
-	if err != nil && (isTransportFailure(err) || (!errors.Is(err, redis.Nil) && !errors.As(err, &server))) {
+	if err != nil && !errors.Is(err, redis.Nil) && !errors.As(err, &server) {
 		ap.finishBatch(batch, &NedisError{
 			Kind:    KindExecutionUnknown,
 			Msg:     "微批传输未取得完整回执",
 			Wrapped: err,
 		}, nil)
-		return
+		return false
+	}
+	topologyChanged := false
+	for _, cmd := range cmds {
+		reply := cmd.Err()
+		if redis.HasErrorPrefix(reply, "MOVED ") || redis.HasErrorPrefix(reply, "ASK ") ||
+			redis.HasErrorPrefix(reply, "READONLY ") {
+			topologyChanged = true
+			break
+		}
 	}
 	ap.finishBatch(batch, nil, cmds)
+	return topologyChanged
 }
 
 // finishBatch 业务作用：登记一次已派发批次的传输进展并完成其中命令的回执。

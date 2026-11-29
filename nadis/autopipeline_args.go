@@ -129,38 +129,40 @@ func rejectAutoPipelineArgs(name string, args []any) string {
 		if len(args) < 3 || !strings.EqualFold(args[0].(string), "GROUP") {
 			return "分组读取缺少完整组身份"
 		}
-		return rejectAutoPipelineStreamRead(args[3:], true)
+		_, reason := autoPipelineStreamKey(args[3:], true)
+		return reason
 	case "XREAD":
-		return rejectAutoPipelineStreamRead(args, false)
+		_, reason := autoPipelineStreamKey(args, false)
+		return reason
 	default:
 		return ""
 	}
 }
 
-// rejectAutoPipelineStreamRead 业务作用：只按 Stream 选项语法识别阻塞，避免把业务键或组名当成控制参数。
+// autoPipelineStreamKey 业务作用：只按 Stream 选项语法识别阻塞并定位首键，避免将业务键或组身份当成控制参数。
 // 参数说明：
 // - args：跳过 XREADGROUP 的组身份后，本次读取的原选项及 STREAMS 参数。
 // - grouped：是否支持 NOACK。
-// 返回：非阻塞读取的选项能完整确认时为空，否则拒绝共享通道。
-func rejectAutoPipelineStreamRead(args []any, grouped bool) string {
+// 返回：非阻塞选项完整时返回首键位置，超出索引范围由 Redis 判断；其它情况报告拒绝理由。
+func autoPipelineStreamKey(args []any, grouped bool) (int, string) {
 	for index := 0; index < len(args); index++ {
 		switch strings.ToUpper(args[index].(string)) {
 		case "STREAMS":
-			return ""
+			return index + 1, ""
 		case "BLOCK":
-			return "阻塞 Stream 读取需要独立连接"
+			return 0, "阻塞 Stream 读取需要独立连接"
 		case "COUNT", "MAXCOUNT", "MAXSIZE":
 			index++
 			if index == len(args) {
-				return "Stream 读取缺少选项值"
+				return 0, "Stream 读取缺少选项值"
 			}
 		case "NOACK":
 			if !grouped {
-				return "无法确认 Stream 读取选项"
+				return 0, "无法确认 Stream 读取选项"
 			}
 		default:
-			return "无法确认 Stream 读取选项"
+			return 0, "无法确认 Stream 读取选项"
 		}
 	}
-	return "Stream 读取缺少键参数"
+	return 0, "Stream 读取缺少键参数"
 }

@@ -3,6 +3,7 @@ package nadis
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -72,6 +73,9 @@ type AutoPipeline struct {
 	done   chan struct{}
 	exited chan struct{}
 	cancel context.CancelFunc
+	// 集群命令目录与本批探测标记只由唯一 flusher 读取和更新。
+	commandInfo        map[string]*redis.CommandInfo
+	commandInfoChecked bool
 
 	mu       sync.Mutex
 	data     chan struct{}
@@ -227,6 +231,10 @@ func (ap *AutoPipeline) accept(ctx context.Context, args []any, result chan apRe
 	frozen, size, err := freezeAutoPipelineArgs(args, ap.cfg.MaxCommandBytes)
 	if err != nil {
 		return err
+	}
+	if _, clustered := ap.client.(*redis.ClusterClient); clustered && len(frozen) == 1 &&
+		strings.EqualFold(frozen[0].(string), "PING") {
+		barrier = true
 	}
 	job := apJob{
 		args:    frozen,

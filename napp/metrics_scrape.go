@@ -23,9 +23,10 @@ const (
 
 var (
 	ErrMetricsScrapeConfigInvalid = errors.New("napp: invalid metrics scrape configuration")
-	ErrMetricsScrapeUnsupported   = errors.New("napp: metrics export mode is unavailable for scrape assembly")
-	ErrMetricsScrapeDisabled      = errors.New("napp: metrics scrape is disabled")
-	metricsScrapeFaults           [2][7]nalog.EventGate
+	// ErrMetricsScrapeUnsupported 保留为外部抓取适配器可使用的模式错误。
+	ErrMetricsScrapeUnsupported = errors.New("napp: metrics export mode is unavailable for scrape assembly")
+	ErrMetricsScrapeDisabled    = errors.New("napp: metrics scrape is disabled")
+	metricsScrapeFaults         [2][7]nalog.EventGate
 )
 
 type MetricsScrapeEndpoint struct {
@@ -51,106 +52,20 @@ type metricsScrapeState struct {
 // MetricsScrape 业务作用：冻结同一配置快照的抓取声明，使路径、请求预算和凭据读取不会跨配置换代拼接。
 // 参数说明：
 // - ctx：节点读取、静态审计及交付前的原预算，不读取外部来源或安装路由。
-// 返回：有穷抓取计划；缺失观测配置得到停用默认计划，非法结构或活跃的未支持传输整体拒绝，不创建监听器或读取凭据。
+// 返回：有限抓取计划。仅主动推送时抓取停用，任一有效出口配置非法时拒绝。
 func (s *ConfigSnapshot) MetricsScrape(ctx context.Context) (plan *MetricsScrapePlan, err error) {
-	version := uint64(0)
+	var version uint64
+	if s != nil {
+		version = s.version
+	}
 	defer func() {
 		observeMetricsScrape(ctx, 0, version, plan != nil && err == nil, err)
 	}()
-	if ctx == nil || s == nil || s.version == 0 || s.resolution == nil || s.resolution.Report().Nodes == 0 {
-		return nil, ErrMetricsScrapeConfigInvalid
-	}
-	// 先固定配置和可选材料句柄，context宿主回调不能把计划切换到另一代来源。
-	frozen := *s
-	resolution := *s.resolution
-	frozen.resolution = &resolution
-	if s.secrets != nil {
-		secrets := *s.secrets
-		frozen.secrets = &secrets
-	}
-	version = frozen.version
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	value, found, err := resolution.Lookup(metricsBorrowContext{Context: ctx}, "grafana")
+	scrape, _, err := prepareMetricsExportPlans(ctx, s)
 	if err != nil {
-		return nil, restoreMetricsFailure(err)
-	}
-	state := &metricsScrapeState{
-		config: frozen,
-		endpoint: MetricsScrapeEndpoint{
-			Listener:              MetricsListenerDedicated,
-			Path:                  "/metrics",
-			MaxConcurrentRequests: 4,
-			ReadTimeout:           2 * time.Second,
-		},
-	}
-	if found {
-		grafana, ok := value.(map[string]any)
-		if !ok {
-			return nil, ErrMetricsScrapeConfigInvalid
-		}
-		if value, exists := grafana["observability"]; exists {
-			observability, ok := value.(map[string]any)
-			if !ok {
-				return nil, ErrMetricsScrapeConfigInvalid
-			}
-			// 命名空间拼写错误不能静默回退为停用或匿名；其它已知子树只在此确认容器形状。
-			for field, value := range observability {
-				switch field {
-				case "enabled", "prometheus":
-				case "identity", "collectors", "provisioning":
-					if _, object := value.(map[string]any); !object {
-						return nil, ErrMetricsScrapeConfigInvalid
-					}
-				default:
-					return nil, ErrMetricsScrapeConfigInvalid
-				}
-			}
-			if value, exists := observability["enabled"]; exists {
-				state.enabled, ok = value.(bool)
-				if !ok {
-					return nil, ErrMetricsScrapeConfigInvalid
-				}
-			}
-			if value, exists := observability["prometheus"]; exists {
-				prometheus, ok := value.(map[string]any)
-				if !ok {
-					return nil, ErrMetricsScrapeConfigInvalid
-				}
-				for field, value := range prometheus {
-					switch field {
-					case "export_mode", "scrape":
-					case "remote_write":
-						if _, object := value.(map[string]any); !object {
-							return nil, ErrMetricsScrapeConfigInvalid
-						}
-					default:
-						return nil, ErrMetricsScrapeConfigInvalid
-					}
-				}
-				if value, exists := prometheus["export_mode"]; exists {
-					mode, ok := value.(string)
-					if !ok || mode != "scrape" && mode != "remote_write" && mode != "both" {
-						return nil, ErrMetricsScrapeConfigInvalid
-					}
-					if state.enabled && mode != "scrape" {
-						// 不能把未建立的主动推送责任静默裁成只有抓取，活跃配置必须与实际出口能力一致。
-						return nil, ErrMetricsScrapeUnsupported
-					}
-				}
-				if value, exists := prometheus["scrape"]; exists {
-					if err := state.parse(value); err != nil {
-						return nil, err
-					}
-				}
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &MetricsScrapePlan{state: state}, nil
+	return &MetricsScrapePlan{state: scrape}, nil
 }
 
 // parse 业务作用：只接纳固定抓取字段和原生类型，并在任何凭据读取之前审计字面路径、地址和请求范围。
@@ -209,41 +124,16 @@ func (s *metricsScrapeState) parse(value any) error {
 	return nil
 }
 
-// parseAuth 业务作用：固定认证模式与同代材料引用，停用时只校验结构，不取得读取权威。
+// parseAuth 业务作用：固定抓取模式的认证资格，由同代计划管理后续材料读取。
 // 参数说明：
-// - value：只含mode和可选token的对象，token始终要求原生字符串。
-// 返回：启用的bearer必须具备严格secret://引用；none不使用闲置引用取得材料读取权威，不建立认证失败后的匿名回退。
+// - value：只含认证模式和可选引用的对象。
+// 返回：抓取的独立认证状态，字段或启用的引用非法时拒绝。
 func (s *metricsScrapeState) parseAuth(value any) error {
-	mapping, ok := value.(map[string]any)
-	if !ok || len(mapping) > 2 {
-		return ErrMetricsScrapeConfigInvalid
+	auth, reference, err := parseMetricsExportAuth(value, s.enabled)
+	if err != nil {
+		return err
 	}
-	mode, reference, supplied := "none", "", false
-	for name, value := range mapping {
-		text, ok := value.(string)
-		if !ok {
-			return ErrMetricsScrapeConfigInvalid
-		}
-		switch name {
-		case "mode":
-			mode = text
-		case "token":
-			reference, supplied = text, true
-		default:
-			return ErrMetricsScrapeConfigInvalid
-		}
-	}
-	if mode != "none" && mode != "bearer" {
-		return ErrMetricsScrapeConfigInvalid
-	}
-	s.endpoint.Authentication = mode == "bearer"
-	if s.enabled && s.endpoint.Authentication {
-		id, valid := strings.CutPrefix(reference, "secret://")
-		if !supplied || !valid || !validApplicationSecretID(id) {
-			return ErrMetricsScrapeConfigInvalid
-		}
-		s.reference = reference
-	}
+	s.endpoint.Authentication, s.reference = auth, reference
 	return nil
 }
 
@@ -386,8 +276,8 @@ func observeMetricsScrape(ctx context.Context, phase int, version uint64, comple
 	switch err {
 	case ErrMetricsScrapeConfigInvalid, ErrMetricsAccessTokenInput, metricHTTP.ErrInvalid, metrics.ErrInvalid, metrics.ErrCapacity:
 		category, level, reason = 0, slog.LevelWarn, "invalid"
-	case ErrMetricsScrapeUnsupported:
-		category, level, reason = 1, slog.LevelWarn, "unsupported"
+	case ErrMetricsRemoteWriteConfigInvalid:
+		category, level, reason = 1, slog.LevelWarn, "remote_write_invalid"
 	case ErrMetricsScrapeDisabled:
 		category, level, reason = 2, slog.LevelWarn, "disabled"
 	case context.Canceled:

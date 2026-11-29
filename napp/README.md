@@ -1930,11 +1930,12 @@ grafana:
           token: secret://metrics/bearer
 ```
 
-enabled缺失默认false，只接受原生bool。export_mode默认scrape；未知值拒绝，
-活跃的remote_write或both返回ErrMetricsScrapeUnsupported，不能静默丢失主动推送责任。
-缺失观测段得到停用默认计划，显式null或错误容器类型拒绝。
-observability、prometheus、scrape和auth拒绝未知字段；已知identity、collectors、provisioning和remote_write子树
-在本入口只确认对象形状，其完整业务验证仍由对应消费者执行。
+`enabled` 缺失时停用，只接受布尔值。`export_mode` 支持 `scrape`、`remote_write` 和 `both`，默认 `scrape`。启用后，`remote_write` 仅推送，`both` 同时开放抓取和推送。抓取和推送计划共同校验整份出口配置，任一启用的出口配置无效时整份计划拒绝。
+缺失观测段得到停用默认计划。出口声明拒绝显式空值、错误容器和未知字段。`identity`、`collectors` 与 `provisioning` 的业务规则由对应消费者验证。
+
+`ConfigSnapshot.MetricsRemoteWrite` 固定同一配置代的 `prometheus.remote_write` 声明。启用时 `endpoint` 必填，必须使用 HTTPS。本地环境 `identity.environment: local` 允许 IPv4 回环或 `localhost` 使用 HTTP。地址禁止内联凭据、查询和片段。`auth` 支持 `none` 或 `bearer`。启用 Bearer 时，`Writer` 在准备阶段读取同代的 `secret://` 引用以确认可用，并在每次请求时继续读取原代的凭据副本。
+
+`Schedule` 返回推送运行预算。`interval_ms`、`request_timeout_ms`、`queue_capacity`、`max_batch_samples`、`retry_max_attempts`、`retry_backoff_ms` 与 `shutdown_drain_timeout_ms` 默认分别为 10000、3000、8、5000、1、500 和 3000。请求超时必须短于周期。采集期限沿用 `scrape.request_timeout_ms`。`Writer` 借用宿主 HTTP 客户端，宿主可把 `Schedule` 和同一指标 Reader 交给 `RemoteWriter.Start`。
 
 Endpoint交付独立元数据，包含Listener、可选Bind、Path、MaxConcurrentRequests、ReadTimeout和Authentication。
 listener只接受dedicated或web，默认dedicated；Bind省略为nil，出现时必须是IPv4或带方括号IPv6的字面IP:port，

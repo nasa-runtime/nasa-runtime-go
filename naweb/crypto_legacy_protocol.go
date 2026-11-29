@@ -13,8 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
-
-	"nasa/ncrypto"
 )
 
 // LegacyCryptoMediaType 是显式历史端点使用的 JSON 信封媒体类型。
@@ -42,10 +40,19 @@ type LegacyCryptoLimits struct {
 
 // LegacyAESKey 是兼容旧客户端的密钥句柄。复制句柄继续使用同一份额度。
 type LegacyAESKey struct {
-	state *legacyAESKeyState
+	state *legacyCryptoKeyState
 }
 
-type legacyAESKeyState struct {
+type legacyCryptoAlgorithm uint8
+
+const (
+	legacyCryptoAES legacyCryptoAlgorithm = iota
+	legacyCryptoRSA
+	legacyCryptoRSAAES
+)
+
+type legacyCryptoKeyState struct {
+	algorithm      legacyCryptoAlgorithm
 	material       string
 	notBefore      time.Time
 	expires        time.Time
@@ -53,19 +60,25 @@ type legacyAESKeyState struct {
 	used           atomic.Uint64
 }
 
-// LegacyAESProtocol 使用一个当前密钥和至多一个只读历史密钥处理 legacy-v1 信封。
-// 此协议以兼容历史客户端为目的。ECB 密文与明文响应头字段不提供认证或重放保护。
-type LegacyAESProtocol struct {
-	active   *legacyAESKeyState
-	previous *legacyAESKeyState
+// LegacyCryptoProtocol 使用一个当前密钥和至多一个只读历史密钥处理 legacy-v1 信封。
+// 此协议以兼容历史客户端为目的，信封与明文响应头字段不提供认证或重放保护。
+type LegacyCryptoProtocol struct {
+	active   *legacyCryptoKeyState
+	previous *legacyCryptoKeyState
 	limits   LegacyCryptoLimits
 }
 
-// LegacyAESExchange 持有已经打开本次请求的原密钥，用于封装同一次业务响应。
-type LegacyAESExchange struct {
-	key    *legacyAESKeyState
+// LegacyAESProtocol 是 NewLegacyAESProtocol 返回的 AES 兼容协议。
+type LegacyAESProtocol = LegacyCryptoProtocol
+
+// LegacyCryptoExchange 持有已经打开本次请求的原密钥，用于封装同一次业务响应。
+type LegacyCryptoExchange struct {
+	key    *legacyCryptoKeyState
 	limits LegacyCryptoLimits
 }
+
+// LegacyAESExchange 是 AES 兼容请求建立的原响应凭据。
+type LegacyAESExchange = LegacyCryptoExchange
 
 // DefaultLegacyCryptoLimits 返回普通 JSON 兼容端点的默认字节限制。
 //
@@ -105,7 +118,8 @@ func NewLegacyAESKey(material []byte, notBefore, expires time.Time, maxInvocatio
 		return nil, ErrLegacyCryptoConfig
 	}
 	return &LegacyAESKey{
-		state: &legacyAESKeyState{
+		state: &legacyCryptoKeyState{
+			algorithm:      legacyCryptoAES,
 			material:       string(material),
 			notBefore:      notBefore,
 			expires:        expires,
@@ -124,20 +138,40 @@ func NewLegacyAESKey(material []byte, notBefore, expires time.Time, maxInvocatio
 //
 // 返回：配置有效时返回可用协议；密钥重复、缺失或超限时拒绝。
 func NewLegacyAESProtocol(active, previous *LegacyAESKey, limits LegacyCryptoLimits) (*LegacyAESProtocol, error) {
-	if active == nil || active.state == nil || !limits.valid() {
+	if active == nil {
 		return nil, ErrLegacyCryptoConfig
 	}
-	protocol := &LegacyAESProtocol{
-		active: active.state,
-		limits: limits,
-	}
+	var historical *legacyCryptoKeyState
 	if previous != nil {
-		if previous.state == nil || active.state.material == previous.state.material {
+		if previous.state == nil {
 			return nil, ErrLegacyCryptoConfig
 		}
-		protocol.previous = previous.state
+		historical = previous.state
 	}
-	return protocol, nil
+	return newLegacyCryptoProtocol(active.state, historical, limits)
+}
+
+// newLegacyCryptoProtocol 冻结拥有相同协议算法的固定候选。
+//
+// 业务作用：无 kid 兼容协议只允许一个当前候选及一个有限历史候选。
+// 参数说明:
+//   - active：当前优先选择的原密钥状态。
+//   - previous：可选历史密钥状态。
+//   - limits：本次安装的固定单次上限。
+//
+// 返回：候选和资源合同有效时返回协议，重复密钥或不同算法配置拒绝。
+func newLegacyCryptoProtocol(active, previous *legacyCryptoKeyState, limits LegacyCryptoLimits) (*LegacyCryptoProtocol, error) {
+	if active == nil || !limits.valid() {
+		return nil, ErrLegacyCryptoConfig
+	}
+	if previous != nil && (previous.algorithm != active.algorithm || previous.material == active.material) {
+		return nil, ErrLegacyCryptoConfig
+	}
+	return &LegacyCryptoProtocol{
+		active:   active,
+		previous: previous,
+		limits:   limits,
+	}, nil
 }
 
 // valid 检查单次协议资源配置是否可用于有界解析。
@@ -164,7 +198,7 @@ func (limits LegacyCryptoLimits) valid() bool {
 		limits.MaxJSONDepth >= 1 && limits.MaxJSONDepth <= 128
 }
 
-// OpenRequest 打开一个严格的 AES 兼容请求信封。
+// OpenRequest 打开一个严格的 legacy-v1 请求信封。
 //
 // 业务作用：只在固定候选中解开完整业务 JSON，并为响应持有成功使用的原密钥。
 // 参数说明:
@@ -172,7 +206,7 @@ func (limits LegacyCryptoLimits) valid() bool {
 //   - now：本次开始处理时的系统时间，用于核对密钥有效期。
 //
 // 返回：成功返回独立的 JSON 字节和响应凭据；格式、额度或密文错误时均不返回明文。
-func (protocol *LegacyAESProtocol) OpenRequest(body []byte, now time.Time) ([]byte, *LegacyAESExchange, error) {
+func (protocol *LegacyCryptoProtocol) OpenRequest(body []byte, now time.Time) ([]byte, *LegacyCryptoExchange, error) {
 	if protocol == nil || protocol.active == nil || now.IsZero() {
 		return nil, nil, ErrLegacyCryptoConfig
 	}
@@ -180,25 +214,32 @@ func (protocol *LegacyAESProtocol) OpenRequest(body []byte, now time.Time) ([]by
 	if len(body) > limits.MaxRequestEnvelopeBytes {
 		return nil, nil, ErrLegacyCryptoLimit
 	}
-	fields, ok := legacyCryptoObject(body, "data")
-	if !ok || len(fields["data"]) < 2 || fields["data"][0] != '"' {
+	fields, ok := legacyCryptoObject(body, "data", "aes")
+	if !ok {
 		return nil, nil, ErrLegacyCryptoWire
 	}
-	var ciphertext string
-	if err := json.Unmarshal(fields["data"], &ciphertext); err != nil {
+	ciphertext, ok := legacyCiphertextText(fields["data"])
+	if !ok {
 		return nil, nil, ErrLegacyCryptoWire
 	}
-	if len(ciphertext) == 0 || len(ciphertext) > limits.MaxStringBytes || ((len(ciphertext)+3)/4)*3 > limits.MaxRequestCiphertextBytes {
+	var auxiliary string
+	if protocol.active.algorithm == legacyCryptoRSAAES {
+		auxiliary, ok = legacyCiphertextText(fields["aes"])
+		if !ok {
+			return nil, nil, ErrLegacyCryptoWire
+		}
+		if !limits.validRequestCiphertextLength(auxiliary) {
+			return nil, nil, ErrLegacyCryptoLimit
+		}
+	} else if _, present := fields["aes"]; present {
+		return nil, nil, ErrLegacyCryptoWire
+	}
+	if !limits.validRequestCiphertextLength(ciphertext) {
 		return nil, nil, ErrLegacyCryptoLimit
 	}
 	// 底层历史解密要求规范 Base64；错误拼写和其它解密失败使用相同的候选顺序与使用额度。
-	isBase64 := !strings.ContainsAny(ciphertext, "\r\n")
-	if isBase64 {
-		raw, err := base64.StdEncoding.Strict().DecodeString(ciphertext)
-		isBase64 = err == nil
-		clear(raw)
-	}
-	for _, key := range [...]*legacyAESKeyState{protocol.active, protocol.previous} {
+	isBase64 := isLegacyCiphertextBase64(ciphertext) && (auxiliary == "" || isLegacyCiphertextBase64(auxiliary))
+	for _, key := range [...]*legacyCryptoKeyState{protocol.active, protocol.previous} {
 		if key != protocol.active && (key == nil || !key.usableAt(now)) {
 			break
 		}
@@ -209,7 +250,7 @@ func (protocol *LegacyAESProtocol) OpenRequest(body []byte, now time.Time) ([]by
 		if !isBase64 {
 			continue
 		}
-		plaintext, err := ncrypto.DecryptAES(ciphertext, key.material)
+		plaintext, err := key.decrypt(ciphertext, auxiliary)
 		if err != nil {
 			continue
 		}
@@ -225,7 +266,7 @@ func (protocol *LegacyAESProtocol) OpenRequest(body []byte, now time.Time) ([]by
 			}
 			return nil, nil, ErrLegacyCryptoWire
 		}
-		return result, &LegacyAESExchange{
+		return result, &LegacyCryptoExchange{
 			key:    key,
 			limits: limits,
 		}, nil
@@ -233,7 +274,7 @@ func (protocol *LegacyAESProtocol) OpenRequest(body []byte, now time.Time) ([]by
 	return nil, nil, ErrLegacyCryptoWire
 }
 
-// SealResponse 将 BaseResponse 中的非空 data 写成历史 AES 密文。
+// SealResponse 将 BaseResponse 中的非空 data 写成历史协议密文。
 //
 // 业务作用：保持旧客户端的业务码及消息合同，响应沿用打开原请求的同一密钥。
 // 参数说明:
@@ -241,7 +282,7 @@ func (protocol *LegacyAESProtocol) OpenRequest(body []byte, now time.Time) ([]by
 //   - now：封装响应时的系统时间，用于复验密钥有效性。
 //
 // 返回：成功返回完整响应信封；结构、大小或加密失败时不交付部分响应或明文 data。
-func (exchange *LegacyAESExchange) SealResponse(body []byte, now time.Time) ([]byte, error) {
+func (exchange *LegacyCryptoExchange) SealResponse(body []byte, now time.Time) ([]byte, error) {
 	if exchange == nil || exchange.key == nil || now.IsZero() {
 		return nil, ErrLegacyCryptoConfig
 	}
@@ -259,6 +300,7 @@ func (exchange *LegacyAESExchange) SealResponse(body []byte, now time.Time) ([]b
 		return nil, ErrLegacyCryptoResponse
 	}
 	data := fields["data"]
+	var wrapped string
 	if len(data) != 0 && string(data) != "null" {
 		var compact bytes.Buffer
 		if err := json.Compact(&compact, data); err != nil {
@@ -269,7 +311,7 @@ func (exchange *LegacyAESExchange) SealResponse(body []byte, now time.Time) ([]b
 		if !exchange.key.begin(now) {
 			return nil, ErrLegacyCryptoKey
 		}
-		ciphertext, err := ncrypto.EncryptAES(compact.String(), exchange.key.material)
+		ciphertext, auxiliary, err := exchange.key.encrypt(compact.String())
 		if err != nil {
 			return nil, ErrLegacyCryptoResponse
 		}
@@ -277,14 +319,17 @@ func (exchange *LegacyAESExchange) SealResponse(body []byte, now time.Time) ([]b
 			return nil, ErrLegacyCryptoLimit
 		}
 		data = strconv.AppendQuote(nil, ciphertext)
+		wrapped = auxiliary
 	}
 	envelope, err := json.Marshal(struct {
 		Code int32           `json:"code"`
 		Msg  json.RawMessage `json:"msg,omitempty"`
+		AES  string          `json:"aes,omitempty"`
 		Data json.RawMessage `json:"data,omitempty"`
 	}{
 		Code: int32(code),
 		Msg:  msg,
+		AES:  wrapped,
 		Data: data,
 	})
 	if err != nil {
@@ -303,7 +348,7 @@ func (exchange *LegacyAESExchange) SealResponse(body []byte, now time.Time) ([]b
 //   - now：对应密码操作开始时读取的系统时刻。
 //
 // 返回：在有效时间内返回 true。
-func (key *legacyAESKeyState) usableAt(now time.Time) bool {
+func (key *legacyCryptoKeyState) usableAt(now time.Time) bool {
 	return (key.notBefore.IsZero() || !now.Before(key.notBefore)) && (key.expires.IsZero() || now.Before(key.expires))
 }
 
@@ -314,7 +359,7 @@ func (key *legacyAESKeyState) usableAt(now time.Time) bool {
 //   - now：操作发生时的系统时刻。
 //
 // 返回：密钥有效且尚有配额时扣减一项并返回 true。
-func (key *legacyAESKeyState) begin(now time.Time) bool {
+func (key *legacyCryptoKeyState) begin(now time.Time) bool {
 	if !key.usableAt(now) {
 		return false
 	}
@@ -327,6 +372,49 @@ func (key *legacyAESKeyState) begin(now time.Time) bool {
 			return true
 		}
 	}
+}
+
+// legacyCiphertextText 取得严格信封中的可解码文本。
+//
+// 业务作用：将 JSON null、缺席字段与明确的字符串区分开。
+// 参数说明:
+//   - raw：待核对的原 JSON 字段。
+//
+// 返回：字段为合法字符串时返回其值及 true。
+func legacyCiphertextText(raw json.RawMessage) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' {
+		return "", false
+	}
+	var text string
+	err := json.Unmarshal(raw, &text)
+	return text, err == nil
+}
+
+// validRequestCiphertextLength 在解码前检查外层文本长度和保守解码预算。
+//
+// 业务作用：防止密文或密钥包装超出单次协议的在场字节责任。
+// 参数说明:
+//   - text：标准 Base64 形式的历史密文文本。
+//
+// 返回：文本非空且满足两个上限时返回 true。
+func (limits LegacyCryptoLimits) validRequestCiphertextLength(text string) bool {
+	return len(text) > 0 && len(text) <= limits.MaxStringBytes && ((len(text)+3)/4)*3 <= limits.MaxRequestCiphertextBytes
+}
+
+// isLegacyCiphertextBase64 检查当前字段采用规范标准 Base64。
+//
+// 业务作用：让各历史算法以相同方式识别密文和包装文本。
+// 参数说明:
+//   - text：已通过资源边界的 Base64 字段。
+//
+// 返回：无换行且末位及填充编码合法时返回 true。
+func isLegacyCiphertextBase64(text string) bool {
+	if strings.ContainsAny(text, "\r\n") {
+		return false
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(text)
+	clear(raw)
+	return err == nil
 }
 
 // legacyCryptoObject 读取具有有限固定字段的单个 JSON 对象。

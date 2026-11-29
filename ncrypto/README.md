@@ -54,6 +54,8 @@ NC2 接受 Argon2id 内存 65536–131072 KiB、轮数 3–6、并行度 1–8�
 
 `EncryptAES` 使用兼容 ECB，CBC 便捷入口保留其兼容 IV 约定。`DecryptRSAPrivate`、`EncryptRSAPrivate` 和 `RSAAESSeal` 默认返回 `KindConfig`。受控迁移进程可用 `go build -tags legacy_rsa_private` 启用，继续采用各自的历史编码。私钥 type-1 包装由持有公钥的一方读取。
 
+`ValidateRSAPrivateKey` 读取 PKCS8 私钥格式和模数位数。`LegacyRSAPrivateOperationsEnabled` 用于装配时检查当前构建的实际兼容权限。
+
 默认构建可用 `DecryptRSAPublic` 和 `RSAAESOpen` 读取原有响应，也支持 RSA-OAEP 及签名验签。公钥读取沿用历史编码并验证原填充及 UTF-8；业务授权和响应来源校验由宿主负责。新应用载荷使用 NC2 或明确的认证加密协议。
 
 ## 资源与观测

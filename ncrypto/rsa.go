@@ -51,6 +51,30 @@ func parsePrivate(b64 string) (*rsa.PrivateKey, error) {
 	return k, nil
 }
 
+// ValidateRSAPrivateKey 检查历史服务使用的 RSA 私钥材料。
+//
+// 业务作用：在装配安全边界时核对私钥的编码、算法和最低模数长度，避免接收请求后才发现配置不可用。
+// 参数说明:
+//   - privateKeyB64：标准 Base64 编码的 PKCS8 私钥。
+//
+// 返回：成功时返回模数位数；编码、算法或模数不符合约定时返回固定配置错误。此步骤不执行私钥运算。
+func ValidateRSAPrivateKey(privateKeyB64 string) (int, error) {
+	key, err := parsePrivate(privateKeyB64)
+	if err != nil || key.N.BitLen() < 1024 {
+		return 0, errConfig("RSA 私钥必须是有效的 PKCS8 且模数至少 1024 位")
+	}
+	return key.N.BitLen(), nil
+}
+
+// LegacyRSAPrivateOperationsEnabled 报告当前构建是否允许显式旧 RSA 私钥运算。
+//
+// 业务作用：供路由或迁移进程在就绪前复验编译权限。
+// 参数说明: 无。
+// 返回：仅启用 legacy_rsa_private 构建标记时返回 true。
+func LegacyRSAPrivateOperationsEnabled() bool {
+	return legacyRSAPrivateEnabled
+}
+
 // blocksOf 按块大小切分;空输入也产 1 个(空)块 —— 对齐 Java rsaDoFinal 对空输入仍 doFinal(empty) 产 1 块
 // (否则空 payload 跨语言不一致:Go 输出空串、Java 输出 1 块)。
 func blocksOf(data []byte, block int) [][]byte {

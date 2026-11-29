@@ -190,6 +190,10 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 历史 AES ECB 信封没有协议级认证或重放保护。端点认证和授权由应用负责。Web 认证加密路由继续使用 modern-v2。
 
+### 历史 RSA 信封
+
+受控迁移可用 `NewLegacyRSAKey` 和 `NewLegacyRSAProtocol` 启用历史 RSA 或 RSA_AES 编解码。构建必须包含 `legacy_rsa_private`，密钥配置还须明确启用 `AllowPrivateOperations`。密钥采用标准 Base64 的 PKCS8 RSA 格式，模数至少 1024 位。RSA 请求只接受 `data`，RSA_AES 请求还要求有效的 `aes` 会话密钥包装。响应沿用打开请求的原私钥；RSA_AES 每次封装响应生成新的会话密钥。
+
 ## 同目录 OpenAPI
 
 `NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。

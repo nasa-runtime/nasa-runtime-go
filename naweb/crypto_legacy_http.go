@@ -60,7 +60,7 @@ func DefaultLegacyAESRuntimeConfig() LegacyAESRuntimeConfig {
 //
 // 返回：参数有效时返回运行时；缺失协议、无界或不足的容量返回配置错误。
 func NewLegacyAESRuntime(config LegacyAESRuntimeConfig) (*LegacyAESRuntime, error) {
-	if config.Protocol == nil || config.Protocol.active == nil ||
+	if config.Protocol == nil || config.Protocol.active == nil || config.Protocol.active.algorithm != legacyCryptoAES ||
 		config.MaxConcurrentRequests < 1 || config.MaxConcurrentRequests > 1024 ||
 		config.MaxRequestDuration < time.Millisecond || config.MaxRequestDuration > 24*time.Hour {
 		return nil, ErrLegacyCryptoConfig

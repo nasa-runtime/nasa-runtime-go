@@ -19,10 +19,11 @@ var (
 
 // ManagedRuntimeOptions 给一个命令代次配置固定目录容量、隔离规则和应用路径前缀。
 type ManagedRuntimeOptions struct {
-	MaxCommands int
-	Isolation   []IsolationRule
-	ContextPath string
-	Fallback    FallbackHandler
+	MaxCommands  int
+	Isolation    []IsolationRule
+	ContextPath  string
+	Fallback     FallbackHandler
+	CommandSlots []*CommandSlot
 }
 
 // ManagedRuntimeSnapshot 记录命令目录、真实在途活动以及两层退出证据。
@@ -43,6 +44,7 @@ type managedRuntimeState struct {
 	mu           sync.Mutex
 	limit        int
 	commands     map[managedCommandIdentity]*Command
+	slots        map[*commandSlotState]*Command
 	routes       *isolationTable
 	fallback     FallbackHandler
 	active       int
@@ -69,14 +71,15 @@ var managedCommandOwner *managedRuntimeState
 
 // StartManagedRuntime 业务作用：独占当前进程的命令目录并建立一个集中周期观测循环。
 // 参数说明：
-// - options：目录容量、固定隔离规则、上下文路径及本代全局终态处理器。容量为零使用 256。
+// - options：目录容量、固定隔离规则、上下文路径、终态处理器及启动代码槽。容量为零使用 256。
 // 返回：当前代唯一 owner。已有独立命令、隔离配置或另一代尚未实际退出时拒绝。
 func StartManagedRuntime(options ManagedRuntimeOptions) (*ManagedRuntime, error) {
 	limit := options.MaxCommands
 	if limit == 0 {
 		limit = 256
 	}
-	if limit < 1 || limit > 4096 || len(options.Isolation) > limit || len(options.ContextPath) > 512 ||
+	if limit < 1 || limit > 4096 || len(options.Isolation) > limit || len(options.CommandSlots) > limit ||
+		len(options.ContextPath) > 512 ||
 		options.ContextPath != "" && !strings.HasPrefix(options.ContextPath, "/") {
 		return nil, ErrManagedConfiguration
 	}
@@ -89,15 +92,10 @@ func StartManagedRuntime(options ManagedRuntimeOptions) (*ManagedRuntime, error)
 	if err != nil {
 		return nil, ErrManagedConfiguration
 	}
-	registryMu.Lock()
-	if managedCommandOwner != nil || len(registry) != 0 || isolation.Load() != nil || globalFallback.Load() != nil {
-		// 旧目录、独立规则或未完成退役仍有权使用现有入口，不能隐式收编或换代。
-		registryMu.Unlock()
-		return nil, ErrManagedConflict
-	}
 	state := &managedRuntimeState{
 		limit:        limit,
 		commands:     make(map[managedCommandIdentity]*Command),
+		slots:        make(map[*commandSlotState]*Command),
 		routes:       table,
 		fallback:     options.Fallback,
 		stop:         make(chan struct{}),
@@ -105,13 +103,46 @@ func StartManagedRuntime(options ManagedRuntimeOptions) (*ManagedRuntime, error)
 		observerDone: make(chan struct{}),
 		done:         make(chan struct{}),
 	}
+	slots, err := state.prepareSlots(options.CommandSlots)
+	if err != nil {
+		return nil, err
+	}
+	registryMu.Lock()
+	if managedCommandOwner != nil || len(registry) != 0 || isolation.Load() != nil || globalFallback.Load() != nil {
+		// 旧目录、独立规则或未完成退役仍有权使用现有入口，不能隐式收编或换代。
+		registryMu.Unlock()
+		return nil, ErrManagedConflict
+	}
+	var construction *managedActivity
+	if len(slots) != 0 {
+		// 启动槽的同步登记日志也属于原代，先接纳此责任再公布整个命令目录。
+		construction, _ = state.admit()
+	}
 	// 规则完整后与命令目录一起安装，在线请求只能取得已经固定完整的本代隔离表。
 	table.owner = state
+	for slot := range state.slots {
+		slot.hasManaged = true
+	}
+	registry = slots
 	managedCommandOwner = state
 	isolation.Store(&isolationState{table: table})
 	registryMu.Unlock()
 	go state.observe()
 	go state.retire()
+	if construction != nil {
+		defer construction.release()
+		complete := false
+		defer func() {
+			if !complete {
+				// 构造观察异常退出后宿主拿不到代次，原后台收尾仍要永久撤销已安装目录。
+				state.stopAdmission()
+			}
+		}()
+		for _, command := range slots {
+			command.observeCreated()
+		}
+		complete = true
+	}
 	return &ManagedRuntime{state: state}, nil
 }
 
@@ -142,18 +173,9 @@ func (s *managedRuntimeState) register(options Options) (*Command, *managedActiv
 	if managedCommandOwner != s {
 		return nil, nil, ErrManagedClosed
 	}
-	if options.Group == "" {
-		options.Group = "default"
-	}
-	if options.Name == "" || len(options.Name) > 128 || strings.TrimSpace(options.Name) != options.Name ||
-		len(options.Group) > 128 || strings.TrimSpace(options.Group) != options.Group ||
-		options.MaxConcurrent < 0 || options.MaxConcurrent > 65_536 ||
-		options.Timeout < 0 || options.Timeout > time.Hour {
-		return nil, nil, ErrManagedConfiguration
-	}
-	identity := managedCommandIdentity{
-		name:  options.Name,
-		group: options.Group,
+	identity, err := fixedCommandIdentity(&options)
+	if err != nil {
+		return nil, nil, err
 	}
 	if _, duplicate := s.commands[identity]; duplicate || len(s.commands) >= s.limit {
 		return nil, nil, ErrManagedDirectory
@@ -372,6 +394,7 @@ func (s *managedRuntimeState) retire() {
 		// 全部正文、构造与观察完成后，先注销命令再允许其它代次安装。
 		registry = nil
 		clear(s.commands)
+		clear(s.slots)
 		s.routes.commands.Clear()
 		s.fallback = nil
 		isolation.Store(nil)

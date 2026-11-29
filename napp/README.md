@@ -207,6 +207,8 @@ hystrix:
 
 宿主可用 `HystrixPlan.WithFallback(handler)` 从当前计划创建带终态响应回调的新计划。它只为 HTTP 并发拒绝或等待超时生成响应，并随实际运行代次一起退役。
 
+`HystrixPlan.WithCommandSlots(slots...)` 在启动时装配宿主明确选定的代码命令。代码槽和配置命令共享目录容量，身份冲突时应用保持关闭。宿主可在应用开放后用 `slot.Get()` 取得本代实例。
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

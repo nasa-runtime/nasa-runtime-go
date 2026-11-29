@@ -38,6 +38,8 @@
 
 受管应用通过 `ManagedRuntimeOptions.Fallback` 固定本代终态处理器，独立部署可用 `InstallGlobalFallback` 单次安装进程级处理器。间接调用需要传递回调收到的 context，全局链再次进入自身时使用内置响应。全局回调异常时同样使用内置响应。Dashboard 的降级统计独立于主请求数、延迟和 TPS。
 
+`NewCommandSlot` 保存固定命令声明。`ManagedRuntimeOptions.CommandSlots` 在启动时整体检查并装配代码命令，供 `slot.Get()` 取得当前代实例。一个代次只创建一个槽实例，已绑定过受管代的槽在两代之间拒绝执行。旧命令在新代安装后仍保持关闭。首次用于独立模式的槽复用一个进程级命令。
+
 独立命令的 `Command.Stop()` 通知自己的周期日志任务停止，`WaitLogs(ctx)` 可重复等待该任务和停止、完成事件实际退出。受管命令的 `WaitLogs(ctx)` 观察原代集中任务，整体排干由运行时负责。滚动响应结果统计反映等待者观察，真实执行并发单独计量。指标流的接入见 [stream.go](stream.go)，管理端点应由宿主限制访问。
 
 `StreamHandler()` 立即输出首轮 SSE，随后每秒采样。响应必须支持 `FlushError` 或 `http.Flusher`，允许最多 64 层 `Unwrap`；不支持时返回 500。编码失败、短写、写入或刷新错误终止整个连接循环，不在失败连接上继续采样。主动取消不记 ERROR；期限耗尽、刷新不支持和 I/O 失败为 WARN，编码或异常退出为 ERROR。固定故障类别限频，后续完整输出记录 INFO 健康观察和抑制数；该观察不表示旧连接重试成功。普通连接开关仅 DEBUG，日志仅带 stream_id 和有限原因，不带请求路径、配置名称或原始错误。

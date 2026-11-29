@@ -37,6 +37,20 @@ func (p *HystrixPlan) WithFallback(handler hystrix.FallbackHandler) (*HystrixPla
 	return &candidate, nil
 }
 
+// WithCommandSlots 业务作用：将宿主显式选择的代码槽纳入应用启动目录，提前核对固定命令额度。
+// 参数说明：
+// - slots：代码定义的命令声明。其原分组和名称要与同一代的其它声明相容。
+// 返回：固定目录副本；停用、重复声明或超出命令容量时拒绝。实际目录同名冲突在准备时中止。
+func (p *HystrixPlan) WithCommandSlots(slots ...*hystrix.CommandSlot) (*HystrixPlan, error) {
+	if p == nil || !p.enabled || p.options.CommandSlots != nil || len(slots) == 0 ||
+		len(slots) > p.options.MaxCommands-len(p.commands) {
+		return nil, ErrHystrixPlan
+	}
+	candidate := *p
+	candidate.options.CommandSlots = slices.Clone(slots)
+	return &candidate, nil
+}
+
 // HystrixPlan 业务作用：从启动配置选择是否安装独占 Hystrix 代次，按明确的字段类型冻结其配置。
 // 参数说明：
 // - ctx：原配置读取及规则准备的期限。

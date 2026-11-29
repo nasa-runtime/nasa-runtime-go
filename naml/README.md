@@ -564,6 +564,8 @@ Prepare 的顺序是：读取必需主文件并裁决唯一 profile → 在私�
 
 启用 `ImportPolicy.AllowNacos` 且提供 `FileConfigOptions.RemoteImports` 后，`Finish` 在复验引导证据后通过宿主读取同一计划的远端原文。远端文档与本地文件及通配组按原声明位置合并，共用来源数量、内容字节及解析节点预算。声明身份、明确格式、必需来源或控制段不满足时拒绝整个候选。宿主负责远端读取的连接、权限、传输预算与版本管理。`Revalidate` 和 `WatchPlan` 只处理文件及目录证据，远端材料的观察身份记录在 `SourceFingerprint`。
 
+宿主在准备后才选择远端连接时，可使用 `PrepareRemote` 保留已授权但尚未绑定适配器的声明，按需用 `PrependRemoteImports` 加入同次引导的前置声明，在 `FinishRemote` 绑定实际读取能力。前置声明占用原有总预算。有远端声明时，准备成功仍须提供读取能力才可完成候选。
+
 Prepared.Select 在同一私有引导树上执行选择性求值，完整输入结构仍受 Resolver 限额约束，未请求部分不是完整业务配置。环境覆盖的字面量身份在选择和完成阶段都保留；环境值中的 `${...}` 不会被再次执行。Select 不重新读取文件，不能代替 Finish 的来源资格检查。Prepared.Imports 显式提供不可变计划，不允许替换内部声明。
 
 需要读取可选控制字段时，使用 `Prepared.SelectPresent(ctx, []string{"yml", "nacos", "secret_providers"})`。它仅省略本身不存在的请求，显式 `null` 仍保留，存在字段的语法、权限、类型或缺失依赖仍会使整次选择失败。所有请求路径先完整校验，沿用4096项/2MiB路径预算；即使全部缺失，完整输入树仍接受结构和容量检查。它同样不读取导入文件，也不授予新来源权限。原 Select 对缺失请求继续返回 Unresolved。

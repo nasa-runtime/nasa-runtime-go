@@ -13,6 +13,78 @@ import (
 // 调用支持并发，整组读取失败时返回错误，读取额度和真实资源退出由实现负责。
 type RemoteImportSource func(context.Context, *ImportPlan) ([]RemoteImportDocument, error)
 
+// RemoteImportDeclaration 声明宿主从可信引导段取得的远端导入，可在文件导入前补入既有计划。
+type RemoteImportDeclaration struct {
+	DataID        string
+	Group         string
+	FileExtension string
+	Optional      bool
+}
+
+// PrependRemoteImports 业务作用：为同次引导证据追加优先排列的远端声明，统一应用已冻结的宿主权限和总预算。
+// 参数说明：
+// - ctx：逐声明校验及交付前的取消和期限。
+// - declarations：按原顺序提供的远端声明，调用期间保持稳定，空分组及格式沿用适配器默认值。
+// 返回：独立准备句柄，原来的导入整体后移。权限、语法或总预算不满足时拒绝，不读取来源。
+func (p *PreparedFileConfig) PrependRemoteImports(ctx context.Context, declarations []RemoteImportDeclaration) (*PreparedFileConfig, error) {
+	if ctx == nil || p == nil || p.loader == nil || p.files == nil || p.imports == nil {
+		return nil, &ConfigError{kind: Invalid}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(declarations) == 0 {
+		return p, nil
+	}
+	l := p.loader
+	planner := l.planner
+	// 前置来源占用同一声明和文本预算，不能绕过已经应用到 yml.imports 的宿主权限。
+	if !planner.policy.AllowNacos {
+		return nil, &ConfigError{kind: Denied}
+	}
+	report := p.imports.report
+	if len(declarations) > planner.options.Declarations-report.Declarations {
+		return nil, &ConfigError{kind: Limit}
+	}
+	report.Declarations += len(declarations)
+	entries := make([]ImportEntry, 0, report.Declarations)
+	for _, declaration := range declarations {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		fields := map[string]any{
+			"nacos":    declaration.DataID,
+			"optional": declaration.Optional,
+		}
+		if declaration.Group != "" {
+			fields["group"] = declaration.Group
+		}
+		if declaration.FileExtension != "" {
+			fields["file_extension"] = declaration.FileExtension
+		}
+		entry, err := planner.parseImport(fields, &report)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	imports := &ImportPlan{
+		entries: append(entries, p.imports.entries...),
+		report:  report,
+	}
+	files, err := newFileImportLoader(l.profile.batch.files.root, l.profile.batch.plan, imports, l.options, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	prepared := *p
+	prepared.imports = imports
+	prepared.files = files
+	return &prepared, nil
+}
+
 // RemoteImportDocument 携带远端读取的原位置、身份、宿主声明格式和同次原始正文。
 type RemoteImportDocument struct {
 	ImportIndex int

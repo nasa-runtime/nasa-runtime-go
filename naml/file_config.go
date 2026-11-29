@@ -153,6 +153,23 @@ func NewFileConfigLoader(root *os.Root, environment *Environment, options FileCo
 // - ctx：来源读取、环境覆盖、选择性求值及交付前复验的取消和期限。
 // 返回：可显式选择引导字段的私有准备结果；不读取导入文件，不执行完整业务求值或应用配置。
 func (l *FileConfigLoader) Prepare(ctx context.Context) (result *PreparedFileConfig, err error) {
+	return l.prepare(ctx, false)
+}
+
+// PrepareRemote 业务作用：保留尚待宿主绑定读取能力的远端声明，以便宿主先裁决引导开关及连接参数。
+// 参数说明：
+// - ctx：引导来源读取、选择性求值、计划冻结及本地复验的取消和期限。
+// 返回：同次来源证据绑定的计划，仍按构造时的 ImportPolicy 拒绝未授权声明，不发出远端请求。
+func (l *FileConfigLoader) PrepareRemote(ctx context.Context) (*PreparedFileConfig, error) {
+	return l.prepare(ctx, true)
+}
+
+// prepare 业务作用：共享本地证据准备及导入声明冻结，保持普通入口与分阶段远端入口使用一致的权限。
+// 参数说明：
+// - ctx：引导读取及本地复验的取消和期限。
+// - pendingRemote：允许计划保留尚未绑定读取能力的远端声明，由宿主显式选择。
+// 返回：已复验的引导证据和导入计划；普通入口没有适配器时拒绝任何远端声明。
+func (l *FileConfigLoader) prepare(ctx context.Context, pendingRemote bool) (result *PreparedFileConfig, err error) {
 	if l == nil || l.profile == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
@@ -184,7 +201,7 @@ func (l *FileConfigLoader) Prepare(ctx context.Context) (result *PreparedFileCon
 	if err != nil {
 		return nil, err
 	}
-	files, err := newFileImportLoader(l.profile.batch.files.root, l.profile.batch.plan, imports, l.options, l.remote != nil)
+	files, err := newFileImportLoader(l.profile.batch.files.root, l.profile.batch.plan, imports, l.options, pendingRemote || l.remote != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +246,19 @@ func (p *PreparedFileConfig) SelectPresent(ctx context.Context, paths []string) 
 // 参数说明：
 // - ctx：引导资格、来源获取、求值和最终复验边界的取消和期限。
 // 返回：按本句柄保护策略交付完整候选；主文件或任一 profile 候选已知变化均拒绝，不重新解释 imports 或以新引导替换旧材料。
-func (p *PreparedFileConfig) Finish(ctx context.Context) (result *FileConfig, err error) {
+func (p *PreparedFileConfig) Finish(ctx context.Context) (*FileConfig, error) {
+	if p == nil || p.loader == nil {
+		return nil, &ConfigError{kind: Invalid}
+	}
+	return p.FinishRemote(ctx, p.loader.remote)
+}
+
+// FinishRemote 业务作用：用宿主在引导裁决后选定的读取能力完成固定计划，共用本地资格门禁。
+// 参数说明：
+// - ctx：来源获取、候选装配与复验的取消和期限。
+// - source：适配该冻结计划的读取能力；没有远端声明时不调用，存在远端声明时不得为 nil。
+// 返回：完整候选；权限、证据或任一来源失败时不交付部分材料。
+func (p *PreparedFileConfig) FinishRemote(ctx context.Context, source RemoteImportSource) (result *FileConfig, err error) {
 	if p == nil || p.loader == nil || p.files == nil || p.base == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
@@ -243,8 +272,12 @@ func (p *PreparedFileConfig) Finish(ctx context.Context) (result *FileConfig, er
 	}
 	var remote []RemoteImportDocument
 	if p.files.remoteCount > 0 {
+		// 远端声明只冻结身份，缺少宿主读取能力时不能以空返回跳过可选或必需来源。
+		if source == nil {
+			return nil, &ConfigError{kind: Unsupported}
+		}
 		// 先确认原引导资格再调用宿主读取，远端材料取得后仍用完全相同的本地计划复验。
-		received, err := l.remote(ctx, p.imports)
+		received, err := source(ctx, p.imports)
 		if err != nil {
 			return nil, err
 		}

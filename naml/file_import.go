@@ -72,14 +72,14 @@ func NewFileImportLoader(root *os.Root, base []FileInput, imports *ImportPlan, o
 	return newFileImportLoader(root, base, imports, options, false)
 }
 
-// newFileImportLoader 业务作用：为已配置宿主来源的引导过程冻结本地读取计划和远端声明容量。
+// newFileImportLoader 业务作用：为宿主授权的引导过程冻结本地读取计划和远端声明容量。
 // 参数说明：
 // - root：宿主已打开的根能力。
 // - base：固定主文件和 profile 基线。
 // - imports：已用宿主来源策略验证的原导入声明。
 // - options：共同合并及文件读取预算。
-// - allowRemote：当前引导加载器是否持有宿主远端适配器。
-// 返回：无 I/O 的完整计划。远端条目只有宿主已交付外部来源能力并计入预算后才允许。
+// - allowRemote：是否允许当前阶段保留已授权、完成时由宿主适配器实际读取的远端声明。
+// 返回：无 I/O 的完整计划。远端条目也必须计入来源预算。
 func newFileImportLoader(root *os.Root, base []FileInput, imports *ImportPlan, options FileImportOptions, allowRemote bool) (result *FileImportLoader, err error) {
 	defer func() {
 		if err != nil {

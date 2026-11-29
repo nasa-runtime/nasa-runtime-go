@@ -155,6 +155,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 `NewParticipantResult` 用原命令 ID 派生与协调器一致的结果事件 ID，并检查各阶段允许的终态。`ALREADY_TERMINAL` 需要携带实际的正向终态，其余结果不携带该字段。`OutboxEvent` 生成 `saga.result` 事件，沿用原租户和 Saga 聚合身份。`DecodeParticipantResult` 在重投前复验同一事件身份并保留存储原文。业务效果和结果事件应在参与方的同源事务中提交。
 
+`NewParticipantResultPublisher` 将结果 Outbox 绑定到固定协调服务与本参与方结果凭据。它在 `/results` 原样签名并发送持久正文，复用同一个事件 ID，每次尝试使用新的 nonce。`Committed` 和 `Duplicate` 都确认原结果。协议明确拒绝时交给 Outbox 的终止处理，网络中断、临时拒绝和收据不明时保留原事件继续投递。
+
 ## 签名流程定义
 
 `NewDefinitionArtifact(spec, maximum)` 使用租户、发布主体、流程名称、定义版本和有序步骤构造不可变制品。`maximum` 为规范 JSON 原文的字节上限。所有步骤都声明独立的执行主体、补偿能力、取消方式、执行期限和迟到成功策略。不可补偿的步骤位于末尾。可能产生未知结果的外部步骤同时声明解决方式和总期限。

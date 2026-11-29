@@ -158,8 +158,26 @@ func NewHTTPTransport(config HTTPTransportConfig) (*HTTPTransport, error) {
 // - traceparent：可选合法 W3C v00 上下文，不进入 HMAC 正文。
 // 返回：完整 2xx 响应；本地拒绝为 NotSent，网络/读取失败为 Unknown，明确 HTTP 拒绝仅描述本次尝试。
 func (t *HTTPTransport) Exchange(budget *nabudget.RequestBudget, method, route string, body []byte, traceparent string) (HTTPResponse, error) {
+	response, err := t.exchange(budget, method, route, body, traceparent, "")
+	if err != nil {
+		return HTTPResponse{}, err
+	}
+	return response, nil
+}
+
+// exchange 业务作用：共享 HTTP 认证、容量和读取路径，并为持久投递保留明确的非成功收据原文。
+// 参数说明：
+// - budget：调用方冻结的总预算。
+// - method：固定请求方法。
+// - route：已校验的相对路由。
+// - body：需要签名及发送的原字节。
+// - traceparent：可选合法 W3C 上下文。
+// - eventID：已复验的持久事件身份，为空时不设置 Saga 事件头。
+// 返回：完整响应与其尝试分类；无法完整读取时保留 Unknown，不提供部分正文。
+func (t *HTTPTransport) exchange(budget *nabudget.RequestBudget, method, route string, body []byte, traceparent, eventID string) (HTTPResponse, error) {
 	if t == nil || t.capacity == nil || budget == nil || budget.Context() == nil ||
-		(method != http.MethodGet && method != http.MethodPost) || traceparent != "" && !validTraceparent(traceparent) {
+		(method != http.MethodGet && method != http.MethodPost) || traceparent != "" && !validTraceparent(traceparent) ||
+		eventID != "" && !validStructured(eventID) {
 		return HTTPResponse{}, httpLocalFailure(ErrHTTPConfiguration)
 	}
 	child, err := budget.Child(t.timeout)
@@ -193,6 +211,9 @@ func (t *HTTPTransport) Exchange(budget *nabudget.RequestBudget, method, route s
 	if traceparent != "" {
 		request.Header.Set("traceparent", traceparent)
 	}
+	if eventID != "" {
+		request.Header.Set("x-saga-event-id", eventID)
+	}
 	// 签名与拷贝也消耗总预算；耗尽后不能仅因网络阶段尚未开始就重新授予时长。
 	if err := child.Check(); err != nil {
 		return HTTPResponse{}, httpLocalFailure(err)
@@ -219,14 +240,15 @@ func (t *HTTPTransport) Exchange(budget *nabudget.RequestBudget, method, route s
 	if err := child.Check(); err != nil {
 		return HTTPResponse{}, httpUnknownFailure(response.StatusCode, err)
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return HTTPResponse{}, httpStatusFailure(response.StatusCode)
-	}
-	return HTTPResponse{
+	complete := HTTPResponse{
 		status:  response.StatusCode,
 		headers: response.Header.Clone(),
 		body:    encoded,
-	}, nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return complete, httpStatusFailure(response.StatusCode)
+	}
+	return complete, nil
 }
 
 // Close 业务作用：停止新交换并等待真实在途读取退出，不把关闭等待超时当作资源已排干。

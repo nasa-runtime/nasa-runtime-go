@@ -334,8 +334,16 @@ func (c HTTPClient) GoString() string {
 // - response：已完整读取并有界保存的传输响应。
 // 返回：状态为 200 且 Content-Type 唯一并声明 application/json 时为 true。
 func jsonResponse(response HTTPResponse) bool {
-	values := response.headers.Values("Content-Type")
-	if response.status != http.StatusOK || len(values) != 1 {
+	return response.status == http.StatusOK && hasSagaJSONContentType(response.headers)
+}
+
+// hasSagaJSONContentType 业务作用：让成功投影和确定拒绝收据共用同一 JSON 媒体类型合同。
+// 参数说明：
+// - headers：完整有界响应的原始头。
+// 返回：只有唯一 application/json 响应头且字符集合法时为真。
+func hasSagaJSONContentType(headers http.Header) bool {
+	values := headers.Values("Content-Type")
+	if len(values) != 1 {
 		return false
 	}
 	media, params, err := mime.ParseMediaType(values[0])

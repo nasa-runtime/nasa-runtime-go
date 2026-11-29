@@ -22,6 +22,8 @@ type FileConfigSource struct {
 	authority         map[string]any
 	nacos             bool
 	remote            naml.RemoteImportSource
+	nacosRPC          *nanacos.ConfigRPC
+	nacosPlan         *configboot.NacosImportPlan
 	application       map[string]any
 	id                uint64
 	faults            [3][8]nalog.EventGate
@@ -43,7 +45,7 @@ type FileConfigCandidate struct {
 // - loader：宿主已固定根、环境、profile、权限及容量的加载器，借入根必须覆盖全部实际调用期间。
 // 返回：冻结来源实例和完整初始候选；失败时两者均为空，不启动监听或应用资源。
 func NewFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader) (*FileConfigSource, *FileConfigCandidate, error) {
-	return newFileConfigSource(ctx, loader, false, nil)
+	return newFileConfigSource(ctx, loader, false, nil, nil)
 }
 
 // NacosConfigClientFactory 用已通过本地权威门禁的连接参数借入配置客户端。
@@ -57,7 +59,21 @@ type NacosConfigClientFactory func(context.Context, configboot.NacosBootstrap) (
 // - connect：启用且本地引导证据有效后借入客户端的回调，客户端必须覆盖来源实际调用期间。
 // 返回：可以交给应用重载器的来源实例和完整候选；启动失败时两者均为空，停用时只装配本地来源。
 func NewNacosFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader, connect NacosConfigClientFactory) (*FileConfigSource, *FileConfigCandidate, error) {
-	return newFileConfigSource(ctx, loader, true, connect)
+	return newFileConfigSource(ctx, loader, true, connect, nil)
+}
+
+// NacosConfigRPCFactory 用本地确立的连接选项借入原生 Nacos 配置会话。
+// 回调负责宿主授权和会话寿命，停用时不会被调用。
+type NacosConfigRPCFactory func(context.Context, configboot.NacosBootstrap) (*nanacos.ConfigRPC, error)
+
+// NewNacosRPCFileConfigSource 业务作用：从同一原生配置会话取得启动与后续配置，绑定冻结引用到应用来源。
+// 参数说明：
+// - ctx：本次引导检查、借入会话与实际首拉的取消和期限。
+// - loader：由宿主固定引导文件、环境及来源权限的加载器。
+// - connect：用本地连接配置取得已登记的原生会话，会话须覆盖来源和观察者的实际寿命。
+// 返回：固定来源和完整首拉候选；停用时只读取本地配置，任一失败时不交付实例。
+func NewNacosRPCFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader, connect NacosConfigRPCFactory) (*FileConfigSource, *FileConfigCandidate, error) {
+	return newFileConfigSource(ctx, loader, true, nil, connect)
 }
 
 // newFileConfigSource 业务作用：在首拉之前固定同次引导合同并建立独立的初始观察。
@@ -66,8 +82,9 @@ func NewNacosFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader
 // - loader：受信来源加载器。
 // - strictNacos：是否按本地 Nacos 开关执行严格远端引导。
 // - connect：仅供已启用的严格引导借入客户端，来源取得后由同一实例复用。
+// - connectRPC：借入原生配置会话及其身份，用于冻结读取和后续订阅。
 // 返回：独立来源及完整初始候选；未通过任何门禁的来源不会交给应用。
-func newFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader, strictNacos bool, connect NacosConfigClientFactory) (result *FileConfigSource, candidate *FileConfigCandidate, err error) {
+func newFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader, strictNacos bool, connect NacosConfigClientFactory, connectRPC NacosConfigRPCFactory) (result *FileConfigSource, candidate *FileConfigCandidate, err error) {
 	source := &FileConfigSource{
 		loader: loader,
 		nacos:  strictNacos,
@@ -101,7 +118,7 @@ func newFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader, str
 		if err := boot.ValidateConnectionEnabled(); err != nil {
 			return nil, nil, err
 		}
-		if connect == nil {
+		if connect == nil && connectRPC == nil {
 			return nil, nil, ErrConfigSourceInvalid
 		}
 		// 应用启动约束必须来自本地主文件和 profile，不能由首拉材料改变。
@@ -111,8 +128,26 @@ func newFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader, str
 		}
 		source.application = selected.Values()
 		defaults := boot.ImportDefaults()
+		if connectRPC != nil {
+			source.nacosPlan, err = configboot.NewNacosImportPlan(prepared.Imports(), defaults)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 		source.remote = func(ctx context.Context, plan *naml.ImportPlan) ([]naml.RemoteImportDocument, error) {
 			// FinishRemote 在进入回调前复验原引导身份，避免为已失效计划借入连接。
+			if connectRPC != nil {
+				client, err := connectRPC(ctx, boot)
+				if err != nil {
+					return nil, err
+				}
+				read, err := configboot.NewNacosRPCImportSource(client, defaults)
+				if err != nil {
+					return nil, err
+				}
+				source.nacosRPC, source.remote = client, read
+				return read(ctx, plan)
+			}
 			client, err := connect(ctx, boot)
 			if err != nil {
 				return nil, err
@@ -153,11 +188,36 @@ func (s *FileConfigSource) Load(ctx context.Context) (result *FileConfigCandidat
 	defer func() {
 		s.observeConfigSource(1, result != nil, err)
 	}()
-	if ctx == nil || s.loader == nil || s.authority == nil {
+	if ctx == nil {
 		return nil, ErrConfigSourceInvalid
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	prepared, err := s.prepareCurrent(ctx)
+	if err != nil {
+		return nil, err
+	}
+	loaded, err := s.finish(ctx, prepared)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &FileConfigCandidate{
+		source: s,
+		config: loaded,
+	}, nil
+}
+
+// prepareCurrent 业务作用：在任何后续读取或新增订阅前核对启动冻结的导入、连接和应用权威。
+// 参数说明：
+// - ctx：本地准备和固定声明比较的取消与期限。
+// 返回：同一权限下已准备的本地证据，任何合法权威变化均要求重启。
+func (s *FileConfigSource) prepareCurrent(ctx context.Context) (*naml.PreparedFileConfig, error) {
+	if ctx == nil || s.loader == nil || s.authority == nil {
+		return nil, ErrConfigSourceInvalid
 	}
 	prepared, _, err := s.prepare(ctx)
 	if err != nil {
@@ -201,17 +261,22 @@ func (s *FileConfigSource) Load(ctx context.Context) (result *FileConfigCandidat
 			return nil, ErrConfigSourceRestartRequired
 		}
 	}
-	loaded, err := s.finish(ctx, prepared)
-	if err != nil {
+	return prepared, nil
+}
+
+// WatchNacos 业务作用：在应用首拉使用的原生会话上订阅已冻结的同一有序来源。
+// 参数说明：
+// - ctx：订阅就绪以及后续整组观察的取消上下文。
+// 返回：与启动范围一致的完整观察者；未使用原生会话的来源返回 ErrConfigSourceInvalid，宿主须关闭返回的观察者。
+func (s *FileConfigSource) WatchNacos(ctx context.Context) (*nanacos.ConfigBundleWatch, error) {
+	if s == nil || s.nacosRPC == nil || s.nacosPlan == nil {
+		return nil, ErrConfigSourceInvalid
+	}
+	// 重新登记具有远端副作用，只有本地权威仍与启动相同才可在该会话上建立监听。
+	if _, err := s.prepareCurrent(ctx); err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return &FileConfigCandidate{
-		source: s,
-		config: loaded,
-	}, nil
+	return s.nacosRPC.WatchMany(ctx, s.nacosPlan.References())
 }
 
 // prepare 业务作用：按启动时选定的来源方式重新取得本轮引导证据。

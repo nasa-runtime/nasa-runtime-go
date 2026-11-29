@@ -14,4 +14,6 @@
 
 启用时先调用返回引导值的 `ValidateConnectionEnabled`，由宿主建立与配置作用域一致的客户端，再用 `NewNacosImportSource(client, boot.ImportDefaults())` 构造读取来源。将它交给同次准备结果的 `FinishRemote`。关闭时直接调用 `Finish`。已知文件证据过期时，完成阶段先拒绝，再决定是否读取远端。
 
+宿主持有已登记的 gRPC 会话时使用 `NewNacosRPCImportSource`。通过订阅已取得完整配置组时，`NacosImportPlan.RemoteDocuments` 可用相同的身份、顺序、格式和缺席规则把原文关联回原声明位置。
+
 [有界配置解析](../naml/README.md) · [Nacos 配置读取](../nanacos/README.md)

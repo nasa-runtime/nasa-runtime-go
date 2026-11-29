@@ -52,28 +52,74 @@ func NewNacosImportSource(client *nanacos.ConfigClient, defaults NacosImportDefa
 	if client == nil {
 		return nil, ErrNacosImportPlan
 	}
+	return nacosImportSource(client.FetchMany, defaults), nil
+}
+
+// NewNacosRPCImportSource 业务作用：通过已经登记的原生 Nacos 会话按冻结声明取得混合装配材料。
+// 参数说明：
+// - client：宿主已取得且在全部装配期间保持有效的原生配置会话。
+// - defaults：本地引导确定的分组和正文格式。
+// 返回：从原会话读取整组并验证位置的适配器；nil 会话拒绝。
+func NewNacosRPCImportSource(client *nanacos.ConfigRPC, defaults NacosImportDefaults) (naml.RemoteImportSource, error) {
+	if client == nil {
+		return nil, ErrNacosImportPlan
+	}
+	return nacosImportSource(client.FetchMany, defaults), nil
+}
+
+// nacosImportSource 业务作用：统一配置传输的整组读取、身份匹配和配置加载器的原文交付。
+// 参数说明：
+// - fetchMany：当前固定来源的整组查询。
+// - defaults：已确定的同一声明分组及内容格式。
+// 返回：按每轮授权计划执行的宿主适配器，任何失败不交付部分正文。
+func nacosImportSource(fetchMany func(context.Context, []nanacos.ConfigRef) (nanacos.ConfigBundle, error), defaults NacosImportDefaults) naml.RemoteImportSource {
 	return func(ctx context.Context, original *naml.ImportPlan) ([]naml.RemoteImportDocument, error) {
 		plan, err := NewNacosImportPlan(original, defaults)
 		if err != nil {
 			return nil, err
 		}
-		matched, err := plan.Fetch(ctx, client)
+		bundle, err := fetchMany(ctx, plan.References())
 		if err != nil {
 			return nil, err
 		}
-		documents := make([]naml.RemoteImportDocument, 0, len(matched))
-		for _, item := range matched {
-			documents = append(documents, naml.RemoteImportDocument{
-				ImportIndex: item.ImportIndex,
-				DataID:      item.Reference.DataID,
-				Group:       item.Reference.Group,
-				Format:      item.Format,
-				Content:     item.Document.Content,
-				Version:     item.Document.MD5,
-			})
+		return plan.RemoteDocuments(ctx, bundle)
+	}
+}
+
+// RemoteDocuments 业务作用：让首拉与监听取得的完整组经过相同身份和格式检查后交给配置加载器。
+// 参数说明：
+// - ctx：材料匹配和逐份对应的取消与期限。
+// - bundle：来自原会话本轮已完整取得的配置组。
+// 返回：原声明位置及同次正文，任何错误或取消均无部分结果。
+func (plan *NacosImportPlan) RemoteDocuments(ctx context.Context, bundle nanacos.ConfigBundle) ([]naml.RemoteImportDocument, error) {
+	if ctx == nil {
+		return nil, ErrNacosImportPlan
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	matched, err := plan.Match(bundle)
+	if err != nil {
+		return nil, err
+	}
+	documents := make([]naml.RemoteImportDocument, 0, len(matched))
+	for _, item := range matched {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		return documents, nil
-	}, nil
+		documents = append(documents, naml.RemoteImportDocument{
+			ImportIndex: item.ImportIndex,
+			DataID:      item.Reference.DataID,
+			Group:       item.Reference.Group,
+			Format:      item.Format,
+			Content:     item.Document.Content,
+			Version:     item.Document.MD5,
+		})
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return documents, nil
 }
 
 // NewNacosImportPlan 业务作用：从授权导入清单冻结远端身份、优先级位置和唯一解码格式。

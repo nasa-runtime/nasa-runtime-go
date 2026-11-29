@@ -2358,6 +2358,8 @@ initialView、nextView和`recordPublishedVersion`由宿主提供。宿主先完�
 
 `NewNacosFileConfigSource(ctx, loader, connect)` 可提供同一请求入口的初始候选。加载器通过原权限授权 Nacos 导入，引导启用且本地证据有效后才调用 `connect`。宿主用收到的作用域准备客户端，并在全部来源读取结束前保留客户端。后续重载复用同一客户端和导入顺序，连接、来源合同或 `application` 启动配置发生变化时要求重启。业务校验或来源装配失败时保留上一已发布请求代次。远端正文只有格式或注释变化时可以推进来源观察序号，等值配置保留原请求代次。[Nacos 启动配置](../config-boot/README.md)
 
+`NewNacosRPCFileConfigSource` 使用宿主借入的原生 Nacos 会话执行首拉和后续读取。`source.WatchNacos(ctx)` 重新核对本地启动权威后，在该会话上观察同一有序配置组。宿主为原生会话、观察者和配置请求入口分别承担实际关闭责任，先关闭观察者和请求入口，再关闭原生会话。
+
 ```go
 requests, err := napp.NewFileConfigRequestReloader(ctx, source, initial, resolver, napp.FileConfigRequestOptions{
     Requests: nasecret.SnapshotOwnerOptions{

@@ -43,10 +43,11 @@ type MetricsScrapePlan struct {
 }
 
 type metricsScrapeState struct {
-	config    ConfigSnapshot
-	enabled   bool
-	endpoint  MetricsScrapeEndpoint
-	reference string
+	config       ConfigSnapshot
+	enabled      bool
+	endpoint     MetricsScrapeEndpoint
+	reference    string
+	platformBind bool
 }
 
 // MetricsScrape 业务作用：冻结同一配置快照的抓取声明，使路径、请求预算和凭据读取不会跨配置换代拼接。

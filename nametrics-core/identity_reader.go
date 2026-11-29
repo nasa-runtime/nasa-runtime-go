@@ -3,11 +3,13 @@ package nametrics_core
 import (
 	"context"
 	"slices"
+	"strings"
 )
 
 type IdentityReaderConfig struct {
 	Reader        Reader
 	Identity      *Identity
+	ProcessID     string
 	CatalogLimits Limits
 	DomainLimits  LabelDomainLimits
 }
@@ -35,7 +37,7 @@ func DefaultIdentityReaderConfig() IdentityReaderConfig {
 
 // NewIdentityReader 业务作用：在采集前审计部署标签冲突，并为全部固定域建立只追加原身份的目标目录。
 // 参数说明：
-// - config：原固定域读者、已冻结身份及变换后的目录和每族域预算。
+// - config：原固定域读者、已冻结身份、可选进程身份及变换后的目录和每族域预算。
 // 返回：实现Reader的独立投影；冲突或超限整体拒绝，不覆盖来源标签、不调用数据采集或关闭读者。
 func NewIdentityReader(config IdentityReaderConfig) (*IdentityReader, error) {
 	if config.Reader == nil || config.Identity == nil || config.Identity.state == nil || config.DomainLimits.MaxCombinations < 1 || config.DomainLimits.MaxCombinations > MaxMetricSeries || config.DomainLimits.MaxLabelBytes < 1 || config.DomainLimits.MaxLabelBytes > MaxSnapshotLabelBytes {
@@ -47,6 +49,21 @@ func NewIdentityReader(config IdentityReaderConfig) (*IdentityReader, error) {
 	}
 	// 元数据回调可以重赋公开身份句柄，先保留原固定值，避免构造中途切换部署归属。
 	identity := config.Identity.state
+	if config.ProcessID != "" {
+		if !validIdentityValue(config.ProcessID, 128) {
+			return nil, ErrInvalid
+		}
+		// 跨出口共享同一个来源标记，避免两个进程使用相同部署身份时写入同一时间序列。
+		labels := slices.Clone(identity.labels)
+		labels = append(labels, Label{
+			Name:  "napp_process_id",
+			Value: strings.Clone(config.ProcessID),
+		})
+		identity = &identityState{
+			labels: labels,
+			bytes:  identity.bytes + len(config.ProcessID),
+		}
+	}
 	original, err := config.Reader.Catalog()
 	if err != nil {
 		return nil, err

@@ -92,6 +92,13 @@ func parseMetricsExporterConfig(value any, scrape *metricsScrapeState, remote *m
 				environment, _ := mapping["environment"].(string)
 				local = environment == "local"
 			}
+			if field == "provisioning" {
+				if mode, found := mapping["mode"]; found {
+					text, valid := mode.(string)
+					ok = valid && (text == "disabled" || text == "platform")
+					scrape.platformBind = text == "platform"
+				}
+			}
 		default:
 			return ErrMetricsScrapeConfigInvalid
 		}

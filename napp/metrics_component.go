@@ -37,11 +37,14 @@ type metricsComponentReader struct {
 	handle   Handle[metrics.Reader]
 	limits   metrics.GroupLimits
 	identity *metrics.Identity
+	process  string
+	gate     *Gate
 	reader   metrics.Reader
 }
 
 type managedMetricsHTTPRoute struct {
 	handler *metricHTTP.Handler
+	gate    *Gate
 }
 
 // DefaultMetricsHTTPOptions 业务作用：为显式应用指标出口提供固定资源名和有限HTTP预算。
@@ -156,6 +159,7 @@ func (r *metricsComponentReader) Catalog() (*metrics.Catalog, error) {
 	if r.identity != nil {
 		config := metrics.DefaultIdentityReaderConfig()
 		config.Reader, config.Identity = reader, r.identity
+		config.ProcessID = r.process
 		config.CatalogLimits, config.DomainLimits = r.limits.CatalogLimits, r.limits.DomainLimits
 		projected, err := metrics.NewIdentityReader(config)
 		if err != nil {
@@ -176,6 +180,10 @@ func (r *metricsComponentReader) Catalog() (*metrics.Catalog, error) {
 func (r *metricsComponentReader) Snapshot(ctx context.Context, limits metrics.SnapshotLimits) (*metrics.Snapshot, error) {
 	if r.reader == nil {
 		return nil, metrics.ErrInvalid
+	}
+	if r.gate != nil && !r.gate.Ready() {
+		// 资源借用允许停机中的已有责任收尾，新的观测读取仍须持有原应用准入。
+		return nil, ErrNotReady
 	}
 	return r.reader.Snapshot(ctx, limits)
 }
@@ -226,6 +234,11 @@ func (o *metricsHTTPComponent) drain(ctx context.Context) error {
 // - request：原请求和预算。
 // 返回：沿原处理器同步响应，不暴露原Handler指针。
 func (r managedMetricsHTTPRoute) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	if r.gate != nil && !r.gate.Ready() {
+		// 受管出口与应用共享准入，提前挂载或开始停机时不得借入指标来源。
+		http.Error(writer, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
 	r.handler.ServeHTTP(writer, request)
 }
 

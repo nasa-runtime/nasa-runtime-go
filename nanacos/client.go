@@ -161,19 +161,34 @@ func nacosHeaders(userAgent *string) http.Header {
 // - source：宿主声明的令牌提供者，nil 表示匿名。
 // 返回：成功时完成本次请求头绑定。非法令牌或来源失败时拒绝并隐藏凭据。
 func attachBearerToken(ctx context.Context, headers http.Header, source func(context.Context) (string, error)) error {
+	token, err := nacosAccessToken(ctx, source)
+	if err != nil {
+		return err
+	}
+	if token != "" {
+		// 凭据确认后只交给原地址的请求头，避免进入 URL、错误文字或其它来源。
+		headers.Set("Authorization", "Bearer "+token)
+	}
+	return nil
+}
+
+// nacosAccessToken 业务作用：为 Nacos 发送边界取得并校验本次凭据，不向返回的错误暴露原材料。
+// 参数说明：
+// - ctx：本次原请求与凭据来源共享的期限。
+// - source：宿主已冻结的访问令牌来源，nil 表示匿名。
+// 返回：有效访问令牌或匿名空值，来源失效和凭据无效均停止本次请求。
+func nacosAccessToken(ctx context.Context, source func(context.Context) (string, error)) (string, error) {
 	if source == nil {
-		return nil
+		return "", nil
 	}
 	token, err := source(ctx)
 	if err != nil {
-		return errors.Join(ErrAuthentication, ErrTokenUnavailable, ctx.Err())
+		return "", errors.Join(ErrAuthentication, ErrTokenUnavailable, ctx.Err())
 	}
 	if len(token) == 0 || len(token) > 8192 || strings.ContainsAny(token, " \t\r\n") {
-		return errors.Join(ErrAuthentication, ctx.Err())
+		return "", errors.Join(ErrAuthentication, ctx.Err())
 	}
-	// 凭据确认后只交给原地址的请求头，避免进入 URL、错误文字或其它来源。
-	headers.Set("Authorization", "Bearer "+token)
-	return nil
+	return token, nil
 }
 
 // scope 业务作用：给一次请求绑定固定 namespace、group 和 cluster，保留未分组的业务服务名。

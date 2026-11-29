@@ -241,8 +241,18 @@ func readConfigDocument(ctx context.Context, response *httpclient.Response, call
 		return ConfigDocument{}, false, ErrConfigResponse
 	}
 	var data configDocumentResponse
-	if envelope.Data == nil || json.Unmarshal(*envelope.Data, &data) != nil ||
-		data.ResultCode == nil || *data.ResultCode != http.StatusOK || data.ErrorCode == nil || *data.ErrorCode != 0 ||
+	if envelope.Data == nil || json.Unmarshal(*envelope.Data, &data) != nil {
+		return ConfigDocument{}, false, ErrConfigResponse
+	}
+	return confirmedConfigDocument(data)
+}
+
+// confirmedConfigDocument 业务作用：在各传输取得有效回执后统一验证成功正文、摘要和解密资格。
+// 参数说明：
+// - data：已经与本次配置操作对应的服务器响应字段。
+// 返回：确认完整的原文及版本，摘要缺失、协议不完整或密文均拒绝交付。
+func confirmedConfigDocument(data configDocumentResponse) (ConfigDocument, bool, error) {
+	if data.ResultCode == nil || *data.ResultCode != http.StatusOK || data.ErrorCode == nil || *data.ErrorCode != 0 ||
 		data.Success == nil || !*data.Success || data.Content == nil || len(data.MD5) != 32 {
 		return ConfigDocument{}, false, ErrConfigResponse
 	}

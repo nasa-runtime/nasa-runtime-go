@@ -116,10 +116,10 @@ func digestDefinition(document definitionDocument) string {
 	var count [8]byte
 	binary.BigEndian.PutUint32(version[:], document.DefinitionVersion)
 	binary.BigEndian.PutUint64(count[:], uint64(len(document.Steps)))
-	writeDefinitionFields(digest, []byte(document.Workflow), version[:], count[:])
+	writeDigestFields(digest, []byte(document.Workflow), version[:], count[:])
 	for _, step := range document.Steps {
 		if payload := step.PayloadContract; payload != nil {
-			writeDefinitionFields(digest, []byte("payload-contract"), []byte(payload.ContentType), []byte(payload.SchemaID))
+			writeDigestFields(digest, []byte("payload-contract"), []byte(payload.ContentType), []byte(payload.SchemaID))
 		}
 		var allowed byte
 		var mode []byte
@@ -130,7 +130,7 @@ func digestDefinition(document definitionDocument) string {
 			binary.BigEndian.PutUint64(resolutionMillis[8:], resolution.BudgetMillis)
 		}
 		binary.BigEndian.PutUint64(timeoutMillis[8:], step.TimeoutMillis)
-		writeDefinitionFields(
+		writeDigestFields(
 			digest,
 			[]byte(step.Name),
 			[]byte(step.Owner),
@@ -146,12 +146,12 @@ func digestDefinition(document definitionDocument) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
-// writeDefinitionFields 业务作用：在摘要中为每个业务字段保存无歧义的字节边界。
+// writeDigestFields 业务作用：在 Saga 合同摘要中为每个业务字段保存无歧义的字节边界。
 // 参数说明：
 // - digest：整份流程独占的 SHA-256 状态。
 // - fields：以协议顺序写入的各字段原始字节。
 // 返回：所有字段及其精确长度均进入原摘要状态。
-func writeDefinitionFields(digest hash.Hash, fields ...[]byte) {
+func writeDigestFields(digest hash.Hash, fields ...[]byte) {
 	var size [8]byte
 	for _, field := range fields {
 		binary.BigEndian.PutUint64(size[:], uint64(len(field)))
@@ -166,24 +166,35 @@ func writeDefinitionFields(digest hash.Hash, fields ...[]byte) {
 // - maximum：待签名字节的最大容量。
 // 返回：保留协议字段顺序、原始字符和完整数字的文档，超限不得签名。
 func encodeDefinitionDocument(document definitionDocument, maximum int) (string, error) {
-	var output bytes.Buffer
-	encoder := json.NewEncoder(&output)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(document); err != nil {
+	raw, err := encodeCanonicalSagaJSON(document)
+	if err != nil {
 		return "", ErrDefinition
 	}
-	raw := definitionJSONSeparators(bytes.TrimSuffix(output.Bytes(), []byte{'\n'}))
 	if len(raw) > maximum {
 		return "", ErrBodyTooLarge
 	}
 	return string(raw), nil
 }
 
-// definitionJSONSeparators 业务作用：还原规范签名文档中的 UTF-8 行分隔符，使原文在不同 SDK 中保持一致。
+// encodeCanonicalSagaJSON 业务作用：生成跨客户端可独立计算摘要的紧凑定序 Saga JSON。
+// 参数说明：
+// - value：按原协议顺序定义的字段投影。
+// 返回：使用原字符的独占 UTF-8 编码，无法序列化时返回错误。
+func encodeCanonicalSagaJSON(value any) ([]byte, error) {
+	var output bytes.Buffer
+	encoder := json.NewEncoder(&output)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(value); err != nil {
+		return nil, err
+	}
+	return restoreSagaJSONSeparators(bytes.TrimSuffix(output.Bytes(), []byte{'\n'})), nil
+}
+
+// restoreSagaJSONSeparators 业务作用：还原规范 JSON 中的 UTF-8 行分隔符，使原文在不同 SDK 中保持一致。
 // 参数说明：
 // - raw：由标准编码器产生的完整有效 JSON，独占可改写缓冲区。
 // 返回：保留原始字段语义的同缓冲区切片。输入包含的反斜线转义文本保持原样。
-func definitionJSONSeparators(raw []byte) []byte {
+func restoreSagaJSONSeparators(raw []byte) []byte {
 	document := raw[:0]
 	for {
 		index := bytes.IndexByte(raw, '\\')

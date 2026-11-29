@@ -54,17 +54,12 @@ type Client struct {
 // - options：命名端点、作用域及可选凭据来源。
 // 返回：校验后可共享的命名客户端，构造时不联网。无效端点、名称或请求头拒绝。
 func New(client *httpclient.Client, options Options) (*Client, error) {
-	if client == nil || len(options.Endpoint) > 2048 {
+	if client == nil {
 		return nil, ErrConfig
 	}
-	endpoint, err := url.Parse(options.Endpoint)
-	if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery ||
-		strings.Contains(options.Endpoint, "#") || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.RawPath != "" {
+	endpoint, ok := nacosBaseEndpoint(options.Endpoint)
+	if !ok {
 		return nil, ErrConfig
-	}
-	endpoint.Path = strings.TrimSuffix(endpoint.Path, "/")
-	if endpoint.Path == "" {
-		endpoint.Path = "/nacos"
 	}
 	endpoint.Path += namingPath
 	options.Namespace = scopeDefault(options.Namespace, "public")
@@ -93,11 +88,28 @@ func New(client *httpclient.Client, options Options) (*Client, error) {
 	if _, err := httpclient.NewRequest(httpclient.RequestConfig{
 		URL:      c.instanceURL,
 		External: true,
-		Headers:  c.headers(),
+		Headers:  nacosHeaders(c.userAgent),
 	}); err != nil {
 		return nil, ErrConfig
 	}
 	return c, nil
+}
+
+// nacosBaseEndpoint 业务作用：在客户端构造时冻结同一 Nacos HTTP 来源和部署路径。
+// 参数说明：
+// - raw：宿主配置的服务端根地址。
+// 返回：有效来源和默认部署路径，歧义地址、非 HTTP(S) 或原请求参数时拒绝。
+func nacosBaseEndpoint(raw string) (*url.URL, bool) {
+	if len(raw) > 2048 {
+		return nil, false
+	}
+	endpoint, err := url.Parse(raw)
+	if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery ||
+		strings.Contains(raw, "#") || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.RawPath != "" {
+		return nil, false
+	}
+	endpoint.Path = scopeDefault(strings.TrimSuffix(endpoint.Path, "/"), "/nacos")
+	return endpoint, true
 }
 
 // scopeDefault 业务作用：用 Nacos 的标准作用域填充空置选项，避免用非空配置回退到其它作用域。
@@ -130,15 +142,38 @@ func validName(value string, limit int) bool {
 	return true
 }
 
-// headers 业务作用：为单次发送建立独立请求头，保留宿主显式 User-Agent 选择。
-// 参数说明: 无。
+// nacosHeaders 业务作用：为单次发送建立独立请求头，保留宿主显式 User-Agent 选择。
+// 参数说明：
+// - userAgent：原客户端配置的可选 User-Agent。
 // 返回：可写的独立请求头。缺省由 HTTP 请求冻结层填充。
-func (c *Client) headers() http.Header {
+func nacosHeaders(userAgent *string) http.Header {
 	result := make(http.Header)
-	if c.userAgent != nil {
-		result.Set("User-Agent", *c.userAgent)
+	if userAgent != nil {
+		result.Set("User-Agent", *userAgent)
 	}
 	return result
+}
+
+// attachBearerToken 业务作用：仅向当前 Nacos 原来源的请求头添加本次访问凭据。
+// 参数说明：
+// - ctx：原调用的剩余期限，凭据来源共享此预算。
+// - headers：本次单独创建的请求头。
+// - source：宿主声明的令牌提供者，nil 表示匿名。
+// 返回：成功时完成本次请求头绑定。非法令牌或来源失败时拒绝并隐藏凭据。
+func attachBearerToken(ctx context.Context, headers http.Header, source func(context.Context) (string, error)) error {
+	if source == nil {
+		return nil
+	}
+	token, err := source(ctx)
+	if err != nil {
+		return errors.Join(ErrAuthentication, ErrTokenUnavailable, ctx.Err())
+	}
+	if len(token) == 0 || len(token) > 8192 || strings.ContainsAny(token, " \t\r\n") {
+		return errors.Join(ErrAuthentication, ctx.Err())
+	}
+	// 凭据确认后只交给原地址的请求头，避免进入 URL、错误文字或其它来源。
+	headers.Set("Authorization", "Bearer "+token)
+	return nil
 }
 
 // scope 业务作用：给一次请求绑定固定 namespace、group 和 cluster，保留未分组的业务服务名。
@@ -179,18 +214,10 @@ func (c *Client) call(ctx context.Context, method, pathSuffix string, values url
 		Method:   method,
 		URL:      c.instanceURL + pathSuffix,
 		External: true,
-		Headers:  c.headers(),
+		Headers:  nacosHeaders(c.userAgent),
 	}
-	if c.accessToken != nil {
-		token, err := c.accessToken(ctx)
-		if err != nil {
-			return nil, errors.Join(ErrAuthentication, ErrTokenUnavailable, ctx.Err())
-		}
-		if len(token) == 0 || len(token) > 8192 || strings.ContainsAny(token, " \t\r\n") {
-			return nil, errors.Join(ErrAuthentication, ctx.Err())
-		}
-		// 只在选定源的请求头交付令牌，避免 URL、错误文字和重定向传播。
-		request.Headers.Set("Authorization", "Bearer "+token)
+	if err := attachBearerToken(ctx, request.Headers, c.accessToken); err != nil {
+		return nil, err
 	}
 	var response *httpclient.Response
 	var err error

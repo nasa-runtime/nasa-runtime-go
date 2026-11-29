@@ -10,3 +10,9 @@
 令牌获取和命名请求共享 `Timeout`，默认 10 秒。调用方期限和 HTTP 客户端的实际传输预算可以进一步收紧。默认 `User-Agent` 为 `nasa-runtime-go`，显式配置优先。HTTP 客户端的生命周期仍由调用方管理。
 
 用 `NewProvider` 将显式服务别名绑定到同一个命名客户端，再交给 [`nadisc.NewConnection`](../nadisc/README.md) 共享查询。观察结果保留 Nacos Client OpenAPI 对该身份可见的健康、启用、权重及元数据。未绑定服务、鉴权拒绝或不完整应答会撤销旧路由资格。管理态可见性由 Nacos 权限和管理接口决定。
+
+## 配置文档读取
+
+`NewConfigClient` 借用原 HTTP 客户端，并冻结 Nacos 端点、命名空间、默认分组和访问预算。默认命名空间、分组为 `public`、`DEFAULT_GROUP`。用 `FetchDefaultGroup` 读取默认分组，用 `Fetch` 指定分组。结果提供服务端原文、MD5、内容格式和同次元数据。读取期限覆盖宿主令牌提供者和 HTTP 请求。
+
+可选配置用 `FetchOptional`，只有完整应答确认文档缺席时返回空值和成功。鉴权、传输或协议失败应传给配置发布方。需要解密的配置返回 `ErrConfigEncrypted`。客户端遵循原 HTTP 池的响应容量，默认发送 `nasa-runtime-go`，显式 `UserAgent` 优先。

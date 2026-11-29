@@ -49,13 +49,13 @@ func (p *ParticipantExecutor) cancelExternalLocked(ctx context.Context, conn nat
 				return ParticipantResultOutcome{}, err
 			}
 			// 已有正向终态或屏障是唯一权威，不重复对外发送取消。
-			if err := confirmExternalGateWrite(ctx, conn, p.gate.recordCancel, state, identity.EffectID, identity.SagaID, identity.Step); err != nil {
+			if err := confirmParticipantGateWrite(ctx, conn, p.gate.recordCancel, state, identity.EffectID, identity.SagaID, identity.Step); err != nil {
 				return ParticipantResultOutcome{}, err
 			}
 			return outcome, nil
 		case string(ParticipantUnknown), "TIMED_OUT":
 			if !row.cancelID.Valid {
-				if err := confirmExternalGateWrite(ctx, conn, p.gate.reserveExternalCancel, identity.EffectID, identity.SagaID, identity.Step); err != nil {
+				if err := confirmParticipantGateWrite(ctx, conn, p.gate.reserveExternalCancel, identity.EffectID, identity.SagaID, identity.Step); err != nil {
 					return ParticipantResultOutcome{}, err
 				}
 			}
@@ -65,7 +65,7 @@ func (p *ParticipantExecutor) cancelExternalLocked(ctx context.Context, conn nat
 		}
 	} else {
 		// 没有原行时只在本事务放置未确认门禁，业务异常会清除该临时责任。
-		if err := confirmExternalGateWrite(ctx, conn, p.gate.insertExternalCancel, identity.SagaID, identity.Step, identity.Definition.TenantID,
+		if err := confirmParticipantGateWrite(ctx, conn, p.gate.insertExternalCancel, identity.SagaID, identity.Step, identity.Definition.TenantID,
 			identity.Definition.Workflow, int64(identity.Definition.Version), identity.DefinitionDigest, executeEffect, identity.EffectID); err != nil {
 			return ParticipantResultOutcome{}, err
 		}
@@ -94,7 +94,7 @@ func (p *ParticipantExecutor) cancelExternalLocked(ctx context.Context, conn nat
 		outcome.ReasonCode = ""
 	}
 	// 真实外部裁决与本地屏障及结果 Outbox 一起提交，不能因先发布结果跳过原锁上的状态检查。
-	if err := confirmExternalGateWrite(ctx, conn, p.gate.settleExternalCancel, forward, state, identity.SagaID, identity.Step, identity.EffectID); err != nil {
+	if err := confirmParticipantGateWrite(ctx, conn, p.gate.settleExternalCancel, forward, state, identity.SagaID, identity.Step, identity.EffectID); err != nil {
 		return ParticipantResultOutcome{}, err
 	}
 	return outcome, nil
@@ -129,23 +129,4 @@ func replayExternalCancellation(row participantGateRow) (ParticipantResultOutcom
 		}
 	}
 	return ParticipantResultOutcome{}, ErrParticipantExecutionUnavailable
-}
-
-// confirmExternalGateWrite 业务作用：在当前仍持锁的事务内只确认单一外部取消门禁写入。
-// 参数说明：
-// - ctx：正在处理命令的同源事务。
-// - conn：持有实际行锁的原连接。
-// - statement：固定驱动对应的写入语句。
-// - args：已复验的步骤身份或外部裁决字段。
-// 返回：明确影响一行时成功；其它结果由上层回滚整个取消事务。
-func confirmExternalGateWrite(ctx context.Context, conn natx.DBTX, statement string, args ...any) error {
-	result, err := conn.ExecContext(ctx, statement, args...)
-	if err != nil {
-		return ErrParticipantExecutionUnavailable
-	}
-	count, err := result.RowsAffected()
-	if err != nil || count != 1 {
-		return ErrParticipantExecutionUnavailable
-	}
-	return nil
 }

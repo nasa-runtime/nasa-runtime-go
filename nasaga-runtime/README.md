@@ -163,6 +163,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 对 `externally-cancellable` 步骤，在 `ParticipantExecuteBinding.CancelExternal` 配置业务回调，并通过 `CancelExternal` 处理命令。回调使用本次取消的 `EffectID` 去重，使用单独传入的正向效果 ID 选择取消目标。框架保持步骤行锁直至真实裁决、Inbox 和结果一起提交。外部调用或本地提交结果不确定时，同一命令继续以原效果 ID 重投；已提交裁决会直接重放。
 
+对 `compensable` 步骤，在 `ParticipantExecuteBinding.Compensate` 配置补偿业务，通过 `Compensate` 接收命令。框架持有原步骤行锁，复验持久正向成功，再用原事务确认补偿业务与结果。补偿回调用实例和步骤读取要撤销的业务事实，外部撤销以原补偿 `EffectID` 去重。已提交的未知补偿只重放未知裁决。已暂停的补偿须有受信协调端携带的管理恢复操作和原正向成功证据，才可重新执行。
+
 
 ## 签名流程定义
 

@@ -14,22 +14,28 @@ const (
 )
 
 type participantExecuteSQL struct {
-	schema                string
-	lock                  string
-	insert                string
-	settleSQL             string
-	insertCancelled       string
-	recordCancel          string
-	insertExternalCancel  string
-	reserveExternalCancel string
-	settleExternalCancel  string
+	schema                   string
+	lock                     string
+	insert                   string
+	settleSQL                string
+	insertCancelled          string
+	recordCancel             string
+	insertExternalCancel     string
+	reserveExternalCancel    string
+	settleExternalCancel     string
+	insertHaltedCompensation string
+	recordCompensation       string
+	reserveCompensation      string
+	settleCompensation       string
 }
 
 type participantGateRow struct {
-	found    bool
-	forward  string
-	cancel   string
-	cancelID sql.NullString
+	found          bool
+	forward        string
+	cancel         string
+	cancelID       sql.NullString
+	compensation   string
+	compensationID sql.NullString
 }
 
 const mysqlParticipantGateSchema = `SELECT
@@ -60,13 +66,17 @@ const pgParticipantGateSchema = `SELECT
       AND column_name = 'definition_digest' AND data_type = 'character' AND character_maximum_length = 64 AND is_nullable = 'NO')`
 
 const participantGateSelect = `SELECT saga_id, step_name, tenant_id, workflow_name, definition_version,
-    definition_digest, forward_status, execute_effect_id, cancel_status, cancel_effect_id FROM saga_participant_step`
+    definition_digest, forward_status, execute_effect_id, cancel_status, cancel_effect_id,
+    compensation_status, compensate_effect_id FROM saga_participant_step`
 
 const participantGateInsert = `INSERT INTO saga_participant_step (saga_id, step_name, tenant_id, workflow_name,
     definition_version, definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id)`
 
 const participantCancelInsert = `INSERT INTO saga_participant_step (saga_id, step_name, tenant_id, workflow_name,
     definition_version, definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id, cancel_effect_id)`
+
+const participantCompensationInsert = `INSERT INTO saga_participant_step (saga_id, step_name, tenant_id, workflow_name,
+    definition_version, definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id, compensate_effect_id)`
 
 // participantExecuteQueries 业务作用：为固定原 SQL 来源选择与原参与方数据表对应的锁和提交语句。
 // 参数说明：
@@ -90,6 +100,13 @@ func participantExecuteQueries(driver string) (participantExecuteSQL, error) {
 			settleExternalCancel: `UPDATE saga_participant_step SET forward_status = ?, cancel_status = ?
                 WHERE saga_id = ? AND step_name = ? AND cancel_effect_id = ? AND cancel_status = 'NONE'
                 AND forward_status IN ('PENDING', 'UNKNOWN', 'TIMED_OUT')`,
+			insertHaltedCompensation: participantCompensationInsert + " VALUES (?, ?, ?, ?, ?, ?, 'HALTED', 'NONE', 'HALTED', 'NONE', ?, ?)",
+			recordCompensation: `UPDATE saga_participant_step SET compensation_status = 'HALTED', compensate_effect_id = ?
+                WHERE saga_id = ? AND step_name = ? AND compensation_status = 'NONE'`,
+			reserveCompensation: `UPDATE saga_participant_step SET compensation_status = 'PENDING', compensate_effect_id = ?, resolution_status = 'NONE'
+                WHERE saga_id = ? AND step_name = ? AND forward_status = 'SUCCEEDED' AND compensation_status IN ('NONE', 'HALTED')`,
+			settleCompensation: `UPDATE saga_participant_step SET compensation_status = ?
+                WHERE saga_id = ? AND step_name = ? AND compensate_effect_id = ? AND compensation_status = 'PENDING'`,
 		}, nil
 	case "github.com/lib/pq.Driver", "github.com/jackc/pgx/v5/stdlib.Driver":
 		return participantExecuteSQL{
@@ -107,6 +124,14 @@ func participantExecuteQueries(driver string) (participantExecuteSQL, error) {
 			settleExternalCancel: `UPDATE saga_participant_step SET forward_status = $1, cancel_status = $2, updated_at = clock_timestamp()
                 WHERE saga_id = $3 AND step_name = $4 AND cancel_effect_id = $5 AND cancel_status = 'NONE'
                 AND forward_status IN ('PENDING', 'UNKNOWN', 'TIMED_OUT')`,
+			insertHaltedCompensation: participantCompensationInsert + " VALUES ($1, $2, $3, $4, $5, $6, 'HALTED', 'NONE', 'HALTED', 'NONE', $7, $8)",
+			recordCompensation: `UPDATE saga_participant_step SET compensation_status = 'HALTED', compensate_effect_id = $1, updated_at = clock_timestamp()
+                WHERE saga_id = $2 AND step_name = $3 AND compensation_status = 'NONE'`,
+			reserveCompensation: `UPDATE saga_participant_step SET compensation_status = 'PENDING', compensate_effect_id = $1,
+                resolution_status = 'NONE', updated_at = clock_timestamp()
+                WHERE saga_id = $2 AND step_name = $3 AND forward_status = 'SUCCEEDED' AND compensation_status IN ('NONE', 'HALTED')`,
+			settleCompensation: `UPDATE saga_participant_step SET compensation_status = $1, updated_at = clock_timestamp()
+                WHERE saga_id = $2 AND step_name = $3 AND compensate_effect_id = $4 AND compensation_status = 'PENDING'`,
 		}, nil
 	default:
 		return participantExecuteSQL{}, ErrParticipantExecutionConfig
@@ -129,7 +154,8 @@ func (q participantExecuteSQL) verify(ctx context.Context, conn natx.DBTX) error
 	// 准备时同时检查运行期将读写的全部状态列，半完成迁移不能走到首次业务命令才暴露。
 	var status string
 	err = conn.QueryRowContext(ctx, `SELECT CONCAT(saga_id, step_name, tenant_id, workflow_name, definition_version,
-        definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id, cancel_effect_id)
+        definition_digest, forward_status, cancel_status, compensation_status, resolution_status,
+        execute_effect_id, cancel_effect_id, compensate_effect_id)
         FROM saga_participant_step WHERE 1 = 0`).Scan(&status)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return ErrParticipantExecutionConfig
@@ -168,7 +194,7 @@ func (q participantExecuteSQL) admit(ctx context.Context, conn natx.DBTX, identi
 	return row.forward, nil
 }
 
-// lockParticipantGate 业务作用：让已验证的正向和取消命令锁住同一行与同一正向效果身份。
+// lockParticipantGate 业务作用：让各个已验证的参与方阶段锁住同一行与同一正向效果身份。
 // 参数说明：
 // - ctx：持有当前命令责任的原事务。
 // - conn：借入的同源真实事务连接。
@@ -181,6 +207,7 @@ func (q participantExecuteSQL) lockParticipantGate(ctx context.Context, conn nat
 	err := conn.QueryRowContext(ctx, q.lock, identity.SagaID, identity.Step).Scan(
 		&stored.SagaID, &stored.Step, &stored.Definition.TenantID, &stored.Definition.Workflow, &stored.Definition.Version,
 		&stored.DefinitionDigest, &row.forward, &stored.EffectID, &row.cancel, &row.cancelID,
+		&row.compensation, &row.compensationID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return participantGateRow{}, nil
@@ -206,7 +233,18 @@ func (q participantExecuteSQL) lockParticipantGate(ctx context.Context, conn nat
 // 返回：唯一未提交行推进时成功；缺失原门禁或 SQL 失败时撤销该次事务责任。
 func (q participantExecuteSQL) settle(ctx context.Context, conn natx.DBTX, identity ParticipantCommandIdentity, status ParticipantResultStatus) error {
 	// 仅持有本次新门禁的事务可以发布状态，更新失败将连同业务与 Inbox 一起回滚。
-	updated, err := conn.ExecContext(ctx, q.settleSQL, status, identity.SagaID, identity.Step)
+	return confirmParticipantGateWrite(ctx, conn, q.settleSQL, status, identity.SagaID, identity.Step)
+}
+
+// confirmParticipantGateWrite 业务作用：在持有步骤责任的事务内确认唯一门禁写入。
+// 参数说明：
+// - ctx：正在处理命令的同源事务。
+// - conn：拥有实际步骤责任的原连接。
+// - statement：当前驱动固定的门禁写入语句。
+// - args：已复验的步骤身份与裁决字段。
+// 返回：明确影响一行时成功；其它结果由阶段入口回滚整个命令事务。
+func confirmParticipantGateWrite(ctx context.Context, conn natx.DBTX, statement string, args ...any) error {
+	updated, err := conn.ExecContext(ctx, statement, args...)
 	if err != nil {
 		return ErrParticipantExecutionUnavailable
 	}

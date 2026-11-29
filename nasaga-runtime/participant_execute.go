@@ -45,12 +45,16 @@ type ParticipantExecuteFunc func(context.Context, ParticipantCommand) (Participa
 // ParticipantExternalCancelFunc 在原步骤行锁内同步裁决外部取消。命令的 EffectID 用于取消幂等，第三个参数是要取消的正向效果 ID。
 type ParticipantExternalCancelFunc func(context.Context, ParticipantCommand, string) (ParticipantResultOutcome, error)
 
-// ParticipantExecuteBinding 指定一个冻结定义步骤及其正向业务正文。
+// ParticipantCompensateFunc 在持有原步骤锁的同源事务中执行补偿。命令 EffectID 是外部撤销的稳定幂等身份。
+type ParticipantCompensateFunc func(context.Context, ParticipantCommand) (ParticipantResultOutcome, error)
+
+// ParticipantExecuteBinding 指定冻结定义步骤及其阶段对应的业务实现。
 type ParticipantExecuteBinding struct {
 	Definition     DefinitionArtifact
 	Step           string
 	Execute        ParticipantExecuteFunc
 	CancelExternal ParticipantExternalCancelFunc
+	Compensate     ParticipantCompensateFunc
 }
 
 // ParticipantExecuteOptions 固定同一参与方的受信协调端、事务来源和完整业务步骤。
@@ -102,6 +106,7 @@ type participantExecuteStep struct {
 	allowUnknown bool
 	execute      ParticipantExecuteFunc
 	cancel       ParticipantExternalCancelFunc
+	compensate   ParticipantCompensateFunc
 }
 
 // NewParticipantExecutor 业务作用：在运行前把每个本地步骤绑定到实际业务来源和同源结果写入权。
@@ -136,7 +141,8 @@ func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptio
 		}
 		_, duplicate := steps[key]
 		if err != nil || duplicate || detail.Owner != options.Owner || binding.Execute == nil ||
-			binding.CancelExternal != nil && detail.CancelMode != DefinitionExternallyCancellable {
+			binding.CancelExternal != nil && detail.CancelMode != DefinitionExternallyCancellable ||
+			binding.Compensate != nil && detail.Compensation != DefinitionCompensable {
 			return nil, ErrParticipantExecutionConfig
 		}
 		if prior, exists := definitions[key.definition]; exists && prior != binding.Definition.seal {
@@ -155,6 +161,7 @@ func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptio
 			allowUnknown: detail.Resolution.Mode != "",
 			execute:      binding.Execute,
 			cancel:       binding.CancelExternal,
+			compensate:   binding.Compensate,
 		}
 	}
 	if err := source.Run(ctx, func(txCtx context.Context) error {
@@ -235,6 +242,7 @@ func (p *ParticipantExecutor) process(ctx context.Context, producer string, comm
 	}]
 	if producer != p.producer || identity.Phase != phase || !exists || step.digest != identity.DefinitionDigest ||
 		phase == ParticipantCancel && (step.cancelMode != cancelMode || cancelMode == DefinitionExternallyCancellable && step.cancel == nil) ||
+		phase == ParticipantCompensate && step.compensate == nil ||
 		traceparent != "" && !validTraceparent(traceparent) || command.VerifyPayloadContract(step.contract.ContentType, step.contract.SchemaID) != nil {
 		// 入站签名只证明发送者，只有确切本地实现与原步骤合同才能使用 Inbox 和业务连接。
 		return 0, ErrParticipantExecutionContract
@@ -288,8 +296,12 @@ func (p *ParticipantExecutor) processInTransaction(ctx context.Context, command 
 		outcome, err = p.cancelExternalLocked(ctx, conn, command, step.cancel)
 	case identity.Phase == ParticipantCancel:
 		outcome, err = p.cancelLocalLocked(ctx, conn, identity)
-	default:
+	case identity.Phase == ParticipantCompensate:
+		outcome, err = p.compensateLocked(ctx, conn, command, step.compensate)
+	case identity.Phase == ParticipantExecute:
 		outcome, err = p.executeLocked(ctx, conn, command, step)
+	default:
+		return 0, ErrParticipantExecutionContract
 	}
 	if err != nil {
 		return 0, err
@@ -334,12 +346,8 @@ func (p *ParticipantExecutor) executeLocked(ctx context.Context, conn natx.DBTX,
 				Status:     ParticipantHalted,
 				ReasonCode: "unknown_not_allowed",
 			}
-		} else if outcome.Status != ParticipantSucceeded && (len(outcome.ReasonCode) > 64 || !validStructured(outcome.ReasonCode)) {
-			// 保留业务裁决，使用固定原因码避免业务正文泄入跨服务结果。
-			outcome.ReasonCode = "participant_reason_code_invalid"
-		}
-		if outcome.Status == ParticipantSucceeded {
-			outcome.ReasonCode = ""
+		} else {
+			outcome = participantBusinessOutcome(outcome)
 		}
 		if !validParticipantResultOutcome(ParticipantExecute, outcome) {
 			return ParticipantResultOutcome{}, ErrParticipantExecutionContract
@@ -349,6 +357,20 @@ func (p *ParticipantExecutor) executeLocked(ctx context.Context, conn natx.DBTX,
 		}
 	}
 	return outcome, nil
+}
+
+// participantBusinessOutcome 业务作用：保留外部业务裁决，只让稳定低敏原因进入结果事件。
+// 参数说明：
+// - outcome：阶段业务函数给出的实际裁决。
+// 返回：正向、补偿或查询成功没有原因，其它裁决携带合法原因或固定替代码。
+func participantBusinessOutcome(outcome ParticipantResultOutcome) ParticipantResultOutcome {
+	if outcome.Status == ParticipantSucceeded {
+		outcome.ReasonCode = ""
+	} else if len(outcome.ReasonCode) > 64 || !validStructured(outcome.ReasonCode) {
+		// 非法原因不能泄露业务原文，也不能使已产生的效果因结果合同失败而重做。
+		outcome.ReasonCode = "participant_reason_code_invalid"
+	}
+	return outcome
 }
 
 // appendResult 业务作用：把已裁决阶段结果加入原业务事务，供协调器以同一事件身份收口。

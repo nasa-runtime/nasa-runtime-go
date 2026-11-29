@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"nasa/natelemetry"
 )
 
 var (
@@ -45,6 +46,8 @@ type ConsumerConfig struct {
 	Unmatched     ConsumerRecordPolicy
 	InvalidRecord ConsumerRecordPolicy
 	Tombstones    ConsumerTombstonePolicy
+	// SpanRecorder 为本组的实际回调选择记录器，零值沿用分派上下文内的记录器。
+	SpanRecorder natelemetry.SpanRecorder
 }
 
 // ConsumerGroup 拥有绑定到单个 Kafka 来源的订阅组。
@@ -149,6 +152,7 @@ type consumerState struct {
 	committing          *offsetCommit
 	commitMetrics       consumerCommitMetrics
 	lifecycleMetrics    consumerLifecycleMetrics
+	traceMetrics        consumerTraceMetrics
 	routeMetrics        map[consumerRouteKey]consumerRouteMetrics
 	retryMetrics        map[string]uint64
 	controlMetrics      map[ConsumerControlOutcome]uint64

@@ -59,14 +59,19 @@ func (r ConsumerRecord) Acknowledge() error {
 	return nil
 }
 
-// invokeConsumerAttempt 业务作用：将单个确认槽绑定到本次真实回调，并在任何退出路径封存。
+// invokeConsumerAttempt 业务作用：为本次实际回调接续原文链路，并将手动确认限定在本次尝试内。
 // 参数说明：
 // - ctx：当前尝试和实际分配共同允许的执行范围。
 // - input：用于本次解码和业务调用的原文副本。
 // - declaration：已经核对的线路声明。
 // - route：冻结的解码、确认方式和业务回调。
 // 返回：自动模式保留原结果；手动模式缺失确认时计入普通失败，已有失败不会被临时确认覆盖。
-func invokeConsumerAttempt(ctx context.Context, input ConsumerRecord, declaration WireRoute, route ConsumerRoute) (err error) {
+func (s *consumerState) invokeConsumerAttempt(ctx context.Context, input ConsumerRecord, declaration WireRoute, route ConsumerRoute) (err error) {
+	parent := s.observeConsumerTrace(input)
+	ctx, span := s.startConsumerTrace(ctx, parent)
+	if span != nil {
+		defer span.Finish(0)
+	}
 	if route.ackMode == ConsumerAckAuto {
 		return callConsumerRoute(ctx, input, declaration, route.handle)
 	}

@@ -178,6 +178,8 @@ Registry 对已确认的定义和 HTTP 404 分别设置 TTL，两类结果共享
 
 在 `ConsumerConfig.Routes` 配置 `NewRawConsumerRoute`、`NewJSONConsumerRoute` 或 `NewProtocolConsumerRoute` 生成的路由。`group.DispatchNext(ctx)` 按精确主题和事件选择处理器，再按该路由的固定类型解码。默认同一分区同一时间只运行一个回调。多个调用可并行处理不同分区，受组的记录、字节和待确认容量约束。处理中的记录拒绝手动确认和死信请求。业务成功且分配仍有效时完成本地确认，随后可通过 `Commit` 提交。无路由、解码失败或处理失败的记录保持未确认，可由调用方处理返回的交付凭据。分配撤销会取消处理上下文，同一顺序域仍由原回调占有至实际退出。关闭也等待已经开始的处理函数实际返回。
 
+单条消费回调使用原文唯一小写 `traceparent` 建立子跨度，业务可借回调的 `context` 继续传播。原文缺少有效父节点时，按本组记录器的根采样策略建立独立链路。记录器由 `ConsumerConfig.SpanRecorder` 选择，零值时沿用分派上下文。每次实际业务尝试独立记录 `Kafka consume`。用 `ConsumerRecord.TraceContext()` 可查看原文父节点及有限错误。头重复或无效时，消费组的 `trace_invalid_total` 按 `duplicate`、`malformed` 计数，消息照常参与路由、重试和确认。
+
 `NewPassthroughConsumerRoute` 供需要处理原有线路字节的业务使用。`DispatchNext` 校验路由头和精确主题事件，然后将独立的原始正文、key 和有序头交给回调。回调可以区分 Kafka null 与空正文，也可直接处理头部声明的 ProtocolBytes。组内所有路由须使用同一种输入方式，passthrough 路由按分区顺序运行。
 
 passthrough 回调可返回 `ErrPassthroughSkip`，由原组在有效分配下确认明确安全的跳过，即使当前路由采用手动确认。`ErrPassthroughInvalid` 使用组的 `InvalidRecord` 策略，配置死信时须等待实际目标回执。`ErrPassthroughHalt` 保留当前记录并暂停后续同分区交付。互斥的处置同时出现时保护该分区，等待对原凭据的明确处置。

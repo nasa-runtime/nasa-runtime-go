@@ -90,7 +90,7 @@ func (s *consumerState) invokeConsumerRoute(ctx, assignment context.Context, rec
 			// 回调可保留或修改自己的字节，原组仍需要原始证据交付和处置。
 			input.CommittedRecord = cloneCommittedRecord(record.CommittedRecord)
 		}
-		err := invokeConsumerAttempt(ctx, input, declaration, route)
+		err := s.invokeConsumerAttempt(ctx, input, declaration, route)
 		if assignment.Err() != nil {
 			return record, ErrConsumerAssignment
 		}

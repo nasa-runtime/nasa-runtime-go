@@ -20,7 +20,8 @@ const (
 	consumerReadyWaitsMetric      = "group_ready_total"
 	consumerReadyTimeoutMetric    = "group_ready_timeout_total"
 	consumerReadyWaitMillisMetric = "group_ready_wait_millis"
-	consumerGroupMetricCount      = 12
+	consumerTraceInvalidMetric    = "trace_invalid_total"
+	consumerGroupMetricCount      = 14
 )
 
 type consumerCommitMetrics struct {
@@ -243,7 +244,7 @@ func newConsumerMetricsCatalog(groups, sources [][]string) (*metrics.Catalog, er
 			LabelNames: groupLabels,
 		},
 	}
-	families := make([]metrics.FamilyConfig, 0, len(descriptors)+1)
+	families := make([]metrics.FamilyConfig, 0, len(descriptors)+2)
 	for _, descriptor := range descriptors {
 		families = append(families, metrics.FamilyConfig{
 			Descriptor:   descriptor,
@@ -261,6 +262,32 @@ func newConsumerMetricsCatalog(groups, sources [][]string) (*metrics.Catalog, er
 		MaxLabelSets: uint64(len(sources)),
 		Domain:       sourceDomain,
 	})
+	traceLabels := []string{"source", "group", "reason"}
+	traceValues := make([][]string, 0, len(groups)*2)
+	for _, group := range groups {
+		traceValues = append(traceValues,
+			[]string{group[0], group[1], "duplicate"},
+			[]string{group[0], group[1], "malformed"},
+		)
+	}
+	traceDomain, err := metrics.NewLabelDomain(metrics.LabelDomainConfig{
+		LabelNames: traceLabels,
+		Values:     traceValues,
+		Limits:     metrics.DefaultLabelDomainLimits(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	families = append(families, metrics.FamilyConfig{
+		Descriptor: metrics.Descriptor{
+			Name:       consumerTraceInvalidMetric,
+			Kind:       metrics.Counter,
+			Help:       "已准入的消费尝试中，原文追踪头重复或非法的次数。",
+			LabelNames: traceLabels,
+		},
+		MaxLabelSets: uint64(len(traceValues)),
+		Domain:       traceDomain,
+	})
 	return metrics.NewCatalog(families, metrics.DefaultLimits())
 }
 
@@ -273,6 +300,7 @@ func (s *consumerState) appendConsumerMetrics(samples []metrics.Sample) []metric
 	health := s.snapshotLocked()
 	commits := s.commitMetrics
 	lifecycle := s.lifecycleMetrics
+	trace := s.traceMetrics
 	var ready, paused int
 	if s.readinessReason(health, ConsumerReadyRequirement{}) == ConsumerReadySatisfied {
 		ready = 1
@@ -328,6 +356,28 @@ func (s *consumerState) appendConsumerMetrics(samples []metrics.Sample) []metric
 	samples = appendKafkaCounter(samples, consumerRestartsMetric, labels, lifecycle.restarts)
 	samples = appendKafkaCounter(samples, consumerReadyWaitsMetric, labels, lifecycle.readyWaits)
 	samples = appendKafkaCounter(samples, consumerReadyTimeoutMetric, labels, lifecycle.readyTimeouts)
+	for _, invalid := range []struct {
+		reason string
+		count  uint64
+	}{
+		{
+			reason: "duplicate",
+			count:  trace.duplicate,
+		},
+		{
+			reason: "malformed",
+			count:  trace.malformed,
+		},
+	} {
+		if invalid.count == 0 {
+			continue
+		}
+		traceLabels := append(labels[:len(labels):len(labels)], metrics.Label{
+			Name:  "reason",
+			Value: invalid.reason,
+		})
+		samples = appendKafkaCounter(samples, consumerTraceInvalidMetric, traceLabels, invalid.count)
+	}
 	if lifecycle.readyWaits != 0 {
 		samples = append(samples, metrics.Sample{
 			Name:   consumerReadyWaitMillisMetric,

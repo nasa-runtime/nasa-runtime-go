@@ -1,5 +1,5 @@
 // Package naimg 提供内存图片的压缩、尺寸调整与格式编码。
-// 参数校验不等于完整的资源预算；处理不可信输入时，使用方仍需约束字节量和解码尺寸。
+// 输入字节、声明像素和实际缩放目标均有固定预算；宿主负责调用并发和处理时长。
 package naimg
 
 import (
@@ -14,7 +14,11 @@ import (
 	"github.com/disintegration/imaging"
 )
 
-const maxOutputPixels = 100_000_000
+const (
+	maxInputBytes   = 128 << 20
+	maxInputPixels  = 100_000_000
+	maxOutputPixels = 100_000_000
+)
 
 // Filter 缩放重采样过滤器（默认 Lanczos，接近 thumbnailator 默认的高质量重采样）。
 // 5 种与 Rust Filter 枚举一一对应。
@@ -33,8 +37,9 @@ const (
 	FilterGaussian
 )
 
-// toImaging 把本包 Filter 映射到 imaging.ResampleFilter。
-// 说明：Rust 的 Triangle 对应线性插值，imaging 中即 Linear。
+// toImaging 业务作用：将公开重采样配置转换为实际缩放路径使用的过滤器。
+// 参数说明: 无。
+// 返回：对应过滤器，未识别枚举按默认的 Lanczos 处理。
 func (f Filter) toImaging() imaging.ResampleFilter {
 	switch f {
 	case FilterNearest:
@@ -94,7 +99,9 @@ type ImageError struct {
 	Msg  string
 }
 
-// Error 实现 error 接口；前缀对齐 Rust ImageError 的 Display 文案。
+// Error 业务作用：向调用方提供可区分的图片处理失败类别。
+// 参数说明: 无。
+// 返回：稳定类别前缀及对应错误详情。
 func (e *ImageError) Error() string {
 	switch e.Kind {
 	case KindDecode:
@@ -110,16 +117,38 @@ func (e *ImageError) Error() string {
 	}
 }
 
-// 内部构造各类错误的小工具，保持调用点简洁。返回标准 error 接口，规避 typed nil interface 隐患。
+// decodeErr 业务作用：报告输入图片识别、解码或输入预算拒绝。
+// 参数说明：
+// - format：错误的诊断格式。
+// - a：诊断格式引用的实际值。
+// 返回：可判定为 KindDecode 的错误。
 func decodeErr(format string, a ...any) error {
 	return &ImageError{Kind: KindDecode, Msg: fmt.Sprintf(format, a...)}
 }
+
+// encodeErr 业务作用：报告无法产生完整的目标编码字节。
+// 参数说明：
+// - format：错误的诊断格式。
+// - a：诊断格式引用的实际值。
+// 返回：可判定为 KindEncode 的错误。
 func encodeErr(format string, a ...any) error {
 	return &ImageError{Kind: KindEncode, Msg: fmt.Sprintf(format, a...)}
 }
+
+// unsupportedErr 业务作用：报告当前组件没有提供请求的图片编码方式。
+// 参数说明：
+// - format：错误的诊断格式。
+// - a：诊断格式引用的实际值。
+// 返回：可判定为 KindUnsupported 的错误。
 func unsupportedErr(format string, a ...any) error {
 	return &ImageError{Kind: KindUnsupported, Msg: fmt.Sprintf(format, a...)}
 }
+
+// invalidArgErr 业务作用：报告无法按选定质量、比例或目标尺寸处理的业务请求。
+// 参数说明：
+// - format：错误的诊断格式。
+// - a：诊断格式引用的实际值。
+// 返回：可判定为 KindInvalidArgument 的错误。
 func invalidArgErr(format string, a ...any) error {
 	return &ImageError{Kind: KindInvalidArgument, Msg: fmt.Sprintf(format, a...)}
 }
@@ -135,10 +164,9 @@ func Compress(data []byte, opts CompressOpts, format string) ([]byte, error) {
 		return nil, err
 	}
 
-	// 第二步：解码输入，同时拿到输入格式字符串（用于「保留输入格式」）。
-	img, inFormat, err := stdimage.Decode(bytes.NewReader(data))
+	img, inFormat, err := decodeInput(data)
 	if err != nil {
-		return nil, decodeErr("decode: %v", err)
+		return nil, err
 	}
 
 	// 第三步：确定输出格式。format="" → 保留输入格式；否则用显式覆盖值并归一化。
@@ -164,8 +192,50 @@ func Compress(data []byte, opts CompressOpts, format string) ([]byte, error) {
 	return encode(img, outFormat, opts.Quality)
 }
 
-// CompressScale 便捷封装：质量 + 等比缩放（对照 Rust compress_scale / Java compress(is, compSize, scale, os)）。
-// quality 直接给 float64（非指针），始终设置。
+// decodeInput 业务作用：在解码器分配正文像素前检查原编码字节及声明范围。
+// 参数说明：
+// - data：当前请求提交的完整编码材料。
+// 返回：实际图片及格式；超过输入额度、无法识别或实际像素不符合预算时失败。
+func decodeInput(data []byte) (stdimage.Image, string, error) {
+	if len(data) > maxInputBytes {
+		return nil, "", decodeErr("input byte budget exceeded")
+	}
+	config, format, err := stdimage.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", decodeErr("decode config: %v", err)
+	}
+	// 先拒绝超限的声明，再让解码器取得实际像素空间。输出缩小无法减少这一步的源分配。
+	if !fitsImagePixels(config.Width, config.Height, maxInputPixels) {
+		return nil, "", decodeErr("input pixel budget exceeded")
+	}
+	img, actualFormat, err := stdimage.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", decodeErr("decode: %v", err)
+	}
+	bounds := img.Bounds()
+	if actualFormat != format || !fitsImagePixels(bounds.Dx(), bounds.Dy(), maxInputPixels) {
+		return nil, "", decodeErr("decoded input format or pixel budget mismatch")
+	}
+	return img, actualFormat, nil
+}
+
+// fitsImagePixels 业务作用：用不会因两边相乘而溢出的方式检查像素预算。
+// 参数说明：
+// - width：需核对的图片宽度。
+// - height：需核对的图片高度。
+// - limit：当前输入或输出总像素上限。
+// 返回：有正宽高且总像素在额度内时为真。
+func fitsImagePixels(width, height, limit int) bool {
+	return width > 0 && height > 0 && width <= limit/height
+}
+
+// CompressScale 业务作用：以明确质量和原比例产生重新编码的图片。
+// 参数说明：
+// - data：输入图片编码字节。
+// - quality：有限的 JPEG 质量比例。
+// - scale：原图缩放比例。
+// - format：目标编码格式，空值沿用原格式。
+// 返回：在输入和输出预算内完成的图片，无法处理时返回错误。
 func CompressScale(data []byte, quality float64, scale float64, format string) ([]byte, error) {
 	q := quality
 	s := scale
@@ -176,9 +246,15 @@ func CompressScale(data []byte, quality float64, scale float64, format string) (
 	return Compress(data, opts, format)
 }
 
-// CompressSize 便捷封装：质量 + 定宽高 + keepAspect（对照 Rust compress_size /
-// Java compress(is, compSize, width, height, keepAspectRatio, os)）。
-// quality 为可选指针（nil = 不设质量，用编码器默认）。
+// CompressSize 业务作用：按明确目标宽高贴框或拉伸并编码图片。
+// 参数说明：
+// - data：输入图片编码字节。
+// - quality：可选 JPEG 质量，缺省使用编码器默认值。
+// - width：目标宽度。
+// - height：目标高度。
+// - keepAspect：是否保持原比例，缺省保持。
+// - format：目标编码格式，空值沿用原格式。
+// 返回：满足目标框及资源预算的编码图片；输入或选项不符时失败。
 func CompressSize(data []byte, quality *float64, width, height int, keepAspect *bool, format string) ([]byte, error) {
 	w := width
 	h := height
@@ -216,7 +292,7 @@ func validateOpts(opts *CompressOpts) error {
 	if opts.Height != nil && (*opts.Height <= 0 || *opts.Height > maxOutputPixels) {
 		return invalidArgErr("height outside the output pixel budget")
 	}
-	if opts.Width != nil && opts.Height != nil && *opts.Width > maxOutputPixels / *opts.Height {
+	if opts.Width != nil && opts.Height != nil && !fitsImagePixels(*opts.Width, *opts.Height, maxOutputPixels) {
 		return invalidArgErr("requested size exceeds %d output pixels", maxOutputPixels)
 	}
 	return nil
@@ -249,7 +325,7 @@ func resizeDimensions(sourceWidth, sourceHeight int, opts *CompressOpts) (int, i
 		width, height = width*scale, height*scale
 	}
 	width, height = max(math.Round(width), 1), max(math.Round(height), 1)
-	if width > maxOutputPixels || height > maxOutputPixels || int(width) > maxOutputPixels/int(height) {
+	if width > maxOutputPixels || height > maxOutputPixels || !fitsImagePixels(int(width), int(height), maxOutputPixels) {
 		return 0, 0, invalidArgErr("resize target exceeds %d output pixels", maxOutputPixels)
 	}
 	return int(width), int(height), nil
@@ -340,10 +416,12 @@ func fastResize(img stdimage.Image, w, h int, filter Filter) stdimage.Image {
 	return nil
 }
 
-// encode 按目标格式编码图片。
-//   - JPEG：quality 生效；q*100 round 后 clamp[1,100]（nil → 默认 85）。
-//   - PNG/GIF：忽略 quality（同 thumbnailator），按格式默认编码。
-//   - 其它格式：返回 Unsupported 错误。
+// encode 业务作用：按调用方选定的格式与适用的质量设置发布完整编码。
+// 参数说明：
+// - img：已经符合目标像素预算的图像。
+// - format：图片的目标格式。
+// - quality：可选 JPEG 质量，PNG 和 GIF 沿用编码器配置。
+// 返回：完整编码图片；格式未启用或编码失败时返回明确错误。
 func encode(img stdimage.Image, format string, quality *float64) ([]byte, error) {
 	var buf bytes.Buffer
 
@@ -376,8 +454,10 @@ func encode(img stdimage.Image, format string, quality *float64) ([]byte, error)
 	return buf.Bytes(), nil
 }
 
-// normalizeFormat 归一化格式字符串：jpg → jpeg，其余原样小写。
-// stdimage.Decode 对 JPEG 返回的格式名即 "jpeg"，显式覆盖时容许 "jpg"。
+// normalizeFormat 业务作用：统一 JPEG 编码器接受的两种格式名。
+// 参数说明：
+// - format：公开请求或解码器返回的格式。
+// 返回：JPEG 的规范格式名，其它格式沿用原值供编码器判定。
 func normalizeFormat(format string) string {
 	switch format {
 	case "jpg", "jpeg":
@@ -387,7 +467,12 @@ func normalizeFormat(format string) string {
 	}
 }
 
-// clampInt 把 v 夹到 [lo, hi]。
+// clampInt 业务作用：把调用方选择的比例投影到编码器允许的质量边界。
+// 参数说明：
+// - v：转换后的实际质量数值。
+// - lo：编码器允许的最低质量。
+// - hi：编码器允许的最高质量。
+// 返回：编码器可接受的质量整数。
 func clampInt(v, lo, hi int) int {
 	if v < lo {
 		return lo

@@ -384,12 +384,25 @@ func (di *docInfo) idOf(v reflect.Value) string {
 	return scalarToString(fieldValue(v, di.idIdx))
 }
 
-// toFields HASH 编码：全部字段 → (field, value) 对（含 id/占位符/未标 kind 字段，对照 Rust to_fields）。
-// 占位符字段也必须在内——值只存在 key 里且 key 不可逆推，不写 HASH 则 find 读回为空。
+// toFields 生成完整 HASH 文档的字段值。
+//
+// 业务作用：持久化实际标量值及键占位符，令完整写入能清除当前缺席的字段。
+// 参数说明:
+//   - v：提供 HASH 内容的文档值。
+//
+// 返回：返回待保存的字段值对，nil 指针省略，存在的零值和空字符串照常保存。
 func (di *docInfo) toFields(v reflect.Value) [][2]string {
 	out := make([][2]string, 0, len(di.allFields))
 	for _, sf := range di.allFields {
-		out = append(out, [2]string{sf.storeName, scalarToString(fieldValue(v, sf.fieldIdx))})
+		field := fieldValue(v, sf.fieldIdx)
+		for field.Kind() == reflect.Pointer {
+			field = field.Elem()
+		}
+		// nil 表示该字段缺席，完整写入脚本必须移除旧值，避免旧值继续命中索引。
+		if !field.IsValid() {
+			continue
+		}
+		out = append(out, [2]string{sf.storeName, scalarToString(field)})
 	}
 	return out
 }
@@ -459,9 +472,22 @@ func scalarToString(v reflect.Value) string {
 	}
 }
 
-// setScalarFromString 把存储串解析回标量字段（对照 Rust 宏 FromStr）。
+// setScalarFromString 把存储字符串恢复成文档标量。
+//
+// 业务作用：保留实际字段类型及可空标量的在场语义。
+// 参数说明:
+//   - fv：需要回填的可写字段。
+//   - raw：Redis HASH 返回的字段值。
+//
+// 返回：值能转换时回填对应字段；不兼容时返回错误，可空字段只在转换成功后发布。
 func setScalarFromString(fv reflect.Value, raw string) error {
 	switch fv.Kind() {
+	case reflect.Pointer:
+		value := reflect.New(fv.Type().Elem())
+		if err := setScalarFromString(value.Elem(), raw); err != nil {
+			return err
+		}
+		fv.Set(value)
 	case reflect.String:
 		fv.SetString(raw)
 	case reflect.Bool:

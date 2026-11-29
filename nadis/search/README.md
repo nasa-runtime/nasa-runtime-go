@@ -8,6 +8,8 @@
 
 `Save`、`FindByID`、`RemoveByID` 提供文档操作；`NewQuery` 的 TagEq、Between、TextMatch、GeoWithin、Limit 等表达查询，`NewAggregate` 描述聚合。`NewJsonArrayOps[T]` 处理数组布局，不等于普通 HASH 索引。
 
+HASH 文档支持指针形式的可空标量。非空指针保存所指向的值，包括零、空字符串与 `false`。nil 指针在完整写入时移除对应 Redis 字段，读取缺失字段得到 nil。
+
 编码 RedisJSON 文档时递归省略对象的空成员，保留数组中 `null` 的位置、布尔和数值零值，以及 Go JSON 编码产生的数字文本。RedisJSON 和 Redis Search 的索引仍各自按后端数值类型处理。
 
 数组追加和覆盖要求 JSON 根对象的 ID 属性名、类型和值与数组元数据及原业务 ID 一致。整数身份按有符号 64 位精确比较，涉及浮点表示时要求绝对值小于 `2^53`。批量追加在发送任何分组前校验全部正文。

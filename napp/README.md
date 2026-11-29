@@ -372,6 +372,12 @@ redis_pipelines:
 
 在支持 `http.ResponseController` 截止点的宿主中，同一预算也限制请求读取和响应传输。提前返回 504 时，HTTP/1 连接停止复用。已发送响应头的 HTTP/1 流会拒绝新的正文写入，连接在处理函数退出时收口。正常结束时保留已声明的 trailer。应将单副本并发保护等生命周期门禁包在总期限外侧，使超时后的实际处理和清理仍持有原额度。需转交连接所有权的路由单独挂载和管理。
 
+## 浏览器跨域访问
+
+通过 `NewHTTPCORS` 冻结 `HTTPCORSOptions` 后，将 `Middleware` 挂载在认证及业务之前。`AllowedOrigins` 精确比较原始来源，`AllowedMethods` 和 `AllowedHeaders` 使用逗号分隔的 HTTP 标识。通配来源 `*` 与 `AllowCredentials` 不能同时启用。需要凭据时应明确列出允许的来源。
+
+带预检方法头的 `OPTIONS` 返回空 204。只有来源、方法及全部请求头都获准时才附加允许头，预检缓存按照 `MaxAgeSeconds` 设置，并按来源、方法和头名单区分。实际请求仍由业务链认证及授权，带来源的响应按 `Origin` 区分缓存，只有策略获准的来源和方法会获得本层浏览器许可头。
+
 ## Redis 共享固定窗口配额
 
 `NewRedisRateLimitProvider` 从调用方明确选择的 Redis 客户端和 `RedisRateLimitOptions.Namespace` 建立共享配额。多个副本使用同一物理 Redis、命名空间和主体时共用同一个窗口。`Check` 从首次命中开启窗口，拒绝请求同样计数。超额时携带剩余等待建议。主体应由宿主验证，API 密钥等敏感凭据在调用前应摘要。

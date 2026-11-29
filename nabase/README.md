@@ -30,6 +30,10 @@ JSON 配置接受原生无符号整数或带单位字符串。YAML 配置接受�
 
 宿主实现 `TranslateEngine` 或提供 `TranslateEngineFunc`，再用 `NewFallbackTranslateEngine` 按优先级组合。回退链返回首个明确命中的非空白译文，并沿调用上下文停止后续尝试。
 
+用 `NewTranslator` 创建独立翻译实例。初始关闭，使用 `SetEngine` 注入引擎和 `SetEnabled(true)` 启用。调用 `TranslateTo` 或 `TranslateFromTo`，空白、同语种和没有有效译文时保留原文。`PutAliases` 可以补充实例的语言声明。
+
+成功译文进入当前内存缓存。同键未命中共用固定数量的排队位置，先完成的调用写入后，等待者即可复用译文。`SetCache` 可以更换实现，已经接纳的调用沿原缓存完成。`ReloadCache` 触发支持重载的缓存，默认内存实现清空当前条目。
+
 ## 边界与观测
 
 `date.SystemClock` 为本地期限和耗时提供单调时钟，为协议与审计提供 UTC 墙钟。墙钟可能回拨，分布式租约使用服务端权威时间。解析失败及算术溢出由相应入口报告。[日期与双时钟](date/README.md)

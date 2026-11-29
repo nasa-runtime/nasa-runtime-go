@@ -146,7 +146,17 @@ func DefaultTranslateAliases() map[string]string {
 // - raw：候选语言标签，可包含下划线、首尾空白以及列表或权重分隔符。
 // 返回：选择首个语言标识并查目录，未知和空白返回 DefaultTranslateFallback。
 func NormalizeTranslateLanguage(raw string) string {
-	if normalized, found := translateAliases[translateLanguageKey(raw)]; found {
+	return resolveTranslateLanguage(translateAliases, raw)
+}
+
+// resolveTranslateLanguage 业务作用：按调用所属的语言目录裁决外部标签。
+// 参数说明：
+// - aliases：已冻结或由宿主持锁的别名目录。
+// - raw：未经归一的语言标识。
+// 返回：有效目录命中，空白及未知标签沿默认语言。
+func resolveTranslateLanguage(aliases map[string]string, raw string) string {
+	key := translateLanguageKey(raw)
+	if normalized, found := aliases[key]; key != "" && found {
 		return normalized
 	}
 	return DefaultTranslateFallback

@@ -159,6 +159,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 `NewParticipantResultPublisher` 将结果 Outbox 绑定到固定协调服务与本参与方结果凭据。它在 `/results` 原样签名并发送持久正文，复用同一个事件 ID，每次尝试使用新的 nonce。`Committed` 和 `Duplicate` 都确认原结果。协议明确拒绝时交给 Outbox 的终止处理，网络中断、临时拒绝和收据不明时保留原事件继续投递。
 
+结果派发使用独立于命令路由租约的恢复资格。命令入口停止并排干后，恢复实例可以连接原业务库，用原参与方的结果凭据启动同源 Outbox Dispatcher，继续交付已经提交的结果。原租户、事件 ID、正文和链路来自持久行，协调服务确认后由 Dispatcher 推进派发状态。
+
 `NewParticipantExecutor` 为正向步骤绑定已冻结的定义、本地处理函数、协调端身份和当前租约。业务来源需要迁移同源 Inbox、Outbox 以及 [MySQL](schema/mysql/participant_step.sql) 或 [PostgreSQL](schema/postgresql/participant_step.sql) 步骤门禁。应用显式准备对应后端的 Inbox 和 Outbox，传入执行器的 `Inbox` 与 `Outbox`；两者的来源代次都须与业务 `natx.Source` 一致。只使用远程客户端的应用可直接导入本包，无须链接数据库驱动。`Execute` 接收入口认证的发送者和复验的命令，使用同一事务去重、锁定步骤、运行同步业务并追加结果。业务函数从传入的事务上下文取得原连接。原命令重复时返回 `ParticipantDeliveryDuplicate`，新的尝试复用持久的正向裁决，同一效果只执行业务一次。事务失败时由原命令重投，已持久化的取消门禁会阻止正向效果。
 
 `CancelLocal` 处理 `local-fenceable` 步骤的取消命令。取消与正向执行锁住同一个步骤。取消先到时，屏障与 `CANCEL_CONFIRMED` 结果一起提交，后到的正向命令只能提交去重记录。已有正向终态时，取消结果携带该终态；原效果仍不确定时返回 `RESOLUTION_PENDING`。同一取消效果重投沿用原裁决。

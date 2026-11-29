@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"time"
+
+	"nasa/natx"
 )
 
 type dataSourceBudget struct {
@@ -119,6 +121,10 @@ func openOwned(ctx context.Context, name string, options DataSourceOptions, prep
 	if err != nil {
 		return nil, err
 	}
+	observer, err := natx.NewSQLiteConnectionWaitObserver(name, id)
+	if err != nil {
+		return nil, err
+	}
 	// 原文件与本次调用引用已固定，随机身份读取也由这次启动责任实际等待，不能脱离到后台补造owner身份。
 	original = &dataSourceState{
 		identity: DataSourceIdentity{
@@ -126,15 +132,16 @@ func openOwned(ctx context.Context, name string, options DataSourceOptions, prep
 			FileOwnerID: file.state.id,
 			Name:        name,
 		},
-		options:     options,
-		file:        file,
-		root:        root,
-		children:    make(map[uint64]*sourceConnection),
-		maintenance: make(chan struct{}, 1),
-		cache:       newCacheGeneration(id),
-		stopped:     make(chan struct{}),
-		changed:     make(chan struct{}),
-		done:        make(chan struct{}),
+		options:      options,
+		file:         file,
+		root:         root,
+		children:     make(map[uint64]*sourceConnection),
+		maintenance:  make(chan struct{}, 1),
+		cache:        newCacheGeneration(id),
+		waitObserver: observer,
+		stopped:      make(chan struct{}),
+		changed:      make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	file.state.mu.Lock()
 	file.state.nativeLimit = options.MaxConnections

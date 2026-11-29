@@ -63,6 +63,7 @@ type ConnectionWaitObserver struct {
 
 type connectionWaitObserverState struct {
 	source     *sourceState
+	sqlite     SourceIdentity
 	cells      [5]connectionWaitObservationCell
 	rejections [ConnectionRejectionCount]connectionRejectionCell
 }
@@ -96,7 +97,7 @@ func NewConnectionWaitObserver(source *Source) (*ConnectionWaitObserver, error) 
 // 返回：共享原私有状态时成功；来源停止不抹去已受理等待的终态资格，nil、零值及同名新来源拒绝。
 func (o *ConnectionWaitObserver) ValidateSource(source *Source) error {
 	// 统计必须跟随实际连接责任，不能让同名新来源继续使用旧来源的单元。
-	if o == nil || o.state == nil || source == nil || source.state != o.state.source {
+	if o == nil || o.state == nil || source == nil || source.state == nil || source.state != o.state.source {
 		return ErrConnectionWaitObservationInvalid
 	}
 	return nil
@@ -226,6 +227,10 @@ func (o *ConnectionWaitObserver) Snapshot() ([]ConnectionWaitSnapshot, error) {
 		return nil, ErrConnectionWaitObservationInvalid
 	}
 	state := o.state
+	identity := state.metricIdentity()
+	if identity.Generation == 0 {
+		return nil, ErrConnectionWaitObservationInvalid
+	}
 	result := make([]ConnectionWaitSnapshot, len(state.cells))
 	for index := range state.cells {
 		kind, purpose := ConnectionWaitAcquire, ConnectionPurpose(index+1)
@@ -235,7 +240,7 @@ func (o *ConnectionWaitObserver) Snapshot() ([]ConnectionWaitSnapshot, error) {
 		cell := &state.cells[index]
 		cell.mu.Lock()
 		result[index] = ConnectionWaitSnapshot{
-			Source:    state.source.identity,
+			Source:    identity,
 			Kind:      kind,
 			Purpose:   purpose,
 			Open:      cell.open,

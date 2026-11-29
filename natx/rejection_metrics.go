@@ -34,7 +34,7 @@ func DefaultConnectionRejectionMetricsConfig() ConnectionRejectionMetricsConfig 
 
 // NewConnectionRejectionMetricsSource 业务作用：冻结原来源的七原因拒绝目录，使执行前拒绝可独立接入中立Collector。
 // 参数说明：
-// - config：最多64个原观察域，实际MySQL或pq/pgx来源；目录和域预算必须完整容纳所有零值系列。
+// - config：最多64个原观察域，实际 MySQL、PostgreSQL 或 SQLite 来源；目录和域预算必须完整容纳所有零值系列。
 // 返回：固定Reader；来源无效、同协议标签碰撞或预算不足时整体拒绝，不合并独立来源、不创建未知请求标签或执行拒绝逻辑。
 func NewConnectionRejectionMetricsSource(config ConnectionRejectionMetricsConfig) (*ConnectionRejectionMetricsSource, error) {
 	if len(config.Observers) > MaxConnectionWaitMetricSources {
@@ -54,16 +54,16 @@ func NewConnectionRejectionMetricsSource(config ConnectionRejectionMetricsConfig
 	seen := make(map[[2]string]bool, len(config.Observers))
 	values := make([][]string, 0, len(config.Observers)*ConnectionRejectionCount)
 	for _, observer := range config.Observers {
-		if observer == nil || observer.state == nil || observer.state.source == nil || observer.state.source.identity.Generation == 0 {
+		if observer == nil || observer.state == nil {
 			return nil, ErrConnectionRejectionInvalid
 		}
-		identity := observer.state.source.identity
+		identity := observer.state.metricIdentity()
 		driver, valid := connectionMetricDriver(identity.Driver)
 		key := [2]string{
 			driver,
 			identity.Name,
 		}
-		if !valid || seen[key] {
+		if !valid || identity.Generation == 0 || seen[key] {
 			// 标签中不含进程代际或观察域身份，碰撞时不能把两组独立责任暗中合并。
 			return nil, ErrConnectionRejectionInvalid
 		}

@@ -68,30 +68,38 @@ func (o *metricsExporterOwner) prepareSQLMetrics(ctx context.Context, scope *Sco
 		if err != nil {
 			return err
 		}
-		wait, err := natx.NewConnectionWaitMetricsSource(waits)
-		if err != nil {
-			return err
-		}
-		rejections, err := natx.NewConnectionRejectionMetricsSource(natx.ConnectionRejectionMetricsConfig{
-			Observers:     waits.Observers,
-			CatalogLimits: limits.CatalogLimits,
-			DomainLimits:  limits.DomainLimits,
-		})
-		if err != nil {
-			return err
-		}
-		readers = append(readers, pool, wait, rejections)
+		readers = append(readers, pool)
 	}
 	if len(sqliteOwners) != 0 {
-		pool, err := BindSQLiteConnectionPoolMetrics(ctx, scope, sqliteOwners, sqlite.ConnectionPoolMetricsConfig{
+		pool, err := bindSQLiteConnectionPoolMetrics(ctx, scope, sqliteOwners, sqlite.ConnectionPoolMetricsConfig{
 			CatalogLimits: limits.CatalogLimits,
 			DomainLimits:  limits.DomainLimits,
+		}, func(source sqlite.DataSource) error {
+			observer, err := source.ConnectionWaitObserver()
+			if err != nil {
+				return err
+			}
+			waits.Observers = append(waits.Observers, observer)
+			return nil
 		})
 		if err != nil {
 			return err
 		}
 		readers = append(readers, pool)
 	}
+	wait, err := natx.NewConnectionWaitMetricsSource(waits)
+	if err != nil {
+		return err
+	}
+	rejections, err := natx.NewConnectionRejectionMetricsSource(natx.ConnectionRejectionMetricsConfig{
+		Observers:     waits.Observers,
+		CatalogLimits: limits.CatalogLimits,
+		DomainLimits:  limits.DomainLimits,
+	})
+	if err != nil {
+		return err
+	}
+	readers = append(readers, wait, rejections)
 	reader, err := metrics.NewCollector(metrics.CollectorConfig{
 		Readers:       readers,
 		GroupLimits:   limits,

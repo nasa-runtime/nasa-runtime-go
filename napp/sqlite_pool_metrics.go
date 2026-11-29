@@ -22,6 +22,18 @@ var sqlitePoolMetricsBindingFaults [5]nalog.EventGate
 // - config：原完整目录及标签域预算，Sources必须为空，由本次私有来源权威提供。
 // 返回：复用Native四gauge合同的只读历史读者；全部权限、目录预算和终态复验成功才交付，不执行SQL、保活文件、安装采样或HTTP，关闭后不按名称重绑。
 func BindSQLiteConnectionPoolMetrics(ctx context.Context, scope *Scope, sourceOwners []string, config sqlite.ConnectionPoolMetricsConfig) (reader *sqlite.ConnectionPoolMetricsSource, err error) {
+	return bindSQLiteConnectionPoolMetrics(ctx, scope, sourceOwners, config, nil)
+}
+
+// bindSQLiteConnectionPoolMetrics 业务作用：在同一已验证原池借用内冻结池目录及需要的其它原来源观察事实。
+// 参数说明：
+// - ctx：原准备、所有真实借用及交付边界的预算。
+// - scope：对所有原来源有显式直接依赖的准备作用域。
+// - sourceOwners：已经冻结的原来源名称列表。
+// - config：池目录及标签预算；来源从原资源权威取得。
+// - observe：可选内部观察动作，只读取同一原 SQLite 身份和观测入口。
+// 返回：原物理池只读目录；任一借用、权限或观察失败时拒绝整个交付。
+func bindSQLiteConnectionPoolMetrics(ctx context.Context, scope *Scope, sourceOwners []string, config sqlite.ConnectionPoolMetricsConfig, observe func(sqlite.DataSource) error) (reader *sqlite.ConnectionPoolMetricsSource, err error) {
 	entered := false
 	defer func() {
 		if !entered {
@@ -116,6 +128,11 @@ func BindSQLiteConnectionPoolMetrics(ctx context.Context, scope *Scope, sourceOw
 				return ErrSQLitePoolMetricsBinding
 			}
 			sources[index] = authority.source
+			if observe != nil {
+				if err := observe(authority.source); err != nil {
+					return err
+				}
+			}
 			return bind(index + 1)
 		})
 	}

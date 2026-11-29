@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"nasa/nalog"
+	"nasa/natx"
 )
 
 const MaxDataSourceCalls = 64
@@ -57,6 +58,7 @@ type dataSourceState struct {
 	file            *FileOwner
 	root            *fileReference
 	capabilities    ConnectionCapabilities
+	waitObserver    *natx.SQLiteConnectionWait
 	children        map[uint64]*sourceConnection
 	pending         []*sourceAcquire
 	active          int
@@ -172,6 +174,16 @@ func (s *DataSource) Identity() (DataSourceIdentity, error) {
 		return DataSourceIdentity{}, ErrDataSourceClosed
 	}
 	return s.state.identity, nil
+}
+
+// ConnectionWaitObserver 业务作用：交付本代 SQLite 文件池的只读取池观测，供统一指标出口组合。
+// 参数说明: 无。
+// 返回：原观察域句柄；未初始化来源拒绝，关闭后的读者保留本代历史事实。
+func (s *DataSource) ConnectionWaitObserver() (*natx.ConnectionWaitObserver, error) {
+	if s == nil || s.state == nil {
+		return nil, ErrDataSourceClosed
+	}
+	return s.state.waitObserver.Observer()
 }
 
 // Capabilities 业务作用：读取来源首连接实际确认的固定能力，不重复打开文件或探测引擎。

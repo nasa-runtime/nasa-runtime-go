@@ -78,16 +78,20 @@ func (o *ConnectionWaitObserver) Reject(source *Source, reason ConnectionRejecti
 // 参数说明: 无。
 // 返回：固定顺序的独立快照，包含零值和饱和事实；零观察域拒绝，单元内自洽、跨单元不承诺同时，不读取连接或错误。
 func (o *ConnectionWaitObserver) Rejections() ([]ConnectionRejectionSnapshot, error) {
-	if o == nil || o.state == nil || o.state.source == nil {
+	if o == nil || o.state == nil {
 		return nil, ErrConnectionRejectionInvalid
 	}
 	state := o.state
+	identity := state.metricIdentity()
+	if identity.Generation == 0 {
+		return nil, ErrConnectionRejectionInvalid
+	}
 	result := make([]ConnectionRejectionSnapshot, ConnectionRejectionCount)
 	for index := range state.rejections {
 		cell := &state.rejections[index]
 		cell.mu.Lock()
 		result[index] = ConnectionRejectionSnapshot{
-			Source:    state.source.identity,
+			Source:    identity,
 			Reason:    ConnectionRejection(index + 1),
 			Rejected:  cell.rejected,
 			Saturated: cell.saturated,

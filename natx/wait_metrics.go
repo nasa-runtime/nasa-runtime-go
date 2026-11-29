@@ -46,7 +46,7 @@ func DefaultConnectionWaitMetricsConfig() ConnectionWaitMetricsConfig {
 
 // NewConnectionWaitMetricsSource 业务作用：冻结原观察域及完整等待指标身份，按全部固定结果和直方图展开审计容量。
 // 参数说明：
-// - config：最多64个原观察域，MySQL及pq/pgx来源受支持；目录与域预算均须有效，空目录合法。
+// - config：最多64个原观察域，MySQL、PostgreSQL及SQLite来源受支持；目录与域预算均须有效，空目录合法。
 // 返回：可直接交给中立Collector的固定Reader，不读取数据库；同driver和datasource标签碰撞、零域或完整预算不足整体拒绝，不合并独立来源或丢弃系列。
 func NewConnectionWaitMetricsSource(config ConnectionWaitMetricsConfig) (*ConnectionWaitMetricsSource, error) {
 	if len(config.Observers) > MaxConnectionWaitMetricSources {
@@ -65,12 +65,12 @@ func NewConnectionWaitMetricsSource(config ConnectionWaitMetricsConfig) (*Connec
 	}
 	seen := make(map[[2]string]struct{}, len(config.Observers))
 	for _, observer := range config.Observers {
-		if observer == nil || observer.state == nil || observer.state.source == nil || observer.state.source.identity.Generation == 0 {
+		if observer == nil || observer.state == nil {
 			return nil, ErrConnectionWaitMetricsInvalid
 		}
-		identity := observer.state.source.identity
+		identity := observer.state.metricIdentity()
 		driver, valid := connectionMetricDriver(identity.Driver)
-		if !valid {
+		if !valid || identity.Generation == 0 {
 			return nil, ErrConnectionWaitMetricsInvalid
 		}
 		key := [2]string{
@@ -144,6 +144,8 @@ func connectionMetricDriver(description string) (string, bool) {
 		return "mysql", true
 	case "github.com/lib/pq.Driver", "github.com/jackc/pgx/v5/stdlib.Driver":
 		return "postgresql", true
+	case "sqlite":
+		return "sqlite", true
 	default:
 		return "", false
 	}

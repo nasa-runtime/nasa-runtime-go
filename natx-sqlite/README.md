@@ -120,6 +120,8 @@ OpenOwned原入口仍保留失败不交付部分owner的合同；需要观察初
 目录最多64个已经准备的原来源，冻结原实例和名称，driver固定sqlite；关闭后仍可观察原历史。
 相同名称的重复声明或新owner不能合并到同一标签目录，空目录合法。构造不连接数据库或安装采样任务。
 
+`source.ConnectionWaitObserver()` 交付原文件池的只读等待域，可交给 `natx.NewConnectionWaitMetricsSource`。实际 FIFO 排队、原生建连和成功领取计入 `purpose="direct"`。达到取池期限或原调用取消时保留各自终态。连接交给业务后，SQL、回滚和后续返池继续使用原借用责任，等待时长在交接前结束。
+
 指标使用与其它SQL后端相同的两族固定合同，每来源四条gauge系列：
 
 | 指标 | 标签与实际含义 |

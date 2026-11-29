@@ -298,6 +298,16 @@ func (s *dataSourceState) finishCall(reference *fileReference) {
 // - deadline：原取池期限，与总预算取早，不随换候选或通知重新开始。
 // 返回：唯一已登记借用；等待超时/取消不执行SQL，建连始终同步并由来源监督其真实done。
 func (s *dataSourceState) acquireNative(budget dataSourceBudget, deadline time.Time) (child *sourceConnection, err error) {
+	if s.waitObserver != nil {
+		finish, observationErr := s.waitObserver.BeginSQLiteAcquire()
+		if observationErr != nil {
+			return nil, observationErr
+		}
+		// 等待覆盖原 FIFO 入队、真实建连和借用登记。只有已经取得连接才记录成功，正文与返池另行负责。
+		defer func() {
+			finish(sqliteAcquireOutcome(child, err))
+		}()
+	}
 	ticket := &sourceAcquire{deadline: deadline}
 	s.mu.Lock()
 	if s.stopping {

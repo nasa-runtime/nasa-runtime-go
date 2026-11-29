@@ -18,6 +18,12 @@
 
 JSON 配置接受原生无符号整数或带单位字符串。YAML 配置接受非负有符号整数或容量字符串，超过 `int64` 的容量请加引号。需要检查 YAML 的显式空值时，可在解码为 `yaml.Node` 后调用 `UnmarshalYAML` 检查对应标量。
 
+## 文本与环境变量
+
+`IsBlank` 判断 Unicode 空白。`NonBlank` 按同样规则校验并保留原文本，`TrimmedNonBlank` 返回裁剪后的内容。`NonEmpty` 允许空白正文，只检查长度。
+
+`LookupEnvRelaxed` 先按原键读取，再按 `RelaxedEnvKey` 的结果读取。比如 `app.redis-url` 的宽松键为 `APP_REDIS_URL`。命中的有效 UTF-8 非空白值保留原格式。`EnvRelaxedOr` 在两个键均无有效配置时返回宿主提供的默认值。
+
 ## 边界与观测
 
 `date.SystemClock` 为本地期限和耗时提供单调时钟，为协议与审计提供 UTC 墙钟。墙钟可能回拨，分布式租约使用服务端权威时间。解析失败及算术溢出由相应入口报告。[日期与双时钟](date/README.md)

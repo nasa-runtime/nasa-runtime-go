@@ -102,8 +102,8 @@ func (s *Source) WithConnection(ctx context.Context, action func(context.Context
 // 参数说明：
 // - ctx：原取池、执行及关闭总预算，不重新设置期限。
 // - purpose：已知固定用途，不改变事务或会话门禁。
-// - report：可选本次局部报告位置，仅当报告、observer和取池超时通知均停用时不计时；预检拒绝不产生取池尝试。
-// - observer：可选原来源的完整等待单元，nil不增加统计责任。
+// - report：可选本次局部报告位置，预检拒绝不产生取池尝试。
+// - observer：可选原来源的完整等待单元，缺失时采用已启用的共享观测。
 // - preflight：可选固定政策资格错误，仅在原SQL作用域门禁之后拒绝，不取得连接或改变原拒绝责任。
 // - action：实际取得连接且清理证据登记后执行的同步正文。
 // 返回：原普通借用结果；报告只描述db.Conn等待，SQL、消费者、后续证据及日志不进入等待时长。
@@ -201,7 +201,7 @@ func (s *Source) withConnectionReport(ctx context.Context, purpose ConnectionPur
 	conn, cause, contextErr = acquireSQLConnection(ctx, state.db, state, purpose, report, observer)
 	if cause != nil {
 		err = cause
-		if report == nil && observer == nil {
+		if report == nil && observer == nil && state.waitObserver == nil {
 			contextErr = ctx.Err()
 		}
 		if contextErr != nil {

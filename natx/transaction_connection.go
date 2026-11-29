@@ -43,7 +43,7 @@ func (m *ConnectionWaitMonitor) WithTransactionConnection(ctx context.Context, a
 // withTransactionConnection 业务作用：统一原来源门禁、一次槽获取和真实嵌套责任，失败或异常先保护原事务再观察。
 // 参数说明：
 // - ctx：原事务context，不重新获取连接或生成期限。
-// - observer：可选原来源完整统计，入口冻结后不接受同名替换。
+// - observer：可选原来源完整统计，缺失时使用来源已冻结的共享观测。
 // - policy：可选原来源等待日志，不能在错误统计域上发放许可。
 // - action：必须在返回前结束全部SQL与defer的同步正文。
 // 返回：原获取报告和原错误；未到槽获取时无等待样本，固定拒绝只记原观察域，panic与Goexit保留原展开及回滚语义。
@@ -60,6 +60,9 @@ func (s *Source) withTransactionConnection(ctx context.Context, observer *Connec
 	var frozenObserver *ConnectionWaitObserver
 	var frozenPolicy *ConnectionWaitLogPolicy
 	var preflight error
+	if observer == nil && source.state.waitObserver != nil {
+		observer = &ConnectionWaitObserver{state: source.state.waitObserver}
+	}
 	if observer != nil {
 		frozen := *observer
 		frozenObserver = &frozen

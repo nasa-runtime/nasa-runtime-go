@@ -75,14 +75,17 @@ type connectionWaitObservationCell struct {
 	saturated bool
 }
 
-// NewConnectionWaitObserver 业务作用：为真实原来源预留五个完整等待单元及七个执行前拒绝单元，不按请求扩张维度。
+// NewConnectionWaitObserver 业务作用：取得真实原来源的五个等待单元及七个执行前拒绝单元，不按请求扩张维度。
 // 参数说明：
 // - source：已经构造的原来源，不接受零值，不按公开名称或代际描述授予观察资格。
-// 返回：全部固定单元为零的独立观察域，不取连接、不安装全局指标、不持有Source在途或关闭责任。
+// 返回：已启用共享观测时取得原域，其他来源获得全零独立域，不取连接或持有来源关闭责任。
 func NewConnectionWaitObserver(source *Source) (*ConnectionWaitObserver, error) {
 	// 名称和公开代际不能代替真实原状态，拒绝零来源以免生成可被错误合并的观察域。
 	if source == nil || source.state == nil || source.state.identity.Generation == 0 {
 		return nil, ErrConnectionWaitObservationInvalid
+	}
+	if source.state.waitObserver != nil {
+		return &ConnectionWaitObserver{state: source.state.waitObserver}, nil
 	}
 	return &ConnectionWaitObserver{state: &connectionWaitObserverState{source: source.state}}, nil
 }

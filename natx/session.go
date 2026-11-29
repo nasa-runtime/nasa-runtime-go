@@ -124,8 +124,8 @@ func (s *Source) WithSession(ctx context.Context, action func(context.Context, *
 // 参数说明：
 // - ctx：原SQL域传播与总预算。
 // - purpose：固定取池用途，不表示会话容量排队。
-// - report：可选独立报告目标，仅当报告、observer和取池超时通知均停用时不计时。
-// - observer：可选原来源的完整等待单元，nil不增加统计责任。
+// - report：可选独立报告目标，后续会话及退役操作不计获取时长。
+// - observer：可选原来源的完整等待单元，缺失时使用来源已启用的共享观测。
 // - preflight：显式观察入口冻结的政策资格失败，不能抢在原SQL作用域保护之前处理。
 // - action：原会话准备完成后执行的同步正文。
 // 返回：原会话裁决，任何报告都不提前归还来源、会话额度或物理连接责任。

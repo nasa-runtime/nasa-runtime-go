@@ -28,6 +28,8 @@ type SourceConfig struct {
 	MaxSessions     int
 	MaxConnections  int
 	AcquireAlert    ConnectionAcquireAlertPolicy
+	// ObserveConnectionWaits 使原来源的普通连接、会话、事务与 Mapper 共用固定等待域。
+	ObserveConnectionWaits bool
 }
 
 // SourceIdentity 是来源的只读描述；Driver 是实际驱动类型，Generation 仅在当前进程内有效。
@@ -56,12 +58,13 @@ type sourceState struct {
 	cleanupErr   error
 	cleanupWaits nalog.EventGate
 	acquireAlert *connectionAcquireAlertState
+	waitObserver *connectionWaitObserverState
 }
 
 // NewSource 的业务作用：在开放命名事务准入前校验配置、探测连接并建立独立来源身份。
 // 参数说明:
 //   - ctx: 启动探测的 context，应由宿主设置明确期限。
-//   - config: 来源名称、已配置的池、正事务容量、各0至1024的独占会话及普通连接容量和可选冻结取池超时通知政策；构造后修改不改变此来源。
+//   - config: 来源名称、已配置的池、事务及连接容量，并可选择冻结取池超时通知和完整等待观测；构造后修改不改变此来源。
 //
 // 返回: 成功返回可使用的来源；配置、探测、期限或代际耗尽失败返回错误，不关闭宿主的池。
 func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
@@ -120,6 +123,10 @@ func NewSource(ctx context.Context, config SourceConfig) (*Source, error) {
 	if alert != nil {
 		alert.source = source.state.identity
 		alert.facts.Source = source.state.identity
+	}
+	if config.ObserveConnectionWaits {
+		// 在来源交付前固定唯一共享等待域，真实取池与事务槽只能向同一原域累计一次。
+		source.state.waitObserver = &connectionWaitObserverState{source: source.state}
 	}
 	if config.MaxSessions > 0 || config.MaxConnections > 0 || alert != nil {
 		delivered := false

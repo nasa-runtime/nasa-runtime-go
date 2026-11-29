@@ -122,8 +122,7 @@ SDK自身可能调用错误的Is或Unwrap，报告层不增加对原错误的方
 
 原Source在宿主context回调前固定。报告完成后，来源容量继续覆盖业务、真实事务收尾和提交后通知，
 调用者取消Close等待不会提前释放责任。回调报告被修改不影响返回报告；
-panic或Goexit沿原事务回滚及清理路径传播，不正常交付返回报告。旧Run不增加取池计时，
-本接口不自动输出等待事件或装配事务连接槽观测。
+panic或Goexit沿原事务回滚及清理路径传播，不正常交付返回报告。未启用来源级观测的 `Run` 直接获取连接，报告入口可按需读取真实等待时长。
 
 ## 外层事务显式等待日志
 
@@ -154,7 +153,7 @@ Allowed计数只证明许可已消费，不证明输出成功。
 日志阻塞时BEGIN已完成，原事务、连接和Source在途责任继续保留，业务尚未开始；
 Close等待超时不释放它们。日志panic或Goexit沿原事务回滚和驱动清理路径传播，
 回滚未确认仍保留原失败证据，已消费许可不退还。事务超时仍由原预算和驱动协作，
-不会因为日志阻塞而提前宣布物理事务结束。它不自动开启事务连接槽观测、内部排队、完整等待指标或通知。
+不会因为日志阻塞而提前宣布物理事务结束。事务槽、完整等待指标及通知各自使用原来源配置。
 同代配置可以通过[napp来源目录计划](../napp/README.md#原来源目录的连接等待日志配置)显式准备政策。
 
 ## 固定原来源完整等待观察
@@ -162,7 +161,7 @@ Close等待超时不释放它们。日志panic或Goexit沿原事务回滚和驱�
 `NewConnectionWaitObserver(source)`为一个已构造原Source固定五个观察单元：
 取池的Mapper、Migration、Probe、Direct，以及独立的Direct事务连接槽。
 它不按请求或未知名称创建槽，不取得Source容量或关闭权，同名新来源不能借用原观察域。
-显式复制同一observer句柄共享统计，新建observer各自独立。
+显式复制同一 observer 句柄共享统计。为 `SourceConfig` 启用 `ObserveConnectionWaits` 后，`NewConnectionWaitObserver` 交付此原来源唯一的共享等待域。普通连接、独占会话、外层事务、Mapper 和事务连接槽沿实际原操作记账，显式报告与共享观测共用一次完成事实。未启用共享观测时，每次构造得到独立域。
 
 `ObserveConnectionWait(ctx, observer, source, kind, purpose, action)`围绕同步获取动作及其defer，
 返回原值、独立ConnectionWaitReport和原错误。宿主须先完成实际来源准入，

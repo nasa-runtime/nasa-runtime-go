@@ -21,3 +21,20 @@ Linux 和 macOS 上的控制面副本可用 `OpenFileAuthority` 竞争同一个�
 `NewKubernetesAuthority` 接受固定 API、授权命名空间及受信 TLS 客户端。`Acquire` 从真实 Lease 回执取得本实例权威，使用 `resourceVersion` 执行竞争和续约。每次平台写入都会重新查看同一 Lease、holder、owner 和剩余期限，并把操作限制在该期限内。`ReconcilePodMonitor` 仅在该命名空间创建或以原版本更新同 owner 的监控对象。失权停止提交，同一 Lease 在控制器结束后自行到期。
 
 `NewController` 将发现计划和 Grafana 调和器绑定到同一个实际 owner。逐容器发现先发布并确认 Prometheus reload，逐 Pod 发现先确认 `PodMonitor`，既有发现和纯推送沿用外部采集。每轮在采集确认后再处理 Grafana。`Run` 启动即调和，之后按周期串行执行。`Required` 模式遇到首次失败即返回，其他模式记录故障并继续下一轮。取消后等待当轮退出，权威和客户端由调用方关闭，业务 readiness 由应用独立管理。
+
+## 独立启动
+
+```sh
+go build -o nafana-controller ./nametrics-platform/cmd/nafana-controller
+./nafana-controller application.yaml
+./nafana-controller application.yaml --once
+```
+
+命令与应用使用同一配置入口。按主 YAML、`APP_PROFILE`、授权导入和 `APP__` 覆盖装配有效配置，再读取 `grafana.observability.enabled` 和 `grafana.observability.provisioning.mode`。启用 `platform` 后才准备控制面材料。配置中心启用时，节点以 Nacos HTTP 服务端口声明，原生配置会话使用同节点的端口加 1000。首拉过程中 `application` 的本地启动声明必须保持一致。
+
+- `grafana.observability.provisioning.grafana` 声明管理端点、组织、数据源 UID、看板和告警。`api_token` 选中 `secrets` 中的一个 `secret://` 声明，支持按顺序组合 `env`、`file` 和 `config_path` 分片。相对凭据文件以进程工作目录为准。
+- `grafana.observability.provisioning.bindings` 补齐明确的资源位置。逐容器采集使用 `docker_dns`、`prometheus_config`、`prometheus_reload_url` 和 `owner_lock_file`。启用 Bearer 时，另给 Prometheus 提供其可读取的 `scrape_token_file`。业务指标使用受管 Web 时，发现配置使用同份应用的固定 `server.port` 和 `server.context_path`。
+- Kubernetes 使用 `kubernetes_api`、`namespace`、`kubernetes_ca_file` 和 `kubernetes_token_file`。集群环境可用标准 ServiceAccount 投射及 `POD_NAMESPACE` 自动补齐，Kubernetes 信任根和凭据只用于 Kubernetes API。启用抓取 Bearer 时，`scrape_token_secret` 指定 Prometheus Operator 引用的 Secret 名。
+- 配置中的平台绑定优先，未声明时可用 `NAFANA_GRAFANA_ENDPOINT`、`NAFANA_GRAFANA_TOKEN_SECRET`、`NAFANA_PROMETHEUS_URL`、`NAFANA_DOCKER_DNS`、`NAFANA_PROMETHEUS_CONFIG`、`NAFANA_PROMETHEUS_RELOAD_URL`、`NAFANA_OWNER_LOCK_FILE`、`NAFANA_SCRAPE_TOKEN_FILE`、`NAFANA_SCRAPE_TOKEN_SECRET`、`NAFANA_KUBERNETES_API`、`NAFANA_KUBERNETES_TOKEN_FILE` 或 `NAFANA_KUBERNETES_CA_FILE` 补齐。
+
+`--once` 按实际调和结果退出。常驻模式接收 `SIGINT` 和 `SIGTERM`，在原请求退出后归还本地权威。命令独占平台控制资源，应用副本负责业务监听和数据源生命周期。

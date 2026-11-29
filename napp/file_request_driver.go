@@ -33,15 +33,16 @@ type FileConfigRequestDriverState struct {
 // FileConfigRequestDriver 拥有一个串行定时循环，借用一个请求重载入口，使用后不可复制。
 // 停止驱动不关闭业务读取；入口Close会停止并等待驱动，借入文件根和provider仍由宿主管理。
 type FileConfigRequestDriver struct {
-	mu       *sync.Mutex
-	id       uint64
-	reloader *FileConfigRequestReloader
-	options  FileConfigRequestDriverOptions
-	ctx      context.Context
-	cancel   context.CancelFunc
-	done     chan struct{}
-	state    FileConfigRequestDriverState
-	watch    *nanacos.ConfigBundleWatch
+	mu             *sync.Mutex
+	id             uint64
+	reloader       *FileConfigRequestReloader
+	options        FileConfigRequestDriverOptions
+	ctx            context.Context
+	cancel         context.CancelFunc
+	done           chan struct{}
+	state          FileConfigRequestDriverState
+	watch          *nanacos.ConfigBundleWatch
+	nacosReadiness ReadinessContributor
 }
 
 // StartFileConfigRequestDriver 业务作用：取得唯一重载借用权，用串行定时刷新发现配置及外部材料的独立变化。
@@ -51,7 +52,7 @@ type FileConfigRequestDriver struct {
 // - options：固定间隔及单轮协作期限，零值采用30秒，负值及过短间隔拒绝。
 // 返回：单一循环拥有者，不建立文件观察器或任务队列；初始化失败归还借用权，不关闭当前请求代。
 func StartFileConfigRequestDriver(ctx context.Context, reloader *FileConfigRequestReloader, options FileConfigRequestDriverOptions) (*FileConfigRequestDriver, error) {
-	return startFileConfigRequestDriver(ctx, reloader, options, false)
+	return startFileConfigRequestDriver(ctx, reloader, options, false, ReadinessContributor{})
 }
 
 // StartNacosConfigRequestDriver 业务作用：从同一应用来源的原生观察者取得完整包，自动发布已验证的请求配置。
@@ -61,10 +62,32 @@ func StartFileConfigRequestDriver(ctx context.Context, reloader *FileConfigReque
 // - options：固定补拉间隔和应用准备期限，间隔零值为15秒，准备期限零值为30秒。
 // 返回：已取得真实订阅的驱动，周期补拉与推送均走原观察者。退出先排干实际读取与订阅再释放请求重载权。
 func StartNacosConfigRequestDriver(ctx context.Context, reloader *FileConfigRequestReloader, options FileConfigRequestDriverOptions) (*FileConfigRequestDriver, error) {
-	if options.Interval == 0 {
-		options.Interval = 15 * time.Second
+	return startFileConfigRequestDriver(ctx, reloader, options, true, ReadinessContributor{})
+}
+
+// NacosConfigReadinessPolicy 业务作用：配置中心已首拉成功后，持续报告运行期配置新鲜度并保留末代业务服务。
+// 参数说明: 无。
+// 返回：首次失败或恢复立即可见，45秒无观察则过期，配置新鲜度独立于整体接流门禁。
+func NacosConfigReadinessPolicy() ReadinessPolicy {
+	return ReadinessPolicy{
+		FailureThreshold:  1,
+		RecoveryThreshold: 1,
+		StaleAfter:        45 * time.Second,
 	}
-	return startFileConfigRequestDriver(ctx, reloader, options, true)
+}
+
+// StartNacosConfigRequestDriverWithReadiness 业务作用：把原生配置观察与应用实际换代结果同步报告给已登记的就绪贡献项。
+// 参数说明：
+// - ctx：原生订阅、首组读取和驱动寿命。
+// - reloader：由原生 Nacos 来源准备的受管请求入口。
+// - options：周期补拉和每轮应用期限，默认分别15秒和30秒。
+// - readiness：宿主已登记的独立贡献者，建议采用 NacosConfigReadinessPolicy。
+// 返回：已取得原生订阅的驱动。首次成功才报告就绪；运行期失败维持末代视图并报告降级。
+func StartNacosConfigRequestDriverWithReadiness(ctx context.Context, reloader *FileConfigRequestReloader, options FileConfigRequestDriverOptions, readiness ReadinessContributor) (*FileConfigRequestDriver, error) {
+	if readiness.registry == nil || readiness.registry.mu == nil {
+		return nil, ErrReadinessObservation
+	}
+	return startFileConfigRequestDriver(ctx, reloader, options, true, readiness)
 }
 
 // startFileConfigRequestDriver 业务作用：先取得同一个应用重载权，再建立定时驱动或借入原生配置观察者。
@@ -73,14 +96,18 @@ func StartNacosConfigRequestDriver(ctx context.Context, reloader *FileConfigRequ
 // - reloader：已经准备首代业务请求的入口。
 // - options：宿主冻结的周期和每轮应用预算。
 // - native：是否使用同一原生 Nacos 来源的观察者接收完整文件组。
+// - readiness：可选配置中心就绪证据写入权，仅供当前原生驱动发布运行期观察。
 // 返回：单一重载驱动；初始化失败在归还借用前清理已取得的观察者。
-func startFileConfigRequestDriver(ctx context.Context, reloader *FileConfigRequestReloader, options FileConfigRequestDriverOptions, native bool) (result *FileConfigRequestDriver, err error) {
+func startFileConfigRequestDriver(ctx context.Context, reloader *FileConfigRequestReloader, options FileConfigRequestDriverOptions, native bool, readiness ReadinessContributor) (result *FileConfigRequestDriver, err error) {
 	if ctx == nil || reloader == nil || reloader.requests == nil || options.Interval < 0 || options.ReloadTimeout < 0 {
 		observeFileRequestDriver(0, nil, ErrConfigReloadInvalid)
 		return nil, ErrConfigReloadInvalid
 	}
 	if options.Interval == 0 {
 		options.Interval = 30 * time.Second
+		if native {
+			options.Interval = 15 * time.Second
+		}
 	}
 	if options.ReloadTimeout == 0 {
 		options.ReloadTimeout = 30 * time.Second
@@ -99,13 +126,14 @@ func startFileConfigRequestDriver(ctx context.Context, reloader *FileConfigReque
 	}
 	owner, cancel := context.WithCancel(ctx)
 	d := &FileConfigRequestDriver{
-		mu:       new(sync.Mutex),
-		id:       applicationSequence.Add(1),
-		reloader: reloader,
-		options:  options,
-		ctx:      owner,
-		cancel:   cancel,
-		done:     make(chan struct{}),
+		mu:             new(sync.Mutex),
+		id:             applicationSequence.Add(1),
+		reloader:       reloader,
+		options:        options,
+		ctx:            owner,
+		cancel:         cancel,
+		done:           make(chan struct{}),
+		nacosReadiness: readiness,
 	}
 	claimed, started := false, false
 	defer func() {

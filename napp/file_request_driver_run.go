@@ -127,6 +127,19 @@ func (d *FileConfigRequestDriver) scanFileRequestDriver(bundle *nanacos.ConfigBu
 		// 身份空间耗尽不能靠重复读取恢复，也不能回绕后把旧期望版本重新当成有效权威。
 		d.failFileRequestDriver("sequence_exhausted")
 	}
+	if d.nacosReadiness.registry != nil && d.ctx.Err() == nil {
+		state, reason := DependencyReady, ReadinessHealthy
+		if err != nil {
+			// 远端读取或本地候选失败保留已生效的视图，配置新鲜度应立即反映该失败。
+			state, reason = DependencyDegraded, ReadinessDegraded
+			if errors.Is(err, context.DeadlineExceeded) {
+				reason = ReadinessProbeTimeout
+			}
+		}
+		if err := d.nacosReadiness.Observe(state, reason); err != nil {
+			d.failFileRequestDriver("nacos_readiness_failed")
+		}
+	}
 	observeFileRequestDriver(1, d, err)
 }
 
@@ -177,6 +190,12 @@ func (d *FileConfigRequestDriver) finishFileRequestDriver(normal bool) {
 		// 原生观察者仍可能执行读取或注销，归还应用重载权前必须等真实责任结束。
 		if err := d.watch.Close(context.Background()); err != nil && !errors.Is(err, nanacos.ErrConfigRPCClosed) {
 			d.failFileRequestDriver("nacos_unlisten_failed")
+		}
+	}
+	if d.nacosReadiness.registry != nil {
+		// 控制流确定退出后撤销本驱动的健康证据，由贡献项策略决定是否影响业务接流。
+		if err := d.nacosReadiness.Observe(DependencyNotReady, ReadinessUnavailable); err != nil {
+			d.failFileRequestDriver("nacos_readiness_failed")
 		}
 	}
 	applicationLogger.Info("file request driver admission closed", "operation", "file_request_driver_stop", "owner_id", d.id, "state_sequence", 2)

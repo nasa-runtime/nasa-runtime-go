@@ -2398,6 +2398,8 @@ Close先停止后续重载、定时驱动与请求，取消正在进行的来源
 
 请求入口由 `NewNacosRPCFileConfigSource` 的候选创建时，可用 `StartNacosConfigRequestDriver` 接收同一会话的原生通知。已完整读取的配置组直接进入本地权威复验、业务校验和请求换代。空闲时每 15 秒主动请求同一观察者补拉，宿主可用 `Interval` 调整。整组读取或候选验证失败时保留上一业务视图。驱动关闭时等待原生观察者退出，已采用的请求视图仍可由宿主正常排干。
 
+宿主已登记配置中心贡献者时，可用 `StartNacosConfigRequestDriverWithReadiness` 启动同一流程。`NacosConfigReadinessPolicy()` 使用一次失败和一次恢复阈值，45 秒无新观察时降级。远端不可用、候选被拒绝或新鲜度过期时，默认策略继续允许最后成功的请求视图接流。驱动完成退出后显式撤销配置就绪证据。
+
 ```go
 driver, err := napp.StartFileConfigRequestDriver(ctx, requests, napp.FileConfigRequestDriverOptions{
     Interval:      30 * time.Second,

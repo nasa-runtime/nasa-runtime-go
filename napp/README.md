@@ -209,6 +209,21 @@ hystrix:
 
 `HystrixPlan.WithCommandSlots(slots...)` 在启动时装配宿主明确选定的代码命令。代码槽和配置命令共享目录容量，身份冲突时应用保持关闭。宿主可在应用开放后用 `slot.Get()` 取得本代实例。
 
+## 命名 Redis 选主
+
+```yaml
+redis_leaders:
+  scheduler:
+    enabled: true
+    redis_ref: primary
+    key: scheduler-owner
+    period_ms: 1000
+```
+
+`ConfigSnapshot.RedisLeadersPlan(ctx)` 冻结命名竞选与原 Redis 来源，`Initializer()` 将启用项装配到 Service。默认来源为 `default`，周期默认为一秒。相同来源和业务 key 的节点在同一个租约上竞选。竞选任务存活提供非关键就绪证据，尚未获得租约的节点仍可正常服务。
+
+`Application.RedisLeader(name)` 或 `LookupRedisLeader(scope, name)` 交付原任期的业务句柄。`Run(ctx, work)` 仅在应用开放且原任期有效时进入回调。停机或失权取消当前任期，真实工作退出后才允许关闭来源。业务仍须使用稳定幂等身份或由外部系统确认 fencing。将计划填入 `FileConfigRequestStartupResources.RedisLeaders` 后，配置变更需要重启。[选主与租约](../nadis/README.md#生命周期与观测)
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

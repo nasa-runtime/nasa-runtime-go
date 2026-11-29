@@ -110,6 +110,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.RedisLeaders; plan != nil {
+		if plan.specs == nil {
+			return nil, ErrRedisLeadersPlan
+		}
+		// 按启动代冻结原选举领域与实际 Redis，避免旧任务任期仍有效时改写同名权威。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        redisLeadersConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

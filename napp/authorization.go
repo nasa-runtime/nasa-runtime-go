@@ -21,7 +21,7 @@ const AuthorizationHTTPResource = "authorization_http"
 var authorizationPlanFault nalog.EventGate
 var ErrAuthorizationComponent = errors.New("napp: authorization component preparation failed")
 
-// AuthorizationOptions 固定静态路由及策略域，OAuth与对象provider仅从明确声明的直接依赖资源借用。
+// AuthorizationOptions 固定静态路由、策略及端点密码运行时，OAuth 与对象 provider 从声明的直接依赖借用。
 type AuthorizationOptions struct {
 	Name                   string
 	Dependencies           []string
@@ -30,6 +30,7 @@ type AuthorizationOptions struct {
 	Unmatched              naauthz.UnmatchedRoutePolicy
 	Bearer                 *naweb.BearerAuthenticator
 	OpenAPI                *naweb.OpenAPIPlan
+	ModernCrypto           *naweb.ModernCryptoRuntime
 	OAuthProviderOwner     string
 	OAuthProviderResource  string
 	OAuthMaxInFlight       int
@@ -63,7 +64,7 @@ type applicationObjectAuthorizer struct {
 
 // NewAuthorizationComponent 业务作用：冻结授权声明并接入应用准备、共享准入、真实请求及对象调用排干。
 // 参数说明：
-// - options：原路由、策略与 OpenAPI，或固定 OAuth、对象授权及幂等依赖。显式幂等存储和命名默认只能选择一种。
+// - options：原路由、策略与 OpenAPI，以及按需声明的端点密码、OAuth、对象授权及幂等依赖。
 // 返回：Prepare发布最小http.Handler资源的单应用组件；构造不执行provider或安装覆盖合同，不拥有provider关闭权。
 func NewAuthorizationComponent(options AuthorizationOptions) (component Component, err error) {
 	defer func() {
@@ -90,6 +91,25 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		}
 		options.Bearer = &bearer
 	}
+	options.Routes = append([]naweb.AuthorizedRoute{}, options.Routes...)
+	usesModernCrypto := false
+	for index := range options.Routes {
+		if declared := options.Routes[index].Crypto; declared != nil {
+			usesModernCrypto = true
+			crypto := *declared
+			options.Routes[index].Crypto = &crypto
+		}
+	}
+	if usesModernCrypto {
+		if options.ModernCrypto == nil {
+			return Component{}, ErrAuthorizationComponent
+		}
+		// 保留原运行时的密码额度与占位域，启动日志或宿主重赋变量不能迁移本组件。
+		runtime := *options.ModernCrypto
+		options.ModernCrypto = &runtime
+	} else {
+		options.ModernCrypto = nil
+	}
 	if options.OpenAPI != nil {
 		plan := *options.OpenAPI
 		// 声明阶段只复验原计划身份与静态事实，不能提前安装原策略覆盖或把准备当作应用Ready。
@@ -99,7 +119,6 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		options.OpenAPI = &plan
 	}
 	options.Name = strings.Clone(options.Name)
-	options.Routes = append([]naweb.AuthorizedRoute{}, options.Routes...)
 	if len(options.Dependencies) > 1024 {
 		return Component{}, ErrResourceCapacity
 	}
@@ -160,7 +179,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	}, nil
 }
 
-// prepare 业务作用：固定原应用，按原直接依赖绑定OAuth与对象验证并完成HTTP及文档合同后才发布最小资源。
+// prepare 业务作用：固定原应用，实际检查密码占位来源并完成原 HTTP、授权及文档合同后才发布最小资源。
 // 参数说明：
 // - ctx：原启动预算，不能保存为运行期请求context。
 // - scope：原应用准备作用域，资源来源必须是显式直接依赖。
@@ -177,6 +196,16 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 	o.app.Store(scope.directory.application)
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if runtime := o.options.ModernCrypto; runtime != nil {
+		// 在授权覆盖、HTTP 资源和幂等来源发布前核对原重放后端，避免密文入口开放后失去占位能力。
+		if err := runtime.Readiness(ctx); err != nil {
+			applicationLogger.Error("HTTP crypto replay store unavailable", "operation", "authorization_crypto_prepare")
+			return ErrAuthorizationComponent
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	bearer := o.options.Bearer
 	if o.options.OAuthProviderOwner != "" {
@@ -224,6 +253,7 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		Bearer:           bearer,
 		OpenAPI:          o.options.OpenAPI,
 		Idempotency:      idempotency,
+		ModernCrypto:     o.options.ModernCrypto,
 	})
 	if err != nil {
 		return ErrAuthorizationComponent

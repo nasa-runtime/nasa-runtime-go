@@ -604,6 +604,8 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 授权组件不读取YAML认证配置；Bearer与OAuth资源接线均未配置时不自行启用JWT。不启动HTTP server，
 也不等待业务未显式纳入handler或provider的独立goroutine。
 
+端点密码处理通过 `AuthorizationOptions.ModernCrypto` 注入共享运行时，并在相应 `AuthorizedRoute.Crypto` 设置原密钥域、audience、租户来源和响应方向。组件冻结声明和运行时句柄，在安装授权覆盖及发布 HTTP 资源前确认原重放后端可占位。准备失败时关闭应用拥有的已准备资源。重放与密钥来源继续由宿主维护，已有请求直到实际结束才释放本组件及其依赖，停止后拒绝新请求。[端点密码合同](../naweb/README.md#web-认证加密报文)
+
 ## 受管 OpenAPI 文档
 
 `AuthorizationOptions.OpenAPI` 显式接收 [naweb.NewOpenAPIPlan](../naweb/README.md) 已冻结的原计划。声明阶段纯预检计划与本组件完整路由的精确一致性，再复制计划句柄；零值或漂移拒绝声明，不安装原策略覆盖、不执行 handler、不宣称应用已 Ready。Prepare 将该计划交给同一个授权 handler，完整文档和路由合同通过后才发布资源。

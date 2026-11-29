@@ -88,7 +88,7 @@ func (e *statementEvidence) finish(returned bool, outcome StatementOutcome, resu
 		e.report.NativeDuration = max(0, time.Since(e.started))
 		e.report.Outcome = outcome
 		if e.observed {
-			e.observer.finish(outcome, uint64(e.report.NativeDuration), result, e.stream.resultRows(result))
+			e.observer.finish(outcome, uint64(e.report.NativeDuration), e.report.FailureCode, result, e.stream.resultRows(result))
 		}
 	}
 }

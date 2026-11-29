@@ -57,7 +57,7 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 		// 流消费者及其defer已经退出后，先收口真实statement再撤销原生回调权限；外层终态日志仍不得越过该责任。
 		if statement != 0 {
 			if code := sqlite.Xsqlite3_finalize(b.tls, statement); code != sqlite.SQLITE_OK && err == nil {
-				result, err = nil, nativeStatementFailure(code, budget)
+				result, err = nil, nativeStatementFailure(b.statementConstraintCode(code, budget), budget)
 			}
 		}
 		operation.schemaChange = false
@@ -193,7 +193,7 @@ func (b *sqliteConnectionBackend) execute(plan *statementState, budget statement
 			break
 		}
 		if code != sqlite.SQLITE_ROW {
-			return nil, mayWrite, nativeStatementFailure(code, budget)
+			return nil, mayWrite, nativeStatementFailure(b.statementConstraintCode(code, budget), budget)
 		}
 		if rows >= plan.options.MaxRows || !claimStatementBytes(&remaining, int(unsafe.Sizeof([]SQLValue{}))+len(columns)*int(unsafe.Sizeof(SQLValue{}))) {
 			return nil, mayWrite, ErrStatementResult
@@ -387,6 +387,22 @@ func claimStatementBytes(remaining *int, size int) bool {
 	}
 	*remaining -= size
 	return true
+}
+
+// statementConstraintCode 业务作用：在原句柄尚未被收尾覆盖时读取确认约束的扩展码，以区别约束与触发器结果。
+// 参数说明：
+// - code：本次 step 或 finalize 刚返回的数值结果。
+// - budget：本次可选原生报告和已保留的首个失败事实。
+// 返回：观察需要时保留与实际主码一致的最新扩展码，否则原样返回；不读取引擎错误正文或改变执行资格。
+func (b *sqliteConnectionBackend) statementConstraintCode(code int32, budget statementBudget) int32 {
+	if code != sqlite.SQLITE_CONSTRAINT || budget.evidence == nil || budget.evidence.report.FailureCode != 0 {
+		return code
+	}
+	extended := sqlite.Xsqlite3_extended_errcode(b.tls, b.connection)
+	if extended&0xff == code {
+		return extended
+	}
+	return code
 }
 
 // nativeStatementFailure 业务作用：把引擎失败映射为固定业务类别，严重引擎状态先撤销复用，错误材料不离开组件。

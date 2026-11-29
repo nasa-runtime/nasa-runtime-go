@@ -23,6 +23,7 @@ const (
 
 const StatementOutcomeCount = 4
 const StatementBucketCount = 16
+const StatementPrimaryErrorBuckets = 32
 const DefaultStatementSlowMilliseconds uint64 = 1000
 const MaxStatementSlowMilliseconds uint64 = 300000
 
@@ -52,16 +53,20 @@ type StatementDuration struct {
 }
 
 type StatementStatistics struct {
-	Open             uint64
-	Completed        [StatementOutcomeCount]uint64
-	Rows             uint64
-	DirectChanges    uint64
-	TotalChanges     uint64
-	Slow             uint64
-	Durations        [3]StatementDuration
-	Saturated        bool
-	Skipped          uint64
-	SkippedSaturated bool
+	Open      uint64
+	Completed [StatementOutcomeCount]uint64
+	// ErrorsByPrimaryCode 细分已记录的 StatementError。0 为无原生码，31 汇总未单列的其它主码。
+	ErrorsByPrimaryCode [StatementPrimaryErrorBuckets]uint64
+	// ConstraintViolations 记录主键、唯一、外键、非空及 CHECK 这五种结构化约束结果。
+	ConstraintViolations uint64
+	Rows                 uint64
+	DirectChanges        uint64
+	TotalChanges         uint64
+	Slow                 uint64
+	Durations            [3]StatementDuration
+	Saturated            bool
+	Skipped              uint64
+	SkippedSaturated     bool
 }
 
 type StatementObserver struct {
@@ -204,14 +209,24 @@ func (s *statementObserverState) begin() bool {
 // 参数说明：
 // - outcome：本包固定原生终态。
 // - elapsed：同一原生窗口的完整非负纳秒。
+// - failureCode：原报告已固定的首个原生失败码，仅在实际错误终态下归入主码桶。
 // - result：仅原生完整成功时可计入的独立完整结果。
 // - rows：完整成功时按原缓冲或本次私有流计划取得的真实累计行数，不以空流缓冲冒充零行。
 // 返回：累计保持饱和，非成功不登记部分行或影响量，单次快照中的计数和分布共同发布。
-func (s *statementObserverState) finish(outcome StatementOutcome, elapsed uint64, result *SQLResult, rows uint64) {
+func (s *statementObserverState) finish(outcome StatementOutcome, elapsed uint64, failureCode uint32, result *SQLResult, rows uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	stats := &s.statistics
 	stats.Saturated = statementObservationAdd(&stats.Completed[outcome-1], 1) || stats.Saturated
+	if outcome == StatementError {
+		// 对扩展码只保留 SQLite 的低八位主码，与错误终态同次发布并限制长期标签基数。
+		primary := min(int(failureCode&0xff), StatementPrimaryErrorBuckets-1)
+		stats.Saturated = statementObservationAdd(&stats.ErrorsByPrimaryCode[primary], 1) || stats.Saturated
+		// 触发器及其它扩展码与已知结构化约束共用主码，保留可区分的原结果，避免出口把两类合并成同一约束证据。
+		if structuredStatementConstraint(failureCode) {
+			stats.Saturated = statementObservationAdd(&stats.ConstraintViolations, 1) || stats.Saturated
+		}
+	}
 	// 慢窗口描述真实原生占用，取消或异常已经占用的时间也不能因业务未成功而遗漏。
 	if elapsed >= s.slowThreshold*uint64(time.Millisecond) {
 		stats.Saturated = statementObservationAdd(&stats.Slow, 1) || stats.Saturated
@@ -237,6 +252,27 @@ func (s *statementObserverState) finish(outcome StatementOutcome, elapsed uint64
 	duration.Saturated = statementObservationAdd(&duration.Nanoseconds, elapsed) || duration.Saturated
 	stats.Saturated = stats.Saturated || duration.Saturated
 	stats.Open--
+}
+
+// structuredStatementConstraint 业务作用：从 SQLite 扩展码识别能够明确映射到约束类别的实际执行结果。
+// 参数说明：
+// - code：原生边界固定的完整 SQLite 结果码。
+// 返回：主键、唯一、外键、非空及 CHECK 约束为 true；缺少明确扩展码或其它错误为 false。
+func structuredStatementConstraint(code uint32) bool {
+	const primaryConstraint = 19
+	const (
+		check      = primaryConstraint | 1<<8
+		foreignKey = primaryConstraint | 3<<8
+		notNull    = primaryConstraint | 5<<8
+		primaryKey = primaryConstraint | 6<<8
+		unique     = primaryConstraint | 8<<8
+	)
+	switch code {
+	case check, foreignKey, notNull, primaryKey, unique:
+		return true
+	default:
+		return false
+	}
 }
 
 // statementObservationAdd 业务作用：保持原生历史计数与纳秒总量单调，长期累计不能环绕成更小事实。

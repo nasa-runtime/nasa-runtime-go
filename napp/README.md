@@ -382,6 +382,10 @@ redis_pipelines:
 
 `APISecurityHeaders` 为普通 API 补齐 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 及 `Referrer-Policy: no-referrer`。处理链显式提供的同名字段优先，HTTP 状态、正文与已声明的 trailer 保持原语义。业务需要不同的页面安全策略时，应按对应路由声明。将其挂载在请求总期限外侧可以覆盖该层返回的 504。
 
+## HTTP 请求关联标识
+
+`HTTPRequestID` 接受单个 1 至 128 字节的 `X-Request-Id`。允许 ASCII 字母、数字、连字符、下划线和点，缺失、重复或非法时生成独立的 128 位标识。原处理链通过 `RequestIDFromContext` 读取已经选择的标识，最终响应带同一 `X-Request-Id`。将入口挂载在跨域预检和总期限外侧可关联预检及超时响应。分布式链路仍通过独立的 W3C `Traceparent` 传播。
+
 ## Redis 共享固定窗口配额
 
 `NewRedisRateLimitProvider` 从调用方明确选择的 Redis 客户端和 `RedisRateLimitOptions.Namespace` 建立共享配额。多个副本使用同一物理 Redis、命名空间和主体时共用同一个窗口。`Check` 从首次命中开启窗口，拒绝请求同样计数。超额时携带剩余等待建议。主体应由宿主验证，API 密钥等敏感凭据在调用前应摘要。

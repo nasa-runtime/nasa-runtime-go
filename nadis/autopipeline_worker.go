@@ -8,6 +8,18 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// autoPipelineCommand 保留原 Redis 通用解码，同时关闭该批在连接异常后的 SDK 自动重发。
+type autoPipelineCommand struct {
+	*redis.Cmd
+}
+
+// NoRetry 业务作用：通知传输层不能在回执不完整时再次发送已经尝试的原命令。
+// 参数说明：无。
+// 返回：始终为 true，已写入的命令不会因为回执中断而被自动执行第二次。
+func (c autoPipelineCommand) NoRetry() bool {
+	return true
+}
+
 // flushLoop 业务作用：独占队列并按相同额度处理运行期和停机期的批次。
 // 参数说明：
 // - ctx：后台传输上下文，只在任务清理或明确中止时取消。
@@ -161,7 +173,17 @@ func (ap *AutoPipeline) flushBatch(ctx context.Context, batch []apJob) {
 	pipe := ap.client.Pipeline()
 	cmds := make([]*redis.Cmd, len(batch))
 	for index, job := range batch {
-		cmds[index] = pipe.Do(ctx, job.args...)
+		cmd := redis.NewCmd(ctx, job.args...)
+		// 派发前为每条命令封闭重放入口，写入与回执之间断线无法证明远端未执行。
+		if err := pipe.Process(ctx, autoPipelineCommand{Cmd: cmd}); err != nil {
+			ap.finishBatch(batch, &NedisError{
+				Kind:    KindNotExecuted,
+				Msg:     "微批未完成本地派发准备",
+				Wrapped: err,
+			}, nil)
+			return
+		}
+		cmds[index] = cmd
 	}
 	_, err := pipe.Exec(ctx)
 	var server redis.Error

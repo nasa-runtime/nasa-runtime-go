@@ -2356,6 +2356,8 @@ initialView、nextView和`recordPublishedVersion`由宿主提供。宿主先完�
 
 `NewFileConfigRequestReloader(ctx, source, initial, resolver, options)` 把已有 FileConfigSource、初始候选和固定 ConfigSecretResolver 连接到独立请求入口。构造准备版本 1，`Use` 读取同代脱敏配置和材料，`Reload` 执行一轮完整重载，`Close` 停止并排干。声明的 `http_clients` 使用所选视图的同代连接池。此入口的通用目标状态表为空。
 
+`NewNacosFileConfigSource(ctx, loader, connect)` 可提供同一请求入口的初始候选。加载器通过原权限授权 Nacos 导入，引导启用且本地证据有效后才调用 `connect`。宿主用收到的作用域准备客户端，并在全部来源读取结束前保留客户端。后续重载复用同一客户端和导入顺序，连接、来源合同或 `application` 启动配置发生变化时要求重启。业务校验或来源装配失败时保留上一已发布请求代次。远端正文只有格式或注释变化时可以推进来源观察序号，等值配置保留原请求代次。[Nacos 启动配置](../config-boot/README.md)
+
 ```go
 requests, err := napp.NewFileConfigRequestReloader(ctx, source, initial, resolver, napp.FileConfigRequestOptions{
     Requests: nasecret.SnapshotOwnerOptions{

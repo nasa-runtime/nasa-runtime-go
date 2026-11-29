@@ -5,19 +5,24 @@ import (
 	"errors"
 	"sync"
 
+	configboot "nasa/config-boot"
 	"nasa/nalog"
 	"nasa/naml"
+	"nasa/nanacos"
 )
 
 var ErrConfigSourceInvalid = errors.New("napp: invalid configuration source or candidate")
 var ErrConfigSourceRestartRequired = errors.New("napp: configuration source authority changed; restart required")
 
-// FileConfigSource 冻结应用启动时的本地来源合同，不能由后续配置扩大导入或控制权限。
+// FileConfigSource 冻结应用启动时的来源合同，不能由后续配置扩大导入或控制权限。
 // 使用后不可复制；可并发读取候选，不创建后台任务、不接管借入根，也不发布业务配置。
 type FileConfigSource struct {
 	loader            *naml.FileConfigLoader
 	imports           []naml.ImportEntry
 	authority         map[string]any
+	nacos             bool
+	remote            naml.RemoteImportSource
+	application       map[string]any
 	id                uint64
 	faults            [3][8]nalog.EventGate
 	observationMu     sync.Mutex
@@ -26,7 +31,7 @@ type FileConfigSource struct {
 	observationFaults [10]nalog.EventGate
 }
 
-// FileConfigCandidate 关联完整文件候选与授予来源资格的实例，不代表组件已经应用。
+// FileConfigCandidate 关联完整配置候选与授予来源资格的实例，不代表组件已经应用。
 type FileConfigCandidate struct {
 	source *FileConfigSource
 	config *naml.FileConfig
@@ -37,9 +42,35 @@ type FileConfigCandidate struct {
 // - ctx：引导读取、控制字段求值、完整装配及交付边界的取消和期限。
 // - loader：宿主已固定根、环境、profile、权限及容量的加载器，借入根必须覆盖全部实际调用期间。
 // 返回：冻结来源实例和完整初始候选；失败时两者均为空，不启动监听或应用资源。
-func NewFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader) (result *FileConfigSource, candidate *FileConfigCandidate, err error) {
+func NewFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader) (*FileConfigSource, *FileConfigCandidate, error) {
+	return newFileConfigSource(ctx, loader, false, nil)
+}
+
+// NacosConfigClientFactory 用已通过本地权威门禁的连接参数借入配置客户端。
+// 回调负责实际认证、客户端作用域及网络生命周期，停用时不会被调用。
+type NacosConfigClientFactory func(context.Context, configboot.NacosBootstrap) (*nanacos.ConfigClient, error)
+
+// NewNacosFileConfigSource 业务作用：在应用固定来源合同内启用严格 Nacos 首拉及同一连接的后续候选重建。
+// 参数说明：
+// - ctx：本地启动、借入连接、获取完整文档及交付初始候选的取消和期限。
+// - loader：已经冻结本地主文件、环境和导入权限的加载器。
+// - connect：启用且本地引导证据有效后借入客户端的回调，客户端必须覆盖来源实际调用期间。
+// 返回：可以交给应用重载器的来源实例和完整候选；启动失败时两者均为空，停用时只装配本地来源。
+func NewNacosFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader, connect NacosConfigClientFactory) (*FileConfigSource, *FileConfigCandidate, error) {
+	return newFileConfigSource(ctx, loader, true, connect)
+}
+
+// newFileConfigSource 业务作用：在首拉之前固定同次引导合同并建立独立的初始观察。
+// 参数说明：
+// - ctx：引导、来源读取及交付的取消和期限。
+// - loader：受信来源加载器。
+// - strictNacos：是否按本地 Nacos 开关执行严格远端引导。
+// - connect：仅供已启用的严格引导借入客户端，来源取得后由同一实例复用。
+// 返回：独立来源及完整初始候选；未通过任何门禁的来源不会交给应用。
+func newFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader, strictNacos bool, connect NacosConfigClientFactory) (result *FileConfigSource, candidate *FileConfigCandidate, err error) {
 	source := &FileConfigSource{
 		loader: loader,
+		nacos:  strictNacos,
 		id:     applicationSequence.Add(1),
 	}
 	defer func() {
@@ -51,7 +82,7 @@ func NewFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader) (re
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	prepared, err := loader.Prepare(ctx)
+	prepared, boot, err := source.prepare(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -66,7 +97,35 @@ func NewFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader) (re
 	// 在任何导入正文读取之前冻结来源权威；失败的启动不会向调用者发布这个实例。
 	source.imports = prepared.Imports().Entries()
 	source.authority = selected.Values()
-	loaded, err := prepared.Finish(ctx)
+	if boot.Enabled {
+		if err := boot.ValidateConnectionEnabled(); err != nil {
+			return nil, nil, err
+		}
+		if connect == nil {
+			return nil, nil, ErrConfigSourceInvalid
+		}
+		// 应用启动约束必须来自本地主文件和 profile，不能由首拉材料改变。
+		selected, err := prepared.SelectPresent(ctx, []string{"application"})
+		if err != nil {
+			return nil, nil, err
+		}
+		source.application = selected.Values()
+		defaults := boot.ImportDefaults()
+		source.remote = func(ctx context.Context, plan *naml.ImportPlan) ([]naml.RemoteImportDocument, error) {
+			// FinishRemote 在进入回调前复验原引导身份，避免为已失效计划借入连接。
+			client, err := connect(ctx, boot)
+			if err != nil {
+				return nil, err
+			}
+			read, err := configboot.NewNacosImportSource(client, defaults)
+			if err != nil {
+				return nil, err
+			}
+			source.remote = read
+			return read(ctx, plan)
+		}
+	}
+	loaded, err := source.finish(ctx, prepared)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -100,7 +159,7 @@ func (s *FileConfigSource) Load(ctx context.Context) (result *FileConfigCandidat
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	prepared, err := s.loader.Prepare(ctx)
+	prepared, _, err := s.prepare(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +187,21 @@ func (s *FileConfigSource) Load(ctx context.Context) (result *FileConfigCandidat
 	if !allowed {
 		return nil, ErrConfigSourceRestartRequired
 	}
-	loaded, err := prepared.Finish(ctx)
+	if s.application != nil {
+		selected, err := prepared.SelectPresent(ctx, []string{"application"})
+		if err != nil {
+			return nil, err
+		}
+		allowed, err := sameConfigAuthority(ctx, s.application, selected.Values())
+		if err != nil {
+			return nil, err
+		}
+		// 本地启动约束发生变化时，现有连接和业务运行时不能接管新配置。
+		if !allowed {
+			return nil, ErrConfigSourceRestartRequired
+		}
+	}
+	loaded, err := s.finish(ctx, prepared)
 	if err != nil {
 		return nil, err
 	}
@@ -141,11 +214,52 @@ func (s *FileConfigSource) Load(ctx context.Context) (result *FileConfigCandidat
 	}, nil
 }
 
+// prepare 业务作用：按启动时选定的来源方式重新取得本轮引导证据。
+// 参数说明：
+// - ctx：引导读取与声明校验的取消和期限。
+// 返回：固定来源计划及严格 Nacos 模式的引导值，本步骤不进行远端读取。
+func (s *FileConfigSource) prepare(ctx context.Context) (*naml.PreparedFileConfig, configboot.NacosBootstrap, error) {
+	if s.nacos {
+		return configboot.PrepareNacos(ctx, s.loader)
+	}
+	prepared, err := s.loader.Prepare(ctx)
+	return prepared, configboot.NacosBootstrap{}, err
+}
+
+// finish 业务作用：装配本轮完整候选并确认导入没有改写应用启动约束。
+// 参数说明：
+// - ctx：配置读取、复验及最终权限比较的取消和期限。
+// - prepared：已经通过实例来源合同校验的同证据引导计划。
+// 返回：可交给应用发布流程的完整配置，应用启动约束不一致则要求重启。
+func (s *FileConfigSource) finish(ctx context.Context, prepared *naml.PreparedFileConfig) (*naml.FileConfig, error) {
+	if !s.nacos {
+		return prepared.Finish(ctx)
+	}
+	loaded, err := prepared.FinishRemote(ctx, s.remote)
+	if err != nil || s.application == nil {
+		return loaded, err
+	}
+	value, present, err := loaded.Resolution().Lookup(ctx, "application")
+	if err != nil {
+		return nil, err
+	}
+	_, initialPresent := s.application["application"]
+	allowed, err := sameConfigAuthority(ctx, s.application["application"], value)
+	if err != nil {
+		return nil, err
+	}
+	// 远端或本地导入的业务值可以换代，启动合同及字段存在性必须保留。
+	if !allowed || initialPresent != present {
+		return nil, ErrConfigSourceRestartRequired
+	}
+	return loaded, nil
+}
+
 // Revalidate 业务作用：在宿主准备资源后再次核对同一来源实例的完整候选，拒绝跨实例或已知过期材料。
 // 参数说明：
 // - ctx：实际来源复验及交付边界的取消和期限。
 // - candidate：本实例成功交付的候选，不能由裸 FileConfig 或其它实例替代。
-// 返回：全部来源仍符合证据时成功；不在应用发布锁内调用，不保证复验之后文件不会再次变化。
+// 返回：已取得的本地证据仍有效时成功；不在应用发布锁内调用，远端已读版本由来源适配器管理。
 func (s *FileConfigSource) Revalidate(ctx context.Context, candidate *FileConfigCandidate) (err error) {
 	if s == nil {
 		observeInvalidConfigSource()

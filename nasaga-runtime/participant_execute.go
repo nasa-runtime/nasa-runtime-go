@@ -5,8 +5,6 @@ import (
 	"errors"
 
 	inbox "nasa/nainbox-core"
-	mysqlinbox "nasa/nainbox-mysql"
-	pginbox "nasa/nainbox-pgsql"
 	outbox "nasa/naoutbox-core"
 	"nasa/natelemetry"
 	"nasa/natx"
@@ -63,14 +61,14 @@ type ParticipantExecuteBinding struct {
 
 // ParticipantExecuteOptions 固定同一参与方的受信协调端、事务来源和完整业务步骤。
 type ParticipantExecuteOptions struct {
-	Source             *natx.Source
-	Outbox             ParticipantTransactionalOutbox
-	Consumer           string
-	Producer           string
-	Owner              string
-	Admission          ParticipantExecutionAdmission
-	Bindings           []ParticipantExecuteBinding
-	MaxInboxOperations int
+	Source    *natx.Source
+	Inbox     ParticipantTransactionalInbox
+	Outbox    ParticipantTransactionalOutbox
+	Consumer  string
+	Producer  string
+	Owner     string
+	Admission ParticipantExecutionAdmission
+	Bindings  []ParticipantExecuteBinding
 }
 
 // ParticipantDelivery 表示已经确认提交的参与方命令处理责任。
@@ -84,7 +82,7 @@ const (
 // ParticipantExecutor 在同一命名 SQL 事务确认 Inbox、步骤裁决和结果 Outbox。
 type ParticipantExecutor struct {
 	source    natx.Source
-	inbox     participantCommandInbox
+	inbox     ParticipantTransactionalInbox
 	outbox    ParticipantTransactionalOutbox
 	admission ParticipantExecutionAdmission
 	consumer  string
@@ -93,14 +91,19 @@ type ParticipantExecutor struct {
 	gate      participantExecuteSQL
 }
 
-type participantCommandInbox interface {
-	// Claim 业务作用：在正向业务原事务内占用命令的稳定去重身份。
+// ParticipantTransactionalInbox 在参与方的原业务事务中保存命令去重事实。
+type ParticipantTransactionalInbox interface {
+	// Claim 业务作用：在原业务事务内占用命令的稳定去重身份。
 	// 参数说明：
 	// - ctx：持有固定参与方 SQL 事务的上下文。
 	// - consumer：所有同一参与方实例共享的消费命名空间。
 	// - message：原协调端命令 ID。
-	// 返回：原事务中新接管或重复的裁决；后端失败时不执行正向业务。
+	// 返回：原事务中新接管或重复的裁决；后端失败时不执行本阶段业务。
 	Claim(ctx context.Context, consumer, message string) (inbox.InboxClaim, error)
+	// SourceIdentity 业务作用：使参与方在启动时验证 Inbox 属于自己的原事务来源。
+	// 参数说明: 无。
+	// 返回：已准备的真实来源代次，尚未准备时返回零值。
+	SourceIdentity() natx.SourceIdentity
 }
 
 type participantExecuteStep struct {
@@ -117,19 +120,18 @@ type participantExecuteStep struct {
 // NewParticipantExecutor 业务作用：在运行前把每个本地步骤绑定到实际业务来源和同源结果写入权。
 // 参数说明：
 // - ctx：应用启动的独立预算。
-// - options：固定业务来源、同源 Outbox、稳定 Inbox 命名空间、参与方和协调端身份、租约及步骤配置。
+// - options：固定业务来源、同源 Inbox 与 Outbox、稳定消费命名空间、参与方和协调端身份、租约及步骤配置。
 // 返回：已核对必要 schema 与原定义合同的执行器，缺失或不符时拒绝。
 func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptions) (*ParticipantExecutor, error) {
-	if natx.RequireIndependentContext(ctx) != nil || options.Source == nil || options.Outbox == nil || options.Admission == nil ||
+	if natx.RequireIndependentContext(ctx) != nil || options.Source == nil || options.Inbox == nil || options.Outbox == nil || options.Admission == nil ||
 		!validStructured(options.Consumer) || !validStructured(options.Producer) || !validStructured(options.Owner) ||
-		len(options.Bindings) == 0 || len(options.Bindings) > MaxCapabilitySetMembers ||
-		options.MaxInboxOperations < 1 || options.MaxInboxOperations > 1024 {
+		len(options.Bindings) == 0 || len(options.Bindings) > MaxCapabilitySetMembers {
 		return nil, ErrParticipantExecutionConfig
 	}
 	source := *options.Source
 	identity := source.Identity()
-	if options.Outbox.SourceIdentity() != identity || identity.Generation == 0 {
-		// 同名来源的其它代次也不能与此步骤的业务事务拼接成结果提交。
+	if identity.Generation == 0 || options.Inbox.SourceIdentity() != identity || options.Outbox.SourceIdentity() != identity {
+		// 同名来源的其它代次不能与当前业务事务拼接去重或结果责任。
 		return nil, ErrParticipantExecutionConfig
 	}
 	gate, err := participantExecuteQueries(identity.Driver)
@@ -180,24 +182,9 @@ func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptio
 	}); err != nil {
 		return nil, ErrParticipantExecutionConfig
 	}
-	var inboxStore participantCommandInbox
-	if identity.Driver == "github.com/go-sql-driver/mysql.MySQLDriver" {
-		inboxStore, err = mysqlinbox.NewMySQLInbox(ctx, mysqlinbox.Config{
-			Source:        &source,
-			MaxOperations: options.MaxInboxOperations,
-		})
-	} else {
-		inboxStore, err = pginbox.NewPostgreSQLInbox(ctx, pginbox.Config{
-			Source:        &source,
-			MaxOperations: options.MaxInboxOperations,
-		})
-	}
-	if err != nil {
-		return nil, ErrParticipantExecutionConfig
-	}
 	return &ParticipantExecutor{
 		source:    source,
-		inbox:     inboxStore,
+		inbox:     options.Inbox,
 		outbox:    options.Outbox,
 		admission: options.Admission,
 		consumer:  options.Consumer,

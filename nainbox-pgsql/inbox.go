@@ -205,6 +205,16 @@ func reject(ctx context.Context, cause error) error {
 	return cause
 }
 
+// SourceIdentity 业务作用：向事务适配器提供 Inbox 冻结的来源代次，用于核对同源业务。
+// 参数说明: 无。
+// 返回：已准备的实际来源身份；零值没有事务归属。
+func (i *PostgreSQLInbox) SourceIdentity() natx.SourceIdentity {
+	if i == nil || i.state == nil {
+		return natx.SourceIdentity{}
+	}
+	return i.state.identity
+}
+
 // InFlight 业务作用：观察store尚未实际退出的SQL与最终日志责任，不代表外层事务已结束。
 // 参数说明: 无。
 // 返回：本store及值副本共享的真实操作数，零值为0；外层提交由原Source继续承担。

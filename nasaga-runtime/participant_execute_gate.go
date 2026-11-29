@@ -14,10 +14,19 @@ const (
 )
 
 type participantExecuteSQL struct {
-	schema    string
-	lock      string
-	insert    string
-	settleSQL string
+	schema          string
+	lock            string
+	insert          string
+	settleSQL       string
+	insertCancelled string
+	recordCancel    string
+}
+
+type participantGateRow struct {
+	found    bool
+	forward  string
+	cancel   string
+	cancelID sql.NullString
 }
 
 const mysqlParticipantGateSchema = `SELECT
@@ -48,10 +57,13 @@ const pgParticipantGateSchema = `SELECT
       AND column_name = 'definition_digest' AND data_type = 'character' AND character_maximum_length = 64 AND is_nullable = 'NO')`
 
 const participantGateSelect = `SELECT saga_id, step_name, tenant_id, workflow_name, definition_version,
-    definition_digest, forward_status, execute_effect_id FROM saga_participant_step`
+    definition_digest, forward_status, execute_effect_id, cancel_status, cancel_effect_id FROM saga_participant_step`
 
 const participantGateInsert = `INSERT INTO saga_participant_step (saga_id, step_name, tenant_id, workflow_name,
     definition_version, definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id)`
+
+const participantCancelInsert = `INSERT INTO saga_participant_step (saga_id, step_name, tenant_id, workflow_name,
+    definition_version, definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id, cancel_effect_id)`
 
 // participantExecuteQueries 业务作用：为固定原 SQL 来源选择与原参与方数据表对应的锁和提交语句。
 // 参数说明：
@@ -66,6 +78,9 @@ func participantExecuteQueries(driver string) (participantExecuteSQL, error) {
 			insert: participantGateInsert + " VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 'NONE', 'NONE', 'NONE', ?)",
 			settleSQL: `UPDATE saga_participant_step SET forward_status = ?
                 WHERE saga_id = ? AND step_name = ? AND forward_status = 'PENDING'`,
+			insertCancelled: participantCancelInsert + " VALUES (?, ?, ?, ?, ?, ?, 'CANCELLED', 'CONFIRMED', 'NONE', 'NONE', ?, ?)",
+			recordCancel: `UPDATE saga_participant_step SET cancel_status = ?, cancel_effect_id = ?
+                WHERE saga_id = ? AND step_name = ? AND cancel_status = 'NONE' AND cancel_effect_id IS NULL`,
 		}, nil
 	case "github.com/lib/pq.Driver", "github.com/jackc/pgx/v5/stdlib.Driver":
 		return participantExecuteSQL{
@@ -74,6 +89,9 @@ func participantExecuteQueries(driver string) (participantExecuteSQL, error) {
 			insert: participantGateInsert + " VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', 'NONE', 'NONE', 'NONE', $7)",
 			settleSQL: `UPDATE saga_participant_step SET forward_status = $1, updated_at = clock_timestamp()
                 WHERE saga_id = $2 AND step_name = $3 AND forward_status = 'PENDING'`,
+			insertCancelled: participantCancelInsert + " VALUES ($1, $2, $3, $4, $5, $6, 'CANCELLED', 'CONFIRMED', 'NONE', 'NONE', $7, $8)",
+			recordCancel: `UPDATE saga_participant_step SET cancel_status = $1, cancel_effect_id = $2, updated_at = clock_timestamp()
+                WHERE saga_id = $3 AND step_name = $4 AND cancel_status = 'NONE' AND cancel_effect_id IS NULL`,
 		}, nil
 	default:
 		return participantExecuteSQL{}, ErrParticipantExecutionConfig
@@ -96,7 +114,7 @@ func (q participantExecuteSQL) verify(ctx context.Context, conn natx.DBTX) error
 	// 准备时同时检查运行期将读写的全部状态列，半完成迁移不能走到首次业务命令才暴露。
 	var status string
 	err = conn.QueryRowContext(ctx, `SELECT CONCAT(saga_id, step_name, tenant_id, workflow_name, definition_version,
-        definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id)
+        definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id, cancel_effect_id)
         FROM saga_participant_step WHERE 1 = 0`).Scan(&status)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return ErrParticipantExecutionConfig
@@ -111,13 +129,11 @@ func (q participantExecuteSQL) verify(ctx context.Context, conn natx.DBTX) error
 // - identity：原命令的已复验身份。
 // 返回：新建未提交门禁时为 PENDING；已有终态或取消返回原持久状态；冲突、损坏或数据库失败拒绝。
 func (q participantExecuteSQL) admit(ctx context.Context, conn natx.DBTX, identity ParticipantCommandIdentity) (string, error) {
-	var stored ParticipantCommandIdentity
-	var status string
-	err := conn.QueryRowContext(ctx, q.lock, identity.SagaID, identity.Step).Scan(
-		&stored.SagaID, &stored.Step, &stored.Definition.TenantID, &stored.Definition.Workflow, &stored.Definition.Version,
-		&stored.DefinitionDigest, &status, &stored.EffectID,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
+	row, err := q.lockParticipantGate(ctx, conn, identity, identity.EffectID)
+	if err != nil {
+		return "", err
+	}
+	if !row.found {
 		// 首次执行先建立未提交门禁。与另一副本竞争唯一键失败时回滚整个尝试，后续再核对持久事实。
 		inserted, err := conn.ExecContext(ctx, q.insert, identity.SagaID, identity.Step, identity.Definition.TenantID,
 			identity.Definition.Workflow, int64(identity.Definition.Version), identity.DefinitionDigest, identity.EffectID)
@@ -130,19 +146,40 @@ func (q participantExecuteSQL) admit(ctx context.Context, conn natx.DBTX, identi
 		}
 		return participantGatePending, nil
 	}
-	if err != nil {
-		return "", ErrParticipantExecutionUnavailable
-	}
-	if stored.SagaID != identity.SagaID || stored.Step != identity.Step || stored.Definition != identity.Definition ||
-		stored.DefinitionDigest != identity.DefinitionDigest || stored.EffectID != identity.EffectID {
-		// 旧行归属不同定义或业务效果时绝不能用它授予执行或复用终态。
-		return "", ErrParticipantExecutionContract
-	}
-	if status != participantGateCancelled && !validParticipantResultOutcome(ParticipantExecute, ParticipantResultOutcome{Status: ParticipantResultStatus(status)}) {
+	if row.forward != participantGateCancelled && !validParticipantResultOutcome(ParticipantExecute, ParticipantResultOutcome{Status: ParticipantResultStatus(row.forward)}) {
 		// PENDING 只允许在原事务内存在，已提交 PENDING 或未知状态均表示该行不能证明业务事实。
 		return "", ErrParticipantExecutionUnavailable
 	}
-	return status, nil
+	return row.forward, nil
+}
+
+// lockParticipantGate 业务作用：让已验证的正向和取消命令锁住同一行与同一正向效果身份。
+// 参数说明：
+// - ctx：持有当前命令责任的原事务。
+// - conn：借入的同源真实事务连接。
+// - identity：已经复验的命令归因和步骤身份。
+// - executeEffect：本地确定性派生的原步骤正向效果身份。
+// 返回：已锁定的原行、确切不存在或失败。其它定义和效果的行不能成为当前命令证据。
+func (q participantExecuteSQL) lockParticipantGate(ctx context.Context, conn natx.DBTX, identity ParticipantCommandIdentity, executeEffect string) (participantGateRow, error) {
+	var stored ParticipantCommandIdentity
+	var row participantGateRow
+	err := conn.QueryRowContext(ctx, q.lock, identity.SagaID, identity.Step).Scan(
+		&stored.SagaID, &stored.Step, &stored.Definition.TenantID, &stored.Definition.Workflow, &stored.Definition.Version,
+		&stored.DefinitionDigest, &row.forward, &stored.EffectID, &row.cancel, &row.cancelID,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return participantGateRow{}, nil
+	}
+	if err != nil {
+		return participantGateRow{}, ErrParticipantExecutionUnavailable
+	}
+	if stored.SagaID != identity.SagaID || stored.Step != identity.Step || stored.Definition != identity.Definition ||
+		stored.DefinitionDigest != identity.DefinitionDigest || stored.EffectID != executeEffect {
+		// 旧行归属不同定义或业务效果时绝不能用它授予执行或复用终态。
+		return participantGateRow{}, ErrParticipantExecutionContract
+	}
+	row.found = true
+	return row, nil
 }
 
 // settle 业务作用：在同一事务内把新建步骤门禁推进为实际业务终态。

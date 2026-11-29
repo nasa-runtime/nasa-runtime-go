@@ -69,7 +69,7 @@ const (
 	ParticipantDeliveryDuplicate
 )
 
-// ParticipantExecutor 负责在同一命名 SQL 事务确认 Inbox、正向业务、门禁和结果 Outbox。
+// ParticipantExecutor 在同一命名 SQL 事务确认 Inbox、步骤裁决和结果 Outbox。
 type ParticipantExecutor struct {
 	source    natx.Source
 	inbox     participantCommandInbox
@@ -94,6 +94,7 @@ type participantCommandInbox interface {
 type participantExecuteStep struct {
 	digest       string
 	contract     DefinitionPayloadContract
+	cancelMode   DefinitionCancelMode
 	allowUnknown bool
 	execute      ParticipantExecuteFunc
 }
@@ -144,6 +145,7 @@ func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptio
 		steps[key] = participantExecuteStep{
 			digest:       binding.Definition.seal,
 			contract:     contract,
+			cancelMode:   detail.CancelMode,
 			allowUnknown: detail.Resolution.Mode != "",
 			execute:      binding.Execute,
 		}
@@ -192,6 +194,29 @@ func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptio
 // - traceparent：原入口可选的合法链路。
 // 返回：本地确认提交或确认重复。错误保留原协调端责任，并且不确认本次命令。
 func (p *ParticipantExecutor) Execute(ctx context.Context, producer string, command ParticipantCommand, traceparent string) (ParticipantDelivery, error) {
+	return p.process(ctx, producer, command, traceparent, ParticipantExecute)
+}
+
+// CancelLocal 业务作用：在原业务事务建立或重放本地可围栏步骤的真实取消裁决。
+// 参数说明：
+// - ctx：本次命令处理的独立期限和取消树。
+// - producer：已经由 transport 认证的协调端身份。
+// - command：已复验完整身份的取消命令。
+// - traceparent：原入口可选的合法链路。
+// 返回：取消事务提交时确认，重复确认保留原裁决。外部取消与只解决步骤拒绝走本地取消。
+func (p *ParticipantExecutor) CancelLocal(ctx context.Context, producer string, command ParticipantCommand, traceparent string) (ParticipantDelivery, error) {
+	return p.process(ctx, producer, command, traceparent, ParticipantCancel)
+}
+
+// process 业务作用：把命令归因、阶段、租约和独立事务裁决绑定到同一处理入口。
+// 参数说明：
+// - ctx：由传输提供的独立请求范围。
+// - producer：已认证的协调端身份。
+// - command：通过 wire 校验的命令。
+// - traceparent：可选的原链接。
+// - phase：调用方固定入口支持的特定阶段。
+// 返回：已有业务事实或本次独立提交已确认，失败时不授予远端确认责任。
+func (p *ParticipantExecutor) process(ctx context.Context, producer string, command ParticipantCommand, traceparent string, phase ParticipantPhase) (ParticipantDelivery, error) {
 	if p == nil || p.inbox == nil || natx.RequireIndependentContext(ctx) != nil {
 		return 0, ErrParticipantExecutionUnavailable
 	}
@@ -200,7 +225,8 @@ func (p *ParticipantExecutor) Execute(ctx context.Context, producer string, comm
 		definition: identity.Definition,
 		step:       identity.Step,
 	}]
-	if producer != p.producer || identity.Phase != ParticipantExecute || !exists || step.digest != identity.DefinitionDigest ||
+	if producer != p.producer || identity.Phase != phase || !exists || step.digest != identity.DefinitionDigest ||
+		phase == ParticipantCancel && step.cancelMode != DefinitionLocalFenceable ||
 		traceparent != "" && !validTraceparent(traceparent) || command.VerifyPayloadContract(step.contract.ContentType, step.contract.SchemaID) != nil {
 		// 入站签名只证明发送者，只有确切本地实现与原步骤合同才能使用 Inbox 和业务连接。
 		return 0, ErrParticipantExecutionContract
@@ -211,7 +237,7 @@ func (p *ParticipantExecutor) Execute(ctx context.Context, producer string, comm
 	var delivery ParticipantDelivery
 	err := p.source.Run(ctx, func(txCtx context.Context) error {
 		var err error
-		delivery, err = p.executeInTransaction(txCtx, command, step, traceparent)
+		delivery, err = p.processInTransaction(txCtx, command, step, traceparent)
 		return err
 	})
 	if errors.Is(err, ErrParticipantExecutionContract) {
@@ -224,14 +250,14 @@ func (p *ParticipantExecutor) Execute(ctx context.Context, producer string, comm
 	return delivery, nil
 }
 
-// executeInTransaction 业务作用：在同一原事务内串联 Inbox、正向业务门禁和稳定结果。
+// processInTransaction 业务作用：在同一原事务内串联 Inbox、当前阶段裁决和稳定结果。
 // 参数说明：
 // - ctx：参与方固定来源的活跃事务。
-// - command：首阶段已复验的完整正向命令。
+// - command：入口已复验的完整参与方命令。
 // - step：本地冻结的唯一业务实现与正文合同。
 // - traceparent：合法的可选命令链路。
 // 返回：已准备的命令结果，外层负责最终提交；任一失败返回错误让全部事务副作用回滚。
-func (p *ParticipantExecutor) executeInTransaction(ctx context.Context, command ParticipantCommand, step participantExecuteStep, traceparent string) (ParticipantDelivery, error) {
+func (p *ParticipantExecutor) processInTransaction(ctx context.Context, command ParticipantCommand, step participantExecuteStep, traceparent string) (ParticipantDelivery, error) {
 	identity := command.Identity()
 	if !p.admission.Allows(identity.Definition, identity.DefinitionDigest, identity.Step) {
 		// 取得连接可能等待，入口的租约证据不能跨过这段等待。
@@ -248,23 +274,49 @@ func (p *ParticipantExecutor) executeInTransaction(ctx context.Context, command 
 	if err != nil {
 		return 0, ErrParticipantExecutionUnavailable
 	}
-	state, err := p.gate.admit(ctx, conn, identity)
+	var outcome ParticipantResultOutcome
+	if identity.Phase == ParticipantCancel {
+		outcome, err = p.cancelLocalLocked(ctx, conn, identity)
+	} else {
+		outcome, err = p.executeLocked(ctx, conn, command, step)
+	}
 	if err != nil {
 		return 0, err
 	}
+	if outcome.Status != "" {
+		if err := p.appendResult(ctx, command, outcome, traceparent); err != nil {
+			return 0, err
+		}
+	}
+	return ParticipantDeliveryCommitted, nil
+}
+
+// executeLocked 业务作用：按原行锁裁决是否执行业务、复用已有正向事实或遵守取消屏障。
+// 参数说明：
+// - ctx：包含本次 Inbox 的原事务上下文。
+// - conn：共享的同源事务连接。
+// - command：已通过身份和租约复验的正向命令。
+// - step：冻结的正文和阶段合同。
+// 返回：实际正向结果；已取消时仅确认 Inbox 并返回空裁决，失败撤销原事务。
+func (p *ParticipantExecutor) executeLocked(ctx context.Context, conn natx.DBTX, command ParticipantCommand, step participantExecuteStep) (ParticipantResultOutcome, error) {
+	identity := command.Identity()
+	state, err := p.gate.admit(ctx, conn, identity)
+	if err != nil {
+		return ParticipantResultOutcome{}, err
+	}
 	if state == participantGateCancelled {
 		// 已持久化的取消屏障封闭正向效果。本次只提交去重事实，不能产生正向结果。
-		return ParticipantDeliveryCommitted, nil
+		return ParticipantResultOutcome{}, nil
 	}
 	outcome := ParticipantResultOutcome{Status: ParticipantResultStatus(state)}
 	if state == participantGatePending {
 		if !p.admission.Allows(identity.Definition, identity.DefinitionDigest, identity.Step) {
 			// 等待步骤锁期间失权时回滚原门禁和 Inbox，不能再开始业务正文。
-			return 0, ErrParticipantExecutionUnavailable
+			return ParticipantResultOutcome{}, ErrParticipantExecutionUnavailable
 		}
 		outcome, err = step.execute(ctx, command)
 		if err != nil {
-			return 0, ErrParticipantExecutionUnavailable
+			return ParticipantResultOutcome{}, ErrParticipantExecutionUnavailable
 		}
 		if outcome.Status == ParticipantUnknown && !step.allowUnknown {
 			outcome = ParticipantResultOutcome{
@@ -279,15 +331,26 @@ func (p *ParticipantExecutor) executeInTransaction(ctx context.Context, command 
 			outcome.ReasonCode = ""
 		}
 		if !validParticipantResultOutcome(ParticipantExecute, outcome) {
-			return 0, ErrParticipantExecutionContract
+			return ParticipantResultOutcome{}, ErrParticipantExecutionContract
 		}
 		if err := p.gate.settle(ctx, conn, identity, outcome.Status); err != nil {
-			return 0, err
+			return ParticipantResultOutcome{}, err
 		}
 	}
+	return outcome, nil
+}
+
+// appendResult 业务作用：把已裁决阶段结果加入原业务事务，供协调器以同一事件身份收口。
+// 参数说明：
+// - ctx：派发当前阶段的原本地事务。
+// - command：定义结果归因和事件身份的原命令。
+// - outcome：已经通过当前阶段允许状态校验的真实裁决。
+// - traceparent：收到命令时的可选原链路。
+// 返回：结果追加成功时交由原事务提交；协议或写入失败撤销业务事实的提交。
+func (p *ParticipantExecutor) appendResult(ctx context.Context, command ParticipantCommand, outcome ParticipantResultOutcome, traceparent string) error {
 	result, err := NewParticipantResult(command, outcome)
 	if err != nil {
-		return 0, ErrParticipantExecutionContract
+		return ErrParticipantExecutionContract
 	}
 	trace, _ := natelemetry.ParseTraceparent(traceparent)
 	if traceparent != "" {
@@ -295,15 +358,15 @@ func (p *ParticipantExecutor) executeInTransaction(ctx context.Context, command 
 	}
 	event, err := result.OutboxEvent(trace.Traceparent())
 	if err != nil {
-		return 0, ErrParticipantExecutionContract
+		return ErrParticipantExecutionContract
 	}
-	tenant, err := outbox.NewOutboxWriteContext(identity.Definition.TenantID)
+	tenant, err := outbox.NewOutboxWriteContext(command.Identity().Definition.TenantID)
 	if err != nil {
-		return 0, ErrParticipantExecutionContract
+		return ErrParticipantExecutionContract
 	}
 	// 业务事实、持久门禁与结果事件共享同一事务。结果追加失败时不能独立提交任何前置写入。
 	if err := p.outbox.AppendTransactionalWithContext(ctx, tenant, event); err != nil {
-		return 0, ErrParticipantExecutionUnavailable
+		return ErrParticipantExecutionUnavailable
 	}
-	return ParticipantDeliveryCommitted, nil
+	return nil
 }

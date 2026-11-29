@@ -128,12 +128,10 @@ func decodeParticipantIdentity(fields map[string]json.RawMessage) (ParticipantCo
 	default:
 		return ParticipantCommandIdentity{}, ErrParticipantCommand
 	}
-	var versionBytes, attemptBytes [4]byte
-	binary.BigEndian.PutUint32(versionBytes[:], uint32(version))
+	var attemptBytes [4]byte
 	binary.BigEndian.PutUint32(attemptBytes[:], uint32(attempt))
-	const namespace = "nasasaga-v1-idns"
-	expectedEffect := deriveParticipantUUID(namespace, []byte(sagaID), versionBytes[:], []byte(step), []byte(phase))
-	expectedCommand := deriveParticipantUUID(namespace, expectedEffect[:], attemptBytes[:])
+	expectedEffect := participantPhaseEffect(sagaID, uint32(version), step, phase)
+	expectedCommand := deriveParticipantUUID("nasasaga-v1-idns", expectedEffect[:], attemptBytes[:])
 	if effect != expectedEffect.String() || command != expectedCommand.String() {
 		// 尚未取得本地 Inbox 或效果权威，不能让损坏的自报 ID 占用有效身份。
 		return ParticipantCommandIdentity{}, ErrParticipantCommand
@@ -148,6 +146,19 @@ func decodeParticipantIdentity(fields map[string]json.RawMessage) (ParticipantCo
 		EffectID:         effect,
 		CommandID:        command,
 	}, nil
+}
+
+// participantPhaseEffect 业务作用：由同一步骤的固定身份派生指定阶段的稳定效果，供执行与取消复验同一门禁。
+// 参数说明：
+// - sagaID：原流程实例身份。
+// - version：实例固定的定义版本。
+// - step：原步骤名称。
+// - phase：需要查询或裁决的具体阶段。
+// 返回：与 Rust 按相同字节派生的效果 UUID，重投次数不影响该值。
+func participantPhaseEffect(sagaID string, version uint32, step string, phase ParticipantPhase) uuid.UUID {
+	var versionBytes [4]byte
+	binary.BigEndian.PutUint32(versionBytes[:], version)
+	return deriveParticipantUUID("nasasaga-v1-idns", []byte(sagaID), versionBytes[:], []byte(step), []byte(phase))
 }
 
 // deriveParticipantUUID 业务作用：与 Rust 协调服务共同在固定命名空间内派生 Saga 命令和结果身份。

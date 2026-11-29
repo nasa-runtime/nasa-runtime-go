@@ -26,7 +26,42 @@ const legacyAESResponseSchemaJSON = `{
   }
 }`
 
-const legacyAESFailureSchemaJSON = `{
+const legacyAESBase64JSON = `{"type":"string","minLength":24,"pattern":"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$"}`
+const legacyRSABase64JSON = `{"type":"string","minLength":172,"pattern":"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$"}`
+
+const legacyRSARequestSchemaJSON = `{
+  "type":"object","additionalProperties":false,"required":["data"],
+  "properties":{"data":` + legacyRSABase64JSON + `}
+}`
+
+const legacyRSAResponseSchemaJSON = `{
+  "type":"object","additionalProperties":false,"required":["code"],
+  "properties":{
+    "code":{"type":"integer","format":"int32","minimum":-2147483648,"maximum":2147483647},
+    "msg":{"type":["string","null"]},
+    "data":{"oneOf":[` + legacyRSABase64JSON + `,{"type":"null"}]}
+  }
+}`
+
+const legacyRSAAESRequestSchemaJSON = `{
+  "type":"object","additionalProperties":false,"required":["data","aes"],
+  "properties":{"data":` + legacyAESBase64JSON + `,"aes":` + legacyRSABase64JSON + `}
+}`
+
+const legacyRSAAESResponseSchemaJSON = `{
+  "type":"object","additionalProperties":false,"required":["code"],
+  "properties":{
+    "code":{"type":"integer","format":"int32","minimum":-2147483648,"maximum":2147483647},
+    "msg":{"type":["string","null"]},
+    "data":{"oneOf":[` + legacyAESBase64JSON + `,{"type":"null"}]},
+    "aes":` + legacyRSABase64JSON + `
+  },
+  "if":{"required":["data"],"properties":{"data":{"type":"string"}}},
+  "then":{"required":["aes"]},
+  "else":{"not":{"required":["aes"]}}
+}`
+
+const legacyCryptoFailureSchemaJSON = `{
   "type":"object",
   "additionalProperties":false,
   "required":["code","msg"],
@@ -36,63 +71,60 @@ const legacyAESFailureSchemaJSON = `{
   }
 }`
 
-type legacyAESOpenAPIDirection uint8
+type legacyCryptoOpenAPIFact struct {
+	enabled   bool
+	algorithm legacyCryptoAlgorithm
+	duplex    bool
+}
 
-const (
-	noLegacyAES legacyAESOpenAPIDirection = iota
-	legacyAESRequestOnly
-	legacyAESRequestAndResponse
-)
-
-// legacyAESOpenAPIMode 从授权路由冻结旧 AES 的传输方向。
+// legacyCryptoFact 从已冻结路由取得历史协议的算法和传输方向。
 //
 // 业务作用：确保文档与实际 HTTP 装配使用同一有效的协议声明。
 // 参数说明:
 //   - route：当前路由的可选历史协议声明。
 //
-// 返回：返回无历史协议、仅请求或双向的事实，运行时缺席时返回 false。
-func legacyAESOpenAPIMode(route *LegacyAESRoute) (legacyAESOpenAPIDirection, bool) {
+// 返回：返回可与文档比较的事实；未声明历史协议时返回零值。
+func legacyCryptoFact(route *legacyCryptoRoute) legacyCryptoOpenAPIFact {
 	if route == nil {
-		return noLegacyAES, true
+		return legacyCryptoOpenAPIFact{}
 	}
-	if route.Runtime == nil || route.Runtime.state == nil {
-		return noLegacyAES, false
+	return legacyCryptoOpenAPIFact{
+		enabled:   true,
+		algorithm: route.state.protocol.active.algorithm,
+		duplex:    route.encryptResponse,
 	}
-	if route.EncryptResponse {
-		return legacyAESRequestAndResponse, true
-	}
-	return legacyAESRequestOnly, true
 }
 
-// applyLegacyAESOpenAPI 从已经声明的传输方向生成旧 AES 端点文档。
+// applyLegacyCryptoOpenAPI 从冻结的算法及传输方向生成历史协议文档。
 //
 // 业务作用：准确描述同一 JSON 媒体下的密文信封和公开失败结构，保留明文 DTO 声明。
 // 参数说明:
-//   - direction：本次实际装配的请求和响应方向。
+//   - fact：本次实际装配的算法与传输方向。
 //   - contract：需要补齐传输定义的单端点文档候选。
 //
 // 返回：成功时贡献协议 schema 和公开状态，正文不可封装或结果声明冲突时返回文档错误。
-func applyLegacyAESOpenAPI(direction legacyAESOpenAPIDirection, contract *naopenapi.RouteContract) error {
+func applyLegacyCryptoOpenAPI(fact legacyCryptoOpenAPIFact, contract *naopenapi.RouteContract) error {
 	if len(contract.AdditionalResponses) > 500 {
 		return ErrOpenAPIInvalid
 	}
-	duplex := direction == legacyAESRequestAndResponse
+	duplex := fact.duplex
 	// 双向路由只在完整 BaseResponse 存在时发布，不允许文档声明流式或无正文结果。
 	if duplex && (contract.Streaming || contract.Method == http.MethodHead || !modernCryptoResponseStatusAllowed(int(contract.SuccessStatus))) {
 		return ErrOpenAPIInvalid
 	}
 	media := LegacyCryptoMediaType
+	prefix, requestSchema, responseSchema := legacyCryptoEnvelopeSchema(fact.algorithm)
 	request := &naopenapi.SchemaContract{
-		Name:       "NasaWebLegacyAESRequest",
-		JSONSchema: legacyAESRequestSchemaJSON,
+		Name:       prefix + "Request",
+		JSONSchema: requestSchema,
 	}
 	responseEnvelope := &naopenapi.SchemaContract{
-		Name:       "NasaWebLegacyAESResponse",
-		JSONSchema: legacyAESResponseSchemaJSON,
+		Name:       prefix + "Response",
+		JSONSchema: responseSchema,
 	}
 	failure := &naopenapi.SchemaContract{
-		Name:       "NasaWebLegacyAESFailure",
-		JSONSchema: legacyAESFailureSchemaJSON,
+		Name:       prefix + "Failure",
+		JSONSchema: legacyCryptoFailureSchemaJSON,
 	}
 	contract.PlaintextRequestSchema = contract.RequestSchema
 	contract.Consumes, contract.RequestSchema = &media, request
@@ -123,23 +155,23 @@ func applyLegacyAESOpenAPI(direction legacyAESOpenAPIDirection, contract *naopen
 	}{
 		{
 			status:      http.StatusBadRequest,
-			description: "Invalid legacy AES request",
+			description: "Invalid legacy encrypted request",
 		},
 		{
 			status:      http.StatusRequestEntityTooLarge,
-			description: "Legacy AES request too large",
+			description: "Legacy encrypted request too large",
 		},
 		{
 			status:      http.StatusUnsupportedMediaType,
-			description: "Unsupported legacy AES request media",
+			description: "Unsupported legacy encrypted request media",
 		},
 		{
 			status:      http.StatusServiceUnavailable,
-			description: "Legacy AES service unavailable",
+			description: "Legacy encrypted service unavailable",
 		},
 	} {
 		if index, exists := byStatus[rejected.status]; exists {
-			addCryptoFailureMedia(&responses[index], media, failure, "NasaWebLegacyAESFailureWith_")
+			addCryptoFailureMedia(&responses[index], media, failure, prefix+"FailureWith_")
 			continue
 		}
 		responses = append(responses, naopenapi.ResponseContract{
@@ -151,4 +183,22 @@ func applyLegacyAESOpenAPI(direction legacyAESOpenAPIDirection, contract *naopen
 	}
 	contract.AdditionalResponses = responses
 	return nil
+}
+
+// legacyCryptoEnvelopeSchema 取得固定算法的传输结构。
+//
+// 业务作用：区分 data 使用的算法及 RSA_AES 会话密钥包装字段。
+// 参数说明:
+//   - algorithm：已由兼容运行时冻结的具体算法。
+//
+// 返回：返回本算法的组件名称前缀、请求信封和响应信封。
+func legacyCryptoEnvelopeSchema(algorithm legacyCryptoAlgorithm) (string, string, string) {
+	switch algorithm {
+	case legacyCryptoRSA:
+		return "NasaWebLegacyRSA", legacyRSARequestSchemaJSON, legacyRSAResponseSchemaJSON
+	case legacyCryptoRSAAES:
+		return "NasaWebLegacyRSAAES", legacyRSAAESRequestSchemaJSON, legacyRSAAESResponseSchemaJSON
+	default:
+		return "NasaWebLegacyAES", legacyAESRequestSchemaJSON, legacyAESResponseSchemaJSON
+	}
 }

@@ -105,6 +105,16 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 			legacy.Runtime = &runtime
 			options.Routes[index].LegacyAES = &legacy
 		}
+		if declared := options.Routes[index].LegacyRSA; declared != nil {
+			if declared.Runtime == nil {
+				return Component{}, naweb.ErrLegacyCryptoConfig
+			}
+			// 在宿主可重新赋值原声明前保留已审核的具体 RSA 能力和容量所有者。
+			legacy := *declared
+			runtime := *legacy.Runtime
+			legacy.Runtime = &runtime
+			options.Routes[index].LegacyRSA = &legacy
+		}
 		if declared := options.Routes[index].Crypto; declared != nil {
 			usesModernCrypto = true
 			crypto := *declared

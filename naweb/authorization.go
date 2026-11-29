@@ -24,6 +24,7 @@ type AuthorizedRoute struct {
 	Encrypted bool
 	Crypto    *ModernCryptoRoute
 	LegacyAES *LegacyAESRoute
+	LegacyRSA *LegacyRSARoute
 }
 
 type AuthorizationConfig struct {
@@ -155,7 +156,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	protectedFlags := make([]bool, len(config.Routes))
 	encryptedFlags := make([]bool, len(config.Routes))
 	cryptoRoutes := make([]*ModernCryptoRoute, len(config.Routes))
-	legacyRoutes := make([]*LegacyAESRoute, len(config.Routes))
+	legacyRoutes := make([]*legacyCryptoRoute, len(config.Routes))
 	var cryptoRuntime ModernCryptoRuntime
 	if config.ModernCrypto != nil {
 		cryptoRuntime = *config.ModernCrypto
@@ -163,15 +164,12 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	for index, route := range config.Routes {
 		routes[index], protectedFlags[index] = route.Route, route.Protected
 		encryptedFlags[index] = route.Encrypted
-		if route.LegacyAES != nil {
-			// 历史信封的媒体与正文都不能用于新协议，同一路由只允许一种固定声明。
-			if route.Crypto != nil || route.LegacyAES.Runtime == nil {
-				return nil, ErrLegacyCryptoConfig
-			}
-			declaration := *route.LegacyAES
-			runtime := *declaration.Runtime
-			declaration.Runtime = &runtime
-			legacyRoutes[index] = &declaration
+		legacy, err := freezeLegacyCryptoRoute(route)
+		if err != nil {
+			return nil, err
+		}
+		if legacy != nil {
+			legacyRoutes[index] = legacy
 			encryptedFlags[index] = true
 		}
 		if route.Crypto != nil {

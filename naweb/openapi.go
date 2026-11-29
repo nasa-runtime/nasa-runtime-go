@@ -53,7 +53,7 @@ type openAPIRouteFact struct {
 	produces  string
 	protected bool
 	crypto    *ModernCryptoRoute
-	legacyAES legacyAESOpenAPIDirection
+	legacy    legacyCryptoOpenAPIFact
 }
 
 // NewOpenAPIPlan 业务作用：从同一原静态目录派生完整文档声明，并在任何日志前校验和冻结全部业务材料。
@@ -129,22 +129,20 @@ func NewOpenAPIPlan(routes []AuthorizedRoute, config OpenAPIConfig) (plan *OpenA
 			contract.Produces = &media
 		}
 		if configured := routes[index].Crypto; configured != nil {
-			if routes[index].LegacyAES != nil {
-				return nil, ErrOpenAPIInvalid
-			}
 			crypto := *configured
 			state.facts[index].crypto = &crypto
 			if err := applyModernCryptoOpenAPI(crypto, &contract); err != nil {
 				return nil, err
 			}
 		}
-		if configured := routes[index].LegacyAES; configured != nil {
-			direction, ok := legacyAESOpenAPIMode(configured)
-			if !ok {
-				return nil, ErrOpenAPIInvalid
-			}
-			state.facts[index].legacyAES = direction
-			if err := applyLegacyAESOpenAPI(direction, &contract); err != nil {
+		historical, err := freezeLegacyCryptoRoute(routes[index])
+		if err != nil {
+			return nil, ErrOpenAPIInvalid
+		}
+		if historical != nil {
+			fact := legacyCryptoFact(historical)
+			state.facts[index].legacy = fact
+			if err := applyLegacyCryptoOpenAPI(fact, &contract); err != nil {
 				return nil, err
 			}
 		}
@@ -218,11 +216,15 @@ func (p OpenAPIPlan) CheckRoutes(routes []AuthorizedRoute) error {
 	descriptions := make([]Route, len(routes))
 	protected := make([]bool, len(routes))
 	crypto := make([]*ModernCryptoRoute, len(routes))
-	legacy := make([]*LegacyAESRoute, len(routes))
+	legacy := make([]*legacyCryptoRoute, len(routes))
 	for index, route := range routes {
 		descriptions[index], protected[index] = route.Route, route.Protected
 		crypto[index] = route.Crypto
-		legacy[index] = route.LegacyAES
+		configured, err := freezeLegacyCryptoRoute(route)
+		if err != nil {
+			return ErrOpenAPIInvalid
+		}
+		legacy[index] = configured
 	}
 	descriptions, err := validateRoutes(descriptions)
 	if err != nil {
@@ -239,9 +241,9 @@ func (p OpenAPIPlan) CheckRoutes(routes []AuthorizedRoute) error {
 // - routes：本次完整受检且规范化的原路由。
 // - protected：与原目录同序的静态保护声明。
 // - crypto：与原目录同序的端点密码声明。
-// - legacy：与原目录同序的历史 AES 声明。
+// - legacy：与原目录同序的历史协议、算法和响应方向。
 // 返回：所有固定事实逐项相同才true，不比较handler实现或推断DTO执行语义。
-func (p OpenAPIPlan) matches(routes []Route, protected []bool, crypto []*ModernCryptoRoute, legacy []*LegacyAESRoute) bool {
+func (p OpenAPIPlan) matches(routes []Route, protected []bool, crypto []*ModernCryptoRoute, legacy []*legacyCryptoRoute) bool {
 	if p.state == nil || len(routes) != len(p.state.facts) || len(protected) != len(routes) || len(crypto) != len(routes) || len(legacy) != len(routes) {
 		return false
 	}
@@ -253,7 +255,7 @@ func (p OpenAPIPlan) matches(routes []Route, protected []bool, crypto []*ModernC
 		if (fact.crypto == nil) != (crypto[index] == nil) || (fact.crypto != nil && *fact.crypto != *crypto[index]) {
 			return false
 		}
-		if direction, ok := legacyAESOpenAPIMode(legacy[index]); !ok || direction != fact.legacyAES {
+		if legacyCryptoFact(legacy[index]) != fact.legacy {
 			return false
 		}
 	}

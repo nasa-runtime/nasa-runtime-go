@@ -194,6 +194,8 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 受控迁移可用 `NewLegacyRSAKey` 和 `NewLegacyRSAProtocol` 启用历史 RSA 或 RSA_AES 编解码。构建必须包含 `legacy_rsa_private`，密钥配置还须明确启用 `AllowPrivateOperations`。密钥采用标准 Base64 的 PKCS8 RSA 格式，模数至少 1024 位。RSA 请求只接受 `data`，RSA_AES 请求还要求有效的 `aes` 会话密钥包装。响应沿用打开请求的原私钥；RSA_AES 每次封装响应生成新的会话密钥。
 
+HTTP 端点在 `AuthorizedRoute.LegacyRSA` 引用 `NewLegacyRSARuntime` 构造的运行时。运行时持有固定算法和共享资源预算，授权后才解码。同一方法和路径只能声明一种密码协议。配套 OpenAPI 按实际算法描述 `data` 和 `aes`，并保留业务 DTO 引用。
+
 ## 同目录 OpenAPI
 
 `NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。

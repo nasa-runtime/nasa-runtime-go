@@ -94,10 +94,10 @@ func (b *Batch) Run(ctx context.Context) (report BatchReport, err error) {
 	return
 }
 
-// startBatchResources 业务作用：使用独立启动预算，并在同步启动栈真实退出后补齐异常退出通知。
+// startBatchResources 业务作用：使用独立启动预算，经过全应用准备屏障后再向本代通知队列交付消费权。
 // 参数说明：
 // - ctx：正文所属取消来源，启动结束不会取消正文预算。
-// 返回：资源准备结果；异常传播给Run，startupDone不在仍有回调执行时提前关闭。
+// 返回：全部准备及原通知启动结果；异常传播给Run，正文尚未开始。
 func (b *Batch) startBatchResources(ctx context.Context) error {
 	startup, cancel := context.WithTimeout(ctx, b.options.StartupTimeout)
 	defer cancel()
@@ -110,7 +110,15 @@ func (b *Batch) startBatchResources(ctx context.Context) error {
 		}
 		b.application.mu.Unlock()
 	}()
-	return b.application.Start(startup)
+	if err := b.application.Start(startup); err != nil {
+		return err
+	}
+	if b.notifications == nil {
+		return nil
+	}
+	// 等全部资源准备成功才领取原消费者，准备失败的消息只能由关闭链清除。
+	_, err := b.notifications.startDispatcher(startup, ctx)
+	return err
 }
 
 // finishBatchWork 业务作用：在真实正文及其defer退出后完成业务终态观察，再授予资源排干资格。

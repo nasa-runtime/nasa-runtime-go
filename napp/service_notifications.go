@@ -210,20 +210,44 @@ func (o *serviceNotifications) prepareDirectory(ctx context.Context, scope *Scop
 // - ctx：原后台任务的生命周期，取消发起通知排干，正文仍等待全部渠道和日志真实退出。
 // 返回：原执行域实际结果；通知为BackgroundTask，失败不提升为数据库readiness失败。
 func (o *serviceNotifications) run(ctx context.Context) error {
+	dispatcher, err := o.startDispatcher(ctx, ctx)
+	if err != nil || dispatcher == nil {
+		return err
+	}
+	<-dispatcher.state.done
+	return dispatcher.state.notificationOwnerResult()
+}
+
+// startDispatcher 业务作用：将原通知的唯一消费权交给就绪应用，拒绝领取过程已经失去的原准入。
+// 参数说明：
+// - prepare：本次受理和登记交接预算，可短于任务生命周期。
+// - execution：受管投递任务使用的原宿主生命周期。
+// 返回：实际已启动的执行域，无引用时返回空；停止、取消或登记失败不启动投递。
+func (o *serviceNotifications) startDispatcher(prepare, execution context.Context) (*NotificationDispatcher, error) {
 	gate, runtime := o.gate.Load(), o.runtime.Load()
 	if gate == nil || runtime == nil {
-		return ErrNotificationRuntimeInvalid
+		return nil, ErrNotificationRuntimeInvalid
 	}
+	if len(o.plan.state.fields.References) == 0 {
+		return nil, prepare.Err()
+	}
+	// 只有原应用开闸才开始交接，交接日志退出后的启动还须在同一门禁内复验。
 	if err := gate.Admit(func() error {
 		return nil
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	dispatcher, enabled, err := runtime.TakeDispatcher(ctx)
+	dispatcher, enabled, err := runtime.TakeDispatcher(prepare)
 	if err != nil || !enabled {
-		return err
+		return nil, err
 	}
-	return dispatcher.Run(ctx)
+	if err := prepare.Err(); err != nil {
+		return nil, err
+	}
+	if err := dispatcher.start(execution, gate); err != nil {
+		return nil, err
+	}
+	return dispatcher, nil
 }
 
 // stop 业务作用：原应用失去资格后撤销通知生产和登记，不让跨代描述清理停止另一个仍开放的原Gate。
@@ -285,7 +309,7 @@ func (r serviceNotificationRoutes) Route(providerID string) (notify.AlertRoute, 
 	return r.runtime.Route(providerID)
 }
 
-// LookupNotificationRoutes 业务作用：为Service中拥有原通知直接依赖的组件取得窄路由资源。
+// LookupNotificationRoutes 业务作用：为 Service 或有限 Batch 中拥有原通知直接依赖的调用取得窄路由资源。
 // 参数说明：
 // - scope：原组件或初始化阶段作用域，不能使用名称绕过直接依赖及同代校验。
 // 返回：受原资源借用退役控制的Handle；未配置通知或无直接权限时明确拒绝。
@@ -293,7 +317,7 @@ func LookupNotificationRoutes(scope *Scope) (Handle[NotificationRoutes], error) 
 	return Lookup[NotificationRoutes](scope, serviceNotificationsComponent, NotificationRoutesResource)
 }
 
-// LookupNotificationMetrics 业务作用：取得本Service唯一通知队列的中立指标读者，保持原应用资源借用责任。
+// LookupNotificationMetrics 业务作用：取得本应用唯一通知队列的中立指标读者，保持原应用资源借用责任。
 // 参数说明：
 // - scope：具有原内部通知owner直接依赖的准备作用域。
 // 返回：精确Reader句柄；未配置或无启用引用时没有通知指标资源，不伪造零队列。

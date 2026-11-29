@@ -2731,7 +2731,9 @@ Go取消无法强制结束同步代码。适配器忽略取消或defer尚未退�
 
 Go从未Start的Close与已进入Ready后再调用Rust dispatcher.run不是同一生命周期阶段。Go准备期关闭保证零渠道调用并丢弃全部待处理消息，不能用其它运行阶段的已取消停止信号推断已经执行了同等的准备期清理。零排干时Go立即复验绝对上界并请求取消，不等待计时器下一次唤醒才收口。
 
-独立dispatcher由宿主显式创建、启动和关闭；ServiceRunner可通过ServiceOptions.Notifications装配原通知运行时、UserHook登记、共享就绪屏障和资源目录。两种入口都不自动编译SQL告警规则，也不改变数据库readiness。借用的Notifier由业务拥有，只有真实Done后才能关闭相关客户端；本组件不提供持久送达或跨副本去重。多个独立队列的无队列标签gauge不能在同一指标出口静默合并。
+独立 dispatcher 由宿主显式创建、启动和关闭。`ServiceOptions.Notifications` 装配应用通知运行时、UserHook 登记、共享就绪屏障和资源目录。`BatchOptions.Notifications` 支持引用 `default`，由 `nanotify-core.Init` 提供可选的进程实现。Batch 资源及正文经 `LookupNotificationRoutes` 借用生产端，经 `LookupNotificationMetrics` 读取同一队列。全部资源和初始化成功后才开始投递；启动失败时只清除已入队消息。有限任务退出后，原通知队列在共享预算内排干，在途调用及其 defer 真实结束前保留相关资源。
+
+启用规则由宿主准备并提供引用目录。借用的 Notifier 由业务拥有，只有真实排干后才能关闭相关客户端。本组件提供进程内有界投递；独立队列的全局 gauge 各自对应一个实际队列。
 
 
 通知dispatcher的入口拒绝按非法、运行权已占用、尚未启动、取消、期限和未知上下文六种固定原因独立限频。等待观察另按取消、期限和未知上下文三个固定原因隔离窗口：取消为INFO、期限及声明拒绝为WARN、未知上下文为ERROR，不调用任意错误的Error、Is或Unwrap来猜测分类。生命周期摘要保留原实例当前尚未报告的拒绝与等待抑制总数，真实完成后等待窗口以INFO报告恢复和剩余抑制数；不会因为观察取消重新开放已经占用的运行权。

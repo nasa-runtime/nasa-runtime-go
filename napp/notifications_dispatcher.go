@@ -148,6 +148,15 @@ func (d *NotificationDispatcher) MetricsSource(config notify.QueueMetricsConfig)
 // - ctx：停止信号及任务元数据；绝对期限同时限制停机排干，入口取消不启动。
 // 返回：唯一受理成功；重复或已停止拒绝，不等通知完成，后续Close或Wait观察真实退出。
 func (d *NotificationDispatcher) Start(ctx context.Context) error {
+	return d.start(ctx, nil)
+}
+
+// start 业务作用：由独立宿主或已开闸应用接管原执行域，与停机竞争时只保留已受理的消费责任。
+// 参数说明：
+// - ctx：原宿主停止信号、期限和任务元数据。
+// - gate：应用的原共享门禁，独立宿主传 nil。
+// 返回：独占运行权已移交后台任务时成功；关闸、取消及重复受理不会创建消费任务。
+func (d *NotificationDispatcher) start(ctx context.Context, gate *Gate) error {
 	if d == nil || d.state == nil || ctx == nil {
 		observeNotificationDispatcherRejection(nil, ctx, ErrNotificationDispatcherInvalid)
 		return ErrNotificationDispatcherInvalid
@@ -160,17 +169,28 @@ func (d *NotificationDispatcher) Start(ctx context.Context) error {
 	stop := ctx.Done()
 	deadline, _ := ctx.Deadline()
 	base := context.WithoutCancel(ctx)
-	state.mu.Lock()
-	if state.claimed || state.stopping {
-		state.mu.Unlock()
-		// 原运行权已经固定，拒绝事实成立并解除控制锁后才记录，重复入口不能重开worker。
-		observeNotificationDispatcherRejection(state, ctx, ErrNotificationDispatcherUsed)
-		return ErrNotificationDispatcherUsed
+	claim := func() error {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.claimed || state.stopping {
+			return ErrNotificationDispatcherUsed
+		}
+		// 与停止控制共用原锁，先发布唯一运行权，再由实际任务持有接收、投递与排干。
+		state.claimed = true
+		state.started = true
+		return nil
 	}
-	// 运行权先发布再创建受管任务，Close与并发Start不能产生第二个接收端或替换执行域。
-	state.claimed = true
-	state.started = true
-	state.mu.Unlock()
+	var err error
+	if gate == nil {
+		err = claim()
+	} else {
+		// Gate 只包住无 I/O 的认领，先发生的关闸阻止尚未接管的队列执行外部投递。
+		err = gate.Admit(claim)
+	}
+	if err != nil {
+		observeNotificationDispatcherRejection(state, ctx, err)
+		return err
+	}
 	go state.runNotificationOwner(base, stop, deadline, false)
 	return nil
 }

@@ -34,6 +34,8 @@ type BatchOptions struct {
 	ShutdownTasks   []GracefulShutdownTask
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration
+	// Notifications 为原配置代的通知计划；有限任务只可引用进程 default 渠道。
+	Notifications *NotificationPlan
 }
 
 type BatchOutcome string
@@ -74,6 +76,7 @@ type Batch struct {
 	application       *Application
 	workload          func(context.Context, *Scope) error
 	options           BatchOptions
+	notifications     *serviceNotifications
 	scope             *Scope
 	cancel            context.CancelFunc
 	claimed           bool
@@ -94,7 +97,7 @@ type Batch struct {
 // 参数说明：
 // - resources：最多1024个资源、16384条输入依赖边，名称沿256字节资源身份规则。
 // - workload：非nil有限正文，须等待自身派生操作；收到冻结的直接依赖Scope，仅可Lookup而不可Provide。
-// - options：独立启动预算和首次停止起算的共享停机预算，零值采用默认值。
+// - options：独立启动及共享停机预算、可选的同代 default 通知计划，零值采用默认预算。
 // 返回：尚未运行的Batch；非法计划不执行回调，不自动创建信号监听或重试工作负载。
 func NewBatch(resources []BatchResource, workload func(context.Context, *Scope) error, options BatchOptions) (batch *Batch, err error) {
 	defer func() {
@@ -134,6 +137,15 @@ func NewBatch(resources []BatchResource, workload func(context.Context, *Scope) 
 			Drain:         resource.Drain,
 			Close:         resource.Close,
 		})
+	}
+	if options.Notifications != nil {
+		var err error
+		plan, err = b.withNotifications(plan, options.Notifications, edges)
+		if err != nil {
+			return nil, err
+		}
+		dependencies = append(dependencies, serviceNotificationsComponent)
+		b.options.Notifications = nil
 	}
 	plan, shutdownTasks, err := withShutdownTasks(plan, options.ShutdownTasks)
 	if err != nil {

@@ -66,6 +66,13 @@ func DecodeParticipantCommand(encoded []byte, envelopeLimit, payloadLimit int) (
 	if err != nil {
 		return ParticipantCommand{}, err
 	}
+	recovery, err := optionalString(fields["recovery_operation_id"])
+	if err != nil || recovery.Present && (!validOpaque(recovery.Value, 190) ||
+		identity.Phase != ParticipantCompensate && identity.Phase != ParticipantResolve) {
+		// 普通 execute/cancel 不接受解除人工保护的身份。
+		return ParticipantCommand{}, ErrParticipantCommand
+	}
+	identity.RecoveryOperationID = recovery.Value
 	inline := bytes.TrimSpace(fields["payload"])
 	raw := bytes.TrimSpace(fields["raw_payload"])
 	hasInline := len(inline) != 0 && !bytes.Equal(inline, []byte("null"))
@@ -92,7 +99,7 @@ func DecodeParticipantCommand(encoded []byte, envelopeLimit, payloadLimit int) (
 // decodeParticipantIdentity 业务作用：复验跨尝试稳定的效果身份和随尝试变化的命令身份。
 // 参数说明：
 // - fields：从唯一字段的命令文档中读取的原始值。
-// 返回：与原 UUIDv5 派生和恢复阶段合同一致的身份；自报 ID 不一致时不授予去重或执行资格。
+// 返回：与原 UUIDv5 派生一致的公共身份；自报 ID 不一致时不授予去重或执行资格。
 func decodeParticipantIdentity(fields map[string]json.RawMessage) (ParticipantCommandIdentity, error) {
 	sagaID, sagaErr := protocolString(fields["saga_id"])
 	tenant, tenantErr := protocolString(fields["tenant_id"])
@@ -121,44 +128,36 @@ func decodeParticipantIdentity(fields map[string]json.RawMessage) (ParticipantCo
 	default:
 		return ParticipantCommandIdentity{}, ErrParticipantCommand
 	}
-	var recovery string
-	if raw := bytes.TrimSpace(fields["recovery_operation_id"]); len(raw) != 0 && !bytes.Equal(raw, []byte("null")) {
-		var err error
-		recovery, err = protocolString(raw)
-		if err != nil || !validOpaque(recovery, 190) || phase != ParticipantCompensate && phase != ParticipantResolve {
-			// 普通 execute/cancel 不接受解除人工保护的身份。
-			return ParticipantCommandIdentity{}, ErrParticipantCommand
-		}
-	}
 	var versionBytes, attemptBytes [4]byte
 	binary.BigEndian.PutUint32(versionBytes[:], uint32(version))
 	binary.BigEndian.PutUint32(attemptBytes[:], uint32(attempt))
-	expectedEffect := deriveParticipantID([]byte(sagaID), versionBytes[:], []byte(step), []byte(phase))
-	expectedCommand := deriveParticipantID(expectedEffect[:], attemptBytes[:])
+	const namespace = "nasasaga-v1-idns"
+	expectedEffect := deriveParticipantUUID(namespace, []byte(sagaID), versionBytes[:], []byte(step), []byte(phase))
+	expectedCommand := deriveParticipantUUID(namespace, expectedEffect[:], attemptBytes[:])
 	if effect != expectedEffect.String() || command != expectedCommand.String() {
 		// 尚未取得本地 Inbox 或效果权威，不能让损坏的自报 ID 占用有效身份。
 		return ParticipantCommandIdentity{}, ErrParticipantCommand
 	}
 	return ParticipantCommandIdentity{
-		Definition:          definition,
-		DefinitionDigest:    digest,
-		SagaID:              sagaID,
-		Step:                step,
-		Phase:               phase,
-		Attempt:             uint32(attempt),
-		EffectID:            effect,
-		CommandID:           command,
-		RecoveryOperationID: recovery,
+		Definition:       definition,
+		DefinitionDigest: digest,
+		SagaID:           sagaID,
+		Step:             step,
+		Phase:            phase,
+		Attempt:          uint32(attempt),
+		EffectID:         effect,
+		CommandID:        command,
 	}, nil
 }
 
-// deriveParticipantID 业务作用：与 Rust 协调服务共同在固定命名空间内派生稳定的 Saga 业务身份。
+// deriveParticipantUUID 业务作用：与 Rust 协调服务共同在固定命名空间内派生 Saga 命令和结果身份。
 // 参数说明：
+// - namespaceText：原协议固定的十六字节 UUID 命名空间。
 // - fields：按原协议排列的业务标识及固定宽度计数。
 // 返回：可以跨进程和语言复算的 UUIDv5。
-func deriveParticipantID(fields ...[]byte) uuid.UUID {
+func deriveParticipantUUID(namespaceText string, fields ...[]byte) uuid.UUID {
 	var namespace uuid.UUID
-	copy(namespace[:], "nasasaga-v1-idns")
+	copy(namespace[:], namespaceText)
 	var encoded bytes.Buffer
 	writeSagaIdentityFields(&encoded, fields...)
 	return uuid.NewSHA1(namespace, encoded.Bytes())

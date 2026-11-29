@@ -153,6 +153,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 命令入口可使用 `NewParticipantHTTPAuthenticator` 固定 `<basePath>/commands`、协调端身份和允许的时钟偏差。把有界的原始正文、实际路径和请求头传给 `Authenticate`，在解析命令前取得已认证发送者。应用先在所有参与副本共用的命名 SQL 来源执行对应 [MySQL](schema/mysql/http_replay.sql) 或 [PostgreSQL](schema/postgresql/http_replay.sql) 迁移，再以 `NewParticipantHTTPReplayStore` 验证账本。来自同一发布者的 nonce 保留到签名时间窗的最后一个有效毫秒，只有独立事务确认首次占用才交付发送者。入口可将凭据不符、重复签名和账本不可用分别映射为 HTTP 401、409 和 503。
 
+`NewParticipantResult` 用原命令 ID 派生与协调器一致的结果事件 ID，并检查各阶段允许的终态。`ALREADY_TERMINAL` 需要携带实际的正向终态，其余结果不携带该字段。`OutboxEvent` 生成 `saga.result` 事件，沿用原租户和 Saga 聚合身份。`DecodeParticipantResult` 在重投前复验同一事件身份并保留存储原文。业务效果和结果事件应在参与方的同源事务中提交。
+
 ## 签名流程定义
 
 `NewDefinitionArtifact(spec, maximum)` 使用租户、发布主体、流程名称、定义版本和有序步骤构造不可变制品。`maximum` 为规范 JSON 原文的字节上限。所有步骤都声明独立的执行主体、补偿能力、取消方式、执行期限和迟到成功策略。不可补偿的步骤位于末尾。可能产生未知结果的外部步骤同时声明解决方式和总期限。

@@ -94,8 +94,7 @@ type DefinitionArtifact struct {
 // 返回：真实流程 seal 与规范文档。非法声明、重复步骤或文档超限时拒绝整体交付。
 func NewDefinitionArtifact(spec DefinitionSpec, maximum int) (DefinitionArtifact, error) {
 	key := spec.Key
-	if !validOpaque(key.TenantID, 256) || !validStructured(key.Workflow) || key.Version == 0 ||
-		!validStructured(spec.Owner) || len(spec.Steps) == 0 || maximum < 1 {
+	if !validDefinitionKey(key) || !validStructured(spec.Owner) || len(spec.Steps) == 0 || maximum < 1 {
 		return DefinitionArtifact{}, ErrDefinition
 	}
 	if len(spec.Steps) > maximum/minDefinitionStepJSONSize {
@@ -136,6 +135,14 @@ func NewDefinitionArtifact(spec DefinitionSpec, maximum int) (DefinitionArtifact
 		seal:     document.Seal,
 		document: encoded,
 	}, nil
+}
+
+// validDefinitionKey 业务作用：使制品与所有 Registry 操作采用相同的逻辑定位约束。
+// 参数说明：
+// - key：按原身份提供的租户、流程和定义版本。
+// 返回：全部字段的协议形状与版本范围均成立时为 true。
+func validDefinitionKey(key DefinitionKey) bool {
+	return validOpaque(key.TenantID, 256) && validStructured(key.Workflow) && key.Version != 0
 }
 
 // Key 业务作用：交付该制品将要发布的固定 Registry 身份。

@@ -135,6 +135,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 `Seal()` 是覆盖流程名称、定义版本和有序步骤业务合同的 SHA-256 摘要，包含每步的执行主体与非缺省 Payload 合同。`CanonicalDocument()` 还包含租户和发布主体。`artifact.Sign(keyID, privateKeyBase64)` 使用 Ed25519 PKCS#8 私钥签署该完整原文。返回制品的 JSON 信封包含文档、文档 SHA-256、密钥名和签名。同一制品可在发布重试时保留原签名字节。
 
+`client.PublishDefinition(budget, signed, traceparent)` 提交签名信封，`client.GetDefinition(budget, key, traceparent)` 读取确切定义。发布要求 HTTP 签名主体与制品绑定的发布者一致，并在 Registry 取得该流程的权限。成功返回复验过 seal 的 `DefinitionRecord`，包括生命周期、Catalog generation 和时间。发布的回执还须与原定义完全一致。损坏或错配的回执保留未知结果，可用同一制品和定义键重新确认。
+
 ## 接入与配置来源
 
 导入 `nasa/nasaga-runtime`，当前模块以源码替换接入，见 [快速开始](../docs/quickstart.md)。配置通过本组件的 Go 构造参数和宿主依赖显式注入，不自动读取 Rust 的统一 YAML。

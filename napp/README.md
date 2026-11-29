@@ -1939,7 +1939,9 @@ grafana:
 
 `Schedule` 返回推送运行预算。`interval_ms`、`request_timeout_ms`、`queue_capacity`、`max_batch_samples`、`retry_max_attempts`、`retry_backoff_ms` 与 `shutdown_drain_timeout_ms` 默认分别为 10000、3000、8、5000、1、500 和 3000。请求超时必须短于周期。采集期限沿用 `scrape.request_timeout_ms`。`Writer` 借用宿主 HTTP 客户端，宿主可把 `Schedule` 和同一指标 Reader 交给 `RemoteWriter.Start`。
 
-应用统一装配可使用 `NewMetricsExporterComponent`。在 `DefaultMetricsExporterOptions` 上填写 `Config`、`ReaderOwner` 和必要的 `IdentityDefaults`。两个出口共享固定指标目录、采集额度、部署标签及 `napp_process_id`。应用启动阶段校验已预留的完整序列可以放入一个推送批次。共享准入开放后，出口开始推送和响应抓取。推送失败可通过 `metrics_remote_write` 资源的 `MetricsRemoteWriteStatus` 观察。
+应用统一装配可使用 `NewMetricsExporterComponent`。在 `DefaultMetricsExporterOptions` 上填写 `Config` 和必要的 `IdentityDefaults`，并按需指定 `ReaderOwner`。两个出口共享业务指标和系统资源缓存的固定目录、采集额度、部署标签及 `napp_process_id`。应用启动阶段校验已预留的完整序列可以放入一个推送批次。共享准入开放后，出口开始推送和响应抓取。推送失败可通过 `metrics_remote_write` 资源的 `MetricsRemoteWriteStatus` 观察。
+
+启用 `collectors` 可独立运行系统采样。`metrics_system` 交付只读 `Reader`，应用关闭外部指标出口时仍可以读取本进程的资源缓存。应用关停时等待已开始的系统调用真实结束，再释放采集资源。
 
 `listener: web` 发布 `metrics_http` 资源，由宿主挂载到实际 Web 路径。`listener: dedicated` 在准备阶段占有专用监听，并通过 `metrics_scrape_address` 交付实际地址。地址未声明时默认 `127.0.0.1:9464`，平台模式默认 `0.0.0.0:9464`。应用停机后先停止抓取和新采样，并等待已有请求和推送真正退出，再关闭原连接和来源。
 

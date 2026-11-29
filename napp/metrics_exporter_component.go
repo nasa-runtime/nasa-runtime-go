@@ -17,6 +17,7 @@ import (
 const (
 	MetricsRemoteWriteResource   = "metrics_remote_write"
 	MetricsScrapeAddressResource = "metrics_scrape_address"
+	MetricsSystemResource        = "metrics_system"
 )
 
 // MetricsExporterOptions 指定同一配置代的管理出口及其唯一的原来源。
@@ -44,6 +45,7 @@ type metricsExporterOwner struct {
 	run      atomic.Pointer[metricsExporterRun]
 	handler  *metricHTTP.Handler
 	reader   *metrics.Collector
+	system   *metrics.ResourceCollector
 	remote   *metricsRemoteWriteState
 	writer   *metricHTTP.RemoteWriter
 	client   *httpclient.Client
@@ -62,9 +64,13 @@ type metricsRemoteStatusView struct {
 	owner *metricsExporterOwner
 }
 
+type managedSystemMetrics struct {
+	metrics.Reader
+}
+
 // DefaultMetricsExporterOptions 业务作用：为应用观测装配提供通用资源名和有限输出预算。
 // 参数说明: 无。
-// 返回：原指标资源名及默认抓取配置。宿主须显式提供配置、来源 owner 与必要身份缺省值。
+// 返回：原指标资源名及默认抓取配置。宿主须显式提供配置与适用的身份缺省值，可声明业务来源 owner。
 func DefaultMetricsExporterOptions() MetricsExporterOptions {
 	return MetricsExporterOptions{
 		Name:           "metrics-exporter",
@@ -75,10 +81,10 @@ func DefaultMetricsExporterOptions() MetricsExporterOptions {
 
 // NewMetricsExporterComponent 业务作用：让应用统一持有抓取、推送、固定部署身份与同一采集来源的生命周期。
 // 参数说明：
-// - options：固定配置代、显式来源依赖、身份缺省值与不含 Reader 或手工认证的 HTTP 预算。
+// - options：固定配置代、可选业务来源依赖、身份缺省值与不含 Reader 或手工认证的 HTTP 预算。
 // 返回：待 Prepare 的组件。无效声明立即拒绝，此时不借用来源、绑定监听或读取凭据。
 func NewMetricsExporterComponent(options MetricsExporterOptions) (Component, error) {
-	if !validResourceName(options.Name) || !validResourceName(options.ReaderOwner) || !validResourceName(options.ReaderResource) ||
+	if !validResourceName(options.Name) || options.ReaderOwner != "" && (!validResourceName(options.ReaderOwner) || !validResourceName(options.ReaderResource)) ||
 		options.Name == options.ReaderOwner || options.Config == nil || options.Config.version == 0 ||
 		options.HTTP.Reader != nil || options.HTTP.AccessToken != nil {
 		return Component{}, ErrMetricsScrapeConfigInvalid
@@ -86,9 +92,13 @@ func NewMetricsExporterComponent(options MetricsExporterOptions) (Component, err
 	frozen := *options.Config
 	options.Config = &frozen
 	owner := &metricsExporterOwner{options: options}
+	var dependencies []string
+	if options.ReaderOwner != "" {
+		dependencies = []string{options.ReaderOwner}
+	}
 	return Component{
 		Name:          options.Name,
-		Dependencies:  []string{options.ReaderOwner},
+		Dependencies:  dependencies,
 		Prepare:       owner.prepare,
 		Start:         owner.start,
 		StopAdmission: owner.stop,
@@ -101,15 +111,21 @@ func NewMetricsExporterComponent(options MetricsExporterOptions) (Component, err
 // 参数说明：
 // - ctx：同一应用的启动预算。
 // - scope：本组件可登记的原应用范围，仅借用声明的来源 owner。
-// 返回：启用的出口与可用资源已准备。停用无外部动作，部分取得的资源在应用原停机流程归还。
+// 返回：分别准备启用的系统采样和外部出口。部分取得的资源在应用原停机流程归还。
 func (o *metricsExporterOwner) prepare(ctx context.Context, scope *Scope) error {
 	if ctx == nil || !validResourceScope(scope) || !o.prepared.CompareAndSwap(false, true) {
 		return ErrResourceInvalid
 	}
 	o.gate.Store(scope.gate)
 	scrape, remote, err := prepareMetricsExportPlans(ctx, o.options.Config)
-	if err != nil || !scrape.enabled && !remote.enabled {
+	if err != nil {
 		return err
+	}
+	if err := o.prepareSystemMetrics(ctx, scope); err != nil {
+		return err
+	}
+	if !scrape.enabled && !remote.enabled {
+		return ctx.Err()
 	}
 	config := o.options.HTTP
 	if config.SnapshotLimits.MaxLabelBytes < 1 || config.SnapshotLimits.MaxLabelBytes > metrics.MaxSnapshotLabelBytes {
@@ -131,24 +147,7 @@ func (o *metricsExporterOwner) prepare(ctx context.Context, scope *Scope) error 
 			return err
 		}
 	}
-	handle, err := Lookup[metrics.Reader](scope, o.options.ReaderOwner, o.options.ReaderResource)
-	if err != nil {
-		return err
-	}
-	reader := &metricsComponentReader{
-		ctx:      ctx,
-		handle:   handle,
-		limits:   config.GroupLimits,
-		identity: identity,
-		process:  rand.Text(),
-		gate:     scope.gate,
-	}
-	// 两个出口共享原读者和采集槽，推送周期不能突破抓取配置声明的最大实际采集数。
-	o.reader, err = metrics.NewCollector(metrics.CollectorConfig{
-		Readers:       []metrics.Reader{reader},
-		GroupLimits:   config.GroupLimits,
-		MaxConcurrent: scrape.endpoint.MaxConcurrentRequests,
-	})
+	o.reader, err = o.prepareMetricReader(ctx, scope, config.GroupLimits, scrape.endpoint.MaxConcurrentRequests, identity)
 	if err != nil {
 		return err
 	}
@@ -157,6 +156,69 @@ func (o *metricsExporterOwner) prepare(ctx context.Context, scope *Scope) error 
 		return o.prepareScrape(ctx, scope, scrape, config)
 	}
 	return ctx.Err()
+}
+
+// prepareSystemMetrics 业务作用：独立准备当前进程资源缓存，使业务组件可在关闭外送时继续观察本地指标。
+// 参数说明：
+// - ctx：原配置与登记期限。
+// - scope：只允许在原应用 owner 内登记缓存视图。
+// 返回：启用的缓存以只读 Reader 登记，关闭或未知时不启动采样或取得网络副作用。
+func (o *metricsExporterOwner) prepareSystemMetrics(ctx context.Context, scope *Scope) error {
+	config, err := o.options.Config.MetricsCollectors(ctx)
+	if err != nil {
+		return err
+	}
+	o.system, err = metrics.NewResourceCollector(config)
+	if err != nil || o.system == nil {
+		return err
+	}
+	return Provide[metrics.Reader](scope, MetricsSystemResource, managedSystemMetrics{Reader: o.system})
+}
+
+// prepareMetricReader 业务作用：把用户指标与内核缓存登记到同一固定目录、采集槽和部署身份，供两种出口共同使用。
+// 参数说明：
+// - ctx：本次元数据借用和变换期限。
+// - scope：固定应用和声明的业务来源依赖。
+// - limits：整个合并目录及许可标签预算。
+// - concurrency：两个出口合计允许的实际读取并发。
+// - identity：同代冻结部署身份。
+// 返回：同一受检 Reader。冲突、完整容量不足或来源不可用时拒绝准备。
+func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *Scope, limits metrics.GroupLimits, concurrency int, identity *metrics.Identity) (*metrics.Collector, error) {
+	var readers []metrics.Reader
+	process := rand.Text()
+	if o.options.ReaderOwner != "" {
+		handle, err := Lookup[metrics.Reader](scope, o.options.ReaderOwner, o.options.ReaderResource)
+		if err != nil {
+			return nil, err
+		}
+		readers = append(readers, &metricsComponentReader{
+			ctx:      ctx,
+			handle:   handle,
+			limits:   limits,
+			identity: identity,
+			process:  process,
+			gate:     scope.gate,
+		})
+	}
+	if o.system != nil {
+		projected, err := metrics.NewIdentityReader(metrics.IdentityReaderConfig{
+			Reader:        o.system,
+			Identity:      identity,
+			ProcessID:     process,
+			CatalogLimits: limits.CatalogLimits,
+			DomainLimits:  limits.DomainLimits,
+		})
+		if err != nil {
+			return nil, err
+		}
+		readers = append(readers, projected)
+	}
+	// 采集槽覆盖全部来源、统一身份投影及合并终态，避免两类出口绕开实际并发上限。
+	return metrics.NewCollector(metrics.CollectorConfig{
+		Readers:       readers,
+		GroupLimits:   limits,
+		MaxConcurrent: concurrency,
+	})
 }
 
 // prepareRemote 业务作用：固定独占传输、验证原代推送凭据并登记只读观察入口。
@@ -252,7 +314,7 @@ func (o *metricsExporterOwner) start(ctx context.Context) error {
 			return metrics.ErrRemoteWriteCapacity
 		}
 	}
-	if o.writer == nil && o.listener == nil {
+	if o.writer == nil && o.listener == nil && o.system == nil {
 		return nil
 	}
 	lifetime, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -283,6 +345,16 @@ func (o *metricsExporterOwner) runAfterActivation(run *metricsExporterRun, gate 
 		return
 	}
 	var serverDone chan struct{}
+	if o.system != nil {
+		if err := o.system.Start(run.ctx); err == nil {
+			// 缓存读取与系统调用独立；出口关闭后仍须等待在途系统读取归还原任务。
+			defer func() {
+				_ = o.system.Wait(context.Background())
+			}()
+		} else if run.ctx.Err() == nil {
+			applicationLogger.Warn("Metrics resource collection rejected activation", "operation", "metrics_system_activation")
+		}
+	}
 	if o.server != nil {
 		serverDone = make(chan struct{})
 		go o.serveMetrics(serverDone)
@@ -332,11 +404,14 @@ func (o *metricsExporterOwner) stop() {
 	if !o.stopping() {
 		return
 	}
-	if o.handler != nil {
-		o.handler.StopAdmission()
-	}
 	if run := o.run.Load(); run != nil {
 		run.cancel()
+	}
+	if o.system != nil {
+		o.system.StopAdmission()
+	}
+	if o.handler != nil {
+		o.handler.StopAdmission()
 	}
 }
 

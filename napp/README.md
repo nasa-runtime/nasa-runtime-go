@@ -356,6 +356,12 @@ redis_pipelines:
 
 通过 `Application.RedisPipeline(name)` 获取开放后的业务句柄。声明初始化器依赖后可用 `LookupRedisPipeline(scope, name)` 提前绑定句柄。 `Execute` 等待单条回执，`Enqueue` 成功表示原队列已接纳，`Barrier` 等待前序批次完成处理并返回本次 PING 回执。命令可能已执行时以结果未知报告。队列已满时调用方可取消等待。Service 的关键任务失效会撤销接流，非关键任务贡献降级。停机关闭新准入，保留 Redis 来源直到真实批次退出。将计划填入 `FileConfigRequestStartupResources.RedisPipelines` 后，配置变化需要重启。
 
+## 单副本客户端令牌桶
+
+`NewLocalRateLimit` 按实际客户端 IP 限制单个 HTTP 副本的突发与持续速率。通过 `Middleware` 在读取业务正文前消费令牌。通常直接使用连接来源，仅 `TrustedProxies` 允许的对端可以提交转发链。可信对端提交非法链时返回 400，令牌不足返回 429 和以秒为单位的 `Retry-After`。
+
+默认记录至多 100,000 个客户端，每隔至少 60 秒按请求触发清扫，只清除已经回满的桶。表满时对尚未登记的客户端继续放行，本层保留已登记地址的约束。`Snapshot` 只报告表大小和容量放行次数。各副本独立持有令牌，可与后续共享 Redis 配额组合，外层拒绝时不会计入共享配额。
+
 ## Redis 共享固定窗口配额
 
 `NewRedisRateLimitProvider` 从调用方明确选择的 Redis 客户端和 `RedisRateLimitOptions.Namespace` 建立共享配额。多个副本使用同一物理 Redis、命名空间和主体时共用同一个窗口。`Check` 从首次命中开启窗口，拒绝请求同样计数。超额时携带剩余等待建议。主体应由宿主验证，API 密钥等敏感凭据在调用前应摘要。

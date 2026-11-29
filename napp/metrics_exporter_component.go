@@ -53,7 +53,9 @@ type metricsExporterOwner struct {
 	handler    atomic.Pointer[metricHTTP.Handler]
 	readerPlan *metricsExporterReaderPlan
 	scrape     *metricHTTP.Config
-	reader     *metrics.Collector
+	reader     metrics.Reader
+	rawReader  *metrics.Collector
+	otlp       bool
 	system     *metrics.ResourceCollector
 	interfaces *applicationInterfaceMetrics
 	sqlMetrics *metrics.Collector
@@ -165,8 +167,13 @@ func (o *metricsExporterOwner) prepare(ctx context.Context, scope *Scope) error 
 	if err := o.prepareSQLMetrics(ctx, scope, scrape.endpoint.MaxConcurrentRequests); err != nil {
 		return err
 	}
+	o.readerPlan = &metricsExporterReaderPlan{
+		scope:       scope,
+		limits:      o.options.HTTP.GroupLimits,
+		concurrency: scrape.endpoint.MaxConcurrentRequests,
+	}
 	if !scrape.enabled && !remote.enabled {
-		return ctx.Err()
+		return o.registerMetricExport(ctx, scope)
 	}
 	config := o.options.HTTP
 	if config.SnapshotLimits.MaxLabelBytes < 1 || config.SnapshotLimits.MaxLabelBytes > metrics.MaxSnapshotLabelBytes {
@@ -188,16 +195,34 @@ func (o *metricsExporterOwner) prepare(ctx context.Context, scope *Scope) error 
 			return err
 		}
 	}
-	o.readerPlan = &metricsExporterReaderPlan{
-		scope:       scope,
-		limits:      config.GroupLimits,
-		concurrency: scrape.endpoint.MaxConcurrentRequests,
-		identity:    identity,
-	}
+	o.readerPlan.identity = identity
 	if scrape.enabled {
-		return o.prepareScrape(ctx, scope, scrape, config)
+		if err := o.prepareScrape(ctx, scope, scrape, config); err != nil {
+			return err
+		}
 	}
-	return ctx.Err()
+	return o.registerMetricExport(ctx, scope)
+}
+
+// registerMetricExport 业务作用：让本代遥测初始化器能选定已准备的应用采集目录。
+// 参数说明：
+// - ctx：原启动期限。
+// - scope：当前出口所属的唯一应用范围。
+// 返回：只向原应用登记成功。停止优先或准备预算已耗尽时不发布。
+func (o *metricsExporterOwner) registerMetricExport(ctx context.Context, scope *Scope) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	scope.gate.mu.RLock()
+	defer scope.gate.mu.RUnlock()
+	if scope.gate.closed {
+		// 应用已停止准备时不再向初始化器交付新的指标采集来源。
+		return ErrClosed
+	}
+	scope.directory.mu.Lock()
+	scope.directory.metricExports = append(scope.directory.metricExports, o)
+	scope.directory.mu.Unlock()
+	return nil
 }
 
 // prepareSystemMetrics 业务作用：独立准备当前进程资源缓存，使业务组件可在关闭外送时继续观察本地指标。
@@ -217,31 +242,19 @@ func (o *metricsExporterOwner) prepareSystemMetrics(ctx context.Context, scope *
 	return Provide[metrics.Reader](scope, MetricsSystemResource, managedSystemMetrics{Reader: o.system})
 }
 
-// prepareMetricReader 业务作用：把用户指标与内核缓存登记到同一固定目录、采集槽和部署身份，供两种出口共同使用。
+// prepareMetricReader 业务作用：把用户指标与内核缓存登记到同一固定目录和采集槽，供本代全部出口使用。
 // 参数说明：
 // - ctx：本次元数据借用和变换期限。
 // - scope：固定应用和声明的业务来源依赖。
 // - limits：整个合并目录及许可标签预算。
-// - concurrency：两个出口合计允许的实际读取并发。
-// - identity：同代冻结部署身份。
+// - concurrency：全部出口合计允许的实际读取并发。
 // 返回：同一受检 Reader。冲突、完整容量不足或来源不可用时拒绝准备。
-func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *Scope, limits metrics.GroupLimits, concurrency int, identity *metrics.Identity) (*metrics.Collector, error) {
-	process := rand.Text()
+func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *Scope, limits metrics.GroupLimits, concurrency int) (*metrics.Collector, error) {
 	health, err := newMetricsExporterHealth(o)
 	if err != nil {
 		return nil, err
 	}
-	self, err := metrics.NewIdentityReader(metrics.IdentityReaderConfig{
-		Reader:        health,
-		Identity:      identity,
-		ProcessID:     process,
-		CatalogLimits: limits.CatalogLimits,
-		DomainLimits:  limits.DomainLimits,
-	})
-	if err != nil {
-		return nil, err
-	}
-	readers := []metrics.Reader{self}
+	readers := []metrics.Reader{health}
 	var handles []Handle[metrics.Reader]
 	if o.options.ReaderOwner != "" {
 		handle, err := Lookup[metrics.Reader](scope, o.options.ReaderOwner, o.options.ReaderResource)
@@ -261,23 +274,20 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 	}
 	for _, handle := range handles {
 		readers = append(readers, &metricsComponentReader{
-			ctx:      ctx,
-			handle:   handle,
-			limits:   limits,
-			identity: identity,
-			process:  process,
-			gate:     scope.gate,
+			ctx:    ctx,
+			handle: handle,
+			limits: limits,
+			gate:   scope.gate,
 		})
 	}
-	var applicationReaders []metrics.Reader
 	if o.system != nil {
-		applicationReaders = append(applicationReaders, o.system)
+		readers = append(readers, o.system)
 	}
 	if o.interfaces != nil {
-		applicationReaders = append(applicationReaders, o.interfaces)
+		readers = append(readers, o.interfaces)
 	}
 	if o.sqlMetrics != nil {
-		applicationReaders = append(applicationReaders, o.sqlMetrics)
+		readers = append(readers, o.sqlMetrics)
 	}
 	scope.directory.mu.Lock()
 	schema := scope.directory.schemaMetrics
@@ -285,26 +295,13 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 	scope.directory.mu.Unlock()
 	if schema != nil {
 		// 只有本应用已经完成初始化的 Registry 才能随统一出口发布原 HTTP 和缓存事实。
-		applicationReaders = append(applicationReaders, schema)
+		readers = append(readers, schema)
 	}
 	if objects != nil {
 		// 对象指标使用同一应用已经接管的原池；出口不会重新连接、探测或持有存储凭据。
-		applicationReaders = append(applicationReaders, objects)
+		readers = append(readers, objects)
 	}
-	for _, source := range applicationReaders {
-		projected, err := metrics.NewIdentityReader(metrics.IdentityReaderConfig{
-			Reader:        source,
-			Identity:      identity,
-			ProcessID:     process,
-			CatalogLimits: limits.CatalogLimits,
-			DomainLimits:  limits.DomainLimits,
-		})
-		if err != nil {
-			return nil, err
-		}
-		readers = append(readers, projected)
-	}
-	// 采集槽覆盖全部来源、统一身份投影及合并终态，避免两类出口绕开实际并发上限。
+	// 采集槽覆盖全部原来源与合并终态，避免任何出口绕开实际并发上限。
 	return metrics.NewCollector(metrics.CollectorConfig{
 		Readers:       readers,
 		GroupLimits:   limits,
@@ -406,12 +403,26 @@ func (o *metricsExporterOwner) start(ctx context.Context) error {
 		}
 	}
 	if plan := o.readerPlan; plan != nil {
-		// 初始化完成后，先把实际来源与统一身份组成固定目录。容量或冲突失败时不开放两种出口。
-		reader, err := o.prepareMetricReader(ctx, plan.scope, plan.limits, plan.concurrency, plan.identity)
-		if err != nil {
-			return err
+		if plan.identity != nil || o.otlp {
+			// 初始化全部完成后审计原目录。容量或命名冲突失败时不开放出口。
+			reader, err := o.prepareMetricReader(ctx, plan.scope, plan.limits, plan.concurrency)
+			if err != nil {
+				return err
+			}
+			o.rawReader = reader
+			if plan.identity != nil {
+				o.reader, err = metrics.NewIdentityReader(metrics.IdentityReaderConfig{
+					Reader:        reader,
+					Identity:      plan.identity,
+					ProcessID:     rand.Text(),
+					CatalogLimits: plan.limits.CatalogLimits,
+					DomainLimits:  plan.limits.DomainLimits,
+				})
+				if err != nil {
+					return err
+				}
+			}
 		}
-		o.reader = reader
 		o.readerPlan = nil
 	}
 	if o.writer != nil {

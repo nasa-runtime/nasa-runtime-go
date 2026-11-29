@@ -37,7 +37,6 @@ type metricsComponentReader struct {
 	handle   Handle[metrics.Reader]
 	limits   metrics.GroupLimits
 	identity *metrics.Identity
-	process  string
 	gate     *Gate
 	reader   metrics.Reader
 }
@@ -159,7 +158,6 @@ func (r *metricsComponentReader) Catalog() (*metrics.Catalog, error) {
 	if r.identity != nil {
 		config := metrics.DefaultIdentityReaderConfig()
 		config.Reader, config.Identity = reader, r.identity
-		config.ProcessID = r.process
 		config.CatalogLimits, config.DomainLimits = r.limits.CatalogLimits, r.limits.DomainLimits
 		projected, err := metrics.NewIdentityReader(config)
 		if err != nil {

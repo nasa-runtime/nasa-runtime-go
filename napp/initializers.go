@@ -204,6 +204,10 @@ func NewBatchWithInitializers(resources []BatchResource, initializers []Initiali
 	if err != nil {
 		return nil, err
 	}
+	if options.MetricsExporter != nil {
+		// 遥测初始化时先取得同代指标目录的选用权，实际目录仍等所有初始化器完成后才构造。
+		dependencies = append(dependencies, options.MetricsExporter.Name)
+	}
 	owned := append([]BatchResource(nil), resources...)
 	owned = append(owned, BatchResource{
 		Name:         initializerComponent,

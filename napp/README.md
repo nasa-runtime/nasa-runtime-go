@@ -1616,11 +1616,11 @@ telemetry:
   metrics_interval_ms: 10000
 ```
 
-缺省使用 JSON、完整新根采样率和 2048 条队列。未配置跨度端点时，已采样跨度通过本地关联日志导出。`enabled: false` 停用整个管道。配置指标端点后，原组件需使用 `MetricsResource` 发布 `nametrics-core.Reader`。通过 `TelemetryStartupOptions.MetricsOwner` 指定其组件名，省略时使用 `metrics`。指标周期为 1000 至 300000 毫秒。`TelemetryStartupOptions.Transport` 可借用宿主已有 HTTP 传输，否则应用拥有独立 Collector 连接池。
+缺省使用 JSON、完整新根采样率和 2048 条队列。未配置跨度端点时，已采样跨度通过本地关联日志导出。`enabled: false` 停用整个管道。配置指标端点时，默认接入以同一配置快照装配的唯一指标导出组件。`NewMetricsExporterComponent` 和 `BatchOptions.MetricsExporter` 均支持该接入方式。OTLP 可单独启用，也可与 Prometheus 抓取及 Remote Write 共享固定指标目录及采集并发上限。部署身份作为 OTLP 资源属性发送。使用独立业务来源时，组件通过 `MetricsResource` 发布 `nametrics-core.Reader`，并用 `TelemetryStartupOptions.MetricsOwner` 选定其名称。未显式指定且没有同代统一指标组件时，使用名为 `metrics` 的组件。指标周期为 1000 至 300000 毫秒。`TelemetryStartupOptions.Transport` 可借用宿主已有 HTTP 传输，否则应用拥有独立 Collector 连接池。
 
 两个端点使用同一启动身份。已有 `grafana.observability.identity` 时，两处服务及实例声明须一致，部署环境、集群、地域和制品版本也从该身份投影。默认服务采用 `TelemetryStartupOptions.ApplicationName` 或 `nasa-runtime-go`，实例由本次应用启动生成。把同一计划放进 `FileConfigRequestStartupResources.Telemetry`，使这两段变更都要求重启。
 
-Service 使用 `Application.Telemetry()` 取得记录器与状态。使用 `LookupTelemetry(scope)` 时，初始化器声明对 `TelemetryInitializer` 的依赖，Batch 工作负载使用该初始化器已绑定的句柄。启用管道后，应用托管的授权 HTTP 路由自动在原请求 `context` 绑定记录器，业务将同一 `context` 传给 HTTP 客户端即可记录上下游跨度。`Recorder()` 的跨度调用及队列规则见 [natelemetry](../natelemetry/README.md)。两个出口分别报告非关键状态。指标任务在原应用成功开放后开始周期采集，已完成启动的短 Batch 也可导出最终快照。采集失败时可沿同一来源最后确认的整份快照送出。停机先等待已接纳的 HTTP 路由完成跨度，再停止新跨度和周期任务，在原指标资源仍受应用保护时导出尾批及最终快照，实际采集和 HTTP 责任退出后释放依赖。
+Service 使用 `Application.Telemetry()` 取得记录器与状态。使用 `LookupTelemetry(scope)` 时，初始化器声明对 `TelemetryInitializer` 的依赖，Batch 工作负载使用该初始化器已绑定的句柄。启用管道后，应用托管的授权 HTTP 路由自动在原请求 `context` 绑定记录器，业务将同一 `context` 传给 HTTP 客户端即可记录上下游跨度。`Recorder()` 的跨度调用及队列规则见 [natelemetry](../natelemetry/README.md)。两个出口分别报告非关键状态。指标任务在原应用成功开放后开始周期采集，采集失败时可沿同一来源最后确认的整份快照送出。停机先等待已接纳的 HTTP 路由完成跨度，再停止新跨度和周期任务。统一指标尾批使用最近一次成功采集的完整快照，独立来源可在原资源受应用保护时执行最终采集。实际采集和 HTTP 责任退出后释放依赖。
 
 ## 受管指标读者
 

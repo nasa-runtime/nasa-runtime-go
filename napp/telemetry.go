@@ -18,8 +18,9 @@ const telemetryRuntimeResource = "runtime"
 // TelemetryStartupOptions 声明服务缺省名、本应用的指标来源以及可选原 HTTP 传输。
 type TelemetryStartupOptions struct {
 	ApplicationName string
-	MetricsOwner    string
-	Transport       http.RoundTripper
+	// MetricsOwner 显式选定发布 MetricsResource 的业务组件。
+	MetricsOwner string
+	Transport    http.RoundTripper
 }
 
 // Telemetry 提供本应用的只写跨度记录器与固定统计，生命周期仍由应用监管。
@@ -65,10 +66,7 @@ func (p *TelemetryPlan) initializer(options TelemetryStartupOptions, service boo
 	if p == nil || p.snapshot == nil || len(options.ApplicationName) > 128 {
 		return Initializer{}, ErrTelemetryPlan
 	}
-	if options.MetricsOwner == "" {
-		options.MetricsOwner = "metrics"
-	}
-	if p.enabled && p.metricEndpoint != "" && !validNamedStoreSource(options.MetricsOwner) {
+	if p.enabled && p.metricEndpoint != "" && options.MetricsOwner != "" && !validNamedStoreSource(options.MetricsOwner) {
 		return Initializer{}, ErrTelemetryPlan
 	}
 	frozen := *p

@@ -29,6 +29,7 @@ type telemetryMetricWorker struct {
 	cancel    context.CancelFunc
 	sink      natelemetry.MetricSink
 	reader    *MetricsBinding
+	shared    *metricsExporterOwner
 	gate      *Gate
 	interval  time.Duration
 	started   uint64
@@ -47,19 +48,31 @@ type telemetryMetricWorker struct {
 // 参数说明：
 // - ctx：原启动准备期限。
 // - scope：当前应用阶段的原指标资源查找和就绪登记权限。
-// - ownerName：发布 MetricsResource 的原组件。
+// - ownerName：显式选择的 MetricsResource 组件名，空值优先使用同代应用目录。
 // - config：当前出口与原跨度同代的资源和传输声明。
 // - started：原遥测启动时间，对累积指标保持固定。
 // - service：当前模式是否登记非关键就绪观察。
 // 返回：未启动的指标任务。任一来源、身份或出口无效时拒绝，运行时不寻找替代来源。
 func (p *TelemetryPlan) prepareMetricWorker(ctx context.Context, scope *Scope, ownerName string, config natelemetry.OTLPHTTPConfig, started time.Time, service bool) (*telemetryMetricWorker, error) {
-	handle, err := Lookup[metrics.Reader](scope, ownerName, MetricsResource)
-	if err != nil {
-		return nil, err
+	var shared *metricsExporterOwner
+	if ownerName == "" {
+		var err error
+		shared, err = p.selectApplicationMetricSource(scope)
+		if err != nil {
+			return nil, err
+		}
+		ownerName = "metrics"
 	}
-	reader, err := BindMetricsReader(ctx, handle, metrics.DefaultGroupLimits())
-	if err != nil {
-		return nil, err
+	var reader *MetricsBinding
+	if shared == nil {
+		handle, err := Lookup[metrics.Reader](scope, ownerName, MetricsResource)
+		if err != nil {
+			return nil, err
+		}
+		reader, err = BindMetricsReader(ctx, handle, metrics.DefaultGroupLimits())
+		if err != nil {
+			return nil, err
+		}
 	}
 	sink, err := natelemetry.NewOTLPHTTPMetricSink(config)
 	if err != nil {
@@ -78,6 +91,7 @@ func (p *TelemetryPlan) prepareMetricWorker(ctx context.Context, scope *Scope, o
 		cancel:   cancel,
 		sink:     sink,
 		reader:   reader,
+		shared:   shared,
 		gate:     scope.gate,
 		interval: time.Duration(p.metricInterval) * time.Millisecond,
 		started:  uint64(max(0, started.UnixNano())),
@@ -86,6 +100,38 @@ func (p *TelemetryPlan) prepareMetricWorker(ctx context.Context, scope *Scope, o
 		done:     make(chan struct{}),
 		stats:    TelemetryMetricsSnapshot{Enabled: true},
 	}, nil
+}
+
+// selectApplicationMetricSource 业务作用：只选择原应用已准备且配置同代的唯一统一采集目录。
+// 参数说明：
+// - scope：遥测初始化器的原应用准备作用域。
+// 返回：匹配目录预约或空值；歧义或停止时拒绝。采集器在应用开放前由原组件交付。
+func (p *TelemetryPlan) selectApplicationMetricSource(scope *Scope) (*metricsExporterOwner, error) {
+	scope.gate.mu.RLock()
+	defer scope.gate.mu.RUnlock()
+	if scope.gate.closed {
+		// 已撤销启动资格时不再取得源引用，避免与原应用退役交错。
+		return nil, ErrClosed
+	}
+	directory := scope.directory
+	directory.mu.Lock()
+	defer directory.mu.Unlock()
+	var selected *metricsExporterOwner
+	for _, candidate := range directory.metricExports {
+		config := candidate.options.Config
+		if config.version != p.snapshot.version || config.resolution != p.snapshot.resolution {
+			continue
+		}
+		if selected != nil {
+			// 多个同代目录不能按准备时序隐式择一，避免不同运行采用不同来源。
+			return nil, ErrTelemetryPlan
+		}
+		selected = candidate
+	}
+	if selected != nil {
+		selected.otlp = true
+	}
+	return selected, nil
 }
 
 // start 业务作用：只启动当前应用所属的唯一周期任务，避免重复提交同一快照。
@@ -208,7 +254,18 @@ func (m *telemetryMetricWorker) exportOnce() {
 	}
 	collection, cancel := context.WithTimeout(m.ctx, 5*time.Second)
 	defer cancel()
-	snapshot, readErr := m.reader.Snapshot(collection, metrics.DefaultSnapshotLimits())
+	var snapshot *metrics.Snapshot
+	var readErr error
+	switch {
+	case m.shared == nil:
+		snapshot, readErr = m.reader.Snapshot(collection, metrics.DefaultSnapshotLimits())
+	case m.gate.Ready():
+		// 开放屏障建立固定目录的发布顺序，三种出口在同一槽内读取实际来源。
+		snapshot, readErr = m.shared.rawReader.Snapshot(collection, metrics.DefaultSnapshotLimits())
+	default:
+		// 停止后业务来源已可能退役，尾批保留本代最近确认的整份事实。
+		snapshot = m.last
+	}
 	if readErr == nil {
 		m.last = snapshot
 	} else {
@@ -256,7 +313,7 @@ func (m *telemetryMetricWorker) finish(normal bool) {
 		m.terminal = ErrTelemetryMetricTask
 	}
 	m.stats.Closed = true
-	m.reader, m.sink, m.last = nil, nil, nil
+	m.reader, m.shared, m.sink, m.last = nil, nil, nil, nil
 	m.mu.Unlock()
 	close(m.done)
 }

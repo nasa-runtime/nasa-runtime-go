@@ -27,6 +27,10 @@ type participantExecuteSQL struct {
 	recordCompensation       string
 	reserveCompensation      string
 	settleCompensation       string
+	insertHaltedResolution   string
+	recordResolution         string
+	settleForwardResolution  string
+	settleCompResolution     string
 }
 
 type participantGateRow struct {
@@ -36,6 +40,8 @@ type participantGateRow struct {
 	cancelID       sql.NullString
 	compensation   string
 	compensationID sql.NullString
+	resolution     string
+	resolutionID   sql.NullString
 }
 
 const mysqlParticipantGateSchema = `SELECT
@@ -67,7 +73,7 @@ const pgParticipantGateSchema = `SELECT
 
 const participantGateSelect = `SELECT saga_id, step_name, tenant_id, workflow_name, definition_version,
     definition_digest, forward_status, execute_effect_id, cancel_status, cancel_effect_id,
-    compensation_status, compensate_effect_id FROM saga_participant_step`
+    compensation_status, compensate_effect_id, resolution_status, resolve_effect_id FROM saga_participant_step`
 
 const participantGateInsert = `INSERT INTO saga_participant_step (saga_id, step_name, tenant_id, workflow_name,
     definition_version, definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id)`
@@ -77,6 +83,9 @@ const participantCancelInsert = `INSERT INTO saga_participant_step (saga_id, ste
 
 const participantCompensationInsert = `INSERT INTO saga_participant_step (saga_id, step_name, tenant_id, workflow_name,
     definition_version, definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id, compensate_effect_id)`
+
+const participantResolutionInsert = `INSERT INTO saga_participant_step (saga_id, step_name, tenant_id, workflow_name,
+    definition_version, definition_digest, forward_status, cancel_status, compensation_status, resolution_status, execute_effect_id, resolve_effect_id)`
 
 // participantExecuteQueries 业务作用：为固定原 SQL 来源选择与原参与方数据表对应的锁和提交语句。
 // 参数说明：
@@ -107,6 +116,15 @@ func participantExecuteQueries(driver string) (participantExecuteSQL, error) {
                 WHERE saga_id = ? AND step_name = ? AND forward_status = 'SUCCEEDED' AND compensation_status IN ('NONE', 'HALTED')`,
 			settleCompensation: `UPDATE saga_participant_step SET compensation_status = ?
                 WHERE saga_id = ? AND step_name = ? AND compensate_effect_id = ? AND compensation_status = 'PENDING'`,
+			insertHaltedResolution: participantResolutionInsert + " VALUES (?, ?, ?, ?, ?, ?, 'HALTED', 'NONE', 'NONE', 'HALTED', ?, ?)",
+			recordResolution: `UPDATE saga_participant_step SET resolution_status = ?, resolve_effect_id = ?
+                WHERE saga_id = ? AND step_name = ?`,
+			settleForwardResolution: `UPDATE saga_participant_step SET resolution_status = ?, forward_status = COALESCE(?, forward_status),
+                cancel_status = CASE WHEN cancel_status = 'RESOLUTION_PENDING' AND ? THEN 'ALREADY_TERMINAL' ELSE cancel_status END
+                WHERE saga_id = ? AND step_name = ? AND resolve_effect_id = ? AND forward_status = 'UNKNOWN' AND resolution_status = 'PENDING'`,
+			settleCompResolution: `UPDATE saga_participant_step SET resolution_status = ?, compensation_status = COALESCE(?, compensation_status)
+                WHERE saga_id = ? AND step_name = ? AND resolve_effect_id = ? AND compensate_effect_id = ?
+                AND compensation_status = 'UNKNOWN' AND resolution_status = 'PENDING'`,
 		}, nil
 	case "github.com/lib/pq.Driver", "github.com/jackc/pgx/v5/stdlib.Driver":
 		return participantExecuteSQL{
@@ -132,6 +150,17 @@ func participantExecuteQueries(driver string) (participantExecuteSQL, error) {
                 WHERE saga_id = $2 AND step_name = $3 AND forward_status = 'SUCCEEDED' AND compensation_status IN ('NONE', 'HALTED')`,
 			settleCompensation: `UPDATE saga_participant_step SET compensation_status = $1, updated_at = clock_timestamp()
                 WHERE saga_id = $2 AND step_name = $3 AND compensate_effect_id = $4 AND compensation_status = 'PENDING'`,
+			insertHaltedResolution: participantResolutionInsert + " VALUES ($1, $2, $3, $4, $5, $6, 'HALTED', 'NONE', 'NONE', 'HALTED', $7, $8)",
+			recordResolution: `UPDATE saga_participant_step SET resolution_status = $1, resolve_effect_id = $2, updated_at = clock_timestamp()
+                WHERE saga_id = $3 AND step_name = $4`,
+			settleForwardResolution: `UPDATE saga_participant_step SET resolution_status = $1, forward_status = COALESCE($2, forward_status),
+                cancel_status = CASE WHEN cancel_status = 'RESOLUTION_PENDING' AND $3 THEN 'ALREADY_TERMINAL' ELSE cancel_status END,
+                updated_at = clock_timestamp()
+                WHERE saga_id = $4 AND step_name = $5 AND resolve_effect_id = $6 AND forward_status = 'UNKNOWN' AND resolution_status = 'PENDING'`,
+			settleCompResolution: `UPDATE saga_participant_step SET resolution_status = $1, compensation_status = COALESCE($2, compensation_status),
+                updated_at = clock_timestamp()
+                WHERE saga_id = $3 AND step_name = $4 AND resolve_effect_id = $5 AND compensate_effect_id = $6
+                AND compensation_status = 'UNKNOWN' AND resolution_status = 'PENDING'`,
 		}, nil
 	default:
 		return participantExecuteSQL{}, ErrParticipantExecutionConfig
@@ -155,7 +184,7 @@ func (q participantExecuteSQL) verify(ctx context.Context, conn natx.DBTX) error
 	var status string
 	err = conn.QueryRowContext(ctx, `SELECT CONCAT(saga_id, step_name, tenant_id, workflow_name, definition_version,
         definition_digest, forward_status, cancel_status, compensation_status, resolution_status,
-        execute_effect_id, cancel_effect_id, compensate_effect_id)
+        execute_effect_id, cancel_effect_id, compensate_effect_id, resolve_effect_id)
         FROM saga_participant_step WHERE 1 = 0`).Scan(&status)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return ErrParticipantExecutionConfig
@@ -208,6 +237,7 @@ func (q participantExecuteSQL) lockParticipantGate(ctx context.Context, conn nat
 		&stored.SagaID, &stored.Step, &stored.Definition.TenantID, &stored.Definition.Workflow, &stored.Definition.Version,
 		&stored.DefinitionDigest, &row.forward, &stored.EffectID, &row.cancel, &row.cancelID,
 		&row.compensation, &row.compensationID,
+		&row.resolution, &row.resolutionID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return participantGateRow{}, nil

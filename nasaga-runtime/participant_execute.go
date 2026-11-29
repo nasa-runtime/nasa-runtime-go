@@ -48,6 +48,9 @@ type ParticipantExternalCancelFunc func(context.Context, ParticipantCommand, str
 // ParticipantCompensateFunc 在持有原步骤锁的同源事务中执行补偿。命令 EffectID 是外部撤销的稳定幂等身份。
 type ParticipantCompensateFunc func(context.Context, ParticipantCommand) (ParticipantResultOutcome, error)
 
+// ParticipantResolveFunc 在持有原步骤锁时查询真实外部裁决，使用门禁指定的目标效果身份。
+type ParticipantResolveFunc func(context.Context, ParticipantCommand, ParticipantResolveTarget) (ParticipantResultOutcome, error)
+
 // ParticipantExecuteBinding 指定冻结定义步骤及其阶段对应的业务实现。
 type ParticipantExecuteBinding struct {
 	Definition     DefinitionArtifact
@@ -55,6 +58,7 @@ type ParticipantExecuteBinding struct {
 	Execute        ParticipantExecuteFunc
 	CancelExternal ParticipantExternalCancelFunc
 	Compensate     ParticipantCompensateFunc
+	Resolve        ParticipantResolveFunc
 }
 
 // ParticipantExecuteOptions 固定同一参与方的受信协调端、事务来源和完整业务步骤。
@@ -107,6 +111,7 @@ type participantExecuteStep struct {
 	execute      ParticipantExecuteFunc
 	cancel       ParticipantExternalCancelFunc
 	compensate   ParticipantCompensateFunc
+	resolve      ParticipantResolveFunc
 }
 
 // NewParticipantExecutor 业务作用：在运行前把每个本地步骤绑定到实际业务来源和同源结果写入权。
@@ -142,7 +147,8 @@ func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptio
 		_, duplicate := steps[key]
 		if err != nil || duplicate || detail.Owner != options.Owner || binding.Execute == nil ||
 			binding.CancelExternal != nil && detail.CancelMode != DefinitionExternallyCancellable ||
-			binding.Compensate != nil && detail.Compensation != DefinitionCompensable {
+			binding.Compensate != nil && detail.Compensation != DefinitionCompensable ||
+			binding.Resolve != nil && detail.Resolution.Mode != DefinitionResolvePoll {
 			return nil, ErrParticipantExecutionConfig
 		}
 		if prior, exists := definitions[key.definition]; exists && prior != binding.Definition.seal {
@@ -162,6 +168,7 @@ func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptio
 			execute:      binding.Execute,
 			cancel:       binding.CancelExternal,
 			compensate:   binding.Compensate,
+			resolve:      binding.Resolve,
 		}
 	}
 	if err := source.Run(ctx, func(txCtx context.Context) error {
@@ -243,6 +250,7 @@ func (p *ParticipantExecutor) process(ctx context.Context, producer string, comm
 	if producer != p.producer || identity.Phase != phase || !exists || step.digest != identity.DefinitionDigest ||
 		phase == ParticipantCancel && (step.cancelMode != cancelMode || cancelMode == DefinitionExternallyCancellable && step.cancel == nil) ||
 		phase == ParticipantCompensate && step.compensate == nil ||
+		phase == ParticipantResolve && step.resolve == nil ||
 		traceparent != "" && !validTraceparent(traceparent) || command.VerifyPayloadContract(step.contract.ContentType, step.contract.SchemaID) != nil {
 		// 入站签名只证明发送者，只有确切本地实现与原步骤合同才能使用 Inbox 和业务连接。
 		return 0, ErrParticipantExecutionContract
@@ -298,6 +306,8 @@ func (p *ParticipantExecutor) processInTransaction(ctx context.Context, command 
 		outcome, err = p.cancelLocalLocked(ctx, conn, identity)
 	case identity.Phase == ParticipantCompensate:
 		outcome, err = p.compensateLocked(ctx, conn, command, step.compensate)
+	case identity.Phase == ParticipantResolve:
+		outcome, err = p.resolveLocked(ctx, conn, command, step.resolve)
 	case identity.Phase == ParticipantExecute:
 		outcome, err = p.executeLocked(ctx, conn, command, step)
 	default:

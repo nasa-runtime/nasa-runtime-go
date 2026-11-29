@@ -165,6 +165,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 对 `compensable` 步骤，在 `ParticipantExecuteBinding.Compensate` 配置补偿业务，通过 `Compensate` 接收命令。框架持有原步骤行锁，复验持久正向成功，再用原事务确认补偿业务与结果。补偿回调用实例和步骤读取要撤销的业务事实，外部撤销以原补偿 `EffectID` 去重。已提交的未知补偿只重放未知裁决。已暂停的补偿须有受信协调端携带的管理恢复操作和原正向成功证据，才可重新执行。
 
+对使用 `poll` 的步骤，在 `ParticipantExecuteBinding.Resolve` 配置查询业务，并通过 `Resolve` 处理命令。回调使用原门禁交付的正向或补偿 `ParticipantResolveTarget.EffectID` 查询；查询命令拥有独立的 `EffectID`。仍未知时保留查询责任，只在协调端发出下一次尝试时继续。已确定正向终态会同时收口旧取消待查，已确定补偿未发生会重新开放补偿准入。
+
 
 ## 签名流程定义
 

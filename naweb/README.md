@@ -184,6 +184,8 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 `AuthorizedHandler.CryptoMetrics()` 将现代与历史密码路由交给 `nametrics-core` 的统一出口。指标包含最终 HTTP 结果、已启用方向的密码结果和各实际阶段耗时。重放占位由启用重放的现代路由报告；`ModernCryptoMetrics()` 也可单独采集现代路由。标签使用安装时固定的方法、路由模板和协议类别。可用规范的 `METHOD 路由模板` 选择出口预算内的路由。
 
+两个协议按固定操作记录受限的故障与恢复日志。日志包含静态协议及抑制计数，省略请求内容、实际路径、密钥及后端原错误。容量恢复日志完成后，当前调用仍受原截止时间约束。
+
 ### 历史 AES 信封
 
 `NewLegacyAESProtocol` 为旧客户端显式提供 `legacy-v1` 的 AES 信封处理。请求使用 `application/json`，包含唯一的 `data` 字段，值为标准 Base64 的历史 AES 密文。解码只尝试当前密钥和一个有效的历史密钥；响应沿用成功打开本次请求的同一密钥。

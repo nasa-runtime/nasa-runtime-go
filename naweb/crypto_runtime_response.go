@@ -33,7 +33,7 @@ func (state *modernCryptoRuntimeState) writeModernCryptoResponse(writer http.Res
 	outcome := cryptoMetricFailure
 	start := time.Now()
 	defer func() {
-		state.observe(request.Context(), modernCryptoResponseEvent, outcome == cryptoMetricSuccess)
+		state.observe(request.Context(), cryptoResponseEvent, outcome == cryptoMetricSuccess)
 		stats.recordDirection(request.Context(), cryptoMetricEncrypt, outcome, start)
 	}()
 	capture := &cryptoResponseCapture{

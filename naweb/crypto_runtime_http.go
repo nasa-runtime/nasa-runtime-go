@@ -61,13 +61,13 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	if !route.valid() {
 		outcome = cryptoMetricRejected
 		writeModernCryptoProblem(writer, http.StatusBadRequest, modernCryptoInvalid)
-		state.observe(ctx, modernCryptoInvalidEvent, false)
+		state.observe(ctx, cryptoInvalidEvent, false)
 		return
 	}
 	if status := modernCryptoHeaderStatus(request.Header); status != 0 {
 		outcome = cryptoMetricRejected
 		writeModernCryptoProblem(writer, status, modernCryptoInvalid)
-		state.observe(ctx, modernCryptoInvalidEvent, false)
+		state.observe(ctx, cryptoInvalidEvent, false)
 		return
 	}
 	select {
@@ -77,7 +77,7 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 		}()
 	default:
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
-		state.observe(ctx, modernCryptoCapacityEvent, false)
+		state.observe(ctx, cryptoCapacityEvent, false)
 		return
 	}
 	weight := state.requestWeight
@@ -87,11 +87,11 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	// 读取前锁定容量，取消只能阻止后续交付，只有原处理及清理真实退出后才归还额度。
 	if ctx.Err() != nil || !state.memory.TryAcquire(weight) {
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
-		state.observe(ctx, modernCryptoCapacityEvent, false)
+		state.observe(ctx, cryptoCapacityEvent, false)
 		return
 	}
 	defer state.memory.Release(weight)
-	state.observe(ctx, modernCryptoCapacityEvent, true)
+	state.observe(ctx, cryptoCapacityEvent, true)
 	if ctx.Err() != nil {
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
 		return
@@ -101,14 +101,14 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 		writeModernCryptoRequestProblem(writer, status)
 		if status != http.StatusServiceUnavailable {
 			outcome = cryptoMetricRejected
-			state.observe(ctx, modernCryptoInvalidEvent, false)
+			state.observe(ctx, cryptoInvalidEvent, false)
 		}
 		return
 	}
 	if len(envelope.Ciphertext)-modernCryptoTagBytes > config.MaxRequestPlaintextBytes {
 		outcome = cryptoMetricRejected
 		writeModernCryptoProblem(writer, http.StatusRequestEntityTooLarge, modernCryptoSize)
-		state.observe(ctx, modernCryptoInvalidEvent, false)
+		state.observe(ctx, cryptoInvalidEvent, false)
 		return
 	}
 	if ctx.Err() != nil {
@@ -119,7 +119,7 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	if err != nil {
 		outcome = cryptoMetricRejected
 		writeModernCryptoProblem(writer, http.StatusBadRequest, modernCryptoInvalid)
-		state.observe(ctx, modernCryptoInvalidEvent, false)
+		state.observe(ctx, cryptoInvalidEvent, false)
 		return
 	}
 	defer clear(plaintext)
@@ -127,7 +127,7 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	if envelope.TimestampMillis < now.Add(-config.ClockPastWindow).UnixMilli() || envelope.TimestampMillis > now.Add(config.ClockFutureSkew).UnixMilli() {
 		outcome = cryptoMetricRejected
 		writeModernCryptoProblem(writer, http.StatusConflict, modernCryptoExpired)
-		state.observe(ctx, modernCryptoInvalidEvent, false)
+		state.observe(ctx, cryptoInvalidEvent, false)
 		return
 	}
 	outcome = state.claimModernCryptoRequest(ctx, writer, route, envelope, stats)
@@ -137,7 +137,7 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	if status := modernCryptoJSONStatus(plaintext, config.MaxJSONDepth); status != 0 {
 		outcome = cryptoMetricRejected
 		writeModernCryptoRequestProblem(writer, status)
-		state.observe(ctx, modernCryptoInvalidEvent, false)
+		state.observe(ctx, cryptoInvalidEvent, false)
 		return
 	}
 	if ctx.Err() != nil {
@@ -290,7 +290,7 @@ func (state *modernCryptoRuntimeState) claimModernCryptoRequest(ctx context.Cont
 	if err != nil || claim.Err() != nil {
 		incrementAuthorization(&stats.replay[cryptoMetricBackendFailure])
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
-		state.observe(ctx, modernCryptoReplayEvent, false)
+		state.observe(ctx, cryptoReplayEvent, false)
 		if errors.Is(claim.Err(), context.DeadlineExceeded) {
 			return cryptoMetricTimeout
 		}
@@ -301,7 +301,7 @@ func (state *modernCryptoRuntimeState) claimModernCryptoRequest(ctx context.Cont
 	} else {
 		incrementAuthorization(&stats.replay[cryptoMetricDuplicate])
 	}
-	state.observe(ctx, modernCryptoReplayEvent, true)
+	state.observe(ctx, cryptoReplayEvent, true)
 	// 同步恢复日志可能跨过总期限或原后端期限；保留原占位并阻止迟到业务进入。
 	if claim.Err() != nil {
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)

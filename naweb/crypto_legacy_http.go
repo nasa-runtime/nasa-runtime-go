@@ -57,6 +57,7 @@ type legacyCryptoRuntimeState struct {
 	memory         *semaphore.Weighted
 	requestWeight  int64
 	responseWeight int64
+	events         cryptoEventLog
 }
 
 type legacyCryptoRoute struct {
@@ -237,6 +238,7 @@ func (policy legacyCryptoRoute) prepare(route Route, stats *cryptoRouteMetrics, 
 			plain, err := policy.disable.evaluate(request)
 			if err != nil {
 				writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
+				state.observe(request.Context(), cryptoInvalidEvent, false)
 				return
 			}
 			if plain != nil {
@@ -285,11 +287,13 @@ func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.
 		if status := legacyCryptoHeaderStatus(request.Header); status != 0 {
 			outcome = cryptoMetricRejected
 			writeLegacyCryptoProblem(writer, status)
+			state.observe(ctx, cryptoInvalidEvent, false)
 			return
 		}
 	} else if _, present, err := metadataHeader(request.Header, "Idempotency-Key", 1, 190); present || err != nil {
 		// 独立加密响应同样不能由另一请求重放原密文。
 		writeLegacyCryptoProblem(writer, http.StatusBadRequest)
+		state.observe(ctx, cryptoInvalidEvent, false)
 		return
 	}
 	select {
@@ -299,6 +303,7 @@ func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.
 		}()
 	default:
 		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
+		state.observe(ctx, cryptoCapacityEvent, false)
 		return
 	}
 	var weight int64
@@ -309,23 +314,35 @@ func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.
 		weight += state.responseWeight
 	}
 	// 读取前保留实际所需空间，调用取消后仍由原调用清理并释放资源。
-	if ctx.Err() != nil || !state.memory.TryAcquire(weight) {
+	if !legacyCryptoCanProceed(ctx) {
 		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
 		return
 	}
+	if !state.memory.TryAcquire(weight) {
+		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
+		state.observe(ctx, cryptoCapacityEvent, false)
+		return
+	}
 	defer state.memory.Release(weight)
+	state.observe(ctx, cryptoCapacityEvent, true)
+	// 同步恢复诊断可能跨过原期限，仍应保留已取得的容量直到原调用清理后退出。
+	if !legacyCryptoCanProceed(ctx) {
+		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
+		return
+	}
 	if !policy.decryptRequest {
 		active := state.protocol.active
 		// 没有解密结果时只固定当前密钥；历史密钥不能为独立响应签发新密文。
 		if !active.usableAt(time.Now()) || active.used.Load() >= active.maxInvocations {
 			writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
+			state.observe(ctx, cryptoKeyEvent, false)
 			return
 		}
 		exchange := &LegacyCryptoExchange{
 			key:    active,
 			limits: state.protocol.limits,
 		}
-		writeLegacyCryptoResponse(writer, request.WithContext(ctx), exchange, stats, next)
+		state.writeLegacyCryptoResponse(writer, request.WithContext(ctx), exchange, stats, next)
 		return
 	}
 	raw, status := readCryptoEnvelope(ctx, writer, request, state.protocol.limits.MaxRequestEnvelopeBytes)
@@ -334,6 +351,9 @@ func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.
 			outcome = cryptoMetricRejected
 		}
 		writeLegacyCryptoProblem(writer, status)
+		if outcome == cryptoMetricRejected {
+			state.observe(ctx, cryptoInvalidEvent, false)
+		}
 		return
 	}
 	defer clear(raw)
@@ -350,10 +370,17 @@ func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.
 			outcome = cryptoMetricRejected
 		}
 		writeLegacyCryptoProblem(writer, status)
+		if outcome == cryptoMetricRejected {
+			state.observe(ctx, cryptoInvalidEvent, false)
+		} else {
+			state.observe(ctx, cryptoKeyEvent, false)
+		}
 		return
 	}
 	defer clear(plaintext)
-	if ctx.Err() != nil {
+	state.observe(ctx, cryptoKeyEvent, true)
+	// 本次原密钥的真实成功只恢复诊断，重新确认期限后才可交付明文。
+	if !legacyCryptoCanProceed(ctx) {
 		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
 		return
 	}
@@ -361,7 +388,7 @@ func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.
 	outcome = cryptoMetricSuccess
 	stats.recordDirection(ctx, cryptoMetricDecrypt, outcome, start)
 	if policy.encryptResponse {
-		writeLegacyCryptoResponse(writer, business, exchange, stats, next)
+		state.writeLegacyCryptoResponse(writer, business, exchange, stats, next)
 		return
 	}
 	stats.serveLegacyHandler(writer, business, next)
@@ -382,6 +409,21 @@ func (stats *cryptoRouteMetrics) serveLegacyHandler(writer http.ResponseWriter, 
 		stats.durations[cryptoMetricHandler].observe(time.Since(start))
 	}()
 	next.ServeHTTP(writer, request)
+}
+
+// legacyCryptoCanProceed 复验当前处理仍有原期限内的执行资格。
+//
+// 业务作用：日志或密码操作完成后实际越过期限的调用不能进入业务或发布结果。
+// 参数说明:
+//   - ctx：本次网络请求固定的原处理上下文。
+//
+// 返回：未取消且仍在期限内时为真；明确超时同时记入总结果。
+func legacyCryptoCanProceed(ctx context.Context) bool {
+	if legacyCryptoDeadlineExceeded(ctx) {
+		markCryptoMetricTimeout(ctx)
+		return false
+	}
+	return ctx.Err() == nil
 }
 
 // legacyCryptoDeadlineExceeded 核对密码阶段是否实际越过原期限。
@@ -436,7 +478,7 @@ func legacyCryptoHeaderStatus(headers http.Header) int {
 //   - next：生成 BaseResponse 的原业务链。
 //
 // 返回：成功发布完整信封；业务异常、超时或封装失败时只发布固定故障。
-func writeLegacyCryptoResponse(writer http.ResponseWriter, request *http.Request, exchange *LegacyAESExchange, stats *cryptoRouteMetrics, next http.Handler) {
+func (state *legacyCryptoRuntimeState) writeLegacyCryptoResponse(writer http.ResponseWriter, request *http.Request, exchange *LegacyAESExchange, stats *cryptoRouteMetrics, next http.Handler) {
 	capture := &cryptoResponseCapture{
 		header: make(http.Header),
 		limit:  exchange.limits.MaxResponsePlaintextBytes,
@@ -456,13 +498,15 @@ func writeLegacyCryptoResponse(writer http.ResponseWriter, request *http.Request
 			outcome = cryptoMetricTimeout
 		}
 		stats.recordDirection(ctx, cryptoMetricEncrypt, outcome, start)
+		// 成功由实际网络写入确定，日志不能恢复已被拒绝或过期的响应。
+		state.observe(ctx, cryptoResponseEvent, outcome == cryptoMetricSuccess)
 	}()
-	if !completed || capture.failed || ctx.Err() != nil {
+	if !completed || capture.failed || !legacyCryptoCanProceed(ctx) {
 		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
 		return
 	}
 	body, err := exchange.SealResponse(capture.body, time.Now())
-	if err != nil || ctx.Err() != nil {
+	if err != nil || !legacyCryptoCanProceed(ctx) {
 		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
 		return
 	}

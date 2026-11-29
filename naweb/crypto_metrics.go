@@ -126,12 +126,23 @@ func (route *cryptoRouteMetrics) recordDirection(ctx context.Context, phase cryp
 		direction = 1
 	}
 	if outcome == cryptoMetricTimeout {
-		if deadline, found := ctx.Value(cryptoMetricDeadlineKey{}).(*cryptoMetricDeadline); found {
-			deadline.expired = true
-		}
+		markCryptoMetricTimeout(ctx)
 	}
 	incrementAuthorization(&route.crypto[direction][outcome])
 	route.durations[phase].observe(time.Since(start))
+}
+
+// markCryptoMetricTimeout 记录本次已证实的密码期限届满。
+//
+// 业务作用：即使超时发生在密码方向启动前，总请求也能报告同一真实结局。
+// 参数说明:
+//   - ctx：本次 HTTP 原统计上下文或其派生上下文。
+//
+// 返回：在原请求调用栈中记录超时角色，独立采集出口无需复查请求。
+func markCryptoMetricTimeout(ctx context.Context) {
+	if deadline, found := ctx.Value(cryptoMetricDeadlineKey{}).(*cryptoMetricDeadline); found {
+		deadline.expired = true
+	}
 }
 
 // observe 业务作用：把一次实际耗时计入对应互斥桶并保持快照数目一致。

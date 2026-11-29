@@ -178,6 +178,14 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 `AuthorizedHandler.ModernCryptoMetrics()` 可以把密码路由交给 `nametrics-core` 的统一出口。它提供最终 HTTP 结果、请求解密与响应加密结果、重放占位和各实际阶段耗时。标签只使用安装时确定的方法、路由模板和固定协议类别。只解密的路由仅公布请求方向。若全体路由超出出口容量，可用规范的 `METHOD 路由模板` 显式选择要导出的路由。
 
+### 历史 AES 信封
+
+`NewLegacyAESProtocol` 为旧客户端显式提供 `legacy-v1` 的 AES 信封处理。请求使用 `application/json`，包含唯一的 `data` 字段，值为标准 Base64 的历史 AES 密文。解码只尝试当前密钥和一个有效的历史密钥；响应沿用成功打开本次请求的同一密钥。
+
+`OpenRequest` 返回完整 JSON 和用于封装本次响应的凭据。`SealResponse` 校验 `BaseResponse` 的业务码及消息字段，只加密存在且非 null 的 `data`，保持 code 与 msg 的明文合同。密钥句柄限制有效期与调用次数，协议单独限制信封、正文与密文的字节数。
+
+历史 AES ECB 信封没有协议级认证或重放保护。端点认证和授权由应用负责。Web 认证加密路由继续使用 modern-v2。
+
 ## 同目录 OpenAPI
 
 `NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。

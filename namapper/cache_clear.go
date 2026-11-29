@@ -34,21 +34,22 @@ type commandCacheClearState struct {
 
 // bindCommandCacheClear 业务作用：在宿主context回调前冻结原缓存owner与固定目录的一层清理目标。
 // 参数说明：
-// - config：nil表示未启用；否则必须提供有效原owner、固定目录、已授权物理命名空间与关联政策。
+// - config：nil表示未启用；否则必须有显式缓存或应用默认 L2、固定目录、已授权物理命名空间与关联政策。
 // 返回：私有不可变绑定或声明失败，不取得容量、不执行缓存或SQL，也不推断命名空间的业务权限。
 func bindCommandCacheClear(config *CommandCacheClearConfig) (*commandCacheClearBinding, error) {
 	if config == nil {
 		return nil, nil
 	}
-	if config.Cache == nil || config.Catalog == nil {
+	if config.Catalog == nil {
 		return nil, ErrInvalid
 	}
-	cache, catalog := *config.Cache, *config.Catalog
-	targets, err := catalog.ClearTargets(config.Namespace, config.FlushRefs)
+	cache, err := core.ResolveMapperL2Cache(config.Cache)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := cache.Snapshot(); err != nil {
+	catalog := *config.Catalog
+	targets, err := catalog.ClearTargets(config.Namespace, config.FlushRefs)
+	if err != nil {
 		return nil, err
 	}
 	return &commandCacheClearBinding{

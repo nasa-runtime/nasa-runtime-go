@@ -384,7 +384,7 @@ NewCachedQuery(ctx, query, config)将一个已经绑定的Query与CachedQueryCon
 
 | 配置 | 含义 |
 | --- | --- |
-| Cache | 原有界SingleFlightMapperL2Cache，不创建全局默认缓存 |
+| Cache | 显式有界 SingleFlightMapperL2Cache。nil 时绑定当前[应用默认 L2](../napp/README.md#mapper-默认-redis-l2) |
 | Codec | 必填的CacheCodec[[]T]，不自动选择JSON或默认类型布局 |
 | Catalog | 固定MapperCacheCatalog，目标项必须声明HasCachedQuery为true |
 | Namespace | 以mysql:原Source名称:开头的完整物理命名空间，宿主负责包含固定租户及授权域 |
@@ -531,7 +531,7 @@ CommandConfig 可选提供 CacheClear，类型为 CommandCacheClearConfig：
 
 | 字段 | 含义 |
 | --- | --- |
-| Cache | 原 SingleFlightMapperL2Cache，宿主负责真实排干后释放其借用后端 |
+| Cache | 显式 SingleFlightMapperL2Cache，nil 时绑定当前[应用默认 L2](../napp/README.md#mapper-默认-redis-l2) |
 | Catalog | 原固定 MapperCacheCatalog，提供完整静态命名空间目录 |
 | Namespace | 已授权的物理缓存命名空间，须由宿主包含后端、来源及业务授权域 |
 | FlushRefs | 是否同时清理目录的一层正向与反向关联 |

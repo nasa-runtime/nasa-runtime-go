@@ -310,7 +310,7 @@ query须为auto或never、普通静态只读行查询；mandatory、动态、标
 
 | 配置项 | 合同 |
 | --- | --- |
-| Cache | 有效的core.SingleFlightMapperL2Cache；同步合并同字段未命中，可包装RedisMapperL2Cache |
+| Cache | 显式 core.SingleFlightMapperL2Cache，nil 时绑定当前[应用默认 L2](../napp/README.md#mapper-默认-redis-l2) |
 | Codec | 显式core.CacheCodec[[]T]，核对完整输入输出预算；元素对象图的独立性与并发安全由宿主codec负责 |
 | Catalog、Namespace | 原MapperCacheCatalog中HasCachedQuery为true的完整静态域；名称须为`sqlite:原来源名:业务授权域`，业务域非空 |
 | Parameters | 按原SQL顺序声明Int64、Float64、Text或Bytes及Nullable，最多4096项；不支持隐式Bool、无符号、时间、JSON或宿主转换 |

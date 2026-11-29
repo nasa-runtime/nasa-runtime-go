@@ -50,7 +50,7 @@ type cachedQueryState[T any] struct {
 // 参数说明：
 // - ctx：独立启动预算，不允许任何受管SQL域。
 // - query：原auto或never静态只读集合，不能是动态、标量或写返回声明。
-// - config：原缓存及codec、HasCachedQuery目录项、完整sqlite来源业务域、可选TTL/后缀、固定Int64/Float64/Text/Bytes可空参数和错误政策。
+// - config：显式缓存或应用默认 L2、有效集合codec、HasCachedQuery目录项、完整sqlite来源业务域、可选TTL/后缀、固定Int64/Float64/Text/Bytes可空参数和错误政策。
 // 返回：不执行SQL或缓存的不可变声明；随机owner身份不可用时仍可构造并永久旁路共享缓存，不转授owner关闭权。
 func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedQuery[T], error) {
 	return newCachedQuery(ctx, query, config, cacheCollection)
@@ -71,16 +71,21 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // 参数说明：
 // - ctx：原独立启动预算，不能借环境SQL域构造。
 // - query：原静态只读查询，仍拒绝动态、写返回及mandatory缓存声明。
-// - config：完整原来源缓存、codec、业务域、参数、TTL及错误政策。
+// - config：显式缓存或应用默认 L2、codec、业务域、参数、TTL及错误政策。
 // - shape：原固定集合、首行或标量结果形状。
 // - checkedArguments：仅快照入口允许JSON及明确日期时间声明，其余类型与原入口一致。
 // 返回：原不可变缓存声明或固定拒绝，不执行SQL或访问缓存后端，不转授Source权限。
 func prepareCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T], shape cacheQueryShape, checkedArguments bool) (*CachedQuery[T], error) {
-	if ctx == nil || query == nil || query.state == nil || config.Cache == nil || config.Codec == nil || config.Catalog == nil {
+	if ctx == nil || query == nil || query.state == nil || config.Codec == nil || config.Catalog == nil {
 		observePreparation(false)
 		return nil, ErrInvalid
 	}
-	frozen, cache, codec, catalog := *query, *config.Cache, *config.Codec, *config.Catalog
+	cache, err := core.ResolveMapperL2Cache(config.Cache)
+	if err != nil {
+		observePreparation(false)
+		return nil, err
+	}
+	frozen, codec, catalog := *query, *config.Codec, *config.Catalog
 	state := frozen.state
 	prefix := "sqlite:" + state.client.identity.Name + ":"
 	columns := 0
@@ -112,10 +117,6 @@ func prepareCachedQuery[T any](ctx context.Context, query *Query[T], config Cach
 		}
 	}
 	if err := codec.Validate(); err != nil {
-		observePreparation(false)
-		return nil, err
-	}
-	if _, err := cache.Snapshot(); err != nil {
 		observePreparation(false)
 		return nil, err
 	}

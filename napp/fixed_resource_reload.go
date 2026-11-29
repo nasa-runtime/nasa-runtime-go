@@ -99,6 +99,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.MapperCache; plan != nil {
+		if !plan.parsed {
+			return nil, ErrMapperCachePlan
+		}
+		// 已建立的查询及失效命令固定原缓存代次，文件候选需保留默认来源与启用状态。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        mapperCacheConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	if plan := resources.Hystrix; plan != nil {
 		if plan.commands == nil {
 			return nil, ErrHystrixPlan

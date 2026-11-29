@@ -26,6 +26,7 @@ type FileConfigRequestStartupResources struct {
 	IdempotencyStores  *IdempotencyStoresPlan
 	ObjectStores       *ObjectStoresPlan
 	GroupedCaches      *GroupedCachesPlan
+	MapperCache        *MapperCachePlan
 	Hystrix            *HystrixPlan
 	RedisLeaders       *RedisLeadersPlan
 	RedisSubscriptions *RedisSubscriptionsPlan

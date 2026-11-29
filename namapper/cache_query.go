@@ -43,7 +43,7 @@ type cachedQueryState[T any] struct {
 // 参数说明：
 // - ctx：独立启动context，不允许SQL作用域，冻结声明后才读取宿主预算。
 // - query：原固定MySQL来源的集合查询，模式为auto或never。
-// - config：原owner、有效集合codec、HasCachedQuery固定目录项、完整mysql来源业务域、可选TTL、精确Parameters、CacheErrors及可选HashKeySuffix位置模板。
+// - config：显式缓存或应用默认 L2、有效集合codec、HasCachedQuery固定目录项、完整mysql来源业务域、可选TTL、精确Parameters、CacheErrors及可选HashKeySuffix位置模板。
 // 返回：只缓存集合Run的独立句柄；不执行SQL或缓存，不提供单行、标量或流缓存，关闭owner仍在实际调用时拒绝。
 func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T]) (*CachedQuery[T], error) {
 	return newCachedQuery(ctx, query, config, false, false)
@@ -53,16 +53,21 @@ func NewCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 // 参数说明：
 // - ctx：独立启动预算与任务身份。
 // - query：原不可变SQL与行映射声明。
-// - config：完整缓存、codec、目录、固定参数、可选显式后缀及错误政策。
+// - config：显式缓存或应用默认 L2、codec、目录、固定参数、可选显式后缀及错误政策。
 // - first：首行入口只接受零或一项编码结果，普通集合沿用原MaxRows。
 // - scalar：是否要求原查询声明单列标量，保持结果形状与实际SQL门禁一致。
 // 返回：独立缓存声明，构造不执行SDK或SQL，不转授事务内共享缓存能力。
 func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQueryConfig[T], first, scalar bool) (*CachedQuery[T], error) {
-	if ctx == nil || query == nil || query.state == nil || config.Cache == nil || config.Codec == nil || config.Catalog == nil {
+	if ctx == nil || query == nil || query.state == nil || config.Codec == nil || config.Catalog == nil {
 		observePreparation(ctx, false)
 		return nil, ErrInvalid
 	}
-	frozenQuery, cache, codec, catalog := *query, *config.Cache, *config.Codec, *config.Catalog
+	cache, err := core.ResolveMapperL2Cache(config.Cache)
+	if err != nil {
+		observePreparation(ctx, false)
+		return nil, err
+	}
+	frozenQuery, codec, catalog := *query, *config.Codec, *config.Catalog
 	state := frozenQuery.state
 	if state.binds != len(config.Parameters) || state.scalar != scalar || state.mode != "auto" && state.mode != "never" || !strings.HasPrefix(config.Namespace, "mysql:"+state.client.identity.Name+":") || config.CacheErrors != core.MapperCacheErrorsStrict && config.CacheErrors != core.MapperCacheErrorsBypass {
 		observePreparation(ctx, false)
@@ -82,10 +87,6 @@ func newCachedQuery[T any](ctx context.Context, query *Query[T], config CachedQu
 		}
 	}
 	if err := codec.Validate(); err != nil {
-		observePreparation(ctx, false)
-		return nil, err
-	}
-	if _, err := cache.Snapshot(); err != nil {
 		observePreparation(ctx, false)
 		return nil, err
 	}

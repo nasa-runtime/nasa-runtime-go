@@ -550,6 +550,8 @@ Catalog()交付公开目录副本；Snapshot(ctx, limits)保留原uint64 counter
 | MaxKeyBytes | 1至MaxCacheHashKeyBytes，命名空间与字段的合计字节数 |
 | MaxValueBytes | 1至MaxCacheCodecBytes，单次交付或写入的编码上限 |
 
+需为同一进程提供默认二级缓存时，宿主可使用 InstallDefaultMapperL2Cache 安装已准备的缓存，或交由[应用默认 L2](../napp/README.md#mapper-默认-redis-l2)装配。成功返回的 MapperCacheOwner 持有本代撤销与排干责任，重复安装会失败。Mapper 构造时解析默认值并固定原代。StopAdmission 同步关闭旧句柄的准入并撤下自己的入口，Close 等待已接纳的同步后端、加载和清理工作真实结束，宿主随后才能释放原后端。
+
 GetOrLoad接收原context、命名空间、字段、可选毫秒TTL及同步loader，返回MapperCacheLoad：
 
 | State | 业务事实 |

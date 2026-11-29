@@ -209,6 +209,22 @@ hystrix:
 
 `HystrixPlan.WithCommandSlots(slots...)` 在启动时装配宿主明确选定的代码命令。代码槽和配置命令共享目录容量，身份冲突时应用保持关闭。宿主可在应用开放后用 `slot.Get()` 取得本代实例。
 
+## Mapper 默认 Redis L2
+
+在 `mapper_cache` 中启用默认二级缓存，可让 MySQL、PostgreSQL 和 SQLite 的缓存查询共享原应用管理的命名 Redis 来源。MySQL 和 PostgreSQL 的事务提交后缓存失效也可以使用该默认缓存。
+
+```yaml
+mapper_cache:
+  enabled: true
+  redis_ref: default
+```
+
+从启动 `ConfigSnapshot` 调用 `MapperCachePlan(ctx)`，将计划的 `Initializer()` 交给 `NewServiceWithInitializers` 或 `NewBatchWithInitializers`。启用时需同时装配 `RedisSources`。省略 `redis_ref` 使用 `default`，缺少该名称时查找兼容别名 `primary`。Redis 来源组件名省略时使用 `redis`，其它名称通过 `InitializerWithRedisSource` 指定。省略配置或 `enabled` 为 `false` 时不会安装默认 L2。
+
+在依赖 `napp.MapperCacheInitializer` 的下游初始化器中构造缓存查询和失效命令。将它们的 `Cache` 留空即可固定当前默认 L2，显式传入 `Cache` 时优先采用业务绑定。请将构造错误返回给应用，缺少默认 L2 时应用会在接流或 Batch 工作前停止。进程同时只能安装一个默认 L2，启动时验证真实 Redis Hash 字段到期且不影响整键。默认 L2 的调用与互斥字段容量各为 4096，键与值使用 Mapper 的字节上限。
+
+将同一计划放入 `FileConfigRequestStartupResources.MapperCache`，使文件候选变更 `mapper_cache` 段时要求重启。关闭时撤下当前默认入口，旧查询及失效句柄拒绝新调用。原已接纳的同步 Redis、查询回源、回填和事务失效结束后，应用才释放缓存所借用的 Redis 来源。换代后需用新默认 L2 重新构造业务句柄。
+
 ## 命名 Redis 选主
 
 ```yaml

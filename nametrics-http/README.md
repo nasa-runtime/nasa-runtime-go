@@ -145,9 +145,13 @@ ResponsesWritten记录完整本地200处理，BytesWritten只累计完整GET正�
 一个来源失败后又发生错误响应写失败，会分别增加对应阶段事实。
 零值处理器返回503，零值统计查询返回ErrInvalid。
 
-本包当前提供显式文本HTTP适配和可选固定Bearer验证，不提供自动采集调度、来源关闭、凭据自动轮换、
-OTLP、remote-write或外部监控平台控制。固定部署身份可先通过nametrics-core.IdentityReader投影后作为Reader注入，
-身份冲突和新增标签字节在采集前及快照阶段分别审计。
+固定部署身份可先通过 nametrics-core.IdentityReader 投影后作为 Reader 注入。身份冲突和新增标签字节在采集前及快照阶段分别审计。
+
+## Prometheus Remote Write
+
+`NewRemoteWriter` 借用宿主的 HTTP 客户端并固定绝对接收地址。`Send` 将完整冻结快照与调用方指定的 Unix 毫秒时刻编码成一个 Snappy 压缩批次，携带 Remote Write 1.0 协议头发送一次 POST。默认 `User-Agent` 为 `nasa-runtime-go`，可在构造时显式覆盖。可选 `Token` 回调为每次请求交付独立 Bearer 字节，写入器使用后清理这份字节。凭据获取失败会阻止请求。
+
+`RemoteWriteReceipt.Accepted` 记录接收端 2xx 确认，即使随后关闭响应失败也会保留。429、5xx 和未取得应答的传输失败可由宿主按预算重试。其它状态返回明确拒绝。写入器使用固定目标，请求正文没有自动重放入口。
 
 来源由应用组件拥有时，可以先通过 [napp.BindMetricsReader](../napp/README.md) 绑定原资源句柄再注入。
 来源借用覆盖真实读取、defer、合并及资源日志；Handler 的外层额度继续覆盖编码、传输与HTTP终态日志。

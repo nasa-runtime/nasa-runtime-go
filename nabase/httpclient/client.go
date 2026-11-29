@@ -40,12 +40,13 @@ func (c *Client) DoExternalAdmitted(ctx context.Context, request *Request, admit
 }
 
 type callPlan struct {
-	request  *Request
-	prepare  func(context.Context, int) (*Request, error)
-	status   StatusHandler
-	consume  func(context.Context, *Response) error
-	external ExternalAdmission
-	stream   StreamConsumer
+	request     *Request
+	prepare     func(context.Context, int) (*Request, error)
+	status      StatusHandler
+	consume     func(context.Context, *Response) error
+	external    ExternalAdmission
+	stream      StreamConsumer
+	headersOnly bool
 }
 
 // execute 业务作用：把编码、发现、发送、状态裁决及解码纳入同一次真实调用，防止业务回调逃离总期限和并发额度。
@@ -243,6 +244,25 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 	if raw == nil || incoming == nil || raw.StatusCode < 200 || raw.StatusCode > 999 || len(raw.Proto) > 16 {
 		mainDone = true
 		return nil, ErrResponse
+	}
+	if operation.headersOnly {
+		// 接收端用响应头完成确认时不依赖正文内容，仍由本调用实际关闭已借入的响应体。
+		mainDone = true
+		response = &Response{
+			StatusCode: raw.StatusCode,
+			Proto:      strings.Clone(raw.Proto),
+		}
+		var statusErr error
+		if raw.StatusCode < 200 || raw.StatusCode >= 300 {
+			statusErr = &StatusError{StatusCode: raw.StatusCode}
+		}
+		budget := responseHeaderBudget{}
+		headers, err := freezeResponseHeaders(raw.Header, &budget)
+		if err != nil {
+			return response, errors.Join(statusErr, err)
+		}
+		response.Headers = headers
+		return response, statusErr
 	}
 	// HEAD和无正文状态的Content-Length描述目标表示，不是本次实际接收的正文预算。
 	if plan.method != http.MethodHead && raw.StatusCode != http.StatusNotModified && raw.StatusCode != http.StatusNoContent && raw.ContentLength > int64(s.config.MaxResponseBytes) {

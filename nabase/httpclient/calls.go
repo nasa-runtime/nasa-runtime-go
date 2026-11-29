@@ -12,6 +12,18 @@ type CallOptions struct {
 	Status StatusHandler
 }
 
+// DoHeaders 业务作用：向以状态和响应头确认的端点发送一次请求，保留实际响应关闭责任。
+// 参数说明：
+// - ctx：选址、网络传输及响应关闭的预算。
+// - request：已经冻结的业务请求。
+// 返回：原状态及响应头，Body 和 Trailers 为空。协议、非2xx与关闭错误沿统一分类，完整头已取得时保留该证据。
+func (c *Client) DoHeaders(ctx context.Context, request *Request) (*Response, error) {
+	return c.execute(ctx, callPlan{
+		request:     request,
+		headersOnly: true,
+	})
+}
+
 // DoWithOptions 业务作用：为一次原始请求显式选择状态裁决，不使用共享可变hook或隐式调用上下文。
 // 参数说明：
 // - ctx：包含状态回调的总调用父上下文。

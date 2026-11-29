@@ -27,10 +27,18 @@ type MapperMetricsSource struct {
 	state *mapperMetricsSourceState
 }
 
+// MapperDatabaseMetricsReader 交付一个固定方法目录的实际底层执行快照。
+type MapperDatabaseMetricsReader interface {
+	// Snapshot 业务作用：向只读出口交付原数据库窗口的执行事实。
+	// 参数说明: 无。
+	// 返回：按原目录完整排序的独立值，保留原私有方法句柄；只读取观察域，无 SQL 或后台任务。
+	Snapshot() ([]MapperDatabaseSnapshot, error)
+}
+
 type mapperMetricsSourceState struct {
 	catalog    *mapperMethodCatalogState
 	calls      *mapperCallObserverState
-	database   *mapperDatabaseObserverState
+	database   MapperDatabaseMetricsReader
 	streams    *mapperStreamObserverState
 	methods    []int
 	recordRows bool
@@ -50,11 +58,39 @@ func DefaultMapperMetricsLimits() MapperMetricsLimits {
 // - config：必须是同一原目录的Call、Database和Stream观察域；MaxSeries为1至1000000。
 // 返回：只读结构化指标源，空目录合法；身份或预算不符整体拒绝，不取得数据库、创建后台任务或安装全局出口。
 func NewMapperMetricsSource(config MapperMetricsConfig) (*MapperMetricsSource, error) {
-	if config.Catalog == nil || config.Catalog.state == nil || config.Calls == nil || config.Calls.state == nil || config.Database == nil || config.Database.state == nil || config.Streams == nil || config.Streams.state == nil || config.Limits.MaxSeries < 1 || config.Limits.MaxSeries > MaxMapperMetricSeries {
+	if config.Catalog == nil || config.Catalog.state == nil || config.Database == nil || config.Database.state == nil {
 		return nil, ErrMapperMetricsInvalid
 	}
-	catalog, calls, database, streams := config.Catalog.state, config.Calls.state, config.Database.state, config.Streams.state
-	if calls.catalog != catalog || database.catalog != catalog || streams.catalog != catalog || len(calls.cells) != len(catalog.methods) || len(database.cells) != len(catalog.methods) || len(streams.cells) != len(catalog.methods) {
+	database := config.Database.state
+	if database.catalog != config.Catalog.state || len(database.cells) != len(database.catalog.methods) {
+		return nil, ErrMapperMetricsInvalid
+	}
+	return newMapperMetricsSource(config, &MapperDatabaseObserver{state: database})
+}
+
+// NewMapperMetricsSourceWithDatabaseReader 业务作用：在复用原逻辑和流观察域的同时，读取由嵌入式驱动已经登记的真实执行窗口。
+// 参数说明：
+// - config：原方法目录、逻辑和流观察域及完整预算；Database 必须为空。
+// - reader：原驱动绑定的固定只读数据库快照提供者，不取得 SQL 或调用方上下文权限。
+// 返回：中立指标读者；构造只核对静态域。采集时校对原方法身份，失效或混入其它目录时整体拒绝。
+func NewMapperMetricsSourceWithDatabaseReader(config MapperMetricsConfig, reader MapperDatabaseMetricsReader) (*MapperMetricsSource, error) {
+	if config.Database != nil || reader == nil {
+		return nil, ErrMapperMetricsInvalid
+	}
+	return newMapperMetricsSource(config, reader)
+}
+
+// newMapperMetricsSource 业务作用：复用完整静态预算构造，保留三个原观察域及其固定目录资格。
+// 参数说明：
+// - config：当前原方法目录、逻辑和流观察域及完整预算。
+// - database：已选定的唯一数据库读取入口。
+// 返回：完成固定系列预留的独立源，出现错误时不交付部分目录。
+func newMapperMetricsSource(config MapperMetricsConfig, database MapperDatabaseMetricsReader) (*MapperMetricsSource, error) {
+	if config.Catalog == nil || config.Catalog.state == nil || config.Calls == nil || config.Calls.state == nil || config.Streams == nil || config.Streams.state == nil || config.Limits.MaxSeries < 1 || config.Limits.MaxSeries > MaxMapperMetricSeries {
+		return nil, ErrMapperMetricsInvalid
+	}
+	catalog, calls, streams := config.Catalog.state, config.Calls.state, config.Streams.state
+	if calls.catalog != catalog || streams.catalog != catalog || len(calls.cells) != len(catalog.methods) || len(streams.cells) != len(catalog.methods) {
 		// 同名目录没有共享的原观察身份，不能把互不相关的计数拼成一个方法的事实。
 		return nil, ErrMapperMetricsInvalid
 	}
@@ -166,9 +202,12 @@ func (s *MapperMetricsSource) Snapshot(ctx context.Context) ([]MapperMetricSampl
 	if err != nil {
 		return nil, err
 	}
-	database, err := (&MapperDatabaseObserver{state: state.database}).Snapshot()
+	database, err := state.database.Snapshot()
 	if err != nil {
 		return nil, err
+	}
+	if len(database) != len(state.catalog.methods) {
+		return nil, ErrMapperMetricsInvalid
 	}
 	streams, err := (&MapperStreamObserver{state: state.streams}).Snapshot()
 	if err != nil {
@@ -178,6 +217,10 @@ func (s *MapperMetricsSource) Snapshot(ctx context.Context) ([]MapperMetricSampl
 	for _, index := range state.methods {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		// 原驱动读者只能交付当前槽的私有方法，拒绝同名其它目录或错位快照。
+		if database[index].Method.catalog != state.catalog || database[index].Method.index != index {
+			return nil, ErrMapperMetricsInvalid
 		}
 		method := state.catalog.methods[index]
 		result = appendMapperMethodMetrics(result, method, calls[index], database[index], streams[index], state.recordRows)

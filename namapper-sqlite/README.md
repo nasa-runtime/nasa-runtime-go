@@ -879,6 +879,8 @@ if err != nil {
 
 ## 独立原生指标出口
 
+`client.DatasourceMetrics(core.DefaultMapperMetricsBridgeConfig(), recordRows)` 交付同一命名来源的逻辑调用、原生 SQL 尝试和结果流的公共 `namapper_*` 指标。原生结构化约束、数据库失败和取消各计入对应结局。查询映射失败保留已经完成的原生结果，结果流另计实际交付行，写操作累计直接影响量。关闭 `recordRows` 时省略行数系列。读者只访问固定观察单元，无需取连接或执行 SQL。
+
 `client.NativeMetrics(mapper.DefaultNativeMetricsConfig())` 返回实现 nametrics-core.Reader 的 NativeMetricsSource，
 其 Catalog() 和 Snapshot(ctx, limits) 可显式交给中立 Collector 或 Group；对应导入
 `metrics "nasa/nametrics-core"`。它直接绑定原 Native 只读历史与静态身份，不绑定 Source 权限，

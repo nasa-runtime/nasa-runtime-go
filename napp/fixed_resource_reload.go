@@ -176,6 +176,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.RedisSnowflakes; plan != nil {
+		if plan.specs == nil {
+			return nil, ErrRedisSnowflakesPlan
+		}
+		// 编号、位布局和账本范围一旦取得即固定，文件候选不能在当前发号代次内切换权威。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        redisSnowflakesConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

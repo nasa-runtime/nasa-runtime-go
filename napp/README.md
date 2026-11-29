@@ -225,6 +225,33 @@ mapper_cache:
 
 将同一计划放入 `FileConfigRequestStartupResources.MapperCache`，使文件候选变更 `mapper_cache` 段时要求重启。关闭时撤下当前默认入口，旧查询及失效句柄拒绝新调用。原已接纳的同步 Redis、查询回源、回填和事务失效结束后，应用才释放缓存所借用的 Redis 来源。换代后需用新默认 L2 重新构造业务句柄。
 
+## 命名 Redis Snowflake
+
+`redis.snowflake` 从独立管理动作已经初始化的 Redis 账本领取永久 workerId，并在当前应用内生成本地 ID。
+
+```yaml
+redis:
+  snowflake:
+    orders:
+      enabled: true
+      redis_ref: primary
+      config:
+        key: ORDERS-WORKERS
+        base_time: 1704038400000
+        worker_id_bits: 6
+        seq_bits: 6
+      namespace:
+        incarnation: orders-ledger
+        first_worker_id: 1
+        last_worker_id: 63
+```
+
+从启动快照调用 `RedisSnowflakesPlan(ctx)`，将 `Initializer()` 与原 `RedisSources` 一起装配到 Service 或 Batch。`redis_ref` 默认为 `primary`，`default` 是默认来源别名。`config` 未声明的字段采用 `nadis.DefaultSnowflakeConfig()`。实际 Redis 来源由 `redis_ref` 选择。启用项必须明确填入管理方已确认的 `namespace`。账本按 `config.key` 派生，需具备外部证明的未用编号范围和不会回退的 Redis 持久记录。
+
+来源使用启用 `ContextTimeoutEnabled`、配置 `MaxRetries: -1` 且连接及读写预算均为正数的 go-redis 单节点客户端。每次启动领取最多等待五秒，并继承原应用启动期限。账本缺失、身份不符、耗尽或领取结果不明均阻止应用启动。应用启动不创建账本；先前已取得或结果不明的编号不得归还。Redis 源的变化不能重新授权同一编号范围。
+
+应用开放后使用 `Application.RedisSnowflake("orders")`，或在声明 `RedisSnowflakesInitializer` 依赖的下游阶段用 `LookupRedisSnowflake(scope, "orders")` 固定句柄。`Generate(ctx)` 或 `GenerateN(ctx, count)` 只在本地发号，停机后旧句柄拒绝新调用；`WorkerID()` 仍可读取该实例的历史编号。把相同计划传给 `FileConfigRequestStartupResources.RedisSnowflakes`，运行期间改变该段需要重启。
+
 ## 命名 Redis 选主
 
 ```yaml

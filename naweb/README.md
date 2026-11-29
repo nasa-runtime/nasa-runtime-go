@@ -174,6 +174,8 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 双向路由适用于完整有界的 JSON 响应，禁用接管和流式输出。业务退出并取得完整密文之后才发布实际绑定的 HTTP 状态，原明文的实体校验头被清除，密文禁止缓存及压缩。双向路由的取消、超时和业务异常在原密钥仍可用时返回加密 503。已进入的 Go handler 须遵守 context 并实际退出才释放配额。使用自定义 HTTP writer 的宿主需保留物理读取限时。
 
+密码运行时通过 `nalog` 记录拒绝、容量、重放来源、响应和就绪状态，按固定事件域限频。日志不包含租户、`kid`、`rid`、目标路径、密文、业务明文或存储错误正文。重放后端的恢复以实际操作确认，日志等待超出原期限时保留已提交的占位，并阻止该请求进入业务。
+
 ## 同目录 OpenAPI
 
 `NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。

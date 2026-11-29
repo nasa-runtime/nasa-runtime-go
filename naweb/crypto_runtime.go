@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/semaphore"
+	"nasa/nalog"
 )
 
 const maxModernCryptoBodyBytes = 64 << 20
@@ -49,6 +50,7 @@ type modernCryptoRuntimeState struct {
 	memory        *semaphore.Weighted
 	requestWeight int64
 	duplexWeight  int64
+	events        [modernCryptoEventCount]nalog.EventGate
 }
 
 // DefaultModernCryptoRuntimeConfig 业务作用：提供适合普通 JSON 业务的已协调资源与时间限额。
@@ -141,10 +143,16 @@ func (runtime *ModernCryptoRuntime) Readiness(ctx context.Context) error {
 	if runtime == nil || runtime.state == nil || ctx == nil {
 		return ErrModernCryptoConfig
 	}
-	config := runtime.state.config
+	state := runtime.state
+	config := state.config
 	check, cancel := context.WithTimeout(ctx, config.ReplayTimeout)
 	defer cancel()
 	if err := config.Replay.Readiness(check); err != nil || check.Err() != nil {
+		state.observe(ctx, modernCryptoReadinessEvent, false)
+		return ErrModernCryptoReplayBackend
+	}
+	state.observe(ctx, modernCryptoReadinessEvent, true)
+	if check.Err() != nil {
 		return ErrModernCryptoReplayBackend
 	}
 	return nil

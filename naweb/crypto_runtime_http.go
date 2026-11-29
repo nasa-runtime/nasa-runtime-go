@@ -49,10 +49,12 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	}
 	if !route.valid() {
 		writeModernCryptoProblem(writer, http.StatusBadRequest, modernCryptoInvalid)
+		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
 	}
 	if status := modernCryptoHeaderStatus(request.Header); status != 0 {
 		writeModernCryptoProblem(writer, status, modernCryptoInvalid)
+		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
 	}
 	select {
@@ -62,6 +64,7 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 		}()
 	default:
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
+		state.observe(ctx, modernCryptoCapacityEvent, false)
 		return
 	}
 	weight := state.requestWeight
@@ -71,16 +74,26 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	// 读取前锁定容量，取消只能阻止后续交付，只有原处理及清理真实退出后才归还额度。
 	if ctx.Err() != nil || !state.memory.TryAcquire(weight) {
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
+		state.observe(ctx, modernCryptoCapacityEvent, false)
 		return
 	}
 	defer state.memory.Release(weight)
+	state.observe(ctx, modernCryptoCapacityEvent, true)
+	if ctx.Err() != nil {
+		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
+		return
+	}
 	envelope, status := readModernCryptoRequest(ctx, writer, request, config.RequestWire)
 	if status != 0 {
 		writeModernCryptoRequestProblem(writer, status)
+		if status != http.StatusServiceUnavailable {
+			state.observe(ctx, modernCryptoInvalidEvent, false)
+		}
 		return
 	}
 	if len(envelope.Ciphertext)-modernCryptoTagBytes > config.MaxRequestPlaintextBytes {
 		writeModernCryptoProblem(writer, http.StatusRequestEntityTooLarge, modernCryptoSize)
+		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
 	}
 	if ctx.Err() != nil {
@@ -90,12 +103,14 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	plaintext, proof, err := config.Keys.OpenRequest(envelope, route, now)
 	if err != nil {
 		writeModernCryptoProblem(writer, http.StatusBadRequest, modernCryptoInvalid)
+		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
 	}
 	defer clear(plaintext)
 	// 时间窗和原子占位必须晚于 AEAD 验证，未认证请求无权消耗业务请求标识。
 	if envelope.TimestampMillis < now.Add(-config.ClockPastWindow).UnixMilli() || envelope.TimestampMillis > now.Add(config.ClockFutureSkew).UnixMilli() {
 		writeModernCryptoProblem(writer, http.StatusConflict, modernCryptoExpired)
+		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
 	}
 	if !state.claimModernCryptoRequest(ctx, writer, route, envelope) {
@@ -103,6 +118,7 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	}
 	if status := modernCryptoJSONStatus(plaintext, config.MaxJSONDepth); status != 0 {
 		writeModernCryptoRequestProblem(writer, status)
+		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
 	}
 	if ctx.Err() != nil {
@@ -206,6 +222,13 @@ func (state *modernCryptoRuntimeState) claimModernCryptoRequest(ctx context.Cont
 		RequestID:   envelope.RequestID,
 	}, config.ReplayTTL)
 	if err != nil || claim.Err() != nil {
+		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
+		state.observe(ctx, modernCryptoReplayEvent, false)
+		return false
+	}
+	state.observe(ctx, modernCryptoReplayEvent, true)
+	// 同步恢复日志可能跨过总期限或原后端期限；保留原占位并阻止迟到业务进入。
+	if claim.Err() != nil {
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
 		return false
 	}

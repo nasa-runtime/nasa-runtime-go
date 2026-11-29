@@ -28,6 +28,10 @@ type modernCryptoResponse struct {
 // 返回：交付同请求信封或固定故障。业务阻塞时保留密码与明文资源责任，直到实际返回。
 func (state *modernCryptoRuntimeState) writeModernCryptoResponse(writer http.ResponseWriter, request *http.Request, proof *ModernCryptoAuthenticatedRequest, next http.Handler) {
 	limits := state.config
+	healthy := false
+	defer func() {
+		state.observe(request.Context(), modernCryptoResponseEvent, healthy)
+	}()
 	capture := &modernCryptoResponse{
 		header: make(http.Header),
 		limit:  limits.MaxResponsePlaintextBytes,
@@ -65,7 +69,8 @@ func (state *modernCryptoRuntimeState) writeModernCryptoResponse(writer http.Res
 	if useBusinessHeaders {
 		copyModernCryptoResponseHeaders(writer.Header(), capture.frozen)
 	}
-	writeModernCryptoWire(writer, status, ModernCryptoMediaType, body)
+	written := writeModernCryptoWire(writer, status, ModernCryptoMediaType, body)
+	healthy = useBusinessHeaders && written
 }
 
 // runModernCryptoHandler 业务作用：执行原业务并把 panic 收敛成上层可安全封装的固定故障。
@@ -179,8 +184,8 @@ func copyModernCryptoResponseHeaders(destination, source http.Header) {
 // - status：与密文 AAD 对应或已映射的 HTTP 状态。
 // - contentType：固定协议媒体类型。
 // - body：完整密文信封或无敏感正文的固定错误。
-// 返回：一次真实 HTTP 写入；连接失败时不重试或尝试发送原明文。
-func writeModernCryptoWire(writer http.ResponseWriter, status int, contentType string, body []byte) {
+// 返回：完整写入时为 true；连接失败时不重试或尝试发送原明文。
+func writeModernCryptoWire(writer http.ResponseWriter, status int, contentType string, body []byte) bool {
 	headers := writer.Header()
 	for _, field := range [...]string{"Etag", "Content-Md5", "Digest", "Content-Digest", "Content-Range", "Transfer-Encoding", "Trailer"} {
 		headers.Del(field)
@@ -190,5 +195,6 @@ func writeModernCryptoWire(writer http.ResponseWriter, status int, contentType s
 	headers.Set("Content-Encoding", "identity")
 	headers.Set("Cache-Control", "no-store, no-transform")
 	writer.WriteHeader(status)
-	_, _ = writer.Write(body)
+	written, err := writer.Write(body)
+	return err == nil && written == len(body)
 }

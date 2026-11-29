@@ -12,6 +12,7 @@ import (
 	"github.com/robfig/cron/v3"
 	"nasa/nalog"
 	"nasa/napart"
+	"nasa/natelemetry"
 )
 
 // TaskSnapshot 是一个命名调度的本地触发和实际执行事实。
@@ -44,6 +45,7 @@ type managedTask struct {
 type Scheduler struct {
 	mu            sync.Mutex
 	runner        *napart.Runner
+	recorder      natelemetry.SpanRecorder
 	maximum       int
 	capacity      int
 	active        int
@@ -62,12 +64,22 @@ type Scheduler struct {
 	waitFault     nalog.EventGate
 }
 
-// NewScheduler 业务作用：创建有界注册表，不启动调度或接管外部 Runner 的关闭权。
+// NewScheduler 业务作用：创建有界调度注册表，实际任务使用未采样根传播链路。
 // 参数说明：
 // - runner：执行任务的独立 owner；应用内应绑定同一个共享准入。
 // - maximum：最多注册的任务数，范围 1..65536。
-// 返回：未启动的调度器；非法配置不启动后台任务。
+// 返回：未启动的调度器，不接管外部 Runner 的关闭权；非法配置拒绝。
 func NewScheduler(runner *napart.Runner, maximum int) (*Scheduler, error) {
+	return NewSchedulerWithRecorder(runner, maximum, natelemetry.SpanRecorder{})
+}
+
+// NewSchedulerWithRecorder 业务作用：为本调度实例冻结实际任务的可选跨度记录器，并保留原 Runner 受理门禁。
+// 参数说明：
+// - runner：独立拥有执行容量的任务执行器。
+// - maximum：本调度实例的任务登记上限，范围 1..65536。
+// - recorder：借用的跨度记录器，零值仅建立未采样链路。导出器的排干和关闭由宿主负责。
+// 返回：未启动的调度器。非法 Runner 或容量拒绝，构造时不记录任务跨度。
+func NewSchedulerWithRecorder(runner *napart.Runner, maximum int, recorder natelemetry.SpanRecorder) (*Scheduler, error) {
 	if runner == nil || maximum < 1 || maximum > 65536 {
 		observeSchedulerConfig(false)
 		return nil, errors.New("nasched: invalid scheduler configuration")
@@ -76,6 +88,7 @@ func NewScheduler(runner *napart.Runner, maximum int) (*Scheduler, error) {
 	ownerID := schedulerSequence.Add(1)
 	s := &Scheduler{
 		runner:   runner,
+		recorder: recorder,
 		maximum:  maximum,
 		capacity: runner.Snapshot().Capacity,
 		ctx:      ctx,
@@ -265,7 +278,7 @@ func (s *Scheduler) runManaged(task *managedTask, activation <-chan struct{}) {
 		if !s.waitUntil(next) {
 			return
 		}
-		receipt := s.fireManaged(task)
+		receipt := s.fireManaged(task, next)
 		switch task.mode {
 		case "once":
 			return
@@ -315,8 +328,9 @@ func (s *Scheduler) waitUntil(deadline time.Time) bool {
 // fireManaged 业务作用：在停止门禁与任务并发上限内受理一次触发并保留真实结果责任。
 // 参数说明：
 // - task：当前触发的冻结任务。
+// - scheduledAt：本次计划触发的原时刻，可能早于实际获准执行的时刻。
 // 返回：成功受理凭据；拒绝计数并按固定类别记录，不重试或创建额外执行 goroutine。
-func (s *Scheduler) fireManaged(task *managedTask) *napart.Submission {
+func (s *Scheduler) fireManaged(task *managedTask, scheduledAt time.Time) *napart.Submission {
 	s.mu.Lock()
 	// 结果观察也占用容量，防止正文快速结束而尚未收尾的观察任务持续累积。
 	if s.stopped || s.active >= s.capacity || task.stats.Active+task.stats.Submitting >= task.maximum {
@@ -336,7 +350,10 @@ func (s *Scheduler) fireManaged(task *managedTask) *napart.Submission {
 	s.active++
 	s.executions.Add(1)
 	s.mu.Unlock()
-	receipt, err := s.runner.TrySubmit(s.ctx, task.key, task.run)
+	receipt, err := s.runner.TrySubmit(s.ctx, task.key, func(ctx context.Context) error {
+		// 只有 Runner 真正进入正文才建立跨度，容量拒绝或在队列中撤销的触发没有实际执行。
+		return s.runTracedTask(ctx, task, scheduledAt)
+	})
 	s.mu.Lock()
 	task.stats.Submitting--
 	if err != nil {

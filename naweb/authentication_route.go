@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"golang.org/x/net/http/httpguts"
+	"nasa/internal/nawebscope"
 )
 
 // BearerRequirement 是同一静态路由上允许的认证要求。
@@ -193,7 +194,7 @@ func (binding routeBearerBinding) authenticate(writer http.ResponseWriter, reque
 
 // requirement 在不交付请求体的前提下执行一次可信条件。
 //
-// 业务作用：对实际回调持有容量，等待期限结束后也不会让仍在运行的回调占用之外的槽位。
+// 业务作用：对实际回调持有条件容量和原应用依赖责任，等待期限结束后也保留未退出的工作。
 // 参数说明:
 //   - request：提供本次有限路由和头部元数据的原请求。
 //   - routeID：静态目录的固定身份。
@@ -238,8 +239,17 @@ func (state *bearerConditionState) requirement(request *http.Request, routeID st
 		<-state.slots
 		return 0, ErrAuthenticationInvalid
 	}
+	// 先登记到原应用，再交给异步回调；已退役的请求不能借用后来应用的依赖。
+	release, accepted := nawebscope.RetainBearerCondition(ctx)
+	if !accepted {
+		<-state.slots
+		return 0, ErrAuthenticationInvalid
+	}
 	replies := make(chan bearerConditionResult, 1)
 	go func() {
+		if release != nil {
+			defer release()
+		}
 		// 回调退出后才还槽，等待方超时不会释放真实执行占用。
 		defer func() {
 			<-state.slots

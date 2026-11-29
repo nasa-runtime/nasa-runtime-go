@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"nasa/internal/nawebscope"
 	"nasa/naauthz"
 	"nasa/naidempotency"
 	"nasa/nalog"
@@ -43,20 +44,26 @@ type AuthorizationOptions struct {
 }
 
 type authorizationComponent struct {
-	options  AuthorizationOptions
-	prepared atomic.Bool
-	app      atomic.Pointer[Application]
-	gate     atomic.Pointer[Gate]
-	handler  atomic.Pointer[naweb.AuthorizedHandler]
-	objects  atomic.Pointer[naauthz.ObjectAuthorizationOwner]
-	mu       sync.Mutex
-	active   int
-	stopped  bool
-	idle     chan struct{}
+	options          AuthorizationOptions
+	bearerConditions bool
+	prepared         atomic.Bool
+	app              atomic.Pointer[Application]
+	gate             atomic.Pointer[Gate]
+	handler          atomic.Pointer[naweb.AuthorizedHandler]
+	objects          atomic.Pointer[naauthz.ObjectAuthorizationOwner]
+	mu               sync.Mutex
+	active           int
+	stopped          bool
+	idle             chan struct{}
 }
 
 type managedAuthorizationRoute struct {
 	owner *authorizationComponent
+}
+
+type authorizationRequestScope struct {
+	owner *authorizationComponent
+	open  bool
 }
 
 type applicationObjectAuthorizer struct {
@@ -95,6 +102,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	options.Routes = append([]naweb.AuthorizedRoute{}, options.Routes...)
 	usesModernCrypto := false
 	usesLegacyCrypto := false
+	bearerConditions := false
 	for index := range options.Routes {
 		if declared := options.Routes[index].Bearer; declared != nil {
 			// 先固定路由专用认证器和条件，实际业务不能沿用宿主随后替换的身份来源。
@@ -104,6 +112,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 				bearer.Authenticator = &provider
 			}
 			if bearer.Condition != nil {
+				bearerConditions = true
 				condition := *bearer.Condition
 				bearer.Condition = &condition
 			}
@@ -220,8 +229,9 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		return Component{}, ErrResourceInvalid
 	}
 	owner := &authorizationComponent{
-		options: options,
-		idle:    make(chan struct{}),
+		options:          options,
+		bearerConditions: bearerConditions,
+		idle:             make(chan struct{}),
 	}
 	return Component{
 		Name:          options.Name,
@@ -363,7 +373,7 @@ func (o *authorizationComponent) stop() {
 	}
 }
 
-// drain 业务作用：先等待HTTP与文档真实正文及日志，再等待迟到对象provider及其日志，保护依赖关闭顺序。
+// drain 业务作用：先等待 HTTP、文档和已接纳的 Bearer 条件实际退出，再等待对象 provider 及其日志，保护依赖关闭顺序。
 // 参数说明：
 // - ctx：首次停止确定的应用共享预算，失败重试不延长原调用。
 // 返回：两类责任都真实退出才nil；观察超时保留组件及provider依赖，不关闭借用provider。
@@ -398,7 +408,17 @@ func (r managedAuthorizationRoute) ServeHTTP(writer http.ResponseWriter, request
 		http.Error(writer, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	defer o.finishRequest()
+	finish := o.finishRequest
+	if o.bearerConditions {
+		// 从本次已受理 HTTP 派生回调责任，禁止已退出的请求继续登记工作。
+		scope := &authorizationRequestScope{
+			owner: o,
+			open:  true,
+		}
+		finish = scope.finish
+		request = request.WithContext(nawebscope.WithBearerCondition(request.Context(), scope.retainCondition))
+	}
+	defer finish()
 	handler := o.handler.Load()
 	if handler == nil {
 		http.Error(writer, "service unavailable", http.StatusServiceUnavailable)
@@ -437,11 +457,50 @@ func (o *authorizationComponent) beginCall() error {
 // 返回：受理计数减一；不以客户端取消或调用者等待超时提前归还。
 func (o *authorizationComponent) finishRequest() {
 	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.finishCallLocked()
+}
+
+// retainCondition 为本次已接纳 HTTP 的条件登记一份实际工作责任。
+//
+// 业务作用：超时响应可以结束原 HTTP 请求，回调须持续占用应用及其依赖直至实际退出。
+// 参数说明: 无。
+// 返回：本次回调唯一的释放函数；原 HTTP 已退出时返回 nil 并拒绝新工作。
+func (scope *authorizationRequestScope) retainCondition() func() {
+	owner := scope.owner
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if !scope.open {
+		return nil
+	}
+	// 此时原请求仍在计数中，退役中的应用只继续承担当时已接纳请求派生的回调。
+	owner.active++
+	return owner.finishRequest
+}
+
+// finish 退役原 HTTP 请求的条件登记权并释放父责任。
+//
+// 业务作用：保证最后一个责任公布排干时，旧请求上下文不能再增加回调计数。
+// 参数说明: 无。
+// 返回：关闭原请求的登记权；已经登记的每个回调继续自行归还原责任。
+func (scope *authorizationRequestScope) finish() {
+	owner := scope.owner
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	scope.open = false
+	owner.finishCallLocked()
+}
+
+// finishCallLocked 归还一个已经退出的原应用调用责任。
+//
+// 业务作用：最后一个责任退出时才确认允许关闭组件依赖。
+// 参数说明: 无。
+// 返回：在持有 owner.mu 时递减一次计数，停止后的最后一个责任关闭排干通知。
+func (o *authorizationComponent) finishCallLocked() {
 	o.active--
 	if o.stopped && o.active == 0 {
 		close(o.idle)
 	}
-	o.mu.Unlock()
 }
 
 // AuthorizeObject 业务作用：在原应用资源借用中调用原provider，实际正文和资源日志未结束前不归还依赖。

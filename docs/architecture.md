@@ -43,7 +43,7 @@ natx 只管理一笔数据库本地事务。嵌套 REQUIRED 共用物理事务�
 
 缓存回源可以降级，失效不阻止旧 loader 回填。不得把未提交数据提前发布到共享缓存。GroupedCache 的原子 field TTL 约束单次回填保留，不提供强一致读取。
 
-Saga client 冻结 Start 身份与原始 Payload，保留累计 Unknown，只有匹配的权威收据可以确认创建。它没有本地持久 Outbox、协调状态机、参与方事务或自动恢复器。服务端合同见 [Saga 接入](saga-production.md)。
+Saga client 冻结 Start 身份与原始 Payload，保留累计 Unknown，只有匹配的权威收据可以确认创建。`EnqueueStart` 可把原意图和业务事实一起提交至同源数据库的持久 Outbox。服务端合同见 [Saga 接入](saga-production.md)。
 
 ## 配置、身份和观测
 

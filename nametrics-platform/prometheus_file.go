@@ -34,6 +34,7 @@ type PrometheusPublisherOptions struct {
 // PrometheusPublisher 持有独立冻结的采集配置和远端 reload 请求。
 type PrometheusPublisher struct {
 	authority Authority
+	discovery *discoveryState
 	client    *httpclient.Client
 	reload    *httpclient.Request
 	filename  string
@@ -84,6 +85,7 @@ func NewPrometheusPublisher(options PrometheusPublisherOptions) (*PrometheusPubl
 	marker := []byte("# nasa-owner:" + options.Discovery.state.scope.ownerID("owner") + "\n")
 	return &PrometheusPublisher{
 		authority: authority,
+		discovery: options.Discovery.state,
 		client:    options.Client,
 		reload:    reload,
 		filename:  options.ConfigFile,

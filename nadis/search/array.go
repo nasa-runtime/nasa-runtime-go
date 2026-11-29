@@ -606,24 +606,6 @@ func numericArrayIDLiteral(id string) (string, bool, error) {
 	return formatFloat(value), false, nil
 }
 
-// arrayPathProperty 把完整的 JSON 属性名表达为单个路径选择器。
-//
-// 业务作用：让属性名中的点号和引号参与身份比较，防止把它们解释为额外的路径段。
-// 参数说明:
-//   - name：根对象内实际存储的属性名。
-//
-// 返回：成功返回转义后的括号选择器，控制字符无法安全表达时返回配置错误。
-func arrayPathProperty(name string) (string, error) {
-	for _, ch := range name {
-		if ch < ' ' {
-			return "", configErr("ARRAY JSONPath 属性名不能含控制字符")
-		}
-	}
-	escaped := strings.ReplaceAll(name, "\\", "\\\\")
-	escaped = strings.ReplaceAll(escaped, "\"", "\\\"")
-	return "[\"" + escaped + "\"]", nil
-}
-
 // jsonGetIdentityChunk 读取同一身份条件匹配的 JSON 数组。
 //
 // 业务作用：大整数读取在同一次 Redis 执行中完成类型复验与取值。

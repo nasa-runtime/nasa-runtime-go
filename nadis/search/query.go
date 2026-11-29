@@ -3,6 +3,7 @@ package search
 import (
 	"math"
 	"strings"
+	"unicode"
 )
 
 // query.go —— 类型化查询 AST + renderer（对照 Rust search/query.rs）。
@@ -424,17 +425,14 @@ func (q Query) RenderArgs(meta *DocMeta) ([]string, error) {
 	return args, nil
 }
 
-// RenderJSONPathFilter 渲染为 RedisJSON JSONPath filter（ARRAY 模式查询通道；对照 Rust render_json_path_filter）。
+// RenderJSONPathFilter 为 RedisJSON 数组生成类型化选择条件。
 //
-// 约束（逐条对照 Rust）：
-//   - 不支持 sort（子文档级排序 RedisJSON 不支持；要排序用 TypeJSON 单文档）；
-//   - 不支持显式分页（默认 limit 视为未分页）；
-//   - TextMatch/Raw 等无法翻译成 JSONPath（TEXT 是 FT 引擎语义；Raw 是 FT 语法）→ 拒绝；
-//   - 无条件 = `$[*]`（全量）；
-//   - TagEq → `@.f=='v'`；TagIn → `(@.f=='v1' || @.f=='v2')`；NumBetween → `(@.f>=min && @.f<=max)`；
-//     多条件用 ` && `（JSONPath AND）。字段引用用 alias（`@.alias`）。
+// 业务作用：按实际存储字段限定查询、计数和删除范围。查询别名用于查找字段声明。
+// 参数说明:
+//   - meta：保存字段名、类型、别名与可选存储路径的文档元数据。
 //
-// ⚠ Dragonfly 不支持 `$[?()]` 谓词——ARRAY 系优先用 HASH/JSON 模式（见 doc.go 兼容说明）。
+// 返回：成功返回 JSONPath；无条件时选择全部子文档，空 TAG 候选不选择文档。不支持的条件、排序、分页、字段或路径返回配置错误。
+// 数值条件沿用 RedisJSON 的浮点比较，精确大整数身份应使用按 ID 入口。
 func (q Query) RenderJSONPathFilter(meta *DocMeta) (string, error) {
 	if q.hasSort {
 		return "", configErr("ARRAY 模式不支持 sort（子文档级排序 RedisJSON 不支持；需排序用 TypeJSON）")
@@ -457,11 +455,15 @@ func (q Query) RenderJSONPathFilter(meta *DocMeta) (string, error) {
 			if err := requireType(f, f.Ftype.Kind == KindTag, "Tag"); err != nil {
 				return "", err
 			}
+			reference, err := arrayFieldPath(f)
+			if err != nil {
+				return "", err
+			}
 			lit, err := jsonPathLiteral(c.value)
 			if err != nil {
 				return "", err
 			}
-			parts = append(parts, "@."+f.AliasOrName()+"=="+lit)
+			parts = append(parts, reference+"=="+lit)
 		case condTagIn:
 			f, err := requireField(meta, c.field, "TagIn")
 			if err != nil {
@@ -470,14 +472,21 @@ func (q Query) RenderJSONPathFilter(meta *DocMeta) (string, error) {
 			if err := requireType(f, f.Ftype.Kind == KindTag, "Tag"); err != nil {
 				return "", err
 			}
-			alias := f.AliasOrName()
+			// 空候选必须生成有效的空路径，避免条件删除落到全组选择。
+			if len(c.values) == 0 {
+				return "$[0:0]", nil
+			}
+			reference, err := arrayFieldPath(f)
+			if err != nil {
+				return "", err
+			}
 			alts := make([]string, len(c.values))
 			for j, v := range c.values {
 				lit, err := jsonPathLiteral(v)
 				if err != nil {
 					return "", err
 				}
-				alts[j] = "@." + alias + "==" + lit
+				alts[j] = reference + "==" + lit
 			}
 			parts = append(parts, "("+strings.Join(alts, " || ")+")")
 		case condNumBetween:
@@ -494,8 +503,11 @@ func (q Query) RenderJSONPathFilter(meta *DocMeta) (string, error) {
 			if c.min > c.max {
 				return "", configErr("NumBetween 字段 %q min(%v) > max(%v)，空区间", c.field, c.min, c.max)
 			}
-			alias := f.AliasOrName()
-			parts = append(parts, "(@."+alias+">="+formatFloat(c.min)+" && @."+alias+"<="+formatFloat(c.max)+")")
+			reference, err := arrayFieldPath(f)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, "("+reference+">="+formatFloat(c.min)+" && "+reference+"<="+formatFloat(c.max)+")")
 		case condNumCmp:
 			f, err := requireField(meta, c.field, "NumCmp")
 			if err != nil {
@@ -507,20 +519,23 @@ func (q Query) RenderJSONPathFilter(meta *DocMeta) (string, error) {
 			if !isFinite(c.num) {
 				return "", configErr("JSONPath 数值必须有限（NaN/Infinity 非法）")
 			}
-			alias := f.AliasOrName()
+			reference, err := arrayFieldPath(f)
+			if err != nil {
+				return "", err
+			}
 			v := formatFloat(c.num)
 			var p string
 			switch c.op {
 			case opGt:
-				p = "(@." + alias + ">" + v + ")"
+				p = "(" + reference + ">" + v + ")"
 			case opGte:
-				p = "(@." + alias + ">=" + v + ")"
+				p = "(" + reference + ">=" + v + ")"
 			case opLt:
-				p = "(@." + alias + "<" + v + ")"
+				p = "(" + reference + "<" + v + ")"
 			case opLte:
-				p = "(@." + alias + "<=" + v + ")"
+				p = "(" + reference + "<=" + v + ")"
 			case opEq:
-				p = "(@." + alias + "==" + v + ")"
+				p = "(" + reference + "==" + v + ")"
 			}
 			parts = append(parts, p)
 		case condTextMatch, condTextPrefix, condTextSuffix, condTextContains, condTextFuzzy, condTextPhrase, condGeoWithin:
@@ -530,6 +545,135 @@ func (q Query) RenderJSONPathFilter(meta *DocMeta) (string, error) {
 		}
 	}
 	return "$[?(" + strings.Join(parts, " && ") + ")]", nil
+}
+
+// arrayFieldPath 把字段声明转换成单个子文档内的成员引用。
+//
+// 业务作用：以存储字段名或显式单值路径确定过滤范围，防止查询条件选中未授权的成员。
+// 参数说明:
+//   - field：由查询别名定位的字段定义。
+//
+// 返回：成功返回以 @ 开头的相对路径，无法表达为单个属性或下标链时返回配置错误。
+func arrayFieldPath(field *FieldMeta) (string, error) {
+	if field.JSONPath == "" {
+		property, err := arrayPathProperty(field.Name)
+		if err != nil {
+			return "", err
+		}
+		return "@" + property, nil
+	}
+	invalid := configErr("ARRAY 字段 json_path 仅支持从 $ 开始的单值属性或数组下标路径")
+	path := field.JSONPath
+	// 显式路径只能从本子文档的根选择单个值，递归、多值或过滤表达式可能扩大删除范围。
+	if len(path) < 2 || path[0] != '$' || strings.IndexFunc(path, func(ch rune) bool {
+		return ch < ' '
+	}) >= 0 {
+		return "", invalid
+	}
+	var result strings.Builder
+	result.WriteByte('@')
+	rest := path[1:]
+	for rest != "" {
+		switch rest[0] {
+		case '.':
+			rest = rest[1:]
+			if strings.HasPrefix(rest, "[") {
+				continue
+			}
+			end := strings.IndexFunc(rest, func(ch rune) bool {
+				return !unicode.IsLetter(ch) && !unicode.IsNumber(ch) && !strings.ContainsRune("-_`~+#%$^/:", ch)
+			})
+			if end < 0 {
+				end = len(rest)
+			}
+			if end == 0 {
+				return "", invalid
+			}
+			property, err := arrayPathProperty(rest[:end])
+			if err != nil {
+				return "", err
+			}
+			result.WriteString(property)
+			rest = rest[end:]
+		case '[':
+			segment, tail, ok := arrayBracketPath(rest[1:])
+			if !ok {
+				return "", invalid
+			}
+			result.WriteString(segment)
+			rest = tail
+		default:
+			return "", invalid
+		}
+	}
+	return result.String(), nil
+}
+
+// arrayBracketPath 解析一个括号属性或数组下标。
+//
+// 业务作用：只接受单值选择器，拒绝可能改变过滤范围的多值和不明确的转义。
+// 参数说明:
+//   - rest：开括号之后仍未解析的路径。
+//
+// 返回：成功返回规范选择器、剩余文本和 true，语法或数值无效时返回 false。
+func arrayBracketPath(rest string) (string, string, bool) {
+	if rest == "" {
+		return "", "", false
+	}
+	quote := rest[0]
+	if quote == '\'' || quote == '"' {
+		var name strings.Builder
+		for i := 1; i < len(rest); i++ {
+			ch := rest[i]
+			if ch == quote {
+				if i+1 >= len(rest) || rest[i+1] != ']' {
+					return "", "", false
+				}
+				property, err := arrayPathProperty(name.String())
+				return property, rest[i+2:], err == nil
+			}
+			if ch == '\\' {
+				i++
+				if i >= len(rest) || (rest[i] != quote && rest[i] != '\\') {
+					return "", "", false
+				}
+				ch = rest[i]
+			}
+			name.WriteByte(ch)
+		}
+		return "", "", false
+	}
+	raw, tail, ok := strings.Cut(rest, "]")
+	digits := strings.TrimPrefix(raw, "-")
+	if !ok || digits == "" || (len(digits) > 1 && digits[0] == '0') ||
+		strings.IndexFunc(digits, func(ch rune) bool {
+			return ch < '0' || ch > '9'
+		}) >= 0 {
+		return "", "", false
+	}
+	index, err := parseInt64(raw)
+	if err != nil {
+		return "", "", false
+	}
+	return "[" + intToString(index) + "]", tail, true
+}
+
+// arrayPathProperty 把完整的 JSON 属性名表达为单个路径选择器。
+//
+// 业务作用：保留属性名中的点号和引号，防止把它们解释为额外的路径段。
+// 参数说明:
+//   - name：对象内实际存储的属性名。
+//
+// 返回：成功返回转义后的括号选择器，控制字符无法安全表达时返回配置错误。
+func arrayPathProperty(name string) (string, error) {
+	for _, ch := range name {
+		if ch < ' ' {
+			return "", configErr("ARRAY JSONPath 属性名不能含控制字符")
+		}
+	}
+	escaped := strings.ReplaceAll(name, "\\", "\\\\")
+	escaped = strings.ReplaceAll(escaped, "\"", "\\\"")
+	return "[\"" + escaped + "\"]", nil
 }
 
 // ─────────────────────────── 校验 helper ───────────────────────────

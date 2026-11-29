@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"unicode/utf8"
+
+	"nasa/natelemetry"
 )
 
 var ErrPayloadEncoding = errors.New("Kafka payload could not be encoded")
@@ -86,6 +88,7 @@ func (p *Producer) validateEncodeDestination(ctx context.Context, record Record,
 	if _, ok := p.state.topics[record.Topic]; !ok || record.Value != nil {
 		return ErrRecord
 	}
-	_, _, err := inspectRecord(record, protocolMode, p.state.config.MaxRecordBytes)
+	parent, _ := natelemetry.FromContext(ctx)
+	_, _, err := inspectRecord(record, protocolMode, p.state.config.MaxRecordBytes-producerTraceBytes(parent))
 	return err
 }

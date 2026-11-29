@@ -138,7 +138,7 @@ func (d *transferDelivery) send(ctx context.Context, record ReplayRecord, destin
 	}
 	receipt, err := d.lane.enqueuePrepared(wait, size, func() *kgo.Record {
 		return freezeRawKafkaRecord(destination.Topic, destination.Partition, &record.CommittedRecord, headers)
-	})
+	}, nil)
 	if err != nil {
 		return err
 	}

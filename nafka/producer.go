@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"nasa/natelemetry"
 )
 
 var (
@@ -178,13 +179,20 @@ func (p *Producer) submit(ctx context.Context, record Record, protocolMode strin
 	if _, ok := s.topics[record.Topic]; !ok {
 		return nil, ErrRecord
 	}
-	event, size, err := inspectRecord(record, protocolMode, s.config.MaxRecordBytes)
+	parent, _ := natelemetry.FromContext(ctx)
+	traceBytes := producerTraceBytes(parent)
+	event, size, err := inspectRecord(record, protocolMode, s.config.MaxRecordBytes-traceBytes)
 	if err != nil {
 		return nil, err
 	}
-	return s.enqueuePrepared(ctx, size, func() *kgo.Record {
-		return freezeRecord(record, event, protocolMode)
-	})
+	header, span := producerTrace(ctx, parent)
+	receipt, err := s.enqueuePrepared(ctx, size+traceBytes, func() *kgo.Record {
+		return freezeRecord(record, event, protocolMode, header)
+	}, span)
+	if err != nil && span != nil {
+		span.Finish(0)
+	}
+	return receipt, err
 }
 
 // enqueuePrepared 业务作用：让正常记录及经框架授权的原文共同使用精确的物理投递额度和实际接管期限。
@@ -192,8 +200,9 @@ func (p *Producer) submit(ctx context.Context, record Record, protocolMode strin
 // - ctx：本次准入范围。
 // - size：已验证的线路头和正文占用。
 // - freeze：只有实际接管后才复制成原生记录的操作。
+// - span：与实际发布线路身份一致的可选记录凭证，经证据授权的原文转送使用 nil。
 // 返回：已接管的收据或未写入客户端时的准入错误。
-func (s *producerState) enqueuePrepared(ctx context.Context, size int, freeze func() *kgo.Record) (*Receipt, error) {
+func (s *producerState) enqueuePrepared(ctx context.Context, size int, freeze func() *kgo.Record, span *natelemetry.Span) (*Receipt, error) {
 	// 先一次性保留记录和数据额度，再复制调用方持有的内容；与开始关闭共享同一个准入门禁。
 	var delivery *deliveryState
 	var err error
@@ -226,6 +235,10 @@ func (s *producerState) enqueuePrepared(ctx context.Context, size int, freeze fu
 	topic := wire.Topic
 	s.client.TryProduce(accepted, wire, func(delivered *kgo.Record, err error) {
 		cancel()
+		if span != nil {
+			// 投递跨度跟随原物理回执，等待取消不能提前结束或重放 Kafka 发布。
+			span.Finish(0)
+		}
 		s.finish(delivery, size, topic, delivered, err)
 	})
 	return &Receipt{state: delivery}, nil

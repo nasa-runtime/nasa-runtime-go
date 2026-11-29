@@ -222,6 +222,8 @@ passthrough 回调可返回 `ErrPassthroughSkip`，由原组在有效分配下�
 
 `Submit(ctx, record)` 在调用时复制已准入数据。Kafka 的 null 和显式空字节保持区别，重复的业务头按输入顺序发送。默认事件是 `DEFAULT`，由 `X-Nasa-Event` 传递。业务头不得使用框架保留字段。显式 `Partition` 固定目的分区。普通非 null key 按 Kafka murmur2 路由，无 key 时由客户端为批次选择分区。
 
+正常发布从 `context` 读取 [W3C 追踪上下文](../natelemetry/README.md)。有父链路时派生本次写入跨度，并在 Kafka 线路写入唯一小写 `traceparent`。框架头的完整字节数占用原单条记录和在途投递预算。上下文也绑定记录器时，线路与 `Kafka publish` 跨度使用同一身份，由实际 Kafka 回执完成记录。单个等待者取消后，生产者仍持有原投递。没有父链路时这次提交不增加追踪头。
+
 `SubmitJSON(ctx, record, value)` 编码 JSON 并发布，`record.Value` 须留空。nil 业务值写成 JSON 文本 `null`。`SubmitTombstone(ctx, record)` 将 Kafka null 写到明确提供的 key，可用显式零长度 key。删除标记取得回执后即可确认已写入 Kafka，日志压缩由 broker 处理。
 
 `SubmitProtocolBytes(ctx, record, mode, value)` 通过业务类型的 `Encode(mode)` 生成 naws-proto 正文，自动添加 codec 和 mode，`record.Value` 须留空。正文及框架头共用原记录额度。零长度编码保留为空正文。

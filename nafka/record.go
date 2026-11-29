@@ -90,17 +90,28 @@ func validEvent(event string) bool {
 // - record：已验证的原始记录声明。
 // - event：经共同规则验证的实际线路事件。
 // - protocolMode：内部验证过的 ProtocolBytes 声明，空值保持无编码头。
+// - trace：当前发布的固定框架追踪头，空值不写入。
 // 返回：SDK 专属的物理记录，调用方稍后的修改不会影响 Kafka 内容。
-func freezeRecord(record Record, event, protocolMode string) *kgo.Record {
+func freezeRecord(record Record, event, protocolMode, trace string) *kgo.Record {
 	headerCount := len(record.Headers) + 1
 	if protocolMode != "" {
 		headerCount += 2
+	}
+	if trace != "" {
+		headerCount++
 	}
 	headers := make([]kgo.RecordHeader, 0, headerCount)
 	for _, header := range record.Headers {
 		headers = append(headers, kgo.RecordHeader{
 			Key:   header.Name,
 			Value: slices.Clone(header.Value),
+		})
+	}
+	if trace != "" {
+		// 由当前发布身份生成唯一框架值，不使用业务头冒用父链路。
+		headers = append(headers, kgo.RecordHeader{
+			Key:   HeaderTraceparent,
+			Value: []byte(trace),
 		})
 	}
 	headers = append(headers, kgo.RecordHeader{
@@ -194,7 +205,7 @@ func blankEvent(value string) bool {
 func reservedHeader(name string) bool {
 	switch strings.ToLower(name) {
 	case "x-nasa-event", "x-nasa-payload-codec", "x-nasa-payload-mode", "x-nasa-passthrough",
-		"traceparent", "x-nasa-delivery-attempt", "x-nasa-dlt-origin-topic", "x-nasa-dlt-origin-partition",
+		HeaderTraceparent, "x-nasa-delivery-attempt", "x-nasa-dlt-origin-topic", "x-nasa-dlt-origin-partition",
 		"x-nasa-dlt-origin-offset", "x-nasa-dlt-origin-source", "x-nasa-dlt-origin-cluster",
 		"x-nasa-dlt-reason", "x-nasa-dlt-delivery-attempts", "x-nasa-dlt-origin-group",
 		TransferHeader, DltReplayHeader, DltQuarantineHeader:

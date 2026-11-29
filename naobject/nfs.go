@@ -188,11 +188,11 @@ func (n *NasaNfs) ChunkUpload(ctx context.Context, chunk Chunk) error {
 	return n.store.Expire(ctx, filename, expire24hMs)
 }
 
-// ChunkMerge 业务作用：先核对准备范围完整覆盖原分片计划，再按序合并并交付对象路径。
+// ChunkMerge 业务作用：先核对分片完整覆盖原计划，再把已写完的文件一次性发布到目标路径。
 // 参数说明：
 // - ctx：当前合并的请求范围。
 // - p：待合并的文件身份与可选视频派生请求。
-// 返回：完整源片写入后的相对路径；确认缺片、额外片或损坏计划时拒绝创建对象。
+// 返回：发布及所需后续处理完成后的相对路径。发布前失败仅撤销暂存；清理或派生失败保留已发布对象。
 func (n *NasaNfs) ChunkMerge(ctx context.Context, p UploadParam) (string, error) {
 	filename := p.Filename
 	meta := nfsMetaFields(filename)
@@ -239,7 +239,8 @@ func (n *NasaNfs) ChunkMerge(ctx context.Context, p UploadParam) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(prefixPath+postfixPath, 0o755); err != nil {
+	folder := prefixPath + postfixPath
+	if err := os.MkdirAll(folder, 0o755); err != nil {
 		return "", ioErr("mkdir: %v", err)
 	}
 
@@ -251,29 +252,28 @@ func (n *NasaNfs) ChunkMerge(ctx context.Context, p UploadParam) (string, error)
 	relative := fmt.Sprintf("%s/%s%s", postfixPath, random16(), ext)
 	mergePath := prefixPath + relative
 
-	mf, err := os.Create(mergePath)
+	// 私有暂存位于目标所在文件系统，读取中断时仅回收该次暂存。
+	stagingDir, err := os.MkdirTemp(folder, ".nfs-merge-")
 	if err != nil {
-		return "", ioErr("create %s: %v", mergePath, err)
+		return "", ioErr("create merge staging: %v", err)
 	}
-	// 按 number 顺序拼接各分片字节。
-	for _, num := range numbers {
-		b, err := n.store.HGet(ctx, filename, strconv.Itoa(int(num)))
-		if err != nil {
-			_ = mf.Close()
-			return "", err
-		}
-		if b == nil {
-			_ = mf.Close()
-			return "", chunkErr("缺分片 %d", num)
-		}
-		if _, err := mf.Write(b); err != nil {
-			_ = mf.Close()
-			return "", ioErr("write merge: %v", err)
-		}
+	staged := filepath.Join(stagingDir, "payload")
+	defer func() {
+		_ = os.Remove(staged)
+		_ = os.Remove(stagingDir)
+	}()
+	if err := n.writeChunkFile(ctx, filename, staged, numbers); err != nil {
+		return "", err
 	}
-	if err := mf.Close(); err != nil {
-		return "", ioErr("close merge: %v", err)
+	if err := ctx.Err(); err != nil {
+		// 已取消的合并不取得发布权，即使此时暂存文件恰好已经写完。
+		return "", err
 	}
+	// 同一文件系统用独占链接发布已同步且关闭的完整文件，目标同名时保护已有对象。
+	if err := os.Link(staged, mergePath); err != nil {
+		return "", ioErr("publish merged file: %v", err)
+	}
+	// 只有完整对象可见后才清理源片。此处失败仍保留已发布对象。
 	if err := n.store.Del(ctx, filename); err != nil {
 		return "", err
 	}
@@ -288,6 +288,45 @@ func (n *NasaNfs) ChunkMerge(ctx context.Context, p UploadParam) (string, error)
 		}
 	}
 	return relative, nil
+}
+
+// writeChunkFile 业务作用：在本次私有目录按原顺序写完并同步所有分片，供完整发布。
+// 参数说明：
+// - ctx：本次读取和写入的取消范围。
+// - filename：分片缓存中原计划的文件身份。
+// - path：当前合并专有的暂存文件路径。
+// - numbers：已复验完整且有序的分片序号。
+// 返回：正文写入、同步和关闭都成功时返回 nil，失败保留源片供后续处理。
+func (n *NasaNfs) writeChunkFile(ctx context.Context, filename, path string, numbers []int32) (resultErr error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
+	if err != nil {
+		return ioErr("create merge payload: %v", err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil && resultErr == nil {
+			resultErr = ioErr("close merge payload: %v", err)
+		}
+	}()
+	for _, number := range numbers {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, err := n.store.HGet(ctx, filename, strconv.Itoa(int(number)))
+		if err != nil {
+			return err
+		}
+		if data == nil {
+			// 分片可能在枚举之后过期，缺少任一源片都必须放弃本次暂存。
+			return chunkErr("缺分片 %d", number)
+		}
+		if _, err := f.Write(data); err != nil {
+			return ioErr("write merge payload: %v", err)
+		}
+	}
+	if err := f.Sync(); err != nil {
+		return ioErr("sync merge payload: %v", err)
+	}
+	return nil
 }
 
 // ChunkUploadedNumbers 业务作用：从 NFS 分片缓存读取可用于合并复验的规范物理序号。

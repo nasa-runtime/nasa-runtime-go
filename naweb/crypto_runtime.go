@@ -179,11 +179,12 @@ func validModernCryptoReplayGuard(guard ModernCryptoReplayGuard) bool {
 // 参数说明：
 // - route：宿主固定的密钥域、audience、租户来源和方向。
 // - endpoint：实际安装到 router 的固定方法和业务媒体声明。
+// - stats：同一静态路由的固定统计槽。
 // - next：请求解密后的现有媒体与业务处理链。
 // 返回：独立有界处理入口；错误不会安装任何部分路由。
-func (runtime *ModernCryptoRuntime) prepare(route ModernCryptoRoute, endpoint Route, next http.Handler) (http.Handler, error) {
+func (runtime *ModernCryptoRuntime) prepare(route ModernCryptoRoute, endpoint Route, stats *cryptoRouteMetrics, next http.Handler) (http.Handler, error) {
 	if runtime == nil || runtime.state == nil || !validModernCryptoScope(route.KeyScope) || !validModernCryptoScope(route.Audience) ||
-		(route.FixedTenant != "" && !validModernCryptoScope(route.FixedTenant)) || (route.EncryptResponse && endpoint.Method == http.MethodHead) || next == nil {
+		(route.FixedTenant != "" && !validModernCryptoScope(route.FixedTenant)) || (route.EncryptResponse && endpoint.Method == http.MethodHead) || stats == nil || next == nil {
 		return nil, ErrModernCryptoConfig
 	}
 	if endpoint.Consumes != "" {
@@ -201,7 +202,7 @@ func (runtime *ModernCryptoRuntime) prepare(route ModernCryptoRoute, endpoint Ro
 	for id, ring := range current.rings {
 		if id.scope == route.KeyScope && (route.FixedTenant == "" || id.tenant == route.FixedTenant) && ring.active.usableAt(now) && ring.active.history.used.Load() < ring.active.config.MaxInvocations {
 			return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-				state.serveRoute(writer, request, route, next)
+				state.serveRoute(writer, request, route, stats, next)
 			}), nil
 		}
 	}

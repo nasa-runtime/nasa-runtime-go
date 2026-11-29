@@ -52,6 +52,7 @@ type authorizationState struct {
 	unmatchedDenied atomic.Uint64
 	faults          [3]nalog.EventGate
 	documentation   *openAPIState
+	cryptoMetrics   map[string]*cryptoRouteMetrics
 }
 
 type AuthorizationSnapshot struct {
@@ -204,12 +205,18 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	for index, route := range routes {
 		id := strings.Clone(coverage.Routes[index])
 		handler := handlers[index]
+		var cryptoMetric *cryptoRouteMetrics
 		if declaration := cryptoRoutes[index]; declaration != nil {
+			cryptoMetric = &cryptoRouteMetrics{response: declaration.EncryptResponse}
 			// 只在已授权链内打开密文，并将认证明文交给原媒体检查和业务。
-			handler, err = cryptoRuntime.prepare(*declaration, route, handler)
+			handler, err = cryptoRuntime.prepare(*declaration, route, cryptoMetric, handler)
 			if err != nil {
 				return nil, err
 			}
+			if state.cryptoMetrics == nil {
+				state.cryptoMetrics = make(map[string]*cryptoRouteMetrics)
+			}
+			state.cryptoMetrics[id] = cryptoMetric
 		}
 		if config.Idempotency != nil {
 			handler = config.Idempotency.wrap(IdempotencyRoute{
@@ -220,7 +227,11 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		}
 		// 外层认证和授权先裁决，未放行请求不能占用同一身份的持久幂等记录。
 		// 每个包装只持有受检的固定模板，扫描器路径及用户参数不能扩展策略身份或Observe状态。
-		tree.Method(route.Method, route.Path, state.wrap(id, handler))
+		handler = state.wrap(id, handler)
+		if cryptoMetric != nil {
+			handler = cryptoMetric.wrap(handler)
+		}
+		tree.Method(route.Method, route.Path, handler)
 	}
 	// 独立路由树已经准备完成后复验并安装原登记域合同；未取得覆盖证据不得交付业务入口。
 	if _, err := state.policies.InstallCoverage(coverage); err != nil {

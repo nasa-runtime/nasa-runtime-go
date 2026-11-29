@@ -26,13 +26,24 @@ const (
 // - writer：本次真实 HTTP 响应出口。
 // - request：原已通过授权的实际 HTTP 请求。
 // - policy：启动时冻结的静态路由声明。
+// - stats：同一静态路由的原计数槽。
 // - next：现有媒体检查及业务入口。
 // 返回：占位明确后调用业务。拒绝路径不进入 handler，响应封装失败只交付固定诊断。
-func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, request *http.Request, policy ModernCryptoRoute, next http.Handler) {
+func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, request *http.Request, policy ModernCryptoRoute, stats *cryptoRouteMetrics, next http.Handler) {
 	config := state.config
 	now := time.Now()
 	ctx, cancel := context.WithTimeout(request.Context(), config.MaxRequestDuration)
 	defer cancel()
+	outcome := cryptoMetricFailure
+	exitedDecrypt := false
+	defer func() {
+		if !exitedDecrypt {
+			if outcome == cryptoMetricFailure && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				outcome = cryptoMetricTimeout
+			}
+			stats.recordDirection(ctx, cryptoMetricDecrypt, outcome, now)
+		}
+	}()
 	tenant := policy.FixedTenant
 	if tenant == "" {
 		security, accepted := SecurityFromContext(request.Context())
@@ -48,11 +59,13 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 		Target:      request.RequestURI,
 	}
 	if !route.valid() {
+		outcome = cryptoMetricRejected
 		writeModernCryptoProblem(writer, http.StatusBadRequest, modernCryptoInvalid)
 		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
 	}
 	if status := modernCryptoHeaderStatus(request.Header); status != 0 {
+		outcome = cryptoMetricRejected
 		writeModernCryptoProblem(writer, status, modernCryptoInvalid)
 		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
@@ -87,11 +100,13 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	if status != 0 {
 		writeModernCryptoRequestProblem(writer, status)
 		if status != http.StatusServiceUnavailable {
+			outcome = cryptoMetricRejected
 			state.observe(ctx, modernCryptoInvalidEvent, false)
 		}
 		return
 	}
 	if len(envelope.Ciphertext)-modernCryptoTagBytes > config.MaxRequestPlaintextBytes {
+		outcome = cryptoMetricRejected
 		writeModernCryptoProblem(writer, http.StatusRequestEntityTooLarge, modernCryptoSize)
 		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
@@ -102,6 +117,7 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	}
 	plaintext, proof, err := config.Keys.OpenRequest(envelope, route, now)
 	if err != nil {
+		outcome = cryptoMetricRejected
 		writeModernCryptoProblem(writer, http.StatusBadRequest, modernCryptoInvalid)
 		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
@@ -109,19 +125,23 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	defer clear(plaintext)
 	// 时间窗和原子占位必须晚于 AEAD 验证，未认证请求无权消耗业务请求标识。
 	if envelope.TimestampMillis < now.Add(-config.ClockPastWindow).UnixMilli() || envelope.TimestampMillis > now.Add(config.ClockFutureSkew).UnixMilli() {
+		outcome = cryptoMetricRejected
 		writeModernCryptoProblem(writer, http.StatusConflict, modernCryptoExpired)
 		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
 	}
-	if !state.claimModernCryptoRequest(ctx, writer, route, envelope) {
+	outcome = state.claimModernCryptoRequest(ctx, writer, route, envelope, stats)
+	if outcome != cryptoMetricSuccess {
 		return
 	}
 	if status := modernCryptoJSONStatus(plaintext, config.MaxJSONDepth); status != 0 {
+		outcome = cryptoMetricRejected
 		writeModernCryptoRequestProblem(writer, status)
 		state.observe(ctx, modernCryptoInvalidEvent, false)
 		return
 	}
 	if ctx.Err() != nil {
+		outcome = cryptoMetricFailure
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
 		return
 	}
@@ -134,10 +154,16 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 	business.Header.Del("Content-Length")
 	business.Header.Del("Content-Encoding")
 	business.Header.Set("Content-Type", "application/json")
+	stats.recordDirection(ctx, cryptoMetricDecrypt, cryptoMetricSuccess, now)
+	exitedDecrypt = true
 	if policy.EncryptResponse {
-		state.writeModernCryptoResponse(writer, business, proof, next)
+		state.writeModernCryptoResponse(writer, business, proof, stats, next)
 		return
 	}
+	start := time.Now()
+	defer func() {
+		stats.durations[cryptoMetricHandler].observe(time.Since(start))
+	}()
 	next.ServeHTTP(writer, business)
 }
 
@@ -206,14 +232,15 @@ func readModernCryptoRequest(ctx context.Context, writer http.ResponseWriter, re
 // - writer：本次请求的响应出口，仅用于固定拒绝。
 // - route：本次确立的受信租户及密钥域。
 // - envelope：已经认证的原明密文信封身份。
+// - stats：本路由实际占位结果的累积槽。
 // 返回：只有首次可靠占位及仍有效的总期限允许继续，未知时保留原占位并阻止业务。
-func (state *modernCryptoRuntimeState) claimModernCryptoRequest(ctx context.Context, writer http.ResponseWriter, route ModernCryptoRouteContext, envelope ModernCryptoEnvelope) bool {
+func (state *modernCryptoRuntimeState) claimModernCryptoRequest(ctx context.Context, writer http.ResponseWriter, route ModernCryptoRouteContext, envelope ModernCryptoEnvelope, stats *cryptoRouteMetrics) cryptoMetricOutcome {
 	config := state.config
 	claim, cancel := context.WithTimeout(ctx, config.ReplayTimeout)
 	defer cancel()
 	if claim.Err() != nil {
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
-		return false
+		return cryptoMetricFailure
 	}
 	fresh, err := config.Replay.Reserve(claim, ModernCryptoReplayKey{
 		TenantScope: route.TenantScope,
@@ -222,21 +249,33 @@ func (state *modernCryptoRuntimeState) claimModernCryptoRequest(ctx context.Cont
 		RequestID:   envelope.RequestID,
 	}, config.ReplayTTL)
 	if err != nil || claim.Err() != nil {
+		incrementAuthorization(&stats.replay[cryptoMetricBackendFailure])
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
 		state.observe(ctx, modernCryptoReplayEvent, false)
-		return false
+		if errors.Is(claim.Err(), context.DeadlineExceeded) {
+			return cryptoMetricTimeout
+		}
+		return cryptoMetricFailure
+	}
+	if fresh {
+		incrementAuthorization(&stats.replay[cryptoMetricFresh])
+	} else {
+		incrementAuthorization(&stats.replay[cryptoMetricDuplicate])
 	}
 	state.observe(ctx, modernCryptoReplayEvent, true)
 	// 同步恢复日志可能跨过总期限或原后端期限；保留原占位并阻止迟到业务进入。
 	if claim.Err() != nil {
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
-		return false
+		if errors.Is(claim.Err(), context.DeadlineExceeded) {
+			return cryptoMetricTimeout
+		}
+		return cryptoMetricFailure
 	}
 	if !fresh {
 		writeModernCryptoProblem(writer, http.StatusConflict, modernCryptoReplayed)
-		return false
+		return cryptoMetricRejected
 	}
-	return true
+	return cryptoMetricSuccess
 }
 
 // modernCryptoJSONStatus 业务作用：校验认证明文是一条有界深度的 JSON，不创建可放大的对象树。

@@ -1,6 +1,7 @@
 package naweb
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -24,13 +25,16 @@ type modernCryptoResponse struct {
 // - writer：实际网络出口。
 // - request：已通过身份、认证解密及重放的请求。
 // - proof：本次请求的原密钥及关联凭据。
+// - stats：同一静态路由的业务及加密阶段计数。
 // - next：处理解密后的原业务链。
 // 返回：交付同请求信封或固定故障。业务阻塞时保留密码与明文资源责任，直到实际返回。
-func (state *modernCryptoRuntimeState) writeModernCryptoResponse(writer http.ResponseWriter, request *http.Request, proof *ModernCryptoAuthenticatedRequest, next http.Handler) {
+func (state *modernCryptoRuntimeState) writeModernCryptoResponse(writer http.ResponseWriter, request *http.Request, proof *ModernCryptoAuthenticatedRequest, stats *cryptoRouteMetrics, next http.Handler) {
 	limits := state.config
-	healthy := false
+	outcome := cryptoMetricFailure
+	start := time.Now()
 	defer func() {
-		state.observe(request.Context(), modernCryptoResponseEvent, healthy)
+		state.observe(request.Context(), modernCryptoResponseEvent, outcome == cryptoMetricSuccess)
+		stats.recordDirection(request.Context(), cryptoMetricEncrypt, outcome, start)
 	}()
 	capture := &modernCryptoResponse{
 		header: make(http.Header),
@@ -41,12 +45,17 @@ func (state *modernCryptoRuntimeState) writeModernCryptoResponse(writer http.Res
 	}()
 	// 捕获器不提供 Flush、Hijack 和 Unwrap，业务的部分响应不能越过密码完成门禁。
 	completed := runModernCryptoHandler(capture, request, next)
+	stats.durations[cryptoMetricHandler].observe(time.Since(start))
+	start = time.Now()
 	if capture.status == 0 {
 		capture.WriteHeader(http.StatusOK)
 	}
 	status, payload := capture.status, capture.body
 	useBusinessHeaders := true
 	if !completed || capture.failed || request.Context().Err() != nil || modernCryptoJSONStatus(payload, limits.MaxJSONDepth) != 0 {
+		if errors.Is(request.Context().Err(), context.DeadlineExceeded) {
+			outcome = cryptoMetricTimeout
+		}
 		status = http.StatusServiceUnavailable
 		payload = []byte(`{"code":503,"msg":"安全服务暂不可用","data":null}`)
 		useBusinessHeaders = false
@@ -65,12 +74,22 @@ func (state *modernCryptoRuntimeState) writeModernCryptoResponse(writer http.Res
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
 		return
 	}
+	// 封装本身也可能跨过原期限，已生成的业务密文失去发布资格，连接只能收到固定失败。
+	if useBusinessHeaders && request.Context().Err() != nil {
+		if errors.Is(request.Context().Err(), context.DeadlineExceeded) {
+			outcome = cryptoMetricTimeout
+		}
+		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
+		return
+	}
 	// 先取得完整认证密文，再复制允许的业务头并发布实际绑定状态，不能透传旧实体摘要或长度。
 	if useBusinessHeaders {
 		copyModernCryptoResponseHeaders(writer.Header(), capture.frozen)
 	}
 	written := writeModernCryptoWire(writer, status, ModernCryptoMediaType, body)
-	healthy = useBusinessHeaders && written
+	if useBusinessHeaders && written {
+		outcome = cryptoMetricSuccess
+	}
 }
 
 // runModernCryptoHandler 业务作用：执行原业务并把 panic 收敛成上层可安全封装的固定故障。

@@ -176,6 +176,8 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 密码运行时通过 `nalog` 记录拒绝、容量、重放来源、响应和就绪状态，按固定事件域限频。日志不包含租户、`kid`、`rid`、目标路径、密文、业务明文或存储错误正文。重放后端的恢复以实际操作确认，日志等待超出原期限时保留已提交的占位，并阻止该请求进入业务。
 
+`AuthorizedHandler.ModernCryptoMetrics()` 可以把密码路由交给 `nametrics-core` 的统一出口。它提供最终 HTTP 结果、请求解密与响应加密结果、重放占位和各实际阶段耗时。标签只使用安装时确定的方法、路由模板和固定协议类别。只解密的路由仅公布请求方向。若全体路由超出出口容量，可用规范的 `METHOD 路由模板` 显式选择要导出的路由。
+
 ## 同目录 OpenAPI
 
 `NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。

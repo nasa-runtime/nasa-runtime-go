@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"nasa/nabase/httpclient"
 	"nasa/nabudget"
 )
 
@@ -188,6 +189,7 @@ func (t *HTTPTransport) Exchange(budget *nabudget.RequestBudget, method, route s
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Accept-Encoding", "identity")
+	request.Header.Set("User-Agent", httpclient.DefaultUserAgent)
 	if traceparent != "" {
 		request.Header.Set("traceparent", traceparent)
 	}

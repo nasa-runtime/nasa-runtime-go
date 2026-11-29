@@ -1,6 +1,6 @@
 # Saga 接入与运行边界
 
-Go 的 `nasaga-runtime` 是 HTTP 签名、Payload、Start/Get/Query/Audit client。它连接已有协调服务，不在本进程运行 Orchestrator、Participant、timer、SQL Store、Inbox 或 Outbox。
+Go 的 `nasaga-runtime` 通过签名 HTTP 请求连接 Saga 协调服务，支持原始 Payload、发起、查询、审计和实例管理。协调、定时推进和持久事务由部署的 Saga 服务承担。
 
 ## 架构与身份
 

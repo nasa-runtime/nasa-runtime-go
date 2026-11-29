@@ -249,11 +249,22 @@ func (c *HTTPClient) Get(budget *nabudget.RequestBudget, tenantID, sagaID, trace
 	if err != nil {
 		return Snapshot{}, err
 	}
+	return acceptInstanceSnapshot(budget, response, tenantID, sagaID)
+}
+
+// acceptInstanceSnapshot 业务作用：把当前 HTTP 响应绑定到发起请求的原实例，确认后才向业务交付事实。
+// 参数说明：
+// - budget：包括业务解码在内的原请求期限。
+// - response：传输完整读取的 HTTP 响应。
+// - tenantID：请求路径中的租户。
+// - sagaID：请求路径中的实例。
+// 返回：完整且身份一致的快照。无可核对结果或期限已经结束时保留 Unknown。
+func acceptInstanceSnapshot(budget *nabudget.RequestBudget, response HTTPResponse, tenantID, sagaID string) (Snapshot, error) {
 	if !jsonResponse(response) || !validJSONDocument(response.body) {
 		return Snapshot{}, httpUnknownFailure(response.status, ErrSnapshot)
 	}
 	snapshot, err := decodeSnapshot(response.body)
-	// 跨租户或其它实例的合法文档也不能作为本次读取结果公开。
+	// 跨租户或其它实例的成功文档不能用于确认本次请求结果。
 	if err != nil || snapshot.TenantID != tenantID || snapshot.SagaID != sagaID {
 		return Snapshot{}, httpUnknownFailure(response.status, ErrSnapshot)
 	}

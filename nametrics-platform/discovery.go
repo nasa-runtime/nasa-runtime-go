@@ -107,7 +107,7 @@ func NewDiscoveryPlan(options DiscoveryOptions) (*DiscoveryPlan, error) {
 	}
 	switch options.Mode {
 	case DiscoveryDockerDNS:
-		if options.Port == 0 || !validPlatformDNS(options.DockerDNS) || options.Bearer && !validTokenFile(options.TokenFile) {
+		if options.Port == 0 || !validPlatformDNS(options.DockerDNS) || options.Bearer && !validPlatformFile(options.TokenFile) {
 			return nil, ErrInvalid
 		}
 	case DiscoveryKubernetes:
@@ -269,11 +269,11 @@ func validDiscoveryPath(value string) bool {
 		!strings.ContainsAny(value, "?#{}*") && !strings.ContainsFunc(value, unicode.IsControl)
 }
 
-// validTokenFile 业务作用：限制抓取 Bearer 引用为平台运行环境中的明确绝对文件路径。
+// validPlatformFile 业务作用：限制平台材料或托管文件引用为运行环境中的明确绝对路径。
 // 参数说明：
-// - value：Prometheus 可读的凭据文件位置。
+// - value：宿主显式授予的文件位置。
 // 返回：合法字面绝对路径时成功，不调用本地文件系统。
-func validTokenFile(value string) bool {
+func validPlatformFile(value string) bool {
 	if !path.IsAbs(value) || len(value) > 4096 || strings.ContainsFunc(value, unicode.IsControl) {
 		return false
 	}

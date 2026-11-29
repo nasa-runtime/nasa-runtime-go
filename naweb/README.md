@@ -196,6 +196,10 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 HTTP 端点在 `AuthorizedRoute.LegacyRSA` 引用 `NewLegacyRSARuntime` 构造的运行时。运行时持有固定算法和共享资源预算，授权后才解码。同一方法和路径只能声明一种密码协议。配套 OpenAPI 按实际算法描述 `data` 和 `aes`，并保留业务 DTO 引用。
 
+### 可信历史入口
+
+历史路由可显式设置 `DisableHeader`。宿主在公网边界剥离同名头部，在验证受控入口后调用 `ContextWithTrustedCryptoIngress`，并由该入口按需写入约定值。原授权通过且入口证明和头部摘要同时匹配时，当前请求使用明文业务链。缺少头部时继续原密码合同，有头部但验证失败时拒绝处理。匹配凭据在进入业务前移除。公开 OpenAPI 描述默认密码传输。
+
 ## 同目录 OpenAPI
 
 `NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。

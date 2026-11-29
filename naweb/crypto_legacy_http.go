@@ -26,12 +26,14 @@ type LegacyAESRuntimeConfig = LegacyCryptoRuntimeConfig
 type LegacyAESRoute struct {
 	Runtime         *LegacyAESRuntime
 	EncryptResponse bool
+	DisableHeader   *LegacyDisableHeaderCondition
 }
 
 // LegacyRSARoute 显式为一个 HTTP 路由声明旧 RSA 或 RSA_AES 请求和响应方向。
 type LegacyRSARoute struct {
 	Runtime         *LegacyRSARuntime
 	EncryptResponse bool
+	DisableHeader   *LegacyDisableHeaderCondition
 }
 
 // LegacyAESRuntime 持有共享容量和显式配置的旧 AES 密钥候选。
@@ -56,6 +58,7 @@ type legacyCryptoRuntimeState struct {
 type legacyCryptoRoute struct {
 	state           *legacyCryptoRuntimeState
 	encryptResponse bool
+	disable         *legacyDisableHeaderState
 }
 
 // DefaultLegacyAESRuntimeConfig 返回旧 AES 兼容的默认端点预算。
@@ -162,19 +165,38 @@ func freezeLegacyCryptoRoute(route AuthorizedRoute) (*legacyCryptoRoute, error) 
 		if aes.Runtime == nil || aes.Runtime.state == nil {
 			return nil, ErrLegacyCryptoConfig
 		}
-		return &legacyCryptoRoute{
+		declaration := &legacyCryptoRoute{
 			state:           aes.Runtime.state,
 			encryptResponse: aes.EncryptResponse,
-		}, nil
+		}
+		return declaration.withDisableHeader(aes.DisableHeader)
 	}
 	rsa := route.LegacyRSA
 	if rsa.Runtime == nil || rsa.Runtime.state == nil {
 		return nil, ErrLegacyCryptoConfig
 	}
-	return &legacyCryptoRoute{
+	declaration := &legacyCryptoRoute{
 		state:           rsa.Runtime.state,
 		encryptResponse: rsa.EncryptResponse,
-	}, nil
+	}
+	return declaration.withDisableHeader(rsa.DisableHeader)
+}
+
+// withDisableHeader 固定本路由原可信条件句柄。
+//
+// 业务作用：使应用发布的条件和授权路由一起冻结，禁止调用方重新赋值已发布条件。
+// 参数说明:
+//   - condition：可选的宿主显式可信条件。
+//
+// 返回：返回完整的路由声明，提供了空句柄时拒绝。
+func (route *legacyCryptoRoute) withDisableHeader(condition *LegacyDisableHeaderCondition) (*legacyCryptoRoute, error) {
+	if condition != nil {
+		if condition.state == nil {
+			return nil, ErrLegacyCryptoConfig
+		}
+		route.disable = condition.state
+	}
+	return route, nil
 }
 
 // prepare 将历史密码计划绑定到原 HTTP 业务入口。
@@ -202,6 +224,18 @@ func (policy legacyCryptoRoute) prepare(route Route, next http.Handler) (http.Ha
 		return nil, ErrLegacyCryptoConfig
 	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if policy.disable != nil {
+			// 只有进入原授权链之后才核对可信入口，条件不改变其它请求的加密方向。
+			plain, err := policy.disable.evaluate(request)
+			if err != nil {
+				writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
+				return
+			}
+			if plain != nil {
+				next.ServeHTTP(writer, plain)
+				return
+			}
+		}
 		state.serve(writer, request, policy.encryptResponse, next)
 	}), nil
 }

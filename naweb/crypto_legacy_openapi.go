@@ -75,6 +75,7 @@ type legacyCryptoOpenAPIFact struct {
 	enabled   bool
 	algorithm legacyCryptoAlgorithm
 	duplex    bool
+	trusted   *legacyDisableHeaderState
 }
 
 // legacyCryptoFact 从已冻结路由取得历史协议的算法和传输方向。
@@ -92,6 +93,7 @@ func legacyCryptoFact(route *legacyCryptoRoute) legacyCryptoOpenAPIFact {
 		enabled:   true,
 		algorithm: route.state.protocol.active.algorithm,
 		duplex:    route.encryptResponse,
+		trusted:   route.disable,
 	}
 }
 

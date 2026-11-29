@@ -103,6 +103,10 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 			legacy := *declared
 			runtime := *legacy.Runtime
 			legacy.Runtime = &runtime
+			if legacy.DisableHeader != nil {
+				condition := *legacy.DisableHeader
+				legacy.DisableHeader = &condition
+			}
 			options.Routes[index].LegacyAES = &legacy
 		}
 		if declared := options.Routes[index].LegacyRSA; declared != nil {
@@ -113,6 +117,10 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 			legacy := *declared
 			runtime := *legacy.Runtime
 			legacy.Runtime = &runtime
+			if legacy.DisableHeader != nil {
+				condition := *legacy.DisableHeader
+				legacy.DisableHeader = &condition
+			}
 			options.Routes[index].LegacyRSA = &legacy
 		}
 		if declared := options.Routes[index].Crypto; declared != nil {

@@ -150,7 +150,7 @@ func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam, key, uploa
 			}
 			data = b
 		} else {
-			b, err := s3.readDiskChunk(ctx, key, uploadID, pe.number)
+			b, err := s3.readDiskChunk(ctx, key, uploadID, pe)
 			if err != nil {
 				return err
 			}

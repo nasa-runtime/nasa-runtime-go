@@ -54,6 +54,7 @@ func DefaultS3Config() S3Config {
 type partETag struct {
 	number int32
 	etag   string
+	disk   chunkConfEntry
 }
 
 // NasaAwsS3 使用宿主提供的 S3 客户端、分片缓存与本地暂存发布对象。
@@ -120,15 +121,15 @@ func (a *NasaAwsS3) Init() error {
 		return ioErr("打开 S3 暂存根失败: %v", err)
 	}
 	defer root.Close()
-	if entries, err := chunkConfRead(root); err != nil {
+	entries, err := chunkConfRead(root)
+	if err != nil {
 		// 读取失败时保留原目录，启动期间不能从部分登记推导回收资格。
 		return err
-	} else {
-		for name, expireAt := range entries {
-			if validS3DiskChunkName(name) {
-				// 只恢复受管文件名及原期限，旧路径留由宿主对账。
-				a.spawnCleanup(name, expireAt)
-			}
+	}
+	for name, entry := range entries {
+		if entry.Generation != "" {
+			// 只有持久登记的代次可以恢复清理，旧期限留由宿主对账。
+			a.spawnCleanup(name, entry)
 		}
 	}
 	return nil
@@ -182,11 +183,11 @@ func (a *NasaAwsS3) putObject(ctx context.Context, key string, body []byte) erro
 // spawnCleanup 业务作用：在分片保留期结束时回收本地磁盘空间及其过期登记。
 // 参数说明：
 // - name：等待回收的受管分片名称。
-// - expireAt：已持久登记的 Unix 毫秒到期时刻。
+// - entry：含原到期时刻和代次的持久登记。
 // 返回：异步任务到期时尝试删除文件和登记。
-func (a *NasaAwsS3) spawnCleanup(name string, expireAt int64) {
-	time.AfterFunc(time.Until(time.UnixMilli(expireAt)), func() {
-		a.removeChunkNow(context.Background(), name, expireAt)
+func (a *NasaAwsS3) spawnCleanup(name string, entry chunkConfEntry) {
+	time.AfterFunc(time.Until(time.UnixMilli(entry.ExpiresAt)), func() {
+		a.removeChunkNow(context.Background(), name, entry, true)
 	})
 }
 
@@ -194,10 +195,11 @@ func (a *NasaAwsS3) spawnCleanup(name string, expireAt int64) {
 // 参数说明：
 // - ctx：进入实际登记独占区的期限。
 // - name：无需继续保留的受管分片名称。
-// - expireAt：异步任务取得的原期限，显式合并清理传 0。
+// - expected：取得清理责任时观察的原代次。
+// - expired：为 true 时还须复验原到期时刻。
 // 返回：删除已登记的分片并提交登记变更；任何冲突或错误保留尚可核对的记录。
-func (a *NasaAwsS3) removeChunkNow(ctx context.Context, name string, expireAt int64) {
-	if !validS3DiskChunkName(name) {
+func (a *NasaAwsS3) removeChunkNow(ctx context.Context, name string, expected chunkConfEntry, expired bool) {
+	if expected.Generation == "" || !validS3DiskChunkName(name) {
 		return
 	}
 	root, err := os.OpenRoot(a.s3.ChunkPath)
@@ -211,12 +213,11 @@ func (a *NasaAwsS3) removeChunkNow(ctx context.Context, name string, expireAt in
 	}
 	defer lock.Close()
 	entries, err := chunkConfRead(root)
-	deadline := entries[name]
-	// 旧计时器必须重新验证实际登记，避免在新期限已经生效后回收其材料。
-	if err != nil || deadline == 0 || (expireAt != 0 && (deadline != expireAt || time.Now().UnixMilli() < deadline)) {
+	// 清理只兑现已取得的原代次责任，后来发布的同名材料不会被旧任务删除。
+	if err != nil || entries[name] != expected || (expired && time.Now().UnixMilli() < expected.ExpiresAt) {
 		return
 	}
-	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := retireS3DiskChunk(root, name, expected); err != nil {
 		return
 	}
 	// 删除在登记提交前完成，写入中断时可按同名缺席安全重试。
@@ -433,6 +434,12 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 		})
 	}
 
+	if !a.config.ChunkDataCache {
+		// 在发出不可逆的远端完成前冻结本次派生及清理所用的磁盘代次。
+		if err := a.diskMergeEntries(ctx, key, uploadID, parts); err != nil {
+			return "", err
+		}
+	}
 	_, err = a.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket:          aws.String(a.s3.BucketName),
 		Key:             aws.String(key),
@@ -509,7 +516,7 @@ func (a *NasaAwsS3) cleanupMergedData(ctx context.Context, filename, key, upload
 		_ = a.store.Del(ctx, filename+"_data")
 	} else {
 		for _, pe := range parts {
-			a.removeChunkNow(ctx, a.diskChunkName(key, uploadID, pe.number), 0)
+			a.removeChunkNow(ctx, a.diskChunkName(key, uploadID, pe.number), pe.disk, false)
 		}
 	}
 }

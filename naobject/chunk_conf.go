@@ -1,11 +1,63 @@
 package naobject
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
+
+	jsonv2 "github.com/go-json-experiment/json"
 )
+
+type chunkConfEntry struct {
+	ExpiresAt  int64  `json:"expires_at"`
+	Generation string `json:"generation"`
+	SHA256     string `json:"sha256"`
+}
+
+// MarshalJSON 业务作用：保留旧登记的原期限，新登记同时写入物理代次及正文摘要。
+// 参数说明: 无。
+// 返回：同一登记记录的 JSON 表达，供原子替换时编码。
+func (entry chunkConfEntry) MarshalJSON() ([]byte, error) {
+	if entry.Generation == "" {
+		return json.Marshal(entry.ExpiresAt)
+	}
+	type record chunkConfEntry
+	return json.Marshal(record(entry))
+}
+
+// decodeChunkConfEntry 业务作用：区分旧期限提示与携带文件回收资格的完整登记。
+// 参数说明：
+// - name：持久登记的分片名称。
+// - raw：对应记录的完整 JSON 值。
+// 返回：旧期限仍可供核对，新布局缺少任何身份字段或采用无效片名时拒绝。
+func decodeChunkConfEntry(name string, raw json.RawMessage) (chunkConfEntry, error) {
+	var former int64
+	if err := json.Unmarshal(raw, &former); err == nil && former > 0 {
+		return chunkConfEntry{ExpiresAt: former}, nil
+	}
+	var entry chunkConfEntry
+	if err := jsonv2.Unmarshal(raw, &entry, jsonv2.RejectUnknownMembers(true)); err != nil ||
+		entry.ExpiresAt <= 0 || !validS3DiskChunkName(name) ||
+		!validChunkConfDigest(entry.Generation) || !validChunkConfDigest(entry.SHA256) {
+		return chunkConfEntry{}, chunkErr("S3 暂存登记缺少有效期限或文件身份")
+	}
+	return entry, nil
+}
+
+// validChunkConfDigest 业务作用：确保持久代次和正文摘要只有一种无路径语义的表示。
+// 参数说明：
+// - value：登记中的固定长度十六进制值。
+// 返回：规范的小写 SHA-256 长度表示时为真。
+func validChunkConfDigest(value string) bool {
+	if len(value) != sha256.Size*2 {
+		return false
+	}
+	raw, err := hex.DecodeString(value)
+	return err == nil && hex.EncodeToString(raw) == value
+}
 
 const (
 	confFile          = "chunk_conf"
@@ -17,8 +69,8 @@ const (
 // 参数说明：
 // - root：宿主持有的物理暂存根。
 // 返回：登记文件缺失时返回空表；文件不完整、被替换或超限时返回错误。
-func chunkConfRead(root *os.Root) (map[string]int64, error) {
-	entries := make(map[string]int64)
+func chunkConfRead(root *os.Root) (map[string]chunkConfEntry, error) {
+	entries := make(map[string]chunkConfEntry)
 	before, err := root.Lstat(confFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return entries, nil
@@ -46,14 +98,18 @@ func chunkConfRead(root *os.Root) (map[string]int64, error) {
 	for decoder.More() {
 		key, err := decoder.Token()
 		name, valid := key.(string)
-		if err != nil || !valid || name == "" || entries[name] != 0 || len(entries) >= maxChunkConfParts {
+		if err != nil || !valid || name == "" || entries[name].ExpiresAt != 0 || len(entries) >= maxChunkConfParts {
 			return nil, chunkErr("S3 暂存登记键重复、无效或超量")
 		}
-		var deadline int64
-		if err := decoder.Decode(&deadline); err != nil || deadline <= 0 {
-			return nil, chunkErr("S3 暂存登记期限无效")
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return nil, chunkErr("S3 暂存登记记录不完整")
 		}
-		entries[name] = deadline
+		entry, err := decodeChunkConfEntry(name, raw)
+		if err != nil {
+			return nil, err
+		}
+		entries[name] = entry
 	}
 	if end, err := decoder.Token(); err != nil || end != json.Delim('}') {
 		return nil, chunkErr("S3 暂存登记缺少结束标记")
@@ -69,7 +125,7 @@ func chunkConfRead(root *os.Root) (map[string]int64, error) {
 // - root：当前持有独占锁的物理暂存根。
 // - entries：同一物理登记读取并应用完整变更后的记录。
 // 返回：文件内容和目录均同步后确认；替换后的同步失败保留当前文件供重查。
-func chunkConfWrite(root *os.Root, entries map[string]int64) error {
+func chunkConfWrite(root *os.Root, entries map[string]chunkConfEntry) error {
 	if len(entries) > maxChunkConfParts {
 		return chunkErr("S3 暂存登记片数达到上限")
 	}

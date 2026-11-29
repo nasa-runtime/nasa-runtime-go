@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"nasa/nabase/httpclient"
+	"nasa/natelemetry"
 )
 
 // HTTPClientsInitializer 是应用命名 HTTPS 资源的固定初始化器名称。
@@ -19,8 +20,8 @@ var ErrHTTPClientTarget = errors.New("napp: request must use named HTTPS origin"
 
 // ManagedHTTPClient 在原应用内使用一个确定的名字，每次请求从配置发布槽重新选定整代资源。
 type ManagedHTTPClient struct {
-	gate   *Gate
-	handle Handle[managedHTTPBinding]
+	application *Application
+	handle      Handle[managedHTTPBinding]
 }
 
 // ManagedHTTPRequest 描述单次调用的 HTTP 方法、同源路径、可选头部和有界正文。
@@ -109,8 +110,8 @@ func (a *Application) HTTPClient(name string) (*ManagedHTTPClient, error) {
 		return nil, err
 	}
 	return &ManagedHTTPClient{
-		gate:   a.gate,
-		handle: handle,
+		application: a,
+		handle:      handle,
 	}, nil
 }
 
@@ -128,34 +129,41 @@ func LookupHTTPClient(scope *Scope, name string) (*ManagedHTTPClient, error) {
 		return nil, err
 	}
 	return &ManagedHTTPClient{
-		gate:   scope.gate,
-		handle: handle,
+		application: scope.directory.application,
+		handle:      handle,
 	}, nil
 }
 
-// Request 业务作用：在原应用真实借用与单次配置选代责任下执行一次同源 HTTPS 请求，返回完整远端事实。
+// Request 业务作用：在原应用借用、同代记录器与单次配置选代责任下执行一次同源 HTTPS 请求。
 // 参数说明：
-// - ctx：单次请求的取消和总期限，可传入更早的上游预算。
+// - ctx：单次请求的取消和总期限，可传入更早的上游预算和有效父链路。
 // - input：明确的方法和路径；请求返回前不得并发修改业务头和正文。
 // 返回：有界响应和实际配置视图，非 2xx 状态也可作为完整响应返回。传输取消或错误不证明远端没有执行。
 func (c *ManagedHTTPClient) Request(ctx context.Context, input ManagedHTTPRequest) (*ManagedHTTPResponse, error) {
-	if c == nil || c.gate == nil {
+	if c == nil || c.application == nil {
 		return nil, ErrClosed
 	}
 	var response *ManagedHTTPResponse
 	err := c.handle.Use(ctx, func(binding managedHTTPBinding) error {
 		// 准入时已经持有可排干的原应用借用，关闭后不能开始任何新选代或网络操作。
-		if err := c.gate.Admit(func() error {
-			return nil
-		}); err != nil {
+		recorder, release, err := c.application.admitOutboundTelemetry(ctx)
+		if err != nil {
 			return err
 		}
-		return binding.store.useConfigRequest(ctx, func(view *ConfigReadView, generation *configRequestGeneration) error {
+		if release != nil {
+			// 停机时同代出口继续接收已准入请求的终态，须等正文、跨度及选代责任实际结束。
+			defer release()
+		}
+		callContext := ctx
+		if recorder != (natelemetry.SpanRecorder{}) {
+			callContext = natelemetry.WithSpanRecorder(ctx, recorder)
+		}
+		return binding.store.useConfigRequest(callContext, func(view *ConfigReadView, generation *configRequestGeneration) error {
 			client, found := generation.http[binding.name]
 			if !found {
 				return ErrResourceMissing
 			}
-			result, err := client.request(ctx, input)
+			result, err := client.request(callContext, input)
 			if err != nil {
 				return err
 			}

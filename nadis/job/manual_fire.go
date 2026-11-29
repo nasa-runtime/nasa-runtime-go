@@ -28,7 +28,7 @@ type manualFirePlan struct {
 
 // ManualFire 业务作用：在原冻结运行参数与来源内，以调用方requestId幂等创建普通Run、派发消息和可见性索引。
 // 参数说明：
-// - ctx：存活且剩余期限最多30秒的调用，未知写入继续保留责任直到真实命令、解释与日志退出。
+// - ctx：存活且剩余期限最多30秒的调用，链路只用于已确认回执的日志关联，未知写入保留到真实收尾。
 // - definition：来自原私有Keyspace的完整冻结定义，当前持久修订、摘要与派发合同必须仍一致。
 // - requestID：共同规范请求名，同来源、namespace和任务内稳定派生同一runId。
 // - payload：已冻结的合法载荷，Schema和codec须匹配定义，大小须在原运行参数上限内。
@@ -81,7 +81,7 @@ func (p *RuntimeProfile) ManualFire(ctx context.Context, definition *Definition,
 			_ = recover()
 			result, err = ManualFireResult{}, ErrManualFireUnknown
 		}
-		s.observeManualFire(result, err)
+		s.observeManualFire(ctx, result, err)
 	}()
 	if decision := s.manualBusy.Recovery(); decision.Emit {
 		jobLogger.Info(

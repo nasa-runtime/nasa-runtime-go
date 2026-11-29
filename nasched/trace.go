@@ -22,10 +22,10 @@ func (s *Scheduler) runTracedTask(ctx context.Context, task *managedTask, schedu
 		if err == nil {
 			defer span.Finish(0)
 			ctx = natelemetry.WithSpanRecorder(ctx, recorder)
-			return task.run(natelemetry.WithTraceContext(ctx, span.Context()))
+			return task.runWithBudget(natelemetry.WithTraceContext(ctx, span.Context()))
 		}
 	}
-	return task.run(natelemetry.WithTraceContext(ctx, natelemetry.NewRoot(false)))
+	return task.runWithBudget(natelemetry.WithTraceContext(ctx, natelemetry.NewRoot(false)))
 }
 
 // scheduledSpanOptions 业务作用：保留排队前的计划身份，并把已存在的长任务名称限制在导出合同内。

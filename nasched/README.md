@@ -12,6 +12,8 @@
 
 `SchedulerOptions.Recorder` 接收 `RunEvent`，按同一任务 ID、节点和 `FireAtMS` 关联实际开始与结束。跳过的拍点只报告 `RunSkipped` 及有限原因。cron 的 ID 包含表达式和固定时区。事件不传递正文或错误文本，记录器须并发安全并及时返回。可用 `NewCompositeRecorder` 按固定顺序分发，每个观察者的 panic 独立隔离。
 
+使用 `RegisterWithOptions` 时可设置 `TaskOptions.Timeout`。正值从正文实际开始计算，零值沿用原调度取消范围。期限到达会取消该次上下文。即使任务迟到返回成功，本次仍报告超时。分区次序、接纳容量和最终事件一直保留到正文真实退出。
+
 ## 调度语义
 
 | 类型 | 配置 | 执行与过载 |

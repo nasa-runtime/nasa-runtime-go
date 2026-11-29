@@ -35,6 +35,7 @@ type managedTask struct {
 	identity   string
 	run        func(context.Context) error
 	leader     LeaderGate
+	timeout    time.Duration
 	mode       string
 	initial    time.Duration
 	period     time.Duration
@@ -136,19 +137,19 @@ func NewSchedulerWithOptions(runner *napart.Runner, maximum int, options Schedul
 // 返回：成功登记；重名、超出容量、已经启动或配置非法时拒绝。
 // FixedRate 的零 MaxInFlight 使用 Runner 总容量；Cron 的单任务并发上限为一。
 func (s *Scheduler) Register(name, key string, schedule Schedule, task func(context.Context) error) error {
-	return s.registerTask(name, key, schedule, task, nil)
+	return s.RegisterWithOptions(name, key, schedule, task, TaskOptions{})
 }
 
-// registerTask 业务作用：共同冻结实际计划、同分区顺序域和当前任务的领导资格来源。
+// RegisterWithOptions 业务作用：冻结计划、顺序域、领导来源和实际正文的独立执行期限。
 // 参数说明：
 // - name：本实例唯一的任务名。
 // - key：交给 Runner 的分区路由键。
 // - schedule：四种受支持的值计划。
 // - task：只有取得真实执行资格才能开始的正文。
-// - leader：已选定的分组或默认门禁，普通本地任务使用 nil。
+// - options：是否要求领导资格、选择的组及真实正文开始后的超时。
 // 返回：完整登记成功。无效输入、重名、容量耗尽或已启动时拒绝。
-func (s *Scheduler) registerTask(name, key string, schedule Schedule, task func(context.Context) error, leader LeaderGate) error {
-	if name == "" || schedule == nil || task == nil {
+func (s *Scheduler) RegisterWithOptions(name, key string, schedule Schedule, task func(context.Context) error, options TaskOptions) error {
+	if name == "" || schedule == nil || task == nil || options.Timeout < 0 {
 		s.observeRegistration("invalid_task")
 		return errors.New("nasched: invalid task")
 	}
@@ -157,13 +158,23 @@ func (s *Scheduler) registerTask(name, key string, schedule Schedule, task func(
 		s.observeRegistration("invalid_schedule")
 		return err
 	}
+	if options.Leader {
+		compiled.leader = s.options.GroupLeaders[options.Group]
+		if compiled.leader == nil {
+			compiled.leader = s.options.DefaultLeader
+		}
+		if compiled.leader == nil {
+			s.observeRegistration("leader_gate_missing")
+			return ErrLeaderGate
+		}
+	}
 	compiled.key = key
 	compiled.identity = name
 	if value, ok := schedule.(Cron); ok && compiled.cron != nil {
 		compiled.identity = name + "|cron|" + value.Expr + "|" + compiled.cron.Location.String()
 	}
 	compiled.run = task
-	compiled.leader = leader
+	compiled.timeout = options.Timeout
 	compiled.stats.Name = name
 	s.mu.Lock()
 	if s.started || s.stopped {

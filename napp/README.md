@@ -1588,6 +1588,8 @@ context.Canceled记为INFO，context.DeadlineExceeded记为WARN；未知包装�
 
 通过 `SchedulingOptions.Recorder` 接收本代任务的开始、结束和跳过事实。事件携带已配置的 `node_id` 和原计划触发时刻，便于关联各阶段。记录函数需要及时返回，应用按实际退出等待已接纳的观察责任。
 
+`ScheduledTask.Timeout` 可以给单项正文设置独立期限。等待应用开放或在 Runner 排队的时间不占此期限。任务须使用收到的上下文处理取消，应用在实际退出后才归还对应工作和依赖。
+
 通过 `ConfigSnapshot.SchedulingPlan(ctx)` 读取 `scheduling`，将计划传给 `SchedulingOptions.Plan`。默认模式为 `local`。使用 `cluster: leader` 时必须提供 `leader_key`，`leader_period_ms` 默认 1000，`redis_ref` 默认 `default`。可指定 `SchedulingOptions.RedisOwner` 选择已经装配的 Redis 组件。可选 `node_id` 用于识别当前运行快照。把计划放入 `FileConfigRequestStartupResources.Scheduling` 后，修改该段配置需要重启应用。
 
 把 `ScheduledTask.Leader` 设为 true 可要求当前本地租约才执行。普通任务仍按本地计划运行。选主复用指定来源及共享锁前缀，新实例可以在等待租约时启动。停止时先撤销调度受理，已开始的任务真实退出后再退位并归还原 Redis 来源。跨节点同拍去重和排他写需要独立的持久权威。

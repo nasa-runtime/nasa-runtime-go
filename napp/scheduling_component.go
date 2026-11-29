@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"nasa/nadis"
 	"nasa/napart"
@@ -23,6 +24,7 @@ type ScheduledTask struct {
 	Run      func(context.Context) error
 	Leader   bool
 	Group    string
+	Timeout  time.Duration
 }
 
 // SchedulingOptions 声明本应用拥有的调度任务、有限执行资源及选主计划。
@@ -204,12 +206,11 @@ func (o *applicationSchedulingOwner) start(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if task.Leader {
-			err = scheduler.RegisterLeader(task.Name, task.Key, task.Group, task.Schedule, task.Run)
-		} else {
-			err = scheduler.Register(task.Name, task.Key, task.Schedule, task.Run)
-		}
-		if err != nil {
+		if err := scheduler.RegisterWithOptions(task.Name, task.Key, task.Schedule, task.Run, nasched.TaskOptions{
+			Leader:  task.Leader,
+			Group:   task.Group,
+			Timeout: task.Timeout,
+		}); err != nil {
 			return errors.Join(ErrSchedulingPlan, err)
 		}
 	}

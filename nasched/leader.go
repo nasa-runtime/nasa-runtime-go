@@ -30,15 +30,10 @@ type SchedulerOptions struct {
 // - task：取得当次本地资格后启动的业务正文。
 // 返回：完整登记成功。分组和默认门禁都不可用时拒绝，不把任务降为本地执行。
 func (s *Scheduler) RegisterLeader(name, key, group string, schedule Schedule, task func(context.Context) error) error {
-	gate := s.options.GroupLeaders[group]
-	if gate == nil {
-		gate = s.options.DefaultLeader
-	}
-	if gate == nil {
-		s.observeRegistration("leader_gate_missing")
-		return ErrLeaderGate
-	}
-	return s.registerTask(name, key, schedule, task, gate)
+	return s.RegisterWithOptions(name, key, schedule, task, TaskOptions{
+		Leader: true,
+		Group:  group,
+	})
 }
 
 // allows 业务作用：观察当前拍点的真实本地资格，门禁异常时保护业务执行。

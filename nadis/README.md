@@ -33,6 +33,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 | --- | --- | --- |
 | 显式 Pipeline | `NewPipeline`、`Session.Execute`、`Ticket.Result` | 先登记、再执行、最后取结果；Pipeline 不提供数据库式原子事务 |
 | 自动微批 | `NewAutoPipeline`、`Submit`、`Close` | 合并网络发送，容量和停机语义以 [实现](autopipeline.go) 为准；不是持久任务 |
+| 普通 Stream 发布 | `PublishStream`、`PublishStreamDefault`、`PublishStreamMany`、`Session.PublishStreamEvent` | 物理字段名是业务事件，JSON 信封仅含 `topic` 与 `data`。多事件同条目保留顺序与重复字段 |
 | 普通锁 | `NewLocker`、`Acquire`、`WithLock` | 共享 holder、续租和条件释放；Redis 故障保留持有未知 |
 | 选主 | `Elect`、`RunIfLeaderCancellable` | 协作取消不撤销已经提交的外部写入 |
 | Pub/Sub | `Subscribe`、`PSubscribe`、`Publish` | 非持久广播，断线与接收过载可能丢失 |
@@ -175,6 +176,12 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 普通 `Lock.FencingToken()` 的本地编号不等同于数据源认可的持久 fence。`StillHeld` 的 Unknown 不能被解释为继续写入的授权。外部系统必须自行验证任期或使用稳定业务幂等身份。
 
 普通锁与分区 `LockGuard` 是不同实现。后者共享持续释放责任，普通锁释放响应未知时远端占用可能直到 TTL 才消失。租期和续租不能保证进程暂停期间没有第二个持有者。
+
+## 普通 Redis Stream 事件
+
+`PublishStream(ctx, client, stream, event, message)` 追加事件信封，`PublishStreamDefault` 使用 `msg` 事件。 `PublishStreamMany` 先验证和编码全部字段，再追加同一条目。返回经过校验的完整 Redis Stream ID。可选 `Session.PublishStreamEvent` 将同一信封加入显式批次，经 `Execute` 后用票据读取 ID。业务负载须能编码成非 null JSON，发送后失去回执时保留结果未知。
+
+已有的 `Session.PublishStream` 使用固定 `data` 字段，信封内含事件名，供基于 `data` 字段的使用方继续写入。选择与消费端一致的字段协议。
 
 ## 生命周期与观测
 

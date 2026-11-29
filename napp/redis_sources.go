@@ -349,7 +349,25 @@ func (o *redisSourcesOwner) close() error {
 // - action：同步业务回调。
 // 返回：原业务错误，或启动中、停止、缺名、取消等明确拒绝结果。
 func (o *redisSourcesOwner) Use(ctx context.Context, name string, action func(redis.Cmdable) error) error {
-	if ctx == nil || action == nil {
+	if action == nil {
+		return ErrResourceUseInvalid
+	}
+	return o.useClient(ctx, name, func(client redis.UniversalClient) error {
+		return action(redisCommandView{Cmdable: client})
+	})
+}
+
+// useClient 保持原应用门禁并向内部适配器借用同一实际 Redis 来源。
+//
+// 业务作用：使需要原 SDK 命令选项的内部组件也由同一应用负责实际退出，原客户端关闭权不移交。
+// 参数说明:
+//   - ctx：本次调用的原上下文及期限。
+//   - name：原登记表中的确切来源名称。
+//   - action：同步内部调用，不保存客户端用于后来操作。
+//
+// 返回：同一物理来源的实际结果，或在装配和生命周期门禁内拒绝。
+func (o *redisSourcesOwner) useClient(ctx context.Context, name string, action func(redis.UniversalClient) error) error {
+	if ctx == nil {
 		return ErrResourceUseInvalid
 	}
 	if err := ctx.Err(); err != nil {
@@ -370,5 +388,5 @@ func (o *redisSourcesOwner) Use(ctx context.Context, name string, action func(re
 		return err
 	}
 	defer o.calls.Done()
-	return action(redisCommandView{Cmdable: client})
+	return action(client)
 }

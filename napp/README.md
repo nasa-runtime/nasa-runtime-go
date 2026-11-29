@@ -360,6 +360,8 @@ redis_pipelines:
 
 `NewRedisRateLimitProvider` 从调用方明确选择的 Redis 客户端和 `RedisRateLimitOptions.Namespace` 建立共享配额。多个副本使用同一物理 Redis、命名空间和主体时共用同一个窗口。`Check` 从首次命中开启窗口，拒绝请求同样计数。超额时携带剩余等待建议。主体应由宿主验证，API 密钥等敏感凭据在调用前应摘要。
 
+受管组件在准备期通过 `LookupRedisRateLimitProvider` 指定所依赖的 `RedisSources` 组件及其确切来源。启动前和停机后拒绝新计量，原 Redis 调用退出前保留来源借用。运行中的后端故障和原应用门禁分别裁决。
+
 默认 `RateLimitFailOpen` 在计量失败时放行，`RateLimitFailClosed` 在相同情形下拒绝并提供保守等待建议。脚本回包失去后可能已计数，SDK 不自动重发这类脚本。每次调用独立计量，不提供请求去重或退款。`Snapshot` 提供当前实例的后端故障和无效配置计数，不访问 Redis。到期后下一次命中创建新窗口。
 
 `NewDistributedRateLimit` 将提供方与窗口、上限和固定 HTTP 主体绑定。默认以实际连接 IP 计量。只有 `TrustedProxies` 授权的连接可以提交转发链，其余连接直接使用对端地址。`QuotaPrincipal` 和 `QuotaTenant` 应挂在认证之后，使用已经验证的主体与租户。`QuotaHeader` 需要唯一、至多 8 KiB 的可见 ASCII 凭据值，进入提供方前按头名和原值摘要。每个来源独立选择缺席时放行或拒绝，缺席拒绝返回 403，超额返回 429 且 `Retry-After` 按整秒向上取整。

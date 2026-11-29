@@ -31,6 +31,9 @@ const (
 )
 
 var ErrRateLimitConfig = errors.New("napp: invalid distributed rate limit configuration")
+var errRateLimitScope = errors.New("napp: distributed rate limit resource outside original application admission")
+
+type redisRateLimitEval func(context.Context, string, int64) (any, error)
 
 // RateLimitFailurePolicy 在共享计量不可用时选择是否继续放行。
 type RateLimitFailurePolicy uint8
@@ -71,7 +74,7 @@ type RedisRateLimitOptions struct {
 
 // RedisRateLimitProvider 使用同一 Redis 物理来源原子计量固定窗口。
 type RedisRateLimitProvider struct {
-	client        redis.UniversalClient
+	eval          redisRateLimitEval
 	namespace     string
 	policy        RateLimitFailurePolicy
 	backendErrors atomic.Uint64
@@ -94,11 +97,28 @@ type RedisRateLimitSnapshot struct {
 //
 // 返回：配置有效时返回提供方；非法客户端、命名空间或政策返回固定配置错误。
 func NewRedisRateLimitProvider(client redis.UniversalClient, options RedisRateLimitOptions) (*RedisRateLimitProvider, error) {
-	if nilResourceValue(client) || !utf8.ValidString(options.Namespace) || options.FailurePolicy > RateLimitFailClosed {
+	if nilResourceValue(client) {
+		return nil, ErrRateLimitConfig
+	}
+	return newRedisRateLimitProvider(options, func(ctx context.Context, key string, millis int64) (any, error) {
+		return nadis.EvalOnce(ctx, client, redisRateLimitScript, []string{key}, millis)
+	})
+}
+
+// newRedisRateLimitProvider 固定配额的实际执行入口。
+//
+// 业务作用：独立和原应用借用的 Redis 来源共用同一个窗口、错误政策和协议键。
+// 参数说明:
+//   - options：逻辑命名空间及已经选择的故障政策。
+//   - eval：实际执行一次固定脚本的原来源入口。
+//
+// 返回：命名及政策有效时交付提供方，非法配置不建立部分对象。
+func newRedisRateLimitProvider(options RedisRateLimitOptions, eval redisRateLimitEval) (*RedisRateLimitProvider, error) {
+	if !utf8.ValidString(options.Namespace) || options.FailurePolicy > RateLimitFailClosed {
 		return nil, ErrRateLimitConfig
 	}
 	return &RedisRateLimitProvider{
-		client:    client,
+		eval:      eval,
 		namespace: strings.Clone(options.Namespace),
 		policy:    options.FailurePolicy,
 	}, nil
@@ -115,7 +135,7 @@ func NewRedisRateLimitProvider(client redis.UniversalClient, options RedisRateLi
 //
 // 返回：已观察到的配额决策，或依预先冻结的故障政策裁决，拒绝附带最少一毫秒等待。
 func (provider *RedisRateLimitProvider) Check(ctx context.Context, subject string, limit uint32, window time.Duration) RateLimitOutcome {
-	if provider == nil || provider.client == nil {
+	if provider == nil || provider.eval == nil {
 		return RateLimitOutcome{RetryAfter: max(window, time.Millisecond)}
 	}
 	millis := window.Milliseconds()
@@ -129,7 +149,11 @@ func (provider *RedisRateLimitProvider) Check(ctx context.Context, subject strin
 		return provider.unavailable(ctx, window)
 	}
 	key := redisRateLimitKey(provider.namespace, subject)
-	reply, err := nadis.EvalOnce(ctx, provider.client, redisRateLimitScript, []string{key}, millis)
+	reply, err := provider.eval(ctx, key, millis)
+	if err == errRateLimitScope {
+		// 原应用门禁拒绝不代表后端故障，故障放行政策不能替代应用准入。
+		return RateLimitOutcome{RetryAfter: max(window, time.Millisecond)}
+	}
 	if err != nil || ctx.Err() != nil {
 		return provider.unavailable(ctx, window)
 	}

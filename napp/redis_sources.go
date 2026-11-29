@@ -123,6 +123,25 @@ func NewRedisSourcesComponent(options RedisSourcesOptions) (Component, error) {
 	}, nil
 }
 
+// NewRedisSourcesBatchResource 业务作用：为有限任务准备命名的原 Redis 来源，保留相同探测、借用和退役责任。
+// 参数说明：
+// - options：原客户端的名称、实际来源、探测预算及关闭权。
+// 返回：可交给 Batch 的依赖。配置无效时拒绝，实际连接在 Batch 准备时才探测。
+func NewRedisSourcesBatchResource(options RedisSourcesOptions) (BatchResource, error) {
+	component, err := NewRedisSourcesComponent(options)
+	if err != nil {
+		return BatchResource{}, err
+	}
+	return BatchResource{
+		Name:          component.Name,
+		Dependencies:  component.Dependencies,
+		Prepare:       component.Prepare,
+		StopAdmission: component.StopAdmission,
+		Drain:         component.Drain,
+		Close:         component.Close,
+	}, nil
+}
+
 // prepare 业务作用：接管已经移交的物理来源，完成实际探测后登记同代的健康与命令能力。
 // 参数说明：
 // - ctx：应用共同启动范围。

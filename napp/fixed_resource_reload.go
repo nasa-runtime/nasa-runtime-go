@@ -132,6 +132,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.RedisPipelines; plan != nil {
+		if plan.specs == nil {
+			return nil, ErrRedisPipelinesPlan
+		}
+		// 原队列的来源和接纳容量与当前任务绑定，文件候选不能改变已接管命令的 Redis 域。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        redisPipelinesConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

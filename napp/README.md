@@ -240,6 +240,25 @@ redis_subscriptions:
 
 订阅临时断线时依赖状态为降级，Service 保持接流，完整重订阅后恢复原状态。处理器失败或收到超限正文时结束该订阅，关键任务随后关闭应用准入。应用停机等待实际消息工作和物理连接退出，再释放来源。将启动计划填入 `FileConfigRequestStartupResources.RedisSubscriptions` 后，配置变化需要重启。
 
+## 命名 Redis 自动微批
+
+```yaml
+redis_pipelines:
+  counters:
+    enabled: true
+    redis_ref: primary
+    window_ms: 1
+    max_batch: 1000
+    queue_capacity: 4096
+    max_command_bytes: 4096
+    max_batch_bytes: 1048576
+    critical: true
+```
+
+`ConfigSnapshot.RedisPipelinesPlan(ctx)` 冻结命名微批配置。Service 使用 `Initializer()` 与 `NewRedisSourcesComponent`，Batch 使用 `BatchInitializer()` 与 `NewRedisSourcesBatchResource`。来源默认查找 `default`，缺少该名称时使用 `primary`。窗口默认 1 毫秒，允许零至 60000 毫秒。单批条数默认 1000，队列条数默认 4096，最大均为 65536。启用项须显式声明单命令参数上限和批参数软上限，分别最多 16 MiB 和 64 MiB。各启用队列的条数与单命令参数上限乘积之和最多 256 MiB，额度仅统计命令参数。
+
+通过 `Application.RedisPipeline(name)` 获取开放后的业务句柄。声明初始化器依赖后可用 `LookupRedisPipeline(scope, name)` 提前绑定句柄。 `Execute` 等待单条回执，`Enqueue` 成功表示原队列已接纳，`Barrier` 等待前序批次完成处理并返回本次 PING 回执。命令可能已执行时以结果未知报告。队列已满时调用方可取消等待。Service 的关键任务失效会撤销接流，非关键任务贡献降级。停机关闭新准入，保留 Redis 来源直到真实批次退出。将计划填入 `FileConfigRequestStartupResources.RedisPipelines` 后，配置变化需要重启。
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

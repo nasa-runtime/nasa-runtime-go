@@ -1951,6 +1951,8 @@ Mapper 组件在 `Prepare` 阶段通过 `ProvideSQLMapperMetrics(ctx, scope, cli
 
 `ServiceOptions.Notifications` 配置的原通知队列会自动进入应用的抓取和推送出口。启动时预留全部渠道的队列和投递序列，启动后按原队列累计入队、丢弃、投递结局及时长。未启用通知引用时省略这些指标。业务组件仍可通过 `LookupNotificationMetrics` 读取同一原队列的中立快照。
 
+应用 Schema Registry 初始化器准备的原客户端组会自动加入统一出口。初始化完成后，抓取与推送共用 Registry 查读、控制请求和缓存的固定指标目录，并在开放流量前核对整份序列预算。没有配置原 Registry 时省略这些指标，采集期间不访问远端 Registry。
+
 观测出口随每个快照生成 `napp_instance_info` 和 `napp_observability_heartbeat_unixtime_seconds`，与业务指标使用同一部署及进程标签。`napp_observability_scrapes_total` 按请求结果累计，`napp_observability_remote_write_total` 记录已确认批次、失败、队列挤出和停机丢弃。平台可用这些实际发出的样本核对外部提供的期望实例清单。
 
 `listener: web` 发布 `metrics_http` 资源，由宿主挂载到实际 Web 路径。`listener: dedicated` 在准备阶段占有专用监听，并通过 `metrics_scrape_address` 交付实际地址。地址未声明时默认 `127.0.0.1:9464`，平台模式默认 `0.0.0.0:9464`。应用停机后先停止抓取和新采样，并等待已有请求和推送真正退出，再关闭原连接和来源。

@@ -50,7 +50,9 @@ type metricsExporterOwner struct {
 	prepared   atomic.Bool
 	gate       atomic.Pointer[Gate]
 	run        atomic.Pointer[metricsExporterRun]
-	handler    *metricHTTP.Handler
+	handler    atomic.Pointer[metricHTTP.Handler]
+	readerPlan *metricsExporterReaderPlan
+	scrape     *metricHTTP.Config
 	reader     *metrics.Collector
 	system     *metrics.ResourceCollector
 	interfaces *applicationInterfaceMetrics
@@ -60,6 +62,13 @@ type metricsExporterOwner struct {
 	client     *httpclient.Client
 	listener   net.Listener
 	server     *http.Server
+}
+
+type metricsExporterReaderPlan struct {
+	scope       *Scope
+	limits      metrics.GroupLimits
+	concurrency int
+	identity    *metrics.Identity
 }
 
 type metricsExporterRun struct {
@@ -133,7 +142,7 @@ func NewMetricsExporterComponent(options MetricsExporterOptions) (Component, err
 	}, nil
 }
 
-// prepare 业务作用：先冻结并校验同代计划、凭据和身份，再取得原采集及监听责任，供启动阶段审计。
+// prepare 业务作用：冻结同代出口计划、凭据和身份，保留原监听责任，等待全部初始化器发布实际指标来源。
 // 参数说明：
 // - ctx：同一应用的启动预算。
 // - scope：本组件可登记的原应用范围，仅借用声明的来源 owner。
@@ -179,12 +188,13 @@ func (o *metricsExporterOwner) prepare(ctx context.Context, scope *Scope) error 
 			return err
 		}
 	}
-	o.reader, err = o.prepareMetricReader(ctx, scope, config.GroupLimits, scrape.endpoint.MaxConcurrentRequests, identity)
-	if err != nil {
-		return err
+	o.readerPlan = &metricsExporterReaderPlan{
+		scope:       scope,
+		limits:      config.GroupLimits,
+		concurrency: scrape.endpoint.MaxConcurrentRequests,
+		identity:    identity,
 	}
 	if scrape.enabled {
-		config.Reader = o.reader
 		return o.prepareScrape(ctx, scope, scrape, config)
 	}
 	return ctx.Err()
@@ -269,6 +279,13 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 	if o.sqlMetrics != nil {
 		applicationReaders = append(applicationReaders, o.sqlMetrics)
 	}
+	scope.directory.mu.Lock()
+	schema := scope.directory.schemaMetrics
+	scope.directory.mu.Unlock()
+	if schema != nil {
+		// 只有本应用已经完成初始化的 Registry 才能随统一出口发布原 HTTP 和缓存事实。
+		applicationReaders = append(applicationReaders, schema)
+	}
 	for _, source := range applicationReaders {
 		projected, err := metrics.NewIdentityReader(metrics.IdentityReaderConfig{
 			Reader:        source,
@@ -316,23 +333,16 @@ func (o *metricsExporterOwner) prepareRemote(ctx context.Context, scope *Scope, 
 	return Provide[MetricsRemoteWriteStatus](scope, MetricsRemoteWriteResource, metricsRemoteStatusView{owner: o})
 }
 
-// prepareScrape 业务作用：准备原抓取路由，按监听归属选择发布给 Web 宿主或绑定独立端口。
+// prepareScrape 业务作用：保留原抓取配置和路由，按监听归属选择发布给 Web 宿主或绑定独立端口。
 // 参数说明：
 // - ctx：原启动期限，绑定仍受宿主取消影响。
 // - scope：本组件可发布的原资源范围。
 // - plan：原代的抓取路径和监听归属。
-// - config：包含共享采集器和已验证抓取凭据的有限配置。
-// 返回：处理器及对应资源已登记，专用监听只绑定、不接收 HTTP 请求，绑定失败拒绝启动。
+// - config：包含已验证抓取凭据的同代有限配置，采集器在原启动屏障内挂接。
+// 返回：对应路由资源已登记，专用监听只绑定，绑定失败拒绝启动。
 func (o *metricsExporterOwner) prepareScrape(ctx context.Context, scope *Scope, plan *metricsScrapeState, config metricHTTP.Config) error {
-	handler, err := metricHTTP.NewHandler(config)
-	if err != nil {
-		return err
-	}
-	o.handler = handler
-	route := managedMetricsHTTPRoute{
-		handler: handler,
-		gate:    scope.gate,
-	}
+	o.scrape = &config
+	route := http.HandlerFunc(o.serveScrape)
 	if plan.endpoint.Listener == MetricsListenerWeb {
 		return Provide[http.Handler](scope, MetricsHTTPResource, route)
 	}
@@ -361,6 +371,21 @@ func (o *metricsExporterOwner) prepareScrape(ctx context.Context, scope *Scope, 
 	return Provide(scope, MetricsScrapeAddressResource, listener.Addr().String())
 }
 
+// serveScrape 业务作用：通过全应用开放门禁后才把抓取交给已经核对全部来源的原处理器。
+// 参数说明：
+// - writer：原同步 HTTP 响应。
+// - request：原抓取请求及调用期限。
+// 返回：准备未完成或已经关闸时返回 503；开放期间沿原认证、采集与输出预算处理。
+func (o *metricsExporterOwner) serveScrape(writer http.ResponseWriter, request *http.Request) {
+	gate, handler := o.gate.Load(), o.handler.Load()
+	if gate == nil || handler == nil || !gate.Ready() {
+		// 监听和 Web 路由虽已登记，只有实际目录已冻结且当前仍开放才允许采集。
+		http.Error(writer, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	handler.ServeHTTP(writer, request)
+}
+
 // start 业务作用：启动前审计完整展开序列的容量，并保留等候原应用开放的运行责任。
 // 参数说明：
 // - ctx：应用当前启动期限，运行在独立可取消上下文中。
@@ -375,6 +400,15 @@ func (o *metricsExporterOwner) start(ctx context.Context) error {
 			return err
 		}
 	}
+	if plan := o.readerPlan; plan != nil {
+		// 初始化完成后，先把实际来源与统一身份组成固定目录。容量或冲突失败时不开放两种出口。
+		reader, err := o.prepareMetricReader(ctx, plan.scope, plan.limits, plan.concurrency, plan.identity)
+		if err != nil {
+			return err
+		}
+		o.reader = reader
+		o.readerPlan = nil
+	}
 	if o.writer != nil {
 		catalog, err := o.reader.Catalog()
 		if err != nil {
@@ -388,6 +422,17 @@ func (o *metricsExporterOwner) start(ctx context.Context) error {
 			// 完整展开的预留序列必须能进入一批，不能截断族后仍把出口标记为就绪。
 			return metrics.ErrRemoteWriteCapacity
 		}
+	}
+	if o.scrape != nil {
+		config := *o.scrape
+		config.Reader = o.reader
+		handler, err := metricHTTP.NewHandler(config)
+		if err != nil {
+			return err
+		}
+		// 只有整份目录和处理器均可用才发布，原应用随后才允许抓取进入。
+		o.handler.Store(handler)
+		o.scrape = nil
 	}
 	if o.writer == nil && o.listener == nil && o.system == nil {
 		return nil
@@ -485,8 +530,8 @@ func (o *metricsExporterOwner) stop() {
 	if o.system != nil {
 		o.system.StopAdmission()
 	}
-	if o.handler != nil {
-		o.handler.StopAdmission()
+	if handler := o.handler.Load(); handler != nil {
+		handler.StopAdmission()
 	}
 }
 
@@ -503,8 +548,8 @@ func (o *metricsExporterOwner) drain(ctx context.Context) error {
 			return err
 		}
 	}
-	if o.handler != nil {
-		if err := o.handler.Wait(ctx); err != nil {
+	if handler := o.handler.Load(); handler != nil {
+		if err := handler.Wait(ctx); err != nil {
 			return err
 		}
 	}
@@ -552,7 +597,7 @@ func (view metricsRemoteStatusView) Snapshot() (metricHTTP.RemoteWriteStats, err
 
 type dedicatedMetricsRoute struct {
 	path    string
-	handler managedMetricsHTTPRoute
+	handler http.Handler
 }
 
 // ServeHTTP 业务作用：为专用监听匹配确切抓取路径，沿原准入及认证再访问指标。

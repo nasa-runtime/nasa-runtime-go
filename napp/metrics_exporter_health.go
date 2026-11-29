@@ -115,8 +115,8 @@ func (h *metricsExporterHealth) Catalog() (*metrics.Catalog, error) {
 // 返回：统一原目录的完整样本。任何出口未配置或未启动时，其累计量为零。
 func (h *metricsExporterHealth) Snapshot(ctx context.Context, limits metrics.SnapshotLimits) (*metrics.Snapshot, error) {
 	var scrapes metricHTTP.ScrapeOutcomeStats
-	if h.owner.handler != nil {
-		snapshot, err := h.owner.handler.Snapshot()
+	if handler := h.owner.handler.Load(); handler != nil {
+		snapshot, err := handler.Snapshot()
 		if err != nil {
 			return nil, err
 		}

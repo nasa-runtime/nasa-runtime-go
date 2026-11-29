@@ -123,7 +123,7 @@ func validQueryEndpoint(raw string) bool {
 func (g *GrafanaReconciler) request(ctx context.Context, method, path string, payload any) (json.RawMessage, error) {
 	var result json.RawMessage
 	read := method == http.MethodGet
-	do := func() error {
+	do := func(ctx context.Context) error {
 		headers, err := platformBearer(ctx, g.token)
 		if err != nil {
 			return err
@@ -168,7 +168,7 @@ func (g *GrafanaReconciler) request(ctx context.Context, method, path string, pa
 		return nil
 	}
 	if read {
-		err := do()
+		err := do(ctx)
 		return result, err
 	}
 	// 每次副作用独立复验部署写权，发送仍持有原责任，重定向或重放不会迁移该权限。

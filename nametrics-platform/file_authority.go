@@ -31,7 +31,7 @@ type Authority interface {
 	// - ctx：副作用预算。
 	// - action：已固定的实际写入主体。
 	// 返回：原动作终态或确定失权。
-	guard(ctx context.Context, action func() error) error
+	guard(ctx context.Context, action func(context.Context) error) error
 	// scope 业务作用：交付当前权威绑定的不可变部署范围。
 	// 参数说明: 无。
 	// 返回：原范围，非法权威返回空。
@@ -108,7 +108,7 @@ func (a *FileAuthority) freeze() Authority {
 // - ctx：受理和实际操作使用的取得预算。
 // - action：仅由内部平台组件构造的原写入动作。
 // 返回：原动作结果或失权/取消。不能在本次真实责任未结束时释放锁。
-func (a *FileAuthority) guard(ctx context.Context, action func() error) error {
+func (a *FileAuthority) guard(ctx context.Context, action func(context.Context) error) error {
 	if a == nil || a.state == nil || ctx == nil || action == nil {
 		return ErrInvalid
 	}
@@ -136,7 +136,7 @@ func (a *FileAuthority) guard(ctx context.Context, action func() error) error {
 		s.stopping.Store(true)
 		return ErrAuthorityLost
 	}
-	return action()
+	return action(ctx)
 }
 
 // Close 业务作用：先撤销新增平台写入，再等在途动作归还实际文件锁。

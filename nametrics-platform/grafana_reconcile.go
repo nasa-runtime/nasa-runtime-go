@@ -24,7 +24,9 @@ func (g *GrafanaReconciler) Reconcile(ctx context.Context) error {
 		<-g.slot
 	}()
 	// 控制面已失权时在读取凭据或访问 Grafana 之前拒绝，后续每次变更再分别复验。
-	if err := g.authority.guard(ctx, ctx.Err); err != nil {
+	if err := g.authority.guard(ctx, func(ctx context.Context) error {
+		return ctx.Err()
+	}); err != nil {
 		return err
 	}
 	scope := g.dashboards.scope

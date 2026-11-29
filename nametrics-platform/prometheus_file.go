@@ -101,7 +101,7 @@ func (p *PrometheusPublisher) Publish(ctx context.Context) (PrometheusPublicatio
 		return PrometheusPublication{}, ErrInvalid
 	}
 	var result PrometheusPublication
-	if err := p.authority.guard(ctx, func() error {
+	if err := p.authority.guard(ctx, func(ctx context.Context) error {
 		var err error
 		result.Published, err = p.publishFile(ctx)
 		return err
@@ -109,7 +109,7 @@ func (p *PrometheusPublisher) Publish(ctx context.Context) (PrometheusPublicatio
 		return result, err
 	}
 	// 文件发布与远端 reload 是两次独立副作用，失去共享权威后停止后续通知。
-	err := p.authority.guard(ctx, func() error {
+	err := p.authority.guard(ctx, func(ctx context.Context) error {
 		response, requestErr := p.client.DoHeaders(ctx, p.reload)
 		if response != nil {
 			result.StatusCode = response.StatusCode

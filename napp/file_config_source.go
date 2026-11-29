@@ -160,7 +160,7 @@ func newFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader, str
 			return read(ctx, plan)
 		}
 	}
-	loaded, err := source.finish(ctx, prepared)
+	loaded, err := source.finish(ctx, prepared, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -198,7 +198,7 @@ func (s *FileConfigSource) Load(ctx context.Context) (result *FileConfigCandidat
 	if err != nil {
 		return nil, err
 	}
-	loaded, err := s.finish(ctx, prepared)
+	loaded, err := s.finish(ctx, prepared, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -279,6 +279,34 @@ func (s *FileConfigSource) WatchNacos(ctx context.Context) (*nanacos.ConfigBundl
 	return s.nacosRPC.WatchMany(ctx, s.nacosPlan.References())
 }
 
+// loadWatchedNacos 业务作用：让同一应用原生监听已确认的完整包进入现有本地来源门禁和配置装配。
+// 参数说明：
+// - ctx：本地权威复核、完整解码、求值和来源复验的取消与期限。
+// - bundle：该来源原生观察者本轮成功取得的配置组。
+// 返回：完整候选；本地启动权威改变或材料身份不匹配时拒绝，不再次访问配置服务。
+func (s *FileConfigSource) loadWatchedNacos(ctx context.Context, bundle nanacos.ConfigBundle) (result *FileConfigCandidate, err error) {
+	defer func() {
+		s.observeConfigSource(1, result != nil, err)
+	}()
+	prepared, err := s.prepareCurrent(ctx)
+	if err != nil {
+		return nil, err
+	}
+	loaded, err := s.finish(ctx, prepared, func(ctx context.Context, _ *naml.ImportPlan) ([]naml.RemoteImportDocument, error) {
+		return s.nacosPlan.RemoteDocuments(ctx, bundle)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &FileConfigCandidate{
+		source: s,
+		config: loaded,
+	}, nil
+}
+
 // prepare 业务作用：按启动时选定的来源方式重新取得本轮引导证据。
 // 参数说明：
 // - ctx：引导读取与声明校验的取消和期限。
@@ -295,12 +323,16 @@ func (s *FileConfigSource) prepare(ctx context.Context) (*naml.PreparedFileConfi
 // 参数说明：
 // - ctx：配置读取、复验及最终权限比较的取消和期限。
 // - prepared：已经通过实例来源合同校验的同证据引导计划。
+// - remote：由本实例原生观察者预先确认的材料；nil 时使用原连接读取。
 // 返回：可交给应用发布流程的完整配置，应用启动约束不一致则要求重启。
-func (s *FileConfigSource) finish(ctx context.Context, prepared *naml.PreparedFileConfig) (*naml.FileConfig, error) {
+func (s *FileConfigSource) finish(ctx context.Context, prepared *naml.PreparedFileConfig, remote naml.RemoteImportSource) (*naml.FileConfig, error) {
 	if !s.nacos {
 		return prepared.Finish(ctx)
 	}
-	loaded, err := prepared.FinishRemote(ctx, s.remote)
+	if remote == nil {
+		remote = s.remote
+	}
+	loaded, err := prepared.FinishRemote(ctx, remote)
 	if err != nil || s.application == nil {
 		return loaded, err
 	}

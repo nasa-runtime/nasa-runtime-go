@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"nasa/nanacos"
 )
 
 // runFileRequestDriver 业务作用：在每轮实际退出之后等待固定间隔，串行刷新完整配置与材料。
@@ -16,6 +18,12 @@ func (d *FileConfigRequestDriver) runFileRequestDriver() {
 		d.finishFileRequestDriver(normal)
 	}()
 	applicationLogger.Info("file request driver started", "operation", "file_request_driver_start", "owner_id", d.id, "state_sequence", 1)
+	var updates, closed <-chan struct{}
+	if d.watch != nil && !d.fileRequestDriverMustStop() {
+		updates, closed = d.watch.Updates(), d.watch.Done()
+		// 首组观察可能已经晚于启动业务视图，先进入相同发布门禁再等待下一条通知。
+		d.scanNacosWatch()
+	}
 	for {
 		if d.fileRequestDriverMustStop() {
 			normal = true
@@ -27,14 +35,42 @@ func (d *FileConfigRequestDriver) runFileRequestDriver() {
 			timer.Stop()
 			normal = true
 			return
+		case <-closed:
+			timer.Stop()
+			if !d.fileRequestDriverMustStop() {
+				d.failFileRequestDriver("nacos_session_closed")
+			}
+			normal = true
+			return
+		case <-updates:
+			timer.Stop()
+			if !d.fileRequestDriverMustStop() {
+				d.scanNacosWatch()
+			}
+			continue
 		case <-timer.C:
 		}
 		if d.fileRequestDriverMustStop() {
 			normal = true
 			return
 		}
-		d.scanFileRequestDriver()
+		if d.watch == nil {
+			d.scanFileRequestDriver(nil, nil)
+			continue
+		}
+		// 补拉交给同一有序观察任务，避免单独读取的旧包越过由推送确定的观察顺序。
+		if err := d.watch.RequestRefresh(); err != nil {
+			d.failFileRequestDriver("nacos_session_closed")
+		}
 	}
+}
+
+// scanNacosWatch 业务作用：取观察者最新完整快照，将已完成读取交给唯一应用发布入口。
+// 参数说明: 无。
+// 返回：完整读取进入业务验证和同代准备，依赖失败只记录本轮状态并保留上一发布。
+func (d *FileConfigRequestDriver) scanNacosWatch() {
+	bundle, observation := d.watch.Snapshot()
+	d.scanFileRequestDriver(&bundle, observation.Err)
 }
 
 // fileRequestDriverMustStop 业务作用：在工作边界复核生命周期和入口健康，已撤销权威时不再读取来源。
@@ -50,9 +86,11 @@ func (d *FileConfigRequestDriver) fileRequestDriverMustStop() bool {
 }
 
 // scanFileRequestDriver 业务作用：以单次总期限调用唯一重载入口，并在结果观测结束前保留InFlight责任。
-// 参数说明: 无。
+// 参数说明：
+// - bundle：本应用观察者已获取的完整组，nil 时沿原来源读取。
+// - sourceErr：已知整组读取失败时只记录失败，不装配业务候选。
 // 返回：普通读取或校验失败留待下一完整间隔重试；版本耗尽或入口异常停止驱动，不积累待执行周期。
-func (d *FileConfigRequestDriver) scanFileRequestDriver() {
+func (d *FileConfigRequestDriver) scanFileRequestDriver(bundle *nanacos.ConfigBundle, sourceErr error) {
 	d.mu.Lock()
 	d.state.InFlight = true
 	if d.state.Attempts < ^uint64(0) {
@@ -66,7 +104,13 @@ func (d *FileConfigRequestDriver) scanFileRequestDriver() {
 	}()
 	ctx, cancel := context.WithTimeout(d.ctx, d.options.ReloadTimeout)
 	defer cancel()
-	report, err := d.reloader.reloadOwnedFileRequests(ctx, d)
+	var report FileConfigRequestReport
+	err := sourceErr
+	if err == nil {
+		report, err = d.reloader.reloadOwnedFileRequests(ctx, d, bundle)
+	} else {
+		report.Version = d.reloader.Snapshot().Requests.Version
+	}
 	reason := ""
 	if err != nil {
 		_, reason, _ = fileRequestDriverReason(err)
@@ -129,6 +173,12 @@ func (d *FileConfigRequestDriver) finishFileRequestDriver(normal bool) {
 		d.failFileRequestDriver("abnormal_exit")
 	}
 	d.StopAdmission()
+	if d.watch != nil {
+		// 原生观察者仍可能执行读取或注销，归还应用重载权前必须等真实责任结束。
+		if err := d.watch.Close(context.Background()); err != nil && !errors.Is(err, nanacos.ErrConfigRPCClosed) {
+			d.failFileRequestDriver("nacos_unlisten_failed")
+		}
+	}
 	applicationLogger.Info("file request driver admission closed", "operation", "file_request_driver_stop", "owner_id", d.id, "state_sequence", 2)
 	state := d.Snapshot()
 	if state.Failed {

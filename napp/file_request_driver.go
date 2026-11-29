@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"nasa/nanacos"
 )
 
 // FileConfigRequestDriverOptions 由宿主固定定时刷新与单轮协作预算，配置正文不能改变驱动频率。
@@ -39,6 +41,7 @@ type FileConfigRequestDriver struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
 	state    FileConfigRequestDriverState
+	watch    *nanacos.ConfigBundleWatch
 }
 
 // StartFileConfigRequestDriver 业务作用：取得唯一重载借用权，用串行定时刷新发现配置及外部材料的独立变化。
@@ -47,7 +50,31 @@ type FileConfigRequestDriver struct {
 // - reloader：已准备好首代请求视图的入口，驱动存活期间手动Reload和第二个驱动拒绝为Busy。
 // - options：固定间隔及单轮协作期限，零值采用30秒，负值及过短间隔拒绝。
 // 返回：单一循环拥有者，不建立文件观察器或任务队列；初始化失败归还借用权，不关闭当前请求代。
-func StartFileConfigRequestDriver(ctx context.Context, reloader *FileConfigRequestReloader, options FileConfigRequestDriverOptions) (result *FileConfigRequestDriver, err error) {
+func StartFileConfigRequestDriver(ctx context.Context, reloader *FileConfigRequestReloader, options FileConfigRequestDriverOptions) (*FileConfigRequestDriver, error) {
+	return startFileConfigRequestDriver(ctx, reloader, options, false)
+}
+
+// StartNacosConfigRequestDriver 业务作用：从同一应用来源的原生观察者取得完整包，自动发布已验证的请求配置。
+// 参数说明：
+// - ctx：登记、首组读取及驱动实际寿命。
+// - reloader：使用原生 Nacos 来源创建的受管请求入口，由本驱动独占后续刷新。
+// - options：固定补拉间隔和应用准备期限，间隔零值为15秒，准备期限零值为30秒。
+// 返回：已取得真实订阅的驱动，周期补拉与推送均走原观察者。退出先排干实际读取与订阅再释放请求重载权。
+func StartNacosConfigRequestDriver(ctx context.Context, reloader *FileConfigRequestReloader, options FileConfigRequestDriverOptions) (*FileConfigRequestDriver, error) {
+	if options.Interval == 0 {
+		options.Interval = 15 * time.Second
+	}
+	return startFileConfigRequestDriver(ctx, reloader, options, true)
+}
+
+// startFileConfigRequestDriver 业务作用：先取得同一个应用重载权，再建立定时驱动或借入原生配置观察者。
+// 参数说明：
+// - ctx：初始化与实际运行的取消和期限。
+// - reloader：已经准备首代业务请求的入口。
+// - options：宿主冻结的周期和每轮应用预算。
+// - native：是否使用同一原生 Nacos 来源的观察者接收完整文件组。
+// 返回：单一重载驱动；初始化失败在归还借用前清理已取得的观察者。
+func startFileConfigRequestDriver(ctx context.Context, reloader *FileConfigRequestReloader, options FileConfigRequestDriverOptions, native bool) (result *FileConfigRequestDriver, err error) {
 	if ctx == nil || reloader == nil || reloader.requests == nil || options.Interval < 0 || options.ReloadTimeout < 0 {
 		observeFileRequestDriver(0, nil, ErrConfigReloadInvalid)
 		return nil, ErrConfigReloadInvalid
@@ -65,6 +92,10 @@ func StartFileConfigRequestDriver(ctx context.Context, reloader *FileConfigReque
 	if err := ctx.Err(); err != nil {
 		observeFileRequestDriver(0, nil, err)
 		return nil, err
+	}
+	if native && (reloader.source == nil || reloader.source.nacosRPC == nil) {
+		observeFileRequestDriver(0, nil, ErrConfigSourceInvalid)
+		return nil, ErrConfigSourceInvalid
 	}
 	owner, cancel := context.WithCancel(ctx)
 	d := &FileConfigRequestDriver{
@@ -105,6 +136,14 @@ func StartFileConfigRequestDriver(ctx context.Context, reloader *FileConfigReque
 	if err != nil {
 		observeFileRequestDriver(0, nil, err)
 		return nil, err
+	}
+	if native {
+		// 只有取得应用独占刷新权的入口才登记远端监听，启动失败不得留下独立责任。
+		d.watch, err = reloader.source.WatchNacos(owner)
+		if err != nil {
+			observeFileRequestDriver(0, nil, err)
+			return nil, err
+		}
 	}
 	observeFileRequestDriver(0, d, nil)
 	if err = owner.Err(); err != nil {

@@ -2396,6 +2396,8 @@ Close先停止后续重载、定时驱动与请求，取消正在进行的来源
 
 `StartFileConfigRequestDriver(ctx, requests, options)`显式启动一个串行循环，定期调用上面的完整请求重载。它不依赖配置文件变化通知，所以文件或provider材料单独变化也会被重新读取。它不建立原生文件监听、文件观察器、provider订阅或待执行任务队列。
 
+请求入口由 `NewNacosRPCFileConfigSource` 的候选创建时，可用 `StartNacosConfigRequestDriver` 接收同一会话的原生通知。已完整读取的配置组直接进入本地权威复验、业务校验和请求换代。空闲时每 15 秒主动请求同一观察者补拉，宿主可用 `Interval` 调整。整组读取或候选验证失败时保留上一业务视图。驱动关闭时等待原生观察者退出，已采用的请求视图仍可由宿主正常排干。
+
 ```go
 driver, err := napp.StartFileConfigRequestDriver(ctx, requests, napp.FileConfigRequestDriverOptions{
     Interval:      30 * time.Second,

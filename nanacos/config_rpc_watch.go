@@ -25,6 +25,7 @@ type ConfigBundleWatch struct {
 	cancel   context.CancelFunc
 	current  atomic.Pointer[configBundleWatchValue]
 	updates  chan struct{}
+	refresh  chan struct{}
 	done     chan struct{}
 	closeErr error
 }
@@ -89,6 +90,7 @@ func (c *ConfigRPC) WatchMany(ctx context.Context, refs []ConfigRef) (*ConfigBun
 		sub:     sub,
 		cancel:  cancel,
 		updates: make(chan struct{}, 1),
+		refresh: make(chan struct{}, 1),
 		done:    make(chan struct{}),
 	}
 	watch.current.Store(&configBundleWatchValue{
@@ -120,6 +122,7 @@ func (w *ConfigBundleWatch) run(ctx context.Context, plan []ConfigRef) {
 		case <-w.sub.Done():
 			return
 		case <-w.sub.Changes():
+		case <-w.refresh:
 		}
 		if ctx.Err() != nil || w.sub.client.ctx.Err() != nil {
 			return
@@ -191,6 +194,27 @@ func (w *ConfigBundleWatch) Updates() <-chan struct{} {
 		return nil
 	}
 	return w.updates
+}
+
+// RequestRefresh 业务作用：将主动检查交给同一串行观察者，避免补拉结果与旧推送候选按不同次序发布。
+// 参数说明: 无。
+// 返回：已登记或已有待处理刷新时成功；观察者结束后拒绝。调用不等待实际读取，结果通过 Updates 和 Snapshot 交付。
+func (w *ConfigBundleWatch) RequestRefresh() error {
+	if w == nil || w.refresh == nil {
+		return ErrConfigClient
+	}
+	select {
+	case <-w.done:
+		return ErrConfigRPCClosed
+	case <-w.sub.Done():
+		return ErrConfigRPCClosed
+	default:
+	}
+	select {
+	case w.refresh <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 // Done 业务作用：向等待者报告整组读取和原订阅的真实退出。

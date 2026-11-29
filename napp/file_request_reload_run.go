@@ -3,6 +3,8 @@ package napp
 import (
 	"context"
 	"math"
+
+	"nasa/nanacos"
 )
 
 // Reload 业务作用：沿固定文件合同重读完整配置和活动材料，仅在内容变化且来源复验成功时原子切换请求代。
@@ -10,15 +12,16 @@ import (
 // - ctx：本轮读取、材料准备和发布前预算；发布后用于等待旧代退役，超时不撤回已生效的新代。
 // 返回：报告独立的来源观察、版本与退役事实；同值不推进版本，旧代未退役或另一轮仍在执行时立即拒忙。
 func (r *FileConfigRequestReloader) Reload(ctx context.Context) (report FileConfigRequestReport, err error) {
-	return r.reloadOwnedFileRequests(ctx, nil)
+	return r.reloadOwnedFileRequests(ctx, nil, nil)
 }
 
 // reloadOwnedFileRequests 业务作用：按唯一驱动身份受理完整材料重载，防止定时循环与手动调用并行争用来源。
 // 参数说明：
 // - ctx：本轮读取、准备、发布与退役等待预算。
 // - driver：持有本实例借用权的驱动；直接调用为nil。
+// - bundle：本应用原生观察者取得的完整组；nil 时直接读取授权来源。
 // 返回：沿Reload事实报告；借用权不匹配时在任何来源读取之前拒绝为Busy。
-func (r *FileConfigRequestReloader) reloadOwnedFileRequests(ctx context.Context, driver *FileConfigRequestDriver) (report FileConfigRequestReport, err error) {
+func (r *FileConfigRequestReloader) reloadOwnedFileRequests(ctx context.Context, driver *FileConfigRequestDriver, bundle *nanacos.ConfigBundle) (report FileConfigRequestReport, err error) {
 	entered, normal := false, false
 	defer func() {
 		observed := false
@@ -77,7 +80,7 @@ func (r *FileConfigRequestReloader) reloadOwnedFileRequests(ctx context.Context,
 	if stopped {
 		cancel()
 	}
-	report, err = r.reloadFileRequests(call, state.Version)
+	report, err = r.reloadFileRequests(call, state.Version, bundle)
 	normal = true
 	return report, err
 }
@@ -86,8 +89,9 @@ func (r *FileConfigRequestReloader) reloadOwnedFileRequests(ctx context.Context,
 // 参数说明：
 // - ctx：所属Reload的可取消预算，关闭时取消但仍等待真实执行退出。
 // - version：准入时固定的当前请求版本。
+// - bundle：已经成功取得的原生观察材料，nil 表示本轮自行读取。
 // 返回：已发生的发布不会因退役等待失败而消失；临时材料在任何退出路径清除。
-func (r *FileConfigRequestReloader) reloadFileRequests(ctx context.Context, version uint64) (report FileConfigRequestReport, err error) {
+func (r *FileConfigRequestReloader) reloadFileRequests(ctx context.Context, version uint64, bundle *nanacos.ConfigBundle) (report FileConfigRequestReport, err error) {
 	report.Version = version
 	if err := ctx.Err(); err != nil {
 		return report, err
@@ -97,7 +101,12 @@ func (r *FileConfigRequestReloader) reloadFileRequests(ctx context.Context, vers
 		return report, ErrConfigVersionExhausted
 	}
 	observation := r.source.Observation()
-	candidate, err := r.source.Load(ctx)
+	var candidate *FileConfigCandidate
+	if bundle == nil {
+		candidate, err = r.source.Load(ctx)
+	} else {
+		candidate, err = r.source.loadWatchedNacos(ctx, *bundle)
+	}
 	if err != nil {
 		return report, err
 	}

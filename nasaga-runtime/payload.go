@@ -37,7 +37,7 @@ func NewPayload(contentType, schemaID string, body []byte, maximum int) (Payload
 		schemaID:    schemaID,
 		maximum:     maximum,
 	}
-	if !validPayloadContract(value) || !validPayloadLimit(maximum) {
+	if !validPayloadContract(contentType, schemaID) || !validPayloadLimit(maximum) {
 		return Payload{}, ErrPayload
 	}
 	if len(body) > maximum {
@@ -89,7 +89,7 @@ func DecodePayload(encoded []byte, maximum int) (Payload, error) {
 // 参数说明: 无。
 // 返回：完整 JSON 对象；零值 Payload 不具备有效解释合同并返回错误。
 func (p Payload) MarshalJSON() ([]byte, error) {
-	if !validPayloadContract(p) || !validPayloadLimit(p.maximum) || len(p.body) > p.maximum {
+	if !validPayloadContract(p.contentType, p.schemaID) || !validPayloadLimit(p.maximum) || len(p.body) > p.maximum {
 		return nil, ErrPayload
 	}
 	contentType, _ := json.Marshal(p.contentType)
@@ -167,11 +167,12 @@ func validPayloadLimit(maximum int) bool {
 
 // validPayloadContract 业务作用：在任何解码副作用前校验媒体类型与 schema 的唯一解释。
 // 参数说明：
-// - p：待检查的正文元数据，不读取或改写正文内容。
+// - contentType：正文或定义步骤冻结的媒体类型。
+// - schemaID：同一解释合同的 schema 身份。
 // 返回：符合 Saga 小写媒体类型与 schema 限制时为 true。
-func validPayloadContract(p Payload) bool {
-	kind, subtype, found := strings.Cut(p.contentType, "/")
-	if !found || kind == "" || subtype == "" || len(p.contentType) > 128 || len(p.schemaID) > 256 || !utf8.ValidString(p.schemaID) || strings.TrimSpace(p.schemaID) != p.schemaID {
+func validPayloadContract(contentType, schemaID string) bool {
+	kind, subtype, found := strings.Cut(contentType, "/")
+	if !found || kind == "" || subtype == "" || len(contentType) > 128 || len(schemaID) > 256 || !utf8.ValidString(schemaID) || strings.TrimSpace(schemaID) != schemaID {
 		return false
 	}
 	for _, c := range kind + subtype {
@@ -179,12 +180,12 @@ func validPayloadContract(p Payload) bool {
 			return false
 		}
 	}
-	for _, c := range p.schemaID {
+	for _, c := range schemaID {
 		if unicode.IsControl(c) {
 			return false
 		}
 	}
-	return p.contentType == "application/json" || p.schemaID != ""
+	return contentType == "application/json" || schemaID != ""
 }
 
 // protocolBytes 业务作用：逐项读取 0..255 整数，拒绝 null、浮点、字符串或数组长度超限。

@@ -396,7 +396,9 @@ audit_sinks:
 
 ## Saga 参与方续租
 
-Service 可用 `NewSagaParticipantInitializer` 管理一个 HTTP 参与方副本。传入同一副本的 `HTTPCapability` 清单、拥有步骤的 Registry 签名身份和整轮请求期限。能力声明中的对外地址与路径应对应 Service 配置的命令入口。命令入口所在初始化器通过 `Requires` 声明 `SagaParticipantInitializer`，在准备时调用 `LookupSagaParticipant`，并在每次执行前使用 `Allows` 核对租户、流程版本、定义摘要和步骤。
+Service 可用 `NewSagaParticipantInitializer` 管理一个 HTTP 参与方副本。传入同一副本的 `HTTPCapability` 清单、拥有步骤的 Registry 签名身份和整轮请求期限。命令入口所在初始化器通过 `Requires` 声明 `SagaParticipantInitializer`，在准备时调用 `BindSagaParticipantCommands`，并在结束准备前将返回的处理器挂载到其 `Path()`。对外广告地址应能到达该监听器。应用核对整批声明、命令路径和各步骤所需阶段，使用同一 Service 的运行门禁与当前完整租期。停机时先撤销新请求资格，再等待已受理命令真实退出，之后释放其应用依赖。
+
+使用自有命令入口时，在声明同一依赖的初始化器通过 `LookupSagaParticipant` 获得准入句柄，在业务开始前用 `Allows` 核对租户、流程版本、定义摘要和步骤。
 
 所有 Service 准备阶段完成后，应用才向 Registry 登记能力。应用以全部步骤收据的最早期限作为关键就绪证据，按剩余租期三分之一续租。登记失败撤销本地执行资格，退避一秒后重试；新的完整租约可恢复就绪。停止 Service 时撤销业务准入，取消并排干实际续租，再释放本应用拥有的 Registry 连接。`InitializerReadiness` 显示 `saga-participant` 的当前状态。
 

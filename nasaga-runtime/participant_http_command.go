@@ -14,6 +14,7 @@ import (
 type ParticipantHTTPCommandOptions struct {
 	Authenticator   *ParticipantHTTPAuthenticator
 	Executor        *ParticipantExecutor
+	Capabilities    *CapabilitySet
 	Ready           func() bool
 	RequestTimeout  time.Duration
 	MaxCommandBytes int
@@ -34,7 +35,7 @@ type ParticipantHTTPCommandHandler struct {
 
 // NewParticipantHTTPCommandHandler 业务作用：把固定命令地址、准入和同一执行器绑定到受限 HTTP 路由。
 // 参数说明：
-// - options：验签器、参与方执行器、应用运行资格、请求期限及正文和在途上限。
+// - options：验签器、参与方执行器、可选的整批能力校验、应用运行资格、请求期限及正文和在途上限。
 // 返回：有固定路径的命令处理器。协调端未绑定或预算不合法时拒绝启用。
 func NewParticipantHTTPCommandHandler(options ParticipantHTTPCommandOptions) (*ParticipantHTTPCommandHandler, error) {
 	if options.Authenticator == nil || options.Executor == nil || options.Executor.inbox == nil || options.Ready == nil ||
@@ -46,6 +47,10 @@ func NewParticipantHTTPCommandHandler(options ParticipantHTTPCommandOptions) (*P
 	credential, trusted := options.Authenticator.credentials[options.Executor.producer]
 	if !trusted || options.MaxCommandBytes > credential.maximum {
 		// 路由与执行器必须绑定同一协调端，接收容量不能超出该签名合同。
+		return nil, ErrParticipantExecutionConfig
+	}
+	if options.Capabilities != nil && !options.Capabilities.matchesCommandHandler(options.Authenticator.path, options.Executor) {
+		// 声明中的每一条路由和阶段必须能被同一处理器执行，未实现的阶段不能开始续租。
 		return nil, ErrParticipantExecutionConfig
 	}
 	capacity, err := nabudget.New(int64(options.MaxInFlight))
@@ -63,6 +68,40 @@ func NewParticipantHTTPCommandHandler(options ParticipantHTTPCommandOptions) (*P
 		envelopeLimit: options.MaxCommandBytes,
 		payloadLimit:  options.MaxPayloadBytes,
 	}, nil
+}
+
+// matchesCommandHandler 业务作用：核对将要广告的整批步骤、路径与冻结命令执行能力完全一致。
+// 参数说明：
+// - path：HTTP 处理器实际授权的命令路径。
+// - executor：已经准备同源事务的唯一命令执行器。
+// 返回：每条已声明步骤都拥有定义要求的阶段实现时为真，主机启动前即可验证。
+func (s *CapabilitySet) matchesCommandHandler(path string, executor *ParticipantExecutor) bool {
+	if s == nil || s.state == nil {
+		return false
+	}
+	s.state.mu.Lock()
+	defer s.state.mu.Unlock()
+	if len(s.state.members) != len(executor.steps) {
+		return false
+	}
+	for _, member := range s.state.members {
+		doc := member.document
+		step := executor.steps[capabilityStepKey{
+			definition: DefinitionKey{
+				TenantID: doc.Tenant,
+				Workflow: doc.Workflow,
+				Version:  doc.DefinitionVersion,
+			},
+			step: doc.Step,
+		}]
+		if path != doc.EffectiveSagaBasePath+"/commands" || step.digest != member.definitionSeal ||
+			doc.Compensation == DefinitionCompensable && step.compensate == nil ||
+			doc.CancelMode == DefinitionExternallyCancellable && step.cancel == nil ||
+			doc.ResolutionMode != nil && *doc.ResolutionMode == DefinitionResolvePoll && step.resolve == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // Path 业务作用：交付应用须按原样挂载并对外广告的命令路径。

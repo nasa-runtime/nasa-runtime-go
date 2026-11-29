@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"nasa/nabudget"
@@ -27,8 +28,9 @@ type SagaParticipantOptions struct {
 
 // ManagedSagaParticipant 为应用内的执行入口提供同代租约准入。
 type ManagedSagaParticipant struct {
-	app *Application
-	set *saga.CapabilitySet
+	app           *Application
+	set           *saga.CapabilitySet
+	commandsBound atomic.Bool
 }
 
 type sagaParticipantOwner struct {

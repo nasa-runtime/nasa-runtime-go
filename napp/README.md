@@ -224,6 +224,22 @@ redis_leaders:
 
 `Application.RedisLeader(name)` 或 `LookupRedisLeader(scope, name)` 交付原任期的业务句柄。`Run(ctx, work)` 仅在应用开放且原任期有效时进入回调。停机或失权取消当前任期，真实工作退出后才允许关闭来源。业务仍须使用稳定幂等身份或由外部系统确认 fencing。将计划填入 `FileConfigRequestStartupResources.RedisLeaders` 后，配置变更需要重启。[选主与租约](../nadis/README.md#生命周期与观测)
 
+## 命名 Redis 消息订阅
+
+```yaml
+redis_subscriptions:
+  reports:
+    enabled: true
+    redis_ref: primary
+    channels: [report.ready, report.failed]
+    max_payload_bytes: 1048576
+    critical: true
+```
+
+`ConfigSnapshot.RedisSubscriptionsPlan(ctx)` 冻结启动计划。`Initializer(handlers)` 接收按名称提供的回调，每个启用项须有一个处理器。Service 在全部频道实际确认后才开放。回调顺序处理同一订阅的消息，收到取消后应结束实际工作。普通断线时撤销当前连接的证据，退避后在同一来源重新确认。Redis Pub/Sub 不补回断线期间的消息。
+
+订阅临时断线时依赖状态为降级，Service 保持接流，完整重订阅后恢复原状态。处理器失败或收到超限正文时结束该订阅，关键任务随后关闭应用准入。应用停机等待实际消息工作和物理连接退出，再释放来源。将启动计划填入 `FileConfigRequestStartupResources.RedisSubscriptions` 后，配置变化需要重启。
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

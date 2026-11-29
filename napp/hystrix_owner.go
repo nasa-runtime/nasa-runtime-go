@@ -146,11 +146,11 @@ func (o *applicationHystrix) prepareHealth(scope *Scope) error {
 func (o *applicationHystrix) guardActivation(publish func() error) error {
 	err := o.runtime.WithRunning(func() error {
 		// 运行时门禁保护到全局内存开放，不能用早期登记作为迟到的接流证据。
-		o.health.refreshStartupHealth(DependencyReady, ReadinessHealthy)
+		o.health.refreshReadinessEvidence(DependencyReady, ReadinessHealthy)
 		return publish()
 	})
 	if errors.Is(err, hystrix.ErrManagedClosed) {
-		o.health.refreshStartupHealth(DependencyNotReady, ReadinessUnavailable)
+		o.health.refreshReadinessEvidence(DependencyNotReady, ReadinessUnavailable)
 	}
 	return err
 }

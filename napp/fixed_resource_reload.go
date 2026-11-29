@@ -121,6 +121,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.RedisSubscriptions; plan != nil {
+		if plan.specs == nil {
+			return nil, ErrRedisSubscriptionsPlan
+		}
+		// 订阅频道与业务处理器已在当前启动期配对，不能在旧连接仍活跃时由候选换域。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        redisSubscriptionsConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	return guards, nil
 }
 

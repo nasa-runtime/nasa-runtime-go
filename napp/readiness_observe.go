@@ -15,12 +15,12 @@ func (c ReadinessContributor) Observe(state DependencyState, reason ReadinessRea
 	return c.observeReadiness(state, reason, time.Time{})
 }
 
-// refreshStartupHealth 业务作用：在关键资源权威仍被保护时刷新最终接流证据，不延长外部租约。
+// refreshReadinessEvidence 业务作用：在原资源权威仍被保护时同步刷新本地就绪证据，不延长外部租约。
 // 参数说明：
 // - state：当前保护范围内复验的依赖状态。
 // - reason：对应的固定原因分类。
-// 返回：无。只更新原登记内存，在接流锁内不执行 I/O 或同步日志。
-func (c ReadinessContributor) refreshStartupHealth(state DependencyState, reason ReadinessReason) {
+// 返回：无。只更新原登记内存，在权威保护范围内不执行 I/O 或同步日志。
+func (c ReadinessContributor) refreshReadinessEvidence(state DependencyState, reason ReadinessReason) {
 	registry := c.registry
 	registry.mu.Lock()
 	registry.entries[c.index].advanceReadiness(state, reason, time.Now())

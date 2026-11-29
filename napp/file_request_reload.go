@@ -19,15 +19,16 @@ type FileConfigRequestOptions struct {
 
 // FileConfigRequestStartupResources 声明必须随应用重启才能改变的命名资源及其同代材料。
 type FileConfigRequestStartupResources struct {
-	SocketClients     *SocketClientsPlan
-	SchemaRegistries  *SchemaRegistriesPlan
-	RESTClients       *RESTClientsPlan
-	AuditSinks        *AuditSinksPlan
-	IdempotencyStores *IdempotencyStoresPlan
-	ObjectStores      *ObjectStoresPlan
-	GroupedCaches     *GroupedCachesPlan
-	Hystrix           *HystrixPlan
-	RedisLeaders      *RedisLeadersPlan
+	SocketClients      *SocketClientsPlan
+	SchemaRegistries   *SchemaRegistriesPlan
+	RESTClients        *RESTClientsPlan
+	AuditSinks         *AuditSinksPlan
+	IdempotencyStores  *IdempotencyStoresPlan
+	ObjectStores       *ObjectStoresPlan
+	GroupedCaches      *GroupedCachesPlan
+	Hystrix            *HystrixPlan
+	RedisLeaders       *RedisLeadersPlan
+	RedisSubscriptions *RedisSubscriptionsPlan
 }
 
 // FileConfigRequestReloader 将固定文件来源和材料解析连接到唯一受管请求发布槽。

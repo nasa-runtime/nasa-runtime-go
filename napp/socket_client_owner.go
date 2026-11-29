@@ -187,16 +187,16 @@ func (o *socketClientsOwner) connect(ctx context.Context, client *naws.Client) e
 func (e *socketClientEntry) guardActivation(publish func() error) error {
 	if !e.critical {
 		state, reason := socketClientHealth(e.client.Observation(), false)
-		e.health.refreshStartupHealth(state, reason)
+		e.health.refreshReadinessEvidence(state, reason)
 		return publish()
 	}
 	err := e.client.WithAuthenticatedConnection(func() error {
-		e.health.refreshStartupHealth(DependencyReady, ReadinessHealthy)
+		e.health.refreshReadinessEvidence(DependencyReady, ReadinessHealthy)
 		return publish()
 	})
 	if err == naws.ErrClientDisconnected {
 		// 旧认证材料不能让已经失去收发资格的关键连接为本代应用开放业务。
-		e.health.refreshStartupHealth(DependencyNotReady, ReadinessUnavailable)
+		e.health.refreshReadinessEvidence(DependencyNotReady, ReadinessUnavailable)
 		return ErrSocketClientReadiness
 	}
 	return err

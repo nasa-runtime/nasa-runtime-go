@@ -54,16 +54,17 @@ type DistributedRateLimit struct {
 }
 
 type distributedRateLimitState struct {
-	provider RateLimitProvider
-	limit    uint32
-	window   time.Duration
-	subject  QuotaSubject
-	header   string
-	proxies  *naweb.ProxyPolicy
-	missing  MissingQuotaSubjectPolicy
-	allowed  atomic.Uint64
-	denied   atomic.Uint64
-	noSource atomic.Uint64
+	provider     RateLimitProvider
+	limit        uint32
+	window       time.Duration
+	subject      QuotaSubject
+	header       string
+	proxies      *naweb.ProxyPolicy
+	missing      MissingQuotaSubjectPolicy
+	allowed      atomic.Uint64
+	denied       atomic.Uint64
+	noSource     atomic.Uint64
+	metricsOwner uint64
 }
 
 // DistributedRateLimitSnapshot 描述当前 HTTP 配额边界已记录的实际结果。

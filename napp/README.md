@@ -368,6 +368,8 @@ redis_pipelines:
 
 通过 `Middleware` 将边界放在原业务正文之前。受管授权路由使用 `RouteAdmission()` 绑定 `AuthorizedRoute.Admission`，在身份和路由权限确认后计量，超额请求不会读取密码正文或写入幂等状态。配额已计量而原请求到期时保留计数，并停止进入业务。HTTP `Snapshot` 独立提供放行、拒绝与主体缺席计数。
 
+在同一应用准备期调用 `RegisterRateLimitMetrics` 登记实际使用的配额门禁。统一 Prometheus、Remote Write 和 OTLP 出口导出 `napp_rate_limit_events_total`，固定 `event` 值为 `allowed`、`denied`、`backend_error`、`invalid_config` 和 `missing_subject`。多个门禁共用的 Redis 提供方只采集一份故障数。OTLP 尾批从原应用内存读取已确认计数，无需连接 Redis。
+
 ## 命名持久幂等存储
 
 `idempotency_stores` 为业务提供固定命名的持久首次执行、响应重放、并行冲突及执行权释放。每个启用名称明确绑定 MySQL、PostgreSQL 或 Redis 来源，启动时验证真实存储。

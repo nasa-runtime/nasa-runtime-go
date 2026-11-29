@@ -302,6 +302,7 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 	schema := scope.directory.schemaMetrics
 	objects := scope.directory.objectMetrics
 	crypto := slices.Clone(scope.directory.cryptoMetrics)
+	rateLimits := slices.Clone(scope.directory.rateLimits)
 	scope.directory.mu.Unlock()
 	if schema != nil {
 		// 只有本应用已经完成初始化的 Registry 才能随统一出口发布原 HTTP 和缓存事实。
@@ -326,6 +327,14 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 		} else {
 			readers = append(readers, source)
 		}
+	}
+	if len(rateLimits) != 0 {
+		// 配额尾批直接读取原应用已经确认的本地计数，无需重新借用已停止的 Redis 来源。
+		reader, err := newRateLimitMetricsReader(rateLimits)
+		if err != nil {
+			return nil, err
+		}
+		readers = append(readers, reader)
 	}
 	// 采集槽覆盖全部原来源与合并终态，避免任何出口绕开实际并发上限。
 	return metrics.NewCollector(metrics.CollectorConfig{

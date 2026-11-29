@@ -80,6 +80,7 @@ type RedisRateLimitProvider struct {
 	backendErrors atomic.Uint64
 	invalidConfig atomic.Uint64
 	faults        [2]nalog.EventGate
+	metricsOwner  uint64
 }
 
 // RedisRateLimitSnapshot 是当前提供方已观察到的固定故障计数。

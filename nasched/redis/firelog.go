@@ -40,20 +40,29 @@ var _ nasched.FireLog = (*FireLog)(nil)
 // - key：参与本调度域的节点共用的原 Redis Hash 键。
 // 返回：未进行 Redis I/O 的适配器，未指定命令入口时拒绝。
 func NewFireLog(commands client.Cmdable, key string) (*FireLog, error) {
-	if commands == nil {
+	if !validCommands(commands) {
 		return nil, ErrFireLog
-	}
-	value := reflect.ValueOf(commands)
-	switch value.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.Interface:
-		if value.IsNil() {
-			return nil, ErrFireLog
-		}
 	}
 	return &FireLog{
 		commands: commands,
 		key:      key,
 	}, nil
+}
+
+// validCommands 业务作用：确认传入的是可借用的 Redis 命令入口，避免将空动态值交给后台。
+// 参数说明：
+// - commands：宿主允许适配器使用的命令对象。
+// 返回：接口和动态命令对象均已赋值时为真。
+func validCommands(commands client.Cmdable) bool {
+	if commands == nil {
+		return false
+	}
+	value := reflect.ValueOf(commands)
+	switch value.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.Interface:
+		return !value.IsNil()
+	}
+	return true
 }
 
 // LastFire 业务作用：读取原 Redis Hash 保存的最后一次确定认领事实。

@@ -38,6 +38,7 @@ type NFSChunkPlan struct {
 	key       string
 	manifest  string
 	total     int64
+	maxPart   int64
 	spec      NFSChunkPlanSpec
 }
 
@@ -84,12 +85,13 @@ func (s *NFSChunkSessions) NewPlan(spec NFSChunkPlanSpec) (NFSChunkPlan, error) 
 		len(spec.TargetDir) > 4096 || len(spec.Parts) == 0 || len(spec.Parts) > int(s.options.MaxParts) {
 		return NFSChunkPlan{}, chunkErr("NFS 上传计划的身份、路径或分片数无效")
 	}
-	var total int64
+	var total, maxPart int64
 	for _, part := range spec.Parts {
 		if part.Bytes < 0 || part.Bytes > s.options.MaxPartBytes || part.Bytes > math.MaxInt64-total {
 			return NFSChunkPlan{}, chunkErr("NFS 上传计划的分片长度无效")
 		}
 		total += part.Bytes
+		maxPart = max(maxPart, part.Bytes)
 	}
 	if total > s.options.MaxObjectBytes {
 		return NFSChunkPlan{}, chunkErr("NFS 上传计划超出对象容量")
@@ -103,9 +105,10 @@ func (s *NFSChunkSessions) NewPlan(spec NFSChunkPlanSpec) (NFSChunkPlan, error) 
 	identity := sha256.Sum256([]byte(s.options.Namespace + "\x00" + spec.TenantID + "\x00" + spec.UploadID))
 	return NFSChunkPlan{
 		namespace: s.options.Namespace,
-		key:       "nasa:object:nfs:upload:" + hex.EncodeToString(identity[:]),
+		key:       nfsChunkUploadKeyPrefix + hex.EncodeToString(identity[:]),
 		manifest:  string(manifest),
 		total:     total,
+		maxPart:   maxPart,
 		spec:      spec,
 	}, nil
 }
@@ -174,7 +177,7 @@ func (s *NFSChunkSessions) Put(ctx context.Context, plan NFSChunkPlan, number in
 		return chunkErr("NFS 分片不属于当前上传计划")
 	}
 	part := plan.spec.Parts[number-1]
-	if int64(len(body)) != part.Bytes || part.Bytes > s.options.MaxPartBytes || sha256.Sum256(body) != part.SHA256 {
+	if int64(len(body)) != part.Bytes || sha256.Sum256(body) != part.SHA256 {
 		// 在写入共享缓存前同时核对长度和原内容摘要，避免占用真实序号。
 		return chunkErr("NFS 分片正文与上传计划不一致")
 	}
@@ -234,7 +237,8 @@ func (s *NFSChunkSessions) Uploaded(ctx context.Context, plan NFSChunkPlan) ([]i
 // 返回：同域且满足接收限制时为真。
 func (s *NFSChunkSessions) acceptsPlan(plan NFSChunkPlan) bool {
 	return s != nil && s.store != nil && plan.namespace == s.options.Namespace && plan.key != "" &&
-		plan.total <= s.options.MaxObjectBytes && len(plan.spec.Parts) <= int(s.options.MaxParts)
+		plan.total <= s.options.MaxObjectBytes && plan.maxPart <= s.options.MaxPartBytes &&
+		len(plan.spec.Parts) <= int(s.options.MaxParts)
 }
 
 // validNFSChunkIdentity 业务作用：约束参与键派生的租户、上传或存储身份，使各层字段边界明确。

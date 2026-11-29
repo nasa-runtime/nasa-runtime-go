@@ -275,7 +275,7 @@ func observeMetricsScrape(ctx context.Context, phase int, version uint64, comple
 	}
 	category, level, reason := 3, slog.LevelError, "source"
 	switch err {
-	case ErrMetricsScrapeConfigInvalid, ErrMetricsAccessTokenInput, metricHTTP.ErrInvalid, metrics.ErrInvalid, metrics.ErrCapacity:
+	case ErrMetricsScrapeConfigInvalid, ErrMetricsAccessTokenInput, metricHTTP.ErrInvalid, metrics.ErrInvalid, metrics.ErrCapacity, metrics.ErrResourceCollectorConfig:
 		category, level, reason = 0, slog.LevelWarn, "invalid"
 	case ErrMetricsRemoteWriteConfigInvalid:
 		category, level, reason = 1, slog.LevelWarn, "remote_write_invalid"

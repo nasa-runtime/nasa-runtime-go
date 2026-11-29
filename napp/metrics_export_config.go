@@ -7,6 +7,7 @@ import (
 
 	metrics "nasa/nametrics-core"
 	metricHTTP "nasa/nametrics-http"
+	"nasa/naml"
 )
 
 // prepareMetricsExportPlans 业务作用：从一代完整配置裁决抓取和主动推送的启用状态，避免两个出口看到不一致的设置。
@@ -29,9 +30,9 @@ func prepareMetricsExportPlans(ctx context.Context, snapshot *ConfigSnapshot) (*
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	value, found, err := resolution.Lookup(metricsBorrowContext{Context: ctx}, "grafana")
+	value, found, err := metricsObservabilityNode(ctx, &resolution)
 	if err != nil {
-		return nil, nil, restoreMetricsFailure(err)
+		return nil, nil, err
 	}
 	scrape := &metricsScrapeState{
 		config: frozen,
@@ -49,20 +50,32 @@ func prepareMetricsExportPlans(ctx context.Context, snapshot *ConfigSnapshot) (*
 		schedule: metricHTTP.DefaultRemoteWriteSchedule(),
 	}
 	if found {
-		grafana, ok := value.(map[string]any)
-		if !ok {
-			return nil, nil, ErrMetricsScrapeConfigInvalid
-		}
-		if value, exists := grafana["observability"]; exists {
-			if err := parseMetricsExporterConfig(value, scrape, remote); err != nil {
-				return nil, nil, err
-			}
+		if err := parseMetricsExporterConfig(value, scrape, remote); err != nil {
+			return nil, nil, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 	return scrape, remote, nil
+}
+
+// metricsObservabilityNode 业务作用：在两个观测入口使用一致的根容器类型，缺失与错误结构保持可区分。
+// 参数说明：
+// - ctx：原配置读取预算。
+// - resolution：固定代的应用配置视图。
+// 返回：被复制的原观测节点，缺失正常，非对象根拒绝，不读取材料。
+func metricsObservabilityNode(ctx context.Context, resolution *naml.Resolution) (any, bool, error) {
+	value, found, err := resolution.Lookup(metricsBorrowContext{Context: ctx}, "grafana")
+	if err != nil || !found {
+		return nil, false, restoreMetricsFailure(err)
+	}
+	mapping, ok := value.(map[string]any)
+	if !ok {
+		return nil, false, ErrMetricsScrapeConfigInvalid
+	}
+	value, found = mapping["observability"]
+	return value, found, nil
 }
 
 // parseMetricsExporterConfig 业务作用：先确定启用的传输模式，再使认证和端点验证只接受该模式的权限。
@@ -85,7 +98,11 @@ func parseMetricsExporterConfig(value any, scrape *metricsScrapeState, remote *m
 			enabled, ok = value.(bool)
 		case "prometheus":
 			prometheus, ok = value.(map[string]any)
-		case "identity", "collectors", "provisioning":
+		case "collectors":
+			if _, err := parseMetricsCollectorConfig(value); err != nil {
+				return err
+			}
+		case "identity", "provisioning":
 			var mapping map[string]any
 			mapping, ok = value.(map[string]any)
 			if field == "identity" {

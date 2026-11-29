@@ -1931,7 +1931,9 @@ grafana:
 ```
 
 `enabled` 缺失时停用，只接受布尔值。`export_mode` 支持 `scrape`、`remote_write` 和 `both`，默认 `scrape`。启用后，`remote_write` 仅推送，`both` 同时开放抓取和推送。抓取和推送计划共同校验整份出口配置，任一启用的出口配置无效时整份计划拒绝。
-缺失观测段得到停用默认计划。出口声明拒绝显式空值、错误容器和未知字段。`identity`、`collectors` 与 `provisioning` 的业务规则由对应消费者验证。
+缺失观测段得到停用默认计划。出口声明拒绝显式空值、错误容器和未知字段。`identity` 与 `provisioning` 的业务规则由对应消费者验证。
+
+`ConfigSnapshot.MetricsCollectors` 读取 `grafana.observability.collectors` 的资源采样声明。采样默认停用，可以独立于指标出口声明启用。普通采样周期默认 5000 毫秒，文件系统默认 30000 毫秒，每轮默认超时 1000 毫秒，普通样本默认保留 15000 毫秒。`filesystems`、`network_interfaces`、`io_devices` 各最多 16 个固定别名，分别指向 Unix 绝对路径、接口名和 `major:minor`。源值不得重复。配置解析只验证声明和预算。
 
 `ConfigSnapshot.MetricsRemoteWrite` 固定同一配置代的 `prometheus.remote_write` 声明。启用时 `endpoint` 必填，必须使用 HTTPS。本地环境 `identity.environment: local` 允许 IPv4 回环或 `localhost` 使用 HTTP。地址禁止内联凭据、查询和片段。`auth` 支持 `none` 或 `bearer`。启用 Bearer 时，`Writer` 在准备阶段读取同代的 `secret://` 引用以确认可用，并在每次请求时继续读取原代的凭据副本。
 

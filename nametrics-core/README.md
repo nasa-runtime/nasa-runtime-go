@@ -143,6 +143,12 @@ HistogramValue.Buckets在出口转换为饱和累计le桶，包含+Inf、sum和c
 
 标签值转义反斜杠、双引号及换行，HELP转义反斜杠及换行。内容类型常量
 PrometheusContentType为text/plain; version=0.0.4; charset=utf-8。
+
+## Prometheus Remote Write 编码
+
+`Snapshot.RemoteWrite(ctx, timestampMillis, limits)` 将同一批已冻结指标编码为 Protobuf 与 Snappy block，保留累计计数、仪表和经典直方图的全部桶、`sum` 与 `count`。每条序列带唯一的 `__name__`，标签按字典序排列，空值省略。调用方提供整批统一的 Unix 毫秒时刻。
+
+默认 `RemoteWriteLimits` 允许 5000 条展开序列，原正文和压缩正文分别最多 1MiB。任何容量不足都拒绝整批。调用方按同一序列的取样顺序投递，并负责接收端、鉴权和传输生命周期。
 调用者先取得完整正文，再交给自己管理的传输层；访问控制、请求与写入期限、网络错误处理均由宿主管理。
 编码不执行I/O，不监听端口或安装HTTP路由，也不把取消当作原业务动作已经停止的证据。
 

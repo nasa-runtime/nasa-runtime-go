@@ -1941,6 +1941,8 @@ grafana:
 
 应用统一装配可使用 `NewMetricsExporterComponent`。在 `DefaultMetricsExporterOptions` 上填写 `Config` 和必要的 `IdentityDefaults`，并按需指定 `ReaderOwner`。两个出口共享业务指标和系统资源缓存的固定目录、采集额度、部署标签及 `napp_process_id`。应用启动阶段校验已预留的完整序列可以放入一个推送批次。共享准入开放后，出口开始推送和响应抓取。推送失败可通过 `metrics_remote_write` 资源的 `MetricsRemoteWriteStatus` 观察。
 
+有限 Batch 通过 `BatchOptions.MetricsExporter` 使用同一出口配置。先完成全部资源及初始化，校验完整观测目录，再开放采集和任务正文。正文可以通过原 `Scope` 查找 `metrics_scrape_address` 或 `metrics_remote_write`。退出时关闭新采样和抓取，并在共享停机预算内排干已受理的请求及已采样的推送批次。
+
 启用 `collectors` 可独立运行系统采样。`metrics_system` 交付只读 `Reader`，应用关闭外部指标出口时仍可以读取本进程的资源缓存。应用关停时等待已开始的系统调用真实结束，再释放采集资源。
 
 同代配置启用 `hystrix` 时，`metrics_interfaces` 提供原应用的只读接口指标。出口先按 `hystrix.max_commands` 预留完整序列，经过初始化屏障后挂接本应用已登记的 Hystrix 命令代次。抓取和推送共享请求结局、真实并发和延迟快照，通过 `command`、`group` 和已绑定的路由模板定位调用。应用使用实际命令代次执行，未登记受管命令时只读目录为空。

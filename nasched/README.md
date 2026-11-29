@@ -62,4 +62,6 @@ err := scheduler.Register("refresh", "catalog", nasched.FixedDelay{
 
 调度器在触发时和 Runner 即将执行正文时分别检查本地资格。跳过的拍点计入 `LeaderSkipped`。排队期间失权时，Runner 归还该次已受理的容量并交付终态，业务正文和跨度不开始。领导观察只证明检查时刻的本地资格，跨副本同拍去重、崩溃恢复和排他写由持久数据面负责。
 
+`FireLog` 定义共享的任务触发认领接口。[Redis 适配器](redis/README.md) 可以读取已有的认领时刻，并以一次原子操作登记原名义触发。
+
 [完整运行示例](../docs/quickstart.md) · [应用阶段](../napp/README.md)

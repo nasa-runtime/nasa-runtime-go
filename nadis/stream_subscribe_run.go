@@ -40,17 +40,8 @@ func prepareStreamReader(ctx context.Context, reader *redis.Client, cluster *red
 		if config.GroupStart == StreamGroupHistory {
 			offset = "0-0"
 		}
-		// 建组只在实际准备阶段发出。BUSYGROUP 保留现有组的位点、消费者和 PEL。
-		cmd := redis.NewCmd(ctx, "XGROUP", "CREATE", stream, config.Group, offset, "MKSTREAM")
-		if err := reader.Process(ctx, redisCommandOnce{Cmd: cmd}); err != nil {
-			if redis.HasErrorPrefix(err, "BUSYGROUP ") {
-				return ">", nil
-			}
-			refreshStreamRoute(ctx, cluster, err)
-			return "", streamReplyFailure(err, "Stream 建组缺少原回执")
-		}
-		if reply, _ := cmd.Result(); reply != "OK" {
-			return "", newErr(KindCodec, "Stream 建组回复缺少 OK")
+		if err := ensureStreamGroup(ctx, reader, cluster, stream, config.Group, offset); err != nil {
+			return "", err
 		}
 		return ">", nil
 	}
@@ -62,6 +53,34 @@ func prepareStreamReader(ctx context.Context, reader *redis.Client, cluster *red
 	default:
 		return prepareStreamTail(ctx, reader, cluster, stream)
 	}
+}
+
+// ensureStreamGroup 业务作用：在实际主节点建立缺失的 Stream 组，保留任何已有组的全部消费进度。
+// 参数说明：
+// - ctx：实际发送与准备的共同期限。
+// - node：已经选定的真实 Redis 节点。
+// - cluster：可选原拓扑，仅用于刷新后续路由。
+// - stream：实际 Stream 键。
+// - group：要创建或确认存在的消费者组。
+// - offset：仅用于首次建组的起点。
+// 返回：只接受原 OK 或明确 BUSYGROUP。执行或确认异常不产生消费许可。
+func ensureStreamGroup(ctx context.Context, node redis.UniversalClient, cluster *redis.ClusterClient, stream, group, offset string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// 建组只在实际准备阶段发出。BUSYGROUP 保留现有组的位点、消费者和 PEL。
+	cmd := redis.NewCmd(ctx, "XGROUP", "CREATE", stream, group, offset, "MKSTREAM")
+	if err := node.Process(ctx, redisCommandOnce{Cmd: cmd}); err != nil {
+		if redis.HasErrorPrefix(err, "BUSYGROUP ") {
+			return nil
+		}
+		refreshStreamRoute(ctx, cluster, err)
+		return streamReplyFailure(err, "Stream 建组缺少原回执")
+	}
+	if reply, _ := cmd.Result(); reply != "OK" {
+		return newErr(KindCodec, "Stream 建组回复缺少 OK")
+	}
+	return nil
 }
 
 // prepareStreamTail 业务作用：在准备期用具体 Redis ID 锚定 Now，避免后续每轮重新求尾部而遗漏中间事件。

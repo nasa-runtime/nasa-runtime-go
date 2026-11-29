@@ -189,6 +189,12 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 传入 `StreamSubscriptionOptions.Activation` 时，准备完成后等待宿主关闭该频道再读取。停机先取消新读取、业务和后续确认的资格，已进入的回调应响应 context。超时同样通过 context 通知，任务仍等实际回调退出。 `Close(ctx)` 等待原连接及回调退役，观察预算耗尽后可以继续等待。 `Observation` 显示本地活动、确认及失败计数。
 
+## Redis Proxy 发布
+
+`PrepareProxy` 在指定 Redis 来源上准备共享 Stream 和消费组。 `ProxyStartNew` 只影响首次建组后的新消息，`ProxyStartHistory` 允许读取历史。复用已有组保持原游标和 PEL。准备阶段校验消费者并发、批量及处理期限，回收闲置阈值须大于业务期限。
+
+`PreparedProxy.Publish(ctx, topic, event, data)` 将业务主题、事件和 JSON 内容写入共享流的固定 `data` 字段。逻辑主题可独立于物理 Stream，显式 `null` 是有效业务值。 `MaxStreamLen` 配置近似保留长度。成功返回经过校验的 Redis 条目 ID。发布结果未知意味着写入可能实际发生，再发布会分配新的 ID。
+
 ## 生命周期与观测
 
 `Elect(locker, key, period)` 在原 Redis 来源的共享锁上竞选。锁的看门狗确认失权或退出时，领导权撤销并取消原任期。`RunTerm(ctx, work)` 交付同时受调用预算和当前任期约束的 context，业务结束后复验原任期。取消只能通知本地工作；远端动作仍须按原业务幂等或 fencing 合同处理。
@@ -203,7 +209,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 ## 能力边界
 
-分区消费通过同一个 `SourceBudget` 共享记录、正文估算与确认预留，实际工作退出才归还；超量响应保护并保留 PEL。它不覆盖驱动输入、发布/管理调用或其它 Redis 组件，也不是 RSS 硬限。RedisJob子包提供显式普通任务心跳、持久维护及消费循环，OrdinaryNode连接普通节点启动与真实排干；共享定义、Fanout协调及未知核对由宿主承担，尚无普通 Stream/Proxy 应用目录。组件名称一致不代表任意 Redis 布局都可互换；跨语言部署固定 profile、键、字段、槽与编码。
+分区消费通过同一个 `SourceBudget` 共享记录、正文估算与确认预留，实际工作退出才归还；超量响应保护并保留 PEL。它不覆盖驱动输入、发布/管理调用或其它 Redis 组件，也不是 RSS 硬限。RedisJob子包提供显式普通任务心跳、持久维护及消费循环，OrdinaryNode连接普通节点启动与真实排干；共享定义、Fanout协调及未知核对由宿主承担。跨语言部署固定 profile、键、字段、槽与编码。
 
 
 显式重入对新创建根的只读采用仅接受正常Begin/Add字段和按新成员总数限定的批次标记；旧阶段控制与未知字段拒绝且不补写，详见[新创建根的显式重入采用边界](job/README.md#新创建根的显式重入采用边界)。

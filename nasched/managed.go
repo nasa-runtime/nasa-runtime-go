@@ -45,6 +45,7 @@ type managedTask struct {
 	stats      TaskSnapshot
 	rejections [3]nalog.EventGate
 	claimFault nalog.EventGate
+	sweepFault nalog.EventGate
 }
 
 // Scheduler 是可独立关闭的本地调度 owner；所有任务通过指定 Runner 受理。
@@ -111,6 +112,10 @@ func NewSchedulerWithOptions(runner *napart.Runner, maximum int, options Schedul
 			return nil, ErrLeaderGate
 		}
 	}
+	if !freezeMisfireOptions(&options) {
+		observeSchedulerConfig(false)
+		return nil, ErrClaimPlan
+	}
 	options.GroupLeaders = maps.Clone(options.GroupLeaders)
 	ctx, cancel := context.WithCancel(context.Background())
 	ownerID := schedulerSequence.Add(1)
@@ -161,7 +166,7 @@ func (s *Scheduler) RegisterWithOptions(name, key string, schedule Schedule, tas
 		return err
 	}
 	_, isCron := schedule.(Cron)
-	if options.Misfire > MisfireClaimOnly || options.Misfire == MisfireClaimOnly &&
+	if options.Misfire > MisfireFireOnce || options.Misfire != MisfireSkip &&
 		(!isCron || !options.Leader || compiled.mode != "disabled" && s.options.FireLog == nil) {
 		s.observeRegistration("invalid_claim_plan")
 		return ErrClaimPlan
@@ -279,7 +284,7 @@ func compileManaged(schedule Schedule, capacity int) (*managedTask, error) {
 	return task, nil
 }
 
-// Start 业务作用：冻结注册表并启动等待开放的触发循环。
+// Start 业务作用：冻结注册表并启动等待开放的正常触发和补偿巡检。
 // 参数说明：
 // - activation：应用共享开放通知；nil 表示独立运行并立即开始计时。
 // 返回：成功启动；重复启动或已经关闭时拒绝，不重复创建循环。
@@ -295,8 +300,16 @@ func (s *Scheduler) Start(activation <-chan struct{}) error {
 	s.started = true
 	s.loops.Add(len(s.tasks))
 	count := len(s.tasks)
+	var misfires []*managedTask
 	for _, task := range s.tasks {
 		go s.runManaged(task, activation)
+		if task.misfire == MisfireFireOnce && task.cron != nil {
+			misfires = append(misfires, task)
+		}
+	}
+	if len(misfires) != 0 {
+		s.loops.Add(1)
+		go s.runMisfire(activation, misfires)
 	}
 	go func() {
 		// 触发循环全部退出之后才等待执行，防止等待归零后又登记新的已受理任务。
@@ -387,12 +400,22 @@ func (s *Scheduler) waitUntil(deadline time.Time) bool {
 	}
 }
 
-// fireManaged 业务作用：在停止门禁与任务并发上限内受理一次触发并保留真实结果责任。
+// fireManaged 业务作用：以正常拍点的名义时刻作为同拍认领界线。
 // 参数说明：
 // - task：当前触发的冻结任务。
 // - scheduledAt：本次计划触发的原时刻，可能早于实际获准执行的时刻。
-// 返回：成功受理凭据；拒绝计数并按固定类别记录，不重试或创建额外执行 goroutine。
+// 返回：本次实际受理凭据。容量、关闭或领导资格拒绝时为空。
 func (s *Scheduler) fireManaged(task *managedTask, scheduledAt time.Time) *napart.Submission {
+	return s.fireWithClaimThreshold(task, scheduledAt, scheduledAt.UnixMilli())
+}
+
+// fireWithClaimThreshold 业务作用：为正常触发与补偿共用执行权和结果观察，按各自界线认领同一账本。
+// 参数说明：
+// - task：当前的冻结任务。
+// - scheduledAt：本次应执行的原名义时刻。
+// - staleBeforeMS：原认领可覆盖的严格 Unix 毫秒界线。
+// 返回：实际受理凭据。拒绝时按有限类别记录，不创建额外业务责任。
+func (s *Scheduler) fireWithClaimThreshold(task *managedTask, scheduledAt time.Time, staleBeforeMS int64) *napart.Submission {
 	event := s.runEvent(task, scheduledAt)
 	// 先复验本次拍点的领导资格，跟随节点不占用本地提交容量。
 	if !task.leader.allows() {
@@ -430,7 +453,7 @@ func (s *Scheduler) fireManaged(task *managedTask, scheduledAt time.Time) *napar
 			s.skipped(event, SkipNotLeader)
 			return nil
 		}
-		if !s.claimTask(ctx, task, event) {
+		if !s.claimTask(ctx, task, event, staleBeforeMS) {
 			return nil
 		}
 		entered = true

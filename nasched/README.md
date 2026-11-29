@@ -66,4 +66,6 @@ err := scheduler.Register("refresh", "catalog", nasched.FixedDelay{
 
 将共享账本传给 `SchedulerOptions.FireLog`，给 leader cron 设置 `TaskOptions.Misfire: MisfireClaimOnly`，使各节点认领同一名义时刻。任务取得执行容量、本地领导资格和持久成功回执后才进入正文。回执未知或已经被认领时跳过。等待认领期间停止或失去本地资格时，已写入的记录保留。该策略仅处理正常触发。
 
+`MisfireFireOnce` 也对正常触发认领，并低频巡检最近已经到达的一个名义拍点。巡检从两分钟窗口向过去扩展，最多查 1830 天。它先用 `LastFire` 核对原位置，再以最近拍点减去时钟容差作为原子认领界线。读取失败时保留原状态，下一轮重新核对。默认每三十秒巡检，容差五秒，可在 `SchedulerOptions` 调整。正常和补偿共用业务容量、顺序和持久账本。
+
 [完整运行示例](../docs/quickstart.md) · [应用阶段](../napp/README.md)

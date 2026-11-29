@@ -11,7 +11,7 @@ type TaskOptions struct {
 	Leader  bool          // 为真时以当前本地领导资格作为执行前提。
 	Group   string        // 选择已登记的组门禁，缺席则使用默认领导来源。
 	Timeout time.Duration // 正值为实际正文的独立期限，零值沿用原调度取消范围。
-	Misfire MisfirePolicy // 设为 MisfireClaimOnly 时只认领正常触发的名义时刻。
+	Misfire MisfirePolicy // 选择正常认领及是否巡检补偿最近错过的名义时刻。
 }
 
 // runWithBudget 业务作用：在真正进入正文时开始独立计时，超时只传播取消并等待实际退出。

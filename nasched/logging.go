@@ -88,7 +88,7 @@ func (s *Scheduler) completeManaged() {
 	s.mu.Lock()
 	stopped := s.stopped
 	count := len(s.tasks)
-	var accepted, rejected, completed, failed, triggerSuppressed uint64
+	var accepted, rejected, completed, failed, triggerSuppressed, claimSuppressed, sweepSuppressed uint64
 	for _, task := range s.tasks {
 		accepted += task.stats.Accepted
 		rejected += task.stats.Rejected
@@ -97,12 +97,15 @@ func (s *Scheduler) completeManaged() {
 		for index := range task.rejections {
 			triggerSuppressed += task.rejections[index].Snapshot().Suppressed
 		}
+		claimSuppressed += task.claimFault.Snapshot().Suppressed
+		sweepSuppressed += task.sweepFault.Snapshot().Suppressed
 	}
 	s.mu.Unlock()
 	// 一次性或禁用计划可能自然结束；完成事件不能冒充已调用停止或外部执行器已关闭。
 	s.logger.Info("scheduler work completed", "operation", "work_complete", "admission_stopped", stopped,
 		"registered", count, "accepted", accepted, "rejected", rejected, "completed", completed, "failed", failed,
 		"trigger_suppressed", triggerSuppressed, "wait_suppressed", s.waitFault.Snapshot().Suppressed,
+		"claim_suppressed", claimSuppressed, "sweep_suppressed", sweepSuppressed,
 		"register_suppressed", s.registerFault.Snapshot().Suppressed, "start_suppressed", s.startFault.Snapshot().Suppressed,
 	)
 	close(s.done)

@@ -13,6 +13,7 @@ type MisfirePolicy uint8
 const (
 	MisfireSkip MisfirePolicy = iota
 	MisfireClaimOnly
+	MisfireFireOnce
 )
 
 // claimTask 业务作用：在 Runner 取得实际责任且本地领导资格成立后认领当前名义触发。
@@ -20,8 +21,9 @@ const (
 // - ctx：仍受调度撤销约束的本次执行范围。
 // - task：当前准备进入正文的固定调度定义。
 // - event：含稳定 ID 和原计划 Unix 毫秒的本拍事实。
+// - staleBeforeMS：允许覆盖原账本记录的严格界线，补偿时已扣除容差。
 // 返回：普通任务无需持久认领；认领任务取得明确且未撤销的执行资格时为真。失败不进入正文。
-func (s *Scheduler) claimTask(ctx context.Context, task *managedTask, event RunEvent) bool {
+func (s *Scheduler) claimTask(ctx context.Context, task *managedTask, event RunEvent, staleBeforeMS int64) bool {
 	if task.misfire == MisfireSkip {
 		return true
 	}
@@ -30,7 +32,7 @@ func (s *Scheduler) claimTask(ctx context.Context, task *managedTask, event RunE
 		return false
 	}
 	// 认领是共享写入，只在实际有容量和本地资格时启动，已存在的本拍位置不会再次授予执行。
-	claimed, err := s.options.FireLog.TryClaimFire(ctx, event.ID, event.FireAtMS, event.FireAtMS)
+	claimed, err := s.options.FireLog.TryClaimFire(ctx, event.ID, event.FireAtMS, staleBeforeMS)
 	s.observeClaim(task, err)
 	if err != nil {
 		// 丢失回执可能已经认领；本节点没有明确执行权，不重试当前拍。

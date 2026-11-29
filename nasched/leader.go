@@ -3,6 +3,7 @@ package nasched
 import (
 	"context"
 	"errors"
+	"time"
 
 	"nasa/natelemetry"
 )
@@ -14,12 +15,14 @@ type LeaderGate func() bool
 
 // SchedulerOptions 选择独立调度实例的遥测以及 leader 任务使用的本地资格来源。
 type SchedulerOptions struct {
-	SpanRecorder  natelemetry.SpanRecorder
-	DefaultLeader LeaderGate
-	GroupLeaders  map[string]LeaderGate
-	Recorder      ExecutionRecorder
-	NodeID        string
-	FireLog       FireLog
+	SpanRecorder         natelemetry.SpanRecorder
+	DefaultLeader        LeaderGate
+	GroupLeaders         map[string]LeaderGate
+	Recorder             ExecutionRecorder
+	NodeID               string
+	FireLog              FireLog
+	MisfireSweepInterval time.Duration  // 零值使用三十秒，最大三百六十五天。
+	MisfireTolerance     *time.Duration // nil 使用五秒，指向零值可关闭容差。
 }
 
 // RegisterLeader 业务作用：为必须有领导资格的计划冻结确切分组或默认资格来源。

@@ -1,32 +1,30 @@
 package search
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
 )
 
-// encode.go —— 跨语言字节保真的两个编码 helper（对照 Rust search/mod.rs 与 nedis-derive）。
+// toJSONOmitNull 编码供 RedisJSON 共享的文档。
 //
-// 【为什么需要它们】RediSearch 的 JSON_ARRAY 模式让 Java/Rust/Go 节点共享同一个数组 key，
-// HASH 模式的字段值字符串也要跨语言一致。Go 标准库的默认行为与 Java/Rust 不一致，会导致
-// 同一逻辑文档跨语言字节分叉（字段多/少、浮点写法不同），故这里逐字节对齐。
-
-// toJSONOmitNull 把文档序列化为 JSON 串，但**递归剔除所有值为 null 的对象成员**
-// （对照 Rust to_json_omit_null / Java @JsonInclude(NON_NULL)）。
+// 业务作用：按共享文档规则去除对象内的空成员，保留数组位置和数字文本。
+// 参数说明:
+//   - doc：需要写入 RedisJSON 的业务文档。
 //
-// 【为什么不能用 Go 的 omitempty】encoding/json 的 omitempty 语义与 NON_NULL 不同：
-// 它对 0/""/false 这些零值也省略（NON_NULL 不省略），且对无 tag 字段完全不省略，会写出 "f":null。
-// 跨语言共享 JSON_ARRAY key 时，Go 写的子文档会比 Java/Rust 多/少字段 → 读回不一致。
-// 这里序列化到通用结构后递归 strip null，与字段是否标 tag 无关，确定性对齐。
+// 返回：成功返回保留零值、数组 null 元素和原数字文本的 JSON；编码失败返回 Codec 错误。
 func toJSONOmitNull(doc any) ([]byte, error) {
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return nil, codecErr("JSON 序列化失败: %v", err)
 	}
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	// 数值必须沿用编码后的文本，避免相邻大整数在写入 Redis 前被归并。
+	decoder.UseNumber()
+	if err := decoder.Decode(&v); err != nil {
 		return nil, codecErr("JSON 反解失败: %v", err)
 	}
 	v = stripNulls(v)

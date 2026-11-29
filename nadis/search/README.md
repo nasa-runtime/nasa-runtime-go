@@ -8,6 +8,8 @@
 
 `Save`、`FindByID`、`RemoveByID` 提供文档操作；`NewQuery` 的 TagEq、Between、TextMatch、GeoWithin、Limit 等表达查询，`NewAggregate` 描述聚合。`NewJsonArrayOps[T]` 处理数组布局，不等于普通 HASH 索引。
 
+编码 RedisJSON 文档时递归省略对象的空成员，保留数组中 `null` 的位置、布尔和数值零值，以及 Go JSON 编码产生的数字文本。RedisJSON 和 Redis Search 的索引仍各自按后端数值类型处理。
+
 ## 配置与边界
 
 索引名称、前缀、字段类型、别名与分桶决定持久布局，跨语言应用必须逐项一致。宿主批准索引创建/删除，`DropIndex(deleteDocuments)` 的文档删除选项具有数据影响。查询的 Raw、聚合表达式和 JSONPath 不能直接接受不受信任输入。

@@ -3,6 +3,7 @@ package naobject
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,11 +71,7 @@ func s3UploadWithFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam) (stri
 		}
 	}()
 
-	videoBytes, err := os.ReadFile(nfsVideo)
-	if err != nil {
-		return "", ioErr("读取本地视频 %s: %v", nfsVideo, err)
-	}
-	s3Relative, err := s3.Upload(ctx, videoBytes, p.Filename, p.PrefixPath, p.PostfixPath, p.PrefixName)
+	s3Relative, err := s3.Upload(ctx, p.Data, p.Filename, p.PrefixPath, p.PostfixPath, p.PrefixName)
 	if err != nil {
 		return "", err
 	}
@@ -94,82 +91,83 @@ func s3UploadWithFrames(ctx context.Context, s3 *NasaAwsS3, p UploadParam) (stri
 	return s3Relative, nil
 }
 
-// s3MergeFrames 业务作用：从原上传分片恢复视频并发布配置的派生帧。
+// assembleS3Video 业务作用：在消耗原 multipart 会话前将原分片流式组装到同一个有界本地文件。
 // 参数说明：
-// - ctx：原分片读取、本地处理和派生上传的期限。
-// - s3：管理分片和帧对象的后端。
+// - ctx：读取和组装原分片的期限。
+// - s3：持有待合并分片的原后端。
 // - root：本次合并一直持有的磁盘暂存根，缓存模式为空。
-// - p：主视频的原身份和派生配置。
-// - key：主视频实际使用的远端对象 key。
-// - uploadID：参与主对象合并的原上传身份。
+// - p：原缓存身份及宿主授权的拼装目录。
+// - key：本次上传实际使用的远端对象。
+// - uploadID：参与主对象合并的原上传 ID。
 // - parts：已验证次序的原分片回执。
-// 返回：全部指定派生帧确认后成功；原材料或任一派生失败时返回错误。
-func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, root *os.Root, p UploadParam, key, uploadID string, parts []partETag) error {
-	cfg := &s3.config
-	store := s3.store
-	nfs := s3.nfs
-	filename := p.Filename
-
-	// 采用合并时确认的会话和片序。任一原片缺失都不能交付派生输出。
-	var buf []byte
-	for _, pe := range parts {
-		var data []byte
-		if cfg.ChunkDataCache {
-			b, err := store.HGet(ctx, filename+"_data", fmt.Sprintf("%d", pe.number))
-			if err != nil {
-				return err
-			}
-			if b == nil {
-				return chunkErr("缺分片数据 %s_data/%d", filename, pe.number)
-			}
-			data = b
-		} else {
-			b, err := s3.readDiskChunk(ctx, root, key, uploadID, pe)
-			if err != nil {
-				return err
-			}
-			data = b
-		}
-		buf = append(buf, data...)
+// 返回：完整暂存文件和归还动作；缺失、超量或冲突时立即释放准备材料。
+func assembleS3Video(ctx context.Context, s3 *NasaAwsS3, root *os.Root, p UploadParam, key, uploadID string, parts []partETag) (*os.File, func(), error) {
+	file, release, err := openVideoScratch(p.PrefixPath)
+	if err != nil {
+		return nil, nil, err
 	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			release()
+		}
+	}()
+	remaining := int64(maxVideoSourceBytes)
+	for _, part := range parts {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if root != nil {
+			n, err := s3.copyDiskVideoPart(ctx, root, key, uploadID, part, file, remaining)
+			if err != nil {
+				return nil, nil, err
+			}
+			remaining -= n
+			continue
+		}
+		data, err := readVideoChunk(ctx, s3.store, p.Filename+"_data", part.number, remaining)
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, err := file.Write(data); err != nil {
+			return nil, nil, ioErr("拼装原视频失败: %v", err)
+		}
+		remaining -= int64(len(data))
+	}
+	if err := validateVideoInputSize(maxVideoSourceBytes - remaining); err != nil {
+		return nil, nil, err
+	}
+	transferred = true
+	return file, release, nil
+}
 
+// s3MergeFrames 业务作用：从已经组装完整的原视频派生各帧并提交到 S3。
+// 参数说明：
+// - ctx：实际解码和派生发布共同的期限。
+// - s3：主对象和帧所属的原后端。
+// - file：本次合并已经准备好的无目录项普通文件。
+// - p：主视频原格式与冻结的帧声明。
+// - key：实际主视频的对象 key。
+// 返回：所有帧确认发布后成功；任一派生失败时返回错误。
+func s3MergeFrames(ctx context.Context, s3 *NasaAwsS3, file *os.File, p UploadParam, key string) error {
 	ym, err := dateFormatYMPath()
 	if err != nil {
 		return ioErr("date format: %v", err)
 	}
 	postfixPath := "/" + ym
-	fnOnly := key
-	if i := strings.LastIndexByte(key, '/'); i >= 0 {
-		fnOnly = key[i+1:]
-	}
-	prefixName := stripExt(fnOnly)
-
-	relative, err := nfs.Upload(ctx, buf, fnOnly, p.PrefixPath, postfixPath, prefixName)
-	if err != nil {
-		return err
-	}
-	videoFile := p.PrefixPath + relative
-
-	// 本地中转视频只供本次派生，退出时归还其空间。
-	defer func() {
-		_ = os.Remove(videoFile)
-	}()
-
 	for i := range p.VideoFrames {
-		framePath, err := frameToPic(ctx, videoFile, &p.VideoFrames[i])
+		frame := &p.VideoFrames[i]
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return ioErr("重置原视频读取位置失败: %v", err)
+		}
+		data, err := runVideoFrame(ctx, file, nfsExt(p.Filename), frame)
 		if err != nil {
 			return err
 		}
-		fname := fileName(framePath)
-		pn := stripExt(fname)
-		bytes, err := os.ReadFile(framePath)
-		if err != nil {
-			return ioErr("读取取帧文件 %s: %v", framePath, err)
-		}
-		if _, err := s3.Upload(ctx, bytes, fname, "", postfixPath, pn); err != nil {
+		name := frameOutputPath(fileName(key), frame)
+		if _, err := s3.Upload(ctx, data, name, "", postfixPath, stripExt(name)); err != nil {
 			return err
 		}
-		_ = os.Remove(framePath)
 	}
 	return nil
 }

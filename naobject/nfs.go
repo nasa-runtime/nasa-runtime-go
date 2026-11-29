@@ -58,6 +58,9 @@ func (n *NasaNfs) UploadParam(ctx context.Context, p UploadParam) (string, error
 		if err != nil {
 			return "", err
 		}
+		if err := validateVideoInputSize(int64(len(p.Data))); err != nil {
+			return "", err
+		}
 		frames = plan
 	}
 	relative, err := n.Upload(ctx, p.Data, p.Filename, p.PrefixPath, p.PostfixPath, p.PrefixName)
@@ -232,7 +235,7 @@ func (n *NasaNfs) ChunkMerge(ctx context.Context, p UploadParam) (string, error)
 		_ = os.Remove(staged)
 		_ = os.Remove(stagingDir)
 	}()
-	if err := n.writeChunkFile(ctx, filename, staged, numbers); err != nil {
+	if err := n.writeChunkFile(ctx, filename, staged, numbers, len(frames) > 0); err != nil {
 		return "", err
 	}
 	if err := ctx.Err(); err != nil {
@@ -266,8 +269,9 @@ func (n *NasaNfs) ChunkMerge(ctx context.Context, p UploadParam) (string, error)
 // - filename：分片缓存中原计划的文件身份。
 // - path：当前合并专有的暂存文件路径。
 // - numbers：已复验完整且有序的分片序号。
+// - video：为 true 时所有分片共享一份派生输入预算。
 // 返回：正文写入、同步和关闭都成功时返回 nil，失败保留源片供后续处理。
-func (n *NasaNfs) writeChunkFile(ctx context.Context, filename, path string, numbers []int32) (resultErr error) {
+func (n *NasaNfs) writeChunkFile(ctx context.Context, filename, path string, numbers []int32, video bool) (resultErr error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 	if err != nil {
 		return ioErr("create merge payload: %v", err)
@@ -277,11 +281,18 @@ func (n *NasaNfs) writeChunkFile(ctx context.Context, filename, path string, num
 			resultErr = ioErr("close merge payload: %v", err)
 		}
 	}()
+	remaining := int64(maxVideoSourceBytes)
 	for _, number := range numbers {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		data, err := n.store.HGet(ctx, filename, strconv.Itoa(int(number)))
+		var data []byte
+		var err error
+		if video {
+			data, err = readVideoChunk(ctx, n.store, filename, number, remaining)
+		} else {
+			data, err = n.store.HGet(ctx, filename, strconv.Itoa(int(number)))
+		}
 		if err != nil {
 			return err
 		}
@@ -291,6 +302,14 @@ func (n *NasaNfs) writeChunkFile(ctx context.Context, filename, path string, num
 		}
 		if _, err := f.Write(data); err != nil {
 			return ioErr("write merge payload: %v", err)
+		}
+		if video {
+			remaining -= int64(len(data))
+		}
+	}
+	if video {
+		if err := validateVideoInputSize(maxVideoSourceBytes - remaining); err != nil {
+			return err
 		}
 	}
 	if err := f.Sync(); err != nil {

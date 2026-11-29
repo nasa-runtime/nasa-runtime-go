@@ -261,6 +261,9 @@ func (a *NasaAwsS3) UploadParam(ctx context.Context, p UploadParam) (string, err
 		if err != nil {
 			return "", err
 		}
+		if err := validateVideoInputSize(int64(len(p.Data))); err != nil {
+			return "", err
+		}
 		if a.nfs == nil {
 			return "", chunkErr("S3 视频派生需要本地暂存服务")
 		}
@@ -402,9 +405,6 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 		if err != nil {
 			return "", err
 		}
-		if a.nfs == nil {
-			return "", chunkErr("S3 视频派生需要本地暂存服务")
-		}
 		// 完成 multipart 后不能回到原会话，完整派生声明须在任何远端变更前确认。
 		p.VideoFrames = frames
 	}
@@ -470,6 +470,16 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 			return "", err
 		}
 	}
+	var videoFile *os.File
+	if isVideo {
+		// 只有完整原片已组装到同一个有界文件时才消耗原远端上传会话。
+		file, release, err := assembleS3Video(ctx, a, diskRoot, p, key, uploadID, parts)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+		videoFile = file
+	}
 	_, err = a.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket:          aws.String(a.s3.BucketName),
 		Key:             aws.String(key),
@@ -488,7 +498,7 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 
 	if isVideo {
 		// 已完成远端主体后释放临时分片，媒体处理失败仍向调用方报告。
-		mergeErr := s3MergeFrames(ctx, a, diskRoot, p, key, uploadID, parts)
+		mergeErr := s3MergeFrames(ctx, a, videoFile, p, key)
 		a.cleanupMergedData(ctx, diskRoot, filename, key, uploadID, parts)
 		if mergeErr != nil {
 			return "", mergeErr

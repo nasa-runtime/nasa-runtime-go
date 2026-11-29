@@ -298,47 +298,50 @@ func (a *NasaAwsS3) diskMergeEntries(ctx context.Context, root *os.Root, object,
 	return nil
 }
 
-// readDiskChunk 业务作用：在实际根中按同一远端上传及原代次取得分片正文。
+// copyDiskVideoPart 业务作用：从同一远端上传及原代次流式写入本次视频拼装文件。
 // 参数说明：
 // - ctx：本地读取原片的期限。
 // - root：本次合并从远端完成前一直持有的原暂存根。
 // - object：完成的主对象 key。
 // - upload：该主对象合并使用的原 uploadId。
 // - part：参与合并的实际分片及预先冻结的磁盘代次。
-// 返回：原暂存对象字节，缺失或文件身份不一致时失败。
-func (a *NasaAwsS3) readDiskChunk(ctx context.Context, root *os.Root, object, upload string, part partETag) ([]byte, error) {
+// - output：当前不可见的整段视频目标。
+// - remaining：整段视频余下的字节额度。
+// 返回：已验证并写入的原片字节数；超量、缺失或原身份冲突时要求放弃本次拼装。
+func (a *NasaAwsS3) copyDiskVideoPart(ctx context.Context, root *os.Root, object, upload string, part partETag, output io.Writer, remaining int64) (int64, error) {
 	if part.disk.Generation == "" {
-		return nil, chunkErr("S3 暂存分片缺少原代次证据")
+		return 0, chunkErr("S3 暂存分片缺少原代次证据")
 	}
 	proof, err := root.Lstat(part.disk.diskChunkGuard())
 	if err != nil || !proof.Mode().IsRegular() {
-		return nil, ioErr("S3 暂存代次文件不可确认")
+		return 0, ioErr("S3 暂存代次文件不可确认")
 	}
 	file, err := openStagedRegularFile(root, a.diskChunkName(object, upload, part.number))
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer file.Close()
 	actual, err := file.Stat()
 	if err != nil || !os.SameFile(proof, actual) {
 		// 派生只允许读取原物理正文，不能从同名替换文件产生业务对象。
-		return nil, chunkErr("S3 暂存分片物理身份不一致")
+		return 0, chunkErr("S3 暂存分片物理身份不一致")
 	}
-	body, err := io.ReadAll(io.LimitReader(nfsChunkContextReader{
+	if actual.Size() > remaining {
+		return 0, chunkErr("合并视频分片超过剩余容量")
+	}
+	digest := sha256.New()
+	n, err := io.Copy(io.MultiWriter(output, digest), io.LimitReader(nfsChunkContextReader{
 		ctx:    ctx,
 		reader: file,
-	}, s3MultipartMaxPartBytes+1))
+	}, actual.Size()))
 	if err != nil {
-		return nil, ioErr("读取 S3 暂存分片失败: %v", err)
+		return 0, ioErr("拼装 S3 暂存分片失败: %v", err)
 	}
-	if int64(len(body)) > s3MultipartMaxPartBytes {
-		return nil, chunkErr("S3 暂存分片超过容量")
+	after, err := file.Stat()
+	if err != nil || after.Size() != n || n != actual.Size() || hex.EncodeToString(digest.Sum(nil)) != part.disk.SHA256 {
+		return 0, chunkErr("S3 暂存分片与原内容冲突")
 	}
-	digest := sha256.Sum256(body)
-	if hex.EncodeToString(digest[:]) != part.disk.SHA256 {
-		return nil, chunkErr("S3 暂存分片与原内容冲突")
-	}
-	return body, nil
+	return n, nil
 }
 
 // openStagedRegularFile 业务作用：只从受限根采用已校验名称的普通文件，避免读入其它材料。

@@ -24,6 +24,8 @@ amount, err := nanum.MultiplyDecimal(price, quantity)
 
 scale 和舍入是业务合同，调用链需保持一致；截断、向上/向下与四舍五入不能互换。除零、不可表示范围和非法精度通过错误或对应入口的约定处理，不能忽略错误后继续落账。
 
+`ToFixedStr` 接收十进制和科学计数法文本，允许首尾空白。数字分隔符、十六进制文本和非有限值返回解析错误。文本经 `float64` 转换，半数朝正无穷量化。
+
 内部数值使用有符号 128 位等价范围，传入 `big.Int` 不代表无限精度。固定 scale 上限 `MaxScale` 为 8，默认 `DefaultScale` 为 8；Decimal 的 scale 合同由对应入口决定。`Decimal` 零值表示零，`Unscaled()` 返回独立整数副本。`NewDecimalRaw` 超出内部范围会 panic；外部输入宜走返回 error 的解析入口。限制字符串长度、指数与聚合项数，不并发修改共享 `big.Int`。
 
 ## 配置与观测

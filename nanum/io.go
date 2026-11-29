@@ -15,12 +15,20 @@ func javaMathRound(x float64) float64 {
 	return math.Floor(x + 0.5)
 }
 
-// ToFixedStr **十进制 / 科学计数法字符串** → 定点。
+// ToFixedStr 业务作用：将标准十进制或科学计数法文本按兼容浮点舍入转换为固定精度金额。
+// 参数说明：
+// - val：可带首尾空白的原金额文本。
+// - scale：目标固定小数位，范围为 0 至 MaxScale。
+// 返回：有符号 128 位内的定点系数；非法文本、非有限值、精度或范围错误时无部分结果。
 func ToFixedStr(val string, scale uint32) (*big.Int, error) {
 	if err := checkScale(scale); err != nil {
 		return nil, err
 	}
 	s := strings.TrimSpace(val)
+	// Go 的浮点解析器还接收源码数字分隔符。拒绝这些额外语法可使同一金额在不同端一致通过输入校验。
+	if strings.ContainsRune(s, '_') {
+		return nil, errParse("非法数字: %q", val)
+	}
 	if hs := strings.TrimLeft(s, "+-"); strings.HasPrefix(hs, "0x") || strings.HasPrefix(hs, "0X") {
 		return nil, errParse("不支持十六进制浮点字面量: %q", val)
 	}

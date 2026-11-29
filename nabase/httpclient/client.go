@@ -80,7 +80,12 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 	defer s.release()
 	var clientSpan *natelemetry.Span
 	var spanStatus uint16
+	var releaseRecorder func()
 	defer func() {
+		if releaseRecorder != nil {
+			// 跨度完成后才允许宿主关闭记录器，异常展开也必须归还原借用。
+			defer releaseRecorder()
+		}
 		if clientSpan != nil {
 			// 延续原调用的真实责任，响应及正文退出后才提交本次客户端跨度。
 			clientSpan.Finish(spanStatus)
@@ -134,9 +139,14 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 	if c.admission != nil {
 		// 在编码、服务发现与网络副作用之前复验借用资格，实际准入回调退出前继续占用原客户端责任。
 		abnormalKind = ErrAdmission
-		if admissionErr := c.admission(callContext); admissionErr != nil {
+		recorder, release, admissionErr := c.admission(callContext)
+		releaseRecorder = release
+		if admissionErr != nil {
 			mainDone = true
 			return nil, newCallError(ErrAdmission, admissionErr)
+		}
+		if recorder != (natelemetry.SpanRecorder{}) {
+			callContext = natelemetry.WithSpanRecorder(callContext, recorder)
 		}
 		if cause := callContext.Err(); cause != nil {
 			// 准入回调可能消耗总预算，期限已尽时不再进入业务编码或发现。

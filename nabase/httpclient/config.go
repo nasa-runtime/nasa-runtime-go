@@ -58,7 +58,7 @@ type Config struct {
 
 type Client struct {
 	state     *clientState
-	admission CallAdmission
+	admission RecorderAdmission
 }
 
 type clientState struct {

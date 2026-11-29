@@ -134,7 +134,7 @@ func (o *applicationRESTOwner) prepare(ctx context.Context, scope *Scope) error 
 	if err := RegisterInitializerCleanup(scope, "rest-http", o.close); err != nil {
 		return err
 	}
-	app, gate := scope.directory.application, scope.gate
+	app := scope.directory.application
 	for _, plan := range o.plans {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -144,11 +144,7 @@ func (o *applicationRESTOwner) prepare(ctx context.Context, scope *Scope) error 
 			return err
 		}
 		o.connections = append(o.connections, connection)
-		business, err := connection.client.BorrowWithAdmission(func(context.Context) error {
-			return gate.Admit(func() error {
-				return nil
-			})
-		})
+		business, err := connection.client.BorrowWithRecorderAdmission(app.admitOutboundTelemetry)
 		if err != nil {
 			return err
 		}

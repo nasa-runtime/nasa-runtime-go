@@ -309,24 +309,13 @@ func (h Handle[T]) Use(ctx context.Context, action func(T) error) (err error) {
 		h.owner.observeFailure(resourceUseFailure(err), h.id)
 		return err
 	}
-	h.owner.mu.Lock()
-	if h.owner.retired {
-		// 新借用与退役共享门禁；释放锁后才输出拒绝，不让日志延后其它借用的归还。
-		h.owner.mu.Unlock()
+	if !h.owner.tryBorrow() {
+		// 退役拒绝在锁外观察，不让日志延后其它借用的归还。
 		h.owner.observeFailure(8, h.id)
 		return ErrClosed
 	}
-	// 借用与退役同锁裁决，计入真实责任后再放行正文；退役后的 Wait 不会与新 Add 交错。
-	h.owner.users.Add(1)
-	h.owner.active++
-	h.owner.mu.Unlock()
-	defer func() {
-		// 该 defer 最后执行，正文和终态日志都退出后才能允许物理资源 Close。
-		h.owner.mu.Lock()
-		h.owner.active--
-		h.owner.mu.Unlock()
-		h.owner.users.Done()
-	}()
+	// 正文和终态日志都退出后才归还原责任，避免物理资源提前关闭。
+	defer h.owner.releaseBorrow()
 	returned, exited := false, true
 	defer func() {
 		if exited {
@@ -354,6 +343,31 @@ func (h Handle[T]) Use(ctx context.Context, action func(T) error) (err error) {
 		h.owner.observeRecovery(h.id, 9, 10, 11, 12, 13, 14)
 	}
 	return err
+}
+
+// tryBorrow 业务作用：在资源退役前保留本次借用，使物理关闭等待真实归还。
+// 参数说明: 无。
+// 返回：已计入原资源真实借用时为真。退役后稳定拒绝，允许原关闭方等待已有借用。
+func (owner *resourceOwner) tryBorrow() bool {
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if owner.retired {
+		return false
+	}
+	// 与退役共用锁，先计入当前责任再开放资源使用，退役后的 Wait 不会与新 Add 交错。
+	owner.users.Add(1)
+	owner.active++
+	return true
+}
+
+// releaseBorrow 业务作用：在最后一次实际使用结束后归还原资源借用。
+// 参数说明: 无。
+// 返回：原活动借用减少，最后一项归还允许退役继续。
+func (owner *resourceOwner) releaseBorrow() {
+	owner.mu.Lock()
+	owner.active--
+	owner.mu.Unlock()
+	owner.users.Done()
 }
 
 // retire 业务作用：先撤销某资源 owner 的新借用，再等待所有借用和终态日志真实结束。

@@ -162,6 +162,10 @@ Snapshot交付Allowed、Denied、UnmatchedObserved、UnmatchedDenied及当前完
 
 解析得到的字段用于重建 AAD，调用方须使用真实 HTTP target、受信租户及固定路由配置，并在密文认证后执行时间窗与重放检查。只使用报文编解码的路由仍由宿主装配密码处理和流量限制。
 
+`ModernCryptoReplayGuard` 在认证通过后按租户、路由密钥域、`kid` 和 `rid` 原子登记请求。`NewMemoryModernCryptoReplayGuard` 适用于单进程，容量达到上限时继续保留所有未过期占位。多个实例可使用 `NewRedisModernCryptoReplayGuard`，共同配置同一 Redis 主来源及 namespace。Redis 客户端需关闭命令自动重试，并开启 context 和正的拨号、读写期限。Redis 的保留、复制、故障转移和避免淘汰有效占位由部署负责。
+
+保留时间须覆盖允许的过去、未来时钟窗口与最长请求处理时间。重复请求沿用原到期时间。占位异常或结果未知时禁止调用业务，原占位等到期后释放。Redis `Readiness` 以独立短期键探测写权限和 TTL 命令，业务 `rid` 保持原作用域。
+
 ## 同目录 OpenAPI
 
 `NewOpenAPIPlan(routes, config)` 使用待装配的同一组 `AuthorizedRoute`，把方法、路径、媒体和保护声明派生为 [OpenAPI 3.1 合同](../naopenapi/README.md)。`OpenAPIConfig.Operations` 必须按规范大写的 `METHOD 路径模板` 精确覆盖完整目录，每项只提供 `OpenAPIOperation` 的 ID、显式 DTO schema、query/header 参数、成功与额外响应以及流式声明，不能另传方法、路径、媒体或身份标记。`Limits` 明确设置为 `naopenapi.DefaultLimits()` 或全部为正的受限值。

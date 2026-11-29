@@ -16,6 +16,21 @@ import (
 //
 // 返回：成功返回保留零值、数组 null 元素和原数字文本的 JSON；编码失败返回 Codec 错误。
 func toJSONOmitNull(doc any) ([]byte, error) {
+	value, err := jsonValueOmitNull(doc)
+	if err != nil {
+		return nil, err
+	}
+	return marshalJSONDocument(value)
+}
+
+// jsonValueOmitNull 保留一次编码得到的文档值，供落盘前核对和最终序列化共同使用。
+//
+// 业务作用：以共享空值规则整理原始编码正文。
+// 参数说明:
+//   - doc：需要写入 RedisJSON 的业务文档。
+//
+// 返回：成功返回去除对象空成员后的 JSON 值，数字仍为 json.Number；编码或解码失败返回 Codec 错误。
+func jsonValueOmitNull(doc any) (any, error) {
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return nil, codecErr("JSON 序列化失败: %v", err)
@@ -27,8 +42,18 @@ func toJSONOmitNull(doc any) ([]byte, error) {
 	if err := decoder.Decode(&v); err != nil {
 		return nil, codecErr("JSON 反解失败: %v", err)
 	}
-	v = stripNulls(v)
-	out, err := json.Marshal(v)
+	return stripNulls(v), nil
+}
+
+// marshalJSONDocument 把已经整理过的文档值转换成 RedisJSON 参数。
+//
+// 业务作用：在写入前完成最终编码，由调用方处理编码失败。
+// 参数说明:
+//   - value：已应用业务空值和身份规则的 JSON 值。
+//
+// 返回：成功返回可发送的 JSON 正文，失败返回 Codec 错误。
+func marshalJSONDocument(value any) ([]byte, error) {
+	out, err := json.Marshal(value)
 	if err != nil {
 		return nil, codecErr("JSON 重新序列化失败: %v", err)
 	}

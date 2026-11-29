@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"reflect"
 
 	"github.com/redis/go-redis/v9"
@@ -138,10 +139,16 @@ func (o *JsonArrayOps[T]) Meta() *DocMeta { return o.meta }
 
 // ───────── save 族 ─────────
 
-// Save 追加保存（不查重）：initOrAppend 到实体算出的目标 key（ARRAY=单 key；BUCKET=按 subId 定桶）。
-// 同 subId 重复 Save 会产生重复子文档——需要“同 id 覆盖”用 SaveOrReplace（对照 Rust save）。
+// Save 向文档所在的数组或桶追加一个子文档。
+//
+// 业务作用：在业务分组内保存已核对持久身份的子文档，允许重复 ID。
+// 参数说明:
+//   - ctx：本次 Redis 操作的取消和期限。
+//   - doc：提供分组、子文档 ID 与持久正文的业务对象。
+//
+// 返回：Redis 确认追加时成功；正文身份不一致时拒绝写入，其余错误可能需要回读确认。
 func (o *JsonArrayOps[T]) Save(ctx context.Context, doc *T) error {
-	key, body, err := o.keyAndBody(doc)
+	key, body, _, err := o.keyAndBody(doc)
 	if err != nil {
 		return err
 	}
@@ -151,33 +158,46 @@ func (o *JsonArrayOps[T]) Save(ctx context.Context, doc *T) error {
 	return nil
 }
 
-// SaveOrReplace 替换-或-追加：同 subId 旧子文档先删再追加（replaceOrAppend 单脚本原子；对照 Rust save_or_replace）。
+// SaveOrReplace 在文档所在数组或桶内替换相同 ID 的子文档。
+//
+// 业务作用：让本次覆盖的选择条件与待写正文共用同一个业务身份。
+// 参数说明:
+//   - ctx：本次 Redis 操作的取消和期限。
+//   - doc：提供分组、子文档 ID 与持久正文的业务对象。
+//
+// 返回：Redis 确认替换或追加时成功；正文身份不一致时保留旧文档，其余错误可能需要回读确认。
 func (o *JsonArrayOps[T]) SaveOrReplace(ctx context.Context, doc *T) error {
-	key, body, err := o.keyAndBody(doc)
+	key, body, id, err := o.keyAndBody(doc)
 	if err != nil {
 		return err
 	}
-	v := reflect.ValueOf(doc)
-	filter, err := o.idFilter(o.info.idOf(v))
+	filter, err := o.idFilter(id)
 	if err != nil {
 		return err
 	}
+	// 只有正文与查询条件采用同一个 ID 时，脚本才能安全删除原记录。
 	if err := o.scReplaceOrAppend.Run(ctx, o.client, []string{key}, filter, body).Err(); err != nil {
 		return redisErr(err, "REPLACE_OR_APPEND 失败")
 	}
 	return nil
 }
 
-// SaveAll 批量保存：按最终 key 分组（BUCKET 下不同 subId 自然分到不同桶），每组一条 initOrAppend。
-// 用 go-redis Pipeline 单次 flush（对照 Rust save_all 的 PipelineSession）。
+// SaveAll 批量向各文档所在数组或桶追加子文档。
+//
+// 业务作用：先核对整批文档身份，再按物理键提交，防止错误正文导致部分分组提前写入。
+// 参数说明:
+//   - ctx：本次批量 Redis 操作的取消和期限。
+//   - docs：需要追加的业务文档。
+//
+// 返回：全部分组获确认时返回文档数量；本地校验失败时写入数为零，Redis 或传输失败可能已有部分分组写入。
 func (o *JsonArrayOps[T]) SaveAll(ctx context.Context, docs []T) (int, error) {
 	if len(docs) == 0 {
 		return 0, nil
 	}
-	// 分组：key → 该 key 下待追加的子文档 JSON 列表。
+	// 在建立 Redis 批次前完成所有正文的身份校验，防止本地拒绝留下已写入的其它分组。
 	grouped := map[string][]string{}
 	for i := range docs {
-		key, body, err := o.keyAndBody(&docs[i])
+		key, body, _, err := o.keyAndBody(&docs[i])
 		if err != nil {
 			return 0, err
 		}
@@ -351,20 +371,70 @@ func (o *JsonArrayOps[T]) CountInArray(ctx context.Context, parts []string, q *Q
 
 // ───────── 内部工具 ─────────
 
-// keyAndBody 算目标 key（ARRAY=单 key；BUCKET=按 subId 定桶）+ 序列化文档 JSON。
-func (o *JsonArrayOps[T]) keyAndBody(doc *T) (string, string, error) {
+// keyAndBody 生成经过验证的单次文档写入所需内容。
+//
+// 业务作用：以同次观察的 ID 派生分桶键、核对持久正文，并供调用方匹配旧子文档。
+// 参数说明:
+//   - doc：提供分组、身份与 JSON 正文的业务文档。
+//
+// 返回：成功返回目标键、持久正文和原 ID；键布局、正文身份或编码不合约时返回错误，无 Redis 写入。
+func (o *JsonArrayOps[T]) keyAndBody(doc *T) (string, string, string, error) {
+	if doc == nil {
+		return "", "", "", configErr("ARRAY 写入需要文档")
+	}
 	v := reflect.ValueOf(doc)
+	id := o.info.idOf(v)
 	parts := o.info.arrayKeyParts(v)
-	key, err := o.meta.ArrayKeyFor(parts, o.info.idOf(v))
+	key, err := o.meta.ArrayKeyFor(parts, id)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	// 用 toJSONOmitNull 剔除 null 成员（NON_NULL），与 Java/Rust 共享同一 JSON_ARRAY key 时字节对齐。
-	body, err := toJSONOmitNull(*doc)
+	value, err := jsonValueOmitNull(*doc)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	return key, string(body), nil
+	object, _ := value.(map[string]any)
+	// 身份缺失、错型或改值时拒绝，避免 Lua 先删除按原 ID 查到的记录再写入不同身份。
+	if !arrayIdentityMatches(id, object[o.meta.IDName], o.meta.IDNumeric) {
+		return "", "", "", configErr("ARRAY 文档编码的身份与 ID 不一致")
+	}
+	body, err := marshalJSONDocument(value)
+	if err != nil {
+		return "", "", "", err
+	}
+	return key, string(body), id, nil
+}
+
+// arrayIdentityMatches 核对 JSON 对象中的身份能否代表已观察的业务 ID。
+//
+// 业务作用：保留 i64 全域的整数比较，阻止浮点舍入合并相邻身份。
+// 参数说明:
+//   - id：键与覆盖条件使用的业务 ID。
+//   - stored：一次 JSON 编码后从根对象取得的身份值。
+//   - numeric：元数据声明的身份是否使用数值。
+//
+// 返回：值和类型相符时返回 true；缺失、类型不符和歧义比较返回 false。
+func arrayIdentityMatches(id string, stored any, numeric bool) bool {
+	if !numeric {
+		value, ok := stored.(string)
+		return ok && value == id
+	}
+	number, ok := stored.(json.Number)
+	if !ok {
+		return false
+	}
+	expectedInt, expectedErr := parseInt64(id)
+	storedInt, storedErr := number.Int64()
+	if expectedErr == nil && storedErr == nil {
+		return expectedInt == storedInt
+	}
+	// 任一侧为浮点形式时，只在相邻整数能精确区分的范围内比较。
+	const floatIdentityLimit = 1 << 53
+	expected, expectedErr := parseFloat64(id)
+	actual, storedErr := number.Float64()
+	return expectedErr == nil && storedErr == nil &&
+		math.Abs(expected) < floatIdentityLimit && math.Abs(actual) < floatIdentityLimit &&
+		expected == actual
 }
 
 // keyForSubDoc 路由：ARRAY 模式单 key；BUCKET 模式按 subId 定桶（对照 Rust key_for_sub_doc）。

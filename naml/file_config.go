@@ -13,8 +13,10 @@ import (
 type FileConfigOptions struct {
 	// Source 包含必需主文件、单个 profile 选择及每轮文件读取/解析预算。
 	Source ProfileLoadOptions
-	// ImportPolicy 零值禁止非空导入；Nacos 描述仍因缺少远端装配入口而返回 Unsupported。
+	// ImportPolicy 零值禁止非空导入，启用远端描述时还需宿主提供实际读取来源。
 	ImportPolicy ImportPolicy
+	// RemoteImports 借用宿主的外部配置读取能力，nil 时拒绝远端导入。
+	RemoteImports RemoteImportSource
 	// Imports 限制引导声明和文件模式规模，不由正文提供额度。
 	Imports ImportOptions
 	// DirectoryReadCalls 限制每个通配组的一轮枚举，零值采用默认。
@@ -27,13 +29,13 @@ type FileConfigOptions struct {
 	Resolve Options
 	// Fingerprint 约束最终值编码，超额不交付完整候选。
 	Fingerprint FingerprintOptions
-	// Observation 约束本地来源观察身份编码，不包含环境或应用状态。
+	// Observation 约束文件及远端导入观察的身份编码，不包含环境或应用状态。
 	Observation ObservationOptions
 	// WatchPlan 约束交付给宿主的文件与目录观察需求，不启动监听。
 	WatchPlan WatchPlanOptions
 }
 
-// FileConfigLoader 固定环境、主文件、profile 和宿主权限，分阶段构造本地启动候选，不发布运行态。
+// FileConfigLoader 固定环境、主文件、profile 和宿主权限，分阶段构造启动候选，不发布运行态。
 // 每次 Prepare 是新的引导观察；使用后不可复制，可并发创建独立候选，不自动执行热更新。
 type FileConfigLoader struct {
 	profile       *ProfileLoader
@@ -44,6 +46,7 @@ type FileConfigLoader struct {
 	observer      *SourceFingerprinter
 	watchPlanner  *WatchPlanner
 	options       FileImportOptions
+	remote        RemoteImportSource
 	id            uint64
 	faults        [3][len(configErrorKinds) + 3]nalog.EventGate
 }
@@ -58,7 +61,7 @@ type PreparedFileConfig struct {
 	resolver  *Resolver
 }
 
-// FileConfig 是已完成本地来源装配、环境覆盖、求值和来源复验的候选，不代表组件已应用。
+// FileConfig 是已完成来源装配、环境覆盖、求值和本地证据复验的候选，不代表组件已应用。
 type FileConfig struct {
 	owner       uint64
 	loader      *FileImportLoader
@@ -135,7 +138,8 @@ func NewFileConfigLoader(root *os.Root, environment *Environment, options FileCo
 			Load:               options.Source.Load,
 			DirectoryReadCalls: options.DirectoryReadCalls,
 		},
-		id: configSequence.Add(1),
+		remote: options.RemoteImports,
+		id:     configSequence.Add(1),
 	}
 	if decision := bootstrapConfigFault.Recovery(); decision.Emit {
 		configLogger.Info("configuration bootstrap options observed valid", "operation", "file_config_options", "owner_id", result.id, "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
@@ -180,7 +184,7 @@ func (l *FileConfigLoader) Prepare(ctx context.Context) (result *PreparedFileCon
 	if err != nil {
 		return nil, err
 	}
-	files, err := NewFileImportLoader(l.profile.batch.files.root, l.profile.batch.plan, imports, l.options)
+	files, err := newFileImportLoader(l.profile.batch.files.root, l.profile.batch.plan, imports, l.options, l.remote != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +225,7 @@ func (p *PreparedFileConfig) SelectPresent(ctx context.Context, paths []string) 
 	return p.preparedResolver().selectValues(ctx, p.bootstrap.tree, paths, p.bootstrap.origins, true)
 }
 
-// Finish 业务作用：只按同次引导证据的冻结计划完成本地装配、最终环境覆盖及完整求值。
+// Finish 业务作用：只按同次引导证据的冻结计划完成来源装配、最终环境覆盖及完整求值。
 // 参数说明：
 // - ctx：引导资格、来源获取、求值和最终复验边界的取消和期限。
 // 返回：按本句柄保护策略交付完整候选；主文件或任一 profile 候选已知变化均拒绝，不重新解释 imports 或以新引导替换旧材料。
@@ -237,7 +241,16 @@ func (p *PreparedFileConfig) Finish(ctx context.Context) (result *FileConfig, er
 	if err := l.profile.Revalidate(ctx, p.base); err != nil {
 		return nil, err
 	}
-	files, err := p.files.Load(ctx)
+	var remote []RemoteImportDocument
+	if p.files.remoteCount > 0 {
+		// 先确认原引导资格再调用宿主读取，远端材料取得后仍用完全相同的本地计划复验。
+		received, err := l.remote(ctx, p.imports)
+		if err != nil {
+			return nil, err
+		}
+		remote = received
+	}
+	files, err := p.files.load(ctx, remote)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +321,7 @@ func (p *PreparedFileConfig) matchBootstrap(ctx context.Context, files *Imported
 // Load 业务作用：连续执行新的引导观察与完整装配，方便不需要分阶段引导字段的宿主。
 // 参数说明：
 // - ctx：本次准备、完成和证据复验共享的取消与期限。
-// 返回：完整本地配置候选；每次调用独立准备，不代表对已运行应用的热更新授权。
+// 返回：完整配置候选；每次调用独立准备，不代表对已运行应用的热更新授权。
 func (l *FileConfigLoader) Load(ctx context.Context) (*FileConfig, error) {
 	prepared, err := l.Prepare(ctx)
 	if err != nil {
@@ -317,7 +330,7 @@ func (l *FileConfigLoader) Load(ctx context.Context) (*FileConfig, error) {
 	return prepared.Finish(ctx)
 }
 
-// Revalidate 业务作用：在宿主业务校验结束后再次核对候选来源，而不发布应用或重选计划。
+// Revalidate 业务作用：在宿主业务校验结束后再次核对候选的本地证据，远端读取得到的版本由宿主管理。
 // 参数说明：
 // - ctx：本轮来源复验的取消和期限。
 // - candidate：本加载器完整交付的候选，不接受其它 owner 或未初始化结果。

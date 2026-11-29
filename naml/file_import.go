@@ -22,6 +22,7 @@ type FileImportLoader struct {
 	batch       *FileBatchLoader
 	entries     []ImportEntry
 	directories []*DirectorySource
+	remoteCount int
 	reserved    int
 	nameBytes   int
 	id          uint64
@@ -35,6 +36,8 @@ type FileImportSource struct {
 	ImportIndex int
 	// MatchIndex 是本组自然顺序的零起始索引，精确导入为0，基线为-1。
 	MatchIndex int
+	// Remote 标记由宿主远端适配器交付的文档。文件及基线使用零值。
+	Remote bool
 }
 
 // ImportedFiles 保存完整本地候选及对应的目录、文件和缺失观察，不代表配置已应用。
@@ -46,6 +49,7 @@ type ImportedFiles struct {
 	sources     []FileImportSource
 	baseCount   int
 	groups      []fileImportGroup
+	remote      []remoteImportObservation
 }
 
 type fileImportGroup struct {
@@ -65,6 +69,18 @@ var fileImportConfigFault nalog.EventGate
 // - options：单份和累计文件预算，以及每组目录枚举调用额度。
 // 返回：不执行文件 I/O 的固定加载器；远端声明即使 optional 也返回 Unsupported，非法计划或预算整体拒绝。
 func NewFileImportLoader(root *os.Root, base []FileInput, imports *ImportPlan, options FileImportOptions) (result *FileImportLoader, err error) {
+	return newFileImportLoader(root, base, imports, options, false)
+}
+
+// newFileImportLoader 业务作用：为已配置宿主来源的引导过程冻结本地读取计划和远端声明容量。
+// 参数说明：
+// - root：宿主已打开的根能力。
+// - base：固定主文件和 profile 基线。
+// - imports：已用宿主来源策略验证的原导入声明。
+// - options：共同合并及文件读取预算。
+// - allowRemote：当前引导加载器是否持有宿主远端适配器。
+// 返回：无 I/O 的完整计划。远端条目只有宿主已交付外部来源能力并计入预算后才允许。
+func newFileImportLoader(root *os.Root, base []FileInput, imports *ImportPlan, options FileImportOptions, allowRemote bool) (result *FileImportLoader, err error) {
 	defer func() {
 		if err != nil {
 			if decision := fileImportConfigFault.Failure(); decision.Emit {
@@ -77,7 +93,12 @@ func NewFileImportLoader(root *os.Root, base []FileInput, imports *ImportPlan, o
 		return nil, &ConfigError{kind: Invalid}
 	}
 	// 类型权限不能被 optional 变成静默跳过，整个计划必须在任何读取前具备受支持的执行路径。
+	remoteCount := 0
 	for _, entry := range imports.entries {
+		if entry.kind == NacosImport && allowRemote {
+			remoteCount++
+			continue
+		}
 		if entry.kind != FileImport {
 			return nil, &ConfigError{kind: Unsupported}
 		}
@@ -92,14 +113,21 @@ func NewFileImportLoader(root *os.Root, base []FileInput, imports *ImportPlan, o
 			return nil, &ConfigError{kind: Limit}
 		}
 	}
-	for _, entry := range imports.entries {
+	for index, entry := range imports.entries {
+		if entry.kind == NacosImport {
+			if !mergeCharge(&reserved, 1, batch.merger.options.Sources) ||
+				!mergeCharge(&names, len(remoteImportName(index)), batch.merger.options.NameBytes) {
+				return nil, &ConfigError{kind: Limit}
+			}
+			continue
+		}
 		if !entry.pattern.IsGlob() && (!mergeCharge(&reserved, 1, batch.merger.options.Sources) || !mergeCharge(&names, len(entry.pattern.path), batch.merger.options.NameBytes)) {
 			return nil, &ConfigError{kind: Limit}
 		}
 	}
 	directories := make([]*DirectorySource, len(imports.entries))
 	for index, entry := range imports.entries {
-		if entry.pattern.IsGlob() {
+		if entry.kind == FileImport && entry.pattern.IsGlob() {
 			directories[index], err = NewDirectorySource(root, entry.pattern, DirectoryOptions{
 				Optional:  entry.optional,
 				ReadCalls: options.DirectoryReadCalls,
@@ -113,6 +141,7 @@ func NewFileImportLoader(root *os.Root, base []FileInput, imports *ImportPlan, o
 		batch:       batch,
 		entries:     imports.Entries(),
 		directories: directories,
+		remoteCount: remoteCount,
 		reserved:    reserved,
 		nameBytes:   names,
 		id:          configSequence.Add(1),
@@ -129,6 +158,15 @@ func NewFileImportLoader(root *os.Root, base []FileInput, imports *ImportPlan, o
 // - ctx：目录枚举、文件读取、解析合并与最终证据复验的取消和期限。
 // 返回：基线加导入的完整候选；任一来源失败、控制段、重复文件或已知观察变化均拒绝，不返回部分结果。
 func (l *FileImportLoader) Load(ctx context.Context) (result *ImportedFiles, err error) {
+	return l.load(ctx, nil)
+}
+
+// load 业务作用：组合实际文件证据与宿主取得的远端文档，按原声明顺序交付混合候选。
+// 参数说明：
+// - ctx：来源展开、共同解码和本地证据复验的取消及期限。
+// - remote：经原请求取得的实际远端文档，空位由原可选声明裁决。
+// 返回：完整装配候选和文件、远端来源观察，错误不交付部分结果。
+func (l *FileImportLoader) load(ctx context.Context, remote []RemoteImportDocument) (result *ImportedFiles, err error) {
 	if l == nil || l.batch == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
@@ -145,29 +183,22 @@ func (l *FileImportLoader) Load(ctx context.Context) (result *ImportedFiles, err
 	if err != nil {
 		return nil, err
 	}
+	mixed, err := l.bindRemoteDocuments(ctx, positions, remote)
+	if err != nil {
+		return nil, err
+	}
 	files, err := l.batch.loadPlan(ctx, candidate.plan, func(index int, document *ParsedDocument) error {
 		if index < len(l.batch.plan) {
 			return nil
 		}
-		// 导入正文不能重定义决定自身加载的控制段；后层覆盖不能掩盖此权限拒绝。
-		for _, key := range []string{"yml", "nacos", "secret_providers"} {
-			if _, exists := document.tree[key]; exists {
-				return &ConfigError{kind: Denied}
-			}
-		}
-		return nil
-	})
+		return validateImportedDocument(document)
+	}, mixed)
 	if err != nil {
 		return nil, err
 	}
 	candidate.files = files
-	for index, evidence := range files.observations {
-		if evidence != nil {
-			position := positions[index]
-			position.SourceID = len(candidate.sources)
-			candidate.sources = append(candidate.sources, position)
-		}
-	}
+	candidate.sources = files.sources
+	candidate.remote = mixed.observations
 	// 候选合并后再复验实际文件、精确缺失和目录集合，不能只验证最初展开时的选择。
 	if err := l.revalidate(ctx, candidate); err != nil {
 		return nil, err
@@ -198,6 +229,9 @@ func (l *FileImportLoader) expandImports(ctx context.Context) (*ImportedFiles, [
 	for index, entry := range l.entries {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
+		}
+		if entry.kind == NacosImport {
+			continue
 		}
 		candidate.groups[index] = fileImportGroup{
 			path:     entry.pattern.path,
@@ -242,6 +276,19 @@ func (l *FileImportLoader) expandImports(ctx context.Context) (*ImportedFiles, [
 		}
 	}
 	return candidate, positions, nil
+}
+
+// validateImportedDocument 业务作用：阻止导入源改写决定其读取权限的引导控制段。
+// 参数说明：
+// - document：本地导入或远端来源的解析结果。
+// 返回：不包含控制段时成功，任何出现均拒绝，后续覆盖不能恢复权限。
+func validateImportedDocument(document *ParsedDocument) error {
+	for _, key := range []string{"yml", "nacos", "secret_providers"} {
+		if _, exists := document.tree[key]; exists {
+			return &ConfigError{kind: Denied}
+		}
+	}
+	return nil
 }
 
 // Revalidate 业务作用：复核同一加载器的完整文件和目录观察，阻止把来源变化当作旧候选仍有效。

@@ -43,6 +43,39 @@ type NacosImportDocument struct {
 	Document    nanacos.ConfigDocument
 }
 
+// NewNacosImportSource 业务作用：把受信 Nacos 客户端绑定为 naml 混合装配使用的远端原文能力。
+// 参数说明：
+// - client：宿主准备好的固定配置中心客户端，宿主负责原网络寿命。
+// - defaults：已确定的引导默认分组和格式。
+// 返回：可由 FileConfigOptions 注入的来源。每轮只读取当前授权计划，失败时返回零材料。
+func NewNacosImportSource(client *nanacos.ConfigClient, defaults NacosImportDefaults) (naml.RemoteImportSource, error) {
+	if client == nil {
+		return nil, ErrNacosImportPlan
+	}
+	return func(ctx context.Context, original *naml.ImportPlan) ([]naml.RemoteImportDocument, error) {
+		plan, err := NewNacosImportPlan(original, defaults)
+		if err != nil {
+			return nil, err
+		}
+		matched, err := plan.Fetch(ctx, client)
+		if err != nil {
+			return nil, err
+		}
+		documents := make([]naml.RemoteImportDocument, 0, len(matched))
+		for _, item := range matched {
+			documents = append(documents, naml.RemoteImportDocument{
+				ImportIndex: item.ImportIndex,
+				DataID:      item.Reference.DataID,
+				Group:       item.Reference.Group,
+				Format:      item.Format,
+				Content:     item.Document.Content,
+				Version:     item.Document.MD5,
+			})
+		}
+		return documents, nil
+	}, nil
+}
+
 // NewNacosImportPlan 业务作用：从授权导入清单冻结远端身份、优先级位置和唯一解码格式。
 // 参数说明：
 // - imports：naml.ImportPlanner 交付的有序声明。

@@ -521,9 +521,9 @@ ImportedFiles.Document 提供不可变合并文档，Evidence 与 MissingPaths �
 
 这些观察不是文件系统事务，不能保证返回后的文件不变或排除修改后恢复全部可见证据。最终发布仍由宿主在业务校验后控制。取消在同步操作边界检查，不强行结束已经进入的内核 I/O；panic/Goexit、真实 Close 和日志等待继续保留当前调用责任。
 
-## 分阶段本地配置引导
+## 分阶段配置引导
 
-FileConfigLoader 将主文件/profile、环境覆盖、引导字段求值、本地 imports、完整求值和来源复验连接成一个启动候选流程。Prepare 只取得引导来源；宿主可以选择必要字段，随后 Finish 按同次证据的计划完成候选：
+FileConfigLoader 将主文件/profile、环境覆盖、引导字段求值、imports、完整求值和来源复验连接成一个启动候选流程。Prepare 只取得引导来源；宿主可以选择必要字段，随后 Finish 按同次证据的计划完成候选：
 
 ```go
 loader, err := naml.NewFileConfigLoader(root, environment, naml.FileConfigOptions{
@@ -558,9 +558,11 @@ if err := loader.Revalidate(ctx, candidate); err != nil {
 
 不需要中途选择字段时可调用 `loader.Load(ctx)`，它连续执行一次新的 Prepare 和 Finish。每次 Prepare 是新的引导观察；PreparedFileConfig 的声明和证据始终固定。**本入口构造启动候选，不自动为运行中的应用授权热更新。** 宿主若重新 Prepare 或 Load，仍须在应用层执行已冻结来源、名称、连接、信任与资源变更合同，不能据新候选有效就认为旧应用允许采用新 imports。
 
-构造时固定同一 Environment、ProfileOptions、ImportPolicy、ImportOptions、OverlayOptions、Resolver Options 和文件预算；所有带可变容器的选项由相应组件复制。profile 名称只按固定环境或显式模式选一次，nil 环境为空。ImportPolicy 零值禁止非空导入，缺少 yml/imports 仍合法；Nacos 声明没有远端装配入口，允许其语法也会在 Prepare 返回 Unsupported。DirectoryReadCalls 负值构造即拒绝。
+构造时固定同一 Environment、ProfileOptions、ImportPolicy、ImportOptions、OverlayOptions、Resolver Options 和读取预算，带可变容器的选项由相应组件复制。profile 名称只按固定环境或显式模式选一次，nil 环境为空。ImportPolicy 零值禁止非空导入，缺少 yml/imports 仍合法。DirectoryReadCalls 负值构造即拒绝。
 
-Prepare 的顺序是：读取必需主文件并裁决唯一 profile → 在私有树施加环境覆盖 → 仅求值 yml 及其实际依赖 → 严格解释 imports → 构造固定本地来源计划 → 复验全部引导文件和缺失 profile 候选。导入路径基于主文件的根内目录；声明数在选择性求值前检查。缺少 yml 时直接形成空导入计划。Prepare 不打开导入文件，也不要求尚未选择的业务引用已经可用，因此业务值可以由后续导入提供。
+Prepare 的顺序是：读取必需主文件并裁决唯一 profile → 在私有树施加环境覆盖 → 仅求值 yml 及其实际依赖 → 严格解释 imports → 冻结来源计划 → 复验全部引导文件和缺失 profile 候选。导入路径基于主文件的根内目录；声明数在选择性求值前检查。缺少 yml 时直接形成空导入计划。Prepare 不读取导入来源，也不要求尚未选择的业务引用已经可用，因此业务值可以由后续导入提供。
+
+启用 `ImportPolicy.AllowNacos` 且提供 `FileConfigOptions.RemoteImports` 后，`Finish` 在复验引导证据后通过宿主读取同一计划的远端原文。远端文档与本地文件及通配组按原声明位置合并，共用来源数量、内容字节及解析节点预算。声明身份、明确格式、必需来源或控制段不满足时拒绝整个候选。宿主负责远端读取的连接、权限、传输预算与版本管理。`Revalidate` 和 `WatchPlan` 只处理文件及目录证据，远端材料的观察身份记录在 `SourceFingerprint`。
 
 Prepared.Select 在同一私有引导树上执行选择性求值，完整输入结构仍受 Resolver 限额约束，未请求部分不是完整业务配置。环境覆盖的字面量身份在选择和完成阶段都保留；环境值中的 `${...}` 不会被再次执行。Select 不重新读取文件，不能代替 Finish 的来源资格检查。Prepared.Imports 显式提供不可变计划，不允许替换内部声明。
 
@@ -622,7 +624,7 @@ FileConfigLoader 自动使用 FileConfigOptions.Fingerprint，在最终环境覆
 
 取消在逐节点、排序比较、每1024个字符串扫描字节及每个写入块边界检查。失败不交付部分摘要，panic/Goexit 保持原语义；完成、拒绝和恢复有固定有限门禁，终态日志等待期间调用仍未返回。指纹计算不读取来源或发布应用状态。
 
-## 有界文件观察指纹
+## 有界来源观察指纹
 
 SourceFingerprinter 对 FileImportLoader 已交付的不可变观察生成 SHA-256，不重新访问文件或目录。FileConfigLoader 自动按 FileConfigOptions.Observation 计算，并在最后一次来源复验成功后随候选交付；`candidate.SourceFingerprint()` 取得该结果。宿主单独装配 ImportedFiles 时，也可显式使用：
 
@@ -643,7 +645,7 @@ _ = digest // 只比较已取得的观察，当前有效性仍须通过来源复
 
 观察材料包括有序文件计划及基线数量、根内路径、声明格式、optional 策略、存在性、实际来源的声明/匹配位置；存在文件还包含设备、inode、模式、长度、修改时刻和原文摘要。各导入声明保留路径、格式和匹配策略，目录组还包括缺失状态、存在目录的设备/inode/模式及自然排序后的完整命中路径。目录 size/mtime、非命中项及扫描工作计数不参与身份，因为目录复验允许非命中变化。
 
-编码有独立域前缀，数量与字符串长度使用固定大端8字节，布尔标志使用一个字节；按已冻结清单顺序输入，不重新排序或规范化路径。它是本组件的本地文件观察编码，**不提供与其它语言来源摘要的字节互通合同**。不包含环境、表达式权限、预算、运行时 owner、根访问权限或应用状态；摘要相同不授予访问或发布权限，也不证明文件现在仍有效。调用方仍须保留来源与宿主授权边界，不能凭摘要绕过 Revalidate 或资源变更合同。
+远端导入观察还记录位置、文档标识、声明分组和格式及存在性。已取得的文档记录最终分组、格式、宿主版本和原文字节摘要。编码有独立域前缀，数量与字符串长度使用固定大端8字节，布尔标志使用一个字节，沿用已冻结的观察顺序。摘要仅用于本组件对账，宿主仍须按各来源的权限和复验协议确认当前有效性，并遵守资源变更合同。
 
 | ObservationOptions | 默认值 | 范围 |
 | --- | --- | --- |
@@ -1049,6 +1051,6 @@ StorageBytes 在反射分配前累计根类型、指针目标、切片元素、�
 
 ## 范围
 
-本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控文件与目录读取、冻结文件批次与 profile、名称快照匹配与自然排序、严格 imports 声明及本地文件装配、分阶段本地配置引导、有界最终值与文件观察指纹、不可变来源观察计划、有界事件关联、重扫信号和受管来源轮询、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。远端 imports、操作系统原生事件监听、密钥和资源热替换当前 API 尚不提供。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
+本组件处理内存树、环境回退与结构覆盖、字段类型提示、受检 Go 类型绑定、完整或选择性求值、受控文件与目录读取、冻结文件批次与 profile、名称快照匹配与自然排序、严格 imports 声明及来源装配、分阶段配置引导、有界最终值与来源观察指纹、不可变来源观察计划、有界事件关联、重扫信号和受管来源轮询、宿主 Reader 读取、严格 JSON/YAML/TOML 文档解码与有序合并。远端读取、操作系统原生事件监听、密钥和资源热替换由宿主安排。宿主自行选择其它 YAML 库时，仍应先限制来源大小并校验重复键等文档语义，再调用求值器；直接解码成 map 不能恢复已丢失的重复键信息。
 
 表达式的查找、转义和标量合同采用严格模型。Go 的根映射限制、原生数值范围、错误类别及全树语法/路径预算独立定义，不能据组件名称推导其它语言的全部配置运行时已经可用。组件不自行初始化或关闭全局日志，也不持有运行时连接和应用发布权。

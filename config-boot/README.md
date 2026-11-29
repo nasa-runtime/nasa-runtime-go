@@ -6,4 +6,6 @@
 
 `Fetch` 借用宿主准备好的 `nanacos.ConfigClient`，返回已匹配的原文和摘要。`Match` 可检查从同一配置服务取得的现有配置包。明确的可选缺席保留空位，必需缺席、乱序、多余或格式不一致拒绝整包。宿主按 `ImportIndex` 和 `Format` 使用文档。
 
+在 `naml.FileConfigOptions.RemoteImports` 中使用 `NewNacosImportSource(client, defaults)`，并以 `ImportPolicy.AllowNacos` 授权远端导入。`Prepare` 冻结声明，`Finish` 才用已有客户端读取 Nacos，把原文和服务端 MD5 交给配置加载器。远端文档沿原声明位置与文件和通配组装配。客户端的连接与生命周期由宿主管理。
+
 [有界配置解析](../naml/README.md) · [Nacos 配置读取](../nanacos/README.md)

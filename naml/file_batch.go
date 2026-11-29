@@ -26,6 +26,7 @@ type FileBatch struct {
 	document     *MergedDocument
 	observations []*FileEvidence
 	missing      []string
+	sources      []FileImportSource
 }
 
 var fileBatchConfigFault nalog.EventGate
@@ -106,7 +107,7 @@ func (l *FileBatchLoader) Load(ctx context.Context) (result *FileBatch, err erro
 	if l == nil {
 		return nil, &ConfigError{kind: Invalid}
 	}
-	return l.loadPlan(ctx, l.plan, nil)
+	return l.loadPlan(ctx, l.plan, nil, nil)
 }
 
 // loadPlan 业务作用：让冻结文件批次和已完成通配展开的清单共享剩余预算、关闭与身份去重。
@@ -114,8 +115,9 @@ func (l *FileBatchLoader) Load(ctx context.Context) (result *FileBatch, err erro
 // - ctx：逐来源及合并边界的取消和期限。
 // - plan：已经整体预检的私有有序清单，调用期间不可修改。
 // - validate：内部正文门禁，实际文件关闭和身份裁决后、后续文件打开前调用；nil 表示无额外限制。
+// - mixed：已匹配的远端材料及来源位置；纯文件入口可传 nil。
 // 返回：完整批次；正文门禁或任何来源失败停止后续读取，不交付部分结果。
-func (l *FileBatchLoader) loadPlan(ctx context.Context, plan []FileInput, validate func(int, *ParsedDocument) error) (result *FileBatch, err error) {
+func (l *FileBatchLoader) loadPlan(ctx context.Context, plan []FileInput, validate func(int, *ParsedDocument) error, mixed *mixedFileBatch) (result *FileBatch, err error) {
 	if l == nil || l.files == nil || l.merger == nil || len(plan) == 0 {
 		return nil, &ConfigError{kind: Invalid}
 	}
@@ -128,15 +130,49 @@ func (l *FileBatchLoader) loadPlan(ctx context.Context, plan []FileInput, valida
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	documents := make([]DocumentSource, 0, len(plan))
+	var incoming []remoteBatchInput
+	var sources []FileImportSource
+	if mixed != nil {
+		incoming = mixed.remote
+		sources = make([]FileImportSource, 0, len(plan)+len(incoming))
+	}
+	documents := make([]DocumentSource, 0, len(plan)+len(incoming))
 	observations := make([]*FileEvidence, len(plan))
 	identities := make(map[[2]uint64]struct{}, len(plan))
 	var missing []string
 	var spent MergeReport
-	for index, source := range plan {
+	for index := 0; index <= len(plan); index++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		for len(incoming) > 0 && incoming[0].before == index {
+			remote := incoming[0]
+			options := remainingDecodeOptions(l.files.json.options, l.merger.options, remote.document.Format, spent)
+			parsed, digest, err := l.files.decodeRemoteDocument(ctx, remote.document, options)
+			if err != nil {
+				return nil, err
+			}
+			if !chargeDocument(&spent, parsed.report, l.merger.options) {
+				return nil, &ConfigError{kind: Limit}
+			}
+			// 远端文档占用统一解码额度，并在原覆盖顺序的文件位置前加入，同一摘要记录采用的实际字节。
+			mixed.observations[remote.observation].digest = digest
+			sources = append(sources, FileImportSource{
+				SourceID:    len(documents),
+				ImportIndex: remote.document.ImportIndex,
+				MatchIndex:  0,
+				Remote:      true,
+			})
+			documents = append(documents, DocumentSource{
+				Name:     remoteImportName(remote.document.ImportIndex),
+				Document: parsed,
+			})
+			incoming = incoming[1:]
+		}
+		if index == len(plan) {
+			break
+		}
+		source := plan[index]
 		options := remainingDecodeOptions(l.files.json.options, l.merger.options, source.Format, spent)
 		// 必要容量耗尽后不能先打开下一来源再裁决；可选声明也不绕过本轮工作限额。
 		if options.SourceBytes <= 0 || options.ReadCalls <= 0 || options.Limits.Nodes <= 0 || source.Format == YAMLSource && options.Limits.Tokens <= 0 {
@@ -167,6 +203,11 @@ func (l *FileBatchLoader) loadPlan(ctx context.Context, plan []FileInput, valida
 		if !chargeDocument(&spent, loaded.document.report, l.merger.options) {
 			return nil, &ConfigError{kind: Limit}
 		}
+		if mixed != nil {
+			position := mixed.positions[index]
+			position.SourceID = len(documents)
+			sources = append(sources, position)
+		}
 		documents = append(documents, DocumentSource{
 			Name:     source.Path,
 			Document: loaded.document,
@@ -186,6 +227,7 @@ func (l *FileBatchLoader) loadPlan(ctx context.Context, plan []FileInput, valida
 		document:     document,
 		observations: observations,
 		missing:      missing,
+		sources:      sources,
 	}, nil
 }
 

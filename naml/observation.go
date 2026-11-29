@@ -25,7 +25,7 @@ type ObservationReport struct {
 	Entries int
 }
 
-// SourceFingerprint 标识已取得的本地文件观察，不代表值身份、来源仍有效或根访问权限。
+// SourceFingerprint 标识已取得的文件和远端正文观察，不代表来源持续有效或应用已使用候选。
 type SourceFingerprint struct {
 	digest [32]byte
 	report ObservationReport
@@ -84,7 +84,7 @@ func NewSourceFingerprinter(options ObservationOptions) (result *SourceFingerpri
 // 参数说明：
 // - ctx：逐条和分块编码边界的取消与期限。
 // - candidate：FileImportLoader 交付的不可变完整候选，不接受未初始化结果。
-// 返回：完整本地观察摘要；不读取文件或复验当前文件系统，失败不交付部分摘要。
+// 返回：完整来源观察摘要。读取已完成的证据，失败不交付部分摘要。
 func (f *SourceFingerprinter) Sum(ctx context.Context, candidate *ImportedFiles) (result *SourceFingerprint, err error) {
 	if f == nil || f.id == 0 {
 		return nil, &ConfigError{kind: Invalid}
@@ -238,6 +238,9 @@ func (s *observationState) encode(candidate *ImportedFiles) error {
 		if evidence == nil {
 			continue
 		}
+		for actual < len(candidate.sources) && candidate.sources[actual].Remote {
+			actual++
+		}
 		// 实际来源位置必须与文件证据逐项对应，不能在关联不完整时生成貌似有效的身份。
 		if actual >= len(candidate.sources) || candidate.sources[actual].SourceID != actual || evidence.path != input.Path {
 			return &ConfigError{kind: Invalid}
@@ -254,6 +257,9 @@ func (s *observationState) encode(candidate *ImportedFiles) error {
 		if err := s.write(string(evidence.digest[:])); err != nil {
 			return err
 		}
+		actual++
+	}
+	for actual < len(candidate.sources) && candidate.sources[actual].Remote {
 		actual++
 	}
 	if actual != len(candidate.sources) {
@@ -300,6 +306,47 @@ func (s *observationState) encode(candidate *ImportedFiles) error {
 				return err
 			}
 			if err := s.text(name); err != nil {
+				return err
+			}
+		}
+	}
+	return s.encodeRemote(candidate.remote)
+}
+
+// encodeRemote 业务作用：将实际远端版本、正文摘要和明确缺席纳入共同观察，区分同值的不同来源。
+// 参数说明：
+// - remote：按原导入声明排列的远端已观察材料。
+// 返回：完整远端观察写入同一摘要。纯文件候选沿原编码，容量或取消时不交付部分身份。
+func (s *observationState) encodeRemote(remote []remoteImportObservation) error {
+	if len(remote) == 0 {
+		return nil
+	}
+	if err := s.write("naml.remote-imports\x00"); err != nil {
+		return err
+	}
+	if err := s.number(uint64(len(remote))); err != nil {
+		return err
+	}
+	for _, observed := range remote {
+		if err := s.entry(); err != nil {
+			return err
+		}
+		if err := s.number(uint64(observed.index)); err != nil {
+			return err
+		}
+		for _, text := range []string{observed.dataID, observed.group, string(observed.format), observed.version} {
+			if err := s.text(text); err != nil {
+				return err
+			}
+		}
+		if err := s.flag(observed.optional); err != nil {
+			return err
+		}
+		if err := s.flag(observed.present); err != nil {
+			return err
+		}
+		if observed.present {
+			if err := s.write(string(observed.digest[:])); err != nil {
 				return err
 			}
 		}

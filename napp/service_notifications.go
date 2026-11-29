@@ -32,6 +32,11 @@ type serviceNotificationRoutes struct {
 	gate    *Gate
 }
 
+type serviceNotificationMetrics struct {
+	metrics.Reader
+	gate *Gate
+}
+
 // withServiceNotifications 业务作用：把启动期生产、业务登记后的封口与就绪后的后台消费固定到原Service依赖图。
 // 参数说明：
 // - components：已经装配业务登记及收尾责任的原组件，复制后才增加直接依赖。
@@ -147,7 +152,41 @@ func (o *serviceNotifications) prepareProducer(ctx context.Context, scope *Scope
 	if err != nil || !enabled {
 		return err
 	}
-	return Provide[metrics.Reader](scope, NotificationMetricsResource, reader)
+	return Provide[metrics.Reader](scope, NotificationMetricsResource, serviceNotificationMetrics{
+		Reader: reader,
+		gate:   scope.gate,
+	})
+}
+
+// lookupServiceNotificationMetricSource 业务作用：将真实 Service 通知队列纳入当前应用指标出口，并复用原受管借用责任。
+// 参数说明：
+// - scope：出口组件在本应用准备期的原作用域，Service 依赖图必须先准备原通知所有者。
+// 返回：原通知只读资源句柄。应用未装配队列时返回空句柄，伪造或混代资源拒绝准备。
+func lookupServiceNotificationMetricSource(scope *Scope) (Handle[metrics.Reader], error) {
+	if !scope.dependencies[serviceNotificationsComponent] {
+		return Handle[metrics.Reader]{}, nil
+	}
+	key := resourceKey{
+		owner: serviceNotificationsComponent,
+		name:  NotificationMetricsResource,
+	}
+	// 原 Service 已完成通知准备，空队列目录是允许的配置，不作为资源故障。
+	scope.directory.mu.Lock()
+	_, exists := scope.directory.entries[key]
+	scope.directory.mu.Unlock()
+	if !exists {
+		return Handle[metrics.Reader]{}, nil
+	}
+	handle, err := LookupNotificationMetrics(scope)
+	if err != nil {
+		return Handle[metrics.Reader]{}, err
+	}
+	// 目录名和接口可由业务声明，必须核对原 Service 发出的本代私有读者。
+	source, ok := handle.value.(serviceNotificationMetrics)
+	if !ok || source.gate != scope.gate {
+		return Handle[metrics.Reader]{}, ErrResourceInvalid
+	}
+	return handle, nil
 }
 
 // prepareDirectory 业务作用：在原UserHook实际退出后封口命名实现，显式资源尚未开始准备时固定投递图。

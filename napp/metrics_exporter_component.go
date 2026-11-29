@@ -227,11 +227,24 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 		return nil, err
 	}
 	readers := []metrics.Reader{self}
+	var handles []Handle[metrics.Reader]
 	if o.options.ReaderOwner != "" {
 		handle, err := Lookup[metrics.Reader](scope, o.options.ReaderOwner, o.options.ReaderResource)
 		if err != nil {
 			return nil, err
 		}
+		handles = append(handles, handle)
+	}
+	if o.options.ReaderOwner != serviceNotificationsComponent || o.options.ReaderResource != NotificationMetricsResource {
+		handle, err := lookupServiceNotificationMetricSource(scope)
+		if err != nil {
+			return nil, err
+		}
+		if handle.owner != nil {
+			handles = append(handles, handle)
+		}
+	}
+	for _, handle := range handles {
 		readers = append(readers, &metricsComponentReader{
 			ctx:      ctx,
 			handle:   handle,

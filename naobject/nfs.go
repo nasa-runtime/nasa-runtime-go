@@ -50,23 +50,24 @@ func nfsMetaFields(filename string) [3]string {
 // 参数说明：
 // - ctx：本次上传和派生工作的调用范围。
 // - p：源正文、目标信息及可选视频帧配置。
-// 返回：主文件及所需派生工作完成时返回相对路径。派生失败保留已经写入的主文件。
+// 返回：主文件及所需派生工作完成时返回相对路径。声明无效时拒绝创建主文件，执行失败保留已发布文件。
 func (n *NasaNfs) UploadParam(ctx context.Context, p UploadParam) (string, error) {
+	var frames []VideoFrame
+	if len(p.VideoFrames) != 0 && containsFold(n.config.VideoFrameTypes, nfsExt(p.Filename)) {
+		plan, err := planVideoFrames(p.VideoFrames)
+		if err != nil {
+			return "", err
+		}
+		frames = plan
+	}
 	relative, err := n.Upload(ctx, p.Data, p.Filename, p.PrefixPath, p.PostfixPath, p.PrefixName)
 	if err != nil {
 		return relative, err
 	}
-	if len(p.VideoFrames) == 0 {
-		return relative, nil
-	}
-	ext := nfsExt(p.Filename)
-	if !containsFold(n.config.VideoFrameTypes, ext) {
-		return relative, nil // 非视频类型 → 忽略 frames
-	}
 	// 派生帧读取已经成功写入的主文件，派生失败不会撤销主文件。
 	videoPath := p.PrefixPath + relative
-	for i := range p.VideoFrames {
-		if _, err := frameToPic(ctx, videoPath, &p.VideoFrames[i]); err != nil {
+	for i := range frames {
+		if _, err := frameToPic(ctx, videoPath, &frames[i]); err != nil {
 			return "", err
 		}
 	}
@@ -157,8 +158,12 @@ func (n *NasaNfs) writeNFSChunkWithStore(ctx context.Context, chunk Chunk) error
 // 参数说明：
 // - ctx：当前合并的请求范围。
 // - p：待合并的文件身份与可选视频派生请求。
-// 返回：发布及所需后续处理完成后的相对路径。发布前失败仅撤销暂存；清理或派生失败保留已发布对象。
+// 返回：发布及所需后续处理完成后的相对路径。派生声明先行核对；清理或执行失败保留已发布对象。
 func (n *NasaNfs) ChunkMerge(ctx context.Context, p UploadParam) (string, error) {
+	frames, err := planVideoFrames(p.VideoFrames)
+	if err != nil {
+		return "", err
+	}
 	filename := p.Filename
 	meta := nfsMetaFields(filename)
 	fnc, fnPre, fnPost := meta[0], meta[1], meta[2]
@@ -244,10 +249,10 @@ func (n *NasaNfs) ChunkMerge(ctx context.Context, p UploadParam) (string, error)
 	}
 
 	// 派生工作使用已完成的主文件。
-	if len(p.VideoFrames) > 0 {
+	if len(frames) > 0 {
 		videoPath := prefixPath + relative
-		for i := range p.VideoFrames {
-			if _, err := frameToPic(ctx, videoPath, &p.VideoFrames[i]); err != nil {
+		for i := range frames {
+			if _, err := frameToPic(ctx, videoPath, &frames[i]); err != nil {
 				return "", err
 			}
 		}

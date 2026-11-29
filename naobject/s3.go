@@ -252,11 +252,19 @@ func (a *NasaAwsS3) Upload(ctx context.Context, data []byte, filename, _prefixPa
 // 参数说明：
 // - ctx：上传及媒体处理的调用期限。
 // - p：源字节、对象位置和派生配置。
-// 返回：本次上传路径，主对象或派生处理失败时返回错误。
+// 返回：本次上传路径；派生声明无效或缺少处理依赖时拒绝上传，执行失败时返回错误。
 func (a *NasaAwsS3) UploadParam(ctx context.Context, p UploadParam) (string, error) {
 	ext := nfsExt(p.Filename)
 	isVideo := len(p.VideoFrames) > 0 && containsFold(a.config.VideoFrameTypes, ext)
 	if isVideo {
+		frames, err := planVideoFrames(p.VideoFrames)
+		if err != nil {
+			return "", err
+		}
+		if a.nfs == nil {
+			return "", chunkErr("S3 视频派生需要本地暂存服务")
+		}
+		p.VideoFrames = frames
 		return s3UploadWithFrames(ctx, a, p)
 	}
 	return a.Upload(ctx, p.Data, p.Filename, p.PrefixPath, p.PostfixPath, p.PrefixName)
@@ -386,8 +394,20 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 // 参数说明：
 // - ctx：本次合并和派生处理范围。
 // - p：原上传定位与可选视频派生配置。
-// 返回：完整对象确认后的相对路径。计划损坏、缺片或远端结果不明时保留原上传事实。
+// 返回：完整对象确认后的相对路径。上传计划或派生声明冲突、缺片或远端结果不明时保留原上传事实。
 func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, error) {
+	isVideo := len(p.VideoFrames) > 0 && containsFold(a.config.VideoFrameTypes, nfsExt(p.Filename))
+	if isVideo {
+		frames, err := planVideoFrames(p.VideoFrames)
+		if err != nil {
+			return "", err
+		}
+		if a.nfs == nil {
+			return "", chunkErr("S3 视频派生需要本地暂存服务")
+		}
+		// 完成 multipart 后不能回到原会话，完整派生声明须在任何远端变更前确认。
+		p.VideoFrames = frames
+	}
 	var diskRoot *os.Root
 	if !a.config.ChunkDataCache {
 		if err := ctx.Err(); err != nil {
@@ -466,8 +486,6 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 		return "", err
 	}
 
-	ext := nfsExt(filename)
-	isVideo := len(p.VideoFrames) > 0 && containsFold(a.config.VideoFrameTypes, ext)
 	if isVideo {
 		// 已完成远端主体后释放临时分片，媒体处理失败仍向调用方报告。
 		mergeErr := s3MergeFrames(ctx, a, diskRoot, p, key, uploadID, parts)

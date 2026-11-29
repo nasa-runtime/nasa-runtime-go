@@ -137,6 +137,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 `client.PublishDefinition(budget, signed, traceparent)` 提交签名信封，`client.GetDefinition(budget, key, traceparent)` 读取确切定义。发布要求 HTTP 签名主体与制品绑定的发布者一致，并在 Registry 取得该流程的权限。成功返回复验过 seal 的 `DefinitionRecord`，包括生命周期、Catalog generation 和时间。发布的回执还须与原定义完全一致。损坏或错配的回执保留未知结果，可用同一制品和定义键重新确认。
 
+`client.ChangeDefinitionLifecycle(budget, action, request, traceparent)` 提交激活、弃用或退休动作。`ExpectedSeal` 取自定义制品的 `Seal()`。原服务检查发布者权限、当前能力和持久引用，使用 `OperationID` 和 `Reason` 记录动作。第一次成功得到持久动作记录。复用同一操作可能读到其历史记录，查询当前生命周期使用 `GetDefinition`。
+
 ## 接入与配置来源
 
 导入 `nasa/nasaga-runtime`，当前模块以源码替换接入，见 [快速开始](../docs/quickstart.md)。配置通过本组件的 Go 构造参数和宿主依赖显式注入，不自动读取 Rust 的统一 YAML。

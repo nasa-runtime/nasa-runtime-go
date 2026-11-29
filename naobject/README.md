@@ -24,6 +24,8 @@ S3 adapter 的 `Init()` 处理已有分片配置和恢复清理，构造成功�
 
 `Upload(ctx, data, filename, prefixPath, postfixPath, prefixName)` 和 `UploadParam` 上传完整内容；`ChunkUpload` 登记分片，`ChunkUploadedNumbers` 查询进度，`ChunkMerge` 合并。
 
+S3 分片总数为 1 至 10,000，首片出站前固定总数，所有非末尾分片至少为 5 MiB。合并只接受原计划中从 1 到总片数的规范序号与有效 ETag。若历史上传缺少原总数，先按已有的远端上传身份对账。分片请求未取得明确回执时，已确认的上传身份和先前分片继续保留。
+
 NFS 分片使用从 1 到总片数的规范十进制序号。同一上传计划中的各片使用一致的总数。合并前读取缓存序号，只有序号列表完整覆盖原计划时才开始写目标文件。
 
 Redis 分片缓存一次确认 NFS 的总片数、目标位置和新片正文。同一序号的原字节可以重投，重复确认沿用当前保留期限。自定义 `ChunkStore` 的宿主需串行化同一上传计划的写入。

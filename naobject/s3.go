@@ -1,7 +1,3 @@
-// s3.go —— AWS S3 后端 NasaAwsS3（对照 Rust oss/s3.rs / Java NasaAwsS3）。
-//
-// S3 Client 由调用方注入（替 Java @Bean）。分片磁盘暂存的过期清理用 time.AfterFunc（替 Java TimingWheel /
-// Rust tokio::time），重启重建走 Init（替 Java Initialization.before()）。
 package naobject
 
 import (
@@ -21,10 +17,10 @@ import (
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
-// minimum S3 首块最小 5MB（对照 Rust MINIMUM / Java MINIMUM）。
+// minimum 是 S3 对每个非末尾分片要求的最小字节数。
 const minimum int64 = 1024 * 1024 * 5
 
-// S3Config AWS S3 配置（对照 Rust S3Config / Java NasaAwsS3Config；凭证在注入的 client 里）。
+// S3Config 配置对象目标与本地暂存目录，访问凭证由注入的客户端持有。
 type S3Config struct {
 	// Schema 协议（默认 https）。
 	Schema string
@@ -34,11 +30,13 @@ type S3Config struct {
 	BucketName string
 	// Domain 场景→域名映射；空则用 {default: schema://bucket.endpoint}。
 	Domain map[string]string
-	// ChunkPath 分片磁盘暂存 + chunk_conf 目录（对照 Java getChunkPath）。
+	// ChunkPath 存放磁盘分片及其过期登记。
 	ChunkPath string
 }
 
-// DefaultS3Config 返回 S3Config 的非零默认值（对照 Rust impl Default for S3Config）。
+// DefaultS3Config 业务作用：提供使用 HTTPS 和默认临时目录的 S3 配置起点。
+// 参数说明: 无。
+// 返回：由宿主继续填充 bucket、端点及访问域名的配置。
 func DefaultS3Config() S3Config {
 	return S3Config{
 		Schema:    "https",
@@ -46,13 +44,13 @@ func DefaultS3Config() S3Config {
 	}
 }
 
-// partETag 分片号→etag 对（合并 multipart 用）。对照 Rust (i32, String)。
+// partETag 标识已接收分片及其远端 ETag。
 type partETag struct {
 	number int32
 	etag   string
 }
 
-// NasaAwsS3 AWS S3 上传后端。对照 Rust NasaAwsS3。
+// NasaAwsS3 使用宿主提供的 S3 客户端、分片缓存与本地暂存发布对象。
 type NasaAwsS3 struct {
 	config OssConfig
 	s3     S3Config
@@ -65,7 +63,14 @@ type NasaAwsS3 struct {
 // 编译期断言：NasaAwsS3 实现 UploadFile。
 var _ UploadFile = (*NasaAwsS3)(nil)
 
-// NewNasaAwsS3 构造（对照 Rust NasaAwsS3::new；chunk_store/nfs 显式注入替基类默认）。
+// NewNasaAwsS3 业务作用：绑定固定的 S3 目标、分片存储和派生处理依赖。
+// 参数说明：
+// - config：暂存方式、分片留存期限和媒体处理策略。
+// - s3cfg：目标 bucket、访问域名和暂存目录。
+// - client：由宿主配置认证和重试的 S3 客户端。
+// - store：记录分片计划和远端回执的缓存。
+// - nfs：视频处理所需的可选本地服务。
+// 返回：可供宿主初始化暂存清理并提交上传的后端。
 func NewNasaAwsS3(config OssConfig, s3cfg S3Config, client *s3.Client, store ChunkStore, nfs *NasaNfs) *NasaAwsS3 {
 	domain := s3cfg.Domain
 	if len(domain) == 0 {
@@ -83,7 +88,10 @@ func NewNasaAwsS3(config OssConfig, s3cfg S3Config, client *s3.Client, store Chu
 	}
 }
 
-// GetDomain 取域名（对照 Rust get_domain / Java getDomain：get(scenes).orElse(default)）。
+// GetDomain 业务作用：为已保存的对象解析业务场景对应的访问域名。
+// 参数说明：
+// - scenes：对象访问场景配置键。
+// 返回：场景定义的域名，缺省时使用默认域名。
 func (a *NasaAwsS3) GetDomain(scenes string) string {
 	if d, ok := a.domain[scenes]; ok {
 		return d
@@ -91,7 +99,9 @@ func (a *NasaAwsS3) GetDomain(scenes string) string {
 	return a.domain["default"]
 }
 
-// Init 启动重载：从 chunk_conf 重建过期清理任务（对照 Rust init / Java Initialization.before()）。
+// Init 业务作用：启动时为已登记的磁盘分片恢复过期回收。
+// 参数说明: 无。
+// 返回：本地登记中的清理任务已安排时成功。
 func (a *NasaAwsS3) Init() error {
 	m := chunkConfRead(a.s3.ChunkPath)
 	now := nasadate.NowMs()
@@ -100,15 +110,34 @@ func (a *NasaAwsS3) Init() error {
 		if delay < 0 {
 			delay = 0
 		}
+		// 沿用文件原到期时刻，启动后的分片不得因重启延长占用目录。
 		a.spawnCleanup(pfnu, delay)
 	}
 	return nil
 }
 
-func s3MetaKey(filename string) string      { return filename + "-key" }
-func s3MetaUploadID(filename string) string { return filename + "-uploadId" }
+// s3MetaKey 业务作用：定位原 multipart 上传使用的固定对象 key。
+// 参数说明：
+// - filename：分片缓存中的上传身份。
+// 返回：该上传的对象 key 字段名。
+func s3MetaKey(filename string) string {
+	return filename + "-key"
+}
 
-// putObject PutObject（ACL=public-read）。
+// s3MetaUploadID 业务作用：定位已知的 S3 multipart 上传凭据。
+// 参数说明：
+// - filename：分片缓存中的上传身份。
+// 返回：该上传的 uploadId 字段名。
+func s3MetaUploadID(filename string) string {
+	return filename + "-uploadId"
+}
+
+// putObject 业务作用：在已配置的 bucket 中公开保存完整对象。
+// 参数说明：
+// - ctx：远端写入的调用期限。
+// - key：完整对象的目标 key。
+// - body：实际写入的对象正文。
+// 返回：S3 确认后成功。远端失败或回包丢失时返回存储错误。
 func (a *NasaAwsS3) putObject(ctx context.Context, key string, body []byte) error {
 	_, err := a.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(a.s3.BucketName),
@@ -122,8 +151,11 @@ func (a *NasaAwsS3) putObject(ctx context.Context, key string, body []byte) erro
 	return nil
 }
 
-// spawnCleanup 挂一个延时清理任务（替 Java TimingWheel.exec / Rust tokio::spawn+sleep）：
-// 用 time.AfterFunc，到期后删盘 + 去 chunk_conf。
+// spawnCleanup 业务作用：在分片保留期结束时回收本地磁盘空间及其过期登记。
+// 参数说明：
+// - pfnu：等待回收的磁盘分片路径。
+// - delayMs：距当前时刻的回收等待毫秒数。
+// 返回：异步任务到期时尝试删除文件和登记。
 func (a *NasaAwsS3) spawnCleanup(pfnu string, delayMs int64) {
 	chunkPath := a.s3.ChunkPath
 	time.AfterFunc(time.Duration(delayMs)*time.Millisecond, func() {
@@ -132,33 +164,30 @@ func (a *NasaAwsS3) spawnCleanup(pfnu string, delayMs int64) {
 	})
 }
 
-// removeChunkNow 立即清理（对照 Java removeChunkConsumer.accept(pfnu, true)）：删盘 + 去 chunk_conf。
+// removeChunkNow 业务作用：在分片消费后清理本地文件和过期登记。
+// 参数说明：
+// - pfnu：无需继续保留的磁盘分片路径。
+// 返回：尝试删除分片及其登记。
 func (a *NasaAwsS3) removeChunkNow(pfnu string) {
 	_ = os.Remove(pfnu)
 	_ = chunkConfRemove(a.s3.ChunkPath, pfnu)
 }
 
-// cleanupOnChunkError 分片上传异常时的清理（对照 Java catch 块：del(filename) + 按 cache 清数据）。
-func (a *NasaAwsS3) cleanupOnChunkError(ctx context.Context, filename, pfnu string) {
-	_ = a.store.Del(ctx, filename)
-	if a.config.ChunkDataCache {
-		_ = a.store.Del(ctx, filename+"_data")
-	} else {
-		a.removeChunkNow(pfnu)
-	}
-}
-
-// Upload 上传单文件，返回相对路径。对照 Rust NasaAwsS3::upload。
+// Upload 业务作用：按对象路径上传完整文件，应用命中的图片处理策略。
+// 参数说明：
+// - ctx：远端上传的调用期限。
+// - data：完整文件字节。
+// - filename：用于判定文件类型和扩展名的原文件名。
+// - _prefixPath：通用入口提供的宿主文件系统前缀，S3 目标由 bucket 确定。
+// - postfixPath：目标对象目录。
+// - prefixName：目标对象文件名前缀。
+// 返回：确认写入后的相对路径，处理或上传失败时返回错误。
 func (a *NasaAwsS3) Upload(ctx context.Context, data []byte, filename, _prefixPath, postfixPath, prefixName string) (string, error) {
-	// S3 丢弃 prefixPath（对照 Java 参数名 discard）。
-	ext := s3Ext(filename) // 含点：用于对象 key（路径必须带点，如 abc.jpg）
+	ext := s3Ext(filename)
 	key := s3Key(postfixPath, prefixName, ext)
 	relativePath := s3RelativePath(key)
 
-	// 图片压缩的 postfixes 匹配：**逐字保真 Java —— 用含点 ext（s3Ext）**。
-	// Java S3 用 filename.substring(lastIndexOf(".")) = 含点（.jpg），而 postfixes 配置不含点（png/jpg）
-	// → **永不匹配 = 死分支，S3 从不压缩、存原图**（这是 Java 的 bug，但保真照搬，不修）。
-	// 仅当 postfixes 配成含点（.jpg）才命中，与 Java 一致。NFS 用不含点 ext（正常压缩），两后端不对称是 Java 原样。
+	// 图片配置按 S3 对象实际后缀匹配，命中的后缀须包含点。
 	compress := &a.config.ImageCompress
 	if imageCompressApplies(compress, ext) {
 		if t := selectThreshold(compress.Thresholds, int64(len(data))); t != nil {
@@ -181,9 +210,12 @@ func (a *NasaAwsS3) Upload(ctx context.Context, data []byte, filename, _prefixPa
 	return relativePath, nil
 }
 
-// UploadParam 上传（含视频取帧）。对照 Rust NasaAwsS3::upload_param。
+// UploadParam 业务作用：上传完整文件并按需生成约定的视频帧对象。
+// 参数说明：
+// - ctx：上传及媒体处理的调用期限。
+// - p：源字节、对象位置和派生配置。
+// 返回：本次上传路径，主对象或派生处理失败时返回错误。
 func (a *NasaAwsS3) UploadParam(ctx context.Context, p UploadParam) (string, error) {
-	// 视频取帧路径较复杂（NFS 中转 + 取帧回传），单独走 s3UploadWithFrames。
 	ext := nfsExt(p.Filename)
 	isVideo := len(p.VideoFrames) > 0 && containsFold(a.config.VideoFrameTypes, ext)
 	if isVideo {
@@ -192,26 +224,31 @@ func (a *NasaAwsS3) UploadParam(ctx context.Context, p UploadParam) (string, err
 	return a.Upload(ctx, p.Data, p.Filename, p.PrefixPath, p.PostfixPath, p.PrefixName)
 }
 
-// ChunkUpload 上传一个分片。对照 Rust NasaAwsS3::chunk_upload。
+// ChunkUpload 业务作用：在确认原分片计划后上传一个 S3 multipart 分片并记录远端回执。
+// 参数说明：
+// - ctx：本次缓存与 S3 调用期限。
+// - chunk：原文件标识、总片数、分片序号及实际片正文。
+// 返回：远端分片回执和所需暂存记录确认后成功；出站未知时保留原计划与 uploadId。
 func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
+	if chunk.Chunks <= 0 || chunk.Chunks > s3MaxUploadParts || chunk.Number < 1 || chunk.Number > chunk.Chunks ||
+		a.config.ChunkCacheTimeoutMs <= 0 {
+		return chunkErr("S3 分片序号、总数或保留期限无效")
+	}
+	if chunk.Number < chunk.Chunks && int64(len(chunk.Param.Data)) < minimum {
+		// 所有非末尾分片都须在出站前符合 S3 的大小要求，拒绝路径不留下远端会话。
+		return chunkErr("S3 非末尾分片必须至少为 5 MiB")
+	}
 	filename := chunk.Param.Filename
+	if err := a.reserveChunkPlan(ctx, filename, chunk.Chunks); err != nil {
+		return err
+	}
 	number := chunk.Number
 	numberS := strconv.Itoa(int(number))
 	fnk := s3MetaKey(filename)
 	fnu := s3MetaUploadID(filename)
 
 	data := chunk.Param.Data
-	size := int64(len(data))
-
-	// 首块校验：chunks>1 && number==1 && size<5MB → 错误（AWS 硬限制）。
-	// **提前到 create_multipart_upload 之前** —— 否则首块过小直接 return 会把已写入的 -key/-uploadId
-	// 缓存残留下来，下次同名分片复用旧 key/uploadId、状态不可预期。data 已在内存，先算 size 再决定是否创建
-	// multipart，从根上避免残留（无需事后 cleanup，也不产生悬挂的 remote multipart）。
-	if chunk.Chunks > 1 && number == 1 && size < minimum {
-		return chunkErr("The first block of an Amazon S3 upload chunk must be at least 5MB.")
-	}
-
-	// key：用缓存的 -key，否则按 random16 + 含点 ext 构造。
+	// 重用已登记对象 key，使同一上传的后续分片可定位原远端目标。
 	var key string
 	if b, err := a.store.HGet(ctx, filename, fnk); err != nil {
 		return err
@@ -223,7 +260,7 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 		key = stripLeadingSlash(pp)
 	}
 
-	// uploadId：computeIfAbsent（缺则 create_multipart_upload + 存 -key/-uploadId）。
+	// 已记录远端会话时继续使用其 uploadId，避免改变已接收分片的绑定。
 	var uploadID string
 	if b, err := a.store.HGet(ctx, filename, fnu); err != nil {
 		return err
@@ -241,9 +278,11 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 		if err != nil {
 			return backendErr("create_multipart_upload: %v", err)
 		}
-		if resp.UploadId != nil {
-			uploadID = *resp.UploadId
+		if aws.ToString(resp.UploadId) == "" {
+			// 缺失 uploadId 时保留已登记计划，禁止凭空构造远端会话回执。
+			return backendErr("S3 创建分片上传缺少有效 uploadId")
 		}
+		uploadID = *resp.UploadId
 		if err := a.store.HSet(ctx, filename, fnu, []byte(uploadID)); err != nil {
 			return err
 		}
@@ -252,7 +291,6 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 	fnuFile := fmt.Sprintf("%s%d", filename, number)
 	pfnu := filepath.Join(a.s3.ChunkPath, fnuFile)
 
-	// upload_part；失败走异常清理（对照 Java catch）。
 	resp, err := a.client.UploadPart(ctx, &s3.UploadPartInput{
 		Bucket:     aws.String(a.s3.BucketName),
 		Key:        aws.String(key),
@@ -261,12 +299,12 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 		Body:       bytes.NewReader(data),
 	})
 	if err != nil {
-		a.cleanupOnChunkError(ctx, filename, pfnu)
+		// 远端可能已经接收本片。原上传与前序分片仍是查证和重投的唯一定位。
 		return backendErr("upload_part: %v", err)
 	}
-	etag := ""
-	if resp.ETag != nil {
-		etag = *resp.ETag
+	etag := aws.ToString(resp.ETag)
+	if etag == "" {
+		return backendErr("S3 分片缺少有效 ETag")
 	}
 
 	if err := a.store.HSet(ctx, filename, numberS, []byte(etag)); err != nil {
@@ -276,7 +314,7 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 		return err
 	}
 
-	// 分片数据双存储（redis _data hash 或 磁盘 chunk_path）。
+	// 视频派生需要原片正文，按配置在缓存或磁盘保留其读取材料。
 	if a.config.ChunkDataCache {
 		fnd := filename + "_data"
 		if err := a.store.HSet(ctx, fnd, numberS, data); err != nil {
@@ -301,7 +339,11 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 	return nil
 }
 
-// ChunkMerge 合并分片，返回相对路径。对照 Rust NasaAwsS3::chunk_merge。
+// ChunkMerge 业务作用：只将完整覆盖原分片计划的已确认 ETag 发送到 S3 合并。
+// 参数说明：
+// - ctx：本次合并和派生处理范围。
+// - p：原上传定位与可选视频派生配置。
+// 返回：完整对象确认后的相对路径。计划损坏、缺片或远端结果不明时保留原上传事实。
 func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, error) {
 	filename := p.Filename
 	fnk := s3MetaKey(filename)
@@ -312,33 +354,38 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 		return "", err
 	}
 	uidB, ok := all[fnu]
-	if !ok {
-		return "", chunkErr("%s 缺 uploadId", filename)
+	if !ok || len(uidB) == 0 {
+		return "", chunkErr("S3 上传缺少原 uploadId")
 	}
 	uploadID := string(uidB)
 	keyB, ok := all[fnk]
-	if !ok {
-		return "", chunkErr("%s 缺 key", filename)
+	if !ok || len(keyB) == 0 {
+		return "", chunkErr("S3 上传缺少原对象 key")
 	}
 	key := string(keyB)
-
-	// 收集 number→etag（排除元数据键），按 part number 升序。
-	var parts []partETag
-	for k, v := range all {
-		if k == fnk || k == fnu {
-			continue
-		}
-		if n, err := strconv.Atoi(k); err == nil {
-			parts = append(parts, partETag{number: int32(n), etag: string(v)})
-		}
+	countField := s3MetaChunks(filename)
+	count, valid := canonicalChunkOrdinal(string(all[countField]))
+	if !valid || count > s3MaxUploadParts || len(all) != int(count)+3 {
+		// 远端可接受部分合法 ETag 列表，完整性必须由本地冻结计划先行证明。
+		return "", chunkErr("S3 实际分片与完整上传计划不一致")
 	}
-	sort.Slice(parts, func(i, j int) bool { return parts[i].number < parts[j].number })
 
-	completed := make([]s3types.CompletedPart, 0, len(parts))
-	for i := range parts {
+	parts := make([]partETag, 0, count)
+	completed := make([]s3types.CompletedPart, 0, count)
+	for number := int32(1); number <= count; number++ {
+		tag := all[strconv.Itoa(int(number))]
+		if len(tag) == 0 {
+			// 只有每个确切十进制序号都存在且有远端回执，才取得完成上传的资格。
+			return "", chunkErr("S3 上传计划中的分片缺少有效 ETag")
+		}
+		etag := string(tag)
+		parts = append(parts, partETag{
+			number: number,
+			etag:   etag,
+		})
 		completed = append(completed, s3types.CompletedPart{
-			PartNumber: aws.Int32(parts[i].number),
-			ETag:       aws.String(parts[i].etag),
+			PartNumber: aws.Int32(number),
+			ETag:       aws.String(etag),
 		})
 	}
 
@@ -353,16 +400,15 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 	}
 
 	relative := s3RelativePath(key)
-	// 删 -uploadId/-key 两个 field（对照 Java del(filename, fnu, fnk)）。
-	if err := a.store.DelFields(ctx, filename, fnu, fnk); err != nil {
+	// 明确完成后退役原计划与 ETag，后续同名上传不能采用已完成会话的回执。
+	if err := a.store.Del(ctx, filename); err != nil {
 		return "", err
 	}
 
-	// 视频取帧分支；非视频 → 清临时分片数据后返回。
 	ext := nfsExt(filename)
 	isVideo := len(p.VideoFrames) > 0 && containsFold(a.config.VideoFrameTypes, ext)
 	if isVideo {
-		// **finally 语义** —— 无论取帧/上传成败都清理临时分片数据（对照 Java finally），再把错误传播给调用方。
+		// 已完成远端主体后释放临时分片，媒体处理失败仍向调用方报告。
 		mergeErr := s3MergeFrames(ctx, a, p, key, parts)
 		a.cleanupMergedData(ctx, filename, parts)
 		if mergeErr != nil {
@@ -374,18 +420,44 @@ func (a *NasaAwsS3) ChunkMerge(ctx context.Context, p UploadParam) (string, erro
 	return relative, nil
 }
 
-// ChunkUploadedNumbers 已上传的分片号（去元数据键 → int32 → size==1 不排序、否则升序）。
-// 对照 Rust NasaAwsS3::chunk_uploaded_numbers。
+// ChunkUploadedNumbers 业务作用：观察当前 S3 上传缓存保存的物理分片序号。
+// 参数说明：
+// - ctx：本次只读观察的期限。
+// - filename：要观察的原上传身份。
+// 返回：规范的升序序号，字段非法时返回错误。
 func (a *NasaAwsS3) ChunkUploadedNumbers(ctx context.Context, filename string) ([]int32, error) {
 	keys, err := a.store.HKeys(ctx, filename)
 	if err != nil {
 		return nil, err
 	}
-	meta := []string{s3MetaKey(filename), s3MetaUploadID(filename)}
-	return parseChunkNumbers(keys, meta), nil
+	meta := [3]string{
+		s3MetaKey(filename),
+		s3MetaUploadID(filename),
+		s3MetaChunks(filename),
+	}
+	var parts []int32
+	for _, field := range keys {
+		if field == meta[0] || field == meta[1] || field == meta[2] {
+			continue
+		}
+		number, valid := canonicalChunkOrdinal(field)
+		if !valid || number > s3MaxUploadParts {
+			return nil, chunkErr("S3 分片缓存包含无效序号")
+		}
+		parts = append(parts, number)
+	}
+	sort.Slice(parts, func(i, j int) bool {
+		return parts[i] < parts[j]
+	})
+	return parts, nil
 }
 
-// cleanupMergedData 合并后清理分片临时数据（对照 Java：chunkDataCache→del(fnd)；否则逐块 removeChunkConsumer）。
+// cleanupMergedData 业务作用：在上传完成后释放按配置保留的原片正文。
+// 参数说明：
+// - ctx：清理缓存的调用期限。
+// - filename：已完成上传的缓存身份。
+// - parts：实际参与合并的分片记录。
+// 返回：尝试移除该次上传的暂存正文。
 func (a *NasaAwsS3) cleanupMergedData(ctx context.Context, filename string, parts []partETag) {
 	if a.config.ChunkDataCache {
 		_ = a.store.Del(ctx, filename+"_data")
@@ -397,7 +469,9 @@ func (a *NasaAwsS3) cleanupMergedData(ctx context.Context, filename string, part
 	}
 }
 
-// dateFormatYMPath 当前时刻的 yyyy/MM 路径（对照 Rust date::format(now_ms, F_YM_PATH)）。
+// dateFormatYMPath 业务作用：为按月份归档的上传对象生成时间目录。
+// 参数说明: 无。
+// 返回：当前月份的 yyyy/MM 目录，时间格式化失败时返回错误。
 func dateFormatYMPath() (string, error) {
 	return nasadate.Format(nasadate.NowMs(), nasadate.FYMPath)
 }

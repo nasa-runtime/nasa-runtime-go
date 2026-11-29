@@ -219,7 +219,7 @@ func (s *NFSChunkSessions) Uploaded(ctx context.Context, plan NFSChunkPlan) ([]i
 	var numbers []int32
 	for _, field := range reply[1:] {
 		value, hasPrefix := strings.CutPrefix(field, nfsChunkSessionKeyPrefix)
-		number, valid := canonicalNFSChunkOrdinal(value)
+		number, valid := canonicalChunkOrdinal(value)
 		if !hasPrefix || !valid || int(number) > len(plan.spec.Parts) {
 			return nil, chunkErr("NFS 会话包含非法分片序号")
 		}

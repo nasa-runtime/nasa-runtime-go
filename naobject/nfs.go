@@ -235,7 +235,7 @@ func (n *NasaNfs) ChunkMerge(ctx context.Context, p UploadParam) (string, error)
 	if cb == nil {
 		return "", chunkErr("%s 的切片不存在", filename)
 	}
-	chunks, valid := canonicalNFSChunkOrdinal(string(cb))
+	chunks, valid := canonicalChunkOrdinal(string(cb))
 	if !valid {
 		return "", chunkErr("上传计划总片数无效")
 	}
@@ -375,7 +375,7 @@ func (n *NasaNfs) ChunkUploadedNumbers(ctx context.Context, filename string) ([]
 		if key == meta[0] || key == meta[1] || key == meta[2] {
 			continue
 		}
-		number, valid := canonicalNFSChunkOrdinal(key)
+		number, valid := canonicalChunkOrdinal(key)
 		if !valid {
 			// 别名和越界值不能折叠为另一物理片号后被合并。
 			return nil, chunkErr("分片缓存包含无效序号")
@@ -388,43 +388,16 @@ func (n *NasaNfs) ChunkUploadedNumbers(ctx context.Context, filename string) ([]
 	return numbers, nil
 }
 
-// canonicalNFSChunkOrdinal 业务作用：防止分片总数和物理序号通过字面别名或整数截断指向不同位置。
+// canonicalChunkOrdinal 业务作用：防止分片总数和物理序号通过字面别名或整数截断指向不同位置。
 // 参数说明：
 // - raw：分片缓存持久化的十进制字段名或总数。
 // 返回：规范的正 int32 及有效标记，非法输入不产生分片身份。
-func canonicalNFSChunkOrdinal(raw string) (int32, bool) {
+func canonicalChunkOrdinal(raw string) (int32, bool) {
 	value, err := strconv.ParseInt(raw, 10, 32)
 	if err != nil || value <= 0 || strconv.FormatInt(value, 10) != raw {
 		return 0, false
 	}
 	return int32(value), true
-}
-
-// parseChunkNumbers 业务作用：从已有分片缓存提取供上传进度使用的数字字段。
-// 参数说明：
-// - keys：分片缓存的实际字段集合。
-// - meta：调用方保留的固定元数据字段。
-// 返回：按升序排列的兼容进度序号，跳过元数据及不可解析字段。
-func parseChunkNumbers(keys, meta []string) []int32 {
-	metaSet := make(map[string]struct{}, len(meta))
-	for _, m := range meta {
-		metaSet[m] = struct{}{}
-	}
-	var nums []int32
-	for _, k := range keys {
-		if _, isMeta := metaSet[k]; isMeta {
-			continue
-		}
-		if n, err := strconv.Atoi(k); err == nil {
-			nums = append(nums, int32(n))
-		}
-	}
-	if len(nums) != 1 {
-		sort.Slice(nums, func(i, j int) bool {
-			return nums[i] < nums[j]
-		})
-	}
-	return nums
 }
 
 // containsFold 业务作用：匹配配置允许的视频后缀以决定是否启动派生工作。

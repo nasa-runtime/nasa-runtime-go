@@ -184,6 +184,8 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 订阅使用 `Subscription.Close()`，微批使用 `AutoPipeline.Close()`，分区协调器使用可重复等待的 `Shutdown(ctx)`。宿主持有 Redis 客户端，应在业务与组件真实退出后关闭。
 
+`OpenConfirmedSubscription(ctx, source, options)` 在独占 Redis Pub/Sub 连接上等待所有频道和模式逐一确认。`Next(ctx)` 交付原频道、模式与正文，最多一位读者。连接失败、超限和消息来源不符会撤销当前会话，调用者可在原来源上重新打开并确认一代连接。重连期间的消息需要业务另行处理。新会话读取完整回执后才获得消息接纳权。
+
 宿主观察命令错误、锁持有三态、分区持有列表和消费积压；没有统一的指标或 readiness exporter。完整分区边界见 [分区消费](docs/partition.md)，搜索见 [搜索文档](search/README.md)。
 
 ## 能力边界

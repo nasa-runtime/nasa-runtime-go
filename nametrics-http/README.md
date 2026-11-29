@@ -153,6 +153,10 @@ ResponsesWritten记录完整本地200处理，BytesWritten只累计完整GET正�
 
 `RemoteWriteReceipt.Accepted` 记录接收端 2xx 确认，即使随后关闭响应失败也会保留。429、5xx 和未取得应答的传输失败可由宿主按预算重试。其它状态返回明确拒绝。写入器使用固定目标，请求正文没有自动重放入口。
 
+`RemoteWriter.Start` 借用一个 Reader，以固定周期采集并由单一发送者按顺序投递。首批立即采集。等待队列满时只丢弃最旧的等待批次。允许的重试共享一个周期预算，沿用同一批字节和时间戳。`DefaultRemoteWriteSchedule` 默认每 10 秒采集，最多保留 8 个等待批次，单批尝试一次，停机时最多继续发送 3 秒。
+
+宿主取消运行上下文或调用 `StopAdmission` 后，出口立即撤销新采样，并在独立预算内投递已有批次。`Wait` 只在采集和发送的实际工作均已退出时成功。宿主可以通过 `Snapshot` 观察队列深度、确认、失败、丢弃与排干，并在 `Wait` 成功后关闭借用来源和 HTTP 客户端。
+
 来源由应用组件拥有时，可以先通过 [napp.BindMetricsReader](../napp/README.md) 绑定原资源句柄再注入。
 来源借用覆盖真实读取、defer、合并及资源日志；Handler 的外层额度继续覆盖编码、传输与HTTP终态日志。
 宿主必须先停止并排干HTTP消费者，再关闭其来源依赖，不能用来源Snapshot已经返回替代整个请求结束。

@@ -107,6 +107,20 @@ func (w *RemoteWriter) Send(ctx context.Context, snapshot *metrics.Snapshot, tim
 	if err != nil {
 		return RemoteWriteReceipt{}, err
 	}
+	return w.sendBatch(ctx, batch)
+}
+
+// sendBatch 业务作用：在单次尝试预算内把同一份冻结协议正文交给固定接收端。
+// 参数说明：
+// - ctx：本批跨尝试的剩余预算。
+// - batch：完整且只读的 Snappy 协议正文。
+// 返回：原端状态和接收事实，失败时携带重试分类。总预算已结束时不再提取凭据或发送。
+func (w *RemoteWriter) sendBatch(ctx context.Context, batch []byte) (RemoteWriteReceipt, error) {
+	ctx, cancel := context.WithTimeout(ctx, w.timeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return RemoteWriteReceipt{}, errors.Join(ErrRemoteWriteRetryable, err)
+	}
 	headers := w.headers.Clone()
 	if w.token != nil {
 		if err := setRemoteWriteAuthorization(ctx, headers, w.token); err != nil {

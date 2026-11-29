@@ -187,6 +187,24 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      plan.exists,
 		})
 	}
+	if plan := resources.Telemetry; plan != nil {
+		if plan.snapshot == nil {
+			return nil, ErrTelemetryPlan
+		}
+		// 出口、采样与统一身份同代固定，文件候选不能把现役统计发布成另一宿主归属。
+		guards = append(guards,
+			&fixedResourceReloadGuard{
+				path:        telemetryConfigPath,
+				declaration: plan.declaration,
+				exists:      plan.exists,
+			},
+			&fixedResourceReloadGuard{
+				path:        MetricsIdentityConfigPath,
+				declaration: plan.identity,
+				exists:      plan.identityExists,
+			},
+		)
+	}
 	return guards, nil
 }
 

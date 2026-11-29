@@ -1578,6 +1578,28 @@ context.Canceled记为INFO，context.DeadlineExceeded记为WARN；未知包装�
 
 `Handle.Identity()` 返回进程内 ApplicationID、ComponentID、ResourceID，可分别关联日志的 owner_id、resource_owner_id、resource_id；它不授予业务权限。登记、退役和真实借用排干 INFO；容量、登记关闭、退役拒绝及期限 WARN；非法声明、依赖/类型/缺失和执行失败 ERROR；正常取消 INFO。每个固定组件 owner 只有 15 类故障状态，不按失败输入建立历史表；后续健康操作 INFO 只表示该 owner 内一次操作成功，不表示历史业务已补偿。事件不输出资源名称、值、原始错误或 panic。状态撤权先于日志，日志不持作用域、目录或资源锁；同步日志阻塞时调用仍有真实责任。
 
+## 应用遥测
+
+应用可从同一启动 `ConfigSnapshot` 取得 `TelemetryPlan(ctx)`。在 Service 使用 `Initializer`，在 Batch 使用 `BatchInitializer`。应用实际装配初始化器时才建立遥测任务。
+
+```yaml
+telemetry:
+  enabled: true
+  service_name: orders
+  queue_capacity: 2048
+  root_sample_ratio: 1
+  otlp_encoding: protobuf
+  otlp_endpoint: https://collector.example/v1/traces
+  otlp_metrics_endpoint: https://collector.example/v1/metrics
+  metrics_interval_ms: 10000
+```
+
+缺省使用 JSON、完整新根采样率和 2048 条队列。未配置跨度端点时，已采样跨度通过本地关联日志导出。`enabled: false` 停用整个管道。配置指标端点后，原组件需使用 `MetricsResource` 发布 `nametrics-core.Reader`。通过 `TelemetryStartupOptions.MetricsOwner` 指定其组件名，省略时使用 `metrics`。指标周期为 1000 至 300000 毫秒。`TelemetryStartupOptions.Transport` 可借用宿主已有 HTTP 传输，否则应用拥有独立 Collector 连接池。
+
+两个端点使用同一启动身份。已有 `grafana.observability.identity` 时，两处服务及实例声明须一致，部署环境、集群、地域和制品版本也从该身份投影。默认服务采用 `TelemetryStartupOptions.ApplicationName` 或 `nasa-runtime-go`，实例由本次应用启动生成。把同一计划放进 `FileConfigRequestStartupResources.Telemetry`，使这两段变更都要求重启。
+
+Service 使用 `Application.Telemetry()` 取得记录器与状态。使用 `LookupTelemetry(scope)` 时，初始化器声明对 `TelemetryInitializer` 的依赖，Batch 工作负载使用该初始化器已绑定的句柄。`Recorder()` 的跨度调用及队列规则见 [natelemetry](../natelemetry/README.md)。两个出口分别报告非关键状态。指标采集失败时可沿同一来源最后确认的整份快照送出。停机停止新跨度和周期任务，在原指标资源仍受应用保护时导出尾批及最终快照，实际采集和 HTTP 责任退出后释放依赖。
+
 ## 受管指标读者
 
 指标来源以 `Provide[nametrics_core.Reader](scope, napp.MetricsResource, reader)` 在自己的 Prepare 中登记。

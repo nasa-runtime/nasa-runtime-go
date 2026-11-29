@@ -61,18 +61,28 @@ func NewOTLPHTTPSpanSink(config OTLPHTTPConfig) (SpanSink, error) {
 	return client.sendSpans, nil
 }
 
+// ValidateOTLPHTTPEndpoint 业务作用：在应用启动计划阶段校验 Collector 目的地，不接触网络或传输配置。
+// 参数说明：
+// - endpoint：宿主提供的完整 http(s) 端点。
+// 返回：合法完整 URL 时成功。隐含凭据、片段或其它协议返回固定错误。
+func ValidateOTLPHTTPEndpoint(endpoint string) error {
+	if endpoint == "" || len(endpoint) > 8192 || strings.TrimSpace(endpoint) != endpoint {
+		return ErrOTLPConfig
+	}
+	target, err := url.Parse(endpoint)
+	if err != nil || target.Hostname() == "" || target.User != nil || target.Fragment != "" ||
+		(target.Scheme != "http" && target.Scheme != "https") {
+		return ErrOTLPConfig
+	}
+	return nil
+}
+
 // newOTLPHTTP 业务作用：在任何导出前固定目的地、wire 格式和队列外的资源身份。
 // 参数说明：
 // - config：宿主提供的受信 Collector 目的与固定资源身份。
 // 返回：完整冻结的提交入口。畸形地址、隐含 URL 凭据、非法编码或属性身份冲突时返回固定错误。
 func newOTLPHTTP(config OTLPHTTPConfig) (*otlpHTTP, error) {
-	if config.Endpoint == "" || len(config.Endpoint) > 8192 || strings.TrimSpace(config.Endpoint) != config.Endpoint ||
-		!validOTLPTransport(config.Transport) {
-		return nil, ErrOTLPConfig
-	}
-	target, err := url.Parse(config.Endpoint)
-	if err != nil || target.Hostname() == "" || target.User != nil || target.Fragment != "" ||
-		(target.Scheme != "http" && target.Scheme != "https") {
+	if ValidateOTLPHTTPEndpoint(config.Endpoint) != nil || !validOTLPTransport(config.Transport) {
 		return nil, ErrOTLPConfig
 	}
 	encoding := config.Encoding
@@ -110,7 +120,7 @@ func newOTLPHTTP(config OTLPHTTPConfig) (*otlpHTTP, error) {
 		seen[attribute.Key] = struct{}{}
 	}
 	return &otlpHTTP{
-		endpoint:  target.String(),
+		endpoint:  strings.Clone(config.Endpoint),
 		encoding:  encoding,
 		resource:  cloneSpanAttributes(resource),
 		transport: config.Transport,

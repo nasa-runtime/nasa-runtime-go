@@ -8,6 +8,16 @@ type MetricFamilySnapshot struct {
 	Samples    []Sample
 }
 
+// SampleCount 业务作用：统计快照中实际结构化数据点，供批次交付计数使用。
+// 参数说明: 无。
+// 返回：原样本数量。一个直方图作为一个数据点，零值快照返回 ErrInvalid。
+func (s *Snapshot) SampleCount() (int, error) {
+	if s == nil || s.state == nil {
+		return 0, ErrInvalid
+	}
+	return len(s.state.samples), nil
+}
+
 // Families 业务作用：给结构化指标出口交付同一已验证快照中的描述符和样本，避免从另一代目录配对。
 // 参数说明：
 // - ctx：复制已知数据及发布完整结果的共同取消范围。

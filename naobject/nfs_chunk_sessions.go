@@ -63,7 +63,7 @@ type NFSChunkSessions struct {
 // - options：实际业务存储的命名空间及允许的分片与对象上限。
 // 返回：可接受原计划的分片会话入口；缺失缓存、容量或保留期时拒绝。
 func NewNFSChunkSessions(store *RedisChunkStore, options NFSChunkSessionsOptions) (*NFSChunkSessions, error) {
-	if store == nil || store.client == nil || !validNFSChunkIdentity(options.Namespace) ||
+	if store == nil || store.client == nil || !validChunkIdentity(options.Namespace) ||
 		options.MaxParts <= 0 || options.MaxPartBytes <= 0 || options.MaxObjectBytes <= 0 ||
 		options.Retention < time.Millisecond || options.Retention%time.Millisecond != 0 {
 		return nil, chunkErr("NFS 分片会话配置无效")
@@ -79,7 +79,7 @@ func NewNFSChunkSessions(store *RedisChunkStore, options NFSChunkSessionsOptions
 // - spec：宿主授权的租户、上传身份、相对目标目录、原文件名及每片和完整对象摘要。
 // 返回：在引用原声明时可重建的不可变计划；路径、身份、容量或片布局非法时拒绝。
 func (s *NFSChunkSessions) NewPlan(spec NFSChunkPlanSpec) (NFSChunkPlan, error) {
-	if s == nil || s.store == nil || !validNFSChunkIdentity(spec.TenantID) || !validNFSChunkIdentity(spec.UploadID) ||
+	if s == nil || s.store == nil || !validChunkIdentity(spec.TenantID) || !validChunkIdentity(spec.UploadID) ||
 		spec.Filename == "." || !fs.ValidPath(spec.Filename) || strings.ContainsAny(spec.Filename, "/\\\x00") ||
 		len(spec.Filename) > 255 || !fs.ValidPath(spec.TargetDir) || strings.ContainsAny(spec.TargetDir, "\\\x00") ||
 		len(spec.TargetDir) > 4096 || len(spec.Parts) == 0 || len(spec.Parts) > int(s.options.MaxParts) {
@@ -241,10 +241,10 @@ func (s *NFSChunkSessions) acceptsPlan(plan NFSChunkPlan) bool {
 		len(plan.spec.Parts) <= int(s.options.MaxParts)
 }
 
-// validNFSChunkIdentity 业务作用：约束参与键派生的租户、上传或存储身份，使各层字段边界明确。
+// validChunkIdentity 业务作用：约束参与键派生的租户、上传或存储身份，使各层字段边界明确。
 // 参数说明：
 // - value：待固定的业务身份。
 // 返回：非空有限 UTF-8 且没有字段分隔字节时为真。
-func validNFSChunkIdentity(value string) bool {
+func validChunkIdentity(value string) bool {
 	return value != "" && len(value) <= 256 && utf8.ValidString(value) && !strings.ContainsRune(value, '\x00')
 }

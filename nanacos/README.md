@@ -16,3 +16,5 @@
 `NewConfigClient` 借用原 HTTP 客户端，并冻结 Nacos 端点、命名空间、默认分组和访问预算。默认命名空间、分组为 `public`、`DEFAULT_GROUP`。用 `FetchDefaultGroup` 读取默认分组，用 `Fetch` 指定分组。结果提供服务端原文、MD5、内容格式和同次元数据。读取期限覆盖宿主令牌提供者和 HTTP 请求。
 
 可选配置用 `FetchOptional`，只有完整应答确认文档缺席时返回空值和成功。鉴权、传输或协议失败应传给配置发布方。需要解密的配置返回 `ErrConfigEncrypted`。客户端遵循原 HTTP 池的响应容量，默认发送 `nasa-runtime-go`，显式 `UserAgent` 优先。
+
+`FetchMany` 按 `ConfigRef` 的原声明顺序读取多份文档，并交付最终分组、原内容、服务端摘要及条目声明的 `FileExtension`。可选缺席会从结果跳过，必需缺席或任何读取失败拒绝整个集合。集合适合按顺序合并，服务端各份文档的读取时刻可以不同。

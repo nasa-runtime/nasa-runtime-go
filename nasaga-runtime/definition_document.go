@@ -6,7 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"hash"
+	"io"
 )
 
 type definitionDocument struct {
@@ -116,10 +116,10 @@ func digestDefinition(document definitionDocument) string {
 	var count [8]byte
 	binary.BigEndian.PutUint32(version[:], document.DefinitionVersion)
 	binary.BigEndian.PutUint64(count[:], uint64(len(document.Steps)))
-	writeDigestFields(digest, []byte(document.Workflow), version[:], count[:])
+	writeSagaIdentityFields(digest, []byte(document.Workflow), version[:], count[:])
 	for _, step := range document.Steps {
 		if payload := step.PayloadContract; payload != nil {
-			writeDigestFields(digest, []byte("payload-contract"), []byte(payload.ContentType), []byte(payload.SchemaID))
+			writeSagaIdentityFields(digest, []byte("payload-contract"), []byte(payload.ContentType), []byte(payload.SchemaID))
 		}
 		var allowed byte
 		var mode []byte
@@ -130,7 +130,7 @@ func digestDefinition(document definitionDocument) string {
 			binary.BigEndian.PutUint64(resolutionMillis[8:], resolution.BudgetMillis)
 		}
 		binary.BigEndian.PutUint64(timeoutMillis[8:], step.TimeoutMillis)
-		writeDigestFields(
+		writeSagaIdentityFields(
 			digest,
 			[]byte(step.Name),
 			[]byte(step.Owner),
@@ -146,17 +146,17 @@ func digestDefinition(document definitionDocument) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
-// writeDigestFields 业务作用：在 Saga 合同摘要中为每个业务字段保存无歧义的字节边界。
+// writeSagaIdentityFields 业务作用：在 Saga 合同摘要和身份派生中为每个业务字段保存无歧义的字节边界。
 // 参数说明：
-// - digest：整份流程独占的 SHA-256 状态。
+// - encoded：当前派生独占且写入不会失败的内存缓冲或摘要状态。
 // - fields：以协议顺序写入的各字段原始字节。
-// 返回：所有字段及其精确长度均进入原摘要状态。
-func writeDigestFields(digest hash.Hash, fields ...[]byte) {
+// 返回：无。所有字段及其精确长度均进入原派生输入。
+func writeSagaIdentityFields(encoded io.Writer, fields ...[]byte) {
 	var size [8]byte
 	for _, field := range fields {
 		binary.BigEndian.PutUint64(size[:], uint64(len(field)))
-		_, _ = digest.Write(size[:])
-		_, _ = digest.Write(field)
+		_, _ = encoded.Write(size[:])
+		_, _ = encoded.Write(field)
 	}
 }
 

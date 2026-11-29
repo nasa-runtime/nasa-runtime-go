@@ -152,7 +152,7 @@ func httpResultContractDigest(signer *HTTPSigner) string {
 	var text [64]byte
 	hex.Encode(text[:], signer.key[:])
 	digest := sha256.New()
-	writeDigestFields(digest, []byte("napp-saga-http-result"), text[:])
+	writeSagaIdentityFields(digest, []byte("napp-saga-http-result"), text[:])
 	clear(text[:])
 	return hex.EncodeToString(digest.Sum(nil))
 }

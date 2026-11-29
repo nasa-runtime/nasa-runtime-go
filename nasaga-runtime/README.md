@@ -149,6 +149,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 使用 `napp.ServiceRunner` 的应用可通过 `NewSagaParticipantInitializer` 装配自动续租、动态就绪和停机排干。见 [Saga 参与方续租](../napp/README.md#saga-参与方续租)。
 
+`DecodeParticipantCommand` 对 `execute`、`cancel`、`compensate` 和 `resolve` 的命令原文分别限制外层编码和业务正文字节，复算跨尝试稳定的效果 ID 与单次尝试的命令 ID。原始 `raw_payload` 保留媒体类型、schema 和字节，兼容 `payload` 作为 JSON 读取。两个正文来源同时出现时拒绝该命令。参与方在处理前通过 `VerifyPayloadContract` 与本地步骤合同核对实际正文，发送方认证和本地持久处理也须由入口执行。
+
 ## 签名流程定义
 
 `NewDefinitionArtifact(spec, maximum)` 使用租户、发布主体、流程名称、定义版本和有序步骤构造不可变制品。`maximum` 为规范 JSON 原文的字节上限。所有步骤都声明独立的执行主体、补偿能力、取消方式、执行期限和迟到成功策略。不可补偿的步骤位于末尾。可能产生未知结果的外部步骤同时声明解决方式和总期限。

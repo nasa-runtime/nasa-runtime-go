@@ -161,6 +161,8 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 
 `CancelLocal` 处理 `local-fenceable` 步骤的取消命令。取消与正向执行锁住同一个步骤。取消先到时，屏障与 `CANCEL_CONFIRMED` 结果一起提交，后到的正向命令只能提交去重记录。已有正向终态时，取消结果携带该终态；原效果仍不确定时返回 `RESOLUTION_PENDING`。同一取消效果重投沿用原裁决。
 
+对 `externally-cancellable` 步骤，在 `ParticipantExecuteBinding.CancelExternal` 配置业务回调，并通过 `CancelExternal` 处理命令。回调使用本次取消的 `EffectID` 去重，使用单独传入的正向效果 ID 选择取消目标。框架保持步骤行锁直至真实裁决、Inbox 和结果一起提交。外部调用或本地提交结果不确定时，同一命令继续以原效果 ID 重投；已提交裁决会直接重放。
+
 
 ## 签名流程定义
 

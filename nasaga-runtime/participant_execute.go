@@ -42,11 +42,15 @@ type ParticipantTransactionalOutbox interface {
 // 返回错误表示此次没有可提交裁决，执行器回滚全部本地写入并保留同一命令的重试责任。
 type ParticipantExecuteFunc func(context.Context, ParticipantCommand) (ParticipantResultOutcome, error)
 
+// ParticipantExternalCancelFunc 在原步骤行锁内同步裁决外部取消。命令的 EffectID 用于取消幂等，第三个参数是要取消的正向效果 ID。
+type ParticipantExternalCancelFunc func(context.Context, ParticipantCommand, string) (ParticipantResultOutcome, error)
+
 // ParticipantExecuteBinding 指定一个冻结定义步骤及其正向业务正文。
 type ParticipantExecuteBinding struct {
-	Definition DefinitionArtifact
-	Step       string
-	Execute    ParticipantExecuteFunc
+	Definition     DefinitionArtifact
+	Step           string
+	Execute        ParticipantExecuteFunc
+	CancelExternal ParticipantExternalCancelFunc
 }
 
 // ParticipantExecuteOptions 固定同一参与方的受信协调端、事务来源和完整业务步骤。
@@ -97,6 +101,7 @@ type participantExecuteStep struct {
 	cancelMode   DefinitionCancelMode
 	allowUnknown bool
 	execute      ParticipantExecuteFunc
+	cancel       ParticipantExternalCancelFunc
 }
 
 // NewParticipantExecutor 业务作用：在运行前把每个本地步骤绑定到实际业务来源和同源结果写入权。
@@ -130,7 +135,8 @@ func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptio
 			step:       binding.Step,
 		}
 		_, duplicate := steps[key]
-		if err != nil || duplicate || detail.Owner != options.Owner || binding.Execute == nil {
+		if err != nil || duplicate || detail.Owner != options.Owner || binding.Execute == nil ||
+			binding.CancelExternal != nil && detail.CancelMode != DefinitionExternallyCancellable {
 			return nil, ErrParticipantExecutionConfig
 		}
 		if prior, exists := definitions[key.definition]; exists && prior != binding.Definition.seal {
@@ -148,6 +154,7 @@ func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptio
 			cancelMode:   detail.CancelMode,
 			allowUnknown: detail.Resolution.Mode != "",
 			execute:      binding.Execute,
+			cancel:       binding.CancelExternal,
 		}
 	}
 	if err := source.Run(ctx, func(txCtx context.Context) error {
@@ -194,7 +201,7 @@ func NewParticipantExecutor(ctx context.Context, options ParticipantExecuteOptio
 // - traceparent：原入口可选的合法链路。
 // 返回：本地确认提交或确认重复。错误保留原协调端责任，并且不确认本次命令。
 func (p *ParticipantExecutor) Execute(ctx context.Context, producer string, command ParticipantCommand, traceparent string) (ParticipantDelivery, error) {
-	return p.process(ctx, producer, command, traceparent, ParticipantExecute)
+	return p.process(ctx, producer, command, traceparent, ParticipantExecute, "")
 }
 
 // CancelLocal 业务作用：在原业务事务建立或重放本地可围栏步骤的真实取消裁决。
@@ -205,7 +212,7 @@ func (p *ParticipantExecutor) Execute(ctx context.Context, producer string, comm
 // - traceparent：原入口可选的合法链路。
 // 返回：取消事务提交时确认，重复确认保留原裁决。外部取消与只解决步骤拒绝走本地取消。
 func (p *ParticipantExecutor) CancelLocal(ctx context.Context, producer string, command ParticipantCommand, traceparent string) (ParticipantDelivery, error) {
-	return p.process(ctx, producer, command, traceparent, ParticipantCancel)
+	return p.process(ctx, producer, command, traceparent, ParticipantCancel, DefinitionLocalFenceable)
 }
 
 // process 业务作用：把命令归因、阶段、租约和独立事务裁决绑定到同一处理入口。
@@ -215,8 +222,9 @@ func (p *ParticipantExecutor) CancelLocal(ctx context.Context, producer string, 
 // - command：通过 wire 校验的命令。
 // - traceparent：可选的原链接。
 // - phase：调用方固定入口支持的特定阶段。
+// - cancelMode：取消入口必须与本地冻结类型一致，其它阶段为空。
 // 返回：已有业务事实或本次独立提交已确认，失败时不授予远端确认责任。
-func (p *ParticipantExecutor) process(ctx context.Context, producer string, command ParticipantCommand, traceparent string, phase ParticipantPhase) (ParticipantDelivery, error) {
+func (p *ParticipantExecutor) process(ctx context.Context, producer string, command ParticipantCommand, traceparent string, phase ParticipantPhase, cancelMode DefinitionCancelMode) (ParticipantDelivery, error) {
 	if p == nil || p.inbox == nil || natx.RequireIndependentContext(ctx) != nil {
 		return 0, ErrParticipantExecutionUnavailable
 	}
@@ -226,7 +234,7 @@ func (p *ParticipantExecutor) process(ctx context.Context, producer string, comm
 		step:       identity.Step,
 	}]
 	if producer != p.producer || identity.Phase != phase || !exists || step.digest != identity.DefinitionDigest ||
-		phase == ParticipantCancel && step.cancelMode != DefinitionLocalFenceable ||
+		phase == ParticipantCancel && (step.cancelMode != cancelMode || cancelMode == DefinitionExternallyCancellable && step.cancel == nil) ||
 		traceparent != "" && !validTraceparent(traceparent) || command.VerifyPayloadContract(step.contract.ContentType, step.contract.SchemaID) != nil {
 		// 入站签名只证明发送者，只有确切本地实现与原步骤合同才能使用 Inbox 和业务连接。
 		return 0, ErrParticipantExecutionContract
@@ -275,9 +283,12 @@ func (p *ParticipantExecutor) processInTransaction(ctx context.Context, command 
 		return 0, ErrParticipantExecutionUnavailable
 	}
 	var outcome ParticipantResultOutcome
-	if identity.Phase == ParticipantCancel {
+	switch {
+	case identity.Phase == ParticipantCancel && step.cancelMode == DefinitionExternallyCancellable:
+		outcome, err = p.cancelExternalLocked(ctx, conn, command, step.cancel)
+	case identity.Phase == ParticipantCancel:
 		outcome, err = p.cancelLocalLocked(ctx, conn, identity)
-	} else {
+	default:
 		outcome, err = p.executeLocked(ctx, conn, command, step)
 	}
 	if err != nil {

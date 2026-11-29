@@ -14,12 +14,15 @@ const (
 )
 
 type participantExecuteSQL struct {
-	schema          string
-	lock            string
-	insert          string
-	settleSQL       string
-	insertCancelled string
-	recordCancel    string
+	schema                string
+	lock                  string
+	insert                string
+	settleSQL             string
+	insertCancelled       string
+	recordCancel          string
+	insertExternalCancel  string
+	reserveExternalCancel string
+	settleExternalCancel  string
 }
 
 type participantGateRow struct {
@@ -81,6 +84,12 @@ func participantExecuteQueries(driver string) (participantExecuteSQL, error) {
 			insertCancelled: participantCancelInsert + " VALUES (?, ?, ?, ?, ?, ?, 'CANCELLED', 'CONFIRMED', 'NONE', 'NONE', ?, ?)",
 			recordCancel: `UPDATE saga_participant_step SET cancel_status = ?, cancel_effect_id = ?
                 WHERE saga_id = ? AND step_name = ? AND cancel_status = 'NONE' AND cancel_effect_id IS NULL`,
+			insertExternalCancel: participantCancelInsert + " VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 'NONE', 'NONE', 'NONE', ?, ?)",
+			reserveExternalCancel: `UPDATE saga_participant_step SET cancel_effect_id = ?
+                WHERE saga_id = ? AND step_name = ? AND cancel_status = 'NONE' AND cancel_effect_id IS NULL`,
+			settleExternalCancel: `UPDATE saga_participant_step SET forward_status = ?, cancel_status = ?
+                WHERE saga_id = ? AND step_name = ? AND cancel_effect_id = ? AND cancel_status = 'NONE'
+                AND forward_status IN ('PENDING', 'UNKNOWN', 'TIMED_OUT')`,
 		}, nil
 	case "github.com/lib/pq.Driver", "github.com/jackc/pgx/v5/stdlib.Driver":
 		return participantExecuteSQL{
@@ -92,6 +101,12 @@ func participantExecuteQueries(driver string) (participantExecuteSQL, error) {
 			insertCancelled: participantCancelInsert + " VALUES ($1, $2, $3, $4, $5, $6, 'CANCELLED', 'CONFIRMED', 'NONE', 'NONE', $7, $8)",
 			recordCancel: `UPDATE saga_participant_step SET cancel_status = $1, cancel_effect_id = $2, updated_at = clock_timestamp()
                 WHERE saga_id = $3 AND step_name = $4 AND cancel_status = 'NONE' AND cancel_effect_id IS NULL`,
+			insertExternalCancel: participantCancelInsert + " VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', 'NONE', 'NONE', 'NONE', $7, $8)",
+			reserveExternalCancel: `UPDATE saga_participant_step SET cancel_effect_id = $1, updated_at = clock_timestamp()
+                WHERE saga_id = $2 AND step_name = $3 AND cancel_status = 'NONE' AND cancel_effect_id IS NULL`,
+			settleExternalCancel: `UPDATE saga_participant_step SET forward_status = $1, cancel_status = $2, updated_at = clock_timestamp()
+                WHERE saga_id = $3 AND step_name = $4 AND cancel_effect_id = $5 AND cancel_status = 'NONE'
+                AND forward_status IN ('PENDING', 'UNKNOWN', 'TIMED_OUT')`,
 		}, nil
 	default:
 		return participantExecuteSQL{}, ErrParticipantExecutionConfig

@@ -1,6 +1,6 @@
 # nabase
 
-提供通用响应结构、日期辅助及[共享HTTP客户端](httpclient/README.md)。响应与日期工具不创建后台任务或外部资源；`nasa/nabase/httpclient`显式借用共享传输和可选发现后端，支持普通远程请求与注册发现调用。
+提供通用响应结构、日期、容量配置与[共享 HTTP 客户端](httpclient/README.md)。`nasa/nabase/httpclient` 显式借用共享传输和可选发现后端，支持普通远程请求与注册发现调用。
 
 ## 响应壳
 
@@ -11,6 +11,12 @@
 `date.Format`、`Parse`、`ParseAuto` 接受毫秒时间及支持的日期模式；`FormatOffset`、`ParseOffset` 可显式指定 Location。默认格式化使用 GMT+8，并非主机时区。`OffsetHours` 创建固定偏移，不含夏令时规则。
 
 `AddDays` 等固定单位使用毫秒长度，`AddMonths`/`AddYears` 按日期规则移动；日期区间通过 `AllDays`/`AllMonths` 枚举。宿主限制区间长度以约束结果内存。输入模式使用本包支持的 Java 风格模式，不是任意 Go layout，也不承诺覆盖所有模式字母。
+
+## 字节容量
+
+`ParseByteSize` 接受十进制非负整数及可选的 `B`、`KB`、`KiB`、`MB`、`MiB`、`GB` 或 `GiB`。单位大小写按 ASCII 忽略，以 1024 换算。`ByteSize.Bytes()` 返回完整的 `uint64`。非法数字和单位返回 `ErrByteSizeInvalid`，单位换算越界返回 `ErrByteSizeOverflow`。
+
+JSON 配置接受原生无符号整数或带单位字符串。YAML 配置接受非负有符号整数或容量字符串，超过 `int64` 的容量请加引号。需要检查 YAML 的显式空值时，可在解码为 `yaml.Node` 后调用 `UnmarshalYAML` 检查对应标量。
 
 ## 边界与观测
 

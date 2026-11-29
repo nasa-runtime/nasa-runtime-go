@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	configboot "nasa/config-boot"
 	"nasa/nalog"
@@ -22,7 +23,7 @@ type FileConfigSource struct {
 	authority         map[string]any
 	nacos             bool
 	remote            naml.RemoteImportSource
-	nacosRPC          *nanacos.ConfigRPC
+	nacosRPC          atomic.Pointer[nanacos.ConfigRPC]
 	nacosPlan         *configboot.NacosImportPlan
 	application       map[string]any
 	id                uint64
@@ -141,12 +142,12 @@ func newFileConfigSource(ctx context.Context, loader *naml.FileConfigLoader, str
 				if err != nil {
 					return nil, err
 				}
-				read, err := configboot.NewNacosRPCImportSource(client, defaults)
-				if err != nil {
-					return nil, err
+				if client == nil {
+					return nil, ErrConfigSourceInvalid
 				}
-				source.nacosRPC, source.remote = client, read
-				return read(ctx, plan)
+				source.nacosRPC.Store(client)
+				source.remote = source.readNacos
+				return source.remote(ctx, plan)
 			}
 			client, err := connect(ctx, boot)
 			if err != nil {
@@ -269,14 +270,31 @@ func (s *FileConfigSource) prepareCurrent(ctx context.Context) (*naml.PreparedFi
 // - ctx：订阅就绪以及后续整组观察的取消上下文。
 // 返回：与启动范围一致的完整观察者；未使用原生会话的来源返回 ErrConfigSourceInvalid，宿主须关闭返回的观察者。
 func (s *FileConfigSource) WatchNacos(ctx context.Context) (*nanacos.ConfigBundleWatch, error) {
-	if s == nil || s.nacosRPC == nil || s.nacosPlan == nil {
+	if s == nil || s.nacosPlan == nil {
+		return nil, ErrConfigSourceInvalid
+	}
+	rpc := s.nacosRPC.Load()
+	if rpc == nil {
 		return nil, ErrConfigSourceInvalid
 	}
 	// 重新登记具有远端副作用，只有本地权威仍与启动相同才可在该会话上建立监听。
 	if _, err := s.prepareCurrent(ctx); err != nil {
 		return nil, err
 	}
-	return s.nacosRPC.WatchMany(ctx, s.nacosPlan.References())
+	return rpc.WatchMany(ctx, s.nacosPlan.References())
+}
+
+// readNacos 业务作用：沿应用已经验证的不可变有序引用读取本轮原生配置。
+// 参数说明：
+// - ctx：完整组读取与装配前匹配的期限。
+// 返回：来自本轮选定物理会话的完整材料；会话变化期间旧调用保留自己已经借入的上下文。
+func (s *FileConfigSource) readNacos(ctx context.Context, _ *naml.ImportPlan) ([]naml.RemoteImportDocument, error) {
+	rpc := s.nacosRPC.Load()
+	bundle, err := rpc.FetchMany(ctx, s.nacosPlan.References())
+	if err != nil {
+		return nil, err
+	}
+	return s.nacosPlan.RemoteDocuments(ctx, bundle)
 }
 
 // loadWatchedNacos 业务作用：让同一应用原生监听已确认的完整包进入现有本地来源门禁和配置装配。

@@ -84,6 +84,7 @@ func OpenConfigRPC(ctx context.Context, options ConfigRPCOptions) (*ConfigRPC, e
 		return nil, err
 	}
 	options.EncryptionPlugins = nil
+	options.Credentials = options.Credentials.Clone()
 	conn, err := grpc.NewClient("passthrough:///"+options.Address,
 		grpc.WithTransportCredentials(options.Credentials.Clone()),
 		grpc.WithUserAgent(options.UserAgent),
@@ -325,6 +326,25 @@ func (c *ConfigRPC) Done() <-chan struct{} {
 		return nil
 	}
 	return c.done
+}
+
+// Reopen 业务作用：在原物理会话结束后，用同一冻结端点、权限及配置作用域建立独立会话。
+// 参数说明：
+// - ctx：替代会话建立及后续实际寿命。
+// 返回：已经重新登记的会话；原连接未退出时拒绝，订阅由宿主用原引用重新登记。
+func (c *ConfigRPC) Reopen(ctx context.Context) (*ConfigRPC, error) {
+	if c == nil || c.done == nil {
+		return nil, ErrConfigClient
+	}
+	select {
+	case <-c.done:
+	default:
+		return nil, ErrConfigClient
+	}
+	// 只有原连接责任已退出才借用同一端点创建新身份，不把旧订阅当作仍有效。
+	options := c.options
+	options.EncryptionPlugins = c.encryption
+	return OpenConfigRPC(ctx, options)
 }
 
 // FetchOptional 业务作用：通过已经登记的原生配置会话取得完整版本或确切缺席。

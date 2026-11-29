@@ -37,11 +37,13 @@ func (d *FileConfigRequestDriver) runFileRequestDriver() {
 			return
 		case <-closed:
 			timer.Stop()
-			if !d.fileRequestDriverMustStop() {
-				d.failFileRequestDriver("nacos_session_closed")
+			if d.fileRequestDriverMustStop() || !d.reconnectNacosWatch() {
+				normal = true
+				return
 			}
-			normal = true
-			return
+			updates, closed = d.watch.Updates(), d.watch.Done()
+			d.scanNacosWatch()
+			continue
 		case <-updates:
 			timer.Stop()
 			if !d.fileRequestDriverMustStop() {
@@ -60,7 +62,7 @@ func (d *FileConfigRequestDriver) runFileRequestDriver() {
 		}
 		// 补拉交给同一有序观察任务，避免单独读取的旧包越过由推送确定的观察顺序。
 		if err := d.watch.RequestRefresh(); err != nil {
-			d.failFileRequestDriver("nacos_session_closed")
+			d.scanFileRequestDriver(nil, err)
 		}
 	}
 }
@@ -191,6 +193,10 @@ func (d *FileConfigRequestDriver) finishFileRequestDriver(normal bool) {
 		if err := d.watch.Close(context.Background()); err != nil && !errors.Is(err, nanacos.ErrConfigRPCClosed) {
 			d.failFileRequestDriver("nacos_unlisten_failed")
 		}
+	}
+	if d.ownedNacosRPC != nil {
+		// 驱动只关闭自己在断线之后创建的替代会话，原启动时借入的连接仍由宿主管理。
+		d.ownedNacosRPC.Close()
 	}
 	if d.nacosReadiness.registry != nil {
 		// 控制流确定退出后撤销本驱动的健康证据，由贡献项策略决定是否影响业务接流。

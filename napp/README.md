@@ -2400,6 +2400,8 @@ Close先停止后续重载、定时驱动与请求，取消正在进行的来源
 
 宿主已登记配置中心贡献者时，可用 `StartNacosConfigRequestDriverWithReadiness` 启动同一流程。`NacosConfigReadinessPolicy()` 使用一次失败和一次恢复阈值，45 秒无新观察时降级。远端不可用、候选被拒绝或新鲜度过期时，默认策略继续允许最后成功的请求视图接流。驱动完成退出后显式撤销配置就绪证据。
 
+原生会话中断后，驱动保留已经发布的业务视图，按退避检查本地启动权威并用原连接选项重建订阅。替代连接取得完整首组后才成为当前来源，完整候选仍须通过原发布门禁。驱动停止时结束自己建立的替代会话，启动时借入的原会话由宿主管理。
+
 ```go
 driver, err := napp.StartFileConfigRequestDriver(ctx, requests, napp.FileConfigRequestDriverOptions{
     Interval:      30 * time.Second,

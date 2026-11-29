@@ -2,6 +2,7 @@ package napp
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -43,6 +44,7 @@ type FileConfigRequestDriver struct {
 	state          FileConfigRequestDriverState
 	watch          *nanacos.ConfigBundleWatch
 	nacosReadiness ReadinessContributor
+	ownedNacosRPC  *nanacos.ConfigRPC
 }
 
 // StartFileConfigRequestDriver 业务作用：取得唯一重载借用权，用串行定时刷新发现配置及外部材料的独立变化。
@@ -120,7 +122,7 @@ func startFileConfigRequestDriver(ctx context.Context, reloader *FileConfigReque
 		observeFileRequestDriver(0, nil, err)
 		return nil, err
 	}
-	if native && (reloader.source == nil || reloader.source.nacosRPC == nil) {
+	if native && (reloader.source == nil || reloader.source.nacosRPC.Load() == nil) {
 		observeFileRequestDriver(0, nil, ErrConfigSourceInvalid)
 		return nil, ErrConfigSourceInvalid
 	}
@@ -168,6 +170,9 @@ func startFileConfigRequestDriver(ctx context.Context, reloader *FileConfigReque
 	if native {
 		// 只有取得应用独占刷新权的入口才登记远端监听，启动失败不得留下独立责任。
 		d.watch, err = reloader.source.WatchNacos(owner)
+		if errors.Is(err, nanacos.ErrConfigRPCClosed) && owner.Err() == nil {
+			d.watch, err = d.replaceNacosWatch()
+		}
 		if err != nil {
 			observeFileRequestDriver(0, nil, err)
 			return nil, err

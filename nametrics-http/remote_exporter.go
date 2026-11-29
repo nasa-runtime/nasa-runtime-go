@@ -335,6 +335,9 @@ func (s *remoteWriteExportState) consume(ctx context.Context, done chan<- struct
 		s.mu.Unlock()
 		if s.dispatch(ctx, batch) {
 			s.accepted.add(1)
+		} else if ctx.Err() != nil {
+			// 停机撤销发送资格时剩余未确认批次按停机丢弃记录，已确认批次保留原接收事实。
+			s.discarded.add(1)
 		} else {
 			s.failed.add(1)
 		}

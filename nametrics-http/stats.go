@@ -19,6 +19,28 @@ type handlerCounters struct {
 	canceled          saturatedCounter
 	abnormal          saturatedCounter
 	stoppedRejections saturatedCounter
+	outcomes          [scrapeOutcomeCount]saturatedCounter
+}
+
+type scrapeOutcome uint8
+
+const (
+	scrapeUnobserved scrapeOutcome = iota
+	scrapeOK
+	scrapeUnauthorized
+	scrapeBusy
+	scrapeTimeout
+	scrapeFailed
+	scrapeOutcomeCount
+)
+
+// ScrapeOutcomeStats 记录抓取实际返回的有限结局，每个被观察请求只归属一个结果。
+type ScrapeOutcomeStats struct {
+	OK           uint64
+	Unauthorized uint64
+	Busy         uint64
+	Timeout      uint64
+	Failed       uint64
 }
 
 type Snapshot struct {
@@ -42,6 +64,7 @@ type Snapshot struct {
 	Canceled          uint64
 	Abnormal          uint64
 	Saturated         bool
+	Outcomes          ScrapeOutcomeStats
 }
 
 // add 业务作用：饱和累计长期HTTP阶段事实，避免溢出后把累计值变成较小数。
@@ -98,6 +121,16 @@ func (h *Handler) Snapshot() (Snapshot, error) {
 		WritesFailed:      counters.writesFailed.value.Load(),
 		Canceled:          counters.canceled.value.Load(),
 		Abnormal:          counters.abnormal.value.Load(),
+		Outcomes: ScrapeOutcomeStats{
+			OK:           counters.outcomes[scrapeOK].value.Load(),
+			Unauthorized: counters.outcomes[scrapeUnauthorized].value.Load(),
+			Busy:         counters.outcomes[scrapeBusy].value.Load(),
+			Timeout:      counters.outcomes[scrapeTimeout].value.Load(),
+			Failed:       counters.outcomes[scrapeFailed].value.Load(),
+		},
+	}
+	for i := scrapeOK; i < scrapeOutcomeCount; i++ {
+		result.Saturated = result.Saturated || counters.outcomes[i].saturated.Load()
 	}
 	for _, counter := range []*saturatedCounter{
 		&counters.accepted,

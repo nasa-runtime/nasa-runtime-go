@@ -1943,6 +1943,8 @@ grafana:
 
 启用 `collectors` 可独立运行系统采样。`metrics_system` 交付只读 `Reader`，应用关闭外部指标出口时仍可以读取本进程的资源缓存。应用关停时等待已开始的系统调用真实结束，再释放采集资源。
 
+观测出口随每个快照生成 `napp_instance_info` 和 `napp_observability_heartbeat_unixtime_seconds`，与业务指标使用同一部署及进程标签。`napp_observability_scrapes_total` 按请求结果累计，`napp_observability_remote_write_total` 记录已确认批次、失败、队列挤出和停机丢弃。平台可用这些实际发出的样本核对外部提供的期望实例清单。
+
 `listener: web` 发布 `metrics_http` 资源，由宿主挂载到实际 Web 路径。`listener: dedicated` 在准备阶段占有专用监听，并通过 `metrics_scrape_address` 交付实际地址。地址未声明时默认 `127.0.0.1:9464`，平台模式默认 `0.0.0.0:9464`。应用停机后先停止抓取和新采样，并等待已有请求和推送真正退出，再关闭原连接和来源。
 
 Endpoint交付独立元数据，包含Listener、可选Bind、Path、MaxConcurrentRequests、ReadTimeout和Authentication。

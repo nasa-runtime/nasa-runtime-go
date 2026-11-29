@@ -150,6 +150,7 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	head := request.Method == http.MethodHead
 	tracked, stopped := state.enterRequest()
 	normal, admitted := false, false
+	outcome := scrapeUnobserved
 	defer func() {
 		if tracked {
 			// 生命周期计费还覆盖未通过方法、认证或采集容量门禁的既有响应及其终态日志。
@@ -160,6 +161,12 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			defer func() {
 				<-state.slots
 			}()
+		}
+		if !normal && outcome == scrapeUnobserved {
+			outcome = scrapeFailed
+		}
+		if outcome != scrapeUnobserved {
+			state.counts.outcomes[outcome].add(1)
 		}
 		if !normal {
 			state.counts.abnormal.add(1)
@@ -172,6 +179,8 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		if stopped {
 			state.counts.stoppedRejections.add(1)
 			category = faultStopped
+		} else {
+			outcome = scrapeBusy
 		}
 		state.observe(parent, category)
 		if !writeFailure(writer, http.StatusServiceUnavailable, head) {
@@ -196,6 +205,7 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		// 凭据必须先于采集额度生效，未授权请求不能消耗或探测原读者的实际采集责任。
 		state.counts.rejected.add(1)
 		state.counts.unauthorized.add(1)
+		outcome = scrapeUnauthorized
 		state.observe(parent, faultAuthorization)
 		writer.Header().Set("WWW-Authenticate", "Bearer")
 		if !writeFailure(writer, http.StatusUnauthorized, head) {
@@ -210,6 +220,7 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		admitted = true
 	default:
 		state.counts.rejected.add(1)
+		outcome = scrapeBusy
 		state.observe(parent, faultBusy)
 		if !writeFailure(writer, http.StatusServiceUnavailable, head) {
 			state.counts.writesFailed.add(1)
@@ -224,7 +235,7 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	defer cancel()
 	snapshot, err := state.reader.Snapshot(ctx, state.snapshotLimits)
 	if err != nil {
-		state.readFailure(parent, ctx, false, err)
+		outcome = state.readFailure(parent, ctx, false, err)
 		if !writeFailure(writer, http.StatusServiceUnavailable, head) {
 			state.counts.writesFailed.add(1)
 			state.observe(parent, faultWrite)
@@ -234,7 +245,7 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	}
 	body, err := snapshot.Prometheus(ctx, state.textLimits)
 	if err != nil {
-		state.readFailure(parent, ctx, true, err)
+		outcome = state.readFailure(parent, ctx, true, err)
 		if !writeFailure(writer, http.StatusServiceUnavailable, head) {
 			state.counts.writesFailed.add(1)
 			state.observe(parent, faultWrite)
@@ -251,6 +262,7 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		if writeErr != nil || n != len(body) {
 			// 头或部分正文已发布，不能再追加错误页冒充另一份完整响应。
 			state.counts.writesFailed.add(1)
+			outcome = scrapeFailed
 			state.observe(parent, faultWrite)
 			normal = true
 			return
@@ -258,6 +270,7 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		state.counts.bytesWritten.add(uint64(len(body)))
 	}
 	state.counts.responsesWritten.add(1)
+	outcome = scrapeOK
 	state.recover(parent)
 	httpLogger.DebugContext(parent, "Metrics response handler completed", "operation", "response_written", "owner_id", state.id, "body_bytes", len(body), "head", head)
 	normal = true
@@ -269,30 +282,33 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 // - ctx：本次读取和编码的派生预算。
 // - encoding：是否已经完成来源读取而处于文本编码阶段。
 // - failure：只与本库已知容量哨兵比较，不格式化、不解包或做宿主错误分类。
-// 返回：客户端取消DEBUG、读取超时WARN、其它采集失败ERROR；实际HTTP槽继续保留到本次处理退出。
-func (s *handlerState) readFailure(parent, ctx context.Context, encoding bool, failure error) {
+// 返回：当前请求的唯一指标结局。客户端取消沿原诊断记录且不计出口失败，实际槽保留至返回。
+func (s *handlerState) readFailure(parent, ctx context.Context, encoding bool, failure error) scrapeOutcome {
 	if parent.Err() != nil {
 		s.counts.canceled.add(1)
 		httpLogger.DebugContext(parent, "Metrics request canceled", "operation", "request_canceled", "owner_id", s.id)
-	} else {
-		if encoding {
-			s.counts.encodingsFailed.add(1)
-		} else {
-			s.counts.collectionsFailed.add(1)
-		}
-		switch {
-		case ctx.Err() != nil:
-			s.observe(parent, faultTimeout)
-		case failure == metrics.ErrCapacity || failure == metrics.ErrPrometheusCapacity:
-			s.observe(parent, faultCapacity)
-		case failure == metrics.ErrCollectorBusy:
-			s.observe(parent, faultBusy)
-		case encoding:
-			s.observe(parent, faultEncoding)
-		default:
-			s.observe(parent, faultCollection)
-		}
+		return scrapeUnobserved
 	}
+	if encoding {
+		s.counts.encodingsFailed.add(1)
+	} else {
+		s.counts.collectionsFailed.add(1)
+	}
+	switch {
+	case ctx.Err() != nil:
+		s.observe(parent, faultTimeout)
+		return scrapeTimeout
+	case failure == metrics.ErrCapacity || failure == metrics.ErrPrometheusCapacity:
+		s.observe(parent, faultCapacity)
+	case failure == metrics.ErrCollectorBusy:
+		s.observe(parent, faultBusy)
+		return scrapeBusy
+	case encoding:
+		s.observe(parent, faultEncoding)
+	default:
+		s.observe(parent, faultCollection)
+	}
+	return scrapeFailed
 }
 
 // writeFailure 业务作用：只交付固定且有界的协议错误，避免来源错误、路径或凭据进入响应。

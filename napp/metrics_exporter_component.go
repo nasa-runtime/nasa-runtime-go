@@ -184,8 +184,22 @@ func (o *metricsExporterOwner) prepareSystemMetrics(ctx context.Context, scope *
 // - identity：同代冻结部署身份。
 // 返回：同一受检 Reader。冲突、完整容量不足或来源不可用时拒绝准备。
 func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *Scope, limits metrics.GroupLimits, concurrency int, identity *metrics.Identity) (*metrics.Collector, error) {
-	var readers []metrics.Reader
 	process := rand.Text()
+	health, err := newMetricsExporterHealth(o)
+	if err != nil {
+		return nil, err
+	}
+	self, err := metrics.NewIdentityReader(metrics.IdentityReaderConfig{
+		Reader:        health,
+		Identity:      identity,
+		ProcessID:     process,
+		CatalogLimits: limits.CatalogLimits,
+		DomainLimits:  limits.DomainLimits,
+	})
+	if err != nil {
+		return nil, err
+	}
+	readers := []metrics.Reader{self}
 	if o.options.ReaderOwner != "" {
 		handle, err := Lookup[metrics.Reader](scope, o.options.ReaderOwner, o.options.ReaderResource)
 		if err != nil {

@@ -26,7 +26,9 @@ scale 和舍入是业务合同，调用链需保持一致；截断、向上/向�
 
 `ToFixedStr` 接收十进制和科学计数法文本，允许首尾空白。数字分隔符、十六进制文本和非有限值返回解析错误。文本经 `float64` 转换，半数朝正无穷量化。
 
-内部数值使用有符号 128 位等价范围，传入 `big.Int` 不代表无限精度。固定 scale 上限 `MaxScale` 为 8，默认 `DefaultScale` 为 8；Decimal 的 scale 合同由对应入口决定。`Decimal` 零值表示零，`Unscaled()` 返回独立整数副本。`NewDecimalRaw` 超出内部范围会 panic；外部输入宜走返回 error 的解析入口。限制字符串长度、指数与聚合项数，不并发修改共享 `big.Int`。
+定点入口使用有符号 128 位系数，默认与最大 scale 都为 8。`Decimal` 保留任意精度整数系数和 `int64` scale，适合精确金额和超过八位小数的商。`ParseDecimal` 使用原输入，允许系数中数字后的下划线以及可选科学计数法。首尾空白或超出范围的最终 scale 返回 `ParseErr`。
+
+加减、除法和对齐在物化十进制幂之前验证跨度，超过 `MaxDecimalExpansion` 的展开返回 `ScaleErr`。零系数在无需展开时仍保留目标精度。`NewDecimalRaw` 复制原系数，`Unscaled()` 返回可独立修改的系数。`Cmp` 按数值比较不同表示精度。`String()` 在允许的跨度内输出普通十进制，极端 scale 使用等值指数文本。宿主负责限制外部输入的系数长度和聚合项数。
 
 ## 配置与观测
 

@@ -1,8 +1,10 @@
 package nanum
 
 import (
-	"math/big"
+	"math"
 	"math/rand/v2"
+	"strconv"
+	"strings"
 )
 
 // 随机：整数 + 定点步长。用 math/rand/v2（非 Java 的 Math.random() 弱 RNG）。
@@ -11,9 +13,9 @@ import (
 //
 // min == max 返 min；min > max → RangeErr（对照 Java 抛 IllegalArgumentException）。
 //
-// **min > max 不静默返 min**——静默会吞掉上游范围/配置 bug。
+// **min > max 不静默返 min**，让调用方明确处置非法范围。
 // **max == MaxInt32 正常工作**：Go rand 区间是半开 [lo, hi)，闭区间 [min,max] 需 +1 成 [min, max+1)；
-// 当 max==MaxInt32 时 max+1 在 int32 会溢出，故用 int64 计算宽度避免溢出（对 Java max+1 溢出 bug 的有意修正）。
+// 当 max==MaxInt32 时 max+1 在 int32 会溢出，使用 int64 计算闭区间宽度。
 func NextInt(min, max int32) (int32, error) {
 	if min == max {
 		return min, nil
@@ -57,22 +59,21 @@ func RandomStepDecimal(step Decimal, scale int64) Decimal {
 	return RandomStep(decimalToI64Saturating(step), scale)
 }
 
-// decimalToI64Saturating Java BigDecimal.longValue() 等价：**朝零截断**取整数部分，超 i64 域**按符号饱和**。
-//
-// 纯位数 / 字符串运算实现，不展开 10^exp（避免 OOM）。如 3×10^(MaxInt64+1) 的真实值是 3（exponent 极小）。
+// decimalToI64Saturating 业务作用：为随机步长上界取得朝零截断和饱和转换的整数值。
+// 参数说明：
+// - v：待提取整数部分的十进制值，可有宽系数或极端 scale。
+// 返回：可表示的整数部分，超界按符号饱和。无需展开大指数或把宽系数转换成另一个大整数。
 func decimalToI64Saturating(v Decimal) int64 {
-	unscaled, exponent := v.asBigIntAndExponent()
-	if unscaled.Sign() == 0 {
+	sign := v.sign()
+	if sign == 0 {
 		return 0
 	}
-	negative := unscaled.hi < 0
-	const maxI64 = int64(^uint64(0) >> 1)
-	const minI64 = -maxI64 - 1
-	saturate := maxI64
-	if negative {
-		saturate = minI64
+	exponent := v.exponent
+	saturate := int64(math.MaxInt64)
+	if sign < 0 {
+		saturate = math.MinInt64
 	}
-	digits := new(big.Int).Abs(unscaled.ToBigInt()).String() // 无符号十进制位串（unscaled 已物化，无 OOM 放大）
+	digits := strings.TrimPrefix(v.coefficientText(), "-")
 	var intStr string
 	if exponent > 0 {
 		// 值 = unscaled / 10^exponent：去掉末 exponent 位即整数部分（朝零截断）。
@@ -87,35 +88,17 @@ func decimalToI64Saturating(v Decimal) int64 {
 		if shift >= 19 {
 			return saturate // ≥ 10^19 必超 i64
 		}
-		intStr = digits + repeatZero(int(shift))
+		intStr = digits + strings.Repeat("0", int(shift))
 	}
-	// intStr 为无符号整数文本；> i64 域（含位数超 i128）即饱和。
-	mag := new(big.Int)
-	if _, ok := mag.SetString(intStr, 10); !ok {
+	if len(intStr) > 19 {
 		return saturate
 	}
-	if negative {
-		mag.Neg(mag)
+	if sign < 0 {
+		intStr = "-" + intStr
 	}
-	// clamp 到 [minI64, maxI64]。
-	bigMax := big.NewInt(maxI64)
-	bigMin := big.NewInt(minI64)
-	if mag.Cmp(bigMax) > 0 {
-		return maxI64
+	result, err := strconv.ParseInt(intStr, 10, 64)
+	if err != nil {
+		return saturate
 	}
-	if mag.Cmp(bigMin) < 0 {
-		return minI64
-	}
-	return mag.Int64()
-}
-
-func repeatZero(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = '0'
-	}
-	return string(b)
+	return result
 }

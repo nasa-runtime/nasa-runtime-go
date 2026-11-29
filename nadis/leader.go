@@ -2,186 +2,338 @@ package nadis
 
 import (
 	"context"
+	"errors"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
-// ============================================================================
-// leader.go —— me-leader 选举（对照 Rust nedis/src/leader.rs；§1.6/§2.2）。
-//
-// 【lease-based 选举，建在 DistributedLock 之上】
-// leader = 持有某 well-known lock key 的节点；锁看门狗持续续租 = 维持领导权；leader 进程死/失联
-// → lease 过期 → 别的节点 try_lock 抢到 → 改选。**因为它复用本包的 DistributedLock（Locker），
-// 而 Locker 的 4 段 Lua 与 Java LettuceDistributedLock / Rust lock.rs 逐字节一致、key 同前缀、
-// hash 结构相同，所以 Go 的 leader 与 Java/Rust 节点在同一个 leader key 上是【跨语言互斥】的——
-// 三端竞选同一 leader key，任一时刻全局至多一个 leader（lease 双主窗口除外）。**
-//
-// 早期实现曾用裸 `SET key NX` 字符串锁（与 DistributedLock 的 HASH 形态不同、key 无 DISTRIBUTED-LOCK
-// 前缀）——那样 Go 与 Java/Rust 不互斥、会双主，已废弃改为本实现。
-//
-// 语义 = leader-local-once（对照 Rust）：同一任期内 IsLeader() 为真；换主后新 leader 可能重跑同名
-// 逻辑——不是集群范围恰好一次，故 leader 上跑的任务必须幂等。短暂双主窗口（旧 leader 失主到 ≤1 tick
-// 察觉之间）是 lease 选举固有，对幂等任务无害。
-//
-// 【无 Drop 差异】Rust 靠 LockGuard Drop 退位；Go 无析构，故 Shutdown(ctx) 显式退位（Unlock leader
-// 锁，别的节点立即可接任）+ lease 兜底（即便不 Shutdown / 进程崩溃，leader 锁 ≤lease 过期被回收）。
-// ============================================================================
+var (
+	ErrLeaderConfiguration = errors.New("nadis: invalid leader configuration")
+	ErrLeaderExited        = errors.New("nadis: election exited abnormally")
+)
 
-// Leader 是 leader 选举句柄（对照 Rust Leader）。后台循环周期竞选 + 维持；IsLeader() 读本地标志。
+const maxLeaderPeriod = 365 * 24 * time.Hour
+
+// Leader 持有原分布式锁、任期取消和独占竞选任务。领导权是本地快照，业务仍须幂等并在排他写入处使用外部 fencing。
 type Leader struct {
 	locker *Locker
 	key    string
 	period time.Duration
 
-	isLeader atomic.Bool
-
 	mu         sync.Mutex
-	held       *Lock              // 当前持有的 leader 锁（leader 时非 nil）
-	termCtx    context.Context    // 本任期 context（成为 leader 时新建，失主/退位时 cancel）
-	termCancel context.CancelFunc // cancel 本任期 → 唤醒 RunIfLeaderCancellable 中途退出
+	held       *Lock
+	termCtx    context.Context
+	termCancel context.CancelFunc
+	running    bool
+	stopped    bool
+	failure    error
 
-	cancel   context.CancelFunc // 停后台循环
-	wg       sync.WaitGroup
-	stopOnce sync.Once
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
-// Elect 启动后台选举循环并返回句柄（对照 Rust Leader::elect）。
-//   - locker：本包 DistributedLock 工厂（须与 Java/Rust 同前缀 "DISTRIBUTED-LOCK:" 才跨语言互斥）；
-//   - key：业务 key（Locker 会加锁前缀）；同一组竞争者用同一个 key；
-//   - period：竞选/失主检测周期（对照 Rust clusterMePeriod 1s，应 < lock 的 lease 以便及时改选）。
-//
-// 返回即开始竞选（后台 goroutine）。用完须 Shutdown(ctx) 退位 + 停循环。
+// Elect 业务作用：立即安排基于原共享锁的竞选，取得实际锁前不授予本地任期。
+// 参数说明：
+// - locker：持有原 Redis 来源和固定锁命名空间的工厂。
+// - key：全部竞选者共同约定的原业务键。
+// - period：竞选重试周期，收敛到一毫秒至 365 天。
+// 返回：独占竞选任务的句柄。来源非法时返回已经完成且可观察原错误的句柄。
 func Elect(locker *Locker, key string, period time.Duration) *Leader {
 	ctx, cancel := context.WithCancel(context.Background())
-	l := &Leader{locker: locker, key: key, period: period, cancel: cancel}
-	// 初始非 leader：term ctx 起手即 cancelled（RunIfLeaderCancellable 不会误判在任）。
-	tctx, tcancel := context.WithCancel(context.Background())
-	tcancel()
-	l.termCtx, l.termCancel = tctx, tcancel
-	l.wg.Add(1)
+	l := &Leader{
+		locker: locker,
+		key:    key,
+		period: min(max(period, time.Millisecond), maxLeaderPeriod),
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	if locker == nil || locker.client == nil {
+		l.failure = ErrLeaderConfiguration
+		l.stopped = true
+		cancel()
+		close(l.done)
+		return l
+	}
 	go l.electionLoop(ctx)
 	return l
 }
 
-// IsLeader 当前是否为 leader（无 Redis 往返，读本地原子标志；对照 Rust is_leader）。
-func (l *Leader) IsLeader() bool { return l.isLeader.Load() }
-
-// FencingToken 返回当前 leader 锁的 fencing token（单调递增；非 leader 返回 (0,false)）。
-// 下游可据其单调性丢弃陈旧 leader 写（旧 token < 新 token）。
-func (l *Leader) FencingToken() (uint64, bool) {
+// IsRunning 业务作用：观察原竞选任务仍在运行，避免把本地任期或历史连接成功当成任务存活证明。
+// 参数说明: 无。
+// 返回：实际启动且未止流或退出时为真，不消耗 Redis 命令。
+func (l *Leader) IsRunning() bool {
+	if l == nil {
+		return false
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.held == nil {
-		return 0, false
-	}
-	return l.held.FencingToken(), true
+	return l.running && !l.stopped
 }
 
-// RunIfLeader 仅 leader 执行 f（否则跳过返回 false）。leader-local-once：换主后新 leader 仍可能重跑，
-// f 须幂等。⚠ 不中断：进入后 f 一跑到底，即便中途失主也不打断（长任务用 RunIfLeaderCancellable）。
+// IsLeader 业务作用：读取当前是否具备本地任期接纳资格。
+// 参数说明: 无。
+// 返回：正在竞选、未止流且原锁尚无失权证据时为真，不代替外部排他验证。
+func (l *Leader) IsLeader() bool {
+	_, _, valid := l.activeTerm()
+	return valid
+}
+
+// FencingToken 业务作用：读取原本地任期所关联的锁序号。
+// 参数说明: 无。
+// 返回：本进程取得该锁时的原标识及有效状态。跨进程排他需要外部持久权威。
+func (l *Leader) FencingToken() (uint64, bool) {
+	_, token, valid := l.activeTerm()
+	return token, valid
+}
+
+// RunIfLeader 业务作用：在观测到当前本地任期时受理一次幂等任务。
+// 参数说明：
+// - f：同步实际任务，业务自身承担操作幂等。
+// 返回：开始并执行了任务时为真；任期中途变化并不打断这个兼容入口。
 func (l *Leader) RunIfLeader(f func()) bool {
-	if !l.isLeader.Load() {
+	return l.RunIfLeaderCancellable(func(context.Context) {
+		f()
+	})
+}
+
+// RunIfLeaderCancellable 业务作用：为兼容调用交付当前原任期的协作取消范围。
+// 参数说明：
+// - f：收到任期 context 的同步正文，退出前仍由原调用者持有。
+// 返回：实际进入正文时为真；失权取消已开始任务的原 context。
+func (l *Leader) RunIfLeaderCancellable(f func(context.Context)) bool {
+	term, _, valid := l.activeTerm()
+	if !valid || term.Err() != nil {
 		return false
 	}
-	f()
+	f(term)
 	return true
 }
 
-// RunIfLeaderCancellable 仅 leader 执行 f，且把本任期 context 传给 f——失主/退位时该 ctx 被 cancel，
-// f 可据此协作退出，把"双主并发跑长任务"窗口从整个 f 时长压回 ≤1 tick。返回 false=非 leader 或进入即失主。
-func (l *Leader) RunIfLeaderCancellable(f func(ctx context.Context)) bool {
-	if !l.isLeader.Load() {
-		return false
+// RunTerm 业务作用：在当前任期和调用方共同许可中执行完整同步任务，并复核完成时仍属同一任期。
+// 参数说明：
+// - ctx：原调用取消与期限。
+// - work：同步任务，仅在已有本地任期时运行，应响应 context 取消并校验排他写入权。
+// 返回：同一任期结束时为真并交付业务结果。失权则为 false，可能已发送的外部动作不据此判定。
+func (l *Leader) RunTerm(ctx context.Context, work func(context.Context) error) (bool, error) {
+	if ctx == nil || work == nil {
+		return false, ErrLeaderConfiguration
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	term, _, valid := l.activeTerm()
+	if !valid {
+		return false, nil
+	}
+	call, cancel := context.WithCancel(ctx)
+	defer cancel()
+	watch := context.AfterFunc(term, cancel)
+	defer watch()
+	// 建立任期取消连接后复查原状态，避免把已经终止的任期交给新业务。
+	if term.Err() != nil {
+		return false, nil
+	}
+	err := work(call)
+	if canceled := ctx.Err(); canceled != nil {
+		return false, canceled
+	}
+	if current, _, valid := l.activeTerm(); !valid || current != term {
+		// 失权后不再把完成解释为任内结果，真实正文已经在当前调用中退出。
+		return false, nil
+	}
+	return true, err
+}
+
+// BeginShutdown 业务作用：立即撤销当前本地任期和后续竞选，实际释放继续由原任务执行。
+// 参数说明: 无。
+// 返回：无。已运行任务收到原任期取消，远端锁仍需等待真实释放或自然期限。
+func (l *Leader) BeginShutdown() {
+	if l == nil || l.done == nil {
+		return
 	}
 	l.mu.Lock()
-	tctx := l.termCtx
-	l.mu.Unlock()
-	select {
-	case <-tctx.Done(): // 进入瞬间已失主
-		return false
-	default:
+	defer l.mu.Unlock()
+	if l.stopped {
+		return
 	}
-	f(tctx)
-	return true
+	// 同一锁撤销任期和新接纳；不会等实际 Redis 命令后才提示业务失权。
+	l.stopped = true
+	if l.termCancel != nil {
+		l.termCancel()
+	}
+	l.cancel()
 }
 
-// Shutdown 显式退位 + 停后台循环（对照 Rust shutdown）：cancel 循环 → 循环退出时 Unlock leader 锁
-// （别的节点可立即接任，不必等 lease 过期）。ctx 限定等待循环退出的上界。
-func (l *Leader) Shutdown(ctx context.Context) {
-	l.stopOnce.Do(func() { l.cancel() })
-	done := make(chan struct{})
-	go func() { l.wg.Wait(); close(done) }()
+// Wait 业务作用：观察原竞选与实际锁看门狗完成，不改变当前任期状态。
+// 参数说明：
+// - ctx：本次观察原任务结束的期限。
+// 返回：原结束结果或本次等待错误，可重复等待。
+func (l *Leader) Wait(ctx context.Context) error {
+	if ctx == nil {
+		return ErrLeaderConfiguration
+	}
+	if l == nil || l.done == nil {
+		return nil
+	}
 	select {
-	case <-done:
-	case <-ctx.Done(): // 超时不强等（循环会自行退出 + Unlock；lease 兜底）
-	}
-}
-
-// electionLoop 后台选举循环：非 leader 时周期竞选（非阻塞 try_lock），leader 时每 tick 检测失主。
-func (l *Leader) electionLoop(ctx context.Context) {
-	defer l.wg.Done()
-	period := l.period
-	if period < time.Millisecond {
-		period = time.Millisecond
-	}
-	tick := time.NewTicker(period)
-	defer tick.Stop()
-	for {
+	case <-l.done:
+		return l.failure
+	case <-ctx.Done():
 		select {
-		case <-ctx.Done():
-			// 退出：显式退位（Unlock leader 锁），别的节点可立即接任。
-			l.stepDown(true)
-			return
-		case <-tick.C:
-			l.mu.Lock()
-			held := l.held
-			l.mu.Unlock()
-			if held == nil {
-				// 非 leader：竞选——非阻塞 try_lock 抢 well-known key（复用 DistributedLock）。
-				lock, err := l.locker.Acquire(ctx, l.key, LockOptions{WaitTimeout: 0})
-				if err != nil || lock == nil {
-					// 抢不到（他人持有）或瞬时错误：保持非 leader，下个 tick 重试。
-					l.isLeader.Store(false)
-					continue
-				}
-				l.beginTerm(lock) // 成为 leader：开新任期
-			} else {
-				// leader：检测失主（看门狗续租明确返 0 → Lost）。失主即退位（不 Unlock：锁已不属于自己）。
-				if held.Lost() {
-					l.stepDown(false)
-				}
-			}
+		case <-l.done:
+			return l.failure
+		default:
+			return ctx.Err()
 		}
 	}
 }
 
-// beginTerm 成为 leader：登记锁、换一枚新的任期 ctx（供 RunIfLeaderCancellable 观察本任期），置 isLeader。
-func (l *Leader) beginTerm(lock *Lock) {
-	l.mu.Lock()
-	l.held = lock
-	if l.termCancel != nil {
-		l.termCancel() // cancel 旧任期（防御性）
-	}
-	l.termCtx, l.termCancel = context.WithCancel(context.Background())
-	l.mu.Unlock()
-	l.isLeader.Store(true)
+// Close 业务作用：永久止流并观察真实竞选退出，有限等待不能释放仍被底层方法使用的连接。
+// 参数说明：
+// - ctx：本次退出观察预算。
+// 返回：原任务真实退出结果；超时后仍可重试观察。
+func (l *Leader) Close(ctx context.Context) error {
+	l.BeginShutdown()
+	return l.Wait(ctx)
 }
 
-// stepDown 退位：清锁、cancel 任期 ctx（中断在跑的可中断任务）、清 isLeader；unlock=true 时 Unlock 服务端锁。
-func (l *Leader) stepDown(unlock bool) {
+// Shutdown 业务作用：保留既有兼容入口，通知永久停止并在调用期限内等待原竞选。
+// 参数说明：
+// - ctx：退出观察预算。需要识别真实结束或失败时由宿主使用 Close。
+// 返回：无。
+func (l *Leader) Shutdown(ctx context.Context) {
+	_ = l.Close(ctx)
+}
+
+// activeTerm 业务作用：在线性化点同时验证原竞选、当前锁和看门狗退出证据。
+// 参数说明: 无。
+// 返回：可协作取消的原任期及本地序号，失权后拒绝新工作。
+func (l *Leader) activeTerm() (context.Context, uint64, bool) {
+	if l == nil {
+		return nil, 0, false
+	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	lock := l.held
+	if !l.running || l.stopped || lock == nil || lock.Lost() {
+		return nil, 0, false
+	}
+	select {
+	case <-lock.watchDone:
+		// 续租任务退出后已经无法维护本地任期，即使尚未被竞选循环处理也拒绝接纳。
+		return nil, 0, false
+	default:
+		return l.termCtx, lock.FencingToken(), true
+	}
+}
+
+// electionLoop 业务作用：按实际抢锁回执发布本地任期，并由原看门狗退出证据直接唤醒失权处理。
+// 参数说明：
+// - ctx：原竞选生命周期的独立停止范围。
+// 返回：无。真实任期撤销、解锁和看门狗全部结束后才公布竞选已退出。
+func (l *Leader) electionLoop(ctx context.Context) {
+	normal := false
+	defer close(l.done)
+	defer func() {
+		if recovered := recover(); recovered != nil || !normal {
+			l.failure = ErrLeaderExited
+		}
+		l.BeginShutdown()
+		l.mu.Lock()
+		l.running = false
+		l.mu.Unlock()
+	}()
+	defer func() {
+		releaseLeaderLock(l.takeTerm())
+	}()
+	l.mu.Lock()
+	l.running = true
+	l.mu.Unlock()
+	retry := time.NewTimer(0)
+	defer retry.Stop()
+	var lost <-chan struct{}
+	for {
+		if ctx.Err() != nil {
+			normal = true
+			return
+		}
+		select {
+		case <-ctx.Done():
+			normal = true
+			return
+		case <-lost:
+			// 原看门狗失权或异常退出时立即取消旧工作，后续竞选沿原周期取得新租约。
+			releaseLeaderLock(l.takeTerm())
+			lost = nil
+		case <-retry.C:
+			if lost == nil && ctx.Err() == nil {
+				lock, err := l.locker.Acquire(ctx, l.key, LockOptions{})
+				if err == nil && lock != nil {
+					if l.beginTerm(lock) {
+						lost = lock.watchDone
+					} else {
+						// 停止先于迟到的抢锁成功时不能发布任期，但该真实锁仍须归还。
+						releaseLeaderLock(lock)
+					}
+				}
+			}
+			retry.Reset(l.period)
+		}
+	}
+}
+
+// beginTerm 业务作用：只有同代未止流且新取得的原看门狗仍有资格，才发布可取消任期。
+// 参数说明：
+// - lock：本轮 Redis 确认实际取得的锁。
+// 返回：任期交付时为真；拒绝时由原调用者归还已取得锁。
+func (l *Leader) beginTerm(lock *Lock) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopped || lock.Lost() {
+		return false
+	}
+	select {
+	case <-lock.watchDone:
+		return false
+	default:
+	}
+	// 固定原锁及独立任期后才对读方可见，后续接任不能沿用已经取消的 context。
+	l.termCtx, l.termCancel = context.WithCancel(context.Background())
+	l.held = lock
+	return true
+}
+
+// takeTerm 业务作用：收回原任期及其发布权，把实际释放交还给竞选任务。
+// 参数说明: 无。
+// 返回：当前原锁，任期取消在调用任何 Redis 解锁前已同步发布。
+func (l *Leader) takeTerm() *Lock {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	lock := l.held
 	l.held = nil
 	if l.termCancel != nil {
 		l.termCancel()
+		l.termCancel = nil
+		l.termCtx = nil
 	}
-	l.mu.Unlock()
-	l.isLeader.Store(false)
-	if unlock && lock != nil {
-		// 退位 Unlock（短超时 best-effort；失败靠 lease 过期自愈，新 leader 接任延迟 ≤lease）。
-		uctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = lock.Unlock(uctx)
-		cancel()
+	return lock
+}
+
+// releaseLeaderLock 业务作用：用原 holder 判定并尝试归还 Redis 租约，继续等待看门狗实际退出。
+// 参数说明：
+// - lock：已经原子移出本地任期的原锁。
+// 返回：无。结果未知时租约期限兜底，不重新打开任期或重试原解锁。
+func releaseLeaderLock(lock *Lock) {
+	if lock == nil {
+		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	defer func() {
+		// 解锁方法异常退出时也必须停止并等待原续租任务，避免无人接管的看门狗继续持锁。
+		lock.cancelWatch()
+		<-lock.watchDone
+	}()
+	// 原任期已经收回，用同一 holder 的条件脚本释放，不能解除其它节点后来取得的租约。
+	_ = lock.Unlock(ctx)
 }

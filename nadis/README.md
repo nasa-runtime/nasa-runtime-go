@@ -178,7 +178,11 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 ## 生命周期与观测
 
-订阅使用 `Subscription.Close()`；微批使用 `AutoPipeline.Close()`；选主使用 `Leader.Shutdown(ctx)`；分区协调器使用可重复等待的 `Shutdown(ctx)`。这些调用不关闭宿主 Redis 客户端，不能用一次关闭的超时推导所有责任已经终止。
+`Elect(locker, key, period)` 在原 Redis 来源的共享锁上竞选。锁的看门狗确认失权或退出时，领导权撤销并取消原任期。`RunTerm(ctx, work)` 交付同时受调用预算和当前任期约束的 context，业务结束后复验原任期。取消只能通知本地工作；远端动作仍须按原业务幂等或 fencing 合同处理。
+
+`Leader.BeginShutdown()` 同步取消任期和后续竞选，`Leader.Close(ctx)` 等待实际解锁及看门狗退出。`Wait(ctx)` 只观察，可重复等待。`IsRunning()` 区分竞选任务存活与本地领导权。旧 `Shutdown(ctx)` 保留原兼容调用。
+
+订阅使用 `Subscription.Close()`，微批使用 `AutoPipeline.Close()`，分区协调器使用可重复等待的 `Shutdown(ctx)`。宿主持有 Redis 客户端，应在业务与组件真实退出后关闭。
 
 宿主观察命令错误、锁持有三态、分区持有列表和消费积压；没有统一的指标或 readiness exporter。完整分区边界见 [分区消费](docs/partition.md)，搜索见 [搜索文档](search/README.md)。
 

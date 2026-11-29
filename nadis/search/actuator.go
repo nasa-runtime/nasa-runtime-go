@@ -171,9 +171,13 @@ func (a *SearchActuator[T]) DropIndex(ctx context.Context, deleteDocuments bool)
 	return redisErr(err, "FT.DROPINDEX 失败")
 }
 
-// validateSchema FT.INFO 实测归一化 → 与 meta 期望比较（对照 Rust validate_schema）。
-// 抓 ON 类型 / PREFIX / 字段集合+类型+SORTABLE / TAG SEPARATOR+CASESENSITIVE / TEXT WEIGHT+NOSTEM+NOINDEX
-// / NUMERIC NOINDEX 漂移；各版本 FT.INFO 可能缺某些键 → 缺则该项放行，只比能比的（不因版本差异误报）。
+// validateSchema 将 Redis 返回的索引定义与当前文档声明比较。
+//
+// 业务作用：检查已存在索引覆盖的文档类型、前缀、字段来源及可见修饰。
+// 参数说明:
+//   - ctx：读取 Redis 索引定义使用的取消和期限。
+//
+// 返回：可辨认的索引定义一致时成功；Redis 查询错误或字段漂移时拒绝，不修改索引。
 func (a *SearchActuator[T]) validateSchema(ctx context.Context) error {
 	raw, err := a.client.Do(ctx, "FT.INFO", a.meta.Index).Result()
 	if err != nil {
@@ -215,6 +219,10 @@ func (a *SearchActuator[T]) validateSchema(ctx context.Context) error {
 		ai, ok := prof.attrs[alias]
 		if !ok {
 			return drift("缺字段 " + strconv.Quote(alias))
+		}
+		// 同名同型的别名仍可能来自其它字段，误用会让读取和条件删除选中不同文档。
+		if wantSource := a.meta.indexFieldSource(f); ai.identifier != "" && ai.identifier != wantSource {
+			return drift("字段 " + strconv.Quote(alias) + " 来源期望 " + strconv.Quote(wantSource) + " 实际 " + strconv.Quote(ai.identifier))
 		}
 		if !strings.EqualFold(ai.ftype, wantTy) {
 			return drift("字段 " + strconv.Quote(alias) + " 类型期望 " + wantTy + " 实际 " + ai.ftype)
@@ -884,6 +892,7 @@ func fieldKindToFT(k FieldKind) string {
 
 // attrInfo 一个字段的 FT.INFO 实测画像。
 type attrInfo struct {
+	identifier    string
 	ftype         string
 	sortable      bool
 	noStem        bool
@@ -969,10 +978,16 @@ func applyFlag(ai *attrInfo, flag string) {
 	}
 }
 
-// parseAttrValue 解析单个 attribute → attrInfo（对照 Rust parse_attr_value；RESP2 平铺数组 / RESP3 Map 双形态）。
+// parseAttrValue 提取 FT.INFO 中的单个字段定义。
+//
+// 业务作用：在 RESP2 和 RESP3 下独立保留查询别名与索引字段物理来源。
+// 参数说明:
+//   - attr：Redis 返回的字段信息。
+//
+// 返回：可识别字段时返回查询名称、可见的物理来源及字段配置，否则返回 false。
 func parseAttrValue(attr interface{}) (string, attrInfo, bool) {
 	var ai attrInfo
-	var alias, identifier string
+	var alias string
 	// RESP3：attribute 是 Map，独立 flag 在 flags 子数组。
 	if m := asMap(attr); m != nil {
 		for _, kv := range infoPairs(attr) {
@@ -981,7 +996,7 @@ func parseAttrValue(attr interface{}) (string, attrInfo, bool) {
 			case "ATTRIBUTE", "ALIAS":
 				alias, _ = asString(kv[1])
 			case "IDENTIFIER":
-				identifier, _ = asString(kv[1])
+				ai.identifier, _ = asString(kv[1])
 			case "TYPE":
 				ai.ftype, _ = asString(kv[1])
 			case "WEIGHT":
@@ -1002,7 +1017,7 @@ func parseAttrValue(attr interface{}) (string, attrInfo, bool) {
 		}
 		key := alias
 		if key == "" {
-			key = identifier
+			key = ai.identifier
 		}
 		if key == "" {
 			return "", ai, false
@@ -1029,7 +1044,7 @@ func parseAttrValue(attr interface{}) (string, attrInfo, bool) {
 			i += 2
 		case "IDENTIFIER":
 			if i+1 < len(kv) {
-				identifier, _ = asString(kv[i+1])
+				ai.identifier, _ = asString(kv[i+1])
 			}
 			i += 2
 		case "TYPE":
@@ -1060,7 +1075,7 @@ func parseAttrValue(attr interface{}) (string, attrInfo, bool) {
 	}
 	key := alias
 	if key == "" {
-		key = identifier
+		key = ai.identifier
 	}
 	if key == "" {
 		return "", ai, false

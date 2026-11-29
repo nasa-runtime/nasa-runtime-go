@@ -479,27 +479,18 @@ func (m *DocMeta) ArrayKeyFor(parts []string, subID string) (string, error) {
 	}
 }
 
-// SchemaArgs 生成 FT.CREATE 的 SCHEMA 参数序列（actuator 建索引 + 归一化比较共用同一来源，
-// 保证“期望 schema”只有一处定义；对照 Rust schema_args）。
+// SchemaArgs 生成 FT.CREATE 的字段定义参数。
+//
+// 业务作用：统一索引字段的来源、别名、类型及修饰，供索引创建和跨端配置核对。
+// 参数说明: 无。
+// 返回：按文档声明的顺序返回 SCHEMA 参数，不访问 Redis。
 func (m *DocMeta) SchemaArgs() []string {
 	var out []string
 	for i := range m.Fields {
 		f := &m.Fields[i]
-		switch m.DataType {
-		case TypeJSON:
-			// JSON 模式：identifier = JSONPath，AS alias。
-			jp := f.JSONPath
-			if jp == "" {
-				jp = "$." + f.Name
-			}
-			out = append(out, jp, "AS", f.AliasOrName())
-		default:
-			// HASH 形态（ARRAY 系不建索引，不会走到这；归 HASH 分支保持穷尽）。
-			out = append(out, f.Name)
-		}
-		// HASH 模式且 alias ≠ name：同样需要 AS。
-		if m.DataType == TypeHash && f.Alias != "" && f.Alias != f.Name {
-			out = append(out, "AS", f.Alias)
+		out = append(out, m.indexFieldSource(f))
+		if m.DataType == TypeJSON || (m.DataType == TypeHash && f.Alias != "" && f.Alias != f.Name) {
+			out = append(out, "AS", f.AliasOrName())
 		}
 		ft := f.Ftype
 		switch ft.Kind {
@@ -553,6 +544,23 @@ func (m *DocMeta) SchemaArgs() []string {
 		}
 	}
 	return out
+}
+
+// indexFieldSource 返回索引字段读取的物理来源。
+//
+// 业务作用：让创建索引与验证索引使用同一个 HASH 字段或 JSON 路径。
+// 参数说明:
+//   - field：索引字段定义。
+//
+// 返回：返回 FT.CREATE 和 FT.INFO 使用的来源标识，不包含查询别名。
+func (m *DocMeta) indexFieldSource(field *FieldMeta) string {
+	if m.DataType != TypeJSON {
+		return field.Name
+	}
+	if field.JSONPath != "" {
+		return field.JSONPath
+	}
+	return "$." + field.Name
 }
 
 // checkPart 动态 key 段校验（对照 Rust check_part）：禁 `:`（key 分隔符）与 `{`/`}`

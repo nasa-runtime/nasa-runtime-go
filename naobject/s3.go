@@ -32,6 +32,8 @@ type S3Config struct {
 	Domain map[string]string
 	// ChunkPath 存放磁盘分片及其过期登记。
 	ChunkPath string
+	// PublicRead 显式请求 public-read ACL；默认沿用 bucket 权限策略。
+	PublicRead bool
 }
 
 // DefaultS3Config 业务作用：提供使用 HTTPS 和默认临时目录的 S3 配置起点。
@@ -132,7 +134,17 @@ func s3MetaUploadID(filename string) string {
 	return filename + "-uploadId"
 }
 
-// putObject 业务作用：在已配置的 bucket 中公开保存完整对象。
+// uploadACL 业务作用：统一整对象写入与 multipart 创建的访问权限。
+// 参数说明: 无。
+// 返回：显式要求公开时返回 public-read，其余情况省略 ACL 以沿用 bucket 权限策略。
+func (a *NasaAwsS3) uploadACL() s3types.ObjectCannedACL {
+	if a.s3.PublicRead {
+		return s3types.ObjectCannedACLPublicRead
+	}
+	return ""
+}
+
+// putObject 业务作用：按配置的访问权限在固定 bucket 中保存完整对象。
 // 参数说明：
 // - ctx：远端写入的调用期限。
 // - key：完整对象的目标 key。
@@ -142,7 +154,7 @@ func (a *NasaAwsS3) putObject(ctx context.Context, key string, body []byte) erro
 	_, err := a.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(a.s3.BucketName),
 		Key:    aws.String(key),
-		ACL:    s3types.ObjectCannedACLPublicRead,
+		ACL:    a.uploadACL(),
 		Body:   bytes.NewReader(body),
 	})
 	if err != nil {
@@ -273,7 +285,7 @@ func (a *NasaAwsS3) ChunkUpload(ctx context.Context, chunk Chunk) error {
 		resp, err := a.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 			Bucket: aws.String(a.s3.BucketName),
 			Key:    aws.String(key),
-			ACL:    s3types.ObjectCannedACLPublicRead,
+			ACL:    a.uploadACL(),
 		})
 		if err != nil {
 			return backendErr("create_multipart_upload: %v", err)

@@ -36,7 +36,9 @@ NFS 在目标所在文件系统的私有目录写入并同步全部分片，关�
 
 完整上传使用 `NewNFSChunkPublisher` 将会话绑定到宿主持有的 `os.Root`。各副本共用同一存储卷和 Redis 会话，卷标识随卷保存。`Publish` 在冻结原卷和目标后逐片复验并比对整对象摘要，独占发布，然后同步目标路径并确认完成回执。遇到回包丢失，用同一计划调用 `Publish`，从原卷和文件内容核对相同路径。完成后清理原分片，保留精简完成凭据；发布结局待确认时保留源片用于恢复。
 
-`OssConfig` 控制分片缓存位置、保留时间、图片压缩和视频类型。`S3Config` 控制 Schema、Endpoint、BucketName、Domain 与 ChunkPath；认证和 SDK 重试由注入客户端负责。JSON 解码会应用对应配置默认值，直接构造 Go 零值不等于同样的默认配置。
+`OssConfig` 控制分片缓存位置、保留时间、图片压缩和视频类型。`S3Config` 控制 `Schema`、`Endpoint`、`BucketName`、`Domain`、`ChunkPath` 和 `PublicRead`。认证和 SDK 重试由注入客户端负责。JSON 解码会应用对应配置默认值，直接构造 Go 零值不等于同样的默认配置。
+
+整对象上传和新建 multipart 默认沿用 bucket 权限策略并省略 ACL。启用 `S3Config.PublicRead` 会向后端申请 `public-read`，仅用于允许该 ACL 的 bucket，实际访问仍由后端权限策略决定。已建立的 multipart 会话沿用其创建时的访问策略。
 
 明确设置受控 ChunkPath、目标目录和生命周期。视频取帧依赖宿主可执行的 `ffmpeg`，其 CPU、进程和磁盘使用由宿主限制。图片边界见 [naimg](../naimg/README.md)。
 

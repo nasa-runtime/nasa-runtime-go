@@ -1,0 +1,11 @@
+# nametrics-platform
+
+独立观测控制面的平台资源计划。使用应用已冻结的服务、部署环境和集群推导稳定归属，滚动替换实例时继续使用同一平台资源。
+
+`NewScope` 接收部署身份。`OwnerID` 为同一部署的 job、PodMonitor 及其它平台类别生成稳定 UID。`NewDiscoveryPlan` 将出口传输与发现方式一一对应。自动发现优先选择纯推送、Kubernetes Pod 或逐容器 DNS，显式发现按配置固定。
+
+- Docker DNS 配置使用服务名的 A 记录与固定端口，Prometheus 独立抓取每个地址。Bearer 通过 Prometheus 可读的凭据文件引用配置。
+- Kubernetes `PodMonitor` 按授权命名空间及应用名称选择 Pod，使用各 Pod 的 `metrics` 端口。Bearer 引用同一命名空间 Secret 的 `token` 键。
+- 既有平台发现或纯推送计划交付空抓取任务集合。
+
+生成的抓取计划会保留应用自报的指标标签，并丢弃越出已授权环境、集群或服务的样本以及缺少实例 ID 的样本。配置生成只使用传入的已冻结资源描述及引用。

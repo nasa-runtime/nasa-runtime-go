@@ -94,6 +94,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [nametrics-core](nametrics-core/README.md) | `nasa/nametrics-core` | 固定指标目录和标签域、部署身份、预分配记录器、有界快照与编码，以及显式受管的进程、文件系统、Linux 网卡和 cgroup 采样 |
 | [natelemetry](natelemetry/README.md) | `nasa/natelemetry` | W3C Trace Context、链路采样标志及 Web 和 HTTP 出站传播 |
 | [nametrics-http](nametrics-http/README.md) | `nasa/nametrics-http` | Prometheus GET/HEAD 抓取和固定端点 Remote Write，支持 Bearer、有界并发与正文、批次重试和真实排干 |
+| [nametrics-platform](nametrics-platform/README.md) | `nasa/nametrics-platform` | 独立平台部署归属、Prometheus 逐实例 DNS 发现及 Kubernetes PodMonitor 资源计划 |
 | [nanotify-core](nanotify-core/README.md) | `nasa/nanotify-core` | 渠道中立的有界只读通知、冻结部署身份、稳定失败与显式安全重试证据、有限宿主预算、一次安装的可选进程直接入口与固定目录的有界通知队列、唯一终态观察与完整中立指标Reader；业务自行提供通知服务适配 |
 | [namapper](namapper/README.md) | `nasa/namapper` | 固定MySQL来源的强类型集合/单行/标量查询、显式参数化集合、首行与标量缓存及同源UTC微秒时间、日历日期、钟面时间与受检JSON参数、原事务绕过、同步逐行结果流、auto/mandatory/never查询连接选择、mandatory写命令、显式有界提交后缓存清理与独立结果、受控Scan、无符号结果、数据库尝试、流首行/消费占用、慢执行计数与每方法冷却日志、按方法分类隔离的错误日志及结构化代码、原来源完整取池与实际事务独占槽统计和可选日志、实际资格拒绝计数与独立指标读者、真实终态的慢SQL与执行错误有界通知、结构化指标源与有界Prometheus文本、实际缓存事件只读快照及独立缓存指标和中立桥；不创建池或隐式事务 |
 | [namapper-pgsql](namapper-pgsql/README.md) | `nasa/namapper-pgsql` | 固定PostgreSQL来源的强类型集合/单行/标量查询、显式参数化集合、首行与标量缓存及同源UTC微秒时间、日历日期、钟面时间与受检JSON参数、原事务绕过、同步逐行结果流及DML命令、pq/pgx驱动、auto/mandatory/never查询连接选择、mandatory写命令、显式有界提交后缓存清理与独立结果、真实prepared绑定、受控Scan、影响量门禁、数据库尝试、流首行/消费占用、慢执行计数与每方法冷却日志、按方法分类隔离的错误日志及结构化代码、原来源完整取池与实际事务独占槽统计和可选日志、实际资格拒绝计数与独立指标读者、真实终态的慢SQL与执行错误有界通知、结构化指标源与有界Prometheus文本、实际缓存事件只读快照及独立缓存指标和中立桥；不创建池或自动事务 |

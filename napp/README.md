@@ -366,6 +366,12 @@ redis_pipelines:
 
 `NewHTTPLoadShed` 为可共享的 HTTP 路由冻结正的处理并发额度。`Middleware` 在进入下游前立即争取额度。满额时返回 503 及配置的 `Retry-After`，不等待或读取请求正文。额度随 Go HTTP 处理函数实际返回而释放，包括同步响应写入和取消后的清理。连接升级后交给独立 owner 的工作由该 owner 管理。`Snapshot` 提供当前在途与累计过载拒绝数。
 
+## HTTP 请求总期限
+
+`NewHTTPRequestBudget` 为挂载的 HTTP 处理链限制同一个总时长，并继承上游更早的期限。处理函数可以用 `HTTPRequestBudgetFromContext` 取得原绝对期限供下游和重试使用。请求处理和响应体共同消耗这段时间。最终响应头提交前到期时返回 504 和 `Retry-After: 1`。已提交的响应保留原状态，过期正文停止交付。
+
+在支持 `http.ResponseController` 截止点的宿主中，同一预算也限制请求读取和响应传输。提前返回 504 时，HTTP/1 连接停止复用。已发送响应头的 HTTP/1 流会拒绝新的正文写入，连接在处理函数退出时收口。正常结束时保留已声明的 trailer。应将单副本并发保护等生命周期门禁包在总期限外侧，使超时后的实际处理和清理仍持有原额度。需转交连接所有权的路由单独挂载和管理。
+
 ## Redis 共享固定窗口配额
 
 `NewRedisRateLimitProvider` 从调用方明确选择的 Redis 客户端和 `RedisRateLimitOptions.Namespace` 建立共享配额。多个副本使用同一物理 Redis、命名空间和主体时共用同一个窗口。`Check` 从首次命中开启窗口，拒绝请求同样计数。超额时携带剩余等待建议。主体应由宿主验证，API 密钥等敏感凭据在调用前应摘要。

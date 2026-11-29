@@ -99,8 +99,12 @@ func GlobalFallbackInstalled() bool {
 // - ctx：原 HTTP 请求范围，递归终态沿同一上下文拒绝再次进入全局处理器。
 // - w：原请求唯一有权发布的响应 writer。
 // - cause：已经完成主结局记录的容量或等待证据。
+// - count：主结局对应的实际并发拒绝或命令超时已确认，可以登记累计降级。
 // 返回：无。全局异常选择内置响应且记录一次失败，不重跑主业务。
-func (c *Command) resolveFallback(ctx context.Context, w http.ResponseWriter, cause FallbackCause) {
+func (c *Command) resolveFallback(ctx context.Context, w http.ResponseWriter, cause FallbackCause, count bool) {
+	if count {
+		c.stats.markFallback()
+	}
 	local, static := c.rejectFallback, c.rejectBody
 	if cause.Kind == ExecutionTimeout {
 		local, static = c.timeoutFallback, c.timeoutBody
@@ -136,15 +140,24 @@ func (c *Command) resolveFallback(ctx context.Context, w http.ResponseWriter, ca
 		decision, failure := runGlobalFallback(ctx, global, c.fallbackContext(cause))
 		if failure == "" && decision.Response != nil {
 			if writeFallbackResponse(w, decision.Response) {
+				if count {
+					c.stats.markGlobalFallback(fallbackHandled)
+				}
 				c.stats.recordFallback(true)
 				return
 			}
 			failure = "invalid_response"
 		}
 		if failure != "" {
+			if count {
+				c.stats.markGlobalFallback(fallbackFailed)
+			}
 			c.observeFallbackFailure(failure)
 			c.writeBuiltinFallback(w, cause.Kind)
 			return
+		}
+		if count {
+			c.stats.markGlobalFallback(fallbackBuiltin)
 		}
 	}
 	c.writeBuiltinFallback(w, cause.Kind)

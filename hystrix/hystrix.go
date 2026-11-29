@@ -158,7 +158,7 @@ func allocateCommand(opts Options) *Command {
 		group:           group,
 		maxConcurrent:   opts.MaxConcurrent,
 		timeout:         opts.Timeout,
-		stats:           newRolling(),
+		stats:           newRolling(opts.TPS),
 		tpsWeight:       opts.TPS,
 		path:            opts.Name, // 默认用 name；可由调用方后续覆盖
 		rejectBody:      opts.RejectBody,
@@ -291,7 +291,9 @@ func (c *Command) acquire() error {
 			return ErrRejected
 		}
 	}
-	c.updateMaxConcurrent(c.concurrent.Add(1))
+	active := c.concurrent.Add(1)
+	c.updateMaxConcurrent(active)
+	c.stats.observeInFlight(active)
 	if decision := c.rejected.Recovery(); decision.Emit {
 		c.logger.Info("command admission resumed", "operation", "admit", "result", "recovered", "suppressed", decision.Suppressed, "event_sequence", decision.Sequence)
 	}
@@ -355,7 +357,7 @@ func (c *Command) Run(ctx context.Context, fn func(context.Context) error) error
 		defer c.release()
 		err := ErrExecutionExited
 		defer func() {
-			c.recordResult(err, time.Since(start))
+			c.recordResult(ctx, err, time.Since(start))
 			c.observeExecution(err, ctx.Err() != nil, "run", callID)
 			if err == nil {
 				c.observeWaitRecovery(callID)
@@ -381,13 +383,13 @@ func (c *Command) Run(ctx context.Context, fn func(context.Context) error) error
 	}()
 	select {
 	case err := <-done:
-		c.recordResult(err, time.Since(start))
+		c.recordResult(ctx, err, time.Since(start))
 		if err == nil {
 			c.observeWaitRecovery(callID)
 		}
 		return err
 	case <-tctx.Done():
-		c.stats.record(outTimeout, uint64(time.Since(start).Milliseconds()))
+		c.recordWait(ctx, time.Since(start))
 		c.observeWait(tctx.Err(), "response_wait", callID)
 		return tctx.Err()
 	}
@@ -395,18 +397,34 @@ func (c *Command) Run(ctx context.Context, fn func(context.Context) error) error
 
 // recordResult 业务作用：按通用调用的业务结果记录一次终态指标。
 // 参数说明：
+// - ctx：原调用方上下文，用于区分调用取消和命令期限。
 // - err：业务返回的失败或超时；nil 表示成功。
 // - latency：本次调用观察到的耗时。
-// 返回：更新滚动窗口，不改变实际执行额度。
-func (c *Command) recordResult(err error, latency time.Duration) {
-	ms := uint64(latency.Milliseconds())
-	if errors.Is(err, context.DeadlineExceeded) {
-		c.stats.record(outTimeout, ms)
+// 返回：同步更新滚动与累计统计，实际执行额度仍由正文收尾归还。
+func (c *Command) recordResult(ctx context.Context, err error, latency time.Duration) {
+	if ctx.Err() != nil || errors.Is(err, ErrExecutionExited) {
+		c.stats.record(outCanceled, 0)
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		c.stats.record(outTimeout, latency)
 	} else if err != nil {
-		c.stats.record(outFailure, ms)
+		c.stats.record(outFailure, latency)
 	} else {
-		c.stats.record(outSuccess, ms)
+		c.stats.record(outSuccess, latency)
 	}
+}
+
+// recordWait 业务作用：在响应等待结束时区分调用方取消和命令自身超时。
+// 参数说明：
+// - ctx：没有命令局部期限的原调用上下文。
+// - latency：已进入执行区后到响应终止的时间。
+// 返回：记录命令超时为真，原调用取消为假；不释放仍在运行的实际额度。
+func (c *Command) recordWait(ctx context.Context, latency time.Duration) bool {
+	if ctx.Err() != nil {
+		c.stats.record(outCanceled, 0)
+		return false
+	}
+	c.stats.record(outTimeout, latency)
+	return true
 }
 
 // runHTTP 业务作用：隔离 HTTP 正文执行并保证只有当前响应路径写入原始 writer。
@@ -428,7 +446,7 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 		c.resolveFallback(r.Context(), w, FallbackCause{
 			Kind:    ExecutionTimeout,
 			Timeout: c.timeout,
-		})
+		}, false)
 		return
 	}
 	if err := c.acquire(); err != nil {
@@ -436,7 +454,7 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 			Kind:            BulkheadRejected,
 			MaxConcurrent:   c.maxConcurrent,
 			CurrentInFlight: c.concurrent.Load(),
-		})
+		}, true)
 		return
 	}
 	callID := c.calls.Add(1)
@@ -455,14 +473,18 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 				if value != nil {
 					failure = &PanicError{Value: value}
 				}
-				c.recordHTTP(http.StatusInternalServerError, time.Since(start))
+				if value == nil {
+					c.stats.record(outCanceled, 0)
+				} else {
+					c.recordHTTP(http.StatusInternalServerError, time.Since(start), false)
+				}
 				c.observeExecution(failure, r.Context().Err() != nil, "http", callID)
 				if value != nil {
 					panic(value)
 				}
 				return
 			}
-			c.recordHTTP(sw.status, time.Since(start))
+			c.recordHTTP(sw.status, time.Since(start), r.Context().Err() != nil)
 			c.observeHTTPExecution(sw.status, r.Context().Err() != nil, callID)
 			if sw.status < 500 {
 				c.observeWaitRecovery(callID)
@@ -503,11 +525,11 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 	}()
 	select {
 	case value := <-panicCh:
-		c.recordHTTP(http.StatusInternalServerError, time.Since(start))
+		c.recordHTTP(http.StatusInternalServerError, time.Since(start), value == ErrExecutionExited)
 		panic(value)
 	case <-done:
 		tw.flushTo(w)
-		c.recordHTTP(tw.statusCode(), time.Since(start))
+		c.recordHTTP(tw.statusCode(), time.Since(start), r.Context().Err() != nil)
 		if tw.statusCode() < 500 {
 			c.observeWaitRecovery(callID)
 		}
@@ -515,13 +537,13 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 		// 关闭缓冲输出资格，只有本路径发送超时响应；正文仍由执行 goroutine 收尾。
 		tw.markTimedOut()
 		elapsed := time.Since(start)
-		c.stats.record(outTimeout, uint64(elapsed.Milliseconds()))
+		countFallback := c.recordWait(r.Context(), elapsed)
 		c.resolveFallback(r.Context(), w, FallbackCause{
 			Kind:              ExecutionTimeout,
 			Timeout:           c.timeout,
 			Elapsed:           elapsed,
 			ExecutionAdmitted: true,
-		})
+		}, countFallback)
 		c.observeWait(tctx.Err(), "response_wait", callID)
 	}
 }
@@ -530,13 +552,15 @@ func (c *Command) runHTTP(w http.ResponseWriter, r *http.Request, next http.Hand
 // 参数说明：
 // - status：业务响应状态码；5xx 归为失败。
 // - latency：调用观察耗时。
-// 返回：更新一次成功或失败样本，不代表外部事务提交。
-func (c *Command) recordHTTP(status int, latency time.Duration) {
-	ms := uint64(latency.Milliseconds())
-	if status >= 500 {
-		c.stats.record(outFailure, ms)
+// - canceled：原调用取消或真实执行无正常响应退出。
+// 返回：更新一次主结局，只有真实响应结局进入延迟统计。
+func (c *Command) recordHTTP(status int, latency time.Duration, canceled bool) {
+	if canceled {
+		c.stats.record(outCanceled, 0)
+	} else if status >= 500 {
+		c.stats.record(outFailure, latency)
 	} else {
-		c.stats.record(outSuccess, ms)
+		c.stats.record(outSuccess, latency)
 	}
 }
 

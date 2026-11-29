@@ -25,7 +25,7 @@ func msToDuration(ms uint64) time.Duration {
 
 // tpsRate 业务作用：从命令窗口派生加权请求速率，复用同一批观测样本。
 // 参数说明: 无。
-// 返回：每秒加权请求数，包含成功、失败、超时与拒绝，不代表业务事务提交数。
+// 返回：每秒加权请求数，包含成功、失败、超时、拒绝与执行中取消，不代表业务事务提交数。
 func tpsRate() float64 {
 	commands := snapshotRegistry()
 	var total uint64
@@ -34,8 +34,7 @@ func tpsRate() float64 {
 			continue // 只统计标了 TPS(>0) 的命令
 		}
 		s := c.stats.snapshot()
-		// requestCount = 成功+失败+超时+被拒（= 圈上那个数）
-		reqCount := s.success + s.failure + s.timeout + s.rejected
+		reqCount := s.success + s.failure + s.timeout + s.rejected + s.canceled
 		total += reqCount * c.tpsWeight
 	}
 	return float64(total) / float64(windowSecs)

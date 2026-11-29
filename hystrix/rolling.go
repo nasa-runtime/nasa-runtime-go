@@ -1,11 +1,6 @@
 package hystrix
 
-// rolling.go —— 滑动窗口指标统计（对照 Rust hystrix/src/lib.rs 的 Rolling/Bucket/Percentiles/WindowSum）。
-//
-// 重要前提（务必牢记）：本实现【不做真熔断】。
-//   没有 closed/open/half-open 状态机、没有 fallback 降级；isCircuitBreakerOpen 恒 false。
-//   这里只是 Hystrix Dashboard 需要的【滚动窗口指标统计】：把最近 10 秒内的
-//   success/failure/timeout/rejected 计数聚合成桶，并对延迟样本算百分位，供 SSE 上报。
+// 请求观察共享实际执行结局。滚动窗口服务实时统计，生命周期计数独立保留以供累计指标出口读取。
 
 import (
 	"sort"
@@ -29,6 +24,8 @@ const (
 	outFailure                 // 失败（下游返回 5xx）→ rollingCountFailure
 	outTimeout                 // 超时（context 超时触发）→ rollingCountTimeout
 	outRejected                // 信号量满，bulkhead 拒绝 → rollingCountSemaphoreRejected
+	outCanceled                // 原调用取消时执行已经开始，尚未选定其它结局。
+	outcomeCount
 )
 
 // bucket —— 滚动窗口的一个 1 秒桶（对照 Rust struct Bucket）。
@@ -39,6 +36,8 @@ type bucket struct {
 	failure         uint64 // 这一秒内的失败次数(5xx)
 	timeout         uint64 // 这一秒内的超时次数
 	rejected        uint64 // 这一秒内被 bulkhead 拒绝的次数
+	canceled        uint64 // 这一秒内已进入执行区但调用方取消的次数。
+	peak            uint64 // 这一秒内实际执行区的峰值。
 	fallbackSuccess uint64
 	fallbackFailure uint64
 }
@@ -63,13 +62,19 @@ type rolling struct {
 	latencies [maxLatencySamples]latSample // 环形缓冲区，存放延迟样本
 	latHead   int                          // 环形缓冲区的头部位置
 	latCount  int                          // 环形缓冲区的当前有效长度
+	metrics   commandMetrics
+	weight    uint64
 }
 
 // newRolling 业务作用：建立命令独立的滚动统计时间基准。
-// 参数说明: 无。
-// 返回：全部初值为零的固定时间窗口。
-func newRolling() *rolling {
-	return &rolling{start: time.Now()}
+// 参数说明：
+// - weight：本命令每次请求使用的实际 TPS 权重。
+// 返回：全部初值为零的时间窗口和累计统计。
+func newRolling(weight uint64) *rolling {
+	return &rolling{
+		start:  time.Now(),
+		weight: weight,
+	}
 }
 
 // nowSec 业务作用：由进程单调时钟定位当前统计桶，隔离墙钟调整。
@@ -92,12 +97,13 @@ func (r *rolling) evict(floor uint64) {
 
 // record 业务作用：记入一次主请求结局，该结局与随后可能产生的降级响应独立。
 // 参数说明：
-// - out：主业务、超时或并发拒绝的确切结局。
-// - latencyMs：从执行到主结局判定的毫秒耗时。
-// 返回：无。并发拒绝只增加次数，实际执行或超时有相应时延样本。
-func (r *rolling) record(out outcome, latencyMs uint64) {
+// - out：主业务、取消、超时或并发拒绝的确切结局。
+// - latency：从执行到主结局确定的原时间。
+// 返回：更新实际请求和权重，已取消或拒绝的请求不进入延迟统计。
+func (r *rolling) record(out outcome, latency time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.metrics.record(out, latency, r.weight)
 
 	now := r.nowSec()
 	var floor uint64
@@ -118,13 +124,14 @@ func (r *rolling) record(out outcome, latencyMs uint64) {
 		b.timeout++
 	case outRejected:
 		b.rejected++
+	case outCanceled:
+		b.canceled++
 	}
-	// 只有真正执行过的(非 rejected)才有延迟意义
-	if out != outRejected {
+	if out != outRejected && out != outCanceled {
 		wIdx := (r.latHead + r.latCount) % maxLatencySamples
 		r.latencies[wIdx] = latSample{
 			sec: now,
-			ms:  latencyMs,
+			ms:  uint64(latency.Milliseconds()),
 		}
 		if r.latCount < maxLatencySamples {
 			r.latCount++
@@ -132,6 +139,53 @@ func (r *rolling) record(out outcome, latencyMs uint64) {
 			r.latHead = (r.latHead + 1) % maxLatencySamples
 		}
 	}
+}
+
+// observeInFlight 业务作用：将本次取得执行额度后的实际并发纳入短时峰值。
+// 参数说明：
+// - concurrent：本次实际取得额度后的并发计数。
+// 返回：保留该秒内最高并发，过期后由窗口边界排除。
+func (r *rolling) observeInFlight(concurrent int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	bucket := r.currentBucket(r.nowSec())
+	bucket.peak = max(bucket.peak, uint64(concurrent))
+}
+
+// markFallback 业务作用：累计由真实执行超时或并发拒绝交给 HTTP 降级链的次数。
+// 参数说明: 无。
+// 返回：累计值单调增加，业务执行和全局处理器的结果仍各自统计。
+func (r *rolling) markFallback() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.metrics.fallback = saturatingAdd(r.metrics.fallback, 1)
+}
+
+// markGlobalFallback 业务作用：记录实际全局降级处理器的唯一终态。
+// 参数说明：
+// - result：处理成功、选择内置响应或处理失败。
+// 返回：对应生命周期计数单调增加，局部降级不经过本入口。
+func (r *rolling) markGlobalFallback(result fallbackOutcome) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.metrics.global[result] = saturatingAdd(r.metrics.global[result], 1)
+}
+
+// metricSnapshot 业务作用：取得同一时刻的累计请求与直方图状态，同时裁决哪些并发峰值仍在滚动窗口内。
+// 参数说明: 无。
+// 返回：固定长度值副本和活动窗口的最高并发，不扫描时延样本或清理累计值。
+func (r *rolling) metricSnapshot() (commandMetrics, uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.nowSec()
+	floor := now - min(now, windowSecs-1)
+	var peak uint64
+	for _, bucket := range r.buckets {
+		if bucket.sec >= floor {
+			peak = max(peak, bucket.peak)
+		}
+	}
+	return r.metrics, peak
 }
 
 // currentBucket 业务作用：将本次观测归入持锁的活动秒桶，淘汰复用位置上的旧统计。
@@ -167,6 +221,7 @@ type windowSum struct {
 	failure         uint64 // 窗口内失败(5xx)总数
 	timeout         uint64 // 窗口内超时总数
 	rejected        uint64 // 窗口内被 bulkhead 拒绝总数
+	canceled        uint64 // 窗口内执行已经开始但请求取消的次数。
 	fallbackSuccess uint64
 	fallbackFailure uint64
 	latency         percentiles // 窗口内延迟百分位
@@ -194,6 +249,7 @@ func (r *rolling) snapshot() windowSum {
 			sum.failure += b.failure
 			sum.timeout += b.timeout
 			sum.rejected += b.rejected
+			sum.canceled += b.canceled
 			sum.fallbackSuccess += b.fallbackSuccess
 			sum.fallbackFailure += b.fallbackFailure
 		}

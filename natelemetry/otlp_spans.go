@@ -114,10 +114,6 @@ func otlpJSONAttributes(attributes []SpanAttribute) []otlpJSONAttribute {
 // - batch：完整原批次，身份已通过非零与采样校验。
 // 返回：保留原二进制 ID 和无符号固定宽度纳秒的独立请求。
 func encodeOTLPSpanProtobuf(resource []SpanAttribute, batch []SpanRecord) []byte {
-	var resourceMessage []byte
-	for _, attribute := range resource {
-		resourceMessage = appendOTLPBytes(resourceMessage, 1, otlpProtobufAttribute(attribute))
-	}
 	scope := appendOTLPBytes(nil, 1, []byte("nasa"))
 	scopeSpans := appendOTLPBytes(nil, 1, scope)
 	for _, record := range batch {
@@ -137,9 +133,21 @@ func encodeOTLPSpanProtobuf(resource []SpanAttribute, batch []SpanRecord) []byte
 		span = appendOTLPBytes(span, 15, status)
 		scopeSpans = appendOTLPBytes(scopeSpans, 2, span)
 	}
-	resourceSpans := appendOTLPBytes(nil, 1, resourceMessage)
+	resourceSpans := appendOTLPBytes(nil, 1, otlpProtobufResource(resource))
 	resourceSpans = appendOTLPBytes(resourceSpans, 2, scopeSpans)
 	return appendOTLPBytes(nil, 1, resourceSpans)
+}
+
+// otlpProtobufResource 业务作用：为 trace 与 metrics 输出同一启动资源身份和属性顺序。
+// 参数说明：
+// - resource：包含服务、实例及可选部署字段的完整固定属性。
+// 返回：完整 OTLP Resource 消息。
+func otlpProtobufResource(resource []SpanAttribute) []byte {
+	var payload []byte
+	for _, attribute := range resource {
+		payload = appendOTLPBytes(payload, 1, otlpProtobufAttribute(attribute))
+	}
+	return payload
 }
 
 // otlpProtobufAttribute 业务作用：以 KeyValue 字段封装固定字符串属性，为 Resource 和 Span 保持同一 wire 表达。

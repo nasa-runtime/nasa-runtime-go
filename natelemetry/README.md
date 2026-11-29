@@ -21,3 +21,5 @@
 `NewOTLPHTTPSpanSink` 接收完整的 http(s) Collector URL，例如 `https://collector.example/v1/traces`，以及宿主拥有的 `http.RoundTripper`。`OTLPHTTPConfig.Encoding` 缺省使用 `OTLPJSON`，也可指定 `OTLPProtobuf`。两种格式都传输固定的 `service.name`、`service.instance.id`、可选部署属性与 `nasa` instrumentation scope。Collector 与 TLS 信任由宿主配置。
 
 把返回的 Sink 交给 `StartSpanExporter`。单批执行一次定向 POST，最多使用五秒及原任务期限中较短的预算。Collector 的 2xx 计为 HTTP 确认，其它状态、重定向或传输失败计为本批丢弃。计数反映 HTTP 交付结果。宿主等待导出任务真正结束后再退役传输。
+
+指标采用 `NewOTLPHTTPMetricSink`，端点可设为 `https://collector.example/v1/metrics`。将 `nametrics-core` 提供的受检 `Snapshot` 及 `OTLPMetricTimes` 交给 Sink 进行一次同步发送。导出使用该快照自己的说明、单位、标签及分桶。计数器和直方图使用累计起点，gauge 使用实际快照时刻。超过有符号 64 位的计数器按 OTLP 的 double 表达，其余整数保留精确值。空快照不会发出请求。

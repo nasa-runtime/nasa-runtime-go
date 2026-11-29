@@ -125,6 +125,8 @@ Snapshot.Series和LabelBytes分别交付本次实际序列与标签字节占用�
 不能把用户、请求、任意key或错误正文不断替换进同一个样本位置。快照校验也不证明业务动作已发生，
 样本的采集时序和外部事实仍由原组件负责。
 
+`Snapshot.Families(ctx)` 将当前样本与同一快照固定的 `Descriptor` 配对，交付按名称排序的完整指标族。返回值独立，族内保留原样本和标签顺序，只有实际出现样本的定义参与输出。结构化出口可据此保留目录说明、单位和显式分桶。 [OTLP/HTTP 导出](../natelemetry/README.md#otlphttp-collector)
+
 ## 有界Prometheus文本
 
 Snapshot.Prometheus(ctx, limits)只编码已经审计并冻结的原值，不重新调用采集方。

@@ -1831,6 +1831,10 @@ Catalog 返回固定目标合同的独立句柄，Identity 返回原进程内 Re
 
 ## 受管指标HTTP路由
 
+由 `NewHTTPServerComponent` 接管 Web 监听时，把同一 `ConfigSnapshot.MetricsScrape` 计划交给 `AuthorizationOptions.MetricsScrape`，再安装同代 `NewMetricsExporterComponent`。只有启用且选择 `listener: web` 的抓取计划占用相对路径。应用准备后确认唯一的真实同代出口，才能开放监听。出口可用 `HTTPServerOwner` 采集这个监听的实际连接与请求指标。
+
+精确匹配的 GET 和 HEAD 使用抓取计划的独立认证，并经过同一 Web 入口的公共治理。业务 JWT 继续保护业务路由。抓取地址随 `ContextPath` 挂载，与已启用的框架探针或同路径业务路由冲突时拒绝启动。入口缺失、多个同代出口或原材料身份不一致时也拒绝启动。
+
 将已经构造的指标处理器以 `Provide[http.Handler](scope, napp.MetricsHTTPResource, handler)`
 登记为独立组件资源，Web消费者只借用精确http.Handler。通过 BindMetricsHTTP 得到可直接挂载的固定绑定：
 

@@ -55,6 +55,7 @@ type metricsExporterOwner struct {
 	handler    atomic.Pointer[metricHTTP.Handler]
 	readerPlan *metricsExporterReaderPlan
 	scrape     *metricHTTP.Config
+	webRoute   *metricsWebRoute
 	reader     metrics.Reader
 	rawReader  *metrics.Collector
 	otlp       bool
@@ -401,7 +402,23 @@ func (o *metricsExporterOwner) prepareScrape(ctx context.Context, scope *Scope, 
 	o.scrape = &config
 	route := http.HandlerFunc(o.serveScrape)
 	if plan.endpoint.Listener == MetricsListenerWeb {
-		return Provide[http.Handler](scope, MetricsHTTPResource, route)
+		if err := Provide[http.Handler](scope, MetricsHTTPResource, route); err != nil {
+			return err
+		}
+		original, err := Lookup[http.Handler](scope, scope.name, MetricsHTTPResource)
+		if err != nil {
+			return err
+		}
+		binding, err := BindMetricsHTTP(ctx, original)
+		if err != nil {
+			return err
+		}
+		// 只交付原资源的借用凭据，使同代 Web 在启动屏障内选择真实出口并保留其排干。
+		o.webRoute = &metricsWebRoute{
+			path:    plan.endpoint.Path,
+			binding: binding,
+		}
+		return nil
 	}
 	address := "127.0.0.1:9464"
 	if plan.endpoint.Bind != nil {

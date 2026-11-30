@@ -20,11 +20,13 @@ func prepareMetricsExportPlans(ctx context.Context, snapshot *ConfigSnapshot) (*
 		return nil, nil, ErrMetricsScrapeConfigInvalid
 	}
 	// 固定原代配置和材料句柄后才检查可运行宿主代码的 context。
-	frozen := *snapshot
-	resolution := *snapshot.resolution
+	// 保留原材料与配置身份用于 Web 绑定，解析和读取继续使用独立捕获的快照值。
+	source := *snapshot
+	frozen := source
+	resolution := *source.resolution
 	frozen.resolution = &resolution
-	if snapshot.secrets != nil {
-		secrets := *snapshot.secrets
+	if source.secrets != nil {
+		secrets := *source.secrets
 		frozen.secrets = &secrets
 	}
 	if err := ctx.Err(); err != nil {
@@ -36,6 +38,7 @@ func prepareMetricsExportPlans(ctx context.Context, snapshot *ConfigSnapshot) (*
 	}
 	scrape := &metricsScrapeState{
 		config: frozen,
+		source: source,
 		endpoint: MetricsScrapeEndpoint{
 			Listener:              MetricsListenerDedicated,
 			Path:                  "/metrics",

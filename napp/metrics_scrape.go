@@ -44,6 +44,7 @@ type MetricsScrapePlan struct {
 
 type metricsScrapeState struct {
 	config       ConfigSnapshot
+	source       ConfigSnapshot
 	enabled      bool
 	endpoint     MetricsScrapeEndpoint
 	reference    string

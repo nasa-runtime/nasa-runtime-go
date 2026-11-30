@@ -25,17 +25,19 @@ var ErrHTTPUnmatchedPolicy = errors.New("napp: inconsistent HTTP unmatched route
 
 // AuthorizationOptions 固定静态路由、策略及端点密码运行时，OAuth 与对象 provider 从声明的直接依赖借用。
 type AuthorizationOptions struct {
-	Name                      string
-	Dependencies              []string
-	Routes                    []naweb.AuthorizedRoute
-	Policies                  *naauthz.PolicyRegistry
-	Unmatched                 naauthz.UnmatchedRoutePolicy
-	PolicyContextPath         string
-	Bearer                    *naweb.BearerAuthenticator
-	OpenAPI                   *naweb.OpenAPIPlan
-	ModernCrypto              *naweb.ModernCryptoRuntime
-	CryptoMetrics             *AuthorizationCryptoMetricsOptions
-	HTTPGovernance            *HTTPGovernanceOptions
+	Name              string
+	Dependencies      []string
+	Routes            []naweb.AuthorizedRoute
+	Policies          *naauthz.PolicyRegistry
+	Unmatched         naauthz.UnmatchedRoutePolicy
+	PolicyContextPath string
+	Bearer            *naweb.BearerAuthenticator
+	OpenAPI           *naweb.OpenAPIPlan
+	ModernCrypto      *naweb.ModernCryptoRuntime
+	CryptoMetrics     *AuthorizationCryptoMetricsOptions
+	HTTPGovernance    *HTTPGovernanceOptions
+	// MetricsScrape 绑定同一启动快照中的 Web 抓取路由。
+	MetricsScrape             *MetricsScrapePlan
 	DiscoveryEligibilityOwner string
 	Interceptors              *naweb.InterceptorPlan
 	OAuthProviderOwner        string
@@ -51,6 +53,7 @@ type AuthorizationOptions struct {
 type authorizationComponent struct {
 	options            AuthorizationOptions
 	governance         *authorizationHTTPGovernance
+	metrics            *authorizationHTTPMetrics
 	bearerConditions   bool
 	boundPolicyContext bool
 	cryptoRoutes       []naweb.ModernCryptoRoute
@@ -310,10 +313,17 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 			dependencies = append(dependencies, options.DiscoveryEligibilityOwner)
 		}
 	}
+	metricsRoute, err := freezeHTTPMetricsRoute(options.MetricsScrape, options.Routes,
+		governance != nil && governance.health, options.DiscoveryEligibilityOwner != "")
+	if err != nil {
+		return Component{}, err
+	}
 	options.HTTPGovernance = nil
+	options.MetricsScrape = nil
 	owner := &authorizationComponent{
 		options:            options,
 		governance:         governance,
+		metrics:            metricsRoute,
 		bearerConditions:   bearerConditions,
 		boundPolicyContext: boundPolicyContext,
 		cryptoRoutes:       cryptoRoutes,
@@ -323,7 +333,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		Name:              options.Name,
 		Dependencies:      dependencies,
 		Prepare:           owner.prepare,
-		Start:             owner.startMappingMonitor,
+		Start:             owner.start,
 		StopAdmission:     owner.stop,
 		Drain:             owner.drain,
 		httpAuthorization: owner,
@@ -448,6 +458,13 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		return ErrAuthorizationComponent
 	}
 	var scoped http.Handler = handler
+	if o.metrics != nil {
+		// 指标只接受原抓取认证，仍通过同一入口的期限、并发、关联和安全头。
+		scoped = applicationHTTPMetrics{
+			metrics:  o.metrics,
+			business: scoped,
+		}
+	}
 	if owner := o.options.DiscoveryEligibilityOwner; owner != "" {
 		source, err := o.discoveryEligibility(ctx, scope, owner)
 		if err != nil {

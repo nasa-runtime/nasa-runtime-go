@@ -25,12 +25,13 @@ type applicationHTTPListener struct {
 
 type ownedHTTPConnection struct {
 	net.Conn
-	owner    *applicationHTTPListener
-	once     sync.Once
-	read     sync.Mutex
-	probe    http2PrefaceProbe
-	h2Output atomic.Pointer[http2ConnectionOutcome]
-	lifetime *httpConnectionLifetime
+	owner             *applicationHTTPListener
+	once              sync.Once
+	read              sync.Mutex
+	replay            []byte
+	firstHTTP1Headers time.Time
+	h2Output          atomic.Pointer[http2ConnectionOutcome]
+	lifetime          *httpConnectionLifetime
 }
 
 // newApplicationHTTPListener 给已绑定的 TCP 端口装入同一物理连接预算。
@@ -95,12 +96,8 @@ func (listener *applicationHTTPListener) accept() (*ownedHTTPConnection, error) 
 			}
 			if listener.rotates {
 				owned.lifetime = &httpConnectionLifetime{
-					selected: make(chan time.Time, 1),
+					accepted: time.Now(),
 					closed:   make(chan struct{}),
-				}
-				if !listener.http2 {
-					// 纯 HTTP/1 已经确定协议，连接年龄从当前接纳时刻起算。
-					owned.lifetime.selected <- time.Now()
 				}
 			}
 			listener.connections[owned] = http.StateNew

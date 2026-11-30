@@ -14,15 +14,16 @@ const (
 )
 
 type httpConnectionLifetime struct {
-	selected chan time.Time
+	accepted time.Time
 	closed   chan struct{}
 }
 
 type httpConnectionRotation struct {
-	age      time.Duration
-	engine   func() *http.Server
-	draining chan struct{}
-	children sync.WaitGroup
+	age       time.Duration
+	handshake time.Duration
+	engine    func(bool) *http.Server
+	draining  chan struct{}
+	children  sync.WaitGroup
 }
 
 type singleHTTPConnectionListener struct {
@@ -40,33 +41,10 @@ type singleHTTPConnectionListener struct {
 //
 // 返回：真实接受循环停止的原因；已经接管的连接由调用方继续排干。
 func (rotation *httpConnectionRotation) serve(listener *applicationHTTPListener) error {
-	var retry time.Duration
-	for {
-		conn, err := listener.accept()
-		if err != nil {
-			transient, ok := err.(net.Error)
-			if !ok || !transient.Temporary() {
-				return err
-			}
-			// 短暂的内核接入压力采用有限退避，原监听撤权可直接结束等待。
-			if retry == 0 {
-				retry = 5 * time.Millisecond
-			} else {
-				retry = min(2*retry, time.Second)
-			}
-			timer := time.NewTimer(retry)
-			select {
-			case <-rotation.draining:
-				timer.Stop()
-				return http.ErrServerClosed
-			case <-timer.C:
-				continue
-			}
-		}
-		retry = 0
+	return acceptHTTPConnections(listener, rotation.draining, func(conn *ownedHTTPConnection) {
 		rotation.children.Add(1)
 		go rotation.drive(conn)
-	}
+	})
 }
 
 // drive 让独立协议引擎接管一条当前应用的物理连接。
@@ -79,12 +57,23 @@ func (rotation *httpConnectionRotation) serve(listener *applicationHTTPListener)
 func (rotation *httpConnectionRotation) drive(conn *ownedHTTPConnection) {
 	defer rotation.children.Done()
 	defer conn.Close()
+	isHTTP2 := false
+	since := conn.lifetime.accepted
+	if conn.owner.http2 {
+		var err error
+		isHTTP2, err = conn.selectProtocol(rotation.handshake)
+		if err != nil {
+			return
+		}
+		// 探测前言使用独立接入期限，轮转从实际选定协议起计时。
+		since = time.Now()
+	}
 	listener := &singleHTTPConnectionListener{
 		conn:    conn,
 		closed:  make(chan struct{}),
 		initial: true,
 	}
-	engine := rotation.engine()
+	engine := rotation.engine(isHTTP2)
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
@@ -94,23 +83,15 @@ func (rotation *httpConnectionRotation) drive(conn *ownedHTTPConnection) {
 		_ = listener.Close()
 		<-served
 	}()
+	timer := time.NewTimer(rotation.age - time.Since(since))
+	defer timer.Stop()
 	select {
 	case <-conn.lifetime.closed:
 		return
 	case <-served:
 		return
 	case <-rotation.draining:
-	case selected := <-conn.lifetime.selected:
-		timer := time.NewTimer(rotation.age - time.Since(selected))
-		defer timer.Stop()
-		select {
-		case <-conn.lifetime.closed:
-			return
-		case <-served:
-			return
-		case <-rotation.draining:
-		case <-timer.C:
-		}
+	case <-timer.C:
 	}
 	// 单连接引擎关闭 HTTP/1 复用或发送 HTTP/2 GOAWAY，已经接纳的请求继续处理。
 	// 应用停机期限仍由父监听在到期时关闭真实套接字，接管的连接也须实际归还。

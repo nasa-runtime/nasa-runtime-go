@@ -23,50 +23,74 @@ type HTTP2TransportOptions struct {
 const http2HeaderOverhead = 320
 const http2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
-type http2PrefaceProbe struct {
-	decided bool
-	replay  []byte
-	err     error
-}
-
 // Read 把判定阶段的原始 TCP 字节无损交给标准 HTTP 处理。
 //
-// 业务作用：仍匹配 h2c 前言但已超时的连接应终止，不能带着半条前言回落到 HTTP/1。
+// 业务作用：协议分流已经取得的字节仍属于原请求，按原顺序交付给选定的实际引擎。
 // 参数说明:
 //   - output：当前协议驱动的读取目标。
 //
-// 返回：完整的首段前言或首个 HTTP/1 字节及后续物理数据；判定失败时关闭原连接并返回错误。
+// 返回：先交付保留的前言或 HTTP/1 首段，再直接读取原套接字。
 func (conn *ownedHTTPConnection) Read(output []byte) (int, error) {
 	if !conn.owner.http2 || len(output) == 0 {
 		return conn.Conn.Read(output)
 	}
 	conn.read.Lock()
-	if !conn.probe.decided {
-		conn.probe.replay, conn.probe.err = readHTTP2Preface(conn.Conn)
-		conn.probe.decided = true
-		if conn.probe.err != nil {
-			// 只有对端的原字节明确分流才允许协议接管，半前言超时不交原业务。
-			conn.recordProtocolFailure()
-			_ = conn.Close()
-		} else {
-			if len(conn.probe.replay) == len(http2ClientPreface) && string(conn.probe.replay) == http2ClientPreface {
-				// 必须证明完整前言才观察 HTTP/2 输出；HTTP/1 或已经交接的升级正文走原连接。
-				conn.h2Output.Store(new(http2ConnectionOutcome))
-			}
-			if conn.lifetime != nil {
-				// 连接年龄从已确定的协议起算，前言判定仍使用它自己的读取期限。
-				conn.lifetime.selected <- time.Now()
-			}
-		}
-	}
-	err := conn.probe.err
-	copied := copy(output, conn.probe.replay)
-	conn.probe.replay = conn.probe.replay[copied:]
+	copied := copy(output, conn.replay)
+	conn.replay = conn.replay[copied:]
 	conn.read.Unlock()
-	if err != nil || copied != 0 {
-		return copied, err
+	if copied != 0 {
+		return copied, nil
 	}
 	return conn.Conn.Read(output)
+}
+
+// selectProtocol 业务作用：在真实连接移交给引擎前区分 HTTP/1 与完整 h2c 前言，使各协议拥有独立头部预算。
+// 参数说明：
+// - timeout：原监听允许首次协议判定的最长时间。
+// 返回：完整 h2c 前言确认为 true，短前言超时或原连接不可读时由调用者关闭连接。
+func (conn *ownedHTTPConnection) selectProtocol(timeout time.Duration) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	if err := conn.Conn.SetReadDeadline(deadline); err != nil {
+		return false, err
+	}
+	first, err := readHTTP2Preface(conn.Conn)
+	if err != nil {
+		// 只有真实字节完成分流才允许接管，半前言超时不能交给另一个协议解析。
+		conn.recordProtocolFailure()
+		return false, err
+	}
+	conn.replay = first
+	if len(first) == len(http2ClientPreface) && string(first) == http2ClientPreface {
+		// 已有协议证明才观察 HTTP/2 输出，HTTP/1 或升级正文不参与帧判定。
+		if err := conn.Conn.SetReadDeadline(time.Time{}); err != nil {
+			return false, err
+		}
+		conn.h2Output.Store(new(http2ConnectionOutcome))
+		return true, nil
+	}
+	// HTTP/1 首个请求头保持原读取截止，不能通过缓慢前言分流取得新的完整时限。
+	conn.firstHTTP1Headers = deadline
+	return false, nil
+}
+
+// SetReadDeadline 业务作用：将 HTTP/1 首次分流与读取请求头绑定到同一原期限。
+// 参数说明：
+// - deadline：标准协议引擎为当前读阶段请求的截止时间，零值表示解除上阶段限制。
+// 返回：实际套接字设置结果。首个请求头完成后的正文、复用或接管继续使用引擎自身期限。
+func (conn *ownedHTTPConnection) SetReadDeadline(deadline time.Time) error {
+	if !conn.owner.http2 {
+		return conn.Conn.SetReadDeadline(deadline)
+	}
+	conn.read.Lock()
+	defer conn.read.Unlock()
+	if !conn.firstHTTP1Headers.IsZero() {
+		if deadline.IsZero() {
+			conn.firstHTTP1Headers = time.Time{}
+		} else if conn.firstHTTP1Headers.Before(deadline) {
+			deadline = conn.firstHTTP1Headers
+		}
+	}
+	return conn.Conn.SetReadDeadline(deadline)
 }
 
 // readHTTP2Preface 在原连接已设置的读取期限内保留协议判定字节。
@@ -124,7 +148,7 @@ func freezeHTTP2Transport(configured HTTP2TransportOptions) (*http.HTTP2Config, 
 		options.PingTimeout < time.Millisecond || options.PingTimeout > nabudget.MaxRequestDuration {
 		return nil, 0, ErrHTTPServerOptions
 	}
-	// net/http 用共享 MaxHeaderBytes 加固定 HTTP/2 字段开销产生 SETTINGS_MAX_HEADER_LIST_SIZE。
+	// 只在 HTTP/2 引擎使用这个值，net/http 加固定字段开销后发布 SETTINGS_MAX_HEADER_LIST_SIZE。
 	return &options, headers - http2HeaderOverhead, nil
 }
 

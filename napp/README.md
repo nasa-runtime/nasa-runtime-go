@@ -733,7 +733,7 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 
 从同一文件装配监听与授权时，策略 ID 使用线上模板，例如 `GET /api/records/{id}`，OpenAPI 也发布此前缀下的路径。相对根路由 `/` 对应线上 `/api`。直接装配时可用 `AuthorizationOptions.PolicyContextPath` 声明相同的授权前缀。明确的授权与监听路径不一致时拒绝绑定。
 
-提供 `HTTPServerOptions.HTTP2` 后，同一明文端口允许 h2c prior knowledge，与 HTTP/1 共用 TCP 连接容量。HTTP/2 stream 数量、初始流控、帧尺寸、头列表、HPACK 表及 PING 探活沿显式运输配置生效。标准引擎要求连接初始窗口至少 65,535 字节，头列表上限须大于 320 字节。启用后共享相同的 HTTP 头尺寸预算。停止向已建立的 HTTP/2 连接发送 GOAWAY，等待已接纳的 stream 与连接退出。
+提供 `HTTPServerOptions.HTTP2` 后，同一明文端口允许 h2c prior knowledge，与 HTTP/1 共用 TCP 连接容量。完整前言在连接判定期限内分流到各自的协议引擎。HTTP/2 stream 数量、初始流控、帧尺寸、头列表、HPACK 表及 PING 探活沿显式运输配置生效。标准引擎要求连接初始窗口至少 65,535 字节，HTTP/2 头列表上限须大于 320 字节。HTTP/1 使用独立的标准头部预算。停止向已建立的 HTTP/2 连接发送 GOAWAY，等待已接纳的 stream 与连接退出。
 
 可选的 `MaxConnectionAge` 从单条连接确定协议时起算。达到年龄后，HTTP/1 停止复用，h2c 发出 GOAWAY，已经接纳的请求可以完成。原监听继续接纳替代连接，所有连接仍共用原物理容量。零值关闭轮转，有效范围为一分钟至二十四小时。
 

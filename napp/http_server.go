@@ -61,6 +61,7 @@ type applicationHTTPServer struct {
 	server   *http.Server
 	listener *applicationHTTPListener
 	rotation *httpConnectionRotation
+	dispatch *httpProtocolDispatch
 	started  atomic.Bool
 	done     chan struct{}
 	work     *httpServerRequests
@@ -160,9 +161,6 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	if err != nil {
 		return errors.Join(ErrHTTPServerListen, err)
 	}
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(owner.http2 != nil)
 	counters := new(httpServerCounters)
 	bounded := newApplicationHTTPListener(listener, owner.options.MaxConnections, owner.http2 != nil, owner.options.MaxConnectionAge != 0, counters)
 	work := &httpServerRequests{idle: make(chan struct{})}
@@ -170,16 +168,22 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 		gate: scope.gate, handler: handler, work: work,
 	})
 	observed := counters.observeRequest(requests)
-	newEngine := func() *http.Server {
-		protocolSet := *protocols
-		return &http.Server{
+	newEngine := func(framed bool) *http.Server {
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(!framed)
+		protocols.SetUnencryptedHTTP2(framed)
+		engine := &http.Server{
 			Handler:           observed,
-			Protocols:         &protocolSet,
-			HTTP2:             owner.http2,
-			MaxHeaderBytes:    owner.headers,
+			Protocols:         protocols,
 			ReadHeaderTimeout: owner.options.HandshakeTimeout,
 			ConnState:         bounded.recordProtocolState,
 		}
+		if framed {
+			// 声明的 HTTP/2 头列表预算只由该协议应用，HTTP/1 保留自己的解析边界。
+			engine.HTTP2 = owner.http2
+			engine.MaxHeaderBytes = owner.headers
+		}
+		return engine
 	}
 	server := &applicationHTTPServer{
 		listener: bounded,
@@ -188,12 +192,15 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	}
 	if age := owner.options.MaxConnectionAge; age != 0 {
 		server.rotation = &httpConnectionRotation{
-			age:      age,
-			engine:   newEngine,
-			draining: make(chan struct{}),
+			age:       age,
+			handshake: owner.options.HandshakeTimeout,
+			engine:    newEngine,
+			draining:  make(chan struct{}),
 		}
+	} else if owner.http2 != nil {
+		server.dispatch = newHTTPProtocolDispatch(bounded.Addr(), owner.options.HandshakeTimeout, newEngine(false), newEngine(true))
 	} else {
-		server.server = newEngine()
+		server.server = newEngine(false)
 	}
 	// 先接管真实监听责任，再发布地址。此后发布失败或启动取消都能关掉同一个套接字。
 	owner.live.Store(server)
@@ -279,10 +286,14 @@ func (server *applicationHTTPServer) run(app *Application) {
 		return
 	}
 	var err error
-	if server.rotation != nil {
+	switch {
+	case server.rotation != nil:
 		defer server.rotation.children.Wait()
 		err = server.rotation.serve(server.listener)
-	} else {
+	case server.dispatch != nil:
+		defer server.dispatch.wait()
+		err = server.dispatch.serve(server.listener)
+	default:
 		err = server.server.Serve(server.listener)
 	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -326,9 +337,12 @@ func (owner *applicationHTTPServerOwner) stop() {
 			_ = server.listener.Close()
 			// 未经协议处理的连接无需持有已摘流监听；已经接纳的活动连接保留原排干权。
 			server.listener.closeConnections(true)
-			if server.rotation != nil {
+			switch {
+			case server.rotation != nil:
 				close(server.rotation.draining)
-			} else {
+			case server.dispatch != nil:
+				server.dispatch.stop()
+			default:
 				server.server.SetKeepAlivesEnabled(false)
 			}
 		})
@@ -378,7 +392,11 @@ func (owner *applicationHTTPServerOwner) drain(ctx context.Context) error {
 //
 // 返回：实际传输全部关闭时为 nil，期限结束时交付原状态。
 func (server *applicationHTTPServer) drainTransport(ctx context.Context) error {
-	if server.server != nil {
+	if server.dispatch != nil {
+		if err := server.dispatch.shutdown(ctx); err != nil {
+			return err
+		}
+	} else if server.server != nil {
 		if err := server.server.Shutdown(ctx); err != nil {
 			return err
 		}

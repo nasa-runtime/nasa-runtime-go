@@ -118,7 +118,7 @@ func (r *OwnedRegistration) Key() RegistrationKey {
 	}
 	s := r.state
 	return RegistrationKey{
-		endpoint:  s.client.baseURL,
+		endpoint:  s.client.sourceKey,
 		namespace: s.client.namespace,
 		group:     s.client.group,
 		service:   s.service,

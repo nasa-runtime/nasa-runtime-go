@@ -719,7 +719,7 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 
 `StartupRequired` 等待原注册和远端管理健康确认，`ReadinessCritical` 控制运行中的远端证据是否影响整体就绪。管理端删除或禁用会撤销远端就绪，原监督只继续查询同一注册。失去本地资格会先关闭就绪，再摘除自有实例。首发回执未知时保持原清理责任，心跳回执未知时允许核实同一实例并续约；先前未知写入的残留风险由停机报告保留。
 
-文件方式使用 `DiscoveryEligibilityPlan.NacosHTTPRegistration(name)`。同一配置快照中的 `qualifier`、服务别名和 `nacos.cluster_name` 决定注册目标，`ip`、`port`、`metadata`、`nacos.ephemeral` 和 `nacos.weight` 用于发布实例。用计划的 `Registration()` 配置同代资格目录，再用 `Component` 绑定宿主管理凭据与信任的 Nacos 客户端。客户端的单一端点、命名空间、分组、集群及请求期限必须匹配文件。`eligibility_probe: false` 时仍可用 `RegistrationEligibilityOptions()` 取得本地资格目录。
+文件方式使用 `DiscoveryEligibilityPlan.NacosHTTPRegistration(name)`。同一配置快照中的 `qualifier`、服务别名和 `nacos.cluster_name` 决定注册目标，`ip`、`port`、`metadata`、`nacos.ephemeral` 和 `nacos.weight` 用于发布实例。用计划的 `Registration()` 配置同代资格目录，再用 `Component` 绑定宿主管理凭据与信任的 Nacos 客户端。客户端的地址集合、命名空间、分组、集群及请求期限必须匹配文件。`nacos.server_addr` 可用逗号分隔同一集群的多个入口。`eligibility_probe: false` 时仍可用 `RegistrationEligibilityOptions()` 取得本地资格目录。
 
 监听开放且本地证据成立后，组件才提交注册。必需目标的首次健康由原 agent 和一致目录共同确认，确认前应用就绪保持关闭，超过原启动期限触发应用停止。运行期本地失权先撤销就绪，再按原实例摘流。远端权威仍有效且自有摘流确认后，可随本地资格恢复发布同一实例。远端删除、维护及首次写入应答未知会阻断重新发布。停机取消当前回查，并等待原任务和真实注销结束。
 

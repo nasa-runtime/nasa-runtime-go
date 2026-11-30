@@ -35,7 +35,7 @@ func (c *Client) adminEvidence(ctx context.Context, path string, values url.Valu
 	}
 	req, err := httpclient.NewRequest(httpclient.RequestConfig{
 		Method:   http.MethodGet,
-		URL:      c.baseURL + path,
+		URL:      c.requestURL(path),
 		External: true,
 		Query:    values,
 		Headers:  headers,

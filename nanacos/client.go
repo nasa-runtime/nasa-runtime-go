@@ -6,13 +6,18 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"nasa/nabase/httpclient"
 )
 
-const namingPath = "/v3/client/ns/instance"
+const (
+	namingPath         = "/v3/client/ns/instance"
+	maxNamingEndpoints = 16
+)
 
 var (
 	ErrConfig           = errors.New("nanacos: invalid naming client configuration")
@@ -28,6 +33,7 @@ var (
 // Options 固定命名服务器、分组与实例查询的集群边界。
 type Options struct {
 	Endpoint    string                                // HTTP(S) 地址，未声明路径时使用 /nacos。
+	Endpoints   []string                              // 同一命名权威的多个地址；与 Endpoint 互斥。
 	Namespace   string                                // 零值为 public。
 	Group       string                                // 零值为 DEFAULT_GROUP。
 	Cluster     string                                // 零值为 DEFAULT，查询和写入使用同一集群。
@@ -39,8 +45,9 @@ type Options struct {
 // Client 借用已有 HTTP 客户端，保留固定的命名来源与作用域。
 type Client struct {
 	http        *httpclient.Client
-	baseURL     string
-	instanceURL string
+	endpoints   []string
+	sourceKey   string
+	cursor      atomic.Uint64
 	namespace   string
 	group       string
 	cluster     string
@@ -52,18 +59,16 @@ type Client struct {
 // New 业务作用：冻结单一 Nacos 命名作用域，避免调用时把读写切换到其它命名空间或分组。
 // 参数说明：
 // - client：宿主拥有的 HTTP 客户端，负责共享传输寿命及请求预算。
-// - options：命名端点、作用域及可选凭据来源。
+// - options：同一命名权威的一个或多个入口、作用域及可选凭据来源。
 // 返回：校验后可共享的命名客户端，构造时不联网。无效端点、名称或请求头拒绝。
 func New(client *httpclient.Client, options Options) (*Client, error) {
 	if client == nil {
 		return nil, ErrConfig
 	}
-	endpoint, ok := nacosBaseEndpoint(options.Endpoint)
-	if !ok {
+	endpoints, key, err := namingEndpoints(options.Endpoint, options.Endpoints)
+	if err != nil {
 		return nil, ErrConfig
 	}
-	baseURL := endpoint.String()
-	endpoint.Path += namingPath
 	options.Namespace = scopeDefault(options.Namespace, "public")
 	options.Group = scopeDefault(options.Group, "DEFAULT_GROUP")
 	options.Cluster = scopeDefault(options.Cluster, "DEFAULT")
@@ -76,8 +81,8 @@ func New(client *httpclient.Client, options Options) (*Client, error) {
 	}
 	c := &Client{
 		http:        client,
-		baseURL:     baseURL,
-		instanceURL: endpoint.String(),
+		endpoints:   endpoints,
+		sourceKey:   key,
 		namespace:   options.Namespace,
 		group:       options.Group,
 		cluster:     options.Cluster,
@@ -88,14 +93,59 @@ func New(client *httpclient.Client, options Options) (*Client, error) {
 		value := *options.UserAgent
 		c.userAgent = &value
 	}
-	if _, err := httpclient.NewRequest(httpclient.RequestConfig{
-		URL:      c.instanceURL,
-		External: true,
-		Headers:  nacosHeaders(c.userAgent),
-	}); err != nil {
-		return nil, ErrConfig
+	for _, endpoint := range c.endpoints {
+		if _, err := httpclient.NewRequest(httpclient.RequestConfig{
+			URL:      endpoint + namingPath,
+			External: true,
+			Headers:  nacosHeaders(c.userAgent),
+		}); err != nil {
+			return nil, ErrConfig
+		}
 	}
 	return c, nil
+}
+
+// namingEndpoints 业务作用：冻结同一命名权威的入口集合及可比较的写入作用域身份。
+// 参数说明：
+// - single：既有单地址声明，空值时使用多个入口。
+// - listed：同一 Nacos 集群的多个入口，顺序及重复项不改变权威。
+// 返回：已校验、排序并去重的入口以及无歧义身份。缺失、超限和两种声明同时出现时拒绝。
+func namingEndpoints(single string, listed []string) ([]string, string, error) {
+	if single != "" {
+		if listed != nil {
+			return nil, "", ErrConfig
+		}
+		listed = []string{single}
+	}
+	if len(listed) == 0 || len(listed) > maxNamingEndpoints {
+		return nil, "", ErrConfig
+	}
+	endpoints := make([]string, 0, len(listed))
+	for _, raw := range listed {
+		if single == "" {
+			raw = strings.TrimSpace(raw)
+		}
+		endpoint, valid := nacosBaseEndpoint(raw)
+		if !valid {
+			return nil, "", ErrConfig
+		}
+		endpoints = append(endpoints, endpoint.String())
+	}
+	slices.Sort(endpoints)
+	endpoints = slices.Compact(endpoints)
+	return endpoints, strings.Join(endpoints, "\x00"), nil
+}
+
+// requestURL 业务作用：在原命名权威的冻结入口间分配本次独立读写，不接续不确定的旧写入。
+// 参数说明：
+// - path：固定 Nacos API 的资源路径。
+// 返回：本次唯一的实际入口及 API 地址，传输失败仍由原调用承担。
+func (c *Client) requestURL(path string) string {
+	if len(c.endpoints) == 1 {
+		return c.endpoints[0] + path
+	}
+	index := (c.cursor.Add(1) - 1) % uint64(len(c.endpoints))
+	return c.endpoints[index] + path
 }
 
 // nacosBaseEndpoint 业务作用：在客户端构造时冻结同一 Nacos HTTP 来源和部署路径。
@@ -245,13 +295,13 @@ func (c *Client) callAdmitted(ctx context.Context, method, pathSuffix string, va
 	defer cancel()
 	request := httpclient.RequestConfig{
 		Method:   method,
-		URL:      c.instanceURL + pathSuffix,
 		External: true,
 		Headers:  nacosHeaders(c.userAgent),
 	}
 	if err := attachBearerToken(ctx, request.Headers, c.accessToken); err != nil {
 		return nil, err
 	}
+	request.URL = c.requestURL(namingPath + pathSuffix)
 	var response *httpclient.Response
 	var err error
 	if method == http.MethodPost {

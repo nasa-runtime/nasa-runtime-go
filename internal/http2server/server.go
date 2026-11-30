@@ -528,6 +528,10 @@ func (sc *serverConn) serve(conf Config) {
 	defer sc.closeAllStreamsOnConnClose()
 	defer sc.stopShutdownTimer()
 	defer close(sc.doneServing) // unblocks handlers trying to send
+	if notify := conf.OnConnectionEnd; notify != nil {
+		// 先发布物理连接失效，再唤醒读写等待和逐条取消流，避免提前记录通用取消。
+		defer notify()
+	}
 
 	if VerboseLogs {
 		sc.vlogf("http2: server connection from %v on %p", sc.conn.RemoteAddr(), sc.hs)

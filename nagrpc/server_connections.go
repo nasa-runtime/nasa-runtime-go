@@ -243,7 +243,7 @@ func (s *serverState) HandleRPC(ctx context.Context, event stats.RPCStats) {
 	case *stats.InPayload:
 		reservation.decodedBytes = event.Length
 	case *stats.End:
-		reservation.finish()
+		reservation.finish(event.Error)
 	}
 }
 

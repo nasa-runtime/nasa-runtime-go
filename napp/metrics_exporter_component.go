@@ -322,6 +322,7 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 	scope.directory.mu.Lock()
 	schema := scope.directory.schemaMetrics
 	objects := scope.directory.objectMetrics
+	grpc := scope.directory.grpcMetrics
 	crypto := slices.Clone(scope.directory.cryptoMetrics)
 	rateLimits := slices.Clone(scope.directory.rateLimits)
 	scope.directory.mu.Unlock()
@@ -340,6 +341,10 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 		} else {
 			readers = append(readers, objects)
 		}
+	}
+	if grpc != nil {
+		// 采集沿原监听的固定目录，即使停机后读取最终会计也无需借用业务端口。
+		readers = append(readers, grpc)
 	}
 	for _, source := range crypto {
 		// 同代密码读者只采集已沉淀的本地阶段事实，尾批无需重新启用授权路由或借用存储。

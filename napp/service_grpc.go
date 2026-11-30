@@ -83,6 +83,7 @@ func (h *serviceGRPC) assemble(components []Component, tasks []ManagedTask, read
 	components = append(append([]Component(nil), components...), Component{
 		Name:          serviceGRPCName,
 		Dependencies:  dependencies,
+		Prepare:       h.prepareGRPCMetrics,
 		Start:         h.bind,
 		StopAdmission: h.stopAdmission,
 		Drain:         h.drain,

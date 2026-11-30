@@ -65,7 +65,9 @@ type serverState struct {
 	inflightBytes       uint64
 	connections         map[net.Addr]*acceptedConnection
 	methods             map[string]*methodAdmission
-	shapes              map[string]bool
+	shapes              map[string]RPCMethod
+	rpcMethods          []RPCMethod
+	rpcCounters         map[string]*rpcMethodCounters
 	drainDeadline       time.Time
 	acceptedTotal       uint64
 	acceptFailures      uint64

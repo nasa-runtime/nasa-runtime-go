@@ -37,6 +37,8 @@ type callReservation struct {
 	sendBytes         uint64
 	decodedBytes      int
 	context           context.Context
+	metrics           *rpcMethodCounters
+	metricsActive     bool
 	transportBody     *grpcRequestBody
 	transportResponse *grpcResponseWriter
 }
@@ -87,11 +89,11 @@ func (s *serverState) reserveCall(ctx context.Context, connection *acceptedConne
 	if err != nil {
 		return ctx, err
 	}
-	budget := s.config.RPC.UnaryTimeout
+	budget, timeoutCause := s.config.RPC.UnaryTimeout, errServerUnaryDeadline
 	if streaming {
-		budget = s.config.RPC.MaxStreamDuration
+		budget, timeoutCause = s.config.RPC.MaxStreamDuration, errServerStreamDeadline
 	}
-	timed, cancel := context.WithTimeout(ctx, budget)
+	timed, cancel := context.WithTimeoutCause(ctx, budget, timeoutCause)
 	reservation := &callReservation{
 		owner:        s,
 		connection:   connection,
@@ -99,6 +101,7 @@ func (s *serverState) reserveCall(ctx context.Context, connection *acceptedConne
 		cancel:       cancel,
 		receiveBytes: receiveBytes,
 		decodedBytes: -1,
+		metrics:      s.rpcCounters[path],
 	}
 	if streaming {
 		var terminate context.CancelCauseFunc
@@ -110,6 +113,7 @@ func (s *serverState) reserveCall(ctx context.Context, connection *acceptedConne
 		}
 		timed = streamDeadlineContext{Context: timed}
 	}
+	reservation.context = timed
 	// 传输可能在分派解码前结束，回调只回收尚未交给 gRPC 实际处理的预约。
 	context.AfterFunc(timed, reservation.abandon)
 	return context.WithValue(timed, callReservationKey{}, reservation), nil
@@ -154,18 +158,21 @@ func (r *callReservation) abandon() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r.stage == callReserved {
+		r.finishRPCMetricsLocked(r.result(errRPCTransportLost))
 		r.stopTimers()
 		r.releaseLocked()
 	}
 }
 
 // finish 业务作用：实际解码、生成 Handler 及终态交付结束后归还预约并结束执行时钟。
-// 参数说明: 无。
-// 返回：真实在途数及方法额度已归还，尚存计时器可清理。
-func (r *callReservation) finish() {
+// 参数说明：
+// - failure：gRPC 确认的最终调用错误，成功时为 nil。
+// 返回：保留首个结局并归还真实在途数及方法额度，尚存计时器可清理。
+func (r *callReservation) finish(failure error) {
 	s := r.owner
 	s.mu.Lock()
 	if r.stage != callReleased {
+		r.finishRPCMetricsLocked(r.result(failure))
 		r.releaseLocked()
 	}
 	s.mu.Unlock()

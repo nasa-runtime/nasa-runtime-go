@@ -2,6 +2,8 @@ package nagrpc
 
 import (
 	"errors"
+	"maps"
+	"slices"
 	"sync"
 
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -98,6 +100,10 @@ func (r *ServerRegistry) Seal() (*ServerPlan, error) {
 		return nil, ErrService
 	}
 	plan.shapes = freezeRPCShapes(plan.services, plan.config.Reflection)
+	plan.rpcMethods = make([]RPCMethod, 0, len(plan.shapes))
+	for _, path := range slices.Sorted(maps.Keys(plan.shapes)) {
+		plan.rpcMethods = append(plan.rpcMethods, plan.shapes[path])
+	}
 	if plan.config.Reflection {
 		directory, err := prepareReflection(plan.services)
 		if err != nil {

@@ -6,8 +6,6 @@ import (
 	"io"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 // StreamMessageLimits 控制一次流式 RPC 两个方向累计接收和发送的应用消息与字节。
@@ -95,7 +93,7 @@ func (s *messageLimitedStream) RecvMsg(message any) (err error) {
 	limit := budget.limits
 	amount := uint64(reservation.decodedBytes)
 	// 解码成功才有应用字节证据，超出范围的消息不能由生成的 Recv 交付给 Handler。
-	if err := budget.received.check(amount, limit.MaxReceivedMessages, limit.MaxReceivedBytes, "receive"); err != nil {
+	if err := budget.received.check(amount, limit.MaxReceivedMessages, limit.MaxReceivedBytes, errStreamReceivedMessages, errStreamReceivedBytes); err != nil {
 		return budget.reject(err)
 	}
 	budget.received.messages++
@@ -125,7 +123,7 @@ func (s *messageLimitedStream) SendMsg(message any) (err error) {
 	}
 	limit := budget.limits
 	// 在交给传输之前拒绝超限，避免已经发给对端的消息无法撤回。
-	if err := budget.sent.check(amount, limit.MaxSentMessages, limit.MaxSentBytes, "send"); err != nil {
+	if err := budget.sent.check(amount, limit.MaxSentMessages, limit.MaxSentBytes, errStreamSentMessages, errStreamSentBytes); err != nil {
 		return budget.reject(err)
 	}
 	charge, err := reservation.beginSendBytes(amount)
@@ -166,14 +164,15 @@ func (s *messageLimitedStream) endIO(receive bool, err error) error {
 // - amount：该条消息的应用字节数。
 // - maxMessages：当前方向允许的累计完整消息上限。
 // - maxBytes：当前方向允许的累计字节上限。
-// - direction：固定的接收或发送状态分类。
+// - messageLimit：该方向消息数量超限的固定结局。
+// - byteLimit：该方向消息字节超限的固定结局。
 // 返回：边界内可继续，数量或字节超出时交付固定状态。
-func (b *directionBudget) check(amount, maxMessages, maxBytes uint64, direction string) error {
+func (b *directionBudget) check(amount, maxMessages, maxBytes uint64, messageLimit, byteLimit error) error {
 	if b.messages == maxMessages {
-		return status.Error(codes.ResourceExhausted, "gRPC stream "+direction+" message limit exceeded")
+		return messageLimit
 	}
 	if amount > maxBytes-b.bytes {
-		return status.Error(codes.ResourceExhausted, "gRPC stream "+direction+" payload budget exceeded")
+		return byteLimit
 	}
 	return nil
 }

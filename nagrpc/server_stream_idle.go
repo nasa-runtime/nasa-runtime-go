@@ -122,9 +122,8 @@ func (w *streamIdleWindow) checkLocked(now time.Time) error {
 	if due.IsZero() || now.Before(due) {
 		return nil
 	}
-	err := status.Error(codes.DeadlineExceeded, "gRPC stream idle timeout exceeded")
-	w.terminate(err)
-	return err
+	w.terminate(errStreamIdle)
+	return errStreamIdle
 }
 
 // scheduleLocked 业务作用：复用原流的定时器等待当前最早仍然有效的空闲边界。

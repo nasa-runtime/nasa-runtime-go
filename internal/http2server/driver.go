@@ -26,6 +26,7 @@ type Config struct {
 	EnableConnectProtocol        bool
 	CloseAfterGracefulFlush      bool
 	OnPeerSettings               func() error
+	OnConnectionEnd              func()
 	RejectInvalidPath            http.Handler
 	RejectOversizedHeaders       http.Handler
 	CountError                   func(string)

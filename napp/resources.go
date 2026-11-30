@@ -77,6 +77,7 @@ type directory struct {
 	applicationID  uint64
 	schemaMetrics  *schemaRegistryMetricsReader
 	objectMetrics  *applicationObjectMetricsReader
+	grpcMetrics    *grpcMetricsReader
 	cryptoMetrics  []*applicationCryptoMetricsReader
 	rateLimits     []*distributedRateLimitState
 	metricExports  []*metricsExporterOwner

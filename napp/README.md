@@ -1046,6 +1046,8 @@ Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或�
 
 `initial_stream_window_size` 和 `initial_connection_window_size` 指定静态流控目标，单位为字节。`max_frame_size` 的范围为 16384 至 65535 字节，缺省 16384。`http2_max_send_buffer_size` 的范围为 1 至 1048576 字节，缺省 65536。`http2_max_pending_accept_reset_streams` 与 `http2_max_local_error_reset_streams` 各允许 1 至 1024 条记录，缺省各 20，按每连接分别约束未接纳流的取消和本端协议错误。上述设置由绑定时的配置冻结。
 
+受管 gRPC 的 `napp_grpc_*` 指标自动进入本应用的统一 Prometheus 与 OTLP 来源。监听指标记录运行状态、连接数、接流错误和停滞时长，TLS 监听同时记录当前证书链的最早到期时间。方法指标使用启动目录的 `service`、`method`、`rpc_type`，拒绝和完成分别附加固定 `reason` 与 `outcome`。端口绑定前审计方法目录和全部标签组合，gRPC 目录最多预留 20000 条序列，并受统一出口的总预算约束。
+
 `grpc.authority` 可声明发现客户端验证的 DNS 名或 IP。应用和监听器都具备当前服务资格时，`GRPCDiscoveryEndpoint()` 交付用于注册的端点快照。注册提供者使用监听器实际端口，通配绑定时应按自身网络范围选择对外可达地址。
 
 `ServiceOptions.GRPCRegistration` 可以把实际 gRPC 端点交给注册提供者。注册使用原启动剩余期限，收到确认后发布 `napp.grpc.registration` 就绪。未配置 `AdvertiseHost` 时使用实际绑定的具体地址。通配监听需要指定对外主机。停机先撤销应用的新 RPC 资格，再在全局剩余期限和 3 秒中的较早期限内摘流。摘流操作退出或其期限耗尽后停止监听。注册应答缺失时仍尝试按同一实例摘流。

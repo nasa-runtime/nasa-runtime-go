@@ -44,7 +44,7 @@ func (policy MethodPolicy) valid(maxRPCs int) bool {
 // - config：监听器预算及已经冻结的宿主策略。
 // - shapes：当前已经冻结的全部实际方法形状。
 // 返回：全部策略对应已冻结路径时成功，任何未知路径拒绝发布整个计划。
-func validateMethodPolicies(config ServerConfig, shapes map[string]bool) error {
+func validateMethodPolicies(config ServerConfig, shapes map[string]RPCMethod) error {
 	for path := range config.MethodPolicies {
 		if _, known := shapes[path]; !known {
 			return ErrMethodPolicy
@@ -57,9 +57,9 @@ func validateMethodPolicies(config ServerConfig, shapes map[string]bool) error {
 // 参数说明：
 // - services：当前节点已验证的全部业务描述。
 // - reflectServices：当前节点是否开放标准反射流。
-// 返回：完整方法路径映射，值为该方法是否采用流式执行期限。
-func freezeRPCShapes(services []registeredService, reflectServices bool) map[string]bool {
-	shapes := make(map[string]bool)
+// 返回：完整方法路径与生成服务声明的调用形状，用于业务准入和指标身份。
+func freezeRPCShapes(services []registeredService, reflectServices bool) map[string]RPCMethod {
+	shapes := make(map[string]RPCMethod)
 	addRPCPaths(shapes, &healthpb.Health_ServiceDesc)
 	if reflectServices {
 		addRPCPaths(shapes, &reflectionpb.ServerReflection_ServiceDesc)
@@ -75,13 +75,28 @@ func freezeRPCShapes(services []registeredService, reflectServices bool) map[str
 // - shapes：本计划接受的标准方法路径和流形状。
 // - service：经过验证且将实际注册的服务描述。
 // 返回：登记服务的单次和流式方法路径，无额外路由。
-func addRPCPaths(shapes map[string]bool, service *grpc.ServiceDesc) {
+func addRPCPaths(shapes map[string]RPCMethod, service *grpc.ServiceDesc) {
 	prefix := "/" + service.ServiceName + "/"
 	for _, method := range service.Methods {
-		shapes[prefix+method.MethodName] = false
+		shapes[prefix+method.MethodName] = RPCMethod{
+			Service: service.ServiceName,
+			Method:  method.MethodName,
+			RPCType: "unary",
+		}
 	}
 	for _, stream := range service.Streams {
-		shapes[prefix+stream.StreamName] = true
+		shape := "server_streaming"
+		if stream.ClientStreams {
+			shape = "client_streaming"
+			if stream.ServerStreams {
+				shape = "bidirectional_streaming"
+			}
+		}
+		shapes[prefix+stream.StreamName] = RPCMethod{
+			Service: service.ServiceName,
+			Method:  stream.StreamName,
+			RPCType: shape,
+		}
 	}
 }
 
@@ -119,14 +134,17 @@ func (s *serverState) checkTransportAdmission(ctx context.Context, info *tap.Inf
 	if connection == nil {
 		return ctx, status.Error(codes.Unavailable, "server connection is not serving")
 	}
-	streaming, known := s.shapes[path]
+	shape, known := s.shapes[path]
 	if !known {
 		return ctx, nil
 	}
 	method := s.methods[path]
 	// 在消息进入解码之前拒绝缺少真实证书证据的调用，避免自报身份占用业务处理额度。
 	if method != nil && method.policy.RequirePeerIdentity && verifiedPeerLeaf(ctx) == nil {
+		s.mu.Lock()
+		s.rpcCounters[path].reject(rpcPeerIdentity)
+		s.mu.Unlock()
 		return ctx, status.Error(codes.Unauthenticated, "verified gRPC peer identity is required")
 	}
-	return s.reserveHostCall(ctx, connection, path, streaming)
+	return s.reserveHostCall(ctx, connection, path, shape.RPCType != "unary")
 }

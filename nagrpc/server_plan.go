@@ -77,7 +77,8 @@ type serverPlanState struct {
 	config      ServerConfig
 	services    []registeredService
 	reflection  *reflectionPlan
-	shapes      map[string]bool
+	shapes      map[string]RPCMethod
+	rpcMethods  []RPCMethod
 	memoryBytes uint64
 }
 
@@ -326,7 +327,7 @@ func (p *ServerPlan) bind(ctx context.Context, admit func(func() error) error) (
 	if identity != nil && !identity.validAt(time.Now()) {
 		return nil, ErrTLSConfiguration
 	}
-	state := newBoundServer(plan.config, plan.shapes)
+	state := newBoundServer(plan)
 	state.hostAdmission = admit
 	for i := range plan.services {
 		service := &plan.services[i]
@@ -356,11 +357,15 @@ func (p *ServerPlan) bind(ctx context.Context, admit func(func() error) error) (
 
 // newBoundServer 业务作用：创建统一的 gRPC 传输、待激活健康状态及 RPC 总额度。
 // 参数说明：
-// - config：已经校验的冻结服务与排干预算。
-// - shapes：实际生成方法的规范路径和调用形状。
+// - plan：已经校验的配置和实际生成方法目录。
 // 返回：尚未持有监听器的私有 owner，全部生成方法共享消息和调用限制。
-func newBoundServer(config ServerConfig, shapes map[string]bool) *serverState {
+func newBoundServer(plan *serverPlanState) *serverState {
+	config := plan.config
 	healthContext, stopHealth := context.WithCancel(context.Background())
+	counts := make(map[string]*rpcMethodCounters, len(plan.shapes))
+	for method := range plan.shapes {
+		counts[method] = new(rpcMethodCounters)
+	}
 	s := &serverState{
 		config:        config,
 		phase:         Bound,
@@ -371,7 +376,9 @@ func newBoundServer(config ServerConfig, shapes map[string]bool) *serverState {
 		done:          make(chan struct{}),
 		connections:   make(map[net.Addr]*acceptedConnection),
 		methods:       newMethodAdmission(config.MethodPolicies),
-		shapes:        shapes,
+		shapes:        plan.shapes,
+		rpcMethods:    plan.rpcMethods,
+		rpcCounters:   counts,
 		health:        health.NewServer(),
 		healthContext: healthContext,
 		cancelHealth:  stopHealth,

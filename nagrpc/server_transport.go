@@ -36,7 +36,9 @@ func (s *serverState) serveConnection(raw *acceptedConnection) {
 		return
 	}
 	defer connection.Close()
-	ctx := peer.NewContext(context.WithValue(context.Background(), acceptedConnectionKey{}, raw), &peer.Peer{
+	transportContext, endTransport := context.WithCancelCause(context.Background())
+	defer endTransport(errRPCTransportLost)
+	ctx := peer.NewContext(context.WithValue(transportContext, acceptedConnectionKey{}, raw), &peer.Peer{
 		Addr:      raw.address,
 		LocalAddr: raw.LocalAddr(),
 		AuthInfo:  identity,
@@ -50,12 +52,16 @@ func (s *serverState) serveConnection(raw *acceptedConnection) {
 		r.TLS = tlsState
 		s.serveRPCRequest(w, r)
 	})
+	conf := s.config.HTTP2.transportConfig(limits, func() error {
+		return s.markConnectionReady(raw)
+	})
+	conf.OnConnectionEnd = func() {
+		endTransport(errRPCTransportLost)
+	}
 	driver := http2server.New(&http.Server{
 		Handler:     http2server.LimitSendBuffer(serve, int(s.config.HTTP2.MaxSendBufferSize)),
 		IdleTimeout: limits.IdleTimeout,
-	}, s.config.HTTP2.transportConfig(limits, func() error {
-		return s.markConnectionReady(raw)
-	}))
+	}, conf)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -124,7 +130,7 @@ func (s *serverState) serveRPCRequest(out http.ResponseWriter, request *http.Req
 		return
 	}
 	defer reservation.abandon()
-	reservation.context = admitted
+	reservation.publishRPCAdmission()
 	body := &grpcRequestBody{
 		body:    request.Body,
 		permit:  make(chan bool, 1),

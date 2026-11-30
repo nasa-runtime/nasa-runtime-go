@@ -102,9 +102,11 @@ func (s *serverState) admitRPC(connection *acceptedConnection, path string, rece
 		return nil, status.Error(codes.Unavailable, "server is not serving")
 	}
 	if connection.activeRPCs == s.config.Connections.MaxConcurrentRPCs {
+		s.rpcCounters[path].reject(rpcConnectionConcurrency)
 		return nil, status.Error(codes.ResourceExhausted, "gRPC connection RPC capacity exhausted")
 	}
 	if s.active == s.config.MaxConcurrentRPCs {
+		s.rpcCounters[path].reject(rpcProcessConcurrency)
 		return nil, status.Error(codes.ResourceExhausted, "server RPC capacity exhausted")
 	}
 	if receiveBytes > s.config.RPC.MaxInflightMessageBytes-s.inflightBytes {
@@ -113,10 +115,12 @@ func (s *serverState) admitRPC(connection *acceptedConnection, path string, rece
 	method := s.methods[path]
 	if method != nil {
 		if method.policy.MaxConcurrentRPCs > 0 && method.active == method.policy.MaxConcurrentRPCs {
+			s.rpcCounters[path].reject(rpcMethodConcurrency)
 			return nil, status.Error(codes.ResourceExhausted, "gRPC method concurrency exhausted")
 		}
 		// 先保证连接、监听器和方法容量再消费速率，容量拒绝不能用掉下一次受理的令牌。
 		if !method.rate.take(time.Now()) {
+			s.rpcCounters[path].reject(rpcMethodRate)
 			return nil, status.Error(codes.ResourceExhausted, "gRPC method rate exhausted")
 		}
 		method.active++

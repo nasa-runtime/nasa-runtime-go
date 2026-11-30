@@ -10,8 +10,9 @@ import (
 
 type httpHeaderPolicyWriter struct {
 	http.ResponseWriter
-	apply    func(http.Header)
-	prepared bool
+	apply       func(http.Header)
+	prepared    bool
+	transferred bool
 }
 
 type httpHeaderPolicyHijacker struct {
@@ -60,7 +61,7 @@ func (writer *httpHeaderPolicyWriter) Unwrap() http.ResponseWriter {
 //
 // 返回：传递原 HTTP 状态；最终提交前已应用响应头策略。
 func (writer *httpHeaderPolicyWriter) WriteHeader(status int) {
-	if status >= 200 || status == http.StatusSwitchingProtocols {
+	if status >= 200 && status <= 999 || status == http.StatusSwitchingProtocols {
 		writer.prepare()
 	}
 	writer.ResponseWriter.WriteHeader(status)
@@ -107,6 +108,7 @@ func (writer *httpHeaderPolicyHijacker) Hijack() (net.Conn, *bufio.ReadWriter, e
 	if err == nil {
 		// 连接所有权已经转交，原中间件返回时不再修改其 HTTP 状态。
 		writer.prepared = true
+		writer.transferred = true
 	}
 	return connection, buffered, err
 }
@@ -142,7 +144,9 @@ func (writer *httpHeaderPolicyWriter) prepare() {
 		return
 	}
 	writer.prepared = true
-	writer.apply(writer.Header())
+	if writer.apply != nil {
+		writer.apply(writer.Header())
+	}
 }
 
 // copyHTTPResponseHeader 用已冻结的 HTTP 元数据建立本次实际响应头。

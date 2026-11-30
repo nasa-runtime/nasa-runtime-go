@@ -392,6 +392,10 @@ redis_pipelines:
 
 带现有 `Content-Encoding` 或 `Cache-Control: no-transform` 的响应保持原表示。密文及固定密码错误响应由原路由明确声明禁压。范围响应、HEAD、连接接管及无正文状态保留原传输语义。
 
+## HTTP 处理异常
+
+`HTTPPanicBoundary` 在最终状态提交前丢弃未发布的业务头，返回固定 500 和 `application/problem+json` 正文。已经选择最终状态时中止后续传输。诊断只记录固定类型与限频计数。将关联标识及 API 安全缺省头挂在本边界外侧，可以让固定错误继续携带该组响应头。宿主传输中止继续沿原边界处理。
+
 ## Redis 共享固定窗口配额
 
 `NewRedisRateLimitProvider` 从调用方明确选择的 Redis 客户端和 `RedisRateLimitOptions.Namespace` 建立共享配额。多个副本使用同一物理 Redis、命名空间和主体时共用同一个窗口。`Check` 从首次命中开启窗口，拒绝请求同样计数。超额时携带剩余等待建议。主体应由宿主验证，API 密钥等敏感凭据在调用前应摘要。

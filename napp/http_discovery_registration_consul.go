@@ -38,6 +38,8 @@ type ConsulHTTPRegistrationOptions struct {
 	ProbeURL                  string
 	ProbeInterval             time.Duration
 	ProbeTimeout              time.Duration
+	TTL                       time.Duration
+	ReportInterval            time.Duration
 	MonitorInterval           time.Duration
 	MonitorTimeout            time.Duration
 	ObservationGrace          time.Duration
@@ -63,12 +65,15 @@ type consulHTTPRegistrationRuntime struct {
 	started atomic.Bool
 	done    chan struct{}
 
-	issued       bool
-	acknowledged bool
-	confirmed    bool
-	blocked      bool
-	withdrawing  bool
-	startupReady bool
+	issued           bool
+	acknowledged     bool
+	confirmed        bool
+	blocked          bool
+	withdrawing      bool
+	startupReady     bool
+	nextReport       time.Time
+	passUntil        time.Time
+	unsettledRenewal bool
 }
 
 // NewConsulHTTPRegistrationComponent 为实际 HTTP 监听冻结 Consul 注册职责。
@@ -130,12 +135,22 @@ func NewConsulHTTPRegistrationComponent(agent *consul.Agent, catalog *consul.Pro
 //
 // 返回：时间域均可被当前运输实际执行时为 true。
 func freezeConsulHTTPRegistrationTiming(options *ConsulHTTPRegistrationOptions) bool {
-	values := []*time.Duration{
-		&options.ProbeInterval, &options.ProbeTimeout, &options.MonitorInterval,
-		&options.MonitorTimeout, &options.ObservationGrace, &options.DeregisterTimeout,
+	if options.TTL != 0 || options.ReportInterval != 0 {
+		if options.ProbeURL != "" || options.ProbeHost != "" || options.ProbeInterval != 0 || options.ProbeTimeout != 0 {
+			return false
+		}
+		if options.TTL == 0 {
+			options.TTL = 30 * time.Second
+		}
+		if options.ReportInterval == 0 {
+			options.ReportInterval = 5 * time.Second
+		}
 	}
-	maximum := [...]time.Duration{24 * time.Hour, 24 * time.Hour, 24 * time.Hour, time.Hour, 24 * time.Hour, 24 * time.Hour}
-	for index, fallback := range [...]time.Duration{time.Second, 500 * time.Millisecond, time.Second, 3 * time.Second, 15 * time.Second, 3 * time.Second} {
+	values := []*time.Duration{
+		&options.MonitorInterval, &options.MonitorTimeout, &options.ObservationGrace, &options.DeregisterTimeout,
+	}
+	maximum := [...]time.Duration{24 * time.Hour, time.Hour, 24 * time.Hour, 24 * time.Hour}
+	for index, fallback := range [...]time.Duration{time.Second, 3 * time.Second, 15 * time.Second, 3 * time.Second} {
 		if *values[index] == 0 {
 			*values[index] = fallback
 		}
@@ -143,8 +158,23 @@ func freezeConsulHTTPRegistrationTiming(options *ConsulHTTPRegistrationOptions) 
 			return false
 		}
 	}
-	return options.ProbeInterval >= time.Second && options.ProbeTimeout < options.ProbeInterval &&
-		options.ObservationGrace > options.MonitorInterval+options.MonitorTimeout
+	if options.ObservationGrace <= options.MonitorInterval+options.MonitorTimeout {
+		return false
+	}
+	if options.TTL != 0 {
+		// TTL 还需覆盖一轮原请求与 Consul 所需的最小余量，避免正常调度耗尽检查寿命。
+		return options.TTL >= time.Second && options.TTL <= 24*time.Hour && options.TTL%time.Millisecond == 0 &&
+			options.ReportInterval >= time.Millisecond && options.ReportInterval%time.Millisecond == 0 &&
+			options.ReportInterval < options.TTL-options.MonitorTimeout-time.Second
+	}
+	if options.ProbeInterval == 0 {
+		options.ProbeInterval = time.Second
+	}
+	if options.ProbeTimeout == 0 {
+		options.ProbeTimeout = 500 * time.Millisecond
+	}
+	return options.ProbeInterval >= time.Second && options.ProbeInterval <= 24*time.Hour && options.ProbeInterval%time.Millisecond == 0 &&
+		options.ProbeTimeout >= time.Millisecond && options.ProbeTimeout < options.ProbeInterval && options.ProbeTimeout%time.Millisecond == 0
 }
 
 // prepare 绑定已取得的套接字、原本地资格和同一远端身份。
@@ -171,7 +201,7 @@ func (owner *consulHTTPRegistrationOwner) prepare(ctx context.Context, scope *Sc
 	var listener *httpServerInfo
 	if err := info.Use(ctx, func(value HTTPServerInfo) error {
 		listener, _ = value.(*httpServerInfo)
-		if listener == nil || listener.gate != scope.gate || listener.discoveryOwner != owner.options.DiscoveryEligibilityOwner {
+		if listener == nil || listener.gate != scope.gate || owner.options.TTL == 0 && listener.discoveryOwner != owner.options.DiscoveryEligibilityOwner {
 			// 注册必须能由此监听的原授权入口回答，不能借同名或替代应用的探针确权。
 			return ErrConsulHTTPRegistration
 		}
@@ -184,7 +214,7 @@ func (owner *consulHTTPRegistrationOwner) prepare(ctx context.Context, scope *Sc
 		return err
 	}
 	return source.Use(ctx, func(value *DiscoveryEligibility) error {
-		if value == nil || value.app != app || value.owner != listener.discoveryOwner {
+		if value == nil || value.app != app || value.owner != owner.options.DiscoveryEligibilityOwner {
 			return ErrConsulHTTPRegistration
 		}
 		return owner.bind(listener, value)
@@ -213,33 +243,20 @@ func (owner *consulHTTPRegistrationOwner) bind(listener *httpServerInfo, source 
 	if options.AdvertisePort != 0 {
 		address = netip.AddrPortFrom(address.Addr(), options.AdvertisePort)
 	}
-	host := options.ProbeHost
-	if host == "" {
-		host = address.Addr().String()
-	}
-	path := nawebscope.MountedPath(listener.contextPath, httpDiscoveryEligibilityPrefix+"/"+options.Registration)
-	check := url.URL{
-		Scheme: "http",
-		Host:   net.JoinHostPort(host, strconv.Itoa(int(listener.address.Port()))),
-		Path:   path,
-	}
-	if options.ProbeURL != "" {
-		explicit, valid := parseConsulHTTPProbeURL(options.ProbeURL)
-		if !valid || explicit.EscapedPath() != check.EscapedPath() {
-			// 显式代理地址仍须通往原监听真正拥有的注册资格路径，不能把其它成功响应当作其证据。
-			return ErrConsulHTTPRegistration
+	var check *consul.HTTPHealthCheck
+	if options.TTL == 0 {
+		var err error
+		check, err = options.makeProbe(listener, address)
+		if err != nil {
+			return err
 		}
-		check = explicit
 	}
 	member, err := owner.agent.NewRegistrationFor(owner.catalog, options.Service, consul.RegistrationOptions{
-		ID:       options.Registration,
-		Address:  address,
-		Metadata: options.Metadata,
-		HTTPCheck: &consul.HTTPHealthCheck{
-			URL:      check.String(),
-			Interval: options.ProbeInterval,
-			Timeout:  options.ProbeTimeout,
-		},
+		ID:        options.Registration,
+		Address:   address,
+		Metadata:  options.Metadata,
+		HTTPCheck: check,
+		TTL:       options.TTL,
 		AdmitWrite: func(ctx context.Context, submit func() error) error {
 			return source.admit(options.Registration, func() error {
 				if err := ctx.Err(); err != nil {
@@ -266,6 +283,39 @@ func (owner *consulHTTPRegistrationOwner) bind(listener *httpServerInfo, source 
 		done:    make(chan struct{}),
 	})
 	return nil
+}
+
+// makeProbe 生成由当前实际监听负责的唯一 Consul HTTP 检查。
+//
+// 业务作用：代理可改变外部地址，检查路径必须继续由原注册目标的本地资格响应。
+// 参数说明:
+//   - listener：本应用原监听和上下文前缀。
+//   - address：按宿主覆盖得到的实际广告端点。
+//
+// 返回：可直接交给同一 Consul 注册的检查；代理路径漂移时拒绝。
+func (options ConsulHTTPRegistrationOptions) makeProbe(listener *httpServerInfo, address netip.AddrPort) (*consul.HTTPHealthCheck, error) {
+	host := options.ProbeHost
+	if host == "" {
+		host = address.Addr().String()
+	}
+	check := url.URL{
+		Scheme: "http",
+		Host:   net.JoinHostPort(host, strconv.Itoa(int(listener.address.Port()))),
+		Path:   nawebscope.MountedPath(listener.contextPath, httpDiscoveryEligibilityPrefix+"/"+options.Registration),
+	}
+	if options.ProbeURL != "" {
+		explicit, valid := parseConsulHTTPProbeURL(options.ProbeURL)
+		if !valid || explicit.EscapedPath() != check.EscapedPath() {
+			// 显式代理地址仍须通往原监听真正拥有的注册资格路径，不能把其它成功响应当作其证据。
+			return nil, ErrConsulHTTPRegistration
+		}
+		check = explicit
+	}
+	return &consul.HTTPHealthCheck{
+		URL:      check.String(),
+		Interval: options.ProbeInterval,
+		Timeout:  options.ProbeTimeout,
+	}, nil
 }
 
 // parseConsulHTTPProbeURL 解析原代理健康入口的固定 URL。
@@ -376,6 +426,9 @@ func (owner *consulHTTPRegistrationOwner) maintain(live *consulHTTPRegistrationR
 			return err
 		}
 		delay := options.MonitorInterval
+		if options.ReportInterval != 0 {
+			delay = min(delay, options.ReportInterval)
+		}
 		if live.signals.startup.registry != nil && !live.startupReady {
 			delay = min(delay, time.Until(startupDeadline))
 		}
@@ -408,6 +461,9 @@ func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRu
 					live.issued = false
 					live.acknowledged = false
 					live.confirmed = false
+					live.blocked = live.blocked || live.unsettledRenewal
+					live.nextReport = time.Time{}
+					live.passUntil = time.Time{}
 				}
 			}
 		}
@@ -437,7 +493,7 @@ func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRu
 		// 未获首次写入确认时保留注销责任，但不能用后续健康回查绕过原发布确认或重发身份。
 		return nil
 	}
-	evidence, err := live.member.Inspect(ctx, owner.catalog, options.Service)
+	evidence, validUntil, err := owner.inspect(live, ctx, started)
 	if live.life.Err() != nil {
 		return nil
 	}
@@ -461,7 +517,7 @@ func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRu
 	}
 	// 只有原实例重新取得完整健康证据才可解除管理端阻断，单独的本地恢复不授予写入权。
 	live.blocked = false
-	if err := live.signals.observation.ObserveReadyUntil(started.Add(options.ObservationGrace)); err != nil {
+	if err := live.signals.observation.ObserveReadyUntil(validUntil); err != nil {
 		return err
 	}
 	if !live.startupReady && live.signals.startup.registry != nil {
@@ -472,6 +528,50 @@ func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRu
 		live.startupReady = true
 	}
 	return nil
+}
+
+// inspect 核对同一远端注册，按需续报本应用自有的 TTL 检查。
+//
+// 业务作用：自有检查写入前再次使用原应用资格。续报迟到时维持可确认的保守期限，并保留未决写入责任。
+// 参数说明:
+//   - live：唯一监督拥有的原注册和续报状态。
+//   - ctx：本轮包括读、写和复验的共同预算。
+//   - started：该轮单调开始时刻。
+//
+// 返回：读写得到的实际证据及其最早到期时间；明确缺席或关闭时不提交 passing。
+func (owner *consulHTTPRegistrationOwner) inspect(live *consulHTTPRegistrationRuntime, ctx context.Context, started time.Time) (consul.RegistrationEvidence, time.Time, error) {
+	options := owner.options
+	deadline := started.Add(options.ObservationGrace)
+	evidence, err := live.member.Inspect(ctx, owner.catalog, options.Service)
+	if err != nil || options.TTL == 0 || evidence == consul.RegistrationDisabled || evidence == consul.RegistrationMissing {
+		return evidence, deadline, err
+	}
+	if !started.Before(live.nextReport) {
+		// 仅当前原检查可续报。未知应答不会延长任何已确认的租期。
+		live.nextReport = started.Add(options.ReportInterval)
+		if err := live.member.ReportTTL(ctx, true); err != nil {
+			live.unsettledRenewal = live.unsettledRenewal || errors.Is(err, consul.ErrRegistrationUnknown)
+			switch {
+			case errors.Is(err, consul.ErrRegistrationMissing):
+				return consul.RegistrationMissing, time.Time{}, nil
+			case errors.Is(err, consul.ErrCheckMissing):
+				return consul.RegistrationUnhealthy, time.Time{}, nil
+			default:
+				return "", time.Time{}, err
+			}
+		}
+		live.passUntil = started.Add(options.TTL)
+		evidence, err = live.member.Inspect(ctx, owner.catalog, options.Service)
+	}
+	if err == nil && evidence == consul.RegistrationHealthy {
+		if live.passUntil.Before(deadline) {
+			deadline = live.passUntil
+		}
+		if !deadline.After(time.Now()) {
+			return consul.RegistrationUnhealthy, time.Time{}, nil
+		}
+	}
+	return evidence, deadline, err
 }
 
 // stop 终止本应用尚在运行的原注册监督。

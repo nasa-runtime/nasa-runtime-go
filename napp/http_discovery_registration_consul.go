@@ -66,6 +66,7 @@ type consulHTTPRegistrationRuntime struct {
 	issued       bool
 	acknowledged bool
 	confirmed    bool
+	blocked      bool
 	withdrawing  bool
 	startupReady bool
 }
@@ -413,6 +414,10 @@ func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRu
 		return nil
 	}
 	if !live.issued {
+		if live.blocked {
+			// 远端禁用或失权仍有效，自己注销旧记录不能覆盖管理端此前的权限决定。
+			return nil
+		}
 		// 先记住唯一可能产生外部写入的身份，响应未知也由此 owner 继续回查和注销。
 		live.issued = true
 		err := live.member.Register(ctx)
@@ -424,6 +429,7 @@ func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRu
 			live.acknowledged = true
 			live.confirmed = true
 		} else if consulRevokesEvidence(err) {
+			live.blocked = true
 			return live.signals.observation.Observe(DependencyNotReady, ReadinessUnavailable)
 		}
 	}
@@ -437,11 +443,15 @@ func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRu
 	}
 	if err != nil {
 		if consulRevokesEvidence(err) {
+			live.blocked = true
 			return live.signals.observation.Observe(DependencyNotReady, ReadinessUnavailable)
 		}
 		return nil
 	}
 	live.confirmed = evidence != consul.RegistrationMissing
+	if evidence == consul.RegistrationMissing || evidence == consul.RegistrationDisabled {
+		live.blocked = true
+	}
 	if evidence != consul.RegistrationHealthy || !live.source.Qualified(options.Registration) {
 		// 明确缺席及运维维护不授予新注册机会，上一轮健康立即失效。
 		return live.signals.observation.Observe(DependencyNotReady, ReadinessUnavailable)
@@ -449,6 +459,8 @@ func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRu
 	if err := ctx.Err(); err != nil {
 		return nil
 	}
+	// 只有原实例重新取得完整健康证据才可解除管理端阻断，单独的本地恢复不授予写入权。
+	live.blocked = false
 	if err := live.signals.observation.ObserveReadyUntil(started.Add(options.ObservationGrace)); err != nil {
 		return err
 	}

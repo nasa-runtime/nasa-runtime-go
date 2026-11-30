@@ -233,6 +233,8 @@ type serverConn struct {
 	pingSent                    bool
 	sentPingData                [8]byte
 	goAwayCode                  ErrCode
+	drainPing                   [8]byte
+	drainPingTimer              *time.Timer
 	shutdownTimer               *time.Timer // nil until used
 	idleTimer                   *time.Timer // nil if unused
 	readIdleTimeout             time.Duration
@@ -509,9 +511,15 @@ func (sc *serverConn) closeAllStreamsOnConnClose() {
 	}
 }
 
+// stopShutdownTimer 业务作用：连接退出后取消正在等待确认或关闭的排干计时。
+// 参数说明: 无。
+// 返回：原排干计时器不会再为已退出的物理连接安排动作。
 func (sc *serverConn) stopShutdownTimer() {
 	sc.serveG.check()
 	if t := sc.shutdownTimer; t != nil {
+		t.Stop()
+	}
+	if t := sc.drainPingTimer; t != nil {
 		t.Stop()
 	}
 }
@@ -537,7 +545,7 @@ func (sc *serverConn) serve(conf Config) {
 		sc.vlogf("http2: server connection from %v on %p", sc.conn.RemoteAddr(), sc.hs)
 	}
 
-	settings := writeSettings{
+	settings := []Setting{
 		{SettingMaxFrameSize, conf.MaxReadFrameSize},
 		{SettingMaxConcurrentStreams, sc.advMaxStreams},
 		{SettingMaxHeaderListSize, sc.maxHeaderListSize()},
@@ -550,16 +558,19 @@ func (sc *serverConn) serve(conf Config) {
 	if sc.writeSchedIgnoresRFC7540() {
 		settings = append(settings, Setting{SettingNoRFC7540Priorities, 1})
 	}
+	initialCredit := max(0, conf.MaxUploadBufferPerConnection-initialWindowSize)
+	if initialCredit != 0 {
+		// 初始连接额度一次交付，后续的回收批量规则不能吞掉很小的初始增量。
+		sc.inflow.init(conf.MaxUploadBufferPerConnection)
+	}
+	// 设置和初始额度必须在同一次写入顺序内发布，首条远端 SETTINGS 的 ACK 不能先于初始增量。
 	sc.writeFrame(FrameWriteRequest{
-		write: settings,
+		write: writeSettings{
+			values:        settings,
+			initialCredit: uint32(initialCredit),
+		},
 	})
 	sc.unackedSettings++
-
-	// Each connection starts with initialWindowSize inflow tokens.
-	// If a higher value is configured, we add more tokens.
-	if diff := conf.MaxUploadBufferPerConnection - initialWindowSize; diff > 0 {
-		sc.sendWindowUpdate(nil, int(diff))
-	}
 
 	if err := sc.readPreface(); err != nil {
 		sc.condlogf(err, "http2: server: error reading preface from client %v: %v", sc.conn.RemoteAddr(), err)
@@ -641,7 +652,7 @@ func (sc *serverConn) serve(conf Config) {
 					return
 				case idleTimerMsg:
 					sc.vlogf("connection is idle")
-					sc.goAway(ErrCodeNo)
+					sc.startGracefulShutdownInternal()
 				case readIdleTimerMsg:
 					sc.handlePingTimer(lastFrameTime)
 				case shutdownTimerMsg:
@@ -649,6 +660,8 @@ func (sc *serverConn) serve(conf Config) {
 					return
 				case gracefulShutdownMsg:
 					sc.startGracefulShutdownInternal()
+				case gracefulAckTimeoutMsg:
+					sc.confirmGracefulGoAway()
 				case handlerDoneMsg:
 					sc.handlerDone()
 				default:
@@ -719,12 +732,13 @@ type serverMessage int
 
 // Message values sent to serveMsgCh.
 var (
-	settingsTimerMsg    = new(serverMessage)
-	idleTimerMsg        = new(serverMessage)
-	readIdleTimerMsg    = new(serverMessage)
-	shutdownTimerMsg    = new(serverMessage)
-	gracefulShutdownMsg = new(serverMessage)
-	handlerDoneMsg      = new(serverMessage)
+	settingsTimerMsg      = new(serverMessage)
+	idleTimerMsg          = new(serverMessage)
+	readIdleTimerMsg      = new(serverMessage)
+	shutdownTimerMsg      = new(serverMessage)
+	gracefulAckTimeoutMsg = new(serverMessage)
+	gracefulShutdownMsg   = new(serverMessage)
+	handlerDoneMsg        = new(serverMessage)
 )
 
 func (sc *serverConn) onSettingsTimer() { sc.sendServeMsg(settingsTimerMsg) }
@@ -1132,7 +1146,37 @@ func (sc *serverConn) startGracefulShutdown() {
 // TODO: configurable?
 var goAwayTimeout = 1 * time.Second
 
+// startGracefulShutdownInternal 业务作用：按专用协议要求发布连接排干边界。
+// 参数说明: 无。
+// 返回：直接发布最终流号，或先发通告和确认 PING，再等待最终排干边界。
 func (sc *serverConn) startGracefulShutdownInternal() {
+	if !sc.srv.config.ConfirmGracefulGoAway {
+		sc.goAway(ErrCodeNo)
+		return
+	}
+	if sc.inGoAway || sc.drainPingTimer != nil {
+		return
+	}
+	// 第一阶段通知对端停止新建流，允许已在网络中的头帧抵达，以便在确认后发布精确边界。
+	_, _ = rand.Read(sc.drainPing[:])
+	sc.drainPingTimer = time.AfterFunc(5*time.Second, func() {
+		sc.sendServeMsg(gracefulAckTimeoutMsg)
+	})
+	sc.writeFrame(FrameWriteRequest{
+		write: writeDrainProbe{ping: sc.drainPing},
+	})
+}
+
+// confirmGracefulGoAway 业务作用：在对端确认或确认时限到达后冻结本连接最后可处理的流号。
+// 参数说明: 无。
+// 返回：最终 GOAWAY 阻止后续新流，已经接入的流保留到排干期限。
+func (sc *serverConn) confirmGracefulGoAway() {
+	if sc.drainPingTimer == nil {
+		return
+	}
+	sc.drainPingTimer.Stop()
+	sc.drainPingTimer = nil
+	// 截止点只在原连接事件循环中推进，避免确认与最后一个请求头交错造成流号错误。
 	sc.goAway(ErrCodeNo)
 }
 
@@ -1309,9 +1353,16 @@ func (sc *serverConn) processFrame(f Frame) error {
 	}
 }
 
+// processPing 业务作用：分别确认探活与排干 PING，只接受当前连接真实在等待的对应字节。
+// 参数说明：
+// - f：客户端交付的 HTTP/2 PING 帧。
+// 返回：确认有效时推进对端状态，普通请求收到 ACK，非法流标识终止连接。
 func (sc *serverConn) processPing(f *PingFrame) error {
 	sc.serveG.check()
 	if f.IsAck() {
+		if sc.drainPingTimer != nil && sc.drainPing == f.Data {
+			sc.confirmGracefulGoAway()
+		}
 		if sc.pingSent && sc.sentPingData == f.Data {
 			// This is a response to a PING we sent.
 			sc.pingSent = false

@@ -25,6 +25,7 @@ type Config struct {
 	WriteByteTimeout             time.Duration
 	EnableConnectProtocol        bool
 	CloseAfterGracefulFlush      bool
+	ConfirmGracefulGoAway        bool
 	OnPeerSettings               func() error
 	OnConnectionEnd              func()
 	RejectInvalidPath            http.Handler

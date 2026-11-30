@@ -71,16 +71,32 @@ func (flushFrameWriter) writeFrame(ctx writeContext) error {
 
 func (flushFrameWriter) staysWithinBuffer(max int) bool { return false }
 
-type writeSettings []Setting
-
-func (s writeSettings) staysWithinBuffer(max int) bool {
-	const settingSize = 6 // uint16 + uint32
-	return frameHeaderLen+settingSize*len(s) <= max
-
+type writeSettings struct {
+	values        []Setting
+	initialCredit uint32
 }
 
+// staysWithinBuffer 业务作用：保证协议初始设置与连接增量在开始接流前实际发送。
+// 参数说明: 无。
+// 返回：固定为 false，由同一次协议写入明确刷新两个帧。
+func (writeSettings) staysWithinBuffer(int) bool {
+	return false
+}
+
+// writeFrame 业务作用：按固定顺序交付服务端 SETTINGS 和任意正数的初始连接窗口增量。
+// 参数说明：
+// - ctx：当前连接的协议输出权威。
+// 返回：实际输出完成时成功，任何写入或刷新失败时交付原错误。
 func (s writeSettings) writeFrame(ctx writeContext) error {
-	return ctx.Framer().WriteSettings([]Setting(s)...)
+	if err := ctx.Framer().WriteSettings(s.values...); err != nil {
+		return err
+	}
+	if s.initialCredit != 0 {
+		if err := ctx.Framer().WriteWindowUpdate(0, s.initialCredit); err != nil {
+			return err
+		}
+	}
+	return ctx.Flush()
 }
 
 type writeGoAway struct {
@@ -95,6 +111,31 @@ func (p *writeGoAway) writeFrame(ctx writeContext) error {
 }
 
 func (*writeGoAway) staysWithinBuffer(max int) bool { return false } // flushes
+
+type writeDrainProbe struct {
+	ping [8]byte
+}
+
+// writeFrame 业务作用：先向对端宣布排干，再发送用于确认最终流号的唯一 PING。
+// 参数说明：
+// - ctx：当前连接专有的 HTTP/2 帧输出。
+// 返回：两帧按照同一顺序刷出时成功，实际写失败时返回原错误。
+func (w writeDrainProbe) writeFrame(ctx writeContext) error {
+	if err := ctx.Framer().WriteGoAway(1<<31-1, ErrCodeNo, nil); err != nil {
+		return err
+	}
+	if err := ctx.Framer().WritePing(false, w.ping); err != nil {
+		return err
+	}
+	return ctx.Flush()
+}
+
+// staysWithinBuffer 业务作用：让首阶段排干通知立即进入实际连接输出。
+// 参数说明: 无。
+// 返回：固定返回 false，因为排干输出必须主动刷新。
+func (writeDrainProbe) staysWithinBuffer(int) bool {
+	return false
+}
 
 type writeData struct {
 	streamID  uint32

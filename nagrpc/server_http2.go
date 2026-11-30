@@ -99,6 +99,7 @@ func (h HTTP2Limits) transportConfig(connection ConnectionLimits, ready func() e
 		SendPingTimeout:              connection.KeepaliveInterval,
 		PingTimeout:                  connection.KeepaliveTimeout,
 		CloseAfterGracefulFlush:      true,
+		ConfirmGracefulGoAway:        true,
 		OnPeerSettings:               ready,
 		RejectInvalidPath:            http.HandlerFunc(rejectInvalidRPCPath),
 		RejectOversizedHeaders:       http.HandlerFunc(rejectOversizedRPCHeaders),

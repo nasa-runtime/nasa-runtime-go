@@ -93,20 +93,33 @@ func (c *Client) RegisterAdmitted(ctx context.Context, service string, instance 
 //
 // 返回：服务端明确确认后为 nil，原准备或传输失败保留其分类。
 func (c *Client) register(ctx context.Context, service string, instance Registration, admit httpclient.ExternalAdmission) error {
-	values, err := c.instanceScope(service, instance.Address)
+	values, err := c.registrationValues(service, instance)
 	if err != nil {
 		return err
+	}
+	return c.mutate(ctx, http.MethodPost, values, admit)
+}
+
+// registrationValues 业务作用：冻结完整注册属性，供直接注册及核验归属后的受管发布使用。
+// 参数说明：
+// - service：原作用域内的未分组服务。
+// - instance：由调用方提供的实际端点、健康和元数据。
+// 返回：独立的注册表单。无效端点、权重或超限元数据不得用于远端发布。
+func (c *Client) registrationValues(service string, instance Registration) (url.Values, error) {
+	values, err := c.instanceScope(service, instance.Address)
+	if err != nil {
+		return nil, err
 	}
 	if instance.Weight == 0 {
 		instance.Weight = 1
 	}
 	if instance.Weight < 0 || math.IsNaN(instance.Weight) || math.IsInf(instance.Weight, 0) || !validMetadata(instance.Metadata) {
-		return ErrInstance
+		return nil, ErrInstance
 	}
 	if len(instance.Metadata) > 0 {
 		encoded, err := json.Marshal(instance.Metadata)
 		if err != nil || len(encoded) > maxMetadataBytes {
-			return ErrInstance
+			return nil, ErrInstance
 		}
 		values.Set("metadata", string(encoded))
 	}
@@ -114,7 +127,7 @@ func (c *Client) register(ctx context.Context, service string, instance Registra
 	values.Set("healthy", strconv.FormatBool(!instance.Unhealthy))
 	values.Set("enabled", strconv.FormatBool(!instance.Disabled))
 	values.Set("weight", strconv.FormatFloat(instance.Weight, 'f', -1, 64))
-	return c.mutate(ctx, http.MethodPost, values, admit)
+	return values, nil
 }
 
 // Renew 业务作用：只续约已发布的同一临时实例，原健康、权重和元数据由命名服务保管。

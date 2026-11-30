@@ -39,6 +39,7 @@ type Options struct {
 // Client 借用已有 HTTP 客户端，保留固定的命名来源与作用域。
 type Client struct {
 	http        *httpclient.Client
+	baseURL     string
 	instanceURL string
 	namespace   string
 	group       string
@@ -61,6 +62,7 @@ func New(client *httpclient.Client, options Options) (*Client, error) {
 	if !ok {
 		return nil, ErrConfig
 	}
+	baseURL := endpoint.String()
 	endpoint.Path += namingPath
 	options.Namespace = scopeDefault(options.Namespace, "public")
 	options.Group = scopeDefault(options.Group, "DEFAULT_GROUP")
@@ -74,6 +76,7 @@ func New(client *httpclient.Client, options Options) (*Client, error) {
 	}
 	c := &Client{
 		http:        client,
+		baseURL:     baseURL,
 		instanceURL: endpoint.String(),
 		namespace:   options.Namespace,
 		group:       options.Group,

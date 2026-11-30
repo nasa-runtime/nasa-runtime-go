@@ -12,6 +12,12 @@
 
 用 `NewProvider` 将显式服务别名绑定到同一个命名客户端，再交给 [`nadisc.NewConnection`](../nadisc/README.md) 共享查询。观察结果保留 Nacos Client OpenAPI 对该身份可见的健康、启用、权重及元数据。未绑定服务、鉴权拒绝或不完整应答会撤销旧路由资格。管理态可见性由 Nacos 权限和管理接口决定。
 
+## 受管实例归属
+
+`Client.NewOwnedRegistration` 冻结同一个服务、端点、集群与持久性，并写入由句柄生成的保留元数据 `nasa.discovery.owner`。首发查阅所有集群的管理列表，只有确认端点未占用且本地资格仍有效时才提交。管理接口需要读取具体实例、全服务实例列表及服务详情的权限。鉴权失败或证据不完整会阻止写入。
+
+`Inspect` 区分明确缺席、禁用、不健康及健康，并核验当前归属。`Renew` 只为有资格的自有临时实例发心跳，持久实例由服务端健康机制管理。首发回执不确定时返回 `ErrRegistrationUnknown`，原句柄保持回查和摘流责任，禁止重放首发。Nacos Client OpenAPI 的写入和删除不提供跨进程原子所有权比较，部署须为每个服务端点分配唯一发布者。
+
 ## 配置文档读取
 
 `NewConfigClient` 借用原 HTTP 客户端，并冻结 Nacos 端点、命名空间、默认分组和访问预算。默认命名空间、分组为 `public`、`DEFAULT_GROUP`。用 `FetchDefaultGroup` 读取默认分组，用 `Fetch` 指定分组。结果提供服务端原文、MD5、内容格式和同次元数据。读取期限覆盖宿主令牌提供者和 HTTP 请求。

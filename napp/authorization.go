@@ -34,6 +34,7 @@ type AuthorizationOptions struct {
 	ModernCrypto           *naweb.ModernCryptoRuntime
 	CryptoMetrics          *AuthorizationCryptoMetricsOptions
 	HTTPGovernance         *HTTPGovernanceOptions
+	Interceptors           *naweb.InterceptorPlan
 	OAuthProviderOwner     string
 	OAuthProviderResource  string
 	OAuthMaxInFlight       int
@@ -107,10 +108,19 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		options.Bearer = &bearer
 	}
 	options.Routes = append([]naweb.AuthorizedRoute{}, options.Routes...)
+	if options.Interceptors != nil {
+		plan := *options.Interceptors
+		options.Interceptors = &plan
+	}
 	usesModernCrypto := false
 	usesLegacyCrypto := false
 	bearerConditions := false
 	for index := range options.Routes {
+		interceptors := options.Routes[index].Interceptors
+		if len(interceptors) > naweb.MaxRouteInterceptors {
+			return Component{}, naweb.ErrInterceptorPlan
+		}
+		options.Routes[index].Interceptors = append([]naweb.InterceptorBinding(nil), interceptors...)
 		if declared := options.Routes[index].Auth; declared != nil {
 			route := options.Routes[index].Route
 			// 准备和实际调用沿用原路由已审核的身份来源，宿主重赋句柄不能替换它。
@@ -339,6 +349,7 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		OpenAPI:          o.options.OpenAPI,
 		Idempotency:      idempotency,
 		ModernCrypto:     o.options.ModernCrypto,
+		Interceptors:     o.options.Interceptors,
 	})
 	if err != nil {
 		return ErrAuthorizationComponent

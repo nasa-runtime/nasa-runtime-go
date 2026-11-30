@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -23,15 +24,16 @@ type RouteAdmission func(http.ResponseWriter, *http.Request) bool
 
 // AuthorizedRoute 将固定HTTP描述与启动期受保护声明共同纳入覆盖目录。
 type AuthorizedRoute struct {
-	Route     Route
-	Protected bool
-	Encrypted bool
-	Crypto    *ModernCryptoRoute
-	LegacyAES *LegacyAESRoute
-	LegacyRSA *LegacyRSARoute
-	Bearer    *RouteBearerPolicy
-	Auth      *AuthBinding
-	Admission RouteAdmission
+	Route        Route
+	Protected    bool
+	Encrypted    bool
+	Crypto       *ModernCryptoRoute
+	LegacyAES    *LegacyAESRoute
+	LegacyRSA    *LegacyRSARoute
+	Bearer       *RouteBearerPolicy
+	Auth         *AuthBinding
+	Admission    RouteAdmission
+	Interceptors []InterceptorBinding
 }
 
 type AuthorizationConfig struct {
@@ -43,6 +45,7 @@ type AuthorizationConfig struct {
 	OpenAPI          *OpenAPIPlan
 	Idempotency      *IdempotencyBinding
 	ModernCrypto     *ModernCryptoRuntime
+	Interceptors     *InterceptorPlan
 }
 
 // AuthorizedHandler 持有独立、不可变chi路由树；不会安装到外部router或启动监听器。
@@ -168,6 +171,12 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	bearerRoutes := make([]routeBearerBinding, len(config.Routes))
 	authRoutes := make([]*AuthBinding, len(config.Routes))
 	admissions := make([]RouteAdmission, len(config.Routes))
+	endpointInterceptors := make([][]InterceptorBinding, len(config.Routes))
+	var interceptorPlan *InterceptorPlan
+	if config.Interceptors != nil {
+		plan := *config.Interceptors
+		interceptorPlan = &plan
+	}
 	var cryptoRuntime ModernCryptoRuntime
 	if config.ModernCrypto != nil {
 		cryptoRuntime = *config.ModernCrypto
@@ -176,6 +185,10 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		routes[index], protectedFlags[index] = route.Route, route.Protected
 		encryptedFlags[index] = route.Encrypted
 		admissions[index] = route.Admission
+		if len(route.Interceptors) > MaxRouteInterceptors {
+			return nil, ErrInterceptorPlan
+		}
+		endpointInterceptors[index] = slices.Clone(route.Interceptors)
 		if route.Auth != nil {
 			// 受检的路由只使用一个身份来源，不能落回另一个可选 Bearer 认证器。
 			if route.Bearer != nil || route.Auth.CheckRoute(route.Route.Method, route.Route.Path) != nil {
@@ -213,6 +226,21 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	if err != nil {
 		return nil, err
 	}
+	interceptorRoutes := make([]InterceptorRoute, len(routes))
+	interceptors := make([]routeInterceptors, len(routes))
+	for index, route := range routes {
+		facts := interceptorRouteFacts(route, protectedFlags[index], bearerRoutes[index], authRoutes[index], cryptoRoutes[index], legacyRoutes[index])
+		plan, err := interceptorPlan.effective(facts, endpointInterceptors[index])
+		if err != nil {
+			// 只要一条原静态路由失去合法拦截顺序，就不能交付部分授权树。
+			return nil, err
+		}
+		if len(plan[InterceptorPlaintext]) != 0 && encryptedFlags[index] && cryptoRoutes[index] == nil && legacyRoutes[index] == nil {
+			// 仅标记外部加密无法证明已经解密，不能向明文阶段移交原正文。
+			return nil, ErrInterceptorPlan
+		}
+		interceptorRoutes[index], interceptors[index] = facts, plan
+	}
 	if config.OpenAPI != nil {
 		plan := *config.OpenAPI
 		// 文档只能绑定同一受检目录，不能用另一份方法、媒体或保护声明描述即将发布的业务树。
@@ -249,6 +277,8 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		if err != nil {
 			return nil, err
 		}
+		facts, routePlan := interceptorRoutes[index], interceptors[index]
+		handler = routePlan.wrap(InterceptorPlaintext, facts, handler)
 		auth := authRoutes[index]
 		var bearer routeBearerBinding
 		if auth == nil {
@@ -313,9 +343,11 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 				return nil, err
 			}
 		}
+		handler = routePlan.wrap(InterceptorAuth, facts, handler)
 		if cryptoMetric != nil {
 			handler = cryptoMetric.wrap(handler)
 		}
+		handler = routePlan.wrap(InterceptorEdge, facts, handler)
 		tree.Method(route.Method, route.Path, handler)
 	}
 	// 独立路由树已经准备完成后复验并安装原登记域合同；未取得覆盖证据不得交付业务入口。

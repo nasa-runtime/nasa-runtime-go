@@ -42,6 +42,16 @@
 
 `Get(path, handler, options...)` 和 `Post` 构造 Route；`Register(router, routes...)` 安装。需要分阶段收集时用 `NewRegistry().Add(...)`，最后 `Mount(router)`。`TryRegister`、`TryAdd` 和 `TryMount` 返回错误，兼容入口对相同错误 panic。其它 HTTP 方法可直接构造 `Route`；方法名称规范为大写，必须已被 chi 支持，应用自定义方法应在所有装配之前完成 chi 的全局登记。
 
+## 受检路由拦截器
+
+用 `NewInterceptorBinding` 固定拦截器 ID、阶段、依赖和处理函数。`AuthorizationConfig.Interceptors` 接受 `NewInterceptorPlan` 生成的全局及静态前缀绑定，`AuthorizedRoute.Interceptors` 指定端点绑定。前缀按完整路径段匹配。相同阶段内默认依次执行全局、外层前缀、内层前缀和端点绑定。依赖仅限同阶段同范围。重复 ID、缺失依赖和环在开放业务前拒绝。静态选择器只对匹配前缀的路由求值一次，端点绑定直接参与。
+
+- `InterceptorEdge` 在原身份和加密门禁之外，观察原请求和最终响应。
+- `InterceptorAuth` 位于固定身份来源前，只读请求元数据，始终由已有身份门禁裁决后续准入。公共或未声明身份的路由跳过公共身份拦截器，并拒绝端点显式装入的身份拦截器。
+- `InterceptorPlaintext` 在授权和请求解密之后、响应加密之前运行。端点按其已审核的密码方向处理该阶段的响应。
+
+处理者获得固定模板、绑定范围和阶段内顺序。继续函数沿用同一个原请求，并允许传入本次的响应包装器。应同步调用一次。回调退出或期限结束后，迟到的继续不能进入下游。路由和头部视图可独立读取，正文仍是原流，继续后需要正文时应保留给下游。
+
 `WithProduces` 设置响应媒体类型，`WithConsumes` 设置请求媒体类型约束；Post 默认要求 application/json。快捷构造器按全部 Option 的最终结果校验，拒绝 nil Option、空 handler、非法路径/方法或媒体声明；应在启动期间完成路由装配。
 
 ```go

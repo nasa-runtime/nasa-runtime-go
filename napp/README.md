@@ -609,6 +609,8 @@ AuthorizationOptions显式指定Name、Routes、Policies、Unmatched及Dependenc
 可选Bearer固定已构造的naweb.BearerAuthenticator，HTTP认证先于scope及媒体，缺席凭据和无效凭据的语义沿同一认证边界。
 
 自定义身份路由在 `AuthorizedRoute.Auth` 提供由 `naweb.AuthRuntime.Bind` 审核的原绑定。组件在声明时确认精确方法、模板和唯一身份来源，并冻结原绑定。提供方回调随同一实际请求排干。若启用 `AuthorizationOptions.OpenAPI`，文档和实际路由共享同一绑定及其凭据头、可选身份与失败响应。
+
+`AuthorizationOptions.Interceptors` 接受全局与静态路径范围的受检拦截计划，端点可通过 `AuthorizedRoute.Interceptors` 加入原路由的局部绑定。组件随静态目录固定这些声明，在发布 HTTP 资源前完成所有路由的阶段与依赖审核。已接纳的拦截器随同一次请求保留应用依赖，回调和已开始的继续调用实际退出后才完成排干。
 另一种显式选择是OAuthProviderOwner、OAuthProviderResource与1至1024的OAuthMaxInFlight；这三个字段必须完整，
 并且与Bearer互斥。来源组件应使用Provide[OAuthTokens]发布精确接口；NewOAuthComponent的默认资源名为OAuthTokensResource。
 授权组件自动把来源owner加入直接依赖；与对象provider属于同一owner时只记一次，显式及自动依赖合计最多1024项。

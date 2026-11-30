@@ -45,17 +45,20 @@ type RequestConfig struct {
 	Query    url.Values
 	Headers  http.Header
 	Body     []byte
+	// MaxResponseBytes 可为本次请求收紧完整响应预算，零值继承客户端。
+	MaxResponseBytes int
 }
 
 type RequestDescription struct {
-	Kind    TargetKind
-	Method  string
-	URL     string
-	Service string
-	Path    string
-	Query   string
-	Headers http.Header
-	Body    []byte
+	Kind             TargetKind
+	Method           string
+	URL              string
+	Service          string
+	Path             string
+	Query            string
+	Headers          http.Header
+	Body             []byte
+	MaxResponseBytes int
 }
 
 type Request struct {
@@ -63,15 +66,16 @@ type Request struct {
 }
 
 type requestState struct {
-	kind         TargetKind
-	method       string
-	customMethod bool
-	target       string
-	service      string
-	path         string
-	query        string
-	headers      http.Header
-	body         []byte
+	kind             TargetKind
+	method           string
+	customMethod     bool
+	target           string
+	service          string
+	path             string
+	query            string
+	headers          http.Header
+	body             []byte
+	maxResponseBytes int
 }
 
 // NewRequest 业务作用：冻结一次外部或服务调用的业务意图，在网络前完成目标、查询、请求头和正文的有限校验。
@@ -95,12 +99,12 @@ func (c *Client) NewRequest(config RequestConfig) (*Request, error) {
 
 // newRequest 业务作用：在复制调用数据前检查来源已经声明的正文预算，并保留统一目标和请求头规则。
 // 参数说明：
-// - config：需冻结的单次业务意图。
+// - config：需冻结的单次业务意图及仅可收紧的响应预算。
 // - bodyLimit：此构造入口允许保留的最大正文。
 // - httpsOnly：允许专用 HTTPS 入口使用有界的合法扩展方法。
 // 返回：独立请求，输入不合规时拒绝，未执行网络操作。
 func newRequest(config RequestConfig, bodyLimit int, httpsOnly bool) (*Request, error) {
-	if len(config.Body) > bodyLimit || len(config.Method) > MaxURLBytes {
+	if len(config.Body) > bodyLimit || len(config.Method) > MaxURLBytes || config.MaxResponseBytes < 0 {
 		return nil, ErrRequest
 	}
 	method := config.Method
@@ -151,6 +155,7 @@ func newRequest(config RequestConfig, bodyLimit int, httpsOnly bool) (*Request, 
 	target.customMethod = customMethod
 	target.headers = headers
 	target.body = bytes.Clone(config.Body)
+	target.maxResponseBytes = config.MaxResponseBytes
 	return &Request{state: target}, nil
 }
 
@@ -343,14 +348,15 @@ func (r *Request) Description() (RequestDescription, error) {
 	}
 	s := r.state
 	return RequestDescription{
-		Kind:    s.kind,
-		Method:  s.method,
-		URL:     s.target,
-		Service: s.service,
-		Path:    s.path,
-		Query:   s.query,
-		Headers: s.headers.Clone(),
-		Body:    bytes.Clone(s.body),
+		Kind:             s.kind,
+		Method:           s.method,
+		URL:              s.target,
+		Service:          s.service,
+		Path:             s.path,
+		Query:            s.query,
+		Headers:          s.headers.Clone(),
+		Body:             bytes.Clone(s.body),
+		MaxResponseBytes: s.maxResponseBytes,
 	}, nil
 }
 

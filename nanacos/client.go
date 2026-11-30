@@ -15,8 +15,13 @@ import (
 )
 
 const (
-	namingPath         = "/v3/client/ns/instance"
-	maxNamingEndpoints = 16
+	namingPath                  = "/v3/client/ns/instance"
+	maxNamingEndpoints          = 16
+	MaxNamingInstances          = 65536
+	MaxNamingResponseBytes      = 64 << 20
+	DefaultManagedInstances     = 4096
+	DefaultManagedResponseBytes = 4 << 20
+	defaultDiscoveryInstances   = 1024
 )
 
 var (
@@ -32,37 +37,42 @@ var (
 
 // Options 固定命名服务器、分组与实例查询的集群边界。
 type Options struct {
-	Endpoint    string                                // HTTP(S) 地址，未声明路径时使用 /nacos。
-	Endpoints   []string                              // 同一命名权威的多个地址；与 Endpoint 互斥。
-	Namespace   string                                // 零值为 public。
-	Group       string                                // 零值为 DEFAULT_GROUP。
-	Cluster     string                                // 零值为 DEFAULT，查询和写入使用同一集群。
-	UserAgent   *string                               // 空指针继承 HTTP 客户端默认值，显式空字符串不发送。
-	AccessToken func(context.Context) (string, error) // 可选的并发安全令牌来源，使用当前请求上下文。
-	Login       *NamingLogin                          // 原生命名登录；与 AccessToken 互斥。
-	Timeout     time.Duration                         // 令牌获取和命名请求共享的期限，零值为十秒。
+	Endpoint         string                                // HTTP(S) 地址，未声明路径时使用 /nacos。
+	Endpoints        []string                              // 同一命名权威的多个地址；与 Endpoint 互斥。
+	Namespace        string                                // 零值为 public。
+	Group            string                                // 零值为 DEFAULT_GROUP。
+	Cluster          string                                // 零值为 DEFAULT，查询和写入使用同一集群。
+	UserAgent        *string                               // 空指针继承 HTTP 客户端默认值，显式空字符串不发送。
+	AccessToken      func(context.Context) (string, error) // 可选的并发安全令牌来源，使用当前请求上下文。
+	Login            *NamingLogin                          // 原生命名登录；与 AccessToken 互斥。
+	Timeout          time.Duration                         // 令牌获取和命名请求共享的期限，零值为十秒。
+	MaxInstances     int                                   // 完整发现及首发管理列表的行上限，零值继承各接口的默认值。
+	MaxResponseBytes int                                   // 登录和命名响应的字节上限，零值继承宿主 HTTP 客户端。
 }
 
 // Client 借用已有 HTTP 客户端，保留固定的命名来源与作用域。
 type Client struct {
-	http        *httpclient.Client
-	endpoints   []string
-	sourceKey   string
-	cursor      atomic.Uint64
-	namespace   string
-	group       string
-	cluster     string
-	userAgent   *string
-	accessToken func(context.Context) (string, error)
-	login       *namingLoginCache
-	timeout     time.Duration
+	http              *httpclient.Client
+	endpoints         []string
+	sourceKey         string
+	cursor            atomic.Uint64
+	namespace         string
+	group             string
+	cluster           string
+	userAgent         *string
+	accessToken       func(context.Context) (string, error)
+	login             *namingLoginCache
+	timeout           time.Duration
+	discoveryLimit    int
+	registrationLimit int
+	responseLimit     int
 }
 
 // New 业务作用：冻结单一 Nacos 命名作用域，避免调用时把读写切换到其它命名空间或分组。
 // 参数说明：
 // - client：宿主拥有的 HTTP 客户端，负责共享传输寿命及请求预算。
-// - options：同一命名权威的一个或多个入口、作用域及可选凭据来源。
-// 返回：校验后可共享的命名客户端，构造时不联网。无效端点、名称或请求头拒绝。
+// - options：同一命名权威的入口、作用域、凭据来源及完整响应的容量上限。
+// 返回：校验后可共享的命名客户端，构造时不联网。无效地址、名称、请求头或容量拒绝。
 func New(client *httpclient.Client, options Options) (*Client, error) {
 	if client == nil {
 		return nil, ErrConfig
@@ -78,7 +88,9 @@ func New(client *httpclient.Client, options Options) (*Client, error) {
 		options.Timeout = 10 * time.Second
 	}
 	if !validName(options.Namespace, 128) || !validName(options.Group, 128) || !validName(options.Cluster, 128) ||
-		options.Timeout < 0 || options.Timeout > httpclient.MaxTimeout {
+		options.Timeout < 0 || options.Timeout > httpclient.MaxTimeout ||
+		options.MaxInstances < 0 || options.MaxInstances > MaxNamingInstances ||
+		options.MaxResponseBytes < 0 || options.MaxResponseBytes > MaxNamingResponseBytes {
 		return nil, ErrConfig
 	}
 	if options.Login != nil && (options.AccessToken != nil || options.Login.username == "" || options.Login.password == "") {
@@ -86,14 +98,21 @@ func New(client *httpclient.Client, options Options) (*Client, error) {
 		return nil, ErrConfig
 	}
 	c := &Client{
-		http:        client,
-		endpoints:   endpoints,
-		sourceKey:   key,
-		namespace:   options.Namespace,
-		group:       options.Group,
-		cluster:     options.Cluster,
-		accessToken: options.AccessToken,
-		timeout:     options.Timeout,
+		http:              client,
+		endpoints:         endpoints,
+		sourceKey:         key,
+		namespace:         options.Namespace,
+		group:             options.Group,
+		cluster:           options.Cluster,
+		accessToken:       options.AccessToken,
+		timeout:           options.Timeout,
+		discoveryLimit:    defaultDiscoveryInstances,
+		registrationLimit: DefaultManagedInstances,
+		responseLimit:     options.MaxResponseBytes,
+	}
+	if options.MaxInstances > 0 {
+		c.discoveryLimit = options.MaxInstances
+		c.registrationLimit = options.MaxInstances
 	}
 	if options.Login != nil {
 		c.login = &namingLoginCache{
@@ -306,9 +325,10 @@ func (c *Client) callAdmitted(ctx context.Context, method, pathSuffix string, va
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	request := httpclient.RequestConfig{
-		Method:   method,
-		External: true,
-		Headers:  nacosHeaders(c.userAgent),
+		Method:           method,
+		External:         true,
+		Headers:          nacosHeaders(c.userAgent),
+		MaxResponseBytes: c.responseLimit,
 	}
 	value, credential, err := c.namingAuthorization(ctx)
 	if err != nil {
@@ -357,6 +377,9 @@ func readNamingResponse(ctx context.Context, response *httpclient.Response, call
 	if callErr != nil {
 		if errors.Is(callErr, context.DeadlineExceeded) {
 			return nil, errors.Join(ErrRequest, context.DeadlineExceeded)
+		}
+		if errors.Is(callErr, httpclient.ErrResponseLimit) {
+			return nil, errors.Join(ErrRequest, httpclient.ErrResponseLimit)
 		}
 		if response == nil || !errors.Is(callErr, httpclient.ErrStatus) || errors.Is(callErr, httpclient.ErrBodyClose) {
 			return nil, ErrRequest

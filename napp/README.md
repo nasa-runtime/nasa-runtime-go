@@ -721,6 +721,8 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 
 文件方式使用 `DiscoveryEligibilityPlan.NacosHTTPRegistration(name)`。同一配置快照中的 `qualifier`、服务别名和 `nacos.cluster_name` 决定注册目标，`ip`、`port`、`metadata`、`nacos.ephemeral` 和 `nacos.weight` 用于发布实例。用计划的 `Registration()` 配置同代资格目录，再用 `Component` 绑定宿主管理凭据与信任的 Nacos 客户端。客户端的地址集合、命名空间、分组、集群及请求期限必须匹配文件。`nacos.server_addr` 可用逗号分隔同一集群的多个入口。`eligibility_probe: false` 时仍可用 `RegistrationEligibilityOptions()` 取得本地资格目录。
 
+`nacos.max_instances` 和 `nacos.max_response_bytes` 分别约束完整应答的实例数和字节数。用计划的 `NewClient` 时分别默认 4096 条和 4 MiB，HTTP 传输可进一步收紧字节上限。借入现有客户端时须匹配文件明确声明的限额。超限不会交付发现路由或授权首发注册。
+
 计划的 `NewClient` 可从原启动快照创建命名客户端并借用宿主提供的 HTTP 传输与服务端信任配置。`nacos.username`、`nacos.password` 同时声明时启用原生登录，登录材料和作用域随启动代固定。原生登录在首次需要凭据时执行，可与其它同代读写共享有效令牌。
 
 监听开放且本地证据成立后，组件才提交注册。必需目标的首次健康由原 agent 和一致目录共同确认，确认前应用就绪保持关闭，超过原启动期限触发应用停止。运行期本地失权先撤销就绪，再按原实例摘流。远端权威仍有效且自有摘流确认后，可随本地资格恢复发布同一实例。远端删除、维护及首次写入应答未知会阻断重新发布。停机取消当前回查，并等待原任务和真实注销结束。

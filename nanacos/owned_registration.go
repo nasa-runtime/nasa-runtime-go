@@ -355,7 +355,11 @@ func (s *ownedRegistrationState) ensureVacant(ctx context.Context) error {
 		return ErrResponse
 	}
 	var rows []instanceResponse
-	if status != http.StatusOK || *evidence.Code != 0 || json.Unmarshal(evidence.Data, &rows) != nil || rows == nil || len(rows) > maxAdminInstances {
+	if status != http.StatusOK || *evidence.Code != 0 || json.Unmarshal(evidence.Data, &rows) != nil || rows == nil {
+		return ErrResponse
+	}
+	if len(rows) > s.client.registrationLimit {
+		// 只有上限内的完整跨集群列表能证明首发端点空缺，超限时禁止提交。
 		return ErrResponse
 	}
 	for _, row := range rows {

@@ -52,7 +52,7 @@ type callPlan struct {
 // execute 业务作用：把编码、发现、发送、状态裁决及解码纳入同一次真实调用，防止业务回调逃离总期限和并发额度。
 // 参数说明：
 // - ctx：业务调用的父上下文，可携带出站 traceparent 的父链路。
-// - operation：私有调用计划，准备器与冻结请求二选一；回调只在本次额度内同步执行。
+// - operation：私有调用计划，准备器与冻结请求二选一；请求可收紧响应预算，回调只在本次额度内同步执行。
 // 返回：完整原始响应与精确失败类别；取消不代替回调和资源真实退出，回调异常不隐式重放请求。
 func (c *Client) execute(ctx context.Context, operation callPlan) (response *Response, err error) {
 	if c == nil || c.state == nil {
@@ -264,22 +264,27 @@ func (c *Client) execute(ctx context.Context, operation callPlan) (response *Res
 		response.Headers = headers
 		return response, statusErr
 	}
-	// HEAD和无正文状态的Content-Length描述目标表示，不是本次实际接收的正文预算。
-	if plan.method != http.MethodHead && raw.StatusCode != http.StatusNotModified && raw.StatusCode != http.StatusNoContent && raw.ContentLength > int64(s.config.MaxResponseBytes) {
+	responseLimit := s.config.MaxResponseBytes
+	if plan.maxResponseBytes > 0 {
+		responseLimit = min(responseLimit, plan.maxResponseBytes)
+	}
+	// 先校验声明长度再实际限量读取，避免超限或缺失长度的证据被调用方当作完整响应。
+	// HEAD 和无正文状态的 Content-Length 描述目标表示，本次实际读取仍遵守同一预算。
+	if plan.method != http.MethodHead && raw.StatusCode != http.StatusNotModified && raw.StatusCode != http.StatusNoContent && raw.ContentLength > int64(responseLimit) {
 		mainDone = true
 		return nil, ErrResponseLimit
 	}
 	if operation.stream != nil && raw.StatusCode >= 200 && raw.StatusCode < 300 {
 		// 流读取提前结束时保留原调用对正文的真正关闭责任，不能把 reader 或额度交给外部。
-		response, err = readStreamResponse(callContext, raw, s.config.MaxResponseBytes, operation.stream)
+		response, err = readStreamResponse(callContext, raw, responseLimit, operation.stream)
 		mainDone = true
 		return response, err
 	}
 	data, readErr := io.ReadAll(io.LimitReader(&responseReader{
 		ctx:    callContext,
 		reader: incoming,
-	}, int64(s.config.MaxResponseBytes)+1))
-	if len(data) > s.config.MaxResponseBytes {
+	}, int64(responseLimit)+1))
+	if len(data) > responseLimit {
 		mainDone = true
 		return nil, ErrResponseLimit
 	}

@@ -14,7 +14,6 @@ import (
 const (
 	adminInstancePath = "/v3/admin/ns/instance"
 	adminServicePath  = "/v3/admin/ns/service"
-	maxAdminInstances = 4096
 )
 
 // adminEvidence 业务作用：从同一命名权威的管理端读取会对发现客户端隐藏的实例属性。
@@ -34,11 +33,12 @@ func (c *Client) adminEvidence(ctx context.Context, path string, values url.Valu
 		headers.Set("accessToken", token)
 	}
 	req, err := httpclient.NewRequest(httpclient.RequestConfig{
-		Method:   http.MethodGet,
-		URL:      c.requestURL(path),
-		External: true,
-		Query:    values,
-		Headers:  headers,
+		Method:           http.MethodGet,
+		URL:              c.requestURL(path),
+		External:         true,
+		Query:            values,
+		Headers:          headers,
+		MaxResponseBytes: c.responseLimit,
 	})
 	if err != nil {
 		return 0, evidence, ErrRequest
@@ -59,6 +59,9 @@ func (c *Client) adminEvidence(ctx context.Context, path string, values url.Valu
 	if response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
 		c.revokeNamingCredential(credential)
 		return 0, evidence, ErrAuthentication
+	}
+	if errors.Is(err, httpclient.ErrResponseLimit) {
+		return 0, evidence, errors.Join(ErrRequest, httpclient.ErrResponseLimit)
 	}
 	if err != nil || response == nil {
 		return 0, evidence, ErrRequest

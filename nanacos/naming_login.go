@@ -87,9 +87,10 @@ func (login *namingLoginCache) current(ctx context.Context, client *Client) (*na
 		return token, nil
 	}
 	response, err := httpclient.PostForm(ctx, client.http, httpclient.RequestConfig{
-		URL:      client.requestURL(namingLoginPath),
-		External: true,
-		Headers:  nacosHeaders(client.userAgent),
+		URL:              client.requestURL(namingLoginPath),
+		External:         true,
+		Headers:          nacosHeaders(client.userAgent),
+		MaxResponseBytes: client.responseLimit,
 	}, url.Values{
 		"username": {login.credentials.username},
 		"password": {login.credentials.password},
@@ -97,6 +98,9 @@ func (login *namingLoginCache) current(ctx context.Context, client *Client) (*na
 	if err != nil {
 		if response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
 			return nil, errors.Join(ErrTokenUnavailable, ErrAuthentication)
+		}
+		if errors.Is(err, httpclient.ErrResponseLimit) {
+			return nil, errors.Join(ErrTokenUnavailable, httpclient.ErrResponseLimit)
 		}
 		return nil, errors.Join(ErrTokenUnavailable, ErrRequest, ctx.Err())
 	}

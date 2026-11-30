@@ -15,7 +15,6 @@ import (
 )
 
 const (
-	maxInstances     = 1024
 	maxMetadataBytes = 64 << 10
 	maxMetadataKeys  = 128
 )
@@ -230,7 +229,11 @@ func (c *Client) readInstances(ctx context.Context, service string) ([]observedI
 		return nil, err
 	}
 	var records []instanceResponse
-	if json.Unmarshal(data, &records) != nil || records == nil || len(records) > maxInstances {
+	if json.Unmarshal(data, &records) != nil || records == nil {
+		return nil, ErrResponse
+	}
+	if len(records) > c.discoveryLimit {
+		// 完整观察超限时撤回整份证据，避免候选过滤把剩余数据误作权威快照。
 		return nil, ErrResponse
 	}
 	qualified := c.group + "@@" + service

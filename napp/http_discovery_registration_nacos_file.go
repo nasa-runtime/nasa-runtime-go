@@ -69,7 +69,7 @@ func (file *NacosHTTPRegistrationFilePlan) Registration() (string, string, Disco
 	return file.options.Registration, file.qualifier, file.readiness
 }
 
-// NewClient 业务作用：从同一启动代构造固定命名客户端，将登录材料与原地址集合及权限范围绑定。
+// NewClient 业务作用：从同一启动代构造固定命名客户端，将登录材料、读取预算与原地址集合及权限范围绑定。
 // 参数说明：
 // - transport：宿主拥有的 HTTP 传输和服务端信任配置。
 // 返回：可交回 Component 的原配置客户端。只做本地装配，后续登录与读写共享原请求期限。
@@ -77,13 +77,22 @@ func (file *NacosHTTPRegistrationFilePlan) NewClient(transport *httpclient.Clien
 	if file == nil {
 		return nil, ErrNacosHTTPRegistration
 	}
+	maxInstances, maxResponseBytes := file.source.MaxInstances, file.source.MaxResponseBytes
+	if maxInstances == 0 {
+		maxInstances = nanacos.DefaultManagedInstances
+	}
+	if maxResponseBytes == 0 {
+		maxResponseBytes = nanacos.DefaultManagedResponseBytes
+	}
 	return nanacos.New(transport, nanacos.Options{
-		Endpoints: strings.Split(file.source.Endpoint, ","),
-		Namespace: file.source.Namespace,
-		Group:     file.source.Group,
-		Cluster:   file.source.Cluster,
-		Timeout:   file.source.Timeout,
-		Login:     file.login,
+		Endpoints:        strings.Split(file.source.Endpoint, ","),
+		Namespace:        file.source.Namespace,
+		Group:            file.source.Group,
+		Cluster:          file.source.Cluster,
+		Timeout:          file.source.Timeout,
+		Login:            file.login,
+		MaxInstances:     maxInstances,
+		MaxResponseBytes: maxResponseBytes,
 	})
 }
 
@@ -91,7 +100,7 @@ func (file *NacosHTTPRegistrationFilePlan) NewClient(transport *httpclient.Clien
 // 参数说明：
 // - client：由宿主供应凭据及信任配置的实际命名客户端。
 // - eligibilityOwner：同一应用准备原资格目录的组件，空值使用 discovery。
-// 返回：可加入应用的监督组件；端点、命名作用域或期限不同则拒绝，不访问后端。
+// 返回：可加入应用的监督组件；端点、命名作用域、期限或明确限额不同则拒绝，不访问后端。
 func (file *NacosHTTPRegistrationFilePlan) Component(client *nanacos.Client, eligibilityOwner string) (Component, error) {
 	if file == nil || !client.MatchesRegistrationSource(file.source) {
 		// 客户端不能借同名服务跨 namespace、group、cluster 或不同服务器取得文件写入权。
@@ -154,7 +163,7 @@ func (file *NacosHTTPRegistrationFilePlan) readInstance(raw any) bool {
 	return true
 }
 
-// readConnection 业务作用：解析同一 qualifier 的原服务、集群限制与需要随启动代冻结的登录材料。
+// readConnection 业务作用：解析同一 qualifier 的原服务、集群、读取限额与需要随启动代冻结的登录材料。
 // 参数说明：
 // - registration：含原服务别名的注册声明。
 // - connection：同代目录中该注册选择的 Nacos 连接。
@@ -197,8 +206,25 @@ func (file *NacosHTTPRegistrationFilePlan) readConnection(registration, connecti
 	if raw, exists := backend["group"]; exists && raw == "" {
 		return false
 	}
+	if raw, exists := backend["max_instances"]; exists {
+		number, valid := configUnsigned(raw)
+		if !valid || number == 0 || number > nanacos.MaxNamingInstances {
+			return false
+		}
+		file.source.MaxInstances = int(number)
+	}
+	if raw, exists := backend["max_response_bytes"]; exists {
+		number, valid := configUnsigned(raw)
+		if !valid || number == 0 || number > nanacos.MaxNamingResponseBytes {
+			return false
+		}
+		file.source.MaxResponseBytes = int(number)
+	}
 	var username, password string
-	for field, target := range map[string]*string{"username": &username, "password": &password} {
+	for field, target := range map[string]*string{
+		"username": &username,
+		"password": &password,
+	} {
 		if raw, exists := backend[field]; exists {
 			value, valid := raw.(string)
 			if !valid {

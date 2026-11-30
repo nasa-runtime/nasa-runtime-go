@@ -100,7 +100,7 @@ func validRuntimeImport(value string) bool {
 // - path：同一业务包内唯一的生成文件路径。
 // - marker：本次结构拥有的确切生成标志。
 // - contents：仅在布局和格式均验证后交付的完整源码。
-// 返回：目标已创建或替换；目标非同一类型所有、文件不是普通文件或写入失败时拒绝。
+// 返回：目标已创建或替换；原文件类型、归属读取或实际写入不满足条件时拒绝。
 func writeGenerated(path, marker string, contents []byte) error {
 	info, err := os.Lstat(path)
 	exists := err == nil
@@ -113,8 +113,12 @@ func writeGenerated(path, marker string, contents []byte) error {
 		if err != nil {
 			return err
 		}
-		owned := hasGeneratedMarker(file, marker)
+		owned, readErr := hasGeneratedMarker(file, marker)
 		closeErr := file.Close()
+		if readErr != nil {
+			// 读断时无法判断原文件归属，保留读取原因并停止暂存和替换。
+			return fmt.Errorf("读取生成目标的标志 %s：%w", path, errors.Join(readErr, closeErr))
+		}
 		if !owned {
 			return fmt.Errorf("生成目标已有其它内容：%s", path)
 		}
@@ -146,15 +150,15 @@ func writeGenerated(path, marker string, contents []byte) error {
 // 参数说明：
 // - file：当前候选的已打开常规文件。
 // - marker：本次生成类型拥有的完整声明。
-// 返回：仅在构建头之后读到准确标志时为真。
-func hasGeneratedMarker(file *os.File, marker string) bool {
+// 返回：准确标志为真，成功读到其它内容或文件结尾为假，读取失败保留原错误。
+func hasGeneratedMarker(file *os.File, marker string) (bool, error) {
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" || constraint.IsGoBuild(line) || constraint.IsPlusBuild(line) {
 			continue
 		}
-		return line == marker
+		return line == marker, nil
 	}
-	return false
+	return false, scanner.Err()
 }

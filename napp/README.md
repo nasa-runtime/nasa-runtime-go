@@ -709,6 +709,8 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 
 快照的 `Metrics` 记录实际 HTTP/1、h2c 请求与 TCP 连接，包括在途请求、4xx、5xx、物理容量拒绝、监听接入错误和初始协议判定失败。取消且未生成响应的处理归还在途计数。各字段由原计数器独立读取。
 
+统一观测出口可在 `MetricsExporterOptions.HTTPServerOwner` 指定原监听组件名。出口通过 `HTTPServerMetricsResource` 读取同一份统计，供 Prometheus 抓取、推送和 OTLP 使用。七个指标族共八条固定序列，业务维度仅含 `protocol` 或容量拒绝的 `reason`。停机尾批仍可读取最后的本地计数。
+
 `ContextPath` 按完整路径段挂载同一业务目录及探针，原线上请求目标和查询仍可用于密码 AAD 与签名。监听缺省接纳 HTTP/1，最多同时持有 256 条 TCP 连接，请求头读取时限为 10 秒。超过连接上限时在协议解析前关闭新连接。停止先关闭监听和等候请求头的连接，再排干已接纳的请求与物理 TCP 连接。业务接管连接后须关闭原连接，应用以实际关闭为释放依赖的依据。
 
 从同一文件装配监听与授权时，策略 ID 使用线上模板，例如 `GET /api/records/{id}`，OpenAPI 也发布此前缀下的路径。相对根路由 `/` 对应线上 `/api`。直接装配时可用 `AuthorizationOptions.PolicyContextPath` 声明相同的授权前缀。明确的授权与监听路径不一致时拒绝绑定。

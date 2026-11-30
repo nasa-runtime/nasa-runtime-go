@@ -28,6 +28,8 @@ type MetricsExporterOptions struct {
 	Name           string
 	ReaderOwner    string
 	ReaderResource string
+	// HTTPServerOwner 选择同一应用已接管的 HTTP 监听运输统计。
+	HTTPServerOwner string
 	// SQLSourceOwners 是借入观测的受管 SQL 或 SQLite 来源组件名，最多 64 个。
 	SQLSourceOwners []string
 	// SQLMapperOwners 是在准备期登记原 Mapper 指标的组件名，最多 64 个。
@@ -101,10 +103,11 @@ func DefaultMetricsExporterOptions() MetricsExporterOptions {
 
 // NewMetricsExporterComponent 业务作用：让应用统一持有抓取、推送、固定部署身份与同一采集来源的生命周期。
 // 参数说明：
-// - options：固定配置代、可选业务与命名 SQL 观测来源、身份缺省值及不含 Reader 或手工认证的 HTTP 预算。
+// - options：固定配置代、可选业务与命名 HTTP/SQL 观测来源、身份缺省值及不含 Reader 或手工认证的 HTTP 预算。
 // 返回：待 Prepare 的组件。无效声明立即拒绝，此时不借用来源、绑定监听或读取凭据。
 func NewMetricsExporterComponent(options MetricsExporterOptions) (Component, error) {
 	if !validResourceName(options.Name) || options.ReaderOwner != "" && (!validResourceName(options.ReaderOwner) || !validResourceName(options.ReaderResource)) ||
+		options.HTTPServerOwner != "" && (!validResourceName(options.HTTPServerOwner) || options.HTTPServerOwner == options.Name) ||
 		options.Name == options.ReaderOwner || options.Config == nil || options.Config.version == 0 ||
 		options.HTTP.Reader != nil || options.HTTP.AccessToken != nil || len(options.SQLSourceOwners) > maxSQLMetricSources || len(options.SQLMapperOwners) > maxSQLMetricSources {
 		return Component{}, ErrMetricsScrapeConfigInvalid
@@ -116,6 +119,9 @@ func NewMetricsExporterComponent(options MetricsExporterOptions) (Component, err
 	var dependencies []string
 	if options.ReaderOwner != "" {
 		dependencies = []string{options.ReaderOwner}
+	}
+	if options.HTTPServerOwner != "" && options.HTTPServerOwner != options.ReaderOwner {
+		dependencies = append(dependencies, options.HTTPServerOwner)
 	}
 	for _, names := range [][]string{options.SQLSourceOwners, options.SQLMapperOwners} {
 		seen := make(map[string]struct{}, len(names))
@@ -256,7 +262,21 @@ func (o *metricsExporterOwner) prepareMetricReader(ctx context.Context, scope *S
 	}
 	readers := []metrics.Reader{health}
 	var handles []Handle[metrics.Reader]
-	if o.options.ReaderOwner != "" {
+	if o.options.HTTPServerOwner != "" {
+		handle, err := Lookup[metrics.Reader](scope, o.options.HTTPServerOwner, HTTPServerMetricsResource)
+		if err != nil {
+			return nil, err
+		}
+		// 捕获同一监听的本地只读源；即使停止业务，最后一批统计也无需再次借用套接字。
+		if err := handle.Use(ctx, func(source metrics.Reader) error {
+			readers = append(readers, source)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	alreadySelected := o.options.ReaderOwner == o.options.HTTPServerOwner && o.options.ReaderResource == HTTPServerMetricsResource
+	if o.options.ReaderOwner != "" && !alreadySelected {
 		handle, err := Lookup[metrics.Reader](scope, o.options.ReaderOwner, o.options.ReaderResource)
 		if err != nil {
 			return nil, err

@@ -14,6 +14,7 @@ import (
 
 	"nasa/internal/nawebscope"
 	"nasa/nabudget"
+	metrics "nasa/nametrics-core"
 )
 
 const HTTPServerAddressResource = "http_server_address"
@@ -185,13 +186,17 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 		return err
 	}
 	// 地址和已审核清单由同一只读能力发布，读取者不能拼出另一套监听身份。
-	return Provide[HTTPServerInfo](scope, HTTPServerInfoResource, &httpServerInfo{
+	if err := Provide[HTTPServerInfo](scope, HTTPServerInfoResource, &httpServerInfo{
 		address:     bound,
 		contextPath: owner.options.ContextPath,
 		routes:      manifest,
 		gate:        scope.gate,
 		counters:    counters,
-	})
+	}); err != nil {
+		return err
+	}
+	// 导出器只取得原监听的本地计数，即使采集停机尾批也没有重新开放套接字的权限。
+	return Provide[metrics.Reader](scope, HTTPServerMetricsResource, httpServerMetricsReader{counters: counters})
 }
 
 // validateAuthorizationMount 核对实际监听声明与原授权目录。

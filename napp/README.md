@@ -648,6 +648,8 @@ Prepare创建独立有界对象执行域并接管其回收责任，然后验收�
 HTTP接口自身在原Gate.Admit内只登记短本地责任，离开锁后才执行授权及业务；Ready前、停机后或旧应用的逃逸接口均返回503。
 此入口统一生命周期准入；动态依赖健康仍须宿主在相应业务入口使用Application.Admit，不自动推断handler闭包依赖。
 
+通过 `AuthorizationOptions.HTTPGovernance` 配置同一授权入口的治理链。非空配置启用请求关联、API 安全缺省头和异常边界，并可选启用 `CORS`、`GzipMinimum`、`RequestDeadline`、`LocalRateLimit` 和 `LoadShed`。通过应用准入后先建立同一授权目录的 W3C 追踪和请求关联，再裁决预检，应用响应头与传输策略，最后在实际认证和业务前检查总期限、客户端令牌及全局并发。预检短路不进入认证和配额。实际处理在收到 504 后仍可继续排干，退出前保留原应用依赖。
+
 受理计数持续到HTTP正文、全部defer和同步日志实际退出。OAuth与对象provider每次调用都保留真实资源Handle.Use，
 provider错误先收敛到固定失败再进入资源日志，不自动展开其错误正文或执行其错误链方法。
 HTTP对象授权超时或取消之后，仍运行的provider和资源日志继续持有名额及依赖，迟到Permit不会重新放行原请求。

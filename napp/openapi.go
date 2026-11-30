@@ -43,11 +43,11 @@ func (r managedOpenAPIDocuments) Document(ctx context.Context) (*naopenapi.Docum
 		return nil, 0, err
 	}
 	defer o.finishRequest()
-	handler := o.handler.Load()
-	if handler == nil {
+	endpoint := o.endpoint.Load()
+	if endpoint == nil {
 		return nil, 0, ErrNotReady
 	}
-	document, generation, err := handler.OpenAPIDocument()
+	document, generation, err := endpoint.catalog.OpenAPIDocument()
 	if err != nil {
 		return nil, 0, err
 	}

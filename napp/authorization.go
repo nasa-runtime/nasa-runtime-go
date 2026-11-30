@@ -33,6 +33,7 @@ type AuthorizationOptions struct {
 	OpenAPI                *naweb.OpenAPIPlan
 	ModernCrypto           *naweb.ModernCryptoRuntime
 	CryptoMetrics          *AuthorizationCryptoMetricsOptions
+	HTTPGovernance         *HTTPGovernanceOptions
 	OAuthProviderOwner     string
 	OAuthProviderResource  string
 	OAuthMaxInFlight       int
@@ -45,16 +46,22 @@ type AuthorizationOptions struct {
 
 type authorizationComponent struct {
 	options          AuthorizationOptions
+	governance       *authorizationHTTPGovernance
 	bearerConditions bool
 	prepared         atomic.Bool
 	app              atomic.Pointer[Application]
 	gate             atomic.Pointer[Gate]
-	handler          atomic.Pointer[naweb.AuthorizedHandler]
+	endpoint         atomic.Pointer[authorizationHTTPEndpoint]
 	objects          atomic.Pointer[naauthz.ObjectAuthorizationOwner]
 	mu               sync.Mutex
 	active           int
 	stopped          bool
 	idle             chan struct{}
+}
+
+type authorizationHTTPEndpoint struct {
+	entry   http.Handler
+	catalog *naweb.AuthorizedHandler
 }
 
 type managedAuthorizationRoute struct {
@@ -228,8 +235,14 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	} else if options.OAuthProviderResource != "" || options.OAuthMaxInFlight != 0 {
 		return Component{}, ErrResourceInvalid
 	}
+	governance, err := newAuthorizationHTTPGovernance(options.HTTPGovernance)
+	if err != nil {
+		return Component{}, err
+	}
+	options.HTTPGovernance = nil
 	owner := &authorizationComponent{
 		options:          options,
+		governance:       governance,
 		bearerConditions: bearerConditions,
 		idle:             make(chan struct{}),
 	}
@@ -321,15 +334,23 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 	if err != nil {
 		return ErrAuthorizationComponent
 	}
+	entry, err := o.governance.bind(handler)
+	if err != nil {
+		return err
+	}
 	if observation := o.options.CryptoMetrics; observation != nil {
 		if err := publishAuthorizationCryptoMetrics(ctx, scope, handler, observation.RouteIDs); err != nil {
 			return err
 		}
 	}
-	o.handler.Store(handler)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// 同批交付已审核的文档目录和最终治理入口，应用开启共享准入之前不对外接流。
+	o.endpoint.Store(&authorizationHTTPEndpoint{
+		entry:   entry,
+		catalog: handler,
+	})
 	if err := Provide[http.Handler](scope, AuthorizationHTTPResource, managedAuthorizationRoute{owner: o}); err != nil {
 		return err
 	}
@@ -419,8 +440,8 @@ func (r managedAuthorizationRoute) ServeHTTP(writer http.ResponseWriter, request
 		request = request.WithContext(nawebscope.WithBearerCondition(request.Context(), scope.retainCondition))
 	}
 	defer finish()
-	handler := o.handler.Load()
-	if handler == nil {
+	endpoint := o.endpoint.Load()
+	if endpoint == nil {
 		http.Error(writer, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -430,7 +451,7 @@ func (r managedAuthorizationRoute) ServeHTTP(writer http.ResponseWriter, request
 			request = request.WithContext(natelemetry.WithSpanRecorder(request.Context(), telemetry.value.Recorder()))
 		}
 	}
-	handler.ServeHTTP(writer, request)
+	endpoint.entry.ServeHTTP(writer, request)
 }
 
 // beginCall 业务作用：把HTTP与文档实际调用统一登记到原共享准入和组件责任，不在控制锁内执行正文或日志。

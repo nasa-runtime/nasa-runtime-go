@@ -51,6 +51,7 @@ type AuthorizedHandler struct {
 
 type authorizationState struct {
 	router          http.Handler
+	routes          chi.Routes
 	policies        naauthz.PolicyRegistry
 	objects         *naauthz.ObjectAuthorizationOwner
 	bearer          *BearerAuthenticator
@@ -294,9 +295,8 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		return nil, err
 	}
 	// 追踪先于认证、授权和幂等重放建立，拒绝或重放响应也使用本次请求自己的关联身份。
-	state.router = traceContextMiddleware(tree, func(request *http.Request) string {
-		return traceRouteTemplate(tree, request)
-	})
+	state.routes = tree
+	state.router = state.traceIngress(tree)
 	return &AuthorizedHandler{state: state}, nil
 }
 
@@ -364,6 +364,33 @@ func (h *AuthorizedHandler) ServeHTTP(writer http.ResponseWriter, request *http.
 	}
 	state := h.state
 	state.router.ServeHTTP(writer, request)
+}
+
+// TraceIngress 使用原授权目录关联宿主外层的请求治理链。
+//
+// 业务作用：让早期拒绝、预检与实际业务共用受检路由模板和一次服务端追踪。
+// 参数说明:
+//   - next：宿主挂载的 HTTP 入口，应继续交给当前授权目录处理业务。
+//
+// 返回：同一目录的追踪入口；没有实际目录或下游时返回配置错误。
+func (h *AuthorizedHandler) TraceIngress(next http.Handler) (http.Handler, error) {
+	if h == nil || h.state == nil || h.state.routes == nil || isNilHandler(next) {
+		return nil, ErrAuthorizationInvalid
+	}
+	return h.state.traceIngress(next), nil
+}
+
+// traceIngress 为同一授权目录选取可公开的原路由模板。
+//
+// 业务作用：独立治理链和业务链共享追踪身份，原始请求路径不进入跨度名称。
+// 参数说明:
+//   - next：当前目录内或目录外的 HTTP 处理链。
+//
+// 返回：已经绑定同一目录模板的实际传播入口。
+func (state *authorizationState) traceIngress(next http.Handler) http.Handler {
+	return traceContextMiddleware(next, func(request *http.Request) string {
+		return traceRouteTemplate(state.routes, request)
+	})
 }
 
 // wrap 业务作用：为一个已审计路由固定身份并在同一请求帧上完成scope与未命中裁决。

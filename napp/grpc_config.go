@@ -151,11 +151,6 @@ func decodeGRPCSettings(section map[string]any, config *nagrpc.ServerConfig) (GR
 			if err != nil {
 				return GRPCTLSOptions{}, err
 			}
-		case "max_frame_size":
-			// grpc-go 固定合法 HTTP/2 帧负载的接收边界，不能把其他值误报成已应用。
-			if size, ok := grpcSettingNumber(value); !ok || size != 16<<10 {
-				return GRPCTLSOptions{}, ErrGRPCConfigInvalid
-			}
 		default:
 			return GRPCTLSOptions{}, ErrGRPCConfigInvalid
 		}
@@ -202,6 +197,10 @@ func grpcNumericSettings(config *nagrpc.ServerConfig) map[string]grpcSettingDeco
 		"initial_connection_window_size":          grpcPositiveInteger(&config.HTTP2.InitialConnectionWindowBytes),
 		"http2_max_header_list_size":              grpcPositiveInteger(&config.HTTP2.MaxHeaderListBytes),
 		"http2_header_table_size":                 grpcPositiveInteger(&config.HTTP2.HeaderTableBytes),
+		"max_frame_size":                          grpcPositiveInteger(&config.HTTP2.MaxFrameSize),
+		"http2_max_send_buffer_size":              grpcPositiveInteger(&config.HTTP2.MaxSendBufferSize),
+		"http2_max_pending_accept_reset_streams":  grpcPositiveInteger(&config.HTTP2.MaxPendingAcceptResetStreams),
+		"http2_max_local_error_reset_streams":     grpcPositiveInteger(&config.HTTP2.MaxLocalErrorResetStreams),
 		"http2_control_frames_per_second":         grpcPositiveInteger(&config.HTTP2.Control.FramesPerSecond),
 		"http2_control_frames_burst":              grpcPositiveInteger(&config.HTTP2.Control.Burst),
 		"http2_process_control_frames_per_second": grpcPositiveInteger(&config.HTTP2.Control.TotalFramesPerSecond),

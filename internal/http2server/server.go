@@ -30,7 +30,7 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2/hpack"
-	"nasa/napp/internal/http2server/httpcommon"
+	"nasa/internal/http2server/httpcommon"
 )
 
 const (
@@ -90,14 +90,15 @@ func (s *serverInternalState) putErrChan(ch chan error) {
 	s.errChanPool.Put(ch)
 }
 
-// serveConn 业务作用：接管已分流的明文 HTTP/2 连接，绑定冻结配置和实际资源责任。
+// ServeConn 业务作用：接管已分流的 HTTP/2 连接，绑定冻结配置和实际资源责任。
 //
 // 参数说明:
-//   - c：已经取得应用物理连接额度且保留前言的 TCP 连接。
+//   - ctx：外层监听给予当前连接的原认证和所有权上下文。
+//   - c：已经取得物理连接额度且从 HTTP/2 前言开始的协议连接。
 //
 // 返回：协议循环实际退出，随后释放原连接和注册记录。
-func (s *Server) serveConn(c net.Conn) {
-	baseCtx, cancel := s.connectionContext(c)
+func (s *Server) ServeConn(ctx context.Context, c net.Conn) {
+	baseCtx, cancel := s.connectionContext(ctx, c)
 	defer cancel()
 
 	http1srv := s.base
@@ -580,8 +581,11 @@ func (sc *serverConn) serve(conf Config) {
 
 	go sc.readFrames() // closed by defer sc.conn.Close above
 
-	settingsTimer := time.AfterFunc(firstSettingsTimeout, sc.onSettingsTimer)
-	defer settingsTimer.Stop()
+	var settingsTimer *time.Timer
+	if conf.OnPeerSettings == nil {
+		settingsTimer = time.AfterFunc(firstSettingsTimeout, sc.onSettingsTimer)
+		defer settingsTimer.Stop()
+	}
 
 	lastFrameTime := time.Now()
 	loopNum := 0
@@ -669,6 +673,10 @@ func (sc *serverConn) serve(conf Config) {
 		sentGoAway := sc.inGoAway && !sc.needToSendGoAway && !sc.writingFrame
 		gracefulShutdownComplete := sc.goAwayCode == ErrCodeNo && sc.curOpenStreams() == 0
 		if sentGoAway && sc.shutdownTimer == nil && (sc.goAwayCode != ErrCodeNo || gracefulShutdownComplete) {
+			// 独占监听可在 GOAWAY 与全部响应刷出后立即归还连接，避免空闲连接占用业务排干期限。
+			if gracefulShutdownComplete && conf.CloseAfterGracefulFlush && !sc.needsFrameFlush {
+				return
+			}
 			sc.shutDownIn(goAwayTimeout)
 		}
 	}
@@ -730,38 +738,43 @@ func (sc *serverConn) sendServeMsg(msg interface{}) {
 
 var errPrefaceTimeout = errors.New("timeout waiting for client preface")
 
-// readPreface reads the ClientPreface greeting from the peer or
-// returns errPrefaceTimeout on timeout, or an error if the greeting
-// is invalid.
+// readPreface 业务作用：仅把收到完整 HTTP/2 前言的套接字交付协议循环。
+// 参数说明: 无。
+// 返回：读取成功且字节一致时为 nil。对端关闭、期限到期或前言不符时返回实际错误。
 func (sc *serverConn) readPreface() error {
 	if sc.sawClientPreface {
 		return nil
 	}
+	if sc.srv.config.OnPeerSettings != nil {
+		// 外层 TLS 监听让原绝对期限跨凭证、前言和 SETTINGS 一直生效，内部读取不能另开窗口。
+		return sc.readClientPreface()
+	}
 	errc := make(chan error, 1)
 	go func() {
-		// Read the client preface
-		buf := make([]byte, len(ClientPreface))
-		if _, err := io.ReadFull(sc.conn, buf); err != nil {
-			errc <- err
-		} else if !bytes.Equal(buf, clientPreface) {
-			errc <- fmt.Errorf("bogus greeting %q", buf)
-		} else {
-			errc <- nil
-		}
+		errc <- sc.readClientPreface()
 	}()
-	timer := time.NewTimer(prefaceTimeout) // TODO: configurable on *Server?
+	timer := time.NewTimer(prefaceTimeout)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
 		return errPrefaceTimeout
 	case err := <-errc:
-		if err == nil {
-			if VerboseLogs {
-				sc.vlogf("http2: server: client %v said hello", sc.conn.RemoteAddr())
-			}
-		}
 		return err
 	}
+}
+
+// readClientPreface 业务作用：确认前言字节，避免把其它协议内容交给 HTTP/2 帧解码器。
+// 参数说明: 无。
+// 返回：合法前言返回 nil，截断、错误或超时返回实际原因。
+func (sc *serverConn) readClientPreface() error {
+	var received [len(ClientPreface)]byte
+	if _, err := io.ReadFull(sc.conn, received[:]); err != nil {
+		return err
+	}
+	if !bytes.Equal(received[:], clientPreface) {
+		return fmt.Errorf("invalid HTTP/2 preface %q", received)
+	}
+	return nil
 }
 
 var writeDataPool = sync.Pool{
@@ -1225,15 +1238,27 @@ func (sc *serverConn) processFrameFromReader(res readFrameResult) bool {
 	}
 }
 
+// processFrame 业务作用：只在真实对端设置通过后开放流帧，并按当前排干阶段分派后续帧。
+// 参数说明：
+// - f：已通过 HTTP/2 帧解码的协议输入。
+// 返回：合法帧得到实际处理，协议或传输失败按原连接级结果退出。
 func (sc *serverConn) processFrame(f Frame) error {
 	sc.serveG.check()
 
-	// First frame received must be SETTINGS.
+	// 只有合法的首条 SETTINGS 才解除握手阶段的时限并开始监听器首请求计时。
 	if !sc.sawFirstSettings {
-		if _, ok := f.(*SettingsFrame); !ok {
+		settings, ok := f.(*SettingsFrame)
+		if !ok || settings.IsAck() {
 			return sc.countError("first_settings", ConnectionError(ErrCodeProtocol))
 		}
+		if err := sc.processSettings(settings); err != nil {
+			return err
+		}
 		sc.sawFirstSettings = true
+		if ready := sc.srv.config.OnPeerSettings; ready != nil {
+			return ready()
+		}
+		return nil
 	}
 
 	// Discard frames for streams initiated after the identified last
@@ -1796,7 +1821,10 @@ func (sc *serverConn) processHeaders(f *MetaHeadersFrame) error {
 	st.declBodyBytes = req.ContentLength
 
 	handler := sc.handler.ServeHTTP
-	if err := checkValidHTTP2RequestHeaders(req.Header); err != nil {
+	if req.URL == nil {
+		// 专用协议可以为非法路径生成业务协议拒绝，但永远不能把该请求交给正常路由。
+		handler = sc.srv.config.RejectInvalidPath.ServeHTTP
+	} else if err := checkValidHTTP2RequestHeaders(req.Header); err != nil {
 		handler = new400Handler(err)
 	}
 
@@ -1839,7 +1867,11 @@ func (sc *serverConn) rejectHeaderList(st *stream, ended bool) error {
 		}
 		st.reqBody.pipe = st.body
 	}
-	return sc.scheduleHandler(st, rw, req, handleHeaderListTooLong)
+	handler := handleHeaderListTooLong
+	if reject := sc.srv.config.RejectOversizedHeaders; reject != nil {
+		handler = reject.ServeHTTP
+	}
+	return sc.scheduleHandler(st, rw, req, handler)
 }
 
 // processTrailerHeaders 业务作用：只让合法且完整的尾部结束当前请求正文。
@@ -2026,6 +2058,11 @@ func (sc *serverConn) newWriterAndRequest(st *stream, f *MetaHeadersFrame) (*res
 	return rw, req, nil
 }
 
+// newWriterAndRequestNoBody 业务作用：交付通过伪头校验的请求，保留专用协议显式拒绝非法路径的入口。
+// 参数说明：
+// - st：本请求持有的原协议流。
+// - rp：已解码的请求伪头和普通头。
+// 返回：可以分派的请求与响应出口，或在请求构造失败时返回流协议错误。
 func (sc *serverConn) newWriterAndRequestNoBody(st *stream, rp httpcommon.ServerRequestParam) (*responseWriter, *http.Request, error) {
 	sc.serveG.check()
 
@@ -2035,7 +2072,7 @@ func (sc *serverConn) newWriterAndRequestNoBody(st *stream, rp httpcommon.Server
 	}
 
 	res := httpcommon.NewServerRequest(rp)
-	if res.InvalidReason != "" {
+	if res.InvalidReason != "" && !(res.InvalidReason == "bad_path" && sc.srv.config.RejectInvalidPath != nil) {
 		return nil, nil, sc.countError(res.InvalidReason, streamError(st.id, ErrCodeProtocol))
 	}
 

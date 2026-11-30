@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"nasa/internal/http2server"
 	"nasa/nabudget"
-	"nasa/napp/internal/http2server"
 )
 
 // HTTP2TransportOptions 声明同一明文端口的 h2c prior knowledge 资源配置。

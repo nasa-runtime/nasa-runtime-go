@@ -35,6 +35,7 @@ type messageLimitedStream struct {
 	grpc.ServerStream
 	reservation   *callReservation
 	pauseAfterEOF bool
+	singleRequest bool
 }
 
 // defaultStreamMessageLimits 业务作用：为长时间流式调用提供有界的双向累计用量。
@@ -77,6 +78,12 @@ func (s *messageLimitedStream) RecvMsg(message any) (err error) {
 	}()
 	if err := reservation.reserveReceiveBytes(); err != nil {
 		return budget.reject(err)
+	}
+	// 只有当前接收获得共享字节预约后，传输才允许读取并解码这条消息。
+	select {
+	case reservation.transportBody.permit <- s.singleRequest:
+	case <-s.Context().Done():
+		return callContextError(s.Context())
 	}
 	if err := s.ServerStream.RecvMsg(message); err != nil {
 		_ = reservation.replaceReceiveBytes(0)
@@ -125,9 +132,15 @@ func (s *messageLimitedStream) SendMsg(message any) (err error) {
 	if err != nil {
 		return budget.reject(err)
 	}
+	// 保留等待中响应的消息预约，但在上一条正文刷出前不能把新响应交给实际传输。
+	if err := reservation.transportResponse.acquire(s.Context()); err != nil {
+		reservation.completeSendBytes(charge, false)
+		return err
+	}
 	err = s.ServerStream.SendMsg(message)
 	reservation.completeSendBytes(charge, err == nil)
 	if err != nil {
+		reservation.transportResponse.release()
 		return err
 	}
 	budget.sent.messages++

@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2/hpack"
-	"nasa/napp/internal/http2server/httpcommon"
+	"nasa/internal/http2server/httpcommon"
 )
 
 // writeFramer is implemented by any type that is used to write frames.

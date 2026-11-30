@@ -741,7 +741,7 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 
 从同一文件装配监听与授权时，策略 ID 使用线上模板，例如 `GET /api/records/{id}`，OpenAPI 也发布此前缀下的路径。相对根路由 `/` 对应线上 `/api`。直接装配时可用 `AuthorizationOptions.PolicyContextPath` 声明相同的授权前缀。明确的授权与监听路径不一致时拒绝绑定。
 
-提供 `HTTPServerOptions.HTTP2` 后，同一明文端口允许 h2c prior knowledge，与 HTTP/1 共用 TCP 连接容量。完整前言在连接判定期限内分流到各自的协议引擎。HTTP/2 stream 数量、初始流控、帧尺寸、头列表、HPACK 表及 PING 探活沿显式运输配置生效。标准引擎要求连接初始窗口至少 65,535 字节，HTTP/2 头列表上限须大于 320 字节。HTTP/1 使用独立的标准头部预算。停止向已建立的 HTTP/2 连接发送 GOAWAY，等待已接纳的 stream 与连接退出。
+提供 `HTTPServerOptions.HTTP2` 后，同一明文端口允许 h2c prior knowledge，与 HTTP/1 共用 TCP 连接容量。完整前言在连接判定期限内分流到各自的协议引擎。HTTP/2 stream 数量、初始流控、帧尺寸、头列表、HPACK 表及 PING 探活按监听配置生效。HTTP/1 使用独立的头部预算。停止时向已建立的 HTTP/2 连接发送 GOAWAY，等待已接纳的 stream 与连接退出。
 
 可选的 `MaxConnectionAge` 从单条连接确定协议时起算。达到年龄后，HTTP/1 停止复用，h2c 发出 GOAWAY，已经接纳的请求可以完成。原监听继续接纳替代连接，所有连接仍共用原物理容量。零值关闭轮转，有效范围为一分钟至二十四小时。
 
@@ -1041,6 +1041,8 @@ Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或�
 从配置文件装配时，调用 `snapshot.GRPCServerConfig(ctx)` 读取求值后的 `grpc` 对象，提交给 `ServiceOptions.GRPCConfig`。缺失对象时返回 `nil`，空对象默认绑定 `127.0.0.1:50051`。监听地址、容量、消息、连接计时、证书和方法约束采用明确类型，时间字段以毫秒配置。反射由 `reflection.enabled` 控制。方法策略使用生成 RPC 的完整路径，配置宿主须启用 [AllowLiteralKeys](../naml/README.md#显式字面对象键) 以原样保留路径中的点。TLS 引用从本代已绑定的秘密材料准备。未知字段或当前传输无法应用的选项会导致准备失败。
 
 `max_concurrent_streams` 设置 HTTP/2 每连接公布的流数，`concurrency_limit_per_connection` 设置每连接实际业务 RPC 并发。显式流数需覆盖业务并发上限。
+
+`initial_stream_window_size` 和 `initial_connection_window_size` 指定静态流控目标，单位为字节。`max_frame_size` 的范围为 16384 至 65535 字节，缺省 16384。`http2_max_send_buffer_size` 的范围为 1 至 1048576 字节，缺省 65536。`http2_max_pending_accept_reset_streams` 与 `http2_max_local_error_reset_streams` 各允许 1 至 1024 条记录，缺省各 20，按每连接分别约束未接纳流的取消和本端协议错误。上述设置由绑定时的配置冻结。
 
 `grpc.authority` 可声明发现客户端验证的 DNS 名或 IP。应用和监听器都具备当前服务资格时，`GRPCDiscoveryEndpoint()` 交付用于注册的端点快照。注册提供者使用监听器实际端口，通配绑定时应按自身网络范围选择对外可达地址。
 

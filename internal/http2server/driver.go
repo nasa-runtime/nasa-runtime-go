@@ -24,6 +24,10 @@ type Config struct {
 	PingTimeout                  time.Duration
 	WriteByteTimeout             time.Duration
 	EnableConnectProtocol        bool
+	CloseAfterGracefulFlush      bool
+	OnPeerSettings               func() error
+	RejectInvalidPath            http.Handler
+	RejectOversizedHeaders       http.Handler
 	CountError                   func(string)
 }
 
@@ -34,7 +38,7 @@ var (
 	ErrPushLimitReached = errors.New("http2: push would exceed peer's SETTINGS_MAX_CONCURRENT_STREAMS")
 )
 
-// Server 接管外层监听已判定为明文 HTTP/2 的连接。
+// Server 接管外层监听已确认协议模式的 HTTP/2 连接。
 type Server struct {
 	base     *http.Server
 	config   Config
@@ -88,7 +92,7 @@ func (s *Server) Serve(listener net.Listener) error {
 		if err != nil {
 			return err
 		}
-		go s.serveConn(c)
+		go s.ServeConn(context.Background(), c)
 	}
 }
 
@@ -190,11 +194,12 @@ func (s *Server) unregisterConnection(sc *serverConn) {
 // connectionContext 业务作用：给 stream 传递真实本地地址和原 HTTP 配置。
 //
 // 参数说明:
+//   - parent：外层监听授予本连接的原始上下文。
 //   - conn：已分流的真实物理连接。
 //
 // 返回：随协议连接终止而取消的根上下文及取消函数。
-func (s *Server) connectionContext(conn net.Conn) (context.Context, context.CancelFunc) {
-	ctx := context.WithValue(context.Background(), http.ServerContextKey, s.base)
+func (s *Server) connectionContext(parent context.Context, conn net.Conn) (context.Context, context.CancelFunc) {
+	ctx := context.WithValue(parent, http.ServerContextKey, s.base)
 	ctx = context.WithValue(ctx, http.LocalAddrContextKey, conn.LocalAddr())
 	return context.WithCancel(ctx)
 }

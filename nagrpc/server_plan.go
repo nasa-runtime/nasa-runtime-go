@@ -138,6 +138,7 @@ func freezeServerConfig(config ServerConfig) (ServerConfig, uint64, error) {
 	if config.HTTP2 == (HTTP2Limits{}) {
 		config.HTTP2 = defaultHTTP2Limits()
 	}
+	config.HTTP2 = config.HTTP2.withTransportDefaults()
 	if config.HTTP2.Control == (ControlFrameLimits{}) {
 		config.HTTP2.Control = defaultControlFrameLimits()
 	}
@@ -374,21 +375,18 @@ func newBoundServer(config ServerConfig, shapes map[string]bool) *serverState {
 		health:        health.NewServer(),
 		healthContext: healthContext,
 		cancelHealth:  stopHealth,
+		credentials:   withControlFrameLimits(serverCredentials(config), config.HTTP2.Control),
 	}
 	s.health.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
 	s.health.SetServingStatus(healthpb.Health_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_NOT_SERVING)
 	options := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(config.MaxReceiveMessageBytes),
 		grpc.MaxSendMsgSize(config.MaxSendMessageBytes),
-		grpc.ReadBufferSize(transportIOBufferBytes),
-		grpc.WriteBufferSize(transportIOBufferBytes),
 		grpc.WaitForHandlers(true),
+		grpc.StatsHandler(s),
 		grpc.UnaryInterceptor(s.unaryRPC),
 		grpc.StreamInterceptor(s.streamRPC),
 	}
-	options = append(options, s.connectionOptions()...)
-	options = append(options, config.HTTP2.serverOptions()...)
-	options = append(options, grpc.Creds(withControlFrameLimits(serverCredentials(config), config.HTTP2.Control)))
 	s.rpc = grpc.NewServer(options...)
 	healthpb.RegisterHealthServer(s.rpc, s.health)
 	return s

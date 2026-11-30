@@ -12,10 +12,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"nasa/internal/http2server"
 	"nasa/internal/nawebscope"
 	"nasa/nabudget"
 	metrics "nasa/nametrics-core"
-	"nasa/napp/internal/http2server"
 )
 
 const HTTPServerAddressResource = "http_server_address"
@@ -188,10 +188,7 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 		}
 		if framed {
 			// 同一物理监听的 HTTP/2 额度由每条连接实际使用，HTTP/1 仍沿用自己的解析预算。
-			engine.Handler = http2SendBuffer{
-				next:  observed,
-				limit: owner.sendBuffer,
-			}
+			engine.Handler = http2server.LimitSendBuffer(observed, owner.sendBuffer)
 			return http2server.New(engine, *owner.http2)
 		}
 		return engine

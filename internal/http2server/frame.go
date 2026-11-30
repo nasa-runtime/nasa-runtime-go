@@ -17,7 +17,7 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2/hpack"
-	"nasa/napp/internal/http2server/httpsfv"
+	"nasa/internal/http2server/httpsfv"
 )
 
 const frameHeaderLen = 9

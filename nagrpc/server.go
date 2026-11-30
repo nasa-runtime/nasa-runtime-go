@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 )
 
@@ -42,6 +43,7 @@ type serverState struct {
 	address       netip.AddrPort
 	listener      net.Listener
 	rpc           *grpc.Server
+	credentials   credentials.TransportCredentials
 	health        *health.Server
 	healthContext context.Context
 	cancelHealth  context.CancelFunc
@@ -53,6 +55,7 @@ type serverState struct {
 	done          chan struct{}
 	mu            sync.Mutex
 	calls         sync.WaitGroup
+	transports    sync.WaitGroup
 	phase         Phase
 	active        int
 	inflightBytes uint64
@@ -240,10 +243,20 @@ func (s *serverState) publishRunning() {
 // 返回：保存意外传输失败并关闭原退出通知，正常停机使用当前排干结果。
 func (s *serverState) serve() {
 	defer close(s.serveDone)
-	err := s.rpc.Serve(&activatingListener{
+	listener := &activatingListener{
 		Listener: s.listener,
 		owner:    s,
-	})
+	}
+	var err error
+	for {
+		var connection net.Conn
+		connection, err = listener.Accept()
+		if err != nil {
+			break
+		}
+		s.transports.Add(1)
+		go s.serveConnection(connection.(*acceptedConnection))
+	}
 	s.mu.Lock()
 	if s.phase == Draining {
 		s.mu.Unlock()
@@ -303,10 +316,13 @@ func (s *serverState) drain(started bool) {
 	if started {
 		graceful, watched := make(chan struct{}), make(chan struct{})
 		go s.watchDrainDeadline(graceful, watched)
-		s.rpc.GracefulStop()
+		// 先撤销物理入口，等 HTTP/2 发送 GOAWAY 并归还连接后再结束 grpc-go 的请求分派。
+		_ = s.listener.Close()
+		<-s.serveDone
+		s.transports.Wait()
+		s.rpc.Stop()
 		close(graceful)
 		<-watched
-		<-s.serveDone
 	} else {
 		// 已绑定的 socket 尚未交给 grpc-go，直接归还原监听器。
 		_ = s.listener.Close()

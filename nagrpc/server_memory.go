@@ -5,9 +5,9 @@ import "errors"
 const (
 	MaxManagedMemoryBudgetBytes uint64 = 2 << 30
 	defaultManagedMemoryBudget  uint64 = 768 << 20
-	transportIOBufferBytes             = 32 << 10
 	connectionFixedBytes        uint64 = 16 << 10
 	connectionResetBytes        uint64 = 8 << 10
+	transportResetStateBytes    uint64 = 128
 	transportStreamStateBytes   uint64 = 1 << 10
 	rpcFixedBytes               uint64 = 8 << 10
 )
@@ -21,8 +21,12 @@ var ErrServerMemoryBudget = errors.New("nagrpc: configured server exceeds manage
 func managedMemoryBytes(config ServerConfig) uint64 {
 	// HTTP/2 流可先分配传输状态，再接受业务准入，按公布数量独立计费。
 	streams := uint64(config.HTTP2.MaxConcurrentStreams)
-	perConnection := connectionFixedBytes + connectionResetBytes + 2*transportIOBufferBytes +
-		uint64(config.HTTP2.InitialConnectionWindowBytes) + uint64(config.HTTP2.HeaderTableBytes) +
+	h2 := config.HTTP2
+	resetRecords := max(h2.MaxPendingAcceptResetStreams, defaultHTTP2ResetLimit) +
+		max(h2.MaxLocalErrorResetStreams, defaultHTTP2ResetLimit) - 2*defaultHTTP2ResetLimit
+	// HTTP/2 创建连接时已向对端开放 65535 字节，较低目标只在这部分额度实际消耗后生效。
+	perConnection := connectionFixedBytes + connectionResetBytes + uint64(h2.MaxSendBufferSize) +
+		uint64(resetRecords)*transportResetStateBytes + uint64(max(h2.InitialConnectionWindowBytes, 65_535)) + uint64(h2.HeaderTableBytes) +
 		streams*transportStreamStateBytes
 	perRPC := rpcFixedBytes + uint64(config.HTTP2.InitialStreamWindowBytes) + uint64(config.HTTP2.MaxHeaderListBytes)
 	return uint64(config.Connections.MaxOpen)*perConnection +

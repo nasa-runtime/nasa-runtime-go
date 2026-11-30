@@ -1,4 +1,4 @@
-package napp
+package http2server
 
 import (
 	"io"
@@ -14,6 +14,15 @@ type http2SendBufferWriter struct {
 	http.ResponseWriter
 	limit   int
 	pending int
+}
+
+// LimitSendBuffer 业务作用：对当前 HTTP/2 处理链的每条响应流应用独立发送额度。
+// 参数说明：
+// - next：原 HTTP/2 处理链。
+// - limit：已经校验为正数的待发送正文上限。
+// 返回：保留原响应能力且负责同步发送背压的处理器。
+func LimitSendBuffer(next http.Handler, limit int) http.Handler {
+	return http2SendBuffer{next: next, limit: limit}
 }
 
 // ServeHTTP 限制单条 HTTP/2 响应流交给传输层的待发送正文。

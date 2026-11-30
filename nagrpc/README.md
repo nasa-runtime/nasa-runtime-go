@@ -97,17 +97,19 @@ if err := server.Activate(ctx); err != nil {
 
 `RPC.StreamIdleTimeout` 默认 5 分钟。完整接收或写出的消息刷新整体空闲时钟，阻塞的读和写各有独立期限。仅客户端流读到 EOF 后，业务可以在绝对期限内继续聚合。之后阻塞的响应写入仍受空闲期限约束。空闲期限到达后解除等待，客户端收到 `DeadlineExceeded`，Handler 可以通过上下文取得空闲原因。
 
-`ServerConfig.Connections` 约束 TCP 接入和连接活动。默认最多同时持有 256 条连接，包括正在握手的连接。握手应在 10 秒内完成。HTTP/2 建立后，30 秒内没有首个 gRPC 请求的连接关闭。已建立的连接持续空闲 5 分钟后由 grpc-go 发送 GOAWAY。已受理的 RPC 保持原执行期限。`Snapshot().OpenConnections` 包含尚未关闭的受管连接。
+`ServerConfig.Connections` 约束 TCP 接入和连接活动。默认最多同时持有 256 条连接，包括正在握手的连接。TLS、HTTP/2 前言和对端首个 SETTINGS 共用 10 秒握手期限。HTTP/2 建立后，30 秒内没有首个 gRPC 请求的连接关闭。已建立的连接持续空闲 5 分钟后发送 GOAWAY。已受理的 RPC 保持原执行期限。`Snapshot().OpenConnections` 包含尚未关闭的受管连接。
 
-`KeepaliveInterval` 和 `KeepaliveTimeout` 默认 30 秒与 10 秒，用于 HTTP/2 PING 和失联判定。`MaxAge` 默认关闭。设置为 1 分钟至 24 小时后，grpc-go 在达到带抖动的年龄时发送 GOAWAY，旧调用最多继续执行 `EvictionGrace`。该宽限默认 15 秒，启用轮转时必须短于监听器整体排干期限。替代连接可在旧连接退出前接续新调用。
+`KeepaliveInterval` 和 `KeepaliveTimeout` 默认 30 秒与 10 秒，用于 HTTP/2 PING 和失联判定。`MaxAge` 默认关闭。设置为 1 分钟至 24 小时后，监听器在达到带抖动的年龄时发送 GOAWAY，旧调用最多继续执行 `EvictionGrace`。该宽限默认 15 秒，启用轮转时必须短于监听器整体排干期限。替代连接可在旧连接退出前接续新调用。
 
 `Connections.TCP` 在协议握手前设置实际 TCP socket。默认启用 TCP_NODELAY，TCP 保活空闲 60 秒、探测间隔 10 秒，最多 3 次未应答探测。`EnableNagle` 可恢复 Nagle 算法。操作系统拒绝所需选项时关闭该连接并归还接入额度。
 
-`ServerConfig.HTTP2` 使用静态流控窗口，默认每流 64 KiB、每连接 1 MiB。连接窗口至少覆盖最多 16 个有效并发流的窗口总和。未压缩请求头列表默认最多 16 KiB，HPACK 动态表默认 4 KiB。grpc-go 使用 16 KiB 的固定帧上限。
+`ServerConfig.HTTP2` 使用静态流控窗口，默认每流 64 KiB、每连接 1 MiB。流窗口支持 1 字节至 1 MiB，连接窗口支持 1 字节至 16 MiB，并至少覆盖最多 16 个有效并发流的窗口总和。连接目标低于协议初始的 65535 字节时，监听在对端消耗初始额度后按配置补充。未压缩请求头列表默认 16 KiB，达到额度时在路由前拒绝。HPACK 动态表默认 4 KiB。
+
+`MaxFrameSize` 限制接收帧大小，范围 16384 至 65535 字节，缺省 16384。`MaxSendBufferSize` 限制每条流待交给 HTTP/2 的正文，范围 1 至 1048576 字节，缺省 65536。对端流控额度耗尽时写入继续受该窗口约束。`MaxPendingAcceptResetStreams` 和 `MaxLocalErrorResetStreams` 分别限制接纳前取消与本端协议错误复位。两项范围均为 1 至 1024，各自缺省 20，超过每连接的对应额度时发送 GOAWAY。
 
 `HTTP2.Control` 限制入站 SETTINGS、PING 和 RST_STREAM。默认单连接每秒 100 帧、突发 200 帧，全部连接合计每秒 10000 帧、突发 20000 帧。明文和 TLS 使用同一规则。超出任一级额度时关闭当前连接，监听器继续接入。
 
-`ManagedMemoryBudgetBytes` 默认 768 MiB，最高 2 GiB。计划按连接、HTTP/2 窗口、固定读写缓冲、流、在途 RPC 和共享消息额度计算配置权重。权重超过预算的 75% 时在绑定前拒绝，余量留给分配器及其它协议状态。`plan.ManagedMemoryBytes()` 返回冻结的配置权重，运行时内存观测由宿主负责。
+`ManagedMemoryBudgetBytes` 默认 768 MiB，最高 2 GiB。计划按连接、HTTP/2 窗口、发送缓冲、复位记录、流、在途 RPC 和共享消息额度计算配置权重。权重超过预算的 75% 时在绑定前拒绝，余量留给分配器及其它协议状态。`plan.ManagedMemoryBytes()` 返回冻结的配置权重，运行时内存观测由宿主负责。
 
 `server.StopAdmission()` 关闭新 RPC、撤销健康资格并启动排干。已经进入的业务继续运行，健康订阅随健康资格撤销退出。默认排干期限为 20 秒，到期后取消传输并关闭仍在握手的 TCP 连接。`server.Wait(ctx)` 等待监听器、RPC 与处理器实际退出。等待取消后可用新的上下文继续等待同一服务。`Snapshot()` 的在途数包含正在退出的处理器，`Forced` 表示排干期限已触发传输取消。
 

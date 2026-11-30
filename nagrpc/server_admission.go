@@ -27,15 +27,18 @@ const (
 )
 
 type callReservation struct {
-	owner        *serverState
-	connection   *acceptedConnection
-	method       *methodAdmission
-	cancel       context.CancelFunc
-	stream       *streamMessageBudget
-	stage        callStage
-	receiveBytes uint64
-	sendBytes    uint64
-	decodedBytes int
+	owner             *serverState
+	connection        *acceptedConnection
+	method            *methodAdmission
+	cancel            context.CancelFunc
+	stream            *streamMessageBudget
+	stage             callStage
+	receiveBytes      uint64
+	sendBytes         uint64
+	decodedBytes      int
+	context           context.Context
+	transportBody     *grpcRequestBody
+	transportResponse *grpcResponseWriter
 }
 
 type callReservationKey struct{}

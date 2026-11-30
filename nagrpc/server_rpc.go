@@ -80,6 +80,7 @@ func (s *serverState) streamRPC(service any, stream grpc.ServerStream, info *grp
 		ServerStream:  stream,
 		reservation:   reservation,
 		pauseAfterEOF: info.IsClientStream && !info.IsServerStream,
+		singleRequest: !info.IsClientStream,
 	})
 	if expired := callContextError(ctx); expired != nil {
 		return expired

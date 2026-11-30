@@ -5,8 +5,6 @@ import (
 	"net"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/stats"
 )
 
@@ -38,6 +36,22 @@ type acceptedConnection struct {
 }
 
 type acceptedConnectionKey struct{}
+
+type grpcAdmittedContext struct {
+	context.Context
+	transport context.Context
+}
+
+// Value 业务作用：把经准入核定的取消、认证和连接身份与 grpc-go 提供的请求元数据同时交给生成服务。
+// 参数说明：
+// - key：原上下文键。
+// 返回：原预约的值优先，元数据及标准 gRPC 请求对象从传输上下文取得。
+func (ctx grpcAdmittedContext) Value(key any) any {
+	if value := ctx.Context.Value(key); value != nil {
+		return value
+	}
+	return ctx.transport.Value(key)
+}
 
 // defaultConnectionLimits 业务作用：为监听器提供保守的 TCP 容量与协议活动边界。
 // 参数说明: 无。
@@ -94,25 +108,6 @@ func (c ConnectionLimits) valid(drain time.Duration) bool {
 	return connection && rotation
 }
 
-// connectionOptions 业务作用：把冻结的连接配置交给 grpc-go 的握手、流量和空闲驱逐机制。
-// 参数说明: 无。
-// 返回：握手时长、空闲 GOAWAY 与真实连接和首请求证据的服务端选项。
-func (s *serverState) connectionOptions() []grpc.ServerOption {
-	limits := s.config.Connections
-	return []grpc.ServerOption{
-		grpc.ConnectionTimeout(limits.HandshakeTimeout),
-		grpc.KeepaliveParams(keepalive.ServerParameters{
-			MaxConnectionIdle:     limits.IdleTimeout,
-			MaxConnectionAge:      limits.MaxAge,
-			MaxConnectionAgeGrace: limits.EvictionGrace,
-			Time:                  limits.KeepaliveInterval,
-			Timeout:               limits.KeepaliveTimeout,
-		}),
-		grpc.StatsHandler(s),
-		grpc.InTapHandle(s.checkTransportAdmission),
-	}
-}
-
 // registerConnection 业务作用：在状态锁内登记真实 TCP 所有权，在启动握手前复验容量与开放资格。
 // 参数说明：
 // - connection：底层监听器实际接受的 TCP 连接。
@@ -152,22 +147,32 @@ func (c *acceptedConnection) Close() error {
 	return err
 }
 
-// TagConn 业务作用：确认 gRPC 已实际完成握手，为同一原 TCP 连接开始首请求计时。
+// markConnectionReady 业务作用：确认对端已经发送合法 HTTP/2 SETTINGS，为同一 TCP 连接启动首请求计时。
 // 参数说明：
-// - ctx：真实连接的 gRPC 传输上下文。
-// - tag：同一连接由传输交付的地址身份。
-// 返回：携带原连接所有权的上下文，已退出连接不会恢复准入。
-func (s *serverState) TagConn(ctx context.Context, tag *stats.ConnTagInfo) context.Context {
+// - connection：仍由当前监听器持有的真实 TCP 连接。
+// 返回：完成握手后开启首请求窗口，已退出连接不能重新获得准入。
+func (s *serverState) markConnectionReady(connection *acceptedConnection) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	connection := s.connections[tag.RemoteAddr]
-	if connection == nil || s.phase != Running {
-		return ctx
+	// 并发停机可能已经撤销本连接资格，晚到的握手不能解除套接字期限。
+	if s.phase != Running || s.connections[connection.address] != connection {
+		return net.ErrClosed
+	}
+	if err := connection.SetDeadline(time.Time{}); err != nil {
+		return err
 	}
 	budget := s.config.Connections.FirstRequestTimeout
 	connection.firstRequestDue = time.Now().Add(budget)
 	connection.firstRequestTimer = time.AfterFunc(budget, connection.expireFirstRequest)
-	return context.WithValue(ctx, acceptedConnectionKey{}, connection)
+	return nil
+}
+
+// TagConn 业务作用：保持真实连接上下文穿过 grpc-go 的请求级传输。
+// 参数说明：
+// - ctx：携带原 TCP 连接所有权的上下文。
+// 返回：原上下文，首请求计时由实际 HTTP/2 握手确认。
+func (s *serverState) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
 }
 
 // HandleConn 业务作用：保留 grpc-go 的连接观测入口，连接退役以实际 socket 关闭为准。
@@ -179,8 +184,11 @@ func (s *serverState) HandleConn(context.Context, stats.ConnStats) {
 // TagRPC 业务作用：把原传输连接的上下文原样交给生成业务方法。
 // 参数说明：
 // - ctx：已经经过连接和方法准入的请求上下文。
-// 返回：保留现有事实的上下文，请求观测不再次修改连接计时。
+// 返回：同时保留监听器预约期限和 grpc-go 传输元数据，上下文缺少预约时按原值返回。
 func (s *serverState) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	if reservation, _ := ctx.Value(callReservationKey{}).(*callReservation); reservation != nil {
+		return grpcAdmittedContext{Context: reservation.context, transport: ctx}
+	}
 	return ctx
 }
 

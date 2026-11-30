@@ -2098,7 +2098,9 @@ func (sc *serverConn) scheduleHandler(st *stream, rw *responseWriter, req *http.
 		go sc.runHandler(rw, req, handler)
 		return nil
 	}
-	if len(sc.unstartedHandlers) > int(4*sc.advMaxStreams) {
+	// 队列可同时持有有效流和两类已复位的记录。容量覆盖各自额度，低并发时也能履行已声明的接纳合同。
+	queueLimit := sc.advMaxStreams + sc.srv.config.MaxPendingAcceptResetStreams + sc.srv.config.MaxLocalErrorResetStreams
+	if len(sc.unstartedHandlers) >= int(queueLimit) {
 		return sc.countError("too_many_pending_handlers", ConnectionError(ErrCodeEnhanceYourCalm))
 	}
 	st.waitingForHandler = true

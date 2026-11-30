@@ -28,6 +28,7 @@ type FileConfigRequestStartupResources struct {
 	GroupedCaches      *GroupedCachesPlan
 	MapperCache        *MapperCachePlan
 	Hystrix            *HystrixPlan
+	HTTPGovernance     *HTTPGovernancePlan
 	RedisLeaders       *RedisLeadersPlan
 	RedisSubscriptions *RedisSubscriptionsPlan
 	RedisPipelines     *RedisPipelinesPlan

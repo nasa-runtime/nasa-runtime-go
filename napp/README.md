@@ -650,6 +650,28 @@ HTTP接口自身在原Gate.Admit内只登记短本地责任，离开锁后才执
 
 通过 `AuthorizationOptions.HTTPGovernance` 配置同一授权入口的治理链。非空配置启用请求关联、API 安全缺省头和异常边界，并可选启用 `CORS`、`GzipMinimum`、`RequestDeadline`、`LocalRateLimit` 和 `LoadShed`。通过应用准入后先建立同一授权目录的 W3C 追踪和请求关联，再裁决预检，应用响应头与传输策略，最后在实际认证和业务前检查总期限、客户端令牌及全局并发。预检短路不进入认证和配额。实际处理在收到 504 后仍可继续排干，退出前保留原应用依赖。
 
+从文件装配时，用 `ConfigSnapshot.HTTPGovernancePlan(ctx)` 读取同代的 `server` 声明。把计划的 `Options()` 交给 `AuthorizationOptions.HTTPGovernance`，并把同一计划交给 `FileConfigRequestStartupResources.HTTPGovernance`。现役治理字段变化要求重启，其他字段继续按其发布合同处理。
+
+```yaml
+server:
+  request_deadline_ms: 5000
+  max_inflight_requests: 128
+  overload_retry_after_secs: 1
+  trusted_proxies: [127.0.0.1, 'fd00::/64']
+  rate_limit:
+    enabled: true
+    requests_per_second: 10
+    burst: 20
+  cors:
+    enabled: true
+    allowed_origins: ['https://ui.example']
+  compression:
+    enabled: true
+    min_size_bytes: 1024
+```
+
+`server.enabled: false` 禁用本投影的治理装配。省略时启用关联、安全缺省和异常边界。跨域默认关闭，启用后必须明确来源；默认方法为 GET、POST、PUT、PATCH、DELETE 和 OPTIONS，允许 Content-Type 与 Authorization，预检缓存 600 秒。压缩默认关闭，启用后阈值为 1 至 65535 字节，默认 1024 字节。省略总期限及全局并发上限时不开启相应限制。可信代理列表供同代本地限流使用。
+
 受理计数持续到HTTP正文、全部defer和同步日志实际退出。OAuth与对象provider每次调用都保留真实资源Handle.Use，
 provider错误先收敛到固定失败再进入资源日志，不自动展开其错误正文或执行其错误链方法。
 HTTP对象授权超时或取消之后，仍运行的provider和资源日志继续持有名额及依赖，迟到Permit不会重新放行原请求。

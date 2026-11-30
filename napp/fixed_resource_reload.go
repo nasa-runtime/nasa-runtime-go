@@ -11,6 +11,7 @@ import (
 
 type fixedResourceReloadGuard struct {
 	path        string
+	fields      []string
 	declaration any
 	exists      bool
 	materials   []fixedResourceCredential
@@ -119,6 +120,18 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			path:        hystrixConfigPath,
 			declaration: plan.declaration,
 			exists:      plan.exists,
+		})
+	}
+	if plan := resources.HTTPGovernance; plan != nil {
+		if plan.declaration == nil {
+			return nil, ErrHTTPGovernancePlan
+		}
+		// 只冻结当前治理实际消费的字段，避免发布比原应用入口更宽的来源或接流权威。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        httpGovernanceConfigPath,
+			fields:      httpGovernanceFields,
+			declaration: plan.declaration,
+			exists:      len(plan.declaration) != 0,
 		})
 	}
 	if plan := resources.RedisLeaders; plan != nil {
@@ -315,6 +328,15 @@ func (g *fixedResourceReloadGuard) checkDeclaration(ctx context.Context, candida
 	if err != nil {
 		return err
 	}
+	if len(g.fields) != 0 {
+		mapping, valid := node.(map[string]any)
+		if exists && !valid {
+			// 原启动段按对象核对。替换成标量不能被观察为字段缺席并继续发布。
+			return ErrConfigReloadRestartRequired
+		}
+		selected := selectStartupConfigFields(mapping, g.fields)
+		node, exists = selected, len(selected) != 0
+	}
 	if exists != g.exists {
 		return ErrConfigReloadRestartRequired
 	}
@@ -327,6 +349,24 @@ func (g *fixedResourceReloadGuard) checkDeclaration(ctx context.Context, candida
 		return ErrConfigReloadRestartRequired
 	}
 	return nil
+}
+
+// selectStartupConfigFields 选择实际由启动负责的字段。
+//
+// 业务作用：配置比较保留固定输入的缺席与显式值，允许其它业务字段保有自身发布权。
+// 参数说明:
+//   - declaration：已经独立读取的原段对象。
+//   - fields：部署阶段要冻结的固定字段名。
+//
+// 返回：单独的上层对象，内部值来自本次原独立读取。
+func selectStartupConfigFields(declaration map[string]any, fields []string) map[string]any {
+	selected := make(map[string]any, len(fields))
+	for _, name := range fields {
+		if entry, exists := declaration[name]; exists {
+			selected[name] = entry
+		}
+	}
+	return selected
 }
 
 // checkMaterials 业务作用：证明候选实际解析的材料仍与运行资源持有的启动事实一致。

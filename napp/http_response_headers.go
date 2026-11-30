@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"net"
 	"net/http"
+	"slices"
+	"strings"
 )
 
 type httpHeaderPolicyWriter struct {
@@ -141,4 +143,61 @@ func (writer *httpHeaderPolicyWriter) prepare() {
 	}
 	writer.prepared = true
 	writer.apply(writer.Header())
+}
+
+// copyHTTPResponseHeader 用已冻结的 HTTP 元数据建立本次实际响应头。
+//
+// 业务作用：准备或拒绝原响应后，后续业务对其头表的改动不能改变已经选择的发布结果。
+// 参数说明:
+//   - output：待提交状态的实际响应头。
+//   - frozen：该响应选定的独立头表，调用方不得与 output 传入同一头表。
+//
+// 返回：实际响应头持有独立字段值。
+func copyHTTPResponseHeader(output, frozen http.Header) {
+	clear(output)
+	for key, values := range frozen {
+		output[key] = slices.Clone(values)
+	}
+}
+
+// copyHTTPResponseTrailers 在实际实体完成后交付原 trailer 值。
+//
+// 业务作用：只允许提交前声明的命名 trailer 或 Go 的显式 trailer 前缀参与尾部发布。
+// 参数说明:
+//   - output：当前实体的实际响应头表。
+//   - frozen：已经决定最终状态时的原头部声明。
+//   - current：原 handler 退出后可读取的 trailer 值。
+//
+// 返回：为当前原实体追加实际 trailer，不重新发布响应头。
+func copyHTTPResponseTrailers(output, frozen, current http.Header) {
+	for _, declared := range frozen.Values("Trailer") {
+		for name := range strings.SplitSeq(declared, ",") {
+			key := http.CanonicalHeaderKey(strings.TrimSpace(name))
+			if values, found := current[key]; found {
+				output[key] = slices.Clone(values)
+			}
+		}
+	}
+	for key, values := range current {
+		if strings.HasPrefix(key, http.TrailerPrefix) {
+			output[key] = slices.Clone(values)
+		}
+	}
+}
+
+// visibleHTTPHeaderText 检查协议字段能否作为公开 ASCII 文本处理。
+//
+// 业务作用：跨域回显和编码协商都只信任可打印 ASCII 和协议允许的 HTAB。
+// 参数说明:
+//   - value：原 HTTP 字段值。
+//
+// 返回：满足公开文本约定时为 true。
+func visibleHTTPHeaderText(value string) bool {
+	for index := range len(value) {
+		ch := value[index]
+		if (ch < ' ' && ch != '\t') || ch >= 0x7f {
+			return false
+		}
+	}
+	return true
 }

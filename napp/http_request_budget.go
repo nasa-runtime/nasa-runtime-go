@@ -315,11 +315,7 @@ func (writer *httpBudgetWriter) commit(status int) {
 		writer.committed = true
 		_ = writer.transport.SetWriteDeadline(writer.writeDeadline)
 	}
-	header := writer.output.Header()
-	clear(header)
-	for key, values := range writer.header {
-		header[key] = slices.Clone(values)
-	}
+	copyHTTPResponseHeader(writer.output.Header(), writer.header)
 	if status != 0 {
 		writer.output.WriteHeader(status)
 	}
@@ -345,11 +341,7 @@ func (writer *httpBudgetWriter) expireLocked() bool {
 	writer.closed = true
 	if !writer.committed {
 		// 临时 1xx 可能已写入其头，恢复原外层头后才发布固定超时。
-		header := writer.output.Header()
-		clear(header)
-		for key, values := range writer.initialHeader {
-			header[key] = values
-		}
+		copyHTTPResponseHeader(writer.output.Header(), writer.initialHeader)
 		writeHTTPBudgetTimeout(writer.output, writer.transport, writer.closeConn)
 	}
 	return writer.committed

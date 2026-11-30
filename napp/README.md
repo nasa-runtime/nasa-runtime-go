@@ -386,6 +386,12 @@ redis_pipelines:
 
 `HTTPRequestID` 接受单个 1 至 128 字节的 `X-Request-Id`。允许 ASCII 字母、数字、连字符、下划线和点，缺失、重复或非法时生成独立的 128 位标识。原处理链通过 `RequestIDFromContext` 读取已经选择的标识，最终响应带同一 `X-Request-Id`。将入口挂载在跨域预检和总期限外侧可关联预检及超时响应。分布式链路仍通过独立的 W3C `Traceparent` 传播。
 
+## HTTP 响应 gzip
+
+使用 `HTTPGzip` 为指定 HTTP 处理链启用 gzip，配置 0 至 65535 字节的最小明文大小。客户端通过 `Accept-Encoding` 协商，合规的文本、JSON、XML、JavaScript、NDJSON、RSS、Atom 和 SVG 响应可按协商结果编码，缓存按 `Accept-Encoding` 区分。无已知长度的实体达到阈值后开始编码，显式刷新会立即选择传输方式；正常结束时保留已声明的 trailer。
+
+带现有 `Content-Encoding` 或 `Cache-Control: no-transform` 的响应保持原表示。密文及固定密码错误响应由原路由明确声明禁压。范围响应、HEAD、连接接管及无正文状态保留原传输语义。
+
 ## Redis 共享固定窗口配额
 
 `NewRedisRateLimitProvider` 从调用方明确选择的 Redis 客户端和 `RedisRateLimitOptions.Namespace` 建立共享配额。多个副本使用同一物理 Redis、命名空间和主体时共用同一个窗口。`Check` 从首次命中开启窗口，拒绝请求同样计数。超额时携带剩余等待建议。主体应由宿主验证，API 密钥等敏感凭据在调用前应摘要。

@@ -150,10 +150,8 @@ func (policy *HTTPCORS) allowedOrigin(values []string) (string, bool) {
 		return "", false
 	}
 	origin := values[0]
-	for _, ch := range []byte(origin) {
-		if (ch < ' ' && ch != '\t') || ch >= 0x7f {
-			return "", false
-		}
+	if !visibleHTTPHeaderText(origin) {
+		return "", false
 	}
 	_, allowed := policy.origins[origin]
 	return origin, allowed || policy.wildcard

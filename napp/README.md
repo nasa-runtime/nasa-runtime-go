@@ -677,6 +677,12 @@ server:
     min_size_bytes: 1024
 ```
 
+### 应用 HTTP 监听
+
+`NewHTTPServerComponent` 通过 `HTTPServerOptions.AuthorizationOwner` 借用明确的授权目录。组件准备时绑定实际端口，供声明依赖的消费者从 `HTTPServerAddressResource` 读取 `netip.AddrPort`。整组成功启动后才开始处理 HTTP。空 `Host` 使用回环，零 `Port` 由操作系统分配。
+
+`ContextPath` 按完整路径段挂载同一业务目录及探针，原线上请求目标和查询仍可用于密码 AAD 与签名。监听接纳 HTTP/1，缺省最多同时持有 256 条 TCP 连接，请求头读取时限为 10 秒。超过连接上限时在协议解析前关闭新连接。停止先关闭监听和等候请求头的连接，再排干已接纳的请求与物理 TCP 连接。业务接管连接后须关闭原连接，应用以实际关闭为释放依赖的依据。
+
 `server.enabled: false` 禁用本投影的治理装配。省略时启用关联、安全缺省和异常边界。跨域默认关闭，启用后必须明确来源；默认方法为 GET、POST、PUT、PATCH、DELETE 和 OPTIONS，允许 Content-Type 与 Authorization，预检缓存 600 秒。压缩默认关闭，启用后阈值为 1 至 65535 字节，默认 1024 字节。省略总期限及全局并发上限时不开启相应限制。可信代理列表供同代本地限流使用。
 
 受理计数持续到HTTP正文、全部defer和同步日志实际退出。OAuth与对象provider每次调用都保留真实资源Handle.Use，

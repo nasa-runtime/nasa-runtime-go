@@ -10,26 +10,28 @@ import (
 
 // HTTPGovernanceOptions 固定受管授权入口的整条 HTTP 治理链。
 type HTTPGovernanceOptions struct {
-	HealthProbes    bool
-	Trace           bool
-	RequestDeadline time.Duration
-	LocalRateLimit  *LocalRateLimitOptions
-	LoadShed        *HTTPLoadShedOptions
-	CORS            *HTTPCORSOptions
-	GzipMinimum     *uint16
+	HealthProbes     bool
+	Trace            bool
+	RequestBodyLimit int64
+	RequestDeadline  time.Duration
+	LocalRateLimit   *LocalRateLimitOptions
+	LoadShed         *HTTPLoadShedOptions
+	CORS             *HTTPCORSOptions
+	GzipMinimum      *uint16
 
 	configuredUnmatched *naauthz.UnmatchedRoutePolicy
 	policyContextPath   *string
 }
 
 type authorizationHTTPGovernance struct {
-	health   bool
-	trace    bool
-	deadline *HTTPRequestBudget
-	local    *LocalRateLimit
-	load     *HTTPLoadShed
-	cors     *HTTPCORS
-	gzip     *uint16
+	health    bool
+	trace     bool
+	bodyLimit int64
+	deadline  *HTTPRequestBudget
+	local     *LocalRateLimit
+	load      *HTTPLoadShed
+	cors      *HTTPCORS
+	gzip      *uint16
 }
 
 // newAuthorizationHTTPGovernance 在授权目录进入准备前冻结全部治理配置。
@@ -43,7 +45,14 @@ func newAuthorizationHTTPGovernance(options *HTTPGovernanceOptions) (*authorizat
 	if options == nil {
 		return nil, nil
 	}
-	policy := &authorizationHTTPGovernance{health: options.HealthProbes, trace: options.Trace}
+	if options.RequestBodyLimit < 0 {
+		return nil, naweb.ErrRequestBodyLimit
+	}
+	policy := &authorizationHTTPGovernance{
+		health:    options.HealthProbes,
+		trace:     options.Trace,
+		bodyLimit: options.RequestBodyLimit,
+	}
 	var err error
 	if options.RequestDeadline != 0 {
 		policy.deadline, err = NewHTTPRequestBudget(options.RequestDeadline)
@@ -87,6 +96,13 @@ func newAuthorizationHTTPGovernance(options *HTTPGovernanceOptions) (*authorizat
 func (policy *authorizationHTTPGovernance) bind(catalog *naweb.AuthorizedHandler, entry http.Handler) (http.Handler, error) {
 	if policy == nil {
 		return entry, nil
+	}
+	if policy.bodyLimit != 0 {
+		bounded, err := naweb.WithRequestBodyLimit(policy.bodyLimit, entry)
+		if err != nil {
+			return nil, err
+		}
+		entry = bounded
 	}
 	if policy.trace {
 		// 只观察通过外层请求治理的处理，预检和过载等早期响应保留原裁决。

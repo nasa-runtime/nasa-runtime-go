@@ -656,6 +656,8 @@ HTTP接口自身在原Gate.Admit内只登记短本地责任，离开锁后才执
 
 `HTTPGovernanceOptions.Trace` 或 `server.trace` 打开通过外层治理的请求日志，缺省关闭。启用后以 DEBUG 记录处理与退出，以 ERROR 记录原处理返回的 5xx。日志使用固定方法、路由模板和请求 trace ID，响应前取消或连接接管会记录各自的处理结局。日志开关独立于 W3C 追踪传播与跨度采样。
 
+`HTTPGovernanceOptions.RequestBodyLimit` 或 `server.request_body_limit_bytes` 设置缓冲提取器的单次字节上限。由 `naweb.BufferedRequestBody` 提取的正文缺省限为 2 MiB，超限返回 413。提取器在路由原身份与媒体门禁通过后读取业务正文，原始 Body 流、密码信封及幂等处理使用各自的读取合同。
+
 设置 `HTTPGovernanceOptions.HealthProbes` 后，`AuthorizationHTTPResource` 提供 `GET` 与 `HEAD /healthz`、`/readyz`。探针共用框架关联、全局并发和传输治理，跳过业务路由认证与拦截器。在探针处理器内，存活返回空 200，就绪按应用生命周期及关键依赖证据返回空 200 或 503。启用时两个精确路径由探针独占，业务声明冲突会拒绝准备。从文件装配时 `server.health` 缺省开启，显式 `false` 可关闭。
 
 从文件装配时，用 `ConfigSnapshot.HTTPGovernancePlan(ctx)` 读取同代的 `server` 声明。把计划的 `Options()` 交给 `AuthorizationOptions.HTTPGovernance`，并把同一计划交给 `FileConfigRequestStartupResources.HTTPGovernance`。现役治理字段变化要求重启，其他字段继续按其发布合同处理。

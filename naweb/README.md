@@ -147,6 +147,8 @@ Protected只决定覆盖审计及未命中豁免，不自动认证主体，也�
 
 宿主可用 `AuthorizedHandler.TraceTraffic` 包装通过外层治理后的入口。日志按受检模板记录处理过程，未匹配请求使用固定模板缺省。连接接管由实际 HTTP/1 处理者持有，取消与异常沿原传输语义继续传播。
 
+`BufferedRequestBody(fn)` 可直接作为路由的处理函数。它读取完整正文，在上限内才以 `[]byte` 调用 `fn`。缺省上限为 2 MiB，`WithRequestBodyLimit` 可为该入口设置其它正字节上限。已知长度和流入长度超过上限均返回 413。直接读取原始 `http.Request.Body` 的路由可按自身的流式合同处理。
+
 认证层在核实token、签名、issuer、audience和业务claims后，调用ContextWithVerifiedPrincipal(ctx, principal)交付已验证主体。
 本包不解析Authorization、X-Scopes或其它请求头，也不验证token。nil或缺席主体按匿名空scope处理；
 VerifiedPrincipalFromContext返回独立句柄，重赋原句柄或返回值不会改写已交付的主体。

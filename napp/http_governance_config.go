@@ -3,6 +3,7 @@ package napp
 import (
 	"context"
 	"errors"
+	"math"
 	"net/netip"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ var httpGovernanceFields = []string{
 	"enabled",
 	"health",
 	"trace",
+	"request_body_limit_bytes",
 	"context_path",
 	"context-path",
 	"max_inflight_requests",
@@ -43,6 +45,7 @@ type httpGovernanceFileConfig struct {
 	Enabled      *bool                `naml:"enabled"`
 	Health       *bool                `naml:"health"`
 	Trace        *bool                `naml:"trace"`
+	BodyLimit    *uint64              `naml:"request_body_limit_bytes"`
 	ContextPath  *string              `naml:"context_path"`
 	ContextAlias *string              `naml:"context-path"`
 	MaxInFlight  *uint64              `naml:"max_inflight_requests"`
@@ -142,7 +145,7 @@ func strictHTTPGovernanceFields(fields map[string]any) bool {
 		switch name {
 		case "enabled", "health", "trace", "allow_credentials":
 			_, valid = value.(bool)
-		case "max_inflight_requests", "request_deadline_ms":
+		case "max_inflight_requests", "request_deadline_ms", "request_body_limit_bytes":
 			_, valid = configUnsigned(value)
 			valid = valid || value == nil
 		case "overload_retry_after_secs", "max_age_secs", "min_size_bytes", "requests_per_second", "burst":
@@ -200,6 +203,12 @@ func (source httpGovernanceFileConfig) options() (*HTTPGovernanceOptions, error)
 			return nil, ErrHTTPGovernancePlan
 		}
 		*options.configuredUnmatched = policy
+	}
+	if source.BodyLimit != nil {
+		if *source.BodyLimit == 0 || *source.BodyLimit > math.MaxInt64 {
+			return nil, ErrHTTPGovernancePlan
+		}
+		options.RequestBodyLimit = int64(*source.BodyLimit)
 	}
 	if source.Deadline != nil {
 		if *source.Deadline == 0 || *source.Deadline > uint64(nabudget.MaxRequestDuration/time.Millisecond) {

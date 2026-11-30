@@ -1,7 +1,6 @@
 package napp
 
 import (
-	"net/netip"
 	"time"
 
 	consul "nasa/nadisc-consul"
@@ -55,11 +54,9 @@ func (plan *DiscoveryEligibilityPlan) ConsulHTTPRegistration(name string) (*Cons
 			Service:       service,
 		},
 		options: ConsulHTTPRegistrationOptions{
-			ListenerOwner: "web",
-			Registration:  name,
-			Service:       alias,
+			Registration: name,
+			Service:      alias,
 		},
-		readiness: DiscoveryRegistrationReadiness{StartupRequired: true},
 	}
 	if err := file.source.Validate(); err != nil {
 		// 原文件需要独立写入和一致读权威；只声明 API 的发现连接不能取得写入资格。
@@ -118,61 +115,16 @@ func (file *ConsulHTTPRegistrationFilePlan) Component(agent *consul.Agent, catal
 //
 // 返回：单目标字段合法且所属资格可由当前组件交付时为 true。
 func (file *ConsulHTTPRegistrationFilePlan) readTarget(registration map[string]any) bool {
-	var eligibility string
-	for key, value := range registration {
-		var valid bool
-		switch key {
-		case "service_name", "qualifier", "connection_ref", "consul", "monitor_interval_ms", "observation_grace_ms", "deregister_timeout_ms":
-			continue
-		case "nacos":
-			valid = value == nil
-		case "startup_required":
-			file.readiness.StartupRequired, valid = value.(bool)
-		case "readiness_critical":
-			file.readiness.ReadinessCritical, valid = value.(bool)
-		case "listener_ref", "eligibility_ref", "ip", "port":
-			if value == nil {
-				continue
-			}
-			switch key {
-			case "listener_ref":
-				file.options.ListenerOwner, valid = value.(string)
-				valid = valid && validDiscoveryEligibilityName(file.options.ListenerOwner)
-			case "eligibility_ref":
-				eligibility, valid = value.(string)
-				valid = valid && validDiscoveryEligibilityName(eligibility)
-			case "ip":
-				if text, ok := value.(string); ok {
-					ip, err := netip.ParseAddr(text)
-					ip = ip.Unmap()
-					file.options.AdvertiseIP = ip
-					valid = err == nil && !ip.IsUnspecified() && !ip.IsMulticast() && ip.Zone() == ""
-				}
-			case "port":
-				port, numeric := configUnsigned(value)
-				valid = numeric && port > 0 && port <= 65535
-				file.options.AdvertisePort = uint16(port)
-			}
-		case "metadata":
-			var metadata map[string]any
-			metadata, valid = value.(map[string]any)
-			if !valid || len(metadata) > 128 {
-				return false
-			}
-			file.options.Metadata = make(map[string]string, len(metadata))
-			for name, raw := range metadata {
-				text, ok := raw.(string)
-				if !ok || len(name) > 256 || len(text) > 4096 {
-					return false
-				}
-				file.options.Metadata[name] = text
-			}
-		}
-		if !valid {
-			return false
-		}
+	target, valid := readHTTPDiscoveryFileTarget(registration, "consul")
+	if !valid {
+		return false
 	}
-	return eligibility == "" || eligibility == file.options.ListenerOwner
+	file.options.ListenerOwner = target.listener
+	file.options.AdvertiseIP = target.ip
+	file.options.AdvertisePort = target.port
+	file.options.Metadata = target.metadata
+	file.readiness = target.readiness
+	return true
 }
 
 // readTiming 绑定原 Consul 检查及同一连接的服务回查时限。
@@ -260,16 +212,11 @@ func (file *ConsulHTTPRegistrationFilePlan) readTiming(registration, connection 
 		return false
 	}
 	for _, field := range fields {
-		value, exists := field.node[field.name]
-		if !exists && field.fallback != 0 {
-			*field.target = field.fallback
-			continue
-		}
-		millis, numeric := configUnsigned(value)
-		if !numeric || millis == 0 || millis > uint64(24*time.Hour/time.Millisecond) {
+		duration, valid := discoveryRegistrationDuration(field.node, field.name, field.fallback)
+		if !valid {
 			return false
 		}
-		*field.target = time.Duration(millis) * time.Millisecond
+		*field.target = duration
 	}
 	return freezeConsulHTTPRegistrationTiming(&file.options)
 }

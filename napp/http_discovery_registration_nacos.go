@@ -37,6 +37,9 @@ type NacosHTTPRegistrationOptions struct {
 	ObservationGrace          time.Duration
 	DeregisterTimeout         time.Duration
 	RenewalInterval           time.Duration
+
+	exactWeight       bool
+	expectedReadiness *DiscoveryRegistrationReadiness
 }
 
 type nacosHTTPRegistrationOwner struct {
@@ -117,12 +120,12 @@ func freezeNacosHTTPRegistrationTiming(options *NacosHTTPRegistrationOptions) bo
 	values := []*time.Duration{
 		&options.MonitorInterval, &options.MonitorTimeout, &options.ObservationGrace, &options.DeregisterTimeout,
 	}
-	maximum := [...]time.Duration{24 * time.Hour, time.Hour, 24 * time.Hour, 24 * time.Hour}
+	maximum := 24 * time.Hour
 	for index, fallback := range [...]time.Duration{5 * time.Second, 3 * time.Second, 15 * time.Second, 3 * time.Second} {
 		if *values[index] == 0 {
 			*values[index] = fallback
 		}
-		if *values[index] < time.Millisecond || *values[index] > maximum[index] || *values[index]%time.Millisecond != 0 {
+		if *values[index] < time.Millisecond || *values[index] > maximum || *values[index]%time.Millisecond != 0 {
 			return false
 		}
 	}
@@ -163,8 +166,8 @@ func (owner *nacosHTTPRegistrationOwner) prepare(ctx context.Context, scope *Sco
 func (owner *nacosHTTPRegistrationOwner) bind(listener *httpServerInfo, source *DiscoveryEligibility) error {
 	options := owner.options
 	signals := source.managed[options.Registration]
-	if signals == nil {
-		// 只有同一资格目录已声明的目标能发布远端证据和登记原监听。
+	if signals == nil || options.expectedReadiness != nil && signals.policy != *options.expectedReadiness {
+		// 同一资格目录必须持有原目标和就绪策略，不能借其它目标或放宽策略绕过确认。
 		return ErrNacosHTTPRegistration
 	}
 	member, err := owner.client.NewOwnedRegistration(nanacos.OwnedRegistrationOptions{
@@ -174,7 +177,8 @@ func (owner *nacosHTTPRegistrationOwner) bind(listener *httpServerInfo, source *
 			Metadata: options.Metadata,
 			Weight:   options.Weight,
 		},
-		Persistent: options.Persistent,
+		Persistent:  options.Persistent,
+		ExactWeight: options.exactWeight,
 	})
 	if err != nil {
 		return errors.Join(ErrNacosHTTPRegistration, err)

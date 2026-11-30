@@ -1,0 +1,205 @@
+package napp
+
+import (
+	"math"
+	"time"
+
+	"nasa/nanacos"
+)
+
+// NacosHTTPRegistrationFilePlan 固定同代文件中的 Nacos 注册、客户端作用域及就绪策略。
+type NacosHTTPRegistrationFilePlan struct {
+	qualifier string
+	source    nanacos.RegistrationSource
+	options   NacosHTTPRegistrationOptions
+	readiness DiscoveryRegistrationReadiness
+}
+
+// NacosHTTPRegistration 业务作用：把同一启动文件中的后端别名、实际监听和注册属性冻结为可写计划。
+// 参数说明：
+// - name：原 discovery.registrations 内的精确目标名称。
+// 返回：保持原服务及命名作用域的独立计划。禁用、歧义或不适用于当前监听的声明拒绝。
+func (plan *DiscoveryEligibilityPlan) NacosHTTPRegistration(name string) (*NacosHTTPRegistrationFilePlan, error) {
+	if plan == nil || plan.options == nil || !validDiscoveryEligibilityName(name) {
+		return nil, ErrNacosHTTPRegistration
+	}
+	fields, _ := plan.declaration.(map[string]any)
+	registrations, _ := fields["registrations"].(map[string]any)
+	registration, exists := registrations[name].(map[string]any)
+	qualifier, valid := discoveryRegistrationQualifier(registration)
+	if !exists || !valid {
+		return nil, ErrNacosHTTPRegistration
+	}
+	connections, _ := fields["connections"].(map[string]any)
+	connection, _ := connections[qualifier].(map[string]any)
+	if connection["provider"] != "nacos" {
+		return nil, ErrNacosHTTPRegistration
+	}
+	target, valid := readHTTPDiscoveryFileTarget(registration, "nacos")
+	if !valid {
+		return nil, ErrNacosHTTPRegistration
+	}
+	file := &NacosHTTPRegistrationFilePlan{
+		qualifier: qualifier,
+		readiness: target.readiness,
+		options: NacosHTTPRegistrationOptions{
+			ListenerOwner: target.listener,
+			Registration:  name,
+			AdvertiseIP:   target.ip,
+			AdvertisePort: target.port,
+			Metadata:      target.metadata,
+		},
+	}
+	if !file.readInstance(registration["nacos"]) || !file.readConnection(registration, connection) || !file.readTiming(registration, connection) {
+		return nil, ErrNacosHTTPRegistration
+	}
+	return file, nil
+}
+
+// Registration 业务作用：交付同一文件资格目录准备所需的本地注册目标及原连接引用。
+// 参数说明: 无。
+// 返回：原目标、连接 qualifier 和不可变就绪策略，空计划交付零值。
+func (file *NacosHTTPRegistrationFilePlan) Registration() (string, string, DiscoveryRegistrationReadiness) {
+	if file == nil {
+		return "", "", DiscoveryRegistrationReadiness{}
+	}
+	return file.options.Registration, file.qualifier, file.readiness
+}
+
+// Component 业务作用：只有与启动文件使用相同真实 Nacos 权威的客户端才能装配注册职责。
+// 参数说明：
+// - client：由宿主供应凭据及信任配置的实际命名客户端。
+// - eligibilityOwner：同一应用准备原资格目录的组件，空值使用 discovery。
+// 返回：可加入应用的监督组件；端点、命名作用域或期限不同则拒绝，不访问后端。
+func (file *NacosHTTPRegistrationFilePlan) Component(client *nanacos.Client, eligibilityOwner string) (Component, error) {
+	if file == nil || !client.MatchesRegistrationSource(file.source) {
+		// 客户端不能借同名服务跨 namespace、group、cluster 或不同服务器取得文件写入权。
+		return Component{}, ErrNacosHTTPRegistration
+	}
+	if eligibilityOwner == "" {
+		eligibilityOwner = "discovery"
+	}
+	options := file.options
+	options.DiscoveryEligibilityOwner = eligibilityOwner
+	options.expectedReadiness = &file.readiness
+	return NewNacosHTTPRegistrationComponent(client, options)
+}
+
+// readInstance 业务作用：按原 Nacos 注册能力保存临时或持久属性、集群和实际权重。
+// 参数说明：
+// - raw：当前注册目标的 Nacos 专用配置，省略时使用临时实例默认值。
+// 返回：严格识别各协议字段且完整验证时为 true。
+func (file *NacosHTTPRegistrationFilePlan) readInstance(raw any) bool {
+	file.source.Cluster = "DEFAULT"
+	if raw == nil {
+		return true
+	}
+	fields, valid := raw.(map[string]any)
+	if !valid {
+		return false
+	}
+	for key, value := range fields {
+		switch key {
+		case "cluster_name":
+			cluster, valid := value.(string)
+			if !valid || cluster == "" {
+				return false
+			}
+			file.source.Cluster = cluster
+		case "ephemeral":
+			ephemeral, valid := value.(bool)
+			if !valid {
+				return false
+			}
+			file.options.Persistent = !ephemeral
+		case "weight":
+			weight, valid := value.(float64)
+			if !valid {
+				numeric, integer := configUnsigned(value)
+				if !integer {
+					return false
+				}
+				weight = float64(numeric)
+			}
+			if weight < 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
+				return false
+			}
+			file.options.Weight = weight
+			file.options.exactWeight = true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// readConnection 业务作用：解析该 qualifier 内的原服务别名，并核对连接是否限制注册集群。
+// 参数说明：
+// - registration：含原服务别名的注册声明。
+// - connection：同代目录中该注册选择的 Nacos 连接。
+// 返回：实际目标服务和固定作用域均可表示时为 true。
+func (file *NacosHTTPRegistrationFilePlan) readConnection(registration, connection map[string]any) bool {
+	backend, _ := connection["nacos"].(map[string]any)
+	services, _ := backend["services"].(map[string]any)
+	alias, _ := registration["service_name"].(string)
+	binding, _ := services[alias].(map[string]any)
+	for key, raw := range binding {
+		value, valid := raw.(string)
+		switch key {
+		case "name":
+			if !valid || value == "" {
+				return false
+			}
+			file.source.Service = value
+		case "cluster":
+			if raw != nil && (!valid || value != file.source.Cluster) {
+				// 文件实例的 cluster 与同一绑定的发现过滤不一致，无法核对同一注册。
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	for key, dest := range map[string]*string{
+		"server_addr": &file.source.Endpoint,
+		"namespace":   &file.source.Namespace,
+		"group":       &file.source.Group,
+	} {
+		if raw, exists := backend[key]; exists {
+			value, valid := raw.(string)
+			if !valid {
+				return false
+			}
+			*dest = value
+		}
+	}
+	if raw, exists := backend["group"]; exists && raw == "" {
+		return false
+	}
+	file.options.Service = file.source.Service
+	return true
+}
+
+// readTiming 业务作用：把原连接期限和原注册观察策略实际交付同一监督，不因缺席字段延长请求。
+// 参数说明：
+// - registration：含原观察和摘流策略的单一注册目标。
+// - connection：含后端请求预算的同一连接。
+// 返回：各时间值及权威合同合法并可运行时为 true。
+func (file *NacosHTTPRegistrationFilePlan) readTiming(registration, connection map[string]any) bool {
+	var valid bool
+	file.options.MonitorTimeout, valid = discoveryRegistrationDuration(connection, "request_timeout_ms", 3*time.Second)
+	if !valid {
+		return false
+	}
+	file.source.Timeout = file.options.MonitorTimeout
+	file.options.MonitorInterval, valid = discoveryRegistrationDuration(registration, "monitor_interval_ms", 5*time.Second)
+	if !valid {
+		return false
+	}
+	file.options.ObservationGrace, valid = discoveryRegistrationDuration(registration, "observation_grace_ms", 15*time.Second)
+	if !valid {
+		return false
+	}
+	file.options.DeregisterTimeout, valid = discoveryRegistrationDuration(registration, "deregister_timeout_ms", 3*time.Second)
+	return valid && file.source.Validate() == nil && freezeNacosHTTPRegistrationTiming(&file.options)
+}

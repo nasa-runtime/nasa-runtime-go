@@ -34,9 +34,10 @@ const (
 
 // OwnedRegistrationOptions 将服务、具体实例与持久性冻结为一个受管注册。
 type OwnedRegistrationOptions struct {
-	Service    string
-	Instance   Registration
-	Persistent bool
+	Service     string
+	Instance    Registration
+	Persistent  bool
+	ExactWeight bool // 为 true 时保留显式声明的零权重。
 }
 
 // OwnedRegistration 固定命名权威、实例身份与一次运行期的随机归属。
@@ -90,6 +91,9 @@ func (c *Client) NewOwnedRegistration(options OwnedRegistrationOptions) (*OwnedR
 	form, err := c.registrationValues(options.Service, instance)
 	if err != nil {
 		return nil, err
+	}
+	if options.ExactWeight && instance.Weight == 0 {
+		form.Set("weight", "0")
 	}
 	form.Set("ephemeral", strconv.FormatBool(!options.Persistent))
 	return &OwnedRegistration{

@@ -135,7 +135,7 @@ func NewAuthShortCircuit(status int, header http.Header, body []byte) (AuthOutco
 
 // NewEncryptedAuthShortCircuit 固定由同一原密码路由加密的身份短路响应。
 //
-// 业务作用：结构化正文只在原请求通过认证解密、重放检查和响应密钥验证后发布。
+// 业务作用：结构化正文交由同一路由执行已声明的密码方向、密钥及重放策略。
 // 参数说明:
 //   - status：原协议支持加密的最终 HTTP 状态。
 //   - header：已确定的有限响应字段。

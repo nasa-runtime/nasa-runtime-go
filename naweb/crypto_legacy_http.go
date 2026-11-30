@@ -257,7 +257,7 @@ func (policy legacyCryptoRoute) prepare(route Route, stats *cryptoRouteMetrics, 
 	}
 	var handler http.Handler = http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if policy.disable != nil {
-			// 只有进入原授权链之后才核对可信入口，条件不改变其它请求的加密方向。
+			// 已授权业务与受控短路都必须验证原入口证明，条件不能改变其它请求的加密方向。
 			plain, err := policy.disable.evaluate(request)
 			if err != nil {
 				writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
@@ -265,6 +265,15 @@ func (policy legacyCryptoRoute) prepare(route Route, stats *cryptoRouteMetrics, 
 				return
 			}
 			if plain != nil {
+				if short := authCryptoResponse(plain); short != nil {
+					// 本次可信条件已经明确关闭两个密码方向，仍直接结束身份响应，不能运行原业务。
+					if !legacyCryptoCanProceed(plain.Context()) {
+						writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
+						return
+					}
+					short.ServeHTTP(writer, plain)
+					return
+				}
 				stats.serveLegacyHandler(writer, plain, next)
 				return
 			}
@@ -282,16 +291,16 @@ func (policy legacyCryptoRoute) prepare(route Route, stats *cryptoRouteMetrics, 
 	return handler, nil
 }
 
-// serve 在已经授权的 HTTP 路径上执行声明的历史密码方向。
+// serve 在已授权业务或受控身份短路上执行声明的历史密码方向。
 //
 // 业务作用：按声明方向持有实际资源到处理退出，解密路由只交付完整 JSON，独立加密响应保留原明文请求。
 // 参数说明:
 //   - writer：当前网络响应出口。
-//   - request：原已授权 HTTP 请求。
+//   - request：已授权业务请求，或携带本路由私有受控响应的原网络请求。
 //   - stats：本路由的实际处理结果及耗时槽。
 //   - next：原媒体检查及业务链。
 //
-// 返回：成功时执行一次业务，拒绝或响应封装失败时只发送固定公开错误。
+// 返回：成功时交付原业务或受控响应，拒绝或封装失败时只发送固定公开错误。
 func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.Request, stats *cryptoRouteMetrics, next http.Handler) {
 	state := policy.state
 	// 同一请求只读取一次当前协议，轮换后的候选不能替换已经开始处理的响应密钥。
@@ -367,6 +376,9 @@ func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.
 			key:    active,
 			limits: protocol.limits,
 		}
+		if short := authCryptoResponse(request); short != nil {
+			next = short
+		}
 		state.writeLegacyCryptoResponse(writer, request.WithContext(ctx), exchange, stats, next)
 		return
 	}
@@ -409,7 +421,15 @@ func (policy legacyCryptoRoute) serve(writer http.ResponseWriter, request *http.
 		writeLegacyCryptoProblem(writer, http.StatusServiceUnavailable)
 		return
 	}
-	business := cryptoJSONRequest(request, ctx, plaintext)
+	var business *http.Request
+	if short := authCryptoResponse(request); short != nil {
+		// 同请求密钥已经选定，短路只需用其封装响应，销毁不再交给业务的请求明文。
+		clear(plaintext)
+		business = request.WithContext(ctx)
+		next = short
+	} else {
+		business = cryptoJSONRequest(request, ctx, plaintext)
+	}
 	outcome = cryptoMetricSuccess
 	stats.recordDirection(ctx, cryptoMetricDecrypt, outcome, start)
 	if policy.encryptResponse {
@@ -494,13 +514,13 @@ func legacyCryptoHeaderStatus(headers http.Header) int {
 
 // writeLegacyCryptoResponse 隔离并封装需要历史密码响应的业务结果。
 //
-// 业务作用：真实业务完成且 data 封装成功后才发布业务头和状态。
+// 业务作用：完整业务或受控身份结果的 data 封装成功后才发布固定头和状态。
 // 参数说明:
 //   - writer：当前网络响应出口。
 //   - request：已获准且仍受原期限约束的业务请求。
 //   - exchange：持有打开原请求的同一密钥，或独立响应所固定的当前密钥。
 //   - stats：只属于当前路由的业务与加密指标槽。
-//   - next：生成 BaseResponse 的原业务链。
+//   - next：生成 BaseResponse 的原业务链或受控身份响应。
 //
 // 返回：成功发布完整信封；业务异常、超时或封装失败时只发布固定故障。
 func (state *legacyCryptoRuntimeState) writeLegacyCryptoResponse(writer http.ResponseWriter, request *http.Request, exchange *LegacyAESExchange, stats *cryptoRouteMetrics, next http.Handler) {

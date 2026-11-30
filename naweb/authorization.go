@@ -181,7 +181,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 			if route.Bearer != nil || route.Auth.CheckRoute(route.Route.Method, route.Route.Path) != nil {
 				return nil, ErrAuthProviderPolicy
 			}
-			if err := route.Auth.checkEncryptedResponsePolicy(route.Crypto); err != nil {
+			if err := route.Auth.checkEncryptedResponsePolicy(route); err != nil {
 				return nil, err
 			}
 			binding := *route.Auth
@@ -270,10 +270,6 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 			if err != nil {
 				return nil, err
 			}
-			if auth != nil && auth.route.AllowEncryptedShortCircuit {
-				// 保留本路由的实际密码入口，受控响应只完成证明和封装，不进入业务或幂等。
-				secureAuthResponse = handler
-			}
 		}
 		if legacy != nil {
 			cryptoMetric = &cryptoRouteMetrics{
@@ -288,6 +284,10 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 			}
 		}
 		if cryptoMetric != nil {
+			if auth != nil && auth.route.AllowEncryptedShortCircuit {
+				// 保留本路由的实际密码入口，受控响应按原保护策略发布，不进入业务幂等。
+				secureAuthResponse = handler
+			}
 			if state.cryptoMetrics == nil {
 				state.cryptoMetrics = make(map[string]*cryptoRouteMetrics)
 			}

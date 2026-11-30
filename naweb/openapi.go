@@ -130,7 +130,7 @@ func NewOpenAPIPlan(routes []AuthorizedRoute, config OpenAPIConfig) (plan *OpenA
 		}
 		if declared := routes[index].Auth; declared != nil {
 			if routes[index].Bearer != nil || declared.CheckRoute(route.Method, route.Path) != nil ||
-				declared.checkEncryptedResponsePolicy(routes[index].Crypto) != nil {
+				declared.checkEncryptedResponsePolicy(routes[index]) != nil {
 				return nil, ErrOpenAPIInvalid
 			}
 			binding := *declared

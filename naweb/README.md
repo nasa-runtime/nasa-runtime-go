@@ -34,7 +34,9 @@
 
 显式匿名仅在可选路由继续，公共路由跳过提供方。缺失或无效凭据、账户禁用及后端失败按固定类别响应；Fore 兼容错误由路由显式选择。应用可生成有界明文短路响应，原链在授权和业务前结束。请求结束或达到期限时撤销迟到身份，适配器回调实际退出前仍占原来源的容量。
 
-现代密码端点可在 `AuthRoute.AllowEncryptedShortCircuit` 明确允许提供方返回 `NewEncryptedAuthShortCircuit`。启动时同一路由须启用 `ModernCryptoRoute.EncryptResponse` 并声明 `FixedTenant`。请求仍使用原方法、target、密钥、时钟窗口和重放占位；已验证的请求明文不会交给业务。只有同一次请求的密码校验和封装完成后才发布短路结果。没有明确加密资格、密文无效或回执未知时发送固定失败。该能力通过授权目录装配。
+密码端点可在 `AuthRoute.AllowEncryptedShortCircuit` 明确允许提供方返回 `NewEncryptedAuthShortCircuit`。现代协议须启用 `ModernCryptoRoute.EncryptResponse` 并声明 `FixedTenant`，使用原方法、target、密钥、时钟窗口和重放占位。没有明确加密资格、密文无效或回执未知时发送固定失败。该能力通过授权目录装配。
+
+历史协议须在同一路由启用响应加密。双向路由用打开原请求的同一密钥封装短路的 `BaseResponse.data`。独立响应路由固定当前活动密钥。若请求携带宿主授予的入口事实且通过已配置的 `LegacyDisableHeaderCondition`，仍按当前路由策略发送有界明文短路。短路不运行原业务。
 
 通过 `AuthConditionRegistration` 注册可选身份条件，在静态路由用 `ConditionID` 指定。条件在提供方前执行，使用独立授权的请求头和原请求的受限视图。`TrustedIngress()` 读取宿主赋予的可信入口。必需身份可收窄为可选或公开，可选身份可收窄为公开。条件错误、超额或试图提高要求时停止当前请求。其实际执行及排干沿原请求持续。
 

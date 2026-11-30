@@ -146,11 +146,11 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 		return
 	}
 	var business *http.Request
-	if short, ok := request.Context().Value(authCryptoShortCircuitKey{}).(AuthOutcome); ok {
+	if short := authCryptoResponse(request); short != nil {
 		// 短路仍须通过同请求密码和重放门禁，已经证明的请求明文不交给任何处理者。
 		clear(plaintext)
 		business = request.WithContext(ctx)
-		next = http.HandlerFunc(short.writeShortCircuit)
+		next = short
 	} else {
 		business = cryptoJSONRequest(request, ctx, plaintext)
 	}

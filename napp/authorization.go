@@ -21,6 +21,7 @@ const AuthorizationHTTPResource = "authorization_http"
 
 var authorizationPlanFault nalog.EventGate
 var ErrAuthorizationComponent = errors.New("napp: authorization component preparation failed")
+var ErrHTTPUnmatchedPolicy = errors.New("napp: inconsistent HTTP unmatched route policy")
 
 // AuthorizationOptions 固定静态路由、策略及端点密码运行时，OAuth 与对象 provider 从声明的直接依赖借用。
 type AuthorizationOptions struct {
@@ -92,8 +93,13 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 			applicationLogger.Info("authorization component declaration accepted", "operation", "authorization_component_plan_recovered", "suppressed", event.Suppressed, "event_sequence", event.Sequence)
 		}
 	}()
-	if !validResourceName(options.Name) || options.Policies == nil || len(options.Routes) > naauthz.MaxRoutes || options.Unmatched < naauthz.UnmatchedPermit || options.Unmatched > naauthz.UnmatchedDeny {
+	if !validResourceName(options.Name) || options.Policies == nil || len(options.Routes) > naauthz.MaxRoutes {
 		return Component{}, ErrResourceInvalid
+	}
+	// 同一未命中裁决先于路由覆盖和资源发布收敛，冲突不能被另一声明静默覆盖。
+	options.Unmatched, err = resolveHTTPUnmatchedPolicy(options.Unmatched, options.HTTPGovernance)
+	if err != nil {
+		return Component{}, err
 	}
 	registry := *options.Policies
 	if _, err := registry.Snapshot(); err != nil {
@@ -280,6 +286,37 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		StopAdmission: owner.stop,
 		Drain:         owner.drain,
 	}, nil
+}
+
+// resolveHTTPUnmatchedPolicy 冻结受管授权入口的未命中裁决。
+//
+// 业务作用：对账宿主注入与同代文件授权；双源分歧会阻断组装，防止放行未被实际策略覆盖的受保护路由。
+// 参数说明:
+//   - injected：宿主明确提供的策略，零表示未注入。
+//   - governance：原治理选项；仅同代文件计划携带第二来源的事实。
+//
+// 返回：唯一或一致的策略。文件装配且两处均无声明时为 permit，纯宿主装配缺少明确策略时拒绝。
+func resolveHTTPUnmatchedPolicy(injected naauthz.UnmatchedRoutePolicy, governance *HTTPGovernanceOptions) (naauthz.UnmatchedRoutePolicy, error) {
+	if injected > naauthz.UnmatchedDeny {
+		return 0, ErrResourceInvalid
+	}
+	if governance == nil || governance.configuredUnmatched == nil {
+		if injected == 0 {
+			return 0, ErrResourceInvalid
+		}
+		return injected, nil
+	}
+	configured := *governance.configuredUnmatched
+	if configured != 0 {
+		if injected != 0 && injected != configured {
+			return 0, ErrHTTPUnmatchedPolicy
+		}
+		return configured, nil
+	}
+	if injected != 0 {
+		return injected, nil
+	}
+	return naauthz.UnmatchedPermit, nil
 }
 
 // prepare 业务作用：固定原应用，实际检查密码占位来源并完成原 HTTP、授权及文档合同后才发布最小资源。

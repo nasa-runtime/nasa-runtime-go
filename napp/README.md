@@ -658,6 +658,8 @@ HTTP接口自身在原Gate.Admit内只登记短本地责任，离开锁后才执
 
 从文件装配时，用 `ConfigSnapshot.HTTPGovernancePlan(ctx)` 读取同代的 `server` 声明。把计划的 `Options()` 交给 `AuthorizationOptions.HTTPGovernance`，并把同一计划交给 `FileConfigRequestStartupResources.HTTPGovernance`。现役治理字段变化要求重启，其他字段继续按其发布合同处理。
 
+`server.authz_unmatched_route` 或其别名 `authz-unmatched-route` 可选 `permit`、`observe` 或 `deny`。宿主也可用 `AuthorizationOptions.Unmatched` 声明。文件装配允许双源一致，两处均省略时使用 `permit`。纯宿主装配须提供明确的 `Unmatched`。`observe` 放行并计入未命中观察，`deny` 要求启动时每条受保护路由均有覆盖，公开路由仍使用明确的公开声明。双源冲突、两种文件键并存或非法文本会拒绝装配。
+
 ```yaml
 server:
   health: true

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"nasa/naauthz"
 	"nasa/nabudget"
 	"nasa/naml"
 	"nasa/naweb"
@@ -25,6 +26,8 @@ var httpGovernanceFields = []string{
 	"trusted_proxies",
 	"compression",
 	"rate_limit",
+	"authz_unmatched_route",
+	"authz-unmatched-route",
 }
 
 // HTTPGovernancePlan 冻结同一配置快照中由授权 HTTP 入口使用的治理声明。
@@ -43,6 +46,8 @@ type httpGovernanceFileConfig struct {
 	Proxies     []string             `naml:"trusted_proxies,optional"`
 	Compression *httpGovernanceGzip  `naml:"compression"`
 	Local       *httpGovernanceLimit `naml:"rate_limit"`
+	Unmatched   *string              `naml:"authz_unmatched_route"`
+	PolicyAlias *string              `naml:"authz-unmatched-route"`
 }
 
 type httpGovernanceCORS struct {
@@ -85,6 +90,12 @@ func (s *ConfigSnapshot) HTTPGovernancePlan(ctx context.Context) (*HTTPGovernanc
 		return nil, ErrHTTPGovernancePlan
 	}
 	declaration := selectStartupConfigFields(fields, httpGovernanceFields)
+	// 两种键指向同一授权裁决；即使一项为 null，也不允许有歧义的双重声明。
+	if _, canonical := declaration["authz_unmatched_route"]; canonical {
+		if _, alias := declaration["authz-unmatched-route"]; alias {
+			return nil, ErrHTTPGovernancePlan
+		}
+	}
 	if !strictHTTPGovernanceFields(declaration) {
 		return nil, ErrHTTPGovernancePlan
 	}
@@ -132,6 +143,9 @@ func strictHTTPGovernanceFields(fields map[string]any) bool {
 			_, valid = configUnsigned(value)
 		case "allowed_methods", "allowed_headers":
 			_, valid = value.(string)
+		case "authz_unmatched_route", "authz-unmatched-route":
+			_, valid = value.(string)
+			valid = valid || value == nil
 		case "allowed_origins", "trusted_proxies":
 			var list []any
 			list, valid = value.([]any)
@@ -158,7 +172,21 @@ func strictHTTPGovernanceFields(fields map[string]any) bool {
 // 参数说明: 无。
 // 返回：可用于新授权入口的选项，明确关闭 server 时返回 nil；非法启用值返回固定错误。
 func (source httpGovernanceFileConfig) options() (*HTTPGovernanceOptions, error) {
-	options := &HTTPGovernanceOptions{HealthProbes: httpGovernanceValue(source.Health, true)}
+	options := &HTTPGovernanceOptions{
+		HealthProbes:        httpGovernanceValue(source.Health, true),
+		configuredUnmatched: new(naauthz.UnmatchedRoutePolicy),
+	}
+	unmatched := source.Unmatched
+	if unmatched == nil {
+		unmatched = source.PolicyAlias
+	}
+	if unmatched != nil {
+		policy, err := naauthz.ParseUnmatchedRoutePolicy(*unmatched)
+		if err != nil {
+			return nil, ErrHTTPGovernancePlan
+		}
+		*options.configuredUnmatched = policy
+	}
 	if source.Deadline != nil {
 		if *source.Deadline == 0 || *source.Deadline > uint64(nabudget.MaxRequestDuration/time.Millisecond) {
 			return nil, ErrHTTPGovernancePlan

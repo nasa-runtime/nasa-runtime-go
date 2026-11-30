@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"time"
 
+	"nasa/naauthz"
 	"nasa/naweb"
 )
 
@@ -15,6 +16,8 @@ type HTTPGovernanceOptions struct {
 	LoadShed        *HTTPLoadShedOptions
 	CORS            *HTTPCORSOptions
 	GzipMinimum     *uint16
+
+	configuredUnmatched *naauthz.UnmatchedRoutePolicy
 }
 
 type authorizationHTTPGovernance struct {

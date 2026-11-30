@@ -9,6 +9,7 @@ import (
 
 // HTTPGovernanceOptions 固定受管授权入口的整条 HTTP 治理链。
 type HTTPGovernanceOptions struct {
+	HealthProbes    bool
 	RequestDeadline time.Duration
 	LocalRateLimit  *LocalRateLimitOptions
 	LoadShed        *HTTPLoadShedOptions
@@ -17,6 +18,7 @@ type HTTPGovernanceOptions struct {
 }
 
 type authorizationHTTPGovernance struct {
+	health   bool
 	deadline *HTTPRequestBudget
 	local    *LocalRateLimit
 	load     *HTTPLoadShed
@@ -35,7 +37,7 @@ func newAuthorizationHTTPGovernance(options *HTTPGovernanceOptions) (*authorizat
 	if options == nil {
 		return nil, nil
 	}
-	policy := &authorizationHTTPGovernance{}
+	policy := &authorizationHTTPGovernance{health: options.HealthProbes}
 	var err error
 	if options.RequestDeadline != 0 {
 		policy.deadline, err = NewHTTPRequestBudget(options.RequestDeadline)
@@ -72,12 +74,13 @@ func newAuthorizationHTTPGovernance(options *HTTPGovernanceOptions) (*authorizat
 //
 // 业务作用：预检在认证之前短路，客户端令牌在全局并发之前裁决，期限覆盖实际授权和 HTTP 响应。
 // 参数说明:
-//   - handler：原应用已核对完整覆盖合同的授权目录。
+//   - catalog：原应用已核对完整覆盖合同的授权目录。
+//   - entry：原授权和框架探针组成的实际入口。
 //
 // 返回：固定内外层的 HTTP 入口；准备失败时不发布候选处理链。
-func (policy *authorizationHTTPGovernance) bind(handler *naweb.AuthorizedHandler) (http.Handler, error) {
+func (policy *authorizationHTTPGovernance) bind(catalog *naweb.AuthorizedHandler, entry http.Handler) (http.Handler, error) {
 	if policy == nil {
-		return handler, nil
+		return entry, nil
 	}
 	var chain []func(http.Handler) (http.Handler, error)
 	// 从业务向外构建，先拒绝的外层不会写内层配额、密码状态或请求正文。
@@ -100,7 +103,7 @@ func (policy *authorizationHTTPGovernance) bind(handler *naweb.AuthorizedHandler
 		chain = append(chain, policy.cors.Middleware)
 	}
 	chain = append(chain, HTTPRequestID)
-	var next http.Handler = handler
+	next := entry
 	for _, wrap := range chain {
 		entry, err := wrap(next)
 		if err != nil {
@@ -109,5 +112,5 @@ func (policy *authorizationHTTPGovernance) bind(handler *naweb.AuthorizedHandler
 		next = entry
 	}
 	// 使用同一受检目录产生路由模板，预检与早期拒绝也沿原服务端追踪传播。
-	return handler.TraceIngress(next)
+	return catalog.TraceIngress(next)
 }

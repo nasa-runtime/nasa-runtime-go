@@ -19,6 +19,7 @@ var ErrHTTPGovernancePlan = errors.New("napp: invalid server HTTP governance con
 
 var httpGovernanceFields = []string{
 	"enabled",
+	"health",
 	"max_inflight_requests",
 	"overload_retry_after_secs",
 	"request_deadline_ms",
@@ -36,6 +37,7 @@ type HTTPGovernancePlan struct {
 
 type httpGovernanceFileConfig struct {
 	Enabled     *bool                `naml:"enabled"`
+	Health      *bool                `naml:"health"`
 	MaxInFlight *uint64              `naml:"max_inflight_requests"`
 	RetryAfter  *uint64              `naml:"overload_retry_after_secs"`
 	Deadline    *uint64              `naml:"request_deadline_ms"`
@@ -123,7 +125,7 @@ func strictHTTPGovernanceFields(fields map[string]any) bool {
 	for name, value := range fields {
 		valid := false
 		switch name {
-		case "enabled", "allow_credentials":
+		case "enabled", "health", "allow_credentials":
 			_, valid = value.(bool)
 		case "max_inflight_requests", "request_deadline_ms":
 			_, valid = configUnsigned(value)
@@ -158,7 +160,7 @@ func strictHTTPGovernanceFields(fields map[string]any) bool {
 // 参数说明: 无。
 // 返回：可用于新授权入口的选项，明确关闭 server 时返回 nil；非法启用值返回固定错误。
 func (source httpGovernanceFileConfig) options() (*HTTPGovernanceOptions, error) {
-	options := &HTTPGovernanceOptions{}
+	options := &HTTPGovernanceOptions{HealthProbes: httpGovernanceValue(source.Health, true)}
 	if source.Deadline != nil {
 		if *source.Deadline == 0 || *source.Deadline > uint64(nabudget.MaxRequestDuration/time.Millisecond) {
 			return nil, ErrHTTPGovernancePlan

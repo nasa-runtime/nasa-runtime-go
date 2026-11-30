@@ -258,6 +258,14 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	if err != nil {
 		return Component{}, err
 	}
+	if governance != nil && governance.health {
+		for _, route := range options.Routes {
+			if reservedHealthPath(route.Route.Path) {
+				// 探针在业务治理之外占有精确模板，启动时拒绝业务声明争抢同一地址。
+				return Component{}, ErrHTTPHealthRoute
+			}
+		}
+	}
 	options.HTTPGovernance = nil
 	owner := &authorizationComponent{
 		options:          options,
@@ -354,7 +362,12 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 	if err != nil {
 		return ErrAuthorizationComponent
 	}
-	entry, err := o.governance.bind(handler)
+	var scoped http.Handler = handler
+	if o.governance != nil && o.governance.health {
+		// 框架探针避开路由认证与业务准入，沿同一入口的关联和全局并发保护。
+		scoped = applicationHTTPHealth{app: o.app.Load(), business: scoped}
+	}
+	entry, err := o.governance.bind(handler, scoped)
 	if err != nil {
 		return err
 	}
@@ -445,6 +458,17 @@ func (o *authorizationComponent) drain(ctx context.Context) error {
 // 返回：未就绪、停止或失效时固定503；已受理请求连同全部defer和同步日志退出前保留组件依赖。
 func (r managedAuthorizationRoute) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	o := r.owner
+	if o.governance != nil && o.governance.health && reservedHealthPath(request.URL.EscapedPath()) {
+		if endpoint := o.endpoint.Load(); endpoint != nil {
+			// 摘流后仍允许观察就绪；不向该请求授予业务依赖或目录访问权。
+			if request.Method != http.MethodGet && request.Method != http.MethodHead {
+				// 保留探针的原方法目录，浏览器预检在处理器外短路时也沿用 Allow。
+				writer.Header().Set("Allow", "GET,HEAD")
+			}
+			endpoint.entry.ServeHTTP(writer, request)
+			return
+		}
+	}
 	if err := o.beginCall(); err != nil {
 		http.Error(writer, "service unavailable", http.StatusServiceUnavailable)
 		return

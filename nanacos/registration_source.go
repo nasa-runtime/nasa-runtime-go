@@ -1,6 +1,7 @@
 package nanacos
 
 import (
+	"crypto/x509"
 	"strings"
 	"time"
 
@@ -17,9 +18,10 @@ type RegistrationSource struct {
 	Timeout          time.Duration
 	MaxInstances     int
 	MaxResponseBytes int
+	RootCAs          *x509.CertPool // 需要匹配受管 TLS 传输实际执行的信任边界。
 }
 
-// MatchesRegistrationSource 业务作用：拒绝将同一文件注册交给端点、作用域、时限或明确预算不同的命名客户端。
+// MatchesRegistrationSource 业务作用：拒绝将同一文件注册交给端点、作用域、时限、预算或实际信任范围不同的客户端。
 // 参数说明：
 // - source：由宿主已冻结的注册来源，服务是文件别名解析后的实际 Nacos 名称。
 // 返回：当前客户端与原地址集合及命名权威的固定字段完全一致时为 true。
@@ -32,7 +34,8 @@ func (c *Client) MatchesRegistrationSource(source RegistrationSource) bool {
 		c.group == scopeDefault(source.Group, "DEFAULT_GROUP") && c.cluster == scopeDefault(source.Cluster, "DEFAULT") &&
 		c.timeout == source.Timeout &&
 		(source.MaxInstances == 0 || c.discoveryLimit == source.MaxInstances && c.registrationLimit == source.MaxInstances) &&
-		(source.MaxResponseBytes == 0 || c.responseLimit == source.MaxResponseBytes)
+		(source.MaxResponseBytes == 0 || c.responseLimit == source.MaxResponseBytes) &&
+		(source.RootCAs == nil || c.http.MatchesOwnedTLSRoots(source.RootCAs))
 }
 
 // Validate 业务作用：在装配远端实例前拒绝歧义来源、写入范围和不受支持的命名协议输入。

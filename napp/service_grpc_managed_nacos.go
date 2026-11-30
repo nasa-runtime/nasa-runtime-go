@@ -64,13 +64,17 @@ func (plan *NacosGRPCRegistrationFilePlan) Registration() (string, string, Disco
 
 // NewClient 业务作用：以固定的命名权威、同代凭据和限额创建注册客户端。
 // 参数说明：
-// - transport：宿主持有的实际 HTTP 客户端及信任配置。
-// 返回：可交给 Bind 的固定客户端，本地构造不访问 Nacos。
+// - transport：宿主持有的实际 HTTP 客户端，须执行文件显式指定的信任根。
+// 返回：可交给 Bind 的固定客户端，本地构造不访问 Nacos，私有信任错配时拒绝。
 func (plan *NacosGRPCRegistrationFilePlan) NewClient(transport *httpclient.Client) (*nanacos.Client, error) {
 	if plan == nil || plan.file == nil {
 		return nil, ErrNacosGRPCRegistration
 	}
-	return plan.file.NewClient(transport)
+	client, err := plan.file.NewClient(transport)
+	if errors.Is(err, ErrNacosHTTPRegistration) {
+		return nil, ErrNacosGRPCRegistration
+	}
+	return client, err
 }
 
 // Bind 业务作用：核验同一配置的固定命名客户端，给 ServiceRunner 交付唯一受管 gRPC 注册。

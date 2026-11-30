@@ -1,6 +1,7 @@
 package httpclient
 
 import (
+	"crypto/x509"
 	"errors"
 	"hash/maphash"
 	"net/http"
@@ -68,6 +69,7 @@ type clientState struct {
 	discovery Discovery
 	observed  *observedSource
 	httpsOnly bool
+	tlsRoots  *x509.CertPool
 	mu        sync.Mutex
 	active    int
 	stopped   bool

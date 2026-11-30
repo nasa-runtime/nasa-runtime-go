@@ -80,10 +80,14 @@ func (file *NacosHTTPRegistrationFilePlan) Registration() (string, string, Disco
 
 // NewClient 业务作用：从同一启动代构造固定命名客户端，将登录材料、读取预算与原地址集合及权限范围绑定。
 // 参数说明：
-// - transport：宿主拥有的 HTTP 传输和服务端信任配置。
+// - transport：宿主拥有的 HTTP 传输，文件声明私有 CA 时须使用相同的独占信任根。
 // 返回：可交回 Component 的原配置客户端。只做本地装配，后续登录与读写共享原请求期限。
 func (file *NacosHTTPRegistrationFilePlan) NewClient(transport *httpclient.Client) (*nanacos.Client, error) {
 	if file == nil {
+		return nil, ErrNacosHTTPRegistration
+	}
+	if roots := file.source.RootCAs; roots != nil && !transport.MatchesOwnedTLSRoots(roots) {
+		// 文件显式指定 CA 时，默认系统根或来源不明的借用传输不能取得该命名客户端的信任权。
 		return nil, ErrNacosHTTPRegistration
 	}
 	maxInstances, maxResponseBytes := file.source.MaxInstances, file.source.MaxResponseBytes
@@ -214,6 +218,13 @@ func (file *NacosHTTPRegistrationFilePlan) readConnection(registration, connecti
 	}
 	if raw, exists := backend["group"]; exists && raw == "" {
 		return false
+	}
+	if raw := backend["ca_pem"]; raw != nil {
+		roots, valid := readNacosCA(raw)
+		if !valid {
+			return false
+		}
+		file.source.RootCAs = roots
 	}
 	if raw, exists := backend["max_instances"]; exists {
 		number, valid := configUnsigned(raw)

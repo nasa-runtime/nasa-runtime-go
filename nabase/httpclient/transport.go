@@ -74,6 +74,14 @@ func NewOwnedHTTPSClient(config Config, transport TransportConfig, roots *x509.C
 	return newOwnedClient(config, transport, nil, nil, tlsConfig, true)
 }
 
+// MatchesOwnedTLSRoots 业务作用：验证文件声明的私有根已交由当前独占传输执行。
+// 参数说明：
+// - roots：原配置要求的完整根集合，调用期间不得修改。
+// 返回：当前私有 TLS 池的根集合一致时为 true。系统根、无根和借入外部传输均不能提供该证明。
+func (c *Client) MatchesOwnedTLSRoots(roots *x509.CertPool) bool {
+	return c != nil && c.state != nil && c.state.tlsRoots != nil && roots != nil && c.state.tlsRoots.Equal(roots)
+}
+
 // clientTLSConfig 业务作用：复制已解析的客户端信任和证书链，防止宿主修改配置后换用其它根或身份。
 // 参数说明：
 // - roots：可选私有根集合，nil 保留标准系统信任。
@@ -151,5 +159,9 @@ func newOwnedClient(config Config, options TransportConfig, discovery Discovery,
 		return nil, err
 	}
 	client.state.owned = transport
+	if tlsConfig != nil {
+		// 传输的私有根在发布前已经复制，后续匹配只读取这份原材料。
+		client.state.tlsRoots = tlsConfig.RootCAs
+	}
 	return client, nil
 }

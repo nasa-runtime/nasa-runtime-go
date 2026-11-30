@@ -654,6 +654,8 @@ HTTP接口自身在原Gate.Admit内只登记短本地责任，离开锁后才执
 
 通过 `AuthorizationOptions.HTTPGovernance` 配置同一授权入口的治理链。非空配置启用请求关联、API 安全缺省头和异常边界，并可选启用 `CORS`、`GzipMinimum`、`RequestDeadline`、`LocalRateLimit` 和 `LoadShed`。通过应用准入后先建立同一授权目录的 W3C 追踪和请求关联，再裁决预检，应用响应头与传输策略，最后在实际认证和业务前检查总期限、客户端令牌及全局并发。预检短路不进入认证和配额。实际处理在收到 504 后仍可继续排干，退出前保留原应用依赖。
 
+`HTTPGovernanceOptions.Trace` 或 `server.trace` 打开通过外层治理的请求日志，缺省关闭。启用后以 DEBUG 记录处理与退出，以 ERROR 记录原处理返回的 5xx。日志使用固定方法、路由模板和请求 trace ID，响应前取消或连接接管会记录各自的处理结局。日志开关独立于 W3C 追踪传播与跨度采样。
+
 设置 `HTTPGovernanceOptions.HealthProbes` 后，`AuthorizationHTTPResource` 提供 `GET` 与 `HEAD /healthz`、`/readyz`。探针共用框架关联、全局并发和传输治理，跳过业务路由认证与拦截器。在探针处理器内，存活返回空 200，就绪按应用生命周期及关键依赖证据返回空 200 或 503。启用时两个精确路径由探针独占，业务声明冲突会拒绝准备。从文件装配时 `server.health` 缺省开启，显式 `false` 可关闭。
 
 从文件装配时，用 `ConfigSnapshot.HTTPGovernancePlan(ctx)` 读取同代的 `server` 声明。把计划的 `Options()` 交给 `AuthorizationOptions.HTTPGovernance`，并把同一计划交给 `FileConfigRequestStartupResources.HTTPGovernance`。现役治理字段变化要求重启，其他字段继续按其发布合同处理。

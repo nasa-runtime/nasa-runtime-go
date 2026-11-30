@@ -145,6 +145,8 @@ Protected只决定覆盖审计及未命中豁免，不自动认证主体，也�
 扫描器的任意URL不进入Observe计数。正常scope拒绝返回固定403 application/problem+json，不回显主体、scope或对象存在性。
 失效授权帧及业务进入前观察到的请求取消返回固定503，不以空策略继续。
 
+宿主可用 `AuthorizedHandler.TraceTraffic` 包装通过外层治理后的入口。日志按受检模板记录处理过程，未匹配请求使用固定模板缺省。连接接管由实际 HTTP/1 处理者持有，取消与异常沿原传输语义继续传播。
+
 认证层在核实token、签名、issuer、audience和业务claims后，调用ContextWithVerifiedPrincipal(ctx, principal)交付已验证主体。
 本包不解析Authorization、X-Scopes或其它请求头，也不验证token。nil或缺席主体按匿名空scope处理；
 VerifiedPrincipalFromContext返回独立句柄，重赋原句柄或返回值不会改写已交付的主体。

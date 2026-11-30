@@ -19,6 +19,7 @@ var ErrHTTPGovernancePlan = errors.New("napp: invalid server HTTP governance con
 var httpGovernanceFields = []string{
 	"enabled",
 	"health",
+	"trace",
 	"context_path",
 	"context-path",
 	"max_inflight_requests",
@@ -41,6 +42,7 @@ type HTTPGovernancePlan struct {
 type httpGovernanceFileConfig struct {
 	Enabled      *bool                `naml:"enabled"`
 	Health       *bool                `naml:"health"`
+	Trace        *bool                `naml:"trace"`
 	ContextPath  *string              `naml:"context_path"`
 	ContextAlias *string              `naml:"context-path"`
 	MaxInFlight  *uint64              `naml:"max_inflight_requests"`
@@ -138,7 +140,7 @@ func strictHTTPGovernanceFields(fields map[string]any) bool {
 	for name, value := range fields {
 		valid := false
 		switch name {
-		case "enabled", "health", "allow_credentials":
+		case "enabled", "health", "trace", "allow_credentials":
 			_, valid = value.(bool)
 		case "max_inflight_requests", "request_deadline_ms":
 			_, valid = configUnsigned(value)
@@ -178,6 +180,7 @@ func strictHTTPGovernanceFields(fields map[string]any) bool {
 func (source httpGovernanceFileConfig) options() (*HTTPGovernanceOptions, error) {
 	options := &HTTPGovernanceOptions{
 		HealthProbes:        httpGovernanceValue(source.Health, true),
+		Trace:               httpGovernanceValue(source.Trace, false),
 		configuredUnmatched: new(naauthz.UnmatchedRoutePolicy),
 	}
 	if source.ContextPath != nil || source.ContextAlias != nil {

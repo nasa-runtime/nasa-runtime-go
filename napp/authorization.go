@@ -111,6 +111,15 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	usesLegacyCrypto := false
 	bearerConditions := false
 	for index := range options.Routes {
+		if declared := options.Routes[index].Auth; declared != nil {
+			route := options.Routes[index].Route
+			// 准备和实际调用沿用原路由已审核的身份来源，宿主重赋句柄不能替换它。
+			if options.Routes[index].Bearer != nil || declared.CheckRoute(route.Method, route.Path) != nil {
+				return Component{}, naweb.ErrAuthProviderPolicy
+			}
+			binding := *declared
+			options.Routes[index].Auth = &binding
+		}
 		if declared := options.Routes[index].Bearer; declared != nil {
 			// 先固定路由专用认证器和条件，实际业务不能沿用宿主随后替换的身份来源。
 			bearer := *declared
@@ -394,7 +403,7 @@ func (o *authorizationComponent) stop() {
 	}
 }
 
-// drain 业务作用：先等待 HTTP、文档和已接纳的 Bearer 条件实际退出，再等待对象 provider 及其日志，保护依赖关闭顺序。
+// drain 业务作用：先等待 HTTP、文档和已接纳的身份回调实际退出，再等待对象 provider 及其日志，保护依赖关闭顺序。
 // 参数说明：
 // - ctx：首次停止确定的应用共享预算，失败重试不延长原调用。
 // 返回：两类责任都真实退出才nil；观察超时保留组件及provider依赖，不关闭借用provider。

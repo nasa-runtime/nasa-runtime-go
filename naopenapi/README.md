@@ -1,6 +1,6 @@
 # naopenapi
 
-从已审核并冻结的静态路由合同生成排序稳定的 OpenAPI 3.1 JSON。导入 `nasa/naopenapi`。业务显式提供请求与响应 schema、query/header 参数、状态码、媒体类型、流式标记和 Bearer 身份要求；生成器不扫描 handler、不猜测 DTO，也不读取文件或网络。
+从已审核并冻结的静态路由合同生成排序稳定的 OpenAPI 3.1 JSON。导入 `nasa/naopenapi`。业务显式提供请求与响应 schema、query/header 参数、状态码、媒体类型、流式标记及 Bearer 或请求头凭据要求。生成器不扫描 handler、不猜测 DTO，也不读取文件或网络。
 
 ## 显式生成
 
@@ -43,7 +43,7 @@ _ = body
 - 请求 schema 必须同时声明 `Consumes`；额外响应 schema 必须声明媒体类型。未提供响应媒体时使用 application/json，缺席 schema 输出空对象，不猜测响应类型。
 - `Streaming` 必须显式提供 `Produces`，输出 `x-streaming: true`。该标记不建立流控制、刷新或关闭能力。
 
-每个文档包含标准 `Problem` schema 及四个问题响应组件。路由默认补充 400/500，显式对应响应优先。`AuthRequired` 路由声明 Bearer security，并把 401/403 固定指向标准问题响应；输入中的额外响应仍须先通过完整检查。该文档声明不代替 Bearer 校验器或 scope 策略。
+每个文档包含标准 `Problem` schema 及四个问题响应组件。路由默认补充 400/500，显式对应响应优先。省略 `Authentication` 时，`AuthRequired` 沿用 Bearer 方案与标准 401/403。声明 `Authentication` 后，空方案表示明确公开，具名方案以 `apiKey` 公布已审核的请求头。可选身份且无后续身份授权要求时增加匿名项。具名方案重复且头名不同时拒绝。身份、授权与业务共同使用一个状态时，文档保留各自的媒体，同一媒体可包含多个 schema。
 
 ## Schema 与容量
 

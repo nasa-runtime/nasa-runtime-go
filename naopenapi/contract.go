@@ -48,6 +48,15 @@ type ResponseContract struct {
 	AdditionalMedia []MediaContract
 }
 
+// AuthenticationContract 描述端点已审核的请求头凭据与实际身份拒绝表示。
+// 空方案表示端点明确公开；AuthRequired 在此合同存在时仅描述后续授权。
+type AuthenticationContract struct {
+	SchemeID       string
+	Header         string
+	AllowAnonymous bool
+	Responses      []ResponseContract
+}
+
 type RouteContract struct {
 	Method                  string
 	Path                    string
@@ -61,6 +70,7 @@ type RouteContract struct {
 	AdditionalResponses     []ResponseContract
 	Streaming               bool
 	AuthRequired            bool
+	Authentication          *AuthenticationContract
 	PreserveMediaParameters bool
 	PlaintextRequestSchema  *SchemaContract
 	PlaintextResponseSchema *SchemaContract

@@ -32,11 +32,12 @@ type AuthRoute struct {
 
 // AuthProviderRegistration 指定固定 provider、其可读字段和实际运行上限。
 type AuthProviderRegistration struct {
-	ID            string
-	Headers       []string
-	MaxConcurrent int
-	Authenticate  AuthProvider
-	Audit         func(AuthRoute) error
+	ID               string
+	Headers          []string
+	CredentialHeader string
+	MaxConcurrent    int
+	Authenticate     AuthProvider
+	Audit            func(AuthRoute) error
 }
 
 // AuthRuntimeOptions 声明完整身份目录和可选缺省来源。
@@ -54,11 +55,12 @@ type AuthRuntime struct {
 }
 
 type authProviderState struct {
-	headers  []string
-	slots    chan struct{}
-	call     AuthProvider
-	audit    func(AuthRoute) error
-	failures [3]nalog.EventGate
+	headers          []string
+	credentialHeader string
+	slots            chan struct{}
+	call             AuthProvider
+	audit            func(AuthRoute) error
+	failures         [3]nalog.EventGate
 }
 
 // AuthBinding 持有一个受检身份路由和同一实际 provider 的执行域。
@@ -178,11 +180,17 @@ func NewAuthRuntime(options AuthRuntimeOptions) (*AuthRuntime, error) {
 		if err != nil {
 			return nil, err
 		}
+		credential := http.CanonicalHeaderKey(declaration.CredentialHeader)
+		// 文档只能公开本来源实际获准读取的凭据头，避免发布未接线的认证合同。
+		if credential != "" && !slices.Contains(headers, credential) {
+			return nil, ErrAuthProviderPolicy
+		}
 		runtime.providers[declaration.ID] = &authProviderState{
-			headers: headers,
-			slots:   make(chan struct{}, declaration.MaxConcurrent),
-			call:    declaration.Authenticate,
-			audit:   declaration.Audit,
+			headers:          headers,
+			credentialHeader: credential,
+			slots:            make(chan struct{}, declaration.MaxConcurrent),
+			call:             declaration.Authenticate,
+			audit:            declaration.Audit,
 		}
 	}
 	if runtime.defaultProviderID != "" && runtime.providers[runtime.defaultProviderID] == nil {
@@ -306,6 +314,25 @@ func (provider *authProviderState) auditRoute(route AuthRoute) (accepted bool) {
 		_ = recover()
 	}()
 	return provider.audit(route) == nil
+}
+
+// CheckRoute 确认本身份绑定仍指向同一次启动审核的 HTTP 路由。
+//
+// 业务作用：防止已获一个路由授权的 provider 或条件被移植到另一条端点。
+// 参数说明:
+//   - method：原目录中的 HTTP 方法，按路由器规则规范成大写。
+//   - pattern：原目录中的路由模板。
+//
+// 返回：身份和方法精确一致时为 nil；不执行审核回调或重新选择来源。
+func (binding *AuthBinding) CheckRoute(method, pattern string) error {
+	if binding == nil || len(method) == 0 || len(method) > 32 || binding.route.Method != strings.ToUpper(method) {
+		return ErrAuthProviderPolicy
+	}
+	declaredMethod, declaredPattern, found := strings.Cut(binding.route.RouteID, " ")
+	if !found || declaredMethod != binding.route.Method || declaredPattern != pattern {
+		return ErrAuthProviderPolicy
+	}
+	return nil
 }
 
 // Middleware 在已匹配入口执行固定身份 provider 后才进入原业务。

@@ -1,6 +1,6 @@
 # naweb
 
-为 `net/http` 和 chi 提供显式路由、媒体类型、RS256 Bearer认证、受检静态路由授权及同目录 OpenAPI 合同。导入 `nasa/naweb`，宿主管理 HTTP server。
+为 `net/http` 和 chi 提供显式路由、媒体类型、RS256 Bearer 与应用身份认证、静态路由授权及同目录 OpenAPI 合同。导入 `nasa/naweb`，宿主管理 HTTP server。
 
 ## 下载与缓存响应头
 
@@ -29,6 +29,8 @@
 宿主若在 `AuthorizedHandler` 外挂载预检、过载等 HTTP 治理，在外侧使用该目录的 `TraceIngress`。短路结果也使用同一目录解析的固定模板，进入授权目录的请求沿用已有服务端跨度。
 
 应用自定义的身份适配器通过 `NewAuthRuntime` 登记稳定来源、可读请求头、实际并发和可选路由审计。对宿主已匹配的路由先调用 `Bind` 冻结来源、要求及错误协议，再用 `AuthBinding.Middleware` 包装该路由的授权及业务入口。provider 只读取同请求的静态路由、原转义路径及显式可读头；业务从 `VerifiedPrincipalFromContext` 和 `AuthKindFromContext` 取得其验证的身份。提供方应负责凭据有效性及外部依赖。
+
+使用 `NewAuthorizedHandler` 或 `napp.NewAuthorizationComponent` 时，将绑定放入 `AuthorizedRoute.Auth`。绑定的 `Method` 与 `RouteID` 必须精确对应规范方法及原模板，例如 `POST /records/{id}`。同一路由只能声明一种身份边界。显式选择 `Auth` 后，该路由独立于应用的缺省 Bearer 来源。实际匹配后先认证，再按该主体与策略裁决 scope、附加准入和业务。未知路径或方法不会执行 provider。
 
 显式匿名仅在可选路由继续，公共路由跳过提供方。缺失或无效凭据、账户禁用及后端失败按固定类别响应；Fore 兼容错误由路由显式选择。应用可生成有界明文短路响应，原链在授权和业务前结束。请求结束或达到期限时撤销迟到身份，适配器回调实际退出前仍占原来源的容量。
 
@@ -261,7 +263,9 @@ _ = policyGeneration
 
 构造授权 handler 时，先用准备阶段捕获的策略帧验证完整文档，再准备媒体及安装覆盖。读取 `OpenAPIDocument()` 时，重新从原策略域捕获一次完整快照；文档身份标记为静态 `Protected` 或该帧存在显式 scope 策略，返回的 `policyGeneration` 标识这一帧。随后策略更新不改写已经返回的文档；下一次读取使用新帧。公开句柄重赋、原输入修改或日志期间的策略更新不会让本次结果混用材料。
 
-该身份标记描述声明及 scope 要求，不证明 Bearer 已安装或 token 必需；原认证头缺席、可信上游主体和授权裁决语义保持前述合同。文档不安装认证、验证 DTO 或开放业务路由。新策略可能增加 security 与标准响应并超过原输出预算，此时读取明确失败，不交付部分文档或以旧文档冒充新代次。未启用计划返回 `ErrOpenAPIUnavailable`。
+通用 provider 路由启用文档时，须在 `AuthProviderRegistration.CredentialHeader` 显式声明一个已允许读取的实际凭据头。文档以 `authProvider.<ID>` 公布同一头凭据及实际 JSON 失败；Fore 响应与同状态业务响应可在相同媒体下分别保留 schema。条件允许收窄的路由在 scope 未要求身份时公布匿名选项。应用自定义的短路报文可用 `AdditionalResponses` 显式声明。文档计划会拒绝 provider、条件、错误协议或原模板不一致的目录。
+
+Bearer 路由的身份标记描述静态声明和 scope 要求。新策略可能增加 security 与标准响应并超过原输出预算，此时读取明确失败。未启用计划返回 `ErrOpenAPIUnavailable`。
 
 本层不自动注册文档 URL，不扫描外部 router 或动态端点。宿主显式调用 `Document.Bytes()`、决定访问权限并安排 HTTP 输出。需要应用阶段与依赖排干时，使用 [napp](../napp/README.md) 的 `AuthorizationOptions.OpenAPI` 和最小文档资源。文档生成是同步工作，日志结束前仍未返回；宿主限制总在途生成数。计划准备 INFO、非法计划有限 ERROR；文档完成 INFO、失败有限 WARN、恢复 INFO 汇总抑制数，不记录路由、schema、业务默认值或错误正文。
 

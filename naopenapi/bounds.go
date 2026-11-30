@@ -30,11 +30,18 @@ func preflight(title, version string, routes []RouteContract, limits Limits) err
 	}
 	parameters, responses := 0, 0
 	for _, route := range routes {
-		if len(route.Parameters) > 256 || len(route.AdditionalResponses) > 500 {
+		var authenticationResponses []ResponseContract
+		if auth := route.Authentication; auth != nil {
+			if !chargeText(auth.SchemeID, 128, &remaining) || !chargeText(auth.Header, 128, &remaining) {
+				return ErrCapacity
+			}
+			authenticationResponses = auth.Responses
+		}
+		if len(route.Parameters) > 256 || len(route.AdditionalResponses) > 500 || len(authenticationResponses) > 16 {
 			return ErrCapacity
 		}
 		parameters += len(route.Parameters)
-		responses += len(route.AdditionalResponses) + 1
+		responses += len(route.AdditionalResponses) + len(authenticationResponses) + 1
 		if parameters > limits.MaxParameters || responses > limits.MaxResponses {
 			return ErrCapacity
 		}
@@ -56,21 +63,37 @@ func preflight(title, version string, routes []RouteContract, limits Limits) err
 				return ErrCapacity
 			}
 		}
-		for _, response := range route.AdditionalResponses {
-			if !chargeText(response.Description, 4096, &remaining) || response.MediaType != nil && !chargeText(*response.MediaType, 255, &remaining) || response.Schema != nil && !chargeSchema(*response.Schema, &remaining) {
-				return ErrCapacity
-			}
-			if len(response.AdditionalMedia) > 16 {
-				return ErrCapacity
-			}
-			for _, alternate := range response.AdditionalMedia {
-				if !chargeText(alternate.MediaType, 255, &remaining) || (alternate.Schema != nil && !chargeSchema(*alternate.Schema, &remaining)) {
-					return ErrCapacity
-				}
-			}
+		if !chargeResponses(route.AdditionalResponses, &remaining) || !chargeResponses(authenticationResponses, &remaining) {
+			return ErrCapacity
 		}
 	}
 	return nil
+}
+
+// chargeResponses 保留响应描述及原 schema 的输入预算。
+//
+// 业务作用：身份和业务响应共用相同的字节边界，重复媒体也消耗原文额度。
+// 参数说明:
+//   - responses：原声明的一组响应状态及媒体。
+//   - remaining：当前文档尚可接收的原文额度。
+//
+// 返回：此组全部在原限额内为 true 并扣除所用额度。
+func chargeResponses(responses []ResponseContract, remaining *int) bool {
+	for _, response := range responses {
+		if !chargeText(response.Description, 4096, remaining) ||
+			response.MediaType != nil && !chargeText(*response.MediaType, 255, remaining) ||
+			response.Schema != nil && !chargeSchema(*response.Schema, remaining) ||
+			len(response.AdditionalMedia) > 16 {
+			return false
+		}
+		for _, alternate := range response.AdditionalMedia {
+			if !chargeText(alternate.MediaType, 255, remaining) ||
+				alternate.Schema != nil && !chargeSchema(*alternate.Schema, remaining) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // chargeText 业务作用：按原UTF-8字节为单项及整批预约容量，不让转义或重复引用逃过后续输出预算。

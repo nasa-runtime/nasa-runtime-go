@@ -46,7 +46,7 @@ func GenerateWithLimits(title, version string, routes []RouteContract, limits Li
 	paths := make(map[string]any)
 	seen := make(map[string]bool)
 	ids := make(map[string]bool)
-	anyAuth := false
+	schemes := make(map[string]any)
 	for _, route := range routes {
 		method := strings.ToLower(route.Method)
 		switch method {
@@ -152,12 +152,28 @@ func GenerateWithLimits(title, version string, routes []RouteContract, limits Li
 				operation[detail.name] = ref
 			}
 		}
-		if route.AuthRequired {
-			anyAuth = true
+		if route.Authentication != nil {
+			if err := g.applyAuthentication(route, schemes, operation, responses); err != nil {
+				return nil, err
+			}
+		} else if route.AuthRequired {
+			schemes["bearerAuth"] = map[string]any{
+				"type":         "http",
+				"scheme":       "bearer",
+				"bearerFormat": "JWT",
+			}
 			operation["security"] = []any{map[string]any{"bearerAuth": []any{}}}
 			// 受保护合同的401和403固定指向标准问题响应，不让显式额外响应掩盖身份与授权拒绝语义。
 			responses["401"] = reference("responses", "Unauthorized")
 			responses["403"] = reference("responses", "Forbidden")
+		}
+		for status, name := range map[string]string{
+			"400": "BadRequest",
+			"500": "InternalError",
+		} {
+			if _, exists := responses[status]; !exists {
+				responses[status] = reference("responses", name)
+			}
 		}
 		g.responseCount += len(responses)
 		if g.responseCount > limits.MaxResponses {
@@ -179,14 +195,8 @@ func GenerateWithLimits(title, version string, routes []RouteContract, limits Li
 			"InternalError": problemResponse("Internal server error"),
 		},
 	}
-	if anyAuth {
-		components["securitySchemes"] = map[string]any{
-			"bearerAuth": map[string]any{
-				"type":         "http",
-				"scheme":       "bearer",
-				"bearerFormat": "JWT",
-			},
-		}
+	if len(schemes) != 0 {
+		components["securitySchemes"] = schemes
 	}
 	value := map[string]any{
 		"openapi": "3.1.0",
@@ -254,7 +264,7 @@ func (g *generator) optionalSchema(contract *SchemaContract) (map[string]any, er
 	return g.register(*contract)
 }
 
-// responses 业务作用：构造显式成功和额外响应，保留标准400/500并拒绝重复状态或无体状态的正文声明。
+// responses 业务作用：构造显式成功和额外响应，拒绝业务声明中的重复状态与无体状态正文。
 // 参数说明：
 // - route：本次固定路由响应、媒体和流式合同。
 // 返回：独立候选响应表；200..399成功状态、100..599额外状态及媒体/schema约束不成立时拒绝。
@@ -284,54 +294,75 @@ func (g *generator) responses(route RouteContract) (map[string]any, error) {
 	}
 	responses := map[string]any{strconv.Itoa(int(route.SuccessStatus)): success}
 	for _, response := range route.AdditionalResponses {
-		if response.Status < 100 || response.Status > 599 || strings.TrimSpace(response.Description) == "" || noBody(response.Status) && (response.MediaType != nil || response.Schema != nil || len(response.AdditionalMedia) != 0) || response.Schema != nil && response.MediaType == nil {
+		if !validResponseDeclaration(response) {
 			return nil, ErrContract
 		}
 		key := strconv.Itoa(int(response.Status))
 		if _, exists := responses[key]; exists {
 			return nil, ErrConflict
 		}
-		value := map[string]any{"description": response.Description}
-		mediaEntries := make(map[string]any)
-		if response.MediaType != nil {
-			media, err := mediaType(*response.MediaType, route.PreserveMediaParameters)
-			if err != nil {
-				return nil, err
-			}
-			schema, err := g.optionalSchema(response.Schema)
-			if err != nil {
-				return nil, err
-			}
-			mediaEntries[media] = map[string]any{"schema": schema}
-		}
-		for _, alternate := range response.AdditionalMedia {
-			media, err := mediaType(alternate.MediaType, route.PreserveMediaParameters)
-			if err != nil {
-				return nil, err
-			}
-			if _, exists := mediaEntries[media]; exists {
-				return nil, ErrConflict
-			}
-			schema, err := g.optionalSchema(alternate.Schema)
-			if err != nil {
-				return nil, err
-			}
-			mediaEntries[media] = map[string]any{"schema": schema}
-		}
-		if len(mediaEntries) != 0 {
-			value["content"] = mediaEntries
+		value, err := g.response(response, route.PreserveMediaParameters)
+		if err != nil {
+			return nil, err
 		}
 		responses[key] = value
 	}
-	for status, name := range map[string]string{
-		"400": "BadRequest",
-		"500": "InternalError",
-	} {
-		if _, exists := responses[status]; !exists {
-			responses[status] = reference("responses", name)
-		}
-	}
 	return responses, nil
+}
+
+// validResponseDeclaration 预检显式响应声明的状态及正文组合。
+//
+// 业务作用：业务与身份使用同一响应语法，无正文状态不得声明媒体或 schema。
+// 参数说明:
+//   - response：静态状态、描述及本来源的媒体与 schema。
+//
+// 返回：状态、描述与正文规则均合法时为 true。
+func validResponseDeclaration(response ResponseContract) bool {
+	return response.Status >= 100 && response.Status <= 599 && strings.TrimSpace(response.Description) != "" &&
+		(!noBody(response.Status) || response.MediaType == nil && response.Schema == nil && len(response.AdditionalMedia) == 0) &&
+		(response.Schema == nil || response.MediaType != nil)
+}
+
+// response 生成一项已经过状态预检的业务或身份响应。
+//
+// 业务作用：同一来源内禁止媒体产生歧义，独立媒体必须各自匹配 schema。
+// 参数说明:
+//   - response：已通过状态和正文声明预检的响应。
+//   - preserveParameters：线上合同要求原样保留合法媒体参数时为 true。
+//
+// 返回：本次文档专用响应对象；媒体或 schema 非法时拒绝。
+func (g *generator) response(response ResponseContract, preserveParameters bool) (map[string]any, error) {
+	value := map[string]any{"description": response.Description}
+	mediaEntries := make(map[string]any)
+	if response.MediaType != nil {
+		media, err := mediaType(*response.MediaType, preserveParameters)
+		if err != nil {
+			return nil, err
+		}
+		schema, err := g.optionalSchema(response.Schema)
+		if err != nil {
+			return nil, err
+		}
+		mediaEntries[media] = map[string]any{"schema": schema}
+	}
+	for _, alternate := range response.AdditionalMedia {
+		media, err := mediaType(alternate.MediaType, preserveParameters)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := mediaEntries[media]; exists {
+			return nil, ErrConflict
+		}
+		schema, err := g.optionalSchema(alternate.Schema)
+		if err != nil {
+			return nil, err
+		}
+		mediaEntries[media] = map[string]any{"schema": schema}
+	}
+	if len(mediaEntries) != 0 {
+		value["content"] = mediaEntries
+	}
+	return value, nil
 }
 
 // content 业务作用：把显式媒体类型与受检schema组装为标准OpenAPI content对象。

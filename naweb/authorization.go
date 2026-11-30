@@ -30,6 +30,7 @@ type AuthorizedRoute struct {
 	LegacyAES *LegacyAESRoute
 	LegacyRSA *LegacyRSARoute
 	Bearer    *RouteBearerPolicy
+	Auth      *AuthBinding
 	Admission RouteAdmission
 }
 
@@ -165,6 +166,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	cryptoRoutes := make([]*ModernCryptoRoute, len(config.Routes))
 	legacyRoutes := make([]*legacyCryptoRoute, len(config.Routes))
 	bearerRoutes := make([]routeBearerBinding, len(config.Routes))
+	authRoutes := make([]*AuthBinding, len(config.Routes))
 	admissions := make([]RouteAdmission, len(config.Routes))
 	var cryptoRuntime ModernCryptoRuntime
 	if config.ModernCrypto != nil {
@@ -174,6 +176,14 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		routes[index], protectedFlags[index] = route.Route, route.Protected
 		encryptedFlags[index] = route.Encrypted
 		admissions[index] = route.Admission
+		if route.Auth != nil {
+			// 受检的路由只使用一个身份来源，不能落回另一个可选 Bearer 认证器。
+			if route.Bearer != nil || route.Auth.CheckRoute(route.Route.Method, route.Route.Path) != nil {
+				return nil, ErrAuthProviderPolicy
+			}
+			binding := *route.Auth
+			authRoutes[index] = &binding
+		}
 		bearer, err := freezeRouteBearer(route.Bearer)
 		if err != nil {
 			return nil, err
@@ -203,7 +213,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	if config.OpenAPI != nil {
 		plan := *config.OpenAPI
 		// 文档只能绑定同一受检目录，不能用另一份方法、媒体或保护声明描述即将发布的业务树。
-		if !plan.matches(routes, protectedFlags, cryptoRoutes, legacyRoutes, bearerRoutes) {
+		if !plan.matches(routes, protectedFlags, cryptoRoutes, legacyRoutes, bearerRoutes, authRoutes) {
 			return nil, ErrOpenAPIInvalid
 		}
 		state.documentation = plan.state
@@ -236,9 +246,13 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		if err != nil {
 			return nil, err
 		}
-		bearer, err := bearerRoutes[index].resolve(state.bearer)
-		if err != nil {
-			return nil, err
+		auth := authRoutes[index]
+		var bearer routeBearerBinding
+		if auth == nil {
+			bearer, err = bearerRoutes[index].resolve(state.bearer)
+			if err != nil {
+				return nil, err
+			}
 		}
 		var cryptoMetric *cryptoRouteMetrics
 		if declaration := cryptoRoutes[index]; declaration != nil {
@@ -285,6 +299,12 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		// 外层认证和授权先裁决，未放行请求不能占用同一身份的持久幂等记录。
 		// 每个包装只持有受检的固定模板，扫描器路径及用户参数不能扩展策略身份或Observe状态。
 		handler = state.wrap(id, bearer, handler)
+		if auth != nil {
+			handler, err = auth.Middleware(handler)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if cryptoMetric != nil {
 			handler = cryptoMetric.wrap(handler)
 		}

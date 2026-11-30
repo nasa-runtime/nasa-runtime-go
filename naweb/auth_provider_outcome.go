@@ -171,6 +171,22 @@ func NewAuthShortCircuit(status int, header http.Header, body []byte) (AuthOutco
 //
 // 返回：发送固定 JSON 结构和禁缓存头。
 func writeAuthProviderProblem(writer http.ResponseWriter, kind AuthErrorKind, profile AuthErrorProfile) {
+	status, code, message := authFailureResponse(kind, profile)
+	body := []byte(`{"code":` + code + `,"msg":"` + message + `"}`)
+	header := writer.Header()
+	header.Set("Content-Type", "application/json")
+	writeAuthProviderResponse(writer, status, body)
+}
+
+// authFailureResponse 固定身份失败在线路上的状态和业务码。
+//
+// 业务作用：实际 HTTP 响应与已审核的 OpenAPI 使用同一 Fore 或默认失败合同。
+// 参数说明:
+//   - kind：认证链计算的有限失败类型。
+//   - profile：本路由已审核的错误协议。
+//
+// 返回：固定状态、JSON 整数的文本和公开消息。
+func authFailureResponse(kind AuthErrorKind, profile AuthErrorProfile) (int, string, string) {
 	status, code, message := http.StatusServiceUnavailable, "1503", "身份认证失败"
 	switch kind {
 	case AuthMissing, AuthInvalid:
@@ -188,10 +204,7 @@ func writeAuthProviderProblem(writer http.ResponseWriter, kind AuthErrorKind, pr
 			message = "身份服务暂不可用"
 		}
 	}
-	body := []byte(`{"code":` + code + `,"msg":"` + message + `"}`)
-	header := writer.Header()
-	header.Set("Content-Type", "application/json")
-	writeAuthProviderResponse(writer, status, body)
+	return status, code, message
 }
 
 // writeAuthProviderResponse 提交固定身份响应的最终状态与公开正文。

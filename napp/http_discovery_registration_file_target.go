@@ -13,14 +13,15 @@ type httpDiscoveryFileTarget struct {
 	readiness DiscoveryRegistrationReadiness
 }
 
-// readHTTPDiscoveryFileTarget 业务作用：从同一启动代冻结监听引用、广告端点、元数据和两类就绪条件。
+// readDiscoveryFileTarget 业务作用：从同一启动代冻结监听引用、广告端点、元数据和两类就绪条件。
 // 参数说明：
 // - fields：原注册目标声明。
 // - provider：可为该目标写入实例的后端类型。
-// 返回：只接受当前 HTTP 监听可交付的精确资格与合法公共字段。
-func readHTTPDiscoveryFileTarget(fields map[string]any, provider string) (httpDiscoveryFileTarget, bool) {
+// - listener：声明省略时采用的内置监听引用。
+// 返回：接受同一个实际监听可交付的精确资格与合法公共字段。
+func readDiscoveryFileTarget(fields map[string]any, provider, listener string) (httpDiscoveryFileTarget, bool) {
 	out := httpDiscoveryFileTarget{
-		listener:  "web",
+		listener:  listener,
 		readiness: DiscoveryRegistrationReadiness{StartupRequired: true},
 	}
 	var eligibility string

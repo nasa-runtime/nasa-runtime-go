@@ -16,7 +16,6 @@ import (
 // - bind：在依赖准备作用域内冻结实际远端身份。
 // 返回：同一监听和资格成功绑定时为 nil，替代或错配的权威拒绝。
 func useHTTPRegistrationTarget(ctx context.Context, scope *Scope, listenerOwner, eligibilityOwner string, probeRequired bool, invalid error, bind func(*httpServerInfo, *DiscoveryEligibility) error) error {
-	app := scope.directory.application
 	info, err := Lookup[HTTPServerInfo](scope, listenerOwner, HTTPServerInfoResource)
 	if err != nil {
 		return err
@@ -32,6 +31,21 @@ func useHTTPRegistrationTarget(ctx context.Context, scope *Scope, listenerOwner,
 	}); err != nil {
 		return err
 	}
+	return useDiscoveryRegistrationEligibility(ctx, scope, eligibilityOwner, invalid, func(source *DiscoveryEligibility) error {
+		return bind(listener, source)
+	})
+}
+
+// useDiscoveryRegistrationEligibility 业务作用：只从同应用的原资格组件取得用于实际注册的本地权威。
+// 参数说明：
+// - ctx：准备期的原预算。
+// - scope：当前注册组件声明的真实依赖范围。
+// - eligibilityOwner：声明该目标的资格组件。
+// - invalid：当前注册类型用于表示权威错配的业务错误。
+// - bind：在原资源借用期内接收已验证的本地资格。
+// 返回：使用同代原权威才可绑定；借用失败或来源不匹配时拒绝。
+func useDiscoveryRegistrationEligibility(ctx context.Context, scope *Scope, eligibilityOwner string, invalid error, bind func(*DiscoveryEligibility) error) error {
+	app := scope.directory.application
 	source, err := Lookup[*DiscoveryEligibility](scope, eligibilityOwner, DiscoveryEligibilityResource)
 	if err != nil {
 		return err
@@ -41,7 +55,7 @@ func useHTTPRegistrationTarget(ctx context.Context, scope *Scope, listenerOwner,
 			// 别的应用或组件的健康证据不能让当前监听获得发布权。
 			return invalid
 		}
-		return bind(listener, value)
+		return bind(value)
 	})
 }
 

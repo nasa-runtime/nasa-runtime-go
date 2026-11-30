@@ -23,6 +23,15 @@ type NacosHTTPRegistrationFilePlan struct {
 // - name：原 discovery.registrations 内的精确目标名称。
 // 返回：保持原服务及命名作用域的独立计划。禁用、歧义或不适用于当前监听的声明拒绝。
 func (plan *DiscoveryEligibilityPlan) NacosHTTPRegistration(name string) (*NacosHTTPRegistrationFilePlan, error) {
+	return plan.nacosRegistration(name, "web")
+}
+
+// nacosRegistration 业务作用：冻结同一配置代的命名权威、发布目标及监督策略，供对应的实际监听装配。
+// 参数说明：
+// - name：发现目录内的原注册名。
+// - listener：原声明省略监听引用时的内置监听。
+// 返回：可用的固定快照；资格、命名范围或维护期限不合法时拒绝。
+func (plan *DiscoveryEligibilityPlan) nacosRegistration(name, listener string) (*NacosHTTPRegistrationFilePlan, error) {
 	if plan == nil || plan.options == nil || !validDiscoveryEligibilityName(name) {
 		return nil, ErrNacosHTTPRegistration
 	}
@@ -38,7 +47,7 @@ func (plan *DiscoveryEligibilityPlan) NacosHTTPRegistration(name string) (*Nacos
 	if connection["provider"] != "nacos" {
 		return nil, ErrNacosHTTPRegistration
 	}
-	target, valid := readHTTPDiscoveryFileTarget(registration, "nacos")
+	target, valid := readDiscoveryFileTarget(registration, "nacos", listener)
 	if !valid {
 		return nil, ErrNacosHTTPRegistration
 	}

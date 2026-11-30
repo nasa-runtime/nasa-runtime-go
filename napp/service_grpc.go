@@ -22,6 +22,7 @@ type serviceGRPC struct {
 	plan         nagrpc.ServerPlan
 	registry     *nagrpc.ServerRegistry
 	registration *serviceGRPCRegistration
+	nacos        *NacosGRPCRegistrationPlan
 	usesTLS      bool
 	readiness    ReadinessContributor
 	certificate  ReadinessContributor
@@ -51,11 +52,14 @@ func (h *serviceGRPC) sealServices() error {
 // - readiness：尚未交付应用的私有目录，已包含监听器固定条目。
 // 返回：带有监听器和关键任务的独立声明；超出容量时拒绝，不绑定端口。
 func (h *serviceGRPC) assemble(components []Component, tasks []ManagedTask, readiness *ReadinessRegistry) ([]Component, []ManagedTask, error) {
-	taskCount := 1
+	taskCount, componentCount := 1, 1
 	if h.registration != nil {
 		taskCount++
 	}
-	if len(components) >= 1024 || len(tasks) > MaxManagedTasks-taskCount {
+	if h.nacos != nil {
+		componentCount++
+	}
+	if len(components) > 1024-componentCount || len(tasks) > MaxManagedTasks-taskCount {
 		return nil, nil, ErrServicePlan
 	}
 	dependencies := make([]string, len(components))
@@ -79,6 +83,10 @@ func (h *serviceGRPC) assemble(components []Component, tasks []ManagedTask, read
 		StopAdmission: h.stopAdmission,
 		Drain:         h.drain,
 	})
+	if h.nacos != nil {
+		// 监听依赖原应用的初始化器，注册只在原监听绑定后解析端点，不能反向形成依赖。
+		components = append(components, h.nacos.component(h))
+	}
 	tasks = append(append([]ManagedTask(nil), tasks...), ManagedTask{
 		Name: serviceGRPCName,
 		Role: CriticalTask,

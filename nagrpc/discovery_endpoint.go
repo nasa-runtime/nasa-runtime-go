@@ -85,6 +85,50 @@ func (n *Server) DiscoveryEndpoint() (DiscoveryEndpoint, bool) {
 	if s.phase != Running {
 		return DiscoveryEndpoint{}, false
 	}
+	return s.discoveryEndpointLocked()
+}
+
+// BoundDiscoveryEndpoint 业务作用：由宿主在开放前冻结实际绑定端口与协议身份。
+// 参数说明: 无。
+// 返回：已占有端口且证书有效时交付静态事实。实际发布仍须复验正在接流的资格。
+func (n *Server) BoundDiscoveryEndpoint() (DiscoveryEndpoint, bool) {
+	if n == nil || n.state == nil {
+		return DiscoveryEndpoint{}, false
+	}
+	s := n.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.phase != Bound {
+		return DiscoveryEndpoint{}, false
+	}
+	return s.discoveryEndpointLocked()
+}
+
+// AdmitDiscovery 业务作用：在监听仍可接流且证书有效时移交一次由应用准备的发现发布。
+// 参数说明：
+// - submit：同步移交传输责任的短动作，不得执行网络或重入监听状态。
+// 返回：同一监听有效时执行动作；尚未接流、退役或证书到期时拒绝。
+func (n *Server) AdmitDiscovery(submit func() error) error {
+	if n == nil || n.state == nil || submit == nil {
+		return ErrServerState
+	}
+	s := n.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.phase != Running {
+		return ErrServerState
+	}
+	// 监听退出和 TLS 到期都撤销写入资格，状态锁只覆盖本地传输移交。
+	if _, available := s.discoveryEndpointLocked(); !available {
+		return ErrServerState
+	}
+	return submit()
+}
+
+// discoveryEndpointLocked 业务作用：在监听状态已由原所有者保护时读取不变的地址和当前有效的传输身份。
+// 参数说明: 无。
+// 返回：当前证书可用于实际握手时交付端点；证书过期时没有可用端点。
+func (s *serverState) discoveryEndpointLocked() (DiscoveryEndpoint, bool) {
 	mode := TLSModeDisabled
 	if identity := s.config.tlsIdentity(); identity != nil {
 		if !time.Now().Before(identity.identityExpiry) {

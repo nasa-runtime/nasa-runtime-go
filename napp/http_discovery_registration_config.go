@@ -115,7 +115,7 @@ func (file *ConsulHTTPRegistrationFilePlan) Component(agent *consul.Agent, catal
 //
 // 返回：单目标字段合法且所属资格可由当前组件交付时为 true。
 func (file *ConsulHTTPRegistrationFilePlan) readTarget(registration map[string]any) bool {
-	target, valid := readHTTPDiscoveryFileTarget(registration, "consul")
+	target, valid := readDiscoveryFileTarget(registration, "consul", "web")
 	if !valid {
 		return false
 	}

@@ -42,17 +42,26 @@ type NacosHTTPRegistrationOptions struct {
 	expectedReadiness *DiscoveryRegistrationReadiness
 }
 
-type nacosHTTPRegistrationOwner struct {
+type nacosRegistrationOwner struct {
 	options NacosHTTPRegistrationOptions
+	errors  nacosRegistrationErrors
 	client  *nanacos.Client
 	app     atomic.Pointer[Application]
-	live    atomic.Pointer[nacosHTTPRegistrationRun]
+	live    atomic.Pointer[nacosRegistrationRun]
 }
 
-type nacosHTTPRegistrationRun struct {
+type nacosRegistrationErrors struct {
+	invalid error
+	startup error
+	task    error
+	residue error
+}
+
+type nacosRegistrationRun struct {
 	source  *DiscoveryEligibility
 	signals *discoveryRegistrationSignals
 	member  *nanacos.OwnedRegistration
+	listen  func(func() error) error
 	life    context.Context
 	cancel  context.CancelFunc
 	started atomic.Bool
@@ -95,14 +104,20 @@ func NewNacosHTTPRegistrationComponent(client *nanacos.Client, options NacosHTTP
 		return Component{}, ErrNacosHTTPRegistration
 	}
 	options.Metadata = maps.Clone(options.Metadata)
-	owner := &nacosHTTPRegistrationOwner{
+	owner := &nacosRegistrationOwner{
 		options: options,
 		client:  client,
+		errors: nacosRegistrationErrors{
+			invalid: ErrNacosHTTPRegistration,
+			startup: ErrNacosHTTPRegistrationStartup,
+			task:    ErrNacosHTTPRegistrationTask,
+			residue: ErrNacosHTTPRegistrationResidual,
+		},
 	}
 	return Component{
 		Name:          options.Name,
 		Dependencies:  []string{options.ListenerOwner, options.DiscoveryEligibilityOwner},
-		Prepare:       owner.prepare,
+		Prepare:       owner.prepareHTTP,
 		Start:         owner.start,
 		StopAdmission: owner.stop,
 		Drain:         owner.drain,
@@ -140,12 +155,12 @@ func freezeNacosHTTPRegistrationTiming(options *NacosHTTPRegistrationOptions) bo
 	return options.ObservationGrace > options.MonitorInterval+options.MonitorTimeout
 }
 
-// prepare 业务作用：绑定同一应用持有的监听和资格目录，避免复制的组件夺取原注册所有权。
+// prepareHTTP 业务作用：绑定同一应用持有的监听和资格目录，避免复制的组件夺取原注册所有权。
 // 参数说明：
 // - ctx：当前启动准备期限。
 // - scope：原组件的直接依赖作用域。
 // 返回：准备后持有尚未发布的实例。重复描述和错配来源拒绝。
-func (owner *nacosHTTPRegistrationOwner) prepare(ctx context.Context, scope *Scope) error {
+func (owner *nacosRegistrationOwner) prepareHTTP(ctx context.Context, scope *Scope) error {
 	if ctx == nil || !validResourceScope(scope) || scope.directory.application == nil {
 		return ErrNacosHTTPRegistration
 	}
@@ -155,47 +170,61 @@ func (owner *nacosHTTPRegistrationOwner) prepare(ctx context.Context, scope *Sco
 	}
 	options := owner.options
 	return useHTTPRegistrationTarget(ctx, scope, options.ListenerOwner, options.DiscoveryEligibilityOwner,
-		false, ErrNacosHTTPRegistration, owner.bind)
+		false, ErrNacosHTTPRegistration, owner.bindHTTP)
 }
 
-// bind 业务作用：从真实监听冻结物理端点，并在开闸前拒绝重复的 Nacos 写入身份。
+// bindHTTP 业务作用：从真实监听冻结物理端点，并在开闸前拒绝重复的 Nacos 写入身份。
 // 参数说明：
 // - listener：同一应用绑定的实际监听。
 // - source：同一应用对目标声明的冻结资格。
 // 返回：成功绑定时初始化唯一监督任务的输入，不访问 Nacos。
-func (owner *nacosHTTPRegistrationOwner) bind(listener *httpServerInfo, source *DiscoveryEligibility) error {
+func (owner *nacosRegistrationOwner) bindHTTP(listener *httpServerInfo, source *DiscoveryEligibility) error {
+	options := owner.options
+	address := discoveryAdvertisedAddress(listener.address, options.AdvertiseIP, options.AdvertisePort)
+	return owner.bindEndpoint(address, options.Metadata, source, nil)
+}
+
+// bindEndpoint 业务作用：封存已绑定应用端点和原资格目录，共用唯一 Nacos 实例与远端清理责任。
+// 参数说明：
+// - address：从实际绑定端口确定的最终公告地址。
+// - metadata：原实例属性及已冻结的协议元数据。
+// - source：同一应用的本地注册资格。
+// - listen：需要在提交点复验物理传输状态时使用的原监听门禁。
+// 返回：完成跨本地逻辑目标的物理身份排他检查后绑定；未发起远端操作。
+func (owner *nacosRegistrationOwner) bindEndpoint(address netip.AddrPort, metadata map[string]string, source *DiscoveryEligibility, listen func(func() error) error) error {
 	options := owner.options
 	signals := source.managed[options.Registration]
 	if signals == nil || options.expectedReadiness != nil && signals.policy != *options.expectedReadiness {
 		// 同一资格目录必须持有原目标和就绪策略，不能借其它目标或放宽策略绕过确认。
-		return ErrNacosHTTPRegistration
+		return owner.errors.invalid
 	}
 	member, err := owner.client.NewOwnedRegistration(nanacos.OwnedRegistrationOptions{
 		Service: options.Service,
 		Instance: nanacos.Registration{
-			Address:  discoveryAdvertisedAddress(listener.address, options.AdvertiseIP, options.AdvertisePort),
-			Metadata: options.Metadata,
+			Address:  address,
+			Metadata: metadata,
 			Weight:   options.Weight,
 		},
 		Persistent:  options.Persistent,
 		ExactWeight: options.exactWeight,
 	})
 	if err != nil {
-		return errors.Join(ErrNacosHTTPRegistration, err)
+		return errors.Join(owner.errors.invalid, err)
 	}
 	if !signals.claimed.CompareAndSwap(false, true) {
 		// 同一目标的就绪证据和网络动作只由一个任务发布。
-		return ErrNacosHTTPRegistration
+		return owner.errors.invalid
 	}
 	if _, duplicate := source.app.registrationKeys.LoadOrStore(member.Key(), struct{}{}); duplicate {
 		// 同服务的端点写入跨集群，两个逻辑注册也不能授权同一物理键。
-		return ErrNacosHTTPRegistration
+		return owner.errors.invalid
 	}
 	life, cancel := context.WithCancel(context.Background())
-	owner.live.Store(&nacosHTTPRegistrationRun{
+	owner.live.Store(&nacosRegistrationRun{
 		source:  source,
 		signals: signals,
 		member:  member,
+		listen:  listen,
 		life:    life,
 		cancel:  cancel,
 		done:    make(chan struct{}),
@@ -207,13 +236,13 @@ func (owner *nacosHTTPRegistrationOwner) bind(listener *httpServerInfo, source *
 // 参数说明：
 // - ctx：原应用启动期限。
 // 返回：监督任务已登记时成功，取消或缺少独占身份时拒绝。
-func (owner *nacosHTTPRegistrationOwner) start(ctx context.Context) error {
+func (owner *nacosRegistrationOwner) start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	live := owner.live.Load()
 	if live == nil {
-		return ErrNacosHTTPRegistration
+		return owner.errors.invalid
 	}
 	deadline, bounded := ctx.Deadline()
 	if !bounded {
@@ -229,7 +258,7 @@ func (owner *nacosHTTPRegistrationOwner) start(ctx context.Context) error {
 // - live：独占原外部身份和生命周期的监督状态。
 // - startupDeadline：首次必需确认的原截止时间。
 // 返回：有界的单任务实际退出通知。异常退出先关闭应用业务准入。
-func (owner *nacosHTTPRegistrationOwner) run(live *nacosHTTPRegistrationRun, startupDeadline time.Time) {
+func (owner *nacosRegistrationOwner) run(live *nacosRegistrationRun, startupDeadline time.Time) {
 	app := live.source.app
 	completed := false
 	defer func() {
@@ -237,7 +266,7 @@ func (owner *nacosHTTPRegistrationOwner) run(live *nacosHTTPRegistrationRun, sta
 		if !completed {
 			_ = recover()
 			// 监督异常不能留下仍开放的新请求，已发生的写入继续由原组件排干。
-			app.Fail(ErrNacosHTTPRegistrationTask)
+			app.Fail(owner.errors.task)
 		}
 	}()
 	select {
@@ -258,7 +287,7 @@ func (owner *nacosHTTPRegistrationOwner) run(live *nacosHTTPRegistrationRun, sta
 // - live：当前被监督的不可变外部身份和单任务状态。
 // - startupDeadline：原启动确认的截止时间。
 // 返回：停机完成或首次必需健康超时，网络暂不可用由同一监督按期复验。
-func (owner *nacosHTTPRegistrationOwner) maintain(live *nacosHTTPRegistrationRun, startupDeadline time.Time) error {
+func (owner *nacosRegistrationOwner) maintain(live *nacosRegistrationRun, startupDeadline time.Time) error {
 	options := owner.options
 	interval := options.MonitorInterval
 	if options.RenewalInterval != 0 {
@@ -277,7 +306,7 @@ func (owner *nacosHTTPRegistrationOwner) maintain(live *nacosHTTPRegistrationRun
 		deadline := started.Add(options.MonitorTimeout)
 		if pendingStartup {
 			if !started.Before(startupDeadline) {
-				return ErrNacosHTTPRegistrationStartup
+				return owner.errors.startup
 			}
 			if startupDeadline.Before(deadline) {
 				deadline = startupDeadline
@@ -303,9 +332,9 @@ func (owner *nacosHTTPRegistrationOwner) maintain(live *nacosHTTPRegistrationRun
 // - ctx：本轮真实读写的共同期限。
 // - started：本轮单调起始时刻，用于约束证据有效期。
 // 返回：观察事实发布成功时为 nil。无完整证据时沿用有界原状态或撤销接流资格。
-func (owner *nacosHTTPRegistrationOwner) observe(live *nacosHTTPRegistrationRun, ctx context.Context, started time.Time) error {
+func (owner *nacosRegistrationOwner) observe(live *nacosRegistrationRun, ctx context.Context, started time.Time) error {
 	options := owner.options
-	if live.withdrawing || !live.source.Qualified(options.Registration) {
+	if live.withdrawing || !live.qualified(options.Registration) {
 		// 本地先关闭接流证据，然后按原身份摘流；未确认注销不能被新的本地健康跳过。
 		if err := live.signals.observation.Observe(DependencyNotReady, ReadinessUnavailable); err != nil {
 			return err
@@ -384,9 +413,9 @@ func (owner *nacosHTTPRegistrationOwner) observe(live *nacosHTTPRegistrationRun,
 // - live：和本应用原资格绑定的独占监督。
 // - onSubmit：只在本次操作真正获准移交后记录监督状态。
 // 返回：原 HTTP 传输可调用的一次性门禁，无当前资格时不会移交。
-func (owner *nacosHTTPRegistrationOwner) admission(live *nacosHTTPRegistrationRun, onSubmit func()) httpclient.ExternalAdmission {
+func (owner *nacosRegistrationOwner) admission(live *nacosRegistrationRun, onSubmit func()) httpclient.ExternalAdmission {
 	return func(ctx context.Context, submit func() error) error {
-		return live.source.admit(owner.options.Registration, func() error {
+		return live.admit(owner.options.Registration, func() error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -399,13 +428,38 @@ func (owner *nacosHTTPRegistrationOwner) admission(live *nacosHTTPRegistrationRu
 	}
 }
 
+// admit 业务作用：在同一应用的权威保护范围内复验可选物理监听门禁，再移交外部动作。
+// 参数说明：
+// - registration：原资格目录中的固定注册目标。
+// - submit：不等待网络的本地移交动作。
+// 返回：应用及原监听在保护范围内均可接流时交付一次提交，失权时拒绝。
+func (live *nacosRegistrationRun) admit(registration string, submit func() error) error {
+	return live.source.admit(registration, func() error {
+		if live.listen != nil {
+			// 实际 gRPC 监听结束或 TLS 到期可先于应用总门禁，必须共同复验。
+			return live.listen(submit)
+		}
+		return submit()
+	})
+}
+
+// qualified 业务作用：观察当前本地接流事实，供远端维护和就绪证据判定。
+// 参数说明：
+// - registration：正在由本任务维护的固定目标。
+// 返回：当前可以通过应用和实际监听门禁时为 true，不提出新的写入。
+func (live *nacosRegistrationRun) qualified(registration string) bool {
+	return live.admit(registration, func() error {
+		return nil
+	}) == nil
+}
+
 // inspect 业务作用：用独立管理证据维持原注册的启动确认和有限运行期有效性。
 // 参数说明：
 // - live：持有原实例与就绪观察权的单任务状态。
 // - ctx：当前实际管理查询的原期限。
 // - started：本轮开始时间，用于限制新证据有效期。
 // 返回：只在确认原归属健康、本地资格仍有效时发布新的就绪事实。直接撤权立即生效。
-func (owner *nacosHTTPRegistrationOwner) inspect(live *nacosHTTPRegistrationRun, ctx context.Context, started time.Time) error {
+func (owner *nacosRegistrationOwner) inspect(live *nacosRegistrationRun, ctx context.Context, started time.Time) error {
 	evidence, err := live.member.Inspect(ctx)
 	if live.life.Err() != nil {
 		return nil
@@ -420,7 +474,7 @@ func (owner *nacosHTTPRegistrationOwner) inspect(live *nacosHTTPRegistrationRun,
 	}
 	live.suspended = evidence == nanacos.RegistrationDisabled || evidence == nanacos.RegistrationMissing
 	live.blocked = live.blocked || live.suspended
-	if evidence != nanacos.RegistrationHealthy || !live.source.Qualified(owner.options.Registration) {
+	if evidence != nanacos.RegistrationHealthy || !live.qualified(owner.options.Registration) {
 		return live.signals.observation.Observe(DependencyNotReady, ReadinessUnavailable)
 	}
 	if ctx.Err() != nil || live.renewUnconfirmed {
@@ -443,7 +497,7 @@ func (owner *nacosHTTPRegistrationOwner) inspect(live *nacosHTTPRegistrationRun,
 // stop 业务作用：原应用停止后取消当前注册操作，保留真实任务和原身份的清理责任。
 // 参数说明: 无。
 // 返回：通知已绑定任务停止，实际传输完成由排干等待。
-func (owner *nacosHTTPRegistrationOwner) stop() {
+func (owner *nacosRegistrationOwner) stop() {
 	if app := owner.app.Load(); app != nil {
 		select {
 		case <-app.Stopping():
@@ -459,7 +513,7 @@ func (owner *nacosHTTPRegistrationOwner) stop() {
 // 参数说明：
 // - ctx：应用停止的剩余预算。
 // 返回：无本地在途操作且摘流已应答时释放依赖。远端失败保留原清理责任，旧应答未知登记为可观察错误。
-func (owner *nacosHTTPRegistrationOwner) drain(ctx context.Context) error {
+func (owner *nacosRegistrationOwner) drain(ctx context.Context) error {
 	live := owner.live.Load()
 	if live == nil {
 		return nil
@@ -486,7 +540,7 @@ func (owner *nacosHTTPRegistrationOwner) drain(ctx context.Context) error {
 		return err
 	}
 	if live.unsettled {
-		app.observeFailureHistory(app.recordFailure(ErrNacosHTTPRegistrationResidual))
+		app.observeFailureHistory(app.recordFailure(owner.errors.residue))
 	}
 	live.issued = false
 	return nil

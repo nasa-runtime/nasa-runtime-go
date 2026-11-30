@@ -17,6 +17,14 @@ import (
 
 const HTTPServerAddressResource = "http_server_address"
 
+const (
+	defaultHTTPServerHost             = "127.0.0.1"
+	defaultHTTPServerConnections      = 256
+	maxHTTPServerConnections          = 4096
+	defaultHTTPServerHandshakeTimeout = 10 * time.Second
+	maxHTTPServerHandshakeTimeout     = time.Minute
+)
+
 var (
 	ErrHTTPServerOptions = errors.New("napp: invalid HTTP server declaration")
 	ErrHTTPServerListen  = errors.New("napp: HTTP listener failed")
@@ -66,19 +74,19 @@ func NewHTTPServerComponent(options HTTPServerOptions) (Component, error) {
 		options.Name = "web"
 	}
 	if options.Host == "" {
-		options.Host = "127.0.0.1"
+		options.Host = defaultHTTPServerHost
 	}
 	if options.MaxConnections == 0 {
-		options.MaxConnections = 256
+		options.MaxConnections = defaultHTTPServerConnections
 	}
 	if options.HandshakeTimeout == 0 {
-		options.HandshakeTimeout = 10 * time.Second
+		options.HandshakeTimeout = defaultHTTPServerHandshakeTimeout
 	}
 	if !validResourceName(options.Name) || !validResourceName(options.AuthorizationOwner) ||
 		options.Name == options.AuthorizationOwner || !validHTTPServerHost(options.Host) ||
 		!validHTTPServerContextPath(options.ContextPath) ||
-		options.MaxConnections < 1 || options.MaxConnections > 4096 ||
-		options.HandshakeTimeout < time.Millisecond || options.HandshakeTimeout > time.Minute ||
+		options.MaxConnections < 1 || options.MaxConnections > maxHTTPServerConnections ||
+		options.HandshakeTimeout < time.Millisecond || options.HandshakeTimeout > maxHTTPServerHandshakeTimeout ||
 		options.GracefulShutdownTimeout < 0 || options.GracefulShutdownTimeout > nabudget.MaxRequestDuration {
 		return Component{}, ErrHTTPServerOptions
 	}

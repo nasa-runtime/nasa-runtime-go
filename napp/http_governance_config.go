@@ -13,8 +13,6 @@ import (
 	"nasa/naweb"
 )
 
-const httpGovernanceConfigPath = "server"
-
 var ErrHTTPGovernancePlan = errors.New("napp: invalid server HTTP governance configuration")
 
 var httpGovernanceFields = []string{
@@ -78,7 +76,7 @@ func (s *ConfigSnapshot) HTTPGovernancePlan(ctx context.Context) (*HTTPGovernanc
 	if ctx == nil {
 		return nil, ErrHTTPGovernancePlan
 	}
-	node, exists, err := s.Lookup(ctx, httpGovernanceConfigPath)
+	node, exists, err := s.Lookup(ctx, serverConfigPath)
 	if err != nil {
 		return nil, err
 	}

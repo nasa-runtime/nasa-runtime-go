@@ -128,8 +128,20 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 		}
 		// 只冻结当前治理实际消费的字段，避免发布比原应用入口更宽的来源或接流权威。
 		guards = append(guards, &fixedResourceReloadGuard{
-			path:        httpGovernanceConfigPath,
+			path:        serverConfigPath,
 			fields:      httpGovernanceFields,
+			declaration: plan.declaration,
+			exists:      len(plan.declaration) != 0,
+		})
+	}
+	if plan := resources.HTTPServer; plan != nil {
+		if plan.declaration == nil {
+			return nil, ErrHTTPServerPlan
+		}
+		// 监听停用状态、实际绑定和运输边界必须保持同一代，候选不能替换现役套接字的权威。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        serverConfigPath,
+			fields:      httpServerFields,
 			declaration: plan.declaration,
 			exists:      len(plan.declaration) != 0,
 		})

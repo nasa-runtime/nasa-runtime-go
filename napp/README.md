@@ -677,16 +677,6 @@ server:
     min_size_bytes: 1024
 ```
 
-### 应用 HTTP 监听
-
-`NewHTTPServerComponent` 通过 `HTTPServerOptions.AuthorizationOwner` 借用明确的授权目录。组件准备时绑定实际端口，供声明依赖的消费者从 `HTTPServerAddressResource` 读取 `netip.AddrPort`。整组成功启动后才开始处理 HTTP。空 `Host` 使用回环，零 `Port` 由操作系统分配。
-
-`ContextPath` 按完整路径段挂载同一业务目录及探针，原线上请求目标和查询仍可用于密码 AAD 与签名。监听缺省接纳 HTTP/1，最多同时持有 256 条 TCP 连接，请求头读取时限为 10 秒。超过连接上限时在协议解析前关闭新连接。停止先关闭监听和等候请求头的连接，再排干已接纳的请求与物理 TCP 连接。业务接管连接后须关闭原连接，应用以实际关闭为释放依赖的依据。
-
-提供 `HTTPServerOptions.HTTP2` 后，同一明文端口允许 h2c prior knowledge，与 HTTP/1 共用 TCP 连接容量。HTTP/2 stream 数量、初始流控、帧尺寸、头列表、HPACK 表及 PING 探活沿显式运输配置生效。标准引擎要求连接初始窗口至少 65,535 字节，头列表上限须大于 320 字节。启用后共享相同的 HTTP 头尺寸预算。停止向已建立的 HTTP/2 连接发送 GOAWAY，等待已接纳的 stream 与连接退出。
-
-`GracefulShutdownTimeout` 从该监听首次停止接入起算，与应用剩余停机时间取较短值。达到传输期限时关闭尚存的 TCP 连接，令 HTTP 请求获得取消。即使客户端已经断开，应用仍保留在执行的 Go 回调和依赖，直到真实退出。
-
 `server.enabled: false` 禁用本投影的治理装配。省略时启用关联、安全缺省和异常边界。跨域默认关闭，启用后必须明确来源；默认方法为 GET、POST、PUT、PATCH、DELETE 和 OPTIONS，允许 Content-Type 与 Authorization，预检缓存 600 秒。压缩默认关闭，启用后阈值为 1 至 65535 字节，默认 1024 字节。省略总期限及全局并发上限时不开启相应限制。可信代理列表供同代本地限流使用。
 
 受理计数持续到HTTP正文、全部defer和同步日志实际退出。OAuth与对象provider每次调用都保留真实资源Handle.Use，
@@ -702,6 +692,34 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 端点密码处理通过 `AuthorizationOptions.ModernCrypto` 注入共享运行时，并在相应 `AuthorizedRoute.Crypto` 设置原密钥域、audience、租户来源和响应方向。组件冻结声明和运行时句柄，在安装授权覆盖及发布 HTTP 资源前确认原重放后端可占位。准备失败时关闭应用拥有的已准备资源。重放与密钥来源继续由宿主维护，已有请求直到实际结束才释放本组件及其依赖，停止后拒绝新请求。[端点密码合同](../naweb/README.md#web-认证加密报文)
 
 设置 `AuthorizationOptions.CryptoMetrics` 将密码阶段指标加入同一应用的统一采集器。`RouteIDs` 为空时选择该组件的所有密码路由，也可使用 `METHOD 路由模板` 精确选择。统一出口审计完整标签域和系列预算，路由重叠或预算不足时拒绝发布。Prometheus 使用同一应用的部署身份，OTLP 尾批从已有的本地计数读取，无需重新访问密钥或重放来源。
+
+### 应用 HTTP 监听
+
+`NewHTTPServerComponent` 通过 `HTTPServerOptions.AuthorizationOwner` 借用明确的授权目录。组件准备时绑定实际端口，供声明依赖的消费者从 `HTTPServerAddressResource` 读取 `netip.AddrPort`。整组成功启动后才开始处理 HTTP。空 `Host` 使用回环，零 `Port` 由操作系统分配。
+
+`ContextPath` 按完整路径段挂载同一业务目录及探针，原线上请求目标和查询仍可用于密码 AAD 与签名。监听缺省接纳 HTTP/1，最多同时持有 256 条 TCP 连接，请求头读取时限为 10 秒。超过连接上限时在协议解析前关闭新连接。停止先关闭监听和等候请求头的连接，再排干已接纳的请求与物理 TCP 连接。业务接管连接后须关闭原连接，应用以实际关闭为释放依赖的依据。
+
+提供 `HTTPServerOptions.HTTP2` 后，同一明文端口允许 h2c prior knowledge，与 HTTP/1 共用 TCP 连接容量。HTTP/2 stream 数量、初始流控、帧尺寸、头列表、HPACK 表及 PING 探活沿显式运输配置生效。标准引擎要求连接初始窗口至少 65,535 字节，头列表上限须大于 320 字节。启用后共享相同的 HTTP 头尺寸预算。停止向已建立的 HTTP/2 连接发送 GOAWAY，等待已接纳的 stream 与连接退出。
+
+`GracefulShutdownTimeout` 从该监听首次停止接入起算，与应用剩余停机时间取较短值。达到传输期限时关闭尚存的 TCP 连接，令 HTTP 请求获得取消。即使客户端已经断开，应用仍保留在执行的 Go 回调和依赖，直到真实退出。
+
+从文件装配时调用 `ConfigSnapshot.HTTPServerPlan(ctx)`。`Options()` 缺省给出 `127.0.0.1:8080`，显式 `port: 0` 由操作系统分配，`server.enabled: false` 返回空选项，可跳过监听装配。为非空选项设置同一授权组件的 `AuthorizationOwner` 后调用 `NewHTTPServerComponent`。把同一计划交给 `FileConfigRequestStartupResources.HTTPServer`，当前监听声明变化会要求重启并保留已发布的请求视图。
+
+```yaml
+server:
+  enabled: true
+  host: 127.0.0.1
+  port: 8080
+  context_path: /api
+  graceful_shutdown_timeout_ms: 3000
+  http2:
+    enabled: true
+    max_connections: 256
+    connection_handshake_timeout_ms: 10000
+    max_concurrent_streams: 128
+```
+
+`context_path` 和 `context-path` 任选其一。`http2.max_connections` 和 `http2.connection_handshake_timeout_ms` 在 HTTP/1 模式同样生效。启用 h2c 时，可配置 `initial_stream_window_size`、`initial_connection_window_size`、`max_frame_size`、`max_header_list_size`、`header_table_size`、`keep_alive_interval_ms` 和 `keep_alive_timeout_ms`。`http2` 对象中的未知或不受支持字段会拒绝启动计划。
 
 ## 受管 OpenAPI 文档
 

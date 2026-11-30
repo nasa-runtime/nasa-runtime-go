@@ -64,6 +64,7 @@ type HTTPServerSnapshot struct {
 	ContextPath string
 	State       HTTPServerState
 	Routes      []HTTPServerRouteInfo
+	Metrics     HTTPServerMetricsSnapshot
 }
 
 // HTTPServerInfo 只读观察本应用发布的监听身份。
@@ -79,6 +80,7 @@ type httpServerInfo struct {
 	contextPath string
 	routes      []HTTPServerRouteInfo
 	gate        *Gate
+	counters    *httpServerCounters
 }
 
 // Snapshot 交付已经发布的独立监听元数据。
@@ -92,6 +94,7 @@ func (info *httpServerInfo) Snapshot() HTTPServerSnapshot {
 		ContextPath: info.contextPath,
 		State:       info.gate.httpServerState(),
 		Routes:      slices.Clone(info.routes),
+		Metrics:     info.counters.snapshot(),
 	}
 }
 

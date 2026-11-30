@@ -13,6 +13,7 @@ type applicationHTTPListener struct {
 	mu          sync.Mutex
 	max         int
 	http2       bool
+	counters    *httpServerCounters
 	connections map[*ownedHTTPConnection]http.ConnState
 	closed      bool
 	idle        chan struct{}
@@ -34,13 +35,15 @@ type ownedHTTPConnection struct {
 //   - listener：当前应用已独占的真实 TCP 端口。
 //   - maximum：当前监听可同时持有的真实连接数。
 //   - http2：本监听是否允许明文协议前言判定。
+//   - counters：与原监听能力句柄共用的物理运输计数。
 //
 // 返回：共享准入和退出责任的私有监听装饰。
-func newApplicationHTTPListener(listener net.Listener, maximum int, http2 bool) *applicationHTTPListener {
+func newApplicationHTTPListener(listener net.Listener, maximum int, http2 bool, counters *httpServerCounters) *applicationHTTPListener {
 	return &applicationHTTPListener{
 		Listener:    listener,
 		max:         maximum,
 		http2:       http2,
+		counters:    counters,
 		connections: make(map[*ownedHTTPConnection]http.ConnState),
 		idle:        make(chan struct{}),
 	}
@@ -55,14 +58,24 @@ func (listener *applicationHTTPListener) Accept() (net.Conn, error) {
 	for {
 		conn, err := listener.Listener.Accept()
 		if err != nil {
+			listener.mu.Lock()
+			if !listener.closed {
+				incrementHTTPServerCounter(&listener.counters.acceptErrors)
+			}
+			listener.mu.Unlock()
 			return nil, err
 		}
+		incrementHTTPServerCounter(&listener.counters.accepted)
 		listener.mu.Lock()
 		if !listener.closed && len(listener.connections) < listener.max {
 			owned := &ownedHTTPConnection{Conn: conn, owner: listener}
 			listener.connections[owned] = http.StateNew
+			listener.counters.active.Add(1)
 			listener.mu.Unlock()
 			return owned, nil
+		}
+		if !listener.closed {
+			incrementHTTPServerCounter(&listener.counters.rejected)
 		}
 		listener.mu.Unlock()
 		// 已关闭或已经满载时先释放新连接，避免未经资格检查的请求进入协议解析。
@@ -140,8 +153,23 @@ func (listener *applicationHTTPListener) release(conn *ownedHTTPConnection) {
 	listener.mu.Lock()
 	defer listener.mu.Unlock()
 	delete(listener.connections, conn)
+	listener.counters.active.Add(^uint64(0))
 	if listener.closed && len(listener.connections) == 0 {
 		close(listener.idle)
+	}
+}
+
+// recordHandshakeFailure 将已证实的初始协议判定失败归入原连接。
+//
+// 业务作用：只观察由本监听负责的判定阶段。原应用停止引起的读取中断不增加故障计数。
+// 参数说明: 无。
+// 返回：持有中的连接首次确认故障时推进当前监听累计数。
+func (conn *ownedHTTPConnection) recordHandshakeFailure() {
+	listener := conn.owner
+	listener.mu.Lock()
+	defer listener.mu.Unlock()
+	if _, live := listener.connections[conn]; live && !listener.closed {
+		incrementHTTPServerCounter(&listener.counters.connErrors)
 	}
 }
 

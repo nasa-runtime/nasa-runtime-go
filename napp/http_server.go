@@ -155,14 +155,16 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(owner.http2 != nil)
-	bounded := newApplicationHTTPListener(listener, owner.options.MaxConnections, owner.http2 != nil)
+	counters := new(httpServerCounters)
+	bounded := newApplicationHTTPListener(listener, owner.options.MaxConnections, owner.http2 != nil, counters)
 	work := &httpServerRequests{idle: make(chan struct{})}
+	requests := mountHTTPServerContext(owner.options.ContextPath, borrowedHTTPAuthorization{
+		gate: scope.gate, handler: handler, work: work,
+	})
 	server := &applicationHTTPServer{
 		listener: bounded,
 		server: &http.Server{
-			Handler: mountHTTPServerContext(owner.options.ContextPath, borrowedHTTPAuthorization{
-				gate: scope.gate, handler: handler, work: work,
-			}),
+			Handler:           counters.observeRequest(requests),
 			Protocols:         protocols,
 			HTTP2:             owner.http2,
 			MaxHeaderBytes:    owner.headers,
@@ -188,6 +190,7 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 		contextPath: owner.options.ContextPath,
 		routes:      manifest,
 		gate:        scope.gate,
+		counters:    counters,
 	})
 }
 

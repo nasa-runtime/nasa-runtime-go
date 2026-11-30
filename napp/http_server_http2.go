@@ -46,6 +46,7 @@ func (conn *ownedHTTPConnection) Read(output []byte) (int, error) {
 		conn.probe.decided = true
 		if conn.probe.err != nil {
 			// 只有对端的原字节明确分流才允许协议接管，半前言超时不交原业务。
+			conn.recordHandshakeFailure()
 			_ = conn.Close()
 		}
 	}

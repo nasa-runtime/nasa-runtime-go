@@ -2,8 +2,10 @@ package napp
 
 import (
 	"math"
+	"strings"
 	"time"
 
+	"nasa/nabase/httpclient"
 	"nasa/nanacos"
 )
 
@@ -13,6 +15,7 @@ type NacosHTTPRegistrationFilePlan struct {
 	source    nanacos.RegistrationSource
 	options   NacosHTTPRegistrationOptions
 	readiness DiscoveryRegistrationReadiness
+	login     *nanacos.NamingLogin
 }
 
 // NacosHTTPRegistration 业务作用：把同一启动文件中的后端别名、实际监听和注册属性冻结为可写计划。
@@ -64,6 +67,24 @@ func (file *NacosHTTPRegistrationFilePlan) Registration() (string, string, Disco
 		return "", "", DiscoveryRegistrationReadiness{}
 	}
 	return file.options.Registration, file.qualifier, file.readiness
+}
+
+// NewClient 业务作用：从同一启动代构造固定命名客户端，将登录材料与原地址集合及权限范围绑定。
+// 参数说明：
+// - transport：宿主拥有的 HTTP 传输和服务端信任配置。
+// 返回：可交回 Component 的原配置客户端。只做本地装配，后续登录与读写共享原请求期限。
+func (file *NacosHTTPRegistrationFilePlan) NewClient(transport *httpclient.Client) (*nanacos.Client, error) {
+	if file == nil {
+		return nil, ErrNacosHTTPRegistration
+	}
+	return nanacos.New(transport, nanacos.Options{
+		Endpoints: strings.Split(file.source.Endpoint, ","),
+		Namespace: file.source.Namespace,
+		Group:     file.source.Group,
+		Cluster:   file.source.Cluster,
+		Timeout:   file.source.Timeout,
+		Login:     file.login,
+	})
 }
 
 // Component 业务作用：只有与启动文件使用相同真实 Nacos 权威的客户端才能装配注册职责。
@@ -133,7 +154,7 @@ func (file *NacosHTTPRegistrationFilePlan) readInstance(raw any) bool {
 	return true
 }
 
-// readConnection 业务作用：解析该 qualifier 内的原服务别名，并核对连接是否限制注册集群。
+// readConnection 业务作用：解析同一 qualifier 的原服务、集群限制与需要随启动代冻结的登录材料。
 // 参数说明：
 // - registration：含原服务别名的注册声明。
 // - connection：同代目录中该注册选择的 Nacos 连接。
@@ -175,6 +196,24 @@ func (file *NacosHTTPRegistrationFilePlan) readConnection(registration, connecti
 	}
 	if raw, exists := backend["group"]; exists && raw == "" {
 		return false
+	}
+	var username, password string
+	for field, target := range map[string]*string{"username": &username, "password": &password} {
+		if raw, exists := backend[field]; exists {
+			value, valid := raw.(string)
+			if !valid {
+				return false
+			}
+			*target = value
+		}
+	}
+	if username != "" || password != "" {
+		identity, err := nanacos.NewNamingLogin(username, password)
+		if err != nil {
+			// 缺少任一材料时拒绝候选，不能将明确的凭据配置降为匿名访问。
+			return false
+		}
+		file.login = identity
 	}
 	file.options.Service = file.source.Service
 	return true

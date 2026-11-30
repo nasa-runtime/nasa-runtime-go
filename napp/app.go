@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nasa/nalog"
@@ -29,6 +30,7 @@ type Gate struct {
 	activated chan struct{}
 	revision  uint64
 	logger    *slog.Logger
+	terminal  atomic.Uint32
 }
 
 // Admit 业务作用：将短暂的本地受理动作与全局开放/关闭线性化。
@@ -553,7 +555,13 @@ func (a *Application) stopPlan(attempt chan struct{}) {
 		"critical_suppressed", a.criticalFault.Snapshot().Suppressed,
 	)
 	a.mu.Lock()
+	// 整组资源和终态日志已经退出，只读监听观察才可报告应用的历史终态。
 	a.closed = true
+	finalState := HTTPServerClosed
+	if a.failures.total != 0 || a.stopReason == StopStartupFailure || a.stopReason == StopCriticalFailure {
+		finalState = HTTPServerFailed
+	}
+	a.gate.terminal.Store(uint32(finalState))
 	a.mu.Unlock()
 }
 

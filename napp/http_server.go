@@ -135,10 +135,15 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	if err != nil {
 		return err
 	}
+	var manifest []HTTPServerRouteInfo
 	// 先核对借来的实际授权目录，再占用套接字，避免错误外部地址取得同一条策略的接流资格。
 	if err := handler.Use(ctx, func(entry http.Handler) error {
 		boundary, _ := entry.(managedAuthorizationRoute)
-		return owner.validateAuthorizationMount(boundary.owner)
+		if err := owner.validateAuthorizationMount(boundary.owner); err != nil {
+			return err
+		}
+		manifest = boundary.serverRouteManifest()
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -173,7 +178,17 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	if !ok {
 		return ErrHTTPServerListen
 	}
-	return Provide[netip.AddrPort](scope, HTTPServerAddressResource, physical.AddrPort())
+	bound := physical.AddrPort()
+	if err := Provide[netip.AddrPort](scope, HTTPServerAddressResource, bound); err != nil {
+		return err
+	}
+	// 地址和已审核清单由同一只读能力发布，读取者不能拼出另一套监听身份。
+	return Provide[HTTPServerInfo](scope, HTTPServerInfoResource, &httpServerInfo{
+		address:     bound,
+		contextPath: owner.options.ContextPath,
+		routes:      manifest,
+		gate:        scope.gate,
+	})
 }
 
 // validateAuthorizationMount 核对实际监听声明与原授权目录。

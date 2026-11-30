@@ -68,6 +68,7 @@ type authorizationState struct {
 	documentation     *openAPIState
 	cryptoMetrics     map[string]*cryptoRouteMetrics
 	policyContextPath string
+	routeInfo         []AuthorizedRouteInfo
 }
 
 type AuthorizationSnapshot struct {
@@ -259,6 +260,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		}
 	}
 	coverage := naauthz.CoverageConfig{Unmatched: config.Unmatched}
+	state.routeInfo = make([]AuthorizedRouteInfo, len(routes))
 	for index, route := range routes {
 		id := route.Method + " " + nawebscope.MountedPath(state.policyContextPath, route.Path)
 		if len(id) > naauthz.MaxRouteIDBytes {
@@ -268,6 +270,23 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		if protectedFlags[index] {
 			coverage.ProtectedRoutes = append(coverage.ProtectedRoutes, id)
 		}
+		metadata := AuthorizedRouteInfo{
+			Method:       route.Method,
+			Path:         route.Path,
+			Consumes:     route.Consumes,
+			Produces:     route.Produces,
+			AuthRequired: protectedFlags[index] || bearerRoutes[index].declared == BearerRequired,
+		}
+		if auth := authRoutes[index]; auth != nil && auth.route.Requirement == AuthRequired {
+			metadata.AuthRequired = true
+		}
+		if state.documentation != nil {
+			documented := state.documentation.contracts[index]
+			metadata.OperationID = documented.OperationID
+			metadata.SuccessStatus = documented.SuccessStatus
+			metadata.Streaming = documented.Streaming
+		}
+		state.routeInfo[index] = metadata
 	}
 	tree := chi.NewRouter()
 	for index, route := range routes {

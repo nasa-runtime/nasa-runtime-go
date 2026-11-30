@@ -140,6 +140,8 @@ Routes中的每项AuthorizedRoute包含原Route及Protected声明。完整目录
 策略指向目录外或与已安装合同不一致均拒绝构造，不交付半批handler。
 
 Protected只决定覆盖审计及未命中豁免，不自动认证主体，也不让公开入口绕过显式策略。
+
+`AuthorizedHandler.RouteInfo()` 返回已经装配的业务元数据副本，包含相对模板、静态媒体和认证声明。启用 OpenAPI 时同时交付该目录对应的操作 ID、成功状态和流式属性。后续策略代次仍由原授权登记表维护。
 完整目录减去受保护集合生成公开入口豁免，All/Any、Permit/Observe/Deny与后续热更新都由同一naauthz快照裁决。
 每个已匹配路由在媒体和业务之前读取一次完整策略帧；未匹配的HTTP路径保留404，方法不符保留405，
 扫描器的任意URL不进入Observe计数。正常scope拒绝返回固定403 application/problem+json，不回显主体、scope或对象存在性。

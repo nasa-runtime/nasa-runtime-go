@@ -30,6 +30,49 @@ type RegistrationOptions struct {
 	AdmitWrite httpclient.ExternalAdmission // 可选，保护首次发布及 passing 写入。
 }
 
+// RegistrationSource 声明固定 agent、一致目录及写入使用的服务映射。
+type RegistrationSource struct {
+	AgentEndpoint string
+	APIEndpoint   string
+	Datacenter    string
+	Alias         string
+	Service       string
+}
+
+// Validate 核对固定 Consul 注册生产侧与读取侧的声明。
+//
+// 业务作用：复用实际 Consul 客户端的地址和身份范围，提前拒绝可能改变同一注册权威的输入。
+// 参数说明: 无。
+// 返回：两个地址和目录身份均可绑定时为 nil，无效声明返回固定配置错误。
+func (source RegistrationSource) Validate() error {
+	if !validConsulName(source.Datacenter, 128) || !validConsulName(source.Alias, 128) || !validConsulName(source.Service, 512) {
+		return nadisc.ErrConfig
+	}
+	if _, err := consulEndpoint(source.AgentEndpoint); err != nil {
+		return err
+	}
+	_, err := consulEndpoint(source.APIEndpoint)
+	return err
+}
+
+// MatchesRegistrationSource 核对宿主借入的 Consul 能力是否与原声明相符。
+//
+// 业务作用：写入、可见性回查和服务映射必须指向原配置权威，不能用相同别名替换成另一套后端。
+// 参数说明:
+//   - provider：宿主验证后的固定一致目录。
+//   - source：同一启动代冻结的 agent、API、数据中心和服务映射。
+//
+// 返回：双端地址、作用域和服务映射完全相符时为 true，不读取凭据或访问后端。
+func (a *Agent) MatchesRegistrationSource(provider *Provider, source RegistrationSource) bool {
+	if a == nil || a.node == "" || provider == nil || provider.client == nil || source.Service == "" {
+		return false
+	}
+	write, writeErr := consulEndpoint(source.AgentEndpoint)
+	read, readErr := consulEndpoint(source.APIEndpoint)
+	return writeErr == nil && readErr == nil && a.base.String() == write.String() && provider.base.String() == read.String() &&
+		a.options.Datacenter == source.Datacenter && provider.options.Datacenter == source.Datacenter && provider.options.Services[source.Alias] == source.Service
+}
+
 // Registration 保留单一 Consul 实例及归属的读写端点。
 type Registration struct {
 	state *registrationState

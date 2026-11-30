@@ -3,11 +3,13 @@ package napp
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -30,13 +32,18 @@ type ConsulHTTPRegistrationOptions struct {
 	Registration              string
 	Service                   string
 	AdvertiseIP               netip.Addr
+	AdvertisePort             uint16
+	Metadata                  map[string]string
 	ProbeHost                 string
+	ProbeURL                  string
 	ProbeInterval             time.Duration
 	ProbeTimeout              time.Duration
 	MonitorInterval           time.Duration
 	MonitorTimeout            time.Duration
 	ObservationGrace          time.Duration
 	DeregisterTimeout         time.Duration
+
+	expectedReadiness *DiscoveryRegistrationReadiness
 }
 
 type consulHTTPRegistrationOwner struct {
@@ -81,8 +88,13 @@ func NewConsulHTTPRegistrationComponent(agent *consul.Agent, catalog *consul.Pro
 		!validDiscoveryEligibilityName(options.Registration) || agent == nil || catalog == nil || !slices.Contains(catalog.Services(), options.Service) {
 		return Component{}, ErrConsulHTTPRegistration
 	}
-	if options.ProbeHost != "" && !validHTTPServerHost(options.ProbeHost) {
+	if options.ProbeHost != "" && (!validHTTPServerHost(options.ProbeHost) || options.ProbeURL != "") {
 		return Component{}, ErrConsulHTTPRegistration
+	}
+	if options.ProbeURL != "" {
+		if _, valid := parseConsulHTTPProbeURL(options.ProbeURL); !valid {
+			return Component{}, ErrConsulHTTPRegistration
+		}
 	}
 	if options.AdvertiseIP.IsValid() {
 		options.AdvertiseIP = options.AdvertiseIP.Unmap()
@@ -93,6 +105,7 @@ func NewConsulHTTPRegistrationComponent(agent *consul.Agent, catalog *consul.Pro
 	if !freezeConsulHTTPRegistrationTiming(&options) {
 		return Component{}, ErrConsulHTTPRegistration
 	}
+	options.Metadata = maps.Clone(options.Metadata)
 	owner := &consulHTTPRegistrationOwner{
 		options: options,
 		agent:   agent,
@@ -120,11 +133,12 @@ func freezeConsulHTTPRegistrationTiming(options *ConsulHTTPRegistrationOptions) 
 		&options.ProbeInterval, &options.ProbeTimeout, &options.MonitorInterval,
 		&options.MonitorTimeout, &options.ObservationGrace, &options.DeregisterTimeout,
 	}
+	maximum := [...]time.Duration{24 * time.Hour, 24 * time.Hour, 24 * time.Hour, time.Hour, 24 * time.Hour, 24 * time.Hour}
 	for index, fallback := range [...]time.Duration{time.Second, 500 * time.Millisecond, time.Second, 3 * time.Second, 15 * time.Second, 3 * time.Second} {
 		if *values[index] == 0 {
 			*values[index] = fallback
 		}
-		if *values[index] < time.Millisecond || *values[index]%time.Millisecond != 0 || *values[index] > time.Hour {
+		if *values[index] < time.Millisecond || *values[index]%time.Millisecond != 0 || *values[index] > maximum[index] {
 			return false
 		}
 	}
@@ -187,25 +201,39 @@ func (owner *consulHTTPRegistrationOwner) prepare(ctx context.Context, scope *Sc
 func (owner *consulHTTPRegistrationOwner) bind(listener *httpServerInfo, source *DiscoveryEligibility) error {
 	options := owner.options
 	signals := source.managed[options.Registration]
-	if signals == nil {
+	if signals == nil || options.expectedReadiness != nil && signals.policy != *options.expectedReadiness {
+		// 文件注册的启动与运行条件必须由实际资格组件原样持有。
 		return ErrConsulHTTPRegistration
 	}
 	address := listener.address
 	if options.AdvertiseIP.IsValid() {
 		address = netip.AddrPortFrom(options.AdvertiseIP, address.Port())
 	}
+	if options.AdvertisePort != 0 {
+		address = netip.AddrPortFrom(address.Addr(), options.AdvertisePort)
+	}
 	host := options.ProbeHost
 	if host == "" {
 		host = address.Addr().String()
 	}
+	path := nawebscope.MountedPath(listener.contextPath, httpDiscoveryEligibilityPrefix+"/"+options.Registration)
 	check := url.URL{
 		Scheme: "http",
 		Host:   net.JoinHostPort(host, strconv.Itoa(int(listener.address.Port()))),
-		Path:   nawebscope.MountedPath(listener.contextPath, httpDiscoveryEligibilityPrefix+"/"+options.Registration),
+		Path:   path,
+	}
+	if options.ProbeURL != "" {
+		explicit, valid := parseConsulHTTPProbeURL(options.ProbeURL)
+		if !valid || explicit.EscapedPath() != check.EscapedPath() {
+			// 显式代理地址仍须通往原监听真正拥有的注册资格路径，不能把其它成功响应当作其证据。
+			return ErrConsulHTTPRegistration
+		}
+		check = explicit
 	}
 	member, err := owner.agent.NewRegistrationFor(owner.catalog, options.Service, consul.RegistrationOptions{
-		ID:      options.Registration,
-		Address: address,
+		ID:       options.Registration,
+		Address:  address,
+		Metadata: options.Metadata,
 		HTTPCheck: &consul.HTTPHealthCheck{
 			URL:      check.String(),
 			Interval: options.ProbeInterval,
@@ -237,6 +265,23 @@ func (owner *consulHTTPRegistrationOwner) bind(listener *httpServerInfo, source 
 		done:    make(chan struct{}),
 	})
 	return nil
+}
+
+// parseConsulHTTPProbeURL 解析原代理健康入口的固定 URL。
+//
+// 业务作用：允许显式映射原业务监听，禁止把额外 URL 材料和任意方法域夹带到探针。
+// 参数说明:
+//   - raw：宿主声明的绝对 HTTP 或 HTTPS 探针地址。
+//
+// 返回：去除歧义后可用于与原资格路径比较的地址；非法声明拒绝。
+func parseConsulHTTPProbeURL(raw string) (url.URL, bool) {
+	parsed, err := url.Parse(raw)
+	if err != nil || len(raw) > 2048 || parsed.Hostname() == "" || parsed.User != nil || parsed.Opaque != "" ||
+		parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(raw, "#") || parsed.Path == "" || parsed.RawPath != "" ||
+		parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return url.URL{}, false
+	}
+	return *parsed, true
 }
 
 // start 交付原应用监督的真实远端注册任务。

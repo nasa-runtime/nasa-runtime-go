@@ -40,6 +40,7 @@ type DiscoveryEligibility struct {
 type discoveryRegistrationSignals struct {
 	startup     ReadinessContributor
 	observation ReadinessContributor
+	policy      DiscoveryRegistrationReadiness
 	claimed     atomic.Bool
 }
 
@@ -169,8 +170,8 @@ func registerDiscoveryReadiness(app *Application, scope *Scope, managed map[stri
 	}
 	signals := make(map[string]*discoveryRegistrationSignals, len(names))
 	for _, name := range names {
-		target := new(discoveryRegistrationSignals)
-		if managed[name].StartupRequired {
+		target := &discoveryRegistrationSignals{policy: managed[name]}
+		if target.policy.StartupRequired {
 			target.startup = contributors[0]
 			contributors = contributors[1:]
 		}

@@ -187,20 +187,9 @@ func discoveryEligibilityLimits(limits map[string]any) (uint64, uint64, bool) {
 //
 // 返回：连接、可写后端及精确服务匹配时为 true。
 func discoveryRegistrationService(registration, connections map[string]any) bool {
-	qualifier := "primary"
-	_, current := registration["qualifier"]
-	_, legacy := registration["connection_ref"]
-	if current && legacy {
+	qualifier, valid := discoveryRegistrationQualifier(registration)
+	if !valid {
 		return false
-	}
-	for _, key := range []string{"qualifier", "connection_ref"} {
-		if raw, exists := registration[key]; exists {
-			var valid bool
-			qualifier, valid = raw.(string)
-			if !valid || !validDiscoveryEligibilityName(qualifier) {
-				return false
-			}
-		}
 	}
 	service, valid := registration["service_name"].(string)
 	if !valid || service == "" || len(service) > 512 {
@@ -227,4 +216,30 @@ func discoveryRegistrationService(registration, connections map[string]any) bool
 	services, _ := backend["services"].(map[string]any)
 	_, exists := services[service]
 	return exists
+}
+
+// discoveryRegistrationQualifier 解析原注册使用的具名连接。
+//
+// 业务作用：主键缺席时只认固定 primary，兼容别名与主键同时出现会破坏写入权威的唯一性。
+// 参数说明:
+//   - registration：原配置中已解析的目标映射。
+//
+// 返回：唯一合法的连接名称及是否有效。
+func discoveryRegistrationQualifier(registration map[string]any) (string, bool) {
+	qualifier := "primary"
+	_, current := registration["qualifier"]
+	_, legacy := registration["connection_ref"]
+	if current && legacy {
+		return "", false
+	}
+	for _, key := range []string{"qualifier", "connection_ref"} {
+		if raw, exists := registration[key]; exists {
+			var valid bool
+			qualifier, valid = raw.(string)
+			if !valid || !validDiscoveryEligibilityName(qualifier) {
+				return "", false
+			}
+		}
+	}
+	return qualifier, true
 }

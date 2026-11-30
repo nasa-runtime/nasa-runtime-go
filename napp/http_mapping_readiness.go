@@ -138,13 +138,35 @@ func (o *authorizationComponent) mappingReady(ctx context.Context) (ready bool) 
 	if _, installed := snapshot.Coverage(); !installed {
 		return false
 	}
+	if !o.mappingKeysReady() {
+		return false
+	}
 	runtime := o.options.ModernCrypto
 	if runtime == nil {
 		return true
 	}
-	if runtime.CheckActiveRouteKeys(o.cryptoRoutes) != nil || ctx.Err() != nil || runtime.Readiness(ctx) != nil {
+	if ctx.Err() != nil || runtime.Readiness(ctx) != nil {
 		return false
 	}
 	// 远端检查可以跨过密钥轮换，再次读取可用性后才更新当前就绪证据。
-	return runtime.CheckActiveRouteKeys(o.cryptoRoutes) == nil
+	return o.mappingKeysReady()
+}
+
+// mappingKeysReady 读取冻结目录中实际声明的密码权威。
+//
+// 业务作用：任何仍由目录承诺服务的密码端点缺少活动密钥时，不能以其它协议的成功探测证明整个目录可用。
+// 参数说明: 无。
+// 返回：所有已配置运行时均能读取可用的原密钥时为 true。
+func (o *authorizationComponent) mappingKeysReady() bool {
+	for index := range o.options.Routes {
+		route := &o.options.Routes[index]
+		if route.LegacyAES != nil && route.LegacyAES.Runtime.CheckActiveKey() != nil {
+			return false
+		}
+		if route.LegacyRSA != nil && route.LegacyRSA.Runtime.CheckActiveKey() != nil {
+			return false
+		}
+	}
+	runtime := o.options.ModernCrypto
+	return runtime == nil || runtime.CheckActiveRouteKeys(o.cryptoRoutes) == nil
 }

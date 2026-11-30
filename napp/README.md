@@ -658,7 +658,7 @@ HTTP接口自身在原Gate.Admit内只登记短本地责任，离开锁后才执
 
 `HTTPGovernanceOptions.RequestBodyLimit` 或 `server.request_body_limit_bytes` 设置缓冲提取器的单次字节上限。由 `naweb.BufferedRequestBody` 提取的正文缺省限为 2 MiB，超限返回 413。提取器在路由原身份与媒体门禁通过后读取业务正文，原始 Body 流、密码信封及幂等处理使用各自的读取合同。
 
-受管 HTTP 治理每五秒复验已安装的授权覆盖、可用的 modern-v2 密钥及必需的重放后端。`HTTPGovernanceOptions.MappingReadinessCritical` 或 `server.mapping_readiness_critical` 指定复验失败是否使应用报告未就绪。缺省为非关键，失败降低该项状态并保留最后审核通过的路由。`/readyz` 只读取已确认的证据，密码请求各自复验其实际重放资格。停止时取消新探测，已经运行的探测退出后才释放依赖。
+受管 HTTP 治理每五秒复验已安装的授权覆盖、可用的当前密码密钥及必需的重放后端。`HTTPGovernanceOptions.MappingReadinessCritical` 或 `server.mapping_readiness_critical` 指定复验失败是否使应用报告未就绪。缺省为非关键，失败降低该项状态并保留最后审核通过的路由。`/readyz` 只读取已确认的证据。各密码请求按其线路合同复验实际处理资格。停止时取消新探测，已经运行的探测退出后才释放依赖。
 
 设置 `HTTPGovernanceOptions.HealthProbes` 后，`AuthorizationHTTPResource` 提供 `GET` 与 `HEAD /healthz`、`/readyz`。探针共用框架关联、全局并发和传输治理，跳过业务路由认证与拦截器。在探针处理器内，存活返回空 200，就绪按应用生命周期及关键依赖证据返回空 200 或 503。启用时两个精确路径由探针独占，业务声明冲突会拒绝准备。从文件装配时 `server.health` 缺省开启，显式 `false` 可关闭。
 

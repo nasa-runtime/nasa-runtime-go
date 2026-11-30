@@ -194,31 +194,8 @@ func (owner *consulHTTPRegistrationOwner) prepare(ctx context.Context, scope *Sc
 		// 同一个运行描述只能在原应用持有 Consul 写入权，第二次安装不得接管原实例。
 		return ErrResourceRegistrationClosed
 	}
-	info, err := Lookup[HTTPServerInfo](scope, owner.options.ListenerOwner, HTTPServerInfoResource)
-	if err != nil {
-		return err
-	}
-	var listener *httpServerInfo
-	if err := info.Use(ctx, func(value HTTPServerInfo) error {
-		listener, _ = value.(*httpServerInfo)
-		if listener == nil || listener.gate != scope.gate || owner.options.TTL == 0 && listener.discoveryOwner != owner.options.DiscoveryEligibilityOwner {
-			// 注册必须能由此监听的原授权入口回答，不能借同名或替代应用的探针确权。
-			return ErrConsulHTTPRegistration
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	source, err := Lookup[*DiscoveryEligibility](scope, owner.options.DiscoveryEligibilityOwner, DiscoveryEligibilityResource)
-	if err != nil {
-		return err
-	}
-	return source.Use(ctx, func(value *DiscoveryEligibility) error {
-		if value == nil || value.app != app || value.owner != owner.options.DiscoveryEligibilityOwner {
-			return ErrConsulHTTPRegistration
-		}
-		return owner.bind(listener, value)
-	})
+	return useHTTPRegistrationTarget(ctx, scope, owner.options.ListenerOwner, owner.options.DiscoveryEligibilityOwner,
+		owner.options.TTL == 0, ErrConsulHTTPRegistration, owner.bind)
 }
 
 // bind 生成源于原监听器的唯一 Consul 实例和 HTTP 检查。
@@ -236,13 +213,7 @@ func (owner *consulHTTPRegistrationOwner) bind(listener *httpServerInfo, source 
 		// 文件注册的启动与运行条件必须由实际资格组件原样持有。
 		return ErrConsulHTTPRegistration
 	}
-	address := listener.address
-	if options.AdvertiseIP.IsValid() {
-		address = netip.AddrPortFrom(options.AdvertiseIP, address.Port())
-	}
-	if options.AdvertisePort != 0 {
-		address = netip.AddrPortFrom(address.Addr(), options.AdvertisePort)
-	}
+	address := discoveryAdvertisedAddress(listener.address, options.AdvertiseIP, options.AdvertisePort)
 	var check *consul.HTTPHealthCheck
 	if options.TTL == 0 {
 		var err error

@@ -170,6 +170,7 @@ type Application struct {
 
 	readiness            *ReadinessRegistry
 	initializerReadiness *ReadinessRegistry
+	registrationKeys     sync.Map
 	shutdownTasks        *shutdownTaskGroup
 	readinessFault       nalog.EventGate
 }

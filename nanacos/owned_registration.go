@@ -45,6 +45,16 @@ type OwnedRegistration struct {
 	state *ownedRegistrationState
 }
 
+// RegistrationKey 可比较同一 Nacos 权威内的物理写入身份。
+// 集群和持久性不参与写入身份，不能用它们划分重叠端点。
+type RegistrationKey struct {
+	endpoint  string
+	namespace string
+	group     string
+	service   string
+	address   netip.AddrPort
+}
+
 type publicationState uint8
 
 const (
@@ -93,6 +103,23 @@ func (c *Client) NewOwnedRegistration(options OwnedRegistrationOptions) (*OwnedR
 			gate:         make(chan struct{}, 1),
 		},
 	}, nil
+}
+
+// Key 业务作用：让宿主在启动前拒绝同一物理写入范围内的重复注册。
+// 参数说明: 无。
+// 返回：可用于相等比较的只读键。空句柄交付零值。
+func (r *OwnedRegistration) Key() RegistrationKey {
+	if r == nil || r.state == nil {
+		return RegistrationKey{}
+	}
+	s := r.state
+	return RegistrationKey{
+		endpoint:  s.client.baseURL,
+		namespace: s.client.namespace,
+		group:     s.client.group,
+		service:   s.service,
+		address:   s.address,
+	}
 }
 
 // Register 业务作用：确认所有集群中原端点空缺，再在实际写入移交处复验本地资格。

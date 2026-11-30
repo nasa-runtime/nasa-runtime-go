@@ -146,6 +146,17 @@ func freezeFileRequestStartupResources(ctx context.Context, resources FileConfig
 			exists:      len(plan.declaration) != 0,
 		})
 	}
+	if plan := resources.DiscoveryEligibility; plan != nil {
+		if !plan.parsed {
+			return nil, ErrDiscoveryEligibility
+		}
+		// 原发现连接、发布目标和资格开关共用同一启动代，配置换代不能另行切换注册权威。
+		guards = append(guards, &fixedResourceReloadGuard{
+			path:        discoveryConfigPath,
+			declaration: plan.declaration,
+			exists:      plan.exists,
+		})
+	}
 	if plan := resources.RedisLeaders; plan != nil {
 		if plan.specs == nil {
 			return nil, ErrRedisLeadersPlan

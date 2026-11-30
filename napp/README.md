@@ -709,6 +709,8 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 
 要让注册中心查询本地接流资格，用 `NewDiscoveryEligibilityComponent` 声明原计划的注册标识，再用 `AuthorizationOptions.DiscoveryEligibilityOwner` 选定这个组件。HTTP 入口保留 `GET` 和 `HEAD /discovery/eligible/{registration}`，沿监听的同一上下文前缀和请求治理。已声明目标在应用开放且本地关键证据有效时返回空正文 200。未知目标或失去本地资格返回空正文 503。资格查询只读本地状态，跳过该发现组件自身的远端注册证据。`/readyz` 仍检查所有关键证据。资格路径及其相交业务模板由应用启动时独占校验。
 
+从文件装配时，`ConfigSnapshot.DiscoveryEligibilityPlan(ctx)` 使用 `discovery.enabled`、`discovery.eligibility_probe` 和同一段中固定的命名注册。`Options()` 在两个开关均开启时给出本地资格组件选项。注册项引用 `qualifier` 对应的连接和该连接内的 `service_name` 别名，省略 `qualifier` 使用 `primary`。本地注册目录默认最多 64 项，可用 `discovery.limits.max_registrations` 指定 1 至 65536 项。宿主负责同代后端装配。把实际计划交给 `FileConfigRequestStartupResources.DiscoveryEligibility` 后，整个 `discovery` 段变更都要求重启，当前请求配置和资格目录继续采用原代次。
+
 快照的 `Metrics` 记录实际 HTTP/1、h2c 请求与 TCP 连接，包括在途请求、4xx、5xx、物理容量拒绝、监听接入错误、初始协议判定失败及服务器发送的 h2c 错误 GOAWAY。单 stream 取消归还在途计数，普通连接轮转沿用正常 GOAWAY。各字段由原计数器独立读取。
 
 统一观测出口可在 `MetricsExporterOptions.HTTPServerOwner` 指定原监听组件名。出口通过 `HTTPServerMetricsResource` 读取同一份统计，供 Prometheus 抓取、推送和 OTLP 使用。七个指标族共八条固定序列，业务维度仅含 `protocol` 或容量拒绝的 `reason`。停机尾批仍可读取最后的本地计数。

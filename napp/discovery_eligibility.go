@@ -6,14 +6,18 @@ import (
 )
 
 const DiscoveryEligibilityResource = "discovery_eligibility"
-const maxDiscoveryEligibilityRegistrations = 64
+const (
+	defaultDiscoveryEligibilityRegistrations = 64
+	maxDiscoveryEligibilityRegistrations     = 65536
+)
 
 var ErrDiscoveryEligibility = errors.New("napp: invalid discovery eligibility declaration")
 
 // DiscoveryEligibilityOptions 选择实际注册计划所用的本地目标身份。
 type DiscoveryEligibilityOptions struct {
-	Name          string
-	Registrations []string
+	Name             string
+	Registrations    []string
+	MaxRegistrations int
 }
 
 // DiscoveryEligibility 读取同一应用已声明目标的本地接流资格。
@@ -27,14 +31,18 @@ type DiscoveryEligibility struct {
 //
 // 业务作用：注册中心确认必须消费本地业务资格，避免探针反向依赖需要该探针才能成立的远端确认。
 // 参数说明:
-//   - options：当前发现组件名及原本地注册目标标识，组件缺省名为 discovery。
+//   - options：当前发现组件名、本地注册目标及目录容量，缺省名为 discovery，缺省容量为 64。
 //
 // 返回：发布同应用只读资格的组件。重复、非法或超额目标在准备前拒绝。
 func NewDiscoveryEligibilityComponent(options DiscoveryEligibilityOptions) (Component, error) {
 	if options.Name == "" {
 		options.Name = "discovery"
 	}
-	if !validResourceName(options.Name) || len(options.Registrations) > maxDiscoveryEligibilityRegistrations {
+	if options.MaxRegistrations == 0 {
+		options.MaxRegistrations = defaultDiscoveryEligibilityRegistrations
+	}
+	if !validResourceName(options.Name) || options.MaxRegistrations < 1 ||
+		options.MaxRegistrations > maxDiscoveryEligibilityRegistrations || len(options.Registrations) > options.MaxRegistrations {
 		return Component{}, ErrDiscoveryEligibility
 	}
 	registrations := make(map[string]struct{}, len(options.Registrations))

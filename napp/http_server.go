@@ -28,10 +28,13 @@ type HTTPServerOptions struct {
 	ContextPath        string
 	MaxConnections     int
 	HandshakeTimeout   time.Duration
+	HTTP2              *HTTP2TransportOptions
 }
 
 type applicationHTTPServerOwner struct {
 	options HTTPServerOptions
+	http2   *http.HTTP2Config
+	headers int
 	app     atomic.Pointer[Application]
 	live    atomic.Pointer[applicationHTTPServer]
 }
@@ -71,6 +74,14 @@ func NewHTTPServerComponent(options HTTPServerOptions) (Component, error) {
 		return Component{}, ErrHTTPServerOptions
 	}
 	owner := &applicationHTTPServerOwner{options: options}
+	if options.HTTP2 != nil {
+		plan, headers, err := freezeHTTP2Transport(*options.HTTP2)
+		if err != nil {
+			return Component{}, err
+		}
+		owner.http2, owner.headers = plan, headers
+		owner.options.HTTP2 = nil
+	}
 	return Component{
 		Name:          options.Name,
 		Dependencies:  []string{options.AuthorizationOwner},
@@ -109,12 +120,15 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
-	bounded := newApplicationHTTPListener(listener, owner.options.MaxConnections)
+	protocols.SetUnencryptedHTTP2(owner.http2 != nil)
+	bounded := newApplicationHTTPListener(listener, owner.options.MaxConnections, owner.http2 != nil)
 	server := &applicationHTTPServer{
 		listener: bounded,
 		server: &http.Server{
 			Handler:           mountHTTPServerContext(owner.options.ContextPath, borrowedHTTPAuthorization{gate: scope.gate, handler: handler}),
 			Protocols:         protocols,
+			HTTP2:             owner.http2,
+			MaxHeaderBytes:    owner.headers,
 			ReadHeaderTimeout: owner.options.HandshakeTimeout,
 			ConnState:         bounded.recordProtocolState,
 		},

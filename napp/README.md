@@ -681,7 +681,9 @@ server:
 
 `NewHTTPServerComponent` 通过 `HTTPServerOptions.AuthorizationOwner` 借用明确的授权目录。组件准备时绑定实际端口，供声明依赖的消费者从 `HTTPServerAddressResource` 读取 `netip.AddrPort`。整组成功启动后才开始处理 HTTP。空 `Host` 使用回环，零 `Port` 由操作系统分配。
 
-`ContextPath` 按完整路径段挂载同一业务目录及探针，原线上请求目标和查询仍可用于密码 AAD 与签名。监听接纳 HTTP/1，缺省最多同时持有 256 条 TCP 连接，请求头读取时限为 10 秒。超过连接上限时在协议解析前关闭新连接。停止先关闭监听和等候请求头的连接，再排干已接纳的请求与物理 TCP 连接。业务接管连接后须关闭原连接，应用以实际关闭为释放依赖的依据。
+`ContextPath` 按完整路径段挂载同一业务目录及探针，原线上请求目标和查询仍可用于密码 AAD 与签名。监听缺省接纳 HTTP/1，最多同时持有 256 条 TCP 连接，请求头读取时限为 10 秒。超过连接上限时在协议解析前关闭新连接。停止先关闭监听和等候请求头的连接，再排干已接纳的请求与物理 TCP 连接。业务接管连接后须关闭原连接，应用以实际关闭为释放依赖的依据。
+
+提供 `HTTPServerOptions.HTTP2` 后，同一明文端口允许 h2c prior knowledge，与 HTTP/1 共用 TCP 连接容量。HTTP/2 stream 数量、初始流控、帧尺寸、头列表、HPACK 表及 PING 探活沿显式运输配置生效。标准引擎要求连接初始窗口至少 65,535 字节，头列表上限须大于 320 字节。启用后共享相同的 HTTP 头尺寸预算。停止向已建立的 HTTP/2 连接发送 GOAWAY，等待已接纳的 stream 与连接退出。
 
 `server.enabled: false` 禁用本投影的治理装配。省略时启用关联、安全缺省和异常边界。跨域默认关闭，启用后必须明确来源；默认方法为 GET、POST、PUT、PATCH、DELETE 和 OPTIONS，允许 Content-Type 与 Authorization，预检缓存 600 秒。压缩默认关闭，启用后阈值为 1 至 65535 字节，默认 1024 字节。省略总期限及全局并发上限时不开启相应限制。可信代理列表供同代本地限流使用。
 

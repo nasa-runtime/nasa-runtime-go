@@ -14,6 +14,7 @@ type applicationHTTPListener struct {
 	net.Listener
 	mu          sync.Mutex
 	max         int
+	http2       bool
 	connections map[*ownedHTTPConnection]http.ConnState
 	closed      bool
 	idle        chan struct{}
@@ -24,6 +25,8 @@ type ownedHTTPConnection struct {
 	net.Conn
 	owner *applicationHTTPListener
 	once  sync.Once
+	read  sync.Mutex
+	probe http2PrefaceProbe
 }
 
 // newApplicationHTTPListener 给已绑定的 TCP 端口装入同一物理连接预算。
@@ -32,12 +35,14 @@ type ownedHTTPConnection struct {
 // 参数说明:
 //   - listener：当前应用已独占的真实 TCP 端口。
 //   - maximum：当前监听可同时持有的真实连接数。
+//   - http2：本监听是否允许明文协议前言判定。
 //
 // 返回：共享准入和退出责任的私有监听装饰。
-func newApplicationHTTPListener(listener net.Listener, maximum int) *applicationHTTPListener {
+func newApplicationHTTPListener(listener net.Listener, maximum int, http2 bool) *applicationHTTPListener {
 	return &applicationHTTPListener{
 		Listener:    listener,
 		max:         maximum,
+		http2:       http2,
 		connections: make(map[*ownedHTTPConnection]http.ConnState),
 		idle:        make(chan struct{}),
 	}

@@ -25,7 +25,7 @@ const (
 // 返回：可独立核对的状态码和结构化应答。鉴权失败、传输失败或结构不完整时拒绝使用证据。
 func (c *Client) adminEvidence(ctx context.Context, path string, values url.Values) (int, namingResponse, error) {
 	var evidence namingResponse
-	token, err := nacosAccessToken(ctx, c.accessToken)
+	token, credential, err := c.namingAuthorization(ctx)
 	if err != nil {
 		return 0, evidence, err
 	}
@@ -57,6 +57,7 @@ func (c *Client) adminEvidence(ctx context.Context, path string, values url.Valu
 		return 0, evidence, errors.Join(ErrRequest, err)
 	}
 	if response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
+		c.revokeNamingCredential(credential)
 		return 0, evidence, ErrAuthentication
 	}
 	if err != nil || response == nil {
@@ -70,6 +71,7 @@ func (c *Client) adminEvidence(ctx context.Context, path string, values url.Valu
 	}
 	switch *evidence.Code {
 	case 401, 403, 10001:
+		c.revokeNamingCredential(credential)
 		return 0, evidence, ErrAuthentication
 	}
 	return response.StatusCode, evidence, nil

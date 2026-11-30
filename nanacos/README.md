@@ -11,6 +11,8 @@
 
 令牌获取和命名请求共享 `Timeout`，默认 10 秒。调用方期限和 HTTP 客户端的实际传输预算可以进一步收紧。默认 `User-Agent` 为 `nasa-runtime-go`，显式配置优先。HTTP 客户端的生命周期仍由调用方管理。
 
+用 `NewNamingLogin` 构造原生登录材料并设置 `Options.Login`，客户端即可在原请求期限内向同一 Nacos 权威登录。`Login` 与外部 `AccessToken` 互斥。并发调用共享登录，令牌缓存到服务端有效期的五分之四。收到实际鉴权拒绝时只撤销原请求使用的缓存代次，下一次独立调用可重新登录。管理查询和写入共用这一凭据。
+
 用 `NewProvider` 将显式服务别名绑定到同一个命名客户端，再交给 [`nadisc.NewConnection`](../nadisc/README.md) 共享查询。观察结果保留 Nacos Client OpenAPI 对该身份可见的健康、启用、权重及元数据。未绑定服务、鉴权拒绝或不完整应答会撤销旧路由资格。管理态可见性由 Nacos 权限和管理接口决定。
 
 ## 受管实例归属

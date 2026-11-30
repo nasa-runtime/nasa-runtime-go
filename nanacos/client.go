@@ -39,6 +39,7 @@ type Options struct {
 	Cluster     string                                // 零值为 DEFAULT，查询和写入使用同一集群。
 	UserAgent   *string                               // 空指针继承 HTTP 客户端默认值，显式空字符串不发送。
 	AccessToken func(context.Context) (string, error) // 可选的并发安全令牌来源，使用当前请求上下文。
+	Login       *NamingLogin                          // 原生命名登录；与 AccessToken 互斥。
 	Timeout     time.Duration                         // 令牌获取和命名请求共享的期限，零值为十秒。
 }
 
@@ -53,6 +54,7 @@ type Client struct {
 	cluster     string
 	userAgent   *string
 	accessToken func(context.Context) (string, error)
+	login       *namingLoginCache
 	timeout     time.Duration
 }
 
@@ -79,6 +81,10 @@ func New(client *httpclient.Client, options Options) (*Client, error) {
 		options.Timeout < 0 || options.Timeout > httpclient.MaxTimeout {
 		return nil, ErrConfig
 	}
+	if options.Login != nil && (options.AccessToken != nil || options.Login.username == "" || options.Login.password == "") {
+		// 同一命名客户端只持有一个凭据权威，歧义时禁止借另一身份重试。
+		return nil, ErrConfig
+	}
 	c := &Client{
 		http:        client,
 		endpoints:   endpoints,
@@ -88,6 +94,12 @@ func New(client *httpclient.Client, options Options) (*Client, error) {
 		cluster:     options.Cluster,
 		accessToken: options.AccessToken,
 		timeout:     options.Timeout,
+	}
+	if options.Login != nil {
+		c.login = &namingLoginCache{
+			credentials: *options.Login,
+			turn:        make(chan struct{}, 1),
+		}
 	}
 	if options.UserAgent != nil {
 		value := *options.UserAgent
@@ -238,7 +250,7 @@ func nacosAccessToken(ctx context.Context, source func(context.Context) (string,
 	if err != nil {
 		return "", errors.Join(ErrAuthentication, ErrTokenUnavailable, ctx.Err())
 	}
-	if len(token) == 0 || len(token) > 8192 || strings.ContainsAny(token, " \t\r\n") {
+	if !validNacosAccessToken(token) {
 		return "", errors.Join(ErrAuthentication, ctx.Err())
 	}
 	return token, nil
@@ -298,12 +310,15 @@ func (c *Client) callAdmitted(ctx context.Context, method, pathSuffix string, va
 		External: true,
 		Headers:  nacosHeaders(c.userAgent),
 	}
-	if err := attachBearerToken(ctx, request.Headers, c.accessToken); err != nil {
+	value, credential, err := c.namingAuthorization(ctx)
+	if err != nil {
 		return nil, err
+	}
+	if value != "" {
+		request.Headers.Set("Authorization", "Bearer "+value)
 	}
 	request.URL = c.requestURL(namingPath + pathSuffix)
 	var response *httpclient.Response
-	var err error
 	if method == http.MethodPost {
 		if admit == nil {
 			response, err = httpclient.PostForm(ctx, c.http, request, values, httpclient.CallOptions{})
@@ -318,7 +333,11 @@ func (c *Client) callAdmitted(ctx context.Context, method, pathSuffix string, va
 		}
 		response, err = c.http.Do(ctx, prepared)
 	}
-	return readNamingResponse(ctx, response, err)
+	data, err := readNamingResponse(ctx, response, err)
+	if errors.Is(err, ErrAuthentication) {
+		c.revokeNamingCredential(credential)
+	}
+	return data, err
 }
 
 // readNamingResponse 业务作用：只有完整传输和结构化协议结果能确定是否取得 Nacos 权威事实。
@@ -359,7 +378,7 @@ func readNamingResponse(ctx context.Context, response *httpclient.Response, call
 		if callErr == nil && len(result.Data) != 0 {
 			return result.Data, nil
 		}
-	case 10001:
+	case 401, 403, 10001:
 		return nil, ErrAuthentication
 	case 21003:
 		return nil, ErrInstanceMissing

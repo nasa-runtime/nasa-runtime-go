@@ -765,6 +765,8 @@ server:
 
 `context_path` 和 `context-path` 任选其一。`http2.max_connections`、`http2.connection_handshake_timeout_ms` 和 `http2.max_connection_age_ms` 在 HTTP/1 模式同样生效，省略连接年龄或设为 `null` 时关闭轮转。启用 h2c 时，可配置 `initial_stream_window_size`、`initial_connection_window_size`、`max_frame_size`、`max_header_list_size`、`header_table_size`、`keep_alive_interval_ms` 和 `keep_alive_timeout_ms`。`http2` 对象中的未知或不受支持字段会拒绝启动计划。
 
+支持每服务端 `HTTP2Config.EnableConnectProtocol` 的 Go 标准驱动可以用 `http2.enable_connect_protocol` 为当前监听开放 RFC 8441。请求仍由应用已声明的 CONNECT 路由授权与处理，协议字段通过 `r.Header.Get(":protocol")` 交付。同一进程的监听分别应用自己的配置，宿主主动设置的进程级 `GODEBUG` 仍由标准库执行。显式启用要求驱动提供独立开关。
+
 ## 受管 OpenAPI 文档
 
 `AuthorizationOptions.OpenAPI` 显式接收 [naweb.NewOpenAPIPlan](../naweb/README.md) 已冻结的原计划。声明阶段纯预检计划与本组件完整路由的精确一致性，再复制计划句柄；零值或漂移拒绝声明，不安装原策略覆盖、不执行 handler、不宣称应用已 Ready。Prepare 将该计划交给同一个授权 handler，完整文档和路由合同通过后才发布资源。

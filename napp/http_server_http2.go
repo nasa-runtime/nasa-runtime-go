@@ -1,6 +1,7 @@
 package napp
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -18,7 +19,11 @@ type HTTP2TransportOptions struct {
 	HeaderTableSize             uint32
 	KeepAliveInterval           time.Duration
 	KeepAliveTimeout            time.Duration
+	EnableConnectProtocol       bool // 在当前监听声明 RFC 8441。
 }
+
+// ErrHTTP2ConnectUnsupported 表示当前标准驱动没有独立监听的 Extended CONNECT 能力。
+var ErrHTTP2ConnectUnsupported = errors.New("napp: HTTP/2 extended CONNECT is unavailable for this listener")
 
 const http2HeaderOverhead = 320
 const http2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -147,6 +152,10 @@ func freezeHTTP2Transport(configured HTTP2TransportOptions) (*http.HTTP2Config, 
 		options.SendPingTimeout < time.Millisecond || options.SendPingTimeout > nabudget.MaxRequestDuration ||
 		options.PingTimeout < time.Millisecond || options.PingTimeout > nabudget.MaxRequestDuration {
 		return nil, 0, ErrHTTPServerOptions
+	}
+	if configured.EnableConnectProtocol && !enableHTTP2ConnectProtocol(&options) {
+		// 原设置必须由当前监听的协议驱动执行，不能借进程开关影响其它监听。
+		return nil, 0, errors.Join(ErrHTTPServerOptions, ErrHTTP2ConnectUnsupported)
 	}
 	// 只在 HTTP/2 引擎使用这个值，net/http 加固定字段开销后发布 SETTINGS_MAX_HEADER_LIST_SIZE。
 	return &options, headers - http2HeaderOverhead, nil

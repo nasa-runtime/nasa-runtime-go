@@ -37,6 +37,7 @@ type httpServerFileConfig struct {
 
 type http2FileConfig struct {
 	Enabled                     bool    `naml:"enabled,optional"`
+	EnableConnectProtocol       bool    `naml:"enable_connect_protocol,optional"`
 	MaxConnections              uint64  `naml:"max_connections,optional"`
 	HandshakeMillis             uint64  `naml:"connection_handshake_timeout_ms,optional"`
 	MaxConcurrentStreams        uint32  `naml:"max_concurrent_streams,optional"`
@@ -136,8 +137,14 @@ const maxHTTPServerMillis = uint64(nabudget.MaxRequestDuration / time.Millisecon
 //
 // 返回：每个已支持字段的类型及范围合法时为 true；未知或未受管的运输边界拒绝。
 func strictHTTP2FileFields(fields map[string]any) bool {
+	connect, _ := fields["enable_connect_protocol"].(bool)
+	enabled, _ := fields["enabled"].(bool)
+	if connect && !enabled {
+		// 显式协议能力必须有实际 h2c 监听承接，关闭时不能制造配置已生效的假象。
+		return false
+	}
 	for name, value := range fields {
-		if name == "enabled" {
+		if name == "enabled" || name == "enable_connect_protocol" {
 			if _, valid := value.(bool); !valid {
 				return false
 			}
@@ -222,8 +229,12 @@ func (source httpServerFileConfig) options() (*HTTPServerOptions, error) {
 				HeaderTableSize:             transport.HeaderTableSize,
 				KeepAliveInterval:           time.Duration(transport.KeepAliveIntervalMillis) * time.Millisecond,
 				KeepAliveTimeout:            time.Duration(transport.KeepAliveTimeoutMillis) * time.Millisecond,
+				EnableConnectProtocol:       transport.EnableConnectProtocol,
 			}
 			if _, _, err := freezeHTTP2Transport(*h2); err != nil {
+				if errors.Is(err, ErrHTTP2ConnectUnsupported) {
+					return nil, errors.Join(ErrHTTPServerPlan, err)
+				}
 				return nil, ErrHTTPServerPlan
 			}
 			options.HTTP2 = h2

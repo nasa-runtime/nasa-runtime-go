@@ -312,7 +312,7 @@ func (owner *applicationHTTPServerOwner) drain(ctx context.Context) error {
 			return err
 		}
 	}
-	return waitHTTPServerIdle(ctx, server.work.idle)
+	return waitHTTPCompletion(ctx, server.work.idle)
 }
 
 // drainTransport 验证 HTTP 引擎和所有物理 TCP 连接实际退出。
@@ -326,13 +326,13 @@ func (server *applicationHTTPServer) drainTransport(ctx context.Context) error {
 	if err := server.server.Shutdown(ctx); err != nil {
 		return err
 	}
-	if err := waitHTTPServerIdle(ctx, server.listener.idle); err != nil {
+	if err := waitHTTPCompletion(ctx, server.listener.idle); err != nil {
 		return err
 	}
 	if !server.started.Load() {
 		return nil
 	}
-	return waitHTTPServerIdle(ctx, server.done)
+	return waitHTTPCompletion(ctx, server.done)
 }
 
 type borrowedHTTPAuthorization struct {

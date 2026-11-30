@@ -42,6 +42,7 @@ const (
 	ReadinessDegraded
 	ReadinessTLSCertificateExpiring
 	ReadinessTLSCertificateExpired
+	ReadinessRouteAuditFailed
 )
 
 // ReadinessPolicy 冻结关键性、连续观测阈值和新鲜度窗口；阈值必须大于零，StaleAfter零值禁用过期。

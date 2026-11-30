@@ -10,28 +10,30 @@ import (
 
 // HTTPGovernanceOptions 固定受管授权入口的整条 HTTP 治理链。
 type HTTPGovernanceOptions struct {
-	HealthProbes     bool
-	Trace            bool
-	RequestBodyLimit int64
-	RequestDeadline  time.Duration
-	LocalRateLimit   *LocalRateLimitOptions
-	LoadShed         *HTTPLoadShedOptions
-	CORS             *HTTPCORSOptions
-	GzipMinimum      *uint16
+	HealthProbes             bool
+	Trace                    bool
+	RequestBodyLimit         int64
+	MappingReadinessCritical bool
+	RequestDeadline          time.Duration
+	LocalRateLimit           *LocalRateLimitOptions
+	LoadShed                 *HTTPLoadShedOptions
+	CORS                     *HTTPCORSOptions
+	GzipMinimum              *uint16
 
 	configuredUnmatched *naauthz.UnmatchedRoutePolicy
 	policyContextPath   *string
 }
 
 type authorizationHTTPGovernance struct {
-	health    bool
-	trace     bool
-	bodyLimit int64
-	deadline  *HTTPRequestBudget
-	local     *LocalRateLimit
-	load      *HTTPLoadShed
-	cors      *HTTPCORS
-	gzip      *uint16
+	health          bool
+	trace           bool
+	bodyLimit       int64
+	mappingCritical bool
+	deadline        *HTTPRequestBudget
+	local           *LocalRateLimit
+	load            *HTTPLoadShed
+	cors            *HTTPCORS
+	gzip            *uint16
 }
 
 // newAuthorizationHTTPGovernance 在授权目录进入准备前冻结全部治理配置。
@@ -49,9 +51,10 @@ func newAuthorizationHTTPGovernance(options *HTTPGovernanceOptions) (*authorizat
 		return nil, naweb.ErrRequestBodyLimit
 	}
 	policy := &authorizationHTTPGovernance{
-		health:    options.HealthProbes,
-		trace:     options.Trace,
-		bodyLimit: options.RequestBodyLimit,
+		health:          options.HealthProbes,
+		trace:           options.Trace,
+		bodyLimit:       options.RequestBodyLimit,
+		mappingCritical: options.MappingReadinessCritical,
 	}
 	var err error
 	if options.RequestDeadline != 0 {

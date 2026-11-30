@@ -55,7 +55,7 @@ func (requests *httpServerRequests) release() {
 	}
 }
 
-// waitHTTPServerIdle 在原停机时间内确认实际退出。
+// waitHTTPCompletion 在原停机时间内确认 HTTP 相关责任实际退出。
 //
 // 业务作用：已经确认完成的原阶段可以释放；观察超时仍保留其它未结束的责任。
 // 参数说明:
@@ -63,7 +63,7 @@ func (requests *httpServerRequests) release() {
 //   - done：仅在实际工作退出后关闭的通道。
 //
 // 返回：观察到确切完成时返回 nil，预算耗尽且尚未完成时返回原取消原因。
-func waitHTTPServerIdle(ctx context.Context, done <-chan struct{}) error {
+func waitHTTPCompletion(ctx context.Context, done <-chan struct{}) error {
 	select {
 	case <-done:
 		return nil

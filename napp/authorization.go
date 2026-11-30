@@ -52,6 +52,8 @@ type authorizationComponent struct {
 	governance         *authorizationHTTPGovernance
 	bearerConditions   bool
 	boundPolicyContext bool
+	cryptoRoutes       []naweb.ModernCryptoRoute
+	mapping            atomic.Pointer[authorizationMappingMonitor]
 	prepared           atomic.Bool
 	app                atomic.Pointer[Application]
 	gate               atomic.Pointer[Gate]
@@ -134,6 +136,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		options.Interceptors = &plan
 	}
 	usesModernCrypto := false
+	var cryptoRoutes []naweb.ModernCryptoRoute
 	usesLegacyCrypto := false
 	bearerConditions := false
 	for index := range options.Routes {
@@ -199,6 +202,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 			usesModernCrypto = true
 			crypto := *declared
 			options.Routes[index].Crypto = &crypto
+			cryptoRoutes = append(cryptoRoutes, crypto)
 		}
 	}
 	if usesModernCrypto {
@@ -293,12 +297,14 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 		governance:         governance,
 		bearerConditions:   bearerConditions,
 		boundPolicyContext: boundPolicyContext,
+		cryptoRoutes:       cryptoRoutes,
 		idle:               make(chan struct{}),
 	}
 	return Component{
 		Name:              options.Name,
 		Dependencies:      dependencies,
 		Prepare:           owner.prepare,
+		Start:             owner.startMappingMonitor,
 		StopAdmission:     owner.stop,
 		Drain:             owner.drain,
 		httpAuthorization: owner,
@@ -355,7 +361,12 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		return err
 	}
 	if runtime := o.options.ModernCrypto; runtime != nil {
-		// 在授权覆盖、HTTP 资源和幂等来源发布前核对原重放后端，避免密文入口开放后失去占位能力。
+		// 在授权覆盖和入口发布前确认密钥与重放权威，避免启动时已经无法服务的密码路由获得接流资格。
+		if o.governance != nil {
+			if err := runtime.CheckActiveRouteKeys(o.cryptoRoutes); err != nil {
+				return ErrAuthorizationComponent
+			}
+		}
 		if err := runtime.Readiness(ctx); err != nil {
 			applicationLogger.Error("HTTP crypto replay store unavailable", "operation", "authorization_crypto_prepare")
 			return ErrAuthorizationComponent
@@ -434,6 +445,11 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if o.governance != nil {
+		if err := o.prepareMappingMonitor(scope); err != nil {
+			return err
+		}
+	}
 	// 同批交付已审核的文档目录和最终治理入口，应用开启共享准入之前不对外接流。
 	o.endpoint.Store(&authorizationHTTPEndpoint{
 		entry:   entry,
@@ -462,7 +478,7 @@ func (o *authorizationComponent) stopping() bool {
 	return stopping
 }
 
-// stop 业务作用：在共享Gate撤权后无IO地停止HTTP、文档及对象调用准入，保留全部原实际执行责任。
+// stop 业务作用：在共享Gate撤权后撤销HTTP、文档、对象调用和新映射探测，保留全部原实际执行责任。
 // 参数说明: 无。
 // 返回：短内存操作完成；未绑定或仍开放的原应用不受其它清理调用影响。
 func (o *authorizationComponent) stop() {
@@ -477,20 +493,29 @@ func (o *authorizationComponent) stop() {
 		}
 	}
 	o.mu.Unlock()
+	if monitor := o.mapping.Load(); monitor != nil {
+		// 停机先撤销新探测，旧探测及同步日志继续由同一组件排干。
+		monitor.cancel()
+	}
 	if objects := o.objects.Load(); objects != nil {
 		objects.StopAdmission()
 	}
 }
 
-// drain 业务作用：先等待 HTTP、文档和已接纳的身份回调实际退出，再等待对象 provider 及其日志，保护依赖关闭顺序。
+// drain 业务作用：等待映射复验、HTTP、文档与身份回调实际退出，再等待对象 provider 及其日志，保护依赖关闭顺序。
 // 参数说明：
 // - ctx：首次停止确定的应用共享预算，失败重试不延长原调用。
-// 返回：两类责任都真实退出才nil；观察超时保留组件及provider依赖，不关闭借用provider。
+// 返回：所有责任真实退出才nil；观察超时保留组件及provider依赖，不关闭借用provider。
 func (o *authorizationComponent) drain(ctx context.Context) error {
 	if !o.stopping() {
 		return nil
 	}
 	o.stop()
+	if monitor := o.mapping.Load(); monitor != nil && monitor.started.Load() {
+		if err := waitHTTPCompletion(ctx, monitor.done); err != nil {
+			return err
+		}
+	}
 	select {
 	case <-o.idle:
 	default:

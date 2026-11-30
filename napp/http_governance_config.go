@@ -22,6 +22,7 @@ var httpGovernanceFields = []string{
 	"health",
 	"trace",
 	"request_body_limit_bytes",
+	"mapping_readiness_critical",
 	"context_path",
 	"context-path",
 	"max_inflight_requests",
@@ -42,21 +43,22 @@ type HTTPGovernancePlan struct {
 }
 
 type httpGovernanceFileConfig struct {
-	Enabled      *bool                `naml:"enabled"`
-	Health       *bool                `naml:"health"`
-	Trace        *bool                `naml:"trace"`
-	BodyLimit    *uint64              `naml:"request_body_limit_bytes"`
-	ContextPath  *string              `naml:"context_path"`
-	ContextAlias *string              `naml:"context-path"`
-	MaxInFlight  *uint64              `naml:"max_inflight_requests"`
-	RetryAfter   *uint64              `naml:"overload_retry_after_secs"`
-	Deadline     *uint64              `naml:"request_deadline_ms"`
-	CORS         *httpGovernanceCORS  `naml:"cors"`
-	Proxies      []string             `naml:"trusted_proxies,optional"`
-	Compression  *httpGovernanceGzip  `naml:"compression"`
-	Local        *httpGovernanceLimit `naml:"rate_limit"`
-	Unmatched    *string              `naml:"authz_unmatched_route"`
-	PolicyAlias  *string              `naml:"authz-unmatched-route"`
+	Enabled         *bool                `naml:"enabled"`
+	Health          *bool                `naml:"health"`
+	Trace           *bool                `naml:"trace"`
+	BodyLimit       *uint64              `naml:"request_body_limit_bytes"`
+	MappingCritical *bool                `naml:"mapping_readiness_critical"`
+	ContextPath     *string              `naml:"context_path"`
+	ContextAlias    *string              `naml:"context-path"`
+	MaxInFlight     *uint64              `naml:"max_inflight_requests"`
+	RetryAfter      *uint64              `naml:"overload_retry_after_secs"`
+	Deadline        *uint64              `naml:"request_deadline_ms"`
+	CORS            *httpGovernanceCORS  `naml:"cors"`
+	Proxies         []string             `naml:"trusted_proxies,optional"`
+	Compression     *httpGovernanceGzip  `naml:"compression"`
+	Local           *httpGovernanceLimit `naml:"rate_limit"`
+	Unmatched       *string              `naml:"authz_unmatched_route"`
+	PolicyAlias     *string              `naml:"authz-unmatched-route"`
 }
 
 type httpGovernanceCORS struct {
@@ -143,7 +145,7 @@ func strictHTTPGovernanceFields(fields map[string]any) bool {
 	for name, value := range fields {
 		valid := false
 		switch name {
-		case "enabled", "health", "trace", "allow_credentials":
+		case "enabled", "health", "trace", "mapping_readiness_critical", "allow_credentials":
 			_, valid = value.(bool)
 		case "max_inflight_requests", "request_deadline_ms", "request_body_limit_bytes":
 			_, valid = configUnsigned(value)
@@ -182,9 +184,10 @@ func strictHTTPGovernanceFields(fields map[string]any) bool {
 // 返回：可用于新授权入口的选项，明确关闭 server 时返回 nil；非法启用值返回固定错误。
 func (source httpGovernanceFileConfig) options() (*HTTPGovernanceOptions, error) {
 	options := &HTTPGovernanceOptions{
-		HealthProbes:        httpGovernanceValue(source.Health, true),
-		Trace:               httpGovernanceValue(source.Trace, false),
-		configuredUnmatched: new(naauthz.UnmatchedRoutePolicy),
+		HealthProbes:             httpGovernanceValue(source.Health, true),
+		Trace:                    httpGovernanceValue(source.Trace, false),
+		MappingReadinessCritical: httpGovernanceValue(source.MappingCritical, false),
+		configuredUnmatched:      new(naauthz.UnmatchedRoutePolicy),
 	}
 	if source.ContextPath != nil || source.ContextAlias != nil {
 		mount, ok := resolveFileHTTPMount(source.ContextPath, source.ContextAlias)

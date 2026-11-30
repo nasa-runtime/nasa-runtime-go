@@ -42,6 +42,8 @@ response, err := caller.Do(ctx, request)
 
 `PostJSON[T](ctx, caller, config, payload, options)`在调用额度内编码POST并解码响应，自动设置`application/json`。编码使用标准库Encoder，正文包含结尾换行，换行也计入请求预算。`PostForm(ctx, caller, config, fields, options)`提交`url.Values`并返回原始响应，自动设置`application/x-www-form-urlencoded`；多值顺序保留、键排序，UTF-8和转义后的实际字节在编码前检查。两种POST的config.Method只能为空或POST、Body必须为空；已有Content-Type须与对应固定值完全相同，冲突不执行编码或发送。
 
+`PostFormAdmitted` 在表单和最终请求准备完成后，使用 `ExternalAdmission` 复验显式外部目标的业务资格。资格回调只在当次传输移交时有效，并沿用 `DoAdmitted` 的单次提交和错误语义。
+
 `CallOptions{}`保留默认仅2xx成功；`CallOptions.Status`非空时替代本次完整响应的默认状态裁决，接收本次context和状态码，返回nil表示接受，包括非2xx。回调拒绝保留原始响应但不解码；使用`DoWithOptions`也可只取得原始响应。选项按值交付，不存入共享客户端。回调的闭包状态及业务编码输入图不得被业务并发修改。
 
 只用响应头确认请求的协议可调用 `DoHeaders`。它返回原状态和有界响应头，正文和尾部字段为空，传输仍负责实际关闭响应。响应头超限或正文关闭失败时保留已取得的状态，供调用方判断请求是否已被接收。

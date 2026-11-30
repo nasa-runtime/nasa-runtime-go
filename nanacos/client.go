@@ -217,6 +217,21 @@ type namingResponse struct {
 // - values：已冻结作用域和本次业务参数。
 // 返回：有效应答中的数据字段，或经过固定分类的错误。不自动切换地址、重发请求或输出凭据和正文。
 func (c *Client) call(ctx context.Context, method, pathSuffix string, values url.Values) (json.RawMessage, error) {
+	return c.callAdmitted(ctx, method, pathSuffix, values, nil)
+}
+
+// callAdmitted 在固定 Nacos 权威上执行一次命名操作。
+//
+// 业务作用：准备凭据和表单后按原宿主门禁移交发布或心跳，读取及收尾共用同一应答裁决。
+// 参数说明:
+//   - ctx：本次操作的原取消及期限。
+//   - method：当前命名操作的 HTTP 方法。
+//   - pathSuffix：由调用者固定的 Nacos API 子路径。
+//   - values：冻结的实例或查询参数。
+//   - admit：发布或续报使用的可选外部写入门禁。
+//
+// 返回：完整应答数据或分类错误；提交前拒绝保留可证明未发送的 ErrAdmission。
+func (c *Client) callAdmitted(ctx context.Context, method, pathSuffix string, values url.Values, admit httpclient.ExternalAdmission) (json.RawMessage, error) {
 	if ctx == nil {
 		return nil, ErrRequest
 	}
@@ -237,7 +252,11 @@ func (c *Client) call(ctx context.Context, method, pathSuffix string, values url
 	var response *httpclient.Response
 	var err error
 	if method == http.MethodPost {
-		response, err = httpclient.PostForm(ctx, c.http, request, values, httpclient.CallOptions{})
+		if admit == nil {
+			response, err = httpclient.PostForm(ctx, c.http, request, values, httpclient.CallOptions{})
+		} else {
+			response, err = httpclient.PostFormAdmitted(ctx, c.http, request, values, httpclient.CallOptions{}, admit)
+		}
 	} else {
 		request.Query = values
 		prepared, e := httpclient.NewRequest(request)
@@ -256,6 +275,10 @@ func (c *Client) call(ctx context.Context, method, pathSuffix string, values url
 // - callErr：原传输结果，包含未完整读取或关闭失败。
 // 返回：确定成功的数据、授权失败、确定缺席或应答不可用。禁止用网关错误或非法应答生成空快照。
 func readNamingResponse(ctx context.Context, response *httpclient.Response, callErr error) (json.RawMessage, error) {
+	if errors.Is(callErr, httpclient.ErrAdmission) && !errors.Is(callErr, httpclient.ErrTransport) {
+		// 只有运输明确确认未移交时才保留不可能产生外部写入的拒绝事实。
+		return nil, errors.Join(ErrRequest, httpclient.ErrAdmission)
+	}
 	if cause := ctx.Err(); cause != nil {
 		return nil, errors.Join(ErrRequest, cause)
 	}

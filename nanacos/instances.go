@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strconv"
 	"unicode/utf8"
+
+	"nasa/nabase/httpclient"
 )
 
 const (
@@ -60,6 +62,37 @@ type instanceResponse struct {
 // - instance：地址、健康权重与元数据。调用返回前不得并发修改元数据。
 // 返回：收到完整确认时成功。应答不确定时原实例可能已写入，调用方须按相同身份收尾；不会隐式续约。
 func (c *Client) Register(ctx context.Context, service string, instance Registration) error {
+	return c.register(ctx, service, instance, nil)
+}
+
+// RegisterAdmitted 在原宿主授权下发布一次具体的临时实例。
+//
+// 业务作用：表单和鉴权准备完成后仍须复验当前发布资格，失权时不向 Nacos 移交写入。
+// 参数说明:
+//   - ctx：本次注册的原取消及期限。
+//   - service：同一固定命名作用域内的未分组服务。
+//   - instance：具体端点和冻结实例属性。
+//   - admit：在宿主权威保护区内同步移交的门禁。
+//
+// 返回：真实确认后成功；提交前拒绝带 httpclient.ErrAdmission，已提交阶段失败仍可能写入。
+func (c *Client) RegisterAdmitted(ctx context.Context, service string, instance Registration, admit httpclient.ExternalAdmission) error {
+	if admit == nil {
+		return ErrRequest
+	}
+	return c.register(ctx, service, instance, admit)
+}
+
+// register 核对并编码当前 Nacos 原实例身份。
+//
+// 业务作用：普通与受管注册均使用同一固定作用域和实际属性校验。
+// 参数说明:
+//   - ctx：本次写入的原期限。
+//   - service：未分组的逻辑服务。
+//   - instance：冻结端点和实际注册属性。
+//   - admit：当前写入的可选宿主门禁。
+//
+// 返回：服务端明确确认后为 nil，原准备或传输失败保留其分类。
+func (c *Client) register(ctx context.Context, service string, instance Registration, admit httpclient.ExternalAdmission) error {
 	values, err := c.instanceScope(service, instance.Address)
 	if err != nil {
 		return err
@@ -81,7 +114,7 @@ func (c *Client) Register(ctx context.Context, service string, instance Registra
 	values.Set("healthy", strconv.FormatBool(!instance.Unhealthy))
 	values.Set("enabled", strconv.FormatBool(!instance.Disabled))
 	values.Set("weight", strconv.FormatFloat(instance.Weight, 'f', -1, 64))
-	return c.mutate(ctx, http.MethodPost, values)
+	return c.mutate(ctx, http.MethodPost, values, admit)
 }
 
 // Renew 业务作用：只续约已发布的同一临时实例，原健康、权重和元数据由命名服务保管。
@@ -91,12 +124,43 @@ func (c *Client) Register(ctx context.Context, service string, instance Registra
 // - address：注册时声明的同一具体地址和端口。
 // 返回：收到续约确认时成功。确认实例或服务缺席时交付原缺席分类；不代替调用方发起新的注册。
 func (c *Client) Renew(ctx context.Context, service string, address netip.AddrPort) error {
+	return c.renew(ctx, service, address, nil)
+}
+
+// RenewAdmitted 仅为固定作用域的原实例移交一次心跳。
+//
+// 业务作用：原宿主已经失权时不得续报，已经移交的心跳仍由当前调用排干。
+// 参数说明:
+//   - ctx：本次续报的原期限。
+//   - service：原未分组服务名。
+//   - address：已冻结的临时实例端点。
+//   - admit：受保护的一次传输移交门禁。
+//
+// 返回：原心跳确认或准确失败类别；提交前失权返回 httpclient.ErrAdmission。
+func (c *Client) RenewAdmitted(ctx context.Context, service string, address netip.AddrPort, admit httpclient.ExternalAdmission) error {
+	if admit == nil {
+		return ErrRequest
+	}
+	return c.renew(ctx, service, address, admit)
+}
+
+// renew 编码同一原实例的心跳请求。
+//
+// 业务作用：复用原实例作用域，心跳只更新存活，不携带会覆盖原实例属性的注册字段。
+// 参数说明:
+//   - ctx：原调用期限及取消。
+//   - service：原未分组逻辑服务。
+//   - address：注册时使用的同一实例端点。
+//   - admit：当前心跳的可选宿主门禁。
+//
+// 返回：接受原心跳时为 nil，失权和确认缺席仍可区分。
+func (c *Client) renew(ctx context.Context, service string, address netip.AddrPort, admit httpclient.ExternalAdmission) error {
 	values, err := c.instanceScope(service, address)
 	if err != nil {
 		return err
 	}
 	values.Set("heartBeat", "true")
-	return c.mutate(ctx, http.MethodPost, values)
+	return c.mutate(ctx, http.MethodPost, values, admit)
 }
 
 // Deregister 业务作用：撤销同一作用域与地址的临时实例资格，允许不确定注册结果按原身份收尾。
@@ -110,7 +174,7 @@ func (c *Client) Deregister(ctx context.Context, service string, address netip.A
 	if err != nil {
 		return err
 	}
-	err = c.mutate(ctx, http.MethodDelete, values)
+	err = c.mutate(ctx, http.MethodDelete, values, nil)
 	if errors.Is(err, ErrInstanceMissing) || errors.Is(err, ErrServiceMissing) {
 		return nil
 	}
@@ -241,9 +305,10 @@ func validMetadata(values map[string]string) bool {
 // - ctx：本次写入的预算及取消。
 // - method：发布、续约或摘流使用的固定 HTTP 方法。
 // - values：固定原实例身份及允许的业务字段。
+// - admit：发布或续报的可选宿主门禁，析出关闭动作时为空。
 // 返回：收到明确确认后成功，权限拒绝、缺席或无法确认分别保留。
-func (c *Client) mutate(ctx context.Context, method string, values url.Values) error {
-	data, err := c.call(ctx, method, "", values)
+func (c *Client) mutate(ctx context.Context, method string, values url.Values, admit httpclient.ExternalAdmission) error {
+	data, err := c.callAdmitted(ctx, method, "", values, admit)
 	if err != nil {
 		return err
 	}

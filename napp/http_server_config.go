@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"nasa/internal/nawebscope"
 	"nasa/nabudget"
 	"nasa/naml"
 )
@@ -176,17 +177,19 @@ func strictHTTP2FileFields(fields map[string]any) bool {
 // 参数说明: 无。
 // 返回：启用时为已确认的监听选项，关闭时为 nil；别名冲突和实际引擎无法交付的限额拒绝。
 func (source httpServerFileConfig) options() (*HTTPServerOptions, error) {
-	if source.ContextPath != nil && source.ContextPathAlias != nil {
+	mount, validMount := resolveFileHTTPMount(source.ContextPath, source.ContextPathAlias)
+	if !validMount {
 		return nil, ErrHTTPServerPlan
 	}
 	options := &HTTPServerOptions{
-		Host:             httpGovernanceValue(source.Host, defaultHTTPServerHost),
-		Port:             httpGovernanceValue(source.Port, uint16(8080)),
-		ContextPath:      httpGovernanceValue(source.ContextPath, httpGovernanceValue(source.ContextPathAlias, "")),
-		MaxConnections:   defaultHTTPServerConnections,
-		HandshakeTimeout: defaultHTTPServerHandshakeTimeout,
+		Host:                 httpGovernanceValue(source.Host, defaultHTTPServerHost),
+		Port:                 httpGovernanceValue(source.Port, uint16(8080)),
+		ContextPath:          mount,
+		MaxConnections:       defaultHTTPServerConnections,
+		HandshakeTimeout:     defaultHTTPServerHandshakeTimeout,
+		requirePolicyContext: mount != "",
 	}
-	if !validHTTPServerHost(options.Host) || !validHTTPServerContextPath(options.ContextPath) {
+	if !validHTTPServerHost(options.Host) {
 		return nil, ErrHTTPServerPlan
 	}
 	if source.GracefulTimeout != nil {
@@ -221,6 +224,22 @@ func (source httpServerFileConfig) options() (*HTTPServerOptions, error) {
 		return nil, nil
 	}
 	return options, nil
+}
+
+// resolveFileHTTPMount 收敛监听和授权配置共用的文件路径。
+//
+// 业务作用：别名与标准键只能选一个；同一固定前缀决定可接流的线上模板及其授权身份。
+// 参数说明:
+//   - path：标准文件键的原值。
+//   - alias：别名文件键的原值。
+//
+// 返回：无二义且合法的原路径及 true；冲突或非法路径返回 false。
+func resolveFileHTTPMount(path, alias *string) (string, bool) {
+	if path != nil && alias != nil {
+		return "", false
+	}
+	mount := httpGovernanceValue(path, httpGovernanceValue(alias, ""))
+	return mount, nawebscope.ValidMountPath(mount)
 }
 
 // Options 返回原启动快照的独立监听选项。

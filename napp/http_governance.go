@@ -18,6 +18,7 @@ type HTTPGovernanceOptions struct {
 	GzipMinimum     *uint16
 
 	configuredUnmatched *naauthz.UnmatchedRoutePolicy
+	policyContextPath   *string
 }
 
 type authorizationHTTPGovernance struct {

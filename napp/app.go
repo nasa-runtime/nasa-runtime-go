@@ -112,6 +112,9 @@ type Component struct {
 	StopAdmission func()                              // 本地非阻塞停止新增工作，不释放正在使用的依赖。
 	Drain         func(context.Context) error         // 只有真实责任全部退出才返回 nil；错误表示必须保留依赖。
 	Close         func() error                        // 在全部消费责任和资源借用退出后关闭自身资源。
+
+	httpListener      *applicationHTTPServerOwner
+	httpAuthorization *authorizationComponent
 }
 
 // Report 是独立的关闭观察结果，不把等待超时记为工作已终止。
@@ -220,6 +223,15 @@ func New(components ...Component) (application *Application, result error) {
 	for _, component := range components {
 		if err := visit(component.Name); err != nil {
 			return nil, err
+		}
+	}
+	for _, component := range plan {
+		if listener := component.httpListener; listener != nil {
+			// 在授权目录能够安装覆盖、监听能够绑定端口之前，拒绝互不相符的外部路径。
+			authority := byName[listener.options.AuthorizationOwner].httpAuthorization
+			if err := listener.validateAuthorizationMount(authority); err != nil {
+				return nil, err
+			}
 		}
 	}
 	id := applicationSequence.Add(1)

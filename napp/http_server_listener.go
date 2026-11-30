@@ -6,8 +6,6 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"unicode"
-	"unicode/utf8"
 )
 
 type applicationHTTPListener struct {
@@ -158,20 +156,6 @@ func (conn *ownedHTTPConnection) Close() (err error) {
 		conn.owner.release(conn)
 	})
 	return err
-}
-
-// validHTTPServerContextPath 验证应用挂载到稳定的绝对路径段。
-//
-// 业务作用：原上下文前缀不接受可扩张匹配范围的动态路由或歧义段。
-// 参数说明:
-//   - prefix：可空的统一静态路径。
-//
-// 返回：空前缀或合规静态非根路径为 true。
-func validHTTPServerContextPath(prefix string) bool {
-	return prefix == "" || len(prefix) <= 4096 && utf8.ValidString(prefix) && prefix[0] == '/' &&
-		!strings.HasSuffix(prefix, "/") && !strings.Contains(prefix, "//") &&
-		!strings.ContainsAny(prefix, "{}*?#") && !strings.ContainsFunc(prefix, unicode.IsSpace) &&
-		!strings.ContainsFunc(prefix, unicode.IsControl)
 }
 
 // mountHTTPServerContext 把静态前缀内的路由送到原授权目录。

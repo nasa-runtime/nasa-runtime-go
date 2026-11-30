@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"nasa/internal/nawebscope"
 	"nasa/nabudget"
 )
 
@@ -28,6 +29,7 @@ const (
 var (
 	ErrHTTPServerOptions = errors.New("napp: invalid HTTP server declaration")
 	ErrHTTPServerListen  = errors.New("napp: HTTP listener failed")
+	ErrHTTPServerMount   = errors.New("napp: HTTP listener and authorization paths differ")
 )
 
 // HTTPServerOptions 声明独立 HTTP 服务所借用的授权目录和实际监听。
@@ -41,6 +43,8 @@ type HTTPServerOptions struct {
 	HandshakeTimeout        time.Duration
 	GracefulShutdownTimeout time.Duration
 	HTTP2                   *HTTP2TransportOptions
+
+	requirePolicyContext bool
 }
 
 type applicationHTTPServerOwner struct {
@@ -84,7 +88,7 @@ func NewHTTPServerComponent(options HTTPServerOptions) (Component, error) {
 	}
 	if !validResourceName(options.Name) || !validResourceName(options.AuthorizationOwner) ||
 		options.Name == options.AuthorizationOwner || !validHTTPServerHost(options.Host) ||
-		!validHTTPServerContextPath(options.ContextPath) ||
+		!nawebscope.ValidMountPath(options.ContextPath) ||
 		options.MaxConnections < 1 || options.MaxConnections > maxHTTPServerConnections ||
 		options.HandshakeTimeout < time.Millisecond || options.HandshakeTimeout > maxHTTPServerHandshakeTimeout ||
 		options.GracefulShutdownTimeout < 0 || options.GracefulShutdownTimeout > nabudget.MaxRequestDuration {
@@ -106,6 +110,7 @@ func NewHTTPServerComponent(options HTTPServerOptions) (Component, error) {
 		Start:         owner.start,
 		StopAdmission: owner.stop,
 		Drain:         owner.drain,
+		httpListener:  owner,
 	}, nil
 }
 
@@ -128,6 +133,13 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	}
 	handler, err := Lookup[http.Handler](scope, owner.options.AuthorizationOwner, AuthorizationHTTPResource)
 	if err != nil {
+		return err
+	}
+	// 先核对借来的实际授权目录，再占用套接字，避免错误外部地址取得同一条策略的接流资格。
+	if err := handler.Use(ctx, func(entry http.Handler) error {
+		boundary, _ := entry.(managedAuthorizationRoute)
+		return owner.validateAuthorizationMount(boundary.owner)
+	}); err != nil {
 		return err
 	}
 	address := net.JoinHostPort(owner.options.Host, strconv.Itoa(int(owner.options.Port)))
@@ -162,6 +174,27 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 		return ErrHTTPServerListen
 	}
 	return Provide[netip.AddrPort](scope, HTTPServerAddressResource, physical.AddrPort())
+}
+
+// validateAuthorizationMount 核对实际监听声明与原授权目录。
+//
+// 业务作用：文件或宿主固定的外部路径必须与真实监听一致，以免策略模板对准未开放的路径。
+// 参数说明:
+//   - authority：直接依赖的受管授权目录，nil 表示宿主提供了其它 HTTP 处理器或尚未登记。
+//
+// 返回：一致时允许后续绑定；明确约束的目录缺失或与监听配置不同则拒绝。
+func (owner *applicationHTTPServerOwner) validateAuthorizationMount(authority *authorizationComponent) error {
+	if authority == nil {
+		if owner.options.requirePolicyContext {
+			return ErrHTTPServerMount
+		}
+		return nil
+	}
+	if (owner.options.requirePolicyContext || authority.boundPolicyContext) &&
+		authority.options.PolicyContextPath != owner.options.ContextPath {
+		return ErrHTTPServerMount
+	}
+	return nil
 }
 
 // start 把待激活的监听交给原应用监督的实际运行责任。

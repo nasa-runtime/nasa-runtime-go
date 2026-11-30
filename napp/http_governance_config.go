@@ -19,6 +19,8 @@ var ErrHTTPGovernancePlan = errors.New("napp: invalid server HTTP governance con
 var httpGovernanceFields = []string{
 	"enabled",
 	"health",
+	"context_path",
+	"context-path",
 	"max_inflight_requests",
 	"overload_retry_after_secs",
 	"request_deadline_ms",
@@ -37,17 +39,19 @@ type HTTPGovernancePlan struct {
 }
 
 type httpGovernanceFileConfig struct {
-	Enabled     *bool                `naml:"enabled"`
-	Health      *bool                `naml:"health"`
-	MaxInFlight *uint64              `naml:"max_inflight_requests"`
-	RetryAfter  *uint64              `naml:"overload_retry_after_secs"`
-	Deadline    *uint64              `naml:"request_deadline_ms"`
-	CORS        *httpGovernanceCORS  `naml:"cors"`
-	Proxies     []string             `naml:"trusted_proxies,optional"`
-	Compression *httpGovernanceGzip  `naml:"compression"`
-	Local       *httpGovernanceLimit `naml:"rate_limit"`
-	Unmatched   *string              `naml:"authz_unmatched_route"`
-	PolicyAlias *string              `naml:"authz-unmatched-route"`
+	Enabled      *bool                `naml:"enabled"`
+	Health       *bool                `naml:"health"`
+	ContextPath  *string              `naml:"context_path"`
+	ContextAlias *string              `naml:"context-path"`
+	MaxInFlight  *uint64              `naml:"max_inflight_requests"`
+	RetryAfter   *uint64              `naml:"overload_retry_after_secs"`
+	Deadline     *uint64              `naml:"request_deadline_ms"`
+	CORS         *httpGovernanceCORS  `naml:"cors"`
+	Proxies      []string             `naml:"trusted_proxies,optional"`
+	Compression  *httpGovernanceGzip  `naml:"compression"`
+	Local        *httpGovernanceLimit `naml:"rate_limit"`
+	Unmatched    *string              `naml:"authz_unmatched_route"`
+	PolicyAlias  *string              `naml:"authz-unmatched-route"`
 }
 
 type httpGovernanceCORS struct {
@@ -141,7 +145,7 @@ func strictHTTPGovernanceFields(fields map[string]any) bool {
 			valid = valid || value == nil
 		case "overload_retry_after_secs", "max_age_secs", "min_size_bytes", "requests_per_second", "burst":
 			_, valid = configUnsigned(value)
-		case "allowed_methods", "allowed_headers":
+		case "allowed_methods", "allowed_headers", "context_path", "context-path":
 			_, valid = value.(string)
 		case "authz_unmatched_route", "authz-unmatched-route":
 			_, valid = value.(string)
@@ -175,6 +179,13 @@ func (source httpGovernanceFileConfig) options() (*HTTPGovernanceOptions, error)
 	options := &HTTPGovernanceOptions{
 		HealthProbes:        httpGovernanceValue(source.Health, true),
 		configuredUnmatched: new(naauthz.UnmatchedRoutePolicy),
+	}
+	if source.ContextPath != nil || source.ContextAlias != nil {
+		mount, ok := resolveFileHTTPMount(source.ContextPath, source.ContextAlias)
+		if !ok {
+			return nil, ErrHTTPGovernancePlan
+		}
+		options.policyContextPath = &mount
 	}
 	unmatched := source.Unmatched
 	if unmatched == nil {

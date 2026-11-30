@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"nasa/internal/nawebscope"
 	"nasa/naauthz"
 	"nasa/nalog"
 	"nasa/naopenapi"
@@ -326,12 +327,15 @@ func (p OpenAPIPlan) matches(routes []Route, protected []bool, crypto []*ModernC
 // generate 业务作用：以同一策略快照合并静态保护与当前scope要求，生成关联原代次的完整候选。
 // 参数说明：
 // - snapshot：原handler策略域的一次不可变视图，不在循环中重读当前登记表。
+// - mount：原目录已经确认的对外路径前缀。
 // 返回：完整独立文档或固定错误；不改变原静态材料、策略覆盖或请求准入，不执行日志IO。
-func (s *openAPIState) generate(snapshot *naauthz.DecisionSnapshot) (*naopenapi.Document, error) {
+func (s *openAPIState) generate(snapshot *naauthz.DecisionSnapshot, mount string) (*naopenapi.Document, error) {
 	contracts := append([]naopenapi.RouteContract{}, s.contracts...)
 	for index := range contracts {
 		fact := s.facts[index]
-		decision := snapshot.Decide(fact.method+" "+fact.path, nil)
+		path := nawebscope.MountedPath(mount, fact.path)
+		decision := snapshot.Decide(fact.method+" "+path, nil)
+		contracts[index].Path = path
 		contracts[index].AuthRequired = fact.protected || fact.bearer.declared == BearerRequired || decision.Matched
 	}
 	return naopenapi.GenerateWithLimits(s.title, s.version, contracts, s.limits)

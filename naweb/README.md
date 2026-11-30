@@ -135,7 +135,7 @@ NewAuthorizedHandler接收AuthorizationConfig的完整Routes、原naauthz.Policy
 
 Routes中的每项AuthorizedRoute包含原Route及Protected声明。完整目录最多1024项，方法规范为大写后以`METHOD 路径模板`
 构成固定策略ID，例如`GET /orders/{id}`，完整ID最多1024个UTF8字节。请求实例`/orders/42`不会产生新的策略身份。
-路径按该handler的目录声明，不从请求URL重建；挂载前缀应在业务的固定策略命名合同中统一，不能把外层前缀临时拼入ID。
+宿主可用 `AuthorizationConfig.PolicyContextPath` 固定对外挂载前缀。策略覆盖、执行及 OpenAPI 共用这套固定模板，业务仍声明相对挂载点的路由。当前缀为 `/api` 时，相对根路由的策略 ID 为 `GET /api`。
 目录、冲突、媒体及私有树准备全部完成后，才在原策略域安装一次冻结覆盖合同；Deny下保护入口缺策略、
 策略指向目录外或与已安装合同不一致均拒绝构造，不交付半批handler。
 

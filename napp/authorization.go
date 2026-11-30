@@ -30,6 +30,7 @@ type AuthorizationOptions struct {
 	Routes                 []naweb.AuthorizedRoute
 	Policies               *naauthz.PolicyRegistry
 	Unmatched              naauthz.UnmatchedRoutePolicy
+	PolicyContextPath      string
 	Bearer                 *naweb.BearerAuthenticator
 	OpenAPI                *naweb.OpenAPIPlan
 	ModernCrypto           *naweb.ModernCryptoRuntime
@@ -47,18 +48,19 @@ type AuthorizationOptions struct {
 }
 
 type authorizationComponent struct {
-	options          AuthorizationOptions
-	governance       *authorizationHTTPGovernance
-	bearerConditions bool
-	prepared         atomic.Bool
-	app              atomic.Pointer[Application]
-	gate             atomic.Pointer[Gate]
-	endpoint         atomic.Pointer[authorizationHTTPEndpoint]
-	objects          atomic.Pointer[naauthz.ObjectAuthorizationOwner]
-	mu               sync.Mutex
-	active           int
-	stopped          bool
-	idle             chan struct{}
+	options            AuthorizationOptions
+	governance         *authorizationHTTPGovernance
+	bearerConditions   bool
+	boundPolicyContext bool
+	prepared           atomic.Bool
+	app                atomic.Pointer[Application]
+	gate               atomic.Pointer[Gate]
+	endpoint           atomic.Pointer[authorizationHTTPEndpoint]
+	objects            atomic.Pointer[naauthz.ObjectAuthorizationOwner]
+	mu                 sync.Mutex
+	active             int
+	stopped            bool
+	idle               chan struct{}
 }
 
 type authorizationHTTPEndpoint struct {
@@ -100,6 +102,19 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	options.Unmatched, err = resolveHTTPUnmatchedPolicy(options.Unmatched, options.HTTPGovernance)
 	if err != nil {
 		return Component{}, err
+	}
+	boundPolicyContext := options.PolicyContextPath != ""
+	if options.HTTPGovernance != nil && options.HTTPGovernance.policyContextPath != nil {
+		path := *options.HTTPGovernance.policyContextPath
+		// 同代文件与显式宿主的路径只能共用一个策略身份，避免用旧模板审计新监听。
+		if boundPolicyContext && options.PolicyContextPath != path {
+			return Component{}, ErrHTTPServerMount
+		}
+		options.PolicyContextPath = path
+		boundPolicyContext = true
+	}
+	if !nawebscope.ValidMountPath(options.PolicyContextPath) {
+		return Component{}, ErrHTTPServerMount
 	}
 	registry := *options.Policies
 	if _, err := registry.Snapshot(); err != nil {
@@ -274,17 +289,19 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 	}
 	options.HTTPGovernance = nil
 	owner := &authorizationComponent{
-		options:          options,
-		governance:       governance,
-		bearerConditions: bearerConditions,
-		idle:             make(chan struct{}),
+		options:            options,
+		governance:         governance,
+		bearerConditions:   bearerConditions,
+		boundPolicyContext: boundPolicyContext,
+		idle:               make(chan struct{}),
 	}
 	return Component{
-		Name:          options.Name,
-		Dependencies:  dependencies,
-		Prepare:       owner.prepare,
-		StopAdmission: owner.stop,
-		Drain:         owner.drain,
+		Name:              options.Name,
+		Dependencies:      dependencies,
+		Prepare:           owner.prepare,
+		StopAdmission:     owner.stop,
+		Drain:             owner.drain,
+		httpAuthorization: owner,
 	}, nil
 }
 
@@ -386,15 +403,16 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		}
 	}
 	handler, err := naweb.NewAuthorizedHandler(naweb.AuthorizationConfig{
-		Routes:           o.options.Routes,
-		Policies:         o.options.Policies,
-		Unmatched:        o.options.Unmatched,
-		ObjectAuthorizer: o.objects.Load(),
-		Bearer:           bearer,
-		OpenAPI:          o.options.OpenAPI,
-		Idempotency:      idempotency,
-		ModernCrypto:     o.options.ModernCrypto,
-		Interceptors:     o.options.Interceptors,
+		Routes:            o.options.Routes,
+		Policies:          o.options.Policies,
+		Unmatched:         o.options.Unmatched,
+		PolicyContextPath: o.options.PolicyContextPath,
+		ObjectAuthorizer:  o.objects.Load(),
+		Bearer:            bearer,
+		OpenAPI:           o.options.OpenAPI,
+		Idempotency:       idempotency,
+		ModernCrypto:      o.options.ModernCrypto,
+		Interceptors:      o.options.Interceptors,
 	})
 	if err != nil {
 		return ErrAuthorizationComponent

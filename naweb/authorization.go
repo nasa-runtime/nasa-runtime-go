@@ -5,10 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"strings"
 	"sync/atomic"
 
 	"github.com/go-chi/chi/v5"
+	"nasa/internal/nawebscope"
 	"nasa/naauthz"
 	"nasa/nalog"
 	"nasa/naopenapi"
@@ -37,15 +37,16 @@ type AuthorizedRoute struct {
 }
 
 type AuthorizationConfig struct {
-	Routes           []AuthorizedRoute
-	Policies         *naauthz.PolicyRegistry
-	Unmatched        naauthz.UnmatchedRoutePolicy
-	ObjectAuthorizer *naauthz.ObjectAuthorizationOwner
-	Bearer           *BearerAuthenticator
-	OpenAPI          *OpenAPIPlan
-	Idempotency      *IdempotencyBinding
-	ModernCrypto     *ModernCryptoRuntime
-	Interceptors     *InterceptorPlan
+	Routes            []AuthorizedRoute
+	Policies          *naauthz.PolicyRegistry
+	Unmatched         naauthz.UnmatchedRoutePolicy
+	PolicyContextPath string
+	ObjectAuthorizer  *naauthz.ObjectAuthorizationOwner
+	Bearer            *BearerAuthenticator
+	OpenAPI           *OpenAPIPlan
+	Idempotency       *IdempotencyBinding
+	ModernCrypto      *ModernCryptoRuntime
+	Interceptors      *InterceptorPlan
 }
 
 // AuthorizedHandler 持有独立、不可变chi路由树；不会安装到外部router或启动监听器。
@@ -54,18 +55,19 @@ type AuthorizedHandler struct {
 }
 
 type authorizationState struct {
-	router          http.Handler
-	routes          chi.Routes
-	policies        naauthz.PolicyRegistry
-	objects         *naauthz.ObjectAuthorizationOwner
-	bearer          *BearerAuthenticator
-	allowed         atomic.Uint64
-	denied          atomic.Uint64
-	observed        atomic.Uint64
-	unmatchedDenied atomic.Uint64
-	faults          [3]nalog.EventGate
-	documentation   *openAPIState
-	cryptoMetrics   map[string]*cryptoRouteMetrics
+	router            http.Handler
+	routes            chi.Routes
+	policies          naauthz.PolicyRegistry
+	objects           *naauthz.ObjectAuthorizationOwner
+	bearer            *BearerAuthenticator
+	allowed           atomic.Uint64
+	denied            atomic.Uint64
+	observed          atomic.Uint64
+	unmatchedDenied   atomic.Uint64
+	faults            [3]nalog.EventGate
+	documentation     *openAPIState
+	cryptoMetrics     map[string]*cryptoRouteMetrics
+	policyContextPath string
 }
 
 type AuthorizationSnapshot struct {
@@ -137,11 +139,14 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		}
 		webLogger.Info("HTTP authorization boundary ready", "operation", "authorization_ready", "routes", len(config.Routes))
 	}()
-	if config.Policies == nil || len(config.Routes) > naauthz.MaxRoutes {
+	if config.Policies == nil || len(config.Routes) > naauthz.MaxRoutes || !nawebscope.ValidMountPath(config.PolicyContextPath) {
 		return nil, ErrAuthorizationInvalid
 	}
 	// 原登记域与对象owner先于媒体准备日志固定，宿主日志回调不能把本次装配改绑到新公开句柄。
-	state := &authorizationState{policies: *config.Policies}
+	state := &authorizationState{
+		policies:          *config.Policies,
+		policyContextPath: config.PolicyContextPath,
+	}
 	if config.Bearer != nil {
 		bearer := *config.Bearer
 		if bearer.state == nil {
@@ -249,13 +254,13 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		}
 		state.documentation = plan.state
 		// 在媒体准备日志和覆盖合同发布前完成文档生成，宿主日志不能再替换本次原schema或路由材料。
-		if _, err := state.documentation.generate(initial); err != nil {
+		if _, err := state.documentation.generate(initial, state.policyContextPath); err != nil {
 			return nil, err
 		}
 	}
 	coverage := naauthz.CoverageConfig{Unmatched: config.Unmatched}
 	for index, route := range routes {
-		id := route.Method + " " + route.Path
+		id := route.Method + " " + nawebscope.MountedPath(state.policyContextPath, route.Path)
 		if len(id) > naauthz.MaxRouteIDBytes {
 			return nil, ErrAuthorizationInvalid
 		}
@@ -266,7 +271,8 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 	}
 	tree := chi.NewRouter()
 	for index, route := range routes {
-		id := strings.Clone(coverage.Routes[index])
+		policyID := coverage.Routes[index]
+		relativeID := route.Method + " " + route.Path
 		businessRoute := route
 		legacy := legacyRoutes[index]
 		if legacy != nil && !legacy.decryptRequest {
@@ -321,14 +327,14 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 			if state.cryptoMetrics == nil {
 				state.cryptoMetrics = make(map[string]*cryptoRouteMetrics)
 			}
-			state.cryptoMetrics[id] = cryptoMetric
+			state.cryptoMetrics[relativeID] = cryptoMetric
 		}
 		if config.Idempotency != nil {
 			handler = config.Idempotency.wrap(IdempotencyRoute{
 				Method:    route.Method,
 				Pattern:   route.Path,
 				Encrypted: encryptedFlags[index],
-			}, id, handler)
+			}, relativeID, handler)
 		}
 		if admission := admissions[index]; admission != nil {
 			// 已认证的额外拒绝先于正文和幂等写入，避免被拒绝请求占用其它协议的状态。
@@ -336,7 +342,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		}
 		// 外层认证和授权先裁决，未放行请求不能占用同一身份的持久幂等记录。
 		// 每个包装只持有受检的固定模板，扫描器路径及用户参数不能扩展策略身份或Observe状态。
-		handler = state.wrap(id, bearer, handler)
+		handler = state.wrap(policyID, bearer, handler)
 		if auth != nil {
 			handler, err = auth.middleware(handler, secureAuthResponse)
 			if err != nil {
@@ -405,7 +411,7 @@ func (h *AuthorizedHandler) OpenAPIDocument() (document *naopenapi.Document, gen
 	if err != nil {
 		return nil, 0, ErrOpenAPIUnavailable
 	}
-	document, err = state.documentation.generate(view)
+	document, err = state.documentation.generate(view, state.policyContextPath)
 	if err != nil {
 		return nil, 0, err
 	}

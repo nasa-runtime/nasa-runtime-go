@@ -28,6 +28,10 @@
 
 宿主若在 `AuthorizedHandler` 外挂载预检、过载等 HTTP 治理，在外侧使用该目录的 `TraceIngress`。短路结果也使用同一目录解析的固定模板，进入授权目录的请求沿用已有服务端跨度。
 
+应用自定义的身份适配器通过 `NewAuthRuntime` 登记稳定来源、可读请求头、实际并发和可选路由审计。对宿主已匹配的路由先调用 `Bind` 冻结来源、要求及错误协议，再用 `AuthBinding.Middleware` 包装该路由的授权及业务入口。provider 只读取同请求的静态路由、原转义路径及显式可读头；业务从 `VerifiedPrincipalFromContext` 和 `AuthKindFromContext` 取得其验证的身份。提供方应负责凭据有效性及外部依赖。
+
+显式匿名仅在可选路由继续，公共路由跳过提供方。缺失或无效凭据、账户禁用及后端失败按固定类别响应；Fore 兼容错误由路由显式选择。应用可生成有界明文短路响应，原链在授权和业务前结束。请求结束或达到期限时撤销迟到身份，适配器回调实际退出前仍占原来源的容量。
+
 `Get(path, handler, options...)` 和 `Post` 构造 Route；`Register(router, routes...)` 安装。需要分阶段收集时用 `NewRegistry().Add(...)`，最后 `Mount(router)`。`TryRegister`、`TryAdd` 和 `TryMount` 返回错误，兼容入口对相同错误 panic。其它 HTTP 方法可直接构造 `Route`；方法名称规范为大写，必须已被 chi 支持，应用自定义方法应在所有装配之前完成 chi 的全局登记。
 
 `WithProduces` 设置响应媒体类型，`WithConsumes` 设置请求媒体类型约束；Post 默认要求 application/json。快捷构造器按全部 Option 的最终结果校验，拒绝 nil Option、空 handler、非法路径/方法或媒体声明；应在启动期间完成路由装配。

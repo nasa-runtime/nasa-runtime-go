@@ -1,0 +1,359 @@
+package naweb
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/net/http/httpguts"
+	"nasa/naauthz"
+	"nasa/nalog"
+)
+
+const maxAuthProviders = 128
+
+// AuthProvider 根据原路由中的有界请求视图验证身份，生命周期由注册它的宿主管理。
+type AuthProvider func(context.Context, AuthInput) (AuthOutcome, error)
+
+// AuthRoute 是绑定给一个已经匹配入口的身份合同。
+type AuthRoute struct {
+	RouteID     string
+	Method      string
+	ProviderID  string
+	Requirement AuthRequirement
+	Errors      AuthErrorProfile
+}
+
+// AuthProviderRegistration 指定固定 provider、其可读字段和实际运行上限。
+type AuthProviderRegistration struct {
+	ID            string
+	Headers       []string
+	MaxConcurrent int
+	Authenticate  AuthProvider
+	Audit         func(AuthRoute) error
+}
+
+// AuthRuntimeOptions 声明完整身份目录和可选缺省来源。
+type AuthRuntimeOptions struct {
+	Providers         []AuthProviderRegistration
+	DefaultProviderID string
+}
+
+// AuthRuntime 冻结非 Bearer 或应用自定义身份 provider 目录。
+type AuthRuntime struct {
+	providers         map[string]*authProviderState
+	defaultProviderID string
+}
+
+type authProviderState struct {
+	headers  []string
+	slots    chan struct{}
+	call     AuthProvider
+	audit    func(AuthRoute) error
+	failures [3]nalog.EventGate
+}
+
+// AuthBinding 持有一个受检身份路由和同一实际 provider 的执行域。
+type AuthBinding struct {
+	route    AuthRoute
+	provider *authProviderState
+}
+
+// AuthInput 是本次已匹配路由交给 provider 的只读视图。
+type AuthInput struct {
+	route   AuthRoute
+	path    string
+	headers map[string][]string
+}
+
+type authContextKindKey struct{}
+
+type authProviderResult struct {
+	outcome  AuthOutcome
+	kind     AuthErrorKind
+	abnormal bool
+}
+
+// Route 交付本次调用匹配的静态身份路由。
+//
+// 业务作用：provider 只按启动审计过的标识选择业务规则，避免用原地址推断授权。
+// 参数说明: 无。
+// 返回：当前静态路由的独立值。
+func (input AuthInput) Route() AuthRoute {
+	return input.route
+}
+
+// Path 交付已由应用匹配的 URI 路径。
+//
+// 业务作用：对确切路径进行身份规则检查，查询与请求正文不参与本视图。
+// 参数说明: 无。
+// 返回：当前 URI 的原转义路径。
+func (input AuthInput) Path() string {
+	return input.path
+}
+
+// HeaderValues 读取 provider 被授权观察的一个请求头。
+//
+// 业务作用：固定头名列表限制凭据访问，适配器写入拷贝不会改变原请求头。
+// 参数说明:
+//   - name：启动时按 HTTP 头名规则声明的名称。
+//
+// 返回：本次原值的独立副本及存在性；缺席或未获准时均返回 false。
+func (input AuthInput) HeaderValues(name string) ([]string, bool) {
+	values, found := input.headers[http.CanonicalHeaderKey(name)]
+	return slices.Clone(values), found
+}
+
+// Format 为身份请求视图提供不含原始输入的公开类型说明。
+//
+// 业务作用：避免常规日志和结构格式化展开路径、凭据或主体来源。
+// 参数说明:
+//   - output：宿主格式化输出端。
+//   - verb：原格式动词，所有动词采用同一个脱敏输出。
+//
+// 返回：写出固定类型。
+func (input AuthInput) Format(output fmt.State, verb rune) {
+	_, _ = io.WriteString(output, "naweb.AuthInput")
+}
+
+// AuthKindFromContext 读取已经验证的应用身份来源。
+//
+// 业务作用：提供给本次业务选择稳定认证方式，未经 provider 核实的值不会进入此字段。
+// 参数说明:
+//   - ctx：当前 HTTP 请求的原上下文或派生值。
+//
+// 返回：使用当前 AuthRuntime 成功验证类型时交付标识及 true。
+func AuthKindFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	kind, _ := ctx.Value(authContextKindKey{}).(string)
+	return kind, kind != ""
+}
+
+// NewAuthRuntime 审核并冻结应用的独立身份目录。
+//
+// 业务作用：路由选择的名称只解析到原受检 provider，多个路由共用同一实际执行上限。
+// 参数说明:
+//   - options：有限 provider 集合、各自显式可读头范围与可选缺省选择。
+//
+// 返回：独立目录。标识、默认来源、回调或限制非法时返回配置错误，不执行 provider。
+func NewAuthRuntime(options AuthRuntimeOptions) (*AuthRuntime, error) {
+	if len(options.Providers) > maxAuthProviders {
+		return nil, ErrAuthProviderPolicy
+	}
+	runtime := &AuthRuntime{
+		providers:         make(map[string]*authProviderState, len(options.Providers)),
+		defaultProviderID: options.DefaultProviderID,
+	}
+	for _, declaration := range options.Providers {
+		if !validAuthProviderID(declaration.ID) || declaration.Authenticate == nil ||
+			declaration.MaxConcurrent < 1 || declaration.MaxConcurrent > MaxBearerProviderCalls ||
+			len(declaration.Headers) > 16 {
+			return nil, ErrAuthProviderPolicy
+		}
+		if _, found := runtime.providers[declaration.ID]; found {
+			return nil, ErrAuthProviderPolicy
+		}
+		headers := make([]string, 0, len(declaration.Headers))
+		for _, field := range declaration.Headers {
+			if len(field) > 128 || !httpguts.ValidHeaderFieldName(field) {
+				return nil, ErrAuthProviderPolicy
+			}
+			name := http.CanonicalHeaderKey(field)
+			if slices.Contains(headers, name) {
+				return nil, ErrAuthProviderPolicy
+			}
+			headers = append(headers, name)
+		}
+		runtime.providers[declaration.ID] = &authProviderState{
+			headers: headers,
+			slots:   make(chan struct{}, declaration.MaxConcurrent),
+			call:    declaration.Authenticate,
+			audit:   declaration.Audit,
+		}
+	}
+	if runtime.defaultProviderID != "" && runtime.providers[runtime.defaultProviderID] == nil {
+		return nil, ErrAuthProviderPolicy
+	}
+	return runtime, nil
+}
+
+// validAuthProviderID 核对可出现在原静态目录的 provider 或认证方式名称。
+//
+// 业务作用：把记录和目录标识限制在原协议允许的有限 ASCII 范围。
+// 参数说明:
+//   - id：宿主显式授予的原稳定标识。
+//
+// 返回：原值为一至六十四个协议字符时为 true。
+func validAuthProviderID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := range len(id) {
+		ch := id[i]
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+			ch == '-' || ch == '_' || ch == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// Bind 审核当前已匹配路由的 provider 选择，形成一次冻结绑定。
+//
+// 业务作用：在应用发布路由之前确认显式或缺省身份来源及其原静态依赖。
+// 参数说明:
+//   - route：宿主提交的静态路由标识、方法、来源、认证要求和错误 profile。
+//
+// 返回：有实际 provider 的固定绑定或明确公开绑定；目录、引用或审计失败时拒绝。
+func (runtime *AuthRuntime) Bind(route AuthRoute) (*AuthBinding, error) {
+	if runtime == nil || runtime.providers == nil || len(route.RouteID) == 0 || len(route.RouteID) > naauthz.MaxRouteIDBytes || !utf8.ValidString(route.RouteID) ||
+		strings.TrimSpace(route.RouteID) != route.RouteID || strings.ContainsFunc(route.RouteID, unicode.IsControl) ||
+		len(route.Method) > naauthz.MaxRouteIDBytes || !httpguts.ValidHeaderFieldName(route.Method) || route.Method != strings.ToUpper(route.Method) ||
+		route.Requirement < AuthPublic || route.Requirement > AuthRequired || route.Errors > AuthForeLegacyErrors {
+		return nil, ErrAuthProviderPolicy
+	}
+	binding := &AuthBinding{route: route}
+	if route.Requirement == AuthPublic && route.ProviderID == "" {
+		return binding, nil
+	}
+	if route.ProviderID == "" {
+		route.ProviderID = runtime.defaultProviderID
+	}
+	provider := runtime.providers[route.ProviderID]
+	if provider == nil || !provider.auditRoute(route) {
+		// 审计故障不能留下可选的匿名路由，整条静态身份声明先停在准备阶段。
+		return nil, ErrAuthProviderPolicy
+	}
+	binding.route, binding.provider = route, provider
+	return binding, nil
+}
+
+// auditRoute 执行启动审计并收敛 provider 的声明失败。
+//
+// 业务作用：只有实际审核通过才能向外发布固定路由，异常和外部错误正文不会被带出。
+// 参数说明:
+//   - route：固定且无请求数据的静态身份合同。
+//
+// 返回：审计真实通过时为 true；编程异常或普通失败均返回 false。
+func (provider *authProviderState) auditRoute(route AuthRoute) (accepted bool) {
+	if provider.audit == nil {
+		return true
+	}
+	defer func() {
+		_ = recover()
+	}()
+	return provider.audit(route) == nil
+}
+
+// Middleware 在已匹配入口执行固定身份 provider 后才进入原业务。
+//
+// 业务作用：需要认证的请求必须通过当前声明的来源，匿名或短路的裁决发生在正文与授权操作之前。
+// 参数说明:
+//   - next：由宿主挂载在同一匹配路由的原授权或业务入口。
+//
+// 返回：绑定后的 HTTP 层；未准备或下游缺陷时返回配置错误。
+func (binding *AuthBinding) Middleware(next http.Handler) (http.Handler, error) {
+	if binding == nil || binding.route.Requirement == 0 || isNilHandler(next) {
+		return nil, ErrAuthProviderPolicy
+	}
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != binding.route.Method {
+			writer.Header().Set("Allow", binding.route.Method)
+			writer.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		authenticated, allowed := binding.authenticate(writer, request)
+		if allowed {
+			next.ServeHTTP(writer, authenticated)
+		}
+	}), nil
+}
+
+// authenticate 只为具有明确原身份结局的请求取得后续执行资格。
+//
+// 业务作用：所有 provider 失败、短路、实际过期和缺身份在原响应边界收敛，避免业务继续使用旧认证事实。
+// 参数说明:
+//   - output：当前原 HTTP 响应。
+//   - request：本次实际匹配的原请求，正文始终保留给后续业务。
+//
+// 返回：实际允许时交付当前冻结主体的请求；其它情况发送固定响应并拒绝继续。
+func (binding *AuthBinding) authenticate(output http.ResponseWriter, request *http.Request) (*http.Request, bool) {
+	if binding.route.Requirement == AuthPublic {
+		return request, true
+	}
+	ctx := request.Context()
+	if authenticationContextEnded(ctx) {
+		writeAuthProviderProblem(output, AuthBackend, binding.route.Errors)
+		return nil, false
+	}
+	input, ok := binding.authInput(request)
+	if !ok {
+		writeAuthProviderProblem(output, AuthInvalid, binding.route.Errors)
+		return nil, false
+	}
+	result := binding.provider.verify(ctx, input)
+	// 仍在实际回调或日志中的迟到结果已经失去业务资格，不能交付身份或短路内容。
+	if authenticationContextEnded(ctx) {
+		writeAuthProviderProblem(output, AuthBackend, binding.route.Errors)
+		return nil, false
+	}
+	if result.kind != 0 {
+		writeAuthProviderProblem(output, result.kind, binding.route.Errors)
+		return nil, false
+	}
+	switch result.outcome.decision {
+	case authProviderAuthenticated:
+		ctx, _ = ContextWithVerifiedPrincipal(ctx, &result.outcome.principal)
+		ctx = context.WithValue(ctx, authContextKindKey{}, result.outcome.kind)
+		return request.WithContext(ctx), true
+	case authProviderAnonymous:
+		if binding.route.Requirement == AuthOptional {
+			// 当前适配器明确裁决匿名，不能携带另一身份来源的原主体进入业务。
+			ctx, _ = ContextWithVerifiedPrincipal(ctx, nil)
+			ctx = context.WithValue(ctx, authContextKindKey{}, "")
+			return request.WithContext(ctx), true
+		}
+		writeAuthProviderProblem(output, AuthMissing, binding.route.Errors)
+	case authProviderShortCircuit:
+		for name, values := range result.outcome.headers {
+			for _, value := range values {
+				output.Header().Add(name, value)
+			}
+		}
+		writeAuthProviderResponse(output, result.outcome.status, result.outcome.body)
+	default:
+		writeAuthProviderProblem(output, AuthPolicy, binding.route.Errors)
+	}
+	return nil, false
+}
+
+// authInput 依据固定授权范围复制实际认证头。
+//
+// 业务作用：限制 provider 只读当前已匹配的原材料，拒绝歧义与超预算凭据，再开始实际访问。
+// 参数说明:
+//   - request：当前真实 HTTP 请求。
+//
+// 返回：经过同一限制的只读视图，字段有冲突或超限时整个视图拒绝。
+func (binding *AuthBinding) authInput(request *http.Request) (AuthInput, bool) {
+	input := AuthInput{route: binding.route, path: request.URL.EscapedPath()}
+	if len(binding.provider.headers) != 0 {
+		input.headers = make(map[string][]string, len(binding.provider.headers))
+	}
+	for _, name := range binding.provider.headers {
+		values, found, err := metadataHeader(request.Header, name, 16, MaxForwardedHeaderBytes)
+		if err != nil {
+			return AuthInput{}, false
+		}
+		if found {
+			input.headers[name] = slices.Clone(values)
+		}
+	}
+	return input, true
+}

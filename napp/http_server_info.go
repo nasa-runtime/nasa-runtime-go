@@ -76,11 +76,12 @@ type HTTPServerInfo interface {
 }
 
 type httpServerInfo struct {
-	address     netip.AddrPort
-	contextPath string
-	routes      []HTTPServerRouteInfo
-	gate        *Gate
-	counters    *httpServerCounters
+	address        netip.AddrPort
+	contextPath    string
+	discoveryOwner string
+	routes         []HTTPServerRouteInfo
+	gate           *Gate
+	counters       *httpServerCounters
 }
 
 // Snapshot 交付已经发布的独立监听元数据。

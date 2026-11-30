@@ -3,6 +3,8 @@ package napp
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync/atomic"
 )
 
 const DiscoveryEligibilityResource = "discovery_eligibility"
@@ -18,6 +20,13 @@ type DiscoveryEligibilityOptions struct {
 	Name             string
 	Registrations    []string
 	MaxRegistrations int
+	Managed          map[string]DiscoveryRegistrationReadiness
+}
+
+// DiscoveryRegistrationReadiness 分别声明远端启动确认和运行期确权对整体就绪的作用。
+type DiscoveryRegistrationReadiness struct {
+	StartupRequired   bool
+	ReadinessCritical bool
 }
 
 // DiscoveryEligibility 读取同一应用已声明目标的本地接流资格。
@@ -25,13 +34,20 @@ type DiscoveryEligibility struct {
 	app           *Application
 	owner         string
 	registrations map[string]struct{}
+	managed       map[string]*discoveryRegistrationSignals
+}
+
+type discoveryRegistrationSignals struct {
+	startup     ReadinessContributor
+	observation ReadinessContributor
+	claimed     atomic.Bool
 }
 
 // NewDiscoveryEligibilityComponent 冻结注册探针可观察的原目标目录。
 //
 // 业务作用：注册中心确认必须消费本地业务资格，避免探针反向依赖需要该探针才能成立的远端确认。
 // 参数说明:
-//   - options：当前发现组件名、本地注册目标及目录容量，缺省名为 discovery，缺省容量为 64。
+//   - options：发现组件名、目标、目录容量及受管远端证据声明，缺省名为 discovery，缺省容量为 64。
 //
 // 返回：发布同应用只读资格的组件。重复、非法或超额目标在准备前拒绝。
 func NewDiscoveryEligibilityComponent(options DiscoveryEligibilityOptions) (Component, error) {
@@ -52,6 +68,16 @@ func NewDiscoveryEligibilityComponent(options DiscoveryEligibilityOptions) (Comp
 		}
 		registrations[name] = struct{}{}
 	}
+	managed := make(map[string]DiscoveryRegistrationReadiness, len(options.Managed))
+	for name, policy := range options.Managed {
+		if _, exists := registrations[name]; !exists {
+			return Component{}, ErrDiscoveryEligibility
+		}
+		managed[name] = policy
+	}
+	if len(managed) > MaxReadinessDependencies {
+		return Component{}, ErrDiscoveryEligibility
+	}
 	return Component{
 		Name: options.Name,
 		Prepare: func(ctx context.Context, scope *Scope) error {
@@ -61,10 +87,16 @@ func NewDiscoveryEligibilityComponent(options DiscoveryEligibilityOptions) (Comp
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			app := scope.directory.application
+			signals, err := registerDiscoveryReadiness(app, scope, managed)
+			if err != nil {
+				return err
+			}
 			return Provide[*DiscoveryEligibility](scope, DiscoveryEligibilityResource, &DiscoveryEligibility{
-				app:           scope.directory.application,
+				app:           app,
 				owner:         scope.name,
 				registrations: registrations,
+				managed:       signals,
 			})
 		},
 	}, nil
@@ -78,12 +110,75 @@ func NewDiscoveryEligibilityComponent(options DiscoveryEligibilityOptions) (Comp
 //
 // 返回：目标存在且本地仍接流时为 true；不发起远端读写或授予持续有效的操作权。
 func (source *DiscoveryEligibility) Qualified(registration string) bool {
-	if !source.declares(registration) {
-		return false
-	}
-	return source.app.admitReadyExcept(ReadinessContributor{}, source.owner, func() error {
+	return source.admit(registration, func() error {
 		return nil
 	}) == nil
+}
+
+// admit 在本地资格仍成立时接纳一次注册传输移交。
+//
+// 业务作用：把本地停机或依赖失权与发布写入线性化，远端确认继续由原发现组件独立核对。
+// 参数说明:
+//   - registration：当前组件冻结的原目标。
+//   - submit：通过就绪门禁后在短保护区移交已准备的网络操作，不在锁内执行网络。
+//
+// 返回：同一目标仍有本地资格时执行移交，否则返回稳定拒绝。
+func (source *DiscoveryEligibility) admit(registration string, submit func() error) error {
+	if !source.declares(registration) {
+		return ErrDiscoveryEligibility
+	}
+	return source.app.admitReadyExcept(ReadinessContributor{}, source.owner, submit)
+}
+
+// registerDiscoveryReadiness 为原发现组件批量登记远端注册证据。
+//
+// 业务作用：启动与运行确认分别裁决，全部证据仍属于同一个应从本地资格检查排除的远端来源。
+// 参数说明:
+//   - app：绑定资格目录的原应用。
+//   - scope：原发现组件的准备作用域。
+//   - managed：需要由注册 owner 发布证据的目标及其固定策略。
+//
+// 返回：逐目标可领取一次的发布句柄，或者未安装任何证据的失败。
+func registerDiscoveryReadiness(app *Application, scope *Scope, managed map[string]DiscoveryRegistrationReadiness) (map[string]*discoveryRegistrationSignals, error) {
+	if len(managed) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(managed))
+	for name := range managed {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	definitions := make([]ReadinessDependency, 0, 2*len(names))
+	for _, name := range names {
+		policy := managed[name]
+		if policy.StartupRequired {
+			definitions = append(definitions, ReadinessDependency{
+				Name:   "discovery.startup:" + name,
+				Policy: ReadinessPolicy{AffectsReady: true, FailureThreshold: 1, RecoveryThreshold: 1},
+			})
+		}
+		definitions = append(definitions, ReadinessDependency{
+			Name:   "discovery.registration:" + name,
+			Policy: ReadinessPolicy{AffectsReady: policy.ReadinessCritical, FailureThreshold: 1, RecoveryThreshold: 1},
+		})
+	}
+	// 先让原 owner 原子登记全部项，失败时不能开放只完成一部分授权的注册目录。
+	contributors, err := registerComponentReadiness(app, scope, definitions)
+	if err != nil {
+		return nil, err
+	}
+	signals := make(map[string]*discoveryRegistrationSignals, len(names))
+	for _, name := range names {
+		target := new(discoveryRegistrationSignals)
+		if managed[name].StartupRequired {
+			target.startup = contributors[0]
+			contributors = contributors[1:]
+		}
+		target.observation = contributors[0]
+		contributors = contributors[1:]
+		signals[name] = target
+	}
+	return signals, nil
 }
 
 // declares 核对注册目标是否来自同一不可变目录。

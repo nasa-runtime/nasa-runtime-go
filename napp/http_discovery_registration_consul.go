@@ -1,0 +1,472 @@
+package napp
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	"nasa/internal/nawebscope"
+	"nasa/nabase/httpclient"
+	consul "nasa/nadisc-consul"
+)
+
+var (
+	ErrConsulHTTPRegistration        = errors.New("napp: invalid managed Consul HTTP registration")
+	ErrConsulHTTPRegistrationStartup = errors.New("napp: Consul HTTP registration startup not confirmed")
+	ErrConsulHTTPRegistrationTask    = errors.New("napp: Consul HTTP registration supervision interrupted")
+)
+
+// ConsulHTTPRegistrationOptions 绑定真实监听和同一应用内声明的 Consul 注册目标。
+type ConsulHTTPRegistrationOptions struct {
+	Name                      string
+	ListenerOwner             string
+	DiscoveryEligibilityOwner string
+	Registration              string
+	Service                   string
+	AdvertiseIP               netip.Addr
+	ProbeHost                 string
+	ProbeInterval             time.Duration
+	ProbeTimeout              time.Duration
+	MonitorInterval           time.Duration
+	MonitorTimeout            time.Duration
+	ObservationGrace          time.Duration
+	DeregisterTimeout         time.Duration
+}
+
+type consulHTTPRegistrationOwner struct {
+	options ConsulHTTPRegistrationOptions
+	agent   *consul.Agent
+	catalog *consul.Provider
+	app     atomic.Pointer[Application]
+	live    atomic.Pointer[consulHTTPRegistrationRuntime]
+}
+
+type consulHTTPRegistrationRuntime struct {
+	source  *DiscoveryEligibility
+	signals *discoveryRegistrationSignals
+	member  *consul.Registration
+	life    context.Context
+	cancel  context.CancelFunc
+	started atomic.Bool
+	done    chan struct{}
+
+	issued       bool
+	acknowledged bool
+	confirmed    bool
+	withdrawing  bool
+	startupReady bool
+}
+
+// NewConsulHTTPRegistrationComponent 为实际 HTTP 监听冻结 Consul 注册职责。
+//
+// 业务作用：只有已声明的本地目标能够在本监听开放后发布，远端确认及注销使用同一原 agent 和服务目录。
+// 参数说明:
+//   - agent：经宿主验证的 Consul 写入 agent。
+//   - catalog：用于回查同一注册身份的独立一致目录。
+//   - options：固定依赖、注册身份、可达地址及维护预算。
+//
+// 返回：拥有注册监督及注销责任的应用组件；声明非法时不调用 agent。
+func NewConsulHTTPRegistrationComponent(agent *consul.Agent, catalog *consul.Provider, options ConsulHTTPRegistrationOptions) (Component, error) {
+	if options.Name == "" {
+		options.Name = "consul-http:" + options.Registration
+	}
+	if !validResourceName(options.Name) || !validResourceName(options.ListenerOwner) || !validResourceName(options.DiscoveryEligibilityOwner) ||
+		options.Name == options.ListenerOwner || options.Name == options.DiscoveryEligibilityOwner || options.ListenerOwner == options.DiscoveryEligibilityOwner ||
+		!validDiscoveryEligibilityName(options.Registration) || agent == nil || catalog == nil || !slices.Contains(catalog.Services(), options.Service) {
+		return Component{}, ErrConsulHTTPRegistration
+	}
+	if options.ProbeHost != "" && !validHTTPServerHost(options.ProbeHost) {
+		return Component{}, ErrConsulHTTPRegistration
+	}
+	if options.AdvertiseIP.IsValid() {
+		options.AdvertiseIP = options.AdvertiseIP.Unmap()
+		if options.AdvertiseIP.IsUnspecified() || options.AdvertiseIP.IsMulticast() || options.AdvertiseIP.Zone() != "" {
+			return Component{}, ErrConsulHTTPRegistration
+		}
+	}
+	if !freezeConsulHTTPRegistrationTiming(&options) {
+		return Component{}, ErrConsulHTTPRegistration
+	}
+	owner := &consulHTTPRegistrationOwner{
+		options: options,
+		agent:   agent,
+		catalog: catalog,
+	}
+	return Component{
+		Name:          options.Name,
+		Dependencies:  []string{options.ListenerOwner, options.DiscoveryEligibilityOwner},
+		Prepare:       owner.prepare,
+		Start:         owner.start,
+		StopAdmission: owner.stop,
+		Drain:         owner.drain,
+	}, nil
+}
+
+// freezeConsulHTTPRegistrationTiming 固定独立探针、外部复验和注销的期限。
+//
+// 业务作用：前一轮未完成时不堆叠另一轮；远端短暂不可达时原健康证据也会在有界时间内失效。
+// 参数说明:
+//   - options：构造阶段独占的声明副本，零字段填入固定缺省。
+//
+// 返回：时间域均可被当前运输实际执行时为 true。
+func freezeConsulHTTPRegistrationTiming(options *ConsulHTTPRegistrationOptions) bool {
+	values := []*time.Duration{
+		&options.ProbeInterval, &options.ProbeTimeout, &options.MonitorInterval,
+		&options.MonitorTimeout, &options.ObservationGrace, &options.DeregisterTimeout,
+	}
+	for index, fallback := range [...]time.Duration{time.Second, 500 * time.Millisecond, time.Second, 3 * time.Second, 15 * time.Second, 3 * time.Second} {
+		if *values[index] == 0 {
+			*values[index] = fallback
+		}
+		if *values[index] < time.Millisecond || *values[index]%time.Millisecond != 0 || *values[index] > time.Hour {
+			return false
+		}
+	}
+	return options.ProbeInterval >= time.Second && options.ProbeTimeout < options.ProbeInterval &&
+		options.ObservationGrace > options.MonitorInterval+options.MonitorTimeout
+}
+
+// prepare 绑定已取得的套接字、原本地资格和同一远端身份。
+//
+// 业务作用：准备阶段只冻结精确目标和健康探针路径，依赖漂移或重复 owner 在任何外部写入前拒绝。
+// 参数说明:
+//   - ctx：以原应用启动为界的准备预算。
+//   - scope：当前组件直接依赖的资源作用域。
+//
+// 返回：准备成功后持有尚未发布的同一注册实例。
+func (owner *consulHTTPRegistrationOwner) prepare(ctx context.Context, scope *Scope) error {
+	if ctx == nil || !validResourceScope(scope) || scope.directory.application == nil {
+		return ErrConsulHTTPRegistration
+	}
+	app := scope.directory.application
+	if !owner.app.CompareAndSwap(nil, app) {
+		// 同一个运行描述只能在原应用持有 Consul 写入权，第二次安装不得接管原实例。
+		return ErrResourceRegistrationClosed
+	}
+	info, err := Lookup[HTTPServerInfo](scope, owner.options.ListenerOwner, HTTPServerInfoResource)
+	if err != nil {
+		return err
+	}
+	var listener *httpServerInfo
+	if err := info.Use(ctx, func(value HTTPServerInfo) error {
+		listener, _ = value.(*httpServerInfo)
+		if listener == nil || listener.gate != scope.gate || listener.discoveryOwner != owner.options.DiscoveryEligibilityOwner {
+			// 注册必须能由此监听的原授权入口回答，不能借同名或替代应用的探针确权。
+			return ErrConsulHTTPRegistration
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	source, err := Lookup[*DiscoveryEligibility](scope, owner.options.DiscoveryEligibilityOwner, DiscoveryEligibilityResource)
+	if err != nil {
+		return err
+	}
+	return source.Use(ctx, func(value *DiscoveryEligibility) error {
+		if value == nil || value.app != app || value.owner != listener.discoveryOwner {
+			return ErrConsulHTTPRegistration
+		}
+		return owner.bind(listener, value)
+	})
+}
+
+// bind 生成源于原监听器的唯一 Consul 实例和 HTTP 检查。
+//
+// 业务作用：原端口、固定目标和检查路径共用一份身份，真实外部写入前复验相同本地资格。
+// 参数说明:
+//   - listener：本应用已经独占绑定的监听元数据。
+//   - source：该监听实际授权目录绑定的发现资格。
+//
+// 返回：首次取得目标观察权时发布内部运行状态；其它情况不产生网络动作。
+func (owner *consulHTTPRegistrationOwner) bind(listener *httpServerInfo, source *DiscoveryEligibility) error {
+	options := owner.options
+	signals := source.managed[options.Registration]
+	if signals == nil {
+		return ErrConsulHTTPRegistration
+	}
+	address := listener.address
+	if options.AdvertiseIP.IsValid() {
+		address = netip.AddrPortFrom(options.AdvertiseIP, address.Port())
+	}
+	host := options.ProbeHost
+	if host == "" {
+		host = address.Addr().String()
+	}
+	check := url.URL{
+		Scheme: "http",
+		Host:   net.JoinHostPort(host, strconv.Itoa(int(listener.address.Port()))),
+		Path:   nawebscope.MountedPath(listener.contextPath, httpDiscoveryEligibilityPrefix+"/"+options.Registration),
+	}
+	member, err := owner.agent.NewRegistrationFor(owner.catalog, options.Service, consul.RegistrationOptions{
+		ID:      options.Registration,
+		Address: address,
+		HTTPCheck: &consul.HTTPHealthCheck{
+			URL:      check.String(),
+			Interval: options.ProbeInterval,
+			Timeout:  options.ProbeTimeout,
+		},
+		AdmitWrite: func(ctx context.Context, submit func() error) error {
+			return source.admit(options.Registration, func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return submit()
+			})
+		},
+	})
+	if err != nil {
+		return ErrConsulHTTPRegistration
+	}
+	if !signals.claimed.CompareAndSwap(false, true) {
+		// 同一注册声明只授予一个 owner 写入及发布远端健康的权限。
+		return ErrConsulHTTPRegistration
+	}
+	life, cancel := context.WithCancel(context.Background())
+	owner.live.Store(&consulHTTPRegistrationRuntime{
+		source:  source,
+		signals: signals,
+		member:  member,
+		life:    life,
+		cancel:  cancel,
+		done:    make(chan struct{}),
+	})
+	return nil
+}
+
+// start 交付原应用监督的真实远端注册任务。
+//
+// 业务作用：保留启动期限，等待监听实际开放后才允许首次注册写入，启动确认本身由原就绪证据控制。
+// 参数说明:
+//   - ctx：应用传入的原启动期限，后续任务只继承其最早截止时刻。
+//
+// 返回：任务已交付时为 nil，启动取消或未准备时不开始注册。
+func (owner *consulHTTPRegistrationOwner) start(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	live := owner.live.Load()
+	if live == nil {
+		return ErrConsulHTTPRegistration
+	}
+	deadline, bounded := ctx.Deadline()
+	if !bounded {
+		deadline = time.Now().Add(30 * time.Second)
+	}
+	live.started.Store(true)
+	go owner.run(live, deadline)
+	return nil
+}
+
+// run 用同一实例执行注册监督直到原应用停止。
+//
+// 业务作用：实际等待共享开闸，任何异常退出先触发原应用保护，保持外部注销责任由排干收取。
+// 参数说明:
+//   - live：本组件唯一的准备结果。
+//   - startupDeadline：首次必需健康须遵守的原单调时间线。
+//
+// 返回：任务实际结束后发布退出通知，停止不会提前交还外部身份。
+func (owner *consulHTTPRegistrationOwner) run(live *consulHTTPRegistrationRuntime, startupDeadline time.Time) {
+	app := live.source.app
+	completed := false
+	defer func() {
+		defer close(live.done)
+		if !completed {
+			_ = recover()
+			// 未承诺正常退出时保守撤销准入，保留已发出注册的原删除责任。
+			app.Fail(ErrConsulHTTPRegistrationTask)
+		}
+	}()
+	select {
+	case <-live.life.Done():
+		completed = true
+		return
+	case <-app.gate.Activation():
+	}
+	err := owner.maintain(live, startupDeadline)
+	completed = true
+	if err != nil && live.life.Err() == nil {
+		app.Fail(err)
+	}
+}
+
+// maintain 串行复验同一个已绑定远端实例。
+//
+// 业务作用：启动确认和运行期故障使用同一独占注册，本轮未实际结束时不调度另一轮操作。
+// 参数说明:
+//   - live：保存实际外部身份、证据及上轮写入事实的原运行状态。
+//   - startupDeadline：首次必需确认的原预算，不随观察或失败续期。
+//
+// 返回：停机时为 nil；首次必需确认超期或就绪发布失效时报告固定失败。
+func (owner *consulHTTPRegistrationOwner) maintain(live *consulHTTPRegistrationRuntime, startupDeadline time.Time) error {
+	options := owner.options
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-live.life.Done():
+			return nil
+		case <-timer.C:
+		}
+		started := time.Now()
+		deadline := started.Add(options.MonitorTimeout)
+		if live.signals.startup.registry != nil && !live.startupReady {
+			if !started.Before(startupDeadline) {
+				return ErrConsulHTTPRegistrationStartup
+			}
+			if startupDeadline.Before(deadline) {
+				deadline = startupDeadline
+			}
+		}
+		ctx, cancel := context.WithDeadline(live.life, deadline)
+		err := owner.observe(live, ctx, started)
+		cancel()
+		if err != nil {
+			return err
+		}
+		delay := options.MonitorInterval
+		if live.signals.startup.registry != nil && !live.startupReady {
+			delay = min(delay, time.Until(startupDeadline))
+		}
+		timer.Reset(delay)
+	}
+}
+
+// observe 执行一次本地资格、注册或撤回及远端回查。
+//
+// 业务作用：只有已确认的自有撤回能重开同一发布机会，远端删除、身份漂移和未知写入禁止盲目重发。
+// 参数说明:
+//   - live：由当前监督单独持有的运行状态。
+//   - ctx：本轮实际网络与资格复验的总预算。
+//   - started：当前单调观察起点，用于限制可能迟到的确认。
+//
+// 返回：采用原可验证状态后的发布结果；暂时远端失败维持上次证据的原有效期限。
+func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRuntime, ctx context.Context, started time.Time) error {
+	options := owner.options
+	local := live.source.Qualified(options.Registration)
+	if !local || live.withdrawing {
+		// 本地先失去可用证据，再要求远端摘流。注销未确认即使资格恢复也必须先完成原动作。
+		if err := live.signals.observation.Observe(DependencyNotReady, ReadinessUnavailable); err != nil {
+			return err
+		}
+		if live.issued {
+			live.withdrawing = true
+			if err := live.member.Deregister(ctx); err == nil {
+				live.withdrawing = false
+				if live.confirmed {
+					live.issued = false
+					live.acknowledged = false
+					live.confirmed = false
+				}
+			}
+		}
+		return nil
+	}
+	if !live.issued {
+		// 先记住唯一可能产生外部写入的身份，响应未知也由此 owner 继续回查和注销。
+		live.issued = true
+		err := live.member.Register(ctx)
+		if errors.Is(err, httpclient.ErrAdmission) {
+			live.issued = false
+			return nil
+		}
+		if err == nil {
+			live.acknowledged = true
+			live.confirmed = true
+		} else if consulRevokesEvidence(err) {
+			return live.signals.observation.Observe(DependencyNotReady, ReadinessUnavailable)
+		}
+	}
+	if !live.acknowledged {
+		// 未获首次写入确认时保留注销责任，但不能用后续健康回查绕过原发布确认或重发身份。
+		return nil
+	}
+	evidence, err := live.member.Inspect(ctx, owner.catalog, options.Service)
+	if live.life.Err() != nil {
+		return nil
+	}
+	if err != nil {
+		if consulRevokesEvidence(err) {
+			return live.signals.observation.Observe(DependencyNotReady, ReadinessUnavailable)
+		}
+		return nil
+	}
+	live.confirmed = evidence != consul.RegistrationMissing
+	if evidence != consul.RegistrationHealthy || !live.source.Qualified(options.Registration) {
+		// 明确缺席及运维维护不授予新注册机会，上一轮健康立即失效。
+		return live.signals.observation.Observe(DependencyNotReady, ReadinessUnavailable)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil
+	}
+	if err := live.signals.observation.ObserveReadyUntil(started.Add(options.ObservationGrace)); err != nil {
+		return err
+	}
+	if !live.startupReady && live.signals.startup.registry != nil {
+		// 运行期可用证据先发布；首次确认只解除启动门禁，不能替代后续远端复验。
+		if err := live.signals.startup.Observe(DependencyReady, ReadinessHealthy); err != nil {
+			return err
+		}
+		live.startupReady = true
+	}
+	return nil
+}
+
+// stop 终止本应用尚在运行的原注册监督。
+//
+// 业务作用：撤销共享资格后尽快取消当前读写；借用同一描述失败的其它应用不能关闭原实例。
+// 参数说明: 无。
+//
+// 返回：取消由真实已绑定应用持有的任务，注销仍由 drain 负责。
+func (owner *consulHTTPRegistrationOwner) stop() {
+	if app := owner.app.Load(); app != nil {
+		select {
+		case <-app.Stopping():
+			if live := owner.live.Load(); live != nil {
+				live.cancel()
+			}
+		default:
+		}
+	}
+}
+
+// drain 等待原监督退出并注销同一远端实例。
+//
+// 业务作用：在实际读写结束前不释放依赖，只有原所有权的成功注销才能确认外部责任结束。
+// 参数说明:
+//   - ctx：本次应用停止确定的剩余预算。
+//
+// 返回：监督及实际注销都完成时为 nil；期限或未知结果保留原身份供应用继续确认。
+func (owner *consulHTTPRegistrationOwner) drain(ctx context.Context) error {
+	live := owner.live.Load()
+	if live == nil {
+		return nil
+	}
+	select {
+	case <-live.source.app.Stopping():
+	default:
+		return nil
+	}
+	owner.stop()
+	if live.started.Load() {
+		if err := waitHTTPCompletion(ctx, live.done); err != nil {
+			return err
+		}
+	}
+	if !live.issued {
+		return nil
+	}
+	budget, cancel := context.WithTimeout(ctx, owner.options.DeregisterTimeout)
+	defer cancel()
+	// 原监督已经退出，此时仍只按 agent 验证过的身份注销，失败留给相同应用的下一次排干。
+	if err := live.member.Deregister(budget); err != nil {
+		return err
+	}
+	live.issued = false
+	return nil
+}

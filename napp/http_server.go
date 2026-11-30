@@ -140,6 +140,7 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 		return err
 	}
 	var manifest []HTTPServerRouteInfo
+	var discoveryOwner string
 	// 先核对借来的实际授权目录，再占用套接字，避免错误外部地址取得同一条策略的接流资格。
 	if err := handler.Use(ctx, func(entry http.Handler) error {
 		boundary, _ := entry.(managedAuthorizationRoute)
@@ -147,6 +148,9 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 			return err
 		}
 		manifest = boundary.serverRouteManifest()
+		if boundary.owner != nil {
+			discoveryOwner = boundary.owner.options.DiscoveryEligibilityOwner
+		}
 		return nil
 	}); err != nil {
 		return err
@@ -203,11 +207,12 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	}
 	// 地址和已审核清单由同一只读能力发布，读取者不能拼出另一套监听身份。
 	if err := Provide[HTTPServerInfo](scope, HTTPServerInfoResource, &httpServerInfo{
-		address:     bound,
-		contextPath: owner.options.ContextPath,
-		routes:      manifest,
-		gate:        scope.gate,
-		counters:    counters,
+		address:        bound,
+		contextPath:    owner.options.ContextPath,
+		discoveryOwner: discoveryOwner,
+		routes:         manifest,
+		gate:           scope.gate,
+		counters:       counters,
 	}); err != nil {
 		return err
 	}

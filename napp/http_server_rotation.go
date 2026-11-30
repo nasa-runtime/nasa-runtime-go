@@ -3,7 +3,6 @@ package napp
 import (
 	"context"
 	"net"
-	"net/http"
 	"sync"
 	"time"
 )
@@ -21,7 +20,7 @@ type httpConnectionLifetime struct {
 type httpConnectionRotation struct {
 	age       time.Duration
 	handshake time.Duration
-	engine    func(bool) *http.Server
+	engine    func(bool) httpListenerEngine
 	draining  chan struct{}
 	children  sync.WaitGroup
 }

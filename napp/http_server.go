@@ -15,6 +15,7 @@ import (
 	"nasa/internal/nawebscope"
 	"nasa/nabudget"
 	metrics "nasa/nametrics-core"
+	"nasa/napp/internal/http2server"
 )
 
 const HTTPServerAddressResource = "http_server_address"
@@ -52,6 +53,7 @@ type HTTPServerOptions struct {
 type applicationHTTPServerOwner struct {
 	options    HTTPServerOptions
 	http2      *http.HTTP2Config
+	exactHTTP2 *http2server.Config
 	headers    int
 	sendBuffer int
 	app        atomic.Pointer[Application]
@@ -59,7 +61,7 @@ type applicationHTTPServerOwner struct {
 }
 
 type applicationHTTPServer struct {
-	server   *http.Server
+	server   httpListenerEngine
 	listener *applicationHTTPListener
 	rotation *httpConnectionRotation
 	dispatch *httpProtocolDispatch
@@ -69,6 +71,12 @@ type applicationHTTPServer struct {
 	stopOnce sync.Once
 	forced   sync.Once
 	stopped  time.Time
+}
+
+type httpListenerEngine interface {
+	Serve(net.Listener) error
+	Shutdown(context.Context) error
+	SetKeepAlivesEnabled(bool)
 }
 
 // NewHTTPServerComponent 将一个明确选定的授权目录交给应用自有监听。
@@ -108,6 +116,10 @@ func NewHTTPServerComponent(options HTTPServerOptions) (Component, error) {
 		}
 		owner.http2, owner.headers = plan, headers
 		owner.sendBuffer = positiveHTTP2Value(options.HTTP2.MaxSendBufferSize, defaultHTTP2SendBufferSize)
+		if usesExactHTTP2Engine(*options.HTTP2) {
+			config := exactHTTP2Config(plan, headers+http2HeaderOverhead, options.HTTP2.EnableConnectProtocol)
+			owner.exactHTTP2 = &config
+		}
 		owner.options.HTTP2 = nil
 	}
 	return Component{
@@ -170,7 +182,7 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 		gate: scope.gate, handler: handler, work: work,
 	})
 	observed := counters.observeRequest(requests)
-	newEngine := func(framed bool) *http.Server {
+	newEngine := func(framed bool) httpListenerEngine {
 		protocols := new(http.Protocols)
 		protocols.SetHTTP1(!framed)
 		protocols.SetUnencryptedHTTP2(framed)
@@ -187,6 +199,9 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 			engine.Handler = http2SendBuffer{
 				next:  observed,
 				limit: owner.sendBuffer,
+			}
+			if owner.exactHTTP2 != nil {
+				return http2server.New(engine, *owner.exactHTTP2)
 			}
 		}
 		return engine

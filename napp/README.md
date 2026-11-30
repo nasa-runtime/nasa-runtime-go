@@ -768,6 +768,8 @@ server:
 
 `http2.max_send_buffer_size` 限制每条 HTTP/2 stream 交给协议引擎的待发送正文字节数。范围为 1 至 1048576，缺省 65536。当前额度用完时等待底层刷新，客户端的流控窗口仍约束实际发送。该字段随监听冻结。
 
+`max_header_list_size` 接受 1 至 65536 字节，监听发送实际 SETTINGS 值。极小额度由当前监听的协议驱动直接校验，达到额度的头块会在进入业务处理之前拒绝。`initial_connection_window_size` 接受 1 至 16777216 字节。目标低于 HTTP/2 规定的 65535 字节初始窗口时，在已发送的额度消耗后按目标补充连接窗口。
+
 支持每服务端 `HTTP2Config.EnableConnectProtocol` 的 Go 标准驱动可以用 `http2.enable_connect_protocol` 为当前监听开放 RFC 8441。请求仍由应用已声明的 CONNECT 路由授权与处理，协议字段通过 `r.Header.Get(":protocol")` 交付。同一进程的监听分别应用自己的配置，宿主主动设置的进程级 `GODEBUG` 仍由标准库执行。显式启用要求驱动提供独立开关。
 
 ## 受管 OpenAPI 文档

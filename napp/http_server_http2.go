@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"nasa/nabudget"
+	"nasa/napp/internal/http2server"
 )
 
 // HTTP2TransportOptions 声明同一明文端口的 h2c prior knowledge 资源配置。
@@ -148,21 +149,55 @@ func freezeHTTP2Transport(configured HTTP2TransportOptions) (*http.HTTP2Config, 
 	headers := positiveHTTP2Value(configured.MaxHeaderListSize, 16<<10)
 	if options.MaxConcurrentStreams < 1 || options.MaxConcurrentStreams > 65535 ||
 		options.MaxReceiveBufferPerStream < 1 || options.MaxReceiveBufferPerStream > 1<<20 ||
-		options.MaxReceiveBufferPerConnection < 65535 || options.MaxReceiveBufferPerConnection > 16<<20 ||
+		options.MaxReceiveBufferPerConnection < 1 || options.MaxReceiveBufferPerConnection > 16<<20 ||
 		options.MaxReadFrameSize < 16<<10 || options.MaxReadFrameSize > 65535 ||
 		options.MaxDecoderHeaderTableSize < 1 || options.MaxDecoderHeaderTableSize > 16<<10 ||
-		headers <= http2HeaderOverhead || headers > 64<<10 ||
+		headers < 1 || headers > 64<<10 ||
 		configured.MaxSendBufferSize > maxHTTP2SendBufferSize ||
 		options.SendPingTimeout < time.Millisecond || options.SendPingTimeout > nabudget.MaxRequestDuration ||
 		options.PingTimeout < time.Millisecond || options.PingTimeout > nabudget.MaxRequestDuration {
 		return nil, 0, ErrHTTPServerOptions
 	}
-	if configured.EnableConnectProtocol && !enableHTTP2ConnectProtocol(&options) {
+	if configured.EnableConnectProtocol && !usesExactHTTP2Engine(configured) && !enableHTTP2ConnectProtocol(&options) {
 		// 原设置必须由当前监听的协议驱动执行，不能借进程开关影响其它监听。
 		return nil, 0, errors.Join(ErrHTTPServerOptions, ErrHTTP2ConnectUnsupported)
 	}
 	// 只在 HTTP/2 引擎使用这个值，net/http 加固定字段开销后发布 SETTINGS_MAX_HEADER_LIST_SIZE。
 	return &options, headers - http2HeaderOverhead, nil
+}
+
+// usesExactHTTP2Engine 业务作用：在标准引擎无法保留精确运输额度时选择支持该额度的驱动。
+//
+// 参数说明:
+//   - configured：当前监听冻结前的原始 HTTP/2 声明。
+//
+// 返回：需要由独立协议状态应用精确额度时为 true。
+func usesExactHTTP2Engine(configured HTTP2TransportOptions) bool {
+	return configured.MaxHeaderListSize != 0 && configured.MaxHeaderListSize <= http2HeaderOverhead ||
+		configured.InitialConnectionWindowSize != 0 && configured.InitialConnectionWindowSize < 65535
+}
+
+// exactHTTP2Config 业务作用：把同一份已经校验的监听预算交给独立的 HTTP/2 引擎。
+//
+// 参数说明:
+//   - options：监听已冻结的原流控、帧、动态表和探活预算。
+//   - headers：在 SETTINGS 和解码器中共用的确切未压缩额度。
+//   - connect：本监听是否允许扩展 CONNECT。
+//
+// 返回：独立引擎可原样使用的冻结配置。
+func exactHTTP2Config(options *http.HTTP2Config, headers int, connect bool) http2server.Config {
+	return http2server.Config{
+		MaxConcurrentStreams:         uint32(options.MaxConcurrentStreams),
+		MaxDecoderHeaderTableSize:    uint32(options.MaxDecoderHeaderTableSize),
+		MaxEncoderHeaderTableSize:    uint32(options.MaxEncoderHeaderTableSize),
+		MaxReadFrameSize:             uint32(options.MaxReadFrameSize),
+		MaxHeaderListSize:            uint32(headers),
+		MaxUploadBufferPerConnection: int32(options.MaxReceiveBufferPerConnection),
+		MaxUploadBufferPerStream:     int32(options.MaxReceiveBufferPerStream),
+		SendPingTimeout:              options.SendPingTimeout,
+		PingTimeout:                  options.PingTimeout,
+		EnableConnectProtocol:        connect,
+	}
 }
 
 // positiveHTTP2Value 保留显式运输限额或填充自身固定默认。

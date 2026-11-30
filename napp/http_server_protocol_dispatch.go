@@ -10,7 +10,7 @@ import (
 )
 
 type httpProtocolDispatch struct {
-	engines     [2]*http.Server
+	engines     [2]httpListenerEngine
 	entrances   [2]*httpProtocolListener
 	handshake   time.Duration
 	draining    chan struct{}
@@ -33,9 +33,9 @@ type httpProtocolListener struct {
 // - plain：接受 HTTP/1 的引擎及其默认头部预算。
 // - framed：接受 HTTP/2 的引擎及其配置头部预算。
 // 返回：能在独占外部监听上运行两个独立协议引擎的分流组件。
-func newHTTPProtocolDispatch(address net.Addr, timeout time.Duration, plain, framed *http.Server) *httpProtocolDispatch {
+func newHTTPProtocolDispatch(address net.Addr, timeout time.Duration, plain, framed httpListenerEngine) *httpProtocolDispatch {
 	dispatch := &httpProtocolDispatch{
-		engines:   [2]*http.Server{plain, framed},
+		engines:   [2]httpListenerEngine{plain, framed},
 		handshake: timeout,
 		draining:  make(chan struct{}),
 	}

@@ -181,6 +181,9 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 			if route.Bearer != nil || route.Auth.CheckRoute(route.Route.Method, route.Route.Path) != nil {
 				return nil, ErrAuthProviderPolicy
 			}
+			if err := route.Auth.checkEncryptedResponsePolicy(route.Crypto); err != nil {
+				return nil, err
+			}
 			binding := *route.Auth
 			authRoutes[index] = &binding
 		}
@@ -255,6 +258,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 			}
 		}
 		var cryptoMetric *cryptoRouteMetrics
+		var secureAuthResponse http.Handler
 		if declaration := cryptoRoutes[index]; declaration != nil {
 			cryptoMetric = &cryptoRouteMetrics{
 				protocol: modernCryptoProtocol,
@@ -265,6 +269,10 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 			handler, err = cryptoRuntime.prepare(*declaration, route, cryptoMetric, handler)
 			if err != nil {
 				return nil, err
+			}
+			if auth != nil && auth.route.AllowEncryptedShortCircuit {
+				// 保留本路由的实际密码入口，受控响应只完成证明和封装，不进入业务或幂等。
+				secureAuthResponse = handler
 			}
 		}
 		if legacy != nil {
@@ -300,7 +308,7 @@ func NewAuthorizedHandler(config AuthorizationConfig) (handler *AuthorizedHandle
 		// 每个包装只持有受检的固定模板，扫描器路径及用户参数不能扩展策略身份或Observe状态。
 		handler = state.wrap(id, bearer, handler)
 		if auth != nil {
-			handler, err = auth.Middleware(handler)
+			handler, err = auth.middleware(handler, secureAuthResponse)
 			if err != nil {
 				return nil, err
 			}

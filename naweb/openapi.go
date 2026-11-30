@@ -17,13 +17,14 @@ var openAPIGenerationFault nalog.EventGate
 
 // OpenAPIOperation 只补充业务显式DTO和响应合同，方法、路径、媒体与保护声明来自原AuthorizedRoute。
 type OpenAPIOperation struct {
-	ID                  string
-	RequestSchema       *naopenapi.SchemaContract
-	ResponseSchema      *naopenapi.SchemaContract
-	Parameters          []naopenapi.ParameterContract
-	SuccessStatus       uint16
-	AdditionalResponses []naopenapi.ResponseContract
-	Streaming           bool
+	ID                         string
+	RequestSchema              *naopenapi.SchemaContract
+	ResponseSchema             *naopenapi.SchemaContract
+	Parameters                 []naopenapi.ParameterContract
+	SuccessStatus              uint16
+	AdditionalResponses        []naopenapi.ResponseContract
+	Streaming                  bool
+	PlaintextAuthShortCircuits []naopenapi.ResponseContract
 }
 
 type OpenAPIConfig struct {
@@ -128,7 +129,8 @@ func NewOpenAPIPlan(routes []AuthorizedRoute, config OpenAPIConfig) (plan *OpenA
 			AuthRequired:        routes[index].Protected || bearer.declared == BearerRequired,
 		}
 		if declared := routes[index].Auth; declared != nil {
-			if routes[index].Bearer != nil || declared.CheckRoute(route.Method, route.Path) != nil {
+			if routes[index].Bearer != nil || declared.CheckRoute(route.Method, route.Path) != nil ||
+				declared.checkEncryptedResponsePolicy(routes[index].Crypto) != nil {
 				return nil, ErrOpenAPIInvalid
 			}
 			binding := *declared
@@ -136,8 +138,17 @@ func NewOpenAPIPlan(routes []AuthorizedRoute, config OpenAPIConfig) (plan *OpenA
 			if err != nil {
 				return nil, err
 			}
+			if len(operation.PlaintextAuthShortCircuits) != 0 {
+				if binding.route.Requirement == AuthPublic || len(operation.PlaintextAuthShortCircuits) > 16-len(authentication.Responses) {
+					return nil, ErrOpenAPIInvalid
+				}
+				// 明文身份短路先于密码阶段发布，相同状态按实际媒体及 schema 合并。
+				authentication.Responses = append(authentication.Responses, operation.PlaintextAuthShortCircuits...)
+			}
 			state.facts[index].auth = &binding
 			contract.Authentication = authentication
+		} else if len(operation.PlaintextAuthShortCircuits) != 0 {
+			return nil, ErrOpenAPIInvalid
 		}
 		if route.Consumes != "" {
 			media := route.Consumes
@@ -177,23 +188,40 @@ func NewOpenAPIPlan(routes []AuthorizedRoute, config OpenAPIConfig) (plan *OpenA
 		contract.PlaintextRequestSchema = copyOpenAPISchema(contract.PlaintextRequestSchema)
 		contract.PlaintextResponseSchema = copyOpenAPISchema(contract.PlaintextResponseSchema)
 		contract.Parameters = append([]naopenapi.ParameterContract{}, contract.Parameters...)
-		contract.AdditionalResponses = append([]naopenapi.ResponseContract{}, contract.AdditionalResponses...)
-		for responseIndex := range contract.AdditionalResponses {
-			response := &contract.AdditionalResponses[responseIndex]
-			response.Schema = copyOpenAPISchema(response.Schema)
-			if response.MediaType != nil {
-				media := *response.MediaType
-				response.MediaType = &media
-			}
-			response.AdditionalMedia = append([]naopenapi.MediaContract(nil), response.AdditionalMedia...)
-			for index := range response.AdditionalMedia {
-				alternate := &response.AdditionalMedia[index]
-				alternate.Schema = copyOpenAPISchema(alternate.Schema)
-			}
+		contract.AdditionalResponses = copyOpenAPIResponses(contract.AdditionalResponses)
+		if contract.Authentication != nil {
+			auth := *contract.Authentication
+			auth.Responses = copyOpenAPIResponses(auth.Responses)
+			contract.Authentication = &auth
 		}
 		state.contracts[index] = contract
 	}
 	return &OpenAPIPlan{state: state}, nil
+}
+
+// copyOpenAPIResponses 保留通过验证的原始业务或身份响应合同。
+//
+// 业务作用：隔离宿主可改写的媒体、DTO 和状态声明，避免应用以后公布的文档与原路由混代。
+// 参数说明:
+//   - declared：已通过完整预算检查的一组响应。
+//
+// 返回：独立的状态与媒体头合同，各内层 schema 指针均从原声明解除别名。
+func copyOpenAPIResponses(declared []naopenapi.ResponseContract) []naopenapi.ResponseContract {
+	responses := append([]naopenapi.ResponseContract(nil), declared...)
+	for index := range responses {
+		response := &responses[index]
+		response.Schema = copyOpenAPISchema(response.Schema)
+		if response.MediaType != nil {
+			media := *response.MediaType
+			response.MediaType = &media
+		}
+		response.AdditionalMedia = append([]naopenapi.MediaContract(nil), response.AdditionalMedia...)
+		for index := range response.AdditionalMedia {
+			alternate := &response.AdditionalMedia[index]
+			alternate.Schema = copyOpenAPISchema(alternate.Schema)
+		}
+	}
+	return responses
 }
 
 // documentablePath 业务作用：只接纳已能精确对应OpenAPI整段参数的chi模板，拒绝猜测正则或无名通配参数。

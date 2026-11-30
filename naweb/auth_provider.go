@@ -22,12 +22,13 @@ type AuthProvider func(context.Context, AuthInput) (AuthOutcome, error)
 
 // AuthRoute 是绑定给一个已经匹配入口的身份合同。
 type AuthRoute struct {
-	RouteID     string
-	Method      string
-	ProviderID  string
-	ConditionID string
-	Requirement AuthRequirement
-	Errors      AuthErrorProfile
+	RouteID                    string
+	Method                     string
+	ProviderID                 string
+	ConditionID                string
+	Requirement                AuthRequirement
+	Errors                     AuthErrorProfile
+	AllowEncryptedShortCircuit bool
 }
 
 // AuthProviderRegistration 指定固定 provider、其可读字段和实际运行上限。
@@ -274,7 +275,8 @@ func (runtime *AuthRuntime) Bind(route AuthRoute) (*AuthBinding, error) {
 	if runtime == nil || runtime.providers == nil || len(route.RouteID) == 0 || len(route.RouteID) > naauthz.MaxRouteIDBytes || !utf8.ValidString(route.RouteID) ||
 		strings.TrimSpace(route.RouteID) != route.RouteID || strings.ContainsFunc(route.RouteID, unicode.IsControl) ||
 		len(route.Method) > naauthz.MaxRouteIDBytes || !httpguts.ValidHeaderFieldName(route.Method) || route.Method != strings.ToUpper(route.Method) ||
-		route.Requirement < AuthPublic || route.Requirement > AuthRequired || route.Errors > AuthForeLegacyErrors {
+		route.Requirement < AuthPublic || route.Requirement > AuthRequired || route.Errors > AuthForeLegacyErrors ||
+		route.Requirement == AuthPublic && route.AllowEncryptedShortCircuit {
 		return nil, ErrAuthProviderPolicy
 	}
 	binding := &AuthBinding{route: route}
@@ -341,9 +343,22 @@ func (binding *AuthBinding) CheckRoute(method, pattern string) error {
 // 参数说明:
 //   - next：由宿主挂载在同一匹配路由的原授权或业务入口。
 //
-// 返回：绑定后的 HTTP 层；未准备或下游缺陷时返回配置错误。
+// 返回：绑定后的 HTTP 层；未准备、声明加密短路或下游缺陷时返回配置错误。
 func (binding *AuthBinding) Middleware(next http.Handler) (http.Handler, error) {
-	if binding == nil || binding.route.Requirement == 0 || isNilHandler(next) {
+	return binding.middleware(next, nil)
+}
+
+// middleware 装配已匹配端点的认证出口及可选响应加密链。
+//
+// 业务作用：短路按本路由的独立静态资格进入密码阶段，实际授权及业务只接收允许结果。
+// 参数说明:
+//   - next：原路由授权及业务入口。
+//   - secure：同一路由已固定的密码入口，空值表示独立认证使用。
+//
+// 返回：已审核处理链；加密短路缺少实际密码入口时拒绝准备。
+func (binding *AuthBinding) middleware(next, secure http.Handler) (http.Handler, error) {
+	if binding == nil || binding.route.Requirement == 0 || isNilHandler(next) ||
+		binding.route.AllowEncryptedShortCircuit && isNilHandler(secure) {
 		return nil, ErrAuthProviderPolicy
 	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -352,7 +367,7 @@ func (binding *AuthBinding) Middleware(next http.Handler) (http.Handler, error) 
 			writer.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		authenticated, allowed := binding.authenticate(writer, request)
+		authenticated, allowed := binding.authenticate(writer, request, secure)
 		if !allowed {
 			return
 		}
@@ -371,9 +386,10 @@ func (binding *AuthBinding) Middleware(next http.Handler) (http.Handler, error) 
 // 参数说明:
 //   - output：当前原 HTTP 响应。
 //   - request：本次实际匹配的原请求，正文始终保留给后续业务。
+//   - secure：当前静态路由已审核的独立密码链。
 //
 // 返回：实际允许时交付当前冻结主体的请求；其它情况发送固定响应并拒绝继续。
-func (binding *AuthBinding) authenticate(output http.ResponseWriter, request *http.Request) (*http.Request, bool) {
+func (binding *AuthBinding) authenticate(output http.ResponseWriter, request *http.Request, secure http.Handler) (*http.Request, bool) {
 	if binding.route.Requirement == AuthPublic {
 		return request, true
 	}
@@ -422,12 +438,16 @@ func (binding *AuthBinding) authenticate(output http.ResponseWriter, request *ht
 		}
 		writeAuthProviderProblem(output, AuthMissing, binding.route.Errors)
 	case authProviderShortCircuit:
-		for name, values := range result.outcome.headers {
-			for _, value := range values {
-				output.Header().Add(name, value)
+		if result.outcome.encryptResponse {
+			// 没有本路由的原响应加密权时直接拒绝，不能把受保护短路改成交付明文。
+			if !binding.route.AllowEncryptedShortCircuit {
+				writeAuthProviderProblem(output, AuthPolicy, binding.route.Errors)
+				return nil, false
 			}
+			deliverEncryptedAuthShortCircuit(secure, output, request, result.outcome)
+		} else {
+			result.outcome.writeShortCircuit(output, request)
 		}
-		writeAuthProviderResponse(output, result.outcome.status, result.outcome.body)
 	default:
 		writeAuthProviderProblem(output, AuthPolicy, binding.route.Errors)
 	}

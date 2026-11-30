@@ -21,14 +21,14 @@ const (
 	modernCryptoUnavailable = "secure_service_unavailable"
 )
 
-// serveRoute 业务作用：在已完成授权的请求上执行严格的认证解密、时间窗、重放和按策略封装响应。
+// serveRoute 业务作用：为已授权业务或本路由明确允许的身份短路执行认证解密、时间窗、重放与响应封装。
 // 参数说明：
 // - writer：本次真实 HTTP 响应出口。
-// - request：原已通过授权的实际 HTTP 请求。
+// - request：原已通过授权的实际 HTTP 请求，或携带私有短路结果的同一网络请求。
 // - policy：启动时冻结的静态路由声明。
 // - stats：同一静态路由的原计数槽。
 // - next：现有媒体检查及业务入口。
-// 返回：占位明确后调用业务。拒绝路径不进入 handler，响应封装失败只交付固定诊断。
+// 返回：占位明确后调用业务或处理受控响应。拒绝及短路均不进入业务，响应封装失败只交付固定诊断。
 func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, request *http.Request, policy ModernCryptoRoute, stats *cryptoRouteMetrics, next http.Handler) {
 	config := state.config
 	now := time.Now()
@@ -145,7 +145,15 @@ func (state *modernCryptoRuntimeState) serveRoute(writer http.ResponseWriter, re
 		writeModernCryptoProblem(writer, http.StatusServiceUnavailable, modernCryptoUnavailable)
 		return
 	}
-	business := cryptoJSONRequest(request, ctx, plaintext)
+	var business *http.Request
+	if short, ok := request.Context().Value(authCryptoShortCircuitKey{}).(AuthOutcome); ok {
+		// 短路仍须通过同请求密码和重放门禁，已经证明的请求明文不交给任何处理者。
+		clear(plaintext)
+		business = request.WithContext(ctx)
+		next = http.HandlerFunc(short.writeShortCircuit)
+	} else {
+		business = cryptoJSONRequest(request, ctx, plaintext)
+	}
 	stats.recordDirection(ctx, cryptoMetricDecrypt, cryptoMetricSuccess, now)
 	exitedDecrypt = true
 	if policy.EncryptResponse {

@@ -48,15 +48,10 @@ func (g *generator) applyAuthentication(route RouteContract, schemes, operation,
 		}
 		operation["security"] = requirements
 	}
-	seen := make(map[uint16]bool, len(auth.Responses))
 	for _, response := range auth.Responses {
 		if response.Status < 200 || !validResponseDeclaration(response) {
 			return ErrContract
 		}
-		if seen[response.Status] {
-			return ErrConflict
-		}
-		seen[response.Status] = true
 		value, err := g.response(response, route.PreserveMediaParameters)
 		if err != nil {
 			return err

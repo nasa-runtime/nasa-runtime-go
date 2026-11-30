@@ -34,6 +34,8 @@
 
 显式匿名仅在可选路由继续，公共路由跳过提供方。缺失或无效凭据、账户禁用及后端失败按固定类别响应；Fore 兼容错误由路由显式选择。应用可生成有界明文短路响应，原链在授权和业务前结束。请求结束或达到期限时撤销迟到身份，适配器回调实际退出前仍占原来源的容量。
 
+现代密码端点可在 `AuthRoute.AllowEncryptedShortCircuit` 明确允许提供方返回 `NewEncryptedAuthShortCircuit`。启动时同一路由须启用 `ModernCryptoRoute.EncryptResponse` 并声明 `FixedTenant`。请求仍使用原方法、target、密钥、时钟窗口和重放占位；已验证的请求明文不会交给业务。只有同一次请求的密码校验和封装完成后才发布短路结果。没有明确加密资格、密文无效或回执未知时发送固定失败。该能力通过授权目录装配。
+
 通过 `AuthConditionRegistration` 注册可选身份条件，在静态路由用 `ConditionID` 指定。条件在提供方前执行，使用独立授权的请求头和原请求的受限视图。`TrustedIngress()` 读取宿主赋予的可信入口。必需身份可收窄为可选或公开，可选身份可收窄为公开。条件错误、超额或试图提高要求时停止当前请求。其实际执行及排干沿原请求持续。
 
 `Get(path, handler, options...)` 和 `Post` 构造 Route；`Register(router, routes...)` 安装。需要分阶段收集时用 `NewRegistry().Add(...)`，最后 `Mount(router)`。`TryRegister`、`TryAdd` 和 `TryMount` 返回错误，兼容入口对相同错误 panic。其它 HTTP 方法可直接构造 `Route`；方法名称规范为大写，必须已被 chi 支持，应用自定义方法应在所有装配之前完成 chi 的全局登记。
@@ -263,7 +265,7 @@ _ = policyGeneration
 
 构造授权 handler 时，先用准备阶段捕获的策略帧验证完整文档，再准备媒体及安装覆盖。读取 `OpenAPIDocument()` 时，重新从原策略域捕获一次完整快照；文档身份标记为静态 `Protected` 或该帧存在显式 scope 策略，返回的 `policyGeneration` 标识这一帧。随后策略更新不改写已经返回的文档；下一次读取使用新帧。公开句柄重赋、原输入修改或日志期间的策略更新不会让本次结果混用材料。
 
-通用 provider 路由启用文档时，须在 `AuthProviderRegistration.CredentialHeader` 显式声明一个已允许读取的实际凭据头。文档以 `authProvider.<ID>` 公布同一头凭据及实际 JSON 失败；Fore 响应与同状态业务响应可在相同媒体下分别保留 schema。条件允许收窄的路由在 scope 未要求身份时公布匿名选项。应用自定义的短路报文可用 `AdditionalResponses` 显式声明。文档计划会拒绝 provider、条件、错误协议或原模板不一致的目录。
+通用 provider 路由启用文档时，须在 `AuthProviderRegistration.CredentialHeader` 显式声明一个已允许读取的实际凭据头。文档以 `authProvider.<ID>` 公布同一头凭据及实际 JSON 失败；Fore 响应与同状态业务响应可在相同媒体下分别保留 schema。条件允许收窄且 scope 未要求身份时公布匿名选项。加密短路状态可用 `AdditionalResponses` 声明，同一状态的明文身份短路可用 `PlaintextAuthShortCircuits` 声明。文档计划会拒绝 provider、条件、错误协议或原模板不一致的目录。
 
 Bearer 路由的身份标记描述静态声明和 scope 要求。新策略可能增加 security 与标准响应并超过原输出预算，此时读取明确失败。未启用计划返回 `ErrOpenAPIUnavailable`。
 

@@ -67,14 +67,15 @@ const (
 
 const maxAuthShortResponseBytes = 64 << 10
 
-// AuthOutcome 持有已验证身份、明确匿名或已经完成的明文短路。
+// AuthOutcome 持有已验证身份、明确匿名或已经完成的结构化短路。
 type AuthOutcome struct {
-	decision  authProviderDecision
-	principal naauthz.Principal
-	kind      string
-	status    int
-	headers   http.Header
-	body      []byte
+	decision        authProviderDecision
+	principal       naauthz.Principal
+	kind            string
+	status          int
+	headers         http.Header
+	body            []byte
+	encryptResponse bool
 }
 
 // Format 为身份结果提供不含主体和短路正文的格式化输出。
@@ -129,6 +130,40 @@ func AnonymousOutcome() AuthOutcome {
 //
 // 返回：独立短路结果；非法状态、头或大小返回策略错误。
 func NewAuthShortCircuit(status int, header http.Header, body []byte) (AuthOutcome, error) {
+	return freezeAuthShortCircuit(status, header, body)
+}
+
+// NewEncryptedAuthShortCircuit 固定由同一原密码路由加密的身份短路响应。
+//
+// 业务作用：结构化正文只在原请求通过认证解密、重放检查和响应密钥验证后发布。
+// 参数说明:
+//   - status：原协议支持加密的最终 HTTP 状态。
+//   - header：已确定的有限响应字段。
+//   - body：最大 64 KiB 的结构化业务明文。
+//
+// 返回：独立短路结果；拒绝不支持的状态、空体、非法头或超限。原协议在封装前校验正文结构。
+func NewEncryptedAuthShortCircuit(status int, header http.Header, body []byte) (AuthOutcome, error) {
+	if !modernCryptoResponseStatusAllowed(status) || len(body) == 0 {
+		return AuthOutcome{}, AuthError{Kind: AuthPolicy}
+	}
+	outcome, err := freezeAuthShortCircuit(status, header, body)
+	if err != nil {
+		return AuthOutcome{}, err
+	}
+	outcome.encryptResponse = true
+	return outcome, nil
+}
+
+// freezeAuthShortCircuit 复制短路输出并限制外部通过头部改变传输。
+//
+// 业务作用：明文和加密短路共用报文大小与协议头限制。
+// 参数说明:
+//   - status：适配器决定的最终 HTTP 状态。
+//   - header：准备的端到端报文字段。
+//   - body：已经完整构造的正文。
+//
+// 返回：成功时持有独立头部与正文；超限、非法头或状态返回策略错误。
+func freezeAuthShortCircuit(status int, header http.Header, body []byte) (AuthOutcome, error) {
 	if status < 200 || status > 599 || len(body) > maxAuthShortResponseBytes ||
 		len(header) > 32 || len(body) != 0 && (status == http.StatusNoContent || status == http.StatusResetContent || status == http.StatusNotModified) {
 		return AuthOutcome{}, AuthError{Kind: AuthPolicy}
@@ -159,6 +194,22 @@ func NewAuthShortCircuit(status int, header http.Header, body []byte) (AuthOutco
 		headers:  header.Clone(),
 		body:     slices.Clone(body),
 	}, nil
+}
+
+// writeShortCircuit 将当前适配器生成的完整结果交给同请求响应边界。
+//
+// 业务作用：仅向宿主已选定的明文或受控密码缓冲写入，避免身份结果被缓存和变换。
+// 参数说明:
+//   - output：原明文出口或用于完整封装的私有响应捕获器。
+//
+// 返回：写入固定状态与正文；不取得业务执行或额外响应的资格。
+func (outcome AuthOutcome) writeShortCircuit(output http.ResponseWriter, _ *http.Request) {
+	for name, values := range outcome.headers {
+		for _, value := range values {
+			output.Header().Add(name, value)
+		}
+	}
+	writeAuthProviderResponse(output, outcome.status, outcome.body)
 }
 
 // writeAuthProviderProblem 交付本路由选择的固定身份失败响应。

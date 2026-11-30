@@ -55,7 +55,7 @@ func (c ReadinessContributor) observeReadiness(state DependencyState, reason Rea
 		observeReadinessPlan(ErrReadinessObservation)
 		return ErrReadinessObservation
 	}
-	if state > DependencyNotReady || reason > ReadinessRouteAuditFailed {
+	if state > DependencyNotReady || reason > ReadinessGRPCAcceptStalled {
 		observeReadinessCall(r, r.observationFault, "readiness_observe", ErrReadinessObservation)
 		return ErrReadinessObservation
 	}

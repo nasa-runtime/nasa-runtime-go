@@ -1038,6 +1038,8 @@ Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或�
 
 启用 TLS 的监听器还发布 `napp.grpc.tls-certificate` 就绪条目。进入 `ServerConfig.TLSCertificateWarning` 窗口时，应用保持服务并报告降级。证书到期后，新业务立即失去准入资格，关键任务触发停机，已受理处理器按正常停机合同排干。轮换时，监督任务从新握手使用的原子身份读取到期时间。
 
+暂时资源不足导致连续接流失败至少一秒时，监督器撤销 `napp.grpc.listener` 的就绪资格并保留原端口。受管应用用限时本机 TCP 探测促成真实接流。恢复必须由原监听成功接受连接确认，随后重新开放依赖该就绪条目的新业务。
+
 从配置文件装配时，调用 `snapshot.GRPCServerConfig(ctx)` 读取求值后的 `grpc` 对象，提交给 `ServiceOptions.GRPCConfig`。缺失对象时返回 `nil`，空对象默认绑定 `127.0.0.1:50051`。监听地址、容量、消息、连接计时、证书和方法约束采用明确类型，时间字段以毫秒配置。反射由 `reflection.enabled` 控制。方法策略使用生成 RPC 的完整路径，配置宿主须启用 [AllowLiteralKeys](../naml/README.md#显式字面对象键) 以原样保留路径中的点。TLS 引用从本代已绑定的秘密材料准备。未知字段或当前传输无法应用的选项会导致准备失败。
 
 `max_concurrent_streams` 设置 HTTP/2 每连接公布的流数，`concurrency_limit_per_connection` 设置每连接实际业务 RPC 并发。显式流数需覆盖业务并发上限。

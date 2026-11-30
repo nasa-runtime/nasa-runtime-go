@@ -2,7 +2,9 @@ package nagrpc
 
 import (
 	"context"
+	"errors"
 	"net"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc/stats"
@@ -10,6 +12,8 @@ import (
 
 const MaxOpenConnections = 4096
 const maxKeepaliveDuration = 365 * 24 * time.Hour
+const initialAcceptBackoff = 10 * time.Millisecond
+const maxAcceptBackoff = time.Second
 
 // ConnectionLimits 控制单个绑定节点的真实连接、协议握手与连接活动窗口。
 type ConnectionLimits struct {
@@ -119,6 +123,9 @@ func (s *serverState) registerConnection(connection *net.TCPConn) (*acceptedConn
 	if s.phase != Running {
 		return nil, net.ErrClosed
 	}
+	// 成功接入原端口是接流恢复的唯一依据，即使这条连接随后因容量无法进入协议。
+	s.acceptFailuresInRow = 0
+	s.acceptStalledSince = time.Time{}
 	if len(s.connections) >= s.config.Connections.MaxOpen {
 		return nil, nil
 	}
@@ -128,7 +135,35 @@ func (s *serverState) registerConnection(connection *net.TCPConn) (*acceptedConn
 		address: connection.RemoteAddr(),
 	}
 	s.connections[accepted.address] = accepted
+	if s.acceptedTotal != ^uint64(0) {
+		s.acceptedTotal++
+	}
 	return accepted, nil
+}
+
+// recordAcceptFailure 业务作用：记录实际接流错误，并裁决原监听在短暂资源故障期间是否仍可重试。
+// 参数说明：
+// - failure：实际 Accept 调用的原始错误。
+// 返回：当前监听仍开放且错误可恢复时为 true。停机关闭不写入失败统计。
+func (s *serverState) recordAcceptFailure(failure error) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 关闭和错误可能并发，已经撤销的监听不能开始新的退避或记录为运行期故障。
+	if s.phase != Running || errors.Is(failure, net.ErrClosed) {
+		return false
+	}
+	if s.acceptFailures != ^uint64(0) {
+		s.acceptFailures++
+	}
+	if s.acceptFailuresInRow != ^uint64(0) {
+		s.acceptFailuresInRow++
+	}
+	if s.acceptStalledSince.IsZero() {
+		s.acceptStalledSince = time.Now()
+	}
+	var temporary net.Error
+	return (errors.As(failure, &temporary) && temporary.Temporary()) || errors.Is(failure, syscall.ENOBUFS) ||
+		errors.Is(failure, syscall.ENOMEM) || errors.Is(failure, syscall.EMFILE) || errors.Is(failure, syscall.ENFILE)
 }
 
 // Close 业务作用：释放原 TCP 连接并取消尚未结束的连接期限，真实关闭后归还容量。

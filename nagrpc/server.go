@@ -36,35 +36,43 @@ type Snapshot struct {
 	Forced                bool
 	TLSCertificateExpiry  time.Time
 	TLSCertificateWarning time.Duration
+	ConnectionsAccepted   uint64
+	AcceptFailures        uint64
+	AcceptFailuresInRow   uint64
+	AcceptStall           time.Duration
 }
 
 type serverState struct {
-	config        ServerConfig
-	address       netip.AddrPort
-	listener      net.Listener
-	rpc           *grpc.Server
-	credentials   credentials.TransportCredentials
-	health        *health.Server
-	healthContext context.Context
-	cancelHealth  context.CancelFunc
-	hostAdmission func(func() error) error
-	ready         chan struct{}
-	stopping      chan struct{}
-	drainChanged  chan struct{}
-	serveDone     chan struct{}
-	done          chan struct{}
-	mu            sync.Mutex
-	calls         sync.WaitGroup
-	transports    sync.WaitGroup
-	phase         Phase
-	active        int
-	inflightBytes uint64
-	connections   map[net.Addr]*acceptedConnection
-	methods       map[string]*methodAdmission
-	shapes        map[string]bool
-	drainDeadline time.Time
-	forced        bool
-	err           error
+	config              ServerConfig
+	address             netip.AddrPort
+	listener            net.Listener
+	rpc                 *grpc.Server
+	credentials         credentials.TransportCredentials
+	health              *health.Server
+	healthContext       context.Context
+	cancelHealth        context.CancelFunc
+	hostAdmission       func(func() error) error
+	ready               chan struct{}
+	stopping            chan struct{}
+	drainChanged        chan struct{}
+	serveDone           chan struct{}
+	done                chan struct{}
+	mu                  sync.Mutex
+	calls               sync.WaitGroup
+	transports          sync.WaitGroup
+	phase               Phase
+	active              int
+	inflightBytes       uint64
+	connections         map[net.Addr]*acceptedConnection
+	methods             map[string]*methodAdmission
+	shapes              map[string]bool
+	drainDeadline       time.Time
+	acceptedTotal       uint64
+	acceptFailures      uint64
+	acceptFailuresInRow uint64
+	acceptStalledSince  time.Time
+	forced              bool
+	err                 error
 }
 
 type activatingListener struct {
@@ -180,8 +188,12 @@ func (n *Server) Snapshot() (Snapshot, error) {
 	defer s.mu.Unlock()
 	var expiry time.Time
 	var warning time.Duration
+	var stall time.Duration
 	if identity := s.config.tlsIdentity(); identity != nil {
 		expiry, warning = identity.identityExpiry, s.config.TLSCertificateWarning
+	}
+	if !s.acceptStalledSince.IsZero() {
+		stall = time.Since(s.acceptStalledSince)
 	}
 	return Snapshot{
 		Address:               s.address,
@@ -192,6 +204,10 @@ func (n *Server) Snapshot() (Snapshot, error) {
 		Forced:                s.forced,
 		TLSCertificateExpiry:  expiry,
 		TLSCertificateWarning: warning,
+		ConnectionsAccepted:   s.acceptedTotal,
+		AcceptFailures:        s.acceptFailures,
+		AcceptFailuresInRow:   s.acceptFailuresInRow,
+		AcceptStall:           stall,
 	}, nil
 }
 
@@ -201,11 +217,23 @@ func (n *Server) Snapshot() (Snapshot, error) {
 func (l *activatingListener) Accept() (net.Conn, error) {
 	s := l.owner
 	l.once.Do(s.publishRunning)
+	backoff := initialAcceptBackoff
 	for {
 		connection, err := l.Listener.Accept()
 		if err != nil {
-			return nil, err
+			if !s.recordAcceptFailure(err) {
+				return nil, err
+			}
+			// 暂时资源不足时保有同一个端口，按有界退避等待资源归还。撤销准入立即中断重试。
+			select {
+			case <-s.stopping:
+				return nil, net.ErrClosed
+			case <-time.After(backoff):
+				backoff = min(backoff*2, maxAcceptBackoff)
+			}
+			continue
 		}
+		backoff = initialAcceptBackoff
 		accepted, err := s.registerConnection(connection.(*net.TCPConn))
 		if accepted != nil {
 			// 保活或低延迟设置失败的 socket 不进入协议握手，并立即归还原连接额度。

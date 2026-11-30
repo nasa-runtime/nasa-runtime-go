@@ -86,15 +86,16 @@ func (a *Application) Admit(accept func() error) (err error) {
 // - accept：已校验的短本地受理动作，不得执行 I/O 或重入应用及关联目录。
 // 返回：门禁拒绝或动作的原结果；锁内不执行日志。
 func (a *Application) admitReady(accept func() error) error {
-	return a.admitReadyExcept(ReadinessContributor{}, accept)
+	return a.admitReadyExcept(ReadinessContributor{}, "", accept)
 }
 
-// admitReadyExcept 业务作用：允许产生某一项就绪证据的宿主操作复验其它依赖，避免等待它自己尚未发布的证据。
+// admitReadyExcept 业务作用：允许产生就绪证据的原宿主复验其它依赖，避免外部确认与本地资格互相等待。
 // 参数说明：
 // - excluded：本代应用内建的唯一证据贡献者，空值表示复验全部依赖。
+// - component：允许排除其外部确认的原组件名；空值不排除组件。
 // - accept：短本地受理动作，不执行 I/O 或重入应用及目录。
 // 返回：应用开放且其它全部关键证据成立时执行动作，否则拒绝。
-func (a *Application) admitReadyExcept(excluded ReadinessContributor, accept func() error) error {
+func (a *Application) admitReadyExcept(excluded ReadinessContributor, component string, accept func() error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// 目录绑定与受理共用应用锁，不能在等待Gate期间继续使用绑定前取得的空目录快照。
@@ -114,7 +115,7 @@ func (a *Application) admitReadyExcept(excluded ReadinessContributor, accept fun
 		if hosted != nil && excluded.registry == hosted {
 			skip = excluded.index
 		}
-		if registry != nil && !registry.readinessReadyLocked(now, -1) || hosted != nil && !hosted.readinessReadyLocked(now, skip) {
+		if registry != nil && !registry.readinessReadyLocked(now, -1, component) || hosted != nil && !hosted.readinessReadyLocked(now, skip, component) {
 			return ErrDependenciesNotReady
 		}
 		return accept()
@@ -127,20 +128,25 @@ func (a *Application) admitReadyExcept(excluded ReadinessContributor, accept fun
 func (r *ReadinessRegistry) readinessReady() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.readinessReadyLocked(time.Now(), -1)
+	return r.readinessReadyLocked(time.Now(), -1, "")
 }
 
 // readinessReadyLocked 业务作用：让就绪观察与业务受理共享同一证据计算，不用发布者最后一次布尔值替代期限复验。
 // 参数说明：
 // - now：持有目录锁时取得的单调时刻。
 // - skip：唯一允许为自身生成证据的内建项，负数表示不跳过。
+// - component：仅在本地资格观察时排除自身外部确认用的组件名。
 // 返回：不存在关键Unknown或NotReady时true；调用者负责持有目录读锁或写锁。
-func (r *ReadinessRegistry) readinessReadyLocked(now time.Time, skip int) bool {
+func (r *ReadinessRegistry) readinessReadyLocked(now time.Time, skip int, component string) bool {
 	for index := range r.entries {
 		if index == skip {
 			continue
 		}
 		entry := r.entries[index]
+		if component != "" && entry.definition.Component == component {
+			// 注册中心的确认依赖同一资格探针，读取本地资格时先跳过该确认以解除反馈循环。
+			continue
+		}
 		state, _ := entry.effectiveReadiness(now)
 		if entry.definition.Policy.AffectsReady && (state == DependencyUnknown || state == DependencyNotReady) {
 			return false

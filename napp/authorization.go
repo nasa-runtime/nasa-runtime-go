@@ -25,26 +25,27 @@ var ErrHTTPUnmatchedPolicy = errors.New("napp: inconsistent HTTP unmatched route
 
 // AuthorizationOptions 固定静态路由、策略及端点密码运行时，OAuth 与对象 provider 从声明的直接依赖借用。
 type AuthorizationOptions struct {
-	Name                   string
-	Dependencies           []string
-	Routes                 []naweb.AuthorizedRoute
-	Policies               *naauthz.PolicyRegistry
-	Unmatched              naauthz.UnmatchedRoutePolicy
-	PolicyContextPath      string
-	Bearer                 *naweb.BearerAuthenticator
-	OpenAPI                *naweb.OpenAPIPlan
-	ModernCrypto           *naweb.ModernCryptoRuntime
-	CryptoMetrics          *AuthorizationCryptoMetricsOptions
-	HTTPGovernance         *HTTPGovernanceOptions
-	Interceptors           *naweb.InterceptorPlan
-	OAuthProviderOwner     string
-	OAuthProviderResource  string
-	OAuthMaxInFlight       int
-	ObjectProviderOwner    string
-	ObjectProviderResource string
-	ObjectTimeout          time.Duration
-	ObjectMaxInFlight      int
-	IdempotencyStore       naidempotency.IdempotencyStore
+	Name                      string
+	Dependencies              []string
+	Routes                    []naweb.AuthorizedRoute
+	Policies                  *naauthz.PolicyRegistry
+	Unmatched                 naauthz.UnmatchedRoutePolicy
+	PolicyContextPath         string
+	Bearer                    *naweb.BearerAuthenticator
+	OpenAPI                   *naweb.OpenAPIPlan
+	ModernCrypto              *naweb.ModernCryptoRuntime
+	CryptoMetrics             *AuthorizationCryptoMetricsOptions
+	HTTPGovernance            *HTTPGovernanceOptions
+	DiscoveryEligibilityOwner string
+	Interceptors              *naweb.InterceptorPlan
+	OAuthProviderOwner        string
+	OAuthProviderResource     string
+	OAuthMaxInFlight          int
+	ObjectProviderOwner       string
+	ObjectProviderResource    string
+	ObjectTimeout             time.Duration
+	ObjectMaxInFlight         int
+	IdempotencyStore          naidempotency.IdempotencyStore
 }
 
 type authorizationComponent struct {
@@ -85,7 +86,7 @@ type applicationObjectAuthorizer struct {
 
 // NewAuthorizationComponent 业务作用：冻结授权声明并接入应用准备、共享准入、真实请求及对象调用排干。
 // 参数说明：
-// - options：原路由、策略与 OpenAPI，以及按需声明的端点密码、指标范围、OAuth、对象授权及幂等依赖。
+// - options：原路由、策略与 OpenAPI，以及按需声明的端点密码、指标范围、OAuth、对象授权、幂等及注册资格依赖。
 // 返回：Prepare发布最小http.Handler资源的单应用组件；构造不执行provider或安装覆盖合同，不拥有provider关闭权。
 func NewAuthorizationComponent(options AuthorizationOptions) (component Component, err error) {
 	defer func() {
@@ -275,6 +276,7 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 				return Component{}, ErrResourceCapacity
 			}
 			dependencies = append(dependencies, options.OAuthProviderOwner)
+			seen[options.OAuthProviderOwner] = struct{}{}
 		}
 	} else if options.OAuthProviderResource != "" || options.OAuthMaxInFlight != 0 {
 		return Component{}, ErrResourceInvalid
@@ -289,6 +291,23 @@ func NewAuthorizationComponent(options AuthorizationOptions) (component Componen
 				// 探针在业务治理之外占有精确模板，启动时拒绝业务声明争抢同一地址。
 				return Component{}, ErrHTTPHealthRoute
 			}
+		}
+	}
+	if options.DiscoveryEligibilityOwner != "" {
+		if !validResourceName(options.DiscoveryEligibilityOwner) || options.DiscoveryEligibilityOwner == options.Name {
+			return Component{}, ErrDiscoveryEligibility
+		}
+		for _, route := range options.Routes {
+			if intersectsDiscoveryEligibility(route.Route.Path) {
+				// 独立资格探针保留整个路径前缀，业务模板也不能替注册中心决定本地资格。
+				return Component{}, ErrHTTPDiscoveryRoute
+			}
+		}
+		if _, exists := seen[options.DiscoveryEligibilityOwner]; !exists {
+			if len(dependencies) == 1024 {
+				return Component{}, ErrResourceCapacity
+			}
+			dependencies = append(dependencies, options.DiscoveryEligibilityOwner)
 		}
 	}
 	options.HTTPGovernance = nil
@@ -429,6 +448,14 @@ func (o *authorizationComponent) prepare(ctx context.Context, scope *Scope) erro
 		return ErrAuthorizationComponent
 	}
 	var scoped http.Handler = handler
+	if owner := o.options.DiscoveryEligibilityOwner; owner != "" {
+		source, err := o.discoveryEligibility(ctx, scope, owner)
+		if err != nil {
+			return err
+		}
+		// 探针沿同一治理入口，取得的只是原应用本地资格，独立于业务认证和远端登记结果。
+		scoped = applicationHTTPDiscovery{source: source, business: scoped}
+	}
 	if o.governance != nil && o.governance.health {
 		// 框架探针避开路由认证与业务准入，沿同一入口的关联和全局并发保护。
 		scoped = applicationHTTPHealth{app: o.app.Load(), business: scoped}
@@ -538,7 +565,10 @@ func (o *authorizationComponent) drain(ctx context.Context) error {
 // 返回：未就绪、停止或失效时固定503；已受理请求连同全部defer和同步日志退出前保留组件依赖。
 func (r managedAuthorizationRoute) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	o := r.owner
-	if o.governance != nil && o.governance.health && reservedHealthPath(request.URL.EscapedPath()) {
+	path := request.URL.EscapedPath()
+	health := o.governance != nil && o.governance.health && reservedHealthPath(path)
+	_, discovery := discoveryEligibilityParameter(path)
+	if health || o.options.DiscoveryEligibilityOwner != "" && discovery {
 		if endpoint := o.endpoint.Load(); endpoint != nil {
 			// 摘流后仍允许观察就绪；不向该请求授予业务依赖或目录访问权。
 			if request.Method != http.MethodGet && request.Method != http.MethodHead {

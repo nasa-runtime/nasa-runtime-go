@@ -178,7 +178,7 @@ func (p *consulGRPCRegistration) Deregister(ctx context.Context, registration GR
 // 返回：原监听和本地依赖仍有资格时执行动作。此项自己的目录证据由外部写入产生。
 func (r *serviceGRPCRegistration) admitConsulWrite(ctx context.Context, submit func() error) error {
 	app := r.grpc.application
-	return app.admitReadyExcept(r.readiness, func() error {
+	return app.admitReadyExcept(r.readiness, "", func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

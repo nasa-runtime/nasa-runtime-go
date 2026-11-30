@@ -133,7 +133,7 @@ func (route managedAuthorizationRoute) serverRouteManifest() []HTTPServerRouteIn
 		return nil
 	}
 	business := endpoint.catalog.RouteInfo()
-	manifest := make([]HTTPServerRouteInfo, 0, len(business)+2)
+	manifest := make([]HTTPServerRouteInfo, 0, len(business)+3)
 	for _, metadata := range business {
 		manifest = append(manifest, HTTPServerRouteInfo{
 			AuthorizedRouteInfo: metadata,
@@ -151,6 +151,16 @@ func (route managedAuthorizationRoute) serverRouteManifest() []HTTPServerRouteIn
 				Origin: HTTPServerRuntimeRoute,
 			})
 		}
+	}
+	if owner.options.DiscoveryEligibilityOwner != "" {
+		manifest = append(manifest, HTTPServerRouteInfo{
+			AuthorizedRouteInfo: naweb.AuthorizedRouteInfo{
+				Method:        http.MethodGet,
+				Path:          httpDiscoveryEligibilityTemplate,
+				SuccessStatus: http.StatusOK,
+			},
+			Origin: HTTPServerRuntimeRoute,
+		})
 	}
 	slices.SortFunc(manifest, func(left, right HTTPServerRouteInfo) int {
 		return cmp.Or(

@@ -48,6 +48,9 @@ func (conn *ownedHTTPConnection) Read(output []byte) (int, error) {
 			// 只有对端的原字节明确分流才允许协议接管，半前言超时不交原业务。
 			conn.recordHandshakeFailure()
 			_ = conn.Close()
+		} else if conn.lifetime != nil {
+			// 连接年龄从已确定的协议起算，前言判定仍使用它自己的读取期限。
+			conn.lifetime.selected <- time.Now()
 		}
 	}
 	err := conn.probe.err

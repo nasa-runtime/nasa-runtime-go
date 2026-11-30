@@ -717,6 +717,8 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 
 提供 `HTTPServerOptions.HTTP2` 后，同一明文端口允许 h2c prior knowledge，与 HTTP/1 共用 TCP 连接容量。HTTP/2 stream 数量、初始流控、帧尺寸、头列表、HPACK 表及 PING 探活沿显式运输配置生效。标准引擎要求连接初始窗口至少 65,535 字节，头列表上限须大于 320 字节。启用后共享相同的 HTTP 头尺寸预算。停止向已建立的 HTTP/2 连接发送 GOAWAY，等待已接纳的 stream 与连接退出。
 
+可选的 `MaxConnectionAge` 从单条连接确定协议时起算。达到年龄后，HTTP/1 停止复用，h2c 发出 GOAWAY，已经接纳的请求可以完成。原监听继续接纳替代连接，所有连接仍共用原物理容量。零值关闭轮转，有效范围为一分钟至二十四小时。
+
 `GracefulShutdownTimeout` 从该监听首次停止接入起算，与应用剩余停机时间取较短值。达到传输期限时关闭尚存的 TCP 连接，令 HTTP 请求获得取消。即使客户端已经断开，应用仍保留在执行的 Go 回调和依赖，直到真实退出。
 
 从文件装配时调用 `ConfigSnapshot.HTTPServerPlan(ctx)`。`Options()` 缺省给出 `127.0.0.1:8080`，显式 `port: 0` 由操作系统分配，`server.enabled: false` 返回空选项，可跳过监听装配。为非空选项设置同一授权组件的 `AuthorizationOwner` 后调用 `NewHTTPServerComponent`。把同一计划交给 `FileConfigRequestStartupResources.HTTPServer`，当前监听声明变化会要求重启并保留已发布的请求视图。
@@ -735,7 +737,7 @@ server:
     max_concurrent_streams: 128
 ```
 
-`context_path` 和 `context-path` 任选其一。`http2.max_connections` 和 `http2.connection_handshake_timeout_ms` 在 HTTP/1 模式同样生效。启用 h2c 时，可配置 `initial_stream_window_size`、`initial_connection_window_size`、`max_frame_size`、`max_header_list_size`、`header_table_size`、`keep_alive_interval_ms` 和 `keep_alive_timeout_ms`。`http2` 对象中的未知或不受支持字段会拒绝启动计划。
+`context_path` 和 `context-path` 任选其一。`http2.max_connections`、`http2.connection_handshake_timeout_ms` 和 `http2.max_connection_age_ms` 在 HTTP/1 模式同样生效，省略连接年龄或设为 `null` 时关闭轮转。启用 h2c 时，可配置 `initial_stream_window_size`、`initial_connection_window_size`、`max_frame_size`、`max_header_list_size`、`header_table_size`、`keep_alive_interval_ms` 和 `keep_alive_timeout_ms`。`http2` 对象中的未知或不受支持字段会拒绝启动计划。
 
 ## 受管 OpenAPI 文档
 

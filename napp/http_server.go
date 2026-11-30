@@ -42,6 +42,7 @@ type HTTPServerOptions struct {
 	ContextPath             string
 	MaxConnections          int
 	HandshakeTimeout        time.Duration
+	MaxConnectionAge        time.Duration
 	GracefulShutdownTimeout time.Duration
 	HTTP2                   *HTTP2TransportOptions
 
@@ -59,6 +60,7 @@ type applicationHTTPServerOwner struct {
 type applicationHTTPServer struct {
 	server   *http.Server
 	listener *applicationHTTPListener
+	rotation *httpConnectionRotation
 	started  atomic.Bool
 	done     chan struct{}
 	work     *httpServerRequests
@@ -92,6 +94,7 @@ func NewHTTPServerComponent(options HTTPServerOptions) (Component, error) {
 		!nawebscope.ValidMountPath(options.ContextPath) ||
 		options.MaxConnections < 1 || options.MaxConnections > maxHTTPServerConnections ||
 		options.HandshakeTimeout < time.Millisecond || options.HandshakeTimeout > maxHTTPServerHandshakeTimeout ||
+		options.MaxConnectionAge != 0 && (options.MaxConnectionAge < minHTTPConnectionAge || options.MaxConnectionAge > maxHTTPConnectionAge) ||
 		options.GracefulShutdownTimeout < 0 || options.GracefulShutdownTimeout > nabudget.MaxRequestDuration {
 		return Component{}, ErrHTTPServerOptions
 	}
@@ -157,23 +160,36 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(owner.http2 != nil)
 	counters := new(httpServerCounters)
-	bounded := newApplicationHTTPListener(listener, owner.options.MaxConnections, owner.http2 != nil, counters)
+	bounded := newApplicationHTTPListener(listener, owner.options.MaxConnections, owner.http2 != nil, owner.options.MaxConnectionAge != 0, counters)
 	work := &httpServerRequests{idle: make(chan struct{})}
 	requests := mountHTTPServerContext(owner.options.ContextPath, borrowedHTTPAuthorization{
 		gate: scope.gate, handler: handler, work: work,
 	})
-	server := &applicationHTTPServer{
-		listener: bounded,
-		server: &http.Server{
-			Handler:           counters.observeRequest(requests),
-			Protocols:         protocols,
+	observed := counters.observeRequest(requests)
+	newEngine := func() *http.Server {
+		protocolSet := *protocols
+		return &http.Server{
+			Handler:           observed,
+			Protocols:         &protocolSet,
 			HTTP2:             owner.http2,
 			MaxHeaderBytes:    owner.headers,
 			ReadHeaderTimeout: owner.options.HandshakeTimeout,
 			ConnState:         bounded.recordProtocolState,
-		},
-		done: make(chan struct{}),
-		work: work,
+		}
+	}
+	server := &applicationHTTPServer{
+		listener: bounded,
+		done:     make(chan struct{}),
+		work:     work,
+	}
+	if age := owner.options.MaxConnectionAge; age != 0 {
+		server.rotation = &httpConnectionRotation{
+			age:      age,
+			engine:   newEngine,
+			draining: make(chan struct{}),
+		}
+	} else {
+		server.server = newEngine()
 	}
 	// 先接管真实监听责任，再发布地址。此后发布失败或启动取消都能关掉同一个套接字。
 	owner.live.Store(server)
@@ -257,7 +273,14 @@ func (server *applicationHTTPServer) run(app *Application) {
 	if !app.gate.Ready() {
 		return
 	}
-	if err := server.server.Serve(server.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	var err error
+	if server.rotation != nil {
+		defer server.rotation.children.Wait()
+		err = server.rotation.serve(server.listener)
+	} else {
+		err = server.server.Serve(server.listener)
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		select {
 		case <-app.Stopping():
 		default:
@@ -298,7 +321,11 @@ func (owner *applicationHTTPServerOwner) stop() {
 			_ = server.listener.Close()
 			// 未经协议处理的连接无需持有已摘流监听；已经接纳的活动连接保留原排干权。
 			server.listener.closeConnections(true)
-			server.server.SetKeepAlivesEnabled(false)
+			if server.rotation != nil {
+				close(server.rotation.draining)
+			} else {
+				server.server.SetKeepAlivesEnabled(false)
+			}
 		})
 	}
 }
@@ -346,8 +373,10 @@ func (owner *applicationHTTPServerOwner) drain(ctx context.Context) error {
 //
 // 返回：实际传输全部关闭时为 nil，期限结束时交付原状态。
 func (server *applicationHTTPServer) drainTransport(ctx context.Context) error {
-	if err := server.server.Shutdown(ctx); err != nil {
-		return err
+	if server.server != nil {
+		if err := server.server.Shutdown(ctx); err != nil {
+			return err
+		}
 	}
 	if err := waitHTTPCompletion(ctx, server.listener.idle); err != nil {
 		return err

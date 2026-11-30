@@ -36,17 +36,18 @@ type httpServerFileConfig struct {
 }
 
 type http2FileConfig struct {
-	Enabled                     bool   `naml:"enabled,optional"`
-	MaxConnections              uint64 `naml:"max_connections,optional"`
-	HandshakeMillis             uint64 `naml:"connection_handshake_timeout_ms,optional"`
-	MaxConcurrentStreams        uint32 `naml:"max_concurrent_streams,optional"`
-	InitialStreamWindowSize     uint32 `naml:"initial_stream_window_size,optional"`
-	InitialConnectionWindowSize uint32 `naml:"initial_connection_window_size,optional"`
-	MaxFrameSize                uint32 `naml:"max_frame_size,optional"`
-	MaxHeaderListSize           uint32 `naml:"max_header_list_size,optional"`
-	HeaderTableSize             uint32 `naml:"header_table_size,optional"`
-	KeepAliveIntervalMillis     uint64 `naml:"keep_alive_interval_ms,optional"`
-	KeepAliveTimeoutMillis      uint64 `naml:"keep_alive_timeout_ms,optional"`
+	Enabled                     bool    `naml:"enabled,optional"`
+	MaxConnections              uint64  `naml:"max_connections,optional"`
+	HandshakeMillis             uint64  `naml:"connection_handshake_timeout_ms,optional"`
+	MaxConcurrentStreams        uint32  `naml:"max_concurrent_streams,optional"`
+	InitialStreamWindowSize     uint32  `naml:"initial_stream_window_size,optional"`
+	InitialConnectionWindowSize uint32  `naml:"initial_connection_window_size,optional"`
+	MaxFrameSize                uint32  `naml:"max_frame_size,optional"`
+	MaxHeaderListSize           uint32  `naml:"max_header_list_size,optional"`
+	HeaderTableSize             uint32  `naml:"header_table_size,optional"`
+	KeepAliveIntervalMillis     uint64  `naml:"keep_alive_interval_ms,optional"`
+	KeepAliveTimeoutMillis      uint64  `naml:"keep_alive_timeout_ms,optional"`
+	MaxConnectionAgeMillis      *uint64 `naml:"max_connection_age_ms,optional"`
 }
 
 // HTTPServerPlan 从 server 原字段构造应用监听的固定计划。
@@ -162,6 +163,12 @@ func strictHTTP2FileFields(fields map[string]any) bool {
 			maximum = 16 << 10
 		case "keep_alive_interval_ms", "keep_alive_timeout_ms":
 			maximum = maxHTTPServerMillis
+		case "max_connection_age_ms":
+			if value == nil {
+				continue
+			}
+			minimum = uint64(minHTTPConnectionAge / time.Millisecond)
+			maximum = uint64(maxHTTPConnectionAge / time.Millisecond)
 		}
 		number, valid := configUnsigned(value)
 		if !valid || number < minimum || number > maximum {
@@ -201,6 +208,9 @@ func (source httpServerFileConfig) options() (*HTTPServerOptions, error) {
 		}
 		if transport.HandshakeMillis != 0 {
 			options.HandshakeTimeout = time.Duration(transport.HandshakeMillis) * time.Millisecond
+		}
+		if transport.MaxConnectionAgeMillis != nil {
+			options.MaxConnectionAge = time.Duration(*transport.MaxConnectionAgeMillis) * time.Millisecond
 		}
 		if transport.Enabled {
 			h2 := &HTTP2TransportOptions{

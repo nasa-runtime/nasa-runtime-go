@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 )
 
 type applicationHTTPListener struct {
@@ -13,6 +14,7 @@ type applicationHTTPListener struct {
 	mu          sync.Mutex
 	max         int
 	http2       bool
+	rotates     bool
 	counters    *httpServerCounters
 	connections map[*ownedHTTPConnection]http.ConnState
 	closed      bool
@@ -22,10 +24,11 @@ type applicationHTTPListener struct {
 
 type ownedHTTPConnection struct {
 	net.Conn
-	owner *applicationHTTPListener
-	once  sync.Once
-	read  sync.Mutex
-	probe http2PrefaceProbe
+	owner    *applicationHTTPListener
+	once     sync.Once
+	read     sync.Mutex
+	probe    http2PrefaceProbe
+	lifetime *httpConnectionLifetime
 }
 
 // newApplicationHTTPListener 给已绑定的 TCP 端口装入同一物理连接预算。
@@ -35,14 +38,16 @@ type ownedHTTPConnection struct {
 //   - listener：当前应用已独占的真实 TCP 端口。
 //   - maximum：当前监听可同时持有的真实连接数。
 //   - http2：本监听是否允许明文协议前言判定。
+//   - rotates：是否按连接年龄启用独立协议排干。
 //   - counters：与原监听能力句柄共用的物理运输计数。
 //
 // 返回：共享准入和退出责任的私有监听装饰。
-func newApplicationHTTPListener(listener net.Listener, maximum int, http2 bool, counters *httpServerCounters) *applicationHTTPListener {
+func newApplicationHTTPListener(listener net.Listener, maximum int, http2, rotates bool, counters *httpServerCounters) *applicationHTTPListener {
 	return &applicationHTTPListener{
 		Listener:    listener,
 		max:         maximum,
 		http2:       http2,
+		rotates:     rotates,
 		counters:    counters,
 		connections: make(map[*ownedHTTPConnection]http.ConnState),
 		idle:        make(chan struct{}),
@@ -55,6 +60,20 @@ func newApplicationHTTPListener(listener net.Listener, maximum int, http2 bool, 
 // 参数说明: 无。
 // 返回：已取得物理容量的连接，监听实际失败时返回原错误。
 func (listener *applicationHTTPListener) Accept() (net.Conn, error) {
+	conn, err := listener.accept()
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+// accept 将已经取得额度的真实连接移交给当前协议引擎。
+//
+// 业务作用：整套监听只有一个连接额度；开启年龄轮转时保存协议确定和物理退出的事实。
+// 参数说明: 无。
+//
+// 返回：已登记的连接，或底层接受失败的原错误。
+func (listener *applicationHTTPListener) accept() (*ownedHTTPConnection, error) {
 	for {
 		conn, err := listener.Listener.Accept()
 		if err != nil {
@@ -68,7 +87,20 @@ func (listener *applicationHTTPListener) Accept() (net.Conn, error) {
 		incrementHTTPServerCounter(&listener.counters.accepted)
 		listener.mu.Lock()
 		if !listener.closed && len(listener.connections) < listener.max {
-			owned := &ownedHTTPConnection{Conn: conn, owner: listener}
+			owned := &ownedHTTPConnection{
+				Conn:  conn,
+				owner: listener,
+			}
+			if listener.rotates {
+				owned.lifetime = &httpConnectionLifetime{
+					selected: make(chan time.Time, 1),
+					closed:   make(chan struct{}),
+				}
+				if !listener.http2 {
+					// 纯 HTTP/1 已经确定协议，连接年龄从当前接纳时刻起算。
+					owned.lifetime.selected <- time.Now()
+				}
+			}
 			listener.connections[owned] = http.StateNew
 			listener.counters.active.Add(1)
 			listener.mu.Unlock()
@@ -182,6 +214,9 @@ func (conn *ownedHTTPConnection) Close() (err error) {
 	conn.once.Do(func() {
 		err = conn.Conn.Close()
 		conn.owner.release(conn)
+		if conn.lifetime != nil {
+			close(conn.lifetime.closed)
+		}
 	})
 	return err
 }

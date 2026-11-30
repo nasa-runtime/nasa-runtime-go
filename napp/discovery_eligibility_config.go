@@ -16,6 +16,7 @@ type DiscoveryEligibilityPlan struct {
 	exists      bool
 	declaration any
 	options     *DiscoveryEligibilityOptions
+	probe       bool
 }
 
 // DiscoveryEligibilityPlan 从启动快照确定应用实际开放的发现资格探针。
@@ -53,6 +54,7 @@ func (s *ConfigSnapshot) DiscoveryEligibilityPlan(ctx context.Context) (*Discove
 		return nil, err
 	}
 	plan.options = options
+	plan.probe, _ = fields["eligibility_probe"].(bool)
 	return plan, nil
 }
 
@@ -63,6 +65,21 @@ func (s *ConfigSnapshot) DiscoveryEligibilityPlan(ctx context.Context) (*Discove
 //
 // 返回：启用时为独立选项，关闭或缺席时为 nil，未初始化计划拒绝。
 func (plan *DiscoveryEligibilityPlan) Options() (*DiscoveryEligibilityOptions, error) {
+	if plan == nil || !plan.parsed {
+		return nil, ErrDiscoveryEligibility
+	}
+	if !plan.probe {
+		return nil, nil
+	}
+	return plan.RegistrationEligibilityOptions()
+}
+
+// RegistrationEligibilityOptions 取得注册监督所需的同代本地资格组件选项。
+//
+// 业务作用：主动续租和本地注册可以使用真实应用资格，HTTP 探针只由其各自开关决定。
+// 参数说明: 无。
+// 返回：发现已启用时交付独立目录选项，发现关闭时为 nil，未初始化计划拒绝。
+func (plan *DiscoveryEligibilityPlan) RegistrationEligibilityOptions() (*DiscoveryEligibilityOptions, error) {
 	if plan == nil || !plan.parsed {
 		return nil, ErrDiscoveryEligibility
 	}
@@ -141,7 +158,7 @@ func parseDiscoveryEligibilityOptions(fields map[string]any) (*DiscoveryEligibil
 		}
 		targets = append(targets, name)
 	}
-	if !probe {
+	if !enabled {
 		return nil, nil
 	}
 	slices.Sort(targets)

@@ -713,7 +713,7 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 
 对 Consul 的受管 HTTP 注册，为资格组件的 `DiscoveryEligibilityOptions.Managed` 声明同一目标的 `StartupRequired` 和 `ReadinessCritical`，并将 `NewConsulHTTPRegistrationComponent` 交给同一 `Application`。注册依赖实际监听和同一资格目录，服务使用 Consul 目录内的固定别名。组件用真实绑定端口与上下文前缀生成原探针 URL。非通配监听默认使用绑定 IP，通配监听须显式设置 `AdvertiseIP`。`ProbeHost` 可指定 agent 可达的探针主机。
 
-同一文件的 `DiscoveryEligibilityPlan.ConsulHTTPRegistration(name)` 可装配 `consul.check.mode: http` 的注册。用文件注册计划的 `Registration()` 取得目标、连接和就绪策略，再把策略用于资格组件的 `Managed`。用 `Component` 绑定该连接的 Consul agent 和一致目录。地址、数据中心、服务映射和实际资格组件的策略均须匹配原文件。显式 `ip`、`port` 和 `metadata` 用于对外登记，HTTP 检查可使用代理 URL，其路径须指向原监听和原注册目标的资格入口。
+同一文件的 `DiscoveryEligibilityPlan.ConsulHTTPRegistration(name)` 可装配 Consul 的 `http` 或 `ttl` 检查。用文件注册计划的 `Registration()` 取得目标、连接和就绪策略，再把策略用于资格组件的 `Managed`。需要在关闭 HTTP 探针时继续执行 TTL 注册，可使用 `RegistrationEligibilityOptions()` 取得同代本地资格目录。用 `Component` 绑定该连接的 Consul agent 和一致目录。地址、数据中心、服务映射和实际资格组件的策略均须匹配原文件。显式 `ip`、`port` 和 `metadata` 用于对外登记，HTTP 检查可使用代理 URL，其路径须指向原监听和原注册目标的资格入口。
 
 监听开放且本地证据成立后，组件才提交注册。必需目标的首次健康由原 agent 和一致目录共同确认，确认前应用就绪保持关闭，超过原启动期限触发应用停止。运行期本地失权先撤销就绪，再按原实例摘流。远端权威仍有效且自有摘流确认后，可随本地资格恢复发布同一实例。远端删除、维护及首次写入应答未知会阻断重新发布。停机取消当前回查，并等待原任务和真实注销结束。
 

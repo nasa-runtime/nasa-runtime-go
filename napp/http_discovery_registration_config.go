@@ -15,13 +15,13 @@ type ConsulHTTPRegistrationFilePlan struct {
 	readiness DiscoveryRegistrationReadiness
 }
 
-// ConsulHTTPRegistration 取得原文件明确引用的 Consul HTTP 注册目标。
+// ConsulHTTPRegistration 取得原文件明确引用的 HTTP 监听注册目标。
 //
 // 业务作用：共用资格探针的原启动快照，冻结代理入口、广告端点、服务别名和远端时限。
 // 参数说明:
 //   - name：同一 discovery.registrations 中的精确本地标识。
 //
-// 返回：可绑定原 agent 和一致目录的计划，未启用、缺席、其它检查模式或声明无效时拒绝。
+// 返回：可绑定原 agent 和一致目录的 HTTP 或 TTL 检查计划；未启用、缺席或声明无效时拒绝。
 func (plan *DiscoveryEligibilityPlan) ConsulHTTPRegistration(name string) (*ConsulHTTPRegistrationFilePlan, error) {
 	if plan == nil || plan.options == nil || !validDiscoveryEligibilityName(name) {
 		return nil, ErrConsulHTTPRegistration
@@ -66,6 +66,10 @@ func (plan *DiscoveryEligibilityPlan) ConsulHTTPRegistration(name string) (*Cons
 		return nil, ErrConsulHTTPRegistration
 	}
 	if !file.readTarget(registration) || !file.readTiming(registration, connection) {
+		return nil, ErrConsulHTTPRegistration
+	}
+	if file.options.TTL == 0 && !plan.probe {
+		// 由 agent 主动请求的检查必须由实际应用开放原资格 HTTP 入口；TTL 续报使用独立本地证据。
 		return nil, ErrConsulHTTPRegistration
 	}
 	return file, nil
@@ -171,38 +175,91 @@ func (file *ConsulHTTPRegistrationFilePlan) readTarget(registration map[string]a
 	return eligibility == "" || eligibility == file.options.ListenerOwner
 }
 
-// readTiming 绑定原 HTTP 检查及同一连接的服务回查时限。
+// readTiming 绑定原 Consul 检查及同一连接的服务回查时限。
 //
-// 业务作用：使用固定代理 URL 执行原资格探针，观察宽限必须覆盖一个完整监控周期。
+// 业务作用：冻结远端 HTTP 检查或主动 TTL 续报，观察宽限必须覆盖一个完整监控周期。
 // 参数说明:
-//   - registration：当前原注册声明及其 HTTP 检查对象。
+//   - registration：当前原注册声明及其后端检查对象。
 //   - connection：包含原请求时限的同一 Consul 连接声明。
 //
-// 返回：HTTP 检查及全部实际时限可安装时为 true。
+// 返回：原 Consul 检查及全部实际时限可安装时为 true。
 func (file *ConsulHTTPRegistrationFilePlan) readTiming(registration, connection map[string]any) bool {
 	backend, _ := registration["consul"].(map[string]any)
 	check, _ := backend["check"].(map[string]any)
-	probe, _ := check["url"].(string)
-	if len(backend) != 1 || len(check) != 4 || check["mode"] != "http" {
+	if len(backend) != 1 {
 		return false
 	}
-	if _, valid := parseConsulHTTPProbeURL(probe); !valid {
-		return false
-	}
-	file.options.ProbeURL = probe
-	for _, field := range []struct {
+	type timingField struct {
 		node     map[string]any
 		name     string
 		fallback time.Duration
 		target   *time.Duration
-	}{
-		{check, "interval_ms", 0, &file.options.ProbeInterval},
-		{check, "timeout_ms", 0, &file.options.ProbeTimeout},
-		{registration, "monitor_interval_ms", 5 * time.Second, &file.options.MonitorInterval},
-		{registration, "observation_grace_ms", 15 * time.Second, &file.options.ObservationGrace},
-		{registration, "deregister_timeout_ms", 3 * time.Second, &file.options.DeregisterTimeout},
-		{connection, "request_timeout_ms", 3 * time.Second, &file.options.MonitorTimeout},
-	} {
+	}
+	fields := []timingField{
+		{
+			node:     registration,
+			name:     "monitor_interval_ms",
+			fallback: 5 * time.Second,
+			target:   &file.options.MonitorInterval,
+		},
+		{
+			node:     registration,
+			name:     "observation_grace_ms",
+			fallback: 15 * time.Second,
+			target:   &file.options.ObservationGrace,
+		},
+		{
+			node:     registration,
+			name:     "deregister_timeout_ms",
+			fallback: 3 * time.Second,
+			target:   &file.options.DeregisterTimeout,
+		},
+		{
+			node:     connection,
+			name:     "request_timeout_ms",
+			fallback: 3 * time.Second,
+			target:   &file.options.MonitorTimeout,
+		},
+	}
+	switch check["mode"] {
+	case "http":
+		probe, _ := check["url"].(string)
+		if _, valid := parseConsulHTTPProbeURL(probe); !valid || len(check) != 4 {
+			return false
+		}
+		file.options.ProbeURL = probe
+		fields = append(fields,
+			timingField{
+				node:   check,
+				name:   "interval_ms",
+				target: &file.options.ProbeInterval,
+			},
+			timingField{
+				node:   check,
+				name:   "timeout_ms",
+				target: &file.options.ProbeTimeout,
+			},
+		)
+	case "ttl":
+		if len(check) != 3 {
+			return false
+		}
+		fields = append(fields,
+			timingField{
+				node:   check,
+				name:   "ttl_ms",
+				target: &file.options.TTL,
+			},
+			timingField{
+				node:   check,
+				name:   "report_interval_ms",
+				target: &file.options.ReportInterval,
+			},
+		)
+	default:
+		return false
+	}
+	for _, field := range fields {
 		value, exists := field.node[field.name]
 		if !exists && field.fallback != 0 {
 			*field.target = field.fallback

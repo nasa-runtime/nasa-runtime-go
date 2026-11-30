@@ -46,11 +46,17 @@ func (conn *ownedHTTPConnection) Read(output []byte) (int, error) {
 		conn.probe.decided = true
 		if conn.probe.err != nil {
 			// 只有对端的原字节明确分流才允许协议接管，半前言超时不交原业务。
-			conn.recordHandshakeFailure()
+			conn.recordProtocolFailure()
 			_ = conn.Close()
-		} else if conn.lifetime != nil {
-			// 连接年龄从已确定的协议起算，前言判定仍使用它自己的读取期限。
-			conn.lifetime.selected <- time.Now()
+		} else {
+			if len(conn.probe.replay) == len(http2ClientPreface) && string(conn.probe.replay) == http2ClientPreface {
+				// 必须证明完整前言才观察 HTTP/2 输出；HTTP/1 或已经交接的升级正文走原连接。
+				conn.h2Output.Store(new(http2ConnectionOutcome))
+			}
+			if conn.lifetime != nil {
+				// 连接年龄从已确定的协议起算，前言判定仍使用它自己的读取期限。
+				conn.lifetime.selected <- time.Now()
+			}
 		}
 	}
 	err := conn.probe.err

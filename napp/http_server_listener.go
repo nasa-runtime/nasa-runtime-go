@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,6 +29,7 @@ type ownedHTTPConnection struct {
 	once     sync.Once
 	read     sync.Mutex
 	probe    http2PrefaceProbe
+	h2Output atomic.Pointer[http2ConnectionOutcome]
 	lifetime *httpConnectionLifetime
 }
 
@@ -191,12 +193,12 @@ func (listener *applicationHTTPListener) release(conn *ownedHTTPConnection) {
 	}
 }
 
-// recordHandshakeFailure 将已证实的初始协议判定失败归入原连接。
+// recordProtocolFailure 将已有明确证据的协议失败归入原连接。
 //
-// 业务作用：只观察由本监听负责的判定阶段。原应用停止引起的读取中断不增加故障计数。
+// 业务作用：计入初始判定失败或已接管协议的连接级终止；原应用停止引起的连接关闭不增加故障计数。
 // 参数说明: 无。
 // 返回：持有中的连接首次确认故障时推进当前监听累计数。
-func (conn *ownedHTTPConnection) recordHandshakeFailure() {
+func (conn *ownedHTTPConnection) recordProtocolFailure() {
 	listener := conn.owner
 	listener.mu.Lock()
 	defer listener.mu.Unlock()

@@ -725,6 +725,8 @@ HTTP对象授权超时或取消之后，仍运行的provider和资源日志继�
 
 `nacos.ca_pem` 可以指定 Nacos HTTPS 使用的私有根证书集合。用同代计划的 `NewTransport` 构造连接池，再用 `NewClient` 绑定命名权威。已提供的传输必须是使用相同根的独占 TLS 池。HTTPS 验证使用文件根及实际主机名，连接池由宿主关闭。内置 gRPC 注册使用相同的 Nacos 控制面信任配置。
 
+用 `DiscoveryEligibilityPlan.NacosDiscoveryConnection(qualifier)` 按同一启动文件建立具名只读发现计划，`Open(ctx, transport)` 交付可借给 HTTP 和 gRPC 的共享观察连接。每个 `nacos.services` 别名有自己的可选集群范围。连接按 `request_timeout_ms`、`poll_interval_ms`、`idle_timeout_ms`、`snapshot` 和 `retry` 执行观察。必需来源在启动期限内确认完整的别名目录后才交付，暂时失败沿配置退避复验。可选来源在第一次观察需求到达后查询。关闭时先退出共享观察，再关闭宿主持有的原 Nacos 传输。
+
 计划的 `NewClient` 可从原启动快照创建命名客户端并借用宿主提供的 HTTP 传输与服务端信任配置。`nacos.username`、`nacos.password` 同时声明时启用原生登录，登录材料和作用域随启动代固定。原生登录在首次需要凭据时执行，可与其它同代读写共享有效令牌。
 
 监听开放且本地证据成立后，组件才提交注册。必需目标的首次健康由原 agent 和一致目录共同确认，确认前应用就绪保持关闭，超过原启动期限触发应用停止。运行期本地失权先撤销就绪，再按原实例摘流。远端权威仍有效且自有摘流确认后，可随本地资格恢复发布同一实例。远端删除、维护及首次写入应答未知会阻断重新发布。停机取消当前回查，并等待原任务和真实注销结束。

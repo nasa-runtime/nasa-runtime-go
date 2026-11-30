@@ -186,23 +186,21 @@ func (file *NacosHTTPRegistrationFilePlan) readConnection(registration, connecti
 	services, _ := backend["services"].(map[string]any)
 	alias, _ := registration["service_name"].(string)
 	binding, _ := services[alias].(map[string]any)
-	for key, raw := range binding {
-		value, valid := raw.(string)
-		switch key {
-		case "name":
-			if !valid || value == "" {
-				return false
-			}
-			file.source.Service = value
-		case "cluster":
-			if raw != nil && (!valid || value != file.source.Cluster) {
-				// 文件实例的 cluster 与同一绑定的发现过滤不一致，无法核对同一注册。
-				return false
-			}
-		default:
-			return false
-		}
+	scope, valid := readNacosServiceBinding(binding)
+	if !valid || scope.Cluster != "" && scope.Cluster != file.source.Cluster {
+		// 文件实例的 cluster 与同一绑定的发现过滤不一致时，不能核对同一注册。
+		return false
 	}
+	file.source.Service = scope.Name
+	file.options.Service = scope.Name
+	return file.readNacosBackend(backend)
+}
+
+// readNacosBackend 业务作用：冻结同一个 Nacos 后端的读取容量、连接身份、凭据和私有信任。
+// 参数说明：
+// - backend：具名连接中的原 nacos 对象。
+// 返回：各声明能够建立唯一固定权威时为 true；不访问后端或委托其它连接。
+func (file *NacosHTTPRegistrationFilePlan) readNacosBackend(backend map[string]any) bool {
 	for key, dest := range map[string]*string{
 		"server_addr": &file.source.Endpoint,
 		"namespace":   &file.source.Namespace,
@@ -261,7 +259,6 @@ func (file *NacosHTTPRegistrationFilePlan) readConnection(registration, connecti
 		}
 		file.login = identity
 	}
-	file.options.Service = file.source.Service
 	return true
 }
 

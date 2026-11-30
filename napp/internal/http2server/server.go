@@ -214,6 +214,8 @@ type serverConn struct {
 	maxPushPromiseID            uint32 // ID of the last push promise (even), or 0 if there have been no pushes
 	streams                     map[uint32]*stream
 	unstartedHandlers           []unstartedHandler
+	localErrorResets            uint32
+	pendingAcceptResets         uint32
 	initialStreamRecvWindowSize int32
 	connRecvWindowDebt          int32
 	pendingDecoderTableSize     uint32
@@ -280,6 +282,8 @@ func (sc *serverConn) curOpenStreams() uint32 {
 // *responseWriter{,State} itself, as the Handler ending nils out the
 // responseWriter's state field.
 type stream struct {
+	waitingForHandler bool
+	resetBeforeAccept bool
 	// immutable:
 	sc        *serverConn
 	id        uint32
@@ -1142,6 +1146,25 @@ func (sc *serverConn) resetStream(se StreamError) {
 	}
 }
 
+// resetProtocolStream 业务作用：为同一连接的本端协议复位保留终身额度。
+//
+// 参数说明:
+//   - failure：由协议接收状态或帧校验检测到的流错误。
+//
+// 返回：仍有额度时发送 RST_STREAM，耗尽时结束连接并停止接纳新流。
+func (sc *serverConn) resetProtocolStream(failure StreamError) {
+	if sc.inGoAway && sc.goAwayCode != ErrCodeNo {
+		return
+	}
+	if sc.localErrorResets == sc.srv.config.MaxLocalErrorResetStreams {
+		// 超过已声明的连接额度时停止接入，不能继续为新协议错误分配流状态。
+		sc.goAway(ErrCodeEnhanceYourCalm)
+		return
+	}
+	sc.localErrorResets++
+	sc.resetStream(failure)
+}
+
 // processFrameFromReader processes the serve loop's read from readFrameCh from the
 // frame-reading goroutine.
 // processFrameFromReader returns whether the connection should be kept open.
@@ -1178,7 +1201,7 @@ func (sc *serverConn) processFrameFromReader(res readFrameResult) bool {
 
 	switch ev := err.(type) {
 	case StreamError:
-		sc.resetStream(ev)
+		sc.resetProtocolStream(ev)
 		return true
 	case goAwayFlowError:
 		sc.goAway(ErrCodeFlowControl)
@@ -1317,6 +1340,12 @@ func (sc *serverConn) processWindowUpdate(f *WindowUpdateFrame) error {
 	return nil
 }
 
+// processResetStream 业务作用：区分对端取消仍待接纳的流与已交付 HTTP 的流。
+//
+// 参数说明:
+//   - f：当前连接收到的 RST_STREAM。
+//
+// 返回：解除流权威。若待接纳的取消流超过额度，返回连接错误。
 func (sc *serverConn) processResetStream(f *RSTStreamFrame) error {
 	sc.serveG.check()
 
@@ -1330,6 +1359,14 @@ func (sc *serverConn) processResetStream(f *RSTStreamFrame) error {
 		return sc.countError("reset_idle_stream", ConnectionError(ErrCodeProtocol))
 	}
 	if st != nil {
+		if st.waitingForHandler {
+			if sc.pendingAcceptResets == sc.srv.config.MaxPendingAcceptResetStreams {
+				// 已取消的排队项仍持有内存，超过额度时不允许再积累等待记录。
+				return sc.countError("pending_accept_resets", ConnectionError(ErrCodeEnhanceYourCalm))
+			}
+			sc.pendingAcceptResets++
+			st.resetBeforeAccept = true
+		}
 		st.cancelCtx()
 		sc.closeStream(st, streamError(f.StreamID, f.ErrCode))
 	}
@@ -2038,57 +2075,72 @@ func (sc *serverConn) newResponseWriter(st *stream, req *http.Request) *response
 }
 
 type unstartedHandler struct {
-	streamID uint32
-	rw       *responseWriter
-	req      *http.Request
-	handler  func(http.ResponseWriter, *http.Request)
-	body     *pipe
+	stream  *stream
+	rw      *responseWriter
+	req     *http.Request
+	handler func(http.ResponseWriter, *http.Request)
+	body    *pipe
 }
 
-// scheduleHandler starts a handler goroutine,
-// or schedules one to start as soon as an existing handler finishes.
+// scheduleHandler 业务作用：在当前连接容量内交付 HTTP 请求，或保留待接纳状态。
+//
+// 参数说明:
+//   - st：尚未交给 HTTP 处理者的流。
+//   - rw：当前流的业务响应出口。
+//   - req：校验通过的 HTTP 请求。
+//   - handler：负责处理当前请求的已确定入口。
+//
+// 返回：请求已交付或进入有界等待。无法接纳时返回连接错误。
 func (sc *serverConn) scheduleHandler(st *stream, rw *responseWriter, req *http.Request, handler func(http.ResponseWriter, *http.Request)) error {
 	sc.serveG.check()
-	maxHandlers := sc.advMaxStreams
-	if sc.curHandlers < maxHandlers {
+	if sc.curHandlers < sc.advMaxStreams {
 		sc.curHandlers++
 		go sc.runHandler(rw, req, handler)
 		return nil
 	}
 	if len(sc.unstartedHandlers) > int(4*sc.advMaxStreams) {
-		return sc.countError("too_many_early_resets", ConnectionError(ErrCodeEnhanceYourCalm))
+		return sc.countError("too_many_pending_handlers", ConnectionError(ErrCodeEnhanceYourCalm))
 	}
+	st.waitingForHandler = true
 	sc.unstartedHandlers = append(sc.unstartedHandlers, unstartedHandler{
-		streamID: st.id,
-		rw:       rw,
-		req:      req,
-		handler:  handler,
-		body:     st.body,
+		stream:  st,
+		rw:      rw,
+		req:     req,
+		handler: handler,
+		body:    st.body,
 	})
 	return nil
 }
 
+// handlerDone 业务作用：归还真实回调容量，并收取等待期间已经取消的流。
+//
+// 参数说明: 无。
+// 返回：取消流归还队列额度。剩余有效流在获得回调容量后交付。
 func (sc *serverConn) handlerDone() {
 	sc.serveG.check()
 	sc.curHandlers--
 	i := 0
-	maxHandlers := sc.advMaxStreams
 	for ; i < len(sc.unstartedHandlers); i++ {
-		u := sc.unstartedHandlers[i]
-		if sc.streams[u.streamID] == nil {
-			// This stream was reset before its goroutine had a chance to start.
-			if u.body != nil {
-				u.body.BreakWithError(errClosedBody)
-				sc.sendWindowUpdate(nil, u.body.Len())
+		waiting := sc.unstartedHandlers[i]
+		if waiting.stream.state == stateClosed {
+			if waiting.stream.resetBeforeAccept {
+				// 只有物理队列记录移除时才归还对端取消额度。
+				sc.pendingAcceptResets--
 			}
-			continue
+			if waiting.body != nil {
+				unread := waiting.body.Len()
+				waiting.body.BreakWithError(errClosedBody)
+				sc.sendWindowUpdate(nil, unread)
+			}
+		} else {
+			if sc.curHandlers >= sc.advMaxStreams {
+				break
+			}
+			waiting.stream.waitingForHandler = false
+			sc.curHandlers++
+			go sc.runHandler(waiting.rw, waiting.req, waiting.handler)
 		}
-		if sc.curHandlers >= maxHandlers {
-			break
-		}
-		sc.curHandlers++
-		go sc.runHandler(u.rw, u.req, u.handler)
-		sc.unstartedHandlers[i] = unstartedHandler{} // don't retain references
+		sc.unstartedHandlers[i] = unstartedHandler{}
 	}
 	sc.unstartedHandlers = sc.unstartedHandlers[i:]
 	if len(sc.unstartedHandlers) == 0 {
@@ -2096,7 +2148,6 @@ func (sc *serverConn) handlerDone() {
 	}
 }
 
-// Run on its own goroutine.
 func (sc *serverConn) runHandler(rw *responseWriter, req *http.Request, handler func(http.ResponseWriter, *http.Request)) {
 	defer sc.sendServeMsg(handlerDoneMsg)
 	didPanic := true

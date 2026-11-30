@@ -16,6 +16,8 @@ type Config struct {
 	MaxEncoderHeaderTableSize    uint32
 	MaxReadFrameSize             uint32
 	MaxHeaderListSize            uint32
+	MaxPendingAcceptResetStreams uint32
+	MaxLocalErrorResetStreams    uint32
 	MaxUploadBufferPerConnection int32
 	MaxUploadBufferPerStream     int32
 	SendPingTimeout              time.Duration

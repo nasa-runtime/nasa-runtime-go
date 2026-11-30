@@ -36,20 +36,22 @@ type httpServerFileConfig struct {
 }
 
 type http2FileConfig struct {
-	Enabled                     bool    `naml:"enabled,optional"`
-	EnableConnectProtocol       bool    `naml:"enable_connect_protocol,optional"`
-	MaxConnections              uint64  `naml:"max_connections,optional"`
-	HandshakeMillis             uint64  `naml:"connection_handshake_timeout_ms,optional"`
-	MaxConcurrentStreams        uint32  `naml:"max_concurrent_streams,optional"`
-	InitialStreamWindowSize     uint32  `naml:"initial_stream_window_size,optional"`
-	InitialConnectionWindowSize uint32  `naml:"initial_connection_window_size,optional"`
-	MaxFrameSize                uint32  `naml:"max_frame_size,optional"`
-	MaxHeaderListSize           uint32  `naml:"max_header_list_size,optional"`
-	HeaderTableSize             uint32  `naml:"header_table_size,optional"`
-	MaxSendBufferSize           uint32  `naml:"max_send_buffer_size,optional"`
-	KeepAliveIntervalMillis     uint64  `naml:"keep_alive_interval_ms,optional"`
-	KeepAliveTimeoutMillis      uint64  `naml:"keep_alive_timeout_ms,optional"`
-	MaxConnectionAgeMillis      *uint64 `naml:"max_connection_age_ms,optional"`
+	Enabled                      bool    `naml:"enabled,optional"`
+	EnableConnectProtocol        bool    `naml:"enable_connect_protocol,optional"`
+	MaxConnections               uint64  `naml:"max_connections,optional"`
+	HandshakeMillis              uint64  `naml:"connection_handshake_timeout_ms,optional"`
+	MaxConcurrentStreams         uint32  `naml:"max_concurrent_streams,optional"`
+	InitialStreamWindowSize      uint32  `naml:"initial_stream_window_size,optional"`
+	InitialConnectionWindowSize  uint32  `naml:"initial_connection_window_size,optional"`
+	MaxFrameSize                 uint32  `naml:"max_frame_size,optional"`
+	MaxHeaderListSize            uint32  `naml:"max_header_list_size,optional"`
+	HeaderTableSize              uint32  `naml:"header_table_size,optional"`
+	MaxSendBufferSize            uint32  `naml:"max_send_buffer_size,optional"`
+	MaxPendingAcceptResetStreams uint32  `naml:"max_pending_accept_reset_streams,optional"`
+	MaxLocalErrorResetStreams    uint32  `naml:"max_local_error_reset_streams,optional"`
+	KeepAliveIntervalMillis      uint64  `naml:"keep_alive_interval_ms,optional"`
+	KeepAliveTimeoutMillis       uint64  `naml:"keep_alive_timeout_ms,optional"`
+	MaxConnectionAgeMillis       *uint64 `naml:"max_connection_age_ms,optional"`
 }
 
 // HTTPServerPlan 从 server 原字段构造应用监听的固定计划。
@@ -171,6 +173,8 @@ func strictHTTP2FileFields(fields map[string]any) bool {
 			maximum = 16 << 10
 		case "max_send_buffer_size":
 			maximum = maxHTTP2SendBufferSize
+		case "max_pending_accept_reset_streams", "max_local_error_reset_streams":
+			maximum = maxHTTP2ResetStreams
 		case "keep_alive_interval_ms", "keep_alive_timeout_ms":
 			maximum = maxHTTPServerMillis
 		case "max_connection_age_ms":
@@ -224,21 +228,20 @@ func (source httpServerFileConfig) options() (*HTTPServerOptions, error) {
 		}
 		if transport.Enabled {
 			h2 := &HTTP2TransportOptions{
-				MaxConcurrentStreams:        transport.MaxConcurrentStreams,
-				InitialStreamWindowSize:     transport.InitialStreamWindowSize,
-				InitialConnectionWindowSize: transport.InitialConnectionWindowSize,
-				MaxFrameSize:                transport.MaxFrameSize,
-				MaxHeaderListSize:           transport.MaxHeaderListSize,
-				HeaderTableSize:             transport.HeaderTableSize,
-				MaxSendBufferSize:           transport.MaxSendBufferSize,
-				KeepAliveInterval:           time.Duration(transport.KeepAliveIntervalMillis) * time.Millisecond,
-				KeepAliveTimeout:            time.Duration(transport.KeepAliveTimeoutMillis) * time.Millisecond,
-				EnableConnectProtocol:       transport.EnableConnectProtocol,
+				MaxConcurrentStreams:         transport.MaxConcurrentStreams,
+				InitialStreamWindowSize:      transport.InitialStreamWindowSize,
+				InitialConnectionWindowSize:  transport.InitialConnectionWindowSize,
+				MaxFrameSize:                 transport.MaxFrameSize,
+				MaxHeaderListSize:            transport.MaxHeaderListSize,
+				HeaderTableSize:              transport.HeaderTableSize,
+				MaxSendBufferSize:            transport.MaxSendBufferSize,
+				MaxPendingAcceptResetStreams: transport.MaxPendingAcceptResetStreams,
+				MaxLocalErrorResetStreams:    transport.MaxLocalErrorResetStreams,
+				KeepAliveInterval:            time.Duration(transport.KeepAliveIntervalMillis) * time.Millisecond,
+				KeepAliveTimeout:             time.Duration(transport.KeepAliveTimeoutMillis) * time.Millisecond,
+				EnableConnectProtocol:        transport.EnableConnectProtocol,
 			}
-			if _, _, err := freezeHTTP2Transport(*h2); err != nil {
-				if errors.Is(err, ErrHTTP2ConnectUnsupported) {
-					return nil, errors.Join(ErrHTTPServerPlan, err)
-				}
+			if _, err := freezeHTTP2Transport(*h2); err != nil {
 				return nil, ErrHTTPServerPlan
 			}
 			options.HTTP2 = h2

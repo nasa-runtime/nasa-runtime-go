@@ -762,15 +762,19 @@ server:
     connection_handshake_timeout_ms: 10000
     max_concurrent_streams: 128
     max_send_buffer_size: 65536
+    max_pending_accept_reset_streams: 20
+    max_local_error_reset_streams: 20
 ```
 
 `context_path` 和 `context-path` 任选其一。`http2.max_connections`、`http2.connection_handshake_timeout_ms` 和 `http2.max_connection_age_ms` 在 HTTP/1 模式同样生效，省略连接年龄或设为 `null` 时关闭轮转。启用 h2c 时，可配置 `initial_stream_window_size`、`initial_connection_window_size`、`max_frame_size`、`max_header_list_size`、`header_table_size`、`keep_alive_interval_ms` 和 `keep_alive_timeout_ms`。`http2` 对象中的未知或不受支持字段会拒绝启动计划。
 
 `http2.max_send_buffer_size` 限制每条 HTTP/2 stream 交给协议引擎的待发送正文字节数。范围为 1 至 1048576，缺省 65536。当前额度用完时等待底层刷新，客户端的流控窗口仍约束实际发送。该字段随监听冻结。
 
-`max_header_list_size` 接受 1 至 65536 字节，监听发送实际 SETTINGS 值。极小额度由当前监听的协议驱动直接校验，达到额度的头块会在进入业务处理之前拒绝。`initial_connection_window_size` 接受 1 至 16777216 字节。目标低于 HTTP/2 规定的 65535 字节初始窗口时，在已发送的额度消耗后按目标补充连接窗口。
+`max_header_list_size` 接受 1 至 65536 字节，监听发送实际 SETTINGS 值。达到额度的头块会在进入业务处理之前拒绝。`initial_connection_window_size` 接受 1 至 16777216 字节。目标低于 HTTP/2 规定的 65535 字节初始窗口时，在已发送的额度消耗后按目标补充连接窗口。
 
-支持每服务端 `HTTP2Config.EnableConnectProtocol` 的 Go 标准驱动可以用 `http2.enable_connect_protocol` 为当前监听开放 RFC 8441。请求仍由应用已声明的 CONNECT 路由授权与处理，协议字段通过 `r.Header.Get(":protocol")` 交付。同一进程的监听分别应用自己的配置，宿主主动设置的进程级 `GODEBUG` 仍由标准库执行。显式启用要求驱动提供独立开关。
+`http2.max_pending_accept_reset_streams` 限制每条连接中仍留在接纳队列的对端取消记录。记录移出队列后归还额度。`http2.max_local_error_reset_streams` 限制每条连接存活期间因协议错误发出的流级复位，两者范围均为 1 至 1024，缺省均为 20。超过任一额度时发送 `GOAWAY(ENHANCE_YOUR_CALM)` 并关闭该连接。
+
+`http2.enable_connect_protocol` 为当前监听开放 RFC 8441。请求仍由应用已声明的 CONNECT 路由授权与处理，协议字段通过 `r.Header.Get(":protocol")` 交付。宿主显式设置 `GODEBUG=http2xconnect=1` 时，可以统一为该进程的监听开放此能力。
 
 ## 受管 OpenAPI 文档
 

@@ -52,9 +52,7 @@ type HTTPServerOptions struct {
 
 type applicationHTTPServerOwner struct {
 	options    HTTPServerOptions
-	http2      *http.HTTP2Config
-	exactHTTP2 *http2server.Config
-	headers    int
+	http2      *http2server.Config
 	sendBuffer int
 	app        atomic.Pointer[Application]
 	live       atomic.Pointer[applicationHTTPServer]
@@ -110,16 +108,12 @@ func NewHTTPServerComponent(options HTTPServerOptions) (Component, error) {
 	}
 	owner := &applicationHTTPServerOwner{options: options}
 	if options.HTTP2 != nil {
-		plan, headers, err := freezeHTTP2Transport(*options.HTTP2)
+		plan, err := freezeHTTP2Transport(*options.HTTP2)
 		if err != nil {
 			return Component{}, err
 		}
-		owner.http2, owner.headers = plan, headers
+		owner.http2 = plan
 		owner.sendBuffer = positiveHTTP2Value(options.HTTP2.MaxSendBufferSize, defaultHTTP2SendBufferSize)
-		if usesExactHTTP2Engine(*options.HTTP2) {
-			config := exactHTTP2Config(plan, headers+http2HeaderOverhead, options.HTTP2.EnableConnectProtocol)
-			owner.exactHTTP2 = &config
-		}
 		owner.options.HTTP2 = nil
 	}
 	return Component{
@@ -193,16 +187,12 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 			ConnState:         bounded.recordProtocolState,
 		}
 		if framed {
-			// 声明的 HTTP/2 头列表预算只由该协议应用，HTTP/1 保留自己的解析边界。
-			engine.HTTP2 = owner.http2
-			engine.MaxHeaderBytes = owner.headers
+			// 同一物理监听的 HTTP/2 额度由每条连接实际使用，HTTP/1 仍沿用自己的解析预算。
 			engine.Handler = http2SendBuffer{
 				next:  observed,
 				limit: owner.sendBuffer,
 			}
-			if owner.exactHTTP2 != nil {
-				return http2server.New(engine, *owner.exactHTTP2)
-			}
+			return http2server.New(engine, *owner.http2)
 		}
 		return engine
 	}

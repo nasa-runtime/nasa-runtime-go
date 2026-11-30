@@ -3,7 +3,8 @@ package napp
 import (
 	"errors"
 	"io"
-	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"nasa/nabudget"
@@ -12,25 +13,30 @@ import (
 
 // HTTP2TransportOptions 声明同一明文端口的 h2c prior knowledge 资源配置。
 type HTTP2TransportOptions struct {
-	MaxConcurrentStreams        uint32
-	InitialStreamWindowSize     uint32
-	InitialConnectionWindowSize uint32
-	MaxFrameSize                uint32
-	MaxHeaderListSize           uint32
-	HeaderTableSize             uint32
-	MaxSendBufferSize           uint32 // 单条流交给引擎的待发送正文上限，零值使用 64 KiB。
-	KeepAliveInterval           time.Duration
-	KeepAliveTimeout            time.Duration
-	EnableConnectProtocol       bool // 在当前监听声明 RFC 8441。
+	MaxConcurrentStreams         uint32
+	InitialStreamWindowSize      uint32
+	InitialConnectionWindowSize  uint32
+	MaxFrameSize                 uint32
+	MaxHeaderListSize            uint32
+	HeaderTableSize              uint32
+	MaxSendBufferSize            uint32 // 单条流交给引擎的待发送正文上限，零值使用 64 KiB。
+	MaxPendingAcceptResetStreams uint32 // 等待接纳时已被对端取消的流上限。
+	MaxLocalErrorResetStreams    uint32 // 该连接因协议错误由本端复位的流上限。
+	KeepAliveInterval            time.Duration
+	KeepAliveTimeout             time.Duration
+	EnableConnectProtocol        bool // 在当前监听声明 RFC 8441。
 }
 
-// ErrHTTP2ConnectUnsupported 表示当前标准驱动没有独立监听的 Extended CONNECT 能力。
+// ErrHTTP2ConnectUnsupported 保留旧驱动的 Extended CONNECT 错误分类。
+//
+// Deprecated: HTTP/2 监听已具备独立的 Extended CONNECT 开关。
 var ErrHTTP2ConnectUnsupported = errors.New("napp: HTTP/2 extended CONNECT is unavailable for this listener")
 
-const http2HeaderOverhead = 320
 const http2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 const defaultHTTP2SendBufferSize = 64 << 10
 const maxHTTP2SendBufferSize = 1 << 20
+const defaultHTTP2ResetStreams = 20
+const maxHTTP2ResetStreams = 1024
 
 // Read 把判定阶段的原始 TCP 字节无损交给标准 HTTP 处理。
 //
@@ -122,82 +128,60 @@ func readHTTP2Preface(source io.Reader) ([]byte, error) {
 	return header[:], nil
 }
 
-// freezeHTTP2Transport 固定 Go HTTP/2 引擎实际支持的请求和连接边界。
+// freezeHTTP2Transport 固定当前 HTTP/2 监听使用的请求和连接额度。
 //
-// 业务作用：校验请求、发送及连接预算，拒绝可能被底层替换成其它默认值的配置。
+// 业务作用：解码、流控、复位与探活共用同一份启动配置，确保每个监听独立承担已声明的传输责任。
 // 参数说明:
-//   - configured：宿主显式启用的 h2c 配置，各零值使用固定缺省。
+//   - configured：宿主原 HTTP/2 声明，各零值使用本应用的缺省额度。
 //
-// 返回：可直接安装的 net/http 选项与头部字节额度；字段越界返回固定错误。
-func freezeHTTP2Transport(configured HTTP2TransportOptions) (*http.HTTP2Config, int, error) {
-	options := http.HTTP2Config{
-		MaxConcurrentStreams:          positiveHTTP2Value(configured.MaxConcurrentStreams, 128),
-		MaxReceiveBufferPerStream:     positiveHTTP2Value(configured.InitialStreamWindowSize, 64<<10),
-		MaxReceiveBufferPerConnection: positiveHTTP2Value(configured.InitialConnectionWindowSize, 1<<20),
-		MaxReadFrameSize:              positiveHTTP2Value(configured.MaxFrameSize, 16<<10),
-		MaxDecoderHeaderTableSize:     positiveHTTP2Value(configured.HeaderTableSize, 4<<10),
-		MaxEncoderHeaderTableSize:     positiveHTTP2Value(configured.HeaderTableSize, 4<<10),
-		SendPingTimeout:               configured.KeepAliveInterval,
-		PingTimeout:                   configured.KeepAliveTimeout,
+// 返回：可交给明文 HTTP/2 驱动的冻结选项。任意字段超出支持范围时拒绝。
+func freezeHTTP2Transport(configured HTTP2TransportOptions) (*http2server.Config, error) {
+	plan := http2server.Config{
+		MaxConcurrentStreams:         uint32(positiveHTTP2Value(configured.MaxConcurrentStreams, 128)),
+		MaxUploadBufferPerStream:     int32(positiveHTTP2Value(configured.InitialStreamWindowSize, 64<<10)),
+		MaxUploadBufferPerConnection: int32(positiveHTTP2Value(configured.InitialConnectionWindowSize, 1<<20)),
+		MaxReadFrameSize:             uint32(positiveHTTP2Value(configured.MaxFrameSize, 16<<10)),
+		MaxHeaderListSize:            uint32(positiveHTTP2Value(configured.MaxHeaderListSize, 16<<10)),
+		MaxDecoderHeaderTableSize:    uint32(positiveHTTP2Value(configured.HeaderTableSize, 4<<10)),
+		MaxEncoderHeaderTableSize:    uint32(positiveHTTP2Value(configured.HeaderTableSize, 4<<10)),
+		MaxPendingAcceptResetStreams: uint32(positiveHTTP2Value(configured.MaxPendingAcceptResetStreams, defaultHTTP2ResetStreams)),
+		MaxLocalErrorResetStreams:    uint32(positiveHTTP2Value(configured.MaxLocalErrorResetStreams, defaultHTTP2ResetStreams)),
+		SendPingTimeout:              configured.KeepAliveInterval,
+		PingTimeout:                  configured.KeepAliveTimeout,
+		EnableConnectProtocol:        configured.EnableConnectProtocol || globalHTTP2ConnectEnabled(),
 	}
-	if options.SendPingTimeout == 0 {
-		options.SendPingTimeout = 30 * time.Second
+	if plan.SendPingTimeout == 0 {
+		plan.SendPingTimeout = 30 * time.Second
 	}
-	if options.PingTimeout == 0 {
-		options.PingTimeout = 10 * time.Second
+	if plan.PingTimeout == 0 {
+		plan.PingTimeout = 10 * time.Second
 	}
-	headers := positiveHTTP2Value(configured.MaxHeaderListSize, 16<<10)
-	if options.MaxConcurrentStreams < 1 || options.MaxConcurrentStreams > 65535 ||
-		options.MaxReceiveBufferPerStream < 1 || options.MaxReceiveBufferPerStream > 1<<20 ||
-		options.MaxReceiveBufferPerConnection < 1 || options.MaxReceiveBufferPerConnection > 16<<20 ||
-		options.MaxReadFrameSize < 16<<10 || options.MaxReadFrameSize > 65535 ||
-		options.MaxDecoderHeaderTableSize < 1 || options.MaxDecoderHeaderTableSize > 16<<10 ||
-		headers < 1 || headers > 64<<10 ||
+	if plan.MaxConcurrentStreams > 65535 ||
+		plan.MaxUploadBufferPerStream < 1 || plan.MaxUploadBufferPerStream > 1<<20 ||
+		plan.MaxUploadBufferPerConnection < 1 || plan.MaxUploadBufferPerConnection > 16<<20 ||
+		plan.MaxReadFrameSize < 16<<10 || plan.MaxReadFrameSize > 65535 ||
+		plan.MaxDecoderHeaderTableSize > 16<<10 || plan.MaxHeaderListSize > 64<<10 ||
 		configured.MaxSendBufferSize > maxHTTP2SendBufferSize ||
-		options.SendPingTimeout < time.Millisecond || options.SendPingTimeout > nabudget.MaxRequestDuration ||
-		options.PingTimeout < time.Millisecond || options.PingTimeout > nabudget.MaxRequestDuration {
-		return nil, 0, ErrHTTPServerOptions
+		plan.MaxPendingAcceptResetStreams > maxHTTP2ResetStreams || plan.MaxLocalErrorResetStreams > maxHTTP2ResetStreams ||
+		plan.SendPingTimeout < time.Millisecond || plan.SendPingTimeout > nabudget.MaxRequestDuration ||
+		plan.PingTimeout < time.Millisecond || plan.PingTimeout > nabudget.MaxRequestDuration {
+		return nil, ErrHTTPServerOptions
 	}
-	if configured.EnableConnectProtocol && !usesExactHTTP2Engine(configured) && !enableHTTP2ConnectProtocol(&options) {
-		// 原设置必须由当前监听的协议驱动执行，不能借进程开关影响其它监听。
-		return nil, 0, errors.Join(ErrHTTPServerOptions, ErrHTTP2ConnectUnsupported)
-	}
-	// 只在 HTTP/2 引擎使用这个值，net/http 加固定字段开销后发布 SETTINGS_MAX_HEADER_LIST_SIZE。
-	return &options, headers - http2HeaderOverhead, nil
+	return &plan, nil
 }
 
-// usesExactHTTP2Engine 业务作用：在标准引擎无法保留精确运输额度时选择支持该额度的驱动。
+// globalHTTP2ConnectEnabled 业务作用：保留宿主使用 GODEBUG 明确开放扩展 CONNECT 的行为。
 //
-// 参数说明:
-//   - configured：当前监听冻结前的原始 HTTP/2 声明。
-//
-// 返回：需要由独立协议状态应用精确额度时为 true。
-func usesExactHTTP2Engine(configured HTTP2TransportOptions) bool {
-	return configured.MaxHeaderListSize != 0 && configured.MaxHeaderListSize <= http2HeaderOverhead ||
-		configured.InitialConnectionWindowSize != 0 && configured.InitialConnectionWindowSize < 65535
-}
-
-// exactHTTP2Config 业务作用：把同一份已经校验的监听预算交给独立的 HTTP/2 引擎。
-//
-// 参数说明:
-//   - options：监听已冻结的原流控、帧、动态表和探活预算。
-//   - headers：在 SETTINGS 和解码器中共用的确切未压缩额度。
-//   - connect：本监听是否允许扩展 CONNECT。
-//
-// 返回：独立引擎可原样使用的冻结配置。
-func exactHTTP2Config(options *http.HTTP2Config, headers int, connect bool) http2server.Config {
-	return http2server.Config{
-		MaxConcurrentStreams:         uint32(options.MaxConcurrentStreams),
-		MaxDecoderHeaderTableSize:    uint32(options.MaxDecoderHeaderTableSize),
-		MaxEncoderHeaderTableSize:    uint32(options.MaxEncoderHeaderTableSize),
-		MaxReadFrameSize:             uint32(options.MaxReadFrameSize),
-		MaxHeaderListSize:            uint32(headers),
-		MaxUploadBufferPerConnection: int32(options.MaxReceiveBufferPerConnection),
-		MaxUploadBufferPerStream:     int32(options.MaxReceiveBufferPerStream),
-		SendPingTimeout:              options.SendPingTimeout,
-		PingTimeout:                  options.PingTimeout,
-		EnableConnectProtocol:        connect,
+// 参数说明: 无。
+// 返回：进程最后一个 http2xconnect 声明为 1 时开放，缺席时由监听独立决定。
+func globalHTTP2ConnectEnabled() bool {
+	enabled := false
+	for _, value := range strings.Split(os.Getenv("GODEBUG"), ",") {
+		if key, setting, found := strings.Cut(value, "="); found && key == "http2xconnect" {
+			enabled = setting == "1"
+		}
 	}
+	return enabled
 }
 
 // positiveHTTP2Value 保留显式运输限额或填充自身固定默认。

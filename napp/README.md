@@ -761,9 +761,12 @@ server:
     max_connections: 256
     connection_handshake_timeout_ms: 10000
     max_concurrent_streams: 128
+    max_send_buffer_size: 65536
 ```
 
 `context_path` 和 `context-path` 任选其一。`http2.max_connections`、`http2.connection_handshake_timeout_ms` 和 `http2.max_connection_age_ms` 在 HTTP/1 模式同样生效，省略连接年龄或设为 `null` 时关闭轮转。启用 h2c 时，可配置 `initial_stream_window_size`、`initial_connection_window_size`、`max_frame_size`、`max_header_list_size`、`header_table_size`、`keep_alive_interval_ms` 和 `keep_alive_timeout_ms`。`http2` 对象中的未知或不受支持字段会拒绝启动计划。
+
+`http2.max_send_buffer_size` 限制每条 HTTP/2 stream 交给协议引擎的待发送正文字节数。范围为 1 至 1048576，缺省 65536。当前额度用完时等待底层刷新，客户端的流控窗口仍约束实际发送。该字段随监听冻结。
 
 支持每服务端 `HTTP2Config.EnableConnectProtocol` 的 Go 标准驱动可以用 `http2.enable_connect_protocol` 为当前监听开放 RFC 8441。请求仍由应用已声明的 CONNECT 路由授权与处理，协议字段通过 `r.Header.Get(":protocol")` 交付。同一进程的监听分别应用自己的配置，宿主主动设置的进程级 `GODEBUG` 仍由标准库执行。显式启用要求驱动提供独立开关。
 

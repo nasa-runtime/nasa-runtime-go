@@ -46,6 +46,7 @@ type http2FileConfig struct {
 	MaxFrameSize                uint32  `naml:"max_frame_size,optional"`
 	MaxHeaderListSize           uint32  `naml:"max_header_list_size,optional"`
 	HeaderTableSize             uint32  `naml:"header_table_size,optional"`
+	MaxSendBufferSize           uint32  `naml:"max_send_buffer_size,optional"`
 	KeepAliveIntervalMillis     uint64  `naml:"keep_alive_interval_ms,optional"`
 	KeepAliveTimeoutMillis      uint64  `naml:"keep_alive_timeout_ms,optional"`
 	MaxConnectionAgeMillis      *uint64 `naml:"max_connection_age_ms,optional"`
@@ -168,6 +169,8 @@ func strictHTTP2FileFields(fields map[string]any) bool {
 			maximum = 64 << 10
 		case "header_table_size":
 			maximum = 16 << 10
+		case "max_send_buffer_size":
+			maximum = maxHTTP2SendBufferSize
 		case "keep_alive_interval_ms", "keep_alive_timeout_ms":
 			maximum = maxHTTPServerMillis
 		case "max_connection_age_ms":
@@ -227,6 +230,7 @@ func (source httpServerFileConfig) options() (*HTTPServerOptions, error) {
 				MaxFrameSize:                transport.MaxFrameSize,
 				MaxHeaderListSize:           transport.MaxHeaderListSize,
 				HeaderTableSize:             transport.HeaderTableSize,
+				MaxSendBufferSize:           transport.MaxSendBufferSize,
 				KeepAliveInterval:           time.Duration(transport.KeepAliveIntervalMillis) * time.Millisecond,
 				KeepAliveTimeout:            time.Duration(transport.KeepAliveTimeoutMillis) * time.Millisecond,
 				EnableConnectProtocol:       transport.EnableConnectProtocol,

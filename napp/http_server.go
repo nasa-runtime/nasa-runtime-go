@@ -50,11 +50,12 @@ type HTTPServerOptions struct {
 }
 
 type applicationHTTPServerOwner struct {
-	options HTTPServerOptions
-	http2   *http.HTTP2Config
-	headers int
-	app     atomic.Pointer[Application]
-	live    atomic.Pointer[applicationHTTPServer]
+	options    HTTPServerOptions
+	http2      *http.HTTP2Config
+	headers    int
+	sendBuffer int
+	app        atomic.Pointer[Application]
+	live       atomic.Pointer[applicationHTTPServer]
 }
 
 type applicationHTTPServer struct {
@@ -106,6 +107,7 @@ func NewHTTPServerComponent(options HTTPServerOptions) (Component, error) {
 			return Component{}, err
 		}
 		owner.http2, owner.headers = plan, headers
+		owner.sendBuffer = positiveHTTP2Value(options.HTTP2.MaxSendBufferSize, defaultHTTP2SendBufferSize)
 		owner.options.HTTP2 = nil
 	}
 	return Component{
@@ -182,6 +184,10 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 			// 声明的 HTTP/2 头列表预算只由该协议应用，HTTP/1 保留自己的解析边界。
 			engine.HTTP2 = owner.http2
 			engine.MaxHeaderBytes = owner.headers
+			engine.Handler = http2SendBuffer{
+				next:  observed,
+				limit: owner.sendBuffer,
+			}
 		}
 		return engine
 	}

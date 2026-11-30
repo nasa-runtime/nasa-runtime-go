@@ -17,6 +17,7 @@ type HTTP2TransportOptions struct {
 	MaxFrameSize                uint32
 	MaxHeaderListSize           uint32
 	HeaderTableSize             uint32
+	MaxSendBufferSize           uint32 // 单条流交给引擎的待发送正文上限，零值使用 64 KiB。
 	KeepAliveInterval           time.Duration
 	KeepAliveTimeout            time.Duration
 	EnableConnectProtocol       bool // 在当前监听声明 RFC 8441。
@@ -27,6 +28,8 @@ var ErrHTTP2ConnectUnsupported = errors.New("napp: HTTP/2 extended CONNECT is un
 
 const http2HeaderOverhead = 320
 const http2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+const defaultHTTP2SendBufferSize = 64 << 10
+const maxHTTP2SendBufferSize = 1 << 20
 
 // Read 把判定阶段的原始 TCP 字节无损交给标准 HTTP 处理。
 //
@@ -120,7 +123,7 @@ func readHTTP2Preface(source io.Reader) ([]byte, error) {
 
 // freezeHTTP2Transport 固定 Go HTTP/2 引擎实际支持的请求和连接边界。
 //
-// 业务作用：选择明确的 stream、流控、帧、头表及探活预算，拒绝可能被底层替换成其它默认值的配置。
+// 业务作用：校验请求、发送及连接预算，拒绝可能被底层替换成其它默认值的配置。
 // 参数说明:
 //   - configured：宿主显式启用的 h2c 配置，各零值使用固定缺省。
 //
@@ -149,6 +152,7 @@ func freezeHTTP2Transport(configured HTTP2TransportOptions) (*http.HTTP2Config, 
 		options.MaxReadFrameSize < 16<<10 || options.MaxReadFrameSize > 65535 ||
 		options.MaxDecoderHeaderTableSize < 1 || options.MaxDecoderHeaderTableSize > 16<<10 ||
 		headers <= http2HeaderOverhead || headers > 64<<10 ||
+		configured.MaxSendBufferSize > maxHTTP2SendBufferSize ||
 		options.SendPingTimeout < time.Millisecond || options.SendPingTimeout > nabudget.MaxRequestDuration ||
 		options.PingTimeout < time.Millisecond || options.PingTimeout > nabudget.MaxRequestDuration {
 		return nil, 0, ErrHTTPServerOptions

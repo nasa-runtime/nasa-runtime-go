@@ -2,6 +2,13 @@ package naweb
 
 import "context"
 
+type authCallbackResult[T any] struct {
+	value     T
+	err       error
+	started   bool
+	completed bool
+}
+
 // verify 取得同一 provider 的物理执行额度并等待原工作真实结束。
 //
 // 业务作用：同一来源跨多个路由共享上限，取消不能归还仍在实际执行的身份回调。
@@ -21,9 +28,20 @@ func (provider *authProviderState) verify(ctx context.Context, input AuthInput) 
 		provider.observe(ctx, 0)
 		return authProviderResult{kind: AuthBackend}
 	}
-	done := make(chan authProviderResult, 1)
-	go provider.run(ctx, input, done)
-	result := <-done
+	call := awaitAuthCallback(ctx, func() (AuthOutcome, error) {
+		return provider.call(ctx, input)
+	})
+	result := authProviderResult{kind: AuthBackend}
+	switch {
+	case !call.completed:
+		result.abnormal = call.started
+	case call.err != nil:
+		result.kind = authProviderErrorKind(call.err)
+	case call.value.decision == 0:
+		result.kind = AuthPolicy
+	default:
+		result = authProviderResult{outcome: call.value}
+	}
 	switch {
 	case result.abnormal:
 		provider.observe(ctx, 2)
@@ -35,42 +53,31 @@ func (provider *authProviderState) verify(ctx context.Context, input AuthInput) 
 	return result
 }
 
-// run 执行原 provider 并保留正常、异常和运行时退出的完整事实。
+// awaitAuthCallback 执行原身份回调并保留正常、异常和运行时退出的完整事实。
 //
 // 业务作用：只在原资格仍有效时开始验证，panic 和 Goexit 均通过实际 defer 收口为固定失败。
 // 参数说明:
 //   - ctx：当前请求可读取的原时间及取消信息。
-//   - input：本次已经固定的路由、路径和头。
-//   - done：拥有一个位置的真实完成交接。
+//   - invoke：只持有当前固定输入的身份回调。
 //
 // 返回：原回调和全部 defer 真实退出后交付一次结果。
-func (provider *authProviderState) run(ctx context.Context, input AuthInput, done chan<- authProviderResult) {
-	result := authProviderResult{kind: AuthBackend}
-	completed := false
-	defer func() {
-		_ = recover()
-		if !completed {
-			result = authProviderResult{
-				kind:     AuthBackend,
-				abnormal: true,
-			}
+func awaitAuthCallback[T any](ctx context.Context, invoke func() (T, error)) authCallbackResult[T] {
+	done := make(chan authCallbackResult[T], 1)
+	go func() {
+		var result authCallbackResult[T]
+		defer func() {
+			_ = recover()
+			done <- result
+		}()
+		if authenticationContextEnded(ctx) {
+			// 等待调度可能已经耗尽请求期限，旧请求不得启动新身份验证。
+			return
 		}
-		done <- result
+		result.started = true
+		result.value, result.err = invoke()
+		result.completed = true
 	}()
-	if authenticationContextEnded(ctx) {
-		// 等待调度可能已经耗尽请求期限，旧请求不得启动新身份验证。
-		completed = true
-		return
-	}
-	outcome, err := provider.call(ctx, input)
-	if err != nil {
-		result.kind = authProviderErrorKind(err)
-	} else if outcome.decision == 0 {
-		result.kind = AuthPolicy
-	} else {
-		result = authProviderResult{outcome: outcome}
-	}
-	completed = true
+	return <-done
 }
 
 // authProviderErrorKind 将外部错误归约为协议已知类型。

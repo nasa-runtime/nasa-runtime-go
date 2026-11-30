@@ -25,6 +25,7 @@ type AuthRoute struct {
 	RouteID     string
 	Method      string
 	ProviderID  string
+	ConditionID string
 	Requirement AuthRequirement
 	Errors      AuthErrorProfile
 }
@@ -41,12 +42,14 @@ type AuthProviderRegistration struct {
 // AuthRuntimeOptions 声明完整身份目录和可选缺省来源。
 type AuthRuntimeOptions struct {
 	Providers         []AuthProviderRegistration
+	Conditions        []AuthConditionRegistration
 	DefaultProviderID string
 }
 
 // AuthRuntime 冻结非 Bearer 或应用自定义身份 provider 目录。
 type AuthRuntime struct {
 	providers         map[string]*authProviderState
+	conditions        map[string]*authRequirementCondition
 	defaultProviderID string
 }
 
@@ -60,14 +63,16 @@ type authProviderState struct {
 
 // AuthBinding 持有一个受检身份路由和同一实际 provider 的执行域。
 type AuthBinding struct {
-	route    AuthRoute
-	provider *authProviderState
+	route     AuthRoute
+	provider  *authProviderState
+	condition *authRequirementCondition
 }
 
 // AuthInput 是本次已匹配路由交给 provider 的只读视图。
 type AuthInput struct {
 	route   AuthRoute
 	path    string
+	trusted bool
 	headers map[string][]string
 }
 
@@ -95,6 +100,15 @@ func (input AuthInput) Route() AuthRoute {
 // 返回：当前 URI 的原转义路径。
 func (input AuthInput) Path() string {
 	return input.path
+}
+
+// TrustedIngress 读取宿主为本请求确立的可信入口事实。
+//
+// 业务作用：允许认证条件根据已验证的连接来源收窄身份要求。
+// 参数说明: 无。
+// 返回：本请求由宿主授予可信入口时为 true，普通请求头不能设置该状态。
+func (input AuthInput) TrustedIngress() bool {
+	return input.trusted
 }
 
 // HeaderValues 读取 provider 被授权观察的一个请求头。
@@ -144,32 +158,25 @@ func AuthKindFromContext(ctx context.Context) (string, bool) {
 //
 // 返回：独立目录。标识、默认来源、回调或限制非法时返回配置错误，不执行 provider。
 func NewAuthRuntime(options AuthRuntimeOptions) (*AuthRuntime, error) {
-	if len(options.Providers) > maxAuthProviders {
+	if len(options.Providers) > maxAuthProviders || len(options.Conditions) > maxAuthProviders {
 		return nil, ErrAuthProviderPolicy
 	}
 	runtime := &AuthRuntime{
 		providers:         make(map[string]*authProviderState, len(options.Providers)),
+		conditions:        make(map[string]*authRequirementCondition, len(options.Conditions)),
 		defaultProviderID: options.DefaultProviderID,
 	}
 	for _, declaration := range options.Providers {
 		if !validAuthProviderID(declaration.ID) || declaration.Authenticate == nil ||
-			declaration.MaxConcurrent < 1 || declaration.MaxConcurrent > MaxBearerProviderCalls ||
-			len(declaration.Headers) > 16 {
+			declaration.MaxConcurrent < 1 || declaration.MaxConcurrent > MaxBearerProviderCalls {
 			return nil, ErrAuthProviderPolicy
 		}
 		if _, found := runtime.providers[declaration.ID]; found {
 			return nil, ErrAuthProviderPolicy
 		}
-		headers := make([]string, 0, len(declaration.Headers))
-		for _, field := range declaration.Headers {
-			if len(field) > 128 || !httpguts.ValidHeaderFieldName(field) {
-				return nil, ErrAuthProviderPolicy
-			}
-			name := http.CanonicalHeaderKey(field)
-			if slices.Contains(headers, name) {
-				return nil, ErrAuthProviderPolicy
-			}
-			headers = append(headers, name)
+		headers, err := freezeAuthInputHeaders(declaration.Headers)
+		if err != nil {
+			return nil, err
 		}
 		runtime.providers[declaration.ID] = &authProviderState{
 			headers: headers,
@@ -181,7 +188,50 @@ func NewAuthRuntime(options AuthRuntimeOptions) (*AuthRuntime, error) {
 	if runtime.defaultProviderID != "" && runtime.providers[runtime.defaultProviderID] == nil {
 		return nil, ErrAuthProviderPolicy
 	}
+	for _, declaration := range options.Conditions {
+		if !validAuthProviderID(declaration.ID) || declaration.Evaluate == nil ||
+			declaration.MaxConcurrent < 1 || declaration.MaxConcurrent > MaxBearerProviderCalls {
+			return nil, ErrAuthProviderPolicy
+		}
+		if _, found := runtime.conditions[declaration.ID]; found {
+			return nil, ErrAuthProviderPolicy
+		}
+		headers, err := freezeAuthInputHeaders(declaration.Headers)
+		if err != nil {
+			return nil, err
+		}
+		runtime.conditions[declaration.ID] = &authRequirementCondition{
+			headers:  headers,
+			slots:    make(chan struct{}, declaration.MaxConcurrent),
+			evaluate: declaration.Evaluate,
+		}
+	}
 	return runtime, nil
+}
+
+// freezeAuthInputHeaders 冻结一个认证回调能读取的实际头名。
+//
+// 业务作用：条件与 provider 各自独立授予头部访问，禁止大小写别名扩张可读清单。
+// 参数说明:
+//   - declared：本回调显式需要的原头名。
+//
+// 返回：独立规范列表；超限或同名重复返回错误。
+func freezeAuthInputHeaders(declared []string) ([]string, error) {
+	if len(declared) > 16 {
+		return nil, ErrAuthProviderPolicy
+	}
+	headers := make([]string, 0, len(declared))
+	for _, field := range declared {
+		if len(field) > 128 || !httpguts.ValidHeaderFieldName(field) {
+			return nil, ErrAuthProviderPolicy
+		}
+		name := http.CanonicalHeaderKey(field)
+		if slices.Contains(headers, name) {
+			return nil, ErrAuthProviderPolicy
+		}
+		headers = append(headers, name)
+	}
+	return headers, nil
 }
 
 // validAuthProviderID 核对可出现在原静态目录的 provider 或认证方式名称。
@@ -220,6 +270,12 @@ func (runtime *AuthRuntime) Bind(route AuthRoute) (*AuthBinding, error) {
 		return nil, ErrAuthProviderPolicy
 	}
 	binding := &AuthBinding{route: route}
+	if route.ConditionID != "" {
+		binding.condition = runtime.conditions[route.ConditionID]
+		if binding.condition == nil {
+			return nil, ErrAuthProviderPolicy
+		}
+	}
 	if route.Requirement == AuthPublic && route.ProviderID == "" {
 		return binding, nil
 	}
@@ -270,9 +326,15 @@ func (binding *AuthBinding) Middleware(next http.Handler) (http.Handler, error) 
 			return
 		}
 		authenticated, allowed := binding.authenticate(writer, request)
-		if allowed {
-			next.ServeHTTP(writer, authenticated)
+		if !allowed {
+			return
 		}
+		// 从条件或 provider 取得身份后到实际业务之间仍沿原绝对期限。
+		if authenticationContextEnded(authenticated.Context()) {
+			writeAuthProviderProblem(writer, AuthBackend, binding.route.Errors)
+			return
+		}
+		next.ServeHTTP(writer, authenticated)
 	}), nil
 }
 
@@ -293,7 +355,20 @@ func (binding *AuthBinding) authenticate(output http.ResponseWriter, request *ht
 		writeAuthProviderProblem(output, AuthBackend, binding.route.Errors)
 		return nil, false
 	}
-	input, ok := binding.authInput(request)
+	requirement := binding.route.Requirement
+	if binding.condition != nil {
+		effective, failure := binding.condition.requirement(binding, request)
+		if failure != 0 {
+			// 条件没有取得新的身份裁决权时，立即拒绝，不能读取后续 provider 凭据。
+			writeAuthProviderProblem(output, failure, binding.route.Errors)
+			return nil, false
+		}
+		requirement = effective
+		if requirement == AuthPublic {
+			return withAnonymousAuthOutcome(request), true
+		}
+	}
+	input, ok := binding.authInput(request, binding.provider.headers)
 	if !ok {
 		writeAuthProviderProblem(output, AuthInvalid, binding.route.Errors)
 		return nil, false
@@ -314,11 +389,9 @@ func (binding *AuthBinding) authenticate(output http.ResponseWriter, request *ht
 		ctx = context.WithValue(ctx, authContextKindKey{}, result.outcome.kind)
 		return request.WithContext(ctx), true
 	case authProviderAnonymous:
-		if binding.route.Requirement == AuthOptional {
+		if requirement == AuthOptional {
 			// 当前适配器明确裁决匿名，不能携带另一身份来源的原主体进入业务。
-			ctx, _ = ContextWithVerifiedPrincipal(ctx, nil)
-			ctx = context.WithValue(ctx, authContextKindKey{}, "")
-			return request.WithContext(ctx), true
+			return withAnonymousAuthOutcome(request), true
 		}
 		writeAuthProviderProblem(output, AuthMissing, binding.route.Errors)
 	case authProviderShortCircuit:
@@ -334,19 +407,41 @@ func (binding *AuthBinding) authenticate(output http.ResponseWriter, request *ht
 	return nil, false
 }
 
+// withAnonymousAuthOutcome 为已明确裁决匿名的请求撤销此前的主体值。
+//
+// 业务作用：条件或 provider 选择匿名时，后续授权必须针对本次裁决执行。
+// 参数说明:
+//   - request：当前实际 HTTP 请求。
+//
+// 返回：保留原请求的派生值，只包含匿名主体和空认证方式。
+func withAnonymousAuthOutcome(request *http.Request) *http.Request {
+	ctx, _ := ContextWithVerifiedPrincipal(request.Context(), nil)
+	ctx = context.WithValue(ctx, authContextKindKey{}, "")
+	return request.WithContext(ctx)
+}
+
 // authInput 依据固定授权范围复制实际认证头。
 //
 // 业务作用：限制 provider 只读当前已匹配的原材料，拒绝歧义与超预算凭据，再开始实际访问。
 // 参数说明:
 //   - request：当前真实 HTTP 请求。
+//   - readableHeaders：当前条件或 provider 独立获准读取的头名。
 //
 // 返回：经过同一限制的只读视图，字段有冲突或超限时整个视图拒绝。
-func (binding *AuthBinding) authInput(request *http.Request) (AuthInput, bool) {
-	input := AuthInput{route: binding.route, path: request.URL.EscapedPath()}
-	if len(binding.provider.headers) != 0 {
-		input.headers = make(map[string][]string, len(binding.provider.headers))
+func (binding *AuthBinding) authInput(request *http.Request, readableHeaders []string) (AuthInput, bool) {
+	if request.URL == nil {
+		return AuthInput{}, false
 	}
-	for _, name := range binding.provider.headers {
+	trusted, _ := request.Context().Value(trustedCryptoIngressKey{}).(bool)
+	input := AuthInput{
+		route:   binding.route,
+		path:    request.URL.EscapedPath(),
+		trusted: trusted,
+	}
+	if len(readableHeaders) != 0 {
+		input.headers = make(map[string][]string, len(readableHeaders))
+	}
+	for _, name := range readableHeaders {
 		values, found, err := metadataHeader(request.Header, name, 16, MaxForwardedHeaderBytes)
 		if err != nil {
 			return AuthInput{}, false

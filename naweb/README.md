@@ -32,6 +32,8 @@
 
 显式匿名仅在可选路由继续，公共路由跳过提供方。缺失或无效凭据、账户禁用及后端失败按固定类别响应；Fore 兼容错误由路由显式选择。应用可生成有界明文短路响应，原链在授权和业务前结束。请求结束或达到期限时撤销迟到身份，适配器回调实际退出前仍占原来源的容量。
 
+通过 `AuthConditionRegistration` 注册可选身份条件，在静态路由用 `ConditionID` 指定。条件在提供方前执行，使用独立授权的请求头和原请求的受限视图。`TrustedIngress()` 读取宿主赋予的可信入口。必需身份可收窄为可选或公开，可选身份可收窄为公开。条件错误、超额或试图提高要求时停止当前请求。其实际执行及排干沿原请求持续。
+
 `Get(path, handler, options...)` 和 `Post` 构造 Route；`Register(router, routes...)` 安装。需要分阶段收集时用 `NewRegistry().Add(...)`，最后 `Mount(router)`。`TryRegister`、`TryAdd` 和 `TryMount` 返回错误，兼容入口对相同错误 panic。其它 HTTP 方法可直接构造 `Route`；方法名称规范为大写，必须已被 chi 支持，应用自定义方法应在所有装配之前完成 chi 的全局登记。
 
 `WithProduces` 设置响应媒体类型，`WithConsumes` 设置请求媒体类型约束；Post 默认要求 application/json。快捷构造器按全部 Option 的最终结果校验，拒绝 nil Option、空 handler、非法路径/方法或媒体声明；应在启动期间完成路由装配。

@@ -8,8 +8,11 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"nasa/nabudget"
 )
 
 const HTTPServerAddressResource = "http_server_address"
@@ -21,14 +24,15 @@ var (
 
 // HTTPServerOptions 声明独立 HTTP 服务所借用的授权目录和实际监听。
 type HTTPServerOptions struct {
-	Name               string
-	AuthorizationOwner string
-	Host               string
-	Port               uint16
-	ContextPath        string
-	MaxConnections     int
-	HandshakeTimeout   time.Duration
-	HTTP2              *HTTP2TransportOptions
+	Name                    string
+	AuthorizationOwner      string
+	Host                    string
+	Port                    uint16
+	ContextPath             string
+	MaxConnections          int
+	HandshakeTimeout        time.Duration
+	GracefulShutdownTimeout time.Duration
+	HTTP2                   *HTTP2TransportOptions
 }
 
 type applicationHTTPServerOwner struct {
@@ -44,6 +48,10 @@ type applicationHTTPServer struct {
 	listener *applicationHTTPListener
 	started  atomic.Bool
 	done     chan struct{}
+	work     *httpServerRequests
+	stopOnce sync.Once
+	forced   sync.Once
+	stopped  time.Time
 }
 
 // NewHTTPServerComponent 将一个明确选定的授权目录交给应用自有监听。
@@ -70,7 +78,8 @@ func NewHTTPServerComponent(options HTTPServerOptions) (Component, error) {
 		options.Name == options.AuthorizationOwner || !validHTTPServerHost(options.Host) ||
 		!validHTTPServerContextPath(options.ContextPath) ||
 		options.MaxConnections < 1 || options.MaxConnections > 4096 ||
-		options.HandshakeTimeout < time.Millisecond || options.HandshakeTimeout > time.Minute {
+		options.HandshakeTimeout < time.Millisecond || options.HandshakeTimeout > time.Minute ||
+		options.GracefulShutdownTimeout < 0 || options.GracefulShutdownTimeout > nabudget.MaxRequestDuration {
 		return Component{}, ErrHTTPServerOptions
 	}
 	owner := &applicationHTTPServerOwner{options: options}
@@ -122,10 +131,13 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(owner.http2 != nil)
 	bounded := newApplicationHTTPListener(listener, owner.options.MaxConnections, owner.http2 != nil)
+	work := &httpServerRequests{idle: make(chan struct{})}
 	server := &applicationHTTPServer{
 		listener: bounded,
 		server: &http.Server{
-			Handler:           mountHTTPServerContext(owner.options.ContextPath, borrowedHTTPAuthorization{gate: scope.gate, handler: handler}),
+			Handler: mountHTTPServerContext(owner.options.ContextPath, borrowedHTTPAuthorization{
+				gate: scope.gate, handler: handler, work: work,
+			}),
 			Protocols:         protocols,
 			HTTP2:             owner.http2,
 			MaxHeaderBytes:    owner.headers,
@@ -133,6 +145,7 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 			ConnState:         bounded.recordProtocolState,
 		},
 		done: make(chan struct{}),
+		work: work,
 	}
 	// 先接管真实监听责任，再发布地址。此后发布失败或启动取消都能关掉同一个套接字。
 	owner.live.Store(server)
@@ -214,9 +227,15 @@ func (owner *applicationHTTPServerOwner) stoppingServer() *applicationHTTPServer
 // 返回：同步撤销监听准入，原进行中的协议工作交给 drain 收取。
 func (owner *applicationHTTPServerOwner) stop() {
 	if server := owner.stoppingServer(); server != nil {
-		_ = server.listener.Close()
-		server.listener.closePending()
-		server.server.SetKeepAlivesEnabled(false)
+		server.stopOnce.Do(func() {
+			// 子期限从第一次撤权开始；后续重复等待不能延长原连接的关闭窗口。
+			server.stopped = time.Now()
+			server.work.seal()
+			_ = server.listener.Close()
+			// 未经协议处理的连接无需持有已摘流监听；已经接纳的活动连接保留原排干权。
+			server.listener.closeConnections(true)
+			server.server.SetKeepAlivesEnabled(false)
+		})
 	}
 }
 
@@ -232,28 +251,53 @@ func (owner *applicationHTTPServerOwner) drain(ctx context.Context) error {
 	if server == nil {
 		return nil
 	}
+	owner.stop()
+	transportCtx := ctx
+	cancel := func() {}
+	if timeout := owner.options.GracefulShutdownTimeout; timeout != 0 {
+		transportCtx, cancel = context.WithDeadline(ctx, server.stopped.Add(timeout))
+	}
+	defer cancel()
+	if err := server.drainTransport(transportCtx); err != nil {
+		if transportCtx.Err() == nil {
+			return err
+		}
+		// 原期限已到时撤销剩余连接的物理传输，仍须持有未退出的原 Go 请求。
+		server.forced.Do(func() {
+			server.listener.closeConnections(false)
+			applicationLogger.Warn("HTTP socket drain deadline reached", "operation", "http_server_transport_deadline")
+		})
+		if err := server.drainTransport(ctx); err != nil {
+			return err
+		}
+	}
+	return waitHTTPServerIdle(ctx, server.work.idle)
+}
+
+// drainTransport 验证 HTTP 引擎和所有物理 TCP 连接实际退出。
+//
+// 业务作用：标准引擎等待协议流，监听另持有接管后仍打开的连接，两份责任同时保留。
+// 参数说明:
+//   - ctx：应用或当前监听的原传输排干期限。
+//
+// 返回：实际传输全部关闭时为 nil，期限结束时交付原状态。
+func (server *applicationHTTPServer) drainTransport(ctx context.Context) error {
 	if err := server.server.Shutdown(ctx); err != nil {
 		return err
 	}
-	select {
-	case <-server.listener.idle:
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := waitHTTPServerIdle(ctx, server.listener.idle); err != nil {
+		return err
 	}
 	if !server.started.Load() {
 		return nil
 	}
-	select {
-	case <-server.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return waitHTTPServerIdle(ctx, server.done)
 }
 
 type borrowedHTTPAuthorization struct {
 	gate    *Gate
 	handler Handle[http.Handler]
+	work    *httpServerRequests
 }
 
 // ServeHTTP 在本应用仍接流时向准确授权 owner 借用实际请求处理能力。
@@ -265,10 +309,12 @@ type borrowedHTTPAuthorization struct {
 //
 // 返回：正常使用原授权处理链；未开放或资源不可用时返回固定 503。
 func (source borrowedHTTPAuthorization) ServeHTTP(output http.ResponseWriter, request *http.Request) {
-	if !source.gate.Ready() {
+	// 登记实际处理责任与全局撤权用同一门禁，防止在排干确认之后启动新的原资源借用。
+	if err := source.gate.Admit(source.work.admit); err != nil {
 		http.Error(output, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	defer source.work.release()
 	if err := source.handler.Use(request.Context(), func(handler http.Handler) error {
 		handler.ServeHTTP(output, request)
 		return nil

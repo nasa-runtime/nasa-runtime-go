@@ -110,16 +110,18 @@ func (listener *applicationHTTPListener) recordProtocolState(conn net.Conn, stat
 	listener.mu.Unlock()
 }
 
-// closePending 取消仍未取得请求处理资格的接入。
+// closeConnections 关闭一次已撤销准入的监听中待处置的物理连接。
 //
-// 业务作用：应用已经摘流，不等待慢请求头，自定义接管和活动响应仍留给原执行者排干。
-// 参数说明: 无。
-// 返回：同步关闭当前还没有进入处理的物理连接。
-func (listener *applicationHTTPListener) closePending() {
+// 业务作用：摘流先关闭慢请求头，原期限届满后才允许撤销活动和接管连接。
+// 参数说明:
+//   - pendingOnly：为 true 时只关闭未开始协议处理的连接。
+//
+// 返回：同步关闭符合当前停止条件的物理连接，锁外执行原套接字操作。
+func (listener *applicationHTTPListener) closeConnections(pendingOnly bool) {
 	listener.mu.Lock()
 	var pending []*ownedHTTPConnection
 	for conn, state := range listener.connections {
-		if state == http.StateNew {
+		if !pendingOnly || state == http.StateNew {
 			pending = append(pending, conn)
 		}
 	}

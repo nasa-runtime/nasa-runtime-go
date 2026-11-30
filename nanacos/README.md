@@ -15,6 +15,8 @@
 
 用 `NewProvider` 将显式服务别名绑定到同一个命名客户端，再交给 [`nadisc.NewConnection`](../nadisc/README.md) 共享查询。观察结果保留 Nacos Client OpenAPI 对该身份可见的健康、启用、权重及元数据。未绑定服务、鉴权拒绝或不完整应答会撤销旧路由资格。管理态可见性由 Nacos 权限和管理接口决定。
 
+`NewScopedProvider` 为同一个命名空间和分组中的每个服务别名独立选择 `ServiceBinding.Cluster`。留空表示读取该服务的全部集群。此范围只用于当前别名的读取，客户端的直接发现、注册和续约仍使用原固定集群。
+
 `Options.MaxInstances` 在过滤之前限制完整发现列表及首发管理列表，可设为 1 到 65536。零值沿用发现 1024 条、首发管理检查 4096 条。`MaxResponseBytes` 可为登录、命名和管理响应收紧宿主 HTTP 客户端的读取预算。响应或实例列表超限时不交付部分集合，也不据此确认可登记端点。
 
 ## 受管实例归属

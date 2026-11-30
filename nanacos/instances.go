@@ -199,7 +199,10 @@ func (c *Client) Deregister(ctx context.Context, service string, address netip.A
 // - service：未分组的逻辑服务名。
 // 返回：只交付健康、启用及正权重的独立实例列表。确认服务缺席返回空集。授权、传输和响应错误不产生实例集合。
 func (c *Client) Discover(ctx context.Context, service string) ([]Instance, error) {
-	observed, err := c.readInstances(ctx, service)
+	if c == nil {
+		return nil, ErrConfig
+	}
+	observed, err := c.readInstances(ctx, service, c.cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -216,12 +219,20 @@ func (c *Client) Discover(ctx context.Context, service string) ([]Instance, erro
 // 参数说明：
 // - ctx：当前读请求的期限和取消。
 // - service：原命名作用域内真实的未分组服务名。
+// - cluster：已冻结的集群范围，空值表示同一服务的全部集群。
 // 返回：协议成功时交付完整可见事实，权威无服务时为空。无权限、不完整或越界均不产生集合。
-func (c *Client) readInstances(ctx context.Context, service string) ([]observedInstance, error) {
+func (c *Client) readInstances(ctx context.Context, service, cluster string) ([]observedInstance, error) {
 	if c == nil || c.http == nil || !validName(service, 512) {
 		return nil, ErrConfig
 	}
-	data, err := c.call(ctx, http.MethodGet, "/list", c.scope(service))
+	values := c.scope(service)
+	if cluster == "" {
+		values.Del("clusterName")
+	} else {
+		values.Set("clusterName", cluster)
+	}
+	values.Set("healthyOnly", "false")
+	data, err := c.call(ctx, http.MethodGet, "/list", values)
 	if errors.Is(err, ErrServiceMissing) {
 		return []observedInstance{}, nil
 	}
@@ -241,7 +252,8 @@ func (c *Client) readInstances(ctx context.Context, service string) ([]observedI
 	instances := make([]observedInstance, 0, len(records))
 	for _, item := range records {
 		ip, err := netip.ParseAddr(item.IP)
-		if err != nil || !validAddress(ip, item.Port) || item.Cluster != c.cluster || item.Service != qualified ||
+		if err != nil || !validAddress(ip, item.Port) || !validName(item.Cluster, 128) ||
+			cluster != "" && item.Cluster != cluster || item.Service != qualified ||
 			item.Weight == nil || item.Enabled == nil || item.Healthy == nil || item.Ephemeral == nil || !validMetadata(item.Metadata) {
 			// 任一异常成员都可能隐藏原注册或挟带其它作用域，整份应答不构成路由证据。
 			return nil, ErrResponse

@@ -90,13 +90,20 @@ func (s *TaskSupervisor) runServiceTask(index int) {
 		return
 	case <-s.released:
 	}
+	name := s.tasks[index].Name
+	startupTransport := name == serviceGRPCName && s.startupGRPC || name == serviceGRPCRegistrationName && s.startupGRPCRegistration
+	activation := s.application.gate.Activation()
+	if startupTransport {
+		// 只唤醒构造时登记的框架监听与注册监督，用户任务继续等待共享业务开闸。
+		activation = s.application.gate.listening
+	}
 	select {
 	case <-s.ctx.Done():
 		normal = true
 		return
-	case <-s.application.gate.Activation():
+	case <-activation:
 	}
-	err = s.application.gate.Admit(func() error {
+	err = s.application.gate.admit(startupTransport, func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.stopped {

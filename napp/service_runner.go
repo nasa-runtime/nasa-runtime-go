@@ -195,6 +195,8 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 	owned = supervisor
 	if grpc != nil {
 		grpc.application = a
+		supervisor.startupGRPC = true
+		supervisor.startupGRPCRegistration = grpc.registration != nil
 	}
 	a.shutdownTasks = shutdownTasks
 	if shutdownTasks != nil {

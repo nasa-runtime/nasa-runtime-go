@@ -96,6 +96,9 @@ type TaskSupervisor struct {
 	finalizing        bool
 	closed            bool
 	observationFailed bool
+
+	startupGRPC             bool
+	startupGRPCRegistration bool
 }
 
 // NewService 业务作用：冻结组件和静态任务计划，把受管正文的真实排干放在全部依赖释放之前。

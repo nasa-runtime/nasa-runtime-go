@@ -189,9 +189,6 @@ func (runtime *DiscoveryRuntime) consulRegistration(file *ConsulHTTPRegistration
 // - ctx：本次应用启动的取消与期限，未设期限时沿用注册监督的缺省启动预算。
 // 返回：全部必需目标确认后为 nil；超时或原应用停止时返回失败。
 func (a *Application) waitDiscoveryStartup(ctx context.Context) error {
-	if len(a.discoveryStartup) == 0 {
-		return nil
-	}
 	if _, bounded := ctx.Deadline(); !bounded {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
@@ -206,7 +203,9 @@ func (a *Application) waitDiscoveryStartup(ctx context.Context) error {
 		}
 		// 同时复验全部必需目标。先完成的实例失权后，仍需重新确认才可交付应用启动成功。
 		if registry.discoveryStartupReady(a.discoveryStartup) {
-			return ctx.Err()
+			if err := a.publishStartupAdmission(ctx, registry); err != errDiscoveryStartupPending {
+				return err
+			}
 		}
 		select {
 		case <-a.discoveryChanged:
@@ -226,7 +225,15 @@ func (registry *ReadinessRegistry) discoveryStartupReady(names []string) bool {
 	}
 	registry.mu.RLock()
 	defer registry.mu.RUnlock()
-	now := time.Now()
+	return registry.discoveryStartupReadyLocked(names, time.Now())
+}
+
+// discoveryStartupReadyLocked 业务作用：在发布业务准入时以同一单调时刻复验本代全部目标。
+// 参数说明：
+// - names：装配时冻结的必需注册名称。
+// - now：锁内取得的本次证据时刻。
+// 返回：历史确认和当前健康同时成立时为 true。调用者持有原目录锁。
+func (registry *ReadinessRegistry) discoveryStartupReadyLocked(names []string, now time.Time) bool {
 	for _, name := range names {
 		for _, dependency := range []string{discoveryStartupPrefix + name, discoveryRegistrationPrefix + name} {
 			index, exists := registry.byName[dependency]

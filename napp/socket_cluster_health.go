@@ -20,6 +20,8 @@ func registerSocketHealth(app *Application, scope *Scope) (ReadinessContributor,
 	if err != nil {
 		return ReadinessContributor{}, err
 	}
+	// 集群广播循环随业务监听同时激活，其首次证据不能被用来阻塞框架启动期的注册探针。
+	contributors[0].markStartupOutput()
 	return contributors[0], nil
 }
 

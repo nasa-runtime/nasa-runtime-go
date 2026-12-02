@@ -105,7 +105,7 @@ schema_registries:
 
 统一发现中的 Nacos 注册通过同一配置的显式文件计划装配。HTTP 使用 `DiscoveryEligibilityPlan.NacosHTTPRegistration`，内置 gRPC 使用 `DiscoveryEligibilityPlan.NacosGRPCRegistration` 与 `ServiceOptions.NacosGRPCRegistration`。同一份发现声明中的发布者共用一个资格目录。缺少对应发布者、监听或匹配资格时拒绝装配。
 
-`startup_required` 目标需要注册中心确认实际实例健康，应用才交付启动成功。`readiness_critical` 目标的远端证据失效时，应用及时撤销就绪。停机先停止续报并注销原实例，再释放自动装配的 Consul 注册使用的发现传输池。Consul agent 完成注销后，其目录按 Consul 自身的同步机制更新。
+所有 `startup_required` 目标必须同时具有有效的远端健康证据，应用才开放业务并完成启动。等待期间，受管监听可响应框架资格探针和健康探针，`/readyz` 返回 503，业务准入保持关闭。启动成功后，`readiness_critical` 决定各目标失效是否撤销应用就绪。停机先停止续报并注销原实例，再释放自动装配的 Consul 注册使用的发现传输池。Consul agent 完成注销后，其目录按 Consul 自身的同步机制更新。
 
 `discovery.limits` 可设置 `max_connections`、`max_registrations`、`max_service_watches_per_connection`、`max_parallel_operations`、`max_watch_streams`、`max_transport_tasks`、`max_instances_per_service`、`max_total_instances` 和 `max_snapshot_bytes`。查询、传输和监听容量由全部连接共享，旧快照被宿主保留时继续计入实例和字节容量。停止时一次撤回全部连接的新访问资格，再等待实际任务结束。
 

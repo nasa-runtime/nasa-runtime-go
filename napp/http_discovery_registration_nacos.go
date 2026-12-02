@@ -273,7 +273,7 @@ func (owner *nacosRegistrationOwner) run(live *nacosRegistrationRun, startupDead
 	case <-live.life.Done():
 		completed = true
 		return
-	case <-app.gate.Activation():
+	case <-app.gate.listening:
 	}
 	err := owner.maintain(live, startupDeadline)
 	completed = true

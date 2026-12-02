@@ -582,10 +582,7 @@ func (o *authorizationComponent) drain(ctx context.Context) error {
 // 返回：未就绪、停止或失效时固定503；已受理请求连同全部defer和同步日志退出前保留组件依赖。
 func (r managedAuthorizationRoute) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	o := r.owner
-	path := request.URL.EscapedPath()
-	health := o.governance != nil && o.governance.health && reservedHealthPath(path)
-	_, discovery := discoveryEligibilityParameter(path)
-	if health || o.options.DiscoveryEligibilityOwner != "" && discovery {
+	if o.isFrameworkProbe(request.URL.EscapedPath()) {
 		if endpoint := o.endpoint.Load(); endpoint != nil {
 			// 摘流后仍允许观察就绪；不向该请求授予业务依赖或目录访问权。
 			if request.Method != http.MethodGet && request.Method != http.MethodHead {
@@ -623,6 +620,21 @@ func (r managedAuthorizationRoute) ServeHTTP(writer http.ResponseWriter, request
 		}
 	}
 	endpoint.entry.ServeHTTP(writer, request)
+}
+
+// isFrameworkProbe 业务作用：只识别由原授权组件实际保留的框架探针，防止抢占业务门禁。
+// 参数说明：
+// - path：已移除实际监听挂载前缀的转义路径。
+// 返回：本授权组件独占该探针路径时为 true，无托管授权目录时为 false。
+func (o *authorizationComponent) isFrameworkProbe(path string) bool {
+	if o == nil {
+		return false
+	}
+	if o.governance != nil && o.governance.health && reservedHealthPath(path) {
+		return true
+	}
+	_, discovery := discoveryEligibilityParameter(path)
+	return o.options.DiscoveryEligibilityOwner != "" && discovery
 }
 
 // beginCall 业务作用：把HTTP与文档实际调用统一登记到原共享准入和组件责任，不在控制锁内执行正文或日志。

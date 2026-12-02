@@ -107,6 +107,7 @@ func (h *serviceGRPC) assemble(components []Component, tasks []ManagedTask, read
 			registry: readiness,
 			index:    readiness.byName[serviceGRPCRegistrationName],
 		}
+		registry.readiness.markStartupOutput()
 		tasks = append(tasks, ManagedTask{
 			Name: serviceGRPCRegistrationName,
 			Role: CriticalTask,
@@ -150,7 +151,7 @@ func (h *serviceGRPC) run(ctx context.Context) (err error) {
 		}
 	}()
 	if err := node.Activate(ctx); err != nil {
-		if ctx.Err() != nil || !h.application.gate.Ready() {
+		if ctx.Err() != nil || !h.application.gate.transportReady() {
 			return context.Canceled
 		}
 		return err
@@ -189,7 +190,7 @@ func (h *serviceGRPC) run(ctx context.Context) (err error) {
 		}
 		break
 	}
-	if ctx.Err() != nil || !h.application.gate.Ready() {
+	if ctx.Err() != nil || !h.application.gate.transportReady() {
 		h.stopAdmission()
 		return context.Canceled
 	}

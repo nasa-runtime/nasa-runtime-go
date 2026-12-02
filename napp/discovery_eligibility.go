@@ -133,7 +133,7 @@ func (source *DiscoveryEligibility) admit(registration string, submit func() err
 	if !source.declares(registration) {
 		return ErrDiscoveryEligibility
 	}
-	return source.app.admitReadyExcept(ReadinessContributor{}, source.owner, submit)
+	return source.app.admitWithReadiness(true, ReadinessContributor{}, source.owner, submit)
 }
 
 // registerDiscoveryReadiness 为原发现组件批量登记远端注册证据。
@@ -178,10 +178,12 @@ func registerDiscoveryReadiness(app *Application, scope *Scope, managed map[stri
 		target := &discoveryRegistrationSignals{policy: managed[name]}
 		if target.policy.StartupRequired {
 			target.startup = contributors[0]
+			target.startup.markStartupOutput()
 			target.changed = app.discoveryChanged
 			contributors = contributors[1:]
 		}
 		target.observation = contributors[0]
+		target.observation.markStartupOutput()
 		contributors = contributors[1:]
 		signals[name] = target
 	}

@@ -86,21 +86,22 @@ func (a *Application) Admit(accept func() error) (err error) {
 // - accept：已校验的短本地受理动作，不得执行 I/O 或重入应用及关联目录。
 // 返回：门禁拒绝或动作的原结果；锁内不执行日志。
 func (a *Application) admitReady(accept func() error) error {
-	return a.admitReadyExcept(ReadinessContributor{}, "", accept)
+	return a.admitWithReadiness(false, ReadinessContributor{}, "", accept)
 }
 
-// admitReadyExcept 业务作用：允许产生就绪证据的原宿主复验其它依赖，避免外部确认与本地资格互相等待。
+// admitWithReadiness 业务作用：根据原调用权威复验本应用的准入及依赖，支持由框架产生外部注册证据。
 // 参数说明：
+// - transport：仅原框架注册探针可以使用尚未开放业务时的传输资格。
 // - excluded：本代应用内建的唯一证据贡献者，空值表示复验全部依赖。
 // - component：允许排除其外部确认的原组件名；空值不排除组件。
 // - accept：短本地受理动作，不执行 I/O 或重入应用及目录。
 // 返回：应用开放且其它全部关键证据成立时执行动作，否则拒绝。
-func (a *Application) admitReadyExcept(excluded ReadinessContributor, component string, accept func() error) error {
+func (a *Application) admitWithReadiness(transport bool, excluded ReadinessContributor, component string, accept func() error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// 目录绑定与受理共用应用锁，不能在等待Gate期间继续使用绑定前取得的空目录快照。
 	registry, hosted := a.readiness, a.initializerReadiness
-	return a.gate.Admit(func() error {
+	return a.gate.admit(transport, func() error {
 		if registry != nil {
 			registry.mu.RLock()
 			defer registry.mu.RUnlock()
@@ -115,7 +116,9 @@ func (a *Application) admitReadyExcept(excluded ReadinessContributor, component 
 		if hosted != nil && excluded.registry == hosted {
 			skip = excluded.index
 		}
-		if registry != nil && !registry.readinessReadyLocked(now, -1, component) || hosted != nil && !hosted.readinessReadyLocked(now, skip, component) {
+		bootstrapping := transport && !a.gate.open
+		if registry != nil && !registry.readinessReadyLocked(now, -1, component, bootstrapping) ||
+			hosted != nil && !hosted.readinessReadyLocked(now, skip, component, bootstrapping) {
 			return ErrDependenciesNotReady
 		}
 		return accept()
@@ -128,7 +131,7 @@ func (a *Application) admitReadyExcept(excluded ReadinessContributor, component 
 func (r *ReadinessRegistry) readinessReady() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.readinessReadyLocked(time.Now(), -1, "")
+	return r.readinessReadyLocked(time.Now(), -1, "", false)
 }
 
 // readinessReadyLocked 业务作用：让就绪观察与业务受理共享同一证据计算，不用发布者最后一次布尔值替代期限复验。
@@ -136,13 +139,18 @@ func (r *ReadinessRegistry) readinessReady() bool {
 // - now：持有目录锁时取得的单调时刻。
 // - skip：唯一允许为自身生成证据的内建项，负数表示不跳过。
 // - component：仅在本地资格观察时排除自身外部确认用的组件名。
+// - bootstrapping：仅框架启动探针可以跳过需要本次发布或业务开闸才能产生的证据。
 // 返回：不存在关键Unknown或NotReady时true；调用者负责持有目录读锁或写锁。
-func (r *ReadinessRegistry) readinessReadyLocked(now time.Time, skip int, component string) bool {
+func (r *ReadinessRegistry) readinessReadyLocked(now time.Time, skip int, component string, bootstrapping bool) bool {
 	for index := range r.entries {
 		if index == skip {
 			continue
 		}
 		entry := r.entries[index]
+		if bootstrapping && entry.startupOutput {
+			// 启动探针不等待由自己、其它注册或尚未开放的业务循环产生的证据，避免相互等待。
+			continue
+		}
 		if component != "" && entry.definition.Component == component {
 			// 注册中心的确认依赖同一资格探针，读取本地资格时先跳过该确认以解除反馈循环。
 			continue
@@ -153,4 +161,13 @@ func (r *ReadinessRegistry) readinessReadyLocked(now time.Time, skip int, compon
 		}
 	}
 	return true
+}
+
+// markStartupOutput 业务作用：标记框架启动探针需要产生或必须等业务开闸才能产生的原证据。
+// 参数说明: 无。
+// 返回：登记完成。公开就绪和业务准入仍按原策略使用该证据。
+func (c ReadinessContributor) markStartupOutput() {
+	c.registry.mu.Lock()
+	defer c.registry.mu.Unlock()
+	c.registry.entries[c.index].startupOutput = true
 }

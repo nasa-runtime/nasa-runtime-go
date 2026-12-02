@@ -100,7 +100,7 @@ func (r *serviceGRPCRegistration) monitorRegistration(ctx context.Context, regis
 // - ctx：当前实际提供者工作所属的生命周期或轮次预算。
 // 返回：预算有效且全局仍接流时为 true。已授权的实际调用必须继续由原任务等待。
 func (r *serviceGRPCRegistration) registrationActive(ctx context.Context) bool {
-	return ctx.Err() == nil && r.grpc.application.gate.Ready()
+	return ctx.Err() == nil && r.grpc.application.gate.transportReady()
 }
 
 // observeHealthRound 业务作用：把原成员健康查询转换为共享就绪证据，区分确认缺席和查询失败。

@@ -150,6 +150,7 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	}
 	var manifest []HTTPServerRouteInfo
 	var discoveryOwner string
+	var authorization *authorizationComponent
 	// 先核对借来的实际授权目录，再占用套接字，避免错误外部地址取得同一条策略的接流资格。
 	if err := handler.Use(ctx, func(entry http.Handler) error {
 		boundary, _ := entry.(managedAuthorizationRoute)
@@ -157,6 +158,7 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 			return err
 		}
 		manifest = boundary.serverRouteManifest()
+		authorization = boundary.owner
 		if boundary.owner != nil {
 			discoveryOwner = boundary.owner.options.DiscoveryEligibilityOwner
 		}
@@ -173,7 +175,10 @@ func (owner *applicationHTTPServerOwner) prepare(ctx context.Context, scope *Sco
 	bounded := newApplicationHTTPListener(listener, owner.options.MaxConnections, owner.http2 != nil, owner.options.MaxConnectionAge != 0, counters)
 	work := &httpServerRequests{idle: make(chan struct{})}
 	requests := mountHTTPServerContext(owner.options.ContextPath, borrowedHTTPAuthorization{
-		gate: scope.gate, handler: handler, work: work,
+		gate:          scope.gate,
+		handler:       handler,
+		work:          work,
+		authorization: authorization,
 	})
 	observed := counters.observeRequest(requests)
 	newEngine := func(framed bool) httpListenerEngine {
@@ -276,7 +281,7 @@ func (owner *applicationHTTPServerOwner) start(ctx context.Context) error {
 	return nil
 }
 
-// run 在全应用开放后启动本次真实监听循环。
+// run 在全应用授权框架传输后启动本次真实监听循环。
 //
 // 业务作用：启动和停机同时发生时复验原权威，运行期意外失去监听应撤销本应用准入。
 // 参数说明:
@@ -288,9 +293,9 @@ func (server *applicationHTTPServer) run(app *Application) {
 	select {
 	case <-app.Stopping():
 		return
-	case <-app.gate.Activation():
+	case <-app.gate.listening:
 	}
-	if !app.gate.Ready() {
+	if !app.gate.transportReady() {
 		return
 	}
 	var err error
@@ -419,9 +424,10 @@ func (server *applicationHTTPServer) drainTransport(ctx context.Context) error {
 }
 
 type borrowedHTTPAuthorization struct {
-	gate    *Gate
-	handler Handle[http.Handler]
-	work    *httpServerRequests
+	gate          *Gate
+	handler       Handle[http.Handler]
+	work          *httpServerRequests
+	authorization *authorizationComponent
 }
 
 // ServeHTTP 在本应用仍接流时向准确授权 owner 借用实际请求处理能力。
@@ -434,7 +440,9 @@ type borrowedHTTPAuthorization struct {
 // 返回：正常使用原授权处理链；未开放或资源不可用时返回固定 503。
 func (source borrowedHTTPAuthorization) ServeHTTP(output http.ResponseWriter, request *http.Request) {
 	// 登记实际处理责任与全局撤权用同一门禁，防止在排干确认之后启动新的原资源借用。
-	if err := source.gate.Admit(source.work.admit); err != nil {
+	// 启动期间只有原授权组件保留的框架探针可以借用监听，业务和替代处理器继续等待开闸。
+	probe := source.authorization.isFrameworkProbe(request.URL.EscapedPath())
+	if err := source.gate.admit(probe, source.work.admit); err != nil {
 		http.Error(output, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}

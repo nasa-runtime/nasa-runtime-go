@@ -28,6 +28,8 @@ type Gate struct {
 	open      bool
 	closed    bool
 	activated chan struct{}
+	transport bool
+	listening chan struct{}
 	revision  uint64
 	logger    *slog.Logger
 	terminal  atomic.Uint32
@@ -38,16 +40,34 @@ type Gate struct {
 // - accept：非阻塞受理动作，不得执行业务正文、I/O 或再次获取本 Gate。
 // 返回：关闭或尚未就绪时拒绝；否则返回受理动作的结果。
 func (g *Gate) Admit(accept func() error) error {
+	return g.admit(false, accept)
+}
+
+// admit 业务作用：同步本地受理与停止，只给框架内部监听和注册探针使用启动期传输资格。
+// 参数说明：
+// - transport：调用者持有框架控制面身份时允许在业务开放前使用传输。
+// - accept：在门禁锁内完成的短受理动作。
+// 返回：原资格仍有效时执行动作，尚未开放或停止时拒绝。
+func (g *Gate) admit(transport bool, accept func() error) error {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	// 停机在同一门禁上撤销新业务资格，避免组件依次停止期间继续受理。
 	if g.closed {
 		return ErrClosed
 	}
-	if !g.open {
+	if !g.open && !(transport && g.transport) {
 		return ErrNotReady
 	}
 	return accept()
+}
+
+// transportReady 业务作用：观察框架持有的实际启动探测资格，供监听和注册监督复验。
+// 参数说明: 无。
+// 返回：内部传输已授权且应用仍未停止时为 true。
+func (g *Gate) transportReady() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.transport && !g.closed
 }
 
 // Ready 业务作用：提供当前生命周期准入状态，不检查动态依赖或授予稍后操作的永久权限。
@@ -66,15 +86,36 @@ func (g *Gate) Activation() <-chan struct{} {
 	return g.activated
 }
 
-// publishActivation 业务作用：在宿主与关键连接共同确认启动资格时原子发布共享准入。
+// enableTransport 业务作用：让实际监听与注册监督生成必要证据，启动阶段仍关闭业务入口。
 // 参数说明: 无。
-// 返回：成功时返回观察序号并唤醒等待开放的循环；owner 已关闭时拒绝。本方法仅更新内存。
-func (g *Gate) publishActivation() (uint64, error) {
+// 返回：启动探测获准时为 nil，停止后拒绝。函数只发布内存状态和内部通知。
+func (g *Gate) enableTransport() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.enableTransportLocked()
+}
+
+// enableTransportLocked 业务作用：在同一生命周期锁内发布一次框架传输权限。
+// 参数说明: 无。
+// 返回：第一次授权时唤醒框架监听和监督，停止时拒绝。调用者持有门禁写锁。
+func (g *Gate) enableTransportLocked() error {
 	if g.closed {
-		// 停止先取得保护后，迟到的依赖无法再次开放原应用。
-		return 0, ErrClosed
+		// 停止先撤销控制面和业务权限，迟到的启动不得重新开启传输。
+		return ErrClosed
+	}
+	if !g.transport {
+		g.transport = true
+		close(g.listening)
+	}
+	return nil
+}
+
+// publishActivationLocked 业务作用：在宿主及全部必需外部证据共同成立时发布业务准入。
+// 参数说明: 无。
+// 返回：成功时交付观测序号并唤醒业务循环。调用者持有门禁写锁及相应证据保护。
+func (g *Gate) publishActivationLocked() (uint64, error) {
+	if err := g.enableTransportLocked(); err != nil {
+		return 0, err
 	}
 	// 开放状态和通知使用同一把锁发布，收到通知的消费者才能取得同代业务资格。
 	g.open = true
@@ -263,6 +304,7 @@ func New(components ...Component) (application *Application, result error) {
 		plan: plan,
 		gate: &Gate{
 			activated: make(chan struct{}),
+			listening: make(chan struct{}),
 			logger:    logger,
 		},
 		directory: &directory{
@@ -420,11 +462,14 @@ func (a *Application) startPlan(ctx context.Context) error {
 			return err
 		}
 	}
-	// 所有可失败步骤完成后再发布业务资格；关闭若先到达，旧应用不能再次开放。
-	if err := a.publishStartupAdmission(ctx); err != nil {
-		return err
+	if len(a.discoveryStartup) != 0 {
+		// 启动探测需要真实监听，但必需注册的当前证据齐备前只授予框架传输权。
+		if err := a.gate.enableTransport(); err != nil {
+			return err
+		}
+		return a.waitDiscoveryStartup(ctx)
 	}
-	return a.waitDiscoveryStartup(ctx)
+	return a.publishStartupAdmission(ctx, nil)
 }
 
 // Shutdown 业务作用：先撤销全局准入，再持续排干和关闭；多次调用可观察同一关闭责任。

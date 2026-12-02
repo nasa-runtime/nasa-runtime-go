@@ -137,7 +137,7 @@ func (r *serviceGRPCRegistration) run(ctx context.Context) (err error) {
 	node := r.grpc.node.Load()
 	endpoint, available := node.DiscoveryEndpoint()
 	if !available {
-		if !app.gate.Ready() {
+		if !app.gate.transportReady() {
 			return context.Canceled
 		}
 		return ErrGRPCRegistration
@@ -187,12 +187,12 @@ func (r *serviceGRPCRegistration) run(ctx context.Context) (err error) {
 	registrationDeadline := startup.Err()
 	cancel()
 	if result != nil || registrationDeadline != nil {
-		if !app.gate.Ready() && registrationDeadline != context.DeadlineExceeded {
+		if !app.gate.transportReady() && registrationDeadline != context.DeadlineExceeded {
 			return context.Canceled
 		}
 		return errors.Join(ErrGRPCRegistration, registrationDeadline)
 	}
-	if !app.gate.Ready() {
+	if !app.gate.transportReady() {
 		return context.Canceled
 	}
 	if r.consul != nil {
@@ -223,7 +223,7 @@ func (r *serviceGRPCRegistration) failStartup(cause error) {
 	app := r.grpc.application
 	app.stopControl.Lock()
 	defer app.stopControl.Unlock()
-	if !app.gate.Ready() {
+	if !app.gate.transportReady() {
 		return
 	}
 	// 应答缺失不能证明注册未生效，必须先关门和冻结停机期限，再允许原任务摘流。

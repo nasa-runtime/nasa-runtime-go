@@ -383,7 +383,7 @@ func (owner *consulHTTPRegistrationOwner) run(live *consulHTTPRegistrationRuntim
 	case <-live.life.Done():
 		completed = true
 		return
-	case <-app.gate.Activation():
+	case <-app.gate.listening:
 	}
 	err := owner.maintain(live, startupDeadline)
 	completed = true

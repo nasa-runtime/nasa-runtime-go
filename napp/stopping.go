@@ -28,6 +28,7 @@ func (g *Gate) protect() (bool, uint64) {
 	changed := !g.closed
 	g.closed = true
 	g.open = false
+	g.transport = false
 	if changed {
 		g.revision++
 	}

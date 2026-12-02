@@ -5,6 +5,8 @@ import (
 	"errors"
 	"maps"
 	"strings"
+	"sync"
+	"time"
 
 	"nasa/nabase/httpclient"
 	"nasa/nanacos"
@@ -30,8 +32,18 @@ type NacosGRPCRegistrationPlan struct {
 
 type serviceNacosGRPCRegistration struct {
 	nacosRegistrationOwner
-	grpc   *serviceGRPC
-	source *DiscoveryEligibility
+	grpc       *serviceGRPC
+	source     *DiscoveryEligibility
+	retired    chan struct{}
+	retireOnce sync.Once
+	watchStop  sync.Once
+}
+
+// shutdownReserve 业务作用：让全局预检和监听摘流使用同一份 Nacos 注销预算。
+// 参数说明: 无。
+// 返回：至少三秒。声明需要更长注销期限时预留完整配置时长。
+func (plan *NacosGRPCRegistrationPlan) shutdownReserve() time.Duration {
+	return max(grpcRegistrationStopBudget, plan.options.DeregisterTimeout)
 }
 
 // NacosGRPCRegistration 业务作用：解析同一启动代中属于内置 gRPC 监听的 Nacos 注册。
@@ -121,8 +133,10 @@ func (plan *NacosGRPCRegistrationPlan) component(grpc *serviceGRPC) Component {
 				residue: ErrNacosGRPCRegistrationResidual,
 			},
 		},
-		grpc: grpc,
+		grpc:    grpc,
+		retired: make(chan struct{}),
 	}
+	grpc.nacosOwner = owner
 	return Component{
 		Name:          plan.options.Name,
 		Dependencies:  []string{serviceGRPCName, plan.options.DiscoveryEligibilityOwner},
@@ -131,6 +145,41 @@ func (plan *NacosGRPCRegistrationPlan) component(grpc *serviceGRPC) Component {
 		StopAdmission: owner.stop,
 		Drain:         owner.drain,
 	}
+}
+
+// stopBeforeTransport 业务作用：让原 Nacos 实例先摘流，再向已有客户端开始监听器排干。
+// 参数说明: 无。
+// 返回：监督器已启动时异步等待实际注销或子预算。启动未发生时可立即排干监听。
+func (owner *serviceNacosGRPCRegistration) stopBeforeTransport() bool {
+	live := owner.live.Load()
+	if live == nil || !live.started.Load() {
+		return false
+	}
+	owner.stop()
+	owner.watchStop.Do(func() {
+		ctx, cancel := context.WithTimeout(owner.grpc.application.shutdownContext(), owner.grpc.nacos.shutdownReserve())
+		go func() {
+			defer cancel()
+			// 注册中心失联不能让监听长期保持开放，等待只消耗预检为摘流留出的时间。
+			select {
+			case <-owner.retired:
+			case <-ctx.Done():
+			}
+			owner.grpc.stopTransport()
+		}()
+	})
+	return true
+}
+
+// drain 业务作用：完成独占 Nacos 实例的原摘流动作，随后交还监听停机的顺序控制。
+// 参数说明：
+// - ctx：当前应用的绝对停机期限。
+// 返回：原提供者清理结果。监听可开始排干，失败时应用仍保留原资源责任。
+func (owner *serviceNacosGRPCRegistration) drain(ctx context.Context) error {
+	defer owner.retireOnce.Do(func() {
+		close(owner.retired)
+	})
+	return owner.nacosRegistrationOwner.drain(ctx)
 }
 
 // prepare 业务作用：准备实际监听之前，确认当前应用有权使用原声明的独立本地资格。

@@ -17,9 +17,13 @@ const (
 	grpcHealthCheckPeriod    = time.Second
 	grpcAcceptStallThreshold = time.Second
 	grpcAcceptProbeTimeout   = 100 * time.Millisecond
+	grpcShutdownTailBudget   = 2 * time.Second
 )
 
-var ErrGRPCTLSCertificateExpired = errors.New("napp: gRPC TLS certificate expired")
+var (
+	ErrGRPCTLSCertificateExpired = errors.New("napp: gRPC TLS certificate expired")
+	ErrGRPCShutdownBudget        = errors.New("napp: shutdown timeout is below the gRPC shutdown requirement")
+)
 
 type serviceGRPC struct {
 	application  *Application
@@ -27,6 +31,7 @@ type serviceGRPC struct {
 	registry     *nagrpc.ServerRegistry
 	registration *serviceGRPCRegistration
 	nacos        *NacosGRPCRegistrationPlan
+	nacosOwner   *serviceNacosGRPCRegistration
 	usesTLS      bool
 	readiness    ReadinessContributor
 	certificate  ReadinessContributor
@@ -258,6 +263,9 @@ func (h *serviceGRPC) observeTLSCertificate(node *nagrpc.Server) error {
 // 返回：触发实际排干并应用已经登记的全局期限；尚未绑定或已经停止时不产生额外动作。
 func (h *serviceGRPC) stopAdmission() {
 	if h.registration != nil && h.registration.stopBeforeTransport() {
+		return
+	}
+	if h.nacosOwner != nil && h.nacosOwner.stopBeforeTransport() {
 		return
 	}
 	h.stopTransport()

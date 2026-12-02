@@ -132,6 +132,16 @@ func NewServerPlan(config ServerConfig, services ...Service) (*ServerPlan, error
 	return registry.Seal()
 }
 
+// DrainTimeout 业务作用：向持有者报告绑定前已冻结的监听排干预算，供应用核对共享停机期限。
+// 参数说明: 无。
+// 返回：有效计划的完整排干时长，空计划返回零。
+func (p *ServerPlan) DrainTimeout() time.Duration {
+	if p == nil || p.state == nil {
+		return 0
+	}
+	return p.state.config.DrainTimeout
+}
+
 // freezeServerConfig 业务作用：固定监听器预算、TLS 模式和调用方配置，允许服务身份在同一启动窗口稍后登记。
 // 参数说明：
 // - config：原监听器配置；调用方在复制完成前保持方法策略稳定。

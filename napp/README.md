@@ -1050,6 +1050,8 @@ Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或�
 
 `grpc.authority` 可声明发现客户端验证的 DNS 名或 IP。应用和监听器都具备当前服务资格时，`GRPCDiscoveryEndpoint()` 交付用于注册的端点快照。注册提供者使用监听器实际端口，通配绑定时应按自身网络范围选择对外可达地址。
 
+`ServiceOptions.ShutdownTimeout` 至少覆盖 gRPC 监听的 `DrainTimeout` 和 2 秒应用收尾时间。使用注册提供者时再预留 3 秒摘流，内置 Nacos 注册按 3 秒和声明的注销时长中的较大值预留。显式预算不足时构造运行器即返回 `ErrGRPCShutdownBudget`。省略时取 30 秒与最低要求中的较大值。实际排干仍受应用首次停止时固定的绝对期限约束。
+
 `ServiceOptions.GRPCRegistration` 可以把实际 gRPC 端点交给注册提供者。注册使用原启动剩余期限，收到确认后发布 `napp.grpc.registration` 就绪。未配置 `AdvertiseHost` 时使用实际绑定的具体地址。通配监听需要指定对外主机。停机先撤销应用的新 RPC 资格，再在全局剩余期限和 3 秒中的较早期限内摘流。摘流操作退出或其期限耗尽后停止监听。注册应答缺失时仍尝试按同一实例摘流。
 
 设置 `GRPCRegistrationOptions.Health` 后，注册提供者须同时实现 `GRPCRegistrationHealthProvider`。默认每轮结束后等待 5 秒再回查，单轮期限为 3 秒。确认实例缺席时默认标记降级，启用 `Critical` 时暂停新 RPC。查询失败标记探测降级，下一次成功可重新确认就绪。回查只观察注册事实。停机取消回查，等原调用退出后注销同一实例。

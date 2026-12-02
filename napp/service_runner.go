@@ -18,7 +18,7 @@ var (
 	ErrServicePending     = errors.New("napp: service resources remain pending")
 )
 
-// ServiceOptions 的零值使用30秒启动预算与首次停止起算的30秒共享停机预算，最大均为365天。
+// ServiceOptions 的零值使用 30 秒启动预算与共享停机预算。gRPC 停机需要时自动补足默认停机预算。
 // 启动期限撤销业务资格，但仍保留真实启动回调、任务和日志责任。
 type ServiceOptions struct {
 	UserHook              func(context.Context, *ServiceHook) error // 在显式资源Prepare前登记有限计划及业务资源，使用原启动预算。
@@ -72,7 +72,7 @@ type ServiceRunner struct {
 // - components：显式组件，沿NewService的1024个输入及16384条依赖边边界。
 // - initializers：最多256个静态初始化项，非空时占用一个组件名额。
 // - tasks：最多256个明确角色的受管任务，正文必须等待自身派生工作。
-// - options：可选业务登记窗口、通知、gRPC 监听及两种互斥的注册策略，以及独立启动和共享停机预算。零值采用默认预算。
+// - options：可选业务登记窗口、通知、gRPC 监听及两种互斥的注册策略，以及独立启动和共享停机预算。零值采用默认预算，显式停机预算必须覆盖已声明的 gRPC 关闭阶段。
 // 返回：尚未执行回调的运行器；非法计划拒绝，不监听系统信号或初始化全局日志。
 func NewServiceRunner(components []Component, initializers []Initializer, tasks []ManagedTask, options ServiceOptions) (runner *ServiceRunner, err error) {
 	var owned *TaskSupervisor
@@ -92,9 +92,6 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 	if options.StartupTimeout == 0 {
 		options.StartupTimeout = 30 * time.Second
 	}
-	if options.ShutdownTimeout == 0 {
-		options.ShutdownTimeout = 30 * time.Second
-	}
 	if options.Notifications != nil {
 		if options.Notifications.state == nil {
 			return nil, ErrNotificationConfigInvalid
@@ -104,10 +101,12 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 		options.Notifications = &plan
 	}
 	var grpc *serviceGRPC
+	var grpcDrain time.Duration
 	if options.GRPC != nil {
 		if _, err := options.GRPC.ManagedMemoryBytes(); err != nil {
 			return nil, errors.Join(ErrServicePlan, err)
 		}
+		grpcDrain = options.GRPC.DrainTimeout()
 		grpc = &serviceGRPC{
 			plan:    *options.GRPC,
 			usesTLS: options.GRPC.UsesTLS(),
@@ -122,6 +121,7 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 		if err != nil {
 			return nil, errors.Join(ErrServicePlan, err)
 		}
+		grpcDrain = options.GRPCConfig.DrainTimeout
 		grpc = &serviceGRPC{
 			registry: registry,
 			usesTLS:  options.GRPCConfig.UsesTLS(),
@@ -152,6 +152,22 @@ func NewServiceRunner(components []Component, initializers []Initializer, tasks 
 		}
 		grpc.registration = registration
 		options.GRPCRegistration = nil
+	}
+	var minimumShutdown time.Duration
+	if grpc != nil {
+		minimumShutdown = grpcDrain + grpcShutdownTailBudget
+		if grpc.registration != nil {
+			minimumShutdown += grpcRegistrationStopBudget
+		}
+		if grpc.nacos != nil {
+			minimumShutdown += grpc.nacos.shutdownReserve()
+		}
+	}
+	if options.ShutdownTimeout == 0 {
+		options.ShutdownTimeout = max(30*time.Second, minimumShutdown)
+	} else if options.ShutdownTimeout < minimumShutdown {
+		// 应用必须先保证注销和监听排干都能完成，否则拒绝交付可启动的计划。
+		return nil, errors.Join(ErrServicePlan, ErrGRPCShutdownBudget)
 	}
 	components, shutdownTasks, err := withShutdownTaskRegistration(components, options.ShutdownTasks, options.UserHook != nil)
 	if err != nil {

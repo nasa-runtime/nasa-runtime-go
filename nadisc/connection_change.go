@@ -23,12 +23,22 @@ func (c *Connection) startChangeWait(slot *serviceWatch, cursor string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || slot.borrowers == 0 {
+	if c.admissionClosed() || slot.borrowers == 0 {
 		return
 	}
 	if cap(c.watches)-len(c.watches) < c.changeWidth {
 		// 必须同时取得全部流额度，避免预占部分额度却阻塞短读取或同一服务的进展。
 		return
+	}
+	if c.shared != nil {
+		width := int64(c.changeWidth)
+		if !c.shared.watches.TryAcquire(width) {
+			return
+		}
+		if !c.shared.transport.TryAcquire(width) {
+			c.shared.watches.Release(width)
+			return
+		}
 	}
 	for range c.changeWidth {
 		c.watches <- struct{}{}
@@ -54,6 +64,11 @@ func (c *Connection) waitChanges(ctx context.Context, service, cursor string, do
 	failure := FailureTemporary
 	defer func() {
 		_ = recover()
+		if c.shared != nil {
+			width := int64(c.changeWidth)
+			c.shared.transport.Release(width)
+			c.shared.watches.Release(width)
+		}
 		for range c.changeWidth {
 			<-c.watches
 		}
@@ -88,7 +103,7 @@ func (c *Connection) consumeChangeWait(slot *serviceWatch, failure Failure) bool
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	slot.cancelWatch = nil
-	if c.closed || slot.borrowers == 0 || pending.superseded || pending.demandRevision != slot.demandRevision {
+	if c.admissionClosed() || slot.borrowers == 0 || pending.superseded || pending.demandRevision != slot.demandRevision {
 		return false
 	}
 	if failure != 0 {

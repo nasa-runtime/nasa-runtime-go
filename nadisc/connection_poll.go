@@ -37,7 +37,7 @@ func (c *Connection) awaitDemand(slot *serviceWatch, due time.Time) bool {
 	defer timer.Stop()
 	for {
 		c.mu.Lock()
-		if c.closed {
+		if c.admissionClosed() || c.services[slot.name] != slot {
 			c.mu.Unlock()
 			return false
 		}
@@ -124,9 +124,21 @@ func (c *Connection) query(slot *serviceWatch) (string, bool) {
 		_ = round.Fail(FailureTemporary)
 		return "", false
 	}
+	if c.shared != nil {
+		if c.shared.operations.Acquire(ctx, 1) != nil {
+			_ = round.Fail(FailureTemporary)
+			return "", false
+		}
+		defer c.shared.operations.Release(1)
+		if c.shared.transport.Acquire(ctx, 1) != nil {
+			_ = round.Fail(FailureTemporary)
+			return "", false
+		}
+		defer c.shared.transport.Release(1)
+	}
 	c.mu.Lock()
 	cause := ctx.Err()
-	allowed := !c.closed && slot.borrowers > 0 && cause == nil
+	allowed := !c.admissionClosed() && slot.borrowers > 0 && cause == nil
 	c.mu.Unlock()
 	if !allowed {
 		// 等待额度期间的停机、失去消费者或期限耗尽都阻止新 provider 调用。
@@ -209,6 +221,7 @@ func (c *Connection) finishWatch(slot *serviceWatch) {
 		close(slot.updated)
 	}
 	c.workers--
+	close(slot.done)
 	if c.closed && c.workers == 0 {
 		close(c.done)
 	}

@@ -66,6 +66,7 @@ type Observation struct {
 	validUntil time.Time
 	lastError  error
 	closed     bool
+	shared     *ownerQuota
 }
 
 // Refresh 是在读取外部事实前分配的单次发布凭据；较晚的结果可以撤销旧轮次。
@@ -155,6 +156,7 @@ func (o *Observation) AdvanceGeneration() error {
 		return ErrClosed
 	}
 	// 先撤回原证据，再授予新代查询编号，旧候选无权利用地址重用。
+	o.shared.replaceSnapshot(o.current, nil)
 	o.current = nil
 	o.validUntil = time.Time{}
 	o.lastError = ErrAuthority
@@ -174,6 +176,7 @@ func (o *Observation) Close() {
 	defer o.mu.Unlock()
 	// 关闭首先撤销当前证据，不等待网络或终止已经受理的操作。
 	o.closed = true
+	o.shared.replaceSnapshot(o.current, nil)
 	o.current = nil
 	o.validUntil = time.Time{}
 }
@@ -184,6 +187,16 @@ func (o *Observation) Close() {
 // - strict：为 true 时拒绝任何最近查询失败，无故障宽限。
 // 返回：当前集合、观察等级和绝对期限。空集合可能是权威结果；失败交付相应错误。
 func (o *Observation) Snapshot(ctx context.Context, strict bool) (Snapshot, error) {
+	return o.snapshot(ctx, strict, true)
+}
+
+// snapshot 业务作用：在同一锁内读取证据，外部快照另外保留原共享额度。
+// 参数说明：
+// - ctx：读取预算。
+// - strict：要求最近一轮成功。
+// - retain：是否向调用者交付可长期保留的快照。
+// 返回：有效证据或原失败。仅内部检查时不增加外部保留责任。
+func (o *Observation) snapshot(ctx context.Context, strict, retain bool) (Snapshot, error) {
 	if o == nil || ctx == nil {
 		return Snapshot{}, ErrConfig
 	}
@@ -195,9 +208,15 @@ func (o *Observation) Snapshot(ctx context.Context, strict bool) (Snapshot, erro
 	if err := o.checkLocked(time.Now(), strict); err != nil {
 		return Snapshot{}, err
 	}
+	var retention *snapshotRetention
+	if retain && o.shared != nil {
+		retention = o.current.retain(o.shared)
+	}
 	return Snapshot{
 		owner:      o,
 		data:       o.current,
+		retention:  retention,
+		revision:   o.sequence,
 		Scope:      o.scope,
 		Generation: o.generation,
 		Sequence:   o.sequence,

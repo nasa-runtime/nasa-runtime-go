@@ -95,6 +95,14 @@ schema_registries:
 
 `Application.SchemaRegistryMetrics()` 提供该应用的聚合指标读者，可传给 `nametrics-http`。全部启用名称共用一个指标源，导出累计查读、控制结局和缓存占用及容量。标签使用固定结局域。抓取只读客户端的本地计数，应用停止后已取得的读者也会拒绝新采集。
 
+## 多注册中心统一发现
+
+在同一份配置的 `discovery.connections` 中按名称放入 `static`、`dns`、`nacos`、`consul` 或 `kubernetes`。每个连接只选一个同名后端段。调用 `snapshot.DiscoveryRuntimePlan(ctx)` 取得计划，再用 `plan.Component()` 将其交给 Application。必需连接在资源准备阶段确认已声明服务的真实读取权。可选连接在首次业务观察时读取。Kubernetes 可使用明确的 `kubeconfig` 及上下文，或使用 `in_cluster` 的固定 ServiceAccount 投影。
+
+`DiscoveryRuntime.Connection(qualifier)` 取得同代来源，供 HTTP、gRPC 或普通观察共用。省略名字时使用显式的 `default_connection`，未声明时只选择 `primary`。注册发布通过同代配置的受管注册组件接线。声明发现组件为依赖后，应用在排干注册组件后释放其使用的发现池。
+
+`discovery.limits` 可设置 `max_connections`、`max_registrations`、`max_service_watches_per_connection`、`max_parallel_operations`、`max_watch_streams`、`max_transport_tasks`、`max_instances_per_service`、`max_total_instances` 和 `max_snapshot_bytes`。查询、传输和监听容量由全部连接共享，旧快照被宿主保留时继续计入实例和字节容量。停止时一次撤回全部连接的新访问资格，再等待实际任务结束。
+
 ## 命名 REST 客户端
 
 `NewRESTClientsInitializer` 为 Service 或有限 Batch 创建一组独立的 HTTP 客户端。用 `DefaultRESTClientOptions` 初始化默认 10 秒调用预算和 2 秒连接预算，传入可选的 `Discovery` 使用服务发现。选定发现的客户端同样支持普通 HTTP(S) URL。应用只关闭自己创建的连接池。

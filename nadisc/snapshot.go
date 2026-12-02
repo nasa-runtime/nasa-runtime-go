@@ -5,10 +5,12 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+	"weak"
 )
 
 // Instance 保存协议中立的实例身份、最新地址和流量属性。
@@ -32,12 +34,15 @@ type snapshotData struct {
 	observedAt time.Time
 	evidence   EvidenceKind
 	bytes      int
+	retention  weak.Pointer[snapshotRetention]
 }
 
 // Snapshot 交付原观察事实。调用方保留旧快照只能观察，其发送资格由原观察实时裁决。
 type Snapshot struct {
 	owner      *Observation
 	data       *snapshotData
+	retention  *snapshotRetention
+	revision   uint64
 	Scope      Scope
 	Generation uint64
 	Sequence   uint64
@@ -48,8 +53,9 @@ type Snapshot struct {
 
 // Candidate 绑定原观察槽中的原实例事实，无法通过相同地址或强制构造获得。
 type Candidate struct {
-	owner  *Observation
-	record *memberRecord
+	owner     *Observation
+	record    *memberRecord
+	retention *snapshotRetention
 }
 
 // Instances 业务作用：交付一次完整观察中的实例诊断和逻辑选择材料。
@@ -65,6 +71,7 @@ func (s Snapshot) Instances() []Instance {
 		instance.Metadata = maps.Clone(instance.Metadata)
 		result = append(result, instance)
 	}
+	runtime.KeepAlive(s.retention)
 	return result
 }
 
@@ -81,8 +88,9 @@ func (s Snapshot) Candidate(id string) (Candidate, bool) {
 		return Candidate{}, false
 	}
 	return Candidate{
-		owner:  s.owner,
-		record: record,
+		owner:     s.owner,
+		record:    record,
+		retention: s.retention,
 	}, true
 }
 
@@ -95,6 +103,7 @@ func (c Candidate) Instance() (Instance, bool) {
 	}
 	result := c.record.instance
 	result.Metadata = maps.Clone(result.Metadata)
+	runtime.KeepAlive(c.retention)
 	return result, true
 }
 

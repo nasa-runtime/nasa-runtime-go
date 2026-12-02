@@ -73,6 +73,7 @@ type Connection struct {
 	services    map[string]*serviceWatch
 	workers     int
 	closed      bool
+	shared      *ownerQuota
 }
 
 type serviceWatch struct {
@@ -80,6 +81,7 @@ type serviceWatch struct {
 	observation    *Observation
 	updated        chan struct{}
 	wake           chan struct{}
+	done           chan struct{}
 	borrowers      int
 	idleSince      time.Time
 	idleCleared    bool
@@ -187,11 +189,11 @@ func (c *Connection) Observe(ctx context.Context, service string) (*Watch, error
 	if err != nil {
 		return nil, err
 	}
-	_, err = watch.Snapshot(ctx, false)
+	_, err = watch.snapshot(ctx, false, false)
 	if err != nil && err != ErrClosed && ctx.Err() == nil {
 		select {
 		case <-updated:
-			_, err = watch.Snapshot(ctx, false)
+			_, err = watch.snapshot(ctx, false, false)
 		case <-ctx.Done():
 			err = ctx.Err()
 		case <-c.ctx.Done():
@@ -216,7 +218,7 @@ func (c *Connection) borrow(ctx context.Context, service string) (*Watch, <-chan
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	if c.closed {
+	if c.admissionClosed() {
 		return nil, nil, ErrClosed
 	}
 	slot := c.services[service]
@@ -233,9 +235,11 @@ func (c *Connection) borrow(ctx context.Context, service string) (*Watch, <-chan
 				},
 				policy:     c.options.Snapshot,
 				generation: 1,
+				shared:     c.shared,
 			},
 			updated: make(chan struct{}),
 			wake:    make(chan struct{}, 1),
+			done:    make(chan struct{}),
 		}
 		// 先登记独占服务槽和实际工作数，再发出查询，消费者才能共享原责任。
 		c.services[service] = slot
@@ -263,19 +267,7 @@ func (c *Connection) Close(ctx context.Context) error {
 	if c == nil || c.ctx == nil || ctx == nil {
 		return ErrConfig
 	}
-	c.mu.Lock()
-	if !c.closed {
-		// 先撤销所有观察证据，再取消在途 provider，不让停止期间的旧资格提交新工作。
-		c.closed = true
-		for _, slot := range c.services {
-			slot.observation.Close()
-		}
-		c.cancel()
-		if c.workers == 0 {
-			close(c.done)
-		}
-	}
-	c.mu.Unlock()
+	c.stopAdmission()
 	select {
 	case <-c.done:
 		return nil
@@ -289,12 +281,41 @@ func (c *Connection) Close(ctx context.Context) error {
 	}
 }
 
+// stopAdmission 业务作用：在等待真实后端退出以前撤销当前连接的全部发送资格。
+// 参数说明: 无。
+// 返回：重复停止复用原完成信号，不等待实际网络工作。
+func (c *Connection) stopAdmission() {
+	c.mu.Lock()
+	if !c.closed {
+		// 先撤销所有观察证据，再取消在途 provider，不让停止期间的旧资格提交新工作。
+		c.closed = true
+		for _, slot := range c.services {
+			slot.observation.Close()
+		}
+		c.cancel()
+		if c.workers == 0 {
+			close(c.done)
+		}
+	}
+	c.mu.Unlock()
+}
+
 // Snapshot 业务作用：读取同一服务轮询已经公开的当前证据。
 // 参数说明：
 // - ctx：业务总期限。
 // - strict：是否要求最近一次观察成功。
 // 返回：有效完整快照。句柄关闭或原观察撤权时返回相应错误。
 func (w *Watch) Snapshot(ctx context.Context, strict bool) (Snapshot, error) {
+	return w.snapshot(ctx, strict, true)
+}
+
+// snapshot 业务作用：区分内部首次成功检查和对外快照，后者继续计入共享额度。
+// 参数说明：
+// - ctx：观察期限。
+// - strict：要求最近查询成功。
+// - retain：是否交付长期保留的外部快照。
+// 返回：当前证据或失败，撤权后不产生新快照。
+func (w *Watch) snapshot(ctx context.Context, strict, retain bool) (Snapshot, error) {
 	if w == nil {
 		return Snapshot{}, ErrConfig
 	}
@@ -305,10 +326,10 @@ func (w *Watch) Snapshot(ctx context.Context, strict bool) (Snapshot, error) {
 	}
 	w.connection.mu.Lock()
 	defer w.connection.mu.Unlock()
-	if w.connection.closed {
+	if w.connection.admissionClosed() {
 		return Snapshot{}, ErrClosed
 	}
-	return w.service.observation.Snapshot(ctx, strict)
+	return w.service.observation.snapshot(ctx, strict, retain)
 }
 
 // SubmitIfCurrent 业务作用：在原服务观察的保护域内复验并提交一次本地传输。
@@ -329,7 +350,7 @@ func (w *Watch) SubmitIfCurrent(ctx context.Context, candidate Candidate, strict
 	}
 	w.connection.mu.Lock()
 	defer w.connection.mu.Unlock()
-	if w.connection.closed {
+	if w.connection.admissionClosed() {
 		return ErrClosed
 	}
 	return w.service.observation.SubmitIfCurrent(ctx, candidate, strict, submit)
@@ -353,7 +374,7 @@ func (w *Watch) SubmitSnapshotIfCurrent(ctx context.Context, snapshot Snapshot, 
 	c := w.connection
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.admissionClosed() {
 		return ErrClosed
 	}
 	o := w.service.observation
@@ -366,7 +387,7 @@ func (w *Watch) SubmitSnapshotIfCurrent(ctx context.Context, snapshot Snapshot, 
 		return err
 	}
 	// 维护作用于整个集合，即使选定成员未变，更早的结果也不能收回后来出现的实例。
-	if snapshot.owner != o || snapshot.data != o.current {
+	if snapshot.owner != o || snapshot.data != o.current || snapshot.revision != o.sequence {
 		return ErrSuperseded
 	}
 	return submit()
@@ -388,7 +409,7 @@ func (w *Watch) Retain(ctx context.Context) (*Watch, error) {
 	c := w.connection
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.admissionClosed() {
 		return nil, ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
@@ -440,4 +461,11 @@ func (s *serviceWatch) notify() {
 	case s.wake <- struct{}{}:
 	default:
 	}
+}
+
+// admissionClosed 业务作用：整个 owner 撤销时同步关闭各连接的新访问和发送资格。
+// 参数说明: 无。
+// 返回：当前连接或其共享 owner 已开始停止时为 true，调用方须持有连接锁。
+func (c *Connection) admissionClosed() bool {
+	return c.closed || c.shared != nil && c.shared.stopping.Load()
 }

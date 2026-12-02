@@ -1,10 +1,82 @@
 package napp
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
+	"maps"
+	"slices"
 	"time"
+
+	"nasa/nasecret"
 )
+
+// prepareManagedConfigSecrets 业务作用：在本轮材料准备中独占实际使用的 Vault/OpenBao 提供器。
+// 参数说明：
+// - ctx：全部本地引导、网络读取和交付前检查共用的取消与期限。
+// - generation：本轮独立材料代号。
+// - declarations：含同一候选配置的完整材料声明。
+// - specs：已全量检查活动身份、来源和容量的规格。
+// 返回：材料完整且所有私有提供器均退役时交付快照；失败清除未交付材料。
+func (r *ConfigSecretResolver) prepareManagedConfigSecrets(ctx context.Context, generation uint64, declarations *SecretDeclarations, specs []secretDeclaration) (snapshot *nasecret.SecretSnapshot, err error) {
+	names := make(map[string]struct{})
+	bindings := make(map[ConfigSecretProviderKey]*nasecret.ProviderFragment)
+	for _, spec := range specs {
+		for _, fragment := range spec.fragments {
+			if fragment.kind == "provider" {
+				names[fragment.reference] = struct{}{}
+				key := ConfigSecretProviderKey{
+					Provider: fragment.reference,
+					Key:      fragment.key,
+				}
+				bindings[key] = nil
+			}
+		}
+	}
+	if len(names) == 0 {
+		return r.prepareConfigSecrets(ctx, generation, declarations, specs)
+	}
+	plan, err := ParseSecretProviderDeclarations(ctx, declarations.source)
+	if err != nil {
+		return nil, err
+	}
+	// 仅从同一候选选取已授权且实际使用的提供器，停用和未引用声明不会读取引导凭据。
+	owned, err := r.managedProviders.Build(ctx, plan, slices.Sorted(maps.Keys(names)))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		delivered := false
+		defer func() {
+			if !delivered && snapshot != nil {
+				snapshot.Destroy()
+				snapshot = nil
+			}
+		}()
+		// 请求视图只持有材料快照，发布前结束引导凭据、网络资源和旧绑定的责任。
+		if closeErr := owned.Close(context.Background()); err == nil {
+			err = closeErr
+		}
+		delivered = err == nil
+	}()
+	registry := owned.Registry()
+	keys := slices.Collect(maps.Keys(bindings))
+	slices.SortFunc(keys, func(a, b ConfigSecretProviderKey) int {
+		return cmp.Or(cmp.Compare(a.Provider, b.Provider), cmp.Compare(a.Key, b.Key))
+	})
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		bindings[key], err = registry.Bind(key.Provider, key.Key)
+		if err != nil {
+			return nil, err
+		}
+	}
+	bound := *r
+	bound.providers = bindings
+	return bound.prepareConfigSecrets(ctx, generation, declarations, specs)
+}
 
 // ConfigSecretProviderKey 声明宿主允许读取的一个确切provider与key组合，不提供名称或key前缀授权。
 type ConfigSecretProviderKey struct {

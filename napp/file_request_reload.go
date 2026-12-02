@@ -94,9 +94,9 @@ type FileConfigRequestReport struct {
 // - ctx：来源复验、声明解析、材料准备和交付前的取消与期限，不抢占实际读取或日志。
 // - source：已冻结来源权威的实例，调用期间与之后保持句柄稳定。
 // - initial：同一来源交付的完整候选，全部确定JSON最多1MiB；仍由宿主管理原候选字符串。
-// - resolver：宿主已固定活动ID及确切权限的准备器，复制其不可变句柄，不自动选择声明或建立provider。
+// - resolver：宿主固定活动ID、确切来源权限及可选的受管提供器装配器，入口复制其不可变句柄。
 // - options：请求额度和可选的脱敏结构校验；普通配置及材料变化均可产生新代。
-// 返回：绑定首代材料与 HTTPS 池的独立入口，初始目标状态为空；失败关闭未交付资源，不接管来源或 provider。
+// 返回：绑定首代材料与 HTTPS 池的独立入口，初始目标状态为空；失败清除本轮自有材料及提供器资源，来源和宿主注册表仍由宿主管理。
 func NewFileConfigRequestReloader(ctx context.Context, source *FileConfigSource, initial *FileConfigCandidate, resolver *ConfigSecretResolver, options FileConfigRequestOptions) (*FileConfigRequestReloader, error) {
 	return newFileConfigRequestReloader(ctx, source, initial, resolver, options, FileConfigRequestStartupResources{})
 }

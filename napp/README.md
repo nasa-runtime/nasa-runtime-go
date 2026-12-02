@@ -2504,7 +2504,11 @@ if err != nil {
 _ = policy
 ```
 
-registry由宿主预先构造并独立初始化adapter及其信任根，准备器不解析`secret_providers`来创建网络客户端，也不从当前候选取得bootstrap凭据。显式绑定不证明远端权限或内容稳定；adapter须遵守[nasecret的缓冲移交合同](../nasecret/README.md)，执行目标/响应/重定向/凭据保护和真实响应关闭。所有provider分片与其它来源共享单材料编码输入及65536次Read额度，一次完整Provider.Read计一次，其内部I/O由adapter自身约束。返回缓冲处理后立即清除，原始adapter错误统一脱敏。
+使用 `Providers` 时，宿主预先构造 registry 并管理 adapter 与独立信任根。adapter 须遵守[nasecret 的缓冲移交合同](../nasecret/README.md)，保护连接目标、响应、凭据和重定向，并关闭实际响应。所有 provider 分片与其它来源共享单材料编码输入及 65536 次 Read 额度，一次完整 Provider.Read 计一次。返回缓冲处理后立即清除，原始 adapter 错误统一脱敏。
+
+在文件请求入口需要随候选装配 Vault 或 OpenBao KV v2 时，设置 `ConfigSecretOptions.ManagedProviders` 为宿主用 `NewSecretProviderBuilder` 建立的独立引导权限，并继续配置 `IDs` 及每个精确的 `ProviderKeys`。例如活动 `signing_key` 可以使用 `{Provider: "vault", Key: "team/service#key"}`。把该 resolver 传给 `NewFileConfigRequestReloader` 即可用于首代与后续 `Reload`。`ManagedProviders` 与 `Providers` 互斥。
+
+每轮先核对所有活动材料的来源、额度和读取权限，再从同一候选的 `secret_providers` 选出这些材料实际引用的启用条目。宿主授信固定目标、mount、独立 token 来源和 TLS 信任。环境 token 取自宿主冻结快照，文件 token 从固定根在每轮重新读取。所有私有提供器在本轮快照交付前退役，请求只读取已发布材料。引导、权限、远端读取或退役失败时，入口保留之前的完整请求代。
 
 存在活动provider时，整批权限预检之后、投影和材料准备之前建立**共同15秒总期限**，宿主context更早到期则采用更早期限，不为每个adapter或材料重新计时。未活动provider不访问，也不会单独启动这个预算。期限只阻止后续操作和未完成交付，不能抢占忽略ctx的adapter、真实Close或日志；宿主仍须等Resolve实际退出。最终交付检查后发生的取消不撤销已完成结果。默认格式化、JSON与slog不展开ConfigSecretProviderKey定位符。
 
@@ -2623,7 +2627,7 @@ if err != nil {
 }
 ```
 
-source、initial、resolver和记录函数由宿主提供。来源继续冻结导入、profile、环境权限、yml/nacos/secret_providers控制合同；resolver继续固定活动ID及确切config_path、env、file、provider权限。没有隐式启用全部秘密声明或建立provider。请求通过`requests.Use(ctx, action)`取得ConfigReadView，材料只在作用域内可读。可选Validate在脱敏投影上校验业务结构，不能安装资源；失败保留当前代，原始错误不进入诊断。
+source、initial、resolver 和记录函数由宿主提供。来源冻结导入、profile、环境权限及 yml/nacos/secret_providers 控制合同，resolver 固定活动 ID 以及确切的 config_path、env、file 和 provider 权限。配置 `ManagedProviders` 时，每次准备按同代声明装配所用的 Vault 或 OpenBao 提供器。请求通过 `requests.Use(ctx, action)` 取得 ConfigReadView，材料只在作用域内可读。可选 Validate 在脱敏投影上校验业务结构。校验失败保留当前代，使用固定错误记录诊断。
 
 每轮先取得唯一重载名额，再完整加载候选并复验配置文件，解析全部声明和活动材料。原候选与脱敏投影的确定JSON分别最多1MiB；前者在材料读取之前检查，后者在投影后检查。文件与provider材料每轮重读，环境来自启动时冻结的快照。比较脱敏配置和活动材料内容，相同内容不推进请求版本；仅材料变化也发布下一代。版本达到最大uint64后拒绝后续Reload，序号不回绕。
 

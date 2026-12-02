@@ -41,6 +41,8 @@ type ConfigSecretOptions struct {
 	FilePaths []string
 	// Providers 是宿主独立初始化的固定注册表；只有ProviderKeys非空时才从中绑定，候选不能取得整个注册表权限。
 	Providers *nasecret.ProviderRegistry
+	// ManagedProviders 使用同代冻结声明和独立宿主授信装配活动提供器，与 Providers 互斥。
+	ManagedProviders *SecretProviderBuilder
 	// ProviderKeys 最多8192个明确允许的(provider,key)组合，重复组合拒绝；默认空集合禁止provider分片。
 	ProviderKeys []ConfigSecretProviderKey
 	// Bytes 为0时采用16MiB，显式范围1至64MiB；按活动声明的max_bytes总和预约，不按实际短值绕过。
@@ -50,14 +52,15 @@ type ConfigSecretOptions struct {
 // ConfigSecretResolver 冻结材料身份及配置、环境、文件和provider权限，可用于多个候选且不持有发布权。
 // 文件与provider内容在每次Resolve时读取，不查询当前进程环境；取消不把同步读取、关闭、解码、清除或日志责任转给后台。
 type ConfigSecretResolver struct {
-	ids         []string
-	allowed     map[string]struct{}
-	environment *naml.Environment
-	envNames    map[string]struct{}
-	fileRoot    *os.Root
-	filePaths   map[string]struct{}
-	providers   map[ConfigSecretProviderKey]*nasecret.ProviderFragment
-	bytes       int
+	ids              []string
+	allowed          map[string]struct{}
+	environment      *naml.Environment
+	envNames         map[string]struct{}
+	fileRoot         *os.Root
+	filePaths        map[string]struct{}
+	providers        map[ConfigSecretProviderKey]*nasecret.ProviderFragment
+	managedProviders *SecretProviderBuilder
+	bytes            int
 }
 
 // NewConfigSecretResolver 业务作用：在接收候选之前固定活动材料及全部来源权限，防止热更声明扩大访问范围。
@@ -79,6 +82,9 @@ func NewConfigSecretResolver(ctx context.Context, options ConfigSecretOptions) (
 		options.Bytes = nasecret.MaxBytes
 	}
 	if options.Bytes < 1 || options.Bytes > nasecret.MaxSnapshotBytes {
+		return nil, ErrConfigSecretInvalid
+	}
+	if options.ManagedProviders != nil && (options.Providers != nil || options.ManagedProviders.access == nil) {
 		return nil, ErrConfigSecretInvalid
 	}
 	if len(options.IDs) > MaxSecretDeclarations || len(options.Paths) > 8192 || len(options.EnvNames) > naml.MaxEnvironmentEntries || len(options.FilePaths) > 8192 || len(options.ProviderKeys) > 8192 {
@@ -105,6 +111,10 @@ func NewConfigSecretResolver(ctx context.Context, options ConfigSecretOptions) (
 		ids:     make([]string, 0, len(options.IDs)),
 		allowed: make(map[string]struct{}, len(options.Paths)),
 		bytes:   options.Bytes,
+	}
+	if options.ManagedProviders != nil {
+		builder := *options.ManagedProviders
+		resolver.managedProviders = &builder
 	}
 	seen := make(map[string]struct{}, len(options.IDs))
 	for _, id := range options.IDs {
@@ -178,7 +188,7 @@ func NewConfigSecretResolver(ctx context.Context, options ConfigSecretOptions) (
 		resolver.fileRoot = options.FileRoot
 	}
 	if len(options.ProviderKeys) > 0 {
-		if options.Providers == nil {
+		if options.Providers == nil && resolver.managedProviders == nil {
 			return nil, ErrConfigSecretInvalid
 		}
 		resolver.providers = make(map[ConfigSecretProviderKey]*nasecret.ProviderFragment, len(options.ProviderKeys))
@@ -189,14 +199,21 @@ func NewConfigSecretResolver(ctx context.Context, options ConfigSecretOptions) (
 			if _, duplicate := resolver.providers[reference]; duplicate {
 				return nil, ErrConfigSecretInvalid
 			}
-			// 只保留宿主显式组合的独立绑定，后续声明不能借注册表中其它adapter或key扩大访问范围。
-			bound, err := options.Providers.Bind(reference.Provider, reference.Key)
-			if err != nil {
-				return nil, err
-			}
 			frozen := ConfigSecretProviderKey{
 				Provider: strings.Clone(reference.Provider),
 				Key:      strings.Clone(reference.Key),
+			}
+			// 先冻结确切读取授权，验证整批活动材料后才允许受管模式取得同代网络提供器。
+			var bound *nasecret.ProviderFragment
+			if resolver.managedProviders != nil {
+				if !secretReferenceText(reference.Provider, 64) || !secretASCIIName(reference.Provider) || !secretReferenceText(reference.Key, 512) {
+					return nil, ErrConfigSecretInvalid
+				}
+			} else {
+				bound, err = options.Providers.Bind(reference.Provider, reference.Key)
+				if err != nil {
+					return nil, err
+				}
 			}
 			resolver.providers[frozen] = bound
 		}
@@ -255,7 +272,11 @@ func (r *ConfigSecretResolver) Resolve(ctx context.Context, generation uint64, d
 		normal = true
 		return nil, nil, err
 	}
-	owned, err = r.prepareConfigSecrets(ctx, generation, declarations, specs)
+	if r.managedProviders == nil {
+		owned, err = r.prepareConfigSecrets(ctx, generation, declarations, specs)
+	} else {
+		owned, err = r.prepareManagedConfigSecrets(ctx, generation, declarations, specs)
+	}
 	if err != nil {
 		normal = true
 		return nil, nil, err

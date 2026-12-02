@@ -2,13 +2,21 @@ package nagrpc
 
 import (
 	"context"
+	"encoding/binary"
+	"io"
 	"net/http"
 )
 
 type grpcResponseWriter struct {
 	http.ResponseWriter
-	pending chan struct{}
-	wrote   bool
+	pending        chan struct{}
+	accepted       chan error
+	reservation    *callReservation
+	limits         StreamMessageLimits
+	sent           directionBudget
+	remaining      uint32
+	messageStarted bool
+	rejected       bool
 }
 
 // acquire 业务作用：同一 RPC 最多交给当前 HTTP/2 流一条未刷出的响应，阻塞时保留实际空闲期限。
@@ -38,12 +46,41 @@ func (w *grpcResponseWriter) release() {
 	}
 }
 
-// Write 业务作用：记录真实响应正文的写入，区分业务 DATA 和只包含头的刷新。
+// Write 业务作用：先校验 grpc-go 实际编码的帧长度，再交付协议前缀和正文。
 // 参数说明：
 // - payload：gRPC 响应消息的协议字节。
-// 返回：原响应出口实际接手的字节数和写入错误。
+// 返回：限额内返回原出口结果。超限时拒绝整条消息并保留同一调用的终态。
 func (w *grpcResponseWriter) Write(payload []byte) (int, error) {
-	w.wrote = w.wrote || len(payload) != 0
+	if w.rejected {
+		return 0, io.ErrClosedPipe
+	}
+	if len(payload) == 0 {
+		return 0, nil
+	}
+	if w.remaining == 0 {
+		// grpc-go 的 ServeHTTP 将五字节帧头和正文作为独立 Write 交付。
+		if len(payload) != 5 {
+			return 0, io.ErrShortWrite
+		}
+		w.messageStarted = true
+		w.remaining = binary.BigEndian.Uint32(payload[1:])
+		failure := w.sent.add(uint64(w.remaining), w.limits.MaxSentMessages, w.limits.MaxSentBytes, errStreamSentMessages, errStreamSentBytes)
+		if failure != nil {
+			w.rejected = true
+			failure = w.reservation.rejectWireMessage(failure)
+		}
+		if w.accepted != nil {
+			w.accepted <- failure
+		}
+		if failure != nil {
+			return 0, failure
+		}
+	} else {
+		if uint64(len(payload)) > uint64(w.remaining) {
+			return 0, io.ErrShortWrite
+		}
+		w.remaining -= uint32(len(payload))
+	}
 	return w.ResponseWriter.Write(payload)
 }
 
@@ -52,8 +89,8 @@ func (w *grpcResponseWriter) Write(payload []byte) (int, error) {
 // 返回：同步等待原 HTTP/2 出口，刷出失败时由底层流结束负责取消调用。
 func (w *grpcResponseWriter) Flush() {
 	_ = http.NewResponseController(w.ResponseWriter).Flush()
-	if w.wrote {
-		w.wrote = false
+	if w.messageStarted {
+		w.messageStarted = false
 		w.release()
 	}
 }

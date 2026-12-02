@@ -92,9 +92,8 @@ func (s *serverState) streamRPC(service any, stream grpc.ServerStream, info *grp
 // 参数说明：
 // - connection：原传输交付的 TCP 连接，调用前已初步验证。
 // - path：实际生成方法的规范路径。
-// - receiveBytes：进入一元解码前需要立即获得的接收预留，流到实际读取时再获得。
 // 返回：受理时交付需要保留到 Handler 结束的可选方法额度。停止或容量耗尽返回固定拒绝。
-func (s *serverState) admitRPC(connection *acceptedConnection, path string, receiveBytes uint64) (*methodAdmission, error) {
+func (s *serverState) admitRPC(connection *acceptedConnection, path string) (*methodAdmission, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// 停机或连接退役可能发生在初次验证与宿主受理之间，失权连接不能取得新的业务预约。
@@ -108,9 +107,6 @@ func (s *serverState) admitRPC(connection *acceptedConnection, path string, rece
 	if s.active == s.config.MaxConcurrentRPCs {
 		s.rpcCounters[path].reject(rpcProcessConcurrency)
 		return nil, status.Error(codes.ResourceExhausted, "server RPC capacity exhausted")
-	}
-	if receiveBytes > s.config.RPC.MaxInflightMessageBytes-s.inflightBytes {
-		return nil, status.Error(codes.ResourceExhausted, "gRPC message budget exhausted")
 	}
 	method := s.methods[path]
 	if method != nil {
@@ -127,7 +123,6 @@ func (s *serverState) admitRPC(connection *acceptedConnection, path string, rece
 	}
 	connection.activeRPCs++
 	s.active++
-	s.inflightBytes += receiveBytes
 	s.calls.Add(1)
 	return method, nil
 }

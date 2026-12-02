@@ -15,21 +15,38 @@ const (
 // receiveEnvelope 业务作用：为同时存在的编码数据与解压输出预留可验证的单消息边界。
 // 参数说明：
 // - maxReceive：本节点的单条接收消息硬上限。
-// 返回：用于预解码准入的最大接收字节预留。
+// 返回：允许完全重叠的最大编码与解压字节，用于验证配置可以处理一条最大压缩消息。
 func receiveEnvelope(maxReceive int) uint64 {
 	return 2 * uint64(maxReceive)
 }
 
-// reserveReceiveBytes 业务作用：在真正调用流 Recv 前获得可覆盖编码与解压的接收额度。
+// nextReceiveMessage 业务作用：开始接收下一条流消息前归还上一条已交付消息的解码权重。
 // 参数说明: 无。
-// 返回：额度可用时建立新消息预留；额度不足或原预约已退役时立即拒绝。
-func (r *callReservation) reserveReceiveBytes() error {
-	// 开始下一条消息前替换上一条接收权重。已有占用会参与新额度检查以防自我争用。
-	if err := r.replaceReceiveBytes(receiveEnvelope(r.owner.config.MaxReceiveMessageBytes)); err != nil {
+// 返回：当前预约仍有效时清空上一条额度和解码证据，退役后不继续读取。
+func (r *callReservation) nextReceiveMessage() error {
+	if err := r.replaceReceiveBytes(0); err != nil {
 		return err
 	}
 	r.decodedBytes = -1
 	return nil
+}
+
+// rejectWireMessage 业务作用：冻结第一个在传输边界观察到的消息额度失败，防止业务或传输把失败覆盖为成功。
+// 参数说明：
+// - err：实际传输确认的消息或共享额度失败。
+// 返回：保留最先确认的错误，并取消原流的其它等待方向。
+func (r *callReservation) rejectWireMessage(err error) error {
+	if previous := r.messageFailure.Load(); previous != nil {
+		return previous.err
+	}
+	next := &grpcMessageFailure{err: err}
+	if r.messageFailure.CompareAndSwap(nil, next) {
+		if r.stream != nil {
+			r.stream.terminate(err)
+		}
+		return err
+	}
+	return r.messageFailure.Load().err
 }
 
 // acceptDecodedBytes 业务作用：底层解码返回后，用 grpc-go 实测的解压长度收缩原保守预留。

@@ -89,9 +89,9 @@ if err := server.Activate(ctx); err != nil {
 
 `ServerConfig.RPC` 分别设置 `UnaryTimeout` 和 `MaxStreamDuration`，默认 30 秒和 1 小时。执行期限从解码前的准入开始，较短的客户端期限继续生效。过期会结束等待中的消息读写并通知 Handler。Handler 需要及时响应上下文取消以交付终态，原额度会保留到实际处理结束。超过期限的业务回复返回 `DeadlineExceeded`。
 
-`RPC.StreamMessages` 独立限制单条流的接收和发送。默认每个方向最多 100 万条消息与 16 GiB 应用字节。接收使用 grpc-go 记录的解压 payload 长度，发送按 protobuf 序列化大小在写出前核对。任何一端超限会终止原流并返回 `ResourceExhausted`。
+`RPC.StreamMessages` 独立限制 RPC 的接收和发送。流式调用默认每个方向最多 100 万条消息与 16 GiB 帧负载。Unary 每个方向最多一条消息，同样应用收发字节上限。累计字节使用 gRPC 帧声明的正文长度，压缩时以线上的压缩负载为准。超限消息在交付业务或写出之前拒绝，原调用返回 `ResourceExhausted`。
 
-`RPC.MaxInflightMessageBytes` 设置本监听器共享的收发在途额度，默认 128 MiB，上限 1 GiB。单次请求在解码前预留，流式调用在开始读取时预留。接收预留同时覆盖编码与解压上限，解码结束后按实际解压字节计量。下一次读取或终态归还上一条接收权重。
+`RPC.MaxInflightMessageBytes` 设置本监听器共享的收发在途额度，默认 128 MiB，上限 1 GiB。接收按实际读到的消息体递增计量。收到压缩消息的最后一段时同时预留解压上限，成功解码后按实际解压字节计量。下一次读取或终态归还上一条接收权重。
 
 单次与流式响应先核对未压缩 protobuf 大小，再按编码和压缩权重取得发送额度。流控阻塞期间保留正在发送和上一条消息的权重。新消息被底层接手后归还旧权重，终态再归还剩余额度。容量用尽立即返回 `ResourceExhausted`。`Snapshot().InflightMessageBytes` 显示当前由框架计量的收发权重。
 

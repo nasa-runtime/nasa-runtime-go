@@ -131,22 +131,32 @@ func (s *serverState) serveRPCRequest(out http.ResponseWriter, request *http.Req
 	}
 	defer reservation.abandon()
 	reservation.publishRPCAdmission()
+	limits := s.config.RPC.StreamMessages
+	if reservation.stream == nil {
+		limits.MaxReceivedMessages = 1
+		limits.MaxSentMessages = 1
+	}
 	body := &grpcRequestBody{
-		body:    request.Body,
-		permit:  make(chan bool, 1),
-		closed:  make(chan struct{}),
-		maximum: uint32(s.config.MaxReceiveMessageBytes),
+		body:        request.Body,
+		permit:      make(chan bool, 1),
+		closed:      make(chan struct{}),
+		maximum:     uint32(s.config.MaxReceiveMessageBytes),
+		reservation: reservation,
+		limits:      limits,
 	}
 	reservation.transportBody = body
 	response := &grpcResponseWriter{
 		ResponseWriter: out,
 		pending:        make(chan struct{}, 1),
+		reservation:    reservation,
+		limits:         limits,
 	}
 	reservation.transportResponse = response
 	if reservation.stream == nil {
-		// 一元调用在准入时已获得完整接收预约，生成入口可以立即读取第一条消息。
+		// 一元调用只有一条入站消息，生成入口可以立即读取前缀。共享额度在正文实际到达时取得。
 		body.permit <- true
 	} else {
+		response.accepted = make(chan error, 1)
 		// 流的绝对或空闲期限可能先于网络读取结束，取消正文读取才能归还受阻的 RecvMsg。
 		stopRead := context.AfterFunc(admitted, func() {
 			_ = body.Close()
@@ -171,6 +181,12 @@ func (s *serverState) serveRPCRequest(out http.ResponseWriter, request *http.Req
 		}
 	}()
 	s.rpc.ServeHTTP(response, request)
+	if failure := reservation.messageFailure.Load(); failure != nil {
+		// grpc-go 将读错误转写为传输错误，且忽略响应 Write 的返回值。用原额度裁决覆盖本次尾部。
+		response.Header().Del("Grpc-Status-Details-Bin")
+		setRPCStatusHeaders(response.Header(), status.Convert(failure.err))
+		return
+	}
 	if cause, ok := status.FromError(context.Cause(admitted)); ok && cause != nil &&
 		response.Header().Get("Grpc-Status") == strconv.Itoa(int(codes.Canceled)) {
 		// 关闭正文会唤醒阻塞解码，最终尾部必须保留先发生的监听期限或业务额度状态。

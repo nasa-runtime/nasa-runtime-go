@@ -2,6 +2,7 @@ package nagrpc
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -41,6 +42,11 @@ type callReservation struct {
 	metricsActive     bool
 	transportBody     *grpcRequestBody
 	transportResponse *grpcResponseWriter
+	messageFailure    atomic.Pointer[grpcMessageFailure]
+}
+
+type grpcMessageFailure struct {
+	err error
 }
 
 type callReservationKey struct{}
@@ -81,11 +87,7 @@ func (s *serverState) reserveCall(ctx context.Context, connection *acceptedConne
 	if err := callContextError(ctx); err != nil {
 		return ctx, err
 	}
-	var receiveBytes uint64
-	if !streaming {
-		receiveBytes = receiveEnvelope(s.config.MaxReceiveMessageBytes)
-	}
-	method, err := s.admitRPC(connection, path, receiveBytes)
+	method, err := s.admitRPC(connection, path)
 	if err != nil {
 		return ctx, err
 	}
@@ -99,7 +101,6 @@ func (s *serverState) reserveCall(ctx context.Context, connection *acceptedConne
 		connection:   connection,
 		method:       method,
 		cancel:       cancel,
-		receiveBytes: receiveBytes,
 		decodedBytes: -1,
 		metrics:      s.rpcCounters[path],
 	}
@@ -107,7 +108,6 @@ func (s *serverState) reserveCall(ctx context.Context, connection *acceptedConne
 		var terminate context.CancelCauseFunc
 		timed, terminate = context.WithCancelCause(timed)
 		reservation.stream = &streamMessageBudget{
-			limits:    s.config.RPC.StreamMessages,
 			terminate: terminate,
 			idle:      newStreamIdleWindow(timed, terminate, s.config.RPC.StreamIdleTimeout),
 		}

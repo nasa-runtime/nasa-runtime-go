@@ -204,6 +204,9 @@ func (c *rpcMethodCounters) reject(reason rpcRejection) {
 // - finished：实际 gRPC 处理结束时给出的结局。
 // 返回：只使用封闭值域中的结局，任意业务错误描述不进入标签空间。
 func (r *callReservation) result(finished error) rpcOutcome {
+	if failure := r.messageFailure.Load(); failure != nil {
+		finished = failure.err
+	}
 	code := status.Code(finished)
 	if r.context != nil {
 		switch context.Cause(r.context) {
@@ -231,6 +234,16 @@ func (r *callReservation) result(finished error) rpcOutcome {
 				return rpcCanceled
 			}
 		}
+	}
+	switch finished {
+	case errStreamReceivedMessages:
+		return rpcStreamReceivedMessages
+	case errStreamSentMessages:
+		return rpcStreamSentMessages
+	case errStreamReceivedBytes:
+		return rpcStreamReceivedBytes
+	case errStreamSentBytes:
+		return rpcStreamSentBytes
 	}
 	if finished == errRPCTransportLost {
 		return rpcTransportLost

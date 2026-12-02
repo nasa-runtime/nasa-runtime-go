@@ -8,7 +8,7 @@ import (
 	"google.golang.org/grpc"
 )
 
-// StreamMessageLimits 控制一次流式 RPC 两个方向累计接收和发送的应用消息与字节。
+// StreamMessageLimits 控制 RPC 两个方向累计接收和发送的消息数与 gRPC 帧负载字节。Unary 每方向最多一条。
 type StreamMessageLimits struct {
 	MaxReceivedMessages uint64
 	MaxSentMessages     uint64
@@ -17,11 +17,8 @@ type StreamMessageLimits struct {
 }
 
 type streamMessageBudget struct {
-	limits    StreamMessageLimits
 	terminate context.CancelCauseFunc
 	idle      *streamIdleWindow
-	received  directionBudget
-	sent      directionBudget
 }
 
 type directionBudget struct {
@@ -38,7 +35,7 @@ type messageLimitedStream struct {
 
 // defaultStreamMessageLimits 业务作用：为长时间流式调用提供有界的双向累计用量。
 // 参数说明: 无。
-// 返回：接收与发送方向分别最多 100 万条消息与 16 GiB 应用数据。
+// 返回：接收与发送方向分别最多 100 万条消息与 16 GiB 帧负载。
 func defaultStreamMessageLimits() StreamMessageLimits {
 	return StreamMessageLimits{
 		MaxReceivedMessages: 1_000_000,
@@ -58,7 +55,7 @@ func (limits StreamMessageLimits) valid() bool {
 		limits.MaxSentBytes > 0 && limits.MaxSentBytes <= 1<<40
 }
 
-// RecvMsg 业务作用：依据真实解压消息长度核对本流接收额度，再向生成业务入口交付。
+// RecvMsg 业务作用：开启一次经过帧限额校验的接收，并保留解码成功消息的实际权重。
 // 参数说明：
 // - message：由生成代码提供的本次解码目标。
 // 返回：EOF 和传输错误保留原语义，累计超限时终止原流并返回 ResourceExhausted。
@@ -74,37 +71,32 @@ func (s *messageLimitedStream) RecvMsg(message any) (err error) {
 	defer func() {
 		err = s.endIO(true, err)
 	}()
-	if err := reservation.reserveReceiveBytes(); err != nil {
+	if err := reservation.nextReceiveMessage(); err != nil {
 		return budget.reject(err)
 	}
-	// 只有当前接收获得共享字节预约后，传输才允许读取并解码这条消息。
+	// 只开放本次申请的消息，底层逐段确认共享容量后才交付数据。
 	select {
 	case reservation.transportBody.permit <- s.singleRequest:
 	case <-s.Context().Done():
 		return callContextError(s.Context())
 	}
 	if err := s.ServerStream.RecvMsg(message); err != nil {
-		_ = reservation.replaceReceiveBytes(0)
+		// 读取提前结束时原传输可能仍持有部分正文，由下一次接收或终态归还权重。
+		if failure := reservation.messageFailure.Load(); failure != nil {
+			return failure.err
+		}
 		return err
 	}
 	if err := reservation.acceptDecodedBytes(); err != nil {
 		return budget.reject(err)
 	}
-	limit := budget.limits
-	amount := uint64(reservation.decodedBytes)
-	// 解码成功才有应用字节证据，超出范围的消息不能由生成的 Recv 交付给 Handler。
-	if err := budget.received.check(amount, limit.MaxReceivedMessages, limit.MaxReceivedBytes, errStreamReceivedMessages, errStreamReceivedBytes); err != nil {
-		return budget.reject(err)
-	}
-	budget.received.messages++
-	budget.received.bytes += amount
 	return callContextError(s.Context())
 }
 
-// SendMsg 业务作用：在写出 protobuf 消息之前复验发送方向的累计应用额度。
+// SendMsg 业务作用：保留编码缓冲并等待实际帧前缀的额度裁决，避免返回成功后丢弃超限消息。
 // 参数说明：
 // - message：业务准备投递到原流的 protobuf 消息。
-// 返回：成功写出后计入实际方向额度。超限时先终止原流，再返回 ResourceExhausted。
+// 返回：传输确认帧已受理后成功。超限时终止原流并返回 ResourceExhausted。
 func (s *messageLimitedStream) SendMsg(message any) (err error) {
 	if err := callContextError(s.Context()); err != nil {
 		return err
@@ -121,11 +113,6 @@ func (s *messageLimitedStream) SendMsg(message any) (err error) {
 	if err != nil {
 		return budget.reject(err)
 	}
-	limit := budget.limits
-	// 在交给传输之前拒绝超限，避免已经发给对端的消息无法撤回。
-	if err := budget.sent.check(amount, limit.MaxSentMessages, limit.MaxSentBytes, errStreamSentMessages, errStreamSentBytes); err != nil {
-		return budget.reject(err)
-	}
 	charge, err := reservation.beginSendBytes(amount)
 	if err != nil {
 		return budget.reject(err)
@@ -136,14 +123,18 @@ func (s *messageLimitedStream) SendMsg(message any) (err error) {
 		return err
 	}
 	err = s.ServerStream.SendMsg(message)
+	if err == nil {
+		select {
+		case err = <-reservation.transportResponse.accepted:
+		case <-s.Context().Done():
+			err = callContextError(s.Context())
+		}
+	}
 	reservation.completeSendBytes(charge, err == nil)
 	if err != nil {
 		reservation.transportResponse.release()
-		return err
 	}
-	budget.sent.messages++
-	budget.sent.bytes += amount
-	return nil
+	return err
 }
 
 // endIO 业务作用：结束原方向的等待，将有效消息或客户端流读取 EOF 投影到空闲时钟。
@@ -159,21 +150,23 @@ func (s *messageLimitedStream) endIO(receive bool, err error) error {
 	return err
 }
 
-// check 业务作用：判断下一条完整消息是否还在独立方向的累计边界内。
+// add 业务作用：在交付消息前确认下一条帧的负载仍处于独立方向的累计边界内。
 // 参数说明：
-// - amount：该条消息的应用字节数。
+// - amount：该条消息在 gRPC 帧头声明的负载字节数。
 // - maxMessages：当前方向允许的累计完整消息上限。
 // - maxBytes：当前方向允许的累计字节上限。
 // - messageLimit：该方向消息数量超限的固定结局。
 // - byteLimit：该方向消息字节超限的固定结局。
-// 返回：边界内可继续，数量或字节超出时交付固定状态。
-func (b *directionBudget) check(amount, maxMessages, maxBytes uint64, messageLimit, byteLimit error) error {
+// 返回：边界内累加当前用量，数量或字节超出时返回固定错误且不改变累计值。
+func (b *directionBudget) add(amount, maxMessages, maxBytes uint64, messageLimit, byteLimit error) error {
 	if b.messages == maxMessages {
 		return messageLimit
 	}
 	if amount > maxBytes-b.bytes {
 		return byteLimit
 	}
+	b.messages++
+	b.bytes += amount
 	return nil
 }
 

@@ -16,7 +16,7 @@ const maxKafkaSourcePEM = 1 << 20
 
 type kafkaSourceSecurity struct {
 	tls         bool
-	sasl        *nafka.KafkaSASL
+	sasl        nafka.KafkaSASLOptions
 	ca          string
 	cert        string
 	key         string
@@ -49,6 +49,14 @@ func decodeKafkaSourceSecurity(value any) (kafkaSourceSecurity, error) {
 			credentials.Username = text
 		case "sasl_password":
 			credentials.Password = text
+		case "sasl_kerberos_realm":
+			credentials.Kerberos.Realm = text
+		case "sasl_kerberos_service_name":
+			credentials.Kerberos.Service = text
+		case "sasl_kerberos_config":
+			credentials.Kerberos.ConfigFile = text
+		case "sasl_kerberos_keytab":
+			credentials.Kerberos.KeytabFile = text
 		case "ssl_ca_location":
 			declaration.ca = text
 		case "ssl_certificate_location":
@@ -84,11 +92,10 @@ func decodeKafkaSourceSecurity(value any) (kafkaSourceSecurity, error) {
 		return kafkaSourceSecurity{}, ErrKafkaSourcePlanInvalid
 	}
 	if needsSASL {
-		identity, err := nafka.NewKafkaSASL(credentials)
-		if err != nil {
+		if err := credentials.Validate(); err != nil {
 			return kafkaSourceSecurity{}, ErrKafkaSourcePlanInvalid
 		}
-		declaration.sasl = identity
+		declaration.sasl = credentials
 	}
 	return declaration, nil
 }
@@ -144,7 +151,16 @@ func (s kafkaSourceSecurity) apply(ctx context.Context, producer *nafka.Producer
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	producer.SASL = s.sasl
+	if s.sasl.Mechanism != "" {
+		identity, err := nafka.NewKafkaSASLContext(ctx, s.sasl)
+		if err != nil {
+			if cause := ctx.Err(); cause != nil {
+				return cause
+			}
+			return ErrKafkaSourceSecurityMaterial
+		}
+		producer.SASL = identity
+	}
 	return nil
 }
 

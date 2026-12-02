@@ -54,7 +54,7 @@ func assembleDiscoveryRegistrations(components []Component) ([]Component, []stri
 			explicit[binding.name] = binding
 			if _, declared := registrations[binding.name]; declared {
 				if eligibilityOwner != "" && eligibilityOwner != binding.eligibility {
-					// 分属不同资格目录时，先注册的目标会等待另一目录的远端证据并形成启动闭环。
+					// 统一声明使用固定资格目录，跨目录的发布者无法共享本代声明的目标归属。
 					return nil, nil, fmt.Errorf("%w: registration publishers must share eligibility", ErrDiscoveryRuntime)
 				}
 				eligibilityOwner = binding.eligibility

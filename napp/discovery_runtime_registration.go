@@ -1,0 +1,242 @@
+package napp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"time"
+
+	consul "nasa/nadisc-consul"
+)
+
+const defaultDiscoveryEligibilityOwner = "discovery"
+
+type discoveryRegistrationBinding struct {
+	plan        *DiscoveryEligibilityPlan
+	name        string
+	listener    string
+	eligibility string
+}
+
+// assembleDiscoveryRegistrations 业务作用：在应用取得资源前为同代声明固定唯一的实际发布者和启动确认。
+// 参数说明：
+// - components：宿主提供的监听、资格与可选显式注册组件。
+// 返回：包含缺省资格和 Consul HTTP 发布者的独立组件列表，以及必需确认的注册名称。声明缺少可用监听或发布者时拒绝。
+func assembleDiscoveryRegistrations(components []Component) ([]Component, []string, error) {
+	var runtime *DiscoveryRuntime
+	for _, component := range components {
+		if component.discoveryRuntime != nil {
+			runtime = component.discoveryRuntime
+			break
+		}
+	}
+	if runtime == nil {
+		return components, nil, nil
+	}
+	plan := runtime.plan
+	fields := plan.eligibility.declaration.(map[string]any)
+	registrations, _ := fields["registrations"].(map[string]any)
+	if len(registrations) == 0 {
+		return components, nil, nil
+	}
+	byName := make(map[string]Component, len(components))
+	explicit := make(map[string]*discoveryRegistrationBinding)
+	var eligibilityOwner string
+	for _, component := range components {
+		byName[component.Name] = component
+		if binding := component.discoveryBinding; binding != nil {
+			if explicit[binding.name] != nil {
+				return nil, nil, fmt.Errorf("%w: duplicate publisher for %q", ErrDiscoveryRuntime, binding.name)
+			}
+			explicit[binding.name] = binding
+			if _, declared := registrations[binding.name]; declared {
+				if eligibilityOwner != "" && eligibilityOwner != binding.eligibility {
+					// 分属不同资格目录时，先注册的目标会等待另一目录的远端证据并形成启动闭环。
+					return nil, nil, fmt.Errorf("%w: registration publishers must share eligibility", ErrDiscoveryRuntime)
+				}
+				eligibilityOwner = binding.eligibility
+			}
+		}
+	}
+	if eligibilityOwner == "" {
+		eligibilityOwner = defaultDiscoveryEligibilityOwner
+	}
+	managed := make(map[string]DiscoveryRegistrationReadiness)
+	var pending []string
+	var generated []Component
+	for _, name := range slices.Sorted(maps.Keys(registrations)) {
+		registration := registrations[name].(map[string]any)
+		qualifier, _ := discoveryRegistrationQualifier(registration)
+		provider := plan.connections[qualifier].(map[string]any)["provider"]
+		required, _ := readNacosStartupRequired(registration)
+		critical, _ := registration["readiness_critical"].(bool)
+		policy := DiscoveryRegistrationReadiness{StartupRequired: required, ReadinessCritical: critical}
+		if required {
+			pending = append(pending, name)
+		}
+		if binding := explicit[name]; binding != nil {
+			// 显式发布者必须来自完整相同的启动声明，借用同名资格或监听不能替代本代注册。
+			installed, present := byName[binding.eligibility].discoveryManaged[name]
+			listener, listening := byName[binding.listener]
+			if !reflect.DeepEqual(binding.plan.declaration, plan.eligibility.declaration) || !present || installed != policy ||
+				!listening || (listener.httpListener == nil && binding.listener != serviceGRPCName) {
+				return nil, nil, fmt.Errorf("%w: incompatible publisher for %q", ErrDiscoveryRuntime, name)
+			}
+			continue
+		}
+		if provider != "consul" {
+			// 将缺席的注册写入者作为装配错误，查询来源可用不能替代注册确认。
+			return nil, nil, fmt.Errorf("%w: registration %q requires an explicit managed publisher", ErrDiscoveryRuntime, name)
+		}
+		file, err := plan.eligibility.ConsulHTTPRegistration(name)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: registration %q: %w", ErrDiscoveryRuntime, name, err)
+		}
+		listener := byName[file.options.ListenerOwner].httpListener
+		if listener == nil {
+			return nil, nil, fmt.Errorf("%w: registration %q has no matching HTTP listener", ErrDiscoveryRuntime, name)
+		}
+		if file.options.TTL == 0 {
+			authority := byName[listener.options.AuthorizationOwner].httpAuthorization
+			if authority == nil || authority.options.DiscoveryEligibilityOwner != eligibilityOwner {
+				return nil, nil, fmt.Errorf("%w: registration %q has no matching eligibility probe", ErrDiscoveryRuntime, name)
+			}
+		}
+		if owner, exists := byName[eligibilityOwner]; exists {
+			if installed, present := owner.discoveryManaged[name]; !present || installed != file.readiness {
+				return nil, nil, fmt.Errorf("%w: incompatible eligibility for %q", ErrDiscoveryRuntime, name)
+			}
+		} else {
+			managed[name] = file.readiness
+		}
+		generated = append(generated, runtime.consulRegistration(file, eligibilityOwner))
+	}
+	if len(managed) != 0 {
+		options, err := plan.eligibility.RegistrationEligibilityOptions()
+		if err != nil {
+			return nil, nil, err
+		}
+		options.Managed = managed
+		options.Name = eligibilityOwner
+		eligibility, err := NewDiscoveryEligibilityComponent(*options)
+		if err != nil {
+			return nil, nil, err
+		}
+		generated = append(generated, eligibility)
+	}
+	return append(slices.Clone(components), generated...), pending, nil
+}
+
+// consulRegistration 业务作用：用本代 Consul 池和实际 HTTP 监听装配原注册监督，令摘流先于连接池释放。
+// 参数说明：
+// - file：已冻结的 Consul HTTP 注册、连接和探针策略。
+// - eligibilityOwner：统一注册实际使用的本地资格目录名。
+// 返回：可交给原应用生命周期的发布组件，仅准备阶段读取已取得的本代连接。
+func (runtime *DiscoveryRuntime) consulRegistration(file *ConsulHTTPRegistrationFilePlan, eligibilityOwner string) Component {
+	options := file.options
+	options.Name = "consul-http:" + options.Registration
+	options.DiscoveryEligibilityOwner = eligibilityOwner
+	options.expectedReadiness = &file.readiness
+	var registrar Component
+	return Component{
+		Name:         options.Name,
+		Dependencies: []string{DiscoveryRuntimeComponent, options.ListenerOwner, options.DiscoveryEligibilityOwner},
+		Prepare: func(ctx context.Context, scope *Scope) error {
+			// 必须由本代连接持有传输和读写端点，避免另建归属及凭据不同的 agent。
+			binding := runtime.consul[file.qualifier]
+			if binding == nil || binding.openAgent == nil {
+				return ErrConsulHTTPRegistration
+			}
+			openAgent := func(ctx context.Context) (*consul.Agent, error) {
+				agent, err := binding.openAgent(ctx)
+				if err != nil {
+					return nil, err
+				}
+				if !agent.MatchesRegistrationSource(binding.catalog, file.source) {
+					return nil, ErrConsulHTTPRegistration
+				}
+				return agent, nil
+			}
+			var err error
+			registrar, err = newConsulHTTPRegistrationComponent(nil, openAgent, binding.catalog, options)
+			if err != nil {
+				return err
+			}
+			return registrar.Prepare(ctx, scope)
+		},
+		Start: func(ctx context.Context) error {
+			return registrar.Start(ctx)
+		},
+		StopAdmission: func() {
+			if registrar.StopAdmission != nil {
+				registrar.StopAdmission()
+			}
+		},
+		Drain: func(ctx context.Context) error {
+			if registrar.Drain != nil {
+				return registrar.Drain(ctx)
+			}
+			return nil
+		},
+	}
+}
+
+// waitDiscoveryStartup 业务作用：实际监听开放供资格探测后，等原注册的真实健康确认再交付启动成功。
+// 参数说明：
+// - ctx：本次应用启动的取消与期限，未设期限时沿用注册监督的缺省启动预算。
+// 返回：全部必需目标确认后为 nil；超时或原应用停止时返回失败。
+func (a *Application) waitDiscoveryStartup(ctx context.Context) error {
+	if len(a.discoveryStartup) == 0 {
+		return nil
+	}
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	a.mu.Lock()
+	registry := a.initializerReadiness
+	a.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(ErrDiscoveryRuntime, err)
+		}
+		// 同时复验全部必需目标。先完成的实例失权后，仍需重新确认才可交付应用启动成功。
+		if registry.discoveryStartupReady(a.discoveryStartup) {
+			return ctx.Err()
+		}
+		select {
+		case <-a.discoveryChanged:
+		case <-ctx.Done():
+			return errors.Join(ErrDiscoveryRuntime, ctx.Err())
+		}
+	}
+}
+
+// discoveryStartupReady 业务作用：用同一时刻的远端观察复验全部必需注册，禁止组合曾经各自通过的过期证据。
+// 参数说明：
+// - names：应用装配时冻结的原必需注册名称。
+// 返回：在同一目录读锁下均曾确认并仍然可用时为 true。
+func (registry *ReadinessRegistry) discoveryStartupReady(names []string) bool {
+	if registry == nil {
+		return false
+	}
+	registry.mu.RLock()
+	defer registry.mu.RUnlock()
+	now := time.Now()
+	for _, name := range names {
+		for _, dependency := range []string{discoveryStartupPrefix + name, discoveryRegistrationPrefix + name} {
+			index, exists := registry.byName[dependency]
+			if !exists {
+				return false
+			}
+			if state, _ := registry.entries[index].effectiveReadiness(now); state != DependencyReady {
+				return false
+			}
+		}
+	}
+	return true
+}

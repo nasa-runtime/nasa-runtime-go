@@ -40,6 +40,11 @@ type discoveryConsulConfig struct {
 	MaxInstances     int               `json:"max_instances"`
 }
 
+type discoveryConsulBinding struct {
+	catalog   *consul.Provider
+	openAgent func(context.Context) (*consul.Agent, error)
+}
+
 type discoveryKubernetesConfig struct {
 	Auth struct {
 		Mode      string `json:"mode"`
@@ -66,7 +71,8 @@ type discoveryKubernetesConfig struct {
 // - ctx：准备证书、凭据与传输池的期限。
 // - name：当前遍历的确定连接名。
 // 返回：共享 owner 的来源声明、已取得的独占资源清理动作，以及实际准备错误。
-func (plan *DiscoveryRuntimePlan) openConnection(ctx context.Context, name string) (spec nadisc.ConnectionSpec, closeProvider func(context.Context) error, err error) {
+func (runtime *DiscoveryRuntime) openConnection(ctx context.Context, name string) (spec nadisc.ConnectionSpec, closeProvider func(context.Context) error, err error) {
+	plan := runtime.plan
 	entry, _ := plan.connections[name].(map[string]any)
 	provider, _ := entry["provider"].(string)
 	var options NacosDiscoveryFilePlan
@@ -113,7 +119,9 @@ func (plan *DiscoveryRuntimePlan) openConnection(ctx context.Context, name strin
 		}
 		spec.Provider, err = nanacos.NewScopedProvider(client, file.services)
 	case "consul":
-		spec.Provider, spec.Services, closeProvider, err = consulRuntimeDiscovery(entry[provider])
+		binding := &discoveryConsulBinding{}
+		spec.Provider, spec.Services, closeProvider, err = consulRuntimeDiscovery(entry[provider], binding)
+		runtime.consul[name] = binding
 	case "kubernetes":
 		spec.Provider, spec.Services, closeProvider, err = kubernetesRuntimeDiscovery(ctx, entry[provider])
 	default:
@@ -175,8 +183,9 @@ func localRuntimeDiscovery(provider string, raw any) (nadisc.Provider, []string,
 // consulRuntimeDiscovery 业务作用：给固定数据中心创建独占查询和长监听传输，保持凭据与端点同代。
 // 参数说明：
 // - raw：当前 consul 后端配置。
+// - binding：交给同代注册使用的原目录和写入端点。
 // 返回：已装配短查询和 blocking query 的 provider、必需别名及实际连接池关闭责任。
-func consulRuntimeDiscovery(raw any) (nadisc.Provider, []string, func(context.Context) error, error) {
+func consulRuntimeDiscovery(raw any, binding *discoveryConsulBinding) (nadisc.Provider, []string, func(context.Context) error, error) {
 	cfg := discoveryConsulConfig{
 		RequestTimeoutMS: 3000,
 		BlockingWaitMS:   10000,
@@ -224,6 +233,19 @@ func consulRuntimeDiscovery(raw any) (nadisc.Provider, []string, func(context.Co
 		}
 	}
 	source, err := consul.New(client, options)
+	if err == nil && cfg.AgentAddr != nil {
+		binding.catalog = source
+		// 写入和一致回查使用同一代凭据及信任根，agent 身份在需要注册时才向真实端点取得。
+		binding.openAgent = func(ctx context.Context) (*consul.Agent, error) {
+			return consul.NewAgent(ctx, client, consul.AgentOptions{
+				Endpoint:       *cfg.AgentAddr,
+				Datacenter:     cfg.Datacenter,
+				Token:          options.Token,
+				AllowAnonymous: cfg.Anonymous,
+				Timeout:        query,
+			})
+		}
+	}
 	return source, slices.Sorted(maps.Keys(cfg.Services)), client.Close, err
 }
 

@@ -482,11 +482,11 @@ func (owner *nacosRegistrationOwner) inspect(live *nacosRegistrationRun, ctx con
 	}
 	// 仅同一实例重新取得健康证据时解除管理端阻断，并用原 observation window 发布新事实。
 	live.blocked = false
-	if err := live.signals.observation.ObserveReadyUntil(started.Add(owner.options.ObservationGrace)); err != nil {
+	if err := live.signals.observeRemoteReady(started.Add(owner.options.ObservationGrace)); err != nil {
 		return err
 	}
 	if !live.startupReady && live.signals.startup.registry != nil {
-		if err := live.signals.startup.Observe(DependencyReady, ReadinessHealthy); err != nil {
+		if err := live.signals.confirmStartup(); err != nil {
 			return err
 		}
 		live.startupReady = true

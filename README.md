@@ -143,6 +143,8 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 
 [napp的OAuth资源接线](napp/README.md)支持同一配置快照的静态JWKS、固定远程地址或metadata发现计划，并显式交给同一应用的Bearer授权路由；真实验证、资源日志和HTTP调用退出前保留来源依赖。
 
+统一发现为每个应用独占发现连接和注册生命周期。受管 Consul HTTP 注册从实际监听发布，必需实例经注册中心确认后应用才完成启动。Nacos 注册可用同一配置代的 HTTP 或 gRPC 文件计划装配。见 [多注册中心统一发现](napp/README.md#多注册中心统一发现)。
+
 ## 配置、安全与运行边界
 
 宿主投影构造参数并管理凭据、外部连接和唯一关闭者。napp 支持本地候选准备、安装发布、真实回收，以及显式接线的文件来源自动驱动。宿主管理健康路由，可使用 napp 的受管观测组件统一装配业务与系统指标、抓取和推送。跨度可通过 natelemetry 的有界队列和 OTLP/HTTP Collector 入口导出。支持的 Snapshot/Stats 与所需权限在组件文档中列明。

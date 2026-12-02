@@ -99,7 +99,13 @@ schema_registries:
 
 在同一份配置的 `discovery.connections` 中按名称放入 `static`、`dns`、`nacos`、`consul` 或 `kubernetes`。每个连接只选一个同名后端段。调用 `snapshot.DiscoveryRuntimePlan(ctx)` 取得计划，再用 `plan.Component()` 将其交给 Application。必需连接在资源准备阶段确认已声明服务的真实读取权。可选连接在首次业务观察时读取。Kubernetes 可使用明确的 `kubeconfig` 及上下文，或使用 `in_cluster` 的固定 ServiceAccount 投影。
 
-`DiscoveryRuntime.Connection(qualifier)` 取得同代来源，供 HTTP、gRPC 或普通观察共用。省略名字时使用显式的 `default_connection`，未声明时只选择 `primary`。注册发布通过同代配置的受管注册组件接线。声明发现组件为依赖后，应用在排干注册组件后释放其使用的发现池。
+`DiscoveryRuntime.Connection(qualifier)` 取得同代来源，供 HTTP、gRPC 或普通观察共用。省略名字时使用显式的 `default_connection`，未声明时只选择 `primary`。每次 `plan.Component()` 产生一个独占组件和运行句柄。第二个应用装配同一个组件会收到 `ErrDiscoveryRuntimeOwned`。多个应用可分别调用 `plan.Component()`。
+
+在 `discovery.registrations` 声明的 Consul HTTP 注册可由统一发现自动装配。应用须启用 `listener_ref` 指定的实际 HTTP 监听，省略引用时使用 `web`。Consul 的 `agent_addr` 用于写入，`api_addr` 用于一致性回查。HTTP 检查还需启用 `eligibility_probe`，并把原授权组件的 `DiscoveryEligibilityOwner` 指向本地资格目录，缺省为 `discovery`。TTL 检查从应用内部复验资格并定期续报。
+
+统一发现中的 Nacos 注册通过同一配置的显式文件计划装配。HTTP 使用 `DiscoveryEligibilityPlan.NacosHTTPRegistration`，内置 gRPC 使用 `DiscoveryEligibilityPlan.NacosGRPCRegistration` 与 `ServiceOptions.NacosGRPCRegistration`。同一份发现声明中的发布者共用一个资格目录。缺少对应发布者、监听或匹配资格时拒绝装配。
+
+`startup_required` 目标需要注册中心确认实际实例健康，应用才交付启动成功。`readiness_critical` 目标的远端证据失效时，应用及时撤销就绪。停机先停止续报并注销原实例，再释放自动装配的 Consul 注册使用的发现传输池。Consul agent 完成注销后，其目录按 Consul 自身的同步机制更新。
 
 `discovery.limits` 可设置 `max_connections`、`max_registrations`、`max_service_watches_per_connection`、`max_parallel_operations`、`max_watch_streams`、`max_transport_tasks`、`max_instances_per_service`、`max_total_instances` 和 `max_snapshot_bytes`。查询、传输和监听容量由全部连接共享，旧快照被宿主保留时继续计入实例和字节容量。停止时一次撤回全部连接的新访问资格，再等待实际任务结束。
 

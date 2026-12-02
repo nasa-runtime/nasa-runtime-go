@@ -26,8 +26,9 @@ type NacosGRPCRegistrationFilePlan struct {
 
 // NacosGRPCRegistrationPlan 绑定实际命名客户端和本地资格，供 ServiceRunner 冻结一个内置监听的注册。
 type NacosGRPCRegistrationPlan struct {
-	client  *nanacos.Client
-	options NacosHTTPRegistrationOptions
+	eligibility *DiscoveryEligibilityPlan
+	client      *nanacos.Client
+	options     NacosHTTPRegistrationOptions
 }
 
 type serviceNacosGRPCRegistration struct {
@@ -112,8 +113,9 @@ func (plan *NacosGRPCRegistrationFilePlan) Bind(client *nanacos.Client, eligibil
 	options.DiscoveryEligibilityOwner = eligibilityOwner
 	options.expectedReadiness = &plan.file.readiness
 	return &NacosGRPCRegistrationPlan{
-		client:  client,
-		options: options,
+		eligibility: plan.file.eligibility,
+		client:      client,
+		options:     options,
 	}, nil
 }
 
@@ -144,6 +146,9 @@ func (plan *NacosGRPCRegistrationPlan) component(grpc *serviceGRPC) Component {
 		Start:         owner.start,
 		StopAdmission: owner.stop,
 		Drain:         owner.drain,
+		discoveryBinding: &discoveryRegistrationBinding{
+			plan: plan.eligibility, name: plan.options.Registration, listener: serviceGRPCName, eligibility: plan.options.DiscoveryEligibilityOwner,
+		},
 	}
 }
 

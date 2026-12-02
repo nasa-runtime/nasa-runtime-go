@@ -8,10 +8,11 @@ import (
 
 // ConsulHTTPRegistrationFilePlan 固定同代文件中的可写连接、实际注册及其就绪策略。
 type ConsulHTTPRegistrationFilePlan struct {
-	qualifier string
-	source    consul.RegistrationSource
-	options   ConsulHTTPRegistrationOptions
-	readiness DiscoveryRegistrationReadiness
+	eligibility *DiscoveryEligibilityPlan
+	qualifier   string
+	source      consul.RegistrationSource
+	options     ConsulHTTPRegistrationOptions
+	readiness   DiscoveryRegistrationReadiness
 }
 
 // ConsulHTTPRegistration 取得原文件明确引用的 HTTP 监听注册目标。
@@ -45,7 +46,8 @@ func (plan *DiscoveryEligibilityPlan) ConsulHTTPRegistration(name string) (*Cons
 	api, _ := backend["api_addr"].(string)
 	datacenter, _ := backend["datacenter"].(string)
 	file := &ConsulHTTPRegistrationFilePlan{
-		qualifier: qualifier,
+		eligibility: plan,
+		qualifier:   qualifier,
 		source: consul.RegistrationSource{
 			AgentEndpoint: agent,
 			APIEndpoint:   api,
@@ -104,7 +106,14 @@ func (file *ConsulHTTPRegistrationFilePlan) Component(agent *consul.Agent, catal
 	options.DiscoveryEligibilityOwner = eligibilityOwner
 	readiness := file.readiness
 	options.expectedReadiness = &readiness
-	return NewConsulHTTPRegistrationComponent(agent, catalog, options)
+	component, err := NewConsulHTTPRegistrationComponent(agent, catalog, options)
+	if err != nil {
+		return Component{}, err
+	}
+	component.discoveryBinding = &discoveryRegistrationBinding{
+		plan: file.eligibility, name: options.Registration, listener: options.ListenerOwner, eligibility: eligibilityOwner,
+	}
+	return component, nil
 }
 
 // readTarget 在写入前冻结文件声明的监听、地址、元数据和就绪条件。

@@ -11,11 +11,12 @@ import (
 
 // NacosHTTPRegistrationFilePlan 固定同代文件中的 Nacos 注册、客户端作用域及就绪策略。
 type NacosHTTPRegistrationFilePlan struct {
-	qualifier string
-	source    nanacos.RegistrationSource
-	options   NacosHTTPRegistrationOptions
-	readiness DiscoveryRegistrationReadiness
-	login     *nanacos.NamingLogin
+	eligibility *DiscoveryEligibilityPlan
+	qualifier   string
+	source      nanacos.RegistrationSource
+	options     NacosHTTPRegistrationOptions
+	readiness   DiscoveryRegistrationReadiness
+	login       *nanacos.NamingLogin
 }
 
 // NacosHTTPRegistration 业务作用：把同一启动文件中的后端别名、实际监听和注册属性冻结为可写计划。
@@ -52,8 +53,9 @@ func (plan *DiscoveryEligibilityPlan) nacosRegistration(name, listener string) (
 		return nil, ErrNacosHTTPRegistration
 	}
 	file := &NacosHTTPRegistrationFilePlan{
-		qualifier: qualifier,
-		readiness: target.readiness,
+		eligibility: plan,
+		qualifier:   qualifier,
+		readiness:   target.readiness,
 		options: NacosHTTPRegistrationOptions{
 			ListenerOwner: target.listener,
 			Registration:  name,
@@ -125,7 +127,14 @@ func (file *NacosHTTPRegistrationFilePlan) Component(client *nanacos.Client, eli
 	options := file.options
 	options.DiscoveryEligibilityOwner = eligibilityOwner
 	options.expectedReadiness = &file.readiness
-	return NewNacosHTTPRegistrationComponent(client, options)
+	component, err := NewNacosHTTPRegistrationComponent(client, options)
+	if err != nil {
+		return Component{}, err
+	}
+	component.discoveryBinding = &discoveryRegistrationBinding{
+		plan: file.eligibility, name: options.Registration, listener: options.ListenerOwner, eligibility: eligibilityOwner,
+	}
+	return component, nil
 }
 
 // readInstance 业务作用：按原 Nacos 注册能力保存临时或持久属性、集群和实际权重。

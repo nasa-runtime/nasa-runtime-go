@@ -49,21 +49,23 @@ type ConsulHTTPRegistrationOptions struct {
 }
 
 type consulHTTPRegistrationOwner struct {
-	options ConsulHTTPRegistrationOptions
-	agent   *consul.Agent
-	catalog *consul.Provider
-	app     atomic.Pointer[Application]
-	live    atomic.Pointer[consulHTTPRegistrationRuntime]
+	options   ConsulHTTPRegistrationOptions
+	agent     *consul.Agent
+	openAgent func(context.Context) (*consul.Agent, error)
+	catalog   *consul.Provider
+	app       atomic.Pointer[Application]
+	live      atomic.Pointer[consulHTTPRegistrationRuntime]
 }
 
 type consulHTTPRegistrationRuntime struct {
-	source  *DiscoveryEligibility
-	signals *discoveryRegistrationSignals
-	member  *consul.Registration
-	life    context.Context
-	cancel  context.CancelFunc
-	started atomic.Bool
-	done    chan struct{}
+	source     *DiscoveryEligibility
+	signals    *discoveryRegistrationSignals
+	member     *consul.Registration
+	openMember func(context.Context) (*consul.Registration, error)
+	life       context.Context
+	cancel     context.CancelFunc
+	started    atomic.Bool
+	done       chan struct{}
 
 	issued           bool
 	acknowledged     bool
@@ -86,12 +88,23 @@ type consulHTTPRegistrationRuntime struct {
 //
 // 返回：拥有注册监督及注销责任的应用组件；声明非法时不调用 agent。
 func NewConsulHTTPRegistrationComponent(agent *consul.Agent, catalog *consul.Provider, options ConsulHTTPRegistrationOptions) (Component, error) {
+	return newConsulHTTPRegistrationComponent(agent, nil, catalog, options)
+}
+
+// newConsulHTTPRegistrationComponent 业务作用：统一冻结借入或由本代运行时取得的 Consul 注册。
+// 参数说明：
+// - agent：已核对节点身份的原 agent。
+// - openAgent：统一运行时在首次注册之前核对原写入节点的操作。
+// - catalog：同一注册使用的一致性目录。
+// - options：已声明的监听、注册及监督策略。
+// 返回：在外部写入前固定本地责任的组件，缺少写入来源或绑定非法时拒绝。
+func newConsulHTTPRegistrationComponent(agent *consul.Agent, openAgent func(context.Context) (*consul.Agent, error), catalog *consul.Provider, options ConsulHTTPRegistrationOptions) (Component, error) {
 	if options.Name == "" {
 		options.Name = "consul-http:" + options.Registration
 	}
 	if !validResourceName(options.Name) || !validResourceName(options.ListenerOwner) || !validResourceName(options.DiscoveryEligibilityOwner) ||
 		options.Name == options.ListenerOwner || options.Name == options.DiscoveryEligibilityOwner || options.ListenerOwner == options.DiscoveryEligibilityOwner ||
-		!validDiscoveryEligibilityName(options.Registration) || agent == nil || catalog == nil || !slices.Contains(catalog.Services(), options.Service) {
+		!validDiscoveryEligibilityName(options.Registration) || (agent == nil && openAgent == nil) || catalog == nil || !slices.Contains(catalog.Services(), options.Service) {
 		return Component{}, ErrConsulHTTPRegistration
 	}
 	if options.ProbeHost != "" && (!validHTTPServerHost(options.ProbeHost) || options.ProbeURL != "") {
@@ -113,9 +126,10 @@ func NewConsulHTTPRegistrationComponent(agent *consul.Agent, catalog *consul.Pro
 	}
 	options.Metadata = maps.Clone(options.Metadata)
 	owner := &consulHTTPRegistrationOwner{
-		options: options,
-		agent:   agent,
-		catalog: catalog,
+		options:   options,
+		agent:     agent,
+		openAgent: openAgent,
+		catalog:   catalog,
 	}
 	return Component{
 		Name:          options.Name,
@@ -222,7 +236,7 @@ func (owner *consulHTTPRegistrationOwner) bind(listener *httpServerInfo, source 
 			return err
 		}
 	}
-	member, err := owner.agent.NewRegistrationFor(owner.catalog, options.Service, consul.RegistrationOptions{
+	registration := consul.RegistrationOptions{
 		ID:        options.Registration,
 		Address:   address,
 		Metadata:  options.Metadata,
@@ -236,9 +250,24 @@ func (owner *consulHTTPRegistrationOwner) bind(listener *httpServerInfo, source 
 				return submit()
 			})
 		},
-	})
-	if err != nil {
-		return ErrConsulHTTPRegistration
+	}
+	var member *consul.Registration
+	var openMember func(context.Context) (*consul.Registration, error)
+	if owner.agent != nil {
+		var err error
+		member, err = owner.agent.NewRegistrationFor(owner.catalog, options.Service, registration)
+		if err != nil {
+			return ErrConsulHTTPRegistration
+		}
+	} else {
+		// 可选注册的写入端点可能暂时不可达，记录原绑定并由监督任务在原就绪策略下重试。
+		openMember = func(ctx context.Context) (*consul.Registration, error) {
+			agent, err := owner.openAgent(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return agent.NewRegistrationFor(owner.catalog, options.Service, registration)
+		}
 	}
 	if !signals.claimed.CompareAndSwap(false, true) {
 		// 同一注册声明只授予一个 owner 写入及发布远端健康的权限。
@@ -246,12 +275,13 @@ func (owner *consulHTTPRegistrationOwner) bind(listener *httpServerInfo, source 
 	}
 	life, cancel := context.WithCancel(context.Background())
 	owner.live.Store(&consulHTTPRegistrationRuntime{
-		source:  source,
-		signals: signals,
-		member:  member,
-		life:    life,
-		cancel:  cancel,
-		done:    make(chan struct{}),
+		source:     source,
+		signals:    signals,
+		member:     member,
+		openMember: openMember,
+		life:       life,
+		cancel:     cancel,
+		done:       make(chan struct{}),
 	})
 	return nil
 }
@@ -445,6 +475,14 @@ func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRu
 			// 远端禁用或失权仍有效，自己注销旧记录不能覆盖管理端此前的权限决定。
 			return nil
 		}
+		if live.member == nil {
+			member, err := live.openMember(ctx)
+			if err != nil {
+				return live.signals.observation.Observe(DependencyNotReady, ReadinessUnavailable)
+			}
+			live.member = member
+			live.openMember = nil
+		}
 		// 先记住唯一可能产生外部写入的身份，响应未知也由此 owner 继续回查和注销。
 		live.issued = true
 		err := live.member.Register(ctx)
@@ -488,12 +526,12 @@ func (owner *consulHTTPRegistrationOwner) observe(live *consulHTTPRegistrationRu
 	}
 	// 只有原实例重新取得完整健康证据才可解除管理端阻断，单独的本地恢复不授予写入权。
 	live.blocked = false
-	if err := live.signals.observation.ObserveReadyUntil(validUntil); err != nil {
+	if err := live.signals.observeRemoteReady(validUntil); err != nil {
 		return err
 	}
 	if !live.startupReady && live.signals.startup.registry != nil {
 		// 运行期可用证据先发布；首次确认只解除启动门禁，不能替代后续远端复验。
-		if err := live.signals.startup.Observe(DependencyReady, ReadinessHealthy); err != nil {
+		if err := live.signals.confirmStartup(); err != nil {
 			return err
 		}
 		live.startupReady = true

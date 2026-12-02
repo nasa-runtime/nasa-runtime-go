@@ -31,8 +31,10 @@ type DiscoveryRuntimePlan struct {
 // DiscoveryRuntime 是只允许查找同代发现连接的应用观察入口。
 type DiscoveryRuntime struct {
 	claimed atomic.Bool
+	plan    *DiscoveryRuntimePlan
 	owner   atomic.Pointer[nadisc.Owner]
 	closers []func(context.Context) error
+	consul  map[string]*discoveryConsulBinding
 }
 
 // DiscoveryRuntimePlan 业务作用：冻结整个 discovery 目录及共享额度，供同一组件装配全部 provider。
@@ -80,14 +82,17 @@ func (s *ConfigSnapshot) DiscoveryRuntimePlan(ctx context.Context) (*DiscoveryRu
 	}, nil
 }
 
-// Component 业务作用：把整组发现来源的准备、摘流、实际退出和连接池释放交给同一个应用组件。
+// Component 业务作用：为一个应用独占准备、摘流、实际退出及连接池释放责任，装配时核对同代注册。
 // 参数说明: 无。
-// 返回：应用组件和只读运行入口。空计划拒绝；后端直到 Prepare 才创建。
+// 返回：独占应用组件和只读运行入口。空计划拒绝，后端直到 Prepare 才创建。
 func (plan *DiscoveryRuntimePlan) Component() (Component, *DiscoveryRuntime, error) {
 	if plan == nil || plan.eligibility == nil {
 		return Component{}, nil, ErrDiscoveryRuntime
 	}
-	runtime := &DiscoveryRuntime{}
+	runtime := &DiscoveryRuntime{
+		plan:   plan,
+		consul: make(map[string]*discoveryConsulBinding),
+	}
 	return Component{
 		Name:             DiscoveryRuntimeComponent,
 		discoveryRuntime: runtime,
@@ -95,7 +100,7 @@ func (plan *DiscoveryRuntimePlan) Component() (Component, *DiscoveryRuntime, err
 			specs := make([]nadisc.ConnectionSpec, 0, len(plan.connections))
 			for _, name := range slices.Sorted(maps.Keys(plan.connections)) {
 				// 保留已取得的连接池责任，后续配置无效时由原组件逆序清理。
-				spec, closeProvider, err := plan.openConnection(ctx, name)
+				spec, closeProvider, err := runtime.openConnection(ctx, name)
 				if closeProvider != nil {
 					runtime.closers = append(runtime.closers, closeProvider)
 				}

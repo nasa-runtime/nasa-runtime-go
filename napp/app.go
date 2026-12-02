@@ -118,6 +118,8 @@ type Component struct {
 	httpListener      *applicationHTTPServerOwner
 	httpAuthorization *authorizationComponent
 	discoveryRuntime  *DiscoveryRuntime
+	discoveryBinding  *discoveryRegistrationBinding
+	discoveryManaged  map[string]DiscoveryRegistrationReadiness
 }
 
 // Report 是独立的关闭观察结果，不把等待超时记为工作已终止。
@@ -172,6 +174,8 @@ type Application struct {
 	readiness            *ReadinessRegistry
 	initializerReadiness *ReadinessRegistry
 	registrationKeys     sync.Map
+	discoveryStartup     []string
+	discoveryChanged     chan struct{}
 	shutdownTasks        *shutdownTaskGroup
 	readinessFault       nalog.EventGate
 	diagnosticSources    *diagnosticSources
@@ -185,6 +189,11 @@ func New(components ...Component) (application *Application, result error) {
 	defer func() {
 		observePlanResult(len(components), result)
 	}()
+	assembled, discoveryStartup, err := assembleDiscoveryRegistrations(components)
+	if err != nil {
+		return nil, err
+	}
+	components = assembled
 	byName := make(map[string]Component, len(components))
 	for _, component := range components {
 		if component.discoveryRuntime != nil && component.Name != DiscoveryRuntimeComponent {
@@ -260,12 +269,16 @@ func New(components ...Component) (application *Application, result error) {
 			entries:       make(map[resourceKey]resourceEntry),
 			applicationID: id,
 		},
-		released:      make(map[string]bool),
-		startupDone:   make(chan struct{}),
-		stopRequested: make(chan struct{}),
-		id:            id,
-		logger:        logger,
-		observations:  make([]componentObservation, len(plan)),
+		released:         make(map[string]bool),
+		startupDone:      make(chan struct{}),
+		stopRequested:    make(chan struct{}),
+		id:               id,
+		logger:           logger,
+		observations:     make([]componentObservation, len(plan)),
+		discoveryStartup: discoveryStartup,
+	}
+	if len(discoveryStartup) != 0 {
+		application.discoveryChanged = make(chan struct{}, 1)
 	}
 	// 目录内的运行期owner只能把关键失败交回原应用，不能按名称或外部回调切换停止权威。
 	application.directory.application = application
@@ -408,7 +421,10 @@ func (a *Application) startPlan(ctx context.Context) error {
 		}
 	}
 	// 所有可失败步骤完成后再发布业务资格；关闭若先到达，旧应用不能再次开放。
-	return a.publishStartupAdmission(ctx)
+	if err := a.publishStartupAdmission(ctx); err != nil {
+		return err
+	}
+	return a.waitDiscoveryStartup(ctx)
 }
 
 // Shutdown 业务作用：先撤销全局准入，再持续排干和关闭；多次调用可观察同一关闭责任。

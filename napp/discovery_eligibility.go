@@ -5,12 +5,15 @@ import (
 	"errors"
 	"slices"
 	"sync/atomic"
+	"time"
 )
 
 const DiscoveryEligibilityResource = "discovery_eligibility"
 const (
 	defaultDiscoveryEligibilityRegistrations = 64
 	maxDiscoveryEligibilityRegistrations     = 65536
+	discoveryStartupPrefix                   = "discovery.startup:"
+	discoveryRegistrationPrefix              = "discovery.registration:"
 )
 
 var ErrDiscoveryEligibility = errors.New("napp: invalid discovery eligibility declaration")
@@ -42,6 +45,7 @@ type discoveryRegistrationSignals struct {
 	observation ReadinessContributor
 	policy      DiscoveryRegistrationReadiness
 	claimed     atomic.Bool
+	changed     chan struct{}
 }
 
 // NewDiscoveryEligibilityComponent 冻结注册探针可观察的原目标目录。
@@ -80,7 +84,8 @@ func NewDiscoveryEligibilityComponent(options DiscoveryEligibilityOptions) (Comp
 		return Component{}, ErrDiscoveryEligibility
 	}
 	return Component{
-		Name: options.Name,
+		Name:             options.Name,
+		discoveryManaged: managed,
 		Prepare: func(ctx context.Context, scope *Scope) error {
 			if ctx == nil || !validResourceScope(scope) || scope.directory.application == nil {
 				return ErrResourceInvalid
@@ -154,12 +159,12 @@ func registerDiscoveryReadiness(app *Application, scope *Scope, managed map[stri
 		policy := managed[name]
 		if policy.StartupRequired {
 			definitions = append(definitions, ReadinessDependency{
-				Name:   "discovery.startup:" + name,
+				Name:   discoveryStartupPrefix + name,
 				Policy: ReadinessPolicy{AffectsReady: true, FailureThreshold: 1, RecoveryThreshold: 1},
 			})
 		}
 		definitions = append(definitions, ReadinessDependency{
-			Name:   "discovery.registration:" + name,
+			Name:   discoveryRegistrationPrefix + name,
 			Policy: ReadinessPolicy{AffectsReady: policy.ReadinessCritical, FailureThreshold: 1, RecoveryThreshold: 1},
 		})
 	}
@@ -173,6 +178,7 @@ func registerDiscoveryReadiness(app *Application, scope *Scope, managed map[stri
 		target := &discoveryRegistrationSignals{policy: managed[name]}
 		if target.policy.StartupRequired {
 			target.startup = contributors[0]
+			target.changed = app.discoveryChanged
 			contributors = contributors[1:]
 		}
 		target.observation = contributors[0]
@@ -180,6 +186,39 @@ func registerDiscoveryReadiness(app *Application, scope *Scope, managed map[stri
 		signals[name] = target
 	}
 	return signals, nil
+}
+
+// confirmStartup 业务作用：将同一注册的首次远端健康证据交给原应用启动栈。
+// 参数说明: 无。
+// 返回：就绪目录更新成功后才解除启动等待；证据发布失败时保留等待及原错误。
+func (signals *discoveryRegistrationSignals) confirmStartup() error {
+	if err := signals.startup.Observe(DependencyReady, ReadinessHealthy); err != nil {
+		return err
+	}
+	signals.notifyStartup()
+	return nil
+}
+
+// observeRemoteReady 业务作用：以同一远端实例的有效期限更新证据，唤醒等待完整启动证据的应用。
+// 参数说明：
+// - deadline：原健康回查证明在本地可使用的截止时刻。
+// 返回：实际证据发布成功后通知等待者，否则保留原错误。
+func (signals *discoveryRegistrationSignals) observeRemoteReady(deadline time.Time) error {
+	if err := signals.observation.ObserveReadyUntil(deadline); err != nil {
+		return err
+	}
+	signals.notifyStartup()
+	return nil
+}
+
+// notifyStartup 业务作用：合并本轮注册确认或续期通知，应用启动栈只使用目录内的实际证据裁决。
+// 参数说明: 无。
+// 返回：最多保留一个待处理信号，等待者缺席时不阻塞注册监督。
+func (signals *discoveryRegistrationSignals) notifyStartup() {
+	select {
+	case signals.changed <- struct{}{}:
+	default:
+	}
 }
 
 // declares 核对注册目标是否来自同一不可变目录。

@@ -40,6 +40,10 @@ func runtimeNodeReason(err error) (int, string, slog.Level) {
 		return 3, "authority", slog.LevelWarn
 	case errors.Is(err, ErrSourceBusy), errors.Is(err, ErrHandlerCapacity), errors.Is(err, ErrMaintenanceSourceBudget):
 		return 6, "capacity", slog.LevelWarn
+	case errors.Is(err, ErrLuaKeyPolicy):
+		return 8, "lua_key_policy", slog.LevelError
+	case errors.Is(err, ErrLuaKeyProbe):
+		return 9, "lua_key_probe", slog.LevelWarn
 	default:
 		return 5, "control_failed", slog.LevelError
 	}

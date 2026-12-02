@@ -60,7 +60,7 @@ type ordinaryNodeState struct {
 	cleanup          bool
 	cleanupAttempted bool
 	idle             chan struct{}
-	events           [7]nalog.EventGate
+	events           [9]nalog.EventGate
 }
 
 // NewOrdinaryNode 业务作用：冻结普通节点的私有登记、心跳、消费与持久维护计划，使阶段保护共同关闭后续业务准入。

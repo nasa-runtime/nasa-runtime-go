@@ -92,6 +92,10 @@ func (s *ordinaryNodeState) startOrdinaryControl(parent context.Context, operati
 func (s *ordinaryNodeState) ordinaryStartup(ctx context.Context, registered, ready chan struct{}) error {
 	s.recoverOrdinaryNode(1)
 	jobLogger.Info("RedisJob ordinary node started", "source_id", s.profile.layout.source.id, "layout_id", s.profile.layout.id, "node_id", s.id, "operation", "ordinary_node", "workers", s.dispatch.workers)
+	// 派发可能进入串行领取，发布可执行成员前须确认真实来源允许访问同槽的领取索引。
+	if err := s.profile.probeLuaKeyAccess(ctx); err != nil {
+		return err
+	}
 	r := &ExecutorRegistry{state: s.registry}
 	for _, declaration := range s.registry.declarations {
 		if err := s.ordinaryStartupAdmission(ctx); err != nil {

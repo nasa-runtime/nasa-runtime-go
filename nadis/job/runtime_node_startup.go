@@ -102,6 +102,10 @@ func (s *runtimeNodeState) startRuntimeNodeCall(parent context.Context, operatio
 func (s *runtimeNodeState) runtimeStartup(ctx context.Context, registered, ready chan struct{}) error {
 	s.recoverRuntimeNode(1)
 	jobLogger.Info("RedisJob runtime node started", "source_id", s.profile.layout.source.id, "layout_id", s.profile.layout.id, "node_id", s.id, "operation", "runtime_node", "capabilities", len(s.registry.declarations))
+	// 策略不兼容时在登记执行者和确认订阅前停止，避免将不可工作的节点交给远端调度。
+	if err := s.profile.probeLuaKeyAccess(ctx); err != nil {
+		return err
+	}
 	if s.subscriptionPlan != nil {
 		if err := s.openRuntimeNodeSubscription(ctx, s.managedSubscription); err != nil {
 			return err

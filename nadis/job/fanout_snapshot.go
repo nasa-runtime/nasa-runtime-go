@@ -130,7 +130,10 @@ func (s *runtimeProfileState) readFanoutSnapshot(ctx context.Context, plan fanou
 		return nil, err
 	}
 	raw, commandErr := s.layout.source.client.Eval(ctx, fanoutSnapshotScript, plan.keys, plan.args...).Result()
-	if commandErr != nil {
+	if rejectsLuaKeyAccess(commandErr) {
+		// 快照脚本只读，此处可明确报告后端策略拒绝，无需保留可能的写入结果。
+		err = ErrLuaKeyPolicy
+	} else if commandErr != nil {
 		err = ErrFanoutSnapshotUnknown
 	} else {
 		snapshot, err = parseClusterSnapshot(raw, plan)

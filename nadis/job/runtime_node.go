@@ -74,7 +74,7 @@ type runtimeNodeState struct {
 	subscriptionCleanupPending bool
 	unsettled                  bool
 	idle                       chan struct{}
-	events                     [8]nalog.EventGate
+	events                     [10]nalog.EventGate
 }
 
 // NewRuntimeNode 业务作用：装配当前节点的唯一登记、共同业务容量、跨槽任务协调及同一准入保护。

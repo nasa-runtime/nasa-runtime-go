@@ -253,6 +253,12 @@ INFO记录本次元数据确认及恢复，WARN记录拓扑和容量拒绝，ERR
 Lua内部命令权限、Pub/Sub订阅接线、实际时钟与GC预算、租约、worker能力登记或其它节点tzdb一致。
 探测后拓扑仍可能变化；参数marker与命令证据分别核对，成功不会启动调度器、开放业务路由或授予执行权。
 
+### Dragonfly Lua 执行策略
+
+RedisJob 的 Fanout 快照按当前执行者索引读取同槽执行者键，串行领取在同一 Lua 原子步骤中读取同槽回收索引。Dragonfly 部署须允许 Lua 访问脚本运行时选择的同槽键。可在承载 RedisJob 的实例统一设置 `--default_lua_flags=allow-undeclared-keys`。执行阶段依赖脚本原子性，保持 `disable-atomicity` 关闭。部署多个主节点时在所有承载 RedisJob 槽的实例使用同一策略。 [Dragonfly Lua 文档](https://www.dragonflydb.io/blog/leveraging-power-of-lua-scripting)
+
+`RuntimeNode` 与 `OrdinaryNode` 在登记执行者前运行只读检查。显式装配可先调用 `RuntimeProfile.ProbeLuaKeyAccess(ctx)`。它通过原来源在注册目录槽上执行实际 Lua 读请求，无需读取服务器配置，也不创建 Redis 键。默认严格策略返回 `ErrLuaKeyPolicy`，受管节点保持未就绪，诊断原因为 `lua_key_policy`。传输或回执故障返回 `ErrLuaKeyProbe`，诊断原因为 `lua_key_probe`。拓扑或策略变更后重新检查。低层写入一旦提交，仍按原回执合同处理未知结果。
+
 ## 普通Run只读原子投影
 
 `layout.ReadRun(ctx, shard, runID)`按原来源、明确分片与32位小写hex身份读取普通Run，不搜索其它分片。

@@ -62,6 +62,12 @@ ws_clients:
 
 每个启用的 Kafka 来源持续更新 `kafka.<来源名>` 就绪项。`Application.IsReady`、`Application.Snapshot().Ready` 和 `Application.Admit` 都核对此证据。受管消费组重新分配时，原要求全部恢复后才重新接流。消费组意外退出会触发原应用停机。只生产的来源通过独立只读连接按期查验集群元数据，也可在 `container.readiness.producer_probe_topic` 指定一个已声明主题。`container.monitor_interval_ms` 默认 500，范围 100 至 10000 毫秒，超过三个周期没有新证据时应用撤销就绪。停机取消在途探测并等待任务退出。
 
+## 应用诊断快照
+
+`Application.DiagnosticSnapshot(limit)`、`ServiceRunner.DiagnosticSnapshot(limit)` 和 `Batch.DiagnosticSnapshot(limit)` 在本地读取同一应用的生命周期、就绪和现有遥测状态。通过 `NewDiagnosticComponent` 接入宿主正在使用的配置发布槽、Mapper 生效策略及按来源分组的 Redis 分区执行域。采样保留同代的期望配置版本和各目标最后成功应用的版本。
+
+每个领域和 Redis 子层的明细上限为 1 至 256，截断时仍保留整体就绪和生命周期状态。各领域分别带采样时刻。动态名称只按逻辑标识展示，聚合入口不包含配置正文、凭据、SQL、参数或原错误链，也不发起健康探测或外部请求。
+
 ## 命名 Schema Registry
 
 `NewSchemaRegistriesInitializer` 为 Service 或有限 Batch 准备最多 64 个独立的 Confluent Registry。每个名称关联自己的基址、认证、预算和缓存。准备阶段核对配置与 TLS 材料，HTTP 请求由业务操作发起。使用 `nafka.DefaultConfluentRegistryOptions` 得到默认预算，并对确实需要注册的名称显式启用 `AutoRegister`。

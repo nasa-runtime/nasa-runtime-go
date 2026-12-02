@@ -173,6 +173,7 @@ type Application struct {
 	registrationKeys     sync.Map
 	shutdownTasks        *shutdownTaskGroup
 	readinessFault       nalog.EventGate
+	diagnosticSources    *diagnosticSources
 }
 
 // New 业务作用：在任何资源 I/O 前检查组件重名、缺失依赖和依赖环并冻结顺序。

@@ -81,7 +81,7 @@ func assembleDiscoveryRegistrations(components []Component) ([]Component, []stri
 			// 显式发布者必须来自完整相同的启动声明，借用同名资格或监听不能替代本代注册。
 			installed, present := byName[binding.eligibility].discoveryManaged[name]
 			listener, listening := byName[binding.listener]
-			if !reflect.DeepEqual(binding.plan.declaration, plan.eligibility.declaration) || !present || installed != policy ||
+			if binding.plan == nil || !reflect.DeepEqual(binding.plan.declaration, plan.eligibility.declaration) || !present || installed != policy ||
 				!listening || (listener.httpListener == nil && binding.listener != serviceGRPCName) {
 				return nil, nil, fmt.Errorf("%w: incompatible publisher for %q", ErrDiscoveryRuntime, name)
 			}
@@ -128,6 +128,25 @@ func assembleDiscoveryRegistrations(components []Component) ([]Component, []stri
 		generated = append(generated, eligibility)
 	}
 	return append(slices.Clone(components), generated...), pending, nil
+}
+
+// collectExplicitDiscoveryStartup 业务作用：把实际发布组件需要确认的目标纳入同一应用启动屏障。
+// 参数说明：
+// - components：已装配的发布组件和资格目录。
+// - pending：统一声明已经纳入的必需目标。
+// 返回：包含显式发布者目标的有序集合；独立资格声明本身不代表存在发布者。
+func collectExplicitDiscoveryStartup(components map[string]Component, pending []string) []string {
+	for _, component := range components {
+		binding := component.discoveryBinding
+		if binding == nil || slices.Contains(pending, binding.name) {
+			continue
+		}
+		if components[binding.eligibility].discoveryManaged[binding.name].StartupRequired {
+			pending = append(pending, binding.name)
+		}
+	}
+	slices.Sort(pending)
+	return pending
 }
 
 // consulRegistration 业务作用：用本代 Consul 池和实际 HTTP 监听装配原注册监督，令摘流先于连接池释放。
@@ -202,7 +221,7 @@ func (a *Application) waitDiscoveryStartup(ctx context.Context) error {
 			return errors.Join(ErrDiscoveryRuntime, err)
 		}
 		// 同时复验全部必需目标。先完成的实例失权后，仍需重新确认才可交付应用启动成功。
-		if registry.discoveryStartupReady(a.discoveryStartup) {
+		if a.discoveryStartupReady(registry) {
 			if err := a.publishStartupAdmission(ctx, registry); err != errDiscoveryStartupPending {
 				return err
 			}
@@ -215,17 +234,35 @@ func (a *Application) waitDiscoveryStartup(ctx context.Context) error {
 	}
 }
 
+// discoveryRequiredReadyLocked 业务作用：复验来自显式及统一发布路径的所有必要确认。
+// 参数说明：
+// - registry：包含本应用各实际发布者证据的目录，调用者持有其锁。
+// - now：同一轮验证使用的单调时刻。
+// 返回：所有必需远端注册均具备当前确认时为 true。
+func (a *Application) discoveryRequiredReadyLocked(registry *ReadinessRegistry, now time.Time) bool {
+	if a.grpcRegistrationStartup {
+		index, exists := registry.byName[serviceGRPCRegistrationName]
+		if !exists {
+			return false
+		}
+		if state, _ := registry.entries[index].effectiveReadiness(now); state != DependencyReady {
+			return false
+		}
+	}
+	return registry.discoveryStartupReadyLocked(a.discoveryStartup, now)
+}
+
 // discoveryStartupReady 业务作用：用同一时刻的远端观察复验全部必需注册，禁止组合曾经各自通过的过期证据。
 // 参数说明：
-// - names：应用装配时冻结的原必需注册名称。
+// - registry：本代注册证据目录，尚未安装时为空。
 // 返回：在同一目录读锁下均曾确认并仍然可用时为 true。
-func (registry *ReadinessRegistry) discoveryStartupReady(names []string) bool {
+func (a *Application) discoveryStartupReady(registry *ReadinessRegistry) bool {
 	if registry == nil {
 		return false
 	}
 	registry.mu.RLock()
 	defer registry.mu.RUnlock()
-	return registry.discoveryStartupReadyLocked(names, time.Now())
+	return a.discoveryRequiredReadyLocked(registry, time.Now())
 }
 
 // discoveryStartupReadyLocked 业务作用：在发布业务准入时以同一单调时刻复验本代全部目标。

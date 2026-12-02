@@ -117,8 +117,8 @@ func (a *Application) admitWithReadiness(transport bool, excluded ReadinessContr
 			skip = excluded.index
 		}
 		bootstrapping := transport && !a.gate.open
-		if registry != nil && !registry.readinessReadyLocked(now, -1, component, bootstrapping) ||
-			hosted != nil && !hosted.readinessReadyLocked(now, skip, component, bootstrapping) {
+		if registry != nil && !registry.readinessReadyLocked(now, -1, component, transport, bootstrapping) ||
+			hosted != nil && !hosted.readinessReadyLocked(now, skip, component, transport, bootstrapping) {
 			return ErrDependenciesNotReady
 		}
 		return accept()
@@ -131,7 +131,7 @@ func (a *Application) admitWithReadiness(transport bool, excluded ReadinessContr
 func (r *ReadinessRegistry) readinessReady() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.readinessReadyLocked(time.Now(), -1, "", false)
+	return r.readinessReadyLocked(time.Now(), -1, "", false, false)
 }
 
 // readinessReadyLocked 业务作用：让就绪观察与业务受理共享同一证据计算，不用发布者最后一次布尔值替代期限复验。
@@ -139,16 +139,21 @@ func (r *ReadinessRegistry) readinessReady() bool {
 // - now：持有目录锁时取得的单调时刻。
 // - skip：唯一允许为自身生成证据的内建项，负数表示不跳过。
 // - component：仅在本地资格观察时排除自身外部确认用的组件名。
+// - registration：仅实际发布者的本地资格检查跳过远端注册证据。
 // - bootstrapping：仅框架启动探针可以跳过需要本次发布或业务开闸才能产生的证据。
 // 返回：不存在关键Unknown或NotReady时true；调用者负责持有目录读锁或写锁。
-func (r *ReadinessRegistry) readinessReadyLocked(now time.Time, skip int, component string, bootstrapping bool) bool {
+func (r *ReadinessRegistry) readinessReadyLocked(now time.Time, skip int, component string, registration, bootstrapping bool) bool {
 	for index := range r.entries {
 		if index == skip {
 			continue
 		}
 		entry := r.entries[index]
+		if registration && entry.registrationOutput {
+			// 远端确认由各发布者并行产生；本地资格不能依赖其它发布者已有确认，否则启动及恢复可互相阻塞。
+			continue
+		}
 		if bootstrapping && entry.startupOutput {
-			// 启动探针不等待由自己、其它注册或尚未开放的业务循环产生的证据，避免相互等待。
+			// 启动探针不等待尚未开放的业务循环产生的证据，否则首代无法进入运行。
 			continue
 		}
 		if component != "" && entry.definition.Component == component {
@@ -170,4 +175,16 @@ func (c ReadinessContributor) markStartupOutput() {
 	c.registry.mu.Lock()
 	defer c.registry.mu.Unlock()
 	c.registry.entries[c.index].startupOutput = true
+}
+
+// markRegistrationOutput 业务作用：让发现发布者按本地资格独立推进，应用仍统一消费远端证据。
+// 参数说明：
+// - changed：当前应用启动等待的通知队列，目标无需启动确认时为空。
+// 返回：登记完成。公开就绪和业务准入仍复验原证据。
+func (c ReadinessContributor) markRegistrationOutput(changed chan<- struct{}) {
+	c.registry.mu.Lock()
+	defer c.registry.mu.Unlock()
+	entry := c.registry.entries[c.index]
+	entry.registrationOutput = true
+	entry.startupChanged = changed
 }

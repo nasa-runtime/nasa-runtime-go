@@ -64,7 +64,7 @@ func (a *Application) publishStartupAdmission(ctx context.Context, registry *Rea
 			return err
 		}
 		// 当前证据和业务开闸使用同一个临界区，期间的撤权不能从探测观察与开闸之间穿过。
-		if registry != nil && !registry.discoveryStartupReadyLocked(a.discoveryStartup, time.Now()) {
+		if registry != nil && !a.discoveryRequiredReadyLocked(registry, time.Now()) {
 			return errDiscoveryStartupPending
 		}
 		// 所有关键连接的权威保留到门禁内存提交完成，断连按同一个保护顺序裁决。

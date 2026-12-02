@@ -156,6 +156,13 @@ func newServiceWithInitializers(components []Component, initializers []Initializ
 		if hook != nil {
 			hook.application = application
 		}
+		if grpc != nil && grpc.registration != nil {
+			application.grpcRegistrationStartup = true
+			if application.discoveryChanged == nil {
+				application.discoveryChanged = make(chan struct{}, 1)
+			}
+			grpc.registration.readiness.markRegistrationOutput(application.discoveryChanged)
+		}
 		if readiness != nil {
 			// 私有目录在交付应用前绑定本代；固定监听器占据首批条目，后续只有当前 Hosted 阶段能增项。
 			readiness.applicationID = application.id

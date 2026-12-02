@@ -121,6 +121,11 @@ func NewNacosHTTPRegistrationComponent(client *nanacos.Client, options NacosHTTP
 		Start:         owner.start,
 		StopAdmission: owner.stop,
 		Drain:         owner.drain,
+		discoveryBinding: &discoveryRegistrationBinding{
+			name:        options.Registration,
+			listener:    options.ListenerOwner,
+			eligibility: options.DiscoveryEligibilityOwner,
+		},
 	}, nil
 }
 

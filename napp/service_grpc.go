@@ -107,7 +107,6 @@ func (h *serviceGRPC) assemble(components []Component, tasks []ManagedTask, read
 			registry: readiness,
 			index:    readiness.byName[serviceGRPCRegistrationName],
 		}
-		registry.readiness.markStartupOutput()
 		tasks = append(tasks, ManagedTask{
 			Name: serviceGRPCRegistrationName,
 			Role: CriticalTask,

@@ -89,7 +89,9 @@ type readinessEntry struct {
 	revision   uint64
 	fault      nalog.EventGate
 
-	startupOutput bool
+	startupOutput      bool
+	registrationOutput bool
+	startupChanged     chan<- struct{}
 }
 
 // ReadinessRegistry 聚合有界目录的就绪证据。私有目录可包含构造期固定条目，并在 Hosted 启动阶段接受登记。使用后不可复制。

@@ -212,14 +212,15 @@ type Application struct {
 	startFault       nalog.EventGate
 	historyFault     nalog.EventGate
 
-	readiness            *ReadinessRegistry
-	initializerReadiness *ReadinessRegistry
-	registrationKeys     sync.Map
-	discoveryStartup     []string
-	discoveryChanged     chan struct{}
-	shutdownTasks        *shutdownTaskGroup
-	readinessFault       nalog.EventGate
-	diagnosticSources    *diagnosticSources
+	readiness               *ReadinessRegistry
+	initializerReadiness    *ReadinessRegistry
+	registrationKeys        sync.Map
+	discoveryStartup        []string
+	grpcRegistrationStartup bool
+	discoveryChanged        chan struct{}
+	shutdownTasks           *shutdownTaskGroup
+	readinessFault          nalog.EventGate
+	diagnosticSources       *diagnosticSources
 }
 
 // New 业务作用：在任何资源 I/O 前检查组件重名、缺失依赖和依赖环并冻结顺序。
@@ -249,6 +250,7 @@ func New(components ...Component) (application *Application, result error) {
 		component.Dependencies = append([]string(nil), component.Dependencies...)
 		byName[component.Name] = component
 	}
+	discoveryStartup = collectExplicitDiscoveryStartup(byName, discoveryStartup)
 	var plan []Component
 	visited := make(map[string]uint8)
 	var visit func(string) error
@@ -462,7 +464,7 @@ func (a *Application) startPlan(ctx context.Context) error {
 			return err
 		}
 	}
-	if len(a.discoveryStartup) != 0 {
+	if len(a.discoveryStartup) != 0 || a.grpcRegistrationStartup {
 		// 启动探测需要真实监听，但必需注册的当前证据齐备前只授予框架传输权。
 		if err := a.gate.enableTransport(); err != nil {
 			return err

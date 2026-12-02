@@ -85,6 +85,13 @@ func (c ReadinessContributor) observeReadiness(state DependencyState, reason Rea
 	} else {
 		decision = entry.fault.Failure()
 	}
+	if currentState == DependencyReady {
+		// 在目录提交当前确认后唤醒等待者，避免诊断日志阻塞业务准入裁决。
+		select {
+		case entry.startupChanged <- struct{}{}:
+		default:
+		}
+	}
 	r.mu.Unlock()
 	observeReadinessCall(r, r.observationFault, "readiness_observe", nil)
 	observeDependencyState(r, c.index, revision, currentState, currentReason, decision)

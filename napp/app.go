@@ -117,6 +117,7 @@ type Component struct {
 
 	httpListener      *applicationHTTPServerOwner
 	httpAuthorization *authorizationComponent
+	discoveryRuntime  *DiscoveryRuntime
 }
 
 // Report 是独立的关闭观察结果，不把等待超时记为工作已终止。
@@ -186,6 +187,9 @@ func New(components ...Component) (application *Application, result error) {
 	}()
 	byName := make(map[string]Component, len(components))
 	for _, component := range components {
+		if component.discoveryRuntime != nil && component.Name != DiscoveryRuntimeComponent {
+			return nil, ErrDiscoveryRuntime
+		}
 		if component.Name == "" || strings.TrimSpace(component.Name) != component.Name {
 			return nil, fmt.Errorf("napp: invalid component name %q", component.Name)
 		}
@@ -236,6 +240,12 @@ func New(components ...Component) (application *Application, result error) {
 			if err := listener.validateAuthorizationMount(authority); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if runtime := byName[DiscoveryRuntimeComponent].discoveryRuntime; runtime != nil {
+		// 只有通过完整图校验的应用可取得原组件的准备和关闭职责，拒绝者不会进入其收尾路径。
+		if !runtime.claimed.CompareAndSwap(false, true) {
+			return nil, ErrDiscoveryRuntimeOwned
 		}
 	}
 	id := applicationSequence.Add(1)

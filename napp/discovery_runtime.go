@@ -14,7 +14,10 @@ import (
 
 const DiscoveryRuntimeComponent = "discovery.runtime"
 
-var ErrDiscoveryRuntime = errors.New("napp: invalid managed discovery runtime")
+var (
+	ErrDiscoveryRuntime      = errors.New("napp: invalid managed discovery runtime")
+	ErrDiscoveryRuntimeOwned = errors.New("napp: managed discovery component already belongs to an application")
+)
 
 // DiscoveryRuntimePlan 保有同一配置代的具名发现来源和共享资源限制。
 type DiscoveryRuntimePlan struct {
@@ -27,6 +30,7 @@ type DiscoveryRuntimePlan struct {
 
 // DiscoveryRuntime 是只允许查找同代发现连接的应用观察入口。
 type DiscoveryRuntime struct {
+	claimed atomic.Bool
 	owner   atomic.Pointer[nadisc.Owner]
 	closers []func(context.Context) error
 }
@@ -85,7 +89,8 @@ func (plan *DiscoveryRuntimePlan) Component() (Component, *DiscoveryRuntime, err
 	}
 	runtime := &DiscoveryRuntime{}
 	return Component{
-		Name: DiscoveryRuntimeComponent,
+		Name:             DiscoveryRuntimeComponent,
+		discoveryRuntime: runtime,
 		Prepare: func(ctx context.Context, scope *Scope) error {
 			specs := make([]nadisc.ConnectionSpec, 0, len(plan.connections))
 			for _, name := range slices.Sorted(maps.Keys(plan.connections)) {

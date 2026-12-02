@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"net/netip"
 	"reflect"
@@ -20,12 +21,13 @@ import (
 )
 
 const (
-	MaxServices     = 64
-	MaxMethods      = 256
-	MaxMessageBytes = 64 << 20
-	MaxActiveRPCs   = 4096
-	MaxDrainTimeout = 2 * time.Minute
-	maxUnaryTimeout = 5 * time.Minute
+	MaxServices = 64
+	MaxMethods  = 256
+	// MaxMessageBytes 是未声明部署上界时允许的单消息字节数。
+	MaxMessageBytes            = 64 << 20
+	MaxActiveRPCs              = 4096
+	MaxDrainTimeout            = 2 * time.Minute
+	defaultUnaryTimeoutCeiling = 5 * time.Minute
 )
 
 var (
@@ -37,7 +39,7 @@ var (
 	ErrServerTransportPolicy = errors.New("nagrpc: invalid listener transport policy")
 )
 
-// ServerCeilings 限定部署允许的单消息和一元调用上界，字段为零时沿用组件硬上限。
+// ServerCeilings 限定部署允许的单消息和一元调用上界，字段为零时沿用组件默认值。
 type ServerCeilings struct {
 	MessageSizeBytes int
 	UnaryTimeout     time.Duration
@@ -104,7 +106,7 @@ func DefaultServerConfig(listen netip.AddrPort) ServerConfig {
 		RPC:                      defaultRPCLimits(),
 		Ceilings: ServerCeilings{
 			MessageSizeBytes: MaxMessageBytes,
-			UnaryTimeout:     maxUnaryTimeout,
+			UnaryTimeout:     defaultUnaryTimeoutCeiling,
 		},
 	}
 }
@@ -168,11 +170,11 @@ func freezeServerConfig(config ServerConfig) (ServerConfig, uint64, error) {
 		config.Ceilings.MessageSizeBytes = MaxMessageBytes
 	}
 	if config.Ceilings.UnaryTimeout == 0 {
-		config.Ceilings.UnaryTimeout = maxUnaryTimeout
+		config.Ceilings.UnaryTimeout = defaultUnaryTimeoutCeiling
 	}
-	// 部署可缩小容许面，不能用较大的配置上限绕过协议缓冲和调用时钟的硬保护。
-	if !config.Listen.IsValid() || config.Ceilings.MessageSizeBytes < 1 || config.Ceilings.MessageSizeBytes > MaxMessageBytes ||
-		config.Ceilings.UnaryTimeout <= 0 || config.Ceilings.UnaryTimeout > maxUnaryTimeout ||
+	// 部署上界必须能写入 gRPC 帧长度和 Go 计时器，实际值另受共享内存及并发预算保护。
+	if !config.Listen.IsValid() || config.Ceilings.MessageSizeBytes < 1 || uint64(config.Ceilings.MessageSizeBytes) > math.MaxUint32 ||
+		config.Ceilings.UnaryTimeout <= 0 ||
 		config.MaxReceiveMessageBytes < 1 || config.MaxReceiveMessageBytes > config.Ceilings.MessageSizeBytes ||
 		config.MaxSendMessageBytes < 1 || config.MaxSendMessageBytes > config.Ceilings.MessageSizeBytes ||
 		config.MaxConcurrentRPCs < 1 || config.MaxConcurrentRPCs > MaxActiveRPCs ||

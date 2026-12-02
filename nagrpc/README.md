@@ -6,7 +6,7 @@
 
 分阶段装配可用 `NewServerRegistry(config)` 建立登记窗口，依次 `Register(service)`，最终 `Seal()` 取得计划。与 `NewServerPlan` 一样，目录最多容纳 64 个业务服务和 256 个业务方法。登记时复制服务描述并校验接口与名称。封口复核配置涉及的方法及反射目录，无论是否成功都永久关闭登记窗口。
 
-明文监听默认限于回环地址。非回环和通配地址需要 TLS 或显式设置 `AllowInsecureRemote`。使用 TLS 或 mTLS 时须关闭这个明文选项。`ServerConfig.Ceilings` 可进一步限制单消息大小和一元调用时长。零值沿用 64 MiB 和 5 分钟硬上限，实际收发大小与一元超时须分别处于上限以内。
+明文监听默认限于回环地址。非回环和通配地址需要 TLS 或显式设置 `AllowInsecureRemote`。使用 TLS 或 mTLS 时须关闭这个明文选项。`ServerConfig.Ceilings` 设置单消息大小和一元调用时长的部署上界，对应 YAML 的 `message_size_ceiling_bytes` 和 `unary_timeout_ceiling_ms`。零值分别采用 64 MiB 和 5 分钟。部署可显式提高上界，消息上界受 gRPC 32 位帧长度和平台 `int` 范围限制，时长上界须能用正 `time.Duration` 表示。实际收发大小和一元超时须处于各自上界内，监听仍校验在途消息、连接、并发及受管内存预算。
 
 `HTTP2Limits.MaxConcurrentStreams` 是每条连接公布的同时打开流数量，最大 65535。显式值必须覆盖每连接业务并发上限，连接窗口和传输内存按实际公布值校验。零值使用每连接业务并发与监听器总业务并发中的较小值。业务预约在解码前计入原连接，只有实际调用退出才归还。
 

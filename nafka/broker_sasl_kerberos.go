@@ -7,16 +7,19 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"unicode"
 
-	"github.com/jcmturner/gokrb5/v8/client"
-	"github.com/jcmturner/gokrb5/v8/config"
-	"github.com/jcmturner/gokrb5/v8/iana/nametype"
-	"github.com/jcmturner/gokrb5/v8/keytab"
-	"github.com/jcmturner/gokrb5/v8/types"
+	"github.com/oiweiwei/gokrb5.fork/v9/client"
+	"github.com/oiweiwei/gokrb5.fork/v9/config"
+	"github.com/oiweiwei/gokrb5.fork/v9/gssapi"
+	"github.com/oiweiwei/gokrb5.fork/v9/iana/keyusage"
+	"github.com/oiweiwei/gokrb5.fork/v9/iana/nametype"
+	"github.com/oiweiwei/gokrb5.fork/v9/keytab"
+	"github.com/oiweiwei/gokrb5.fork/v9/spnego"
+	"github.com/oiweiwei/gokrb5.fork/v9/types"
 	"github.com/twmb/franz-go/pkg/sasl"
-	"github.com/twmb/franz-go/pkg/sasl/kerberos"
 )
 
 // errKafkaSASLAuthentication 保护认证失败诊断中的 KDC 位置与服务身份。
@@ -40,6 +43,10 @@ type kafkaKerberosMechanism struct {
 	password string
 	config   *config.Config
 	keytab   *keytab.Keytab
+}
+
+type kafkaKerberosSession struct {
+	key types.EncryptionKey
 }
 
 // validate 业务作用：在读入引导材料前确认 Kerberos 客户端与 broker 服务身份没有歧义。
@@ -140,21 +147,27 @@ func (m *kafkaKerberosMechanism) Authenticate(ctx context.Context, address strin
 	if err != nil || host == "" {
 		return nil, nil, errKafkaSASLAuthentication
 	}
+	// 客户端可能调整同 realm 的 KDC 顺序，只允许本轮使用独立副本，避免并行握手改写冻结配置。
+	conf := *m.config
+	conf.Realms = slices.Clone(conf.Realms)
+	for i := range conf.Realms {
+		conf.Realms[i].KDC = slices.Clone(conf.Realms[i].KDC)
+	}
+	transport := client.Dialer(kafkaKDCDialer{ctx: ctx})
 	var kerberosClient *client.Client
 	if m.keytab != nil {
-		kerberosClient = client.NewWithKeytab(m.username, m.realm, m.keytab, m.config)
+		kerberosClient = client.NewWithKeytab(m.username, m.realm, m.keytab, &conf, transport)
 	} else {
-		kerberosClient = client.NewWithPassword(m.username, m.realm, m.password, m.config)
+		kerberosClient = client.NewWithPassword(m.username, m.realm, m.password, &conf, transport)
 	}
-	// 每次握手独占票据与刷新任务。交换后续只需会话密钥，立即结束客户端责任，避免关闭一个 Kafka 角色影响其它角色。
+	// 每次握手独占票据与刷新任务。返回前结束本轮客户端责任，Kafka 会话只保留验证 broker 所需的密钥。
 	defer kerberosClient.Destroy()
-	mechanism := kerberos.Auth{
-		Client:  kerberosClient,
-		Service: m.service,
-	}.AsMechanism()
-	session, request, err := mechanism.Authenticate(ctx, address)
+	session, request, err := beginKafkaKerberosSession(kerberosClient, m.service+"/"+host)
 	if cause := ctx.Err(); cause != nil {
 		clear(request)
+		if session != nil {
+			clear(session.key.KeyValue)
+		}
 		return nil, nil, cause
 	}
 	if err != nil {
@@ -162,6 +175,65 @@ func (m *kafkaKerberosMechanism) Authenticate(ctx context.Context, address strin
 		return nil, nil, errKafkaSASLAuthentication
 	}
 	return session, request, nil
+}
+
+// beginKafkaKerberosSession 业务作用：取得原 broker 服务票据并编码 Kafka GSSAPI 首帧。
+// 参数说明：
+// - authenticated：持有本轮身份和 KDC 传输的 Kerberos 客户端。
+// - servicePrincipal：使用实际 Kafka 主机名构造的服务主体。
+// 返回：会话及包含 AP-REQ 的首帧。调用者负责在外部边界脱敏失败。
+func beginKafkaKerberosSession(authenticated *client.Client, servicePrincipal string) (*kafkaKerberosSession, []byte, error) {
+	if err := authenticated.AffirmLogin(); err != nil {
+		return nil, nil, err
+	}
+	ticket, key, err := authenticated.GetServiceTicket(servicePrincipal)
+	if err != nil {
+		return nil, nil, err
+	}
+	token, err := spnego.NewKRB5TokenAPREQ(authenticated, ticket, key, []int{
+		gssapi.ContextFlagInteg,
+		gssapi.ContextFlagConf,
+	}, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	request, err := token.Marshal()
+	if err != nil {
+		return nil, nil, err
+	}
+	key.KeyValue = slices.Clone(key.KeyValue)
+	return &kafkaKerberosSession{key: key}, request, nil
+}
+
+// Challenge 业务作用：校验 broker 对本轮服务票据的证明，仅协商 Kafka 可用的无附加 SASL 安全层模式。
+// 参数说明：
+// - response：broker 返回的 Kerberos GSSAPI 安全层令牌。
+// 返回：验证成功时交付最终 SASL 帧。重复挑战、校验失败或不支持的安全层均拒绝。
+func (s *kafkaKerberosSession) Challenge(response []byte) (bool, []byte, error) {
+	if len(s.key.KeyValue) == 0 {
+		return false, nil, errKafkaSASLAuthentication
+	}
+	key := s.key
+	s.key = types.EncryptionKey{}
+	defer clear(key.KeyValue)
+	var proof gssapi.WrapToken
+	if err := proof.Unmarshal(response, true); err != nil {
+		return false, nil, errKafkaSASLAuthentication
+	}
+	valid, err := proof.Verify(key, keyusage.GSSAPI_ACCEPTOR_SEAL)
+	if err != nil || !valid || len(proof.Payload) != 4 || proof.Payload[0]&1 == 0 {
+		// 使用同一服务票据校验 broker，且只有明确允许 Kafka 原线路承载业务时才完成认证。
+		return false, nil, errKafkaSASLAuthentication
+	}
+	answer, err := gssapi.NewInitiatorWrapToken([]byte{1, 0, 0, 0}, key)
+	if err != nil {
+		return false, nil, errKafkaSASLAuthentication
+	}
+	encoded, err := answer.Marshal()
+	if err != nil {
+		return false, nil, errKafkaSASLAuthentication
+	}
+	return true, encoded, nil
 }
 
 // readKafkaKerberosFile 业务作用：读取有界常规文件并隐藏路径或材料内容，避免把非文件内容作为 Kafka 身份。

@@ -28,6 +28,8 @@ producer, err := nafka.NewProducer(nafka.ProducerConfig{
 
 GSSAPI 使用 `KafkaKerberosOptions` 指定客户端 `Realm`、broker `Service` 和受信的 Kerberos `ConfigFile`。`Username` 是不带 realm 后缀的客户端 principal，配置 `KeytabFile` 或 `Password` 其中一个作为客户端凭据。认证使用实际连接的 Kafka 主机名取得服务票据，因此 bootstrap 地址与 broker 通告地址都需要匹配对应 principal 的主机名。来源在准备时读取配置和 keytab，材料变更时重新准备来源。应用可用 `NewKafkaSASLContext` 传入准备阶段的取消和期限。
 
+每次 GSSAPI 握手使用 Kafka 客户端的认证上下文执行 KDC 拨号与票据交换。取消或期限到达时，关闭本次实际 TCP 或 UDP 套接字并结束读写。TCP KDC 响应正文最多 16 MiB。
+
 `ProducerLaneOverride` 可覆盖记录数、字节上限、请求和投递时限以及 `Compression`。零值继承默认 lane。压缩支持 `none`、`gzip`、`snappy`、`lz4` 和 `zstd`，默认 `none`。来源全部配置有效后才返回句柄。
 
 `source.Close(ctx)` 先停止全部已借出 lane 的准入，随后等待所有客户端真正退出。某条 lane 等待 broker 时，其余 lane 可独立继续排干。`source.Snapshot()` 按名称提供各 lane 的进度。

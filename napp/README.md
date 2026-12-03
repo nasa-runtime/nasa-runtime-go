@@ -1078,6 +1078,8 @@ Run不自动注册进程信号、不调用os.Exit；运行期不新增任务或�
 
 `ServiceOptions.GRPCRegistration` 可以把实际 gRPC 端点交给注册提供者。注册使用原启动剩余期限，收到确认后发布 `napp.grpc.registration` 就绪。未配置 `AdvertiseHost` 时使用实际绑定的具体地址。通配监听需要指定对外主机。停机先撤销应用的新 RPC 资格，再在全局剩余期限和 3 秒中的较早期限内摘流。摘流操作退出或其期限耗尽后停止监听。注册应答缺失时仍尝试按同一实例摘流。
 
+启动期限到达且已开放的 gRPC 传输仍缺少必需注册确认时，运行器以 `StopCriticalFailure` 停止。首因支持同时识别 `ErrGRPCRegistration` 和 `context.DeadlineExceeded`。原注册任务继续持有提供者调用和实例摘流，直到真实退出。
+
 设置 `GRPCRegistrationOptions.Health` 后，注册提供者须同时实现 `GRPCRegistrationHealthProvider`。默认每轮结束后等待 5 秒再回查，单轮期限为 3 秒。确认实例缺席时默认标记降级，启用 `Critical` 时暂停新 RPC。查询失败标记探测降级，下一次成功可重新确认就绪。回查只观察注册事实。停机取消回查，等原调用退出后注销同一实例。
 
 用 `NewNacosGRPCRegistration` 把 [Nacos 命名客户端](../nanacos/README.md) 接入应用。应用使用实际 gRPC 端口和固定协议元数据发布临时实例，默认每 5 秒续约。续约与健康回查各用自己的短期限，在原任务内顺序执行。续约确认实例缺席时才按同一身份重新登记。每个实例需使用独占的发布地址和端口。停机取消尚未完成的维护操作，等待原调用退出后再执行限时注销。

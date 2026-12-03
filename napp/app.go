@@ -399,7 +399,12 @@ func (a *Application) Start(ctx context.Context) error {
 	a.mu.Unlock()
 	if err != nil {
 		// 回收不使用已经取消的启动 context；调用者只限制观察时间，资源仍归原 owner。
-		attempt := a.beginStopReason(StopStartupFailure, err)
+		var attempt <-chan struct{}
+		if startup.Err() == context.DeadlineExceeded {
+			attempt = a.beginStartupDeadline(err)
+		} else {
+			attempt = a.beginStopReason(StopStartupFailure, err)
+		}
 		if deadline, limited := a.shutdownContext().Deadline(); limited {
 			// 失败启动自身的收尾观察也消费原停机期限，不能继续借用更长的启动预算等待Close。
 			observation, cancelObservation := context.WithDeadline(ctx, deadline)

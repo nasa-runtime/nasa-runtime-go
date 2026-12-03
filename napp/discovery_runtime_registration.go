@@ -240,16 +240,38 @@ func (a *Application) waitDiscoveryStartup(ctx context.Context) error {
 // - now：同一轮验证使用的单调时刻。
 // 返回：所有必需远端注册均具备当前确认时为 true。
 func (a *Application) discoveryRequiredReadyLocked(registry *ReadinessRegistry, now time.Time) bool {
-	if a.grpcRegistrationStartup {
-		index, exists := registry.byName[serviceGRPCRegistrationName]
-		if !exists {
-			return false
-		}
-		if state, _ := registry.entries[index].effectiveReadiness(now); state != DependencyReady {
-			return false
-		}
+	if a.grpcRegistrationStartup && !registry.grpcRegistrationReadyLocked(now) {
+		return false
 	}
 	return registry.discoveryStartupReadyLocked(a.discoveryStartup, now)
+}
+
+// grpcRegistrationAwaitingConfirmation 业务作用：在关门前确定本代超时是否仍缺固定 gRPC 注册证据。
+// 参数说明：
+// - registry：本代实际注册发布目录。
+// 返回：仅在框架已开放传输、业务尚未开放且证据缺失时为 true。
+func (a *Application) grpcRegistrationAwaitingConfirmation(registry *ReadinessRegistry) bool {
+	a.gate.mu.RLock()
+	defer a.gate.mu.RUnlock()
+	if a.gate.closed || a.gate.open || !a.gate.transport || registry == nil {
+		return false
+	}
+	registry.mu.RLock()
+	defer registry.mu.RUnlock()
+	return !registry.grpcRegistrationReadyLocked(time.Now())
+}
+
+// grpcRegistrationReadyLocked 业务作用：使启动发布和期限归因使用同一 gRPC 确认证据。
+// 参数说明：
+// - now：在同一目录读锁下取得的证据复验时刻。
+// 返回：已登记且当前有效的确认才返回 true。调用方持目录锁。
+func (registry *ReadinessRegistry) grpcRegistrationReadyLocked(now time.Time) bool {
+	index, exists := registry.byName[serviceGRPCRegistrationName]
+	if !exists {
+		return false
+	}
+	state, _ := registry.entries[index].effectiveReadiness(now)
+	return state == DependencyReady
 }
 
 // discoveryStartupReady 业务作用：用同一时刻的远端观察复验全部必需注册，禁止组合曾经各自通过的过期证据。

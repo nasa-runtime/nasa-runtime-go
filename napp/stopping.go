@@ -77,6 +77,29 @@ func (a *Application) beginStopReason(reason StopReason, cause error) <-chan str
 	return a.beginStopLocked(reason, cause, SignalNone)
 }
 
+// beginStartupDeadline 业务作用：为到期的启动栈和服务控制任务统一裁决此时缺少的 gRPC 注册证据。
+// 参数说明：
+// - cause：已由原启动期限触发的错误，包含调用栈已发现的失败。
+// 返回：原停机通知。首次期限失败保留 gRPC 注册分类和 deadline，停止已登记时维持原首因。
+func (a *Application) beginStartupDeadline(cause error) <-chan struct{} {
+	a.stopControl.Lock()
+	defer a.stopControl.Unlock()
+	a.mu.Lock()
+	stopped := a.stopReason != StopNone
+	registry := a.initializerReadiness
+	a.mu.Unlock()
+	reason := StopStartupFailure
+	if !stopped {
+		// 只给已授权传输且仍缺少 gRPC 注册证据的启动归因。初始化或其它注册超时不能借用该分类。
+		if a.grpcRegistrationStartup && a.grpcRegistrationAwaitingConfirmation(registry) {
+			reason = StopCriticalFailure
+			cause = errors.Join(ErrCriticalTaskExit, ErrGRPCRegistration, context.DeadlineExceeded, cause)
+		}
+		a.recordFailure(cause)
+	}
+	return a.beginStopLocked(reason, cause, SignalNone)
+}
+
 // beginStopLocked 业务作用：在停止控制权已经串行化时原子保存首因和信号，建立唯一原预算及后台关闭责任。
 // 参数说明：
 // - reason：已由调用方裁决的首次候选原因。

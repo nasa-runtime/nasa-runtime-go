@@ -109,8 +109,7 @@ func (r *ServiceRunner) startServiceResources(ctx context.Context) error {
 	// 控制任务可能尚未获得调度，启动输出耗尽期限时仍须在交付启动成功前复验。
 	if err == nil && ctx.Err() == context.DeadlineExceeded {
 		err = context.DeadlineExceeded
-		r.application.recordFailure(err)
-		r.application.beginStopReason(StopStartupFailure, err)
+		r.application.beginStartupDeadline(err)
 	}
 	if err == nil {
 		r.mu.Lock()
@@ -157,8 +156,7 @@ func (r *ServiceRunner) controlService(running, startup context.Context) {
 			deadline = nil
 			if !returned && startup.Err() == context.DeadlineExceeded && running.Err() == nil {
 				// 期限先撤权再记录，实际回调继续占有启动屏障及依赖，不能以取消替代排干。
-				r.application.recordFailure(context.DeadlineExceeded)
-				r.application.beginStopReason(StopStartupFailure, context.DeadlineExceeded)
+				r.application.beginStartupDeadline(context.DeadlineExceeded)
 				applicationLogger.Error("service startup deadline reached", "operation", "service_startup_deadline", "owner_id", r.application.id)
 				normal = true
 				return

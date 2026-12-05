@@ -95,21 +95,28 @@ end
 if tonumber(redis.call('ZSCORE', waiting, ARGV[1])) ~= due then
     return {'STALE'}
 end
+-- 两条扫描路径读取同一份删除修订，重新登记不能把旧尝试交回普通超时处理。
+local definitionState = field(definition, 'state', 32)
+local deletedText = field(definition, 'deletedRevision', 16) or '-1'
+local deletedRevision = deletedText == '-1' and -1 or integer(deletedText)
+if oversized or not deletedRevision or deletedRevision > revision
+        or (definitionState ~= 'DELETED' and definitionState ~= 'ENABLED' and definitionState ~= 'DISABLED'
+            and definitionState ~= 'PAUSED' and definitionState ~= 'CONFLICT') then
+    return {'RECORD'}
+end
+local fenced = definitionState == 'DELETED' or runRevision <= deletedRevision
 if deleting then
-    -- 删除或重新登记可以与扫描竞争，所以破坏桶执行权之前重新确认原修订仍在删除 fence 内。
+    -- 删除入口还须持有同名任务的清理责任，缺失索引时不得关闭桶。
     local reapingKind = redis.call('TYPE', KEYS[9]).ok
-    local definitionState = field(definition, 'state', 32)
-    local deletedText = field(definition, 'deletedRevision', 16) or '-1'
-    local deletedRevision = deletedText == '-1' and -1 or integer(deletedText)
-    if oversized or (reapingKind ~= 'set' and reapingKind ~= 'none') or not deletedRevision or deletedRevision > revision
-            or (definitionState ~= 'DELETED' and definitionState ~= 'ENABLED' and definitionState ~= 'DISABLED'
-                and definitionState ~= 'PAUSED' and definitionState ~= 'CONFLICT') then
+    if reapingKind ~= 'set' and reapingKind ~= 'none' then
         return {'RECORD'}
     end
-    if reapingKind == 'none' or redis.call('SISMEMBER', KEYS[9], ARGV[2]) == 0
-            or (definitionState ~= 'DELETED' and runRevision > deletedRevision) then
+    if not fenced or reapingKind == 'none' or redis.call('SISMEMBER', KEYS[9], ARGV[2]) == 0 then
         return {'STALE'}
     end
+elseif fenced then
+    -- 原修订已由删除流程接管，保留等待索引及缺桶状态，让删除方写入对应原因。
+    return {'STALE'}
 end
 local stamp = redis.call('TIME')
 local seconds, micros = tonumber(stamp[1]), tonumber(stamp[2])

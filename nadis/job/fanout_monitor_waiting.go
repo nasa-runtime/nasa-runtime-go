@@ -31,7 +31,7 @@ type FanoutWaitingSweepResult struct {
 // - ctx：同一轮索引查询、桶保护和普通收尾的真实预算，剩余最多30秒。
 // - shard：本布局的原普通调度分片。
 // - roots：本运行实例的普通任务目录；缺席时保留各根的现有协调责任。
-// 返回：真实已确认的保护、收尾或待原流程协调的候选。结果未知时关闭本监视器的新操作。
+// 返回：本轮确认的保护和收尾进度。删除范围内的尝试计入 Stale 并留给删除入口。结果未知时关闭本监视器的新操作。
 func (m *FanoutMonitor) SweepWaiting(ctx context.Context, shard uint32, roots *HandlerCatalog) (result FanoutWaitingSweepResult, err error) {
 	if m == nil || m.state == nil {
 		return result, ErrFanoutMonitorInput
@@ -220,7 +220,7 @@ func (s *runtimeProfileState) progressDueNativeFanoutWaiting(ctx context.Context
 	return result, s.finishProtectedNativeAbsence(ctx, k, run, proof, budget, pending)
 }
 
-// readDueNativeFanoutRun 业务作用：核对原生普通创建或等待的当前截止及控制权，删除收敛还须核对同一任务的删除责任。
+// readDueNativeFanoutRun 业务作用：在普通槽确认到期尝试的定义修订属于超时或删除流程，删除入口还须持有该任务的清理责任。
 // 参数说明：
 // - ctx：当前普通读及后续保护的共同期限。
 // - k：原普通槽的键派生入口。

@@ -121,21 +121,19 @@ func (s *runtimeProfileState) resumeNativeFanoutInitialDelivery(ctx context.Cont
 		strconv.FormatInt(d.WaitDeadlineAt, 10), strconv.FormatInt(margin, 10), strconv.FormatInt(d.BucketObservedAt, 10),
 		strconv.FormatInt(d.CommittedAt, 10), d.CommitEventID, publish, observation.origin)
 	windowDeadline := started.Add(time.Duration(usable) * time.Millisecond)
-	rpc, cancel := context.WithDeadline(ctx, windowDeadline)
-	defer cancel()
-	if err := layoutCallContext(rpc); err != nil {
-		// 复验耗尽原等待窗口后不得再发首投；父轮次仍存活时由普通到期控制处理原尝试。
-		if ctx.Err() == nil && !time.Now().Before(windowDeadline) {
-			return nil, ErrFanoutInitialDeliveryStale
-		}
+	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
+	}
+	// 等待窗口限制首投准入。末次复验已经耗尽窗口时，让普通槽接续到期收口。
+	if !time.Now().Before(windowDeadline) {
+		return nil, ErrFanoutInitialDeliveryStale
 	}
 	if fanoutControlContextClosed(ctx) {
 		return nil, ErrFanoutDeliveryVerification
 	}
-	// 同桶先重新确认原游标、提交、持久前缀和未发分片；通过后才建立首投收件与通知。
+	// 桶脚本在首写前用 Redis 时间再验等待截止。发出后沿调用方预算等回执，避免短窗口遮蔽已确认的写入。
 	*sent = true
-	raw, err := s.layout.source.client.Eval(rpc, writeNativeFanoutInitialDeliveryScript, keys, args...).Result()
+	raw, err := s.layout.source.client.Eval(ctx, writeNativeFanoutInitialDeliveryScript, keys, args...).Result()
 	if err != nil {
 		return nil, ErrFanoutDeliveryUnknown
 	}

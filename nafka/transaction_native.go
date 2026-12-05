@@ -40,18 +40,20 @@ func transactionAPIVersions() *kversion.Versions {
 // - transactionalID：当前固定业务事务身份。
 // - producer：初始化确认的实际 producer ID 和 epoch。
 // - group：当前事务持有的实际组。
-// 返回：协调器确认组已经纳入事务后成功。
-func addTransactionGroup(ctx context.Context, client *kgo.Client, transactionalID string, producer transactionProducerIdentity, group string) error {
+// 返回：协调器确认组已纳入当前事务后成功。并发拒绝在原期限内等待，失权或其它失败终止登记。
+func addTransactionGroup(ctx context.Context, client kmsg.Requestor, transactionalID string, producer transactionProducerIdentity, group string) error {
 	request := kmsg.NewPtrAddOffsetsToTxnRequest()
 	request.TransactionalID = transactionalID
 	request.ProducerID = producer.id
 	request.ProducerEpoch = producer.epoch
 	request.Group = group
-	response, err := request.RequestWith(ctx, client)
-	if err != nil {
-		return nativeTransactionError(err)
-	}
-	return nativeTransactionError(kerr.ErrorForCode(response.ErrorCode))
+	return retryConcurrentTransaction(ctx, func() (int16, error) {
+		response, err := request.RequestWith(ctx, client)
+		if err != nil {
+			return 0, err
+		}
+		return response.ErrorCode, nil
+	})
 }
 
 // stageTransactionOffsets 业务作用：向协调器暂存本批各输入分区的确切前缀，由 Kafka 验证成员及组代次。
@@ -126,18 +128,41 @@ func stageTransactionOffsets(ctx context.Context, client *kgo.Client, transactio
 // - transactionalID：当前稳定事务身份。
 // - producer：Kafka 已确认的 producer ID 和 epoch。
 // - commit：是否提交事务，false 时要求确认中止。
-// 返回：协调器明确接受裁决后才返回成功。
-func endOffsetTransaction(ctx context.Context, client *kgo.Client, transactionalID string, producer transactionProducerIdentity, commit bool) error {
+// 返回：同一生产者的原提交或中止决定获确认时成功。丢失回执时交由调用方处理未知结果。
+func endOffsetTransaction(ctx context.Context, client kmsg.Requestor, transactionalID string, producer transactionProducerIdentity, commit bool) error {
 	request := kmsg.NewPtrEndTxnRequest()
 	request.TransactionalID = transactionalID
 	request.ProducerID = producer.id
 	request.ProducerEpoch = producer.epoch
 	request.Commit = commit
-	response, err := request.RequestWith(ctx, client)
-	if err != nil {
-		return nativeTransactionError(err)
+	return retryConcurrentTransaction(ctx, func() (int16, error) {
+		response, err := request.RequestWith(ctx, client)
+		if err != nil {
+			return 0, err
+		}
+		return response.ErrorCode, nil
+	})
+}
+
+// retryConcurrentTransaction 业务作用：在协调器处理前一项操作期间，按原身份重送被明确拒绝的同一事务请求。
+// 参数说明：
+// - ctx：原生操作的有效期限，取消后停止退避。
+// - send：发送相同请求并分别交付协调器状态码与传输错误。
+// 返回：确认或明确拒绝沿用原生事务分类，期限耗尽或缺少回执时返回失败。
+func retryConcurrentTransaction(ctx context.Context, send func() (int16, error)) error {
+	for ctx.Err() == nil {
+		code, err := send()
+		if err != nil {
+			// 缺少回执时请求可能已经生效，不能按协调器并发拒绝再次发送。
+			return nativeTransactionError(err)
+		}
+		if code != kerr.ConcurrentTransactions.Code {
+			return nativeTransactionError(kerr.ErrorForCode(code))
+		}
+		// 前一事务的标记可能仍在传播。只等待本次被拒绝的控制请求，不重新执行业务回调。
+		waitKafkaDelay(ctx, 50*time.Millisecond)
 	}
-	return nativeTransactionError(kerr.ErrorForCode(response.ErrorCode))
+	return nativeTransactionError(ctx.Err())
 }
 
 // confirmTransactionAbort 业务作用：当同一批中止回执不完整时向 Kafka 查询不可逆的裁决证据。

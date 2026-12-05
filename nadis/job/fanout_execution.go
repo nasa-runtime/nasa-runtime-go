@@ -163,7 +163,7 @@ func (s *fanoutAttemptState) readFanoutExecution(ctx context.Context) (*executio
 		d.Owner != r.description.Notification.Receiver.Identity.ExecutorID || d.LeaseUntil != leaseUntil || material.startedAt != startedAt {
 		return nil, ErrExecutionStaleOwner
 	}
-	keys, args, err := p.fanoutCurrentPacket(r, proof, root, target, material, budget, s.request, true)
+	keys, args, err := p.fanoutCurrentPacket(r, proof, root, target, material, budget, s.request, fanoutLoadClaim)
 	if err != nil {
 		return nil, err
 	}

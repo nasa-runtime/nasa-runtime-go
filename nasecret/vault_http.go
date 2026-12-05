@@ -33,10 +33,7 @@ func (p *vaultProviderState) readVault(ctx context.Context, path, field string, 
 	}
 	response, err := p.client.Do(request)
 	if err != nil {
-		if canceled := ctx.Err(); canceled != nil {
-			return nil, canceled
-		}
-		return nil, ErrVaultUnavailable
+		return nil, vaultTransportError(ctx, err)
 	}
 	body, err := p.readVaultResponse(ctx, response)
 	if err != nil {
@@ -48,6 +45,22 @@ func (p *vaultProviderState) readVault(ctx context.Context, path, field string, 
 		return nil, err
 	}
 	return decodeVaultResponse(ctx, body, field, maximum)
+}
+
+// vaultTransportError 业务作用：将 HTTP 传输失败归入公开错误类别，避免泄露请求地址与材料路径。
+// 参数说明：
+// - ctx：本次请求的总预算与主动取消信号。
+// - err：传输层的原始失败，可包含响应头或正文读取超时。
+// 返回：请求已结束时保留其终止原因，传输期限耗尽时返回标准期限错误，其他失败归为后端不可用。
+func vaultTransportError(ctx context.Context, err error) error {
+	if canceled := ctx.Err(); canceled != nil {
+		return canceled
+	}
+	// 响应头计时器可能先于总预算触发，只公开标准期限身份。
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return ErrVaultUnavailable
 }
 
 // readVaultResponse 业务作用：在完整原文额度内读取唯一响应，并把真实Close作为原文交付的必要条件。
@@ -119,7 +132,11 @@ func (p *vaultProviderState) readVaultResponse(ctx context.Context, response *ht
 		if readErr == io.EOF {
 			break
 		}
-		if readErr != nil || empty >= 100 {
+		if readErr != nil {
+			normal = true
+			return nil, vaultTransportError(ctx, readErr)
+		}
+		if empty >= 100 {
 			normal = true
 			return nil, ErrVaultUnavailable
 		}

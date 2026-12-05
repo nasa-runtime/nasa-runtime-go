@@ -60,7 +60,7 @@ func (s *borrowState) bindContext(parent context.Context, done <-chan struct{}) 
 	s.ctx = nasqlscope.Mark(s.ctx, nasqlscope.SQLite, s.refuseForeignScope)
 	go func() {
 		defer close(s.watchDone)
-		defer cancel()
+		defer forwardBudgetStop(s.deadline, cancel)
 		select {
 		case <-inner.Done():
 		case <-done:
@@ -70,4 +70,16 @@ func (s *borrowState) bindContext(parent context.Context, done <-chan struct{}) 
 		}
 	}()
 	return s.ctx
+}
+
+// forwardBudgetStop 业务作用：将预算外部的停止通知转给私有取消树，保留绝对期限耗尽的身份。
+// 参数说明：
+// - deadline：创建该取消树时冻结的绝对期限。
+// - cancel：私有标准 context 的取消函数。
+// 返回：期限内立即撤销资格，期限到达后由原计时器发布 DeadlineExceeded。
+func forwardBudgetStop(deadline time.Time, cancel context.CancelFunc) {
+	// 多层监督可能与同一时刻的计时器同时唤醒，此时普通取消会遮蔽期限原因。
+	if time.Now().Before(deadline) {
+		cancel()
+	}
 }

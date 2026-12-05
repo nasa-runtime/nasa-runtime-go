@@ -262,7 +262,7 @@ func (b statementBudget) streamContext() (context.Context, func()) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer cancel()
+		defer forwardBudgetStop(b.deadline, cancel)
 		select {
 		case <-ctx.Done():
 		case <-b.done:

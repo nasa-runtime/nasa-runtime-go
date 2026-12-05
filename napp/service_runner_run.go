@@ -66,7 +66,7 @@ func (r *ServiceRunner) Run(ctx context.Context) (report ServiceReport, err erro
 	launched = true
 	go r.controlService(running, startup)
 	if running.Err() != nil {
-		r.application.RequestStop()
+		r.stopOnLifetimeCancellation()
 	}
 	observeServiceCall(1, nil)
 	applicationLogger.Info("service runner started", "operation", "service_run_start", "owner_id", r.application.id)
@@ -141,7 +141,7 @@ func (r *ServiceRunner) controlService(running, startup context.Context) {
 	for {
 		select {
 		case <-running.Done():
-			r.application.RequestStop()
+			r.stopOnLifetimeCancellation()
 			normal = true
 			return
 		case <-r.application.Stopping():
@@ -162,6 +162,22 @@ func (r *ServiceRunner) controlService(running, startup context.Context) {
 				return
 			}
 		}
+	}
+}
+
+// stopOnLifetimeCancellation 业务作用：把服务寿命的取消登记为首次停止意图，防止内部收尾重复关闭资源。
+// 参数说明: 无。
+// 返回：首次取消撤销准入并启动收尾；已有停止意图时只保留原尝试及其结果。
+func (r *ServiceRunner) stopOnLifetimeCancellation() {
+	app := r.application
+	app.stopControl.Lock()
+	defer app.stopControl.Unlock()
+	// 取消通知可能晚于首次 Close 失败。与首次停止共用控制锁，只有宿主再次显式请求才能重试。
+	select {
+	case <-app.stopRequested:
+		return
+	default:
+		app.beginStopLocked(StopRequested, nil, SignalNone)
 	}
 }
 

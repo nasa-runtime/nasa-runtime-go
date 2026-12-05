@@ -191,15 +191,16 @@ func NewSQLSourceComponent(options SQLSourceOptions) (component Component, err e
 func (o *sqlSourceOwner) prepare(ctx context.Context, scope *Scope) error {
 	o.prepared = true
 	config := o.options.Source
-	// 受管的事务、连接、会话和 Mapper 同属原来源，必须保留一个共享统计域供同应用出口借用。
-	config.ObserveConnectionWaits = true
 	if o.options.AcquireAlertPlan != nil {
+		// 启动资格以调用方冻结的完整来源声明为准，须在派生运行配置和探测连接池之前复验。
 		policy, err := o.options.AcquireAlertPlan.bindSourcePolicy(ctx, scope, config)
 		if err != nil {
 			return &sqlSourceFailure{cause: err}
 		}
 		config.AcquireAlert = policy
 	}
+	// 同一来源的事务、连接、会话与 Mapper 共享取池统计，停用通知时也要记录等待。
+	config.ObserveConnectionWaits = true
 	source, err := natx.NewSource(ctx, config)
 	if err != nil {
 		return &sqlSourceFailure{cause: err}

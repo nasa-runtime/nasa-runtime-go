@@ -254,17 +254,13 @@ func (s *OwnedStream) start(ctx context.Context, work *transactionWorkState) (er
 	}
 	go func() {
 		defer close(watchDone)
+		defer forwardBudgetStop(deadline, cancel)
 		select {
 		case <-parentDone:
-			cancel()
 		case <-state.source.stopped:
-			cancel()
 		case <-transactionStopped:
-			cancel()
 		case <-transactionRevoked:
-			cancel()
 		case <-transactionDone:
-			cancel()
 		case <-bound.Done():
 		}
 	}()

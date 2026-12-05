@@ -406,8 +406,9 @@ elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNI
 else
     return {'STATE_MISMATCH'}
 end
--- 原生领取会删除原消息。只有已经核对原投递、接收和完整过期历史的重试可在此缺席时建立新执行权；运行中只观察同一已确认权威。
-if not messagePresent and not (p.Starting == true and (expiredRetry or p.SeenState == 'RUNNING' and retried)) then
+-- 首代消息退出后，原运行租约只供持久观察或已持权者加载。新持有者须有完整到期重试并领取新 fence。
+if not messagePresent and not (p.Starting == true and (expiredRetry
+        or p.SeenState == 'RUNNING' and retried and not p.OpenLocalWindow)) then
     return {'STORAGE_MISMATCH'}
 end
 

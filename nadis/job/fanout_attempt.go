@@ -125,7 +125,8 @@ func (a *FanoutAttempt) Start(ctx context.Context) (result *FanoutStartResult, e
 	request := &FanoutStartRequest{
 		state: s.request,
 	}
-	result, err = c.Start(ctx, request)
+	// 新持有者将用回执开放业务安全点，须让同槽脚本核实开窗资格，历史观察本身只证明持久状态。
+	result, err = c.start(ctx, request, fanoutLocalClaim)
 	if err != nil {
 		s.revokeFanoutAttempt(false)
 	} else {

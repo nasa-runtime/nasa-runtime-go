@@ -7,6 +7,14 @@ import (
 
 const MaxFanoutAcceptPacketBytes = 32 * 1024 * 1024
 
+type fanoutClaimPurpose uint8
+
+const (
+	fanoutPersistentClaim fanoutClaimPurpose = iota
+	fanoutLocalClaim
+	fanoutLoadClaim
+)
+
 type fanoutAcceptPacket struct {
 	Root               map[string]string
 	Shard              map[string]string
@@ -32,6 +40,7 @@ type fanoutAcceptPacket struct {
 	Drift              int64
 	Starting           bool   `json:",omitempty"`
 	Loading            bool   `json:",omitempty"`
+	OpenLocalWindow    bool   `json:",omitempty"`
 	StartLease         string `json:",omitempty"`
 	StartedAt          string `json:",omitempty"`
 	StartIntent        string `json:",omitempty"`
@@ -53,7 +62,7 @@ type fanoutAcceptPacket struct {
 // - budget：原总预算的剩余毫秒，不重新计时。
 // 返回：保留原五键十二参数前缀的十键十三参数材料，完整JSON不超过32MiB；不访问Redis或输出原正文。
 func (s *runtimeProfileState) fanoutAcceptPacket(request *fanoutAcceptRequestState, proof *FanoutDeliveryRootProofRecord, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, material *fanoutAcceptMaterial, budget int64) ([]string, []any, error) {
-	return s.fanoutCurrentPacket(request, proof, root, target, material, budget, nil, false)
+	return s.fanoutCurrentPacket(request, proof, root, target, material, budget, nil, fanoutPersistentClaim)
 }
 
 // fanoutStartPacket 业务作用：保留原领取九键二十三参数前缀，将同次完整证据与原执行控制一起交给最终桶裁决。
@@ -64,9 +73,10 @@ func (s *runtimeProfileState) fanoutAcceptPacket(request *fanoutAcceptRequestSta
 // - target：当前唯一启动身份及有限登记窗口。
 // - material：当前完整接收、重试或运行材料。
 // - budget：原总预算毫秒，包含全部同次观察跨度。
+// - purpose：区分持久回执和建立本地执行窗口的领取。
 // 返回：同槽十二键二十五参数，JSON仍受32MiB总量约束；不读取Redis或授予业务permit。
-func (s *runtimeProfileState) fanoutStartPacket(request *fanoutStartRequestState, proof *FanoutDeliveryRootProofRecord, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, material *fanoutAcceptMaterial, budget int64) ([]string, []any, error) {
-	return s.fanoutCurrentPacket(request.accept, proof, root, target, material, budget, request, false)
+func (s *runtimeProfileState) fanoutStartPacket(request *fanoutStartRequestState, proof *FanoutDeliveryRootProofRecord, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, material *fanoutAcceptMaterial, budget int64, purpose fanoutClaimPurpose) ([]string, []any, error) {
+	return s.fanoutCurrentPacket(request.accept, proof, root, target, material, budget, request, purpose)
 }
 
 // fanoutCurrentPacket 业务作用：统一封闭接收与领取的完整原字节证据，入口只改变其明确承担的执行控制。
@@ -78,9 +88,9 @@ func (s *runtimeProfileState) fanoutStartPacket(request *fanoutStartRequestState
 // - material：本次完整快照、参数及状态观察。
 // - budget：原调用的固定总预算。
 // - starting：仅内部领取入口携带原九键二十三参数，接收入口为空。
-// - loading：仅内部载荷加载为真，最终原子门禁只读且必须维持原RUNNING事实。
+// - purpose：标明持久裁决、本地开窗或原持有者载荷读取，防止只读观察被解释为新的执行资格。
 // 返回：对应封闭命令及有界JSON；过量拒绝，不复制多份超量正文或输出身份。
-func (s *runtimeProfileState) fanoutCurrentPacket(request *fanoutAcceptRequestState, proof *FanoutDeliveryRootProofRecord, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, material *fanoutAcceptMaterial, budget int64, starting *fanoutStartRequestState, loading bool) ([]string, []any, error) {
+func (s *runtimeProfileState) fanoutCurrentPacket(request *fanoutAcceptRequestState, proof *FanoutDeliveryRootProofRecord, root *FanoutAcceptRootVerification, target *FanoutAcceptTargetVerification, material *fanoutAcceptMaterial, budget int64, starting *fanoutStartRequestState, purpose fanoutClaimPurpose) ([]string, []any, error) {
 
 	d := request.description
 	n := d.Notification
@@ -166,7 +176,8 @@ func (s *runtimeProfileState) fanoutCurrentPacket(request *fanoutAcceptRequestSt
 	}
 	if starting != nil {
 		packet.Starting = true
-		packet.Loading = loading
+		packet.Loading = purpose == fanoutLoadClaim
+		packet.OpenLocalWindow = purpose == fanoutLocalClaim
 		packet.CapacityDeferredAt = material.capacityAt
 		packet.Shard["readyWakeupCount"] = strconv.FormatInt(int64(material.record.description.ReadyWakeupCount), 10)
 		packet.StartLease = strconv.FormatInt(s.description.Config.LeaseMillis, 10)

@@ -33,7 +33,17 @@ var startReassignedFanoutShardScript = startFanoutShardPrefix + "\n" + claimReas
 // - ctx：存活且剩余期限最多30秒的原总预算，Source和Active覆盖全部I/O、parse、defer及日志实际退出。
 // - request：本catalog原FANOUT_ONLY声明及真实接收链形成的原九键二十三参数，不可从公开描述恢复。
 // 返回：完整STARTED或保持原lease的ADOPTED；尚未可见、过期或其它确定拒绝不写业务事实。发送后异常为Unknown，先关接收与领取准入、保存独立未决并传播原Node保护。只ACK自己的固定组且保共享消息，不分配业务permit、运行Handler、自动续租、重发或清除旧未知。
-func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRequest) (result *FanoutStartResult, err error) {
+func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRequest) (*FanoutStartResult, error) {
+	return c.start(ctx, request, fanoutPersistentClaim)
+}
+
+// start 业务作用：在同一次桶裁决中区分持久领取回执与本地执行窗口，防止历史采用额外授予执行权。
+// 参数说明：
+// - ctx：涵盖前置观察、同槽操作与本地交付的原调用预算。
+// - request：绑定当前执行器与原分片的领取材料。
+// - purpose：本次只请求持久领取结果，或还要为新本地持有者建立执行窗口。
+// 返回：已确认的持久结果或确定拒绝；已发送的命令未获可信回执时保存原未决责任。
+func (c *FanoutHandlerCatalog) start(ctx context.Context, request *FanoutStartRequest, purpose fanoutClaimPurpose) (result *FanoutStartResult, err error) {
 	if c == nil || c.state == nil {
 		return nil, ErrFanoutHandlerCatalog
 	}
@@ -168,7 +178,7 @@ func (c *FanoutHandlerCatalog) Start(ctx context.Context, request *FanoutStartRe
 	}
 	usable := min(root.description.Root.WaitDeadlineAt-root.description.Root.RedisNow,
 		target.description.ValidUntil-target.description.RedisNow) - s.description.Config.RenewRTTAllowanceMillis - s.description.Config.ClockDriftAllowanceMillis
-	keys, args, packetErr := s.fanoutStartPacket(startRequest, proof, root, target, material, budget)
+	keys, args, packetErr := s.fanoutStartPacket(startRequest, proof, root, target, material, budget, purpose)
 	if packetErr != nil {
 		completed = true
 		return nil, packetErr

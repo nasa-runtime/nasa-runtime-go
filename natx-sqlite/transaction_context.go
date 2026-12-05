@@ -22,7 +22,7 @@ func (t *transactionState) bindJoinedContext(budget dataSourceBudget) (context.C
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer cancel()
+		defer forwardBudgetStop(deadline, cancel)
 		select {
 		case <-inner.Done():
 		case <-budget.done:

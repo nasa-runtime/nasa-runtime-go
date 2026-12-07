@@ -196,15 +196,22 @@ func (p *nativeTimeoutScan) read(raw any) (any, error) {
 		return nil, ErrRunDueScanRecord
 	}
 	cursor, ok := history[0].(string)
-	if !ok || (cursor != "" && !manualFireStreamID(cursor)) || (cursor == "" && len(history) > 1) {
+	if !ok || len(cursor) > 85 || (cursor == "" && len(history) > 1) {
 		return nil, ErrFanoutInitialDeliveryRecord
+	}
+	if cursor != "" {
+		position := strings.Split(cursor, "/")
+		if len(position) != 3 || (position[0] != "F" && position[0] != "R") ||
+			(position[1] != "" && !manualFireStreamID(position[1])) || (position[2] != "" && !manualFireStreamID(position[2])) {
+			return nil, ErrFanoutInitialDeliveryRecord
+		}
 	}
 	p.cursor = cursor
 	for i := 1; i < len(history); i += 3 {
 		id, idOK := history[i].(string)
 		run, runOK := history[i+1].(string)
 		intent, intentOK := history[i+2].(string)
-		if !idOK || !manualFireStreamID(id) || !runOK || !canonicalRunID(run) || !intentOK || !snapshotDigestText(intent) {
+		if !idOK || !manualFireStreamID(id) || !runOK || !canonicalRunID(run) || !intentOK || (intent != "NATIVE" && !snapshotDigestText(intent)) {
 			return nil, ErrFanoutInitialDeliveryRecord
 		}
 		p.events = append(p.events, id, run, intent)

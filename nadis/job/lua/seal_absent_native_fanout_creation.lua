@@ -19,9 +19,11 @@ local function integer(value)
     return nil
 end
 
-local reserving = #ARGV == 13
+local checking = #ARGV == 14 and ARGV[14] == 'CHECK_CREATION'
+local reserving = #ARGV == 13 or checking
 local deleting = #ARGV == 15 and ARGV[14] == 'JOB_DELETED'
-local publishing = #ARGV == 15 and ARGV[14] == 'CONFIRMED_TIMEOUT'
+local nativePublishing = #ARGV == 15 and ARGV[14] == 'NATIVE_CONFIRMED_TIMEOUT'
+local publishing = nativePublishing or (#ARGV == 15 and ARGV[14] == 'CONFIRMED_TIMEOUT')
 if not reserving and not deleting and not publishing then
     return {'RECORD'}
 end
@@ -35,7 +37,7 @@ local state = deleting and 'CANCELLED' or 'FAILED'
 local outcome = deleting and 'JOB_DELETED' or 'FAILED'
 local reason = deleting and 'JOB_DELETED' or 'FANOUT_CREATE_TIMEOUT'
 local total, cutoff, observed, drift, budget = integer(ARGV[7]), integer(ARGV[8]), integer(ARGV[11]), integer(ARGV[12]), integer(ARGV[13])
-if not total or total < 1 or total > 1024 or #KEYS ~= 6 + total or not cutoff or cutoff <= 0 or not observed or observed < cutoff
+if not total or total < 1 or (total > 1024 and not checking and not nativePublishing) or #KEYS ~= 6 + total or not cutoff or cutoff <= 0 or not observed or observed < cutoff
         or not drift or not budget or budget <= 0 or budget > 30000 then
     return {'RECORD'}
 end
@@ -50,6 +52,17 @@ if publishing and kind == 'none' then
     return {'UNSETTLED'}
 end
 if kind == 'hash' and not sealed and not oldTimeout and redis.call('HEXISTS', root, phase) == 0 then
+    if checking then
+        local actual = redis.call('HGET', root, 'state')
+        if (actual == 'COMMITTED' or actual == 'WAITING_CHILDREN')
+                and redis.call('HGET', root, 'fanoutId') == ARGV[1] and redis.call('HGET', root, 'rootRunId') == ARGV[2]
+                and redis.call('HGET', root, 'rootAttempt') == ARGV[3] and redis.call('HGET', root, 'rootJobName') == ARGV[4]
+                and redis.call('HGET', root, 'rootScheduleShard') == ARGV[5] and redis.call('HGET', root, 'schedulerQualifier') == ARGV[6]
+                and redis.call('HGET', root, 'shardTotal') == ARGV[7] and redis.call('HGET', root, 'snapshotId') == ARGV[9] then
+            -- 桶已经提交，同一次普通尝试只能向子任务等待交接。
+            return {'COMMITTED'}
+        end
+    end
     -- 真实桶或其它原因的原缺席保护已经赢得该坐标，当前删除或超时不能覆盖已知责任。
     return {'EXISTS'}
 end

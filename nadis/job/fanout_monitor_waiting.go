@@ -78,7 +78,7 @@ func (m *FanoutMonitor) sweepWaiting(ctx context.Context, shard uint32, roots *H
 			return result, err
 		}
 	}
-	// 整页证据已采用才记住最后观察的事件。流尾只代表本次读取结束，后来的旧写方仍可能追加超时。
+	// 整页证据已采用才推进分片的正向或反向位置，下一轮仍可接续迟到写入和重建后保留的前缀。
 	s.timeoutHistory[shard] = publications.cursor
 	if publicationsOnly {
 		return result, nil

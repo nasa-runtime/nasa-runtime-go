@@ -9,6 +9,23 @@ if current ~= 'hash' then
     return {'STORAGE_MISMATCH'}
 end
 -- 缺席保护只占住旧创建的原键。无物理分桶可供投递、取消或读取；损坏的保护仍作为记录拒绝。
+if redis.call('HEXISTS', KEYS[1], 'nativeAbsentCreationSealedAt') == 1 then
+    -- 中性屏障没有可运行分片；原生看门允许追加观察时刻，不能据此获得终态或执行权。
+    local key = KEYS[1]
+    if redis.call('HLEN', key) ~= 4 + redis.call('HEXISTS', key, 'nextWatchAt') or redis.call('PTTL', key) ~= -1
+            or redis.call('HSTRLEN', key, 'fanoutId') ~= 32 or redis.call('HGET', key, 'fanoutId') ~= string.sub(key, -32)
+            or redis.call('HSTRLEN', key, 'state') ~= 6 or redis.call('HGET', key, 'state') ~= 'ABSENT'
+            or redis.call('HSTRLEN', key, 'nativeAbsentCreationIntent') ~= 64
+            or redis.call('HSTRLEN', key, 'nativeAbsentCreationSealedAt') > 16 then
+        return {'STORAGE_MISMATCH'}
+    end
+    local sealedAt = redis.call('HGET', key, 'nativeAbsentCreationSealedAt')
+    if not string.match(sealedAt, '^[1-9][0-9]*$') or tonumber(sealedAt) > 9007199254740991
+            or not string.match(redis.call('HGET', key, 'nativeAbsentCreationIntent'), '^[0-9a-f]+$') then
+        return {'STORAGE_MISMATCH'}
+    end
+    return {}
+end
 local absentTimeout = redis.call('HEXISTS', KEYS[1], 'nativeAbsentCreationTimeoutAt')
 local absentDeletion = redis.call('HEXISTS', KEYS[1], 'nativeAbsentCreationDeletedAt')
 if absentTimeout + absentDeletion > 0 then

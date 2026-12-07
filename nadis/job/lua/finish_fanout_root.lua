@@ -251,10 +251,12 @@ if nativeCreation then
             or not fence or fence < token or redis.call('ZSCORE', KEYS[4], ARGV[1]) or redis.call('ZSCORE', queue, ARGV[1]) then
         return {overLimit and 'LIMIT' or 'STORAGE_MISMATCH'}
     end
-    if nativeDeletedAbsence and ((jobState ~= 'DELETED' and runRevision > deleted)
-            or redis.call('SISMEMBER', KEYS[10], ARGV[8]) == 0) then
-        -- 缺席保护已经持久，仍须复验普通槽的删除权威才能结束当前尝试。
-        return {'STALE'}
+    if nativeAbsence then
+        -- 删除与普通结果在同一槽线性化。封桶以后取得的删除权威仍须先于超时事件、释放串行槽和交接队首。
+        local fenced = jobState == 'DELETED' or runRevision <= deleted
+        if fenced ~= nativeDeletedAbsence or (nativeDeletedAbsence and redis.call('SISMEMBER', KEYS[10], ARGV[8]) == 0) then
+            return {'STALE'}
+        end
     end
     -- 缺桶时库内只有同一原尝试的保护，原时间或普通执行权变化后不能用它结束其它责任。
     if nativeAbsence and (ordinaryDeadline ~= integer(ARGV[24]) or now < ordinaryDeadline

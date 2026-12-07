@@ -73,6 +73,15 @@ if rootKind == 'none' then
     redis.call('ZREM', watch, ARGV[1])
     return {'NOT_FOUND', nowText}
 end
+if ARGV[6] == '' and redis.call('HSTRLEN', root, 'state') == 6 and redis.call('HGET', root, 'state') == 'ABSENT'
+        and field('fanoutId', 32) == ARGV[1]
+        and redis.call('HEXISTS', root, 'nativeAbsentCreationSealedAt') == 1
+        and redis.call('HLEN', root) == 4 + redis.call('HEXISTS', root, 'nextWatchAt')
+        and redis.call('HSTRLEN', root, 'nativeAbsentCreationIntent') == 64 and redis.call('PTTL', root) == -1 then
+    -- 原生观察可能为缺席键补看门坐标；撤下该坐标，普通等待或删除入口仍可沿持久屏障接续。
+    redis.call('ZREM', watch, ARGV[1])
+    return {'NOT_FOUND', nowText}
+end
 if ARGV[6] == '' and (redis.call('HEXISTS', root, 'nativeAbsentCreationTimeoutAt') == 1
         or redis.call('HEXISTS', root, 'nativeAbsentCreationDeletedAt') == 1)
         and redis.call('HSTRLEN', root, 'fanoutId') == 32 and redis.call('HGET', root, 'fanoutId') == ARGV[1]

@@ -45,12 +45,11 @@ end
 if kind ~= 'hash' then
     return {'RECORD'}
 end
-if redis.call('HEXISTS', root, 'nativeAbsentCreationDeletedAt') == 1 then
+if redis.call('HEXISTS', root, 'nativeAbsentCreationDeletedAt') == 1
+        or redis.call('HEXISTS', root, 'nativeAbsentCreationSealedAt') == 1
+        or redis.call('HEXISTS', root, 'nativeAbsentCreationTimeoutAt') == 1 then
     -- 缺席屏障只是该原尝试的保护责任，沿原删除证明采用，不能将其当作可执行桶。
     return {deleting and 'MISSING' or 'COORDINATION'}
-end
-if redis.call('HEXISTS', root, 'nativeAbsentCreationTimeoutAt') == 1 then
-    return {'COORDINATION'}
 end
 for i, name in ipairs({'fanoutId', 'rootRunId', 'rootAttempt', 'rootJobName', 'rootScheduleShard', 'schedulerQualifier', 'shardTotal', 'snapshotId'}) do
     if field(name, #ARGV[i]) ~= ARGV[i] then

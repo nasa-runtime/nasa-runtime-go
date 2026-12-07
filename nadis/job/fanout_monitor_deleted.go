@@ -174,7 +174,7 @@ func (s *runtimeProfileState) finishDeletedNativeAbsence(ctx context.Context, k 
 			protectOrdinaryUnknown(ctx, err)
 		}
 	}()
-	err = s.sealMissingNativeFanout(ctx, k, run, proof, budget, &pending)
+	err = s.sealMissingNativeFanout(ctx, k, run, proof, budget, false, &pending)
 	if err == nil {
 		// 普通写入即使未知也须保留先前的持久屏障，阻止迟到的创建。
 		code = "ABSENT"

@@ -1,4 +1,4 @@
--- 业务作用：在真正缺席的原生桶中保留原尝试的超时或删除屏障，阻断迟到的原生 begin 和 commit。
+-- 业务作用：封闭真正缺席的原生桶，在普通超时已完成或当前删除权威成立时公布相应原因，阻断迟到的原生 begin 和 commit。
 -- KEYS：原根、watch、GC、回执、Ready、租约和原范围分片。ARGV：原尝试身份、保护摘要与两槽时钟。
 -- 返回：同一屏障首次确认、当前采用或真实桶先赢。普通根结果由独立普通槽操作完成。
 local maximum = 9007199254740991
@@ -19,8 +19,15 @@ local function integer(value)
     return nil
 end
 
-local deleting = #ARGV == 14 and ARGV[14] == 'JOB_DELETED'
-if #ARGV ~= 13 and not deleting then
+local reserving = #ARGV == 13
+local deleting = #ARGV == 15 and ARGV[14] == 'JOB_DELETED'
+local publishing = #ARGV == 15 and ARGV[14] == 'CONFIRMED_TIMEOUT'
+if not reserving and not deleting and not publishing then
+    return {'RECORD'}
+end
+local sealIntent = deleting and ARGV[15] or ARGV[10]
+if #sealIntent ~= 64 or not string.match(sealIntent, '^[0-9a-f]+$')
+        or (deleting and (#ARGV[10] ~= 64 or not string.match(ARGV[10], '^[0-9a-f]+$'))) then
     return {'RECORD'}
 end
 local phase = deleting and 'nativeAbsentCreationDeletedAt' or 'nativeAbsentCreationTimeoutAt'
@@ -36,7 +43,13 @@ local kind = redis.call('TYPE', root).ok
 if kind ~= 'none' and kind ~= 'hash' then
     return {'RECORD'}
 end
-if kind == 'hash' and redis.call('HEXISTS', root, phase) == 0 then
+local sealed = kind == 'hash' and redis.call('HEXISTS', root, 'nativeAbsentCreationSealedAt') == 1
+local oldTimeout = deleting and kind == 'hash' and redis.call('HEXISTS', root, 'nativeAbsentCreationTimeoutAt') == 1
+if publishing and kind == 'none' then
+    -- 已确认超时只能公布在先前保护的原键，不能凭普通结果重建消失的物理证据。
+    return {'UNSETTLED'}
+end
+if kind == 'hash' and not sealed and not oldTimeout and redis.call('HEXISTS', root, phase) == 0 then
     -- 真实桶或其它原因的原缺席保护已经赢得该坐标，当前删除或超时不能覆盖已知责任。
     return {'EXISTS'}
 end
@@ -70,33 +83,85 @@ local now = seconds * 1000 + math.floor(micros / 1000)
 if now > maximum or observed - now > drift or now - observed > budget + drift then
     return {'RECORD'}
 end
+local nowText = string.format('%.0f', now)
+local protectedText = nowText
+if sealed then
+    -- 原生看门可以留下下一次观察时刻，但无业务终态的缺席保护不能含有可供创建、执行或回填的定位字段。
+    if redis.call('HSTRLEN', root, 'nativeAbsentCreationSealedAt') > 16 or redis.call('HSTRLEN', root, 'nextWatchAt') > 16
+            or redis.call('HSTRLEN', root, 'state') ~= 6 or redis.call('HSTRLEN', root, 'fanoutId') ~= #ARGV[1]
+            or redis.call('HSTRLEN', root, 'nativeAbsentCreationIntent') ~= 64 then
+        return {'UNSETTLED'}
+    end
+    protectedText = redis.call('HGET', root, 'nativeAbsentCreationSealedAt')
+    local protected = integer(protectedText)
+    local nextWatch = redis.call('HGET', root, 'nextWatchAt')
+    if redis.call('HLEN', root) ~= (nextWatch and 5 or 4) or redis.call('PTTL', root) ~= -1
+            or redis.call('HGET', root, 'state') ~= 'ABSENT' or redis.call('HGET', root, 'fanoutId') ~= ARGV[1]
+            or redis.call('HGET', root, 'nativeAbsentCreationIntent') ~= sealIntent
+            or not protected or protected <= 0 or protected > now or cutoff - protected > drift
+            or (nextWatch and not integer(nextWatch)) or (publishing and protectedText ~= ARGV[15]) then
+        return {'UNSETTLED'}
+    end
+    if reserving then
+        return {'ADOPTED', protectedText, nowText}
+    end
+elseif reserving and kind == 'none' then
+    -- 先用无终态、无快照的持久键阻断迟到的 begin 和 commit。原生看门此时没有可回填到普通槽的失败结果。
+    redis.call('HSET', root, 'fanoutId', ARGV[1], 'state', 'ABSENT',
+        'nativeAbsentCreationSealedAt', nowText, 'nativeAbsentCreationIntent', sealIntent)
+    return {'OK', nowText, nowText}
+end
 local names = {'fanoutId', 'rootRunId', 'rootAttempt', 'rootJobName', 'rootScheduleShard', 'schedulerQualifier', 'shardTotal',
     deleting and 'nativeAbsentDeletionDeadlineAt' or 'createDeadlineAt', 'nativeAbsentCreationSnapshotId', 'nativeAbsentCreationIntent'}
-if kind == 'hash' then
+if kind == 'hash' and not sealed then
     for i, name in ipairs(names) do
-        if redis.call('HSTRLEN', root, name) ~= #ARGV[i] or redis.call('HGET', root, name) ~= ARGV[i] then
+        local expected = ARGV[i]
+        if oldTimeout and i == 8 then
+            name = 'createDeadlineAt'
+        elseif oldTimeout and i == 10 then
+            expected = sealIntent
+        end
+        if redis.call('HSTRLEN', root, name) ~= #expected or redis.call('HGET', root, name) ~= expected then
             return {'UNSETTLED'}
         end
     end
-    local protected = integer(redis.call('HGET', root, phase))
+    local protected = integer(redis.call('HGET', root, oldTimeout and 'nativeAbsentCreationTimeoutAt' or phase))
     local reconciledText = redis.call('HGET', root, 'reconciledAt')
     local reconciled = not reconciledText and 0 or integer(reconciledText)
-    if redis.call('HLEN', root) ~= (reconciledText and 16 or 15) or redis.call('HGET', root, 'state') ~= state
+    if redis.call('HLEN', root) ~= (reconciledText and 16 or 15) or redis.call('HGET', root, 'state') ~= (oldTimeout and 'FAILED' or state)
             or redis.call('HGET', root, 'expireAt') ~= '9007199254740991' or redis.call('PTTL', root) ~= -1
-            or redis.call('HGET', root, 'resultCode') ~= outcome or redis.call('HGET', root, 'errorType') ~= reason
+            or redis.call('HGET', root, 'resultCode') ~= (oldTimeout and 'FAILED' or outcome)
+            or redis.call('HGET', root, 'errorType') ~= (oldTimeout and 'FANOUT_CREATE_TIMEOUT' or reason)
             or not protected or protected <= 0 or protected > now or cutoff - protected > drift
             or not reconciled or reconciled > now or (reconciledText and reconciled < protected) then
         return {'UNSETTLED'}
     end
-    return {'ADOPTED', string.format('%.0f', protected), string.format('%.0f', now)}
+    if not oldTimeout then
+        if publishing and string.format('%.0f', protected) ~= ARGV[15] then
+            return {'UNSETTLED'}
+        end
+        return {'ADOPTED', string.format('%.0f', protected), nowText}
+    end
+    -- 旧超时屏障只在同一尝试仍由普通删除入口接管且尚未对账时可转换；已完成的普通记录不会再产生删除候选。
+    if reconciledText then
+        return {'UNSETTLED'}
+    end
 end
-local nowText = string.format('%.0f', now)
-local fields = {'state', state, phase, nowText, 'errorType', reason,
+local fields = {'state', state, phase, publishing and protectedText or nowText, 'errorType', reason,
     'resultCode', outcome, 'expireAt', '9007199254740991'}
 for i, name in ipairs(names) do
     fields[#fields + 1] = name
     fields[#fields + 1] = ARGV[i]
 end
--- 单条写先封闭原物理范围。保护不创建实际快照或 GC 索引，原生延迟动作仍受该键和固定保留约束。
+-- 沿用同一根键公布已确定的原因，转换期间不释放保护，也不创建实际快照或 GC 索引。
 redis.call('HSET', root, unpack(fields))
+if sealed then
+    redis.call('HDEL', root, 'nativeAbsentCreationSealedAt', 'nextWatchAt')
+elseif oldTimeout then
+    redis.call('HDEL', root, 'nativeAbsentCreationTimeoutAt', 'createDeadlineAt')
+end
+if publishing then
+    -- 普通结果的公布沿用第一次封桶时刻，后续采用同一屏障时仍以这份稳定凭据对齐。
+    return {'ADOPTED', protectedText, nowText}
+end
 return {'OK', nowText, nowText}

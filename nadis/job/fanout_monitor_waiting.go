@@ -102,6 +102,9 @@ func (s *fanoutMonitorState) sweepWaitingEntry(ctx context.Context, layout *Layo
 	if progress.creationProtected {
 		result.CreationsProtected++
 	}
+	if progress.ordinaryFinished {
+		result.OrdinaryFinished++
+	}
 	switch err {
 	case nil:
 		switch progress.cancellationCode {
@@ -109,8 +112,6 @@ func (s *fanoutMonitorState) sweepWaitingEntry(ctx context.Context, layout *Layo
 			result.CancellationsProtected++
 		case "ADOPTED":
 			result.CancellationsAdopted++
-		default:
-			result.OrdinaryFinished++
 		}
 	case ErrFanoutInitialDeliveryStale:
 		result.Stale++
@@ -129,11 +130,13 @@ type nativeFanoutWaitingProof struct {
 	protected  int64
 	bucketAt   int64
 	intent     string
+	sealIntent string
 	deleted    bool
 }
 
 type nativeFanoutWaitingProgress struct {
 	creationProtected bool
+	ordinaryFinished  bool
 	cancellationCode  string
 }
 
@@ -213,11 +216,16 @@ func (s *runtimeProfileState) progressDueNativeFanoutWaiting(ctx context.Context
 		}, pending)
 		return result, err
 	}
-	if err := s.sealMissingNativeFanout(ctx, k, run, proof, budget, pending); err != nil {
+	if err := s.sealMissingNativeFanout(ctx, k, run, proof, budget, false, pending); err != nil {
 		return result, err
 	}
 	result.creationProtected = true
-	return result, s.finishProtectedNativeAbsence(ctx, k, run, proof, budget, pending)
+	if err := s.finishProtectedNativeAbsence(ctx, k, run, proof, budget, pending); err != nil {
+		return result, err
+	}
+	result.ordinaryFinished = true
+	// 普通终态和唯一完成事件已持久确认，旧原生看门此后才可从保护键读到创建超时。
+	return result, s.sealMissingNativeFanout(ctx, k, run, proof, budget, true, pending)
 }
 
 // readDueNativeFanoutRun 业务作用：在普通槽确认到期尝试的定义修订属于超时或删除流程，删除入口还须持有该任务的清理责任。
@@ -283,30 +291,33 @@ func (s *runtimeProfileState) readDueNativeFanoutRun(ctx context.Context, k *Key
 	}
 	identity := []string{run.Qualifier, run.Namespace, run.FanoutID, run.RunID, run.JobName, attempt,
 		run.SnapshotID, strconv.FormatInt(total, 10), cutoff, run.AttemptToken, run.Owner}
+	seal := framedJobDigest(identity...)
+	intent := seal
 	if deleted {
-		identity = append(identity, "JOB_DELETED", state)
+		intent = framedJobDigest(append(identity, "JOB_DELETED", state)...)
 	}
-	intent := framedJobDigest(identity...)
 	return &nativeFanoutWaitingProof{
 		shardTotal: total,
 		ordinaryAt: now,
 		due:        due,
 		intent:     hex.EncodeToString(intent[:]),
+		sealIntent: hex.EncodeToString(seal[:]),
 		deleted:    deleted,
 	}, nil
 }
 
-// sealMissingNativeFanout 业务作用：以当前原超时或删除尝试在空桶持久封闭原生创建。
+// sealMissingNativeFanout 业务作用：持久封闭缺席桶；仅在删除权威或普通超时终态已确认后向原生看门提供对应结果。
 // 参数说明：
 // - ctx：两槽共享的实际期限。
 // - k：原桶键派生入口。
 // - run：原普通创建或子任务等待的身份。
-// - proof：原普通时刻、原分片范围与稳定保护摘要，确认后保存桶时刻。
+// - proof：原普通时刻、物理范围与稳定摘要；普通超时回填后使用同一次保护时刻发布结果。
 // - budget：取得普通快照前剩余的跨槽时限。
+// - publishTimeout：普通失败终态取得确定回执后才可公布原生超时结果。
 // - pending：发送异常时用来保留可能的桶保护。
 // 返回：原屏障已确认，或实际桶先赢、存储不完整及写后结果未知。
 func (s *runtimeProfileState) sealMissingNativeFanout(ctx context.Context, k *Keyspace, run RunRecordDescription,
-	proof *nativeFanoutWaitingProof, budget int64, pending *error,
+	proof *nativeFanoutWaitingProof, budget int64, publishTimeout bool, pending *error,
 ) error {
 	bucket, bucketErr := k.FanoutBucket(run.FanoutID)
 	root, rootErr := k.FanoutRoot(run.FanoutID)
@@ -330,7 +341,9 @@ func (s *runtimeProfileState) sealMissingNativeFanout(ctx context.Context, k *Ke
 		strconv.FormatInt(proof.ordinaryAt, 10), strconv.FormatInt(drift, 10), strconv.FormatInt(budget, 10),
 	}
 	if proof.deleted {
-		args = append(args, "JOB_DELETED")
+		args = append(args, "JOB_DELETED", proof.sealIntent)
+	} else if publishTimeout {
+		args = append(args, "CONFIRMED_TIMEOUT", strconv.FormatInt(proof.protected, 10))
 	}
 	if err := layoutCallContext(ctx); err != nil {
 		return err

@@ -5,14 +5,15 @@
 local maximum = 9007199254740991
 local root, queue, completion, definition = KEYS[1], KEYS[5], KEYS[6], KEYS[7]
 local nativeDeletedAbsence = #ARGV == 27 and ARGV[21] == 'NATIVE_ABSENT_DELETE'
-local nativeAbsence = nativeDeletedAbsence or #ARGV == 26 and ARGV[21] == 'NATIVE_ABSENT'
+local publishTimeout = #ARGV == 28 and ARGV[21] == 'NATIVE_ABSENT'
+local nativeAbsence = nativeDeletedAbsence or publishTimeout
 local observationMode = (#ARGV == 21 and ARGV[21]) or (#ARGV == 24 and ARGV[24])
 local observeDeleted = observationMode == 'OBSERVE_DELETED'
 local hasCreationProof = #ARGV == 23 or #ARGV == 24 and (observationMode == 'OBSERVE' or observeDeleted)
 local nativeCreationCancel = hasCreationProof and ARGV[21] == 'NATIVE_CREATION_CANCEL'
 local nativeCreation = nativeAbsence or nativeCreationCancel or hasCreationProof and ARGV[21] == 'NATIVE_CREATION'
 local observeOnly = (observationMode == 'OBSERVE' or observeDeleted) and (#ARGV == 21 or nativeCreation)
-if #KEYS ~= 10 or (#ARGV ~= 20 and not observeOnly and not nativeCreation) then
+if #KEYS ~= (publishTimeout and 11 or 10) or (#ARGV ~= 20 and not observeOnly and not nativeCreation) then
     return {'LIMIT'}
 end
 
@@ -48,6 +49,18 @@ local function field(key, name, limit)
 end
 
 local types = {'hash', 'zset', 'hash', 'zset', 'zset', 'stream', 'hash', 'zset', 'hash', 'set'}
+if publishTimeout then
+    if KEYS[11] ~= KEYS[2] .. ':timeout-publications' or not integer(ARGV[27]) or integer(ARGV[27]) <= 0
+            or not integer(ARGV[16]) or integer(ARGV[27]) > integer(ARGV[16]) then
+        return {'INTENT_MISMATCH'}
+    end
+    local payload = table.concat({ARGV[1], ARGV[8], ARGV[3], ARGV[20], ARGV[24], ARGV[22], ARGV[23], ARGV[27]}, '\n')
+    if #ARGV[28] > 512 or not string.match(string.sub(ARGV[28], 1, 64), '^[0-9a-f]+$')
+            or string.sub(ARGV[28], 65) ~= '\n' .. payload then
+        return {'INTENT_MISMATCH'}
+    end
+    types[11] = 'zset'
+end
 for i, expected in ipairs(types) do
     local kind = redis.call('TYPE', KEYS[i]).ok
     if kind ~= expected and kind ~= 'none' then
@@ -351,5 +364,9 @@ if #handoff == 100 and opened == '' and redis.call('ZCARD', queue) > 0 then
     delegated = '1'
 end
 redis.call('HSET', root, 'fanoutOrdinaryFinishEvent', event, 'fanoutOrdinaryFinishCompleted', ARGV[13])
+if publishTimeout then
+    -- 普通完成凭据与跨槽公布责任在同一次提交中生效，原 Run 到期或完成流裁剪后仍能接续。
+    redis.call('ZADD', KEYS[11], nowText, ARGV[28])
+end
 return {'OK', finalState, result, nowText, string.format('%.0f', now + retention), nowText, event,
     opened, tostring(#handoff), delegated}

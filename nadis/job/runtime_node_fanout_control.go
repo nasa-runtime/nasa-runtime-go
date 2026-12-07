@@ -84,10 +84,11 @@ func (s *runtimeNodeState) sweepFanoutControlShard(parent context.Context, shard
 	if _, err := s.fanoutMonitor.SweepDeleted(ctx, shard); err != nil {
 		return err
 	}
-	if s.fanoutRoots == nil || s.admission.closed() {
+	if s.admission.closed() {
 		return nil
 	}
-	_, err := s.fanoutMonitor.SweepWaiting(ctx, shard, s.fanoutRoots)
+	// 已提交的超时凭据授予公布责任，无普通角色的接手节点也能补齐桶结果。
+	_, err := s.fanoutMonitor.sweepWaiting(ctx, shard, s.fanoutRoots, s.fanoutRoots == nil)
 	return err
 }
 

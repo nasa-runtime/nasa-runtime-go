@@ -53,7 +53,7 @@ type RunDueSnapshot struct {
 // - limit：1至MaxRunDueScanItems的明确数量上限，不静默截断。
 // 返回：完整不可变时刻及候选快照；不撤销owner、不取得领导权或Handler执行权，后续恢复必须重新复验当前状态和租约。
 func (l *Layout) ScanLeasesDue(ctx context.Context, shard, limit uint32) (*RunDueSnapshot, error) {
-	return l.scanRunIndexDue(ctx, shard, limit, RunDueLeases)
+	return l.scanRunIndexDue(ctx, shard, limit, RunDueLeases, nil)
 }
 
 // ScanWaitingDue 业务作用：只读取得原分片内创建等待已到期的Run坐标，供宿主显式接入Fanout创建中断收敛。
@@ -63,7 +63,7 @@ func (l *Layout) ScanLeasesDue(ctx context.Context, shard, limit uint32) (*RunDu
 // - limit：1至MaxRunDueScanItems的明确数量上限。
 // 返回：完整不可变候选快照；不认定根已失败、不清理waiting、不改变assignment或授予普通恢复资格。
 func (l *Layout) ScanWaitingDue(ctx context.Context, shard, limit uint32) (*RunDueSnapshot, error) {
-	return l.scanRunIndexDue(ctx, shard, limit, RunDueWaiting)
+	return l.scanRunIndexDue(ctx, shard, limit, RunDueWaiting, nil)
 }
 
 // scanRunIndexDue 业务作用：封闭选择原索引并保留真实来源责任，既有布局证据与同槽只读扫描分别核对。
@@ -72,8 +72,9 @@ func (l *Layout) ScanWaitingDue(ctx context.Context, shard, limit uint32) (*RunD
 // - shard：原明确分片。
 // - limit：有界候选数量。
 // - index：仅leases或waiting的内部固定选择。
+// - publications：普通等待监视器可在同槽检查待公布凭据，普通索引查询传入空值。
 // 返回：完整候选或固定读取错误；异常和取消不提前归还真实I/O及日志额度，不补建布局marker。
-func (l *Layout) scanRunIndexDue(ctx context.Context, shard, limit uint32, index RunDueIndex) (snapshot *RunDueSnapshot, err error) {
+func (l *Layout) scanRunIndexDue(ctx context.Context, shard, limit uint32, index RunDueIndex, publications *nativeTimeoutScan) (snapshot *RunDueSnapshot, err error) {
 	if l == nil || l.state == nil {
 		return nil, ErrLayout
 	}
@@ -155,16 +156,25 @@ func (l *Layout) scanRunIndexDue(ctx context.Context, shard, limit uint32, index
 	if index == RunDueWaiting {
 		key = indexes.Waiting
 	}
-	raw, commandErr = s.source.client.Eval(
-		ctx,
-		scanRunDueScript,
-		[]string{key},
-		strconv.FormatUint(uint64(limit), 10), "", "",
-	).Result()
+	keys := []string{key}
+	publicationLimit, history := "", ""
+	if publications != nil {
+		keys = append(keys, indexes.Waiting+nativeTimeoutPublicationSuffix, indexes.Completion)
+		publicationLimit = strconv.FormatUint(uint64(publications.limit), 10)
+		if publications.history {
+			history = "HISTORY"
+		}
+	}
+	raw, commandErr = s.source.client.Eval(ctx, scanRunDueScript, keys, strconv.FormatUint(uint64(limit), 10), publicationLimit, history).Result()
 	if commandErr != nil {
 		err = ErrRunDueScanRead
 	} else {
-		snapshot, err = s.parseRunDueScan(raw, shard, limit, index)
+		if publications != nil {
+			raw, err = publications.read(raw)
+		}
+		if err == nil {
+			snapshot, err = s.parseRunDueScan(raw, shard, limit, index)
+		}
 	}
 	if ctx.Err() != nil {
 		snapshot, err = nil, ErrLayoutContext

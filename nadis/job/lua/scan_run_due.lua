@@ -1,5 +1,6 @@
 -- 业务作用：只读取得原leases或waiting索引的有界到期Run及最小score，后续状态迁移仍须独立复验。
 -- KEYS[1]为原分片索引；ARGV沿通用扫描合同为limit及两个空占位；返回{redisNow,nextScore,id,score,...}或固定拒绝。
+-- 等待监视器可同时给出待公布队列与完成流，附带有界凭据与是否存在待核对的存量流。
 local maxInteger = 9007199254740991
 local kind = redis.call('TYPE', KEYS[1]).ok
 if kind ~= 'none' and kind ~= 'zset' then
@@ -57,5 +58,20 @@ for index = 1, #due, 2 do
     end
     result[#result + 1] = id
     result[#result + 1] = score
+end
+if #KEYS == 3 then
+    -- 普通等待与已提交的公布责任共用一次同槽观察，空分片不必为检查队列再次往返。
+    local limit = tonumber(ARGV[2])
+    if not limit or limit < 1 or limit > 64 or limit ~= math.floor(limit) then
+        return {'STORAGE_MISMATCH'}
+    end
+    local members = redis.call('ZRANGE', KEYS[2], 0, limit - 1)
+    for _, member in ipairs(members) do
+        if #member > 512 then
+            return {'STORAGE_MISMATCH'}
+        end
+    end
+    local history = ARGV[3] == 'HISTORY' and redis.call('EXISTS', KEYS[3]) == 1
+    return {result, members, history and '1' or '0'}
 end
 return result

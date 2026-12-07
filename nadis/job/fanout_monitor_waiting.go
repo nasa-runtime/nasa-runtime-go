@@ -33,6 +33,17 @@ type FanoutWaitingSweepResult struct {
 // - roots：本运行实例的普通任务目录；缺席时保留各根的现有协调责任。
 // 返回：本轮确认的保护和收尾进度。删除范围内的尝试计入 Stale 并留给删除入口。结果未知时关闭本监视器的新操作。
 func (m *FanoutMonitor) SweepWaiting(ctx context.Context, shard uint32, roots *HandlerCatalog) (result FanoutWaitingSweepResult, err error) {
+	return m.sweepWaiting(ctx, shard, roots, false)
+}
+
+// sweepWaiting 业务作用：在同一监视准入下接续已提交的超时，普通处理节点继续核对未完成的到期尝试。
+// 参数说明：
+// - ctx：本次分片的真实期限。
+// - shard：原布局的普通分片。
+// - roots：本机冻结的普通任务目录。
+// - publicationsOnly：没有普通角色的受管节点仅接续已经提交的结果。
+// 返回：已确认的普通收尾计数或首个错误，写后结果不明时关闭同一监视器。
+func (m *FanoutMonitor) sweepWaiting(ctx context.Context, shard uint32, roots *HandlerCatalog, publicationsOnly bool) (result FanoutWaitingSweepResult, err error) {
 	if m == nil || m.state == nil {
 		return result, ErrFanoutMonitorInput
 	}
@@ -49,9 +60,29 @@ func (m *FanoutMonitor) SweepWaiting(ctx context.Context, shard uint32, roots *H
 	}()
 	layout := &Layout{state: s.profile.state.layout}
 	limit := min(uint32(s.profile.state.description.Config.ScanBatchSize), uint32(MaxRunDueScanItems))
-	due, err := layout.ScanWaitingDue(ctx, shard, limit)
+	scanLimit := limit
+	if publicationsOnly {
+		scanLimit = 1
+	}
+	publications := nativeTimeoutScan{
+		limit:   min(limit, 64),
+		history: s.timeoutHistory[shard] != "$",
+	}
+	due, err := layout.scanRunIndexDue(ctx, shard, scanLimit, RunDueWaiting, &publications)
 	if err != nil {
 		return result, err
+	}
+	// 先兑现先前已提交的普通结果。即使等待索引为空或本机未登记原任务，持久凭据仍可驱动桶公布。
+	if !publications.history {
+		s.timeoutHistory[shard] = "$"
+	}
+	if len(publications.members) > 0 || publications.history {
+		if err := s.replayNativeTimeouts(ctx, due.description, limit, publications.members); err != nil {
+			return result, err
+		}
+	}
+	if publicationsOnly {
+		return result, nil
 	}
 	for _, entry := range due.description.Entries {
 		result.Observed++
@@ -225,7 +256,7 @@ func (s *runtimeProfileState) progressDueNativeFanoutWaiting(ctx context.Context
 	}
 	result.ordinaryFinished = true
 	// 普通终态和唯一完成事件已持久确认，旧原生看门此后才可从保护键读到创建超时。
-	return result, s.sealMissingNativeFanout(ctx, k, run, proof, budget, true, pending)
+	return result, s.publishNativeTimeout(ctx, k, run, proof, budget, pending)
 }
 
 // readDueNativeFanoutRun 业务作用：在普通槽确认到期尝试的定义修订属于超时或删除流程，删除入口还须持有该任务的清理责任。
@@ -399,6 +430,49 @@ func (s *runtimeProfileState) sealMissingNativeFanout(ctx context.Context, k *Ke
 func (s *runtimeProfileState) finishProtectedNativeAbsence(ctx context.Context, k *Keyspace, run RunRecordDescription,
 	proof *nativeFanoutWaitingProof, budget int64, pending *error,
 ) error {
+	terminal := protectedNativeAbsenceTerminal(run, proof)
+	keys, args, outcome, err := s.fanoutRootFinishPacket(k, terminal, budget)
+	if err != nil {
+		return err
+	}
+	digest := framedJobDigest(args[12].(string), proof.intent)
+	args[12] = hex.EncodeToString(digest[:])
+	if proof.deleted {
+		state, err := run.State.WireName()
+		if err != nil {
+			return ErrFanoutRootFinishInput
+		}
+		args = append(args, "NATIVE_ABSENT_DELETE", run.SnapshotID, proof.intent, strconv.FormatInt(proof.due, 10), run.AttemptToken, run.Owner, state)
+	} else {
+		keys = append(keys, keys[1]+nativeTimeoutPublicationSuffix)
+		args = append(args, "NATIVE_ABSENT", run.SnapshotID, proof.intent, strconv.FormatInt(proof.due, 10), run.AttemptToken, run.Owner,
+			strconv.FormatInt(proof.protected, 10), nativeTimeoutMember(run, proof))
+	}
+	if err := layoutCallContext(ctx); err != nil {
+		return err
+	}
+	if fanoutControlContextClosed(ctx) {
+		return ErrFanoutRootFinishClosed
+	}
+	// 先复验原 owner、token、截止及当前删除权威，完成本 Run 后才释放串行队首。
+	*pending = ErrFanoutRootFinishUnknown
+	raw, err := s.layout.source.client.Eval(ctx, finishFanoutRootScript, keys, args...).Result()
+	if err != nil {
+		return *pending
+	}
+	result, err := parseFanoutRootFinishReply(raw, terminal, outcome, s.description.Config.RunRetentionMillis)
+	if err == ErrFanoutRootFinishRejected && result != nil && result.description.Code == "STALE" {
+		return ErrFanoutInitialDeliveryStale
+	}
+	return err
+}
+
+// protectedNativeAbsenceTerminal 业务作用：按原尝试和封桶时刻形成普通槽完成意图，供首次提交与存量凭据核对共用。
+// 参数说明：
+// - run：原运行、普通分片和 Fanout 身份。
+// - proof：当前缺席保护的范围、时刻及确定的原因。
+// 返回：与原普通结果对应的桶描述，不产生物理根或完成事件。
+func protectedNativeAbsenceTerminal(run RunRecordDescription, proof *nativeFanoutWaitingProof) *FanoutTerminalRecord {
 	terminal := &FanoutTerminalRecord{
 		description: FanoutTerminalDescription{
 			Qualifier:         run.Qualifier,
@@ -420,36 +494,5 @@ func (s *runtimeProfileState) finishProtectedNativeAbsence(ctx context.Context, 
 		terminal.description.ErrorType = "JOB_DELETED"
 		terminal.description.CancelReason = "JOB_DELETED"
 	}
-	keys, args, outcome, err := s.fanoutRootFinishPacket(k, terminal, budget)
-	if err != nil {
-		return err
-	}
-	digest := framedJobDigest(args[12].(string), proof.intent)
-	args[12] = hex.EncodeToString(digest[:])
-	if proof.deleted {
-		state, err := run.State.WireName()
-		if err != nil {
-			return ErrFanoutRootFinishInput
-		}
-		args = append(args, "NATIVE_ABSENT_DELETE", run.SnapshotID, proof.intent, strconv.FormatInt(proof.due, 10), run.AttemptToken, run.Owner, state)
-	} else {
-		args = append(args, "NATIVE_ABSENT", run.SnapshotID, proof.intent, strconv.FormatInt(proof.due, 10), run.AttemptToken, run.Owner)
-	}
-	if err := layoutCallContext(ctx); err != nil {
-		return err
-	}
-	if fanoutControlContextClosed(ctx) {
-		return ErrFanoutRootFinishClosed
-	}
-	// 先复验原 owner、token、截止及当前删除权威，完成本 Run 后才释放串行队首。
-	*pending = ErrFanoutRootFinishUnknown
-	raw, err := s.layout.source.client.Eval(ctx, finishFanoutRootScript, keys, args...).Result()
-	if err != nil {
-		return *pending
-	}
-	result, err := parseFanoutRootFinishReply(raw, terminal, outcome, s.description.Config.RunRetentionMillis)
-	if err == ErrFanoutRootFinishRejected && result != nil && result.description.Code == "STALE" {
-		return ErrFanoutInitialDeliveryStale
-	}
-	return err
+	return terminal
 }

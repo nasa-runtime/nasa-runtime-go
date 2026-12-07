@@ -17,12 +17,13 @@ type FanoutMonitor struct {
 }
 
 type fanoutMonitorState struct {
-	profile  *RuntimeProfile
-	catalog  *FanoutHandlerCatalog
-	receipts *FanoutReceiptRetrier
-	ready    *FanoutReadyPromoter
-	mu       sync.Mutex
-	closed   bool
+	timeoutHistory map[uint32]string
+	profile        *RuntimeProfile
+	catalog        *FanoutHandlerCatalog
+	receipts       *FanoutReceiptRetrier
+	ready          *FanoutReadyPromoter
+	mu             sync.Mutex
+	closed         bool
 }
 
 type FanoutReceiptSweepResult struct {
@@ -63,9 +64,10 @@ func (p *RuntimeProfile) newFanoutMonitor(catalog *fanoutHandlerCatalogState) (*
 		return nil, err
 	}
 	state := &fanoutMonitorState{
-		profile:  p,
-		receipts: receipts,
-		ready:    ready,
+		timeoutHistory: make(map[uint32]string),
+		profile:        p,
+		receipts:       receipts,
+		ready:          ready,
 	}
 	if catalog != nil {
 		state.catalog = &FanoutHandlerCatalog{state: catalog}

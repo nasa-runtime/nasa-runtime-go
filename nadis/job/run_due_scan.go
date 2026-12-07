@@ -157,15 +157,13 @@ func (l *Layout) scanRunIndexDue(ctx context.Context, shard, limit uint32, index
 		key = indexes.Waiting
 	}
 	keys := []string{key}
-	publicationLimit, history := "", ""
+	publicationLimit, cursor := "", ""
 	if publications != nil {
 		keys = append(keys, indexes.Waiting+nativeTimeoutPublicationSuffix, indexes.Completion)
 		publicationLimit = strconv.FormatUint(uint64(publications.limit), 10)
-		if publications.history {
-			history = "HISTORY"
-		}
+		cursor = publications.cursor
 	}
-	raw, commandErr = s.source.client.Eval(ctx, scanRunDueScript, keys, strconv.FormatUint(uint64(limit), 10), publicationLimit, history).Result()
+	raw, commandErr = s.source.client.Eval(ctx, scanRunDueScript, keys, strconv.FormatUint(uint64(limit), 10), publicationLimit, cursor).Result()
 	if commandErr != nil {
 		err = ErrRunDueScanRead
 	} else {

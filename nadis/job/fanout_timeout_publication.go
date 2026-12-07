@@ -40,14 +40,13 @@ func (s *runtimeProfileState) publishNativeTimeout(ctx context.Context, k *Keysp
 	return nil
 }
 
-// replayNativeTimeouts 业务作用：在原普通分片有界查找已经提交的超时公布，独立于普通 Run 和完成流的保留期。
+// replayNativeTimeouts 业务作用：兑现普通分片的待公布凭据，并用仍保留的普通 Run 和旧完成事件核验本页历史候选。
 // 参数说明：
 // - ctx：本轮普通分片与桶对账共用的期限。
 // - due：已经过布局核对的同槽时钟和身份。
-// - limit：本轮允许处理的最多成员数。
-// - members：同次普通分片扫描已经读取的待公布成员。
+// - page：同槽取得的待公布凭据和完成流中的候选事件。
 // 返回：全部已确认或首个拒绝，异常发送时关闭控制准入并保留原成员。
-func (m *fanoutMonitorState) replayNativeTimeouts(ctx context.Context, due *RunDueDescription, limit uint32, members []string) (err error) {
+func (m *fanoutMonitorState) replayNativeTimeouts(ctx context.Context, due *RunDueDescription, page *nativeTimeoutScan) (err error) {
 	s := m.profile.state
 	k := &Keyspace{state: s.layout.keyspace}
 	shard, err := k.Shard(due.Shard)
@@ -80,10 +79,8 @@ func (m *fanoutMonitorState) replayNativeTimeouts(ctx context.Context, due *RunD
 	}()
 	deadline, _ := ctx.Deadline()
 	budget := time.Until(deadline).Milliseconds()
-	if len(members) > 0 {
-		err = s.readFanoutDeliveryMarkers(ctx)
-	}
-	for _, member := range members {
+	err = s.readFanoutDeliveryMarkers(ctx)
+	for _, member := range page.members {
 		if err != nil {
 			break
 		}
@@ -94,8 +91,8 @@ func (m *fanoutMonitorState) replayNativeTimeouts(ctx context.Context, due *RunD
 			err = s.publishNativeTimeout(ctx, k, run, proof, budget, &pending)
 		}
 	}
-	if err == nil && m.timeoutHistory[due.Shard] != "$" {
-		err = m.recoverNativeTimeoutHistory(ctx, k, due, shard, min(limit, 16), budget, &pending)
+	for i := 0; err == nil && i < len(page.events); i += 3 {
+		err = s.recoverCompletedNativeTimeout(ctx, k, due, shard, page.events[i:i+3], budget, &pending)
 	}
 	completed = true
 	return err
@@ -176,13 +173,14 @@ func nativeTimeoutChecksum(qualifier, namespace string, shard uint32, payload st
 
 type nativeTimeoutScan struct {
 	limit   uint32
-	history bool
+	cursor  string
+	events  []string
 	members []string
 }
 
-// read 业务作用：从同槽等待扫描提取有限公布凭据，保留普通索引的既有解析与拒绝语义。
+// read 业务作用：从同槽等待扫描提取有限公布凭据、页尾和旧事件，校验整页后交回普通索引回复。
 // 参数说明：
-// - raw：普通索引回复、公布凭据和存量流存在标记。
+// - raw：普通索引回复、公布凭据和本页末尾的事件 ID 及旧超时候选。
 // 返回：完整的原普通索引回复；任一附带字段超界或缺失时拒绝整批。
 func (p *nativeTimeoutScan) read(raw any) (any, error) {
 	fields, ok := raw.([]any)
@@ -190,10 +188,27 @@ func (p *nativeTimeoutScan) read(raw any) (any, error) {
 		return nil, ErrRunDueScanRecord
 	}
 	members, ok := fields[1].([]any)
-	if !ok || len(members) > int(p.limit) || (fields[2] != "0" && fields[2] != "1") || (!p.history && fields[2] == "1") {
+	if !ok || len(members) > int(p.limit) {
 		return nil, ErrRunDueScanRecord
 	}
-	p.history = fields[2] == "1"
+	history, ok := fields[2].([]any)
+	if !ok || len(history) < 1 || (len(history)-1)%3 != 0 || len(history) > 1+3*int(min(p.limit, 16)) {
+		return nil, ErrRunDueScanRecord
+	}
+	cursor, ok := history[0].(string)
+	if !ok || (cursor != "" && !manualFireStreamID(cursor)) || (cursor == "" && len(history) > 1) {
+		return nil, ErrFanoutInitialDeliveryRecord
+	}
+	p.cursor = cursor
+	for i := 1; i < len(history); i += 3 {
+		id, idOK := history[i].(string)
+		run, runOK := history[i+1].(string)
+		intent, intentOK := history[i+2].(string)
+		if !idOK || !manualFireStreamID(id) || !runOK || !canonicalRunID(run) || !intentOK || !snapshotDigestText(intent) {
+			return nil, ErrFanoutInitialDeliveryRecord
+		}
+		p.events = append(p.events, id, run, intent)
+	}
 	for _, value := range members {
 		member, ok := value.(string)
 		if !ok || len(member) > 512 {

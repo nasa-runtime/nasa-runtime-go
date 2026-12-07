@@ -9,53 +9,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-//go:embed lua/read_native_timeout_history.lua
-var readNativeTimeoutHistoryScript string
-
 //go:embed lua/read_completed_native_timeout.lua
 var readCompletedNativeTimeoutScript string
-
-// recoverNativeTimeoutHistory 业务作用：每个监视器在原普通分片有界查阅存量完成流，为没有公布凭据的历史超时补交原结果。
-// 参数说明：
-// - ctx：原分片扫描预算。
-// - k：同一来源的普通和桶键空间。
-// - due：原普通槽当前身份与时钟。
-// - shard：普通完成流及公布队列位置。
-// - limit：每轮最多核对的普通完成流条数。
-// - budget：两槽之间允许经过的时间。
-// - pending：可能已发送的公布责任。
-// 返回：完整处理本页才推进游标；达到流尾后该监视器仅消费持久公布队列。
-func (m *fanoutMonitorState) recoverNativeTimeoutHistory(ctx context.Context, k *Keyspace, due *RunDueDescription,
-	shard ShardKeys, limit uint32, budget int64, pending *error,
-) error {
-	s := m.profile.state
-	cursor := m.timeoutHistory[due.Shard]
-	if cursor == "" {
-		cursor = "-"
-	}
-	rows, err := s.layout.source.client.Eval(ctx, readNativeTimeoutHistoryScript, []string{shard.Completion}, cursor, limit).StringSlice()
-	if err != nil || len(rows) == 0 || (len(rows)-1)%3 != 0 || len(rows) > 1+3*int(limit) {
-		return ErrFanoutInitialDeliveryRead
-	}
-	if rows[0] != "$" && (!strings.HasPrefix(rows[0], "(") || !manualFireStreamID(rows[0][1:])) {
-		return ErrFanoutInitialDeliveryRecord
-	}
-	if len(rows) > 1 {
-		if err := s.readFanoutDeliveryMarkers(ctx); err != nil {
-			return err
-		}
-	}
-	for i := 1; i < len(rows); i += 3 {
-		if !manualFireStreamID(rows[i]) || !canonicalRunID(rows[i+1]) || !snapshotDigestText(rows[i+2]) {
-			return ErrFanoutInitialDeliveryRecord
-		}
-		if err := s.recoverCompletedNativeTimeout(ctx, k, due, shard, rows[i:i+3], budget, pending); err != nil {
-			return err
-		}
-	}
-	m.timeoutHistory[due.Shard] = rows[0]
-	return nil
-}
 
 // recoverCompletedNativeTimeout 业务作用：把普通事件、完成标记和桶首次保护核对为同一意图后，补登记跨槽公布责任。
 // 参数说明：

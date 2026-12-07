@@ -65,22 +65,21 @@ func (m *FanoutMonitor) sweepWaiting(ctx context.Context, shard uint32, roots *H
 		scanLimit = 1
 	}
 	publications := nativeTimeoutScan{
-		limit:   min(limit, 64),
-		history: s.timeoutHistory[shard] != "$",
+		limit:  min(limit, 64),
+		cursor: s.timeoutHistory[shard],
 	}
 	due, err := layout.scanRunIndexDue(ctx, shard, scanLimit, RunDueWaiting, &publications)
 	if err != nil {
 		return result, err
 	}
 	// 先兑现先前已提交的普通结果。即使等待索引为空或本机未登记原任务，持久凭据仍可驱动桶公布。
-	if !publications.history {
-		s.timeoutHistory[shard] = "$"
-	}
-	if len(publications.members) > 0 || publications.history {
-		if err := s.replayNativeTimeouts(ctx, due.description, limit, publications.members); err != nil {
+	if len(publications.members) > 0 || len(publications.events) > 0 {
+		if err := s.replayNativeTimeouts(ctx, due.description, &publications); err != nil {
 			return result, err
 		}
 	}
+	// 整页证据已采用才记住最后观察的事件。流尾只代表本次读取结束，后来的旧写方仍可能追加超时。
+	s.timeoutHistory[shard] = publications.cursor
 	if publicationsOnly {
 		return result, nil
 	}

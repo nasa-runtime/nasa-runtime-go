@@ -1,6 +1,6 @@
 -- 业务作用：只读取得原leases或waiting索引的有界到期Run及最小score，后续状态迁移仍须独立复验。
 -- KEYS[1]为原分片索引；ARGV沿通用扫描合同为limit及两个空占位；返回{redisNow,nextScore,id,score,...}或固定拒绝。
--- 等待监视器可同时给出待公布队列与完成流，附带有界凭据与是否存在待核对的存量流。
+-- 等待监视器可同时给出待公布队列与完成流，附带有界公布凭据、完成流页尾和本页的旧超时候选。
 local maxInteger = 9007199254740991
 local kind = redis.call('TYPE', KEYS[1]).ok
 if kind ~= 'none' and kind ~= 'zset' then
@@ -71,7 +71,29 @@ if #KEYS == 3 then
             return {'STORAGE_MISMATCH'}
         end
     end
-    local history = ARGV[3] == 'HISTORY' and redis.call('EXISTS', KEYS[3]) == 1
-    return {result, members, history and '1' or '0'}
+    local cursor = ARGV[3]
+    local tail = redis.call('XREVRANGE', KEYS[3], '+', '-', 'COUNT', 1)
+    if #tail == 0 or tail[1][1] == cursor then
+        -- 空流清除旧位置；已到尾时保留实际事件 ID，下一轮仍能观察新追加的旧格式完成事件。
+        return {result, members, {tail[1] and cursor or ''}}
+    end
+    local pageSize = math.min(16, limit)
+    local rows = redis.call('XRANGE', KEYS[3], cursor == '' and '-' or '(' .. cursor, '+', 'COUNT', pageSize)
+    if #rows == 0 then
+        -- 流被重建或尾部已删除，当前尾部早于旧游标；重新核对保留的记录，公布仍由原事件和桶保护裁决。
+        rows = redis.call('XRANGE', KEYS[3], '-', '+', 'COUNT', pageSize)
+    end
+    local history = {rows[#rows][1]}
+    for _, row in ipairs(rows) do
+        local cells = row[2]
+        if #cells == 8 and cells[1] == 'runId' and #cells[2] == 32 and cells[3] == 'state' and cells[4] == 'FAILED'
+                and cells[5] == 'resultCode' and cells[6] == 'FAILED' and cells[7] == 'fanoutOrdinaryFinishIntent'
+                and #cells[8] == 64 then
+            history[#history + 1] = row[1]
+            history[#history + 1] = cells[2]
+            history[#history + 1] = cells[8]
+        end
+    end
+    return {result, members, history}
 end
 return result

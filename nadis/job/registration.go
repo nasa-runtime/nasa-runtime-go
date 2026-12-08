@@ -241,12 +241,12 @@ func parseRegistrationReply(raw any, requestedRevision int64) (RegistrationResul
 			Code: code,
 		}, ErrRegistrationRejected
 	}
-	// 共同正整数最多16位，先限制解析工作，既有异常长字段不能扩大回执处理成本。
-	if len(text) == 0 || len(text) > 16 {
+	// 更高的原生修订可作为旧请求被拒绝的证据；本地成功或冲突仍须严格匹配原请求。
+	if len(text) == 0 || len(text) > 19 {
 		return RegistrationResult{}, ErrRegistrationUnknown
 	}
 	revision, err := strconv.ParseInt(text, 10, 64)
-	if err != nil || revision <= 0 || revision > MaxPersistentInteger || strconv.FormatInt(revision, 10) != text {
+	if err != nil || revision <= 0 || strconv.FormatInt(revision, 10) != text {
 		return RegistrationResult{}, ErrRegistrationUnknown
 	}
 	// 形状合法不足以确认本次写入：成功与冲突必须对应本次修订，旧请求拒绝必须指向更高或删除栅栏修订。

@@ -2767,6 +2767,7 @@ Cron还须匹配原冻结计划及共同年份域。运行接线应使用权威�
 OK与ADOPTED返回RegistrationResult及nil；四种已知拒绝返回完整回执和ErrRegistrationRejected。
 Code使用RegistrationCode，支持精确WireName、ParseRegistrationCode、Text及JSON名称编解码；
 SourceMismatch的Revision为0且不交付既有来源，其它已知回执提供正修订。
+原生节点已写入更高修订时，STALE 和 DELETED 回执保留其完整的正 int64 修订，按规范十进制文本精确比较。
 成功、收养和冲突修订必须等于请求修订，STALE须更高，DELETED须不低于请求；不成立视为未知回复。
 
 布局前置失败不发送登记脚本。登记后的命令错误、异常、畸形回复或不可解释修订返回零回执和ErrRegistrationUnknown，

@@ -283,7 +283,26 @@ local function finalize(terminalState, resultCode)
     redis.call('ZREM', KEYS[2], ARGV[2])
     redis.call('ZREM', KEYS[3], ARGV[2])
     redis.call('ZREM', KEYS[5], ARGV[2])
-    -- 单活槽以 jobName 为 field；QUEUED Run 常态不持槽，这里是异常路径的防御性复验后释放
+    -- 当前Run的确定终态仍承担自身固定延迟重排，不能把此责任留给后续队首。
+    -- 固定延迟重排前必须复验定义未换代：Run 携带的 definitionRevision 与当前定义相等、
+    -- 定义仍为 ENABLED 且仍声明 FIXED_DELAY。缺任一条件时，旧执行实例会取得新定义的调度写权，
+    -- 把已改为 FIXED_RATE/CRON 的定义拉回旧固定延迟节奏，覆盖新修订已计算的调度时刻。
+    if redis.call('HGET', KEYS[1], 'triggerType') == 'FIXED_DELAY'
+            and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
+            and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
+            and redis.call('HGET', KEYS[1], 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision') then
+        local nextFireAt = now + tonumber(redis.call('HGET', KEYS[9], 'intervalMs') or '0')
+        redis.call('HSET', KEYS[9], 'lastFireAt', redis.call('HGET', KEYS[1], 'logicalFireAt'),
+                'nextFireAt', nextFireAt)
+        redis.call('ZADD', KEYS[10], nextFireAt, ARGV[1])
+    end
+    redis.call('XADD', KEYS[8], 'MAXLEN', '~', 100000, '*',
+            'runId', ARGV[2], 'state', terminalState, 'resultCode', resultCode)
+    redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[10]))
+    redis.call('XACK', KEYS[7], ARGV[9], ARGV[4])
+    redis.call('XDEL', KEYS[7], ARGV[4])
+    -- 先公布原占槽 Run 的完成并确认原消息；后继事件才能反映同一串行槽的实际交接顺序。
+    -- QUEUED Run 通常不持有串行槽，释放前复验当前占槽身份。
     if redis.call('HGET', KEYS[4], ARGV[1]) == ARGV[2] then
         redis.call('HDEL', KEYS[4], ARGV[1])
         -- 释放串行槽后只能唤醒删除 fence 外的新执行实例；旧成员在同一原子步骤中
@@ -321,24 +340,6 @@ local function finalize(terminalState, resultCode)
             redis.call('SADD', ARGV[18] .. 'reaping', ARGV[1])
         end
     end
-    -- 当前Run的确定终态仍承担自身固定延迟重排，不能把此责任留给后续队首。
-    -- 固定延迟重排前必须复验定义未换代：Run 携带的 definitionRevision 与当前定义相等、
-    -- 定义仍为 ENABLED 且仍声明 FIXED_DELAY。缺任一条件时，旧执行实例会取得新定义的调度写权，
-    -- 把已改为 FIXED_RATE/CRON 的定义拉回旧固定延迟节奏，覆盖新修订已计算的调度时刻。
-    if redis.call('HGET', KEYS[1], 'triggerType') == 'FIXED_DELAY'
-            and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
-            and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
-            and redis.call('HGET', KEYS[1], 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision') then
-        local nextFireAt = now + tonumber(redis.call('HGET', KEYS[9], 'intervalMs') or '0')
-        redis.call('HSET', KEYS[9], 'lastFireAt', redis.call('HGET', KEYS[1], 'logicalFireAt'),
-                'nextFireAt', nextFireAt)
-        redis.call('ZADD', KEYS[10], nextFireAt, ARGV[1])
-    end
-    redis.call('XADD', KEYS[8], 'MAXLEN', '~', 100000, '*',
-            'runId', ARGV[2], 'state', terminalState, 'resultCode', resultCode)
-    redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[10]))
-    redis.call('XACK', KEYS[7], ARGV[9], ARGV[4])
-    redis.call('XDEL', KEYS[7], ARGV[4])
 end
 
 -- 状态门禁先于一切会写记录或索引的业务门禁：终态是最终事实，迟到的重复消息不得改写它，

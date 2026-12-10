@@ -181,6 +181,16 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `EvalOnce` 通过给定 Redis 客户端及实际键执行脚本。它保留 Cluster 的原键路由，遇到未知的传输回执时禁止 SDK 自动重发同一脚本。返回错误时，业务仍需考虑原操作可能已经生效。
 
+## Redis nonce 幂等计数
+
+`PrepareNonceCounter(ctx, client, config)` 确认所选 Redis 数据源的共享账本后返回计数入口。String、Hash 字段和 ZSet 成员在一次 Lua 调用中更新计数并保存该业务 nonce 的首次值。同一目标、字段或成员和 nonce 在保证窗口内重复提交时，返回首次精确结果，方向和金额变化也不追加计数。nonce 应来自可持久重用的业务事件标识。
+
+从 `DefaultNonceCounterConfig()` 开始，并将 `LayoutMarkerID` 设为共享逻辑数据源标识。在 Java 混部中使用 `NonceLegacyV1`，该标识必须与 Java RedisProxy 的 qualifier 相同，账本前缀为 `rpidem`。`NonceRustV2` 对应 RustV2 标记。所有共享节点必须使用相同协议、前缀、标识、窗口、桶宽和分片数。
+
+`NonceTTLAuto` 优先采用既有标记。首次建标时，只有所有当前 Redis 主节点都支持 `HPEXPIRE` 才选择字段过期，否则使用环形桶。选择字段过期时需保证后续主节点同样支持该命令。启用后必须保留共享标记及有效凭证。字段 TTL 从首次结算起算，环形桶可在同桶续用时延长早期凭证留存，保证窗口外的重放可能重新结算。
+
+`IncrBy`、`DecrBy`、`HIncrBy`、`HDecrBy` 和 `ZIncrBy` 提供直发回执。`counter.Pipeline()` 提供对应批量方法，使用 `Execute` 发出剩余段，再从各 Ticket 的 `Result` 读取独立结局。整数保留完整 int64，ZSet 采用 Redis 的分数表示。明确拒绝由 `NonceCounterRejection` 报告，回执未知时应在保证窗口内提交同一 nonce。`NonceAppliedTTLMissing` 表示结算和凭证均已确认，过期设置需要关注，必须保留既有凭证。
+
 ## 普通 Redis Stream 事件
 
 `PublishStream(ctx, client, stream, event, message)` 追加事件信封，`PublishStreamDefault` 使用 `msg` 事件。 `PublishStreamMany` 先验证和编码全部字段，再追加同一条目。返回经过校验的完整 Redis Stream ID。可选 `Session.PublishStreamEvent` 将同一信封加入显式批次，经 `Execute` 后用票据读取 ID。业务负载须能编码成非 null JSON，发送后失去回执时保留结果未知。

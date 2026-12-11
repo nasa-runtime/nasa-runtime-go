@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -75,7 +76,8 @@ type NonceCounter struct {
 func PrepareNonceCounter(ctx context.Context, client redis.UniversalClient, config NonceCounterConfig) (*NonceCounter, error) {
 	config.LedgerPrefix = strings.TrimSpace(config.LedgerPrefix)
 	config.LayoutMarkerID = strings.TrimSpace(config.LayoutMarkerID)
-	if ctx == nil || client == nil {
+	// 接口可能保留具体客户端类型而指针为空。读取 marker 前必须拒绝缺席的 Redis 来源。
+	if ctx == nil || client == nil || (reflect.ValueOf(client).Kind() == reflect.Pointer && reflect.ValueOf(client).IsNil()) {
 		return nil, newErr(KindConfig, "nonce 账本缺少上下文或 Redis 来源")
 	}
 	if err := config.validate(); err != nil {

@@ -72,16 +72,12 @@ func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, signal *F
 		s.mu.Unlock()
 	}()
 	consumerHandle := &FanoutNotificationConsumer{state: s.consumer}
-	result, err := consumerHandle.ProcessSignal(ctx, signal)
+	var result *FanoutNotificationResult
+	var err error
 	if s.retryReady {
-		for attempt := 0; attempt < 2 && err == nil && result != nil; attempt++ {
-			hint := result.description
-			if hint.Code != "waiting" && hint.Code != "not_due" ||
-				!s.waitSignalReady(ctx, hint.RetryAfterMillis, result.deadline) || !signal.Current() {
-				break
-			}
-			result, err = consumerHandle.processSignalUntil(ctx, signal, result.deadline)
-		}
+		result, err = s.processManagedSignal(ctx, consumerHandle, signal)
+	} else {
+		result, err = consumerHandle.ProcessSignal(ctx, signal)
 	}
 	consumer, _ := (&FanoutNotificationConsumer{state: s.consumer}).Status()
 	s.mu.Lock()
@@ -107,6 +103,69 @@ func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, signal *F
 		s.failSignalLoop(err)
 	}
 	completed = true
+}
+
+// processManagedSignal 业务作用：在原节点窗口内接续碰上心跳的通知和尚未到期的 Ready，避免把暂时无法准入当作执行器没有响应。
+// 参数说明：
+// - ctx：节点工作上下文，停止或取消时结束未受理的等待。
+// - consumer：同一固定 Worker 借用的通知处理域。
+// - signal：读取主控已经交付的同一代次提示。
+// 返回：最后一次实际处理事实或失败。已经开始业务、存在未决或失去原代次时结束观察。
+func (s *fanoutSignalLoopState) processManagedSignal(ctx context.Context, consumer *FanoutNotificationConsumer, signal *FanoutSignal) (*FanoutNotificationResult, error) {
+	observed := time.Now()
+	_, remaining, _, err := s.signalLoopPhase()
+	if err != nil || remaining <= 0 {
+		return nil, ErrFanoutHandlerAuthority
+	}
+	until := observed.Add(remaining)
+	for attempt := 1; ; attempt++ {
+		result, err := consumer.processSignalUntil(ctx, signal, until)
+		if result != nil && !result.deadline.IsZero() && result.deadline.Before(until) {
+			until = result.deadline
+		}
+		if attempt == 3 || result != nil && (result.description.HandlerInvoked || result.execution.Start != nil) {
+			return result, err
+		}
+		switch {
+		case errors.Is(err, ErrFanoutHandlerAuthority):
+			// 心跳在途只推迟新准入，必须等原订阅重新具备资格，再按原截止重读持久记录。
+			status, _ := consumer.Status()
+			if !status.Accepting || status.Unsettled != 0 || !s.waitSignalAuthority(ctx, signal, until) {
+				return result, err
+			}
+		case err == nil && result != nil && (result.description.Code == "waiting" || result.description.Code == "not_due"):
+			if !s.waitSignalReady(ctx, result.description.RetryAfterMillis, until) || !signal.Current() {
+				return result, err
+			}
+		default:
+			return result, err
+		}
+	}
+}
+
+// waitSignalAuthority 业务作用：为同一真实提示等待一次短暂心跳窗口，在原 Worker 上有界等待而不占用来源或业务容量。
+// 参数说明：
+// - ctx：节点工作上下文。
+// - signal：只接受仍属于正式采用订阅的原代次。
+// - until：该提示已经捕获的最早节点截止。
+// 返回：恢复同代次新准入时为 true。失权、恢复换代、关停或等待耗尽时为 false。
+func (s *fanoutSignalLoopState) waitSignalAuthority(ctx context.Context, signal *FanoutSignal, until time.Time) bool {
+	cfg := s.consumer.catalog.profile.description.Config
+	pause := time.Now().Add(time.Duration(min(cfg.HeartbeatMillis, 1000)) * time.Millisecond)
+	if pause.Before(until) {
+		until = pause
+	}
+	interval := min(cfg.MinScanIntervalMillis, max(int64(1), cfg.HeartbeatMillis/4), 10)
+	for s.waitSignalReady(ctx, interval, until) && signal.Current() {
+		phase, _, sub, err := s.signalLoopPhase()
+		if err != nil || phase == fanoutSignalDraining || sub != signal.state {
+			return false
+		}
+		if phase == fanoutSignalReady {
+			return true
+		}
+	}
+	return false
 }
 
 // waitSignalReady 业务作用：让受管节点的原固定 Worker 在可见点重新观察同一提示，避免消费者只在尚不可执行时被唤醒。

@@ -105,12 +105,12 @@ func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, signal *F
 	completed = true
 }
 
-// processManagedSignal 业务作用：在原节点窗口内接续碰上心跳的通知和尚未到期的 Ready，避免把暂时无法准入当作执行器没有响应。
+// processManagedSignal 业务作用：在原节点窗口内接续同代通知的心跳等待和持续推进的 Ready，避免确定未领取的提示丢失。
 // 参数说明：
 // - ctx：节点工作上下文，停止或取消时结束未受理的等待。
 // - consumer：同一固定 Worker 借用的通知处理域。
 // - signal：读取主控已经交付的同一代次提示。
-// 返回：最后一次实际处理事实或失败。已经开始业务、存在未决或失去原代次时结束观察。
+// 返回：最后一次实际处理事实或失败。等待受原节点截止和一次布局调用上限约束，任何已取得的执行权或未决立即交还原调用收口。
 func (s *fanoutSignalLoopState) processManagedSignal(ctx context.Context, consumer *FanoutNotificationConsumer, signal *FanoutSignal) (*FanoutNotificationResult, error) {
 	observed := time.Now()
 	_, remaining, _, err := s.signalLoopPhase()
@@ -118,40 +118,51 @@ func (s *fanoutSignalLoopState) processManagedSignal(ctx context.Context, consum
 		return nil, ErrFanoutHandlerAuthority
 	}
 	until := observed.Add(remaining)
-	received := false
-	for heartbeatRetries, readyRetries := 0, 0; ; {
+	retryLimit := observed.Add(MaxLayoutCallTimeout)
+	registry := &ExecutorRegistry{
+		state: s.consumer.catalog.registry,
+	}
+	var visible int64
+	repeated, notDue := false, false
+	for {
+		before, _ := registry.Status()
 		result, err := consumer.processSignalUntil(ctx, signal, until)
 		if result != nil && !result.deadline.IsZero() && result.deadline.Before(until) {
 			until = result.deadline
 		}
-		if result != nil && result.description.Accepted && !received {
-			// 已确认收件后只重读 Ready 责任，收件前的心跳等待不耗掉下一阶段的机会。
-			received = true
-			heartbeatRetries = 0
-		}
 		if result != nil && result.description.HandlerInvoked {
 			return result, err
 		}
+		waitUntil := until
+		if retryLimit.Before(waitUntil) {
+			waitUntil = retryLimit
+		}
 		switch {
 		case errors.Is(err, ErrFanoutHandlerAuthority):
-			// 心跳在途只推迟新准入，必须等原订阅重新具备资格，再按原截止重读持久记录。
-			// 已返回的领取事实仍由原调用收口，不能因心跳恢复重新执行。
-			if heartbeatRetries == 2 || result != nil && result.execution.Start != nil {
+			// 心跳在途只推迟新准入。已返回的领取事实、停止及未决必须留在原账。
+			if result != nil && result.execution.Start != nil {
 				return result, err
 			}
 			status, _ := consumer.Status()
-			if !status.Accepting || status.Unsettled != 0 || !s.waitSignalAuthority(ctx, signal, until) {
+			if !status.Accepting || status.Unsettled != 0 || !s.waitSignalAuthority(ctx, signal, waitUntil, before) {
 				return result, err
 			}
-			heartbeatRetries++
-		case err == nil && result != nil && (result.description.Code == "waiting" || result.description.Code == "not_due"):
-			// STALE_READY 和 NOT_DUE 是确定未取得执行权的回执；跟随最新持久可见点仍须重新读取原分派。
-			if readyRetries == 2 || !s.waitSignalReady(ctx, max(1, result.description.RetryAfterMillis), until) || !signal.Current() {
+		case err == nil && result != nil && result.description.Code == "waiting":
+			// WAIT 和 STALE_READY 都未授执行权。只跟随持久可见点推进，同一点最多额外观察一次以容纳毫秒边界。
+			next := result.description.NextVisibleAt
+			if next < visible || next == visible && repeated {
 				return result, err
 			}
-			readyRetries++
-			// 进入下一次 Ready 观察时仍以原截止为限，前一个可见点遇到的心跳不占用本次机会。
-			heartbeatRetries = 0
+			visible, repeated = next, next == visible
+			if !s.waitSignalReady(ctx, max(1, result.description.RetryAfterMillis), waitUntil) || !signal.Current() {
+				return result, err
+			}
+		case err == nil && result != nil && result.description.Code == "not_due":
+			// 无可见点的确定拒绝只能引发一次原记录重读，避免对无推进的状态持续发起领取。
+			if notDue || !s.waitSignalReady(ctx, 1, waitUntil) || !signal.Current() {
+				return result, err
+			}
+			notDue = true
 		default:
 			return result, err
 		}
@@ -162,15 +173,16 @@ func (s *fanoutSignalLoopState) processManagedSignal(ctx context.Context, consum
 // 参数说明：
 // - ctx：节点工作上下文。
 // - signal：只接受仍属于正式采用订阅的原代次。
-// - until：该提示已经捕获的最早节点截止。
+// - until：该提示的最早节点截止和整体等待上限中较早者。
+// - before：本次观察前的登记修订与在途状态，用于区分暂时暂停与无推进的拒绝。
 // 返回：恢复同代次新准入时为 true。失权、恢复换代、关停或等待耗尽时为 false。
-func (s *fanoutSignalLoopState) waitSignalAuthority(ctx context.Context, signal *FanoutSignal, until time.Time) bool {
+func (s *fanoutSignalLoopState) waitSignalAuthority(ctx context.Context, signal *FanoutSignal, until time.Time, before ExecutorRegistryStatus) bool {
 	cfg := s.consumer.catalog.profile.description.Config
-	// 心跳间隔仅决定下一次发送的节奏。当前命令及确认受调用上限和原节点窗口约束。
-	callLimit := time.Now().Add(MaxLayoutCallTimeout)
-	if callLimit.Before(until) {
-		until = callLimit
+	registry := &ExecutorRegistry{
+		state: s.consumer.catalog.registry,
 	}
+	paused := before.OperationActive || before.HeartbeatPending
+	// 心跳间隔只决定探查节奏；在途命令及确认不能刷新原提示的截止。
 	interval := min(cfg.MinScanIntervalMillis, max(int64(1), cfg.HeartbeatMillis/4), 10)
 	for s.waitSignalReady(ctx, interval, until) && signal.Current() {
 		phase, _, sub, err := s.signalLoopPhase()
@@ -178,8 +190,11 @@ func (s *fanoutSignalLoopState) waitSignalAuthority(ctx context.Context, signal 
 			return false
 		}
 		if phase == fanoutSignalReady {
-			return true
+			// 修订可能在拒绝交付前已经推进，也可能先公布回执再结束在途责任；两者都要求同代次恢复新准入。
+			after, _ := registry.Status()
+			return paused || after.ConfirmedRevision > before.ConfirmedRevision
 		}
+		paused = true
 	}
 	return false
 }

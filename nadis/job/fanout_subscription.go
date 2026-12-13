@@ -193,12 +193,23 @@ func (p *FanoutSubscription) Next(ctx context.Context) (*FanoutSignal, error) {
 	if layoutCallContext(ctx) != nil {
 		return nil, ErrLayoutContext
 	}
-	s := p.state
+	return p.state.nextSignal(ctx, nil)
+}
+
+// nextSignal 业务作用：在原会话上等待提示或主控复验时点，保留已经取出的同代次提示。
+// 参数说明：
+// - ctx：调用方用于撤销实际读取的上下文。
+// - poll：内部主控的复验时点，显式读取时为空。
+// 返回：仍属于当前代次的提示；会话失效或调用取消时拒绝，轮询到期只结束尚未取到提示的等待。
+func (s *fanoutSubscriptionState) nextSignal(ctx context.Context, poll <-chan time.Time) (*FanoutSignal, error) {
 	if !s.ready() {
 		return nil, ErrFanoutSubscriptionUnavailable
 	}
 	select {
 	case <-ctx.Done():
+		return nil, ErrLayoutContext
+	case <-poll:
+		// 主控的轮询只用于重新复验权威，到期与队列交接并发时不能撤销已经取得的提示。
 		return nil, ErrLayoutContext
 	case <-s.bad:
 		return nil, ErrFanoutSubscriptionUnavailable

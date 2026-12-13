@@ -67,6 +67,7 @@ func (s *fanoutSignalLoopState) runSignalLoop(ctx context.Context) (err error) {
 			continue
 		default:
 		}
+		observed := time.Now()
 		phase, remaining, sub, phaseErr := s.signalLoopPhase()
 		if !forced && (phaseErr != nil || ctx.Err() != nil) {
 			err, forced = phaseErr, true
@@ -101,13 +102,14 @@ func (s *fanoutSignalLoopState) runSignalLoop(ctx context.Context) (err error) {
 			s.mu.Lock()
 			s.generation = max(s.generation, generation)
 			s.mu.Unlock()
-			signal, readErr := s.readLoopSignal(workctx, sub, min(period, remaining))
+			until := observed.Add(remaining)
+			signal, readErr := s.readLoopSignal(workctx, sub, min(period, time.Until(until)))
 			if readErr == nil {
 				if ctx.Err() != nil {
 					err, forced = ctx.Err(), true
 					s.stopSignalLoop(true)
 				} else {
-					s.offerLoopSignal(workctx, signal, available)
+					s.offerLoopSignal(workctx, signal, available, until)
 				}
 			} else if readErr != ErrLayoutContext && readErr != ErrFanoutSubscriptionUnavailable {
 				err, forced = ErrFanoutSignalLoopUnknown, true
@@ -142,11 +144,16 @@ func (s *fanoutSignalLoopState) runSignalLoop(ctx context.Context) (err error) {
 // 参数说明：
 // - ctx：实际worker共用的业务值及协作取消。
 // - sub：本次从原监督器取得的已采用私有会话。
-// - timeout：不超过轮询周期及捕获旧节点剩余预算的等待。
+// - timeout：不超过轮询周期及捕获旧节点剩余预算的空队列等待。
 // 返回：原真实信号或固定读取结局，取消释放函数在锁外执行，不改变订阅代次或关闭资源。
 func (s *fanoutSignalLoopState) readLoopSignal(ctx context.Context, sub *fanoutSubscriptionState, timeout time.Duration) (*FanoutSignal, error) {
-	readctx, cancel := context.WithTimeout(ctx, max(time.Nanosecond, timeout))
+	if timeout <= 0 {
+		return nil, ErrLayoutContext
+	}
+	readctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
@@ -159,7 +166,7 @@ func (s *fanoutSignalLoopState) readLoopSignal(ctx context.Context, sub *fanoutS
 		s.readCancel = nil
 		s.mu.Unlock()
 	}()
-	return (&FanoutSubscription{state: sub}).Next(readctx)
+	return sub.nextSignal(readctx, timer.C)
 }
 
 // offerLoopSignal 业务作用：把真实notify交给已空闲的固定worker，容量不足只舍弃提示而不确认持久任务。
@@ -167,8 +174,9 @@ func (s *fanoutSignalLoopState) readLoopSignal(ctx context.Context, sub *fanoutS
 // - ctx：实际处理域的取消，用于停止交接。
 // - signal：当前读取交付的私有信号，原ProcessSignal仍会最终复验资格。
 // - available：仅保存空闲worker入口的有界池，不存放通知或业务载荷。
+// - until：读取前捕获的原节点截止，后来的心跳不能替这次交接延长它。
 // 返回：receipt只记观察，notify最多交接一次；没有空闲worker或停止时计安全舍弃，不重发或写任何任务状态。
-func (s *fanoutSignalLoopState) offerLoopSignal(ctx context.Context, signal *FanoutSignal, available <-chan chan *FanoutSignal) {
+func (s *fanoutSignalLoopState) offerLoopSignal(ctx context.Context, signal *FanoutSignal, available <-chan chan *FanoutSignal, until time.Time) {
 	if signal == nil {
 		s.failSignalLoop(ErrFanoutSignalLoopUnknown)
 		return
@@ -185,7 +193,8 @@ func (s *fanoutSignalLoopState) offerLoopSignal(ctx context.Context, signal *Fan
 	if signal.description.Receipt {
 		return
 	}
-	if !stopped && signal.Current() {
+	// 轮询到期可以交付刚读到的提示，原节点窗口耗尽或订阅换代仍必须禁止交接。
+	if !stopped && time.Now().Before(until) && signal.Current() {
 		select {
 		case worker := <-available:
 			select {

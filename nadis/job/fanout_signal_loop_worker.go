@@ -118,32 +118,47 @@ func (s *fanoutSignalLoopState) processManagedSignal(ctx context.Context, consum
 		return nil, ErrFanoutHandlerAuthority
 	}
 	until := observed.Add(remaining)
-	for attempt := 1; ; attempt++ {
+	received := false
+	for heartbeatRetries, readyRetries := 0, 0; ; {
 		result, err := consumer.processSignalUntil(ctx, signal, until)
 		if result != nil && !result.deadline.IsZero() && result.deadline.Before(until) {
 			until = result.deadline
 		}
-		if attempt == 3 || result != nil && (result.description.HandlerInvoked || result.execution.Start != nil) {
+		if result != nil && result.description.Accepted && !received {
+			// 已确认收件后只重读 Ready 责任，收件前的心跳等待不耗掉下一阶段的机会。
+			received = true
+			heartbeatRetries = 0
+		}
+		if result != nil && result.description.HandlerInvoked {
 			return result, err
 		}
 		switch {
 		case errors.Is(err, ErrFanoutHandlerAuthority):
 			// 心跳在途只推迟新准入，必须等原订阅重新具备资格，再按原截止重读持久记录。
+			// 已返回的领取事实仍由原调用收口，不能因心跳恢复重新执行。
+			if heartbeatRetries == 2 || result != nil && result.execution.Start != nil {
+				return result, err
+			}
 			status, _ := consumer.Status()
 			if !status.Accepting || status.Unsettled != 0 || !s.waitSignalAuthority(ctx, signal, until) {
 				return result, err
 			}
+			heartbeatRetries++
 		case err == nil && result != nil && (result.description.Code == "waiting" || result.description.Code == "not_due"):
-			if !s.waitSignalReady(ctx, result.description.RetryAfterMillis, until) || !signal.Current() {
+			// STALE_READY 和 NOT_DUE 是确定未取得执行权的回执；跟随最新持久可见点仍须重新读取原分派。
+			if readyRetries == 2 || !s.waitSignalReady(ctx, max(1, result.description.RetryAfterMillis), until) || !signal.Current() {
 				return result, err
 			}
+			readyRetries++
+			// 进入下一次 Ready 观察时仍以原截止为限，前一个可见点遇到的心跳不占用本次机会。
+			heartbeatRetries = 0
 		default:
 			return result, err
 		}
 	}
 }
 
-// waitSignalAuthority 业务作用：为同一真实提示等待一次短暂心跳窗口，在原 Worker 上有界等待而不占用来源或业务容量。
+// waitSignalAuthority 业务作用：在原 Worker 内等待同代心跳实际完成，不占用来源或业务容量。
 // 参数说明：
 // - ctx：节点工作上下文。
 // - signal：只接受仍属于正式采用订阅的原代次。
@@ -151,9 +166,10 @@ func (s *fanoutSignalLoopState) processManagedSignal(ctx context.Context, consum
 // 返回：恢复同代次新准入时为 true。失权、恢复换代、关停或等待耗尽时为 false。
 func (s *fanoutSignalLoopState) waitSignalAuthority(ctx context.Context, signal *FanoutSignal, until time.Time) bool {
 	cfg := s.consumer.catalog.profile.description.Config
-	pause := time.Now().Add(time.Duration(min(cfg.HeartbeatMillis, 1000)) * time.Millisecond)
-	if pause.Before(until) {
-		until = pause
+	// 心跳间隔仅决定下一次发送的节奏。当前命令及确认受调用上限和原节点窗口约束。
+	callLimit := time.Now().Add(MaxLayoutCallTimeout)
+	if callLimit.Before(until) {
+		until = callLimit
 	}
 	interval := min(cfg.MinScanIntervalMillis, max(int64(1), cfg.HeartbeatMillis/4), 10)
 	for s.waitSignalReady(ctx, interval, until) && signal.Current() {

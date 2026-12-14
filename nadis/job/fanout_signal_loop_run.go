@@ -13,6 +13,16 @@ const (
 	fanoutSignalDraining
 )
 
+type fanoutSignalWork struct {
+	signal *FanoutSignal
+	until  time.Time
+}
+
+type fanoutSignalWorkerOffer struct {
+	input     chan<- fanoutSignalWork
+	withdrawn chan struct{}
+}
+
 // signalLoopPhase 业务作用：在原Registry与监督锁内复验连续确认和旧节点预算，只交付已正式采用的订阅引用。
 // 参数说明: 无。
 // 返回：可读取、临时暂停或永久排干状态及剩余窗口；失权、未知或未启动监督拒绝，不读取网络、不采用候选代次。
@@ -29,7 +39,7 @@ func (s *fanoutSignalLoopState) runSignalLoop(ctx context.Context) (err error) {
 	s.mu.Lock()
 	s.cancel = cancel
 	s.mu.Unlock()
-	available := make(chan chan *FanoutSignal, s.workers)
+	available := make(chan fanoutSignalWorkerOffer, s.workers)
 	done := make(chan struct{}, s.workers)
 	alive, completed := 0, false
 	defer func() {
@@ -175,8 +185,8 @@ func (s *fanoutSignalLoopState) readLoopSignal(ctx context.Context, sub *fanoutS
 // - signal：当前读取交付的私有信号，原ProcessSignal仍会最终复验资格。
 // - available：仅保存空闲worker入口的有界池，不存放通知或业务载荷。
 // - until：读取前捕获的原节点截止，后来的心跳不能替这次交接延长它。
-// 返回：receipt只记观察，notify最多交接一次；没有空闲worker或停止时计安全舍弃，不重发或写任何任务状态。
-func (s *fanoutSignalLoopState) offerLoopSignal(ctx context.Context, signal *FanoutSignal, available <-chan chan *FanoutSignal, until time.Time) {
+// 返回：receipt只记观察；notify携带原截止且最多交接一次。没有空闲worker、截止、换代或停止时计安全舍弃。
+func (s *fanoutSignalLoopState) offerLoopSignal(ctx context.Context, signal *FanoutSignal, available <-chan fanoutSignalWorkerOffer, until time.Time) {
 	if signal == nil {
 		s.failSignalLoop(ErrFanoutSignalLoopUnknown)
 		return
@@ -197,12 +207,21 @@ func (s *fanoutSignalLoopState) offerLoopSignal(ctx context.Context, signal *Fan
 	if !stopped && time.Now().Before(until) && signal.Current() {
 		select {
 		case worker := <-available:
+			// 取得空闲登记只预留此次交接。原窗口或会话失效时撤销预留，让该worker重新登记。
+			timer := time.NewTimer(time.Until(until))
+			defer timer.Stop()
 			select {
-			case worker <- signal:
+			case worker.input <- fanoutSignalWork{
+				signal: signal,
+				until:  until,
+			}:
 				return
+			case <-timer.C:
+			case <-signal.state.bad:
 			case <-ctx.Done():
 			case <-s.stop:
 			}
+			close(worker.withdrawn)
 		default:
 		}
 	}

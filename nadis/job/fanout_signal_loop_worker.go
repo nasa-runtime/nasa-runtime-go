@@ -12,7 +12,7 @@ import (
 // - available：只登记本worker的空闲入口，不承载业务队列。
 // - done：有界真实退出通知，主控必须逐项收取。
 // 返回：正常停止或失败保护后结束；panic及Goexit先关闭两层新准入，不能让后台责任静默丢失。
-func (s *fanoutSignalLoopState) signalLoopWorker(ctx context.Context, available chan<- chan *FanoutSignal, done chan<- struct{}) {
+func (s *fanoutSignalLoopState) signalLoopWorker(ctx context.Context, available chan<- fanoutSignalWorkerOffer, done chan<- struct{}) {
 	defer func() {
 		done <- struct{}{}
 	}()
@@ -23,16 +23,11 @@ func (s *fanoutSignalLoopState) signalLoopWorker(ctx context.Context, available 
 			s.failSignalLoop(ErrFanoutSignalLoopUnknown)
 		}
 	}()
-	input := make(chan *FanoutSignal)
+	input := make(chan fanoutSignalWork)
 	for {
-		select {
-		case <-s.stop:
-			completed = true
-			return
-		case <-ctx.Done():
-			completed = true
-			return
-		case available <- input:
+		offer := fanoutSignalWorkerOffer{
+			input:     input,
+			withdrawn: make(chan struct{}),
 		}
 		select {
 		case <-s.stop:
@@ -41,8 +36,18 @@ func (s *fanoutSignalLoopState) signalLoopWorker(ctx context.Context, available 
 		case <-ctx.Done():
 			completed = true
 			return
-		case signal := <-input:
-			s.processLoopSignal(ctx, signal)
+		case available <- offer:
+		}
+		select {
+		case <-s.stop:
+			completed = true
+			return
+		case <-ctx.Done():
+			completed = true
+			return
+		case <-offer.withdrawn:
+		case work := <-input:
+			s.processLoopSignal(ctx, work)
 		}
 	}
 }
@@ -50,11 +55,12 @@ func (s *fanoutSignalLoopState) signalLoopWorker(ctx context.Context, available 
 // processLoopSignal 业务作用：把一次实际交接计入Calling，复用原通知接收与业务链，失败先保护再由主控交付结局。
 // 参数说明：
 // - ctx：不因正常Stop而取消的原处理上下文。
-// - signal：读取主控交付的原真实notify。
+// - work：读取主控交付的原真实notify及读前捕获的节点截止。
 // 返回：真实处理、受管可见等待及其所有 defer 结束后退 Calling。已知背压或无未决的资格拒绝可舍弃提示，未知保留原账。
-func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, signal *FanoutSignal) {
+func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, work fanoutSignalWork) {
 	s.mu.Lock()
-	if s.stopped {
+	// 发送和到期可能同时就绪，worker取得提示后也必须拒绝已过原窗口的交接。
+	if s.stopped || ctx.Err() != nil || !time.Now().Before(work.until) {
 		signalLoopIncrement(&s.dropped)
 		s.mu.Unlock()
 		return
@@ -75,9 +81,9 @@ func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, signal *F
 	var result *FanoutNotificationResult
 	var err error
 	if s.retryReady {
-		result, err = s.processManagedSignal(ctx, consumerHandle, signal)
+		result, err = s.processManagedSignal(ctx, consumerHandle, work)
 	} else {
-		result, err = consumerHandle.ProcessSignal(ctx, signal)
+		result, err = consumerHandle.processSignalUntil(ctx, work.signal, work.until)
 	}
 	consumer, _ := (&FanoutNotificationConsumer{state: s.consumer}).Status()
 	s.mu.Lock()
@@ -109,15 +115,20 @@ func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, signal *F
 // 参数说明：
 // - ctx：节点工作上下文，停止或取消时结束未受理的等待。
 // - consumer：同一固定 Worker 借用的通知处理域。
-// - signal：读取主控已经交付的同一代次提示。
+// - work：主控已经交付的同一代次提示及读前捕获的旧节点截止。
 // 返回：最后一次实际处理事实或失败。等待受原节点截止和一次布局调用上限约束，任何已取得的执行权或未决立即交还原调用收口。
-func (s *fanoutSignalLoopState) processManagedSignal(ctx context.Context, consumer *FanoutNotificationConsumer, signal *FanoutSignal) (*FanoutNotificationResult, error) {
+func (s *fanoutSignalLoopState) processManagedSignal(ctx context.Context, consumer *FanoutNotificationConsumer, work fanoutSignalWork) (*FanoutNotificationResult, error) {
 	observed := time.Now()
 	_, remaining, _, err := s.signalLoopPhase()
-	if err != nil || remaining <= 0 {
+	if err != nil || remaining <= 0 || !observed.Before(work.until) {
 		return nil, ErrFanoutHandlerAuthority
 	}
 	until := observed.Add(remaining)
+	// 当前登记可以收紧读前窗口。较新的心跳确认不能替已经读取的提示延长旧截止。
+	if work.until.Before(until) {
+		until = work.until
+	}
+	signal := work.signal
 	retryLimit := observed.Add(MaxLayoutCallTimeout)
 	registry := &ExecutorRegistry{
 		state: s.consumer.catalog.registry,

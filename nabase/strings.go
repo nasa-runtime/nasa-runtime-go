@@ -36,3 +36,41 @@ func NonEmpty(value string) (string, bool) {
 func TrimmedNonBlank(value string) (string, bool) {
 	return NonEmpty(strings.TrimSpace(value))
 }
+
+// IsNotBlank 业务作用：判断输入能否作为要求存在正文的值。
+// 参数说明：
+// - value：原始文本。
+// 返回：至少含一个非 Unicode 空白字符时为真。
+func IsNotBlank(value string) bool {
+	return !IsBlank(value)
+}
+
+// TrimToString 业务作用：去掉配置或业务文本两端的 Unicode 空白，同时保留空值。
+// 参数说明：
+// - value：原始文本。
+// 返回：裁剪后的文本，内部空白保留。
+func TrimToString(value string) string {
+	return strings.TrimSpace(value)
+}
+
+// OptionNonBlank 业务作用：接收可空字段，保留存在正文时的原始格式。
+// 参数说明：
+// - value：可缺省的原始文本。
+// 返回：非空白时返回原值和 true，否则返回空值和 false。
+func OptionNonBlank(value *string) (string, bool) {
+	if value == nil {
+		return "", false
+	}
+	return NonBlank(*value)
+}
+
+// OptionTrimmed 业务作用：从可空字段取得外层空白已移除的有效正文。
+// 参数说明：
+// - value：可缺省的原始文本。
+// 返回：有正文时返回裁剪值和 true，缺省或纯空白时返回空值和 false。
+func OptionTrimmed(value *string) (string, bool) {
+	if value == nil {
+		return "", false
+	}
+	return TrimmedNonBlank(*value)
+}

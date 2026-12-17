@@ -22,7 +22,7 @@ JSON 配置接受原生无符号整数或带单位字符串。YAML 配置接受�
 
 ## 文本与环境变量
 
-`IsBlank` 判断 Unicode 空白。`NonBlank` 按同样规则校验并保留原文本，`TrimmedNonBlank` 返回裁剪后的内容。`NonEmpty` 允许空白正文，只检查长度。
+`IsBlank` 和 `IsNotBlank` 判断 Unicode 空白。`TrimToString` 裁剪两端空白。`OptionNonBlank` 与 `OptionTrimmed` 接受可空文本指针，缺省或纯空白时均返回空字符串和 false，有正文时分别保留原值或返回裁剪值。`NonBlank` 按同样规则校验并保留原文本，`TrimmedNonBlank` 返回裁剪后的内容。`NonEmpty` 允许空白正文，只检查长度。
 
 `LookupEnvRelaxed` 先按原键读取，再按 `RelaxedEnvKey` 的结果读取。比如 `app.redis-url` 的宽松键为 `APP_REDIS_URL`。命中的有效 UTF-8 非空白值保留原格式。`EnvRelaxedOr` 在两个键均无有效配置时返回宿主提供的默认值。
 

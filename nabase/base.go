@@ -62,6 +62,25 @@ func (r BaseResponse[T]) WithAes(aes string) BaseResponse[T] {
 	return r
 }
 
+// MarshalJSON 业务作用：将业务响应写入跨服务 JSON，确保接收方可以按有符号 32 位整数读取状态码。
+// 参数说明: 无。
+// 返回：合法响应的完整 JSON，越界时返回 ErrBaseResponseJSON，载荷编码失败时保留其错误。
+func (r BaseResponse[T]) MarshalJSON() ([]byte, error) {
+	// 业务码不可截断或回绕，否则接收方可能把失败解释为成功。
+	if int(int32(r.Code)) != r.Code {
+		return nil, ErrBaseResponseJSON
+	}
+	type wire BaseResponse[T]
+	var body bytes.Buffer
+	encoder := json.NewEncoder(&body)
+	// 由外层编码器选择 HTML 转义策略，避免强制改变宿主的正文。
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(wire(r)); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(body.Bytes(), []byte{'\n'}), nil
+}
+
 // UnmarshalJSON 业务作用：从远端 JSON 验证完整响应合同后发布业务码和类型化数据。
 // 参数说明：
 // - source：业务响应的唯一 JSON 值，使用命名对象或按原字段顺序的数组。

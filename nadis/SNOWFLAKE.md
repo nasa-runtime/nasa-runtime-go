@@ -4,7 +4,7 @@ ID 使用相对业务纪元的毫秒时间、workerId 和序列字段。默认�
 
 服务内需要统一关闭与生成边界时，使用 `WorkerIDNamespace.AllocateManaged` 从已有非复用账本取得 `ManagedSnowflake`，并在依赖方之间共享该句柄。
 
-`NewSnowflake`、`NewSnowflakeDefaultBits` 和 `SnowflakeConfig.BuildLocal` 仅构造本地状态。`BuildLocal` 固定使用 workerId 1，同一 ID 空间不能同时构造多个该编号的实例。进程重启也必须证明新实例不会回到此前已经发号的逻辑时间；墙钟当前值不包含旧实例向未来借用的逻辑毫秒。
+`NewSnowflake`、`NewSnowflakeDefaultBits`、`SnowflakeConfig.BuildLocal` 和 `BuildLocalWithWorkerID` 仅构造本地状态。`ValidateSnowflakeBits` 可独立校验位宽，不分配编号。`BuildLocalWithWorkerID` 接受位宽允许的显式编号，包括 0。`BuildLocal` 固定使用 workerId 1，同一 ID 空间不能同时构造多个该编号的实例。进程重启也必须证明新实例不会回到此前已经发号的逻辑时间；墙钟当前值不包含旧实例向未来借用的逻辑毫秒。
 
 `TryGenerate` 与 `TryGenerateN` 在共享互斥区间内分配非负 ID。时钟回拨或同毫秒序列耗尽时继续推进逻辑时间。构造时及每次发号均检查有符号时间域，耗尽时返回 `ErrSnowflakeTimeRange`。批量仅在所有 ID 均可编码时交付并提交整批状态，批量大小由业务限制。原 `Generate` 与 `GenerateN` 在发号失败时以 panic 终止调用。部署方持有编号分配、跨进程协调及历史恢复责任。
 

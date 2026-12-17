@@ -30,13 +30,13 @@ type snowflakePosition struct {
 	seq    int64
 }
 
-// checkBits 的业务作用：限制位布局，使 worker 和序列字段保留约定的时间位空间。
+// ValidateSnowflakeBits 的业务作用：限制位布局，使 worker 和序列字段保留约定的时间位空间。
 // 参数说明:
 //   - workerIDBits: worker 编号位宽。
 //   - seqBits: 每个逻辑毫秒内的序列位宽。
 //
 // 返回: 位宽分别有效且总和不超过 22 时成功，否则返回配置错误。
-func checkBits(workerIDBits, seqBits uint) error {
+func ValidateSnowflakeBits(workerIDBits, seqBits uint) error {
 	if workerIDBits < 1 || workerIDBits > 15 {
 		return newErr(KindConfig, "worker_id_bits 必须在 [1,15]，实际 %d", workerIDBits)
 	}
@@ -58,7 +58,7 @@ func checkBits(workerIDBits, seqBits uint) error {
 //
 // 返回: 位宽、编号与当前相对时间可编码时返回生成器。历史编号的独占边界由调用方保证。
 func NewSnowflake(workerID, baseTime int64, workerIDBits, seqBits uint) (*Snowflake, error) {
-	if err := checkBits(workerIDBits, seqBits); err != nil {
+	if err := ValidateSnowflakeBits(workerIDBits, seqBits); err != nil {
 		return nil, err
 	}
 	maxWorkerID := (int64(1) << workerIDBits) - 1
@@ -266,7 +266,15 @@ func DefaultSnowflakeConfig() SnowflakeConfig {
 // 参数说明: 无。
 // 返回: 位布局与当前时间可编码时返回本地生成器，依赖调用方保证同一编号和历史时间独占。
 func (c SnowflakeConfig) BuildLocal() (*Snowflake, error) {
-	return NewSnowflake(1, c.BaseTime, c.WorkerIDBits, c.SeqBits)
+	return c.BuildLocalWithWorkerID(1)
+}
+
+// BuildLocalWithWorkerID 业务作用：在配置指定的时间和位布局内构造显式编号的本地生成器，不访问分配账本。
+// 参数说明：
+// - workerID：宿主已确认独占且历史时间域不会重叠的编号，可取零。
+// 返回：编号、位宽及相对时间可编码时交付生成器，条件不满足时拒绝发号。
+func (c SnowflakeConfig) BuildLocalWithWorkerID(workerID int64) (*Snowflake, error) {
+	return NewSnowflake(workerID, c.BaseTime, c.WorkerIDBits, c.SeqBits)
 }
 
 // BuildWithRedis 的业务作用：阻止业务启动自动重建缺失或耗尽的 workerId 池。

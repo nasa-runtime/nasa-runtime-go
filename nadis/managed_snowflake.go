@@ -104,7 +104,7 @@ func newManagedSnowflake(config SnowflakeConfig, limits SnowflakeLimits) (*manag
 	if limits.MaxBatch < 1 || limits.MaxBatch > MaxSnowflakeBatch || limits.MaxAheadMillis < 0 || limits.MaxAheadMillis > 60000 {
 		return nil, ErrSnowflakeLimits
 	}
-	if err := checkBits(config.WorkerIDBits, config.SeqBits); err != nil {
+	if err := ValidateSnowflakeBits(config.WorkerIDBits, config.SeqBits); err != nil {
 		return nil, err
 	}
 	shift := config.WorkerIDBits + config.SeqBits

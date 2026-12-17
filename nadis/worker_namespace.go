@@ -92,7 +92,7 @@ func (n WorkerIDNamespace) identity(config SnowflakeConfig) (string, error) {
 		config.Key == "" || len(config.Key) > 4096 || !utf8.ValidString(config.Key) {
 		return "", ErrWorkerNamespaceConfig
 	}
-	if err := checkBits(config.WorkerIDBits, config.SeqBits); err != nil {
+	if err := ValidateSnowflakeBits(config.WorkerIDBits, config.SeqBits); err != nil {
 		return "", ErrWorkerNamespaceConfig
 	}
 	if n.FirstWorkerID < 0 || n.LastWorkerID < n.FirstWorkerID || n.LastWorkerID >= int64(1)<<config.WorkerIDBits {

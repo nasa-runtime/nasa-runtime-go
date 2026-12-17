@@ -43,6 +43,7 @@ type Outcome struct {
 
 // Submission 是可多次观察的本地受理凭据，不表示远端效果已提交。
 type Submission struct {
+	cancel  *taskCancellation
 	id      uint64
 	done    chan struct{}
 	outcome Outcome
@@ -93,6 +94,7 @@ func (s *Submission) Done() <-chan struct{} {
 }
 
 type runnerTask struct {
+	typed   *typedEntry
 	ctx     context.Context
 	run     func(context.Context) error
 	permit  *nabudget.Permit
@@ -120,6 +122,7 @@ type RunnerSnapshot struct {
 // Runner 是显式受理、有界排队、同分区串行且可反复等待关闭的本地执行器。
 // 不提供持久任务、跨进程路由或跨实例唯一执行。
 type Runner struct {
+	typed      *typedState
 	mu         sync.Mutex
 	partitions []runnerPartition
 	admission  Admission
@@ -137,6 +140,15 @@ type Runner struct {
 // - config：冻结的分区、总容量与可选应用准入。
 // 返回：独立 owner；非法配置不创建任何 worker。
 func NewRunner(config RunnerConfig) (*Runner, error) {
+	return newRunner(config, TypedLimits{})
+}
+
+// newRunner 业务作用：在发布执行域前固定普通队列或类型队列及其容量。
+// 参数说明：
+// - config：分区数量、总容量与准入来源。
+// - limits：非零时启用类型调度。
+// 返回：全部 worker 启动后返回独立执行域，配置非法时拒绝。
+func newRunner(config RunnerConfig, limits TypedLimits) (*Runner, error) {
 	if config.Partitions < 1 || config.Partitions > 65536 || config.Capacity < 1 || config.Capacity > 1048576 {
 		observeRunnerConfig(false)
 		return nil, ErrInvalid
@@ -163,9 +175,23 @@ func NewRunner(config RunnerConfig) (*Runner, error) {
 	for i := range r.partitions {
 		r.partitions[i].wake = make(chan struct{}, 1)
 	}
+	if limits != (TypedLimits{}) {
+		r.typed = &typedState{
+			limits:  limits,
+			lanes:   make(map[laneKey]*taskLane),
+			cond:    sync.NewCond(&r.mu),
+			stop:    make(chan struct{}),
+			changed: make(chan struct{}),
+			live:    make(map[*typedEntry]struct{}),
+		}
+	}
 	r.workers.Add(len(r.partitions))
 	for i := range r.partitions {
-		go r.workerLoop(i)
+		if r.typed != nil {
+			go r.typedLoop(i)
+		} else {
+			go r.workerLoop(i)
+		}
 	}
 	go func() {
 		r.workers.Wait()
@@ -196,6 +222,12 @@ func (r *Runner) TrySubmit(ctx context.Context, key string, task func(context.Co
 	if ctx == nil || task == nil {
 		r.observeSubmission(ErrInvalid)
 		return nil, ErrInvalid
+	}
+	if r.typed != nil {
+		return r.admitTyped(ctx, RouteKey(key), TaskSpec{
+			Type:     reservedType,
+			Ordering: Strict,
+		}, 0, task)
 	}
 	var receipt *Submission
 	accept := func() error {
@@ -250,7 +282,12 @@ func (r *Runner) TrySubmit(ctx context.Context, key string, task func(context.Co
 func (r *Runner) StopAdmission() {
 	r.mu.Lock()
 	changed := r.stats.Accepting
+	// 先撤销受理，再唤醒类型队列及未到期任务，防止停机后定时器再次入队。
 	r.stats.Accepting = false
+	if changed && r.typed != nil {
+		close(r.typed.stop)
+		r.typed.cond.Broadcast()
+	}
 	r.budget.Close()
 	for i := range r.partitions {
 		select {
@@ -313,12 +350,7 @@ func (r *Runner) Snapshot() RunnerSnapshot {
 // - count：该 owner 固定的正分区数。
 // 返回：合法分区下标，不作为持久跨语言分区协议。
 func localSlot(key string, count int) int {
-	var hash uint64 = 14695981039346656037
-	for i := 0; i < len(key); i++ {
-		hash ^= uint64(key[i])
-		hash *= 1099511628211
-	}
-	return int(hash % uint64(count))
+	return int(RouteKey(key).value % uint64(count))
 }
 
 // workerLoop 业务作用：串行完成一个分区，并在 worker 意外退出时显式结束未执行责任。
@@ -412,6 +444,10 @@ func (r *Runner) finishTask(task *runnerTask, outcome Outcome) {
 	r.stats.Completed++
 	if outcome.Err != nil {
 		r.stats.Failed++
+	}
+	// 严格类型的下一笔任务只能在本次正文已退出后获得执行权。
+	if task.typed != nil {
+		r.releaseTyped(task, outcome)
 	}
 	task.permit.Release()
 	task.receipt.outcome = outcome

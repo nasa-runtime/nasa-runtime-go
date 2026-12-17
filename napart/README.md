@@ -31,7 +31,7 @@ Runner 通过 `nalog.For("napart")` 记录启动、关闭准入与真实排干�
 
 ## 能力边界
 
-不提供持久任务、任务窃取、跨进程唯一执行、任务类型目录和动态分区迁移。延迟与周期触发由外部 [Scheduler](../nasched/README.md) 负责。业务回调不能派生无人接管的 goroutine 并把本次返回当作全部副作用完成。
+普通 Runner 不在分区间分担任务。全部模式都不提供持久任务、跨进程唯一执行和动态改变分区数。周期触发由外部 [Scheduler](../nasched/README.md) 负责。业务回调不能派生无人接管的 goroutine 并把本次返回当作全部副作用完成。
 
 旧 `Executor` 保留固定分区接口，每分区缓冲 64 个任务。`Submit` 没有受理回执，队列满时可能阻塞，channel 外的提交者没有总容量限制；分区健康检查与发送之间也可能失去 worker。新应用应显式选择入口。
 
@@ -46,3 +46,11 @@ Executor 同样通过 `nalog.For("napart")` 输出事件，以 `runtime=executor
 使用 `NewRunnerRegistry(0)` 建立独立注册表，默认最多 64 个名字，可显式设为 1 至 4096。名称按 UTF-8 原文区分，限 128 字节，拒绝控制字符和首尾空白。`GetOrCreate(name, config)` 登记并冻结配置，同名配置冲突时拒绝，准入对象必须可比较。名称在注册表存活期内占用名额。
 
 `NamedRunner.Start()` 返回固定代次的 `RunnerHandle`，业务可提交并读取 `Report()`。健康执行要求快照仍接收任务，代次和 OwnerID 对应预期实例。`Stop(ctx)` 关闭准入并排干。`ForceStop(ctx)` 还会跳过排队业务并通知在途任务取消，无法强行中断忽略取消的正文。超时可重复等待，只有真实退出后才可重启，旧句柄永不转投新代次。`StopAll(ctx)` 先关闭全部域再按名称共用期限收集报告。
+
+## 类型化任务
+
+在同一注册表用 `GetOrCreateTyped(name, config, limits)` 启用类型调度，再用 `Start()` 获取提交句柄。`TypedLimits` 的 QueuePerType、MaxTypeStates、EvidenceCapacity 都取 1 至 1048576，方向数上限至少为分区数。每代按原始分区和 TaskType 冻结顺序，已登记方向即使空闲也占用名额。最大 uint32 留给普通 TrySubmit。
+
+`TrySubmitTyped(ctx, key, spec, task)` 立即争取许可。`SubmitTyped(ctx, RouteKey(key), spec, task)` 可以等待容量。Strict 在同一方向按入队顺序串行，Relaxed 允许并行和重排。就绪方向由所有 worker 轮流领取，严格方向在前一正文退出前不重新开放。工作协程数受 Partitions 限制。
+
+`SubmitAfter(ctx, RouteKey(key), spec, delay, task)` 在正延迟期间只持有全局额度，到期再争取类型队列，满载、定义冲突或摘流通过票据返回失败。`Submission.Cancel()` 仅在领取前可取得一次撤销权，已经开始的正文由业务上下文或显式强制停机通知取消。等待超时不会取消任务。`TypedSnapshot()` 可查看方向、排队与延迟数量、跨分区分担次数、拒绝量及最近的失败记录和覆盖数。

@@ -58,6 +58,12 @@ func (r *Runner) observeSubmission(err error) {
 		index, reason = 2, "invalid_submission"
 	case errors.Is(err, ErrClosed), errors.Is(err, nabudget.ErrClosed):
 		index, reason = 1, "admission_closed"
+	case errors.Is(err, ErrTypeFull):
+		index, reason = 0, "type_queue_full"
+	case errors.Is(err, ErrTypeLimit):
+		index, reason = 2, "type_limit"
+	case errors.Is(err, ErrOrdering):
+		index, reason = 2, "ordering_conflict"
 	case errors.Is(err, nabudget.ErrFull):
 		index, reason = 0, "capacity_exhausted"
 	}

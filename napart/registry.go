@@ -28,6 +28,7 @@ type RunnerRegistry struct {
 }
 
 type NamedRunner struct {
+	limits   TypedLimits
 	registry *RunnerRegistry
 	name     string
 	config   RunnerConfig
@@ -80,6 +81,16 @@ func NewRunnerRegistry(limit int) (*RunnerRegistry, error) {
 // - config：分区数、容量和可比较的准入身份。
 // 返回：未自动启动的控制对象或已有对象，配置非法、同名冲突、满额或集中停机时拒绝。
 func (r *RunnerRegistry) GetOrCreate(name string, config RunnerConfig) (*NamedRunner, error) {
+	return r.register(name, config, TypedLimits{})
+}
+
+// register 业务作用：在同一名称表中冻结分区与类型调度模式。
+// 参数说明：
+// - name：稳定的执行域名称。
+// - config：执行容量与准入对象。
+// - limits：任务类型与证据容量，零值使用普通队列。
+// 返回：对应名称的唯一控制对象，冻结配置不一致时拒绝复用。
+func (r *RunnerRegistry) register(name string, config RunnerConfig, limits TypedLimits) (*NamedRunner, error) {
 	if r == nil || name == "" || len(name) > 128 || !utf8.ValidString(name) || strings.TrimSpace(name) != name ||
 		strings.IndexFunc(name, unicode.IsControl) >= 0 || config.Partitions < 1 || config.Partitions > 65536 ||
 		config.Capacity < 1 || config.Capacity > 1048576 {
@@ -95,7 +106,7 @@ func (r *RunnerRegistry) GetOrCreate(name string, config RunnerConfig) (*NamedRu
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if n := r.names[name]; n != nil {
-		if n.config != config {
+		if n.config != config || n.limits != limits {
 			return nil, ErrConfigConflict
 		}
 		return n, nil
@@ -108,6 +119,7 @@ func (r *RunnerRegistry) GetOrCreate(name string, config RunnerConfig) (*NamedRu
 		return nil, ErrRegistryFull
 	}
 	n := &NamedRunner{
+		limits:   limits,
 		registry: r,
 		name:     name,
 		config:   config,
@@ -153,7 +165,7 @@ func (n *NamedRunner) Start() (*RunnerHandle, error) {
 			return nil, ErrInvalid
 		}
 	}
-	runner, err := NewRunner(n.config)
+	runner, err := newRunner(n.config, n.limits)
 	if err != nil {
 		return nil, err
 	}
@@ -187,6 +199,9 @@ func (n *NamedRunner) Handle() *RunnerHandle {
 func (h *RunnerHandle) TrySubmit(ctx context.Context, key string, task func(context.Context) error) (*Submission, error) {
 	if h == nil || h.runner == nil {
 		return nil, ErrClosed
+	}
+	if h.runner.typed != nil {
+		return h.runner.TrySubmit(ctx, key, task)
 	}
 	if task == nil {
 		return nil, ErrInvalid
@@ -256,6 +271,7 @@ func (n *NamedRunner) stop(ctx context.Context, force bool) RunnerReport {
 	// 先关闭新提交，再选择是否取消已受理任务，避免产生新的无人执行责任。
 	h.runner.StopAdmission()
 	if force {
+		h.runner.cancelTyped()
 		h.cancel()
 	}
 	err := h.runner.Wait(ctx)

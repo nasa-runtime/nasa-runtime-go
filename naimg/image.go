@@ -20,7 +20,7 @@ const (
 	maxOutputPixels = 100_000_000
 )
 
-// Filter 缩放重采样过滤器（默认 Lanczos，接近 thumbnailator 默认的高质量重采样）。
+// Filter 缩放重采样过滤器（默认 Lanczos）。
 // 5 种与 Rust Filter 枚举一一对应。
 type Filter int
 
@@ -58,7 +58,7 @@ func (f Filter) toImaging() imaging.ResampleFilter {
 	}
 }
 
-// CompressOpts 压缩选项（对照 thumbnailator builder 的可选链）。
+// CompressOpts 压缩选项。
 // 零值 = 不缩放、不设质量、Lanczos 过滤器。
 //
 // 可选字段用指针表达「无（nil）」与「显式给出零值」的区别，对齐 Rust 的 Option<T>：
@@ -123,7 +123,10 @@ func (e *ImageError) Error() string {
 // - a：诊断格式引用的实际值。
 // 返回：可判定为 KindDecode 的错误。
 func decodeErr(format string, a ...any) error {
-	return &ImageError{Kind: KindDecode, Msg: fmt.Sprintf(format, a...)}
+	return &ImageError{
+		Kind: KindDecode,
+		Msg:  fmt.Sprintf(format, a...),
+	}
 }
 
 // encodeErr 业务作用：报告无法产生完整的目标编码字节。
@@ -132,7 +135,10 @@ func decodeErr(format string, a ...any) error {
 // - a：诊断格式引用的实际值。
 // 返回：可判定为 KindEncode 的错误。
 func encodeErr(format string, a ...any) error {
-	return &ImageError{Kind: KindEncode, Msg: fmt.Sprintf(format, a...)}
+	return &ImageError{
+		Kind: KindEncode,
+		Msg:  fmt.Sprintf(format, a...),
+	}
 }
 
 // unsupportedErr 业务作用：报告当前组件没有提供请求的图片编码方式。
@@ -141,7 +147,10 @@ func encodeErr(format string, a ...any) error {
 // - a：诊断格式引用的实际值。
 // 返回：可判定为 KindUnsupported 的错误。
 func unsupportedErr(format string, a ...any) error {
-	return &ImageError{Kind: KindUnsupported, Msg: fmt.Sprintf(format, a...)}
+	return &ImageError{
+		Kind: KindUnsupported,
+		Msg:  fmt.Sprintf(format, a...),
+	}
 }
 
 // invalidArgErr 业务作用：报告无法按选定质量、比例或目标尺寸处理的业务请求。
@@ -150,14 +159,17 @@ func unsupportedErr(format string, a ...any) error {
 // - a：诊断格式引用的实际值。
 // 返回：可判定为 KindInvalidArgument 的错误。
 func invalidArgErr(format string, a ...any) error {
-	return &ImageError{Kind: KindInvalidArgument, Msg: fmt.Sprintf(format, a...)}
+	return &ImageError{
+		Kind: KindInvalidArgument,
+		Msg:  fmt.Sprintf(format, a...),
+	}
 }
 
 // Compress 业务作用：按原图片比例或显式尺寸缩放，并在输出预算内重新编码。
 // 参数说明：
 // - data：输入图片的实际编码字节。
 // - opts：质量、目标尺寸、比例及重采样方式。
-// - format：目标格式，空值沿用输入格式；支持 jpeg/jpg、png、gif。
+// - format：目标格式，空值沿用输入格式；支持 JPEG、PNG、GIF、BMP、TIFF、WebP、ICO、PNM、QOI 和 TGA。
 // 返回：完整编码图片；参数、像素容量、解码或编码失败时返回错误。
 func Compress(data []byte, opts CompressOpts, format string) ([]byte, error) {
 	if err := validateOpts(&opts); err != nil {
@@ -169,7 +181,7 @@ func Compress(data []byte, opts CompressOpts, format string) ([]byte, error) {
 		return nil, err
 	}
 
-	// 第三步：确定输出格式。format="" → 保留输入格式；否则用显式覆盖值并归一化。
+	// 缺省沿用输入编码，避免对无损来源意外施加 JPEG 压缩。
 	outFormat := inFormat
 	if format != "" {
 		outFormat = format
@@ -179,6 +191,10 @@ func Compress(data []byte, opts CompressOpts, format string) ([]byte, error) {
 	bounds := img.Bounds()
 	width, height, err := resizeDimensions(bounds.Dx(), bounds.Dy(), &opts)
 	if err != nil {
+		return nil, err
+	}
+	// 编码头的维度字段可能比像素预算更窄，先拒绝无法表示的尺寸再申请缩放缓冲。
+	if err := checkOutputDimensions(normalizeFormat(outFormat), width, height); err != nil {
 		return nil, err
 	}
 	if width != bounds.Dx() || height != bounds.Dy() {
@@ -200,8 +216,24 @@ func decodeInput(data []byte) (stdimage.Image, string, error) {
 	if len(data) > maxInputBytes {
 		return nil, "", decodeErr("input byte budget exceeded")
 	}
+	if bytes.HasPrefix(data, []byte("qoif")) {
+		img, err := decodeQOI(data)
+		return img, "qoi", err
+	}
+	if bytes.HasPrefix(data, []byte{0, 0, 1, 0}) {
+		// 图标目录引用的每段数据必须先落在原输入内，避免解码器按伪造长度分配。
+		if err := checkIconDirectory(data); err != nil {
+			return nil, "", err
+		}
+	}
+	data = explicitTIFFAlpha(data)
 	config, format, err := stdimage.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
+		// TGA 没有固定文件头。只有其它格式均不匹配时才按完整 TGA 头判定。
+		if err == stdimage.ErrFormat && isTGA(data) {
+			img, err := decodeTGA(data)
+			return img, "tga", err
+		}
 		return nil, "", decodeErr("decode config: %v", err)
 	}
 	// 先拒绝超限的声明，再让解码器取得实际像素空间。输出缩小无法减少这一步的源分配。
@@ -433,7 +465,14 @@ func encode(img stdimage.Image, format string, quality *float64) ([]byte, error)
 		if quality != nil {
 			q = clampInt(int(math.Round(*quality*100.0)), 1, 100)
 		}
-		// 标准库 jpeg.Encode 接受任意 image.Image（内部按需转 YCbCr），无需手动转 RGB。
+		// JPEG 不承载透明度，保留未预乘的颜色，避免半透明像素被默认合成到黑底。
+		if source, ok := img.(interface{ Opaque() bool }); !ok || !source.Opaque() {
+			rgb := imaging.Clone(img)
+			for i := 3; i < len(rgb.Pix); i += 4 {
+				rgb.Pix[i] = 255
+			}
+			img = rgb
+		}
 		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: q}); err != nil {
 			return nil, encodeErr("jpeg: %v", err)
 		}
@@ -448,20 +487,24 @@ func encode(img stdimage.Image, format string, quality *float64) ([]byte, error)
 			return nil, encodeErr("gif: %v", err)
 		}
 	default:
-		return nil, unsupportedErr("output format %q (supported: jpeg/jpg, png, gif)", format)
+		return encodeAdditional(img, normalizeFormat(format))
 	}
 
 	return buf.Bytes(), nil
 }
 
-// normalizeFormat 业务作用：统一 JPEG 编码器接受的两种格式名。
+// normalizeFormat 业务作用：统一可直接使用同一编码器的格式名。
 // 参数说明：
 // - format：公开请求或解码器返回的格式。
-// 返回：JPEG 的规范格式名，其它格式沿用原值供编码器判定。
+// 返回：返回规范格式名，未知值交给编码器拒绝。
 func normalizeFormat(format string) string {
 	switch format {
 	case "jpg", "jpeg":
 		return "jpeg"
+	case "tif":
+		return "tiff"
+	case "pam", "ppm", "pgm", "pbm":
+		return "pnm"
 	default:
 		return format
 	}

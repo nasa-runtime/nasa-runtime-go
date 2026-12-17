@@ -40,3 +40,9 @@ Runner 通过 `nalog.For("napart")` 记录启动、关闭准入与真实排干�
 Executor 同样通过 `nalog.For("napart")` 输出事件，以 `runtime=executor`、进程内 `owner_id`、`operation` 关联。启动、等待配置、关闭准入与 worker 实际退出为 INFO；关闭或失效分区拒绝按两个固定类别限频，等待耗尽为 WARN；任务 panic、worker 异常退出和提交者未按期退出为 ERROR，不输出 key 或 panic 正文。`workers_complete` 只证明 worker 已退出，包含失效分区、尚存提交者和抑制计数，不能推导队列全部成功或滞留提交者已结束。保护状态先于日志变化，生命周期 `state_sequence` 表示逻辑顺序；同步输出也可能延长调用返回。
 
 [完整运行示例](../docs/quickstart.md) · [受管资源](../napp/README.md)
+
+## 命名执行域
+
+使用 `NewRunnerRegistry(0)` 建立独立注册表，默认最多 64 个名字，可显式设为 1 至 4096。名称按 UTF-8 原文区分，限 128 字节，拒绝控制字符和首尾空白。`GetOrCreate(name, config)` 登记并冻结配置，同名配置冲突时拒绝，准入对象必须可比较。名称在注册表存活期内占用名额。
+
+`NamedRunner.Start()` 返回固定代次的 `RunnerHandle`，业务可提交并读取 `Report()`。健康执行要求快照仍接收任务，代次和 OwnerID 对应预期实例。`Stop(ctx)` 关闭准入并排干。`ForceStop(ctx)` 还会跳过排队业务并通知在途任务取消，无法强行中断忽略取消的正文。超时可重复等待，只有真实退出后才可重启，旧句柄永不转投新代次。`StopAll(ctx)` 先关闭全部域再按名称共用期限收集报告。

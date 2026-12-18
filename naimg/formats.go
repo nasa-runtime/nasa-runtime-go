@@ -82,6 +82,10 @@ func encodeAdditional(img image.Image, format string) ([]byte, error) {
 	case "bmp":
 		return encodeBitmap(imaging.Clone(img)), nil
 	case "tiff":
+		// TIFF 色表只携带 RGB。仅在用到透明索引时展开像素，保留原始透明度和未预乘颜色。
+		if indexed, ok := img.(*image.Paletted); ok && !indexed.Opaque() {
+			img = imaging.Clone(indexed)
+		}
 		err = tiff.Encode(&buf, img, nil)
 	case "ico":
 		err = ico.Encode(&buf, img)

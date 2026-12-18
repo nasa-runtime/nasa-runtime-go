@@ -242,6 +242,7 @@ func (p *ParticipantExecutor) process(ctx context.Context, producer string, comm
 		// 入站签名只证明发送者，只有确切本地实现与原步骤合同才能使用 Inbox 和业务连接。
 		return 0, ErrParticipantExecutionContract
 	}
+	// 未持有本步骤的有效租约时禁止进入业务事务，等待原命令重投。
 	if !p.admission.Allows(identity.Definition, identity.DefinitionDigest, identity.Step) {
 		return 0, ErrParticipantExecutionUnavailable
 	}
@@ -251,11 +252,23 @@ func (p *ParticipantExecutor) process(ctx context.Context, producer string, comm
 		delivery, err = p.processInTransaction(txCtx, command, step, traceparent)
 		return err
 	})
-	if errors.Is(err, ErrParticipantExecutionContract) {
-		return 0, ErrParticipantExecutionContract
-	}
 	if err != nil {
-		// 包括事务提交回执未知在内的全部不确定结局都留待同一 command_id 重投。
+		// 未知提交或回滚失败优先于内部错误分类，无法证明未提交时不得消耗隔离预算。
+		failure, ok := err.(*natx.RunError)
+		if !ok || failure.RollbackError != nil || failure.CommitOutcome == natx.CommitUnknown || failure.Kind == natx.RollbackFailure {
+			return 0, ErrParticipantExecutionUnavailable
+		}
+		if errors.Is(err, ErrParticipantExecutionContract) {
+			return 0, ErrParticipantExecutionContract
+		}
+		// 只有原事务确认回滚或数据库明确拒绝提交时，才允许传输按普通失败计次。
+		if failure.Kind == natx.BusinessRollback || failure.Kind == natx.RollbackOnly || failure.CommitOutcome == natx.CommitRejected {
+			// 等待连接或步骤锁期间可能失权，当前副本无资格时继续保留原命令。
+			if !p.admission.Allows(identity.Definition, identity.DefinitionDigest, identity.Step) {
+				return 0, ErrParticipantExecutionUnavailable
+			}
+			return 0, errParticipantRolledBack
+		}
 		return 0, ErrParticipantExecutionUnavailable
 	}
 	return delivery, nil

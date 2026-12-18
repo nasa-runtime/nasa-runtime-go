@@ -187,3 +187,11 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 导入 `nasa/nasaga-runtime`，当前模块以源码替换接入，见 [快速开始](../docs/quickstart.md)。配置通过本组件的 Go 构造参数和宿主依赖显式注入，不自动读取 Rust 的统一 YAML。
 
 [组件索引](../README.md) · [架构](../docs/architecture.md) · [运维](../docs/operations.md)
+
+## Kafka 参与方
+
+`StartKafkaCommands` 使用宿主配置的 `nafka.Source` 消费 `saga.command`。为每个专属主题配置 `ParticipantCommandRoute`，将 producer、租户、工作流、定义版本、摘要和步骤绑定到同一个 ParticipantExecutor。Kafka 访问控制必须限制主题写入者。源主题和对应的死信主题都要加入来源许可清单。配置稳定组名、正 MaxAttempts 和退避时长。
+
+宿主循环调用 `DispatchNext(ctx)`。只有本地事务确认提交或 Inbox 确认重复后才手动确认。确定的错误命令直接隔离，确认回滚的业务失败按预算重试，资格暂失、提交或回滚未确认持续延期。正常返回或错误链含 `nafka.ErrConsumerDeadLettered` 时，调用组的 `Commit(ctx, record.ConsumerPartition)` 并等待位点回执。其他错误保留原始位点，失权后由新分配恢复。关闭消费组后再释放来源。
+
+用 `NewKafkaResultPublisher(lane, topic)` 将结果 Outbox 接到专属 `saga.result` 主题。发布器校验原事件、沿用 Saga ID 分区并等待 broker 回执。回执丢失可能重投，协调端应按原事件去重。

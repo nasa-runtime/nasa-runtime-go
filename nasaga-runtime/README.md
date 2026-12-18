@@ -203,3 +203,11 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 先调用 `EnsureGroup`，已有组保持原前沿。新组由 ReplayFromBeginning 选择历史或最新位置。循环调用 `PollOnce`，每轮先 XAUTOCLAIM 再 XREADGROUP，各最多 Batch 条。Batch 为 1 至 10000，Block、MinIdle、HandlerTimeout 都使用整毫秒，Block 和 HandlerTimeout 取 1 毫秒至 1 分钟，每批处理预算不超过一小时。MinIdle 至少一毫秒，宜覆盖实际批次处理时间，MarkerTTL 为正整秒并覆盖重投窗口。
 
 提交和重复才确认。认证或合同拒绝在同槽脚本中隔离后确认，瞬态失败、期限耗尽与提交未知留在 PEL。`Backlog` 提供未确认数量及最早条目时刻。`TrimStreamByGroupFrontier` 只删除所有组投递及待确认前沿之前的条目。结果使用 `NewStreamResultPublisher` 绑定目标流与 KeyID、Key 或独占写入声明，XADD 回执未知时保留原身份重投。
+
+## gRPC 参与方
+
+用 `NewGRPCCommandService` 生成 `nagrpc.Service` 并登记到启用双向 TLS 的监听器。为每个 `GRPCCommandBinding` 填写已验证客户端叶证书 DER 的 `sha256:` 加 64 位小写十六进制指纹和对应命令路由。允许新旧证书分别登记，同一指纹只能代表一个生产者。同一证书与定义步骤不能重复绑定。metadata 不授予身份。没有受信证书时返回 Unauthenticated。
+
+`GRPCCommandMethod` 和 `GRPCResultMethod` 对应 `nasa.saga.transport.v1` 下两个服务的 Deliver。请求携带原始 envelope_json，响应使用 SagaDeliveryReceipt，消息类型在 `nasa/nasaga-runtime/sagapb`。只有单个合法的 traceparent 参与命令链路。
+
+用 `NewGRPCResultPublisher(conn, timeout)` 连接协调端。宿主负责配置受信服务名、根证书和客户端证书，设置收发大小上限并在排干后关闭连接。未验证服务端证书时不会发送。已提交及重复允许确认，明确的确定性拒绝终止投递，空收据、未知枚举、可重试、RPC 超时和断连保留原事件重投。

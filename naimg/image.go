@@ -483,7 +483,7 @@ func encode(img stdimage.Image, format string, quality *float64) ([]byte, error)
 		}
 	case "gif":
 		// GIF：调色板量化，忽略 quality。
-		if err := gif.Encode(&buf, img, nil); err != nil {
+		if err := gif.Encode(&buf, gifFrame(img), nil); err != nil {
 			return nil, encodeErr("gif: %v", err)
 		}
 	default:

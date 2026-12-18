@@ -19,6 +19,18 @@
 
 `consumer.NewSignalLoop(supervisor, workers)`提供[受管Fanout信号循环](job/README.md#fanout受管信号循环)，固定处理worker跟随监督器已确认的当前订阅，临时失效暂停新读取，真实I/O、业务、defer和诊断结束后才交还消费责任。
 
+## Java、Rust 和 Go 的 RedisJob 与计数互通
+
+三端连接相同 Redis，使用来源 `primary`、命名空间 `billing`、手工任务 `wallet-sweep` 和同名 JSON schema。在去重记录有效期内，用原参数重试请求 `settle-42` 会得到同一个 Run ID。
+
+| 端 | 提交手工任务 | Hash 字段减零 |
+| --- | --- | --- |
+| Java | `scheduler.triggerJson("wallet-sweep", "settle-42", params)` | `proxy.hDecrByIdempotent(key, field, 0L, nonce)` |
+| Rust | `control.trigger(&definition, "settle-42", &payload).await?` | `client.h_decr_by_idempotent(key, field, 0, nonce).await?` |
+| Go | `profile.ManualFire(ctx, definition, "settle-42", payload)` | `counter.HDecrBy(ctx, key, field, nonce, 0)` |
+
+共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](redis-interop.md)。 [English guide](redis-interop.en.md)
+
 ## 连接与配置
 
 `profile.NewRuntimeNode` 和 `profile.NewRuntimeNodeWithSubscriptionPlan` 提供[普通与 Fanout 统一运行节点](job/README.md#普通与fanout统一运行节点)，共享全量 Registry、唯一心跳及业务总容量。自有订阅由节点建立、断线换代及关闭，借用订阅由宿主通过恢复入口交接。两角色在恢复时暂停新读取，永久停止后保持 Draining 直到真实排干。宿主负责准备布局和任务定义。

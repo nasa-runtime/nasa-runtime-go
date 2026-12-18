@@ -78,6 +78,18 @@ RuntimeProfile.FinishFanoutAbsentCreationCancelRoot只读复验原独立最终�
 RuntimeProfile.CancelFanoutCreatingBatch在同次全量当前门禁内有界取消真实成员并独立登记缺席，不生成Shard stub；任何批次的部分意图阻止后续批次，完整采用保留原计数和时刻。
 本包不启动未显式Run的节点、循环或Fanout任务；共享定义与能力探测由宿主显式管理。
 
+## Java、Rust 和 Go 的 RedisJob 与计数互通
+
+三端连接相同 Redis，使用来源 `primary`、命名空间 `billing`、手工任务 `wallet-sweep` 和同名 JSON schema。在去重记录有效期内，用原参数重试请求 `settle-42` 会得到同一个 Run ID。
+
+| 端 | 提交手工任务 | Hash 字段减零 |
+| --- | --- | --- |
+| Java | `scheduler.triggerJson("wallet-sweep", "settle-42", params)` | `proxy.hDecrByIdempotent(key, field, 0L, nonce)` |
+| Rust | `control.trigger(&definition, "settle-42", &payload).await?` | `client.h_decr_by_idempotent(key, field, 0, nonce).await?` |
+| Go | `profile.ManualFire(ctx, definition, "settle-42", payload)` | `counter.HDecrBy(ctx, key, field, nonce, 0)` |
+
+共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](../redis-interop.md)。 [English guide](../redis-interop.en.md)
+
 ## 来源登记与共同布局确认
 
 `NewSources([]SourceConfig)`一次冻结1至64项Qualifier到借用客户端的映射，规范化后重复的来源整体拒绝。

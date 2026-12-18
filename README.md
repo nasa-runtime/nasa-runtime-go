@@ -6,6 +6,8 @@
 
 本项目将资源准备、业务准入、实际执行与关闭责任放进可组合的流程。启动失败在开放业务前返回；等待超时不会提前归还仍在使用的容量；任务和借用真实退出后再关闭依赖。SQL 提交未知、Redis 消费确认与 Saga 发起结果保留各自的事实边界，避免把响应超时解释成没有副作用。
 
+**Java、Rust 和 Go 可以共享 RedisJob 任务记录和 nonce 计数凭证。** [三端接入与调用示例](nadis/redis-interop.md)介绍如何跨语言提交、重试和处理 Fanout。
+
 Go 使用显式组件接线，提供 MySQL 与 PostgreSQL Mapper 的强类型查询、写命令、参数化缓存和观测入口。SQLite 支持固定来源的受信 SQL 构造、强类型只读行和标量集合、首行查询、缓冲或游标消费、事务内写入和 typed RETURNING，以及按来源采集的指标。Saga 使用独立协调服务。
 
 Kafka 支持普通消费组和固定分区消费组。固定分区组可从稳定组提交或显式位置开始，重连后按已确认位点恢复。配置和结果语义见 [Kafka](nafka/README.md)。
@@ -59,6 +61,18 @@ SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移�
 原 Add 计划创建取消通过 `FanoutCreatingCancelCleanupPlan` 冻结物理与独立缺席账，`CleanupFanoutCreatingCancelBatch` 沿真实已知前批和原动作归属连续回收，最终保留 49 字段控制栅栏。共享消息和全部消费组 PEL 保持原样，部分状态不补齐，成功与采用不自动清除旧未知。
 
 原 Add 计划创建取消的完整末批确认与更高 token 新准备可冻结为独立 `FanoutCreatingCancelReentryRequest`，保留完整 49 字段见证及物理、独立缺席责任。`BeginFanoutAfterCreatingCancelCleanup` 复验当前普通根和完整旧栅栏后，以完整暂存、原子替换和最后发布 watch 建立新代次，成功沿原 Add/Commit 继续；部分不补，旧未知不自动清除。
+
+## Java、Rust 和 Go 的 RedisJob 与计数互通
+
+三端连接相同 Redis，使用来源 `primary`、命名空间 `billing`、手工任务 `wallet-sweep` 和同名 JSON schema。在去重记录有效期内，用原参数重试请求 `settle-42` 会得到同一个 Run ID。
+
+| 端 | 提交手工任务 | Hash 字段减零 |
+| --- | --- | --- |
+| Java | `scheduler.triggerJson("wallet-sweep", "settle-42", params)` | `proxy.hDecrByIdempotent(key, field, 0L, nonce)` |
+| Rust | `control.trigger(&definition, "settle-42", &payload).await?` | `client.h_decr_by_idempotent(key, field, 0, nonce).await?` |
+| Go | `profile.ManualFire(ctx, definition, "settle-42", payload)` | `counter.HDecrBy(ctx, key, field, nonce, 0)` |
+
+共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](nadis/redis-interop.md)。
 
 ## 核心价值与运行架构
 

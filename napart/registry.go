@@ -316,3 +316,19 @@ func (r *RunnerRegistry) StopAll(ctx context.Context) StopAllReport {
 	}
 	return result
 }
+
+// RequestStop 业务作用：仅撤销当前代次准入，允许多个执行域先统一摘流再等待。
+// 参数说明：无。
+// 返回：不等待排干，已登记而未启动的执行域保持空闲。
+func (n *NamedRunner) RequestStop() {
+	if h := n.Handle(); h != nil {
+		h.runner.StopAdmission()
+	}
+}
+
+// Stopping 业务作用：让宿主监督固定代次的准入丧失，避免沿用过期健康证据。
+// 参数说明：无。
+// 返回：开始停止时关闭的只读信号，不表示排干已经完成。
+func (h *RunnerHandle) Stopping() <-chan struct{} {
+	return h.runner.stopping
+}

@@ -122,6 +122,7 @@ type RunnerSnapshot struct {
 // Runner 是显式受理、有界排队、同分区串行且可反复等待关闭的本地执行器。
 // 不提供持久任务、跨进程路由或跨实例唯一执行。
 type Runner struct {
+	stopping   chan struct{}
 	typed      *typedState
 	mu         sync.Mutex
 	partitions []runnerPartition
@@ -161,6 +162,7 @@ func newRunner(config RunnerConfig, limits TypedLimits) (*Runner, error) {
 	}
 	id := partitionSequence.Add(1)
 	r := &Runner{
+		stopping:   make(chan struct{}),
 		partitions: make([]runnerPartition, config.Partitions),
 		admission:  config.Admission,
 		budget:     budget,
@@ -284,6 +286,9 @@ func (r *Runner) StopAdmission() {
 	changed := r.stats.Accepting
 	// 先撤销受理，再唤醒类型队列及未到期任务，防止停机后定时器再次入队。
 	r.stats.Accepting = false
+	if changed {
+		close(r.stopping)
+	}
 	if changed && r.typed != nil {
 		close(r.typed.stop)
 		r.typed.cond.Broadcast()

@@ -156,6 +156,7 @@ type Component struct {
 	Drain         func(context.Context) error         // 只有真实责任全部退出才返回 nil；错误表示必须保留依赖。
 	Close         func() error                        // 在全部消费责任和资源借用退出后关闭自身资源。
 
+	partitionPlan     *partitionPlan
 	httpListener      *applicationHTTPServerOwner
 	httpAuthorization *authorizationComponent
 	discoveryRuntime  *DiscoveryRuntime
@@ -238,6 +239,10 @@ func New(components ...Component) (application *Application, result error) {
 	components = assembled
 	byName := make(map[string]Component, len(components))
 	for _, component := range components {
+		// 相同声明可构建不同应用，每份计划必须绑定自己的分区控制权和停机路径。
+		if component.partitionPlan != nil {
+			component = component.partitionPlan.bind(component)
+		}
 		if component.discoveryRuntime != nil && component.Name != DiscoveryRuntimeComponent {
 			return nil, ErrDiscoveryRuntime
 		}

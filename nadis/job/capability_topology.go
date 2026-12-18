@@ -63,7 +63,7 @@ func probeClusterCommandInfo(ctx context.Context, client *redis.ClusterClient, n
 		if actualID != id {
 			return nil, ErrCapabilitiesTopology
 		}
-		if err := probeMasterRole(ctx, node); err != nil {
+		if err := probeMasterRole(ctx, node, false); err != nil {
 			return nil, err
 		}
 		if err := probeCommandInfo(ctx, node, names); err != nil {
@@ -97,8 +97,9 @@ func probeClusterCommandInfo(ctx context.Context, client *redis.ClusterClient, n
 // 参数说明：
 // - ctx：本次原探测的有界期限。
 // - client：原端点或原Cluster管理的借用主节点客户端，不创建新连接所有者。
+// - standalone：单端点允许 ROLE 省略复制偏移的主节点回复，Cluster 目录仍要求完整形状。
 // 返回：完整主角色时nil，读取或角色证据不成立固定拒绝；取消不继续形成部分启动材料。
-func probeMasterRole(ctx context.Context, client *redis.Client) error {
+func probeMasterRole(ctx context.Context, client *redis.Client, standalone bool) error {
 	if err := layoutCallContext(ctx); err != nil {
 		return err
 	}
@@ -106,7 +107,7 @@ func probeMasterRole(ctx context.Context, client *redis.Client) error {
 	if err != nil || ctx.Err() != nil {
 		return capabilityReadUnavailable(ctx)
 	}
-	if !capabilityMasterRole(raw) {
+	if !capabilityMasterRole(raw, standalone) {
 		return ErrCapabilitiesTopology
 	}
 	return nil
@@ -252,16 +253,24 @@ func capabilityNodeAddress(value string) bool {
 // capabilityMasterRole 业务作用：复验实际借用节点仍以主角色应答，路由缓存中的主节点标签不能替代角色证据。
 // 参数说明：
 // - raw：ROLE真实回复，不输出内部复制地址。
+// - standalone：是否按单端点合同接纳明确给出主角色和副本数组的两项回复。
 // 返回：完整主角色形状成立时true，其余角色或不完整回复拒绝。
-func capabilityMasterRole(raw any) bool {
+func capabilityMasterRole(raw any, standalone bool) bool {
 	fields, ok := raw.([]any)
-	if !ok || len(fields) != 3 {
+	if !ok || len(fields) < 2 || len(fields) > 3 {
 		return false
 	}
 	role, roleOK := fields[0].(string)
+	replicas, replicasOK := fields[len(fields)-1].([]any)
+	if !roleOK || role != "master" || !replicasOK || len(replicas) > MaxCapabilityMasters {
+		return false
+	}
+	if len(fields) == 2 {
+		// Dragonfly 单端点原生回复不含复制偏移，明确的主角色仍可核对。Cluster 主节点仍须给出完整偏移。
+		return standalone
+	}
 	offset, offsetOK := fields[1].(int64)
-	replicas, replicasOK := fields[2].([]any)
-	return roleOK && role == "master" && offsetOK && offset >= 0 && replicasOK && len(replicas) <= MaxCapabilityMasters
+	return offsetOK && offset >= 0
 }
 
 // capabilityReadUnavailable 业务作用：区分探测取消与命令读取不可用，正常停止不被机械记录为执行错误。

@@ -113,7 +113,7 @@ func (s *runtimeProfileState) probeCapabilities(ctx context.Context) (*CommandCa
 		if err := probeCommandInfo(ctx, client, names); err != nil {
 			return nil, err
 		}
-		if err := probeMasterRole(ctx, client); err != nil {
+		if err := probeMasterRole(ctx, client, true); err != nil {
 			return nil, err
 		}
 	case *redis.ClusterClient:
@@ -179,7 +179,8 @@ func validateCommandInfo(raw any, names []string) error {
 		}
 		name, nameOK := fields[0].(string)
 		arity, arityOK := fields[1].(int64)
-		if !nameOK || name != strings.ToLower(names[index]) || !arityOK || arity == 0 {
+		// Redis 系列服务对同一命令可能返回不同大小写，仍按固定顺序核对 ASCII 身份，拒绝 Unicode 折叠替换。
+		if !nameOK || len(name) != len(names[index]) || !strings.EqualFold(name, names[index]) || !arityOK || arity == 0 {
 			return ErrCapabilitiesUnsupported
 		}
 		flags, flagsOK := fields[2].([]any)

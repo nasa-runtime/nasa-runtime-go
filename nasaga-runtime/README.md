@@ -195,3 +195,11 @@ audit_id 是业务关联身份，不能作为审计事件唯一键。同一 atte
 宿主循环调用 `DispatchNext(ctx)`。只有本地事务确认提交或 Inbox 确认重复后才手动确认。确定的错误命令直接隔离，确认回滚的业务失败按预算重试，资格暂失、提交或回滚未确认持续延期。正常返回或错误链含 `nafka.ErrConsumerDeadLettered` 时，调用组的 `Commit(ctx, record.ConsumerPartition)` 并等待位点回执。其他错误保留原始位点，失权后由新分配恢复。关闭消费组后再释放来源。
 
 用 `NewKafkaResultPublisher(lane, topic)` 将结果 Outbox 接到专属 `saga.result` 主题。发布器校验原事件、沿用 Saga ID 分区并等待 broker 回执。回执丢失可能重投，协调端应按原事件去重。
+
+## Redis Streams 参与方
+
+`NewStreamCommandConsumer` 绑定一个 Stream、稳定 Group、唯一活跃 Consumer 名、`ParticipantCommandRoute` 和该生产者的 VerificationKeys。密钥按 key_id 轮换，HMAC-SHA256 覆盖流名、event_id、event、原文、链路存在标志和 traceparent，每段使用八字节大端长度。也可显式指定 ExclusiveProducer，此时必须由部署保证流只允许该生产者写入。集群须声明 KeyTag，原流、DeadLetter 与 MarkerPrefix 的首个标签必须相同。
+
+先调用 `EnsureGroup`，已有组保持原前沿。新组由 ReplayFromBeginning 选择历史或最新位置。循环调用 `PollOnce`，每轮先 XAUTOCLAIM 再 XREADGROUP，各最多 Batch 条。Batch 为 1 至 10000，Block、MinIdle、HandlerTimeout 都使用整毫秒，Block 和 HandlerTimeout 取 1 毫秒至 1 分钟，每批处理预算不超过一小时。MinIdle 至少一毫秒，宜覆盖实际批次处理时间，MarkerTTL 为正整秒并覆盖重投窗口。
+
+提交和重复才确认。认证或合同拒绝在同槽脚本中隔离后确认，瞬态失败、期限耗尽与提交未知留在 PEL。`Backlog` 提供未确认数量及最早条目时刻。`TrimStreamByGroupFrontier` 只删除所有组投递及待确认前沿之前的条目。结果使用 `NewStreamResultPublisher` 绑定目标流与 KeyID、Key 或独占写入声明，XADD 回执未知时保留原身份重投。

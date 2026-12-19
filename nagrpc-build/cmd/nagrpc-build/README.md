@@ -1,12 +1,20 @@
 # nagrpc-build 命令行
 
-本地生成使用已经准备好的构建工具。每个插件版本参数采用对应工具的完整 `--version` 输出。业务 proto 的 `go_package` 要落在目标 module 内。
+本地生成使用已经准备好的构建工具。工具路径使用绝对路径，业务 proto 的 `go_package` 要落在目标 module 内。
+
+| 参数 | 工具的 `--version` 输出示例 | 传入的值 |
+| --- | --- | --- |
+| `-protoc-version` | `libprotoc 36.2` | `36.2` |
+| `-go-plugin-version` | `protoc-gen-go v1.36.12` | `protoc-gen-go v1.36.12` |
+| `-grpc-plugin-version` | `protoc-gen-go-grpc 1.5.1` | `protoc-gen-go-grpc 1.5.1` |
+
+编译器只传版本号，命令会自动补上 `libprotoc ` 前缀。两个插件都传完整版本行，保留工具名和中间的空格。下例固定期望版本，生成前会校验实际工具。
 
 ```sh
 go run nasa/nagrpc-build/cmd/nagrpc-build generate \
-  -protoc "$PROTOC" -protoc-version "$PROTOC_VERSION" \
-  -go-plugin "$PROTOC_GEN_GO" -go-plugin-version "$GO_PLUGIN_VERSION" \
-  -grpc-plugin "$PROTOC_GEN_GO_GRPC" -grpc-plugin-version "$GRPC_PLUGIN_VERSION" \
+  -protoc "$PROTOC" -protoc-version 36.2 \
+  -go-plugin "$PROTOC_GEN_GO" -go-plugin-version "protoc-gen-go v1.36.12" \
+  -grpc-plugin "$PROTOC_GEN_GO_GRPC" -grpc-plugin-version "protoc-gen-go-grpc 1.5.1" \
   -module example.org/orders -include proto -proto proto/orders.proto \
   -out orders-protocol.zip
 ```

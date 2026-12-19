@@ -49,7 +49,7 @@ type sourceState struct {
 
 // NewSources 业务作用：一次冻结语言无关source身份与真实借用客户端，后续布局只能从登记来源取得连接与操作容量。
 // 参数说明：
-// - configs：1至64项来源；只接纳有界的直接或Cluster客户端，禁止命令重试及Cluster请求内重定向，要求正I/O超时与ContextTimeoutEnabled。MaxInFlight零使用32，正值最多1024。
+// - configs：1至64项来源，名称仅裁剪普通空格。只接纳有界的直接或Cluster客户端，禁止命令重试及Cluster请求内重定向，要求正I/O超时与ContextTimeoutEnabled。MaxInFlight零使用32，正值最多1024。
 // 返回：整批合法且规范来源不重复时返回登记表；构造无网络动作，不拥有或关闭客户端，调用方须保持客户端与Options、Hooks稳定并等待所有借用调用真实返回。
 func NewSources(configs []SourceConfig) (*Sources, error) {
 	if len(configs) == 0 || len(configs) > MaxSources {
@@ -57,7 +57,7 @@ func NewSources(configs []SourceConfig) (*Sources, error) {
 	}
 	byQualifier := make(map[string]*sourceState, len(configs))
 	for _, config := range configs {
-		qualifier, err := NormalizeName(config.Qualifier)
+		qualifier, err := normalizeQualifier(config.Qualifier)
 		client := config.Client
 		if err != nil || strings.Contains(qualifier, ":") || !boundedSourceClient(client) {
 			return nil, ErrSource

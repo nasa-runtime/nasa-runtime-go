@@ -122,6 +122,8 @@ RuntimeProfile.CancelFanoutCreatingBatch在同次全量当前门禁内有界取�
 ## 来源登记与共同布局确认
 
 `NewSources([]SourceConfig)`一次冻结1至64项Qualifier到借用客户端的映射，规范化后重复的来源整体拒绝。
+`NewSources` 和 `NewKeyspace` 只去掉来源名两侧的普通 ASCII 空格。制表符、换行、NUL、DEL 等控制字符在任何位置都不合法。
+请直接传入原始来源名，避免先用通用名称函数裁掉控制字符。与 Java 和 Rust 共享任务时统一使用 `primary`、`archive` 等规范名称。
 `Sources.Source(qualifier)`只按原规范身份精确查找，不使用默认来源或回退客户端；改写配置切片或句柄头不改原登记。
 只接纳非空的直接*redis.Client或满足下列前提的*redis.ClusterClient；Ring及自定义UniversalClient不接纳。
 客户端须关闭命令重试，启用ContextTimeoutEnabled，且DialTimeout、ReadTimeout、WriteTimeout和PoolTimeout都为正。
@@ -3035,11 +3037,10 @@ Qualifier是语言无关的source id，须显式提供；不能包含冒号，�
 Namespace可包含冒号，两个名称都保留大小写。数量为1至MaxLayoutCount，即2147483647；
 构造不按数量创建数组，也不读取Redis既有布局。
 
-`NormalizeName`只去除首尾共同允许的ASCII空格、tab、CR、LF、垂直tab和换页。
+普通任务名和命名空间使用 `NormalizeName`，只去除首尾共同允许的ASCII空格、tab、CR、LF、垂直tab和换页。来源名只去除首尾普通空格。
 原输入最多1024字节，结果为1至128字节；首字符为ASCII字母或数字，其余可含字母、数字及._:-。
 不接纳花括号、路径分隔符、内部空白或非ASCII字符。
-Rust的Unicode首尾空白与Java的低位控制字符裁剪具有不同接受范围；Go只接受上述共同规范及有界输入，
-不把其它裁剪行为当成相同名称。路由方法要求已经规范的名称，不再次裁剪输入。
+普通名称在各语言中的外围空白规则可能不同。路由方法要求已经规范的名称，不再次裁剪输入。
 
 | 入口 | 返回的固定键组与hash tag |
 | --- | --- |

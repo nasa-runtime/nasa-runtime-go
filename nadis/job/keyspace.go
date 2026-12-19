@@ -64,15 +64,33 @@ type FanoutKeys struct {
 	Completion string
 }
 
-// NormalizeName 业务作用：把三端共同允许的首尾ASCII空白规范化，并限制能进入键或身份摘要的名称。
+// NormalizeName 业务作用：规范化普通名称的首尾ASCII空白，来源身份由来源登记与键布局单独约束。
 // 参数说明：
 // - value：最多MaxNameInputBytes的原名称，仅允许移除空格、tab、CR、LF、垂直tab和换页。
 // 返回：独立的1至MaxNameBytes字节名称，首字节为ASCII字母或数字，其余另允许._:-；非法或超量返回ErrName。
 func NormalizeName(value string) (string, error) {
+	return normalizeName(value, " \t\r\n\v\f")
+}
+
+// normalizeQualifier 业务作用：统一登记与键布局的来源身份，防止非法名称归入已有来源。
+// 参数说明：
+// - value：未经裁剪的来源名，只允许在两端添加普通空格。
+// 返回：合法时返回独立的规范名称，超长、空白或包含非法字符时返回ErrName。
+func normalizeQualifier(value string) (string, error) {
+	// 来源决定客户端和键前缀，不能像普通名称那样裁掉制表符或换行后再授权。
+	return normalizeName(value, " ")
+}
+
+// normalizeName 业务作用：按字段允许的外围字符裁剪，在长度预算内冻结可用于路由的名称。
+// 参数说明：
+// - value：调用方提供的原始名称。
+// - cutset：该字段允许在两端移除的字符集合。
+// 返回：规范名称的独立副本，超长或含非法字符时返回ErrName。
+func normalizeName(value, cutset string) (string, error) {
 	if len(value) > MaxNameInputBytes {
 		return "", ErrName
 	}
-	name := strings.Trim(value, " \t\r\n\v\f")
+	name := strings.Trim(value, cutset)
 	if !canonicalName(name) {
 		return "", ErrName
 	}
@@ -81,10 +99,10 @@ func NormalizeName(value string) (string, error) {
 
 // NewKeyspace 业务作用：冻结RedisJob的原source、命名空间及持久布局，仅派生固定索引键而不创建Redis状态。
 // 参数说明：
-// - config：Qualifier与Namespace按共同名称规则规范化；Qualifier禁止冒号，两种数量须为1至MaxLayoutCount。
+// - config：Qualifier只裁剪普通空格且禁止冒号，Namespace按普通名称规则规范化，两种数量须为1至MaxLayoutCount。
 // 返回：不按数量预分配数组的不可变布局；任何字段非法整体拒绝，不读取布局marker或授予调度执行权。
 func NewKeyspace(config KeyspaceConfig) (*Keyspace, error) {
-	qualifier, err := NormalizeName(config.Qualifier)
+	qualifier, err := normalizeQualifier(config.Qualifier)
 	if err != nil {
 		return nil, err
 	}

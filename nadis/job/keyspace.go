@@ -75,10 +75,21 @@ func NormalizeName(value string) (string, error) {
 // normalizeQualifier 业务作用：统一登记与键布局的来源身份，防止非法名称归入已有来源。
 // 参数说明：
 // - value：未经裁剪的来源名，只允许在两端添加普通空格。
-// 返回：合法时返回独立的规范名称，超长、空白或包含非法字符时返回ErrName。
+// 返回：合法时返回独立的规范名称，超长、空白、保留别名或非法字符返回ErrName。
 func normalizeQualifier(value string) (string, error) {
 	// 来源决定客户端和键前缀，不能像普通名称那样裁掉制表符或换行后再授权。
-	return normalizeName(value, " ")
+	name, err := normalizeName(value, " ")
+	if err != nil {
+		return "", err
+	}
+	// Java 将默认源和 Bean 后缀按大小写无关的别名解释，Rust 登记时保留 default。
+	// 拒绝为别名派生独立键空间，也不能把已有键静默改绑到另一个来源。
+	const suffix = "RedisProxy"
+	if name == "default" || (name != "primary" && strings.EqualFold(name, "primary")) ||
+		(len(name) >= len(suffix) && strings.EqualFold(name[len(name)-len(suffix):], suffix)) {
+		return "", ErrName
+	}
+	return name, nil
 }
 
 // normalizeName 业务作用：按字段允许的外围字符裁剪，在长度预算内冻结可用于路由的名称。

@@ -123,6 +123,7 @@ RuntimeProfile.CancelFanoutCreatingBatch在同次全量当前门禁内有界取�
 
 `NewSources([]SourceConfig)`一次冻结1至64项Qualifier到借用客户端的映射，规范化后重复的来源整体拒绝。
 `NewSources` 和 `NewKeyspace` 只去掉来源名两侧的普通 ASCII 空格。制表符、换行、NUL、DEL 等控制字符在任何位置都不合法。
+原文上限为 1,024 字节，规范名上限为 128 字节。默认来源用 `primary`，禁止以它的其它大小写拼写、以 `RedisProxy` 结尾的名称（忽略后缀大小写）或小写 `default` 建立独立来源。遇到保留名会拒绝登记，不自动改变旧键的归属。
 请直接传入原始来源名，避免先用通用名称函数裁掉控制字符。与 Java 和 Rust 共享任务时统一使用 `primary`、`archive` 等规范名称。
 `Sources.Source(qualifier)`只按原规范身份精确查找，不使用默认来源或回退客户端；改写配置切片或句柄头不改原登记。
 只接纳非空的直接*redis.Client或满足下列前提的*redis.ClusterClient；Ring及自定义UniversalClient不接纳。

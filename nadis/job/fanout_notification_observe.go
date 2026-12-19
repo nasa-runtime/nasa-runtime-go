@@ -54,7 +54,7 @@ func (s *fanoutNotificationConsumerState) observeNotification(result *FanoutNoti
 		index, reason, level = 2, "capacity", slog.LevelWarn
 	case ErrFanoutNotificationDuplicate, ErrFanoutHandlerDuplicate:
 		index, reason, level = 3, "duplicate", slog.LevelWarn
-	case ErrFanoutHandlerAuthority:
+	case ErrFanoutHandlerAuthority, ErrFanoutAcceptExpired, ErrFanoutStartExpired:
 		index, reason, level = 4, "authority", slog.LevelWarn
 	case ErrFanoutAcceptUnknown, ErrFanoutCapacityDeferUnknown, ErrFanoutNotificationUnsettled:
 		index, reason = 5, "unsettled"

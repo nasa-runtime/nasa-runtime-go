@@ -180,17 +180,18 @@ if now <= 0 or now > maximum or now % 1 ~= 0 then
 end
 local committed = integer(field(root, 'committedAt', 16), false)
 local created = integer(field(root, 'createdAt', 16), false)
+local nativeClaim = false
 local createTimeout = integer(field(root, 'createTimeoutMs', 16), false)
 local createDeadline = integer(field(root, 'createDeadlineAt', 16), false)
 local cursor = integer(field(root, 'deliveryCursor', 16), false)
 local nextWatch = integer(field(root, 'nextWatchAt', 16), false)
-if not committed or not created or not createTimeout or not createDeadline or createDeadline <= created
-        or createDeadline - created > createTimeout or created > committed or committed >= createDeadline
+if not committed or not created or (not nativeClaim and not createTimeout) or not createDeadline or createDeadline <= created
+        or (not nativeClaim and createDeadline - created > createTimeout) or created > committed or committed >= createDeadline
         or committed > now or committed > maximum - maxWait
         or not cursor or cursor <= seq or cursor > total or (cursor ~= total and cursor % batch ~= 0)
         or not nextWatch or nextWatch < committed
         or integer(field(root, 'createdShardCount', 16), false) ~= total
-        or field(root, 'commitPreparedAt', 16) ~= field(root, 'committedAt', 16)
+        or (not nativeClaim and field(root, 'commitPreparedAt', 16) ~= field(root, 'committedAt', 16))
         or tonumber(redis.call('ZSCORE', watch, ARGV[1])) ~= nextWatch then
     return {failure or 'STORAGE_MISMATCH'}
 end
@@ -199,124 +200,144 @@ local wait = committed + maxWait
 if now >= wait then
     return {'DEADLINE_EXPIRED'}
 end
-local rootFields = {'fanoutId', 'rootRunId', 'rootAttempt', 'snapshotId', 'snapshotPayload', 'workerName',
-    'contractRevision', 'schemaId', 'wireCodec', 'shardTotal', 'fanoutReceiptTimeoutMs', 'fanoutReceiptMaxRetries',
-    'failurePolicy', 'createTimeoutMs', 'rootJobName', 'rootScheduleShard', 'schedulerQualifier',
-    'beginIntentDigest', 'rootPrepareIntentDigest', 'state', 'createdAt', 'createDeadlineAt', 'nextWatchAt',
-    'createdShardCount', 'deliveryCursor', 'successCount', 'failedCount', 'deadCount', 'skippedCount',
-    'cancelledCount', 'shardPlanDigest', 'shardPlanBatchSize', 'shardPlanBatchCount', 'shardPlanPayloadBytes',
-    'commitIntentDigest', 'commitPreparedAt', 'committedAt', 'commitEventId',
-    'deliveryRootProof', 'deliveryRootProofDigest', 'deliveryPlanIntentDigest'}
-local batches = math.floor((total - 1) / batch) + 1
-local published = math.floor((cursor - 1) / batch) + 1
-local planDigest = field(root, 'shardPlanDigest', 64)
 local policy = field(root, 'failurePolicy', 32)
 local timeout = integer(field(root, 'fanoutReceiptTimeoutMs', 16), false)
 local receiptRetries = integer(field(root, 'fanoutReceiptMaxRetries', 16), true)
-local payloadBytes = integer(field(root, 'shardPlanPayloadBytes', 16), true)
-local rootShard = integer(field(root, 'rootScheduleShard', 16), true)
-local rootName = field(root, 'rootJobName', 128)
-if not present(root, rootFields) or not hexadecimal(planDigest, 64)
-        or field(root, 'shardPlanBatchSize', 16) ~= ARGV[25]
-        or integer(field(root, 'shardPlanBatchCount', 16), false) ~= batches
-        or not timeout or not receiptRetries or receiptRetries > 2147483647
-        or not payloadBytes or payloadBytes > 2147483647 or not rootShard or rootShard > 2147483647
-        or not rootName or not string.match(rootName, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$')
-        or (policy ~= 'REASSIGN_ON_FAILURE' and policy ~= 'STRICT_SNAPSHOT' and policy ~= 'BEST_EFFORT')
-        or not hexadecimal(field(root, 'beginIntentDigest', 64), 64)
-        or not hexadecimal(field(root, 'rootPrepareIntentDigest', 64), 64)
-        or not hexadecimal(field(root, 'commitIntentDigest', 64), 64)
-        or not hexadecimal(field(root, 'deliveryRootProofDigest', 64), 64)
-        or not hexadecimal(field(root, 'deliveryPlanIntentDigest', 64), 64)
-        or redis.call('HSTRLEN', root, 'deliveryRootProof') == 0
-        or redis.call('HSTRLEN', root, 'deliveryRootProof') > 16384
-        or redis.call('HSTRLEN', root, 'snapshotPayload') == 0
-        or redis.call('HSTRLEN', root, 'snapshotPayload') > 4194304
-        or redis.call('HEXISTS', root, 'deliveryPendingIndex') ~= 0
-        or redis.call('HEXISTS', root, 'deliveryPendingDigest') ~= 0 then
-    return {failure or 'INCOMPLETE'}
-end
-local fences = 0
--- 只枚举有界根控制，不读取兄弟业务记录；字段数不能让未知字段抵消缺失的创建、投递或fence材料。
-for position = 0, total - 1 do
-    local value = field(root, 'fence:' .. tostring(position), 16)
-    if value then
-        if not integer(value, false) or position >= cursor then
-            return {failure or 'FENCING_REGRESSION'}
-        end
-        fences = fences + 1
-    end
-end
-for index = 0, batches - 1 do
-    if not hexadecimal(field(root, 'shardBatch:' .. tostring(index), 64), 64) then
-        return {failure or 'INCOMPLETE'}
-    end
-    if index < published then
-        local size = redis.call('HSTRLEN', root, 'deliveryBatch:' .. tostring(index))
-        if size == 0 or size > 131072 then
-            return {'INCOMPLETE'}
-        end
-    end
-end
-local capabilityText = field(root, 'capabilityCursor', 16)
-local capability = integer(capabilityText or '0', true)
--- 原能力轮询的位置可以独立推进，容量动作仍须拥有自己的真实尝试证据。
-if not capability or capability > total
-        or redis.call('HLEN', root) ~= #rootFields + batches + published + fences + (capabilityText and 1 or 0) then
-    return {'INCOMPLETE'}
-end
-local terminal = 0
-for _, name in ipairs({'successCount', 'failedCount', 'deadCount', 'skippedCount', 'cancelledCount'}) do
-    local value = integer(field(root, name, 16), true)
-    if not value or value > total then
+local delivered, originalDeadline
+if nativeClaim then
+    -- 原生首投没有扩展批次摘要。完整首投和提交事件已在本次同槽复验，当前截止还须符合原超时窗口。
+    local current = integer(field(shard, 'receiptDeadlineAt', 16), false)
+    if nativeClaim.root ~= root or nativeClaim.keys[5 + 2 * seq] ~= shard or not current or not timeout
+            or current - timeout < committed or current - timeout > now or not receiptRetries
+            or redis.call('ZSCORE', gc, ARGV[1]) or redis.call('HEXISTS', shard, 'shardPlanDigest') ~= 0
+            or redis.call('HEXISTS', shard, 'shardBatchDigest') ~= 0 or failure then
         return {failure or 'STORAGE_MISMATCH'}
     end
-    terminal = terminal + value
-end
-if terminal >= total or redis.call('ZSCORE', gc, ARGV[1]) then
-    return {'STORAGE_MISMATCH'}
-end
-local commitId = field(root, 'commitEventId', 41)
-if not streamId(commitId) then
-    return {failure or 'STORAGE_MISMATCH'}
-end
-local entries = redis.call('XRANGE', completion, commitId, commitId, 'COUNT', 1)
-local event = {'event', 'FANOUT_COMMITTED', 'fanoutId', ARGV[1], 'rootRunId', ARGV[11],
-    'commitIntentDigest', field(root, 'commitIntentDigest', 64), 'shardPlanDigest', planDigest}
-if #entries ~= 1 or entries[1][1] ~= commitId or #entries[1][2] ~= #event then
-    return {'STORAGE_MISMATCH'}
-end
-for index, value in ipairs(event) do
-    if entries[1][2][index] ~= value then
+    delivered, originalDeadline = committed, current
+else
+    local rootFields = {'fanoutId', 'rootRunId', 'rootAttempt', 'snapshotId', 'snapshotPayload', 'workerName',
+        'contractRevision', 'schemaId', 'wireCodec', 'shardTotal', 'fanoutReceiptTimeoutMs', 'fanoutReceiptMaxRetries',
+        'failurePolicy', 'createTimeoutMs', 'rootJobName', 'rootScheduleShard', 'schedulerQualifier',
+        'beginIntentDigest', 'rootPrepareIntentDigest', 'state', 'createdAt', 'createDeadlineAt', 'nextWatchAt',
+        'createdShardCount', 'deliveryCursor', 'successCount', 'failedCount', 'deadCount', 'skippedCount',
+        'cancelledCount', 'shardPlanDigest', 'shardPlanBatchSize', 'shardPlanBatchCount', 'shardPlanPayloadBytes',
+        'commitIntentDigest', 'commitPreparedAt', 'committedAt', 'commitEventId',
+        'deliveryRootProof', 'deliveryRootProofDigest', 'deliveryPlanIntentDigest'}
+    local batches = math.floor((total - 1) / batch) + 1
+    local published = math.floor((cursor - 1) / batch) + 1
+    local planDigest = field(root, 'shardPlanDigest', 64)
+    local payloadBytes = integer(field(root, 'shardPlanPayloadBytes', 16), true)
+    local rootShard = integer(field(root, 'rootScheduleShard', 16), true)
+    local rootName = field(root, 'rootJobName', 128)
+    if not present(root, rootFields) or not hexadecimal(planDigest, 64)
+            or field(root, 'shardPlanBatchSize', 16) ~= ARGV[25]
+            or integer(field(root, 'shardPlanBatchCount', 16), false) ~= batches
+            or not timeout or not receiptRetries or receiptRetries > 2147483647
+            or not payloadBytes or payloadBytes > 2147483647 or not rootShard or rootShard > 2147483647
+            or not rootName or not string.match(rootName, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$')
+            or (policy ~= 'REASSIGN_ON_FAILURE' and policy ~= 'STRICT_SNAPSHOT' and policy ~= 'BEST_EFFORT')
+            or not hexadecimal(field(root, 'beginIntentDigest', 64), 64)
+            or not hexadecimal(field(root, 'rootPrepareIntentDigest', 64), 64)
+            or not hexadecimal(field(root, 'commitIntentDigest', 64), 64)
+            or not hexadecimal(field(root, 'deliveryRootProofDigest', 64), 64)
+            or not hexadecimal(field(root, 'deliveryPlanIntentDigest', 64), 64)
+            or redis.call('HSTRLEN', root, 'deliveryRootProof') == 0
+            or redis.call('HSTRLEN', root, 'deliveryRootProof') > 16384
+            or redis.call('HSTRLEN', root, 'snapshotPayload') == 0
+            or redis.call('HSTRLEN', root, 'snapshotPayload') > 4194304
+            or redis.call('HEXISTS', root, 'deliveryPendingIndex') ~= 0
+            or redis.call('HEXISTS', root, 'deliveryPendingDigest') ~= 0 then
+        return {failure or 'INCOMPLETE'}
+    end
+    local fences = 0
+    -- 只枚举有界根控制，不读取兄弟业务记录；字段数不能让未知字段抵消缺失的创建、投递或fence材料。
+    for position = 0, total - 1 do
+        local value = field(root, 'fence:' .. tostring(position), 16)
+        if value then
+            if not integer(value, false) or position >= cursor then
+                return {failure or 'FENCING_REGRESSION'}
+            end
+            fences = fences + 1
+        end
+    end
+    for index = 0, batches - 1 do
+        if not hexadecimal(field(root, 'shardBatch:' .. tostring(index), 64), 64) then
+            return {failure or 'INCOMPLETE'}
+        end
+        if index < published then
+            local size = redis.call('HSTRLEN', root, 'deliveryBatch:' .. tostring(index))
+            if size == 0 or size > 131072 then
+                return {'INCOMPLETE'}
+            end
+        end
+    end
+    local capabilityText = field(root, 'capabilityCursor', 16)
+    local capability = integer(capabilityText or '0', true)
+    -- 原能力轮询的位置可以独立推进，容量动作仍须拥有自己的真实尝试证据。
+    if not capability or capability > total
+            or redis.call('HLEN', root) ~= #rootFields + batches + published + fences + (capabilityText and 1 or 0) then
+        return {'INCOMPLETE'}
+    end
+    local terminal = 0
+    for _, name in ipairs({'successCount', 'failedCount', 'deadCount', 'skippedCount', 'cancelledCount'}) do
+        local value = integer(field(root, name, 16), true)
+        if not value or value > total then
+            return {failure or 'STORAGE_MISMATCH'}
+        end
+        terminal = terminal + value
+    end
+    if terminal >= total or redis.call('ZSCORE', gc, ARGV[1]) then
         return {'STORAGE_MISMATCH'}
     end
-end
-local batchIndex = math.floor(seq / batch)
-local marker = field(root, 'deliveryBatch:' .. tostring(batchIndex), 131072)
-local ok, ledger = pcall(cjson.decode, marker or '')
-if not ok or type(ledger) ~= 'table' or #ledger ~= 5 or not hexadecimal(ledger[1], 64)
-        or type(ledger[5]) ~= 'table' or cjson.encode(ledger) ~= marker then
-    return {failure or 'INTENT_MISMATCH'}
-end
-local delivered = integer(ledger[2], false)
-local deadline = integer(ledger[3], false)
-local finish = integer(ledger[4], false)
-local begin = batchIndex * batch
-if not delivered or delivered < committed or delivered > now or delivered > maximum - timeout
-        or deadline ~= delivered + timeout or finish ~= math.min(begin + batch, total)
-        or finish > cursor or #ledger[5] ~= finish - begin then
-    return {'INTENT_MISMATCH'}
-end
-for _, id in ipairs(ledger[5]) do
-    if not streamId(id) then
+    local commitId = field(root, 'commitEventId', 41)
+    if not streamId(commitId) then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
+    local entries = redis.call('XRANGE', completion, commitId, commitId, 'COUNT', 1)
+    local event = {'event', 'FANOUT_COMMITTED', 'fanoutId', ARGV[1], 'rootRunId', ARGV[11],
+        'commitIntentDigest', field(root, 'commitIntentDigest', 64), 'shardPlanDigest', planDigest}
+    if #entries ~= 1 or entries[1][1] ~= commitId or #entries[1][2] ~= #event then
+        return {'STORAGE_MISMATCH'}
+    end
+    for index, value in ipairs(event) do
+        if entries[1][2][index] ~= value then
+            return {'STORAGE_MISMATCH'}
+        end
+    end
+    local batchIndex = math.floor(seq / batch)
+    local marker = field(root, 'deliveryBatch:' .. tostring(batchIndex), 131072)
+    local ok, ledger = pcall(cjson.decode, marker or '')
+    if not ok or type(ledger) ~= 'table' or #ledger ~= 5 or not hexadecimal(ledger[1], 64)
+            or type(ledger[5]) ~= 'table' or cjson.encode(ledger) ~= marker then
+        return {failure or 'INTENT_MISMATCH'}
+    end
+    delivered = integer(ledger[2], false)
+    originalDeadline = integer(ledger[3], false)
+    local finish = integer(ledger[4], false)
+    local begin = batchIndex * batch
+    if not delivered or delivered < committed or delivered > now or delivered > maximum - timeout
+            or originalDeadline ~= delivered + timeout or finish ~= math.min(begin + batch, total)
+            or finish > cursor or #ledger[5] ~= finish - begin then
         return {'INTENT_MISMATCH'}
+    end
+    for _, id in ipairs(ledger[5]) do
+        if not streamId(id) then
+            return {'INTENT_MISMATCH'}
+        end
+    end
+    if epoch == 0 and field(shard, 'inboxMessageId', 41) ~= ledger[5][seq - begin + 1] then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
+    if field(shard, 'shardPlanDigest', 64) ~= planDigest
+            or field(shard, 'shardBatchDigest', 64) ~= field(root, 'shardBatch:' .. tostring(batchIndex), 64) then
+        return {failure or 'STORAGE_MISMATCH'}
     end
 end
 local fields = {'fanoutId', 'rootRunId', 'schedulerQualifier', 'protocolVersion', 'snapshotId',
     'workerName', 'contractRevision', 'schemaId', 'wireCodec', 'shardIndex', 'shardTotal', 'seq',
     'executionKey', 'targetNodeIdentity', 'targetStartupId', 'targetHeartbeatRevision', 'originExecutorId',
     'parameterPayload', 'state', 'attempt', 'assignmentEpoch', 'assignmentCount', 'receiptRetryCount',
-    'readyWakeupCount', 'shardPlanDigest', 'shardBatchDigest', 'inboxMessageId', 'receiptDeadlineAt',
+    'readyWakeupCount', 'inboxMessageId', 'receiptDeadlineAt',
     'receivedByExecutorId', 'receivedAt', 'startVisibleAt'}
 local capacityText = field(shard, 'capacityDeferredAt', 16)
 local capacity = capacityText and integer(capacityText, false) or nil
@@ -327,8 +348,18 @@ local fence = field(root, 'fence:' .. ARGV[2], 16)
 local readyScore = redis.call('ZSCORE', ready, member)
 local leaseScore = redis.call('ZSCORE', leases, member)
 local receiptScore = redis.call('ZSCORE', receipts, member)
-if not present(shard, fields) or field(shard, 'shardPlanDigest', 64) ~= planDigest
-        or field(shard, 'shardBatchDigest', 64) ~= field(root, 'shardBatch:' .. tostring(batchIndex), 64)
+if not nativeClaim then
+    fields[#fields + 1] = 'shardPlanDigest'
+    fields[#fields + 1] = 'shardBatchDigest'
+end
+if nativeClaim and redis.call('HEXISTS', shard, 'retryNotBefore') == 1 then
+    local retryAt = integer(field(shard, 'retryNotBefore', 16), false)
+    if not retryAt or not visible or retryAt > visible or not attempt or attempt < 1 or field(shard, 'resultCode', 5) ~= 'RETRY' then
+        return {failure or 'STORAGE_MISMATCH'}
+    end
+    fields[#fields + 1] = 'retryNotBefore'
+end
+if not present(shard, fields)
         or redis.call('HSTRLEN', shard, 'parameterPayload') > math.floor((maxPayload + 2) / 3) * 4 then
     return {failure or 'STORAGE_MISMATCH'}
 end
@@ -373,9 +404,8 @@ else
             or not origin or not string.match(origin, '^[A-Za-z0-9][A-Za-z0-9._:%-]*$')
             or not receiptCount or receiptCount > 2147483647 or not currentReceiptDeadline
             or (policy ~= 'STRICT_SNAPSHOT' and receiptCount > receiptRetries)
-            or field(shard, 'inboxMessageId', 41) ~= ledger[5][seq - begin + 1]
-            or (receiptCount == 0 and currentReceiptDeadline ~= deadline)
-            or (receiptCount > 0 and currentReceiptDeadline <= deadline)
+            or (receiptCount == 0 and currentReceiptDeadline ~= originalDeadline)
+            or (not nativeClaim and receiptCount > 0 and currentReceiptDeadline <= originalDeadline)
             or tonumber(readyScore) ~= visible or leaseScore or receiptScore then
         return {failure or 'STORAGE_MISMATCH'}
     end

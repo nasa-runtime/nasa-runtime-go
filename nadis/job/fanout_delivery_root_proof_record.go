@@ -42,6 +42,7 @@ type FanoutDeliveryRootProofRecord struct {
 	request     *fanoutAcceptRequestState
 	description FanoutDeliveryRootProofRecordDescription
 	material    string
+	native      *nativeInitialDeliveryObservation
 }
 
 // ReadFanoutDeliveryRootProof 业务作用：沿同私有接收请求有界观察已完整发布的普通根合同，不把历史证明提升为当前接收权。
@@ -87,7 +88,7 @@ func (p *RuntimeProfile) ReadFanoutDeliveryRootProof(ctx context.Context, reques
 		completed = true
 		return nil, err
 	}
-	record, err = s.readFanoutDeliveryRootProof(ctx, r)
+	record, err = s.readFanoutDeliveryRootProof(ctx, r, false)
 	completed = true
 	return record, err
 }
@@ -96,20 +97,21 @@ func (p *RuntimeProfile) ReadFanoutDeliveryRootProof(ctx context.Context, reques
 // 参数说明：
 // - ctx：已持原来源额度的同次总期限。
 // - r：入口已固定的本私有接收请求。
+// - claim：仅接收、领取及持权路径可以复验原生提交，公开扩展证明读取保持原合同。
 // 返回：完整读记录、干净缺席或固定只读错误；不自行取得额度、输出日志、核验当前普通根或写入数据，调用方承担至真实退出的责任。
-func (s *runtimeProfileState) readFanoutDeliveryRootProof(ctx context.Context, r *fanoutAcceptRequestState) (*FanoutDeliveryRootProofRecord, error) {
+func (s *runtimeProfileState) readFanoutDeliveryRootProof(ctx context.Context, r *fanoutAcceptRequestState, claim bool) (*FanoutDeliveryRootProofRecord, error) {
 	d := r.description
 	codec, _ := d.WireCodec.WireName()
-	raw, readErr := s.layout.source.client.Eval(ctx, readFanoutDeliveryRootProofScript, []string{d.Notification.Keys[0]},
+	raw, read, readErr := s.layout.source.evalFanoutRead(ctx, readFanoutDeliveryRootProofScript, []string{d.Notification.Keys[0]},
 		d.Notification.Receiver.Qualifier, d.Notification.FanoutID, d.RootRunID, d.SnapshotID,
 		d.Notification.Receiver.WorkerName, strconv.FormatInt(d.Notification.Receiver.ContractRevision, 10),
 		d.Notification.Receiver.SchemaID, codec, strconv.FormatInt(int64(d.ShardTotal), 10), strconv.FormatInt(d.Notification.Seq, 10),
-	).Result()
-	if ctx.Err() != nil {
-		return nil, ErrLayoutContext
+	)
+	if err := s.layout.source.fanoutReadError(ctx, read, readErr, ErrFanoutDeliveryProofRead); err != nil {
+		return nil, err
 	}
-	if readErr != nil {
-		return nil, ErrFanoutDeliveryProofRead
+	if fields, ok := raw.([]any); claim && ok && len(fields) == 1 && fields[0] == "NATIVE_CANDIDATE" {
+		return s.readNativeFanoutClaim(ctx, r)
 	}
 	return s.parseFanoutDeliveryRootProof(r, raw)
 }

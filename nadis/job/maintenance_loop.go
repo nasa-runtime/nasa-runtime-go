@@ -58,6 +58,8 @@ type maintenanceLoopState struct {
 	calling    bool
 	shards     []uint32
 	nextPoll   []time.Time
+	checkAt    []time.Time
+	wake       chan struct{}
 	readRetry  []runtimeControlRetryBudget
 	cursor     int
 	busyUntil  time.Time
@@ -129,6 +131,8 @@ func (p *RuntimeProfile) newMaintenanceLoop(declarations []*ExecutorDeclaration,
 		id:        maintenanceLoopSequence.Add(1),
 		shards:    shards,
 		nextPoll:  make([]time.Time, len(shards)),
+		checkAt:   make([]time.Time, len(shards)),
+		wake:      make(chan struct{}, 1),
 		readRetry: readRetry,
 		idle:      idle,
 		stop:      make(chan struct{}),

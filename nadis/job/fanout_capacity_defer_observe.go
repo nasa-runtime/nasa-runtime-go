@@ -37,7 +37,7 @@ func (s *fanoutHandlerCatalogState) observeFanoutCapacityDefer(result *FanoutCap
 	switch err {
 	case ErrSourceBusy:
 		index, reason, level = 1, "capacity", slog.LevelWarn
-	case ErrFanoutCapacityDeferClosed:
+	case ErrFanoutCapacityDeferClosed, ErrFanoutHandlerAuthority:
 		index, reason, level = 2, "closed", slog.LevelWarn
 	case ErrLayoutMismatch:
 		index, reason = 3, "layout"

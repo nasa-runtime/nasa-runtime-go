@@ -50,6 +50,12 @@ local proof, digest = values[1], values[2]
 if not proof and not digest and cursor == 0 then
     return {}
 end
+-- 只有没有扩展合同且已经发布当前序号的根才进入原生证据读取。候选本身不授予接收权。
+if not proof and not digest and cursor > tonumber(ARGV[10]) and not values[7]
+        and redis.call('HEXISTS', root, 'commitIntentDigest') == 0
+        and redis.call('HEXISTS', root, 'shardPlanDigest') == 0 then
+    return {'NATIVE_CANDIDATE'}
+end
 if not proof or not digest or proof == '' or digest == '' then
     return {'INCOMPLETE'}
 end

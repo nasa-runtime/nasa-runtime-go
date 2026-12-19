@@ -39,76 +39,6 @@ type definitionControlPlan struct {
 	revision int64
 }
 
-// 定义快照只提供期望条件，实际来源、修订、摘要与保护态必须在原暂停主体之前原子复验。
-const pauseDefinitionGuard = `
-if redis.call('EXISTS', KEYS[2]) == 0 then
-    return {'NOT_FOUND'}
-end
-if redis.call('HGET', KEYS[2], 'schedulerQualifier') ~= ARGV[3] then
-    return {'SOURCE_MISMATCH'}
-end
-if redis.call('HGET', KEYS[2], 'definitionRevision') ~= ARGV[2]
-        or redis.call('HGET', KEYS[2], 'definitionDigest') ~= ARGV[4] then
-    return {'DEFINITION_MISMATCH'}
-end
-local currentState = redis.call('HGET', KEYS[2], 'state')
-if currentState ~= 'DISABLED' and currentState ~= 'ENABLED' and currentState ~= 'PAUSED' then
-    -- 普通暂停不能将冲突或删除保护改写为随后可普通恢复的状态。
-    return {'STATE_MISMATCH'}
-end
-`
-
-// 恢复前复验完整期望条件与索引类型，避免可预见的存储拒绝发生在解除保护之后。
-const resumeDefinitionGuard = `
-if redis.call('EXISTS', KEYS[2]) == 0 then
-    return {'NOT_FOUND'}
-end
-if redis.call('HGET', KEYS[2], 'schedulerQualifier') ~= ARGV[4] then
-    return {'SOURCE_MISMATCH'}
-end
-if redis.call('HGET', KEYS[2], 'definitionRevision') ~= ARGV[3]
-        or redis.call('HGET', KEYS[2], 'definitionDigest') ~= ARGV[5] then
-    return {'DEFINITION_MISMATCH'}
-end
-local currentState = redis.call('HGET', KEYS[2], 'state')
-if currentState ~= 'DISABLED' and currentState ~= 'ENABLED' and currentState ~= 'PAUSED' then
-    -- 冲突与删除必须由各自的显式协议处理，普通恢复不能解除这些保护。
-    return {'STATE_MISMATCH'}
-end
-local scheduleType = redis.call('TYPE', KEYS[1]).ok
-if scheduleType ~= 'none' and scheduleType ~= 'zset' then
-    return {'STORAGE_MISMATCH'}
-end
-if ARGV[2] == '0' and redis.call('ZSCORE', KEYS[1], ARGV[1]) ~= false then
-    -- 无自动时刻的定义不能带着既有调度成员重新开放，也不能在此静默删除异常证据。
-    return {'STORAGE_MISMATCH'}
-end
-`
-
-// 显式冲突选择只能释放仍匹配的持久定义，索引可预见的失败必须在解除CONFLICT前拒绝。
-const resolveConflictGuard = `
-if redis.call('EXISTS', KEYS[2]) == 0 then
-    return {'NOT_FOUND'}
-end
-if redis.call('HGET', KEYS[2], 'schedulerQualifier') ~= ARGV[6] then
-    return {'SOURCE_MISMATCH'}
-end
-if redis.call('HGET', KEYS[2], 'state') ~= 'CONFLICT' then
-    return {'STATE_MISMATCH'}
-end
-if redis.call('HGET', KEYS[2], 'definitionRevision') ~= ARGV[2]
-        or redis.call('HGET', KEYS[2], 'definitionDigest') ~= ARGV[3] then
-    return {'STALE'}
-end
-local scheduleType = redis.call('TYPE', KEYS[1]).ok
-if scheduleType ~= 'none' and scheduleType ~= 'zset' then
-    return {'STORAGE_MISMATCH'}
-end
-if ARGV[5] == '0' and redis.call('ZSCORE', KEYS[1], ARGV[1]) ~= false then
-    return {'STORAGE_MISMATCH'}
-end
-`
-
 // Pause 业务作用：以原只读快照的修订与摘要为期望条件暂停定义的新自动触发，同时保留已取得的attempt责任。
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的显式管理调用。
@@ -137,7 +67,7 @@ func (l *Layout) Pause(ctx context.Context, expected *DefinitionRecord) (code De
 	}
 	return l.executeDefinitionControl(ctx, definitionControlPlan{
 		action: definitionPause,
-		script: pauseDefinitionGuard + pauseDefinitionScript,
+		script: pauseDefinitionScript,
 		keys: []string{
 			indexes.Schedule,
 			record.Definition,
@@ -174,7 +104,7 @@ func (l *Layout) Resume(
 	description := &definition.state.description
 	return l.executeDefinitionControl(ctx, definitionControlPlan{
 		action: definitionResume,
-		script: resumeDefinitionGuard + resumeDefinitionScript,
+		script: resumeDefinitionScript,
 		keys: []string{
 			registration.keys[1],
 			registration.keys[2],
@@ -212,7 +142,7 @@ func (l *Layout) ResolveConflict(
 	description := &definition.state.description
 	return l.executeDefinitionControl(ctx, definitionControlPlan{
 		action: definitionResolveConflict,
-		script: resolveConflictGuard + resolveConflictScript,
+		script: resolveConflictScript,
 		keys: []string{
 			registration.keys[1],
 			registration.keys[2],

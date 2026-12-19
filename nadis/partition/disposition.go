@@ -2,6 +2,7 @@ package partition
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -29,7 +30,7 @@ import (
 //   - *Publishing 重入用 assertOpOwns：marker 记的 op 必须 == 本 op，否则 OperationConflict
 //     （**op B 不得续作 op A 的在途转换**；command 路径据此在 producer 窗口内留 PEL）。
 //
-// 所有 Lua 脚本逐字节照搬 Rust。
+// 处置脚本按实际键布局和回执类型选择，不能混用不同的接管协议。
 
 // marker key（每分区一个）。
 func markerKey(l KeyLayout, p uint32) string { return l.Prefix + ":disposition:" + itoa(uint64(p)) }
@@ -69,99 +70,25 @@ func (o *ownerLease) hasFence() string {
 	return "1"
 }
 
-// 管理转换 owner-fenced CAS-claim Lua。逐字节照搬 Rust CLAIM_TRANSITION_FENCED_LUA。
-const claimTransitionFencedLUA = `
-if redis.call('hexists', KEYS[2], ARGV[3]) == 0 then return {'NOT_HOLDER', ''} end
-if ARGV[4] == '1' then
-    if redis.call('HGET', KEYS[3], 'state') ~= 'Ready' then return {'FENCE_NOT_READY', ''} end
-    if redis.call('HGET', KEYS[3], 'round') ~= ARGV[5] then return {'ROUND_MISMATCH', ''} end
-    if redis.call('HGET', KEYS[3], 'nonce') ~= ARGV[6] then return {'NONCE_MISMATCH', ''} end
-    if redis.call('HGET', KEYS[3], 'c:' .. ARGV[7]) ~= ARGV[8] then return {'STALE_STAMP', ''} end
-end
-local cur = redis.call('HGET', KEYS[1], 'state')
-if cur ~= ARGV[1] then return {'CONFLICT', cur or ''} end
-local v = redis.call('HINCRBY', KEYS[1], 'version', 1)
-redis.call('HSET', KEYS[1], 'state', ARGV[2], 'owner_holder', ARGV[3], 'transition_operation_id', ARGV[9])
-return {'OK', tostring(v)}
-`
+// 管理转换 owner-fenced CAS-claim Lua。
+//
+//go:embed lua/claim_transition_fenced.lua
+var claimTransitionFencedLUA string
 
-// owner/fence 只读校验 Lua。逐字节照搬 Rust VERIFY_OWNER_LUA。
-const verifyOwnerLUA = `
-if redis.call('hexists', KEYS[1], ARGV[1]) == 0 then return 'NOT_HOLDER' end
-if ARGV[2] == '1' then
-    if redis.call('HGET', KEYS[2], 'state') ~= 'Ready' then return 'FENCE_NOT_READY' end
-    if redis.call('HGET', KEYS[2], 'round') ~= ARGV[3] then return 'ROUND_MISMATCH' end
-    if redis.call('HGET', KEYS[2], 'nonce') ~= ARGV[4] then return 'NONCE_MISMATCH' end
-    if redis.call('HGET', KEYS[2], 'c:' .. ARGV[5]) ~= ARGV[6] then return 'STALE_STAMP' end
-end
-return 'OK'
-`
+// owner/fence 只读校验 Lua。
+//
+//go:embed lua/verify_owner.lua
+var verifyOwnerLUA string
 
-// fenced PARK 脚本（写前 TYPE 预检消除 WRONGTYPE 半提交）。逐字节照搬 Rust PARK_LUA。
-const parkLUA = `
--- KEYS[1]=分区锁完整key KEYS[2]=源stream KEYS[3]=quarantine KEYS[4]=marker KEYS[5]=parked索引
--- ARGV[1]=holder ARGV[2]=group ARGV[3]=park_id ARGV[4]=墙钟ms ARGV[5]=条数 n
--- ARGV[6..6+2n-1] = id1,payload1,id2,payload2,...
+// fenced PARK 脚本（写前 TYPE 预检消除 WRONGTYPE 半提交）。
+//
+//go:embed lua/park_messages.lua
+var parkLUA string
 
-local function type_bad(key, want)
-    local t = redis.call('TYPE', key)['ok']
-    return t ~= 'none' and t ~= want
-end
-if type_bad(KEYS[1], 'hash')   then return 'PRECHECK_LOCK_TYPE' end
-if type_bad(KEYS[2], 'stream') then return 'PRECHECK_STREAM_TYPE' end
-if type_bad(KEYS[3], 'hash')   then return 'PRECHECK_QUARANTINE_TYPE' end
-if type_bad(KEYS[4], 'hash')   then return 'PRECHECK_MARKER_TYPE' end
-if type_bad(KEYS[5], 'string') then return 'PRECHECK_INDEX_TYPE' end
-
-if redis.call('hexists', KEYS[1], ARGV[1]) == 0 then
-    return 'NOT_HOLDER'
-end
-
-local mstate = redis.call('HGET', KEYS[4], 'state')
-local mpark  = redis.call('HGET', KEYS[4], 'park_id')
-if mstate == 'Parked' and mpark == ARGV[3] then
-    return 1
-end
-if mstate ~= false and mstate ~= 'Resumed' and mstate ~= 'Dropped' and mstate ~= 'Dlqed' then
-    return 'PRECHECK_MARKER_STATE:' .. tostring(mstate)
-end
-
-local n = tonumber(ARGV[5])
-for i = 0, n - 1 do
-    local id = ARGV[6 + i * 2]
-    local pend = redis.call('XPENDING', KEYS[2], ARGV[2], id, id, 1)
-    if #pend == 0 then
-        return 'NOT_IN_PEL:' .. id
-    end
-end
-
-for i = 0, n - 1 do
-    redis.call('HSET', KEYS[3], tostring(i), ARGV[7 + i * 2])
-    redis.call('HSET', KEYS[3], 'id:' .. tostring(i), ARGV[6 + i * 2])
-end
-redis.call('HSET', KEYS[3], 'n', ARGV[5])
-for i = 0, n - 1 do
-    redis.call('XACK', KEYS[2], ARGV[2], ARGV[6 + i * 2])
-end
-local next_ver = 1
-if mstate == 'Resumed' or mstate == 'Dropped' or mstate == 'Dlqed' then
-    local old_ver = tonumber(redis.call('HGET', KEYS[4], 'version') or '0') or 0
-    next_ver = old_ver + 1
-    redis.call('DEL', KEYS[4])
-end
-redis.call('HSET', KEYS[4], 'state', 'Parked', 'park_id', ARGV[3], 'n', ARGV[5], 'parked_at', ARGV[4], 'version', next_ver)
-redis.call('SET', KEYS[5], ARGV[3])
-return 1
-`
-
-// liveness-takeover state-CAS 覆写 op Lua。逐字节照搬 Rust TAKEOVER_LUA。
-const takeoverLUA = `
-if redis.call('HGET', KEYS[1], 'state') == ARGV[1] then
-    redis.call('HSET', KEYS[1], 'transition_operation_id', ARGV[2])
-    return 1
-end
-return 0
-`
+// liveness-takeover state-CAS 覆写 op Lua。
+//
+//go:embed lua/takeover_transition.lua
+var takeoverLUA string
 
 // 非终态（冻结业务消费）与终态集合。
 var dispositionNonTerminal = map[string]bool{

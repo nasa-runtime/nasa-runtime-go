@@ -99,6 +99,7 @@ func (p *RuntimeProfile) NewOrdinaryNode(bindings []HandlerBinding, workers int)
 	registry.state.admission = admission
 	consumer.state.admission, consumer.state.executor.admission = admission, admission
 	maintenance.state.admission = admission
+	consumer.state.executor.maintenance = maintenance.state
 	maintenance.state.schedule.admission, maintenance.state.recovery.admission = admission, admission
 	idle := make(chan struct{})
 	close(idle)

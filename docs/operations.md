@@ -20,6 +20,7 @@
 | `GlobalCacheSnapshot()` | 槽位覆盖运行和排干；CloseCache 超时继续保留，不能用新 Init 覆盖旧工作 |
 | `LocalCache.Snapshot().Writing/WriteKeys` | 观察尚未退出的本地写入及其身份数；删除只撤销回填权，实际正文退出才归零 |
 | `ClaimedPartitions()` | 当前持有集合；空集合不能证明历史责任退出 |
+| `RuntimeNode.Snapshot()` | RedisJob 的 `Ready`、`Paused`、在途调用及待核对状态供宿主接入健康和告警 |
 | 长连接报告 | 入队/丢弃/集群发布状态，不等于远端业务 ACK |
 
 Go 没有统一指标端点、追踪 exporter 或固定进程退出码协议。宿主将这些事实投影到自己的观测系统，使用稳定且有界的标签，不把租户、payload、token 或完整 key 放入指标。
@@ -33,6 +34,12 @@ COMMIT Unknown 保留业务身份，查证实际持久事实；不直接重复�
 分区 ACK 未知会继续占批次容量并只重试确认。失权或崩溃后的重复仍可能出现，业务须去重。分区锁释放等待未完成时保持 Redis 连接可用；普通锁释放未知仍可能依赖 TTL。
 
 缓存写失败不覆盖 loader 的成功结果；观测后端 ACL、字段过期能力和回源压力。广播断连意味着可能漏失效，不以启动时订阅成功证明当前仍健康。
+
+## RedisJob 节点
+
+- 节点未就绪时，先查布局及运行参数标记，再查批量命令探测、主节点角色、Lua 策略、订阅 ACK 和首次心跳。将 `Snapshot().Ready` 接入业务就绪。`Paused` 表示正在等待恢复，独立来源故障通过 `Run` 交付监督。
+- `ErrSourceBusy` 从持久变更的连接池前置等待返回时，后续扫描可接续。旧提示先到期只结束本条提示，持续出现的独立 socket 错误应观察连接池等待、实际读写期限和节点维护状态。 [提示期限与写入结果](../nadis/job/README.md#提示期限与写入结果)
+- `Unsettled` 提示需要按原任务身份核对结果。结合 `AcceptPending`、`StartPending` 等对应入口和持久事实处理。`HeartbeatPending` 和 `CleanupPending` 分别跟踪心跳、订阅和注销层面的责任。正常停机先 `StopAdmission`，再等 `Run` 和 `Wait`，保持 Redis 客户端直至所有借用调用退出。 [运行观测](../nadis/job/README.md#运行观测)
 
 ## 停机与恢复
 

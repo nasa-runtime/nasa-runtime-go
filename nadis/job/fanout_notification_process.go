@@ -53,6 +53,7 @@ func (c *FanoutNotificationConsumer) processNotification(ctx context.Context, no
 	}
 	defer call.end(result, &err)
 	err = call.process(ctx, result)
+	result.deadline = call.nodeDeadline
 	// 底层读取可能在取消后才完整返回；保留已知回执和等待时刻，同时交付调用方已取消的结果。
 	if err == nil && ctx.Err() != nil {
 		err = ErrLayoutContext
@@ -113,11 +114,12 @@ func (s *fanoutNotificationConsumerState) reserve(notification *fanoutNotificati
 		return nil, ErrFanoutNotificationCapacity
 	}
 	call := &fanoutNotificationCall{
-		consumer:     s,
-		notification: notification,
-		worker:       worker,
-		key:          key,
-		nodeDeadline: deadline,
+		consumer:       s,
+		notification:   notification,
+		worker:         worker,
+		key:            key,
+		nodeDeadline:   deadline,
+		fromSignalLoop: signal != nil && signal.fromLoop,
 		description: FanoutNotificationPendingDescription{
 			FanoutID:        n.FanoutID,
 			WorkerName:      n.Receiver.WorkerName,
@@ -136,14 +138,22 @@ func (s *fanoutNotificationConsumerState) reserve(notification *fanoutNotificati
 // read 业务作用：按原通知的稳定坐标读取同源投影，不沿返回字段改换来源或分片。
 // 参数说明：
 // - ctx：原业务协作上下文，读取另受捕获节点窗口约束。
-// 返回：原完整类型化投影或只读失败，不承诺当前接收或执行成功。
+// 返回：原完整类型化投影或只读失败。信号循环中原提示到期时返回资格拒绝，不改变已取得的接收回执。
 func (p *fanoutNotificationCall) read(ctx context.Context) (*FanoutShardRecord, error) {
 	rpc, cancel := p.rpcContext(ctx, false)
 	defer cancel()
 	n := p.notification.description
-	return (&Layout{
+	record, err := (&Layout{
 		state: p.consumer.catalog.profile.layout,
 	}).ReadFanoutShard(rpc, n.FanoutID, n.Seq)
+	if p.fromSignalLoop {
+		// 接收前后和容量观察都沿同一个旧窗口，过期投影不能再推进持久动作。
+		err = fanoutSignalReadError(ctx, rpc, p.nodeDeadline, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return record, nil
 }
 
 // process 业务作用：只在仍相同的定向通知内推进接收、可见等待及受管业务，已经前进的记录不被重新确认。
@@ -186,6 +196,10 @@ func (p *fanoutNotificationCall) process(ctx context.Context, result *FanoutNoti
 		result.accept, err = catalog.Accept(rpc, request)
 		cancel()
 		if err != nil {
+			// Lua 在首写前裁决的到期只结束当前提示，其他确定拒绝仍保留各自的监督结果。
+			if p.fromSignalLoop && err == ErrFanoutAcceptRejected && result.accept != nil && result.accept.description.Code == "DEADLINE_EXPIRED" {
+				return ErrFanoutAcceptExpired
+			}
 			return err
 		}
 		result.description.Accepted = true
@@ -239,13 +253,18 @@ func (p *fanoutNotificationCall) process(ctx context.Context, result *FanoutNoti
 	p.stage("handler", start.state.description.IntentDigest)
 	result.execution, err = (&FanoutHandlerExecutor{
 		state: s.executor,
-	}).execute(ctx, start, p.nodeDeadline, true)
+	}).execute(ctx, start, p)
 	result.description.HandlerInvoked = result.execution.Invoked
 	if err == ErrFanoutHandlerCapacity && !result.execution.Invoked {
 		return p.deferCapacity(ctx, result)
 	}
 	if err == ErrFanoutStartRejected && result.execution.Start != nil {
 		switch start := result.execution.Start; start.description.Code {
+		case "DEADLINE_EXPIRED":
+			// 同槽脚本确认原窗口已截止，受管循环可舍弃本条提示而保留原看门依据。
+			if p.fromSignalLoop {
+				return ErrFanoutStartExpired
+			}
 		case "NOT_DUE":
 			result.description.Code = "not_due"
 			return nil

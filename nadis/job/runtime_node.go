@@ -167,6 +167,7 @@ func (p *RuntimeProfile) NewRuntimeNode(bindings []HandlerBinding, subscription 
 			return nil, errors.Join(ErrRuntimeNode, err)
 		}
 		maintenance.state.admission = admission
+		consumer.state.executor.maintenance = maintenance.state
 		maintenance.state.schedule.admission, maintenance.state.recovery.admission = admission, admission
 		s.consumer, s.dispatch, s.maintenance = consumer.state, dispatch.state, maintenance.state
 	}

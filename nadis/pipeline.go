@@ -25,6 +25,7 @@ package nadis
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"time"
 
@@ -1103,23 +1104,16 @@ func (s *Session) HDecrBy(ctx context.Context, key, field string, delta int64) T
 	return addTicket[int64](s, ctx, c)
 }
 
-// hDecrByAndDelLua —— **逐字节照搬** Rust H_DECR_BY_AND_DEL_LUA（pipeline.rs:36，本身逐字复刻 Java
-// /lua/hash_hdecriby_del.lua）：HINCRBY 负 delta 自减，余值 <= 0 则 HDEL 该 field，返回自减后余值。
-// Rust 用 "...\n\" 续行拼出该文本；这里用 Go 反引号原始字符串保持**完全相同**的换行与空格（含 if
-// 体的 4 空格缩进、各行末尾分号、Lua 单引号），保证撮合热路径在两端字节一致。
-// KEYS=[key] ARGV=[field, delta]，cluster 安全（key 经 KEYS 路由）。
-const hDecrByAndDelLua = `local k = KEYS[1];
-local hk = ARGV[1];
-local delta = tonumber(ARGV[2]) or 1;
-local v = redis.call('hincrby', k, hk, -delta);
-if v <= 0 then
-    redis.call('hdel', k, hk);
-end
-return v;`
+//go:embed lua/hash_hdecriby_del.lua
+var hDecrByAndDelLua string
 
-// HDecrByAndDel hash field 自减 delta，**余值 <= 0 则删该 field**，返回自减后余值（撮合热路径）。
-// 对照 Rust h_decr_by_and_del：EVAL hDecrByAndDelLua KEYS=[key] ARGV=[field, delta]。
-// go-redis Eval → *Cmd，extract 取 int64（Lua 的 hincrby 返回整数）。
+// HDecrByAndDel 业务作用：在同一原子操作中扣减哈希字段，余值非正时移除字段。
+// 参数说明：
+// - ctx：当前管线的执行上下文。
+// - key：目标哈希键。
+// - field：记录余额的字段。
+// - delta：有符号扣减量，取负结果必须能以 int64 表示。
+// 返回：执行后取得删除前精确余值的票据，非整数、溢出或命令失败时交付错误。
 func (s *Session) HDecrByAndDel(ctx context.Context, key, field string, delta int64) Ticket[int64] {
 	c := s.prepare(len(key)+len(field)+len(hDecrByAndDelLua)+8).Eval(ctx, hDecrByAndDelLua, []string{key}, field, delta)
 	return addTicket[int64](s, ctx, c)

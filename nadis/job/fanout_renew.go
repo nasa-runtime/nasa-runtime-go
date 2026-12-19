@@ -96,6 +96,7 @@ func (c *FanoutHandlerCatalog) renewFanout(ctx context.Context, request *FanoutR
 		completed = true
 		return nil, err
 	}
+	script, keys, args := nativeClaimPacket(renewFanoutShardScript, keys, args, r.native)
 	if err = layoutCallContext(ctx); err != nil {
 		completed = true
 		return nil, err
@@ -111,7 +112,7 @@ func (c *FanoutHandlerCatalog) renewFanout(ctx context.Context, request *FanoutR
 		completed = true
 		return nil, ErrFanoutRenewClosed
 	}
-	raw, commandErr := s.layout.source.client.Eval(ctx, renewFanoutShardScript, keys, args...).Result()
+	raw, commandErr := s.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if commandErr != nil {
 		err = ErrFanoutRenewUnknown
 	} else {

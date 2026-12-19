@@ -63,7 +63,7 @@ func (c *FanoutHandlerCatalog) start(ctx context.Context, request *FanoutStartRe
 	}
 	s := c.state.profile
 	if err := layoutCallContext(ctx); err != nil {
-		return nil, err
+		return nil, fanoutSignalPreflightError(ctx, err)
 	}
 	plan, planErr := s.fanoutSnapshotPlan(&ExecutorDeclaration{
 		state: r.notification.receiver,
@@ -147,30 +147,35 @@ func (c *FanoutHandlerCatalog) start(ctx context.Context, request *FanoutStartRe
 	budget := deadline.Sub(started).Milliseconds()
 	if err = s.readFanoutDeliveryMarkers(ctx); err != nil {
 		completed = true
-		return nil, err
+		return nil, fanoutSignalPreflightError(ctx, err)
 	}
-	proof, readErr := s.readFanoutDeliveryRootProof(ctx, r)
+	proof, readErr := s.readFanoutDeliveryRootProof(ctx, r, true)
 	if readErr != nil || proof == nil {
 		completed = true
 		if readErr == ErrLayoutContext {
-			return nil, readErr
+			return nil, fanoutSignalPreflightError(ctx, readErr)
 		}
 		return nil, ErrFanoutStartVerification
 	}
 	root, rootErr := s.verifyFanoutAcceptOrdinary(ctx, r, proof)
 	if rootErr != nil {
 		completed = true
-		return nil, rootErr
+		// 普通根明确结束等待窗口时，本次受管提示已经没有领取依据。其它根拒绝仍由节点监督处理。
+		if _, managed := ctx.Value(fanoutSignalWindowKey{}).(fanoutSignalWindow); managed &&
+			rootErr == ErrFanoutAcceptRootRejected && root.description.Root.Code == FanoutRootWaitingDeadlineExpired {
+			return nil, ErrFanoutStartExpired
+		}
+		return nil, fanoutSignalPreflightError(ctx, rootErr)
 	}
 	target, targetErr := s.verifyFanoutAcceptTarget(ctx, r, plan)
 	if targetErr != nil {
 		completed = true
-		return nil, targetErr
+		return nil, fanoutSignalPreflightError(ctx, targetErr)
 	}
-	material, materialErr := s.readFanoutStartMaterial(ctx, r, plan)
+	material, materialErr := s.readFanoutCurrentMaterial(ctx, r, plan, true, proof.native)
 	if materialErr != nil {
 		completed = true
-		return nil, materialErr
+		return nil, fanoutSignalPreflightError(ctx, materialErr)
 	}
 	if err = s.bindFanoutAcceptRootMaterial(r, proof, material); err != nil {
 		completed = true
@@ -183,6 +188,10 @@ func (c *FanoutHandlerCatalog) start(ctx context.Context, request *FanoutStartRe
 		completed = true
 		return nil, packetErr
 	}
+	if err = layoutCallContext(ctx); err != nil {
+		completed = true
+		return nil, fanoutSignalPreflightError(ctx, err)
+	}
 	if usable <= 0 || time.Since(started) >= time.Duration(usable)*time.Millisecond {
 		completed = true
 		return nil, ErrFanoutStartExpired
@@ -191,13 +200,20 @@ func (c *FanoutHandlerCatalog) start(ctx context.Context, request *FanoutStartRe
 	defer cancel()
 	if err = layoutCallContext(rpc); err != nil {
 		completed = true
-		return nil, err
+		return nil, fanoutFiniteWriteRefusal(ctx, err, ErrFanoutStartExpired)
 	}
+	handlerCall, _ := rpc.Value(fanoutHandlerWorkKey{}).(*fanoutHandlerCall)
+	write := fanoutWriteAttempt{
+		ctx:     rpc,
+		handler: handlerCall,
+		managed: handlerCall != nil && handlerCall.fromSignalLoop,
+	}
+	sendDeadline, _ := rpc.Deadline()
 	common.mu.Lock()
 	control.mu.Lock()
 	closed := common.stopped || control.stopped || c.state.registry.admission.closed()
 	if !closed {
-		sent = true
+		sent = authorizeFanoutHandlerStart(handlerCall, sendDeadline, &write)
 	}
 	control.mu.Unlock()
 	common.mu.Unlock()
@@ -206,16 +222,34 @@ func (c *FanoutHandlerCatalog) start(ctx context.Context, request *FanoutStartRe
 		completed = true
 		return nil, ErrFanoutStartClosed
 	}
-	authorizeFanoutHandlerStart(ctx)
+	if !sent {
+		completed = true
+		if err := layoutCallContext(rpc); err != nil {
+			return nil, fanoutFiniteWriteRefusal(ctx, err, ErrFanoutStartExpired)
+		}
+		return nil, ErrFanoutHandlerAuthority
+	}
 	script := startFanoutShardScript
 	if reassigned {
 		script = startReassignedFanoutShardScript
 	}
-	raw, writeErr := s.layout.source.client.Eval(rpc, script, keys, args...).Result()
-	if writeErr != nil {
+	script, keys, args = nativeClaimPacket(script, keys, args, proof.native)
+	raw, writeErr := write.eval(s.layout.source.client, script, keys, args)
+	switch refusal := write.refusal(writeErr); {
+	case refusal != nil:
+		// 未开始编码该领取命令，撤下本次持久责任，原分片继续沿用已确认的接收事实。
+		sent = false
+		if handlerCall != nil {
+			handlerCall.claimed = false
+		}
+		err = fanoutFiniteWriteRefusal(ctx, refusal, ErrFanoutStartExpired)
+	case writeErr != nil:
 		err = ErrFanoutStartUnknown
-	} else {
+	default:
 		result, err = parseFanoutStartReply(raw, startRequest, material, root, target, budget)
+		if err == nil {
+			result.native = proof.native
+		}
 	}
 	completed = true
 	return result, err

@@ -73,6 +73,11 @@ func (r *FanoutReceiptRetrier) Retry(ctx context.Context, request *FanoutReceipt
 		}
 		return nil, err
 	}
+	script := retryFanoutReceiptScript
+	if intent.description.AssignmentEpoch > 0 {
+		script = retryReassignedFanoutReceiptScript
+	}
+	script, keys, args = s.profile.fanoutMaintenancePacket(ctx, intent.description.FanoutID, keys[3], script, keys, args)
 	if err = layoutCallContext(ctx); err != nil {
 		completed = true
 		return nil, err
@@ -87,10 +92,6 @@ func (r *FanoutReceiptRetrier) Retry(ctx context.Context, request *FanoutReceipt
 	if closed {
 		completed = true
 		return nil, ErrFanoutReceiptRetryClosed
-	}
-	script := retryFanoutReceiptScript
-	if intent.description.AssignmentEpoch > 0 {
-		script = retryReassignedFanoutReceiptScript
 	}
 	raw, commandErr := s.profile.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if commandErr != nil {

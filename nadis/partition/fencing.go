@@ -2,6 +2,7 @@ package partition
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"strconv"
 	"time"
@@ -59,73 +60,31 @@ func fmtFenceToken(n uint64) string {
 	return string(buf)
 }
 
-// token 匹配才 DEL 的释放 Lua（防误删新 owner 的 lease）。逐字节照搬 Rust RELEASE_OWNER_LUA。
-const releaseOwnerLUA = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
-return 0
-`
+// token 匹配才 DEL 的释放 Lua（防误删新 owner 的 lease）。
+//
+//go:embed lua/release_owner.lua
+var releaseOwnerLUA string
 
-// per-tag init Lua（v3.8 五规则）。逐字节照搬 Rust TAG_INIT_LUA。
-const tagInitLUA = `
-local state = redis.call('HGET', KEYS[1], 'state')
-local round = tonumber(redis.call('HGET', KEYS[1], 'round') or '0')
-local input = tonumber(ARGV[1])
-if state == false then
-    redis.call('HSET', KEYS[1], 'state', 'Initializing', 'round', ARGV[1], 'epoch', ARGV[2])
-    return 'OK'
-end
-if round == input then
-    if redis.call('HGET', KEYS[1], 'epoch') == false then return 'CORRUPT' end
-    return 'OK'
-end
-if round > input then return 'REJECT_OLD_OWNER' end
-if state == 'Initializing' then
-    local keys = redis.call('HKEYS', KEYS[1])
-    for _, k in ipairs(keys) do
-        if string.sub(k, 1, 2) == 'c:' then return 'REJECT_HAS_COUNTERS' end
-    end
-    redis.call('DEL', KEYS[1])
-    redis.call('HSET', KEYS[1], 'state', 'Initializing', 'round', ARGV[1], 'epoch', ARGV[2])
-    return 'OK'
-end
-return 'REJECT_READY'
-`
+// 初始化前验证轮次和 epoch，禁止旧轮次重置当前任期。
+//
+//go:embed lua/tag_init.lua
+var tagInitLUA string
 
-// per-tag activate Lua（同 round 才激活；写 nonce；幂等）。逐字节照搬 Rust TAG_ACTIVATE_LUA。
-const tagActivateLUA = `
-local round = redis.call('HGET', KEYS[1], 'round')
-if round ~= ARGV[1] then return 'ROUND_MISMATCH' end
-redis.call('HSET', KEYS[1], 'state', 'Ready', 'nonce', ARGV[2])
-return 'OK'
-`
+// per-tag activate Lua（同 round 才激活；写 nonce；幂等）。
+//
+//go:embed lua/tag_activate.lua
+var tagActivateLUA string
 
 // acquire stamp Lua：校验 Ready+round+nonce → HINCRBY c:{p} → 返回 {epoch, counter}。
-// 逐字节照搬 Rust ACQUIRE_STAMP_LUA。
-const acquireStampLUA = `
-if redis.call('HGET', KEYS[1], 'state') ~= 'Ready' then return {'FENCE_NOT_READY'} end
-if redis.call('HGET', KEYS[1], 'round') ~= ARGV[1] then return {'ROUND_MISMATCH'} end
-if redis.call('HGET', KEYS[1], 'nonce') ~= ARGV[2] then return {'NONCE_MISMATCH'} end
-local c = redis.call('HINCRBY', KEYS[1], 'c:' .. ARGV[3], 1)
-local epoch = redis.call('HGET', KEYS[1], 'epoch')
-return {'OK', epoch, tostring(c)}
-`
+//
+//go:embed lua/acquire_stamp.lua
+var acquireStampLUA string
 
-// V2 fenced ACK Lua：holder + fence 三元组 + 任期 counter 全部原子校验后才 XACK。
-// KEYS=[锁key, stream, fence]；ARGV=[holder, group, round, nonce, p, my_counter, id...]
-// 逐字节照搬 Rust FENCED_ACK_LUA。
-const fencedAckLUA = `
-if redis.call('hexists', KEYS[1], ARGV[1]) == 0 then return 'NOT_HOLDER' end
-if redis.call('HGET', KEYS[3], 'state') ~= 'Ready' then return 'FENCE_NOT_READY' end
-if redis.call('HGET', KEYS[3], 'round') ~= ARGV[3] then return 'ROUND_MISMATCH' end
-if redis.call('HGET', KEYS[3], 'nonce') ~= ARGV[4] then return 'NONCE_MISMATCH' end
-local cur = redis.call('HGET', KEYS[3], 'c:' .. ARGV[5])
-if cur ~= ARGV[6] then return 'STALE_STAMP' end
-local n = 0
-for i = 7, #ARGV do
-    n = n + redis.call('XACK', KEYS[2], ARGV[2], ARGV[i])
-end
-return n
-`
+// 同时校验持有者、轮次、nonce、epoch 和任期计数，避免跨代确认。
+// KEYS=[锁key, stream, fence]；ARGV=[holder, group, round, nonce, p, my_counter, epoch, id...]
+//
+//go:embed lua/fenced_ack.lua
+var fencedAckLUA string
 
 // fencingStamp 任期凭据（scope = 分区；对照 Rust FencingStamp）。
 type fencingStamp struct {
@@ -391,9 +350,20 @@ type fencedAckResult struct {
 	reason   string // rejected 时的拒绝标签
 }
 
-// fencedAck V2 原子 fenced ACK（worker 专用）：单 Lua 校验 holder+fence+任期后 XACK。
+// fencedAck 业务作用：在同一槽内核对持有者、启动轮次、任期与计数后确认消息。
+// 参数说明：
+// - ctx：当前确认操作的截止与取消信号。
+// - client：承载锁、凭据与消息的 Redis 客户端。
+// - l：冻结的分区键布局和消费组。
+// - meta：本次启动的轮次及随机标识。
+// - stamp：领取分区时取得的 epoch 和计数。
+// - lockFull：分区锁的完整键。
+// - holder：当前持有者标识。
+// - ids：本批待确认消息。
+// 返回：成功时交付确认数量，失权时保留拒绝原因，传输异常时交付错误。
 func fencedAck(ctx context.Context, client redis.UniversalClient, l KeyLayout, meta *fenceMeta, stamp *fencingStamp, lockFull, holder string, ids []string) (fencedAckResult, error) {
-	args := []interface{}{holder, l.Group(), meta.round, meta.nonce, stamp.p, stamp.counter}
+	// 计数可在新 epoch 重复，缺少原 epoch 会使旧执行器确认新任期的消息。
+	args := []interface{}{holder, l.Group(), meta.round, meta.nonce, stamp.p, stamp.counter, stamp.epoch}
 	for _, id := range ids {
 		args = append(args, id)
 	}
@@ -406,8 +376,14 @@ func fencedAck(ctx context.Context, client redis.UniversalClient, l KeyLayout, m
 	case int64:
 		return fencedAckResult{acked: v}, nil
 	case string:
-		return fencedAckResult{rejected: true, reason: v}, nil
+		return fencedAckResult{
+			rejected: true,
+			reason:   v,
+		}, nil
 	default:
-		return fencedAckResult{rejected: true, reason: asString(res)}, nil
+		return fencedAckResult{
+			rejected: true,
+			reason:   asString(res),
+		}, nil
 	}
 }

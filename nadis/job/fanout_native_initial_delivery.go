@@ -14,11 +14,13 @@ var readNativeFanoutInitialDeliveryScript string
 var nativeFanoutInitialWaitScript string
 
 type nativeInitialDeliveryObservation struct {
-	description FanoutInitialDeliveryWindowDescription
-	origin      string
-	keys        []string
-	arguments   []any
-	started     time.Time
+	expectedState string
+	root          FanoutRootRecordDescription
+	description   FanoutInitialDeliveryWindowDescription
+	origin        string
+	keys          []string
+	arguments     []any
+	started       time.Time
 }
 
 // ReadNativeFanoutInitialDeliveryWindow 业务作用：读取以共同原生合同建立的原冻结快照、已发范围与下一首投批次。
@@ -157,6 +159,7 @@ func (s *runtimeProfileState) readNativeFanoutInitialBucket(ctx context.Context,
 	if err != nil || observation == nil {
 		return nil, err
 	}
+	observation.root = root
 	observation.keys, observation.arguments, observation.started = keys, args, started
 	return observation, nil
 }

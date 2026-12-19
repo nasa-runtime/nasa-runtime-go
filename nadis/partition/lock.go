@@ -2,6 +2,7 @@ package partition
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"sync"
 	"time"
@@ -141,32 +142,19 @@ const (
 
 // 抢锁 Lua：HASH key 不存在或 field==holder 才可持有（可重入到同 holder），SET field=now + PEXPIRE。
 // 返回 1=持有；0=他人持有。
-const lockAcquireLUA = `
-local n = redis.call('HLEN', KEYS[1])
-if n == 0 or redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
-    redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
-    redis.call('PEXPIRE', KEYS[1], ARGV[3])
-    return 1
-end
-return 0
-`
+//
+//go:embed lua/lock_acquire.lua
+var lockAcquireLUA string
 
 // 续租 Lua：仍是本 holder 才续 PEXPIRE，返回 1；否则 0（已丢锁）。
-const lockRenewLUA = `
-if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
-    redis.call('PEXPIRE', KEYS[1], ARGV[2])
-    return 1
-end
-return 0
-`
+//
+//go:embed lua/lock_renew.lua
+var lockRenewLUA string
 
 // 释放 Lua：holder 匹配才 DEL field（field 删空后 HASH 自动消失）。
-const lockReleaseLUA = `
-if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
-    return redis.call('HDEL', KEYS[1], ARGV[1])
-end
-return 0
-`
+//
+//go:embed lua/lock_release.lua
+var lockReleaseLUA string
 
 // redisLock 复用宿主 Redis 来源，本身不关闭 client。
 type redisLock struct {

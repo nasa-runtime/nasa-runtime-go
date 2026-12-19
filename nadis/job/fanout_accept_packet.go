@@ -120,6 +120,15 @@ func (s *runtimeProfileState) fanoutCurrentPacket(request *fanoutAcceptRequestSt
 	for i, name := range []string{"fanoutReceiptTimeoutMs", "fanoutReceiptMaxRetries", "failurePolicy", "shardPlanDigest", "shardPlanPayloadBytes", "deliveryPlanIntentDigest"} {
 		rootFields[name] = material.rootFields[i]
 	}
+	if o := proof.native; o != nil {
+		// 原生提交使用冻结快照与提交事件。扩展控制字段必须缺席，由原子复验再次确认。
+		for _, name := range []string{"rootPrepareIntentDigest", "beginIntentDigest", "commitIntentDigest", "shardPlanDigest",
+			"createTimeoutMs", "shardPlanBatchSize", "shardPlanBatchCount", "shardPlanPayloadBytes", "deliveryPlanIntentDigest"} {
+			delete(rootFields, name)
+		}
+		rootFields["rootJobName"] = o.root.RootJobName
+		rootFields["createDeadlineAt"] = strconv.FormatInt(o.root.CreateDeadlineAt, 10)
+	}
 	shardFields := map[string]string{
 		"fanoutId":                n.FanoutID,
 		"rootRunId":               d.RootRunID,
@@ -173,6 +182,9 @@ func (s *runtimeProfileState) fanoutCurrentPacket(request *fanoutAcceptRequestSt
 		ShardRunID:       n.ShardRunID,
 		ProofBudget:      budget,
 		Drift:            s.description.Config.ClockDriftAllowanceMillis,
+	}
+	if material.retryAt > 0 {
+		packet.Shard["retryNotBefore"] = strconv.FormatInt(material.retryAt, 10)
 	}
 	if starting != nil {
 		packet.Starting = true

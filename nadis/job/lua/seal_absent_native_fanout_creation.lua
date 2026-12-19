@@ -66,23 +66,49 @@ if kind == 'hash' and not sealed and not oldTimeout and redis.call('HEXISTS', ro
     -- 真实桶或其它原因的原缺席保护已经赢得该坐标，当前删除或超时不能覆盖已知责任。
     return {'EXISTS'}
 end
+local indexes = {}
 for i = 2, 6 do
     local indexType = redis.call('TYPE', KEYS[i]).ok
     if indexType ~= 'none' and indexType ~= 'zset' then
         return {'RECORD'}
     end
+    -- 同一原子脚本中缺席的索引不会新增成员，共用桶内已存在的索引仍须逐项核对。
+    if i >= 4 and indexType == 'zset' then
+        indexes[#indexes + 1] = KEYS[i]
+    end
 end
 if (kind == 'none' and redis.call('ZSCORE', watch, ARGV[1])) or redis.call('ZSCORE', gc, ARGV[1]) then
     return {'RECORD'}
 end
-for offset = 0, total - 1 do
-    if redis.call('EXISTS', KEYS[7 + offset]) ~= 0 then
+-- 有界批次限制 Lua 栈与跨线程调度开销。全范围物理键和三类索引均为空才允许落下屏障。
+local batch = 128
+for first = 0, total - 1, batch do
+    local last = math.min(first + batch - 1, total - 1)
+    if redis.call('EXISTS', unpack(KEYS, 7 + first, 7 + last)) ~= 0 then
         return {'UNSETTLED'}
     end
-    local member = ARGV[1] .. ':' .. tostring(offset)
-    for i = 4, 6 do
-        if redis.call('ZSCORE', KEYS[i], member) then
-            return {'UNSETTLED'}
+    if #indexes > 0 then
+        local members = {}
+        for offset = first, last do
+            members[#members + 1] = ARGV[1] .. ':' .. tostring(offset)
+        end
+        for _, index in ipairs(indexes) do
+            local scores = redis.pcall('ZMSCORE', index, unpack(members))
+            if scores.err then
+                -- 兼容仅开放 ZSCORE 的后端，批量读取失败不能作为缺席证据。
+                for _, member in ipairs(members) do
+                    if redis.call('ZSCORE', index, member) then
+                        return {'UNSETTLED'}
+                    end
+                end
+            else
+                -- 缺项与零分都不能证明所有成员缺席。
+                for pos = 1, #members do
+                    if scores[pos] ~= false then
+                        return {'UNSETTLED'}
+                    end
+                end
+            end
         end
     end
 end

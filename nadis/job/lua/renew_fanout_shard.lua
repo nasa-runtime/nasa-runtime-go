@@ -111,12 +111,22 @@ if not total or total > 1024 or not seq or seq >= total or not attempt or attemp
         or field(shard, 'shardIndex', #ARGV[8]) ~= ARGV[8] then
     return {failure or 'LIMIT'}
 end
+local nativeClaim = false
+if nativeClaim and (nativeClaim.root ~= root or nativeClaim.keys[5 + 2 * seq] ~= shard
+        or redis.call('HEXISTS', shard, 'shardPlanDigest') ~= 0
+        or redis.call('HEXISTS', shard, 'shardBatchDigest') ~= 0) then
+    return {'IDENTITY_MISMATCH'}
+end
 local fields = {'fanoutId', 'rootRunId', 'schedulerQualifier', 'protocolVersion', 'snapshotId',
     'workerName', 'contractRevision', 'schemaId', 'wireCodec', 'shardIndex', 'shardTotal', 'seq',
     'executionKey', 'targetNodeIdentity', 'targetStartupId', 'targetHeartbeatRevision', 'originExecutorId',
     'parameterPayload', 'state', 'attempt', 'assignmentEpoch', 'assignmentCount', 'receiptRetryCount',
-    'readyWakeupCount', 'shardPlanDigest', 'shardBatchDigest', 'inboxMessageId', 'receiptDeadlineAt',
+    'readyWakeupCount', 'inboxMessageId', 'receiptDeadlineAt',
     'receivedByExecutorId', 'receivedAt', 'startVisibleAt', 'attemptToken', 'owner', 'startedAt', 'leaseUntil'}
+if not nativeClaim then
+    fields[#fields + 1] = 'shardPlanDigest'
+    fields[#fields + 1] = 'shardBatchDigest'
+end
 -- 固定字段存在性与数量共同封闭字段集合；参数只检查存在，不读取、复制或重新解释业务正文。
 for _, name in ipairs(fields) do
     if redis.call('HEXISTS', shard, name) ~= 1 then

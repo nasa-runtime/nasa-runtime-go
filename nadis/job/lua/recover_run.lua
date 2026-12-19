@@ -1,3 +1,5 @@
+-- 固定延迟的补跑保留 MISFIRE 身份，派发时同样移除了调度成员。终态须按同修订且仍启用的
+-- FIXED_DELAY 定义重挂后继，手工触发和其它调度类型的补跑均不能改写该锚点。
 -- 业务作用：仅在原来源及当前冻结策略内恢复已到期的普通Run，撤旧owner后推进共同重试、终态及有界串行交接。
 -- KEYS前九项和ARGV前十项沿普通恢复合同；额外键为fences，后九参数为来源、协议、当前定义修订/摘要、重试基数、调度类型、间隔、分片及触发角色。
 -- 返回STALE、{NOT_DUE,leaseUntil}、固定单项拒绝或{OK,nextState,redisNow,wakeDelayMs}；不执行Handler或停止远端业务。
@@ -217,7 +219,7 @@ for _, duration in ipairs({tonumber(ARGV[4]), tonumber(ARGV[5]), interval}) do
         return {'CLOCK_MISMATCH'}
     end
 end
-if not retry and trigger == 'FIXED_DELAY' and jobState == 'ENABLED' and scheduleType == 'FIXED_DELAY'
+if not retry and (trigger == 'FIXED_DELAY' or trigger == 'MISFIRE') and jobState == 'ENABLED' and scheduleType == 'FIXED_DELAY'
         and runRevision == currentRevision then
     if interval <= 0 or not text(KEYS[1], 'logicalFireAt', 16) then
         return {'STORAGE_MISMATCH'}
@@ -351,7 +353,8 @@ else
     -- 固定延迟重排前必须复验定义未换代：Run 携带的 definitionRevision 与当前定义相等、
     -- 定义仍为 ENABLED 且仍声明 FIXED_DELAY。缺任一条件时，旧执行实例会取得新定义的调度写权，
     -- 把已改为 FIXED_RATE/CRON 的定义拉回旧固定延迟节奏，覆盖新修订已计算的调度时刻。
-    if redis.call('HGET', KEYS[1], 'triggerType') == 'FIXED_DELAY'
+    local terminalTrigger = redis.call('HGET', KEYS[1], 'triggerType')
+    if (terminalTrigger == 'FIXED_DELAY' or terminalTrigger == 'MISFIRE')
             and redis.call('HGET', KEYS[8], 'state') == 'ENABLED'
             and redis.call('HGET', KEYS[8], 'scheduleType') == 'FIXED_DELAY'
             and redis.call('HGET', KEYS[1], 'definitionRevision') == redis.call('HGET', KEYS[8], 'definitionRevision') then

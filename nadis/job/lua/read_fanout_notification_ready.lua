@@ -111,6 +111,17 @@ end
 if now >= committed + wait or visible >= committed + wait then
     return {'STALE'}
 end
+-- 原生重试的通知分数可以晚于业务退避。这里只给出再次领取的提示，最终持权仍须复验同一原生提交与截止。
+if ARGV[5] == '0' and redis.call('HEXISTS', KEYS[3], 'commitIntentDigest') == 0
+        and redis.call('HEXISTS', KEYS[1], 'capacityDeferredAt') == 0 then
+    local retryAt = integer(field(KEYS[1], 'retryNotBefore', 16), false)
+    if retryAt and retryAt <= visible and field(KEYS[1], 'resultCode', 5) == 'RETRY' then
+        visible = retryAt
+    elseif field(KEYS[1], 'attempt', 16) == '0' and redis.call('HEXISTS', KEYS[3], 'deliveryRootProof') == 0 then
+        -- 首投提示可立即唤起领取复验。此处不授予执行权，最终请求仍须确认整个原生批次以及原收件。
+        visible = math.min(visible, now)
+    end
+end
 local code = 'READY'
 if visible > now then
     code = 'WAIT'

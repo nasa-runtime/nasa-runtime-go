@@ -10,7 +10,7 @@ Go 组件把资源装配、业务受理、真实执行与关闭责任分开：�
 | --- | --- |
 | 应用 | napp 冻结依赖图、共享 Gate、命名资源、配置来源合同、候选准备与安装发布、文件来源自动驱动、有效材料跟踪和反向关闭 |
 | 执行 | nabudget 限定时间/容量，napart.Runner 串行分区，nasched 决定触发 |
-| 持久边界 | natx 管理本地 SQL 事务；nadis/partition 管理 Redis 消费确认 |
+| 持久边界 | natx 管理本地 SQL 事务，nadis/partition 管理 Redis 消费确认，nadis/job 管理持久任务和执行租约 |
 | 接入与性能 | naweb、naws、cacheable、hystrix；能力需分别显式装配 |
 | 基础工具 | nabase、nanum、nalog、ncrypto、naimg、naobject |
 | 跨服务流程 | nasaga-runtime 是已有协调服务的 HTTP client，不是 Go 协调器或参与方 |
@@ -32,6 +32,12 @@ Prepare 获取和探测资源，Start 可启动等待准入的循环。一个组
 Runner 的成功受理、业务正文返回、远端提交和调用者收到响应是不同事实。请求取消只能缩短等待或向正文传递取消，不证明副作用未发生。容量覆盖排队与实际执行；远端协议若需要结果查证，继续保留原业务身份。
 
 本地 Runner 的顺序域是固定分区，多个 key 可能同分区；Redis 消费还有持有任期、分桶与 ACK 边界，不能套用相同顺序口径。定时任务只产生受理尝试，不构成持久调度。
+
+## RedisJob 运行架构
+
+普通任务经调度分片和 Worker Stream 进入执行节点。Fanout 创建从兼容执行器快照建立分片和定向 inbox。节点先确认持久接收，再通过本地容量、当前分派和 Redis 租约取得执行业务的资格。普通与 Fanout 角色可共用同一节点的登记、心跳和总容量。持久回执、Ready、根等待和租约索引由有界扫描接续，通知只提供定位。
+
+原提示到期时保留已确认接收，独立来源故障交由监督。可能已发出的写入若无完整结果，原待核对账继续保留。宿主负责定义、Fanout 创建和外部客户端，Handler 对下游副作用使用业务幂等及下游认可的 fencing。 [接入、结果与排干](../nadis/job/README.md#运行架构与适用边界)
 
 ## 出站HTTP与服务发现
 

@@ -21,7 +21,7 @@ type handlerExecutionGuard struct {
 // execute 业务作用：在既有本地责任内顺序推进领取、冻结载荷、同步业务和唯一持久出口。
 // 参数说明：
 // - ctx：宿主原业务取消上下文，不把取消转换为业务已退出。
-// 返回：已知事实及固定错误；任何已领取但未确认完成的分支均保留待核对责任。
+// 返回：已知完成后仅向所属节点提示原分片复查，返回已知事实及固定错误；任何已领取但未确认完成的分支均保留待核对责任。
 func (c *handlerCall) execute(ctx context.Context) (result HandlerExecutionResult, err error) {
 	p := &RuntimeProfile{state: c.executor.catalog.profile}
 	c.owner, err = p.NewRunAttempt(&RunStartRequest{state: c.request})
@@ -144,6 +144,15 @@ func (c *handlerCall) execute(ctx context.Context) (result HandlerExecutionResul
 		return result, err
 	}
 	c.claimed = false
+	// 仅在原持权完成得到完整回执后通知本节点。固定延迟的后继也由完成脚本建立，
+	// 它可与串行交接同时出现，必须重新读取 Redis，不能把提示直接当成投递权。
+	if loop := c.executor.maintenance; loop != nil {
+		receipt := result.Finish.description
+		definition := c.request.declaration.definition.description
+		if receipt.WakeDelayMillis >= 0 || definition.ScheduleType == ScheduleFixedDelay {
+			loop.hintCompletion(c.request.description.Shard)
+		}
+	}
 	if invocationErr == nil && cause == nil {
 		for _, kind := range []int{5, 6, 7, 9} {
 			c.executor.recoverHandlerEvent(kind)

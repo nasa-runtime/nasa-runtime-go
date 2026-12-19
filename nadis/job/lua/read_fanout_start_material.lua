@@ -61,4 +61,10 @@ if shard[14] ~= '0' then
     end
     material[8] = redis.call('HGET', KEYS[2], name) or ''
 end
+if shard[14] == '0' and redis.call('HEXISTS', KEYS[1], 'retryNotBefore') == 1 then
+    if redis.call('HSTRLEN', KEYS[1], 'retryNotBefore') > 16 then
+        return {'LIMIT'}
+    end
+    material[8] = redis.call('HGET', KEYS[1], 'retryNotBefore')
+end
 return material

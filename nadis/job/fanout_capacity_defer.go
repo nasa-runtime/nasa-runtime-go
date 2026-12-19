@@ -24,7 +24,7 @@ var deferReassignedFanoutCapacityScript = strings.Replace(deferFanoutCapacityScr
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的总调用，真实I/O、解释和日志退出前不归还Source或Active。
 // - request：本catalog同私有来源、完整配置及精确原声明形成的CONTINUE容量请求。
-// 返回：完整延后时刻、容量超窗证据或封闭确定拒绝；发送后不明确结局先关闭新准入并独立留账。宿主须先确认本地接收准入仍开放且确为本地容量不足；本入口不登记、续心跳或证明持续在线，不重放、重开容量窗口、取得执行权、重分配或调用Handler。
+// 返回：完整延后时刻、容量超窗证据或确定拒绝。原提示到期、准入关闭或连接池等待超时均可确定未写入；可能已发送的异常关闭新准入并独立留账。本入口不重开容量窗口、不授予执行权。
 func (c *FanoutHandlerCatalog) DeferForCapacity(ctx context.Context, request *FanoutCapacityDeferRequest) (result *FanoutCapacityDeferResult, err error) {
 	if c == nil || c.state == nil {
 		return nil, ErrFanoutHandlerCatalog
@@ -34,7 +34,7 @@ func (c *FanoutHandlerCatalog) DeferForCapacity(ctx context.Context, request *Fa
 		return nil, ErrFanoutCapacityDeferRequest
 	}
 	if err := layoutCallContext(ctx); err != nil {
-		return nil, err
+		return nil, fanoutSignalPreflightError(ctx, err)
 	}
 	r := request.state
 	s := c.state.profile
@@ -84,34 +84,39 @@ func (c *FanoutHandlerCatalog) DeferForCapacity(ctx context.Context, request *Fa
 	}()
 	if err = s.readFanoutDeliveryMarkers(ctx); err != nil {
 		completed = true
-		return nil, err
+		return nil, fanoutSignalPreflightError(ctx, err)
 	}
 	rootAttempt, refusal, identityErr := s.readFanoutCapacityRootIdentity(ctx, r)
 	if identityErr != nil {
 		completed = true
-		return refusal, identityErr
+		return refusal, fanoutSignalPreflightError(ctx, identityErr)
 	}
 	keys, args, err := s.fanoutCapacityDeferPacket(r, rootAttempt)
 	if err != nil {
 		completed = true
 		return nil, err
 	}
+	script := deferFanoutCapacityScript
+	if r.description.AssignmentEpoch > 0 {
+		script = deferReassignedFanoutCapacityScript
+	}
+	script, keys, args = s.fanoutMaintenancePacket(ctx, r.description.FanoutID, keys[2], script, keys, args)
 	if err = layoutCallContext(ctx); err != nil {
 		completed = true
-		return nil, err
+		return nil, fanoutSignalPreflightError(ctx, err)
 	}
 	// 通知窗口先授权本次意图，Raw随后复验共同保护；不在共同锁内取得通知锁，避免停止和业务准入形成锁环。
-	notificationCall, allowed := prepareFanoutNotificationWrite(ctx, "capacity", r.description.IntentDigest)
-	if !allowed {
+	notificationCall, admissionErr := prepareFanoutNotificationWrite(ctx, "capacity", r.description.IntentDigest)
+	if admissionErr != nil {
 		completed = true
-		return nil, ErrFanoutCapacityDeferClosed
+		if admissionErr == ErrFanoutNotificationAdmission {
+			return nil, ErrFanoutCapacityDeferClosed
+		}
+		return nil, admissionErr
 	}
 	common.mu.Lock()
 	control.mu.Lock()
 	closed = common.stopped || control.stopped || c.state.registry.admission.closed()
-	if !closed {
-		sent = true
-	}
 	control.mu.Unlock()
 	common.mu.Unlock()
 	// 停止和发送授权按同一顺序串行化；已授权调用保留真实事实，不沿停止分支假装未发送。
@@ -119,16 +124,30 @@ func (c *FanoutHandlerCatalog) DeferForCapacity(ctx context.Context, request *Fa
 		completed = true
 		return nil, ErrFanoutCapacityDeferClosed
 	}
-	recordFanoutNotificationSend(notificationCall, "capacity")
-	script := deferFanoutCapacityScript
-	if r.description.AssignmentEpoch > 0 {
-		script = deferReassignedFanoutCapacityScript
+	// 最终登记等锁期间仍消耗原窗口，只有复验通过的调用才能提交容量变更并承担未决。
+	if err = recordFanoutNotificationSend(ctx, notificationCall, "capacity"); err != nil {
+		completed = true
+		if err == ErrFanoutNotificationAdmission {
+			return nil, ErrFanoutCapacityDeferClosed
+		}
+		return nil, fanoutSignalPreflightError(ctx, err)
 	}
-	raw, commandErr := s.layout.source.client.Eval(ctx, script, keys, args...).Result()
-	if commandErr != nil {
-		err = ErrFanoutCapacityDeferUnknown
-	} else {
+	sent = true
+	write := fanoutWriteAttempt{
+		ctx:     ctx,
+		managed: notificationCall != nil && notificationCall.fromSignalLoop,
+	}
+	raw, commandErr := write.eval(s.layout.source.client, script, keys, args)
+	switch refusal := write.refusal(commandErr); {
+	case refusal != nil:
+		// 命令尚未编码 EVAL 动词，原分片的可见时刻仍由上次确认的事实支配。
+		sent = false
+		clearUnsentFanoutNotification(notificationCall, "capacity")
+		err = fanoutSignalPreflightError(ctx, refusal)
+	case commandErr == nil:
 		result, err = parseFanoutCapacityDeferReply(raw, r.config)
+	default:
+		err = ErrFanoutCapacityDeferUnknown
 	}
 	completed = true
 	return result, err
@@ -144,8 +163,12 @@ func (s *runtimeProfileState) readFanoutCapacityRootIdentity(ctx context.Context
 		return 0, nil, err
 	}
 	d := request.description
-	raw, err := s.layout.source.client.Eval(ctx, readFanoutFinishIdentityScript, []string{d.Keys[2]}, d.FanoutID, d.RootRunID, d.Qualifier).Result()
+	raw, read, err := s.layout.source.evalFanoutRead(ctx, readFanoutFinishIdentityScript, []string{d.Keys[2]}, d.FanoutID, d.RootRunID, d.Qualifier)
 	if err != nil {
+		readErr := s.layout.source.fanoutReadError(ctx, read, err, ErrFanoutCapacityDeferVerification)
+		if refusal := fanoutSignalPreflightError(ctx, readErr); refusal == ErrFanoutHandlerAuthority {
+			return 0, nil, refusal
+		}
 		return 0, nil, ErrFanoutCapacityDeferVerification
 	}
 	fields, ok := raw.([]any)

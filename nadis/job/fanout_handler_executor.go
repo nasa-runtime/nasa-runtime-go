@@ -110,6 +110,8 @@ type fanoutHandlerCall struct {
 	startMu        sync.Mutex
 	startObserved  time.Time
 	startDeadline  time.Time
+	fromSignalLoop bool
+	startWrite     *fanoutWriteAttempt
 	startRPCStop   context.CancelFunc
 	startStop      chan struct{}
 	startDone      chan struct{}
@@ -156,17 +158,16 @@ func (c *FanoutHandlerCatalog) NewRenewingHandlerExecutor() (*FanoutHandlerExecu
 // - request：本catalog精确原声明冻结的领取请求，不能从公开描述或另一声明重建。
 // 返回：已知领取、业务结果和完成事实，错误不抹去完整回执；回调、defer、监督、控制和日志真实退出才退容量，已领取未收口保留有界Pending并关新准入。续租由构造入口决定，不消费通知或管理心跳。
 func (e *FanoutHandlerExecutor) Execute(ctx context.Context, request *FanoutStartRequest) (result FanoutHandlerExecutionResult, err error) {
-	return e.execute(ctx, request, time.Time{}, false)
+	return e.execute(ctx, request, nil)
 }
 
 // execute 业务作用：在共同受管执行链中接受通知接收的初始窗口约束，保持公开显式执行及真实责任语义。
 // 参数说明：
 // - ctx：业务取消和可选总期限，不附加仅用于接收交接的旧节点截止。
 // - request：本catalog精确原声明的领取定位。
-// - initialDeadline：非零时只收紧领取及首次业务交接，不能用后来的心跳复活该旧窗口。
-// - capacityExpected：通知处理会持久延后满载分片时为真，由该调用方报告正常容量背压。
+// - notification：存在时收紧领取和首次业务交接窗口，并由通知方处理容量背压。显式执行为空。
 // 返回：与公开Execute相同的完整事实和固定错误；预期容量拒绝不输出执行器故障事件，仍覆盖真实ControlActive并且不先领取。
-func (e *FanoutHandlerExecutor) execute(ctx context.Context, request *FanoutStartRequest, initialDeadline time.Time, capacityExpected bool) (result FanoutHandlerExecutionResult, err error) {
+func (e *FanoutHandlerExecutor) execute(ctx context.Context, request *FanoutStartRequest, notification *fanoutNotificationCall) (result FanoutHandlerExecutionResult, err error) {
 	if e == nil || e.state == nil {
 		return result, ErrFanoutHandlerExecutor
 	}
@@ -186,15 +187,23 @@ func (e *FanoutHandlerExecutor) execute(ctx context.Context, request *FanoutStar
 	defer s.endControl()
 	call, err := s.admit(ctx, r, worker)
 	if err != nil {
-		if !capacityExpected || err != ErrFanoutHandlerCapacity {
+		if notification == nil || err != ErrFanoutHandlerCapacity {
 			s.observeFanoutHandlerFailure(err)
 		}
 		return result, err
 	}
 	defer call.end()
 	// 接收时的原窗口只可收紧初始交接；业务真正开始后仍由原动态监督采用实际已确认的节点证据。
-	if !initialDeadline.IsZero() && initialDeadline.Before(call.nodeDeadline) {
-		call.nodeDeadline = initialDeadline
+	if notification != nil {
+		if notification.nodeDeadline.Before(call.nodeDeadline) {
+			call.nodeDeadline = notification.nodeDeadline
+		} else if notification.fromSignalLoop {
+			// 领取预约收紧的节点截止沿同一提示交回 Worker，下一次观察不能借后续心跳恢复旧窗口。
+			notification.consumer.mu.Lock()
+			notification.nodeDeadline = call.nodeDeadline
+			notification.consumer.mu.Unlock()
+		}
+		call.fromSignalLoop = notification.fromSignalLoop
 	}
 	s.recoverFanoutHandlerAdmission()
 	result, err = call.execute(ctx)

@@ -42,7 +42,7 @@ func (s *fanoutHandlerCatalogState) observeFanoutStart(result *FanoutStartResult
 		index, reason, level = 1, "capacity", slog.LevelWarn
 	case ErrFanoutStartClosed:
 		index, reason, level = 2, "closed", slog.LevelWarn
-	case ErrFanoutStartExpired:
+	case ErrFanoutStartExpired, ErrFanoutHandlerAuthority:
 		index, reason, level = 3, "window", slog.LevelWarn
 	case ErrLayoutMismatch:
 		index, reason = 4, "layout_mismatch"

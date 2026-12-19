@@ -34,6 +34,10 @@ func (c *fanoutHandlerCall) execute(ctx context.Context) (result FanoutHandlerEx
 		return result, ErrLayoutContext
 	}
 	if c.authorityError() != nil {
+		// 只读期间原提示已到期而登记仍有效时，未取得领取权的预约可以单独退出。
+		if c.fromSignalLoop && !time.Now().Before(c.nodeDeadline) && c.registryAuthorityError() == nil {
+			return result, ErrFanoutHandlerAuthority
+		}
 		c.stopAuthority()
 		return result, ErrFanoutHandlerAuthority
 	}
@@ -47,6 +51,12 @@ func (c *fanoutHandlerCall) execute(ctx context.Context) (result FanoutHandlerEx
 		deadline = c.nodeDeadline
 	}
 	bounded, stop := context.WithDeadline(rpc, deadline)
+	if c.fromSignalLoop {
+		bounded = context.WithValue(bounded, fanoutSignalWindowKey{}, fanoutSignalWindow{
+			parent:   ctx,
+			deadline: c.nodeDeadline,
+		})
+	}
 	cancelStart := cancel
 	c.startRPCStop = func() {
 		stop()
@@ -54,7 +64,7 @@ func (c *fanoutHandlerCall) execute(ctx context.Context) (result FanoutHandlerEx
 	}
 	c.startStop, c.startDone = make(chan struct{}), make(chan struct{})
 	// 领取的网络和确认日志也消耗初始窗口；业务尚未开始时同样需要独立观察，不能等日志返回后才保护。
-	go c.watchStart()
+	go c.watchStart(bounded)
 	// 实际发送授权由Raw内部hook登记，纯读取异常不能被猜作已经取得分片执行权。
 	result.Start, err = c.owner.Start(bounded)
 	c.startRPCStop()
@@ -245,6 +255,13 @@ func (c *fanoutHandlerCall) nodeAuthorityError() error {
 	if !c.dynamic && !time.Now().Before(c.nodeDeadline) {
 		return ErrFanoutHandlerAuthority
 	}
+	return c.registryAuthorityError()
+}
+
+// registryAuthorityError 业务作用：独立复验当前登记存活，区分原通知窗口耗尽与节点真实失权。
+// 参数说明: 无。
+// 返回：登记仍有可信权威时为 nil，确认缺席、注销或续报未决时拒绝。
+func (c *fanoutHandlerCall) registryAuthorityError() error {
 	registry := c.executor.catalog.registry
 	registry.mu.Lock()
 	// 真实心跳在途仍只沿旧确认预算；命令退出后未决或注销不能继续充当节点权威。
@@ -447,15 +464,27 @@ func protectFanoutHandlerUnsettled(ctx context.Context, sentUnknown bool) {
 	}
 }
 
-// authorizeFanoutHandlerStart 业务作用：在原Raw领取授权发送时保留受管责任，不把之前的只读失败当作已领取。
+// authorizeFanoutHandlerStart 业务作用：保留 Raw 领取的原受管责任，让监督区分客户端等待连接和可能已发送的领取。
 // 参数说明：
-// - ctx：原内部领取RPC的私有受管上下文。
-// 返回：无；仅记录发送责任，不开放业务窗口或解除容量。
-func authorizeFanoutHandlerStart(ctx context.Context) {
-	call, _ := ctx.Value(fanoutHandlerWorkKey{}).(*fanoutHandlerCall)
-	if call != nil {
-		call.claimed = true
+// - call：从原内部领取RPC提取的私有执行者，独立Raw领取为空。
+// - deadline：最终领取命令的实际截止。
+// - write：与实际领取命令绑定的独立发送进度。
+// 返回：仍可发送时记录真实责任并返回 true。信号已到期或监督已经保护时返回 false。
+func authorizeFanoutHandlerStart(call *fanoutHandlerCall, deadline time.Time, write *fanoutWriteAttempt) bool {
+	if call == nil {
+		return true
 	}
+	if call.fromSignalLoop {
+		call.startMu.Lock()
+		defer call.startMu.Unlock()
+		// 与领取监督串行复验实际发送窗口，监督已判定过期后不能再发持久命令。
+		if !time.Now().Before(deadline) || call.failed.Load() {
+			return false
+		}
+		call.startWrite = write
+	}
+	call.claimed = true
+	return true
 }
 
 // observeFanoutHandlerStartResult 业务作用：在Raw日志之前保存实际领取事实，使日志异常退出也保留正确token，确定拒绝不冒作未决。

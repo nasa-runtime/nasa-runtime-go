@@ -162,7 +162,8 @@ else
     if now > maximum - interval then
         return {'CLOCK_MISMATCH'}
     end
-    next = now + interval
+    -- 分片节点没有根定义时仍需给其它节点保留近期的终态回填机会。
+    next = now + (terminal and math.min(interval, 250) or interval)
 end
 local nextText = string.format('%.0f', next)
 if code == 'OK' and next ~= score then

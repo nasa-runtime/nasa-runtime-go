@@ -9,6 +9,9 @@
 // 协议 naws-proto、日志 nalog、数值 nanum、密码工具 ncrypto、基础响应与日期 nabase、
 // 图片 naimg 和文件存储 naobject。
 //
+// nadis/job 提供普通与 Fanout 持久任务。节点以登记、心跳、当前分派和租约控制执行权，
+// 使用 Redis 持久索引接续丢失的通知。宿主负责来源、定义、节点生命周期和未决操作核对。
+//
 // 调用方应显式传递 context.Context，并管理连接、任务与关闭句柄的生命周期。
 // hystrix 提供并发隔离和超时，不提供circuit breaker；naws_proto.FixedPlan支持定宽primitive，内置引用结构仍拒绝FastFixed。
 // 缓存采用最终一致性，不承担事务幂等责任。

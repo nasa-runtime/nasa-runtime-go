@@ -6,35 +6,78 @@ import (
 )
 
 type fanoutNotificationWorkKey struct{}
+type fanoutSignalWindowKey struct{}
+
+type fanoutSignalWindow struct {
+	parent   context.Context
+	deadline time.Time
+}
 
 // prepareFanoutNotificationWrite 业务作用：复验通知及可选共同域关闭和本次写入准入，不把未通过Raw门禁的同形意图记为已发送。
 // 参数说明：
-// - ctx：仅内部接收或容量RPC携带的控制上下文，不传入业务Handler。
+// - ctx：接收或容量操作的原上下文，保留通知截止归属，当前持久命令可能另外收紧写入期限。
 // - stage：内部固定accept或capacity阶段。
 // - intent：当前Raw实际冻结的原意图，不能使用另一调用的待核对键。
-// 返回：无通知控制时为nil、true；本处理域已关闭、原节点窗口耗尽或阶段意图不匹配时false，成功也须在Raw实际授权后另行登记。
-func prepareFanoutNotificationWrite(ctx context.Context, stage, intent string) (*fanoutNotificationCall, bool) {
+// 返回：普通 Raw 调用返回空通知及 nil。停止或意图不匹配返回 ErrFanoutNotificationAdmission；受管提示按实际期限分类。成功后仍须经过 Raw 共同门禁。
+func prepareFanoutNotificationWrite(ctx context.Context, stage, intent string) (*fanoutNotificationCall, error) {
 	call, _ := ctx.Value(fanoutNotificationWorkKey{}).(*fanoutNotificationCall)
 	if call == nil {
-		return nil, true
+		return nil, nil
+	}
+	s := call.consumer
+	s.mu.Lock()
+	// 真实关闭与阶段不匹配始终拒绝新写入，不能因同一提示也已到期而隐藏关闭。
+	commonClosed := s.executor.runtime != nil && s.executor.runtime.admission.closed()
+	closed := s.stopped || commonClosed || call.description.Stage != stage ||
+		call.description.RequestIntentDigest != intent || (stage != "accept" && stage != "capacity")
+	expired := !time.Now().Before(call.nodeDeadline)
+	s.mu.Unlock()
+	if closed || (expired && !call.fromSignalLoop) {
+		return nil, ErrFanoutNotificationAdmission
+	}
+	// 等锁期间仍消耗原通知窗口。只结束可证实由旧提示截止的受管调用，并在取得实际发送权前拒绝。
+	if err := layoutCallContext(ctx); err != nil {
+		return nil, fanoutSignalPreflightError(ctx, err)
+	}
+	return call, nil
+}
+
+// recordFanoutNotificationSend 业务作用：在最后一次本地等待后复验实际写入窗口，再登记原通知的发送责任。
+// 参数说明：
+// - rpc：实际发出持久命令的有界上下文，通知内部使用标准派生上下文。
+// - call：先前已取得通知准入的原调用，普通Raw调用为空。
+// - stage：该Raw已授权的固定阶段。
+// 返回：成功后可立即进入客户端。通知关闭或期限耗尽时拒绝，且尚未登记发送。持锁期间不做网络 I/O 或调用宿主。
+func recordFanoutNotificationSend(rpc context.Context, call *fanoutNotificationCall, stage string) error {
+	if call == nil {
+		return layoutCallContext(rpc)
 	}
 	s := call.consumer
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// 捕获的接收窗口不能被后来心跳复活，停止之前尚未授权的通知也不能再调整持久可见性。
+	// 发送登记也可能等待消费者的锁，必须在最后一次等待后确认窗口，避免把本地到期记成写入未决。
 	commonClosed := s.executor.runtime != nil && s.executor.runtime.admission.closed()
-	if s.stopped || commonClosed || !time.Now().Before(call.nodeDeadline) || call.description.Stage != stage || call.description.RequestIntentDigest != intent {
-		return nil, false
+	if s.stopped || commonClosed || s.catalog.registry.admission.closed() {
+		return ErrFanoutNotificationAdmission
 	}
-	return call, stage == "accept" || stage == "capacity"
+	if err := layoutCallContext(rpc); err != nil {
+		return err
+	}
+	switch stage {
+	case "accept":
+		call.acceptSent = true
+	case "capacity":
+		call.capacitySent = true
+	}
+	return nil
 }
 
-// recordFanoutNotificationSend 业务作用：仅在Raw共同门禁已授权后登记该通知的真实发送责任，关闭后的迟到事实仍保持原归属。
+// clearUnsentFanoutNotification 业务作用：明确本次命令尚未编码 EVAL 时撤下对应阶段的发送登记，避免关联其它调用的未决。
 // 参数说明：
-// - call：先前已取得通知准入的原调用，普通Raw调用为空。
-// - stage：该Raw已授权的固定阶段。
-// 返回：无；不重新开放准入，不持Raw共同锁取得通知锁，也不调用上下文或任意外部方法。
-func recordFanoutNotificationSend(call *fanoutNotificationCall, stage string) {
+// - call：原消息的通知控制，显式 Raw 调用为空。
+// - stage：本次确定未发出命令的接收或容量阶段。
+// 返回：无；只撤下本通知的对应阶段标记，之前确认的接收事实和独立待核对账继续有效。
+func clearUnsentFanoutNotification(call *fanoutNotificationCall, stage string) {
 	if call == nil {
 		return
 	}
@@ -43,9 +86,9 @@ func recordFanoutNotificationSend(call *fanoutNotificationCall, stage string) {
 	defer s.mu.Unlock()
 	switch stage {
 	case "accept":
-		call.acceptSent = true
+		call.acceptSent = false
 	case "capacity":
-		call.capacitySent = true
+		call.capacitySent = false
 	}
 }
 
@@ -79,18 +122,64 @@ func (s *fanoutNotificationConsumerState) notificationNodeDeadline(worker int) (
 // - write：接收及容量写入时为真，才携带本通知发送授权控制。
 // 返回：独立取消的RPC上下文，业务上下文不携带该私有写入控制；旧窗口或调用取消最终由对应阶段复验。
 func (p *fanoutNotificationCall) rpcContext(ctx context.Context, write bool) (context.Context, context.CancelFunc) {
-	deadline := time.Now().Add(30 * time.Second)
-	if p.nodeDeadline.Before(deadline) {
-		deadline = p.nodeDeadline
-	}
 	if p.consumer.executor.runtime != nil {
 		ctx = context.WithValue(ctx, runtimeHandlerAdmissionKey{}, p.consumer.executor.runtime.admission)
 	}
-	bounded, cancel := context.WithDeadline(ctx, deadline)
+	bounded, cancel := context.WithDeadline(ctx, minSignalDeadline(p.nodeDeadline))
 	if write {
 		bounded = context.WithValue(bounded, fanoutNotificationWorkKey{}, p)
+		if p.fromSignalLoop {
+			bounded = context.WithValue(bounded, fanoutSignalWindowKey{}, fanoutSignalWindow{
+				parent:   ctx,
+				deadline: p.nodeDeadline,
+			})
+		}
 	}
 	return bounded, cancel
+}
+
+// fanoutSignalReadError 业务作用：在原提示的只读阶段区分提示失权、调用预算耗尽和真实读取故障。
+// 参数说明：
+// - parent：信号循环原工作上下文，父级终止优先交给监督。
+// - rpc：该只读阶段实际使用的有界上下文。
+// - deadline：通知开始后只允许收紧的原节点截止。
+// - err：该阶段的确定结果或固定读取错误。
+// 返回：由原提示截止引起的到期为资格拒绝。父级取消、独立布局期限及来源或协议错误沿各自结局返回。
+func fanoutSignalReadError(parent, rpc context.Context, deadline time.Time, err error) error {
+	if err != nil && err != ErrLayoutContext {
+		return err
+	}
+	if parent.Err() != nil {
+		return ErrLayoutContext
+	}
+	if err == nil {
+		err = layoutCallContext(rpc)
+	}
+	if err == ErrLayoutContext && rpc.Err() != context.Canceled && !time.Now().Before(deadline) {
+		rpcDeadline, _ := rpc.Deadline()
+		parentDeadline, bounded := parent.Deadline()
+		// 仅本次只读命令由提示截止先终止时才能舍弃提示，不能掩盖工作上下文或独立调用期限耗尽。
+		if rpcDeadline.Equal(deadline) && (!bounded || deadline.Before(parentDeadline)) {
+			return ErrFanoutHandlerAuthority
+		}
+	}
+	return err
+}
+
+// fanoutSignalPreflightError 业务作用：在持久命令发送前按实际读或写门禁的上下文裁决旧提示期限。
+// 参数说明：
+// - rpc：当前真实步骤使用的上下文，可受更短的独立期限约束。
+// - err：尚未发送持久变更时的实际错误。
+// 返回：可证实仅由信号循环的原提示窗口导致的到期为资格拒绝，其余错误原样返回。
+func fanoutSignalPreflightError(rpc context.Context, err error) error {
+	if err != ErrLayoutContext || rpc == nil {
+		return err
+	}
+	window, ok := rpc.Value(fanoutSignalWindowKey{}).(fanoutSignalWindow)
+	if !ok {
+		return err
+	}
+	return fanoutSignalReadError(window.parent, rpc, window.deadline, err)
 }
 
 // authorityError 业务作用：在新的持久或业务交接前复验原通知窗口及当前私有登记，停止不能被误作容量不足。

@@ -14,13 +14,19 @@ Choose one owner per client, task domain and listener. Prepare resources, declar
 
 ## Capability and data mapping
 
-Go does not provide Rust feature switches, unified YAML, Mapper macros, RedisJob, Kafka, discovery catalogs or a Go Saga orchestrator. Select implemented entries from the [component index](../README.en.md); copying Rust configuration does not install adapters.
+In Go, select RedisJob, Kafka, discovery, Mapper and other capabilities through constructors and explicit wiring. Map the sources and resources assembled by Rust features, YAML and macros to the corresponding Go entry points. Saga uses an external coordinator. [Component index](../README.en.md)
 
 SQL Source binds a database explicitly and rejects cross-source nesting. Generic COMMIT errors remain Unknown. AfterCommit is an in-memory notification, not durable delivery.
 
 Before mixing clients, fix Redis keys/fields, consumer groups, partition count, hash, profile, JSON null rules and integer ranges. ProfileJavaV1 and ProfileRustV2 have different ACK protection. Snowflake worker IDs are permanently consumed; stopping old generators and proving a disjoint historical ID space is necessary. Deleting keys or changing incarnation is not that proof.
 
 Positive grouped-cache TTL requires Redis hash field expiration. Failure does not silently create a permanent field. Empty Go bytes are not JSON null. Detailed [Snowflake](../nadis/SNOWFLAKE.md) and [cache](../cacheable/GROUPED_CACHE.md) contracts are Chinese.
+
+## RedisJob layout and ownership
+
+Bind each `Qualifier` to an explicit client through `NewSources`. Before switching nodes, check the namespace, shard and bucket counts, dispatch group, Pub/Sub mode, runtime marker, Worker contract revision, schema and codec. Retain the stable instance identity across restarts and use a unique `StartupID` for each process start.
+
+Shared wire names and key layout cover part of the interoperability contract. Coordinate Go's `CLEANING`, `CLEANED` and explicit reentry with a single owner. Drain the previous owner and retain its unresolved intents before transferring control. Read the current durable records before deciding which actions can resume. [RedisJob component guide](../nadis/job/README.en.md)
 
 ## Switching and rollback
 

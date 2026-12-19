@@ -21,20 +21,15 @@ var readFanoutAcceptMaterialTail string
 //go:embed lua/read_fanout_start_material.lua
 var readFanoutStartMaterialTail string
 
-var readFanoutAcceptMaterialScript = `
-if #KEYS ~= 2 or #ARGV ~= 13 then
-    return {'LIMIT'}
-end
+//go:embed lua/read_fanout_accept_material_guard.lua
+var fanoutAcceptMaterialGuard string
 
--- currentShard 业务作用：保留原来源、协议与完整字段预算门禁，不在根快照读取之前解释外来参数。
--- 参数说明: 无。
--- 返回：原完整投影、干净缺席或固定拒绝，不取得执行权。
-local function currentShard()
-` + readFanoutShardScript + "\nend\n" + readFanoutAcceptMaterialTail
-
-var readFanoutStartMaterialScript = readFanoutAcceptMaterialScript[:len(readFanoutAcceptMaterialScript)-len(readFanoutAcceptMaterialTail)] + readFanoutStartMaterialTail
+var readFanoutMaterialGuard = strings.Replace(fanoutAcceptMaterialGuard, "-- CURRENT_SHARD", readFanoutShardScript, 1)
+var readFanoutAcceptMaterialScript = readFanoutMaterialGuard + readFanoutAcceptMaterialTail
+var readFanoutStartMaterialScript = readFanoutMaterialGuard + readFanoutStartMaterialTail
 
 type fanoutAcceptMaterial struct {
+	retryAt     int64
 	record      *FanoutShardRecord
 	snapshot    string
 	receivedBy  string
@@ -47,34 +42,15 @@ type fanoutAcceptMaterial struct {
 	fence       int64
 }
 
-// readFanoutAcceptMaterial 业务作用：在同次Source责任内绑定当前分片、原批次快照与请求参数见证，保留原快照和当前代次各自的责任。
-// 参数说明：
-// - ctx：已持Source且确认两marker的原总预算。
-// - request：本地catalog已经固定的精确原声明请求。
-// - plan：本声明与原codec对应的完整快照接受域。
-// 返回：供同次最终桶复验使用的私有材料；快照、分片、参数、接收字段或来源不成立整体拒绝，不输出日志或写入。
-func (s *runtimeProfileState) readFanoutAcceptMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan) (*fanoutAcceptMaterial, error) {
-	return s.readFanoutCurrentMaterial(ctx, request, plan, false)
-}
-
-// readFanoutStartMaterial 业务作用：读取初次或重试领取及同owner租约采用所需的完整当前材料，执行控制只能沿本次服务器观察解释。
-// 参数说明：
-// - ctx：已持Source的原总预算。
-// - request：本catalog原接收链的不可变材料。
-// - plan：本声明与codec的完整快照接受域。
-// 返回：完整RECEIVED或RUNNING材料及有界容量和Ready唤醒历史；缺失、外来控制或原参数见证不符整体拒绝，不写入。
-func (s *runtimeProfileState) readFanoutStartMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan) (*fanoutAcceptMaterial, error) {
-	return s.readFanoutCurrentMaterial(ctx, request, plan, true)
-}
-
 // readFanoutCurrentMaterial 业务作用：统一原根与参数的当前读取和重派生，接收与领取保持各自封闭状态边界。
 // 参数说明：
 // - ctx：同次已持Source的存活总预算。
 // - request：本地原请求，历史元数据不能代替当前分配。
 // - plan：完整快照、合同与成员数接受域。
+// - native：仅原生提交带入的当前桶证据，扩展提交仍必须具有全部摘要。
 // - starting：仅内部领取路径允许读取执行或重试历史；普通接收仍拒绝这些状态。
 // 返回：绑定原快照与创建合同的当前材料；任何字段、状态或预算不成立拒绝，不输出正文或改写记录。
-func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan, starting bool) (*fanoutAcceptMaterial, error) {
+func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, request *fanoutAcceptRequestState, plan fanoutSnapshotPlan, starting bool, native *nativeInitialDeliveryObservation) (*fanoutAcceptMaterial, error) {
 
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
@@ -86,19 +62,16 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 	if starting {
 		script = readFanoutStartMaterialScript
 	}
-	raw, err := s.layout.source.client.Eval(ctx, script, []string{
+	raw, read, err := s.layout.source.evalFanoutRead(ctx, script, []string{
 		n.Keys[1],
 		n.Keys[0],
 	}, MaxFanoutShardRecordBytes, n.Receiver.Qualifier, strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10),
 		n.FanoutID, strconv.FormatInt(n.Seq, 10), n.ExecutionKey, d.RootRunID, d.SnapshotID,
 		n.Receiver.WorkerName, strconv.FormatInt(n.Receiver.ContractRevision, 10), n.Receiver.SchemaID, codec,
 		strconv.FormatInt(int64(d.ShardTotal), 10),
-	).Result()
-	if ctx.Err() != nil {
-		return nil, ErrLayoutContext
-	}
-	if err != nil {
-		return nil, ErrFanoutAcceptMaterial
+	)
+	if readErr := s.layout.source.fanoutReadError(ctx, read, err, ErrFanoutAcceptMaterial); readErr != nil {
+		return nil, readErr
 	}
 	fields, ok := raw.([]any)
 	expectedFields := 5
@@ -108,6 +81,10 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 		if reassigned {
 			expectedFields++
 		}
+	}
+	nativeRetry := starting && native != nil && !reassigned && len(fields) == 8
+	if nativeRetry {
+		expectedFields++
 	}
 	if !ok || len(fields) != expectedFields {
 		return nil, ErrFanoutAcceptMaterial
@@ -137,6 +114,14 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 		snapshot:   strings.Clone(encoded),
 		selectedAt: snapshot.state.description.SelectedAt,
 	}
+	if nativeRetry {
+		retryAt, parseErr := fanoutDueNumber(fields[7])
+		if parseErr != nil || retryAt <= 0 || retryAt > record.description.StartVisibleAt ||
+			record.description.Attempt < 1 || record.description.State != StateReceived {
+			return nil, ErrFanoutAcceptMaterial
+		}
+		material.retryAt = retryAt
+	}
 	if starting && fields[6] != nil && fields[6] != false {
 		text, present := fields[6].(string)
 		value, parseErr := runRecordInteger(text)
@@ -151,6 +136,13 @@ func (s *runtimeProfileState) readFanoutCurrentMaterial(ctx context.Context, req
 	}
 	limits := [6]int{16, 16, 32, 64, 16, 64}
 	for i, value := range rootFields {
+		if native != nil && i >= 3 {
+			// 原生合同从不携带扩展计划摘要，存在部分字段时禁止切换合同。
+			if value != nil && value != false {
+				return nil, ErrFanoutAcceptMaterial
+			}
+			continue
+		}
 		text, ok := value.(string)
 		if !ok || len(text) == 0 || len(text) > limits[i] {
 			return nil, ErrFanoutAcceptMaterial
@@ -230,6 +222,14 @@ func (s *runtimeProfileState) bindFanoutAcceptRootMaterial(request *fanoutAccept
 	f := material.rootFields
 	timeout, timeoutErr := runRecordInteger(f[0])
 	retries, retryErr := runRecordInteger(f[1])
+	if o := proof.native; o != nil {
+		policy, err := o.root.FailurePolicy.WireName()
+		if timeoutErr != nil || retryErr != nil || err != nil || timeout != o.root.ReceiptTimeoutMillis ||
+			retries != int64(o.root.ReceiptMaxRetries) || f[2] != policy || material.snapshot != o.arguments[18] {
+			return ErrFanoutAcceptMaterial
+		}
+		return nil
+	}
 	totalBytes, bytesErr := runRecordInteger(f[4])
 	if timeoutErr != nil || timeout <= 0 || retryErr != nil || retries > 2147483647 || bytesErr != nil ||
 		totalBytes < int64(d.ParameterBytes) || totalBytes > int64(s.description.Config.FanoutMaxTotalParameterBytes) ||
@@ -272,6 +272,7 @@ func (s *runtimeProfileState) bindFanoutAcceptRootMaterial(request *fanoutAccept
 // 参数说明：
 // - request：原接收链的私有元数据与参数摘要。
 // - record：本次同源完整分片观察，不在调用中修改。
+// - native：仅原生提交带入的当前桶证据，扩展提交仍必须具有全部摘要。
 // - starting：当前内部入口是否允许领取或原owner采用。
 // 返回：初投接收或执行历史保持原材料时true；执行token、owner、状态或参数不符为false，不归还或授予权限。
 func (s *runtimeProfileState) matchFanoutCurrentRecord(request *fanoutAcceptRequestState, record *FanoutShardRecord, starting bool) bool {

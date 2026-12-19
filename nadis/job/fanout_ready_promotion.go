@@ -98,6 +98,11 @@ func (r *FanoutReadyPromoter) Promote(ctx context.Context, request *FanoutReadyP
 		}
 		return nil, err
 	}
+	script := promoteFanoutReadyScript
+	if intent.description.AssignmentEpoch > 0 {
+		script = promoteReassignedFanoutReadyScript
+	}
+	script, keys, args = s.profile.fanoutMaintenancePacket(ctx, intent.description.FanoutID, keys[3], script, keys, args)
 	if err = layoutCallContext(ctx); err != nil {
 		completed = true
 		return nil, err
@@ -112,10 +117,6 @@ func (r *FanoutReadyPromoter) Promote(ctx context.Context, request *FanoutReadyP
 	if closed {
 		completed = true
 		return nil, ErrFanoutReadyPromotionClosed
-	}
-	script := promoteFanoutReadyScript
-	if intent.description.AssignmentEpoch > 0 {
-		script = promoteReassignedFanoutReadyScript
 	}
 	raw, commandErr := s.profile.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if commandErr != nil {

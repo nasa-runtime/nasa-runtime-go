@@ -2,6 +2,7 @@ package partition
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"sort"
 	"strconv"
@@ -79,66 +80,15 @@ type retryOutcome struct {
 	payload []byte
 }
 
-// 单 ID CAS Lua（五规则 + owner/fence 前缀）。逐字节照搬 Rust RETRY_CAS_LUA。
-const retryCASLUA = `
--- N2 owner/fence 前缀：KEYS[2]=lock KEYS[3]=fence；ARGV[5]=holder ARGV[6]=has_fence
---   ARGV[7]=round ARGV[8]=nonce ARGV[9]=p ARGV[10]=counter。任一不符 → 'OWNER'。
-if redis.call('hexists', KEYS[2], ARGV[5]) == 0 then return {'OWNER'} end
-if ARGV[6] == '1' then
-    if redis.call('HGET', KEYS[3], 'state') ~= 'Ready' then return {'OWNER'} end
-    if redis.call('HGET', KEYS[3], 'round') ~= ARGV[7] then return {'OWNER'} end
-    if redis.call('HGET', KEYS[3], 'nonce') ~= ARGV[8] then return {'OWNER'} end
-    if redis.call('HGET', KEYS[3], 'c:' .. ARGV[9]) ~= ARGV[10] then return {'OWNER'} end
-end
-local pend = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
-if #pend == 0 then
-    return {'RESOLVED'}
-end
-local owner = pend[1][2]
-local count = tonumber(pend[1][4])
-local desired = tonumber(ARGV[4])
-if owner ~= ARGV[2] then
-    return {'OWNER'}
-end
-if count > desired then
-    return {'SUPERSEDED'}
-end
-if count < desired - 1 then
-    return {'CORRUPT'}
-end
-local function payload_of()
-    local rows = redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3])
-    if #rows == 0 then
-        return nil
-    end
-    local fields = rows[1][2]
-    for i = 1, #fields, 2 do
-        if fields[i] == 'data' then
-            return fields[i + 1]
-        end
-    end
-    return nil
-end
-if count == desired then
-    local pl = payload_of()
-    if pl == nil then return {'RESOLVED'} end
-    return {'HAVE', pl}
-end
-local claimed = redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'RETRYCOUNT', desired)
-if #claimed == 0 then
-    return {'RESOLVED'}
-end
-local pl = payload_of()
-if pl == nil then return {'RESOLVED'} end
-return {'CLAIMED', pl}
-`
+// 单 ID CAS Lua（五规则 + owner/fence 前缀）。
+//
+//go:embed lua/retry_delivery.lua
+var retryCASLUA string
 
-// 原子写 retry-op Pending marker + TTL（防半 marker/永久 marker）。逐字节照搬 Rust ENSURE_PENDING_LUA。
-const ensurePendingLUA = `
-redis.call('HSET', KEYS[1], 'ids', ARGV[1], 'state', 'Pending')
-redis.call('PEXPIRE', KEYS[1], ARGV[2])
-return 1
-`
+// 原子写 retry-op Pending marker + TTL（防半 marker/永久 marker）。
+//
+//go:embed lua/record_pending_ids.lua
+var ensurePendingLUA string
 
 // retryFenceArgs owner/fence 凭据（CAS 改 PEL 前证明持锁 + 任期最新）。fenceKey 空 = JavaV1。
 type retryFenceArgs struct {

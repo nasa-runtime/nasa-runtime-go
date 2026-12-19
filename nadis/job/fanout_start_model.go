@@ -43,6 +43,7 @@ type FanoutStartResultDescription struct {
 }
 
 type FanoutStartResult struct {
+	native         *nativeInitialDeliveryObservation
 	request        *fanoutStartRequestState
 	authorityUntil int64
 	staleNow       int64
@@ -183,8 +184,16 @@ func parseFanoutStartReply(raw any, request *fanoutStartRequestState, material *
 		expectedAttempt++
 		expectedToken++
 	}
+	earliest := previous.StartVisibleAt
+	if root.proof != nil && root.proof.native != nil && previous.State == StateReceived && previous.Attempt == 0 &&
+		request.accept.description.Notification.AssignmentEpoch == 0 && material.capacityAt == "" {
+		// 原生首次领取与接收通知共用当前执行窗口。后续重试和容量等待仍校验各自的真实下限。
+		earliest = material.receivedAt
+	} else if material.retryAt > 0 && material.capacityAt == "" {
+		earliest = material.retryAt
+	}
 	if attempt != expectedAttempt || attempt > 2147483647 || token != expectedToken ||
-		startedAt < material.record.description.StartVisibleAt || startedAt > now ||
+		startedAt < earliest || startedAt > now ||
 		startedAt > MaxPersistentInteger-config.LeaseMillis || leaseUntil < startedAt+config.LeaseMillis || leaseUntil <= now || leaseUntil-now > config.LeaseMillis ||
 		now >= root.description.Root.WaitDeadlineAt || now >= target.description.ValidUntil ||
 		now < root.description.Root.RedisNow-config.ClockDriftAllowanceMillis || now-root.description.Root.RedisNow > budget+config.ClockDriftAllowanceMillis ||

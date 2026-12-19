@@ -171,6 +171,8 @@ Register `FixedDelay{Delay: time.Second}` to wait after actual completion, or `C
 
 [naweb](../naweb/README.md) provides routes; the host owns the HTTP listener, TLS, request deadlines and shutdown. Route registration does not install an Application adapter. Prepare resources explicitly, expose narrow interfaces or Handles, and retain one closer. Gate.Admit only wraps short admission steps, never blocking business I/O.
 
-Use [natx.Source](../natx/README.md) for SQL. Configure and probe Redis before injecting it into [nadis](../nadis/README.md) or [cacheable](../cacheable/README.md). These detailed component references are Chinese.
+Use [natx.Source](../natx/README.md) for SQL. Configure and probe Redis before injecting it into nadis or cacheable. [Redis infrastructure guide](../nadis/README.en.md) · [Cache reference](../cacheable/README.md)
+
+For durable task state across processes, lease recovery or targeted Fanout, prepare the Redis source, layout and executor described in the RedisJob guide. The example above uses in-process scheduling. [Prepare and run a RedisJob node](../nadis/job/README.en.md#prepare-and-run-a-node)
 
 [Architecture](architecture.en.md) · [Integration](migration.en.md) · [Component index](../README.en.md)

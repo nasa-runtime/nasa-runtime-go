@@ -1,3 +1,5 @@
+-- 固定延迟的补跑保留 MISFIRE 身份，派发时同样移除了调度成员。终态须按同修订且仍启用的
+-- FIXED_DELAY 定义重挂后继，手工触发和其它调度类型的补跑均不能改写该锚点。
 -- 业务作用：在既定来源内领取普通并行Run的持久attempt和fencing事实，原消息与索引随一次原子动作处理。
 -- KEYS沿普通领取的11项顺序；ARGV前20项沿共同合同，第21项是冻结Worker身份。
 -- 返回共同领取回执或IDENTITY_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH、LIMIT；本脚本不执行Handler。
@@ -107,7 +109,8 @@ if failure then
     return {failure}
 end
 -- 确定性终态可能承担固定延迟重排；其所需快照缺席时先拒绝，不能先终态化再在HSET中途失败。
-if redis.call('HGET', KEYS[1], 'triggerType') == 'FIXED_DELAY'
+local terminalTrigger = redis.call('HGET', KEYS[1], 'triggerType')
+if (terminalTrigger == 'FIXED_DELAY' or terminalTrigger == 'MISFIRE')
         and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
         and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
         and redis.call('HGET', KEYS[1], 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision') then
@@ -180,7 +183,8 @@ local function finalize(terminalState, resultCode)
     -- 固定延迟重排前必须复验定义未换代：Run 携带的 definitionRevision 与当前定义相等、
     -- 定义仍为 ENABLED 且仍声明 FIXED_DELAY。缺任一条件时，旧执行实例会取得新定义的调度写权，
     -- 把已改为 FIXED_RATE/CRON 的定义拉回旧固定延迟节奏，覆盖新修订已计算的调度时刻。
-    if redis.call('HGET', KEYS[1], 'triggerType') == 'FIXED_DELAY'
+    local terminalTrigger = redis.call('HGET', KEYS[1], 'triggerType')
+    if (terminalTrigger == 'FIXED_DELAY' or terminalTrigger == 'MISFIRE')
             and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
             and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
             and redis.call('HGET', KEYS[1], 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision') then

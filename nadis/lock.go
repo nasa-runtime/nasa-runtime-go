@@ -34,6 +34,7 @@ package nadis
 import (
 	"context"
 	"crypto/rand"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -50,53 +51,31 @@ import (
 // · 锁不存在 → hincrby(holder,1) 建锁 + pexpire，返回 nil（成功）；
 // · 锁存在且 field 是本 holder → 重入 hincrby(holder,1) + 续期，返回 nil（成功）；
 // · 否则（他人持有）→ 返回 pttl（剩余 TTL，>0），调用方据此判定未抢到。
-const lockLua = `if redis.call('exists', KEYS[1]) == 0 then
-    redis.call('hincrby', KEYS[1], ARGV[2], 1)
-    redis.call('pexpire', KEYS[1], ARGV[1])
-    return nil
-end
-if redis.call('hexists', KEYS[1], ARGV[2]) == 1 then
-    redis.call('hincrby', KEYS[1], ARGV[2], 1)
-    redis.call('pexpire', KEYS[1], ARGV[1])
-    return nil
-end
-return redis.call('pttl', KEYS[1])
-`
+//
+//go:embed lua/lock.lua
+var lockLua string
 
 // unlockLua：解锁。KEYS[1]=锁 key；ARGV[1]=lease(ms)；ARGV[2]=holder。
 // · field 不是本 holder（hexists==0）→ 返回 nil（未持有，调用方判 LockNotHeld）；
 // · 服务端计数 -1 后仍 >0 → 续期保活，返回 0（服务端层面尚未真正释放）；
 // · 计数归零 → del 锁，返回 1（真正释放，可 pub 唤醒等锁者）。
 // 注意：本移植采用本地重入模型——服务端计数恒 1，故服务端 UNLOCK 总是走 del 分支返回 1。
-const unlockLua = `if redis.call('hexists', KEYS[1], ARGV[2]) == 0 then
-    return nil
-end
-local count = redis.call('hincrby', KEYS[1], ARGV[2], -1)
-if count > 0 then
-    redis.call('pexpire', KEYS[1], ARGV[1])
-    return 0
-end
-redis.call('del', KEYS[1])
-return 1
-`
+//
+//go:embed lua/unlock.lua
+var unlockLua string
 
 // renewLua：续租。KEYS[1]=锁 key；ARGV[1]=lease(ms)；ARGV[2]=holder。
 // · field 仍是本 holder → pexpire 续期，返回 1；
 // · 否则（锁已被删/被抢/过期）→ 返回 0。看门狗据「明确返 0」判定真丢锁（definitive Lost）。
-const renewLua = `if redis.call('hexists', KEYS[1], ARGV[2]) == 1 then
-    redis.call('pexpire', KEYS[1], ARGV[1])
-    return 1
-end
-return 0
-`
+//
+//go:embed lua/renew.lua
+var renewLua string
 
 // holdsLua：三态持有检测。KEYS[1]=锁 key；ARGV[1]=holder。field 为本 holder → 1，否则 0。
 // 通讯异常（Eval 报错）由 Go 侧映射成 HoldUnknown，区分「真丢锁」与「网络抖动」（§2.6）。
-const holdsLua = `if redis.call('hexists', KEYS[1], ARGV[1]) == 1 then
-    return 1
-end
-return 0
-`
+//
+//go:embed lua/holds.lua
+var holdsLua string
 
 // instanceID 进程级实例标识（对照 Java INSTANCE_ID / Rust instance_id；每次启动唯一，不落盘）。
 // 用 crypto/rand 生成 16 字节随机 hex（等价 uuid 的进程唯一性，避免引入外部依赖）。

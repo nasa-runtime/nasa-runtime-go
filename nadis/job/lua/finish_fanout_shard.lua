@@ -195,23 +195,110 @@ for _, pair in ipairs(rootPairs) do
 end
 local committed = integer(field(root, 'committedAt', 16), false)
 local created = integer(field(root, 'createdAt', 16), false)
+local nativeClaim = false
 local createTimeout = integer(field(root, 'createTimeoutMs', 16), false)
 local createDeadline = integer(field(root, 'createDeadlineAt', 16), false)
 local cursor = integer(field(root, 'deliveryCursor', 16), false)
 local nextWatch = integer(field(root, 'nextWatchAt', 16), false)
 -- 创建截止沿普通根原准备时刻固定，Begin较晚发生时不能用createdAt重新延长这段窗口。
-if not committed or not created or not createTimeout or not createDeadline or createDeadline <= created
-        or createDeadline - created > createTimeout or created > committed or committed >= createDeadline
+if not committed or not created or (not nativeClaim and not createTimeout) or not createDeadline or createDeadline <= created
+        or (not nativeClaim and createDeadline - created > createTimeout) or created > committed or committed >= createDeadline
         or committed > now or committed > maximum - maxWait
         or not cursor or cursor <= seq or cursor > total or (cursor ~= total and cursor % batch ~= 0)
         or not nextWatch or integer(field(root, 'createdShardCount', 16), false) ~= total
-        or field(root, 'commitPreparedAt', 16) ~= field(root, 'committedAt', 16)
+        or (not nativeClaim and field(root, 'commitPreparedAt', 16) ~= field(root, 'committedAt', 16))
         or tonumber(redis.call('ZSCORE', watch, ARGV[11])) ~= nextWatch then
     return {failure or 'STORAGE_MISMATCH'}
 end
 local wait = committed + maxWait
 if rootState == 'COMMITTED' and now >= wait then
     return {'DEADLINE_EXPIRED'}
+end
+local counterNames = {'successCount', 'failedCount', 'deadCount', 'skippedCount', 'cancelledCount'}
+local counters, actualCounters, terminal = {}, {0, 0, 0, 0, 0}, 0
+for index, name in ipairs(counterNames) do
+    local count = integer(field(root, name, 16), true)
+    if not count or count > total then
+        return {failure or 'COUNT_MISMATCH'}
+    end
+    counters[index] = count
+    terminal = terminal + count
+end
+if terminal >= total or redis.call('ZSCORE', gc, ARGV[11]) then
+    return {'COUNT_MISMATCH'}
+end
+-- publishResult 业务作用：物理分片分类已与根逐项一致后，在最后一次持权复验中提交分片结果。
+-- 参数说明: 无。
+-- 返回：拒绝失权或保留期不足的写入，成功时发布重试或终态及其配套索引。
+local function publishResult()
+    local member = ARGV[11] .. ':' .. ARGV[12]
+    if field(shard, 'executionKey', #ARGV[14]) ~= ARGV[14]
+            or field(shard, 'workerName', #ARGV[4]) ~= ARGV[4]
+            or field(root, 'fence:' .. ARGV[12], 16) ~= ARGV[3]
+            or tonumber(redis.call('ZSCORE', leases, member)) ~= currentLease then
+        return {failure or 'FENCING_REGRESSION'}
+    end
+    local result = rootState == 'CANCELLING' and 'CANCELLED' or inputResult
+    local retry = result == 'RETRY' and attempt < maxAttempts
+    if (retry and retryDelay > maximum - now) or (not retry and retention > maximum - now) then
+        return {'CLOCK_MISMATCH'}
+    end
+    local horizon = retry and now + retryDelay or now + retention
+    -- 结果和恢复索引必须覆盖既有责任及本次新责任，完成操作不通过续期物理TTL掩盖不足的保留期。
+    for _, key in ipairs(KEYS) do
+        local ttl = redis.call('PTTL', key)
+        if ttl ~= -1 and ttl ~= -2 and ttl <= math.max(wait, horizon, currentLease) - now then
+            return {'RETENTION_LIMIT'}
+        end
+    end
+    local nowText = string.format('%.0f', now)
+    -- 先退出原执行索引再发布新状态；任何后部异常都保留原结果意图的Unknown，不把半完成重新当作RUNNING。
+    redis.call('ZREM', leases, member)
+    redis.call('ZREM', ready, member)
+    redis.call('ZREM', receipts, member)
+    if retry then
+        redis.call('HSET', shard, 'state', 'RECEIVED', 'owner', '', 'leaseUntil', '',
+            'resultCode', result, 'resultSummary', ARGV[6], 'startVisibleAt', string.format('%.0f', horizon))
+        if nativeClaim and requestEpoch == 0 then
+            -- 原生监视器每次通知都会推进 Ready。独立保留本次业务退避截止，避免重复通知把可执行时刻不断推后。
+            redis.call('HSET', shard, 'retryNotBefore', string.format('%.0f', horizon), 'readyWakeupCount', '0')
+        end
+        redis.call('ZADD', ready, horizon, member)
+        return {'OK', 'RECEIVED', nowText}
+    end
+    local nextState = result == 'SUCCESS' and 'SUCCEEDED' or (result == 'CANCELLED' and 'CANCELLED'
+        or (result == 'RETRY' and 'DEAD' or 'FAILED'))
+    redis.call('HSET', shard, 'state', nextState, 'owner', '', 'leaseUntil', '', 'finishedAt', nowText,
+        'resultCode', result, 'resultSummary', ARGV[6])
+    local class = nextState == 'SUCCEEDED' and 1 or (nextState == 'FAILED' and 2 or (nextState == 'DEAD' and 3 or 5))
+    redis.call('HINCRBY', root, counterNames[class], 1)
+    if terminal + 1 == total then
+        local failed = counters[2] + counters[3] + ((class == 2 or class == 3) and 1 or 0)
+        local cancelled = counters[5] + (class == 5 and 1 or 0)
+        local finalState = rootState == 'CANCELLING' and 'CANCELLED' or (failed > 0 and 'FAILED'
+            or (counters[4] > 0 and 'PARTIAL_FAILED' or (cancelled == total and 'CANCELLED' or 'SUCCEEDED')))
+        -- 全部物理分类先成立才发布桶最终结果；普通根及其串行槽仍由独立聚合权威管理。
+        redis.call('HSET', root, 'state', finalState, 'finishedAt', nowText, 'expireAt', string.format('%.0f', horizon))
+        if nativeClaim then
+            -- 原生协调器依靠看门发现终态，扩展根仍保留原先已经配对的看门时刻。
+            redis.call('HSET', root, 'nextWatchAt', nowText)
+            redis.call('ZADD', watch, now, ARGV[11])
+        end
+        redis.call('ZADD', gc, horizon, ARGV[11])
+        redis.call('XADD', completion, 'MAXLEN', '~', ARGV[33], '*', 'event', 'FANOUT_COMPLETED',
+            'fanoutId', ARGV[11], 'rootRunId', ARGV[17], 'state', finalState)
+    end
+    return {'OK', nextState, nowText}
+end
+if nativeClaim then
+    -- 原生提交的所有分片、租约与逐类终态计数已由本次同槽复验确认。必须仍是同一执行人的当前分片。
+    if nativeClaim.root ~= root or nativeClaim.keys[5 + 2 * seq] ~= shard or nativeClaim.committed ~= field(root, 'committedAt', 16)
+            or field(shard, 'protocolVersion', 16) ~= ARGV[16] or field(shard, 'receivedByExecutorId', #ARGV[2]) ~= ARGV[2]
+            or redis.call('HEXISTS', shard, 'shardPlanDigest') ~= 0
+            or redis.call('HEXISTS', shard, 'shardBatchDigest') ~= 0 or failure then
+        return {failure or 'IDENTITY_MISMATCH'}
+    end
+    return publishResult()
 end
 local rootFields = {'fanoutId', 'rootRunId', 'rootAttempt', 'snapshotId', 'snapshotPayload', 'workerName',
     'contractRevision', 'schemaId', 'wireCodec', 'shardTotal', 'fanoutReceiptTimeoutMs', 'fanoutReceiptMaxRetries',
@@ -310,19 +397,6 @@ else
     elseif cancelCursor ~= 0 or nextWatch ~= protectedAt then
         return {'INCOMPLETE'}
     end
-end
-local counterNames = {'successCount', 'failedCount', 'deadCount', 'skippedCount', 'cancelledCount'}
-local counters, actualCounters, terminal = {}, {0, 0, 0, 0, 0}, 0
-for index, name in ipairs(counterNames) do
-    local count = integer(field(root, name, 16), true)
-    if not count or count > total then
-        return {failure or 'COUNT_MISMATCH'}
-    end
-    counters[index] = count
-    terminal = terminal + count
-end
-if terminal >= total or redis.call('ZSCORE', gc, ARGV[11]) then
-    return {'COUNT_MISMATCH'}
 end
 local batchDigests, messages, deliveredTimes, receiptDeadlines = {}, {}, {}, {}
 local timeout = integer(field(root, 'fanoutReceiptTimeoutMs', 16), false)
@@ -661,52 +735,4 @@ end
 if failure then
     return {failure}
 end
-local member = ARGV[11] .. ':' .. ARGV[12]
-if field(shard, 'executionKey', #ARGV[14]) ~= ARGV[14]
-        or field(shard, 'workerName', #ARGV[4]) ~= ARGV[4]
-        or field(root, 'fence:' .. ARGV[12], 16) ~= ARGV[3]
-        or tonumber(redis.call('ZSCORE', leases, member)) ~= currentLease then
-    return {failure or 'FENCING_REGRESSION'}
-end
-local result = rootState == 'CANCELLING' and 'CANCELLED' or inputResult
-local retry = result == 'RETRY' and attempt < maxAttempts
-if (retry and retryDelay > maximum - now) or (not retry and retention > maximum - now) then
-    return {'CLOCK_MISMATCH'}
-end
-local horizon = retry and now + retryDelay or now + retention
--- 结果和恢复索引必须覆盖既有责任及本次新责任，完成操作不通过续期物理TTL掩盖不足的保留期。
-for _, key in ipairs(KEYS) do
-    local ttl = redis.call('PTTL', key)
-    if ttl ~= -1 and ttl ~= -2 and ttl <= math.max(wait, horizon, currentLease) - now then
-        return {'RETENTION_LIMIT'}
-    end
-end
-local nowText = string.format('%.0f', now)
--- 先退出原执行索引再发布新状态；任何后部异常都保留原结果意图的Unknown，不把半完成重新当作RUNNING。
-redis.call('ZREM', leases, member)
-redis.call('ZREM', ready, member)
-redis.call('ZREM', receipts, member)
-if retry then
-    redis.call('HSET', shard, 'state', 'RECEIVED', 'owner', '', 'leaseUntil', '',
-        'resultCode', result, 'resultSummary', ARGV[6], 'startVisibleAt', string.format('%.0f', horizon))
-    redis.call('ZADD', ready, horizon, member)
-    return {'OK', 'RECEIVED', nowText}
-end
-local nextState = result == 'SUCCESS' and 'SUCCEEDED' or (result == 'CANCELLED' and 'CANCELLED'
-    or (result == 'RETRY' and 'DEAD' or 'FAILED'))
-redis.call('HSET', shard, 'state', nextState, 'owner', '', 'leaseUntil', '', 'finishedAt', nowText,
-    'resultCode', result, 'resultSummary', ARGV[6])
-local class = nextState == 'SUCCEEDED' and 1 or (nextState == 'FAILED' and 2 or (nextState == 'DEAD' and 3 or 5))
-redis.call('HINCRBY', root, counterNames[class], 1)
-if terminal + 1 == total then
-    local failed = counters[2] + counters[3] + ((class == 2 or class == 3) and 1 or 0)
-    local cancelled = counters[5] + (class == 5 and 1 or 0)
-    local finalState = rootState == 'CANCELLING' and 'CANCELLED' or (failed > 0 and 'FAILED'
-        or (counters[4] > 0 and 'PARTIAL_FAILED' or (cancelled == total and 'CANCELLED' or 'SUCCEEDED')))
-    -- 全部物理分类先成立才发布桶最终结果；普通根及其串行槽仍由独立聚合权威管理。
-    redis.call('HSET', root, 'state', finalState, 'finishedAt', nowText, 'expireAt', string.format('%.0f', horizon))
-    redis.call('ZADD', gc, horizon, ARGV[11])
-    redis.call('XADD', completion, 'MAXLEN', '~', ARGV[33], '*', 'event', 'FANOUT_COMPLETED',
-        'fanoutId', ARGV[11], 'rootRunId', ARGV[17], 'state', finalState)
-end
-return {'OK', nextState, nowText}
+return publishResult()

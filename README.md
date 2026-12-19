@@ -12,7 +12,7 @@ Go 使用显式组件接线，提供 MySQL 与 PostgreSQL Mapper 的强类型查
 
 Kafka 支持普通消费组和固定分区消费组。固定分区组可从稳定组提交或显式位置开始，重连后按已确认位点恢复。配置和结果语义见 [Kafka](nafka/README.md)。
 
-Redis Job 的 [普通与 Fanout 统一运行节点](nadis/job/README.md#普通与fanout统一运行节点) 在全部订阅 ACK、完整登记和首次心跳后开放业务，真实排干后注销。节点在后台接续持久 Ready、回执、根监视、租约回收及普通等待根处理。
+RedisJob 让多个执行节点共享持久任务状态。普通任务通过 Worker Stream 投递，Fanout 按兼容执行器快照定向分发。统一节点在登记、首轮心跳及所需订阅确认后接单，按持久索引恢复漏掉的提示，并保留发出后尚未确认的写入责任。 [RedisJob 运行架构](#redisjob-持久任务运行时)
 
 SQLite已准备owner可显式移交[napp来源组件](napp/README.md#sqlite来源生命周期)，在开放依赖前执行同源迁移，并在原Prepare中绑定强类型Mapper。原资源、回调、日志和文件实际排干后才确认关闭。
 也可使用NewSQLiteSourceFactoryComponent或对应Batch资源声明固定文件选项，在Prepare同步打开；未交付owner的初始化异常同样由原应用保留实际收尾责任。
@@ -28,39 +28,6 @@ SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移�
 | 参与维护 | [贡献指南](CONTRIBUTING.md) | [Contributing](CONTRIBUTING.en.md) |
 
 > 名称声明：本项目是独立开源项目，与美国国家航空航天局不存在隶属、赞助、认可或官方项目关系，不使用其官方视觉标识。见 [NOTICE](NOTICE)。
-
-`nadis/job`可从真实普通根等待确认冻结首次 Fanout 分片投递计划，并通过 `DeliverFanoutBatch` 显式接入原 Add 参数与已知连续前批，先随 pending 保存[有界普通根证明](nadis/job/README.md#fanout投递的普通根证明)，持久建立消息、回执和游标后再通知。连续投递允许[完整已接收前缀](nadis/job/README.md#fanout已接收前缀与连续投递)，目标不必等待全部成员投完才确认接收。可通过[显式通知处理](nadis/job/README.md#fanout显式通知处理)同步衔接持久接收、等待提示、容量延后及受管业务；宿主负责订阅与重驱，当前不提供 Fanout 节点自动协调或普通根聚合，详见[首次分片持久投递](nadis/job/README.md#fanout首次分片持久投递)。 目标端可通过[定向通知定位](nadis/job/README.md#fanout定向通知定位)冻结本地接收期望，也可与同私有来源的分片观察绑定为[接收原请求](nadis/job/README.md#fanout接收原请求)，只保留元数据及参数摘要；目标端可[有界读取原投递证明](nadis/job/README.md#目标端读取投递普通根证明)，并显式执行[当前普通根只读复验](nadis/job/README.md#目标接收前的当前普通根复验)；目标可执行[当前登记只读复验](nadis/job/README.md#目标接收前的当前登记复验)，也可通过[Fanout本地Handler绑定](nadis/job/README.md#fanout本地handler绑定)冻结函数与原声明并路由请求；可通过[catalog.Accept持久接收](nadis/job/README.md#fanout持久接收)同次刷新全部门禁并保留未知身份；接收不调用业务Handler。
-
-`FanoutStartRequest`可从原接收请求冻结[分片领取原请求](nadis/job/README.md#fanout领取原请求)，保持原消息、目标身份与Worker合同。纯构造保留历史材料；`FanoutHandlerCatalog.Start`显式复验当前根、目标和原消息后领取首次租约，保留共享消息且同owner采用不延长期限。真实业务执行与租约监督仍须显式接线。
-`catalog.NewReceivedStartRequest`提供[已接收通知的领取定位](nadis/job/README.md#已接收通知的领取定位)，从同源通知和当前RECEIVED观察冻结原领取协议；它保留原函数及参数见证，支持容量和重试历史，执行权仍由实际Start完整复验。
-
-原接收链可继续处理[容量等待前缀](nadis/job/README.md#fanout容量等待前缀)，按当前容量证据复验后领取，并接续提前启动后的重试，核对投递与完整取消历史。 `catalog.NewCapacityDeferRequest`提供[容量延后请求](nadis/job/README.md#fanout容量延后请求)，按原三键八参数冻结CONTINUE意图，保留接收及重试历史；纯构造不发送命令或重新开放容量等待窗口。 `catalog.DeferForCapacity`提供[持久容量延后](nadis/job/README.md#fanout持久容量延后)，保持首段CONTINUE窗口并交付正常延后或超窗证据；宿主负责本地准入、在线监督和容量判断，发送后Unknown先共同停止并独立留账。 `FanoutHandlerCatalog.NewFanoutAttempt`提供[单次本地持权窗口](nadis/job/README.md#fanout本地attempt)，按原租约、同次根与目标截止及完整调用耗时保守限制checkpoint；`LoadExecution`只读复验当前材料并冻结绑定原owner的业务上下文；业务容量、Handler监督、续租和完成由宿主显式管理。 `catalog.NewRenewRequest`提供[单次续租请求](nadis/job/README.md#fanout续租请求)的纯数据合同，保留原分片与本地Worker绑定。 `catalog.Renew`原子复验当前存活租约并交付持久续期与取消事实，独立保留Unknown；Raw回执不自动延长本地执行窗口。 `attempt.Renew(ctx)`提供[本地显式续租](nadis/job/README.md#fanout本地显式续租)，同次刷新根与唯一当前目标并在全部日志退出后复验旧窗口；DRAINING仅允许排干已有责任，过期owner不能复活。 `catalog.NewFinishRequest`提供[不可变分片完成请求](nadis/job/README.md#fanout完成请求)，保留原八键十四参数与有界结果摘要；构造不提交状态或根计数。 `catalog.Finish`提供[分片持久完成](nadis/job/README.md#fanout分片持久完成)，完整核对实际成员与根计数后提交重试或终态，最后成员发布桶结果；独立保留Unknown，普通等待根仍须另行完成。 `attempt.Finish`提供[本地单次完成](nadis/job/README.md#fanout本地单次完成)，先关闭业务安全点再提交，协作取消沿旧窗口收口，真实失权不能重新取得完成权。 原领取链可接续[规范重试前缀](nadis/job/README.md#fanout重试前缀)，递增 attempt/token，并让后续上下文、显式续租和连续投递保持同一执行身份。 连续投递还可观察[完整执行历史与早终态前缀](nadis/job/README.md#fanout执行历史与早终态前缀)，逐类核对实际终态与根计数；原消息退出只供生产端只读观察，本地执行权仍须完整原消息。
-`catalog.NewHandlerExecutor()`提供[受管Fanout Handler](nadis/job/README.md#受管fanout-handler)：领取前取得总容量、Worker容量和FID/seq唯一责任，沿初始节点与租约窗口同步监督业务、真实退出及一次完成；已领取未收口保留独立待核对记录。
-`catalog.NewRenewingHandlerExecutor()`提供[受管Fanout自动续租](nadis/job/README.md#受管fanout自动续租)，沿实际确认的节点及attempt窗口维持原业务责任，所有已发续租和日志真实退出后才提交完成。
-`profile.NewFanoutSubscriptionPlan(identity)`提供[固定桶订阅计划](nadis/job/README.md#fanout固定桶订阅计划)，冻结稳定节点通知及本次启动回执的频道合同，按桶惰性派生。`plan.NewSubscription()`提供[实际订阅会话](nadis/job/README.md#fanout实际订阅会话)，全部频道真实ACK后才Ready，连接失效或队列溢出永久关闭当前代次，Close与Wait保留真实资源责任；节点登记、任务处理及持久重驱由宿主组合。
-`consumer.ProcessSignal(ctx, signal)`提供[真实信号处理](nadis/job/README.md#fanout真实信号处理)，从当前订阅通知只读寻找本地Worker，在发布通知责任时复验原代次，再交接持久接收和受管业务；寻址不读取参数正文，回执由宿主另行分流。
-`registry.NewFanoutHeartbeatLoop(subscription)`提供[订阅绑定心跳](nadis/job/README.md#fanout订阅绑定心跳)，只在原订阅完整ACK和节点完整登记后启动。订阅失效先关闭新工作资格，再沿同一心跳修订发布DRAINING，已有业务按真实租约排干；更高代次订阅不会隐式恢复旧owner。
-`registry.NewFanoutHeartbeatSupervisor(subscription)`提供[订阅恢复监督](nadis/job/README.md#fanout订阅恢复监督)，以同一节点owner串行确认更高代次及实际ACTIVE后交接资格。保护态的续期OK继续排干，主动停止不会被晚到回执解除，已有业务保持原租约与真实退出责任。
-`profile.NewRuntimeHandlerCatalog(bindings)`提供[普通与Fanout运行时绑定](nadis/job/README.md#普通与fanout运行时绑定)，将两角色的原声明与Handler整批冻结为同一全量Registry及独立路由视图，共享登记、心跳和注销事实；执行容量及节点装配仍由宿主组合。
-
-`runtimeCatalog.NewHandlerExecutor()`及`NewRenewingHandlerExecutor()`提供[普通与Fanout共同执行域](nadis/job/README.md#普通与fanout共同执行域)，两角色共用总容量与停止保护，回调、defer、控制和日志真实退出后才归还容量；宿主继续管理登记、心跳、消费及排干顺序。
-
-`runtimeExecutor.NewDispatchConsumer()`及`NewNotificationConsumer()`提供[两角色消费者共同装配](nadis/job/README.md#普通与fanout消费者共同装配)，复用原有执行器与共同业务容量，保留读取、通知、循环和日志的真实控制责任；停止后等待全部实际退出，再由宿主管理节点及借用资源。
-
-`consumer.NewSupervisedDispatchLoop(supervisor, workers)`提供[普通消费的订阅恢复监督](nadis/job/README.md#普通消费的订阅恢复监督)，临时失联暂停新读取，完整ACTIVE确认及正式采用后继续；旧业务保留续租与排干，永久停止保持关闭。
-
-`consumer.NewSignalLoop(supervisor, workers)`提供[受管Fanout信号循环](nadis/job/README.md#fanout受管信号循环)，固定worker读取监督器已正式采用的订阅代次；恢复期间暂停新提示，正常停止保留旧业务及续租，全部真实调用和诊断退出后才归还消费owner。
-
-`nadis/job`支持以真实已知整桶缺席回收和更高token的新准备显式重入：当前普通根与完整旧栅栏复验后，同槽暂存、RENAME替换、watch依次发布，成功沿原Add/Commit继续；部分发布不补写、旧未知不自动清除，现有Rust/Java协调器同source并行不支持。
-
-
-全物理取消通过 `FanoutPhysicalCancelCleanupPlan` 冻结原完整终态与批量，`CleanupFanoutPhysicalCancelBatch` 沿真实已知前批连续回收规范 shard，最后释放旧根载荷并保留控制栅栏。共享 inbox、消息和全部消费组 PEL 保持原样；部分进度不自动补齐，未知责任先保护且不自动清账。
-
-全物理回收的真实末批确认可与更高token的新准备冻结为 `FanoutPhysicalCancelReentryRequest`，再由 `BeginFanoutAfterPhysicalCancelCleanup` 复验当前普通根与完整旧栅栏，以同槽暂存、原子替换和最后发布 watch 建立新代次。规范根始终存在，部分不补，成功沿原 Add/Commit 继续且不清除旧未知。
-
-原 Add 计划创建取消通过 `FanoutCreatingCancelCleanupPlan` 冻结物理与独立缺席账，`CleanupFanoutCreatingCancelBatch` 沿真实已知前批和原动作归属连续回收，最终保留 49 字段控制栅栏。共享消息和全部消费组 PEL 保持原样，部分状态不补齐，成功与采用不自动清除旧未知。
-
-原 Add 计划创建取消的完整末批确认与更高 token 新准备可冻结为独立 `FanoutCreatingCancelReentryRequest`，保留完整 49 字段见证及物理、独立缺席责任。`BeginFanoutAfterCreatingCancelCleanup` 复验当前普通根和完整旧栅栏后，以完整暂存、原子替换和最后发布 watch 建立新代次，成功沿原 Add/Commit 继续；部分不补，旧未知不自动清除。
 
 ## Java、Rust 和 Go 的 RedisJob 与计数互通
 
@@ -85,6 +52,19 @@ SQLiteSourcePlan可整批冻结已求值配置，并在完整绑定受信迁移�
 napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Runner 负责固定分区顺序；nasched 负责触发。应用也可独立使用组件，此时启动门禁、连接、并发和停机顺序由宿主负责。
 
 事务只覆盖同一数据库事务域。AfterCommit 为内存通知；缓存为可失效副本；Saga client 为外部协调服务的调用方。naidempotency的MySQL和PostgreSQL适配支持各自同事务持久幂等，进程内store不跨副本共享。其它崩溃恢复、Inbox/Outbox或数据面fencing仍须由各自持久协议提供，不能用本地锁或超时包装替代。
+
+## RedisJob 持久任务运行时
+
+`nasa/nadis/job` 把任务定义、投递、执行权和完成结果写到同一 Redis 来源的持久账本。普通任务按调度分片推进，经 Worker Stream 交付。Fanout 创建时冻结兼容执行器快照，按批次建立分片与定向 inbox。目标确认持久接收后再申请本地容量，以当前分派、owner、attempt token 和租约取得执行权。 [组件指南](nadis/job/README.md#运行架构与适用边界)
+
+| 阶段 | 应用如何接入 |
+| --- | --- |
+| 准备 | 显式提供 Redis 客户端、来源、布局、运行配置、任务定义及 Handler。用 `Layout.Confirm`、`RuntimeProfile.Confirm` 和 `ProbeCapabilities` 核对持久配置及后端。 |
+| 运行 | 用 `NewRuntimeNode` 接入已确认的借用订阅，或用 `NewRuntimeNodeWithSubscriptionPlan` 由节点持有 Fanout 订阅。两角色共用登记、心跳与总执行容量。 |
+| 恢复 | 节点扫描持久回执、Ready、根等待和过期租约索引。原提示到期只结束当前处理，已确认接收保留。实际来源故障进入监督，结果未知的写入保留原意图并关闭新准入。 |
+| 排干 | `StopAdmission` 停止接单。已受理任务沿有效租约排干，完成注销后由宿主关闭借用的客户端。以 `Snapshot`、`Run` 和 `Wait` 核对就绪、占用与待核对责任。 |
+
+宿主负责发起新 Fanout、管理任务定义和核对未决意图。Handler 对外部系统的副作用须用业务幂等及由该系统验证的 fencing。跨语言部署须核对所用操作和持久布局，Go 增强的 Fanout 取消回收与显式重入应由同一协调所有者负责。 [协议、超时和恢复](nadis/job/README.md#普通与fanout统一运行节点)
 
 ## 依赖与导入
 
@@ -130,6 +110,7 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 | [naoutbox-pgsql](naoutbox-pgsql/README.md) | `nasa/naoutbox-pgsql` | 固定来源PostgreSQL同事务事件追加、租户在飞配额与原子释放、冻结lane路由与精确重复核验、独立通道租约fencing、聚合根轮转与头事件顺序保护、原子前缀确认、显式死信预算、独立fencing终态保留清理、持久积压观测与本地提交唤醒 |
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP 客户端、原始 Payload、发起、查询、审计和实例管理 |
 | [nadis](nadis/README.md) | `nasa/nadis` | Redis 批次、锁、选主、编号；含 partition/search 子包 |
+| [RedisJob](nadis/job/README.md) | `nasa/nadis/job` | 普通与 Fanout 持久任务、节点监督、分派租约、回执和索引恢复、未知结果留账 |
 | [cacheable](cacheable/README.md) | `nasa/cacheable` | 类型化纯本地、L1/L2、受管 Hash 分组与显式失效 |
 | [naauthz](naauthz/README.md) | `nasa/naauthz` | 有界路由scope与原子策略更新、冻结覆盖门禁、同请求主体/策略快照及有界失败封闭对象授权；通过naweb显式接线，不执行token认证 |
 | [nauth-oauth](nauth-oauth/README.md) | `nasa/nauth-oauth` | 有界RSA公钥、固定来源串行刷新、metadata发现、同帧last-good与实际验签新鲜度门禁；通过naweb及napp显式接线 |
@@ -183,20 +164,3 @@ napp 负责依赖图与资源 owner；nabudget 负责期限和容量；napart.Ru
 ## 许可证
 
 采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可证，使用者可选择其一。许可说明见 [LICENSE](LICENSE)。
-
-
-显式重入的新创建根采用拒绝旧阶段控制和未知字段，保留合法Add进度及其后续Commit；各取消来源的私有权威保持独立。
-
-`Layout.ScanFanoutDue`返回三类分片候选与独立GC根候选。`Layout.ScanFanoutWatchDue`单独选取看门狗到期根。每组最多4096项，实际推进时须重新核对当前状态。[Fanout桶到期索引](nadis/job/README.md#fanout桶到期索引)
-
-`RuntimeProfile.NewFanoutReceiptRetryRequest`可从同一原Layout的根与分片观察冻结[Fanout回执重发请求](nadis/job/README.md#fanout回执重发请求)，保留创建时回执策略、原目标和消息；纯构造不访问Redis或发送通知。
-
-`RuntimeProfile.NewFanoutReadyPromotionRequest`提供[已接收分片唤醒纯请求](nadis/job/README.md#fanout已接收分片唤醒纯请求)，保留原目标、消息与接收及重试历史，使用当前Ready运行配置；构造不发布通知或取得执行权。
-
-`RuntimeProfile.NewFanoutReadyPromoter`提供[Fanout持久Ready唤醒](nadis/job/README.md#fanout持久ready唤醒)，复验当前分片后推进Ready索引并通知原目标。容量耗尽与唤醒耗尽分别交付，发布未知保留独立未决。
-
-原生Ready唤醒后的同目标历史可沿[接收后的完整执行流程](nadis/job/README.md#fanout已接收唤醒历史)继续，普通唤醒计数与真实容量等待分别处理；当前消息、可见点、fence和租约仍须完整复验。
-
-`RuntimeProfile.NewFanoutReceiptRetrier`提供[Fanout持久回执重发](nadis/job/README.md#fanout持久回执重发)：复验当前根和原assignment后推进到期回执，按冻结策略有界退避并发布原消息通知；结果无法确认时先停止新准入并保留独立未决责任。
-
-[Fanout接收重发历史](nadis/job/README.md#fanout接收重发历史)可贯穿同一初始分配的接收、容量等待、投递、领取、续租和完成；受管通知处理会重新读取当前记录，保持原消息与策略，独立重发未决账持续保留。

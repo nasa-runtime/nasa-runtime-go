@@ -2877,7 +2877,9 @@ if err != nil {
 
 ## 能力边界
 
-这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga 或跨数据源事务。FileConfigSource 提供来源候选门禁，ConfigView 固定期望值与目标状态，ConfigStore 提供原子视图交换及已准备目标的同步安装发布。FileConfigReloader 提供显式触发的本地候选准备、有效材料跟踪、同值跳过及真实回收；FileConfigDriver 提供显式接线的本地文件自动驱动；远端来源、密钥轮换和各命名资源适配器仍须单独配置与实现。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
+这些组件不提供持久任务、跨实例唯一执行、RedisJob 共享账本、Saga 或跨数据源事务。需要 RedisJob 时，宿主显式准备和驱动 `nadis/job` 节点，并在释放 Redis 连接前等待节点排干。 [RedisJob 生命周期](../nadis/job/README.md#普通与fanout统一运行节点)
+
+FileConfigSource 提供来源候选门禁，ConfigView 固定期望值与目标状态，ConfigStore 提供原子视图交换及已准备目标的同步安装发布。FileConfigReloader 提供显式触发的本地候选准备、有效材料跟踪、同值跳过及真实回收；FileConfigDriver 提供显式接线的本地文件自动驱动；远端来源、密钥轮换和各命名资源适配器仍须单独配置与实现。本地 cron 使用当前 Go 实现的语义，不据此声明 Java/Rust/Go 的 RedisJob cron 完全互通。
 
 `hystrix` 的通用与 HTTP 限时路径在正文真实退出后才归还并发额度。超时响应不证明外部效果未发生；它没有完整应用 owner 或断路器状态机。没有业务超时时，同步执行仍依赖正文响应传入 context。限时 HTTP 路径缓冲响应，不适用于流式输出，输出大小还需由业务入口限制。
 

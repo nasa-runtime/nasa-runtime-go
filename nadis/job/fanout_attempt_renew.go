@@ -102,7 +102,7 @@ func (s *fanoutAttemptState) fanoutOwnerRenewRequest(attempt int32, token int64)
 	if _, err := catalog.bindNotification(a.notification); err != nil || attempt <= 0 || token <= 0 {
 		return nil, ErrFanoutRenewRequest
 	}
-	return freezeFanoutRenewRequest(a.notification.receiver, FanoutRenewRequestDescription{
+	request, err := freezeFanoutRenewRequest(a.notification.receiver, FanoutRenewRequestDescription{
 		Qualifier:          r.Qualifier,
 		Namespace:          r.Namespace,
 		Bucket:             n.Bucket,
@@ -125,6 +125,10 @@ func (s *fanoutAttemptState) fanoutOwnerRenewRequest(attempt int32, token int64)
 		AttemptToken:       token,
 		Owner:              r.Identity.ExecutorID,
 	})
+	if err == nil {
+		request.state.native = s.native
+	}
+	return request, err
 }
 
 // protect 业务作用：在任何Raw诊断之前不可逆地应用取消、失败及旧窗口耗尽，本方法只发布内存保护。
@@ -212,8 +216,8 @@ func (o *fanoutRenewal) failAuthority() {
 func (o *fanoutRenewal) readAuthority(ctx context.Context, result *FanoutRenewResult) (time.Duration, error) {
 	s := o.owner
 	p, r := s.profile, s.request.accept
-	proof, err := p.readFanoutDeliveryRootProof(ctx, r)
-	if err != nil || proof == nil {
+	proof, err := p.readFanoutDeliveryRootProof(ctx, r, true)
+	if err != nil || proof == nil || !sameFanoutClaim(s.native, proof.native) {
 		return 0, ErrFanoutAttemptRenewalAuthority
 	}
 	root, err := p.verifyFanoutAcceptOrdinary(ctx, r, proof)

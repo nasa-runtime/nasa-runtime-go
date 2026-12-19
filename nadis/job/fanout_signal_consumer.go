@@ -15,6 +15,7 @@ type fanoutSignalAdmission struct {
 	signal   FanoutSignalDescription
 	locator  *fanoutNotificationState
 	deadline time.Time
+	fromLoop bool
 }
 
 // ProcessSignal 业务作用：从真实当前订阅信号有界寻找本地Worker，再交接原通知接收与受管业务流程。
@@ -30,8 +31,8 @@ func (c *FanoutNotificationConsumer) ProcessSignal(ctx context.Context, signal *
 // 参数说明：
 // - ctx：原节点工作上下文和协作取消。
 // - signal：当前待处理的真实通知。
-// - until：同一提示的旧节点窗口截止；零值表示首次处理。
-// 返回：确定接收、等待或业务结果，由当前节点与订阅共同复验可继续受理的时限。
+// - until：同一提示的旧节点窗口截止。显式 ProcessSignal 传零值，由本次调用捕获。
+// 返回：确定接收、等待或业务结果。信号循环的提示在只读寻址时耗尽原窗口，返回资格拒绝及原截止供 Worker 丢弃。
 func (c *FanoutNotificationConsumer) processSignalUntil(ctx context.Context, signal *FanoutSignal, until time.Time) (result *FanoutNotificationResult, err error) {
 	if c == nil || c.state == nil {
 		return nil, ErrFanoutNotificationConsumer
@@ -45,6 +46,7 @@ func (c *FanoutNotificationConsumer) processSignalUntil(ctx context.Context, sig
 		return nil, err
 	}
 	admission.deadline = until
+	admission.fromLoop = !until.IsZero()
 	s.beginControl()
 	defer s.endControl()
 	resolving, sourceHeld := false, false
@@ -75,25 +77,35 @@ func (c *FanoutNotificationConsumer) processSignalUntil(ctx context.Context, sig
 	resolving = true
 	rpc, cancel := context.WithDeadline(ctx, minSignalDeadline(admission.deadline))
 	defer cancel()
-	if layoutCallContext(rpc) != nil {
-		returned = true
-		return nil, ErrLayoutContext
-	}
+	var worker string
 	source := s.catalog.profile.layout.source
-	select {
-	case source.slots <- struct{}{}:
-		sourceHeld = true
-	default:
-		returned = true
-		return nil, ErrSourceBusy
-	}
-	worker, err := s.readSignalWorker(rpc, admission.locator)
-	if err != nil || ctx.Err() != nil || !time.Now().Before(admission.deadline) {
-		if ctx.Err() != nil {
-			err = ErrLayoutContext
-		} else if err == nil {
-			err = ErrFanoutHandlerAuthority
+	if err = layoutCallContext(rpc); err == nil {
+		select {
+		case source.slots <- struct{}{}:
+			sourceHeld = true
+		default:
+			returned = true
+			return nil, ErrSourceBusy
 		}
+		worker, err = s.readSignalWorker(rpc, admission.locator)
+	}
+	switch {
+	case ctx.Err() != nil && (err == nil || err == ErrLayoutContext):
+		err = ErrLayoutContext
+	case admission.fromLoop:
+		err = fanoutSignalReadError(ctx, rpc, admission.deadline, err)
+		if err == ErrFanoutHandlerAuthority {
+			// 寻址尚未取得持久写权。把实际截止交回 Worker，禁止借新心跳重试。
+			returned = true
+			return &FanoutNotificationResult{
+				description: FanoutNotificationResultDescription{Code: "skipped"},
+				deadline:    admission.deadline,
+			}, err
+		}
+	case err == nil && !time.Now().Before(admission.deadline):
+		err = ErrFanoutHandlerAuthority
+	}
+	if err != nil {
 		returned = true
 		return nil, err
 	}
@@ -229,14 +241,18 @@ func minSignalDeadline(deadline time.Time) time.Time {
 // 参数说明：
 // - ctx：原节点旧窗口内的有界只读期限，Source由调用方持有。
 // - locator：复用原信封协议取得的同桶稳定坐标，临时声明不作为业务绑定。
-// 返回：规范Worker或已前进空值；异常、超预算或来源/协议错误为只读Verification，不产生任务写入Unknown。
+// 返回：规范 Worker 或已前进空值；本次上下文到期为 ErrLayoutContext，独立来源或回执错误保留只读核验错误，不产生写入未决。
 func (s *fanoutNotificationConsumerState) readSignalWorker(ctx context.Context, locator *fanoutNotificationState) (string, error) {
 	p := s.catalog.profile
 	if err := p.readFanoutDeliveryMarkers(ctx); err != nil {
 		return "", err
 	}
+	// 两份标记已确认后仍要复验原窗口，避免提示到期后继续消耗当前来源。
+	if err := layoutCallContext(ctx); err != nil {
+		return "", err
+	}
 	d := locator.description
-	raw, err := p.layout.source.client.Eval(ctx, readFanoutSignalWorkerScript, []string{d.Keys[1]},
+	raw, read, err := p.layout.source.evalFanoutRead(ctx, readFanoutSignalWorkerScript, []string{d.Keys[1]},
 		d.Receiver.Qualifier,
 		strconv.FormatInt(int64(p.layout.description.ProtocolVersion), 10),
 		d.FanoutID,
@@ -246,12 +262,9 @@ func (s *fanoutNotificationConsumerState) readSignalWorker(ctx context.Context, 
 		d.Receiver.Identity.StartupID,
 		strconv.FormatInt(d.AssignmentEpoch, 10),
 		d.MessageID,
-	).Result()
-	if ctx.Err() != nil {
-		return "", ErrLayoutContext
-	}
-	if err != nil {
-		return "", ErrFanoutNotificationVerification
+	)
+	if err := p.layout.source.fanoutReadError(ctx, read, err, ErrFanoutNotificationVerification); err != nil {
+		return "", err
 	}
 	fields, ok := raw.([]any)
 	if !ok || len(fields) < 1 || len(fields) > 2 {

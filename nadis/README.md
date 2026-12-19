@@ -1,27 +1,16 @@
 # nadis
 
-提供 Redis 批次命令、微批、锁、选主、Pub/Sub、Snowflake 编号与消息分区协调。导入 `nasa/nadis`，搜索和分区消费分别导入子包。
+[中文](README.md) | [English](README.en.md)
 
-`RuntimeProfile.NewFanoutStartRequest`和`FanoutHandlerCatalog.NewStartRequest`沿真实原接收请求冻结原九键二十三参数，`ResolveStartRequest`保持同catalog原函数路由。构造不确认当前分片状态、取得执行权或确认消息，见[Fanout领取原请求](job/README.md#fanout领取原请求)。
-`FanoutHandlerCatalog.Start`提供[首次分片持久领取](job/README.md#fanout首次持久领取)，完整当前门禁后发布fence和租约，只ACK自己的固定组并保留原消息。它返回持久事实；真实Handler调用与本地权威由宿主管理。
-`catalog.NewReceivedStartRequest`提供[已接收通知的领取定位](job/README.md#已接收通知的领取定位)，从同源通知和当前RECEIVED观察冻结原领取协议；它保留原函数及参数见证，支持容量和重试历史，执行权仍由实际Start完整复验。
-
-原接收链可继续处理[容量等待前缀](job/README.md#fanout容量等待前缀)，按当前容量证据复验后领取，并接续提前启动后的重试，核对投递与完整取消历史。 `catalog.NewCapacityDeferRequest`提供[容量延后请求](job/README.md#fanout容量延后请求)，按原三键八参数冻结CONTINUE意图，保留接收及重试历史；纯构造不发送命令或重新开放容量等待窗口。 `catalog.DeferForCapacity`提供[持久容量延后](job/README.md#fanout持久容量延后)，保持首段CONTINUE窗口并交付正常延后或超窗证据；宿主负责本地准入、在线监督和容量判断，发送后Unknown先共同停止并独立留账。 `FanoutHandlerCatalog.NewFanoutAttempt`提供[本地单次attempt](job/README.md#fanout本地attempt)，从自身真实领取结果建立保守单调窗口，支持不可逆撤权及真实在途等待；`LoadExecution`只读复验并交付绑定原owner的不可变Fanout业务上下文。 `catalog.NewRenewRequest`可从同私有来源的RUNNING观察冻结[续租定位材料](job/README.md#fanout续租请求)，构造不发送命令。 `catalog.Renew`以当前assignment、fence及正确恢复索引续期存活分片，发送后Unknown先关门留账。 `attempt.Renew(ctx)`提供[本地显式续租](job/README.md#fanout本地显式续租)，同次刷新根与唯一当前目标并在全部日志退出后复验旧窗口；DRAINING仅允许排干已有责任，过期owner不能复活。 `catalog.NewFinishRequest`提供[不可变分片完成请求](job/README.md#fanout完成请求)，保留原八键十四参数与有界结果摘要；构造不提交状态或根计数。 `catalog.Finish`提供[分片持久完成](job/README.md#fanout分片持久完成)，完整核对实际成员与根计数后提交重试或终态，最后成员发布桶结果；独立保留Unknown，普通等待根仍须另行完成。 `attempt.Finish`提供[本地单次完成](job/README.md#fanout本地单次完成)，先关闭业务安全点再提交，协作取消沿旧窗口收口，真实失权不能重新取得完成权。 原领取链可接续[规范重试前缀](job/README.md#fanout重试前缀)，递增 attempt/token，并让后续上下文、显式续租和连续投递保持同一执行身份。 连续投递还可观察[完整执行历史与早终态前缀](job/README.md#fanout执行历史与早终态前缀)，逐类核对实际终态与根计数；原消息退出只供生产端只读观察，本地执行权仍须完整原消息。
-`catalog.NewHandlerExecutor()`提供[受管Fanout Handler](job/README.md#受管fanout-handler)：领取前取得总容量、Worker容量和FID/seq唯一责任，沿初始节点与租约窗口同步监督业务、真实退出及一次完成；已领取未收口保留独立待核对记录。
-`catalog.NewRenewingHandlerExecutor()`提供[受管Fanout自动续租](job/README.md#受管fanout自动续租)，沿实际确认的节点及attempt窗口维持原业务责任，所有已发续租和日志真实退出后才提交完成。
-`profile.NewRuntimeHandlerCatalog(bindings)`提供[普通与Fanout运行时绑定](job/README.md#普通与fanout运行时绑定)，两角色复用同一全量Registry，保留独立的任务/Worker路由、部分登记事实与注销责任；不自动启动节点或合并执行容量。
-
-`runtimeCatalog.NewHandlerExecutor()`及`NewRenewingHandlerExecutor()`提供[普通与Fanout共同执行域](job/README.md#普通与fanout共同执行域)，显式合并两角色总容量与停止保护，保持各Worker、物理任务及未决账；实际业务、控制和诊断退出后才排干。
-
-`runtimeExecutor.NewDispatchConsumer()`及`NewNotificationConsumer()`提供[两角色消费者共同装配](job/README.md#普通与fanout消费者共同装配)，复用原有执行器与共同业务容量，保留读取、通知、循环和日志的真实控制责任；停止后等待全部实际退出，再由宿主管理节点及借用资源。
-
-`consumer.NewSupervisedDispatchLoop(supervisor, workers)`提供[普通消费的订阅恢复监督](job/README.md#普通消费的订阅恢复监督)，临时失联暂停新读取，完整ACTIVE确认及正式采用后继续；旧业务保留续租与排干，永久停止保持关闭。
-
-`consumer.NewSignalLoop(supervisor, workers)`提供[受管Fanout信号循环](job/README.md#fanout受管信号循环)，固定处理worker跟随监督器已确认的当前订阅，临时失效暂停新读取，真实I/O、业务、defer和诊断结束后才交还消费责任。
+`nasa/nadis` 提供 Redis 批次命令、微批、锁、选主、Pub/Sub、Snowflake 编号与流事件。`nasa/nadis/partition` 管理分区消费，`nasa/nadis/search` 提供搜索，`nasa/nadis/job` 管理普通和 Fanout 持久任务。各入口显式借用宿主提供的 Redis 客户端。
 
 ## Java、Rust 和 Go 的 RedisJob 与计数互通
 
 三端连接相同 Redis，使用来源 `primary`、命名空间 `billing`、手工任务 `wallet-sweep` 和同名 JSON schema。在去重记录有效期内，用原参数重试请求 `settle-42` 会得到同一个 Run ID。
+
+三端可同时运行同一普通任务。首次提交方写入 Run，符合合同的执行器竞争领取。Cron、固定频率、固定延迟和手工触发共用这套执行权规则。处理器在业务写入前检查当前租约，下游按业务键去重并校验令牌。进程退出后可能再次交付，首次载荷和 Run ID 保持不变。
+
+多个 Redis 数据源可共用任务名，各自维护去重记录、调度和执行权。三端通过相同的数据源标识路由。Go、Rust 和 Java 可在同一批次中分别执行分片，取消和回收由兼容的协调器统一负责。
 
 | 端 | 提交手工任务 | Hash 字段减零 |
 | --- | --- | --- |
@@ -31,9 +20,15 @@
 
 共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](redis-interop.md)。 [English guide](redis-interop.en.md)
 
-## 连接与配置
+## RedisJob 持久任务
 
-`profile.NewRuntimeNode` 和 `profile.NewRuntimeNodeWithSubscriptionPlan` 提供[普通与 Fanout 统一运行节点](job/README.md#普通与fanout统一运行节点)，共享全量 Registry、唯一心跳及业务总容量。自有订阅由节点建立、断线换代及关闭，借用订阅由宿主通过恢复入口交接。两角色在恢复时暂停新读取，永久停止后保持 Draining 直到真实排干。宿主负责准备布局和任务定义。
+普通任务通过 Worker Stream 投递，Fanout 从兼容执行器快照建立分片和定向 inbox。目标先持久确认接收，再核对当前分派、owner、attempt token 与租约取得执行权。持久回执、Ready 和到期索引为失去 Pub/Sub 提示后的恢复提供依据。 [运行架构](job/README.md#运行架构与适用边界)
+
+`NewRuntimeNode` 使用宿主已确认的订阅，`NewRuntimeNodeWithSubscriptionPlan` 由运行节点建立并恢复订阅。共用登记、心跳及业务总容量的两角色只在已确认后接单。原提示到期结束当次处理，已确认接收继续保留。写入结果未知时关闭相关新准入，保留原操作的待核对责任。 [运行节点与写入结果](job/README.md#普通与fanout统一运行节点)
+
+宿主确认来源、持久布局、运行配置和任务定义后驱动节点。正常停止先关闭准入，已受理业务沿有效租约排干，再处理订阅与注销。所有借用者退出后由宿主关闭 Redis 客户端。跨语言部署须匹配实际支持的操作与持久合同。 [中文组件指南](job/README.md) · [English component guide](job/README.en.md)
+
+## 连接与配置
 
 宿主创建 `go-redis/v9` 客户端，配置认证、TLS、连接池、I/O 期限及重试，再显式注入组件。这里没有统一的 Redis YAML 加载器或自动创建连接的应用目录。共享客户端必须有唯一关闭者，依赖它的任务真实退出后才关闭。
 
@@ -52,7 +47,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 | ID | `WorkerIDNamespace.AllocateManaged` | 永久消耗 workerId，受管生成器限制批量和逻辑超前 |
 | 搜索 | `search.Bind[T]` | 需要 Redis Search，JSON 能力另需对应模块 |
 | 分区流 | `partition.PollCoordinator` | 持有任期、PEL 恢复、业务执行与 ACK 责任分别建模 |
-| RedisJob普通任务与协议 | `job.NewSources`、`job.Layout`、`job.RuntimeProfile`、`job.NewExecutorIdentity`、`job.ExecutorRegistry`、`job.OrdinaryNode`、`job.MaintenanceLoop`、`job.DispatchLoop`、`job.NewPayload` | 冻结来源、布局与运行参数确认、只读全主节点命令元数据、显式执行器身份与有界登记/单Worker能力退役/心跳/保守单调存活预算/撤权/注销、有界两阶段注册表回收与Fanout兼容能力快照、冻结普通Handler绑定、有界同步Handler调用与初始租约监督及显式自动续租、普通Dispatch单条非阻塞消费与PEL优先接管/有界元数据/真实排干、有界业务结果与普通Run冻结领取/续租/完成/过期恢复/延后请求、并行及串行持久领取与普通Run单次持久续租/完成/过期恢复/受控延后与显式attempt本地单调租约门禁与原子冻结执行上下文、Fanout根控制及分片执行材料原子投影、定义登记与定义/Run原子快照、幂等手工Run创建、有界到期扫描、本地误触发计划与单项及批量CAS触发、期望版本管理、逐分片准入、冻结IANA数字Cron及严格载荷；OrdinaryNode显式装配普通节点的登记、心跳、维护、消费与真实排干，宿主管理共享定义与未知核对，见[协议边界](job/README.md) |
+| RedisJob 普通任务与 Fanout | `job.NewSources`、`job.Layout`、`job.RuntimeProfile`、`job.RuntimeNode` | 显式来源和持久布局、有限消费与持久扫描、定向分片及租约、待核对责任。 [完整协议](job/README.md) |
 
 普通Run还可通过`RuntimeProfile.PromoteVisible`显式提升到期可见项，保持原任务分片及Worker路由，在提交时复验删除与暂停，并在连续派发超过阈值后保留长退避恢复入口。该入口有界处理一批，不启动后台扫描或消费循环，详见[可见提升](job/README.md#普通run可见提升)。
 
@@ -120,11 +115,11 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 `RuntimeProfile.NewFanoutDeliveryPlan`从真实普通根等待确认冻结首次分片目标、稳定执行身份和连续批次，保持原提交截止及通知模式；构造不访问Redis或推进投递，详见[首次分片投递计划](job/README.md#fanout首次分片投递计划)。
 
-`RuntimeProfile.DeliverFanoutBatch`显式接入原Add参数与真实连续前批，在当前普通根和桶完整复验后，先持久建立inbox/receipt、再发布游标和通知；严格采用不补写，详见[首次分片持久投递](job/README.md#fanout首次分片持久投递)。投递随pending保存[有界普通根证明](job/README.md#fanout投递的普通根证明)，后批与严格采用逐字节复验。当前仍不提供Fanout接收、业务执行或聚合闭环。
+`RuntimeProfile.DeliverFanoutBatch` 接入原 Add 参数和已确认的连续前批，复验当前普通根和桶后先持久建立 inbox 和回执，再发布游标和通知。后批和严格采用均复验随待核对请求保存的普通根证明。接收、业务执行和已建根的终态推进由对应入口或运行节点处理。 [首次分片持久投递](job/README.md#fanout首次分片持久投递) · [有界普通根证明](job/README.md#fanout投递的普通根证明)
 
 `RuntimeProfile.ParseFanoutNotification`按本私有Fanout声明与完整定向频道冻结四字段定位，保持稳定执行身份和完整uint64消息ID；构造不访问Redis或确认接收，详见[定向通知定位](job/README.md#fanout定向通知定位)。
 
-`RuntimeProfile.NewFanoutAcceptRequest`将原通知与同私有来源的待接收观察冻结为五键十二参数及有界元数据，保留原参数摘要而不持有正文；详见[接收原请求](job/README.md#fanout接收原请求)。当前尚不执行持久接收。
+`RuntimeProfile.NewFanoutAcceptRequest` 将原通知与同私有来源的待接收观察冻结为五键十二参数及有界元数据，仅保留原参数摘要。`FanoutHandlerCatalog.Accept` 复验当前权威后执行持久接收。 [接收原请求](job/README.md#fanout接收原请求)
 
 `RuntimeProfile.ReadFanoutDeliveryRootProof`沿原接收请求有界读取已发布普通根合同，重新派生九坐标并保持Source到读取和日志实际退出；详见[目标端证明读取](job/README.md#目标端读取投递普通根证明)。读取不代替当前权威校验。
 
@@ -243,7 +238,7 @@ Snowflake 非复用账本对实际客户端有更严格的无重试要求，见 
 
 ## 能力边界
 
-分区消费通过同一个 `SourceBudget` 共享记录、正文估算与确认预留，实际工作退出才归还；超量响应保护并保留 PEL。它不覆盖驱动输入、发布/管理调用或其它 Redis 组件，也不是 RSS 硬限。RedisJob子包提供显式普通任务心跳、持久维护及消费循环，OrdinaryNode连接普通节点启动与真实排干；共享定义、Fanout协调及未知核对由宿主承担。跨语言部署固定 profile、键、字段、槽与编码。
+分区消费通过同一个 `SourceBudget` 共享记录、正文估算与确认预留，实际工作退出才归还；超量响应保护并保留 PEL。它不覆盖驱动输入、发布/管理调用或其它 Redis 组件，也不是 RSS 硬限。
 
 
 显式重入对新创建根的只读采用仅接受正常Begin/Add字段和按新成员总数限定的批次标记；旧阶段控制与未知字段拒绝且不补写，详见[新创建根的显式重入采用边界](job/README.md#新创建根的显式重入采用边界)。

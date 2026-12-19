@@ -45,6 +45,7 @@ type FanoutRenewRequest struct {
 }
 
 type fanoutRenewRequestState struct {
+	native      *nativeInitialDeliveryObservation
 	declaration *executorDeclarationState
 	config      RuntimeConfig
 	description FanoutRenewRequestDescription

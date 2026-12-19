@@ -98,6 +98,7 @@ func (c *FanoutHandlerCatalog) Finish(ctx context.Context, request *FanoutFinish
 		completed = true
 		return nil, err
 	}
+	script, keys, args := nativeClaimPacket(finishFanoutShardScript, keys, args, r.origin.native)
 	if err = layoutCallContext(ctx); err != nil {
 		completed = true
 		return nil, err
@@ -113,7 +114,7 @@ func (c *FanoutHandlerCatalog) Finish(ctx context.Context, request *FanoutFinish
 		completed = true
 		return nil, ErrFanoutFinishClosed
 	}
-	raw, commandErr := s.layout.source.client.Eval(ctx, finishFanoutShardScript, keys, args...).Result()
+	raw, commandErr := s.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if commandErr != nil {
 		err = ErrFanoutFinishUnknown
 	} else {

@@ -52,18 +52,19 @@ type handlerRunKey struct {
 }
 
 type handlerExecutorState struct {
-	admission *ordinaryAdmission
-	runtime   *runtimeHandlerExecutorState
-	mu        sync.Mutex
-	catalog   *handlerCatalogState
-	renewing  bool
-	stopped   bool
-	active    int
-	unsettled int
-	workers   []int
-	runs      map[handlerRunKey]bool
-	idle      chan struct{}
-	events    [10]nalog.EventGate
+	maintenance *maintenanceLoopState
+	admission   *ordinaryAdmission
+	runtime     *runtimeHandlerExecutorState
+	mu          sync.Mutex
+	catalog     *handlerCatalogState
+	renewing    bool
+	stopped     bool
+	active      int
+	unsettled   int
+	workers     []int
+	runs        map[handlerRunKey]bool
+	idle        chan struct{}
+	events      [10]nalog.EventGate
 }
 
 type handlerCall struct {

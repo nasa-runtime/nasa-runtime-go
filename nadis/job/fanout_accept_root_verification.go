@@ -73,7 +73,7 @@ func (p *RuntimeProfile) VerifyFanoutAcceptRoot(ctx context.Context, request *Fa
 		}
 		return nil, err
 	}
-	fresh, readErr := s.readFanoutDeliveryRootProof(ctx, r)
+	fresh, readErr := s.readFanoutDeliveryRootProof(ctx, r, false)
 	if readErr != nil {
 		completed = true
 		return nil, readErr
@@ -100,18 +100,18 @@ func (s *runtimeProfileState) verifyFanoutAcceptOrdinary(ctx context.Context, r 
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
 	}
+	if fresh.native != nil {
+		return s.verifyNativeFanoutWait(ctx, r, fresh)
+	}
 	keys := append([]string{}, fresh.description.Keys[:]...)
 	args := make([]any, 0, len(fresh.description.Arguments))
 	for _, value := range fresh.description.Arguments {
 		args = append(args, value)
 	}
 	// 前缀强制当前WAITING_CHILDREN，同脚本只能进入原只读采用分支，创建态绝不能被验证入口重新转换。
-	raw, rootErr := s.layout.source.client.Eval(ctx, verifyFanoutDeliveryRootScript, keys, args...).Result()
-	if ctx.Err() != nil {
-		return nil, ErrLayoutContext
-	}
-	if rootErr != nil {
-		return nil, ErrFanoutAcceptRootVerification
+	raw, read, rootErr := s.layout.source.evalFanoutRead(ctx, verifyFanoutDeliveryRootScript, keys, args...)
+	if err := s.layout.source.fanoutReadError(ctx, read, rootErr, ErrFanoutAcceptRootVerification); err != nil {
+		return nil, err
 	}
 	deadline, _ := runRecordInteger(fresh.description.Arguments[12])
 	root, parseErr := parseFanoutRootWaitingReply(raw, deadline, s.description.Config.FanoutMaxWaitMillis, s.description.Config.ClockDriftAllowanceMillis)

@@ -175,6 +175,8 @@ HTTP 路由使用 [naweb](../naweb/README.md)，listener、请求期限、TLS �
 
 SQL 使用 [natx.Source](../natx/README.md)，Redis 客户端先配置和探测，再传给 [nadis](../nadis/README.md) 或 [cacheable](../cacheable/README.md)。只有配置中声明并接线的组件才拥有生命周期保证。
 
+需要跨进程保留任务状态、自动恢复租约或定向 Fanout 时，按 [RedisJob 接入与运行](../nadis/job/README.md#接入与运行) 准备 Redis 来源、布局及执行节点。本页的最小服务使用进程内触发器。
+
 ## 后续阅读
 
 [架构](architecture.md) · [受管能力](managed-capabilities.md) · [部署](deployment.md) · [运维](operations.md) · [组件索引](../README.md)

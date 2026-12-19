@@ -79,7 +79,7 @@ type FanoutAcceptResult struct {
 // 参数说明：
 // - ctx：存活且剩余期限最多30秒的原总预算，Source覆盖全部I/O、解释、defer和日志真实退出。
 // - request：本catalog精确原声明的真实接收请求，调用期间不得并发替换wrapper。
-// 返回：完整OK或严格只读ADOPTED及原接收时刻；确定拒绝无写入，发送后异常为Unknown并先关闭本地新接收及传播原Node保护。不调用Handler、取得业务permit、启动执行、自动重发或清旧未决。
+// 返回：完整 OK 或严格只读 ADOPTED 及原接收时刻。原提示到期、准入关闭或连接池等待超时均可确定未写入；可能已发送的异常保留 Unknown 并保护节点。接收不授予业务执行权。
 func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAcceptRequest) (result *FanoutAcceptResult, err error) {
 	if c == nil || c.state == nil {
 		return nil, ErrFanoutHandlerCatalog
@@ -99,8 +99,9 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 	}
 	s := c.state.profile
 	if err := layoutCallContext(ctx); err != nil {
-		return nil, err
+		return nil, fanoutSignalPreflightError(ctx, err)
 	}
+	_, fromSignalLoop := ctx.Value(fanoutSignalWindowKey{}).(fanoutSignalWindow)
 	plan, planErr := s.fanoutSnapshotPlan(&ExecutorDeclaration{
 		state: r.notification.receiver,
 	}, r.description.WireCodec)
@@ -173,30 +174,34 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 	budget := deadline.Sub(started).Milliseconds()
 	if err = s.readFanoutDeliveryMarkers(ctx); err != nil {
 		completed = true
-		return nil, err
+		return nil, fanoutSignalPreflightError(ctx, err)
 	}
-	proof, readErr := s.readFanoutDeliveryRootProof(ctx, r)
+	proof, readErr := s.readFanoutDeliveryRootProof(ctx, r, true)
 	if readErr != nil || proof == nil {
 		completed = true
 		if readErr == ErrLayoutContext {
-			return nil, readErr
+			return nil, fanoutSignalPreflightError(ctx, readErr)
 		}
 		return nil, ErrFanoutAcceptVerification
 	}
 	root, rootErr := s.verifyFanoutAcceptOrdinary(ctx, r, proof)
 	if rootErr != nil {
 		completed = true
-		return nil, rootErr
+		// 只接受普通根明确给出的到期证据，损坏的根记录与读取故障仍交给监督。
+		if fromSignalLoop && rootErr == ErrFanoutAcceptRootRejected && root.description.Root.Code == FanoutRootWaitingDeadlineExpired {
+			return nil, ErrFanoutAcceptExpired
+		}
+		return nil, fanoutSignalPreflightError(ctx, rootErr)
 	}
 	target, targetErr := s.verifyFanoutAcceptTarget(ctx, r, plan)
 	if targetErr != nil {
 		completed = true
-		return nil, targetErr
+		return nil, fanoutSignalPreflightError(ctx, targetErr)
 	}
-	material, materialErr := s.readFanoutAcceptMaterial(ctx, r, plan)
+	material, materialErr := s.readFanoutCurrentMaterial(ctx, r, plan, false, proof.native)
 	if materialErr != nil {
 		completed = true
-		return nil, materialErr
+		return nil, fanoutSignalPreflightError(ctx, materialErr)
 	}
 	if err = s.bindFanoutAcceptRootMaterial(r, proof, material); err != nil {
 		completed = true
@@ -209,6 +214,10 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 		completed = true
 		return nil, packetErr
 	}
+	if err = layoutCallContext(ctx); err != nil {
+		completed = true
+		return nil, fanoutSignalPreflightError(ctx, err)
+	}
 	if usable <= 0 || time.Since(started) >= time.Duration(usable)*time.Millisecond {
 		completed = true
 		return nil, ErrFanoutAcceptExpired
@@ -217,13 +226,16 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 	defer cancel()
 	if err = layoutCallContext(rpc); err != nil {
 		completed = true
-		return nil, err
+		return nil, fanoutFiniteWriteRefusal(ctx, err, ErrFanoutAcceptExpired)
 	}
-	// 通知先限定本次接收窗口，再由Raw共同门禁决定发送；两层锁不交叠，避免停止与业务准入形成锁环。
-	notificationCall, allowed := prepareFanoutNotificationWrite(rpc, "accept", r.description.IntentDigest)
-	if !allowed {
+	// 通知按原接收窗口复验，再由 Raw 共同门禁检查实际写入期限。目标证据可提前收紧写入期限，不能据此把旧提示的本地等待变成来源故障。
+	notificationCall, admissionErr := prepareFanoutNotificationWrite(ctx, "accept", r.description.IntentDigest)
+	if admissionErr != nil {
 		completed = true
-		return nil, ErrFanoutAcceptClosed
+		if admissionErr == ErrFanoutNotificationAdmission {
+			return nil, ErrFanoutAcceptClosed
+		}
+		return nil, admissionErr
 	}
 	control.mu.Lock()
 	closed := control.stopped || c.state.registry.admission.closed()
@@ -233,20 +245,54 @@ func (c *FanoutHandlerCatalog) Accept(ctx context.Context, request *FanoutAccept
 		completed = true
 		return nil, ErrFanoutAcceptClosed
 	}
-	sent = true
-	recordFanoutNotificationSend(notificationCall, "accept")
 	script := acceptFanoutShardScript
 	if reassigned {
 		script = acceptReassignedFanoutShardScript
 	}
-	raw, writeErr := s.layout.source.client.Eval(rpc, script, keys, args...).Result()
-	if writeErr != nil {
-		err = ErrFanoutAcceptUnknown
-	} else {
+	script, keys, args = nativeClaimPacket(script, keys, args, proof.native)
+	// 最后的通知登记与期限复验共用同一临界区，从该点到进入客户端不再等待其他门禁。
+	if err = recordFanoutNotificationSend(rpc, notificationCall, "accept"); err != nil {
+		completed = true
+		if err == ErrFanoutNotificationAdmission {
+			return nil, ErrFanoutAcceptClosed
+		}
+		return nil, fanoutFiniteWriteRefusal(ctx, err, ErrFanoutAcceptExpired)
+	}
+	sent = true
+	write := fanoutWriteAttempt{
+		ctx:     rpc,
+		managed: fromSignalLoop,
+	}
+	raw, writeErr := write.eval(s.layout.source.client, script, keys, args)
+	switch refusal := write.refusal(writeErr); {
+	case refusal != nil:
+		// 命令尚未编码 EVAL 动词，原接收未执行，可以撤下本次发送登记。
+		sent = false
+		clearUnsentFanoutNotification(notificationCall, "accept")
+		err = fanoutFiniteWriteRefusal(ctx, refusal, ErrFanoutAcceptExpired)
+	case writeErr == nil:
 		result, err = parseFanoutAcceptReply(raw, r, material, root, target, budget)
+	default:
+		err = ErrFanoutAcceptUnknown
 	}
 	completed = true
 	return result, err
+}
+
+// fanoutFiniteWriteRefusal 业务作用：将接收或领取证明的有效期与原通知调用和节点期限分别裁决，单个过期根不影响其它任务的准入。
+// 参数说明：
+// - ctx：收紧写入证明之前的原通知或显式调用上下文。
+// - err：最终写入门禁尚未发出命令时给出的错误。
+// - expired：证明窗口先耗尽时与当前操作对应的固定拒绝。
+// 返回：受管通知仍有效且写入证明先到期时返回 expired；关闭、取消及独立调用期限保留原分类。
+func fanoutFiniteWriteRefusal(ctx context.Context, err, expired error) error {
+	if err == ErrLayoutContext {
+		_, fromSignalLoop := ctx.Value(fanoutSignalWindowKey{}).(fanoutSignalWindow)
+		if fromSignalLoop && layoutCallContext(ctx) == nil {
+			return expired
+		}
+	}
+	return fanoutSignalPreflightError(ctx, err)
 }
 
 // StopAccepting 业务作用：永久关闭本catalog的新持久接收、分片领取与容量延后，保留已授权I/O及各域独立未决责任。

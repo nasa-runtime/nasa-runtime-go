@@ -16,13 +16,15 @@
 
 ## 配置和能力映射
 
-Go 没有 Rust 的 feature 开关、统一 YAML、Mapper 宏、RedisJob、Kafka、服务发现目录或 Go Saga 协调器。按 [组件索引](../README.md) 和 [受管能力](managed-capabilities.md) 选择当前入口，不能逐字复制 Rust 配置并期待自动生效。
+在 Go 中用构造参数和显式接线选择 RedisJob、Kafka、服务发现、Mapper 与其它能力。迁移时逐项映射 Rust 的 feature、YAML 和宏所装配的来源与资源。Saga 使用外部协调服务。 [组件索引](../README.md) · [受管能力](managed-capabilities.md)
 
 SQL Source 显式绑定数据库，跨来源嵌套拒绝；通用 COMMIT 错误是 Unknown。AfterCommit 是内存通知，需要可靠恢复时额外建立持久意图。
 
 ## 持久布局与身份
 
 混合部署前核对 Redis key、Hash field、stream group、分区数、hash、profile、JSON 空值和整数范围。`ProfileJavaV1` 与 `ProfileRustV2` 的 ACK 保护不同，不能混称同一强度。
+
+RedisJob 用 `NewSources` 按 `Qualifier` 绑定明确客户端。切换节点前核对 namespace、分片和桶数、DispatchGroup、PubSubMode、运行参数标记、Worker 合同修订、Schema 和编码。每个节点保持稳定实例身份，每次进程启动使用唯一 `StartupID`。共享线名和同槽布局只证明协议的一部分，涉及 Go `CLEANING`、`CLEANED` 和显式重入时使用同一协调所有者。先排干现有所有者、保留原未决动作，再按当前持久状态切换控制。 [RedisJob 组件指南](../nadis/job/README.md)
 
 Snowflake 不再允许自动补池或归还编号。转换为非复用账本前须停止旧生成器，并证明历史编号、逻辑时间和新 ID 空间不会重叠；删除键或改 incarnation 不构成该证明。见 [完整边界](../nadis/SNOWFLAKE.md)。
 

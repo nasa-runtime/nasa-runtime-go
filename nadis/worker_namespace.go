@@ -2,6 +2,7 @@ package nadis
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"unicode/utf8"
@@ -59,28 +60,11 @@ func (e WorkerNamespaceError) Unwrap() error {
 	return e.cause
 }
 
-const initializeWorkerNamespace = `
-if redis.call('EXISTS', KEYS[1]) ~= 0 then
-    return redis.error_reply('worker namespace already exists')
-end
-redis.call('HSET', KEYS[1], 'incarnation', ARGV[1], 'config', ARGV[2], 'next', ARGV[3], 'last', ARGV[4])
-return 1
-`
+//go:embed lua/initialize_worker_namespace.lua
+var initializeWorkerNamespace string
 
-const allocateWorkerNamespace = `
-local meta = redis.call('HMGET', KEYS[1], 'incarnation', 'config', 'next', 'last')
-if meta[1] ~= ARGV[1] or meta[2] ~= ARGV[2] or not meta[3] or not meta[4] then
-    return redis.error_reply('worker namespace missing or configuration mismatch')
-end
-local next = tonumber(meta[3])
-local last = tonumber(meta[4])
-if not next or not last or next ~= math.floor(next) or last ~= math.floor(last)
-    or next < tonumber(ARGV[3]) or last ~= tonumber(ARGV[4]) or next > last then
-    return redis.error_reply('worker namespace exhausted or invalid')
-end
-redis.call('HSET', KEYS[1], 'next', next + 1)
-return next
-`
+//go:embed lua/allocate_worker_namespace.lua
+var allocateWorkerNamespace string
 
 // identity 的业务作用：冻结一次操作的位布局与编号范围，防止用相同账本混合不同 ID 编码。
 // 参数说明:

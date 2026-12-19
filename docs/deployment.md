@@ -18,6 +18,8 @@ Redis Search/JSON 与正 field TTL 需要真实后端能力和 ACL。Snowflake �
 
 先完成依赖探测和组件准备，再开放共享准入。Go 没有内置 `/readyz`、`/livez` 或配置化健康路由，宿主分别实现存活与业务就绪。Ready 应同时反映 Gate 和必要的资源证据，不能用端口可连替代。
 
+部署 RedisJob 时为每个来源确认布局和运行参数，再以 `ProbeCapabilities` 核对实际 Redis 主节点、批量命令及当前 Pub/Sub 模式。Dragonfly 部署同时配置 Lua 的动态同槽键与事务支持。由宿主管理 Redis 客户端，把 `RuntimeNode.Snapshot().Ready` 接入就绪门禁，并在停止后等节点真正排干再关闭连接。 [客户端与后端要求](../nadis/job/README.md#只读命令元数据探测)
+
 反向代理和服务注册必须与准入协调。Route 或 ServerBuilder 的构造不自动接入 napp；外部 listener、连接与后台任务必须声明唯一 owner。
 
 ## 信号与停机

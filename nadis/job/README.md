@@ -1,4 +1,45 @@
-# RedisJob来源、定义、执行器与能力快照
+# RedisJob 持久任务运行时
+
+[中文](README.md) | [English](README.en.md)
+
+`nasa/nadis/job` 为 Go 应用提供普通持久任务和定向 Fanout。多个节点通过同一 Redis 来源共享任务状态、执行租约和恢复索引。普通任务经 Worker Stream 投递，Fanout 为兼容执行器快照中的成员建立分片。节点在订阅、登记和心跳确认后接单。Pub/Sub 提示遗失时，运行节点可沿持久回执、Ready、租约和根等待索引接续工作。
+
+## Java、Rust 和 Go 的 RedisJob 与计数互通
+
+三端连接相同 Redis，使用来源 `primary`、命名空间 `billing`、手工任务 `wallet-sweep` 和同名 JSON schema。在去重记录有效期内，用原参数重试请求 `settle-42` 会得到同一个 Run ID。
+
+| 端 | 提交手工任务 | Hash 字段减零 |
+| --- | --- | --- |
+| Java | `scheduler.triggerJson("wallet-sweep", "settle-42", params)` | `proxy.hDecrByIdempotent(key, field, 0L, nonce)` |
+| Rust | `control.trigger(&definition, "settle-42", &payload).await?` | `client.h_decr_by_idempotent(key, field, 0, nonce).await?` |
+| Go | `profile.ManualFire(ctx, definition, "settle-42", payload)` | `counter.HDecrBy(ctx, key, field, nonce, 0)` |
+
+共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](../redis-interop.md)。 [English guide](../redis-interop.en.md)
+
+## 运行架构与适用边界
+
+```text
+宿主声明来源、布局、定义与 Handler → 布局和运行参数确认 → 订阅 ACK、登记、首轮心跳
+普通任务 → 调度分片 → Worker Stream → 领取租约 → Handler → 持久结果
+Fanout 根 → 兼容执行器快照 → 分片与定向 inbox → 持久接收 → 容量与领取 → Handler
+持久回执、Ready、根等待、租约索引 → 有界扫描 → 复验当前状态后推进
+```
+
+通知只携带定位提示。Redis 持久记录保存分派、接收和租约事实。目标先确认接收，再申请本地容量并核对当前分派、owner 和 attempt token。容量等待、订阅换代和根等待截止都沿各自的原窗口处理。Handler 在副作用前调用 `Execution.Checkpoint()`，下游写入仍需要业务幂等及由下游验证的 fencing。
+
+宿主显式提交新 Fanout，准备共享定义及来源，保留未决操作的原意图。`RuntimeNode` 负责节点的消费、运行中租约和已有根的持久协调。共享源上的跨语言部署须固定协议、键与槽、Worker 合同、Schema 和编码。Go 的 `CLEANING`、`CLEANED` 与显式重入属于扩展阶段，回收和重入须由同一协调所有者负责。 [跨语言部署](../../docs/migration.md#持久布局与身份)
+
+### 接入与运行
+
+1. 宿主创建带有限 I/O 期限、启用 `ContextTimeoutEnabled` 并关闭命令重试的直接客户端或 Cluster 客户端。冻结 `NewSources`、`NewLayout` 和 `NewRuntimeProfile`。 [来源与客户端配置](#来源登记与共同布局确认)
+2. 用 `Layout.Confirm` 和 `RuntimeProfile.Confirm` 确认布局及运行参数，再调用 `ProbeCapabilities` 核对后端。按原布局登记定义，使用稳定节点身份和每次启动唯一的 `StartupID` 绑定 Handler。 [英文接入示例](README.en.md#prepare-and-run-a-node)
+3. 普通角色可以运行 `OrdinaryNode` 或普通 `RuntimeNode`。Fanout 节点用 `NewRuntimeNode` 借用已确认订阅，或用 `NewRuntimeNodeWithSubscriptionPlan` 自行管理会话。宿主用 `Run` 驱动节点，用 `Snapshot` 观测状态，用 `StopAdmission` 和 `Wait` 排干。 [统一运行节点](#普通与fanout统一运行节点)
+
+- 后端与部署约束见[命令能力探测](#只读命令元数据探测)和 [Dragonfly Lua 执行策略](#dragonfly-lua-执行策略)。
+- 到期与未决责任见[提示期限与写入结果](#提示期限与写入结果)和[运行观测](#运行观测)。
+- 分片创建、投递、执行、取消、清理和重入使用下方逐入口说明。
+
+## API 能力索引
 
 导入`nasa/nadis/job`，冻结显式Redis来源、确认共同持久布局、只读核对所需命令元数据、核对任务声明并派生稳定身份与共享索引键。
 普通协议线名与Java、Rust共同协议一致，JSON使用名称字符串，Go常量的数值序号不参与消息或持久身份。
@@ -77,18 +118,6 @@ RuntimeProfile.NewFanoutAbsentCreationCancelRootRequest从真实整桶缺席取�
 RuntimeProfile.FinishFanoutAbsentCreationCancelRoot只读复验原独立最终桶及确认历史，再沿原Begin权威完成普通创建根和有界串行交接，成功不清除旧未知或标记对账。
 RuntimeProfile.CancelFanoutCreatingBatch在同次全量当前门禁内有界取消真实成员并独立登记缺席，不生成Shard stub；任何批次的部分意图阻止后续批次，完整采用保留原计数和时刻。
 本包不启动未显式Run的节点、循环或Fanout任务；共享定义与能力探测由宿主显式管理。
-
-## Java、Rust 和 Go 的 RedisJob 与计数互通
-
-三端连接相同 Redis，使用来源 `primary`、命名空间 `billing`、手工任务 `wallet-sweep` 和同名 JSON schema。在去重记录有效期内，用原参数重试请求 `settle-42` 会得到同一个 Run ID。
-
-| 端 | 提交手工任务 | Hash 字段减零 |
-| --- | --- | --- |
-| Java | `scheduler.triggerJson("wallet-sweep", "settle-42", params)` | `proxy.hDecrByIdempotent(key, field, 0L, nonce)` |
-| Rust | `control.trigger(&definition, "settle-42", &payload).await?` | `client.h_decr_by_idempotent(key, field, 0, nonce).await?` |
-| Go | `profile.ManualFire(ctx, definition, "settle-42", payload)` | `counter.HDecrBy(ctx, key, field, nonce, 0)` |
-
-共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](../redis-interop.md)。 [English guide](../redis-interop.en.md)
 
 ## 来源登记与共同布局确认
 
@@ -239,15 +268,15 @@ ctx须存活且有期限，剩余最多30秒；同一来源容量覆盖所有节
 一次批量`COMMAND INFO`读取TIME、EVALSHA、EVAL、XAUTOCLAIM、XREADGROUP、XGROUP、HSET、ZADD和SADD，
 SHARDED再读取SPUBLISH、SSUBSCRIBE和SUNSUBSCRIBE，BROADCAST再读取PUBLISH、SUBSCRIBE和UNSUBSCRIBE。
 服务端须接纳多命令批量INFO；单独读取各命令成功不能替代这个响应，不自动拆分或降级为其它模式。
-每项按请求顺序精确核对小写命令名、非零整数arity和前三个整数key位置字段，接纳6、7、10字段的定义形状。
+每项按请求顺序精确核对 ASCII 命令名、非零整数arity和前三个整数key位置字段，命令名允许大小写差异，接纳6、7、10字段的定义形状。
 flags须为最多64个非空且各不超过64字节的字符串。其余扩展字段不解释；不要求各后端的flags相同。
 这是对完整定义的结构约束；原Rust的非nil定义判定更宽，不能从正常响应一致推导全部非法响应裁决相同。
 
-单端点还须以ROLE返回完整master形状、非负整数复制偏移及最多64个副本条目的数组。
+单端点的 `ROLE` 须明确返回 `master` 和最多 64 个副本条目的数组。Redis 的三项回复须包含非负整数复制偏移，Dragonfly 的两项回复可省略复制偏移。
 Cluster按以下顺序建立本次证据：
 
 1. 真实读取CLUSTER SLOTS，要求16384个slot各被覆盖一次，目录最多16384段、最多MaxCapabilityMasters即64个主节点。
-2. 从原ClusterClient为每个主节点的代表slot定位借用客户端，顺序读取CLUSTER MYID、ROLE和完整COMMAND INFO。
+2. 从原ClusterClient为每个主节点的代表slot定位借用客户端，顺序读取CLUSTER MYID、完整三项ROLE和完整COMMAND INFO。
 3. 再次真实读取CLUSTER SLOTS，要求所有slot的主节点ID及每个主节点地址与探测前完全相同。
 
 主节点ID须为40位小写hex，地址须为不超过512字节的完整非通配host:port；同一ID在各段的地址必须相同。
@@ -267,7 +296,9 @@ Lua内部命令权限、Pub/Sub订阅接线、实际时钟与GC预算、租约�
 
 ### Dragonfly Lua 执行策略
 
-RedisJob 的 Fanout 快照按当前执行者索引读取同槽执行者键，串行领取在同一 Lua 原子步骤中读取同槽回收索引。Dragonfly 部署须允许 Lua 访问脚本运行时选择的同槽键。可在承载 RedisJob 的实例统一设置 `--default_lua_flags=allow-undeclared-keys`。执行阶段依赖脚本原子性，保持 `disable-atomicity` 关闭。部署多个主节点时在所有承载 RedisJob 槽的实例使用同一策略。 [Dragonfly Lua 文档](https://www.dragonflydb.io/blog/leveraging-power-of-lua-scripting)
+RedisJob 的 Fanout 快照按当前执行者索引读取同槽执行者键，串行领取在同一 Lua 原子步骤中读取同槽回收索引。Dragonfly 部署须允许 Lua 访问脚本运行时选择的同槽键。可在承载 RedisJob 的实例统一设置 `--default_lua_flags=allow-undeclared-keys`。执行阶段依赖脚本原子性，保持 `disable-atomicity` 关闭。部署多个主节点时在所有承载 RedisJob 槽的实例使用同一策略。 [Dragonfly Lua 文档](https://www.dragonflydb.io/docs/managing-dragonfly/scripting)
+
+Fanout 改派与清理通过同一 Lua 事务中的 `XINFO GROUPS` 确认外部消费者组，再决定是否删除旧消息。相关流程需要 Dragonfly 2.1.0 或更新版本，也可使用包含等价事务支持的构建。缺少该支持的实例可能在执行脚本时阻塞分片。 [Dragonfly 的事务实现](https://github.com/dragonflydb/dragonfly/pull/8648)
 
 `RuntimeNode` 与 `OrdinaryNode` 在登记执行者前运行只读检查。显式装配可先调用 `RuntimeProfile.ProbeLuaKeyAccess(ctx)`。它通过原来源在注册目录槽上执行实际 Lua 读请求，无需读取服务器配置，也不创建 Redis 键。默认严格策略返回 `ErrLuaKeyPolicy`，受管节点保持未就绪，诊断原因为 `lua_key_policy`。传输或回执故障返回 `ErrLuaKeyProbe`，诊断原因为 `lua_key_probe`。拓扑或策略变更后重新检查。低层写入一旦提交，仍按原回执合同处理未知结果。
 
@@ -459,6 +490,8 @@ schedule score是本次逻辑时刻的CAS权威，定义HASH中的nextFireAt不�
 SkipRun只更新lastFireAt、nextFireAt和schedule成员，不创建Run或消息。
 执行项先建立QUEUED Run，再XADD原Dispatch信封、ZADD可见性，最后推进schedule；固定延迟执行项移除schedule成员，等待后续完成流程重挂。
 固定延迟移除成员时保留定义原有lastFireAt/nextFireAt字段，不能把这些历史字段误当成已建立完成锚点。
+
+补跑的触发类型保留为 MISFIRE。若当前定义仍启用、修订一致且调度类型为 FIXED_DELAY，补跑终态同样重挂后继。进入 RETRY_WAIT 时仍等待本次 Run 结束，手工触发不重挂。
 自动Run使用冻结定义的首个编码，继承schema与合同，不提供新的手工参数正文；创建后无owner、attempt token或执行租约。
 Lua串行执行不等于运行时错误回滚：前面的Run或消息可能已经存在，而后面的索引尚未完成。
 
@@ -1942,6 +1975,14 @@ State与resultCode必须精确配对：SUCCEEDED对应SUCCESS，FAILED对应FAIL
 
 桶已经终态时拒绝新投递和采用，不重复发布完成事件或GC。此处只扩展历史观察与当前其它分片的准入，不提交本地分片结果、处理半完成写入、执行普通根聚合或清除已有Unknown。
 
+## 接收 Rust 和 Java 的 Fanout 分片
+
+Go 处理 Rust 或 Java 创建的批次时，先核实原提交事件、冻结快照、已发布分片、当前收件、目标登记和仍在等待的普通根。通过后可直接领取原生首投，重复唤醒不会提前开放业务重试。原生批次不需要补写 `deliveryRootProof`。Go 创建的批次仍须保留该证明和摘要。缺少原消息、出现未完成的提交或证据相互矛盾时，停止接单并核查原批次。三端处理同一批次时，按各自的 `executionKey` 识别分片。
+
+`ReadFanoutDeliveryRootProof` 只读取带扩展证明的投递。托管通知、接收和领取在内部单独核对原生提交，不把原生历史转换成可导出的扩展证明。原生首代消息没有容量等待时可在接收后申请新的执行权。重试的退避截止独立于下一次唤醒，持权加载、续租和完成必须复验同一提交与当前令牌。
+
+同一桶、同一目标的收件流可被多个批次使用。已完成全部首投的兄弟分片在实际领取后可能已经删除消息。按原分片记录、接收人、执行历史、栅栏、消息 ID 与删除水位对账。缺失执行历史时，空流不证明投递成功。后端在排队前采样时，完整首投的历史领取与结算可按已配置的时钟偏差核对。此偏差不能延长租约或提前授予业务重试权。
+
 ## Fanout投递的普通根证明
 
 `DeliverFanoutBatch`在首个持久pending中同时保存`deliveryRootProof`及`deliveryRootProofDigest`，再建立inbox消息与receipt，发布完整批次账、cursor并解除pending，最后发送通知。证明按原真实等待链冻结完整RuntimeConfig、布局与runtime指纹、RootScheduleShard，以及原普通根只读校验的九键三十七文本参数。材料最多`MaxFanoutDeliveryRootProofBytes`即16KiB，确定JSON的SHA-256以十六进制保存，不包含快照或分片参数正文。
@@ -2080,7 +2121,7 @@ Source覆盖marker、完整选择、解释及终态日志真实退出，取消�
 
 完整同 owner 的 RUNNING 采用须复验原 fence、lease 索引、消费组、接收事实及尚未到期的租约。首代重试的原消息已退出时，原执行器可以只读确认已有租约，已取得本地窗口的持有者可以加载载荷。新建的本地持有者须取得有效的领取依据。采用保留最初startedAt和当前已持久leaseUntil，已完成续租可以推进该截止，采用动作本身不延长或复活租约。自己的固定组缺席也不补建。根允许已发布范围内的规范正fence历史。其它片的历史不授予本片执行权。
 
-`FanoutStartResult.Description()`只显式交付完整六字段事实及原请求摘要，确定拒绝仅含Code并返回ErrFanoutStartRejected。命令、解码、panic或异常退出在发送授权后为ErrFanoutStartUnknown，不自动重发、回滚或补齐。Unknown先关闭本catalog接收和领取准入、按原FID/seq/epoch/message保存独立StartPending，再传播可选普通Node保护，最后输出有限诊断。StartStatus的Active覆盖I/O、解释、defer和日志真实退出；取消和超时不提前释放Source。StopAccepting统一停止尚未取得发送授权的新接收和领取，已授权调用继续承担真实退出责任。
+`FanoutStartResult.Description()`只显式交付完整六字段事实及原请求摘要，确定拒绝仅含Code并返回ErrFanoutStartRejected。持久命令取得连接前遇到原生池超时，返回 `ErrSourceBusy`。命令可能已经发出时，命令、解码、panic或异常退出为ErrFanoutStartUnknown，不自动重发、回滚或补齐。Unknown先关闭本catalog接收和领取准入、按原FID/seq/epoch/message保存独立StartPending，再传播可选普通Node保护，最后输出有限诊断。StartStatus的Active覆盖I/O、解释、defer和日志真实退出；取消和超时不提前释放Source。StopAccepting统一停止尚未取得发送授权的新接收和领取，已授权调用继续承担真实退出责任。
 
 StartPending与AcceptPending各自保留独立列表，成功观察、元数据注销、wrapper复制和日志恢复均不清除旧未决或重开准入。本入口仅交付持久事实，不借业务permit、调用Handler、建立本地唯一业务责任或checkpoint，不自动续租、完成、重试或重分配；宿主须显式管理相应执行域和真实退出。
 
@@ -3369,6 +3410,24 @@ Snapshot的Started和Active表示生命期责任，Calling表示尚未真实返�
 `Wait(ctx)`等待本节点全部有效控制及实际日志退出，等待取消不释放profile占用；尚未Run的idle也不阻止以后启动。真实idle仍有未决时返回ErrRuntimeNodeUnsettled；Wait成功仍须检查Run本次失败。`CleanupMetadata(ctx)`只在旧节点真正idle且同profile没有新发布者时显式处理原注销责任；元数据清理不能清除任务、心跳或装配控制的未决账，也不会重放未知业务。借用客户端、Source和订阅的最终关闭仍由宿主管理。
 
 宿主通过任务入口提交新的 Fanout 创建请求。节点按持久索引接续已有根的等待、分发和恢复责任。外部业务写入继续需要原 token 的 fencing 与幂等。
+
+### 提示期限与写入结果
+
+每条已受理的 Fanout 提示使用接收时冻结的节点窗口。新心跳只推进节点资格和新提示的窗口。连接池等待、命令写入、读取完整回执和发送前核验均计入原调用期限。
+
+| 现场 | 处理 |
+| --- | --- |
+| 原提示在只读寻址、分片投影、Ready 检查或发送前门禁先到期 | 结束该条提示，保留已经确认的接收。节点继续处理新提示，持久索引可以接续本条工作。 |
+| 受管接收或领取确认普通根的等待截止已过 | 结束该条提示并保留现有分片事实。普通根的原等待索引继续驱动收尾。 |
+| 接收、领取或容量延后的 `EVAL` 尚未编码，原生连接池等待先超时 | 返回 `ErrSourceBusy`，后续持久扫描可以接续。调用期限先到时按该期限的归属裁决。 |
+| 独立 RPC 或 socket 截止先到、真实来源或协议故障 | 交由节点监督。迟到的错误仍保留原故障归属。 |
+| 持久命令可能已经发出，完整结果无法确认 | 该操作按 Unknown 收口，关闭相关新准入并保存原请求的待核对责任。通过原持久事实和待核对入口核对结果。 |
+
+只读 `EVAL` 和 `GET` 的独立 socket 写预算从取得连接、设置写截止时起算，独立读预算从完整写出请求、设置读截止时起算。只有能归属于原提示截止的 socket 超时才按旧提示到期处理。维护通知关闭、协议不支持维护通知，或 Cluster 主节点已在借用连接前确认自动降级且实际对端匹配时，按普通 socket 预算计算。域名主节点的证据须在原调用期限内取得，并核对当前槽路由与实际对端 IP 和端口。
+
+### 运行观测
+
+`Snapshot().Ready` 适合接入应用就绪判断，`Paused` 表示正在等候恢复。`Inflight` 跟踪已受理业务，`Calling` 和 `ControlActive` 反映尚未退出的调用与控制。`Unsettled`、`HeartbeatPending` 和 `CleanupPending` 分别提示待核对、心跳和注销责任。结合 `Run` 的结局与 `Wait` 判断是否可关闭借用资源。对有效的原请求使用对应的待核对入口，例如 `AcceptPending` 和 `StartPending`。日志通过 `nalog` 记录固定原因，外部观测以有界状态和错误分类为标签。 [应用运维](../../docs/operations.md#redisjob-节点)
 
 ## Fanout固定桶订阅计划
 

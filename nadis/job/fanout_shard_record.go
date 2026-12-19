@@ -142,15 +142,21 @@ func (l *Layout) ReadFanoutShard(ctx context.Context, fanoutID string, seq int64
 // - executionKey：原source、namespace、批次及序号派生的精确业务幂等身份。
 // 返回：完整受检观察或干净缺席；布局和隐藏来源协议字段不明确时不读取大参数正文，不自动补齐持久字段。
 func (s *layoutState) readFanoutShard(ctx context.Context, fanoutID string, seq int64, key, executionKey string) (*FanoutShardRecord, error) {
-	marker, err := s.source.client.Get(ctx, s.marker).Result()
-	if ctx.Err() != nil {
-		return nil, ErrLayoutContext
+	markerRead, err := s.source.newFanoutReadAttempt(ctx, "get", s.marker)
+	if err != nil {
+		return nil, s.source.fanoutReadError(ctx, markerRead, err, ErrFanoutShardRead)
 	}
+	defer markerRead.finishDNSLookup()
+	cmd := redis.NewStringCmd(markerRead, markerRead, s.marker)
+	cmd.SetFirstKeyPos(1)
+	_ = s.source.client.Process(markerRead, cmd)
+	markerRead.finishDNSLookup()
+	marker, err := cmd.Result()
 	if err == redis.Nil {
 		return nil, ErrLayoutUnconfirmed
 	}
-	if err != nil {
-		return nil, ErrFanoutShardRead
+	if err := s.source.fanoutReadError(ctx, markerRead, err, ErrFanoutShardRead); err != nil {
+		return nil, err
 	}
 	// 布局不匹配时不能沿另一份协议的记录推断assignment，也不能以读取为由建立marker。
 	if marker != s.description.Fingerprint {
@@ -159,22 +165,19 @@ func (s *layoutState) readFanoutShard(ctx context.Context, fanoutID string, seq 
 	if err := layoutCallContext(ctx); err != nil {
 		return nil, err
 	}
-	raw, err := s.source.client.Eval(ctx, readFanoutShardScript, []string{key},
+	raw, read, err := s.source.evalFanoutRead(ctx, readFanoutShardScript, []string{key},
 		MaxFanoutShardRecordBytes,
 		s.source.qualifier,
 		strconv.FormatInt(int64(s.description.ProtocolVersion), 10),
 		fanoutID,
 		strconv.FormatInt(seq, 10),
 		executionKey,
-	).Result()
-	if ctx.Err() != nil {
-		return nil, ErrLayoutContext
-	}
-	if err != nil {
-		return nil, ErrFanoutShardRead
+	)
+	if err := s.source.fanoutReadError(ctx, read, err, ErrFanoutShardRead); err != nil {
+		return nil, err
 	}
 	record, err := s.parseFanoutShardRecord(fanoutID, seq, executionKey, raw)
-	if ctx.Err() != nil {
+	if err == nil && ctx.Err() != nil {
 		return nil, ErrLayoutContext
 	}
 	return record, err

@@ -1,3 +1,5 @@
+-- 固定延迟的补跑保留 MISFIRE 身份，派发时同样移除了调度成员。终态须按同修订且仍启用的
+-- FIXED_DELAY 定义重挂后继，手工触发和其它调度类型的补跑均不能改写该锚点。
 -- 业务作用：在既定来源内领取普通串行Run的持久attempt和fencing事实，原消息与索引随一次原子动作处理。
 -- KEYS沿普通领取的11项顺序；ARGV前20项沿共同合同，第21项是冻结Worker身份。
 -- 返回共同领取回执或IDENTITY_MISMATCH、STORAGE_MISMATCH、CLOCK_MISMATCH、LIMIT；本脚本不执行Handler。
@@ -106,7 +108,8 @@ if failure then
     return {failure}
 end
 -- 确定性终态可能承担固定延迟重排；其所需快照缺席时先拒绝，不能先终态化再在HSET中途失败。
-if redis.call('HGET', KEYS[1], 'triggerType') == 'FIXED_DELAY'
+local terminalTrigger = redis.call('HGET', KEYS[1], 'triggerType')
+if (terminalTrigger == 'FIXED_DELAY' or terminalTrigger == 'MISFIRE')
         and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
         and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
         and redis.call('HGET', KEYS[1], 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision') then
@@ -234,7 +237,7 @@ local function inspectQueuedRun(member, score)
         if not redis.call('HGET', key, 'logicalFireAt') then
             return 'STORAGE_MISMATCH'
         end
-        if trigger == 'FIXED_DELAY' and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
+        if (trigger == 'FIXED_DELAY' or trigger == 'MISFIRE') and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
                 and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
                 and redis.call('HGET', key, 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision')
                 and interval <= 0 then
@@ -287,7 +290,8 @@ local function finalize(terminalState, resultCode)
     -- 固定延迟重排前必须复验定义未换代：Run 携带的 definitionRevision 与当前定义相等、
     -- 定义仍为 ENABLED 且仍声明 FIXED_DELAY。缺任一条件时，旧执行实例会取得新定义的调度写权，
     -- 把已改为 FIXED_RATE/CRON 的定义拉回旧固定延迟节奏，覆盖新修订已计算的调度时刻。
-    if redis.call('HGET', KEYS[1], 'triggerType') == 'FIXED_DELAY'
+    local terminalTrigger = redis.call('HGET', KEYS[1], 'triggerType')
+    if (terminalTrigger == 'FIXED_DELAY' or terminalTrigger == 'MISFIRE')
             and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
             and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
             and redis.call('HGET', KEYS[1], 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision') then
@@ -471,7 +475,8 @@ if ARGV[6] ~= 'PARALLEL' then
                     -- 占槽与新入队的可能都是 MANUAL，它们的 finish 不会执行固定延迟重排，
                     -- 而被淘汰的 FIXED_DELAY Run 已从 Schedule 取出且就此终态，缺这一步任务永久脱离调度。
                     -- 门禁与其它终态出口同一条：定义未换代（修订号相等）、仍 ENABLED、仍声明 FIXED_DELAY。
-                    if redis.call('HGET', oldestKey, 'triggerType') == 'FIXED_DELAY'
+                    local oldestTrigger = redis.call('HGET', oldestKey, 'triggerType')
+                    if (oldestTrigger == 'FIXED_DELAY' or oldestTrigger == 'MISFIRE')
                             and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
                             and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
                             and redis.call('HGET', oldestKey, 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision') then

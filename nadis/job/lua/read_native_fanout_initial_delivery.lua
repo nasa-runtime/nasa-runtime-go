@@ -102,6 +102,17 @@ local function retiredInitialMessage(inbox)
     return nil
 end
 
+-- retiredClaimedMessage 业务作用：已全部发布的批次可与其它批次共用节点收件流，按本片保留的原 ID 核实实际卸载。
+-- 参数说明：
+-- - inbox：冻结目标节点在原桶中的收件流。
+-- - message：原分片保留的首投消息 ID。
+-- 返回：删除水位精确指向原消息且生成历史吻合时成立，不能以更高删除水位推断某条旧消息已经被领取。
+local function retiredClaimedMessage(inbox, message)
+    local generated, deleted, added = initialInboxHistory(inbox)
+    return deleted == message and added and tonumber(added) and tonumber(added) > redis.call('XLEN', inbox)
+        and (generated == message or earlierStreamID(message, generated))
+end
+
 -- replacedInitialMessage 业务作用：以同一 inbox 的原删除事实和当前唯一消息，确认一次已持久的新代次投递。
 -- 参数说明：
 -- - inbox：同一稳定节点对应的原收件 Stream。
@@ -301,6 +312,13 @@ if not event then
     return {'RECORD'}
 end
 
+-- 部分后端在等待同槽执行前固定 TIME，刚刚完成的兄弟分片可能比本次采样晚。
+-- 仅完整首投后的历史领取和结算可在已配置的时钟偏差内对账。真实租约、等待截止、接收与新执行仍使用原始 TIME。
+local historyLimit = now
+if not writing and cursor == total then
+    historyLimit = now + math.min(drift, maximum - now)
+end
+
 -- claimedPrefix 业务作用：由原目标的接收、领取和持久 fence 识别已经执行的原代次。
 -- 参数说明：
 -- - shard：已经定位到原序号、来源和 epoch 的分片记录。
@@ -314,8 +332,8 @@ local function claimedPrefix(shard, coordinate, receiver, attempt, messageAt)
     local started = integer(field(shard, 'startedAt', 16))
     local token = integer(field(shard, 'attemptToken', 16))
     local fence = integer(field(root, 'fence:' .. coordinate, 16))
-    if attempt > 0 and attempt <= 2147483647 and received and received >= messageAt and received <= now
-        and started and started >= received and started <= now and token and token >= attempt and fence == token
+    if attempt > 0 and attempt <= 2147483647 and received and received >= messageAt and received <= historyLimit
+        and started and started >= received and started <= historyLimit and token and token >= attempt and fence == token
         and field(shard, 'receivedByExecutorId', #receiver) == receiver and not oversized then
         return started
     end
@@ -361,7 +379,7 @@ local function settledPrefix(shard, state, member, attempt, started, messageAt)
     local finished = integer(field(shard, 'finishedAt', 16))
     local outcome = outcomes[state]
     local expired = state == 'DEAD' and code == 'LEASE_EXPIRED' and reason == 'LEASE_EXPIRED'
-    return outcome and outcome.codes[code] and not readyScore and finished and finished <= now
+    return outcome and outcome.codes[code] and not readyScore and finished and finished <= historyLimit
         and finished >= (started or messageAt) and (summary or expired)
         and (started or state == 'SKIPPED' or state == 'CANCELLED') and not oversized
 end
@@ -800,8 +818,12 @@ for seq = 0, total - 1 do
                 -- 卸载的旧正文由实际领取和当前状态共同作证，不能借历史重新开放该分片的执行权。
                 local executed = started and (shardState == 'RUNNING' or shardState == 'RECEIVED' or terminal or expired)
                 local sharedRemoval = shared and shared.originalRemoved and shared.original == message
+                -- 原消息 ID、接收人、开始时刻、fence 与当前租约或结算均已核实。只对完整首投的原代次使用精确删除证据。
+                -- 仍待接收、改派或准备续投的记录不能靠另一批次留下的生成计数取得任何权威。
+                local exactRemoval = executed and cursor == total and epoch == 0 and not shared
+                    and retiredClaimedMessage(inbox, message)
                 if not executed or #messages ~= 0 or (replacement and not historyClaimed)
-                        or (not replacement and not sharedRemoval and retiredInitialMessage(inbox) ~= message) then
+                        or (not replacement and not sharedRemoval and not exactRemoval and retiredInitialMessage(inbox) ~= message) then
                     return {'RECORD'}
                 end
             end

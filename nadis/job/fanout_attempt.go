@@ -24,6 +24,7 @@ type FanoutAttempt struct {
 	state *fanoutAttemptState
 }
 type fanoutAttemptState struct {
+	native              *nativeInitialDeliveryObservation
 	mu                  sync.Mutex
 	catalog             *fanoutHandlerCatalogState
 	profile             *runtimeProfileState
@@ -84,7 +85,7 @@ func (a *FanoutAttempt) Start(ctx context.Context) (result *FanoutStartResult, e
 		return nil, ErrFanoutAttempt
 	}
 	if err := layoutCallContext(ctx); err != nil {
-		return nil, err
+		return nil, fanoutSignalPreflightError(ctx, err)
 	}
 	a = &FanoutAttempt{
 		state: a.state,
@@ -132,6 +133,7 @@ func (a *FanoutAttempt) Start(ctx context.Context) (result *FanoutStartResult, e
 	} else {
 		view := result.description
 		s.mu.Lock()
+		s.native = result.native
 		s.attempt, s.token = view.Attempt, view.AttemptToken
 		s.leaseUntil, s.startedAt = view.LeaseUntil, view.StartedAt
 		s.mu.Unlock()

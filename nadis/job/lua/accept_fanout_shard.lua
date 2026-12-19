@@ -4,6 +4,7 @@
 if #KEYS ~= 10 or #ARGV ~= 13 or string.len(ARGV[13]) > 33554432 then
     return {'LIMIT'}
 end
+local nativeClaim = false
 local p = cjson.decode(ARGV[13])
 local maximum = 9007199254740991
 local failure
@@ -129,8 +130,8 @@ for name, expected in pairs(p.Root) do
     end
 end
 if field(root, 'snapshotPayload', string.len(p.Snapshot)) ~= p.Snapshot
-        or field(root, 'deliveryRootProof', 16384) ~= p.Proof
-        or field(root, 'deliveryRootProofDigest', 64) ~= p.ProofDigest
+        or (not nativeClaim and (field(root, 'deliveryRootProof', 16384) ~= p.Proof
+            or field(root, 'deliveryRootProofDigest', 64) ~= p.ProofDigest))
         or redis.call('HEXISTS', root, 'deliveryPendingIndex') ~= 0
         or redis.call('HEXISTS', root, 'deliveryPendingDigest') ~= 0 then
     return {failure or 'INTENT_MISMATCH'}
@@ -152,7 +153,7 @@ local capability = integer(capabilityText or '0', true)
 if not capability or capability > total then
     return {failure or 'STORAGE_MISMATCH'}
 end
-local baseFields = 38 + batches + 3 + published + (capabilityText and 1 or 0)
+local baseFields = (nativeClaim and 28 or 38 + batches + 3 + published) + (capabilityText and 1 or 0)
 local rootFields = redis.call('HLEN', root)
 -- fence是独立分片的执行历史；先封总量再核规范坐标，其它控制字段仍不能借字段数混入根。
 if rootFields < baseFields or rootFields > baseFields + total then
@@ -160,12 +161,12 @@ if rootFields < baseFields or rootFields > baseFields + total then
 end
 -- 相同字段总数不能证明字段集合相同；逐一确认全部规范批次名，防止未知控制替换未选中批次。
 -- 这里只检查固定字段是否存在，不复制其它分片的批次正文或任意字段名。
-for index = 0, batches - 1 do
+for index = 0, (nativeClaim and 0 or batches) - 1 do
     if redis.call('HEXISTS', root, 'shardBatch:' .. tostring(index)) ~= 1 then
         return {'INCOMPLETE'}
     end
 end
-for index = 0, published - 1 do
+for index = 0, (nativeClaim and 0 or published) - 1 do
     if redis.call('HEXISTS', root, 'deliveryBatch:' .. tostring(index)) ~= 1 then
         return {'INCOMPLETE'}
     end
@@ -204,27 +205,38 @@ local nextWatch = integer(field(root, 'nextWatchAt', 16), false)
 -- 接收须兼容原根已推进的成对看门坐标，原提交事件、投递回执和分片权威仍由各自证据核对。
 if not created or created > committed or integer(field(root, 'createdShardCount', 16), false) ~= total
         or field(root, 'committedAt', 16) ~= p.CommittedAt
-        or field(root, 'commitPreparedAt', 16) ~= p.CommittedAt
+        or (not nativeClaim and field(root, 'commitPreparedAt', 16) ~= p.CommittedAt)
         or not nextWatch or nextWatch < committed
-        or field(root, 'commitEventId', 41) ~= p.CompletionID
+        or (not nativeClaim and field(root, 'commitEventId', 41) ~= p.CompletionID)
         or tonumber(redis.call('ZSCORE', KEYS[8], ARGV[1])) ~= nextWatch then
     return {failure or 'STORAGE_MISMATCH'}
 end
-local events = redis.call('XRANGE', KEYS[9], p.CompletionID, p.CompletionID, 'COUNT', 1)
-local event = {'event', 'FANOUT_COMMITTED', 'fanoutId', ARGV[1], 'rootRunId', p.Root.rootRunId,
-    'commitIntentDigest', p.Root.commitIntentDigest, 'shardPlanDigest', p.Root.shardPlanDigest}
-if #events ~= 1 or events[1][1] ~= p.CompletionID or #events[1][2] ~= #event then
-    return {'STORAGE_MISMATCH'}
-end
-for i, value in ipairs(event) do
-    if events[1][2][i] ~= value then
+local batchIndex = math.floor(seq / batch)
+local batchDigest
+if nativeClaim then
+    -- 原生提交事件和首投收件已在同一脚本复验，不能把另一批次的完整观察移接至本次分片。
+    if nativeClaim.root ~= root or nativeClaim.keys[5 + 2 * seq] ~= shard
+            or nativeClaim.event ~= p.CompletionID or nativeClaim.committed ~= p.CommittedAt
+            or redis.call('HEXISTS', shard, 'shardPlanDigest') ~= 0
+            or redis.call('HEXISTS', shard, 'shardBatchDigest') ~= 0 then
+        return {'IDENTITY_MISMATCH'}
+    end
+else
+    local events = redis.call('XRANGE', KEYS[9], p.CompletionID, p.CompletionID, 'COUNT', 1)
+    local event = {'event', 'FANOUT_COMMITTED', 'fanoutId', ARGV[1], 'rootRunId', p.Root.rootRunId,
+        'commitIntentDigest', p.Root.commitIntentDigest, 'shardPlanDigest', p.Root.shardPlanDigest}
+    if #events ~= 1 or events[1][1] ~= p.CompletionID or #events[1][2] ~= #event then
         return {'STORAGE_MISMATCH'}
     end
-end
-local batchIndex = math.floor(seq / batch)
-local batchDigest = field(root, 'shardBatch:' .. tostring(batchIndex), 64)
-if not batchDigest or #batchDigest ~= 64 or not string.match(batchDigest, '^[0-9a-f]+$') then
-    return {failure or 'INTENT_MISMATCH'}
+    for i, value in ipairs(event) do
+        if events[1][2][i] ~= value then
+            return {'STORAGE_MISMATCH'}
+        end
+    end
+    batchDigest = field(root, 'shardBatch:' .. tostring(batchIndex), 64)
+    if not batchDigest or #batchDigest ~= 64 or not string.match(batchDigest, '^[0-9a-f]+$') then
+        return {failure or 'INTENT_MISMATCH'}
+    end
 end
 local readyAdvanced, priorVisible = false, nil
 if p.Starting == true and not p.Loading and p.SeenState == 'RECEIVED' then
@@ -248,31 +260,43 @@ for name, expected in pairs(p.Shard) do
 end
 if field(shard, 'state', 32) ~= p.SeenState
         or field(shard, 'parameterPayload', string.len(p.ParameterPayload)) ~= p.ParameterPayload
-        or field(shard, 'shardPlanDigest', 64) ~= p.Root.shardPlanDigest
-        or field(shard, 'shardBatchDigest', 64) ~= batchDigest then
+        or (not nativeClaim and (field(shard, 'shardPlanDigest', 64) ~= p.Root.shardPlanDigest
+            or field(shard, 'shardBatchDigest', 64) ~= batchDigest)) then
     return {failure or 'IDENTITY_MISMATCH'}
 end
-local marker = field(root, 'deliveryBatch:' .. tostring(batchIndex), 131072)
-if not marker then
-    return {failure or 'INCOMPLETE'}
-end
-local decoded, ledger = pcall(cjson.decode, marker)
-if not decoded or type(ledger) ~= 'table' or #ledger ~= 5 or type(ledger[1]) ~= 'string'
-        or #ledger[1] ~= 64 or not string.match(ledger[1], '^[0-9a-f]+$')
-        or type(ledger[5]) ~= 'table' or cjson.encode(ledger) ~= marker then
-    return {'INTENT_MISMATCH'}
-end
-local deliveredAt, receiptDeadline = integer(ledger[2], false), integer(ledger[3], false)
-local finish = integer(ledger[4], false)
+local deliveredAt, receiptDeadline
 local timeout = integer(p.Root.fanoutReceiptTimeoutMs, false)
-local begin = batchIndex * batch
 local reassigned = ARGV[5] ~= '0'
-local initialMessage = ledger[5][seq - begin + 1]
-if not deliveredAt or not receiptDeadline or not finish or not timeout or deliveredAt < committed or deliveredAt > now
-        or deliveredAt > maximum - timeout or receiptDeadline ~= deliveredAt + timeout
-        or finish ~= math.min(begin + batch, total) or #ledger[5] ~= finish - begin or finish > cursor
-        or not streamId(initialMessage) or (not reassigned and initialMessage ~= p.Shard.inboxMessageId) then
-    return {'INTENT_MISMATCH'}
+if nativeClaim then
+    -- 原生首投的截止来自同一次 Redis TIME，消息在此后追加。重发只更新截止，不能早于原提交。
+    local messageAt = integer(string.match(p.Shard.inboxMessageId, '^([0-9]+)%-'), false)
+    local deadline = integer(p.Shard.receiptDeadlineAt, false)
+    if not messageAt or not deadline or not timeout or deadline - timeout < committed
+            or deadline - timeout > now or (p.Shard.receiptRetryCount == '0' and deadline - timeout > messageAt) then
+        return {'STORAGE_MISMATCH'}
+    end
+    deliveredAt, receiptDeadline = committed, deadline
+else
+    local marker = field(root, 'deliveryBatch:' .. tostring(batchIndex), 131072)
+    if not marker then
+        return {failure or 'INCOMPLETE'}
+    end
+    local decoded, ledger = pcall(cjson.decode, marker)
+    if not decoded or type(ledger) ~= 'table' or #ledger ~= 5 or type(ledger[1]) ~= 'string'
+            or #ledger[1] ~= 64 or not string.match(ledger[1], '^[0-9a-f]+$')
+            or type(ledger[5]) ~= 'table' or cjson.encode(ledger) ~= marker then
+        return {'INTENT_MISMATCH'}
+    end
+    deliveredAt, receiptDeadline = integer(ledger[2], false), integer(ledger[3], false)
+    local finish = integer(ledger[4], false)
+    local begin = batchIndex * batch
+    local initialMessage = ledger[5][seq - begin + 1]
+    if not deliveredAt or not receiptDeadline or not finish or not timeout or deliveredAt < committed or deliveredAt > now
+            or deliveredAt > maximum - timeout or receiptDeadline ~= deliveredAt + timeout
+            or finish ~= math.min(begin + batch, total) or #ledger[5] ~= finish - begin or finish > cursor
+            or not streamId(initialMessage) or (not reassigned and initialMessage ~= p.Shard.inboxMessageId) then
+        return {'INTENT_MISMATCH'}
+    end
 end
 local receiptCount = integer(p.Shard.receiptRetryCount, true)
 local currentReceiptDeadline = integer(p.Shard.receiptDeadlineAt, false)
@@ -283,7 +307,7 @@ if not receiptCount or receiptCount > 2147483647 or not currentReceiptDeadline
         or (p.Root.failurePolicy ~= 'STRICT_SNAPSHOT' and receiptCount > maximumReceipts)
         or (reassigned and (currentReceiptDeadline - timeout < deliveredAt or currentReceiptDeadline - timeout > now))
         or (not reassigned and receiptCount == 0 and currentReceiptDeadline ~= receiptDeadline)
-        or (not reassigned and receiptCount > 0 and currentReceiptDeadline <= receiptDeadline) then
+        or (not nativeClaim and not reassigned and receiptCount > 0 and currentReceiptDeadline <= receiptDeadline) then
     return {'STORAGE_MISMATCH'}
 end
 local messages = redis.call('XRANGE', KEYS[6], p.Shard.inboxMessageId, p.Shard.inboxMessageId, 'COUNT', 1)
@@ -347,10 +371,16 @@ if capacityText and (p.Starting ~= true or p.SeenState ~= 'RECEIVED' or not capa
             and (p.SeenState == 'RECEIVED' or (currentAttempt and currentAttempt > 0 and p.SeenState == 'RUNNING')))) then
     return {failure or 'STORAGE_MISMATCH'}
 end
+-- 只有扩展账包含两项批次摘要。原生账在同槽复验后仍逐态封闭其余字段数。
+local planFields = nativeClaim and 0 or 2
+local retryAt = nativeClaim and integer(p.Shard.retryNotBefore, false) or nil
+if p.Shard.retryNotBefore and (not retryAt or not retried or p.SeenState ~= 'RECEIVED') then
+    return {'STORAGE_MISMATCH'}
+end
 local expiredRetry, bareExpiry = false, false
 if p.SeenState == 'AWAITING_RECEIPT' then
     visible = now + delay
-    if fences[seq] or tonumber(receipt) ~= currentReceiptDeadline or readyScore or redis.call('HLEN', shard) ~= 28 then
+    if fences[seq] or tonumber(receipt) ~= currentReceiptDeadline or readyScore or redis.call('HLEN', shard) ~= 26 + planFields then
         return {'STORAGE_MISMATCH'}
     end
 elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNING' then
@@ -371,13 +401,21 @@ elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNI
             return {failure or 'STORAGE_MISMATCH'}
         end
         local previousStart = integer(p.StartedAt, false)
-        local finished = (priorVisible or visible) - (retryDelay or 0)
+        local finished = (retryAt or priorVisible or visible) - (retryDelay or 0)
         local summary = redis.call('HEXISTS', shard, 'resultSummary') == 1
         local retry = summary and field(shard, 'resultCode', 5) == 'RETRY'
             and redis.call('HSTRLEN', shard, 'resultSummary') <= summaryLimit
         expiredRetry = p.SeenState == 'RECEIVED' and field(shard, 'errorType', 13) == 'LEASE_EXPIRED'
         bareExpiry = expiredRetry and not summary and redis.call('HEXISTS', shard, 'resultCode') == 0
         local fields = bareExpiry and 1 or (expiredRetry and 3 or 2)
+        if retryAt then
+            -- 原业务截止必须与同一次 RETRY 一致。容量等待仍有独立门禁，不能凭已到期的重试绕过。
+            if not retry or expiredRetry or retryAt > visible or not previousStart or finished < previousStart
+                    or (not capacityAt and wakeups == 0 and retryAt ~= visible) then
+                return {'STORAGE_MISMATCH'}
+            end
+            fields = fields + 1
+        end
         -- 容量等待可提前实际开始且随后清标记；重试只沿真实开始和本定义退避复验，不要求旧执行等待过初始接收延迟。
         if not currentToken or fences[seq] ~= currentToken
                 or not previousStart or previousStart < at or previousStart > now
@@ -386,7 +424,7 @@ elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNI
                     and (finished < at or finished > now
                         or finished < previousStart or currentAttempt >= maximumAttempts))
                 or (not bareExpiry and (not retry or expiredRetry and currentAttempt <= 1))
-                or redis.call('HLEN', shard) ~= 35 + fields + capacityFields then
+                or redis.call('HLEN', shard) ~= 33 + planFields + fields + capacityFields then
             return {failure or 'STORAGE_MISMATCH'}
         end
     elseif (p.SeenState == 'RECEIVED' and not capacityAt
@@ -396,11 +434,11 @@ elseif p.SeenState == 'RECEIVED' or p.Starting == true and p.SeenState == 'RUNNI
     end
     if p.SeenState == 'RECEIVED' then
         if tonumber(readyScore) ~= visible
-                or (not retried and (fences[seq] or currentAttempt ~= 0 or redis.call('HLEN', shard) ~= 31 + capacityFields))
+                or (not retried and (fences[seq] or currentAttempt ~= 0 or redis.call('HLEN', shard) ~= 29 + planFields + capacityFields))
                 or (retried and (p.Shard.owner ~= '' or p.Shard.leaseUntil ~= '')) then
             return {'STORAGE_MISMATCH'}
         end
-    elseif readyScore or not fences[seq] or (not retried and redis.call('HLEN', shard) ~= 35) then
+    elseif readyScore or not fences[seq] or (not retried and redis.call('HLEN', shard) ~= 33 + planFields) then
         return {'STORAGE_MISMATCH'}
     end
 else
@@ -429,7 +467,14 @@ if p.Starting == true then
             or #p.StartIntent ~= 64 or not string.match(p.StartIntent, '^[0-9a-f]+$') then
         return {'CLOCK_MISMATCH'}
     end
-    if readyAdvanced then
+    local initialSignal = nativeClaim and currentAttempt == 0 and not capacityAt and p.SeenState == 'RECEIVED'
+    if initialSignal then
+        -- 原生首投的 RECEIVED 已可领取。通过原消息、原接收和 Ready 配对检查后，后续唤醒不能反复推迟本次首次领取。
+        visible = math.min(now, visible)
+    elseif retryAt and not capacityAt then
+        -- 真实 Ready 分数和计数已复验，重复通知只改变下次唤醒。原业务截止前仍拒绝授予执行权。
+        visible = retryAt
+    elseif readyAdvanced then
         return {'STALE_READY', nowText, visibleText}
     end
     if visible > now then
@@ -509,6 +554,14 @@ if p.Starting == true then
             if bareExpiry then
                 redis.call('HSET', shard, 'resultCode', 'RETRY', 'resultSummary', '')
             end
+        end
+        if retryAt then
+            -- 执行记录只保留实际生效的截止，不能把下一次唤醒误作本次开始的下限。
+            redis.call('HDEL', shard, 'retryNotBefore')
+        end
+        if initialSignal or retryAt then
+            -- 执行中和终态均须满足接收时间不晚于可见时间、可见时间不晚于开始时间。
+            redis.call('HSET', shard, 'startVisibleAt', string.format('%.0f', visible))
         end
         redis.call('HSET', root, 'fence:' .. ARGV[2], tokenText)
         redis.call('HSET', shard, 'state', 'RUNNING', 'attempt', attemptText, 'attemptToken', tokenText,

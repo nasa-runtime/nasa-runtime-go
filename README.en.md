@@ -12,7 +12,7 @@ Go uses explicit component wiring. It provides typed MySQL and PostgreSQL Mapper
 
 Kafka supports ordinary and fixed-partition consumer groups. Fixed-partition groups can start from a stable group commit or an explicit position and recover from confirmed offsets after reconnecting. See [Kafka](nafka/README.md).
 
-The [Redis Job runtime node](nadis/job/README.md#普通与fanout统一运行节点) admits ordinary and Fanout work after subscription acknowledgments, registration and the first heartbeat. It deregisters after the node drains. Background scans resume durable Ready work, receipts, root watches, lease recovery and ordinary waiting roots.
+RedisJob lets multiple executors share durable job state. Ordinary jobs use Worker Streams. Fanout routes shards to a snapshot of compatible executors. The runtime admits work after registration, the first heartbeat and any required subscription acknowledgments. Durable indexes recover missed hints and the runtime preserves responsibility for writes whose outcomes are unknown. [RedisJob architecture](#redisjob-durable-task-runtime)
 
 An already prepared SQLite owner can be explicitly transferred to an [napp source component](napp/README.md#sqlite来源生命周期), with same-source migration before dependent components and typed Mapper binding in the original Prepare scope. Shutdown waits for resources, callbacks, logs and the actual file lifetime.
 NewSQLiteSourceFactoryComponent and its Batch resource counterpart can instead freeze explicit file options and open synchronously in Prepare, with application cleanup responsibility even when initialization fails before returning an owner.
@@ -53,13 +53,26 @@ napp owns the dependency graph and resources, nabudget bounds deadlines/capacity
 
 Transactions cover one database domain. AfterCommit is in memory, caches are disposable copies, and the Saga client talks to an external coordinator. The MySQL and PostgreSQL idempotency adapters support durable records within their respective business transaction; the in-memory store is process-local. Other crash recovery, Inbox/Outbox and data-plane fencing require their own persistent protocols.
 
+## RedisJob durable task runtime
+
+`nasa/nadis/job` persists definitions, delivery, execution authority and completion in one Redis source. Ordinary jobs advance through schedule shards and Worker Streams. Fanout creation freezes a snapshot of compatible executors and establishes shard records and targeted inbox entries in batches. A target records durable acceptance before requesting local capacity. Assignment, owner, attempt token and lease authorize execution. [Component guide](nadis/job/README.en.md#runtime-architecture)
+
+| Stage | Application integration |
+| --- | --- |
+| Prepare | Supply the Redis client, source, layout, runtime configuration, definitions and handlers. Confirm the durable layout, runtime parameters and backend capabilities with `Layout.Confirm`, `RuntimeProfile.Confirm` and `ProbeCapabilities`. |
+| Run | Use `NewRuntimeNode` with an acknowledged borrowed subscription or `NewRuntimeNodeWithSubscriptionPlan` to give the node ownership of the Fanout subscription. Both roles share registration, a heartbeat and total execution capacity. |
+| Recover | The node scans durable receipt, Ready, root-watch and lease indexes. An expired hint ends that processing attempt and preserves any acceptance already recorded. Source failures reach supervision. An uncertain write closes admission and preserves the original intent. |
+| Drain | Call `StopAdmission` to close admission, then allow accepted work to drain under its valid leases. The host closes the borrowed client after the node completes deregistration and all dependent calls exit. Use `Snapshot`, `Run` and `Wait` to observe readiness, in-flight work and unresolved responsibility. |
+
+The host starts new Fanout batches, manages definitions and reconciles unresolved intents. Handler effects in external systems require business idempotency and fencing enforced by those systems. Keep one coordination owner for Go's extended Fanout cancellation cleanup and reentry protocol, and check operation-level compatibility before sharing a source across languages. [Deadline and failure outcomes](nadis/job/README.en.md#hint-deadlines-and-write-outcomes)
+
 ## Dependency and imports
 
 Use Go 1.26.4 or newer. The current module path is `nasa`; source consumers use `replace nasa => ../nasa-runtime-go`. No downloadable versioned GitHub module is assumed. The root package documents the module without re-exporting subpackage APIs. Package identifiers for nasaga-runtime and naws-proto are `nasaga_runtime` and `naws_proto`.
 
 ## Components
 
-Detailed component references below are currently Chinese.
+English guides are available for nadis and RedisJob. Most other component references below are in Chinese.
 
 | Component | Import | Current capability |
 | --- | --- | --- |
@@ -94,7 +107,8 @@ Detailed component references below are currently Chinese.
 | [naoutbox-mysql](naoutbox-mysql/README.md) | `nasa/naoutbox-mysql` | MySQL event append within the original transaction, tenant in-flight quotas with atomic release, frozen lane routing and independently ordered lane dispatch, exact successful-prefix acknowledgement, explicit dead-letter budgets, terminal retention gated by receipts and approval, durable backlog observations, local commit wakeups and uncertain outcome evidence |
 | [naoutbox-pgsql](naoutbox-pgsql/README.md) | `nasa/naoutbox-pgsql` | PostgreSQL event append within the original transaction, tenant in-flight quotas with atomic release, frozen lane routing and exact duplicate checks, independent lane lease fencing, aggregate rotation with head-event order protection, atomic successful-prefix acknowledgement, explicit dead-letter budgets, terminal retention under independent fencing, durable backlog observations and local commit wakeups |
 | [nasaga-runtime](nasaga-runtime/README.md) | `nasa/nasaga-runtime` | Saga HTTP client, raw payloads, start, query, audit, and instance administration |
-| [nadis](nadis/README.md) | `nasa/nadis` | Redis batching, locks, election, IDs and partition/search subpackages |
+| [nadis](nadis/README.en.md) | `nasa/nadis` | Redis batching, locks, election, IDs and partition/search subpackages |
+| [RedisJob](nadis/job/README.en.md) | `nasa/nadis/job` | Durable ordinary and Fanout jobs, node supervision, assignment and leases, receipt and index recovery, and reconciliation of unresolved outcomes |
 | [cacheable](cacheable/README.md) | `nasa/cacheable` | Typed local cache, L1/L2, managed Hash caches and invalidation |
 | [naauthz](naauthz/README.md) | `nasa/naauthz` | Bounded route scopes and atomic policy updates, frozen coverage gates, same-request principal/policy snapshots and bounded fail-closed object authorization; explicit naweb integration, no token authentication |
 | [nauth-oauth](nauth-oauth/README.md) | `nasa/nauth-oauth` | Bounded RSA keys, owned serial refresh, metadata discovery, atomic last-good rotation and actual verification freshness gates; explicit naweb/napp integration |

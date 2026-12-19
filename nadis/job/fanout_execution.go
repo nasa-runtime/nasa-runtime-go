@@ -132,8 +132,8 @@ func (s *fanoutAttemptState) readFanoutExecution(ctx context.Context) (*executio
 	if err := p.readFanoutDeliveryMarkers(ctx); err != nil {
 		return nil, err
 	}
-	proof, err := p.readFanoutDeliveryRootProof(ctx, r)
-	if err != nil || proof == nil {
+	proof, err := p.readFanoutDeliveryRootProof(ctx, r, true)
+	if err != nil || proof == nil || !sameFanoutClaim(s.native, proof.native) {
 		return nil, ErrFanoutAcceptRootVerification
 	}
 	root, err := p.verifyFanoutAcceptOrdinary(ctx, r, proof)
@@ -144,7 +144,7 @@ func (s *fanoutAttemptState) readFanoutExecution(ctx context.Context) (*executio
 	if err != nil {
 		return nil, err
 	}
-	material, err := p.readFanoutStartMaterial(ctx, r, plan)
+	material, err := p.readFanoutCurrentMaterial(ctx, r, plan, true, proof.native)
 	if err != nil {
 		return nil, err
 	}
@@ -174,6 +174,7 @@ func (s *fanoutAttemptState) readFanoutExecution(ctx context.Context) (*executio
 	if r.description.Notification.AssignmentEpoch > 0 {
 		script = readReassignedFanoutExecutionScript
 	}
+	script, keys, args = nativeClaimPacket(script, keys, args, proof.native)
 	raw, err := p.layout.source.client.Eval(ctx, script, keys, args...).Result()
 	if ctx.Err() != nil {
 		return nil, ErrLayoutContext

@@ -1,21 +1,12 @@
 package nadis
 
-import "github.com/redis/go-redis/v9"
+import (
+	_ "embed"
+	"github.com/redis/go-redis/v9"
+)
 
-const proxyRemoveIdleConsumer = `
-local pending = redis.call('XPENDING', KEYS[1], ARGV[1], '-', '+', 1, ARGV[2])
-if type(pending) ~= 'table' then
-    return redis.error_reply('PROXY pending reply is invalid')
-end
-if next(pending) ~= nil then
-    return 1
-end
-local removed = redis.call('XGROUP', 'DELCONSUMER', KEYS[1], ARGV[1], ARGV[2])
-if removed ~= 0 then
-    return redis.error_reply('PROXY consumer deletion reply is invalid')
-end
-return 0
-`
+//go:embed lua/proxy_remove_idle_consumer.lua
+var proxyRemoveIdleConsumer string
 
 // cleanupConsumers 业务作用：只在真实排干后原子核对并删除本次消费任务名下的空消费者。
 // 参数说明：无。

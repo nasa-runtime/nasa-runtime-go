@@ -72,6 +72,9 @@ func parseFanoutRootWatchReply(raw any, root *FanoutRootRecord, entry FanoutDueR
 	if (terminal || cleanup) && expiry <= 0 || !terminal && !cleanup && (expiry != 0 || reconciled != 0) {
 		return FanoutRootWatchDescription{}, ErrFanoutRootWatchUnknown
 	}
+	if terminal {
+		interval = min(interval, 250)
+	}
 	if code == "ADVANCE_REQUIRED" {
 		coordinate := cleanup || state == FanoutRootCreating || state == FanoutRootCancelling || state == FanoutRootCancelled && reconciled == 0
 		if next != entry.DueAt || !coordinate {

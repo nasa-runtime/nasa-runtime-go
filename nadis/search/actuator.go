@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"reflect"
 	"strconv"
@@ -36,21 +37,9 @@ const (
 // HASH save Lua（对照 Rust HASH_SAVE_LUA §21.1）：原子 HDEL（现有字段 − 新字段）+ HSET（新字段）。
 // KEYS[1]=hash key；ARGV[1]=新字段数 n；ARGV[2..]=f1,v1,f2,v2,...（共 2n 个）。
 // 删本次缺失的旧字段（实体字段清空时旧值不残留被索引），再覆盖写新字段。
-const hashSaveLua = `
-local n = tonumber(ARGV[1])
-local keep = {}
-for i = 0, n - 1 do keep[ARGV[2 + i * 2]] = true end
-local existing = redis.call('HKEYS', KEYS[1])
-for _, k in ipairs(existing) do
-    if not keep[k] then redis.call('HDEL', KEYS[1], k) end
-end
-if n > 0 then
-    local args = {}
-    for i = 2, #ARGV do args[#args + 1] = ARGV[i] end
-    redis.call('HSET', KEYS[1], unpack(args))
-end
-return 1
-`
+//
+//go:embed lua/hash_save.lua
+var hashSaveLua string
 
 // SearchActuator 是类型化搜索执行器（进程内按 T 构建一次，长存复用；对照 Rust SearchActuator<T>）。
 // T 由调用方在方法上以泛型传入（Go 无 struct 级类型参数与方法泛型混用的优雅写法，故 T 落在构造 + 方法）。

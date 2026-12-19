@@ -17,10 +17,10 @@ import (
 
 // 两份内核沿用原生账本的 KEYS、ARGV、回执及 TTL 语义。
 //
-//go:embed lua/nonce_counter_bucket.lua
+//go:embed lua/idempotent_counter_bucket.lua
 var nonceBucketScript string
 
-//go:embed lua/nonce_counter_field.lua
+//go:embed lua/idempotent_counter_hfe.lua
 var nonceFieldScript string
 
 // NonceCounterCode 是原子计数脚本的封闭回执状态。

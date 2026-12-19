@@ -19,11 +19,16 @@ type fanoutNotificationReady struct {
 // 参数说明：
 // - ctx：原通知调用预算，RPC另受原节点窗口约束。
 // - request：本通知形成的不可变领取定位，不提供当前执行许可。
-// 返回：完整READY、WAIT或已前进STALE；只读异常为Verification，不记录写入Unknown。Source归本通知控制，失败或等待日志退出后释放，进入子业务前必须先releaseProbe。
+// 返回：完整READY、WAIT或已前进STALE。信号循环的旧提示到期为资格拒绝，保留真实来源或协议错误。Source归本通知控制，等待和诊断真实退出后释放，进入子业务前必须先releaseProbe。
 func (p *fanoutNotificationCall) probeReady(ctx context.Context, request *FanoutStartRequest) (result fanoutNotificationReady, err error) {
 	s := p.consumer.catalog.profile
 	rpc, cancel := p.rpcContext(ctx, false)
 	defer cancel()
+	if p.fromSignalLoop {
+		defer func() {
+			err = fanoutSignalReadError(ctx, rpc, p.nodeDeadline, err)
+		}()
+	}
 	if err := layoutCallContext(rpc); err != nil {
 		return result, err
 	}
@@ -37,13 +42,17 @@ func (p *fanoutNotificationCall) probeReady(ctx context.Context, request *Fanout
 	if err := s.readFanoutDeliveryMarkers(rpc); err != nil {
 		return result, err
 	}
+	// 标记回执不延长原通知窗口，只有仍在有效期内才能发送下一次 Ready 读取。
+	if err := layoutCallContext(rpc); err != nil {
+		return result, err
+	}
 	d := request.state.description
 	n := d.AcceptRequest.Notification
 	codec, codecErr := d.AcceptRequest.WireCodec.WireName()
 	if codecErr != nil {
 		return result, ErrFanoutNotificationVerification
 	}
-	raw, commandErr := s.layout.source.client.Eval(rpc, readFanoutNotificationReadyScript, []string{
+	raw, read, commandErr := s.layout.source.evalFanoutRead(rpc, readFanoutNotificationReadyScript, []string{
 		d.Keys[0],
 		d.Keys[2],
 		d.Keys[3],
@@ -62,8 +71,11 @@ func (p *fanoutNotificationCall) probeReady(ctx context.Context, request *Fanout
 		d.AcceptRequest.SnapshotID,
 		strconv.FormatInt(s.description.Config.FanoutMaxWaitMillis, 10),
 		strconv.FormatInt(int64(s.layout.description.ProtocolVersion), 10),
-	).Result()
+	)
 	if commandErr != nil {
+		if p.fromSignalLoop {
+			return result, s.layout.source.fanoutReadError(rpc, read, commandErr, ErrFanoutNotificationVerification)
+		}
 		return result, ErrFanoutNotificationVerification
 	}
 	fields, ok := raw.([]any)

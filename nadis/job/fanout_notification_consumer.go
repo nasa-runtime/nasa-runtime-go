@@ -88,6 +88,7 @@ type fanoutNotificationCall struct {
 	worker         int
 	key            fanoutHandlerRunKey
 	nodeDeadline   time.Time
+	fromSignalLoop bool
 	description    FanoutNotificationPendingDescription
 	capacityKey    fanoutCapacityDeferPendingKey
 	hasCapacityKey bool

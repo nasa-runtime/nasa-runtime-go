@@ -29,6 +29,12 @@ Cache invalidation does not prevent late refill. GroupedCache atomically install
 
 Saga Start preserves frozen identity and raw Payload. Unknown remains until a matching authoritative receipt confirms creation. No local durable Outbox, orchestrator, participant transaction adapter or automatic recovery is included.
 
+## RedisJob runtime
+
+Ordinary jobs advance from schedule shards through Worker Streams. Fanout creation turns an executor snapshot into shards and targeted inbox entries. Targets confirm durable acceptance, then obtain local capacity and a lease for the current assignment. A mixed node shares registration, a heartbeat and total execution capacity. Bounded scans use durable receipt, Ready, root-watch and lease indexes to resume work after missed notifications.
+
+An expired hint preserves confirmed acceptance. An independent source failure goes to supervision. An uncertain write preserves its pending intent. The host owns definitions, new Fanout requests and external clients. Handler side effects require business idempotency and fencing enforced by the downstream system. [Configuration, outcomes and shutdown](../nadis/job/README.en.md)
+
 ## Outbound HTTP and service discovery
 
 [nabase/httpclient](../nabase/httpclient/README.md) shares explicitly named transports between ordinary URLs and service discovery calls, with one timeout and bounded bodies and actual concurrency. User-Agent defaults to nasa-runtime-go while explicit business values win. The component does not follow redirects or retry. Internal discovery failures and empty sets never fall back to DNS. AdmissionDiscovery can submit one bounded transport operation within the source owner's revocation boundary; later revocation does not erase accepted work. Client.Close stops admission and waits for encoding, network I/O, decoding, both body closures and logs, then cleans up only its owned pool. Existing napp Components provide explicit lifecycle wiring. [naweb](../naweb/README.md) provides separate download/cache headers and trusted proxy metadata rules.

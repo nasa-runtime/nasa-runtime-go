@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"math"
 	"reflect"
@@ -28,116 +29,36 @@ import (
 // 业务改了 array key 字段值再保存，旧 key 里旧子文档不会被清（跨 key/slot，CROSSSLOT 阻拦），
 // 必须先显式 RemoveSubDoc(旧 parts) 再 Save。
 
-const arrayRootCheckLua = `-- 在读取或修改数组身份前检查物理布局，避免操作普通对象的成员。
-local root_type = redis.call('JSON.TYPE', KEYS[1])
-if root_type and root_type ~= 'array' then
-  return redis.error_reply('ARRAY root must be an array')
-end
-`
-
-const arrayIntegerCheckLua = `-- 历史浮点身份可能命中相邻大整数，在同一次脚本内检查全部命中类型。
-local function identity_error(path)
-  if type(path) ~= 'string' then
-    return 'ARRAY identity guard is required'
-  end
-  if not root_type or path == '' then
-    return nil
-  end
-  local id_types = redis.call('JSON.TYPE', KEYS[1], path)
-  if type(id_types) ~= 'table' then
-    return 'ARRAY identity types are unavailable'
-  end
-  for i = 1, #id_types do
-    if id_types[i] ~= 'integer' then
-      return 'ARRAY large integer identity matches a non-integer value'
-    end
-  end
-  return nil
-end
-`
-
 // initOrAppend：key 不存在则 JSON.SET 初始化 array，否则 JSON.ARRAPPEND 追加。单 key，多 value。
-const initOrAppend = arrayRootCheckLua + `if redis.call('EXISTS', KEYS[1]) == 0 then
-  redis.call('JSON.SET', KEYS[1], '$', '[' .. table.concat(ARGV, ',') .. ']')
-else
-  for i = 1, #ARGV do
-    redis.call('JSON.ARRAPPEND', KEYS[1], '$', ARGV[i])
-  end
-end
-return #ARGV
-`
+//
+//go:embed lua/init_or_append.lua
+var initOrAppend string
 
 // replaceOrAppend：先 JSON.DEL 旧子文档（若 key 存在），再判 key 是否还在，不在则 SET 初始化，在则 ARRAPPEND。
 // ARGV[1] 为 ID 过滤器，ARGV[2] 为新正文，ARGV[3] 为大整数身份检查路径或空字符串。
-const replaceOrAppend = arrayRootCheckLua + arrayIntegerCheckLua + `local err = identity_error(ARGV[3])
-if err then
-  return redis.error_reply(err)
-end
-if redis.call('EXISTS', KEYS[1]) == 1 then
-  redis.call('JSON.DEL', KEYS[1], ARGV[1])
-end
-if redis.call('EXISTS', KEYS[1]) == 0 then
-  redis.call('JSON.SET', KEYS[1], '$', '[' .. ARGV[2] .. ']')
-else
-  redis.call('JSON.ARRAPPEND', KEYS[1], '$', ARGV[2])
-end
-return 1
-`
+//
+//go:embed lua/replace_or_append.lua
+var replaceOrAppend string
 
 // readOrDeleteIntegerID 复验大整数命中的全部物理类型后，在同一次脚本内完成读取或删除。
-const readOrDeleteIntegerID = arrayRootCheckLua + arrayIntegerCheckLua + `local err = identity_error(ARGV[2])
-if err then
-  return redis.error_reply(err)
-end
-if ARGV[3] == 'remove' then
-  if not root_type then
-    return 0
-  end
-  return redis.call('JSON.DEL', KEYS[1], ARGV[1])
-end
-if not root_type then
-  return false
-end
-return redis.call('JSON.GET', KEYS[1], ARGV[1])
-`
+//
+//go:embed lua/integer_identity.lua
+var readOrDeleteIntegerID string
 
 // multiGet：跨桶 JSON.GET filter，返回每桶非空 JSON 字符串的 list（空桶/无命中跳过）。
-const multiGet = `local out = {}
-for i = 1, #KEYS do
-  if redis.call('EXISTS', KEYS[i]) == 1 then
-    local s = redis.call('JSON.GET', KEYS[i], ARGV[1])
-    if s and s ~= '[]' and s ~= 'null' then
-      out[#out+1] = s
-    end
-  end
-end
-return out
-`
+//
+//go:embed lua/multi_get.lua
+var multiGet string
 
 // multiDel：跨桶 JSON.DEL filter，返回总删除子文档数（sum）。
-const multiDel = `local total = 0
-for i = 1, #KEYS do
-  if redis.call('EXISTS', KEYS[i]) == 1 then
-    local n = redis.call('JSON.DEL', KEYS[i], ARGV[1])
-    if n then total = total + n end
-  end
-end
-return total
-`
+//
+//go:embed lua/multi_del.lua
+var multiDel string
 
 // multiCount：跨桶 count，cjson.decode 解每桶 GET 结果数子文档数，返回 sum。
-const multiCount = `local total = 0
-for i = 1, #KEYS do
-  if redis.call('EXISTS', KEYS[i]) == 1 then
-    local s = redis.call('JSON.GET', KEYS[i], ARGV[1])
-    if s and s ~= '[]' and s ~= 'null' then
-      local arr = cjson.decode(s)
-      total = total + #arr
-    end
-  end
-end
-return total
-`
+//
+//go:embed lua/multi_count.lua
+var multiCount string
 
 // JsonArrayOps 是 JSON 数组操作执行器（对照 Rust JsonArrayOps；仅 ARRAY 系 DataType 可绑定）。
 type JsonArrayOps[T any] struct {

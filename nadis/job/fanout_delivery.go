@@ -140,8 +140,8 @@ func (p *RuntimeProfile) DeliverFanoutBatch(ctx context.Context, batch *FanoutDe
 
 // readFanoutDeliveryMarkers 业务作用：在既有Source责任内有界只读复验基础布局和完整运行合同，不返回存储正文。
 // 参数说明：
-// - ctx：本次投递的原预算，不重新计时。
-// 返回：两marker完整相等成功；缺席、不一致、超量或异常拒绝且不写marker。
+// - ctx：调用方的当前只读预算，不重新计时。
+// 返回：两个 marker 完整匹配时成功。上下文到期与独立来源错误分别返回，缺席、超量或不一致时拒绝；不写 marker。
 func (s *runtimeProfileState) readFanoutDeliveryMarkers(ctx context.Context) error {
 	for _, marker := range []struct {
 		key         string
@@ -162,12 +162,9 @@ func (s *runtimeProfileState) readFanoutDeliveryMarkers(ctx context.Context) err
 		if err := layoutCallContext(ctx); err != nil {
 			return err
 		}
-		raw, err := s.layout.source.client.Eval(ctx, readExecutionMarkerScript, []string{marker.key}, marker.fingerprint).Result()
-		if ctx.Err() != nil {
-			return ErrLayoutContext
-		}
-		if err != nil {
-			return ErrFanoutDeliveryVerification
+		raw, read, err := s.layout.source.evalFanoutRead(ctx, readExecutionMarkerScript, []string{marker.key}, marker.fingerprint)
+		if readErr := s.layout.source.fanoutReadError(ctx, read, err, ErrFanoutDeliveryVerification); readErr != nil {
+			return readErr
 		}
 		values, ok := raw.([]any)
 		if !ok || len(values) != 1 {

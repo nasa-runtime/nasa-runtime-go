@@ -96,7 +96,8 @@ func (s *fanoutSignalLoopState) processLoopSignal(ctx context.Context, work fano
 	}
 	// 传输交接与正常停止可能先于原准入复验；没有持久未决的这些门禁拒绝只舍弃旧提示，不能取消其它合法旧业务。
 	safeDrop := errors.Is(err, ErrSourceBusy) || errors.Is(err, ErrFanoutNotificationCapacity) || errors.Is(err, ErrFanoutNotificationDuplicate)
-	gateRefusal := errors.Is(err, ErrFanoutSubscriptionUnavailable) || errors.Is(err, ErrFanoutHandlerAuthority)
+	gateRefusal := errors.Is(err, ErrFanoutSubscriptionUnavailable) || errors.Is(err, ErrFanoutHandlerAuthority) ||
+		errors.Is(err, ErrFanoutAcceptExpired) || errors.Is(err, ErrFanoutStartExpired)
 	gateRefusal = gateRefusal || s.stopped && errors.Is(err, ErrFanoutNotificationAdmission)
 	safeDrop = safeDrop || consumer.Unsettled == 0 && gateRefusal
 	if safeDrop {

@@ -445,8 +445,8 @@ Go对此返回ErrScheduleScanRecord，不能从正常字段一致推导非法响
 redisNow必须由调用方明确提供，本入口不证明其来自Redis、不证明新鲜度，也不读取本地时钟。
 
 当`redisNow-logicalFireAt > ScheduleRTTAllowanceMillis`时视为错过，等于容忍值仍按正常一格处理。
-FIXED_DELAY执行项后继为0，等待完成时建立锚点；只有错过且DO_NOTHING时跳过并以redisNow加间隔重建后继。
-该分支沿用Rust行为：Java在原逻辑下一格仍晚于redisNow时可保留原下一格，两者锚点并非所有输入都相同。
+Go、Rust 和 Java 对 `FIXED_DELAY` 使用相同的时间锚点。执行项的后继为 0，等待任务完成后再计算下一次触发时间。
+错过且策略为 `DO_NOTHING` 时跳过本次执行，下一次触发时间为 `redisNow` 加固定延迟，即使原计划的下一拍仍在未来也按观测时刻重新起算。
 其它自动计划未错过时推进一格；错过后DO_NOTHING跳过、FIRE_ONCE_NOW执行一次，后继都跨至观察时间之后。
 
 CATCH_UP只执行MaxCatchUpWindowMillis窗口内最近的MaxCatchUpRuns个刻度，窗口下界包含在内。
